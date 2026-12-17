@@ -11,8 +11,9 @@
 
 #![blaze::sans_io]
 
+use blaze_int::idx;
 use blaze_math::{Vec2, Vec3};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 use blaze_units::Length;
 
 use crate::detail::{GarmentMesh, PanelKind};
@@ -41,8 +42,9 @@ pub struct PanelHit {
 
 /// Complete ray-click inspection report identifying visible material, triangle underneath,
 /// separation distance, layer inversion, and jump-to CAD pattern piece name.
-pub struct PanelClickReport<'a> {
-    pub hits: Vec<PanelHit, Alloc<'a>>,
+#[blaze::linear]
+pub struct PanelClickReport {
+    pub hits: Vec<PanelHit>,
     pub visible: Option<PanelHit>,
     pub underneath: Option<PanelHit>,
     pub separation: Option<Length>,
@@ -53,9 +55,18 @@ pub struct PanelClickReport<'a> {
     pub source_pattern_piece: Option<&'static str>,
 }
 
+impl DropWith<Alloc<'_>> for PanelClickReport {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.hits.drop_with(alloc);
+    }
+}
+
 /// Cast a ray `(origin, dir)` through `garment` (using `posed_positions` when provided, else bind
-/// `garment.positions`), returning all positive-`t` intersections sorted deterministically
+/// `garment.get().positions`), returning all positive-`t` intersections sorted deterministically
 /// front-to-back with visible/underneath layer separation and source CAD pattern piece lookup.
+/// Invalid topology, inconsistent metadata or an invalid direction produce no hits.
+/// An empty fabric catalog leaves fabric names unknown.
 pub fn inspect_garment_ray<'a>(
     garment: &GarmentMesh<'_>,
     posed_positions: Option<&[Vec3]>,
@@ -63,57 +74,59 @@ pub fn inspect_garment_ray<'a>(
     origin: Vec3,
     dir: Vec3,
     alloc: Alloc<'a>,
-) -> Result<PanelClickReport<'a>, AllocFailure> {
-    let mut hits = Vec::new_in(alloc);
-    let Some(d_hat) = dir.normalized() else {
-        return Ok(PanelClickReport {
-            hits,
-            visible: None,
-            underneath: None,
-            separation: None,
-            layer_inversion: false,
-            source_pattern_piece: None,
-        });
+) -> Result<PanelClickReport, AllocFailure> {
+    let geometry = garment.get();
+    let positions = posed_positions.unwrap_or(&geometry.positions);
+    let n = geometry.triangles.len();
+    // A partial table or pose must never alias another panel or fabric.
+    let valid = garment.valid_topology() && garment.valid_panel_assignments()
+        && positions.len() == geometry.positions.len()
+        && (geometry.rest_pos_m.is_empty() || geometry.rest_pos_m.len() == positions.len())
+        && geometry.tri_layer.len() == n && geometry.tri_fabric.len() == n
+        && (fabrics.is_empty() || geometry.tri_fabric.iter().all(|&f| usize::from(f) < fabrics.len()));
+    let empty = || PanelClickReport {
+        hits: Vec::new(),
+        visible: None,
+        underneath: None,
+        separation: None,
+        layer_inversion: false,
+        source_pattern_piece: None,
     };
+    let Some(d_hat) = dir.normalized().filter(|_| valid) else { return Ok(empty()) };
 
-    let positions = posed_positions.unwrap_or(&garment.positions);
-    let has_rest = garment.rest_pos_m.len() == positions.len();
+    let mut hits = crate::Scratch::new(alloc);
+    let has_rest = geometry.rest_pos_m.len() == positions.len();
 
     // Exact double-sided Möller-Trumbore ray-triangle intersection across all garment triangles.
     const EPS_DET: f64 = 1e-12;
     const EPS_BARY: f64 = 1e-9;
     const EPS_T: f64 = 1e-9;
 
-    for (ti, &[ia, ib, ic]) in garment.triangles.iter().enumerate() {
-        let a = ia as usize;
-        let b = ib as usize;
-        let c = ic as usize;
-        if a >= positions.len() || b >= positions.len() || c >= positions.len() {
-            continue;
-        }
-        let v0 = positions[a];
-        let v1 = positions[b];
-        let v2 = positions[c];
+    for (ti, &[ia, ib, ic]) in geometry.triangles.iter().enumerate() {
+        let [a, b, c] = [ia, ib, ic].map(idx);
+        let (Some(&v0), Some(&v1), Some(&v2)) = (positions.get(a), positions.get(b), positions.get(c)) else {
+            return Ok(empty());
+        };
         let e1 = v1 - v0;
         let e2 = v2 - v0;
         let pvec = d_hat.cross(e2);
         let det = e1.dot(pvec);
-        if det.abs() <= EPS_DET {
+        if !det.is_finite() || det.abs() <= EPS_DET {
             continue;
         }
         let inv_det = 1.0 / det;
         let tvec = origin - v0;
         let u = tvec.dot(pvec) * inv_det;
-        if u < -EPS_BARY || u > 1.0 + EPS_BARY {
+        if !u.is_finite() || u < -EPS_BARY || u > 1.0 + EPS_BARY {
             continue;
         }
         let qvec = tvec.cross(e1);
         let v = d_hat.dot(qvec) * inv_det;
-        if v < -EPS_BARY || u + v > 1.0 + EPS_BARY {
+        if !v.is_finite() || v < -EPS_BARY || u + v > 1.0 + EPS_BARY {
             continue;
         }
         let t = e2.dot(qvec) * inv_det;
-        if t <= EPS_T {
+        if !t.is_finite() || t <= EPS_T {
             continue;
         }
 
@@ -121,35 +134,40 @@ pub fn inspect_garment_ray<'a>(
         let w2 = v.clamp(0.0, 1.0);
         let w0 = (1.0 - w1 - w2).clamp(0.0, 1.0);
         let wsum = w0 + w1 + w2;
-        let bary = if wsum > 1e-12 {
-            [w0 / wsum, w1 / wsum, w2 / wsum]
-        } else {
-            [1.0 / 3.0; 3]
-        };
+        let bary = [w0 / wsum, w1 / wsum, w2 / wsum];
 
         let position = origin + d_hat * t;
-        let normal = e1.cross(e2).normalized().unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+        let Some(normal) = e1.cross(e2).normalized() else { continue };
         let rest_pos_m = if has_rest {
-            garment.rest_pos_m[a] * bary[0]
-                + garment.rest_pos_m[b] * bary[1]
-                + garment.rest_pos_m[c] * bary[2]
+            let rest = &geometry.rest_pos_m;
+            let (Some(&r0), Some(&r1), Some(&r2)) = (rest.get(a), rest.get(b), rest.get(c)) else {
+                return Ok(empty());
+            };
+            let [ba, bb, bc] = bary;
+            r0 * ba + r1 * bb + r2 * bc
         } else {
             Vec2::new(0.0, 0.0)
         };
 
-        let panel_id = garment.tri_panel.get(ti).copied().unwrap_or(0);
-        let (panel_name, kind, host_panel) = match garment.panels.get(panel_id as usize) {
-            Some(pm) => (pm.name, pm.kind, pm.host_panel),
-            None => ("unknown", PanelKind::PatternPiece, None),
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite()
+            || !rest_pos_m.x.is_finite() || !rest_pos_m.y.is_finite()
+        {
+            continue;
+        }
+        let (Some(&panel_id), Some(&fabric_idx), Some(&layer)) =
+            (geometry.tri_panel.get(ti), geometry.tri_fabric.get(ti), geometry.tri_layer.get(ti))
+        else {
+            return Ok(empty());
         };
-        let fabric_idx = garment.tri_fabric.get(ti).copied().unwrap_or(0);
-        let fabric_name = fabrics.get(fabric_idx as usize).map(|f| f.name).unwrap_or("unknown");
-        let layer = garment.tri_layer.get(ti).copied().unwrap_or(0);
+        let Some(panel) = geometry.panels.get(usize::from(panel_id)) else { return Ok(empty()) };
+        let (panel_name, kind, host_panel) = (panel.name, panel.kind, panel.host_panel);
+        let fabric_name = fabrics.get(usize::from(fabric_idx)).map_or("unknown", |f| f.name);
+        let Ok(tri) = u32::try_from(ti) else { return Ok(empty()) };
 
         push(
             &mut hits,
             PanelHit {
-                tri: ti as u32,
+                tri,
                 panel_id,
                 panel_name,
                 kind,
@@ -169,33 +187,32 @@ pub fn inspect_garment_ray<'a>(
     // Sort deterministically front-to-back by (depth_m, tri), then collapse shared-edge/vertex
     // double hits on the same panel sheet (within 1 µm) while preserving distinct panels even at
     // zero separation and genuine self-folds > 1 µm apart.
-    hits.sort_unstable_by(|x, y| x.depth_m.total_cmp(&y.depth_m).then_with(|| x.tri.cmp(&y.tri)));
+    hits.as_mut_slice().sort_unstable_by(|x, y| x.depth_m.total_cmp(&y.depth_m).then_with(|| x.tri.cmp(&y.tri)));
     const SAME_SHEET_EPS_M: f64 = 1e-6;
-    let mut deduped = Vec::new_in(alloc);
-    for &h in hits.iter() {
-        let same_sheet_dup = deduped
-            .last()
-            .is_some_and(|prev: &PanelHit| prev.panel_id == h.panel_id && (h.depth_m - prev.depth_m).abs() <= SAME_SHEET_EPS_M);
-        if !same_sheet_dup {
-            push(&mut deduped, h)?;
+    let mut previous = None;
+    hits.0.0.retain_mut(|hit| {
+        let duplicate = previous.is_some_and(|(id, depth): (u16, f64)| {
+            id == hit.panel_id && (hit.depth_m - depth).abs() <= SAME_SHEET_EPS_M
+        });
+        if !duplicate {
+            previous = Some((hit.panel_id, hit.depth_m));
         }
-    }
-    let hits = deduped;
+        !duplicate
+    });
 
-    let visible = hits.first().copied();
-    let underneath = hits.get(1).copied();
-    let separation = match (visible, underneath) {
-        (Some(vis), Some(under)) => Some(Length::m(under.depth_m - vis.depth_m)),
-        _ => None,
-    };
-    let layer_inversion = match (visible, underneath) {
-        (Some(vis), Some(under)) => under.layer > vis.layer,
-        _ => false,
-    };
+    let visible = hits.as_slice().first().copied();
+    let underneath = hits.as_slice().get(1).copied();
+    // Length stores signed integer nanometres. A separation outside this grid has no value.
+    let layers = visible.zip(underneath);
+    let separation = layers.and_then(|(vis, under)| {
+        let gap = under.depth_m - vis.depth_m;
+        (gap * 1e9 < 9.223_372_036_854_775e18).then(|| Length::m(gap))
+    });
+    let layer_inversion = layers.is_some_and(|(vis, under)| under.layer > vis.layer);
     let source_pattern_piece = visible.map(|vis| vis.host_panel.unwrap_or(vis.panel_name));
 
     Ok(PanelClickReport {
-        hits,
+        hits: hits.into_vec(),
         visible,
         underneath,
         separation,

@@ -258,38 +258,43 @@ pub(crate) fn note_once<D: Driver>(cx: &Cx, blaze: &Dir<ReadWrite>, lent: &Lent<
     }
     let found = list(cx, blaze, &root()?)?;
     if found.len() > 0 {
-        let total_bytes: u64 = found.iter().map(|it| it.bytes).sum();
+        let total_bytes = found.iter().try_fold(0u64, |total, it| total.checked_add(it.bytes))
+            .ok_or(CliError::Text { what: "old store byte count overflow" })?;
         let noun = if found.len() == 1 { "store" } else { "stores" };
         let frame = cx.frame();
-        let headline = bstd::mem::format_in!(
+        let headline = blaze_own::text::format(
             frame,
-            "{} other-version {noun} ({}) — active: ~/.blaze/{STORE_DIR}",
-            found.len(),
-            blaze_report::ui::fmt_bytes(total_bytes),
+            core::format_args!(
+                "{} other-version {noun} ({}) — active: ~/.blaze/{STORE_DIR}",
+                found.len(),
+                blaze_report::ui::fmt_bytes(total_bytes),
+            ),
         );
         let owned_rows = found
             .iter()
             .map(|form| {
                 let path = match &form.kind {
-                    FormKind::Legacy => bstd::mem::format_in!(frame, "~/.blaze/{STORE_ROOT}"),
-                    FormKind::Folder(name) => bstd::mem::format_in!(frame, "~/.blaze/{STORE_ROOT}/{}", name.as_str()),
+                    FormKind::Legacy => blaze_own::text::format(frame, core::format_args!("~/.blaze/{STORE_ROOT}")),
+                    FormKind::Folder(name) => blaze_own::text::format(frame, core::format_args!("~/.blaze/{STORE_ROOT}/{}", name.as_str())),
                 };
                 let label = match &form.kind {
                     FormKind::Legacy => "format <=4",
                     FormKind::Folder(_) => "other version",
                 };
                 let fnoun = if form.files == 1 { "file" } else { "files" };
-                let detail = bstd::mem::format_in!(
+                let detail = blaze_own::text::format(
                     frame,
-                    "{label} · {} {fnoun} · {}",
-                    blaze_report::ui::fmt_count(form.files),
-                    blaze_report::ui::fmt_bytes(form.bytes)
+                    core::format_args!(
+                        "{label} · {} {fnoun} · {}",
+                        blaze_report::ui::fmt_count(form.files),
+                        blaze_report::ui::fmt_bytes(form.bytes),
+                    ),
                 );
                 (path, detail)
             })
             .collect_in(frame);
         let rows = owned_rows.iter().map(|(l, r)| (l.as_str(), r.as_str())).collect_in(frame);
-        let action = bstd::mem::format_in!(frame, "run `blaze clean` to remove (auto-expires after {EXPIRY_DAYS} days)");
+        let action = blaze_own::text::format(frame, core::format_args!("run `blaze clean` to remove (auto-expires after {EXPIRY_DAYS} days)"));
         let rendered = blaze_report::ui::Theme::PLAIN.notice_group(
             "note",
             blaze_report::palette::Token::Warning,
@@ -301,8 +306,9 @@ pub(crate) fn note_once<D: Driver>(cx: &Cx, blaze: &Dir<ReadWrite>, lent: &Lent<
             err.line(cx, format_args!("{line}"))?;
         }
     }
+    let count = u32::try_from(found.len()).map_err(|_| CliError::Text { what: "too many old store forms" })?;
     lent.root(OTHER_FORMS_LOOKED, &[]).map_err(|error| CliError::Store(StoreFailure::Place(super::PlaceError::Lent(error))))?;
-    Ok(found.len() as u32)
+    Ok(count)
 }
 
 #[cfg(test)]

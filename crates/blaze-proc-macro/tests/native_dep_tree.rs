@@ -57,7 +57,7 @@ fn main() {
 
 /// The consuming build script: `cc`'s include search, then the forwarded metadata.
 fn child() {
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|e| panic!("OUT_DIR: {e:?}"));
     let search = |var: &str, name: &str| -> std::vec::Vec<u8> {
         let dir = std::env::var(var).unwrap_or_default();
         match std::fs::read(format!("{dir}/{name}")) {
@@ -70,8 +70,9 @@ fn child() {
     };
     let header = search("DEP_LZ4_INCLUDE", "lz4.h");
     let other = search("DEP_LZ4_ROOT", "b.h");
-    std::fs::write(format!("{out_dir}/lz4.h.seen"), header).expect("OUT_DIR/lz4.h.seen");
-    std::fs::write(format!("{out_dir}/b.h.seen"), other).expect("OUT_DIR/b.h.seen");
+    std::fs::write(format!("{out_dir}/lz4.h.seen"), header)
+        .unwrap_or_else(|e| panic!("OUT_DIR/lz4.h.seen: {e:?}"));
+    std::fs::write(format!("{out_dir}/b.h.seen"), other).unwrap_or_else(|e| panic!("OUT_DIR/b.h.seen: {e:?}"));
     println!("cargo::metadata=include={}", std::env::var("DEP_LZ4_INCLUDE").unwrap_or_default());
 }
 
@@ -94,13 +95,16 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
     let root = std::env::temp_dir().join(format!("blaze-n8-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
     for dir in ["package", "out", "shelf", "sdk/include", "work", "files"] {
-        std::fs::create_dir_all(root.join(dir)).expect("a test folder");
+        std::fs::create_dir_all(root.join(dir)).unwrap_or_else(|e| panic!("a test folder: {e:?}"));
     }
-    let root = root.canonicalize().expect("the folder's real path");
-    let text = |dir: &str| root.join(dir).to_str().expect("a UTF-8 temp path").to_owned();
+    let root = root.canonicalize().unwrap_or_else(|e| panic!("the folder's real path: {e:?}"));
+    let text = |dir: &str| root.join(dir).to_str().unwrap_or_else(|| panic!("a UTF-8 temp path")).to_owned();
     let (package, out, shelf, sdk, work, files) = (text("package"), text("out"), text("shelf"), text("sdk"), text("work"), text("files"));
-    let exe = std::env::current_exe().expect("the test binary").canonicalize().expect("its real path");
-    let exe = exe.to_str().expect("a UTF-8 path").to_owned();
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|e| panic!("the test binary: {e:?}"))
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("its real path: {e:?}"));
+    let exe = exe.to_str().unwrap_or_else(|| panic!("a UTF-8 path")).to_owned();
 
     let lz4 = producer();
     let producers = [("lz4", &lz4)];
@@ -118,9 +122,10 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
         above: 0,
         limits: bstd::io::Limits::USUAL,
     })
-    .expect("native root world");
-    let fs_root = io.need_fs().expect("fs").root();
-    let work_dir = blaze_proc_macro::record::subdir_for_abs(&fs_root, &work).expect("work dir");
+    .unwrap_or_else(|e| panic!("native root world: {e:?}"));
+    let fs_root = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
+    let work_dir = blaze_proc_macro::record::subdir_for_abs(&fs_root, &work)
+        .unwrap_or_else(|e| panic!("work dir: {e:?}"));
     let (values, reads, shown): (std::vec::Vec<std::string::String>, std::vec::Vec<std::string::String>, std::vec::Vec<(std::string::String, std::string::String)>) = if resolved {
         let laid = lay(&work_dir, &work, "deps/k", &producers, &deps, alloc).unwrap_or_else(|e| panic!("{e}"));
         (
@@ -186,7 +191,10 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
     // The file the script left is a stored file of the record: its bytes are in the file area
     // under its digest, read here (before the folder goes) as a reader of the record would.
     let file = match &ran {
-        Ok(ran) => ran.outputs.stored_file("lz4.h.seen").map(|stored| std::fs::read(format!("{files}/{}", blaze_hex::Hex(&stored.sha256))).expect("the stored file in the area")).unwrap_or_default(),
+        Ok(ran) => ran.outputs.stored_file("lz4.h.seen").map(|stored| {
+            std::fs::read(format!("{files}/{}", blaze_hex::Hex(&stored.sha256)))
+                .unwrap_or_else(|e| panic!("the stored file in the area: {e:?}"))
+        }).unwrap_or_default(),
         Err(_) => std::vec::Vec::new(),
     };
     _ = std::fs::remove_dir_all(&root);

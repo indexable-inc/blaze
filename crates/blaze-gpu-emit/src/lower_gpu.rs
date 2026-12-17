@@ -15,7 +15,7 @@ use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
 use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteTileAnnotation, FusedSink,
     FusedStage, GpuBuiltinKind, MonoidOp, NodeId, NodeKind, NumericPolicy, RangeU32, RegionId,
-    ScalarTy, Shape, UnaryOp, ValDef, ValId,
+    ScalarTy, Shape, UnaryOp, ValId,
 };
 
 /// Target GPU shading language.
@@ -62,7 +62,7 @@ impl MslTargetVersion {
 }
 
 /// Options controlling direct structured MSL/WGSL/SPIR-V emission.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct GpuEmitOpts<'a> {
     /// Entry-point function name override (if `None`, uses the AIR function's own name).
     pub entry_name: Option<&'a str>,
@@ -123,6 +123,8 @@ impl Default for GpuEmitOpts<'_> {
 /// Typed error returned by [`emit_msl`] and [`emit_wgsl`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LowerGpuError {
+    /// Backend scratch or output storage could not be allocated.
+    Allocation(blaze_own::AllocFailure),
     /// Verification proof belongs to different AIR module contents.
     ProofMismatch,
     /// Function index is out of bounds.
@@ -144,6 +146,7 @@ impl LowerGpuError {
     #[inline]
     pub const fn describe(&self) -> &'static str {
         match *self {
+            Self::Allocation(_) => "AIR->GPU: backend allocation failed",
             Self::ProofMismatch => "GPU AIR proof does not match module contents",
             Self::InvalidFuncIndex { .. } => "AIR->GPU: invalid function index",
             Self::UnfusedStreamNode { .. } => {
@@ -180,7 +183,7 @@ pub enum CoopBridgeOp {
 }
 
 /// One detected [`NodeKind::Tile`] matmul stage inside a chained AIR pipeline.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct CoopMatmulStage {
     pub tile_node: NodeId,
     pub m: u32,
@@ -205,7 +208,7 @@ impl CoopMatmulStage {
 
 /// Detected chained AIR matmul-bridge-matmul pipeline eligible for Metal 4.1 register-resident
 /// `cooperative_tensor` chaining (`is_compatible_as_left_input` + `get_left_input_cooperative_tensor`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct CoopMatmulChain {
     pub stage_count: usize,
     pub stages: [CoopMatmulStage; MAX_COOP_CHAIN_STAGES],
@@ -233,222 +236,28 @@ fn extract_elem_scalar(ty: AirGpuTy) -> Option<ScalarTy> {
     }
 }
 
-#[inline]
-fn is_zero_f32_node(module: &AirGpuModule, v: ValId) -> bool {
-    let Some(ValDef::NodeOutput { node, .. }) = module.val_defs().get(v.index()).copied() else {
-        return false;
-    };
-    matches!(module.node_kind(node), Some(NodeKind::ConstF32(0)))
-}
-
-#[inline]
-fn const_f32_bits(module: &AirGpuModule, v: ValId) -> Option<u32> {
-    let ValDef::NodeOutput { node, .. } = module.val_defs().get(v.index()).copied()? else {
+/// A pointwise Map cannot express a normalized row softmax. Match the actual
+/// result dataflow, since an unrelated zero or exp in the region proves nothing.
+fn classify_map_bridge_region(module: &AirGpuModule, body_region: RegionId) -> Option<CoopBridgeOp> {
+    let &[param] = module.region_params(body_region) else { return None };
+    let &[result] = module.region_results(body_region) else { return None };
+    let nodes = module.region_nodes(body_region);
+    if nodes.is_empty() && param == result {
+        return Some(CoopBridgeOp::Identity);
+    }
+    let &[zero, max] = nodes else { return None };
+    let NodeKind::ConstF32(0) = module.node_kind(zero)? else { return None };
+    let NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } = module.node_kind(max)? else {
         return None;
     };
-    match module.node_kind(node)? {
-        NodeKind::ConstF32(bits) => Some(bits),
-        NodeKind::ConstI32(_)
-        | NodeKind::ConstU32(_)
-        | NodeKind::ConstI64(_)
-        | NodeKind::ConstBool(_)
-        | NodeKind::Unary { .. }
-        | NodeKind::Binary { .. }
-        | NodeKind::Select { .. }
-        | NodeKind::Load { .. }
-        | NodeKind::Store { .. }
-        | NodeKind::AtomicAddU32 { .. }
-        | NodeKind::AtomicMinU32 { .. }
-        | NodeKind::AtomicAddU64 { .. }
-        | NodeKind::AtomicMinU64 { .. }
-        | NodeKind::AtomicCasU32 { .. }
-        | NodeKind::SoaField { .. }
-        | NodeKind::GpuThreadId { .. }
-        | NodeKind::GpuBuiltin { .. }
-        | NodeKind::Barrier { .. }
-        | NodeKind::If { .. }
-        | NodeKind::Switch { .. }
-        | NodeKind::For { .. }
-        | NodeKind::While { .. }
-        | NodeKind::Source { .. }
-        | NodeKind::Map { .. }
-        | NodeKind::Filter { .. }
-        | NodeKind::Zip { .. }
-        | NodeKind::Reduce { .. }
-        | NodeKind::Scan { .. }
-        | NodeKind::Tile { .. }
-        | NodeKind::MatMulTile { .. }
-        | NodeKind::AttentionTile { .. }
-        | NodeKind::FusedPipeline { .. } => None,
-    }
-}
-
-/// Inspects a pure `Map` body region to classify a register-resident bridge (`Relu` or
-/// `ScaleSoftmax`, or `Identity`).
-fn classify_map_bridge_region(module: &AirGpuModule, body_region: RegionId) -> CoopBridgeOp {
-    let mut has_relu = false;
-    let mut has_exp = false;
-    let mut scale_bits = 1.0_f32.to_bits();
-
-    for &nid in module.region_nodes(body_region) {
-        let Some(kind) = module.node_kind(nid) else {
-            continue;
-        };
-        match kind {
-            NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } => {
-                if is_zero_f32_node(module, lhs) || is_zero_f32_node(module, rhs) {
-                    has_relu = true;
-                }
-            }
-            NodeKind::Select { if_true, if_false, .. } => {
-                if is_zero_f32_node(module, if_true) || is_zero_f32_node(module, if_false) {
-                    has_relu = true;
-                }
-            }
-            NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs } => {
-                if let Some(bits) =
-                    const_f32_bits(module, rhs).or_else(|| const_f32_bits(module, lhs))
-                {
-                    scale_bits = bits;
-                }
-            }
-            NodeKind::Unary { op: UnaryOp::Exp, .. } => {
-                has_exp = true;
-            }
-            NodeKind::ConstI32(_)
-            | NodeKind::ConstU32(_)
-            | NodeKind::ConstI64(_)
-            | NodeKind::ConstF32(_)
-            | NodeKind::ConstBool(_)
-            | NodeKind::Unary { .. }
-            | NodeKind::Binary { .. }
-            | NodeKind::Load { .. }
-            | NodeKind::Store { .. }
-            | NodeKind::AtomicAddU32 { .. }
-            | NodeKind::AtomicMinU32 { .. }
-            | NodeKind::AtomicAddU64 { .. }
-            | NodeKind::AtomicMinU64 { .. }
-            | NodeKind::AtomicCasU32 { .. }
-            | NodeKind::SoaField { .. }
-            | NodeKind::GpuThreadId { .. }
-            | NodeKind::GpuBuiltin { .. }
-            | NodeKind::Barrier { .. }
-            | NodeKind::If { .. }
-            | NodeKind::Switch { .. }
-            | NodeKind::For { .. }
-            | NodeKind::While { .. }
-            | NodeKind::Source { .. }
-            | NodeKind::Map { .. }
-            | NodeKind::Filter { .. }
-            | NodeKind::Zip { .. }
-            | NodeKind::Reduce { .. }
-            | NodeKind::Scan { .. }
-            | NodeKind::Tile { .. }
-            | NodeKind::MatMulTile { .. }
-            | NodeKind::AttentionTile { .. }
-            | NodeKind::FusedPipeline { .. } => {}
-        }
-    }
-
-    if has_exp {
-        CoopBridgeOp::ScaleSoftmax { scale_bits }
-    } else if has_relu {
-        CoopBridgeOp::Relu
+    let z = module.first_output(zero)?;
+    if module.first_output(max)? == result
+        && ((lhs == param && rhs == z) || (lhs == z && rhs == param))
+    {
+        Some(CoopBridgeOp::Relu)
     } else {
-        CoopBridgeOp::Identity
+        None
     }
-}
-
-/// Walks from a `Tile`'s `input` backwards through zero or more pure bridge nodes (`Map` / `Unary` /
-/// `Binary` / `Select`) until reaching `prev_out`, returning the classified [`CoopBridgeOp`].
-fn trace_chain_bridge(
-    module: &AirGpuModule,
-    mut cur: ValId,
-    prev_out: ValId,
-) -> Option<CoopBridgeOp> {
-    let mut bridge = CoopBridgeOp::Identity;
-    for _ in 0..8 {
-        if cur == prev_out {
-            return Some(bridge);
-        }
-        let ValDef::NodeOutput { node, .. } = module.val_defs().get(cur.index()).copied()? else {
-            return None;
-        };
-        match module.node_kind(node)? {
-            NodeKind::Map { input, body_region } => {
-                let detected = classify_map_bridge_region(module, body_region);
-                if detected != CoopBridgeOp::Identity {
-                    bridge = detected;
-                }
-                cur = input;
-            }
-            NodeKind::Unary { op: UnaryOp::Exp, arg } => {
-                if !matches!(bridge, CoopBridgeOp::ScaleSoftmax { .. }) {
-                    bridge = CoopBridgeOp::ScaleSoftmax { scale_bits: 1.0_f32.to_bits() };
-                }
-                cur = arg;
-            }
-            NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } => {
-                if is_zero_f32_node(module, rhs) {
-                    bridge = CoopBridgeOp::Relu;
-                    cur = lhs;
-                } else if is_zero_f32_node(module, lhs) {
-                    bridge = CoopBridgeOp::Relu;
-                    cur = rhs;
-                } else {
-                    return None;
-                }
-            }
-            NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs } => {
-                if let Some(bits) = const_f32_bits(module, rhs) {
-                    if matches!(bridge, CoopBridgeOp::ScaleSoftmax { .. }) {
-                        bridge = CoopBridgeOp::ScaleSoftmax { scale_bits: bits };
-                    }
-                    cur = lhs;
-                } else if let Some(bits) = const_f32_bits(module, lhs) {
-                    if matches!(bridge, CoopBridgeOp::ScaleSoftmax { .. }) {
-                        bridge = CoopBridgeOp::ScaleSoftmax { scale_bits: bits };
-                    }
-                    cur = rhs;
-                } else {
-                    return None;
-                }
-            }
-            NodeKind::ConstI32(_)
-            | NodeKind::ConstU32(_)
-            | NodeKind::ConstI64(_)
-            | NodeKind::ConstF32(_)
-            | NodeKind::ConstBool(_)
-            | NodeKind::Unary { .. }
-            | NodeKind::Binary { .. }
-            | NodeKind::Select { .. }
-            | NodeKind::Load { .. }
-            | NodeKind::Store { .. }
-            | NodeKind::AtomicAddU32 { .. }
-            | NodeKind::AtomicMinU32 { .. }
-            | NodeKind::AtomicAddU64 { .. }
-            | NodeKind::AtomicMinU64 { .. }
-            | NodeKind::AtomicCasU32 { .. }
-            | NodeKind::SoaField { .. }
-            | NodeKind::GpuThreadId { .. }
-            | NodeKind::GpuBuiltin { .. }
-            | NodeKind::Barrier { .. }
-            | NodeKind::If { .. }
-            | NodeKind::Switch { .. }
-            | NodeKind::For { .. }
-            | NodeKind::While { .. }
-            | NodeKind::Source { .. }
-            | NodeKind::Filter { .. }
-            | NodeKind::Zip { .. }
-            | NodeKind::Reduce { .. }
-            | NodeKind::Scan { .. }
-            | NodeKind::Tile { .. }
-            | NodeKind::MatMulTile { .. }
-            | NodeKind::AttentionTile { .. }
-            | NodeKind::FusedPipeline { .. } => return None,
-        }
-    }
-    None
 }
 
 /// Detects a chained AIR `Tile` matmul-bridge-matmul pipeline (`len >= 2`) in function `func_idx`
@@ -462,24 +271,34 @@ pub fn detect_coop_matmul_chain(
 
     let mut stages = [CoopMatmulStage::EMPTY; MAX_COOP_CHAIN_STAGES];
     let mut stage_count = 0usize;
-    let mut prev_out: Option<ValId> = None;
-
-    for &nid in root_nodes {
-        if matches!(
-            module.node_kind(nid),
-            Some(
-                NodeKind::MatMulTile { .. }
-                    | NodeKind::AttentionTile { .. }
-                    | NodeKind::Tile { cute_tile: Some(_), .. }
-            )
-        ) {
+    // This specialized kernel implements exactly one input stream, its Tile
+    // chain, and one output. Never discard unrelated AIR effects or results.
+    let (&source, tail) = root_nodes.split_first()?;
+    let NodeKind::Source { elem: ScalarTy::F32, .. } = module.node_kind(source)? else {
+        return None;
+    };
+    let &[mut current, state] = module.node_outputs(source) else { return None };
+    let mut bridge_pending = false;
+    for &nid in tail {
+        let kind = module.node_kind(nid)?;
+        if let NodeKind::Map { input, body_region } = kind {
+            if bridge_pending || stage_count == 0 || input != current {
+                return None;
+            }
+            stages.get_mut(stage_count - 1)?.bridge_after =
+                classify_map_bridge_region(module, body_region)?;
+            current = module.first_output(nid)?;
+            bridge_pending = true;
+            continue;
+        }
+        let NodeKind::Tile { input, tile_m, tile_n, tile_k, cute_tile: None, body_region } = kind
+        else {
+            return None;
+        };
+        if input != current || !module.region_nodes(body_region).is_empty() {
             return None;
         }
-        let Some(NodeKind::Tile { input, tile_m, tile_n, tile_k, cute_tile: None, .. }) =
-            module.node_kind(nid)
-        else {
-            continue;
-        };
+        bridge_pending = false;
         let m = u32::from(tile_m);
         let n = u32::from(tile_n);
         let k = u32::from(tile_k);
@@ -489,25 +308,17 @@ pub fn detect_coop_matmul_chain(
         let in_elem = module.val_ty(input).and_then(extract_elem_scalar)?;
         let out_val = module.first_output(nid)?;
         let out_elem = module.val_ty(out_val).and_then(extract_elem_scalar)?;
-        if !matches!(in_elem, ScalarTy::F32 | ScalarTy::I32)
-            || !matches!(out_elem, ScalarTy::F32 | ScalarTy::I32)
-        {
+        // This AIR path uses the same type for both operands. MPP accepts
+        // i32 as an i8 product destination, never as the next left operand.
+        if in_elem != ScalarTy::F32 || out_elem != ScalarTy::F32 {
             return None;
         }
 
-        if let Some(p_out) = prev_out {
-            let bridge = trace_chain_bridge(module, input, p_out)?;
-            if stage_count == 0 || stage_count >= MAX_COOP_CHAIN_STAGES {
-                return None;
-            }
-            let prev = stages.get_mut(stage_count - 1)?;
-            // Direct left-input handoff requires matching M and stage[s-1].N == stage[s].K.
+        if stage_count != 0 {
+            let prev = stages.get(stage_count - 1)?;
             if prev.m != m || prev.n != k {
                 return None;
             }
-            prev.bridge_after = bridge;
-        } else if stage_count >= MAX_COOP_CHAIN_STAGES {
-            return None;
         }
 
         let slot = stages.get_mut(stage_count)?;
@@ -521,25 +332,16 @@ pub fn detect_coop_matmul_chain(
             bridge_after: CoopBridgeOp::Identity,
         };
         stage_count += 1;
-        prev_out = Some(out_val);
+        current = out_val;
     }
 
-    if stage_count < 2 {
+    if stage_count < 2 || bridge_pending
+        || module.region_results(func.root_region) != &[current, state]
+    {
         return None;
     }
 
     Some(CoopMatmulChain { stage_count, stages })
-}
-
-#[inline]
-fn msl_coop_elem_name(ty: ScalarTy) -> Result<&'static str, LowerGpuError> {
-    match ty {
-        ScalarTy::F32 => Ok("float"),
-        ScalarTy::I32 => Ok("int"),
-        other => {
-            Err(LowerGpuError::UnsupportedType { ty: other, target: "MSL 4.1 cooperative_tensor" })
-        }
-    }
 }
 
 /// Emits a live Metal 4.1 (`-std=metal4.1`) direct-chained `cooperative_tensor` kernel from a
@@ -575,19 +377,13 @@ pub fn emit_msl41_coop_chain(
         let n = module.func_name(&func);
         if n.is_empty() { "air_msl41_coop_chain" } else { n }
     });
+    if !crate::valid_gpu_identifier(entry_name) {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "AIR->GPU: invalid kernel entry identifier",
+        });
+    }
+
     let stages = chain.stages();
-    let Some(&first) = stages.first() else {
-        return Err(LowerGpuError::UnsupportedMslCoopChain {
-            what: "chained AIR Tile matmul pipeline has no stages",
-        });
-    };
-    let Some(&last) = stages.last() else {
-        return Err(LowerGpuError::UnsupportedMslCoopChain {
-            what: "chained AIR Tile matmul pipeline has no stages",
-        });
-    };
-    let first_in_ty = msl_coop_elem_name(first.input_elem)?;
-    let last_out_ty = msl_coop_elem_name(last.output_elem)?;
     let has_softmax =
         stages.iter().any(|st| matches!(st.bridge_after, CoopBridgeOp::ScaleSoftmax { .. }));
 
@@ -604,17 +400,12 @@ pub fn emit_msl41_coop_chain(
     out.push_str("kernel void ");
     out.push_str(entry_name);
     out.push_str("(\n");
-    out.push_str("    tensor<device ");
-    out.push_str(first_in_ty);
-    out.push_str(", dextents<int32_t, 2>> t_lhs [[buffer(0)]],\n");
+    out.push_str("    tensor<device float, dextents<int32_t, 2>> t_lhs [[buffer(0)]],\n");
 
     let mut buf_slot = 1u32;
     let mut rhs_idx_u32 = 0u32;
-    for st in stages.iter() {
-        let rhs_ty = msl_coop_elem_name(st.input_elem)?;
-        out.push_str("    tensor<device ");
-        out.push_str(rhs_ty);
-        out.push_str(", dextents<int32_t, 2>> t_rhs_");
+    for _ in stages.iter() {
+        out.push_str("    tensor<device float, dextents<int32_t, 2>> t_rhs_");
         push_u32(&mut out, rhs_idx_u32);
         out.push_str(" [[buffer(");
         push_u32(&mut out, buf_slot);
@@ -623,9 +414,7 @@ pub fn emit_msl41_coop_chain(
         rhs_idx_u32 += 1;
     }
 
-    out.push_str("    tensor<device ");
-    out.push_str(last_out_ty);
-    out.push_str(", dextents<int32_t, 2>> t_out [[buffer(");
+    out.push_str("    tensor<device float, dextents<int32_t, 2>> t_out [[buffer(");
     push_u32(&mut out, buf_slot);
     out.push_str(")]],\n");
     buf_slot += 1;
@@ -643,7 +432,7 @@ pub fn emit_msl41_coop_chain(
     for (idx, st) in stages.iter().enumerate() {
         let idx_u32 = stage_idx_u32;
         stage_idx_u32 += 1;
-        let acc_ty = msl_coop_elem_name(st.output_elem)?;
+        let acc_ty = "float";
         out.push_str("    constexpr auto _bz_desc_");
         push_u32(&mut out, idx_u32);
         out.push_str(" = mpp::tensor_ops::matmul2d_descriptor(\n        ");
@@ -657,7 +446,7 @@ pub fn emit_msl41_coop_chain(
         );
         out.push_str("    mpp::tensor_ops::matmul2d<_bz_desc_");
         push_u32(&mut out, idx_u32);
-        out.push_str(", mpp::tensor_ops::execution_simdgroup> _bz_mm_");
+        out.push_str(", metal::execution_simdgroup> _bz_mm_");
         push_u32(&mut out, idx_u32);
         out.push_str(";\n");
 
@@ -668,18 +457,18 @@ pub fn emit_msl41_coop_chain(
             out.push_str("    _bz_mm_0.run(t_lhs, t_rhs_0, _bz_ct_0);\n");
         } else {
             let prev_u32 = idx_u32 - 1;
-            out.push_str("    static_assert(_bz_mm_");
+            // MPP's compatibility query is a runtime predicate. The three
+            // operand types cannot be deduced from the producer tensor.
+            out.push_str("    if (!_bz_mm_");
             push_u32(&mut out, idx_u32);
-            out.push_str(".is_compatible_as_left_input(_bz_ct_");
+            out.push_str(".is_compatible_as_left_input<float, float, float>(_bz_ct_");
             push_u32(&mut out, prev_u32);
-            out.push_str(
-                "), \"Metal 4.1 direct cooperative_tensor handoff requires layout compatibility\");\n",
-            );
+            out.push_str(")) { return; }\n");
             out.push_str("    auto _bz_ct_left_");
             push_u32(&mut out, idx_u32);
             out.push_str(" = _bz_mm_");
             push_u32(&mut out, idx_u32);
-            out.push_str(".get_left_input_cooperative_tensor(_bz_ct_");
+            out.push_str(".get_left_input_cooperative_tensor<float, float, float>(_bz_ct_");
             push_u32(&mut out, prev_u32);
             out.push_str(");\n");
             out.push_str("    auto _bz_ct_");
@@ -714,76 +503,16 @@ pub fn emit_msl41_coop_chain(
                     out.push_str(".get_capacity(); ++_bz_i) {\n");
                     out.push_str("        _bz_ct_");
                     push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i] = metal::max(_bz_ct_");
+                    out.push_str("[_bz_i] = metal::fmax(_bz_ct_");
                     push_u32(&mut out, idx_u32);
                     out.push_str("[_bz_i], ");
                     out.push_str(acc_ty);
                     out.push_str("(0));\n    }\n");
                 }
                 CoopBridgeOp::ScaleSoftmax { scale_bits } => {
-                    let scale_f = f32::from_bits(scale_bits);
-                    out.push_str("    float _bz_local_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = -INFINITY;\n");
-                    out.push_str("    for (int _bz_i = 0; _bz_i < _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(".get_capacity(); ++_bz_i) {\n");
-                    out.push_str("        float _bz_s = float(_bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i]) * (_bz_scale * ");
-                    push_f32_lit(&mut out, scale_f, GpuLang::Msl);
-                    out.push_str(");\n");
-                    out.push_str("        _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i] = ");
-                    out.push_str(acc_ty);
-                    out.push_str("(_bz_s);\n");
-                    out.push_str("        _bz_local_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = metal::max(_bz_local_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(", _bz_s);\n    }\n");
-                    out.push_str("    float _bz_row_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = simd_max(_bz_local_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(");\n");
-                    out.push_str("    float _bz_local_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = 0.0f;\n");
-                    out.push_str("    for (int _bz_i = 0; _bz_i < _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(".get_capacity(); ++_bz_i) {\n");
-                    out.push_str("        float _bz_e = metal::exp(float(_bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i]) - _bz_row_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(");\n");
-                    out.push_str("        _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i] = ");
-                    out.push_str(acc_ty);
-                    out.push_str("(_bz_e);\n");
-                    out.push_str("        _bz_local_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" += _bz_e;\n    }\n");
-                    out.push_str("    float _bz_inv_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = 1.0f / simd_sum(_bz_local_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(");\n");
-                    out.push_str("    for (int _bz_i = 0; _bz_i < _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(".get_capacity(); ++_bz_i) {\n");
-                    out.push_str("        _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i] = ");
-                    out.push_str(acc_ty);
-                    out.push_str("(float(_bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i]) * _bz_inv_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(");\n    }\n");
+                    crate::msl_coop::emit_row_softmax(
+                        &mut out, Some(idx_u32), acc_ty, Some(scale_bits),
+                    );
                 }
             }
         }
@@ -841,6 +570,7 @@ enum EmitFinish {
         node_outputs: RangeU32,
     },
     SwitchArm {
+        selector: ScalarTy,
         arms: RangeU32,
         next_arm: usize,
         default_region: RegionId,
@@ -871,6 +601,12 @@ struct EmitFrame {
     finish: EmitFinish,
 }
 
+fn required_output(outs: &[ValId]) -> Result<ValId, LowerGpuError> {
+    outs.first().copied().ok_or(LowerGpuError::UnsupportedOperation {
+        what: "AIR->GPU: missing node output",
+    })
+}
+
 fn emit_gpu(
     module: &AirGpuModule,
     verified: &VerifiedGpuAir,
@@ -892,8 +628,21 @@ fn emit_gpu(
         let n = module.func_name(&func);
         if n.is_empty() { "air_kernel" } else { n }
     });
+    if !crate::valid_gpu_identifier(entry_name) {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "AIR->GPU: invalid kernel entry identifier",
+        });
+    }
+
     let root = func.root_region;
     let root_params = module.region_params(root);
+    // Both ABIs allocate at most one binding per parameter. The WGSL root
+    // uniform replaces at least one scalar binding when present.
+    if u32::try_from(root_params.len()).is_err() {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "AIR->GPU: parameter count exceeds 32-bit binding space",
+        });
+    }
     let used_builtins = scan_used_gpu_builtins(module, root)?;
 
     // Kernel entry points return void. Tensor intermediates must reach an explicit Store;
@@ -936,7 +685,10 @@ fn emit_gpu(
                     what: "AIR->GPU: kernel argument requires a scalar, native vector, tensor or buffer pointer",
                 });
             }
-            None | Some(
+            None => return Err(LowerGpuError::UnsupportedOperation {
+                what: "AIR->GPU: missing kernel parameter type",
+            }),
+            Some(
                 AirGpuTy::Unit | AirGpuTy::State | AirGpuTy::Scalar(_)
                 | AirGpuTy::VecN { .. } | AirGpuTy::Tensor { .. }
                 | AirGpuTy::Ptr { space: AddrSpace::Global | AddrSpace::Uniform | AddrSpace::Constant, .. },
@@ -1231,13 +983,21 @@ fn emit_gpu(
                     ) => {}
                 }
             }
-            let wg = if func.is_gpu_kernel { func.workgroup_size } else { opts.workgroup_size };
+            let [x, y, z] =
+                if func.is_gpu_kernel { func.workgroup_size } else { opts.workgroup_size };
+            if x == 0 || y == 0 || z == 0
+                || x.checked_mul(y).and_then(|xy| xy.checked_mul(z)).is_none()
+            {
+                return Err(LowerGpuError::UnsupportedOperation {
+                    what: "AIR->WGSL: workgroup size must be nonzero and fit in u32",
+                });
+            }
             out.push_str("\n@compute @workgroup_size(");
-            push_u32(&mut out, wg[0].max(1));
+            push_u32(&mut out, x);
             out.push_str(", ");
-            push_u32(&mut out, wg[1].max(1));
+            push_u32(&mut out, y);
             out.push_str(", ");
-            push_u32(&mut out, wg[2].max(1));
+            push_u32(&mut out, z);
             out.push_str(")\nfn ");
             out.push_str(entry_name);
             out.push_str("(@builtin(global_invocation_id) gid: vec3<u32>");
@@ -1288,10 +1048,10 @@ fn emit_gpu(
 
         if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
-            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
-            let outs = module.node_outputs(nid);
-            let out_range =
-                module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
+            let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
+            let out_range = module.node_output_ranges().get(nid.index()).copied()
+                .ok_or(LowerGpuError::ProofMismatch)?;
+            let outs = module.val_slice(out_range);
 
             match kind {
                 NodeKind::If { cond, inputs, then_region, else_region } => {
@@ -1327,6 +1087,11 @@ fn emit_gpu(
                 }
 
                 NodeKind::Switch { scrutinee, inputs, arms, default_region } => {
+                    let selector = module.val_ty(scrutinee).and_then(AirGpuTy::scalar)
+                        .ok_or(LowerGpuError::UnsupportedOperation {
+                            what: "AIR->GPU: expected scalar switch selector",
+                        })?;
+                    lang_scalar(lang, selector)?;
                     emit_output_decls(module, &mut out, outs, indent, lang)?;
                     push_indent(&mut out, indent);
                     out.push_str("switch (");
@@ -1339,9 +1104,7 @@ fn emit_gpu(
                     }
                     if let Some(&first_arm) = arm_slice.first() {
                         push_indent(&mut out, indent + 1);
-                        out.push_str("case ");
-                        push_u64(&mut out, first_arm.value);
-                        out.push_str(lang_case_open(lang));
+                        emit_case_open(&mut out, lang, selector, first_arm.value);
                         emit_region_param_bindings(
                             module,
                             &mut out,
@@ -1356,6 +1119,7 @@ fn emit_gpu(
                                 next_node: 0,
                                 indent: indent + 2,
                                 finish: EmitFinish::SwitchArm {
+                                    selector,
                                     arms,
                                     next_arm: 1,
                                     default_region,
@@ -1407,10 +1171,12 @@ fn emit_gpu(
                         }
                     }
 
-                    let bp = module.region_params(body_region);
-                    let iv_val = bp[0];
-                    let iv_scalar =
-                        module.val_ty(iv_val).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
+                    let (&iv_val, carried) = module.region_params(body_region).split_first()
+                        .ok_or(LowerGpuError::UnsupportedOperation {
+                            what: "AIR->GPU: missing loop induction parameter",
+                        })?;
+                    let iv_scalar = module.val_ty(iv_val).and_then(AirGpuTy::scalar)
+                        .ok_or(LowerGpuError::ProofMismatch)?;
                     let iv_ty_s = lang_scalar(lang, iv_scalar)?;
 
                     push_indent(&mut out, indent);
@@ -1458,7 +1224,7 @@ fn emit_gpu(
                     }
 
                     // Bind body's carried params to the loop output variables.
-                    for (&p, &ov) in bp[1..].iter().zip(outs.iter()) {
+                    for (&p, &ov) in carried.iter().zip(outs.iter()) {
                         if let Some(s) = module.val_ty(p).and_then(register_ty) {
                             emit_const_alias(&mut out, indent + 1, lang, s, p, ov)?;
                         }
@@ -1517,7 +1283,7 @@ fn emit_gpu(
                         nid,
                         lhs,
                         rhs,
-                        outs[0],
+                        required_output(outs)?,
                         m,
                         n,
                         k,
@@ -1531,8 +1297,8 @@ fn emit_gpu(
                     q, k, v, seq_len, head_dim, causal, scale_bits, ..
                 } => {
                     emit_attention_tile(
-                        module, &mut out, nid, q, k, v, outs[0], seq_len, head_dim, causal,
-                        scale_bits, indent, lang,
+                        module, &mut out, nid, q, k, v, required_output(outs)?, seq_len,
+                        head_dim, causal, scale_bits, indent, lang,
                     )?;
                 }
 
@@ -1640,7 +1406,9 @@ fn emit_gpu(
                     out.push_str("}\n");
                 }
 
-                EmitFinish::SwitchArm { arms, next_arm, default_region, inputs, node_outputs } => {
+                EmitFinish::SwitchArm {
+                    selector, arms, next_arm, default_region, inputs, node_outputs,
+                } => {
                     emit_assign_results(
                         module,
                         &mut out,
@@ -1658,9 +1426,7 @@ fn emit_gpu(
                     let arm_slice = module.switch_arm_slice(arms);
                     if let Some(&arm) = arm_slice.get(next_arm) {
                         push_indent(&mut out, frame.indent - 1);
-                        out.push_str("case ");
-                        push_u64(&mut out, arm.value);
-                        out.push_str(lang_case_open(lang));
+                        emit_case_open(&mut out, lang, selector, arm.value);
                         emit_region_param_bindings(
                             module,
                             &mut out,
@@ -1675,6 +1441,7 @@ fn emit_gpu(
                                 next_node: 0,
                                 indent: frame.indent,
                                 finish: EmitFinish::SwitchArm {
+                                    selector,
                                     arms,
                                     next_arm: next_arm + 1,
                                     default_region,
@@ -1738,7 +1505,12 @@ fn emit_gpu(
                 EmitFinish::WhileCond { body_region, node_outputs } => {
                     push_indent(&mut out, frame.indent);
                     out.push_str("if (!(");
-                    push_val(&mut out, results[0]);
+                    let [condition] = results else {
+                        return Err(LowerGpuError::UnsupportedOperation {
+                            what: "AIR->GPU: while condition requires one result",
+                        });
+                    };
+                    push_val(&mut out, *condition);
                     out.push_str(")) { break; }\n");
                     let outs = module.val_slice(node_outputs);
                     for (&p, &ov) in module.region_params(body_region).iter().zip(outs.iter()) {
@@ -1790,31 +1562,24 @@ fn tensor_storage(ty: AirGpuTy) -> Result<TensorStorage, LowerGpuError> {
             what: "AIR->GPU: tensor storage exceeds 32-bit indexing",
         });
     };
+    let [rows, cols, _, _] = shape.dims;
     let len = if let Some(t) = tile {
-        if shape.rank != 2
-            || t.layout.rank != 2
-            || t.layout.shape[0] != shape.dims[0]
-            || t.layout.shape[1] != shape.dims[1]
-        {
+        let [tile_rows, tile_cols, _, _] = t.layout.shape;
+        if shape.rank != 2 || t.layout.rank != 2 || tile_rows != rows || tile_cols != cols {
             return Err(LowerGpuError::UnsupportedOperation {
                 what: "AIR->GPU: CuTe tensor storage requires a matching rank-two layout",
             });
         }
-        let max_offset = (shape.dims[0] - 1).checked_mul(t.layout.stride[0]).and_then(|r| {
-            (shape.dims[1] - 1).checked_mul(t.layout.stride[1]).and_then(|c| r.checked_add(c))
+        let [rs, cs, _, _] = t.layout.stride;
+        let max_offset = (rows - 1).checked_mul(rs).and_then(|r| {
+            (cols - 1).checked_mul(cs).and_then(|c| r.checked_add(c))
         });
         let Some(mut max_offset) = max_offset else {
             return Err(LowerGpuError::UnsupportedOperation {
                 what: "AIR->GPU: CuTe layout offsets overflow 32-bit indexing",
             });
         };
-        if let Some(sw) = t.swizzle
-            && sw.bits > 0
-            && sw.shift > 0
-            && sw.bits < 32
-            && sw.base < 32
-            && u32::from(sw.base) + u32::from(sw.shift) < 32
-        {
+        if let Some(sw) = t.swizzle.filter(active_swizzle) {
             // A conservative upper bound for every XOR-swizzled in-bounds address.
             max_offset |= ((1u32 << sw.bits) - 1) << sw.base;
         }
@@ -1828,7 +1593,7 @@ fn tensor_storage(ty: AirGpuTy) -> Result<TensorStorage, LowerGpuError> {
     } else {
         dense_len
     };
-    Ok(TensorStorage { elem, len, cols: shape.dims[1], tile })
+    Ok(TensorStorage { elem, len, cols, tile })
 }
 
 fn matrix_storage(
@@ -1903,8 +1668,10 @@ fn emit_matrix_offset(
     row: TensorCoord<'_>,
     col: TensorCoord<'_>,
 ) using alloc: Alloc<'_> {
-    let (rs, cs) =
-        storage.tile.map_or((storage.cols, 1), |t| (t.layout.stride[0], t.layout.stride[1]));
+    let (rs, cs) = storage.tile.map_or((storage.cols, 1), |t| {
+        let [rs, cs, _, _] = t.layout.stride;
+        (rs, cs)
+    });
     out.push_str("(");
     emit_tensor_coord(out, row);
     out.push_str(" * ");
@@ -1914,6 +1681,10 @@ fn emit_matrix_offset(
     out.push_str(" * ");
     push_u32(out, cs);
     out.push_str("u)");
+}
+
+fn active_swizzle(sw: &crate::gpu::CuteSwizzleAnnotation) -> bool {
+    sw.bits > 0 && sw.bits < 32 && sw.shift > 0 && u32::from(sw.base) + u32::from(sw.shift) < 32
 }
 
 fn emit_matrix_access(
@@ -1926,13 +1697,7 @@ fn emit_matrix_access(
     push_val(out, val);
     out.push_str("[");
     emit_matrix_offset(out, storage, row, col);
-    if let Some(sw) = storage.tile.and_then(|t| t.swizzle)
-        && sw.bits > 0
-        && sw.shift > 0
-        && sw.bits < 32
-        && sw.base < 32
-        && u32::from(sw.base) + u32::from(sw.shift) < 32
-    {
+    if let Some(sw) = storage.tile.and_then(|t| t.swizzle).filter(active_swizzle) {
         out.push_str(" ^ (((");
         emit_matrix_offset(out, storage, row, col);
         out.push_str(" >> ");
@@ -1961,8 +1726,8 @@ fn emit_tensor_output(
     let storage = tensor_storage(ty)?;
 
     if let Some(t) = storage.tile {
-        let (rs, cs) = (t.layout.stride[0], t.layout.stride[1]);
-        let (rows, cols) = (shape.dims[0], shape.dims[1]);
+        let [rs, cs, _, _] = t.layout.stride;
+        let [rows, cols, _, _] = shape.dims;
         let mut a = rs;
         let mut b = cs;
         while b != 0 {
@@ -2113,7 +1878,8 @@ fn emit_matmul_tile(
         if transpose_rhs { k } else { n },
     )?;
     let c = matrix_storage(module, dst, m, n)?;
-    let policy = module.node_policies()[node.index()];
+    let policy = module.node_policies().get(node.index()).copied()
+        .ok_or(LowerGpuError::ProofMismatch)?;
     let acc_ty = tensor_accumulator(policy, &[a.elem, b.elem], c.elem, lang)?;
     emit_tensor_output(module, out, dst, lang, indent)?;
     push_indent(out, indent);
@@ -2195,7 +1961,8 @@ fn emit_attention_tile(
     let ks = matrix_storage(module, k, seq_len, head_dim)?;
     let vs = matrix_storage(module, v, seq_len, head_dim)?;
     let ds = matrix_storage(module, dst, seq_len, head_dim)?;
-    let policy = module.node_policies()[node.index()];
+    let policy = module.node_policies().get(node.index()).copied()
+        .ok_or(LowerGpuError::ProofMismatch)?;
     let acc_ty = tensor_accumulator(policy, &[qs.elem, ks.elem, vs.elem], ds.elem, lang)?;
     emit_tensor_output(module, out, dst, lang, indent)?;
     push_indent(out, indent);
@@ -2214,13 +1981,19 @@ fn emit_attention_tile(
         out.push_str(" _bz_scores");
     }
     out.push_str(";\n");
+    if lang == GpuLang::Wgsl {
+        // Like ConstF32, materialize the bits before casting to avoid a non-finite
+        // constant expression at shader creation.
+        push_indent(out, indent + 2);
+        out.push_str("let _bz_neg_inf_bits = 0xff800000u;\n");
+    }
     emit_named_var(
         out,
         lang,
         indent + 2,
         "_bz_max",
         acc_ty,
-        if lang == GpuLang::Msl { "-INFINITY" } else { "bitcast<f32>(0xff800000u)" },
+        if lang == GpuLang::Msl { "-INFINITY" } else { "bitcast<f32>(_bz_neg_inf_bits)" },
     );
     emit_tensor_loop(out, lang, indent + 2, "_bz_j", seq_len);
     emit_causal_skip(out, indent + 3, causal);
@@ -2306,8 +2079,9 @@ fn emit_fused_pipeline(
     lang: GpuLang,
     fuel: bool,
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
-    let acc_val = outs[0];
-    let acc_scalar = module.val_ty(acc_val).and_then(AirGpuTy::scalar).unwrap_or(elem);
+    let acc_val = required_output(outs)?;
+    let acc_scalar = module.val_ty(acc_val).and_then(AirGpuTy::scalar)
+        .ok_or(LowerGpuError::ProofMismatch)?;
 
     // Initialize accumulator before the single fused loop.
     match sink {
@@ -2389,15 +2163,8 @@ fn emit_fused_pipeline(
     out.push_str("];\n");
 
     if let Some(rb) = rhs_buf {
-        let re = match module.val_ty(rb) {
-            Some(AirGpuTy::Ptr { elem: e, .. }) => e,
-            None
-            | Some(
-                AirGpuTy::Unit | AirGpuTy::Scalar(_) | AirGpuTy::VecN { .. }
-                | AirGpuTy::Tensor { .. } | AirGpuTy::State | AirGpuTy::Tuple { .. }
-                | AirGpuTy::Stream { .. } | AirGpuTy::ZippedStream { .. }
-                | AirGpuTy::Tile { .. },
-            ) => elem,
+        let Some(AirGpuTy::Ptr { elem: re, .. }) = module.val_ty(rb) else {
+            return Err(LowerGpuError::ProofMismatch);
         };
         let re_s = lang_scalar(lang, re)?;
         push_indent(out, body_indent);
@@ -2422,48 +2189,46 @@ fn emit_fused_pipeline(
         out.push_str("];\n");
     }
 
-    let mut open_filters = 0u32;
     let mut cur_indent = body_indent;
     let mut current = None;
 
     for &stage in module.fused_stage_slice(stages) {
+        let region = match stage {
+            FusedStage::Map { region }
+            | FusedStage::ZipMap { region }
+            | FusedStage::Filter { region } => region,
+        };
+        let (&p, rest) = module.region_params(region).split_first()
+            .ok_or(LowerGpuError::ProofMismatch)?;
+        let [result] = module.region_results(region) else {
+            return Err(LowerGpuError::ProofMismatch);
+        };
+        emit_fused_input(module, out, p, nid, current, cur_indent, lang)?;
+        if let FusedStage::ZipMap { .. } = stage {
+            let [rhs] = rest else {
+                return Err(LowerGpuError::ProofMismatch);
+            };
+            let ty = module.val_ty(*rhs).ok_or(LowerGpuError::ProofMismatch)?;
+            push_indent(out, cur_indent);
+            emit_decl_prefix(out, lang, lang_value_ty(lang, ty)?, *rhs, true);
+            out.push_str("f_rhs");
+            push_u32(out, nid.0);
+            out.push_str(";\n");
+        } else if !rest.is_empty() {
+            return Err(LowerGpuError::ProofMismatch);
+        }
+        emit_pure_region_stmts(module, out, region, cur_indent, lang)?;
         match stage {
-            FusedStage::Map { region } => {
-                let p = module.region_params(region)[0];
-                emit_fused_input(module, out, p, nid, current, cur_indent, lang)?;
-                emit_pure_region_stmts(module, out, region, cur_indent, lang)?;
-                current = Some(module.region_results(region)[0]);
-            }
-            FusedStage::ZipMap { region } => {
-                let ps = module.region_params(region);
-                emit_fused_input(module, out, ps[0], nid, current, cur_indent, lang)?;
-
-                let p1_ty = lang_value_ty(
-                    lang,
-                    module.val_ty(ps[1]).ok_or(LowerGpuError::UnsupportedOperation {
-                        what: "AIR->GPU: missing zip-map param type",
-                    })?,
-                )?;
-                push_indent(out, cur_indent);
-                emit_decl_prefix(out, lang, p1_ty, ps[1], true);
-                out.push_str("f_rhs");
-                push_u32(out, nid.0);
-                out.push_str(";\n");
-
-                emit_pure_region_stmts(module, out, region, cur_indent, lang)?;
-                current = Some(module.region_results(region)[0]);
-            }
-            FusedStage::Filter { region } => {
-                let p = module.region_params(region)[0];
-                emit_fused_input(module, out, p, nid, current, cur_indent, lang)?;
-                emit_pure_region_stmts(module, out, region, cur_indent, lang)?;
-                let pred = module.region_results(region)[0];
+            FusedStage::Map { .. } | FusedStage::ZipMap { .. } => current = Some(*result),
+            FusedStage::Filter { .. } => {
+                if u32_to_usize(cur_indent - body_indent) >= MAX_REGION_DEPTH {
+                    return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
+                }
                 push_indent(out, cur_indent);
                 out.push_str("if (");
-                push_val(out, pred);
+                push_val(out, *result);
                 out.push_str(") {\n");
                 cur_indent += 1;
-                open_filters += 1;
             }
         }
     }
@@ -2474,7 +2239,7 @@ fn emit_fused_pipeline(
             push_indent(out, cur_indent);
             push_val(out, acc_val);
             out.push_str(" = ");
-            emit_monoid_expr(out, op, acc_val, nid, current);
+            emit_monoid_expr(out, op, acc_val, nid, current, acc_scalar, lang);
             out.push_str(";\n");
         }
         FusedSink::Scan { op, out_buf, inclusive, .. } => {
@@ -2490,7 +2255,7 @@ fn emit_fused_pipeline(
             push_indent(out, cur_indent);
             push_val(out, acc_val);
             out.push_str(" = ");
-            emit_monoid_expr(out, op, acc_val, nid, current);
+            emit_monoid_expr(out, op, acc_val, nid, current, acc_scalar, lang);
             out.push_str(";\n");
             if inclusive {
                 push_indent(out, cur_indent);
@@ -2518,9 +2283,8 @@ fn emit_fused_pipeline(
         }
     }
 
-    for _ in 0..open_filters {
-        cur_indent -= 1;
-        push_indent(out, cur_indent);
+    for depth in (body_indent..cur_indent).rev() {
+        push_indent(out, depth);
         out.push_str("}\n");
     }
 
@@ -2567,6 +2331,8 @@ fn emit_monoid_expr(
     acc: ValId,
     nid: NodeId,
     current: Option<ValId>,
+    scalar: ScalarTy,
+    lang: GpuLang,
 ) using alloc: Alloc<'_> {
     match op {
         MonoidOp::Add => {
@@ -2579,15 +2345,34 @@ fn emit_monoid_expr(
             out.push_str(" * ");
             push_fused_value(out, nid, current);
         }
-        MonoidOp::Min => {
-            out.push_str("min(");
-            push_val(out, acc);
-            out.push_str(", ");
+        MonoidOp::Min | MonoidOp::Max if scalar == ScalarTy::F32 => {
+            // MonoidOp::combine_f32 propagates NaNs and takes the right operand
+            // on a tie. Select the bits so the sign of a tied zero survives.
+            let (bits, float) = match lang {
+                GpuLang::Msl => ("as_type<uint>(", "as_type<float>("),
+                GpuLang::Wgsl => ("bitcast<u32>(", "bitcast<f32>("),
+            };
+            out.push_str(float);
+            out.push_str("select(select(");
+            out.push_str(bits);
             push_fused_value(out, nid, current);
-            out.push_str(")");
+            out.push_str("), ");
+            out.push_str(bits);
+            push_val(out, acc);
+            out.push_str("), ");
+            push_val(out, acc);
+            out.push_str(if op == MonoidOp::Min { " < " } else { " > " });
+            push_fused_value(out, nid, current);
+            out.push_str("), 0x7fc00000u, (");
+            out.push_str(bits);
+            push_val(out, acc);
+            out.push_str(") & 0x7fffffffu) > 0x7f800000u || (");
+            out.push_str(bits);
+            push_fused_value(out, nid, current);
+            out.push_str(") & 0x7fffffffu) > 0x7f800000u))");
         }
-        MonoidOp::Max => {
-            out.push_str("max(");
+        MonoidOp::Min | MonoidOp::Max => {
+            out.push_str(if op == MonoidOp::Min { "min(" } else { "max(" });
             push_val(out, acc);
             out.push_str(", ");
             push_fused_value(out, nid, current);
@@ -2604,7 +2389,7 @@ fn emit_pure_region_stmts(
     lang: GpuLang,
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
     for &nid in module.region_nodes(region) {
-        let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+        let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
         let outs = module.node_outputs(nid);
         emit_simple_stmt(module, out, kind, outs, indent, lang)?;
     }
@@ -2621,18 +2406,15 @@ fn emit_simple_stmt(
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
     match kind {
         NodeKind::ConstI32(v) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::I32)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
-            push_i64(out, i64::from(v));
-            if lang == GpuLang::Wgsl {
-                out.push_str("i");
-            }
+            push_signed_literal(out, lang, ScalarTy::I32, i64::from(v));
             out.push_str(";\n");
         }
         NodeKind::ConstU32(v) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::U32)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2640,26 +2422,41 @@ fn emit_simple_stmt(
             out.push_str("u;\n");
         }
         NodeKind::ConstI64(v) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::I64)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
-            push_i64(out, v);
-            if lang == GpuLang::Msl {
-                out.push_str("l");
-            }
+            push_signed_literal(out, lang, ScalarTy::I64, v);
             out.push_str(";\n");
         }
         NodeKind::ConstF32(bits) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::F32)?;
+            let value = f32::from_bits(bits);
+            let runtime_bits = lang == GpuLang::Wgsl && !value.is_finite();
+            if runtime_bits {
+                push_indent(out, indent);
+                out.push_str("let ");
+                push_val(out, ov);
+                out.push_str("_bits = ");
+                push_u32(out, bits);
+                out.push_str("u;\n");
+            }
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
-            push_f32_lit(out, f32::from_bits(bits), lang);
+            if runtime_bits {
+                // Keep the bitcast out of WGSL constant evaluation, where non-finite
+                // results can cause a shader creation error.
+                out.push_str("bitcast<f32>(");
+                push_val(out, ov);
+                out.push_str("_bits)");
+            } else {
+                push_f32_lit(out, value, lang);
+            }
             out.push_str(";\n");
         }
         NodeKind::ConstBool(v) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::Bool)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2667,7 +2464,7 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::GpuThreadId { axis } => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::U32)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2681,7 +2478,7 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::GpuBuiltin { kind, axis } => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::U32)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2702,16 +2499,19 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::Barrier { scope, .. } => {
+            // AIR threads a single state through both global and shared accesses.
             push_indent(out, indent);
             match (lang, scope) {
                 (GpuLang::Msl, BarrierScope::Workgroup) => {
-                    out.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+                    out.push_str("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n")
                 }
                 (GpuLang::Msl, BarrierScope::Subgroup) => {
-                    out.push_str("simdgroup_barrier(mem_flags::mem_threadgroup);\n")
+                    out.push_str("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n")
                 }
                 (GpuLang::Wgsl, BarrierScope::Workgroup) => {
-                    out.push_str("workgroupBarrier();\n")
+                    out.push_str("workgroupBarrier();\n");
+                    push_indent(out, indent);
+                    out.push_str("storageBarrier();\n")
                 }
                 (GpuLang::Wgsl, BarrierScope::Subgroup) => {
                     return Err(LowerGpuError::UnsupportedOperation {
@@ -2721,8 +2521,8 @@ fn emit_simple_stmt(
             }
         }
         NodeKind::Unary { op, arg } => {
-            let ov = outs[0];
-            let dst_ty = module.val_ty(ov).unwrap_or(AirGpuTy::F32);
+            let ov = required_output(outs)?;
+            let dst_ty = module.val_ty(ov).ok_or(LowerGpuError::ProofMismatch)?;
             let ty_s = lang_value_ty(lang, dst_ty)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2792,7 +2592,55 @@ fn emit_simple_stmt(
                     };
                     let cast_s = lang_value_ty(lang, cast_ty)?;
                     let src = module.val_ty(arg).and_then(AirGpuTy::scalar);
-                    if lang == GpuLang::Wgsl && src == Some(ScalarTy::Bool) {
+                    if dst.is_int() && src.is_some_and(ScalarTy::is_float) {
+                        // AIR maps NaN to zero and saturates at integer bounds.
+                        // WGSL saturates finite conversions. Metal must avoid
+                        // evaluating an out-of-range cast in the first place.
+                        match lang {
+                            GpuLang::Wgsl => {
+                                out.push_str(cast_s);
+                                out.push_str("(select(f32(");
+                                push_val(out, arg);
+                                out.push_str("), 0.0, (bitcast<u32>(f32(");
+                                push_val(out, arg);
+                                out.push_str(")) & 0x7fffffffu) > 0x7f800000u))");
+                            }
+                            GpuLang::Msl => {
+                                let signed = dst.is_signed_int();
+                                let power = dst.bit_width() - u32::from(signed);
+                                let top = f32::from_bits((127 + power) << 23);
+                                out.push_str("(as_type<uint>(float(");
+                                push_val(out, arg);
+                                out.push_str(")) & 0x7fffffffu) > 0x7f800000u ? ");
+                                out.push_str(cast_s);
+                                out.push_str("(0) : float(");
+                                push_val(out, arg);
+                                out.push_str(") >= ");
+                                push_f32_lit(out, top, lang);
+                                out.push_str(" ? ");
+                                out.push_str(cast_s);
+                                out.push('(');
+                                push_u64(out, u64::MAX >> (64 - power));
+                                out.push_str(if power > 32 { "ul) : float(" } else { "u) : float(" });
+                                push_val(out, arg);
+                                out.push_str(") < ");
+                                push_f32_lit(out, if signed { -top } else { 0.0 }, lang);
+                                out.push_str(" ? ");
+                                out.push_str(cast_s);
+                                out.push('(');
+                                if signed {
+                                    push_signed_literal(out, lang, dst, i64::MIN >> (63 - power));
+                                } else {
+                                    out.push('0');
+                                }
+                                out.push_str(") : ");
+                                out.push_str(cast_s);
+                                out.push('(');
+                                push_val(out, arg);
+                                out.push(')');
+                            }
+                        }
+                    } else if lang == GpuLang::Wgsl && src == Some(ScalarTy::Bool) {
                         if dst == ScalarTy::Bool {
                             push_val(out, arg);
                         } else {
@@ -2804,7 +2652,10 @@ fn emit_simple_stmt(
                             push_val(out, arg);
                             out.push_str(")");
                         }
-                    } else if lang == GpuLang::Wgsl && dst == ScalarTy::Bool && let Some(src) = src {
+                    } else if lang == GpuLang::Wgsl && dst == ScalarTy::Bool {
+                        let src = src.ok_or(LowerGpuError::UnsupportedOperation {
+                            what: "AIR->WGSL: expected scalar input for bool conversion",
+                        })?;
                         push_val(out, arg);
                         out.push_str(" != ");
                         out.push_str(lang_scalar(lang, src)?);
@@ -2820,26 +2671,37 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::Binary { op, lhs, rhs } => {
-            let ov = outs[0];
-            let dst_ty = module.val_ty(ov).unwrap_or(AirGpuTy::F32);
+            let ov = required_output(outs)?;
+            let dst_ty = module.val_ty(ov).ok_or(LowerGpuError::ProofMismatch)?;
             let boolean = dst_ty == AirGpuTy::BOOL;
             let ty_s = lang_value_ty(lang, dst_ty)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
             match op {
-                BinaryOp::Min => {
-                    out.push_str("min(");
+                BinaryOp::Min | BinaryOp::Max => {
+                    // Unlike reductions, these follow LIR FminNum/FmaxNum.
+                    // Test NaN bits in WGSL before selecting the numeric operand.
+                    let numeric = dst_ty == AirGpuTy::F32;
+                    if numeric {
+                        out.push_str(match lang {
+                            GpuLang::Msl => "f",
+                            GpuLang::Wgsl => "select(select(",
+                        });
+                    }
+                    out.push_str(if op == BinaryOp::Min { "min(" } else { "max(" });
                     push_val(out, lhs);
                     out.push_str(", ");
                     push_val(out, rhs);
                     out.push_str(")");
-                }
-                BinaryOp::Max => {
-                    out.push_str("max(");
-                    push_val(out, lhs);
-                    out.push_str(", ");
-                    push_val(out, rhs);
-                    out.push_str(")");
+                    if numeric && lang == GpuLang::Wgsl {
+                        for (value, other) in [(lhs, rhs), (rhs, lhs)] {
+                            out.push_str(", ");
+                            push_val(out, value);
+                            out.push_str(", (bitcast<u32>(");
+                            push_val(out, other);
+                            out.push_str(") & 0x7fffffffu) > 0x7f800000u)");
+                        }
+                    }
                 }
                 BinaryOp::Rem
                     if lang == GpuLang::Msl
@@ -2891,18 +2753,41 @@ fn emit_simple_stmt(
                         BinaryOp::Ge => " >= ",
                         BinaryOp::Min | BinaryOp::Max | BinaryOp::Pow | BinaryOp::Atan2 => " + ",
                     };
+                    let scalar = dst_ty.scalar().ok_or(LowerGpuError::ProofMismatch)?;
+                    let shift = matches!(op, BinaryOp::Shl | BinaryOp::Shr);
                     out.push_str("(");
-                    push_val(out, lhs);
+                    if lang == GpuLang::Msl && op == BinaryOp::Shl {
+                        // Unsigned arithmetic avoids signed left-shift overflow, including
+                        // signed promotion of narrow lanes. The declaration narrows back.
+                        out.push_str(if scalar.bit_width() == 64 { "ulong(" } else { "uint(" });
+                        push_val(out, lhs);
+                        out.push_str(")");
+                    } else {
+                        push_val(out, lhs);
+                    }
                     out.push_str(sym);
-                    push_val(out, rhs);
+                    if lang == GpuLang::Msl && shift {
+                        out.push_str("(uint(");
+                        push_val(out, rhs);
+                        out.push_str(") & ");
+                        push_u32(out, scalar.bit_width() - 1);
+                        out.push_str("u)");
+                    } else if lang == GpuLang::Wgsl && dst_ty == AirGpuTy::I32 && shift {
+                        // AIR requires equal operand types. WGSL requires a u32 shift count.
+                        out.push_str("u32(");
+                        push_val(out, rhs);
+                        out.push_str(")");
+                    } else {
+                        push_val(out, rhs);
+                    }
                     out.push_str(")");
                 }
             }
             out.push_str(";\n");
         }
         NodeKind::Select { cond, if_true, if_false } => {
-            let ov = outs[0];
-            let dst_ty = module.val_ty(ov).unwrap_or(AirGpuTy::F32);
+            let ov = required_output(outs)?;
+            let dst_ty = module.val_ty(ov).ok_or(LowerGpuError::ProofMismatch)?;
             let ty_s = lang_value_ty(lang, dst_ty)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2937,8 +2822,8 @@ fn emit_simple_stmt(
             }
         }
         NodeKind::Load { buf, idx, .. } | NodeKind::SoaField { base: buf, idx, .. } => {
-            let ov = outs[0];
-            let dst_ty = module.val_ty(ov).unwrap_or(AirGpuTy::F32);
+            let ov = required_output(outs)?;
+            let dst_ty = module.val_ty(ov).ok_or(LowerGpuError::ProofMismatch)?;
             let ty_s = lang_value_ty(lang, dst_ty)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2982,7 +2867,7 @@ fn emit_simple_stmt(
                 indent,
                 lang,
                 AtomicRmwSpec {
-                    out_val: outs[0],
+                    out_val: required_output(outs)?,
                     buf,
                     idx,
                     val,
@@ -2998,7 +2883,7 @@ fn emit_simple_stmt(
                 indent,
                 lang,
                 AtomicRmwSpec {
-                    out_val: outs[0],
+                    out_val: required_output(outs)?,
                     buf,
                     idx,
                     val,
@@ -3014,7 +2899,7 @@ fn emit_simple_stmt(
                 indent,
                 lang,
                 AtomicRmwSpec {
-                    out_val: outs[0],
+                    out_val: required_output(outs)?,
                     buf,
                     idx,
                     val,
@@ -3030,7 +2915,7 @@ fn emit_simple_stmt(
                 indent,
                 lang,
                 AtomicRmwSpec {
-                    out_val: outs[0],
+                    out_val: required_output(outs)?,
                     buf,
                     idx,
                     val,
@@ -3048,7 +2933,7 @@ fn emit_simple_stmt(
                 }
                 GpuLang::Msl => {
                     let sp_s = msl_atomic_addr_space(module, buf, false)?;
-                    let ov = outs[0];
+                    let ov = required_output(outs)?;
                     push_indent(out, indent);
                     out.push_str("uint _cas_v");
                     push_u32(out, ov.0);
@@ -3329,12 +3214,44 @@ fn emit_decl_prefix(
     }
 }
 
-#[inline]
-fn lang_case_open(lang: GpuLang) -> &'static str {
-    match lang {
-        GpuLang::Msl => ": {\n",
-        GpuLang::Wgsl => "u: {\n",
+fn push_signed_literal(
+    out: &mut String,
+    lang: GpuLang,
+    ty: ScalarTy,
+    value: i64,
+) using alloc: Alloc<'_> {
+    // A literal suffix applies before unary minus, so spell minima using in-range operands.
+    if value == i64::MIN {
+        out.push_str("(-9223372036854775807l - 1l)");
+    } else if lang == GpuLang::Wgsl && value == i64::from(i32::MIN) {
+        out.push_str("(-2147483647i - 1i)");
+    } else {
+        push_i64(out, value);
+        if lang == GpuLang::Wgsl {
+            out.push('i');
+        } else if ty == ScalarTy::I64 {
+            out.push('l');
+        }
     }
+}
+
+fn emit_case_open(
+    out: &mut String,
+    lang: GpuLang,
+    selector: ScalarTy,
+    bits: u64,
+) using alloc: Alloc<'_> {
+    // Verified integer selectors use the low bits of each AIR case at the selector width.
+    let shift = 64 - selector.bit_width();
+    out.push_str("case ");
+    if selector.is_signed_int() {
+        let signed = i64::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
+        push_signed_literal(out, lang, selector, signed);
+    } else {
+        push_u64(out, (bits << shift) >> shift);
+        out.push_str(if selector == ScalarTy::U64 { "ul" } else { "u" });
+    }
+    out.push_str(": {\n");
 }
 
 #[inline]
@@ -3429,7 +3346,7 @@ fn lang_value_ty(lang: GpuLang, ty: AirGpuTy) -> Result<&'static str, LowerGpuEr
         }
     };
     // Metal and WGSL native arithmetic vectors have 2, 3 or 4 lanes.
-    let names = match lang {
+    let [vec2, vec3, vec4] = match lang {
         GpuLang::Msl => match elem {
             ScalarTy::Bool => ["bool2", "bool3", "bool4"],
             ScalarTy::I8 => ["char2", "char3", "char4"],
@@ -3465,9 +3382,9 @@ fn lang_value_ty(lang: GpuLang, ty: AirGpuTy) -> Result<&'static str, LowerGpuEr
         },
     };
     match lanes {
-        2 => Ok(names[0]),
-        3 => Ok(names[1]),
-        4 => Ok(names[2]),
+        2 => Ok(vec2),
+        3 => Ok(vec3),
+        4 => Ok(vec4),
         _ => Err(LowerGpuError::UnsupportedOperation {
             what: "AIR->GPU: native arithmetic vectors require 2, 3 or 4 lanes",
         }),
@@ -3562,7 +3479,7 @@ fn scan_used_gpu_builtins(
                 used.needs_f16 |=
                     module.val_ty(v).and_then(extract_elem_scalar) == Some(ScalarTy::F16);
             }
-            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+            let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
             match kind {
                 NodeKind::GpuThreadId { .. } => {
                     used.global_id = true;
@@ -3796,16 +3713,15 @@ fn push_f32_lit(
     v: f32,
     lang: GpuLang,
 ) using alloc: Alloc<'_> {
-    if v.is_nan() {
-        out.push_str(if lang == GpuLang::Msl { "0.0f" } else { "0.0" });
-        return;
-    }
-    if v.is_infinite() {
-        if v.is_sign_negative() {
-            out.push_str(if lang == GpuLang::Msl { "-INFINITY" } else { "-3.40282347e+38" });
-        } else {
-            out.push_str(if lang == GpuLang::Msl { "INFINITY" } else { "3.40282347e+38" });
-        }
+    // The shortest decimal for f32::MAX exceeds the WGSL abstract-float
+    // conversion range, even though it rounds back to that finite value.
+    if !v.is_finite() || (lang == GpuLang::Wgsl && v.abs() == f32::MAX) {
+        out.push_str(match lang {
+            GpuLang::Msl => "as_type<float>(",
+            GpuLang::Wgsl => "bitcast<f32>(",
+        });
+        push_u32(out, v.to_bits());
+        out.push_str("u)");
         return;
     }
     if v.is_sign_negative() {
@@ -3887,7 +3803,7 @@ fn push_f32_lit(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Alloc, Erased};
+    use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 
     use super::{
         CoopBridgeOp, GpuEmitOpts, LowerGpuError, MslTargetVersion, detect_coop_matmul_chain,
@@ -3898,6 +3814,179 @@ mod tests {
         AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy,
         RegionKind, ScalarTy, UnaryOp, Uniformity,
     };
+
+    #[test]
+    fn switch_cases_use_the_selector_width_and_signedness() {
+        use super::{GpuLang, String, emit_case_open};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut out = String::new();
+            for (lang, ty, bits, label) in [
+                (GpuLang::Wgsl, ScalarTy::I32, 0xffff_ffff, "case -1i: {\n"),
+                (GpuLang::Wgsl, ScalarTy::I32, 0x8000_0000, "case (-2147483647i - 1i): {\n"),
+                (GpuLang::Wgsl, ScalarTy::U32, u64::MAX, "case 4294967295u: {\n"),
+                (GpuLang::Msl, ScalarTy::I32, 0xffff_ffff, "case -1: {\n"),
+                (GpuLang::Msl, ScalarTy::I64, 1u64 << 63, "case (-9223372036854775807l - 1l): {\n"),
+                (GpuLang::Msl, ScalarTy::U64, u64::MAX, "case 18446744073709551615ul: {\n"),
+            ] {
+                emit_case_open(&mut out, lang, ty, bits);
+                assert_eq!(out.as_str(), label);
+                out.clear();
+            }
+            out.free();
+        }
+        assert_eq!(counting.live(), 0);
+    }
+
+    #[test]
+    fn scalar_extrema_choose_the_numeric_operand() -> Result<(), LowerGpuError> {
+        use super::{GpuLang, String, emit_simple_stmt};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut m = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let f = (AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE);
+            let root = m.create_region(RegionKind::FuncRoot, &[f, f, f]);
+            let params = m.region_params(root);
+            let mut out = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
+            for (op, expected) in [(BinaryOp::Min, "fmin("), (BinaryOp::Max, "fmax(")] {
+                let kind = NodeKind::Binary { op, lhs: params[0], rhs: params[1] };
+                emit_simple_stmt(&m, &mut out, kind, &[params[2]], 0, GpuLang::Msl)?;
+                assert!(out.as_str().contains(expected));
+                out.clear();
+                emit_simple_stmt(&m, &mut out, kind, &[params[2]], 0, GpuLang::Wgsl)?;
+                assert!(out.as_str().contains("select(select("));
+                assert_eq!(out.as_str().matches("& 0x7fffffffu) > 0x7f800000u").count(), 2);
+                out.clear();
+            }
+        }
+        assert_eq!(counting.live(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fused_extrema_propagate_nan_and_choose_right_bits_on_ties() {
+        use super::{GpuLang, MonoidOp, NodeId, String, ValId, emit_monoid_expr};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut out = String::new();
+            for (lang, prefix, input, cmp, op) in [
+                (GpuLang::Wgsl, "bitcast<f32>", None, "v1 < f_cur2", MonoidOp::Min),
+                (GpuLang::Msl, "as_type<float>", Some(ValId(3)), "v1 > v3", MonoidOp::Max),
+            ] {
+                emit_monoid_expr(&mut out, op, ValId(1), NodeId(2), input, ScalarTy::F32, lang);
+                assert!(out.as_str().starts_with(prefix));
+                assert!(out.as_str().contains(cmp));
+                assert!(out.as_str().contains("0x7fc00000u"));
+                assert_eq!(out.as_str().matches("& 0x7fffffffu) > 0x7f800000u").count(), 2);
+                out.clear();
+            }
+            out.free();
+        }
+        assert_eq!(counting.live(), 0);
+    }
+
+    #[test]
+    fn barriers_order_shared_and_storage_memory() -> Result<(), LowerGpuError> {
+        use super::{BarrierScope, GpuLang, String, ValId, emit_simple_stmt};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let m = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let mut out = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
+            for scope in [BarrierScope::Workgroup, BarrierScope::Subgroup] {
+                let barrier = NodeKind::Barrier { state: ValId(0), scope };
+                emit_simple_stmt(&m, &mut out, barrier, &[ValId(1)], 0, GpuLang::Msl)?;
+            }
+            assert_eq!(out.as_str(), concat!(
+                "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n",
+                "simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n",
+            ));
+            out.clear();
+            let barrier = NodeKind::Barrier { state: ValId(0), scope: BarrierScope::Workgroup };
+            emit_simple_stmt(&m, &mut out, barrier, &[ValId(1)], 0, GpuLang::Wgsl)?;
+            assert_eq!(out.as_str(), "workgroupBarrier();\nstorageBarrier();\n");
+        }
+        assert_eq!(counting.live(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shader_constants_preserve_special_bits_and_signed_bounds() -> Result<(), LowerGpuError> {
+        use super::{GpuLang, String, ValId, emit_simple_stmt};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let m = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let mut out = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
+            for (bits, metal, wgsl) in [
+                (0x7fc0_0001, "as_type<float>(2143289345u)", "let v0_bits = 2143289345u;"),
+                (0x7f80_0000, "as_type<float>(2139095040u)", "let v0_bits = 2139095040u;"),
+                (0xff80_0000, "as_type<float>(4286578688u)", "let v0_bits = 4286578688u;"),
+            ] {
+                let kind = NodeKind::ConstF32(bits);
+                emit_simple_stmt(&m, &mut out, kind, &[ValId(0)], 0, GpuLang::Msl)?;
+                assert!(out.as_str().contains(metal));
+                out.clear();
+                emit_simple_stmt(&m, &mut out, kind, &[ValId(0)], 0, GpuLang::Wgsl)?;
+                assert!(out.as_str().contains(wgsl));
+                assert!(out.as_str().contains("bitcast<f32>(v0_bits)"));
+                out.clear();
+            }
+            for bits in [f32::MAX.to_bits(), f32::MIN.to_bits()] {
+                emit_simple_stmt(&m, &mut out, NodeKind::ConstF32(bits), &[ValId(0)], 0, GpuLang::Wgsl)?;
+                let literal = if bits == f32::MAX.to_bits() {
+                    "bitcast<f32>(2139095039u)"
+                } else {
+                    "bitcast<f32>(4286578687u)"
+                };
+                assert!(out.as_str().contains(literal));
+                out.clear();
+            }
+            emit_simple_stmt(&m, &mut out, NodeKind::ConstI32(i32::MIN), &[ValId(0)], 0, GpuLang::Wgsl)?;
+            assert!(out.as_str().contains("(-2147483647i - 1i)"));
+            out.clear();
+            emit_simple_stmt(&m, &mut out, NodeKind::ConstI64(i64::MIN), &[ValId(0)], 0, GpuLang::Msl)?;
+            assert!(out.as_str().contains("(-9223372036854775807l - 1l)"));
+        }
+        assert_eq!(counting.live(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn signed_shifts_preserve_arithmetic_right_shift_and_bound_metal_counts() -> Result<(), LowerGpuError> {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut m = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let spec = (AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE);
+            let root = m.create_region(RegionKind::FuncRoot, &[spec, spec]);
+            let lhs = m.region_params(root)[0];
+            let rhs = m.region_params(root)[1];
+            for op in [BinaryOp::Shl, BinaryOp::Shr] {
+                let kind = NodeKind::Binary { op, lhs, rhs };
+                let node = m.push_node(
+                    kind, EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[spec],
+                );
+                let mut out = LinearGuard::new(super::String::new(), |v| v.drop_with(alloc));
+                super::emit_simple_stmt(&m, &mut out, kind, m.node_outputs(node), 0, super::GpuLang::Wgsl)?;
+                let expr = if op == BinaryOp::Shl { "(v0 << u32(v1))" } else { "(v0 >> u32(v1))" };
+                assert!(out.as_str().contains(expr));
+                out.clear();
+                super::emit_simple_stmt(&m, &mut out, kind, m.node_outputs(node), 0, super::GpuLang::Msl)?;
+                let expr = if op == BinaryOp::Shl {
+                    "(uint(v0) << (uint(v1) & 31u))"
+                } else {
+                    "(v0 >> (uint(v1) & 31u))"
+                };
+                assert!(out.as_str().contains(expr));
+            }
+        }
+        assert_eq!(counting.live(), 0);
+        Ok(())
+    }
 
     fn build_chained_tile_matmul(
         use_softmax_bridge: bool,
@@ -3962,7 +4051,7 @@ mod tests {
             &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
         );
         let bx = m.region_params(bridge_r)[0];
-        let bridge_val = if use_softmax_bridge {
+        if use_softmax_bridge {
             let scale_c = m.push_node(
                 NodeKind::ConstF32(0.25_f32.to_bits()),
                 EffectMask::PURE,
@@ -3986,7 +4075,6 @@ mod tests {
             );
             let res = m.node_outputs(exp_n)[0];
             m.seal_region(bridge_r, &[scale_c, scaled, exp_n], &[res]);
-            res
         } else {
             let zero_c = m.push_node(
                 NodeKind::ConstF32(0.0_f32.to_bits()),
@@ -4004,9 +4092,7 @@ mod tests {
             );
             let res = m.node_outputs(relu_n)[0];
             m.seal_region(bridge_r, &[zero_c, relu_n], &[res]);
-            res
-        };
-        let _ = bridge_val;
+        }
 
         let bridge_map = m.push_node(
             NodeKind::Map { input: t0_out, body_region: bridge_r },
@@ -4069,24 +4155,23 @@ mod tests {
     }
 
     #[test]
-    fn air_chained_matmul_lowers_to_msl41_direct_coop_tensor_without_threadgroup_spills() {
+    fn air_chained_matmul_lowers_to_msl41_direct_coop_tensor_without_threadgroup_spills() -> Result<(), &'static str> {
         let alloc_raw = Counting::new(TestHeap);
         let erased = Erased::new(&alloc_raw);
         with alloc = erased.handle() {
 
             // 1. Matmul -> ReLU -> Matmul chained AIR pipeline.
-            let m_relu = build_chained_tile_matmul(false);
-            let ver_relu = verify_module(&m_relu).expect("chained Tile AIR verifies");
+            let m_relu = LinearGuard::new(build_chained_tile_matmul(false), |v| v.drop_with(alloc));
+            let ver_relu = verify_module(&m_relu).map_err(|e| e.describe())?;
             let chain = detect_coop_matmul_chain(&m_relu, 0)
-                .expect("chained Tile matmul-bridge-matmul pipeline detected");
+                .ok_or("missing chained Tile matmul-bridge-matmul pipeline")?;
             assert_eq!(chain.stage_count, 2);
             assert!(chain.stages()[0].bridge_after == CoopBridgeOp::Relu);
 
             let opts41 = GpuEmitOpts::new().with_msl_version(MslTargetVersion::V4_1);
-            let msl_direct = emit_msl41_coop_chain(&m_relu, &ver_relu, 0, opts41)
-                .expect("direct MSL 4.1 coop chain emit succeeds");
-            let msl_via_emit = emit_msl(&m_relu, &ver_relu, 0, opts41)
-                .expect("emit_msl dispatches Metal 4.1 coop chain");
+            let msl_direct = LinearGuard::new(emit_msl41_coop_chain(&m_relu, &ver_relu, 0, opts41)
+                .map_err(|e| e.describe())?, |v| v.drop_with(alloc));
+            let msl_via_emit = emit_msl(&m_relu, &ver_relu, 0, opts41).map_err(|e| e.describe())?;
             assert_eq!(msl_direct.as_str(), msl_via_emit.as_str());
 
             let s = msl_via_emit.as_str();
@@ -4102,7 +4187,7 @@ mod tests {
                 s.contains("get_left_input_cooperative_tensor"),
                 "missing Metal 4.1 direct left-input chaining:\n{s}"
             );
-            assert!(s.contains("metal::max("), "missing register-resident ReLU bridge:\n{s}");
+            assert!(s.contains("metal::fmax("), "missing register-resident ReLU bridge:\n{s}");
             assert!(
                 !s.contains("threadgroup "),
                 "direct cooperative_tensor chaining must have ZERO threadgroup spills:\n{s}"
@@ -4120,24 +4205,22 @@ mod tests {
                 }
             }
 
-            msl_direct.free();
             msl_via_emit.free();
-            m_relu.free();
 
-            // 2. Matmul -> ScaleSoftmax -> Matmul (fused QK^T -> softmax -> PV).
-            let m_attn = build_chained_tile_matmul(true);
-            let ver_attn = verify_module(&m_attn).expect("chained attention AIR verifies");
-            let attn_msl = emit_msl(&m_attn, &ver_attn, 0, opts41)
-                .expect("emit_msl lowers fused attention chain to MSL 4.1");
-            let sa = attn_msl.as_str();
-            assert!(braces_balanced(sa), "unbalanced braces in attention MSL 4.1:\n{sa}");
-            assert!(sa.contains("get_left_input_cooperative_tensor"));
-            assert!(sa.contains("simd_max(") && sa.contains("simd_sum("));
-            assert!(!sa.contains("threadgroup "));
-
-            attn_msl.free();
-            m_attn.free();
+            // A pointwise scaled exponential has no normalization or row reduction.
+            let m_attn = LinearGuard::new(build_chained_tile_matmul(true), |v| v.drop_with(alloc));
+            let ver_attn = verify_module(&m_attn).map_err(|e| e.describe())?;
+            assert!(detect_coop_matmul_chain(&m_attn, 0).is_none());
+            match emit_msl41_coop_chain(&m_attn, &ver_attn, 0, opts41) {
+                Err(LowerGpuError::UnsupportedMslCoopChain { .. }) => {}
+                Ok(unexpected) => {
+                    unexpected.free();
+                    panic!("pointwise exp cannot be lowered to softmax");
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
         }
         assert_eq!(alloc_raw.live(), 0, "zero leaks");
+        Ok(())
     }
 }

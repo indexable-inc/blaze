@@ -17,9 +17,15 @@ impl Span {
 
     #[inline]
     pub const fn from_usize(start: usize, end: usize) -> Span {
-        let s = if start > u32::MAX as usize { u32::MAX } else { start as u32 };
-        let e = if end > u32::MAX as usize { u32::MAX } else { end as u32 };
-        Span::new(s, e)
+        // TryFrom is not const. Saturate if any byte above the low word is set.
+        const fn offset(n: usize) -> u32 {
+            if let Some(1..) = n.checked_shr(u32::BITS) {
+                return u32::MAX;
+            }
+            let [a, b, c, d, ..] = n.to_le_bytes();
+            u32::from_le_bytes([a, b, c, d])
+        }
+        Span::new(offset(start), offset(end))
     }
 
     #[inline]
@@ -42,8 +48,8 @@ impl Span {
     /// Borrow the covered slice of `src`, clamped safely to UTF-8 boundaries.
     pub fn slice<'s>(self, src: &'s str) -> &'s str {
         let len = src.len();
-        let mut s = (self.start as usize).min(len);
-        let mut e = (self.end as usize).min(len);
+        let mut s = usize::try_from(self.start).unwrap_or(len).min(len);
+        let mut e = usize::try_from(self.end).unwrap_or(len).min(len);
         if e < s {
             e = s;
         }
@@ -53,7 +59,7 @@ impl Span {
         while e < len && !src.is_char_boundary(e) {
             e += 1;
         }
-        &src[s..e]
+        src.get(s..e).unwrap_or_default()
     }
 }
 
@@ -68,7 +74,10 @@ pub struct LineCol {
 
 /// Compute 1-based line/column and enclosing line byte range for `offset` inside `src`.
 pub fn line_col(src: &str, offset: u32) -> LineCol {
-    let target = (offset as usize).min(src.len());
+    let mut target = usize::try_from(offset).unwrap_or(src.len()).min(src.len());
+    while !src.is_char_boundary(target) {
+        target -= 1;
+    }
     let mut line = 1u32;
     let mut line_start = 0usize;
     for (i, b) in src.bytes().enumerate() {
@@ -80,10 +89,12 @@ pub fn line_col(src: &str, offset: u32) -> LineCol {
             line_start = i + 1;
         }
     }
-    let line_end = src[line_start..]
-        .find('\n')
+    let line_end = src.get(line_start..)
+        .and_then(|tail| tail.find('\n'))
         .map(|rel| line_start + rel)
         .unwrap_or(src.len());
-    let col = src[line_start..target.max(line_start).min(src.len())].chars().count() as u32 + 1;
+    let col = u32::try_from(src.get(line_start..target).unwrap_or_default().chars().count())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
     LineCol { line, col, line_start, line_end }
 }

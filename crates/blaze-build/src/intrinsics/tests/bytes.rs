@@ -12,17 +12,19 @@ use blaze_lir::builder::MemAttrs;
 use blaze_lir::func::SlotKind;
 use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 use blaze_typeck::{Mutbl, PNode};
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use super::{Env, I8, I32, U8, U16, U32, U64, USIZE, eval, func, lir_of, ops, scalar};
 use crate::intrinsics::{Arg, Call, GenericArg, Out, Which, byte_order, int_cast_bits};
 
 /// `bytes` stored one by one into a new slot of their length; its address.
 fn bytes_at(b: &mut Builder<Global, Full>, bytes: &[Value], align: u8) -> Value {
-    let slot = b.slot(bytes.len() as u32, align, SlotKind::Temp);
+    let Ok(len) = u32::try_from(bytes.len()) else { panic!("slot length") };
+    let slot = b.slot(len, align, SlotKind::Temp);
     let at = b.slot_addr(slot);
     for (i, &v) in bytes.iter().enumerate() {
-        b.store(Flags::NONE, v, at, i as i32, MemAttrs::aligned(0));
+        let Ok(offset) = i32::try_from(i) else { panic!("byte offset") };
+        b.store(Flags::NONE, v, at, offset, MemAttrs::aligned(0));
     }
     at
 }
@@ -40,7 +42,7 @@ fn blaze_int_cast_is_int_cast_bits() {
                 let (s, d) = (env.g.n(from), env.g.n(to));
                 let f = func(&[lir_of(from)], &[lir_of(to)], |b, a| {
                     let c = Call { which: Which::BlazeIntCast, generics: &[GenericArg::Ty(s), GenericArg::Ty(d)], args: &[Arg::Scalar(a[0])], ret: d, site: None };
-                    vec![scalar(env.call(b, &c).unwrap())]
+                    vec![scalar(env.built(b, &c))]
                 });
                 assert_eq!(eval(&f, &[x])[0], int_cast_bits(x, fb, fs, tb), "{from:?} {x:#x} as {to:?}");
             }
@@ -50,7 +52,7 @@ fn blaze_int_cast_is_int_cast_bits() {
     let (b8, s) = (env.g.n(PNode::Bool), env.g.n(U8));
     let _refused = func(&[Ty::I8], &[Ty::I8], |b, a| {
         let c = Call { which: Which::BlazeIntCast, generics: &[GenericArg::Ty(s), GenericArg::Ty(b8)], args: &[Arg::Scalar(a[0])], ret: b8, site: None };
-        let error = env.call(b, &c).expect_err("`bool` is not an integer");
+        let Err(error) = env.call(b, &c) else { panic!("`bool` is not an integer") };
         assert!(error.to_string().contains("Both types must be integers"), "{error}");
         vec![a[0]]
     });
@@ -62,18 +64,18 @@ fn blaze_int_cast_is_int_cast_bits() {
 #[test]
 fn raw_eq_compares_every_byte() {
     for (n, align, elem, by_memcmp) in [(6u64, 1u8, U16, false), (40, 0, U8, true)] {
-        for differ in [None, Some(0), Some(n as usize - 1)] {
+        for differ in [None, Some(0), Some(n - 1)] {
             let mut env = Env::new();
             let e = env.g.n(elem);
             let count = if elem == U16 { n / 2 } else { n };
             let arr = env.g.array(e, count);
             let bool_ = env.g.n(PNode::Bool);
             let f = func(&[], &[Ty::I8], |b, _| {
-                let left: Vec<Value> = (0..n).map(|i| b.iconst(Ty::I8, u128::from(i as u8) * 3)).collect();
-                let right: Vec<Value> = (0..n as usize).map(|i| b.iconst(Ty::I8, u128::from(i as u8) * 3 + u128::from(differ == Some(i)))).collect();
+                let left: Vec<Value> = (0..n).map(|i| b.iconst(Ty::I8, u128::from(i) * 3)).collect();
+                let right: Vec<Value> = (0..n).map(|i| b.iconst(Ty::I8, u128::from(i) * 3 + u128::from(differ == Some(i)))).collect();
                 let (pa, pb) = (bytes_at(b, &left, align), bytes_at(b, &right, align));
                 let c = Call { which: Which::RawEq, generics: &[GenericArg::Ty(arr)], args: &[Arg::Scalar(pa), Arg::Scalar(pb)], ret: bool_, site: None };
-                vec![scalar(env.call(b, &c).unwrap())]
+                vec![scalar(env.built(b, &c))]
             });
             assert_eq!(ops(&f).iter().any(|&(op, _)| op == Op::Memcmp), by_memcmp, "{n} bytes");
             assert_eq!(eval(&f, &[])[0], u128::from(differ.is_none()), "{n} bytes, differing at {differ:?}");
@@ -94,11 +96,14 @@ fn compare_bytes_orders_as_byte_order() {
             let right: Vec<Value> = r.iter().map(|&x| b.iconst(Ty::I8, u128::from(x))).collect();
             let (pa, pb) = (bytes_at(b, &left, 0), bytes_at(b, &right, 0));
             let c = Call { which: Which::CompareBytes, generics: &[], args: &[Arg::Scalar(pa), Arg::Scalar(pb), Arg::Scalar(a[0])], ret: i32_, site: None };
-            vec![scalar(env.call(b, &c).unwrap())]
+            vec![scalar(env.built(b, &c))]
         });
         assert!(ops(&f).iter().any(|&(op, _)| op == Op::Memcmp), "\"will usually lower to `memcmp`\"");
-        let got = (eval(&f, &[n])[0] as u32).cast_signed().signum();
-        let want = byte_order(&l[..n as usize], &r[..n as usize]);
+        let bits = eval(&f, &[n])[0] & u128::from(u32::MAX);
+        let Ok(word) = u32::try_from(bits) else { panic!("low word") };
+        let got = word.cast_signed().signum();
+        let Ok(len) = usize::try_from(n) else { panic!("test length") };
+        let want = byte_order(&l[..len], &r[..len]);
         assert_eq!(got, want, "{l:?} against {r:?}, {n} bytes");
     }
 }
@@ -116,7 +121,8 @@ fn volatile_aggregates_move_by_volatile_pieces() {
         let src = b.slot_addr(src);
         for k in 0..4 {
             let v = b.iconst(Ty::I32, 10 + k);
-            b.store(Flags::NONE, v, src, (4 * k) as i32, MemAttrs::aligned(2));
+            let Ok(offset) = i32::try_from(4 * k) else { panic!("word offset") };
+            b.store(Flags::NONE, v, src, offset, MemAttrs::aligned(2));
         }
         b.store(Flags::NONE, a[0], src, 12, MemAttrs::aligned(2));
         let dst = b.slot(16, 2, SlotKind::Temp);
@@ -153,7 +159,7 @@ fn write_box_via_move_writes_into_the_box() {
         let slot = b.slot(4, 2, SlotKind::Temp);
         let at = b.slot_addr(slot);
         let c = Call { which: Which::WriteBoxViaMove, generics: &[GenericArg::Ty(u32_)], args: &[Arg::Scalar(at), Arg::Scalar(a[0])], ret: p, site: None };
-        let back = scalar(env.call(b, &c).unwrap());
+        let back = scalar(env.built(b, &c));
         vec![b.load(Ty::I32, Flags::NONE, back, 0, MemAttrs::aligned(2))]
     });
     assert_eq!(eval(&f, &[0xdead_beef])[0], 0xdead_beef);
@@ -185,7 +191,7 @@ fn ptr_mask_ands_the_address() {
     let f = func(&[Ty::I64, Ty::I64], &[Ty::I64], |b, a| {
         let ptr = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, a[0]);
         let c = Call { which: Which::PtrMask, generics: &[GenericArg::Ty(u8_)], args: &[Arg::Scalar(ptr), Arg::Scalar(a[1])], ret: p, site: None };
-        let masked = scalar(env.call(b, &c).unwrap());
+        let masked = scalar(env.built(b, &c));
         vec![b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, masked)]
     });
     assert_eq!(eval(&f, &[0x1234_5677, 0xffff_ffff_ffff_fff8])[0], 0x1234_5670);

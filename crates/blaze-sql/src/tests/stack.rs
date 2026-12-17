@@ -1,35 +1,42 @@
 //! A test-only measure of the stack a call uses. Every recursive function of the checker calls
-//! [`touch`] on entry (under `#[cfg(test)]`), and [`used`] says how far below its own frame the
-//! deepest touch was. A bound on nesting is a bound on stack only if it is measured: a test that
-//! finds out by overflowing aborts the process and hides every other test's result.
+//! [`touch`] on entry when native TLS is available. Each thread tracks its own stack.
 
-use std::cell::Cell;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::Cell;
 
-std::thread_local! {
-    static LOW: Cell<usize> = const { Cell::new(usize::MAX) };
-}
+use crate::parse::STACK_MOST;
 
-/// Records the address of this frame if it is the lowest seen on this thread since [`used`]
+#[thread_local]
+static LOW: Cell<usize> = Cell::new(usize::MAX);
+
+/// Records the address of this frame if it is the lowest seen on this thread since [`measure`]
 /// began. The stack grows down on every target blaze builds for.
 #[inline(never)]
 pub(crate) fn touch() {
     let here = 0u8;
-    let at = core::ptr::addr_of!(here) as usize;
-    LOW.with(|low| {
-        if at < low.get() {
-            low.set(at);
-        }
-    });
+    let at = core::ptr::addr_of!(here).addr();
+    LOW.set(LOW.get().min(at));
 }
 
-/// Runs `f`, and returns what it returned with the bytes of stack between this call and the
-/// deepest [`touch`] under it (0 when nothing touched).
+/// Record all missed probes and budget overruns so one failure shows every affected phase.
 #[inline(never)]
-pub(crate) fn used<R>(f: impl FnOnce() -> R) -> (R, usize) {
+pub(crate) fn measure<R>(
+    failures: &mut Vec<String>,
+    name: &str,
+    phase: &str,
+    f: impl FnOnce() -> R,
+) -> R {
     let here = 0u8;
-    let top = core::ptr::addr_of!(here) as usize;
-    LOW.with(|low| low.set(usize::MAX));
+    let top = core::ptr::addr_of!(here).addr();
+    LOW.set(usize::MAX);
     let result = f();
-    let low = LOW.with(Cell::get);
-    (result, if low == usize::MAX { 0 } else { top.saturating_sub(low) })
+    let bytes = top.saturating_sub(LOW.get());
+    if bytes == 0 {
+        failures.push(format!("{name} {phase}: no probe below the measuring frame"));
+    } else if bytes > STACK_MOST {
+        failures.push(format!("{name} {phase}: {bytes} bytes, over {STACK_MOST}"));
+    }
+    result
 }

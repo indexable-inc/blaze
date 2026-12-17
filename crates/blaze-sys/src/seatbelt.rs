@@ -23,28 +23,31 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 
 use crate::Errno;
 use crate::macos::RusageInfoV4;
+use crate::posix::signal::errno;
 
 /// Every symbol this module declares, with why and whether Apple declares it.
 pub const SYMBOLS: &[(&CStr, crate::macos::Api, &str)] = &[
     (
-        c"sandbox_init_with_parameters",
+        crate::cstr_from_nul(b"sandbox_init_with_parameters\0"),
         crate::macos::Api::Private,
         "a hermetic child's Seatbelt profile, given as text, applied in the child before exec \
          (the call sandbox-exec makes); public sandbox_init takes no profile text",
     ),
-    (c"sandbox_free_error", crate::macos::Api::Private, "frees sandbox_init_with_parameters' error text"),
-    (c"killpg", crate::macos::Api::Public, "a hermetic run's deadline or budget stop sent to its whole group"),
-    (c"proc_pid_rusage", crate::macos::Api::Public, "a hermetic child's CPU time and footprint, its budget's meter"),
+    (crate::cstr_from_nul(b"sandbox_free_error\0"), crate::macos::Api::Private, "frees sandbox_init_with_parameters' error text"),
+    (crate::cstr_from_nul(b"killpg\0"), crate::macos::Api::Public, "a hermetic run's deadline or budget stop sent to its whole group"),
+    (crate::cstr_from_nul(b"proc_pid_rusage\0"), crate::macos::Api::Public, "a hermetic child's CPU time and footprint, its budget's meter"),
     (
-        c"proc_listpgrppids",
+        crate::cstr_from_nul(b"proc_listpgrppids\0"),
         crate::macos::Api::Public,
         "enumerates live PIDs in a hermetic child's process group so metering covers helpers too",
     ),
 ];
 
 mod ffi {
-    use core::ffi::{c_char, c_int, c_void};
+    use core::ffi::{c_char, c_int};
 
+    // SAFETY: Darwin libSystem C ABI. PIDs, signals, flavors and results are
+    // 32-bit ints, flags are uint64_t and the sandbox error is a char **.
     unsafe extern "C" {
         #[blaze::noalloc(trusted = "libSystem seatbelt C call")]
         #[blaze::nopanic(trusted = "libSystem seatbelt C call")]
@@ -60,20 +63,7 @@ mod ffi {
         #[blaze::noalloc(trusted = "POSIX killpg C syscall")]
         #[blaze::nopanic(trusted = "POSIX killpg C syscall")]
         pub fn killpg(group: c_int, signal: c_int) -> c_int;
-        #[blaze::noalloc(trusted = "libproc C syscall")]
-        #[blaze::nopanic(trusted = "libproc C syscall")]
-        pub fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem thread-local errno pointer")]
-        #[blaze::nopanic(trusted = "libSystem thread-local errno pointer")]
-        #[blaze::nonblocking(trusted = "libSystem thread-local errno pointer never blocks")]
-        pub fn __error() -> *mut c_int;
     }
-}
-
-#[inline(always)]
-fn last_errno() -> Errno {
-    // SAFETY: `__error` returns this thread's live `errno`.
-    Errno::from_raw(unsafe { *ffi::__error() } as u16)
 }
 
 /// `killpg(group, signal)`: `signal` to every process of `group`.
@@ -82,7 +72,7 @@ fn last_errno() -> Errno {
 pub fn kill_group(group: i32, signal: i32) -> Result<(), Errno> {
     // SAFETY: two numbers, no memory.
     if unsafe { ffi::killpg(group, signal) } != 0 {
-        return Err(last_errno());
+        return Err(errno());
     }
     Ok(())
 }
@@ -95,8 +85,8 @@ pub fn child_usage(pid: i32) -> Result<RusageInfoV4, Errno> {
     const INFO_V4: c_int = 4;
     let mut info = RusageInfoV4 { uuid: [0; 16], words: [0; 35] };
     // SAFETY: `RUSAGE_INFO_V4` writes one `struct rusage_info_v4` (blaze-sys macos.rs's layout).
-    if unsafe { ffi::proc_pid_rusage(pid, INFO_V4, (&raw mut info).cast::<c_void>()) } != 0 {
-        return Err(last_errno());
+    if unsafe { crate::macos::cold::proc_pid_rusage(pid, INFO_V4, core::ptr::addr_of_mut!(info).cast::<c_void>()) } != 0 {
+        return Err(errno());
     }
     Ok(info)
 }
@@ -110,16 +100,19 @@ pub fn group_pids(group: i32, out: &mut [i32]) -> Result<usize, Errno> {
         return Ok(0);
     }
     // `proc_listpgrppids` takes the buffer length in bytes and returns a count of PIDs (or -1).
-    let bytes = c_int::try_from(core::mem::size_of_val(out)).unwrap_or(c_int::MAX & !3);
+    let bytes = c_int::try_from(core::mem::size_of_val(out)).map_err(crate::overflow)?;
     // SAFETY: `out` is a live writable slice of `pid_t` (`i32`) of at least `bytes` bytes;
     // `proc_listpgrppids` writes at most `bytes / size_of::<i32>()` PIDs into `out` and returns
     // the count written, or -1 on error with `errno` set.
     let count = unsafe { crate::macos::cold::proc_listpgrppids(group, out.as_mut_ptr().cast::<c_void>(), bytes) };
     if count < 0 {
-        return Err(last_errno());
+        return Err(errno());
     }
-    let written = usize::try_from(count).unwrap_or(0);
-    Ok(written.min(out.len()))
+    let written = usize::try_from(count).map_err(crate::overflow)?;
+    if written > out.len() {
+        return Err(Errno::Overflow);
+    }
+    Ok(written)
 }
 
 /// Why Seatbelt refused a profile: its compiler's first line, copied into the caller's buffer
@@ -137,27 +130,30 @@ pub struct Refused<'b> {
 ///
 /// # Safety
 ///
-/// The caller is a child between `fork` and `execve`, or a process that means to be confined
-/// for the rest of its life.
+/// The caller accepts permanent confinement and may invoke allocating library code.
+/// Never call this after `vfork` or in the child of a multithreaded `fork` before exec.
 pub unsafe fn apply_to_self<'b>(profile: &CStr, why: &'b mut [u8]) -> Result<(), Refused<'b>> {
     let parameters: [*const c_char; 1] = [core::ptr::null()];
     let mut error: *mut c_char = core::ptr::null_mut();
     // SAFETY: a live NUL-ended profile, an empty NULL-ended parameter list, and a pointer the
     // library writes its error text to (or leaves null).
-    let said = unsafe { ffi::sandbox_init_with_parameters(profile.as_ptr(), 0, parameters.as_ptr(), &raw mut error) };
+    let said = unsafe { ffi::sandbox_init_with_parameters(profile.as_ptr(), 0, parameters.as_ptr(), core::ptr::addr_of_mut!(error)) };
     if said == 0 {
         return Ok(());
     }
-    let mut len = 0;
+    let mut said: &[u8] = &[];
     if !error.is_null() {
         // SAFETY: the library's error is NUL-ended text it owns until `sandbox_free_error`.
         let text = unsafe { CStr::from_ptr(error) }.to_bytes();
-        len = text.len().min(why.len());
-        why[..len].copy_from_slice(&text[..len]);
+        let len = text.len().min(why.len());
+        if let (Some(dst), Some(src)) = (why.get_mut(..len), text.get(..len)) {
+            dst.copy_from_slice(src);
+            said = dst;
+        }
         // SAFETY: the error the call above returned, freed once.
         unsafe { ffi::sandbox_free_error(error) };
     }
-    Err(Refused { said: &why[..len] })
+    Err(Refused { said })
 }
 
 #[cfg(test)]
@@ -166,18 +162,18 @@ mod tests {
 
     use super::SYMBOLS;
 
+    // SAFETY: Darwin dlsym takes an opaque handle and C name, returning a pointer.
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     }
-    /// `RTLD_DEFAULT`.
-    const DEFAULT: *mut c_void = -2isize as *mut c_void;
 
     /// Rule 45: each call this module declares is exported on this macOS.
     #[test]
     fn every_seatbelt_symbol_exists() {
+        use crate::posix::thread::RTLD_DEFAULT;
         for (name, api, why) in SYMBOLS {
             // SAFETY: `dlsym` reads a live NUL-ended name and returns an address or null.
-            let found = unsafe { dlsym(DEFAULT, name.as_ptr()) };
+            let found = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
             assert!(!found.is_null(), "libSystem has no `{name:?}` ({api:?}); blaze uses it for: {why}");
         }
     }
@@ -187,11 +183,11 @@ mod tests {
         // SAFETY: `getpid` and `getpgrp` take no pointers and cannot fail.
         let (pid, pgrp) = unsafe { (libc::getpid(), libc::getpgrp()) };
         let mut buf = [0i32; 64];
-        let count = super::group_pids(pgrp, &mut buf).expect("proc_listpgrppids for own group");
+        let count = crate::test_support::ok(super::group_pids(pgrp, &mut buf));
         assert!(count >= 1, "expected at least one PID in own process group {pgrp}");
         assert!(buf[..count].contains(&pid), "expected own pid {pid} in {:?}", &buf[..count]);
 
-        let empty = super::group_pids(i32::MAX, &mut buf).expect("missing group returns 0");
+        let empty = crate::test_support::ok(super::group_pids(i32::MAX, &mut buf));
         assert_eq!(empty, 0);
 
         let mut info = crate::macos::RusageInfoV4 { uuid: [0; 16], words: [0; 35] };

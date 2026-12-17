@@ -20,15 +20,12 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Cursor, Fields, FromValue, Kind, Map, ShapeError, ToValue, Value};
-use blaze_json::{
-    Limits as JsonLimits, WriteOptions as JsonWriteOptions, from_slice_in, to_string_of_in,
-};
-use blaze_own::{Alloc, String, Vec, cap};
-use blaze_tab::{Limits as TabLimits, read_typed};
+use blaze_own::{Alloc, AllocFailure, String, Vec};
 
 use crate::{
     ApiDecodeError, ApiTabDecodeError, CompileMode, DebugOpts, Request, SafetyPolicy, Target,
-    encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none, take_vec_or_empty,
+    JsonEncoding, TabEncoding, decode_input_json, decode_tab, encode_json, encode_tab, opt_str_eq, put,
+    take_bool_or_false, take_debug_or_none, take_optional_text, take_vec_or_empty,
 };
 
 /// Type alias for [`BuildSpec`] over an erased [`Alloc`] handle.
@@ -229,18 +226,6 @@ impl EmitMode {
             Self::Standalone { .. } => CompileMode::ExperimentalAot { opt_all },
         }
     }
-
-    /// Lift a [`CompileMode`] into canonical [`EmitMode`].
-    pub const fn from_compile_mode(mode: CompileMode, profile: Profile) -> Self {
-        match mode {
-            CompileMode::Jit { eager: false } => Self::Jit,
-            CompileMode::Jit { eager: true } => Self::Precompiled,
-            CompileMode::ExperimentalAot { .. } => Self::Standalone {
-                link: LinkMode::default_for_profile(profile),
-                lto: LtoMode::Thin,
-            },
-        }
-    }
 }
 
 impl fmt::Display for EmitMode {
@@ -261,10 +246,6 @@ pub struct BuildSpec<A: Allocator> {
     pub packages: Vec<String<A>, A>,
     /// Optional binary target name (`--bin <name>`).
     pub bin: Option<String<A>>,
-    /// Build optimization profile (`dev` or `release`).
-    pub profile: Profile,
-    /// Output emission mode (`jit`, `precompiled`, `bundle`, or `standalone { link }`).
-    pub emit: EmitMode,
     /// Optional cross-compile target triples (empty = host target).
     pub targets: Vec<String<A>, A>,
     /// Optional single-binary destination path (`-o <path>`).
@@ -273,15 +254,23 @@ pub struct BuildSpec<A: Allocator> {
     pub out_dir: Option<String<A>>,
     /// Optional portable `.blzpgo` profile path (`--pgo-profile <path>`).
     pub pgo_profile: Option<String<A>>,
+    /// Optional worker concurrency cap (`>= 1`).
+    pub workers: Option<u32>,
+    /// Build optimization profile (`dev` or `release`).
+    pub profile: Profile,
+    /// Output emission mode (`jit`, `precompiled`, `bundle`, or `standalone { link }`).
+    pub emit: EmitMode,
     /// Optimize every reachable function (`Standalone` only).
     pub opt_all: bool,
     /// Allow `unsafe` code (`--allow-unsafe`).
     pub allow_unsafe: bool,
-    /// Optional worker concurrency cap (`>= 1`).
-    pub workers: Option<u32>,
     /// Diagnostic / telemetry switches.
     pub debug: DebugOpts,
 }
+
+// The three empty EmitMode variants fit in unused values of a Standalone field.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ABuildSpec<'static>>() == 208);
 
 impl<A: Allocator> BuildSpec<A> {
     /// Default build spec (`Profile::Dev`, `EmitMode::Jit`, workspace default).
@@ -305,46 +294,43 @@ impl<A: Allocator> BuildSpec<A> {
         }
     }
 
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> BuildSpec<B> {
-        BuildSpec {
-            packages: clone_str_vec(&self.packages, alloc.clone()),
-            bin: self.bin.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
-            profile: self.profile,
-            emit: self.emit,
-            targets: clone_str_vec(&self.targets, alloc.clone()),
-            out: self.out.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
-            out_dir: self.out_dir.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
-            pgo_profile: self
-                .pgo_profile
-                .as_ref()
-                .map(|s| String::from_str_in(s.as_str(), alloc.clone())),
-            opt_all: self.opt_all,
-            allow_unsafe: self.allow_unsafe,
-            workers: self.workers,
-            debug: self.debug,
+    /// Validate cross-field invariants shared by strict JSON/TAB decoding and REPL pipeline actions.
+    pub fn validate(&self) -> Result<(), (&'static str, &'static str)> {
+        crate::validate_package_names(&self.packages).map_err(|msg| ("packages", msg))?;
+        for (field, value) in [
+            ("bin", &self.bin),
+            ("out", &self.out),
+            ("out_dir", &self.out_dir),
+            ("pgo_profile", &self.pgo_profile),
+        ] {
+            if let Some(text) = value {
+                crate::validate_option_value(text.as_str()).map_err(|msg| (field, msg))?;
+            }
         }
+        for target in self.targets.iter() {
+            validate_target_entry(target.as_str()).map_err(|msg| ("targets", msg))?;
+        }
+        self.validate_options()
     }
 
-    /// Validate cross-field invariants shared by strict JSON/TAB decoding and REPL pipeline actions.
-    pub fn validate(&self) -> Result<(), &'static str> {
+    fn validate_options(&self) -> Result<(), (&'static str, &'static str)> {
         if self.bin.is_some() && self.packages.len() > 1 {
-            return Err("`bin` requires at most one package in `packages`");
+            return Err(("bin", "`bin` requires at most one package in `packages`"));
         }
         if self.opt_all && !matches!(self.emit, EmitMode::Standalone { .. }) {
-            return Err("`opt_all: true` requires `emit: \"standalone\"`");
+            return Err(("opt_all", "`opt_all: true` requires `emit: \"standalone\"`"));
         }
         if self.out.is_some() && self.out_dir.is_some() {
-            return Err("cannot set both `out` and `out_dir`; choose one");
+            return Err(("out", "cannot set both `out` and `out_dir`; choose one"));
         }
         if self.out.is_some() && self.targets.len() > 1 {
-            return Err("`out` requires at most one target; use `out_dir` for multiple targets");
+            return Err(("out", "`out` requires at most one target; use `out_dir` for multiple targets"));
         }
         if self.emit == EmitMode::Bundle && self.targets.len() > 1 {
-            return Err("`emit: \"bundle\"` requires a single host target");
+            return Err(("emit", "`emit: \"bundle\"` requires a single host target"));
         }
         if self.workers == Some(0) {
-            return Err("`workers` must be >= 1");
+            return Err(("workers", "`workers` must be >= 1"));
         }
         Ok(())
     }
@@ -356,26 +342,26 @@ impl<A: Allocator> BuildSpec<A> {
     /// `debug`). Use [`Self::to_cli_argv_in`] or pass [`BuildSpec`] directly when preserving
     /// `profile`, multi-target `targets`, `out_dir`, `pgo_profile`, `workers`, or standalone
     /// [`LinkMode`] / [`LtoMode`].
-    pub fn to_request_in<B: Allocator + Clone>(&self, alloc: B) -> Request<B> {
+    pub fn to_request_in<B: Allocator + Clone>(&self, alloc: B) -> Result<Request<B>, AllocFailure> {
         let target = if let Some(bin) = &self.bin {
             let pkg = self.packages.first().map(|p| p.as_str());
-            Target::bin(pkg, bin.as_str(), alloc.clone())
+            Target::bin(pkg, bin.as_str(), alloc.clone())?
         } else if self.packages.is_empty() {
             Target::Workspace
-        } else if self.packages.len() == 1 {
-            Target::package(self.packages[0].as_str(), alloc.clone())
+        } else if let [package] = self.packages.as_slice() {
+            Target::package(package.as_str(), alloc.clone())?
         } else {
-            Target::Packages(clone_str_vec(&self.packages, alloc.clone()))
+            Target::packages(self.packages.iter().map(|name| name.as_str()), alloc.clone())?
         };
         let mut safety = SafetyPolicy::strict_in(alloc.clone());
         safety.allow_all_unsafe = self.allow_unsafe;
-        Request::Build {
+        Ok(Request::Build {
             target,
             mode: self.emit.to_compile_mode(self.opt_all),
-            out: self.out.as_ref().map(|o| String::from_str_in(o.as_str(), alloc)),
+            out: self.out.as_ref().map(|o| String::try_from_str_in(o.as_str(), alloc)).transpose()?,
             safety,
             debug: self.debug,
-        }
+        })
     }
 
     /// Convert this [`BuildSpec`] into ONE canonical `blaze build` argv (all selected packages
@@ -427,9 +413,7 @@ impl<A: Allocator> BuildSpec<A> {
             push_s(&mut argv, "--workers", &alloc);
             push_u32(&mut argv, workers, &alloc);
         }
-        if self.debug.stats {
-            push_s(&mut argv, "--stats", &alloc);
-        }
+        push_debug(&mut argv, self.debug, &alloc);
         argv
     }
 }
@@ -455,11 +439,11 @@ impl<A: Allocator + Clone> Clone for BuildSpec<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<BuildSpec<B>> for BuildSpec<A> {
     fn eq(&self, other: &BuildSpec<B>) -> bool {
-        str_vec_eq(&self.packages, &other.packages)
+        self.packages == other.packages
             && opt_str_eq(&self.bin, &other.bin)
             && self.profile == other.profile
             && self.emit == other.emit
-            && str_vec_eq(&self.targets, &other.targets)
+            && self.targets == other.targets
             && opt_str_eq(&self.out, &other.out)
             && opt_str_eq(&self.out_dir, &other.out_dir)
             && opt_str_eq(&self.pgo_profile, &other.pgo_profile)
@@ -504,6 +488,9 @@ pub struct TestSpec<A: Allocator> {
     pub debug: DebugOpts,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ATestSpec<'static>>() == 80);
+
 impl<A: Allocator> TestSpec<A> {
     /// Default empty test specification.
     pub fn default_in(alloc: A) -> Self {
@@ -516,20 +503,6 @@ impl<A: Allocator> TestSpec<A> {
             fail_fast: None,
             allow_unsafe: false,
             debug: DebugOpts::NONE,
-        }
-    }
-
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> TestSpec<B> {
-        TestSpec {
-            packages: clone_str_vec(&self.packages, alloc.clone()),
-            filter: self.filter.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
-            workers: self.workers,
-            lib: self.lib,
-            doc: self.doc,
-            fail_fast: self.fail_fast,
-            allow_unsafe: self.allow_unsafe,
-            debug: self.debug,
         }
     }
 
@@ -560,9 +533,7 @@ impl<A: Allocator> TestSpec<A> {
             push_s(&mut argv, "--workers", &alloc);
             push_u32(&mut argv, workers, &alloc);
         }
-        if self.debug.stats {
-            push_s(&mut argv, "--stats", &alloc);
-        }
+        push_debug(&mut argv, self.debug, &alloc);
         if let Some(filter) = &self.filter {
             push_s(&mut argv, "--", &alloc);
             push_s(&mut argv, filter.as_str(), &alloc);
@@ -588,7 +559,7 @@ impl<A: Allocator + Clone> Clone for TestSpec<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<TestSpec<B>> for TestSpec<A> {
     fn eq(&self, other: &TestSpec<B>) -> bool {
-        str_vec_eq(&self.packages, &other.packages)
+        self.packages == other.packages
             && opt_str_eq(&self.filter, &other.filter)
             && self.workers == other.workers
             && self.lib == other.lib
@@ -655,15 +626,18 @@ impl fmt::Display for CfgMatrixMode {
 pub struct CheckSpec<A: Allocator> {
     pub packages: Vec<String<A>, A>,
     pub targets: Vec<String<A>, A>,
+    pub workers: Option<u32>,
     pub verify: Option<bool>,
     /// Opt-in certifying compilation (`--certify`; default `false`, 0 ms overhead when off).
     pub certify: bool,
     /// `#[cfg]` check matrix mode (`Default` vs `AllCfgs` / `--all-cfgs`).
     pub matrix: CfgMatrixMode,
     pub allow_unsafe: bool,
-    pub workers: Option<u32>,
     pub debug: DebugOpts,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ACheckSpec<'static>>() == 80);
 
 impl<A: Allocator> CheckSpec<A> {
     /// Default workspace check specification (`certify: false`, `matrix: CfgMatrixMode::Default`).
@@ -680,20 +654,6 @@ impl<A: Allocator> CheckSpec<A> {
             allow_unsafe: false,
             workers: None,
             debug: DebugOpts::NONE,
-        }
-    }
-
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> CheckSpec<B> {
-        CheckSpec {
-            packages: clone_str_vec(&self.packages, alloc.clone()),
-            targets: clone_str_vec(&self.targets, alloc),
-            verify: self.verify,
-            certify: self.certify,
-            matrix: self.matrix,
-            allow_unsafe: self.allow_unsafe,
-            workers: self.workers,
-            debug: self.debug,
         }
     }
 
@@ -728,9 +688,7 @@ impl<A: Allocator> CheckSpec<A> {
             push_s(&mut argv, "--workers", &alloc);
             push_u32(&mut argv, workers, &alloc);
         }
-        if self.debug.stats {
-            push_s(&mut argv, "--stats", &alloc);
-        }
+        push_debug(&mut argv, self.debug, &alloc);
         argv
     }
 }
@@ -752,8 +710,8 @@ impl<A: Allocator + Clone> Clone for CheckSpec<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<CheckSpec<B>> for CheckSpec<A> {
     fn eq(&self, other: &CheckSpec<B>) -> bool {
-        str_vec_eq(&self.packages, &other.packages)
-            && str_vec_eq(&self.targets, &other.targets)
+        self.packages == other.packages
+            && self.targets == other.targets
             && self.verify == other.verify
             && self.certify == other.certify
             && self.matrix == other.matrix
@@ -786,10 +744,13 @@ pub struct RunSpec<A: Allocator> {
     pub bin: Option<String<A>>,
     pub args: Vec<String<A>, A>,
     pub pgo_profile: Option<String<A>>,
-    pub allow_unsafe: bool,
     pub workers: Option<u32>,
+    pub allow_unsafe: bool,
     pub debug: DebugOpts,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ARunSpec<'static>>() == 144);
 
 impl<A: Allocator> RunSpec<A> {
     /// Convert this [`RunSpec`] into ONE canonical `blaze run` argv.
@@ -816,9 +777,7 @@ impl<A: Allocator> RunSpec<A> {
             push_s(&mut argv, "--workers", &alloc);
             push_u32(&mut argv, workers, &alloc);
         }
-        if self.debug.stats {
-            push_s(&mut argv, "--stats", &alloc);
-        }
+        push_debug(&mut argv, self.debug, &alloc);
         if !self.args.is_empty() {
             push_s(&mut argv, "--", &alloc);
             for arg in self.args.iter() {
@@ -845,9 +804,9 @@ impl<A: Allocator + Clone> Clone for RunSpec<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<RunSpec<B>> for RunSpec<A> {
     fn eq(&self, other: &RunSpec<B>) -> bool {
-        str_vec_eq(&self.packages, &other.packages)
+        self.packages == other.packages
             && opt_str_eq(&self.bin, &other.bin)
-            && str_vec_eq(&self.args, &other.args)
+            && self.args == other.args
             && opt_str_eq(&self.pgo_profile, &other.pgo_profile)
             && self.allow_unsafe == other.allow_unsafe
             && self.workers == other.workers
@@ -880,7 +839,7 @@ impl<A: Allocator + Clone> FromValue<A> for LinkMode {
         match c.one_of(&["full", "incremental"])? {
             0 => Ok(Self::Full),
             1 => Ok(Self::Incremental),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("LinkMode variant index", &index)),
         }
     }
 }
@@ -896,7 +855,7 @@ impl<A: Allocator + Clone> FromValue<A> for LtoMode {
         match c.one_of(&["thin", "full"])? {
             0 => Ok(Self::Thin),
             1 => Ok(Self::Full),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("LtoMode variant index", &index)),
         }
     }
 }
@@ -912,7 +871,7 @@ impl<A: Allocator + Clone> FromValue<A> for Profile {
         match c.one_of(&["dev", "release"])? {
             0 => Ok(Self::Dev),
             1 => Ok(Self::Release),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("Profile variant index", &index)),
         }
     }
 }
@@ -951,7 +910,7 @@ fn decode_emit_mode_with_profile<A: Allocator + Clone>(
                 link: LinkMode::default_for_profile(profile),
                 lto: LtoMode::Thin,
             }),
-            _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+            index => Err(c.invalid("EmitMode variant index", &index)),
         },
         Kind::Map => c.fields(|f| {
             if let Some(sc) = f.cursor_opt("standalone")? {
@@ -962,10 +921,12 @@ fn decode_emit_mode_with_profile<A: Allocator + Clone>(
                 1 => Ok(EmitMode::Precompiled),
                 2 => Ok(EmitMode::Bundle),
                 3 => decode_standalone_fields(f, profile),
-                _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+                index => Err(c.invalid("EmitMode variant index", &index)),
             }
         }),
-        _ => Err(c.expected(Kind::Text)),
+        Kind::Null | Kind::Bool | Kind::Int | Kind::Float | Kind::Bytes | Kind::List => {
+            Err(c.expected(Kind::Text))
+        }
     }
 }
 
@@ -1010,12 +971,43 @@ fn take_workers_opt<A: Allocator + Clone>(
     }
 }
 
+/// Keep one triple per list entry. The CLI splits each `--target` on commas,
+/// and treats a standalone `--` as the start of passthrough arguments.
+pub fn validate_target_entry(entry: &str) -> Result<(), &'static str> {
+    crate::validate_option_value(entry)?;
+    if entry.trim().is_empty() || entry.contains(',') {
+        return Err("each targets entry must contain one nonempty target triple");
+    }
+    Ok(())
+}
+
+fn take_packages<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    alloc: A,
+) -> Result<Vec<String<A>, A>, ShapeError<A>> {
+    let names = crate::take_text_list(f, "packages", alloc, "package name", crate::validate_option_value)?;
+    if let Err(msg) = crate::validate_distinct_packages(&names) {
+        return Err(f.cursor("packages")?.invalid("packages", &msg));
+    }
+    Ok(names)
+}
+
+fn take_targets<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    alloc: A,
+) -> Result<Vec<String<A>, A>, ShapeError<A>> {
+    crate::take_text_list(f, "targets", alloc, "target triple", validate_target_entry)
+}
+
 impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
             let alloc = c.alloc().clone();
             let packages = take_vec_or_empty::<String<A>, A>(f, "packages", alloc.clone())?;
-            let bin = f.take_opt("bin")?;
+            if let Err(msg) = crate::validate_package_names(&packages) {
+                return Err(f.cursor("packages")?.invalid("BuildSpec.packages", &msg));
+            }
+            let bin = take_optional_text(f, "bin")?;
             let profile = match f.cursor_opt("profile")? {
                 Some(pc) => pc.get::<Profile>()?,
                 None => Profile::Dev,
@@ -1024,10 +1016,10 @@ impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
                 Some(ec) => decode_emit_mode_with_profile(&ec, profile)?,
                 None => EmitMode::Jit,
             };
-            let targets = take_vec_or_empty::<String<A>, A>(f, "targets", alloc)?;
-            let out: Option<String<A>> = f.take_opt("out")?;
-            let out_dir: Option<String<A>> = f.take_opt("out_dir")?;
-            let pgo_profile = f.take_opt("pgo_profile")?;
+            let targets = take_targets(f, alloc)?;
+            let out = take_optional_text(f, "out")?;
+            let out_dir = take_optional_text(f, "out_dir")?;
+            let pgo_profile = take_optional_text(f, "pgo_profile")?;
             let opt_all = take_bool_or_false(f, "opt_all")?;
             let allow_unsafe = take_bool_or_false(f, "allow_unsafe")?;
             let workers = take_workers_opt(f)?;
@@ -1047,13 +1039,8 @@ impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
                 workers,
                 debug,
             };
-            if let Err(msg) = spec.validate() {
-                if spec.opt_all && !matches!(spec.emit, EmitMode::Standalone { .. }) {
-                    if let Some(oc) = f.cursor_opt("opt_all")? {
-                        return Err(oc.invalid("BuildSpec.opt_all", &msg));
-                    }
-                }
-                return Err(c.invalid("BuildSpec", &msg));
+            if let Err((field, msg)) = spec.validate_options() {
+                return Err(f.cursor(field)?.invalid("BuildSpec", &msg));
             }
 
             Ok(spec)
@@ -1101,8 +1088,8 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for BuildSpec<A> {
 impl<A: Allocator + Clone> FromValue<A> for TestSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
-            let packages = take_vec_or_empty::<String<A>, A>(f, "packages", c.alloc().clone())?;
-            let filter = f.take_opt("filter")?;
+            let packages = take_packages(f, c.alloc().clone())?;
+            let filter = crate::take_test_filter(f)?;
             let workers = take_workers_opt(f)?;
             let lib = take_bool_or_false(f, "lib")?;
             let doc = take_bool_or_false(f, "doc")?;
@@ -1148,7 +1135,7 @@ impl<A: Allocator + Clone> FromValue<A> for CfgMatrixMode {
         match c.one_of(&["default", "all_cfgs"])? {
             0 => Ok(Self::Default),
             1 => Ok(Self::AllCfgs),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("CfgMatrixMode variant index", &index)),
         }
     }
 }
@@ -1163,8 +1150,8 @@ impl<A: Allocator + Clone> FromValue<A> for CheckSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
             let alloc = c.alloc().clone();
-            let packages = take_vec_or_empty::<String<A>, A>(f, "packages", alloc.clone())?;
-            let targets = take_vec_or_empty::<String<A>, A>(f, "targets", alloc)?;
+            let packages = take_packages(f, alloc.clone())?;
+            let targets = take_targets(f, alloc)?;
             let verify = f.take_opt("verify")?;
             let certify = take_bool_or_false(f, "certify")?;
             let matrix = match f.cursor_opt("matrix")? {
@@ -1221,10 +1208,10 @@ impl<A: Allocator + Clone> FromValue<A> for RunSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
             let alloc = c.alloc().clone();
-            let packages = take_vec_or_empty::<String<A>, A>(f, "packages", alloc.clone())?;
-            let bin = f.take_opt("bin")?;
-            let args = take_vec_or_empty::<String<A>, A>(f, "args", alloc)?;
-            let pgo_profile = f.take_opt("pgo_profile")?;
+            let packages = take_packages(f, alloc.clone())?;
+            let bin = take_optional_text(f, "bin")?;
+            let args = crate::take_args(f, alloc)?;
+            let pgo_profile = take_optional_text(f, "pgo_profile")?;
             let allow_unsafe = take_bool_or_false(f, "allow_unsafe")?;
             let workers = take_workers_opt(f)?;
             let debug = take_debug_or_none(f)?;
@@ -1269,15 +1256,12 @@ pub fn decode_emit_mode_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<EmitMode, ApiDecodeError<A>> {
-    from_slice_in::<EmitMode, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `mode` as deterministic compact JSON.
-pub fn encode_emit_mode_json<B: Allocator + Clone>(mode: EmitMode, alloc: B) -> String<B> {
-    match to_string_of_in(&mode, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("EmitMode contains no Value::Bytes or non-finite floats"),
-    }
+pub fn encode_emit_mode_json<'a>(mode: EmitMode) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(&mode)
 }
 
 /// Strictly decode a canonical [`BuildSpec`] from JSON (`blaze build '{...}'` / `blaze repl`).
@@ -1285,19 +1269,12 @@ pub fn decode_build_spec_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<BuildSpec<A>, ApiDecodeError<A>> {
-    from_slice_in::<BuildSpec<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc)
-        .map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `spec` as deterministic compact JSON (sorted keys).
-pub fn encode_build_spec_json<A: Allocator, B: Allocator + Clone>(
-    spec: &BuildSpec<A>,
-    alloc: B,
-) -> String<B> {
-    match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("BuildSpec contains no Value::Bytes or non-finite floats"),
-    }
+pub fn encode_build_spec_json<'a, A: Allocator>(spec: &BuildSpec<A>) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(spec)
 }
 
 /// Strictly decode a [`BuildSpec`] from compact `blaze-tab`.
@@ -1305,12 +1282,11 @@ pub fn decode_build_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<BuildSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    read_typed::<BuildSpec<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc)
-        .map_err(Into::into)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_build_spec_tab<A: Allocator>(spec: &BuildSpec<A>) -> cap::String using alloc: Alloc<'_> {
+pub fn encode_build_spec_tab<'a, A: Allocator>(spec: &BuildSpec<A>) -> TabEncoding<'a> using alloc: Alloc<'a> {
     encode_tab(spec)
 }
 
@@ -1319,18 +1295,12 @@ pub fn decode_test_spec_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<TestSpec<A>, ApiDecodeError<A>> {
-    from_slice_in::<TestSpec<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `spec` as deterministic compact JSON.
-pub fn encode_test_spec_json<A: Allocator, B: Allocator + Clone>(
-    spec: &TestSpec<A>,
-    alloc: B,
-) -> String<B> {
-    match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("TestSpec contains no Value::Bytes or non-finite floats"),
-    }
+pub fn encode_test_spec_json<'a, A: Allocator>(spec: &TestSpec<A>) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(spec)
 }
 
 /// Strictly decode a [`TestSpec`] from compact `blaze-tab`.
@@ -1338,11 +1308,11 @@ pub fn decode_test_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<TestSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    read_typed::<TestSpec<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_test_spec_tab<A: Allocator>(spec: &TestSpec<A>) -> cap::String using alloc: Alloc<'_> {
+pub fn encode_test_spec_tab<'a, A: Allocator>(spec: &TestSpec<A>) -> TabEncoding<'a> using alloc: Alloc<'a> {
     encode_tab(spec)
 }
 
@@ -1351,19 +1321,12 @@ pub fn decode_check_spec_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<CheckSpec<A>, ApiDecodeError<A>> {
-    from_slice_in::<CheckSpec<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc)
-        .map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `spec` as deterministic compact JSON.
-pub fn encode_check_spec_json<A: Allocator, B: Allocator + Clone>(
-    spec: &CheckSpec<A>,
-    alloc: B,
-) -> String<B> {
-    match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("CheckSpec contains no Value::Bytes or non-finite floats"),
-    }
+pub fn encode_check_spec_json<'a, A: Allocator>(spec: &CheckSpec<A>) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(spec)
 }
 
 /// Strictly decode a [`CheckSpec`] from compact `blaze-tab`.
@@ -1371,12 +1334,11 @@ pub fn decode_check_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<CheckSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    read_typed::<CheckSpec<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc)
-        .map_err(Into::into)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_check_spec_tab<A: Allocator>(spec: &CheckSpec<A>) -> cap::String using alloc: Alloc<'_> {
+pub fn encode_check_spec_tab<'a, A: Allocator>(spec: &CheckSpec<A>) -> TabEncoding<'a> using alloc: Alloc<'a> {
     encode_tab(spec)
 }
 
@@ -1385,58 +1347,34 @@ pub fn decode_run_spec_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<RunSpec<A>, ApiDecodeError<A>> {
-    from_slice_in::<RunSpec<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `spec` as deterministic compact JSON.
-pub fn encode_run_spec_json<A: Allocator, B: Allocator + Clone>(
-    spec: &RunSpec<A>,
-    alloc: B,
-) -> String<B> {
-    match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("RunSpec contains no Value::Bytes or non-finite floats"),
-    }
+pub fn encode_run_spec_json<'a, A: Allocator>(spec: &RunSpec<A>) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(spec)
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn clone_str_vec<A: Allocator, B: Allocator + Clone>(
-    src: &Vec<String<A>, A>,
-    alloc: B,
-) -> Vec<String<B>, B> {
-    let mut out = Vec::with_capacity_in(src.len(), alloc.clone());
-    for item in src.iter() {
-        out.push(String::from_str_in(item.as_str(), alloc.clone()));
-    }
-    out
-}
-
-fn str_vec_eq<A: Allocator, B: Allocator>(
-    a: &Vec<String<A>, A>,
-    b: &Vec<String<B>, B>,
-) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_str() == y.as_str())
-}
-
 fn push_s<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, s: &str, alloc: &B) {
     out.push(String::from_str_in(s, alloc.clone()));
 }
 
-fn push_u32<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, mut n: u32, alloc: &B) {
-    let mut buf = [0u8; 10];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10).to_le_bytes()[0];
-        n /= 10;
-        if n == 0 {
-            break;
+fn push_debug<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, debug: DebugOpts, alloc: &B) {
+    if debug.stats {
+        push_s(out, "--stats", alloc);
+    }
+    if debug.plain {
+        // Match the RPC planner's plain diagnostic view.
+        for word in ["--color", "never", "--view", "agent"] {
+            push_s(out, word, alloc);
         }
     }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push(String::from_str_in(s, alloc.clone()));
-    }
+}
+
+fn push_u32<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, n: u32, alloc: &B) {
+    out.push(blaze_own::text::format(alloc.clone(), core::format_args!("{n}")));
 }

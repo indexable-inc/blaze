@@ -10,7 +10,7 @@ use super::*;
 use super::chat::Draft;
 
 mod page;
-use blaze_own::DefaultIn;
+use blaze_own::{DefaultIn, DropWith, LinearGuard, cap, replace_linear};
 use harness_learn::{Input, Mark, tutor};
 use harness_native_ui_layout_api::{Size, SizeKind, Sizing};
 
@@ -60,7 +60,9 @@ enum Screen {
 /// What is kept between launches (`learn.json`: the shape the old serde derive wrote, every field defaulted when
 /// missing, a key it does not know skipped as the derive skipped it).
 struct Saved {
-    courses: blaze_own::Vec<Course, H>,
+    /// The grant for the courses, progress and runs. It stays with the courses through reloads.
+    a: H,
+    courses: cap::Vec<Course>,
     progress: Progress,
     /// The tutor's session, reused while the daemon still has it.
     tutor: Option<u64>,
@@ -68,7 +70,13 @@ struct Saved {
 
 impl Saved {
     fn new(a: H) -> Self {
-        Self { courses: blaze_own::Vec::new_in(a), progress: Progress::default_in(a), tutor: None }
+        Self { a, progress: Progress::default_in(a), tutor: None, courses: cap::Vec::new() }
+    }
+}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        replace_linear(&mut self.courses, cap::Vec::new()).drop_with(self.a.local());
     }
 }
 
@@ -86,11 +94,19 @@ impl blaze_data::FromValue<H> for Saved {
     fn from_value(c: &blaze_data::Cursor<'_, '_, H>) -> Result<Saved, blaze_data::ShapeError<H>> {
         let a = *c.alloc();
         let read = c.fields_lossy(|f| {
-            Ok::<_, blaze_data::ShapeError<H>>(Saved {
-                courses: f.opt_or_default("courses", || blaze_own::Vec::new_in(a))?,
-                progress: f.opt_or_default("progress", || Progress::default_in(a))?,
-                tutor: f.opt("tutor")?,
-            })
+            let mut saved = Saved::new(a);
+            if let Some(courses) = f.cursor_opt("courses")?.filter(|field| !field.is_null()) {
+                courses.strict().each(|item| {
+                    let course = item.get()?;
+                    let pushed = with alloc = a.local() { saved.courses.try_push(course) };
+                    pushed.map_err(|r| item.invalid("saved course", &r.why))
+                })?;
+            }
+            if let Some(progress) = f.opt("progress")? {
+                saved.progress = progress;
+            }
+            saved.tutor = f.opt("tutor")?;
+            Ok::<_, blaze_data::ShapeError<H>>(saved)
         })?;
         Ok(read.value)
     }
@@ -131,8 +147,6 @@ pub struct Learn {
     page_view: core::cell::Cell<u64>,
     page_node: core::cell::Cell<u64>,
     page_sent: String,
-    /// What the courses, the progress and the runs are held in.
-    a: H,
 }
 
 impl Learn {
@@ -159,7 +173,6 @@ impl Learn {
             page_view: core::cell::Cell::new(0),
             page_node: core::cell::Cell::new(0),
             page_sent: String::new(),
-            a,
         }
     }
 }
@@ -171,14 +184,15 @@ fn path() -> std::path::PathBuf {
 /// Today, as days since the Unix epoch in local time (so a day turns at the person's midnight).
 fn today() -> harness_learn::Day {
     let now = model::now_ms() / 1000;
-    // SAFETY: localtime_r writes only the `tm` it is given.
-    let off = unsafe {
-        let t = now as libc::time_t;
-        let mut tm: libc::tm = core::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        tm.tm_gmtoff
+    let off = match super::archive::local_time(now) {
+        Some(tm) => tm.tm_gmtoff,
+        None => {
+            eprintln!("harness-native: learn: local day unavailable for {now} s, using UTC");
+            0
+        }
     };
-    ((now as i64 + off as i64).max(0) / 86_400) as harness_learn::Day
+    let local = i128::from(now) + i128::from(off);
+    harness_learn::Day::try_from(local.max(0) / 86_400).unwrap_or(harness_learn::Day::MAX)
 }
 
 impl Learn {
@@ -187,7 +201,7 @@ impl Learn {
             return;
         }
         match std::fs::read(path()) {
-            Ok(bytes) => match blaze_json::from_slice_in::<Saved, H>(&bytes, blaze_json::Limits::SHIPPED, self.a) {
+            Ok(bytes) => match blaze_json::from_slice_in::<Saved, H>(&bytes, blaze_json::Limits::SHIPPED, self.saved.a) {
                 Ok(saved) => self.saved = saved,
                 // Refused, never read as empty: the next save would write over what the person learned.
                 Err(e) => {
@@ -209,13 +223,11 @@ impl Learn {
             return;
         }
         let p = path();
-        let tmp = p.with_extension("json.tmp");
         // Insertion order: the keys as the old derive wrote them, so a file diffs against the last one it replaced.
         let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
-        let done = blaze_json::to_string_of_in(&self.saved, options, self.a)
+        let done = blaze_json::to_string_of_in(&self.saved, options, self.saved.a)
             .map_err(|e| e.to_string())
-            .and_then(|b| std::fs::write(&tmp, b.as_bytes()).map_err(|e| e.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, &p).map_err(|e| e.to_string()));
+            .and_then(|b| crate::prefs::replace_json(&p, b.as_bytes()).map_err(|e| e.to_string()));
         if let Err(e) = done {
             self.note = format!("saving {}: {e}", p.display());
         }
@@ -236,7 +248,7 @@ impl Learn {
                 }
                 Some(&mut self.fill)
             }
-            _ => None,
+            (Screen::Step | Screen::Course { .. } | Screen::Making { .. } | Screen::Done { .. }, _) => None,
         }
     }
 
@@ -257,7 +269,7 @@ impl Learn {
     /// Start walking `lesson` of `course` if its steps are written; whether it did.
     fn start_lesson(&mut self, course: &str, lesson: &str) -> bool {
         let Some(c) = self.course(course) else { return false };
-        let Some(run) = c.lesson(lesson).and_then(|l| Run::lesson(c, l, model::now_ms(), self.a)) else { return false };
+        let Some(run) = c.lesson(lesson).and_then(|l| Run::lesson(c, l, model::now_ms(), self.saved.a)) else { return false };
         self.run = Some(run);
         self.screen = Screen::Step;
         true
@@ -380,7 +392,7 @@ impl App {
                 }
                 Arrived::Outline { ask, answer } if ask == l.ask => {
                     l.want = None;
-                    let a = l.a;
+                    let a = l.saved.a;
                     match answer.and_then(|t| Course::parse(&t, a).map_err(|e| e.to_string())) {
                         Ok(mut course) => {
                             // A second course on the same topic keeps its own progress.
@@ -390,8 +402,18 @@ impl App {
                                 course.id = proto::text(&format!("{base}-{n}"), a);
                                 n += 1;
                             }
-                            let (cid, first) = (owned(&course.id), owned(&course.lessons[0].id));
-                            l.saved.courses.insert_shift(0, course);
+                            let Some(lesson) = course.lessons.first() else {
+                                l.note = "The course has no lessons.".to_owned();
+                                l.screen = Screen::Home;
+                                continue;
+                            };
+                            let (cid, first) = (owned(&course.id), owned(&lesson.id));
+                            let inserted = with alloc = a.local() { l.saved.courses.try_insert_shift(0, course) };
+                            if let Err(r) = inserted {
+                                l.note = format!("Saving the new course: {}", r.why);
+                                l.screen = Screen::Home;
+                                continue;
+                            }
                             l.draft = Draft::default();
                             l.save();
                             self.learn_open(&mut l, &cid, &first);
@@ -404,7 +426,7 @@ impl App {
                 }
                 Arrived::Steps { ask, course, lesson, answer } if ask == l.ask => {
                     l.want = None;
-                    let a = l.a;
+                    let a = l.saved.a;
                     let made = answer.and_then(|t| {
                         let c = l.course(&course).ok_or_else(|| format!("course {course:?} is gone"))?;
                         let outline = c.lesson(&lesson).ok_or_else(|| format!("lesson {lesson:?} of course {course:?} is gone"))?;
@@ -466,21 +488,35 @@ impl App {
             return;
         };
         let (inbox, ask) = (l.inbox.clone(), l.ask);
-        match want {
-            Want::Outline { topic } => {
-                self.link.chat_aside(tutor, &tutor::outline(&topic, l.a), move |answer| {
-                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push(Arrived::Outline { ask, answer });
-                });
-            }
+        let heap = l.saved.a.local();
+        let prompt = match &want {
+            Want::Outline { topic } => with alloc = heap { tutor::outline(topic) },
             Want::Steps { course, lesson } => {
-                let Some(c) = l.course(&course) else { return };
-                let Some(outline) = c.lesson(&lesson) else { return };
-                let prompt = tutor::steps(c, outline, &l.saved.progress.shaky(c), l.a);
-                self.link.chat_aside(tutor, &prompt, move |answer| {
-                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push(Arrived::Steps { ask, course, lesson, answer });
-                });
+                let Some(c) = l.course(course) else { return };
+                let Some(outline) = c.lesson(lesson) else { return };
+                let shaky = with alloc = heap { l.saved.progress.shaky(c) };
+                shaky.and_then(|checks| {
+                    let checks = LinearGuard::new(checks, |v| v.drop_with(heap));
+                    with alloc = heap { tutor::steps(c, outline, &checks) }
+                })
             }
-        }
+        };
+        let prompt = match prompt {
+            Ok(text) => LinearGuard::new(text, |s| s.drop_with(heap)),
+            Err(why) => {
+                l.want = None;
+                l.note = format!("Preparing the tutor prompt: {why}");
+                l.screen = Screen::Home;
+                return;
+            }
+        };
+        self.link.chat_aside(tutor, &prompt, move |answer| {
+            let arrived = match want {
+                Want::Outline { .. } => Arrived::Outline { ask, answer },
+                Want::Steps { course, lesson } => Arrived::Steps { ask, course, lesson, answer },
+            };
+            inbox.lock().unwrap_or_else(|e| e.into_inner()).push(arrived);
+        });
     }
 
     /// Open `lesson` of `course`: walk it if it is written, else ask the tutor to write it.
@@ -499,8 +535,17 @@ impl App {
     /// Continue `course` (the home's card): what is due first, as a review, then its next lesson.
     fn learn_continue(&self, l: &mut Learn, course: &str) {
         let Some(c) = l.course(course) else { return };
-        let due = l.saved.progress.due(c, today());
-        if let Some(run) = Run::review(c, &due, model::now_ms(), l.a) {
+        let heap = l.saved.a.local();
+        let due = match with alloc = heap { l.saved.progress.due(c, today()) } {
+            Ok(checks) => LinearGuard::new(checks, |v| v.drop_with(heap)),
+            Err(why) => {
+                l.note = format!("Preparing the review queue: {why}");
+                return;
+            }
+        };
+        let review = Run::review(c, &due, model::now_ms(), l.saved.a);
+        drop(due);
+        if let Some(run) = review {
             l.run = Some(run);
             l.screen = Screen::Step;
             return;
@@ -565,7 +610,7 @@ impl App {
                 }
                 "up" | "down" => {
                     if let (Some(run), Ok(i)) = (l.run.as_mut(), arg.parse::<usize>()) {
-                        let to = if name == "up" { i.saturating_sub(1) } else { i + 1 };
+                        let to = if name == "up" { i.saturating_sub(1) } else { i.saturating_add(1) };
                         run.step(Input::Move { from: i, to }, &mut l.saved.progress, today());
                     }
                 }
@@ -650,7 +695,11 @@ impl App {
                 match item {
                     model::chat::Item::User { text, .. } => said.push_str(&format!("\nPerson: {}\n", text.trim())),
                     model::chat::Item::Text { text, .. } => said.push_str(&format!("\nAgent: {}\n", text.trim())),
-                    _ => {}
+                    model::chat::Item::Thinking { .. }
+                    | model::chat::Item::Tool { .. }
+                    | model::chat::Item::Note { .. }
+                    | model::chat::Item::Error { .. }
+                    | model::chat::Item::TurnEnd { .. } => {}
                 }
             }
         }
@@ -665,7 +714,7 @@ impl App {
             "Understanding what was done in the conversation below, well enough to explain it and do it again without \
 help: the ideas it relied on, why each decision was made, and what would have gone wrong otherwise. Teach the ideas, \
 not the transcript.\n\nThe conversation:\n{}",
-            &said[from..]
+            said.get(from..).unwrap_or(&said)
         );
         self.learn_teach(&topic);
     }
@@ -743,7 +792,7 @@ not the transcript.\n\nThe conversation:\n{}",
                     let free = match (&l.screen, l.run.as_ref().and_then(Run::view)) {
                         (Screen::Step, Some(v)) => v.mark.is_some() || matches!(v.step, Step::Read { .. }),
                         (Screen::Done { .. }, _) => true,
-                        _ => false,
+                        (Screen::Step, None) | (Screen::Home | Screen::Course { .. } | Screen::Making { .. }, _) => false,
                     };
                     if free {
                         me.learn_next(l);
@@ -780,13 +829,13 @@ not the transcript.\n\nThe conversation:\n{}",
                                 }
                                 l.at = to;
                             }
-                            _ => {}
+                            Some(_) | None => {}
                         }
                     }
                 }
                 "back" => match l.screen {
                     Screen::Home => l.draft = Draft::default(),
-                    _ => me.learn_leave(l),
+                    Screen::Step | Screen::Course { .. } | Screen::Making { .. } | Screen::Done { .. } => me.learn_leave(l),
                 },
                 // Backspace under Learn's binding: the field's erase, as the chat input's.
                 "erase" => _ = l.edit(|d| _ = d.edit_line("backspace")),
@@ -823,7 +872,7 @@ not the transcript.\n\nThe conversation:\n{}",
                         Step::Read { .. } | Step::Order { .. } => {}
                     }
                 }
-                _ => {}
+                (Screen::Step, None) | (Screen::Course { .. } | Screen::Making { .. } | Screen::Done { .. }, _) => {}
             }
         }
         self.poke();
@@ -893,7 +942,7 @@ not the transcript.\n\nThe conversation:\n{}",
         view::for_each_of(list, rows, |row, c, _| {
             row.action(&format!("learn:course:{}", c.id));
             set_text(row, "title", &c.title);
-            let due = l.saved.progress.due(c, day).len();
+            let due = l.saved.progress.due_count(c, day);
             set_text(row, "due", &if due == 0 { String::new() } else { due.to_string() });
         });
     }
@@ -938,7 +987,7 @@ not the transcript.\n\nThe conversation:\n{}",
             (Screen::Making { .. }, _) => ("making", "hn.LearnMaking"),
             (Screen::Done { .. }, _) => ("done", "hn.LearnDone"),
             (Screen::Course { course }, _) if l.course(course).is_some() => ("course", "hn.LearnPath"),
-            _ => ("home", "hn.LearnHome"),
+            (Screen::Home | Screen::Course { .. }, _) | (Screen::Step, None) => ("home", "hn.LearnHome"),
         };
         view::for_each_of(page, [(key, prefab, ())], |v, (), _| match (&l.screen, &l.run) {
             (Screen::Step, Some(run)) => fill_step(v, l, run),
@@ -960,7 +1009,7 @@ not the transcript.\n\nThe conversation:\n{}",
                 set_text(v, "score", score);
                 set_text(v, "next", next);
                 let more = l.course(course).is_some_and(|c| {
-                    l.saved.progress.next_lesson(c).is_some() || !l.saved.progress.due(c, today()).is_empty()
+                    l.saved.progress.next_lesson(c).is_some() || l.saved.progress.due_count(c, today()) != 0
                 });
                 if let Some(go) = v.part("row").and_then(|r| r.part("go")) {
                     if more {
@@ -970,7 +1019,7 @@ not the transcript.\n\nThe conversation:\n{}",
                     }
                 }
             }
-            _ => fill_home(v, l),
+            (Screen::Home | Screen::Course { .. }, _) | (Screen::Step, None) => fill_home(v, l),
         });
     }
 }
@@ -981,16 +1030,20 @@ not the transcript.\n\nThe conversation:\n{}",
 fn field_text(field: View<'_>, d: &Draft) -> u64 {
     use harness_native_ui_text_api::TextEdit;
     let Some(t) = field.part("text") else { return 0 };
-    let units = |b: usize| d.text.get(..b).map_or(0, |s| s.encode_utf16().count()) as u32;
+    let utf16_len = |s: &str| u32::try_from(s.encode_utf16().count()).unwrap_or(u32::MAX);
+    let units = |b: usize| d.text.get(..b).map_or(0, utf16_len);
     let marked = d.marked.as_deref().unwrap_or("");
     let shown = if marked.is_empty() {
         std::borrow::Cow::Borrowed(d.text.as_str())
+    } else if let (Some(before), Some(after)) = (d.text.get(..d.caret), d.text.get(d.caret..)) {
+        std::borrow::Cow::Owned(format!("{before}{marked}{after}"))
     } else {
-        std::borrow::Cow::Owned(format!("{}{marked}{}", &d.text[..d.caret], &d.text[d.caret..])) // alloc: one field's words while an input method composes
+        eprintln!("harness-native: learn: invalid composition offset {}", d.caret);
+        return 0;
     };
     t.text(&shown);
     let caret = units(d.caret);
-    let mark_hi = caret + marked.encode_utf16().count() as u32;
+    let mark_hi = caret.saturating_add(utf16_len(marked));
     let was = t.entity().try_cloned::<&TextEdit>().unwrap_or_default();
     let next = TextEdit { caret: if marked.is_empty() { caret } else { mark_hi }, anchor: units(d.anchor), mark_lo: caret, mark_hi, focused: true, ..was };
     if next != was {
@@ -1032,7 +1085,7 @@ fn fill_home(v: View<'_>, l: &Learn) {
             row.action(&format!("learn:course:{}", c.id));
             if let Some(head) = row.part("head") {
                 set_text(head, "title", &c.title);
-                let due = l.saved.progress.due(c, day).len();
+                let due = l.saved.progress.due_count(c, day);
                 set_text(head, "due", &match due {
                     0 => String::new(),
                     n => format!("{n} to review"),
@@ -1064,7 +1117,7 @@ fn fill_path(v: View<'_>, l: &Learn, c: &Course) {
     let p = &l.saved.progress;
     let done = c.lessons.iter().filter(|x| p.finished(&c.id, &x.id)).count();
     let next = p.next_lesson(c).map(|x| x.id.as_str());
-    let due = p.due(c, day).len();
+    let due = p.due_count(c, day);
     let kicker = match (next, due) {
         (Some(_), _) => format!("Lesson {} of {}", done + 1, c.lessons.len()),
         (None, 0) => "Course finished".to_owned(),
@@ -1179,7 +1232,7 @@ fn fill_step(v: View<'_>, l: &Learn, run: &Run) {
                     let hint = match (s.mark, s.typed.is_empty()) {
                         (Some(Mark::Wrong), _) => format!("   \u{2192} {answer}"),
                         (None, true) => "Type the missing part".to_owned(),
-                        _ => String::new(),
+                        (Some(Mark::Right), _) | (None, false) => String::new(),
                     };
                     set_text(f, "hint", &hint);
                 });
@@ -1196,7 +1249,7 @@ fn fill_step(v: View<'_>, l: &Learn, run: &Run) {
                     (format!("{item}:{look}"), look, (at, item))
                 });
                 view::for_each_of(list, rows, |row, (at, item), _| {
-                    set_text(row, "words", &items[item]);
+                    set_text(row, "words", items.get(item).map_or("Missing item", |s| s.as_str()));
                     if let Some(k) = row.part("key") {
                         set_text(k, "label", &(at + 1).to_string());
                     }
@@ -1231,7 +1284,7 @@ fn fill_step(v: View<'_>, l: &Learn, run: &Run) {
         let hint = match (s.step, s.mark) {
             (Step::Choice { .. }, None) => "\u{2191}\u{2193} or 1\u{2013}9 to pick \u{b7} return to check",
             (Step::Order { .. }, None) => "\u{2191}\u{2193} to choose \u{b7} shift \u{2191}\u{2193} to move \u{b7} return to check",
-            _ => "return",
+            (Step::Fill { .. } | Step::Read { .. }, None) | (_, Some(_)) => "return",
         };
         if let Some(row) = foot.part("row") {
             set_text(row, "hint", hint);
@@ -1263,13 +1316,14 @@ impl App {
     pub fn shot_learn(&mut self, screen: &str) -> Result<(), String> {
         let mut l = self.learn.borrow_mut();
         let l = &mut *l;
-        let a = l.a;
+        let a = l.saved.a;
         let course = Course::parse(DEMO, a).map_err(|e| e.to_string())?;
         l.shot = true;
         let day = today();
         let mut p = Progress::default_in(a);
         let walk = |run: &mut Run, p: &mut Progress, inputs: &[Input<'_>]| inputs.iter().for_each(|i| run.step(*i, p, day));
-        let mut run = Run::lesson(&course, &course.lessons[0], 7, a).ok_or("the demo's first lesson has no steps")?;
+        let first = course.lessons.first().ok_or("the demo has no lessons")?;
+        let mut run = Run::lesson(&course, first, 7, a).ok_or("the demo's first lesson has no steps")?;
         let to_choice = [Input::Next];
         let to_fill = [Input::Next, Input::Choose(2), Input::Submit, Input::Next];
         match screen {
@@ -1310,11 +1364,12 @@ impl App {
             l.draft = Draft::default();
             l.screen = Screen::Course { course: owned(&course.id) };
         }
-        let mut courses = blaze_own::Vec::new_in(a);
+        let mut saved = Saved { a, courses: cap::Vec::new(), progress: p, tutor: None };
         if screen != "new" {
-            courses.push(course);
+            let pushed = with alloc = a.local() { saved.courses.try_push(course) };
+            pushed.map_err(|r| format!("Preparing the Learn fixture: {}", r.why))?;
         }
-        l.saved = Saved { courses, progress: p, tutor: None };
+        l.saved = saved;
         if matches!(screen, "read" | "choice" | "picked" | "right" | "wrong" | "fill" | "order" | "done") {
             l.run = Some(run);
             l.screen = Screen::Step;

@@ -60,7 +60,35 @@ fn count(n: u32) -> u32 {
     total
 }
 
+trait Decode: Sized {
+    fn read(input: &mut u32) -> Option<Self>;
+}
+
+impl Decode for Circle {
+    fn read(input: &mut u32) -> Option<Self> {
+        Some(Self { r: *input as i64 })
+    }
+}
+
+impl Decode for Square {
+    fn read(input: &mut u32) -> Option<Self> {
+        Some(Self { side: *input as i64 })
+    }
+}
+
+fn decode(input: &mut u32) -> Option<(Circle, Square)> {
+    let circle: Circle = Decode::read(input)?;
+    let square: Square = Decode::read(input)?;
+    Some((circle, square))
+}
+
 fn main() {
+    let mut input = 4u32;
+    if let Some((circle, square)) = decode(&mut input) {
+        assert!(circle.size() == 12 && square.size() == 16);
+    } else {
+        assert!(false);
+    }
     let c: Circle = Circle { r: 4 };
     let s: Square = Square { side: 5 };
     let n: i64 = 7;

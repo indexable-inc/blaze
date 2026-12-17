@@ -158,6 +158,7 @@ pub enum Incoherent {
 /// Why a lookup stopped.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ImplLookupError<E> {
+    Graph { from: CrateIndex, error: FormatError },
     /// The record could not be had: the source's own error.
     Records { krate: CrateItemKey, record: RecordKind, error: E },
     /// The record's bytes are not one.
@@ -173,6 +174,9 @@ pub enum ImplLookupError<E> {
 impl<E: fmt::Display> fmt::Display for ImplLookupError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ImplLookupError::Graph { from, error } => {
+                write!(f, "invalid crate graph closure for index {}: {error}", from.get())
+            }
             ImplLookupError::Records { krate, record, error } => {
                 write!(f, "the {record} of the crate {krate:x} could not be read: {error}")
             }
@@ -231,19 +235,14 @@ enum Reach<'g> {
 }
 
 impl<'g> Reach<'g> {
-    fn words(&self) -> usize {
-        match self {
-            Reach::Rows { closure, .. } | Reach::Inherent { closure, .. } => closure.len(),
-            Reach::Listed(_) => 0,
-        }
-    }
-
-    fn word(&self, graph: &CrateGraphView<'g>, w: usize) -> u64 {
+    // CrateGraphView validates equal row widths and zero padding at read time.
+    // A missing word therefore marks the end of the graph.
+    fn word(&self, graph: &CrateGraphView<'g>, w: usize) -> Option<u64> {
         match *self {
-            Reach::Listed(_) => 0,
-            Reach::Rows { closure, trait_row } => closure[w] & trait_row[w],
+            Reach::Listed(_) => None,
+            Reach::Rows { closure, trait_row } => Some(*closure.get(w)? & *trait_row.get(w)?),
             Reach::Inherent { closure, def, from, lang } => {
-                let (mut bits, mut kept) = (closure[w], 0u64);
+                let (mut bits, mut kept) = (*closure.get(w)?, 0u64);
                 while bits != 0 {
                     let bit = bits.trailing_zeros();
                     bits &= bits - 1;
@@ -255,7 +254,7 @@ impl<'g> Reach<'g> {
                         kept |= 1 << bit;
                     }
                 }
-                kept
+                Some(kept)
             }
         }
     }
@@ -358,8 +357,9 @@ pub fn candidates<'g, 'c, C: ImplRecords>(
         Some(def) => Some(graph.dependents_row(crate_of(graph, def)?)),
         None => None,
     };
-    let reach =
-        Reach::Rows { closure: graph.closure_row(from), trait_row: graph.dependents_row(trait_crate) };
+    let closure = crate::checked_closure(graph, from)
+        .map_err(|error| ImplLookupError::Graph { from, error })?;
+    let reach = Reach::Rows { closure, trait_row: graph.dependents_row(trait_crate) };
     Ok(Candidates::new(Some(*graph), cx, reach, Some(trait_), trait_wants(trait_, shape), self_row))
 }
 
@@ -400,7 +400,8 @@ pub fn inherent_candidates<'g, 'c, C: ImplRecords>(
     };
     let wants = inherent_wants(shape);
     let reach = Reach::Inherent {
-        closure: graph.closure_row(from),
+        closure: crate::checked_closure(graph, from)
+            .map_err(|error| ImplLookupError::Graph { from, error })?,
         def,
         from: match def {
             Some(_) => None,
@@ -433,10 +434,10 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                 *want = None;
             }
         }
-        if let Some(current) = &mut self.current
-            && current.bucket.as_ref().is_some_and(|(bucket, _)| bucket.key().shape().is_blanket())
-        {
-            current.bucket = None;
+        if let Some(current) = &mut self.current {
+            if current.bucket.as_ref().is_some_and(|(bucket, _)| bucket.key().shape().is_blanket()) {
+                current.bucket = None;
+            }
         }
         self.done |= self.trait_.is_none() && self.wants.iter().all(Option::is_none);
         self
@@ -466,13 +467,13 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                 let bit = self.bits.trailing_zeros().widen_to::<usize>();
                 self.bits &= self.bits - 1;
                 let at = (self.word - 1) * 64 + bit;
-                let names_shape = self.first_in.is_none_or(|row| row[at / 64] & (1 << (at % 64)) != 0);
+                let names_shape = match self.first_in {
+                    Some(row) => *row.get(at / 64)? & (1 << bit) != 0,
+                    None => true,
+                };
                 return Some((at, graph.key(CrateIndex::of_bit(at)), names_shape));
             }
-            if self.word >= self.reach.words() {
-                return None;
-            }
-            self.bits = self.reach.word(&graph, self.word);
+            self.bits = self.reach.word(&graph, self.word)?;
             self.word += 1;
         }
     }
@@ -491,11 +492,19 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                 if let Some((bucket, at)) = &mut current.bucket {
                     if let Some(row) = bucket.row(*at) {
                         *at += 1;
-                        return row.map(Some).map_err(|error| ImplLookupError::Format {
+                        let row = row.map_err(|error| ImplLookupError::Format {
                             krate,
                             record: RecordKind::Bucket,
                             error,
-                        });
+                        })?;
+                        if !row.impl_.is_of(krate) || BucketKey::of(&row) != bucket.key() {
+                            return Err(ImplLookupError::Format {
+                                krate,
+                                record: RecordKind::Bucket,
+                                error: FormatError::Invalid { at: 0, what: "impl row belongs to another crate or bucket" },
+                            });
+                        }
+                        return Ok(Some(row));
                     }
                     current.bucket = None;
                 }
@@ -580,6 +589,13 @@ fn open_want<'c, C: ImplRecords>(
             bucket: hit.bucket,
             wanted: want.key,
             found: bucket.key(),
+        });
+    }
+    if bucket.hash() != hash || bucket.is_empty() || bucket.len() != hit.rows.widen_to::<usize>() {
+        return Err(ImplLookupError::Format {
+            krate,
+            record: RecordKind::Bucket,
+            error: FormatError::Invalid { at: 0, what: "empty impl bucket or directory hash or row count mismatch" },
         });
     }
     Ok(Some((bucket, 0)))

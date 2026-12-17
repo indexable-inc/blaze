@@ -18,17 +18,17 @@ impl fmt::Display for Field {
         let group = match self.group {
             Group::Counts => "counts",
             Group::Sizes => "sizes",
-            Group::FrameBytes => "frame_bytes",
+            Group::FrameTagBytes => "frame_bytes",
             Group::FrameResets => "frame_resets",
             Group::Calls => "calls",
             Group::CallNs => "call_ns",
         };
         match self.group {
-            Group::Calls | Group::CallNs => match Call::ALL.iter().find(|call| **call as usize == self.index) {
+            Group::Calls | Group::CallNs => match Call::ALL.iter().find(|call| call.index() == self.index) {
                 Some(call) => write!(f, "{group}[{}]", call.name()),
                 None => write!(f, "{group}[{}]", self.index),
             },
-            _ => write!(f, "{group}[{}]", self.index),
+            Group::Counts | Group::Sizes | Group::FrameTagBytes | Group::FrameResets => write!(f, "{group}[{}]", self.index),
         }
     }
 }
@@ -55,20 +55,20 @@ pub struct Grouped(pub u64);
 
 impl fmt::Display for Grouped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let n = self.0;
-        let mut groups = [0u16; 7];
+        // A u64 has at most 20 decimal digits. Keep the leading group in rest.
+        let mut groups = [0u64; 6];
+        let mut rest = self.0;
         let mut len = 0;
-        let mut rest = n;
-        loop {
-            groups[len] = (rest % 1000) as u16;
-            len += 1;
-            rest /= 1000;
-            if rest == 0 {
+        for group in &mut groups {
+            if rest < 1000 {
                 break;
             }
+            *group = rest % 1000;
+            rest /= 1000;
+            len += 1;
         }
-        write!(f, "{}", groups[len - 1])?;
-        for group in groups[..len - 1].iter().rev() {
+        write!(f, "{rest}")?;
+        for group in groups.iter().take(len).rev() {
             write!(f, ",{group:03}")?;
         }
         Ok(())
@@ -172,7 +172,7 @@ impl fmt::Display for Used {
             write!(f, "{} frees {}", Grouped(self.count(Count::HeapFrees)), Bytes(self.count(Count::HeapFreedBytes)))?;
         }
         match (self.frame_bytes(), self.frame_resets()) {
-            (Err(overflow), _) | (_, Err(overflow)) => {
+            (Err(overflow), Ok(_)) | (Err(overflow), Err(_)) | (Ok(_), Err(overflow)) => {
                 sep(f, first)?;
                 write!(f, "OVERFLOWED {overflow}")?;
             }
@@ -205,7 +205,7 @@ impl fmt::Display for Used {
         }
         for call in Call::ALL {
             let (count, ns) = self.calls(call);
-            if count > 0 {
+            if count > 0 || ns > 0 {
                 sep(f, first)?;
                 write!(f, "{} {}", Grouped(count), call.name())?;
                 if ns > 0 {
@@ -214,13 +214,13 @@ impl fmt::Display for Used {
             }
         }
         // The stretch's waits, by what they waited on (D171): charged at each wait's way out.
-        if self.waited.total().0 > 0 {
+        if self.waited.total() != (0, 0) {
             sep(f, first)?;
             write!(f, "{}", self.waited)?;
         }
         // The lock that made the stretch wait longest, and who held it: `waited 12 ms on lock
         // `store.head`, held by `merge``.
-        if let Some(row) = self.locks.by_wait()[0] {
+        if let Some(Some(row)) = self.locks.by_wait().first() {
             sep(f, first)?;
             write!(f, "waited {} on lock `{}`", Ns(row.ns), row.lock)?;
             if let Some(top) = row.top {
@@ -280,13 +280,22 @@ pub struct LocksReport<'a> {
 impl fmt::Display for LocksReport<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let locks = &self.used.locks;
-        let (count, ns) = locks.total();
+        // A sum may have saturated inside a single lock row before this fold.
+        if self.used.lock_overflowed() {
+            return f.write_str("locks: OVERFLOWED lock wait count or nanoseconds");
+        }
+        let Some((count, ns)) = locks.checked_total() else {
+            return f.write_str("locks: OVERFLOWED lock wait count or nanoseconds");
+        };
         write!(f, "locks: {} contended, {} waits {}", locks.named(), Grouped(count), Ns(ns))?;
         if let Some(worker_ns) = self.worker_ns.filter(|ns| *ns > 0) {
             let per_mille = u128::from(ns) * 1000 / u128::from(worker_ns);
             write!(f, " = {}.{}% of {} worker time", per_mille / 10, per_mille % 10, Ns(worker_ns))?;
         }
+        let (mut rest, mut rest_ns) = (count, ns);
         for row in locks.by_wait().iter().flatten().take(REPORT_LOCKS) {
+            rest -= row.contended;
+            rest_ns -= row.ns;
             write!(f, "\n  {:<24} {} waits {}, longest {}", row.lock, Grouped(row.contended), Ns(row.ns), Ns(row.longest_ns))?;
             if row.reads_behind_write > 0 {
                 write!(f, "; {} readers behind a writer", Grouped(row.reads_behind_write))?;
@@ -302,10 +311,7 @@ impl fmt::Display for LocksReport<'_> {
                 write!(f, "; {} with no holder seen", Grouped(row.unseen_holder))?;
             }
         }
-        let shown: u64 = locks.by_wait().iter().flatten().take(REPORT_LOCKS).map(|row| row.contended).sum();
-        let shown_ns: u64 = locks.by_wait().iter().flatten().take(REPORT_LOCKS).map(|row| row.ns).sum();
-        let (rest, rest_ns) = (count.saturating_sub(shown), ns.saturating_sub(shown_ns));
-        if rest > 0 {
+        if rest > 0 || rest_ns > 0 {
             write!(f, "\n  {:<24} {} waits {}", "other", Grouped(rest), Ns(rest_ns))?;
         }
         f.write_str("\n  never contended: not counted (counting acquires would cost the uncontended path)")?;

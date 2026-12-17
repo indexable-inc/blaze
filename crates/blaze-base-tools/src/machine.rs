@@ -36,7 +36,7 @@ pub struct MachineIdError<'m> {
 
 impl fmt::Display for MachineIdError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "`{}` is not of the form of {} (D192: what comes from the machine is keyed by its identity)", self.text, self.what)
+        write!(f, "`{}` is not of the form of {} (D192: what comes from the machine is keyed by its identity)", self.text.escape_debug(), self.what)
     }
 }
 
@@ -118,8 +118,13 @@ impl FromMachine<'_> {
     pub fn identity_into(&self, out: &mut impl FnMut(&[u8])) {
         out(&[self.tag()]);
         let mut field = |text: &str| {
-            let len = u64::try_from(text.len()).expect("field length fits in u64");
-            out(&len.to_le_bytes());
+            // Zero-extend the native length to the key's fixed width.
+            const _: () = assert!(usize::BITS <= u64::BITS);
+            let mut len = [0u8; 8];
+            for (byte, value) in len.iter_mut().zip(text.len().to_le_bytes()) {
+                *byte = value;
+            }
+            out(&len);
             out(text.as_bytes());
         };
         match self {

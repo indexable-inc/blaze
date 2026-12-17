@@ -225,14 +225,8 @@ pub enum By {
 
 impl By {
     /// The request's word back as its signal; 0 is none.
-    const fn of_code(code: u8) -> Option<By> {
-        match code {
-            1 => Some(By::Interrupt),
-            2 => Some(By::Terminate),
-            3 => Some(By::Info),
-            4 => Some(By::User1),
-            _ => None,
-        }
+    fn of_number(number: u8) -> Option<By> {
+        [By::Interrupt, By::Terminate, By::Info, By::User1].into_iter().find(|by| by.number() == number)
     }
 
     /// The signal's name as `kill -l` prints it, with its `SIG`.
@@ -278,22 +272,22 @@ impl Requests {
     /// Asked to stop by `by`. The first ask is kept: a Ctrl-C after a SIGTERM still names the
     /// SIGTERM, which is what began the stop.
     pub fn ask_stop(&self, by: By) {
-        let _first = self.stop.compare_exchange(0, by as u8, Ordering::AcqRel, Ordering::Acquire);
+        let _first = self.stop.compare_exchange(0, by.number(), Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Asked for the status by `by`; asked twice before a look, it is written once.
     pub fn ask_status(&self, by: By) {
-        self.status.store(by as u8, Ordering::Release);
+        self.status.store(by.number(), Ordering::Release);
     }
 
     /// The stop asked, if one was: it stays asked.
     pub fn stop(&self) -> Option<By> {
-        By::of_code(self.stop.load(Ordering::Acquire))
+        By::of_number(self.stop.load(Ordering::Acquire))
     }
 
     /// The status asked since the last take, taken.
     pub fn take_status(&self) -> Option<By> {
-        By::of_code(self.status.swap(0, Ordering::AcqRel))
+        By::of_number(self.status.swap(0, Ordering::AcqRel))
     }
 
     /// Nothing asked: a new hold's start.
@@ -304,12 +298,13 @@ impl Requests {
 }
 
 #[cfg(unix)]
-pub(crate) use self::native::{release_holder, try_acquire_holder};
+pub(crate) use self::native::{catch, put_back, release_holder, try_acquire_holder};
 
 #[cfg(unix)]
 pub use self::native::{Asked, Held};
 
 #[cfg(unix)]
+#[expect(unsafe_code, reason = "installing sigaction and encoding a handler address on Unix")]
 mod native {
     use blaze_sys::posix::{signal as sig, types::sighandler_t};
     use core::ffi::c_int;
@@ -394,6 +389,14 @@ mod native {
         action
     }
 
+    fn caught_action(handler: extern "C" fn(c_int)) -> Action {
+        // SAFETY: an `extern "C"` function pointer has the same representation as `*const ()`,
+        // and POSIX `sa_sigaction` expects its exposed address as `sighandler_t`.
+        let addr = unsafe { core::mem::transmute::<extern "C" fn(c_int), *const ()>(handler) }
+            .expose_provenance();
+        disposition(addr)
+    }
+
     impl Held {
         /// SIGINT and SIGQUIT ignored and SIGTERM caught, until the drop. Refused while another
         /// lives in this process; a `sigaction` that fails puts back what this one changed.
@@ -433,11 +436,11 @@ mod native {
             let terminate = match before.sa_sigaction == sig::SIG_IGN {
                 true => None,
                 false => {
-                    let catch = disposition(on_terminate as extern "C" fn(c_int) as sighandler_t);
+                    let catch = caught_action(on_terminate);
                     Some(sigaction(sig::SIGTERM, Some(&catch)).map_err(undo)?)
                 }
             };
-            let catch_winch = disposition(on_winch as extern "C" fn(c_int) as sighandler_t);
+            let catch_winch = caught_action(on_winch);
             let winch = match sigaction(sig::SIGWINCH, Some(&catch_winch)) {
                 Ok(old) => old,
                 Err(error) => {
@@ -451,13 +454,11 @@ mod native {
         }
     }
 
-    /// `old` back as `signal`'s disposition. It cannot fail: sigaction(2)'s errors are EFAULT
-    /// (both pointers here are to live values) and EINVAL ("an invalid signal was specified",
-    /// or SIGKILL or SIGSTOP), and `signal` is SIGINT, SIGQUIT or SIGTERM with a disposition
-    /// this process read for it; a failure would be a broken C library, stopped by name.
-    fn put_back(signal: c_int, old: &Action) {
+    /// Rollback and Drop must restore the remaining signals even if one restore fails.
+    pub(crate) fn put_back(signal: c_int, old: &Action) {
         if let Err(error) = sigaction(signal, Some(old)) {
-            panic!("{error}: putting back a disposition this process read for it");
+            use std::io::Write as _;
+            let _reported = writeln!(std::io::stderr(), "{error}: restoring signal disposition");
         }
     }
 
@@ -533,12 +534,16 @@ mod native {
 
     /// `signal` caught by `handler`, its disposition before returned; `None` (nothing changed)
     /// for a stop signal found ignored.
-    fn catch(signal: c_int, handler: extern "C" fn(c_int), keep_ignored: bool) -> Result<Option<Action>, SignalError> {
+    pub(crate) fn catch(
+        signal: c_int,
+        handler: extern "C" fn(c_int),
+        keep_ignored: bool,
+    ) -> Result<Option<Action>, SignalError> {
         let before = sigaction(signal, None)?;
         if keep_ignored && before.sa_sigaction == sig::SIG_IGN {
             return Ok(None);
         }
-        let caught = disposition(handler as sighandler_t);
+        let caught = caught_action(handler);
         sigaction(signal, Some(&caught)).map(Some)
     }
 
@@ -607,14 +612,17 @@ mod native {
 
         use core::time::Duration;
 
-        use super::*;
+        use super::{Asked, By, Held, ParentSignals, Plant, SignalError, caught_action, sigaction};
+        use blaze_sys::posix::{signal as sig, types::sighandler_t};
+        use core::ffi::c_int;
+        use crate::ok;
 
         /// SIGINT's and SIGQUIT's handler for the test's own "before" state: a distinct
         /// address to see come back, and a stray signal does not end the test binary.
         extern "C" fn noted(_: c_int) {}
 
         fn handler(signal: c_int) -> sighandler_t {
-            sigaction(signal, None).expect("a read of a disposition").sa_sigaction
+            ok(sigaction(signal, None)).sa_sigaction
         }
 
         /// Prints "run signals: held ignores INT and QUIT, catches TERM, restores on return and
@@ -623,13 +631,13 @@ mod native {
         /// the planted drop that skips SIGQUIT must leave it differing.
         #[test]
         fn held_ignores_catches_and_restores_on_every_path() {
-            let mine = noted as extern "C" fn(c_int) as sighandler_t;
-            let set = disposition(mine);
-            let first_int = sigaction(sig::SIGINT, Some(&set)).expect("SIGINT set");
-            let first_quit = sigaction(sig::SIGQUIT, Some(&set)).expect("SIGQUIT set");
-            let first_term = sigaction(sig::SIGTERM, None).expect("SIGTERM read");
+            let set = caught_action(noted);
+            let mine = set.sa_sigaction;
+            let first_int = ok(sigaction(sig::SIGINT, Some(&set)));
+            let first_quit = ok(sigaction(sig::SIGQUIT, Some(&set)));
+            let first_term = ok(sigaction(sig::SIGTERM, None));
             {
-                let mut held = Held::hold().expect("a hold");
+                let mut held = ok(Held::hold());
                 assert_eq!(Held::hold().map(drop), Err(SignalError::AlreadyHeld), "one holder per process");
                 assert_eq!(handler(sig::SIGINT), sig::SIG_IGN);
                 assert_eq!(handler(sig::SIGQUIT), sig::SIG_IGN);
@@ -644,21 +652,21 @@ mod native {
             assert_eq!(handler(sig::SIGQUIT), mine, "SIGQUIT back after a return");
             assert_eq!(handler(sig::SIGTERM), first_term.sa_sigaction, "SIGTERM back after a return");
             let unwound = std::panic::catch_unwind(|| {
-                let _held = Held::hold().expect("a hold after the first ended");
+                let _held = ok(Held::hold());
                 panic!("an unwind through a hold");
             });
             assert!(unwound.is_err());
             assert_eq!(handler(sig::SIGINT), mine, "SIGINT back after an unwind");
             assert_eq!(handler(sig::SIGQUIT), mine, "SIGQUIT back after an unwind");
-            drop(Held::hold_with(Plant::RestoreSkipsQuit).expect("a planted hold"));
+            drop(ok(Held::hold_with(Plant::RestoreSkipsQuit)));
             let planted_caught = handler(sig::SIGQUIT) != mine;
             assert!(planted_caught, "the planted drop that skips SIGQUIT is seen by the after-check");
-            sigaction(sig::SIGQUIT, Some(&first_quit)).expect("the test's SIGQUIT back");
+            ok(sigaction(sig::SIGQUIT, Some(&first_quit)));
             // A command's own signals (`Asked`), in this one function for the same reason:
             // SIGINT and SIGTERM are a stop (the first kept), SIGUSR1 a status taken once.
-            let first_usr1 = sigaction(sig::SIGUSR1, None).expect("SIGUSR1 read");
+            let first_usr1 = ok(sigaction(sig::SIGUSR1, None));
             {
-                let asked = Asked::hold().expect("an asked hold");
+                let asked = ok(Asked::hold());
                 assert_eq!(Held::hold().map(drop), Err(SignalError::AlreadyHeld), "one holder of the dispositions: Held beside Asked");
                 assert_eq!(Asked::hold().map(drop), Err(SignalError::AlreadyHeld), "one Asked");
                 let requests = asked.requests();
@@ -673,7 +681,7 @@ mod native {
             assert_eq!(handler(sig::SIGINT), mine, "SIGINT back after an asked hold");
             assert_eq!(handler(sig::SIGTERM), first_term.sa_sigaction, "SIGTERM back after an asked hold");
             assert_eq!(handler(sig::SIGUSR1), first_usr1.sa_sigaction, "SIGUSR1 back after an asked hold");
-            sigaction(sig::SIGINT, Some(&first_int)).expect("the test's SIGINT back");
+            ok(sigaction(sig::SIGINT, Some(&first_int)));
             println!("run signals: held ignores INT and QUIT, catches TERM, restores on return and unwind; the planted skipped restore is caught; asked takes INT and TERM as a stop, USR1 as a status, and restores");
         }
     }
@@ -681,7 +689,7 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arrived, Deadline, Duration, ParentSignals, Relay, RelayAct, Scripted};
 
     /// Prints "run signals: relay forwards once, kills at the grace's end, bounds the wait".
     #[test]

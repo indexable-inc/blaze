@@ -17,7 +17,12 @@ use bstd::fs::Durable;
 use bstd::mem::TASK_FRAME;
 use bstd::path::Path;
 
-use super::*;
+use super::{
+    BrandedAlloc, HttpStreamTransport, LaunchMode, LinearGuard, LocalCasChunkStore, PeerStats,
+    PgoSpinePackSpec, PgoSpinePlanner, PgoStartupProfile, SlotPayload, StreamDriverError,
+    StreamExecDriver, collect_configured_peers, host_target_triple, run_bzex01_streaming_package,
+    run_bzst01_streaming_package, stream_error_to_cli,
+};
 use crate::profile_cmd::{EXECUTABLE_PAGE_TAG, cached_bundle_segment};
 use crate::store::plain_place::{self, Facts};
 
@@ -214,8 +219,7 @@ fn bzex01_launches_before_cold_range_and_cancels_the_origin() {
     let url = std::format!("http://{}/tool.bzex01", origin.address);
     let peer_url = std::format!("http://{}", peer.address);
 
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap.alloc(), brand);
+    BrandedAlloc::scope(heap.alloc(), |alloc| {
         let peers = with alloc = heap.alloc() {
             collect_configured_peers(&[peer_url.as_str()], None)
                 .map_err(|why| stream_error_to_cli(&why))
@@ -223,7 +227,7 @@ fn bzex01_launches_before_cold_range_and_cancels_the_origin() {
         };
         let (_, report) = run_bzex01_streaming_package(
             &cx, &fs, "/", &profile, &lent, &url, None, host_target_triple(),
-            peers.as_slice(), &mut transport, &alloc,
+            peers.as_slice(), &mut transport, alloc,
             |image, session| {
                 assert_eq!(image, IMAGE);
                 assert!(!gate.open.load(Ordering::Acquire));
@@ -262,7 +266,7 @@ fn bzex01_launches_before_cold_range_and_cancels_the_origin() {
         let prefix_len = usize::try_from(prefix.dir_end).expect("directory length");
         let (_, cached) = run_bzex01_streaming_package(
             &cx, &fs, "/", &profile, &lent, &url, Some(&wire.as_slice()[..prefix_len]),
-            host_target_triple(), peers.as_slice(), &mut transport, &alloc,
+            host_target_triple(), peers.as_slice(), &mut transport, alloc,
             |image, session| {
                 assert_eq!(image, IMAGE);
                 session.complete_cold_prefetch()
@@ -291,8 +295,7 @@ fn bzst01_hands_off_verified_spine_before_a_gated_cold_range() {
     let mut store = LocalCasChunkStore::new(&lent);
     let mut transport = HttpStreamTransport::new(&clock, heap);
 
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap.alloc(), brand);
+    BrandedAlloc::scope(heap.alloc(), |alloc| {
         let bundle = LinearGuard::new(
             PgoSpinePlanner::pack(
                 &PgoSpinePackSpec {
@@ -312,10 +315,10 @@ fn bzst01_hands_off_verified_spine_before_a_gated_cold_range() {
                     attestation_digest: blaze_ids::b3::hash(b"test attestation"),
                     max_chunk_bytes: 64,
                 },
-                &alloc,
+                alloc,
             ).map_err(|why| stream_error_to_cli(&StreamDriverError::Stream(why)))
                 .expect("pack PGO-ordered BZST01"),
-            |bundle| bundle.free(&alloc),
+            |bundle| bundle.free(alloc),
         );
         let payload: Arc<[u8]> = Arc::from(bundle.payload_bytes());
         assert_eq!(&payload[..64], &[1; 64]);
@@ -341,12 +344,12 @@ fn bzst01_hands_off_verified_spine_before_a_gated_cold_range() {
         let mut driver = LinearGuard::new(
             StreamExecDriver::start_from_header(
                 bundle.header_bytes(), &url, Some((bundle.package(), bundle.bin(), bundle.target())), PeerStats::default_origin_cdn(),
-                &[], &mut store, &alloc,
+                &[], &mut store, alloc,
             ).map_err(|why| stream_error_to_cli(&why)).expect("start live BZST01 driver"),
-            |driver| driver.free(&alloc),
+            |driver| driver.free(alloc),
         );
         run_bzst01_streaming_package(
-            &mut driver, &mut transport, &mut store, &alloc,
+            &mut driver, &mut transport, &mut store, alloc,
             |ready, driver, transport, store, now_us| {
                 assert!(!gate.open.load(Ordering::Acquire));
                 assert!(gate.cold_requests.lock().expect("cold range log").is_empty());
@@ -354,7 +357,7 @@ fn bzst01_hands_off_verified_spine_before_a_gated_cold_range() {
                 assert_eq!(ready.startup_bytes_downloaded, 128);
                 assert_eq!(ready.remaining_background_chunks, 1);
                 gate.open.store(true, Ordering::Release);
-                let fault = driver.handle_lazy_slot_fault(2, transport, store, now_us, &alloc)?;
+                let fault = driver.handle_lazy_slot_fault(2, transport, store, now_us, alloc)?;
                 assert!(!fault.already_mapped);
                 assert!(fault.woken_slots > 0);
                 Ok(())

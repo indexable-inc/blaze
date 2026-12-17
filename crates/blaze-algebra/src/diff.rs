@@ -4,9 +4,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec as OwnVec;
+use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_own::{Alloc, Erased, cap};
 
-use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, det_tanh, u32_to_usize};
+use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, det_tanh, filled_table, u32_to_usize};
 
 /// Planted bugs for oracle controls (`dst-not-review`, rule 43).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -64,10 +65,10 @@ impl Dual {
 
     #[inline]
     pub fn div(self, rhs: Self) -> Self {
-        Self {
-            val: self.val / rhs.val,
-            deriv: (self.deriv * rhs.val - self.val * rhs.deriv) / (rhs.val * rhs.val),
-        }
+        let val = self.val / rhs.val;
+        // Differentiate val * rhs = self without squaring a tiny or huge divisor.
+        let numerator = if rhs.deriv == 0.0 { self.deriv } else { self.deriv - val * rhs.deriv };
+        Self { val, deriv: numerator / rhs.val }
     }
 
     #[inline]
@@ -149,6 +150,16 @@ impl Dual {
     }
 }
 
+// Match Dual::abs at the cusp without ever computing 0/0.
+fn abs_slope<A: Allocator + Copy>(g: &mut ExprGraph<A>, u: ExprId) -> ExprId {
+    let one = g.lit(1.0);
+    let zero = g.lit(0.0);
+    let minus_one = g.lit(-1.0);
+    let neg = g.neg(u);
+    let nonpositive = g.select(neg, minus_one, zero);
+    g.select(u, one, nonpositive)
+}
+
 /// Evaluate `root` with forward-mode dual numbers seeded at `wrt` (`d(wrt)/d(wrt) = 1.0`,
 /// all other variables `0.0`), independent of symbolic differentiation rules.
 pub fn eval_dual<A: Allocator + Copy>(
@@ -157,144 +168,145 @@ pub fn eval_dual<A: Allocator + Copy>(
     env: &[f64],
     wrt: VarId,
 ) -> Result<Dual, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
-    let mut cache: OwnVec<Option<Dual>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        cache.push(None);
-    }
-    let get_d = |cache: &[Option<Dual>], e: ExprId| -> Dual {
-        cache
-            .get(u32_to_usize(e.0))
-            .copied()
-            .flatten()
-            .unwrap_or(Dual::constant(f64::NAN))
-    };
-    // State: 0 = visit, 1 = evaluate op (or select condition), 2 = finalize select branch.
-    let mut stack: OwnVec<(ExprId, u8), A> = OwnVec::new_in(g.alloc());
-    stack.push((root, 0));
-    while let Some((id, state)) = stack.pop() {
-        let idx = u32_to_usize(id.0);
-        if cache.get(idx).copied().flatten().is_some() {
-            continue;
-        }
-        let op = g.node(id)?;
-        if state == 0 {
-            match op {
-                Op::Const(bits) => {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(Dual::constant(f64::from_bits(bits)));
+    let n = g.root_len(root)?;
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() {
+        let mut cache = filled_table::<Option<Dual>>(n, None)?;
+        let get_d = |cache: &[Option<Dual>], e: ExprId| -> Dual {
+            cache
+                .get(u32_to_usize(e.0))
+                .copied()
+                .flatten()
+                .unwrap_or(Dual::constant(f64::NAN))
+        };
+        // State: 0 = visit, 1 = evaluate op (or select condition), 2 = finalize select branch.
+        let mut stack = cap::Vec::<(ExprId, u8)>::new();
+        stack.push((root, 0));
+        while let Some((id, state)) = stack.pop() {
+            let idx = u32_to_usize(id.0);
+            if cache.get(idx).copied().flatten().is_some() {
+                continue;
+            }
+            let op = g.node(id)?;
+            if state == 0 {
+                match op {
+                    Op::Const(bits) => {
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(Dual::constant(f64::from_bits(bits)));
+                        }
                     }
+                    Op::Var(v) => {
+                        let val = *env
+                            .get(u32_to_usize(v.0))
+                            .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(Dual::var(val, if v == wrt { 1.0 } else { 0.0 }));
+                        }
+                    }
+                    Op::Neg(a)
+                    | Op::Sin(a)
+                    | Op::Cos(a)
+                    | Op::Tan(a)
+                    | Op::Exp(a)
+                    | Op::Ln(a)
+                    | Op::Sqrt(a)
+                    | Op::Tanh(a)
+                    | Op::Abs(a) => {
+                        stack.push((id, 1));
+                        stack.push((a, 0));
+                    },
+                    Op::Add(a, b)
+                    | Op::Sub(a, b)
+                    | Op::Mul(a, b)
+                    | Op::Div(a, b)
+                    | Op::Pow(a, b) => {
+                        stack.push((id, 1));
+                        stack.push((b, 0));
+                        stack.push((a, 0));
+                    },
+                    Op::Select(c, _, _) => {
+                        stack.push((id, 1));
+                        stack.push((c, 0));
+                    },
+                    Op::Fma(a, b, c) => {
+                        stack.push((id, 1));
+                        stack.push((c, 0));
+                        stack.push((b, 0));
+                        stack.push((a, 0));
+                    },
                 }
+                continue;
+            }
+            if state == 1 {
+                if let Op::Select(c, t, e) = op {
+                    let dc = get_d(&cache, c);
+                    let branch = if dc.val > 0.0 { t } else { e };
+                    if let Some(hit) = cache.get(u32_to_usize(branch.0)).copied().flatten() {
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(hit);
+                        }
+                    } else {
+                        stack.push((id, 2));
+                        stack.push((branch, 0));
+                    }
+                    continue;
+                }
+            }
+            let d = match op {
+                Op::Const(bits) => Dual::constant(f64::from_bits(bits)),
                 Op::Var(v) => {
                     let val = *env
                         .get(u32_to_usize(v.0))
                         .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(Dual::var(val, if v == wrt { 1.0 } else { 0.0 }));
-                    }
+                    Dual::var(val, if v == wrt { 1.0 } else { 0.0 })
                 }
-                Op::Neg(a)
-                | Op::Sin(a)
-                | Op::Cos(a)
-                | Op::Tan(a)
-                | Op::Exp(a)
-                | Op::Ln(a)
-                | Op::Sqrt(a)
-                | Op::Tanh(a)
-                | Op::Abs(a) => {
-                    stack.push((id, 1));
-                    stack.push((a, 0));
-                }
-                Op::Add(a, b)
-                | Op::Sub(a, b)
-                | Op::Mul(a, b)
-                | Op::Div(a, b)
-                | Op::Pow(a, b) => {
-                    stack.push((id, 1));
-                    stack.push((b, 0));
-                    stack.push((a, 0));
-                }
-                Op::Select(c, _, _) => {
-                    stack.push((id, 1));
-                    stack.push((c, 0));
+                Op::Neg(a) => get_d(&cache, a).neg(),
+                Op::Add(a, b) => get_d(&cache, a).add(get_d(&cache, b)),
+                Op::Sub(a, b) => get_d(&cache, a).sub(get_d(&cache, b)),
+                Op::Mul(a, b) => get_d(&cache, a).mul(get_d(&cache, b)),
+                Op::Div(a, b) => get_d(&cache, a).div(get_d(&cache, b)),
+                Op::Pow(a, b) => get_d(&cache, a).pow(get_d(&cache, b)),
+                Op::Sin(a) => get_d(&cache, a).sin(),
+                Op::Cos(a) => get_d(&cache, a).cos(),
+                Op::Tan(a) => get_d(&cache, a).tan(),
+                Op::Exp(a) => get_d(&cache, a).exp(),
+                Op::Ln(a) => get_d(&cache, a).ln(),
+                Op::Sqrt(a) => get_d(&cache, a).sqrt(),
+                Op::Tanh(a) => get_d(&cache, a).tanh(),
+                Op::Abs(a) => get_d(&cache, a).abs(),
+                Op::Select(c, t, e) => {
+                    let dc = get_d(&cache, c);
+                    let branch = if dc.val > 0.0 { t } else { e };
+                    get_d(&cache, branch)
                 }
                 Op::Fma(a, b, c) => {
-                    stack.push((id, 1));
-                    stack.push((c, 0));
-                    stack.push((b, 0));
-                    stack.push((a, 0));
-                }
-            }
-            continue;
-        }
-        if state == 1 {
-            if let Op::Select(c, t, e) = op {
-                let dc = get_d(&cache, c);
-                let branch = if dc.val > 0.0 { t } else { e };
-                if let Some(hit) = cache.get(u32_to_usize(branch.0)).copied().flatten() {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(hit);
+                    let da = get_d(&cache, a);
+                    let db = get_d(&cache, b);
+                    let dc = get_d(&cache, c);
+                    Dual {
+                        val: blaze_math::mul_add(da.val, db.val, dc.val),
+                        deriv: blaze_math::mul_add(
+                            da.deriv,
+                            db.val,
+                            blaze_math::mul_add(da.val, db.deriv, dc.deriv),
+                        ),
                     }
-                } else {
-                    stack.push((id, 2));
-                    stack.push((branch, 0));
                 }
-                continue;
+            };
+            if let Some(slot) = cache.get_mut(idx) {
+                *slot = Some(d);
             }
         }
-        let d = match op {
-            Op::Const(bits) => Dual::constant(f64::from_bits(bits)),
-            Op::Var(v) => {
-                let val = *env
-                    .get(u32_to_usize(v.0))
-                    .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
-                Dual::var(val, if v == wrt { 1.0 } else { 0.0 })
-            }
-            Op::Neg(a) => get_d(&cache, a).neg(),
-            Op::Add(a, b) => get_d(&cache, a).add(get_d(&cache, b)),
-            Op::Sub(a, b) => get_d(&cache, a).sub(get_d(&cache, b)),
-            Op::Mul(a, b) => get_d(&cache, a).mul(get_d(&cache, b)),
-            Op::Div(a, b) => get_d(&cache, a).div(get_d(&cache, b)),
-            Op::Pow(a, b) => get_d(&cache, a).pow(get_d(&cache, b)),
-            Op::Sin(a) => get_d(&cache, a).sin(),
-            Op::Cos(a) => get_d(&cache, a).cos(),
-            Op::Tan(a) => get_d(&cache, a).tan(),
-            Op::Exp(a) => get_d(&cache, a).exp(),
-            Op::Ln(a) => get_d(&cache, a).ln(),
-            Op::Sqrt(a) => get_d(&cache, a).sqrt(),
-            Op::Tanh(a) => get_d(&cache, a).tanh(),
-            Op::Abs(a) => get_d(&cache, a).abs(),
-            Op::Select(c, t, e) => {
-                let dc = get_d(&cache, c);
-                let branch = if dc.val > 0.0 { t } else { e };
-                get_d(&cache, branch)
-            }
-            Op::Fma(a, b, c) => {
-                let da = get_d(&cache, a);
-                let db = get_d(&cache, b);
-                let dc = get_d(&cache, c);
-                Dual {
-                    val: blaze_math::mul_add(da.val, db.val, dc.val),
-                    deriv: blaze_math::mul_add(
-                        da.deriv,
-                        db.val,
-                        blaze_math::mul_add(da.val, db.deriv, dc.deriv),
-                    ),
-                }
-            }
-        };
-        if let Some(slot) = cache.get_mut(idx) {
-            *slot = Some(d);
-        }
+        cache
+            .get(u32_to_usize(root.0))
+            .copied()
+            .flatten()
+            .map(|d| Dual {
+                val: crate::canonical_f64(d.val),
+                deriv: crate::canonical_f64(d.deriv),
+            })
+            .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
     }
-    cache
-        .get(u32_to_usize(root.0))
-        .copied()
-        .flatten()
-        .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
 }
 
 /// Compute the symbolic partial derivative `∂(root) / ∂(wrt)` over the shared DAG (memoized O(|V|)).
@@ -313,19 +325,30 @@ pub fn diff_with_plant<A: Allocator + Copy>(
     wrt: VarId,
     plant: AlgebraPlant,
 ) -> Result<ExprId, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() {
+        forward(g, root, plant, |g, v| g.lit(if v == wrt { 1.0 } else { 0.0 }))
     }
-    let mut cache: OwnVec<Option<ExprId>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        cache.push(None);
-    }
+}
+
+// Both forward sweeps use the interned zero as the inactive tangent. Skip
+// each inactive contribution before building its potentially singular slope.
+fn forward<A: Allocator + Copy>(
+    g: &mut ExprGraph<A>,
+    root: ExprId,
+    plant: AlgebraPlant,
+    seed: impl Fn(&mut ExprGraph<A>, VarId) -> ExprId,
+) -> Result<ExprId, AlgebraError> using alloc: Alloc<'_> {
+    let n = g.root_len(root)?;
+    let mut cache = filled_table::<Option<ExprId>>(n, None)?;
     let zero = g.lit(0.0);
     let get_d = |cache: &[Option<ExprId>], e: ExprId| -> ExprId {
         cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(zero)
     };
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
+    let add_terms = |g: &mut ExprGraph<A>, a: ExprId, b: ExprId| {
+        if a == zero { b } else if b == zero { a } else { g.add(a, b) }
+    };
+    let mut stack = cap::Vec::<(ExprId, bool)>::new();
     stack.push((root, false));
     while let Some((id, ready)) = stack.pop() {
         let idx = u32_to_usize(id.0);
@@ -335,17 +358,7 @@ pub fn diff_with_plant<A: Allocator + Copy>(
         let op = g.node(id)?;
         if !ready {
             match op {
-                Op::Const(_) => {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(zero);
-                    }
-                }
-                Op::Var(v) => {
-                    let val = g.lit(if v == wrt { 1.0 } else { 0.0 });
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(val);
-                    }
-                }
+                Op::Const(_) | Op::Var(_) => {}
                 Op::Neg(u)
                 | Op::Sin(u)
                 | Op::Cos(u)
@@ -357,33 +370,40 @@ pub fn diff_with_plant<A: Allocator + Copy>(
                 | Op::Abs(u) => {
                     stack.push((id, true));
                     stack.push((u, false));
-                }
+                    continue;
+                },
                 Op::Add(u, v)
                 | Op::Sub(u, v)
                 | Op::Mul(u, v)
                 | Op::Div(u, v)
+                | Op::Select(_, u, v)
                 | Op::Pow(u, v) => {
                     stack.push((id, true));
                     stack.push((v, false));
                     stack.push((u, false));
-                }
-                Op::Select(_, t, e) => {
-                    stack.push((id, true));
-                    stack.push((e, false));
-                    stack.push((t, false));
-                }
+                    continue;
+                },
                 Op::Fma(a, b, c) => {
                     stack.push((id, true));
                     stack.push((c, false));
                     stack.push((b, false));
                     stack.push((a, false));
-                }
+                    continue;
+                },
             }
-            continue;
         }
         let out = match op {
             Op::Const(_) => zero,
-            Op::Var(v) => g.lit(if v == wrt { 1.0 } else { 0.0 }),
+            Op::Var(v) => seed(g, v),
+            Op::Neg(u)
+            | Op::Sin(u)
+            | Op::Cos(u)
+            | Op::Tan(u)
+            | Op::Exp(u)
+            | Op::Ln(u)
+            | Op::Sqrt(u)
+            | Op::Tanh(u)
+            | Op::Abs(u) if get_d(cache.as_slice(), u) == zero => zero,
             Op::Neg(u) => {
                 let du = get_d(cache.as_slice(), u);
                 g.neg(du)
@@ -391,39 +411,54 @@ pub fn diff_with_plant<A: Allocator + Copy>(
             Op::Add(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                g.add(du, dv)
+                add_terms(g, du, dv)
             }
             Op::Sub(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                g.sub(du, dv)
+                if dv == zero { du } else if du == zero { g.neg(dv) } else { g.sub(du, dv) }
             }
-            Op::Mul(u, v) => {
+            Op::Mul(u, v) | Op::Fma(u, v, _) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                let t1 = g.mul(du, v);
-                let t2 = g.mul(u, dv);
-                g.add(t1, t2)
+                let product = if du == zero {
+                    if dv == zero { zero } else { g.mul(u, dv) }
+                } else if dv == zero {
+                    g.mul(du, v)
+                } else {
+                    let t1 = g.mul(du, v);
+                    let t2 = g.mul(u, dv);
+                    g.add(t1, t2)
+                };
+                if let Op::Fma(_, _, c) = op {
+                    let dc = get_d(cache.as_slice(), c);
+                    add_terms(g, product, dc)
+                } else {
+                    product
+                }
             }
             Op::Div(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                let t1 = g.mul(du, v);
-                let t2 = g.mul(u, dv);
-                let num = if plant == AlgebraPlant::WrongQuotientSign {
-                    g.add(t1, t2)
+                if dv == zero {
+                    if du == zero { zero } else { g.div(du, v) }
                 } else {
-                    g.sub(t1, t2)
-                };
-                let two = g.lit(2.0);
-                let den = g.pow(v, two);
-                g.div(num, den)
+                    let t2 = g.mul(id, dv);
+                    let num = if plant == AlgebraPlant::WrongQuotientSign {
+                        g.add(du, t2)
+                    } else {
+                        g.sub(du, t2)
+                    };
+                    g.div(num, v)
+                }
             }
             Op::Pow(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
                 // Constant exponent fast-path: d/dx (u^c) = c * u^(c - 1) * du
-                if g.node(dv)?.as_const() == Some(0.0) {
+                if du == zero && dv == zero {
+                    zero
+                } else if dv == zero {
                     let one = g.lit(1.0);
                     let vm1 = g.sub(v, one);
                     let up = g.pow(u, vm1);
@@ -433,9 +468,13 @@ pub fn diff_with_plant<A: Allocator + Copy>(
                     // General rule: d/dx (u^v) = u^v * (dv * ln(u) + v * du / u)
                     let ln_u = g.ln(u);
                     let t1 = g.mul(dv, ln_u);
-                    let v_du = g.mul(v, du);
-                    let t2 = g.div(v_du, u);
-                    let sum = g.add(t1, t2);
+                    let sum = if du == zero {
+                        t1
+                    } else {
+                        let v_du = g.mul(v, du);
+                        let t2 = g.div(v_du, u);
+                        g.add(t1, t2)
+                    };
                     g.mul(id, sum)
                 }
             }
@@ -482,41 +521,40 @@ pub fn diff_with_plant<A: Allocator + Copy>(
             }
             Op::Abs(u) => {
                 let du = get_d(cache.as_slice(), u);
-                let sign = g.div(u, id);
+                let sign = abs_slope(g, u);
                 g.mul(sign, du)
             }
             Op::Select(c, t, e) => {
                 let dt = get_d(cache.as_slice(), t);
                 let de = get_d(cache.as_slice(), e);
-                g.select(c, dt, de)
-            }
-            Op::Fma(a, b, c) => {
-                let da = get_d(cache.as_slice(), a);
-                let db = get_d(cache.as_slice(), b);
-                let dc = get_d(cache.as_slice(), c);
-                let t1 = g.mul(da, b);
-                let t2 = g.mul(a, db);
-                let sum = g.add(t1, t2);
-                g.add(sum, dc)
+                if dt == zero && de == zero { zero } else { g.select(c, dt, de) }
             }
         };
         if let Some(slot) = cache.get_mut(idx) {
-            *slot = Some(out);
+            // Either signed zero seed (or folded tangent) denotes inactivity.
+            *slot = Some(if g.const_of(out) == Some(0.0) { zero } else { out });
         }
     }
     Ok(get_d(cache.as_slice(), root))
 }
 
 /// Compute the `order`-th symbolic derivative `∂^n(root) / ∂(wrt)^n`.
+/// Returns `SaturationBoundHit` if repeated sweeps exhaust the expansion budget.
 pub fn nth_diff<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
     wrt: VarId,
     order: u32,
 ) -> Result<ExprId, AlgebraError> {
+    let mut charge = crate::expansion_budget(g.root_len(root)?);
     let mut cur = root;
     for _ in 0..order {
-        cur = diff(g, cur, wrt)?;
+        charge(g.root_len(cur)?)?;
+        let next = diff(g, cur, wrt)?;
+        if next == cur {
+            return Ok(next);
+        }
+        cur = next;
     }
     Ok(cur)
 }
@@ -527,10 +565,13 @@ pub fn grad<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
     vars: &[VarId],
-) -> Result<OwnVec<ExprId, A>, AlgebraError> {
-    let mut out = OwnVec::with_capacity_in(vars.len(), g.alloc());
+) -> Result<cap::Vec<ExprId>, AlgebraError> using alloc: Alloc<'_> {
+    g.node(root)?;
+    let limit = crate::table_limit::<ExprId>(vars.len())?;
+    let mut out = cap::Vec::try_with_capacity(vars.len().min(crate::INITIAL_CAPACITY))
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     for &v in vars {
-        out.push(diff(g, root, v)?);
+        out.try_push(diff(g, root, v)?).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     }
     Ok(out)
 }
@@ -542,7 +583,7 @@ pub fn grad_reverse<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
     vars: &[VarId],
-) -> Result<OwnVec<ExprId, A>, AlgebraError> {
+) -> Result<cap::Vec<ExprId>, AlgebraError> using alloc: Alloc<'_> {
     grad_reverse_with_plant(g, root, vars, AlgebraPlant::None)
 }
 
@@ -552,47 +593,62 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     root: ExprId,
     vars: &[VarId],
     plant: AlgebraPlant,
-) -> Result<OwnVec<ExprId, A>, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
+) -> Result<cap::Vec<ExprId>, AlgebraError> using alloc: Alloc<'_> {
+    let mut out = cap::Vec::new();
+    reverse_into(g, root, vars, plant, &mut out)?;
+    Ok(out)
+}
+
+fn reverse_into<A: Allocator + Copy>(
+    g: &mut ExprGraph<A>,
+    root: ExprId,
+    vars: &[VarId],
+    plant: AlgebraPlant,
+    out: &mut cap::Vec<ExprId>,
+) -> Result<(), AlgebraError> using alloc: Alloc<'_> {
+    let n = g.root_len(root)?;
     // 1. Collect reachable nodes in post-order (children always precede parents).
-    let mut visited: OwnVec<bool, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        visited.push(false);
-    }
-    let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
+    let mut visited = filled_table(n, false)?;
+    let mut order = cap::Vec::<ExprId>::new();
     collect_reachable_postorder(g, root, &mut visited, &mut order)?;
 
     // 2. Initialize symbolic adjoint table over the original nodes `[0..n)`.
-    let mut adj: OwnVec<Option<ExprId>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        adj.push(None);
-    }
+    // Store a path predicate alongside each adjoint. A numerically zero adjoint
+    // alone cannot mask an inactive branch's singular local derivative.
+    type Adjoint = Option<(ExprId, ExprId)>;
+    let mut adj = filled_table::<Adjoint>(n, None)?;
+    let always = g.lit(1.0);
+    let zero = g.lit(0.0);
     if let Some(slot) = adj.get_mut(u32_to_usize(root.0)) {
-        *slot = Some(g.lit(1.0));
+        *slot = Some((always, always));
     }
 
     // Helper: accumulate `adj[child] += contrib` (or overwrite under `WrongReverseAdjointAccum`).
-    let accum = |g: &mut ExprGraph<A>, adj: &mut [Option<ExprId>], child: ExprId, contrib: ExprId| {
+    let push = |g: &mut ExprGraph<A>, adj: &mut [Adjoint], child: ExprId, contrib: ExprId, mask: ExprId| {
         let Some(slot) = adj.get_mut(u32_to_usize(child.0)) else {
             return;
         };
-        if plant == AlgebraPlant::WrongReverseAdjointAccum {
-            *slot = Some(contrib);
-            return;
-        }
-        *slot = match *slot {
-            None => Some(contrib),
-            Some(prev) => Some(g.add(prev, contrib)),
-        };
+        let guarded = if mask == always { contrib } else { g.select(mask, contrib, zero) };
+        *slot = Some(match *slot {
+            Some((prev, active)) if plant != AlgebraPlant::WrongReverseAdjointAccum => {
+                let either = if mask == always || active == always {
+                    always
+                } else {
+                    g.select(active, always, mask)
+                };
+                (g.add(prev, guarded), either)
+            }
+            None | Some(_) => (guarded, mask),
+        });
     };
 
     // 3. Single reverse sweep: parents precede children in `order.iter().rev()`.
     for &id in order.iter().rev() {
-        let Some(bar) = adj.get(u32_to_usize(id.0)).copied().flatten() else {
+        let Some((bar, active)) = adj.get(u32_to_usize(id.0)).copied().flatten() else {
             continue;
+        };
+        let accum = |g: &mut ExprGraph<A>, adj: &mut [Adjoint], child, contrib| {
+            push(g, adj, child, contrib, active);
         };
         let op = g.node(id)?;
         match op {
@@ -618,10 +674,9 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
             }
             Op::Div(u, v) => {
                 let cu = g.div(bar, v);
-                let two = g.lit(2.0);
-                let v2 = g.pow(v, two);
-                let bu = g.mul(bar, u);
-                let mag = g.div(bu, v2);
+                // With a unit adjoint, divide the quotient directly. The
+                // reciprocal can overflow even when (u / v) / v is finite.
+                let mag = if bar == always { g.div(id, v) } else { g.mul(cu, id) };
                 let cv = if plant == AlgebraPlant::WrongQuotientSign { mag } else { g.neg(mag) };
                 accum(g, &mut adj, u, cu);
                 accum(g, &mut adj, v, cv);
@@ -684,16 +739,17 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
                 accum(g, &mut adj, u, c);
             }
             Op::Abs(u) => {
-                let sign = g.div(u, id);
+                let sign = abs_slope(g, u);
                 let c = g.mul(bar, sign);
                 accum(g, &mut adj, u, c);
             }
             Op::Select(cond, t, e) => {
-                let z = g.lit(0.0);
-                let ct = g.select(cond, bar, z);
-                let ce = g.select(cond, z, bar);
-                accum(g, &mut adj, t, ct);
-                accum(g, &mut adj, e, ce);
+                let yes = g.select(cond, always, zero);
+                let no = g.select(cond, zero, always);
+                let ct = g.select(active, yes, zero);
+                let ce = g.select(active, no, zero);
+                push(g, &mut adj, t, bar, ct);
+                push(g, &mut adj, e, bar, ce);
             }
             Op::Fma(a, b, c) => {
                 let ca = g.mul(bar, b);
@@ -706,23 +762,26 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     }
 
     // 4. Read off each requested variable's accumulated symbolic adjoint.
-    let zero = g.lit(0.0);
-    let mut out = OwnVec::with_capacity_in(vars.len(), g.alloc());
+    let limit = crate::table_limit::<ExprId>(vars.len())?;
+    if out.capacity() == 0 {
+        out.try_reserve_exact(vars.len().min(crate::INITIAL_CAPACITY))
+            .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    }
     for &v in vars {
         let var_node = g.intern(Op::Var(v));
-        let deriv = adj.get(u32_to_usize(var_node.0)).copied().flatten().unwrap_or(zero);
-        out.push(deriv);
+        let deriv = adj.get(u32_to_usize(var_node.0)).copied().flatten().map_or(zero, |(d, _)| d);
+        out.try_push(deriv).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     }
-    Ok(out)
+    Ok(())
 }
 
-fn collect_reachable_postorder<A: Allocator + Copy>(
+pub(super) fn collect_reachable_postorder<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
-    visited: &mut OwnVec<bool, A>,
-    order: &mut OwnVec<ExprId, A>,
-) -> Result<(), AlgebraError> {
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
+    visited: &mut [bool],
+    order: &mut cap::Vec<ExprId>,
+) -> Result<(), AlgebraError> using alloc: Alloc<'_> {
+    let mut stack = cap::Vec::<(ExprId, bool)>::new();
     stack.push((root, false));
     while let Some((id, expanded)) = stack.pop() {
         let idx = u32_to_usize(id.0);
@@ -748,15 +807,19 @@ fn collect_reachable_postorder<A: Allocator + Copy>(
             | Op::Sqrt(a)
             | Op::Tanh(a)
             | Op::Abs(a) => stack.push((a, false)),
-            Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
+            Op::Add(a, b)
+            | Op::Sub(a, b)
+            | Op::Mul(a, b)
+            | Op::Div(a, b)
+            | Op::Pow(a, b) => {
                 stack.push((b, false));
                 stack.push((a, false));
-            }
+            },
             Op::Select(c, t, e) | Op::Fma(c, t, e) => {
                 stack.push((e, false));
                 stack.push((t, false));
                 stack.push((c, false));
-            }
+            },
         }
     }
     Ok(())
@@ -768,12 +831,20 @@ pub fn jacobian<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     outputs: &[ExprId],
     vars: &[VarId],
-) -> Result<OwnVec<ExprId, A>, AlgebraError> {
-    let mut out = OwnVec::with_capacity_in(outputs.len() * vars.len(), g.alloc());
+) -> Result<cap::Vec<ExprId>, AlgebraError> using alloc: Alloc<'_> {
+    // Validate against the original DAG before earlier rows can create new IDs.
     for &f in outputs {
-        let row = grad_reverse(g, f, vars)?;
-        for &d in row.iter() {
-            out.push(d);
+        g.node(f)?;
+    }
+    let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<ExprId>();
+    let cells = outputs.len().checked_mul(vars.len())
+        .filter(|&count| count <= limit)
+        .ok_or(AlgebraError::SaturationBoundHit { limit })?;
+    let mut out = cap::Vec::try_with_capacity(cells.min(crate::INITIAL_CAPACITY))
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    if cells != 0 {
+        for &f in outputs {
+            reverse_into(g, f, vars, AlgebraPlant::None, &mut out)?;
         }
     }
     Ok(out)
@@ -785,7 +856,7 @@ pub fn hessian<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
     vars: &[VarId],
-) -> Result<OwnVec<ExprId, A>, AlgebraError> {
+) -> Result<cap::Vec<ExprId>, AlgebraError> using alloc: Alloc<'_> {
     let first = grad_reverse(g, root, vars)?;
     jacobian(g, &first, vars)
 }
@@ -798,155 +869,21 @@ pub fn jvp<A: Allocator + Copy>(
     vars: &[VarId],
     dir: &[ExprId],
 ) -> Result<ExprId, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
+    for &seed in dir {
+        g.node(seed)?;
     }
-    let mut visited: OwnVec<bool, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        visited.push(false);
+    let mut seeds: Map<VarId, ExprId, FixedState, A> =
+        Map::new(MapOpts { hasher: FixedState, alloc: g.alloc(), capacity: None });
+    // Insert backwards so the first seed for a duplicate variable still wins.
+    for (&var, &seed) in vars.iter().zip(dir).rev() {
+        seeds.insert(var, seed);
     }
-    let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
-    collect_reachable_postorder(g, root, &mut visited, &mut order)?;
-
-    let mut tang: OwnVec<Option<ExprId>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        tang.push(None);
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() {
+        forward(g, root, AlgebraPlant::None, |g, v| {
+            seeds.get(&v).copied().unwrap_or_else(|| g.lit(0.0))
+        })
     }
-    let zero = g.lit(0.0);
-    let get_t = |tang: &[Option<ExprId>], e: ExprId| -> ExprId {
-        tang.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(zero)
-    };
-
-    for &id in order.iter() {
-        let dt = match g.node(id)? {
-            Op::Const(_) => zero,
-            Op::Var(v) => {
-                let mut found = zero;
-                for (k, &vr) in vars.iter().enumerate() {
-                    if vr == v {
-                        if let Some(&dv) = dir.get(k) {
-                            found = dv;
-                        }
-                        break;
-                    }
-                }
-                found
-            }
-            Op::Neg(u) => {
-                let du = get_t(tang.as_slice(), u);
-                g.neg(du)
-            }
-            Op::Add(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                g.add(du, dv)
-            }
-            Op::Sub(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                g.sub(du, dv)
-            }
-            Op::Mul(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                let t1 = g.mul(du, v);
-                let t2 = g.mul(u, dv);
-                g.add(t1, t2)
-            }
-            Op::Div(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                let t1 = g.mul(du, v);
-                let t2 = g.mul(u, dv);
-                let num = g.sub(t1, t2);
-                let two = g.lit(2.0);
-                let den = g.pow(v, two);
-                g.div(num, den)
-            }
-            Op::Pow(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                if g.node(dv)?.as_const() == Some(0.0) {
-                    let one = g.lit(1.0);
-                    let vm1 = g.sub(v, one);
-                    let up = g.pow(u, vm1);
-                    let c_up = g.mul(v, up);
-                    g.mul(c_up, du)
-                } else {
-                    let ln_u = g.ln(u);
-                    let t1 = g.mul(dv, ln_u);
-                    let v_du = g.mul(v, du);
-                    let t2 = g.div(v_du, u);
-                    let sum = g.add(t1, t2);
-                    g.mul(id, sum)
-                }
-            }
-            Op::Sin(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let cu = g.cos(u);
-                g.mul(cu, du)
-            }
-            Op::Cos(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let su = g.sin(u);
-                let nsu = g.neg(su);
-                g.mul(nsu, du)
-            }
-            Op::Tan(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let cu = g.cos(u);
-                let two = g.lit(2.0);
-                let cu2 = g.pow(cu, two);
-                g.div(du, cu2)
-            }
-            Op::Exp(u) => {
-                let du = get_t(tang.as_slice(), u);
-                g.mul(id, du)
-            }
-            Op::Ln(u) => {
-                let du = get_t(tang.as_slice(), u);
-                g.div(du, u)
-            }
-            Op::Sqrt(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let two = g.lit(2.0);
-                let den = g.mul(two, id);
-                g.div(du, den)
-            }
-            Op::Tanh(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let one = g.lit(1.0);
-                let two = g.lit(2.0);
-                let t2 = g.pow(id, two);
-                let sech2 = g.sub(one, t2);
-                g.mul(sech2, du)
-            }
-            Op::Abs(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let sign = g.div(u, id);
-                g.mul(sign, du)
-            }
-            Op::Select(c, t, e) => {
-                let dt_val = get_t(tang.as_slice(), t);
-                let de_val = get_t(tang.as_slice(), e);
-                g.select(c, dt_val, de_val)
-            }
-            Op::Fma(a, b, c) => {
-                let da = get_t(tang.as_slice(), a);
-                let db = get_t(tang.as_slice(), b);
-                let dc = get_t(tang.as_slice(), c);
-                let t1 = g.mul(da, b);
-                let t2 = g.mul(a, db);
-                let sum = g.add(t1, t2);
-                g.add(sum, dc)
-            }
-        };
-        if let Some(slot) = tang.get_mut(u32_to_usize(id.0)) {
-            *slot = Some(dt);
-        }
-    }
-    Ok(get_t(tang.as_slice(), root))
 }
 
 /// Exact **O(|V|)** Hessian-Vector Product `H(f)(x) · v = ∇_x (Df(x)[v])` computed in two linear
@@ -957,7 +894,7 @@ pub fn hvp<A: Allocator + Copy>(
     root: ExprId,
     vars: &[VarId],
     dir: &[ExprId],
-) -> Result<OwnVec<ExprId, A>, AlgebraError> {
+) -> Result<cap::Vec<ExprId>, AlgebraError> using alloc: Alloc<'_> {
     let directional = jvp(g, root, vars, dir)?;
     grad_reverse(g, directional, vars)
 }
@@ -968,26 +905,17 @@ pub fn active_vars<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
     nvars: usize,
-) -> Result<OwnVec<bool, A>, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
-    let mut visited: OwnVec<bool, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        visited.push(false);
-    }
-    let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
+) -> Result<cap::Vec<bool>, AlgebraError> using alloc: Alloc<'_> {
+    let n = g.root_len(root)?;
+    crate::table_limit::<bool>(nvars)?;
+    let mut visited = filled_table(n, false)?;
+    let mut order = cap::Vec::<ExprId>::new();
     collect_reachable_postorder(g, root, &mut visited, &mut order)?;
 
-    let mut active: OwnVec<bool, A> = OwnVec::with_capacity_in(nvars, g.alloc());
-    for _ in 0..nvars {
-        active.push(false);
-    }
+    let mut active = filled_table(nvars, false)?;
     for &id in order.iter() {
-        if let Op::Var(v) = g.node(id)?
-            && let Some(slot) = active.get_mut(u32_to_usize(v.0))
-        {
+        let Op::Var(v) = g.node(id)? else { continue };
+        if let Some(slot) = active.get_mut(u32_to_usize(v.0)) {
             *slot = true;
         }
     }
@@ -995,6 +923,7 @@ pub fn active_vars<A: Allocator + Copy>(
 }
 
 /// Compute the symbolic Taylor polynomial of `root` around `wrt = center` up to degree `order`.
+/// Returns `SaturationBoundHit` if repeated sweeps exhaust the expansion budget.
 pub fn taylor<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
@@ -1002,22 +931,33 @@ pub fn taylor<A: Allocator + Copy>(
     center: ExprId,
     order: u32,
 ) -> Result<ExprId, AlgebraError> {
+    let mut charge = crate::expansion_budget(g.root_len(root)?);
+    g.node(center)?;
     let x = g.intern(Op::Var(wrt));
     let dx = g.sub(x, center);
     let mut deriv = root;
     let mut sum = g.substitute(deriv, wrt, center)?;
-    let mut fact = 1.0_f64;
-
-    for k in 1..=order {
-        deriv = diff(g, deriv, wrt)?;
-        fact *= f64::from(k);
-        let at_c = g.substitute(deriv, wrt, center)?;
-        let inv_fact = g.lit(1.0 / fact);
-        let coeff = g.mul(at_c, inv_fact);
-        let k_lit = g.lit(f64::from(k));
-        let dx_pow = g.pow(dx, k_lit);
-        let term = g.mul(coeff, dx_pow);
-        sum = g.add(sum, term);
+    // Horner form uses dx/k at each level instead of materializing k!
+    // (infinite from 171 onward) and dx^k separately.
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() {
+        let mut lower = cap::Vec::new();
+        for k in 1..=order {
+            charge(g.root_len(deriv)?)?;
+            deriv = diff(g, deriv, wrt)?;
+            if g.node(deriv)?.as_const() == Some(0.0) {
+                break;
+            }
+            charge(g.root_len(deriv)?)?;
+            lower.push((k, sum));
+            sum = g.substitute(deriv, wrt, center)?;
+        }
+        while let Some((k, at_c)) = lower.pop() {
+            let divisor = g.lit(f64::from(k));
+            let step = g.div(dx, divisor);
+            let tail = g.mul(step, sum);
+            sum = g.add(at_c, tail);
+        }
+        Ok(sum)
     }
-    Ok(sum)
 }

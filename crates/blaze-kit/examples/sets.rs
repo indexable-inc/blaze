@@ -7,9 +7,9 @@
 //!
 //!     cargo run --release -p blaze-kit --example sets
 
+#![forbid(unsafe_code)]
 #![expect(clippy::print_stdout, reason = "an example prints its measurements")]
 
-#[expect(dead_code, reason = "the examples share the helper, each using part of it")]
 mod bench;
 
 use std::{alloc::System, collections::BTreeSet};
@@ -20,8 +20,8 @@ use blaze_kit::{ChunkedBitSet, IntervalSet, SparseSet};
 fn main() {
     for domain in [4_096u32, 262_144, 4_194_304] {
         let mut mix = bench::Mix(11);
-        let fill: Vec<u32> = (0..domain / 8).map(|_| mix.below(u64::from(domain)).truncate_to::<u32>()).collect();
-        let ops = u64::try_from(fill.len()).unwrap_or(1) * 16;
+        let fill: Vec<u32> = (0..domain / 8).map(|_| mix.below(domain)).collect();
+        let ops = fill.len().widen_to::<u64>() * 16;
 
         let mut sparse: SparseSet<u32, _> = SparseSet::new_in(domain, System);
         let sparse_ns = bench::ns_per_op(ops, || {
@@ -58,8 +58,8 @@ fn main() {
         println!("domain {domain}: ns per insert (+ clear per round)");
         bench::row(blaze_int::idx(domain), &[("SparseSet", sparse_ns), ("Vec<bool> + list", marks_ns)]);
 
-        let starts: Vec<u32> = (0..1024u32).map(|_| mix.below(u64::from(domain - 32)).truncate_to::<u32>()).collect();
-        let probes: Vec<u32> = (0..100_000).map(|_| mix.below(u64::from(domain)).truncate_to::<u32>()).collect();
+        let starts: Vec<u32> = (0..1024u32).map(|_| mix.below(domain - 32)).collect();
+        let probes: Vec<u32> = (0..100_000).map(|_| mix.below(domain)).collect();
         let mut intervals: IntervalSet<u32, _> = IntervalSet::new_in(System);
         let mut tree = BTreeSet::new();
         let insert_ops = 1024u64;
@@ -68,14 +68,14 @@ fn main() {
             for &s in &starts {
                 intervals.insert_range(s..s + 32);
             }
-            u64::try_from(intervals.ranges_len()).unwrap_or(0)
+            intervals.ranges_len().widen_to::<u64>()
         });
         let tree_insert = bench::ns_per_op(insert_ops, || {
             tree.clear();
             for &s in &starts {
                 tree.extend(s..s + 32);
             }
-            u64::try_from(tree.len()).unwrap_or(0)
+            tree.len().widen_to::<u64>()
         });
         let interval_probe = bench::ns_per_op(100_000, || probes.iter().map(|&x| u64::from(intervals.contains(x))).sum());
         let tree_probe = bench::ns_per_op(100_000, || probes.iter().map(|&x| u64::from(tree.contains(&x))).sum());
@@ -114,7 +114,7 @@ fn main() {
                 for (w, o) in copy.iter_mut().zip(&words_b) {
                     *w |= o;
                 }
-                n += copy[0];
+                n = n.wrapping_add(copy[0]);
             }
             n
         });

@@ -28,12 +28,65 @@
 //! over them, on `core` alone: it allocates nothing.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
 mod lang;
 mod lookup;
+
+/// Graph views check matrix dimensions. The caller's index can come from another graph,
+/// and every row must include its own crate and exclude padding bits.
+fn checked_closure<'a>(
+    graph: &CrateGraphView<'a>,
+    from: CrateIndex,
+) -> Result<&'a [u64], blaze_format::FormatError> {
+    use blaze_int::Int;
+
+    let index = from.get().widen_to::<usize>();
+    if index >= graph.len() {
+        return Err(blaze_format::FormatError::Invalid {
+            at: 0,
+            what: "lookup starts outside the crate graph",
+        });
+    }
+    let row = graph.closure_row(from);
+    if !row.get(index / 64).is_some_and(|word| *word & (1 << (index % 64)) != 0) {
+        return Err(blaze_format::FormatError::Invalid {
+            at: 0,
+            what: "crate closure omits its own crate",
+        });
+    }
+    let used = graph.len() % 64;
+    if used != 0 && row.last().is_some_and(|word| *word >> used != 0) {
+        return Err(blaze_format::FormatError::Invalid {
+            at: 0,
+            what: "crate closure names a crate outside the graph",
+        });
+    }
+    Ok(row)
+}
+
+#[cfg(test)]
+#[test]
+fn closure_rejects_an_index_past_the_graph() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let input = CrateInput {
+        key: blaze_id::CrateItemKey(blaze_id::ContentId([1; 32])),
+        edition: Edition::E2024,
+        flags: CrateFlags::NONE,
+        deps: &[],
+    };
+    let bytes = build_crate_graph(&[input], alloc).expect("one crate");
+    let aligned = blaze_format::AlignedIn::copy_from(&bytes, alloc);
+    let graph = CrateGraphView::read(&aligned).expect("valid graph");
+    assert_eq!(checked_closure(&graph, CrateIndex::of_bit(0)).expect("own row"), &[1u64]);
+    assert!(matches!(
+        checked_closure(&graph, CrateIndex::of_bit(1)),
+        Err(blaze_format::FormatError::Invalid { .. })
+    ));
+}
 
 // The records themselves, and their builders and views, are blaze-surface's (one home per
 // record, rule 30): re-exported so a lookup's caller names one crate.

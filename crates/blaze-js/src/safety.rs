@@ -13,6 +13,7 @@ use parser::SyntaxKind;
 
 use crate::JsEmitError;
 use crate::cst::{Cst, NodeId};
+use crate::types::{last_path_segment, seg_ident_name};
 
 /// Proof wrapper certifying that every node in the wrapped [`Cst`] passed the fail-closed
 /// safe-JS gate (Rule 74: verify-once).
@@ -32,59 +33,46 @@ impl<'a, 'src> VerifiedSafeTree<'a, 'src> {
 pub(crate) fn verify_safe_for_js<'a, 'src>(
     cst: &'a Cst<'src>,
 ) -> Result<VerifiedSafeTree<'a, 'src>, JsEmitError> {
-    let nodes = cst.all_nodes();
-    let mut idx = 0usize;
-    while idx < nodes.len() {
-        let node = &nodes[idx];
-        match node.kind {
-            SyntaxKind::UNSAFE_KW => {
-                return Err(JsEmitError::UnsupportedUnsafe {
-                    byte_offset: node.start,
-                });
-            }
-            SyntaxKind::PTR_TYPE => {
-                return Err(JsEmitError::RawPointerNotAllowedInJs {
-                    byte_offset: node.start,
-                });
-            }
-            SyntaxKind::ASM_EXPR => {
-                return Err(JsEmitError::InlineAsmNotAllowedInJs {
-                    byte_offset: node.start,
-                });
-            }
-            SyntaxKind::UNION => {
-                return Err(JsEmitError::UntaggedUnionNotAllowedInJs {
-                    byte_offset: node.start,
-                });
-            }
-            SyntaxKind::EXTERN_BLOCK => {
-                return Err(JsEmitError::ExternBlockNotAllowedInJs {
-                    byte_offset: node.start,
-                });
-            }
-            SyntaxKind::MACRO_CALL => {
-                if let Ok(raw_idx) = u32::try_from(idx) {
-                    let _ = raw_idx;
-                }
-                if let Some(path_id) = node.first_child.and_then(|first| {
-                    find_direct_path(cst, first)
-                }) {
-                    let path_text = cst.trimmed_text(path_id);
-                    if is_asm_macro_path(path_text) {
-                        return Err(JsEmitError::InlineAsmNotAllowedInJs {
-                            byte_offset: node.start,
-                        });
-                    }
+    for node in cst.all_nodes() {
+        let kind = node.kind;
+        if kind == SyntaxKind::UNSAFE_KW {
+            return Err(JsEmitError::UnsupportedUnsafe {
+                byte_offset: node.start,
+            });
+        } else if kind == SyntaxKind::PTR_TYPE {
+            return Err(JsEmitError::RawPointerNotAllowedInJs {
+                byte_offset: node.start,
+            });
+        } else if kind == SyntaxKind::ASM_EXPR {
+            return Err(JsEmitError::InlineAsmNotAllowedInJs {
+                byte_offset: node.start,
+            });
+        } else if kind == SyntaxKind::UNION {
+            return Err(JsEmitError::UntaggedUnionNotAllowedInJs {
+                byte_offset: node.start,
+            });
+        } else if kind == SyntaxKind::EXTERN_BLOCK {
+            return Err(JsEmitError::ExternBlockNotAllowedInJs {
+                byte_offset: node.start,
+            });
+        } else if kind == SyntaxKind::MACRO_CALL {
+            let segment = node.first_child
+                .and_then(|first| find_direct_path(cst, first))
+                .and_then(|path| last_path_segment(cst, path));
+            if let Some(seg) = segment {
+                let name = seg_ident_name(cst, seg);
+                let ident = name.strip_prefix("r#").unwrap_or(name);
+                if matches!(ident, "asm" | "global_asm" | "naked_asm") {
+                    return Err(JsEmitError::InlineAsmNotAllowedInJs {
+                        byte_offset: node.start,
+                    });
                 }
             }
-            SyntaxKind::ERROR => {
-                return Err(JsEmitError::ParseError {
-                    byte_offset: node.start,
-                });
-            }
-            _ => {}
+        } else if kind == SyntaxKind::ERROR {
+            return Err(JsEmitError::ParseError {
+                byte_offset: node.start,
+            });
         }
-        idx += 1;
     }
 
     Ok(VerifiedSafeTree { cst })
@@ -100,12 +88,4 @@ fn find_direct_path(cst: &Cst<'_>, first_child: NodeId) -> Option<NodeId> {
         cur = n.next_sibling;
     }
     None
-}
-
-fn is_asm_macro_path(path: &str) -> bool {
-    let last = match path.rsplit("::").next() {
-        Some(seg) => seg.trim(),
-        None => path.trim(),
-    };
-    matches!(last, "asm" | "global_asm" | "naked_asm")
 }

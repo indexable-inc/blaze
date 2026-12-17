@@ -147,9 +147,9 @@ impl Condvar {
         at: At,
     ) -> bool {
         if guard.model {
-            return self.0.model_wait(guard, at, dur.is_some());
+            return self.0.model_wait(guard, at, dur.is_some(), false);
         }
-        let inner = guard.guard.take().expect("a live guard holds the lock");
+        let inner = guard.take_for_wait();
         let (inner, timed_out) = match dur {
             // wakes: the caller's notifier: this is `Condvar::wait` handed through when no model runs and no time was given
             None => (self.0.condvar.wait(inner).unwrap_or_else(PoisonError::into_inner), false),
@@ -179,6 +179,9 @@ impl Condvar {
         guard: &mut MutexGuard<'_, T>,
         deadline: Instant,
     ) -> WaitTimeoutResult {
+        if guard.model {
+            return WaitTimeoutResult(self.0.model_wait(guard, Location::caller(), true, false));
+        }
         let dur = deadline.saturating_duration_since(Instant::now());
         WaitTimeoutResult(self.wait_in_place(guard, Some(dur), Location::caller()))
     }
@@ -191,6 +194,9 @@ impl Condvar {
         let at = Location::caller();
         while condition(&mut **guard) {
             self.wait_in_place(guard, None, at);
+            if guard.model && crate::rt::wait_rejected() {
+                break;
+            }
         }
     }
 
@@ -205,7 +211,12 @@ impl Condvar {
     where
         F: FnMut(&mut T) -> bool,
     {
-        self.wait_while_until_at(guard, condition, Instant::now() + dur, Location::caller())
+        self.wait_while_until_at(
+            guard,
+            condition,
+            || Instant::now().checked_add(dur),
+            Location::caller(),
+        )
     }
 
     #[track_caller]
@@ -218,22 +229,39 @@ impl Condvar {
     where
         F: FnMut(&mut T) -> bool,
     {
-        self.wait_while_until_at(guard, condition, deadline, Location::caller())
+        self.wait_while_until_at(guard, condition, || Some(deadline), Location::caller())
     }
 
     fn wait_while_until_at<T, F>(
         &self,
         guard: &mut MutexGuard<'_, T>,
         mut condition: F,
-        deadline: Instant,
+        deadline: impl FnOnce() -> Option<Instant>,
         at: At,
     ) -> WaitTimeoutResult
     where
         F: FnMut(&mut T) -> bool,
     {
+        // The model orders timeout events against notifications without reading a clock.
+        let deadline = if guard.model {
+            None
+        } else {
+            // A deadline beyond the host clock's range is effectively unbounded.
+            let Some(until) = deadline() else {
+                self.wait_while(guard, condition);
+                return WaitTimeoutResult(false);
+            };
+            Some(until)
+        };
         while condition(&mut **guard) {
-            let dur = deadline.saturating_duration_since(Instant::now());
-            if self.wait_in_place(guard, Some(dur), at) {
+            let timeout = match deadline {
+                None => self.0.model_wait(guard, at, true, false),
+                Some(until) => {
+                    let dur = until.saturating_duration_since(Instant::now());
+                    self.wait_in_place(guard, Some(dur), at)
+                }
+            };
+            if timeout {
                 return WaitTimeoutResult(condition(&mut **guard));
             }
         }

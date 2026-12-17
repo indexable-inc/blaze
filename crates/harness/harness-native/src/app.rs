@@ -23,7 +23,7 @@ use harness_native_ui_look_api::{Fill, Lift, Rgba, Shape};
 use harness_native_ui_node_api::{Laid, Level};
 use harness_native_ui_view::{self as view, View, for_each};
 use harness_vt::MouseTracking;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod archive;
@@ -96,6 +96,15 @@ struct Spawned {
     sid: u64,
     model: Option<String>,
     effort: Option<String>,
+}
+
+// The slot holds only whole values. A poisoned lock still contains either a complete selection or none.
+fn spawn_slot(slot: &Mutex<Option<Spawned>>) -> std::sync::MutexGuard<'_, Option<Spawned>> {
+    slot.lock().unwrap_or_else(|err| {
+        eprintln!("harness-native: recovering pending session selection: {err}");
+        slot.clear_poison();
+        err.into_inner()
+    })
 }
 
 /// The agent kinds cmd+N may start (Claude and Codex in the chat pane, Cursor in its terminal).
@@ -219,7 +228,7 @@ pub struct App {
     sound_completions: crate::audio::CompletionTracker,
     library: library::Library,
     external: external::External,
-    chat: core::cell::RefCell<HashMap<u64, chat::ChatState>>,
+    chat: core::cell::RefCell<BTreeMap<u64, chat::ChatState>>,
     /// The cells' controls in use (chat/genui/control.rs): a field typed in, a slider dragged, a select open.
     genui: core::cell::RefCell<chat::GenLive>,
     /// A session's name being renamed in its sidebar row (cmd+R, chat/rename.rs).
@@ -300,8 +309,8 @@ pub struct App {
     /// work; unset, rows show what is really at work.
     pub shot_working: bool,
     /// An offscreen shot's `HARNESS_NATIVE_SHOT_PLAN` (src/shot.rs, chat/plan.rs): every chat's status bar shows this plan;
-    /// empty, each shows what its agent kind last reported.
-    pub shot_plan: blaze_own::Vec<harness_proto::event::PlanWindow<crate::proto::H>, crate::proto::H>,
+    /// when absent, each shows what its agent kind last reported.
+    shot_plan: Option<chat::plan::ShotPlan>,
     pub focused: bool,
     pub title: String,
     /// The title-bar strip the window reports, and the (strip, zoom) last written into the view.
@@ -364,6 +373,61 @@ fn tone(w: WorldRef<'_>, name: &str) -> Fill {
     crate::look::tone(w, name)
 }
 
+/// Keep layout inputs finite even when a scene supplies an out-of-range number.
+fn scalar(value: f64) -> f32 {
+    let limit = f64::from(f32::MAX);
+    blaze_ecs::guarded::f64_to_f32_no_cast(value.clamp(-limit, limit)).unwrap_or(0.0)
+}
+
+fn count(n: usize) -> f32 {
+    match u16::try_from(n) {
+        Ok(small) => f32::from(small),
+        Err(_) => {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            // Above 2^53, rounding to f64 first can land exactly on an f32
+            // midpoint. Keep the top 52 bits and one sticky bit instead.
+            let rounded = if n > (1 << 53) && n & 0xfff != 0 {
+                (n & !0xfff) | 0x800
+            } else {
+                n
+            };
+            scalar(wide(rounded))
+        }
+    }
+}
+
+/// Both halves are exactly representable. Only the final sum rounds.
+fn wide(n: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0 + f64::from(u32::from_le_bytes([a, b, c, d]))
+}
+
+/// Truncate nonnegative UI quantities, saturating at the unsigned limits.
+fn whole(value: impl Into<f64>) -> u64 {
+    let value = value.into();
+    if value.is_nan() || value < 1.0 {
+        return 0;
+    }
+    if value >= 18_446_744_073_709_551_616.0 {
+        return u64::MAX;
+    }
+    // Normal binary64 with unbiased exponent 0..=63. Align its leading one
+    // with bit 63, then discard exactly the fractional bits.
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    (significand << 11) >> (63 - exponent)
+}
+
+fn signed(value: f64) -> i64 {
+    match i64::try_from(whole(value.abs())) {
+        Ok(magnitude) if value < 0.0 => -magnitude,
+        Ok(magnitude) => magnitude,
+        Err(_) if value < 0.0 => i64::MIN,
+        Err(_) => i64::MAX,
+    }
+}
+
 fn rgba(c: Rgba) -> [f32; 4] {
     [c.r, c.g, c.b, c.a]
 }
@@ -376,10 +440,12 @@ enum PalGlyph {
 }
 
 fn clip_text(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
+    if n == 0 {
+        String::new()
+    } else if s.chars().count() <= n {
         s.to_owned()
     } else {
-        format!("{}\u{2026}", s.chars().take(n - 1).collect::<String>())
+        format!("{}\u{2026}", s.chars().take(n.saturating_sub(1)).collect::<String>())
     }
 }
 
@@ -387,7 +453,7 @@ fn clip_text(s: &str, n: usize) -> String {
 fn tilde(home: &str, p: &str) -> String {
     match p.strip_prefix(home) {
         Some(rest) if !home.is_empty() => format!("~{rest}"),
-        _ => p.to_owned(),
+        Some(_) | None => p.to_owned(),
     }
 }
 
@@ -401,8 +467,6 @@ pub fn scene_world() -> Result<World, String> {
 
 /// [`scene_world`], with flecs's REST explorer served when `explorer` says so (`HARNESS_NATIVE_EXPLORER=1`).
 pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, String> {
-    harness_native_ecs::init_os_api();
-    harness_native_flecs::set_message_source(harness_native_ecs::last_error);
     let world = World::init_host();
     harness_native_ui_prims::register(&world);
     harness_native_api::register(&world);
@@ -431,9 +495,6 @@ pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, Stri
     crate::scene::build_tokens(world.world_ref());
     harness_native_ui_prims::scene::build_scenes(&world);
     crate::scene::build_harness(world.world_ref());
-    // The inline components' labels and marks (`<PR repo=.. n={..}/>` shows `#n`), for the typesetter, which reads no
-    // world.
-    harness_native_render::inline::install(world.world_ref());
     Ok(world)
 }
 
@@ -454,18 +515,18 @@ impl App {
         // The rule's delays for a finished run with no session and a past top-level session, from the scene's tokens
         // (seconds).
         world.set(model::ArchiveAfter {
-            ms: (crate::look::width(w, "archive_after").max(0.0) * 1000.0) as u64,
-            done_ms: (crate::look::width(w, "archive_done_after").max(0.0) as f64 * 1000.0) as u64,
+            ms: whole(crate::look::width(w, "archive_after") * 1000.0),
+            done_ms: whole(f64::from(crate::look::width(w, "archive_done_after")) * 1000.0),
         });
         // How long a finished child keeps its row (and its done mark) under a folded node (seconds).
-        world.set(model::Linger { ms: (crate::look::width(w, "tree_linger_for").max(0.0) * 1000.0) as u64 });
+        world.set(model::Linger { ms: whole(crate::look::width(w, "tree_linger_for") * 1000.0) });
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
         harness_native_ui_motion::install(w);
         crate::look::install(w);
         harness_native_ui_draw::install(w);
         // den-native-hover: each hoverable's hover spring toward whether the pointer is on it.
-        let app_id = *app.id();
+        let app_id = app.id().0;
         world.system_named::<&mut HoverAmt>("Hover").each_iter(move |it, row, h| {
             let (e, w) = (it.entity(row), it.world());
             // On it, or on a part of it that takes the pointer itself (a row's disclosure chevron, a control deep in a
@@ -517,7 +578,7 @@ impl App {
             .and_then(|v| v.as_f64())
             .map(|v| {
                 let t = crate::look::side_drag(w);
-                (v as f32).clamp(t.min, t.max)
+                scalar(v).max(t.min).min(t.max)
             });
         if let Some(w) = side_w {
             set_side_width(side.entity(), w);
@@ -572,7 +633,7 @@ impl App {
         let stats_asked = match config.get(crate::config::Var::Stats) {
             Some("1") => Some(true),
             Some("0") => Some(false),
-            _ => None,
+            Some(_) | None => None,
         };
         let home_dir = config.home().to_owned();
         let steps_all =
@@ -642,7 +703,7 @@ impl App {
             tuck: None,
             persist: true,
             shot_working: false,
-            shot_plan: blaze_own::Vec::new_in(shared), // empty but in a shot
+            shot_plan: None,
             focused: true,
             title: "harness".into(),
             chrome: Chrome::default(),
@@ -705,7 +766,7 @@ impl App {
     /// monotonic clock the scrolls' springs and the Ghostty config's cadence are stepped on.
     #[must_use]
     pub(crate) fn now_ns(&self) -> u64 {
-        (f64::from(self.time) * 1e9) as u64
+        whole(f64::from(self.time) * 1e9)
     }
 
     /// The wall clock in Unix milliseconds as this frame read it ([`App::frame`] sets it; 0 before the first frame).
@@ -715,7 +776,7 @@ impl App {
     }
 
     pub fn zoom(&self) -> f32 {
-        ZOOMS[self.zoom]
+        ZOOMS.get(self.zoom).copied().unwrap_or(1.0)
     }
 
     /// The system's Reduce Motion (src/window.rs reads it from AppKit): kept as the world's `ReduceMotion`, which the
@@ -750,12 +811,18 @@ impl App {
 
     // ---- model helpers ----
 
-    fn objects(&self) -> Vec<u64> {
-        model::tree_in(self.world.world_ref(), self.alloc).iter().map(|&(e, _)| e).collect()
+    fn objects(&self) -> Option<model::Scratch<'static, (u64, usize)>> {
+        match model::tree_in(self.world.world_ref(), self.alloc) {
+            Ok(rows) => Some(rows),
+            Err(cause) => {
+                eprintln!("harness-native: object inventory: {cause}");
+                None
+            }
+        }
     }
 
     fn selected(&self) -> Option<u64> {
-        model::selected(self.world.world_ref()).map(|e| *e.id())
+        model::selected(self.world.world_ref()).map(|e| e.id().0)
     }
 
     fn session_of(&self, e: u64) -> Option<u64> {
@@ -766,7 +833,7 @@ impl App {
         let mut found = None;
         self.world.new_query::<&model::Object>().each_entity(|e, o| {
             if o.id == sid {
-                found = Some(*e.id());
+                found = Some(e.id().0);
             }
         });
         found
@@ -774,16 +841,16 @@ impl App {
 
     fn status_of(&self, e: u64) -> &'static str {
         let w = self.world.world_ref();
-        let t = w.entity_from_id(e).target(model::Status::id(), 0).map_or(0, |t| *t.id());
-        if t == *w.component_id::<model::Exited>() {
+        let t = w.entity_from_id(e).target(model::Status::id(), 0).map_or(0, |t| t.id().0);
+        if t == w.component_id::<model::Exited>().0 {
             "exited"
-        } else if t == *w.component_id::<model::Lost>() {
+        } else if t == w.component_id::<model::Lost>().0 {
             "lost"
-        } else if t == *w.component_id::<model::Killed>() {
+        } else if t == w.component_id::<model::Killed>().0 {
             "killed"
-        } else if t == *w.component_id::<model::Pending>() {
+        } else if t == w.component_id::<model::Pending>().0 {
             "pending"
-        } else if t == *w.component_id::<model::Skipped>() {
+        } else if t == w.component_id::<model::Skipped>().0 {
             "skipped"
         } else {
             "running"
@@ -805,39 +872,60 @@ impl App {
                             Some(n) if n < 0 && ["ts", "started_ms", "created_ms", "ended_ms", "start_ms", "end_ms"].contains(&k) => {
                                 *x = Value::Int(blaze_data::Int::from_i64(now + n));
                             }
-                            _ => rel(x, now),
+                            Some(_) | None => rel(x, now),
                         }
                     }
                 }
                 Value::List(a) => a.iter_mut().for_each(|x| rel(x, now)),
-                _ => {}
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {}
             }
         }
         let a = self.shared;
         let bytes = std::fs::read(path).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
         let mut f = blaze_json::read_in(&bytes, blaze_json::Limits::SHIPPED, a).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         rel(&mut f, now);
-        // No daemon comes up to restore a selection after: the shot's own (HARNESS_NATIVE_SHOT_SELECT) is the one.
-        self.restore = None;
-        let mail = self.link.mailbox();
-        let list = |k: &str| match f.get(k).filter(|v| v.as_list().is_some()) {
-            Some(v) => v.clone(),
-            None => Value::List(crate::proto::List::new_in(a)),
+        // Stage both snapshots and every chat before publishing any part of the fixture.
+        let fixture = f.as_map_mut().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: expected an object"))?;
+        let mut snapshot = |answer, key: &str| {
+            let rows = match fixture.remove(key) {
+                Some(value) => model::Msg::rows(answer, value),
+                None => model::Msg::from_records(answer, core::iter::empty(), a),
+            };
+            rows.map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {}", blaze_text::Shown(&e)))
         };
-        for (answer, k) in [(model::Answer::List, "list"), (model::Answer::Runs, "runs")] {
-            mail.send(model::Msg::rows(answer, list(k)).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {}", blaze_text::Shown(&e)))?);
-        }
-        for (id, evs) in f.get("chats").and_then(Value::as_map).into_iter().flat_map(|m| m.iter()) {
-            let id: u64 = id.parse().map_err(|_| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number"))?;
+        let sessions = snapshot(model::Answer::List, "list")?;
+        let runs = snapshot(model::Answer::Runs, "runs")?;
+        let mut feeds = HashMap::new();
+        let chats = fixture.get("chats").map(|value| {
+            value.as_map().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chats must be an object"))
+        }).transpose()?;
+        for (id, evs) in chats.into_iter().flat_map(|m| m.iter()) {
+            let id: u64 = id.parse().map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number: {e}"))?;
             let mut bytes = Vec::new();
-            for v in evs.as_list().unwrap_or(&[]) {
+            let events = evs.as_list().ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat {id} must be an event list"))?;
+            for v in events {
                 let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
                     .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a)))?;
-                bytes.extend_from_slice(&ev.frame(a));
+                bytes.extend_from_slice(ev.frame(a).map_err(|e| format!("framing fixture event: {e}"))?.as_slice());
             }
-            self.shot_feed.insert(id, bytes);
+            // Reject a bad recording while the fixture loader can still stop the shot.
+            let mut transcript = chat::wire::Transcript::new_in(a);
+            let fed = transcript.feed(&bytes);
+            if !fed.is_clean() {
+                return Err(format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat {id}: {}", blaze_text::Shown(&fed)));
+            }
+            if feeds.insert(id, bytes).is_some() {
+                return Err(format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: duplicate numeric chat id {id}"));
+            }
         }
+        // No daemon comes up to restore a selection after: the shot's own (HARNESS_NATIVE_SHOT_SELECT) is the one.
+        self.restore = None;
+        self.shot_feed.extend(feeds);
+        let mail = self.link.mailbox();
+        mail.send(sessions);
+        mail.send(runs);
         Ok(())
     }
 
@@ -859,7 +947,7 @@ impl App {
         let end = o.try_cloned::<&model::Ended>().map(|c| c.ms);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         Some(fmt_dur(end.unwrap_or(now).saturating_sub(start)))
     }
 
@@ -870,7 +958,7 @@ impl App {
         let head = match (status, code) {
             ("pending" | "skipped" | "lost" | "killed", _) => Some(status.to_owned()),
             (_, Some(c)) if c != 0 => Some(format!("exit {c}")),
-            _ => None,
+            (_, Some(_) | None) => None,
         };
         match (head, took) {
             (Some(h), Some(t)) if status != "pending" && status != "skipped" => {
@@ -929,10 +1017,17 @@ impl App {
         let up = w
             .lookup(model::LOCAL)
             .target(model::Link::id(), 0)
-            .is_some_and(|t| *t.id() == *w.component_id::<model::Up>());
+            .is_some_and(|t| t.id().0 == w.component_id::<model::Up>().0);
         self.sync_marks(up);
         let w = self.world.world_ref();
-        let rows = model::tree_in(w, self.alloc);
+        let rows = match model::tree_in(w, self.alloc) {
+            Ok(rows) => rows,
+            Err(cause) => {
+                eprintln!("harness-native: syncing object inventory: {cause}");
+                return;
+            }
+        };
+        let rows = rows.as_slice();
         // Learn's tutor is plumbing, never a row: a session by the name the app gives its tutor (app/learn.rs) is closed
         // out of the tree, running or ended.
         // Closed as cmd+W closes (in `closed`, which the marks are kept from every frame): a tag alone would be taken off
@@ -959,9 +1054,9 @@ impl App {
         }
         let w = self.world.world_ref();
         // Once the daemon's first list is in: the object selected when the app last ran, if it is still there.
-        if up && let Some(last) = self.restore.take() {
+        if up {
             // The app opens on Learn, its home: what was selected last is a press away in the sidebar.
-            if let Some(e) = last.and_then(|sid| self.entity_of(sid)).filter(|_| !self.home) {
+            if let Some(e) = self.restore.take().flatten().and_then(|sid| self.entity_of(sid)).filter(|_| !self.home) {
                 model::select(w, Some(e));
             }
         }
@@ -980,14 +1075,14 @@ impl App {
         }
         // A spawn's or a deep link's session, once the list has it (and after the restore, which it overrides).
         let mut refused = None;
-        let pending = self.spawned.lock().unwrap().clone().filter(|_| self.restore.is_none());
+        let pending = spawn_slot(&self.spawned).clone().filter(|_| self.restore.is_none());
         if let Some(p) = pending {
             if let Some(e) = self.entity_of(p.sid) {
                 // Its chat shows what it was started on from the frame it is selected in, not what its agent says once
                 // it is up (chat.rs `chat_started_on`).
                 self.chat_started_on(p.sid, p.model.as_deref(), p.effort.as_deref());
                 model::select(w, Some(e));
-                *self.spawned.lock().unwrap() = None;
+                *spawn_slot(&self.spawned) = None;
                 if let Some(text) = self.first_message.take() {
                     crate::audio::cue("send");
                     self.link.chat_send(p.sid, &text, Vec::new());
@@ -1009,7 +1104,7 @@ impl App {
             let mut found = None;
             self.world.new_query::<&model::Run>().each_entity(|e, r| {
                 if r.n == n {
-                    found = Some(*e.id());
+                    found = Some(e.id().0);
                 }
             });
             let found = match (found, k) {
@@ -1017,7 +1112,7 @@ impl App {
                     let mut stage = None;
                     w.entity_from_id(run).each_child(|c| {
                         if c.try_cloned::<&model::StageNo>().is_some_and(|s| s.k == k) {
-                            stage = Some(*c.id());
+                            stage = Some(c.id().0);
                         }
                     });
                     stage
@@ -1037,18 +1132,18 @@ impl App {
             .try_cloned::<&model::Device>()
             .map(|d| d.host.as_str().to_owned())
             .unwrap_or_default();
-        let link = dev.target(model::Link::id(), 0).map_or(0, |t| *t.id());
-        let link_word = if link == *w.component_id::<model::Up>() {
+        let link = dev.target(model::Link::id(), 0).map_or(0, |t| t.id().0);
+        let link_word = if link == w.component_id::<model::Up>().0 {
             format!("{}", rows.len())
-        } else if link == *w.component_id::<model::Down>() {
+        } else if link == w.component_id::<model::Down>().0 {
             "offline".to_owned()
-        } else if link == *w.component_id::<model::Refused>() {
+        } else if link == w.component_id::<model::Refused>().0 {
             "refused".to_owned()
         } else {
             "connecting".to_owned()
         };
         let collapsed = model::folded(dev);
-        device.action(&format!("device:toggle:{}", *dev.id()));
+        device.action(&format!("device:toggle:{}", dev.id().0));
         device.set(harness_native_ui_input_api::Tooltip { text: format!("{} {host} · {} this device's sessions and agents", if collapsed { "Expand" } else { "Collapse" }, if collapsed { "Show" } else { "Hide" }).as_str().into() });
         if let Some(disclosure) = device.part("disclosure") {
             disclosure.icon(if collapsed { "" } else { "" });
@@ -1058,21 +1153,27 @@ impl App {
         }
         if let Some(n) = device.part("count") {
             // How many objects, on the header's hover; the link's trouble (offline, refused, connecting) always.
-            crate::look::hover_show(n.text(&link_word).entity(), 0, link != *w.component_id::<model::Up>());
+            crate::look::hover_show(n.text(&link_word).entity(), 0, link != w.component_id::<model::Up>().0);
         }
         // The refusal in words (which daemon, `harness stop`), in place of a spinner that never ends.
         let why = dev.try_cloned::<&model::LinkError>().map(|e| e.text.as_str().to_owned()).unwrap_or_default();
         let note = View::of(w.entity_from_id(self.ids.link_note)).text(&why);
         let h = if why.is_empty() { Sizing::fixed(0.0) } else { Sizing::FIT };
-        if note.entity().try_cloned::<&Size>().is_none_or(|s| s.h != h) {
+        if note.entity().try_cloned::<&Size>().map_or(true, |s| s.h != h) {
             note.set(Size { w: Sizing::GROW, h });
         }
         self.fill_side_courses(self.ids.side_new);
         let tree = View::of(w.entity_from_id(self.ids.tree));
         let hint: HashMap<u64, usize> =
             rows.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
-        let info: Vec<(String, &str, model::Row)> = model::rows_in(w, self.now_ms(), self.alloc)
-            .into_iter()
+        let visible = match model::rows_in(w, self.now_ms(), self.alloc) {
+            Ok(rows) => rows,
+            Err(cause) => {
+                eprintln!("harness-native: syncing sidebar: {cause}");
+                return;
+            }
+        };
+        let info: Vec<(String, &str, model::Row)> = visible.as_slice().iter().copied()
             // A chat nothing was ever asked in is no row: it says nothing a person would come back to (only the one in
             // front shows).
             .filter(|r| {
@@ -1092,7 +1193,7 @@ impl App {
         let me = &*self;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         // Each row is a template instance (scene/widgets/rows.flecs): the row's facts as props, written only when one
         // changed (View::props), and flecs re-runs only the parts that read it. A session's row leads with its kind's mark
         // (`kind`); no status dots: how a row stands is in its title's ink (`look`), its mark's ink while it works
@@ -1123,7 +1224,7 @@ impl App {
             let common = [
                 ("obj", Prop::Uint(e)),
                 ("selected", Prop::Bool(selected)),
-                ("depth", Prop::Int(depth as i64)),
+                ("depth", Prop::Int(i64::try_from(depth).unwrap_or(i64::MAX))),
                 ("kids", Prop::Bool(fold::has_kids(o))),
                 ("open", Prop::Bool(!model::folded(o))),
                 ("focus", Prop::Bool(selected && me.tree_focus && me.focused)),
@@ -1139,7 +1240,7 @@ impl App {
                 row.props(
                     "hn.RunRow",
                     &[
-                        &common[..],
+                        common.as_slice(),
                         &[
                             ("name", Prop::Str(&name)),
                             ("busy", Prop::Bool(status == "running" || me.shot_working)),
@@ -1194,7 +1295,7 @@ impl App {
                         Some(d) => (d.detail.clone(), format!("{} \u{b7} {folder} \u{b7} started {when} ago", d.tip())),
                         None => (String::new(), format!("{folder} \u{b7} started {when} ago")),
                     },
-                    _ => (String::new(), format!("{folder} \u{b7} ended {when} ago")),
+                    (_, None) => (String::new(), format!("{folder} \u{b7} ended {when} ago")),
                 };
                 let why = why + &number;
                 let mark = done_mark(status, code.filter(|_| !stopped), depth);
@@ -1208,7 +1309,7 @@ impl App {
                 row.props(
                     "hn.ObjRow",
                     &[
-                        &common[..],
+                        common.as_slice(),
                         &[
                             ("name", Prop::Str(&name)),
                             ("under", Prop::Str(&under)),
@@ -1231,9 +1332,16 @@ impl App {
                     let agent = matches!(kind, "claude" | "codex" | "cursor");
                     if agent {
                         let dot = view::prefab(w, "hn.chat_status.running")
-                            .and_then(|p| p.try_cloned::<&harness_native_ui_text_api::Icon>())
-                            .unwrap_or_else(|| panic!("the scene's hn.chat_status.running has no Icon (scene/widgets/chat_status.flecs)"));
-                        crate::look::show_glyph(i.entity(), if busy || failed { dot.glyph.as_str() } else { "" });
+                            .and_then(|p| p.try_cloned::<&harness_native_ui_text_api::Icon>());
+                        let glyph = match &dot {
+                            Some(icon) if busy || failed => icon.glyph.as_str(),
+                            Some(_) => "",
+                            None => {
+                                eprintln!("harness-native: hn.chat_status.running has no Icon (scene/widgets/chat_status.flecs)");
+                                ""
+                            }
+                        };
+                        crate::look::show_glyph(i.entity(), glyph);
                     } else {
                         crate::look::kind_mark(w, i.entity(), kind);
                     }
@@ -1265,7 +1373,7 @@ impl App {
         let sel = self.selected();
         let (title, _subtitle) = match sel.map(|e| w.entity_from_id(e)) {
             Some(o) => {
-                let e = *o.id();
+                let e = o.id().0;
                 let kind = model::kind_name(o);
                 let name = o
                     .try_cloned::<&model::Name>()
@@ -1289,7 +1397,7 @@ impl App {
                         (format!("{id}  {cmd}"), join(vec![self.run_cwd(e), self.run_state(e)]))
                     }
                     (None, model::PaneKind::Archive) => (name, self.archive_subtitle()),
-                    _ => {
+                    (None, model::PaneKind::Term | model::PaneKind::Run | model::PaneKind::Chat) => {
                         // The program-set title (OSC 0/2) never names anything (agents' titles are spinner frames and
                         // "Claude Code"): only a shell's shows, in place of its directory.
                         let place =
@@ -1314,9 +1422,7 @@ impl App {
             let on = self.back_target().is_some();
             b.icon(if on { archive::BACK_ICON } else { "" });
             let box_w = if on { crate::look::width(w, "indent") } else { 0.0 };
-            if let Some(mut sz) = b.entity().try_cloned::<&Size>()
-                && sz.w.value != box_w
-            {
+            if let Some(mut sz) = b.entity().try_cloned::<&Size>().filter(|sz| sz.w.value != box_w) {
                 sz.w = Sizing::fixed(box_w);
                 b.set(sz);
             }
@@ -1356,17 +1462,17 @@ impl App {
             .new_query::<&model::Object>()
             .each_entity(|e, o| {
                 if self.external_session(o.id).is_none() {
-                    objs.push((*e.id(), format!("s{}", o.id)));
+                    objs.push((e.id().0, format!("s{}", o.id)));
                 }
             });
         self.world
             .new_query::<&model::Run>()
-            .each_entity(|e, r| objs.push((*e.id(), format!("r{}", r.n))));
+            .each_entity(|e, r| objs.push((e.id().0, format!("r{}", r.n))));
         for (e, key) in &objs {
             let e = w.entity_from_id(*e);
             for (on, tag) in [
-                (self.closed.contains(key), *w.component_id::<model::Closed>()),
-                (self.pinned.contains(key), *w.component_id::<model::Pinned>()),
+                (self.closed.contains(key), w.component_id::<model::Closed>().0),
+                (self.pinned.contains(key), w.component_id::<model::Pinned>().0),
             ] {
                 if e.has(tag) != on {
                     if on {
@@ -1393,9 +1499,9 @@ impl App {
     /// Write the closed and pinned keys to native.json (dropping the older Archive's and Trash's keys).
     fn save_marks(&self) {
         if self.persist {
-            crate::prefs::set_keys("closed", self.closed.iter(), self.shared);
-            crate::prefs::set_keys("pinned", self.pinned.iter(), self.shared);
-            crate::prefs::remove(&["archived", "trashed", "hidden"], self.shared);
+            if let Err(error) = crate::prefs::set_marks(&self.closed, &self.pinned, self.shared) {
+                eprintln!("harness-native: saving sidebar preferences: {error}");
+            }
         }
     }
 
@@ -1557,7 +1663,8 @@ impl App {
                 (format!("new-{}", p.kind), PalGlyph::Kind(p.mark), p.menu, p.hint, Do::Act(p.act))
             })
             .collect();
-        for (i, e) in self.objects().into_iter().enumerate() {
+        let Some(objects) = self.objects() else { return out };
+        for (i, &(e, _)) in objects.as_slice().iter().enumerate() {
             let o = w.entity_from_id(e);
             let name =
                 o.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
@@ -1579,7 +1686,14 @@ impl App {
             String::new(),
             Do::Select(view),
         ));
-        for e in model::archived_in(w, self.alloc).iter().rev().copied() {
+        let archived = match model::archived_in(w, self.alloc) {
+            Ok(items) => items,
+            Err(cause) => {
+                eprintln!("harness-native: palette archive: {cause}");
+                return out;
+            }
+        };
+        for e in archived.as_slice().iter().rev().copied() {
             let o = w.entity_from_id(e);
             let name = o
                 .try_cloned::<&model::Name>()
@@ -1604,7 +1718,7 @@ impl App {
             let mut runs: Vec<(u64, u64)> = Vec::new();
             self.world.new_query::<&model::Run>().each_entity(|e, r| {
                 if !e.has(model::Archived::id()) {
-                    runs.push((r.n, *e.id()));
+                    runs.push((r.n, e.id().0));
                 }
             });
             runs.sort_unstable_by(|a, b| b.cmp(a));
@@ -1691,9 +1805,7 @@ impl App {
         let w = self.world.world_ref();
         let want = self.palette.as_ref().map(|p| (p.mode, p.at, p.query.text.clone()));
         // The overlay on screen is no longer wanted (closed, or the other mode opened): it goes out on its springs.
-        if let Some((id, mode)) = self.ids.palette
-            && want.as_ref().is_none_or(|(m, ..)| *m != mode)
-        {
+        if let Some((id, _)) = self.ids.palette.filter(|(_, mode)| want.as_ref().map_or(true, |(m, ..)| m != mode)) {
             leave_overlay(View::of(w.entity_from_id(id)));
             self.ids.palette = None;
         }
@@ -1771,7 +1883,7 @@ impl App {
             row.props(
                 "hn.PickRow",
                 &[
-                    ("obj", Prop::Uint(i as u64)),
+                    ("obj", Prop::Uint(u64::try_from(i).unwrap_or(u64::MAX))),
                     ("name", Prop::Str(&p.title)),
                     ("selected", Prop::Bool(i == at)),
                     ("kind", Prop::Str(&p.mark)),
@@ -1790,7 +1902,7 @@ impl App {
     /// Every act.Spawn action (scene/20-keys.flecs and the user's keys.flecs), in their order.
     fn spawns(&self) -> Vec<Pick> {
         let w = self.world.world_ref();
-        let ctx = w.try_lookup(crate::keys::PICKER).map(|e| *e.id());
+        let ctx = w.try_lookup(crate::keys::PICKER).map(|e| e.id().0);
         self.keymap
             .acts
             .iter()
@@ -1875,7 +1987,7 @@ impl App {
             let s = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_str()).map(str::to_owned);
             match (v.is_some(), FIRST_CHOICE.iter().find(|(k, ..)| *k == kind)) {
                 (false, Some(&(_, model, effort))) => Choice { model: Some(model.to_owned()), effort: Some(effort.to_owned()) },
-                _ => Choice { model: s("model"), effort: s("effort") },
+                (true, Some(_)) | (_, None) => Choice { model: s("model"), effort: s("effort") },
             }
         })
     }
@@ -1896,8 +2008,9 @@ impl App {
                 self.chat_kind()
             }
         };
-        let windows = self.chat_plan(&kind);
-        chat::plan::fill_plan(View::of(w.entity_from_id(self.ids.side_plan)), &windows, &kind, tone(w, "ink_muted"), model::now_ms() / 1000, false);
+        self.with_chat_plan(&kind, |windows| {
+            chat::plan::fill_plan(View::of(w.entity_from_id(self.ids.side_plan)), windows, &kind, tone(w, "ink_muted"), model::now_ms() / 1000, false);
+        });
     }
 
     /// Start the app's sound from the scene's `hn.sound` (scene/widgets/sound.flecs, src/audio.rs): the window's, never
@@ -1918,20 +2031,22 @@ impl App {
     /// How long a turn takes, by the turns already finished in every chat: their middle length (ms), once there are at
     /// least three. An estimate and no more: the work bar says "about".
     fn turn_estimate(&self) -> Option<u64> {
+        use model::chat::Item;
         let chats = self.chats.borrow();
         let mut took: Vec<u64> = chats // alloc: the finished turns' lengths, a frame while one runs
             .values()
             .flat_map(|t| t.items.iter())
             .filter_map(|i| match i {
-                model::chat::Item::TurnEnd { duration_ms: Some(ms), .. } if *ms > 0 => Some(*ms),
-                _ => None,
+                Item::TurnEnd { duration_ms, .. } => duration_ms.filter(|ms| *ms > 0),
+                Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. }
+                | Item::Note { .. } | Item::Error { .. } => None,
             })
             .collect();
         if took.len() < 3 {
             return None;
         }
         took.sort_unstable();
-        Some(took[took.len() / 2])
+        took.get(took.len() / 2).copied()
     }
 
     /// The work bar (hn.WorkBar): while the chat in front works, a band along the window's top edge, placed by the
@@ -1956,15 +2071,18 @@ impl App {
             Some((done, total, started)) => {
                 let gone = started.map_or(0, |s| model::now_ms().saturating_sub(s));
                 // As if the whole took `whole` ms and `at` of it had gone.
-                let whole = if done > 0 { gone * total / done } else { 0 };
-                Some((gone.max(1), whole.max(gone + 1))).filter(|_| done > 0 && done < total)
+                let whole = (u128::from(gone) * u128::from(total)).checked_div(u128::from(done));
+                whole.filter(|_| done < total).map(|ms| {
+                    let estimate = u64::try_from(ms).unwrap_or(u64::MAX);
+                    (gone.max(1), estimate.max(gone.saturating_add(1)))
+                })
             }
             None => run.zip(self.turn_estimate()).filter(|(run, est)| run < est),
         };
         let pad = if !busy {
             Padding { l: whole, r: 0.0, t: 0.0, b: 0.0 }
         } else if let Some((run, est)) = toward {
-            Padding { l: 0.0, r: (whole * (1.0 - run as f32 / est as f32)).max(0.0), t: 0.0, b: 0.0 }
+            Padding { l: 0.0, r: (whole * (1.0 - scalar(wide(run) / wide(est)))).max(0.0), t: 0.0, b: 0.0 }
         } else if still {
             Padding::default()
         } else {
@@ -2035,7 +2153,7 @@ impl App {
             (Some(m), Some(Some(x)), Some(e)) if !x.efforts.iter().any(|f| *f == e.as_str()) => {
                 Some(format!("{m} no longer takes effort {e}, the effort last used. Pick a model."))
             }
-            _ => None,
+            (None, _, _) | (Some(_), None | Some(Some(_)), _) => None,
         };
         self.spawning(&kind);
         match why {
@@ -2053,16 +2171,19 @@ impl App {
             self.step_library(by);
             return;
         }
-        let n = self.entries().len() as i64;
+        let n = i64::try_from(self.entries().len()).unwrap_or(i64::MAX);
         let Some(p) = self.palette.as_mut() else { return };
         if n == 0 {
             return;
         }
-        let at = p.at as i64 + by;
-        p.at = match p.mode {
+        let at = i64::try_from(p.at).unwrap_or(i64::MAX).saturating_add(by);
+        let next = match p.mode {
             Mode::New => at.rem_euclid(n),
             Mode::Commands | Mode::Chats => at.clamp(0, n - 1),
-        } as usize;
+        };
+        if let Ok(index) = usize::try_from(next) {
+            p.at = index;
+        }
     }
 
     /// An entry chosen (Return, or a click): it runs, and the overlay closes. A picker row runs its act.Spawn with the
@@ -2135,7 +2256,7 @@ impl App {
         // attach, so their `busy` flags are not completion evidence. A lost link or vanished session is silent.
         {
             let w = self.world.world_ref();
-            let up = w.lookup(model::LOCAL).target(model::Link::id(), 0).is_some_and(|s| *s.id() == *w.component_id::<model::Up>());
+            let up = w.lookup(model::LOCAL).target(model::Link::id(), 0).is_some_and(|s| s.id().0 == w.component_id::<model::Up>().0);
             let chats = self.chats.borrow();
             let mut snapshot = Vec::new(); // alloc: this frame's complete daemon chat snapshot
             if up {
@@ -2143,17 +2264,19 @@ impl App {
                     if !e.has(model::ChatMode::id()) || self.external_session(object.id).is_some() {
                         return;
                     }
-                    let status = self.status_of(*e.id());
+                    let status = self.status_of(e.id().0);
                     if !matches!(status, "running" | "exited" | "killed") {
                         return;
                     }
                     let failed = status == "killed"
                         || e.try_cloned::<&model::ExitCode>().is_some_and(|code| code.code != 0)
                         || chats.get(&object.id).is_some_and(|t| {
+                            use model::chat::Item;
                             t.items.iter().rev().find_map(|item| match item {
-                                model::chat::Item::TurnEnd { ok, .. } => Some(!ok),
-                                model::chat::Item::Error { .. } => Some(true),
-                                _ => None,
+                                Item::TurnEnd { ok, .. } => Some(!ok),
+                                Item::Error { .. } => Some(true),
+                                Item::User { .. } | Item::Text { .. } | Item::Thinking { .. }
+                                | Item::Tool { .. } | Item::Note { .. } => None,
                             }).unwrap_or(false)
                         });
                     snapshot.push((object.id, status == "running" && e.has(model::Busy::id()), failed));
@@ -2331,7 +2454,8 @@ impl App {
         }
         let bpad = bar.try_cloned::<&Padding>().unwrap_or_default();
         let past_lights = self.chrome.title_x / z * self.corner_x.x.clamp(0.0, 1.0);
-        bar.set(Padding { l: (width + self.look.pad[0]).max(past_lights), ..bpad });
+        let [left, ..] = self.look.pad;
+        bar.set(Padding { l: (width + left).max(past_lights), ..bpad });
     }
 
     /// Step the sidebar's fold spring toward open or folded (cmd+S).
@@ -2385,7 +2509,7 @@ impl App {
 
     /// How long until a finished row's linger runs out (seconds; the window, idle, wakes then and the row folds away).
     pub fn linger_due(&self) -> Option<f64> {
-        model::linger_due(self.world.world_ref()).map(|ms| ms as f64 / 1000.0 + 0.02)
+        model::linger_due(self.world.world_ref()).map(|ms| wide(ms) / 1000.0 + 0.02)
     }
 
     /// A linger ran out while the window slept: a frame lists the tree again.
@@ -2395,9 +2519,10 @@ impl App {
 
     /// The Kips in view all rest: how long until one of them blinks or fidgets (the window, idle, wakes then).
     pub fn kip_nap(&self) -> Option<f64> {
+        use harness_native_render::kips::Wake;
         match self.paint.borrow().kip_wake {
-            harness_native_render::kips::Wake::Rest(s) if s.is_finite() => Some(s.max(0.05)),
-            _ => None,
+            Wake::Rest(s) if s.is_finite() => Some(s.max(0.05)),
+            Wake::Rest(_) | Wake::None | Wake::Lively | Wake::Calm(_) => None,
         }
     }
 
@@ -2417,7 +2542,7 @@ impl App {
     /// `await on.click(this)` wakes, and what it asks for (`hn.act`) runs with the actions.
     fn forward_clicks(&mut self) {
         let mut hit = Vec::new();
-        self.world.new_query::<&Activated>().each_entity(|e, _| hit.push(*e.id()));
+        self.world.new_query::<&Activated>().each_entity(|e, _| hit.push(e.id().0));
         for e in hit {
             script::click(&self.world, e, self.press.1.alt);
         }
@@ -2557,14 +2682,22 @@ impl App {
     // ---- drawing ----
 
     fn emit(&mut self, main: &mut Draw, sc: f32, upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8])) {
-        let held = self.world.lookup(APP).target(Pressed::id(), 0).map(|t| *t.id());
-        let painted = harness_native_ui_draw::painted_in(self.world.world_ref(), self.alloc);
+        let held = self.world.lookup(APP).target(Pressed::id(), 0).map(|t| t.id().0);
+        let alloc = self.alloc;
+        let painted = with alloc = alloc { harness_native_ui_draw::painted_in(self.world.world_ref()) };
+        let painted = match painted {
+            Ok(items) => blaze_own::LinearGuard::new(items, |v| blaze_own::DropWith::drop_with(v, alloc)),
+            Err(cause) => {
+                eprintln!("harness-native: collecting painted nodes: {cause}");
+                return;
+            }
+        };
         let dark = self.dark;
         // The windowed overlays' draws (src/app/floats.rs), by their node, in the order they first paint.
         let mut floats: Vec<(u64, Draw)> = Vec::new(); // alloc: none, or an overlay window's draw or two a frame
         // The Map cards painted in the main window, for the host to lay its maps over (src/app/maps.rs).
         self.maps.clear();
-        for (id, mut p) in painted {
+        for (id, mut p) in painted.iter().copied() {
             let w = self.world.world_ref();
             let e = w.entity_from_id(id);
             let Some(laid) = e.try_cloned::<&Laid>() else { continue };
@@ -2581,11 +2714,10 @@ impl App {
             }
             // A Map's card: the host covers it with its map. One in a windowed overlay keeps its empty plate (a map is a
             // view of the main window's).
-            if p.window == 0
-                && e.has(maps::MapPlaces::id())
-                && let Some(card) = maps::card(e, &p, [laid.x, laid.y, laid.w * p.scale, laid.h * p.scale], dark)
-            {
-                self.maps.push(card);
+            if p.window == 0 && e.has(maps::MapPlaces::id()) {
+                if let Some(card) = maps::card(e, &p, [laid.x, laid.y, laid.w * p.scale, laid.h * p.scale], dark) {
+                    self.maps.push(card);
+                }
             }
             // A terminal's cells and a Kip's picture are drawn on the main window's pixel grid and passes only.
             if p.window != 0 && (is_term || e.has(harness_native_ui_text_api::Kip::id())) {
@@ -2617,9 +2749,11 @@ impl App {
             // window draws, as a menu's does; its own drawn one would be cut at the window's edge, so it is left off.
             if p.window != 0 && e.has(Lift::id()) {
                 if let Some(plate) = d.panels.get_mut(np) {
-                    plate.fx[0] = 0.0;
-                    plate.fx[1] = 0.0;
-                    plate.fx2[0] = 0.0;
+                    let [blur, opacity, ..] = &mut plate.fx;
+                    *blur = 0.0;
+                    *opacity = 0.0;
+                    let [offset, ..] = &mut plate.fx2;
+                    *offset = 0.0;
                 }
             }
             let turn =matches!(p.kind, PaintKind::Icon | PaintKind::Mark).then(|| crate::look::turn(e)).flatten();
@@ -2633,17 +2767,21 @@ impl App {
             }
             // A disclosure chevron turns about its middle.
             if let Some(turn) = turn {
-                for g in &mut d.glyphs[ng..] {
-                    g.clip[2] = turn;
+                for g in d.glyphs.iter_mut().skip(ng) {
+                    let [_, _, angle, _] = &mut g.clip;
+                    *angle = turn;
                 }
             }
             // Cut to its band: soft at an edge with more beyond it (its clip's ClipFade: the tree's, a chat's; not a scroller).
             if p.clipped && !scroller_part && p.fade != [0.0; 2] {
-                for panel in &mut d.panels[np..] {
-                    panel.clip[2..].copy_from_slice(&p.fade);
+                let [top, bottom] = p.fade;
+                for panel in d.panels.iter_mut().skip(np) {
+                    let [lo, hi, ..] = panel.clip;
+                    panel.clip = [lo, hi, top, bottom];
                 }
-                for glyph in &mut d.glyphs[ng..] {
-                    glyph.fade[..2].copy_from_slice(&p.fade);
+                for glyph in d.glyphs.iter_mut().skip(ng) {
+                    let [_, _, c, d] = glyph.fade;
+                    glyph.fade = [top, bottom, c, d];
                 }
             }
             let _ = Level::Base;
@@ -2721,20 +2859,29 @@ impl App {
     /// Command-[ / Command-]: the previous or next row the sidebar shows ([`model::rows`]); it stops at the ends, never wrapping round. Rows folded
     /// away (under a collapsed node, or a run that has finished and left) are not stepped to, as they cannot be seen.
     fn step_object(&mut self, by: i64) {
-        let objs: Vec<u64> = model::rows_in(self.world.world_ref(), self.now_ms(), self.alloc).iter().map(|r| r.e).collect();
-        if objs.is_empty() {
+        let rows = match model::rows_in(self.world.world_ref(), self.now_ms(), self.alloc) {
+            Ok(rows) => rows,
+            Err(cause) => {
+                eprintln!("harness-native: stepping sidebar selection: {cause}");
+                return;
+            }
+        };
+        let rows = rows.as_slice();
+        if rows.is_empty() {
             return;
         }
-        let n = objs.len() as i64;
+        let n = i64::try_from(rows.len()).unwrap_or(i64::MAX);
         // From an archived (or no) object: the first or the last of the tree.
         let at = self
             .selected()
-            .and_then(|s| objs.iter().position(|&e| e == s))
-            .map_or(if by > 0 { -1 } else { n }, |i| i as i64);
+            .and_then(|s| rows.iter().position(|row| row.e == s))
+            .map_or(if by > 0 { -1 } else { n }, |i| i64::try_from(i).unwrap_or(i64::MAX));
         // Stops at the first and last rows rather than wrapping round.
-        let to = (at + by).clamp(0, n - 1);
+        let to = at.saturating_add(by).clamp(0, n - 1);
         if to != at {
-            self.select(Some(objs[to as usize]));
+            if let Ok(index) = usize::try_from(to) {
+                self.select(rows.get(index).map(|row| row.e));
+            }
         }
     }
 
@@ -2775,7 +2922,7 @@ impl App {
         let slot = self.spawned.clone();
         let asked = (model.clone(), effort.clone());
         self.link.spawn(kind, cwd, model, effort, cols, rows, move |sid| {
-            *slot.lock().unwrap() = Some(Spawned { sid, model: asked.0, effort: asked.1 });
+            *spawn_slot(&slot) = Some(Spawned { sid, model: asked.0, effort: asked.1 });
         });
     }
 
@@ -2794,19 +2941,20 @@ impl App {
                 .entity_from_id(e)
                 .parent()
                 .filter(|p| p.has(model::Object::id()))
-                .map(|p| *p.id());
+                .map(|p| p.id().0);
             self.archive_object(e);
             self.select(up);
             return;
         }
         let Some(sid) = self.session_of(e) else { return };
         // The next object takes its place.
-        let objs = self.objects();
+        let Some(objs) = self.objects() else { return };
+        let objs = objs.as_slice();
         let next = objs
             .iter()
-            .position(|&o| o == e)
+            .position(|&(o, _)| o == e)
             .and_then(|i| objs.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| objs.get(j))))
-            .copied();
+            .map(|&(id, _)| id);
         self.link.kill(sid);
         self.archive_object(e);
         self.select(next);
@@ -2814,7 +2962,7 @@ impl App {
 
     /// Select the object of daemon session `sid` once the list has it (the shot's `HARNESS_NATIVE_SHOT_SELECT`).
     pub fn select_session(&mut self, sid: u64) {
-        *self.spawned.lock().unwrap() = Some(Spawned { sid, model: None, effort: None });
+        *spawn_slot(&self.spawned) = Some(Spawned { sid, model: None, effort: None });
     }
 
     /// Select run `r{n}` (or its stage `k`) once the runs show it (the shot's `HARNESS_NATIVE_SHOT_SELECT=r12[.0]`).
@@ -2877,7 +3025,8 @@ fn step_share(t: &model::chat::Transcript<crate::proto::H>) -> Option<(u64, u64,
     use model::chat::Item;
     let block = t.items.iter().rev().find_map(|i| match i {
         Item::Tool { block, result: None, .. } => Some(block),
-        _ => None,
+        Item::Tool { result: Some(_), .. } | Item::User { .. } | Item::Text { .. } | Item::Thinking { .. }
+        | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
     })?;
     let e = t.details.get(block)?.effects.iter().rev().find(|e| e.status == "running")?;
     let (done, total) = share_in(&e.doing)?;
@@ -2888,8 +3037,8 @@ fn step_share(t: &model::chat::Transcript<crate::proto::H>) -> Option<(u64, u64,
 /// over 0 and at least the done.
 fn share_in(words: &str) -> Option<(u64, u64)> {
     words.match_indices('/').rev().find_map(|(i, _)| {
-        let done: String = words[..i].chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
-        let total: String = words[i + 1..].chars().take_while(char::is_ascii_digit).collect();
+        let done: String = words.get(..i)?.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+        let total: String = words.get(i + 1..)?.chars().take_while(char::is_ascii_digit).collect();
         let (done, total) = (done.parse::<u64>().ok()?, total.parse::<u64>().ok()?);
         (total > 0 && done <= total).then_some((done, total))
     })
@@ -2923,12 +3072,12 @@ fn doing_of(t: &model::chat::Transcript<crate::proto::H>) -> Option<Doing> {
     }
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_owned();
     // A message still queued is not what it is on.
-    let last = (0..t.items.len()).rev().find(|&k| !t.is_queued(k)).map(|k| &t.items[k])?;
+    let (_, last) = t.items.iter().enumerate().rev().find(|(k, _)| !t.is_queued(*k))?;
     Some(match last {
         Item::Thinking { done: false, .. } => Doing { what: "Thinking", detail: String::new() },
         // A harness REPL cell: what its running step does ("blaze check", "Reading chat.rs"), never the tool's name.
         Item::Tool { block, result: None, .. } if t.details.contains_key(block) => {
-            match t.details[block].effects.iter().rev().find(|e| e.status == "running") {
+            match t.details.get(block)?.effects.iter().rev().find(|e| e.status == "running") {
                 Some(e) if e.kind == "exec" => Doing { what: "Running a command", detail: chat::step_words(e) },
                 Some(e) => Doing { what: "Working", detail: chat::step_words(e) },
                 None => Doing { what: "Running code", detail: String::new() },
@@ -2955,7 +3104,8 @@ fn doing_of(t: &model::chat::Transcript<crate::proto::H>) -> Option<Doing> {
             }
         }
         Item::Text { done: false, .. } => Doing { what: "Writing", detail: String::new() },
-        _ => Doing { what: "Thinking", detail: String::new() },
+        Item::Thinking { done: true, .. } | Item::Text { done: true, .. } | Item::Tool { result: Some(_), .. }
+        | Item::User { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => Doing { what: "Thinking", detail: String::new() },
     })
 }
 
@@ -2987,8 +3137,8 @@ fn short_cmd(cmd: &str) -> String {
     let mut rest = line;
     // Leading `cd <dir> &&` (or `;`) steps: where it runs is the pane's to say.
     while let Some(after) = rest.strip_prefix("cd ") {
-        match after.find("&&").map(|i| (i, 2)).or_else(|| after.find(';').map(|i| (i, 1))) {
-            Some((i, n)) => rest = after[i + n..].trim_start(),
+        match after.split_once("&&").or_else(|| after.split_once(';')) {
+            Some((_, tail)) => rest = tail.trim_start(),
             None => break,
         }
     }
@@ -3012,7 +3162,7 @@ fn fmt_dur(ms: u64) -> String {
     let s = ms / 1000;
     match ms {
         0..1000 => format!("{ms}ms"),
-        1000..10_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        1000..10_000 => format!("{:.1}s", wide(ms) / 1000.0),
         10_000..60_000 => format!("{s}s"),
         60_000..3_600_000 => format!("{}m{:02}s", s / 60, s % 60),
         _ => format!("{}h{:02}m", s / 3600, (s / 60) % 60),
@@ -3027,16 +3177,19 @@ pub(super) fn seen(p: &harness_native_ui_draw_api::Painted) -> bool {
 
 /// The panels, glyphs and sprites drawn from `from` on (a terminal's cells) at `alpha` of their opacity.
 fn fade_cells(d: &mut Draw, from: (usize, usize, usize), alpha: f32) {
-    for panel in &mut d.panels[from.0..] {
-        panel.fx2[1] *= alpha;
+    for panel in d.panels.iter_mut().skip(from.0) {
+        let [_, opacity, ..] = &mut panel.fx2;
+        *opacity *= alpha;
     }
-    for glyph in &mut d.glyphs[from.1..] {
-        glyph.col_d[3] *= alpha;
-        glyph.col_l[3] *= alpha;
+    for glyph in d.glyphs.iter_mut().skip(from.1) {
+        for [.., opacity] in [&mut glyph.col_d, &mut glyph.col_l] {
+            *opacity *= alpha;
+        }
     }
-    for sprite in &mut d.sprites[from.2..] {
-        sprite.fg[3] *= alpha;
-        sprite.bg[3] *= alpha;
+    for sprite in d.sprites.iter_mut().skip(from.2) {
+        for [.., opacity] in [&mut sprite.fg, &mut sprite.bg] {
+            *opacity *= alpha;
+        }
     }
 }
 
@@ -3187,6 +3340,31 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ui_numbers_truncate_and_saturate_at_the_integer_limits() {
+        assert_eq!(whole(f64::NAN), 0);
+        assert_eq!(whole(-1.0), 0);
+        assert_eq!(whole(0.99), 0);
+        assert_eq!(whole(1.75), 1);
+        assert_eq!(whole(4_294_967_297.5), 4_294_967_297);
+        assert_eq!(whole(wide(u64::MAX - 2047)), u64::MAX - 2047);
+        assert_eq!(whole(wide(u64::MAX)), u64::MAX);
+        assert_eq!(whole(f64::INFINITY), u64::MAX);
+        assert_eq!(signed(-2.75), -2);
+        assert_eq!(signed(-wide(1u64 << 63)), i64::MIN);
+        assert_eq!(signed(wide(1u64 << 63)), i64::MAX);
+        assert_eq!(scalar(f64::MAX), f32::MAX);
+        assert_eq!(count(65_536), 65_536.0);
+        if let Ok(n) = usize::try_from((1u64 << 53) + (1 << 29) + 1) {
+            assert_eq!(count(n), 9_007_200_328_482_816.0_f32);
+        }
+    }
+
+    #[test]
+    fn clipping_to_zero_leaves_no_room_for_an_ellipsis() {
+        assert_eq!(clip_text("abc", 0), "");
+    }
+
     /// A daemon restart loses a provider process, not the saved conversation. Real exits and lost non-chat work remain visible.
     #[test]
     fn restored_chat_rows_are_ready_and_actual_failures_stay_failures() {
@@ -3200,56 +3378,60 @@ mod tests {
     }
 
     /// The tree as the daemon's `list` and `runs` tell it, at change `n` (the title and the newest run move each time).
-    fn tree(n: usize, a: crate::proto::H) -> (crate::proto::Value, crate::proto::Value) {
-        let mut sessions = crate::proto::List::with_capacity_in(3, a);
-        for id in 1..=3usize {
-            sessions.push(blaze_data::value!(in a; {"id": id, "kind": "shell", "status": "running", "title": format!("t{n}"), "busy": n % 2 == 0}));
-        }
-        let mut runs = crate::proto::List::with_capacity_in(100, a);
-        for r in 0..100usize {
-            runs.push(blaze_data::value!(in a; {"id": format!("r{}", n + r), "status": "done", "cmd": "echo hi", "session": "s1", "stages": []}));
-        }
-        (crate::proto::Value::List(sessions), crate::proto::Value::List(runs))
+    fn tree(n: usize, a: crate::proto::H) -> (model::Msg, model::Msg) {
+        let sessions = (1..=3usize).map(|id| {
+            blaze_data::value!(in a; {"id": id, "kind": "shell", "status": "running", "title": format!("t{n}"), "busy": n % 2 == 0})
+        });
+        let runs = (0..100usize).map(|r| {
+            blaze_data::value!(in a; {"id": format!("r{}", n + r), "status": "done", "cmd": "echo hi", "session": "s1", "stages": []})
+        });
+        (
+            bstd::test::expect_ok(model::Msg::from_records(model::Answer::List, sessions, a)),
+            bstd::test::expect_ok(model::Msg::from_records(model::Answer::Runs, runs, a)),
+        )
     }
 
     /// Property: a device fold hides every descendant, including a selected agent, without changing runtime,
     /// selection or individual session folds. Restoring the device restores the exact row list; devices are independent.
     #[test]
-    fn device_header_fold_hides_agents_and_restores_the_group() {
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+    fn device_header_fold_hides_agents_and_restores_the_group() -> Result<(), String> {
+        let world = scene_world()?;
         let w = world.world_ref();
         let local = w.entity_named(model::LOCAL).set(model::Device { host: "local".into(), sock: "/local.sock".into() });
         let other = w.entity().set(model::Device { host: "server".into(), sock: "/server.sock".into() });
         let session = w.entity().child_of(local).set(model::Object { id: 1 }).add((model::Kind::id(), model::Claude::id())).add((model::Status::id(), model::Running::id()));
         let agent = w.entity().child_of(session).set(model::Object { id: 2 }).add((model::Kind::id(), model::Codex::id())).add((model::Status::id(), model::Running::id()));
-        model::set_folded(w, *session.id(), false);
-        model::select(w, Some(*agent.id()));
-        let rows = model::rows_in(w, model::now_ms(), blaze_own::testing::heap().alloc());
-        let inventory = model::tree_in(w, blaze_own::testing::heap().alloc());
-        assert_eq!(rows.iter().map(|r| r.e).collect::<Vec<_>>(), [*session.id(), *agent.id()]);
-        assert!(!model::folded(local) && !model::folded(other), "device groups start expanded");
-        model::set_folded(w, *local.id(), true);
+        model::set_folded(w, session.id().0, false);
+        model::select(w, Some(agent.id().0));
         let a = blaze_own::testing::heap().alloc();
-        assert!(model::rows_in(w, model::now_ms(), a).is_empty(), "the selected agent cannot escape its collapsed device");
-        assert_eq!(model::tree_in(w, a)[..], inventory[..], "folding affects presentation, not inventory");
-        assert_eq!(model::selected(w).map(|e| *e.id()), Some(*agent.id()));
+        let visible = || model::rows_in(w, model::now_ms(), a).map_err(|e| format!("sidebar rows: {e}"));
+        let objects = || model::tree_in(w, a).map_err(|e| format!("object tree: {e}"));
+        let rows = visible()?;
+        let inventory = objects()?;
+        assert_eq!(rows.as_slice().iter().map(|r| r.e).collect::<Vec<_>>(), [session.id().0, agent.id().0]);
+        assert!(!model::folded(local) && !model::folded(other), "device groups start expanded");
+        model::set_folded(w, local.id().0, true);
+        assert!(visible()?.as_slice().is_empty(), "the selected agent cannot escape its collapsed device");
+        assert_eq!(objects()?.as_slice(), inventory.as_slice(), "folding affects presentation, not inventory");
+        assert_eq!(model::selected(w).map(|e| e.id().0), Some(agent.id().0));
         assert!(!model::folded(session), "the session's own disclosure stays open");
         for e in [session, agent] {
-            assert!(e.is_alive() && e.target(model::Status::id(), 0).is_some_and(|s| *s.id() == *w.component_id::<model::Running>()));
+            assert!(e.is_alive() && e.target(model::Status::id(), 0).is_some_and(|s| s.id().0 == w.component_id::<model::Running>().0));
         }
         assert!(!model::folded(other));
-        model::set_folded(w, *local.id(), false);
-        assert_eq!(model::rows_in(w, model::now_ms(), a)[..], rows[..]);
-        model::set_folded(w, *other.id(), true);
-        assert_eq!(model::rows_in(w, model::now_ms(), a)[..], rows[..], "another device's fold leaves this group alone");
+        model::set_folded(w, local.id().0, false);
+        assert_eq!(visible()?.as_slice(), rows.as_slice());
+        model::set_folded(w, other.id().0, true);
+        assert_eq!(visible()?.as_slice(), rows.as_slice(), "another device's fold leaves this group alone");
         assert!(!model::folded(local));
+        Ok(())
     }
 
     /// List metadata covers all agents without attaching any transcript; a legacy daemon's absent field stays unknown.
     #[test]
-    fn list_context_updates_every_agent_without_transcript_subscriptions() {
+    fn list_context_updates_every_agent_without_transcript_subscriptions() -> Result<(), String> {
         let a = blaze_own::testing::heap().shared();
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = scene_world()?;
         let mail = model::Mailbox::default();
         let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         let rows = |used: u64| blaze_data::value!(in a; [
@@ -3276,22 +3458,22 @@ mod tests {
         // The list fingerprint must cover every field reconciliation reads, including nested context and unrelated
         // metadata-only edits. Keep the rest identical so no other field can accidentally invalidate the cache for it.
         let mut changed = rows(12000);
-        blaze_data::pointer::set(&mut changed, "/0/context/updated_ms", blaze_data::value!(in a; 101u64), a).unwrap();
+        blaze_data::pointer::set(&mut changed, "/0/context/updated_ms", blaze_data::value!(in a; 101u64), a).map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.updated_ms), Some(101));
-        blaze_data::pointer::set(&mut changed, "/0/context/window", blaze_data::value!(in a; 240000u64), a).unwrap();
+        blaze_data::pointer::set(&mut changed, "/0/context/window", blaze_data::value!(in a; 240000u64), a).map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.window), Some(240000));
         let mut first = None;
-        world.new_query::<&model::Object>().each_entity(|e, o| { if o.id == 1 { first = Some(*e.id()); } });
-        let first = world.entity_from_id(first.expect("the first agent remains listed"));
-        blaze_data::pointer::set(&mut changed, "/0/effort", blaze_data::value!(in a; "high"), a).unwrap();
+        world.new_query::<&model::Object>().each_entity(|e, o| { if o.id == 1 { first = Some(e.id().0); } });
+        let first = world.entity_from_id(first.ok_or("first agent missing from list")?);
+        blaze_data::pointer::set(&mut changed, "/0/effort", blaze_data::value!(in a; "high"), a).map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(first.try_cloned::<&model::AgentModel>().map(|m| m.effort.as_str().to_owned()).as_deref(), Some("high"));
-        blaze_data::pointer::set(&mut changed, "/0/label", blaze_data::value!(in a; "Renamed chat"), a).unwrap();
+        blaze_data::pointer::set(&mut changed, "/0/label", blaze_data::value!(in a; "Renamed chat"), a).map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed));
         world.progress_time(1.0 / 60.0);
         assert_eq!(first.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).as_deref(), Some("Renamed chat"));
@@ -3299,6 +3481,7 @@ mod tests {
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1), None, "old daemons omit usage, rather than reporting zero percent");
         assert!(chats.borrow().is_empty());
+        Ok(())
     }
 
     /// Property `stalled-inbox-holds-one-tree`: while no frame takes the mail (a window out of sight, so its display link
@@ -3307,17 +3490,17 @@ mod tests {
     /// app to 176 GB); and the frame that comes after applies the newest of each, so the world's entities are the same
     /// as after a frame per change.
     #[test]
-    fn stalled_inbox_holds_one_tree() {
+    fn stalled_inbox_holds_one_tree() -> Result<(), String> {
         let a = blaze_own::testing::heap().shared();
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = scene_world()?;
         let mail = model::Mailbox::default();
         let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail.send(model::Msg::Link(model::LinkState::Up));
         let changes = 20 * 600;
         for n in 0..changes {
             let (sessions, runs) = tree(n, a);
-            mail.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::List, sessions)));
-            mail.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::Runs, runs)));
+            mail.send(sessions);
+            mail.send(runs);
             mail.send(model::Msg::Data { id: 1, bytes: b"x".to_vec() });
             assert!(mail.len() <= 3 + n + 1, "change {n}: {} messages wait", mail.len());
         }
@@ -3332,17 +3515,18 @@ mod tests {
         assert_eq!(title.as_deref(), Some(format!("t{}", changes - 1).as_str()), "the newest list was applied");
 
         // The same changes, a frame after each: the world ends with as many entities.
-        let world2 = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world2 = scene_world()?;
         let mail2 = model::Mailbox::default();
         let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail2.send(model::Msg::Link(model::LinkState::Up));
         for n in 0..changes {
             let (sessions, runs) = tree(n, a);
-            mail2.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::List, sessions)));
-            mail2.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::Runs, runs)));
+            mail2.send(sessions);
+            mail2.send(runs);
             world2.progress_time(1.0 / 60.0);
         }
         assert_eq!(world2.world_ref().alive_count(), stalled, "a stalled inbox ends with the same world");
+        Ok(())
     }
 
     /// Zoom is a uniform scale with nothing sliding: a MatchedGeometry pill (the test's own: the picker's highlight
@@ -3352,9 +3536,9 @@ mod tests {
     /// matched geometry runs before layout in a pass (flecs orders a phase by recycled entity ids: it read the last pass's
     /// places) or slides across a change of room. Headless (the scene world, layout and motion; no window, Metal or daemon).
     #[test]
-    fn zoom_lands_the_pill_on_its_row() {
+    fn zoom_lands_the_pill_on_its_row() -> Result<(), String> {
         use harness_native_ui_motion_api::Drawn;
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_motion::install(w);
@@ -3369,7 +3553,7 @@ mod tests {
             world.progress_time(1.0 / 60.0);
         };
         let picker = View::root(w, "hn.Picker");
-        let items = picker.part("card").and_then(|c| c.part("items")).expect("hn.Picker's card.items");
+        let items = picker.part("card").and_then(|c| c.part("items")).ok_or("missing hn.Picker card.items")?;
         let rows: Vec<View<'_>> = (0..3).map(|_| items.child("hn.PickRowLook")).collect();
         fn pill_on<'a>(row: View<'a>) -> View<'a> {
             let pill = row.child("hn.PickPill");
@@ -3385,17 +3569,17 @@ mod tests {
         let pill = pill_on(rows[1]);
         frame(1.0);
         frame(1.0);
-        let drawn = |p: View<'_>| p.entity().try_cloned::<&Drawn>().expect("the pill is drawn");
-        let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().expect("laid out");
-        assert!((drawn(pill).y - laid(rows[1]).y).abs() > 1.0, "mid-slide before the zoom");
-        let card = picker.part("card").expect("card");
-        let at1 = laid(card);
+        let drawn = |p: View<'_>| p.entity().try_cloned::<&Drawn>().ok_or("undrawn pill");
+        let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().ok_or("missing layout");
+        assert!((drawn(pill)?.y - laid(rows[1])?.y).abs() > 1.0, "mid-slide before the zoom");
+        let card = picker.part("card").ok_or("missing card")?;
+        let at1 = laid(card)?;
         // cmd+= to 1.25: the room shrinks, the card recentres, the pill lands on its row in this frame.
         let z = 1.25;
         frame(z);
-        let (d, r) = (drawn(pill), laid(rows[1]));
+        let (d, r) = (drawn(pill)?, laid(rows[1])?);
         assert_eq!((d.x, d.y, d.w, d.h), (r.x, r.y, r.w, r.h), "the pill slid across the zoom");
-        let at = laid(card);
+        let at = laid(card)?;
         assert_eq!((at.w, at.h), (at1.w, at1.h), "the card keeps its size in view points (z times it in window points)");
         assert!(((at.x + at.w * 0.5) * z - win_w * 0.5).abs() < 1e-2, "centred in the window at the zoom");
         // The next frame, in the same room, moving the selection slides again.
@@ -3403,7 +3587,8 @@ mod tests {
         let pill = pill_on(rows[2]);
         frame(z);
         frame(z);
-        assert!((drawn(pill).y - laid(rows[2]).y).abs() > 1.0, "a selection still slides");
+        assert!((drawn(pill)?.y - laid(rows[2])?.y).abs() > 1.0, "a selection still slides");
+        Ok(())
     }
 
     /// A step's own share is read from its words; a path or a date is not one.
@@ -3417,9 +3602,9 @@ mod tests {
 
     /// The scene's sound reads whole: every step item has a cue, `ready` and `done` ring, and every mood of the ladder is there.
     #[test]
-    fn the_scenes_sound_reads() {
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
-        let (level, music, ambient, rain, cues, moods, songs) = scene_sound(world.world_ref()).unwrap_or_else(|e| panic!("{e}"));
+    fn the_scenes_sound_reads() -> Result<(), String> {
+        let world = scene_world()?;
+        let (level, music, ambient, rain, cues, moods, songs) = scene_sound(world.world_ref())?;
         assert!(songs.len() >= 5 && songs.iter().all(|s| s.bars >= 16 && s.scale.len() >= 5 && s.chords.len() >= 4), "the songs: {:?}", songs.iter().map(|s| &s.name).collect::<Vec<_>>());
         // A song's own part stands in for a mood's part of that name, so every one must be a part some mood has.
         for s in &songs {
@@ -3435,6 +3620,7 @@ mod tests {
         for mood in ["rest", "calm", "flow", "drive", "battle"] {
             assert!(moods.get(mood).is_some_and(|m| m.tempo > 0.0 && m.parts.len() >= 2 && m.parts.iter().all(|p| p.level > 0.0 && !p.instrument.partials.is_empty() || p.instrument.noise > 0.0)), "mood {mood} is missing or has no parts");
         }
+        Ok(())
     }
 
     /// Every scene script loads, headless (no window, Metal or daemon): the tokens, the primitives, the harness scene and
@@ -3442,8 +3628,8 @@ mod tests {
     /// component it sets, or an entity named by a script keyword, fails here with flecs's error instead of at launch.
     /// `cargo test -p harness-native scenes_load`.
     #[test]
-    fn scenes_load() {
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+    fn scenes_load() -> Result<(), String> {
+        let world = scene_world()?;
         for root in crate::keys::ROOTS {
             world.entity_named(root).add(flecs::OrderedChildren::ID);
         }
@@ -3454,7 +3640,7 @@ mod tests {
         for prefab in ["hn.Tree", "hn.Terminal", "ui.TextArea", "ui.field.GrowingTextArea"] {
             let v = View::root(world.world_ref(), prefab);
             for part in ["track_y", "knob_y", "track_x", "knob_x"] {
-                let p = v.part(part).unwrap_or_else(|| panic!("{prefab} has no scroller part {part}"));
+                let p = v.part(part).ok_or_else(|| format!("{prefab} has no scroller part {part}"))?;
                 assert!(p.entity().has(harness_native_ui_layout_api::ScrollerPart::id()), "{prefab}.{part} is no ScrollerPart");
             }
             let c = v.entity().try_cloned::<&harness_native_ui_layout_api::Scroller>();
@@ -3497,7 +3683,7 @@ mod tests {
         // The scene's modules are modules, and the inline vocabulary has what the painter and a press read
         // (harness_native_render::inline).
         let w = world.world_ref();
-        let module = w.try_lookup("flecs::core::Module").expect("flecs has no flecs.core.Module");
+        let module = w.try_lookup("flecs::core::Module").ok_or("flecs has no flecs.core.Module")?;
         for m in ["ui::inline", "hn::chat_status", "hn::tree"] {
             assert!(w.try_lookup(m).is_some_and(|e| e.has(module)), "{m} is not a module");
         }
@@ -3521,6 +3707,7 @@ mod tests {
         ] {
             let _ = crate::look::tone(w, role);
         }
+        Ok(())
     }
 
     /// The colour of a brace `{...}` at the start of `s` when it is a colour literal: four plain numbers (`{0.1, 0.1,
@@ -3544,7 +3731,7 @@ mod tests {
     /// no Rust in this crate builds an `Rgba` from numbers: each names a role (`Fill: $tone_card`, `look::tone(w, "card")`).
     /// `cargo test -p harness-native no_raw_colours`.
     #[test]
-    fn no_raw_colours() {
+    fn no_raw_colours() -> Result<(), String> {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let roots = [
             here.join("src"),
@@ -3559,9 +3746,9 @@ mod tests {
         let mut files = Vec::new();
         let mut dirs: Vec<std::path::PathBuf> = roots.to_vec();
         while let Some(d) = dirs.pop() {
-            let entries = std::fs::read_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+            let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
             for entry in entries {
-                let p = entry.unwrap_or_else(|e| panic!("{}: {e}", d.display())).path();
+                let p = entry.map_err(|e| format!("{}: {e}", d.display()))?.path();
                 if p.is_dir() {
                     dirs.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") {
@@ -3573,7 +3760,7 @@ mod tests {
         assert!(files.iter().any(|f| f.ends_with("src/scene/widgets/frame.rs")), "found no scene modules under {roots:?}");
         let mut bad = Vec::new();
         for f in files.iter().filter(|f| !allowed.iter().any(|a| f.ends_with(a))) {
-            let src = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+            let src = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
             for (i, line) in src.lines().enumerate() {
                 // A Rust file's tests (at its end) may build what they check.
                 if line.trim_start().starts_with("#[cfg(test)]") {
@@ -3592,6 +3779,7 @@ mod tests {
              role to src/scene/tokens.rs and hn.Theme if none fits):\n{}",
             bad.join("\n")
         );
+        Ok(())
     }
 
     /// The raw-colour check sees both literal shapes and lets a Padding by.
@@ -3609,11 +3797,11 @@ mod tests {
     /// a stand-in at the flow's start and writes that corner into its `Laid`: its window jumped to the pane's top-left as
     /// it faded. A row in a flow still folds away as it goes (the control).
     #[test]
-    fn leaving_overlay_stays_out_of_the_flow() {
+    fn leaving_overlay_stays_out_of_the_flow() -> Result<(), String> {
         use harness_native_ui_layout_api::Collapse;
         use harness_native_ui_motion_api::{Leaving, Transition};
         use harness_native_ui_node_api::{Clip, Placed};
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = scene_world()?;
         let slot = View::root(world.world_ref(), "ui.Node");
         // The app's own overlays have no Transition (they are gone at once); the test gives the card one, as a placed
         // overlay that fades out would have.
@@ -3626,5 +3814,6 @@ mod tests {
         let row = slot.child("ui.Row").set(Transition::default());
         view::leave(row);
         assert!(row.entity().has(Collapse::id()), "a leaving row in a flow no longer folds away");
+        Ok(())
     }
 }

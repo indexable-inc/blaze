@@ -88,11 +88,82 @@ fn a_private_type_inside_an_impl_target_keeps_the_impl_private() {
         impl Marker for Wrapper<u32> {}
     ";
     let base = export(source, bump);
-    for target in ["(Local,)", "[Local; 2]", "*const Local", "Wrapper<Local>"] {
+    for target in [
+        "(Local,)", "[Local; 2]", "*const Local", "Wrapper<Local>",
+        "fn(Local) -> u32", "fn(u32) -> Local", "unsafe extern \"C\" fn(arg: &Local)",
+        "Wrapper<fn(u32) -> (&'static [Local],)>", "fn() -> fn() -> crate::Local",
+        "Local::Output", "<Local as Marker>::Output",
+    ] {
         let edited = source.replace("struct Local;", &std::format!("struct Local; impl Marker for {target} {{}}"));
         assert_eq!(base.bytes(), export(&edited, bump).bytes(), "{target}");
     }
     assert_ne!(base.bytes(), export(&source.replace("Wrapper<u32>", "Wrapper<u64>"), bump).bytes());
+}
+
+#[test]
+fn impl_bounds_and_projections_are_checked_in_their_own_namespace() {
+    let frame = SyncFrame::new();
+    let bump = frame.bump();
+    let source = "#![no_core]
+        pub struct Wrapper<T>(pub T);
+        pub trait Marker<T> {}
+        pub trait Source { type Output; }
+        trait Hidden { type Output; }
+        struct Local;
+        struct Output;
+    ";
+    let base = export(source, bump);
+    for header in [
+        "impl Marker<Wrapper<Local>> for u32",
+        "impl<T: Hidden> Marker<T> for Wrapper<T>",
+        "impl<T> Marker<T> for Wrapper<T> where T: Source<Output = Local>",
+        "impl<T> Marker<T> for Wrapper<T> where Local: Source",
+        "impl<T> Marker<T> for Wrapper<T> where T: Source<Output: Hidden>",
+        "impl<T> Marker<<T as Hidden>::Output> for Wrapper<T>",
+    ] {
+        let edited = std::format!("{source}{header} {{}}");
+        assert_eq!(base.bytes(), export(&edited, bump).bytes(), "{header}");
+    }
+    let inherent = std::format!("{source}impl<T> Wrapper<T> where T: Marker<fn() -> Local> {{ pub fn visible() {{}} }}");
+    assert_eq!(base.bytes(), export(&inherent, bump).bytes());
+    // A declaration with the same spelling as a binding label, a qualified
+    // associated item, an argument label or a parameter cannot hide the impl.
+    for header in [
+        "impl<T> Marker<T> for Wrapper<T> where T: Source<Output = u32>",
+        "impl<T: Source> Marker<<T as Source>::Output> for Wrapper<T>",
+        "impl Marker<fn(Local: u32) -> u32> for Wrapper<u32>",
+        "impl<Local> Marker<Local> for Wrapper<Local>",
+    ] {
+        let edited = std::format!("{source}{header} {{}}");
+        assert_ne!(base.bytes(), export(&edited, bump).bytes(), "{header}");
+    }
+}
+
+#[test]
+fn const_parameters_do_not_shadow_private_types_in_impl_heads() {
+    let frame = SyncFrame::new();
+    let bump = frame.bump();
+    let source = "#![no_core]
+        pub struct Wrapper<T>(pub T);
+        pub trait Marker<T> {}
+        struct Priv {}
+    ";
+    let base = export(source, bump);
+    for header in [
+        "impl<const Priv: usize> Marker<[u8; Priv]> for Wrapper<Priv>",
+        "impl<T, const /* value */ Priv: usize> Marker<Priv> for Wrapper<[T; Priv]>",
+        "impl<const N: Priv> Marker<u32> for Wrapper<u32>",
+    ] {
+        let edited = std::format!("{source}{header} {{}}");
+        assert_eq!(base.bytes(), export(&edited, bump).bytes(), "{header}");
+    }
+    for header in [
+        "impl<const Priv: usize> Marker<u32> for Wrapper<[u8; Priv]>",
+        "impl<Priv, const N: usize> Marker<Priv> for Wrapper<[Priv; N]>",
+    ] {
+        let edited = std::format!("{source}{header} {{}}");
+        assert_ne!(base.bytes(), export(&edited, bump).bytes(), "{header}");
+    }
 }
 
 #[test]

@@ -456,10 +456,10 @@ impl fmt::Display for Time {
                 }
             }
             f.write_str(".")?;
-            if let Some(slice) = digits.get(..end)
-                && let Ok(text) = core::str::from_utf8(slice)
-            {
-                f.write_str(text)?;
+            if let Some(slice) = digits.get(..end) {
+                if let Ok(text) = core::str::from_utf8(slice) {
+                    f.write_str(text)?;
+                }
             }
         }
         Ok(())

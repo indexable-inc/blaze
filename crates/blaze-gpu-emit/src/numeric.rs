@@ -1,12 +1,23 @@
+/// Lossless on 32-bit and 64-bit targets.
+#[inline]
+pub(crate) fn usize_to_u64(value: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    for (byte, src) in bytes.iter_mut().zip(value.to_le_bytes()) {
+        *byte = src;
+    }
+    u64::from_le_bytes(bytes)
+}
+
 /// Lossless widening `u32 -> usize` without `as` casts (blaze targets 32/64-bit platforms).
 #[inline]
 pub(crate) const fn u32_to_usize(v: u32) -> usize {
     let [b0, b1, b2, b3] = v.to_le_bytes();
     let mut bytes = 0usize.to_le_bytes();
-    bytes[0] = b0;
-    bytes[1] = b1;
-    bytes[2] = b2;
-    bytes[3] = b3;
+    let [a, b, c, d, ..] = &mut bytes;
+    *a = b0;
+    *b = b1;
+    *c = b2;
+    *d = b3;
     usize::from_le_bytes(bytes)
 }
 
@@ -88,6 +99,37 @@ fn round_shift(value: u64, shift: u32) -> u64 {
     high + u64::from(low > half || (low == half && high & 1 != 0))
 }
 
+/// Round once to binary16 or bfloat16 and widen the result exactly for the f32 evaluator.
+pub(crate) fn roundtrip_float16(value: f32, ty: crate::gpu::ScalarTy) -> f32 {
+    let bits = value.to_bits();
+    let sign = bits & 0x8000_0000;
+    let mag = bits & 0x7fff_ffff;
+    let half = ty == crate::gpu::ScalarTy::F16;
+    let shift = if half { 13 } else { 16 };
+    let rounded = if value.is_nan() {
+        // Keep the quiet bit even if the entire payload was in discarded bits.
+        ((mag | 0x0040_0000) >> shift) << shift
+    } else if half && mag >= 0x477f_f000 {
+        // 65520 is the midpoint between the largest half and the next power of two.
+        0x7f80_0000
+    } else if half && mag < 0x3880_0000 {
+        // Below 2^-14, round to an integer number of 2^-24 steps. Exponents
+        // below -25 are strictly below half a step.
+        let exponent = mag >> 23;
+        if exponent < 102 {
+            0
+        } else {
+            let significand = (mag & 0x007f_ffff) | 0x0080_0000;
+            let steps = round_shift(u64::from(significand), 126 - exponent);
+            (u64_to_f32(steps) * f32::from_bits(0x3380_0000)).to_bits()
+        }
+    } else {
+        // bfloat16 shares f32's exponent range, including its subnormal bin.
+        u64_low_u32(round_shift(u64::from(mag), shift)) << shift
+    };
+    f32::from_bits(sign | rounded)
+}
+
 /// Encode a positive integer with the given IEEE fraction width and exponent bias.
 fn unsigned_float_bits(value: u64, fraction_bits: u32, bias: u32) -> u64 {
     if value == 0 {
@@ -121,11 +163,11 @@ pub(crate) fn f64_to_f32(value: f64) -> f32 {
         128.. => 0x7f80_0000,
         ..=-151 => 0,
         -150..=-127 => {
-            let shift = (-exponent - 97).cast_unsigned();
+            let shift = (-exponent - 97).unsigned_abs();
             u64_low_u32(round_shift((1_u64 << 52) | fraction, shift))
         }
         -126..=127 => {
-            let biased = (exponent + 127).cast_unsigned();
+            let biased = (exponent + 127).unsigned_abs();
             (biased << 23) + u64_low_u32(round_shift(fraction, 29))
         }
     };
@@ -133,7 +175,7 @@ pub(crate) fn f64_to_f32(value: f64) -> f32 {
 }
 
 fn f64_exponent(bits: u64) -> i32 {
-    (u64_high_u32(bits) >> 20 & 0x7ff).cast_signed() - 1023
+    i32::from(u32_low_u16(u64_high_u32(bits) >> 20 & 0x7ff)) - 1023
 }
 
 /// Truncate toward zero, mapping NaN to zero and clamping magnitude to the u64 range.
@@ -142,7 +184,7 @@ pub(crate) fn f32_trunc_integer(value: f32) -> i128 {
         return 0;
     }
     let bits = value.to_bits();
-    let exponent = (bits >> 23 & 0xff).cast_signed() - 127;
+    let exponent = i32::from(u32_low_u16(bits >> 23 & 0xff)) - 127;
     let significand = u64::from((bits & ((1_u32 << 23) - 1)) | (1_u32 << 23));
     signed_truncated_integer(significand, exponent, 23, value.is_sign_negative())
 }
@@ -170,4 +212,25 @@ fn signed_truncated_integer(
         0..=63 => significand << (exponent - fraction_bits),
     };
     if negative { -i128::from(magnitude) } else { i128::from(magnitude) }
+}
+
+// Round partial groups up without overflowing the numerator.
+#[inline]
+pub(crate) const fn ceil_div_u32(n: u32, d: u32) -> u32 {
+    n / d + if n % d == 0 { 0 } else { 1 }
+}
+
+#[inline]
+pub(crate) const fn ceil_div_usize(n: usize, d: usize) -> usize {
+    n / d + if n % d == 0 { 0 } else { 1 }
+}
+
+#[inline]
+pub(crate) const fn ceil_div_u64(n: u64, d: u64) -> u64 {
+    n / d + if n % d == 0 { 0 } else { 1 }
+}
+
+#[inline]
+pub(crate) const fn ceil_div_u128(n: u128, d: u128) -> u128 {
+    n / d + if n % d == 0 { 0 } else { 1 }
 }

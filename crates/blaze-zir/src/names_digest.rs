@@ -17,15 +17,15 @@
 //! | `attrs` (all but `Doc`) | `cfg`, `cfg_attr`, `derive`, `path`, `macro_use`, `macro_export`, `lang`, `proc_macro*`, `rustc_builtin_macro`, attribute macros | each one's text and whether inner |
 //! | `body`'s first byte (struct, variant) | unit or tuple struct also a value; a braced variant is no value | the form byte |
 //! | `Fn`/`Const`/`Static`'s `body_holds_items` | `BodySrc::of`: the body's blocks are scanned for items | the flag, and the body-elided structural digest (`nested::digest_body_blocks`) when set |
-//! | the whole text under an attribute macro or a derive | the call's input (`CallSrc::input`) | the whole digest ([`Item::hash`]) |
+//! | the whole text under an attribute macro or a derive | the call's input (`CallSrc::input`) | the entry's raw bytes, including its children |
 //! | `Impl`'s header (`impl_header`: the signature without its outer attributes) | the impl's trait path, self type and parameters | [`Item::signature_hash`] |
 //! | `Use`'s `tree` | `use_leaves` | its text |
 //! | `ExternCrate`'s `rename` | the name it binds | its form and text |
 //! | `Mod`'s `inline`, `path` | the module's file | the flag and the path's text |
-//! | `MacroRules`'s `exported` and body; `MacroDef`'s body | the rules' shapes, the macro's tokens | the whole digest |
-//! | `MacroCall`'s `path` and `input` | the call's path and its tokens | the whole digest |
+//! | `MacroRules`'s `exported` and body; `MacroDef`'s body | the rules' shapes, the macro's tokens | the entry's raw bytes |
+//! | `MacroCall`'s `path` and `input` | the call's path and its tokens | the entry's raw bytes |
 //! | `ExternBlock` | its entries are lowered in its place | its ABI's text |
-//! | `Error`, `Unhandled` | a note | the whole digest |
+//! | `Error`, `Unhandled` | a note | the entry's raw bytes |
 //! | `range` (`ItemText::text`, `Member::text`, `Loc`) | where its text is: a position, not a name | no: positions are not in a surface (rule 71) |
 //!
 //! Not in it: parameter and return types, field types (`Field`'s `ty`, `default`), a variant's
@@ -106,20 +106,33 @@ pub(crate) fn names_digests<C: Compress>(
     let mut count = 0;
     for (at, item) in items.iter().enumerate() {
         let calls_macros =
-            item.parent.is_none_or(|parent| lowered_one_by_one(items[parent.at()].detail));
+            item.parent.map_or(true, |parent| items.get(parent.at()).map_or(true, |owner| lowered_one_by_one(owner.detail)));
         let mut sink = Message(|bytes: &[u8]| with alloc = alloc { scratch.extend_from_slice(bytes) });
-        message(&mut sink, text, edition, item, &attrs[item.attrs.to_usize()], calls_macros);
+        if let Some(attrs) = attrs.get(item.attrs.to_usize()) {
+            message(&mut sink, text, edition, item, attrs, calls_macros);
+        } else {
+            sink.part(b"invalid attribute span").id(&item.hash);
+            if let Some(source) = item.range.get(text) {
+                sink.part(source.as_bytes());
+            }
+        }
         count += 1;
-        ends[count] = scratch.len();
+        let Some(end) = ends.get_mut(count) else { return };
+        *end = scratch.len();
         if count == BATCH || scratch.len() >= BATCH_BYTES || at + 1 == items.len() {
             let mut inputs: [&[u8]; BATCH] = [&[]; BATCH];
-            for (at, input) in inputs[..count].iter_mut().enumerate() {
-                *input = &scratch[ends[at]..ends[at + 1]];
+            let Some(inputs) = inputs.get_mut(..count) else { return };
+            let mut start = 0;
+            for (input, &end) in inputs.iter_mut().zip(ends.iter().skip(1)) {
+                let Some(bytes) = scratch.get(start..end) else { return };
+                *input = bytes;
+                start = end;
             }
             let mut digests = [[0u8; 32]; BATCH];
-            C::derive_many(NAMES.context_key(), &inputs[..count], &mut digests[..count]);
+            let Some(digests) = digests.get_mut(..count) else { return };
+            C::derive_many(NAMES.context_key(), inputs, digests);
             with alloc = output {
-                out.extend_from_iter(digests[..count].iter().map(|digest| ContentId(*digest)));
+                out.extend_from_iter(digests.iter().map(|digest| ContentId(*digest)));
             }
             scratch.clear();
             count = 0;
@@ -136,7 +149,11 @@ pub fn file_names_digest(text: &str, attrs: &[Attr]) -> ContentId {
         if attr.kind == AttrKind::Doc {
             continue;
         }
-        hasher.part(attr.range.of(text).as_bytes());
+        if let Some(written) = attr.range.get(text) {
+            hasher.part(written.as_bytes());
+        } else {
+            hasher.part(&[0xff]).part(text.as_bytes());
+        }
     }
     hasher.finish()
 }
@@ -181,8 +198,14 @@ fn message(
     attrs: &[Attr],
     calls_macros: bool,
 ) using alloc: Alloc<'_> {
-    let own = |range: Range| item.text(text, range).as_bytes();
-    sink.part(&[edition, item.kind() as u8]);
+    let Some(source) = item.range.get(text) else {
+        sink.part(b"invalid item range").id(&item.hash);
+        return;
+    };
+    // A malformed relative span must invalidate on every edit to its owner.
+    let written_at = |range: Range| range.get(source).unwrap_or(source);
+    let own = |range: Range| written_at(range).as_bytes();
+    sink.part(&[edition, item.kind().byte()]);
     match item.name {
         Some(name) => sink.part(&[1]).part(own(name)),
         None => sink.part(&[0]),
@@ -202,7 +225,7 @@ fn message(
         if attr.kind == AttrKind::Doc {
             continue;
         }
-        let written = item.text(text, attr.range);
+        let written = written_at(attr.range);
         sink.part(&[u8::from(attr.inner)]).part(written.as_bytes());
         whole |= calls_macros && takes_the_item(attr.kind, written, item.detail);
     }
@@ -219,7 +242,7 @@ fn message(
             // blocks, and pure bare `STD_EXPR_MACROS` arguments; shadowed std macros are guarded
             // in `engine_names.rs` via `shadowed_in_names`). Unbalanced delimiters return
             // `whole = true`.
-            let sig = item.text(text, item.signature);
+            let sig = written_at(item.signature);
             let sig_writes = crate::nested::has_writing_block(sig);
             if sig_writes {
                 // Signature-level head blocks/macros are not covered by `engine_names.rs`'s
@@ -229,14 +252,14 @@ fn message(
             }
             if body_holds_items {
                 whole |=
-                    crate::nested::digest_body_blocks(item.range.of(text), &mut |bytes| {
+                    crate::nested::digest_body_blocks(source, &mut |bytes| {
                         sink.part(bytes);
                     });
             }
         }
         ItemDetail::Struct => {
-            sink.part(&form(text, item));
-            let body = item.range.of(text);
+            sink.part(&form(source, item));
+            let body = source;
             // ADTs are not guarded by `engine_names.rs`'s `body_holds_items` shadow check, so
             // any ADT with a writing block or direct macro call (which may shadow a name in
             // `STD_EXPR_MACROS`) hashes whole.
@@ -245,22 +268,22 @@ fn message(
             }
         }
         ItemDetail::Variant { discriminant: _ } => {
-            sink.part(&form(text, item));
+            sink.part(&form(source, item));
         }
         ItemDetail::Enum | ItemDetail::Union => {
-            let body = item.range.of(text);
+            let body = source;
             if crate::nested::adt_has_writing_block(body) {
                 whole = true;
             }
         }
         ItemDetail::Trait => {
-            let head = crate::nested::trait_head(item.range.of(text));
+            let head = crate::nested::trait_head(source);
             if crate::nested::has_writing_block(head) {
                 sink.part(head.as_bytes());
             }
         }
         ItemDetail::TraitAlias | ItemDetail::TypeAlias => {
-            let body = item.range.of(text);
+            let body = source;
             if crate::nested::has_writing_block(body) {
                 whole = true;
             }
@@ -297,7 +320,8 @@ fn message(
         }
     }
     if whole {
-        sink.part(&[1]).id(&item.hash);
+        // A macro can observe layout inside children whose item hashes omit trivia.
+        sink.part(&[1]).id(&item.hash).part(source.as_bytes());
     } else {
         sink.part(&[0]);
     }
@@ -317,7 +341,7 @@ fn optional(sink: &mut Message<impl FnMut(&[u8])>, bytes: Option<&[u8]>) {
 fn form(text: &str, item: &Item) -> [u8; 2] {
     match item.body {
         None => [0, 0],
-        Some(body) => match item.text(text, body).trim_start().as_bytes().first() {
+        Some(body) => match body.get(text).unwrap_or(text).trim_start().as_bytes().first() {
             None => [1, 0],
             Some(&first) => [2, first],
         },
@@ -382,9 +406,10 @@ fn head(written: &str) -> Head<'_> {
     if len == 0 {
         return Head::Unread;
     }
-    let (first, after) = rest.split_at(len);
-    if after.starts_with('#') {
-        // `r#name`: a raw name.
+    // The prefix contains only ASCII, so its end is a UTF-8 boundary.
+    let Some((first, after)) = rest.get(..len).zip(rest.get(len..)) else { return Head::Unread };
+    if after.starts_with('#') || after.as_bytes().first().is_some_and(|b| !b.is_ascii()) {
+        // A raw name or a Unicode continuation may extend a built-in prefix.
         return Head::Unread;
     }
     if after.trim_start().starts_with("::") { Head::Path(first) } else { Head::Name(first) }
@@ -394,7 +419,7 @@ struct Message<F>(F);
 
 impl<F: FnMut(&[u8])> Message<F> {
     fn part(&mut self, bytes: &[u8]) -> &mut Self {
-        (self.0)(&(bytes.len() as u64).to_le_bytes());
+        (self.0)(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
         (self.0)(bytes);
         self
     }
@@ -409,20 +434,32 @@ impl<F: FnMut(&[u8])> Message<F> {
 pub fn surface_digest(
     file_names: ContentId,
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
     items: &[Item],
     names: &[ContentId],
 ) -> ContentId {
-    assert_eq!(items.len(), names.len(), "one names digest per item");
     let mut hasher = blaze_ids::Hasher::new(crate::SURFACE_DOMAIN);
     hasher.id(&file_names);
+    if items.len() != names.len() {
+        let count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+        hasher.part(b"invalid names count").part(&count.to_le_bytes());
+        for name in names {
+            hasher.id(name);
+        }
+        for item in items {
+            hasher.id(&item.hash);
+        }
+    }
     if extensions != Extensions::NONE {
         hasher.part(&[extensions.bits()]);
     }
+    if verification.is_enabled() {
+        hasher.part(b"blaze_verify");
+    }
     let mut at = 0;
-    while at < items.len() {
-        let item = &items[at];
+    while let Some((item, name)) = items.get(at).zip(names.get(at)) {
         let parent = item.parent.map_or(u32::MAX, |p| p.0);
-        hasher.part(&[item.kind() as u8]).part(&parent.to_le_bytes()).id(&names[at]);
+        hasher.part(&[item.kind().byte()]).part(&parent.to_le_bytes()).id(name);
         at = if item.kind() == blaze_surface::ItemKind::Function {
             item.end.at().max(at + 1)
         } else {
@@ -430,4 +467,26 @@ pub fn surface_digest(
         };
     }
     hasher.finish()
+}
+
+#[cfg(test)]
+#[test]
+fn names_digest_tracks_field_layout_for_macro_inputs() {
+    use blaze_surface::{Edition, ItemIndex};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let digest = |text: &str| {
+        let outline = crate::file_items::outline(text, Edition::E2024, alloc);
+        assert!(outline.errors().is_empty());
+        outline.names_digest(ItemIndex(0))
+    };
+    assert_ne!(
+        digest("#[derive(D)] struct S { x: u8 }"),
+        digest("#[derive(D)] struct S { x:    u8 }"),
+    );
+    assert_ne!(
+        digest("#[inspect] enum E { V { x: u8 } }"),
+        digest("#[inspect] enum E { V { x: /*gap*/ u8 } }"),
+    );
+    assert_eq!(digest("struct P { y: u8 }"), digest("struct P { y:    u8 }"));
 }

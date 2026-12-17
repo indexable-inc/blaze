@@ -1,5 +1,4 @@
-//! Crate-local error type and helpers: a formatted message chain ([`Error`]), [`Result`],
-//! [`Context`] on both `Result` and `Option`, and [`err!`], [`bail!`], [`ensure!`].
+//! Crate-local error type and helpers: [`Error`], [`Result`], and [`Context`] for `Result` and `Option`.
 
 use core::fmt;
 
@@ -11,9 +10,9 @@ pub struct Error(String);
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 impl Error {
-    /// Wrap any `Display` value as an error.
-    pub fn msg<M: fmt::Display>(msg: M) -> Self {
-        Self(msg.to_string())
+    /// Take ownership of a formatted message or copy borrowed text.
+    pub fn msg(msg: impl Into<String>) -> Self {
+        Self(msg.into())
     }
 
     /// Prefix this error with additional context (`"{msg}: {self}"`).
@@ -67,25 +66,7 @@ impl<T> Context<T> for Option<T> {
     }
 }
 
-macro_rules! err {
-    ($($arg:tt)*) => {
-        $crate::err::Error::msg(::std::format!($($arg)*))
-    };
+/// What a panic said.
+pub(crate) fn panic_text(p: &(dyn core::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_owned())
 }
-pub(crate) use err;
-
-macro_rules! bail {
-    ($($arg:tt)*) => {
-        return ::core::result::Result::Err($crate::err::Error::msg(::std::format!($($arg)*)))
-    };
-}
-pub(crate) use bail;
-
-macro_rules! ensure {
-    ($cond:expr, $($arg:tt)*) => {
-        if !($cond) {
-            return ::core::result::Result::Err($crate::err::Error::msg(::std::format!($($arg)*)));
-        }
-    };
-}
-pub(crate) use ensure;

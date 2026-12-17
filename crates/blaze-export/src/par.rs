@@ -1,19 +1,19 @@
 //! Parallel execution and sub-phase timing strategy for `blaze-export` (Rule 78:
 //! strategy-is-a-type-parameter).
 //!
-//! Keeps `blaze-export` strictly `#![no_std]`, `#![blaze::sans_io]`, and `#![deny(unsafe_code)]`
+//! Keeps `blaze-export` strictly `#![no_std]`, `#![blaze::sans_io]`, and `#![forbid(unsafe_code)]`
 //! while allowing callers (`blaze-cli`) to fan out parallel radix ICF folding, parallel prefix-sum
 //! layout, direct-write section copying + relocation patching, parallel BLAKE3 UUID/build-id
 //! Merkle hashing, and Mach-O ad-hoc SHA-256 page signing across all host cores with bit-for-bit
 //! deterministic output (Rule 25).
 
 use core::convert::Infallible;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use blaze_ids::{Hasher, b3};
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
-use crate::error::ExportError;
+use crate::error::{ExportError, RunnerError};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum BulkIoBackend {
@@ -122,14 +122,21 @@ impl SliceOutputSink for MemSliceSink<'_, '_> {
         emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
     ) -> Result<Result<R, ExportError>, Self::Error> {
         with alloc = self.alloc {
-            let mut cells = Vec::with_capacity(len);
+            let mut cells = match Vec::try_with_capacity(len) {
+                Ok(cells) => cells,
+                Err(cause) => return Ok(Err(ExportError::Allocation { what: "image staging", cause })),
+            };
             for _ in 0..len {
                 cells.push(AtomicU8::new(0));
             }
             let result = emit(&MemSliceWriter(cells.as_slice()));
             if result.is_ok() {
+                let additional = len.saturating_sub(self.bytes.len());
+                if let Err(cause) = self.bytes.try_reserve_exact(additional) {
+                    cells.free();
+                    return Ok(Err(ExportError::Allocation { what: "published image", cause }));
+                }
                 self.bytes.clear();
-                self.bytes.reserve_exact(len);
                 for cell in cells.iter_mut() {
                     self.bytes.push(*cell.get_mut());
                 }
@@ -144,11 +151,8 @@ pub fn flush_patch_batch_to_writer<W: BulkSliceWriter>(
     writer: &W,
     batch: &crate::PatchBatch<'_>,
 ) -> Result<(), W::Error> {
-    // PatchBatch owns these ranges and only the validated patch planner can construct them.
-    for span in batch.spans() {
-        let start = span.data_offset as usize;
-        let end = start + span.data_len as usize;
-        writer.write_slice_at(span.file_offset, &batch.bytes()[start..end])?;
+    for (offset, bytes) in batch.writes.iter() {
+        writer.write_slice_at(offset, bytes)?;
     }
     Ok(())
 }
@@ -188,10 +192,18 @@ impl ImageSink for VecImageSink<'_, '_> {
     ) -> Result<Result<R, ExportError>, Self::Error> {
         with alloc = self.alloc {
             self.bytes.clear();
-            self.bytes.reserve_exact(len);
-            resize_zero(self.bytes, len);
+            if let Err(cause) = self.bytes.try_reserve_exact(len) {
+                return Ok(Err(ExportError::Allocation { what: "output image", cause }));
+            }
+            if let Err(error) = resize_zero(self.bytes, len) {
+                return Ok(Err(error));
+            }
         }
-        Ok(write(self.bytes.as_mut_slice()))
+        let result = write(self.bytes.as_mut_slice());
+        if result.is_err() {
+            self.bytes.clear();
+        }
+        Ok(result)
     }
 }
 
@@ -300,7 +312,7 @@ impl<E> EmitImage for ContiguousImage<'_, E> {
         -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
         let range = image_range(offset, src.len())?;
         let dst = self.0.get_mut(range).ok_or_else(|| bad_image_range(offset))?;
-        parallel_copy(runner, src, dst);
+        parallel_copy(runner, src, dst)?;
         Ok(())
     }
 
@@ -321,12 +333,13 @@ impl<E> EmitImage for ContiguousImage<'_, E> {
 
     fn digest<R: ExportRunner>(&self, domain: &'static str, seed: &[u8; 32], len: usize, runner: &R)
         -> Result<[u8; 32], EmitError<E>> using alloc: Alloc<'_> {
-        Ok(parallel_blake3_seeded(domain, seed, &self.0[..len], runner))
+        let payload = self.0.get(..len).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
+        Ok(parallel_blake3_seeded(domain, seed, payload, runner)?)
     }
 
     fn sign<R: ExportRunner>(&mut self, limit: usize, id: &str, text_len: u64, main: bool, runner: &R)
         -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
-        crate::sign::write_signature_into(self.0, limit, id, text_len, main, runner);
+        crate::sign::write_signature_into(self.0, limit, id, text_len, main, runner)?;
         Ok(())
     }
 }
@@ -433,35 +446,41 @@ fn image_range(offset: u64, len: usize) -> Result<core::ops::Range<usize>, Expor
 pub(crate) fn for_each_job<R: ExportRunner, E: From<ExportError> + Send>(
     runner: &R, jobs: usize, run: impl Fn(usize) -> Result<(), E> + Sync,
 ) -> Result<(), E> using alloc: Alloc<'_> {
-    let mut outcomes = Vec::with_capacity(jobs);
+    let outcomes = Vec::try_with_capacity(jobs)
+        .map_err(|cause| ExportError::Allocation { what: "image emission jobs", cause })?;
+    let mut outcomes = LinearGuard::new(outcomes, move |v| v.drop_with(alloc));
     for _ in 0..jobs {
         outcomes.push(None);
     }
-    runner.for_each_chunk_mut(outcomes.as_mut_slice(), 1, |start, chunk| {
+    runner.try_for_each_chunk_mut(outcomes.as_mut_slice(), 1, |start, chunk| {
         for (i, outcome) in chunk.iter_mut().enumerate() {
-            let result = run(start + i);
+            let result = match start.checked_add(i).filter(|&idx| idx < jobs) {
+                Some(idx) => run(idx),
+                None => Err(E::from(bad_image_range(usize_to_u64(start)))),
+            };
             let failed = result.is_err();
             *outcome = Some(result);
             if failed { break; }
         }
-    });
-    let result = outcomes.iter_mut().try_for_each(|outcome| {
+    }).map_err(|error| ExportError::Runner { what: "image emission jobs", error })?;
+    outcomes.iter_mut().try_for_each(|outcome| {
         outcome.take().ok_or(ExportError::IncompleteWorker { what: "image emission job" })?
-    });
-    outcomes.free();
-    result
+    })
 }
 
 fn parallel_copy_to_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
     writer: &W, offset: u64, src: &[u8], runner: &R,
 ) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
     const STRIPE: usize = 256 << 10;
+    offset.checked_add(usize_to_u64(src.len())).ok_or_else(|| bad_image_range(offset))?;
     if src.len() <= STRIPE {
         return writer.write_slice_at(offset, src).map_err(EmitError::Storage);
     }
-    for_each_job(runner, src.len().div_ceil(STRIPE), |stripe| {
-        let start = stripe * STRIPE;
-        writer.write_slice_at(offset + usize_to_u64(start), &src[start..(start + STRIPE).min(src.len())])
+    for_each_job(runner, src.len() / STRIPE + usize::from(src.len() % STRIPE != 0), |stripe| {
+        let start = stripe.checked_mul(STRIPE).ok_or_else(|| bad_image_range(offset))?;
+        let part = src.get(start..start.saturating_add(STRIPE).min(src.len()))
+            .ok_or_else(|| bad_image_range(offset))?;
+        writer.write_slice_at(offset + usize_to_u64(start), part)
             .map_err(EmitError::Storage)
     })
 }
@@ -472,69 +491,68 @@ static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
 #[inline]
 pub(crate) fn usize_to_u64(v: usize) -> u64 {
     let mut buf = [0u8; 8];
-    let src = v.to_le_bytes();
-    let n = src.len().min(buf.len());
-    if let (Some(dst), Some(part)) = (buf.get_mut(..n), src.get(..n)) {
-        dst.copy_from_slice(part);
+    for (dst, byte) in buf.iter_mut().zip(v.to_le_bytes()) {
+        *dst = byte;
     }
     u64::from_le_bytes(buf)
 }
 
 /// Appends `count` zero bytes to `buf` using bulk 64 KiB `memcpy` chunks.
-pub(crate) fn extend_zeros(buf: &mut Vec<u8>, mut count: usize) using alloc: Alloc<'_> {
-    if count == 0 {
-        return;
-    }
-    buf.reserve(count);
+pub(crate) fn extend_zeros(buf: &mut Vec<u8>, mut count: usize) -> Result<(), ExportError> using alloc: Alloc<'_> {
+    buf.try_reserve(count)
+        .map_err(|cause| ExportError::Allocation { what: "zero padding", cause })?;
     while count >= ZERO_CHUNK.len() {
         buf.extend_from_slice(&ZERO_CHUNK);
         count -= ZERO_CHUNK.len();
     }
     if count > 0 {
-        if let Some(tail) = ZERO_CHUNK.get(..count) {
-            buf.extend_from_slice(tail);
-        }
+        let tail = ZERO_CHUNK.get(..count).ok_or_else(|| bad_image_range(usize_to_u64(count)))?;
+        buf.extend_from_slice(tail);
     }
+    Ok(())
 }
 
 /// Fast `memcpy`-backed zero-resize for `Vec<u8>` (avoids `Vec::resize`'s generic
 /// byte-by-byte loop over multi-megabyte output buffers while staying 100% `#![forbid(unsafe_code)]`).
-pub(crate) fn resize_zero(buf: &mut Vec<u8>, new_len: usize) using alloc: Alloc<'_> {
+pub(crate) fn resize_zero(buf: &mut Vec<u8>, new_len: usize) -> Result<(), ExportError> using alloc: Alloc<'_> {
     if new_len <= buf.len() {
         buf.truncate(new_len);
-        return;
+        return Ok(());
     }
-    extend_zeros(buf, new_len - buf.len());
+    extend_zeros(buf, new_len - buf.len())
 }
 
 /// Allocates an exact-size zero-filled byte buffer using bulk `memcpy` chunks.
-pub(crate) fn alloc_zeroed(len: usize) -> Vec<u8> using alloc: Alloc<'_> {
-    let mut out = Vec::with_capacity(len);
-    resize_zero(&mut out, len);
-    out
+pub(crate) fn alloc_zeroed(len: usize) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
+    let out = Vec::try_with_capacity(len)
+        .map_err(|cause| ExportError::Allocation { what: "zeroed text buffer", cause })?;
+    let mut out = LinearGuard::new(out, move |v| v.drop_with(alloc));
+    resize_zero(&mut out, len)?;
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Copies `src` into `dst[..src.len()]`, fanning out across `runner` in disjoint chunks when `src`
 /// is large enough to amortize synchronization.
-pub(crate) fn parallel_copy<R: ExportRunner>(runner: &R, src: &[u8], dst: &mut [u8]) {
+pub(crate) fn parallel_copy<R: ExportRunner>(runner: &R, src: &[u8], dst: &mut [u8]) -> Result<(), ExportError> {
     const PAR_COPY_MIN_BYTES: usize = 256 << 10;
     let len = src.len();
-    if len == 0 {
-        return;
-    }
-    let Some(target) = dst.get_mut(..len) else {
-        return;
-    };
+    let target = dst.get_mut(..len).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
     if len < PAR_COPY_MIN_BYTES {
         target.copy_from_slice(src);
-        return;
+        return Ok(());
     }
-    runner.for_each_chunk_mut(target, PAR_COPY_MIN_BYTES, |start, chunk| {
-        let end = start + chunk.len();
-        if let Some(part) = src.get(start..end) {
+    let invalid = AtomicBool::new(false);
+    runner.try_for_each_chunk_mut(target, PAR_COPY_MIN_BYTES, |start, chunk| {
+        if let Some(part) = src.get(start..).and_then(|tail| tail.get(..chunk.len())) {
             chunk.copy_from_slice(part);
+        } else {
+            invalid.store(true, Ordering::Relaxed);
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "image copy", error })?;
+    if invalid.load(Ordering::Relaxed) {
+        return Err(ExportError::IncompleteWorker { what: "image copy range" });
+    }
+    Ok(())
 }
 
 /// Computes the exact official BLAKE3 derive-key digest of `seed || payload` under `domain`,
@@ -549,53 +567,60 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     seed: &[u8; 32],
     payload: &[u8],
     runner: &R,
-) -> [u8; 32] using alloc: Alloc<'_> {
+) -> Result<[u8; 32], ExportError> using alloc: Alloc<'_> {
     const STRIPE_CHUNKS: u64 = 256;
     const STRIPE_CHUNKS_USIZE: usize = 256;
     const STRIPE_BYTES: usize = STRIPE_CHUNKS_USIZE * b3::CHUNK_LEN;
-    let total = seed.len().saturating_add(payload.len());
+    let total = seed.len().checked_add(payload.len()).ok_or_else(|| bad_image_range(usize_to_u64(payload.len())))?;
     if total <= STRIPE_BYTES {
         let mut hasher = Hasher::new(domain);
         hasher.update(seed);
         hasher.update(payload);
-        return hasher.finish().0;
+        return Ok(hasher.finish().0);
     }
     let ctx_key = b3::context_key(domain);
-    let num_stripes = total.div_ceil(STRIPE_BYTES);
-    let mut cvs = Vec::from_elem([0u32; 8], num_stripes);
-    runner.for_each_chunk_mut(cvs.as_mut_slice(), 1, |start_stripe, chunk| {
+    let num_stripes = total / STRIPE_BYTES + usize::from(total % STRIPE_BYTES != 0);
+    let cvs = Vec::try_from_elem([0u32; 8], num_stripes)
+        .map_err(|cause| ExportError::Allocation { what: "BLAKE3 image subtrees", cause })?;
+    let mut cvs = LinearGuard::new(cvs, move |v| v.drop_with(alloc));
+    let invalid = AtomicBool::new(false);
+    runner.try_for_each_chunk_mut(cvs.as_mut_slice(), 1, |start_stripe, chunk| {
+        if start_stripe > num_stripes || chunk.len() > num_stripes - start_stripe {
+            invalid.store(true, Ordering::Relaxed);
+            return;
+        }
         for (k, slot) in chunk.iter_mut().enumerate() {
             let stripe = start_stripe + k;
             let start_chunk = usize_to_u64(stripe).saturating_mul(STRIPE_CHUNKS);
             let mut sub = b3::SubtreeHasher::new_from_context_key(&ctx_key, start_chunk);
             if stripe == 0 {
                 sub.update(seed);
-                let take = (STRIPE_BYTES - seed.len()).min(payload.len());
-                if let Some(head) = payload.get(..take) {
-                    sub.update(head);
-                }
-            } else {
-                let lo = stripe.saturating_mul(STRIPE_BYTES).saturating_sub(seed.len());
-                let hi = lo.saturating_add(STRIPE_BYTES).min(payload.len());
-                if let Some(part) = payload.get(lo..hi) {
-                    sub.update(part);
-                }
             }
+            let base = stripe * STRIPE_BYTES;
+            let lo = base.saturating_sub(seed.len());
+            let hi = base.saturating_add(STRIPE_BYTES).min(total) - seed.len();
+            let Some(part) = payload.get(lo..hi) else {
+                invalid.store(true, Ordering::Relaxed);
+                return;
+            };
+            sub.update(part);
             *slot = sub.finalize_non_root();
         }
-    });
-    let has_tail = !total.is_multiple_of(STRIPE_BYTES);
+    }).map_err(|error| ExportError::Runner { what: "BLAKE3 image digest", error })?;
+    if invalid.load(Ordering::Relaxed) {
+        return Err(ExportError::IncompleteWorker { what: "BLAKE3 image range" });
+    }
+    let has_tail = total % STRIPE_BYTES != 0;
     let (full_cvs, tail_cv) = if has_tail {
         match cvs.as_slice().split_last() {
             Some((&last, init)) => (init, Some(last)),
-            None => (&[][..], None),
+            None => return Err(ExportError::IncompleteWorker { what: "BLAKE3 image tail" }),
         }
     } else {
         (cvs.as_slice(), None)
     };
     let digest = b3::finalize_subtrees_from_context_key(&ctx_key, STRIPE_CHUNKS, full_cvs, tail_cv);
-    cvs.free();
-    digest
+    Ok(digest)
 }
 
 fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
@@ -604,205 +629,172 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
     const CHUNKS: u64 = 256;
     const STRIPE: usize = 256 * b3::CHUNK_LEN;
     const READ: usize = 16 << 10;
-    let total = len + seed.len();
+    let total = len.checked_add(seed.len()).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
     let mut buffer = [0; READ];
     if total <= STRIPE {
         let mut hash = Hasher::new(domain);
         hash.update(seed);
         for start in (0..len).step_by(READ) {
-            let bytes = &mut buffer[..READ.min(len - start)];
+            let bytes = buffer.get_mut(..READ.min(len - start))
+                .ok_or_else(|| bad_image_range(usize_to_u64(start)))?;
             writer.read_slice_at(usize_to_u64(start), bytes).map_err(EmitError::Storage)?;
             hash.update(bytes);
         }
         return Ok(hash.finish().0);
     }
     let key = b3::context_key(domain);
-    let count = total.div_ceil(STRIPE);
-    let mut outcomes: Vec<Option<Result<[u32; 8], W::Error>>> = Vec::with_capacity(count);
+    let count = total / STRIPE + usize::from(total % STRIPE != 0);
+    let mut outcomes = LinearGuard::new(
+        Vec::<Option<Result<[u32; 8], EmitError<W::Error>>>>::try_with_capacity(count)
+            .map_err(|cause| ExportError::Allocation { what: "BLAKE3 read outcomes", cause })?,
+        move |v| v.drop_with(alloc),
+    );
     for _ in 0..count {
         outcomes.push(None);
     }
-    runner.for_each_chunk_mut(outcomes.as_mut_slice(), 1, |first, chunk| {
+    runner.try_for_each_chunk_mut(outcomes.as_mut_slice(), 1, |first, chunk| {
         let mut scratch = [0; READ];
         for (i, outcome) in chunk.iter_mut().enumerate() {
-            let stripe = first + i;
             *outcome = Some((|| {
+                let stripe = first.checked_add(i).filter(|&idx| idx < count)
+                    .ok_or_else(|| bad_image_range(usize_to_u64(first)))?;
                 let mut hash = b3::SubtreeHasher::new_from_context_key(&key, usize_to_u64(stripe) * CHUNKS);
                 if stripe == 0 {
                     hash.update(seed);
                 }
                 let lo = (stripe * STRIPE).saturating_sub(seed.len());
-                let hi = ((stripe + 1) * STRIPE - seed.len()).min(len);
+                let hi = (stripe * STRIPE).saturating_add(STRIPE).min(total) - seed.len();
                 for start in (lo..hi).step_by(READ) {
-                    let bytes = &mut scratch[..READ.min(hi - start)];
-                    writer.read_slice_at(usize_to_u64(start), bytes)?;
+                    let bytes = scratch.get_mut(..READ.min(hi - start))
+                        .ok_or_else(|| bad_image_range(usize_to_u64(start)))?;
+                    writer.read_slice_at(usize_to_u64(start), bytes).map_err(EmitError::Storage)?;
                     hash.update(bytes);
                 }
                 Ok(hash.finalize_non_root())
             })());
         }
-    });
-    let mut cvs = Vec::with_capacity(count);
+    }).map_err(|error| ExportError::Runner { what: "BLAKE3 image read", error })?;
+    let mut cvs = Vec::try_with_capacity(count)
+        .map_err(|cause| ExportError::Allocation { what: "BLAKE3 read subtrees", cause })?;
     let result = outcomes.iter_mut().try_for_each(|outcome| {
         let done = outcome.take().ok_or(EmitError::Export(ExportError::IncompleteWorker {
             what: "parallel BLAKE3 image digest",
         }))?;
-        cvs.push(done.map_err(EmitError::Storage)?);
+        cvs.push(done?);
         Ok(())
     });
-    outcomes.free();
-    let digest = result.map(|()| {
+    let digest = result.and_then(|()| {
         let full = total / STRIPE;
-        b3::finalize_subtrees_from_context_key(&key, CHUNKS, &cvs[..full], cvs.get(full).copied())
+        let head = cvs.get(..full).ok_or_else(|| bad_image_range(usize_to_u64(full)))?;
+        Ok(b3::finalize_subtrees_from_context_key(&key, CHUNKS, head, cvs.get(full).copied()))
     });
     cvs.free();
     digest
 }
 
-/// 2-pass parallel exclusive prefix sum in `O(N/P + P)` (zero `unsafe`, bit-for-bit identical
-/// across worker counts): writes `offsets[i] = sum(values[0..i])` and returns `sum(values[0..n])`.
+/// Exclusive prefix sums of image lengths, identical across worker counts.
 pub(crate) fn parallel_prefix_sum_u64<R: ExportRunner>(
     values: &[u64],
     offsets: &mut [u64],
     runner: &R,
-) -> u64 using alloc: Alloc<'_> {
-    const BLOCK: usize = 512;
-    let n = values.len().min(offsets.len());
-    if n == 0 {
-        return 0;
-    }
-    if n <= BLOCK * 2 {
-        let mut acc = 0u64;
-        for (dst, &v) in offsets.iter_mut().zip(values.iter()) {
-            *dst = acc;
-            acc = acc.saturating_add(v);
-        }
-        return acc;
-    }
-    let num_blocks = n.div_ceil(BLOCK);
-    let mut block_totals = Vec::from_elem(0u64, num_blocks);
-    runner.for_each_chunk_mut(block_totals.as_mut_slice(), 1, |start_b, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            let b = start_b + k;
-            let lo = b * BLOCK;
-            let hi = (lo + BLOCK).min(n);
-            let mut sum = 0u64;
-            if let Some(slice) = values.get(lo..hi) {
-                for &v in slice {
-                    sum = sum.saturating_add(v);
-                }
-            }
-            *slot = sum;
-        }
-    });
-    let mut total = 0u64;
-    for slot in block_totals.iter_mut() {
-        let v = *slot;
-        *slot = total;
-        total = total.saturating_add(v);
-    }
-    let bases = block_totals.as_slice();
-    if let Some(out_slice) = offsets.get_mut(..n) {
-        runner.for_each_chunk_mut(out_slice, BLOCK, |start, chunk| {
-            let mut pos = start;
-            let end = start + chunk.len();
-            while pos < end {
-                let b = pos / BLOCK;
-                let block_lo = b * BLOCK;
-                let block_hi = (block_lo + BLOCK).min(end);
-                let mut acc = bases.get(b).copied().unwrap_or(0);
-                if pos > block_lo {
-                    if let Some(lead) = values.get(block_lo..pos) {
-                        for &v in lead {
-                            acc = acc.saturating_add(v);
-                        }
-                    }
-                }
-                for idx in pos..block_hi {
-                    if let Some(dst) = chunk.get_mut(idx - start) {
-                        *dst = acc;
-                    }
-                    acc = acc.saturating_add(values.get(idx).copied().unwrap_or(0));
-                }
-                pos = block_hi;
-            }
-        });
-    }
-    block_totals.free();
-    total
+) -> Result<u64, ExportError> using alloc: Alloc<'_> {
+    parallel_prefix_sum(values, offsets, runner, 0, u64::checked_add)
 }
 
-/// 2-pass parallel exclusive prefix sum for `usize` counts/offsets in `O(N/P + P)` (zero `unsafe`,
-/// bit-for-bit identical across worker counts).
+/// Exclusive prefix sums of host lengths.
 pub(crate) fn parallel_prefix_sum_usize<R: ExportRunner>(
     values: &[usize],
     offsets: &mut [usize],
     runner: &R,
-) -> usize using alloc: Alloc<'_> {
+) -> Result<usize, ExportError> using alloc: Alloc<'_> {
+    parallel_prefix_sum(values, offsets, runner, 0, usize::checked_add)
+}
+
+/// Compute block totals, then seed each parallel output chunk from its first block.
+fn parallel_prefix_sum<T: Copy + Send + Sync, R: ExportRunner>(
+    values: &[T],
+    offsets: &mut [T],
+    runner: &R,
+    zero: T,
+    add: impl Fn(T, T) -> Option<T> + Sync,
+) -> Result<T, ExportError> using alloc: Alloc<'_> {
     const BLOCK: usize = 512;
-    let n = values.len().min(offsets.len());
-    if n == 0 {
-        return 0;
+    let n = values.len();
+    if offsets.len() < n {
+        return Err(bad_image_range(usize_to_u64(n)));
     }
+    let overflow = ExportError::TooLarge { what: "image prefix sum", len: u64::MAX };
     if n <= BLOCK * 2 {
-        let mut acc = 0usize;
+        let mut acc = zero;
         for (dst, &v) in offsets.iter_mut().zip(values.iter()) {
             *dst = acc;
-            acc = acc.saturating_add(v);
+            acc = add(acc, v).ok_or(overflow)?;
         }
-        return acc;
+        return Ok(acc);
     }
-    let num_blocks = n.div_ceil(BLOCK);
-    let mut block_totals = Vec::from_elem(0usize, num_blocks);
-    runner.for_each_chunk_mut(block_totals.as_mut_slice(), 1, |start_b, chunk| {
+    let num_blocks = n / BLOCK + usize::from(n % BLOCK != 0);
+    let block_totals = Vec::try_from_elem(None::<T>, num_blocks)
+        .map_err(|cause| ExportError::Allocation { what: "prefix sum blocks", cause })?;
+    let mut block_totals = LinearGuard::new(block_totals, move |v| v.drop_with(alloc));
+    runner.try_for_each_chunk_mut(block_totals.as_mut_slice(), 1, |start_b, chunk| {
+        if start_b > num_blocks || chunk.len() > num_blocks - start_b {
+            return;
+        }
         for (k, slot) in chunk.iter_mut().enumerate() {
             let b = start_b + k;
             let lo = b * BLOCK;
-            let hi = (lo + BLOCK).min(n);
-            let mut sum = 0usize;
-            if let Some(slice) = values.get(lo..hi) {
-                for &v in slice {
-                    sum = sum.saturating_add(v);
-                }
-            }
-            *slot = sum;
+            let hi = lo.saturating_add(BLOCK).min(n);
+            *slot = values.get(lo..hi).and_then(|slice| {
+                slice.iter().try_fold(zero, |sum, &v| add(sum, v))
+            });
         }
-    });
-    let mut total = 0usize;
+    }).map_err(|error| ExportError::Runner { what: "prefix sum block totals", error })?;
+    let mut total = zero;
     for slot in block_totals.iter_mut() {
-        let v = *slot;
-        *slot = total;
-        total = total.saturating_add(v);
+        let v = (*slot).ok_or(overflow)?;
+        *slot = Some(total);
+        total = add(total, v).ok_or(overflow)?;
     }
     let bases = block_totals.as_slice();
-    if let Some(out_slice) = offsets.get_mut(..n) {
-        runner.for_each_chunk_mut(out_slice, BLOCK, |start, chunk| {
-            let mut pos = start;
-            let end = start + chunk.len();
-            while pos < end {
-                let b = pos / BLOCK;
-                let block_lo = b * BLOCK;
-                let block_hi = (block_lo + BLOCK).min(end);
-                let mut acc = bases.get(b).copied().unwrap_or(0);
-                if pos > block_lo {
-                    if let Some(lead) = values.get(block_lo..pos) {
-                        for &v in lead {
-                            acc = acc.saturating_add(v);
-                        }
-                    }
-                }
-                for idx in pos..block_hi {
-                    if let Some(dst) = chunk.get_mut(idx - start) {
-                        *dst = acc;
-                    }
-                    acc = acc.saturating_add(values.get(idx).copied().unwrap_or(0));
-                }
-                pos = block_hi;
-            }
-        });
+    let out_slice = offsets.get_mut(..n).ok_or(overflow)?;
+    let invalid = AtomicBool::new(false);
+    runner.try_for_each_chunk_mut(out_slice, BLOCK, |start, chunk| {
+        if chunk.is_empty() {
+            return;
+        }
+        let block = start / BLOCK;
+        let Some(mut acc) = bases.get(block).copied().flatten() else {
+            invalid.store(true, Ordering::Relaxed);
+            return;
+        };
+        let Some(lead) = values.get(block * BLOCK..start) else {
+            invalid.store(true, Ordering::Relaxed);
+            return;
+        };
+        let Some(part) = values.get(start..).and_then(|tail| tail.get(..chunk.len())) else {
+            invalid.store(true, Ordering::Relaxed);
+            return;
+        };
+        for &v in lead {
+            let Some(next) = add(acc, v) else {
+                invalid.store(true, Ordering::Relaxed);
+                return;
+            };
+            acc = next;
+        }
+        for (dst, &v) in chunk.iter_mut().zip(part) {
+            *dst = acc;
+            let Some(next) = add(acc, v) else {
+                invalid.store(true, Ordering::Relaxed);
+                return;
+            };
+            acc = next;
+        }
+    }).map_err(|error| ExportError::Runner { what: "prefix sum offsets", error })?;
+    if invalid.load(Ordering::Relaxed) {
+        return Err(ExportError::IncompleteWorker { what: "prefix sum range" });
     }
-    block_totals.free();
-    total
+    Ok(total)
 }
 
 /// Fine-grained sub-phase wall-clock durations (in nanoseconds) recorded during one
@@ -845,6 +837,36 @@ pub trait ExportRunner {
     ) where
         F: Fn(usize, &mut [T]) -> R + Sync;
 
+    /// On error all workers must have stopped borrowing the output. Its contents are invalid.
+    fn try_for_each_chunk_mut<T: Send, F>(
+        &self, out: &mut [T], min_chunk: usize, f: F,
+    ) -> Result<(), RunnerError>
+    where
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        self.for_each_chunk_mut(out, min_chunk, f);
+        Ok(())
+    }
+
+    /// On error the caller must discard both the buffer and any partial results.
+    fn try_map_splits_mut<T: Send, R: Send, F>(
+        &self, buf: &mut [T], splits: &[usize], results: &mut [Option<R>], f: F,
+    ) -> Result<(), RunnerError>
+    where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
+        if splits.first() != Some(&0) || splits.last() != Some(&buf.len())
+            || splits.iter().zip(splits.iter().skip(1)).any(|(a, b)| a > b)
+            || results.len() < splits.len().saturating_sub(1)
+        {
+            return Err(RunnerError {
+                scope: "export", task: "invalid slice partition", kind: crate::RunnerErrorKind::Failed,
+            });
+        }
+        self.map_splits_mut(buf, splits, results, f);
+        Ok(())
+    }
+
     /// Returns a monotonic timestamp in nanoseconds, or `0` when timing is disabled.
     fn now_ns(&self) -> u64 {
         0
@@ -875,17 +897,50 @@ impl ExportRunner for SequentialExportRunner {
     ) where
         F: Fn(usize, &mut [T]) -> R + Sync,
     {
-        let mut rest = buf;
         let mut prev = 0usize;
         for (part_idx, &end) in splits.iter().skip(1).enumerate() {
-            let len = end.saturating_sub(prev);
-            let (head, tail) = rest.split_at_mut(len);
+            let Some(head) = buf.get_mut(prev..end) else { return };
             let val = f(part_idx, head);
             if let Some(slot) = results.get_mut(part_idx) {
                 *slot = Some(val);
             }
-            rest = tail;
             prev = end;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExportRunner, SequentialExportRunner, parallel_prefix_sum_u64, parallel_prefix_sum_usize};
+
+    #[test]
+    fn invalid_splits_are_rejected_before_dispatch() {
+        let mut bytes = [0u8; 4];
+        for splits in [[0, 5, 4], [1, 2, 4], [0, 2, 3]] {
+            let mut results = [None; 2];
+            let result = SequentialExportRunner.try_map_splits_mut(
+                &mut bytes, &splits, &mut results, |_, part| part.fill(1),
+            );
+            assert!(result.is_err());
+            assert_eq!(bytes, [0; 4]);
+            assert_eq!(results, [None; 2]);
+        }
+    }
+
+    #[test]
+    fn prefix_sum_rejects_overflow_within_and_across_blocks() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let runner = SequentialExportRunner;
+            let mut values = [0u64; 1025];
+            let mut offsets = [0u64; 1025];
+            values[0] = u64::MAX;
+            values[1024] = 1;
+            assert!(parallel_prefix_sum_u64(&values, &mut offsets, &runner).is_err());
+            values[1024] = 0;
+            values[1] = 1;
+            assert!(parallel_prefix_sum_u64(&values, &mut offsets, &runner).is_err());
+            assert!(parallel_prefix_sum_usize(&[usize::MAX, 1], &mut [0; 2], &runner).is_err());
         }
     }
 }

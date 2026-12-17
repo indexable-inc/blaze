@@ -16,7 +16,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::Drop;
 
 static mut LOG: u64 = 0;
 

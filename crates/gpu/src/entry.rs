@@ -7,11 +7,12 @@
 //! like the parameter. The host binds through those; the device backend reads the same constants by
 //! const evaluation, so the two can't number differently.
 
-use crate::mat::{Mat2, Mat3, Mat4};
-use crate::vec::{IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
-use core::cell::UnsafeCell;
+use crate::usize_from_u32;
+use crate::vec::{UVec2, UVec3, Vec4};
+use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Which stage an entry point is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -150,7 +151,7 @@ impl Slot {
     /// The index, for an API that takes a `usize` (Metal's `atIndex:`).
     #[inline]
     pub const fn index(self) -> usize {
-        self.index as usize
+        usize_from_u32(self.index)
     }
 }
 
@@ -316,12 +317,12 @@ impl EntryDesc {
 
     /// The parameter named `name`, if there is one.
     pub const fn param(&self, name: &str) -> Option<&ParamDesc> {
-        let mut i = 0;
-        while i < self.params.len() {
-            if str_eq(self.params[i].name, name) {
-                return Some(&self.params[i]);
+        let mut params = self.params;
+        while let Some((param, rest)) = params.split_first() {
+            if str_eq(param.name, name) {
+                return Some(param);
             }
-            i += 1;
+            params = rest;
         }
         None
     }
@@ -330,21 +331,12 @@ impl EntryDesc {
     /// sequentially `0, 1, 2, ...` in group `0` in parameter order, while built-ins and varyings
     /// return `None`.
     pub const fn wgsl_binding(&self, param_index: usize) -> Option<(u32, u32)> {
-        if param_index >= self.params.len() {
+        let Some((before, tail)) = self.params.split_at_checked(param_index) else { return None };
+        let Some(param) = tail.first() else { return None };
+        if matches!(param.slot.table, Table::None) {
             return None;
         }
-        if matches!(self.params[param_index].slot.table, Table::None) {
-            return None;
-        }
-        let mut binding = 0u32;
-        let mut i = 0usize;
-        while i < param_index {
-            if !matches!(self.params[i].slot.table, Table::None) {
-                binding += 1;
-            }
-            i += 1;
-        }
-        Some((0, binding))
+        Self::binding_before(before)
     }
 
     /// Flat Vulkan/WGSL `(group, binding)` for the storage-buffer sizes table, immediately after
@@ -353,13 +345,17 @@ impl EntryDesc {
         if self.sizes.is_none() {
             return None;
         }
+        Self::binding_before(self.params)
+    }
+
+    const fn binding_before(mut params: &[ParamDesc]) -> Option<(u32, u32)> {
         let mut binding = 0u32;
-        let mut i = 0usize;
-        while i < self.params.len() {
-            if !matches!(self.params[i].slot.table, Table::None) {
-                binding += 1;
+        while let Some((param, rest)) = params.split_first() {
+            if !matches!(param.slot.table, Table::None) {
+                let Some(next) = binding.checked_add(1) else { return None };
+                binding = next;
             }
-            i += 1;
+            params = rest;
         }
         Some((0, binding))
     }
@@ -369,71 +365,102 @@ impl EntryDesc {
 /// family, and WebGPU's `maxComputeInvocationsPerWorkgroup` limit is at most it.
 pub const MAX_THREADS: u32 = 1024;
 
+pub(crate) const fn check_workgroup([x, y, z]: [u32; 3]) -> Result<(), &'static str> {
+    if x == 0 || y == 0 || z == 0 {
+        return Err("a kernel's workgroup has at least one thread on each axis");
+    }
+    if x > MAX_THREADS / y / z {
+        return Err("a kernel's workgroup holds at most 1024 threads (Metal's limit on every GPU family)");
+    }
+    Ok(())
+}
+
 /// What a stage may take and return; `#[gpu::vertex]`, `#[gpu::fragment]` and `#[gpu::kernel]`
 /// evaluate it on the entry they write, so a signature that breaks it fails to compile with the
 /// rule it broke.
-pub const fn check(e: &EntryDesc) {
+pub const fn check(e: &EntryDesc) -> Result<(), &'static str> {
     if let Stage::Compute { x, y, z } = e.stage {
-        assert!(x > 0 && y > 0 && z > 0, "a kernel's workgroup has at least one thread on each axis");
-        assert!(
-            (x as u64) * (y as u64) * (z as u64) <= MAX_THREADS as u64,
-            "a kernel's workgroup holds at most 1024 threads (Metal's limit on every GPU family)"
-        );
+        if let Err(reason) = check_workgroup([x, y, z]) {
+            return Err(reason);
+        }
     }
-    let mut i = 0;
-    while i < e.params.len() {
-        match (e.stage, e.params[i].kind) {
-            (Stage::Vertex, Kind::Varyings(_)) => panic!("a vertex stage takes no varyings: they are what it returns"),
+    let mut params = e.params;
+    let mut storage = false;
+    while let Some((param, rest)) = params.split_first() {
+        params = rest;
+        let kind = param.kind;
+        if matches!(kind, Kind::Uniform { size: 0 } | Kind::Storage { stride: 0 } | Kind::RawOut { stride: 0 }) {
+            return Err("GPU element size must fit a nonzero u32");
+        }
+        if matches!(kind, Kind::Storage { .. } | Kind::RawOut { .. }) {
+            storage = true;
+        }
+        match (e.stage, kind) {
+            (Stage::Vertex, Kind::Varyings(_)) => return Err("a vertex stage takes no varyings: they are what it returns"),
             (Stage::Fragment, Kind::VertexIndex | Kind::InstanceIndex) => {
-                panic!("a fragment stage takes no VertexIndex or InstanceIndex: carry it in a Flat varying")
+                return Err("a fragment stage takes no VertexIndex or InstanceIndex: carry it in a Flat varying")
             }
             (Stage::Compute { .. }, Kind::VertexIndex | Kind::InstanceIndex | Kind::Varyings(_)) => {
-                panic!("a kernel takes no VertexIndex, InstanceIndex or varyings: its identity is a Thread")
+                return Err("a kernel takes no VertexIndex, InstanceIndex or varyings: its identity is a Thread")
             }
-            (Stage::Vertex | Stage::Fragment, Kind::Thread) => panic!("only a kernel (#[gpu::kernel]) takes a Thread"),
+            (Stage::Vertex | Stage::Fragment, Kind::Thread) => return Err("only a kernel (#[gpu::kernel]) takes a Thread"),
             (Stage::Vertex | Stage::Fragment, Kind::RawOut { .. }) => {
-                panic!("only a kernel (#[gpu::kernel]) writes a RawOut: a graphics stage's writes are its outputs")
+                return Err("only a kernel (#[gpu::kernel]) writes a RawOut: a graphics stage's writes are its outputs")
             }
             (Stage::Vertex | Stage::Fragment, Kind::Texture2dWrite) => {
-                panic!("only a kernel (#[gpu::kernel]) writes a Texture2dWrite: a graphics stage's writes are its outputs")
+                return Err("only a kernel (#[gpu::kernel]) writes a Texture2dWrite: a graphics stage's writes are its outputs")
             }
-            _ => {}
+            (Stage::Vertex, Kind::VertexIndex | Kind::InstanceIndex)
+            | (Stage::Fragment, Kind::Varyings(_))
+            | (Stage::Compute { .. }, Kind::Thread | Kind::RawOut { .. } | Kind::Texture2dWrite)
+            | (Stage::Vertex | Stage::Fragment | Stage::Compute { .. },
+               Kind::Uniform { .. } | Kind::Storage { .. } | Kind::Texture2d | Kind::Sampler | Kind::Tlas) => {}
         }
-        i += 1;
+    }
+    if storage {
+        let (Some(slot), Some(Slot { table: Table::Buffer, index })) = (sizes_slot(e.params), e.sizes) else {
+            return Err("storage buffers require a free buffer slot for their sizes");
+        };
+        if slot.index != index {
+            return Err("storage sizes slot must follow the last buffer");
+        }
     }
     match (e.stage, e.out) {
-        (Stage::Vertex, Out::Varyings(fields)) => {
-            let (mut i, mut positions) = (0, 0);
-            while i < fields.len() {
-                if let FieldKind::Position = fields[i].kind {
+        (Stage::Vertex, Out::Varyings(mut fields)) => {
+            let mut positions = 0usize;
+            while let Some((field, rest)) = fields.split_first() {
+                if let FieldKind::Position = field.kind {
                     positions += 1;
                 }
-                i += 1;
+                fields = rest;
             }
-            assert!(positions == 1, "a vertex stage's varyings need exactly one Position field");
+            if positions != 1 {
+                return Err("a vertex stage's varyings need exactly one Position field");
+            }
         }
-        (Stage::Vertex, Out::Color) => panic!("a vertex stage returns a #[derive(gpu::Varyings)] struct, not a colour"),
+        (Stage::Vertex, Out::Color) => return Err("a vertex stage returns a #[derive(gpu::Varyings)] struct, not a colour"),
         (Stage::Fragment, Out::Color) => {}
-        (Stage::Fragment, Out::Varyings(_) | Out::Nothing) => panic!("a fragment stage returns a colour (Vec4)"),
-        (Stage::Vertex, Out::Nothing) => panic!("a vertex stage returns a #[derive(gpu::Varyings)] struct"),
+        (Stage::Fragment, Out::Varyings(_) | Out::Nothing) => return Err("a fragment stage returns a colour (Vec4)"),
+        (Stage::Vertex, Out::Nothing) => return Err("a vertex stage returns a #[derive(gpu::Varyings)] struct"),
         (Stage::Compute { .. }, Out::Nothing) => {}
         (Stage::Compute { .. }, Out::Varyings(_) | Out::Color) => {
-            panic!("a kernel returns nothing: what it makes it writes to a RawOut")
+            return Err("a kernel returns nothing: what it makes it writes to a RawOut")
         }
     }
+    Ok(())
 }
 
 const fn str_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
     }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
+    while let (Some((&x, xs)), Some((&y, ys))) = (a.split_first(), b.split_first()) {
+        if x != y {
             return false;
         }
-        i += 1;
+        a = xs;
+        b = ys;
     }
     true
 }
@@ -448,36 +475,54 @@ pub const MAX_SAMPLERS: u32 = 16;
 /// The slots of one entry point's parameters: each resource the next free index of its table,
 /// in parameter order, counted per entry point (never across a whole program). A
 /// signature with more resources than a table holds fails to compile, naming the table.
-pub const fn layout<const N: usize>(names: [&'static str; N], kinds: [Kind; N]) -> [ParamDesc; N] {
+pub const fn layout<const N: usize>(
+    names: [&'static str; N],
+    kinds: [Kind; N],
+) -> Result<[ParamDesc; N], &'static str> {
     let none = Slot { table: Table::None, index: 0 };
     let mut out = [ParamDesc { name: "", kind: Kind::VertexIndex, slot: none }; N];
     let (mut buffers, mut textures, mut samplers) = (0u32, 0u32, 0u32);
-    let mut i = 0;
-    while i < N {
-        let slot = match kinds[i] {
+    let mut names = names.as_slice();
+    let mut kinds = kinds.as_slice();
+    let mut slots = out.as_mut_slice();
+    while let Some((dest, rest)) = slots.split_first_mut() {
+        let (Some((&name, more_names)), Some((&kind, more_kinds))) = (names.split_first(), kinds.split_first())
+        else { return Err("incomplete parameter layout") };
+        let slot = match kind {
+            Kind::Uniform { size: 0 } | Kind::Storage { stride: 0 } | Kind::RawOut { stride: 0 } => {
+                return Err("GPU element size must fit a nonzero u32");
+            }
             Kind::VertexIndex | Kind::InstanceIndex | Kind::Varyings(_) | Kind::Thread => none,
             // Metal binds an acceleration structure in the buffer table, and wgpu's Metal backend
             // counts it with a bind group's buffers in entry order.
             Kind::Uniform { .. } | Kind::Storage { .. } | Kind::RawOut { .. } | Kind::Tlas => {
                 buffers += 1;
-                assert!(buffers <= MAX_BUFFERS, "an entry point binds more buffers than Metal's 31");
+                if buffers > MAX_BUFFERS {
+                    return Err("an entry point binds more buffers than Metal's 31");
+                }
                 Slot { table: Table::Buffer, index: buffers - 1 }
             }
             Kind::Texture2d | Kind::Texture2dWrite => {
                 textures += 1;
-                assert!(textures <= MAX_TEXTURES, "an entry point binds more textures than Metal's 31");
+                if textures > MAX_TEXTURES {
+                    return Err("an entry point binds more textures than Metal's 31");
+                }
                 Slot { table: Table::Texture, index: textures - 1 }
             }
             Kind::Sampler => {
                 samplers += 1;
-                assert!(samplers <= MAX_SAMPLERS, "an entry point binds more samplers than Metal's 16");
+                if samplers > MAX_SAMPLERS {
+                    return Err("an entry point binds more samplers than Metal's 16");
+                }
                 Slot { table: Table::Sampler, index: samplers - 1 }
             }
         };
-        out[i] = ParamDesc { name: names[i], kind: kinds[i], slot };
-        i += 1;
+        *dest = ParamDesc { name, kind, slot };
+        slots = rest;
+        names = more_names;
+        kinds = more_kinds;
     }
-    out
+    Ok(out)
 }
 
 /// Where an entry point with these parameters binds the sizes of its storage buffers: the buffer
@@ -487,57 +532,69 @@ pub const fn layout<const N: usize>(names: [&'static str; N], kinds: [Kind; N]) 
 /// gives a shader no buffer's size, so the host passes them.
 pub const fn sizes_slot(params: &[ParamDesc]) -> Option<Slot> {
     let (mut storage, mut next) = (false, 0u32);
-    let mut i = 0;
-    while i < params.len() {
-        if let Kind::Storage { .. } | Kind::RawOut { .. } = params[i].kind {
+    let mut params = params;
+    while let Some((param, rest)) = params.split_first() {
+        if let Kind::Storage { .. } | Kind::RawOut { .. } = param.kind {
             storage = true;
         }
-        if let Table::Buffer = params[i].slot.table
-            && params[i].slot.index + 1 > next
-        {
-            next = params[i].slot.index + 1;
+        if let Table::Buffer = param.slot.table {
+            let index = param.slot.index;
+            if index >= MAX_BUFFERS {
+                return None;
+            }
+            if index >= next {
+                next = index + 1;
+            }
         }
-        i += 1;
+        params = rest;
     }
-    if !storage {
+    if !storage || next >= MAX_BUFFERS {
         return None;
     }
-    assert!(
-        next < MAX_BUFFERS,
-        "an entry point binds storage buffers in all 31 of Metal's buffer slots, leaving none for their sizes"
-    );
     Some(Slot { table: Table::Buffer, index: next })
 }
 
 /// The locations of a varyings struct's fields: each value the next location in field order, the
 /// position none. A struct with two positions fails to compile.
-pub const fn layout_fields<const N: usize>(names: [&'static str; N], kinds: [FieldKind; N]) -> [Field; N] {
+pub const fn layout_fields<const N: usize>(
+    names: [&'static str; N],
+    kinds: [FieldKind; N],
+) -> Result<[Field; N], &'static str> {
     let mut out = [Field { name: "", kind: FieldKind::Position, location: None }; N];
     let (mut next, mut positions) = (0u32, 0u32);
-    let mut i = 0;
-    while i < N {
-        let location = match kinds[i] {
+    let mut names = names.as_slice();
+    let mut kinds = kinds.as_slice();
+    let mut fields = out.as_mut_slice();
+    while let Some((dest, rest)) = fields.split_first_mut() {
+        let (Some((&name, more_names)), Some((&kind, more_kinds))) = (names.split_first(), kinds.split_first())
+        else { return Err("incomplete varying layout") };
+        let location = match kind {
             FieldKind::Position => {
                 positions += 1;
-                assert!(positions <= 1, "a varyings struct has more than one Position");
+                if positions > 1 {
+                    return Err("a varyings struct has more than one Position");
+                }
                 None
             }
             FieldKind::Value { ty, interp } => {
                 // Integers are not interpolated: Metal, Vulkan and WebGPU each refuse one that isn't flat.
-                if ty.is_integer() {
-                    assert!(
-                        matches!(interp, Interp::Flat),
-                        "an integer varying must be Flat<T>: integers are not interpolated"
-                    );
+                if ty.is_integer() && !matches!(interp, Interp::Flat) {
+                    return Err("an integer varying must be Flat<T>: integers are not interpolated");
                 }
-                next += 1;
-                Some(next - 1)
+                let Some(end) = next.checked_add(1) else {
+                    return Err("varying location exceeds u32");
+                };
+                let location = next;
+                next = end;
+                Some(location)
             }
         };
-        out[i] = Field { name: names[i], kind: kinds[i], location };
-        i += 1;
+        *dest = Field { name, kind, location };
+        fields = rest;
+        names = more_names;
+        kinds = more_kinds;
     }
-    out
+    Ok(out)
 }
 
 /// A type that may be an entry point's parameter; [`Param::KIND`] says what it is.
@@ -568,43 +625,34 @@ pub trait Output {
 
 pub use blaze_silicon::abi::Pod;
 
-macro_rules! pod {
-    ($($t:ty),+) => {$(
-        // SAFETY: a `#[repr(C)]` vector/matrix struct of plain `Pod` numbers of one size, so no padding.
-        unsafe impl Pod for $t {}
-    )+};
-}
-pod!(Vec2, Vec3, Vec4, UVec2, UVec3, UVec4, IVec2, IVec3, IVec4, Mat2, Mat3, Mat4);
-
 /// A value that crosses an interface by itself: its [`ValueTy`].
 pub trait Value: Copy {
     const TY: ValueTy;
 }
 
-macro_rules! value {
-    ($($t:ty => $v:ident),+) => {$(
-        impl Value for $t {
-            const TY: ValueTy = ValueTy::$v;
-        }
-        impl Varying for $t {
-            const KIND: FieldKind = FieldKind::Value { ty: ValueTy::$v, interp: Interp::Perspective };
-        }
-    )+};
+impl Value for f32 {
+    const TY: ValueTy = ValueTy::F32;
 }
-value!(
-    f32 => F32,
-    Vec2 => Vec2,
-    Vec3 => Vec3,
-    Vec4 => Vec4,
-    u32 => U32,
-    UVec2 => UVec2,
-    UVec3 => UVec3,
-    UVec4 => UVec4,
-    i32 => I32,
-    IVec2 => IVec2,
-    IVec3 => IVec3,
-    IVec4 => IVec4
-);
+
+impl Value for u32 {
+    const TY: ValueTy = ValueTy::U32;
+}
+
+impl Value for i32 {
+    const TY: ValueTy = ValueTy::I32;
+}
+
+impl Varying for f32 {
+    const KIND: FieldKind = FieldKind::Value { ty: Self::TY, interp: Interp::Perspective };
+}
+
+impl Varying for u32 {
+    const KIND: FieldKind = FieldKind::Value { ty: Self::TY, interp: Interp::Perspective };
+}
+
+impl Varying for i32 {
+    const KIND: FieldKind = FieldKind::Value { ty: Self::TY, interp: Interp::Perspective };
+}
 
 impl Output for Vec4 {
     const OUT: Out = Out::Color;
@@ -653,19 +701,25 @@ pub struct Thread {
     global: UVec3,
     local: UVec3,
     group: UVec3,
+    subgroup: u32,
 }
 
 impl Thread {
     #[inline]
-    pub(crate) const fn new(global: UVec3, local: UVec3, group: UVec3) -> Thread {
-        Thread { global, local, group }
+    pub(crate) const fn new(global: UVec3, local: UVec3, group: UVec3, threads: UVec3) -> Thread {
+        let subgroup = match Self::linear_index(local, threads) {
+            Some(index) => index / 32,
+            None => u32::MAX,
+        };
+        Thread { global, local, group, subgroup }
     }
 
     /// A Thread for this crate's tests; nothing else makes one outside the kernel ABI and CPU
     /// dispatcher.
     #[cfg(test)]
     pub(crate) fn new_for_tests(global: UVec3, local: UVec3, group: UVec3) -> Thread {
-        Self::new(global, local, group)
+        // Synthetic coordinates have no workgroup shape. Model a single row.
+        Thread { global, local, group, subgroup: local.x / 32 }
     }
 
     /// The thread's position in the whole grid (`SV_DispatchThreadID`): `group * threads + local`.
@@ -687,9 +741,23 @@ impl Thread {
     }
 
     /// Linear index of this thread within a workgroup of size `threads`.
+    /// Returns None for out-of-range coordinates or a nonrepresentable device index.
     #[inline]
-    pub const fn local_index(&self, threads: UVec3) -> usize {
-        ((self.local.z * threads.y + self.local.y) * threads.x + self.local.x) as usize
+    pub const fn local_index(&self, threads: UVec3) -> Option<usize> {
+        match Self::linear_index(self.local, threads) {
+            Some(index) => Some(usize_from_u32(index)),
+            None => None,
+        }
+    }
+
+    const fn linear_index(local: UVec3, threads: UVec3) -> Option<u32> {
+        if local.x >= threads.x || local.y >= threads.y || local.z >= threads.z {
+            return None;
+        }
+        let Some(z) = local.z.checked_mul(threads.y) else { return None };
+        let Some(row) = z.checked_add(local.y) else { return None };
+        let Some(base) = row.checked_mul(threads.x) else { return None };
+        base.checked_add(local.x)
     }
 
     /// The workgroup's position in the grid (`SV_GroupID`), statically typed as
@@ -703,10 +771,10 @@ impl Thread {
     /// [`crate::spmd::SubgroupUniform`].
     ///
     /// Lowers to the hardware subgroup-ID built-in on device; on the CPU oracle, derives the
-    /// 32-lane subgroup index `self.local.x / 32`.
+    /// 32-lane subgroup index from the linear workgroup-local index.
     #[inline]
     pub const fn subgroup_id_uniform(&self) -> crate::spmd::SubgroupUniform<u32> {
-        crate::spmd::SubgroupUniform::from_raw(self.local.x / 32)
+        crate::spmd::SubgroupUniform::from_raw(self.subgroup)
     }
 
     /// The thread's global grid position (`SV_DispatchThreadID`), statically typed as per-lane
@@ -729,23 +797,22 @@ impl Param for Thread {
 }
 
 /// A storage buffer of `T`s that a kernel reads and writes: indexing is checked against
-/// [`RawOut::len`] (a failed check ends the invocation); what a check can't see — two threads
+/// [`RawOut::len`]; what a check can't see — two threads
 /// touching one element in one launch — is why [`RawOut::read`] and [`RawOut::write`] are `unsafe`.
 ///
 /// On the host, construct a slice-backed view via [`RawOut::from_slice`], with zero heap
 /// allocations and borrow-checked lifetime safety.
 #[repr(transparent)]
-pub struct RawOut<T>([UnsafeCell<T>]);
+pub struct RawOut<T>([Cell<T>]);
 
 impl<T: Pod> RawOut<T> {
     /// Views a host mutable slice as a `&RawOut<T>` for CPU kernel execution.
     #[inline]
     pub fn from_slice(slice: &mut [T]) -> &Self {
-        let ptr = (&raw mut *slice) as *const [UnsafeCell<T>] as *const Self;
-        // SAFETY: `RawOut<T>` is `#[repr(transparent)]` over `[UnsafeCell<T>]`, and `UnsafeCell<T>`
-        // is `#[repr(transparent)]` over `T`. Exclusive access to `&mut [T]` guarantees no other
-        // references exist for the returned shared borrow lifetime.
-        unsafe { &*ptr }
+        let cells = Cell::from_mut(slice).as_slice_of_cells();
+        // SAFETY: RawOut is transparent over [Cell<T>], with identical slice metadata,
+        // alignment and validity. The shared reborrow retains the input lifetime.
+        unsafe { core::mem::transmute::<&[Cell<T>], &Self>(cells) }
     }
 
     /// How many `T`s the buffer holds.
@@ -760,28 +827,40 @@ impl<T: Pod> RawOut<T> {
         self.len() == 0
     }
 
-    /// Element `i`. Past the end, the invocation ends.
+    /// Element `i`. Out-of-bounds host reads return an all-zero value.
     ///
     /// # Safety
     ///
     /// No other thread of this launch writes element `i`.
+    // SAFETY: The caller excludes racing writes on device. On host, Cell prevents
+    // sharing this view across threads and the host loader checks the slice index.
     #[inline]
     pub unsafe fn read(&self, i: usize) -> T {
-        assert!(i < self.len(), "RawOut::read past the end");
-        // SAFETY: Caller guarantees no concurrent write to element `i`; bounds checked above.
-        unsafe { self.load(i) }
+        if i < self.len() {
+            self.load(i)
+        } else {
+            Self::zero()
+        }
     }
 
-    /// Writes `v` at element `i`. Past the end, the invocation ends.
+    /// Writes `v` at element `i`. Out-of-bounds host writes do nothing.
     ///
     /// # Safety
     ///
     /// No other thread of this launch reads or writes element `i`.
+    // SAFETY: The caller owns the device slot for this launch. Host writes use
+    // a non-Sync Cell within the exclusively borrowed, bounds-checked slice.
     #[inline]
     pub unsafe fn write(&self, i: usize, v: T) {
-        assert!(i < self.len(), "RawOut::write past the end");
-        // SAFETY: Caller guarantees exclusive access to element `i`; bounds checked above.
-        unsafe { self.store(i, v) }
+        if i < self.len() {
+            self.store(i, v);
+        }
+    }
+
+    #[inline]
+    fn zero() -> T {
+        // SAFETY: Pod requires every bit pattern to be valid, including all zeros.
+        unsafe { core::mem::zeroed() }
     }
 
     // The three methods lowered by path on the device backend, backed by the host slice on CPU.
@@ -792,22 +871,33 @@ impl<T: Pod> RawOut<T> {
     }
 
     #[inline(never)]
-    unsafe fn load(&self, i: usize) -> T {
-        let ptr = self.0[i].get();
-        // SAFETY: Caller ensures no concurrent write to `self.0[i]` and `T: Copy`.
-        unsafe { *ptr }
+    fn load(&self, i: usize) -> T {
+        match self.0.get(i) {
+            Some(cell) => cell.get(),
+            None => Self::zero(),
+        }
     }
 
     #[inline(never)]
-    unsafe fn store(&self, i: usize, v: T) {
-        let ptr = self.0[i].get();
-        // SAFETY: Caller ensures exclusive access to `self.0[i]`.
-        unsafe { *ptr = v; }
+    fn store(&self, i: usize, v: T) {
+        if let Some(cell) = self.0.get(i) {
+            cell.set(v);
+        }
     }
 }
 
+// The sizes table counts bytes in u32 and the device divides by this stride.
+const fn resource_size<T: Pod>() -> u32 {
+    let bytes = core::mem::size_of::<T>();
+    // Zero is invalid for every resource kind and is rejected by entry validation.
+    let [a, b, c, d, 0, 0, 0, 0] = crate::u64_from_usize(bytes).to_le_bytes() else {
+        return 0;
+    };
+    u32::from_le_bytes([a, b, c, d])
+}
+
 impl<T: Pod> Param for &RawOut<T> {
-    const KIND: Kind = Kind::RawOut { stride: core::mem::size_of::<T>() as u32 };
+    const KIND: Kind = Kind::RawOut { stride: resource_size::<T>() };
 }
 
 /// `SV_Position`: written by the vertex stage as the clip position, read by the fragment stage as
@@ -843,20 +933,12 @@ impl<T> Deref for Flat<T> {
     }
 }
 
-impl<T> Deref for Linear<T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
 impl<T: Pod> Param for &T {
-    const KIND: Kind = Kind::Uniform { size: core::mem::size_of::<T>() as u32 };
+    const KIND: Kind = Kind::Uniform { size: resource_size::<T>() };
 }
 
 impl<T: Pod> Param for &[T] {
-    const KIND: Kind = Kind::Storage { stride: core::mem::size_of::<T>() as u32 };
+    const KIND: Kind = Kind::Storage { stride: resource_size::<T>() };
 }
 
 /// Texture filtering mode for [`Sampler`].
@@ -941,32 +1023,33 @@ impl Deref for HostTexture2d<'_> {
 
 impl Texture2d {
     /// Constructs a single-mip RGBA32F host texture from a tightly packed row-major `pixels` slice
-    /// of length at least `width * height`.
+    /// of length at least `width * height`. Invalid inputs produce an empty texture
+    /// whose reads return zero. Use `from_rgba32f_mips` with one level to get the cause.
     pub fn from_rgba32f(width: u32, height: u32, pixels: &[Vec4]) -> HostTexture2d<'_> {
-        Self::from_rgba32f_mips(width, height, 1, pixels)
+        match Self::from_rgba32f_mips(width, height, 1, pixels) {
+            Ok(texture) => texture,
+            Err(_) => HostTexture2d {
+                inner: Texture2d { width: 0, height: 0, mip_levels: 0, ptr: pixels.as_ptr(), len: 0 },
+                _borrow: PhantomData,
+            },
+        }
     }
 
-    /// Constructs a mip-chained RGBA32F host texture where mip levels `0..mip_levels` are stored
-    /// contiguously in `pixels` (level `l` has dimensions `(width >> l).max(1) × (height >> l).max(1)`).
-    pub fn from_rgba32f_mips(width: u32, height: u32, mip_levels: u32, pixels: &[Vec4]) -> HostTexture2d<'_> {
-        assert!(width > 0 && height > 0, "Texture2d dimensions must be non-zero");
-        assert!(mip_levels > 0, "Texture2d must have at least one mip level");
-        let needed = mip_chain_texels(width, height, mip_levels);
-        assert!(
-            pixels.len() >= needed,
-            "Texture2d pixel slice too small: need {needed} texels, got {}",
-            pixels.len()
-        );
-        HostTexture2d {
-            inner: Texture2d {
-                width,
-                height,
-                mip_levels,
-                ptr: pixels.as_ptr(),
-                len: needed,
-            },
-            _borrow: PhantomData,
+    /// Constructs a mip chain with consecutive levels, each dimension halving down to one.
+    pub fn from_rgba32f_mips(
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        pixels: &[Vec4],
+    ) -> Result<HostTexture2d<'_>, &'static str> {
+        let needed = mip_chain_texels(width, height, mip_levels).ok_or("invalid texture dimensions or mip size overflow")?;
+        if pixels.len() < needed {
+            return Err("Texture2d pixel slice too small");
         }
+        Ok(HostTexture2d {
+            inner: Texture2d { width, height, mip_levels, ptr: pixels.as_ptr(), len: needed },
+            _borrow: PhantomData,
+        })
     }
 
     /// Width of mip level 0 in texels.
@@ -989,22 +1072,35 @@ impl Texture2d {
 
     /// Returns `(mip_width, mip_height, mip_texels)` for `level` (clamped to `mip_levels - 1`).
     pub(crate) fn mip_slice(&self, level: u32) -> (u32, u32, &[Vec4]) {
-        let clamped = if level >= self.mip_levels { self.mip_levels - 1 } else { level };
-        let mut offset = 0usize;
-        let mut w = self.width;
-        let mut h = self.height;
-        let mut cur = 0u32;
-        while cur < clamped {
-            offset += (w as usize) * (h as usize);
-            w = (w >> 1).max(1);
-            h = (h >> 1).max(1);
-            cur += 1;
-        }
-        let count = (w as usize) * (h as usize);
-        // SAFETY: `Texture2d` can only be constructed via `HostTexture2d<'a>` from a valid
-        // `&'a [Vec4]` of length at least `self.len`, and `offset + count <= self.len`.
+        let Some(last) = self.mip_levels.checked_sub(1) else {
+            return (0, 0, &[]);
+        };
+        let level = level.min(last);
+        // The constructor validated the whole chain. Use the same checked walk
+        // for prefixes, including the constant-size 1x1 tail.
+        let Some((offset, w, h)) = mip_prefix(self.width, self.height, level) else {
+            return (0, 0, &[]);
+        };
+        let Some(end) = usize_from_u32(w).checked_mul(usize_from_u32(h)).and_then(|n| offset.checked_add(n)) else {
+            return (0, 0, &[]);
+        };
+        // SAFETY: HostTexture2d retains an immutable borrow of at least self.len texels.
         let all = unsafe { core::slice::from_raw_parts(self.ptr, self.len) };
-        (w, h, &all[offset..offset + count])
+        match all.get(offset..end) {
+            Some(data) => (w, h, data),
+            None => (0, 0, &[]),
+        }
+    }
+
+    pub(crate) fn texel(data: &[Vec4], width: usize, x: usize, y: usize) -> Vec4 {
+        if x < width {
+            if let Some(index) = y.checked_mul(width).and_then(|row| row.checked_add(x)) {
+                if let Some(pixel) = data.get(index) {
+                    return *pixel;
+                }
+            }
+        }
+        Vec4::splat(0.0)
     }
 
     /// Loads the unfiltered texel at mip 0 for unsigned pixel coordinate `coord` (returns
@@ -1012,27 +1108,37 @@ impl Texture2d {
     /// Lowers to `tex.read(uint2(coord))` in MSL and `textureLoad(tex, coord, 0)` in WGSL.
     #[inline]
     pub fn load_texel(&self, coord: UVec2) -> Vec4 {
-        let (w, h, data) = self.mip_slice(0);
-        if coord.x >= w || coord.y >= h {
-            return Vec4::splat(0.0);
-        }
-        data[(coord.y as usize) * (w as usize) + (coord.x as usize)]
+        let (w, _, data) = self.mip_slice(0);
+        Self::texel(data, usize_from_u32(w), usize_from_u32(coord.x), usize_from_u32(coord.y))
     }
 }
 
-/// Total number of texels required for a 2D mip chain of `mip_levels` starting at `width × height`.
-pub const fn mip_chain_texels(width: u32, height: u32, mip_levels: u32) -> usize {
-    let mut total = 0usize;
-    let mut w = width;
-    let mut h = height;
-    let mut i = 0u32;
-    while i < mip_levels {
-        total += (w as usize) * (h as usize);
-        w = if (w >> 1) > 0 { w >> 1 } else { 1 };
-        h = if (h >> 1) > 0 { h >> 1 } else { 1 };
-        i += 1;
+/// Total texels required for a nonempty mip chain, or None for invalid dimensions or overflow.
+pub const fn mip_chain_texels(width: u32, height: u32, mip_levels: u32) -> Option<usize> {
+    if width == 0 || height == 0 || mip_levels == 0 {
+        return None;
     }
-    total
+    match mip_prefix(width, height, mip_levels) {
+        Some((total, _, _)) => Some(total),
+        None => None,
+    }
+}
+
+// Return the length of the prefix and the dimensions of the following mip.
+const fn mip_prefix(mut w: u32, mut h: u32, mut levels: u32) -> Option<(usize, u32, u32)> {
+    let mut total = 0usize;
+    while levels > 0 && (w > 1 || h > 1) {
+        let Some(count) = usize_from_u32(w).checked_mul(usize_from_u32(h)) else { return None };
+        let Some(end) = total.checked_add(count) else { return None };
+        total = end;
+        if w > 1 { w >>= 1; }
+        if h > 1 { h >>= 1; }
+        levels -= 1;
+    }
+    match total.checked_add(usize_from_u32(levels)) {
+        Some(end) => Some((end, w, h)),
+        None => None,
+    }
 }
 
 impl Param for &Texture2d {
@@ -1048,7 +1154,7 @@ pub struct Texture2dWrite {
     width: u32,
     height: u32,
     ptr: *mut Vec4,
-    len: usize,
+    writing: AtomicBool,
 }
 
 /// Lifetime-bound host handle owning a mutable slice-backed [`Texture2dWrite`].
@@ -1059,36 +1165,36 @@ pub struct HostTexture2dWrite<'a> {
 
 // SAFETY: `HostTexture2dWrite` uniquely borrows `&'a mut [Vec4]` for host CPU execution.
 unsafe impl Send for HostTexture2dWrite<'_> {}
-// SAFETY: Compute threads write disjoint pixel coordinates; `Texture2dWrite::store` bounds-checks.
+// SAFETY: The only access to the borrowed pixels is through synchronized stores.
 unsafe impl Sync for HostTexture2dWrite<'_> {}
 
-impl Deref for HostTexture2dWrite<'_> {
-    type Target = Texture2dWrite;
+impl AsRef<Texture2dWrite> for HostTexture2dWrite<'_> {
     #[inline]
-    fn deref(&self) -> &Texture2dWrite {
+    fn as_ref(&self) -> &Texture2dWrite {
         &self.inner
     }
 }
 
 impl Texture2dWrite {
     /// Constructs a host writable 2D texture over a caller-owned row-major `pixels` slice.
-    pub fn from_rgba32f_mut(width: u32, height: u32, pixels: &mut [Vec4]) -> HostTexture2dWrite<'_> {
-        let needed = (width as usize).saturating_mul(height as usize);
-        assert!(width > 0 && height > 0, "Texture2dWrite dimensions must be non-zero");
-        assert!(
-            pixels.len() >= needed,
-            "Texture2dWrite pixel slice too small: need {needed} texels, got {}",
-            pixels.len()
-        );
-        HostTexture2dWrite {
+    pub fn from_rgba32f_mut(
+        width: u32,
+        height: u32,
+        pixels: &mut [Vec4],
+    ) -> Result<HostTexture2dWrite<'_>, &'static str> {
+        let needed = mip_chain_texels(width, height, 1).ok_or("invalid writable texture dimensions")?;
+        if pixels.len() < needed {
+            return Err("Texture2dWrite pixel slice too small");
+        }
+        Ok(HostTexture2dWrite {
             inner: Texture2dWrite {
                 width,
                 height,
                 ptr: pixels.as_mut_ptr(),
-                len: needed,
+                writing: AtomicBool::new(false),
             },
             _borrow: PhantomData,
-        }
+        })
     }
 
     /// Writes `color` to pixel coordinate `coord` (bounds-checked no-op if out of bounds).
@@ -1096,18 +1202,103 @@ impl Texture2dWrite {
     #[inline]
     pub fn store(&self, coord: UVec2, color: Vec4) {
         if coord.x < self.width && coord.y < self.height {
-            let idx = (coord.y as usize) * (self.width as usize) + (coord.x as usize);
-            if idx < self.len {
-                // SAFETY: `idx < self.len` and `self.ptr` points to a live mutable slice of `self.len` `Vec4`s;
-                // compute invocations write disjoint pixel coordinates.
-                unsafe { self.ptr.add(idx).write(color) };
+            let Some(idx) = usize_from_u32(coord.y)
+                .checked_mul(usize_from_u32(self.width))
+                .and_then(|row| row.checked_add(usize_from_u32(coord.x)))
+            else {
+                return;
+            };
+            // Safe host callers may share a handle and target the very same pixel.
+            while self.writing.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                core::hint::spin_loop();
             }
+            // SAFETY: Construction validates width * height against the borrowed slice.
+            // The bounds above put idx in that slice and the lock excludes other stores.
+            unsafe { self.ptr.add(idx).write(color) };
+            self.writing.store(false, Ordering::Release);
         }
     }
 }
 
 impl Param for &Texture2dWrite {
     const KIND: Kind = Kind::Texture2dWrite;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EntryDesc, Kind, Out, ParamDesc, Slot, Stage, Table, Texture2d, Texture2dWrite, Thread,
+        check, layout, mip_chain_texels, sizes_slot,
+    };
+    use crate::usize_from_u32;
+    use crate::vec::Vec4;
+
+    #[test]
+    fn local_index_cannot_wrap_to_another_lane() {
+        use crate::vec::uvec3;
+        let zero = uvec3(0, 0, 0);
+        let thread = Thread::new_for_tests(zero, uvec3(1, 1, 0), zero);
+        assert_eq!(thread.local_index(uvec3(u32::MAX, 2, 1)), None);
+        assert_eq!(thread.local_index(uvec3(1, 2, 1)), None);
+        assert_eq!(thread.local_index(uvec3(2, 2, 0)), None);
+        assert_eq!(thread.local_index(uvec3(2, 2, 1)), Some(3));
+    }
+
+    #[test]
+    fn workgroup_volume_cannot_wrap_to_zero() {
+        assert!(check(&EntryDesc {
+            name: "oversized",
+            stage: Stage::Compute { x: 1 << 31, y: 1 << 31, z: 4 },
+            params: &[],
+            out: Out::Nothing,
+            sizes: None,
+        }).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_resource_sizes_and_exhausted_binding_tables() {
+        assert!(layout(["bad"], [Kind::Storage { stride: 0 }]).is_err());
+        assert!(layout(["s"; 17], [Kind::Sampler; 17]).is_err());
+        assert!(layout(["t"; 32], [Kind::Texture2d; 32]).is_err());
+        assert!(layout(["u"; 32], [Kind::Uniform { size: 4 }; 32]).is_err());
+    }
+
+    #[test]
+    fn sizes_slot_cannot_wrap_into_a_resource_slot() {
+        assert!(sizes_slot(&[ParamDesc {
+            name: "src",
+            kind: Kind::Storage { stride: 4 },
+            slot: Slot { table: Table::Buffer, index: u32::MAX },
+        }]).is_none());
+    }
+
+    #[test]
+    fn mip_chain_rejects_unrepresentable_offsets() {
+        assert_eq!(mip_chain_texels(u32::MAX, u32::MAX, 2), None);
+        assert_eq!(mip_chain_texels(1, 1, u32::MAX), Some(usize_from_u32(u32::MAX)));
+        assert!(Texture2d::from_rgba32f_mips(1, 1, 2, &[Vec4::splat(1.0)]).is_err());
+        let empty = Texture2d::from_rgba32f(2, 2, &[]);
+        assert_eq!(empty.load_texel(crate::vec::uvec2(0, 0)), Vec4::splat(0.0));
+    }
+
+    #[test]
+    fn shared_host_stores_publish_whole_texels() -> Result<(), &'static str> {
+        let mut pixels = [Vec4::splat(0.0); 2];
+        let texture = Texture2dWrite::from_rgba32f_mut(2, 1, &mut pixels)?;
+        std::thread::scope(|scope| {
+            let shared = &texture;
+            for value in [1.0, 2.0] {
+                scope.spawn(move || {
+                    for _ in 0..1024 {
+                        shared.as_ref().store(crate::vec::uvec2(1, 0), Vec4::splat(value));
+                    }
+                });
+            }
+        });
+        assert_eq!(pixels[0], Vec4::splat(0.0));
+        assert!(pixels[1] == Vec4::splat(1.0) || pixels[1] == Vec4::splat(2.0));
+        Ok(())
+    }
 }
 
 impl Param for &Sampler {

@@ -6,7 +6,7 @@ use blaze_build_script::pinned::TEMPO;
 use blaze_build_script::probe::Table;
 use blaze_build_script::probe_ask::{Ask, By, Verdict, answer, classify};
 use blaze_manifest::lock::LockId;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 use blaze_world::Side;
 use edition::PackageEdition;
@@ -32,10 +32,9 @@ fn t(s: &str) -> Text<'static> {
 /// One unit of package `name` (its own lock entry `package`), with `deps` by unit index.
 fn unit(package: u32, name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<u32>, links: Option<&str>) -> Unit<'static> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut d = Vec::with_capacity_in(deps.len(), alloc);
-    for u in deps {
-        d.push(UnitDep { name: t("dep"), unit: UnitId(*u) });
-    }
+    let d = with alloc = alloc {
+        blaze_unit_graph::Scratch::from_iter(deps.iter().map(|&u| UnitDep { name: t("dep"), unit: UnitId(u) }))
+    };
     Unit {
         package: LockId(package),
         name: t(name),
@@ -46,8 +45,8 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, deps: &[u32], build_s
         edition: PackageEdition::of_manifest("2021").expect("an edition"),
         crate_name: t(name),
         root: t("src/lib.rs"),
-        features: Vec::new_in(alloc),
-        cfg: Vec::new_in(alloc),
+        features: blaze_unit_graph::scratch(alloc),
+        cfg: blaze_unit_graph::scratch(alloc),
         deps: d,
         build_script: build_script.map(UnitId),
         links: links.map(t),
@@ -61,7 +60,7 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, deps: &[u32], build_s
 /// BEFORE the direct one (the work list pops the highest unit first).
 fn links_graph(a_reaches_c: bool) -> UnitGraph<'static> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut units = Vec::with_capacity_in(8, alloc);
+    let mut units = blaze_unit_graph::scratch(alloc);
     let a_deps: &[u32] = if a_reaches_c { &[4, 5, 6] } else { &[4, 6] };
     units.push(unit(0, "a", UnitKind::BuildScript, &[], None, None)); // 0
     units.push(unit(2, "c", UnitKind::BuildScript, &[], None, None)); // 1
@@ -71,7 +70,7 @@ fn links_graph(a_reaches_c: bool) -> UnitGraph<'static> {
     units.push(unit(2, "c", UnitKind::Lib, &[], Some(1), Some("c"))); // 5
     units.push(unit(3, "e", UnitKind::Lib, &[5], Some(7), None)); // 6
     units.push(unit(3, "e", UnitKind::BuildScript, &[], None, None)); // 7
-    UnitGraph { units, resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) }
+    UnitGraph { units, resolver: Resolver::V3, meta: blaze_unit_graph::scratch(alloc), left_out: blaze_unit_graph::scratch(alloc) }
 }
 
 /// D115 piece 3: the `Script` records a run Needs are its `links` closure: each direct `links`
@@ -198,6 +197,29 @@ fn scripts_a_native_runs_key_holds_the_sdks_version_not_its_folder() {
     assert!(!run_is_public(true, RanAs::Native), "native script records stay local");
     assert!(!run_is_public(false, RanAs::Native), "native script records stay local");
     println!("sdk keyed by version");
+}
+
+#[test]
+fn script_sources_change_with_the_darwin_tree_for_the_same_sdk_build() {
+    use blaze_ids::ContentId;
+    use super::{RanAs, darwin_parts};
+
+    let (_, id) = blaze_apple_sdk::identity_of(
+        r#"{"Version":"27.2"}"#,
+        "<key>ProductBuildVersion</key><string>26B118</string>",
+    ).expect("SDK metadata");
+    let keys = [
+        (ContentId([1; 32]), ContentId([2; 32]), RanAs::Native),
+        (ContentId([3; 32]), ContentId([4; 32]), RanAs::Native),
+    ];
+    let before = darwin_parts(keys.into_iter(), id, &"05".repeat(32));
+    let after = darwin_parts(keys.into_iter(), id, &"06".repeat(32));
+    assert_eq!(before.len(), keys.len());
+    assert_eq!(after.len(), keys.len());
+    for ((name, source), (next_name, next_source)) in before.iter().zip(after.iter()) {
+        assert_eq!(name, next_name);
+        assert_ne!(source, next_source);
+    }
 }
 
 /// Linux `NativeSysrootId::LinuxHost` keys native `Script` tasks by the 32-byte sysroot content

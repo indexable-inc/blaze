@@ -128,7 +128,7 @@ impl Pointers {
 /// The struct at `texts` resolved from `module` (in alloc).
 fn in_alloc<'n, S: NamesSource<'n>>(resolver: Paths<S>, module: LibKey, texts: &[&str]) -> Pointer {
     match resolver.path(module, false, texts, Ns::Type) {
-        Ok(found) if found.consumed as usize == texts.len() && found.kind == Kind::Struct => Pointer::At(found.key),
+        Ok(found) if blaze_own::blaze_int::idx(found.consumed) == texts.len() && found.kind == Kind::Struct => Pointer::At(found.key),
         Ok(_) => Pointer::Unknown("alloc's `rc::Rc` or `sync::Arc` names no struct"),
         Err(_) => Pointer::Unknown("alloc's `rc::Rc` or `sync::Arc` does not resolve"),
     }
@@ -196,7 +196,7 @@ pub fn classify<'n, S: NamesSource<'n>>(resolver: &Paths<S>, module: LibKey, poi
             Err(e) => return Err(e),
         };
         let Ok(found) = resolver.path(module, abs, &texts, Ns::Type) else { return Ok(Err(Unread::TypedReceiver)) };
-        if found.consumed as usize != texts.len() {
+        if blaze_own::blaze_int::idx(found.consumed) != texts.len() {
             // `Self::Ptr`, `T::Assoc`: a projection.
             return Ok(Err(Unread::TypedReceiver));
         }
@@ -205,7 +205,8 @@ pub fn classify<'n, S: NamesSource<'n>>(resolver: &Paths<S>, module: LibKey, poi
             Kind::Enum | Kind::Union | Kind::Builtin(_) | Kind::WideInt { .. } => return Ok(Ok(Receiver::Other)),
             // A type alias (its right-hand side is not read here), a trait (a bare trait
             // object), anything else.
-            _ => return Ok(Err(Unread::TypedReceiver)),
+            Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::Trait | Kind::TraitAlias
+            | Kind::TypeAlias | Kind::Variant { .. } | Kind::Macro | Kind::Other(_) => return Ok(Err(Unread::TypedReceiver)),
         }
         let which = pointers.which(found.key);
         match which {

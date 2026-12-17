@@ -394,10 +394,12 @@ fn parse_link_lib<'a>(package: &'a str, line: &'a str) -> Result<Request<'a>, Na
             _ => return Err(bad("the kind is not `static`, `dylib` or `framework` (Reference, items.extern.attributes.link)")),
         };
         for text in mods.into_iter().flat_map(|mods| mods.split(',')) {
-            let (on, modifier) = match (text.strip_prefix('+'), text.strip_prefix('-')) {
-                (Some(modifier), _) => (true, modifier),
-                (_, Some(modifier)) => (false, modifier),
-                _ => return Err(NativeError::UnknownModifier { package, text }),
+            let (on, modifier) = if let Some(modifier) = text.strip_prefix('+') {
+                (true, modifier)
+            } else if let Some(modifier) = text.strip_prefix('-') {
+                (false, modifier)
+            } else {
+                return Err(NativeError::UnknownModifier { package, text });
             };
             match modifier {
                 "whole-archive" => request.whole = on,
@@ -640,7 +642,11 @@ fn key_of(inputs: &NativeInputs<'_, '_>, line: &LinkLine<'_>, linked: &[Linked<'
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Bump, ContentId, Covariant, CrateLinks, CrateNative, InputKind, Library, LibraryKind,
+        Linked, Native, NativeError, NativeInputs, Origin, OutputsRef, Platform, ProducerId, Source,
+        Vec, libraries, link_line, mangled, native_key,
+    };
     use blaze_build_script::guarded::{GuardedString, GuardedVec};
     use blaze_build_script::instr::OutputLimits;
     use blaze_build_script::outputs::{CRequest, CState, FileLimits, Outputs};
@@ -708,7 +714,7 @@ mod tests {
     /// Prints `natives: a stub's install name moves the key; an unread stub is refused`.
     #[test]
     fn the_key_holds_each_stubs_install_name() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -752,7 +758,7 @@ mod tests {
     #[test]
     fn key_ignores_rust_bodies() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let producers = Producers::for_tests(b"natives");
@@ -776,15 +782,15 @@ mod tests {
     /// Prints `natives: roots of exact and plain names: ["__ZL9UUID_NULL", "_a", "_f"]`.
     #[test]
     fn exact_names_are_mangled_as_is_sorted_and_unique() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let names = ["\u{1}_f", "\u{1}__ZL9UUID_NULL", "a", "f"];
         let mut sorted = names;
         sorted.sort_unstable();
         let mac = mangled(Platform::MacosArm64, &sorted, bump).unwrap_or_else(|e| panic!("{e:?}"));
-        let mac: &[&[u8]; 3] = mac.try_into().expect("three distinct Mach-O roots");
-        let shown = mac.map(|name| core::str::from_utf8(name).expect("ASCII"));
+        let mac: &[&[u8]; 3] = crate::must_ok(mac.try_into(), "three distinct Mach-O roots");
+        let shown = mac.map(|name| crate::must_ok(core::str::from_utf8(name), "ASCII"));
         assert_eq!(shown, ["__ZL9UUID_NULL", "_a", "_f"]);
         let linux = mangled(Platform::LinuxArm64, &sorted, bump).unwrap_or_else(|e| panic!("{e:?}"));
         // An exact name is the symbol as written on every platform (bindgen writes the Mach-O
@@ -802,7 +808,7 @@ mod tests {
     /// Prints `natives: a record with deferred C requests is refused: 2 requests, first cc`.
     #[test]
     fn a_record_with_deferred_c_is_refused() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -841,7 +847,7 @@ mod tests {
     #[test]
     fn c_kzg_double_line_is_one_input() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -871,7 +877,7 @@ mod tests {
     #[test]
     fn search_outside_out_dir_refused() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -907,7 +913,7 @@ mod tests {
     #[test]
     fn pthread_arg_accepted_others_refused() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -950,7 +956,7 @@ mod tests {
     /// duplicate link request for the same outputs record still collapses into one input.
     #[test]
     fn two_versions_of_same_crate_keep_distinct_archives() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();

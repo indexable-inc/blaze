@@ -1,8 +1,9 @@
 //! `blaze-shell`: native macOS GUI shell library & application.
 //!
-//! All GPU-independent modules (`theme`, `blocks`, `prompt`, `editor`, `view`, `layout`,
-//! `rust_cell`, `host`) compile and are unit-tested on every platform without requiring Metal.
+//! Linux and macOS provide the POSIX process and socket APIs used by the runtime.
+//! The portable configuration parser lives in `blaze-shell-config`.
 
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 #![feature(register_tool)]
 #![register_tool(blaze)]
 
@@ -36,6 +37,296 @@ pub mod view;
 pub mod yazi;
 pub mod zoxide;
 
+use blaze_sys::posix::proc::{WaitFlags, wait_pid};
+
+/// Widen file limits in const contexts where From is unavailable.
+pub(crate) const fn usize_to_u64(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    let bytes = value.to_le_bytes();
+    #[cfg(target_pointer_width = "32")]
+    let bytes = {
+        let [a, b, c, d] = value.to_le_bytes();
+        [a, b, c, d, 0, 0, 0, 0]
+    };
+    u64::from_le_bytes(bytes)
+}
+
+pub(crate) fn u32_to_usize(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Truncate a nonnegative extent, saturating at the machine's index limit.
+pub(crate) fn pixel_count(value: impl Into<f64>) -> usize {
+    let value = value.into();
+    if value.is_nan() || value < 1.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    if exponent >= u64::from(usize::BITS) {
+        return usize::MAX;
+    }
+    // Restore the implicit one and shift the binary point to discard the fraction.
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let count = if exponent >= 52 {
+        significand << (exponent - 52)
+    } else {
+        significand >> (52 - exponent)
+    };
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
+/// Keep invalid or overflowing metrics out of the renderer.
+pub fn finite_f32(value: f64) -> f32 {
+    if value.is_nan() {
+        return 0.0;
+    }
+    let bits = value.to_bits();
+    let sign = if value.is_sign_negative() { 1u32 << 31 } else { 0 };
+    if value.abs() >= f64::from(f32::MAX) {
+        return f32::from_bits(sign | f32::MAX.to_bits());
+    }
+    let exponent = (bits >> 52) & 0x7ff;
+    // Below 2^-150 even the nearest subnormal rounds to signed zero.
+    if exponent < 873 {
+        return f32::from_bits(sign);
+    }
+    // Drop 29 bits for normals, up to 53 for subnormals. At an exact
+    // midpoint only an odd retained significand rounds up.
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let shift = 29 + 897u64.saturating_sub(exponent);
+    let half = 1u64 << (shift - 1);
+    let odd = (significand >> shift) & 1;
+    let rounded = (significand + half - 1 + odd) >> shift;
+    // The restored leading bit supplies one exponent unit, including carries.
+    let magnitude = (exponent.saturating_sub(897) << 23) + rounded;
+    f32::from_bits(sign | u32::try_from(magnitude).unwrap_or(f32::MAX.to_bits()))
+}
+
+/// All integer coordinates through 2^24 are represented exactly by f32.
+pub(crate) fn count_f32(value: usize) -> f32 {
+    let count = value.min(1 << f32::MANTISSA_DIGITS);
+    let [a, b, c, d, ..] = count.to_le_bytes();
+    f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
+}
+
+/// The worker closure owns this guard even when thread creation fails and
+/// drops the closure on the caller. Only a terminal status or ECHILD disarms it.
+struct PendingChild(Option<std::process::Child>, ChildScope);
+
+enum ChildScope {
+    Process,
+    Group,
+}
+
+/// Only signal the group while its leader remains unreaped, pinning its PID.
+fn signal_group(pid: u32, signal: i32) -> Result<(), blaze_sys::Errno> {
+    let Ok(group) = i32::try_from(pid) else {
+        return Err(blaze_sys::Errno::Inval);
+    };
+    if group <= 1 {
+        return Err(blaze_sys::Errno::Inval);
+    }
+    match blaze_sys::posix::signal::kill(-group, signal) {
+        Ok(()) | Err(blaze_sys::Errno::Srch) => Ok(()),
+        Err(errno) => Err(errno),
+    }
+}
+
+impl PendingChild {
+    fn wait_call<T>(
+        &mut self,
+        call: impl Fn(i32) -> Result<T, blaze_sys::Errno>,
+    ) -> std::io::Result<T> {
+        let Some(child) = &self.0 else {
+            return Err(std::io::Error::other("child already reaped"));
+        };
+        let pid = i32::try_from(child.id()).map_err(std::io::Error::other)?;
+        loop {
+            match call(pid) {
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(errno) => {
+                    if errno == blaze_sys::Errno::Child {
+                        self.0 = None;
+                    }
+                    return Err(std::io::Error::from_raw_os_error(i32::from(errno.raw())));
+                }
+                Ok(result) => return Ok(result),
+            }
+        }
+    }
+
+    /// Leave the leader waitable until the owner has finished signalling the group.
+    fn observe_exit(&mut self) -> std::io::Result<()> {
+        use blaze_sys::posix::proc::{Ended, wait_id};
+
+        let flags = WaitFlags::EXITED | WaitFlags::NO_WAIT;
+        let Some(status) = self.wait_call(|pid| wait_id(pid, flags))? else {
+            return Err(std::io::Error::other("blocking waitid returned no status"));
+        };
+        match status.ended {
+            Ended::Exited(_) | Ended::Signaled(_) => Ok(()),
+            Ended::Other(code, status) => Err(std::io::Error::other(
+                format!("unexpected waitid event {code} with status {status}"),
+            )),
+        }
+    }
+
+    fn poll(&mut self, flags: WaitFlags) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+
+        loop {
+            match self.wait_call(|pid| wait_pid(pid, flags))? {
+                None => return Ok(None),
+                Some((_, status)) => {
+                    // A traced stop must not become a cached Child::wait result.
+                    if status.exit_code().is_some() || status.signal().is_some() {
+                        self.0 = None;
+                        return Ok(Some(std::process::ExitStatus::from_raw(status.0)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.poll(WaitFlags::NONE)?.ok_or_else(|| std::io::Error::other("blocking wait returned no status"))
+    }
+}
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        use std::io::Write;
+
+        if let Some(child) = &mut self.0 {
+            let pid = child.id();
+            if let ChildScope::Group = self.1 {
+                if let Err(e) = signal_group(pid, blaze_sys::posix::signal::SIGKILL) {
+                    let _ = writeln!(std::io::stderr(), "blaze-shell: failed stopping group {pid}: {e:?}");
+                }
+            }
+            if let Err(e) = child.kill() {
+                let _ = writeln!(std::io::stderr(), "blaze-shell: failed stopping child {pid}: {e}");
+            }
+            if let Err(e) = self.wait() {
+                let _ = writeln!(std::io::stderr(), "blaze-shell: failed reaping child {pid}: {e}");
+            }
+        }
+    }
+}
+
+/// Run a command with inherited or null stdout and stderr until it exits.
+/// Close piped stdin immediately. This wait does not drain output pipes.
+pub fn run_to_exit(command: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = command.spawn()?;
+    drop(child.stdin.take());
+    PendingChild(Some(child), ChildScope::Process).wait()
+}
+
+#[derive(Clone, Copy)]
+enum CaptureLimit {
+    Prefix(usize),
+    Complete(usize),
+}
+
+/// Poll both streams and child exit under one deadline, even when a descendant
+/// keeps an output descriptor open. Only the parent's endpoints are nonblocking.
+fn capture_command(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    limit: CaptureLimit,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{self, ErrorKind, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let (stdout, out_writer) = UnixStream::pair()?;
+    let (stderr, err_writer) = UnixStream::pair()?;
+    stdout.set_nonblocking(true)?;
+    stderr.set_nonblocking(true)?;
+    command.stdout(Stdio::from(OwnedFd::from(out_writer)));
+    command.stderr(Stdio::from(OwnedFd::from(err_writer)));
+    command.process_group(0);
+    let mut process = command.spawn()?;
+    drop(process.stdin.take());
+    let mut child = PendingChild(Some(process), ChildScope::Group);
+    drop(command); // Release our copies of both writers before waiting for EOF.
+
+    let mut streams = [Some(stdout), Some(stderr)];
+    let mut data = [Vec::new(), Vec::new()];
+    let mut buf = [0u8; 16384];
+    let result = (|| {
+        loop {
+            if start.elapsed() >= timeout {
+                return Err(io::Error::new(ErrorKind::TimedOut, "child output timed out"));
+            }
+            let mut progress = false;
+            for (stream, bytes) in streams.iter_mut().zip(data.iter_mut()) {
+                let Some(reader) = stream.as_mut() else { continue };
+                match reader.read(&mut buf) {
+                    Ok(0) => *stream = None,
+                    Ok(n) => {
+                        progress = true;
+                        let max = match limit {
+                            CaptureLimit::Complete(max) => {
+                                if n > max.saturating_sub(bytes.len()) {
+                                    return Err(io::Error::new(
+                                        ErrorKind::InvalidData,
+                                        format!("child output exceeded {max} bytes per stream"),
+                                    ));
+                                }
+                                max
+                            }
+                            CaptureLimit::Prefix(max) => max,
+                        };
+                        let keep = n.min(max.saturating_sub(bytes.len()));
+                        let chunk = buf.get(..keep).ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidData, "invalid child output read length")
+                        })?;
+                        bytes.extend_from_slice(chunk);
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // Keep the leader waitable while descendants hold either writer.
+            // On timeout or overflow its PID still identifies our group.
+            if streams.iter().all(Option::is_none) {
+                if let Some(exit) = child.poll(WaitFlags::NO_HANG)? {
+                    return Ok(exit);
+                }
+            }
+            if !progress {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    })();
+    if let Some(process) = &mut child.0 {
+        drop(streams);
+        if let Err(e) = signal_group(process.id(), blaze_sys::posix::signal::SIGKILL) {
+            eprintln!("blaze-shell: failed stopping capture group {}: {e:?}", process.id());
+        }
+        if let Err(e) = process.kill() {
+            let id = process.id();
+            eprintln!("blaze-shell: failed stopping child {id}: {e}");
+            // A failed kill does not imply exit. Keep the deadline on the caller.
+            let _reaper = std::thread::Builder::new().spawn(move || {
+                if let Err(error) = child.wait() {
+                    eprintln!("blaze-shell: failed reaping child {id}: {error}");
+                }
+            })?;
+        } else {
+            child.wait()?;
+        }
+    }
+    let [stdout, stderr] = data;
+    Ok(std::process::Output { status: result?, stdout, stderr })
+}
+
 /// Stable sorting preserves every owner, even if the comparator panics.
 fn sort_owned_rows<T>(
     #[blaze::consumes] rows: &mut [T],
@@ -68,6 +359,32 @@ mod tests {
     use crate::prompt::{PromptInfo, abbreviate_home, read_git_head};
     use crate::rust_cell::{CELL_JSON_SENTINEL, synthesize_cell_source};
     use crate::view::{CellMetrics, HitAction};
+
+    #[test]
+    fn complete_capture_rejects_overflow_in_either_stream() {
+        for script in ["printf abc", "printf abc >&2"] {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let Err(error) = super::capture_command(
+                command,
+                std::time::Duration::from_secs(2),
+                super::CaptureLimit::Complete(2),
+            ) else { panic!("expected output overflow") };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn inherited_output_descriptor_cannot_extend_deadline() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "sleep 1 & exit 0"]);
+        let Err(error) = super::capture_command(
+            command,
+            std::time::Duration::from_millis(100),
+            super::CaptureLimit::Complete(32),
+        ) else { panic!("expected capture timeout") };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     fn layout_input<'a>(
         store: &'a BlockStore,
@@ -104,7 +421,9 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("blaze-shell-test-{tag}-{nanos}"));
-        fs::create_dir_all(&dir).expect("create temp test dir");
+        if let Err(error) = fs::create_dir_all(&dir) {
+            panic!("create test directory: {error}");
+        }
         dir
     }
 
@@ -119,11 +438,11 @@ mod tests {
         let mut table = Table::from_col_names(&["name", "size", "meta"], alloc);
         for i in 0..30 {
             let mut nested = Record::new(alloc);
-            nested.insert_str("idx", Value::Int(i as i64));
+            nested.insert_str("idx", Value::Int(i));
             nested.insert_str("ok", Value::Bool(true));
             table.push_row_values(&[
                 Value::string(&format!("file_{i}.rs"), alloc),
-                Value::Size(Bytes((i as i64 + 1) * 1024)),
+                Value::Size(Bytes((i + 1) * 1024)),
                 Value::Record(nested),
             ]);
         }
@@ -137,7 +456,7 @@ mod tests {
             0,
             BlockBody::Value(Value::Table(table)),
         );
-        assert!(store.block(tbl_id).unwrap().folded, "30-row table should start folded");
+        assert!(store.block(tbl_id).is_some_and(|block| block.folded), "30-row table should start folded");
 
         // 2. Add a Record block.
         let mut rec = Record::new(alloc);
@@ -265,12 +584,13 @@ mod tests {
         store.set_active_state(s2.fork());
 
         // Fork from historical block `b1`: should have only [b1], `x == 10`, and no `y`!
-        let fork_branch = store
-            .fork_from_block(b1, Some("exp"))
-            .expect("fork from block 1");
+        let Some(fork_branch) = store
+            .fork_from_block(b1, Some("exp")) else {
+            panic!("fork from block 1");
+        };
         assert_eq!(store.active_branch_id(), fork_branch);
         assert_eq!(store.active_blocks().len(), 1);
-        assert_eq!(store.active_state().get_var("x").unwrap().value, Value::Int(10));
+        assert_eq!(store.active_state().get_var("x").map(|slot| &slot.value), Some(&Value::Int(10)));
         assert!(store.active_state().get_var("y").is_none());
 
         // Mutating the forked branch must NOT affect `main`.
@@ -280,8 +600,8 @@ mod tests {
 
         assert!(store.switch_branch(main_branch));
         assert_eq!(store.active_blocks().len(), 2);
-        assert_eq!(store.active_state().get_var("x").unwrap().value, Value::Int(99));
-        assert_eq!(store.active_state().get_var("y").unwrap().value, Value::Int(200));
+        assert_eq!(store.active_state().get_var("x").map(|slot| &slot.value), Some(&Value::Int(99)));
+        assert_eq!(store.active_state().get_var("y").map(|slot| &slot.value), Some(&Value::Int(200)));
         assert!(store.active_state().get_var("z").is_none());
     }
 
@@ -349,30 +669,49 @@ mod tests {
 
         // Normal `.git/HEAD` directory.
         let repo = make_temp_dir("git-normal");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/blaze-shell\n").unwrap();
+        if let Err(error) = fs::create_dir_all(repo.join(".git")) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/blaze-shell\n") {
+            panic!("write test fixture: {error}");
+        }
         let nested = repo.join("crates/blaze-shell");
-        fs::create_dir_all(&nested).unwrap();
-        let head = read_git_head(nested.to_str().unwrap()).expect("normal git head");
+        if let Err(error) = fs::create_dir_all(&nested) {
+            panic!("create test directory: {error}");
+        }
+        let Some(nested_path) = nested.to_str() else { panic!("non-UTF-8 test path") };
+        let Some(head) = read_git_head(nested_path) else {
+            panic!("normal git head");
+        };
         assert_eq!(head.label, "feat/blaze-shell");
         assert!(!head.detached);
 
         // Detached HEAD hash.
-        fs::write(repo.join(".git/HEAD"), "a1b2c3d4e5f678901234567890abcdef12345678\n").unwrap();
-        let detached = read_git_head(nested.to_str().unwrap()).expect("detached head");
+        if let Err(error) = fs::write(repo.join(".git/HEAD"), "a1b2c3d4e5f678901234567890abcdef12345678\n") {
+            panic!("write test fixture: {error}");
+        }
+        let Some(detached) = read_git_head(nested_path) else {
+            panic!("detached head");
+        };
         assert_eq!(detached.label, "a1b2c3d");
         assert!(detached.detached);
 
         // Git worktree where `.git` is a file pointing to `gitdir: ...`.
         let wt_gitdir = make_temp_dir("git-wt-dir");
-        fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/worktree-branch\n").unwrap();
+        if let Err(error) = fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/worktree-branch\n") {
+            panic!("write test fixture: {error}");
+        }
         let wt_root = make_temp_dir("git-wt-root");
-        fs::write(
+        if let Err(error) = fs::write(
             wt_root.join(".git"),
             format!("gitdir: {}\n", wt_gitdir.display()),
-        )
-        .unwrap();
-        let wt_head = read_git_head(wt_root.to_str().unwrap()).expect("worktree git head");
+        ) {
+            panic!("write test fixture: {error}");
+        }
+        let Some(wt_path) = wt_root.to_str() else { panic!("non-UTF-8 worktree path") };
+        let Some(wt_head) = read_git_head(wt_path) else {
+            panic!("worktree git head");
+        };
         assert_eq!(wt_head.label, "worktree-branch");
         assert!(!wt_head.detached);
 
@@ -411,8 +750,8 @@ mod tests {
                 Some(Err(e)) => panic!("vendored svg `{name}` does not parse: {}", blaze_text::Shown(e)),
                 None => panic!("missing vendored svg `{name}`"),
             };
-            assert!(art.view[2] > 0.0 && art.view[3] > 0.0, "empty viewBox for `{name}`");
-            assert!(!art.layers.is_empty(), "no vector layers parsed for `{name}`");
+            assert!(art.inner().view[2] > 0.0 && art.inner().view[3] > 0.0, "empty viewBox for `{name}`");
+            assert!(!art.inner().layers.is_empty(), "no vector layers parsed for `{name}`");
         }
         assert_eq!(icon_name_for_file("crates", Some("dir")), "folder_macos");
         assert_eq!(icon_name_for_file("target", Some("dir")), "folder_target");
@@ -656,7 +995,7 @@ mod tests {
             in_session: false,
         });
         ed.start_reverse_search_for("hydra", "/Volumes/Projects/blaze");
-        assert_eq!(ed.reverse_search.as_ref().unwrap().scope, HistoryScope::Global);
+        assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Global));
         ed.reverse_search_push('b');
         ed.reverse_search_push('v');
         ed.reverse_search_push('i');
@@ -666,11 +1005,11 @@ mod tests {
             Some("blaze test -p blaze-vim")
         );
         ed.reverse_search_cycle_scope();
-        assert_eq!(ed.reverse_search.as_ref().unwrap().scope, HistoryScope::Host);
+        assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Host));
         ed.reverse_search_cycle_scope();
-        assert_eq!(ed.reverse_search.as_ref().unwrap().scope, HistoryScope::Directory);
+        assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Directory));
         ed.reverse_search_cycle_scope();
-        assert_eq!(ed.reverse_search.as_ref().unwrap().scope, HistoryScope::Session);
+        assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Session));
     }
 
     #[test]
@@ -741,12 +1080,15 @@ mod tests {
 
         // 2. Context-aware SSH completion powered by sans-IO `blaze-ssh`!
         let home = make_temp_dir("ssh-comp");
-        fs::create_dir_all(home.join(".ssh")).unwrap();
-        fs::write(
+        if let Err(error) = fs::create_dir_all(home.join(".ssh")) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::write(
             home.join(".ssh/config"),
             "Host blaze-vm\n  HostName 10.0.0.42\n  User builder\n  Port 2222\n",
-        )
-        .unwrap();
+        ) {
+            panic!("write test fixture: {error}");
+        }
         let alloc = blaze_own::testing::heap().alloc();
         let home_str = home.to_string_lossy().into_owned();
         let state = EngineState::new(&home_str, &[("HOME", &home_str)], alloc);
@@ -762,7 +1104,7 @@ mod tests {
         for i in 0..24 {
             t.push_row_values(&[
                 Value::string(&format!("f{i:02}.rs"), alloc),
-                Value::Size(Bytes((i as i64 + 1) * 100)),
+                Value::Size(Bytes((i + 1) * 100)),
             ]);
         }
         let bid = store.record_block(
@@ -784,9 +1126,9 @@ mod tests {
             "expected clickable sort header for `size`"
         );
         assert!(store.toggle_table_sort(bid, 1));
-        assert_eq!(store.block(bid).unwrap().table_sort, Some((1, true)));
+        assert_eq!(store.block(bid).and_then(|block| block.table_sort), Some((1, true)));
         assert!(store.toggle_table_sort(bid, 1));
-        assert_eq!(store.block(bid).unwrap().table_sort, Some((1, false)));
+        assert_eq!(store.block(bid).and_then(|block| block.table_sort), Some((1, false)));
     }
 
     #[test]
@@ -837,7 +1179,7 @@ mod tests {
         zo.extend_from_slice(&3u32.to_le_bytes());
         zo.extend_from_slice(&1u64.to_le_bytes());
         let p = b"/tmp/hello-world";
-        zo.extend_from_slice(&(p.len() as u64).to_le_bytes());
+        zo.extend_from_slice(&super::usize_to_u64(p.len()).to_le_bytes());
         zo.extend_from_slice(p);
         zo.extend_from_slice(&142.0f64.to_le_bytes());
         zo.extend_from_slice(&1_732_500_000i64.to_le_bytes());
@@ -851,7 +1193,9 @@ mod tests {
         let state = EngineState::new("/tmp", &[], alloc);
         let store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
-        let mut term = Terminal::new_in(VtOpts::new(40, 12, 1 << 16), alloc).unwrap();
+        let Ok(mut term) = Terminal::new_in(VtOpts::new(40, 12, 1 << 16), alloc) else {
+            panic!("terminal allocation failed");
+        };
         term.feed("█▛▜▙▟─│┌┐└┘".as_bytes());
         let scene = layout_fullscreen_terminal(
             &term,
@@ -906,14 +1250,16 @@ mod tests {
     fn narrow_viewport_layouts_never_panic() {
         let alloc = blaze_own::testing::heap().alloc();
         let dir = make_temp_dir("narrow-vp");
-        fs::write(
+        if let Err(error) = fs::write(
             dir.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        let state = EngineState::new(dir.to_str().unwrap(), &[("HOME", "/tmp")], alloc);
+        ) {
+            panic!("write test fixture: {error}");
+        }
+        let Some(cwd) = dir.to_str() else { panic!("non-UTF-8 viewport path") };
+        let state = EngineState::new(cwd, &[("HOME", "/tmp")], alloc);
         let store = BlockStore::new(state.fork());
-        let prompt = PromptInfo::from_cwd(dir.to_str().unwrap(), "/tmp", 0, 0);
+        let prompt = PromptInfo::from_cwd(cwd, "/tmp", 0, 0);
         let editor = Editor::new();
 
         let mut yazi = crate::yazi::YaziState::open(&dir);
@@ -972,12 +1318,24 @@ mod tests {
     #[test]
     fn dir_hover_preview_has_rich_svg_icons_and_sniff_metadata() {
         let dir = make_temp_dir("dir-hover");
-        fs::create_dir_all(dir.join("node_modules")).unwrap();
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("package.json"), r#"{"name":"site"}"#).unwrap();
-        fs::write(dir.join("bun.lock"), "{}").unwrap();
-        fs::write(dir.join("README.md"), "# Site\n").unwrap();
-        fs::write(dir.join(".env"), "KEY=1\n").unwrap();
+        if let Err(error) = fs::create_dir_all(dir.join("node_modules")) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::create_dir_all(dir.join("src")) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::write(dir.join("package.json"), r#"{"name":"site"}"#) {
+            panic!("write test fixture: {error}");
+        }
+        if let Err(error) = fs::write(dir.join("bun.lock"), "{}") {
+            panic!("write test fixture: {error}");
+        }
+        if let Err(error) = fs::write(dir.join("README.md"), "# Site\n") {
+            panic!("write test fixture: {error}");
+        }
+        if let Err(error) = fs::write(dir.join(".env"), "KEY=1\n") {
+            panic!("write test fixture: {error}");
+        }
 
         let kind = crate::yazi::load_hover_preview(&dir, "site/", None, 16);
         match kind {
@@ -986,14 +1344,20 @@ mod tests {
                 assert!(meta.contains("2 dirs") && meta.contains("3 files"), "got {meta}");
                 assert_eq!(total_items, 5);
                 assert_eq!(hidden_count, 1);
-                let nm = entries.iter().find(|e| e.name == "node_modules").unwrap();
+                let Some(nm) = entries.iter().find(|e| e.name == "node_modules") else {
+                    panic!("missing node_modules");
+                };
                 assert_eq!(nm.icon, "folder_target");
                 assert!(nm.muted);
                 assert_eq!(nm.kind_label, "Build output");
-                let pkg = entries.iter().find(|e| e.name == "package.json").unwrap();
+                let Some(pkg) = entries.iter().find(|e| e.name == "package.json") else {
+                    panic!("missing package.json");
+                };
                 assert_eq!(pkg.icon, "json_dark");
                 assert!(!pkg.size_label.is_empty());
-                let md = entries.iter().find(|e| e.name == "README.md").unwrap();
+                let Some(md) = entries.iter().find(|e| e.name == "README.md") else {
+                    panic!("missing README.md");
+                };
                 assert_eq!(md.icon, "markdown_dark");
             }
             other => panic!("expected HoverKind::DirPreview, got {other:?}"),
@@ -1046,12 +1410,13 @@ mod tests {
 
         // Deterministic 120-step fuzz verifying zero overlap & focused-pane invariant at narrow & wide sizes.
         let mut rng: u64 = 0x5EED_CAFE_1234_5678;
-        let mut next_u32 = || {
+        let mut next_index = || {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (rng >> 32) as u32
+            let Ok(index) = usize::try_from(rng >> 32) else { panic!("index exceeds usize") };
+            index
         };
         for _ in 0..120 {
-            let op = next_u32() % 10;
+            let op = next_index() % 10;
             match op {
                 0 if wm.active_tab().root.leaf_count() < 6 => {
                     let _ = wm.split_focused(SplitAxis::Vertical);
@@ -1063,12 +1428,12 @@ mod tests {
                     let _ = wm.new_tab();
                 }
                 3 => {
-                    let slot = (next_u32() as usize % 9) + 1;
+                    let slot = (next_index() % 9) + 1;
                     let _ = wm.select_tab_slot(slot);
                 }
                 4 => {
                     let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down]
-                        [(next_u32() % 4) as usize];
+                        [next_index() % 4];
                     let _ = wm.focus_direction(dir, area.into(), 2.0);
                 }
                 5 => {
@@ -1076,7 +1441,7 @@ mod tests {
                 }
                 6 => {
                     let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down]
-                        [(next_u32() % 4) as usize];
+                        [next_index() % 4];
                     let _ = wm.nudge_focused_split(dir, 0.08);
                 }
                 7 => wm.equalize_splits(),
@@ -1183,7 +1548,9 @@ mod tests {
             0,
             BlockBody::Value(Value::Nothing),
         );
-        let f1 = forked_store.fork_from_block(b1, Some("fork-1")).expect("fork-1");
+        let Some(f1) = forked_store.fork_from_block(b1, Some("fork-1")) else {
+            panic!("fork-1");
+        };
         let b2 = forked_store.record_block(
             "blaze check".to_owned(),
             prompt.clone(),
@@ -1194,7 +1561,9 @@ mod tests {
             0,
             BlockBody::Value(Value::Nothing),
         );
-        let f2 = forked_store.fork_from_block(b2, Some("fork-2")).expect("fork-2");
+        let Some(f2) = forked_store.fork_from_block(b2, Some("fork-2")) else {
+            panic!("fork-2");
+        };
         let tree = crate::layout::collect_branch_tree(&forked_store);
         assert_eq!(tree.len(), 3);
         assert_eq!((tree[0].depth, tree[1].depth, tree[2].depth), (0, 1, 2));
@@ -1286,7 +1655,9 @@ mod tests {
         if !readme.is_file() {
             return;
         }
-        let content = fs::read_to_string(&readme).expect("read README.md");
+        let Ok(content) = fs::read_to_string(&readme) else {
+            panic!("read README.md");
+        };
         let alloc = blaze_own::testing::heap().alloc();
         let cwd = root.to_string_lossy().into_owned();
         let state = EngineState::new(&cwd, &[], alloc);
@@ -1316,7 +1687,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut last_h = 0.0f32;
         for i in 0..80 {
-            let vw = 520.0 + (i as f32) * 10.0;
+            let vw = 520.0 + crate::count_f32(i) * 10.0;
             let sc = build_scene(&LayoutInput {
                 metrics: m,
                 now_ns: 0,
@@ -1347,8 +1718,9 @@ mod tests {
             ("target".to_owned(), true),
             (".git".to_owned(), true),
         ];
-        let statuses = crate::prompt::git_ls_entry_statuses(&root, &entries, None)
-            .expect("expected git statuses inside repo");
+        let Some(statuses) = crate::prompt::git_ls_entry_statuses(&root, &entries, None) else {
+            panic!("expected git statuses inside repo");
+        };
         assert_eq!(statuses.len(), 4);
         assert_ne!(statuses[0], crate::prompt::GitFileStatus::Ignored);
         assert_ne!(statuses[0], crate::prompt::GitFileStatus::Untracked);
@@ -1400,29 +1772,38 @@ symbol = "👋🌎"
 "~/Projects/blaze" = "🔥"
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let cfg = crate::config::UserConfig::parse_in(toml, alloc);
-        let h_local = cfg.resolve_host("hydra", false).expect("local host");
+        let Ok(cfg) = crate::config::UserConfig::parse_in(toml, alloc) else {
+            panic!("valid host configuration");
+        };
+        let Some(h_local) = cfg.resolve_host("hydra", false) else {
+            panic!("local host");
+        };
         assert_eq!(h_local.symbol_str(), Some("🦑"));
         assert_eq!(h_local.label_str(), Some(""));
 
-        let h_prod = cfg.resolve_host("prod", true).expect("prod host");
+        let Some(h_prod) = cfg.resolve_host("prod", true) else {
+            panic!("prod host");
+        };
         assert_eq!(h_prod.symbol_str(), Some("⚡"));
         assert_eq!(h_prod.label_str(), Some("prod-gpu"));
 
         // Exact match AND nested subdir prefix match both inherit `👋🌎`!
-        let p_exact = cfg
-            .resolve_project("/Volumes/Projects/tmp/hello-world", "/Users/test")
-            .expect("exact project match");
+        let Some(p_exact) = cfg
+            .resolve_project("/Volumes/Projects/tmp/hello-world", "/Users/test") else {
+            panic!("exact project match");
+        };
         assert_eq!(p_exact.symbol_str(), Some("👋🌎"));
-        let p_sub = cfg
-            .resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/test")
-            .expect("subdir prefix match");
+        let Some(p_sub) = cfg
+            .resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/test") else {
+            panic!("subdir prefix match");
+        };
         assert_eq!(p_sub.symbol_str(), Some("👋🌎"));
 
         // Tilde shorthand rule works too!
-        let p_tilde = cfg
-            .resolve_project("/Users/test/Projects/blaze/crates", "/Users/test")
-            .expect("tilde shorthand match");
+        let Some(p_tilde) = cfg
+            .resolve_project("/Users/test/Projects/blaze/crates", "/Users/test") else {
+            panic!("tilde shorthand match");
+        };
         assert_eq!(p_tilde.symbol_str(), Some("🔥"));
 
         assert_eq!(crate::config::symbol_cluster_count("🦑"), 1);

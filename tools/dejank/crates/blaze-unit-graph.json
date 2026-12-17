@@ -1,0 +1,209 @@
+{
+  "crate": "blaze-unit-graph",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 6,
+  "last_pr": 4193,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P1",
+      "summary": "Harden dependency cycle rejection, Resolver 2/3 host dev-feature isolation, weak CLI features, singleton version-req checks, cfg_matrix SAT soundness, and deterministic git selection",
+      "mechanism": "Added iterative DFS cycle rejection for normal/build deps (preserving valid dev back-edges), isolated selected-member dev features from host builds in Resolver 2/3, fixed weak CLI features and deferred activation indexing, enforced version requirements on single-candidate lock lookups, fixed cfg_matrix SAT soundness and quadratic pruning, and eliminated lookup-order-dependent git selection and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-unit-graph/src/cfg_matrix.rs",
+        "crates/blaze-unit-graph/src/implicit.rs",
+        "crates/blaze-unit-graph/src/input.rs",
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3911,
+      "lane": "H57",
+      "severity": "P1",
+      "summary": "Eliminate quadratic lock disambiguation over large same-name candidate groups while preserving deterministic tie-breaking and workspace default-features semantics",
+      "mechanism": "Added parent-local sorted source and semver range indexes, per-entry resolution decision caches, dependency alias indexing, git patch provenance indexing, and nested git package version indexing in resolve.rs and sources.rs, plus removed linear scans in record.rs; preserved exact deterministic ambiguity/tie-breaking, singleton semver checks, and workspace default-features fixture semantics with large-group and differential regressions.",
+      "files": [
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3940,
+      "lane": "H80",
+      "severity": "P1",
+      "summary": "Preserve Git reference/checkout isolation, omitted-req prerelease exclusion, scriptless build-dep isolation, Resolver-1 host script deduplication, and v4 cache domain bump",
+      "mechanism": "Retained and matched Git branch/tag/rev references across input lowering and lock selection, constrained Git path sibling resolution to the parent repository/reference/commit, prevented skipped Git sources from borrowing planned records by shared commit ID, enforced VersionReq::star_in on omitted registry requirements, excluded build deps without build scripts in Resolver 2/3, deduplicated Resolver 1 host build scripts, and advanced record.rs cache domain from v3 to v4.",
+      "files": [
+        "crates/blaze-unit-graph/src/input.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3975,
+      "lane": "H107",
+      "severity": "P1",
+      "summary": "Align 40/64-hex Git OID validation, file: URL normalization, and panic-free SHA-256 pack-store error handling",
+      "mechanism": "Validated and canonicalized direct package Git URLs and full 40/64-hex rev OIDs in resolve.rs::prepare_git using blaze_manifest::lock::{git_url, is_git_oid}, prevented failed member() recordings from mutating member flags, and replaced expect() panics in sources.rs::StoreSources::new and locate_inner with typed SourceError::Plan errors when SHA-256 commits hit the SHA-1 pack store.",
+      "files": [
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4010,
+      "lane": "H142",
+      "severity": "P1",
+      "summary": "Migrate cfg_matrix to arena-backed cfg::parse_cfg for escaped string literals, enforce deny(unsafe_code) with Miri safety proof, and close remaining Stage-0 finite-enum wildcards",
+      "mechanism": "Switched cfg_matrix.rs from cfg::parse to blaze_cond::cfg::parse_cfg with guarded O(N log N) owned-atom universe sorting/deduplication, 32 KiB stack parse arena, and CfgSlice::satisfies parity fallback; enforced #![deny(unsafe_code)] with scoped #[expect(unsafe_code)] and strengthened Miri/ZST safety proof on Scratch::into_vec; eliminated remaining finite-enum wildcards in record.rs.",
+      "files": [
+        "crates/blaze-unit-graph/src/cfg_matrix.rs",
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/record.rs"
+      ]
+    },
+    {
+      "pr": 4058,
+      "lane": "H177",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics, truncating conversions, and unchecked indexing across unit-graph resolution, CNF cfg_matrix, record codec, and pack sources",
+      "mechanism": "Removed internal expect() calls and unchecked indexing/narrowing in lib.rs, resolve.rs, cfg_matrix.rs, record.rs, record/resolution.rs, and sources.rs; checked lock IDs, UTF-8 boundaries, record lengths/offsets/references, CNF clause/variable/stack bounds, dangling dependency edges, and fallible allocations while preserving #![no_std], #![deny(unsafe_code)], and Stage-0 hygiene.",
+      "files": [
+        "crates/blaze-unit-graph/src/cfg_matrix.rs",
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/record/resolution.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs"
+      ]
+    },
+    {
+      "pr": 4088,
+      "lane": "H226",
+      "severity": "P1",
+      "summary": "Bound repeated feature expansion and validate package-relative unit roots",
+      "mechanism": "Deduplicate roots and CLI requests, index batched requests and expand each dependency request once per node, keeping weak and strong activation distinct. Treat the right side of a slash as one child feature. Sort and deduplicate target and dependency feature lists. Check unit roots during encode, decode and scan, and advance the source digest domain to v5 while retaining BUG5.",
+      "files": [
+        "crates/blaze-unit-graph/src/extra.rs",
+        "crates/blaze-unit-graph/src/input.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H291",
+      "severity": "P1",
+      "summary": "Check cfg and feature ordering with adjacent windows on Stage-0",
+      "mechanism": "Require strictly increasing platform and unit cfg atoms. Allow equal feature names, comparing owned names as string views. Search unsorted owned names linearly and sort unsorted borrowed names in scratch before binary search.",
+      "files": [
+        "crates/blaze-unit-graph/src/record.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H358",
+      "severity": "P2",
+      "summary": "Preserve cfg planner, resolution and manifest errors and replace the test vector macro",
+      "mechanism": "Propagate allocation and index causes, including refused copyable pushes, while releasing refused owning values with their grant. Report Git lookup positions and manifest UTF-8 errors. Distinguish oversized record allocations and report invalid text at the offending byte. Share version formatting and collect fixture arrays through a plain function.",
+      "files": [
+        "crates/blaze-unit-graph/src/cfg_matrix.rs",
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs",
+        "crates/blaze-unit-graph/src/tests/dev_unify.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H398",
+      "severity": "P2",
+      "summary": "Report resolver allocation refusals and use guarded capability vectors for temporary columns",
+      "mechanism": "Keep sorted lock IDs, root candidates, unit ordering, remapping and metadata IDs in cap::Vec under LinearGuard. Propagate allocation failures from dependency caches, the feature worklist and bitsets, weak requests, unit discovery, Git query rebuilding and crate-name conversion. Exercise a refused feature word and retry.",
+      "files": [
+        "crates/blaze-unit-graph/src/resolve.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H494",
+      "severity": "P2",
+      "summary": "Validate lock transfers and feature definitions before caching package facts.",
+      "mechanism": "Reject incompatible lock tables, mismatched names and duplicate features. Sort supplied definitions before binary lookup. Test conflicting identities, self and build cycles, a cycle reached through a dev dependency, and reversed diamonds with cyclic features, dep:foo and foo?/simd.",
+      "files": [
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace 15 format_in! calls in graph inputs and sources.",
+      "mechanism": "Use blaze_own::text::format with core::format_args! and preserve each allocator expression.",
+      "files": [
+        "crates/blaze-unit-graph/src/input.rs",
+        "crates/blaze-unit-graph/src/sources.rs"
+      ]
+    },
+    {
+      "lane": "H524",
+      "severity": "P2",
+      "summary": "Select the capability prelude by edition and unit kind, and clean up test fixtures.",
+      "mechanism": "Expose const predicates without changing Implicit fields. Use explicit imports, caller-tracked assertions and allocator-owned formatting.",
+      "files": [
+        "crates/blaze-unit-graph/src/cfg_matrix.rs",
+        "crates/blaze-unit-graph/src/implicit.rs",
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs",
+        "crates/blaze-unit-graph/src/tests/order.rs",
+        "crates/blaze-unit-graph/src/tests/source.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The no_std resolver and record codec share cap::Vec-backed scratch columns. Scratch::into_vec transfers a buffer to blaze-own with its original grant in one documented unsafe block."
+  },
+  "conclusions": [
+    "H557 Scoped solver and resolver scratch, record scans and test strings through allocation failures and unwinding. Partial matrices retain ownership of nested atoms, models and slices until transfer.",
+    "Normal/build dependency cycles are rejected iteratively while preserving valid dev-dep cycles, and Resolver 2/3 isolates dev features from host/proc-macro units (#3890).",
+    "Lock disambiguation over large same-name candidate groups uses sorted (name, version)/(name, source) and parent-local semver/source indexes with cached decisions and preserved deterministic tie-breaking (#3911).",
+    "Workspace default-features fixture semantics and singleton version-requirement checks are preserved and covered by regression tests (#3801, #3890, #3911).",
+    "Cross-crate tuple audit with blaze-manifest and blaze-audit (#3940, #3975) hardened Git reference/checkout isolation, 40/64-hex Git OID & file: URL canonicalization, panic-free SHA-256 store refusal, skipped-source record isolation, omitted-requirement prerelease exclusion, scriptless build-dep isolation, Resolver-1 host build-script deduplication, and v4 resolution digest domain separation.",
+    "cfg_matrix now uses arena-backed blaze_cond::cfg::parse_cfg for escaped string literals with O(N log N) owned-atom sorting and CfgSlice::satisfies parity, crate-wide #![deny(unsafe_code)] guards the sole audited Scratch::into_vec conversion, and Stage-0 finite-enum wildcards in record.rs are eliminated (#4010).",
+    "Wave-6 panic-free untrusted-input sweep (#4058, H177) eliminated remaining internal expect/unchecked-index/narrowing-cast panic paths across lib.rs, resolve.rs, cfg_matrix.rs, record.rs, record/resolution.rs, and sources.rs.",
+    "H226 added regression cases for cyclic defaults, duplicate weak and strong requests, nested slashes and malformed record roots. Shared targets may retain leading parent components after layout checks the anchor. Stage-0 review was static. Compilation and tests were not run.",
+    "H253 checked external signatures including blaze-manifest and test paths, stabilized target ordering and aligned child feature requests, cfg evaluation and record validation. No listed Stage-0 replacements were needed. Stage-0 review was static. Compilation and tests were not run.",
+    "H253 P1. Canonicalize target order and align dependency feature and platform cfg handling. Order binaries and extra targets before assigning unit indices. Treat dependency feature requests as child names. Share escaped cfg evaluation with the matrix, constrain single-valued target properties, and reject unsorted or duplicate platform atoms during encoding. Advance the source digest domain to v6 while retaining BUG5. Changed crates/blaze-unit-graph/src/cfg_matrix.rs, crates/blaze-unit-graph/src/input.rs, crates/blaze-unit-graph/src/record.rs, crates/blaze-unit-graph/src/resolve.rs.",
+    "H291 static Stage-0 review. Scanned all 13 source files. Replaced all four slice sortedness calls in record.rs. No record format change. No compilation or tests ran.",
+    "H329 static six-rule review after #4162. Checked resolver and cfg solver rows, bitsets, ordering and record windows. Capped initial reservations and retained fallible wire-size checks. Scratch preserves its public Index and IndexMut implementations by delegating to the corresponding slice traits. PackageEdition is preserved. Resolver selection still requires lock-local IDs for Lock::package. No builds or tests ran.",
+    "H341 static review. Scratch already stores cap::Vec. Its public into_vec method retains the allocator-owning return type and transfers the buffer with its original grant. Production already had zero as casts. Stage-0 Rust cannot parse the existing Blaze allocation syntax. Scratch::from_iter in src/lib.rs requires `using alloc`, and crates/blaze-cli/src/toolchain/cut.rs supplies it via `with alloc`. No compilation or tests ran.",
+    "H358 static review of 13 source files. Removed 95 wildcard map_err conversions, three discarded formatting results and one test macro. Test fixtures still use expect and indexing. The public encoder retains NotItsCfg’s reserved u32::MAX for representation and allocation failures. Added allocator refusal and UTF-8 offset cases. This crate has no external test directory. No builds or tests ran.",
+    "H398 static review. The CLI's hand_graph consumes Scratch::into_vec().into_global() for a zero-copy record transfer. Public signatures remain unchanged. The bootstrap graph uses this blaze-2026.11 crate. Resolution construction, shared row initialization and ordinary clones still use infallible allocation. No builds or tests ran.",
+    "H440 static review. Already on blaze-2026.11. Rust std paths appear only in documentation. No requested cast, macro, legacy vector or production error-handling violations found. Scratch::into_vec retains its scoped unsafe transfer with the original grant because cap::Vec has no safe owning conversion preserving the CLI payload pointer.",
+    "H494 static review. crates/blaze-cli/src/graph.rs:1131–1132 consumes Scratch::into_vec().into_global() for a zero-copy heap transfer. Keep the owning blaze_own::Vec return and its allocator grant. Existing String and BTreeMap uses remain. Valid test-helper edges between distinct units still resolve. No builds or tests ran.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 15 -> 0.",
+    "H524 covered both Blaze editions, Rust 2015–2024 and host exceptions in prelude tests. Static checks covered all 13 Rust files. No builds or tests ran.",
+    "H545 StdIs and Implicit forward all 11 edition flags. Binary entry selection uses the native entry and test flag. Static review only."
+  ]
+}

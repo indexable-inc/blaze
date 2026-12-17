@@ -2,7 +2,7 @@
 //! Library methods are checked against resolved inherent/trait items, never ADT names.
 
 use crate::body::{BinOp, Expr, Lit, Pat, Stmt, StructBase, UnOp};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{Edition, ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, Range, Safety, StmtId, UintTy};
 use crate::ty::{TyView, TypeCtx};
 use crate::world::{ConstCallStatus, Def, Shape, World};
@@ -24,13 +24,14 @@ impl WhileCondition {
         true
     }
 
-    fn binding(&mut self, local: Option<PatId>) {
-        self.locals[self.bindings] = local;
+    fn binding(&mut self, local: Option<PatId>) -> Result<(), Stop> {
+        *self.locals.get_mut(self.bindings).ok_or(CheckError::Limit(Limit::Frames))? = local;
         self.bindings += 1;
+        Ok(())
     }
 
     fn uses(&self, pat: PatId) -> bool {
-        self.locals[..self.bindings].contains(&Some(pat))
+        self.locals.contains(&Some(pat))
     }
 }
 
@@ -72,7 +73,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let mut len = 1;
         while len != 0 {
             len -= 1;
-            let e = pending[len];
+            let &e = pending.get(len).ok_or(CheckError::Limit(Limit::Frames))?;
             if !check.step() || !matches!(self.view(e),
                 TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
             {
@@ -80,20 +81,29 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             let children = match self.machine.body.expr(e)? {
                 Expr::Local(pat) => {
-                    check.binding(Some(pat));
+                    check.binding(Some(pat))?;
                     continue;
                 }
                 Expr::Path(_) if self.const_paths.get(e.ix()) == Some(&true) => {
-                    check.binding(None);
+                    check.binding(None)?;
                     continue;
                 }
                 Expr::Lit(_) => continue,
                 Expr::Paren(inner) | Expr::Unary { op: UnOp::Not | UnOp::Neg, operand: inner } => [Some(inner), None],
                 Expr::Binary { lhs, rhs, .. } => [Some(rhs), Some(lhs)],
-                _ => return Ok(false),
+                Expr::Missing | Expr::Path(..) | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. }
+                | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. }
+                | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. }
+                | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Assign { .. }
+                | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+                | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+                | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..)
+                | Expr::Do(..) | Expr::Defer(..) | Expr::AsyncBlock { .. } | Expr::Underscore
+                | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
+                | Expr::Asm { .. } => return Ok(false),
             };
             for child in children.into_iter().flatten() {
-                pending[len] = child;
+                *pending.get_mut(len).ok_or(CheckError::Limit(Limit::Frames))? = child;
                 len += 1;
             }
         }
@@ -116,10 +126,11 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let mut len = 1;
         while len != 0 {
             len -= 1;
-            let work = pending[len];
-            let mut push = |work| {
-                pending[len] = work;
+            let &work = pending.get(len).ok_or(CheckError::Limit(Limit::Frames))?;
+            let mut push = |work| -> Result<(), Stop> {
+                *pending.get_mut(len).ok_or(CheckError::Limit(Limit::Frames))? = work;
                 len += 1;
+                Ok(())
             };
             match work {
                 Work::Expr(e) => {
@@ -129,38 +140,44 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                     match body.expr(e)? {
                         Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Continue { .. } => {}
                         Expr::Paren(inner) | Expr::Ref { mutbl: Mutbl::Not, operand: inner } =>
-                            push(Work::Expr(inner)),
+                            push(Work::Expr(inner))?,
                         Expr::Binary { lhs, rhs, .. } => {
-                            push(Work::Expr(rhs));
-                            push(Work::Expr(lhs));
+                            push(Work::Expr(rhs))?;
+                            push(Work::Expr(lhs))?;
                         }
                         Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
                             if !matches!(body.expr(lhs)?, Expr::Local(pat) if !check.uses(pat)) {
                                 return Ok(false);
                             }
-                            push(Work::Expr(rhs));
+                            push(Work::Expr(rhs))?;
                         }
                         Expr::If { cond, then, else_ } => {
                             if let Some(other) = else_ {
-                                push(Work::Expr(other));
+                                push(Work::Expr(other))?;
                             }
-                            push(Work::Expr(then));
-                            push(Work::Expr(cond));
+                            push(Work::Expr(then))?;
+                            push(Work::Expr(cond))?;
                         }
                         Expr::Block { stmts, tail, .. } => {
                             if let Some(tail) = tail {
-                                push(Work::Expr(tail));
+                                push(Work::Expr(tail))?;
                             }
-                            push(Work::Stmts(body.stmt_list(stmts)?));
+                            push(Work::Stmts(body.stmt_list(stmts)?))?;
                         }
                         Expr::Call { callee, args } => {
-                            push(Work::Args(args));
-                            push(Work::Expr(callee));
+                            push(Work::Args(args))?;
+                            push(Work::Expr(callee))?;
                         }
                         Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } =>
-                            push(Work::Args(elems)),
+                            push(Work::Args(elems))?,
                         // Exits, mutable borrows, implicit receivers, and unhandled shapes end the proof.
-                        _ => return Ok(false),
+                        Expr::Missing | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                        | Expr::Break { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::MethodCall { .. }
+                        | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Ref { .. }
+                        | Expr::Cast { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+                        | Expr::Index { .. } | Expr::Closure { .. } | Expr::Await(..) | Expr::Do(..)
+                        | Expr::Defer(..) | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. }
+                        | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => return Ok(false),
                     }
                 }
                 Work::Stmts([stmt, rest @ ..]) => {
@@ -172,17 +189,17 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                         Stmt::Let { pat, init, else_: None, .. }
                             if matches!(body.pat(pat)?, Pat::Wild)
                                 || matches!(body.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none()) => init,
-                        _ => return Ok(false),
+                        Stmt::Let { .. } | Stmt::Item => return Ok(false),
                     };
-                    push(Work::Stmts(rest));
+                    push(Work::Stmts(rest))?;
                     if let Some(value) = value {
-                        push(Work::Expr(value));
+                        push(Work::Expr(value))?;
                     }
                 }
-                Work::Args(args) => push(Work::Exprs(body.expr_list(args)?)),
+                Work::Args(args) => push(Work::Exprs(body.expr_list(args)?))?,
                 Work::Exprs([expr, rest @ ..]) => {
-                    push(Work::Exprs(rest));
-                    push(Work::Expr(*expr));
+                    push(Work::Exprs(rest))?;
+                    push(Work::Expr(*expr))?;
                 }
                 Work::Stmts([]) | Work::Exprs([]) => {}
             }
@@ -193,36 +210,40 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     pub(super) fn wave2_expr(&mut self, e: ExprId, expr: Expr, mask: u128) -> Result<(), Stop> {
         use Rule::*;
         let body = self.machine.body;
-        if enabled(mask, CharIndicesAsByteIndices)
-            && let Expr::Match { scrutinee, arms } = expr
-        {
-            self.lint_char_indices(scrutinee, arms)?;
+        if enabled(mask, CharIndicesAsByteIndices) {
+            if let Expr::Match { scrutinee, arms } = expr {
+                self.lint_char_indices(scrutinee, arms)?;
+            }
         }
-        if enabled(mask, IfLetMutex)
-            && let Expr::If { cond, then, else_ } = expr
-            && let Expr::Let { init, .. } = body.expr(cond)?
-            && let Some(receiver) = self.lock_receiver(init)?
-            && (self.is_same_lock(receiver, then)?
-                || if let Some(other) = else_ && body.edition < Edition::E2024 {
-                    self.is_same_lock(receiver, other)?
-                } else {
-                    false
-                })
-        {
-            self.report_expr(IfLetMutex, init);
+        if enabled(mask, IfLetMutex) {
+            if let Expr::If { cond, then, else_ } = expr {
+                if let Expr::Let { init, .. } = body.expr(cond)? {
+                    if let Some(receiver) = self.lock_receiver(init)? {
+                        if self.is_same_lock(receiver, then)?
+                            || matches!(else_, Some(other) if body.edition < Edition::E2024
+                                && self.is_same_lock(receiver, other)?)
+                        {
+                            self.report_expr(IfLetMutex, init);
+                        }
+                    }
+                }
+            }
         }
         match expr {
             Expr::Cast { operand, .. } => {
                 let (from, to) = (self.view(operand), self.view(e));
-                if enabled(mask, CastSliceDifferentSizes)
-                    && let (TyView::Ptr(_, from), TyView::Ptr(_, to)) = (from, to)
-                    && let (TyView::Slice(from), TyView::Slice(to)) = (self.machine.view(from), self.machine.view(to))
-                    && let (Some(a), Some(b)) = (scalar_bytes(self.machine.view(from)), scalar_bytes(self.machine.view(to)))
-                    && a != b
-                {
-                    self.report_expr(CastSliceDifferentSizes, e);
+                if enabled(mask, CastSliceDifferentSizes) {
+                    if let (TyView::Ptr(_, from), TyView::Ptr(_, to)) = (from, to) {
+                        if let (TyView::Slice(from), TyView::Slice(to)) = (self.machine.view(from), self.machine.view(to)) {
+                            if let (Some(a), Some(b)) = (scalar_bytes(self.machine.view(from)), scalar_bytes(self.machine.view(to))) {
+                                if a != b {
+                                    self.report_expr(CastSliceDifferentSizes, e);
+                                }
+                            }
+                        }
+                    }
                 }
-                if self.expr_ty(operand) == self.expr_ty(e) {
+                if self.expr_ty(operand)? == self.expr_ty(e)? {
                     if enabled(mask, TrivialNumericCasts) && numeric(from) {
                         self.report_expr(TrivialNumericCasts, e);
                     }
@@ -230,30 +251,28 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                         self.report_expr(TrivialCasts, e);
                     }
                 }
-                if enabled(mask, AsPtrCastMut)
-                    && let (TyView::Ptr(Mutbl::Not, a), TyView::Ptr(Mutbl::Mut, b)) = (from, to)
-                    && a == b
-                    && let Expr::MethodCall { receiver, name, args, .. } = body.expr(operand)?
-                    && method_tag(name) == Some(MethodTag::AsPtr) && args.len == 0
-                    && let Some(callee) = self.callee(operand)
-                    && self.primitive_method(receiver, name, callee, false)?
-                {
+                if !enabled(mask, AsPtrCastMut) { return Ok(()); }
+                let (TyView::Ptr(Mutbl::Not, a), TyView::Ptr(Mutbl::Mut, b)) = (from, to) else { return Ok(()) };
+                if a != b { return Ok(()); }
+                let Expr::MethodCall { receiver, name, args, .. } = body.expr(operand)? else { return Ok(()) };
+                if method_tag(name) != Some(MethodTag::AsPtr) || args.len != 0 { return Ok(()); }
+                let Some(callee) = self.callee(operand) else { return Ok(()) };
+                if self.primitive_method(receiver, name, callee, false)? {
                     self.report_expr(AsPtrCastMut, e);
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
                 if enabled(mask, UnconditionalPanic) && matches!(op, BinOp::Div | BinOp::Rem)
                     && matches!(self.view(lhs), TyView::Int(_) | TyView::Uint(_))
-                    && self.expr_ty(lhs) == self.expr_ty(rhs) && self.uint_literal(rhs) == Some(0)
+                    && self.expr_ty(lhs)? == self.expr_ty(rhs)? && self.uint_literal(rhs) == Some(0)
                 {
                     self.report_expr(UnconditionalPanic, e);
                 }
-                if matches!(op, BinOp::And | BinOp::Or)
-                    && mask & (ImpossibleComparisons.bit() | RedundantComparisons.bit()) != 0
-                    && let (Some((a, lo1, hi1)), Some((b, lo2, hi2))) =
-                        (self.uint_interval(lhs)?, self.uint_interval(rhs)?)
-                    && a == b
-                {
+                if !matches!(op, BinOp::And | BinOp::Or)
+                    || mask & (ImpossibleComparisons.bit() | RedundantComparisons.bit()) == 0 { return Ok(()); }
+                let (Some((a, lo1, hi1)), Some((b, lo2, hi2))) =
+                        (self.uint_interval(lhs)?, self.uint_interval(rhs)?) else { return Ok(()) };
+                if a == b {
                     if enabled(mask, ImpossibleComparisons) && op == BinOp::And
                         && (hi1 < lo2 || hi2 < lo1)
                     {
@@ -268,38 +287,36 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                 }
             }
             Expr::If { cond, then, else_: Some(other) } if enabled(mask, InvertedSaturatingSub) => {
-                if let Expr::Binary { op: BinOp::Lt, lhs: a, rhs: b } = body.expr(cond)?
-                    && matches!(self.view(a), TyView::Uint(_)) && self.expr_ty(a) == self.expr_ty(b)
-                    && let Some(then) = self.wave2_tail(then)?
-                    && let Some(other) = self.wave2_tail(other)?
-                    && self.uint_literal(other) == Some(0)
-                    && let Expr::Binary { op: BinOp::Sub, lhs, rhs } = body.expr(then)?
-                    && same_local(body.expr(a)?, body.expr(lhs)?)
+                let Expr::Binary { op: BinOp::Lt, lhs: a, rhs: b } = body.expr(cond)? else { return Ok(()) };
+                if !matches!(self.view(a), TyView::Uint(_)) || self.expr_ty(a)? != self.expr_ty(b)? { return Ok(()); }
+                let Some(then) = self.wave2_tail(then)? else { return Ok(()) };
+                let Some(other) = self.wave2_tail(other)? else { return Ok(()) };
+                if self.uint_literal(other) != Some(0) { return Ok(()); }
+                let Expr::Binary { op: BinOp::Sub, lhs, rhs } = body.expr(then)? else { return Ok(()) };
+                if same_local(body.expr(a)?, body.expr(lhs)?)
                     && same_local(body.expr(b)?, body.expr(rhs)?)
                 {
                     self.report_expr(InvertedSaturatingSub, e);
                 }
             }
             Expr::Array { elems } if enabled(mask, SingleRangeInVecInit) => {
-                if let [range] = body.expr_list(elems)?
-                    && let Expr::Struct { path, .. } = body.expr(*range)?
-                    && body.path(path)?.lang == Some(LangItem::Range)
-                {
+                let [range] = body.expr_list(elems)? else { return Ok(()) };
+                let Expr::Struct { path, .. } = body.expr(*range)? else { return Ok(()) };
+                if body.path(path)?.lang == Some(LangItem::Range) {
                     self.report_expr(SingleRangeInVecInit, e);
                 }
             }
             Expr::Match { scrutinee, .. } if enabled(mask, IterNextLoop) => {
-                if let Some(args) = self.is_lang_call(scrutinee, LangItem::IntoIterIntoIter)?
-                    && let [input] = body.expr_list(args)?
-                    && let Some(callee) = self.wave2_callee(*input)?
-                    && self.machine.reads.lang_path(LangItem::IteratorNext)? == Some(Def::Fn(callee))
-                {
+                let Some(args) = self.is_lang_call(scrutinee, LangItem::IntoIterIntoIter)? else { return Ok(()) };
+                let [input] = body.expr_list(args)? else { return Ok(()) };
+                let Some(callee) = self.wave2_callee(*input)? else { return Ok(()) };
+                if self.machine.reads.lang_path(LangItem::IteratorNext)? == Some(Def::Fn(callee)) {
                     self.report_expr(IterNextLoop, *input);
                 }
             }
             Expr::Unary { op: UnOp::Deref, operand } if enabled(mask, NotUnsafePtrArgDeref) => {
-                if let Expr::Local(local) = body.expr(operand)?
-                    && self.raw_ptr_params.get(local.ix()) == Some(&true)
+                let Expr::Local(local) = body.expr(operand)? else { return Ok(()) };
+                if self.raw_ptr_params.get(local.ix()) == Some(&true)
                     && matches!(self.view(operand), TyView::Ptr(..))
                 {
                     self.report_expr(NotUnsafePtrArgDeref, e);
@@ -312,22 +329,29 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             Expr::Call { callee, args } => self.wave2_call(e, callee, args, mask)?,
             Expr::Repeat { elem, .. } if enabled(mask, ZeroRepeatSideEffects) => {
-                if let TyView::Array(_, len) = self.view(e)
-                    && matches!(self.machine.view(len), TyView::ConstValue { bits: 0, .. })
-                    && matches!(body.expr(elem)?, Expr::Call { .. } | Expr::MethodCall { .. })
-                    && let Some(callee) = self.callee(elem)
-                    && self.machine.reads.const_call(body.owner, callee)? == ConstCallStatus::NotConst
-                {
+                let TyView::Array(_, len) = self.view(e) else { return Ok(()) };
+                if !matches!(self.machine.view(len), TyView::ConstValue { bits: 0, .. })
+                    || !matches!(body.expr(elem)?, Expr::Call { .. } | Expr::MethodCall { .. }) { return Ok(()); }
+                let Some(callee) = self.callee(elem) else { return Ok(()) };
+                if self.machine.reads.const_call(body.owner, callee)? == ConstCallStatus::NotConst {
                     self.report_expr(ZeroRepeatSideEffects, e);
                 }
             }
             Expr::Struct { fields, base: StructBase::Expr(base), .. }
                 if enabled(mask, UnnecessaryStructInitialization) && fields.len == 0
-                    && self.expr_ty(base) == self.expr_ty(e) =>
+                    && self.expr_ty(base)? == self.expr_ty(e)? =>
             {
                 self.report_expr(UnnecessaryStructInitialization, e);
             }
-            _ => {}
+            Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..) | Expr::Block { .. }
+            | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+            | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::MethodCall { .. }
+            | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Assign { .. }
+            | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Tuple { .. } | Expr::Array { .. }
+            | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. }
+            | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+            | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+            | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
         }
         Ok(())
     }
@@ -343,10 +367,12 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         {
             self.report_expr(PanickingUnwrap, e);
         }
-        if enabled(mask, OptionZipNone) && self.option_method(receiver, name, callee)?
-            && let [arg] = body.expr_list(args)? && self.option_none(*arg)?
-        {
-            self.report_expr(OptionZipNone, e);
+        if enabled(mask, OptionZipNone) && self.option_method(receiver, name, callee)? {
+            if let [arg] = body.expr_list(args)? {
+                if self.option_none(*arg)? {
+                    self.report_expr(OptionZipNone, e);
+                }
+            }
         }
         if enabled(mask, ConstIsEmpty) && args.len == 0
             && matches!(body.expr(receiver)?, Expr::Lit(Lit::Str))
@@ -356,31 +382,39 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         }
         if mask & (IterOnEmptyCollections.bit() | IterOnSingleItems.bit()) != 0
             && args.len == 0 && self.primitive_method(receiver, name, callee, false)?
-            && let TyView::Array(_, len) = self.peel_refs(receiver)
-            && let TyView::ConstValue { bits, .. } = self.machine.view(len)
         {
-            if enabled(mask, IterOnEmptyCollections) && bits == 0 {
-                self.report_expr(IterOnEmptyCollections, e);
-            }
-            if enabled(mask, IterOnSingleItems) && bits == 1 {
-                self.report_expr(IterOnSingleItems, e);
+            if let TyView::Array(_, len) = self.peel_refs(receiver)? {
+                if let TyView::ConstValue { bits, .. } = self.machine.view(len) {
+                    if enabled(mask, IterOnEmptyCollections) && bits == 0 {
+                        self.report_expr(IterOnEmptyCollections, e);
+                    }
+                    if enabled(mask, IterOnSingleItems) && bits == 1 {
+                        self.report_expr(IterOnSingleItems, e);
+                    }
+                }
             }
         }
-        if enabled(mask, ZstOffset) && args.len == 1
-            && let TyView::Ptr(mutbl, inner) = self.view(receiver)
-            && matches!(self.machine.view(inner), TyView::Tuple(items) if self.machine.ty.list_len(items) == 0)
-            && self.inherent_method(Shape::Ptr(mutbl), name, callee)?
-        {
-            self.report_expr(ZstOffset, e);
+        if enabled(mask, ZstOffset) && args.len == 1 {
+            if let TyView::Ptr(mutbl, inner) = self.view(receiver) {
+                if matches!(self.machine.view(inner), TyView::Tuple(items) if self.machine.ty.list_len(items) == 0)
+                    && self.inherent_method(Shape::Ptr(mutbl), name, callee)?
+                {
+                    self.report_expr(ZstOffset, e);
+                }
+            }
         }
         if enabled(mask, SearchIsSome) && args.len == 0
             && self.option_method(receiver, name, callee)?
-            && let Expr::MethodCall { receiver: text, name: search, args, .. } = body.expr(receiver)?
-            && matches!(method_tag(search), Some(MethodTag::Find | MethodTag::Rfind)) && args.len == 1
-            && let Some(search_callee) = self.callee(receiver)
-            && self.primitive_method(text, search, search_callee, true)?
         {
-            self.report_expr(SearchIsSome, e);
+            if let Expr::MethodCall { receiver: text, name: search, args, .. } = body.expr(receiver)? {
+                if matches!(method_tag(search), Some(MethodTag::Find | MethodTag::Rfind)) && args.len == 1 {
+                    if let Some(search_callee) = self.callee(receiver) {
+                        if self.primitive_method(text, search, search_callee, true)? {
+                            self.report_expr(SearchIsSome, e);
+                        }
+                    }
+                }
+            }
         }
         if enabled(mask, ManualContains) && tag == MethodTag::Any && self.manual_contains(e, receiver, callee)? {
             self.report_expr(ManualContains, e);
@@ -391,20 +425,13 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         {
             self.report_expr(InfiniteIter, e);
         }
-        if enabled(mask, UninitVec) && args.len == 1
-            && let Some(capacity) = self.named_call(receiver, &["std", "vec", "Vec", "with_capacity"])?
-            && capacity.len == 1
-            && let [new_len] = body.expr_list(args)?
-            && self.uint_literal(*new_len).is_some_and(|len| len != 0)
-            && let TyView::Adt(adt, _) = self.view(receiver)
-            && self.inherent_method(Shape::Adt(adt), name, callee)?
-        {
-            self.report_expr(UninitVec, e);
+        if enabled(mask, UninitVec) && args.len == 1 {
+            self.lint_uninit_vec(receiver, name, callee, args, e)?;
         }
-        if enabled(mask, UnitReturnExpectingOrd)
-            && let [key] = body.expr_list(args)?
-            && let Expr::Closure { body: value, is_async: false, .. } = body.expr(*key)?
-            && self.is_unit(value)
+        if !enabled(mask, UnitReturnExpectingOrd) { return Ok(()); }
+        let [key] = body.expr_list(args)? else { return Ok(()) };
+        let Expr::Closure { body: value, is_async: false, .. } = body.expr(*key)? else { return Ok(()) };
+        if self.is_unit(value)
             && self.primitive_method(receiver, name, callee, false)?
         {
             self.report_expr(UnitReturnExpectingOrd, *key);
@@ -414,35 +441,31 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
 
     pub(super) fn wave2_stmt(&mut self, stmt: Stmt, mask: u128) -> Result<(), Stop> {
         let body = self.machine.body;
-        if enabled(mask, Rule::RedundantLocals)
-            && let Stmt::Let { pat, ty: None, init: Some(init), .. } = stmt
-            && let Expr::Local(old) = body.expr(init)?
-            && let (Pat::Bind { name: a, ann: aa, sub: None, .. }, Pat::Bind { name: b, ann: ba, sub: None, .. }) =
-                (body.pat(pat)?, body.pat(old)?)
-            && a == b && aa == ba && aa.by_ref.is_none()
-            && matches!(self.view(init), TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
-        {
-            self.report(Rule::RedundantLocals, body.pat_range(pat));
+        if enabled(mask, Rule::RedundantLocals) {
+            self.lint_redundant_locals(stmt)?;
         }
-        if enabled(mask, Rule::UnusedResults)
-            && let Stmt::Expr { expr, semi: true } = stmt
-            && matches!(body.expr(expr)?, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Binary { .. })
-            && matches!(self.view(expr), TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
-        {
-            self.report_expr(Rule::UnusedResults, expr);
+        if enabled(mask, Rule::UnusedResults) {
+            if let Stmt::Expr { expr, semi: true } = stmt {
+                if matches!(body.expr(expr)?, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Binary { .. })
+                    && matches!(self.view(expr), TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
+                {
+                    self.report_expr(Rule::UnusedResults, expr);
+                }
+            }
         }
-        if enabled(mask, Rule::LetUnderscoreLock)
-            && let Stmt::Let { pat, init: Some(init), .. } = stmt
-            && body.pat(pat)? == Pat::Wild
-            && self.lock_receiver(init)?.is_some()
-        {
-            self.report_expr(Rule::LetUnderscoreLock, init);
+        if enabled(mask, Rule::LetUnderscoreLock) {
+            if let Stmt::Let { pat, init: Some(init), .. } = stmt {
+                if body.pat(pat)? == Pat::Wild
+                    && self.lock_receiver(init)?.is_some()
+                {
+                    self.report_expr(Rule::LetUnderscoreLock, init);
+                }
+            }
         }
-        if enabled(mask, Rule::UnusedIoAmount)
-            && let Stmt::Expr { expr, semi: true } = stmt
-            && let Some(call) = self.unwrapped(expr)?
-            && self.io_method(call)?
-        {
+        if !enabled(mask, Rule::UnusedIoAmount) { return Ok(()); }
+        let Stmt::Expr { expr, semi: true } = stmt else { return Ok(()) };
+        let Some(call) = self.unwrapped(expr)? else { return Ok(()) };
+        if self.io_method(call)? {
             self.report_expr(Rule::UnusedIoAmount, expr);
         }
         Ok(())
@@ -452,10 +475,9 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let body = self.machine.body;
         let Expr::Path(path) = body.expr(e)? else { return Ok(false) };
         let segments = body.segment_list(body.path(path)?.segments)?;
-        let segments = if segments.first().is_some_and(|s| s.name == Name::of("{{root}}")) {
-            &segments[1..]
-        } else {
-            segments
+        let segments = match segments.split_first() {
+            Some((root, tail)) if root.name == Name::of("{{root}}") => tail,
+            Some(_) | None => segments,
         };
         if segments.len() == names.len() {
             return Ok(segments.iter().zip(names).all(|(segment, name)| segment.name == Name::of(name)));
@@ -487,10 +509,10 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
 
     fn known_infinite(&mut self, e: ExprId) -> Result<bool, Stop> {
         let body = self.machine.body;
-        if let Expr::Struct { path, .. } = body.expr(e)?
-            && body.path(path)?.lang == Some(LangItem::RangeFrom)
-        {
-            return Ok(true);
+        if let Expr::Struct { path, .. } = body.expr(e)? {
+            if body.path(path)?.lang == Some(LangItem::RangeFrom) {
+                return Ok(true);
+            }
         }
         Ok(self.named_call(e, &["core", "iter", "repeat"])?.is_some()
             || self.named_call(e, &["std", "iter", "repeat"])?.is_some()
@@ -511,7 +533,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         if method_tag(name) != Some(MethodTag::Lock) || args.len != 0 {
             return Ok(None);
         }
-        let TyView::Adt(mutex, _) = self.peel_refs(receiver) else { return Ok(None) };
+        let TyView::Adt(mutex, _) = self.peel_refs(receiver)? else { return Ok(None) };
         let TyView::Adt(result, args) = self.view(e) else { return Ok(None) };
         if self.machine.ty.list_len(args) != 2 { return Ok(None) }
         let guard_ty = self.machine.ty.list_get(args, 0);
@@ -542,12 +564,10 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
 
     fn first_wave2_expr(&self, branch: ExprId) -> Result<Option<ExprId>, Stop> {
         let body = self.machine.body;
-        Ok(match body.expr(branch)? {
-            Expr::Block { stmts, tail, .. } => match body.stmt_list(stmts)?.first() {
-                Some(&stmt) => statement_value(body.stmt(stmt)?),
-                None => tail,
-            },
-            _ => Some(branch),
+        let Expr::Block { stmts, tail, .. } = body.expr(branch)? else { return Ok(Some(branch)) };
+        Ok(match body.stmt_list(stmts)?.first() {
+            Some(&stmt) => statement_value(body.stmt(stmt)?),
+            None => tail,
         })
     }
 
@@ -575,13 +595,18 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let (arg, mutbl) = match body.expr(e)? {
             Expr::MethodCall { receiver, name, args, .. } => {
                 let [arg] = body.expr_list(args)? else { return Ok(false) };
-                let mutbl = match method_tag(name) {
-                    Some(MethodTag::Read) if self.named_call(receiver, &["std", "io", "stdin"])?.is_some() =>
-                        Mutbl::Mut,
-                    Some(MethodTag::Write) if self.named_call(receiver, &["std", "io", "stdout"])?.is_some()
-                        || self.named_call(receiver, &["std", "io", "stderr"])?.is_some() =>
-                        Mutbl::Not,
-                    _ => return Ok(false),
+                let tag = method_tag(name);
+                let mutbl = if tag == Some(MethodTag::Read)
+                    && self.named_call(receiver, &["std", "io", "stdin"])?.is_some()
+                {
+                    Mutbl::Mut
+                } else if tag == Some(MethodTag::Write)
+                    && (self.named_call(receiver, &["std", "io", "stdout"])?.is_some()
+                        || self.named_call(receiver, &["std", "io", "stderr"])?.is_some())
+                {
+                    Mutbl::Not
+                } else {
+                    return Ok(false);
                 };
                 (*arg, mutbl)
             }
@@ -596,7 +621,15 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                 };
                 (*arg, mutbl)
             }
-            _ => return Ok(false),
+            Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..) | Expr::Block { .. }
+            | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+            | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Field { .. }
+            | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. }
+            | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+            | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+            | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..)
+            | Expr::Defer(..) | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. }
+            | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => return Ok(false),
         };
         let TyView::Ref(actual, buf) = self.view(arg) else { return Ok(false) };
         if actual != mutbl
@@ -619,18 +652,18 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let (first, next) = match body.stmt_list(stmts)? {
             [first, second, ..] => (*first, statement_value(body.stmt(*second)?)),
             [first] => (*first, tail),
-            _ => return Ok(()),
+            [] => return Ok(()),
         };
         if let (Some(first), Some(next)) = (statement_value(body.stmt(first)?), next) {
             let first = self.unwrapped(first)?.unwrap_or(first);
             let next = self.unwrapped(next)?.unwrap_or(next);
-            if let Expr::MethodCall { receiver: stdin, name, args, .. } = body.expr(first)?
-                && name == Name::of("read_line")
-                && self.named_call(stdin, &["std", "io", "stdin"])?.is_some()
-                && let [buffer] = body.expr_list(args)?
-                && let Expr::Ref { mutbl: Mutbl::Mut, operand } = body.expr(*buffer)?
-                && let Expr::MethodCall { receiver, name, args, .. } = body.expr(next)?
-                && name == Name::of("parse") && args.len == 0
+            let Expr::MethodCall { receiver: stdin, name, args, .. } = body.expr(first)? else { return Ok(()) };
+            if name != Name::of("read_line")
+                || self.named_call(stdin, &["std", "io", "stdin"])?.is_none() { return Ok(()); }
+            let [buffer] = body.expr_list(args)? else { return Ok(()) };
+            let Expr::Ref { mutbl: Mutbl::Mut, operand } = body.expr(*buffer)? else { return Ok(()) };
+            let Expr::MethodCall { receiver, name, args, .. } = body.expr(next)? else { return Ok(()) };
+            if name == Name::of("parse") && args.len == 0
                 && same_local(body.expr(operand)?, body.expr(receiver)?)
             {
                 self.report_expr(Rule::ReadLineWithoutTrim, next);
@@ -647,9 +680,12 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         {
             return Ok(());
         }
-        self.raw_ptr_params.resize(body.pats.len(), false);
+        with alloc = self.machine.alloc { self.raw_ptr_params.try_resize(body.pats.len(), false) }
+            .map_err(crate::error::table_alloc)?;
         for &param in body.params {
-            self.raw_ptr_params[param.ix()] = true;
+            let slot = self.raw_ptr_params.get_mut(param.ix())
+                .ok_or(crate::error::CheckError::Malformed(crate::error::Malformed::Pat(param)))?;
+            *slot = true;
         }
         Ok(())
     }
@@ -683,23 +719,29 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             if enabled(mask, UnsoundCollectionTransmute)
                 && self.mem_call(callee, "transmute")?
-                && let (TyView::Adt(from, a), TyView::Adt(to, b)) = (ty, self.view(e))
-                && from == to && self.adt_named(from, Name::of("Vec"))?
-                && self.machine.ty.list_len(a) != 0 && self.machine.ty.list_len(b) != 0
-                && let (a, b) = (self.machine.ty.list_get(a, 0), self.machine.ty.list_get(b, 0))
-                && let (Some(a), Some(b)) = (
-                    scalar_bytes(self.machine.view(a)), scalar_bytes(self.machine.view(b)),
-                )
-                && a != b
             {
-                self.report_expr(UnsoundCollectionTransmute, e);
+                if let (TyView::Adt(from, a), TyView::Adt(to, b)) = (ty, self.view(e)) {
+                    if from == to && self.adt_named(from, Name::of("Vec"))?
+                        && self.machine.ty.list_len(a) != 0 && self.machine.ty.list_len(b) != 0
+                    {
+                        let (a, b) = (self.machine.ty.list_get(a, 0), self.machine.ty.list_get(b, 0));
+                        if let (Some(a), Some(b)) = (
+                                scalar_bytes(self.machine.view(a)), scalar_bytes(self.machine.view(b)),
+                            )
+                        {
+                            if a != b {
+                                self.report_expr(UnsoundCollectionTransmute, e);
+                            }
+                        }
+                    }
+                }
             }
         }
-        if enabled(mask, SizeOfInElementCount)
-            && let [src, dst, count] = args
-            && (self.ptr_call(callee, "copy")? || self.ptr_call(callee, "copy_nonoverlapping")?)
-            && let (TyView::Ptr(_, a), TyView::Ptr(Mutbl::Mut, b)) = (self.view(*src), self.view(*dst))
-            && a == b
+        if !enabled(mask, SizeOfInElementCount) { return Ok(()); }
+        let [src, dst, count] = args else { return Ok(()) };
+        if !(self.ptr_call(callee, "copy")? || self.ptr_call(callee, "copy_nonoverlapping")?) { return Ok(()); }
+        let (TyView::Ptr(_, a), TyView::Ptr(Mutbl::Mut, b)) = (self.view(*src), self.view(*dst)) else { return Ok(()) };
+        if a == b
             && scalar_bytes(self.machine.view(a)).is_some_and(|size| size != 1)
             && self.size_of_element(*count, a)?
         {
@@ -730,29 +772,29 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
 
     fn lint_char_indices(&mut self, scrutinee: ExprId, arms: List) -> Result<(), Stop> {
         let body = self.machine.body;
-        if let Some(args) = self.is_lang_call(scrutinee, LangItem::IntoIterIntoIter)?
-            && let [enumerate] = body.expr_list(args)?
-            && let Expr::MethodCall { receiver: chars, name, args, .. } = body.expr(*enumerate)?
-            && name == Name::of("enumerate") && args.len == 0
-            && let Some(callee) = self.callee(*enumerate)
-            && self.iterator_method(name, callee)?
-            && let Expr::MethodCall { receiver: string, name, args, .. } = body.expr(chars)?
-            && name == Name::of("chars") && args.len == 0
-            && let Some(callee) = self.callee(chars)
-            && self.primitive_method(string, name, callee, true)?
-            && let [arm] = body.arm_list(arms)?
-            && let Expr::Loop { body: inner } = body.expr(arm.body)?
-            && let Some(next) = self.first_wave2_expr(inner)?
-            && let Expr::Match { scrutinee, arms } = body.expr(next)?
-            && self.is_lang_call(scrutinee, LangItem::IteratorNext)?.is_some()
-            && let [_, some] = body.arm_list(arms)?
-            && let Pat::TupleStruct { elems, .. } = body.pat(some.pat)?
-            && let [pair] = body.pat_list(elems)?
-            && let Pat::Tuple { elems, rest: None } = body.pat(*pair)?
-            && let [index_pat, _] = body.pat_list(elems)?
-            && let Some(indexed) = self.first_wave2_expr(some.body)?
-            && let Expr::Index { base, index } = body.expr(indexed)?
-            && same_local(body.expr(string)?, body.expr(base)?)
+        let Some(args) = self.is_lang_call(scrutinee, LangItem::IntoIterIntoIter)? else { return Ok(()) };
+        let [enumerate] = body.expr_list(args)? else { return Ok(()) };
+        let Expr::MethodCall { receiver: chars, name, args, .. } = body.expr(*enumerate)? else { return Ok(()) };
+        if name != Name::of("enumerate") || args.len != 0 { return Ok(()); }
+        let Some(callee) = self.callee(*enumerate) else { return Ok(()) };
+        if !self.iterator_method(name, callee)? { return Ok(()); }
+        let Expr::MethodCall { receiver: string, name, args, .. } = body.expr(chars)? else { return Ok(()) };
+        if name != Name::of("chars") || args.len != 0 { return Ok(()); }
+        let Some(callee) = self.callee(chars) else { return Ok(()) };
+        if !self.primitive_method(string, name, callee, true)? { return Ok(()); }
+        let [arm] = body.arm_list(arms)? else { return Ok(()) };
+        let Expr::Loop { body: inner } = body.expr(arm.body)? else { return Ok(()) };
+        let Some(next) = self.first_wave2_expr(inner)? else { return Ok(()) };
+        let Expr::Match { scrutinee, arms } = body.expr(next)? else { return Ok(()) };
+        if self.is_lang_call(scrutinee, LangItem::IteratorNext)?.is_none() { return Ok(()); }
+        let [_, some] = body.arm_list(arms)? else { return Ok(()) };
+        let Pat::TupleStruct { elems, .. } = body.pat(some.pat)? else { return Ok(()) };
+        let [pair] = body.pat_list(elems)? else { return Ok(()) };
+        let Pat::Tuple { elems, rest: None } = body.pat(*pair)? else { return Ok(()) };
+        let [index_pat, _] = body.pat_list(elems)? else { return Ok(()) };
+        let Some(indexed) = self.first_wave2_expr(some.body)? else { return Ok(()) };
+        let Expr::Index { base, index } = body.expr(indexed)? else { return Ok(()) };
+        if same_local(body.expr(string)?, body.expr(base)?)
             && self.range_uses_local(index, *index_pat)?
         {
             self.report_expr(Rule::CharIndicesAsByteIndices, index);
@@ -771,14 +813,13 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     }
 
     fn wave2_callee(&mut self, e: ExprId) -> Result<Option<ItemKey>, Stop> {
-        Ok(match self.machine.body.expr(e)? {
-            Expr::MethodCall { .. } => self.callee(e),
-            Expr::Call { callee, .. } => match self.view(callee) {
-                TyView::FnDef(item, _) => Some(item),
-                _ => None,
-            },
-            _ => None,
-        })
+        let expr = self.machine.body.expr(e)?;
+        if let Expr::MethodCall { .. } = expr {
+            return Ok(self.callee(e));
+        }
+        let Expr::Call { callee, .. } = expr else { return Ok(None) };
+        let TyView::FnDef(item, _) = self.view(callee) else { return Ok(None) };
+        Ok(Some(item))
     }
 
     fn option_method(&mut self, e: ExprId, name: Name, callee: ItemKey) -> Result<bool, Stop> {
@@ -795,25 +836,24 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     }
 
     fn wave2_tail(&self, e: ExprId) -> Result<Option<ExprId>, Stop> {
-        Ok(match self.machine.body.expr(e)? {
-            Expr::Block { stmts, tail, .. } if stmts.len == 0 => tail,
-            Expr::Block { .. } => None,
-            _ => Some(e),
-        })
+        let Expr::Block { stmts, tail, .. } = self.machine.body.expr(e)? else { return Ok(Some(e)) };
+        Ok(if stmts.len == 0 { tail } else { None })
     }
 
     fn uint_interval(&mut self, e: ExprId) -> Result<Option<(crate::ids::PatId, u128, u128)>, Stop> {
         let body = self.machine.body;
         let Expr::Binary { op, lhs, rhs } = body.expr(e)? else { return Ok(None) };
         let Expr::Local(local) = body.expr(lhs)? else { return Ok(None) };
-        if !matches!(self.view(lhs), TyView::Uint(_)) || self.expr_ty(lhs) != self.expr_ty(rhs) {
+        if !matches!(self.view(lhs), TyView::Uint(_)) || self.expr_ty(lhs)? != self.expr_ty(rhs)? {
             return Ok(None);
         }
         let Some(n) = self.uint_literal(rhs) else { return Ok(None) };
         let (lo, hi) = match op {
             BinOp::Lt if n > 0 => (0, n - 1), BinOp::Le => (0, n),
             BinOp::Gt if n < u128::MAX => (n + 1, u128::MAX), BinOp::Ge => (n, u128::MAX),
-            _ => return Ok(None),
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr
+            | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::And
+            | BinOp::Or => return Ok(None),
         };
         Ok(Some((local, lo, hi)))
     }
@@ -842,6 +882,33 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let Some(Def::Fn(next)) = self.machine.reads.lang_path(LangItem::IteratorNext)? else { return Ok(false) };
         let Some(parent) = self.machine.reads.assoc_parent(next)? else { return Ok(false) };
         Ok(self.machine.reads.assoc_item(parent.container, name)?.is_some_and(|item| item.item == callee))
+    }
+
+    fn lint_uninit_vec(&mut self, receiver: ExprId, name: Name, callee: ItemKey, args: List, e: ExprId) -> Result<(), Stop> {
+        let body = self.machine.body;
+        let Some(capacity) = self.named_call(receiver, &["std", "vec", "Vec", "with_capacity"])? else { return Ok(()) };
+        if capacity.len != 1 { return Ok(()); }
+        let [new_len] = body.expr_list(args)? else { return Ok(()) };
+        if !self.uint_literal(*new_len).is_some_and(|len| len != 0) { return Ok(()); }
+        let TyView::Adt(adt, _) = self.view(receiver) else { return Ok(()) };
+        if self.inherent_method(Shape::Adt(adt), name, callee)? {
+            self.report_expr(Rule::UninitVec, e);
+        }
+        Ok(())
+    }
+
+    fn lint_redundant_locals(&mut self, stmt: Stmt) -> Result<(), Stop> {
+        let body = self.machine.body;
+        let Stmt::Let { pat, ty: None, init: Some(init), .. } = stmt else { return Ok(()) };
+        let Expr::Local(old) = body.expr(init)? else { return Ok(()) };
+        let (Pat::Bind { name: a, ann: aa, sub: None, .. }, Pat::Bind { name: b, ann: ba, sub: None, .. }) =
+                (body.pat(pat)?, body.pat(old)?) else { return Ok(()) };
+        if a == b && aa == ba && aa.by_ref.is_none()
+            && matches!(self.view(init), TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
+        {
+            self.report(Rule::RedundantLocals, body.pat_range(pat));
+        }
+        Ok(())
     }
 }
 
@@ -875,6 +942,13 @@ fn scalar_bytes(ty: TyView) -> Option<u8> {
         TyView::Int(IntTy::I128) | TyView::Uint(UintTy::U128) => 16,
         TyView::Int(IntTy::Bits(w)) => IntTy::Bits(w).storage_bytes(64),
         TyView::Uint(UintTy::Bits(w)) => UintTy::Bits(w).storage_bytes(64),
-        _ => return None,
+        TyView::Int(IntTy::Isize) | TyView::Uint(UintTy::Usize) | TyView::Float(FloatTy::F16 | FloatTy::F128)
+        | TyView::Str | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..) | TyView::Ref(..)
+        | TyView::OutRef(..) | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..)
+        | TyView::Adt(..) | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+        | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. }
+        | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error | TyView::ConstValue { .. }
+        | TyView::ConstParam(..) | TyView::ConstInfer(..) | TyView::Dynamic(..) | TyView::ExTrait(..)
+        | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => return None,
     })
 }

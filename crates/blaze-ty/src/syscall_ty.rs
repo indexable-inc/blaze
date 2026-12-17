@@ -152,22 +152,32 @@ impl SyscallSet {
         LoweringMode::for_effects(self.implied_effects())
     }
 
+    // Imported signatures can carry capability effects without a syscall summary.
+    const fn with_effect_authority(mut self, effects: EffectSet) -> Self {
+        if effects.contains(EffectSet::FS) {
+            self = self.union(Self::FS);
+        }
+        if effects.contains(EffectSet::NET) {
+            self = self.union(Self::NET);
+        }
+        self
+    }
+
     /// Returns `true` iff a function with `effects` and `syscalls` satisfies `#![blaze::sans_io]`:
     /// zero syscall authority, no blocking, and no suspension.
     #[inline]
     pub const fn is_sans_io_clean(effects: EffectSet, syscalls: SyscallSet) -> bool {
-        syscalls.is_empty() && !effects.contains(EffectSet::BLOCK) && !effects.contains(EffectSet::SUSPEND)
+        syscalls.with_effect_authority(effects).is_empty()
+            && !effects.contains(EffectSet::BLOCK)
+            && !effects.contains(EffectSet::SUSPEND)
     }
 
     /// Returns `true` iff a function with `effects` and `syscalls` is async-signal-safe:
-    /// no allocation, no blocking, no suspension, and all syscalls within
+    /// only pure computation, panic or divergence, and all syscalls within
     /// [`Self::ASYNC_SIGNAL_SAFE`].
     #[inline]
     pub const fn is_async_signal_safe(effects: EffectSet, syscalls: SyscallSet) -> bool {
-        !effects.contains(EffectSet::ALLOC)
-            && !effects.contains(EffectSet::BLOCK)
-            && !effects.contains(EffectSet::SUSPEND)
-            && syscalls.is_subset_of(Self::ASYNC_SIGNAL_SAFE)
+        matches!(check_async_signal_safe(effects, syscalls), Ok(()))
     }
 }
 
@@ -279,6 +289,8 @@ pub enum AsyncSignalSafetyError {
     SuspendNotSignalSafe,
     /// Body exercises kernel syscall authority outside [`SyscallSet::ASYNC_SIGNAL_SAFE`].
     DisallowedSyscalls { disallowed: SyscallSet },
+    /// Shared state and device execution lack a signal-safe guarantee.
+    DisallowedEffects { disallowed: EffectSet },
 }
 
 impl fmt::Display for AsyncSignalSafetyError {
@@ -292,6 +304,9 @@ impl fmt::Display for AsyncSignalSafetyError {
             ),
             AsyncSignalSafetyError::SuspendNotSignalSafe => f.write_str(
                 "async-signal-safety violation: `suspend` requires a runtime coroutine driver unavailable in a signal handler or `pre_exec` hook",
+            ),
+            AsyncSignalSafetyError::DisallowedEffects { disallowed } => write!(
+                f, "async-signal-safety violation: effects {disallowed} lack a signal-safe guarantee"
             ),
             AsyncSignalSafetyError::DisallowedSyscalls { disallowed } => write!(
                 f,
@@ -309,7 +324,8 @@ impl core::error::Error for AsyncSignalSafetyError {}
 /// - Rejects [`EffectSet::ALLOC`] (allocator locks deadlock across `fork()` / signal entry).
 /// - Rejects [`EffectSet::BLOCK`] and [`EffectSet::SUSPEND`] (blocking/mutex locks and runtime
 ///   coroutine suspension deadlock across `fork()` / signal entry).
-/// - Rejects any syscall bit outside [`SyscallSet::ASYNC_SIGNAL_SAFE`].
+/// - Rejects syscall authority including filesystem and network effects, shared state,
+///   and device or convergent operations.
 #[inline]
 pub const fn check_async_signal_safe(
     effects: EffectSet,
@@ -324,16 +340,22 @@ pub const fn check_async_signal_safe(
     if effects.contains(EffectSet::SUSPEND) {
         return Err(AsyncSignalSafetyError::SuspendNotSignalSafe);
     }
-    let disallowed = syscalls.difference(SyscallSet::ASYNC_SIGNAL_SAFE);
+    let disallowed = syscalls.with_effect_authority(effects).difference(SyscallSet::ASYNC_SIGNAL_SAFE);
     if !disallowed.is_empty() {
         return Err(AsyncSignalSafetyError::DisallowedSyscalls { disallowed });
+    }
+    let disallowed = effects.difference(EffectSet::PANIC.union(EffectSet::DIVERGE));
+    if !disallowed.is_pure() {
+        return Err(AsyncSignalSafetyError::DisallowedEffects { disallowed });
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AsyncSignalSafetyError, EffectSet, SyscallSet, check_async_signal_safe, check_sans_io, is_async_signal_safe,
+    };
 
     const ALL_DOMAINS: [SyscallSet; 8] = [
         SyscallSet::CLOCK,
@@ -439,14 +461,27 @@ mod tests {
     }
 
     #[test]
+    fn effect_authority_survives_empty_syscall_summary() {
+        for (effects, disallowed) in [
+            (EffectSet::FS, SyscallSet::FS),
+            (EffectSet::NET, SyscallSet::NET),
+            (EffectSet::FS.union(EffectSet::NET), SyscallSet::FS.union(SyscallSet::NET)),
+        ] {
+            assert!(check_sans_io(effects, SyscallSet::EMPTY).is_err());
+            assert_eq!(
+                check_async_signal_safe(effects, SyscallSet::EMPTY),
+                Err(AsyncSignalSafetyError::DisallowedSyscalls { disallowed })
+            );
+        }
+    }
+
+    #[test]
     fn check_async_signal_safe_exhaustive_oracle_over_all_effects_and_syscalls() {
-        for eff_bits in 0u16..=31 {
+        for eff_bits in 0u16..=EffectSet::ALL_HOST_AND_DEVICE.bits() {
             let effects = EffectSet::from_bits(eff_bits);
             for sys_bits in 0u8..=u8::MAX {
                 let syscalls = SyscallSet::from_bits(sys_bits);
-                let expected_ok = !effects.contains(EffectSet::ALLOC)
-                    && !effects.contains(EffectSet::BLOCK)
-                    && !effects.contains(EffectSet::SUSPEND)
+                let expected_ok = effects.is_subset_of(EffectSet::PANIC.union(EffectSet::DIVERGE))
                     && syscalls.is_subset_of(SyscallSet::ASYNC_SIGNAL_SAFE);
                 assert_eq!(is_async_signal_safe(effects, syscalls), expected_ok);
                 assert_eq!(check_async_signal_safe(effects, syscalls).is_ok(), expected_ok);

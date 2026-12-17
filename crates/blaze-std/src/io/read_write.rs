@@ -150,7 +150,7 @@ impl<P: Rights> ReadSome for FileCursor<'_, P> {
 
     fn read_some(&mut self, cx: &Cx, into: &mut [u8]) -> Result<usize, FsError> {
         let read = self.file.read_into(into, self.at).wait(cx)?;
-        self.at += read as u64;
+        self.at += crate::int::Cast::<usize, u64>::widen(read);
         Ok(read)
     }
 }
@@ -351,8 +351,8 @@ impl<'b, R: ReadSome> BufReader<'b, R> {
                 Some(at) => (at + 1, true),
                 None => (held.len(), false),
             };
-            if appended + take > most {
-                let room = most - appended;
+            let room = most - appended;
+            if take > room {
                 into.try_extend(&held[..room]).map_err(BufError::Full)?;
                 self.window.consume(room);
                 return Err(BufError::TooLong { most });
@@ -451,7 +451,7 @@ mod tests {
             assert_eq!(lines.as_slice(), TEXT, "buffer of {size}: the lines are the file");
             let want: std::vec::Vec<std::vec::Vec<u8>> = TEXT.split_inclusive(|&b| b == b'\n').map(<[u8]>::to_vec).collect();
             assert_eq!(each, want, "buffer of {size}: each line once, its feed kept");
-            assert_eq!(reader.into_parts().inner.position(), TEXT.len() as u64);
+            assert_eq!(reader.into_parts().inner.position(), crate::int::Cast::<usize, u64>::widen(TEXT.len()));
         }
     }
 
@@ -471,10 +471,10 @@ mod tests {
             panic!("a lent buffer");
         };
         let mut into = Bytes::new_in(cx.frame(), "bstd::io read_write test bound");
-        match reader.read_until(&cx, Until { byte: b'\n', most: 5 }, &mut into) {
-            Err(BufError::TooLong { most: 5 }) => {}
-            _ => panic!("a line of 11 bytes under a bound of 5 is refused, naming the bound"),
-        }
+        assert!(matches!(
+            reader.read_until(&cx, Until { byte: b'\n', most: 5 }, &mut into),
+            Err(BufError::TooLong { most: 5 })
+        ), "a line of 11 bytes under a bound of 5 is refused, naming the bound");
         assert_eq!(into.as_slice(), b"first", "what was appended stays");
         let mut rest = [0u8; 16];
         let Ok(n) = reader.read_some(&cx, &mut rest) else { panic!("the reader goes on") };

@@ -67,16 +67,6 @@ fn least_unsorted(m: usize) -> Vec<u64> {
     }
 }
 
-/// The values a verdict's least tape holds, trailing zeros cut, or why there is none.
-fn least_of(verdict: &Verdict) -> Result<blaze_own::Vec<u64, crate::Root>, String> {
-    let Verdict::Failed(failed) = verdict else {
-        return Err(format!("the search did not end `Failed`: {verdict:?}"));
-    };
-    let mut values = blaze_own::Vec::new_in(crate::Root::default());
-    failed.least.values_in(&mut values);
-    Ok(values)
-}
-
 /// Whether a search (with `plant`) over `body` ends on exactly `least`.
 fn ends_on(
     plant: Plant,
@@ -84,13 +74,13 @@ fn ends_on(
     least: &[u64],
 ) -> Result<(), String> {
     let verdict = search_planted(Config::DEFAULT, plant, body);
-    let values = least_of(&verdict)?;
-    match values == least {
+    let Verdict::Failed(failed) = &verdict else {
+        return Err(format!("the search did not end `Failed`: {verdict:?}"));
+    };
+    crate::tests::with_replay_values(&failed.least, |values| match values == least {
         true => Ok(()),
-        false => {
-            Err(format!("the search ended on {values:?}, not the least failing tape {least:?}"))
-        }
-    }
+        false => Err(format!("the search ended on {values:?}, not the least failing tape {least:?}")),
+    })
 }
 
 /// The invariant: a search over a body with a known least failing tape ends on exactly that tape.
@@ -98,8 +88,8 @@ fn ends_on(
 fn a_search_ends_on_the_least_failing_tape() {
     crate::check(Config::cases(12), |tape| {
         let t = tape.range(1..100, "t");
-        let k = usize::try_from(tape.range(1..6, "k")).expect("k is drawn below 6");
-        let m = usize::try_from(tape.range(1..7, "m")).expect("m is drawn below 7");
+        let k = usize::try_from(tape.range(1..6, "k")).map_err(|error| format!("k below 6: {error}"))?;
+        let m = usize::try_from(tape.range(1..7, "m")).map_err(|error| format!("m below 7: {error}"))?;
         ends_on(Plant::None, |inner| at_least(inner, t), &[t])?;
         // With `edge-first` (test.md S1a) the list first draws its size kind, calm on the least
         // tape; the shrinker never deletes a leading calm choice. S2's replay decisions are the
@@ -182,8 +172,8 @@ fn replays_exactly(plant: Plant, t: u64) -> Result<(), String> {
     let Verdict::Failed(failed) = &found else {
         return Err(format!("the search did not end `Failed`: {found:?}"));
     };
-    let values = least_of(&found)?;
-    let config = Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(values.to_vec()) });
+    let values = crate::tests::with_replay_values(&failed.least, |values| values.to_vec());
+    let config = Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(values) });
     let replay = search(config, |inner| at_least(inner, t));
     let Verdict::Failed(again) = &replay else {
         return Err(format!("the least tape, given back, did not fail: {replay:?}"));
@@ -247,7 +237,7 @@ fn reports_outside_reads(plant: Plant) -> Result<(), String> {
 /// `Verdict::NotAFunction`.
 #[test]
 fn a_body_that_reads_outside_its_tape_is_not_a_function() {
-    reports_outside_reads(Plant::None).unwrap();
+    assert_eq!(reports_outside_reads(Plant::None), Ok(()));
 }
 
 #[test]
@@ -320,6 +310,42 @@ fn phases(
 }
 
 #[test]
+fn final_replay_checks_even_calm_draws_with_the_same_failure_origin() {
+    for extra in [false, true] {
+        let mut calls = 0;
+        let (verdict, order) = phases(Search::new(Config::cases(1).shrink_runs(1)), |tape| {
+            calls += 1;
+            let value = tape.next_u64(if calls == 3 && !extra { "different" } else { "x" });
+            if calls == 3 && extra {
+                tape.next_u64("extra");
+            }
+            Err(format!("failed on {value}"))
+        });
+        assert_eq!(order, [Phase::Generate, Phase::Shrink, Phase::Final]);
+        let Verdict::NotAFunction { tape, first, again: Ended::Failed(again), .. } = verdict else {
+            panic!("a changed choice trace was accepted as an exact replay");
+        };
+        assert!(tape.is_empty());
+        assert_eq!(first.text, "failed on 0");
+        assert_eq!(first, again);
+    }
+}
+
+#[test]
+#[should_panic(expected = "excludes `BLAZE_SIM_SEEDS`")]
+fn a_direct_seed_cannot_silently_replace_a_run() {
+    let given = Given { seed: Some(7), seeds: Some(1000), tape: None };
+    let _search = Search::new(Config::DEFAULT.given(given));
+}
+
+#[test]
+#[should_panic(expected = "`BLAZE_SIM_SEEDS` is 0")]
+fn a_direct_count_cannot_request_zero_seeds() {
+    let given = Given { seeds: Some(0), ..Given::NOTHING };
+    let _search = Search::new(Config::DEFAULT.given(given));
+}
+
+#[test]
 fn a_given_seed_runs_alone_and_is_shrunk() {
     let config = Config::DEFAULT.given(Given { seed: Some(7), seeds: None, tape: None });
     let (verdict, phases) = phases(Search::new(config), |tape| at_least(tape, 1));
@@ -329,7 +355,7 @@ fn a_given_seed_runs_alone_and_is_shrunk() {
     assert_eq!(phases.last(), Some(&Phase::Final));
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases), (Some(7), 1, 1));
-    assert_eq!(least_of(&verdict).unwrap(), [1]);
+    assert!(crate::tests::with_replay_values(&failed.least, |values| values == [1]));
 }
 
 #[test]
@@ -339,7 +365,41 @@ fn a_given_tape_runs_alone_with_no_shrinking() {
     assert_eq!(phases, vec![Phase::Given]);
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases, failed.shrink_runs), (None, 1, 1, 0));
-    assert_eq!(least_of(&verdict).unwrap(), [0, 5]);
+    assert!(crate::tests::with_replay_values(&failed.least, |values| values == [0, 5]));
+}
+
+#[test]
+fn a_given_tape_cannot_pass_with_a_nonzero_tail() {
+    let given = Given { tape: Some(vec![3]), ..Given::NOTHING };
+    let mut search = Search::new(Config::DEFAULT.given(given));
+    assert!(matches!(search.next(), Next::Run(_)));
+    let wrong = Tape::replay(&[3, 1]);
+    wrong.next_u64("x");
+    wrong.next_u64("tail");
+    let mut record = Record::new();
+    wrong.finish(&mut record);
+    search.ran(&record, Ended::Passed);
+    let Next::Done(Verdict::Failed(failed)) = search.next() else {
+        panic!("the driver supplied a different tape");
+    };
+    assert_eq!(failed.failure.origin, Origin::Harness);
+    assert!(failed.failure.text.contains("nonzero choice"));
+}
+
+#[test]
+fn a_nonzero_tail_cannot_replace_the_best_shrink() {
+    let mut record = Record::new();
+    let first = Tape::replay(&[9]);
+    first.next_u64("x");
+    first.finish(&mut record);
+    let mut shrinker = Shrinker::new(&record, 1);
+    assert!(matches!(shrinker.next(), Some([])));
+    let wrong = Tape::replay(&[1]);
+    wrong.next_u64("x");
+    wrong.finish(&mut record);
+    shrinker.ran(&record, true);
+    assert_eq!(shrinker.best(), &[9]);
+    assert!(shrinker.next().is_none());
 }
 
 #[test]
@@ -402,7 +462,7 @@ fn the_shrinker_never_proposes_a_tape_twice_nor_runs_past_its_budget() {
         }
         assert!(ended, "the shrinker with a budget of {budget} proposed past it");
         assert!(shrinker.runs() <= budget, "{} runs over a budget of {budget}", shrinker.runs());
-        assert_eq!(shrinker.runs() as usize, proposed.len());
+        assert_eq!(crate::board::at(shrinker.runs()), proposed.len());
     }
 }
 

@@ -17,6 +17,7 @@
 //!   edition left out)`
 
 
+use crate::test_assert::Must;
 use super::rungs;
 
 use std::collections::BTreeMap;
@@ -104,7 +105,7 @@ fn kind(at: HeadAt) -> &'static str {
 
 /// The toolchain on its shelf.
 fn toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -114,7 +115,7 @@ fn toolchain() -> Toolchain {
 fn round_trip_all(what: &str, rel: &[(String, String)], edition: &str, cuts: bool) -> Seen {
     let tc = toolchain();
     let files: Vec<(String, String)> = rel.iter().map(|(p, t)| (format!("/krate/{p}"), t.clone())).collect();
-    let edition = edition::PackageEdition::of_manifest(edition).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(edition).must("a known edition");
     let user = UserCrate { name: "krate", dir: "/krate/", root: "/krate/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("{what}: the crates: {e}"));
     let crates = inputs.crates();
@@ -122,7 +123,7 @@ fn round_trip_all(what: &str, rel: &[(String, String)], edition: &str, cuts: boo
     let g = Alloc::global();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{what}: resolve_crates: {e}"));
     let sources: Vec<SourceFile<'_>> = rel.iter().map(|(path, text)| SourceFile { path, text }).collect();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, g).unwrap_or_else(|e| panic!("{what}: front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, g);
     let mut seen = Seen::default();
@@ -161,7 +162,7 @@ fn round_trip_all(what: &str, rel: &[(String, String)], edition: &str, cuts: boo
     // The lifetime parts of every fn and ADT, made (or refused) in the store: a record holds them.
     let ats: Vec<HeadAt> = heads_in(&store, g).iter().copied().collect();
     let parts: Vec<HeadAt> = ats.iter().copied().filter(|at| matches!(at, HeadAt::Fn(_) | HeadAt::Adt(_))).collect();
-    store.make_lives(&names, &front.keys, &parts);
+    store.make_lives(&names, &front.keys, &parts).must("file lifetimes");
 
     let origin = |key| blaze_ladder::front2::project::head_digest::opaque_origin(&names, &front.keys, &store, key);
     for at in ats {
@@ -176,19 +177,19 @@ fn round_trip_all(what: &str, rel: &[(String, String)], edition: &str, cuts: boo
             Err(e) => panic!("{what}: {at:?}: not encoded: {e}"),
         };
         let decoded = decode(&bytes, text, &store.tys, g).unwrap_or_else(|e| panic!("{what}: {at:?}: not decoded: {e}"));
-        let lowered = from_store(&store, at).expect("encoded above");
+        let lowered = from_store(&store, at).must("encoded above");
         if let Some(part) = same(lowered, decoded.as_ref(), store.tys.view()) {
             panic!("{what}: {at:?}: the decoded head differs from the lowered one in {part}");
         }
         let again = decoded.encode(store.tys.view(), g).unwrap_or_else(|e| panic!("{what}: {at:?}: decoded, not encoded again: {e}"));
         assert!(bytes[..] == again[..], "{what}: {at:?}: encoded again, the bytes differ");
-        let fresh = stable_tys(g).expect("a fresh stable table");
+        let fresh = stable_tys(g).must("a fresh stable table");
         let elsewhere = decode(&bytes, text, &fresh, g).unwrap_or_else(|e| panic!("{what}: {at:?}: not decoded into a fresh table: {e}"));
         let from_fresh = elsewhere.encode(fresh.view(), g).unwrap_or_else(|e| panic!("{what}: {at:?}: not encoded from a fresh table: {e}"));
         assert!(bytes[..] == from_fresh[..], "{what}: {at:?}: encoded from a fresh table, the bytes differ");
         if cuts {
             for cut in 0..bytes.len() {
-                let scratch = stable_tys(g).expect("a fresh stable table");
+                let scratch = stable_tys(g).must("a fresh stable table");
                 match decode(&bytes[..cut], text, &scratch, g) {
                     Err(HeadRecordError::Short { .. }) => {}
                     Ok(_) => panic!("{what}: {at:?}: cut at {cut} of {} bytes, decoded", bytes.len()),
@@ -244,13 +245,13 @@ fn every_head_round_trips_equal() {
 fn one_lifetime_moves_the_digest() {
     let tc = toolchain();
     let files = [("/krate/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "krate", dir: "/krate/", root: "/krate/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let mut key = |n: &str| {
@@ -261,9 +262,9 @@ fn one_lifetime_moves_the_digest() {
         checker_of(lib)
     };
     let (kx, ky) = (key("pick_x"), key("pick_y"));
-    let regions_x = store.regions.made(kx).expect("`pick_x`: its regions filed with its head");
-    let regions_y = store.regions.made(ky).expect("`pick_y`: its regions filed with its head");
-    let (hx, hy) = (&store.fns[&kx], &store.fns[&ky]);
+    let regions_x = store.regions.made(kx).must("`pick_x`: its regions filed with its head");
+    let regions_y = store.regions.made(ky).must("`pick_y`: its regions filed with its head");
+    let (hx, hy) = (store.fns.get(&kx).must("stored function head"), store.fns.get(&ky).must("stored function head"));
     assert!(hx.inputs[..] == hy.inputs[..] && hx.output == hy.output, "the two fns' erased types are equal: only a lifetime differs");
     assert!(!regions_x.regions().same(regions_y.regions()), "the two fns' regions differ");
     let Ok(HeadRef::Fn { key, head, preds, static_, misses, .. }) = from_store(&store, HeadAt::Fn(kx)) else {
@@ -295,16 +296,16 @@ fn one_lifetime_moves_the_digest() {
 fn every_head_of_the_rungs_round_trips_equal() {
     let dir = rungs::ladder().join("front2");
     let mut rung_names: Vec<String> = std::fs::read_dir(&dir)
-        .expect("the ladder's front2 directory")
-        .map(|e| e.expect("a directory entry").file_name().into_string().expect("a UTF-8 rung name"))
+        .must("the ladder's front2 directory")
+        .map(|e| e.must("a directory entry").file_name().into_string().must("a UTF-8 rung name"))
         .filter(|n| (n.starts_with("x-") || n.starts_with("x0-")) && ["Cargo.toml", "expected", "src/main.rs"].iter().all(|f| dir.join(n).join(f).is_file()))
         .collect();
     rung_names.sort();
     let (mut heads, mut ran, mut left_out) = (0, 0, 0);
     for rung in &rung_names {
         let at = dir.join(rung);
-        let manifest = std::fs::read_to_string(at.join("Cargo.toml")).expect("a rung's Cargo.toml");
-        let line = manifest.lines().find_map(|l| l.trim().strip_prefix("edition")).expect("an edition line");
+        let manifest = std::fs::read_to_string(at.join("Cargo.toml")).must("a rung's Cargo.toml");
+        let line = manifest.lines().find_map(|l| l.trim().strip_prefix("edition")).must("an edition line");
         let edition = line.trim().trim_start_matches('=').trim().trim_matches('"').to_string();
         if !edition.starts_with("blaze-") {
             eprintln!("front2_head_records: {rung} is of edition {edition}: left out");

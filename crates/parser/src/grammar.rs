@@ -42,7 +42,7 @@ mod verify;
 
 use crate::{
     SyntaxKind::{self, *},
-    T, TokenSet,
+    TokenSet,
     parser::{CompletedMarker, Marker, Parser},
     sink::Sink,
 };
@@ -129,7 +129,7 @@ pub(crate) mod entry {
             let m = p.start();
 
             while !p.at(EOF) {
-                if p.at(T!['}']) {
+                if p.at(R_CURLY) {
                     p.err_and_bump("expected expression, item or let statement");
                     continue;
                 }
@@ -160,8 +160,8 @@ pub(crate) mod entry {
 
         pub(crate) fn type_<S: Sink>(p: &mut Parser<'_, S>) {
             let m = p.start();
-            types::type_(p);
-            if p.at(EOF) {
+            let parsed = types::type_checked(p);
+            if parsed && p.at(EOF) {
                 m.abandon(p);
                 return;
             }
@@ -208,10 +208,9 @@ pub(crate) fn top_level_item<S: Sink>(p: &mut Parser<'_, S>) {
     items::item_or_macro(p, false, true, false);
 }
 
-/// One associated item of a `trait` block, as `items::trait_item_list` parses one (allowing
-/// Rust 2015 anonymous method parameters).
+/// One trait item in isolation, with no enclosing brace to preserve during recovery.
 pub(crate) fn trait_item<S: Sink>(p: &mut Parser<'_, S>) {
-    items::item_or_macro(p, false, false, true);
+    items::trait_item(p, false);
 }
 
 /// A `{ .. }` block alone, every body in it parsed: what [`reparser`] gives for a
@@ -225,27 +224,34 @@ pub(crate) fn reparser<S: Sink>(
     first_child: Option<SyntaxKind>,
     parent: Option<SyntaxKind>,
 ) -> Option<fn(&mut Parser<'_, S>)> {
-    let res = match node {
-        BLOCK_EXPR => expressions::block_expr,
-        // A record type's list (`#![blaze::records]`) is read from outside it where it is a
-        // generic argument (`types::at_record_type_arg`), so it is never parsed alone.
-        RECORD_FIELD_LIST => match parent? {
-            RECORD_TYPE => return None,
-            _ => items::record_field_list,
-        },
-        RECORD_EXPR_FIELD_LIST => items::record_expr_field_list,
-        VARIANT_LIST => items::variant_list,
-        MATCH_ARM_LIST => items::match_arm_list,
-        USE_TREE_LIST => items::use_tree_list,
-        EXTERN_ITEM_LIST => items::extern_item_list,
-        TOKEN_TREE if first_child? == T!['{'] => items::token_tree,
-        ASSOC_ITEM_LIST => match parent? {
-            IMPL => items::assoc_item_list,
-            TRAIT => items::trait_item_list,
-            _ => return None,
-        },
-        ITEM_LIST => items::item_list,
-        _ => return None,
+    let res: fn(&mut Parser<'_, S>) = if node == BLOCK_EXPR {
+        // An edit can turn a cleanup block into a constructor of the same name.
+        if matches!(parent, Some(DEFER_EXPR | ERRDEFER_EXPR)) {
+            return None;
+        }
+        expressions::block_expr
+    } else if node == RECORD_FIELD_LIST && parent? != RECORD_TYPE {
+        // A record type's list is read from outside it when it is a generic argument.
+        items::record_field_list
+    } else if node == RECORD_EXPR_FIELD_LIST {
+        items::record_expr_field_list
+    } else if node == VARIANT_LIST {
+        items::variant_list
+    } else if node == MATCH_ARM_LIST {
+        items::match_arm_list
+    } else if node == USE_TREE_LIST {
+        items::use_tree_list
+    } else if node == EXTERN_ITEM_LIST {
+        items::extern_item_list
+    } else if node == TOKEN_TREE && first_child? == L_CURLY {
+        items::token_tree
+    } else if node == ASSOC_ITEM_LIST && parent == Some(TRAIT) {
+        // Only the impl header tells us if proof items are legal.
+        items::trait_item_list
+    } else if node == ITEM_LIST {
+        items::item_list
+    } else {
+        return None;
     };
     Some(res)
 }
@@ -269,78 +275,67 @@ impl BlockLike {
     }
 }
 
-const VISIBILITY_FIRST: TokenSet = TokenSet::new(&[T![pub]]);
+const VISIBILITY_FIRST: TokenSet = TokenSet::new(&[PUB_KW]);
 
 fn opt_visibility<S: Sink>(p: &mut Parser<'_, S>, in_tuple_field: bool) -> bool {
-    if !p.at(T![pub]) {
+    if !p.at(PUB_KW) {
         return false;
     }
 
     let m = p.start();
-    p.bump(T![pub]);
+    p.bump(PUB_KW);
     opt_visibility_inner(p, in_tuple_field);
     m.complete(p, VISIBILITY);
     true
 }
 
 fn opt_visibility_inner<S: Sink>(p: &mut Parser<'_, S>, in_tuple_field: bool) -> bool {
-    if !p.at(T!['(']) {
+    if !p.at(L_PAREN) {
         return false;
     }
 
-    match p.nth(1) {
-        // test crate_visibility
-        // pub(crate) struct S;
-        // pub(self) struct S;
-        // pub(super) struct S;
+    // test crate_visibility
+    // pub(crate) struct S;
+    // pub(self) struct S;
+    // pub(super) struct S;
 
-        // test_err crate_visibility_empty_recover
-        // pub() struct S;
+    // test_err crate_visibility_empty_recover
+    // pub() struct S;
 
-        // test pub_parens_typepath
-        // struct B(pub (super::A));
-        // struct B(pub (crate::A,));
-        T![crate] | T![self] | T![super] | T![ident] | T![')']
-            if p.nth(2) != T![:]
-            // If we are in a tuple struct, then the parens following `pub`
-            // might be an tuple field, not part of the visibility. So in that
-            // case we don't want to consume an identifier.
+    // test pub_parens_typepath
+    // struct B(pub (super::A));
+    // struct B(pub (crate::A,));
 
-            // test pub_tuple_field
-            // struct MyStruct(pub (u32, u32));
-            // struct MyStruct(pub (u32));
-            // struct MyStruct(pub ());
-            && !(in_tuple_field && matches!(p.nth(1), T![ident] | T![')'])) =>
-        {
-            let m = p.start();
-            p.bump(T!['(']);
-            paths::vis_path(p);
-            p.expect(T![')']);
-            m.complete(p, VISIBILITY_INNER);
-            return true;
-        }
-        // test crate_visibility_in
-        // pub(in super::A) struct S;
-        // pub(in crate) struct S;
-        T![in] => {
-            let m = p.start();
-            p.bump(T!['(']);
-            p.bump(T![in]);
-            paths::vis_path(p);
-            p.expect(T![')']);
-            m.complete(p, VISIBILITY_INNER);
-            return true;
-        }
-        _ => {}
+    // test pub_tuple_field
+    // struct MyStruct(pub (u32, u32));
+    // struct MyStruct(pub (u32));
+    // struct MyStruct(pub ());
+
+    // test crate_visibility_in
+    // pub(in super::A) struct S;
+    // pub(in crate) struct S;
+    let next = p.nth(1);
+    // In tuple structs the parentheses may instead enclose a field type.
+    let plain = matches!(next, CRATE_KW | SELF_KW | SUPER_KW | IDENT | R_PAREN)
+        && p.nth(2) != COLON
+        && !(in_tuple_field && matches!(next, IDENT | R_PAREN));
+    if !plain && next != IN_KW {
+        return false;
     }
-    false
+    let m = p.start();
+    p.bump(L_PAREN);
+    p.eat(IN_KW);
+    paths::vis_path(p);
+    p.expect_token(R_PAREN);
+    m.complete(p, VISIBILITY_INNER);
+    true
 }
 
 fn opt_rename<S: Sink>(p: &mut Parser<'_, S>) {
-    if p.at(T![as]) {
+    if p.at(AS_KW) {
         let m = p.start();
-        p.bump(T![as]);
-        if !p.eat(T![_]) {
+        p.bump(AS_KW);
+        if !p.eat(UNDERSCORE) {
             name(p);
         }
         m.complete(p, RENAME);
@@ -348,17 +343,17 @@ fn opt_rename<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 fn abi<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at(T![extern]));
+    assert!(p.at(EXTERN_KW));
     let abi = p.start();
-    p.bump(T![extern]);
+    p.bump(EXTERN_KW);
     p.eat(STRING);
     abi.complete(p, ABI);
 }
 
 fn opt_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-    if p.at(T![->]) {
+    if p.at(THIN_ARROW) {
         let m = p.start();
-        p.bump(T![->]);
+        p.bump(THIN_ARROW);
         p.with_ret_type(types::type_no_bounds);
         m.complete(p, RET_TYPE);
         true
@@ -393,7 +388,7 @@ fn name_r<S: Sink>(p: &mut Parser<'_, S>, recovery: TokenSet) {
 /// identifier interpolation (`{f.name}`, `set_{f.name}`, `with_{f.name}_opt`) strictly inside
 /// `comptime for` blocks where a valid Rust item name is never followed directly by `{`.
 fn assoc_name_r<S: Sink>(p: &mut Parser<'_, S>, recovery: TokenSet) {
-    if p.in_comptime_for() && (p.at(T!['{']) || (p.at(IDENT) && p.nth_at(1, T!['{']))) {
+    if p.in_comptime_for() && (p.at(L_CURLY) || (p.at(IDENT) && p.nth_at(1, L_CURLY))) {
         interp_name(p);
     } else {
         name_r(p, recovery);
@@ -408,13 +403,13 @@ fn assoc_name<S: Sink>(p: &mut Parser<'_, S>) {
 /// as a single `NAME` node strictly inside a `comptime for` associated-item header.
 fn interp_name<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
-    while p.at(T!['{']) || p.at(IDENT) {
-        if p.at(T!['{']) {
-            p.bump(T!['{']);
+    while p.at(L_CURLY) || p.at(IDENT) {
+        if p.at(L_CURLY) {
+            p.bump(L_CURLY);
             p.in_full(|p| {
                 expressions::expr(p);
             });
-            p.expect(T!['}']);
+            p.expect_token(R_CURLY);
         } else {
             p.bump(IDENT);
         }
@@ -434,7 +429,7 @@ fn name_any_identifier<S: Sink>(p: &mut Parser<'_, S>) {
 
 /// An error at a name that is missing; a `}` there is left to close the block around it.
 fn err_name<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
-    if p.at(T!['}']) {
+    if p.at(R_CURLY) {
         p.error(message);
     } else {
         p.err_and_bump(message);
@@ -452,7 +447,7 @@ fn name_ref<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 fn name_ref_or_self<S: Sink>(p: &mut Parser<'_, S>) {
-    if matches!(p.current(), T![ident] | T![self]) {
+    if matches!(p.current(), IDENT | SELF_KW) {
         let m = p.start();
         p.bump_any();
         m.complete(p, NAME_REF);
@@ -462,7 +457,7 @@ fn name_ref_or_self<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 fn name_ref_or_upper_self<S: Sink>(p: &mut Parser<'_, S>) {
-    if matches!(p.current(), T![ident] | T![Self]) {
+    if matches!(p.current(), IDENT | SELF_TYPE_KW) {
         let m = p.start();
         p.bump_any();
         m.complete(p, NAME_REF);
@@ -472,7 +467,7 @@ fn name_ref_or_upper_self<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 const PATH_NAME_REF_KINDS: TokenSet =
-    TokenSet::new(&[IDENT, T![self], T![super], T![crate], T![Self]]);
+    TokenSet::new(&[IDENT, SELF_KW, SUPER_KW, CRATE_KW, SELF_TYPE_KW]);
 
 fn name_ref_mod_path<S: Sink>(p: &mut Parser<'_, S>) {
     if p.at_ts(PATH_NAME_REF_KINDS) {
@@ -512,19 +507,24 @@ fn lifetime<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 fn error_block<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
-    assert!(p.at(T!['{']));
+    assert!(p.at(L_CURLY));
     let m = p.start();
     p.error(message);
-    p.bump(T!['{']);
-    expressions::expr_block_contents(p);
-    p.eat(T!['}']);
+    if p.at_contextual_kw(LAZY_BODY) {
+        // The outline token already includes the closing brace.
+        p.bump_lazy(BLOCK_EXPR, 1);
+    } else {
+        p.bump(L_CURLY);
+        expressions::expr_block_contents(p);
+        p.eat(R_CURLY);
+    }
     m.complete(p, ERROR);
 }
 
 // test_err top_level_let
 // let ref foo: fn() = 1 + 3;
 fn error_let_stmt<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
-    assert!(p.at(T![let]));
+    assert!(p.at(LET_KW));
     let m = p.start();
     p.error(message);
     expressions::let_stmt(p, expressions::Semicolon::Optional);
@@ -539,19 +539,15 @@ fn error_let_stmt<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
 /// (or breaks when the next token is outside its `FIRST` set, which never includes `}`), allowing
 /// enclosing blocks to close cleanly.
 fn depth_limit_error<S: Sink>(p: &mut Parser<'_, S>) {
-    match p.current() {
-        EOF | T!['}'] => {
-            p.error("recursion limit exceeded");
-        }
-        T!['{'] | T!['('] | T!['['] => {
-            let m = p.start();
-            p.error("recursion limit exceeded");
-            items::token_tree(p);
-            m.complete(p, ERROR);
-        }
-        _ => {
-            p.err_and_bump("recursion limit exceeded");
-        }
+    if matches!(p.current(), EOF | R_CURLY) {
+        p.error("recursion limit exceeded");
+    } else if matches!(p.current(), L_CURLY | L_PAREN | L_BRACK) {
+        let m = p.start();
+        p.error("recursion limit exceeded");
+        items::token_tree(p);
+        m.complete(p, ERROR);
+    } else {
+        p.err_and_bump("recursion limit exceeded");
     }
 }
 
@@ -597,16 +593,17 @@ fn delimited<S: Sink>(
             }
         }
     }
-    if bra == T!['{'] && !p.at(ket) && p.curly_closes(open) {
+    if bra == L_CURLY && !p.at(ket) && p.curly_closes(open) {
         let m = p.start();
         p.error("expected R_CURLY");
-        while !p.at(EOF) && !p.at(T!['}']) {
-            match p.current() {
-                T!['{'] | T!['('] | T!['['] => items::token_tree(p),
-                _ => p.bump_any(),
+        while !p.at(EOF) && !p.at(R_CURLY) {
+            if matches!(p.current(), L_CURLY | L_PAREN | L_BRACK) {
+                items::token_tree(p);
+            } else {
+                p.bump_any();
             }
         }
         m.complete(p, ERROR);
     }
-    p.expect(ket);
+    p.expect_token(ket);
 }

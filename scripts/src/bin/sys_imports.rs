@@ -16,6 +16,8 @@
 //! source finds (a builtin LLVM lowers to a C call, a thread-local's `__tls_get_addr`) is found
 //! too. It builds nothing: the caller builds blaze-sys for the target and names the rlib.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints.
 const DOC: &str = r#"sys_imports: blaze-sys references no C-library symbol on Linux; on macOS it imports only the libSystem symbols its list names (D180, the no-C-library decision of 2026-11-20).
 
@@ -80,8 +82,13 @@ use std::{
 use blaze_script::{
     fail,
     input::{self, Fields, Input, InputError},
-    read_text, run_within,
+    run_within,
 };
+
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
 
 const SCRIPT: &str = "sys_imports";
 /// How long one nm may run (rule 69): an rlib of a few megabytes lists in well under a second.
@@ -158,7 +165,7 @@ impl Input for Args {
         }
         let ratchet = f.str_or_null("ratchet")?;
         match (target, &ratchet, command) {
-            (Target::Linux, Some(_), _) => {
+            (Target::Linux, Some(_), Command::Check | Command::Write) => {
                 return Err(InputError(format!(
                     "{} is given for linux, which has no list: its remainder must be empty",
                     f.at("ratchet")
@@ -167,10 +174,10 @@ impl Input for Args {
             (Target::Linux, None, Command::Write) => {
                 return Err(InputError("`write` is for macos: linux has no list to write".to_owned()));
             }
-            (Target::Macos, None, _) => {
+            (Target::Macos, None, Command::Check | Command::Write) => {
                 return Err(InputError(format!("field {} is required for macos", f.at("ratchet"))));
             }
-            _ => {}
+            (Target::Linux, None, Command::Check) | (Target::Macos, Some(_), Command::Check | Command::Write) => {}
         }
         Ok(Args { command, target, objects, builtins: f.str("builtins", None)?, nm: f.str("nm", None)?, ratchet })
     }
@@ -192,7 +199,7 @@ enum ImportsError {
     /// A symbol whose form is not the target's: the files were built for another.
     TargetMismatch { target: Target, name: String, member: String },
     /// The list is not there or not UTF-8.
-    RatchetUnread { path: String },
+    RatchetUnread { path: String, why: String },
     /// A row of the list that is not `<name>  # <reason>`.
     RatchetRow { path: String, line: usize, what: &'static str },
     /// A row out of order, or a name twice.
@@ -220,7 +227,7 @@ impl fmt::Display for ImportsError {
                 "{name:?} in {member} is not a {} object's symbol: the files were built for another target",
                 target.name()
             ),
-            ImportsError::RatchetUnread { path } => write!(f, "{path} is not there or is not UTF-8"),
+            ImportsError::RatchetUnread { path, why } => write!(f, "reading {path}: {why}"),
             ImportsError::RatchetRow { path, line, what } => write!(f, "{path}:{line}: {what}"),
             ImportsError::RatchetOrder { path, line, name } => {
                 write!(f, "{path}:{line}: {name} is out of order or listed twice: the rows are sorted, each name once")
@@ -333,7 +340,13 @@ fn remainder(target: Target, undefined: &[Sym], defined: &BTreeSet<String>) -> R
 fn listed(nm: &str, path: &str, flags: &[&str]) -> Result<Vec<Sym>, ImportsError> {
     let mut argv = vec![nm, "-A", "-P"];
     argv.extend_from_slice(flags);
-    argv.push(path);
+    let operand;
+    if path.starts_with('-') || path.starts_with('@') {
+        operand = format!("./{path}");
+        argv.push(&operand);
+    } else {
+        argv.push(path);
+    }
     let ran = run_within(&argv, Path::new("."), Duration::from_secs(NM_SECONDS))
         .map_err(|why| ImportsError::NmNotStarted { nm: nm.to_owned(), why })?
         .ok_or_else(|| ImportsError::NmTimedOut { nm: nm.to_owned(), path: path.to_owned() })?;
@@ -458,14 +471,22 @@ fn run(it: &Args) -> Result<(Vec<String>, String), ImportsError> {
         left.len()
     );
     let Some(ratchet) = &it.ratchet else { return Ok((linux_problems(&left), summary)) };
-    let text = match (read_text(Path::new(ratchet)), it.command) {
-        (Some(text), _) => text,
-        (None, Command::Write) => String::new(),
-        (None, Command::Check) => return Err(ImportsError::RatchetUnread { path: ratchet.clone() }),
+    let _guard = if it.command == Command::Write {
+        let dir = Path::new(ratchet).parent().unwrap_or_else(|| Path::new("."));
+        Some(lock::directory(dir).map_err(|e| ImportsError::NotWritten {
+            path: ratchet.clone(), why: format!("locking {}: {e}", dir.display()),
+        })?)
+    } else {
+        None
+    };
+    let text = match std::fs::read_to_string(ratchet) {
+        Ok(text) => blaze_script::universal_newlines(text),
+        Err(e) if it.command == Command::Write && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(ImportsError::RatchetUnread { path: ratchet.clone(), why: e.to_string() }),
     };
     let rows = parse_ratchet(ratchet, &text)?;
     if it.command == Command::Write {
-        std::fs::write(ratchet, render(&left, &rows)).map_err(|e| ImportsError::NotWritten { path: ratchet.clone(), why: e.to_string() })?;
+        atomic::write(Path::new(ratchet), render(&left, &rows).as_bytes()).map_err(|e| ImportsError::NotWritten { path: ratchet.clone(), why: e.to_string() })?;
         return Ok((Vec::new(), format!("{summary}; {ratchet} written ({} rows)", left.len())));
     }
     Ok((macos_problems(&left, &rows, ratchet), summary))
@@ -640,15 +661,17 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     /// The script's own cases run under `blaze test` and `cargo test` too.
     #[test]

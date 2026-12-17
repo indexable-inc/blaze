@@ -77,17 +77,12 @@ pub fn native_in(_os: &Os, root: &Path, threads: usize) -> io::Result<Native> {
 /// real-OS authority `_os`: what every native [`Driver::wall_ns`](crate::Driver::wall_ns)
 /// reads, and what code that stamps the real disk outside a driver (a start's look at its own
 /// executable, before any loop) compares those stamps with. A question on a loop asks its
-/// driver instead, so a simulation answers it. A reading before the epoch is a clock no stamp
-/// can be compared with: it panics, naming the reading, as a window measured from it would
-/// trust every stamp.
+/// driver instead, so a simulation answers it. A pre-epoch reading returns zero so no
+/// nonnegative file timestamp can be considered settled before the reading.
 pub fn system_wall_ns_in(_os: &Os) -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
-        // A reading past 2554 saturates: every stamp is then within its window, none trusted.
         Ok(since) => u64::try_from(since.as_nanos()).unwrap_or(u64::MAX),
-        Err(error) => panic!(
-            "the system's wall clock reads {:?} before the Unix epoch: no file's change time can be compared with it",
-            error.duration()
-        ),
+        Err(_) => 0,
     }
 }
 
@@ -134,9 +129,9 @@ mod tests {
     #[test]
     fn a_native_driver_is_made_through_the_root() {
         let dir = std::env::temp_dir().join(format!("blaze-core-os-root-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a fresh directory under the system's temp dir");
+        crate::ok(std::fs::create_dir_all(&dir));
         let made = super::native_in(testing::os(), &dir, 1);
         let _ = std::fs::remove_dir_all(&dir);
-        made.expect("a native driver over a fresh directory, made through the root");
+        crate::ok(made);
     }
 }

@@ -5,7 +5,7 @@
 
 use blaze_mem::{Frame, Tag};
 use blaze_own::{Arena, LinearGuard, cap::String};
-use blaze_sim::{Broke, Config, Tape, broke, check};
+use blaze_sim::{Broke, Config, Tape, check};
 use blaze_text::{Put, Show};
 
 use crate::{
@@ -65,6 +65,7 @@ fn make_verified<'a>(
 
 fn make_lock_for_manifest<'a>(
     layer: LayerKind,
+    platform: HostPlatform,
     manifest_digest: ManifestDigest,
     blaze_ver: &'a str,
     blaze_bytes: &'a [u8],
@@ -75,7 +76,7 @@ fn make_lock_for_manifest<'a>(
     let blaze_art = make_verified(
         "blaze",
         blaze_ver,
-        HostPlatform::DarwinAarch64,
+        platform,
         blaze_bytes,
         CapProfile::Workspace,
         arena,
@@ -134,12 +135,21 @@ fn stale_repo_lockfile_after_editing_blaze_rs_is_hard_refusal() {
     "#;
     let env_v1 = eval_env_source(src_v1, Target::DARWIN_AARCH64, PureEvalBudget::SHIPPED, arena)
         .expect("eval v1");
+    let ripgrep = make_verified(
+        "ripgrep",
+        "14.1.0",
+        HostPlatform::DarwinAarch64,
+        b"ripgrep-bin",
+        CapProfile::Workspace,
+        arena,
+    );
     let lock_v1 = make_lock_for_manifest(
         LayerKind::Repo,
+        HostPlatform::DarwinAarch64,
         env_v1.manifest_digest(),
         "0.20261203.0",
         b"blaze-bin-v1",
-        &[],
+        &[ripgrep.as_locked()],
         env_v1.vars.as_slice(),
         arena,
     );
@@ -282,6 +292,7 @@ fn direnv_entering_and_leaving_repo_switches_path_and_restores_global_env() {
     );
     let global_lock = make_lock_for_manifest(
         LayerKind::Home,
+        HostPlatform::DarwinAarch64,
         ManifestDigest::from_bytes(blaze_blake3::hash(b"global-manifest")),
         "0.20261201.0",
         b"blaze-global-0.20261201.0",
@@ -303,6 +314,7 @@ fn direnv_entering_and_leaving_repo_switches_path_and_restores_global_env() {
     );
     let repo_lock = make_lock_for_manifest(
         LayerKind::Repo,
+        HostPlatform::DarwinAarch64,
         ManifestDigest::from_bytes(blaze_blake3::hash(b"repo-manifest")),
         "0.20261203.0",
         b"blaze-repo-0.20261203.0",
@@ -420,6 +432,9 @@ fn shell_escaping_prevents_injection_across_bash_zsh_and_fish() {
     assert!(is_valid_env_key("EDITOR"));
     assert!(is_valid_env_key("_BLAZE_1"));
     assert!(!is_valid_env_key("PATH"));
+    for key in ["PROMPT2", "RPS1", "PSVAR", "periodic_functions", "BASH_REMATCH"] {
+        assert!(!is_valid_env_key(key));
+    }
     assert!(!is_valid_env_key("BAD;KEY"));
     assert!(!is_valid_env_key("1STARTS_WITH_DIGIT"));
     assert!(!is_valid_env_key(""));
@@ -545,6 +560,7 @@ fn lockfile_canonical_round_trip_and_tampered_digest_refusal() {
     );
     let sealed = make_lock_for_manifest(
         LayerKind::Repo,
+        HostPlatform::DarwinAarch64,
         ManifestDigest::from_bytes(blaze_blake3::hash(b"manifest-roundtrip")),
         "0.20261203.0",
         b"blaze-binary-bytes",
@@ -558,6 +574,17 @@ fn lockfile_canonical_round_trip_and_tampered_digest_refusal() {
     assert_eq!(decoded.lock_digest(), sealed.lock_digest());
     assert_eq!(decoded.lock(), sealed.lock());
     assert_eq!(decoded.lock().vars.as_slice()[0].value, "line1\nline2\\end");
+    for name in ["../tool", "org/../tool", "/tool", "tools\\tool", "C:/tool"] {
+        assert!(LockedPkg { name, ..pkg.as_locked() }.validate().is_err());
+    }
+    let empty_manifest = EnvLock {
+        layer: LayerKind::Repo,
+        manifest_digest: ManifestDigest::ZERO,
+        blaze_pin: sealed.lock().blaze_pin,
+        packages: ArenaGuard::new(),
+        vars: ArenaGuard::new(),
+    };
+    assert!(VerifiedEnvLock::seal(empty_manifest, arena).is_err());
 
     // Tamper 1 byte in the body (`14.1.0` -> `14.1.1`) -> MUST fail with `TamperedLockDigest`.
     let idx = encoded.find("14.1.0").expect("version present");
@@ -575,6 +602,12 @@ fn lockfile_canonical_round_trip_and_tampered_digest_refusal() {
 fn update_planner_verifies_sha256_blake3_slsa_and_refuses_tampering() {
     let frame = test_frame();
     let arena = frame.arena();
+
+    assert_eq!(HostPlatform::parse("aarch64-unknown-linux-musl"), None);
+    assert_eq!(
+        HostPlatform::parse(HostPlatform::LinuxAarch64.triple()),
+        Some(HostPlatform::LinuxAarch64)
+    );
 
     // Tampered raw bytes refused at `verify_artifact` (Rule 74).
     let good_bytes = b"authentic-blaze-binary";
@@ -600,6 +633,15 @@ fn update_planner_verifies_sha256_blake3_slsa_and_refuses_tampering() {
         Err(EnvError::MissingAttestation { .. })
     ));
 
+    let no_cap = CandidateArtifact {
+        cap_manifest_digest: CapProfile::Custom.default_manifest_digest(),
+        ..cand
+    };
+    assert!(matches!(
+        verify_artifact(&ArtifactVerifyInput { candidate: no_cap, raw_bytes: good_bytes }, arena),
+        Err(EnvError::MissingAttestation { .. })
+    ));
+
     // Valid update plan: Install -> Upgrade + Remove!
     let mut m1 = RepoEnv::new()
         .with_blaze("0.20261203.0")
@@ -610,8 +652,8 @@ fn update_planner_verifies_sha256_blake3_slsa_and_refuses_tampering() {
     m1.canonicalize();
 
     let b1 = make_verified("blaze", "0.20261203.0", HostPlatform::DarwinAarch64, b"b1", CapProfile::Workspace, arena);
-    let rg1 = make_verified("ripgrep", "14.0.0", HostPlatform::DarwinAarch64, b"rg1", CapProfile::ReadOnly, arena);
-    let fd1 = make_verified("fd", "9.0.0", HostPlatform::DarwinAarch64, b"fd1", CapProfile::ReadOnly, arena);
+    let rg1 = make_verified("ripgrep", "14.0.0", HostPlatform::DarwinAarch64, b"rg1", CapProfile::Workspace, arena);
+    let fd1 = make_verified("fd", "9.0.0", HostPlatform::DarwinAarch64, b"fd1", CapProfile::Workspace, arena);
 
     let plan1 = plan_env_update(LayerKind::Repo, &m1, None, &b1, &[rg1, fd1], arena)
         .expect("initial plan");
@@ -818,6 +860,122 @@ fn unified_system_spec_across_darwin_linux_and_bare_metal_blaze_os() {
 }
 
 #[test]
+fn switch_rejects_each_changed_identity_field_before_lock_validation() {
+    let frame = test_frame();
+    let arena = frame.arena();
+    let platform = HostPlatform::DarwinAarch64;
+    let system = SystemSpec::new(platform).with_blaze("1");
+    let lock = make_lock_for_manifest(
+        LayerKind::System, platform, system.manifest_digest(), "1", b"blaze", &[], &[], arena,
+    );
+    let plan = || diff_system_specs(None, &system, arena).expect("system plan");
+    VerifiedSwitch::verify(plan(), &lock).expect("unchanged target");
+    let reject = |changed| {
+        assert!(matches!(
+            VerifiedSwitch::verify(changed, &lock),
+            Err(EnvError::InvalidLedger { what: "switch identity changed after diff" })
+        ));
+    };
+    let mut changed = plan();
+    changed.layer = LayerKind::Home;
+    reject(changed);
+    let mut changed = plan();
+    changed.platform = HostPlatform::LinuxAarch64;
+    reject(changed);
+    let mut changed = plan();
+    changed.target_system_blake3 = crate::SystemDigest::ZERO;
+    reject(changed);
+    let mut changed = plan();
+    changed.target_services_hash = Digest32::from_bytes([1; 32]);
+    reject(changed);
+    let mut changed = plan();
+    changed.target_dotfiles_hash = Digest32::from_bytes([2; 32]);
+    reject(changed);
+    let mut changed = plan();
+    changed.bare_metal_changed = true;
+    reject(changed);
+    let other = SystemSpec::new(platform)
+        .with_firewall_port(arena, FirewallPortSpec { port: 443, proto_udp: false, allow_ixtp: false })
+        .expect("firewall rule");
+    let mut changed = plan();
+    changed.firewall = diff_system_specs(None, &other, arena).expect("other plan").firewall;
+    reject(changed);
+}
+
+#[test]
+fn package_sharing_cannot_hide_duplicates_or_conflicting_requirements() {
+    let frame = test_frame();
+    let arena = frame.arena();
+    let platform = HostPlatform::DarwinAarch64;
+    let pkg = PkgSpec::attested("fd", "9", platform);
+    let system = SystemSpec::new(platform)
+        .with_pkg(arena, pkg).expect("system package")
+        .with_pkg(arena, pkg).expect("duplicate system package");
+    assert!(matches!(diff_system_specs(None, &system, arena), Err(EnvError::InvalidLedger { .. })));
+    let system = system.with_home(crate::HomeSpec::new());
+    assert!(matches!(diff_system_specs(None, &system, arena), Err(EnvError::InvalidLedger { .. })));
+
+    let home = crate::HomeSpec::new()
+        .with_pkg(arena, pkg).expect("home package")
+        .with_pkg(arena, pkg).expect("duplicate home package");
+    assert!(matches!(diff_home_specs(platform, None, &home, arena), Err(EnvError::InvalidLedger { .. })));
+    let system = SystemSpec::new(platform).with_home(home);
+    assert!(matches!(diff_system_specs(None, &system, arena), Err(EnvError::InvalidLedger { .. })));
+
+    let home = crate::HomeSpec::new()
+        .with_pkg(arena, PkgSpec::attested("fd", "10", platform)).expect("different home version");
+    let system = SystemSpec::new(platform).with_blaze("1")
+        .with_pkg(arena, pkg).expect("system package")
+        .with_home(home);
+    let fd = make_verified("fd", "9", platform, b"fd", CapProfile::Workspace, arena).as_locked();
+    let lock = make_lock_for_manifest(
+        LayerKind::System, platform, system.manifest_digest(), "1", b"blaze", &[fd], &[], arena,
+    );
+    let plan = diff_system_specs(None, &system, arena).expect("composed requirements");
+    assert!(matches!(
+        VerifiedSwitch::verify(plan, &lock),
+        Err(EnvError::MalformedWireLine { what: "manifest and lock row counts differ", .. })
+    ));
+}
+
+#[test]
+fn switch_checks_lock_rows_even_when_the_manifest_digest_matches() {
+    let frame = test_frame();
+    let arena = frame.arena();
+    let platform = HostPlatform::DarwinAarch64;
+    let pkg = PkgSpec::attested("fd", "9", platform);
+    let home = crate::HomeSpec::new()
+        .with_blaze("1")
+        .with_pkg(arena, pkg).expect("home package")
+        .with_var(arena, "EDITOR", "zed").expect("home variable");
+    let fd = make_verified("fd", "9", platform, b"fd", CapProfile::Workspace, arena).as_locked();
+    let vars = home.vars.as_slice();
+    let wrong = [EnvVar { key: "EDITOR", value: "vim" }];
+    let pkgs = [fd];
+    for (version, packages, values) in [
+        ("2", &pkgs[..], vars),
+        ("1", &[][..], vars),
+        ("1", &pkgs[..], &wrong[..]),
+    ] {
+        let lock = make_lock_for_manifest(
+            LayerKind::Home, platform, home.manifest_digest(), version, b"blaze",
+            packages, values, arena,
+        );
+        let plan = diff_home_specs(platform, None, &home, arena).expect("home plan");
+        assert!(VerifiedSwitch::verify(plan, &lock).is_err());
+    }
+    let system = SystemSpec::new(platform)
+        .with_pkg(arena, pkg).expect("system package")
+        .with_home(home);
+    let lock = make_lock_for_manifest(
+        LayerKind::System, platform, system.manifest_digest(), "1", b"blaze",
+        &pkgs, &[EnvVar { key: "EDITOR", value: "zed" }], arena,
+    );
+    let plan = diff_system_specs(None, &system, arena).expect("system plan");
+    VerifiedSwitch::verify(plan, &lock).expect("one lock row for the shared package");
+}
+
+#[test]
 fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
     let frame = test_frame();
     let arena = frame.arena();
@@ -845,6 +1003,7 @@ fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
 
     let lock1 = make_lock_for_manifest(
         LayerKind::System,
+        s1.platform,
         s1.manifest_digest(),
         "0.20261203.0",
         b"blaze-sys-v1",
@@ -860,6 +1019,16 @@ fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
     assert_eq!(gen1.gen_id, GenerationId(1));
     assert_eq!(gen1.parent_gen, None);
     assert_eq!(ledger.current_id(), Some(GenerationId(1)));
+
+    let home = crate::HomeSpec::new().with_blaze("1");
+    let home_lock = make_lock_for_manifest(
+        LayerKind::Home, s1.platform, home.manifest_digest(), "1", b"blaze", &[], &[], arena,
+    );
+    let home_plan = diff_home_specs(s1.platform, None, &home, arena).expect("home plan");
+    let home_switch = VerifiedSwitch::verify(home_plan, &home_lock).expect("home switch");
+    assert!(ledger.commit_switch(arena, &home_switch).is_err());
+    assert_eq!(ledger.current_record(), Some(gen1));
+    assert_eq!(ledger.records().len(), 1);
 
     // Edit system spec for generation 2.
     let mut s2 = SystemSpec::new(HostPlatform::DarwinAarch64)
@@ -894,6 +1063,7 @@ fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
     // Properly locked `s2` commits cleanly as generation 2.
     let lock2 = make_lock_for_manifest(
         LayerKind::System,
+        s2.platform,
         s2.manifest_digest(),
         "0.20261204.0",
         b"blaze-sys-v2",
@@ -947,6 +1117,13 @@ fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
 fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
     let frame = test_frame();
     let arena = frame.arena();
+    let failure = |context: &str, error: EnvError| {
+        Broke::oracle(render(arena, |out| {
+            out.put_str(context);
+            out.put_str(": ");
+            error.show(out);
+        }))
+    };
 
     let steps = tape.below(12, "steps") + 2;
     let mut ledger = GenerationLedger::new();
@@ -975,11 +1152,12 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
                             arena,
                             SysctlSpec { key: "net.core.rmem_max", value: "67108864" },
                         )
-                        .map_err(|_| broke!(oracle: "sysctl alloc failed"))?;
+                        .map_err(|error| failure("sysctl alloc failed", error))?;
                 }
                 sys.canonicalize();
                 let lock = make_lock_for_manifest(
                     LayerKind::System,
+                    plat,
                     sys.manifest_digest(),
                     ver,
                     ver.as_bytes(),
@@ -989,23 +1167,23 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
                 );
                 // Lockfile encode/decode round-trip invariant.
                 let encoded_lock = encode_lock(&lock, arena)
-                    .map_err(|_| broke!(oracle: "encode lock failed"))?
+                    .map_err(|error| failure("encode lock failed", error))?
                     .as_str();
                 let decoded_lock = verify_and_decode_lock(encoded_lock, arena)
-                    .map_err(|_| broke!(oracle: "decode lock failed"))?;
+                    .map_err(|error| failure("decode lock failed", error))?;
                 if decoded_lock.lock_digest() != lock.lock_digest() {
-                    return Err(broke!(oracle: "lock digest mismatch after round-trip"));
+                    return Err(Broke::oracle("lock digest mismatch after round-trip"));
                 }
 
                 let plan = diff_system_specs(prev_sys.as_ref(), &sys, arena)
-                    .map_err(|_| broke!(oracle: "diff_system_specs failed"))?;
+                    .map_err(|error| failure("diff_system_specs failed", error))?;
                 let verified = VerifiedSwitch::verify(plan, &decoded_lock)
-                    .map_err(|_| broke!(oracle: "VerifiedSwitch rejected matching lock"))?;
+                    .map_err(|error| failure("VerifiedSwitch rejected matching lock", error))?;
                 let rec = ledger
                     .commit_switch(arena, &verified)
-                    .map_err(|_| broke!(oracle: "commit_switch failed"))?;
+                    .map_err(|error| failure("commit_switch failed", error))?;
                 if ledger.current_id() != Some(rec.gen_id) {
-                    return Err(broke!(oracle: "current_id did not flip atomically"));
+                    return Err(Broke::oracle("current_id did not flip atomically"));
                 }
                 prev_sys = Some(sys);
             }
@@ -1017,20 +1195,20 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
                     let target = ledger.records()[pick_idx];
                     let rolled = ledger
                         .rollback(Some(target.gen_id))
-                        .map_err(|_| broke!(oracle: "rollback to existing generation failed"))?;
+                        .map_err(|error| failure("rollback to existing generation failed", error))?;
                     if rolled != target || ledger.current_id() != Some(target.gen_id) {
-                        return Err(broke!(oracle: "rollback did not restore exact generation"));
+                        return Err(Broke::oracle("rollback did not restore exact generation"));
                     }
                 }
             }
             // 3: Ledger wire round-trip invariant.
             _ => {
                 let wire = encode_ledger(&ledger, arena)
-                    .map_err(|_| broke!(oracle: "encode_ledger failed"))?;
+                    .map_err(|error| failure("encode_ledger failed", error))?;
                 let decoded = decode_ledger(wire.as_str(), arena)
-                    .map_err(|_| broke!(oracle: "decode_ledger failed"))?;
+                    .map_err(|error| failure("decode_ledger failed", error))?;
                 if decoded != ledger {
-                    return Err(broke!(oracle: "ledger round-trip mismatch"));
+                    return Err(Broke::oracle("ledger round-trip mismatch"));
                 }
             }
         }

@@ -325,7 +325,7 @@ fn build_records() -> (&'static Names<'static>, &'static Records<'static>) {
         input("dep", "/dep/lib.rs", &[("core", CORE_AT)]),
         input("core", "/core/lib.rs", &[]),
     ];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), alloc: None, std: None, proc_macro: None, bstd: None };
+    let sysroot = Sysroot { core: Some(CrateId(crate::must_ok(u32::try_from(CORE_AT), "crate index"))), alloc: None, std: None, proc_macro: None, bstd: None };
     let bump = blaze_own::testing::bump();
     let names: &'static Names<'static> = bump.alloc_val(
         resolve_crates(&crates, sysroot, &Texts, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}")),
@@ -362,7 +362,7 @@ fn build_records() -> (&'static Names<'static>, &'static Records<'static>) {
     let crate_names: &'static [&'static str] = bump.alloc_slice_copy(&crate_names);
     let keys: &'static [CrateItemKey] = bump.alloc_slice_copy(&keys);
     let kept: &'static Kept = bump.alloc_val(Kept(bump.alloc_slice_copy(&kept)));
-    let frame: &'static blaze_mem::Frame = bump.alloc_val(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"));
+    let frame: &'static blaze_mem::Frame = bump.alloc_val(crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"));
     let log: &'static Log<'static> = bump.alloc_val(Log::new(crate_names, g));
     let records: &'static Records<'static> = bump.alloc_val(Records::new(keys, kept, log, frame, g));
     (names, records)
@@ -381,7 +381,7 @@ fn run_body(records: &'static Records<'static>, key: ItemKey) -> BodyOut<'static
     let g = a();
     let unused = Recorder::new(RecorderOpts { alloc: g });
     let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: LANG, reads: &unused });
-    let frame: &'static blaze_mem::Frame = blaze_own::testing::bump().alloc_val(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("body frame"));
+    let frame: &'static blaze_mem::Frame = blaze_own::testing::bump().alloc_val(crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "body frame"));
     let body = BodyFrame {
         frame,
         alloc: a(),
@@ -404,11 +404,10 @@ fn run_body(records: &'static Records<'static>, key: ItemKey) -> BodyOut<'static
 
 fn fn_key(names: &'static Names<'static>, records: &'static Records<'static>, name: &str) -> ItemKey {
     for listed in list_with(records, Listing::FnsAndInitializers, a()).iter() {
-        if let BodyRef::Free(k) = listed.body
-            && let Some(item) = names.item_text(k)
-            && item.name == Some(name)
-        {
-            return k;
+        if let BodyRef::Free(k) = listed.body {
+            if names.item_text(k).is_some_and(|item| item.name == Some(name)) {
+                return k;
+            }
         }
     }
     panic!("function `{name}` not found in app");
@@ -499,7 +498,7 @@ fn local_inner_macros_token_hygiene_positives_and_negative_controls() {
     // Verify the exact stringified literal text through `blaze-zir` + `ScopedBy`.
     {
         let alloc = a();
-        let item = names.item_text(neg2a_key).expect("neg2_stringify item text");
+        let item = crate::must_some(names.item_text(neg2a_key), "neg2_stringify item text");
         let scoped = blaze_ladder::front2::scoped::ScopedBy { names: records, module: item.module, prepared: None, blocks: None };
         let mut expand = blaze_zir::body::by_name::ByName::with_names(&scoped, NoHost, alloc);
         let lowered = blaze_zir::body::lower_body_expanding(item.text, Edition::E2021, &mut NoCfg, &mut NoVals, &mut expand, alloc)
@@ -507,12 +506,12 @@ fn local_inner_macros_token_hygiene_positives_and_negative_controls() {
         assert!(expand.findings().is_empty(), "neg2_stringify findings: {:?}", expand.findings());
         let view = lowered.view();
         let mut lits = Covariant::new(Vec::new(), alloc);
-        for i in 0..u32::try_from(view.exprs.len()).expect("exprs fit u32") {
+        for i in 0..crate::must_ok(u32::try_from(view.exprs.len()), "exprs fit u32") {
             let id = blaze_zir::body::ExprId(i);
             if matches!(view.expr(id), Ok(blaze_zir::body::Expr::Lit(blaze_zir::body::Lit::Str))) {
-                let r = view.expr_range(id).expect("expr range");
+                let r = crate::must_ok(view.expr_range(id), "expr range");
                 with alloc = alloc {
-                    lits.push(view.text_at(r).expect("str lit text"));
+                    lits.push(crate::must_ok(view.text_at(r), "str lit text"));
                 }
             }
         }

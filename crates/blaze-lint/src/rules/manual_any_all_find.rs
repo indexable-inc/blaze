@@ -27,7 +27,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualAnyAllFind,
     name: "manual-any-all-find",
     lint: "manual_any_all_find",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -130,7 +130,7 @@ pub(super) fn flag_initializer(view: &View<'_, '_>, val: usize) -> Option<InitKi
 /// Matches a loop body `from..to` that consists solely of `if <cond> { <then> }` (no `else` branch,
 /// optional trailing `;`). Returns `(check_expr_from, check_expr_to, then_open, then_close)`,
 /// handling both `if <cond>` and `if let <pat> = <expr>`.
-fn match_sole_if_no_else(view: &View<'_, '_>, from: usize, to: usize) -> Option<(usize, usize, usize, usize)> {
+pub(super) fn match_sole_if_no_else(view: &View<'_, '_>, from: usize, to: usize) -> Option<(usize, usize, usize, usize)> {
     if from >= to || !view.is_ident(from, "if") {
         return None;
     }
@@ -168,7 +168,7 @@ fn match_sole_if_no_else(view: &View<'_, '_>, from: usize, to: usize) -> Option<
                     K::P(b'=') if !view.pair(cur, b'=', b'=') && !view.pair(cur, b'=', b'>') => {
                         return Some((cur + 1, then_open, then_open, then_close));
                     }
-                    _ => {}
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
                 }
             }
             cur += 1;
@@ -216,8 +216,21 @@ fn matches_then_assign_break(
     after == to
 }
 
-/// Matches `Some(<inner>)` or `Option::Some(<inner>)` across `from..to` with pure `<inner>`.
+/// Matches `Some(<inner>)` or `Option::Some(<inner>)`, including a final pipe stage.
 fn matches_some_value(view: &View<'_, '_>, from: usize, to: usize, var_name: &str) -> bool {
+    if to >= from + 4 && view.is_ident(to - 1, "Some") {
+        let target = if to >= from + 7 && view.is_ident(to - 4, "Option") && view.colons(to - 3) {
+            to - 4
+        } else {
+            to - 1
+        };
+        if view.after_pipe(target) {
+            let end = target - 2;
+            return !range_has_early_exit(view, from, end)
+                && !range_has_assignment(view, from, end)
+                && !range_mentions_ident(view, from, end, var_name);
+        }
+    }
     let mut cur = from;
     if cur + 3 < to && view.is_ident(cur, "Option") && view.colons(cur + 1) {
         cur += 3;
@@ -242,6 +255,17 @@ mod tests {
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::ManualAnyAllFind;
+
+    #[test]
+    fn piped_some_needs_a_pure_operand() {
+        assert_eq!(found(R,
+            "fn f() { let mut r = None; for x in xs { if x |> valid { r = x |> Option::Some; break; } } }",
+            FILE), [("manual-find", "for x in xs")]);
+        none(R, &[
+            "fn f() { let mut r = None; for x in xs { if valid(x) { r = parse(x)? |> Some; break; } } }",
+            "fn f() { let mut r = None; inline for x in xs { if valid(x) { r = x |> Some; break; } } }",
+        ]);
+    }
 
     #[test]
     fn registration_metadata_and_steps() {

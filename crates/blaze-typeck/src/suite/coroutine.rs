@@ -278,7 +278,7 @@ fn question_mark_targets_the_async_block() {
     let root = b.block(&[], Some(e7));
     let c = check_body(&fx, &b, it.main, root, Plant::None, InferPlant::None);
     assert!(c.diags.is_empty(), "{:?}", c.diags);
-    let shown = crate::fixture::show(&fx, c.types.view(), c.expr_ty[fut.0 as usize]);
+    let shown = crate::fixture::show(&fx, c.types.view(), c.expr_ty[fut.ix()]);
     assert!(shown.starts_with("future#") && shown.contains("<Result<(), Error>;"), "{shown}");
 }
 
@@ -305,7 +305,7 @@ fn async_closure_called_and_awaited() {
     let root = b.block(&[s0], Some(e7));
     let c = check_body(&fx, &b, it.c_async, root, Plant::None, InferPlant::None);
     assert!(c.diags.is_empty(), "{:?}", c.diags);
-    let ty = |e: ExprId| crate::fixture::show(&fx, c.types.view(), c.expr_ty[e.0 as usize]);
+    let ty = |e: ExprId| crate::fixture::show(&fx, c.types.view(), c.expr_ty[e.ix()]);
     assert_eq!(ty(e0), "Ready");
     assert_eq!(ty(e1), "u8");
     assert_eq!(ty(e7), "u8");

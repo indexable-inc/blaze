@@ -16,6 +16,8 @@ pub enum FixError {
     OutOfRange { range: Span },
     /// An edit's range splits a character at byte `at`.
     NotCharBoundary { at: u32 },
+    /// The combined output cannot fit in a single string allocation.
+    OutputTooLarge,
 }
 
 /// `text` with every edit of `edits` (an item-relative range and its replacement) made at once.
@@ -29,11 +31,11 @@ pub fn apply(text: &str, edits: &[(Span, &str)], alloc: Alloc<'_>) -> Result<Str
 
 fn apply_edits(text: &str, edits: &[(Span, &str)]) -> Result<String, FixError> using alloc: Alloc<'_> {
     for (range, _) in edits {
-        if range.start > range.end || range.end as usize > text.len() {
+        if range.start > range.end || crate::index(range.end) > text.len() {
             return Err(FixError::OutOfRange { range: *range });
         }
         for end in [range.start, range.end] {
-            if !text.is_char_boundary(end as usize) {
+            if !text.is_char_boundary(crate::index(end)) {
                 return Err(FixError::NotCharBoundary { at: end });
             }
         }
@@ -50,14 +52,21 @@ fn apply_edits(text: &str, edits: &[(Span, &str)]) -> Result<String, FixError> u
             return Err(FixError::Overlap { first, second });
         }
     }
-    let grows: usize = edits.iter().map(|(_, new)| new.len()).sum();
-    let mut out = String::with_capacity(text.len() + grows);
+    // The ranges are disjoint. Subtract all removed bytes first, since
+    // replacement strings can share storage and their lengths can overflow.
+    let retained = edits.iter().fold(text.len(), |len, (range, _)| len - crate::index(range.len()));
+    let size = edits.iter().try_fold(retained, |len, (_, new)| len.checked_add(new.len()));
+    let Some(size) = size.filter(|&len| isize::try_from(len).is_ok()) else {
+        order.free();
+        return Err(FixError::OutputTooLarge);
+    };
+    let mut out = String::with_capacity(size);
     let mut at = 0usize;
     for index in order.iter() {
         let (range, new) = edits[*index];
-        out.push_str(&text[at..range.start as usize]);
+        out.push_str(&text[at..crate::index(range.start)]);
         out.push_str(new);
-        at = range.end as usize;
+        at = crate::index(range.end);
     }
     order.free();
     out.push_str(&text[at..]);

@@ -13,7 +13,7 @@
 //!   zero NaN/Inf.
 
 use bstd::math::{cosf, expf, sinf, sqrtf};
-use blaze_own::{Alloc, DropWith, cap::CompactVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 
 use crate::{
     TtsError,
@@ -60,6 +60,23 @@ pub struct FormantTarget {
     pub nasal: f32,
     /// Fraction of phoneme duration spent in stop closure (`0.0` for non-plosives).
     pub closure_frac: f32,
+}
+
+// Public targets can have opposite-sign endpoints whose difference overflows.
+// Preserve the table's usual interpolation order for same-sign endpoints.
+#[inline]
+fn interpolate_formant(a: f32, b: f32, weight: f32) -> f32 {
+    let a = f32_sanitize(a);
+    let b = f32_sanitize(b);
+    if weight == 0.0 {
+        a
+    } else if weight == 1.0 {
+        b
+    } else if (a < 0.0) != (b < 0.0) {
+        f32_sanitize(a * (1.0 - weight) + b * weight)
+    } else {
+        f32_sanitize(a + (b - a) * weight)
+    }
 }
 
 impl FormantTarget {
@@ -129,20 +146,20 @@ impl FormantTarget {
     /// diphthongs from onset to offset.
     #[inline]
     pub fn at_progress(mut self, progress: f32) -> Self {
-        let t = f32_clamp(progress, 0.0, 1.0);
+        let t = f32_sanitize(f32_clamp(progress, 0.0, 1.0));
         // Raised-cosine glide concentrated in the middle 70% of the phoneme.
         let glide = 0.5 * (1.0 - cosf(PI_F32 * t));
-        self.f1_hz += (self.f1_end_hz - self.f1_hz) * glide;
-        self.f2_hz += (self.f2_end_hz - self.f2_hz) * glide;
-        self.f3_hz += (self.f3_end_hz - self.f3_hz) * glide;
+        self.f1_hz = interpolate_formant(self.f1_hz, self.f1_end_hz, glide);
+        self.f2_hz = interpolate_formant(self.f2_hz, self.f2_end_hz, glide);
+        self.f3_hz = interpolate_formant(self.f3_hz, self.f3_end_hz, glide);
         self
     }
 
     /// Linearly blends `self` toward `other` by `w` (`0.0..=1.0`) for smooth coarticulation.
     #[inline]
     pub fn blend(self, other: Self, w: f32) -> Self {
-        let w = f32_clamp(w, 0.0, 1.0);
-        let lerp = |a: f32, b: f32| a + (b - a) * w;
+        let w = f32_sanitize(f32_clamp(w, 0.0, 1.0));
+        let lerp = |a: f32, b: f32| interpolate_formant(a, b, w);
         Self {
             f1_hz: lerp(self.f1_hz, other.f1_hz),
             f2_hz: lerp(self.f2_hz, other.f2_hz),
@@ -162,7 +179,7 @@ impl FormantTarget {
             fric_hz: lerp(self.fric_hz, other.fric_hz),
             fric_bw_hz: lerp(self.fric_bw_hz, other.fric_bw_hz),
             nasal: lerp(self.nasal, other.nasal),
-            closure_frac: self.closure_frac,
+            closure_frac: f32_sanitize(self.closure_frac),
         }
     }
 }
@@ -794,10 +811,11 @@ impl AudioTrack {
         self.samples.as_slice()
     }
 
-    /// Peak absolute sample amplitude.
+    /// Peak absolute sample amplitude. Non-finite samples count as silence.
     pub fn peak_abs(&self) -> f32 {
         let mut peak = 0.0_f32;
-        for &s in self.samples.as_slice() {
+        for &sample in self.samples.as_slice() {
+            let s = f32_sanitize(sample);
             let a = if s < 0.0 { -s } else { s };
             if a > peak {
                 peak = a;
@@ -806,18 +824,24 @@ impl AudioTrack {
         peak
     }
 
-    /// Root-mean-square (RMS) energy of the audio track.
+    /// Root-mean-square amplitude. Non-finite samples count as silence.
     pub fn rms(&self) -> f32 {
         let sl = self.samples.as_slice();
-        if sl.is_empty() {
+        let peak = self.peak_abs();
+        if peak == 0.0 {
             return 0.0;
         }
-        let inv_n = 1.0 / usize_to_f32(sl.len());
+        // Scale before squaring, then compensate for rounding on long tracks.
         let mut sum_sq = 0.0_f32;
-        for &s in sl {
-            sum_sq += (s * s) * inv_n;
+        let mut correction = 0.0_f32;
+        for &sample in sl {
+            let s = f32_sanitize(sample) / peak;
+            let term = s * s - correction;
+            let next = sum_sq + term;
+            correction = (next - sum_sq) - term;
+            sum_sq = next;
         }
-        sqrtf(if sum_sq > 0.0 { sum_sq } else { 0.0 })
+        f32_sanitize(peak * sqrtf(f32_clamp(sum_sq / usize_to_f32(sl.len()), 0.0, 1.0)))
     }
 
     /// Releases the sample buffer back into `alloc`.
@@ -844,10 +868,15 @@ pub fn synthesize_klatt(
 }
 
 /// Synthesizes an arbitrary slice of `10 ms` [`ProsodyFrame`]s into `24,000 Hz` mono `f32` audio.
+/// Returns [`TtsError::EmptyInput`] for an empty slice. Controls are bounded to the planner's
+/// ranges. Pitches above 500 Hz saturate, and non-finite or unvoiced pitches keep the last F0.
 pub fn synthesize_frames(
     frames: &[ProsodyFrame],
     opts: SynthOpts,
 ) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
+    if frames.is_empty() {
+        return Err(TtsError::EmptyInput);
+    }
     let total_samples = frames
         .len()
         .checked_mul(FRAME_HOP_SAMPLES)
@@ -862,11 +891,12 @@ pub fn synthesize_frames(
         });
     }
 
-    let mut samples = CompactVec::with_capacity(total_samples);
+    let samples = CompactVec::try_with_capacity(total_samples).map_err(TtsError::Allocation)?;
+    let mut samples = LinearGuard::new(samples, |v| v.drop_with(alloc));
 
     let fs = u32_to_f32(SAMPLE_RATE_HZ);
-    let master_gain = f32_clamp(opts.master_gain, 0.05, 2.5);
-    let drive = f32_clamp(opts.limiter_drive, 0.5, 3.0);
+    let master_gain = f32_clamp(opts.master_gain, 0.1, 2.0);
+    let drive = f32_clamp(opts.limiter_drive, 0.5, 2.5);
     let inv_tanh_drive = 1.0 / tanh_f32(drive);
 
     let mut rng = DeterministicRng::new(opts.noise_seed);
@@ -886,6 +916,9 @@ pub fn synthesize_frames(
     let hop_f32 = usize_to_f32(FRAME_HOP_SAMPLES);
 
     for frame in frames {
+        // Bound both endpoints before interpolation. Even the largest pitch
+        // advances phase by less than one cycle, so a single wrap suffices.
+        let frame = frame.bounded();
         let cur_raw = formant_target(frame.phoneme).at_progress(frame.progress);
         let next_raw = formant_target(frame.next_phoneme);
         let mut target = if frame.coart_blend > 0.0 {
@@ -967,9 +1000,11 @@ pub fn synthesize_frames(
                 let out_fric = r_fric.tick(fric_exc) * 0.55;
 
                 let raw = (out_f1 - out_f2 + out_f3 + out_nasal + out_fric) * energy * master_gain;
-                // Deterministic soft limiter guaranteeing |y| <= 0.98 <= 1.0, zero NaN/Inf.
+                // Dividing by tanh(drive) restores unity gain at |raw| = 1
+                // but permits overshoot above that point.
                 let limited = f32_sanitize(0.98 * tanh_f32(raw * drive) * inv_tanh_drive);
-                samples.push(limited);
+                samples.try_push(f32_clamp(limited, -0.98, 0.98))
+                    .map_err(|e| TtsError::Allocation(e.why))?;
             }
         }
 
@@ -980,11 +1015,12 @@ pub fn synthesize_frames(
 
     Ok(AudioTrack {
         sample_rate_hz: SAMPLE_RATE_HZ,
-        samples,
+        samples: LinearGuard::dismiss(samples),
     })
 }
 
 /// Synthesizes a sustained single vowel/phoneme for acoustic formant verification and calibration.
+/// Uses the same pitch bounds as [`synthesize_frames`].
 pub fn synthesize_sustained_phoneme(
     phoneme: Phoneme,
     f0_hz: f32,
@@ -992,11 +1028,18 @@ pub fn synthesize_sustained_phoneme(
     opts: SynthOpts,
 ) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
     let n = usize::from(duration_frames.max(1));
-    let mut frames = CompactVec::with_capacity(n);
+    if n > MAX_SYNTH_SAMPLES / FRAME_HOP_SAMPLES {
+        return Err(TtsError::OutputLimitExceeded {
+            what: "synth_samples",
+            limit: MAX_SYNTH_SAMPLES,
+        });
+    }
+    let frames = CompactVec::try_with_capacity(n).map_err(TtsError::Allocation)?;
+    let mut frames = LinearGuard::new(frames, |v| v.drop_with(alloc));
     let denom = usize_to_f32(n);
     for i in 0..n {
         let progress = (usize_to_f32(i) + 0.5) / denom;
-        frames.push(ProsodyFrame {
+        frames.try_push(ProsodyFrame {
             phoneme,
             next_phoneme: phoneme,
             progress,
@@ -1005,9 +1048,7 @@ pub fn synthesize_sustained_phoneme(
             energy: 1.0,
             stress: crate::frontend::Stress::Primary,
             tone: crate::frontend::BoundaryTone::Continuation,
-        });
+        }).map_err(|e| TtsError::Allocation(e.why))?;
     }
-    let result = synthesize_frames(frames.as_slice(), opts);
-    frames.free();
-    result
+    synthesize_frames(frames.as_slice(), opts)
 }

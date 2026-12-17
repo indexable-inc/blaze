@@ -15,7 +15,7 @@
 //! A child of signature_grain_tests.rs (its module list is main.rs's, which this lane does not
 //! edit): its helpers are main.rs's tests'.
 
-use super::super::*;
+use super::super::{Io, Limits, MANIFEST, SimWorld, check, write};
 
 /// A `macro_rules!` at module level writing a free fn, called once, as written and with the
 /// written body's tail made the wrong type.

@@ -26,6 +26,9 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
+use alloc::{borrow::ToOwned, format, string::{String, ToString}, vec::Vec};
 use blaze_expand::origin_column::TextMark;
 use blaze_expand::{
     Call, CallSite, Ctx, DefAt, DefSite, Diagnostic, Edition, ExpandCx, Expanded, Expansion, Export, HostAsk, HostError,
@@ -183,7 +186,7 @@ fn tracing_site() -> DefSite {
 
 fn rules(body: &str) -> MacroDefinition<'static> {
     let at = DefAt { site: tracing_site(), edition: Edition::E2021, export: Export::Local, local_inner: LocalInner::No, transparency: None };
-    MacroDefinition::rules(lex(body, Edition::E2021, alloc()).expect("the definition lexes"), at)
+    MacroDefinition::rules(ok(lex(body, Edition::E2021, alloc()), "the definition lexes"), at)
 }
 
 /// The mark the expansion that wrote the copied text gave its `$crate` words.
@@ -195,22 +198,22 @@ fn tracing_mark() -> TextMark {
 /// cuts a call's input: by `lex`, or by `lex_marked` with a mark at each offset of `marked`.
 fn input(text: &str, marked: Option<&[u32]>) -> TokenStream<'static> {
     let whole = match marked {
-        None => lex(text, Edition::E2021, alloc()).expect("the input lexes"),
+        None => ok(lex(text, Edition::E2021, alloc()), "the input lexes"),
         Some(marked) => {
             let mark_at = |at: u32| marked.contains(&at).then(tracing_mark);
-            lex_marked(text, Edition::E2021, &mark_at, alloc()).expect("the input lexes")
+            ok(lex_marked(text, Edition::E2021, &mark_at, alloc()), "the input lexes")
         }
     };
-    whole.copy_in(1..whole.len() - 1, alloc()).expect("the inside copies")
+    ok(whole.copy_in(1..whole.len() - 1, alloc()), "the inside copies")
 }
 
 /// The offsets of each `$crate` in `text`: where the copy's column starts its row.
 fn dollar_crates(text: &str) -> Vec<u32> {
-    text.match_indices("$crate").map(|(at, _)| u32::try_from(at).expect("a short text")).collect()
+    text.match_indices("$crate").map(|(at, _)| ok(u32::try_from(at), "a short text")).collect()
 }
 
 fn call(def: &MacroDefinition<'static>, input: &TokenStream<'static>) -> Expansion<'static> {
-    match expand(def, &Call::fn_like(input, site()), &NoReads, alloc()).expect("the call expands") {
+    match ok(expand(def, &Call::fn_like(input, site()), &NoReads, alloc()), "the call expands") {
         Expanded::Expansion(expansion) => expansion,
         Expanded::NeedsExpanded(nested) => panic!("a `macro_rules!` call needs {} nested calls", nested.len()),
     }
@@ -220,9 +223,12 @@ fn call(def: &MacroDefinition<'static>, input: &TokenStream<'static>) -> Expansi
 fn diags(exp: &Expansion<'_>) -> Vec<String> {
     exp.diagnostics
         .iter()
-        .map(|d| match *d {
-            Diagnostic::Binding { message, .. } => format!("Binding: {}", exp.note_text(message)),
-            other => format!("{other:?}"),
+        .map(|d| {
+            if let Diagnostic::Binding { message, .. } = *d {
+                format!("Binding: {}", exp.note_text(message))
+            } else {
+                format!("{d:?}")
+            }
         })
         .collect()
 }
@@ -258,7 +264,7 @@ fn a_copied_items_call_reads_its_dollar_crate_by_its_mark() {
     let folded: Vec<usize> = (0..args.len()).filter(|&i| args.text_at(i) == "$crate").collect();
     assert_eq!(folded.len(), 2, "{}", show(&args));
     for &i in &folded {
-        let mark = args.hygiene(args.tokens()[i].ctx).mark.expect("the copy's `$crate` keeps its mark");
+        let mark = some(args.hygiene(args.tokens()[i].ctx).mark, "the copy's `$crate` keeps its mark");
         assert_eq!(mark.site, tracing_site());
         assert!(matches!(mark.of, MarkOf::Outer(_)), "an input holds no mark of the call's own: {mark:?}");
         assert!(matches!(args.tokens()[i].kind, TokenKind::Ident { raw: Raw::No, .. }));
@@ -271,7 +277,7 @@ fn a_copied_items_call_reads_its_dollar_crate_by_its_mark() {
         (0..exp.tokens.len()).filter(|&i| exp.tokens.text_at(i) == "$crate" && matches!(exp.origins[i], TokenOrigin::Input(_))).collect();
     assert_eq!(handed.len(), 2, "`$kind` and `$lvl` are transcribed: {}", show(&exp.tokens));
     for i in handed {
-        let mark = exp.hygiene(i).mark.expect("a handed-in `$crate` keeps its mark");
+        let mark = some(exp.hygiene(i).mark, "a handed-in `$crate` keeps its mark");
         assert_eq!(mark.site, tracing_site());
         assert!(matches!(mark.of, MarkOf::Outer(_)));
     }
@@ -336,11 +342,27 @@ fn the_reduced_fields_reach_fieldsets_base_case() {
             assert_eq!(steps, [Some(14), Some(1), Some(3), Some(13), Some(0)]);
             return;
         }
-        let open = bang.expect("a recursive step has its `!`") + 1;
-        let close = tokens.close_of(open).expect("the step's group closes");
-        let mut next = tokens.copy_in(open + 1..close, alloc()).expect("the step's input copies");
+        let open = some(bang, "a recursive step has its `!`") + 1;
+        let close = some(tokens.close_of(open), "the step's group closes");
+        let mut next = ok(tokens.copy_in(open + 1..close, alloc()), "the step's input copies");
         next.seal(key);
         args = next;
     }
     panic!("`fieldset!` did not reach its base case in 8 steps: arms {steps:?}");
+}
+
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{message}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
 }

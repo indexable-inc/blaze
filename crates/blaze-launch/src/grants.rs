@@ -108,18 +108,10 @@ fn check_part(nth: usize, part: Part, text: &[u8]) -> Result<(), GrantsError> {
     }
 }
 
-/// One grant's place in the value: its kind's and its name's byte ranges.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-struct Spans {
-    kind: (u16, u16),
-    name: (u16, u16),
-}
-
 /// A grants value read whole and checked: its pairs in the order given.
 #[derive(Clone, Copy, Debug)]
 pub struct Grants<'t> {
     text: &'t str,
-    spans: [Spans; MOST_GRANTS],
     len: usize,
 }
 
@@ -135,12 +127,8 @@ impl<'t> Grants<'t> {
 
     /// Each `(kind, name)`, in the order given.
     pub fn iter(&self) -> impl Iterator<Item = (&'t str, &'t str)> + '_ {
-        let text = self.text;
-        // Every range was checked inside `text`, on ASCII bytes, by `parse`.
-        self.spans[..self.len].iter().map(move |spans| {
-            let at = |(from, to): (u16, u16)| &text[from as usize..to as usize];
-            (at(spans.kind), at(spans.name))
-        })
+        // Parsing validated exactly one separator per pair.
+        self.text.split(',').take(self.len).map_while(|pair| pair.split_once('='))
     }
 }
 
@@ -150,41 +138,26 @@ pub fn parse(value: &[u8]) -> Result<Grants<'_>, GrantsError> {
     if value.len() > MOST_BYTES {
         return Err(GrantsError::TooLong { len: value.len(), most: MOST_BYTES });
     }
-    // Text first; every byte is then checked to be ASCII (a part's) or a separator, so each
-    // span below starts and ends on a character boundary.
-    let text = core::str::from_utf8(value).map_err(|_| GrantsError::NotText)?;
-    let mut spans = [Spans::default(); MOST_GRANTS];
+    let Ok(text) = core::str::from_utf8(value) else { return Err(GrantsError::NotText) };
+    let mut seen = [""; MOST_GRANTS];
     let mut len = 0;
-    if !value.is_empty() {
-        let mut from = 0usize;
-        for (index, pair) in value.split(|&byte| byte == b',').enumerate() {
+    if !text.is_empty() {
+        for (index, pair) in text.split(',').enumerate() {
             let nth = index + 1;
             if index >= MOST_GRANTS {
                 return Err(GrantsError::TooMany { most: MOST_GRANTS });
             }
-            let Some(equals) = pair.iter().position(|&byte| byte == b'=') else {
-                return Err(GrantsError::NoEquals { nth });
-            };
-            let (kind, name) = (&pair[..equals], &pair[equals + 1..]);
-            check_part(nth, Part::Kind, kind)?;
-            // A second `=` is a byte the name may not hold, refused here.
-            check_part(nth, Part::Name, name)?;
-            for (earlier, seen) in spans[..len].iter().enumerate() {
-                let at = |(a, b): (u16, u16)| &value[a as usize..b as usize];
-                if at(seen.kind) == kind && at(seen.name) == name {
-                    return Err(GrantsError::Twice { nth, first: earlier + 1 });
-                }
+            let (kind, name) = pair.split_once('=').ok_or(GrantsError::NoEquals { nth })?;
+            check_part(nth, Part::Kind, kind.as_bytes())?;
+            check_part(nth, Part::Name, name.as_bytes())?;
+            if let Some(first) = seen.iter().take(index).position(|&other| other == pair) {
+                return Err(GrantsError::Twice { nth, first: first + 1 });
             }
-            // Bounded by MOST_BYTES, which fits a u16.
-            let kind_at = from as u16;
-            let name_at = (from + equals + 1) as u16;
-            let end = (from + pair.len()) as u16;
-            spans[len] = Spans { kind: (kind_at, kind_at + kind.len() as u16), name: (name_at, end) };
-            len += 1;
-            from += pair.len() + 1;
+            *seen.get_mut(index).ok_or(GrantsError::TooMany { most: MOST_GRANTS })? = pair;
+            len = nth;
         }
     }
-    Ok(Grants { text, spans, len })
+    Ok(Grants { text, len })
 }
 
 /// Writes `grants`, the host's `(kind, name)` pairs in the command line's order, as the value of
@@ -199,21 +172,20 @@ pub fn format<'o>(grants: &[(&str, &str)], out: &'o mut [u8; MOST_BYTES]) -> Res
         let nth = index + 1;
         check_part(nth, Part::Kind, kind.as_bytes())?;
         check_part(nth, Part::Name, name.as_bytes())?;
-        if let Some(first) = grants[..index].iter().position(|&seen| seen == (kind, name)) {
+        if let Some(first) = grants.iter().take(index).position(|&seen| seen == (kind, name)) {
             return Err(GrantsError::Twice { nth, first: first + 1 });
         }
-        // Fits: at most MOST_GRANTS pairs of at most MOST_PART bytes each, with `=` and `,`.
-        if index > 0 {
-            out[len] = b',';
-            len += 1;
+        let comma: &[u8] = if index == 0 { b"" } else { b"," };
+        for bytes in [comma, kind.as_bytes(), b"=", name.as_bytes()] {
+            // The grant and part limits bound the sum by MOST_BYTES.
+            let end = len + bytes.len();
+            let dst = out.get_mut(len..end).ok_or(GrantsError::TooLong { len: end, most: MOST_BYTES })?;
+            dst.copy_from_slice(bytes);
+            len = end;
         }
-        out[len..len + kind.len()].copy_from_slice(kind.as_bytes());
-        len += kind.len();
-        out[len] = b'=';
-        len += 1;
-        out[len..len + name.len()].copy_from_slice(name.as_bytes());
-        len += name.len();
     }
     // Every byte written is a checked part's ASCII or a separator.
-    core::str::from_utf8(&out[..len]).map_err(|_| GrantsError::NotText)
+    let text = out.get(..len).ok_or(GrantsError::TooLong { len, most: MOST_BYTES })?;
+    let Ok(value) = core::str::from_utf8(text) else { return Err(GrantsError::NotText) };
+    Ok(value)
 }

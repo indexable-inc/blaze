@@ -3,10 +3,9 @@
 //! of its body join its own.
 
 use syntax::view::{
-    self as ra, AstNode, HasGenericParams, HasModuleItem as _, HasName as _, HasTypeBounds as _,
-    HasVisibility as _,
+    self as ra, AstNode, HasGenericParams, HasName as _, HasTypeBounds as _, HasVisibility as _,
 };
-use syntax::{NodeOrToken, T};
+use syntax::{NodeOrToken, SyntaxKind};
 
 use super::{Lower, first_token, last_token, prev_real_token};
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
@@ -18,7 +17,7 @@ impl Lower<'_> {
     pub(crate) fn krate(&self, file: ra::SourceFile<'_>) -> ast::Crate {
         let node = file.syntax();
         let attrs = self.inner_attrs(node);
-        let items = file.items().filter_map(|i| self.item(i)).collect();
+        let items = self.list_items(node).filter_map(|i| self.item(i)).collect();
         let spans = self.mod_spans(node, None);
         ast::Crate {
             id: DUMMY_NODE_ID,
@@ -29,36 +28,40 @@ impl Lower<'_> {
         }
     }
 
+    /// The grammar accepts a wider set of children than each typed item iterator.
+    /// Only the inner attributes are accounted for separately.
+    fn list_items<'t, I: AstNode<'t>>(&self, list: ra::Node<'t>) -> impl Iterator<Item = I> {
+        list.children().filter_map(move |child| {
+            if let Some(item) = I::cast(child) {
+                return Some(item);
+            }
+            if !ra::AnyAttr::cast(child).is_some_and(|a| a.kind().is_inner()) {
+                self.unsupported(
+                    self.sp(child.text_range()),
+                    format!("a {:?} in an item list", child.kind()),
+                );
+            }
+            None
+        })
+    }
+
     /// `inner_span` from the first token after `{` (or of the file) to `}` (or the last token);
     /// `inject_use_span` empty at the first token after the inner attributes.
     fn mod_spans(&self, list: ra::Node<'_>, open: Option<ra::Token<'_>>) -> ast::ModSpans {
-        let skip = usize::from(open.is_some());
-        let (mut lo, mut hi) = (None, None);
-        let tokens = list
-            .descendants_with_tokens()
-            .filter_map(NodeOrToken::into_token)
-            .filter(|t| !super::is_trivia(t.kind()));
-        for (n, t) in tokens.enumerate() {
-            if n == skip {
-                lo = Some(t);
-            }
-            hi = Some(t);
-        }
+        let first = match open {
+            Some(brace) => super::next_real_token(brace),
+            None => first_token(list),
+        };
         let empty = self.sp(syntax::TextRange::empty(list.text_range().end()));
-        let lo = lo.map(|t| self.tsp(t)).unwrap_or(empty);
-        let hi = hi.map(|t| self.tsp(t)).unwrap_or(empty);
+        let lo = first.map(|t| self.tsp(t)).unwrap_or(empty);
+        let hi = last_token(list).map(|t| self.tsp(t)).unwrap_or(empty);
         let inner_span = lo.to(hi);
         let mut post_attr = None;
         for child in list.children_with_tokens() {
             let kind = child.kind();
-            if super::is_trivia(kind) || (skip == 1 && kind == T!['{']) {
-                continue;
-            }
-            if let NodeOrToken::Node(n) = child
-                && ra::AnyAttr::cast(n).is_some_and(|a| {
-                    self.attr(a)
-                        .is_some_and(|a| a.style == ast::AttrStyle::Inner)
-                })
+            if super::is_trivia(kind)
+                || (open.is_some() && kind == SyntaxKind::L_CURLY)
+                || super::is_attr_node(kind)
             {
                 continue;
             }
@@ -82,6 +85,35 @@ impl Lower<'_> {
         mut attrs: ast::AttrVec,
         kind: K,
     ) -> Box<ast::Item<K>> {
+        use syntax::SyntaxKind::{
+            ABI, CONST, EXTERN_BLOCK, FN, IMPL, IMPL_RESTRICTION, MODULE, STATIC, TRAIT, VISIBILITY,
+        };
+
+        // The parser consumes modifiers before it knows which item follows.
+        // Refuse any that the resulting item cannot carry (e.g. `unsafe type`).
+        let owner = node.kind();
+        for child in node.children_with_tokens() {
+            let part = child.kind();
+            // These can occur on both sides of `default` or `impl`, while the
+            // typed accessor only returns the first occurrence.
+            let repeated = matches!(part, SyntaxKind::UNSAFE_KW | SyntaxKind::ASYNC_KW | SyntaxKind::CONST_KW)
+                && child.into_token() != node.child_token(part);
+            if matches!(part, SyntaxKind::PURE_KW | IMPL_RESTRICTION)
+                || (part == SyntaxKind::FINAL_KW && owner != FN)
+                || repeated
+                || (part == VISIBILITY && vis.is_none())
+                || (part == ABI && !matches!(owner, FN | EXTERN_BLOCK))
+                || (matches!(part, SyntaxKind::ASYNC_KW | SyntaxKind::GEN_KW) && owner != FN)
+                || (part == SyntaxKind::SAFE_KW && !matches!(owner, FN | STATIC))
+                || (part == SyntaxKind::MUT_KW && owner != STATIC)
+                || (part == SyntaxKind::CONST_KW && !matches!(owner, CONST | FN | IMPL | TRAIT))
+                || (part == SyntaxKind::UNSAFE_KW
+                    && !matches!(owner, FN | STATIC | TRAIT | IMPL | MODULE | EXTERN_BLOCK))
+            {
+                self.unsupported(self.nsp(node), format!("an unsupported {part:?} on {owner:?}"));
+                break;
+            }
+        }
         let mut all = self.outer_attrs(node);
         all.append(&mut attrs);
         Box::new(ast::Item {
@@ -139,7 +171,7 @@ impl Lower<'_> {
                 let mut items = ThinVec::new();
                 if let Some(list) = b.extern_item_list() {
                     inner = self.inner_attrs(list.syntax());
-                    for it in list.extern_items() {
+                    for it in self.list_items(list.syntax()) {
                         items.push(self.foreign_item(it));
                     }
                 }
@@ -160,7 +192,7 @@ impl Lower<'_> {
                         let ident = match (r.name(), r.underscore_token()) {
                             (Some(n), _) => self.name(n),
                             (None, Some(u)) => Ident::new(kw::Underscore, self.tsp(u)),
-                            _ => return self.item_err(span),
+                            (None, None) => return self.item_err(span),
                         };
                         ast::ItemKind::ExternCrate(Some(name.name), ident)
                     }
@@ -213,11 +245,14 @@ impl Lower<'_> {
             }
             ra::Item::Module(m) => {
                 let ident = self.item_name(m.name(), span);
-                let safety = self.safety(m.syntax().child_token(T![unsafe]), None);
+                let safety = self.safety(m.syntax().child_token(SyntaxKind::UNSAFE_KW), None);
                 let kind = match m.item_list() {
                     Some(list) => {
                         inner = self.inner_attrs(list.syntax());
-                        let items = list.items().filter_map(|i| self.item(i)).collect();
+                        let items = self
+                            .list_items(list.syntax())
+                            .filter_map(|i| self.item(i))
+                            .collect();
                         let spans = self.mod_spans(list.syntax(), list.l_curly_token());
                         ast::ModKind::Loaded(items, ast::Inline::Yes, spans)
                     }
@@ -274,7 +309,11 @@ impl Lower<'_> {
 
     fn safety(&self, unsafe_: Option<ra::Token<'_>>, safe: Option<ra::Token<'_>>) -> ast::Safety {
         match (unsafe_, safe) {
-            (Some(u), _) => ast::Safety::Unsafe(self.tsp(u)),
+            (Some(u), Some(s)) => {
+                self.unsupported(self.tsp(s), "both `unsafe` and `safe` on an item");
+                ast::Safety::Unsafe(self.tsp(u))
+            }
+            (Some(u), None) => ast::Safety::Unsafe(self.tsp(u)),
             (None, Some(s)) => ast::Safety::Safe(self.tsp(s)),
             (None, None) => ast::Safety::Default,
         }
@@ -312,11 +351,13 @@ impl Lower<'_> {
         let ident = self.item_name(f.name(), span);
         let params = f.param_list();
         let params_span = params.map(|p| self.nsp(p.syntax())).unwrap_or(ident.span);
-        let decl = self.fn_decl(params, f.ret_type(), span);
+        let mut decl = self.fn_decl(params, f.ret_type(), span);
+        decl.effects = f.effect_row().map(|row| self.effect_row(row));
         let decl_end = match &decl.output {
             ast::FnRetTy::Ty(ty) => ty.span,
             ast::FnRetTy::Default(_) => params_span,
         };
+        let decl_end = decl.effects.as_ref().map_or(decl_end, |row| row.span);
         let generics = self.item_generics(f, ident.span, decl_end);
         let header = ast::FnHeader {
             constness: match f.const_token() {
@@ -366,8 +407,22 @@ impl Lower<'_> {
             decl: Box::new(decl),
             span: lo.to(sig_hi),
         };
+        let defaultness = match node.child_token(SyntaxKind::FINAL_KW) {
+            Some(token) => {
+                let in_trait = node
+                    .parent()
+                    .and_then(ra::AssocItemList::cast)
+                    .and_then(|list| list.syntax().parent())
+                    .is_some_and(|parent| parent.kind() == SyntaxKind::TRAIT);
+                if !in_trait || f.default_token().is_some() {
+                    self.unsupported(self.tsp(token), "an invalid `final` function modifier");
+                }
+                ast::Defaultness::Final(self.tsp(token))
+            }
+            None => self.defaultness(f.default_token()),
+        };
         let func = ast::Fn {
-            defaultness: self.defaultness(f.default_token()),
+            defaultness,
             ident,
             generics,
             sig,
@@ -383,19 +438,17 @@ impl Lower<'_> {
 
     fn impl_item(&self, i: ra::Impl<'_>, span: Span) -> (ast::Impl, ast::AttrVec) {
         let impl_kw = i.impl_token().map(|t| self.tsp(t)).unwrap_or(span);
-        let self_ty = match i.self_ty() {
-            Some(t) => self.ty(t),
-            None => self.ty_err(span),
-        };
+        let self_ty = self.opt_ty(i.self_ty(), span);
         let generics = self.item_generics(i, impl_kw, self_ty.span);
         let constness = match i.const_token() {
             Some(c) => ast::Const::Yes(self.tsp(c)),
             None => ast::Const::No,
         };
         let of_trait = i.trait_().map(|t| {
-            let path = match t {
-                ra::Type::PathType(p) => p.path().map(|p| self.path(p).1),
-                _ => None,
+            let path = if let ra::Type::PathType(p) = t {
+                p.path().map(|p| self.plain_path(p))
+            } else {
+                None
             }
             .unwrap_or_else(|| self.err_path(self.nsp(t.syntax())));
             let polarity = match i.excl_token() {
@@ -412,8 +465,10 @@ impl Lower<'_> {
                 },
             })
         });
-        if of_trait.is_none() && (i.unsafe_token().is_some() || i.default_token().is_some()) {
-            self.unsupported(span, "an inherent impl with `unsafe` or `default`");
+        if of_trait.is_none()
+            && (i.unsafe_token().is_some() || i.default_token().is_some() || i.excl_token().is_some())
+        {
+            self.unsupported(span, "an inherent impl with `unsafe`, `default` or `!`");
         }
         let (items, attrs) = self.assoc_items(i.assoc_item_list());
         (
@@ -442,8 +497,11 @@ impl Lower<'_> {
             .map(|tok| self.tsp(tok))
             .unwrap_or(gen_end);
         if t.eq_token().is_some() {
+            if t.unsafe_token().is_some() || t.auto_token().is_some() {
+                self.unsupported(span, "an `unsafe` or `auto` trait alias");
+            }
             let generics = self.item_generics(t, ident.span, before_where);
-            let constness = match t.syntax().child_token(T![const]) {
+            let constness = match t.syntax().child_token(SyntaxKind::CONST_KW) {
                 Some(c) => ast::Const::Yes(self.tsp(c)),
                 None => ast::Const::No,
             };
@@ -483,7 +541,7 @@ impl Lower<'_> {
         };
         let tr = ast::Trait {
             impl_restriction,
-            constness: match t.syntax().child_token(T![const]) {
+            constness: match t.syntax().child_token(SyntaxKind::CONST_KW) {
                 Some(c) => ast::Const::Yes(self.tsp(c)),
                 None => ast::Const::No,
             },
@@ -507,7 +565,7 @@ impl Lower<'_> {
     ) -> (ThinVec<Box<ast::AssocItem>>, ast::AttrVec) {
         match list {
             Some(list) => (
-                list.assoc_items().map(|a| self.assoc_item(a)).collect(),
+                self.list_items(list.syntax()).map(|a| self.assoc_item(a)).collect(),
                 self.inner_attrs(list.syntax()),
             ),
             None => (ThinVec::new(), ThinVec::new()),
@@ -575,7 +633,7 @@ impl Lower<'_> {
         let ident = match (c.name(), c.underscore_token()) {
             (Some(n), _) => self.name(n),
             (None, Some(u)) => Ident::new(kw::Underscore, self.tsp(u)),
-            _ => self.item_name(None, span),
+            (None, None) => self.item_name(None, span),
         };
         let ty = self.opt_ty(c.ty(), span);
         let body = c.body().map(|e| self.expr(e));
@@ -627,9 +685,13 @@ impl Lower<'_> {
         let eq = t.eq_token().map(|eq| eq.text_range().start());
         let (mut before, mut after) = (None, None);
         for wc in t.syntax().children().filter_map(ra::WhereClause::cast) {
-            match eq {
-                Some(eq) if wc.syntax().text_range().start() > eq => after = Some(wc),
-                _ => before = Some(wc),
+            let slot = if eq.is_some_and(|eq| wc.syntax().text_range().start() > eq) {
+                &mut after
+            } else {
+                &mut before
+            };
+            if slot.replace(wc).is_some() {
+                self.unsupported(self.nsp(wc.syntax()), "a repeated type alias where clause");
             }
         }
         let after_ty = ty.as_ref().map_or(before_where, |ty| ty.span);
@@ -741,7 +803,7 @@ impl Lower<'_> {
         let ident = match (v.name(), v.underscore_token()) {
             (Some(n), _) => self.name(n),
             (None, Some(u)) => Ident::new(kw::Underscore, self.tsp(u)),
-            _ => self.item_name(None, span),
+            (None, None) => self.item_name(None, span),
         };
         let (data, _) = self.variant_data(v.field_list());
         ast::Variant {
@@ -766,15 +828,13 @@ impl Lower<'_> {
     fn use_tree(&self, tree: ra::UseTree<'_>) -> ast::UseTree {
         let span = self.nsp(tree.syntax());
         let mut prefix = match tree.path() {
-            Some(p) => self.path(p).1,
+            Some(p) => self.plain_path(p),
             None => ast::Path {
                 span: span.shrink_to_lo(),
                 segments: ThinVec::new(),
             },
         };
-        if tree.path().is_none()
-            && let Some(cc) = tree.coloncolon_token()
-        {
+        if let (None, Some(cc)) = (tree.path(), tree.coloncolon_token()) {
             prefix
                 .segments
                 .push(ast::PathSegment::path_root(self.tsp(cc).shrink_to_lo()));
@@ -798,7 +858,7 @@ impl Lower<'_> {
                 .and_then(|r| match (r.name(), r.underscore_token()) {
                     (Some(n), _) => Some(self.name(n)),
                     (None, Some(u)) => Some(Ident::new(kw::Underscore, self.tsp(u))),
-                    _ => None,
+                    (None, None) => None,
                 });
             ast::UseTreeKind::Simple(rename)
         };

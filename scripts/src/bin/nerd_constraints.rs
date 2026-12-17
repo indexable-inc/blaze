@@ -30,6 +30,9 @@ use blaze_script::{
     regex::Regex,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 const SCRIPT: &str = "nerd_constraints";
 
 const FIELD_ORDER: [&str; 14] = [
@@ -164,21 +167,19 @@ fn parse_u16_array(src: &str, name: &str) -> Result<Vec<u16>, String> {
 }
 
 fn parse_stage3(src: &str) -> Result<Vec<Option<BTreeMap<String, String>>>, String> {
-    let start = src
-        .find("pub const stage3")
+    let (_, rest) = src
+        .split_once("pub const stage3")
         .ok_or_else(|| "no stage3 in the table".to_owned())?;
-    let rest = &src[start..];
-    let body_start = rest
-        .find("= .{")
+    let (_, body) = rest
+        .split_once("= .{")
         .ok_or_else(|| "malformed stage3 initializer".to_owned())?;
-    let body = &rest[body_start + 4..];
 
     let item_re = Regex::new(r"null|\.\{([^}]*)\}").map_err(|e| format!("regex error: {e}"))?;
-    let field_re = Regex::new(r"\.(\w+)\s*=\s*([^,\n]+),").map_err(|e| format!("regex error: {e}"))?;
+    let field_re = Regex::new(r"\.(\w+)\s*=\s*([^,\n]+)").map_err(|e| format!("regex error: {e}"))?;
 
     let mut out = Vec::new();
     for caps in item_re.captures_iter(body) {
-        let Some(whole) = caps.get(0) else { continue };
+        let whole = caps.get(0).ok_or_else(|| "missing stage3 match".to_owned())?;
         if whole.as_str() == "null" {
             out.push(None);
         } else {
@@ -188,18 +189,22 @@ fn parse_stage3(src: &str) -> Result<Vec<Option<BTreeMap<String, String>>>, Stri
                 let k = fcaps.get(1).map_or("", |m| m.as_str());
                 let v = fcaps.get(2).map_or("", |m| m.as_str()).trim();
                 let mapped = map_zig_field(k)?;
-                fields.insert(mapped.to_owned(), v.to_owned());
+                if fields.insert(mapped.to_owned(), v.to_owned()).is_some() {
+                    return Err(format!("duplicate stage3 field {k}"));
+                }
             }
             out.push(Some(fields));
         }
         // Stop once the closing `}` of stage3 follows (allowing an optional trailing comma).
-        let after = body[whole.end()..].trim_start();
+        let after = body.get(whole.end()..)
+            .ok_or_else(|| "invalid stage3 match boundary".to_owned())?
+            .trim_start();
         let after = after.strip_prefix(',').map_or(after, str::trim_start);
         if after.starts_with('}') {
-            break;
+            return Ok(out);
         }
     }
-    Ok(out)
+    Err("unterminated stage3 table".to_owned())
 }
 
 fn format_constraint(fields: &BTreeMap<String, String>) -> Result<String, String> {
@@ -223,11 +228,15 @@ fn format_constraint(fields: &BTreeMap<String, String>) -> Result<String, String
         if let Some(mapped) = map_enum_val(k, v)? {
             vals.insert(k.as_str(), mapped.to_owned());
         } else if k == "max_w" {
-            vals.insert("max_w", v.clone());
+            let width = v.parse::<u8>().map_err(|e| format!("invalid max_w {v}: {e}"))?;
+            vals.insert("max_w", width.to_string());
         } else {
             let parsed = v
                 .parse::<f64>()
                 .map_err(|e| format!("field `{k}`: invalid float `{v}`: {e}"))?;
+            if !parsed.is_finite() {
+                return Err(format!("field {k} must be finite"));
+            }
             vals.insert(k.as_str(), format!("{parsed:?}"));
         }
     }
@@ -239,20 +248,25 @@ fn format_constraint(fields: &BTreeMap<String, String>) -> Result<String, String
 }
 
 fn generate(src: &str, commit: &str) -> Result<String, String> {
+    if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected a hexadecimal Ghostty commit".to_owned());
+    }
     let s1 = parse_u16_array(src, "stage1")?;
     let s2 = parse_u16_array(src, "stage2")?;
     let s3 = parse_stage3(src)?;
-    if s3.is_empty() {
-        return Err("stage3 is empty".to_owned());
-    }
+    let Some((None, constraints)) = s3.split_first() else {
+        return Err("stage3 must begin with a null sentinel".to_owned());
+    };
 
     let mut ranges: Vec<(u32, u32, u16)> = Vec::new();
     for cp in 0u32..0x11_0000 {
-        let s1_idx = (cp >> 8) as usize;
+        let offset = usize::try_from(cp).map_err(|e| format!("indexing U+{cp:04X}: {e}"))?;
+        let s1_idx = offset >> 8;
         let &base = s1
             .get(s1_idx)
             .ok_or_else(|| format!("stage1 index {s1_idx} out of range (len {})", s1.len()))?;
-        let s2_idx = usize::from(base) + ((cp & 0xFF) as usize);
+        let s2_idx = usize::from(base).checked_add(offset & 0xFF)
+            .ok_or_else(|| format!("stage2 index overflow at U+{cp:04X}"))?;
         let &idx = s2
             .get(s2_idx)
             .ok_or_else(|| format!("stage2 index {s2_idx} out of range (len {})", s2.len()))?;
@@ -265,14 +279,13 @@ fn generate(src: &str, commit: &str) -> Result<String, String> {
                 s3.len()
             ));
         }
-        if let Some(last) = ranges.last_mut()
-            && last.1 == cp - 1
-            && last.2 == idx
-        {
-            last.1 = cp;
-        } else {
-            ranges.push((cp, cp, idx));
+        if let Some(last) = ranges.last_mut() {
+            if last.1 + 1 == cp && last.2 == idx {
+                last.1 = cp;
+                continue;
+            }
         }
+        ranges.push((cp, cp, idx));
     }
 
     let mut out = String::new();
@@ -289,8 +302,8 @@ fn generate(src: &str, commit: &str) -> Result<String, String> {
     push_line(&mut out, "//! Do not edit by hand.");
     push_line(&mut out, "use super::nerd_rules::{Align, Constraint as C, Height, Size};");
     out.push('\n');
-    push_line(&mut out, &format!("pub(super) const CONSTRAINTS: [C; {}] = [", s3.len() - 1));
-    for (i, entry) in s3.iter().skip(1).enumerate() {
+    push_line(&mut out, &format!("pub(super) const CONSTRAINTS: [C; {}] = [", constraints.len()));
+    for (i, entry) in constraints.iter().enumerate() {
         let fields = entry
             .as_ref()
             .ok_or_else(|| format!("stage3[{}] is null", i + 1))?;
@@ -312,12 +325,8 @@ fn generate(src: &str, commit: &str) -> Result<String, String> {
 }
 
 fn selftest() {
-    let mut s1 = vec!["0"; 4352];
-    s1[0xE0] = "256";
-    let mut s2 = vec!["0"; 512];
-    s2[256] = "1";
-    s2[257] = "1";
-    s2[260] = "1";
+    let s1: Vec<_> = (0..4352).map(|i| if i == 0xE0 { "256" } else { "0" }).collect();
+    let mut s2: Vec<_> = (0..512).map(|i| if matches!(i, 256 | 257 | 260) { "1" } else { "0" }).collect();
     let zig = format!(
         "pub const stage1: [4352]u16 = .{{{}}};\n\
          pub const stage2: [512]u16 = .{{{}}};\n\
@@ -340,7 +349,8 @@ fn selftest() {
         rendered.contains("(0xE000, 0xE001, 1),") && rendered.contains("(0xE004, 0xE004, 1),"),
         "contiguous codepoints merge into ranges",
     );
-    s2[261] = "9";
+    let Some(slot) = s2.get_mut(261) else { fail(SCRIPT, "missing stage2 fixture slot 261") };
+    *slot = "9";
     let bad_zig = format!(
         "pub const stage1: [4352]u16 = .{{{}}};\n\
          pub const stage2: [512]u16 = .{{{}}};\n\
@@ -357,8 +367,11 @@ fn selftest() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
+    let argument = match args.first().map(String::as_str) {
         Some("selftest") if args.len() == 1 => {
             selftest();
             return;
@@ -367,13 +380,14 @@ fn main() {
             write_stdout_line(DOC);
             return;
         }
-        _ if args.len() != 1 => {
+        None => fail(SCRIPT, "expected one JSON argument or `selftest`"),
+        Some(_) if args.len() != 1 => {
             write_stderr_line(DOC);
             fail(SCRIPT, "expected one JSON argument or `selftest`");
         }
-        _ => {}
-    }
-    let parsed: Args = input::parse(&args[0], SCRIPT);
+        Some(one) => one,
+    };
+    let parsed: Args = input::parse(argument, SCRIPT);
     let src = match fs::read_to_string(&parsed.input) {
         Ok(s) => s,
         Err(e) => fail(SCRIPT, &format!("reading {}: {e}", parsed.input)),
@@ -383,7 +397,7 @@ fn main() {
         Err(e) => fail(SCRIPT, &e),
     };
     if let Some(out_path) = &parsed.out {
-        if let Err(e) = fs::write(out_path, &generated) {
+        if let Err(e) = atomic::write(std::path::Path::new(out_path), generated.as_bytes()) {
             fail(SCRIPT, &format!("writing {out_path}: {e}"));
         }
     } else {
@@ -393,7 +407,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     #[test]
     fn selftest_passes() {

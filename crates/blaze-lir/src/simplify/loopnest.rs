@@ -15,24 +15,27 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::Alloc;
 
 use super::{
+    scratch_filled, scratch_vec,
     decode::IntMode::Narrow,
     SimplifyError,
-    alias::{LoopExtent, LoopMemAccess, provably_noalias_loop_accesses_with_escape},
-    bce_hoist::collect_dominating_assumes,
+    alias::provably_noalias_bases,
+    bce_hoist::{AssumeRel, assumes_prove_ule, collect_dominating_assumes, proven_bounded_max},
+    counted::{edge_args_in, else_edge_at, within_nest_budget},
     dce::{
-        EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, filled, owners,
-        for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
+        EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, scratch_owners,
+        for_each_use, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
         clear_code_columns, push_bin, push_iconst, push_inst,
     },
     licm::LoopPass,
     at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
-    Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
+    GuardedVec, Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     cfg::{AllPreds, CfgAnalysis},
+    polyhedral::{ByteAccess, fusion_independent},
     verify,
 };
 
@@ -80,69 +83,8 @@ fn same_val_or_const(view: &View<'_>, a: u32, b: u32) -> bool {
     }
     match (Narrow.const_u64(view, ai), Narrow.const_u64(view, bi)) {
         (Some(ca), Some(cb)) => ca == cb,
-        _ => false,
+        (None, None) | (None, Some(_)) | (Some(_), None) => false,
     }
-}
-
-#[inline]
-fn access_bytes(ty: Ty, ptr_bits: u32) -> Option<u64> {
-    if ty.is_ptr() {
-        Some(u64::from(ptr_bits / 8))
-    } else if ty.is_vector() {
-        Some(u64::from(ty.elem().bits(ptr_bits) * ty.lanes() / 8))
-    } else if ty.is_scalar() {
-        let b = ty.bits(ptr_bits);
-        if matches!(b, 8 | 16 | 32 | 64) { Some(u64::from(b / 8)) } else { None }
-    } else {
-        None
-    }
-}
-
-/// Identifies local stack slots whose address never escapes (only flows into `PtrAdd`, `Load` ptr,
-/// or `Store` ptr — never stored as a value, passed to a call, or converted to an integer).
-fn compute_non_escaping_slots<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<bool, A> {
-    let nslots = view.slots.len();
-    let mut non_esc = filled(nslots, true, alloc);
-    if nslots == 0 {
-        return non_esc;
-    }
-    let len = view.len();
-    let mut ptr_slot = filled(len, NONE, alloc);
-    for inst in 0..len {
-        match view.op(inst) {
-            Op::SlotAddr => set_at(&mut ptr_slot, inst, at_u32(view.data, inst)),
-            Op::PtrAdd => {
-                let base = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst))));
-                let base_slot = at_u32(&ptr_slot, base);
-                set_at(&mut ptr_slot, inst, base_slot);
-            }
-            _ => {}
-        }
-    }
-    for inst in 0..len {
-        let op = view.op(inst);
-        if op == Op::PtrAdd {
-            continue;
-        }
-        if op == Op::Load {
-            continue;
-        }
-        if op == Op::Store {
-            let stored = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst))));
-            let s = at_u32(&ptr_slot, stored);
-            if s != NONE {
-                set_at(&mut non_esc, to_idx(s), false);
-            }
-            continue;
-        }
-        for_each_use(view, inst, |v| {
-            let s = at_u32(&ptr_slot, to_idx(v));
-            if s != NONE {
-                set_at(&mut non_esc, to_idx(s), false);
-            }
-        });
-    }
-    non_esc
 }
 
 /// Checks whether `inst` computes `iv + 1` or `1 + iv`.
@@ -158,27 +100,26 @@ fn is_step_one(view: &View<'_>, inst: u32, iv: u32) -> bool {
 }
 
 /// Parsed loop header branch: `iv < bound` (unsigned or signed).
-struct HeaderBranch<A: Allocator> {
-    cond_inst: u32,
+struct HeaderBranch<'a> {
+    iv_inst: u32,
+    iv_pos: usize,
+    iv_ty: Ty,
     bound: u32,
     is_signed: bool,
     body_blk: u32,
     exit_blk: u32,
-    exit_args: Vec<u32, A>,
+    exit_args: GuardedVec<'a, u32>,
     /// True if `Br` takes `then` to `body_blk` and `else` to `exit_blk`.
     body_is_then: bool,
 }
 
-fn parse_header_branch<A: Allocator + Copy>(
+fn parse_header_branch<'a>(
     view: &View<'_>,
     header: u32,
-    iv_inst: u32,
-    expected_body: u32,
-    alloc: &A,
-) -> Option<HeaderBranch<A>> {
-    let range = view.block(Block(header));
-    let params = view.params(Block(header));
-    let term = range.end - 1;
+    params: &core::ops::Range<usize>,
+    wave_alloc: Alloc<'a>,
+) -> Option<HeaderBranch<'a>> {
+    let term = view.terminator(Block(header));
     if view.op(term) != Op::Br {
         return None;
     }
@@ -192,7 +133,7 @@ fn parse_header_branch<A: Allocator + Copy>(
     let cond_val = at_u32(view.extra, at);
     let t_blk = at_u32(view.extra, at + 1);
     let t_argc = to_idx(at_u32(view.extra, at + 2));
-    let e_at = at + 3 + t_argc;
+    let e_at = else_edge_at(view, at, t_argc)?;
     let e_blk = at_u32(view.extra, e_at);
     let e_argc = to_idx(at_u32(view.extra, e_at + 1));
 
@@ -204,52 +145,44 @@ fn parse_header_branch<A: Allocator + Copy>(
     let cond = IntCond::from_word(at_u32(view.extra, cat))?;
     let (lhs, rhs) = (at_u32(view.extra, cat + 1), at_u32(view.extra, cat + 2));
 
-    let (body_is_then, exit_blk, exit_start, exit_argc, body_argc) = if t_blk == expected_body && e_blk != expected_body
-    {
-        (true, e_blk, e_at + 2, e_argc, t_argc)
-    } else if e_blk == expected_body && t_blk != expected_body {
-        (false, t_blk, at + 3, t_argc, e_argc)
-    } else {
+    // Exactly one operand can be a parameter: the bound must be invariant.
+    // Normalize to IV on the left and index the incoming edges directly.
+    let (iv_inst, bound, pred) = match (params.contains(&to_idx(lhs)), params.contains(&to_idx(rhs))) {
+        (true, false) => (lhs, rhs, cond),
+        (false, true) => (rhs, lhs, cond.swap()),
+        (false, false) | (true, true) => return None,
+    };
+    let iv_pos = to_idx(iv_inst) - params.start;
+    let iv_ty = Ty(at_u16(view.tys, to_idx(iv_inst)));
+    // Each use of an unfrozen bound can observe different bits.
+    if (iv_ty != Ty::I64 && iv_ty != Ty::I32) || t_blk == e_blk || view.op(to_idx(bound)) == Op::Uninit {
         return None;
+    }
+    let (body_is_then, is_signed) = match pred {
+        IntCond::Ult => (true, false),
+        IntCond::Slt => (true, true),
+        IntCond::Uge => (false, false),
+        IntCond::Sge => (false, true),
+        IntCond::Eq | IntCond::Ne | IntCond::Ule | IntCond::Ugt | IntCond::Sle | IntCond::Sgt => return None,
+    };
+    let (body_blk, body_argc, exit_blk, exit_start, exit_argc) = if body_is_then {
+        (t_blk, t_argc, e_blk, e_at + 2, e_argc)
+    } else {
+        (e_blk, e_argc, t_blk, at + 3, t_argc)
     };
     if body_argc != 0 {
         return None;
     }
 
-    let (bound, is_signed) = if body_is_then {
-        if lhs == iv_inst && cond == IntCond::Ult {
-            (rhs, false)
-        } else if lhs == iv_inst && cond == IntCond::Slt {
-            (rhs, true)
-        } else if rhs == iv_inst && cond == IntCond::Ugt {
-            (lhs, false)
-        } else if rhs == iv_inst && cond == IntCond::Sgt {
-            (lhs, true)
-        } else {
-            return None;
-        }
-    } else if lhs == iv_inst && cond == IntCond::Uge {
-        (rhs, false)
-    } else if lhs == iv_inst && cond == IntCond::Sge {
-        (rhs, true)
-    } else if rhs == iv_inst && cond == IntCond::Ule {
-        (lhs, false)
-    } else if rhs == iv_inst && cond == IntCond::Sle {
-        (lhs, true)
-    } else {
-        return None;
-    };
-
-    let mut exit_args: Vec<u32, A> = Vec::with_capacity_in(exit_argc, *alloc);
-    for k in 0..exit_argc {
-        exit_args.push(at_u32(view.extra, exit_start + k));
-    }
+    let exit_args = edge_args_in(view, exit_start, exit_argc, wave_alloc)?;
 
     Some(HeaderBranch {
-        cond_inst: cond_val,
+        iv_inst,
+        iv_pos,
+        iv_ty,
         bound,
         is_signed,
-        body_blk: expected_body,
+        body_blk,
         exit_blk,
         exit_args,
         body_is_then,
@@ -260,14 +193,14 @@ fn parse_header_branch<A: Allocator + Copy>(
 // Pass 1: Adjacent Loop Fusion (`fuse_adjacent_loops`)
 // ---------------------------------------------------------------------------
 
-struct SimpleLoop<A: Allocator> {
+struct SimpleLoop<'a> {
     header: u32,
     body: u32,
     exit: u32,
-    exit_args: Vec<u32, A>,
+    exit_args: GuardedVec<'a, u32>,
     body_is_then: bool,
-    pre_args: Vec<u32, A>,
-    back_args: Vec<u32, A>,
+    pre_args: GuardedVec<'a, u32>,
+    back_args: GuardedVec<'a, u32>,
     iv_pos: usize,
     iv_inst: u32,
     iv_ty: Ty,
@@ -277,124 +210,223 @@ struct SimpleLoop<A: Allocator> {
     is_signed: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy)]
 struct IndexedAccess {
     inst: u32,
+    ptr: u32,
     base: u32,
-    elem_bytes: u64,
-    const_off: i32,
+    bytes: ByteAccess,
     ty: Ty,
     store_val: u32,
-    inner_inbounds: bool,
 }
 
-/// Peels `iv`, `Zext(iv)`, `Shl(iv, s)`, or `Mul(iv, k)` iteratively to extract element byte stride.
-fn extract_iv_byte_scale(view: &View<'_>, mut cur: u32, iv_inst: u32) -> Option<u64> {
+impl IndexedAccess {
+    fn same_location(self, other: Self) -> bool {
+        self.base == other.base && self.ty == other.ty
+            && self.bytes.stride == other.bytes.stride && self.bytes.offset == other.bytes.offset
+    }
+}
+
+/// Upper envelope of the header bound. Only follow unsigned dominating
+/// relations, at most two edges (e.g. n <= cap <= 1024).
+fn bound_ceiling(view: &View<'_>, bound: u32, facts: &[AssumeRel]) -> Option<u64> {
+    let direct = |v| Narrow.const_u64(view, to_idx(v)).or_else(|| proven_bounded_max(view, v));
+    let upper = |v, f: &AssumeRel| {
+        if f.a == v && matches!(f.cond, IntCond::Ult | IntCond::Ule | IntCond::Eq) {
+            Some(f.b)
+        } else if f.b == v && matches!(f.cond, IntCond::Ugt | IntCond::Uge | IntCond::Eq) {
+            Some(f.a)
+        } else {
+            None
+        }
+    };
+    if let Some(c) = direct(bound) {
+        return Some(c);
+    }
+    for mid in facts.iter().filter_map(|f| upper(bound, f)) {
+        if let Some(c) = direct(mid).or_else(|| facts.iter().filter_map(|f| upper(mid, f)).find_map(direct)) {
+            return Some(c);
+        }
+    }
+    super::alias::is_narrow_u32(view, bound).then_some(u64::from(u32::MAX))
+}
+
+/// Decode a positive stride without assuming shift/multiply or signed
+/// PtrAdd deltas are mathematical integers until their widths are checked.
+fn byte_stride(view: &View<'_>, mut cur: u32, iv: u32, last: u64) -> Option<i64> {
     let mut scale = 1u64;
-    for _ in 0..32 {
-        if cur == iv_inst {
-            return Some(scale);
+    let bits = Ty(at_u16(view.tys, to_idx(cur))).bits(view.head.ptr_bits);
+    if !matches!(bits, 32 | 64) {
+        return None;
+    }
+    let max = (1u64 << (bits - 1)) - 1;
+    for _ in 0..8 {
+        if cur == iv {
+            return i64::try_from(scale).ok().filter(|_| last.checked_mul(scale).is_some_and(|x| x <= max));
         }
-        let vi = to_idx(cur);
-        match view.op(vi) {
-            Op::Zext | Op::Sext => {
-                return if at_u32(view.data, vi) == iv_inst { Some(scale) } else { None };
+        let i = to_idx(cur);
+        let op = view.op(i);
+        if matches!(op, Op::Zext | Op::Sext) {
+            let src_bits = Ty(at_u16(view.tys, to_idx(iv))).bits(view.head.ptr_bits);
+            if at_u32(view.data, i) != iv || !(1..bits).contains(&src_bits)
+                || (op == Op::Sext && last >= 1u64 << (src_bits - 1))
+            {
+                return None;
             }
-            Op::Shl => {
-                let at = to_idx(at_u32(view.data, vi));
-                let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-                let s = Narrow.const_u64(view, to_idx(b))?;
-                if s > 4 {
-                    return None;
-                }
-                scale = scale.checked_shl(u32::try_from(s).ok()?)?;
-                cur = a;
-            }
-            Op::Mul => {
-                let at = to_idx(at_u32(view.data, vi));
-                let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-                if let Some(k) = Narrow.const_u64(view, to_idx(b)).filter(|&k| k > 0) {
-                    scale = scale.checked_mul(k)?;
-                    cur = a;
-                } else if let Some(k) = Narrow.const_u64(view, to_idx(a)).filter(|&k| k > 0) {
-                    scale = scale.checked_mul(k)?;
-                    cur = b;
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
+            cur = iv;
+            continue;
         }
+        if !matches!(op, Op::Mul | Op::Shl) {
+            return None;
+        }
+        let at = to_idx(at_u32(view.data, i));
+        let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+        let (next, factor) = if let Some(k) = Narrow.const_u64(view, to_idx(b)) {
+            if op == Op::Shl && k >= u64::from(bits) {
+                return None;
+            }
+            (a, if op == Op::Shl { 1u64 << k } else { k })
+        } else if op == Op::Mul {
+            (b, Narrow.const_u64(view, to_idx(a))?)
+        } else {
+            return None;
+        };
+        scale = scale.checked_mul(factor)?;
+        cur = next;
     }
     None
 }
 
-/// Recognizes `Load`/`Store` at `PtrAdd(base, iv * elem_bytes) + const_off` with invariant `base`.
 fn match_indexed_access(
-    view: &View<'_>,
-    inst: usize,
-    iv_inst: u32,
-    inst_block: &[u32],
-    is_outside: impl Fn(u32) -> bool,
+    view: &View<'_>, inst: usize, iv: u32, last: u64,
+    inst_block: &[u32], in_loop: impl Fn(u32) -> bool,
 ) -> Option<IndexedAccess> {
-    let op = view.op(inst);
     if view.flags(inst).contains(Flags::VOLATILE) {
         return None;
     }
-    let (ptr, const_off, ty, store_val) = match op {
-        Op::Load => {
-            let at = to_idx(at_u32(view.data, inst));
-            (at_u32(view.extra, at), at_u32(view.extra, at + 1).cast_signed(), Ty(at_u16(view.tys, inst)), NONE)
-        }
-        Op::Store => {
-            let at = to_idx(at_u32(view.data, inst));
-            let sv = at_u32(view.extra, at);
-            (
-                at_u32(view.extra, at + 1),
-                at_u32(view.extra, at + 2).cast_signed(),
-                Ty(at_u16(view.tys, to_idx(sv))),
-                sv,
-            )
-        }
-        _ => return None,
-    };
-    let pi = to_idx(ptr);
-    if view.op(pi) != Op::PtrAdd {
+    let at = to_idx(at_u32(view.data, inst));
+    let store = view.op(inst) == Op::Store;
+    let store_val = if store { at_u32(view.extra, at) } else { NONE };
+    let ty = Ty(at_u16(view.tys, if store { to_idx(store_val) } else { inst }));
+    if !ty.is_scalar() || !(ty.is_int() || ty.is_float()) {
         return None;
     }
-    let pat = to_idx(at_u32(view.data, pi));
+    let ptr_at = at + usize::from(store);
+    let ptr = at_u32(view.extra, ptr_at);
+    let offset = i64::from(i32::from_le_bytes(at_u32(view.extra, ptr_at + 1).to_le_bytes()));
+    // The displacement proof uses the generic 64-bit address space. A
+    // workgroup pointer, for example, need not use that address width.
+    if view.op(to_idx(ptr)) != Op::PtrAdd || Ty(at_u16(view.tys, to_idx(ptr))) != Ty::PTR {
+        return None;
+    }
+    let pat = to_idx(at_u32(view.data, to_idx(ptr)));
     let base = at_u32(view.extra, pat);
-    let byte_off = at_u32(view.extra, pat + 1);
-    if !is_outside(at_u32(inst_block, to_idx(base))) {
+    if in_loop(at_u32(inst_block, to_idx(base))) {
         return None;
     }
-    let elem_bytes = extract_iv_byte_scale(view, byte_off, iv_inst)?;
-    let acc_bytes = access_bytes(ty, view.head.ptr_bits)?;
-    if elem_bytes < acc_bytes {
+    let stride = byte_stride(view, at_u32(view.extra, pat + 1), iv, last)?;
+    let bits = ty.bits(view.head.ptr_bits);
+    if !matches!(bits, 8 | 16 | 32 | 64) {
         return None;
     }
-    Some(IndexedAccess {
-        inst: to_u32(inst),
-        base,
-        elem_bytes,
-        const_off,
-        ty,
-        store_val,
-        inner_inbounds: view.flags(pi).contains(Flags::INBOUNDS),
-    })
+    let width = i64::from(bits / 8);
+    // Include the last byte, not just the starting address. All relative
+    // displacements now fit i64, including negative load/store immediates.
+    // A second nonnegative i64 column delta therefore cannot wrap through
+    // zero modulo 2^64 and overlap the first column in separate_columns.
+    let final_byte = i128::from(stride) * i128::from(last) + i128::from(offset) + i128::from(width - 1);
+    if stride < width || final_byte > i128::from(i64::MAX) {
+        return None;
+    }
+    let bytes = ByteAccess { stride, offset, width };
+    Some(IndexedAccess { inst: to_u32(inst), ptr, base, bytes, ty, store_val })
+}
+
+/// A symbolic column must start at a nonnegative, representable byte
+/// displacement. INBOUNDS alone permits negative deltas from interior bases.
+fn separate_columns(
+    view: &View<'_>, low: IndexedAccess, high: IndexedAccess, bound: u32, facts: &[AssumeRel],
+) -> bool {
+    if view.op(to_idx(high.base)) != Op::PtrAdd || low.bytes.offset != 0 || high.bytes.offset != 0 {
+        return false;
+    }
+    let at = to_idx(at_u32(view.data, to_idx(high.base)));
+    if at_u32(view.extra, at) != low.base {
+        return false;
+    }
+    let off = at_u32(view.extra, at + 1);
+    if let Some(delta) = super::decode::const_i64(view, to_idx(off)) {
+        return bound_ceiling(view, bound, facts).is_some_and(|n| {
+            i128::from(n) * i128::from(low.bytes.stride) <= i128::from(delta)
+        });
+    }
+    let slab = super::alias::decompose_slab_ptr(view, high.base, 0);
+    let Some(cap) = slab.sym_var else { return false };
+    if !slab.exact || slab.root != low.base || slab.const_off != 0
+        || !(cap == bound || assumes_prove_ule(view, facts, bound, cap))
+    {
+        return false;
+    }
+    let Some(max) = bound_ceiling(view, cap, facts) else { return false };
+    byte_stride(view, off, cap, max).is_some_and(|stride| stride >= low.bytes.stride)
+}
+
+/// Prove a bounded private store, then distinguish a live stream from one
+/// whose reads are all forwarded. A direct load may observe the slot later
+/// without exposing its address outside this invocation.
+fn private_stream(view: &View<'_>, store: IndexedAccess, ptr_base: &[u32], forward: &[u32], last: u64) -> Option<bool> {
+    let base = to_idx(store.base);
+    if view.op(base) != Op::SlotAddr {
+        return None;
+    }
+    let slot = at_u32(view.data, base);
+    let rec = view.slots.get(to_idx(slot))?;
+    let bytes = store.bytes;
+    if !matches!(crate::func::SlotKind::from_byte(rec.kind), Some(crate::func::SlotKind::Temp | crate::func::SlotKind::Named))
+        || bytes.offset < 0
+        || i128::from(bytes.stride) * i128::from(last) + i128::from(bytes.offset) + i128::from(bytes.width)
+            > i128::from(rec.size)
+    {
+        return None;
+    }
+    let mut dead = true;
+    for inst in 0..view.len() {
+        if inst != base && view.op(inst) == Op::SlotAddr && at_u32(view.data, inst) == slot {
+            return None;
+        }
+        if matches!(view.op(inst), Op::SlotLive | Op::SlotDead) && at_u32(view.data, inst) == slot {
+            return None;
+        }
+        let mut safe = true;
+        for_each_use(view, inst, |v| {
+            if v == store.base {
+                if view.op(inst) == Op::Load {
+                    dead = false;
+                } else {
+                    safe &= at_u32(ptr_base, inst) == v;
+                }
+            } else if at_u32(ptr_base, to_idx(v)) == store.base {
+                safe &= inst == to_idx(store.inst) || at_u32(forward, inst) != NONE;
+            }
+        });
+        if !safe {
+            return None;
+        }
+    }
+    Some(dead)
 }
 
 /// Parses a single counted loop `(header, body)` given its entering predecessor `enter_pred` and
 /// incoming argument list `pre_args`.
-fn parse_simple_loop<A: Allocator + Copy>(
+fn parse_simple_loop<'a, A: Allocator + Copy>(
     view: &View<'_>,
     header: u32,
     enter_pred: u32,
-    pre_args: Vec<u32, A>,
+    pre_args: GuardedVec<'a, u32>,
     preds: &AllPreds<A>,
     inst_block: &[u32],
-    alloc: &A,
-) -> Option<SimpleLoop<A>> {
+    wave_alloc: Alloc<'a>,
+) -> Option<SimpleLoop<'a>> {
     if header == 0 || view.block_kind(Block(header)) != BlockKind::Normal {
         return None;
     }
@@ -410,7 +442,7 @@ fn parse_simple_loop<A: Allocator + Copy>(
     } else {
         return None;
     };
-    if body == header || view.block_kind(Block(body)) != BlockKind::Normal {
+    if body == 0 || body == header || view.block_kind(Block(body)) != BlockKind::Normal {
         return None;
     }
     let b_preds = preds.get(to_idx(body))?;
@@ -430,72 +462,60 @@ fn parse_simple_loop<A: Allocator + Copy>(
     if h_params.is_empty() || b_argc != h_params.len() || pre_args.len() != h_params.len() {
         return None;
     }
-    let mut back_args: Vec<u32, A> = Vec::with_capacity_in(b_argc, *alloc);
-    for k in 0..b_argc {
-        back_args.push(at_u32(view.extra, bat + 2 + k));
-    }
+    let back_args = edge_args_in(view, bat + 2, b_argc, wave_alloc)?;
 
-    // Find induction variable param (`step == +1`, `I64` or `I32`).
-    for pos in 0..h_params.len() {
-        let iv_inst = to_u32(h_params.start + pos);
-        let iv_ty = Ty(at_u16(view.tys, to_idx(iv_inst)));
-        if iv_ty != Ty::I64 && iv_ty != Ty::I32 {
-            continue;
-        }
-        let iv_next = at_u32(&back_args, pos);
-        if at_u32(inst_block, to_idx(iv_next)) != body || !is_step_one(view, iv_next, iv_inst) {
-            continue;
-        }
-        let Some(hb) = parse_header_branch(view, header, iv_inst, body, alloc) else {
-            continue;
-        };
-        let bound_b = at_u32(inst_block, to_idx(hb.bound));
-        if bound_b == header || bound_b == body {
-            continue;
-        }
-        let _ = hb.cond_inst;
-        let iv_init = at_u32(&pre_args, pos);
-        return Some(SimpleLoop {
-            header,
-            body,
-            exit: hb.exit_blk,
-            exit_args: hb.exit_args,
-            body_is_then: hb.body_is_then,
-            pre_args,
-            back_args,
-            iv_pos: pos,
-            iv_inst,
-            iv_ty,
-            iv_init,
-            iv_next,
-            bound: hb.bound,
-            is_signed: hb.is_signed,
-        });
-    }
-    None
-}
-
-struct FusionPlan<A: Allocator> {
-    pre1: u32,
-    loop1: SimpleLoop<A>,
-    /// Optional pure connector block (`loop1.exit == connector` jumping to `loop2.header`).
-    connector: Option<u32>,
-    loop2: SimpleLoop<A>,
-    /// Per instruction index of `view`: `NONE`, or the SSA value in `body1` forwarded directly to
-    /// replace a load in `body2`.
-    forward: Vec<u32, A>,
-}
-
-fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Option<FusionPlan<A>> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
-    let blocks = view.blocks();
-    let len = view.len();
-    if blocks < 5 {
+    let hb = parse_header_branch(view, header, &h_params, wave_alloc)?;
+    let iv_next = at_u32(&back_args, hb.iv_pos);
+    let bound_b = at_u32(inst_block, to_idx(hb.bound));
+    if hb.body_blk != body || bound_b == header || bound_b == body
+        || at_u32(inst_block, to_idx(iv_next)) != body || !is_step_one(view, iv_next, hb.iv_inst)
+    {
         return None;
     }
-    let inst_block = owners(view, alloc);
-    let non_esc = compute_non_escaping_slots(view, alloc);
+    let iv_init = at_u32(&pre_args, hb.iv_pos);
+    if view.op(to_idx(iv_init)) == Op::Uninit {
+        return None;
+    }
+    Some(SimpleLoop {
+        header,
+        body,
+        exit: hb.exit_blk,
+        exit_args: hb.exit_args,
+        body_is_then: hb.body_is_then,
+        pre_args,
+        back_args,
+        iv_pos: hb.iv_pos,
+        iv_inst: hb.iv_inst,
+        iv_ty: hb.iv_ty,
+        iv_init,
+        iv_next,
+        bound: hb.bound,
+        is_signed: hb.is_signed,
+    })
+}
+
+struct FusionPlan<'a> {
+    pre1: u32,
+    loop1: SimpleLoop<'a>,
+    /// Optional pure connector block (`loop1.exit == connector` jumping to `loop2.header`).
+    connector: Option<u32>,
+    loop2: SimpleLoop<'a>,
+    /// Per instruction index of `view`: `NONE`, or the SSA value in `body1` forwarded directly to
+    /// replace a load in `body2`.
+    forward: GuardedVec<'a, u32>,
+    omit: GuardedVec<'a, bool>,
+}
+
+fn find_fusion_candidate<'a, A: Allocator + Copy>(view: &View<'_>, alloc: &A, wave_alloc: Alloc<'a>) -> Option<FusionPlan<'a>> {
+    let blocks = view.blocks();
+    let len = view.len();
+    // At most eight rewrites, eight candidate pairs per scan, twelve
+    // memory operations per pair and a fixed solver budget per conflict.
+    if blocks < 5 || !within_nest_budget(view) || view.head.ptr_bits != 64 {
+        return None;
+    }
+    let inst_block = scratch_owners(view, wave_alloc);
+    let mut candidates = 8usize;
     let cfg = CfgAnalysis::build(view, *alloc);
     let preds = AllPreds::from_cfg(&cfg, *alloc);
 
@@ -504,7 +524,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
         let Some(h1_preds) = preds.get(h1) else {
             continue;
         };
-        if h1_preds.len() != 2 {
+        if h1_preds.len() != 2 || !cfg.is_reachable(header1) {
             continue;
         }
         // Identify `pre1` as the predecessor of `header1` whose terminator is `Jump(header1)` and
@@ -529,12 +549,9 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             continue;
         }
         let p1_argc = to_idx(at_u32(view.extra, p1_at + 1));
-        let mut pre1_args: Vec<u32, A> = Vec::with_capacity_in(p1_argc, *alloc);
-        for k in 0..p1_argc {
-            pre1_args.push(at_u32(view.extra, p1_at + 2 + k));
-        }
+        let pre1_args = edge_args_in(view, p1_at + 2, p1_argc, wave_alloc)?;
 
-        let Some(loop1) = parse_simple_loop(view, header1, pre1, pre1_args, &preds, &inst_block, alloc) else {
+        let Some(loop1) = parse_simple_loop(view, header1, pre1, pre1_args, &preds, &inst_block, wave_alloc) else {
             continue;
         };
 
@@ -575,14 +592,12 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
                 let jat = to_idx(at_u32(view.data, ex_term));
                 let h2 = at_u32(view.extra, jat);
                 let argc2 = to_idx(at_u32(view.extra, jat + 1));
-                let mut args2: Vec<u32, A> = Vec::with_capacity_in(argc2, *alloc);
-                for k in 0..argc2 {
-                    let a = at_u32(view.extra, jat + 2 + k);
+                let args2 = edge_args_in(view, jat + 2, argc2, wave_alloc)?;
+                for &a in args2.iter() {
                     let b = at_u32(&inst_block, to_idx(a));
                     if b == loop1.header || b == loop1.body {
                         conn_ok = false;
                     }
-                    args2.push(a);
                 }
                 if !conn_ok {
                     continue;
@@ -591,7 +606,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             } else if ex_preds.len() == 2 {
                 // Direct edge `header1 -> header2`: ensure `exit_args` don't depend on loop1.
                 let mut ok = true;
-                for &a in &loop1.exit_args {
+                for &a in loop1.exit_args.iter() {
                     let b = at_u32(&inst_block, to_idx(a));
                     if b == loop1.header || b == loop1.body {
                         ok = false;
@@ -601,9 +616,9 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
                 if !ok {
                     continue;
                 }
-                let mut args2: Vec<u32, A> = Vec::with_capacity_in(loop1.exit_args.len(), *alloc);
-                for &a in &loop1.exit_args {
-                    args2.push(a);
+                let mut args2: GuardedVec<'_, u32> = scratch_vec(loop1.exit_args.len(), wave_alloc);
+                for &a in loop1.exit_args.iter() {
+                    with alloc = wave_alloc { args2.push(a) };
                 }
                 (None, ex, loop1.header, args2)
             } else {
@@ -611,16 +626,17 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             }
         };
 
-        if header2 == loop1.header || header2 == loop1.body || header2 == pre1 {
+        if connector == Some(0) || header2 == loop1.header || header2 == loop1.body || header2 == pre1 {
             continue;
         }
-        let Some(loop2) = parse_simple_loop(view, header2, enter_pred2, pre2_args, &preds, &inst_block, alloc) else {
+        let Some(loop2) = parse_simple_loop(view, header2, enter_pred2, pre2_args, &preds, &inst_block, wave_alloc) else {
             continue;
         };
         if loop2.body == loop1.header || loop2.body == loop1.body || loop2.body == pre1 {
             continue;
         }
 
+        candidates = candidates.checked_sub(1)?;
         // Trip count, IV type, signedness, and start value must match identically!
         if loop1.iv_ty != loop2.iv_ty
             || loop1.is_signed != loop2.is_signed
@@ -641,171 +657,137 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             continue;
         }
 
-        // Inspect all instructions in `body1` and `body2` for safety and memory dependences.
-        let mut stores1 = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<IndexedAccess>| with alloc = wave_alloc { v.free() },
-        );
-        let mut loads2 = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<IndexedAccess>| with alloc = wave_alloc { v.free() },
-        );
-        let mut body_ok = true;
-
-        let b1_range = view.block(Block(loop1.body));
-        for inst in b1_range.start..(b1_range.end - 1) {
-            let op = view.op(inst);
-            if op == Op::Store {
-                let Some(acc) = match_indexed_access(view, inst, loop1.iv_inst, &inst_block, |b| !in_either_loop(b))
-                else {
-                    body_ok = false;
-                    break;
-                };
-                with alloc = wave_alloc { stores1.push(acc) };
-            } else if op == Op::Load {
-                if view.flags(inst).contains(Flags::VOLATILE) {
-                    body_ok = false;
-                    break;
-                }
-            } else if !LoopPass::Nest.is_pure(op) {
-                body_ok = false;
-                break;
-            }
-        }
-        if !body_ok {
+        // Analyze the enclosing [0, bound) even for a nonzero start.
+        if in_either_loop(loop2.exit) || (loop1.is_signed
+            && !super::decode::const_i64(view, to_idx(loop1.iv_init)).is_some_and(|c| c >= 0))
+        {
             continue;
         }
-
-        let b2_range = view.block(Block(loop2.body));
-        for inst in b2_range.start..(b2_range.end - 1) {
-            let op = view.op(inst);
-            if op == Op::Load {
-                let Some(acc) = match_indexed_access(view, inst, loop2.iv_inst, &inst_block, |b| !in_either_loop(b))
-                else {
-                    body_ok = false;
-                    break;
-                };
-                with alloc = wave_alloc { loads2.push(acc) };
-            } else if op == Op::Store {
-                // Only fuse pure-consumer / reduction Loop 2 (no stores in body2 to perturb body1 reads).
-                body_ok = false;
-                break;
-            } else if !LoopPass::Nest.is_pure(op) {
-                body_ok = false;
-                break;
-            }
-            // Ensure no instruction in `body2` depends directly on `loop2.iv_next`.
-            if inst != to_idx(loop2.iv_next) {
-                for_each_use(view, inst, |v| {
-                    if v == loop2.iv_next {
-                        body_ok = false;
-                    }
-                });
-            }
-        }
-        if !body_ok {
+        let facts = collect_dominating_assumes(view, &cfg, pre1, wave_alloc);
+        if facts.len() > 32 {
             continue;
         }
-
-        // Collect dominating `Op::Assume`s at `pre1` so `Soa` disjoint columns (`base + k1 * cap`
-        // vs `base + k2 * cap` with `len <= cap`) and constant-offset disjoint ranges prove `NoAlias`.
-        let pre1_assumes = collect_dominating_assumes(view, &cfg, pre1, *alloc);
-        let loop_extent = LoopExtent {
-            iv_init: loop1.iv_init,
-            bound: loop1.bound,
-            is_signed: loop1.is_signed,
-        };
-        let to_loop_acc = |acc: &IndexedAccess| LoopMemAccess {
-            base: acc.base,
-            row_idx_off: None,
-            const_off: i64::from(acc.const_off),
-            elem_bytes: acc.elem_bytes,
-            inner_inbounds: acc.inner_inbounds,
-        };
-        let accesses_disjoint = |a: &IndexedAccess, b: &IndexedAccess| -> bool {
-            provably_noalias_loop_accesses_with_escape(
-                view,
-                to_loop_acc(a),
-                to_loop_acc(b),
-                loop_extent,
-                pre1_assumes.as_slice(),
-                None,
-                Block(pre1),
-                |s| at_bool(&non_esc, to_idx(s)),
-            )
-        };
-
-        // Check store-to-store aliasing inside `body1` (ensure each forwarded store is never
-        // overwritten by another store in `body1`).
-        let mut s1_disjoint = true;
-        for i in 0..stores1.len() {
-            let Some(si) = stores1.get(i) else {
-                continue;
-            };
-            for j in (i + 1)..stores1.len() {
-                let Some(sj) = stores1.get(j) else {
-                    continue;
-                };
-                if !accesses_disjoint(si, sj) {
-                    s1_disjoint = false;
-                    break;
-                }
-            }
-        }
-        if !s1_disjoint {
-            continue;
-        }
-
-        // Match every load `L2` in `body2`: either forward directly from an exact matching store
-        // `S1` in `body1`, or prove `L2` is disjoint from every store in `body1`.
-        let mut forward = filled(len, NONE, alloc);
-        let mut mem_legal = true;
-        for l2 in loads2.iter() {
-            let mut matched = None;
-            for s1 in stores1.iter() {
-                if s1.base == l2.base
-                    && s1.elem_bytes == l2.elem_bytes
-                    && s1.const_off == l2.const_off
-                    && s1.ty == l2.ty
-                {
-                    matched = Some(s1.store_val);
-                    break;
-                }
-            }
-            if let Some(sv) = matched {
-                set_at(&mut forward, to_idx(l2.inst), sv);
-            } else {
-                for s1 in stores1.iter() {
-                    if !accesses_disjoint(l2, s1) {
-                        mem_legal = false;
+        let Some(ceiling) = bound_ceiling(view, loop1.bound, &facts) else { continue };
+        let Some(last) = ceiling.checked_sub(1) else { continue };
+        let Ok(last_iv) = i64::try_from(last) else { continue };
+        let mut accesses: GuardedVec<'_, IndexedAccess> = scratch_vec(0, wave_alloc);
+        let mut legal = true;
+        for lp in [&loop1, &loop2] {
+            let header = view.params(Block(lp.header)).end..view.terminator(Block(lp.header));
+            let body = view.block(Block(lp.body)).start..view.terminator(Block(lp.body));
+            for inst in header.chain(body) {
+                let op = view.op(inst);
+                if matches!(op, Op::Load | Op::Store) {
+                    if accesses.len() == 12 {
+                        legal = false;
                         break;
                     }
-                }
-                if !mem_legal {
+                    let Some(acc) = match_indexed_access(view, inst, lp.iv_inst, last, &inst_block, in_either_loop)
+                    else {
+                        legal = false;
+                        break;
+                    };
+                    with alloc = wave_alloc { accesses.push(acc) };
+                } else if !LoopPass::Nest.is_pure(op) {
+                    legal = false;
                     break;
                 }
             }
         }
-        if !mem_legal {
+        if !legal || accesses.is_empty() {
             continue;
         }
-
-        // Verify `loop2.iv_next` is not used as an exit value or anywhere outside `body2`'s jump.
-        let mut iv2_ok = true;
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            if b32 == loop2.body {
-                continue;
-            }
-            for inst in view.block(Block(b32)) {
+        // A use of the producer's final IV or accumulator would instead
+        // observe its current value after moving the consumer into the loop.
+        for block in [loop2.header, loop2.body] {
+            for inst in view.block(Block(block)) {
                 for_each_use(view, inst, |v| {
-                    if v == loop2.iv_next {
-                        iv2_ok = false;
+                    let owner = at_u32(&inst_block, to_idx(v));
+                    if owner == loop1.header || owner == loop1.body {
+                        legal = false;
                     }
                 });
             }
         }
-        if !iv2_ok {
+        if !legal {
+            continue;
+        }
+
+        let mut forward = scratch_filled(len, NONE, wave_alloc);
+        let mut omit = scratch_filled(len, false, wave_alloc);
+        let producer = |a: IndexedAccess| at_u32(&inst_block, to_idx(a.inst)) == loop1.body;
+        // Each PtrAdd has just one base. Track the earliest consumer store
+        // separately by base, preserving the instruction-order clobber test.
+        let mut ptr_base = scratch_filled(len, NONE, wave_alloc);
+        let mut first_write = scratch_filled(len, NONE, wave_alloc);
+        for &a in accesses.iter() {
+            set_at(&mut ptr_base, to_idx(a.ptr), a.base);
+            if !producer(a) && a.store_val != NONE {
+                let base = to_idx(a.base);
+                let earliest = at_u32(&first_write, base).min(a.inst);
+                set_at(&mut first_write, base, earliest);
+            }
+        }
+        // The vector is in execution order, including when blocks are laid
+        // out in reverse. Require disjoint bases or a common coordinate
+        // system. In a body reject recurrences and ambiguous reaching stores.
+        'pairs: for (index, &a) in accesses.iter().enumerate() {
+            for &b in accesses.iter().skip(index + 1) {
+                if a.store_val == NONE && b.store_val == NONE {
+                    continue;
+                }
+                if a.base != b.base {
+                    if provably_noalias_bases(view, a.base, b.base)
+                        || separate_columns(view, a, b, loop1.bound, &facts)
+                        || separate_columns(view, b, a, loop1.bound, &facts)
+                    {
+                        continue;
+                    }
+                    legal = false;
+                    break 'pairs;
+                }
+                let across = producer(a) != producer(b);
+                let safe = with alloc = wave_alloc {
+                    fusion_independent(a.bytes, b.bytes, last_iv)
+                        && (across || fusion_independent(b.bytes, a.bytes, last_iv))
+                };
+                if !safe || (!across && a.store_val != NONE && b.store_val != NONE) {
+                    legal = false;
+                    break 'pairs;
+                }
+                if across && a.store_val != NONE && b.store_val == NONE && a.same_location(b) {
+                    // A consumer write before this read may already have
+                    // replaced its bytes. Leave such reads in memory.
+                    if at_u32(&first_write, to_idx(b.base)) >= b.inst {
+                        set_at(&mut forward, to_idx(b.inst), a.store_val);
+                    }
+                }
+            }
+        }
+        if !legal {
+            continue;
+        }
+        // A consumer fault must not skip later producer writes, and an
+        // early consumer write must not precede a producer fault. If the
+        // consumer still touches memory, cross only bounded private stores.
+        let crosses_memory = last != 0 && accesses.iter().any(|&a| {
+            !producer(a) && at_u32(&forward, to_idx(a.inst)) == NONE
+        });
+        for &a in accesses.iter() {
+            if producer(a) {
+                let private = if a.store_val == NONE {
+                    None
+                } else {
+                    private_stream(view, a, &ptr_base, &forward, last)
+                };
+                if crosses_memory && private.is_none() {
+                    legal = false;
+                    break;
+                }
+                set_at(&mut omit, to_idx(a.inst), private == Some(true));
+            }
+        }
+        if !legal {
             continue;
         }
 
@@ -815,6 +797,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             connector,
             loop2,
             forward,
+            omit,
         });
     }
 
@@ -824,6 +807,17 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
 /// Fuses consecutive counted loops over the same `[0, n)` trip count into a single loop,
 /// forwarding producer stores (`tmp[i] = v`) directly in SSA registers to eliminate consumer
 /// loads (`x = tmp[j]`).
+///
+/// `HotPgo` selects `OptTier::Release` and thus `EmitProfile::Opt`.
+/// For functions with loops and auto-vectorization enabled, the emitter's
+/// `run_opt_loop_and_late_passes_with_loops` calls `hoist_loop_bounds_checks`
+/// before fusion, then `interchange_and_tile_loops` with tiling disabled.
+/// RVSDG strategies A and B also run both nest rewrites. The lean `MidOpt`
+/// profile and the generic `stage::simplify` omit these rewrites.
+///
+/// Fusion considers 64-bit functions with 5–128 blocks, at most 2,048
+/// instructions and 8,192 extra words. Up to eight scans each consider
+/// eight pairs, 32 dominating facts and 12 memory accesses per pair.
 pub fn fuse_adjacent_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
@@ -834,7 +828,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
     let mut fused_count = 0u32;
 
     for _ in 0..8 {
-        let Some(plan) = find_fusion_candidate(&cur.view(), &alloc) else {
+        let Some(plan) = find_fusion_candidate(&cur.view(), &alloc, wave_alloc) else {
             break;
         };
         let v = cur.view();
@@ -846,7 +840,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
             bu == plan.loop2.header || bu == plan.loop2.body || plan.connector == Some(bu)
         };
 
-        let mut blk_map = filled(blocks, NONE, &alloc);
+        let mut blk_map = scratch_filled(blocks, NONE, wave_alloc);
         let mut next_blk = 0u32;
         for b in 0..blocks {
             if !is_removed(b) {
@@ -857,8 +851,8 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
 
         let mut func = v.to_func_in(alloc);
         clear_code_columns(&mut func);
-        let mut val_map = filled(len, NONE, &alloc);
-        let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+        let mut val_map = scratch_filled(len, NONE, wave_alloc);
+        let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
         let h1_params = v.params(Block(plan.loop1.header));
         let h2_params = v.params(Block(plan.loop2.header));
@@ -889,14 +883,13 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                         set_at(&mut val_map, inst, mapped);
                     }
                 }
-                let mut fused_pre_args: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(plan.loop1.pre_args.len() + plan.loop2.pre_args.len(), alloc);
-                for &a in &plan.loop1.pre_args {
-                    fused_pre_args.push(EmitVal::resolve(&val_map, a));
+                let mut fused_pre_args: GuardedVec<'_, EmitVal> = scratch_vec(plan.loop1.pre_args.len().saturating_add(plan.loop2.pre_args.len()).min(len), wave_alloc);
+                for &a in plan.loop1.pre_args.iter() {
+                    with alloc = wave_alloc { fused_pre_args.push(EmitVal::resolve(&val_map, a)) };
                 }
                 for (pos, &a) in plan.loop2.pre_args.iter().enumerate() {
                     if pos != plan.loop2.iv_pos {
-                        fused_pre_args.push(EmitVal::resolve(&val_map, a));
+                        with alloc = wave_alloc { fused_pre_args.push(EmitVal::resolve(&val_map, a)) };
                     }
                 }
                 push_jump_emit(&mut func, h1_new, &fused_pre_args, &mut fixups);
@@ -921,12 +914,16 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                     let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
+                // Retain header computations used by the consumer or its exit.
+                for inst in h2_params.end..v.terminator(Block(plan.loop2.header)) {
+                    let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                    set_at(&mut val_map, inst, mapped);
+                }
                 let br_at = to_idx(at_u32(v.data, term));
                 let cond_emit = EmitVal::resolve(&val_map, at_u32(v.extra, br_at));
-                let mut exit2_args_new: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(plan.loop2.exit_args.len(), alloc);
-                for &ea in &plan.loop2.exit_args {
-                    exit2_args_new.push(EmitVal::resolve(&val_map, ea));
+                let mut exit2_args_new: GuardedVec<'_, EmitVal> = scratch_vec(plan.loop2.exit_args.len(), wave_alloc);
+                for &ea in plan.loop2.exit_args.iter() {
+                    with alloc = wave_alloc { exit2_args_new.push(EmitVal::resolve(&val_map, ea)) };
                 }
                 if plan.loop1.body_is_then {
                     push_br_emit(&mut func, cond_emit, b1_new, &[], exit2_new, &exit2_args_new, &mut fixups);
@@ -936,54 +933,32 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
             } else if bu == plan.loop1.body {
                 let term1 = range.end - 1;
                 for inst in range.start..term1 {
+                    if at_bool(&plan.omit, inst) {
+                        continue;
+                    }
                     let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
                 let r2 = v.block(Block(plan.loop2.body));
                 let term2 = r2.end - 1;
-                let mut fwd_aliases = blaze_own::LinearGuard::new(
-                    with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-                    move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
-                );
-                let mut body2_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
                 for inst in r2.start..term2 {
                     if inst == to_idx(plan.loop2.iv_next) {
+                        let next = at_u32(&val_map, to_idx(plan.loop1.iv_next));
+                        set_at(&mut val_map, inst, next);
                         continue;
                     }
-                    let fwd = at_u32(&plan.forward, inst);
-                    if fwd != NONE {
-                        // Forward producer's SSA value directly, eliminating the load of `tmp[j]`!
-                        let fwd_mapped = at_u32(&val_map, to_idx(fwd));
-                        set_at(&mut val_map, inst, fwd_mapped);
-                        if fwd_mapped == NONE {
-                            with alloc = wave_alloc { fwd_aliases.push((to_u32(inst), fwd)) };
-                        }
-                    } else {
-                        let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut body2_fixups);
+                    if at_u32(&plan.forward, inst) == NONE {
+                        let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                 }
-                forward_fixups_with_aliases(&mut body2_fixups, &fwd_aliases, &mut fixups);
-                let resolve_body2 = |old_v: u32| -> EmitVal {
-                    let m = at_u32(&val_map, to_idx(old_v));
-                    if m != NONE {
-                        return EmitVal::New(m);
-                    }
-                    for &(from, to) in fwd_aliases.iter().rev() {
-                        if from == old_v {
-                            return EmitVal::Pending(to);
-                        }
-                    }
-                    EmitVal::Pending(old_v)
-                };
-                let mut fused_back_args: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(plan.loop1.back_args.len() + plan.loop2.back_args.len(), alloc);
-                for &a in &plan.loop1.back_args {
-                    fused_back_args.push(EmitVal::resolve(&val_map, a));
+                let mut fused_back_args: GuardedVec<'_, EmitVal> = scratch_vec(plan.loop1.back_args.len().saturating_add(plan.loop2.back_args.len()).min(len), wave_alloc);
+                for &a in plan.loop1.back_args.iter() {
+                    with alloc = wave_alloc { fused_back_args.push(EmitVal::resolve(&val_map, a)) };
                 }
                 for (pos, &a) in plan.loop2.back_args.iter().enumerate() {
                     if pos != plan.loop2.iv_pos {
-                        fused_back_args.push(resolve_body2(a));
+                        with alloc = wave_alloc { fused_back_args.push(EmitVal::resolve(&val_map, a)) };
                     }
                 }
                 push_jump_emit(&mut func, h1_new, &fused_back_args, &mut fixups);
@@ -995,6 +970,16 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
             }
         }
 
+        // A producer may store a header parameter or an invariant defined
+        // later in block order. Resolve all aliases after those definitions
+        // exist, including forwarded loads used directly as back-edge args.
+        for inst in v.block(Block(plan.loop2.body)) {
+            let source = at_u32(&plan.forward, inst);
+            if source != NONE {
+                let mapped = at_u32(&val_map, to_idx(source));
+                set_at(&mut val_map, inst, mapped);
+            }
+        }
         apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in fuse_adjacent_loops")?;
         verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
         cur = dead(func.view(), alloc)?;
@@ -1047,7 +1032,10 @@ impl Stride {
     fn combine_add(a: Stride, b: Stride) -> Stride {
         match (a, b) {
             (Stride::Zero, x) | (x, Stride::Zero) => x,
-            _ => Stride::Complex,
+            (
+                Stride::Const(_) | Stride::Dynamic | Stride::Complex,
+                Stride::Const(_) | Stride::Dynamic | Stride::Complex,
+            ) => Stride::Complex,
         }
     }
 }
@@ -1082,108 +1070,48 @@ fn analyze_iv_stride(
     let mut cur_val = val;
     let mut cur_depth = depth;
 
-    for _ in 0..16_384 {
-        let mut result: Option<Stride> = None;
-        loop {
+    // A shared expression DAG can expand exponentially even at depth 12.
+    for _ in 0..256 {
+        let mut res = loop {
             if cur_depth > 12 {
-                result = Some(Stride::Complex);
-                break;
+                break Stride::Complex;
             }
             if cur_val == target_iv {
-                result = Some(Stride::Const(1));
-                break;
-            }
-            if cur_val == other_iv {
-                result = Some(Stride::Zero);
-                break;
+                break Stride::Const(1);
             }
             let vi = to_idx(cur_val);
-            if !at_bool(in_nest, to_idx(at_u32(inst_block, vi))) {
-                result = Some(Stride::Zero);
-                break;
+            if cur_val == other_iv || !at_bool(in_nest, to_idx(at_u32(inst_block, vi))) {
+                break Stride::Zero;
             }
-            match view.op(vi) {
-                Op::Iconst | Op::IconstWide => {
-                    result = Some(Stride::Zero);
-                    break;
-                }
-                Op::Zext | Op::Sext | Op::Trunc => {
-                    cur_val = at_u32(view.data, vi);
-                    cur_depth += 1;
-                }
-                Op::Add | Op::PtrAdd => {
-                    let at = to_idx(at_u32(view.data, vi));
-                    let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-                    if sp >= frames.len() {
-                        result = Some(Stride::Complex);
-                        break;
-                    }
-                    set_at(
-                        &mut frames,
-                        sp,
-                        StrideFrame::BinWaitLhs { kind: StrideBinOp::Add, rhs: b, rhs_depth: cur_depth + 1 },
-                    );
-                    sp += 1;
-                    cur_val = a;
-                    cur_depth += 1;
-                }
-                Op::Sub => {
-                    let at = to_idx(at_u32(view.data, vi));
-                    let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-                    if sp >= frames.len() {
-                        result = Some(Stride::Complex);
-                        break;
-                    }
-                    set_at(
-                        &mut frames,
-                        sp,
-                        StrideFrame::BinWaitLhs { kind: StrideBinOp::Sub, rhs: b, rhs_depth: cur_depth + 1 },
-                    );
-                    sp += 1;
-                    cur_val = a;
-                    cur_depth += 1;
-                }
-                Op::Shl => {
-                    let at = to_idx(at_u32(view.data, vi));
-                    let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-                    if sp >= frames.len() {
-                        result = Some(Stride::Complex);
-                        break;
-                    }
-                    set_at(&mut frames, sp, StrideFrame::ShlWait { b });
-                    sp += 1;
-                    cur_val = a;
-                    cur_depth += 1;
-                }
-                Op::Mul => {
-                    let at = to_idx(at_u32(view.data, vi));
-                    let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-                    if sp >= frames.len() {
-                        result = Some(Stride::Complex);
-                        break;
-                    }
-                    set_at(
-                        &mut frames,
-                        sp,
-                        StrideFrame::BinWaitLhs {
-                            kind: StrideBinOp::Mul { a, b },
-                            rhs: b,
-                            rhs_depth: cur_depth + 1,
-                        },
-                    );
-                    sp += 1;
-                    cur_val = a;
-                    cur_depth += 1;
-                }
-                _ => {
-                    result = Some(Stride::Complex);
-                    break;
-                }
+            let op = view.op(vi);
+            if matches!(op, Op::Iconst | Op::IconstWide) {
+                break Stride::Zero;
             }
-        }
-
-        let Some(mut res) = result else {
-            return Stride::Complex;
+            cur_depth += 1;
+            if matches!(op, Op::Zext | Op::Sext | Op::Trunc) {
+                cur_val = at_u32(view.data, vi);
+                continue;
+            }
+            if !matches!(op, Op::Add | Op::PtrAdd | Op::Sub | Op::Shl | Op::Mul) || sp >= frames.len() {
+                break Stride::Complex;
+            }
+            let at = to_idx(at_u32(view.data, vi));
+            let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+            let frame = if op == Op::Shl {
+                StrideFrame::ShlWait { b }
+            } else {
+                let kind = if op == Op::Sub {
+                    StrideBinOp::Sub
+                } else if op == Op::Mul {
+                    StrideBinOp::Mul { a, b }
+                } else {
+                    StrideBinOp::Add
+                };
+                StrideFrame::BinWaitLhs { kind, rhs: b, rhs_depth: cur_depth }
+            };
+            set_at(&mut frames, sp, frame);
+            sp += 1;
+            cur_val = a;
         };
         let mut descend_rhs = false;
         while sp > 0 {
@@ -1233,7 +1161,10 @@ fn analyze_iv_stride(
                                     Stride::Complex
                                 }
                             }
-                            _ => Stride::Complex,
+                            (
+                                Stride::Const(_) | Stride::Dynamic | Stride::Complex,
+                                Stride::Const(_) | Stride::Dynamic | Stride::Complex,
+                            ) => Stride::Complex,
                         },
                     };
                 }
@@ -1248,11 +1179,8 @@ fn analyze_iv_stride(
 
 #[inline]
 fn is_assoc_comm_reduction(op: Op, flags: Flags) -> bool {
-    match op {
-        Op::Add | Op::Mul | Op::Xor | Op::Or | Op::And => flags == Flags::NONE,
-        Op::Fadd | Op::Fmul => flags.contains(Flags::REASSOC),
-        _ => false,
-    }
+    (matches!(op, Op::Add | Op::Mul | Op::Xor | Op::Or | Op::And) && flags == Flags::NONE)
+        || (matches!(op, Op::Fadd | Op::Fmul) && flags.contains(Flags::REASSOC))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1264,15 +1192,11 @@ struct NestReduction {
     ty: Ty,
 }
 
-struct InterchangePlan<A: Allocator> {
+struct InterchangePlan<'a> {
     preheader: u32,
-    outer_hdr: u32,
     inner_pre: Option<u32>,
-    inner_hdr: u32,
-    inner_body: u32,
-    outer_latch: u32,
     exit: u32,
-    exit_args: Vec<u32, A>,
+    exit_args: GuardedVec<'a, u32>,
     iv_ty: Ty,
     is_signed: bool,
     outer_iv: u32,
@@ -1281,36 +1205,39 @@ struct InterchangePlan<A: Allocator> {
     inner_iv: u32,
     inner_init: u32,
     inner_bound: u32,
-    inner_iv_next: u32,
-    reductions: Vec<NestReduction, A>,
+    reductions: GuardedVec<'a, NestReduction>,
     /// Instructions in `inner_body` hoisted into the new outer loop body (`j_body`).
-    hoisted_j_insts: Vec<u32, A>,
+    hoisted_j_insts: GuardedVec<'a, u32>,
     /// Remaining payload instructions executed inside the new unit-stride inner loop (`i_body`).
-    payload_insts: Vec<u32, A>,
+    payload_insts: GuardedVec<'a, u32>,
     /// Mask of blocks belonging to the original 2D loop nest.
-    in_nest: Vec<bool, A>,
+    in_nest: GuardedVec<'a, bool>,
 }
 
-fn find_interchange_candidate<A: Allocator + Copy>(
+fn find_interchange_candidate<'a, A: Allocator + Copy>(
     view: &View<'_>,
     alloc: &A,
-) -> Option<InterchangePlan<A>> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: Alloc<'a>,
+) -> Option<InterchangePlan<'a>> {
     let blocks = view.blocks();
     let len = view.len();
-    if blocks < 5 {
+    if blocks < 5 || !within_nest_budget(view) {
         return None;
     }
-    let preds = AllPreds::build(view, *alloc);
-    let inst_block = owners(view, alloc);
+    // One rewrite, at most eight candidate nests, twelve loads per nest.
+    let mut candidates = 8usize;
+    let cfg = CfgAnalysis::build(view, *alloc);
+    let preds = AllPreds::from_cfg(&cfg, *alloc);
+    let inst_block = scratch_owners(view, wave_alloc);
 
     for oh in 1..blocks {
         let outer_hdr = to_u32(oh);
         let Some(oh_preds) = preds.get(oh) else {
             continue;
         };
-        if view.block_kind(Block(outer_hdr)) != BlockKind::Normal || oh_preds.len() != 2 {
+        if view.block_kind(Block(outer_hdr)) != BlockKind::Normal || oh_preds.len() != 2
+            || !cfg.is_reachable(outer_hdr)
+        {
             continue;
         }
         // Identify `preheader` (outside) and `outer_latch` (back-edge) of `outer_hdr`.
@@ -1346,53 +1273,27 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             continue;
         }
 
-        // Find outer IV `i` (incremented by +1 inside `outer_latch`).
-        let mut outer_iv_pos = None;
-        for pos in 0..oh_pc {
-            let p_inst = to_u32(oh_params.start + pos);
-            let ty = Ty(at_u16(view.tys, to_idx(p_inst)));
-            if ty != Ty::I64 && ty != Ty::I32 {
-                continue;
-            }
-            let back_v = at_u32(view.extra, lat_at + 2 + pos);
-            if at_u32(&inst_block, to_idx(back_v)) == outer_latch && is_step_one(view, back_v, p_inst) {
-                outer_iv_pos = Some(pos);
-                break;
-            }
-        }
-        let Some(outer_iv_pos) = outer_iv_pos else {
+        let Some(outer_hb) = parse_header_branch(view, outer_hdr, &oh_params, wave_alloc) else {
             continue;
         };
-        let outer_iv = to_u32(oh_params.start + outer_iv_pos);
-        let iv_ty = Ty(at_u16(view.tys, to_idx(outer_iv)));
+        let outer_iv = outer_hb.iv_inst;
+        let outer_iv_pos = outer_hb.iv_pos;
+        let back_v = at_u32(view.extra, lat_at + 2 + outer_iv_pos);
+        if at_u32(&inst_block, to_idx(back_v)) != outer_latch || !is_step_one(view, back_v, outer_iv) {
+            continue;
+        }
+        let iv_ty = outer_hb.iv_ty;
         let outer_init = at_u32(view.extra, pre_at + 2 + outer_iv_pos);
-
-        // Parse `outer_hdr`'s branch (`i < M` -> `outer_body_target`, else `exit`).
-        // Discover `outer_body_target` from `outer_hdr`'s `Op::Br`.
-        let oh_term = view.terminator(Block(outer_hdr));
-        if view.op(oh_term) != Op::Br {
+        if view.op(to_idx(outer_init)) == Op::Uninit {
             continue;
         }
-        let oh_br_at = to_idx(at_u32(view.data, oh_term));
-        let oh_t = at_u32(view.extra, oh_br_at + 1);
-        let oh_t_argc = to_idx(at_u32(view.extra, oh_br_at + 2));
-        let oh_e = at_u32(view.extra, oh_br_at + 3 + oh_t_argc);
-        // Try both arms as the loop-entry target (`outer_body_target`).
-        let outer_branch = parse_header_branch(view, outer_hdr, outer_iv, oh_t, alloc)
-            .or_else(|| parse_header_branch(view, outer_hdr, outer_iv, oh_e, alloc));
-        let Some(outer_hb) = outer_branch else {
-            continue;
-        };
         let outer_bound = outer_hb.bound;
         let exit = outer_hb.exit_blk;
         let enter_target = outer_hb.body_blk;
 
         // `enter_target` is either `inner_pre` (pure setup block jumping to `inner_hdr`) or `inner_hdr` itself.
         let (inner_pre, inner_hdr, inner_enter_pred, inner_pre_args) =
-            if let Some(et_preds) = preds.get(to_idx(enter_target))
-                && et_preds.len() == 1
-                && et_preds.first().copied() == Some(outer_hdr)
-            {
+            if enter_target != 0 && preds.get(to_idx(enter_target)).is_some_and(|p| p == [outer_hdr]) {
                 let ip = enter_target;
                 if view.block_kind(Block(ip)) != BlockKind::Normal || !view.params(Block(ip)).is_empty() {
                     continue;
@@ -1404,16 +1305,11 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                 }
                 let mut pure_ok = true;
                 for inst in ip_range.start..ip_term {
-                    if !LoopPass::Nest.is_pure(view.op(inst)) || view.flags(inst) != Flags::NONE {
+                    // Setup moves before the outer condition, even for an empty rectangle.
+                    if !matches!(view.op(inst), Op::Iconst | Op::IconstWide) {
                         pure_ok = false;
                         break;
                     }
-                    for_each_use(view, inst, |v| {
-                        let b = at_u32(&inst_block, to_idx(v));
-                        if b == outer_hdr {
-                            pure_ok = false;
-                        }
-                    });
                 }
                 if !pure_ok {
                     continue;
@@ -1421,10 +1317,7 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                 let jat = to_idx(at_u32(view.data, ip_term));
                 let ih = at_u32(view.extra, jat);
                 let argc = to_idx(at_u32(view.extra, jat + 1));
-                let mut args: Vec<u32, A> = Vec::with_capacity_in(argc, *alloc);
-                for k in 0..argc {
-                    args.push(at_u32(view.extra, jat + 2 + k));
-                }
+                let args = edge_args_in(view, jat + 2, argc, wave_alloc)?;
                 (Some(ip), ih, ip, args)
             } else {
                 // Direct `outer_hdr -> inner_hdr` (only when `inner_hdr` receives args from `Br`,
@@ -1433,7 +1326,7 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             };
 
         let Some(inner_loop) =
-            parse_simple_loop(view, inner_hdr, inner_enter_pred, inner_pre_args, &preds, &inst_block, alloc)
+            parse_simple_loop(view, inner_hdr, inner_enter_pred, inner_pre_args, &preds, &inst_block, wave_alloc)
         else {
             continue;
         };
@@ -1466,7 +1359,8 @@ fn find_interchange_candidate<A: Allocator + Copy>(
         }
 
         let inner_body = inner_loop.body;
-        let mut in_nest = filled(blocks, false, alloc);
+        candidates = candidates.checked_sub(1)?;
+        let mut in_nest = scratch_filled(blocks, false, wave_alloc);
         set_at(&mut in_nest, to_idx(outer_hdr), true);
         if let Some(ip) = inner_pre {
             set_at(&mut in_nest, to_idx(ip), true);
@@ -1476,7 +1370,8 @@ fn find_interchange_candidate<A: Allocator + Copy>(
         set_at(&mut in_nest, to_idx(outer_latch), true);
 
         // Bounds & initial IVs must be invariant outside the ENTIRE loop nest (rectangular space!).
-        if at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(outer_bound))))
+        if at_bool(&in_nest, to_idx(exit)) || at_bool(&in_nest, to_idx(preheader))
+            || at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(outer_bound))))
             || at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(inner_loop.bound))))
             || at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(outer_init))))
         {
@@ -1493,9 +1388,9 @@ fn find_interchange_candidate<A: Allocator + Copy>(
         if ih_params.len() != oh_pc {
             continue;
         }
-        let mut reductions: Vec<NestReduction, A> = Vec::with_capacity_in(oh_pc - 1, *alloc);
+        let mut reductions: GuardedVec<'_, NestReduction> = scratch_vec(oh_pc - 1, wave_alloc);
         let mut red_ok = true;
-        let mut is_red_update = filled(len, false, alloc);
+        let mut is_red_update = scratch_filled(len, false, wave_alloc);
         for opos in 0..oh_pc {
             if opos == outer_iv_pos {
                 continue;
@@ -1506,58 +1401,44 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                 red_ok = false;
                 break;
             }
-            // Find matching inner param that receives `outer_p` from `inner_pre`.
-            let Some(ipos) = inner_loop.pre_args.iter().position(|&a| a == outer_p) else {
-                red_ok = false;
-                break;
-            };
-            if ipos == inner_loop.iv_pos {
+            // The latch indexes the inner parameter directly. Checking its
+            // inverse on entry also excludes duplicate accumulator mappings.
+            let inner_p = at_u32(view.extra, lat_at + 2 + opos);
+            if !ih_params.contains(&to_idx(inner_p)) || inner_p == inner_loop.iv_inst {
                 red_ok = false;
                 break;
             }
-            let inner_p = to_u32(ih_params.start + ipos);
-            // `outer_latch` must pass `inner_p` straight back to `outer_hdr` at `opos`!
-            if at_u32(view.extra, lat_at + 2 + opos) != inner_p {
+            let ipos = to_idx(inner_p) - ih_params.start;
+            if at_u32(&inner_loop.pre_args, ipos) != outer_p {
                 red_ok = false;
                 break;
             }
             // `inner_body` back-edge updates `inner_p` via an associative+commutative reduction op!
             let upd = at_u32(&inner_loop.back_args, ipos);
             let ui = to_idx(upd);
-            if at_u32(&inst_block, ui) != inner_body || !is_assoc_comm_reduction(view.op(ui), view.flags(ui)) {
+            // One update cannot serve two accumulators: it would read both.
+            if at_u32(&inst_block, ui) != inner_body || at_bool(&is_red_update, ui)
+                || !is_assoc_comm_reduction(view.op(ui), view.flags(ui))
+            {
                 red_ok = false;
                 break;
             }
             let uat = to_idx(at_u32(view.data, ui));
             let (ua, ub) = (at_u32(view.extra, uat), at_u32(view.extra, uat + 1));
-            if ua != inner_p && ub != inner_p {
+            // Exactly one accumulator input. Reading the prior row's total
+            // in the other operand would change the recurrence on interchange.
+            if (ua == inner_p) == (ub == inner_p) || ua == outer_p || ub == outer_p {
                 red_ok = false;
                 break;
             }
-            // Ensure `inner_p` is ONLY read by `upd` inside `inner_body` (and passed through `outer_latch`),
-            // and `outer_p` is NOT read inside `inner_body`!
-            let ib_range = view.block(Block(inner_body));
-            for inst in ib_range.start..(ib_range.end - 1) {
-                if inst == ui {
-                    continue;
-                }
-                for_each_use(view, inst, |v| {
-                    if v == inner_p || v == outer_p {
-                        red_ok = false;
-                    }
-                });
-            }
-            if !red_ok {
-                break;
-            }
             set_at(&mut is_red_update, ui, true);
-            reductions.push(NestReduction {
+            with alloc = wave_alloc { reductions.push(NestReduction {
                 outer_param_inst: outer_p,
                 inner_param_inst: inner_p,
                 init_val,
                 update_inst: upd,
                 ty: Ty(at_u16(view.tys, to_idx(outer_p))),
-            });
+            }) };
         }
         if !red_ok || reductions.is_empty() {
             continue;
@@ -1573,7 +1454,7 @@ fn find_interchange_candidate<A: Allocator + Copy>(
         for inst in ib_range.start..(ib_range.end - 1) {
             let op = view.op(inst);
             if op == Op::Load {
-                if view.flags(inst).contains(Flags::VOLATILE) {
+                if loads.len() == 12 || view.flags(inst).contains(Flags::VOLATILE) {
                     body_ok = false;
                     break;
                 }
@@ -1582,20 +1463,35 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                 body_ok = false;
                 break;
             }
-            if inst != to_idx(inner_loop.iv_next) {
-                for_each_use(view, inst, |v| {
-                    if v == inner_loop.iv_next {
-                        body_ok = false;
-                    }
-                });
-            }
+            // The back-edge argument table names the unique permitted user
+            // of each inner accumulator. Check every operand once, rejecting
+            // cross-reduction reads, partial results and header computations.
+            for_each_use(view, inst, |v| {
+                let vi = to_idx(v);
+                let owner = at_u32(&inst_block, vi);
+                if v == inner_loop.iv_next || at_bool(&is_red_update, vi)
+                    || (owner == outer_hdr && v != outer_iv)
+                    || (owner == inner_hdr && v != inner_loop.iv_inst
+                        && (!ih_params.contains(&vi)
+                            || at_u32(&inner_loop.back_args, vi - ih_params.start) != to_u32(inst)))
+                {
+                    body_ok = false;
+                }
+            });
         }
         if !body_ok || loads.is_empty() {
             continue;
         }
 
         // Ensure no value defined inside `in_nest` escapes outside except `outer_hdr` reduction params!
-        let mut escape_ok = true;
+        // The exiting branch itself is inside the nest, so its arguments
+        // must be checked separately from uses in surviving blocks.
+        // Every non-IV header parameter passed the reduction checks above.
+        let is_reduction = |v| v != outer_iv && oh_params.contains(&to_idx(v));
+        let mut escape_ok = outer_hb.exit_args.iter().all(|&v| {
+            !at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(v))))
+                || is_reduction(v)
+        });
         for b in 0..blocks {
             if at_bool(&in_nest, b) {
                 continue;
@@ -1603,7 +1499,7 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             for inst in view.block(Block(to_u32(b))) {
                 for_each_use(view, inst, |v| {
                     if at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(v))))
-                        && !reductions.iter().any(|r| r.outer_param_inst == v)
+                        && !is_reduction(v)
                     {
                         escape_ok = false;
                     }
@@ -1625,11 +1521,15 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             let s_outer = analyze_iv_stride(view, ptr, outer_iv, inner_loop.iv_inst, &inst_block, &in_nest, 0);
             let s_inner = analyze_iv_stride(view, ptr, inner_loop.iv_inst, outer_iv, &inst_block, &in_nest, 0);
             match (s_outer, s_inner) {
-                (Stride::Const(co), Stride::Dynamic) if co > 0 => any_improved = true,
-                (Stride::Const(co), Stride::Const(ci)) if co > 0 && ci > co => any_improved = true,
-                (Stride::Dynamic, Stride::Const(ci)) if ci > 0 => any_regressed = true,
-                (Stride::Const(co), Stride::Const(ci)) if ci > 0 && co > ci => any_regressed = true,
-                _ => {}
+                (Stride::Const(co), Stride::Dynamic) => any_improved |= co > 0,
+                (Stride::Dynamic, Stride::Const(ci)) => any_regressed |= ci > 0,
+                (Stride::Const(co), Stride::Const(ci)) => {
+                    any_improved |= co > 0 && ci > co;
+                    any_regressed |= ci > 0 && co > ci;
+                }
+                (Stride::Dynamic, Stride::Dynamic)
+                | (Stride::Zero | Stride::Complex, Stride::Zero | Stride::Complex | Stride::Const(_) | Stride::Dynamic)
+                | (Stride::Const(_) | Stride::Dynamic, Stride::Zero | Stride::Complex) => {}
             }
         }
         if !any_improved || any_regressed {
@@ -1638,16 +1538,19 @@ fn find_interchange_candidate<A: Allocator + Copy>(
 
         // Partition `inner_body` instructions into `j`-only hoistable invariants (computed once per
         // outer `j` row) vs inner-loop payload instructions (executed at unit stride along `i`).
-        let mut is_hoisted = filled(len, false, alloc);
-        let mut hoisted_j_insts: Vec<u32, A> = Vec::new_in(*alloc);
-        let mut payload_insts: Vec<u32, A> = Vec::new_in(*alloc);
+        let mut is_hoisted = scratch_filled(len, false, wave_alloc);
+        let mut hoisted_j_insts: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
+        let mut payload_insts: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
         for inst in ib_range.start..(ib_range.end - 1) {
             if inst == to_idx(inner_loop.iv_next) {
                 continue;
             }
             let op = view.op(inst);
             let can_hoist = !at_bool(&is_red_update, inst)
-                && LoopPass::Nest.is_pure(op)
+                // An empty original outer loop never evaluated the row.
+                // Only speculate total operations, e.g. wrapping j * M.
+                && matches!(op, Op::Iconst | Op::IconstWide | Op::Add | Op::Sub | Op::Mul
+                    | Op::And | Op::Or | Op::Xor | Op::Zext | Op::Sext | Op::Trunc)
                 && view.flags(inst) == Flags::NONE
                 && {
                     let mut ok = true;
@@ -1662,19 +1565,15 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                 };
             if can_hoist {
                 set_at(&mut is_hoisted, inst, true);
-                hoisted_j_insts.push(to_u32(inst));
+                with alloc = wave_alloc { hoisted_j_insts.push(to_u32(inst)) };
             } else {
-                payload_insts.push(to_u32(inst));
+                with alloc = wave_alloc { payload_insts.push(to_u32(inst)) };
             }
         }
 
         return Some(InterchangePlan {
             preheader,
-            outer_hdr,
             inner_pre,
-            inner_hdr,
-            inner_body,
-            outer_latch,
             exit,
             exit_args: outer_hb.exit_args,
             iv_ty,
@@ -1685,7 +1584,6 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             inner_iv: inner_loop.iv_inst,
             inner_init: inner_loop.iv_init,
             inner_bound: inner_loop.bound,
-            inner_iv_next: inner_loop.iv_next,
             reductions,
             hoisted_j_insts,
             payload_insts,
@@ -1700,6 +1598,11 @@ fn find_interchange_candidate<A: Allocator + Copy>(
 /// (`for i in 0..M { for j in 0..N { acc = op(acc, mat[j * M + i]); } }`) into a unit-stride
 /// row-major nest (`for j in 0..N { for i in 0..M { ... } }`), hoisting `j`-invariant row
 /// calculations out of the inner loop.
+///
+/// The same 5–128 block, 2,048 instruction and 8,192 extra-word limits as
+/// fusion apply. One invocation rewrites at most one of eight candidate
+/// nests with up to 12 loads each. Each stride walk stops at depth 12
+/// or after 256 descents.
 ///
 /// When `tile_size > 0`, also strip-mines the inner `i` dimension into L1-resident tiles of width
 /// `tile_size`:
@@ -1720,7 +1623,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
 ) -> Result<LoopNestOutput<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    let Some(plan) = find_interchange_candidate(&view, &alloc) else {
+    let Some(plan) = find_interchange_candidate(&view, &alloc, wave_alloc) else {
         return Ok(LoopNestOutput {
             func: view.to_func_in(alloc),
             stats: LoopNestStats::default(),
@@ -1734,7 +1637,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     let pre_idx = to_idx(plan.preheader);
     let insert_at = pre_idx + 1;
 
-    let mut blk_map = filled(blocks, NONE, &alloc);
+    let mut blk_map = scratch_filled(blocks, NONE, wave_alloc);
     let mut next_blk = 0u32;
     for b in 0..=pre_idx {
         if !at_bool(&plan.in_nest, b) {
@@ -1754,15 +1657,16 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
 
     let mut func = view.to_func_in(alloc);
     clear_code_columns(&mut func);
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     let cmp_cond = if plan.is_signed { IntCond::Slt } else { IntCond::Ult };
     let num_red = plan.reductions.len();
+    let header_capacity = num_red.saturating_add(1).min(len);
     let normal_kind = BlockKind::Normal.to_byte();
 
     let emit_hoisted_and_inner = |func: &mut Func<A>,
                                   val_map: &mut [u32],
-                                  fixups: &mut Vec<ValFixup, A>,
+                                  fixups: &mut crate::GuardedVec<'_, ValFixup>,
                                   j_body_iv_start: EmitVal,
                                   j_body_iv_end: EmitVal,
                                   j_hdr_blk: u32,
@@ -1775,13 +1679,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(normal_kind);
         set_at(val_map, to_idx(plan.inner_iv), j_hdr_iv);
-        for &hi in &plan.hoisted_j_insts {
+        for &hi in plan.hoisted_j_insts.iter() {
             let hii = to_idx(hi);
             let nv = copy_remapped_with_fixups(&view, hii, val_map, Some(&blk_map), func, fixups);
             set_at(val_map, hii, nv);
         }
         let mut i_entry_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
             move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
         );
         with alloc = wave_alloc { i_entry_args.push(j_body_iv_start) };
@@ -1798,7 +1702,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(num_red) },
             move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
         );
-        for red in &plan.reductions {
+        for red in plan.reductions.iter() {
             let ap = push_inst(func, Op::Param, Flags::NONE, red.ty, 0, 0);
             with alloc = wave_alloc { i_accs.push(ap) };
         }
@@ -1812,7 +1716,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         for (ridx, red) in plan.reductions.iter().enumerate() {
             set_at(val_map, to_idx(red.inner_param_inst), at_u32(&i_accs, ridx));
         }
-        for &pi in &plan.payload_insts {
+        for &pi in plan.payload_insts.iter() {
             let pii = to_idx(pi);
             let nv = copy_remapped_with_fixups(&view, pii, val_map, Some(&blk_map), func, fixups);
             set_at(val_map, pii, nv);
@@ -1820,11 +1724,19 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         let k1_i = push_iconst(func, plan.iv_ty, 1);
         let i_next = push_bin(func, Op::Add, Flags::NONE, plan.iv_ty, i_param, k1_i);
         let mut i_back_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
             move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
         );
         with alloc = wave_alloc { i_back_args.push(EmitVal::New(i_next)) };
-        for red in &plan.reductions {
+        for red in plan.reductions.iter() {
+            // Interchange can overflow an intermediate and then combine
+            // infinities or multiply by zero. Only the reduction changed order.
+            let old = to_idx(red.update_inst);
+            if matches!(view.op(old), Op::Fadd | Op::Fmul) {
+                let update = to_idx(at_u32(val_map, old));
+                let flags = view.flags(old).without(Flags::NINF | Flags::NNAN);
+                set_at(&mut func.flags, update, flags.bits());
+            }
             with alloc = wave_alloc { i_back_args.push(EmitVal::resolve(val_map, red.update_inst)) };
         }
         push_jump_emit(func, i_hdr_blk, &i_back_args, fixups);
@@ -1835,7 +1747,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         let k1_j = push_iconst(func, plan.iv_ty, 1);
         let j_next = push_bin(func, Op::Add, Flags::NONE, plan.iv_ty, j_hdr_iv, k1_j);
         let mut j_back_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
             move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
         );
         with alloc = wave_alloc { j_back_args.push(EmitVal::New(j_next)) };
@@ -1881,10 +1793,10 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let i_body_blk = nest_base + 3;
                 let j_latch_blk = nest_base + 4;
 
-                let mut pre_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
-                pre_args.push(inner_init_emit);
-                for red in &plan.reductions {
-                    pre_args.push(EmitVal::resolve(&val_map, red.init_val));
+                let mut pre_args: GuardedVec<'_, EmitVal> = scratch_vec(header_capacity, wave_alloc);
+                with alloc = wave_alloc { pre_args.push(inner_init_emit) };
+                for red in plan.reductions.iter() {
+                    with alloc = wave_alloc { pre_args.push(EmitVal::resolve(&val_map, red.init_val)) };
                 }
                 push_jump_emit(&mut func, j_hdr_blk, &pre_args, &mut fixups);
 
@@ -1892,15 +1804,15 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(normal_kind);
                 let j_param = push_inst(&mut func, Op::Param, Flags::NONE, plan.iv_ty, 0, 0);
-                let mut j_accs: Vec<u32, A> = Vec::with_capacity_in(num_red, alloc);
-                for red in &plan.reductions {
+                let mut j_accs: GuardedVec<'_, u32> = scratch_vec(num_red, wave_alloc);
+                for red in plan.reductions.iter() {
                     let ap = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0, 0);
-                    j_accs.push(ap);
+                    with alloc = wave_alloc { j_accs.push(ap) };
                     set_at(&mut val_map, to_idx(red.outer_param_inst), ap);
                 }
-                let mut exit_args_new: Vec<EmitVal, A> = Vec::with_capacity_in(plan.exit_args.len(), alloc);
-                for &ea in &plan.exit_args {
-                    exit_args_new.push(EmitVal::resolve(&val_map, ea));
+                let mut exit_args_new: GuardedVec<'_, EmitVal> = scratch_vec(plan.exit_args.len(), wave_alloc);
+                for &ea in plan.exit_args.iter() {
+                    with alloc = wave_alloc { exit_args_new.push(EmitVal::resolve(&val_map, ea)) };
                 }
                 let c_j = push_icmp_emit(&mut func, cmp_cond, EmitVal::New(j_param), inner_bound_emit, &mut fixups);
                 push_br_emit(&mut func, EmitVal::New(c_j), j_body_blk, &[], exit_new, &exit_args_new, &mut fixups);
@@ -1931,16 +1843,16 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let tile_latch_blk = nest_base + 7;
 
                 let clamped_tile = match (plan.iv_ty == Ty::I32, plan.is_signed) {
-                    (true, true) => tile_size.min(u64::from(i32::MAX.cast_unsigned())),
+                    (true, true) => tile_size.min(u64::from(u32::MAX >> 1)),
                     (true, false) => tile_size.min(u64::from(u32::MAX)),
-                    (false, true) => tile_size.min(i64::MAX.cast_unsigned()),
+                    (false, true) => tile_size.min(u64::MAX >> 1),
                     (false, false) => tile_size,
                 };
 
-                let mut pre_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
-                pre_args.push(outer_init_emit);
-                for red in &plan.reductions {
-                    pre_args.push(EmitVal::resolve(&val_map, red.init_val));
+                let mut pre_args: GuardedVec<'_, EmitVal> = scratch_vec(header_capacity, wave_alloc);
+                with alloc = wave_alloc { pre_args.push(outer_init_emit) };
+                for red in plan.reductions.iter() {
+                    with alloc = wave_alloc { pre_args.push(EmitVal::resolve(&val_map, red.init_val)) };
                 }
                 push_jump_emit(&mut func, tile_hdr_blk, &pre_args, &mut fixups);
 
@@ -1952,14 +1864,14 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                     with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(num_red) },
                     move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
                 );
-                for red in &plan.reductions {
+                for red in plan.reductions.iter() {
                     let ap = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0, 0);
                     with alloc = wave_alloc { tile_accs.push(ap) };
                     set_at(&mut val_map, to_idx(red.outer_param_inst), ap);
                 }
-                let mut exit_args_new: Vec<EmitVal, A> = Vec::with_capacity_in(plan.exit_args.len(), alloc);
-                for &ea in &plan.exit_args {
-                    exit_args_new.push(EmitVal::resolve(&val_map, ea));
+                let mut exit_args_new: GuardedVec<'_, EmitVal> = scratch_vec(plan.exit_args.len(), wave_alloc);
+                for &ea in plan.exit_args.iter() {
+                    with alloc = wave_alloc { exit_args_new.push(EmitVal::resolve(&val_map, ea)) };
                 }
                 let c_tile = push_icmp_emit(&mut func, cmp_cond, EmitVal::New(ii_param), outer_bound_emit, &mut fixups);
                 push_br_emit(&mut func, EmitVal::New(c_tile), tile_body_blk, &[], exit_new, &exit_args_new, &mut fixups);
@@ -1973,7 +1885,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let ii_sat = push_bin(&mut func, sat_op, Flags::NONE, plan.iv_ty, ii_param, k_tile);
                 let i_end = push_bin_emit(&mut func, min_op, Flags::NONE, plan.iv_ty, EmitVal::New(ii_sat), outer_bound_emit, &mut fixups);
                 let mut j_entry_args = blaze_own::LinearGuard::new(
-                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
                     move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
                 );
                 with alloc = wave_alloc { j_entry_args.push(inner_init_emit) };
@@ -1986,10 +1898,10 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(normal_kind);
                 let j_param = push_inst(&mut func, Op::Param, Flags::NONE, plan.iv_ty, 0, 0);
-                let mut j_accs: Vec<u32, A> = Vec::with_capacity_in(num_red, alloc);
-                for red in &plan.reductions {
+                let mut j_accs: GuardedVec<'_, u32> = scratch_vec(num_red, wave_alloc);
+                for red in plan.reductions.iter() {
                     let ap = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0, 0);
-                    j_accs.push(ap);
+                    with alloc = wave_alloc { j_accs.push(ap) };
                 }
                 let c_j = push_icmp_emit(&mut func, cmp_cond, EmitVal::New(j_param), inner_bound_emit, &mut fixups);
                 push_br_emit(&mut func, EmitVal::New(c_j), j_body_blk, &[], tile_latch_blk, &[], &mut fixups);
@@ -2012,11 +1924,11 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(normal_kind);
                 let mut tile_back_args = blaze_own::LinearGuard::new(
-                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
                     move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
                 );
                 with alloc = wave_alloc { tile_back_args.push(EmitVal::New(i_end)) };
-                for &ja in &j_accs {
+                for &ja in j_accs.iter() {
                     with alloc = wave_alloc { tile_back_args.push(EmitVal::New(ja)) };
                 }
                 push_jump_emit(&mut func, tile_hdr_blk, &tile_back_args, &mut fixups);
@@ -2043,7 +1955,6 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     }
 
     apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in interchange_and_tile_loops")?;
-    let _ = (plan.outer_hdr, plan.inner_hdr, plan.inner_body, plan.outer_latch, plan.inner_iv_next);
     verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;
     Ok(LoopNestOutput {
@@ -2058,13 +1969,19 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::TestHeap;
+    use blaze_own::{DropWith, LinearGuard, testing::{TestHeap, heap}};
 
-    use super::*;
+    use super::{
+        Block, BlockKind, Flags, Func, IntCond, NONE, Op, Stride, Ty, View, analyze_iv_stride,
+        fuse_adjacent_loops, interchange_and_tile_loops, scratch_filled, scratch_owners, to_idx,
+        to_u32, verify,
+    };
+    use crate::tests::{must_ok, must_ok_msg};
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Bodies, BodyId, Outcome, Val},
-        func::{Conv, RefId, RefKind, SlotKind},
+        func::{Conv, ParamFactsRec, RefId, RefKind, SlotKind},
+        interp::{self, EvalMem, EvalOutcome, NoCallees, SimVal},
     };
 
     const FUEL: u64 = 500_000;
@@ -2077,33 +1994,31 @@ mod tests {
 
     impl Bodies for SingleCallee<'_> {
         fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-            match (from, reference) {
-                (CALLER_ID, RefId(0)) => Some((CALLEE_ID, self.callee)),
-                _ => None,
-            }
+            (from == CALLER_ID && reference == RefId(0)).then_some((CALLEE_ID, self.callee))
         }
     }
 
     #[test]
     fn fuse_adjacent_loops_eliminates_tmp_reads_and_matches_eval() {
-        // `fn kernel(a: *const u64, tmp: *mut u64, n: u64) -> u64`:
+        // `fn kernel(a: *const u64, tmp: *mut u64, count: u64) -> u64`:
+        //   let n = count & 15;
         //   for i in 0..n { tmp[i] = a[i] + 1; }
         //   let mut sum = 0;
         //   for j in 0..n { sum += tmp[j] * 3; }
         //   sum
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let mut unique = Param::of(Ty::PTR);
+        unique.facts.bits = ParamFactsRec::NOALIAS;
+        let params = [unique, unique, Param::of(Ty::I64)];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let [entry, h1, b1, mid, h2, b2, exit] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
         let a = b.param(Ty::PTR);
         let tmp = b.param(Ty::PTR);
-        let n = b.param(Ty::I64);
+        let count = b.param(Ty::I64);
+        let mask = b.iconst(Ty::I64, 15);
+        let n = b.binary(Op::And, Flags::NONE, count, mask);
         let z0 = b.iconst(Ty::I64, 0);
         b.jump((h1, &[z0]));
 
@@ -2148,21 +2063,21 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[sum]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
-        let out = fuse_adjacent_loops(orig.view(), TestHeap).unwrap();
+        let out = must_ok(fuse_adjacent_loops(orig.view(), TestHeap));
         assert_eq!(out.stats.loops_fused, 1, "must fuse adjacent [0, n) loops");
 
         // Verify: only 1 loop remains AND 0 loads from `tmp`!
         let fv = out.func.view();
-        let tmp_param = (fv.params(Block(0)).start + 1) as u32;
+        let tmp_param = to_u32(fv.params(Block(0)).start + 1);
         let mut load_count = 0usize;
         for inst in 0..fv.len() {
             if fv.op(inst) == Op::Load {
                 load_count += 1;
-                let ptr = fv.extra[fv.data[inst] as usize] as usize;
+                let ptr = to_idx(fv.extra[to_idx(fv.data[inst])]);
                 if fv.op(ptr) == Op::PtrAdd {
-                    let base = fv.extra[fv.data[ptr] as usize];
+                    let base = fv.extra[to_idx(fv.data[ptr])];
                     assert_ne!(base, tmp_param, "fused loop must have 0 reads from `tmp`");
                 }
             }
@@ -2174,12 +2089,7 @@ mod tests {
         // the returned reduction AND the preserved contents of `tmp`!
         let mut hb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let h_sig = hb.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
-        let k_sig = hb.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let k_sig = hb.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
         hb.set_signature(h_sig);
         let k_ref = hb.reference(RefKind::Func, 0);
         let s_a = hb.slot(128, 3, SlotKind::Named);
@@ -2218,28 +2128,203 @@ mod tests {
         hb.begin(done_b);
         let final_v = hb.param(Ty::I64);
         hb.ret(&[final_v]);
-        let harness = hb.finish_checked().unwrap();
+        let harness = must_ok(hb.finish_checked());
 
-        for &nv in &[0u128, 1, 2, 5, 12] {
-            let r_orig = eval::run_calls_in(
+        for &nv in &[0u128, 1, 2, 5, 12, 15] {
+            let r_orig = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: orig.view() },
                 TestHeap,
-            )
-            .unwrap();
-            let r_fused = eval::run_calls_in(
+            ));
+            let r_fused = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: out.func.view() },
                 TestHeap,
-            )
-            .unwrap();
+            ));
             assert_eq!(r_orig, r_fused, "fusion mismatch for n={nv}");
+            let Outcome::Returned(values) = r_fused else {
+                panic!("kernel did not return for n={nv}");
+            };
+            let sum = (0..nv).map(|i| (7 * i + 6) * 3).sum::<u128>();
+            let first = if nv == 0 { 0 } else { 6 };
+            assert_eq!(values.as_slice(), &[Val::Int(sum + first)]);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StreamCase {
+        Private,
+        Checked,
+        LiveAfter,
+        FinalIv,
+        NextElement,
+        PreviousElement,
+        Overwrite,
+        ProducerTrap,
+        UnknownAlias,
+        ShortConsumer,
+        Volatile,
+    }
+
+    // In NextElement and UnknownAlias the producer writes p directly. Reading q[j]
+    // with q = p + 8 then observes exactly the same future store as p[j+1].
+    fn paired_streams(case: StreamCase) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR); 2], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, h1, b1, h2, b2] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+        let check = if case == StreamCase::Checked {
+            Some((b.create_block(BlockKind::Cold), b.create_block(BlockKind::Normal)))
+        } else {
+            None
+        };
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let p = b.param(Ty::PTR);
+        let q = b.param(Ty::PTR);
+        let tmp = if matches!(case, StreamCase::NextElement | StreamCase::UnknownAlias) {
+            p
+        } else if case == StreamCase::PreviousElement {
+            q // q[-1] is the initialized first element of p.
+        } else {
+            let slot = b.slot(32, 3, SlotKind::Named);
+            b.slot_addr(slot)
+        };
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let three = b.iconst(Ty::I64, 3);
+        let n = b.iconst(Ty::I64, 4);
+        let limit = if case == StreamCase::ShortConsumer { three } else { n };
+        b.jump((h1, &[zero]));
+
+        b.begin(h1);
+        let i = b.param(Ty::I64);
+        let more = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, more, (b1, &[]), (h2, &[zero, zero]));
+        b.begin(b1);
+        let off = b.binary(Op::Shl, Flags::NONE, i, three);
+        let dest = b.ptr_add(Flags::NONE, tmp, off);
+        let next_i = b.binary(Op::Add, Flags::NONE, i, one);
+        let flags = if case == StreamCase::Volatile { Flags::VOLATILE } else { Flags::NONE };
+        let produced = if case == StreamCase::PreviousElement {
+            let prev = b.load(Ty::I64, Flags::NONE, dest, -8, MemAttrs::aligned(3));
+            b.binary(Op::Add, Flags::NONE, prev, one)
+        } else if case == StreamCase::ProducerTrap {
+            // Trap on the last iteration, before any externally visible consumer writes.
+            let divisor = b.binary(Op::Sub, Flags::NONE, three, i);
+            b.binary(Op::Udiv, Flags::NONE, three, divisor)
+        } else {
+            next_i
+        };
+        b.store(flags, produced, dest, 0, MemAttrs::aligned(3));
+        b.jump((h1, &[next_i]));
+
+        b.begin(h2);
+        let j = b.param(Ty::I64);
+        let sum = b.param(Ty::I64);
+        let more = b.icmp(IntCond::Ult, j, limit);
+        b.br(Flags::NONE, more, (b2, &[]), (exit, &[]));
+        b.begin(b2);
+        let off = b.binary(Op::Shl, Flags::NONE, j, three);
+        if let Some((trap, ok)) = check {
+            let field = b.binary(Op::Or, Flags::NONE, off, three);
+            let bytes = b.iconst(Ty::I64, 32);
+            let inside = b.icmp(IntCond::Ult, field, bytes);
+            b.br(Flags::NONE, inside, (ok, &[]), (trap, &[]));
+            b.begin(trap);
+            b.trap(42);
+            b.begin(ok);
+        }
+        let base = if case == StreamCase::UnknownAlias { q } else { tmp };
+        let displacement = if case == StreamCase::NextElement { 8 } else { 0 };
+        let src = b.ptr_add(Flags::NONE, base, off);
+        if case == StreamCase::Overwrite {
+            b.store(Flags::NONE, one, src, 0, MemAttrs::aligned(3));
+        }
+        let value = b.load(Ty::I64, Flags::NONE, src, displacement, MemAttrs::aligned(3));
+        let factor = if case == StreamCase::FinalIv { i } else { three };
+        let scaled = b.binary(Op::Mul, Flags::NONE, value, factor);
+        // Isolate the cross-loop alias check from dependencies inside the consumer.
+        if case != StreamCase::UnknownAlias {
+            let output = if case == StreamCase::PreviousElement { q } else { p };
+            let dst = b.ptr_add(Flags::NONE, output, off);
+            b.store(Flags::NONE, scaled, dst, 0, MemAttrs::aligned(3));
+        }
+        let next_sum = b.binary(Op::Add, Flags::NONE, sum, scaled);
+        let next_j = b.binary(Op::Add, Flags::NONE, j, one);
+        b.jump((h2, &[next_j, next_sum]));
+        b.begin(exit);
+        let result = if case == StreamCase::LiveAfter {
+            let first = b.load(Ty::I64, Flags::NONE, tmp, 0, MemAttrs::aligned(3));
+            b.binary(Op::Add, Flags::NONE, sum, first)
+        } else {
+            sum
+        };
+        b.ret(&[result]);
+        must_ok_msg(b.finish_checked(), "verified paired streams")
+    }
+
+    #[test]
+    fn fusion_preserves_observable_memory_and_refuses_future_reads() {
+        let run = |view: View<'_>| {
+            must_ok_msg(crate::verify_in(view, TestHeap), "stream IR verifies");
+            let alloc = heap().alloc();
+            let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+            let id = mem.alloc_buf(40, alloc);
+            let p = SimVal::Ptr { alloc: id, offset: 0 };
+            let q = SimVal::Ptr { alloc: id, offset: 8 };
+            interp::eval(view, &[p, q], &mut mem, &NoCallees, alloc)
+        };
+        let returned = |sum| EvalOutcome::Returned([sum, 0], 1);
+        for (case, expected) in [
+            (StreamCase::Private, returned(30)),
+            (StreamCase::Checked, returned(30)),
+            (StreamCase::LiveAfter, returned(31)),
+            (StreamCase::FinalIv, returned(40)),
+            (StreamCase::NextElement, returned(27)),
+            (StreamCase::PreviousElement, returned(30)),
+            (StreamCase::Overwrite, returned(12)),
+            (StreamCase::ProducerTrap, EvalOutcome::ArithTrap),
+            (StreamCase::UnknownAlias, returned(27)),
+            (StreamCase::ShortConsumer, returned(18)),
+            (StreamCase::Volatile, returned(30)),
+        ] {
+            let original = paired_streams(case);
+            let out = if case == StreamCase::Checked {
+                use crate::simplify::{BceHoistOpts, hoist_loop_bounds_checks};
+                let clean = must_ok(hoist_loop_bounds_checks(original.view(), BceHoistOpts::default_opt(), TestHeap));
+                assert_eq!(clean.stats.checks_hoisted, 1);
+                must_ok_msg(fuse_adjacent_loops(clean.func.view(), TestHeap), "fusion after BCE")
+            } else {
+                must_ok_msg(fuse_adjacent_loops(original.view(), TestHeap), "fusion pass")
+            };
+            let view = out.func.view();
+            let before = run(original.view());
+            let after = run(view);
+            assert_eq!(before.outcome, expected, "{case:?}");
+            assert_eq!(before.outcome, after.outcome, "{case:?}");
+            assert_eq!(before.memory_digest, after.memory_digest, "{case:?}");
+            if matches!(case, StreamCase::Private | StreamCase::Checked) {
+                assert_eq!(out.stats.loops_fused, 1);
+                let count = |op: Op| (0..view.len()).filter(|&i| view.op(i) == op).count();
+                assert_eq!(count(Op::Br), 1);
+                assert_eq!(count(Op::Load), 0);
+                assert_eq!(count(Op::Store), 1);
+                assert_eq!(before.mem_writes, 64);
+                assert_eq!(after.mem_writes, 32);
+            } else if case == StreamCase::LiveAfter {
+                assert_eq!(out.stats.loops_fused, 1);
+                assert_eq!(after.mem_writes, 64);
+            } else if case != StreamCase::Overwrite {
+                // Overwrite may fuse only if the read sees the consumer's own store.
+                assert_eq!(out.stats.loops_fused, 0, "{case:?}");
+            }
         }
     }
 
@@ -2305,24 +2390,40 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc_o]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
+
+        // Starting with m, add the row's initial accumulator on every
+        // column. Exchanging rows and columns changes m*(1+n)^m to m*(1+m)^n.
+        let mut recurrence = orig.view().to_func_in(TestHeap);
+        let jump = orig.view().terminator(entry);
+        let args = to_idx(orig.data[jump]) + 2;
+        recurrence.extra[args + 1] = m.0;
+        let update = to_idx(orig.data[acc2.index()]);
+        recurrence.extra[update + 1] = acc_o.0;
+        must_ok(verify::verify_in(recurrence.view(), TestHeap));
+        for tile in [0, 4] {
+            let refused = must_ok(interchange_and_tile_loops(recurrence.view(), tile, TestHeap));
+            assert_eq!(refused.stats.loops_interchanged, 0);
+        }
 
         // 1. Untiled interchange (`tile_size = 0`): inner loop IV must now have unit stride (`8` bytes = 1 u64)!
-        let inter = interchange_and_tile_loops(orig.view(), 0, TestHeap).unwrap();
+        let inter = must_ok(interchange_and_tile_loops(orig.view(), 0, TestHeap));
         assert_eq!(inter.stats.loops_interchanged, 1);
         assert_eq!(inter.stats.loops_tiled, 0);
 
         let iv = inter.func.view();
-        let ib_map = owners(&iv, &TestHeap);
-        let ld_inst = (0..iv.len()).find(|&k| iv.op(k) == Op::Load).expect("must contain Load");
+        let ib_map = scratch_owners(&iv, blaze_own::testing::heap().alloc());
+        let Some(ld_inst) = (0..iv.len()).find(|&k| iv.op(k) == Op::Load) else {
+            panic!("must contain Load");
+        };
         let ld_blk = ib_map[ld_inst];
         // The inner header immediately precedes `ld_blk` (`i_hdr` -> `i_body`).
         let inner_hdr_blk = ld_blk - 1;
-        let inner_iv = iv.params(Block(inner_hdr_blk)).start as u32;
-        let mut in_inner = filled(iv.blocks(), false, &TestHeap);
-        in_inner[inner_hdr_blk as usize] = true;
-        in_inner[ld_blk as usize] = true;
-        let ld_ptr = iv.extra[iv.data[ld_inst] as usize];
+        let inner_iv = to_u32(iv.params(Block(inner_hdr_blk)).start);
+        let mut in_inner = scratch_filled(iv.blocks(), false, blaze_own::testing::heap().alloc());
+        in_inner[to_idx(inner_hdr_blk)] = true;
+        in_inner[to_idx(ld_blk)] = true;
+        let ld_ptr = iv.extra[to_idx(iv.data[ld_inst])];
         let inner_stride = analyze_iv_stride(&iv, ld_ptr, inner_iv, NONE, &ib_map, &in_inner, 0);
         assert_eq!(
             inner_stride,
@@ -2331,7 +2432,7 @@ mod tests {
         );
 
         // 2. Interchange + L1 cache tiling (`tile_size = 4`)!
-        let tiled = interchange_and_tile_loops(orig.view(), 4, TestHeap).unwrap();
+        let tiled = must_ok(interchange_and_tile_loops(orig.view(), 4, TestHeap));
         assert_eq!(tiled.stats.loops_interchanged, 1);
         assert_eq!(tiled.stats.loops_tiled, 1);
 
@@ -2378,40 +2479,37 @@ mod tests {
         hb.begin(run_b);
         let res = hb.call(Flags::NONE, k_ref, k_sig, &[pmat, hm, hn]);
         hb.ret(&[res]);
-        let harness = hb.finish_checked().unwrap();
+        let harness = must_ok(hb.finish_checked());
 
         for &(mv, nv) in &[(0u128, 0u128), (0, 5), (5, 0), (1, 1), (3, 5), (4, 4), (7, 6), (9, 5)] {
-            let Outcome::Returned(r_orig) = eval::run_calls_in(
+            let Outcome::Returned(r_orig) = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(mv), Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: orig.view() },
                 TestHeap,
-            )
-            .unwrap() else {
+            )) else {
                 panic!("orig eval failed");
             };
-            let Outcome::Returned(r_inter) = eval::run_calls_in(
+            let Outcome::Returned(r_inter) = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(mv), Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: inter.func.view() },
                 TestHeap,
-            )
-            .unwrap() else {
+            )) else {
                 panic!("interchanged eval failed");
             };
-            let Outcome::Returned(r_tiled) = eval::run_calls_in(
+            let Outcome::Returned(r_tiled) = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(mv), Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: tiled.func.view() },
                 TestHeap,
-            )
-            .unwrap() else {
+            )) else {
                 panic!("tiled eval failed");
             };
             assert_eq!(r_orig, r_inter, "interchange mismatch for m={mv}, n={nv}");

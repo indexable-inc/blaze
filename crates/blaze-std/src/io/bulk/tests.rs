@@ -11,10 +11,12 @@ use blaze_sim::{
     StorageFaultPoint, StorageFaultState, StorageFaultSwarm, StorageFaultTarget, Tape, controls,
     kind_test, plants, points, simulate,
 };
+use blaze_sys::bulk_io::{ReadAction, ReadProgress};
 
 use super::{
-    BatchReadReq, BulkError, BulkIo, BulkReader, DisjointWrite, FixedSlabPool, FixedSlabPoolOpts,
-    FixedSliceWrite, SimBulkFaults, SimBulkIo, SimBulkPlant, SlabPolicy, SliceWriter,
+    BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats,
+    DisjointWrite, Errno, FixedSlabPool, FixedSlabPoolOpts, FixedSliceWrite, MAX_SHORT_IO_RETRIES,
+    SimBulkFaults, SimBulkIo, SimBulkPlant, SlabPolicy, SliceWriter,
 };
 
 /// Number of parallel disjoint slices exercised per DST case.
@@ -211,7 +213,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         let offset = cursor + gap;
         let mut payload = Vec::with_capacity(len);
         for b in 0..len {
-            let v = ((i.wrapping_mul(31) ^ b.wrapping_mul(17) ^ (seed as usize)) & 0xff) as u8;
+            let v = (i.wrapping_mul(31) ^ b.wrapping_mul(17)).to_le_bytes()[0] ^ seed.to_le_bytes()[0];
             payload.push(v | 1);
         }
         slices.push((offset, payload));
@@ -226,14 +228,14 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
     {
         let mut writer = harness
             .io
-            .open_writer(out_path, total_bytes as u64)
+            .open_writer(out_path, crate::int::Cast::<usize, u64>::widen(total_bytes))
             .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
         let mut fixed_specs = Vec::with_capacity(slices.len());
         for (slot_idx, (off, data)) in slices.iter().enumerate() {
             pool.write_slot(slot_idx, 0, data)
                 .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
             fixed_specs.push(FixedSliceWrite {
-                file_offset: *off as u64,
+                file_offset: crate::int::Cast::<usize, u64>::widen(*off),
                 slot_index: slot_idx,
                 slot_offset: 0,
                 len: data.len(),
@@ -245,7 +247,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         writer.sync_full().map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
     }
     let stats_after_write = harness.io.stats();
-    if stats_after_write.fixed_writes < PARALLEL_SLICES as u64 {
+    if stats_after_write.fixed_writes < crate::int::Cast::<usize, u64>::widen(PARALLEL_SLICES) {
         return Err(Broken::Oracle(BulkBroken::CausalStatsZero { what: "fixed_writes" }));
     }
     if shuffle {
@@ -301,12 +303,13 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
             DisjointWrite { file_offset: 8, bytes: &[0xAA; 16] },
             DisjointWrite { file_offset: 16, bytes: &[0xBB; 16] },
         ];
-        match writer.write_disjoint_slices(&mut pool, &overlapping) {
-            Err(BulkError::OverlappingWrite { .. }) => {
-                tape.reach(BulkPoint::OverlapRefused);
-            }
-            _ => return Err(Broken::Oracle(BulkBroken::OverlapNotRefused)),
+        if !matches!(
+            writer.write_disjoint_slices(&mut pool, &overlapping),
+            Err(BulkError::OverlappingWrite { .. })
+        ) {
+            return Err(Broken::Oracle(BulkBroken::OverlapNotRefused));
         }
+        tape.reach(BulkPoint::OverlapRefused);
     }
 
     // 5. Unsynced overwrite of the SAME committed file (`out_path`) + torn power cut MUST leave
@@ -370,7 +373,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         let len = tape.int_in(20..=slot_bytes.min(96), "source len");
         let mut body = Vec::with_capacity(len);
         for b in 0..len {
-            body.push(b'a' + (((f + b) % 26) as u8));
+            body.push(b'a' + u8::try_from((f + b) % 26).unwrap());
         }
         harness.io.seed_file(&path, &body);
         source_paths.push(path);
@@ -384,7 +387,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
             path: p.as_slice(),
             slot_index: i % slot_count,
             max_bytes: slot_bytes,
-            expected_len: Some(source_bodies[i].len()),
+            expected_len: if i % 2 == 0 { None } else { Some(source_bodies[i].len()) },
         })
         .collect();
     let mut outcomes = vec![Err(BulkError::InvalidPath { index: 0 }); reqs.len()];
@@ -398,7 +401,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         }
     }
     let stats_after_read = harness.io.stats();
-    if stats_after_read.fixed_reads < file_count as u64 {
+    if stats_after_read.fixed_reads < crate::int::Cast::<usize, u64>::widen(file_count) {
         return Err(Broken::Oracle(BulkBroken::CausalStatsZero { what: "fixed_reads" }));
     }
     if harness.io.short_read_retries() > 0 {
@@ -414,7 +417,8 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         let slot = pool
             .slot_slice(i % slot_count)
             .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
-        if res.bytes_read != source_bodies[i].len()
+        if res.truncated
+            || res.bytes_read != source_bodies[i].len()
             || &slot[..res.bytes_read] != source_bodies[i].as_slice()
         {
             return Err(Broken::Oracle(BulkBroken::ShortReadMismatch { file_idx: i }));
@@ -459,6 +463,161 @@ kind_test! {
             |tape, plant: BulkDstPlant| bulk_dst_run(tape, plant),
         );
     }
+}
+
+fn read_one_byte_at_a_time(
+    body: &[u8],
+    max_bytes: usize,
+    expected_len: Option<usize>,
+    plant: SimBulkPlant,
+) -> BatchReadOutcome {
+    let faults = SimBulkFaults { short_read_cap: Some(1), ..SimBulkFaults::default() };
+    let mut io = SimBulkIo::new(1, faults, plant);
+    let mut pool = FixedSlabPool::try_new(FixedSlabPoolOpts {
+        slot_bytes: max_bytes.max(1),
+        slot_count: 1,
+        policy: SlabPolicy::StandardAligned,
+    })
+    .expect("slab pool");
+    let req = BatchReadReq { path: b"src", slot_index: 0, max_bytes, expected_len };
+    io.seed_file(req.path, body);
+    let mut outcomes = [Err(BulkError::InvalidPath { index: 0 })];
+    let count = io
+        .reader()
+        .read_batch_into_slab(&[req], &mut pool, &mut outcomes)
+        .expect("batch");
+    assert_eq!(count, 1);
+    let outcome = outcomes[0].expect("read");
+    let slot = pool.slot_slice(0).expect("slot");
+    assert_eq!(&slot[..outcome.bytes_read], &body[..outcome.bytes_read]);
+    assert_eq!(io.stats().fixed_reads, 1);
+    assert_eq!(io.stats().short_io_retries, crate::int::Cast::<usize, u64>::widen(outcome.bytes_read.saturating_sub(1)));
+    outcome
+}
+
+#[test]
+fn short_reads_without_a_hint_continue_to_eof_or_capacity() {
+    for body in [b"abc".as_slice(), b"abcd".as_slice(), b"abcde".as_slice()] {
+        assert_eq!(
+            read_one_byte_at_a_time(body, 4, None, SimBulkPlant::None),
+            BatchReadOutcome { bytes_read: body.len().min(4), truncated: body.len() > 4 }
+        );
+    }
+}
+
+#[test]
+fn skipping_a_short_read_retry_loses_bytes_without_a_hint() {
+    let outcome = read_one_byte_at_a_time(b"abc", 4, None, SimBulkPlant::SkipShortReadRetry);
+    assert_eq!(outcome, BatchReadOutcome { bytes_read: 1, truncated: false });
+}
+
+#[test]
+fn capacity_probe_decides_truncation_even_with_stale_hints_or_zero_capacity() {
+    assert_eq!(
+        read_one_byte_at_a_time(b"abcde", 4, Some(4), SimBulkPlant::None),
+        BatchReadOutcome { bytes_read: 4, truncated: true }
+    );
+    assert_eq!(
+        read_one_byte_at_a_time(b"abcd", 4, Some(14), SimBulkPlant::None),
+        BatchReadOutcome { bytes_read: 4, truncated: false }
+    );
+    for body in [b"".as_slice(), b"a".as_slice()] {
+        assert_eq!(
+            read_one_byte_at_a_time(body, 0, None, SimBulkPlant::None),
+            BatchReadOutcome { bytes_read: 0, truncated: !body.is_empty() }
+        );
+    }
+}
+
+#[test]
+fn partial_read_then_eof_checks_the_minimum_without_charging_a_retry() {
+    let mut stats = BulkStats::default();
+    let mut read = ReadProgress::new(8, None, 8);
+    read.on_read(Ok(3), &mut stats);
+    assert_eq!(read.next_action(), ReadAction::Read { offset: 3, len: 5 });
+    read.on_read(Ok(0), &mut stats);
+    assert_eq!(
+        read.next_action(),
+        ReadAction::Complete(BatchReadOutcome { bytes_read: 3, truncated: false })
+    );
+    let mut read = ReadProgress::new(8, Some(4), 8);
+    read.on_read(Ok(3), &mut stats);
+    read.on_read(Ok(0), &mut stats);
+    assert_eq!(
+        read.next_action(),
+        ReadAction::Error(BulkError::ShortIoExhausted {
+            op: BulkOp::ReadFixed,
+            offset: 0,
+            transferred: 3,
+            expected: 4,
+        })
+    );
+    assert_eq!(stats.fixed_reads, 1);
+    assert_eq!(stats.short_io_retries, 0);
+}
+
+#[test]
+fn only_partial_windows_followed_by_data_cost_retries() {
+    let mut stats = BulkStats::default();
+    let mut read = ReadProgress::new(6, None, 3);
+    assert_eq!(read.next_action(), ReadAction::Read { offset: 0, len: 3 });
+    read.on_read(Ok(3), &mut stats);
+    read.on_read(Ok(1), &mut stats);
+    assert_eq!(stats.short_io_retries, 0);
+    read.on_read(Ok(1), &mut stats);
+    assert_eq!(stats.short_io_retries, 1);
+    assert_eq!(read.next_action(), ReadAction::Read { offset: 5, len: 1 });
+    read.on_read(Ok(1), &mut stats);
+    assert_eq!(stats.short_io_retries, 2);
+    assert_eq!(read.next_action(), ReadAction::ProbeCap { offset: 6 });
+    assert_eq!(stats.fixed_reads, 0);
+    read.on_probe(Ok(1), &mut stats);
+    assert_eq!(
+        read.next_action(),
+        ReadAction::Complete(BatchReadOutcome { bytes_read: 6, truncated: true })
+    );
+    assert_eq!(stats.fixed_reads, 1);
+}
+
+#[test]
+fn short_read_retry_exhaustion_reports_the_last_accepted_offset() {
+    let mut stats = BulkStats::default();
+    let cap = MAX_SHORT_IO_RETRIES + 2;
+    let mut read = ReadProgress::new(cap, None, cap);
+    for _ in 0..cap {
+        read.on_read(Ok(1), &mut stats);
+    }
+    assert_eq!(
+        read.next_action(),
+        ReadAction::Error(BulkError::ShortIoExhausted {
+            op: BulkOp::ReadFixed,
+            offset: 0,
+            transferred: cap - 1,
+            expected: cap,
+        })
+    );
+    assert_eq!(stats.short_io_retries, crate::int::Cast::<usize, u64>::widen(MAX_SHORT_IO_RETRIES));
+    assert_eq!(stats.fixed_reads, 0);
+}
+
+#[test]
+fn capacity_probe_shares_the_read_retry_budget_and_reports_its_errno() {
+    let mut stats = BulkStats::default();
+    let mut read = ReadProgress::new(1, None, 0);
+    assert_eq!(read.next_action(), ReadAction::Read { offset: 0, len: 1 });
+    read.on_read(Err(Errno::Intr), &mut stats);
+    read.on_read(Ok(1), &mut stats);
+    for _ in 1..MAX_SHORT_IO_RETRIES {
+        read.on_probe(Err(Errno::Intr), &mut stats);
+    }
+    assert_eq!(read.next_action(), ReadAction::ProbeCap { offset: 1 });
+    read.on_probe(Err(Errno::Again), &mut stats);
+    assert_eq!(
+        read.next_action(),
+        ReadAction::Error(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Again })
+    );
+    assert_eq!(stats.short_io_retries, crate::int::Cast::<usize, u64>::widen(MAX_SHORT_IO_RETRIES));
+    assert_eq!(stats.fixed_reads, 0);
 }
 
 /// Also proves `StorageFaultPoint` coverage when driving the swarm over a multi-file cycle.

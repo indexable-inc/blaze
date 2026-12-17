@@ -8,11 +8,12 @@
 use std::collections::HashMap;
 
 use blaze_hash::Fnv1a64;
+use harness_native_ui_layout_api::{Align, Justify, Opens, SizeKind};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{
     AlignSelf, AlignmentGuide, AnchoredTo, Aspect, Background, Centre, Collapse, FixedSize, Flex, FlexAxis, Grid, GridColumn, GridColumns, GridRow, GrowLimit, Intrinsic, Lazy,
     LaysAtRest, LazyIndex, LazyRange, LayoutPriority, NoScroller, Overlay, Padding, RestSize, SafeAreaInset, SafeAreaPadding, ScrollExtent, ScrollFed, ScrollState, Scroller,
-    ScrollerPart, ScrollerState, Screen, ShrinkFirst, Side, Size, Sizing, Viewport, ViewThatFits, scroller_axis,
+    ScrollAxis, ScrollerPart, ScrollerState, Screen, ShrinkFirst, Side, Size, Sizing, Viewport, ViewThatFits, scroller_axis,
 };
 use harness_native_ui_node_api::{Clip, Hidden, Hosted, Laid, Node, Offscreen, Placed, Windowed};
 
@@ -43,14 +44,14 @@ fn read(e: EntityView<'_>) -> Item {
         let mut cols: Vec<(u64, GridColumn)> = Vec::new();
         e.each_child(|c| {
             if let Some(col) = c.try_cloned::<&GridColumn>() {
-                cols.push((*c.id(), col));
+                cols.push((c.id().0, col));
             }
         });
         cols.sort_by_key(|(id, _)| *id);
         GridSpec { hgap: g.hgap, vgap: g.vgap, align: g.align, valign: g.valign, cols: cols.into_iter().map(|(_, c)| (c.align, c.w)).collect() }
     });
     Item {
-        id: *e.id(),
+        id: e.id().0,
         size: [size.w, size.h],
         flex: e.try_cloned::<&Flex>().unwrap_or_default(),
         pad: [pad.l, pad.r, pad.t, pad.b],
@@ -85,10 +86,12 @@ fn read(e: EntityView<'_>) -> Item {
 /// Gather the Node subtree under `e` into `items`, returning its index. Child order is flecs's child order, which is
 /// layout order when the container carries `OrderedChildren`. A `Collapse` node (placed, so a root of its own) is a
 /// stand-in here: a fixed box its laid size, `k` of it along the main axis; `ghosts` gets its index and that size.
-fn gather<'a>(e: EntityView<'a>, items: &mut Vec<Item>, ghosts: &mut Vec<(usize, Laid)>, bars: &mut Vec<Bar>) -> usize {
+fn gather<'a>(e: EntityView<'a>, items: &mut Vec<Item>, ghosts: &mut Vec<(usize, Laid)>, bars: &mut Vec<Bar>) -> Option<usize> {
     let at = items.len();
-    items.push(read(e));
-    let main = usize::from(items[at].flex.axis != FlexAxis::Row);
+    let item = read(e);
+    let row = item.flex.axis == FlexAxis::Row;
+    items.push(item);
+    let mut children = Vec::new();
     for c in harness_native_ui_node_api::children(e) {
         // A placed node is a root of its own, not a part of this flow; a collapsing one keeps a share of its spot.
         if c.has(Placed::id()) {
@@ -96,21 +99,22 @@ fn gather<'a>(e: EntityView<'a>, items: &mut Vec<Item>, ghosts: &mut Vec<(usize,
             if c.has(Background::id()) || c.has(Overlay::id()) {
                 continue;
             }
-            let mut size = [Sizing::fixed(l.w), Sizing::fixed(l.h)];
-            size[main] = Sizing::fixed(collapsed([l.w, l.h][main], k.k));
+            let dims = if row { [collapsed(l.w, k.k), l.h] } else { [l.w, collapsed(l.h, k.k)] };
+            let size = dims.map(Sizing::fixed);
             let i = items.len();
             ghosts.push((i, l));
-            items[at].children.push(i);
-            items.push(Item { id: *c.id(), size, ..Item::default() });
+            children.push(i);
+            items.push(Item { id: c.id().0, size, ..Item::default() });
             continue;
         }
-        let i = gather(c, items, ghosts, bars);
-        items[at].children.push(i);
+        let i = gather(c, items, ghosts, bars)?;
+        children.push(i);
         if let Some(part) = c.try_cloned::<&ScrollerPart>() {
             bars.push(Bar::read(e, at, i, part));
         }
     }
-    at
+    items.get_mut(at)?.children = children;
+    Some(at)
 }
 
 /// A scroller's part (`ScrollerPart`) as layout places it: its item, its scroll's item, and what of the scroll it is placed
@@ -139,14 +143,14 @@ impl Bar {
     /// The words the root's inputs take from it.
     fn words(&self) -> [u64; 9] {
         let f = |v: f32| u64::from(v.to_bits());
-        let fed = self.fed.unwrap_or([-1.0; 2]);
+        let [fed_w, fed_h] = self.fed.unwrap_or([-1.0; 2]);
         let c = self.look.unwrap_or_default();
         [
-            self.item as u64,
-            u64::from(self.look.is_some()) | u64::from(self.shown) << 1 | u64::from(self.part.track) << 2 | (self.part.axis as u64) << 3,
+            u64::try_from(self.item).unwrap_or(u64::MAX),
+            u64::from(self.look.is_some()) | u64::from(self.shown) << 1 | u64::from(self.part.track) << 2 | u64::from(self.part.axis == ScrollAxis::X) << 3,
             f(self.wide),
-            f(fed[0]),
-            f(fed[1]),
+            f(fed_w),
+            f(fed_h),
             f(c.thin),
             f(c.wide),
             f(c.inset),
@@ -157,41 +161,42 @@ impl Bar {
 
 /// How far a scrolling item's content reaches (`[w, h]` points, its padding included, at least its own size): its flow
 /// children's laid rectangles from where its content starts unscrolled.
-fn extent(items: &[Item], i: usize) -> [f32; 2] {
-    let it = &items[i];
-    let (ox, oy) = (it.out.x - it.scroll[0], it.out.y - it.scroll[1]);
-    let mut r = [it.out.w, it.out.h];
-    for &c in &it.children {
-        let k = &items[c];
+fn extent(items: &[Item], it: &Item) -> [f32; 2] {
+    let [sx, sy] = it.scroll;
+    let [_, right, _, bottom] = it.pad;
+    let (ox, oy) = (it.out.x - sx, it.out.y - sy);
+    let [mut w, mut h] = [it.out.w, it.out.h];
+    for k in it.children.iter().filter_map(|&c| items.get(c)) {
         if k.role != Role::Flow || k.hidden {
             continue;
         }
-        r[0] = r[0].max(k.out.x + k.out.w - ox + it.pad[1]);
-        r[1] = r[1].max(k.out.y + k.out.h - oy + it.pad[3]);
+        w = w.max(k.out.x + k.out.w - ox + right);
+        h = h.max(k.out.y + k.out.h - oy + bottom);
     }
-    r
+    [w, h]
 }
 
 /// After the solve: each scroll's extent, then its scroller's parts placed from it (`scroller_axis`), hidden while the
 /// scroller is or where the content does not move that way. Returns the measured extents (the item and `[w, h]`).
 fn place_scrollers(items: &mut [Item], bars: &[Bar]) -> Vec<(usize, [f32; 2])> {
-    let extents: Vec<(usize, [f32; 2])> = (0..items.len()).filter(|&i| items[i].scrolls).map(|i| (i, extent(items, i))).collect();
+    let extents: Vec<_> = items.iter().enumerate().filter(|(_, it)| it.scrolls).map(|(i, it)| (i, extent(items, it))).collect();
     for b in bars {
-        let measured = extents.iter().find(|(i, _)| *i == b.scroll).map(|(_, x)| *x);
-        let s = &items[b.scroll];
-        let laid = [s.out.x, s.out.y, s.out.w, s.out.h];
-        let geom = match (b.look, b.fed.or(measured)) {
-            (Some(c), Some(ext)) => scroller_axis(&c, laid, ext, s.scroll, b.wide, b.part.axis),
-            _ => None,
+        // Extents are collected in item order.
+        let measured = match extents.binary_search_by_key(&b.scroll, |&(i, _)| i) {
+            Ok(at) => extents.get(at).map(|&(_, size)| size),
+            Err(_) => None,
         };
+        let geom = items.get(b.scroll).and_then(|s| {
+            let laid = [s.out.x, s.out.y, s.out.w, s.out.h];
+            scroller_axis(b.look.as_ref()?, laid, b.fed.or(measured)?, s.scroll, b.wide, b.part.axis)
+        });
         let show = b.shown && (!b.part.track || b.wide > 0.01);
-        match geom.filter(|_| show) {
-            Some(g) => {
+        if let Some(item) = items.get_mut(b.item) {
+            item.hidden = !show || geom.is_none();
+            if let Some(g) = geom.filter(|_| show) {
                 let [x, y, w, h] = if b.part.track { g.track } else { g.knob };
-                items[b.item].out = Laid { x, y, w, h };
-                items[b.item].hidden = false;
+                item.out = Laid { x, y, w, h };
             }
-            None => items[b.item].hidden = true,
         }
     }
     extents
@@ -209,6 +214,26 @@ fn mix(h: u64, words: impl IntoIterator<Item = u64>) -> u64 {
     words.into_iter().fold(Fnv1a64::from_state(h), Fnv1a64::word).get()
 }
 
+fn align_word(align: Align) -> u64 {
+    match align {
+        Align::Start => 0,
+        Align::Center => 1,
+        Align::End => 2,
+        Align::Stretch => 3,
+        Align::FirstBaseline => 4,
+        Align::LastBaseline => 5,
+    }
+}
+
+fn size_word(kind: SizeKind) -> u64 {
+    match kind {
+        SizeKind::Fit => 0,
+        SizeKind::Grow => 1,
+        SizeKind::Fixed => 2,
+        SizeKind::Percent => 3,
+    }
+}
+
 /// What a root's places are made from: every gathered node's inputs and the tree's shape, the room, where the root was given
 /// and the anchor it opens against. The same inputs give the same places.
 fn inputs(items: &[Item], room: [f32; 2], given: Option<Laid>, anchor: Option<(Laid, Side)>) -> u64 {
@@ -216,16 +241,19 @@ fn inputs(items: &[Item], room: [f32; 2], given: Option<Laid>, anchor: Option<(L
     let mut h = mix(blaze_hash::fnv::FNV64_OFFSET, room.map(|v| u64::from(v.to_bits())));
     h = mix(h, given.map(rect).into_iter().flatten());
     if let Some((a, side)) = anchor {
-        h = mix(h, rect(a).into_iter().chain([side.edge as u64, u64::from(side.dx.to_bits()), u64::from(side.dy.to_bits()), side.align as u64]));
+        let edge = match side.edge { Opens::Top => 0, Opens::Bottom => 1, Opens::Left => 2, Opens::Right => 3 };
+        h = mix(h, rect(a).into_iter().chain([edge, u64::from(side.dx.to_bits()), u64::from(side.dy.to_bits()), align_word(side.align)]));
     }
     for it in items {
-        let sizing = |s: Sizing| [s.kind as u64, u64::from(s.value.to_bits()), u64::from(s.min.to_bits()), u64::from(s.max.to_bits())];
+        let sizing = |s: Sizing| [size_word(s.kind), u64::from(s.value.to_bits()), u64::from(s.min.to_bits()), u64::from(s.max.to_bits())];
         let f = it.flex;
-        h = mix(h, [it.id, f.axis as u64, u64::from(f.gap.to_bits()), f.align as u64, f.justify as u64, u64::from(f.wrap)]);
-        h = mix(h, sizing(it.size[0]).into_iter().chain(sizing(it.size[1])));
+        let axis = match f.axis { FlexAxis::Row => 0, FlexAxis::Column => 1, FlexAxis::Z => 2 };
+        let justify = match f.justify { Justify::Start => 0, Justify::Center => 1, Justify::End => 2, Justify::SpaceBetween => 3 };
+        h = mix(h, [it.id, axis, u64::from(f.gap.to_bits()), align_word(f.align), justify, u64::from(f.wrap)]);
+        h = mix(h, it.size.into_iter().flat_map(sizing));
         h = mix(h, it.pad.iter().chain(&it.intrinsic).chain(&it.scroll).chain([&it.aspect]).map(|v| u64::from(v.to_bits())));
-        h = mix(h, [it.centre.map_or(u64::MAX, |c| u64::from(c.to_bits())), it.children.len() as u64]);
-        h = mix(h, it.children.iter().map(|&c| c as u64));
+        h = mix(h, [it.centre.map_or(u64::MAX, |c| u64::from(c.to_bits())), u64::try_from(it.children.len()).unwrap_or(u64::MAX)]);
+        h = mix(h, it.children.iter().map(|&c| u64::try_from(c).unwrap_or(u64::MAX)));
         h = extras(h, it);
     }
     h
@@ -235,16 +263,19 @@ fn inputs(items: &[Item], room: [f32; 2], given: Option<Laid>, anchor: Option<(L
 /// in the order they were once gathered into a list, with no list: nothing is allocated per item per pass.
 fn extras(h: u64, it: &Item) -> u64 {
     let f = |v: f32| u64::from(v.to_bits());
+    let [dx, dy] = it.guide;
+    let [horizontal, vertical] = it.fixed;
+    let [first, last] = it.baseline;
     let mut h = mix(h, [
-        it.align_self.map_or(u64::MAX, |a| a as u64),
-        f(it.guide[0]),
-        f(it.guide[1]),
+        it.align_self.map_or(u64::MAX, align_word),
+        f(dx),
+        f(dy),
         f(it.priority),
-        u64::from(it.fixed[0]) | u64::from(it.fixed[1]) << 1 | u64::from(it.grid_row) << 2 | u64::from(it.fits) << 3 | u64::from(it.clip) << 4 | u64::from(it.scrolls) << 5 | u64::from(it.at_rest) << 6,
+        u64::from(horizontal) | u64::from(vertical) << 1 | u64::from(it.grid_row) << 2 | u64::from(it.fits) << 3 | u64::from(it.clip) << 4 | u64::from(it.scrolls) << 5 | u64::from(it.at_rest) << 6,
         it.rest.map_or(u64::MAX, f),
-        it.role as u64,
-        f(it.baseline[0]),
-        f(it.baseline[1]),
+        match it.role { Role::Flow => 0, Role::Background => 1, Role::Overlay => 2 },
+        f(first),
+        f(last),
         it.lazy_index.map_or(u64::MAX, u64::from),
     ]);
     h = mix(h, it.safe.iter().map(|&s| f(s)));
@@ -253,8 +284,8 @@ fn extras(h: u64, it: &Item) -> u64 {
     h = mix(h, it.limit.into_iter().flat_map(|l| [f(l.share), f(l.keep), f(l.max)]));
     h = mix(h, it.lazy.into_iter().flat_map(|l| [u64::from(l.count), f(l.row), u64::from(l.overscan)]));
     if let Some(g) = &it.grid {
-        h = mix(h, [f(g.hgap), f(g.vgap), g.align as u64, g.valign as u64]);
-        h = mix(h, g.cols.iter().flat_map(|(a, s)| [*a as u64, s.kind as u64, f(s.value), f(s.min), f(s.max)]));
+        h = mix(h, [f(g.hgap), f(g.vgap), align_word(g.align), align_word(g.valign)]);
+        h = mix(h, g.cols.iter().flat_map(|(a, s)| [align_word(*a), size_word(s.kind), f(s.value), f(s.min), f(s.max)]));
     }
     h
 }
@@ -275,51 +306,51 @@ pub fn install(world: WorldRef<'_>) {
             return;
         }
         let w = it.world();
-        let view = w.try_get::<&Viewport>(|v| [v.w, v.h]).unwrap_or([0.0; 2]);
+        let [vw, vh] = w.try_get::<&Viewport>(|v| [v.w, v.h]).unwrap_or([0.0; 2]);
         // A windowed overlay is laid out in, placed against and kept on the screen (its own window reaches past the main
         // one's edge); everything else in the viewport. A world with no screen has the viewport for one (Screen's doc).
         let area = if e.has(Windowed::id()) {
-            w.try_get::<&Screen>(|s| [s.x, s.y, s.w, s.h]).unwrap_or([0.0, 0.0, view[0], view[1]])
+            w.try_get::<&Screen>(|s| [s.x, s.y, s.w, s.h]).unwrap_or([0.0, 0.0, vw, vh])
         } else {
-            [0.0, 0.0, view[0], view[1]]
+            [0.0, 0.0, vw, vh]
         };
-        let room = [area[2], area[3]];
+        let [ax, ay, aw, ah] = area;
+        let room = [aw, ah];
         let mut items = Vec::new();
         let mut ghosts = Vec::new();
         let mut bars = Vec::new();
-        let root = gather(e, &mut items, &mut ghosts, &mut bars);
+        let Some(root) = gather(e, &mut items, &mut ghosts, &mut bars) else { return };
         let anchor = e.target(AnchoredTo::id(), 0).and_then(|a| a.try_cloned::<&Laid>());
         // A placed node with nothing to open against keeps the place and size it was given: its children go inside it.
         let given = e.try_cloned::<&Laid>().filter(|_| placed && anchor.is_none());
         if let Some(l) = given {
-            items[root].size = [Sizing::fixed(l.w), Sizing::fixed(l.h)];
+            let Some(item) = items.get_mut(root) else { return };
+            item.size = [Sizing::fixed(l.w), Sizing::fixed(l.h)];
         }
         let side = anchor.map(|a| (a, e.try_cloned::<&Side>().unwrap_or_default()));
-        let corner = [area[0], area[1]].map(|v| u64::from(v.to_bits()));
+        let corner = [ax, ay].map(|v| u64::from(v.to_bits()));
         let key = mix(mix(inputs(&items, room, given, side), corner), bars.iter().flat_map(Bar::words));
-        if solved.get(&*e.id()) == Some(&key) {
+        if solved.get(&e.id().0) == Some(&key) {
             return;
         }
-        if solved.len() > 4096 {
-            solved.clear();
-        }
-        solved.insert(*e.id(), key);
         solve(&mut items, root, room);
         if let Some(l) = given {
             shift(&mut items, root, l.x, l.y);
         }
         if let Some((anchor, side)) = side {
-            let size = [items[root].out.w, items[root].out.h];
-            let at = anchored(anchor, size, side, area);
-            shift(&mut items, root, at[0], at[1]);
+            let Some(item) = items.get(root) else { return };
+            let [x, y] = anchored(anchor, [item.out.w, item.out.h], side, area);
+            shift(&mut items, root, x, y);
         }
         // A stand-in moves its node with the flow; the node keeps its own size (its own root lays its children out in it).
         for &(i, l) in &ghosts {
-            let o = items[i].out;
-            items[i].out = Laid { x: o.x, y: o.y, w: l.w, h: l.h };
+            let Some(item) = items.get_mut(i) else { return };
+            item.out.w = l.w;
+            item.out.h = l.h;
         }
         for (i, [ew, eh]) in place_scrollers(&mut items, &bars) {
-            let ent = w.entity_from_id(items[i].id);
+            let Some(item) = items.get(i) else { return };
+            let ent = w.entity_from_id(item.id);
             let x = ScrollExtent { w: ew, h: eh };
             if !ent.has(ScrollFed::id()) && ent.try_cloned::<&ScrollExtent>() != Some(x) {
                 ent.set(x);
@@ -344,6 +375,10 @@ pub fn install(world: WorldRef<'_>) {
                 }
             }
         }
+        if solved.len() > 4096 {
+            solved.clear();
+        }
+        solved.insert(e.id().0, key);
     });
 }
 

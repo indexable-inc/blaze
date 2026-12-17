@@ -5,11 +5,11 @@
 //! The image itself is made by engine_native.rs `image_for`, from the engine's names and Script
 //! records, keyed by its inputs (blaze-ladder native_links.rs `program_key`, `program_image`).
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::record::Stored;
 use blaze_drive::{Input, Kind, Name};
 use blaze_ids::ContentId;
 use blaze_ladder::native_links::Platform;
-use blaze_own::Vec;
 use blaze_world::Side;
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::cx::Cx;
@@ -77,7 +77,7 @@ impl LinkPlatform {
     }
 
     /// `blaze-export::pe::PeArch` for Windows PE32+ targets, or `None` for Unix targets.
-    #[allow(dead_code, reason = "wired when standalone PE32+ export lands in build/")]
+    #[cfg(test)]
     pub(crate) const fn pe_arch(self) -> Option<blaze_export::pe::PeArch> {
         match self {
             LinkPlatform::Pe32PlusArm64 => Some(blaze_export::pe::PeArch::Aarch64),
@@ -151,14 +151,15 @@ pub(crate) fn linked(list: &CrateList<'_>, r: usize) -> bool {
 /// `Found::closure_in`): a `#![no_core]` crate links no `core` or `std`, a `#![no_std]` one no
 /// `std` (Reference, names.preludes.extern.no_std). Its declared dependencies are walked whether
 /// handed or not, so one not handed is refused by the caller (engine_native.rs `NotHanded`).
-pub(crate) fn closure<'s>(list: &CrateList<'_>, root: usize, handed: &[[u8; 32]], scratch: &'s Frame) -> Vec<usize, &'s Frame> {
+pub(crate) fn closure<'s>(list: &CrateList<'_>, root: usize, handed: &[[u8; 32]], scratch: &'s Frame) -> GuardedVec<'s, usize> {
     let n = list.len();
-    let mut seen = Vec::with_capacity_in(n, scratch);
+    let alloc = blaze_own::Alloc::of(scratch);
+    let mut seen = GuardedVec::with_capacity_in(n, alloc);
     for _ in 0..n {
         seen.push(false);
     }
-    let mut order = Vec::with_capacity_in(n, scratch);
-    let mut stack = Vec::with_capacity_in(n, scratch);
+    let mut order = GuardedVec::with_capacity_in(n, alloc);
+    let mut stack = GuardedVec::with_capacity_in(n, alloc);
     stack.push((root, false));
     while let Some((r, finished)) = stack.pop() {
         if finished {

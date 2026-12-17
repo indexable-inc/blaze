@@ -62,6 +62,7 @@ use blaze_core::{DirName, FileName};
 use blaze_core::planted::{Planted, Plants};
 use blaze_mem::Frame;
 
+use crate::int::{Cast, idx};
 use crate::{Stopped, cx::Cx, fs::FsError};
 
 pub use crate::fs::Durable;
@@ -79,7 +80,7 @@ pub use self::superblock::{
 };
 pub use self::wal::{
     CompactedEntry, DEFAULT_WAL_BASE_LBA, DEFAULT_WAL_BLOCKS, RingWal, WAL_MAGIC, WAL_RECORD_HEADER_LEN, WalConfig,
-    WalRecord, WalWatermark,
+    WalWatermark,
 };
 pub use self::{over_file::OverFile, over_sim::OverSim, raw::RawDevice};
 
@@ -101,7 +102,7 @@ impl BlockSize {
     pub const fn new(bytes: u32) -> Option<BlockSize> {
         match NonZeroU32::new(bytes) {
             Some(n) if bytes.is_power_of_two() && bytes >= 512 && bytes <= 65_536 => Some(BlockSize(n)),
-            _ => None,
+            Some(_) | None => None,
         }
     }
 
@@ -118,7 +119,7 @@ impl BlockSize {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub const fn bytes(self) -> u64 {
-        self.0.get() as u64
+        Cast::<u32, u64>::widen(self.get())
     }
 
     /// Whether `other` is a whole multiple of it.
@@ -219,7 +220,7 @@ pub enum BlockPlant {
 impl Plants for BlockPlant {}
 
 fn whole(addr: usize, len: usize, size: BlockSize, plant: impl Planted<BlockPlant>) -> Result<(), Misaligned> {
-    let n = size.get() as usize;
+    let n = idx(size.get());
     match (addr.checked_rem(n) == Some(0) && len.checked_rem(n) == Some(0) && len > 0)
         || plant.has(BlockPlant::AlignmentNotEnforced)
     {
@@ -270,7 +271,7 @@ impl<'a> Aligned<'a> {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub fn blocks(&self, of: BlockSize) -> Blocks {
-        Blocks((self.bytes.len() as u64).checked_div(of.bytes()).unwrap_or(0))
+        Blocks(Cast::<usize, u64>::widen(self.bytes.len()).checked_div(of.bytes()).unwrap_or(0))
     }
 }
 
@@ -314,7 +315,8 @@ impl<'a> AlignedMut<'a> {
         let Some(len) = asked else {
             return Err(Stopped::OutOfMemory { arena, asked: usize::MAX });
         };
-        let layout = Layout::from_size_align(len, size.get() as usize)
+        let align = idx(size.get());
+        let layout = Layout::from_size_align(len, align)
             .map_err(|_| Stopped::OutOfMemory { arena, asked: len })?;
         let at: NonNull<u8> = frame.try_alloc_layout(layout).map_err(|_| Stopped::OutOfMemory { arena, asked: len })?;
         // SAFETY: `at` is `len` bytes the frame handed out for `'a` (the frame's borrow), to this
@@ -378,7 +380,7 @@ impl<'a> AlignedMut<'a> {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub fn blocks(&self, of: BlockSize) -> Blocks {
-        Blocks((self.bytes.len() as u64).checked_div(of.bytes()).unwrap_or(0))
+        self.as_aligned().blocks(of)
     }
 }
 
@@ -637,14 +639,14 @@ impl<#[blaze::linear] D: Device, P: Planted<BlockPlant>> Block<D, P> {
 
     /// That `len` blocks at `at` are on the device, in a buffer of `buffer`-byte blocks.
     fn within(&self, op: BlockOp, range: Range, buffer: Option<BlockSize>) -> Result<(), BlockError> {
-        if let Some(buffer) = buffer
-            && !self.facts.logical.divides(buffer)
-        {
-            return Err(self.error(op, Some(range), BlockKind::OtherBlock { buffer, logical: self.facts.logical }));
+        if let Some(buffer) = buffer {
+            if !self.facts.logical.divides(buffer) {
+                return Err(self.error(op, Some(range), BlockKind::OtherBlock { buffer, logical: self.facts.logical }));
+            }
         }
         match range.at.plus(range.len) {
             Some(end) if end.0 <= self.facts.size.0 => Ok(()),
-            _ => Err(self.error(op, Some(range), BlockKind::Past { size: self.facts.size })),
+            Some(_) | None => Err(self.error(op, Some(range), BlockKind::Past { size: self.facts.size })),
         }
     }
 

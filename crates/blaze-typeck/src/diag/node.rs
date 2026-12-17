@@ -238,7 +238,7 @@ impl Sketch<'_, '_, '_, '_> {
         if path.anchor.is_some() {
             self.out.write_str("<..>::")?;
         }
-        let segments = self.view.segments.get(path.segments.range()).unwrap_or(&[]);
+        let Ok(segments) = self.view.segment_list(path.segments) else { return self.out.write_str("?") };
         if segments.is_empty() {
             return match path.lang {
                 Some(l) => write!(self.out, "{{lang {l:?}}}"),
@@ -248,6 +248,9 @@ impl Sketch<'_, '_, '_, '_> {
         for (i, seg) in segments.iter().enumerate() {
             if i > 0 {
                 self.out.write_str("::")?;
+            }
+            if i == crate::u32_to_usize(SKETCH_NODES) {
+                return self.out.write_str("..");
             }
             self.name(seg.name)?;
         }
@@ -263,9 +266,13 @@ impl Sketch<'_, '_, '_, '_> {
                 SketchTask::Name(n) => self.name(n)?,
                 SketchTask::TupleIndex(index) => write!(self.out, ".{index}")?,
                 SketchTask::ExprList { list, next, depth } => {
-                    let items = self.view.expr_lists.get(list.range()).unwrap_or(&[]);
+                    let Ok(items) = self.view.expr_list(list) else {
+                        self.out.write_str("?")?;
+                        continue;
+                    };
                     if let Some(&e) = items.get(next) {
-                        if next + 1 < items.len() {
+                        // At the limit one ellipsis covers the entire remaining list.
+                        if depth > 0 && self.left > 0 && next + 1 < items.len() {
                             let _ = stack.push(SketchTask::ExprList { list, next: next + 1, depth });
                         }
                         let _ = stack.push(SketchTask::Expr(e, depth));
@@ -275,9 +282,12 @@ impl Sketch<'_, '_, '_, '_> {
                     }
                 }
                 SketchTask::PatList { list, next, sep, depth } => {
-                    let items = self.view.pat_lists.get(list.range()).unwrap_or(&[]);
+                    let Ok(items) = self.view.pat_list(list) else {
+                        self.out.write_str("?")?;
+                        continue;
+                    };
                     if let Some(&p) = items.get(next) {
-                        if next + 1 < items.len() {
+                        if depth > 0 && self.left > 0 && next + 1 < items.len() {
                             let _ = stack.push(SketchTask::PatList { list, next: next + 1, sep, depth });
                         }
                         let _ = stack.push(SketchTask::Pat(p, depth));
@@ -287,20 +297,20 @@ impl Sketch<'_, '_, '_, '_> {
                     }
                 }
                 SketchTask::Expr(e, depth) => {
+                    if !self.take(depth)? {
+                        continue;
+                    }
                     let Some(&x) = self.view.exprs.get(e.ix()) else {
                         self.out.write_str("?")?;
                         continue;
                     };
-                    if !self.take(depth)? {
-                        continue;
-                    }
                     let d = depth - 1;
                     match x {
                         Expr::Missing => self.out.write_str("{missing}")?,
                         Expr::Lit(l) => self.out.write_str(lit_words(l))?,
                         Expr::Local(p) => match self.view.pats.get(p.ix()) {
                             Some(Pat::Bind { name, .. }) => self.name(*name)?,
-                            _ => self.out.write_str("{local}")?,
+                            Some(_) | None => self.out.write_str("{local}")?,
                         },
                         Expr::Path(p) => self.path(p)?,
                         Expr::Paren(inner) => {
@@ -345,7 +355,7 @@ impl Sketch<'_, '_, '_, '_> {
                         Expr::Cast { operand, ty } => {
                             let suffix = match self.view.types.node(ty) {
                                 Ok(PNode::Infer) => " as _",
-                                _ => " as {type}",
+                                Ok(_) | Err(_) => " as {type}",
                             };
                             let _ = stack.push(SketchTask::Str(suffix));
                             let _ = stack.push(SketchTask::Expr(operand, d));
@@ -457,13 +467,13 @@ impl Sketch<'_, '_, '_, '_> {
                     }
                 }
                 SketchTask::Pat(p, depth) => {
+                    if !self.take(depth)? {
+                        continue;
+                    }
                     let Some(&x) = self.view.pats.get(p.ix()) else {
                         self.out.write_str("?")?;
                         continue;
                     };
-                    if !self.take(depth)? {
-                        continue;
-                    }
                     let d = depth - 1;
                     match x {
                         Pat::Missing => self.out.write_str("{missing}")?,

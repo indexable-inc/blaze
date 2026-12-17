@@ -36,9 +36,16 @@ pub fn recipes_of<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(
     rows: &mut Vec<RecipeRow, A>,
     alloc: Alloc<'_>,
 ) -> Result<(), tc::CheckError> {
-    if !body.typeck.exprs.iter().any(|e| matches!(e, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. })) {
+    let source = body.typeck.view(tc::PTys::EMPTY);
+    let projected = with alloc = alloc { tc::project_exec(&source, done) };
+    let Some(exec) = projected? else {
+        return Ok(());
+    };
+    let mut coroutines = blaze_build::coroutines_in(&exec).peekable();
+    if coroutines.peek().is_none() {
         return Ok(());
     }
+    let done = exec.checked();
     let owner = body.typeck.owner;
     let langs = BorrowLangs::of(r.index);
     let facts = gather_facts(r, owner, done, langs, alloc);
@@ -46,8 +53,8 @@ pub fn recipes_of<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(
     let reader = r.store.regions.reader(r.store.work_alloc());
     let nested = NestedFacts::new(facts.read_by(&reader, r.store.tys.view()));
     let tys = body.tys.view(&r.store.tys)?;
-    let view = body.typeck.view(tys);
-    for (ordinal, block) in blaze_build::coroutines_in(&view) {
+    let view = tc::BodyView { types: tys, ..exec.body() };
+    for (ordinal, block) in coroutines {
         // The WITNESS lowering (`one_call::Erased`), matching `exact_interior.rs`: what the state
         // stores needs no region, so a region refusal of the borrow lowering never leaves an async
         // block without its state recipe.
@@ -66,5 +73,5 @@ pub fn sort(rows: &mut Vec<RecipeRow, Global>) {
 /// block or was not checked.
 pub fn find(rows: &[RecipeRow], owner: tc::ItemKey, ordinal: u32) -> Option<Result<&StateRecipe<Global>, Refusal>> {
     let at = rows.binary_search_by_key(&(owner, ordinal), |r| (r.0, r.1)).ok()?;
-    Some(rows[at].2.as_ref().map_err(|e| *e))
+    Some(rows.get(at)?.2.as_ref().map_err(|e| *e))
 }

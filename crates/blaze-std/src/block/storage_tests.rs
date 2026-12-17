@@ -14,6 +14,7 @@ use std::alloc::System;
 use std::fmt;
 
 use blaze_mem::{Frame, Tag};
+use blaze_own::{DropWith, Erased, LinearGuard};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use super::io::{BlockIo, BlockIoExt, StoragePlant};
@@ -109,7 +110,7 @@ impl MetaPayload {
         let mut s = self.state_tag.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
         for b in &mut out[48..1016] {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            *b = (s >> 56) as u8;
+            *b = s.to_be_bytes()[0];
         }
         out[1016..1024].copy_from_slice(&self.state_tag.to_le_bytes());
         out
@@ -134,7 +135,7 @@ impl MetaPayload {
         let mut s = state_tag.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
         for &b in &bytes[48..1016] {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            if b != (s >> 56) as u8 {
+            if b != s.to_be_bytes()[0] {
                 return Err(StorageBroken::SuperblockPayloadTorn { generation });
             }
         }
@@ -149,7 +150,7 @@ fn make_record_bytes(id: u64, len: usize) -> Vec<u8> {
         x ^= x >> 12;
         x ^= x << 25;
         x ^= x >> 27;
-        *b = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8 | 1;
+        *b = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_be_bytes()[0] | 1;
     }
     out
 }
@@ -180,7 +181,7 @@ impl Model {
     }
 
     fn record_wal_append(&mut self, seq: u64, data: Vec<u8>) {
-        let idx = seq as usize;
+        let idx = usize::try_from(seq).unwrap();
         if self.wal_by_seq.len() <= idx {
             self.wal_by_seq.resize(idx + 1, Vec::new());
         }
@@ -189,7 +190,7 @@ impl Model {
 
     fn record_gen_attempt(&mut self, next_gen: u64, entries: Vec<(SlabOffset, Vec<u8>)>) {
         self.max_attempted_gen = self.max_attempted_gen.max(next_gen);
-        let idx = next_gen as usize;
+        let idx = usize::try_from(next_gen).unwrap();
         if self.gen_slabs.len() <= idx {
             self.gen_slabs.resize(idx + 1, Vec::new());
         }
@@ -197,7 +198,7 @@ impl Model {
     }
 
     fn current_slab_entries(&self) -> Vec<(SlabOffset, Vec<u8>)> {
-        self.gen_slabs[self.durable_gen as usize].clone()
+        self.gen_slabs[usize::try_from(self.durable_gen).unwrap()].clone()
     }
 }
 
@@ -211,27 +212,27 @@ enum Step {
 
 fn draw_plan(tape: &Tape) -> (u64, Vec<Step>) {
     let sim_seed = tape.next_u64("sim_seed");
-    let count = 4 + tape.below(24, "steps") as usize;
+    let count = 4 + tape.index(24, "steps");
     let mut steps = Vec::with_capacity(count);
     for _ in 0..count {
         let step = match tape.below(10, "op") {
             0..=3 => Step::WalAppend {
                 // 600..1600 bytes: guaranteed to cross at least one 512 B sector boundary!
-                len: 600 + tape.below(1000, "wal_len") as usize,
+                len: 600 + tape.index(1000, "wal_len"),
                 sync: tape.coin("wal_sync"),
                 cut_during: tape.below(4, "wal_cut") == 0,
             },
             4..=6 => Step::SlabAndFlip {
-                len: 600 + tape.below(1000, "slab_len") as usize,
+                len: 600 + tape.index(1000, "slab_len"),
                 cut_at: match tape.below(4, "flip_cut") {
                     0 => None,
-                    k => Some((k - 1) as u32),
+                    k => Some(u32::try_from(k - 1).unwrap()),
                 },
             },
             7..=8 => Step::CompactAndFlip {
                 cut_at: match tape.below(4, "compact_cut") {
                     0 => None,
-                    k => Some((k - 1) as u32),
+                    k => Some(u32::try_from(k - 1).unwrap()),
                 },
             },
             _ => Step::Crash,
@@ -268,8 +269,9 @@ fn verify_and_reopen(
     }
 
     let meta = MetaPayload::decode(sb.payload(), got_gen).map_err(Broken::Oracle)?;
-    let expected_slab = &model.gen_slabs[got_gen as usize];
-    if expected_slab.len() as u64 != meta.slab_count {
+    let generation = usize::try_from(got_gen).unwrap();
+    let expected_slab = &model.gen_slabs[generation];
+    if crate::int::Cast::<usize, u64>::widen(expected_slab.len()) != meta.slab_count {
         return Err(Broken::Oracle(StorageBroken::SuperblockPayloadTorn { generation: got_gen }));
     }
 
@@ -302,7 +304,7 @@ fn verify_and_reopen(
         if *seq != expected_seq {
             return Err(Broken::Oracle(StorageBroken::WalRecordCorrupt { seq: *seq }));
         }
-        let Some(orig) = model.wal_by_seq.get(*seq as usize) else {
+        let Some(orig) = model.wal_by_seq.get(usize::try_from(*seq).unwrap()) else {
             return Err(Broken::Oracle(StorageBroken::WalRecordCorrupt { seq: *seq }));
         };
         if orig != bytes {
@@ -321,10 +323,10 @@ fn verify_and_reopen(
     // Sync model durable generation to what actually survived the crash.
     model.durable_gen = got_gen;
     model.max_attempted_gen = got_gen;
-    model.gen_slabs.truncate(got_gen as usize + 1);
+    model.gen_slabs.truncate(generation + 1);
     let max_recovered_seq = expected_seq.saturating_sub(1);
     model.synced_wal_seq = model.synced_wal_seq.min(max_recovered_seq);
-    model.wal_by_seq.truncate(expected_seq as usize);
+    model.wal_by_seq.truncate(usize::try_from(expected_seq).unwrap());
 
     Ok((sb, wal, slab))
 }
@@ -396,12 +398,13 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
                 let next_gen = sb.generation() + 1;
                 let tag = model.next_tag;
                 model.next_tag += 1;
+                let slab_count = crate::int::Cast::<usize, u64>::widen(next_entries.len());
                 model.record_gen_attempt(next_gen, next_entries);
 
                 let meta = MetaPayload {
                     watermark: wal.watermark(),
                     slab_cursor: slab.cursor(),
-                    slab_count: model.gen_slabs[next_gen as usize].len() as u64,
+                    slab_count,
                     state_tag: tag,
                 };
                 let encoded = meta.encode();
@@ -428,29 +431,34 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
                     continue;
                 }
                 // Compact verified WAL records straight to slab without re-hashing.
-                let (compacted, next_wm) = match wal.compact_to_slab(&mut io, &mut slab, System) {
+                let erased = Erased::new(System);
+                let handle = erased.handle();
+                let result = with alloc = handle { wal.compact_to_slab(&mut io, &mut slab) };
+                let (compacted, next_wm) = match result {
                     Ok(res) => res,
                     Err(err) if matches!(err.kind, BlockKind::Past { .. }) => continue,
                     Err(err) => return Err(Broken::Harness(format!("compact_to_slab: {err}"))),
                 };
+                let compacted = LinearGuard::new(compacted, move |v| v.drop_with(handle));
                 slab.flush_tail(&mut io)
                     .map_err(|e| Broken::Harness(format!("compact flush_tail: {e}")))?;
 
                 let mut next_entries = model.current_slab_entries();
-                for entry in &compacted {
-                    let orig = model.wal_by_seq[entry.seq as usize].clone();
+                for entry in compacted.as_slice() {
+                    let orig = model.wal_by_seq[usize::try_from(entry.seq).unwrap()].clone();
                     next_entries.push((entry.slab_offset, orig));
                 }
 
                 let next_gen = sb.generation() + 1;
                 let tag = model.next_tag;
                 model.next_tag += 1;
+                let slab_count = crate::int::Cast::<usize, u64>::widen(next_entries.len());
                 model.record_gen_attempt(next_gen, next_entries);
 
                 let meta = MetaPayload {
                     watermark: next_wm,
                     slab_cursor: slab.cursor(),
-                    slab_count: model.gen_slabs[next_gen as usize].len() as u64,
+                    slab_count,
                     state_tag: tag,
                 };
                 let encoded = meta.encode();
@@ -555,12 +563,16 @@ fn wal_wrap_around_compaction_and_stale_tail_truncation() {
             next_id += 1;
             wal.append(&mut io, &rec).expect("append");
         }
-        let (compacted, next_wm) = wal.compact_to_slab(&mut io, &mut slab, System).expect("compact");
+        let erased = Erased::new(System);
+        let handle = erased.handle();
+        let result = with alloc = handle { wal.compact_to_slab(&mut io, &mut slab) };
+        let (compacted, next_wm) = result.expect("compact");
+        let compacted = LinearGuard::new(compacted, move |v| v.drop_with(handle));
         assert_eq!(compacted.len(), 5);
         slab.flush_tail(&mut io).expect("flush tail");
 
-        for (i, entry) in compacted.iter().enumerate() {
-            let id = round * 5 + i as u64 + 1;
+        for (i, entry) in compacted.as_slice().iter().enumerate() {
+            let id = round * 5 + crate::int::Cast::<usize, u64>::widen(i) + 1;
             all_expected.push((entry.slab_offset, make_record_bytes(id, 1500)));
         }
 

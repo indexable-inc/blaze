@@ -1,15 +1,27 @@
-extern crate std;
+use core::fmt::Write;
 
-use blaze_own::{DropWith, LinearGuard};
+use blaze_own::{DropWith, FixedString, LinearGuard, cap::String, testing::heap};
 
 use crate::{MdBlock, MdStyle, PreviewBody, PreviewDoc, PreviewLimits, TokenKind, build_preview};
 
-fn preview(name: &str, bytes: &[u8]) -> impl core::ops::Deref<Target = PreviewDoc> {
-    let heap = blaze_own::testing::heap().alloc();
-    let doc = with alloc = heap {
-        build_preview(name, bytes, bytes.len() as u64, PreviewLimits::SHIPPED)
+fn preview(name: &str, bytes: &[u8]) -> LinearGuard<PreviewDoc, fn(PreviewDoc)> {
+    let size = u64::try_from(bytes.len()).expect("fixture length");
+    let doc = with alloc = heap().alloc() {
+        build_preview(name, bytes, size, PreviewLimits::SHIPPED)
     };
-    LinearGuard::new(doc, move |doc| doc.drop_with(heap))
+    LinearGuard::new(doc, |doc| doc.drop_with(heap().alloc()))
+}
+
+fn repeated(unit: &str) -> LinearGuard<String, fn(String)> {
+    let mut text = LinearGuard::<String, fn(String)>::new(String::new(), |s| {
+        s.drop_with(heap().alloc())
+    });
+    with alloc = heap().alloc() {
+        for _ in 0..4096 {
+            text.try_push_str(unit).expect("fixture allocation");
+        }
+    };
+    text
 }
 
 #[test]
@@ -42,6 +54,30 @@ source = { virtual = "." }
 }
 
 #[test]
+fn lockfile_prefix_does_not_invent_workspace_packages() {
+    let heap = blaze_own::testing::heap().alloc();
+    for first in ["", "[[package]]\nname = \"done\"\nversion = \"1.0.0\"\n"] {
+        let mut prefix = FixedString::<128>::new();
+        write!(prefix, "{first}[[package]]\nname = \"remote\"\nsource = \"git+https://")
+            .expect("lockfile prefix fits");
+        let size = u64::try_from(prefix.len()).expect("fixture length") + 20;
+        let raw = with alloc = heap {
+            build_preview("Cargo.lock", prefix.as_bytes(), size, PreviewLimits::SHIPPED)
+        };
+        let doc = LinearGuard::new(raw, |doc| doc.drop_with(heap));
+        if first.is_empty() {
+            assert!(matches!(&doc.body, PreviewBody::Code { truncated: true, .. }));
+        } else {
+            let PreviewBody::Table(tbl) = &doc.body else { panic!("expected completed packages") };
+            assert_eq!(tbl.total_rows, 1);
+            assert_eq!(tbl.rows.len(), 1);
+            assert_eq!(tbl.rows[0][0].as_str(), "done");
+            assert!(tbl.subtitle.as_str().contains("partial"));
+        }
+    }
+}
+
+#[test]
 fn previews_markdown_as_rendered_blocks_with_inline_formatting() {
     let md = "# blaze\n\nFast **incremental** compiler with `zero` lag.\n\n- item one\n- item two\n\n```rust\nfn main() { let s = \"hi\"; }\n```\n";
     let doc = preview("README.md", md.as_bytes());
@@ -53,10 +89,52 @@ fn previews_markdown_as_rendered_blocks_with_inline_formatting() {
     assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeFence { .. })));
     let para = blocks.iter().find_map(|b| match b {
         MdBlock::Paragraph { spans, .. } => Some(spans),
-        _ => None,
+        MdBlock::Heading { .. } | MdBlock::Image { .. } | MdBlock::Bullet { .. }
+        | MdBlock::Quote { .. } | MdBlock::Alert { .. } | MdBlock::CodeFence { .. }
+        | MdBlock::Table(_) | MdBlock::Details { .. } | MdBlock::Rule | MdBlock::Blank => None,
     }).expect("paragraph");
     assert!(para.iter().any(|s| s.style == MdStyle::Bold && s.text.as_str() == "incremental"));
     assert!(para.iter().any(|s| s.style == MdStyle::Code && s.text.as_str() == "zero"));
+}
+
+#[test]
+fn preview_links_keep_labels_and_apply_html_url_policy() {
+    let md = "[local](/docs) [blocked](data:text/plain,x) <a href='file&#58;notes'>notes</a>\n\n![icon](file:icon)";
+    let doc = preview("README.md", md.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else {
+        panic!("expected markdown doc");
+    };
+    let MdBlock::Paragraph { spans, .. } = &blocks[0] else { panic!("expected paragraph") };
+    assert!(spans.iter().any(|s| s.text.as_str() == "local" && s.href.as_deref() == Some("/docs")));
+    for label in ["blocked", "notes"] {
+        assert!(spans.iter().any(|s| s.text.as_str() == label && s.href.is_none()));
+    }
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Image { src, alt, .. }
+        if src.as_str() == "#" && alt.as_str() == "icon")));
+}
+
+#[test]
+fn preview_destinations_follow_the_same_rules_in_markdown_and_html() {
+    let md = concat!(
+        "[docs](/docs?q=one&lang=en) [parent](../notes) [space](two words)\n\n",
+        "![logo](img/logo.png \"Logo\")\n\n",
+        "<p><a href=\"../notes\">other</a></p>\n\n",
+        "<img src=\"../logo.png\" alt=\"outside\">",
+    );
+    let doc = preview("README.md", md.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else {
+        panic!("expected rendered markdown");
+    };
+    let MdBlock::Paragraph { spans, .. } = &blocks[0] else { panic!("expected paragraph") };
+    assert_eq!(spans[0].href.as_deref(), Some("/docs?q=one&lang=en"));
+    for label in ["parent", "space", "other"] {
+        assert!(blocks.iter().any(|block| matches!(block, MdBlock::Paragraph { spans, .. }
+            if spans.iter().any(|span| span.text.as_str() == label && span.href.is_none()))));
+    }
+    for (label, expected) in [("logo", "img/logo.png"), ("outside", "#")] {
+        assert!(blocks.iter().any(|block| matches!(block, MdBlock::Image { src, alt, .. }
+            if alt.as_str() == label && src.as_str() == expected)));
+    }
 }
 
 #[test]
@@ -96,6 +174,52 @@ fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
         b,
         MdBlock::Table(t) if t.headers.len() == 3 && t.rows.len() == 1 && t.alignments.get(2) == Some(&crate::TextAlign::Right)
     )));
+}
+
+#[test]
+fn markdown_table_pipes_follow_backslash_parity() {
+    let text = r"| a\|b | c |
+|---|---|
+| x\\| y\|
+| **名\\\|字** | `a\|b` |";
+    let doc = preview("README.md", text.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else { panic!("expected markdown") };
+    let Some(MdBlock::Table(table)) = blocks.first() else { panic!("expected table") };
+    assert_eq!(table.headers.len(), 2);
+    assert_eq!(table.headers[0][0].text.as_str(), "a|b");
+    assert_eq!(table.headers[1][0].text.as_str(), "c");
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0].len(), 2);
+    assert_eq!(table.rows[0][0][0].text.as_str(), "x\\");
+    assert_eq!(table.rows[0][1][0].text.as_str(), "y|");
+    assert_eq!(table.rows[1][0][0].style, MdStyle::Bold);
+    assert_eq!(table.rows[1][0][0].text.as_str(), r"名\|字");
+    assert_eq!(table.rows[1][1][0].style, MdStyle::Code);
+    assert_eq!(table.rows[1][1][0].text.as_str(), "a|b");
+
+    // Unmatched or escaped backticks must not swallow subsequent table delimiters,
+    // and a lone `|` body row produces one empty cell.
+    let edge = "| `a | b |\n|---|---|\n| \\` | ok |\n|";
+    let doc = preview("README.md", edge.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else { panic!("expected markdown") };
+    let Some(MdBlock::Table(table)) = blocks.first() else { panic!("expected table") };
+    assert_eq!(table.headers.len(), 2);
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0].len(), 2);
+    assert_eq!(table.rows[1].len(), 1);
+}
+
+#[test]
+fn markdown_requires_one_alignment_per_header_cell() {
+    for separator in ["|---|", "|---|---|---|", "|---|::---|"] {
+        for header in ["| 名 | B |", r"| 名\|字 | B |"] {
+            let mut text = FixedString::<64>::new();
+            write!(text, "{header}\n{separator}\n| a | b |").expect("table fixture fits");
+            let doc = preview("README.md", text.as_bytes());
+            let PreviewBody::Markdown { blocks, .. } = &doc.body else { panic!("expected markdown") };
+            assert!(!blocks.iter().any(|block| matches!(block, MdBlock::Table(_))));
+        }
+    }
 }
 
 #[test]
@@ -151,7 +275,14 @@ fn previews_github_alerts_and_task_checkboxes() {
 fn shell_hash_mid_word_is_not_comment() {
     let sh = "nix run github:indexable-inc/blaze#life # actual comment\n";
     let alloc = blaze_own::testing::heap().alloc();
-    let raw = with alloc = alloc { crate::highlight_code(sh, "Shell", 8) };
+    let result = with alloc = alloc { crate::highlight_code(sh, "Shell", 8) };
+    let raw = match result {
+        Ok(lines) => lines,
+        Err(prefix) => {
+            prefix.value.drop_with_alloc_elems(alloc);
+            panic!("highlighting failed: {:?}", prefix.why);
+        }
+    };
     let lines = LinearGuard::new(raw, |lines| lines.drop_with_alloc_elems(alloc));
     assert_eq!(lines.len(), 1);
     assert!(!lines[0].spans.iter().any(|s| s.kind == TokenKind::Comment && s.text.as_str().contains("#life")));
@@ -159,18 +290,124 @@ fn shell_hash_mid_word_is_not_comment() {
 }
 
 #[test]
+fn fence_allocation_failure_keeps_only_complete_blocks() {
+    let source = "<!--intro-->```rust\nlet x = 1;\nlet y = 2;\n```\n```go\nfunc main() {}\n```";
+    blaze_own::testing::every_failure(&blaze_own::testing::TestHeap, |allocator| {
+        let erased = blaze_own::Erased::new(allocator);
+        let alloc = erased.handle();
+        let result = with alloc = alloc { crate::parse_markdown(source, 8) };
+        let (blocks, outcome) = match result {
+            Ok(blocks) => (blocks, Ok(())),
+            Err(prefix) => (prefix.value, Err(prefix.why)),
+        };
+        let blocks = LinearGuard::new(blocks, |v| v.drop_with_alloc_elems(alloc));
+        if outcome.is_ok() {
+            assert_eq!(blocks.len(), 2);
+        } else {
+            assert!(blocks.len() < 2);
+        }
+        if let Some(first) = blocks.first() {
+            assert!(matches!(first, MdBlock::CodeFence { lines, .. } if lines.len() == 2));
+        }
+        outcome
+    }).expect("all fence allocation failures must release partial output");
+}
+
+#[test]
+fn table_allocation_failures_release_rows_and_cells() {
+    let csv = b"key,value\nname,example\nlocale,en\n";
+    blaze_own::testing::every_failure(&blaze_own::testing::TestHeap, |allocator| {
+        let erased = blaze_own::Erased::new(allocator);
+        let alloc = erased.handle();
+        let sniff = blaze_sniff::sniff_file("example.csv", csv);
+        let size = u64::try_from(csv.len()).expect("fixture length");
+        let result = with alloc = alloc {
+            crate::try_build_preview(sniff, csv, size, PreviewLimits::SHIPPED)
+        };
+        let doc = LinearGuard::new(result?, |doc| doc.drop_with(alloc));
+        assert!(matches!(&doc.body, PreviewBody::Table(table) if table.rows.len() == 2));
+        Ok::<(), blaze_own::AllocFailure>(())
+    }).expect("refused CSV allocation");
+}
+
+#[test]
 fn unmatched_openers_preserve_text_and_allow_other_inline_styles() {
     let heap = blaze_own::testing::heap().alloc();
     for opener in ["[", "[x](", "<a>", "<a ", "<B>", "<code>"] {
-        let prefix = opener.repeat(4096);
-        let text = std::format!("{prefix}<strong>λ</strong>");
-        let raw = with alloc = heap { crate::markdown::parse_inline(&text) };
+        let mut text = repeated(opener);
+        let prefix_len = text.len();
+        let result = with alloc = heap {
+            text.try_push_str("<strong>λ</strong>").expect("fixture allocation");
+            crate::markdown::parse_inline(text.as_str())
+        };
+        let raw = result.expect("inline text allocation");
         let spans = LinearGuard::new(raw, |spans| spans.drop_with_alloc_elems(heap));
         assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].text.as_str(), prefix.as_str());
+        assert_eq!(spans[0].text.as_str(), &text.as_str()[..prefix_len]);
         assert_eq!(spans[0].style, MdStyle::Plain);
         assert_eq!(spans[1].text.as_str(), "λ");
         assert_eq!(spans[1].style, MdStyle::Bold);
+    }
+}
+
+#[test]
+fn manifest_previews_share_layout_and_keep_toml_value_types() {
+    let toml = r#"
+[package]
+name = "app"
+released = 2026-10-01
+tags = ["a", "b"]
+revision = -2
+ratio = 1.5
+publish = false
+[dependencies]
+local = { path = "../lib" }
+pinned = { version = "2" }
+shared = { workspace = true }
+"#;
+    let json = r#"{
+        "package": {"name":"app","released":"2026-10-01","tags":["a","b"],
+                    "revision":-2,"ratio":1.5,"publish":false},
+        "dependencies": {"local":{"path":"../lib"},"pinned":{"version":"2"},"shared":{"workspace":true}}
+    }"#;
+    for (name, text) in [("Cargo.toml", toml), ("package.json", json)] {
+        let doc = preview(name, text.as_bytes());
+        let PreviewBody::KeyValues(kv) = &doc.body else { panic!("expected manifest") };
+        assert!(kv.pairs.iter().map(|(_, value)| value.as_str()).eq([
+            "app", "2026-10-01", "[2 items]", "-2", "1.5", "false",
+        ]));
+        let table = kv.table.as_ref().expect("dependencies");
+        assert_eq!(table.total_rows, 3);
+        assert!(table.rows.iter().map(|row| row[1].as_str()).eq(["path: ../lib", "2", "workspace"]));
+    }
+}
+
+#[test]
+fn toml_dependency_cells_bound_retained_capacity() {
+    let heap = blaze_own::testing::heap().alloc();
+    let long = repeated("λ");
+    let mut text = LinearGuard::new(String::new(), |s| s.drop_with(heap));
+    with alloc = heap {
+        for part in [
+            "[dependencies]\na = { path = \"", long.as_str(),
+            "\" }\nb = { version = \"", long.as_str(), "\" }",
+        ] {
+            text.try_push_str(part).expect("manifest fixture allocation");
+        }
+    };
+    let size = u64::try_from(text.len()).expect("fixture length");
+    for (width, path, version) in [(0, "", ""), (3, "pa…", "λλ…"), (8, "path: λ…", "λλλλλλλ…")] {
+        let limits = PreviewLimits { max_cell_chars: width, ..PreviewLimits::SHIPPED };
+        let raw = with alloc = heap {
+            build_preview("Cargo.toml", text.as_bytes(), size, limits)
+        };
+        let doc = LinearGuard::new(raw, |doc| doc.drop_with(heap));
+        let PreviewBody::KeyValues(kv) = &doc.body else { panic!("expected manifest") };
+        let rows = &kv.table.as_ref().expect("dependencies").rows;
+        for (cell, expected) in [(&rows[0][1], path), (&rows[1][1], version)] {
+            assert_eq!(cell.as_str(), expected);
+            assert!(cell.capacity() < long.len());
+        }
     }
 }
 
@@ -181,6 +418,7 @@ fn release_nested_previews_and_rejected_tables() {
     let heap = erased.handle();
     for (name, text) in [
         ("README.md", "text\n| A | B |\n|---|---|\n| [x](y) | **z** |\n\n| bad |\n|---|X|"),
+        ("README.md", "| a\\|b | c |\n|---|---|\n| x\\\\| y\\|"),
         ("README.md", "<a href=\"url\">A &amp; B</a>\n\n```rust\nfn main() {}\n```"),
         ("index.html", "<table><tr><th>A</th></tr><tr><td>body</td></tr></table>"),
         ("data.csv", "one,two\n1,2"),
@@ -196,9 +434,8 @@ fn release_nested_previews_and_rejected_tables() {
             PreviewLimits { max_cols: 0, max_cell_chars: 2, ..PreviewLimits::SHIPPED },
             PreviewLimits { max_cell_chars: 3, max_lines: 1, ..PreviewLimits::SHIPPED },
         ] {
-            let doc = with alloc = heap {
-                build_preview(name, text.as_bytes(), text.len() as u64, limits)
-            };
+            let size = u64::try_from(text.len()).expect("fixture length");
+            let doc = with alloc = heap { build_preview(name, text.as_bytes(), size, limits) };
             doc.drop_with(heap);
             counting.assert_empty();
         }
@@ -210,14 +447,35 @@ fn sim_preview_never_panics_on_arbitrary_inputs() {
     use blaze_sim::{Config, check};
 
     check(Config::cases(120), |tape| {
-        let n = tape.int_in(0..=96, "len") as usize;
-        let mut buf = std::vec::Vec::with_capacity(n);
-        for _ in 0..n {
-            buf.push(tape.int_in(0..=255, "b") as u8);
+        let mut buf = [0_u8; 96];
+        let n = tape.int_in(0..=buf.len(), "len");
+        for byte in &mut buf[..n] {
+            *byte = tape.int_in(0..=u8::MAX, "b");
         }
         let names = ["uv.lock", "Cargo.toml", "README.md", "main.rs", "data.csv", "a.json", "bin"];
-        let name = names[tape.below(names.len() as u64, "name") as usize];
-        drop(preview(name, &buf));
-        Ok::<(), std::string::String>(())
+        let name = tape.pick(&names, "name").expect("nonempty fixture names");
+        drop(preview(name, &buf[..n]));
     });
+}
+
+#[test]
+fn table_previews_preserve_record_boundaries_and_integers() {
+    let csv = preview("rows.csv", b"name,note\r\n\"a,b\",\"one\n\"\"two\"\"\"\r\n");
+    let PreviewBody::Table(table) = &csv.body else { panic!("expected CSV table") };
+    assert_eq!(table.total_rows, 1);
+    assert_eq!(table.rows[0][0].as_str(), "a,b");
+    assert_eq!(table.rows[0][1].as_str(), "one\n\"two\"");
+
+    let json = preview("rows.json", br#"[{"id":18446744073709551615}]"#);
+    let PreviewBody::Table(table) = &json.body else { panic!("expected JSON table") };
+    assert_eq!(table.rows[0][0].as_str(), "18446744073709551615");
+
+    for (name, input) in [
+        ("rows.json", "[{\"id\":1},false]"),
+        ("rows.jsonl", "{\"id\":1}\ninvalid\n{\"id\":2}"),
+        ("rows.csv", "a,b\n1,\"unfinished"),
+    ] {
+        let doc = preview(name, input.as_bytes());
+        assert!(matches!(&doc.body, PreviewBody::Code { .. }));
+    }
 }

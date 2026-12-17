@@ -35,6 +35,7 @@ mod builtin;
 // The cell core (bottom.md section 6): the names records' one writer.
 pub mod cell_key;
 mod cells;
+pub mod compact_index;
 pub mod crate_env;
 pub mod crate_scope;
 pub mod expansions;
@@ -118,7 +119,7 @@ pub fn cells_count<'a, F: ScopeFacts>(
     for r in c.results() {
         visit(r);
     }
-    Ok(cells::CellRun { stats: c.stats, load_ns: t1 - t0, run_ns: t2 - t1, probe_centi_ns: c.probe_cost(now) })
+    Ok(cells::CellRun { stats: c.stats, load_ns: t1.saturating_sub(t0), run_ns: t2.saturating_sub(t1), probe_centi_ns: c.probe_cost(now) })
 }
 pub use read::{NameAnswer, Read};
 pub use scope::Resolved;

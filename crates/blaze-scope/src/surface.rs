@@ -32,18 +32,20 @@
 
 #![blaze::sans_io]
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
+use blaze_hash::HashSet;
 use blaze_zir::body_paths::{InputMark, UseBinding, WrittenPath, call_path, input_mark, item_name, macro_rules_parts, use_bindings};
-use blaze_zir::nested::{Block, MacroEffect, Nested, NestedCall, NestedKind, scan};
+use blaze_zir::nested::{MacroEffect, Nested, NestedCall, NestedKind, scan};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
+use blaze_own::{Alloc, Int};
 use blaze_surface::{Namespace, PathKind, Range};
 
 use crate::guarded::GuardedVec;
 use crate::macro_effect::{EffectNames, Effects, builtin_effect};
-use crate::task::{MacroBody, MacroSrc};
+use crate::task::{MacroBody, MacroSrc, unraw};
 
 /// The finished module names the surface pass reads, beyond what [`EffectNames`] reads.
 pub trait BodyNames<'a>: EffectNames<'a> {
@@ -51,6 +53,19 @@ pub trait BodyNames<'a>: EffectNames<'a> {
     /// read in the finished names: the module's textual scope, its items and imports, the
     /// preludes (the macro namespace for the last segment). `None`: it names nothing.
     fn macro_in(&self, module: ItemKey, kind: PathKind, segments: &[&'a str]) -> Option<ItemKey>;
+    /// Textual prefix at this body. A world with no textual macros needs no prefix.
+    fn body_cut(&self, _body: BodyAt, _text: &'a str, _alloc: Alloc<'_>) -> Option<u32> {
+        None
+    }
+    /// Textual prefix at a known owner, including an impl or trait that owns a member.
+    /// A missing owner stays unplaced: a same-named free item cannot place a member.
+    fn owner_cut(&self, _module: ItemKey, _owner: ItemKey) -> Option<u32> {
+        None
+    }
+    /// Resolve a call in the body, as distinct from a path in an import.
+    fn macro_in_body(&self, module: ItemKey, _cut: Option<u32>, kind: PathKind, segments: &[&'a str]) -> Result<Option<ItemKey>, crate::names::PathError> {
+        Ok(self.macro_in(module, kind, segments))
+    }
     /// The module (or enum, or crate root) the path names when written in `module`, in the
     /// type namespace: a block glob's source. `None`: it names no module.
     fn module_in(&self, module: ItemKey, kind: PathKind, segments: &[&'a str]) -> Option<ItemKey>;
@@ -94,6 +109,43 @@ impl BlockScopes {
 pub struct BodyAt {
     pub range: Range,
     pub module: ItemKey,
+}
+
+/// Where a body's module-level textual macro scope ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyPlacement {
+    /// Ask the names to place the body by its range and text.
+    Unplaced,
+    /// Ask for the prefix of the enclosing item by identity.
+    Owner(ItemKey),
+    /// The caller already knows the prefix.
+    Cut(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedBodyAt {
+    pub body: BodyAt,
+    pub placement: BodyPlacement,
+}
+
+impl BodyAt {
+    pub fn placed(self) -> PlacedBodyAt {
+        PlacedBodyAt { body: self, placement: BodyPlacement::Unplaced }
+    }
+
+    pub fn with_owner(self, owner: ItemKey) -> PlacedBodyAt {
+        PlacedBodyAt { body: self, placement: BodyPlacement::Owner(owner) }
+    }
+
+    pub fn with_cut(self, cut: u32) -> PlacedBodyAt {
+        PlacedBodyAt { body: self, placement: BodyPlacement::Cut(cut) }
+    }
+}
+
+impl From<BodyAt> for PlacedBodyAt {
+    fn from(body: BodyAt) -> Self {
+        body.placed()
+    }
 }
 
 /// What in a call's input made its body a surface body.
@@ -150,7 +202,7 @@ pub struct FileSurface<'o> {
 impl FileSurface<'_> {
     /// Whether body `body` (its index among the bodies given) is a surface body.
     pub fn is_surface(&self, body: u32) -> bool {
-        self.rows.iter().any(|r| r.body == body)
+        self.rows.binary_search_by_key(&body, |r| r.body).is_ok()
     }
 
     /// The digest of the read list: with [`surface_key`], what the record is checked by.
@@ -166,12 +218,27 @@ impl FileSurface<'_> {
 /// The key of a text's surface record (rule 65, from text, before the work): the crate's root,
 /// followed by the bytes and module of each body in order.
 pub fn surface_key(root: ItemKey, text: &str, bodies: &[BodyAt]) -> ContentId {
-    let mut h = Hasher::new("blaze-scope surface record 2");
-    h.update(&root.0.0).update(&(bodies.len() as u64).to_le_bytes());
-    for b in bodies {
+    key_for(root, text, bodies.iter().map(|&b| (b, None)), Hasher::new("blaze-scope surface record 4"))
+}
+
+/// The key for [`file_surface_placed`]. Owner identities are inputs, their resolved
+/// prefixes are reads. A supplied cut is itself an input.
+pub fn surface_key_placed(root: ItemKey, text: &str, bodies: &[PlacedBodyAt]) -> ContentId {
+    key_for(root, text, bodies.iter().map(|b| (b.body, Some(b.placement))), Hasher::new("blaze-scope placed surface record 1"))
+}
+
+fn key_for(root: ItemKey, text: &str, bodies: impl ExactSizeIterator<Item = (BodyAt, Option<BodyPlacement>)>, mut h: Hasher) -> ContentId {
+    h.update(&root.0.0).update(&bodies.len().widen_to::<u64>().to_le_bytes());
+    for (b, placement) in bodies {
         h.update(&b.module.0.0);
-        if let Some(own) = text.get(b.range.start as usize..b.range.end as usize) {
-            h.update(&[1]).update(&(own.len() as u64).to_le_bytes()).update(own.as_bytes());
+        match placement {
+            None => {}
+            Some(BodyPlacement::Unplaced) => { h.update(&[0]); }
+            Some(BodyPlacement::Owner(owner)) => { h.update(&[1]).update(&owner.0.0); }
+            Some(BodyPlacement::Cut(cut)) => { h.update(&[2]).update(&cut.to_le_bytes()); }
+        }
+        if let Some(own) = b.range.get(text) {
+            h.update(&[1]).part(own.as_bytes());
         } else {
             // An unreadable range is part of the resulting diagnostic.
             h.update(&[0]).update(&b.range.start.to_le_bytes()).update(&b.range.end.to_le_bytes());
@@ -201,17 +268,41 @@ pub const MAX_USE_DEPTH: u32 = 16;
 /// root module of the text's crate (what a body `macro_rules!`'s `$crate` names). Scratch and
 /// the record are in `alloc`.
 pub fn file_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'a str, bodies: &[BodyAt], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
-    let logged = Logged { names, reads: RefCell::new(GuardedVec::new_in(alloc)) };
+    walk_surface(names, root, text, bodies, plant, alloc)
+}
+
+/// Like [`file_surface`], using the caller's owner or textual prefix when available.
+pub fn file_surface_placed<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'a str, bodies: &[PlacedBodyAt], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
+    walk_surface(names, root, text, bodies, plant, alloc)
+}
+
+fn walk_surface<'a, 'o, N: BodyNames<'a>, B: Copy + Into<PlacedBodyAt>>(names: &N, root: ItemKey, text: &'a str, bodies: &[B], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
+    let logged = Logged {
+        names,
+        reads: RefCell::new(GuardedVec::new_in(alloc)),
+        sources: RefCell::new(HashSet::new_in(alloc)),
+    };
     let mut rows: GuardedVec<'o, SurfaceRow> = GuardedVec::new_in(alloc);
     {
-        let mut pass = Pass { names: &logged, root, effects: Effects::new_in(alloc), plant, alloc, module: root };
-        for (i, b) in bodies.iter().enumerate() {
+        let mut pass = Pass { names: &logged, root, effects: Effects::new_in(alloc), plant, alloc, module: root, cut: None };
+        for (i, &input) in bodies.iter().enumerate() {
+            let PlacedBodyAt { body: b, placement } = input.into();
             let body = u32::try_from(i).unwrap_or(u32::MAX);
-            let Some(own) = text.get(b.range.start as usize..b.range.end as usize) else {
+            let Some(own) = b.range.get(text) else {
                 rows.push(SurfaceRow { body, why: SurfaceWhy::NotRead { call: b.range } });
                 continue;
             };
             pass.module = b.module;
+            pass.cut = if own.contains('!') {
+                match placement {
+                    BodyPlacement::Unplaced => logged.note_cut(b.module, None, body, names.body_cut(b, own, alloc)),
+                    BodyPlacement::Owner(owner) => logged.note_cut(b.module, Some(owner), body, names.owner_cut(b.module, owner)),
+                    // The explicit prefix is already part of surface_key_placed.
+                    BodyPlacement::Cut(cut) => Some(cut),
+                }
+            } else {
+                None
+            };
             if let Some(why) = pass.body(own) {
                 rows.push(SurfaceRow { body, why });
             }
@@ -227,6 +318,7 @@ pub fn file_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'
 struct Logged<'r, 'o, N> {
     names: &'r N,
     reads: RefCell<GuardedVec<'o, SurfaceRead>>,
+    sources: RefCell<HashSet<ItemKey, Alloc<'o>>>,
 }
 
 const NONE: [u8; 32] = [0; 32];
@@ -284,6 +376,21 @@ fn source_bytes(src: Option<MacroSrc<'_>>) -> [u8; 32] {
 const SURFACE_READ_DOMAIN: &str = "blaze-scope surface read 1";
 
 impl<'o, N> Logged<'_, 'o, N> {
+    /// Keep each body's prefix distinct when sorting and deduplicating reads.
+    fn note_cut(&self, module: ItemKey, owner: Option<ItemKey>, body: u32, cut: Option<u32>) -> Option<u32> {
+        let mut h = Hasher::new(SURFACE_READ_DOMAIN);
+        match owner {
+            None => h.update(b"body cut").update(&module.0.0),
+            Some(owner) => h.update(b"owner cut").update(&module.0.0).update(&owner.0.0),
+        };
+        h.update(&body.to_le_bytes());
+        let mut answer = NONE;
+        answer[..4].copy_from_slice(&cut.unwrap_or(u32::MAX).to_le_bytes());
+        answer[4] = u8::from(cut == Some(u32::MAX));
+        self.note(&h, answer);
+        cut
+    }
+
     fn note(&self, h: &Hasher, answer: [u8; 32]) {
         self.reads.borrow_mut().push(SurfaceRead { question: h.finish().0, answer });
     }
@@ -317,6 +424,11 @@ impl<'a, N: BodyNames<'a>> EffectNames<'a> for Logged<'_, '_, N> {
 
     fn source(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
         let answer = self.names.source(def);
+        // A finished definition is immutable. Hash a long transcriber only
+        // once even when every call in the file names it.
+        if answer.is_some() && !self.sources.borrow_mut().insert(def) {
+            return answer;
+        }
         let mut h = Hasher::new(SURFACE_READ_DOMAIN);
         h.update(b"source").update(&def.0.0);
         self.note(&h, source_bytes(answer));
@@ -335,6 +447,20 @@ impl<'a, N: BodyNames<'a>> EffectNames<'a> for Logged<'_, '_, N> {
 }
 
 impl<'a, N: BodyNames<'a>> BodyNames<'a> for Logged<'_, '_, N> {
+    fn macro_in_body(&self, module: ItemKey, cut: Option<u32>, kind: PathKind, segments: &[&'a str]) -> Result<Option<ItemKey>, crate::names::PathError> {
+        let answer = self.names.macro_in_body(module, cut, kind, segments);
+        let mut h = Self::path_question(b"body macro", module, kind, segments);
+        h.update(&cut.unwrap_or(u32::MAX).to_le_bytes());
+        if cut == Some(u32::MAX) {
+            h.update(&[1]);
+        }
+        self.note(&h, match answer {
+            Ok(key) => key_bytes(key),
+            Err(_) => [0xff; 32],
+        });
+        answer
+    }
+
     fn macro_in(&self, module: ItemKey, kind: PathKind, segments: &[&'a str]) -> Option<ItemKey> {
         let answer = self.names.macro_in(module, kind, segments);
         self.note(&Self::path_question(b"macro", module, kind, segments), key_bytes(answer));
@@ -354,6 +480,7 @@ impl<'a, N: BodyNames<'a>> BodyNames<'a> for Logged<'_, '_, N> {
 struct Frame<'t, 'n, 's> {
     text: &'t str,
     nested: &'n Nested<'s>,
+    locals: &'n Locals<'t, 's>,
     /// The offset of `text` in the body's text.
     offset: u32,
     outer: (u32, u32),
@@ -363,23 +490,150 @@ struct Frame<'t, 'n, 's> {
 #[derive(Clone, Copy)]
 struct At {
     frame: usize,
-    block: u32,
+    /// A signature call is outside all blocks of this frame.
+    block: Option<u32>,
     pos: u32,
 }
 
-/// The blocks from `block` out to the frame's outermost, `block` first.
-fn chain(blocks: &[Block], block: u32) -> impl Iterator<Item = u32> + '_ {
-    let mut next = Some(block);
-    core::iter::from_fn(move || {
-        let b = next?;
-        // A block's parent is written before it (rule 18: at most one step per block).
-        next = blocks.get(b as usize).and_then(|blk| blk.parent).filter(|&p| p < b);
-        Some(b)
-    })
+/// A separate lexical history per spelling and namespace. Globs and unread
+/// items can affect any spelling, so each has a history of its own.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LocalName<'t> {
+    Rule(&'t str),
+    Macro(&'t str),
+    Type(&'t str),
+    Glob,
+    Unread,
 }
 
 fn item_text<'t>(text: &'t str, range: Range) -> Option<&'t str> {
-    text.get(range.start as usize..range.end as usize)
+    range.get(text)
+}
+
+/// Index each frame once. Re-lexing all local items for every call makes a
+/// block with N imports and N calls quadratic even when every name is unique.
+struct Locals<'t, 's> {
+    rules: GuardedVec<'s, LocalRule<'t>>,
+    names: GuardedVec<'s, (u32, &'t str, Local)>,
+    paths: GuardedVec<'s, WrittenPath<'t>>,
+    unread: GuardedVec<'s, u32>,
+    active: GuardedVec<'s, (LocalName<'t>, u32, Option<u32>)>,
+}
+
+struct LocalRule<'t> {
+    block: u32,
+    name: &'t str,
+    range: Range,
+    text: &'t str,
+    effect: Cell<Option<MacroEffect>>,
+}
+
+#[derive(Clone, Copy)]
+enum Local {
+    Type,
+    Macro,
+    Import(usize),
+}
+
+impl<'t, 's> Locals<'t, 's> {
+    fn index(text: &'t str, nested: &Nested<'_>, alloc: Alloc<'s>) -> Self {
+        let mut out = Self {
+            rules: GuardedVec::new_in(alloc),
+            names: GuardedVec::new_in(alloc),
+            paths: GuardedVec::new_in(alloc),
+            unread: GuardedVec::new_in(alloc),
+            active: GuardedVec::new_in(alloc),
+        };
+        for item in nested.items.iter() {
+            let b = item.block;
+            let Some(own) = item_text(text, item.range) else {
+                out.unread.push(b);
+                continue;
+            };
+            // Without the cfg environment an attributed definition or import
+            // cannot prove that it shadows another macro.
+            let attributed = own.trim_start().starts_with('#');
+            match item.kind {
+                NestedKind::MacroRules => {
+                    if let Some((name, rules)) = macro_rules_parts(own, alloc).filter(|_| !attributed) {
+                        out.rules.push(LocalRule {
+                            block: b, name: unraw(name), range: item.range, text: rules, effect: Cell::new(None),
+                        });
+                    } else {
+                        out.unread.push(b);
+                    }
+                }
+                NestedKind::Use | NestedKind::ExternCrate => {
+                    if attributed || !use_bindings(own, item.kind, alloc, &mut |u: UseBinding<'t>| {
+                        let index = out.paths.len();
+                        out.paths.push(u.path);
+                        out.names.push((b, u.binds.map_or("", unraw), Local::Import(index)));
+                    }) {
+                        out.unread.push(b);
+                    }
+                }
+                NestedKind::Macro | NestedKind::Mod | NestedKind::Struct | NestedKind::Enum
+                | NestedKind::Union | NestedKind::Trait | NestedKind::TypeAlias => {
+                    let local = if item.kind == NestedKind::Macro { Local::Macro } else { Local::Type };
+                    match item_name(own, item.kind, alloc) {
+                        Some(name) => out.names.push((b, unraw(name), local)),
+                        None => out.unread.push(b),
+                    }
+                }
+                NestedKind::Impl | NestedKind::ExternBlock | NestedKind::Fn | NestedKind::Const | NestedKind::Static => {}
+            }
+        }
+        out.rules.sort_unstable_by_key(|r| (r.block, r.name, r.range.end));
+        out.names.sort_unstable_by_key(|r| (r.0, r.1));
+        out.unread.sort_unstable();
+        // Each declaration enters and leaves exactly once per namespace.
+        // Block numbers increase inward. Textual definitions enter at their
+        // end, path bindings at the opening brace (even for a later use).
+        let mut add = |name: LocalName<'t>, b: u32, from: Option<u32>| {
+            let block = &nested.blocks[idx(b)];
+            out.active.push((name, from.unwrap_or(block.open), Some(b)));
+            out.active.push((name, block.close, None));
+        };
+        for rule in out.rules.iter() {
+            add(LocalName::Rule(rule.name), rule.block, Some(rule.range.end));
+        }
+        for &(b, name, local) in out.names.iter() {
+            match local {
+                Local::Macro => add(LocalName::Macro(name), b, None),
+                Local::Type => add(LocalName::Type(name), b, None),
+                Local::Import(_) if name.is_empty() => add(LocalName::Glob, b, None),
+                Local::Import(_) => {
+                    add(LocalName::Macro(name), b, None);
+                    add(LocalName::Type(name), b, None);
+                }
+            }
+        }
+        for &b in out.unread.iter() {
+            add(LocalName::Unread, b, None);
+        }
+        out.active.sort_unstable();
+        let mut stack = GuardedVec::new_in(alloc);
+        for (_, _, current) in out.active.iter_mut() {
+            if let Some(b) = *current {
+                stack.push(b);
+            } else {
+                stack.pop();
+                *current = stack.last().copied();
+            }
+        }
+        out
+    }
+
+    fn nearest(&self, name: LocalName<'_>, pos: u32) -> Option<u32> {
+        let end = self.active.partition_point(|r| (r.0, r.1) <= (name, pos));
+        self.active[..end].last().filter(|r| r.0 == name).and_then(|r| r.2)
+    }
+
+    fn bindings(&self, block: u32, name: &str) -> &[(u32, &'t str, Local)] {
+        let start = self.names.partition_point(|r| (r.0, r.1) < (block, name));
+        let end = self.names.partition_point(|r| (r.0, r.1) <= (block, name));
+        &self.names[start..end]
+    }
 }
 
 struct Pass<'p, 'r, 'o, N> {
@@ -390,6 +644,7 @@ struct Pass<'p, 'r, 'o, N> {
     alloc: Alloc<'o>,
     /// The module of the body being read.
     module: ItemKey,
+    cut: Option<u32>,
 }
 
 impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
@@ -408,13 +663,15 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
         struct OwnedFrame<'a, 'o> {
             text: &'a str,
             nested: Nested<'o>,
+            locals: Locals<'a, 'o>,
             offset: u32,
             outer: (u32, u32),
             next_item: usize,
             calls_done: bool,
         }
         let mut owned = GuardedVec::new_in(self.alloc);
-        owned.push(OwnedFrame { text, nested, offset: 0, outer: (0, 0), next_item: 0, calls_done: false });
+        let locals = Locals::index(text, &nested, self.alloc);
+        owned.push(OwnedFrame { text, nested, locals, offset: 0, outer: (0, 0), next_item: 0, calls_done: false });
         loop {
             let Some(here) = owned.len().checked_sub(1) else {
                 return None;
@@ -423,13 +680,17 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
                 top.calls_done = true;
                 let mut views: blaze_own::FixedVec<Frame<'a, '_, 'o>, MAX_FRAMES> = blaze_own::FixedVec::new();
                 for f in owned.iter() {
-                    let _ = views.push(Frame { text: f.text, nested: &f.nested, offset: f.offset, outer: f.outer });
+                    let view = Frame { text: f.text, nested: &f.nested, locals: &f.locals, offset: f.offset, outer: f.outer };
+                    if views.push(view).is_err() {
+                        return Some(SurfaceWhy::Deep { call: Range::new(f.offset, f.offset) });
+                    }
                 }
-                if let Some(&f) = views.as_slice().get(here) {
-                    for call in f.nested.calls.iter() {
-                        if let Some(why) = self.call(views.as_slice(), here, call) {
-                            return Some(why);
-                        }
+                let nested = views.as_slice()[here].nested;
+                let heads = nested.head_calls.iter().map(|call| (None, call));
+                let blocks = nested.calls.iter().map(|call| (Some(call.block), call));
+                for (block, call) in heads.chain(blocks) {
+                    if let Some(why) = self.call(views.as_slice(), here, block, call) {
+                        return Some(why);
                     }
                 }
             }
@@ -449,6 +710,10 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
                         continue;
                     }
                     let at = Range::new(top.offset + item.range.start, top.offset + item.range.end);
+                    if item.kind == NestedKind::Mod {
+                        // A named child module has its own path scope.
+                        return Some(SurfaceWhy::NotRead { call: at });
+                    }
                     if owned_len >= MAX_FRAMES {
                         return Some(SurfaceWhy::Deep { call: at });
                     }
@@ -458,6 +723,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
                     }
                     next_frame = Some(OwnedFrame {
                         text: own,
+                        locals: Locals::index(own, &inner, self.alloc),
                         nested: inner,
                         offset: top.offset + item.range.start,
                         outer: (item.block, item.range.start),
@@ -476,14 +742,14 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
     }
 
     /// Why the call `call` of frame `here` makes the body a surface body.
-    fn call(&mut self, frames: &[Frame<'a, '_, '_>], here: usize, call: &NestedCall) -> Option<SurfaceWhy> {
-        let &f = frames.get(here)?;
+    fn call(&mut self, frames: &[Frame<'a, '_, '_>], here: usize, block: Option<u32>, call: &NestedCall) -> Option<SurfaceWhy> {
+        let f = frames[here];
         let range = Range::new(f.offset + call.range.start, f.offset + call.range.end);
         let Some((path, inert)) = call_path(f.text, call, self.alloc) else { return Some(SurfaceWhy::NotRead { call: range }) };
         if !inert {
             return Some(SurfaceWhy::NotRead { call: range });
         }
-        let at = At { frame: here, block: call.block, pos: call.range.start };
+        let at = At { frame: here, block, pos: call.range.start };
         let effect = self.effect_at(frames, at, path);
         if effect.emits_surface {
             return Some(SurfaceWhy::Emits { call: range });
@@ -528,25 +794,37 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
         if path.kind != PathKind::Plain {
             // `crate::`, `self::`, `super::`, `::`: a block is no module, so these are read at
             // the body's module (the Reference, "Paths", "Path qualifiers").
-            return self.def_effect(self.names.macro_in(self.module, path.kind, segments));
+            return self.module_effect(path, MacroEffect::ANY);
         }
         let single = segments.len() == 1;
-        if single {
-            if let Some((key, rules)) = self.textual(frames, at, first) {
-                let Some(rules) = rules else { return MacroEffect::ANY };
-                let root = self.root;
-                let scratch = self.alloc;
-                return self.effects.of_local(self.names, key, root, rules, scratch);
+        if single && depth == 0 {
+            if let Some(effect) = self.textual(frames, at, first) {
+                return effect;
             }
         }
         // Path-based: each block around the call, innermost first, through the frames.
         let mut found: Option<MacroEffect> = None;
         let mut point = Some(at);
+        let name = if single { LocalName::Macro(unraw(first)) } else { LocalName::Type(unraw(first)) };
+        let mut misses = 0;
         while let Some(p) = point {
             let Some(&f) = frames.get(p.frame) else { break };
-            for b in chain(&f.nested.blocks, p.block) {
+            let mut block = p.block;
+            while let Some(start) = block {
+                let pos = f.nested.blocks[idx(start)].open;
+                let named = f.locals.nearest(name, pos);
+                let glob = f.locals.nearest(LocalName::Glob, pos);
+                let Some(b) = named.max(glob).max(f.locals.nearest(LocalName::Unread, pos)) else { break };
                 match self.block_binding(frames, p.frame, b, path, single, depth) {
-                    Binding::None => {}
+                    Binding::None => {
+                        // Only a glob that does not supply this name can miss.
+                        // Bound repeated misses just like chained imports.
+                        misses += 1;
+                        if misses > MAX_USE_DEPTH {
+                            return MacroEffect::ANY;
+                        }
+                        block = f.nested.blocks[idx(b)].parent;
+                    }
                     Binding::Some(effect) => {
                         found = Some(effect);
                         break;
@@ -556,25 +834,29 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
             if found.is_some() {
                 break;
             }
-            point = (p.frame > 0).then(|| At { frame: p.frame - 1, block: f.outer.0, pos: f.outer.1 });
+            point = (p.frame > 0).then(|| At { frame: p.frame - 1, block: Some(f.outer.0), pos: f.outer.1 });
         }
         match found {
             // A one-segment name bound in a block may still be read in the module's textual
             // scope first (a `macro_rules!` before the fn): both readings, joined.
-            Some(effect) if single => {
-                let module = self.macro_in_module(path);
-                effect.or(if module.is_some() { self.def_effect(module) } else { MacroEffect::NONE })
+            Some(effect) if single && depth == 0 => {
+                effect.or(self.module_effect(path, MacroEffect::NONE))
             }
             Some(effect) => effect,
-            None => {
-                let module = self.macro_in_module(path);
+            None if single && depth > 0 => {
+                let module = self.names.macro_in(self.module, PathKind::SelfMod, segments);
                 self.def_effect(module)
             }
+            None => self.module_effect(path, MacroEffect::ANY),
         }
     }
 
-    fn macro_in_module(&self, path: WrittenPath<'a>) -> Option<ItemKey> {
-        self.names.macro_in(self.module, path.kind, path.segments())
+    fn module_effect(&mut self, path: WrittenPath<'a>, absent: MacroEffect) -> MacroEffect {
+        match self.names.macro_in_body(self.module, self.cut, path.kind, path.segments()) {
+            Ok(Some(def)) => self.def_effect(Some(def)),
+            Ok(None) => absent,
+            Err(_) => MacroEffect::ANY,
+        }
     }
 
     /// A definition's effect; nothing named, or no source, is [`MacroEffect::ANY`].
@@ -587,121 +869,86 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
 
     /// The body's own `macro_rules!` named `name` in textual scope at `at`: the one written
     /// last before it in a block around it, through the frames (a local item's text sees the
-    /// definitions before the item). Its key (for the walk's cycle cut only) and its rules.
-    fn textual(&self, frames: &[Frame<'a, '_, '_>], at: At, name: &str) -> Option<(ItemKey, Option<&'a str>)> {
+    /// definitions before the item). Cache its effect for the life of this frame.
+    fn textual(&mut self, frames: &[Frame<'a, '_, '_>], at: At, name: &str) -> Option<MacroEffect> {
+        let name = unraw(name);
         let mut point = Some(at);
         while let Some(p) = point {
-            let Some(&f) = frames.get(p.frame) else { break };
-            let mut best: Option<(u32, Option<&'a str>)> = None;
-            for b in chain(&f.nested.blocks, p.block) {
-                for item in f.nested.items.iter().filter(|i| i.block == b && i.kind == NestedKind::MacroRules && i.range.end <= p.pos) {
-                    // A `macro_rules!` whose name is not read may be this one: its rules are
-                    // `None`, "anything", never skipped (rule 3).
-                    let (n, rules) = match item_text(f.text, item.range).and_then(|own| macro_rules_parts(own, self.alloc)) {
-                        Some((n, rules)) => (Some(n), Some(rules)),
-                        None => (None, None),
-                    };
-                    if n.is_none_or(|n| n == name) && best.is_none_or(|(s, _)| s < item.range.start) {
-                        best = Some((item.range.start, rules));
+            let &f = frames.get(p.frame)?;
+            let nearest = p.block.and_then(|_| {
+                f.locals.nearest(LocalName::Rule(name), p.pos).max(f.locals.nearest(LocalName::Unread, p.pos))
+            });
+            if let Some(b) = nearest {
+                if f.locals.unread.binary_search(&b).is_ok() {
+                    return Some(MacroEffect::ANY);
+                }
+                let rules = &f.locals.rules;
+                let end = rules.partition_point(|r| (r.block, r.name, r.range.end) <= (b, name, p.pos));
+                if let Some(rule) = rules[..end].last().filter(|r| (r.block, r.name) == (b, name)) {
+                    if let Some(effect) = rule.effect.get() {
+                        return Some(effect);
                     }
+                    let mut h = Hasher::new("blaze-scope surface local macro 1");
+                    h.update(&self.module.0.0).update(&(f.offset + rule.range.start).to_le_bytes()).update(rule.text.as_bytes());
+                    let effect = self.effects.of_local(self.names, ItemKey(h.finish()), self.root, rule.text, self.alloc);
+                    rule.effect.set(Some(effect));
+                    return Some(effect);
                 }
             }
-            if let Some((start, rules)) = best {
-                let mut h = Hasher::new("blaze-scope surface local macro 1");
-                h.update(&self.module.0.0).update(&(f.offset + start).to_le_bytes()).update(rules.unwrap_or("").as_bytes());
-                return Some((ItemKey(h.finish()), rules));
-            }
-            point = (p.frame > 0).then(|| At { frame: p.frame - 1, block: f.outer.0, pos: f.outer.1 });
+            point = (p.frame > 0).then(|| At { frame: p.frame - 1, block: Some(f.outer.0), pos: f.outer.1 });
         }
         None
     }
 
-    /// What block `b` of frame `fi` binds `path`'s first segment to: its items and named
-    /// imports, then its globs.
+    /// Imports resolve by path, even when the imported name has one segment.
+    /// A textual rule at the use site does not participate in import resolution.
     fn block_binding(&mut self, frames: &[Frame<'a, '_, '_>], fi: usize, b: u32, path: WrittenPath<'a>, single: bool, depth: u32) -> Binding {
-        let Some(&f) = frames.get(fi) else { return Binding::None };
-        let first = path.segments()[0];
-        let mut globs = GuardedVec::new_in(self.alloc);
-        let mut named: Option<(WrittenPath<'a>, u32)> = None;
-        for item in f.nested.items.iter().filter(|i| i.block == b) {
-            let Some(own) = item_text(f.text, item.range) else { return Binding::Some(MacroEffect::ANY) };
-            match item.kind {
-                NestedKind::Use | NestedKind::ExternCrate => {
-                    let start = item.range.start;
-                    let whole = use_bindings(own, item.kind, self.alloc, &mut |u: UseBinding<'a>| match u.binds {
-                        Some(n) if n == first => named = Some((u.path, start)),
-                        Some(_) => {}
-                        None => globs.push((u.path, start)),
-                    });
-                    // A `use` not read may bind any name.
-                    if !whole {
+        let locals = frames[fi].locals;
+        if locals.unread.binary_search(&b).is_ok() {
+            return Binding::Some(MacroEffect::ANY);
+        }
+        let first = unraw(path.segments()[0]);
+        let mut named = None;
+        for &(_, _, local) in locals.bindings(b, first) {
+            match local {
+                Local::Macro if single => return Binding::Some(MacroEffect::ANY),
+                Local::Type if !single => return Binding::Some(MacroEffect::ANY),
+                Local::Macro | Local::Type => {}
+                Local::Import(index) => {
+                    if named.is_some() {
+                        // Distinct namespaces may bind the same spelling. Only the
+                        // full scope solver can decide which import supplies it.
                         return Binding::Some(MacroEffect::ANY);
                     }
+                    named = Some(index);
                 }
-                // A `macro` (path-based) of the name, or a type or module the path goes
-                // through: a block item, which only the body's own scope solves.
-                NestedKind::Macro if single => {
-                    if item_name(own, item.kind, self.alloc).is_none_or(|n| n == first) {
-                        return Binding::Some(MacroEffect::ANY);
-                    }
-                }
-                NestedKind::Mod | NestedKind::Struct | NestedKind::Enum | NestedKind::Union | NestedKind::Trait | NestedKind::TypeAlias if !single => {
-                    if item_name(own, item.kind, self.alloc).is_none_or(|n| n == first) {
-                        return Binding::Some(MacroEffect::ANY);
-                    }
-                }
-                _ => {}
             }
         }
-        if let Some((target, start)) = named {
-            let Some(through) = path.through(&target) else { return Binding::Some(MacroEffect::ANY) };
-            // The `use`'s own path is read from its block (2018: a block's names first).
-            let at = At { frame: fi, block: b, pos: start };
+        if let Some(index) = named {
+            let Some(through) = path.through(&locals.paths[index]) else { return Binding::Some(MacroEffect::ANY) };
+            let at = At { frame: fi, block: Some(b), pos: 0 };
             return Binding::Some(self.effect_of(frames, at, through, depth + 1));
         }
-        for &(glob, _) in globs.iter() {
-            // A glob whose path starts at a block's name: only the body's own scope solves it.
-            let module = if glob.kind == PathKind::Plain && self.bound_in_blocks(frames, fi, b, glob.segments().first().copied()) {
-                None
-            } else {
-                self.names.module_in(self.module, glob.kind, glob.segments())
-            };
-            let Some(module) = module else { return Binding::Some(MacroEffect::ANY) };
-            let ns = if single { Namespace::Macros } else { Namespace::Types };
-            if self.names.lookup(module, ns, first).is_some() {
-                let def = self.names.macro_in(module, PathKind::SelfMod, path.segments());
-                return Binding::Some(self.def_effect(def));
-            }
+        let globs = locals.bindings(b, "");
+        let glob = match globs {
+            [] => return Binding::None,
+            [(_, _, Local::Import(index))] => locals.paths[*index],
+            [(_, _, Local::Macro | Local::Type)] | [_, _, ..] => return Binding::Some(MacroEffect::ANY),
+        };
+        // A plain glob may itself introduce a binding of the first segment
+        // of its source. Only the block solver can prove that fixed point.
+        if glob.kind == PathKind::Plain {
+            return Binding::Some(MacroEffect::ANY);
         }
-        Binding::None
-    }
-
-    /// Whether any block from `b` outward in frame `fi`, or around the frame, holds a `use`,
-    /// `extern crate` or named item that binds `name`.
-    fn bound_in_blocks(&self, frames: &[Frame<'a, '_, '_>], fi: usize, b: u32, name: Option<&str>) -> bool {
-        let Some(name) = name else { return true };
-        let mut point = Some((fi, b));
-        while let Some((i, blk)) = point {
-            let Some(&f) = frames.get(i) else { break };
-            for c in chain(&f.nested.blocks, blk) {
-                for item in f.nested.items.iter().filter(|it| it.block == c) {
-                    let Some(own) = item_text(f.text, item.range) else { return true };
-                    let hit = match item.kind {
-                        NestedKind::Use | NestedKind::ExternCrate => {
-                            let mut hit = false;
-                            let whole = use_bindings(own, item.kind, self.alloc, &mut |u: UseBinding<'a>| hit |= u.binds.is_none_or(|n| n == name));
-                            hit || !whole
-                        }
-                        kind => item_name(own, kind, self.alloc) == Some(name),
-                    };
-                    if hit {
-                        return true;
-                    }
-                }
-            }
-            point = (i > 0).then(|| (i - 1, f.outer.0));
+        let Some(module) = self.names.module_in(self.module, glob.kind, glob.segments()) else {
+            return Binding::Some(MacroEffect::ANY);
+        };
+        let ns = if single { Namespace::Macros } else { Namespace::Types };
+        if self.names.lookup(module, ns, first).is_none() {
+            return Binding::None;
         }
-        false
+        let def = self.names.macro_in(module, PathKind::SelfMod, path.segments());
+        Binding::Some(self.def_effect(def))
     }
 }
 
@@ -713,12 +960,13 @@ enum Binding {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
     use std::vec::Vec;
 
     use blaze_id::{ContentId, ItemKey};
     use blaze_surface::{Namespace, PathKind, Range};
 
-    use super::{BodyAt, BodyNames, FileSurface, Plant, SurfaceWhy, file_surface, surface_key};
+    use super::{BodyAt, BodyNames, FileSurface, Plant, SurfaceWhy, file_surface, file_surface_placed, surface_key, surface_key_placed};
     use crate::macro_effect::EffectNames;
     use crate::task::{MacroBody, MacroSrc};
 
@@ -734,8 +982,8 @@ mod tests {
         let shifted = std::format!("{}// preceding comment\n{original}", "\n".repeat(100));
         let edited = shifted.replace("Type", "Next");
         let keyed = |text: &str| {
-            let start = text.find('{').expect("body start") as u32;
-            let body = BodyAt { range: Range::new(start, text.len() as u32), module: root };
+            let start = u32::try_from(text.find('{').expect("body start")).expect("body offset");
+            let body = BodyAt { range: Range::new(start, u32::try_from(text.len()).expect("fixture length")), module: root };
             surface_key(root, text, &[body])
         };
         assert_eq!(keyed(&original), keyed(&shifted));
@@ -749,6 +997,8 @@ mod tests {
     struct World {
         names: Vec<(ItemKey, Namespace, &'static str, ItemKey)>,
         defs: Vec<(ItemKey, ItemKey, MacroSrc<'static>)>,
+        cut_queries: Cell<u32>,
+        member_cut: Option<u32>,
     }
 
     fn rules(name: &'static str, text: &'static str) -> MacroSrc<'static> {
@@ -777,7 +1027,7 @@ mod tests {
         names.push((user, Namespace::Macros, "binds", key("binds")));
         names.push((user, Namespace::Macros, "emits_impl", key("emits_impl")));
         names.push((user, Namespace::Types, "dep", dep));
-        World { names, defs }
+        World { names, defs, cut_queries: Cell::new(0), member_cut: Some(0) }
     }
 
     impl World {
@@ -789,7 +1039,7 @@ mod tests {
             let mut m = match kind {
                 PathKind::Plain | PathKind::SelfMod => module,
                 PathKind::Crate => key("user"),
-                _ => return None,
+                PathKind::Abs | PathKind::Super(_) | PathKind::DollarCrate(_) => return None,
             };
             let (&name, through) = segments.split_last()?;
             for s in through {
@@ -799,44 +1049,163 @@ mod tests {
         }
     }
 
-    impl EffectNames<'static> for World {
+    impl<'a> EffectNames<'a> for World {
         fn root_of(&self, def: ItemKey) -> Option<ItemKey> {
             self.defs.iter().find(|d| d.0 == def).map(|d| d.1)
         }
-        fn lookup(&self, module: ItemKey, ns: Namespace, name: &'static str) -> Option<ItemKey> {
+        fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Option<ItemKey> {
             self.find(module, ns, name)
         }
-        fn source(&self, def: ItemKey) -> Option<MacroSrc<'static>> {
+        fn source(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
             self.defs.iter().find(|d| d.0 == def).map(|d| d.2)
         }
     }
 
-    impl BodyNames<'static> for World {
-        fn macro_in(&self, module: ItemKey, kind: PathKind, segments: &[&'static str]) -> Option<ItemKey> {
+    impl<'a> BodyNames<'a> for World {
+        fn body_cut(&self, body: BodyAt, text: &'a str, _alloc: blaze_own::Alloc<'_>) -> Option<u32> {
+            self.cut_queries.set(self.cut_queries.get() + 1);
+            if text.starts_with("fn member") {
+                return None;
+            }
+            Some(u32::from(body.range.start != 0))
+        }
+
+        fn owner_cut(&self, module: ItemKey, owner: ItemKey) -> Option<u32> {
+            self.cut_queries.set(self.cut_queries.get() + 1);
+            assert_eq!(module, key("user"));
+            assert_eq!(owner, key("impl"));
+            self.member_cut
+        }
+
+        fn macro_in_body(&self, module: ItemKey, cut: Option<u32>, kind: PathKind, segments: &[&'a str]) -> Result<Option<ItemKey>, crate::names::PathError> {
+            if kind == PathKind::Plain && segments == ["ordered"] {
+                return Ok(cut.map(|n| if n == 0 { key("format") } else { key("emits_impl") }));
+            }
+            Ok(self.macro_in(module, kind, segments))
+        }
+
+        fn macro_in(&self, module: ItemKey, kind: PathKind, segments: &[&'a str]) -> Option<ItemKey> {
             self.walk(module, kind, segments, Namespace::Macros)
         }
-        fn module_in(&self, module: ItemKey, kind: PathKind, segments: &[&'static str]) -> Option<ItemKey> {
+        fn module_in(&self, module: ItemKey, kind: PathKind, segments: &[&'a str]) -> Option<ItemKey> {
             self.walk(module, kind, segments, Namespace::Types)
         }
     }
 
-    fn surface(text: &'static str, plant: Plant) -> FileSurface<'static> {
+    fn surface(text: &str, plant: Plant) -> FileSurface<'static> {
         let heap = blaze_own::testing::heap();
         let body = BodyAt { range: Range::new(0, u32::try_from(text.len()).unwrap_or(u32::MAX)), module: key("user") };
         file_surface(&world(), key("user"), text, &[body], plant, heap.alloc())
     }
 
-    fn why(text: &'static str) -> Option<SurfaceWhy> {
+    fn why(text: &str) -> Option<SurfaceWhy> {
         surface(text, Plant::None).rows.first().map(|r| r.why)
     }
 
-    /// D189, point 4, each case with its twin: a body is a surface body by its text (a block
-    /// impl; the twin a plain block struct), by a call whose definition emits (the twin
-    /// `fmt_ok!`, `format!`-shaped), by a call that binds at top, by an input holding an item
-    /// word (the twin an expression), by a nested call not proven (the twin a proven one), by a
-    /// call through a block `use` (the twin through one to a safe macro), by a call of the
-    /// body's own `macro_rules!` writing an impl (the twin one writing an expression), and by
-    /// a call in a local fn's own body (the twin a safe one there). Prints nothing.
+    #[test]
+    fn member_owner_places_the_call_and_records_its_prefix() {
+        let mut names = world();
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = "impl T { fn member() { ordered!(); } }";
+        let module = key("user");
+        let start = u32::try_from(text.find("fn member").expect("member")).expect("short file");
+        let end = u32::try_from(text.len() - 2).expect("short file");
+        let body = BodyAt { module, range: Range::new(start, end) };
+        let unplaced = file_surface(&names, module, text, &[body], Plant::None, alloc);
+        assert!(unplaced.is_surface(0));
+        let bodies = [body.with_owner(key("impl"))];
+        let early = file_surface_placed(&names, module, text, &bodies, Plant::None, alloc);
+        assert!(!early.is_surface(0));
+        let explicit = file_surface_placed(&names, module, text, &[body.with_cut(0)], Plant::None, alloc);
+        assert_eq!(early.reads.len(), explicit.reads.len() + 1);
+        assert!(explicit.reads.iter().all(|read| early.reads.contains(read)));
+        names.member_cut = Some(1);
+        let late = file_surface_placed(&names, module, text, &bodies, Plant::None, alloc);
+        assert!(late.is_surface(0));
+        assert!(early.reads.iter().any(|a| late.reads.iter().any(|b| a.question == b.question && a.answer != b.answer)));
+        names.member_cut = None;
+        let missing = file_surface_placed(&names, module, text, &bodies, Plant::None, alloc);
+        assert!(missing.is_surface(0));
+        assert_ne!(missing.reads_digest(), unplaced.reads_digest());
+        assert_eq!(names.cut_queries.get(), 4);
+    }
+
+    #[test]
+    fn supplied_cuts_straddle_a_textual_rule_without_placement_queries() {
+        let names = world();
+        let module = key("user");
+        let text = "fn member() { ordered!(); }";
+        let body = BodyAt { module, range: Range::new(0, u32::try_from(text.len()).expect("short body")) };
+        let bodies = [body.with_cut(0), body.with_cut(1)];
+        let record = file_surface_placed(&names, module, text, &bodies, Plant::None, blaze_own::testing::heap().alloc());
+        assert!(!record.is_surface(0));
+        assert!(record.is_surface(1));
+        assert_eq!(names.cut_queries.get(), 0);
+    }
+
+    #[test]
+    fn placement_and_payload_are_part_of_the_surface_key() {
+        let module = key("user");
+        let body = BodyAt { module, range: Range::new(0, 2) };
+        let inputs = [body.placed(), body.with_owner(key("impl")), body.with_owner(key("trait")), body.with_cut(0), body.with_cut(1)];
+        for (i, &input) in inputs.iter().enumerate() {
+            let digest = surface_key_placed(module, "{}", &[input]);
+            assert_ne!(digest, surface_key(module, "{}", &[body]));
+            for &prior in &inputs[..i] {
+                assert_ne!(digest, surface_key_placed(module, "{}", &[prior]));
+            }
+        }
+    }
+
+    #[test]
+    fn module_textual_order_is_shared_by_nested_calls_in_one_body() {
+        let first = "fn f() { fn inner() { ordered!(); } }";
+        let text = "fn f() { fn inner() { ordered!(); } }fn g() { ordered!(); }";
+        let split = u32::try_from(first.len()).expect("short body");
+        let module = key("user");
+        let bodies = [
+            BodyAt { module, range: Range::new(0, split) },
+            BodyAt { module, range: Range::new(split, u32::try_from(text.len()).expect("short file")) },
+        ];
+        let record = file_surface(&world(), module, text, &bodies, Plant::None, blaze_own::testing::heap().alloc());
+        assert!(!record.is_surface(0));
+        assert!(record.is_surface(1));
+    }
+
+    #[test]
+    fn nested_scopes_restore_textual_and_path_bindings_on_exit() {
+        assert_eq!(why("fn f() { { macro_rules! fmt_ok { () => { impl X for Y {} } } } fmt_ok!(); }"), None);
+        assert!(why("fn f() { { use dep::format as emits_impl; emits_impl!(); } emits_impl!(); }").is_some());
+        let mut text = std::string::String::from("fn f() { use dep::format as ok;");
+        for _ in 0..256 {
+            text.push_str("{ ok!();");
+        }
+        for _ in 0..256 {
+            text.push('}');
+        }
+        text.push('}');
+        assert_eq!(why(&text), None);
+    }
+
+    #[test]
+    fn head_calls_see_enclosing_scopes_but_never_their_own_body() {
+        assert!(why("const N: usize = emits_impl!();").is_some());
+        assert_eq!(why("const N: usize = fmt_ok!();"), None);
+        assert!(why("fn f(_: [u8; emits_impl!()]) { use dep::format as emits_impl; }").is_some());
+        assert!(why("fn f() { use dep::emits_impl as fmt_ok; const N: usize = fmt_ok!(); }").is_some());
+        assert!(why("fn f() { fmt_ok!(").is_some());
+    }
+
+    #[test]
+    fn textual_order_and_imports_have_distinct_lookup_rules() {
+        assert_eq!(why("fn f() { macro_rules! m { () => { 1 } } m!(); m!(); macro_rules! m { () => { impl X for Y {} } } }"), None);
+        assert!(why("fn f() { macro_rules! r#fmt_ok { () => { impl X for Y {} } } fmt_ok!(); }").is_some());
+        assert!(why("fn f() { #[cfg(any())] macro_rules! emits_impl { () => { 1 } } emits_impl!(); }").is_some());
+        assert!(why("fn f() { macro_rules! emits_impl { () => { 1 } } use emits_impl as e; e!(); }").is_some());
+        assert_eq!(why("fn f() { macro_rules! fmt_ok { () => { impl X for Y {} } } use fmt_ok as e; e!(); }"), None);
+        assert!(why("fn f() { use dep::emits_impl as r#fmt_ok; fmt_ok!(); }").is_some());
+    }
+
     #[test]
     fn each_surface_case_and_its_twin() {
         assert_eq!(why("fn f() { impl T for X {} }"), Some(SurfaceWhy::Text));

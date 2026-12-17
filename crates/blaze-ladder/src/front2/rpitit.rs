@@ -38,7 +38,7 @@
 //! `assoc_generics`, `opaque_hidden`, `predicates`), derived from heads alone and made the same
 //! way in every process, so each answer's digest is the same wherever it is asked (rule 25).
 
-use blaze_own::{Alloc, Vec};
+use crate::guarded::OwnedVec;
 use blaze_typeck::dyn_compat::MemberShape;
 use blaze_typeck::{AssocTyDef, ItemKey, List, Name, PClause, PNode, PTy, PTys};
 
@@ -76,14 +76,14 @@ pub struct Twin {
     pub owner: ItemKey,
     /// `source`'s bounds, `Opaque(source, ident)` replaced by `Opaque(twin, ident)`, in
     /// `Store::tys`.
-    pub clauses: Vec<PClause, Alloc<'static>>,
+    pub clauses: OwnedVec<'static, PClause>,
 }
 
 /// A trait's associated types with its synthetic ones after them (`TraitDef::assoc_types`), and
 /// the synthetic ones.
 pub struct TraitRows {
-    pub assoc: Vec<AssocTyDef, Alloc<'static>>,
-    pub rows: Vec<Synthetic, Alloc<'static>>,
+    pub assoc: OwnedVec<'static, AssocTyDef>,
+    pub rows: OwnedVec<'static, Synthetic>,
 }
 
 /// What a row needs first.
@@ -95,6 +95,13 @@ pub enum Need {
     Refused(ItemKey, &'static str),
 }
 
+fn filing_error(item: ItemKey, error: super::rows::RowsError) -> Need {
+    Need::Refused(item, match error {
+        super::rows::RowsError::Full { .. } => "the synthetic associated type table is full",
+        super::rows::RowsError::ReentrantInsert => "reentrant synthetic associated type insertion",
+    })
+}
+
 /// The most type nodes one walk of a return type visits (rule 18): a signature's type is far
 /// smaller.
 const MOST_NODES: usize = 1 << 16;
@@ -104,9 +111,10 @@ const MOST_NODES: usize = 1 << 16;
 /// its own domain, so it is no fn's opaque and no library item.
 pub fn default_key(opaque: ItemKey) -> ItemKey {
     let id = blaze_ids::ContentId::of("blaze-ladder front2 rpitit default key 1", &opaque.0.to_be_bytes());
-    let mut first = [0u8; 16];
-    first[..8].copy_from_slice(&opaque.0.to_be_bytes()[..8]);
-    first[8..].copy_from_slice(&id.0[..8]);
+    let mut first = opaque.0.to_be_bytes();
+    for (dst, byte) in first.iter_mut().skip(8).zip(id.0.iter()) {
+        *dst = *byte;
+    }
     ItemKey(u128::from_be_bytes(first))
 }
 
@@ -150,8 +158,8 @@ pub fn trait_rows<'s>(store: &'s Store<'_>, trait_: ItemKey, head: &TraitHead, a
     }
     let alloc = store.tys.alloc();
     let view = store.tys.view();
-    let mut rows: Vec<Synthetic, Alloc<'static>> = Vec::new_in(alloc);
-    let mut placed: Vec<(ItemKey, PTy, List), Alloc<'static>> = Vec::new_in(store.work_alloc());
+    let mut rows: OwnedVec<'static, Synthetic> = OwnedVec::new_in(alloc);
+    let mut placed = blaze_own::Vec::new_in(store.work_alloc());
     for m in head.members.iter() {
         if !may_return_opaque(m.shape) {
             continue;
@@ -176,22 +184,22 @@ pub fn trait_rows<'s>(store: &'s Store<'_>, trait_: ItemKey, head: &TraitHead, a
                 .intern_shared(PNode::Alias { trait_, name, args })
                 .map_err(|_| Need::Refused(fk, "the projection a trait fn's `impl Trait` reveals could not be put in the heads' type table"))?;
             let default = if fh.has_body { Some(twin(store, view, fk, o, args)?) } else { None };
-            rows.push(Synthetic { name, opaque: o, fn_name: m.name, trait_fn: fk, own: fh.own, alias, default });
+            rows.push_in(Synthetic { name, opaque: o, fn_name: m.name, trait_fn: fk, own: fh.own, alias, default });
         }
     }
-    let mut all: Vec<AssocTyDef, Alloc<'static>> = Vec::new_in(alloc);
+    let mut all: OwnedVec<'static, AssocTyDef> = OwnedVec::new_in(alloc);
     if !rows.is_empty() {
-        all.extend_from_slice(assoc);
+        all.extend_from_slice_in(assoc);
     }
     for s in rows.iter() {
         // A required fn's has no default: every impl's fn gives the value (an impl without the
         // fn is E0046, the checker's; its projection is the error type). A provided fn's
         // default is its body's opaque, taken by every impl that does not write the fn.
-        all.push(AssocTyDef { name: s.name, item: s.opaque, default: s.default });
+        all.push_in(AssocTyDef { name: s.name, item: s.opaque, default: s.default });
     }
     let filed = store
         .rpitit_traits
-        .insert_absent(trait_, TraitRows { assoc: all, rows })
+        .insert_absent(trait_, TraitRows { assoc: all, rows }).map_err(|error| filing_error(trait_, error))?
         .ok_or(Need::Refused(trait_, "the heads store kept no row of the trait's synthetic associated types it filed"))?;
     Ok((!filed.rows.is_empty()).then_some(filed))
 }
@@ -211,13 +219,13 @@ fn twin(store: &Store<'_>, view: PTys<'_>, fk: ItemKey, o: ItemKey, args: List) 
     if !p.conds.is_empty() {
         return Err(Need::Refused(fk, "its `impl Trait`'s bounds hold a `where const` condition, which the default's bounds do not carry"));
     }
-    let mut clauses: Vec<PClause, Alloc<'static>> = Vec::with_capacity_in(p.clauses.len(), store.tys.alloc());
+    let mut clauses: OwnedVec<'static, PClause> = OwnedVec::with_capacity_in(p.clauses.len(), store.tys.alloc());
     let swap = |t: PTy| swap_self(store, view, t, o, args, me).map_err(|why| Need::Refused(fk, why));
     let swap_list = |l: List| -> Result<List, Need> {
         let tys = view.list(l).map_err(|_| Need::Refused(fk, TABLE))?;
-        let mut new: Vec<PTy, Alloc<'static>> = Vec::with_capacity_in(tys.len(), store.work_alloc());
+        let mut new: OwnedVec<'static, PTy> = OwnedVec::with_capacity_in(tys.len(), store.work_alloc());
         for &t in tys {
-            new.push(swap(t)?);
+            new.push_in(swap(t)?);
         }
         if new.as_slice() == tys {
             return Ok(l);
@@ -225,7 +233,7 @@ fn twin(store: &Store<'_>, view: PTys<'_>, fk: ItemKey, o: ItemKey, args: List) 
         store.tys.intern_list_shared(&new).map_err(|_| Need::Refused(fk, TABLE))
     };
     for &c in p.clauses.iter() {
-        clauses.push(match c {
+        clauses.push_in(match c {
             PClause::Trait { trait_, args } => PClause::Trait { trait_, args: swap_list(args)? },
             PClause::Projection { trait_, args, name, term } => PClause::Projection { trait_, args: swap_list(args)?, name, term: swap(term)? },
             PClause::Const { cond, args } => PClause::Const { cond, args: swap_list(args)? },
@@ -235,7 +243,7 @@ fn twin(store: &Store<'_>, view: PTys<'_>, fk: ItemKey, o: ItemKey, args: List) 
             c @ PClause::RegionOutlives { .. } => c,
         });
     }
-    store.rpitit_defaults.insert_absent(d, Twin { source: o, owner: fk, clauses });
+    store.rpitit_defaults.insert_absent(d, Twin { source: o, owner: fk, clauses }).map_err(|error| filing_error(d, error))?;
     Ok(me)
 }
 
@@ -244,13 +252,13 @@ fn twin(store: &Store<'_>, view: PTys<'_>, fk: ItemKey, o: ItemKey, args: List) 
 /// expected; a rebuild of the type around it is not made).
 fn swap_self(store: &Store<'_>, view: PTys<'_>, t: PTy, o: ItemKey, args: List, me: PTy) -> Result<PTy, &'static str> {
     const PAST: &str = "its `impl Trait`'s bounds name a type past the heads' type table";
-    match view.node(t).map_err(|_| PAST)? {
-        PNode::Opaque(k, l) if k == o && l == args => return Ok(me),
-        PNode::Opaque(k, _) if k == o => return Err("its `impl Trait`'s bounds name that opaque with other arguments"),
-        _ => {}
+    if let PNode::Opaque(k, l) = view.node(t).map_err(|_| PAST)? {
+        if k == o {
+            return if l == args { Ok(me) } else { Err("its `impl Trait`'s bounds name that opaque with other arguments") };
+        }
     }
-    let mut work: Vec<PTy, Alloc<'static>> = Vec::new_in(store.work_alloc());
-    work.push(t);
+    let mut work: OwnedVec<'static, PTy> = OwnedVec::new_in(store.work_alloc());
+    work.push_in(t);
     let mut seen = 0usize;
     while let Some(x) = work.pop() {
         seen += 1;
@@ -275,12 +283,12 @@ fn swap_self(store: &Store<'_>, view: PTys<'_>, t: PTy, o: ItemKey, args: List, 
 /// place.
 pub fn impl_assoc<'s>(store: &'s Store<'_>, impl_: ItemKey, head: &ImplHead, rows: &TraitRows) -> Result<&'s [(Name, PTy)], Need> {
     if let Some(v) = store.rpitit_impls.get(&impl_) {
-        return Ok(&v[..]);
+        return Ok(v.as_slice());
     }
     let alloc = store.tys.alloc();
     let view = store.tys.view();
-    let mut all: Vec<(Name, PTy), Alloc<'static>> = Vec::new_in(alloc);
-    all.extend_from_slice(&head.assoc);
+    let mut all: OwnedVec<'static, (Name, PTy)> = OwnedVec::new_in(alloc);
+    all.extend_from_slice_in(&head.assoc);
     for s in rows.rows.iter() {
         let Some(&(_, f)) = head.fns.iter().find(|&&(n, _)| n == s.fn_name) else { continue };
         let Some(fh) = store.fns.get(&f) else {
@@ -293,12 +301,12 @@ pub fn impl_assoc<'s>(store: &'s Store<'_>, impl_: ItemKey, head: &ImplHead, row
         let Some(tf) = store.fns.get(&s.trait_fn) else { return Err(Need::Fn(s.trait_fn)) };
         let value = blaze_build::instance::rpitit_place(view, tf.output, view, fh.output, s.opaque, store.work_alloc())
             .map_err(|why| Need::Refused(f, why))?;
-        all.push((s.name, value));
+        all.push_in((s.name, value));
     }
     store
         .rpitit_impls
-        .insert_absent(impl_, all)
-        .map(|v| &v[..])
+        .insert_absent(impl_, all).map_err(|error| filing_error(impl_, error))?
+        .map(|v| v.as_slice())
         .ok_or(Need::Refused(impl_, "the heads store kept no row of the impl's synthetic associated types it filed"))
 }
 

@@ -128,7 +128,8 @@ pub const fn io_bps_to_pct(bps: u64) -> u8 {
     if msb < 10 {
         // 1..1023 B/s -> 2..9% so small non-zero I/O still registers visibly.
         let pct = 2 + (msb * 7) / 10;
-        return pct.to_le_bytes()[0];
+        let [low, ..] = pct.to_le_bytes();
+        return low;
     }
     // Linearly map log2(bps) in [10.0, 30.0] (1 KiB/s .. 1 GiB/s) onto [10, 100] with 3-bit
     // sub-octave interpolation for smooth sparkline transitions.
@@ -136,7 +137,8 @@ pub const fn io_bps_to_pct(bps: u64) -> u8 {
     let frac = u32::from_le_bytes([frac & 0x7, 0, 0, 0]);
     let units = (msb - 10) * 8 + frac; // 0..160
     let pct = 10 + (units * 90 + 80) / 160;
-    if pct > 100 { 100 } else { pct.to_le_bytes()[0] }
+    let [low, ..] = pct.to_le_bytes();
+    if pct > 100 { 100 } else { low }
 }
 
 /// Point-in-time host & child-process execution telemetry passed into [`SplitPane::on_tick`].
@@ -165,14 +167,16 @@ pub(super) fn fold_core_samples(
     samples: &[u8],
     bucket: impl Fn(&[u8]) -> u8,
 ) -> u8 {
-    let step = samples.len().div_ceil(MAX_HUD_CORES).max(1);
+    let step = samples.chunks(MAX_HUD_CORES).len().max(1);
+    let mut count = 0u8;
     for (dst, chunk) in output.iter_mut().zip(samples.chunks(step)) {
         *dst = match chunk {
             [pct] => (*pct).min(100),
             _ => bucket(chunk),
         };
+        count = count.saturating_add(1);
     }
-    u8::try_from(samples.len().div_ceil(step)).expect("HUD core count fits in u8")
+    count
 }
 
 impl RunTelemetry {
@@ -197,8 +201,7 @@ impl RunTelemetry {
 
     /// Valid slice of per-core busy percentages.
     pub fn cores(&self) -> &[u8] {
-        let len = usize::from(self.core_count).min(MAX_HUD_CORES);
-        &self.core_busy_pct[..len]
+        self.core_busy_pct.get(..usize::from(self.core_count)).unwrap_or(&self.core_busy_pct)
     }
 
     /// Rounded mean busy percentage (`0..=100`) across all reported logical cores.
@@ -210,7 +213,8 @@ impl RunTelemetry {
     pub const fn normalized_proc_cpu_pct(&self) -> u8 {
         let denom = if self.core_count > 0 { u32::from_le_bytes([self.core_count, 0, 0, 0]) } else { 1 };
         let pct = crate::u16_to_u32(self.proc_cpu_pct).saturating_add(denom / 2) / denom;
-        if pct > 100 { 100 } else { pct.to_le_bytes()[0] }
+        let [low, ..] = pct.to_le_bytes();
+        if pct > 100 { 100 } else { low }
     }
 
     /// Effective machine-normalized CPU% (`0..=100%`) displayed on the header gauge and pushed
@@ -245,8 +249,8 @@ impl Default for RunTelemetry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SparklineRing<const N: usize = SPARKLINE_LEN> {
     buf: [u8; N],
-    head: u8,
-    len: u8,
+    head: usize,
+    len: usize,
 }
 
 impl<const N: usize> SparklineRing<N> {
@@ -257,29 +261,20 @@ impl<const N: usize> SparklineRing<N> {
 
     /// Appends `pct` (clamped to `0..=100`), evicting the oldest sample when full.
     pub fn push(&mut self, pct: u8) {
-        if N == 0 {
-            return;
-        }
         let val = pct.min(100);
-        let len = usize::from(self.len);
-        let head = usize::from(self.head);
-        if len < N {
-            let slot = (head + len) % N;
-            if let Some(dst) = self.buf.get_mut(slot) {
-                *dst = val;
-            }
-            self.len = u8::try_from(len + 1).unwrap_or(N.to_le_bytes()[0]);
-        } else {
-            if let Some(dst) = self.buf.get_mut(head) {
-                *dst = val;
-            }
-            self.head = u8::try_from((head + 1) % N).unwrap_or(0);
+        if let Some(slot) = self.buf.get_mut(self.len) {
+            // The head only moves once the ring is full.
+            *slot = val;
+            self.len += 1;
+        } else if let Some(slot) = self.buf.get_mut(self.head) {
+            *slot = val;
+            self.head = if self.head + 1 == N { 0 } else { self.head + 1 };
         }
     }
 
     /// Number of recorded samples (`0..=N`).
     pub const fn len(&self) -> usize {
-        crate::u16_to_usize(u16::from_le_bytes([self.len, 0]))
+        self.len
     }
 
     /// Whether zero samples have been pushed.
@@ -290,12 +285,19 @@ impl<const N: usize> SparklineRing<N> {
     /// Returns the `idx`-th chronological sample (`0` = oldest, `len - 1` = newest), or `0` if
     /// out of range.
     pub const fn get(&self, idx: usize) -> u8 {
-        if N == 0 || idx >= self.len() {
+        if self.head >= N || idx >= self.len() {
             return 0;
         }
-        let head = crate::u16_to_usize(u16::from_le_bytes([self.head, 0]));
-        let slot = (head + idx) % N;
-        self.buf[slot]
+        let tail = N - self.head;
+        let slot = if idx < tail { self.head + idx } else { idx - tail };
+        // Keep this const on Stage-0, where slice::get is not const.
+        if slot >= N {
+            return 0;
+        }
+        match self.buf.split_at(slot).1.first() {
+            Some(&sample) => sample,
+            None => 0,
+        }
     }
 
     /// Whether any sample in the ring is non-zero.
@@ -393,14 +395,13 @@ impl SplitGeometry {
 /// Zero allocation (`#![no_std]`, Rule 18).
 pub struct OutputRing<const N: usize = OUTPUT_RING_CAP> {
     buf: [u8; N],
-    head: usize,
     len: usize,
 }
 
 impl<const N: usize> OutputRing<N> {
     /// Empty ring with capacity `N`.
     pub const fn new() -> OutputRing<N> {
-        OutputRing { buf: [0u8; N], head: 0, len: 0 }
+        OutputRing { buf: [0u8; N], len: 0 }
     }
 
     /// Fixed capacity in bytes.
@@ -426,39 +427,26 @@ impl<const N: usize> OutputRing<N> {
     /// Appends `bytes` if they fit within [`Self::remaining`], returning `true`. Returns `false`
     /// without modifying the ring when `bytes.len() > self.remaining()`.
     pub fn try_push(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() > self.remaining() {
+        let Some(end) = self.len.checked_add(bytes.len()) else {
             return false;
-        }
-        if bytes.is_empty() || N == 0 {
-            return true;
-        }
-        let tail = (self.head + self.len) % N;
-        let first_room = N - tail;
-        if bytes.len() <= first_room {
-            self.buf[tail..tail + bytes.len()].copy_from_slice(bytes);
-        } else {
-            self.buf[tail..N].copy_from_slice(&bytes[..first_room]);
-            let rest = bytes.len() - first_room;
-            self.buf[..rest].copy_from_slice(&bytes[first_room..]);
-        }
-        self.len += bytes.len();
+        };
+        let Some(dst) = self.buf.get_mut(self.len..end) else {
+            return false;
+        };
+        // Grace output drains all at once, so its unread prefix never wraps.
+        dst.copy_from_slice(bytes);
+        self.len = end;
         true
     }
 
     /// Returns the buffered bytes in FIFO order as two contiguous slices (second empty when
     /// unwrapped).
     pub fn as_slices(&self) -> (&[u8], &[u8]) {
-        if self.len == 0 || N == 0 {
-            return (&[], &[]);
-        }
-        let first_len = self.len.min(N - self.head);
-        let second_len = self.len - first_len;
-        (&self.buf[self.head..self.head + first_len], &self.buf[..second_len])
+        (self.buf.get(..self.len).unwrap_or(&[]), &[])
     }
 
     /// Clears all buffered bytes.
     pub fn clear(&mut self) {
-        self.head = 0;
         self.len = 0;
     }
 }
@@ -503,24 +491,21 @@ impl WorkerSlot {
     /// Builds a slot keeping the UTF-8 tail of `symbol` so the function name is preserved.
     pub fn new(worker_id: u16, tier: JitTier, symbol: &str, started_ms: u64) -> WorkerSlot {
         let mut bytes = [0u8; WORKER_SYM_BYTES];
-        let kept = crate::utf8_tail(symbol, WORKER_SYM_BYTES).as_bytes();
-        bytes[..kept.len()].copy_from_slice(kept);
+        let tail = crate::utf8_tail(symbol, WORKER_SYM_BYTES);
+        let len = crate::copy_prefix(&mut bytes, tail, usize::from(u8::MAX));
         WorkerSlot {
             worker_id,
             tier,
             started_ms,
             bytes,
-            len: u8::try_from(kept.len()).unwrap_or(0),
-            cut: kept.len() < symbol.len(),
+            len: u8::try_from(len).unwrap_or(u8::MAX),
+            cut: len < symbol.len(),
         }
     }
 
     /// Stored symbol label.
     pub fn label(&self) -> &str {
-        self.bytes
-            .get(..usize::from(self.len))
-            .and_then(|s| core::str::from_utf8(s).ok())
-            .unwrap_or("")
+        crate::stored_str(&self.bytes, usize::from(self.len))
     }
 
     /// Whether a leading prefix of the original symbol path was trimmed to fit [`WORKER_SYM_BYTES`].
@@ -555,20 +540,17 @@ impl ActiveWorkerSlots {
     pub fn set_total_workers(&mut self, total: u16) {
         if self.total_workers != total {
             self.total_workers = total;
-            self.version = self.version.wrapping_add(1);
+            self.version = self.version.saturating_add(1);
         }
     }
 
     /// Marks `(worker_id, tier)` as actively compiling `symbol` since `now_ms`.
     pub fn begin_worker(&mut self, worker_id: u16, tier: JitTier, symbol: &str, now_ms: u64) {
         let entry = WorkerSlot::new(worker_id, tier, symbol, now_ms);
-        for slot in &mut self.slots {
-            if let Some(existing) = slot
-                && existing.worker_id == worker_id
-                && existing.tier == tier
-            {
+        for existing in self.slots.iter_mut().flatten() {
+            if existing.worker_id == worker_id && existing.tier == tier {
                 *existing = entry;
-                self.version = self.version.wrapping_add(1);
+                self.version = self.version.saturating_add(1);
                 return;
             }
         }
@@ -576,36 +558,34 @@ impl ActiveWorkerSlots {
         for slot in &mut self.slots {
             if slot.is_none() {
                 *slot = Some(entry);
-                self.version = self.version.wrapping_add(1);
+                self.version = self.version.saturating_add(1);
                 return;
             }
         }
-        self.slots[MAX_DOCK_WORKERS - 1] = Some(entry);
-        self.version = self.version.wrapping_add(1);
+        if let Some(last) = self.slots.last_mut() {
+            *last = Some(entry);
+        }
+        self.version = self.version.saturating_add(1);
     }
 
     /// Marks `(worker_id, tier)` idle and increments the compiled symbol count if `compiled` is true.
     pub fn end_worker(&mut self, worker_id: u16, tier: JitTier, compiled: bool) {
         let mut found = false;
         for slot in &mut self.slots {
-            if let Some(existing) = slot
-                && existing.worker_id == worker_id
-                && existing.tier == tier
-            {
+            if matches!(slot, Some(existing) if existing.worker_id == worker_id && existing.tier == tier) {
                 *slot = None;
                 found = true;
                 break;
             }
         }
-        if found {
-            self.active_count = self.active_count.saturating_sub(1);
-        } else if self.active_count > 0 {
+        // An unmatched end can retire an evicted worker, but never a visible one.
+        if found || usize::from(self.active_count) > self.slots.iter().flatten().count() {
             self.active_count = self.active_count.saturating_sub(1);
         }
         if compiled {
             self.record_symbol(tier);
         } else {
-            self.version = self.version.wrapping_add(1);
+            self.version = self.version.saturating_add(1);
         }
     }
 
@@ -615,14 +595,14 @@ impl ActiveWorkerSlots {
             JitTier::Jit => self.compiled_syms = self.compiled_syms.saturating_add(1),
             JitTier::Opt => self.opt_syms = self.opt_syms.saturating_add(1),
         }
-        self.version = self.version.wrapping_add(1);
+        self.version = self.version.saturating_add(1);
     }
 
     /// Clears all active worker slots while retaining total compiled symbol counts.
     pub fn clear_active(&mut self) {
         self.slots = [None; MAX_DOCK_WORKERS];
         self.active_count = 0;
-        self.version = self.version.wrapping_add(1);
+        self.version = self.version.saturating_add(1);
     }
 
     /// Total currently busy workers (may exceed [`MAX_DOCK_WORKERS`]).
@@ -653,13 +633,11 @@ impl ActiveWorkerSlots {
     /// Iterates visible active worker slots (`[jit]` demand/compile slots first, then `[opt]`).
     pub fn visible_slots(&self) -> [Option<WorkerSlot>; MAX_DOCK_WORKERS] {
         let mut out = [None; MAX_DOCK_WORKERS];
-        let mut count = 0usize;
+        let mut destinations = out.iter_mut();
         for tier in [JitTier::Jit, JitTier::Opt] {
-            for slot in self.slots.iter().flatten() {
-                if slot.tier == tier && count < MAX_DOCK_WORKERS {
-                    out[count] = Some(*slot);
-                    count += 1;
-                }
+            let matching = self.slots.iter().flatten().filter(|slot| slot.tier == tier);
+            for (slot, dst) in matching.zip(destinations.by_ref()) {
+                *dst = Some(*slot);
             }
         }
         out
@@ -738,6 +716,91 @@ impl SplitStep {
     const QUIET: SplitStep = SplitStep { child_winsize: None, emitted: false };
 }
 
+/// Track only where a dock frame can start. Never buffer child strings (OSC,
+/// DCS, SOS, PM, APC), which may be arbitrarily long or contain binary data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fragment {
+    Ground,
+    Utf8(u8),
+    Escape,
+    Intermediate,
+    Csi,
+    PrivateMode { value: u16, has_sync: bool },
+    OtherCsi,
+    DcsPrefix(usize),
+    ControlString { osc: bool, tmux: bool, esc: bool },
+}
+
+impl Fragment {
+    fn advance(self, byte: u8, synchronized: &mut bool) -> Self {
+        use Fragment::{ControlString, Csi, DcsPrefix, Escape, Ground, Intermediate, OtherCsi, PrivateMode, Utf8};
+
+        if matches!(byte, 0x18 | 0x1a) {
+            return Ground; // CAN, SUB
+        }
+        if byte == 0x1b && !matches!(self, ControlString { .. } | DcsPrefix(_)) {
+            return Escape;
+        }
+        match self {
+            Utf8(left) if (0x80..=0xbf).contains(&byte) => {
+                if left > 1 { Utf8(left - 1) } else { Ground }
+            }
+            Ground | Utf8(_) => match byte {
+                0xc2..=0xdf => Utf8(1),
+                0xe0..=0xef => Utf8(2),
+                0xf0..=0xf4 => Utf8(3),
+                0x00..=0xc1 | 0xf5..=0xff => Ground,
+            },
+            Escape | Intermediate => match byte {
+                b'[' if self == Escape => Csi,
+                b'P' if self == Escape => DcsPrefix(0),
+                b']' | b'X' | b'^' | b'_' if self == Escape => {
+                    ControlString { osc: byte == b']', tmux: false, esc: false }
+                }
+                0x20..=0x2f => Intermediate,
+                0x30..=0x7e => Ground,
+                0x00..=0x1f | 0x7f..=0xff => self,
+            },
+            Csi | PrivateMode { .. } | OtherCsi if byte < 0x20 || byte == 0x7f => self,
+            Csi if byte == b'?' => PrivateMode { value: 0, has_sync: false },
+            Csi | OtherCsi => if (0x40..=0x7e).contains(&byte) { Ground } else { OtherCsi },
+            // DECSET and DECRST can change several modes in one sequence.
+            PrivateMode { value, has_sync } => match byte {
+                b'0'..=b'9' => PrivateMode {
+                    value: value.saturating_mul(10).saturating_add(u16::from(byte - b'0')),
+                    has_sync,
+                },
+                b';' => PrivateMode { value: 0, has_sync: has_sync || value == 2026 },
+                0x40..=0x7e => {
+                    if (has_sync || value == 2026) && matches!(byte, b'h' | b'l') {
+                        *synchronized = byte == b'h';
+                    }
+                    Ground
+                }
+                _ => OtherCsi,
+            },
+            DcsPrefix(n) => {
+                const TMUX: &[u8] = b"tmux;";
+                if TMUX.get(n) != Some(&byte) {
+                    ControlString { osc: false, tmux: false, esc: byte == 0x1b }
+                } else if n + 1 == TMUX.len() {
+                    ControlString { osc: false, tmux: true, esc: false }
+                } else {
+                    DcsPrefix(n + 1)
+                }
+            }
+            ControlString { osc, tmux, esc } => {
+                if (osc && byte == 7) || (esc && byte == b'\\') {
+                    Ground
+                } else {
+                    // tmux doubles embedded ESC bytes, including an inner ST.
+                    ControlString { osc, tmux, esc: byte == 0x1b && !(tmux && esc) }
+                }
+            }
+        }
+    }
+}
+
 /// Sans-IO live split-pane coordinator over a bounded [`OutputRing`] and rolling telemetry rings.
 pub struct SplitPane<const N: usize = OUTPUT_RING_CAP> {
     mode: SplitMode,
@@ -749,6 +812,8 @@ pub struct SplitPane<const N: usize = OUTPUT_RING_CAP> {
     theme: Theme,
     geom: Option<SplitGeometry>,
     ring: OutputRing<N>,
+    fragment: Fragment,
+    child_sync: bool,
     telemetry: Option<RunTelemetry>,
     telemetry_version: u64,
     cpu_spark: SparklineRing<SPARKLINE_LEN>,
@@ -779,6 +844,8 @@ impl<const N: usize> SplitPane<N> {
             theme: opts.theme,
             geom,
             ring: OutputRing::new(),
+            fragment: Fragment::Ground,
+            child_sync: false,
             telemetry: None,
             telemetry_version: 0,
             cpu_spark: SparklineRing::new(),
@@ -810,7 +877,7 @@ impl<const N: usize> SplitPane<N> {
     pub fn set_theme(&mut self, theme: Theme) {
         if self.theme != theme {
             self.theme = theme;
-            self.telemetry_version = self.telemetry_version.wrapping_add(1);
+            self.telemetry_version = self.telemetry_version.saturating_add(1);
         }
     }
 
@@ -845,10 +912,15 @@ impl<const N: usize> SplitPane<N> {
     /// Next injected-clock millisecond when [`Self::on_tick`] has work to do, or `None`.
     pub const fn next_deadline_ms(&self) -> Option<u64> {
         match self.mode {
-            SplitMode::Grace => Some(self.began_ms.saturating_add(self.grace_ms)),
-            SplitMode::Active => Some(self.last_dock_draw_ms.saturating_add(RUN_EVERY_MS)),
+            SplitMode::Grace => self.began_ms.checked_add(self.grace_ms),
+            SplitMode::Active if self.child_busy() => None,
+            SplitMode::Active => self.last_dock_draw_ms.checked_add(RUN_EVERY_MS),
             SplitMode::PassThrough | SplitMode::Finished => None,
         }
+    }
+
+    const fn child_busy(&self) -> bool {
+        self.child_sync || !matches!(self.fragment, Fragment::Ground)
     }
 
     /// Processes a chunk of bytes read from the child PTY master at `now_ms`.
@@ -869,6 +941,7 @@ impl<const N: usize> SplitPane<N> {
                 Ok(SplitStep { child_winsize: None, emitted: true })
             }
             SplitMode::Grace => {
+                self.observe_child(bytes);
                 let expired = now_ms.saturating_sub(self.began_ms) >= self.grace_ms;
                 if !expired && self.ring.try_push(bytes) {
                     return Ok(SplitStep::QUIET);
@@ -880,10 +953,19 @@ impl<const N: usize> SplitPane<N> {
                 let mut emitted = false;
                 if !bytes.is_empty() {
                     sink.write_bytes(bytes)?;
+                    self.observe_child(bytes);
                     emitted = true;
                 }
+                if !self.child_busy() && self.geom.is_some_and(|g| {
+                    g.term_rows != self.caps.rows || g.term_cols != self.caps.cols
+                }) {
+                    // SIGWINCH already informed the PTY. Apply only the latest
+                    // requested geometry to the terminal at this boundary.
+                    self.on_resize(now_ms, self.caps.rows, self.caps.cols, workers, terminal, sink)?;
+                    return Ok(SplitStep { child_winsize: None, emitted: true });
+                }
                 if self.should_redraw_dock(now_ms, workers) {
-                    self.draw_dock(now_ms, workers, terminal, sink)?;
+                    self.draw_dock(now_ms, workers, terminal, sink, None)?;
                     emitted = true;
                 }
                 Ok(SplitStep { child_winsize: None, emitted })
@@ -917,7 +999,7 @@ impl<const N: usize> SplitPane<N> {
             }
             SplitMode::Active => {
                 if self.should_redraw_dock(now_ms, workers) {
-                    self.draw_dock(now_ms, workers, terminal, sink)?;
+                    self.draw_dock(now_ms, workers, terminal, sink, None)?;
                     Ok(SplitStep { child_winsize: None, emitted: true })
                 } else {
                     Ok(SplitStep::QUIET)
@@ -938,84 +1020,40 @@ impl<const N: usize> SplitPane<N> {
     ) -> Result<SplitStep, fmt::Error> {
         self.caps.rows = term_rows;
         self.caps.cols = term_cols;
+        let full = PaneSize { rows: term_rows, cols: term_cols };
+        let next = if self.caps.live && !self.no_color {
+            SplitGeometry::compute(term_rows, term_cols, self.desired_dock_rows)
+        } else {
+            None
+        };
+        let child_winsize = Some(next.map_or(full, SplitGeometry::child_size));
         match self.mode {
             SplitMode::Finished => Ok(SplitStep::QUIET),
-            SplitMode::PassThrough => Ok(SplitStep {
-                child_winsize: Some(PaneSize { rows: term_rows, cols: term_cols }),
-                emitted: false,
-            }),
+            SplitMode::PassThrough => Ok(SplitStep { child_winsize: Some(full), emitted: false }),
             SplitMode::Grace => {
-                let next_geom = if self.caps.live && !self.no_color {
-                    SplitGeometry::compute(term_rows, term_cols, self.desired_dock_rows)
+                self.geom = next;
+                let emitted = if next.is_none() {
+                    self.mode = SplitMode::PassThrough;
+                    self.flush_ring_raw(sink)?
                 } else {
-                    None
+                    false
                 };
-                match next_geom {
-                    Some(g) => {
-                        self.geom = Some(g);
-                        Ok(SplitStep { child_winsize: Some(g.child_size()), emitted: false })
-                    }
-                    None => {
-                        self.geom = None;
-                        self.mode = SplitMode::PassThrough;
-                        let flushed = self.flush_ring_raw(sink)?;
-                        Ok(SplitStep {
-                            child_winsize: Some(PaneSize { rows: term_rows, cols: term_cols }),
-                            emitted: flushed,
-                        })
-                    }
-                }
+                Ok(SplitStep { child_winsize, emitted })
             }
+            SplitMode::Active if self.child_busy() => Ok(SplitStep { child_winsize, emitted: false }),
             SplitMode::Active => {
-                let old_geom = self.geom;
-                let next_geom = if self.caps.live && !self.no_color {
-                    SplitGeometry::compute(term_rows, term_cols, self.desired_dock_rows)
+                let old = self.geom;
+                self.geom = next;
+                if next.is_some() {
+                    self.draw_dock(now_ms, workers, terminal, sink, old)?;
                 } else {
-                    None
-                };
-                match next_geom {
-                    Some(g) => {
-                        self.geom = Some(g);
-                        let elapsed_ms = now_ms.saturating_sub(self.began_ms);
-                        let mut out = SinkFmt(sink);
-                        out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
-                        if let Some(old) = old_geom {
-                            write!(out, "\x1b[{};1H\x1b[J", old.dock_start)?;
-                        }
-                        write!(out, "\x1b[1;{}r", g.top_rows)?;
-                        let ctx = DockRenderCtx {
-                            geom: g,
-                            unicode: self.caps.unicode,
-                            elapsed_ms,
-                            workers,
-                            telemetry: self.telemetry.as_ref(),
-                            cpu_spark: &self.cpu_spark,
-                            io_spark: &self.io_spark,
-                            theme: self.theme,
-                            terminal,
-                        };
-                        encode_dock_rows(&ctx, &mut out)?;
-                        out.write_str("\x1b[0m\x1b[?7h\x1b8\x1b[?2026l")?;
-                        self.last_dock_draw_ms = now_ms;
-                        self.last_dock_version = workers.version();
-                        self.last_dock_telemetry_version = self.telemetry_version;
-                        self.last_dock_tenth = elapsed_ms / 100;
-                        self.dock_drawn = true;
-                        Ok(SplitStep { child_winsize: Some(g.child_size()), emitted: true })
+                    if let Some(g) = old {
+                        encode_teardown(g, self.caps, sink)?;
                     }
-                    None => {
-                        if let Some(old) = old_geom {
-                            encode_teardown(old, sink)?;
-                        }
-                        self.geom = None;
-                        self.mode = SplitMode::PassThrough;
-                        self.dock_drawn = false;
-                        Ok(SplitStep {
-                            child_winsize: Some(PaneSize { rows: term_rows, cols: term_cols }),
-                            emitted: old_geom.is_some(),
-                        })
-                    }
+                    self.mode = SplitMode::PassThrough;
+                    self.dock_drawn = false;
                 }
+                Ok(SplitStep { child_winsize, emitted: true })
             }
         }
     }
@@ -1032,7 +1070,11 @@ impl<const N: usize> SplitPane<N> {
             }
             SplitMode::Active => {
                 if let Some(geom) = self.geom {
-                    encode_teardown(geom, sink)?;
+                    if !matches!(self.fragment, Fragment::Ground) {
+                        // EOF: cancel a truncated control before restoring the scroll region.
+                        sink.write_bytes(b"\x18\x1b\\")?;
+                    }
+                    encode_teardown(geom, self.caps, sink)?;
                     self.dock_drawn = false;
                     SplitStep { child_winsize: None, emitted: true }
                 } else {
@@ -1045,24 +1087,24 @@ impl<const N: usize> SplitPane<N> {
         Ok(step)
     }
 
+    fn observe_child(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.fragment = self.fragment.advance(byte, &mut self.child_sync);
+        }
+    }
+
     fn record_telemetry(&mut self, sample: &RunTelemetry) {
         self.telemetry = Some(*sample);
         self.cpu_spark.push(sample.display_cpu_pct());
         self.io_spark.push(io_bps_to_pct(sample.io_total_bps()));
-        self.telemetry_version = self.telemetry_version.wrapping_add(1);
+        self.telemetry_version = self.telemetry_version.saturating_add(1);
     }
 
     fn flush_ring_raw(&mut self, sink: &mut dyn SplitSink) -> Result<bool, fmt::Error> {
         if self.ring.is_empty() {
             return Ok(false);
         }
-        let (first, second) = self.ring.as_slices();
-        if !first.is_empty() {
-            sink.write_bytes(first)?;
-        }
-        if !second.is_empty() {
-            sink.write_bytes(second)?;
-        }
+        sink.write_bytes(self.ring.as_slices().0)?;
         self.ring.clear();
         Ok(true)
     }
@@ -1104,10 +1146,16 @@ impl<const N: usize> SplitPane<N> {
         }
 
         // 3. Render the initial bottom dock cleanly (saving/restoring the top-pane cursor).
-        self.draw_dock(now_ms, workers, terminal, sink)
+        if self.child_busy() {
+            return Ok(());
+        }
+        self.draw_dock(now_ms, workers, terminal, sink, None)
     }
 
     fn should_redraw_dock(&self, now_ms: u64, workers: &ActiveWorkerSlots) -> bool {
+        if self.child_busy() {
+            return false;
+        }
         if !self.dock_drawn {
             return true;
         }
@@ -1126,6 +1174,7 @@ impl<const N: usize> SplitPane<N> {
         workers: &ActiveWorkerSlots,
         terminal: &Terminal,
         sink: &mut dyn SplitSink,
+        resized_from: Option<SplitGeometry>,
     ) -> Result<(), fmt::Error> {
         let Some(geom) = self.geom else {
             return Ok(());
@@ -1133,6 +1182,10 @@ impl<const N: usize> SplitPane<N> {
         let elapsed_ms = now_ms.saturating_sub(self.began_ms);
         let mut out = SinkFmt(sink);
         out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
+        if let Some(old) = resized_from {
+            let clear_from = old.dock_start.min(geom.dock_start);
+            write!(out, "\x1b[{clear_from};1H\x1b[J\x1b[1;{}r", geom.top_rows)?;
+        }
         let ctx = DockRenderCtx {
             geom,
             unicode: self.caps.unicode,
@@ -1171,13 +1224,14 @@ struct DockRenderCtx<'a> {
 /// Emits synchronized scrollback-preserving teardown: clears ONLY the dock rows
 /// (`dock_start..=term_rows`), resets `DECSTBM` (`\x1b[r`), re-enables autowrap and cursor,
 /// and restores cursor to the exact end of the child's last output line.
-fn encode_teardown(geom: SplitGeometry, sink: &mut dyn SplitSink) -> fmt::Result {
+fn encode_teardown(geom: SplitGeometry, caps: Caps, sink: &mut dyn SplitSink) -> fmt::Result {
     let mut out = SinkFmt(sink);
-    write!(
-        out,
-        "\x1b[?2026h\x1b7\x1b[{};1H\x1b[J\x1b[r\x1b[?7h\x1b[?25h\x1b8\x1b[?2026l",
-        geom.dock_start
-    )
+    out.write_str("\x1b[?2026h\x1b7")?;
+    // After a shrink, CUP beyond the last row would erase child output there.
+    if caps.cols != 0 && geom.dock_start <= caps.rows {
+        write!(out, "\x1b[{};1H\x1b[J", geom.dock_start)?;
+    }
+    out.write_str("\x1b[r\x1b[?7h\x1b[?25h\x1b8\x1b[?2026l")
 }
 
 /// Renders all bottom dock rows strictly inside `geom.dock_start..=geom.term_rows`, clamped to
@@ -1193,10 +1247,8 @@ fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::R
     // Remaining rows: active JIT/opt workers + right-aligned sparklines, or live execution line.
     let visible = ctx.workers.visible_slots();
     let visible_count = visible.iter().flatten().count();
-    let worker_rows = ctx.geom.worker_rows();
-    for row_idx in 0..worker_rows {
-        let offset = u16::try_from(row_idx).expect("dock row index fits in u16");
-        let term_row = ctx.geom.dock_start.saturating_add(1).saturating_add(offset);
+    let dock = ctx.geom.dock_start..=ctx.geom.term_rows;
+    for (row_idx, term_row) in dock.skip(1).enumerate() {
         write!(out, "\x1b[{term_row};1H")?;
         if let Some(slot) = visible.get(row_idx).and_then(|s| *s) {
             encode_worker_row(ctx, budget, row_idx, &slot, out)?;
@@ -1213,10 +1265,10 @@ fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::R
                     encode_idle_row(ctx, budget, "jit idle", out)?;
                 }
             }
-        } else if row_idx == visible_count
-            && let Some(telem) = ctx.telemetry
-        {
-            encode_running_telemetry_row(ctx, telem, budget, out)?;
+        } else if row_idx == visible_count {
+            if let Some(telem) = ctx.telemetry {
+                encode_running_telemetry_row(ctx, telem, budget, out)?;
+            }
         }
         out.write_str("\x1b[K")?;
     }
@@ -1234,8 +1286,8 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
     let sep_w = columns(sep);
 
     // Pre-format compact timer (` · 11.6s `).
-    let mut timer_buf = LineBuf::<16>::new();
-    let _ = write_timer(&mut timer_buf, ctx.elapsed_ms);
+    let mut timer_buf = LineBuf::<19>::new();
+    write_timer(&mut timer_buf, ctx.elapsed_ms)?;
     let timer_str = timer_buf.as_str();
     let timer_w = sep_w + columns(timer_str) + 1; // sep + timer + trailing space
 
@@ -1264,9 +1316,9 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
     if show_workers_chip {
         let mut wbuf = LineBuf::<32>::new();
         if ctx.workers.total_workers() > 0 {
-            let _ = write!(wbuf, "{}/{} workers", ctx.workers.active_count(), ctx.workers.total_workers());
+            write!(wbuf, "{}/{} workers", ctx.workers.active_count(), ctx.workers.total_workers())?;
         } else if ctx.workers.active_count() > 0 {
-            let _ = write!(wbuf, "{} active", ctx.workers.active_count());
+            write!(wbuf, "{} active", ctx.workers.active_count())?;
         }
         let ws = wbuf.as_str();
         let ww = sep_w + columns(ws);
@@ -1281,7 +1333,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
     if let Some(telem) = ctx.telemetry {
         let cpu_pct = telem.display_cpu_pct();
         let mut pct_buf = LineBuf::<8>::new();
-        let _ = write!(pct_buf, "{cpu_pct}%");
+        write!(pct_buf, "{cpu_pct}%")?;
         let pct_str = pct_buf.as_str();
         let pct_w = pct_str.len();
 
@@ -1292,7 +1344,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
         if full_cpu_w <= avail(used) {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "CPU ")?;
-            write_cpu_gauge(out, ctx.theme, ctx.terminal, ctx.unicode, cpu_pct, CPU_GAUGE_CELLS)?;
+            write_cpu_gauge(out, ctx.theme, ctx.terminal, ctx.unicode, cpu_pct)?;
             out.write_char(' ')?;
             ctx.theme.write_styled(
                 out,
@@ -1326,7 +1378,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
             let min_cells = cores.len().min(8);
             if max_cells >= min_cells {
                 let group = choose_cores_per_cell::<8>(cores.len(), max_cells).max(preferred_group);
-                let cells = cores.len().div_ceil(group).min(max_cells);
+                let cells = cores.chunks(group).len().min(max_cells);
                 let w = sep_w + 2 + cells;
                 if cells > 0 && w <= avail(used) {
                     write_sep(out, ctx.theme, ctx.terminal, sep)?;
@@ -1341,7 +1393,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
         let io_total = telem.io_total_bps();
         if io_total > 0 {
             let mut io_buf = LineBuf::<20>::new();
-            let _ = write_rate_bps(&mut io_buf, io_total);
+            write_rate_bps(&mut io_buf, io_total)?;
             let io_str = io_buf.as_str();
             let io_w = sep_w + 3 + io_str.len(); // ` · IO <rate>`
             if io_w <= avail(used) {
@@ -1363,7 +1415,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
         // Segment 5: Physical memory footprint (` · MEM 68 MB`, Rule 50).
         if telem.phys_footprint_bytes > 0 {
             let mut mem_buf = LineBuf::<16>::new();
-            let _ = write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes);
+            write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes)?;
             let mem_str = mem_buf.as_str();
             let mem_w = sep_w + 4 + mem_str.len(); // ` · MEM <size>`
             if mem_w <= avail(used) {
@@ -1379,11 +1431,11 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
     let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.opt_syms());
     if total_syms > 0 {
         let mut sym_main = LineBuf::<20>::new();
-        let _ = write!(sym_main, "{total_syms} syms");
+        write!(sym_main, "{total_syms} syms")?;
         let sym_s = sym_main.as_str();
         let mut opt_tag = LineBuf::<20>::new();
         if ctx.workers.opt_syms() > 0 {
-            let _ = write!(opt_tag, " ({} opt)", ctx.workers.opt_syms());
+            write!(opt_tag, " ({} opt)", ctx.workers.opt_syms())?;
         }
         let opt_s = opt_tag.as_str();
         let full_w = sep_w + sym_s.len() + opt_s.len();
@@ -1455,11 +1507,11 @@ fn encode_worker_row(
             }
         }
         (Some(telem), 1) => {
-            let mut rw_buf = LineBuf::<64>::new();
-            let _ = format_rw_mem_chip(&mut rw_buf, telem, sep);
+            let mut rw_buf = LineBuf::<68>::new();
+            format_rw_mem_chip(&mut rw_buf, telem, sep)?;
             let full_w = columns(rw_buf.as_str());
-            let mut tm_buf = LineBuf::<32>::new();
-            let _ = format_thr_mem_chip(&mut tm_buf, telem, sep);
+            let mut tm_buf = LineBuf::<33>::new();
+            format_thr_mem_chip(&mut tm_buf, telem, sep)?;
             let short_w = columns(tm_buf.as_str());
             if full_w > 0 && budget >= MIN_LEFT_FOR_CHIP + 2 + full_w {
                 (RightChip::IoReadWriteMem, full_w)
@@ -1469,7 +1521,7 @@ fn encode_worker_row(
                 (RightChip::None, 0)
             }
         }
-        _ => (RightChip::None, 0),
+        (None, _) | (Some(_), 2..) => (RightChip::None, 0),
     };
 
     let left_budget = if right_w > 0 { budget.saturating_sub(right_w + 2) } else { budget };
@@ -1493,22 +1545,11 @@ fn encode_worker_row(
         if room > 0 {
             out.write_char(' ')?;
             left_used += 1;
-            let label = slot.label();
             let ellipsis = if ctx.unicode { "…" } else { "..." };
             let styled = ctx
                 .theme
                 .write_fg(out, ctx.terminal, ctx.theme.text, Token::Code, false)?;
-            if slot.is_cut() && room > columns(ellipsis) {
-                out.write_str(ellipsis)?;
-                left_used += columns(ellipsis);
-                left_used += fitting(
-                    out,
-                    label.trim_start_matches(':'),
-                    room.saturating_sub(columns(ellipsis)),
-                )?;
-            } else {
-                left_used += fit_symbol_tail(out, label, room, ellipsis)?;
-            }
+            left_used += fit_symbol_tail(out, slot, room, ellipsis)?;
             if styled {
                 out.write_str("\x1b[0m")?;
             }
@@ -1582,7 +1623,7 @@ fn encode_running_telemetry_row(
     // ` · 14 thr`
     if telem.thread_count > 0 {
         let mut thr_buf = LineBuf::<16>::new();
-        let _ = write!(thr_buf, "{} thr", telem.thread_count);
+        write!(thr_buf, "{} thr", telem.thread_count)?;
         let ts = thr_buf.as_str();
         if used + sep_w + ts.len() <= budget {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
@@ -1596,7 +1637,7 @@ fn encode_running_telemetry_row(
     let cpu_spark_cells = if budget >= 68 { SPARKLINE_LEN } else { 8 };
     let full_cpu_w = sep_w + 4 + cpu_spark_cells;
     let mut pct_buf = LineBuf::<8>::new();
-    let _ = write!(pct_buf, "{cpu_pct}%");
+    write!(pct_buf, "{cpu_pct}%")?;
     let compact_cpu_w = sep_w + 4 + pct_buf.as_str().len();
     if used + full_cpu_w <= budget {
         write_sep(out, ctx.theme, ctx.terminal, sep)?;
@@ -1628,16 +1669,16 @@ fn encode_running_telemetry_row(
     }
 
     // ` · R 479 MB/s · W 0 B/s` (or compact ` (R 479M W 0)` when tighter)
-    let mut r_full = LineBuf::<16>::new();
-    let _ = write_rate_bps(&mut r_full, telem.io_read_bps);
-    let mut w_full = LineBuf::<16>::new();
-    let _ = write_rate_bps(&mut w_full, telem.io_write_bps);
+    let mut r_full = LineBuf::<18>::new();
+    write_rate_bps(&mut r_full, telem.io_read_bps)?;
+    let mut w_full = LineBuf::<18>::new();
+    write_rate_bps(&mut w_full, telem.io_write_bps)?;
     let rw_full_w = sep_w + 2 + r_full.as_str().len() + sep_w + 2 + w_full.as_str().len();
 
-    let mut r_short = LineBuf::<12>::new();
-    let _ = write_rate_compact(&mut r_short, telem.io_read_bps);
-    let mut w_short = LineBuf::<12>::new();
-    let _ = write_rate_compact(&mut w_short, telem.io_write_bps);
+    let mut r_short = LineBuf::<14>::new();
+    write_rate_compact(&mut r_short, telem.io_read_bps)?;
+    let mut w_short = LineBuf::<14>::new();
+    write_rate_compact(&mut w_short, telem.io_write_bps)?;
     // ` (R 479M W 0)`
     let rw_short_w = 4 + r_short.as_str().len() + 3 + w_short.as_str().len() + 1;
 
@@ -1658,7 +1699,7 @@ fn encode_running_telemetry_row(
     // ` · mem 68 MB`
     if telem.phys_footprint_bytes > 0 {
         let mut mem_buf = LineBuf::<16>::new();
-        let _ = write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes);
+        write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes)?;
         let mem_s = mem_buf.as_str();
         let mem_w = sep_w + 4 + mem_s.len();
         if used + mem_w <= budget {
@@ -1697,7 +1738,7 @@ fn encode_idle_row(
     Ok(())
 }
 
-fn format_rw_mem_chip(buf: &mut LineBuf<64>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
+fn format_rw_mem_chip(buf: &mut LineBuf<68>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
     buf.write_str("R ")?;
     write_rate_bps(buf, telem.io_read_bps)?;
     buf.write_str(sep)?;
@@ -1717,10 +1758,10 @@ fn write_rw_mem_styled(
     telem: &RunTelemetry,
     sep: &str,
 ) -> fmt::Result {
-    let mut r_buf = LineBuf::<16>::new();
-    let _ = write_rate_bps(&mut r_buf, telem.io_read_bps);
-    let mut w_buf = LineBuf::<16>::new();
-    let _ = write_rate_bps(&mut w_buf, telem.io_write_bps);
+    let mut r_buf = LineBuf::<18>::new();
+    write_rate_bps(&mut r_buf, telem.io_read_bps)?;
+    let mut w_buf = LineBuf::<18>::new();
+    write_rate_bps(&mut w_buf, telem.io_write_bps)?;
     write_rw_styled(out, ctx, telem, sep, r_buf.as_str(), w_buf.as_str())?;
     write_memory(out, ctx, telem, sep)
 }
@@ -1748,7 +1789,7 @@ fn write_rw_styled(
     rate(out, "W ", telem.io_write_bps, write)
 }
 
-fn format_thr_mem_chip(buf: &mut LineBuf<32>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
+fn format_thr_mem_chip(buf: &mut LineBuf<33>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
     let mut any = false;
     if telem.thread_count > 0 {
         write!(buf, "{} thr", telem.thread_count)?;
@@ -1772,7 +1813,7 @@ fn write_thr_mem_styled(
 ) -> fmt::Result {
     if telem.thread_count > 0 {
         let mut thr_buf = LineBuf::<16>::new();
-        let _ = write!(thr_buf, "{} thr", telem.thread_count);
+        write!(thr_buf, "{} thr", telem.thread_count)?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, thr_buf.as_str())?;
     }
     write_memory(out, ctx, telem, if telem.thread_count > 0 { sep } else { "" })
@@ -1789,7 +1830,7 @@ fn write_memory(
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
         }
         let mut mem_buf = LineBuf::<16>::new();
-        let _ = write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes);
+        write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes)?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "mem ")?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, mem_buf.as_str())?;
     }
@@ -1803,8 +1844,8 @@ fn write_cpu_gauge(
     terminal: &Terminal,
     unicode: bool,
     pct: u8,
-    width: usize,
 ) -> fmt::Result {
+    let width = CPU_GAUGE_CELLS;
     let clamped = pct.min(100);
     let filled = if clamped == 0 {
         0
@@ -1818,7 +1859,8 @@ fn write_cpu_gauge(
     let mut painter = CellPainter::new(theme, terminal);
     for i in 0..width {
         if i < filled {
-            let pos_pct = u8::try_from((((i + 1) * 100) / width).min(100)).expect("percentage fits in u8");
+            // The loop bounds put the percentage in 0..=100.
+            let [pos_pct, ..] = ((i + 1) * 100 / width).to_le_bytes();
             painter.emit(out, pos_pct, fill_ch)?;
         } else {
             painter.emit(out, 0, empty_ch)?;
@@ -1860,10 +1902,10 @@ fn write_sparkline<const N: usize>(
     width: usize,
 ) -> fmt::Result {
     let mut samples = [0u8; SPARKLINE_LEN];
-    let w = width.min(SPARKLINE_LEN);
-    ring.copy_recent_into(&mut samples[..w]);
+    let recent = samples.get_mut(..width.min(SPARKLINE_LEN)).ok_or(fmt::Error)?;
+    ring.copy_recent_into(recent);
     let mut painter = CellPainter::new(theme, terminal);
-    for &pct in &samples[..w] {
+    for &pct in recent.iter() {
         let ch = hud_block_glyph(pct, unicode);
         painter.emit(out, pct, ch)?;
     }
@@ -1984,7 +2026,8 @@ fn write_scaled(
         return write!(out, "{}{m}", (value + mega / 2) / mega);
     }
     let (scale, suffix) = if value < giga { (mega, m) } else { (giga, g) };
-    let tenths = (value * 10 + scale / 2) / scale;
+    // Only the remainder needs scaling before division, even at u64::MAX.
+    let tenths = (value / scale) * 10 + ((value % scale) * 10 + scale / 2) / scale;
     write!(out, "{}.{}{suffix}", tenths / 10, tenths % 10)
 }
 
@@ -2006,11 +2049,12 @@ fn write_rate_compact(out: &mut dyn fmt::Write, bps: u64) -> fmt::Result {
 
 fn fit_symbol_tail(
     out: &mut dyn fmt::Write,
-    symbol: &str,
+    slot: &WorkerSlot,
     max_cols: usize,
     ellipsis: &str,
 ) -> Result<usize, fmt::Error> {
-    if columns(symbol) <= max_cols {
+    let symbol = slot.label();
+    if !slot.is_cut() && columns(symbol) <= max_cols {
         return fitting(out, symbol, max_cols);
     }
     let ell_w = columns(ellipsis);
@@ -2018,21 +2062,9 @@ fn fit_symbol_tail(
         return fitting(out, symbol, max_cols);
     }
     let tail_budget = max_cols - ell_w;
-    let mut start = symbol.len();
-    let mut used = 0usize;
-    for (idx, ch) in symbol.char_indices().rev() {
-        if ch.is_control() {
-            continue;
-        }
-        let w = blaze_unicode::char_width(ch).unwrap_or(0);
-        if used + w > tail_budget {
-            break;
-        }
-        used += w;
-        start = idx;
-    }
+    let tail = crate::encode::fitting_tail(symbol, tail_budget);
     out.write_str(ellipsis)?;
-    let tail_used = fitting(out, symbol[start..].trim_start_matches(':'), tail_budget)?;
+    let tail_used = fitting(out, tail, tail_budget)?;
     Ok(ell_w + tail_used)
 }
 
@@ -2464,6 +2496,54 @@ mod tests {
     }
 
     #[test]
+    fn dock_waits_for_fragmented_child_output_even_across_resize() {
+        let workers = ActiveWorkerSlots::EMPTY;
+        let term = rich_terminal();
+        let units: &[&[u8]] = &[
+            "🦀".as_bytes(),
+            b"\x1b[38;5;201m",
+            b"\x1b(B",
+            b"\x1b]0;title\x07",
+            b"\x1b]8;;url\x1b\\",
+            b"\x1bPpayload\x07\x1b\\",
+            b"\x1bPtmux;\x1b\x1b]0;title\x1b\x1b\\\x1b\\",
+            b"\x1b[?2026hchild\x1b[?2026l",
+            b"\x1b[?25;2026hchild\x1b[?2026;25l",
+            b"\x1b[?02026;7hchild\x1b[?7;02026l",
+        ];
+        for &unit in units {
+            for split in 1..unit.len() {
+                let mut pane = SplitPane::<64>::new(SplitPaneOpts::new(rich_caps(100, 30), false), 0);
+                let mut sink = VecSink::new();
+                pane.on_child_output(10, &unit[..split], &workers, &term, &mut sink).unwrap();
+                pane.on_tick(150, &workers, None, &term, &mut sink).unwrap();
+                assert!(sink.0.ends_with(&unit[..split]));
+                assert_eq!(pane.next_deadline_ms(), None);
+                let resize = pane.on_resize(200, 20, 80, &workers, &term, &mut sink).unwrap();
+                assert_eq!(resize.child_winsize, Some(PaneSize { rows: 17, cols: 80 }));
+                assert!(!resize.emitted);
+                assert!(!pane.on_tick(300, &workers, None, &term, &mut sink).unwrap().emitted);
+                pane.on_child_output(310, &unit[split..], &workers, &term, &mut sink).unwrap();
+                assert!(sink.0.windows(unit.len()).any(|chunk| chunk == unit));
+                assert!(sink.as_str().contains("\x1b[1;17r"));
+                assert!(pane.next_deadline_ms().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn sparkline_keeps_chronology_past_byte_sized_indices() {
+        let mut ring = SparklineRing::<300>::new();
+        for i in 0..560 {
+            ring.push(u8::try_from(i % 101).unwrap());
+        }
+        assert_eq!(ring.len(), 300);
+        for i in 0..300 {
+            assert_eq!(usize::from(ring.get(i)), (i + 260) % 101);
+        }
+    }
+
+    #[test]
     fn rolling_cpu_and_io_sparkline_rings_update_and_evict_chronologically() {
         let mut pane = SplitPane::<256>::new(SplitPaneOpts::new(rich_caps(140, 30), false), 0);
         let workers = ActiveWorkerSlots::EMPTY;
@@ -2552,6 +2632,37 @@ mod tests {
     }
 
     #[test]
+    fn unmatched_worker_end_never_retires_a_visible_slot() {
+        let mut workers = ActiveWorkerSlots::EMPTY;
+        let limit = u16::try_from(MAX_DOCK_WORKERS).unwrap();
+        for id in 0..=limit {
+            workers.begin_worker(id, JitTier::Jit, "task", 0);
+        }
+        assert_eq!(workers.active_count(), limit + 1);
+        workers.end_worker(limit - 1, JitTier::Jit, false);
+        assert_eq!(workers.active_count(), limit);
+        workers.end_worker(limit - 1, JitTier::Jit, false);
+        assert_eq!(workers.active_count(), limit);
+        workers.end_worker(limit, JitTier::Jit, false);
+        assert_eq!(workers.active_count(), limit - 1);
+    }
+
+    #[test]
+    fn narrow_dock_keeps_the_tail_of_a_preclipped_symbol() -> fmt::Result {
+        let mut symbol = String::new();
+        for _ in 0..WORKER_SYM_BYTES {
+            symbol.push('a');
+        }
+        symbol.push_str("::界main");
+        let slot = WorkerSlot::new(0, JitTier::Jit, &symbol, 0);
+        assert!(slot.is_cut());
+        let mut out = String::new();
+        assert_eq!(fit_symbol_tail(&mut out, &slot, 7, "…")?, 7);
+        assert_eq!(out, "…界main");
+        Ok(())
+    }
+
+    #[test]
     fn narrow_terminals_never_exceed_term_cols_budget() {
         let term = rich_terminal();
         let mut telem = RunTelemetry::EMPTY;
@@ -2629,6 +2740,25 @@ mod tests {
             let _ = pane.on_exit(&mut sink).unwrap();
             assert_eq!(sink.0.as_slice(), b"raw stdout\n", "passthrough must never inject escapes");
         }
+    }
+
+    #[test]
+    fn zero_size_resize_defers_teardown_until_utf8_is_complete() -> fmt::Result {
+        let mut pane = SplitPane::<0>::new(SplitPaneOpts::new(rich_caps(20, 6), false), 0);
+        let workers = ActiveWorkerSlots::EMPTY;
+        let term = rich_terminal();
+        let mut sink = VecSink::new();
+        pane.on_child_output(1, b"\xe7", &workers, &term, &mut sink)?;
+        assert_eq!(pane.mode(), SplitMode::Active);
+        let step = pane.on_resize(2, 0, 0, &workers, &term, &mut sink)?;
+        assert_eq!(step.child_winsize, Some(PaneSize { rows: 0, cols: 0 }));
+        assert!(!step.emitted);
+        pane.on_child_output(3, b"\x95\x8c", &workers, &term, &mut sink)?;
+        assert_eq!(pane.mode(), SplitMode::PassThrough);
+        assert!(sink.as_str().contains('界'));
+        assert!(sink.as_str().contains("\x1b[r"));
+        assert!(!sink.as_str().contains("\x1b[J"));
+        Ok(())
     }
 
     #[test]

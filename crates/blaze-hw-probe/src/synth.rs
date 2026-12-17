@@ -8,8 +8,9 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
+use crate::ceil_div;
 use crate::profile::{HardwareProfile, MemLevel, NeuralAccelerator};
 
 /// Optimization objective guiding candidate ranking in [`synthesize_schedule`].
@@ -105,7 +106,7 @@ pub enum SynthError {
     /// Hardware profile had no backing main memory level (`Hbm` or `UnifiedDram`).
     MissingMainMemory,
     /// Hardware profile had invalid zero execution parameters (`warp_lanes`, `max_threads_per_group`,
-    /// bandwidth, or matrix-unit tile dimensions).
+    /// register limit, bandwidth, L2 capacity, bank count, word size or matrix-unit tile dimensions).
     InvalidProfile,
     /// Every candidate violated at least one hard constraint (SRAM capacity, threads, registers,
     /// or bank conflicts).
@@ -169,25 +170,27 @@ pub fn synthesize_top_k_schedules(
         return Ok(Vec::new());
     }
 
-    let mut ranked = Vec::<(u128, SynthesizedSchedule)>::new();
+    // Keep scratch owned even if candidate growth or result allocation unwinds.
+    let mut ranked = LinearGuard::new(
+        Vec::<(u128, SynthesizedSchedule)>::new(),
+        move |rows| rows.drop_with(alloc),
+    );
     enumerate_verified(&ctx, |score, sched| {
         ranked.push((score, sched));
     });
 
     if ranked.is_empty() {
-        ranked.free();
         return Err(SynthError::NoFeasibleSchedule);
     }
 
     ranked.sort_unstable_by(|(sa, a), (sb, b)| compare_candidates(*sa, a, *sb, b));
     ranked.truncate(top_k);
 
-    let mut out = Vec::with_capacity(ranked.len());
+    let mut out = LinearGuard::new(Vec::with_capacity(ranked.len()), |v| v.drop_with(alloc));
     for (_, sched) in ranked.iter().copied() {
         out.push(sched);
     }
-    ranked.free();
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Simulates exact SRAM bank occupancy for a 2D tile (`tile_rows` rows of `row_bytes` bytes)
@@ -206,46 +209,61 @@ pub fn verify_tile_swizzle(
     swizzle_bits: u8,
     swizzle_shift: u8,
 ) -> u16 {
-    if bank_count <= 1 {
+    if bank_count == 0 || word_bytes == 0 || tile_rows == 0 || vec_bytes == 0
+        || row_bytes % vec_bytes != 0 || row_bytes == 0
+    {
+        return u16::MAX;
+    }
+    if bank_count == 1 {
         return if swizzle_bits == 0 { 1 } else { u16::MAX };
     }
     let banks = usize::from(bank_count);
-    if word_bytes == 0
-        || banks > 128
+    if banks > 128
         || !bank_count.is_power_of_two()
         || !word_bytes.is_power_of_two()
         || !vec_bytes.is_power_of_two()
         || !row_bytes.is_power_of_two()
-        || row_bytes < vec_bytes
-        || tile_rows == 0
     {
         return u16::MAX;
     }
 
     let bank_span_bytes = u32::from(bank_count).saturating_mul(u32::from(word_bytes));
     let src_bit = bank_span_bytes.max(row_bytes).trailing_zeros();
-    let tile_bytes = tile_rows.saturating_mul(row_bytes);
+    let tile_bytes = u64::from(tile_rows) * u64::from(row_bytes);
 
     if swizzle_bits > 0 {
         if u32::from(swizzle_shift) != vec_bytes.trailing_zeros() {
             return u16::MAX;
         }
         let target_hi = u32::from(swizzle_shift).saturating_add(u32::from(swizzle_bits));
-        if target_hi > src_bit || target_hi >= 31 {
+        if target_hi > src_bit {
             return u16::MAX;
         }
-        let span = 1u32 << target_hi;
-        if tile_bytes < span || !tile_bytes.is_multiple_of(span) {
+        let span = 1u64 << target_hi;
+        if tile_bytes < span || tile_bytes % span != 0 {
             return u16::MAX;
         }
     }
 
     let words_per_vec = (vec_bytes / u32::from(word_bytes)).max(1);
+    // A vector wider than a bank cycle occupies a phase alone and spans
+    // an integral number of complete cycles. Never iterate over its words.
+    if words_per_vec >= u32::from(bank_count) {
+        return u16::try_from(words_per_vec / u32::from(bank_count)).unwrap_or(u16::MAX);
+    }
     let phase_lanes = (u32::from(bank_count) / words_per_vec).max(1);
     let cols = (row_bytes / vec_bytes).max(1);
 
     let mut max_ways: u16 = 1;
-    let mut bank_hits = [0u16; 128];
+    let mut hits = [0u16; 128];
+    let Some(bank_hits) = hits.get_mut(..banks) else {
+        return u16::MAX;
+    };
+    // At most 128 power-of-two banks, so the low byte holds every bank bit.
+    let bank_index = |word: u64| {
+        let [low, ..] = word.to_le_bytes();
+        usize::from(low) & (banks - 1)
+    };
 
     // Pattern 1: column-major / transposed MMA fragment loads across rows at fixed column.
     let col_samples = cols.min(8);
@@ -253,21 +271,20 @@ pub fn verify_tile_swizzle(
     for col_idx in 0..col_samples {
         let mut phase_start = 0u32;
         while phase_start < row_limit {
-            bank_hits[..banks].fill(0);
+            bank_hits.fill(0);
             for lane in 0..phase_lanes {
                 let row = phase_start + lane;
                 if row >= tile_rows {
                     break;
                 }
-                let addr = row.saturating_mul(row_bytes) + col_idx.saturating_mul(vec_bytes);
+                let addr = u64::from(row) * u64::from(row_bytes) + u64::from(col_idx * vec_bytes);
                 let phys = apply_xor_swizzle(addr, src_bit, swizzle_bits, swizzle_shift);
-                let base_word = phys / u32::from(word_bytes);
+                let base_word = phys / u64::from(word_bytes);
                 for w in 0..words_per_vec {
-                    let bank = ((base_word + w) as usize) & (banks - 1);
-                    bank_hits[bank] = bank_hits[bank].saturating_add(1);
-                    if bank_hits[bank] > max_ways {
-                        max_ways = bank_hits[bank];
-                    }
+                    let bank = bank_index(base_word + u64::from(w));
+                    let Some(hit) = bank_hits.get_mut(bank) else { return u16::MAX };
+                    *hit = (*hit).saturating_add(1);
+                    max_ways = max_ways.max(*hit);
                 }
             }
             phase_start = phase_start.saturating_add(phase_lanes);
@@ -278,17 +295,16 @@ pub fn verify_tile_swizzle(
     let row_phase_lanes = phase_lanes.min(cols);
     let row_samples = tile_rows.min(8);
     for row in 0..row_samples {
-        bank_hits[..banks].fill(0);
+        bank_hits.fill(0);
         for lane in 0..row_phase_lanes {
-            let addr = row.saturating_mul(row_bytes) + lane.saturating_mul(vec_bytes);
+            let addr = u64::from(row) * u64::from(row_bytes) + u64::from(lane * vec_bytes);
             let phys = apply_xor_swizzle(addr, src_bit, swizzle_bits, swizzle_shift);
-            let base_word = phys / u32::from(word_bytes);
+            let base_word = phys / u64::from(word_bytes);
             for w in 0..words_per_vec {
-                let bank = ((base_word + w) as usize) & (banks - 1);
-                bank_hits[bank] = bank_hits[bank].saturating_add(1);
-                if bank_hits[bank] > max_ways {
-                    max_ways = bank_hits[bank];
-                }
+                let bank = bank_index(base_word + u64::from(w));
+                let Some(hit) = bank_hits.get_mut(bank) else { return u16::MAX };
+                *hit = (*hit).saturating_add(1);
+                max_ways = max_ways.max(*hit);
             }
         }
     }
@@ -297,11 +313,11 @@ pub fn verify_tile_swizzle(
 }
 
 #[inline]
-const fn apply_xor_swizzle(addr: u32, src_bit: u32, swizzle_bits: u8, swizzle_shift: u8) -> u32 {
+const fn apply_xor_swizzle(addr: u64, src_bit: u32, swizzle_bits: u8, swizzle_shift: u8) -> u64 {
     if swizzle_bits == 0 {
         return addr;
     }
-    let mask = (1u32 << swizzle_bits) - 1;
+    let mask = (1u64 << swizzle_bits) - 1;
     let hi = (addr >> src_bit) & mask;
     addr ^ (hi << swizzle_shift)
 }
@@ -316,7 +332,6 @@ struct SynthContext<'a> {
     main_mem: &'a MemLevel,
     l2: Option<&'a MemLevel>,
     neural_accel: Option<NeuralAccelerator>,
-    use_neural_accelerator: bool,
     align_m: u32,
     align_n: u32,
     align_k: u32,
@@ -335,12 +350,16 @@ impl<'a> SynthContext<'a> {
         {
             return Err(SynthError::InvalidProblem);
         }
-        if profile.warp_lanes == 0 || profile.max_threads_per_group == 0 {
+        if profile.warp_lanes == 0 || profile.max_threads_per_group == 0 || profile.max_regs_per_thread == 0 {
             return Err(SynthError::InvalidProfile);
         }
         let sram = profile.fast_sram().ok_or(SynthError::MissingFastSram)?;
         let main_mem = profile.main_mem().ok_or(SynthError::MissingMainMemory)?;
-        if sram.bandwidth_gb_s == 0 || main_mem.bandwidth_gb_s == 0 {
+        let l2 = profile.l2_cache();
+        if sram.bandwidth_gb_s == 0 || main_mem.bandwidth_gb_s == 0
+            || sram.bank_count == 0 || sram.word_bytes == 0
+            || matches!(l2, Some(cache) if cache.bandwidth_gb_s == 0 || cache.capacity_bytes == 0)
+        {
             return Err(SynthError::InvalidProfile);
         }
         let (align_m, align_n, align_k) = match profile.matrix_unit {
@@ -352,24 +371,22 @@ impl<'a> SynthContext<'a> {
             }
             None => (8, 8, 8),
         };
-        let neural_accel = profile.neural_accelerator();
-        let use_neural_accelerator =
-            neural_accel.is_some() && problem.m >= 64 && problem.n >= 64 && problem.k >= 32;
-
         let base_compute_gflops = match profile.matrix_unit {
             Some(mu) => mu.peak_gflops().max(u64::from(profile.scalar_peak_gflops)),
             None => u64::from(profile.scalar_peak_gflops),
         };
-        let peak_gflops = match neural_accel {
-            Some(na) if use_neural_accelerator && problem.elem_bytes <= 2 => {
-                let na_gflops = if problem.elem_bytes == 1 && na.peak_int8_tops > 0 {
-                    na.peak_int8_gops()
-                } else {
-                    na.peak_fp16_gflops()
-                };
-                na_gflops.max(base_compute_gflops)
-            }
-            Some(_) | None => base_compute_gflops,
+        let neural = profile.neural_accelerator();
+        let neural_peak = match neural {
+            Some(na) if problem.elem_bytes == 1 => na.peak_int8_gops(),
+            Some(na) if problem.elem_bytes == 2 => na.peak_fp16_gflops(),
+            Some(_) | None => 0,
+        };
+        let (neural_accel, peak_gflops) = if neural_peak > base_compute_gflops
+            && problem.m >= 64 && problem.n >= 64 && problem.k >= 32
+        {
+            (neural, neural_peak)
+        } else {
+            (None, base_compute_gflops)
         };
         if peak_gflops == 0 {
             return Err(SynthError::InvalidProfile);
@@ -389,9 +406,8 @@ impl<'a> SynthContext<'a> {
             profile,
             sram,
             main_mem,
-            l2: profile.l2_cache(),
+            l2,
             neural_accel,
-            use_neural_accelerator,
             align_m,
             align_n,
             align_k,
@@ -408,29 +424,17 @@ fn build_tile_candidates(align: u32, is_k: bool, preferred: Option<u32>) -> ([u3
     let mut out = [0u32; 10];
     let mut len = 0usize;
 
-    // Always include the native hardware alignment tile itself.
-    if align > 0 {
-        out[len] = align;
-        len += 1;
-    }
-
     let pool: &[u32] = if is_k { &K_POOL } else { &MN_POOL };
-    for &c in pool {
-        if c >= align && c.is_multiple_of(align) && !out[..len].contains(&c) {
-            out[len] = c;
+    // At most one alignment, six pool entries and one preferred tile.
+    let candidates = core::iter::once(align)
+        .chain(pool.iter().copied())
+        .chain(preferred.filter(|_| !is_k));
+    for c in candidates {
+        if align != 0 && c >= align && c % align == 0 && !out.contains(&c) {
+            let Some(slot) = out.get_mut(len) else { break };
+            *slot = c;
             len += 1;
         }
-    }
-
-    if !is_k
-        && let Some(pref) = preferred
-        && pref >= align
-        && pref.is_multiple_of(align)
-        && !out[..len].contains(&pref)
-        && len < out.len()
-    {
-        out[len] = pref;
-        len += 1;
     }
 
     (out, len)
@@ -443,11 +447,11 @@ fn compute_l2_swizzle_group_m(
     l2: Option<&MemLevel>,
 ) -> u32 {
     let exceeds_l2 = match l2 {
-        Some(cache) if cache.capacity_bytes > 0 => {
+        Some(cache) => {
             unique_ab_bytes > u128::from(cache.capacity_bytes)
                 || unique_ab_bytes > L2_SWIZZLE_MIN_BYTES
         }
-        Some(_) | None => unique_ab_bytes > L2_SWIZZLE_MIN_BYTES,
+        None => unique_ab_bytes > L2_SWIZZLE_MIN_BYTES,
     };
     if !exceeds_l2 || grid_n < 4 {
         return 0;
@@ -467,14 +471,14 @@ fn choose_vector_width(tile_k: u32, tile_n: u32, elem_bytes: u8, sram: &MemLevel
     let row_a = tile_k.saturating_mul(eb);
     let row_b = tile_n.saturating_mul(eb);
 
-    let mut vec_bytes = 16u32;
-    while vec_bytes >= eb {
-        if vec_bytes <= max_vec_bytes
-            && vec_bytes.is_power_of_two()
-            && row_a.is_multiple_of(vec_bytes)
-            && row_b.is_multiple_of(vec_bytes)
+    let mut vec_bytes = 16u8;
+    while vec_bytes >= elem_bytes {
+        let width = u32::from(vec_bytes);
+        if width <= max_vec_bytes
+            && row_a % width == 0
+            && row_b % width == 0
         {
-            return (vec_bytes / eb) as u8;
+            return vec_bytes / elem_bytes;
         }
         vec_bytes /= 2;
     }
@@ -489,15 +493,15 @@ fn synthesize_minimal_swizzle(
     vec_bytes: u32,
     sram: &MemLevel,
 ) -> Option<(u8, u8)> {
-    if sram.bank_count <= 1 {
+    let eb = u32::from(elem_bytes);
+    let row_bytes_a = tile_k.checked_mul(eb)?;
+    let row_bytes_b = tile_n.checked_mul(eb)?;
+    if sram.bank_count == 1 {
         return Some((0, 0));
     }
-    let eb = u32::from(elem_bytes);
-    let row_bytes_a = tile_k.saturating_mul(eb);
-    let row_bytes_b = tile_n.saturating_mul(eb);
-    let shift = vec_bytes.trailing_zeros() as u8;
+    let Ok(shift) = u8::try_from(vec_bytes.trailing_zeros()) else { return None };
 
-    for bits in 0u8..=6u8 {
+    for bits in 0u8..=7u8 {
         let ways_a = verify_tile_swizzle(
             tile_m,
             row_bytes_a,
@@ -534,12 +538,12 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
     let (k_cands, k_len) = build_tile_candidates(ctx.align_k, true, None);
 
     let max_warps =
-        (ctx.profile.max_threads_per_group / ctx.profile.warp_lanes).clamp(1, 32) as u8;
+        (ctx.profile.max_threads_per_group / ctx.profile.warp_lanes).clamp(1, 32);
     let eb = u64::from(ctx.problem.elem_bytes);
 
-    for &tm in &m_cands[..m_len] {
-        for &tn in &n_cands[..n_len] {
-            for &tk in &k_cands[..k_len] {
+    for &tm in m_cands.iter().take(m_len) {
+        for &tn in n_cands.iter().take(n_len) {
+            for &tk in k_cands.iter().take(k_len) {
                 let vector_width = choose_vector_width(tk, tn, ctx.problem.elem_bytes, ctx.sram);
                 let vec_bytes = u32::from(vector_width).saturating_mul(u32::from(ctx.problem.elem_bytes));
 
@@ -555,18 +559,17 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
                     continue;
                 };
 
-                let stage_bytes =
-                    (u64::from(tm).saturating_mul(u64::from(tk))
-                        + u64::from(tk).saturating_mul(u64::from(tn)))
-                    .saturating_mul(eb);
+                // M+N < 2^33, K <= u16::MAX, elements <= 16 bytes and stages <= 4.
+                // Even the full pipeline fits in 55 bits.
+                let stage_bytes = (u64::from(tm) + u64::from(tn)) * u64::from(tk) * eb;
                 if stage_bytes == 0 || stage_bytes > ctx.sram.capacity_bytes {
                     continue;
                 }
 
-                let max_stages = ctx.problem.k.div_ceil(tk).clamp(1, 4) as u8;
+                let max_stages = u8::try_from(ceil_div(ctx.problem.k, tk)).unwrap_or(4).clamp(1, 4);
 
                 for stages in 1u8..=max_stages {
-                    let shared_bytes_used = stage_bytes.saturating_mul(u64::from(stages));
+                    let shared_bytes_used = stage_bytes * u64::from(stages);
                     if shared_bytes_used > ctx.sram.capacity_bytes {
                         continue;
                     }
@@ -576,7 +579,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
 
                     for &use_async_dma in dma_options {
                         for consumer_warps in [1u8, 2, 4, 8] {
-                            if consumer_warps > max_warps {
+                            if u16::from(consumer_warps) > max_warps {
                                 continue;
                             }
                             let prod_options: &[u8] = if ctx.profile.has_warp_spec
@@ -591,25 +594,19 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
                             for &producer_warps in prod_options {
                                 let total_warps =
                                     u16::from(producer_warps).saturating_add(u16::from(consumer_warps));
-                                let total_threads =
-                                    total_warps.saturating_mul(ctx.profile.warp_lanes);
-                                if total_threads == 0
-                                    || total_threads > ctx.profile.max_threads_per_group
-                                {
+                                let Some(total_threads) = total_warps.checked_mul(ctx.profile.warp_lanes) else {
+                                    continue;
+                                };
+                                if total_threads > ctx.profile.max_threads_per_group {
                                     continue;
                                 }
 
                                 // Check per-thread register file capacity for C accumulators + scratch.
-                                if ctx.profile.max_regs_per_thread > 0 {
-                                    let consumer_threads =
-                                        u32::from(consumer_warps) * u32::from(ctx.profile.warp_lanes);
-                                    let out_elems_per_thread =
-                                        (tm.saturating_mul(tn)).div_ceil(consumer_threads.max(1));
-                                    let accum_regs = out_elems_per_thread.max(1);
-                                    let needed_regs = accum_regs.saturating_add(16);
-                                    if needed_regs > u32::from(ctx.profile.max_regs_per_thread) {
-                                        continue;
-                                    }
+                                let consumer_threads =
+                                    u64::from(consumer_warps) * u64::from(ctx.profile.warp_lanes);
+                                let accum_regs = ceil_div(u64::from(tm) * u64::from(tn), consumer_threads);
+                                if accum_regs + 16 > u64::from(ctx.profile.max_regs_per_thread) {
+                                    continue;
                                 }
 
                                 let (est_time_ns, est_occupancy_pct, l2_swizzle_group_m, score) =
@@ -646,7 +643,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
                                     swizzle_shift,
                                     vector_width,
                                     l2_swizzle_group_m,
-                                    use_neural_accelerator: ctx.use_neural_accelerator,
+                                    use_neural_accelerator: ctx.neural_accel.is_some(),
                                     shared_bytes_used,
                                     est_time_ns,
                                     est_occupancy_pct,
@@ -680,9 +677,9 @@ fn evaluate_candidate(
     let p = ctx.problem;
     let eb = u64::from(p.elem_bytes);
 
-    let grid_m = u64::from(p.m.div_ceil(tm));
-    let grid_n = u64::from(p.n.div_ceil(tn));
-    let k_iters = u64::from(p.k.div_ceil(tk));
+    let grid_m = u64::from(ceil_div(p.m, tm));
+    let grid_n = u64::from(ceil_div(p.n, tn));
+    let k_iters = u64::from(ceil_div(p.k, tk));
     let num_tiles = grid_m.saturating_mul(grid_n).max(1);
 
     // Padded compute work vs true problem work (penalizes oversized tiles on small-M decode).
@@ -706,15 +703,15 @@ fn evaluate_candidate(
     let resident_ctas = ctas_by_sram.min(ctas_by_threads).max(1);
     let active_threads = (resident_ctas * u64::from(total_threads))
         .min(u64::from(ctx.profile.max_threads_per_group));
-    let est_occupancy_pct =
-        ((active_threads * 100) / u64::from(ctx.profile.max_threads_per_group)).clamp(1, 100) as u8;
+    let occupancy = (active_threads * 100) / u64::from(ctx.profile.max_threads_per_group);
+    let est_occupancy_pct = u8::try_from(occupancy).unwrap_or(100).clamp(1, 100);
 
     // Wave quantization efficiency across chip compute units.
     let chip_slots = ctx.est_cus.saturating_mul(resident_ctas).max(1);
-    let waves = num_tiles.div_ceil(chip_slots).max(1);
+    let waves = ceil_div(num_tiles, chip_slots).max(1);
     let wave_eff_pct =
         (u128::from(num_tiles).saturating_mul(100) / u128::from(waves.saturating_mul(chip_slots)))
-            .clamp(1, 100) as u64;
+            .clamp(1, 100);
 
     // Compute throughput (GFLOP/s) scaled by wave efficiency, occupancy, and warp utilization.
     let occ_factor = 70u64 + (30u64 * u64::from(est_occupancy_pct)) / 100;
@@ -731,9 +728,7 @@ fn evaluate_candidate(
     // transposed/smaller tiles under-utilize the datapath.
     let na_tile_eff: u64 = match ctx.neural_accel {
         Some(na)
-            if ctx.use_neural_accelerator
-                && p.elem_bytes <= 2
-                && na.preferred_tile_m > 0
+            if na.preferred_tile_m > 0
                 && na.preferred_tile_n > 0 =>
         {
             if tm == na.preferred_tile_m && tn == na.preferred_tile_n {
@@ -749,13 +744,13 @@ fn evaluate_candidate(
         Some(_) | None => 100,
     };
     let eff_gflops = ((u128::from(ctx.peak_gflops)
-        * u128::from(wave_eff_pct)
+        * wave_eff_pct
         * u128::from(occ_factor)
         * u128::from(warp_eff)
         * u128::from(na_tile_eff))
         / 100_000_000)
         .max(1);
-    let compute_ns = total_flops.div_ceil(eff_gflops).max(1);
+    let compute_ns = ceil_div(total_flops, eff_gflops).max(1);
 
     // Memory traffic model: compulsory footprint + tiled re-fetch filtered by L2 cache
     // and boosted by 2D threadgroup L2 tile swizzling across adjacent M-row groups.
@@ -771,10 +766,10 @@ fn evaluate_candidate(
 
     let l2_swizzle_group_m = compute_l2_swizzle_group_m(grid_m, grid_n, unique_ab_bytes, ctx.l2);
     let base_l2_hit_pct: u128 = match ctx.l2 {
-        Some(l2) if l2.capacity_bytes > 0 => {
+        Some(l2) => {
             (u128::from(l2.capacity_bytes) * 100 / unique_ab_bytes.max(1)).min(85)
         }
-        Some(_) | None => 0,
+        None => 0,
     };
     let swizzle_l2_hit_pct: u128 = match ctx.l2 {
         Some(_) if l2_swizzle_group_m >= 8 => 82,
@@ -799,12 +794,12 @@ fn evaluate_candidate(
         125
     };
 
-    let main_mem_ns = main_mem_bytes.div_ceil(u128::from(ctx.main_mem.bandwidth_gb_s));
+    let main_mem_ns = ceil_div(main_mem_bytes, u128::from(ctx.main_mem.bandwidth_gb_s));
     let l2_ns = match ctx.l2 {
-        Some(l2) if l2.bandwidth_gb_s > 0 => l2_bytes.div_ceil(u128::from(l2.bandwidth_gb_s)),
-        Some(_) | None => 0,
+        Some(l2) => ceil_div(l2_bytes, u128::from(l2.bandwidth_gb_s)),
+        None => 0,
     };
-    let sram_ns = sram_bytes.div_ceil(u128::from(ctx.sram.bandwidth_gb_s));
+    let sram_ns = ceil_div(sram_bytes, u128::from(ctx.sram.bandwidth_gb_s));
     let mem_ns = ((main_mem_ns + l2_ns / 2 + sram_ns / 4) * vec_penalty_pct) / 100;
 
     // Software pipeline overlap, latency hiding, and prologue/epilogue drain.
@@ -848,11 +843,7 @@ fn evaluate_candidate(
 
     let exec_ns = dma_adj_ns.saturating_add(stall_ns).saturating_add(drain_ns);
     let total_time_ns = u128::from(ctx.profile.launch_overhead_ns).saturating_add(exec_ns);
-    let est_time_ns = if total_time_ns > u128::from(u64::MAX) {
-        u64::MAX
-    } else {
-        total_time_ns as u64
-    };
+    let est_time_ns = u64::try_from(total_time_ns).unwrap_or(u64::MAX);
 
     // Goal-tailored objective score (smaller is better).
     let score = match p.goal {
@@ -907,4 +898,8 @@ fn compare_candidates(
         .then_with(|| a.tile_m.cmp(&b.tile_m))
         .then_with(|| a.tile_n.cmp(&b.tile_n))
         .then_with(|| a.tile_k.cmp(&b.tile_k))
+        .then_with(|| a.pipeline_stages.cmp(&b.pipeline_stages))
+        .then_with(|| a.use_async_dma.cmp(&b.use_async_dma))
+        .then_with(|| a.consumer_warps.cmp(&b.consumer_warps))
+        .then_with(|| a.producer_warps.cmp(&b.producer_warps))
 }

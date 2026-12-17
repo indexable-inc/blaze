@@ -18,7 +18,7 @@ use blaze_git_fetch::{
     Oid, PktWhy,
     protocol::{find_ref, ls_refs},
 };
-use blaze_own::{Alloc, AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, Int as _, String, Vec};
 
 use crate::fetch::NetFailure;
 
@@ -171,11 +171,13 @@ pub fn parse_remote_spec(raw: &str) -> Result<RemoteSpec<'_>, RemoteSpecError<'_
             Ok(RemoteSpec { owner, repo, rev: RemoteRev::DefaultBranch })
         }
         Some(idx) => {
-            let (repo_raw, suffix) = after_owner.split_at(idx);
-            let delim = suffix.as_bytes()[0];
-            let tail = &suffix[1..];
+            let repo_raw = after_owner.get(..idx).ok_or(RemoteSpecError::UnsupportedPath(raw))?;
+            let suffix = after_owner.get(idx..).ok_or(RemoteSpecError::UnsupportedPath(raw))?;
+            let mut chars = suffix.chars();
+            let delim = chars.next().ok_or(RemoteSpecError::UnsupportedPath(suffix))?;
+            let tail = chars.as_str();
             match delim {
-                b'@' => {
+                '@' => {
                     let repo = strip_dot_git(repo_raw);
                     if !is_valid_segment(repo) {
                         return Err(RemoteSpecError::InvalidRepo(repo));
@@ -183,7 +185,7 @@ pub fn parse_remote_spec(raw: &str) -> Result<RemoteSpec<'_>, RemoteSpecError<'_
                     let rev = parse_rev(tail)?;
                     Ok(RemoteSpec { owner, repo, rev })
                 }
-                b'/' => {
+                '/' => {
                     let repo = strip_dot_git(repo_raw);
                     if !is_valid_segment(repo) {
                         return Err(RemoteSpecError::InvalidRepo(repo));
@@ -208,7 +210,7 @@ pub fn parse_remote_spec(raw: &str) -> Result<RemoteSpec<'_>, RemoteSpecError<'_
                         Err(RemoteSpecError::UnsupportedPath(tail))
                     }
                 }
-                // `b'?'` (the only remaining delimiter matched by `find`).
+                // `'?'` (the only remaining delimiter matched by `find`).
                 _ => Err(RemoteSpecError::UnsupportedPath(suffix)),
             }
         }
@@ -225,7 +227,7 @@ fn is_valid_segment(segment: &str) -> bool {
     if bytes.is_empty() || bytes.len() > 100 {
         return false;
     }
-    if bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
+    if segment.starts_with('.') || segment.ends_with('.') {
         return false;
     }
     bytes
@@ -240,6 +242,8 @@ fn parse_rev(rev: &str) -> Result<RemoteRev<'_>, RemoteSpecError<'_>> {
         }
     }
     if rev.is_empty()
+        || rev.len() > 4096
+        || rev.split('/').any(|part| part.starts_with('.'))
         || rev.starts_with('-')
         || rev.starts_with('/')
         || rev.ends_with('/')
@@ -413,10 +417,23 @@ impl<'a> RemoteResolveMachine<'a> {
                 RemoteState::LsRefs | RemoteState::DownloadTarball(_),
                 RemoteEvent::HttpError(failure),
             ) => Err(self.fail(RemoteResolveError::HttpNet(failure))),
-            (RemoteState::Done(_) | RemoteState::Failed(_), _) => {
-                Err(RemoteResolveError::UnexpectedEvent)
-            }
-            _ => Err(self.fail(RemoteResolveError::UnexpectedEvent)),
+            (
+                RemoteState::Done(_) | RemoteState::Failed(_),
+                RemoteEvent::Start | RemoteEvent::HttpResponse { .. }
+                | RemoteEvent::HttpError(_) | RemoteEvent::CasResult { .. },
+            ) => Err(RemoteResolveError::UnexpectedEvent),
+            (
+                RemoteState::Init,
+                RemoteEvent::HttpResponse { .. } | RemoteEvent::HttpError(_) | RemoteEvent::CasResult { .. },
+            )
+            | (
+                RemoteState::LsRefs | RemoteState::DownloadTarball(_),
+                RemoteEvent::Start | RemoteEvent::CasResult { .. },
+            )
+            | (
+                RemoteState::CheckCas(_),
+                RemoteEvent::Start | RemoteEvent::HttpResponse { .. } | RemoteEvent::HttpError(_),
+            ) => Err(self.fail(RemoteResolveError::UnexpectedEvent)),
         }
     }
 
@@ -450,7 +467,8 @@ impl<'a> RemoteResolveMachine<'a> {
         if let Err(why) = encode_res {
             let mapped = match why {
                 PktWhy::Alloc(e) => RemoteResolveError::Alloc(e),
-                other => RemoteResolveError::GitProtocol(other),
+                PktWhy::Length | PktWhy::Truncated | PktWhy::Remote
+                | PktWhy::Band { .. } | PktWhy::Unexpected => RemoteResolveError::GitProtocol(why),
             };
             return Err(self.fail(mapped));
         }
@@ -477,7 +495,7 @@ impl<'a> RemoteResolveMachine<'a> {
         if status != 200 {
             return Err(self.fail(RemoteResolveError::HttpStatus { status }));
         }
-        let got = body.len() as u64;
+        let got = body.len().widen_to::<u64>();
         if got > MAX_LS_REFS_BYTES {
             return Err(self.fail(RemoteResolveError::TooBig {
                 max_bytes: MAX_LS_REFS_BYTES,
@@ -536,7 +554,7 @@ impl<'a> RemoteResolveMachine<'a> {
         if status != 200 {
             return Err(self.fail(RemoteResolveError::HttpStatus { status }));
         }
-        let got = body.len() as u64;
+        let got = body.len().widen_to::<u64>();
         if got > MAX_TARBALL_BYTES {
             return Err(self.fail(RemoteResolveError::TooBig {
                 max_bytes: MAX_TARBALL_BYTES,
@@ -557,8 +575,8 @@ pub fn tarball_url<'a>(
     sha: Oid,
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, AllocFailure> {
-    let hex_bytes = sha.hex();
-    let hex_str = core::str::from_utf8(&hex_bytes).expect("Oid::hex emits ASCII");
+    let mut hex_bytes = [0; 40];
+    let hex_str = blaze_hex::encode_array_str::<20, 40>(&sha.0, &mut hex_bytes);
     push_parts(
         &["https://codeload.github.com/", spec.owner, "/", spec.repo, "/tar.gz/", hex_str],
         alloc,
@@ -566,7 +584,11 @@ pub fn tarball_url<'a>(
 }
 
 pub(crate) fn push_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
-    let cap: usize = parts.iter().map(|p| p.len()).sum();
+    let cap = parts.iter().try_fold(0usize, |len, part| {
+        len.checked_add(part.len()).filter(|&n| n <= crate::index::request::MAX_URL_BYTES).ok_or(AllocFailure::CapacityOverflow {
+            what: "URL or git ref", len, additional: part.len(),
+        })
+    })?;
     let mut out = String::try_with_capacity_in(cap, alloc)?;
     for part in parts {
         out.try_push_str(part)?;
@@ -964,6 +986,22 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(eff_cas, RemoteEffect::CheckCas { sha } if sha == target));
+    }
+
+    #[test]
+    fn unexpected_event_fails_active_resolution_but_preserves_terminal_error() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let spec = parse_remote_spec("github:org/repo").unwrap();
+        let mut active = RemoteResolveMachine::new(spec, alloc);
+        active.start().unwrap();
+        assert_eq!(active.start().unwrap_err(), RemoteResolveError::UnexpectedEvent);
+        assert_eq!(active.state(), RemoteState::Failed(RemoteResolveError::UnexpectedEvent));
+
+        let mut failed = RemoteResolveMachine::new(spec, alloc);
+        failed.start().unwrap();
+        let cause = failed.step(RemoteEvent::HttpError(NetFailure::Timeout)).unwrap_err();
+        assert_eq!(failed.start().unwrap_err(), RemoteResolveError::UnexpectedEvent);
+        assert_eq!(failed.state(), RemoteState::Failed(cause));
     }
 
     #[test]

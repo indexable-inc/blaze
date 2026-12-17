@@ -3,7 +3,7 @@
 //!
 //! The format itself (records, their views, [`Writer`], [`record!`]) is blaze-format-core's,
 //! on `core` alone so a `#![no_std]` crate defines and reads records; this crate re-exports all
-//! of it at the paths it always had, and adds what needs `std`: the [`cursor`] codec and the
+//! of it at the paths it always had, and adds the [`cursor`] codec and the
 //! span side table ([`Spans`]). LEB128 is blaze-leb128's and hex blaze-hex's, the one homes. It
 //! brings no third-party package. See blaze-format-core's crate docs for the format.
 //!
@@ -12,13 +12,13 @@
 //!
 //! # `core` only, and the `std` feature
 //!
-//! The crate is `#![no_std]`. What it writes it writes into a buffer in the caller's allocator
-//! (`blaze_own::Vec<u8, A>`: [`Writer`]`<`[`Own`]`<A>>`, [`cursor::Put`] on `blaze_own::Vec`),
-//! and [`Persist`] takes its writer explicitly. The `std` feature, on by default until every
-//! caller is ported (D170), keeps the deprecated forms on the global heap: `Aligned`,
-//! `Writer::on_the_global_heap_until_ported` and `Put` for `std`'s `Vec<u8>`. [`Spans`] holds its spans in the caller's allocator.
+//! The crate is `#![no_std]`. Use [`cursor::Put`] with `(&mut cap::Vec<u8>, Alloc<'_>)`.
+//! [`Persist`] takes its writer explicitly. [`Spans`] owns the allocator used to grow and
+//! free its capability vector. The default `std` feature keeps the deprecated global heap
+//! forms available until their callers migrate (D170), including `Put` for `std`'s `Vec<u8>`.
 // Tests use std's collections and printing; the crate itself sees `std` only under its feature.
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
@@ -32,14 +32,17 @@ pub mod wire_codec;
 pub mod zero_copy;
 
 use core::alloc::Allocator;
-use core::mem::offset_of;
+use core::mem::size_of;
 
+use blaze_format_core::declared::{Fields, Reflected, assert_declared};
+use blaze_format_core::derive_record::usize_to_u64;
 use blaze_ids::ContentId;
+use blaze_own::{Erased, cap};
 
 // Every public item of blaze-format-core, named one by one: a path of this crate is a promise
 // to the hundred crates that use it, so none appears or goes by a glob.
 pub use blaze_format_core::{
-    ALIGN, AlignedIn, BUFFER_DOMAIN, FormatError, HEADER_LEN, Header, Items, MAGIC, Offset, Own,
+    ALIGN, AlignedIn, BUFFER_DOMAIN, ColumnError, FormatError, HEADER_LEN, Header, Items, MAGIC, Offset, Own,
     Part, Persist, Placed, Record, Rel, RelSpan, SCHEMA_DOMAIN, SchemaHash, Slice, SpanRef, Str,
     Text, Unfit, Verified, WRITER_CAPACITY, WordTable, WordTables, WriteBuffer, Writer, WriterIn,
     WriterOpts, buffer_id, bytes_of_slice, check_field, check_field_shallow, declared, field,
@@ -50,13 +53,45 @@ pub use blaze_format_core::{
 #[cfg(feature = "std")]
 pub use blaze_format_core::Aligned;
 
-record! {
-    /// A [`Spans`] buffer's root.
-    #[derive(Clone, Copy)]
-    pub struct SpansRoot: 1 {
-        anchor: ContentId,
-        spans: Slice<RelSpan>,
-    }
+/// A [`Spans`] buffer's root.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct SpansRoot {
+    anchor: ContentId,
+    spans: Slice<RelSpan>,
+}
+
+impl SpansRoot {
+    const ANCHOR: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("anchor");
+    const SPANS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("spans");
+}
+
+const _: () = assert!(
+    size_of::<SpansRoot>() == size_of::<ContentId>() + size_of::<Slice<RelSpan>>(),
+    "SpansRoot has padding: order its fields by alignment",
+);
+
+impl declared::Declared for SpansRoot {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("SpansRoot"),
+        Part::U64(1),
+        Part::Str("anchor"),
+        Part::U64(usize_to_u64(Self::ANCHOR)),
+        Part::Schema(<ContentId as Record>::SCHEMA),
+        Part::Str("spans"),
+        Part::U64(usize_to_u64(Self::SPANS)),
+        Part::Schema(<Slice<RelSpan> as Record>::SCHEMA),
+    ]);
+    type Layout = Fields<(ContentId, (Slice<RelSpan>, ()))>;
+}
+
+const _: () = assert_declared::<SpansRoot>();
+
+/// Why a span could not be appended to its anchor's table.
+#[derive(Debug)]
+pub enum SpanError {
+    Index(core::num::TryFromIntError),
+    Allocation(blaze_own::AllocFailure),
 }
 
 /// The span side table of one anchor: what a [`SpanRef`] of that anchor indexes. Its spans are
@@ -64,12 +99,21 @@ record! {
 /// (`blaze_own::SharedAlloc`). Reading needs none of it ([`SpansRef`]).
 pub struct Spans<A: Allocator> {
     pub anchor: ContentId,
-    pub spans: blaze_own::Vec<RelSpan, A>,
+    spans: cap::Vec<RelSpan>,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for Spans<A> {
+    fn drop(&mut self) {
+        // Keep the vector paired with the allocator that grew it through teardown.
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.spans.clear_and_free() }
+    }
 }
 
 impl<A: Allocator> PartialEq for Spans<A> {
     fn eq(&self, other: &Spans<A>) -> bool {
-        self.anchor == other.anchor && self.spans.as_slice() == other.spans.as_slice()
+        self.anchor == other.anchor && self.as_slice() == other.as_slice()
     }
 }
 
@@ -77,29 +121,35 @@ impl<A: Allocator> Eq for Spans<A> {}
 
 impl<A: Allocator> core::fmt::Debug for Spans<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Spans").field("anchor", &self.anchor).field("spans", &self.spans.as_slice()).finish()
+        f.debug_struct("Spans").field("anchor", &self.anchor).field("spans", &self.as_slice()).finish()
     }
 }
 
 impl<A: Allocator> Spans<A> {
     /// An empty table of `anchor`'s spans in `alloc` (nothing allocated until a span is pushed).
     pub fn new_in(anchor: ContentId, alloc: A) -> Spans<A> {
-        Spans { anchor, spans: blaze_own::Vec::new_in(alloc) }
+        Spans { anchor, spans: cap::Vec::new(), alloc }
+    }
+
+    /// All spans in index order.
+    pub fn as_slice(&self) -> &[RelSpan] {
+        self.spans.as_slice()
     }
 
     /// Adds a span `len` bytes long, `start` bytes from the anchor's start.
-    pub fn push(&mut self, start: u32, len: u32) -> SpanRef {
-        let index = u32::try_from(self.spans.len()).expect("an anchor of 2^32 spans");
-        self.spans.push(RelSpan { start, len });
-        SpanRef { anchor: self.anchor, index }
+    /// Leaves the table unchanged on index overflow or allocation failure.
+    pub fn push(&mut self, start: u32, len: u32) -> Result<SpanRef, SpanError> {
+        let index = u32::try_from(self.spans.len()).map_err(SpanError::Index)?;
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.spans.try_push(RelSpan { start, len }).map_err(|r| SpanError::Allocation(r.why))?;
+        }
+        Ok(SpanRef { anchor: self.anchor, index })
     }
 
     /// The span `span` names, `None` for a span of another anchor or past this table.
     pub fn get(&self, span: SpanRef) -> Option<RelSpan> {
-        match span.anchor == self.anchor {
-            true => self.spans.get(span.index as usize).copied(),
-            false => None,
-        }
+        SpansRef { anchor: self.anchor, spans: self.as_slice() }.get(span)
     }
 }
 
@@ -112,17 +162,18 @@ pub struct SpansRef<'a> {
 
 impl SpansRef<'_> {
     pub fn get(&self, span: SpanRef) -> Option<RelSpan> {
-        match span.anchor == self.anchor {
-            true => self.spans.get(span.index as usize).copied(),
-            false => None,
+        if span.anchor != self.anchor {
+            return None;
         }
+        let Ok(index) = usize::try_from(span.index) else { return None };
+        self.spans.get(index).copied()
     }
 
     /// An owned copy in `alloc`, asked for by name.
     pub fn to_spans_in<A: Allocator>(&self, alloc: A) -> Spans<A> {
-        let mut spans = blaze_own::Vec::with_capacity_in(self.spans.len(), alloc);
-        spans.extend_from_slice(self.spans);
-        Spans { anchor: self.anchor, spans }
+        let erased = Erased::new(&alloc);
+        let spans = with alloc = erased.handle() { cap::Vec::from_slice(self.spans) };
+        Spans { anchor: self.anchor, spans, alloc }
     }
 }
 
@@ -141,9 +192,9 @@ impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
     type Ref<'a> = SpansRef<'a>;
 
     fn write<P: WriterIn>(&self, out: &mut Writer<P>) -> u64 {
-        let spans = out.push_slice(self.spans.as_slice());
+        let spans = out.push_slice(self.as_slice());
         let at = out.next::<SpansRoot>();
-        let field = at + offset_of!(SpansRoot, spans) as u64;
+        let field = at + usize_to_u64(SpansRoot::SPANS);
         let root = SpansRoot {
             anchor: self.anchor,
             spans: Slice::between(field, spans, self.spans.len()),
@@ -163,4 +214,34 @@ mod own_tests;
 #[cfg(test)]
 mod placed_tests;
 #[cfg(test)]
+#[path = "../../blaze-format-core/src/test_writer.rs"]
+mod test_writer;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}

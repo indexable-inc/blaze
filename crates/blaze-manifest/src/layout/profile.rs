@@ -18,7 +18,7 @@
 
 use core::num::NonZeroU32;
 
-use blaze_own::{Alloc, BTreeMap, String, Vec};
+use blaze_own::{Alloc, BTreeMap, String};
 use blaze_toml::{Document, Item, Kind, Limits};
 
 use super::{LayoutError, ManifestId, Span, Text};
@@ -360,12 +360,12 @@ impl<'a> Profiles<'a> {
 
             let parsed = Profiles { tables };
             // Verify-once: check that every `inherits` target exists and forms no cycle.
-            let max_steps = parsed.tables.len().saturating_add(4);
+            // Each profile has one parent. A revisit during this walk is a cycle,
+            // while a previous walk already exhausted the shared suffix.
+            let mut visited = BTreeMap::new_in(alloc);
             for (name, table) in parsed.tables.iter() {
                 let at = inherits_spans.get(name.as_str()).copied().unwrap_or(table.span);
-                if let Some(target) = &table.inherits
-                    && !parsed.is_known(target.as_str())
-                {
+                if let Some(target) = table.inherits.as_ref().filter(|target| !parsed.is_known(target.as_str())) {
                     return Err(ProfileError::UnknownInherits {
                         manifest: String::from_str_in(path, alloc),
                         profile: name.clone_in(alloc),
@@ -373,23 +373,25 @@ impl<'a> Profiles<'a> {
                         at,
                     });
                 }
-                let mut visited: Vec<&str, Alloc<'a>> = Vec::with_capacity_in(max_steps, alloc);
                 let mut cur = name.as_str();
-                for _ in 0..=max_steps {
-                    if visited.iter().any(|&seen| seen == cur) {
+                loop {
+                    if let Some(previous) = visited.insert(cur, name.as_str()) {
+                        if previous != name.as_str() {
+                            break;
+                        }
                         return Err(ProfileError::InheritsCycle {
                             manifest: String::from_str_in(path, alloc),
                             profile: name.clone_in(alloc),
                             at,
                         });
                     }
-                    visited.push(cur);
                     match parsed.parent_of(cur) {
                         Some(next) => cur = next,
                         None => break,
                     }
                 }
             }
+            drop(visited);
             Ok(parsed)
         })
         .map_err(|error| ProfileError::Layout(LayoutError::Toml { manifest: String::from_str_in(path, alloc), error }))?
@@ -424,10 +426,10 @@ impl<'a> Profiles<'a> {
         if let Some(opt) = self.walk_chain(profile, |t| t.packages.get(pkg_name).and_then(|p| p.opt_level)) {
             return Ok(opt);
         }
-        if scope == PackageScope::Dependency
-            && let Some(opt) = self.walk_chain(profile, |t| t.wildcard_package.and_then(|p| p.opt_level))
-        {
-            return Ok(opt);
+        if scope == PackageScope::Dependency {
+            if let Some(opt) = self.walk_chain(profile, |t| t.wildcard_package.and_then(|p| p.opt_level)) {
+                return Ok(opt);
+            }
         }
         if let Some(opt) = self.walk_chain(profile, |t| t.opt_level) {
             return Ok(opt);
@@ -451,10 +453,10 @@ impl<'a> Profiles<'a> {
         if let Some(d) = self.walk_chain(profile, |t| t.packages.get(pkg_name).and_then(|p| p.debug)) {
             return Ok(d);
         }
-        if scope == PackageScope::Dependency
-            && let Some(d) = self.walk_chain(profile, |t| t.wildcard_package.and_then(|p| p.debug))
-        {
-            return Ok(d);
+        if scope == PackageScope::Dependency {
+            if let Some(d) = self.walk_chain(profile, |t| t.wildcard_package.and_then(|p| p.debug)) {
+                return Ok(d);
+            }
         }
         if let Some(d) = self.walk_chain(profile, |t| t.debug) {
             return Ok(d);
@@ -478,10 +480,10 @@ impl<'a> Profiles<'a> {
         if let Some(v) = self.walk_chain(profile, |t| t.packages.get(pkg_name).and_then(|p| p.overflow_checks)) {
             return Ok(v);
         }
-        if scope == PackageScope::Dependency
-            && let Some(v) = self.walk_chain(profile, |t| t.wildcard_package.and_then(|p| p.overflow_checks))
-        {
-            return Ok(v);
+        if scope == PackageScope::Dependency {
+            if let Some(v) = self.walk_chain(profile, |t| t.wildcard_package.and_then(|p| p.overflow_checks)) {
+                return Ok(v);
+            }
         }
         if let Some(v) = self.walk_chain(profile, |t| t.overflow_checks) {
             return Ok(v);
@@ -505,10 +507,10 @@ impl<'a> Profiles<'a> {
         if let Some(cgu) = self.walk_chain(profile, |t| t.packages.get(pkg_name).and_then(|p| p.codegen_units)) {
             return Ok(Some(cgu));
         }
-        if scope == PackageScope::Dependency
-            && let Some(cgu) = self.walk_chain(profile, |t| t.wildcard_package.and_then(|p| p.codegen_units))
-        {
-            return Ok(Some(cgu));
+        if scope == PackageScope::Dependency {
+            if let Some(cgu) = self.walk_chain(profile, |t| t.wildcard_package.and_then(|p| p.codegen_units)) {
+                return Ok(Some(cgu));
+            }
         }
         Ok(self.walk_chain(profile, |t| t.codegen_units))
     }
@@ -527,9 +529,7 @@ impl<'a> Profiles<'a> {
     }
 
     fn parent_of<'s>(&'s self, name: &str) -> Option<&'s str> {
-        if let Some(table) = self.tables.get(name)
-            && let Some(inherits) = &table.inherits
-        {
+        if let Some(inherits) = self.tables.get(name).and_then(|table| table.inherits.as_ref()) {
             return Some(inherits.as_str());
         }
         match name {
@@ -563,9 +563,7 @@ impl<'a> Profiles<'a> {
         let mut cur = profile;
         let max_steps = self.tables.len().saturating_add(4);
         for _ in 0..=max_steps {
-            if let Some(table) = self.tables.get(cur)
-                && let Some(val) = f(table)
-            {
+            if let Some(val) = self.tables.get(cur).and_then(&mut f) {
                 return Some(val);
             }
             match self.parent_of(cur) {

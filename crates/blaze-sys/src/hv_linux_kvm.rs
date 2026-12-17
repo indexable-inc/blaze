@@ -9,8 +9,8 @@
 //!   `KVM_ARM_VCPU_INIT`, maps `struct kvm_run`, and runs `KVM_RUN` in a bounded loop.
 
 use core::ffi::{c_ulong, c_void};
-use core::mem::{align_of, offset_of, size_of};
-use core::ptr::NonNull;
+use core::mem::{align_of, size_of};
+use core::ptr::{NonNull, addr_of, addr_of_mut};
 
 use crate::hv_pure::{
     HV_PAGE_SIZE_4K, HvAarch64Regs, HvExit, HvMapRangeError, HvMemoryAccess, HvStepControl,
@@ -150,12 +150,12 @@ const _: () = {
     assert!(size_of::<KvmUserspaceMemoryRegion>() == 32 && align_of::<KvmUserspaceMemoryRegion>() == 8);
     assert!(size_of::<KvmVcpuInit>() == 32);
     assert!(size_of::<KvmOneReg>() == 16);
-    assert!(offset_of!(KvmRunHeader, exit_reason) == 8);
-    assert!(offset_of!(KvmRunHeader, mmio) == 32);
-    assert!(offset_of!(KvmRunMmio, phys_addr) == 0);
-    assert!(offset_of!(KvmRunMmio, data) == 8);
-    assert!(offset_of!(KvmRunMmio, len) == 16);
-    assert!(offset_of!(KvmRunMmio, is_write) == 20);
+    assert!(core::mem::offset_of!(KvmRunHeader, exit_reason) == 8);
+    assert!(core::mem::offset_of!(KvmRunHeader, mmio) == 32);
+    assert!(core::mem::offset_of!(KvmRunMmio, phys_addr) == 0);
+    assert!(core::mem::offset_of!(KvmRunMmio, data) == 8);
+    assert!(core::mem::offset_of!(KvmRunMmio, len) == 16);
+    assert!(core::mem::offset_of!(KvmRunMmio, is_write) == 20);
 };
 
 // ---- Typed Errors & `AnonymousPrivateGuestRam` Proof Type ------------------------------------
@@ -177,8 +177,8 @@ impl AnonymousPrivateGuestRam {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn allocate(bytes: usize) -> Result<AnonymousPrivateGuestRam, KvmError> {
-        let mask = (HV_PAGE_SIZE_4K - 1) as usize;
-        if bytes == 0 || (bytes & mask) != 0 {
+        let mask = HV_PAGE_SIZE_4K - 1;
+        if bytes == 0 || (crate::usize_to_u64(bytes) & mask) != 0 {
             return Err(KvmError::Range(HvMapRangeError::Unaligned));
         }
         Self::map_pages(bytes).map_err(KvmError::Os)
@@ -279,8 +279,7 @@ impl KvmVm {
     ) -> Result<(), KvmError> {
         hv_validate_gpa_mapping(ram.len(), host_offset, guest_phys_addr, size_in_bytes, host_page_size)
             .map_err(KvmError::Range)?;
-        // SAFETY: `hv_validate_gpa_mapping` proved `host_offset + size_in_bytes <= ram.len()`.
-        let src = unsafe { ram.base.as_ptr().add(host_offset) };
+        let src = ram.base.as_ptr().wrapping_add(host_offset);
         let flags = if (access.bits() & HvMemoryAccess::WRITE.bits()) == 0 {
             KVM_MEM_READONLY
         } else {
@@ -291,10 +290,12 @@ impl KvmVm {
             flags,
             guest_phys_addr,
             memory_size: size_in_bytes,
-            userspace_addr: src as usize as u64,
+            userspace_addr: crate::usize_to_u64(src.expose_provenance()),
         };
-        // SAFETY: `region` is a live `KvmUserspaceMemoryRegion` pointing into caller's `ram`.
-        unsafe { ioctl(self.vm_fd.fd(), KVM_SET_USER_MEMORY_REGION, (&raw mut region).cast()) }
+        // SAFETY: KVM copies the live repr(C) descriptor synchronously. Validation
+        // bounds the backing range, which the caller keeps live and free of host
+        // borrows during guest execution until the slot is cleared or the VM dies.
+        unsafe { ioctl(self.vm_fd.fd(), KVM_SET_USER_MEMORY_REGION, addr_of_mut!(region).cast()) }
             .map_err(KvmError::Os)?;
         Ok(())
     }
@@ -311,7 +312,7 @@ impl KvmVm {
             userspace_addr: 0,
         };
         // SAFETY: `memory_size = 0` instructs KVM to delete `slot` without referencing host RAM.
-        unsafe { ioctl(self.vm_fd.fd(), KVM_SET_USER_MEMORY_REGION, (&raw mut region).cast()) }
+        unsafe { ioctl(self.vm_fd.fd(), KVM_SET_USER_MEMORY_REGION, addr_of_mut!(region).cast()) }
             .map_err(KvmError::Os)?;
         Ok(())
     }
@@ -322,7 +323,7 @@ impl KvmVm {
     pub fn create_vcpu(&self, vcpu_id: u32) -> Result<KvmVcpu<'_>, KvmError> {
         // SAFETY: `KVM_CREATE_VCPU` takes the vCPU index as an integer argument.
         let vcpu_raw = unsafe {
-            ioctl(self.vm_fd.fd(), KVM_CREATE_VCPU, core::ptr::without_provenance_mut(vcpu_id as usize))
+            ioctl(self.vm_fd.fd(), KVM_CREATE_VCPU, core::ptr::without_provenance_mut(crate::u32_to_usize(vcpu_id)))
         }
         .map_err(KvmError::Os)?;
         // SAFETY: `vcpu_raw` is a fresh open vCPU descriptor returned by `KVM_CREATE_VCPU`.
@@ -330,10 +331,10 @@ impl KvmVm {
 
         let mut init = KvmVcpuInit::default();
         // SAFETY: `init` is a live output `KvmVcpuInit` for `KVM_ARM_PREFERRED_TARGET`.
-        unsafe { ioctl(self.vm_fd.fd(), KVM_ARM_PREFERRED_TARGET, (&raw mut init).cast()) }
+        unsafe { ioctl(self.vm_fd.fd(), KVM_ARM_PREFERRED_TARGET, addr_of_mut!(init).cast()) }
             .map_err(KvmError::Os)?;
         // SAFETY: `init` carries the kernel's preferred ARM64 target for `KVM_ARM_VCPU_INIT`.
-        unsafe { ioctl(vcpu_fd.fd(), KVM_ARM_VCPU_INIT, (&raw mut init).cast()) }
+        unsafe { ioctl(vcpu_fd.fd(), KVM_ARM_VCPU_INIT, addr_of_mut!(init).cast()) }
             .map_err(KvmError::Os)?;
 
         // SAFETY: Maps the kernel-owned `kvm_run` shared page for `vcpu_fd` (`PROT_READ | PROT_WRITE`, `MAP_SHARED`).
@@ -366,7 +367,8 @@ impl KvmVcpu<'_> {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn run(&mut self) -> Result<HvExit, KvmError> {
-        // SAFETY: `KVM_RUN` takes no pointer argument and populates `self.run_ptr`.
+        // SAFETY: KVM_RUN has no pointer argument. This exclusive vCPU owns a live
+        // run mapping, and slot installers must exclude host borrows during the call.
         let res = unsafe { ioctl(self.vcpu_fd.fd(), KVM_RUN, core::ptr::null_mut()) };
         if let Err(Errno::Intr) = res {
             return Ok(HvExit::Interrupted);
@@ -375,18 +377,34 @@ impl KvmVcpu<'_> {
         let hdr_ptr = self.run_ptr.as_ptr().cast::<KvmRunHeader>();
         // SAFETY: `self.run_ptr` is mapped for at least `size_of::<KvmRunHeader>()` bytes by `create_vcpu`;
         // read `exit_reason` first and inspect payload fields only for the active exit variant.
-        let exit_reason = unsafe { core::ptr::read_volatile(&raw const (*hdr_ptr).exit_reason) };
+        let exit_reason = unsafe { core::ptr::read_volatile(addr_of!((*hdr_ptr).exit_reason)) };
         Ok(match exit_reason {
             KVM_EXIT_MMIO => {
-                // SAFETY: KVM populates `kvm_run.mmio` whenever `exit_reason == KVM_EXIT_MMIO`.
-                let (phys_addr, data, len, is_write) = unsafe {
+                // SAFETY: this successful MMIO exit initializes the metadata in
+                // the page-aligned run mapping. No new run can overlap this borrow.
+                let (phys_addr, len, is_write) = unsafe {
                     (
-                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.phys_addr),
-                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.data),
-                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.len),
-                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.is_write),
+                        core::ptr::read_volatile(addr_of!((*hdr_ptr).mmio.phys_addr)),
+                        core::ptr::read_volatile(addr_of!((*hdr_ptr).mmio.len)),
+                        core::ptr::read_volatile(addr_of!((*hdr_ptr).mmio.is_write)),
                     )
                 };
+                let mut data = [0u8; 8];
+                let count = crate::u32_to_usize(len);
+                if len == 0 || count > data.len() {
+                    return Err(KvmError::Os(Errno::Inval));
+                }
+                // A read exit requests a response; only writes supply data, and
+                // bytes past len may still belong to a previous union variant.
+                if is_write != 0 {
+                    for (index, byte) in data.iter_mut().take(count).enumerate() {
+                        // SAFETY: KVM initialized this write's first len bytes,
+                        // index < len <= 8, and the vCPU is still stopped.
+                        *byte = unsafe {
+                            core::ptr::read_volatile(addr_of!((*hdr_ptr).mmio.data).cast::<u8>().add(index))
+                        };
+                    }
+                }
                 HvExit::Mmio { phys_addr, data, len, is_write: is_write != 0 }
             }
             KVM_EXIT_INTR => HvExit::Interrupted,
@@ -417,7 +435,7 @@ impl KvmVcpu<'_> {
     pub fn write_mmio_read_result(&mut self, data: [u8; 8]) {
         let hdr_ptr = self.run_ptr.as_ptr().cast::<KvmRunHeader>();
         // SAFETY: `self.run_ptr` is uniquely mapped RW for this vCPU and covers `KvmRunHeader`.
-        unsafe { core::ptr::write_volatile(&raw mut (*hdr_ptr).mmio.data, data) };
+        unsafe { core::ptr::write_volatile(addr_of_mut!((*hdr_ptr).mmio.data), data) };
     }
 
     #[blaze::noalloc]
@@ -427,10 +445,10 @@ impl KvmVcpu<'_> {
             return Err(KvmError::InvalidRegisterSize);
         }
         let mut val = 0u64;
-        let mut req = KvmOneReg { id, addr: (&raw mut val) as usize as u64 };
+        let mut req = KvmOneReg { id, addr: crate::usize_to_u64(addr_of_mut!(val).expose_provenance()) };
         // SAFETY: `id` was verified to carry `KVM_REG_SIZE_U64`, so the kernel writes at most 8
         // bytes into live stack storage `val`.
-        unsafe { ioctl(self.vcpu_fd.fd(), KVM_GET_ONE_REG, (&raw mut req).cast::<c_void>()) }
+        unsafe { ioctl(self.vcpu_fd.fd(), KVM_GET_ONE_REG, addr_of_mut!(req).cast::<c_void>()) }
             .map_err(KvmError::Os)?;
         Ok(val)
     }
@@ -442,10 +460,10 @@ impl KvmVcpu<'_> {
             return Err(KvmError::InvalidRegisterSize);
         }
         let mut copy = val;
-        let mut req = KvmOneReg { id, addr: (&raw mut copy) as usize as u64 };
+        let mut req = KvmOneReg { id, addr: crate::usize_to_u64(addr_of_mut!(copy).expose_provenance()) };
         // SAFETY: `id` was verified to carry `KVM_REG_SIZE_U64`, so the kernel reads exactly 8
         // bytes from live stack storage `copy`.
-        unsafe { ioctl(self.vcpu_fd.fd(), KVM_SET_ONE_REG, (&raw mut req).cast::<c_void>()) }
+        unsafe { ioctl(self.vcpu_fd.fd(), KVM_SET_ONE_REG, addr_of_mut!(req).cast::<c_void>()) }
             .map_err(KvmError::Os)?;
         core::hint::black_box(&mut copy);
         Ok(())
@@ -455,12 +473,8 @@ impl KvmVcpu<'_> {
     #[blaze::nopanic]
     pub fn read_regs(&self) -> Result<HvAarch64Regs, KvmError> {
         let mut regs = HvAarch64Regs::default();
-        let mut idx = 0u64;
-        while idx < 31 {
-            if let Some(slot) = regs.x.get_mut(idx as usize) {
-                *slot = self.get_one_reg(kvm_arm64_core_reg_x(idx))?;
-            }
-            idx = idx.wrapping_add(1);
+        for (idx, slot) in (0u64..).zip(&mut regs.x) {
+            *slot = self.get_one_reg(kvm_arm64_core_reg_x(idx))?;
         }
         regs.pc = self.get_one_reg(KVM_REG_ARM64_PC)?;
         regs.pstate = self.get_one_reg(KVM_REG_ARM64_PSTATE)?;
@@ -479,12 +493,8 @@ impl KvmVcpu<'_> {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn write_regs(&mut self, regs: &HvAarch64Regs) -> Result<(), KvmError> {
-        let mut idx = 0u64;
-        while idx < 31 {
-            if let Some(&val) = regs.x.get(idx as usize) {
-                self.set_one_reg(kvm_arm64_core_reg_x(idx), val)?;
-            }
-            idx = idx.wrapping_add(1);
+        for (idx, &val) in (0u64..).zip(&regs.x) {
+            self.set_one_reg(kvm_arm64_core_reg_x(idx), val)?;
         }
         self.set_one_reg(KVM_REG_ARM64_PC, regs.pc)?;
         self.set_one_reg(KVM_REG_ARM64_PSTATE, regs.pstate)?;

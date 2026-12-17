@@ -107,7 +107,7 @@ impl<'c> SourceTexts<'c> for Texts<'c> {
 
 /// The crate the macro-namespace binding `name` of crate `krate`'s root names, if any.
 fn bound_in(names: &Names<'_>, krate: usize, name: &'static str) -> Option<usize> {
-    names.lookup(names.root(krate), Namespace::Macros, name).and_then(|b| names.crate_of(b.def.key))
+    names.try_lookup(names.root(krate), Namespace::Macros, name).expect("read crate root").and_then(|b| names.crate_of(b.def.key))
 }
 
 /// Expected line: `test units::macro_side_prelude::a_macro_side_glob_of_cores_macros_beside_the_preludes_is_no_ambiguity ... ok`.
@@ -140,13 +140,13 @@ fn a_macro_side_glob_of_cores_macros_beside_the_preludes_is_no_ambiguity() {
     for name in ["checked", "panicked", "Shown", "Made"] {
         let side = bound_in(&names, side_dep, name);
         assert!(
-            side.is_some_and(|c| core_of(c) && c >= crates.macro_from),
+            side.map_or(false, |c| core_of(c) && c >= crates.macro_from),
             "`{name}` on the macro side: {side:?}, the rule: the macro side's `core` (notes {:?})",
             names.notes(side_dep)
         );
         let target = bound_in(&names, target_dep, name);
         assert!(
-            target.is_some_and(|c| core_of(c) && c < crates.macro_from),
+            target.map_or(false, |c| core_of(c) && c < crates.macro_from),
             "the control, `{name}` on the target side: {target:?}, the rule: the target's `core` (notes {:?})",
             names.notes(target_dep)
         );
@@ -179,7 +179,7 @@ pub use self::core::primitives;
 
 /// The crate of the type-namespace binding `name` in crate `krate`'s root, if any.
 fn type_in(names: &Names<'_>, krate: usize, name: &'static str) -> Option<usize> {
-    names.lookup(names.root(krate), Namespace::Types, name).and_then(|b| names.crate_of(b.def.key))
+    names.try_lookup(names.root(krate), Namespace::Types, name).expect("read crate root").and_then(|b| names.crate_of(b.def.key))
 }
 
 /// Expected line: `test units::macro_side_prelude::a_written_core_stands_beside_the_injected_one_from_2018 ... ok`.

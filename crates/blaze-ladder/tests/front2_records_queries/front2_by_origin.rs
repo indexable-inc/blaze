@@ -31,6 +31,7 @@
 //! It needs no toolchain: the program is `#![no_core]` (as tests/front2_fn_attrs.rs).
 //! NOT RUN by the writer (a write-only lane).
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::by_origin::{KeyClass, KindGap, Refusal, Unmade, const_params_of, ctor_def, predicates_unmade};
@@ -87,7 +88,7 @@ fn every_world_answer_goes_by_what_its_key_is() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let root = names.root(0);

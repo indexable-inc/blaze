@@ -11,15 +11,15 @@
 //! | objects one owner names by ID (plane tasks, I/O operations, timers, watch slots) | [`Slab`] with generational [`Handle`]s: a stale handle is detected, not dereferenced |
 //! | chunks shared by several owners, copied on write | [`pool::Shared`]: a pooled `Arc`, the last owner returns the slot |
 //! | objects retired while readers may hold them | [`pool::Limbo`]: kept in their slots until their grace passes, then back to the pool |
-//! | tables, interners and columns | [`RegionVec`] (one owner), [`AppendVec`] (one writer, lock-free readers) and [`Column`] (any number of appenders): address space reserved up front, pages committed as they grow, never moved; the big, randomly read ones on huge pages ([`huge`]) |
+//! | tables, interners and columns | [`Frame::table`] (one frame), [`AppendVec`] (one writer, lock-free readers) and [`Column`] (any number of appenders): address space reserved up front, pages committed as they grow, never moved; the big, randomly read ones on huge pages ([`huge`]) |
 //! | per-call scratch | [`scratch`]: buffers per worker, grown once to their high-water mark, lent for a closure or until dropped |
 //! | values kept past every request, each dying when its owner drops it (a parsed tree, a file's bytes in the VFS, a query's token tree) | [`Kept`]: an `Allocator` over [`blocks`], counted to the tag it names |
 //! | a whole program or test: the root every handle is borrowed from | [`Root`]: one reservation in size classes with free lists, made at the entry's or the test's top and handed down as `Alloc<'_>`/`SharedAlloc<'_>` (D102: no ambient heap) |
-//! | tables made and dropped whole, grown by a new one twice the last | [`blocks`]:blocks in size classes (four to a doubling) from a region per class, recycled through lock-free stacks; [`blocks::Slice`] is `Box<[T]>` in one |
+//! | tables made and dropped whole, grown by a new one twice the last | [`blocks`] in size classes (four to a doubling) from a region per class, recycled through stacks with lock-free pushes and serialized pops. [`blocks::Slice`] is `Box<[T]>` in one |
 //!
 //! Owned text takes its allocator too ([`text`]): [`String<A>`](String), and on unix
 //! [`OsString<A>`](OsString) and [`PathBuf<A>`](PathBuf), each over a `Vec<u8, A>`, with
-//! [`format_in!`] for `format!`; `String<&Frame>` is a task's text.
+//! [`text::format`] for formatting into a task's `String<&Frame>`.
 //!
 //! Every allocator is tagged with its subsystem ([`Tag`]); [`tag`] keeps live bytes, the
 //! high-water mark and the bytes handed out per tag, which memory admission and the agent API
@@ -40,8 +40,8 @@
 //! bound, its use and its parent (`blaze_own::alloc_ref::Describe::refusal`).
 //!
 //! The store's buffer pool reads and gives back pages of one sparse [`Region`] by ranges
-//! ([`Region::reuse`], [`Region::evict`]), counted to [`Tag::Pool`], and copies bytes the evictor
-//! may drop meanwhile through [`racy`]'s atomic copies.
+//! ([`Region::reuse`], [`Region::evict`]), counted to [`Tag::Pool`], and uses [`racy`] for atomic copies.
+//! Only on Linux may those reads overlap eviction.
 //!
 //! Unsafe code is confined to [`os`] (the kernel's virtual memory), [`racy`], the few lines in each
 //! allocator that turn a committed address into a typed place; every block says which
@@ -59,6 +59,18 @@
     unsafe,
     reason = "blaze's allocators: the kernel's virtual memory (`os`), racy copies of bytes an evictor may drop (`racy`), and the lines of each allocator that turn a committed address into a typed place, each block naming the invariant it relies on"
 )]
+
+/// Slot numbers are u32 even on hosts with a wider address space.
+#[inline]
+pub(crate) const fn index(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
 
 pub mod align;
 pub mod append;
@@ -80,7 +92,7 @@ mod os;
 pub mod pool;
 pub mod racy;
 pub mod region;
-pub mod region_vec;
+mod region_column;
 pub mod revision;
 pub mod root;
 pub mod scratch;
@@ -91,11 +103,10 @@ pub use blaze_swiss as swiss;
 pub mod syscalls;
 mod sync;
 pub mod tag;
-// `macro_use`: the crate's own code names `format_in!` and `format_into!` by textual scope; a
-// path (`crate::format_in!`) to an exported macro is refused in a crate whose root carries a
-// tool attribute (`blaze::trust`), which rustc treats as expanded.
-#[macro_use]
 pub mod text;
+
+// Preserve the public formatting macros without a second copy of their definitions.
+pub use blaze_own::{format_in, format_into};
 
 pub use append::AppendVec;
 pub use arena::{Arena, ArenaLocal};
@@ -114,7 +125,6 @@ pub use host::HostMemory;
 pub use handle::{Handle, Slab};
 pub use pool::{Cache, Pool, Pooled, Shared};
 pub use region::Region;
-pub use region_vec::RegionVec;
 pub use revision::{Built, Revisions};
 pub use root::{LiveAtDrop, Root, RootOpts, RootUsed};
 pub use tag::Tag;
@@ -133,16 +143,43 @@ pub fn page_size() -> usize {
     os::page_size()
 }
 
-/// Discards whole host pages inside `slice` back to the OS so subsequent reads fault in fresh
-/// zero pages (leaving untouched pages unallocated), and zeroes any unaligned head/tail bytes.
-/// Returns the raw OS errno on failure.
-pub fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
-    os::decommit_zeroed(slice)
+/// Zeroes `slice`. Linux discards whole pages with `MADV_DONTNEED` and fills
+/// the unaligned ends. Other targets fill the entire slice to keep its mapping
+/// live. Returns the raw OS errno on failure.
+///
+/// # Safety
+///
+/// On Linux every whole host page in `slice` must belong to a private anonymous
+/// `PROT_READ | PROT_WRITE` mapping exclusively owned by the caller. Discard with
+/// `MADV_DONTNEED` must preserve allocator invariants. Exclude stack, static,
+/// file-backed and shared pages.
+pub unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
+    // SAFETY: the caller owns discardable private anonymous pages on Linux.
+    // Elsewhere only the exclusive slice borrow is required.
+    unsafe { os::decommit_zeroed(slice) }
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[global_allocator]
+static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
+
+#[cfg(test)]
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
 }
 
 #[cfg(test)]
-#[global_allocator]
-static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
+#[track_caller]
+fn some<T>(value: Option<T>) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("expected Some, got None"),
+    }
+}
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests;

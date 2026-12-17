@@ -9,7 +9,7 @@ use blaze_launch::Slot;
 use super::{AppendError, AppenderTaken, REPORT_MAX, ReportTooLong, Retired, Table, report};
 
 fn range(i: usize) -> Retired {
-    Retired { start: 0x10_0000 + i * 64, len: 32, function: Slot((i % 7) as u32), version: i as u64 }
+    Retired { start: 0x10_0000 + i * 64, len: 32, function: Slot(blaze_own::blaze_int::Cast::<usize, u32>::truncate(i % 7)), version: crate::wide(i) }
 }
 
 #[test]

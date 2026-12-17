@@ -77,7 +77,7 @@ impl<P: Rights> Dir<P> {
             Done::Read(bytes) => bytes,
             done => return Err(SizedError::Fs(unexpected(FsOp::Read, &file, done))),
         };
-        let read = bytes.len() as u64;
+        let read = crate::int::Cast::<usize, u64>::widen(bytes.len());
         if read > len {
             return Err(SizedError::Grew { file, len });
         }

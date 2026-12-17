@@ -11,8 +11,9 @@
 //! or a 10th byte carrying more than bit 63), or for [`read_u32`] and [`read_i32`] past 32 bits
 //! or 5 bytes, as the wasm spec does. A longer-than-needed encoding (`0x80 0x00` for 0) is read
 //! as its value, which DWARF, Mach-O and wasm's padded relocations need; a format with one
-//! spelling per value (a key, a record compared as bytes) reads with [`read_u64_shortest`] and
-//! [`read_i64_shortest`], which refuse it as [`LebError::NotShortest`].
+//! spelling per value (a key, a record compared as bytes) reads with [`read_u64_shortest`],
+//! [`read_i64_shortest`], [`read_u32_shortest`] or [`read_i32_shortest`], which refuse it as
+//! [`LebError::NotShortest`].
 //!
 //! The decode has no loop past the first byte: with 8 bytes left, one load finds the last
 //! byte from the clear top bits (`trailing_zeros`) and packs the 7-bit groups by three
@@ -34,13 +35,10 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::Vec;
+use blaze_own::{Vec, blaze_int::Cast};
 
 #[cfg(test)]
 mod tests;
@@ -93,14 +91,17 @@ impl core::error::Error for LebError {}
 #[inline]
 #[must_use]
 pub const fn len_u64(value: u64) -> usize {
-    (u64::BITS - (value | 1).leading_zeros()).div_ceil(7) as usize
+    // Force at least one bit, then count the groups before the highest bit.
+    let bits = u64::BITS - (value | 1).leading_zeros();
+    Cast::<u32, usize>::widen(1 + (bits - 1) / 7)
 }
 
 /// How many bytes `value` takes signed: its bits past its sign, and the sign.
 #[inline]
 #[must_use]
 pub const fn len_i64(value: i64) -> usize {
-    (u64::BITS + 1 - (value ^ (value >> 63)).leading_zeros()).div_ceil(7) as usize
+    let bits_below_sign = u64::BITS - (value ^ (value >> 63)).leading_zeros();
+    Cast::<u32, usize>::widen(1 + bits_below_sign / 7)
 }
 
 /// Spreads the low 56 bits of `value` 7 to a byte, each byte's top bit clear.
@@ -134,13 +135,15 @@ const fn continues(len: usize) -> u64 {
 /// and 10th after it. `signed` says whether a 10th byte extends bit 63 or holds it.
 #[inline]
 const fn encode(value: u64, len: usize, signed: bool) -> [u8; MAX_LEN] {
-    let word = (spread(value) | continues(len)).to_le_bytes();
-    let ninth = ((value >> 56) & 0x7f) as u8 | if len == MAX_LEN { 0x80 } else { 0 };
+    let [a, b, c, d, e, f, g, h] = (spread(value) | continues(len)).to_le_bytes();
+    let [.., high] = value.to_le_bytes();
+    let ninth = (high & 0x7f) | if len == MAX_LEN { 0x80 } else { 0 };
+    let sign = high >> 7;
     let tenth = match signed {
-        true => ((value as i64) >> 63) as u8 & 0x7f,
-        false => (value >> 63) as u8,
+        true => sign * 0x7f,
+        false => sign,
     };
-    [word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7], ninth, tenth]
+    [a, b, c, d, e, f, g, h, ninth, tenth]
 }
 
 /// `value` unsigned: the first `.1` bytes of `.0`.
@@ -156,20 +159,15 @@ pub const fn encode_u64(value: u64) -> ([u8; MAX_LEN], usize) {
 #[must_use]
 pub const fn encode_i64(value: i64) -> ([u8; MAX_LEN], usize) {
     let len = len_i64(value);
-    (encode(value as u64, len, true), len)
+    (encode(u64::from_ne_bytes(value.to_ne_bytes()), len, true), len)
 }
 
-/// Appends the first `len` of `bytes`: one 8-byte store when the vector has room for 8, so a
-/// vector sized exactly never grows for it.
+/// One word when the spare capacity allows it. The writer commits only the
+/// encoded prefix, so an exactly sized destination never grows for padding.
 #[inline]
-fn append<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8; MAX_LEN], len: usize) {
-    if len <= 8 && out.capacity() - out.len() >= 8 {
-        let start = out.len();
-        out.extend_from_slice(&bytes[..8]);
-        out.truncate(start + len);
-    } else {
-        out.extend_from_slice(&bytes[..len]);
-    }
+fn store_bytes(bytes: &[u8; MAX_LEN], len: usize, spare: usize) -> &[u8] {
+    let store = if len < 8 && spare >= 8 { 8 } else { len };
+    bytes.get(..store).unwrap_or(bytes)
 }
 
 /// Appends `value` unsigned to `out`, a vector in the caller's allocator.
@@ -177,9 +175,12 @@ fn append<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8; MAX_LEN], len: usize)
 pub fn write_u64_in<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
     match u8::try_from(value) {
         Ok(byte) if byte < 0x80 => out.push(byte),
-        _ => {
+        Ok(_) | Err(_) => {
             let (bytes, len) = encode_u64(value);
-            append(out, &bytes, len);
+            let start = out.len();
+            let stored = store_bytes(&bytes, len, out.capacity() - start);
+            out.extend_from_slice(stored);
+            out.truncate(start + len);
         }
     }
 }
@@ -188,10 +189,15 @@ pub fn write_u64_in<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
 #[inline]
 pub fn write_i64_in<A: Allocator>(out: &mut Vec<u8, A>, value: i64) {
     match i8::try_from(value) {
-        Ok(small) if (-64..64).contains(&small) => out.push(small.cast_unsigned() & 0x7f),
-        _ => {
+        Ok(small) if (-64..64).contains(&small) => {
+            out.push(u8::from_ne_bytes(small.to_ne_bytes()) & 0x7f)
+        }
+        Ok(_) | Err(_) => {
             let (bytes, len) = encode_i64(value);
-            append(out, &bytes, len);
+            let start = out.len();
+            let stored = store_bytes(&bytes, len, out.capacity() - start);
+            out.extend_from_slice(stored);
+            out.truncate(start + len);
         }
     }
 }
@@ -200,9 +206,10 @@ pub fn write_i64_in<A: Allocator>(out: &mut Vec<u8, A>, value: i64) {
 #[inline]
 fn put(place: &mut [u8], bytes: &[u8; MAX_LEN], len: usize) -> Result<usize, LebError> {
     let have = place.len();
+    let encoded = bytes.get(..len).ok_or(LebError::Overflow)?;
     match place.get_mut(..len) {
         Some(head) => {
-            head.copy_from_slice(&bytes[..len]);
+            head.copy_from_slice(encoded);
             Ok(len)
         }
         None => Err(LebError::PlaceTooSmall { need: len, have }),
@@ -229,25 +236,20 @@ pub fn put_i64(place: &mut [u8], value: i64) -> Result<usize, LebError> {
 #[inline]
 #[must_use]
 pub const fn padded_u32(value: u32) -> [u8; PADDED] {
-    let word = (spread(value as u64) | continues(PADDED)).to_le_bytes();
-    [word[0], word[1], word[2], word[3], word[4]]
+    padded(Cast::<u32, u64>::widen(value))
 }
 
 /// `value` signed in exactly [`PADDED`] bytes, as [`padded_u32`].
 #[inline]
 #[must_use]
 pub const fn padded_i32(value: i32) -> [u8; PADDED] {
-    let word = (spread(value as i64 as u64) | continues(PADDED)).to_le_bytes();
-    [word[0], word[1], word[2], word[3], word[4]]
+    padded(u64::from_ne_bytes(Cast::<i32, i64>::widen(value).to_ne_bytes()))
 }
 
-/// The padded bytes of the value whose bits `bits` gives at each 7-bit step.
-fn put_padded(place: &mut [u8], bits: impl Fn(usize) -> u64) {
-    let last = place.len() - 1;
-    for (at, byte) in place.iter_mut().enumerate() {
-        let group = (bits((7 * at).min(63)) as u8) & 0x7f;
-        *byte = if at == last { group } else { group | 0x80 };
-    }
+#[inline]
+const fn padded(value: u64) -> [u8; PADDED] {
+    let [a, b, c, d, e, ..] = (spread(value) | continues(PADDED)).to_le_bytes();
+    [a, b, c, d, e]
 }
 
 /// Writes `value` unsigned in exactly `place.len()` bytes, 1 to [`MAX_LEN`]: the padded form a
@@ -257,8 +259,8 @@ pub fn put_padded_u64(place: &mut [u8], value: u64) -> Result<(), LebError> {
     if place.is_empty() || place.len() > MAX_LEN || len_u64(value) > place.len() {
         return Err(LebError::Overflow);
     }
-    put_padded(place, |shift| value >> shift);
-    Ok(())
+    let len = place.len();
+    put(place, &encode(value, len, false), len).map(|_| ())
 }
 
 /// Writes `value` signed in exactly `place.len()` bytes, as [`put_padded_u64`].
@@ -266,8 +268,18 @@ pub fn put_padded_i64(place: &mut [u8], value: i64) -> Result<(), LebError> {
     if place.is_empty() || place.len() > MAX_LEN || len_i64(value) > place.len() {
         return Err(LebError::Overflow);
     }
-    put_padded(place, |shift| (value >> shift).cast_unsigned());
-    Ok(())
+    let len = place.len();
+    let bits = u64::from_ne_bytes(value.to_ne_bytes());
+    put(place, &encode(bits, len, true), len).map(|_| ())
+}
+
+/// Load a full word only when all eight bytes are present.
+#[inline]
+fn first_word(rest: &[u8]) -> Option<u64> {
+    let &[a, b, c, d, e, f, g, h, ..] = rest else {
+        return None;
+    };
+    Some(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
 }
 
 /// An unsigned value at the start of `rest`, with how many bytes it took: the reader under
@@ -279,10 +291,9 @@ pub fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
         None => return Err(LebError::Truncated),
         Some(_) => {}
     }
-    let Some(word) = rest.first_chunk::<8>() else {
+    let Some(word) = first_word(rest) else {
         return decode_short(rest).map(|(value, len, _)| (value, len));
     };
-    let word = u64::from_le_bytes(*word);
     let ends = !word & STOPS;
     if ends != 0 {
         let stop = ends.trailing_zeros();
@@ -302,7 +313,7 @@ pub fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
 /// The bytes up to and including the stop bit at `stop` of a word.
 #[inline]
 const fn byte_count(stop: u32) -> usize {
-    (stop / 8 + 1) as usize
+    Cast::<u32, usize>::widen(stop / 8 + 1)
 }
 
 /// A value in `rest`, fewer than 8 bytes: its bits, its length, and its bit count.
@@ -328,31 +339,37 @@ pub fn decode_i64(rest: &[u8]) -> Result<(i64, usize), LebError> {
         None => return Err(LebError::Truncated),
         Some(_) => {}
     }
-    let Some(word) = rest.first_chunk::<8>() else {
+    let Some(word) = first_word(rest) else {
         let (value, len, bits) = decode_short(rest)?;
-        return Ok((((value << (64 - bits)) as i64) >> (64 - bits), len));
+        return Ok((sign_extend(value, bits), len));
     };
-    let word = u64::from_le_bytes(*word);
     let ends = !word & STOPS;
     if ends != 0 {
         let stop = ends.trailing_zeros();
         let len = byte_count(stop);
-        let unused = 64 - 7 * (stop / 8 + 1);
         let value = compact(word & (u64::MAX >> (63 - stop)));
-        return Ok((((value << unused) as i64) >> unused, len));
+        return Ok((sign_extend(value, 7 * (stop / 8 + 1)), len));
     }
     let low = compact(word);
     let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
     if ninth < 0x80 {
-        return Ok(((((low | (u64::from(ninth) << 56)) << 1) as i64) >> 1, 9));
+        return Ok((sign_extend(low | (u64::from(ninth) << 56), 63), 9));
     }
     match *rest.get(9).ok_or(LebError::Truncated)? {
         tenth @ (0 | 0x7f) => {
             let high = (u64::from(ninth & 0x7f) << 56) | (u64::from(tenth & 1) << 63);
-            Ok(((low | high) as i64, 10))
+            Ok((sign_extend(low | high, 64), 10))
         }
         _ => Err(LebError::Overflow),
     }
+}
+
+/// Move the highest payload bit to the sign position, then shift back arithmetically.
+/// Decoded payloads have 7 to 64 bits.
+#[inline]
+fn sign_extend(value: u64, bits: u32) -> i64 {
+    let unused = 64 - bits;
+    i64::from_ne_bytes((value << unused).to_ne_bytes()) >> unused
 }
 
 /// Reads an unsigned value at `*at` in `bytes`, moving `*at` past it.
@@ -371,16 +388,21 @@ pub fn read_i64(bytes: &[u8], at: &mut usize) -> Result<i64, LebError> {
     Ok(value)
 }
 
+#[inline]
+fn require_shortest(len: usize, shortest: usize) -> Result<(), LebError> {
+    if len != shortest {
+        return Err(LebError::NotShortest { len, shortest });
+    }
+    Ok(())
+}
+
 /// Reads an unsigned value as [`read_u64`], refusing any spelling longer than its shortest
 /// ([`LebError::NotShortest`]): one byte string per value, for keys and records compared as
 /// bytes.
 #[inline]
 pub fn read_u64_shortest(bytes: &[u8], at: &mut usize) -> Result<u64, LebError> {
     let (value, len) = decode_u64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let shortest = len_u64(value);
-    if len != shortest {
-        return Err(LebError::NotShortest { len, shortest });
-    }
+    require_shortest(len, len_u64(value))?;
     *at += len;
     Ok(value)
 }
@@ -389,19 +411,37 @@ pub fn read_u64_shortest(bytes: &[u8], at: &mut usize) -> Result<u64, LebError> 
 #[inline]
 pub fn read_i64_shortest(bytes: &[u8], at: &mut usize) -> Result<i64, LebError> {
     let (value, len) = decode_i64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let shortest = len_i64(value);
-    if len != shortest {
-        return Err(LebError::NotShortest { len, shortest });
-    }
+    require_shortest(len, len_i64(value))?;
     *at += len;
     Ok(value)
+}
+
+/// Five continuation bytes already prove overflow, even at end of input.
+#[inline]
+fn decode_32(bytes: &[u8], at: usize) -> Result<(u64, usize, u32), LebError> {
+    let rest = bytes.get(at..).ok_or(LebError::Truncated)?;
+    if let Some(word) = first_word(rest) {
+        let stop = (!word & STOPS).trailing_zeros();
+        if byte_count(stop) > PADDED {
+            return Err(LebError::Overflow);
+        }
+        let value = compact(word & (u64::MAX >> (63 - stop)));
+        return Ok((value, byte_count(stop), 7 * (stop / 8 + 1)));
+    }
+    match decode_short(rest.get(..PADDED).unwrap_or(rest)) {
+        Err(LebError::Truncated) if rest.len() >= PADDED => Err(LebError::Overflow),
+        Err(err) => Err(err),
+        Ok(decoded) => Ok(decoded),
+    }
 }
 
 /// Reads an unsigned value of at most 5 bytes and 32 bits, as wasm's `u32`.
 #[inline]
 pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
-    let (value, len) = decode_u64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let value = u32::try_from(value).ok().filter(|_| len <= PADDED).ok_or(LebError::Overflow)?;
+    let (value, len, _) = decode_32(bytes, *at)?;
+    let Ok(value) = u32::try_from(value) else {
+        return Err(LebError::Overflow);
+    };
     *at += len;
     Ok(value)
 }
@@ -409,23 +449,47 @@ pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
 /// Reads a signed value of at most 5 bytes and 32 bits, as wasm's `i32`.
 #[inline]
 pub fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
-    let (value, len) = decode_i64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let value = i32::try_from(value).ok().filter(|_| len <= PADDED).ok_or(LebError::Overflow)?;
+    let (value, len, bits) = decode_32(bytes, *at)?;
+    let signed = sign_extend(value, bits);
+    let Ok(value) = i32::try_from(signed) else {
+        return Err(LebError::Overflow);
+    };
     *at += len;
     Ok(value)
 }
 
-/// Moves `*at` past a signed or unsigned value of at most [`MAX_LEN`] bytes, not decoding it.
+/// Reads a 32-bit unsigned value as [`read_u32`], refusing redundant zero groups.
+#[inline]
+pub fn read_u32_shortest(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
+    let mut end = *at;
+    let value = read_u32(bytes, &mut end)?;
+    require_shortest(end - *at, len_u64(u64::from(value)))?;
+    *at = end;
+    Ok(value)
+}
+
+/// Reads a 32-bit signed value as [`read_i32`], refusing redundant sign groups.
+#[inline]
+pub fn read_i32_shortest(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
+    let mut end = *at;
+    let value = read_i32(bytes, &mut end)?;
+    require_shortest(end - *at, len_i64(i64::from(value)))?;
+    *at = end;
+    Ok(value)
+}
+
+/// Moves `*at` past a signed or unsigned 64-bit value without decoding it.
 #[inline]
 pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
     let rest = bytes.get(*at..).ok_or(LebError::Truncated)?;
-    let len = match rest.first_chunk::<8>() {
-        Some(word) => match !u64::from_le_bytes(*word) & STOPS {
-            0 => match rest.get(8..MAX_LEN.min(rest.len())).unwrap_or(&[]) {
-                [ninth, ..] if *ninth < 0x80 => 9,
-                [_, tenth] if *tenth < 0x80 => 10,
-                [_, _] => return Err(LebError::Overflow),
-                _ => return Err(LebError::Truncated),
+    let len = match first_word(rest) {
+        Some(word) => match !word & STOPS {
+            0 => match *rest.get(8).ok_or(LebError::Truncated)? {
+                0..=0x7f => 9,
+                0x80..=0xff => match *rest.get(9).ok_or(LebError::Truncated)? {
+                    0 | 1 | 0x7f => 10,
+                    _ => return Err(LebError::Overflow),
+                },
             },
             ends => byte_count(ends.trailing_zeros()),
         },

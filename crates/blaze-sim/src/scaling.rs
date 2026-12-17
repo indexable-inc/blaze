@@ -11,6 +11,8 @@
 use core::error::Error;
 use core::fmt;
 
+use crate::board::u64_of;
+
 #[cfg(test)]
 mod tests;
 
@@ -31,7 +33,6 @@ pub enum ScalingBound {
 
 impl ScalingBound {
     /// Human-readable asymptotic notation for diagnostics.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -63,7 +64,6 @@ pub enum Axis {
 
 impl Axis {
     /// Human-readable axis name for diagnostics.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -98,7 +98,6 @@ impl WorkSample {
     pub const ZERO: WorkSample = WorkSample { steps: 0, bytes: 0 };
 
     /// Construct a sample with explicit deterministic `steps` and `bytes`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -107,7 +106,6 @@ impl WorkSample {
     }
 
     /// Construct a sample measuring `steps` alone (`bytes = 0`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -120,9 +118,9 @@ impl WorkSample {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ScalingCheck {
     /// Smaller input size (at least 1).
-    pub n_small: usize,
+    n_small: usize,
     /// Larger input size (at least `4 * n_small`).
-    pub n_large: usize,
+    n_large: usize,
     /// Allowed multiplicative slack above the theoretical growth ratio, in percent (e.g. `50`
     /// allows up to `1.50x` the theoretical ratio).
     pub slack_pct: u32,
@@ -138,21 +136,17 @@ impl ScalingCheck {
     pub const DEFAULT_SLACK_PCT: u32 = 50;
 
     /// Construct a scaling check with [`Self::DEFAULT_SLACK_PCT`] (50% slack).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n_small == 0` or `n_large < 4 * n_small`.
-    #[blaze::pure]
+    /// Returns `None` unless the smaller sample is positive and the larger is at least fourfold.
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub const fn new(n_small: usize, n_large: usize) -> ScalingCheck {
-        let cfg = ScalingCheck { n_small, n_large, slack_pct: Self::DEFAULT_SLACK_PCT };
-        cfg.validate();
-        cfg
+    pub const fn new(n_small: usize, n_large: usize) -> Option<ScalingCheck> {
+        if n_small == 0 || n_small > n_large / Self::MIN_SEPARATION {
+            return None;
+        }
+        Some(ScalingCheck { n_small, n_large, slack_pct: Self::DEFAULT_SLACK_PCT })
     }
 
     /// Override the constant-factor slack percentage.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -160,26 +154,13 @@ impl ScalingCheck {
         self.slack_pct = slack_pct;
         self
     }
+}
 
-    /// Validate that `n_small >= 1` and `n_large >= 4 * n_small`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n_small == 0` or `n_large < 4 * n_small`.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub const fn validate(self) {
-        assert!(self.n_small >= 1, "blaze-sim scaling: `n_small` must be at least 1");
-        let min_large = match self.n_small.checked_mul(Self::MIN_SEPARATION) {
-            Some(v) => v,
-            None => panic!("blaze-sim scaling: `4 * n_small` overflows usize"),
-        };
-        assert!(
-            self.n_large >= min_large,
-            "blaze-sim scaling: `n_large` must be at least `4 * n_small`"
-        );
-    }
+/// Raw single-axis samples may be invalid independently of their measured growth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxisError {
+    InvalidSizes { n_small: usize, n_large: usize },
+    Violation(ScalingViolation),
 }
 
 /// Detailed failure returned when measured growth exceeds the allowed bound on an axis.
@@ -238,22 +219,21 @@ impl Error for ScalingViolation {}
 /// Exact for every power of two; accurate within `2^-16` for all non-powers of two; monotonically
 /// non-decreasing for all `n >= 1`. Clamps `n == 1` to `1.0` so `OLogN` and `ONLogN` never divide
 /// by zero.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-const fn log2_q16_clamped(n: usize) -> u128 {
+fn log2_q16_clamped(n: usize) -> u128 {
     if n <= 2 {
         return 1u128 << 16;
     }
-    let n_u128 = n as u128;
-    let int_part = (usize::BITS.wrapping_sub(1).wrapping_sub(n.leading_zeros())) as u128;
+    let n_u128 = u128::from(u64_of(n));
+    let int_part = usize::BITS.wrapping_sub(1).wrapping_sub(n.leading_zeros());
     // Normalize mantissa into [2^60, 2^61), representing [1.0, 2.0) in Q60.
     // Since m < 2^61, m * m < 2^122 < 2^128 so squaring never overflows u128.
     let mut m: u128 = if int_part <= 60 {
-        n_u128.wrapping_shl(60u32.wrapping_sub(int_part as u32))
+        n_u128.wrapping_shl(60u32.wrapping_sub(int_part))
     } else {
-        n_u128.wrapping_shr((int_part as u32).wrapping_sub(60))
+        n_u128.wrapping_shr(int_part.wrapping_sub(60))
     };
     let mut frac: u128 = 0;
     let mut bit: u32 = 16;
@@ -265,18 +245,18 @@ const fn log2_q16_clamped(n: usize) -> u128 {
             m >>= 1;
         }
     }
-    (int_part << 16) | frac
+    (u128::from(int_part) << 16) | frac
 }
 
 /// Exact 128x128 -> 256-bit unsigned product `(hi, lo)`.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 const fn mul_wide_u128(a: u128, b: u128) -> (u128, u128) {
-    let a_lo = a as u64 as u128;
+    const LOW: u128 = u128::MAX >> 64;
+    let a_lo = a & LOW;
     let a_hi = a >> 64;
-    let b_lo = b as u64 as u128;
+    let b_lo = b & LOW;
     let b_hi = b >> 64;
 
     let p0 = a_lo.wrapping_mul(b_lo);
@@ -284,89 +264,73 @@ const fn mul_wide_u128(a: u128, b: u128) -> (u128, u128) {
     let p2 = a_hi.wrapping_mul(b_lo);
     let p3 = a_hi.wrapping_mul(b_hi);
 
-    let mid = (p0 >> 64).wrapping_add(p1 as u64 as u128).wrapping_add(p2 as u64 as u128);
-    let lo = (p0 as u64 as u128) | (mid << 64);
+    let mid = (p0 >> 64).wrapping_add(p1 & LOW).wrapping_add(p2 & LOW);
+    let lo = (p0 & LOW) | (mid << 64);
     let hi = p3.wrapping_add(p1 >> 64).wrapping_add(p2 >> 64).wrapping_add(mid >> 64);
     (hi, lo)
 }
 
 /// Exact rational `(num, den)` of the theoretical growth factor `f(n_large) / f(n_small)`.
 /// Both `num` and `den` are strictly positive for `n_small >= 1` and `n_large > n_small`.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-const fn theoretical_growth(bound: ScalingBound, n_small: usize, n_large: usize) -> (u128, u128) {
+fn theoretical_growth(bound: ScalingBound, n_small: usize, n_large: usize) -> (u128, u128) {
+    let small = u128::from(u64_of(n_small));
+    let large = u128::from(u64_of(n_large));
     match bound {
         ScalingBound::O1 => (1, 1),
         ScalingBound::OLogN => (log2_q16_clamped(n_large), log2_q16_clamped(n_small)),
-        ScalingBound::ON => (n_large as u128, n_small as u128),
+        ScalingBound::ON => (large, small),
         ScalingBound::ONLogN => (
-            (n_large as u128).wrapping_mul(log2_q16_clamped(n_large)),
-            (n_small as u128).wrapping_mul(log2_q16_clamped(n_small)),
+            large.wrapping_mul(log2_q16_clamped(n_large)),
+            small.wrapping_mul(log2_q16_clamped(n_small)),
         ),
-        ScalingBound::ON2 => {
-            let s = n_small as u128;
-            let l = n_large as u128;
-            (l.wrapping_mul(l), s.wrapping_mul(s))
-        }
+        ScalingBound::ON2 => (large.wrapping_mul(large), small.wrapping_mul(small)),
     }
 }
 
 /// Floor of `num * (100 + slack_pct) / den`, clamped to `u64::MAX`.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-const fn floor_max_ratio_x100(num: u128, den: u128, slack_pct: u32) -> u64 {
-    if den == 0 {
-        return u64::MAX;
-    }
-    let scale = 100u128.wrapping_add(slack_pct as u128);
-    let ratio = match num.checked_mul(scale) {
-        Some(prod) => match prod.checked_div(den) {
-            Some(v) => v,
-            None => return u64::MAX,
-        },
-        None => {
-            // Avoid overflow when `num` is near u128::MAX (e.g. ON2 on huge usize).
-            let q = match num.checked_div(den) {
-                Some(v) => v,
-                None => return u64::MAX,
-            };
-            let r = match num.checked_rem(den) {
-                Some(v) => v,
-                None => 0,
-            };
-            let main = q.saturating_mul(scale);
-            let rem_part = match r.checked_mul(scale) {
-                Some(p) => match p.checked_div(den) {
-                    Some(v) => v,
-                    None => 0,
-                },
-                None => match r.checked_div(den) {
-                    Some(v) => v.saturating_mul(scale),
-                    None => 0,
-                },
-            };
-            main.saturating_add(rem_part)
+fn floor_max_ratio_x100(num: u128, den: u128, slack_pct: u32) -> u64 {
+    // Even the remainder times the scale can overflow u128 for quadratic bounds.
+    // Construct the greatest representable quotient whose product fits, high bit first.
+    let scaled = mul_wide_u128(num, 100u128.saturating_add(u128::from(slack_pct)));
+    let mut ratio = 0u64;
+    let mut bit = 1u64 << 63;
+    while bit != 0 {
+        let candidate = ratio | bit;
+        if mul_wide_u128(u128::from(candidate), den) <= scaled {
+            ratio = candidate;
         }
+        bit >>= 1;
+    }
+    ratio
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn quadratic_violation_keeps_the_scaled_remainder() {
+    // (13 / 3)^2 = 18 + 7/9. Even the remainder 7 * unit^2 times 100 overflows.
+    let unit = 1usize << 60;
+    let Err(err) = check_scaling(ScalingBound::ON2, 3 * unit, 13 * unit, 1, 19, 0) else {
+        panic!("19 exceeds 169/9");
     };
-    if ratio > u64::MAX as u128 { u64::MAX } else { ratio as u64 }
+    let AxisError::Violation(err) = err else { panic!("valid sample sizes") };
+    assert_eq!(err.max_allowed_ratio_x100, 1877);
 }
 
 /// Check one measurement axis against `bound` using exact integer ratio arithmetic.
 ///
 /// Returns `Ok(())` when `large / small <= theoretical_growth(bound, n_small, n_large) * (100 + slack_pct) / 100`,
-/// or `Err(ScalingViolation)` with exact observed and allowed ratios.
+/// or `Err(AxisError::Violation(_))` with exact observed and allowed ratios.
 ///
 /// Zero-to-zero growth (`small == 0 && large == 0`) always passes; zero-to-nonzero growth
 /// (`small == 0 && large > 0`) always fails with `observed_ratio_x100 == u64::MAX`.
 ///
-/// # Panics
-///
-/// Panics if `n_small == 0` or `n_large <= n_small`.
-#[blaze::pure]
+/// Invalid sample sizes return `AxisError::InvalidSizes`.
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn check_axis(
@@ -377,11 +341,25 @@ pub fn check_axis(
     small: u64,
     large: u64,
     slack_pct: u32,
+) -> Result<(), AxisError> {
+    if n_small == 0 || n_large <= n_small {
+        return Err(AxisError::InvalidSizes { n_small, n_large });
+    }
+    measure_axis(axis, bound, n_small, n_large, small, large, slack_pct)
+        .map_err(AxisError::Violation)
+}
+
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn measure_axis(
+    axis: Axis,
+    bound: ScalingBound,
+    n_small: usize,
+    n_large: usize,
+    small: u64,
+    large: u64,
+    slack_pct: u32,
 ) -> Result<(), ScalingViolation> {
-    assert!(
-        n_small >= 1 && n_large > n_small,
-        "blaze-sim scaling: expected 1 <= n_small < n_large, got n_small={n_small}, n_large={n_large}"
-    );
     if small == 0 {
         if large == 0 {
             return Ok(());
@@ -404,13 +382,15 @@ pub fn check_axis(
 
     // Exact inequality: large / small <= (num / den) * (scale / 100)
     //               <=> (large * 100) * den <= (small * scale) * num
-    let lhs = mul_wide_u128(u128::from(large) * 100, den);
+    let scaled_large = u128::from(large) * 100;
+    let lhs = mul_wide_u128(scaled_large, den);
     let rhs = mul_wide_u128(u128::from(small) * scale, num);
     if lhs <= rhs {
         return Ok(());
     }
 
-    let observed = (u128::from(large) * 100).div_ceil(u128::from(small));
+    let divisor = u128::from(small);
+    let observed = scaled_large / divisor + u128::from(scaled_large % divisor > 0);
     let observed_ratio_x100 = u64::try_from(observed).unwrap_or(u64::MAX);
     let max_allowed_ratio_x100 = floor_max_ratio_x100(num, den, slack_pct);
 
@@ -430,10 +410,7 @@ pub fn check_axis(
 ///
 /// Equivalent to [`check_axis`] with [`Axis::Time`].
 ///
-/// # Panics
-///
-/// Panics if `n_small == 0` or `n_large <= n_small`.
-#[blaze::pure]
+/// Invalid sample sizes return `AxisError::InvalidSizes`.
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn check_scaling(
@@ -443,17 +420,12 @@ pub fn check_scaling(
     small: u64,
     large: u64,
     slack_pct: u32,
-) -> Result<(), ScalingViolation> {
+) -> Result<(), AxisError> {
     check_axis(Axis::Time, bound, n_small, n_large, small, large, slack_pct)
 }
 
 /// Check both `steps` (`Axis::Time`) and `bytes` (`Axis::Space`) of two [`WorkSample`]s against
 /// their independent bounds under `cfg`.
-///
-/// # Panics
-///
-/// Panics if `cfg` fails [`ScalingCheck::validate`].
-#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn check_work_scaling(
@@ -463,8 +435,7 @@ pub fn check_work_scaling(
     small: WorkSample,
     large: WorkSample,
 ) -> Result<(), ScalingViolation> {
-    cfg.validate();
-    check_axis(
+    measure_axis(
         Axis::Time,
         time_bound,
         cfg.n_small,
@@ -473,7 +444,7 @@ pub fn check_work_scaling(
         large.steps,
         cfg.slack_pct,
     )?;
-    check_axis(
+    measure_axis(
         Axis::Space,
         space_bound,
         cfg.n_small,
@@ -489,10 +460,6 @@ pub fn check_work_scaling(
 ///
 /// Returns `Err(ScalingViolation)` instead of panicking so planted-bug controls can assert the
 /// exact violation axis and bound without catching unwinds.
-///
-/// # Panics
-///
-/// Panics if `cfg` fails [`ScalingCheck::validate`].
 pub fn verify_scaling<F>(
     time_bound: ScalingBound,
     space_bound: ScalingBound,
@@ -502,28 +469,7 @@ pub fn verify_scaling<F>(
 where
     F: FnMut(usize) -> WorkSample,
 {
-    cfg.validate();
     let small = measure(cfg.n_small);
     let large = measure(cfg.n_large);
     check_work_scaling(time_bound, space_bound, cfg, small, large)
-}
-
-/// Run `measure` at `cfg.n_small` and `cfg.n_large`, asserting that `steps` satisfies `time_bound`
-/// and `bytes` satisfies `space_bound`.
-///
-/// # Panics
-///
-/// Panics with a formatted [`ScalingViolation`] if either axis exceeds its bound, or if `cfg`
-/// fails [`ScalingCheck::validate`].
-pub fn assert_scaling<F>(
-    time_bound: ScalingBound,
-    space_bound: ScalingBound,
-    cfg: ScalingCheck,
-    measure: F,
-) where
-    F: FnMut(usize) -> WorkSample,
-{
-    if let Err(violation) = verify_scaling(time_bound, space_bound, cfg, measure) {
-        panic!("{violation}");
-    }
 }

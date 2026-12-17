@@ -65,9 +65,16 @@ enum Op {
 
 fn op(tape: &Tape) -> Op {
     // Eight keys, so inserts land on keys already there and removes find something.
-    let at = u8::try_from(tape.below(8, "key")).expect("a draw below 8 fits a u8");
+    let Ok(at) = u8::try_from(tape.below(8, "key")) else {
+        panic!("a draw below 8 fits a u8");
+    };
     match tape.below(4, "op") {
-        0 => Op::Insert(at, u32::try_from(tape.below(1000, "value")).expect("below 1000 fits a u32")),
+        0 => {
+            let Ok(value) = u32::try_from(tape.below(1000, "value")) else {
+                panic!("a draw below 1000 fits a u32");
+            };
+            Op::Insert(at, value)
+        }
         1 => Op::Remove(at),
         2 => Op::Get(at),
         _ => Op::RetainEven,

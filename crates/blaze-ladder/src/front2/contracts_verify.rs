@@ -39,7 +39,7 @@ pub fn parse_int_literal(raw: &str) -> Option<i64> {
             break;
         }
     }
-    let digits = &bytes[..end];
+    let digits = bytes.get(..end)?;
     if digits.is_empty() {
         return None;
     }
@@ -109,7 +109,7 @@ pub fn check_body_contracts_with_wire_checks(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ContractViolation, parse_int_literal, tc, verify_body_contracts};
 
     #[test]
     fn parse_int_literal_handles_decimal_hex_binary_and_suffixes() {
@@ -165,6 +165,14 @@ mod tests {
             blaze_edition: None,
             coroutine: None,
             super_lets: &[],
+            fn_mode: blaze_zir::FnMode::Exec,
+            source_exprs: &[],
+            source_pats: &[],
+            ghost_lets: &[],
+            ghost_blocks: &[],
+            proof_blocks: &[],
+            decreases: &[],
+            recommends: &[],
             root: tc::ExprId(5),
             params: &params,
             exprs: &exprs,
@@ -194,6 +202,7 @@ mod tests {
             call_arg_ints: &[],
             legacy_args: &[],
             unsafe_blocks: &[],
+            synthetic_matches: &[],
             expr_editions: &[],
             pat_editions: &[],
             record_expr_schemas: &[],
@@ -217,15 +226,15 @@ mod tests {
             _ => None,
         };
 
-        let proof = verify_body_contracts(&bv, lit_fn, &[], alloc)
-            .expect("requires(x >= 0) + { x + 1 } must prove ensures(r > x)");
+        let proof = crate::must_ok(verify_body_contracts(&bv, lit_fn, &[], alloc),
+            "requires(x >= 0) + { x + 1 } must prove ensures(r > x)");
         assert_eq!(proof.requires_count(), 1);
         assert_eq!(proof.ensures_count(), 1);
 
         let mut bad_bv = bv;
         bad_bv.ensures = &bad_ens;
-        let err = verify_body_contracts(&bad_bv, lit_fn, &[], alloc)
-            .expect_err("requires(x >= 0) + { x + 1 } must refuse ensures(r <= x)");
+        let err = crate::must_err(verify_body_contracts(&bad_bv, lit_fn, &[], alloc),
+            "requires(x >= 0) + { x + 1 } must refuse ensures(r <= x)");
         assert!(matches!(err, ContractViolation::PostconditionViolated { expr: tc::ExprId(9), .. }));
     }
 }

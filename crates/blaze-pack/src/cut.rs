@@ -15,14 +15,17 @@ pub struct Cut {
 
 impl Cut {
     pub fn of(raw: &[u8]) -> Cut {
-        let len = raw.len().min(96);
+        let mut len = 0u8;
         let mut bytes = [0; 96];
-        bytes[..len].copy_from_slice(&raw[..len]);
-        Cut { bytes, len: len as u8 }
+        for (dst, &src) in bytes.iter_mut().zip(raw) {
+            *dst = src;
+            len += 1;
+        }
+        Cut { bytes, len }
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+        self.bytes.get(..usize::from(self.len)).unwrap_or_default()
     }
 
     pub fn as_str_lossy_chunks(&self) -> core::str::Utf8Chunks<'_> {

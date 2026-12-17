@@ -1,5 +1,5 @@
 //! The bugs a control can plant in the writer (D165, rule 78: a strategy is a type parameter at
-//! one seam). [`write_into_planted`](crate::write_into_planted) takes one as
+//! one seam). [`to_string_planted`](crate::to_string_planted) takes one as
 //! `plant: impl Planted<JsonPlant>`; shipped code passes `NoPlant`, whose every `has` is
 //! `false`, so the check compiles away. The round trip's control (tests.rs) passes a value.
 

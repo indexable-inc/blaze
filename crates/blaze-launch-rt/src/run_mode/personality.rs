@@ -15,17 +15,17 @@
 //! [`RunModeError::PersonalityTwice`]: a fn's entry names one routine for the run.
 //!
 //! **The registry.** Every placed record's entry is registered through piece U's
-//! [`Registry`] (unwind_reg.rs): one finder on macOS (installed once, here), libgcc's
-//! `__register_frame` per record on Linux (inside [`Writer::add`]). It is sized by the run's
-//! slot count and made from an allocator that lives for the process, because the system's
-//! unwinder keeps the finder for the process.
+//! [`RunRegistry`] (unwind_reg.rs): one finder on macOS, libgcc's `__register_frame` per
+//! record on Linux. Only the finder lives for the process.
+
+use std::sync::Arc;
 
 use blaze_launch::Slot;
-use blaze_own::{Box, SharedAlloc};
+use blaze_own::SharedAlloc;
 use blaze_run::SlotId;
 
 use super::{MOST_SLOTS, Memory, Placing, RunMode, RunModeError};
-use crate::unwind_reg::{Registry, Span, Writer};
+use crate::unwind_reg::{RunRegistry, Span};
 
 impl RunMode<'_> {
     /// `Down::Personality { slot }`: binds the program's personality routine to the local slot
@@ -47,16 +47,9 @@ impl RunMode<'_> {
     }
 }
 
-/// The run's one unwind registry: made in `alloc` (which lives for the process, as the
-/// registry must: the system's unwinder keeps the finder), sized by [`MOST_SLOTS`] (a record
-/// per slot at the tier the run mode places), installed as the system's finder on macOS, and
-/// its one writer taken for the control thread, which is the one writer of code and words.
-pub(super) fn run_registry(alloc: SharedAlloc<'static>) -> Result<Writer<'static>, RunModeError> {
-    let made = Registry::new_in(MOST_SLOTS as usize, alloc).map_err(RunModeError::Unwinder)?;
-    let registry: &'static Registry = Box::leak_static(Box::new_in(made, alloc));
-    #[cfg(target_os = "macos")]
-    crate::unwind_reg::install(registry).map_err(RunModeError::Unwinder)?;
-    registry.writer().map_err(RunModeError::Unwinder)
+/// One entry per slot at the tier the run mode places.
+pub(super) fn run_registry(alloc: SharedAlloc<'static>) -> Result<Arc<RunRegistry>, RunModeError> {
+    RunRegistry::install(blaze_own::blaze_int::idx(MOST_SLOTS), alloc).map_err(RunModeError::Unwinder)
 }
 
 /// The registry's row for a record on its way in: its code's range, its entry's `.eh_frame`
@@ -65,10 +58,10 @@ pub(super) fn run_registry(alloc: SharedAlloc<'static>) -> Result<Writer<'static
 /// `None` for a record with no entry (nothing to unwind through).
 pub(super) fn span_of(placing: &Placing<'_>) -> Option<Span> {
     let (eh_at, bytes, parts) = placing.entry?;
-    let eh_len = parts.lsda.unwrap_or(bytes.len()) as u64;
+    let eh_len = crate::wide(parts.lsda.unwrap_or(bytes.len()));
     Some(Span {
         code_lo: placing.code_at,
-        code_hi: placing.code_at + placing.code.len() as u64,
+        code_hi: placing.code_at + crate::wide(placing.code.len()),
         eh_at,
         eh_len,
         id: u64::from(placing.slot.0),

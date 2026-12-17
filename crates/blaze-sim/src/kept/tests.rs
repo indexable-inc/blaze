@@ -38,16 +38,17 @@ fn leaked(text: String) -> &'static str {
 /// The test path of the test running on this thread: its thread's name, which libtest gives it.
 fn this_test() -> String {
     with_test_name(|name| {
-        name.expect("libtest runs each test on a thread named after it (not with --test-threads=1)")
-            .to_owned()
+        let Some(name) = name else {
+            panic!("libtest must name the test thread (avoid --test-threads=1)");
+        };
+        name.to_owned()
     })
 }
 
 /// A kept line for `test`, as a test writes one.
 fn kept_line(test: &str, tape: &[u64], why: &str) -> String {
     let mut out = String::new();
-    write_line(&mut out, test, PRIMITIVES, tape, "2026-11-16", why)
-        .expect("a test's name is a path a kept line holds");
+    assert_eq!(write_line(&mut out, test, PRIMITIVES, tape, "2026-11-16", why), Ok(()));
     out
 }
 
@@ -288,13 +289,14 @@ fn a_malformed_line_and_a_line_for_no_test_are_refused_naming_the_line() {
 /// refusal, and `all_known` prints the same refusal without failing. The planted bug, "replay
 /// anyway" (`Versions::All`), runs the tape on case 1 and fails: the test catches it.
 ///
-/// Prints (feature `edge-first` off; with it on, v1 and v2 swap):
-/// `blaze-sim: line 1 of `blaze-sim`'s sim-kept.tapes kept under v2, not replayed by this v1 build: the search re-finds it`
+/// Each build must refuse its previous primitives version.
+/// Prints with `edge-first` off:
+/// `blaze-sim: line 1 of `blaze-sim`'s sim-kept.tapes kept under v1, not replayed by this v4 build: the search re-finds it`
 /// (twice: from the replay and from `all_known`), then
 /// `other primitives: 1 refused, 0 replayed; replayed anyway: case 1`
 #[test]
 fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
-    let other = if PRIMITIVES == 1 { 2 } else { 1 };
+    let other = if cfg!(feature = "edge-first") { 2 } else { 1 };
     let test = this_test();
     let file = File::new(leaked(format!("{test} v{other} {KEY}  # the key, other draws\n")), KRATE);
 
@@ -316,7 +318,7 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
         "blaze-sim: line 1 of `blaze-sim`'s sim-kept.tapes kept under v{other}, not replayed by this v{PRIMITIVES} build: the search re-finds it"
     );
     assert_eq!(said, expected);
-    all_known(file, &[test.as_str()]);
+    assert_eq!(all_known(file, &[test.as_str()]), Ok(()));
 
     let (calls, first_failed) = (Cell::new(0u32), Cell::new(None));
     let planted = kept_then_search_with(
@@ -334,7 +336,7 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
     println!("other primitives: 1 refused, 0 replayed; replayed anyway: case {}", replay.case);
 }
 
-/// The crate's own `sim-kept.tapes` is compiled in by `sim_kept!`, named by the crate, and every
+/// The crate's own `sim-kept.tapes` is compiled in, named by the crate, and every
 /// line in it is kept for a test that exists: this is blaze-sim's ONE `all_known` call, and its
 /// list is the crate's tests that call `check_kept` on the file (none yet: a line added for a
 /// test goes with that test's path in this list).
@@ -342,9 +344,9 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
 /// Prints: `blaze-sim keeps 0 lines`
 #[test]
 fn the_crates_kept_file_is_compiled_in_and_every_line_is_known() {
-    const KEPT: File = sim_kept!();
+    const KEPT: File = File::embedded(env!("CARGO_PKG_NAME"), include_str!("../../sim-kept.tapes"));
     assert_eq!(KEPT.krate, KRATE);
-    all_known(KEPT, &[]);
+    assert_eq!(all_known(KEPT, &[]), Ok(()));
     assert_eq!(paths(KEPT).count(), 0);
     println!("blaze-sim keeps 0 lines");
 }

@@ -1,16 +1,15 @@
 //! Zero-sized invariant lifetime branding ([`Brand`], [`with_brand`]).
 //!
 //! Two scopes entered via [`with_brand`] produce distinct `'id` lifetimes that the borrow checker
-//! can never unify. Pairing handles, leases, or unmanaged containers with `Brand<'id>` statically
-//! proves at compile time that they can only be used with the exact ring, allocator, or arena that
-//! created them.
+//! can never unify. An API that assigns a fresh lifetime to each arena can use invariance to
+//! keep handles from different scopes apart.
 
 use core::{fmt, marker::PhantomData, mem::size_of};
 
 /// Zero-sized invariant lifetime brand.
 ///
-/// Constructible only inside [`with_brand`]; empty branded containers that need invariance without
-/// holding a brand value may store [`Brand::PHANTOM`] or `PhantomData<Brand<'id>>`.
+/// [`with_brand`] introduces a fresh lifetime. Because [`Brand::PHANTOM`] is public, a
+/// brand value alone cannot prove that an arena is live or identify a specific allocator.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Brand<'id>(PhantomData<fn(&'id ()) -> &'id ()>);
 
@@ -26,6 +25,7 @@ impl<'id> Brand<'id> {
     /// The brand must be paired with a borrowed bump arena whose allocated blocks stay live for
     /// all of `'id` and are never individually freed or reclaimed through a shared borrow.
     #[inline(always)]
+    #[expect(unsafe_code, reason = "callers must uphold the borrowed arena lifetime contract")]
     pub const unsafe fn of_arena_borrow() -> Brand<'id> {
         Brand(PhantomData)
     }
@@ -39,7 +39,7 @@ impl fmt::Debug for Brand<'_> {
     }
 }
 
-/// Enters a generative scope with a fresh, unforgeable invariant [`Brand<'id>`].
+/// Enters a generative scope with a fresh lifetime for the invariant [`Brand<'id>`].
 ///
 /// The higher-ranked `for<'id>` bound guarantees that two calls to `with_brand` yield distinct
 /// lifetimes `'id1` and `'id2` that can never be unified at compile time.

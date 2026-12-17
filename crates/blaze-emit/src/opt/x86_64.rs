@@ -16,23 +16,24 @@
 //! - **Release AOT Export Mode (`CallMode::DirectBl`)**: direct `call rel32` (`RelocKind::Pc32`) +
 //!   **Tail-Call Optimization** (`jmp rel32` / `jmp r11`) + cold-block sinking + 16-byte loop alignment!
 
-use crate::Allocator;
+use crate::{ScratchVecGuard, guard_scratch, scratch_vec};
+use crate::lower_shared::{ConversionPlan, X64VecConvKind, X64VecConvPlan};
 use crate::scalar::{
-    at_bool, at_i32, at_opt, at_u8, at_u32, at_usize, has_flag, set_at, set_flag, to_idx,
+    align_u32, align_u64, at_bool, at_i32, at_opt, at_u8, at_u32, at_usize, has_flag, set_at, set_flag, to_idx,
     trunc_u32, u8_or_max as u8_of, u32_or_max as u32_of,
 };
+use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_code::record::{Held, OWN_RELRO, Space, Symbol, TrapKind, TrapRow};
 use blaze_code::unwind::Frame;
 use blaze_lir::{
     AtomicRmw, Block, Flags, FloatCond, IntCond, Op, Ordering, Ty, View,
     func::{BlockKind, Conv, Ext, IntrinsicId, ParamKind, ParamRec, RefId, RefKind, SigId},
 };
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, LinearGuard, cap::{self, BrandedVec}, soa};
 use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError, TierName};
 use super::lir_helpers::resolve_outside_emitted as resolve_x64_outside;
 
 use super::CallMode;
-use super::bolt::{Bpg2BodyKey, Bpg2View};
 use super::enc_x64::{
     self as x64, Cc, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, XReg,
 };
@@ -46,6 +47,7 @@ use super::release_opts::{MagicUdiv64, compute_magic_udiv64, dense_switch_plan, 
 mod asm;
 
 const TIER: TierName = TierName::Optimizer;
+const FRAME_OVERFLOW: TierError = TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" };
 
 /// Single canonical x86-64 ABI specification (SysV AMD64 vs Win64) used by argument marshaling,
 /// register allocation, prologue/epilogue save/restore, and C runtime calls (Rule 30).
@@ -69,11 +71,11 @@ struct X64AbiSpec {
 
 const fn reg_slice_mask(regs: &[XReg]) -> u16 {
     let mut mask = 0u16;
-    let mut i = 0;
-    while i < regs.len() {
-        assert!(regs[i] < 16);
-        mask |= 1u16 << regs[i];
-        i += 1;
+    let mut rest = regs;
+    while let [reg, tail @ ..] = rest {
+        assert!(*reg < 16);
+        mask |= 1u16 << *reg;
+        rest = tail;
     }
     mask
 }
@@ -119,9 +121,9 @@ const _: () = {
     const RESERVED_GPRS: u16 = (1 << RSP) | (1 << RBP) | (1 << R10) | (1 << R11);
     const RESERVED_XMMS: u16 = (1 << XMM14) | (1 << XMM15);
     const SPECS: [&X64AbiSpec; 2] = [&SYSV64_ABI, &WIN64_ABI];
-    let mut s = 0;
-    while s < SPECS.len() {
-        let spec = SPECS[s];
+    let mut rest: &[&X64AbiSpec] = &SPECS;
+    while let [spec, tail @ ..] = rest {
+        rest = tail;
         let caller_g = reg_slice_mask(spec.caller_saved_gprs);
         let callee_g = reg_slice_mask(spec.callee_saved_gprs);
         assert!(callee_g == spec.callee_saved_gpr_mask);
@@ -142,11 +144,8 @@ const _: () = {
             (caller_x | callee_x | RESERVED_XMMS) == 0xffff,
             "every x64 XMM must be accounted for in ABI spec"
         );
-        assert!(spec.arg_gprs.len() >= 3);
-        assert!(spec.c_routine_arg_gprs[0] == spec.arg_gprs[0]);
-        assert!(spec.c_routine_arg_gprs[1] == spec.arg_gprs[1]);
-        assert!(spec.c_routine_arg_gprs[2] == spec.arg_gprs[2]);
-        s += 1;
+        let [x, y, z] = spec.c_routine_arg_gprs;
+        assert!(matches!(spec.arg_gprs, [a, b, c, ..] if *a == x && *b == y && *c == z));
     }
 };
 
@@ -184,6 +183,17 @@ impl X64Abi {
             | Conv::GpuKernel
             | Conv::GpuDevice => None,
         }
+    }
+
+    fn decode(conv: u8, inst: Option<u32>) -> Result<Self, TierError> {
+        Conv::from_byte(conv).and_then(Self::of_conv).ok_or(TierError::Refused {
+            tier: TIER, inst, what: "unsupported x86-64 calling convention",
+        })
+    }
+
+    fn accepts_value(self, ty: Ty) -> bool {
+        (is_supported_x64_scalar(ty) && ty != Ty::NONE)
+            || (self == Self::SysV64 && (is_i128_ty(ty) || ty == Ty::F128))
     }
 
     #[inline]
@@ -283,18 +293,16 @@ pub(crate) fn next_x64_arg(
             if kind == Some(ParamKind::Byval) {
                 let (size, align_log2) = view.facts(param).map_or((0u32, 3u8), |f| (f.size, f.align.min(12)));
                 let align = (1u32 << align_log2).max(8);
-                *stack_bytes = stack_bytes.next_multiple_of(align);
+                *stack_bytes = align_u32(*stack_bytes, align).unwrap_or(u32::MAX);
                 let off = *stack_bytes;
-                *stack_bytes = stack_bytes.saturating_add(size.next_multiple_of(8));
+                *stack_bytes = stack_bytes.saturating_add(align_u32(size, 8).unwrap_or(u32::MAX));
                 X64ArgLoc::SysVByval { stack_off: off, size }
             } else if is_i128_ty(ty) {
-                if *gpr_idx + 2 <= spec.arg_gprs.len() {
-                    let lo = spec.arg_gprs[*gpr_idx];
-                    let hi = spec.arg_gprs[*gpr_idx + 1];
+                if let Some(&[lo, hi, ..]) = spec.arg_gprs.get(*gpr_idx..) {
                     *gpr_idx += 2;
                     X64ArgLoc::GprPair(lo, hi)
                 } else {
-                    *stack_bytes = stack_bytes.next_multiple_of(16);
+                    *stack_bytes = align_u32(*stack_bytes, 16).unwrap_or(u32::MAX);
                     let off = *stack_bytes;
                     *stack_bytes = stack_bytes.saturating_add(16);
                     X64ArgLoc::StackPair(off)
@@ -305,7 +313,7 @@ pub(crate) fn next_x64_arg(
                     X64ArgLoc::Xmm(reg)
                 } else {
                     let size = if ty == Ty::F128 { 16 } else { 8 };
-                    let off = stack_bytes.next_multiple_of(size);
+                    let off = align_u32(*stack_bytes, size).unwrap_or(u32::MAX);
                     *stack_bytes = off.saturating_add(size);
                     X64ArgLoc::Stack(off)
                 }
@@ -321,19 +329,19 @@ pub(crate) fn next_x64_arg(
         X64Abi::Win64 => {
             if kind == Some(ParamKind::Byval) {
                 let (size, align) = view.facts(param).map_or((0u32, 3u8), |f| (f.size, f.align.min(12)));
-                if param_idx < spec.arg_gprs.len() {
-                    X64ArgLoc::Win64ByvalGpr { reg: spec.arg_gprs[param_idx], size, align }
+                if let Some(&reg) = spec.arg_gprs.get(param_idx) {
+                    X64ArgLoc::Win64ByvalGpr { reg, size, align }
                 } else {
                     let off = *stack_bytes;
                     *stack_bytes = stack_bytes.saturating_add(8);
                     X64ArgLoc::Win64ByvalStack { stack_off: off, size, align }
                 }
-            } else if param_idx < spec.arg_gprs.len() {
+            } else if let Some((&gpr, &xmm)) = spec.arg_gprs.get(param_idx).zip(spec.arg_fps.get(param_idx)) {
                 // Positional slots 0..4: slot `i` uses GPR[i] OR XMM[i], NOT independent counters!
                 if is_fp {
-                    X64ArgLoc::Xmm(spec.arg_fps[param_idx])
+                    X64ArgLoc::Xmm(xmm)
                 } else {
-                    X64ArgLoc::Gpr(spec.arg_gprs[param_idx])
+                    X64ArgLoc::Gpr(gpr)
                 }
             } else {
                 let off = *stack_bytes;
@@ -355,7 +363,9 @@ fn x64_named_args(view: &View<'_>, sig: blaze_lir::func::Sig<'_>, abi: X64Abi) -
 
 /// Total stack argument bytes needed for a call/invoke instruction `inst` (including any
 /// variadic arguments past `sig.params`).
-fn x64_call_stacked_bytes(view: &View<'_>, inst: usize, sig: blaze_lir::func::Sig<'_>, abi: X64Abi) -> u32 {
+fn x64_call_stacked_bytes(
+    view: &View<'_>, inst: usize, sig: blaze_lir::func::Sig<'_>, abi: X64Abi,
+) -> Result<u32, TierError> {
     let at = to_idx(at_u32(view.data, inst));
     let args_at = if matches!(view.op(inst), Op::Invoke | Op::InvokeIndirect) { at + 5 } else { at + 3 };
     let argc = to_idx(at_u32(view.extra, args_at - 1));
@@ -363,28 +373,40 @@ fn x64_call_stacked_bytes(view: &View<'_>, inst: usize, sig: blaze_lir::func::Si
     for idx in 0..argc {
         let av = at_u32(view.extra, args_at + idx);
         let synth = ParamRec { facts: 0, ty: ty_at(view.tys, to_idx(av)).0, ext: 0, kind: 0 };
+        // The LIR verifier only type-checks the named prefix. Do not send a
+        // vector or compound through the scalar GPR path for a variadic tail.
+        if idx >= sig.params.len() && !abi.accepts_value(Ty(synth.ty)) {
+            return Err(TierError::Refused {
+                tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 variadic argument type",
+            });
+        }
         let p = sig.params.get(idx).unwrap_or(&synth);
         let _ = next_x64_arg(view, abi, idx, p, &mut gi, &mut fi, &mut sb);
+        // Variadic arguments extend the cursor beyond the checked signature.
+        if sb > i32::MAX.cast_unsigned() {
+            return Err(TierError::TooLarge { tier: TIER, what: "x86-64 outgoing stack arguments" });
+        }
     }
-    sb
+    Ok(sb)
 }
 
 /// Total caller-local copy bytes needed for Win64 `ParamKind::Byval` arguments in `sig`.
-fn x64_win64_byval_bytes(view: &View<'_>, sig: blaze_lir::func::Sig<'_>, abi: X64Abi) -> u64 {
+fn x64_win64_byval_bytes(view: &View<'_>, sig: blaze_lir::func::Sig<'_>, abi: X64Abi) -> Result<u64, TierError> {
     if abi != X64Abi::Win64 {
-        return 0;
+        return Ok(0);
     }
     let mut cur = 0u64;
     for p in sig.params {
         if ParamKind::from_byte(p.kind) == Some(ParamKind::Byval) {
             if let Some(f) = view.facts(p) {
                 let align = (1u64 << f.align.min(12)).max(16);
-                cur = cur.next_multiple_of(align);
-                cur = cur.saturating_add(u64::from(f.size));
+                cur = align_u64(cur, align)
+                    .and_then(|at| at.checked_add(u64::from(f.size)))
+                    .ok_or(FRAME_OVERFLOW)?;
             }
         }
     }
-    cur
+    Ok(cur)
 }
 
 /// Register-pair classification for 2-element compound types (`{T, i1}`, 2-value calls).
@@ -400,19 +422,15 @@ fn classify_x64_pair(view: &View<'_>, ty: Ty) -> Option<X64PairKind> {
     if ty.compound_row().is_none() {
         return None;
     }
-    let members = view.members(ty);
-    if members.len() != 2 {
-        return None;
-    }
-    let t0 = Ty(members[0]);
-    let t1 = Ty(members[1]);
+    let &[a, b] = view.members(ty) else { return None };
+    let (t0, t1) = (Ty(a), Ty(b));
     if !is_supported_x64_scalar(t0) || t0 == Ty::NONE || !is_supported_x64_scalar(t1) || t1 == Ty::NONE {
         return None;
     }
     match (is_fp_ty(t0).is_some(), is_fp_ty(t1).is_some()) {
         (false, false) => Some(X64PairKind::GprGpr),
         (true, true) => Some(X64PairKind::XmmXmm),
-        _ => Some(X64PairKind::Mixed),
+        (true, false) | (false, true) => Some(X64PairKind::Mixed),
     }
 }
 
@@ -421,12 +439,8 @@ fn is_x64_wide_ovf_pair(view: &View<'_>, ty: Ty) -> bool {
     if ty.compound_row().is_none() {
         return false;
     }
-    let members = view.members(ty);
-    if members.len() != 2 {
-        return false;
-    }
-    let t0 = Ty(members[0]);
-    let t1 = Ty(members[1]);
+    let &[a, b] = view.members(ty) else { return false };
+    let (t0, t1) = (Ty(a), Ty(b));
     is_i128_ty(t0) && t1.is_scalar() && t1.is_int() && t1.bits(64) <= 64
 }
 
@@ -455,13 +469,22 @@ where
 }
 
 #[inline]
-fn rel32_delta(target: usize, disp_at: usize) -> i32 {
-    let next_ip = disp_at.saturating_add(4);
-    if target >= next_ip {
-        i32_of(target - next_ip)
-    } else {
-        i32_of(next_ip - target).wrapping_neg()
-    }
+fn patch_x64_delta(code: &mut [u8], at: usize, base: usize, target: usize) -> Result<(), TierError> {
+    // Subtract before narrowing so the full negative range, including -2^31, is usable.
+    let Ok(target) = isize::try_from(target) else {
+        return Err(TierError::TooLarge { tier: TIER, what: "x86-64 branch target exceeds isize" });
+    };
+    let Ok(base) = isize::try_from(base) else {
+        return Err(TierError::TooLarge { tier: TIER, what: "x86-64 branch base exceeds isize" });
+    };
+    let distance = target - base;
+    let Ok(delta) = i32::try_from(distance) else {
+        return Err(TierError::TooLarge { tier: TIER, what: "x86-64 relative displacement exceeds rel32" });
+    };
+    let slot = code.get_mut(at..).and_then(|tail| tail.get_mut(..4))
+        .ok_or(TierError::Refused { tier: TIER, inst: None, what: "x86-64 displacement outside emitted code" })?;
+    slot.copy_from_slice(&delta.to_le_bytes());
+    Ok(())
 }
 
 #[inline]
@@ -533,11 +556,11 @@ soa! {
 }
 
 #[inline]
-pub(crate) fn patch_rel32(code: &mut [u8], disp_at: usize, target_off: usize) {
-    let rel = rel32_delta(target_off, disp_at);
-    if let Some(slot) = code.get_mut(disp_at..disp_at + 4) {
-        slot.copy_from_slice(&rel.to_le_bytes());
-    }
+pub(crate) fn patch_rel32(code: &mut [u8], disp_at: usize, target_off: usize) -> Result<(), TierError> {
+    let base = disp_at.checked_add(4).ok_or(TierError::TooLarge {
+        tier: TIER, what: "x86-64 branch displacement offset",
+    })?;
+    patch_x64_delta(code, disp_at, base, target_off)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -547,7 +570,7 @@ enum VecW {
     W512,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum X64Loc {
     None,
     Gpr(XReg),
@@ -610,13 +633,98 @@ struct ActiveX64 {
     weight: u32,
 }
 
+/// One width class. Trees cover 1, 2, 4, ... blocks in allocation order, so
+/// growth never rebuilds an old tree. Check O(log S) roots and descend once.
+struct SpillSlotPool<'a, const WIDTH: u32> {
+    trees: ScratchVecGuard<'a, SpillTree<'a>>,
+}
+
+struct SpillTree<'a> {
+    bases: ScratchVecGuard<'a, u32>,
+    min_until: ScratchVecGuard<'a, usize>,
+}
+
+impl<'a, const WIDTH: u32> SpillSlotPool<'a, WIDTH> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self { trees: guard_scratch(cap::Vec::new(), alloc) }
+    }
+
+    fn claim(&mut self, num_spills: &mut u32, start: usize, end: usize) -> u32 {
+        // Belady can spill a victim whose definition precedes the current
+        // instruction. Only an end strictly before that definition is free.
+        let alloc = self.trees.allocator();
+        let mut claim_in = |tree: &mut SpillTree<'a>, span: usize| -> u32 {
+            let leaf: usize = with alloc = alloc { tree.claim_leaf(span, start, end) };
+            if let Some(&base) = tree.bases.as_slice().get(leaf) {
+                return base;
+            }
+            let base: u32 = *num_spills;
+            with alloc = alloc { tree.bases.0.push(base); }
+            *num_spills += WIDTH;
+            base
+        };
+        let mut span: usize = 1;
+        for tree in self.trees.as_mut_slice() {
+            if tree.min_until.as_slice().first().is_some_and(|&min| min < start) || tree.bases.len() < span {
+                return claim_in(tree, span);
+            }
+            span *= 2;
+        }
+        let mut tree: SpillTree<'a> = SpillTree {
+            bases: with alloc = alloc { scratch_vec(cap::Vec::with_capacity(span)) },
+            min_until: with alloc = alloc { scratch_vec(cap::Vec::with_capacity(2 * span - 1)) },
+        };
+        let base: u32 = claim_in(&mut tree, span);
+        with alloc = alloc { self.trees.0.push(tree); }
+        base
+    }
+}
+
+impl SpillTree<'_> {
+    /// Preorder makes every partially filled tree a contiguous prefix. The
+    /// left half occupies span - 1 nodes, including its internal minima.
+    fn claim_leaf(&mut self, mut span: usize, start: usize, end: usize) -> usize using alloc: Alloc<'_> {
+        // One level per bit of the u32 spill-slot address space.
+        let mut path: [(usize, usize, usize); 32] = [(0, 0, 0); 32];
+        let mut depth: usize = 0;
+        let mut node: usize = 0;
+        let mut first: usize = 0;
+        loop {
+            if node == self.min_until.len() {
+                self.min_until.0.push(end);
+            }
+            if span == 1 {
+                set_at(self.min_until.as_mut_slice(), node, end);
+                break;
+            }
+            let left: usize = node + 1;
+            let right: usize = node + span;
+            set_at(&mut path, depth, (node, left, right));
+            depth += 1;
+            span /= 2;
+            if self.bases.len() < first + span || at_usize(self.min_until.as_slice(), left) < start {
+                node = left;
+            } else {
+                first += span;
+                node = right;
+            }
+        }
+        for &(parent, left, right) in path.iter().take(depth).rev() {
+            let left_min: usize = at_usize(self.min_until.as_slice(), left);
+            let right_min: usize = self.min_until.as_slice().get(right).copied().unwrap_or(usize::MAX);
+            set_at(self.min_until.as_mut_slice(), parent, left_min.min(right_min));
+        }
+        first
+    }
+}
+
 fn pick_x64_pair(mut used: [bool; 16], pick: impl Fn(&[bool; 16]) -> Option<XReg>) -> Option<(XReg, XReg)> {
     let lo = pick(&used)?;
     set_at(&mut used, to_idx(lo), true);
     Some((lo, pick(&used)?))
 }
 
-fn expire_x64<A: Allocator>(active: &mut Vec<ActiveX64, A>, used: &mut [bool; 16], inst: usize) {
+fn expire_x64(active: &mut BrandedVec<'_, ActiveX64>, used: &mut [bool; 16], inst: usize) {
     let mut i = 0;
     while let Some(&a) = active.get(i) {
         if a.end < inst {
@@ -655,9 +763,10 @@ struct JumpTablePatch {
     entry_at: usize,
     table_base: usize,
     target_block: u32,
-    /// When `Some(off)`, patch directly to an inline stub byte offset instead of a block start.
-    target_off: Option<usize>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<JumpTablePatch>() == 24);
 
 #[inline]
 pub(crate) fn cc_of(c: IntCond) -> Cc {
@@ -677,7 +786,7 @@ pub(crate) fn cc_of(c: IntCond) -> Cc {
 
 #[inline]
 fn is_supported_x64_scalar(ty: Ty) -> bool {
-    ty == Ty::NONE || ty.is_ptr() || is_fp_ty(ty).is_some() || (ty.is_scalar() && ty.is_int() && ty.bits(64) <= 64)
+    ty == Ty::NONE || (ty.is_scalar() && (ty.is_ptr() || is_fp_ty(ty).is_some() || (ty.is_int() && ty.bits(64) <= 64)))
 }
 
 #[inline]
@@ -699,6 +808,15 @@ pub(crate) fn mem_bytes_of(ty: Ty) -> Option<(u8, bool)> {
         return Some((b, false));
     }
     None
+}
+
+/// Atomic i1 uses one byte, with padding ignored on reads and cleared on writes.
+fn atomic_bytes(ty: Ty) -> Option<u8> {
+    if ty == Ty::I1 {
+        return Some(1);
+    }
+    let (bytes, fp) = mem_bytes_of(ty)?;
+    (!fp).then_some(bytes)
 }
 
 /// PtrAdd interprets the low bits at the offset's own signed width, including i1.
@@ -738,21 +856,18 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<X6
     let Some(rec) = view.sigs.get(sig_id.index()) else {
         return Err(TierError::Refused { tier: TIER, inst, what: "missing signature" });
     };
-    let Some(abi) = Conv::from_byte(rec.conv).and_then(X64Abi::of_conv) else {
-        return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 calling convention" });
-    };
+    let abi = X64Abi::decode(rec.conv, inst)?;
     if abi != X64Abi::SysV64 && rec.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
         return Err(TierError::Refused { tier: TIER, inst, what: "variadic Win64 signature" });
     }
     let sig = view.sig(sig_id);
+    let (mut gi, mut fi, mut stack) = (0usize, 0usize, 0u32);
     for (idx, p) in sig.params.iter().enumerate() {
         let kind = ParamKind::from_byte(p.kind);
         let ty = Ty(p.ty);
         match kind {
             Some(ParamKind::Value) => {
-                let ok_ty = (is_supported_x64_scalar(ty) && ty != Ty::NONE)
-                    || (abi == X64Abi::SysV64 && (is_i128_ty(ty) || ty == Ty::F128));
-                if !ok_ty {
+                if !abi.accepts_value(ty) {
                     return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 param type" });
                 }
             }
@@ -779,6 +894,11 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<X6
                 return Err(TierError::Refused { tier: TIER, inst, what: "unknown x86-64 param kind" });
             }
         }
+        // Check each step before the next argument rounds the cursor up again.
+        let _ = next_x64_arg(view, abi, idx, p, &mut gi, &mut fi, &mut stack);
+        if stack > (i32::MAX - abi.incoming_stack_base()).cast_unsigned() {
+            return Err(TierError::TooLarge { tier: TIER, what: "x86-64 stack argument displacement" });
+        }
     }
     let max_rets = match abi {
         X64Abi::SysV64 => 2,
@@ -790,8 +910,8 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<X6
     for r in sig.rets {
         let ty = Ty(r.ty);
         let ok_ret = ParamKind::from_byte(r.kind) == Some(ParamKind::Value)
-            && ((is_supported_x64_scalar(ty) && ty != Ty::NONE)
-                || (abi == X64Abi::SysV64 && sig.rets.len() == 1 && (is_i128_ty(ty) || ty == Ty::F128)));
+            && abi.accepts_value(ty)
+            && (sig.rets.len() == 1 || is_supported_x64_scalar(ty));
         if !ok_ret {
             return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 return type" });
         }
@@ -813,10 +933,10 @@ fn landing_action(kind: BlockKind) -> Result<blaze_code::unwind::Action, TierErr
     }
 }
 
-/// A 64-bit vector (`<8 x i8>`, `<2 x f32>`, ..): its lane size (log2 bytes) and whether
-/// its lanes are floats. It lives in an `xmm` register's low 8 bytes; memory sees 8 bytes.
-fn is_vec64_ty(ty: Ty) -> Option<(u32, bool)> {
-    if ty.form() != blaze_lir::ty::Form::Vector || ty.elem().bits(64) * ty.lanes() != 64 {
+/// Narrow vectors occupy the low bytes of an XMM. Memory accesses must
+/// respect the logical width even when spills use the full register.
+fn small_vec_ty(ty: Ty) -> Option<(u32, bool)> {
+    if ty.form() != blaze_lir::ty::Form::Vector || !matches!(ty.bits(64), 8 | 16 | 32 | 64) {
         return None;
     }
     let bits = ty.elem().bits(64);
@@ -842,9 +962,9 @@ fn x64_mask_lanes(view: &View<'_>, v: usize, has_avx2: bool, has_avx512: bool) -
 
 /// The low half of an XMM can travel between blocks, but arithmetic on the
 /// register's unused upper half is not generally an operation on the low half.
-fn x64_vec64_unbuilt(view: &View<'_>, inst: usize, ty: Ty) -> bool {
+fn small_vec_unbuilt(view: &View<'_>, inst: usize, ty: Ty) -> bool {
     let op = view.op(inst);
-    if is_vec64_ty(ty).is_some()
+    if small_vec_ty(ty).is_some()
         && !matches!(op, Op::Param | Op::Load | Op::Shuffle | Op::Uninit | Op::Freeze | Op::Insert)
     {
         return true;
@@ -859,7 +979,7 @@ fn x64_vec64_unbuilt(view: &View<'_>, inst: usize, ty: Ty) -> bool {
         return false;
     }
     let mut takes = false;
-    view.each_value(inst, |v| takes |= is_vec64_ty(ty_at(view.tys, to_idx(v))).is_some());
+    view.each_value(inst, |v| takes |= small_vec_ty(ty_at(view.tys, to_idx(v))).is_some());
     takes
 }
 
@@ -871,7 +991,7 @@ pub(super) fn x64_packable(ty: Ty, has_avx2: bool, has_avx512: bool) -> bool {
 
 #[inline]
 fn is_x64_vec_ty(ty: Ty, has_avx2: bool, has_avx512: bool) -> Option<(u32, bool, VecW)> {
-    if let Some((vsize, vfp)) = is_vec128_ty(ty).or(is_vec64_ty(ty)) {
+    if let Some((vsize, vfp)) = is_vec128_ty(ty).or(small_vec_ty(ty)) {
         return Some((vsize, vfp, VecW::W128));
     }
     if has_avx2 {
@@ -885,6 +1005,42 @@ fn is_x64_vec_ty(ty: Ty, has_avx2: bool, has_avx512: bool) -> Option<(u32, bool,
         }
     }
     None
+}
+
+/// LIR indices count elements, whereas PSHUFD selects four intact dwords.
+/// Resolve the operand per element so even a dword split across two references
+/// to the same SSA value can match.
+pub(super) fn single_source_pshufd(ty: Ty, lhs: u32, rhs: u32, mask: &[u32]) -> Option<(u32, u8)> {
+    let (shift, _) = is_vec128_ty(ty)?;
+    let n = ty.lanes();
+    if mask.len() != to_idx(n) {
+        return None;
+    }
+    let src = if *mask.first()? < n { lhs } else { rhs };
+    let mut imm = 0u8;
+    let mut next = 0;
+    for (i, &k) in (0u32..).zip(mask) {
+        if k >= 2 * n || (if k < n { lhs } else { rhs }) != src {
+            return None;
+        }
+        let base = (k & (n - 1)) << shift;
+        let out = i << shift;
+        if out & 3 == 0 {
+            if base & 3 != 0 {
+                return None;
+            }
+            let dword = u8_of(base / 4);
+            imm |= dword << (out / 2);
+            if shift == 3 {
+                // A 64-bit element contributes two consecutive dwords.
+                imm |= (dword + 1) << (out / 2 + 2);
+            }
+        } else if base != next {
+            return None;
+        }
+        next = base + (1 << shift);
+    }
+    Some((src, imm))
 }
 
 /// AVX2 `vpmov[sz]x*` opcode (`0x20..=0x25` signed, `0x30..=0x35` unsigned) for widening an
@@ -916,7 +1072,7 @@ fn x64_vec_int_ext_opc(signed: bool, src_ty: Ty, dst_ty: Ty, has_avx2: bool, has
 /// lane count under AVX2 (`v4i64 -> v4i32`, `v8i32 -> v8i16`, `v16i16 -> v16i8`).
 #[inline]
 fn x64_vec_int_trunc_ok(src_ty: Ty, dst_ty: Ty, has_avx2: bool, has_avx512: bool) -> bool {
-    if !has_avx2 || is_vec64_ty(dst_ty).is_some() {
+    if !has_avx2 || small_vec_ty(dst_ty).is_some() {
         return false;
     }
     let Some((sv, false, VecW::W256)) = is_x64_vec_ty(src_ty, has_avx2, has_avx512) else {
@@ -951,7 +1107,7 @@ fn x64_reduce_int_opc(op: Op, vsize: u32, vw: VecW, has_avx2: bool) -> Option<(b
             if vw == VecW::W512 && vsize < 2 {
                 return None;
             }
-            Some((false, PACKED_ADD[to_idx(vsize.min(3))]))
+            Some((false, *PACKED_ADD.get(to_idx(vsize.min(3)))?))
         }
         Op::ReduceXor => (vw != VecW::W512 || vsize >= 2).then_some((false, 0xef)),
         Op::ReduceOr => (vw != VecW::W512 || vsize >= 2).then_some((false, 0xeb)),
@@ -995,10 +1151,24 @@ pub(super) fn x64_inst_vec_supported(
     has_avx512: bool,
 ) -> bool {
     let ty = ty_at(view.tys, inst);
-    if x64_vec64_unbuilt(view, inst, ty) {
+    let op = view.op(inst);
+    if let blaze_lir::LegalOp::Conversion(conversion) = op.legal_op() {
+        use blaze_lir::ConversionOp;
+        let src = ty_at(view.tys, to_idx(at_u32(view.data, inst)));
+        if !src.is_vector() && !ty.is_vector() {
+            return ConversionPlan::plan_op(op, src, ty).is_ok();
+        }
+        match conversion {
+            ConversionOp::Fpext | ConversionOp::Fptrunc | ConversionOp::FptoUi
+            | ConversionOp::FptoSi | ConversionOp::UitoFp | ConversionOp::SitoFp => {
+                return X64VecConvPlan::plan_op(op, src, ty, view.flags(inst), has_avx2).is_some();
+            }
+            ConversionOp::Sext | ConversionOp::Zext | ConversionOp::Trunc | ConversionOp::Bitcast => {}
+        }
+    }
+    if small_vec_unbuilt(view, inst, ty) {
         return false;
     }
-    let op = view.op(inst);
     if is_vec_mask_ty(ty).is_some() {
         if op != Op::Icmp {
             return false;
@@ -1059,14 +1229,14 @@ pub(super) fn x64_inst_vec_supported(
         }
         Op::Zext | Op::Sext => {
             let src = to_idx(at_u32(view.data, inst));
-            vec.is_none_or(|(_, fp, width)| {
+            vec.map_or(true, |(_, fp, width)| {
                 !fp && (mask_matches(src, width)
                     || x64_vec_int_ext_opc(op == Op::Sext, ty_at(view.tys, src), ty, has_avx2, has_avx512).is_some())
             })
         }
         Op::Trunc => {
             let src = to_idx(at_u32(view.data, inst));
-            vec.is_none_or(|(_, fp, _)| !fp && x64_vec_int_trunc_ok(ty_at(view.tys, src), ty, has_avx2, has_avx512))
+            vec.map_or(true, |(_, fp, _)| !fp && x64_vec_int_trunc_ok(ty_at(view.tys, src), ty, has_avx2, has_avx512))
         }
         Op::Shuffle => {
             let a = view.operands(inst).value();
@@ -1083,18 +1253,18 @@ pub(super) fn x64_inst_vec_supported(
                 && val_ty == ty.lane()
         }
         Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Not | Op::Neg => {
-            vec.is_none_or(|(_, fp, _)| !fp)
+            vec.map_or(true, |(_, fp, _)| !fp)
         }
-        Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => vec.is_none_or(|(size, fp, _)| {
+        Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => vec.map_or(true, |(size, fp, _)| {
             !fp && (size <= 1 || (has_avx2 && size == 2 && matches!(op, Op::UaddSat | Op::UsubSat)))
         }),
-        Op::Mul => vec.is_none_or(|(size, fp, _)| !fp && (size == 1 || (has_avx2 && size == 2))),
-        Op::Smin | Op::Smax | Op::Umin | Op::Umax => vec.is_none_or(|(size, fp, _)| !fp && has_avx2 && size <= 2),
+        Op::Mul => vec.map_or(true, |(size, fp, _)| !fp && (size == 1 || (has_avx2 && size == 2))),
+        Op::Smin | Op::Smax | Op::Umin | Op::Umax => vec.map_or(true, |(size, fp, _)| !fp && has_avx2 && size <= 2),
         Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Sqrt | Op::Fneg | Op::Fabs | Op::Fmuladd => {
-            vec.is_none_or(|(_, fp, _)| fp)
+            vec.map_or(true, |(_, fp, _)| fp)
         }
-        Op::Fma => vec.is_none_or(|(_, fp, _)| fp && has_fma),
-        Op::Select => vec.is_none_or(|(_, _, width)| mask_matches(to_idx(view.operands(inst).value().0), width)),
+        Op::Fma => vec.map_or(true, |(_, fp, _)| fp && has_fma),
+        Op::Select => vec.map_or(true, |(_, _, width)| mask_matches(to_idx(view.operands(inst).value().0), width)),
         Op::TargetIntrinsic => {
             if vec.is_none() {
                 return true;
@@ -1130,7 +1300,8 @@ pub(super) fn x64_inst_vec_supported(
         | Op::ReduceSmax
         | Op::ReduceSmin => {
             let src_v = to_idx(at_u32(view.data, inst));
-            is_x64_vec_ty(ty_at(view.tys, src_v), has_avx2, has_avx512)
+            let src = ty_at(view.tys, src_v);
+            src.bits(64) >= 64 && is_x64_vec_ty(src, has_avx2, has_avx512)
                 .is_some_and(|(vsize, vfp, vw)| !vfp && x64_reduce_int_opc(op, vsize, vw, has_avx2).is_some())
         }
         Op::ReduceFadd => {
@@ -1181,36 +1352,38 @@ enum X64Support {
 #[inline]
 fn x64_op_properties(op: Op) -> (X64Support, bool) {
     use X64Support::{I128, Regular, SysV128, Unsupported};
-    match op {
-        Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume
-        | Op::TargetIntrinsic | Op::Asm | Op::TlsAddr | Op::Frem | Op::Store | Op::Memcpy | Op::Memmove
-        | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
-        | Op::Fence | Op::DynAlloca | Op::StackRestore => (Regular, true),
-        Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::Call
-        | Op::CallIndirect | Op::Load => (I128, true),
-        Op::AsmBr | Op::Suspend | Op::Cancelled | Op::GpuDiscard | Op::MaskedLoad | Op::MaskedStore
-        | Op::Gather | Op::Scatter | Op::GpuBarrier => (Unsupported, true),
-        Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => (SysV128, true),
-        Op::Param | Op::Iconst | Op::IconstWide | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg
-        | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
-        | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin
-        | Op::Smax | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Select | Op::Zext
-        | Op::Sext | Op::Freeze | Op::Project => (I128, false),
-        Op::Fconst | Op::FconstWide | Op::Null | Op::Umulhi | Op::Smulhi | Op::UaddOverflow
-        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
-        | Op::Icmp | Op::Fcmp | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::UitoFp | Op::SitoFp
-        | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::FminNum | Op::FmaxNum
-        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
-        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
-        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotAddr | Op::SlotLive
-        | Op::SlotDead | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::ReduceAdd
-        | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
-        | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::Bitmask | Op::StackSave => (Regular, false),
-        Op::Vconst | Op::Fminimum | Op::Fmaximum | Op::Swizzle | Op::ReduceMul
-        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::FrameAddress | Op::ReturnAddress
-        | Op::StackPointer | Op::AddrSpaceCast | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDeriv
-        | Op::TexSample | Op::RayQuery => (Unsupported, false),
-        Op::FptoUi | Op::FptoSi => (SysV128, false),
+    use blaze_lir::{ConversionOp as C, LegalOp as L, NonCpuOp as N};
+    match op.legal_op() {
+        L::Jump | L::Br | L::Switch | L::Return | L::Unreachable | L::Trap | L::Resume
+        | L::TargetIntrinsic | L::Asm | L::TlsAddr | L::Frem | L::Store | L::Memcpy | L::Memmove
+        | L::Memset | L::Memcmp | L::AtomicLoad | L::AtomicStore | L::AtomicRmw | L::Cmpxchg
+        | L::Fence | L::DynAlloca | L::StackRestore => (Regular, true),
+        L::Invoke | L::InvokeIndirect | L::TailCall | L::TailCallIndirect | L::Call
+        | L::CallIndirect | L::Load => (I128, true),
+        L::AsmBr | L::NonCpu(N::Suspend | N::Cancelled | N::GpuDiscard | N::MaskedLoad
+            | N::MaskedStore | N::Gather | N::Scatter | N::GpuBarrier) => (Unsupported, true),
+        L::Udiv | L::Sdiv | L::Urem | L::Srem => (SysV128, true),
+        L::Param | L::Iconst | L::IconstWide | L::Uninit | L::Add | L::Sub | L::Mul | L::Neg
+        | L::And | L::Or | L::Xor | L::Not | L::Shl | L::Lshr | L::Ashr | L::Rotl | L::Rotr
+        | L::UaddSat | L::SaddSat | L::UsubSat | L::SsubSat | L::Umin | L::Umax | L::Smin
+        | L::Smax | L::Clz | L::Ctz | L::Popcnt | L::Bswap | L::Bitrev | L::Select
+        | L::Conversion(C::Zext | C::Sext | C::Bitcast)
+        | L::Freeze | L::Project => (I128, false),
+        L::Fconst | L::FconstWide | L::Null | L::Umulhi | L::Smulhi | L::UaddOverflow
+        | L::SaddOverflow | L::UsubOverflow | L::SsubOverflow | L::UmulOverflow | L::SmulOverflow
+        | L::Icmp | L::Fcmp | L::Conversion(C::Trunc | C::Fpext | C::Fptrunc | C::UitoFp | C::SitoFp)
+        | L::Fadd | L::Fsub | L::Fmul | L::Fdiv | L::FminNum | L::FmaxNum
+        | L::Fminimum | L::Fmaximum | L::Fcopysign | L::Fneg | L::Fabs | L::Sqrt | L::Floor | L::Ceil | L::Ftrunc
+        | L::Nearest | L::Fround | L::Fma | L::Fmuladd | L::Assume | L::PtrAdd | L::PtrAddr | L::Expose
+        | L::FromExposed | L::PtrWithAddr | L::FuncAddr | L::DataAddr | L::SlotAddr | L::SlotLive
+        | L::SlotDead | L::Splat | L::Extract | L::Insert | L::Shuffle | L::ReduceAdd
+        | L::ReduceAnd | L::ReduceOr | L::ReduceXor | L::ReduceUmin | L::ReduceUmax
+        | L::ReduceSmin | L::ReduceSmax | L::ReduceFadd | L::Bitmask | L::StackSave => (Regular, false),
+        L::Vconst | L::Swizzle | L::ReduceMul
+        | L::ReduceFmul | L::ReduceFmin | L::ReduceFmax | L::FrameAddress | L::ReturnAddress
+        | L::StackPointer | L::NonCpu(N::AddrSpaceCast | N::SubgroupOp | N::GpuBuiltin
+            | N::GpuDeriv | N::TexSample | N::RayQuery) => (Unsupported, false),
+        L::Conversion(C::FptoUi | C::FptoSi) => (SysV128, false),
     }
 }
 
@@ -1247,7 +1420,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         let wide_ovf_ty = is_x64_wide_ovf_pair(view, ty);
         let i128_ty = is_i128_ty(ty);
         let op = view.op(inst);
-        if op == Op::SlotAddr && view.slots[to_idx(at_u32(view.data, inst))].align > 4 {
+        if op == Op::SlotAddr && view.slots.get(to_idx(at_u32(view.data, inst))).is_none_or(|slot| slot.align > 4) {
             return Err(TierError::Refused {
                 tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 slot needs stack realignment above 16 bytes",
             });
@@ -1329,37 +1502,15 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 compound op" });
         }
         match op {
-            Op::Fpext => {
+            Op::Fpext | Op::Fptrunc | Op::SitoFp | Op::UitoFp | Op::FptoSi | Op::FptoUi => {
+                // x64_inst_vec_supported checked the plan. Only the runtime ABI remains.
                 let src_ty = ty_at(view.tys, to_idx(at_u32(view.data, inst)));
-                if src_ty != Ty::F32 || ty != Ty::F64 {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 fpext" });
-                }
-            }
-            Op::Fptrunc => {
-                let src_ty = ty_at(view.tys, to_idx(at_u32(view.data, inst)));
-                if src_ty != Ty::F64 || ty != Ty::F32 {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 fptrunc" });
-                }
-            }
-            Op::SitoFp | Op::UitoFp => {
-                let src_ty = ty_at(view.tys, to_idx(at_u32(view.data, inst)));
-                let src_ok = (src_ty.is_scalar() && src_ty.is_int() && src_ty.bits(64) <= 64)
-                    || (func_abi == X64Abi::SysV64 && is_i128_ty(src_ty));
-                if is_fp_ty(ty).is_none() || !src_ok {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 int-to-fp" });
-                }
-            }
-            Op::FptoSi | Op::FptoUi => {
-                let src_ty = ty_at(view.tys, to_idx(at_u32(view.data, inst)));
-                let dst_bits = ty.bits(64);
-                let dst_ok = (ty.is_scalar() && ty.is_int() && matches!(dst_bits, 8 | 16 | 32 | 64))
-                    || (func_abi == X64Abi::SysV64 && is_i128_ty(ty));
-                if is_fp_ty(src_ty).is_none() || !dst_ok {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 fp-to-int" });
+                if is_i128_ty(src_ty) && func_abi != X64Abi::SysV64 {
+                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 i128 conversion requires SysV" });
                 }
             }
             Op::Frem | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest
-            | Op::Fround | Op::Fcopysign | Op::FminNum | Op::FmaxNum if vec_ty.is_none() => {
+            | Op::Fround | Op::Fcopysign | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum if vec_ty.is_none() => {
                 if is_fp_ty(ty).is_none() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-scalar x86-64 fp op" });
                 }
@@ -1409,22 +1560,32 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             Op::Cmpxchg => {
                 let at = to_idx(at_u32(view.data, inst));
                 let exp_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 1)));
-                if pair_ty != Some(X64PairKind::GprGpr) || mem_bytes_of(exp_ty).is_none_or(|(_, is_fp)| is_fp) {
+                if pair_ty != Some(X64PairKind::GprGpr) || atomic_bytes(exp_ty).is_none() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 cmpxchg" });
                 }
             }
             Op::AtomicRmw => {
                 let at = to_idx(at_u32(view.data, inst));
                 let kind = AtomicRmw::from_word(at_u32(view.extra, at));
-                if kind.is_none() || mem_bytes_of(ty).is_none_or(|(_, is_fp)| is_fp) {
+                if kind.is_none() || atomic_bytes(ty).is_none() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 atomic_rmw" });
+                }
+            }
+            Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => {
+                // LIR permits any scalar integer length. A C size_t occupies one GPR.
+                let at = to_idx(at_u32(view.data, inst));
+                let len = to_idx(at_u32(view.extra, at + 2));
+                if ty_at(view.tys, len).bits(64) > 64 {
+                    return Err(TierError::Refused {
+                        tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 bulk length wider than size_t",
+                    });
                 }
             }
             Op::Jump | Op::Br | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
             | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend
             | Op::Cancelled | Op::GpuDiscard | Op::Call | Op::CallIndirect | Op::TargetIntrinsic
-            | Op::Asm | Op::TlsAddr | Op::Frem | Op::Load | Op::Store | Op::Memcpy | Op::Memmove
-            | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::Fence | Op::MaskedLoad
+            | Op::Asm | Op::TlsAddr | Op::Frem | Op::Load | Op::Store
+            | Op::AtomicLoad | Op::AtomicStore | Op::Fence | Op::MaskedLoad
             | Op::MaskedStore | Op::Gather | Op::Scatter | Op::GpuBarrier | Op::Udiv | Op::Sdiv
             | Op::Urem | Op::Srem | Op::DynAlloca | Op::StackRestore | Op::Param | Op::Iconst
             | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
@@ -1496,7 +1657,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x64 tail call must forward sret" });
                 }
-                if call_abi != func_abi || x64_call_stacked_bytes(view, inst, sig, call_abi) > 0 || has_byval {
+                if call_abi != func_abi || x64_call_stacked_bytes(view, inst, sig, call_abi)? > 0 || has_byval {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x64 tail call ABI/stack mismatch" });
                 }
                 if sig.rets.len() != func_sig.rets.len()
@@ -1510,15 +1671,20 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
     Ok(())
 }
 
-/// Resolves an external C runtime routine (`"memcpy"`, `"memset"`, `"memmove"`, `"memcmp"`) into `out.targets`.
-fn resolve_x64_c_routine<'a>(name: &str, out: &mut Emitted<'a>) -> u32 {
-    let sym = Symbol::of_name(name);
-    for (idx, t) in out.targets.iter().enumerate() {
-        if t.space == Space::Outside && t.symbol == sym {
-            return u32_of(idx);
+type CRoutineTargets<'a> = BTreeMap<Symbol, u32, Alloc<'a>>;
+
+/// A direct call, symbol address or inline assembly may already have emitted
+/// the same strong C symbol. Index only that producer's newly appended rows.
+fn index_x64_outsides(targets: &mut CRoutineTargets<'_>, out: &Emitted<'_>, first: usize) {
+    for (idx, target) in out.targets.iter().enumerate().skip(first) {
+        if target.space == Space::Outside {
+            targets.entry(target.symbol).or_insert(u32_of(idx));
         }
     }
-    out.outside(name)
+}
+
+fn resolve_x64_c_routine(name: &str, out: &mut Emitted<'_>, targets: &mut CRoutineTargets<'_>) -> u32 {
+    *targets.entry(Symbol::of_name(name)).or_insert_with(|| out.outside(name))
 }
 
 pub(crate) fn resolve_x64_func(
@@ -1528,9 +1694,9 @@ pub(crate) fn resolve_x64_func(
 }
 
 pub(crate) fn emit_symbol_addr<'a>(
-    code: &mut Vec<u8, Alloc<'a>>, out: &mut Emitted<'a>, view: &View<'_>, names: &dyn Names,
-    inst: usize, rd: XReg, rows: &mut Vec<Option<u32>, Alloc<'a>>, alloc: Alloc<'a>,
-) -> Result<(), TierError> {
+    code: &mut cap::Vec<u8>, out: &mut Emitted<'a>, view: &View<'_>, names: &dyn Names,
+    inst: usize, rd: XReg, rows: &mut cap::Vec<Option<u32>>,
+) -> Result<(), TierError> using alloc: Alloc<'a> {
     let rec = view.reference(RefId(at_u32(view.data, inst)));
     let (of, space, allow_c) = match RefKind::from_word(rec.kind) {
         Some(RefKind::Func) => (Outside::Func(rec.place), Space::Func, true),
@@ -1540,9 +1706,9 @@ pub(crate) fn emit_symbol_addr<'a>(
             if rows.is_empty() {
                 rows.resize(view.datas.len(), None);
             }
-            let off = lir_helpers::place_data_row(rec.place, view, names, rows, out, inst, alloc)?;
+            let off = lir_helpers::place_data_row(rec.place, view, names, rows.as_mut_slice(), out, inst, alloc)?;
             let at = u32_of(x64::lea_rip_rel(code, rd));
-            with alloc = alloc { out.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: i64::from(off) - 4 }); }
+            out.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: i64::from(off) - 4 });
             return Ok(());
         }
         Some(RefKind::Tls) | None => {
@@ -1551,18 +1717,18 @@ pub(crate) fn emit_symbol_addr<'a>(
     };
     let target = resolve_x64_outside(names, of, space, allow_c, out, inst)?;
     let at = u32_of(x64::mov_rip_got(code, rd));
-    with alloc = alloc { out.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 }); }
+    out.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
     Ok(())
 }
 
 /// Queue halves low first. A spill-to-spill edge uses GPR copies unless an
 /// XMM endpoint specifies the register class.
 #[must_use]
-fn queue_x64_pair<A: Allocator>(
-    moves: &mut Vec<(X64Loc, X64Loc), A>,
+fn queue_x64_pair(
+    moves: &mut cap::Vec<(X64Loc, X64Loc)>,
     dst: X64Loc,
     src: X64Loc,
-) -> bool {
+) -> bool using alloc: Alloc<'_> {
     let xmm = matches!(dst, X64Loc::XmmPair(..)) || matches!(src, X64Loc::XmmPair(..));
     let halves = |loc: X64Loc| {
         if let X64Loc::PairSpill(a, b) = loc {
@@ -1586,122 +1752,290 @@ fn queue_x64_pair<A: Allocator>(
     true
 }
 
-/// Break cycles by saving the old destination in a reserved register.
-/// Spill-to-spill moves must use a separate scratch while this value is live.
-fn emit_parallel_x64<A: Allocator>(
-    buf: &mut Vec<u8, A>,
-    moves: &mut Vec<(X64Loc, X64Loc), A>,
-    scratch: X64Loc,
-    mut emit_one: impl FnMut(&mut Vec<u8, A>, X64Loc, X64Loc),
-) {
-    let mut i = 0;
-    while let Some(&(dst, src)) = moves.get(i) {
-        if dst == src {
-            moves.remove_swap(i);
-        } else {
-            i += 1;
+/// Single transfers after pair expansion. Wide spills carry their transfer width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyLoc {
+    Gpr(XReg),
+    Xmm(XReg),
+    GprSpill(u32),
+    XmmSpill(u32),
+    Vector(u32, VecW),
+}
+
+impl CopyLoc {
+    fn decode(loc: X64Loc) -> Option<Self> {
+        match loc {
+            X64Loc::Gpr(r) => Some(Self::Gpr(r)),
+            X64Loc::Xmm(r) => Some(Self::Xmm(r)),
+            X64Loc::GprSpill(s) => Some(Self::GprSpill(s)),
+            X64Loc::XmmSpill(s) => Some(Self::XmmSpill(s)),
+            X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) => {
+                let (slot, width) = loc.vec_spill()?;
+                Some(Self::Vector(slot, width))
+            }
+            X64Loc::None | X64Loc::GprPair(..) | X64Loc::XmmPair(..) | X64Loc::PairSpill(..)
+            | X64Loc::AsmSpill(_) | X64Loc::WideOvfSpill(_) => None,
         }
     }
-    while !moves.is_empty() {
-        let mut ready = None;
-        for (idx, &(dst, _)) in moves.iter().enumerate() {
-            if !moves.iter().any(|&(_, s)| s == dst) {
-                ready = Some(idx);
-                break;
+}
+
+/// Each register bank occupies a separate range of byte-sized register IDs.
+/// All spills share the following range, in units of eight bytes.
+const COPY_SPILL_BASE: u64 = 512;
+
+fn copy_range(loc: X64Loc) -> Option<core::ops::Range<u64>> {
+    let (start, slots): (u64, u64) = match CopyLoc::decode(loc)? {
+        CopyLoc::Gpr(r) => (u64::from(r), 1),
+        CopyLoc::Xmm(r) => (256 + u64::from(r), 1),
+        CopyLoc::GprSpill(s) | CopyLoc::XmmSpill(s) => (COPY_SPILL_BASE + u64::from(s), 1),
+        CopyLoc::Vector(s, VecW::W128) => (COPY_SPILL_BASE + u64::from(s), 2),
+        CopyLoc::Vector(s, VecW::W256) => (COPY_SPILL_BASE + u64::from(s), 4),
+        CopyLoc::Vector(s, VecW::W512) => (COPY_SPILL_BASE + u64::from(s), 8),
+    };
+    Some(start..start + slots)
+}
+
+fn emit_parallel_x64(
+    buf: &mut cap::Vec<u8>,
+    moves: &mut cap::Vec<(X64Loc, X64Loc)>,
+    mut emit_one: impl FnMut(&mut cap::Vec<u8>, X64Loc, X64Loc) -> Result<(), TierError>,
+) -> Result<(), TierError> using alloc: Alloc<'_> {
+    let invalid = || TierError::Refused { tier: TIER, inst: None, what: "invalid x64 copy location" };
+    // A scalar spill is eight raw bytes in either bank. Use the destination's
+    // transfer class even when a source has the other spelling.
+    for (dst, src) in moves.as_mut_slice() {
+        let write = copy_range(*dst).ok_or_else(invalid)?;
+        let read = copy_range(*src).ok_or_else(invalid)?;
+        // Breaking a cycle via XMM14 erases the saved spill's width. Reject
+        // incompatible spill pairs before either half can be emitted.
+        if write.start >= COPY_SPILL_BASE && read.start >= COPY_SPILL_BASE
+            && write.end - write.start != read.end - read.start
+        {
+            return Err(TierError::Refused {
+                tier: TIER, inst: None, what: "mismatched x64 parallel copy spill widths",
+            });
+        }
+        if let (X64Loc::GprSpill(_), X64Loc::XmmSpill(s)) = (*dst, *src) {
+            *src = X64Loc::GprSpill(s);
+        } else if let (X64Loc::XmmSpill(_), X64Loc::GprSpill(s)) = (*dst, *src) {
+            *src = X64Loc::XmmSpill(s);
+        }
+    }
+    // Validate all writes before dropping identities. A request to preserve
+    // a location conflicts with a different value written to the same bytes.
+    if moves.len() > 1 {
+        // GPR and XMM spills can name the same physical copy but encode
+        // different instructions. Pick one spelling before deduplication.
+        moves.as_mut_slice().sort_unstable_by_key(|&(dst, src)| {
+            (copy_range(dst).map(|r| r.start), dst, src)
+        });
+        let mut previous = None;
+        moves.retain_mut(|(dst, src)| {
+            let ranges = (copy_range(*dst), copy_range(*src));
+            let unique = previous.as_ref() != Some(&ranges);
+            previous = Some(ranges);
+            unique
+        });
+        for (left, right) in moves.as_slice().iter().zip(moves.as_slice().iter().skip(1)) {
+            if copy_range(left.0).ok_or_else(invalid)?.end > copy_range(right.0).ok_or_else(invalid)?.start {
+                return Err(TierError::Refused {
+                    tier: TIER, inst: None, what: "overlapping x64 parallel copy destinations",
+                });
             }
         }
-        let (dst, src) = moves.remove_swap(ready.unwrap_or(0));
-        if ready.is_none() {
-            emit_one(buf, scratch, dst);
-            for m in moves.iter_mut() {
-                if m.1 == dst {
-                    m.1 = scratch;
+    }
+    moves.retain_mut(|(dst, src)| dst != src);
+    if moves.len() <= 1 {
+        if let Some((dst, src)) = moves.pop() {
+            emit_one(buf, dst, src)?;
+        }
+        return Ok(());
+    }
+
+    // Index writers by destination. Each read delays its writer until the last
+    // use, so the ready list visits each move once, even with large fan-out.
+    {
+        #[derive(Clone, Copy)]
+        struct Writer {
+            readers: usize,
+            next: usize,
+        }
+        let n = moves.len();
+        let empty = Writer { readers: 0, next: n };
+        let mut local = [empty; 16];
+        let heap_len = if n > local.len() { n } else { 0 };
+        let mut large = scratch_vec(cap::Vec::from_elem(empty, heap_len));
+        let writers = if n <= local.len() {
+            local.get_mut(..n).ok_or_else(invalid)?
+        } else {
+            large.as_mut_slice()
+        };
+        // Disjoint destinations make both the starts and ends monotone.
+        // A spill transfer loads its entire source before its own store.
+        let blocked = |range: core::ops::Range<u64>| {
+            let first = moves.as_slice().partition_point(|&(dst, _)| copy_range(dst).is_some_and(|r| r.end <= range.start));
+            let last = moves.as_slice().partition_point(|&(dst, _)| copy_range(dst).is_some_and(|r| r.start < range.end));
+            first..last
+        };
+        for (i, &(_, src)) in moves.as_slice().iter().enumerate() {
+            for j in blocked(copy_range(src).ok_or_else(invalid)?) {
+                if i != j {
+                    writers.get_mut(j).ok_or_else(invalid)?.readers += 1;
                 }
             }
         }
-        emit_one(buf, dst, src);
+        let mut ready = n;
+        for (i, writer) in writers.iter_mut().enumerate().rev() {
+            if writer.readers == 0 {
+                writer.next = ready;
+                ready = i;
+            }
+        }
+        // A wide read may block several scalar writers. Save it first so
+        // they can all drain before the wide destination becomes writable.
+        // At most four scans, including for many independent cycles.
+        let mut width = 8u64;
+        let mut cursor = 0usize;
+        let mut saved: Option<(usize, X64Loc)> = None;
+        let mut remaining = n;
+        while remaining != 0 {
+            let i = if ready == n {
+                if saved.is_some() {
+                    return Err(TierError::Refused {
+                        tier: TIER, inst: None, what: "x64 parallel copy stalled with a live cycle scratch",
+                    });
+                }
+                loop {
+                    if cursor == n {
+                        width /= 2;
+                        if width == 0 {
+                            return Err(TierError::Refused {
+                                tier: TIER, inst: None, what: "missing x64 parallel copy cycle reader",
+                            });
+                        }
+                        cursor = 0;
+                    }
+                    let i = cursor;
+                    cursor += 1;
+                    let src = moves.as_slice().get(i).ok_or_else(invalid)?.1;
+                    let range = copy_range(src).ok_or_else(invalid)?;
+                    if writers.get(i).ok_or_else(invalid)?.readers != usize::MAX && range.end - range.start == width
+                        && blocked(range).any(|j| j != i)
+                    {
+                        break i;
+                    }
+                }
+            } else {
+                ready
+            };
+            let &(dst, src) = moves.as_slice().get(i).ok_or_else(invalid)?;
+            if ready == n {
+                let scratch = if matches!(src, X64Loc::Gpr(_) | X64Loc::GprSpill(_)) {
+                    X64Loc::Gpr(R10)
+                } else {
+                    X64Loc::Xmm(XMM14)
+                };
+                emit_one(buf, scratch, src)?;
+                saved = Some((i, scratch));
+            } else {
+                let writer = writers.get_mut(i).ok_or_else(invalid)?;
+                ready = writer.next;
+                writer.readers = usize::MAX;
+                remaining -= 1;
+                if let Some((reader, scratch)) = saved {
+                    if reader == i {
+                        emit_one(buf, dst, scratch)?;
+                        saved = None;
+                        continue; // Released this read at the save.
+                    }
+                }
+                emit_one(buf, dst, src)?;
+            }
+            for j in blocked(copy_range(src).ok_or_else(invalid)?) {
+                if i != j {
+                    let writer = writers.get_mut(j).ok_or_else(invalid)?;
+                    writer.readers = writer.readers.checked_sub(1).ok_or_else(invalid)?;
+                    if writer.readers == 0 {
+                        writer.next = ready;
+                        ready = j;
+                    }
+                }
+            }
+        }
     }
+    moves.clear();
+    Ok(())
 }
 
-/// Resolves simultaneous parallel GPR copies over registers & stack spill slots using `R10`/`R11`.
-fn emit_parallel_x64_gpr<A: Allocator>(
-    buf: &mut Vec<u8, A>,
-    moves: &mut Vec<(X64Loc, X64Loc), A>,
-    frame_reg: XReg,
-    spill_base: i32,
-) {
-    let emit_one = |buf: &mut Vec<u8, A>, dst: X64Loc, src: X64Loc| match (dst, src) {
-        (X64Loc::Gpr(d), X64Loc::Gpr(s)) => {
-            copy_gpr(buf, true, d, s);
-        }
-        (X64Loc::Gpr(d), X64Loc::GprSpill(s)) => {
-            x64::load_disp(buf, 8, d, frame_reg, spill_off(spill_base, s));
-        }
-        (X64Loc::GprSpill(d), X64Loc::Gpr(s)) => {
-            x64::store_disp(buf, 8, s, frame_reg, spill_off(spill_base, d));
-        }
-        (X64Loc::GprSpill(d), X64Loc::GprSpill(s)) => {
-            x64::load_disp(buf, 8, R11, frame_reg, spill_off(spill_base, s));
-            x64::store_disp(buf, 8, R11, frame_reg, spill_off(spill_base, d));
-        }
-        other => {
-            debug_assert!(false, "unexpected non-GPR location pair in emit_parallel_x64_gpr: {other:?}");
-        }
-    };
-    emit_parallel_x64(buf, moves, X64Loc::Gpr(R10), emit_one);
-}
-
-/// Resolves simultaneous parallel XMM/YMM copies using `XMM14`/`XMM15`.
-fn emit_parallel_x64_xmm<A: Allocator>(
-    buf: &mut Vec<u8, A>,
-    moves: &mut Vec<(X64Loc, X64Loc), A>,
+/// R10/XMM14 hold cycle saves. R11/XMM15 remain free for spill transfers.
+fn emit_x64_copies(
+    buf: &mut cap::Vec<u8>,
+    moves: &mut cap::Vec<(X64Loc, X64Loc)>,
     frame_reg: XReg,
     spill_base: i32,
     move_width: VecW,
-) {
-    let emit_rr = |buf: &mut Vec<u8, A>, d: XReg, s: XReg| {
+) -> Result<(), TierError> using alloc: Alloc<'_> {
+    let emit_rr = |buf: &mut cap::Vec<u8>, d: XReg, s: XReg| {
         match move_width {
             VecW::W128 => x64::movdqa_rr(buf, d, s),
             VecW::W256 => x64::vmovdqa_rr(buf, true, d, s),
             VecW::W512 => x64::avx512_int_bin(buf, false, 0xeb, d, s, s),
         }
     };
-    let emit_one = |buf: &mut Vec<u8, A>, dst: X64Loc, src: X64Loc| match (dst, src) {
-        (X64Loc::Xmm(d), X64Loc::Xmm(s)) => {
-            if d != s {
-                emit_rr(buf, d, s);
+    let emit_one = |buf: &mut cap::Vec<u8>, dst: X64Loc, src: X64Loc| {
+        use CopyLoc::{Gpr, GprSpill, Vector, Xmm, XmmSpill};
+        let invalid = || TierError::Refused { tier: TIER, inst: None, what: "invalid x64 parallel copy" };
+        let dst = CopyLoc::decode(dst).ok_or_else(invalid)?;
+        let src = CopyLoc::decode(src).ok_or_else(invalid)?;
+        match (dst, src) {
+            (Gpr(d), Gpr(s)) => {
+                copy_gpr(buf, true, d, s);
             }
-        }
-        (X64Loc::Xmm(d), X64Loc::XmmSpill(s)) => {
-            x64::load_fp_disp(buf, true, d, frame_reg, spill_off(spill_base, s));
-        }
-        (X64Loc::XmmSpill(d), X64Loc::Xmm(s)) => {
-            x64::store_fp_disp(buf, true, s, frame_reg, spill_off(spill_base, d));
-        }
-        (X64Loc::XmmSpill(d), X64Loc::XmmSpill(s)) => {
-            x64::load_fp_disp(buf, true, XMM15, frame_reg, spill_off(spill_base, s));
-            x64::store_fp_disp(buf, true, XMM15, frame_reg, spill_off(spill_base, d));
-        }
-        (d, s) => {
-            if let (X64Loc::Xmm(reg), Some((slot, width))) = (d, s.vec_spill()) {
-                width.load(buf, false, reg, frame_reg, spill_off(spill_base, slot));
-                return;
+            (Gpr(d), GprSpill(s)) => {
+                x64::load_disp(&mut (&mut *buf, alloc), 8, d, frame_reg, spill_off(spill_base, s));
             }
-            if let (Some((slot, width)), X64Loc::Xmm(reg)) = (d.vec_spill(), s) {
-                width.store(buf, false, reg, frame_reg, spill_off(spill_base, slot));
-                return;
+            (GprSpill(d), Gpr(s)) => {
+                x64::store_disp(&mut (&mut *buf, alloc), 8, s, frame_reg, spill_off(spill_base, d));
             }
-            if let (Some((to, dw)), Some((from, sw))) = (d.vec_spill(), s.vec_spill()) {
-                if dw == sw {
-                    sw.load(buf, false, XMM15, frame_reg, spill_off(spill_base, from));
-                    dw.store(buf, false, XMM15, frame_reg, spill_off(spill_base, to));
-                    return;
+            (GprSpill(d), GprSpill(s)) => {
+                x64::load_disp(&mut (&mut *buf, alloc), 8, R11, frame_reg, spill_off(spill_base, s));
+                x64::store_disp(&mut (&mut *buf, alloc), 8, R11, frame_reg, spill_off(spill_base, d));
+            }
+            (Xmm(d), Xmm(s)) => {
+                if d != s {
+                    emit_rr(buf, d, s);
                 }
             }
-            debug_assert!(false, "unexpected non-XMM location pair in emit_parallel_x64_xmm: {:?}", (d, s));
+            (Xmm(d), XmmSpill(s)) => {
+                x64::load_fp_disp(buf, true, d, frame_reg, spill_off(spill_base, s));
+            }
+            (XmmSpill(d), Xmm(s)) => {
+                x64::store_fp_disp(buf, true, s, frame_reg, spill_off(spill_base, d));
+            }
+            (XmmSpill(d), XmmSpill(s)) => {
+                x64::load_fp_disp(buf, true, XMM15, frame_reg, spill_off(spill_base, s));
+                x64::store_fp_disp(buf, true, XMM15, frame_reg, spill_off(spill_base, d));
+            }
+            (Xmm(reg), Vector(slot, width)) => {
+                width.load(buf, false, reg, frame_reg, spill_off(spill_base, slot));
+            }
+            (Vector(slot, width), Xmm(reg)) => {
+                width.store(buf, false, reg, frame_reg, spill_off(spill_base, slot));
+            }
+            (Vector(to, dw), Vector(from, sw)) => {
+                if dw != sw {
+                    return Err(invalid());
+                }
+                sw.load(buf, false, XMM15, frame_reg, spill_off(spill_base, from));
+                dw.store(buf, false, XMM15, frame_reg, spill_off(spill_base, to));
+            }
+            (Gpr(_) | GprSpill(_), Xmm(_) | XmmSpill(_) | Vector(..))
+            | (Xmm(_) | XmmSpill(_) | Vector(..), Gpr(_) | GprSpill(_))
+            | (Vector(..), XmmSpill(_)) | (XmmSpill(_), Vector(..)) => return Err(invalid()),
         }
+        Ok(())
     };
-    emit_parallel_x64(buf, moves, X64Loc::Xmm(XMM14), emit_one);
+    emit_parallel_x64(buf, moves, emit_one)
 }
 
 /// SysV psABI §3.5.7. The register area has six 8-byte GP slots and eight 16-byte SSE slots.
@@ -1715,8 +2049,10 @@ struct X64VaStart {
     save_rbp: i32,
 }
 
-/// Shared read-only emission context for Phase 4 of [`emit_opt_x64`].
+/// Per-function emission context for Phase 4 of [`emit_opt_x64`].
 pub(crate) struct X64EmitCtx<'b, 'a> {
+    asm_effects: asm::AsmEffects,
+    c_routines: CRoutineTargets<'a>,
     view: View<'b>,
     va_start: Option<X64VaStart>,
     names: &'b dyn Names,
@@ -1729,8 +2065,8 @@ pub(crate) struct X64EmitCtx<'b, 'a> {
     has_sse41: bool,
     move_width: VecW,
     needs_frame: bool,
-    /// The function has a landing block: every call gets an unwind row.
-    has_landing: bool,
+    /// Ordinary calls outside cleanup code need a Continue row when pads exist.
+    record_continue: bool,
     has_dyn_alloca: bool,
     frame_reg: XReg,
     frame_delta: i32,
@@ -1749,15 +2085,14 @@ pub(crate) struct X64EmitCtx<'b, 'a> {
     const_u64: &'b [Option<u64>],
     fusion: &'b [X64Fusion],
     loc_of: &'b [X64Loc],
-    alloc: Alloc<'a>,
 }
 
 impl<'b, 'a> X64EmitCtx<'b, 'a> {
-    fn emit_prologue(&self, buf: &mut Vec<u8, Alloc<'a>>) {
-        x64::push_r64(buf, RBP);
-        x64::mov_rr(buf, true, RBP, RSP);
+    fn emit_prologue(&self, buf: &mut cap::Vec<u8>) -> Result<(), TierError> using alloc: Alloc<'_> {
+        x64::push_r64(&mut (&mut *buf, alloc), RBP);
+        x64::mov_rr(&mut (&mut *buf, alloc), true, RBP, RSP);
         for &r in self.saved_cs {
-            x64::push_r64(buf, r);
+            x64::push_r64(&mut (&mut *buf, alloc), r);
         }
         if self.frame_bytes >= 4096 {
             // Touch every guard page, including the last partial page. R10/R11 are
@@ -1765,29 +2100,34 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
             let pages = self.frame_bytes / 4096;
             x64::mov_imm64(buf, R10, u64::from(pages.cast_unsigned()));
             let probe = buf.len();
-            x64::alu_ri(buf, true, 5, RSP, 4096);
-            x64::load_disp(buf, 8, R11, RSP, 0);
-            x64::alu_ri(buf, false, 5, R10, 1);
-            let back = x64::jcc_rel32(buf, Cc::Ne);
-            patch_rel32(buf, back, probe);
+            x64::alu_ri(&mut (&mut *buf, alloc), true, 5, RSP, 4096);
+            x64::load_disp(&mut (&mut *buf, alloc), 8, R11, RSP, 0);
+            x64::alu_ri(&mut (&mut *buf, alloc), false, 5, R10, 1);
+            let back = x64::jcc_rel32(&mut (&mut *buf, alloc), Cc::Ne);
+            patch_rel32(buf, back, probe)?;
             let remainder = self.frame_bytes % 4096;
             if remainder != 0 {
-                x64::alu_ri(buf, true, 5, RSP, remainder);
-                x64::load_disp(buf, 8, R11, RSP, 0);
+                x64::alu_ri(&mut (&mut *buf, alloc), true, 5, RSP, remainder);
+                x64::load_disp(&mut (&mut *buf, alloc), 8, R11, RSP, 0);
             }
         } else if self.frame_bytes > 0 {
-            x64::alu_ri(buf, true, 5, RSP, self.frame_bytes);
+            x64::alu_ri(&mut (&mut *buf, alloc), true, 5, RSP, self.frame_bytes);
+            // DynAlloca can immediately step another full page below this frame.
+            if self.has_dyn_alloca {
+                x64::load_disp(&mut (&mut *buf, alloc), 8, R11, RSP, 0);
+            }
         }
         if let Some(disp) = self.stack_guard_disp {
-            stack_protect::emit_x86_64_prologue_canary(buf, disp, LINUX_X86_64_CANARY_OFFSET);
+            stack_protect::emit_x86_64_prologue_canary(&mut (&mut *buf, alloc), disp, LINUX_X86_64_CANARY_OFFSET);
         }
         for (k, &x) in self.saved_cs_xmm.iter().enumerate() {
             let off = self.xmm_save_base.wrapping_add(i32_of(k).wrapping_mul(16));
-            x64::movdqu_store(buf, x, RSP, off);
+            x64::movdqu_store(&mut (&mut *buf, alloc), x, RSP, off);
         }
+        Ok(())
     }
 
-    fn emit_epilogue(&self, buf: &mut Vec<u8, Alloc<'a>>) {
+    fn emit_epilogue(&self, buf: &mut cap::Vec<u8>) using alloc: Alloc<'_> {
         if self.move_width != VecW::W128 {
             x64::vzeroupper(buf);
         }
@@ -1797,72 +2137,59 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                     .xmm_save_base
                     .wrapping_add(i32_of(k).wrapping_mul(16))
                     .wrapping_add(self.frame_delta);
-                x64::movdqu_load(buf, x, self.frame_reg, off);
+                x64::movdqu_load(&mut (&mut *buf, alloc), x, self.frame_reg, off);
             }
             if self.has_dyn_alloca {
-                x64::lea_base_disp(buf, true, RSP, RBP, -self.cs_bytes);
+                x64::lea_base_disp(&mut (&mut *buf, alloc), true, RSP, RBP, -self.cs_bytes);
             } else if self.frame_bytes > 0 {
-                x64::alu_ri(buf, true, 0, RSP, self.frame_bytes); // add rsp, frame_bytes
+                x64::alu_ri(&mut (&mut *buf, alloc), true, 0, RSP, self.frame_bytes); // add rsp, frame_bytes
             }
             for &r in self.saved_cs.iter().rev() {
-                x64::pop_r64(buf, r);
+                x64::pop_r64(&mut (&mut *buf, alloc), r);
             }
-            x64::pop_r64(buf, RBP);
+            x64::pop_r64(&mut (&mut *buf, alloc), RBP);
         }
     }
 
     /// Emits a 3-argument C runtime routine call (`memcpy`/`memset`/`memmove`/`memcmp`)
     /// using the active function's ABI (`rdi/rsi/rdx` on SysV64; `rcx/rdx/r8` + 32B shadow on Win64).
     fn emit_c_routine_call(
-        &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
+        &mut self,
+        buf: &mut cap::Vec<u8>,
         out: &mut Emitted<'a>,
-        gpr_m: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
-        cw: &mut Vec<(X64Loc, u64), Alloc<'a>>,
+        gpr_m: &mut cap::Vec<(X64Loc, X64Loc)>,
         name: &str,
         args: [u32; 3],
-    ) {
+    ) -> Result<(), TierError> using alloc: Alloc<'_> {
         let arg_regs = self.func_abi.c_routine_arg_gprs();
         gpr_m.clear();
-        cw.clear();
         for (dst_reg, arg_v) in arg_regs.into_iter().zip(args) {
-            let dst = X64Loc::Gpr(dst_reg);
-            let avi = to_idx(arg_v);
-            let src = at_loc(self.loc_of, avi);
-            if src == X64Loc::None {
-                cw.push((dst, at_opt(self.const_u64, avi).unwrap_or(0)));
-            } else {
-                gpr_m.push((dst, src));
+            let src = at_loc(self.loc_of, to_idx(arg_v));
+            if src != X64Loc::None {
+                gpr_m.push((X64Loc::Gpr(dst_reg), src));
             }
         }
-        emit_parallel_x64_gpr(buf, gpr_m, self.frame_reg, self.spill_base);
-        for &(dst, val) in cw.iter() {
-            if let X64Loc::Gpr(r) = dst {
-                x64::mov_imm64(buf, r, val);
+        emit_x64_copies(buf, gpr_m, self.frame_reg, self.spill_base, self.move_width)?;
+        // Revisit the three operands after all register sources have drained.
+        // A value without a home may be a slot address, a null or a constant.
+        for (dst_reg, arg_v) in arg_regs.into_iter().zip(args) {
+            if at_loc(self.loc_of, to_idx(arg_v)) == X64Loc::None {
+                self.remat_gpr(buf, arg_v, dst_reg)?;
             }
         }
-        let target = resolve_x64_c_routine(name, out);
-        self.emit_relocated_call(buf, out, target);
+        self.emit_runtime_call(buf, out, name, self.record_continue);
+        Ok(())
     }
 
-    fn emit_relocated_call(&self, buf: &mut Vec<u8, Alloc<'a>>, out: &mut Emitted<'a>, target: u32) {
+    fn emit_relocated_call(
+        &self, buf: &mut cap::Vec<u8>, out: &mut Emitted<'a>, target: u32, record_unwind: bool,
+    ) using alloc: Alloc<'_> {
+        let start = u32_of(buf.len());
         let (disp, kind) = match self.call_mode {
-            CallMode::DirectBl => (x64::call_rel32(buf), RelocKind::Pc32),
-            CallMode::GotSlot => (x64::call_rip_got(buf), RelocKind::GotPc32),
+            CallMode::DirectBl => (x64::call_rel32(&mut (&mut *buf, alloc)), RelocKind::Pc32),
+            CallMode::GotSlot => (x64::call_rip_got(&mut (&mut *buf, alloc)), RelocKind::GotPc32),
         };
         with alloc = out.allocator() { out.relocs.push(Reloc { at: u32_of(disp), in_relro: false, kind, target, addend: -4 }); }
-    }
-
-    fn emit_runtime_call(
-        &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
-        out: &mut Emitted<'a>,
-        name: &str,
-        record_unwind: bool,
-    ) {
-        let target = resolve_x64_c_routine(name, out);
-        let start = u32_of(buf.len());
-        self.emit_relocated_call(buf, out, target);
         if record_unwind {
             with alloc = out.allocator() {
                 out.unwind.push(blaze_code::unwind::Row {
@@ -1875,12 +2202,23 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         }
     }
 
+    fn emit_runtime_call(
+        &mut self,
+        buf: &mut cap::Vec<u8>,
+        out: &mut Emitted<'a>,
+        name: &str,
+        record_unwind: bool,
+    ) using alloc: Alloc<'_> {
+        let target = resolve_x64_c_routine(name, out, &mut self.c_routines);
+        self.emit_relocated_call(buf, out, target, record_unwind);
+    }
+
     fn emit_i128_args(
         &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
-        moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
+        buf: &mut cap::Vec<u8>,
+        moves: &mut cap::Vec<(X64Loc, X64Loc)>,
         args: &[(u32, XReg, XReg)],
-    ) -> Result<(), TierError> {
+    ) -> Result<(), TierError> using alloc: Alloc<'_> {
         moves.clear();
         for &(v, r_lo, r_hi) in args {
             let src = at_loc(self.loc_of, to_idx(v));
@@ -1888,39 +2226,39 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                 return Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 i128 pair" });
             }
         }
-        emit_parallel_x64_gpr(buf, moves, self.frame_reg, self.spill_base);
-        Ok(())
+        emit_x64_copies(buf, moves, self.frame_reg, self.spill_base, self.move_width)
     }
 
     fn store_i128_result(
         &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
-        moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
+        buf: &mut cap::Vec<u8>,
+        moves: &mut cap::Vec<(X64Loc, X64Loc)>,
         dst: X64Loc,
-    ) {
+    ) -> Result<(), TierError> using alloc: Alloc<'_> {
         if let X64Loc::GprPair(lo, hi) = dst {
             moves.clear();
             moves.push((X64Loc::Gpr(lo), X64Loc::Gpr(RAX)));
             moves.push((X64Loc::Gpr(hi), X64Loc::Gpr(RDX)));
-            emit_parallel_x64_gpr(buf, moves, self.frame_reg, self.spill_base);
+            emit_x64_copies(buf, moves, self.frame_reg, self.spill_base, self.move_width)?;
         } else if let X64Loc::PairSpill(s0, s1) = dst {
-            x64::store_disp(buf, 8, RAX, self.frame_reg, spill_off(self.spill_base, s0));
-            x64::store_disp(buf, 8, RDX, self.frame_reg, spill_off(self.spill_base, s1));
+            x64::store_disp(&mut (&mut *buf, alloc), 8, RAX, self.frame_reg, spill_off(self.spill_base, s0));
+            x64::store_disp(&mut (&mut *buf, alloc), 8, RDX, self.frame_reg, spill_off(self.spill_base, s1));
         }
+        Ok(())
     }
 
     /// Leave the low/high result in R10/R11 and CF/OF/SF from the high half live.
     fn emit_i128_add_sub(
         &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
+        buf: &mut cap::Vec<u8>,
         lhs: u32,
         rhs: u32,
         is_sub: bool,
-    ) -> Result<(), TierError> {
+    ) -> Result<(), TierError> using alloc: Alloc<'_> {
         let ra_lo = self.load_pair_half(buf, lhs, false, R10, 0)?;
         copy_gpr(buf, true, R10, ra_lo);
         let rb_lo = self.load_pair_half(buf, rhs, false, R11, 0)?;
-        x64::alu_rr(buf, true, if is_sub { 0x29 } else { 0x01 }, R10, rb_lo);
+        x64::alu_rr(&mut (&mut *buf, alloc), true, if is_sub { 0x29 } else { 0x01 }, R10, rb_lo);
         // Only loads and moves may intervene before ADC/SBB consumes CF.
         let ra_hi = self.load_pair_half(buf, lhs, true, R11, 0)?;
         copy_gpr(buf, true, R11, ra_hi);
@@ -1944,136 +2282,143 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         Ok(())
     }
 
+    fn adjusted_spill(&self, slot: u32, sp_adj: i32) -> Result<i32, TierError> {
+        // Frame layout bounds the unadjusted slot. Temporary pushes can still
+        // take the last RSP-relative slot out of signed disp32 range.
+        let off = spill_off(self.spill_base, slot);
+        off.checked_add(if self.frame_reg == RBP { 0 } else { sp_adj })
+            .ok_or(TierError::TooLarge { tier: TIER, what: "x86-64 adjusted spill displacement" })
+    }
+
     fn load_pair_half(
         &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
+        buf: &mut cap::Vec<u8>,
         v: u32,
         hi: bool,
         scratch: XReg,
         sp_adj: i32,
-    ) -> Result<XReg, TierError> {
+    ) -> Result<XReg, TierError> using alloc: Alloc<'_> {
         match at_loc(self.loc_of, to_idx(v)) {
             X64Loc::GprPair(r_lo, r_hi) => Ok(if hi { r_hi } else { r_lo }),
             X64Loc::PairSpill(s0, s1) => {
                 let slot = if hi { s1 } else { s0 };
-                let adj = if self.has_dyn_alloca { 0 } else { sp_adj };
-                x64::load_disp(buf, 8, scratch, self.frame_reg, spill_off(self.spill_base.wrapping_add(adj), slot));
+                x64::load_disp(&mut (&mut *buf, alloc), 8, scratch, self.frame_reg, self.adjusted_spill(slot, sp_adj)?);
                 Ok(scratch)
             }
-            _ => Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 GPR pair" }),
+            X64Loc::None | X64Loc::Gpr(_) | X64Loc::Xmm(_) | X64Loc::GprSpill(_) | X64Loc::XmmSpill(_)
+            | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) | X64Loc::XmmPair(..)
+            | X64Loc::AsmSpill(_) | X64Loc::WideOvfSpill(_) =>
+                Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 GPR pair" }),
         }
     }
 
-    fn pair_mem_disp(buf: &mut Vec<u8, Alloc<'a>>, base: XReg, low: i32) -> (XReg, i32, i32) {
+    fn pair_mem_disp(buf: &mut cap::Vec<u8>, base: XReg, low: i32) -> (XReg, i32, i32) using alloc: Alloc<'_> {
         if let Some(high) = low.checked_add(8) {
             (base, low, high)
         } else {
-            x64::lea_base_disp(buf, true, R11, base, low);
+            x64::lea_base_disp(&mut (&mut *buf, alloc), true, R11, base, low);
             (R11, 0, 8)
         }
     }
 
-    fn store_pair_from_scratch(&self, buf: &mut Vec<u8, Alloc<'a>>, dst_loc: X64Loc, lo_r: XReg, hi_r: XReg) {
-        match dst_loc {
-            X64Loc::GprPair(d_lo, d_hi) => {
-                copy_gpr(buf, true, d_lo, lo_r);
-                copy_gpr(buf, true, d_hi, hi_r);
-            }
-            X64Loc::PairSpill(s0, s1) => {
-                x64::store_disp(buf, 8, lo_r, self.frame_reg, spill_off(self.spill_base, s0));
-                x64::store_disp(buf, 8, hi_r, self.frame_reg, spill_off(self.spill_base, s1));
-            }
-            _ => {}
+    fn store_pair_from_scratch(&self, buf: &mut cap::Vec<u8>, dst_loc: X64Loc, lo_r: XReg, hi_r: XReg) using alloc: Alloc<'_> {
+        if let X64Loc::GprPair(d_lo, d_hi) = dst_loc {
+            copy_gpr(buf, true, d_lo, lo_r);
+            copy_gpr(buf, true, d_hi, hi_r);
+        } else if let X64Loc::PairSpill(s0, s1) = dst_loc {
+            x64::store_disp(&mut (&mut *buf, alloc), 8, lo_r, self.frame_reg, spill_off(self.spill_base, s0));
+            x64::store_disp(&mut (&mut *buf, alloc), 8, hi_r, self.frame_reg, spill_off(self.spill_base, s1));
         }
     }
 
     /// Copies `size` bytes from `[src_reg]` into `[rsp + dst_rsp_off]` for `ParamKind::Byval`.
     /// Clobbers only `R10`/`R11` (and preserves `RAX`/`RCX` when emitting a loop for `size > 64`).
-    fn emit_byval_copy(buf: &mut Vec<u8, Alloc<'a>>, dst_rsp_off: i32, src_reg: XReg, size: u32) {
+    fn emit_byval_copy(buf: &mut cap::Vec<u8>, dst_rsp_off: i32, src_reg: XReg, size: u32) -> Result<(), TierError> using alloc: Alloc<'_> {
         if size == 0 {
-            return;
+            return Ok(());
         }
         if size <= 64 {
             let mut off = 0u32;
             while off + 8 <= size {
                 let d = i32_of(off);
-                x64::load_disp(buf, 8, R10, src_reg, d);
-                x64::store_disp(buf, 8, R10, RSP, dst_rsp_off.wrapping_add(d));
+                x64::load_disp(&mut (&mut *buf, alloc), 8, R10, src_reg, d);
+                x64::store_disp(&mut (&mut *buf, alloc), 8, R10, RSP, dst_rsp_off.wrapping_add(d));
                 off += 8;
             }
             if off + 4 <= size {
                 let d = i32_of(off);
-                x64::load_disp(buf, 4, R10, src_reg, d);
-                x64::store_disp(buf, 4, R10, RSP, dst_rsp_off.wrapping_add(d));
+                x64::load_disp(&mut (&mut *buf, alloc), 4, R10, src_reg, d);
+                x64::store_disp(&mut (&mut *buf, alloc), 4, R10, RSP, dst_rsp_off.wrapping_add(d));
                 off += 4;
             }
             if off + 2 <= size {
                 let d = i32_of(off);
-                x64::load_disp(buf, 2, R10, src_reg, d);
-                x64::store_disp(buf, 2, R10, RSP, dst_rsp_off.wrapping_add(d));
+                x64::load_disp(&mut (&mut *buf, alloc), 2, R10, src_reg, d);
+                x64::store_disp(&mut (&mut *buf, alloc), 2, R10, RSP, dst_rsp_off.wrapping_add(d));
                 off += 2;
             }
             if off < size {
                 let d = i32_of(off);
-                x64::load_disp(buf, 1, R10, src_reg, d);
-                x64::store_disp(buf, 1, R10, RSP, dst_rsp_off.wrapping_add(d));
+                x64::load_disp(&mut (&mut *buf, alloc), 1, R10, src_reg, d);
+                x64::store_disp(&mut (&mut *buf, alloc), 1, R10, RSP, dst_rsp_off.wrapping_add(d));
             }
-            return;
+            return Ok(());
         }
         copy_gpr(buf, true, R11, src_reg);
-        x64::push_r64(buf, RAX);
-        x64::push_r64(buf, RCX);
-        x64::lea_base_disp(buf, true, RCX, RSP, dst_rsp_off.wrapping_add(16));
+        x64::push_r64(&mut (&mut *buf, alloc), RAX);
+        x64::push_r64(&mut (&mut *buf, alloc), RCX);
+        x64::lea_base_disp(&mut (&mut *buf, alloc), true, RCX, RSP, dst_rsp_off.wrapping_add(16));
         let bulk = size & !7;
         x64::mov_imm64(buf, RAX, u64::from(bulk));
         let loop_head = buf.len();
-        x64::load_disp(buf, 8, R10, R11, 0);
-        x64::store_disp(buf, 8, R10, RCX, 0);
-        x64::alu_ri(buf, true, 0, R11, 8);
-        x64::alu_ri(buf, true, 0, RCX, 8);
-        x64::alu_ri(buf, true, 5, RAX, 8);
-        let back = x64::jcc_rel32(buf, Cc::Ne);
-        patch_rel32(buf, back, loop_head);
+        x64::load_disp(&mut (&mut *buf, alloc), 8, R10, R11, 0);
+        x64::store_disp(&mut (&mut *buf, alloc), 8, R10, RCX, 0);
+        x64::alu_ri(&mut (&mut *buf, alloc), true, 0, R11, 8);
+        x64::alu_ri(&mut (&mut *buf, alloc), true, 0, RCX, 8);
+        x64::alu_ri(&mut (&mut *buf, alloc), true, 5, RAX, 8);
+        let back = x64::jcc_rel32(&mut (&mut *buf, alloc), Cc::Ne);
+        patch_rel32(buf, back, loop_head)?;
         let mut rem_off = 0i32;
         let rem = size & 7;
         if rem & 4 != 0 {
-            x64::load_disp(buf, 4, R10, R11, rem_off);
-            x64::store_disp(buf, 4, R10, RCX, rem_off);
+            x64::load_disp(&mut (&mut *buf, alloc), 4, R10, R11, rem_off);
+            x64::store_disp(&mut (&mut *buf, alloc), 4, R10, RCX, rem_off);
             rem_off += 4;
         }
         if rem & 2 != 0 {
-            x64::load_disp(buf, 2, R10, R11, rem_off);
-            x64::store_disp(buf, 2, R10, RCX, rem_off);
+            x64::load_disp(&mut (&mut *buf, alloc), 2, R10, R11, rem_off);
+            x64::store_disp(&mut (&mut *buf, alloc), 2, R10, RCX, rem_off);
             rem_off += 2;
         }
         if rem & 1 != 0 {
-            x64::load_disp(buf, 1, R10, R11, rem_off);
-            x64::store_disp(buf, 1, R10, RCX, rem_off);
+            x64::load_disp(&mut (&mut *buf, alloc), 1, R10, R11, rem_off);
+            x64::store_disp(&mut (&mut *buf, alloc), 1, R10, RCX, rem_off);
         }
-        x64::pop_r64(buf, RCX);
-        x64::pop_r64(buf, RAX);
+        x64::pop_r64(&mut (&mut *buf, alloc), RCX);
+        x64::pop_r64(&mut (&mut *buf, alloc), RAX);
+        Ok(())
     }
 
-    fn load_gpr(&self, buf: &mut Vec<u8, Alloc<'a>>, v: u32, scratch: XReg) -> Result<XReg, TierError> {
+    fn load_gpr(&self, buf: &mut cap::Vec<u8>, v: u32, scratch: XReg) -> Result<XReg, TierError> using alloc: Alloc<'_> {
         self.load_gpr_adjusted(buf, v, scratch, 0)
     }
 
     /// Temporary pushes shift RSP-relative spills and slot addresses together.
     fn load_gpr_adjusted(
         &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
+        buf: &mut cap::Vec<u8>,
         v: u32,
         scratch: XReg,
         sp_adj: i32,
-    ) -> Result<XReg, TierError> {
+    ) -> Result<XReg, TierError> using alloc: Alloc<'_> {
         let adj = if self.frame_reg == RBP { 0 } else { sp_adj };
         let loc = at_loc(self.loc_of, to_idx(v));
         if let X64Loc::Gpr(r) = loc {
             return Ok(r);
         }
         if let X64Loc::GprSpill(s) = loc {
-            let off = spill_off(self.spill_base.wrapping_add(adj), s);
-            x64::load_disp(buf, 8, scratch, self.frame_reg, off);
+            let off = self.adjusted_spill(s, sp_adj)?;
+            x64::load_disp(&mut (&mut *buf, alloc), 8, scratch, self.frame_reg, off);
         } else if loc == X64Loc::None {
             self.remat_gpr_adjusted(buf, v, scratch, adj)?;
         } else {
@@ -2084,17 +2429,17 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
 
     /// Writes `v`, which has no location, into `dst`: a constant, or a stack slot's address (a
     /// `slot_addr` folded into its memory uses).
-    fn remat_gpr(&self, buf: &mut Vec<u8, Alloc<'a>>, v: u32, dst: XReg) -> Result<(), TierError> {
+    fn remat_gpr(&self, buf: &mut cap::Vec<u8>, v: u32, dst: XReg) -> Result<(), TierError> using alloc: Alloc<'_> {
         self.remat_gpr_adjusted(buf, v, dst, 0)
     }
 
     fn remat_gpr_adjusted(
         &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
+        buf: &mut cap::Vec<u8>,
         v: u32,
         dst: XReg,
         frame_adj: i32,
-    ) -> Result<(), TierError> {
+    ) -> Result<(), TierError> using alloc: Alloc<'_> {
         let vi = to_idx(v);
         if let Some(c) = at_opt(self.const_u64, vi) {
             x64::mov_imm64(buf, dst, c);
@@ -2106,13 +2451,14 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         }
         if self.view.op(vi) == Op::SlotAddr {
             x64::lea_base_disp(
-                buf,
+                &mut (&mut *buf, alloc),
                 true,
                 dst,
                 self.frame_reg,
                 at_i32(self.slot_at, to_idx(at_u32(self.view.data, vi)))
                     .wrapping_add(self.frame_delta)
-                    .wrapping_add(frame_adj),
+                    .checked_add(frame_adj)
+                    .ok_or(TierError::TooLarge { tier: TIER, what: "x86-64 adjusted slot displacement" })?,
             );
             return Ok(());
         }
@@ -2123,14 +2469,17 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         })
     }
 
-    fn load_xmm(&self, buf: &mut Vec<u8, Alloc<'a>>, v: u32, double: bool, scratch: XReg) -> Result<XReg, TierError> {
+    fn load_xmm(&self, buf: &mut cap::Vec<u8>, v: u32, double: bool, scratch: XReg) -> Result<XReg, TierError> using alloc: Alloc<'_> {
         match at_loc(self.loc_of, to_idx(v)) {
             X64Loc::Xmm(r) => Ok(r),
             X64Loc::XmmSpill(s) => {
                 x64::load_fp_disp(buf, double, scratch, self.frame_reg, spill_off(self.spill_base, s));
                 Ok(scratch)
             }
-            _ => Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 XMM" }),
+            X64Loc::None | X64Loc::Gpr(_) | X64Loc::GprSpill(_) | X64Loc::VecSpill(_)
+            | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) | X64Loc::GprPair(..) | X64Loc::XmmPair(..)
+            | X64Loc::PairSpill(..) | X64Loc::AsmSpill(_) | X64Loc::WideOvfSpill(_) =>
+                Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 XMM" }),
         }
     }
 
@@ -2139,7 +2488,10 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
             X64Loc::Gpr(r) => Ok((r, None)),
             X64Loc::GprSpill(s) => Ok((R10, Some(s))),
             X64Loc::None => Ok((R10, None)),
-            _ => Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "expected x64 GPR dst" }),
+            X64Loc::Xmm(_) | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_)
+            | X64Loc::Vec512Spill(_) | X64Loc::GprPair(..) | X64Loc::XmmPair(..) | X64Loc::PairSpill(..)
+            | X64Loc::AsmSpill(_) | X64Loc::WideOvfSpill(_) =>
+                Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "expected x64 GPR dst" }),
         }
     }
 
@@ -2148,7 +2500,10 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
             X64Loc::Xmm(r) => Ok((r, None)),
             X64Loc::XmmSpill(s) => Ok((XMM14, Some(s))),
             X64Loc::None => Ok((XMM14, None)),
-            _ => Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "expected x64 XMM dst" }),
+            X64Loc::Gpr(_) | X64Loc::GprSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_)
+            | X64Loc::Vec512Spill(_) | X64Loc::GprPair(..) | X64Loc::XmmPair(..) | X64Loc::PairSpill(..)
+            | X64Loc::AsmSpill(_) | X64Loc::WideOvfSpill(_) =>
+                Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "expected x64 XMM dst" }),
         }
     }
 
@@ -2171,8 +2526,8 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
     // Vector and pair accesses never consume a fused SIB. Scalar accesses
     // handle it before this common displacement path.
     fn mem_base_disp(
-        &self, buf: &mut Vec<u8, Alloc<'a>>, inst: usize, op: Op,
-    ) -> Result<(XReg, i32), TierError> {
+        &self, buf: &mut cap::Vec<u8>, inst: usize, op: Op,
+    ) -> Result<(XReg, i32), TierError> using alloc: Alloc<'_> {
         match at_fusion(self.fusion, inst) {
             X64Fusion::MemRspOff { off } => Ok((RSP, off)),
             X64Fusion::MemBaseOff { base, off, .. } => Ok((self.load_gpr(buf, base, R11)?, off)),
@@ -2187,7 +2542,7 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         }
     }
 
-    fn load_vec(&self, buf: &mut Vec<u8, Alloc<'a>>, v: u32, scratch: XReg) -> Result<XReg, TierError> {
+    fn load_vec(&self, buf: &mut cap::Vec<u8>, v: u32, scratch: XReg) -> Result<XReg, TierError> using alloc: Alloc<'_> {
         let loc = at_loc(self.loc_of, to_idx(v));
         if let X64Loc::Xmm(r) = loc {
             return Ok(r);
@@ -2211,35 +2566,35 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "expected x64 Vec dst" })
     }
 
-    fn store_vec_spill(&self, buf: &mut Vec<u8, Alloc<'a>>, r: XReg, sp: Option<(u32, VecW)>) {
+    fn store_vec_spill(&self, buf: &mut cap::Vec<u8>, r: XReg, sp: Option<(u32, VecW)>) using alloc: Alloc<'_> {
         if let Some((s, vw)) = sp {
             vw.store(buf, false, r, self.frame_reg, spill_off(self.spill_base, s));
         }
     }
 
-    fn store_gpr_spill(&self, buf: &mut Vec<u8, Alloc<'a>>, reg: XReg, spill: Option<u32>) {
+    fn store_gpr_spill(&self, buf: &mut cap::Vec<u8>, reg: XReg, spill: Option<u32>) using alloc: Alloc<'_> {
         if let Some(slot) = spill {
-            x64::store_disp(buf, 8, reg, self.frame_reg, spill_off(self.spill_base, slot));
+            x64::store_disp(&mut (&mut *buf, alloc), 8, reg, self.frame_reg, spill_off(self.spill_base, slot));
         }
     }
 
-    fn store_fp_spill(&self, buf: &mut Vec<u8, Alloc<'a>>, double: bool, reg: XReg, spill: Option<u32>) {
+    fn store_fp_spill(&self, buf: &mut cap::Vec<u8>, double: bool, reg: XReg, spill: Option<u32>) using alloc: Alloc<'_> {
         if let Some(slot) = spill {
             x64::store_fp_disp(buf, double, reg, self.frame_reg, spill_off(self.spill_base, slot));
         }
     }
 
-    pub(crate) fn narrow_x64(buf: &mut Vec<u8, Alloc<'a>>, r: XReg, bits: u32) {
+    pub(crate) fn narrow_x64(buf: &mut cap::Vec<u8>, r: XReg, bits: u32) using alloc: Alloc<'_> {
         match bits {
-            1 => x64::alu_ri(buf, false, 4, r, 1), // and r32, 1
+            1 => x64::alu_ri(&mut (&mut *buf, alloc), false, 4, r, 1), // and r32, 1
             8 => x64::movzx_b(buf, r, r),
             16 => x64::movzx_w(buf, r, r),
-            32 => x64::mov_rr(buf, false, r, r),
+            32 => x64::mov_rr(&mut (&mut *buf, alloc), false, r, r),
             _ => {}
         }
     }
 
-    pub(crate) fn extend_x64(buf: &mut Vec<u8, Alloc<'a>>, rd: XReg, rs: XReg, bits: u32, signed: bool) {
+    pub(crate) fn extend_x64(buf: &mut cap::Vec<u8>, rd: XReg, rs: XReg, bits: u32, signed: bool) using alloc: Alloc<'_> {
         match (bits, signed) {
             (8, true) => x64::movsx_b(buf, rd, rs),
             (8, false) => x64::movzx_b(buf, rd, rs),
@@ -2254,43 +2609,40 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         }
     }
 
-    fn emit_cmp_x64(&self, buf: &mut Vec<u8, Alloc<'a>>, cond: IntCond, a: u32, bv: u32, op_ty: Ty) -> Result<(), TierError> {
+    fn emit_cmp_x64(&self, buf: &mut cap::Vec<u8>, cond: IntCond, a: u32, bv: u32, op_ty: Ty) -> Result<(), TierError> using alloc: Alloc<'_> {
         let bits = op_ty.bits(64);
         let ra = self.load_gpr(buf, a, R10)?;
         let signed = crate::pass::is_signed(cond);
         if (bits == 64 || bits == 32) && at_opt(self.const_u64, to_idx(bv)) == Some(0) && matches!(cond, IntCond::Eq | IntCond::Ne) {
-            x64::test_rr(buf, bits == 64, ra, ra);
+            x64::test_rr(&mut (&mut *buf, alloc), bits == 64, ra, ra);
         } else if let Some(imm) = at_opt(self.const_u64, to_idx(bv))
             .filter(|_| matches!(bits, 32 | 64))
             .and_then(|v| i32::try_from(v.cast_signed()).ok())
         {
-            x64::alu_ri(buf, bits == 64, 7, ra, imm); // cmp ra, imm32
+            x64::alu_ri(&mut (&mut *buf, alloc), bits == 64, 7, ra, imm); // cmp ra, imm32
         } else if bits < 32 {
             let rb = self.load_gpr(buf, bv, R11)?;
             Self::extend_x64(buf, R10, ra, bits, signed);
             Self::extend_x64(buf, R11, rb, bits, signed);
-            x64::alu_rr(buf, true, 0x39, R10, R11);
+            x64::alu_rr(&mut (&mut *buf, alloc), true, 0x39, R10, R11);
         } else {
             let rb = self.load_gpr(buf, bv, R11)?;
-            x64::alu_rr(buf, bits != 32, 0x39, ra, rb);
+            x64::alu_rr(&mut (&mut *buf, alloc), bits != 32, 0x39, ra, rb);
         }
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "edge parallel-move scratch buffers and target block range")]
     fn emit_edge_x64(
         &self,
-        buf: &mut Vec<u8, Alloc<'a>>,
-        gpr_m: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
-        xmm_m: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
-        cw: &mut Vec<(X64Loc, u64), Alloc<'a>>,
+        buf: &mut cap::Vec<u8>,
+        moves: &mut cap::Vec<(X64Loc, X64Loc)>,
+        cw: &mut cap::Vec<(X64Loc, u64)>,
         tb: u32,
         astart: usize,
         alen: usize,
-    ) -> Result<(), TierError> {
+    ) -> Result<(), TierError> using alloc: Alloc<'_> {
         let tp = self.view.params(Block(tb));
-        gpr_m.clear();
-        xmm_m.clear();
+        moves.clear();
         cw.clear();
         for k in 0..alen {
             let dst = at_loc(self.loc_of, tp.start + k);
@@ -2309,17 +2661,12 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                         })?;
                         cw.push((dst, cval));
                     } else {
-                        gpr_m.push((dst, src));
+                        moves.push((dst, src));
                     }
                 }
-                X64Loc::Xmm(_) | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) => xmm_m.push((dst, src)),
+                X64Loc::Xmm(_) | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) => moves.push((dst, src)),
                 X64Loc::GprPair(..) | X64Loc::XmmPair(..) | X64Loc::PairSpill(..) => {
-                    let queued = if matches!(dst, X64Loc::XmmPair(..)) || matches!(src, X64Loc::XmmPair(..)) {
-                        queue_x64_pair(xmm_m, dst, src)
-                    } else {
-                        queue_x64_pair(gpr_m, dst, src)
-                    };
-                    if !queued {
+                    if !queue_x64_pair(moves, dst, src) {
                         return Err(TierError::Refused { tier: TIER, inst: Some(sv), what: "invalid x64 pair edge argument" });
                     }
                 }
@@ -2332,16 +2679,21 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                 X64Loc::None => {}
             }
         }
-        emit_parallel_x64_gpr(buf, gpr_m, self.frame_reg, self.spill_base);
-        emit_parallel_x64_xmm(buf, xmm_m, self.frame_reg, self.spill_base, self.move_width);
-        for &(dst, val) in cw.iter() {
+        emit_x64_copies(buf, moves, self.frame_reg, self.spill_base, self.move_width)?;
+        // Constant destinations can overlap old sources now that all reads have drained.
+        for &(dst, val) in cw.as_slice() {
             match dst {
                 X64Loc::Gpr(r) => x64::mov_imm64(buf, r, val),
                 X64Loc::GprSpill(s) => {
                     x64::mov_imm64(buf, R10, val);
-                    x64::store_disp(buf, 8, R10, self.frame_reg, spill_off(self.spill_base, s));
+                    x64::store_disp(&mut (&mut *buf, alloc), 8, R10, self.frame_reg, spill_off(self.spill_base, s));
                 }
-                _ => {}
+                X64Loc::None | X64Loc::Xmm(_) | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_)
+                | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_) | X64Loc::GprPair(..)
+                | X64Loc::XmmPair(..) | X64Loc::PairSpill(..) | X64Loc::AsmSpill(_)
+                | X64Loc::WideOvfSpill(_) => return Err(TierError::Refused {
+                    tier: TIER, inst: None, what: "invalid x64 constant destination",
+                }),
             }
         }
         Ok(())
@@ -2357,6 +2709,22 @@ pub(crate) struct X64EmitStats {
     pub exttsp_layout_hits: u32,
     /// `1` when multi-instruction ISLE pattern fusion and 16B loop alignment were skipped (`fast_mode == true`).
     pub pattern_fusion_skipped: u32,
+}
+
+/// The x86 indexed descriptor uses a signed offset from Linux FS:[0].
+/// SysV64 alone does not distinguish Linux from Darwin.
+pub(super) fn require_x64_tls_target(view: View<'_>, os: blaze_tier::Os) -> Result<(), TierError> {
+    if os == blaze_tier::Os::Linux {
+        return Ok(());
+    }
+    if let Some(inst) = (0..view.len()).find(|&i| view.op(i) == Op::TlsAddr) {
+        return Err(TierError::Refused {
+            tier: TIER,
+            inst: Some(u32_of(inst)),
+            what: "x86-64 indexed TLS requires Linux FS:[0]",
+        });
+    }
+    Ok(())
 }
 
 /// Emits native x86-64 (SysV64 / Win64) machine code for verified, optimized `view`.
@@ -2445,11 +2813,12 @@ fn emit_opt_x64_inner<'a>(
         }
         let mut out = Emitted::new_in(alloc);
         out.is_x86_64 = true;
-        let mut code: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+        let mut effects = asm::AsmEffects::default();
+        let mut code = guard_scratch(cap::Vec::new(), alloc);
         let range = view.block(Block(0));
         for inst in view.params(Block(0)).end..range.end {
             if view.op(inst) == Op::Asm {
-                asm::emit_naked(&view, names, call_mode, &mut out, &mut code, inst, alloc)?;
+                effects.merge(with alloc = alloc { asm::emit_naked(&view, names, call_mode, &mut out, &mut code.0, inst)? });
             } else if view.op(inst) == Op::Unreachable {
                 break;
             } else {
@@ -2460,7 +2829,8 @@ fn emit_opt_x64_inner<'a>(
                 });
             }
         }
-        with alloc = alloc { out.code.extend_from_slice(&code); }
+        effects.record(&mut out);
+        blaze_own::swap_linear(&mut out.code, &mut code.0);
         return Ok((
             out,
             X64EmitStats {
@@ -2485,9 +2855,7 @@ fn emit_opt_x64_inner<'a>(
     let view = rpo_owned.as_ref().map_or(view, |r| r.func.view());
 
     let func_sig = view.sig(SigId(view.head.sig));
-    let func_abi = Conv::from_byte(func_sig.conv)
-        .and_then(X64Abi::of_conv)
-        .ok_or(TierError::Refused { tier: TIER, inst: None, what: "unsupported x86-64 calling convention" })?;
+    let func_abi = X64Abi::decode(func_sig.conv, None)?;
 
     let len = view.len();
     let uses_sdot_ymm = has_avx2
@@ -2509,19 +2877,26 @@ fn emit_opt_x64_inner<'a>(
         VecW::W128
     };
     let blocks = view.blocks();
+    // Leave the vector empty for functions without a personality. A cleanup
+    // call must stay in this frame so that a second exception terminates.
+    let mut cleanup = guard_scratch(cap::Vec::new(), alloc);
+    if (0..blocks).any(|b| view.block_kind(Block(u32_of(b))).is_landing()) {
+        with alloc = alloc { cleanup.0.resize(blocks, false); }
+        super::misel::mark_cleanup_blocks(&view, cleanup.as_mut_slice(), |_| true, alloc)?;
+    }
     let mut tail_calls = detect_tail_calls_x64(&view, call_mode == CallMode::DirectBl, alloc);
     let func_has_stack_or_byval = x64_named_args(&view, func_sig, func_abi).2 > 0
         || func_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Byval));
     for inst in 0..len {
         let op = view.op(inst);
-        if matches!(op, Op::Call | Op::CallIndirect) && at_bool(&tail_calls, inst) {
+        if matches!(op, Op::Call | Op::CallIndirect) && at_bool(tail_calls.as_slice(), inst) {
             let at = to_idx(at_u32(view.data, inst));
             let call_sig = view.sig(SigId(at_u32(view.extra, at + 1)));
-            let call_abi = Conv::from_byte(call_sig.conv).and_then(X64Abi::of_conv).unwrap_or(func_abi);
-            let call_has_stack_or_byval = x64_call_stacked_bytes(&view, inst, call_sig, call_abi) > 0
+            let call_abi = X64Abi::decode(call_sig.conv, Some(u32_of(inst)))?;
+            let call_has_stack_or_byval = x64_call_stacked_bytes(&view, inst, call_sig, call_abi)? > 0
                 || call_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Byval));
-            if func_has_stack_or_byval || call_has_stack_or_byval {
-                set_at(&mut tail_calls, inst, false);
+            if !cleanup.is_empty() || func_has_stack_or_byval || call_has_stack_or_byval {
+                set_at(tail_calls.as_mut_slice(), inst, false);
             }
         }
     }
@@ -2531,9 +2906,9 @@ fn emit_opt_x64_inner<'a>(
         pattern_fusion_skipped: u32::from(fast_mode),
     };
     let mut block_order = if fast_mode {
-        compute_fast_block_layout(&view, alloc).order
+        compute_fast_block_layout(&view, alloc)
     } else if let Some(cb) = branch_weights {
-        compute_block_layout_with_pgo(&view, Some(cb), alloc).order
+        compute_block_layout_with_pgo(&view, Some(cb), alloc)
     } else if let Some((profile, body)) = bpg2 {
         let cb = |src_block: usize, _then_target: usize| -> Option<(u64, u64)> {
             if src_block >= view.blocks() {
@@ -2549,9 +2924,9 @@ fn emit_opt_x64_inner<'a>(
                 .unwrap_or(term);
             profile.branch_counts(body, u32_of(orig_inst))
         };
-        compute_block_layout_with_pgo(&view, Some(&cb), alloc).order
+        compute_block_layout_with_pgo(&view, Some(&cb), alloc)
     } else {
-        compute_block_layout(&view, alloc).order
+        compute_block_layout(&view, alloc)
     };
 
     // Precompute outgoing call area size (Win64 32B home space + max stacked outgoing args)
@@ -2560,18 +2935,20 @@ fn emit_opt_x64_inner<'a>(
     let mut max_win64_byval_bytes = 0u64;
     for inst in 0..len {
         let op = view.op(inst);
-        if (matches!(op, Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst))
+        if (matches!(op, Op::Call | Op::CallIndirect) && !at_bool(tail_calls.as_slice(), inst))
             || matches!(op, Op::Invoke | Op::InvokeIndirect)
         {
             let at = to_idx(at_u32(view.data, inst));
             let call_sig = view.sig(SigId(at_u32(view.extra, at + 1)));
-            let call_abi = Conv::from_byte(call_sig.conv).and_then(X64Abi::of_conv).unwrap_or(func_abi);
-            let stacked = u64::from(x64_call_stacked_bytes(&view, inst, call_sig, call_abi));
+            let call_abi = X64Abi::decode(call_sig.conv, Some(u32_of(inst)))?;
+            let stacked = u64::from(x64_call_stacked_bytes(&view, inst, call_sig, call_abi)?);
             let shadow = u64::try_from(call_abi.shadow_bytes()).unwrap_or(0);
             max_outgoing_bytes = max_outgoing_bytes.max(shadow + stacked);
-            max_win64_byval_bytes = max_win64_byval_bytes.max(x64_win64_byval_bytes(&view, call_sig, call_abi));
+            max_win64_byval_bytes = max_win64_byval_bytes.max(x64_win64_byval_bytes(&view, call_sig, call_abi)?);
         } else if (matches!(op, Op::Memcpy | Op::Memset | Op::Memmove | Op::Memcmp) && x64_bulk_needs_call(&view, inst))
-            || matches!(op, Op::Frem | Op::Resume)
+            // Inline assembly can issue a call. Its Win64 home slots must not
+            // overlap locals, spills or the nonvolatile XMM save area.
+            || matches!(op, Op::Frem | Op::Resume | Op::Asm)
         {
             let shadow = u64::try_from(func_abi.shadow_bytes()).unwrap_or(0);
             max_outgoing_bytes = max_outgoing_bytes.max(shadow);
@@ -2579,15 +2956,17 @@ fn emit_opt_x64_inner<'a>(
     }
     let has_dyn_alloca = (0..len)
         .any(|i| matches!(view.op(i), Op::DynAlloca | Op::StackSave | Op::StackRestore));
-    let win64_byval_base_u64 = max_outgoing_bytes.next_multiple_of(16);
+    let win64_byval_base_u64 = align_u64(max_outgoing_bytes, 16).ok_or(FRAME_OVERFLOW)?;
     let Ok(win64_byval_base) = i32::try_from(win64_byval_base_u64) else {
-        return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+        return Err(FRAME_OVERFLOW);
     };
-    let slot_base = (win64_byval_base_u64 + max_win64_byval_bytes).next_multiple_of(16);
+    let slot_base = win64_byval_base_u64.checked_add(max_win64_byval_bytes)
+        .and_then(|end| align_u64(end, 16)).ok_or(FRAME_OVERFLOW)?;
     // Each dynamic allocation must leave both the argument slots and the Win64
     // caller-owned aggregate copies below the returned pointer.
-    let outgoing_bytes = i32::try_from(slot_base)
-        .map_err(|_| TierError::Refused { tier: TIER, inst: None, what: "x86-64 outgoing frame overflow" })?;
+    let Ok(outgoing_bytes) = i32::try_from(slot_base) else {
+        return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 outgoing frame exceeds i32" });
+    };
 
     // 0. Layout local stack slots at `[rsp + slot_base..spill_base]`.
     //    Pack disjoint slot lifetimes when raw slots exceed 1 KiB so `EmitProfile::Fast`
@@ -2599,40 +2978,39 @@ fn emit_opt_x64_inner<'a>(
     {
         const X64_FRAME_LIMIT: u64 = 0x7fff_ffff;
         let Ok(packed) = crate::pass::frame::pack_slots(view, slot_base, X64_FRAME_LIMIT, alloc) else {
-            return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+            return Err(FRAME_OVERFLOW);
         };
-        let mut packed_slots: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(packed.slot_at.len(), alloc);
-        for &off in packed.slot_at.iter() {
+        let mut packed_slots = with alloc = alloc { scratch_vec(cap::Vec::<i32>::with_capacity(packed.slot_at.len())) };
+        for &off in packed.slot_at.as_slice() {
             let Ok(off_i32) = i32::try_from(off) else {
-                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+                return Err(FRAME_OVERFLOW);
             };
-            packed_slots.push(off_i32);
+            with alloc = alloc { packed_slots.0.push(off_i32); }
         }
         (packed_slots, packed.end)
     } else {
         let mut linear_cursor = slot_base;
-        let mut linear_slots: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
+        let mut linear_slots = with alloc = alloc { scratch_vec(cap::Vec::<i32>::with_capacity(view.slots.len())) };
         for slot in view.slots {
             let align = 1u64 << slot.align.min(12);
-            linear_cursor = linear_cursor.next_multiple_of(align);
+            linear_cursor = align_u64(linear_cursor, align).ok_or(FRAME_OVERFLOW)?;
             let Ok(off) = i32::try_from(linear_cursor) else {
-                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+                return Err(FRAME_OVERFLOW);
             };
-            linear_slots.push(off);
+            with alloc = alloc { linear_slots.0.push(off); }
             linear_cursor += u64::from(slot.size);
         }
         (linear_slots, linear_cursor)
     };
-    let Ok(spill_base) = i32::try_from(slot_cursor.next_multiple_of(8)) else {
-        return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+    let Ok(spill_base) = i32::try_from(align_u64(slot_cursor, 8).ok_or(FRAME_OVERFLOW)?) else {
+        return Err(FRAME_OVERFLOW);
     };
 
     // 1. Precompute block ownership, use counts, constants, and loop depths (single-slab SoAs).
-    with_brand(|brand| -> Result<(Emitted<'a>, X64EmitStats), TierError> {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| -> Result<(Emitted<'a>, X64EmitStats), TierError> {
     let mut inst_soa = LinearGuard::new(
         X64InstTable::from_elem_in(
-            &balloc,
+            balloc,
             X64InstRow {
                 inst_block: 0,
                 use_count: 0,
@@ -2649,15 +3027,15 @@ fn emit_opt_x64_inner<'a>(
             },
             len,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let mut blk_soa = LinearGuard::new(
         X64BlockTable::from_elem_in(
-            &balloc,
+            balloc,
             X64BlockRow { depth: 0, is_loop_header: false, byte_off: 0 },
             blocks,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let entry_params = view.params(Block(0));
     let sret_param: Option<usize> = func_sig
@@ -2666,8 +3044,10 @@ fn emit_opt_x64_inner<'a>(
         .enumerate()
         .find_map(|(k, p)| (ParamKind::from_byte(p.kind) == Some(ParamKind::Sret)).then_some(entry_params.start + k))
         .filter(|&p| p < entry_params.end);
-    let mut call_sites: Vec<(usize, X64Abi), Alloc<'a>> =
-        Vec::with_capacity_in((len / 16).min(blocks.saturating_mul(2)), alloc);
+    let mut call_sites = LinearGuard::new(
+        BrandedVec::<(usize, X64Abi)>::with_capacity_in(balloc, (len / 16).min(blocks.saturating_mul(2))),
+        |v| v.free(balloc),
+    );
     let mut used_callee = [false; 16];
     let mut used_callee_xmm = [false; 16];
     let mut num_spills = 0u32;
@@ -2693,7 +3073,12 @@ fn emit_opt_x64_inner<'a>(
             set_at(const_u64, i, extract_const_u64(&view, i));
             set_at(last_use, i, i);
             if !ordinals.is_empty() && view.op(i) == Op::Unreachable {
-                let old = rpo_owned.as_ref().map_or(i, |r| r.old_inst_of_new[i]);
+                let old = match &rpo_owned {
+                    Some(r) => *r.old_inst_of_new.get(i).ok_or(TierError::Refused {
+                        tier: TIER, inst: Some(u32_of(i)), what: "missing x86-64 instruction mapping",
+                    })?,
+                    None => i,
+                };
                 let ordinal = *ordinals.get(old).ok_or(TierError::Refused {
                     tier: TIER, inst: Some(u32_of(old)), what: "missing x86-64 trap ordinal",
                 })?;
@@ -2702,13 +3087,11 @@ fn emit_opt_x64_inner<'a>(
                 }
             }
         }
-        let mut depth_delta: Vec<i64, Alloc<'a>> = if fast_mode {
-            Vec::new_in(alloc)
-        } else {
-            let mut v = Vec::with_capacity_in(blocks.saturating_add(1), alloc);
-            v.resize(blocks.saturating_add(1), 0);
-            v
-        };
+        let depth_len = if fast_mode { 0 } else { blocks.saturating_add(1) };
+        let mut depth_delta = LinearGuard::new(
+            BrandedVec::from_elem_in(balloc, 0i64, depth_len),
+            |v| v.free(balloc),
+        );
         for b in 0..blocks {
             let b_u32 = u32_of(b);
             for inst in view.block(Block(b_u32)) {
@@ -2759,7 +3142,7 @@ fn emit_opt_x64_inner<'a>(
                     };
                     let pi = to_idx(ptr);
                     if !has_dyn_alloca && view.op(pi) == Op::SlotAddr {
-                        if let Some(total) = at_i32(&slot_at, to_idx(at_u32(view.data, pi))).checked_add(off) {
+                        if let Some(total) = at_i32(slot_at.as_slice(), to_idx(at_u32(view.data, pi))).checked_add(off) {
                             set_at(fusion, inst, X64Fusion::MemRspOff { off: total });
                             inc_u32(slot_folded, pi);
                         }
@@ -2817,8 +3200,8 @@ fn emit_opt_x64_inner<'a>(
                         (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2).cast_signed(), ty_at(view.tys, to_idx(v)))
                     };
                     let is_i128_mem = is_i128_ty(access_ty);
-                    let (bytes, allow_sib) = if is_vec64_ty(access_ty).is_some() {
-                        (8u8, false)
+                    let (bytes, allow_sib) = if small_vec_ty(access_ty).is_some() {
+                        (u8_of(access_ty.bits(64) / 8), false)
                     } else if let Some((_, _, vw)) = is_x64_vec_ty(access_ty, has_avx2, has_avx512) {
                         let b = match vw {
                             VecW::W128 => 16u8,
@@ -2837,7 +3220,7 @@ fn emit_opt_x64_inner<'a>(
                     let pi = to_idx(ptr);
                     let pop = view.op(pi);
                     if !has_dyn_alloca && pop == Op::SlotAddr {
-                        if let Some(total) = at_i32(&slot_at, to_idx(at_u32(view.data, pi)))
+                        if let Some(total) = at_i32(slot_at.as_slice(), to_idx(at_u32(view.data, pi)))
                             .checked_add(off)
                             .filter(|&total| !is_i128_mem || total.checked_add(8).is_some())
                         {
@@ -2948,7 +3331,7 @@ fn emit_opt_x64_inner<'a>(
                 Op::Fadd if has_fma => {
                     let fl = Flags(at_u8(view.flags, inst));
                     let is_fp_or_vfp = is_fp_ty(ty).is_some() || is_x64_vec_ty(ty, has_avx2, has_avx512).is_some_and(|(_, vfp, _)| vfp);
-                    if is_fp_or_vfp && (fl.0 & (Flags::CONTRACT.0 | Flags::REASSOC.0) != 0) {
+                    if is_fp_or_vfp && fl.contains(Flags::CONTRACT) {
                         let at = to_idx(at_u32(view.data, inst));
                         let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
                         let try_mul = |flags: &[u8], m: u32, acc: u32| -> Option<(u32, u32, u32)> {
@@ -2956,6 +3339,7 @@ fn emit_opt_x64_inner<'a>(
                             if at_u32(use_count, mi) == 1
                                 && at_u32(inst_block, mi) == b
                                 && view.op(mi) == Op::Fmul
+                                && Flags(at_u8(view.flags, mi)).contains(Flags::CONTRACT)
                                 && !has_flag(flags, mi, X64_SKIP_EMIT)
                             {
                                 let mat = to_idx(at_u32(view.data, mi));
@@ -3171,6 +3555,10 @@ fn emit_opt_x64_inner<'a>(
                     || (op == Op::Select && ty.is_vector());
                 if func_abi == X64Abi::Win64
                     && (is_fp_ty(ty).is_some()
+                        // Volatile i128 memory transfers use MOVDQU via XMM14/15.
+                        || (view.flags(inst).contains(Flags::VOLATILE)
+                            && ((op == Op::Load && is_i128_ty(ty))
+                                || (op == Op::Store && is_i128_ty(view.ty(view.operands(inst).value())))))
                         || is_x64_vec_ty(ty, has_avx2, has_avx512).is_some()
                         || is_vec_mask_ty(ty).is_some()
                         || matches!(
@@ -3193,6 +3581,8 @@ fn emit_opt_x64_inner<'a>(
                                 | Op::Fcopysign
                                 | Op::FminNum
                                 | Op::FmaxNum
+                                | Op::Fminimum
+                                | Op::Fmaximum
                                 | Op::Frem
                                 | Op::Bitcast
                                 | Op::Memcpy
@@ -3202,13 +3592,19 @@ fn emit_opt_x64_inner<'a>(
                 {
                     win64_touches_xmm_scratch = true;
                 }
-                if (matches!(op, Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst))
-                    || matches!(op, Op::Invoke | Op::InvokeIndirect)
+                if (matches!(op, Op::Call | Op::CallIndirect) && !at_bool(tail_calls.as_slice(), inst))
+                    || matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Asm)
                 {
-                    let at = to_idx(at_u32(view.data, inst));
-                    let call_sig = view.sig(SigId(at_u32(view.extra, at + 1)));
-                    let call_abi = Conv::from_byte(call_sig.conv).and_then(X64Abi::of_conv).unwrap_or(func_abi);
-                    call_sites.push((inst, call_abi));
+                    // asm::place uses the SysV register pool on both ABIs, including
+                    // RSI and RDI, and admits SysV clobbers.
+                    let call_abi = if op == Op::Asm {
+                        X64Abi::SysV64
+                    } else {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let call_sig = view.sig(SigId(at_u32(view.extra, at + 1)));
+                        X64Abi::decode(call_sig.conv, Some(u32_of(inst)))?
+                    };
+                    call_sites.push(balloc, (inst, call_abi));
                     if func_abi == X64Abi::Win64 && call_abi == X64Abi::SysV64 {
                         // The SysV callee can destroy these even if this body never
                         // allocates them. Preserve the Win64 caller's original values.
@@ -3222,17 +3618,17 @@ fn emit_opt_x64_inner<'a>(
                 } else if matches!(op, Op::Memcpy | Op::Memset | Op::Memmove | Op::Memcmp)
                     && x64_bulk_needs_call(&view, inst)
                 {
-                    call_sites.push((inst, func_abi));
-                } else if matches!(op, Op::TlsAddr | Op::Resume | Op::Asm | Op::Frem) {
-                    call_sites.push((inst, func_abi));
+                    call_sites.push(balloc, (inst, func_abi));
+                } else if matches!(op, Op::TlsAddr | Op::Resume | Op::Frem) {
+                    call_sites.push(balloc, (inst, func_abi));
                 } else if is_i128_ty(ty_at(view.tys, inst))
                     && matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::FptoSi | Op::FptoUi)
                 {
-                    call_sites.push((inst, func_abi));
+                    call_sites.push(balloc, (inst, func_abi));
                 } else if matches!(op, Op::SitoFp | Op::UitoFp)
                     && is_i128_ty(ty_at(view.tys, to_idx(at_u32(view.data, inst))))
                 {
-                    call_sites.push((inst, func_abi));
+                    call_sites.push(balloc, (inst, func_abi));
                 }
                 if let Some(slot) = use_weight.get_mut(inst) {
                     *slot = slot.saturating_add(bw);
@@ -3278,8 +3674,10 @@ fn emit_opt_x64_inner<'a>(
         // `(tstart, max_term)` and answer `max { term | v < tstart <= last_use[v] }` with an
         // iterative bottom-up max-segment tree (instant O(0) exit for acyclic functions, O(1)
         // fast-skip for every block-local value).
-        let mut header_max_term: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-        header_max_term.resize(blocks, 0);
+        let mut header_max_term = LinearGuard::new(
+            BrandedVec::from_elem_in(balloc, 0usize, blocks),
+            |v| v.free(balloc),
+        );
         let mut n_active_headers = 0usize;
         for b in 0..blocks {
             let term = view.terminator(Block(u32_of(b)));
@@ -3299,8 +3697,10 @@ fn emit_opt_x64_inner<'a>(
             });
         }
         if n_active_headers > 0 {
-            let mut headers: Vec<(usize, usize), Alloc<'a>> =
-                Vec::with_capacity_in(n_active_headers, alloc);
+            let mut headers = LinearGuard::new(
+                BrandedVec::<(usize, usize)>::with_capacity_in(balloc, n_active_headers),
+                |v| v.free(balloc),
+            );
             for tb in 0..blocks {
                 let max_term = at_usize(&header_max_term, tb);
                 if max_term > 0 {
@@ -3308,13 +3708,15 @@ fn emit_opt_x64_inner<'a>(
                     if let Some(last) = headers.last_mut().filter(|last| last.0 == tstart) {
                         last.1 = last.1.max(max_term);
                     } else {
-                        headers.push((tstart, max_term));
+                        headers.push(balloc, (tstart, max_term));
                     }
                 }
             }
             let h_len = headers.len();
-            let mut seg: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(h_len.saturating_mul(2), alloc);
-            seg.resize(h_len.saturating_mul(2), 0);
+            let mut seg = LinearGuard::new(
+                BrandedVec::from_elem_in(balloc, 0usize, h_len.saturating_mul(2)),
+                |v| v.free(balloc),
+            );
             for (i, &(_, max_term)) in headers.iter().enumerate() {
                 set_at(&mut seg, h_len + i, max_term);
             }
@@ -3435,31 +3837,27 @@ fn emit_opt_x64_inner<'a>(
             }
         }
 
-        let mut active_gpr: Vec<ActiveX64, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
-        let mut active_xmm: Vec<ActiveX64, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
+        let active_set = || LinearGuard::new(
+            BrandedVec::<ActiveX64>::with_capacity_in(balloc, 16),
+            move |v| v.free(balloc),
+        );
+        let mut active_gpr = active_set();
+        let mut active_xmm = active_set();
         let mut gpr_used = [false; 16];
         let mut xmm_used = [false; 16];
         set_at(&mut xmm_used, to_idx(XMM13), needs_third_xmm);
-        let mut spill_busy: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(64, alloc);
-
-        let alloc_spill = |busy: &mut Vec<usize, Alloc<'a>>, cnt: &mut u32, start: usize, end: usize| -> u32 {
-            for (idx, until) in busy.iter_mut().enumerate() {
-                if *until < start {
-                    *until = end;
-                    return u32_of(idx);
-                }
-            }
-            let s = *cnt;
-            *cnt += 1;
-            busy.push(end);
-            s
-        };
+        let mut scalar_slots = SpillSlotPool::<1>::new(alloc);
+        let mut vec128_slots = SpillSlotPool::<2>::new(alloc);
+        let mut vec256_slots = SpillSlotPool::<4>::new(alloc);
+        let mut vec512_slots = SpillSlotPool::<8>::new(alloc);
 
         let caller_gprs = func_abi.caller_saved_gprs();
         let callee_gprs = func_abi.callee_saved_gprs();
         let caller_xmms = func_abi.caller_saved_xmms();
         let callee_xmms = func_abi.callee_saved_xmms();
-        debug_assert!(call_sites.windows(2).all(|w| w[0].0 < w[1].0));
+        if call_sites.iter().zip(call_sites.iter().skip(1)).any(|(a, b)| a.0 >= b.0) {
+            return Err(TierError::Refused { tier: TIER, inst: None, what: "unordered x86-64 call sites" });
+        }
         let mut next_sysv_call = 0usize;
         let mut next_win64_call = 0usize;
 
@@ -3473,8 +3871,14 @@ fn emit_opt_x64_inner<'a>(
             {
                 continue;
             }
-            // An `asm!` block's two or more outputs: a contiguous spill slot each.
-            if let Some(at) = asm::member_slots(&view, inst, at_usize(last_use, inst), &mut num_spills, &mut spill_busy) {
+            // Reject an unencodable high-water mark before another allocation
+            // can wrap it. A single instruction adds at most 16 asm outputs.
+            if num_spills > (i32::MAX - spill_base).cast_unsigned() / 8 {
+                return Err(TierError::TooLarge { tier: TIER, what: "x86-64 spill area" });
+            }
+            // Variable-width asm outputs and wide overflow tuples advance
+            // the same high-water mark but never enter a reusable pool.
+            if let Some(at) = asm::member_slots(&view, inst, &mut num_spills) {
                 set_at(loc_of, inst, at);
                 continue;
             }
@@ -3482,18 +3886,13 @@ fn emit_opt_x64_inner<'a>(
             if is_x64_wide_ovf_pair(&view, inst_ty) {
                 let base_slot = num_spills;
                 num_spills += 3;
-                let end_pos = at_usize(last_use, inst);
-                spill_busy.push(end_pos);
-                spill_busy.push(end_pos);
-                spill_busy.push(end_pos);
                 set_at(loc_of, inst, X64Loc::WideOvfSpill(base_slot));
                 continue;
             }
             let pp = at_u32(phi_partner, inst);
             if at_u8(hint, inst) == u8::MAX && pp != u32::MAX {
-                match at_loc(loc_of, to_idx(pp)) {
-                    X64Loc::Gpr(r) | X64Loc::Xmm(r) => set_at(hint, inst, r),
-                    _ => {}
+                if let X64Loc::Gpr(r) | X64Loc::Xmm(r) = at_loc(loc_of, to_idx(pp)) {
+                    set_at(hint, inst, r);
                 }
             }
             let end = at_usize(last_use, inst);
@@ -3553,12 +3952,12 @@ fn emit_opt_x64_inner<'a>(
                         if callee_saved {
                             set_at(saved, to_idx(reg), true);
                         }
-                        active.push(ActiveX64 { end, reg, inst, weight: u32::MAX });
+                        active.push(balloc, ActiveX64 { end, reg, inst, weight: u32::MAX });
                     }
                     loc
                 } else {
-                    let s0 = alloc_spill(&mut spill_busy, &mut num_spills, inst, end);
-                    let s1 = alloc_spill(&mut spill_busy, &mut num_spills, inst, end);
+                    let s0 = scalar_slots.claim(&mut num_spills, inst, end);
+                    let s1 = scalar_slots.claim(&mut num_spills, inst, end);
                     X64Loc::PairSpill(s0, s1)
                 };
                 set_at(loc_of, inst, loc);
@@ -3577,35 +3976,6 @@ fn emit_opt_x64_inner<'a>(
                 None => VecW::W128,
             };
             if is_fp_ty(inst_ty).is_some() || is_vec {
-                let alloc_vec_spill = |busy: &mut Vec<usize, Alloc<'a>>, cnt: &mut u32, start: usize, end: usize, slots: usize| -> u32 {
-                    if busy.len() >= slots {
-                        for idx in 0..=(busy.len() - slots) {
-                            if (0..slots).all(|k| at_usize(busy, idx + k) < start) {
-                                for k in 0..slots {
-                                    set_at(busy, idx + k, end);
-                                }
-                                return u32_of(idx);
-                            }
-                        }
-                    }
-                    let s = *cnt;
-                    *cnt += u32_of(slots);
-                    for _ in 0..slots {
-                        busy.push(end);
-                    }
-                    s
-                };
-                let spill_loc = |busy: &mut Vec<usize, Alloc<'a>>, cnt: &mut u32| -> X64Loc {
-                    if is_vec {
-                        match vec_w {
-                            VecW::W512 => X64Loc::Vec512Spill(alloc_vec_spill(busy, cnt, inst, end, 8)),
-                            VecW::W256 => X64Loc::Vec256Spill(alloc_vec_spill(busy, cnt, inst, end, 4)),
-                            VecW::W128 => X64Loc::VecSpill(alloc_vec_spill(busy, cnt, inst, end, 2)),
-                        }
-                    } else {
-                        X64Loc::XmmSpill(alloc_spill(busy, cnt, inst, end))
-                    }
-                };
                 // On Win64, scalar FP and 128-bit XMM survive Win64 calls in `xmm6..xmm13`!
                 // YMM/ZMM upper lanes are always caller-saved on both SysV64 and Win64.
                 let can_use_cs_xmm = !is_vec || vec_w == VecW::W128;
@@ -3623,9 +3993,18 @@ fn emit_opt_x64_inner<'a>(
                     if func_abi.is_callee_saved_xmm(r) {
                         set_at(&mut used_callee_xmm, to_idx(r), true);
                     }
-                    active_xmm.push(ActiveX64 { end, reg: r, inst, weight });
+                    active_xmm.push(balloc, ActiveX64 { end, reg: r, inst, weight });
                 } else {
-                    set_at(loc_of, inst, spill_loc(&mut spill_busy, &mut num_spills));
+                    let loc = if is_vec {
+                        match vec_w {
+                            VecW::W512 => X64Loc::Vec512Spill(vec512_slots.claim(&mut num_spills, inst, end)),
+                            VecW::W256 => X64Loc::Vec256Spill(vec256_slots.claim(&mut num_spills, inst, end)),
+                            VecW::W128 => X64Loc::VecSpill(vec128_slots.claim(&mut num_spills, inst, end)),
+                        }
+                    } else {
+                        X64Loc::XmmSpill(scalar_slots.claim(&mut num_spills, inst, end))
+                    };
+                    set_at(loc_of, inst, loc);
                 }
             } else {
                 let h = at_u8(hint, inst);
@@ -3642,7 +4021,7 @@ fn emit_opt_x64_inner<'a>(
                     if func_abi.is_callee_saved_gpr(r) {
                         set_at(&mut used_callee, to_idx(r), true);
                     }
-                    active_gpr.push(ActiveX64 { end, reg: r, inst, weight });
+                    active_gpr.push(balloc, ActiveX64 { end, reg: r, inst, weight });
                 } else {
                     // Loop-weighted Belady eviction: evict a strictly colder active register!
                     let mut victim_best: Option<(usize, u32, usize)> = None;
@@ -3660,15 +4039,15 @@ fn emit_opt_x64_inner<'a>(
                     }
                     if let Some((vidx, _, _)) = victim_best {
                         let victim = active_gpr.remove_swap(vidx);
-                        let s = alloc_spill(&mut spill_busy, &mut num_spills, victim.inst, victim.end);
+                        let s = scalar_slots.claim(&mut num_spills, victim.inst, victim.end);
                         set_at(loc_of, victim.inst, X64Loc::GprSpill(s));
                         set_at(loc_of, inst, X64Loc::Gpr(victim.reg));
                         if func_abi.is_callee_saved_gpr(victim.reg) {
                             set_at(&mut used_callee, to_idx(victim.reg), true);
                         }
-                        active_gpr.push(ActiveX64 { end, reg: victim.reg, inst, weight });
+                        active_gpr.push(balloc, ActiveX64 { end, reg: victim.reg, inst, weight });
                     } else {
-                        let s = alloc_spill(&mut spill_busy, &mut num_spills, inst, end);
+                        let s = scalar_slots.claim(&mut num_spills, inst, end);
                         set_at(loc_of, inst, X64Loc::GprSpill(s));
                     }
                 }
@@ -3683,40 +4062,42 @@ fn emit_opt_x64_inner<'a>(
     let loc_of = inst_soa.loc_of();
     let (_block_depth, is_loop_header, block_byte_off) = blk_soa.columns_mut();
     let is_loop_header: &[bool] = is_loop_header;
-    let emitted = emit_x64_body(
-        view,
-        names,
-        call_mode,
-        func_abi,
-        has_bmi2,
-        has_fma,
-        has_avx2,
-        has_avx512,
-        has_sse41,
-        move_width,
-        len,
-        win64_byval_base,
-        outgoing_bytes,
-        spill_base,
-        num_spills,
-        !call_sites.is_empty(),
-        has_dyn_alloca,
-        sret_param,
-        &used_callee,
-        &used_callee_xmm,
-        &slot_at,
-        &tail_calls,
-        &mut block_order,
-        entry_params,
-        const_u64,
-        fusion,
-        inst_flags,
-        loc_of,
-        is_loop_header,
-        block_byte_off,
-        stack_protector,
-        alloc,
-    )?;
+    let emitted = with alloc = alloc {
+        emit_x64_body(
+            view,
+            names,
+            call_mode,
+            func_abi,
+            has_bmi2,
+            has_fma,
+            has_avx2,
+            has_avx512,
+            has_sse41,
+            move_width,
+            len,
+            win64_byval_base,
+            outgoing_bytes,
+            spill_base,
+            num_spills,
+            !call_sites.is_empty(),
+            has_dyn_alloca,
+            sret_param,
+            &used_callee,
+            &used_callee_xmm,
+            slot_at.as_slice(),
+            tail_calls.as_slice(),
+            cleanup.as_slice(),
+            block_order.order_mut(),
+            entry_params,
+            const_u64,
+            fusion,
+            inst_flags,
+            loc_of,
+            is_loop_header,
+            block_byte_off,
+            stack_protector,
+        )?
+    };
     Ok((emitted, stats))
     })
 }
@@ -3725,20 +4106,26 @@ fn emit_opt_x64_inner<'a>(
 /// arguments, SSA dominance confines every fast-path operand to these two
 /// blocks. Check their final locations, including the entry argument shuffle.
 /// Integer-only also excludes Win64's nonvolatile XMM parallel-copy scratch.
-fn shrink_wrap_x64_leaf(view: &View<'_>, abi: X64Abi, locs: &[X64Loc], order: &mut [usize]) -> bool {
+fn shrink_wrap_x64_leaf(view: &View<'_>, abi: X64Abi, locs: &[X64Loc], order: &mut [usize]) -> Result<bool, TierError> {
     let entry = Block(0);
     let branch = view.terminator(entry);
     if order.len() < 3 || order.first() != Some(&0) || view.op(branch) != Op::Br {
-        return false;
+        return Ok(false);
     }
     let at = to_idx(at_u32(view.data, branch));
     if at_u32(view.extra, at + 2) != 0 || at_u32(view.extra, at + 4) != 0 {
-        return false;
+        return Ok(false);
     }
     let a = Block(at_u32(view.extra, at + 1));
     let b = Block(at_u32(view.extra, at + 3));
     if a == b || a == entry || b == entry {
-        return false;
+        return Ok(false);
+    }
+    let missing = || TierError::Refused {
+        tier: TIER, inst: Some(u32_of(branch)), what: "x86-64 branch successor missing from layout",
+    };
+    if to_idx(a.0) >= view.blocks() || to_idx(b.0) >= view.blocks() {
+        return Err(missing());
     }
     let clean = |block: Block| {
         let mut range = view.block(block);
@@ -3753,14 +4140,14 @@ fn shrink_wrap_x64_leaf(view: &View<'_>, abi: X64Abi, locs: &[X64Loc], order: &m
         })
     };
     if !clean(entry) {
-        return false;
+        return Ok(false);
     }
     let (early, slow) = if view.op(view.terminator(a)) == Op::Return && clean(a) {
         (a, b)
     } else if view.op(view.terminator(b)) == Op::Return && clean(b) {
         (b, a)
     } else {
-        return false;
+        return Ok(false);
     };
     // No framed edge may enter the frameless prefix or execute the saves twice.
     for &block in order.iter().skip(1) {
@@ -3770,21 +4157,22 @@ fn shrink_wrap_x64_leaf(view: &View<'_>, abi: X64Abi, locs: &[X64Loc], order: &m
             reenters |= dst == 0 || dst == early.0 || dst == slow.0;
         });
         if reenters {
-            return false;
+            return Ok(false);
         }
     }
     if view.slots.iter().any(|slot| slot.align > 4) || (0..view.len()).any(|i| matches!(view.op(i),
         Op::Trap | Op::Unreachable | Op::Sdiv | Op::Srem | Op::Udiv | Op::Urem
         | Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect))
     {
-        return false;
+        return Ok(false);
     }
     // Preserve the relative order of blocks beyond the guard.
     for (index, block) in [(1, early), (2, slow)] {
-        let pos = order.iter().position(|&b| b == to_idx(block.0)).expect("layout contains every successor");
-        order[index..=pos].rotate_right(1);
+        let tail = order.get_mut(index..).ok_or_else(missing)?;
+        let pos = tail.iter().position(|&b| b == to_idx(block.0)).ok_or_else(missing)?;
+        tail.get_mut(..=pos).ok_or_else(missing)?.rotate_right(1);
     }
-    true
+    Ok(true)
 }
 
 #[expect(clippy::too_many_arguments, reason = "Phase 4 x86-64 machine-code emission state from Phases 0-3")]
@@ -3811,6 +4199,7 @@ fn emit_x64_body<'a>(
     used_callee_xmm: &[bool],
     slot_at: &[i32],
     tail_calls: &[bool],
+    cleanup: &[bool],
     block_order: &mut [usize],
     entry_params: core::ops::Range<usize>,
     const_u64: &[Option<u64>],
@@ -3820,95 +4209,107 @@ fn emit_x64_body<'a>(
     is_loop_header: &[bool],
     block_byte_off: &mut [usize],
     stack_protector: StackProtectorMode,
-    alloc: Alloc<'a>,
-) -> Result<Emitted<'a>, TierError> {
-    let mut code: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(len * 6 + 32, alloc);
-    let mut patches: Vec<Rel32Patch, Alloc<'a>> =
-        Vec::with_capacity_in(block_order.len().saturating_mul(2), alloc);
-    let mut jt_patches: Vec<JumpTablePatch, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
-    let mut guard_patches = Vec::new_in(alloc);
+) -> Result<Emitted<'a>, TierError> using alloc: Alloc<'a> {
+    let mut code = scratch_vec(cap::Vec::with_capacity(len * 6 + 32));
+    let mut patches =
+        scratch_vec(cap::Vec::with_capacity(block_order.len().saturating_mul(2)));
+    let mut jt_patches = scratch_vec(cap::Vec::<JumpTablePatch>::with_capacity(16));
+    let mut guard_patches = scratch_vec(cap::Vec::new());
     let mut out = Emitted::new_in(alloc);
     out.is_x86_64 = true;
 
-    let mut saved_cs: Vec<XReg, Alloc<'a>> = Vec::with_capacity_in(7, alloc);
+    let mut saved_cs = scratch_vec(cap::Vec::<XReg>::with_capacity(7));
     // Frame::x64_prologue and x64_frame_program describe the SysV pushes in
     // order. Keep any additional Win64 saves below that common prefix.
     for &r in SYSV64_ABI.callee_saved_gprs.iter().chain(&[RDI, RSI]) {
         if at_bool(used_callee, to_idx(r)) {
-            saved_cs.push(r);
+            saved_cs.0.push(r);
         }
     }
-    let mut saved_cs_xmm: Vec<XReg, Alloc<'a>> = Vec::with_capacity_in(10, alloc);
+    let mut saved_cs_xmm = scratch_vec(cap::Vec::<XReg>::with_capacity(10));
     for &x in func_abi.all_callee_saved_xmms() {
         if at_bool(used_callee_xmm, to_idx(x)) {
-            saved_cs_xmm.push(x);
+            saved_cs_xmm.0.push(x);
         }
     }
     let func_sig = view.sig(SigId(view.head.sig));
     let (named_gp, named_fp, named_stack) = x64_named_args(&view, func_sig, func_abi);
     let has_incoming_stack_args = named_stack > 0;
     let spills_end = u64::try_from(spill_base).unwrap_or(0) + u64::from(num_spills) * 8;
-    let xmm_save_base_u64 = if saved_cs_xmm.is_empty() { spills_end } else { spills_end.next_multiple_of(16) };
+    let xmm_save_base_u64 = if saved_cs_xmm.is_empty() { spills_end } else { align_u64(spills_end, 16).ok_or(FRAME_OVERFLOW)? };
     let Ok(xmm_save_base) = i32::try_from(xmm_save_base_u64) else {
-        return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+        return Err(FRAME_OVERFLOW);
     };
     let raw_frame = xmm_save_base_u64 + u64::try_from(saved_cs_xmm.len()).unwrap_or(0) * 16;
     let va_save_at = (func_sig.bits & blaze_lir::func::SigRec::VARIADIC != 0)
-        .then(|| raw_frame.next_multiple_of(16));
+        .then(|| align_u64(raw_frame, 16).ok_or(FRAME_OVERFLOW)).transpose()?;
     let raw_frame = va_save_at.map_or(raw_frame, |at| at + VA_SAVE_BYTES);
-    let has_landing = (0..view.blocks()).any(|b| view.block_kind(Block(u32_of(b))).is_landing());
+    let has_landing = !cleanup.is_empty();
     let mut needs_frame = has_calls || has_landing || has_dyn_alloca || !saved_cs.is_empty() || !saved_cs_xmm.is_empty() || raw_frame > 0 || has_incoming_stack_args;
     // push rbp aligns RSP. Round the entire area below RBP once, including
     // the callee-save pushes, so both calls and the register save area align.
     let cs_bytes_i32 = i32_of(saved_cs.len()) * 8;
-    let below_rbp = (raw_frame + u64::from(cs_bytes_i32.cast_unsigned())).next_multiple_of(16);
-    let mut frame_bytes = i32::try_from(below_rbp)
-        .map_err(|_| TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" })?
-        - cs_bytes_i32;
+    let below_rbp = align_u64(raw_frame + u64::from(cs_bytes_i32.cast_unsigned()), 16).ok_or(FRAME_OVERFLOW)?;
+    let Ok(below_rbp) = i32::try_from(below_rbp) else {
+        return Err(TierError::TooLarge { tier: TIER, what: "x86-64 aligned frame exceeds i32" });
+    };
+    let mut frame_bytes = below_rbp.checked_sub(cs_bytes_i32).ok_or(FRAME_OVERFLOW)?;
 
     let guard_plan = stack_protect::stack_protector_policy(&view, stack_protector)
-        .place(frame_bytes as u32)
+        .place(frame_bytes.cast_unsigned())
         .ok_or(TierError::Refused { tier: TIER, inst: None, what: "stack protector frame overflow" })?;
     let stack_guard_disp = if guard_plan.needs_guard {
         if func_abi != X64Abi::SysV64 {
             return Err(TierError::Refused { tier: TIER, inst: None, what: "stack protector requires the Linux SysV runtime" });
         }
         needs_frame = true;
-        frame_bytes = frame_bytes.checked_add(guard_plan.frame_delta as i32)
-            .ok_or(TierError::Refused { tier: TIER, inst: None, what: "stack protector frame overflow" })?;
+        let (Ok(delta), Ok(offset)) = (
+            i32::try_from(guard_plan.frame_delta),
+            i32::try_from(guard_plan.guard_slot_offset),
+        ) else {
+            return Err(TierError::TooLarge { tier: TIER, what: "stack protector offset exceeds i32" });
+        };
+        frame_bytes = frame_bytes.checked_add(delta).ok_or(FRAME_OVERFLOW)?;
         // The guard is immediately above the padded RSP-relative locals, spills and XMM
         // saves, and immediately below the RBP-relative push area.
-        Some(guard_plan.guard_slot_offset as i32 - frame_bytes - cs_bytes_i32)
+        Some(offset.checked_sub(frame_bytes).and_then(|d| d.checked_sub(cs_bytes_i32)).ok_or(FRAME_OVERFLOW)?)
     } else {
         None
     };
 
     let total = frame_bytes.checked_add(cs_bytes_i32)
-        .ok_or(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" })?;
+        .ok_or(FRAME_OVERFLOW)?;
     // Like AArch64, only shrink-wrap leaves that need no unwind record.
     // Frame::x64_prologue describes saves at PC zero and cannot encode split CFI.
     let wrapped = needs_frame && total < 4096 && !has_calls && !has_landing && !has_dyn_alloca
         && !has_incoming_stack_args && sret_param.is_none()
         && stack_protector == StackProtectorMode::None
         && func_sig.bits & blaze_lir::func::SigRec::VARIADIC == 0
-        && shrink_wrap_x64_leaf(&view, func_abi, loc_of, block_order);
+        && shrink_wrap_x64_leaf(&view, func_abi, loc_of, block_order)?;
     if needs_frame {
         let mut x_pairs = 0u8;
         for (bit, &cs_reg) in X64Abi::SysV64.callee_saved_gprs().iter().enumerate() {
-            if saved_cs.contains(&cs_reg) {
+            if at_bool(used_callee, to_idx(cs_reg)) {
                 x_pairs |= 1u8 << u8_of(bit);
             }
         }
         let mut d_pairs = 0u8;
         if func_abi == X64Abi::Win64 {
-            if saved_cs.contains(&RDI) {
+            if at_bool(used_callee, to_idx(RDI)) {
                 d_pairs |= 1 << 0;
             }
-            if saved_cs.contains(&RSI) {
+            if at_bool(used_callee, to_idx(RSI)) {
                 d_pairs |= 1 << 1;
             }
             if !saved_cs_xmm.is_empty() {
                 d_pairs |= 1 << 2;
+            }
+            // The SysV personality accepts only the common GPR push prefix.
+            // Its Frame descriptor cannot recover Win64-only nonvolatiles.
+            if has_landing && d_pairs != 0 {
+                return Err(TierError::Refused {
+                    tier: TIER, inst: None, what: "Win64 landing pads with RDI, RSI or XMM saves",
+                });
             }
         }
         out.frame = total.cast_unsigned();
@@ -3934,6 +4335,8 @@ fn emit_x64_body<'a>(
         None
     };
     let mut ctx = X64EmitCtx {
+        asm_effects: asm::AsmEffects::default(),
+        c_routines: BTreeMap::new_in(alloc),
         view,
         va_start,
         names,
@@ -3946,7 +4349,7 @@ fn emit_x64_body<'a>(
         has_sse41,
         move_width,
         needs_frame: needs_frame && !wrapped,
-        has_landing,
+        record_continue: false,
         has_dyn_alloca,
         frame_reg,
         frame_delta,
@@ -3958,37 +4361,35 @@ fn emit_x64_body<'a>(
         spill_base,
         xmm_save_base,
         sret_param,
-        saved_cs: &saved_cs,
-        saved_cs_xmm: &saved_cs_xmm,
+        saved_cs: saved_cs.as_slice(),
+        saved_cs_xmm: saved_cs_xmm.as_slice(),
         slot_at,
         tail_calls,
         const_u64,
         fusion,
         loc_of,
-        alloc,
     };
     if ctx.needs_frame {
-        ctx.emit_prologue(&mut code);
+        ctx.emit_prologue(&mut code.0)?;
     }
 
     // Save incoming registers before parallel copies. AL is an upper bound on
     // the number of SSE argument registers. Zero allows skipping the entire bank.
     if let Some(va) = &ctx.va_start {
         for (i, &reg) in SYSV64_ABI.arg_gprs.iter().enumerate() {
-            x64::store_disp(&mut code, 8, reg, RBP, va.save_rbp + i32_of(i * 8));
+            x64::store_disp(&mut (&mut code.0, alloc), 8, reg, RBP, va.save_rbp + i32_of(i * 8));
         }
-        code.extend_from_slice(&[0x84, 0xc0]); // test al, al
-        let skip_xmm = x64::jcc_rel32(&mut code, Cc::E);
+        code.0.extend_from_slice(&[0x84, 0xc0]); // test al, al
+        let skip_xmm = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
         for (i, &reg) in SYSV64_ABI.arg_fps.iter().enumerate() {
-            x64::movdqu_store(&mut code, reg, RBP, va.save_rbp + i32_of(VA_FP_BASE + i * 16));
+            x64::movdqu_store(&mut (&mut code.0, alloc), reg, RBP, va.save_rbp + i32_of(VA_FP_BASE + i * 16));
         }
-        patch_here(&mut code, skip_xmm);
+        patch_here(code.as_mut_slice(), skip_xmm)?;
     }
 
     // Marshal SysV64 / Win64 entry arguments (registers + incoming stack slots + byval) into allocated locs.
-    let mut gpr_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
-    let mut xmm_moves: Vec<(X64Loc, X64Loc), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
-    let mut const_writes: Vec<(X64Loc, u64), Alloc<'a>> = Vec::with_capacity_in(8, alloc);
+    let mut moves = scratch_vec(cap::Vec::<(X64Loc, X64Loc)>::with_capacity(16));
+    let mut const_writes = scratch_vec(cap::Vec::<(X64Loc, u64)>::with_capacity(8));
     {
         #[derive(Clone, Copy)]
         enum IncomingStack {
@@ -3997,8 +4398,8 @@ fn emit_x64_body<'a>(
             ByvalAddr(usize, u32),
         }
         let (mut gi, mut fi, mut sb) = (0usize, 0usize, 0u32);
-        let mut stack_loads: Vec<IncomingStack, Alloc<'a>> =
-            Vec::with_capacity_in(func_sig.params.len(), alloc);
+        let mut stack_loads =
+            scratch_vec(cap::Vec::with_capacity(func_sig.params.len()));
         for (k, p) in (entry_params.start..entry_params.end).enumerate() {
             let Some(param_rec) = func_sig.params.get(k) else {
                 continue;
@@ -4011,27 +4412,26 @@ fn emit_x64_body<'a>(
             }
             match arg {
                 X64ArgLoc::Gpr(reg) | X64ArgLoc::Win64ByvalGpr { reg, .. } => {
-                    gpr_moves.push((dst, X64Loc::Gpr(reg)));
+                    moves.0.push((dst, X64Loc::Gpr(reg)));
                 }
                 X64ArgLoc::GprPair(lo, hi) => {
-                    if !queue_x64_pair(&mut gpr_moves, dst, X64Loc::GprPair(lo, hi)) {
+                    if !queue_x64_pair(&mut moves.0, dst, X64Loc::GprPair(lo, hi)) {
                         return Err(TierError::Refused {
                             tier: TIER, inst: Some(u32_of(p)), what: "expected x64 i128 entry pair",
                         });
                     }
                 }
-                X64ArgLoc::Xmm(reg) => xmm_moves.push((dst, X64Loc::Xmm(reg))),
+                X64ArgLoc::Xmm(reg) => moves.0.push((dst, X64Loc::Xmm(reg))),
                 X64ArgLoc::Stack(off) | X64ArgLoc::Win64ByvalStack { stack_off: off, .. } => {
-                    stack_loads.push(IncomingStack::Scalar(p, off));
+                    stack_loads.0.push(IncomingStack::Scalar(p, off));
                 }
-                X64ArgLoc::StackPair(off) => stack_loads.push(IncomingStack::Pair(p, off)),
-                X64ArgLoc::SysVByval { stack_off, .. } => stack_loads.push(IncomingStack::ByvalAddr(p, stack_off)),
+                X64ArgLoc::StackPair(off) => stack_loads.0.push(IncomingStack::Pair(p, off)),
+                X64ArgLoc::SysVByval { stack_off, .. } => stack_loads.0.push(IncomingStack::ByvalAddr(p, stack_off)),
             }
         }
-        emit_parallel_x64_gpr(&mut code, &mut gpr_moves, frame_reg, spill_base);
-        emit_parallel_x64_xmm(&mut code, &mut xmm_moves, frame_reg, spill_base, move_width);
+        emit_x64_copies(&mut code.0, &mut moves.0, frame_reg, spill_base, move_width)?;
         let in_base = func_abi.incoming_stack_base();
-        for &item in stack_loads.iter() {
+        for &item in stack_loads.as_slice() {
             match item {
                 IncomingStack::Scalar(p, stack_off) => {
                     let ty = ty_at(view.tys, p);
@@ -4039,101 +4439,94 @@ fn emit_x64_body<'a>(
                     let dst = at_loc(loc_of, p);
                     if ty == Ty::F128 {
                         let (reg, spill) = ctx.dst_vec(p)?;
-                        x64::movdqu_load(&mut code, reg, RBP, off);
-                        ctx.store_vec_spill(&mut code, reg, spill);
+                        x64::movdqu_load(&mut (&mut code.0, alloc), reg, RBP, off);
+                        ctx.store_vec_spill(&mut code.0, reg, spill);
                     } else if let Some(double) = is_fp_ty(ty) {
-                        match dst {
-                            X64Loc::Xmm(r) => x64::load_fp_disp(&mut code, double, r, RBP, off),
-                            X64Loc::XmmSpill(s) => {
-                                x64::load_fp_disp(&mut code, double, XMM14, RBP, off);
-                                x64::store_fp_disp(&mut code, double, XMM14, frame_reg, spill_off(spill_base, s));
-                            }
-                            _ => {}
+                        if let X64Loc::Xmm(r) = dst {
+                            x64::load_fp_disp(&mut code.0, double, r, RBP, off);
+                        } else if let X64Loc::XmmSpill(s) = dst {
+                            x64::load_fp_disp(&mut code.0, double, XMM14, RBP, off);
+                            x64::store_fp_disp(&mut code.0, double, XMM14, frame_reg, spill_off(spill_base, s));
                         }
                     } else {
-                        match dst {
-                            X64Loc::Gpr(r) => x64::load_disp(&mut code, 8, r, RBP, off),
-                            X64Loc::GprSpill(s) => {
-                                x64::load_disp(&mut code, 8, R10, RBP, off);
-                                if ty.bits(64) < 64 {
-                                    X64EmitCtx::narrow_x64(&mut code, R10, ty.bits(64));
-                                }
-                                x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, s));
-                            }
-                            _ => {}
+                        if let X64Loc::Gpr(r) = dst {
+                            x64::load_disp(&mut (&mut code.0, alloc), 8, r, RBP, off);
+                        } else if let X64Loc::GprSpill(s) = dst {
+                            x64::load_disp(&mut (&mut code.0, alloc), 8, R10, RBP, off);
+                            x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, s));
                         }
                     }
                 }
                 IncomingStack::Pair(p, stack_off) => {
                     let off = in_base.wrapping_add(i32_of(stack_off));
                     let dst = at_loc(loc_of, p);
-                    match dst {
-                        X64Loc::GprPair(d_lo, d_hi) => {
-                            x64::load_disp(&mut code, 8, d_lo, RBP, off);
-                            x64::load_disp(&mut code, 8, d_hi, RBP, off.wrapping_add(8));
-                        }
-                        X64Loc::PairSpill(s0, s1) => {
-                            x64::load_disp(&mut code, 8, R10, RBP, off);
-                            x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, s0));
-                            x64::load_disp(&mut code, 8, R10, RBP, off.wrapping_add(8));
-                            x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, s1));
-                        }
-                        _ => {}
+                    if let X64Loc::GprPair(d_lo, d_hi) = dst {
+                        x64::load_disp(&mut (&mut code.0, alloc), 8, d_lo, RBP, off);
+                        x64::load_disp(&mut (&mut code.0, alloc), 8, d_hi, RBP, off.wrapping_add(8));
+                    } else if let X64Loc::PairSpill(s0, s1) = dst {
+                        x64::load_disp(&mut (&mut code.0, alloc), 8, R10, RBP, off);
+                        x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, s0));
+                        x64::load_disp(&mut (&mut code.0, alloc), 8, R10, RBP, off.wrapping_add(8));
+                        x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, s1));
                     }
                 }
                 IncomingStack::ByvalAddr(p, stack_off) => {
                     let off = in_base.wrapping_add(i32_of(stack_off));
-                    match at_loc(loc_of, p) {
-                        X64Loc::Gpr(r) => x64::lea_base_disp(&mut code, true, r, RBP, off),
-                        X64Loc::GprSpill(s) => {
-                            x64::lea_base_disp(&mut code, true, R10, RBP, off);
-                            x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, s));
-                        }
-                        _ => {}
+                    let loc = at_loc(loc_of, p);
+                    if let X64Loc::Gpr(r) = loc {
+                        x64::lea_base_disp(&mut (&mut code.0, alloc), true, r, RBP, off);
+                    } else if let X64Loc::GprSpill(s) = loc {
+                        x64::lea_base_disp(&mut (&mut code.0, alloc), true, R10, RBP, off);
+                        x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, s));
                     }
                 }
             }
         }
+        // Normalize narrow integers once after all register and stack moves.
+        // This removes undefined and sign-extended high bits alike.
         for p in entry_params {
             let ty = ty_at(view.tys, p);
             if is_fp_ty(ty).is_some() || is_i128_ty(ty) || ty.bits(64) >= 64 {
                 continue;
             }
-            match at_loc(loc_of, p) {
-                X64Loc::Gpr(r) => X64EmitCtx::narrow_x64(&mut code, r, ty.bits(64)),
-                X64Loc::GprSpill(s) => {
-                    x64::load_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, s));
-                    X64EmitCtx::narrow_x64(&mut code, R10, ty.bits(64));
-                    x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, s));
-                }
-                _ => {}
+            let loc = at_loc(loc_of, p);
+            if let X64Loc::Gpr(r) = loc {
+                X64EmitCtx::narrow_x64(&mut code.0, r, ty.bits(64));
+            } else if let X64Loc::GprSpill(s) = loc {
+                x64::load_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, s));
+                X64EmitCtx::narrow_x64(&mut code.0, R10, ty.bits(64));
+                x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, s));
             }
         }
     }
 
     // Emit blocks in hot-first order (cold/trap blocks sunk; loop headers 16B-aligned with optimal NOPs)!
     for (order_idx, &b) in block_order.iter().enumerate() {
+        ctx.record_continue = has_landing && !*cleanup.get(b).ok_or(TierError::Refused {
+            tier: TIER, inst: None, what: "missing x86-64 block cleanup flag",
+        })?;
         let next_block = block_order.get(order_idx + 1).copied();
         if b != 0 && at_bool(is_loop_header, b) {
             let rem = code.len() % 16;
             if rem != 0 {
-                x64::emit_nops(&mut code, 16 - rem);
+                x64::emit_nops(&mut code.0, 16 - rem);
             }
         }
         set_at(block_byte_off, b, code.len());
         if wrapped && order_idx == 2 {
             ctx.needs_frame = true;
-            ctx.emit_prologue(&mut code);
+            ctx.emit_prologue(&mut code.0)?;
         }
         let range = view.block(Block(u32_of(b)));
         // A landing block's one parameter is the exception, which the unwinder left in `rax`
         // (the Itanium ABI's first data register on x86-64).
         if view.block_kind(Block(u32_of(b))).is_landing() {
             for p in view.params(Block(u32_of(b))) {
-                match at_loc(loc_of, p) {
-                    X64Loc::Gpr(r) if r != RAX => x64::mov_rr(&mut code, true, r, RAX),
-                    X64Loc::GprSpill(s) => x64::store_disp(&mut code, 8, RAX, frame_reg, spill_off(spill_base, s)),
-                    _ => {}
+                let loc = at_loc(loc_of, p);
+                if let X64Loc::Gpr(r) = loc {
+                    copy_gpr(&mut code.0, true, r, RAX);
+                } else if let X64Loc::GprSpill(s) = loc {
+                    x64::store_disp(&mut (&mut code.0, alloc), 8, RAX, frame_reg, spill_off(spill_base, s));
                 }
             }
         }
@@ -4143,7 +4536,22 @@ fn emit_x64_body<'a>(
                 inst += 1;
                 continue;
             }
-            if asm::emit(&ctx, &mut out, &mut code, inst)? {
+            if has_dyn_alloca && view.op(inst) == Op::Asm {
+                // asm::emit and its projections address spills through RSP, but
+                // dynamic frames have negative, RBP-relative spill offsets.
+                let spilled = |i| matches!(at_loc(loc_of, i),
+                    X64Loc::GprSpill(_) | X64Loc::XmmSpill(_) | X64Loc::AsmSpill(_));
+                let mut needs_spill = spilled(inst);
+                lir_helpers::for_each_use(&view, inst, |v| needs_spill |= spilled(to_idx(v)));
+                if needs_spill {
+                    return Err(TierError::Refused {
+                        tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 asm spill in a dynamic frame",
+                    });
+                }
+            }
+            let first_target = out.targets.len();
+            if asm::emit(&mut ctx, &mut out, &mut code.0, inst)? {
+                index_x64_outsides(&mut ctx.c_routines, &out, first_target);
                 inst += 1;
                 continue;
             }
@@ -4181,18 +4589,17 @@ fn emit_x64_body<'a>(
                 continue;
             }
             let (next_code, i128_handled) =
-                emit_x64_i128_inst(&ctx, code, &mut out, &mut gpr_moves, inst, op, ty, bits)?;
+                emit_x64_i128_inst(&mut ctx, code, &mut out, &mut moves.0, inst, op, ty, bits)?;
             code = next_code;
             if i128_handled {
                 inst += 1;
                 continue;
             }
             let (next_code, alu_handled) = emit_x64_alu_mem_inst(
-                &ctx,
+                &mut ctx,
                 code,
                 &mut out,
-                &mut gpr_moves,
-                &mut const_writes,
+                &mut moves.0,
                 inst,
                 op,
                 fp_ty,
@@ -4204,15 +4611,14 @@ fn emit_x64_body<'a>(
                 continue;
             }
             let (next_code, advance) = emit_x64_fp_call_ctrl_inst(
-                &ctx,
+                &mut ctx,
                 code,
                 &mut out,
-                &mut patches,
-                &mut jt_patches,
-                &mut guard_patches,
-                &mut gpr_moves,
-                &mut xmm_moves,
-                &mut const_writes,
+                &mut patches.0,
+                &mut jt_patches.0,
+                &mut guard_patches.0,
+                &mut moves.0,
+                &mut const_writes.0,
                 inst,
                 op,
                 fp_ty,
@@ -4225,20 +4631,13 @@ fn emit_x64_body<'a>(
     }
 
     // 5. Patch all intra-function rel32 jump displacements and PIC switch jump-table entries.
-    for p in &patches {
+    for p in patches.as_slice() {
         let target_off = at_usize(block_byte_off, to_idx(p.target_block));
-        patch_rel32(&mut code, p.disp_at, target_off);
+        patch_x64_delta(code.as_mut_slice(), p.disp_at, p.disp_at + 4, target_off)?;
     }
-    for jp in &jt_patches {
-        let target_off = jp.target_off.unwrap_or_else(|| at_usize(block_byte_off, to_idx(jp.target_block)));
-        let delta = if target_off >= jp.table_base {
-            i32_of(target_off - jp.table_base)
-        } else {
-            i32_of(jp.table_base - target_off).wrapping_neg()
-        };
-        if let Some(slot) = code.get_mut(jp.entry_at..jp.entry_at + 4) {
-            slot.copy_from_slice(&delta.to_le_bytes());
-        }
+    for jp in jt_patches.as_slice() {
+        let target_off = at_usize(block_byte_off, to_idx(jp.target_block));
+        patch_x64_delta(code.as_mut_slice(), jp.entry_at, jp.table_base, target_off)?;
     }
 
     // 6. Resolve each landing row's block number to its byte offset and populate `out.pads`.
@@ -4247,29 +4646,24 @@ fn emit_x64_body<'a>(
             row.landing = u32_of(at_usize(block_byte_off, to_idx(row.landing)));
         }
     }
-    with alloc = alloc {
-        out.pads.reserve(out.unwind.len());
-        for i in 0..out.unwind.len() {
-            let pad = out.unwind[i].pad();
-            out.pads.push(pad);
-        }
+    out.pads.reserve(out.unwind.len());
+    for row in out.unwind.iter() {
+        out.pads.push(row.pad());
     }
 
     if !guard_patches.is_empty() {
         let cold_offset = code.len();
         let got = call_mode == CallMode::GotSlot;
-        let at = stack_protect::emit_x86_64_fail_block(&mut code, got);
-        let target = resolve_x64_c_routine(stack_protect::STACK_CHK_FAIL, &mut out);
+        let at = stack_protect::emit_x86_64_fail_block(&mut (&mut code.0, alloc), got);
+        let target = resolve_x64_c_routine(stack_protect::STACK_CHK_FAIL, &mut out, &mut ctx.c_routines);
         let kind = if got { RelocKind::GotPc32 } else { RelocKind::Pc32 };
-        with alloc = alloc { out.relocs.push(Reloc { at: u32_of(at), in_relro: false, kind, target, addend: -4 }); }
-        for &disp_at in guard_patches.iter() {
-            if i32::try_from(cold_offset - (disp_at + 4)).is_err() {
-                return Err(TierError::TooLarge { tier: TIER, what: "stack protector failure branch" });
-            }
-            patch_rel32(&mut code, disp_at, cold_offset);
+        out.relocs.push(Reloc { at: u32_of(at), in_relro: false, kind, target, addend: -4 });
+        for &disp_at in guard_patches.as_slice() {
+            patch_x64_delta(code.as_mut_slice(), disp_at, disp_at + 4, cold_offset)?;
         }
     }
-    with alloc = alloc { out.code.extend_from_slice(&code); }
+    ctx.asm_effects.record(&mut out);
+    blaze_own::swap_linear(&mut out.code, &mut code.0);
     Ok(out)
 }
 
@@ -4283,17 +4677,17 @@ impl VecW {
     }
 
     // Shuffle and insert use legacy 128-bit moves even on AVX2 targets.
-    fn load<A: Allocator>(self, buf: &mut Vec<u8, A>, vex128: bool, dst: XReg, base: XReg, off: i32) {
+    fn load(self, buf: &mut cap::Vec<u8>, vex128: bool, dst: XReg, base: XReg, off: i32) using alloc: Alloc<'_> {
         match self {
-            Self::W128 if !vex128 => x64::movdqu_load(buf, dst, base, off),
+            Self::W128 if !vex128 => x64::movdqu_load(&mut (&mut *buf, alloc), dst, base, off),
             Self::W128 | Self::W256 => x64::vmovdqu_load(buf, self == Self::W256, dst, base, off),
             Self::W512 => x64::avx512_vmovdqu64_load(buf, dst, base, off),
         }
     }
 
-    fn store<A: Allocator>(self, buf: &mut Vec<u8, A>, vex128: bool, src: XReg, base: XReg, off: i32) {
+    fn store(self, buf: &mut cap::Vec<u8>, vex128: bool, src: XReg, base: XReg, off: i32) using alloc: Alloc<'_> {
         match self {
-            Self::W128 if !vex128 => x64::movdqu_store(buf, src, base, off),
+            Self::W128 if !vex128 => x64::movdqu_store(&mut (&mut *buf, alloc), src, base, off),
             Self::W128 | Self::W256 => x64::vmovdqu_store(buf, self == Self::W256, src, base, off),
             Self::W512 => x64::avx512_vmovdqu64_store(buf, src, base, off),
         }
@@ -4302,19 +4696,19 @@ impl VecW {
 
 // Only elide moves at sites where a self-copy was already optional. In
 // particular, an unconditional 32-bit move may clear the upper half.
-fn copy_gpr<A: Allocator>(buf: &mut Vec<u8, A>, wide: bool, dst: XReg, src: XReg) {
+fn copy_gpr(buf: &mut cap::Vec<u8>, wide: bool, dst: XReg, src: XReg) using alloc: Alloc<'_> {
     if dst != src {
-        x64::mov_rr(buf, wide, dst, src);
+        x64::mov_rr(&mut (&mut *buf, alloc), wide, dst, src);
     }
 }
 
-fn copy_fp(buf: &mut Vec<u8, Alloc<'_>>, double: bool, dst: XReg, src: XReg) {
+fn copy_fp(buf: &mut cap::Vec<u8>, double: bool, dst: XReg, src: XReg) using alloc: Alloc<'_> {
     if dst != src {
         x64::movfp_rr(buf, double, dst, src);
     }
 }
 
-fn copy_xmm(buf: &mut Vec<u8, Alloc<'_>>, dst: XReg, src: XReg) {
+fn copy_xmm(buf: &mut cap::Vec<u8>, dst: XReg, src: XReg) using alloc: Alloc<'_> {
     if dst != src {
         x64::movdqa_rr(buf, dst, src);
     }
@@ -4322,7 +4716,7 @@ fn copy_xmm(buf: &mut Vec<u8, Alloc<'_>>, dst: XReg, src: XReg) {
 
 /// Prepare a destructive SSE operation. Preserve the RHS before replacing an aliased
 /// destination, including the original self-move when the RHS is already XMM15.
-fn sse_rhs(buf: &mut Vec<u8, Alloc<'_>>, dst: XReg, lhs: XReg, rhs: XReg) -> XReg {
+fn sse_rhs(buf: &mut cap::Vec<u8>, dst: XReg, lhs: XReg, rhs: XReg) -> XReg using alloc: Alloc<'_> {
     let operand = if dst == rhs && dst != lhs {
         x64::movdqa_rr(buf, XMM15, rhs);
         XMM15
@@ -4333,14 +4727,74 @@ fn sse_rhs(buf: &mut Vec<u8, Alloc<'_>>, dst: XReg, lhs: XReg, rhs: XReg) -> XRe
     operand
 }
 
+/// SSE2 mandatory prefix before REX, ModRM.reg for the destination.
+fn emit_packed_conversion(
+    code: &mut cap::Vec<u8>, kind: X64VecConvKind, vd: XReg, vs: XReg,
+) using alloc: Alloc<'_> {
+    match kind {
+        X64VecConvKind::DqToPs => x64::vec_fp_bin(code, false, 0x5b, vd, vs),
+        X64VecConvKind::PsToDq => x64::fp_bin(code, false, 0x5b, vd, vs),
+        X64VecConvKind::PsToPd => x64::vec_fp_bin(code, false, 0x5a, vd, vs),
+        X64VecConvKind::PdToPs => x64::vec_fp_bin(code, true, 0x5a, vd, vs),
+        X64VecConvKind::DqToPd => x64::fp_bin(code, false, 0xe6, vd, vs),
+    }
+}
+
+/// Save the entire source before touching XMM14, which can be both the
+/// input and output spill register. Both temporary areas are disjoint and
+/// at most 32 bytes each. No calls or frame accesses while RSP is displaced.
+fn emit_conversion_lanes(
+    code: &mut cap::Vec<u8>, op: Op, src: Ty, dst: Ty, in_range: bool,
+    vs: XReg, vd: XReg, sw: VecW, dw: VecW,
+) -> Result<(), TierError> using alloc: Alloc<'_> {
+    let from = src.lane().bits(64);
+    let to = dst.lane().bits(64);
+    let input = u8_of(from / 8);
+    let output = u8_of(to / 8);
+    let bytes = sw.bytes() + dw.bytes();
+    x64::alu_ri(&mut (&mut *code, alloc), true, 5, RSP, bytes);
+    sw.store(code, false, vs, RSP, 0);
+    if dst.bits(64) < 128 {
+        // Define the unused high bytes before reloading a whole XMM.
+        x64::vec_int_bin(code, 0xef, XMM14, XMM14);
+        dw.store(code, false, XMM14, RSP, sw.bytes());
+    }
+    for lane in 0..i32_of(src.lanes()) {
+        let src_off = lane * i32::from(input);
+        let dst_off = sw.bytes() + lane * i32::from(output);
+        if src.is_int() {
+            x64::load_disp(&mut (&mut *code, alloc), input, R10, RSP, src_off);
+            emit_int_to_fp(code, to == 64, op == Op::SitoFp, from, XMM14, R10)?;
+        } else {
+            x64::load_fp_disp(code, from == 64, XMM14, RSP, src_off);
+            if dst.is_int() {
+                emit_fp_to_integer(
+                    code, from == 64, op == Op::FptoSi, to, R10, XMM14, in_range, [XMM14, XMM15],
+                )?;
+                x64::store_disp(&mut (&mut *code, alloc), output, R10, RSP, dst_off);
+                continue;
+            }
+            if to == 64 {
+                x64::cvtss2sd(code, XMM14, XMM14);
+            } else {
+                x64::cvtsd2ss(code, XMM14, XMM14);
+            }
+        }
+        x64::store_fp_disp(code, to == 64, XMM14, RSP, dst_off);
+    }
+    dw.load(code, false, vd, RSP, sw.bytes());
+    x64::alu_ri(&mut (&mut *code, alloc), true, 0, RSP, bytes);
+    Ok(())
+}
+
 fn emit_x64_vec_inst<'a>(
     ctx: &X64EmitCtx<'_, 'a>,
-    mut code: Vec<u8, Alloc<'a>>,
+    mut code: ScratchVecGuard<'a, u8>,
     inst: usize,
     op: Op,
     vec_ty: Option<(u32, bool, VecW)>,
     mask_ty: Option<u32>,
-) -> Result<(Vec<u8, Alloc<'a>>, bool), TierError> {
+) -> Result<(ScratchVecGuard<'a, u8>, bool), TierError> using alloc: Alloc<'a> {
     let view = ctx.view;
     let has_avx2 = ctx.has_avx2;
     let has_avx512 = ctx.has_avx512;
@@ -4350,7 +4804,7 @@ fn emit_x64_vec_inst<'a>(
     let loc_of = ctx.loc_of;
     {
         {
-            let int_bin = |buf: &mut Vec<u8, Alloc<'a>>, wide: bool, opc: u8, dst: XReg, a: XReg, b: XReg| {
+            let int_bin = |buf: &mut cap::Vec<u8>, wide: bool, opc: u8, dst: XReg, a: XReg, b: XReg| {
                 if has_avx2 {
                     x64::avx_vec_int_bin_w(buf, wide, opc, dst, a, b);
                 } else {
@@ -4382,46 +4836,46 @@ fn emit_x64_vec_inst<'a>(
                     IntCond::Sge | IntCond::Uge => (false, true, true),  // !(b > a)
                 };
                 let (left, right) = if swap { (b_v, a_v) } else { (a_v, b_v) };
-                let mut lhs = ctx.load_vec(&mut code, left, XMM14)?;
-                let mut rhs = ctx.load_vec(&mut code, right, XMM15)?;
+                let mut lhs = ctx.load_vec(&mut code.0, left, XMM14)?;
+                let mut rhs = ctx.load_vec(&mut code.0, right, XMM15)?;
                 if matches!(cond, IntCond::Ult | IntCond::Ule | IntCond::Ugt | IntCond::Uge) {
                     // Flipping each lane's sign bit maps unsigned order to signed order.
                     if has_avx2 {
                         let sign_bit = 1u64 << ((8u32 << vsize) - 1);
-                        x64::mov_imm64(&mut code, R10, sign_bit);
-                        x64::mov_gpr_to_xmm(&mut code, vsize == 3, XMM13, R10);
-                        x64::avx2_vpbroadcast(&mut code, l256, vsize, XMM13, XMM13);
-                        x64::avx_vec_int_bin_w(&mut code, l256, 0xef, XMM14, lhs, XMM13);
-                        x64::avx_vec_int_bin_w(&mut code, l256, 0xef, XMM15, rhs, XMM13);
+                        x64::mov_imm64(&mut code.0, R10, sign_bit);
+                        x64::mov_gpr_to_xmm(&mut code.0, vsize == 3, XMM13, R10);
+                        x64::avx2_vpbroadcast(&mut code.0, l256, broadcast_width(vsize, inst)?, XMM13, XMM13);
+                        x64::avx_vec_int_bin_w(&mut code.0, l256, 0xef, XMM14, lhs, XMM13);
+                        x64::avx_vec_int_bin_w(&mut code.0, l256, 0xef, XMM15, rhs, XMM13);
                     } else {
                         let mask32 = match vsize {
                             0 => 0x8080_8080u64,
                             1 => 0x8000_8000u64,
                             _ => 0x8000_0000u64,
                         };
-                        x64::mov_imm64(&mut code, R10, mask32);
-                        x64::mov_gpr_to_xmm(&mut code, false, XMM13, R10);
-                        x64::pshufd(&mut code, XMM13, XMM13, 0x00);
+                        x64::mov_imm64(&mut code.0, R10, mask32);
+                        x64::mov_gpr_to_xmm(&mut code.0, false, XMM13, R10);
+                        x64::pshufd(&mut code.0, XMM13, XMM13, 0x00);
                         for (dst, src) in [(XMM14, lhs), (XMM15, rhs)] {
-                            copy_xmm(&mut code, dst, src);
-                            x64::vec_int_bin(&mut code, 0xef, dst, XMM13);
+                            copy_xmm(&mut code.0, dst, src);
+                            x64::vec_int_bin(&mut code.0, 0xef, dst, XMM13);
                         }
                     }
                     lhs = XMM14;
                     rhs = XMM15;
                 }
                 if has_avx2 && vsize == 3 {
-                    x64::avx_vec_int_0f38(&mut code, l256, if is_eq { 0x29 } else { 0x37 }, vd, lhs, rhs);
+                    x64::avx_vec_int_0f38(&mut code.0, l256, if is_eq { 0x29 } else { 0x37 }, vd, lhs, rhs);
                 } else {
                     // PCMPEQ[BWD] and PCMPGT[BWD] have consecutive lane opcodes.
                     let opc = (if is_eq { 0x74 } else { 0x64 }) + u8_of(vsize.min(2));
-                    int_bin(&mut code, l256, opc, vd, lhs, rhs);
+                    int_bin(&mut code.0, l256, opc, vd, lhs, rhs);
                 }
                 if invert {
-                    int_bin(&mut code, l256, 0x76, XMM15, XMM15, XMM15); // all ones
-                    int_bin(&mut code, l256, 0xef, vd, vd, XMM15);
+                    int_bin(&mut code.0, l256, 0x76, XMM15, XMM15, XMM15); // all ones
+                    int_bin(&mut code.0, l256, 0xef, vd, vd, XMM15);
                 }
-                ctx.store_vec_spill(&mut code, vd, sp);
+                ctx.store_vec_spill(&mut code.0, vd, sp);
                 return Ok((code, true));
             }
 
@@ -4434,20 +4888,30 @@ fn emit_x64_vec_inst<'a>(
                 })?;
                 let lanes = ty_at(view.tys, to_idx(src)).lanes();
                 let (rd, sp) = ctx.dst_gpr(inst)?;
-                let vs = ctx.load_vec(&mut code, src, XMM14)?;
+                let vs = ctx.load_vec(&mut code.0, src, XMM14)?;
                 if bits == 16 {
                     // Saturating keeps each all-ones or zero lane: its bytes then hold the lanes.
-                    copy_xmm(&mut code, XMM15, vs);
-                    x64::packsswb(&mut code, XMM15, XMM15);
-                    x64::movmsk(&mut code, false, 8, rd, XMM15);
+                    copy_xmm(&mut code.0, XMM15, vs);
+                    x64::packsswb(&mut code.0, XMM15, XMM15);
+                    x64::movmsk(&mut code.0, false, x64::MovmskWidth::B8, rd, XMM15);
                 } else {
-                    x64::movmsk(&mut code, vw == VecW::W256, bits, rd, vs);
+                    let width = match bits {
+                        8 => x64::MovmskWidth::B8,
+                        32 => x64::MovmskWidth::B32,
+                        64 => x64::MovmskWidth::B64,
+                        _ => return Err(TierError::Refused {
+                            tier: TIER,
+                            inst: Some(u32_of(inst)),
+                            what: "unsupported x86-64 MOVMSK lane width",
+                        }),
+                    };
+                    x64::movmsk(&mut code.0, vw == VecW::W256, width, rd, vs);
                 }
                 // A register wider than the lanes (a 64-bit vector's, or 16-bit lanes doubled).
                 if lanes < 32 {
-                    x64::alu_ri(&mut code, false, 4, rd, i32_of(u64::from((1u32 << lanes) - 1)));
+                    x64::alu_ri(&mut (&mut code.0, alloc), false, 4, rd, i32_of(u64::from((1u32 << lanes) - 1)));
                 }
-                ctx.store_gpr_spill(&mut code, rd, sp);
+                ctx.store_gpr_spill(&mut code.0, rd, sp);
                 return Ok((code, true));
             }
             if op == Op::Shuffle {
@@ -4460,44 +4924,58 @@ fn emit_x64_vec_inst<'a>(
                 let (lsize, _, aw) = is_x64_vec_ty(input_ty, has_avx2, has_avx512).ok_or(refuse("non-vector x86-64 shuffle"))?;
                 let output_ty = ty_at(view.tys, inst);
                 let (_, _, dw) = is_x64_vec_ty(output_ty, has_avx2, has_avx512).ok_or(refuse("non-vector x86-64 shuffle result"))?;
+                if input_ty == output_ty {
+                    if let Some((src, imm)) = single_source_pshufd(input_ty, a.0, b.0, mask) {
+                        let vs = ctx.load_vec(&mut code.0, src, XMM14)?;
+                        let (vd, sp) = ctx.dst_vec(inst)?;
+                        x64::pshufd(&mut code.0, vd, vs, imm);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
+                        return Ok((code, true));
+                    }
+                }
                 let bytes = 2 * aw.bytes() + dw.bytes();
                 if bytes > 128 {
                     return Err(refuse("an x86-64 shuffle past the 128-byte red zone"));
                 }
                 let lane = 1i32 << lsize;
-                let lane_u8 = u8::try_from(lane).map_err(|_| refuse("x86-64 shuffle lane width"))?;
+                let Ok(lane_u8) = u8::try_from(lane) else {
+                    return Err(refuse("x86-64 shuffle lane width exceeds u8"));
+                };
                 let n = input_ty.lanes();
                 // Win64 has no red zone. Reload both spills before changing RSP.
                 let win64 = ctx.func_abi == X64Abi::Win64;
                 let a_off = if win64 { 0 } else { -bytes };
                 let b_off = a_off + aw.bytes();
                 let out_off = b_off + aw.bytes();
-                let va = ctx.load_vec(&mut code, a.0, XMM14)?;
-                let vb = ctx.load_vec(&mut code, b.0, XMM15)?;
+                let va = ctx.load_vec(&mut code.0, a.0, XMM14)?;
+                let vb = ctx.load_vec(&mut code.0, b.0, XMM15)?;
                 if win64 {
-                    x64::alu_ri(&mut code, true, 5, RSP, bytes);
+                    x64::alu_ri(&mut (&mut code.0, alloc), true, 5, RSP, bytes);
                 }
-                aw.store(&mut code, false, va, RSP, a_off);
-                aw.store(&mut code, false, vb, RSP, b_off);
+                aw.store(&mut code.0, false, va, RSP, a_off);
+                aw.store(&mut code.0, false, vb, RSP, b_off);
                 for (i, &k) in (0i32..).zip(mask) {
-                    let src = match k < n {
-                        true => a_off + i32::try_from(k).map_err(|_| refuse("x86-64 shuffle lane index"))? * lane,
-                        false if k < 2 * n => b_off + i32::try_from(k - n).map_err(|_| refuse("x86-64 shuffle lane index"))? * lane,
-                        false => return Err(refuse("an x86-64 shuffle lane past both operands")),
+                    if k >= 2 * n {
+                        return Err(refuse("an x86-64 shuffle lane past both operands"));
+                    }
+                    let (base, index) = if k < n { (a_off, k) } else { (b_off, k - n) };
+                    let Ok(index) = i32::try_from(index) else {
+                        return Err(refuse("x86-64 shuffle lane index exceeds i32"));
                     };
-                    x64::load_disp(&mut code, lane_u8, R11, RSP, src);
-                    x64::store_disp(&mut code, lane_u8, R11, RSP, out_off + i * lane);
+                    let src = base + index * lane;
+                    x64::load_disp(&mut (&mut code.0, alloc), lane_u8, R11, RSP, src);
+                    x64::store_disp(&mut (&mut code.0, alloc), lane_u8, R11, RSP, out_off + i * lane);
                 }
                 let (vd, sp) = ctx.dst_vec(inst)?;
-                if is_vec64_ty(output_ty).is_some() {
-                    x64::load_fp_disp(&mut code, true, vd, RSP, out_off);
+                if small_vec_ty(output_ty).is_some() {
+                    x64::load_fp_disp(&mut code.0, true, vd, RSP, out_off);
                 } else {
-                    dw.load(&mut code, false, vd, RSP, out_off);
+                    dw.load(&mut code.0, false, vd, RSP, out_off);
                 }
                 if win64 {
-                    x64::alu_ri(&mut code, true, 0, RSP, bytes);
+                    x64::alu_ri(&mut (&mut code.0, alloc), true, 0, RSP, bytes);
                 }
-                ctx.store_vec_spill(&mut code, vd, sp);
+                ctx.store_vec_spill(&mut code.0, vd, sp);
                 return Ok((code, true));
             }
 
@@ -4505,7 +4983,7 @@ fn emit_x64_vec_inst<'a>(
             if let Some((vsize, vfp, vw)) = vec_ty {
                 let l256 = vw == VecW::W256;
                 let l512 = vw == VecW::W512;
-                let zero_vec = |buf: &mut Vec<u8, Alloc<'a>>, dst: XReg| {
+                let zero_vec = |buf: &mut cap::Vec<u8>, dst: XReg| {
                     if l512 {
                         x64::avx512_int_bin(buf, false, 0xef, dst, dst, dst);
                     } else {
@@ -4516,8 +4994,30 @@ fn emit_x64_vec_inst<'a>(
                     Op::Param => {}
                     Op::Uninit => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
-                        zero_vec(&mut code, vd);
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        zero_vec(&mut code.0, vd);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
+                    }
+                    Op::Fpext | Op::Fptrunc | Op::SitoFp | Op::UitoFp | Op::FptoSi | Op::FptoUi => {
+                        let src_v = at_u32(view.data, inst);
+                        let src = ty_at(view.tys, to_idx(src_v));
+                        let dst = ty_at(view.tys, inst);
+                        let flags = view.flags(inst);
+                        let invalid = || TierError::Refused {
+                            tier: TIER, inst: Some(u32_of(inst)), what: "invalid x86-64 vector conversion",
+                        };
+                        let plan = X64VecConvPlan::plan_op(op, src, dst, flags, has_avx2).ok_or_else(invalid)?;
+                        let vs = ctx.load_vec(&mut code.0, src_v, XMM14)?;
+                        let (vd, sp) = ctx.dst_vec(inst)?;
+                        match plan {
+                            X64VecConvPlan::Packed(kind) => emit_packed_conversion(&mut code.0, kind, vd, vs),
+                            X64VecConvPlan::Lanes => {
+                                let (_, _, sw) = is_x64_vec_ty(src, has_avx2, has_avx512).ok_or_else(invalid)?;
+                                emit_conversion_lanes(
+                                    &mut code.0, op, src, dst, flags.contains(Flags::IN_RANGE), vs, vd, sw, vw,
+                                )?;
+                            }
+                        }
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Freeze | Op::Bitcast | Op::Sext | Op::Zext => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
@@ -4529,124 +5029,131 @@ fn emit_x64_vec_inst<'a>(
                         } else {
                             None
                         };
-                        let vs = ctx.load_vec(&mut code, src_v, XMM14)?;
+                        let vs = ctx.load_vec(&mut code.0, src_v, XMM14)?;
                         if let Some(opc) = ext {
-                            x64::vpmovx_rr(&mut code, l256, opc, vd, vs);
+                            x64::vpmovx_rr(&mut code.0, l256, opc, vd, vs);
                         } else if op != Op::Zext {
                             // Freeze, bitcast, or a mask sign extension preserves the bits.
                             if vd != vs {
                                 if l512 {
-                                    x64::avx512_int_bin(&mut code, false, 0xeb, vd, vs, vs);
+                                    x64::avx512_int_bin(&mut code.0, false, 0xeb, vd, vs, vs);
                                 } else if has_avx2 {
-                                    x64::vmovdqa_rr(&mut code, l256, vd, vs);
+                                    x64::vmovdqa_rr(&mut code.0, l256, vd, vs);
                                 } else {
-                                    x64::movdqa_rr(&mut code, vd, vs);
+                                    x64::movdqa_rr(&mut code.0, vd, vs);
                                 }
                             }
                         } else if has_avx2 {
                             // Compare mask (`0` or all-ones per lane) -> `0` or `1` per lane.
-                            x64::mov_imm64(&mut code, R10, 1);
-                            x64::mov_gpr_to_xmm(&mut code, vsize == 3, XMM15, R10);
-                            x64::avx2_vpbroadcast(&mut code, l256, vsize, XMM15, XMM15);
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0xdb, vd, vs, XMM15);
+                            x64::mov_imm64(&mut code.0, R10, 1);
+                            x64::mov_gpr_to_xmm(&mut code.0, vsize == 3, XMM15, R10);
+                            x64::avx2_vpbroadcast(&mut code.0, l256, broadcast_width(vsize, inst)?, XMM15, XMM15);
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0xdb, vd, vs, XMM15);
                         } else {
                             let one32 = match vsize {
                                 0 => 0x0101_0101u64,
                                 1 => 0x0001_0001u64,
                                 _ => 0x0000_0001u64,
                             };
-                            x64::mov_imm64(&mut code, R10, one32);
-                            x64::mov_gpr_to_xmm(&mut code, false, XMM15, R10);
-                            x64::pshufd(&mut code, XMM15, XMM15, 0x00);
-                            copy_xmm(&mut code, vd, vs);
-                            x64::vec_int_bin(&mut code, 0xdb, vd, XMM15);
+                            x64::mov_imm64(&mut code.0, R10, one32);
+                            x64::mov_gpr_to_xmm(&mut code.0, false, XMM15, R10);
+                            x64::pshufd(&mut code.0, XMM15, XMM15, 0x00);
+                            copy_xmm(&mut code.0, vd, vs);
+                            x64::vec_int_bin(&mut code.0, 0xdb, vd, XMM15);
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Trunc => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
                         let src_v = at_u32(view.data, inst);
                         let src_ty = ty_at(view.tys, to_idx(src_v));
                         let dst_ty = ty_at(view.tys, inst);
-                        let vs = ctx.load_vec(&mut code, src_v, XMM14)?;
+                        let vs = ctx.load_vec(&mut code.0, src_v, XMM14)?;
                         let src_bytes = i32_of(u64::from(src_ty.elem().bits(64) / 8));
                         let dst_bytes = i32_of(u64::from(dst_ty.elem().bits(64) / 8));
                         let dst_u8 = u8::try_from(dst_bytes).unwrap_or(1);
                         let lanes = i32_of(u64::from(dst_ty.lanes()));
-                        x64::alu_ri(&mut code, true, 5, RSP, 32); // sub rsp, 32
-                        x64::vmovdqu_store(&mut code, true, vs, RSP, 0);
+                        x64::alu_ri(&mut (&mut code.0, alloc), true, 5, RSP, 32); // sub rsp, 32
+                        x64::vmovdqu_store(&mut code.0, true, vs, RSP, 0);
                         for k in 1..lanes {
-                            x64::load_disp(&mut code, dst_u8, R10, RSP, k * src_bytes);
-                            x64::store_disp(&mut code, dst_u8, R10, RSP, k * dst_bytes);
+                            x64::load_disp(&mut (&mut code.0, alloc), dst_u8, R10, RSP, k * src_bytes);
+                            x64::store_disp(&mut (&mut code.0, alloc), dst_u8, R10, RSP, k * dst_bytes);
                         }
-                        x64::vmovdqu_load(&mut code, false, vd, RSP, 0);
-                        x64::alu_ri(&mut code, true, 0, RSP, 32); // add rsp, 32
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        x64::vmovdqu_load(&mut code.0, false, vd, RSP, 0);
+                        x64::alu_ri(&mut (&mut code.0, alloc), true, 0, RSP, 32); // add rsp, 32
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Splat => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
                         let src_v = at_u32(view.data, inst);
                         if !vfp && at_opt(const_u64, to_idx(src_v)) == Some(0) {
-                            zero_vec(&mut code, vd);
+                            zero_vec(&mut code.0, vd);
                         } else {
                             let qword = vsize == 3;
                             let vs = if vfp {
-                                ctx.load_xmm(&mut code, src_v, qword, XMM14)?
+                                ctx.load_xmm(&mut code.0, src_v, qword, XMM14)?
                             } else {
-                                let rs = ctx.load_gpr(&mut code, src_v, R10)?;
+                                let rs = ctx.load_gpr(&mut code.0, src_v, R10)?;
                                 // SSE2 needs a complete dword before PSHUFD.
                                 let packed = if has_avx2 || matches!(vsize, 2 | 3) {
                                     rs
                                 } else if vsize == 1 {
-                                    x64::movzx_w(&mut code, R10, rs);
-                                    x64::mov_rr(&mut code, false, R11, R10);
-                                    x64::shift_ri(&mut code, false, 4, R11, 16);
-                                    x64::alu_rr(&mut code, false, 0x09, R10, R11);
+                                    x64::movzx_w(&mut code.0, R10, rs);
+                                    x64::mov_rr(&mut (&mut code.0, alloc), false, R11, R10);
+                                    x64::shift_ri(&mut code.0, false, 4, R11, 16);
+                                    x64::alu_rr(&mut (&mut code.0, alloc), false, 0x09, R10, R11);
                                     R10
                                 } else {
-                                    x64::movzx_b(&mut code, R10, rs);
-                                    x64::imul_rri(&mut code, false, R10, R10, 0x0101_0101i32);
+                                    x64::movzx_b(&mut code.0, R10, rs);
+                                    x64::imul_rri(&mut code.0, false, R10, R10, 0x0101_0101i32);
                                     R10
                                 };
-                                x64::mov_gpr_to_xmm(&mut code, qword, vd, packed);
+                                x64::mov_gpr_to_xmm(&mut code.0, qword, vd, packed);
                                 vd
                             };
                             if has_avx2 {
-                                x64::avx2_vpbroadcast(&mut code, l256, vsize, vd, vs);
+                                x64::avx2_vpbroadcast(&mut code.0, l256, broadcast_width(vsize, inst)?, vd, vs);
                             } else {
-                                copy_xmm(&mut code, vd, vs);
+                                copy_xmm(&mut code.0, vd, vs);
                                 if qword {
-                                    x64::punpcklqdq(&mut code, vd, vd);
+                                    x64::punpcklqdq(&mut code.0, vd, vd);
                                 } else {
-                                    x64::pshufd(&mut code, vd, vd, 0x00);
+                                    x64::pshufd(&mut code.0, vd, vd, 0x00);
                                 }
                             }
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Load => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
-                        let v64 = is_vec64_ty(ty_at(view.tys, inst)).is_some();
-                        let (base, off) = ctx.mem_base_disp(&mut code, inst, op)?;
-                        if v64 {
-                            x64::load_fp_disp(&mut code, true, vd, base, off);
+                        let bits = ty_at(view.tys, inst).bits(64);
+                        let (base, off) = ctx.mem_base_disp(&mut code.0, inst, op)?;
+                        if bits < 32 {
+                            x64::load_disp(&mut (&mut code.0, alloc), u8_of(bits / 8), R10, base, off);
+                            x64::mov_gpr_to_xmm(&mut code.0, false, vd, R10);
+                        } else if bits <= 64 {
+                            x64::load_fp_disp(&mut code.0, bits == 64, vd, base, off);
                         } else {
-                            vw.load(&mut code, has_avx2, vd, base, off);
+                            vw.load(&mut code.0, has_avx2, vd, base, off);
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor => {
                         let at = to_idx(at_u32(view.data, inst));
                         let (vd, sp) = ctx.dst_vec(inst)?;
-                        let va = ctx.load_vec(&mut code, at_u32(view.extra, at), XMM14)?;
-                        let vb = ctx.load_vec(&mut code, at_u32(view.extra, at + 1), XMM15)?;
+                        let va = ctx.load_vec(&mut code.0, at_u32(view.extra, at), XMM14)?;
+                        let vb = ctx.load_vec(&mut code.0, at_u32(view.extra, at + 1), XMM15)?;
                         if op == Op::Mul && vsize == 2 {
-                            x64::avx_vec_int_0f38(&mut code, l256, 0x40, vd, va, vb); // vpmulld
+                            x64::avx_vec_int_0f38(&mut code.0, l256, 0x40, vd, va, vb); // vpmulld
                         } else {
                             let opc = if op == Op::Add {
-                                PACKED_ADD[to_idx(vsize)]
+                                *PACKED_ADD.get(to_idx(vsize)).ok_or(TierError::Refused {
+                                    tier: TIER, inst: Some(u32_of(inst)), what: "invalid x86-64 packed lane width",
+                                })?
                             } else if op == Op::Sub {
-                                PACKED_SUB[to_idx(vsize)]
+                                *PACKED_SUB.get(to_idx(vsize)).ok_or(TierError::Refused {
+                                    tier: TIER, inst: Some(u32_of(inst)), what: "invalid x86-64 packed lane width",
+                                })?
                             } else if op == Op::Mul {
                                 0xd5 // pmullw
                             } else if op == Op::And {
@@ -4658,39 +5165,39 @@ fn emit_x64_vec_inst<'a>(
                             };
                             if l512 {
                                 let w64 = matches!(op, Op::Add | Op::Sub) && vsize == 3;
-                                x64::avx512_int_bin(&mut code, w64, opc, vd, va, vb);
+                                x64::avx512_int_bin(&mut code.0, w64, opc, vd, va, vb);
                             } else {
-                                int_bin(&mut code, l256, opc, vd, va, vb);
+                                int_bin(&mut code.0, l256, opc, vd, va, vb);
                             }
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => {
                         let (a_v, b_v) = ctx.binary_args(inst);
                         let (vd, sp) = ctx.dst_vec(inst)?;
                         if vsize <= 1 {
-                            let va = ctx.load_vec(&mut code, a_v, XMM14)?;
-                            let vb = ctx.load_vec(&mut code, b_v, XMM15)?;
+                            let va = ctx.load_vec(&mut code.0, a_v, XMM14)?;
+                            let vb = ctx.load_vec(&mut code.0, b_v, XMM15)?;
                             // Start with psubsb or psubusb. Add sets bit 2, word lanes set bit 0.
                             let signed = matches!(op, Op::SaddSat | Op::SsubSat);
                             let add = matches!(op, Op::SaddSat | Op::UaddSat);
                             let opc = (if signed { 0xe8 } else { 0xd8 }) | (u8::from(add) << 2) | u8_of(vsize);
-                            int_bin(&mut code, l256, opc, vd, va, vb);
+                            int_bin(&mut code.0, l256, opc, vd, va, vb);
                         } else if has_avx2 && vsize == 2 && op == Op::UsubSat {
                             // `usub_sat(a, b) = umax(a, b) - b`: `XMM14` never aliases `vb` (`xmm0..13` or `XMM15`).
-                            let va = ctx.load_vec(&mut code, a_v, XMM14)?;
-                            let vb = ctx.load_vec(&mut code, b_v, XMM15)?;
-                            x64::vpmaxud(&mut code, l256, XMM14, va, vb);
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0xfa, vd, XMM14, vb); // vpsubd
+                            let va = ctx.load_vec(&mut code.0, a_v, XMM14)?;
+                            let vb = ctx.load_vec(&mut code.0, b_v, XMM15)?;
+                            x64::vpmaxud(&mut code.0, l256, XMM14, va, vb);
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0xfa, vd, XMM14, vb); // vpsubd
                         } else if has_avx2 && vsize == 2 && op == Op::UaddSat {
                             // `uadd_sat(a, b) = b + umin(a, !b)`: zero overflow, zero register aliasing.
-                            let vb_tmp = ctx.load_vec(&mut code, b_v, XMM14)?;
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0x76, XMM15, XMM15, XMM15); // all 1s
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0xef, XMM14, vb_tmp, XMM15); // !b
-                            let va = ctx.load_vec(&mut code, a_v, XMM15)?;
-                            x64::vpminud(&mut code, l256, XMM14, va, XMM14); // umin(a, !b)
-                            let vb = ctx.load_vec(&mut code, b_v, XMM15)?;
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0xfe, vd, vb, XMM14); // vpaddd
+                            let vb_tmp = ctx.load_vec(&mut code.0, b_v, XMM14)?;
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0x76, XMM15, XMM15, XMM15); // all 1s
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0xef, XMM14, vb_tmp, XMM15); // !b
+                            let va = ctx.load_vec(&mut code.0, a_v, XMM15)?;
+                            x64::vpminud(&mut code.0, l256, XMM14, va, XMM14); // umin(a, !b)
+                            let vb = ctx.load_vec(&mut code.0, b_v, XMM15)?;
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0xfe, vd, vb, XMM14); // vpaddd
                         } else {
                             return Err(TierError::Refused {
                                 tier: TIER,
@@ -4698,7 +5205,7 @@ fn emit_x64_vec_inst<'a>(
                                 what: "unsupported x86-64 vector saturating op",
                             });
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Insert => {
                         let at = to_idx(at_u32(view.data, inst));
@@ -4706,48 +5213,48 @@ fn emit_x64_vec_inst<'a>(
                         let val_v = at_u32(view.extra, at + 1);
                         let lane = at_u32(view.extra, at + 2);
                         let (vd, sp) = ctx.dst_vec(inst)?;
-                        let vs = ctx.load_vec(&mut code, vec_v, XMM14)?;
+                        let vs = ctx.load_vec(&mut code.0, vec_v, XMM14)?;
                         let vec_bytes = vw.bytes();
                         let lane_bytes: i32 = 1i32 << vsize;
                         let lane_off = i32_of(lane) * lane_bytes;
-                        let lane_u8 = u8::try_from(lane_bytes).map_err(|_| TierError::Refused {
-                            tier: TIER,
-                            inst: Some(u32_of(inst)),
-                            what: "x86-64 vector insert lane width",
-                        })?;
+                        let Ok(lane_u8) = u8::try_from(lane_bytes) else {
+                            return Err(TierError::Refused {
+                                tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 vector insert lane width exceeds u8",
+                            });
+                        };
                         // Load scalar before adjusting `RSP` so any frame-relative spill load stays valid.
                         let value = if vfp {
-                            ctx.load_xmm(&mut code, val_v, vsize == 3, XMM15)?
+                            ctx.load_xmm(&mut code.0, val_v, vsize == 3, XMM15)?
                         } else {
-                            ctx.load_gpr(&mut code, val_v, R10)?
+                            ctx.load_gpr(&mut code.0, val_v, R10)?
                         };
-                        x64::alu_ri(&mut code, true, 5, RSP, vec_bytes);
-                        vw.store(&mut code, false, vs, RSP, 0);
+                        x64::alu_ri(&mut (&mut code.0, alloc), true, 5, RSP, vec_bytes);
+                        vw.store(&mut code.0, false, vs, RSP, 0);
                         if vfp {
-                            x64::store_fp_disp(&mut code, vsize == 3, value, RSP, lane_off);
+                            x64::store_fp_disp(&mut code.0, vsize == 3, value, RSP, lane_off);
                         } else {
-                            x64::store_disp(&mut code, lane_u8, value, RSP, lane_off);
+                            x64::store_disp(&mut (&mut code.0, alloc), lane_u8, value, RSP, lane_off);
                         }
-                        vw.load(&mut code, false, vd, RSP, 0);
-                        x64::alu_ri(&mut code, true, 0, RSP, vec_bytes);
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        vw.load(&mut code.0, false, vd, RSP, 0);
+                        x64::alu_ri(&mut (&mut code.0, alloc), true, 0, RSP, vec_bytes);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Not => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
-                        let va = ctx.load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        let va = ctx.load_vec(&mut code.0, at_u32(view.data, inst), XMM14)?;
                         if has_avx2 {
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0x76, XMM15, XMM15, XMM15); // vpcmpeqd all-1s
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0xef, vd, va, XMM15); // vpxor
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0x76, XMM15, XMM15, XMM15); // vpcmpeqd all-1s
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0xef, vd, va, XMM15); // vpxor
                         } else {
-                            x64::vec_int_bin(&mut code, 0x76, XMM15, XMM15); // pcmpeqd all-1s
-                            copy_xmm(&mut code, vd, va);
-                            x64::vec_int_bin(&mut code, 0xef, vd, XMM15); // pxor
+                            x64::vec_int_bin(&mut code.0, 0x76, XMM15, XMM15); // pcmpeqd all-1s
+                            copy_xmm(&mut code.0, vd, va);
+                            x64::vec_int_bin(&mut code.0, 0xef, vd, XMM15); // pxor
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Neg => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
-                        let va = ctx.load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        let va = ctx.load_vec(&mut code.0, at_u32(view.data, inst), XMM14)?;
                         let sub_opc = match vsize {
                             0 => 0xf8u8,
                             1 => 0xf9,
@@ -4755,14 +5262,14 @@ fn emit_x64_vec_inst<'a>(
                             _ => 0xfb,
                         };
                         if has_avx2 {
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0xef, XMM15, XMM15, XMM15); // vpxor zero
-                            x64::avx_vec_int_bin_w(&mut code, l256, sub_opc, vd, XMM15, va); // vpsub*
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0xef, XMM15, XMM15, XMM15); // vpxor zero
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, sub_opc, vd, XMM15, va); // vpsub*
                         } else {
-                            x64::vec_int_bin(&mut code, 0xef, XMM15, XMM15); // pxor zero
-                            x64::vec_int_bin(&mut code, sub_opc, XMM15, va); // psub*
-                            copy_xmm(&mut code, vd, XMM15);
+                            x64::vec_int_bin(&mut code.0, 0xef, XMM15, XMM15); // pxor zero
+                            x64::vec_int_bin(&mut code.0, sub_opc, XMM15, va); // psub*
+                            copy_xmm(&mut code.0, vd, XMM15);
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Shl | Op::Lshr | Op::Ashr => {
                         let (lhs_v, rhs_v) = ctx.binary_args(inst);
@@ -4770,64 +5277,64 @@ fn emit_x64_vec_inst<'a>(
                         if has_avx2 && !l512 && (vsize == 2 || (vsize == 3 && op != Op::Ashr)) {
                             // AVX2 1-instruction per-lane variable shift (`vpsllvd`/`vpsrlvd`/`vpsravd`/
                             // `vpsllvq`/`vpsrlvq`), masking counts modulo lane width to match LIR semantics.
-                            let vb = ctx.load_vec(&mut code, rhs_v, XMM15)?;
+                            let vb = ctx.load_vec(&mut code.0, rhs_v, XMM15)?;
                             let mask = (8u64 << vsize) - 1;
-                            x64::mov_imm64(&mut code, R10, mask);
-                            x64::mov_gpr_to_xmm(&mut code, vsize == 3, XMM14, R10);
-                            x64::avx2_vpbroadcast(&mut code, l256, vsize, XMM14, XMM14);
-                            x64::avx_vec_int_bin_w(&mut code, l256, 0xdb, XMM15, vb, XMM14); // vpand
-                            let va = ctx.load_vec(&mut code, lhs_v, XMM14)?;
+                            x64::mov_imm64(&mut code.0, R10, mask);
+                            x64::mov_gpr_to_xmm(&mut code.0, vsize == 3, XMM14, R10);
+                            x64::avx2_vpbroadcast(&mut code.0, l256, broadcast_width(vsize, inst)?, XMM14, XMM14);
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, 0xdb, XMM15, vb, XMM14); // vpand
+                            let va = ctx.load_vec(&mut code.0, lhs_v, XMM14)?;
                             let opc = if op == Op::Shl { 0x47u8 } else if op == Op::Lshr { 0x45 } else { 0x46 };
-                            x64::avx_vec_int_0f38_w(&mut code, l256, vsize == 3, opc, vd, va, XMM15);
+                            x64::avx_vec_int_0f38_w(&mut code.0, l256, vsize == 3, opc, vd, va, XMM15);
                         } else {
                             // Baseline SSE2 (`!has_avx2`), `i8`/`i16`, `i64` `ashr`, or 512-bit:
                             // spill both vectors to a temporary stack scratch (no red zone needed) and
                             // shift lane-by-lane with exact modulo-width LIR semantics.
-                            let va = ctx.load_vec(&mut code, lhs_v, XMM14)?;
-                            let vb = ctx.load_vec(&mut code, rhs_v, XMM15)?;
+                            let va = ctx.load_vec(&mut code.0, lhs_v, XMM14)?;
+                            let vb = ctx.load_vec(&mut code.0, rhs_v, XMM15)?;
                             let vec_bytes = vw.bytes();
                             let lane_bytes: i32 = 1i32 << vsize;
-                            let lane_u8 = u8::try_from(lane_bytes).map_err(|_| TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "x86-64 vector shift lane width",
-                            })?;
+                            let Ok(lane_u8) = u8::try_from(lane_bytes) else {
+                                return Err(TierError::Refused {
+                                    tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 vector shift lane width exceeds u8",
+                                });
+                            };
                             let lane_bits: u32 = 8u32 << vsize;
                             let lanes = vec_bytes / lane_bytes;
                             let ext = if op == Op::Shl { 4u8 } else if op == Op::Lshr { 5 } else { 7 };
-                            x64::push_r64(&mut code, RCX);
-                            x64::alu_ri(&mut code, true, 5, RSP, 2 * vec_bytes);
-                            vw.store(&mut code, has_avx2, va, RSP, 0);
-                            vw.store(&mut code, has_avx2, vb, RSP, vec_bytes);
+                            x64::push_r64(&mut (&mut code.0, alloc), RCX);
+                            x64::alu_ri(&mut (&mut code.0, alloc), true, 5, RSP, 2 * vec_bytes);
+                            vw.store(&mut code.0, has_avx2, va, RSP, 0);
+                            vw.store(&mut code.0, has_avx2, vb, RSP, vec_bytes);
                             for k in 0..lanes {
                                 let off = k * lane_bytes;
-                                x64::load_disp(&mut code, lane_u8, R10, RSP, off);
-                                x64::load_disp(&mut code, lane_u8, RCX, RSP, vec_bytes + off);
+                                x64::load_disp(&mut (&mut code.0, alloc), lane_u8, R10, RSP, off);
+                                x64::load_disp(&mut (&mut code.0, alloc), lane_u8, RCX, RSP, vec_bytes + off);
                                 if lane_bits < 32 {
-                                    X64EmitCtx::extend_x64(&mut code, R10, R10, lane_bits, op == Op::Ashr);
-                                    x64::alu_ri(&mut code, false, 4, RCX, i32_of(u64::from(lane_bits - 1)));
+                                    X64EmitCtx::extend_x64(&mut code.0, R10, R10, lane_bits, op == Op::Ashr);
+                                    x64::alu_ri(&mut (&mut code.0, alloc), false, 4, RCX, i32_of(u64::from(lane_bits - 1)));
                                 }
-                                x64::shift_cl(&mut code, lane_bits == 64, ext, R10);
-                                x64::store_disp(&mut code, lane_u8, R10, RSP, off);
+                                x64::shift_cl(&mut code.0, lane_bits == 64, ext, R10);
+                                x64::store_disp(&mut (&mut code.0, alloc), lane_u8, R10, RSP, off);
                             }
-                            vw.load(&mut code, has_avx2, vd, RSP, 0);
-                            x64::alu_ri(&mut code, true, 0, RSP, 2 * vec_bytes);
-                            x64::pop_r64(&mut code, RCX);
+                            vw.load(&mut code.0, has_avx2, vd, RSP, 0);
+                            x64::alu_ri(&mut (&mut code.0, alloc), true, 0, RSP, 2 * vec_bytes);
+                            x64::pop_r64(&mut (&mut code.0, alloc), RCX);
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Smin | Op::Smax | Op::Umin | Op::Umax => {
                         let at = to_idx(at_u32(view.data, inst));
                         let (vd, sp) = ctx.dst_vec(inst)?;
-                        let va = ctx.load_vec(&mut code, at_u32(view.extra, at), XMM14)?;
-                        let vb = ctx.load_vec(&mut code, at_u32(view.extra, at + 1), XMM15)?;
+                        let va = ctx.load_vec(&mut code.0, at_u32(view.extra, at), XMM14)?;
+                        let vb = ctx.load_vec(&mut code.0, at_u32(view.extra, at + 1), XMM15)?;
                         let signed = matches!(op, Op::Smin | Op::Smax);
                         let max = matches!(op, Op::Smax | Op::Umax);
                         match (signed, max, vsize) {
-                            (true, false, 2) => x64::vpminsd(&mut code, l256, vd, va, vb),
-                            (true, true, 2) => x64::vpmaxsd(&mut code, l256, vd, va, vb),
-                            (false, false, 2) => x64::vpminud(&mut code, l256, vd, va, vb),
-                            (false, true, 2) => x64::vpmaxud(&mut code, l256, vd, va, vb),
+                            (true, false, 2) => x64::vpminsd(&mut code.0, l256, vd, va, vb),
+                            (true, true, 2) => x64::vpmaxsd(&mut code.0, l256, vd, va, vb),
+                            (false, false, 2) => x64::vpminud(&mut code.0, l256, vd, va, vb),
+                            (false, true, 2) => x64::vpmaxud(&mut code.0, l256, vd, va, vb),
                             (_, _, 0 | 1) => {
                                 let lanes = match (signed, max) {
                                     (false, false) => PACKED_UMIN,
@@ -4835,11 +5342,13 @@ fn emit_x64_vec_inst<'a>(
                                     (true, false) => PACKED_SMIN,
                                     (true, true) => PACKED_SMAX,
                                 };
-                                let (extended, opc) = lanes[to_idx(vsize)];
+                                let (extended, opc) = *lanes.get(to_idx(vsize)).ok_or(TierError::Refused {
+                                    tier: TIER, inst: Some(u32_of(inst)), what: "invalid x86-64 packed lane width",
+                                })?;
                                 if extended {
-                                    x64::avx_vec_int_0f38(&mut code, l256, opc, vd, va, vb);
+                                    x64::avx_vec_int_0f38(&mut code.0, l256, opc, vd, va, vb);
                                 } else {
-                                    x64::avx_vec_int_bin_w(&mut code, l256, opc, vd, va, vb);
+                                    x64::avx_vec_int_bin_w(&mut code.0, l256, opc, vd, va, vb);
                                 }
                             }
                             _ => {
@@ -4850,7 +5359,7 @@ fn emit_x64_vec_inst<'a>(
                                 });
                             }
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Select => {
                         let at = to_idx(at_u32(view.data, inst));
@@ -4859,31 +5368,31 @@ fn emit_x64_vec_inst<'a>(
                         let fvi = to_idx(fv);
                         let is_zero_splat = view.op(fvi) == Op::Splat
                             && at_opt(const_u64, to_idx(at_u32(view.data, fvi))) == Some(0);
-                        let vm = ctx.load_vec(&mut code, cv, XMM14)?;
-                        let vt = ctx.load_vec(&mut code, tv, XMM15)?;
+                        let vm = ctx.load_vec(&mut code.0, cv, XMM14)?;
+                        let vt = ctx.load_vec(&mut code.0, tv, XMM15)?;
                         if is_zero_splat {
                             if has_avx2 {
-                                x64::avx_vec_int_bin_w(&mut code, l256, 0xdb, vd, vt, vm); // vpand
+                                x64::avx_vec_int_bin_w(&mut code.0, l256, 0xdb, vd, vt, vm); // vpand
                             } else if vd == vm && vd != vt {
-                                x64::vec_int_bin(&mut code, 0xdb, vd, vt);
+                                x64::vec_int_bin(&mut code.0, 0xdb, vd, vt);
                             } else {
-                                copy_xmm(&mut code, vd, vt);
-                                x64::vec_int_bin(&mut code, 0xdb, vd, vm);
+                                copy_xmm(&mut code.0, vd, vt);
+                                x64::vec_int_bin(&mut code.0, 0xdb, vd, vm);
                             }
                         } else {
-                            let vf = ctx.load_vec(&mut code, fv, XMM13)?;
+                            let vf = ctx.load_vec(&mut code.0, fv, XMM13)?;
                             if has_avx2 {
-                                x64::avx2_vpblendvb(&mut code, l256, vd, vf, vt, vm);
+                                x64::avx2_vpblendvb(&mut code.0, l256, vd, vf, vt, vm);
                             } else {
-                                copy_xmm(&mut code, XMM15, vt);
-                                x64::vec_int_bin(&mut code, 0xdb, XMM15, vm); // true & mask
-                                copy_xmm(&mut code, XMM14, vm);
-                                x64::vec_int_bin(&mut code, 0xdf, XMM14, vf); // ~mask & false
-                                x64::vec_int_bin(&mut code, 0xeb, XMM14, XMM15);
-                                copy_xmm(&mut code, vd, XMM14);
+                                copy_xmm(&mut code.0, XMM15, vt);
+                                x64::vec_int_bin(&mut code.0, 0xdb, XMM15, vm); // true & mask
+                                copy_xmm(&mut code.0, XMM14, vm);
+                                x64::vec_int_bin(&mut code.0, 0xdf, XMM14, vf); // ~mask & false
+                                x64::vec_int_bin(&mut code.0, 0xeb, XMM14, XMM15);
+                                copy_xmm(&mut code.0, vd, XMM14);
                             }
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fma | Op::Fmuladd => {
                         let at = to_idx(at_u32(view.data, inst));
@@ -4891,7 +5400,7 @@ fn emit_x64_vec_inst<'a>(
                         let double = vsize == 3;
                         let fma_ops = ctx.fma_operands(op, inst, at);
                         if let Some((a_v, b_v, c_v)) = fma_ops {
-                            let emit_vfmadd231 = |buf: &mut Vec<u8, Alloc<'a>>, dst: XReg, s1: XReg, s2: XReg| {
+                            let emit_vfmadd231 = |buf: &mut cap::Vec<u8>, dst: XReg, s1: XReg, s2: XReg| {
                                 match (l256, double) {
                                     (false, false) => x64::vfmadd231ps_xmm(buf, dst, s1, s2),
                                     (false, true) => x64::vfmadd231pd_xmm(buf, dst, s1, s2),
@@ -4902,102 +5411,98 @@ fn emit_x64_vec_inst<'a>(
                             let loc_a = at_loc(loc_of, to_idx(a_v));
                             let loc_b = at_loc(loc_of, to_idx(b_v));
                             let loc_c = at_loc(loc_of, to_idx(c_v));
-                            let b_spill = match loc_b {
-                                X64Loc::VecSpill(sb) | X64Loc::Vec256Spill(sb) => Some(sb),
-                                _ => None,
-                            };
-                            if let (Some(sb), true) = (b_spill, sp.is_some() && !matches!(loc_a, X64Loc::Xmm(_)) && !matches!(loc_c, X64Loc::Xmm(_))) {
-                                let vc = ctx.load_vec(&mut code, c_v, XMM14)?;
+                            let fold_spill = sp.is_some() && !matches!(loc_a, X64Loc::Xmm(_)) && !matches!(loc_c, X64Loc::Xmm(_));
+                            if let (X64Loc::VecSpill(sb) | X64Loc::Vec256Spill(sb), true) = (loc_b, fold_spill) {
+                                let vc = ctx.load_vec(&mut code.0, c_v, XMM14)?;
                                 if vc != vd {
-                                    x64::vmovdqa_rr(&mut code, l256, vd, vc);
+                                    x64::vmovdqa_rr(&mut code.0, l256, vd, vc);
                                 }
-                                let va = ctx.load_vec(&mut code, a_v, XMM15)?;
-                                x64::fma3_vfmadd231_mem_w(&mut code, l256, double, true, vd, va, frame_reg, spill_off(spill_base, sb));
+                                let va = ctx.load_vec(&mut code.0, a_v, XMM15)?;
+                                x64::fma3_vfmadd231_mem_w(&mut code.0, l256, double, true, vd, va, frame_reg, spill_off(spill_base, sb));
                             } else {
-                                let va = ctx.load_vec(&mut code, a_v, XMM14)?;
-                                let vb = ctx.load_vec(&mut code, b_v, XMM15)?;
-                                let vc = match loc_c {
-                                    X64Loc::Xmm(r) => r,
-                                    _ => {
-                                        let dst_c = if vd != va && vd != vb { vd } else if va != XMM14 && vb != XMM14 { XMM14 } else { XMM15 };
-                                        ctx.load_vec(&mut code, c_v, dst_c)?
-                                    }
+                                let va = ctx.load_vec(&mut code.0, a_v, XMM14)?;
+                                let vb = ctx.load_vec(&mut code.0, b_v, XMM15)?;
+                                let vc = if let X64Loc::Xmm(r) = loc_c {
+                                    r
+                                } else {
+                                    let dst_c = if vd != va && vd != vb { vd } else if va != XMM14 && vb != XMM14 { XMM14 } else { XMM15 };
+                                    ctx.load_vec(&mut code.0, c_v, dst_c)?
                                 };
                                 if vd == vc {
-                                    emit_vfmadd231(&mut code, vd, va, vb);
+                                    emit_vfmadd231(&mut code.0, vd, va, vb);
                                 } else if vd == va {
-                                    x64::fma3_vfmadd213_w(&mut code, l256, double, true, vd, vb, vc);
+                                    x64::fma3_vfmadd213_w(&mut code.0, l256, double, true, vd, vb, vc);
                                 } else if vd == vb {
-                                    x64::fma3_vfmadd213_w(&mut code, l256, double, true, vd, va, vc);
+                                    x64::fma3_vfmadd213_w(&mut code.0, l256, double, true, vd, va, vc);
                                 } else {
                                     if has_avx2 {
-                                        x64::vmovdqa_rr(&mut code, l256, vd, vc);
+                                        x64::vmovdqa_rr(&mut code.0, l256, vd, vc);
                                     } else {
-                                        x64::movdqa_rr(&mut code, vd, vc);
+                                        x64::movdqa_rr(&mut code.0, vd, vc);
                                     }
-                                    emit_vfmadd231(&mut code, vd, va, vb);
+                                    emit_vfmadd231(&mut code.0, vd, va, vb);
                                 }
                             }
                         } else if op == Op::Fmuladd {
-                            let va = ctx.load_vec(&mut code, at_u32(view.extra, at), XMM14)?;
-                            let vb = ctx.load_vec(&mut code, at_u32(view.extra, at + 1), XMM15)?;
+                            let va = ctx.load_vec(&mut code.0, at_u32(view.extra, at), XMM14)?;
+                            let vb = ctx.load_vec(&mut code.0, at_u32(view.extra, at + 1), XMM15)?;
                             let c_v = at_u32(view.extra, at + 2);
                             if has_avx2 {
-                                x64::avx_vec_fp_bin_w(&mut code, l256, double, 0x59, XMM14, va, vb);
-                                let vc = ctx.load_vec(&mut code, c_v, XMM15)?;
-                                x64::avx_vec_fp_bin_w(&mut code, l256, double, 0x58, vd, XMM14, vc);
+                                x64::avx_vec_fp_bin_w(&mut code.0, l256, double, 0x59, XMM14, va, vb);
+                                let vc = ctx.load_vec(&mut code.0, c_v, XMM15)?;
+                                x64::avx_vec_fp_bin_w(&mut code.0, l256, double, 0x58, vd, XMM14, vc);
                             } else {
-                                copy_xmm(&mut code, XMM14, va);
-                                x64::vec_fp_bin(&mut code, double, 0x59, XMM14, vb);
-                                let vc = ctx.load_vec(&mut code, c_v, XMM15)?;
-                                x64::vec_fp_bin(&mut code, double, 0x58, XMM14, vc);
-                                copy_xmm(&mut code, vd, XMM14);
+                                copy_xmm(&mut code.0, XMM14, va);
+                                x64::vec_fp_bin(&mut code.0, double, 0x59, XMM14, vb);
+                                let vc = ctx.load_vec(&mut code.0, c_v, XMM15)?;
+                                x64::vec_fp_bin(&mut code.0, double, 0x58, XMM14, vc);
+                                copy_xmm(&mut code.0, vd, XMM14);
                             }
                         } else {
-                            let va = ctx.load_vec(&mut code, at_u32(view.extra, at), XMM14)?;
-                            let vb = ctx.load_vec(&mut code, at_u32(view.extra, at + 1), XMM15)?;
+                            let va = ctx.load_vec(&mut code.0, at_u32(view.extra, at), XMM14)?;
+                            let vb = ctx.load_vec(&mut code.0, at_u32(view.extra, at + 1), XMM15)?;
                             let opc = x64_fp_bin_opcode(op, inst)?;
                             if has_avx2 {
-                                x64::avx_vec_fp_bin_w(&mut code, l256, double, opc, vd, va, vb);
+                                x64::avx_vec_fp_bin_w(&mut code.0, l256, double, opc, vd, va, vb);
                             } else {
-                                let rhs_reg = sse_rhs(&mut code, vd, va, vb);
-                                x64::vec_fp_bin(&mut code, double, opc, vd, rhs_reg);
+                                let rhs_reg = sse_rhs(&mut code.0, vd, va, vb);
+                                x64::vec_fp_bin(&mut code.0, double, opc, vd, rhs_reg);
                             }
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Sqrt => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
                         let double = vsize == 3;
-                        let va = ctx.load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        let va = ctx.load_vec(&mut code.0, at_u32(view.data, inst), XMM14)?;
                         if has_avx2 {
-                            x64::avx_vec_fp_bin_w(&mut code, l256, double, 0x51, vd, 0, va); // vsqrtps/vsqrtpd
+                            x64::avx_vec_fp_bin_w(&mut code.0, l256, double, 0x51, vd, 0, va); // vsqrtps/vsqrtpd
                         } else {
-                            x64::vec_fp_bin(&mut code, double, 0x51, vd, va); // sqrtps/sqrtpd
+                            x64::vec_fp_bin(&mut code.0, double, 0x51, vd, va); // sqrtps/sqrtpd
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Fneg | Op::Fabs => {
                         let (vd, sp) = ctx.dst_vec(inst)?;
                         let double = vsize == 3;
-                        let va = ctx.load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        let va = ctx.load_vec(&mut code.0, at_u32(view.data, inst), XMM14)?;
                         let sign = if double { 1u64 << 63 } else { 1u64 << 31 };
                         let (mask, bit_opc) = if op == Op::Fneg { (sign, 0xef) } else { (sign - 1, 0xdb) };
-                        x64::mov_imm64(&mut code, R10, mask);
-                        x64::mov_gpr_to_xmm(&mut code, double, XMM15, R10);
+                        x64::mov_imm64(&mut code.0, R10, mask);
+                        x64::mov_gpr_to_xmm(&mut code.0, double, XMM15, R10);
                         if has_avx2 {
-                            x64::avx2_vpbroadcast(&mut code, l256, vsize, XMM15, XMM15);
-                            x64::avx_vec_int_bin_w(&mut code, l256, bit_opc, vd, va, XMM15);
+                            x64::avx2_vpbroadcast(&mut code.0, l256, broadcast_width(vsize, inst)?, XMM15, XMM15);
+                            x64::avx_vec_int_bin_w(&mut code.0, l256, bit_opc, vd, va, XMM15);
                         } else {
                             if double {
-                                x64::punpcklqdq(&mut code, XMM15, XMM15);
+                                x64::punpcklqdq(&mut code.0, XMM15, XMM15);
                             } else {
-                                x64::pshufd(&mut code, XMM15, XMM15, 0x00);
+                                x64::pshufd(&mut code.0, XMM15, XMM15, 0x00);
                             }
-                            copy_xmm(&mut code, vd, va);
-                            x64::vec_int_bin(&mut code, bit_opc, vd, XMM15);
+                            copy_xmm(&mut code.0, vd, va);
+                            x64::vec_int_bin(&mut code.0, bit_opc, vd, XMM15);
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::TargetIntrinsic => {
                         let at = to_idx(at_u32(view.data, inst));
@@ -5011,45 +5516,45 @@ fn emit_x64_vec_inst<'a>(
                             // - `0..=15`    -> `0x70..=0x7f` (bit 7 = 0, low nibble unchanged -> `tbl[idx]`)
                             // - `16..=127`  -> `0x80..=0xef` (bit 7 = 1 -> `0`)
                             // - `128..=255` -> `0xf0..=0xff` (bit 7 = 1 -> `0`)
-                            x64::mov_imm64(&mut code, R10, 0x70);
-                            x64::mov_gpr_to_xmm(&mut code, false, XMM15, R10);
-                            x64::avx2_vpbroadcast(&mut code, false, 0, XMM15, XMM15);
-                            let vi = ctx.load_vec(&mut code, idx_v, XMM14)?;
-                            x64::avx_vec_int_bin_w(&mut code, false, 0xdc, XMM15, vi, XMM15); // vpaddusb
-                            let vt = ctx.load_vec(&mut code, tbl_v, XMM14)?;
-                            x64::vpshufb_xmm(&mut code, vd, vt, XMM15);
+                            x64::mov_imm64(&mut code.0, R10, 0x70);
+                            x64::mov_gpr_to_xmm(&mut code.0, false, XMM15, R10);
+                            x64::avx2_vpbroadcast(&mut code.0, false, x64::OperandWidth::B8, XMM15, XMM15);
+                            let vi = ctx.load_vec(&mut code.0, idx_v, XMM14)?;
+                            x64::avx_vec_int_bin_w(&mut code.0, false, 0xdc, XMM15, vi, XMM15); // vpaddusb
+                            let vt = ctx.load_vec(&mut code.0, tbl_v, XMM14)?;
+                            x64::vpshufb_xmm(&mut code.0, vd, vt, XMM15);
                         } else if name == b"blaze.neon.sdot" || name == b"blaze.neon.udot" {
                             let acc_v = at_u32(view.extra, at + 2);
                             let a_v = at_u32(view.extra, at + 3);
                             let b_v = at_u32(view.extra, at + 4);
                             let signed = name == b"blaze.neon.sdot";
                             for (value, scratch) in [(a_v, XMM14), (b_v, XMM15)] {
-                                let src = ctx.load_vec(&mut code, value, scratch)?;
+                                let src = ctx.load_vec(&mut code.0, value, scratch)?;
                                 if signed {
-                                    x64::vpmovsxbw_ymm(&mut code, scratch, src);
+                                    x64::vpmovsxbw_ymm(&mut code.0, scratch, src);
                                 } else {
-                                    x64::vpmovzxbw_ymm(&mut code, scratch, src);
+                                    x64::vpmovzxbw_ymm(&mut code.0, scratch, src);
                                 }
                             }
                             // Exact 16-bit -> 32-bit pairwise multiply-add (ZERO 16-bit saturation overflow even
                             // for `(-128)*(-128)` in `sdot` or `255*255` in `udot`!), then horizontal pairwise add.
-                            x64::vpmaddwd_ymm(&mut code, XMM14, XMM14, XMM15);
-                            x64::avx2_vextracti128(&mut code, XMM15, XMM14, 1);
-                            x64::vphaddd_xmm(&mut code, XMM14, XMM14, XMM15);
-                            let vc = ctx.load_vec(&mut code, acc_v, XMM15)?;
-                            x64::avx_vec_int_bin_w(&mut code, false, 0xfe, vd, vc, XMM14); // vpaddd
+                            x64::vpmaddwd_ymm(&mut code.0, XMM14, XMM14, XMM15);
+                            x64::avx2_vextracti128(&mut code.0, XMM15, XMM14, 1);
+                            x64::vphaddd_xmm(&mut code.0, XMM14, XMM14, XMM15);
+                            let vc = ctx.load_vec(&mut code.0, acc_v, XMM15)?;
+                            x64::avx_vec_int_bin_w(&mut code.0, false, 0xfe, vd, vc, XMM14); // vpaddd
                         } else if name == b"llvm.x86.ssse3.pshuf.b.128" || name == b"llvm.x86.avx2.pshuf.b" {
                             let tbl_v = at_u32(view.extra, at + 2);
                             let idx_v = at_u32(view.extra, at + 3);
-                            let vt = ctx.load_vec(&mut code, tbl_v, XMM14)?;
-                            let vi = ctx.load_vec(&mut code, idx_v, XMM15)?;
+                            let vt = ctx.load_vec(&mut code.0, tbl_v, XMM14)?;
+                            let vi = ctx.load_vec(&mut code.0, idx_v, XMM15)?;
                             if name == b"llvm.x86.avx2.pshuf.b" {
-                                x64::vpshufb_ymm(&mut code, vd, vt, vi);
+                                x64::vpshufb_ymm(&mut code.0, vd, vt, vi);
                             } else if has_avx2 {
-                                x64::vpshufb_xmm(&mut code, vd, vt, vi);
+                                x64::vpshufb_xmm(&mut code.0, vd, vt, vi);
                             } else {
-                                let rhs_reg = sse_rhs(&mut code, vd, vt, vi);
-                                x64::pshufb_xmm(&mut code, vd, rhs_reg);
+                                let rhs_reg = sse_rhs(&mut code.0, vd, vt, vi);
+                                x64::pshufb_xmm(&mut code.0, vd, rhs_reg);
                             }
                         } else {
                             return Err(TierError::Refused {
@@ -5058,7 +5563,7 @@ fn emit_x64_vec_inst<'a>(
                                 what: "unsupported x86-64 vector target_intrinsic",
                             });
                         }
-                        ctx.store_vec_spill(&mut code, vd, sp);
+                        ctx.store_vec_spill(&mut code.0, vd, sp);
                     }
                     Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
                     | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend
@@ -5070,8 +5575,7 @@ fn emit_x64_vec_inst<'a>(
                     | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
                     | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddOverflow | Op::SaddOverflow
                     | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz
-                    | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Fpext
-                    | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::FminNum
+                    | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::FminNum
                     | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Floor | Op::Ceil
                     | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Assume | Op::PtrAdd | Op::PtrAddr
                     | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr
@@ -5100,13 +5604,16 @@ fn emit_x64_vec_inst<'a>(
                     is_x64_vec_ty(st_ty, has_avx2, has_avx512).map(|(_, _, width)| width)
                 };
                 if let Some(vw) = width {
-                    let vs = ctx.load_vec(&mut code, at_u32(view.extra, at), XMM14)?;
-                    let v64 = is_vec64_ty(st_ty).is_some();
-                    let (base, off) = ctx.mem_base_disp(&mut code, inst, op)?;
-                    if v64 {
-                        x64::store_fp_disp(&mut code, true, vs, base, off);
+                    let vs = ctx.load_vec(&mut code.0, at_u32(view.extra, at), XMM14)?;
+                    let bits = st_ty.bits(64);
+                    let (base, off) = ctx.mem_base_disp(&mut code.0, inst, op)?;
+                    if bits < 32 {
+                        x64::mov_xmm_to_gpr(&mut code.0, false, R10, vs);
+                        x64::store_disp(&mut (&mut code.0, alloc), u8_of(bits / 8), R10, base, off);
+                    } else if bits <= 64 {
+                        x64::store_fp_disp(&mut code.0, bits == 64, vs, base, off);
                     } else {
-                        vw.store(&mut code, has_avx2, vs, base, off);
+                        vw.store(&mut code.0, has_avx2, vs, base, off);
                     }
                     return Ok((code, true));
                 }
@@ -5120,14 +5627,14 @@ fn emit_x64_vec_inst<'a>(
                 let chunk128 = lane / lanes_per_128;
                 let lane128 = lane % lanes_per_128;
                 // Load source vector using `XMM15` so `dst_xmm`'s `XMM14` spill scratch never collides.
-                let vs = ctx.load_vec(&mut code, vec_v, XMM15)?;
+                let vs = ctx.load_vec(&mut code.0, vec_v, XMM15)?;
                 let src128 = match vw {
                     VecW::W128 => vs,
                     VecW::W256 => {
                         if chunk128 == 0 {
                             vs
                         } else {
-                            x64::avx2_vextracti128(&mut code, XMM15, vs, 1);
+                            x64::avx2_vextracti128(&mut code.0, XMM15, vs, 1);
                             XMM15
                         }
                     }
@@ -5135,13 +5642,13 @@ fn emit_x64_vec_inst<'a>(
                         let chunk256 = chunk128 / 2;
                         let sub128 = chunk128 % 2;
                         if chunk256 == 1 {
-                            x64::avx512_vextracti64x4(&mut code, XMM15, vs, 1);
+                            x64::avx512_vextracti64x4(&mut code.0, XMM15, vs, 1);
                             if sub128 == 1 {
-                                x64::avx2_vextracti128(&mut code, XMM15, XMM15, 1);
+                                x64::avx2_vextracti128(&mut code.0, XMM15, XMM15, 1);
                             }
                             XMM15
                         } else if sub128 == 1 {
-                            x64::avx2_vextracti128(&mut code, XMM15, vs, 1);
+                            x64::avx2_vextracti128(&mut code.0, XMM15, vs, 1);
                             XMM15
                         } else {
                             vs
@@ -5152,13 +5659,13 @@ fn emit_x64_vec_inst<'a>(
                     let double = vsize == 3;
                     let (vd, sp) = ctx.dst_xmm(inst)?;
                     if lane128 == 0 {
-                        copy_xmm(&mut code, vd, src128);
+                        copy_xmm(&mut code.0, vd, src128);
                     } else {
                         // 0xee puts both dwords of the upper f64 in the low half.
                         let shuffle = if double { 0xee } else { u8_of(lane128) };
-                        x64::pshufd(&mut code, vd, src128, shuffle);
+                        x64::pshufd(&mut code.0, vd, src128, shuffle);
                     }
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 } else {
                     let (rd, sp) = ctx.dst_gpr(inst)?;
                     // Bring the containing dword (or qword) down once, then isolate subword lanes.
@@ -5171,26 +5678,26 @@ fn emit_x64_vec_inst<'a>(
                         src128
                     } else {
                         let shuffle = if vsize == 3 { 0xee } else { u8_of(group) };
-                        x64::pshufd(&mut code, XMM14, src128, shuffle);
+                        x64::pshufd(&mut code.0, XMM14, src128, shuffle);
                         XMM14
                     };
-                    x64::mov_xmm_to_gpr(&mut code, vsize == 3, rd, xmm_src);
+                    x64::mov_xmm_to_gpr(&mut code.0, vsize == 3, rd, xmm_src);
                     if vsize == 1 {
                         if lane128 % 2 == 1 {
-                            x64::shift_ri(&mut code, false, 5, rd, 16);
+                            x64::shift_ri(&mut code.0, false, 5, rd, 16);
                         } else {
-                            x64::movzx_w(&mut code, rd, rd);
+                            x64::movzx_w(&mut code.0, rd, rd);
                         }
                     } else if !matches!(vsize, 2 | 3) {
                         let byte_in_dword = lane128 % 4;
                         if byte_in_dword > 0 {
-                            x64::shift_ri(&mut code, false, 5, rd, u8_of(byte_in_dword * 8));
+                            x64::shift_ri(&mut code.0, false, 5, rd, u8_of(byte_in_dword * 8));
                         }
                         if byte_in_dword < 3 {
-                            x64::movzx_b(&mut code, rd, rd);
+                            x64::movzx_b(&mut code.0, rd, rd);
                         }
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 return Ok((code, true));
             }
@@ -5214,37 +5721,37 @@ fn emit_x64_vec_inst<'a>(
                     let l256 = vw == VecW::W256;
                     let double = vsize == 3;
                     let (vd, sp) = ctx.dst_xmm(inst)?;
-                    let vs = ctx.load_vec(&mut code, vec_v, XMM14)?;
+                    let vs = ctx.load_vec(&mut code.0, vec_v, XMM14)?;
                     if l256 {
-                        x64::avx2_vextracti128(&mut code, XMM15, vs, 1);
-                        x64::avx_vec_fp_bin_w(&mut code, false, double, 0x58, XMM14, vs, XMM15);
+                        x64::avx2_vextracti128(&mut code.0, XMM15, vs, 1);
+                        x64::avx_vec_fp_bin_w(&mut code.0, false, double, 0x58, XMM14, vs, XMM15);
                     } else {
-                        x64::movdqa_rr(&mut code, XMM14, vs);
+                        x64::movdqa_rr(&mut code.0, XMM14, vs);
                     }
-                    x64::pshufd(&mut code, XMM15, XMM14, 0x4e); // swap high/low 64b
+                    x64::pshufd(&mut code.0, XMM15, XMM14, 0x4e); // swap high/low 64b
                     if !double {
-                        x64::vec_fp_bin(&mut code, false, 0x58, XMM14, XMM15);
-                        x64::pshufd(&mut code, XMM15, XMM14, 0xb1);
+                        x64::vec_fp_bin(&mut code.0, false, 0x58, XMM14, XMM15);
+                        x64::pshufd(&mut code.0, XMM15, XMM14, 0xb1);
                     }
-                    x64::fp_bin(&mut code, double, 0x58, XMM14, XMM15);
+                    x64::fp_bin(&mut code.0, double, 0x58, XMM14, XMM15);
                     // The last shuffle frees XMM15. A spilled destination is XMM14 itself.
-                    let seed = ctx.load_xmm(&mut code, start_v, double, XMM15)?;
-                    x64::fp_bin(&mut code, double, 0x58, XMM14, seed);
-                    copy_fp(&mut code, double, vd, XMM14);
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    let seed = ctx.load_xmm(&mut code.0, start_v, double, XMM15)?;
+                    x64::fp_bin(&mut code.0, double, 0x58, XMM14, seed);
+                    copy_fp(&mut code.0, double, vd, XMM14);
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 } else {
                     let vec_v = at_u32(view.data, inst);
                     let (vsize, _, vw) = is_x64_vec_ty(ty_at(view.tys, to_idx(vec_v)), has_avx2, has_avx512).ok_or(
                         TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-vector x86-64 reduce" },
                     )?;
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let vs = ctx.load_vec(&mut code, vec_v, XMM14)?;
+                    let vs = ctx.load_vec(&mut code.0, vec_v, XMM14)?;
                     let (is_0f38, opc) = x64_reduce_int_opc(op, vsize, vw, has_avx2).ok_or(TierError::Refused {
                         tier: TIER,
                         inst: Some(u32_of(inst)),
                         what: "unsupported x86-64 reduce op",
                     })?;
-                    let emit_red_bin = |buf: &mut Vec<u8, Alloc<'a>>, l256_w: bool, dst: XReg, a: XReg, b: XReg| {
+                    let emit_red_bin = |buf: &mut cap::Vec<u8>, l256_w: bool, dst: XReg, a: XReg, b: XReg| {
                         if is_0f38 {
                             x64::avx_vec_int_0f38(buf, l256_w, opc, dst, a, b);
                         } else if has_avx2 || l256_w {
@@ -5257,33 +5764,33 @@ fn emit_x64_vec_inst<'a>(
                     match vw {
                         VecW::W512 => {
                             // 512b -> 256b -> 128b horizontal AVX-512 reduction!
-                            x64::avx512_vextracti64x4(&mut code, XMM15, vs, 1);
-                            emit_red_bin(&mut code, true, XMM14, vs, XMM15);
-                            x64::avx2_vextracti128(&mut code, XMM15, XMM14, 1);
-                            emit_red_bin(&mut code, false, XMM14, XMM14, XMM15);
+                            x64::avx512_vextracti64x4(&mut code.0, XMM15, vs, 1);
+                            emit_red_bin(&mut code.0, true, XMM14, vs, XMM15);
+                            x64::avx2_vextracti128(&mut code.0, XMM15, XMM14, 1);
+                            emit_red_bin(&mut code.0, false, XMM14, XMM14, XMM15);
                         }
                         VecW::W256 => {
-                            x64::avx2_vextracti128(&mut code, XMM15, vs, 1);
-                            emit_red_bin(&mut code, false, XMM14, vs, XMM15);
+                            x64::avx2_vextracti128(&mut code.0, XMM15, vs, 1);
+                            emit_red_bin(&mut code.0, false, XMM14, vs, XMM15);
                         }
                         VecW::W128 => {
-                            x64::movdqa_rr(&mut code, XMM14, vs);
+                            x64::movdqa_rr(&mut code.0, XMM14, vs);
                         }
                     }
                     let elem_bytes = 1u8 << vsize;
                     // A 64-bit vector folds its own 8 bytes: the halving starts at 4.
-                    let mut step = if is_vec64_ty(ty_at(view.tys, to_idx(vec_v))).is_some() { 4u8 } else { 8u8 };
+                    let mut step = if small_vec_ty(ty_at(view.tys, to_idx(vec_v))).is_some() { 4u8 } else { 8u8 };
                     while step >= elem_bytes {
-                        x64::movdqa_rr(&mut code, XMM15, XMM14);
-                        x64::psrldq(&mut code, XMM15, step);
-                        emit_red_bin(&mut code, false, XMM14, XMM14, XMM15);
+                        x64::movdqa_rr(&mut code.0, XMM15, XMM14);
+                        x64::psrldq(&mut code.0, XMM15, step);
+                        emit_red_bin(&mut code.0, false, XMM14, XMM14, XMM15);
                         step >>= 1;
                     }
-                    x64::mov_xmm_to_gpr(&mut code, vsize == 3, rd, XMM14);
+                    x64::mov_xmm_to_gpr(&mut code.0, vsize == 3, rd, XMM14);
                     if vsize < 2 {
-                        X64EmitCtx::narrow_x64(&mut code, rd, 8 << vsize);
+                        X64EmitCtx::narrow_x64(&mut code.0, rd, 8 << vsize);
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 return Ok((code, true));
             }
@@ -5293,10 +5800,11 @@ fn emit_x64_vec_inst<'a>(
 }
 
 pub(crate) fn emit_x64_intrinsic_trap<'a>(
-    buf: &mut Vec<u8, Alloc<'a>>, out: &mut Emitted<'a>, ordinal: Option<u32>,
-) -> Result<(), TierError> {
-    let at = u32::try_from(buf.len())
-        .map_err(|_| TierError::TooLarge { tier: TIER, what: "x86-64 trap offset" })?;
+    buf: &mut cap::Vec<u8>, out: &mut Emitted<'a>, ordinal: Option<u32>,
+) -> Result<(), TierError> using alloc: Alloc<'_> {
+    let Ok(at) = u32::try_from(buf.len()) else {
+        return Err(TierError::TooLarge { tier: TIER, what: "x86-64 trap offset exceeds u32" });
+    };
     with alloc = out.allocator() {
         out.traps.push(TrapRow {
             at,
@@ -5306,7 +5814,7 @@ pub(crate) fn emit_x64_intrinsic_trap<'a>(
             subject: None,
         });
     }
-    x64::ud2(buf);
+    x64::ud2(&mut (&mut *buf, alloc));
     Ok(())
 }
 
@@ -5314,22 +5822,21 @@ pub(crate) fn emit_x64_intrinsic_trap<'a>(
 /// now holds a partial result. Frame-relative spills ignore temporary pushes.
 fn load_saved_x64_half<'a>(
     ctx: &X64EmitCtx<'_, 'a>,
-    buf: &mut Vec<u8, Alloc<'a>>,
+    buf: &mut cap::Vec<u8>,
     v: u32,
     hi: bool,
     scratch: XReg,
     sp_adj: i32,
     saved_offset: impl FnOnce(XReg) -> Option<i32>,
-) -> Result<XReg, TierError> {
+) -> Result<XReg, TierError> using alloc: Alloc<'_> {
     let loc = at_loc(ctx.loc_of, to_idx(v));
     if let X64Loc::GprPair(lo_reg, hi_reg) = loc {
         let reg = if hi { hi_reg } else { lo_reg };
         let Some(off) = saved_offset(reg) else { return Ok(reg) };
-        x64::load_disp(buf, 8, scratch, RSP, off);
+        x64::load_disp(&mut (&mut *buf, alloc), 8, scratch, RSP, off);
     } else if let X64Loc::PairSpill(lo_slot, hi_slot) = loc {
         let slot = if hi { hi_slot } else { lo_slot };
-        let adj = if ctx.frame_reg == RBP { 0 } else { sp_adj };
-        x64::load_disp(buf, 8, scratch, ctx.frame_reg, spill_off(ctx.spill_base.wrapping_add(adj), slot));
+        x64::load_disp(&mut (&mut *buf, alloc), 8, scratch, ctx.frame_reg, ctx.adjusted_spill(slot, sp_adj)?);
     } else {
         return Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 i128 pair" });
     }
@@ -5345,29 +5852,29 @@ fn load_saved_x64_half<'a>(
 /// `Load`/`Store`.
 #[expect(clippy::too_many_arguments, reason = "i128 opcode emission in Phase 4")]
 fn emit_x64_i128_inst<'a>(
-    ctx: &X64EmitCtx<'_, 'a>,
-    mut code: Vec<u8, Alloc<'a>>,
+    ctx: &mut X64EmitCtx<'_, 'a>,
+    mut code: ScratchVecGuard<'a, u8>,
     out: &mut Emitted<'a>,
-    gpr_moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
+    gpr_moves: &mut cap::Vec<(X64Loc, X64Loc)>,
     inst: usize,
     op: Op,
     ty: Ty,
     bits: u32,
-) -> Result<(Vec<u8, Alloc<'a>>, bool), TierError> {
+) -> Result<(ScratchVecGuard<'a, u8>, bool), TierError> using alloc: Alloc<'a> {
     let view = ctx.view;
     let spill_base = ctx.spill_base;
     let frame_reg = ctx.frame_reg;
     let loc_of = ctx.loc_of;
     let dst_loc = at_loc(loc_of, inst);
 
-    let mem_disp = |buf: &mut Vec<u8, Alloc<'a>>| -> Result<(XReg, i32, i32), TierError> {
+    let mem_disp = |buf: &mut cap::Vec<u8>| -> Result<(XReg, i32, i32), TierError> {
         let (reg, disp) = ctx.mem_base_disp(buf, inst, op)?;
         Ok(X64EmitCtx::pair_mem_disp(buf, reg, disp))
     };
-    let cmp_half = |buf: &mut Vec<u8, Alloc<'a>>, lhs, rhs, hi| -> Result<(), TierError> {
+    let cmp_half = |buf: &mut cap::Vec<u8>, lhs, rhs, hi| -> Result<(), TierError> {
         let a = ctx.load_pair_half(buf, lhs, hi, R10, 0)?;
         let b = ctx.load_pair_half(buf, rhs, hi, R11, 0)?;
-        x64::alu_rr(buf, true, 0x39, a, b);
+        x64::alu_rr(&mut (&mut *buf, alloc), true, 0x39, a, b);
         Ok(())
     };
 
@@ -5378,11 +5885,22 @@ fn emit_x64_i128_inst<'a>(
         if !is_i128_ty(ty_at(view.tys, to_idx(val))) {
             return Ok((code, false));
         }
-        let (base_reg, off, off_hi) = mem_disp(&mut code)?;
-        let r_lo = ctx.load_pair_half(&mut code, val, false, R10, 0)?;
-        x64::store_disp(&mut code, 8, r_lo, base_reg, off);
-        let r_hi = ctx.load_pair_half(&mut code, val, true, R10, 0)?;
-        x64::store_disp(&mut code, 8, r_hi, base_reg, off_hi);
+        if view.flags(inst).contains(Flags::VOLATILE) {
+            // Pack before touching the destination. Both halves may reload via R10.
+            let (base, off) = ctx.mem_base_disp(&mut code.0, inst, op)?;
+            let lo = ctx.load_pair_half(&mut code.0, val, false, R10, 0)?;
+            x64::mov_gpr_to_xmm(&mut code.0, true, XMM14, lo);
+            let hi = ctx.load_pair_half(&mut code.0, val, true, R10, 0)?;
+            x64::mov_gpr_to_xmm(&mut code.0, true, XMM15, hi);
+            x64::punpcklqdq(&mut code.0, XMM14, XMM15);
+            x64::movdqu_store(&mut (&mut code.0, alloc), XMM14, base, off);
+            return Ok((code, true));
+        }
+        let (base_reg, off, off_hi) = mem_disp(&mut code.0)?;
+        let r_lo = ctx.load_pair_half(&mut code.0, val, false, R10, 0)?;
+        x64::store_disp(&mut (&mut code.0, alloc), 8, r_lo, base_reg, off);
+        let r_hi = ctx.load_pair_half(&mut code.0, val, true, R10, 0)?;
+        x64::store_disp(&mut (&mut code.0, alloc), 8, r_hi, base_reg, off_hi);
         return Ok((code, true));
     }
 
@@ -5393,10 +5911,10 @@ fn emit_x64_i128_inst<'a>(
             return Ok((code, false));
         }
         let (rd, sp) = ctx.dst_gpr(inst)?;
-        let r_lo = ctx.load_pair_half(&mut code, src_v, false, R10, 0)?;
-        copy_gpr(&mut code, true, rd, r_lo);
-        X64EmitCtx::narrow_x64(&mut code, rd, bits);
-        ctx.store_gpr_spill(&mut code, rd, sp);
+        let r_lo = ctx.load_pair_half(&mut code.0, src_v, false, R10, 0)?;
+        copy_gpr(&mut code.0, true, rd, r_lo);
+        X64EmitCtx::narrow_x64(&mut code.0, rd, bits);
+        ctx.store_gpr_spill(&mut code.0, rd, sp);
         return Ok((code, true));
     }
 
@@ -5427,24 +5945,24 @@ fn emit_x64_i128_inst<'a>(
         };
         match order {
             None => {
-                cmp_half(&mut code, a_v, b_v, false)?;
-                let neq = x64::jcc_rel32(&mut code, Cc::Ne);
-                cmp_half(&mut code, a_v, b_v, true)?;
-                patch_here(&mut code, neq);
-                x64::setcc_zext(&mut code, if cond == IntCond::Eq { Cc::E } else { Cc::Ne }, rd);
+                cmp_half(&mut code.0, a_v, b_v, false)?;
+                let neq = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                cmp_half(&mut code.0, a_v, b_v, true)?;
+                patch_here(code.as_mut_slice(), neq)?;
+                x64::setcc_zext(&mut code.0, if cond == IntCond::Eq { Cc::E } else { Cc::Ne }, rd);
             }
             Some((hi_cc, lo_cc)) => {
-                cmp_half(&mut code, a_v, b_v, true)?;
-                let to_eq = x64::jcc_rel32(&mut code, Cc::E);
-                x64::setcc_zext(&mut code, hi_cc, rd);
-                let to_done = x64::jmp_rel32(&mut code);
-                patch_here(&mut code, to_eq);
-                cmp_half(&mut code, a_v, b_v, false)?;
-                x64::setcc_zext(&mut code, lo_cc, rd);
-                patch_here(&mut code, to_done);
+                cmp_half(&mut code.0, a_v, b_v, true)?;
+                let to_eq = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
+                x64::setcc_zext(&mut code.0, hi_cc, rd);
+                let to_done = x64::jmp_rel32(&mut (&mut code.0, alloc));
+                patch_here(code.as_mut_slice(), to_eq)?;
+                cmp_half(&mut code.0, a_v, b_v, false)?;
+                x64::setcc_zext(&mut code.0, lo_cc, rd);
+                patch_here(code.as_mut_slice(), to_done)?;
             }
         }
-        ctx.store_gpr_spill(&mut code, rd, sp);
+        ctx.store_gpr_spill(&mut code.0, rd, sp);
         return Ok((code, true));
     }
 
@@ -5466,98 +5984,97 @@ fn emit_x64_i128_inst<'a>(
         let (lhs, rhs) = ctx.binary_args(inst);
         if matches!(op, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow) {
             let is_sub = matches!(op, Op::UsubOverflow | Op::SsubOverflow);
-            ctx.emit_i128_add_sub(&mut code, lhs, rhs, is_sub)?;
+            ctx.emit_i128_add_sub(&mut code.0, lhs, rhs, is_sub)?;
             // `store_disp` preserves `CF` and `OF` from `adc`/`sbb`.
-            x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, base_slot));
-            x64::store_disp(&mut code, 8, R11, frame_reg, spill_off(spill_base, base_slot + 1));
+            x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, base_slot));
+            x64::store_disp(&mut (&mut code.0, alloc), 8, R11, frame_reg, spill_off(spill_base, base_slot + 1));
             let cc = if matches!(op, Op::UaddOverflow | Op::UsubOverflow) { Cc::B } else { Cc::O };
-            x64::setcc_zext(&mut code, cc, R10);
-            x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, base_slot + 2));
+            x64::setcc_zext(&mut code.0, cc, R10);
+            x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, base_slot + 2));
         } else if matches!(op, Op::UmulOverflow | Op::SmulOverflow) {
             // Save 7 scratch GPRs so `a0=RDI, a1=RSI, b0=RCX, b1=R8, sign=R9, RAX:RDX` are free.
             let saved_regs = [RAX, RCX, RDX, RDI, RSI, R8, R9];
             let sp_adj = i32_of(saved_regs.len()) * 8;
             let mut offsets = [None; 16];
             for (i, &reg) in saved_regs.iter().enumerate() {
-                x64::push_r64(&mut code, reg);
+                x64::push_r64(&mut (&mut code.0, alloc), reg);
                 set_at(&mut offsets, to_idx(reg), Some(sp_adj - 8 * (i32_of(i) + 1)));
             }
             let saved_offset = |reg: XReg| offsets.get(to_idx(reg)).copied().flatten();
             for (v, hi, dst) in [(lhs, false, RDI), (lhs, true, RSI), (rhs, false, RCX), (rhs, true, R8)] {
-                let src = load_saved_x64_half(ctx, &mut code, v, hi, dst, sp_adj, saved_offset)?;
-                copy_gpr(&mut code, true, dst, src);
+                let src = load_saved_x64_half(ctx, &mut code.0, v, hi, dst, sp_adj, saved_offset)?;
+                copy_gpr(&mut code.0, true, dst, src);
             }
 
             let signed = op == Op::SmulOverflow;
             if signed {
                 // Conditionally negate each operand as (value ^ sign) - sign.
                 for (lo, hi, sign) in [(RDI, RSI, R10), (RCX, R8, R11)] {
-                    x64::mov_rr(&mut code, true, sign, hi);
-                    x64::shift_ri(&mut code, true, 7, sign, 63);
-                    x64::alu_rr(&mut code, true, 0x31, lo, sign);
-                    x64::alu_rr(&mut code, true, 0x31, hi, sign);
-                    x64::alu_rr(&mut code, true, 0x29, lo, sign);
-                    x64::sbb_rr(&mut code, hi, sign);
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, sign, hi);
+                    x64::shift_ri(&mut code.0, true, 7, sign, 63);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x31, lo, sign);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x31, hi, sign);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x29, lo, sign);
+                    x64::sbb_rr(&mut code.0, hi, sign);
                 }
                 // `R9 = sign(a) ^ sign(b)` (all-1s if signed product is negative).
-                x64::mov_rr(&mut code, true, R9, R10);
-                x64::alu_rr(&mut code, true, 0x31, R9, R11);
+                x64::mov_rr(&mut (&mut code.0, alloc), true, R9, R10);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x31, R9, R11);
             }
 
             // Unsigned 128x128 -> `(RAX=lo, RDX=hi, R11=overflow)`.
             // 1. Both high halves non-zero (`a1 != 0 && b1 != 0`) -> overflow.
-            x64::test_rr(&mut code, true, RSI, RSI);
-            x64::setcc_zext(&mut code, Cc::Ne, R10);
-            x64::test_rr(&mut code, true, R8, R8);
-            x64::setcc_zext(&mut code, Cc::Ne, R11);
-            x64::alu_rr(&mut code, true, 0x21, R11, R10);
+            x64::test_rr(&mut (&mut code.0, alloc), true, RSI, RSI);
+            x64::setcc_zext(&mut code.0, Cc::Ne, R10);
+            x64::test_rr(&mut (&mut code.0, alloc), true, R8, R8);
+            x64::setcc_zext(&mut code.0, Cc::Ne, R11);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, R11, R10);
             // 2. `a0 * b1` -> high half in `RDX` must be 0; save low half in `R8`.
-            x64::mov_rr(&mut code, true, RAX, RDI);
-            x64::mul_r64(&mut code, R8);
-            x64::test_rr(&mut code, true, RDX, RDX);
-            x64::setcc_zext(&mut code, Cc::Ne, R10);
-            x64::alu_rr(&mut code, true, 0x09, R11, R10);
-            x64::mov_rr(&mut code, true, R8, RAX);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, RDI);
+            x64::mul_r64(&mut code.0, R8);
+            x64::test_rr(&mut (&mut code.0, alloc), true, RDX, RDX);
+            x64::setcc_zext(&mut code.0, Cc::Ne, R10);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, R11, R10);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, R8, RAX);
             // 3. `a1 * b0` -> high half in `RDX` must be 0; add low half to `R8` with carry check.
-            x64::mov_rr(&mut code, true, RAX, RSI);
-            x64::mul_r64(&mut code, RCX);
-            x64::test_rr(&mut code, true, RDX, RDX);
-            x64::setcc_zext(&mut code, Cc::Ne, R10);
-            x64::alu_rr(&mut code, true, 0x09, R11, R10);
-            x64::alu_rr(&mut code, true, 0x01, R8, RAX);
-            x64::setcc_zext(&mut code, Cc::B, R10);
-            x64::alu_rr(&mut code, true, 0x09, R11, R10);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, RSI);
+            x64::mul_r64(&mut code.0, RCX);
+            x64::test_rr(&mut (&mut code.0, alloc), true, RDX, RDX);
+            x64::setcc_zext(&mut code.0, Cc::Ne, R10);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, R11, R10);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, R8, RAX);
+            x64::setcc_zext(&mut code.0, Cc::B, R10);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, R11, R10);
             // 4. `a0 * b0` -> `RAX=lo`, `RDX=(a0*b0)_hi + R8` with carry check.
-            x64::mov_rr(&mut code, true, RAX, RDI);
-            x64::mul_r64(&mut code, RCX);
-            x64::alu_rr(&mut code, true, 0x01, RDX, R8);
-            x64::setcc_zext(&mut code, Cc::B, R10);
-            x64::alu_rr(&mut code, true, 0x09, R11, R10);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, RDI);
+            x64::mul_r64(&mut code.0, RCX);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, RDX, R8);
+            x64::setcc_zext(&mut code.0, Cc::B, R10);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, R11, R10);
 
             if signed {
                 // Restore product sign: `RAX:RDX = (RAX:RDX ^ R9) - R9`.
-                x64::alu_rr(&mut code, true, 0x31, RAX, R9);
-                x64::alu_rr(&mut code, true, 0x31, RDX, R9);
-                x64::alu_rr(&mut code, true, 0x29, RAX, R9);
-                x64::sbb_rr(&mut code, RDX, R9);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x31, RAX, R9);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x31, RDX, R9);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x29, RAX, R9);
+                x64::sbb_rr(&mut code.0, RDX, R9);
                 // Signed overflow if result != 0 and sign(result) != expected sign (`R9`).
-                x64::mov_rr(&mut code, true, R10, RDX);
-                x64::alu_rr(&mut code, true, 0x31, R10, R9);
-                x64::shift_ri(&mut code, true, 5, R10, 63);
-                x64::mov_rr(&mut code, true, RDI, RAX);
-                x64::alu_rr(&mut code, true, 0x09, RDI, RDX);
-                x64::test_rr(&mut code, true, RDI, RDI);
-                x64::setcc_zext(&mut code, Cc::Ne, RDI);
-                x64::alu_rr(&mut code, true, 0x21, R10, RDI);
-                x64::alu_rr(&mut code, true, 0x09, R11, R10);
+                x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RDX);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x31, R10, R9);
+                x64::shift_ri(&mut code.0, true, 5, R10, 63);
+                x64::mov_rr(&mut (&mut code.0, alloc), true, RDI, RAX);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, RDI, RDX);
+                x64::test_rr(&mut (&mut code.0, alloc), true, RDI, RDI);
+                x64::setcc_zext(&mut code.0, Cc::Ne, RDI);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, R10, RDI);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, R11, R10);
             }
 
-            let adj_base = spill_base.wrapping_add(if frame_reg == RBP { 0 } else { sp_adj });
-            x64::store_disp(&mut code, 8, RAX, frame_reg, spill_off(adj_base, base_slot));
-            x64::store_disp(&mut code, 8, RDX, frame_reg, spill_off(adj_base, base_slot + 1));
-            x64::store_disp(&mut code, 8, R11, frame_reg, spill_off(adj_base, base_slot + 2));
+            x64::store_disp(&mut (&mut code.0, alloc), 8, RAX, frame_reg, ctx.adjusted_spill(base_slot, sp_adj)?);
+            x64::store_disp(&mut (&mut code.0, alloc), 8, RDX, frame_reg, ctx.adjusted_spill(base_slot + 1, sp_adj)?);
+            x64::store_disp(&mut (&mut code.0, alloc), 8, R11, frame_reg, ctx.adjusted_spill(base_slot + 2, sp_adj)?);
             for &r in saved_regs.iter().rev() {
-                x64::pop_r64(&mut code, r);
+                x64::pop_r64(&mut (&mut code.0, alloc), r);
             }
         }
         return Ok((code, true));
@@ -5567,16 +6084,16 @@ fn emit_x64_i128_inst<'a>(
         return Ok((code, false));
     }
 
-    let load_into = |buf: &mut Vec<u8, Alloc<'a>>, v, hi, dst, adj| -> Result<(), TierError> {
+    let load_into = |buf: &mut cap::Vec<u8>, v, hi, dst, adj| -> Result<(), TierError> {
         let src = ctx.load_pair_half(buf, v, hi, dst, adj)?;
         copy_gpr(buf, true, dst, src);
         Ok(())
     };
-    let load_scratch = |buf: &mut Vec<u8, Alloc<'a>>, v, adj| {
+    let load_scratch = |buf: &mut cap::Vec<u8>, v, adj| {
         load_into(buf, v, false, R10, adj)?;
         load_into(buf, v, true, R11, adj)
     };
-    let copy_pair = |buf: &mut Vec<u8, Alloc<'a>>, v| -> Result<(), TierError> {
+    let copy_pair = |buf: &mut cap::Vec<u8>, v| -> Result<(), TierError> {
         let lo = ctx.load_pair_half(buf, v, false, R10, 0)?;
         let hi = ctx.load_pair_half(buf, v, true, R11, 0)?;
         ctx.store_pair_from_scratch(buf, dst_loc, lo, hi);
@@ -5590,9 +6107,9 @@ fn emit_x64_i128_inst<'a>(
         }
         Op::Param => {}
         Op::Uninit => {
-            x64::mov_imm64(&mut code, R10, 0);
-            x64::mov_imm64(&mut code, R11, 0);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            x64::mov_imm64(&mut code.0, R10, 0);
+            x64::mov_imm64(&mut code.0, R11, 0);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Iconst | Op::IconstWide => {
             let (lo, hi) = extract_const_i128(&view, inst).ok_or(TierError::Refused {
@@ -5601,39 +6118,47 @@ fn emit_x64_i128_inst<'a>(
                 what: "invalid x86-64 i128 constant",
             })?;
             if let X64Loc::GprPair(d_lo, d_hi) = dst_loc {
-                x64::mov_imm64(&mut code, d_lo, lo);
-                x64::mov_imm64(&mut code, d_hi, hi);
+                x64::mov_imm64(&mut code.0, d_lo, lo);
+                x64::mov_imm64(&mut code.0, d_hi, hi);
             } else if let X64Loc::PairSpill(s0, s1) = dst_loc {
                 for (value, slot) in [(lo, s0), (hi, s1)] {
-                    x64::mov_imm64(&mut code, R10, value);
-                    x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, slot));
+                    x64::mov_imm64(&mut code.0, R10, value);
+                    x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, slot));
                 }
             }
         }
-        Op::Freeze => copy_pair(&mut code, at_u32(view.data, inst))?,
+        Op::Freeze | Op::Bitcast => copy_pair(&mut code.0, at_u32(view.data, inst))?,
         Op::Load => {
-            let (base_reg, off, off_hi) = mem_disp(&mut code)?;
-            x64::load_disp(&mut code, 8, R10, base_reg, off);
-            x64::load_disp(&mut code, 8, R11, base_reg, off_hi);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            if view.flags(inst).contains(Flags::VOLATILE) {
+                let (base, off) = ctx.mem_base_disp(&mut code.0, inst, op)?;
+                x64::movdqu_load(&mut (&mut code.0, alloc), XMM14, base, off);
+                x64::mov_xmm_to_gpr(&mut code.0, true, R10, XMM14);
+                x64::psrldq(&mut code.0, XMM14, 8);
+                x64::mov_xmm_to_gpr(&mut code.0, true, R11, XMM14);
+            } else {
+                let (base_reg, off, off_hi) = mem_disp(&mut code.0)?;
+                x64::load_disp(&mut (&mut code.0, alloc), 8, R10, base_reg, off);
+                x64::load_disp(&mut (&mut code.0, alloc), 8, R11, base_reg, off_hi);
+            }
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Add | Op::Sub => {
             let (lhs, rhs) = ctx.binary_args(inst);
             let is_sub = op == Op::Sub;
-            ctx.emit_i128_add_sub(&mut code, lhs, rhs, is_sub)?;
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            ctx.emit_i128_add_sub(&mut code.0, lhs, rhs, is_sub)?;
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Neg | Op::Not => {
-            load_scratch(&mut code, at_u32(view.data, inst), 0)?;
+            load_scratch(&mut code.0, at_u32(view.data, inst), 0)?;
             if op == Op::Neg {
-                x64::neg_r(&mut code, true, R10);
-                x64::adc_ri(&mut code, R11, 0);
-                x64::neg_r(&mut code, true, R11);
+                x64::neg_r(&mut code.0, true, R10);
+                x64::adc_ri(&mut code.0, R11, 0);
+                x64::neg_r(&mut code.0, true, R11);
             } else {
-                x64::not_r(&mut code, true, R10);
-                x64::not_r(&mut code, true, R11);
+                x64::not_r(&mut code.0, true, R10);
+                x64::not_r(&mut code.0, true, R11);
             }
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::And | Op::Or | Op::Xor => {
             let (lhs, rhs) = ctx.binary_args(inst);
@@ -5641,13 +6166,13 @@ fn emit_x64_i128_inst<'a>(
             // `dst_loc` is guaranteed disjoint from live operands at `inst` (`active.end >= inst`),
             // so we write `lo` first and reuse `R10`/`R11` cleanly for `hi`.
             for hi in [false, true] {
-                load_into(&mut code, lhs, hi, R10, 0)?;
-                let b = ctx.load_pair_half(&mut code, rhs, hi, R11, 0)?;
-                x64::alu_rr(&mut code, true, opc, R10, b);
+                load_into(&mut code.0, lhs, hi, R10, 0)?;
+                let b = ctx.load_pair_half(&mut code.0, rhs, hi, R11, 0)?;
+                x64::alu_rr(&mut (&mut code.0, alloc), true, opc, R10, b);
                 if let X64Loc::GprPair(lo_reg, hi_reg) = dst_loc {
-                    x64::mov_rr(&mut code, true, if hi { hi_reg } else { lo_reg }, R10);
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, if hi { hi_reg } else { lo_reg }, R10);
                 } else if let X64Loc::PairSpill(s0, s1) = dst_loc {
-                    x64::store_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, if hi { s1 } else { s0 }));
+                    x64::store_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, if hi { s1 } else { s0 }));
                 }
             }
         }
@@ -5656,40 +6181,40 @@ fn emit_x64_i128_inst<'a>(
             let save_rax = !matches!(dst_loc, X64Loc::GprPair(d0, d1) if d0 == RAX || d1 == RAX);
             let save_rdx = !matches!(dst_loc, X64Loc::GprPair(d0, d1) if d0 == RDX || d1 == RDX);
             if save_rax {
-                x64::push_r64(&mut code, RAX);
+                x64::push_r64(&mut (&mut code.0, alloc), RAX);
             }
             if save_rdx {
-                x64::push_r64(&mut code, RDX);
+                x64::push_r64(&mut (&mut code.0, alloc), RDX);
             }
             let rdx_saved = if save_rdx { Some(0i32) } else { None };
             let rax_saved = if save_rax { Some(if save_rdx { 8i32 } else { 0i32 }) } else { None };
             let sp_adj = (if save_rax { 8i32 } else { 0i32 }) + (if save_rdx { 8i32 } else { 0i32 });
-            let load_saved = |buf: &mut Vec<u8, Alloc<'a>>, v, hi, scratch| {
+            let load_saved = |buf: &mut cap::Vec<u8>, v, hi, scratch| {
                 load_saved_x64_half(ctx, buf, v, hi, scratch, sp_adj, |reg| {
                     if reg == RAX { rax_saved } else if reg == RDX { rdx_saved } else { None }
                 })
             };
             // `(hi_prod:lo_prod) = a_lo * b_lo`, then `hi = hi_prod + a_lo*b_hi + a_hi*b_lo`.
-            let r_alo = load_saved(&mut code, lhs, false, R10)?;
-            x64::mov_rr(&mut code, true, RAX, r_alo);
-            let r_blo = load_saved(&mut code, rhs, false, R11)?;
-            x64::mul_r64(&mut code, r_blo);
+            let r_alo = load_saved(&mut code.0, lhs, false, R10)?;
+            x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, r_alo);
+            let r_blo = load_saved(&mut code.0, rhs, false, R11)?;
+            x64::mul_r64(&mut code.0, r_blo);
             for hi in [false, true] {
-                let a = load_saved(&mut code, lhs, hi, R10)?;
-                copy_gpr(&mut code, true, R10, a);
-                let b = load_saved(&mut code, rhs, !hi, R11)?;
-                x64::imul_rr(&mut code, true, R10, b);
-                x64::alu_rr(&mut code, true, 0x01, RDX, R10);
+                let a = load_saved(&mut code.0, lhs, hi, R10)?;
+                copy_gpr(&mut code.0, true, R10, a);
+                let b = load_saved(&mut code.0, rhs, !hi, R11)?;
+                x64::imul_rr(&mut code.0, true, R10, b);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, RDX, R10);
             }
-            x64::mov_rr(&mut code, true, R10, RAX);
-            x64::mov_rr(&mut code, true, R11, RDX);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RAX);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, R11, RDX);
             if save_rdx {
-                x64::pop_r64(&mut code, RDX);
+                x64::pop_r64(&mut (&mut code.0, alloc), RDX);
             }
             if save_rax {
-                x64::pop_r64(&mut code, RAX);
+                x64::pop_r64(&mut (&mut code.0, alloc), RAX);
             }
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Shl | Op::Lshr | Op::Ashr => {
             let (lhs, rhs) = ctx.binary_args(inst);
@@ -5705,143 +6230,143 @@ fn emit_x64_i128_inst<'a>(
             if let Some((k_lo, _)) = extract_const_i128(&view, to_idx(rhs)) {
                 let sh = u8_of(k_lo & 127);
                 if sh == 0 {
-                    copy_pair(&mut code, lhs)?;
+                    copy_pair(&mut code.0, lhs)?;
                     return Ok((code, true));
                 }
                 if sh < 64 {
-                    load_scratch(&mut code, lhs, 0)?;
+                    load_scratch(&mut code.0, lhs, 0)?;
                     if left {
-                        x64::shld_ri(&mut code, cross, edge, sh);
+                        x64::shld_ri(&mut code.0, cross, edge, sh);
                     } else {
-                        x64::shrd_ri(&mut code, cross, edge, sh);
+                        x64::shrd_ri(&mut code.0, cross, edge, sh);
                     }
-                    x64::shift_ri(&mut code, true, ext, edge, sh);
+                    x64::shift_ri(&mut code.0, true, ext, edge, sh);
                 } else {
                     let rem = sh - 64;
-                    load_into(&mut code, lhs, !left, cross, 0)?;
+                    load_into(&mut code.0, lhs, !left, cross, 0)?;
                     if op == Op::Ashr {
-                        x64::mov_rr(&mut code, true, edge, cross);
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, edge, cross);
                     }
                     if rem > 0 {
-                        x64::shift_ri(&mut code, true, ext, cross, rem);
+                        x64::shift_ri(&mut code.0, true, ext, cross, rem);
                     }
                     if op == Op::Ashr {
-                        x64::shift_ri(&mut code, true, 7, edge, 63);
+                        x64::shift_ri(&mut code.0, true, 7, edge, 63);
                     } else {
-                        x64::mov_imm64(&mut code, edge, 0);
+                        x64::mov_imm64(&mut code.0, edge, 0);
                     }
                 }
             } else {
                 // Dynamic shift by `rhs_lo & 127` in `CL`: `shld`/`shrd` + `test ecx, 64` + `cmovnz`!
                 let save_rcx = !matches!(dst_loc, X64Loc::GprPair(d0, d1) if d0 == RCX || d1 == RCX);
                 if save_rcx {
-                    x64::push_r64(&mut code, RCX);
+                    x64::push_r64(&mut (&mut code.0, alloc), RCX);
                 }
                 let sp_adj = if save_rcx { 8i32 } else { 0i32 };
                 // Load `lhs` BEFORE touching `RCX` in case either half of `lhs` lives in `RCX`!
-                load_scratch(&mut code, lhs, sp_adj)?;
-                let r_sh = ctx.load_pair_half(&mut code, rhs, false, RCX, sp_adj)?;
-                copy_gpr(&mut code, false, RCX, r_sh);
+                load_scratch(&mut code.0, lhs, sp_adj)?;
+                let r_sh = ctx.load_pair_half(&mut code.0, rhs, false, RCX, sp_adj)?;
+                copy_gpr(&mut code.0, false, RCX, r_sh);
                 if left {
-                    x64::shld_cl(&mut code, cross, edge);
+                    x64::shld_cl(&mut code.0, cross, edge);
                 } else {
-                    x64::shrd_cl(&mut code, cross, edge);
+                    x64::shrd_cl(&mut code.0, cross, edge);
                 }
-                x64::shift_cl(&mut code, true, ext, edge);
-                x64::test_ri(&mut code, false, RCX, 64);
-                x64::cmovcc(&mut code, true, Cc::Ne, cross, edge);
-                let skip = x64::jcc_rel32(&mut code, Cc::E);
+                x64::shift_cl(&mut code.0, true, ext, edge);
+                x64::test_ri(&mut code.0, false, RCX, 64);
+                x64::cmovcc(&mut code.0, true, Cc::Ne, cross, edge);
+                let skip = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
                 if op == Op::Ashr {
-                    x64::shift_ri(&mut code, true, 7, edge, 63);
+                    x64::shift_ri(&mut code.0, true, 7, edge, 63);
                 } else {
-                    x64::mov_imm64(&mut code, edge, 0);
+                    x64::mov_imm64(&mut code.0, edge, 0);
                 }
-                patch_here(&mut code, skip);
+                patch_here(code.as_mut_slice(), skip)?;
                 if save_rcx {
-                    x64::pop_r64(&mut code, RCX);
+                    x64::pop_r64(&mut (&mut code.0, alloc), RCX);
                 }
             }
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Rotl | Op::Rotr => {
             let (lhs, rhs) = ctx.binary_args(inst);
-            x64::push_r64(&mut code, RCX);
-            x64::push_r64(&mut code, RAX);
-            let lo = ctx.load_pair_half(&mut code, lhs, false, R10, 16)?;
-            let hi = ctx.load_pair_half(&mut code, lhs, true, R11, 16)?;
-            copy_gpr(&mut code, true, R10, lo);
-            copy_gpr(&mut code, true, R11, hi);
-            let count = ctx.load_pair_half(&mut code, rhs, false, RCX, 16)?;
-            copy_gpr(&mut code, false, RCX, count);
+            x64::push_r64(&mut (&mut code.0, alloc), RCX);
+            x64::push_r64(&mut (&mut code.0, alloc), RAX);
+            let lo = ctx.load_pair_half(&mut code.0, lhs, false, R10, 16)?;
+            let hi = ctx.load_pair_half(&mut code.0, lhs, true, R11, 16)?;
+            copy_gpr(&mut code.0, true, R10, lo);
+            copy_gpr(&mut code.0, true, R11, hi);
+            let count = ctx.load_pair_half(&mut code.0, rhs, false, RCX, 16)?;
+            copy_gpr(&mut code.0, false, RCX, count);
             // SHLD/SHRD mask CL to six bits. Bit six swaps the two halves.
-            x64::test_ri(&mut code, false, RCX, 64);
-            let skip_swap = x64::jcc_rel32(&mut code, Cc::E);
-            x64::xchg_rr(&mut code, true, R10, R11);
-            patch_here(&mut code, skip_swap);
-            x64::mov_rr(&mut code, true, RAX, R10);
+            x64::test_ri(&mut code.0, false, RCX, 64);
+            let skip_swap = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
+            x64::xchg_rr(&mut (&mut code.0, alloc), true, R10, R11);
+            patch_here(code.as_mut_slice(), skip_swap)?;
+            x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, R10);
             if op == Op::Rotl {
-                x64::shld_cl(&mut code, R10, R11);
-                x64::shld_cl(&mut code, R11, RAX);
+                x64::shld_cl(&mut code.0, R10, R11);
+                x64::shld_cl(&mut code.0, R11, RAX);
             } else {
-                x64::shrd_cl(&mut code, R10, R11);
-                x64::shrd_cl(&mut code, R11, RAX);
+                x64::shrd_cl(&mut code.0, R10, R11);
+                x64::shrd_cl(&mut code.0, R11, RAX);
             }
-            x64::pop_r64(&mut code, RAX);
-            x64::pop_r64(&mut code, RCX);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            x64::pop_r64(&mut (&mut code.0, alloc), RAX);
+            x64::pop_r64(&mut (&mut code.0, alloc), RCX);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Zext => {
             let src_v = at_u32(view.data, inst);
             let src_bits = ty_at(view.tys, to_idx(src_v)).bits(64);
-            let rs = ctx.load_gpr(&mut code, src_v, R10)?;
-            copy_gpr(&mut code, true, R10, rs);
+            let rs = ctx.load_gpr(&mut code.0, src_v, R10)?;
+            copy_gpr(&mut code.0, true, R10, rs);
             if src_bits < 64 {
-                X64EmitCtx::narrow_x64(&mut code, R10, src_bits);
+                X64EmitCtx::narrow_x64(&mut code.0, R10, src_bits);
             }
-            x64::mov_imm64(&mut code, R11, 0);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            x64::mov_imm64(&mut code.0, R11, 0);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Sext => {
             let src_v = at_u32(view.data, inst);
             let src_bits = ty_at(view.tys, to_idx(src_v)).bits(64);
-            let rs = ctx.load_gpr(&mut code, src_v, R10)?;
+            let rs = ctx.load_gpr(&mut code.0, src_v, R10)?;
             match src_bits {
                 1 => {
-                    copy_gpr(&mut code, false, R10, rs);
-                    x64::alu_ri(&mut code, false, 4, R10, 1);
-                    x64::neg_r(&mut code, true, R10);
+                    copy_gpr(&mut code.0, false, R10, rs);
+                    x64::alu_ri(&mut (&mut code.0, alloc), false, 4, R10, 1);
+                    x64::neg_r(&mut code.0, true, R10);
                 }
-                8 => x64::movsx_b(&mut code, R10, rs),
-                16 => x64::movsx_w(&mut code, R10, rs),
-                32 => x64::movsxd(&mut code, R10, rs),
+                8 => x64::movsx_b(&mut code.0, R10, rs),
+                16 => x64::movsx_w(&mut code.0, R10, rs),
+                32 => x64::movsxd(&mut code.0, R10, rs),
                 _ => {
-                    copy_gpr(&mut code, true, R10, rs);
+                    copy_gpr(&mut code.0, true, R10, rs);
                 }
             }
-            x64::mov_rr(&mut code, true, R11, R10);
-            x64::shift_ri(&mut code, true, 7, R11, 63);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, R11, R10);
+            x64::shift_ri(&mut code.0, true, 7, R11, 63);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
             let (lhs, rhs) = ctx.binary_args(inst);
-            ctx.emit_i128_args(&mut code, gpr_moves, &[(lhs, RDI, RSI), (rhs, RDX, RCX)])?;
+            ctx.emit_i128_args(&mut code.0, gpr_moves, &[(lhs, RDI, RSI), (rhs, RDX, RCX)])?;
             // 1. Divisor-is-zero trap (`(RDX | RCX) == 0 -> ud2`).
-            x64::mov_rr(&mut code, true, R10, RDX);
-            x64::alu_rr(&mut code, true, 0x09, R10, RCX);
-            x64::jcc_rel8(&mut code, Cc::Ne, 2);
-            emit_x64_intrinsic_trap(&mut code, out, None)?;
+            x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RDX);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, R10, RCX);
+            x64::jcc_rel8(&mut code.0, Cc::Ne, 2);
+            emit_x64_intrinsic_trap(&mut code.0, out, None)?;
             // 2. Signed `i128::MIN / -1` overflow trap (`Sdiv` only; `Srem` of `MIN % -1` is 0).
             if op == Op::Sdiv {
-                x64::mov_rr(&mut code, true, R10, RDX);
-                x64::alu_rr(&mut code, true, 0x21, R10, RCX);
-                x64::alu_ri(&mut code, true, 7, R10, -1);
-                let skip_ovf = x64::jcc_rel32(&mut code, Cc::Ne);
-                x64::mov_imm64(&mut code, R10, 1u64 << 63);
-                x64::alu_rr(&mut code, true, 0x31, R10, RSI);
-                x64::alu_rr(&mut code, true, 0x09, R10, RDI);
-                x64::jcc_rel8(&mut code, Cc::Ne, 2);
-                emit_x64_intrinsic_trap(&mut code, out, None)?;
-                patch_here(&mut code, skip_ovf);
+                x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RDX);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, R10, RCX);
+                x64::alu_ri(&mut (&mut code.0, alloc), true, 7, R10, -1);
+                let skip_ovf = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                x64::mov_imm64(&mut code.0, R10, 1u64 << 63);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x31, R10, RSI);
+                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, R10, RDI);
+                x64::jcc_rel8(&mut code.0, Cc::Ne, 2);
+                emit_x64_intrinsic_trap(&mut code.0, out, None)?;
+                patch_here(code.as_mut_slice(), skip_ovf)?;
             }
             let rname = match (matches!(op, Op::Sdiv | Op::Srem), matches!(op, Op::Urem | Op::Srem)) {
                 (false, false) => "__udivti3",
@@ -5849,51 +6374,51 @@ fn emit_x64_i128_inst<'a>(
                 (true, false) => "__divti3",
                 (true, true) => "__modti3",
             };
-            ctx.emit_runtime_call(&mut code, out, rname, ctx.has_landing);
-            ctx.store_i128_result(&mut code, gpr_moves, dst_loc);
+            ctx.emit_runtime_call(&mut code.0, out, rname, ctx.record_continue);
+            ctx.store_i128_result(&mut code.0, gpr_moves, dst_loc)?;
         }
         Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
             let (lhs, rhs) = ctx.binary_args(inst);
             let is_sub = matches!(op, Op::UsubSat | Op::SsubSat);
-            ctx.emit_i128_add_sub(&mut code, lhs, rhs, is_sub)?;
+            ctx.emit_i128_add_sub(&mut code.0, lhs, rhs, is_sub)?;
             if matches!(op, Op::UaddSat | Op::UsubSat) {
-                let done = x64::jcc_rel32(&mut code, Cc::Ae);
+                let done = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ae);
                 let limit = if is_sub { 0 } else { u64::MAX };
-                x64::mov_imm64(&mut code, R10, limit);
-                x64::mov_imm64(&mut code, R11, limit);
-                patch_here(&mut code, done);
+                x64::mov_imm64(&mut code.0, R10, limit);
+                x64::mov_imm64(&mut code.0, R11, limit);
+                patch_here(code.as_mut_slice(), done)?;
             } else {
-                let no_ovf = x64::jcc_rel32(&mut code, Cc::No);
+                let no_ovf = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::No);
                 // Signed overflow: SF==1 means wrapped negative => positive overflow => i128::MAX.
-                let to_pos = x64::jcc_rel32(&mut code, Cc::S);
-                x64::mov_imm64(&mut code, R10, 0);
-                x64::mov_imm64(&mut code, R11, 1u64 << 63);
-                let to_done = x64::jmp_rel32(&mut code);
-                patch_here(&mut code, to_pos);
-                x64::mov_imm64(&mut code, R10, u64::MAX);
-                x64::mov_imm64(&mut code, R11, i64::MAX.cast_unsigned());
-                patch_here(&mut code, no_ovf);
-                patch_here(&mut code, to_done);
+                let to_pos = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::S);
+                x64::mov_imm64(&mut code.0, R10, 0);
+                x64::mov_imm64(&mut code.0, R11, 1u64 << 63);
+                let to_done = x64::jmp_rel32(&mut (&mut code.0, alloc));
+                patch_here(code.as_mut_slice(), to_pos)?;
+                x64::mov_imm64(&mut code.0, R10, u64::MAX);
+                x64::mov_imm64(&mut code.0, R11, i64::MAX.cast_unsigned());
+                patch_here(code.as_mut_slice(), no_ovf)?;
+                patch_here(code.as_mut_slice(), to_done)?;
             }
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Bswap => {
             let src_v = at_u32(view.data, inst);
-            load_into(&mut code, src_v, true, R10, 0)?;
-            load_into(&mut code, src_v, false, R11, 0)?;
-            x64::bswap(&mut code, true, R10);
-            x64::bswap(&mut code, true, R11);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            load_into(&mut code.0, src_v, true, R10, 0)?;
+            load_into(&mut code.0, src_v, false, R11, 0)?;
+            x64::bswap(&mut code.0, true, R10);
+            x64::bswap(&mut code.0, true, R11);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Bitrev => {
             let src_v = at_u32(view.data, inst);
-            x64::push_r64(&mut code, RAX);
-            x64::push_r64(&mut code, RCX);
+            x64::push_r64(&mut (&mut code.0, alloc), RAX);
+            x64::push_r64(&mut (&mut code.0, alloc), RCX);
             for (hi, dst) in [(true, RCX), (false, RAX)] {
-                let src = load_saved_x64_half(ctx, &mut code, src_v, hi, dst, 16, |reg| {
+                let src = load_saved_x64_half(ctx, &mut code.0, src_v, hi, dst, 16, |reg| {
                     if reg == RCX { Some(0) } else if reg == RAX { Some(8) } else { None }
                 })?;
-                copy_gpr(&mut code, true, dst, src);
+                copy_gpr(&mut code.0, true, dst, src);
             }
             for reg in [RCX, RAX] {
                 for (mask, sh) in [
@@ -5901,21 +6426,21 @@ fn emit_x64_i128_inst<'a>(
                     (0x3333_3333_3333_3333u64, 2u8),
                     (0x0f0f_0f0f_0f0f_0f0fu64, 4u8),
                 ] {
-                    x64::mov_imm64(&mut code, R10, mask);
-                    x64::mov_rr(&mut code, true, R11, reg);
-                    x64::alu_rr(&mut code, true, 0x21, reg, R10);
-                    x64::shift_ri(&mut code, true, 4, reg, sh);
-                    x64::shift_ri(&mut code, true, 5, R11, sh);
-                    x64::alu_rr(&mut code, true, 0x21, R11, R10);
-                    x64::alu_rr(&mut code, true, 0x09, reg, R11);
+                    x64::mov_imm64(&mut code.0, R10, mask);
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, R11, reg);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, reg, R10);
+                    x64::shift_ri(&mut code.0, true, 4, reg, sh);
+                    x64::shift_ri(&mut code.0, true, 5, R11, sh);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, R11, R10);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, reg, R11);
                 }
-                x64::bswap(&mut code, true, reg);
+                x64::bswap(&mut code.0, true, reg);
             }
-            x64::mov_rr(&mut code, true, R10, RCX);
-            x64::mov_rr(&mut code, true, R11, RAX);
-            x64::pop_r64(&mut code, RCX);
-            x64::pop_r64(&mut code, RAX);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RCX);
+            x64::mov_rr(&mut (&mut code.0, alloc), true, R11, RAX);
+            x64::pop_r64(&mut (&mut code.0, alloc), RCX);
+            x64::pop_r64(&mut (&mut code.0, alloc), RAX);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Project => {
             let at = to_idx(at_u32(view.data, inst));
@@ -5927,150 +6452,101 @@ fn emit_x64_i128_inst<'a>(
                     what: "unexpected x64 i128 project source",
                 });
             };
-            x64::load_disp(&mut code, 8, R10, frame_reg, spill_off(spill_base, base_slot));
-            x64::load_disp(&mut code, 8, R11, frame_reg, spill_off(spill_base, base_slot + 1));
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            x64::load_disp(&mut (&mut code.0, alloc), 8, R10, frame_reg, spill_off(spill_base, base_slot));
+            x64::load_disp(&mut (&mut code.0, alloc), 8, R11, frame_reg, spill_off(spill_base, base_slot + 1));
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::FptoSi | Op::FptoUi => {
-            const F64_2_128: u64 = (1023 + 128) << 52;
-            const F64_2_127: u64 = (1023 + 127) << 52;
-            const F64_NEG_2_127: u64 = (1 << 63) | F64_2_127;
-            const F64_NEG_1: u64 = (1 << 63) | (1023 << 52);
-            const F32_INF: u64 = 0xff << 23;
-            const F32_2_127: u64 = (127 + 127) << 23;
-            const F32_NEG_2_127: u64 = (1 << 31) | F32_2_127;
-            const F32_NEG_1: u64 = (1 << 31) | (127 << 23);
-
             let src_v = at_u32(view.data, inst);
             let double = is_fp_ty(ty_at(view.tys, to_idx(src_v))).ok_or(TierError::Refused {
                 tier: TIER,
                 inst: Some(u32_of(inst)),
                 what: "non-fp x64 i128 fp-to-int",
             })?;
-            let vs = ctx.load_xmm(&mut code, src_v, double, 0)?;
-            copy_fp(&mut code, double, 0, vs);
-            let rname = match (op == Op::FptoSi, double) {
-                (true, true) => "__fixdfti",
-                (false, true) => "__fixunsdfti",
-                (true, false) => "__fixsfti",
-                (false, false) => "__fixunssfti",
-            };
-            let branch_at = |buf: &mut Vec<u8, Alloc<'a>>, bound: u64, cc: Cc| {
-                x64::mov_imm64(buf, R10, bound);
-                x64::mov_gpr_to_xmm(buf, double, XMM14, R10);
-                x64::ucomis(buf, double, 0, XMM14);
-                x64::jcc_rel32(buf, cc)
-            };
-            let signed = op == Op::FptoSi;
-            let (to_zero, to_max, to_min) = if signed {
-                // NaN, x >= 2^127, x < -2^127.
-                x64::ucomis(&mut code, double, 0, 0);
-                let zero = x64::jcc_rel32(&mut code, Cc::P);
-                let max = branch_at(&mut code, if double { F64_2_127 } else { F32_2_127 }, Cc::Ae);
-                let min = branch_at(&mut code, if double { F64_NEG_2_127 } else { F32_NEG_2_127 }, Cc::B);
-                (zero, max, Some(min))
-            } else {
-                // BE includes unordered (NaN) and x <= -1.0. For f32 the upper bound is +inf.
-                let zero = branch_at(&mut code, if double { F64_NEG_1 } else { F32_NEG_1 }, Cc::Be);
-                let max = branch_at(&mut code, if double { F64_2_128 } else { F32_INF }, Cc::Ae);
-                (zero, max, None)
-            };
-            ctx.emit_runtime_call(&mut code, out, rname, ctx.has_landing);
-            let after_call = x64::jmp_rel32(&mut code);
-            patch_here(&mut code, to_zero);
-            x64::mov_imm64(&mut code, RAX, 0);
-            x64::mov_imm64(&mut code, RDX, 0);
-            let after_zero = x64::jmp_rel32(&mut code);
-            patch_here(&mut code, to_max);
-            x64::mov_imm64(&mut code, RAX, u64::MAX);
-            x64::mov_imm64(&mut code, RDX, if signed { u64::MAX >> 1 } else { u64::MAX });
-            if let Some(min) = to_min {
-                let after_max = x64::jmp_rel32(&mut code);
-                patch_here(&mut code, min);
-                x64::mov_imm64(&mut code, RAX, 0);
-                x64::mov_imm64(&mut code, RDX, 1u64 << 63);
-                patch_here(&mut code, after_max);
-            }
-            patch_here(&mut code, after_call);
-            patch_here(&mut code, after_zero);
-            ctx.store_i128_result(&mut code, gpr_moves, dst_loc);
+            let vs = ctx.load_xmm(&mut code.0, src_v, double, 0)?;
+            copy_fp(&mut code.0, double, 0, vs);
+            crate::lower_shared::emit_x64_fp_to_i128(
+                &mut code.0, op == Op::FptoSi, double,
+                |buf, name| ctx.emit_runtime_call(buf, out, name, ctx.record_continue),
+            )?;
+            ctx.store_i128_result(&mut code.0, gpr_moves, dst_loc)?;
         }
         Op::Clz | Op::Ctz => {
             let src_v = at_u32(view.data, inst);
             let leading = op == Op::Clz;
-            let count_half = |buf: &mut Vec<u8, Alloc<'a>>, second: bool| -> Result<usize, TierError> {
+            let count_half = |buf: &mut cap::Vec<u8>, second: bool| -> Result<usize, TierError> {
                 let reg = ctx.load_pair_half(buf, src_v, leading != second, R10, 0)?;
-                x64::test_rr(buf, true, reg, reg);
-                let zero = x64::jcc_rel32(buf, Cc::E);
+                x64::test_rr(&mut (&mut *buf, alloc), true, reg, reg);
+                let zero = x64::jcc_rel32(&mut (&mut *buf, alloc), Cc::E);
                 if leading {
                     x64::bsr(buf, true, R10, reg);
-                    x64::alu_ri(buf, true, 6, R10, 63);
+                    x64::alu_ri(&mut (&mut *buf, alloc), true, 6, R10, 63);
                 } else {
                     x64::bsf(buf, true, R10, reg);
                 }
                 if second {
-                    x64::alu_ri(buf, true, 0, R10, 64);
+                    x64::alu_ri(&mut (&mut *buf, alloc), true, 0, R10, 64);
                 }
-                let done = x64::jmp_rel32(buf);
-                patch_here(buf, zero);
+                let done = x64::jmp_rel32(&mut (&mut *buf, alloc));
+                patch_here(buf, zero)?;
                 Ok(done)
             };
-            let first_done = count_half(&mut code, false)?;
-            let second_done = count_half(&mut code, true)?;
-            x64::mov_imm64(&mut code, R10, 128);
-            patch_here(&mut code, first_done);
-            patch_here(&mut code, second_done);
-            x64::mov_imm64(&mut code, R11, 0);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            let first_done = count_half(&mut code.0, false)?;
+            let second_done = count_half(&mut code.0, true)?;
+            x64::mov_imm64(&mut code.0, R10, 128);
+            patch_here(code.as_mut_slice(), first_done)?;
+            patch_here(code.as_mut_slice(), second_done)?;
+            x64::mov_imm64(&mut code.0, R11, 0);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Popcnt => {
             let src_v = at_u32(view.data, inst);
-            let r_lo = ctx.load_pair_half(&mut code, src_v, false, R10, 0)?;
+            let r_lo = ctx.load_pair_half(&mut code.0, src_v, false, R10, 0)?;
             if ctx.has_avx2 && ctx.has_fma {
-                x64::popcnt(&mut code, true, R10, r_lo);
-                let r_hi = ctx.load_pair_half(&mut code, src_v, true, R11, 0)?;
-                x64::popcnt(&mut code, true, R11, r_hi);
+                x64::popcnt(&mut code.0, true, R10, r_lo);
+                let r_hi = ctx.load_pair_half(&mut code.0, src_v, true, R11, 0)?;
+                x64::popcnt(&mut code.0, true, R11, r_hi);
             } else {
-                emit_scalar_count(&mut code, op, 64, R10, r_lo, false);
-                x64::push_r64(&mut code, R10);
-                let r_hi = ctx.load_pair_half(&mut code, src_v, true, R10, 8)?;
-                emit_scalar_count(&mut code, op, 64, R10, r_hi, false);
-                x64::pop_r64(&mut code, R11);
+                emit_scalar_count(&mut code.0, op, 64, R10, r_lo, false);
+                x64::push_r64(&mut (&mut code.0, alloc), R10);
+                let r_hi = ctx.load_pair_half(&mut code.0, src_v, true, R10, 8)?;
+                emit_scalar_count(&mut code.0, op, 64, R10, r_hi, false);
+                x64::pop_r64(&mut (&mut code.0, alloc), R11);
             }
-            x64::alu_rr(&mut code, true, 0x01, R10, R11);
-            x64::mov_imm64(&mut code, R11, 0);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, R10, R11);
+            x64::mov_imm64(&mut code.0, R11, 0);
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
             let (a_v, b_v) = ctx.binary_args(inst);
             let min = matches!(op, Op::Smin | Op::Umin);
             let lo_cc = if min { Cc::B } else { Cc::A };
             let hi_cc = if op == Op::Smin { Cc::L } else if op == Op::Smax { Cc::G } else { lo_cc };
-            cmp_half(&mut code, a_v, b_v, true)?;
-            let pick_a_hi = x64::jcc_rel32(&mut code, hi_cc);
-            let pick_b_hi = x64::jcc_rel32(&mut code, Cc::Ne);
-            cmp_half(&mut code, a_v, b_v, false)?;
-            let pick_a_lo = x64::jcc_rel32(&mut code, lo_cc);
-            patch_here(&mut code, pick_b_hi);
-            load_scratch(&mut code, b_v, 0)?;
-            let to_done = x64::jmp_rel32(&mut code);
-            patch_here(&mut code, pick_a_hi);
-            patch_here(&mut code, pick_a_lo);
-            load_scratch(&mut code, a_v, 0)?;
-            patch_here(&mut code, to_done);
-            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            cmp_half(&mut code.0, a_v, b_v, true)?;
+            let pick_a_hi = x64::jcc_rel32(&mut (&mut code.0, alloc), hi_cc);
+            let pick_b_hi = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+            cmp_half(&mut code.0, a_v, b_v, false)?;
+            let pick_a_lo = x64::jcc_rel32(&mut (&mut code.0, alloc), lo_cc);
+            patch_here(code.as_mut_slice(), pick_b_hi)?;
+            load_scratch(&mut code.0, b_v, 0)?;
+            let to_done = x64::jmp_rel32(&mut (&mut code.0, alloc));
+            patch_here(code.as_mut_slice(), pick_a_hi)?;
+            patch_here(code.as_mut_slice(), pick_a_lo)?;
+            load_scratch(&mut code.0, a_v, 0)?;
+            patch_here(code.as_mut_slice(), to_done)?;
+            ctx.store_pair_from_scratch(&mut code.0, dst_loc, R10, R11);
         }
         Op::Select => {
             let at = to_idx(at_u32(view.data, inst));
             let (cv, tv, fv) = (at_u32(view.extra, at), at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
-            let rc = ctx.load_gpr(&mut code, cv, R10)?;
-            x64::test_rr(&mut code, false, rc, rc);
-            let to_false = x64::jcc_rel32(&mut code, Cc::E);
-            copy_pair(&mut code, tv)?;
-            let to_done = x64::jmp_rel32(&mut code);
-            patch_here(&mut code, to_false);
-            copy_pair(&mut code, fv)?;
-            patch_here(&mut code, to_done);
+            let rc = ctx.load_gpr(&mut code.0, cv, R10)?;
+            x64::test_rr(&mut (&mut code.0, alloc), false, rc, rc);
+            let to_false = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
+            copy_pair(&mut code.0, tv)?;
+            let to_done = x64::jmp_rel32(&mut (&mut code.0, alloc));
+            patch_here(code.as_mut_slice(), to_false)?;
+            copy_pair(&mut code.0, fv)?;
+            patch_here(code.as_mut_slice(), to_done)?;
         }
         Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::AsmBr
         | Op::Suspend | Op::Cancelled | Op::GpuDiscard | Op::TargetIntrinsic | Op::Asm | Op::TlsAddr
@@ -6079,7 +6555,7 @@ fn emit_x64_i128_inst<'a>(
         | Op::Gather | Op::Scatter | Op::GpuBarrier | Op::DynAlloca | Op::StackRestore | Op::Fconst
         | Op::FconstWide | Op::Vconst | Op::Null | Op::Umulhi | Op::Smulhi | Op::UaddOverflow
         | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
-        | Op::Icmp | Op::Fcmp | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::UitoFp | Op::SitoFp | Op::Bitcast
+        | Op::Icmp | Op::Fcmp | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::UitoFp | Op::SitoFp
         | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::FminNum | Op::FmaxNum | Op::Fminimum
         | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
         | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAdd | Op::PtrAddr
@@ -6105,10 +6581,10 @@ enum X64ScalarAddr {
 impl X64ScalarAddr {
     fn resolve<'a>(
         ctx: &X64EmitCtx<'_, 'a>,
-        buf: &mut Vec<u8, Alloc<'a>>,
+        buf: &mut cap::Vec<u8>,
         inst: usize,
         op: Op,
-    ) -> Result<Self, TierError> {
+    ) -> Result<Self, TierError> using alloc: Alloc<'_> {
         if let X64Fusion::MemSib { base, idx, scale_log2, .. } = at_fusion(ctx.fusion, inst) {
             let rb = ctx.load_gpr(buf, base, R10)?;
             let ri = ctx.load_gpr(buf, idx, R11)?;
@@ -6119,7 +6595,7 @@ impl X64ScalarAddr {
     }
 
     // Scalar FP and spilled stores need a free scratch register or a base+disp operand.
-    fn base_disp(self, buf: &mut Vec<u8, Alloc<'_>>) -> (XReg, i32) {
+    fn base_disp(self, buf: &mut cap::Vec<u8>) -> (XReg, i32) using alloc: Alloc<'_> {
         match self {
             Self::Disp(base, off) => (base, off),
             Self::Sib(base, idx, scale) => {
@@ -6132,14 +6608,14 @@ impl X64ScalarAddr {
 
 // For len >= 16, overlap the last chunk with its predecessor when necessary.
 // A fill arrives with XMM14 already set, a copy reloads it for each chunk.
-fn emit_x64_bulk_chunks(buf: &mut Vec<u8, Alloc<'_>>, len: usize, dst: XReg, src: Option<XReg>) {
+fn emit_x64_bulk_chunks(buf: &mut cap::Vec<u8>, len: usize, dst: XReg, src: Option<XReg>) using alloc: Alloc<'_> {
     let last = len - 16;
     let mut off = 0usize;
     loop {
         if let Some(base) = src {
-            x64::movdqu_load(buf, XMM14, base, i32_of(off));
+            x64::movdqu_load(&mut (&mut *buf, alloc), XMM14, base, i32_of(off));
         }
-        x64::movdqu_store(buf, XMM14, dst, i32_of(off));
+        x64::movdqu_store(&mut (&mut *buf, alloc), XMM14, dst, i32_of(off));
         if off == last {
             break;
         }
@@ -6150,18 +6626,18 @@ fn emit_x64_bulk_chunks(buf: &mut Vec<u8, Alloc<'_>>, len: usize, dst: XReg, src
 // A flag result always uses a 32-bit move, even when the register already matches.
 fn store_x64_flag_pair<'a>(
     ctx: &X64EmitCtx<'_, 'a>,
-    buf: &mut Vec<u8, Alloc<'a>>,
+    buf: &mut cap::Vec<u8>,
     inst: usize,
     what: &'static str,
-) -> Result<(), TierError> {
+) -> Result<(), TierError> using alloc: Alloc<'_> {
     match at_loc(ctx.loc_of, inst) {
         X64Loc::GprPair(value, flag) => {
-            x64::mov_rr(buf, true, value, R10);
-            x64::mov_rr(buf, false, flag, R11);
+            x64::mov_rr(&mut (&mut *buf, alloc), true, value, R10);
+            x64::mov_rr(&mut (&mut *buf, alloc), false, flag, R11);
         }
         X64Loc::PairSpill(s0, s1) => {
-            x64::store_disp(buf, 8, R10, ctx.frame_reg, spill_off(ctx.spill_base, s0));
-            x64::store_disp(buf, 8, R11, ctx.frame_reg, spill_off(ctx.spill_base, s1));
+            x64::store_disp(&mut (&mut *buf, alloc), 8, R10, ctx.frame_reg, spill_off(ctx.spill_base, s0));
+            x64::store_disp(&mut (&mut *buf, alloc), 8, R11, ctx.frame_reg, spill_off(ctx.spill_base, s1));
         }
         X64Loc::None => {}
         X64Loc::Gpr(_) | X64Loc::Xmm(_) | X64Loc::GprSpill(_) | X64Loc::XmmSpill(_)
@@ -6173,12 +6649,32 @@ fn store_x64_flag_pair<'a>(
     Ok(())
 }
 
-fn x64_alu_bytes(bits: u32) -> u8 {
+fn broadcast_width(vsize: u32, inst: usize) -> Result<x64::OperandWidth, TierError> {
+    match vsize {
+        0 => Ok(x64::OperandWidth::B8),
+        1 => Ok(x64::OperandWidth::B16),
+        2 => Ok(x64::OperandWidth::B32),
+        3 => Ok(x64::OperandWidth::B64),
+        _ => Err(TierError::Refused {
+            tier: TIER,
+            inst: Some(u32_of(inst)),
+            what: "unsupported x86-64 broadcast lane size",
+        }),
+    }
+}
+
+fn x64_alu_width(bits: u32, inst: usize) -> Result<x64::OperandWidth, TierError> {
     match bits {
-        8 => 1,
-        16 => 2,
-        32 => 4,
-        _ => 8,
+        8 => Ok(x64::OperandWidth::B8),
+        16 => Ok(x64::OperandWidth::B16),
+        32 => Ok(x64::OperandWidth::B32),
+        // The i1 min/max path compares zero-extended registers.
+        1 | 64 => Ok(x64::OperandWidth::B64),
+        _ => Err(TierError::Refused {
+            tier: TIER,
+            inst: Some(u32_of(inst)),
+            what: "unsupported x86-64 ALU operand width",
+        }),
     }
 }
 
@@ -6191,7 +6687,7 @@ enum X64IntBin {
 }
 
 impl X64IntBin {
-    fn emit_imm(self, buf: &mut Vec<u8, Alloc<'_>>, w64: bool, rd: XReg, src: XReg, imm: i32) {
+    fn emit_imm(self, buf: &mut cap::Vec<u8>, w64: bool, rd: XReg, src: XReg, imm: i32) using alloc: Alloc<'_> {
         match self {
             Self::Mul => match imm {
                 3 => x64::lea_sib(buf, w64, rd, src, src, 1, 0),
@@ -6207,17 +6703,17 @@ impl X64IntBin {
                         _ => None,
                     };
                     if let Some(off) = disp {
-                        x64::lea_base_disp(buf, w64, rd, src, off);
+                        x64::lea_base_disp(&mut (&mut *buf, alloc), w64, rd, src, off);
                         return;
                     }
-                    x64::mov_rr(buf, w64, rd, src);
+                    x64::mov_rr(&mut (&mut *buf, alloc), w64, rd, src);
                 }
-                x64::alu_ri(buf, w64, ext, rd, imm);
+                x64::alu_ri(&mut (&mut *buf, alloc), w64, ext, rd, imm);
             }
         }
     }
 
-    fn emit_regs(self, buf: &mut Vec<u8, Alloc<'_>>, w64: bool, rd: XReg, lhs: XReg, rhs: XReg) {
+    fn emit_regs(self, buf: &mut cap::Vec<u8>, w64: bool, rd: XReg, lhs: XReg, rhs: XReg) using alloc: Alloc<'_> {
         if matches!(self, Self::Group1(0)) && rd != lhs && rd != rhs {
             x64::lea_sib(buf, w64, rd, lhs, rhs, 0, 0);
             return;
@@ -6225,18 +6721,18 @@ impl X64IntBin {
         let src = if rd == lhs {
             rhs
         } else if rd != rhs {
-            x64::mov_rr(buf, w64, rd, lhs);
+            x64::mov_rr(&mut (&mut *buf, alloc), w64, rd, lhs);
             rhs
         } else if matches!(self, Self::Group1(5)) {
             // SUB cannot commute when its destination aliases the right operand.
-            x64::mov_rr(buf, w64, R11, rhs);
-            x64::mov_rr(buf, w64, rd, lhs);
+            x64::mov_rr(&mut (&mut *buf, alloc), w64, R11, rhs);
+            x64::mov_rr(&mut (&mut *buf, alloc), w64, rd, lhs);
             R11
         } else {
             lhs
         };
         match self {
-            Self::Group1(ext) => x64::alu_rr(buf, w64, 0x01 | (ext << 3), rd, src),
+            Self::Group1(ext) => x64::alu_rr(&mut (&mut *buf, alloc), w64, 0x01 | (ext << 3), rd, src),
             Self::Mul => x64::imul_rr(buf, w64, rd, src),
         }
     }
@@ -6244,16 +6740,15 @@ impl X64IntBin {
 
 #[expect(clippy::too_many_arguments, reason = "ALU/memory opcode emission in Phase 4")]
 fn emit_x64_alu_mem_inst<'a>(
-    ctx: &X64EmitCtx<'_, 'a>,
-    mut code: Vec<u8, Alloc<'a>>,
+    ctx: &mut X64EmitCtx<'_, 'a>,
+    mut code: ScratchVecGuard<'a, u8>,
     out: &mut Emitted<'a>,
-    gpr_moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
-    const_writes: &mut Vec<(X64Loc, u64), Alloc<'a>>,
+    gpr_moves: &mut cap::Vec<(X64Loc, X64Loc)>,
     inst: usize,
     op: Op,
     fp_ty: Option<bool>,
     bits: u32,
-) -> Result<(Vec<u8, Alloc<'a>>, bool), TierError> {
+) -> Result<(ScratchVecGuard<'a, u8>, bool), TierError> using alloc: Alloc<'a> {
     let view = ctx.view;
     let ty = ty_at(view.tys, inst);
     let names = ctx.names;
@@ -6264,7 +6759,6 @@ fn emit_x64_alu_mem_inst<'a>(
     let const_u64 = ctx.const_u64;
     let fusion = ctx.fusion;
     let loc_of = ctx.loc_of;
-    let alloc = ctx.alloc;
     {
         {
             match op {
@@ -6272,162 +6766,171 @@ fn emit_x64_alu_mem_inst<'a>(
                 Op::Null | Op::Uninit => {
                     if fp_ty.is_some() {
                         let (vd, sp) = ctx.dst_xmm(inst)?;
-                        x64::mov_imm64(&mut code, R10, 0);
-                        x64::mov_gpr_to_xmm(&mut code, true, vd, R10);
-                        ctx.store_fp_spill(&mut code, true, vd, sp);
+                        x64::mov_imm64(&mut code.0, R10, 0);
+                        x64::mov_gpr_to_xmm(&mut code.0, true, vd, R10);
+                        ctx.store_fp_spill(&mut code.0, true, vd, sp);
                     } else {
                         let (rd, sp) = ctx.dst_gpr(inst)?;
-                        x64::mov_imm64(&mut code, rd, 0);
-                        ctx.store_gpr_spill(&mut code, rd, sp);
+                        x64::mov_imm64(&mut code.0, rd, 0);
+                        ctx.store_gpr_spill(&mut code.0, rd, sp);
                     }
                 }
                 Op::Iconst | Op::IconstWide => {
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    x64::mov_imm64(&mut code, rd, at_opt(const_u64, inst).unwrap_or(0));
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    x64::mov_imm64(&mut code.0, rd, at_opt(const_u64, inst).unwrap_or(0));
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Fconst => {
                     let (vd, sp) = ctx.dst_xmm(inst)?;
-                    x64::mov_imm64(&mut code, R10, u64::from(at_u32(view.data, inst)));
-                    x64::mov_gpr_to_xmm(&mut code, false, vd, R10);
-                    ctx.store_fp_spill(&mut code, false, vd, sp);
+                    x64::mov_imm64(&mut code.0, R10, u64::from(at_u32(view.data, inst)));
+                    x64::mov_gpr_to_xmm(&mut code.0, false, vd, R10);
+                    ctx.store_fp_spill(&mut code.0, false, vd, sp);
                 }
                 Op::FconstWide if ty == Ty::F128 => {
                     let (vd, sp) = ctx.dst_vec(inst)?;
                     let at = to_idx(at_u32(view.data, inst));
                     for (offset, reg) in [(at, vd), (at + 2, XMM15)] {
                         let bits = u64::from(at_u32(view.extra, offset)) | (u64::from(at_u32(view.extra, offset + 1)) << 32);
-                        x64::mov_imm64(&mut code, R10, bits);
-                        x64::mov_gpr_to_xmm(&mut code, true, reg, R10);
+                        x64::mov_imm64(&mut code.0, R10, bits);
+                        x64::mov_gpr_to_xmm(&mut code.0, true, reg, R10);
                     }
-                    x64::punpcklqdq(&mut code, vd, XMM15);
-                    ctx.store_vec_spill(&mut code, vd, sp);
+                    x64::punpcklqdq(&mut code.0, vd, XMM15);
+                    ctx.store_vec_spill(&mut code.0, vd, sp);
                 }
                 Op::FconstWide => {
                     let (vd, sp) = ctx.dst_xmm(inst)?;
                     let at = to_idx(at_u32(view.data, inst));
                     let fb = u64::from(at_u32(view.extra, at)) | (u64::from(at_u32(view.extra, at + 1)) << 32);
-                    x64::mov_imm64(&mut code, R10, fb);
-                    x64::mov_gpr_to_xmm(&mut code, true, vd, R10);
-                    ctx.store_fp_spill(&mut code, true, vd, sp);
+                    x64::mov_imm64(&mut code.0, R10, fb);
+                    x64::mov_gpr_to_xmm(&mut code.0, true, vd, R10);
+                    ctx.store_fp_spill(&mut code.0, true, vd, sp);
                 }
                 Op::Freeze | Op::PtrAddr | Op::Expose | Op::FromExposed => {
                     if let Some(double) = fp_ty {
                         let (vd, sp) = ctx.dst_xmm(inst)?;
-                        let vs = ctx.load_xmm(&mut code, at_u32(view.data, inst), double, XMM14)?;
-                        copy_fp(&mut code, double, vd, vs);
-                        ctx.store_fp_spill(&mut code, double, vd, sp);
+                        let vs = ctx.load_xmm(&mut code.0, at_u32(view.data, inst), double, XMM14)?;
+                        copy_fp(&mut code.0, double, vd, vs);
+                        ctx.store_fp_spill(&mut code.0, double, vd, sp);
                     } else {
                         let (rd, sp) = ctx.dst_gpr(inst)?;
-                        let rs = ctx.load_gpr(&mut code, at_u32(view.data, inst), R10)?;
-                        copy_gpr(&mut code, true, rd, rs);
-                        ctx.store_gpr_spill(&mut code, rd, sp);
+                        let rs = ctx.load_gpr(&mut code.0, at_u32(view.data, inst), R10)?;
+                        copy_gpr(&mut code.0, true, rd, rs);
+                        ctx.store_gpr_spill(&mut code.0, rd, sp);
                     }
                 }
                 Op::PtrWithAddr => {
                     let at = to_idx(at_u32(view.data, inst));
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let rs = ctx.load_gpr(&mut code, at_u32(view.extra, at + 1), R10)?;
-                    copy_gpr(&mut code, true, rd, rs);
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    let rs = ctx.load_gpr(&mut code.0, at_u32(view.extra, at + 1), R10)?;
+                    copy_gpr(&mut code.0, true, rd, rs);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::SlotAddr => {
                     let (rd, sp) = ctx.dst_gpr(inst)?;
                     x64::lea_base_disp(
-                        &mut code,
+                        &mut (&mut code.0, alloc),
                         true,
                         rd,
                         frame_reg,
                         at_i32(&slot_at, to_idx(at_u32(view.data, inst))).wrapping_add(ctx.frame_delta),
                     );
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::StackSave => {
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    x64::mov_rr(&mut code, true, rd, RSP);
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, rd, RSP);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::StackRestore => {
-                    let rs = ctx.load_gpr(&mut code, at_u32(view.data, inst), R10)?;
-                    x64::mov_rr(&mut code, true, RSP, rs);
+                    let rs = ctx.load_gpr(&mut code.0, at_u32(view.data, inst), R10)?;
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, RSP, rs);
                 }
                 Op::DynAlloca => {
                     let (size_v, align_v) = ctx.binary_args(inst);
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let rs = ctx.load_gpr(&mut code, size_v, R10)?;
-                    copy_gpr(&mut code, true, R10, rs);
-                    let ra = ctx.load_gpr(&mut code, align_v, R11)?;
-                    copy_gpr(&mut code, true, R11, ra);
+                    let rs = ctx.load_gpr(&mut code.0, size_v, R10)?;
+                    copy_gpr(&mut code.0, true, R10, rs);
+                    let ra = ctx.load_gpr(&mut code.0, align_v, R11)?;
+                    copy_gpr(&mut code.0, true, R11, ra);
                     // ZST fast path: if size == 0, return max(align, 1) without moving RSP.
-                    x64::test_rr(&mut code, true, R10, R10);
-                    let jnz_alloc = x64::jcc_rel32(&mut code, Cc::Ne);
-                    x64::alu_ri(&mut code, true, 7, R11, 1); // cmp r11, 1
-                    x64::mov_imm64(&mut code, R10, 1);
-                    x64::cmovcc(&mut code, true, Cc::B, R11, R10);
-                    copy_gpr(&mut code, true, rd, R11);
-                    let jmp_done = x64::jmp_rel32(&mut code);
+                    x64::test_rr(&mut (&mut code.0, alloc), true, R10, R10);
+                    let jnz_alloc = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                    x64::alu_ri(&mut (&mut code.0, alloc), true, 7, R11, 1); // cmp r11, 1
+                    x64::mov_imm64(&mut code.0, R10, 1);
+                    x64::cmovcc(&mut code.0, true, Cc::B, R11, R10);
+                    copy_gpr(&mut code.0, true, rd, R11);
+                    let jmp_done = x64::jmp_rel32(&mut (&mut code.0, alloc));
 
                     // Non-zero path: eff_align = max(align, 16); target = (rsp - size) & -eff_align.
-                    patch_here(&mut code, jnz_alloc);
-                    x64::alu_ri(&mut code, true, 7, R11, 16); // cmp r11, 16
-                    let jae_al = x64::jcc_rel32(&mut code, Cc::Ae);
-                    x64::mov_imm64(&mut code, R11, 16);
-                    patch_here(&mut code, jae_al);
-                    x64::neg_r(&mut code, true, R11); // r11 = -eff_align = !(eff_align - 1)
-                    x64::neg_r(&mut code, true, R10); // r10 = -size
-                    x64::alu_rr(&mut code, true, 0x01, R10, RSP); // r10 = rsp - size
-                    x64::alu_rr(&mut code, true, 0x21, R10, R11); // r10 = aligned_ptr
+                    patch_here(code.as_mut_slice(), jnz_alloc)?;
+                    x64::alu_ri(&mut (&mut code.0, alloc), true, 7, R11, 16); // cmp r11, 16
+                    let jae_al = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ae);
+                    x64::mov_imm64(&mut code.0, R11, 16);
+                    patch_here(code.as_mut_slice(), jae_al)?;
+                    x64::neg_r(&mut code.0, true, R11); // r11 = -eff_align = !(eff_align - 1)
+                    x64::neg_r(&mut code.0, true, R10); // r10 = -size
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, R10, RSP); // r10 = rsp - size
+                    // For nonzero size, ADD carries exactly when RSP >= size.
+                    x64::jcc_rel8(&mut code.0, Cc::B, 2);
+                    emit_x64_intrinsic_trap(&mut code.0, out, None)?;
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, R10, R11); // r10 = aligned_ptr
                     // Reserve outgoing call-arg space below aligned_ptr so future calls never clobber it.
                     let out_bytes = ctx.outgoing_bytes;
                     if out_bytes > 0 {
-                        x64::alu_ri(&mut code, true, 5, R10, out_bytes); // r10 = final_sp = aligned_ptr - out
+                        x64::alu_ri(&mut (&mut code.0, alloc), true, 5, R10, out_bytes); // r10 = final_sp = aligned_ptr - out
                     }
-                    // Probe every 4 KiB guard page until (rsp - 4096) <= r10.
+                    // SUB reports borrow and zero. Without SUB, AND cleared CF
+                    // and set ZF from the aligned pointer.
+                    x64::jcc_rel8(&mut code.0, Cc::A, 2);
+                    emit_x64_intrinsic_trap(&mut code.0, out, None)?;
+                    // Compare the remaining distance before subtracting a page
+                    // so the final step cannot wrap below address zero.
                     let probe_loop = code.len();
-                    x64::lea_base_disp(&mut code, true, R11, RSP, -4096);
-                    x64::alu_rr(&mut code, true, 0x39, R11, R10); // cmp r11, r10
-                    let jbe_done = x64::jcc_rel32(&mut code, Cc::Be);
-                    x64::mov_rr(&mut code, true, RSP, R11);
-                    x64::alu_rr(&mut code, false, 0x31, R11, R11); // xor r11d, r11d
-                    x64::store_disp(&mut code, 8, R11, RSP, 0);
-                    let jmp_loop = x64::jmp_rel32(&mut code);
-                    patch_rel32(&mut code, jmp_loop, probe_loop);
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, R11, RSP);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x29, R11, R10);
+                    x64::alu_ri(&mut (&mut code.0, alloc), true, 7, R11, 4096);
+                    let jbe_done = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Be);
+                    x64::alu_ri(&mut (&mut code.0, alloc), true, 5, RSP, 4096);
+                    x64::alu_rr(&mut (&mut code.0, alloc), false, 0x31, R11, R11); // xor r11d, r11d
+                    x64::store_disp(&mut (&mut code.0, alloc), 8, R11, RSP, 0);
+                    let jmp_loop = x64::jmp_rel32(&mut (&mut code.0, alloc));
+                    patch_rel32(code.as_mut_slice(), jmp_loop, probe_loop)?;
 
-                    patch_here(&mut code, jbe_done);
-                    x64::mov_rr(&mut code, true, RSP, R10);
-                    x64::alu_rr(&mut code, false, 0x31, R11, R11);
-                    x64::store_disp(&mut code, 8, R11, RSP, 0);
+                    patch_here(code.as_mut_slice(), jbe_done)?;
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, RSP, R10);
+                    x64::alu_rr(&mut (&mut code.0, alloc), false, 0x31, R11, R11);
+                    x64::store_disp(&mut (&mut code.0, alloc), 8, R11, RSP, 0);
                     if out_bytes > 0 {
-                        x64::lea_base_disp(&mut code, true, rd, R10, out_bytes);
+                        x64::lea_base_disp(&mut (&mut code.0, alloc), true, rd, R10, out_bytes);
                     } else if rd != R10 {
-                        x64::mov_rr(&mut code, true, rd, R10);
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, rd, R10);
                     }
 
-                    patch_here(&mut code, jmp_done);
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    patch_here(code.as_mut_slice(), jmp_done)?;
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::PtrAdd => {
                     let (ptr, by) = ctx.binary_args(inst);
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let rp = ctx.load_gpr(&mut code, ptr, R10)?;
+                    let rp = ctx.load_gpr(&mut code.0, ptr, R10)?;
                     if let Some(imm) = x64_displacement(&view, const_u64, to_idx(by)) {
-                        x64::lea_base_disp(&mut code, true, rd, rp, imm);
+                        x64::lea_base_disp(&mut (&mut code.0, alloc), true, rd, rp, imm);
                     } else {
                         let width = ty_at(view.tys, to_idx(by)).bits(64);
                         let rb = if width == 128 {
-                            ctx.load_pair_half(&mut code, by, false, R11, 0)?
+                            ctx.load_pair_half(&mut code.0, by, false, R11, 0)?
                         } else {
-                            let reg = ctx.load_gpr(&mut code, by, R11)?;
+                            let reg = ctx.load_gpr(&mut code.0, by, R11)?;
                             if width < 64 {
-                                X64EmitCtx::extend_x64(&mut code, R11, reg, width, true);
+                                X64EmitCtx::extend_x64(&mut code.0, R11, reg, width, true);
                                 R11
                             } else {
                                 reg
                             }
                         };
-                        x64::lea_sib(&mut code, true, rd, rp, rb, 0, 0);
+                        x64::lea_sib(&mut code.0, true, rd, rp, rb, 0, 0);
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Load => {
                     let (bytes, is_fp) = mem_bytes_of(ty).ok_or(TierError::Refused {
@@ -6437,21 +6940,21 @@ fn emit_x64_alu_mem_inst<'a>(
                     })?;
                     let double = bytes == 8;
                     let (dst, sp) = if is_fp { ctx.dst_xmm(inst)? } else { ctx.dst_gpr(inst)? };
-                    let addr = X64ScalarAddr::resolve(ctx, &mut code, inst, op)?;
+                    let addr = X64ScalarAddr::resolve(ctx, &mut code.0, inst, op)?;
                     if is_fp {
-                        let (base, off) = addr.base_disp(&mut code);
-                        x64::load_fp_disp(&mut code, double, dst, base, off);
+                        let (base, off) = addr.base_disp(&mut code.0);
+                        x64::load_fp_disp(&mut code.0, double, dst, base, off);
                     } else {
                         match addr {
-                            X64ScalarAddr::Disp(base, off) => x64::load_disp(&mut code, bytes, dst, base, off),
-                            X64ScalarAddr::Sib(base, idx, scale) => x64::load_sib(&mut code, bytes, dst, base, idx, scale),
+                            X64ScalarAddr::Disp(base, off) => x64::load_disp(&mut (&mut code.0, alloc), bytes, dst, base, off),
+                            X64ScalarAddr::Sib(base, idx, scale) => x64::load_sib(&mut code.0, bytes, dst, base, idx, scale),
                         }
                     }
                     if let Some(s) = sp {
                         if is_fp {
-                            x64::store_fp_disp(&mut code, double, dst, frame_reg, spill_off(spill_base, s));
+                            x64::store_fp_disp(&mut code.0, double, dst, frame_reg, spill_off(spill_base, s));
                         } else {
-                            x64::store_disp(&mut code, 8, dst, frame_reg, spill_off(spill_base, s));
+                            x64::store_disp(&mut (&mut code.0, alloc), 8, dst, frame_reg, spill_off(spill_base, s));
                         }
                     }
                 }
@@ -6464,20 +6967,20 @@ fn emit_x64_alu_mem_inst<'a>(
                         what: "unsupported x86-64 store type",
                     })?;
                     let double = bytes == 8;
-                    let addr = X64ScalarAddr::resolve(ctx, &mut code, inst, op)?;
+                    let addr = X64ScalarAddr::resolve(ctx, &mut code.0, inst, op)?;
                     if is_fp {
-                        let rv = ctx.load_xmm(&mut code, val, double, XMM14)?;
-                        let (base, off) = addr.base_disp(&mut code);
-                        x64::store_fp_disp(&mut code, double, rv, base, off);
+                        let rv = ctx.load_xmm(&mut code.0, val, double, XMM14)?;
+                        let (base, off) = addr.base_disp(&mut code.0);
+                        x64::store_fp_disp(&mut code.0, double, rv, base, off);
                     } else if let (X64ScalarAddr::Sib(base, idx, scale), X64Loc::Gpr(rv)) =
                         (addr, at_loc(loc_of, to_idx(val)))
                     {
-                        x64::store_sib(&mut code, bytes, rv, base, idx, scale);
+                        x64::store_sib(&mut code.0, bytes, rv, base, idx, scale);
                     } else {
                         // Materialize a SIB address before reusing R10 for the value.
-                        let (base, off) = addr.base_disp(&mut code);
-                        let rv = ctx.load_gpr(&mut code, val, R10)?;
-                        x64::store_disp(&mut code, bytes, rv, base, off);
+                        let (base, off) = addr.base_disp(&mut code.0);
+                        let rv = ctx.load_gpr(&mut code.0, val, R10)?;
+                        x64::store_disp(&mut (&mut code.0, alloc), bytes, rv, base, off);
                     }
                 }
                 Op::Memset => {
@@ -6490,37 +6993,37 @@ fn emit_x64_alu_mem_inst<'a>(
                         if orig_len > 0 {
                             let is_zero = at_opt(const_u64, to_idx(val_v)) == Some(0);
                             if orig_len >= 16 && is_zero {
-                                x64::vec_int_bin(&mut code, 0xef, XMM14, XMM14); // pxor xmm14, xmm14
+                                x64::vec_int_bin(&mut code.0, 0xef, XMM14, XMM14); // pxor xmm14, xmm14
                             } else {
-                                let rv = ctx.load_gpr(&mut code, val_v, R11)?;
+                                let rv = ctx.load_gpr(&mut code.0, val_v, R11)?;
                                 if orig_len == 1 {
-                                    copy_gpr(&mut code, false, R11, rv);
+                                    copy_gpr(&mut code.0, false, R11, rv);
                                 } else {
-                                    x64::movzx_b(&mut code, R11, rv);
-                                    x64::mov_imm64(&mut code, R10, 0x0101_0101_0101_0101);
-                                    x64::imul_rr(&mut code, true, R11, R10);
+                                    x64::movzx_b(&mut code.0, R11, rv);
+                                    x64::mov_imm64(&mut code.0, R10, 0x0101_0101_0101_0101);
+                                    x64::imul_rr(&mut code.0, true, R11, R10);
                                     if orig_len >= 16 {
-                                        x64::mov_gpr_to_xmm(&mut code, true, XMM14, R11);
-                                        x64::punpcklqdq(&mut code, XMM14, XMM14);
+                                        x64::mov_gpr_to_xmm(&mut code.0, true, XMM14, R11);
+                                        x64::punpcklqdq(&mut code.0, XMM14, XMM14);
                                     }
                                 }
                             }
-                            let rdst = ctx.load_gpr(&mut code, dst_v, R10)?;
+                            let rdst = ctx.load_gpr(&mut code.0, dst_v, R10)?;
                             if orig_len == 3 {
-                                x64::store_disp(&mut code, 2, R11, rdst, 0);
-                                x64::store_disp(&mut code, 1, R11, rdst, 2);
+                                x64::store_disp(&mut (&mut code.0, alloc), 2, R11, rdst, 0);
+                                x64::store_disp(&mut (&mut code.0, alloc), 1, R11, rdst, 2);
                             } else if orig_len < 16 {
                                 let width = if orig_len >= 8 { 8 } else if orig_len >= 4 { 4 } else { orig_len };
-                                x64::store_disp(&mut code, u8_of(width), R11, rdst, 0);
+                                x64::store_disp(&mut (&mut code.0, alloc), u8_of(width), R11, rdst, 0);
                                 if width < orig_len {
-                                    x64::store_disp(&mut code, u8_of(width), R11, rdst, i32_of(orig_len - width));
+                                    x64::store_disp(&mut (&mut code.0, alloc), u8_of(width), R11, rdst, i32_of(orig_len - width));
                                 }
                             } else {
-                                emit_x64_bulk_chunks(&mut code, orig_len, rdst, None);
+                                emit_x64_bulk_chunks(&mut code.0, orig_len, rdst, None);
                             }
                         }
                     } else {
-                        ctx.emit_c_routine_call(&mut code, out, gpr_moves, const_writes, "memset", [dst_v, val_v, len_v]);
+                        ctx.emit_c_routine_call(&mut code.0, out, gpr_moves, "memset", [dst_v, val_v, len_v])?;
                     }
                 }
                 Op::Memcmp => {
@@ -6531,35 +7034,35 @@ fn emit_x64_alu_mem_inst<'a>(
                     let (rd, sp) = ctx.dst_gpr(inst)?;
                     match at_opt(const_u64, to_idx(len_v)) {
                         Some(0) => {
-                            x64::mov_imm64(&mut code, rd, 0);
+                            x64::mov_imm64(&mut code.0, rd, 0);
                         }
                         Some(n) if matches!(n, 1 | 2 | 4 | 8) => {
                             // Compare in big-endian order. A 16-bit input needs a shift before BSWAP.
                             for (ptr, reg) in [(a_v, R10), (b_v, R11)] {
-                                let base = ctx.load_gpr(&mut code, ptr, reg)?;
-                                x64::load_disp(&mut code, u8_of(n), reg, base, 0);
+                                let base = ctx.load_gpr(&mut code.0, ptr, reg)?;
+                                x64::load_disp(&mut (&mut code.0, alloc), u8_of(n), reg, base, 0);
                                 if n == 2 {
-                                    x64::shift_ri(&mut code, false, 4, reg, 16);
+                                    x64::shift_ri(&mut code.0, false, 4, reg, 16);
                                 }
                                 if n > 1 {
-                                    x64::bswap(&mut code, n == 8, reg);
+                                    x64::bswap(&mut code.0, n == 8, reg);
                                 }
                             }
                             if n >= 4 {
-                                x64::alu_rr(&mut code, n == 8, 0x39, R10, R11);
-                                x64::setcc_zext(&mut code, Cc::A, R10);
-                                x64::setcc_zext(&mut code, Cc::B, R11);
+                                x64::alu_rr(&mut (&mut code.0, alloc), n == 8, 0x39, R10, R11);
+                                x64::setcc_zext(&mut code.0, Cc::A, R10);
+                                x64::setcc_zext(&mut code.0, Cc::B, R11);
                             }
-                            x64::alu_rr(&mut code, false, 0x29, R10, R11);
-                            copy_gpr(&mut code, false, rd, R10);
+                            x64::alu_rr(&mut (&mut code.0, alloc), false, 0x29, R10, R11);
+                            copy_gpr(&mut code.0, false, rd, R10);
                         }
-                        _ => {
-                            ctx.emit_c_routine_call(&mut code, out, gpr_moves, const_writes, "memcmp", [a_v, b_v, len_v]);
+                        Some(_) | None => {
+                            ctx.emit_c_routine_call(&mut code.0, out, gpr_moves, "memcmp", [a_v, b_v, len_v])?;
                             // Even a self-move clears the high half of RAX.
-                            x64::mov_rr(&mut code, false, rd, RAX);
+                            x64::mov_rr(&mut (&mut code.0, alloc), false, rd, RAX);
                         }
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Memcpy | Op::Memmove => {
                     let at = to_idx(at_u32(view.data, inst));
@@ -6576,91 +7079,100 @@ fn emit_x64_alu_mem_inst<'a>(
                         .filter(|&n| n <= limit)
                         .map(to_idx)
                     else {
-                        ctx.emit_c_routine_call(&mut code, out, gpr_moves, const_writes, routine, [dst_v, src_v, len_v]);
+                        ctx.emit_c_routine_call(&mut code.0, out, gpr_moves, routine, [dst_v, src_v, len_v])?;
                         return Ok((code, true));
                     };
                     match orig_len {
                         0 => {}
                         1 | 2 => {
                             let bytes = u8_of(orig_len);
-                            let rsrc = ctx.load_gpr(&mut code, src_v, R11)?;
-                            x64::load_disp(&mut code, bytes, R11, rsrc, 0);
-                            let rdst = ctx.load_gpr(&mut code, dst_v, R10)?;
-                            x64::store_disp(&mut code, bytes, R11, rdst, 0);
+                            let rsrc = ctx.load_gpr(&mut code.0, src_v, R11)?;
+                            x64::load_disp(&mut (&mut code.0, alloc), bytes, R11, rsrc, 0);
+                            let rdst = ctx.load_gpr(&mut code.0, dst_v, R10)?;
+                            x64::store_disp(&mut (&mut code.0, alloc), bytes, R11, rdst, 0);
                         }
                         3 => {
-                            let rsrc = ctx.load_gpr(&mut code, src_v, R11)?;
-                            x64::load_disp(&mut code, 2, R10, rsrc, 0);
-                            x64::load_disp(&mut code, 1, R11, rsrc, 2);
-                            x64::mov_gpr_to_xmm(&mut code, false, XMM14, R10);
-                            x64::mov_gpr_to_xmm(&mut code, false, XMM15, R11);
-                            let rdst = ctx.load_gpr(&mut code, dst_v, R10)?;
-                            x64::mov_xmm_to_gpr(&mut code, false, R11, XMM14);
-                            x64::store_disp(&mut code, 2, R11, rdst, 0);
-                            x64::mov_xmm_to_gpr(&mut code, false, R11, XMM15);
-                            x64::store_disp(&mut code, 1, R11, rdst, 2);
+                            let rsrc = ctx.load_gpr(&mut code.0, src_v, R11)?;
+                            x64::load_disp(&mut (&mut code.0, alloc), 2, R10, rsrc, 0);
+                            x64::load_disp(&mut (&mut code.0, alloc), 1, R11, rsrc, 2);
+                            x64::mov_gpr_to_xmm(&mut code.0, false, XMM14, R10);
+                            x64::mov_gpr_to_xmm(&mut code.0, false, XMM15, R11);
+                            let rdst = ctx.load_gpr(&mut code.0, dst_v, R10)?;
+                            x64::mov_xmm_to_gpr(&mut code.0, false, R11, XMM14);
+                            x64::store_disp(&mut (&mut code.0, alloc), 2, R11, rdst, 0);
+                            x64::mov_xmm_to_gpr(&mut code.0, false, R11, XMM15);
+                            x64::store_disp(&mut (&mut code.0, alloc), 1, R11, rdst, 2);
                         }
                         4.. => {
-                            let rdst = ctx.load_gpr(&mut code, dst_v, R10)?;
-                            let rsrc = ctx.load_gpr(&mut code, src_v, R11)?;
+                            let rdst = ctx.load_gpr(&mut code.0, dst_v, R10)?;
+                            let rsrc = ctx.load_gpr(&mut code.0, src_v, R11)?;
                             if orig_len < 16 {
                                 let double = orig_len >= 8;
                                 let tail = i32_of(orig_len - if double { 8 } else { 4 });
-                                x64::load_fp_disp(&mut code, double, XMM14, rsrc, 0);
+                                x64::load_fp_disp(&mut code.0, double, XMM14, rsrc, 0);
                                 if is_move && tail != 0 {
-                                    x64::load_fp_disp(&mut code, double, XMM15, rsrc, tail);
+                                    x64::load_fp_disp(&mut code.0, double, XMM15, rsrc, tail);
                                 }
-                                x64::store_fp_disp(&mut code, double, XMM14, rdst, 0);
+                                x64::store_fp_disp(&mut code.0, double, XMM14, rdst, 0);
                                 if tail != 0 {
                                     if !is_move {
-                                        x64::load_fp_disp(&mut code, double, XMM14, rsrc, tail);
+                                        x64::load_fp_disp(&mut code.0, double, XMM14, rsrc, tail);
                                     }
                                     let last = if is_move { XMM15 } else { XMM14 };
-                                    x64::store_fp_disp(&mut code, double, last, rdst, tail);
+                                    x64::store_fp_disp(&mut code.0, double, last, rdst, tail);
                                 }
                             } else if is_move && (17..=32).contains(&orig_len) {
                                 // Read both chunks before writing. Keep the exact 8-byte tail at 24.
-                                x64::movdqu_load(&mut code, XMM14, rsrc, 0);
+                                x64::movdqu_load(&mut (&mut code.0, alloc), XMM14, rsrc, 0);
                                 if orig_len == 24 {
-                                    x64::load_fp_disp(&mut code, true, XMM15, rsrc, 16);
-                                    x64::movdqu_store(&mut code, XMM14, rdst, 0);
-                                    x64::store_fp_disp(&mut code, true, XMM15, rdst, 16);
+                                    x64::load_fp_disp(&mut code.0, true, XMM15, rsrc, 16);
+                                    x64::movdqu_store(&mut (&mut code.0, alloc), XMM14, rdst, 0);
+                                    x64::store_fp_disp(&mut code.0, true, XMM15, rdst, 16);
                                 } else {
                                     let tail = i32_of(orig_len - 16);
-                                    x64::movdqu_load(&mut code, XMM15, rsrc, tail);
-                                    x64::movdqu_store(&mut code, XMM14, rdst, 0);
-                                    x64::movdqu_store(&mut code, XMM15, rdst, tail);
+                                    x64::movdqu_load(&mut (&mut code.0, alloc), XMM15, rsrc, tail);
+                                    x64::movdqu_store(&mut (&mut code.0, alloc), XMM14, rdst, 0);
+                                    x64::movdqu_store(&mut (&mut code.0, alloc), XMM15, rdst, tail);
                                 }
                             } else {
-                                emit_x64_bulk_chunks(&mut code, orig_len, rdst, Some(rsrc));
+                                emit_x64_bulk_chunks(&mut code.0, orig_len, rdst, Some(rsrc));
                             }
                         }
                     }
                 }
                 Op::AtomicLoad => {
-                    let (bytes, _) = mem_bytes_of(ty).ok_or(TierError::Refused {
+                    let bytes = atomic_bytes(ty).ok_or(TierError::Refused {
                         tier: TIER,
                         inst: Some(u32_of(inst)),
                         what: "unsupported x86-64 atomic load type",
                     })?;
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let rp = ctx.load_gpr(&mut code, at_u32(view.data, inst), R11)?;
+                    let rp = ctx.load_gpr(&mut code.0, at_u32(view.data, inst), R11)?;
                     // x86-64 TSO: aligned loads are acquire/seq_cst automatically!
-                    x64::load_disp(&mut code, bytes, rd, rp, 0);
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    x64::load_disp(&mut (&mut code.0, alloc), bytes, rd, rp, 0);
+                    if ty == Ty::I1 {
+                        X64EmitCtx::narrow_x64(&mut code.0, rd, 1);
+                    }
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::AtomicStore => {
                     let (val, ptr) = ctx.binary_args(inst);
-                    let (bytes, _) = mem_bytes_of(ty_at(view.tys, to_idx(val))).ok_or(TierError::Refused {
+                    let val_ty = ty_at(view.tys, to_idx(val));
+                    let bytes = atomic_bytes(val_ty).ok_or(TierError::Refused {
                         tier: TIER,
                         inst: Some(u32_of(inst)),
                         what: "unsupported x86-64 atomic store type",
                     })?;
-                    let rv = ctx.load_gpr(&mut code, val, R10)?;
-                    let rp = ctx.load_gpr(&mut code, ptr, R11)?;
-                    x64::store_disp(&mut code, bytes, rv, rp, 0);
+                    let mut rv = ctx.load_gpr(&mut code.0, val, R10)?;
+                    let rp = ctx.load_gpr(&mut code.0, ptr, R11)?;
+                    if val_ty == Ty::I1 {
+                        copy_gpr(&mut code.0, false, R10, rv);
+                        X64EmitCtx::narrow_x64(&mut code.0, R10, 1);
+                        rv = R10;
+                    }
+                    x64::store_disp(&mut (&mut code.0, alloc), bytes, rv, rp, 0);
                     if Flags(at_u8(view.flags, inst)).ordering() == Some(Ordering::SeqCst) {
-                        x64::mfence(&mut code);
+                        x64::mfence(&mut code.0);
                     }
                 }
                 Op::AtomicRmw => {
@@ -6672,27 +7184,44 @@ fn emit_x64_alu_mem_inst<'a>(
                     })?;
                     let ptr_v = at_u32(view.extra, at + 1);
                     let val_v = at_u32(view.extra, at + 2);
-                    let (bytes, _) = mem_bytes_of(ty).ok_or(TierError::Refused {
+                    let bytes = atomic_bytes(ty).ok_or(TierError::Refused {
                         tier: TIER,
                         inst: Some(u32_of(inst)),
                         what: "unsupported x86-64 atomic_rmw width",
                     })?;
                     let (rd, sp) = ctx.dst_gpr(inst)?;
+                    // Arithmetic wraps modulo two. Signed true is -1, so signed
+                    // minimum selects true and signed maximum selects false.
+                    let kind = if bits == 1 {
+                        match kind {
+                            AtomicRmw::Add | AtomicRmw::Sub | AtomicRmw::Xor => AtomicRmw::Xor,
+                            AtomicRmw::Min | AtomicRmw::Umax | AtomicRmw::Or => AtomicRmw::Or,
+                            AtomicRmw::Max | AtomicRmw::Umin | AtomicRmw::And => AtomicRmw::And,
+                            AtomicRmw::Nand | AtomicRmw::Xchg => kind,
+                        }
+                    } else {
+                        kind
+                    };
                     match kind {
                         AtomicRmw::Add | AtomicRmw::Sub | AtomicRmw::Xchg => {
-                            let rp = ctx.load_gpr(&mut code, ptr_v, R11)?;
-                            let rv = ctx.load_gpr(&mut code, val_v, R10)?;
-                            copy_gpr(&mut code, true, rd, rv);
+                            let rp = ctx.load_gpr(&mut code.0, ptr_v, R11)?;
+                            let rv = ctx.load_gpr(&mut code.0, val_v, R10)?;
+                            // rd may reuse the address register at its last use.
+                            copy_gpr(&mut code.0, true, R10, rv);
                             if kind == AtomicRmw::Xchg {
-                                x64::xchg_mem(&mut code, bytes, rp, rd);
+                                if bits == 1 {
+                                    X64EmitCtx::narrow_x64(&mut code.0, R10, 1);
+                                }
+                                x64::xchg_mem(&mut code.0, bytes, rp, R10);
                             } else {
                                 if kind == AtomicRmw::Sub {
-                                    x64::neg_r(&mut code, bytes == 8, rd);
+                                    x64::neg_r(&mut code.0, bytes == 8, R10);
                                 }
-                                x64::lock_xadd(&mut code, bytes, rp, rd);
+                                x64::lock_xadd(&mut code.0, bytes, rp, R10);
                             }
+                            copy_gpr(&mut code.0, true, rd, R10);
                             if bits < 64 {
-                                X64EmitCtx::narrow_x64(&mut code, rd, bits);
+                                X64EmitCtx::narrow_x64(&mut code.0, rd, bits);
                             }
                         }
                         AtomicRmw::And
@@ -6708,41 +7237,41 @@ fn emit_x64_alu_mem_inst<'a>(
                             let save_rax = rd != RAX;
                             let save_rcx = rd != RCX;
                             if save_rax {
-                                x64::push_r64(&mut code, RAX);
+                                x64::push_r64(&mut (&mut code.0, alloc), RAX);
                             }
                             if save_rcx {
-                                x64::push_r64(&mut code, RCX);
+                                x64::push_r64(&mut (&mut code.0, alloc), RCX);
                             }
                             let sp_adj = (if save_rax { 8i32 } else { 0i32 }) + (if save_rcx { 8i32 } else { 0i32 });
-                            let rp_tmp = ctx.load_gpr_adjusted(&mut code, ptr_v, R11, sp_adj)?;
-                            copy_gpr(&mut code, true, R11, rp_tmp);
-                            let rv_tmp = ctx.load_gpr_adjusted(&mut code, val_v, RCX, sp_adj)?;
-                            copy_gpr(&mut code, true, RCX, rv_tmp);
+                            let rp_tmp = ctx.load_gpr_adjusted(&mut code.0, ptr_v, R11, sp_adj)?;
+                            copy_gpr(&mut code.0, true, R11, rp_tmp);
+                            let rv_tmp = ctx.load_gpr_adjusted(&mut code.0, val_v, RCX, sp_adj)?;
+                            copy_gpr(&mut code.0, true, RCX, rv_tmp);
                             let signed = matches!(kind, AtomicRmw::Min | AtomicRmw::Max);
                             let unsigned = matches!(kind, AtomicRmw::Umin | AtomicRmw::Umax);
                             if signed {
                                 match bytes {
-                                    1 => x64::movsx_b(&mut code, RCX, RCX),
-                                    2 => x64::movsx_w(&mut code, RCX, RCX),
-                                    4 => x64::movsxd(&mut code, RCX, RCX),
+                                    1 => x64::movsx_b(&mut code.0, RCX, RCX),
+                                    2 => x64::movsx_w(&mut code.0, RCX, RCX),
+                                    4 => x64::movsxd(&mut code.0, RCX, RCX),
                                     _ => {}
                                 }
                             } else if unsigned && bits < 64 {
-                                X64EmitCtx::narrow_x64(&mut code, RCX, bits);
+                                X64EmitCtx::narrow_x64(&mut code.0, RCX, bits);
                             }
-                            x64::load_disp(&mut code, bytes, RAX, R11, 0);
+                            x64::load_disp(&mut (&mut code.0, alloc), bytes, RAX, R11, 0);
                             let loop_head = code.len();
                             if signed {
                                 match bytes {
-                                    1 => x64::movsx_b(&mut code, R10, RAX),
-                                    2 => x64::movsx_w(&mut code, R10, RAX),
-                                    4 => x64::movsxd(&mut code, R10, RAX),
-                                    _ => x64::mov_rr(&mut code, true, R10, RAX),
+                                    1 => x64::movsx_b(&mut code.0, R10, RAX),
+                                    2 => x64::movsx_w(&mut code.0, R10, RAX),
+                                    4 => x64::movsxd(&mut code.0, R10, RAX),
+                                    _ => x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RAX),
                                 }
                             } else {
-                                x64::mov_rr(&mut code, true, R10, RAX);
+                                x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RAX);
                                 if unsigned && bits < 64 {
-                                    X64EmitCtx::narrow_x64(&mut code, R10, bits);
+                                    X64EmitCtx::narrow_x64(&mut code.0, R10, bits);
                                 }
                             }
                             if signed || unsigned {
@@ -6753,32 +7282,35 @@ fn emit_x64_alu_mem_inst<'a>(
                                     (false, true) => Cc::B,
                                     (false, false) => Cc::A,
                                 };
-                                x64::alu_rr(&mut code, true, 0x39, R10, RCX);
-                                x64::cmovcc(&mut code, true, cc, R10, RCX);
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x39, R10, RCX);
+                                x64::cmovcc(&mut code.0, true, cc, R10, RCX);
                             } else {
                                 let opcode = if kind == AtomicRmw::Or { 0x09 } else if kind == AtomicRmw::Xor { 0x31 } else { 0x21 };
-                                x64::alu_rr(&mut code, true, opcode, R10, RCX);
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, opcode, R10, RCX);
                                 if kind == AtomicRmw::Nand {
-                                    x64::not_r(&mut code, true, R10);
+                                    x64::not_r(&mut code.0, true, R10);
                                 }
                             }
-                            x64::lock_cmpxchg(&mut code, bytes, R11, R10);
-                            let retry_disp = x64::jcc_rel32(&mut code, Cc::Ne);
-                            patch_rel32(&mut code, retry_disp, loop_head);
-                            if bits < 64 {
-                                X64EmitCtx::narrow_x64(&mut code, RAX, bits);
+                            if bits == 1 {
+                                X64EmitCtx::narrow_x64(&mut code.0, R10, 1);
                             }
-                            x64::mov_rr(&mut code, true, R10, RAX);
+                            x64::lock_cmpxchg(&mut code.0, bytes, R11, R10);
+                            let retry_disp = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                            patch_rel32(code.as_mut_slice(), retry_disp, loop_head)?;
+                            if bits < 64 {
+                                X64EmitCtx::narrow_x64(&mut code.0, RAX, bits);
+                            }
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RAX);
                             if save_rcx {
-                                x64::pop_r64(&mut code, RCX);
+                                x64::pop_r64(&mut (&mut code.0, alloc), RCX);
                             }
                             if save_rax {
-                                x64::pop_r64(&mut code, RAX);
+                                x64::pop_r64(&mut (&mut code.0, alloc), RAX);
                             }
-                            copy_gpr(&mut code, true, rd, R10);
+                            copy_gpr(&mut code.0, true, rd, R10);
                         }
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Cmpxchg => {
                     let at = to_idx(at_u32(view.data, inst));
@@ -6786,43 +7318,61 @@ fn emit_x64_alu_mem_inst<'a>(
                     let exp_v = at_u32(view.extra, at + 1);
                     let new_v = at_u32(view.extra, at + 2);
                     let exp_ty = ty_at(view.tys, to_idx(exp_v));
-                    let (bytes, _) = mem_bytes_of(exp_ty).ok_or(TierError::Refused {
+                    let bytes = atomic_bytes(exp_ty).ok_or(TierError::Refused {
                         tier: TIER,
                         inst: Some(u32_of(inst)),
                         what: "unsupported x86-64 cmpxchg width",
                     })?;
                     let vbits = exp_ty.bits(64);
                     let dst_loc = at_loc(loc_of, inst);
-                    let save_rax = match dst_loc {
-                        X64Loc::GprPair(d0, d1) => d0 != RAX && d1 != RAX,
-                        _ => true,
-                    };
+                    let save_rax = !matches!(dst_loc, X64Loc::GprPair(RAX, _) | X64Loc::GprPair(_, RAX));
                     if save_rax {
-                        x64::push_r64(&mut code, RAX);
+                        x64::push_r64(&mut (&mut code.0, alloc), RAX);
                     }
                     let sp_adj = if save_rax { 8i32 } else { 0i32 };
-                    let mut rp = ctx.load_gpr_adjusted(&mut code, ptr_v, R11, sp_adj)?;
+                    let mut rp = ctx.load_gpr_adjusted(&mut code.0, ptr_v, R11, sp_adj)?;
                     if rp == RAX {
-                        x64::mov_rr(&mut code, true, R11, RAX);
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, R11, RAX);
                         rp = R11;
                     }
-                    let mut rn = ctx.load_gpr_adjusted(&mut code, new_v, R10, sp_adj)?;
+                    let mut rn = ctx.load_gpr_adjusted(&mut code.0, new_v, R10, sp_adj)?;
                     if rn == RAX {
-                        x64::mov_rr(&mut code, true, R10, RAX);
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RAX);
                         rn = R10;
                     }
-                    let re = ctx.load_gpr_adjusted(&mut code, exp_v, RAX, sp_adj)?;
-                    copy_gpr(&mut code, true, RAX, re);
-                    x64::lock_cmpxchg(&mut code, bytes, rp, rn);
-                    x64::setcc_zext(&mut code, Cc::E, R11); // R11 = ok (i1)
+                    let re = ctx.load_gpr_adjusted(&mut code.0, exp_v, RAX, sp_adj)?;
+                    copy_gpr(&mut code.0, true, RAX, re);
+                    if vbits == 1 {
+                        // Retry a byte mismatch only when the logical bit still
+                        // matches. AL carries the observed byte, including padding.
+                        copy_gpr(&mut code.0, true, R11, rp);
+                        copy_gpr(&mut code.0, false, R10, rn);
+                        X64EmitCtx::narrow_x64(&mut code.0, R10, 1);
+                        X64EmitCtx::narrow_x64(&mut code.0, RAX, 1);
+                        x64::push_r64(&mut (&mut code.0, alloc), RCX);
+                        let retry = code.len();
+                        x64::mov_rr(&mut (&mut code.0, alloc), false, RCX, RAX);
+                        x64::lock_cmpxchg(&mut code.0, bytes, R11, R10);
+                        let success = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
+                        x64::alu_rr(&mut (&mut code.0, alloc), false, 0x31, RCX, RAX);
+                        x64::test_ri(&mut code.0, false, RCX, 1);
+                        let padding = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
+                        patch_rel32(code.as_mut_slice(), padding, retry)?;
+                        let done = code.len();
+                        patch_rel32(code.as_mut_slice(), success, done)?;
+                        x64::pop_r64(&mut (&mut code.0, alloc), RCX); // preserves ZF
+                    } else {
+                        x64::lock_cmpxchg(&mut code.0, bytes, rp, rn);
+                    }
+                    x64::setcc_zext(&mut code.0, Cc::E, R11); // R11 = ok (i1)
                     if vbits < 64 {
-                        X64EmitCtx::narrow_x64(&mut code, RAX, vbits);
+                        X64EmitCtx::narrow_x64(&mut code.0, RAX, vbits);
                     }
-                    x64::mov_rr(&mut code, true, R10, RAX); // R10 = old
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RAX); // R10 = old
                     if save_rax {
-                        x64::pop_r64(&mut code, RAX);
+                        x64::pop_r64(&mut (&mut code.0, alloc), RAX);
                     }
-                    store_x64_flag_pair(ctx, &mut code, inst, "unexpected x64 cmpxchg dst loc")?;
+                    store_x64_flag_pair(ctx, &mut code.0, inst, "unexpected x64 cmpxchg dst loc")?;
                 }
                 Op::Project => {
                     let at = to_idx(at_u32(view.data, inst));
@@ -6834,13 +7384,16 @@ fn emit_x64_alu_mem_inst<'a>(
                         match src_loc {
                             X64Loc::XmmPair(lo, hi) => {
                                 let sr = if field_idx == 0 { lo } else { hi };
-                                copy_fp(&mut code, double, vd, sr);
+                                copy_fp(&mut code.0, double, vd, sr);
                             }
                             X64Loc::PairSpill(s0, s1) => {
                                 let slot = if field_idx == 0 { s0 } else { s1 };
-                                x64::load_fp_disp(&mut code, double, vd, frame_reg, spill_off(spill_base, slot));
+                                x64::load_fp_disp(&mut code.0, double, vd, frame_reg, spill_off(spill_base, slot));
                             }
-                            _ => {
+                            X64Loc::None | X64Loc::Gpr(_) | X64Loc::Xmm(_) | X64Loc::GprSpill(_)
+                            | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_)
+                            | X64Loc::Vec512Spill(_) | X64Loc::GprPair(..) | X64Loc::AsmSpill(_)
+                            | X64Loc::WideOvfSpill(_) => {
                                 return Err(TierError::Refused {
                                     tier: TIER,
                                     inst: Some(u32_of(inst)),
@@ -6848,22 +7401,24 @@ fn emit_x64_alu_mem_inst<'a>(
                                 });
                             }
                         }
-                        ctx.store_fp_spill(&mut code, double, vd, sp);
+                        ctx.store_fp_spill(&mut code.0, double, vd, sp);
                     } else {
                         let (rd, sp) = ctx.dst_gpr(inst)?;
                         match src_loc {
                             X64Loc::GprPair(lo, hi) => {
                                 let sr = if field_idx == 0 { lo } else { hi };
-                                copy_gpr(&mut code, true, rd, sr);
+                                copy_gpr(&mut code.0, true, rd, sr);
                             }
                             X64Loc::PairSpill(s0, s1) => {
                                 let slot = if field_idx == 0 { s0 } else { s1 };
-                                x64::load_disp(&mut code, 8, rd, frame_reg, spill_off(spill_base, slot));
+                                x64::load_disp(&mut (&mut code.0, alloc), 8, rd, frame_reg, spill_off(spill_base, slot));
                             }
                             X64Loc::WideOvfSpill(base_slot) => {
-                                x64::load_disp(&mut code, 8, rd, frame_reg, spill_off(spill_base, base_slot + 2));
+                                x64::load_disp(&mut (&mut code.0, alloc), 8, rd, frame_reg, spill_off(spill_base, base_slot + 2));
                             }
-                            _ => {
+                            X64Loc::None | X64Loc::Gpr(_) | X64Loc::Xmm(_) | X64Loc::GprSpill(_)
+                            | X64Loc::XmmSpill(_) | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_)
+                            | X64Loc::Vec512Spill(_) | X64Loc::XmmPair(..) | X64Loc::AsmSpill(_) => {
                                 return Err(TierError::Refused {
                                     tier: TIER,
                                     inst: Some(u32_of(inst)),
@@ -6871,21 +7426,23 @@ fn emit_x64_alu_mem_inst<'a>(
                                 });
                             }
                         }
-                        ctx.store_gpr_spill(&mut code, rd, sp);
+                        ctx.store_gpr_spill(&mut code.0, rd, sp);
                     }
                 }
                 Op::Fence => {
                     if !Flags(at_u8(view.flags, inst)).contains(Flags::SINGLE_THREAD)
                         && Flags(at_u8(view.flags, inst)).ordering() == Some(Ordering::SeqCst)
                     {
-                        x64::mfence(&mut code);
+                        x64::mfence(&mut code.0);
                     }
                 }
                 Op::DataAddr | Op::FuncAddr => {
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let mut rows = Vec::new_in(alloc);
-                    emit_symbol_addr(&mut code, out, &view, names, inst, rd, &mut rows, alloc)?;
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    let mut rows = scratch_vec(cap::Vec::new());
+                    let first_target = out.targets.len();
+                    emit_symbol_addr(&mut code.0, out, &view, names, inst, rd, &mut rows.0)?;
+                    index_x64_outsides(&mut ctx.c_routines, out, first_target);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::TlsAddr => {
                     // System V AMD64 ELF indexed thread-local fast path + slow-path getter (`blaze-code/src/tls.rs`):
@@ -6895,49 +7452,49 @@ fn emit_x64_alu_mem_inst<'a>(
                     //   slow miss: call TlsGetter(rdi=desc, rsi=index, rdx=root_at) -> rax!
                     let (rd, sp) = ctx.dst_gpr(inst)?;
                     let rec = view.reference(RefId(at_u32(view.data, inst)));
-                    let desc_t = resolve_x64_outside(names, Outside::TlsDesc, Space::Static, false, out, inst)?;
+                    let desc_t = resolve_x64_outside(names, Outside::TlsDesc, Space::Static, true, out, inst)?;
                     let idx_t = resolve_x64_outside(names, Outside::Tls(rec.place), Space::Tls, false, out, inst)?;
-                    let getter_t = resolve_x64_outside(names, Outside::TlsGetter, Space::Func, false, out, inst)?;
-                    let d_desc = u32_of(x64::mov_rip_got(&mut code, RDI));
-                    with alloc = alloc { out.relocs.push(Reloc { at: d_desc, in_relro: false, kind: RelocKind::GotPc32, target: desc_t, addend: -4 }); }
-                    x64::load_disp(&mut code, 8, R10, RDI, blaze_code::tls::DESC_ROOT);
+                    let getter_t = resolve_x64_outside(names, Outside::TlsGetter, Space::Func, true, out, inst)?;
+                    let d_desc = u32_of(x64::mov_rip_got(&mut code.0, RDI));
+                    out.relocs.push(Reloc { at: d_desc, in_relro: false, kind: RelocKind::GotPc32, target: desc_t, addend: -4 });
+                    x64::load_disp(&mut (&mut code.0, alloc), 8, R10, RDI, blaze_code::tls::DESC_ROOT);
                     // Sign-extend bit 62 over the `ROOT_OWN` flag bit (bit 63).
-                    x64::shift_ri(&mut code, true, 4, R10, 1);
-                    x64::shift_ri(&mut code, true, 7, R10, 1);
-                    x64::mov_fs_zero(&mut code, RDX);
-                    x64::alu_rr(&mut code, true, 0x01, RDX, R10);
-                    x64::load_disp(&mut code, 8, R11, RDX, 0);
-                    let d_idx = u32_of(x64::mov_rip_got(&mut code, RSI));
-                    with alloc = alloc { out.relocs.push(Reloc { at: d_idx, in_relro: false, kind: RelocKind::GotPc32, target: idx_t, addend: -4 }); }
-                    x64::test_rr(&mut code, true, R11, R11);
-                    let no_table = x64::jcc_rel32(&mut code, Cc::E);
-                    x64::load_disp(&mut code, 8, R10, R11, blaze_code::tls::TABLE_LEN);
-                    x64::alu_rr(&mut code, true, 0x39, RSI, R10);
-                    let too_short = x64::jcc_rel32(&mut code, Cc::Ae);
-                    x64::load_sib_disp(&mut code, 8, RAX, R11, RSI, 3, blaze_code::tls::TABLE_SLOTS);
-                    x64::test_rr(&mut code, true, RAX, RAX);
-                    let found = x64::jcc_rel32(&mut code, Cc::Ne);
-                    patch_here(&mut code, no_table);
-                    patch_here(&mut code, too_short);
-                    ctx.emit_relocated_call(&mut code, out, getter_t);
-                    patch_here(&mut code, found);
-                    copy_gpr(&mut code, true, rd, RAX);
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    x64::shift_ri(&mut code.0, true, 4, R10, 1);
+                    x64::shift_ri(&mut code.0, true, 7, R10, 1);
+                    x64::mov_fs_zero(&mut (&mut code.0, alloc), RDX);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, RDX, R10);
+                    x64::load_disp(&mut (&mut code.0, alloc), 8, R11, RDX, 0);
+                    let d_idx = u32_of(x64::mov_rip_got(&mut code.0, RSI));
+                    out.relocs.push(Reloc { at: d_idx, in_relro: false, kind: RelocKind::GotPc32, target: idx_t, addend: -4 });
+                    x64::test_rr(&mut (&mut code.0, alloc), true, R11, R11);
+                    let no_table = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
+                    x64::load_disp(&mut (&mut code.0, alloc), 8, R10, R11, blaze_code::tls::TABLE_LEN);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x39, RSI, R10);
+                    let too_short = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ae);
+                    x64::load_sib_disp(&mut code.0, 8, RAX, R11, RSI, 3, blaze_code::tls::TABLE_SLOTS);
+                    x64::test_rr(&mut (&mut code.0, alloc), true, RAX, RAX);
+                    let found = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                    patch_here(code.as_mut_slice(), no_table)?;
+                    patch_here(code.as_mut_slice(), too_short)?;
+                    ctx.emit_relocated_call(&mut code.0, out, getter_t, ctx.record_continue);
+                    patch_here(code.as_mut_slice(), found)?;
+                    copy_gpr(&mut code.0, true, rd, RAX);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Neg | Op::Not => {
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let rs = ctx.load_gpr(&mut code, at_u32(view.data, inst), R10)?;
+                    let rs = ctx.load_gpr(&mut code.0, at_u32(view.data, inst), R10)?;
                     let w64 = bits != 32;
-                    copy_gpr(&mut code, w64, rd, rs);
+                    copy_gpr(&mut code.0, w64, rd, rs);
                     if op == Op::Neg {
-                        x64::neg_r(&mut code, w64, rd);
+                        x64::neg_r(&mut code.0, w64, rd);
                     } else {
-                        x64::not_r(&mut code, w64, rd);
+                        x64::not_r(&mut code.0, w64, rd);
                     }
                     if bits < 32 {
-                        X64EmitCtx::narrow_x64(&mut code, rd, bits);
+                        X64EmitCtx::narrow_x64(&mut code.0, rd, bits);
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor => {
                     let (rd, sp) = ctx.dst_gpr(inst)?;
@@ -6945,9 +7502,9 @@ fn emit_x64_alu_mem_inst<'a>(
                     if let (Op::Add, X64Fusion::LeaAddScale { a, b, scale_log2, .. }) =
                         (op, at_fusion(fusion, inst))
                     {
-                        let ra = ctx.load_gpr(&mut code, a, R10)?;
-                        let rb = ctx.load_gpr(&mut code, b, R11)?;
-                        x64::lea_sib(&mut code, w64, rd, ra, rb, scale_log2, 0);
+                        let ra = ctx.load_gpr(&mut code.0, a, R10)?;
+                        let rb = ctx.load_gpr(&mut code.0, b, R11)?;
+                        x64::lea_sib(&mut code.0, w64, rd, ra, rb, scale_log2, 0);
                     } else {
                         let encoding = if op == Op::Add {
                             X64IntBin::Group1(0)
@@ -6969,18 +7526,18 @@ fn emit_x64_alu_mem_inst<'a>(
                             if op == Op::Sub { None } else { imm32(lhs).map(|c| (rhs, c)) }
                         });
                         if let Some((value, imm)) = pair {
-                            let src = ctx.load_gpr(&mut code, value, R10)?;
-                            encoding.emit_imm(&mut code, w64, rd, src, imm);
+                            let src = ctx.load_gpr(&mut code.0, value, R10)?;
+                            encoding.emit_imm(&mut code.0, w64, rd, src, imm);
                         } else {
-                            let rl = ctx.load_gpr(&mut code, lhs, R10)?;
-                            let rr = ctx.load_gpr(&mut code, rhs, R11)?;
-                            encoding.emit_regs(&mut code, w64, rd, rl, rr);
+                            let rl = ctx.load_gpr(&mut code.0, lhs, R10)?;
+                            let rr = ctx.load_gpr(&mut code.0, rhs, R11)?;
+                            encoding.emit_regs(&mut code.0, w64, rd, rl, rr);
                         }
                         if bits < 32 && matches!(op, Op::Add | Op::Sub | Op::Mul) {
-                            X64EmitCtx::narrow_x64(&mut code, rd, bits);
+                            X64EmitCtx::narrow_x64(&mut code.0, rd, bits);
                         }
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr => {
                     let (lhs, rhs) = ctx.binary_args(inst);
@@ -6997,66 +7554,72 @@ fn emit_x64_alu_mem_inst<'a>(
                     } else {
                         7
                     };
-                    let rl = ctx.load_gpr(&mut code, lhs, R10)?;
+                    let rl = ctx.load_gpr(&mut code.0, lhs, R10)?;
                     if bits < 32 {
                         // LIR: the amount is taken modulo the width. The value is widened to 64
                         // bits (sign-extended for `ashr`, replicated every `bits` for a rotate)
                         // so a 64-bit shift by `amount < bits` gives the narrow result.
-                        X64EmitCtx::extend_x64(&mut code, R10, rl, bits, op == Op::Ashr);
+                        X64EmitCtx::extend_x64(&mut code.0, R10, rl, bits, op == Op::Ashr);
                         if matches!(op, Op::Rotl | Op::Rotr) {
-                            x64::mov_imm64(&mut code, R11, u64::MAX / (u64::MAX >> (64 - bits)));
-                            x64::imul_rr(&mut code, true, R10, R11);
+                            x64::mov_imm64(&mut code.0, R11, u64::MAX / (u64::MAX >> (64 - bits)));
+                            x64::imul_rr(&mut code.0, true, R10, R11);
                         }
                         if let Some(k) = at_opt(const_u64, to_idx(rhs)) {
                             let sh = u8_of(k % u64::from(bits));
                             if sh > 0 {
-                                x64::shift_ri(&mut code, true, ext, R10, sh);
+                                x64::shift_ri(&mut code.0, true, ext, R10, sh);
                             }
                         } else {
-                            let rr = ctx.load_gpr(&mut code, rhs, R11)?;
-                            x64::push_r64(&mut code, RCX);
-                            x64::mov_rr(&mut code, true, RCX, rr);
-                            x64::alu_ri(&mut code, false, 4, RCX, bits.cast_signed() - 1);
-                            x64::shift_cl(&mut code, true, ext, R10);
-                            x64::pop_r64(&mut code, RCX);
+                            let rr = ctx.load_gpr(&mut code.0, rhs, R11)?;
+                            x64::push_r64(&mut (&mut code.0, alloc), RCX);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, RCX, rr);
+                            x64::alu_ri(&mut (&mut code.0, alloc), false, 4, RCX, i32_of(bits) - 1);
+                            x64::shift_cl(&mut code.0, true, ext, R10);
+                            x64::pop_r64(&mut (&mut code.0, alloc), RCX);
                         }
-                        x64::mov_rr(&mut code, true, rd, R10);
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, rd, R10);
                     } else if let Some(k) = at_opt(const_u64, to_idx(rhs)) {
                         let sh = u8_of(k & u64::from(bits - 1));
-                        copy_gpr(&mut code, w64, rd, rl);
+                        copy_gpr(&mut code.0, w64, rd, rl);
                         if sh > 0 {
-                            x64::shift_ri(&mut code, w64, ext, rd, sh);
+                            x64::shift_ri(&mut code.0, w64, ext, rd, sh);
                         }
                     } else if has_bmi2 && matches!(op, Op::Shl | Op::Lshr | Op::Ashr) && (bits == 64 || bits == 32) {
                         // BMI2 3-operand variable shift (`shlx`/`shrx`/`sarx`) — ZERO `rcx` clobber!
-                        let rr = ctx.load_gpr(&mut code, rhs, R11)?;
-                        let pp = if op == Op::Shl { 1 } else if op == Op::Ashr { 2 } else { 3 };
-                        x64::bmi2_shiftx(&mut code, w64, pp, rd, rl, rr);
+                        let rr = ctx.load_gpr(&mut code.0, rhs, R11)?;
+                        let shift = if op == Op::Shl {
+                            x64::Bmi2Shift::Shl
+                        } else if op == Op::Ashr {
+                            x64::Bmi2Shift::Ashr
+                        } else {
+                            x64::Bmi2Shift::Lshr
+                        };
+                        x64::bmi2_shiftx(&mut code.0, w64, shift, rd, rl, rr);
                     } else {
                         // Variable shift uses `CL`: save `RCX` into `R11` if needed.
-                        let rr = ctx.load_gpr(&mut code, rhs, R11)?;
+                        let rr = ctx.load_gpr(&mut code.0, rhs, R11)?;
                         let save_rcx = rr != RCX && rd != RCX;
                         if save_rcx {
-                            x64::push_r64(&mut code, RCX);
+                            x64::push_r64(&mut (&mut code.0, alloc), RCX);
                         }
                         if rd == RCX {
-                            x64::mov_rr(&mut code, true, R10, rl);
-                            x64::mov_rr(&mut code, true, RCX, rr);
-                            x64::shift_cl(&mut code, w64, ext, R10);
-                            x64::mov_rr(&mut code, true, rd, R10);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, R10, rl);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, RCX, rr);
+                            x64::shift_cl(&mut code.0, w64, ext, R10);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, rd, R10);
                         } else {
-                            copy_gpr(&mut code, w64, rd, rl);
-                            copy_gpr(&mut code, true, RCX, rr);
-                            x64::shift_cl(&mut code, w64, ext, rd);
+                            copy_gpr(&mut code.0, w64, rd, rl);
+                            copy_gpr(&mut code.0, true, RCX, rr);
+                            x64::shift_cl(&mut code.0, w64, ext, rd);
                         }
                         if save_rcx {
-                            x64::pop_r64(&mut code, RCX);
+                            x64::pop_r64(&mut (&mut code.0, alloc), RCX);
                         }
                     }
                     if bits < 32 {
-                        X64EmitCtx::narrow_x64(&mut code, rd, bits);
+                        X64EmitCtx::narrow_x64(&mut code.0, rd, bits);
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem | Op::Umulhi | Op::Smulhi => {
                     let (ra_v, rb_v) = ctx.binary_args(inst);
@@ -7065,15 +7628,15 @@ fn emit_x64_alu_mem_inst<'a>(
                         // The entire narrow product fits in one register. RDX would
                         // contain bits 64..127, not the high half at this width.
                         let signed = op == Op::Smulhi;
-                        let ra = ctx.load_gpr(&mut code, ra_v, R10)?;
-                        let rb = ctx.load_gpr(&mut code, rb_v, R11)?;
-                        X64EmitCtx::extend_x64(&mut code, R10, ra, bits, signed);
-                        X64EmitCtx::extend_x64(&mut code, R11, rb, bits, signed);
-                        x64::imul_rr(&mut code, true, R10, R11);
-                        x64::shift_ri(&mut code, true, 5, R10, u8_of(bits));
-                        X64EmitCtx::narrow_x64(&mut code, R10, bits);
-                        copy_gpr(&mut code, true, rd, R10);
-                        ctx.store_gpr_spill(&mut code, rd, sp);
+                        let ra = ctx.load_gpr(&mut code.0, ra_v, R10)?;
+                        let rb = ctx.load_gpr(&mut code.0, rb_v, R11)?;
+                        X64EmitCtx::extend_x64(&mut code.0, R10, ra, bits, signed);
+                        X64EmitCtx::extend_x64(&mut code.0, R11, rb, bits, signed);
+                        x64::imul_rr(&mut code.0, true, R10, R11);
+                        x64::shift_ri(&mut code.0, true, 5, R10, u8_of(bits));
+                        X64EmitCtx::narrow_x64(&mut code.0, R10, bits);
+                        copy_gpr(&mut code.0, true, rd, R10);
+                        ctx.store_gpr_spill(&mut code.0, rd, sp);
                         return Ok((code, true));
                     }
                     let plan = if op == Op::Udiv && bits == 64 {
@@ -7086,103 +7649,103 @@ fn emit_x64_alu_mem_inst<'a>(
                     let save_rax = !use_mulx && rd != RAX;
                     let save_rdx = rd != RDX;
                     if save_rax {
-                        x64::push_r64(&mut code, RAX);
+                        x64::push_r64(&mut (&mut code.0, alloc), RAX);
                     }
                     if save_rdx {
-                        x64::push_r64(&mut code, RDX);
+                        x64::push_r64(&mut (&mut code.0, alloc), RDX);
                     }
                     // Note: stack pointer shifted by `(save_rax + save_rdx) * 8`!
                     let sp_adj = (if save_rax { 8i32 } else { 0i32 }) + (if save_rdx { 8i32 } else { 0i32 });
-                    let mut ra = ctx.load_gpr_adjusted(&mut code, ra_v, R10, sp_adj)?;
+                    let mut ra = ctx.load_gpr_adjusted(&mut code.0, ra_v, R10, sp_adj)?;
                     if let Some(magic_plan) = plan {
                         if use_mulx && ra == RDX {
-                            x64::mov_rr(&mut code, true, R10, RDX);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RDX);
                             ra = R10;
                         }
                         match magic_plan {
                             MagicUdiv64::CompareGe(d) => {
-                                x64::mov_imm64(&mut code, R11, d);
-                                x64::alu_rr(&mut code, true, 0x39, ra, R11);
-                                x64::setcc_zext(&mut code, Cc::Ae, R10);
+                                x64::mov_imm64(&mut code.0, R11, d);
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x39, ra, R11);
+                                x64::setcc_zext(&mut code.0, Cc::Ae, R10);
                             }
                             MagicUdiv64::MulShift { magic, shift } => {
                                 if use_mulx {
-                                    x64::mov_imm64(&mut code, RDX, magic);
-                                    x64::bmi2_mulx(&mut code, R10, R11, ra); // R10 = umulh(magic, ra)
+                                    x64::mov_imm64(&mut code.0, RDX, magic);
+                                    x64::bmi2_mulx(&mut code.0, R10, R11, ra); // R10 = umulh(magic, ra)
                                     if shift > 0 {
-                                        x64::shift_ri(&mut code, true, 5, R10, u8_of(shift));
+                                        x64::shift_ri(&mut code.0, true, 5, R10, u8_of(shift));
                                     }
                                 } else {
-                                    x64::mov_rr(&mut code, true, RAX, ra);
-                                    x64::mov_imm64(&mut code, R11, magic);
-                                    x64::mul_r64(&mut code, R11); // RDX = umulh(ra, magic)
+                                    x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, ra);
+                                    x64::mov_imm64(&mut code.0, R11, magic);
+                                    x64::mul_r64(&mut code.0, R11); // RDX = umulh(ra, magic)
                                     if shift > 0 {
-                                        x64::shift_ri(&mut code, true, 5, RDX, u8_of(shift));
+                                        x64::shift_ri(&mut code.0, true, 5, RDX, u8_of(shift));
                                     }
-                                    x64::mov_rr(&mut code, true, R10, RDX);
+                                    x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RDX);
                                 }
                             }
                             MagicUdiv64::MulAddShift { magic, post_shift } => {
                                 if !use_mulx || ra != R10 {
-                                    x64::mov_rr(&mut code, true, R10, ra);
+                                    x64::mov_rr(&mut (&mut code.0, alloc), true, R10, ra);
                                 }
                                 if use_mulx {
-                                    x64::mov_imm64(&mut code, RDX, magic);
-                                    x64::bmi2_mulx(&mut code, RDX, R11, R10); // RDX = q
+                                    x64::mov_imm64(&mut code.0, RDX, magic);
+                                    x64::bmi2_mulx(&mut code.0, RDX, R11, R10); // RDX = q
                                 } else {
-                                    x64::mov_rr(&mut code, true, RAX, ra);
-                                    x64::mov_imm64(&mut code, R11, magic);
-                                    x64::mul_r64(&mut code, R11); // RDX = q
+                                    x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, ra);
+                                    x64::mov_imm64(&mut code.0, R11, magic);
+                                    x64::mul_r64(&mut code.0, R11); // RDX = q
                                 }
-                                x64::alu_rr(&mut code, true, 0x29, R10, RDX); // R10 = ra - q
-                                x64::shift_ri(&mut code, true, 5, R10, 1); // >> 1
-                                x64::alu_rr(&mut code, true, 0x01, R10, RDX); // + q
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x29, R10, RDX); // R10 = ra - q
+                                x64::shift_ri(&mut code.0, true, 5, R10, 1); // >> 1
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, R10, RDX); // + q
                                 if post_shift > 0 {
-                                    x64::shift_ri(&mut code, true, 5, R10, u8_of(post_shift));
+                                    x64::shift_ri(&mut code.0, true, 5, R10, u8_of(post_shift));
                                 }
                             }
                         }
                     } else if use_mulx {
-                        let rb = ctx.load_gpr_adjusted(&mut code, rb_v, R11, sp_adj)?;
+                        let rb = ctx.load_gpr_adjusted(&mut code.0, rb_v, R11, sp_adj)?;
                         if ra == RDX {
-                            x64::bmi2_mulx(&mut code, R10, R11, rb);
+                            x64::bmi2_mulx(&mut code.0, R10, R11, rb);
                         } else if rb == RDX {
-                            x64::bmi2_mulx(&mut code, R10, R11, ra);
+                            x64::bmi2_mulx(&mut code.0, R10, R11, ra);
                         } else {
-                            x64::mov_rr(&mut code, true, RDX, ra);
-                            x64::bmi2_mulx(&mut code, R10, R11, rb);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, RDX, ra);
+                            x64::bmi2_mulx(&mut code.0, R10, R11, rb);
                         }
                     } else {
-                        let rb = ctx.load_gpr_adjusted(&mut code, rb_v, R11, sp_adj)?;
-                        x64::mov_rr(&mut code, true, R11, rb);
-                        x64::mov_rr(&mut code, true, RAX, ra);
+                        let rb = ctx.load_gpr_adjusted(&mut code.0, rb_v, R11, sp_adj)?;
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, R11, rb);
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, ra);
                         if op == Op::Umulhi {
-                            x64::mul_r64(&mut code, R11);
-                            x64::mov_rr(&mut code, true, R10, RDX);
+                            x64::mul_r64(&mut code.0, R11);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RDX);
                         } else if op == Op::Smulhi {
-                            x64::imul_1op_r64(&mut code, R11);
-                            x64::mov_rr(&mut code, true, R10, RDX);
+                            x64::imul_1op_r64(&mut code.0, R11);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RDX);
                         } else {
-                            emit_scalar_div(&mut code, out, op, bits)?;
+                            emit_scalar_div(&mut code.0, out, op, bits)?;
                         }
                     }
                     if save_rdx {
-                        x64::pop_r64(&mut code, RDX);
+                        x64::pop_r64(&mut (&mut code.0, alloc), RDX);
                     }
                     if save_rax {
-                        x64::pop_r64(&mut code, RAX);
+                        x64::pop_r64(&mut (&mut code.0, alloc), RAX);
                     }
-                    copy_gpr(&mut code, true, rd, R10);
+                    copy_gpr(&mut code.0, true, rd, R10);
                     if bits < 64 {
-                        X64EmitCtx::narrow_x64(&mut code, rd, bits);
+                        X64EmitCtx::narrow_x64(&mut code.0, rd, bits);
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
                     let at = to_idx(at_u32(view.data, inst));
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let rl = ctx.load_gpr(&mut code, at_u32(view.extra, at), R10)?;
-                    let rr = ctx.load_gpr(&mut code, at_u32(view.extra, at + 1), R11)?;
+                    let rl = ctx.load_gpr(&mut code.0, at_u32(view.extra, at), R10)?;
+                    let rr = ctx.load_gpr(&mut code.0, at_u32(view.extra, at + 1), R11)?;
                     // Signed i1 orders 1 (-1) before 0.
                     let cc = if op == Op::Umin || (bits == 1 && op == Op::Smax) {
                         Cc::A
@@ -7194,15 +7757,15 @@ fn emit_x64_alu_mem_inst<'a>(
                         Cc::L
                     };
                     // Narrow inputs are zero-extended. Compare at their actual sign bit.
-                    x64::alu_rr_sized(&mut code, x64_alu_bytes(bits), 0x39, rl, rr);
+                    x64::alu_rr_sized(&mut code.0, x64_alu_width(bits, inst)?, x64::SizedAlu::Cmp, rl, rr);
                     let w64 = bits != 32;
                     if rd == rr {
-                        x64::cmovcc(&mut code, w64, cc.invert(), rd, rl);
+                        x64::cmovcc(&mut code.0, w64, cc.invert(), rd, rl);
                     } else {
-                        copy_gpr(&mut code, w64, rd, rl);
-                        x64::cmovcc(&mut code, w64, cc, rd, rr);
+                        copy_gpr(&mut code.0, w64, rd, rl);
+                        x64::cmovcc(&mut code.0, w64, cc, rd, rr);
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::UaddOverflow
                 | Op::SaddOverflow
@@ -7212,133 +7775,135 @@ fn emit_x64_alu_mem_inst<'a>(
                 | Op::SmulOverflow => {
                     let (lhs_v, rhs_v) = ctx.binary_args(inst);
                     let op_bits = ty_at(view.tys, to_idx(lhs_v)).bits(64);
-                    let bytes = x64_alu_bytes(op_bits);
+                    let width = x64_alu_width(op_bits, inst)?;
                     let dst_loc = at_loc(loc_of, inst);
                     if matches!(op, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow) {
                         let is_sub = matches!(op, Op::UsubOverflow | Op::SsubOverflow);
                         let is_signed = matches!(op, Op::SaddOverflow | Op::SsubOverflow);
-                        let ra = ctx.load_gpr(&mut code, lhs_v, R10)?;
-                        let rb = ctx.load_gpr(&mut code, rhs_v, R11)?;
-                        copy_gpr(&mut code, true, R10, ra);
-                        x64::alu_rr_sized(&mut code, bytes, if is_sub { 0x29 } else { 0x01 }, R10, rb);
-                        x64::setcc_zext(&mut code, if is_signed { Cc::O } else { Cc::B }, R11);
+                        let ra = ctx.load_gpr(&mut code.0, lhs_v, R10)?;
+                        let rb = ctx.load_gpr(&mut code.0, rhs_v, R11)?;
+                        copy_gpr(&mut code.0, true, R10, ra);
+                        let alu = if is_sub { x64::SizedAlu::Sub } else { x64::SizedAlu::Add };
+                        x64::alu_rr_sized(&mut code.0, width, alu, R10, rb);
+                        x64::setcc_zext(&mut code.0, if is_signed { Cc::O } else { Cc::B }, R11);
                         if op_bits < 32 {
-                            X64EmitCtx::narrow_x64(&mut code, R10, op_bits);
+                            X64EmitCtx::narrow_x64(&mut code.0, R10, op_bits);
                         }
                     } else if op == Op::UmulOverflow && op_bits == 64 {
                         let save_rax = !matches!(dst_loc, X64Loc::GprPair(a, b) if a == RAX || b == RAX);
                         let save_rdx = !matches!(dst_loc, X64Loc::GprPair(a, b) if a == RDX || b == RDX);
                         if save_rax {
-                            x64::push_r64(&mut code, RAX);
+                            x64::push_r64(&mut (&mut code.0, alloc), RAX);
                         }
                         if save_rdx {
-                            x64::push_r64(&mut code, RDX);
+                            x64::push_r64(&mut (&mut code.0, alloc), RDX);
                         }
                         let sp_adj = (if save_rax { 8i32 } else { 0i32 }) + (if save_rdx { 8i32 } else { 0i32 });
-                        let ra = ctx.load_gpr_adjusted(&mut code, lhs_v, R10, sp_adj)?;
-                        let rb = ctx.load_gpr_adjusted(&mut code, rhs_v, R11, sp_adj)?;
-                        x64::mov_rr(&mut code, true, R11, rb);
-                        x64::mov_rr(&mut code, true, RAX, ra);
-                        x64::mul_r64(&mut code, R11); // RDX:RAX = RAX * R11; CF=OF=(RDX!=0)
-                        x64::setcc_zext(&mut code, Cc::B, R11);
-                        x64::mov_rr(&mut code, true, R10, RAX);
+                        let ra = ctx.load_gpr_adjusted(&mut code.0, lhs_v, R10, sp_adj)?;
+                        let rb = ctx.load_gpr_adjusted(&mut code.0, rhs_v, R11, sp_adj)?;
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, R11, rb);
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, RAX, ra);
+                        x64::mul_r64(&mut code.0, R11); // RDX:RAX = RAX * R11; CF=OF=(RDX!=0)
+                        x64::setcc_zext(&mut code.0, Cc::B, R11);
+                        x64::mov_rr(&mut (&mut code.0, alloc), true, R10, RAX);
                         if save_rdx {
-                            x64::pop_r64(&mut code, RDX);
+                            x64::pop_r64(&mut (&mut code.0, alloc), RDX);
                         }
                         if save_rax {
-                            x64::pop_r64(&mut code, RAX);
+                            x64::pop_r64(&mut (&mut code.0, alloc), RAX);
                         }
                     } else {
-                        let ra = ctx.load_gpr(&mut code, lhs_v, R10)?;
-                        let rb = ctx.load_gpr(&mut code, rhs_v, R11)?;
+                        let ra = ctx.load_gpr(&mut code.0, lhs_v, R10)?;
+                        let rb = ctx.load_gpr(&mut code.0, rhs_v, R11)?;
                         let signed = op == Op::SmulOverflow;
                         if matches!(op_bits, 8 | 16) {
-                            X64EmitCtx::extend_x64(&mut code, R10, ra, op_bits, signed);
-                            X64EmitCtx::extend_x64(&mut code, R11, rb, op_bits, signed);
-                            x64::imul_rr(&mut code, false, R10, R11);
+                            X64EmitCtx::extend_x64(&mut code.0, R10, ra, op_bits, signed);
+                            X64EmitCtx::extend_x64(&mut code.0, R11, rb, op_bits, signed);
+                            x64::imul_rr(&mut code.0, false, R10, R11);
                             if signed {
-                                X64EmitCtx::extend_x64(&mut code, R11, R10, op_bits, true);
-                                x64::alu_rr(&mut code, false, 0x39, R10, R11);
-                                x64::setcc_zext(&mut code, Cc::Ne, R11);
+                                X64EmitCtx::extend_x64(&mut code.0, R11, R10, op_bits, true);
+                                x64::alu_rr(&mut (&mut code.0, alloc), false, 0x39, R10, R11);
+                                x64::setcc_zext(&mut code.0, Cc::Ne, R11);
                             } else {
-                                x64::alu_ri(&mut code, false, 7, R10, if op_bits == 8 { 0xff } else { 0xffff });
-                                x64::setcc_zext(&mut code, Cc::A, R11);
+                                x64::alu_ri(&mut (&mut code.0, alloc), false, 7, R10, if op_bits == 8 { 0xff } else { 0xffff });
+                                x64::setcc_zext(&mut code.0, Cc::A, R11);
                             }
-                            X64EmitCtx::narrow_x64(&mut code, R10, op_bits);
+                            X64EmitCtx::narrow_x64(&mut code.0, R10, op_bits);
                         } else if !signed {
                             // 32-bit unsigned overflow iff the upper product half is nonzero.
-                            x64::mov_rr(&mut code, false, R10, ra);
-                            x64::mov_rr(&mut code, false, R11, rb);
-                            x64::imul_rr(&mut code, true, R10, R11);
-                            x64::mov_rr(&mut code, true, R11, R10);
-                            x64::shift_ri(&mut code, true, 5, R11, 32);
-                            x64::test_rr(&mut code, false, R11, R11);
-                            x64::setcc_zext(&mut code, Cc::Ne, R11);
-                            x64::mov_rr(&mut code, false, R10, R10);
+                            x64::mov_rr(&mut (&mut code.0, alloc), false, R10, ra);
+                            x64::mov_rr(&mut (&mut code.0, alloc), false, R11, rb);
+                            x64::imul_rr(&mut code.0, true, R10, R11);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, R11, R10);
+                            x64::shift_ri(&mut code.0, true, 5, R11, 32);
+                            x64::test_rr(&mut (&mut code.0, alloc), false, R11, R11);
+                            x64::setcc_zext(&mut code.0, Cc::Ne, R11);
+                            x64::mov_rr(&mut (&mut code.0, alloc), false, R10, R10);
                         } else if matches!(op_bits, 32 | 64) {
                             let w64 = op_bits == 64;
-                            copy_gpr(&mut code, w64, R10, ra);
-                            x64::imul_rr(&mut code, w64, R10, rb);
-                            x64::setcc_zext(&mut code, Cc::O, R11);
+                            copy_gpr(&mut code.0, w64, R10, ra);
+                            x64::imul_rr(&mut code.0, w64, R10, rb);
+                            x64::setcc_zext(&mut code.0, Cc::O, R11);
                         }
                     }
-                    store_x64_flag_pair(ctx, &mut code, inst, "unexpected x64 overflow dst loc")?;
+                    store_x64_flag_pair(ctx, &mut code.0, inst, "unexpected x64 overflow dst loc")?;
                 }
                 Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
                     let (lhs_v, rhs_v) = ctx.binary_args(inst);
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let bytes = x64_alu_bytes(bits);
-                    let ra = ctx.load_gpr(&mut code, lhs_v, R10)?;
-                    let rb = ctx.load_gpr(&mut code, rhs_v, R11)?;
-                    copy_gpr(&mut code, true, rd, ra);
+                    let width = x64_alu_width(bits, inst)?;
+                    let ra = ctx.load_gpr(&mut code.0, lhs_v, R10)?;
+                    let rb = ctx.load_gpr(&mut code.0, rhs_v, R11)?;
+                    copy_gpr(&mut code.0, true, rd, ra);
                     if op == Op::UaddSat {
                         let max_u = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-                        x64::alu_rr_sized(&mut code, bytes, 0x01, rd, rb);
-                        x64::mov_imm64(&mut code, R11, max_u); // non-zero imm -> `mov`, preserves CF!
-                        x64::cmovcc(&mut code, true, Cc::B, rd, R11);
+                        x64::alu_rr_sized(&mut code.0, width, x64::SizedAlu::Add, rd, rb);
+                        x64::mov_imm64(&mut code.0, R11, max_u); // non-zero imm -> `mov`, preserves CF!
+                        x64::cmovcc(&mut code.0, true, Cc::B, rd, R11);
                     } else if op == Op::UsubSat {
-                        x64::alu_rr_sized(&mut code, bytes, 0x29, rd, rb);
-                        x64::sbb_rr(&mut code, R11, R11); // CF=1 => -1, CF=0 => 0
-                        x64::not_r(&mut code, true, R11); // CF=1 => 0, CF=0 => -1
-                        x64::alu_rr(&mut code, true, 0x21, rd, R11);
+                        x64::alu_rr_sized(&mut code.0, width, x64::SizedAlu::Sub, rd, rb);
+                        x64::sbb_rr(&mut code.0, R11, R11); // CF=1 => -1, CF=0 => 0
+                        x64::not_r(&mut code.0, true, R11); // CF=1 => 0, CF=0 => -1
+                        x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, rd, R11);
                     } else if matches!(op, Op::SaddSat | Op::SsubSat) {
                         let min_s = 1u64 << (bits - 1);
                         let max_s = min_s - 1;
-                        x64::alu_rr_sized(&mut code, bytes, if op == Op::SsubSat { 0x29 } else { 0x01 }, rd, rb);
-                        let skip_ovf = x64::jcc_rel32(&mut code, Cc::No);
+                        let alu = if op == Op::SsubSat { x64::SizedAlu::Sub } else { x64::SizedAlu::Add };
+                        x64::alu_rr_sized(&mut code.0, width, alu, rd, rb);
+                        let skip_ovf = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::No);
                         // Overflow: wrapped sign (SF) is opposite true sign -> SF=1 => max_s, SF=0 => min_s!
-                        x64::mov_imm64(&mut code, rd, min_s);
-                        x64::mov_imm64(&mut code, R11, max_s);
-                        x64::cmovcc(&mut code, true, Cc::S, rd, R11);
-                        patch_here(&mut code, skip_ovf);
+                        x64::mov_imm64(&mut code.0, rd, min_s);
+                        x64::mov_imm64(&mut code.0, R11, max_s);
+                        x64::cmovcc(&mut code.0, true, Cc::S, rd, R11);
+                        patch_here(code.as_mut_slice(), skip_ovf)?;
                     }
                     if bits < 64 {
-                        X64EmitCtx::narrow_x64(&mut code, rd, bits);
+                        X64EmitCtx::narrow_x64(&mut code.0, rd, bits);
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let rs = ctx.load_gpr(&mut code, at_u32(view.data, inst), R10)?;
+                    let rs = ctx.load_gpr(&mut code.0, at_u32(view.data, inst), R10)?;
                     let w64 = bits != 32;
                     if matches!(op, Op::Clz | Op::Ctz | Op::Popcnt) {
-                        emit_scalar_count(&mut code, op, bits, rd, rs, ctx.has_avx2 && ctx.has_fma);
+                        emit_scalar_count(&mut code.0, op, bits, rd, rs, ctx.has_avx2 && ctx.has_fma);
                     } else if op == Op::Bswap {
-                        copy_gpr(&mut code, w64, rd, rs);
+                        copy_gpr(&mut code.0, w64, rd, rs);
                         if bits == 64 || bits == 32 {
-                            x64::bswap(&mut code, bits == 64, rd);
+                            x64::bswap(&mut code.0, bits == 64, rd);
                         } else if bits == 16 {
-                            x64::bswap(&mut code, false, rd);
-                            x64::shift_ri(&mut code, false, 5, rd, 16);
+                            x64::bswap(&mut code.0, false, rd);
+                            x64::shift_ri(&mut code.0, false, 5, rd, 16);
                         }
                     } else if op == Op::Bitrev && bits == 1 {
-                        copy_gpr(&mut code, false, rd, rs);
+                        copy_gpr(&mut code.0, false, rd, rs);
                     } else if op == Op::Bitrev {
-                        copy_gpr(&mut code, bits == 64, rd, rs);
+                        copy_gpr(&mut code.0, bits == 64, rd, rs);
                         if bits == 64 {
                             let save_rax = rd == R10;
                             let mreg = if save_rax {
-                                x64::push_r64(&mut code, RAX);
+                                x64::push_r64(&mut (&mut code.0, alloc), RAX);
                                 RAX
                             } else {
                                 R10
@@ -7348,37 +7913,37 @@ fn emit_x64_alu_mem_inst<'a>(
                                 (0x3333_3333_3333_3333u64, 2u8),
                                 (0x0f0f_0f0f_0f0f_0f0fu64, 4u8),
                             ] {
-                                x64::mov_imm64(&mut code, mreg, mask);
-                                x64::mov_rr(&mut code, true, R11, rd);
-                                x64::alu_rr(&mut code, true, 0x21, rd, mreg);
-                                x64::shift_ri(&mut code, true, 4, rd, sh);
-                                x64::shift_ri(&mut code, true, 5, R11, sh);
-                                x64::alu_rr(&mut code, true, 0x21, R11, mreg);
-                                x64::alu_rr(&mut code, true, 0x09, rd, R11);
+                                x64::mov_imm64(&mut code.0, mreg, mask);
+                                x64::mov_rr(&mut (&mut code.0, alloc), true, R11, rd);
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, rd, mreg);
+                                x64::shift_ri(&mut code.0, true, 4, rd, sh);
+                                x64::shift_ri(&mut code.0, true, 5, R11, sh);
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, R11, mreg);
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, rd, R11);
                             }
                             if save_rax {
-                                x64::pop_r64(&mut code, RAX);
+                                x64::pop_r64(&mut (&mut code.0, alloc), RAX);
                             }
-                            x64::bswap(&mut code, true, rd);
+                            x64::bswap(&mut code.0, true, rd);
                         } else {
                             for (mask, sh) in [(0x5555_5555i32, 1u8), (0x3333_3333i32, 2u8), (0x0f0f_0f0fi32, 4u8)] {
-                                x64::mov_rr(&mut code, false, R11, rd);
-                                x64::alu_ri(&mut code, false, 4, rd, mask);
-                                x64::shift_ri(&mut code, false, 4, rd, sh);
-                                x64::shift_ri(&mut code, false, 5, R11, sh);
-                                x64::alu_ri(&mut code, false, 4, R11, mask);
-                                x64::alu_rr(&mut code, false, 0x09, rd, R11);
+                                x64::mov_rr(&mut (&mut code.0, alloc), false, R11, rd);
+                                x64::alu_ri(&mut (&mut code.0, alloc), false, 4, rd, mask);
+                                x64::shift_ri(&mut code.0, false, 4, rd, sh);
+                                x64::shift_ri(&mut code.0, false, 5, R11, sh);
+                                x64::alu_ri(&mut (&mut code.0, alloc), false, 4, R11, mask);
+                                x64::alu_rr(&mut (&mut code.0, alloc), false, 0x09, rd, R11);
                             }
                             match bits {
-                                8 => x64::movzx_b(&mut code, rd, rd),
+                                8 => x64::movzx_b(&mut code.0, rd, rd),
                                 16 => {
-                                    x64::mov_rr(&mut code, false, R11, rd);
-                                    x64::shift_ri(&mut code, false, 5, R11, 8);
-                                    x64::shift_ri(&mut code, false, 4, rd, 8);
-                                    x64::alu_rr(&mut code, false, 0x09, rd, R11);
-                                    x64::movzx_w(&mut code, rd, rd);
+                                    x64::mov_rr(&mut (&mut code.0, alloc), false, R11, rd);
+                                    x64::shift_ri(&mut code.0, false, 5, R11, 8);
+                                    x64::shift_ri(&mut code.0, false, 4, rd, 8);
+                                    x64::alu_rr(&mut (&mut code.0, alloc), false, 0x09, rd, R11);
+                                    x64::movzx_w(&mut code.0, rd, rd);
                                 }
-                                _ => x64::bswap(&mut code, false, rd),
+                                _ => x64::bswap(&mut code.0, false, rd),
                             }
                         }
                     } else {
@@ -7388,7 +7953,7 @@ fn emit_x64_alu_mem_inst<'a>(
                             what: "unsupported x64 bitop",
                         });
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
                 | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend
@@ -7414,8 +7979,8 @@ fn emit_x64_alu_mem_inst<'a>(
 /// BMI2 alone does not include the x86-64-v3 count instructions. Both
 /// selectors reserve R10 and R11, and may supply R10 as source or destination.
 pub(crate) fn emit_scalar_count(
-    code: &mut Vec<u8, Alloc<'_>>, op: Op, bits: u32, rd: XReg, rs: XReg, v3: bool,
-) {
+    code: &mut cap::Vec<u8>, op: Op, bits: u32, rd: XReg, rs: XReg, v3: bool,
+) using alloc: Alloc<'_> {
     let wide = bits == 64;
     let src = if bits < 32 {
         X64EmitCtx::extend_x64(code, R10, rs, bits, false);
@@ -7429,11 +7994,11 @@ pub(crate) fn emit_scalar_count(
         } else if op == Op::Clz {
             x64::lzcnt(code, wide, rd, src);
             if bits < 32 {
-                x64::alu_ri(code, false, 5, rd, i32_of(32 - bits));
+                x64::alu_ri(&mut (&mut *code, alloc), false, 5, rd, i32_of(32 - bits));
             }
         } else {
             if bits < 32 {
-                x64::alu_ri(code, false, 1, src, 1i32 << bits);
+                x64::alu_ri(&mut (&mut *code, alloc), false, 1, src, 1i32 << bits);
             }
             x64::tzcnt(code, wide, rd, src);
         }
@@ -7444,7 +8009,7 @@ pub(crate) fn emit_scalar_count(
         x64::bsr(code, wide, rd, src);
         x64::cmovcc(code, false, Cc::E, rd, R11);
         x64::neg_r(code, false, rd);
-        x64::alu_ri(code, false, 0, rd, bits.cast_signed() - 1);
+        x64::alu_ri(&mut (&mut *code, alloc), false, 0, rd, i32_of(bits) - 1);
     } else if op == Op::Ctz {
         x64::mov_imm64(code, R11, u64::from(bits));
         x64::bsf(code, wide, rd, src);
@@ -7455,13 +8020,13 @@ pub(crate) fn emit_scalar_count(
         copy_gpr(code, wide, rd, src);
         let mask_reg = if rd == R10 { RAX } else { R10 };
         if wide && mask_reg == RAX {
-            x64::push_r64(code, RAX);
+            x64::push_r64(&mut (&mut *code, alloc), RAX);
         }
         for (shift, mask) in [(1u8, 0x5555_5555i32), (2, 0x3333_3333), (4, 0x0f0f_0f0f)] {
-            x64::mov_rr(code, wide, R11, rd);
+            x64::mov_rr(&mut (&mut *code, alloc), wide, R11, rd);
             x64::shift_ri(code, wide, 5, R11, shift);
             if shift == 4 {
-                x64::alu_rr(code, wide, 0x01, rd, R11);
+                x64::alu_rr(&mut (&mut *code, alloc), wide, 0x01, rd, R11);
             }
             if wide {
                 x64::mov_imm64(code, mask_reg, u64::from(mask.cast_unsigned()) * 0x1_0000_0001);
@@ -7471,18 +8036,18 @@ pub(crate) fn emit_scalar_count(
                     continue;
                 }
                 if wide {
-                    x64::alu_rr(code, true, 0x21, reg, mask_reg);
+                    x64::alu_rr(&mut (&mut *code, alloc), true, 0x21, reg, mask_reg);
                 } else {
-                    x64::alu_ri(code, false, 4, reg, mask);
+                    x64::alu_ri(&mut (&mut *code, alloc), false, 4, reg, mask);
                 }
             }
             if shift != 4 {
-                x64::alu_rr(code, wide, if shift == 1 { 0x29 } else { 0x01 }, rd, R11);
+                x64::alu_rr(&mut (&mut *code, alloc), wide, if shift == 1 { 0x29 } else { 0x01 }, rd, R11);
             }
         }
         if wide {
             if mask_reg == RAX {
-                x64::pop_r64(code, RAX);
+                x64::pop_r64(&mut (&mut *code, alloc), RAX);
             }
             x64::mov_imm64(code, R11, 0x0101_0101_0101_0101);
             x64::imul_rr(code, true, rd, R11);
@@ -7496,32 +8061,32 @@ pub(crate) fn emit_scalar_count(
 /// Shared scalar division contract: RAX holds the dividend, R11 the divisor.
 /// Produce the result in R10 and record each explicit arithmetic trap at its UD2.
 pub(crate) fn emit_scalar_div<'a>(
-    code: &mut Vec<u8, Alloc<'a>>,
+    code: &mut cap::Vec<u8>,
     out: &mut Emitted<'a>,
     op: Op,
     bits: u32,
-) -> Result<(), TierError> {
+) -> Result<(), TierError> using alloc: Alloc<'_> {
     let signed = matches!(op, Op::Sdiv | Op::Srem);
     if bits < 64 {
         for reg in [RAX, R11] {
             X64EmitCtx::extend_x64(code, reg, reg, bits, signed);
         }
     }
-    x64::test_rr(code, true, R11, R11);
+    x64::test_rr(&mut (&mut *code, alloc), true, R11, R11);
     x64::jcc_rel8(code, Cc::Ne, 2);
     emit_x64_intrinsic_trap(code, out, None)?;
     if op == Op::Sdiv {
-        x64::alu_ri(code, true, 7, R11, -1);
-        let skip_ovf = x64::jcc_rel32(code, Cc::Ne);
+        x64::alu_ri(&mut (&mut *code, alloc), true, 7, R11, -1);
+        let skip_ovf = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::Ne);
         x64::mov_imm64(code, RDX, u64::MAX << (bits - 1));
-        x64::alu_rr(code, true, 0x39, RAX, RDX);
+        x64::alu_rr(&mut (&mut *code, alloc), true, 0x39, RAX, RDX);
         x64::jcc_rel8(code, Cc::Ne, 2);
         emit_x64_intrinsic_trap(code, out, None)?;
-        patch_here(code, skip_ovf);
+        patch_here(code, skip_ovf)?;
     } else if op == Op::Srem && bits == 64 {
         // MIN % -1 is zero, but IDIV would fault computing its quotient.
         x64::mov_imm64(code, RDX, 0);
-        x64::alu_ri(code, true, 7, R11, -1);
+        x64::alu_ri(&mut (&mut *code, alloc), true, 7, R11, -1);
         x64::cmovcc(code, true, Cc::E, RAX, RDX);
     }
     if signed {
@@ -7532,15 +8097,15 @@ pub(crate) fn emit_scalar_div<'a>(
         x64::div_r64(code, R11);
     }
     let quotient = matches!(op, Op::Udiv | Op::Sdiv);
-    x64::mov_rr(code, true, R10, if quotient { RAX } else { RDX });
+    x64::mov_rr(&mut (&mut *code, alloc), true, R10, if quotient { RAX } else { RDX });
     Ok(())
 }
 
 /// Materialize an IEEE predicate, including unordered NaN comparisons.
 /// The result is a zero-extended boolean. R11 is reserved for parity.
 pub(crate) fn emit_scalar_fcmp(
-    code: &mut Vec<u8, Alloc<'_>>, double: bool, cond: FloatCond, rd: XReg, a: XReg, b: XReg,
-) {
+    code: &mut cap::Vec<u8>, double: bool, cond: FloatCond, rd: XReg, a: XReg, b: XReg,
+) using alloc: Alloc<'_> {
     // UCOMIS sets ZF=PF=CF on unordered inputs. Swap operands to
     // implement ordered less-than and unordered greater-than directly.
     let comparison = match cond {
@@ -7563,10 +8128,10 @@ pub(crate) fn emit_scalar_fcmp(
         x64::setcc_zext(code, cc, rd);
         if cond == FloatCond::Oeq {
             x64::setcc_zext(code, Cc::Np, R11);
-            x64::alu_rr(code, false, 0x21, rd, R11);
+            x64::alu_rr(&mut (&mut *code, alloc), false, 0x21, rd, R11);
         } else if cond == FloatCond::Une {
             x64::setcc_zext(code, Cc::P, R11);
-            x64::alu_rr(code, false, 0x09, rd, R11);
+            x64::alu_rr(&mut (&mut *code, alloc), false, 0x09, rd, R11);
         }
     } else {
         x64::mov_imm64(code, rd, u64::from(cond == FloatCond::True));
@@ -7574,7 +8139,7 @@ pub(crate) fn emit_scalar_fcmp(
 }
 
 // SSE writes its left operand. Save a distinct right operand before overwriting its register.
-fn emit_scalar_fp_bin(code: &mut Vec<u8, Alloc<'_>>, double: bool, opcode: u8, vd: XReg, va: XReg, vb: XReg) {
+fn emit_scalar_fp_bin(code: &mut cap::Vec<u8>, double: bool, opcode: u8, vd: XReg, va: XReg, vb: XReg) using alloc: Alloc<'_> {
     let rhs = if vd == vb && vd != va {
         x64::movfp_rr(code, double, XMM15, vb);
         XMM15
@@ -7585,17 +8150,56 @@ fn emit_scalar_fp_bin(code: &mut Vec<u8, Alloc<'_>>, double: bool, opcode: u8, v
     x64::fp_bin(code, double, opcode, vd, rhs);
 }
 
-fn patch_here(code: &mut [u8], disp_at: usize) {
+/// SSE min/max takes the right operand on ties and unordered comparisons.
+/// The streaming and optimizing selectors share the exceptional cases.
+pub(crate) fn emit_scalar_minmax(
+    code: &mut cap::Vec<u8>, op: Op, double: bool, vd: XReg, va: XReg, vb: XReg,
+) -> Result<(), TierError> using alloc: Alloc<'_> {
+    let min = matches!(op, Op::FminNum | Op::Fminimum);
+    let opcode = if min { 0x5d } else { 0x5f };
+    x64::ucomis(code, double, va, vb);
+    let unordered = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::P);
+    let equal = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::E);
+    emit_scalar_fp_bin(code, double, opcode, vd, va, vb);
+    let done = x64::jmp_rel32(&mut (&mut *code, alloc));
+    patch_here(code, equal)?;
+    // Equal numbers differ only in the sign of zero. OR picks -0, AND picks +0.
+    let rhs = sse_rhs(code, vd, va, vb);
+    x64::fp_bitwise(code, double, if min { 0x56 } else { 0x54 }, vd, rhs);
+    let tie_done = x64::jmp_rel32(&mut (&mut *code, alloc));
+    patch_here(code, unordered)?;
+    if matches!(op, Op::FminNum | Op::FmaxNum) {
+        x64::ucomis(code, double, vb, vb);
+        let right_nan = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::P);
+        copy_fp(code, double, vd, vb);
+        let right_number = x64::jmp_rel32(&mut (&mut *code, alloc));
+        patch_here(code, right_nan)?;
+        copy_fp(code, double, vd, va);
+        x64::ucomis(code, double, vd, vd);
+        let number = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::Np);
+        // Two NaNs: a plain move could return a signaling NaN unchanged.
+        x64::fp_bin(code, double, 0x58, vd, vd);
+        patch_here(code, number)?;
+        patch_here(code, right_number)?;
+    } else {
+        emit_scalar_fp_bin(code, double, 0x58, vd, va, vb);
+    }
+    patch_here(code, tie_done)?;
+    patch_here(code, done)?;
+    Ok(())
+}
+
+pub(crate) fn patch_here(code: &mut [u8], disp_at: usize) -> Result<(), TierError> {
     let target = code.len();
-    patch_rel32(code, disp_at, target);
+    patch_rel32(code, disp_at, target)
 }
 
 /// Scratch holds the original magnitude through the exceptional-value
 /// branch and the signed integral part. Both registers may be spill scratch.
 pub(crate) fn emit_scalar_round(
-    code: &mut Vec<u8, Alloc<'_>>, op: Op, double: bool, has_sse41: bool,
+    code: &mut cap::Vec<u8>, op: Op, double: bool, has_sse41: bool,
     vd: XReg, vs: XReg, scratch: [XReg; 2],
-) {
+) -> Result<(), TierError> using alloc: Alloc<'_> {
     let [input, integral] = scratch;
     if has_sse41 && op != Op::Fround {
         let mode = if op == Op::Nearest {
@@ -7607,37 +8211,37 @@ pub(crate) fn emit_scalar_round(
         } else {
             0x0b
         };
-        x64::rounds(code, double, vd, vs, mode);
-        return;
+        x64::rounds(&mut (&mut *code, alloc), double, vd, vs, mode);
+        return Ok(());
     }
 
     // Both thresholds are powers of two, so the high word suffices even for
     // f64. Comparing the magnitude as unsigned bits also catches NaNs and Inf.
-    let compare_magnitude = |code: &mut Vec<u8, Alloc<'_>>, f64_high: i32, f32_bits: i32| {
+    let compare_magnitude = |code: &mut cap::Vec<u8>, f64_high: i32, f32_bits: i32| {
         x64::mov_xmm_to_gpr(code, double, R11, input);
         if double {
             x64::shift_ri(code, true, 5, R11, 32);
         }
-        x64::alu_ri(code, false, 4, R11, 0x7fff_ffff);
-        x64::alu_ri(code, false, 7, R11, if double { f64_high } else { f32_bits });
+        x64::alu_ri(&mut (&mut *code, alloc), false, 4, R11, 0x7fff_ffff);
+        x64::alu_ri(&mut (&mut *code, alloc), false, 7, R11, if double { f64_high } else { f32_bits });
     };
     copy_fp(code, double, input, vs);
     compare_magnitude(code, 0x4330_0000, 0x4b00_0000); // 2^52 or 2^23
-    let unchanged = x64::jcc_rel32(code, Cc::Ae);
+    let unchanged = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::Ae);
     let sign = if double { 1u64 << 63 } else { 1u64 << 31 };
     let one = if double { 0x3ff0_0000_0000_0000u64 } else { 0x3f80_0000u64 };
     x64::mov_xmm_to_gpr(code, double, R10, input);
     x64::mov_imm64(code, R11, sign);
-    x64::alu_rr(code, double, 0x21, R10, R11);
+    x64::alu_rr(&mut (&mut *code, alloc), double, 0x21, R10, R11);
     if has_sse41 {
         // ROUNDSS/ROUNDSD have no ties-away mode. Truncate and adjust below.
-        x64::rounds(code, double, integral, input, 0x0b);
+        x64::rounds(&mut (&mut *code, alloc), double, integral, input, 0x0b);
     } else {
         x64::cvtts2si(code, double, double, R11, input);
         x64::cvtsi2s(code, double, double, integral, R11);
         // Integer conversion loses the sign of zero.
         x64::mov_xmm_to_gpr(code, double, R11, integral);
-        x64::alu_rr(code, double, 0x09, R11, R10);
+        x64::alu_rr(&mut (&mut *code, alloc), double, 0x09, R11, R10);
         x64::mov_gpr_to_xmm(code, double, integral, R11);
     }
     if matches!(op, Op::Fround | Op::Nearest) {
@@ -7645,37 +8249,37 @@ pub(crate) fn emit_scalar_round(
         // Adding 0.5 to x first would misround the predecessor of 0.5.
         x64::fp_bin(code, double, 0x5c, input, integral);
         compare_magnitude(code, 0x3fe0_0000, 0x3f00_0000);
-        let skip = x64::jcc_rel32(code, Cc::B);
+        let skip = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::B);
         // SSE2 CVTS2SI obeys MXCSR. For ties-to-even, use the parity
         // of the truncated integer instead, independent of that mode.
         let even = if op == Op::Nearest {
-            let above = x64::jcc_rel32(code, Cc::A);
+            let above = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::A);
             let low_nonzero = if double {
                 // The high word matched 0.5. Any low bit makes it larger.
                 x64::mov_xmm_to_gpr(code, false, R11, input);
-                x64::test_rr(code, false, R11, R11);
-                Some(x64::jcc_rel32(code, Cc::Ne))
+                x64::test_rr(&mut (&mut *code, alloc), false, R11, R11);
+                Some(x64::jcc_rel32(&mut (&mut *code, alloc), Cc::Ne))
             } else {
                 None
             };
             x64::cvtts2si(code, double, double, R11, integral);
             x64::test_ri(code, false, R11, 1);
-            let even = x64::jcc_rel32(code, Cc::E);
-            patch_here(code, above);
+            let even = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::E);
+            patch_here(code, above)?;
             if let Some(disp) = low_nonzero {
-                patch_here(code, disp);
+                patch_here(code, disp)?;
             }
             Some(even)
         } else {
             None
         };
         x64::mov_imm64(code, R11, one);
-        x64::alu_rr(code, double, 0x09, R11, R10);
+        x64::alu_rr(&mut (&mut *code, alloc), double, 0x09, R11, R10);
         x64::mov_gpr_to_xmm(code, double, input, R11);
         x64::fp_bin(code, double, 0x58, integral, input);
-        patch_here(code, skip);
+        patch_here(code, skip)?;
         if let Some(disp) = even {
-            patch_here(code, disp);
+            patch_here(code, disp)?;
         }
     } else if matches!(op, Op::Floor | Op::Ceil) {
         let (lhs, rhs, opcode) = if op == Op::Floor {
@@ -7684,110 +8288,142 @@ pub(crate) fn emit_scalar_round(
             (input, integral, 0x58)
         };
         x64::ucomis(code, double, lhs, rhs);
-        let skip = x64::jcc_rel32(code, Cc::Be);
+        let skip = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::Be);
         x64::mov_imm64(code, R10, one);
         x64::mov_gpr_to_xmm(code, double, input, R10);
         x64::fp_bin(code, double, opcode, integral, input);
-        patch_here(code, skip);
+        patch_here(code, skip)?;
     }
     copy_fp(code, double, input, integral);
-    patch_here(code, unchanged);
+    patch_here(code, unchanged)?;
     copy_fp(code, double, vd, input);
+    Ok(())
 }
 
-fn emit_fp_to_unsigned(
-    code: &mut Vec<u8, Alloc<'_>>,
-    double: bool,
-    bits: u32,
-    rd: XReg,
-    vs: XReg,
-    in_range: bool,
-) {
-    // Check for NaN and out-of-range inputs before converting, unless ruled out by the IR.
-    let bounds = if in_range {
-        None
-    } else {
-        // IEEE encodings of 2^N for f32 and f64.
-        let limits: (u64, u64) = match bits {
-            8 => (0x4380_0000, 0x4070_0000_0000_0000),
-            16 => (0x4780_0000, 0x40f0_0000_0000_0000),
-            _ if bits < 64 => (0x4f80_0000, 0x41f0_0000_0000_0000),
-            _ => (0x5f80_0000, 0x43f0_0000_0000_0000),
+/// Scalar and vector lanes share the same extension and rounding rules.
+/// R10 may hold the input. R10 and R11 are scratch.
+pub(crate) fn emit_int_to_fp(
+    code: &mut cap::Vec<u8>, double: bool, signed: bool, src_bits: u32, vd: XReg, rs: XReg,
+) -> Result<(), TierError> using alloc: Alloc<'_> {
+    if signed {
+        let input = if src_bits < 32 {
+            X64EmitCtx::extend_x64(code, R10, rs, src_bits, true);
+            R10
+        } else {
+            rs
         };
-        x64::fp_bitwise(code, double, 0x57, XMM15, XMM15);
-        x64::ucomis(code, double, vs, XMM15);
-        let to_zero = x64::jcc_rel32(code, Cc::Be);
-        x64::mov_imm64(code, R10, if double { limits.1 } else { limits.0 });
-        x64::mov_gpr_to_xmm(code, double, XMM15, R10);
-        x64::ucomis(code, double, vs, XMM15);
-        let to_max = x64::jcc_rel32(code, Cc::Ae);
-        Some((to_zero, to_max))
-    };
+        x64::cvtsi2s(code, double, src_bits == 64, vd, input);
+    } else if src_bits <= 32 {
+        // MOV r32, r32 must run even for rs == R10 to discard dirty frame bits.
+        x64::mov_rr(&mut (&mut *code, alloc), false, R10, rs);
+        if src_bits < 32 {
+            X64EmitCtx::narrow_x64(code, R10, src_bits);
+        }
+        x64::cvtsi2s(code, double, true, vd, R10);
+    } else {
+        // Exact 64-bit unsigned -> float handling high bit (sticky LSB prevents double-rounding):
+        x64::test_rr(&mut (&mut *code, alloc), true, rs, rs);
+        let to_hi = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::S);
+        x64::cvtsi2s(code, double, true, vd, rs);
+        let to_done = x64::jmp_rel32(&mut (&mut *code, alloc));
+        patch_here(code, to_hi)?;
+        copy_gpr(code, true, R10, rs);
+        x64::mov_rr(&mut (&mut *code, alloc), true, R11, R10);
+        x64::shift_ri(code, true, 5, R10, 1); // x >> 1
+        x64::alu_ri(&mut (&mut *code, alloc), false, 4, R11, 1);  // x & 1 (sticky)
+        x64::alu_rr(&mut (&mut *code, alloc), true, 0x09, R10, R11);
+        x64::cvtsi2s(code, double, true, vd, R10);
+        x64::fp_bin(code, double, 0x58, vd, vd); // * 2.0
+        patch_here(code, to_done)?;
+    }
+    Ok(())
+}
 
-    // A u64 at or above 2^63 needs a separate signed conversion with the top bit removed.
-    let high = if bits >= 64 {
-        let two63 = if double { 0x43e0_0000_0000_0000 } else { 0x5f00_0000 };
-        x64::mov_imm64(code, R10, two63);
-        x64::mov_gpr_to_xmm(code, double, XMM15, R10);
-        x64::ucomis(code, double, vs, XMM15);
-        Some(x64::jcc_rel32(code, Cc::Ae))
+/// R11 holds constants. The first XMM scratch may alias a dead input.
+pub(crate) fn emit_fp_to_integer(
+    code: &mut cap::Vec<u8>, double: bool, signed: bool, bits: u32, rd: XReg, vs: XReg,
+    in_range: bool, scratch: [XReg; 2],
+) -> Result<(), TierError> using alloc: Alloc<'_> {
+    let [work, limit_reg] = scratch;
+    let load_limit = |code: &mut cap::Vec<u8>, exponent: u32| {
+        let limit = if double {
+            u64::from(1023 + exponent) << 52
+        } else {
+            u64::from(127 + exponent) << 23
+        };
+        x64::mov_imm64(code, R11, limit);
+        x64::mov_gpr_to_xmm(code, double, limit_reg, R11);
+    };
+    let high_done = if !signed && bits == 64 {
+        // Split before CVTT so valid u64 inputs never trigger invalid conversion.
+        // Subtraction is exact in [2^63, 2^64). Restore bit 63 after truncation.
+        load_limit(code, 63);
+        x64::ucomis(code, double, vs, limit_reg);
+        let low = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::B);
+        copy_fp(code, double, work, vs);
+        x64::fp_bin(code, double, 0x5c, work, limit_reg);
+        x64::cvtts2si(code, double, true, rd, work);
+        x64::mov_imm64(code, R11, 1u64 << 63);
+        x64::alu_rr(&mut (&mut *code, alloc), true, 0x09, rd, R11);
+        if !in_range {
+            x64::mov_imm64(code, R11, u64::MAX);
+            x64::ucomis(code, double, work, limit_reg);
+            x64::cmovcc(code, true, Cc::Ae, rd, R11);
+        }
+        let done = x64::jmp_rel32(&mut (&mut *code, alloc));
+        patch_here(code, low)?;
+        Some(done)
     } else {
         None
     };
     x64::cvtts2si(code, double, true, rd, vs);
-    if bits < 64 && in_range {
-        X64EmitCtx::narrow_x64(code, rd, bits);
-        return;
+    if !in_range {
+        // CVTT returns i64::MIN on overflow of either sign. Clamp negative
+        // overflow here and fix positive overflow with the upper bound below.
+        if signed && bits < 64 {
+            x64::mov_imm64(code, R11, u64::MAX << (bits - 1));
+            x64::alu_rr(&mut (&mut *code, alloc), true, 0x39, rd, R11);
+            x64::cmovcc(code, true, Cc::L, rd, R11);
+        }
+        x64::mov_imm64(code, R11, 0);
+        if signed {
+            x64::ucomis(code, double, vs, vs);
+        } else {
+            x64::mov_gpr_to_xmm(code, double, limit_reg, R11);
+            x64::ucomis(code, double, vs, limit_reg);
+        }
+        // Unordered sets PF and CF. Unsigned destinations also clamp x <= 0.
+        x64::cmovcc(code, true, if signed { Cc::P } else { Cc::Be }, rd, R11);
     }
-    let done_low = x64::jmp_rel32(code);
-    let done_high = if let Some(to_hi) = high {
-        patch_here(code, to_hi);
-        copy_fp(code, double, XMM14, vs);
-        x64::fp_bin(code, double, 0x5c, XMM14, XMM15);
-        x64::cvtts2si(code, double, true, rd, XMM14);
-        x64::mov_imm64(code, R11, 1u64 << 63);
-        x64::alu_rr(code, true, 0x31, rd, R11);
-        // Preserve this jump even when no saturation paths follow.
-        Some(x64::jmp_rel32(code))
-    } else {
-        None
-    };
-    let done_zero = if let Some((to_zero, to_max)) = bounds {
-        patch_here(code, to_zero);
-        x64::mov_imm64(code, rd, 0);
-        let skip = x64::jmp_rel32(code);
-        patch_here(code, to_max);
-        x64::mov_imm64(code, rd, if bits < 64 { (1u64 << bits) - 1 } else { u64::MAX });
-        Some(skip)
-    } else {
-        None
-    };
-    patch_here(code, done_low);
-    if let Some(jump) = done_high {
-        patch_here(code, jump);
+    if let Some(done) = high_done {
+        patch_here(code, done)?;
+    } else if !in_range {
+        let exponent = if signed { bits - 1 } else { bits };
+        load_limit(code, exponent);
+        x64::mov_imm64(code, R11, (1u64 << exponent) - 1);
+        x64::ucomis(code, double, vs, limit_reg);
+        x64::cmovcc(code, true, Cc::Ae, rd, R11);
     }
-    if let Some(jump) = done_zero {
-        patch_here(code, jump);
-    }
+    X64EmitCtx::narrow_x64(code, rd, bits);
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments, reason = "FP, call, and control-flow opcode emission in Phase 4")]
 fn emit_x64_fp_call_ctrl_inst<'a>(
-    ctx: &X64EmitCtx<'_, 'a>,
-    mut code: Vec<u8, Alloc<'a>>,
+    ctx: &mut X64EmitCtx<'_, 'a>,
+    mut code: ScratchVecGuard<'a, u8>,
     out: &mut Emitted<'a>,
-    patches: &mut Vec<Rel32Patch, Alloc<'a>>,
-    jt_patches: &mut Vec<JumpTablePatch, Alloc<'a>>,
-    guard_patches: &mut Vec<usize, Alloc<'a>>,
-    gpr_moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
-    xmm_moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
-    const_writes: &mut Vec<(X64Loc, u64), Alloc<'a>>,
+    patches: &mut cap::Vec<Rel32Patch>,
+    jt_patches: &mut cap::Vec<JumpTablePatch>,
+    guard_patches: &mut cap::Vec<usize>,
+    moves: &mut cap::Vec<(X64Loc, X64Loc)>,
+    const_writes: &mut cap::Vec<(X64Loc, u64)>,
     inst: usize,
     op: Op,
     fp_ty: Option<bool>,
     bits: u32,
     next_block: Option<usize>,
-) -> Result<(Vec<u8, Alloc<'a>>, usize), TierError> {
+) -> Result<(ScratchVecGuard<'a, u8>, usize), TierError> using alloc: Alloc<'a> {
     let view = ctx.view;
     let ty = ty_at(view.tys, inst);
     let names = ctx.names;
@@ -7801,10 +8437,9 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
     let fusion = ctx.fusion;
     let loc_of = ctx.loc_of;
     let loc = at_loc(loc_of, inst);
-    let alloc = ctx.alloc;
-    let jump_unless_next = |buf: &mut Vec<u8, Alloc<'a>>, pending: &mut Vec<Rel32Patch, Alloc<'a>>, target_block: u32| {
+    let jump_unless_next = |buf: &mut cap::Vec<u8>, pending: &mut cap::Vec<Rel32Patch>, target_block: u32| {
         if next_block != Some(to_idx(target_block)) {
-            pending.push(Rel32Patch { disp_at: x64::jmp_rel32(buf), target_block });
+            pending.push(Rel32Patch { disp_at: x64::jmp_rel32(&mut (&mut *buf, alloc)), target_block });
         }
     };
     let require_fp = |what: &'static str| {
@@ -7822,9 +8457,9 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     })?;
                     let (a, bv) = (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    ctx.emit_cmp_x64(&mut code, cond, a, bv, ty_at(view.tys, to_idx(a)))?;
-                    x64::setcc_zext(&mut code, cc_of(cond), rd);
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.emit_cmp_x64(&mut code.0, cond, a, bv, ty_at(view.tys, to_idx(a)))?;
+                    x64::setcc_zext(&mut code.0, cc_of(cond), rd);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Fcmp => {
                     let at = to_idx(at_u32(view.data, inst));
@@ -7840,81 +8475,81 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         what: "non-fp x86-64 fcmp",
                     })?;
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let va = ctx.load_xmm(&mut code, a, double, XMM14)?;
-                    let vb = ctx.load_xmm(&mut code, bv, double, XMM15)?;
-                    emit_scalar_fcmp(&mut code, double, cond, rd, va, vb);
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    let va = ctx.load_xmm(&mut code.0, a, double, XMM14)?;
+                    let vb = ctx.load_xmm(&mut code.0, bv, double, XMM15)?;
+                    emit_scalar_fcmp(&mut code.0, double, cond, rd, va, vb);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Select => {
                     let at = to_idx(at_u32(view.data, inst));
                     let (t, f) = (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2));
                     if let Some(double) = fp_ty {
                         let (vd, sp) = ctx.dst_xmm(inst)?;
-                        let rc = ctx.load_gpr(&mut code, at_u32(view.extra, at), R10)?;
-                        x64::test_rr(&mut code, false, rc, rc);
-                        let vt = ctx.load_xmm(&mut code, t, double, XMM14)?;
-                        let vf = ctx.load_xmm(&mut code, f, double, XMM15)?;
-                        let to_false = x64::jcc_rel32(&mut code, Cc::E);
-                        copy_fp(&mut code, double, vd, vt);
-                        let to_done = x64::jmp_rel32(&mut code);
-                        patch_here(&mut code, to_false);
-                        copy_fp(&mut code, double, vd, vf);
-                        patch_here(&mut code, to_done);
-                        ctx.store_fp_spill(&mut code, double, vd, sp);
+                        let rc = ctx.load_gpr(&mut code.0, at_u32(view.extra, at), R10)?;
+                        x64::test_rr(&mut (&mut code.0, alloc), false, rc, rc);
+                        let vt = ctx.load_xmm(&mut code.0, t, double, XMM14)?;
+                        let vf = ctx.load_xmm(&mut code.0, f, double, XMM15)?;
+                        let to_false = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
+                        copy_fp(&mut code.0, double, vd, vt);
+                        let to_done = x64::jmp_rel32(&mut (&mut code.0, alloc));
+                        patch_here(code.as_mut_slice(), to_false)?;
+                        copy_fp(&mut code.0, double, vd, vf);
+                        patch_here(code.as_mut_slice(), to_done)?;
+                        ctx.store_fp_spill(&mut code.0, double, vd, sp);
                     } else {
                         let (rd, sp) = ctx.dst_gpr(inst)?;
                         let cc = if let X64Fusion::CmpSelect { cond, a, b: bv, op_ty } = at_fusion(fusion, inst) {
-                            ctx.emit_cmp_x64(&mut code, cond, a, bv, op_ty)?;
+                            ctx.emit_cmp_x64(&mut code.0, cond, a, bv, op_ty)?;
                             cc_of(cond)
                         } else {
-                            let rc = ctx.load_gpr(&mut code, at_u32(view.extra, at), R10)?;
-                            x64::test_rr(&mut code, false, rc, rc);
+                            let rc = ctx.load_gpr(&mut code.0, at_u32(view.extra, at), R10)?;
+                            x64::test_rr(&mut (&mut code.0, alloc), false, rc, rc);
                             Cc::Ne
                         };
-                        let rt = ctx.load_gpr(&mut code, t, R10)?;
-                        let rf = ctx.load_gpr(&mut code, f, R11)?;
+                        let rt = ctx.load_gpr(&mut code.0, t, R10)?;
+                        let rf = ctx.load_gpr(&mut code.0, f, R11)?;
                         // `rd = if cc { rt } else { rf }` -> `mov rd, rf; cmovcc rd, rt`!
                         if rd == rt && rd != rf {
-                            x64::cmovcc(&mut code, true, cc.invert(), rd, rf);
+                            x64::cmovcc(&mut code.0, true, cc.invert(), rd, rf);
                         } else {
-                            copy_gpr(&mut code, true, rd, rf);
-                            x64::cmovcc(&mut code, true, cc, rd, rt);
+                            copy_gpr(&mut code.0, true, rd, rf);
+                            x64::cmovcc(&mut code.0, true, cc, rd, rt);
                         }
-                        ctx.store_gpr_spill(&mut code, rd, sp);
+                        ctx.store_gpr_spill(&mut code.0, rd, sp);
                     }
                 }
                 Op::Zext | Op::Trunc | Op::Sext => {
                     let src_v = at_u32(view.data, inst);
                     let src_bits = ty_at(view.tys, to_idx(src_v)).bits(64);
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let rs = ctx.load_gpr(&mut code, src_v, R10)?;
+                    let rs = ctx.load_gpr(&mut code.0, src_v, R10)?;
                     if op == Op::Sext {
                         if src_bits == 32 {
-                            x64::movsxd(&mut code, rd, rs);
+                            x64::movsxd(&mut code.0, rd, rs);
                         } else if src_bits != 64 {
-                            X64EmitCtx::extend_x64(&mut code, rd, rs, src_bits, true);
+                            X64EmitCtx::extend_x64(&mut code.0, rd, rs, src_bits, true);
                         } else if rd != rs {
-                            x64::mov_rr(&mut code, true, rd, rs);
+                            x64::mov_rr(&mut (&mut code.0, alloc), true, rd, rs);
                         }
                         if bits < 64 {
-                            X64EmitCtx::narrow_x64(&mut code, rd, bits);
+                            X64EmitCtx::narrow_x64(&mut code.0, rd, bits);
                         }
                     } else {
-                        copy_gpr(&mut code, true, rd, rs);
-                        X64EmitCtx::narrow_x64(&mut code, rd, bits.min(src_bits));
+                        copy_gpr(&mut code.0, true, rd, rs);
+                        X64EmitCtx::narrow_x64(&mut code.0, rd, bits.min(src_bits));
                     }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Fpext | Op::Fptrunc => {
                     let double = op == Op::Fpext;
                     let (vd, sp) = ctx.dst_xmm(inst)?;
-                    let vs = ctx.load_xmm(&mut code, at_u32(view.data, inst), !double, XMM14)?;
+                    let vs = ctx.load_xmm(&mut code.0, at_u32(view.data, inst), !double, XMM14)?;
                     if double {
-                        x64::cvtss2sd(&mut code, vd, vs);
+                        x64::cvtss2sd(&mut code.0, vd, vs);
                     } else {
-                        x64::cvtsd2ss(&mut code, vd, vs);
+                        x64::cvtsd2ss(&mut code.0, vd, vs);
                     }
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 }
                 Op::SitoFp | Op::UitoFp => {
                     let signed = op == Op::SitoFp;
@@ -7923,185 +8558,80 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let src_ty = ty_at(view.tys, to_idx(src_v));
                     let (vd, sp) = ctx.dst_xmm(inst)?;
                     if is_i128_ty(src_ty) {
-                        ctx.emit_i128_args(&mut code, gpr_moves, &[(src_v, RDI, RSI)])?;
-                        let name = match (signed, double) {
-                            (true, true) => "__floattidf",
-                            (true, false) => "__floattisf",
-                            (false, true) => "__floatuntidf",
-                            (false, false) => "__floatuntisf",
-                        };
-                        ctx.emit_runtime_call(&mut code, out, name, ctx.has_landing);
-                        copy_fp(&mut code, double, vd, 0);
+                        ctx.emit_i128_args(&mut code.0, moves, &[(src_v, RDI, RSI)])?;
+                        let name = crate::lower_shared::i128_to_fp_name(signed, double);
+                        ctx.emit_runtime_call(&mut code.0, out, name, ctx.record_continue);
+                        copy_fp(&mut code.0, double, vd, 0);
                     } else {
-                        let src_bits = src_ty.bits(64);
-                        let rs = ctx.load_gpr(&mut code, src_v, R10)?;
-                        if signed {
-                            let input = match src_bits {
-                                1 => {
-                                    x64::mov_rr(&mut code, false, R10, rs);
-                                    x64::neg_r(&mut code, false, R10);
-                                    R10
-                                }
-                                8 | 16 => {
-                                    X64EmitCtx::extend_x64(&mut code, R10, rs, src_bits, true);
-                                    R10
-                                }
-                                _ => rs,
-                            };
-                            x64::cvtsi2s(&mut code, double, !matches!(src_bits, 1 | 8 | 16 | 32), vd, input);
-                        } else if src_bits <= 32 {
-                            // Zero-extended <=32-bit unsigned value always fits in positive i64!
-                            x64::mov_rr(&mut code, false, R10, rs);
-                            if src_bits < 32 {
-                                X64EmitCtx::narrow_x64(&mut code, R10, src_bits);
-                            }
-                            x64::cvtsi2s(&mut code, double, true, vd, R10);
-                        } else {
-                            // Exact 64-bit unsigned -> float handling high bit (sticky LSB prevents double-rounding):
-                            x64::test_rr(&mut code, true, rs, rs);
-                            let to_hi = x64::jcc_rel32(&mut code, Cc::S);
-                            x64::cvtsi2s(&mut code, double, true, vd, rs);
-                            let to_done = x64::jmp_rel32(&mut code);
-                            patch_here(&mut code, to_hi);
-                            copy_gpr(&mut code, true, R10, rs);
-                            x64::mov_rr(&mut code, true, R11, R10);
-                            x64::shift_ri(&mut code, true, 5, R10, 1); // x >> 1
-                            x64::alu_ri(&mut code, false, 4, R11, 1);  // x & 1 (sticky)
-                            x64::alu_rr(&mut code, true, 0x09, R10, R11);
-                            x64::cvtsi2s(&mut code, double, true, vd, R10);
-                            x64::fp_bin(&mut code, double, 0x58, vd, vd); // * 2.0
-                            patch_here(&mut code, to_done);
-                        }
+                        let rs = ctx.load_gpr(&mut code.0, src_v, R10)?;
+                        emit_int_to_fp(&mut code.0, double, signed, src_ty.bits(64), vd, rs)?;
                     }
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 }
-                Op::FptoSi => {
+                Op::FptoSi | Op::FptoUi => {
                     let src_v = at_u32(view.data, inst);
                     let double = is_fp_ty(ty_at(view.tys, to_idx(src_v))).ok_or(TierError::Refused {
                         tier: TIER,
                         inst: Some(u32_of(inst)),
-                        what: "non-fp x64 fptosi",
+                        what: "non-fp x64 fp-to-integer",
                     })?;
                     let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let vs = ctx.load_xmm(&mut code, src_v, double, XMM14)?;
+                    let vs = ctx.load_xmm(&mut code.0, src_v, double, XMM14)?;
                     let in_range = Flags(at_u8(view.flags, inst)).contains(Flags::IN_RANGE);
-                    if in_range {
-                        x64::cvtts2si(&mut code, double, bits == 64, rd, vs);
-                        if bits < 64 {
-                            X64EmitCtx::narrow_x64(&mut code, rd, bits);
-                        }
-                    } else {
-                        // Rust saturating `as`: NaN -> 0, out-of-range -> [MIN_T, MAX_T].
-                        x64::cvtts2si(&mut code, double, true, rd, vs);
-                        x64::mov_imm64(&mut code, R11, 1u64 << 63); // i64::MIN / integer indefinite
-                        x64::alu_rr(&mut code, true, 0x39, rd, R11);
-                        let to_in_i64 = x64::jcc_rel32(&mut code, Cc::Ne);
-                        // Slow path: `rd == i64::MIN` (either NaN, >= 2^63, or <= -2^63).
-                        x64::ucomis(&mut code, double, vs, vs);
-                        let to_nan = x64::jcc_rel32(&mut code, Cc::P);
-                        // Not NaN: check sign bit of `vs`! Positive => +overflow (MAX_T); negative => MIN_T.
-                        x64::mov_xmm_to_gpr(&mut code, double, R10, vs);
-                        x64::test_rr(&mut code, double, R10, R10);
-                        let to_neg = x64::jcc_rel32(&mut code, Cc::S);
-                        let max_s: u64 = (1u64 << (bits - 1)) - 1;
-                        let min_s = 1u64 << (bits - 1);
-                        x64::mov_imm64(&mut code, rd, max_s);
-                        let to_done_pos = x64::jmp_rel32(&mut code);
-                        patch_here(&mut code, to_neg);
-                        x64::mov_imm64(&mut code, rd, min_s);
-                        let to_done_neg = x64::jmp_rel32(&mut code);
-                        patch_here(&mut code, to_nan);
-                        x64::mov_imm64(&mut code, rd, 0);
-                        let to_done_nan = x64::jmp_rel32(&mut code);
-
-                        patch_here(&mut code, to_in_i64);
-                        if bits < 64 {
-                            let min_clamped = 0u64.wrapping_sub(1u64 << (bits - 1));
-                            x64::mov_imm64(&mut code, R11, min_clamped);
-                            x64::alu_rr(&mut code, true, 0x39, rd, R11);
-                            x64::cmovcc(&mut code, true, Cc::L, rd, R11);
-                            x64::mov_imm64(&mut code, R11, max_s);
-                            x64::alu_rr(&mut code, true, 0x39, rd, R11);
-                            x64::cmovcc(&mut code, true, Cc::G, rd, R11);
-                            X64EmitCtx::narrow_x64(&mut code, rd, bits);
-                        }
-                        patch_here(&mut code, to_done_pos);
-                        patch_here(&mut code, to_done_neg);
-                        patch_here(&mut code, to_done_nan);
-                    }
-                    ctx.store_gpr_spill(&mut code, rd, sp);
-                }
-                Op::FptoUi => {
-                    let src_v = at_u32(view.data, inst);
-                    let double = is_fp_ty(ty_at(view.tys, to_idx(src_v))).ok_or(TierError::Refused {
-                        tier: TIER,
-                        inst: Some(u32_of(inst)),
-                        what: "non-fp x64 fptoui",
-                    })?;
-                    let (rd, sp) = ctx.dst_gpr(inst)?;
-                    let vs = ctx.load_xmm(&mut code, src_v, double, XMM14)?;
-                    let in_range = Flags(at_u8(view.flags, inst)).contains(Flags::IN_RANGE);
-                    emit_fp_to_unsigned(&mut code, double, bits, rd, vs, in_range);
-                    ctx.store_gpr_spill(&mut code, rd, sp);
+                    emit_fp_to_integer(
+                        &mut code.0, double, op == Op::FptoSi, bits, rd, vs, in_range, [XMM14, XMM15],
+                    )?;
+                    ctx.store_gpr_spill(&mut code.0, rd, sp);
                 }
                 Op::Fneg | Op::Fabs | Op::Sqrt => {
                     let double = require_fp("non-fp x64 unary fp op")?;
                     let (vd, sp) = ctx.dst_xmm(inst)?;
-                    let vs = ctx.load_xmm(&mut code, at_u32(view.data, inst), double, XMM14)?;
+                    let vs = ctx.load_xmm(&mut code.0, at_u32(view.data, inst), double, XMM14)?;
                     if op == Op::Sqrt {
-                        x64::sqrts(&mut code, double, vd, vs);
+                        x64::sqrts(&mut code.0, double, vd, vs);
                     } else {
                         let sign = if double { 1u64 << 63 } else { 1u64 << 31 };
                         // XOR the sign bit to negate, AND the magnitude mask for abs.
                         let (mask, opcode) = if op == Op::Fneg { (sign, 0x57) } else { (sign - 1, 0x54) };
-                        x64::mov_imm64(&mut code, R10, mask);
-                        x64::mov_gpr_to_xmm(&mut code, double, XMM15, R10);
-                        copy_fp(&mut code, double, vd, vs);
-                        x64::fp_bitwise(&mut code, double, opcode, vd, XMM15);
+                        x64::mov_imm64(&mut code.0, R10, mask);
+                        x64::mov_gpr_to_xmm(&mut code.0, double, XMM15, R10);
+                        copy_fp(&mut code.0, double, vd, vs);
+                        x64::fp_bitwise(&mut code.0, double, opcode, vd, XMM15);
                     }
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 }
                 Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround => {
                     let double = require_fp("non-fp x64 round op")?;
                     let (vd, sp) = ctx.dst_xmm(inst)?;
-                    let vs = ctx.load_xmm(&mut code, at_u32(view.data, inst), double, XMM14)?;
-                    emit_scalar_round(&mut code, op, double, has_sse41, vd, vs, [XMM14, XMM15]);
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    let vs = ctx.load_xmm(&mut code.0, at_u32(view.data, inst), double, XMM14)?;
+                    emit_scalar_round(&mut code.0, op, double, has_sse41, vd, vs, [XMM14, XMM15])?;
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 }
                 Op::Fcopysign => {
                     let double = require_fp("non-fp x64 fcopysign")?;
                     let at = to_idx(at_u32(view.data, inst));
                     let (vd, sp) = ctx.dst_xmm(inst)?;
-                    let vmag = ctx.load_xmm(&mut code, at_u32(view.extra, at), double, XMM14)?;
-                    let vsgn = ctx.load_xmm(&mut code, at_u32(view.extra, at + 1), double, XMM15)?;
-                    x64::mov_xmm_to_gpr(&mut code, double, R10, vmag);
-                    x64::mov_xmm_to_gpr(&mut code, double, R11, vsgn);
+                    let vmag = ctx.load_xmm(&mut code.0, at_u32(view.extra, at), double, XMM14)?;
+                    let vsgn = ctx.load_xmm(&mut code.0, at_u32(view.extra, at + 1), double, XMM15)?;
+                    x64::mov_xmm_to_gpr(&mut code.0, double, R10, vmag);
+                    x64::mov_xmm_to_gpr(&mut code.0, double, R11, vsgn);
                     let top_shift = if double { 63u8 } else { 31u8 };
-                    x64::shift_ri(&mut code, double, 4, R10, 1);         // clear sign bit
-                    x64::shift_ri(&mut code, double, 5, R10, 1);
-                    x64::shift_ri(&mut code, double, 5, R11, top_shift); // isolate sign bit
-                    x64::shift_ri(&mut code, double, 4, R11, top_shift);
-                    x64::alu_rr(&mut code, double, 0x09, R10, R11);      // combine mag | sign
-                    x64::mov_gpr_to_xmm(&mut code, double, vd, R10);
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    x64::shift_ri(&mut code.0, double, 4, R10, 1);         // clear sign bit
+                    x64::shift_ri(&mut code.0, double, 5, R10, 1);
+                    x64::shift_ri(&mut code.0, double, 5, R11, top_shift); // isolate sign bit
+                    x64::shift_ri(&mut code.0, double, 4, R11, top_shift);
+                    x64::alu_rr(&mut (&mut code.0, alloc), double, 0x09, R10, R11);      // combine mag | sign
+                    x64::mov_gpr_to_xmm(&mut code.0, double, vd, R10);
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 }
-                Op::FminNum | Op::FmaxNum => {
+                Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum => {
                     let double = require_fp("non-fp x64 fmin/fmax")?;
                     let at = to_idx(at_u32(view.data, inst));
                     let (vd, sp) = ctx.dst_xmm(inst)?;
-                    let va = ctx.load_xmm(&mut code, at_u32(view.extra, at), double, XMM14)?;
-                    let vb = ctx.load_xmm(&mut code, at_u32(view.extra, at + 1), double, XMM15)?;
-                    let opc = if op == Op::FminNum { 0x5du8 } else { 0x5fu8 };
-                    // IEEE 754-2008 minNum/maxNum: if `b` is NaN -> return `a`;
-                    // otherwise `minss/d(a, b)` / `maxss/d(a, b)` (which returns `b` if `a` is NaN!).
-                    x64::ucomis(&mut code, double, vb, vb);
-                    let to_b_nan = x64::jcc_rel32(&mut code, Cc::P);
-                    emit_scalar_fp_bin(&mut code, double, opc, vd, va, vb);
-                    let to_done = x64::jmp_rel32(&mut code);
-                    patch_here(&mut code, to_b_nan);
-                    copy_fp(&mut code, double, vd, va);
-                    patch_here(&mut code, to_done);
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    let va = ctx.load_xmm(&mut code.0, at_u32(view.extra, at), double, XMM14)?;
+                    let vb = ctx.load_xmm(&mut code.0, at_u32(view.extra, at + 1), double, XMM15)?;
+                    emit_scalar_minmax(&mut code.0, op, double, vd, va, vb)?;
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 }
                 Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fma | Op::Fmuladd => {
                     let double = require_fp("non-fp x86-64 fp op")?;
@@ -8112,60 +8642,61 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         let loc_a = at_loc(loc_of, to_idx(a_v));
                         let loc_b = at_loc(loc_of, to_idx(b_v));
                         let loc_c = at_loc(loc_of, to_idx(c_v));
-                        if let (X64Loc::XmmSpill(sb), true) = (loc_b, sp.is_some() && !matches!(loc_a, X64Loc::Xmm(_)) && !matches!(loc_c, X64Loc::Xmm(_))) {
-                            let vc = ctx.load_xmm(&mut code, c_v, double, XMM14)?;
-                            copy_fp(&mut code, double, vd, vc);
-                            let va = ctx.load_xmm(&mut code, a_v, double, XMM15)?;
-                            x64::fma3_vfmadd231_mem(&mut code, double, false, vd, va, frame_reg, spill_off(spill_base, sb));
+                        let need_memory_operand = sp.is_some()
+                            && !matches!(loc_a, X64Loc::Xmm(_)) && !matches!(loc_c, X64Loc::Xmm(_));
+                        if let (X64Loc::XmmSpill(sb), true) = (loc_b, need_memory_operand) {
+                            let vc = ctx.load_xmm(&mut code.0, c_v, double, XMM14)?;
+                            copy_fp(&mut code.0, double, vd, vc);
+                            let va = ctx.load_xmm(&mut code.0, a_v, double, XMM15)?;
+                            x64::fma3_vfmadd231_mem(&mut code.0, double, false, vd, va, frame_reg, spill_off(spill_base, sb));
                         } else {
-                            let va = ctx.load_xmm(&mut code, a_v, double, XMM14)?;
-                            let vb = ctx.load_xmm(&mut code, b_v, double, XMM15)?;
-                            let vc = match loc_c {
-                                X64Loc::Xmm(r) => r,
-                                _ => {
-                                    let dst_c = if vd != va && vd != vb { vd } else if va != XMM14 && vb != XMM14 { XMM14 } else { XMM15 };
-                                    ctx.load_xmm(&mut code, c_v, double, dst_c)?
-                                }
+                            let va = ctx.load_xmm(&mut code.0, a_v, double, XMM14)?;
+                            let vb = ctx.load_xmm(&mut code.0, b_v, double, XMM15)?;
+                            let vc = if let X64Loc::Xmm(r) = loc_c {
+                                r
+                            } else {
+                                let dst_c = if vd != va && vd != vb { vd } else if va != XMM14 && vb != XMM14 { XMM14 } else { XMM15 };
+                                ctx.load_xmm(&mut code.0, c_v, double, dst_c)?
                             };
                             if vd == vc {
-                                x64::fma3_vfmadd231(&mut code, double, false, vd, va, vb);
+                                x64::fma3_vfmadd231(&mut code.0, double, false, vd, va, vb);
                             } else if vd == va {
-                                x64::fma3_vfmadd213(&mut code, double, false, vd, vb, vc);
+                                x64::fma3_vfmadd213(&mut code.0, double, false, vd, vb, vc);
                             } else if vd == vb {
-                                x64::fma3_vfmadd213(&mut code, double, false, vd, va, vc);
+                                x64::fma3_vfmadd213(&mut code.0, double, false, vd, va, vc);
                             } else {
-                                x64::movfp_rr(&mut code, double, vd, vc);
-                                x64::fma3_vfmadd231(&mut code, double, false, vd, va, vb);
+                                x64::movfp_rr(&mut code.0, double, vd, vc);
+                                x64::fma3_vfmadd231(&mut code.0, double, false, vd, va, vb);
                             }
                         }
                     } else if op == Op::Fmuladd {
-                        let va = ctx.load_xmm(&mut code, at_u32(view.extra, at), double, XMM14)?;
-                        let vb = ctx.load_xmm(&mut code, at_u32(view.extra, at + 1), double, XMM15)?;
-                        copy_fp(&mut code, double, XMM14, va);
-                        x64::fp_bin(&mut code, double, 0x59, XMM14, vb);
-                        let vc = ctx.load_xmm(&mut code, at_u32(view.extra, at + 2), double, XMM15)?;
-                        x64::fp_bin(&mut code, double, 0x58, XMM14, vc);
-                        copy_fp(&mut code, double, vd, XMM14);
+                        let va = ctx.load_xmm(&mut code.0, at_u32(view.extra, at), double, XMM14)?;
+                        let vb = ctx.load_xmm(&mut code.0, at_u32(view.extra, at + 1), double, XMM15)?;
+                        copy_fp(&mut code.0, double, XMM14, va);
+                        x64::fp_bin(&mut code.0, double, 0x59, XMM14, vb);
+                        let vc = ctx.load_xmm(&mut code.0, at_u32(view.extra, at + 2), double, XMM15)?;
+                        x64::fp_bin(&mut code.0, double, 0x58, XMM14, vc);
+                        copy_fp(&mut code.0, double, vd, XMM14);
                     } else {
-                        let va = ctx.load_xmm(&mut code, at_u32(view.extra, at), double, XMM14)?;
-                        let vb = ctx.load_xmm(&mut code, at_u32(view.extra, at + 1), double, XMM15)?;
+                        let va = ctx.load_xmm(&mut code.0, at_u32(view.extra, at), double, XMM14)?;
+                        let vb = ctx.load_xmm(&mut code.0, at_u32(view.extra, at + 1), double, XMM15)?;
                         let opc = x64_fp_bin_opcode(op, inst)?;
-                        emit_scalar_fp_bin(&mut code, double, opc, vd, va, vb);
+                        emit_scalar_fp_bin(&mut code.0, double, opc, vd, va, vb);
                     }
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 }
                 Op::Frem => {
                     let double = require_fp("non-fp x86-64 frem")?;
                     let (a_v, b_v) = ctx.binary_args(inst);
                     let (vd, sp) = ctx.dst_xmm(inst)?;
-                    xmm_moves.clear();
-                    xmm_moves.push((X64Loc::Xmm(0), at_loc(loc_of, to_idx(a_v))));
-                    xmm_moves.push((X64Loc::Xmm(1), at_loc(loc_of, to_idx(b_v))));
-                    emit_parallel_x64_xmm(&mut code, xmm_moves, frame_reg, spill_base, move_width);
+                    moves.clear();
+                    moves.push((X64Loc::Xmm(0), at_loc(loc_of, to_idx(a_v))));
+                    moves.push((X64Loc::Xmm(1), at_loc(loc_of, to_idx(b_v))));
+                    emit_x64_copies(&mut code.0, moves, frame_reg, spill_base, move_width)?;
                     let name = if double { "fmod" } else { "fmodf" };
-                    ctx.emit_runtime_call(&mut code, out, name, ctx.has_landing);
-                    copy_fp(&mut code, double, vd, 0);
-                    ctx.store_fp_spill(&mut code, double, vd, sp);
+                    ctx.emit_runtime_call(&mut code.0, out, name, ctx.record_continue);
+                    copy_fp(&mut code.0, double, vd, 0);
+                    ctx.store_fp_spill(&mut code.0, double, vd, sp);
                 }
                 Op::Bitcast => {
                     let src_v = at_u32(view.data, inst);
@@ -8173,21 +8704,27 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     match (src_fp, fp_ty) {
                         (Some(d), None) => {
                             let (rd, sp) = ctx.dst_gpr(inst)?;
-                            let vs = ctx.load_xmm(&mut code, src_v, d, XMM14)?;
-                            x64::mov_xmm_to_gpr(&mut code, d, rd, vs);
-                            ctx.store_gpr_spill(&mut code, rd, sp);
+                            let vs = ctx.load_xmm(&mut code.0, src_v, d, XMM14)?;
+                            x64::mov_xmm_to_gpr(&mut code.0, d, rd, vs);
+                            ctx.store_gpr_spill(&mut code.0, rd, sp);
                         }
                         (None, Some(d)) => {
                             let (vd, sp) = ctx.dst_xmm(inst)?;
-                            let rs = ctx.load_gpr(&mut code, src_v, R10)?;
-                            x64::mov_gpr_to_xmm(&mut code, d, vd, rs);
-                            ctx.store_fp_spill(&mut code, d, vd, sp);
+                            let rs = ctx.load_gpr(&mut code.0, src_v, R10)?;
+                            x64::mov_gpr_to_xmm(&mut code.0, d, vd, rs);
+                            ctx.store_fp_spill(&mut code.0, d, vd, sp);
                         }
-                        _ => {
+                        (Some(d), Some(_)) => {
+                            let (vd, sp) = ctx.dst_xmm(inst)?;
+                            let vs = ctx.load_xmm(&mut code.0, src_v, d, XMM14)?;
+                            copy_fp(&mut code.0, d, vd, vs);
+                            ctx.store_fp_spill(&mut code.0, d, vd, sp);
+                        }
+                        (None, None) => {
                             let (rd, sp) = ctx.dst_gpr(inst)?;
-                            let rs = ctx.load_gpr(&mut code, src_v, R10)?;
-                            copy_gpr(&mut code, true, rd, rs);
-                            ctx.store_gpr_spill(&mut code, rd, sp);
+                            let rs = ctx.load_gpr(&mut code.0, src_v, R10)?;
+                            copy_gpr(&mut code.0, true, rd, rs);
+                            ctx.store_gpr_spill(&mut code.0, rd, sp);
                         }
                     }
                 }
@@ -8195,11 +8732,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let at = to_idx(at_u32(view.data, inst));
                     let sig_id = SigId(at_u32(view.extra, at + 1));
                     let call_sig = view.sig(sig_id);
-                    let call_abi = Conv::from_byte(call_sig.conv).and_then(X64Abi::of_conv).ok_or(TierError::Refused {
-                        tier: TIER,
-                        inst: Some(u32_of(inst)),
-                        what: "unsupported x64 call convention",
-                    })?;
+                    let call_abi = X64Abi::decode(call_sig.conv, Some(u32_of(inst)))?;
                     let is_invoke = matches!(op, Op::Invoke | Op::InvokeIndirect);
                     let args_at = if is_invoke { at + 5 } else { at + 3 };
                     let argc = to_idx(at_u32(view.extra, args_at - 1));
@@ -8208,25 +8741,27 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let is_tail = !is_invoke && (is_explicit_tail || at_bool(&tail_calls, inst));
                     if let (true, Some(disp)) = (is_tail, ctx.stack_guard_disp) {
                         // R11 also carries an indirect tail target after argument moves.
-                        guard_patches.push(stack_protect::emit_x86_64_epilogue_check(&mut code, disp, LINUX_X86_64_CANARY_OFFSET));
+                        guard_patches.push(stack_protect::emit_x86_64_epilogue_check(&mut (&mut code.0, alloc), disp, LINUX_X86_64_CANARY_OFFSET));
                     }
                     let direct_target = if is_direct {
                         let rec = view.reference(RefId(at_u32(view.extra, at)));
-                        Some(resolve_x64_func(names, rec.place, out, inst)?)
+                        let first_target = out.targets.len();
+                        let target = resolve_x64_func(names, rec.place, out, inst)?;
+                        index_x64_outsides(&mut ctx.c_routines, out, first_target);
+                        Some(target)
                     } else {
                         None
                     };
-                    gpr_moves.clear();
-                    xmm_moves.clear();
+                    moves.clear();
                     const_writes.clear();
-                    let mut remat: Vec<(XReg, u32), Alloc<'a>> = Vec::new_in(alloc);
+                    let mut remat = scratch_vec(cap::Vec::<(XReg, u32)>::new());
                     if !is_direct {
                         let cv = at_u32(view.extra, at);
                         let target = at_loc(loc_of, to_idx(cv));
                         if target == X64Loc::None {
-                            remat.push((R11, cv));
+                            remat.0.push((R11, cv));
                         } else {
-                            gpr_moves.push((X64Loc::Gpr(R11), target));
+                            moves.push((X64Loc::Gpr(R11), target));
                         }
                     }
                     let out_stack_base = call_abi.shadow_bytes();
@@ -8235,7 +8770,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let mut sext_bits = [0u32; 16];
                     let (mut gk, mut fk, mut sb) = (0usize, 0usize, 0u32);
                     let mut win64_byval_cur = 0u64;
-                    let mut win64_byval_reg_leas: Vec<(XReg, i32), Alloc<'a>> = Vec::new_in(alloc);
+                    let mut win64_byval_reg_leas = scratch_vec(cap::Vec::<(XReg, i32)>::new());
                     // First pass: copy `byval` aggregates and store stacked outgoing args before register moves!
                     for k in 0..argc {
                         let av = at_u32(view.extra, args_at + k);
@@ -8252,114 +8787,114 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                 let dst = X64Loc::Gpr(reg);
                                 let src = at_loc(loc_of, avi);
                                 if src == X64Loc::None {
-                                    remat.push((reg, av));
+                                    remat.0.push((reg, av));
                                 } else {
-                                    gpr_moves.push((dst, src));
+                                    moves.push((dst, src));
                                 }
                             }
                             X64ArgLoc::GprPair(r_lo, r_hi) => {
-                                if !queue_x64_pair(gpr_moves, X64Loc::GprPair(r_lo, r_hi), at_loc(loc_of, avi)) {
+                                if !queue_x64_pair(moves, X64Loc::GprPair(r_lo, r_hi), at_loc(loc_of, avi)) {
                                     return Err(TierError::Refused { tier: TIER, inst: Some(av), what: "expected x64 i128 argument pair" });
                                 }
                             }
                             X64ArgLoc::Xmm(reg) => {
-                                xmm_moves.push((X64Loc::Xmm(reg), at_loc(loc_of, avi)));
+                                moves.push((X64Loc::Xmm(reg), at_loc(loc_of, avi)));
                             }
                             X64ArgLoc::Stack(stack_off) => {
                                 let off = out_stack_base.wrapping_add(i32_of(stack_off));
                                 if arg_ty == Ty::F128 {
-                                    let reg = ctx.load_vec(&mut code, av, XMM14)?;
-                                    x64::movdqu_store(&mut code, reg, RSP, off);
+                                    let reg = ctx.load_vec(&mut code.0, av, XMM14)?;
+                                    x64::movdqu_store(&mut (&mut code.0, alloc), reg, RSP, off);
                                 } else if let Some(double) = is_fp_ty(arg_ty) {
-                                    let vx = ctx.load_xmm(&mut code, av, double, XMM14)?;
-                                    x64::store_fp_disp(&mut code, double, vx, RSP, off);
+                                    let vx = ctx.load_xmm(&mut code.0, av, double, XMM14)?;
+                                    x64::store_fp_disp(&mut code.0, double, vx, RSP, off);
                                 } else {
-                                    let rx = ctx.load_gpr(&mut code, av, R10)?;
+                                    let rx = ctx.load_gpr(&mut code.0, av, R10)?;
                                     if sext {
-                                        X64EmitCtx::extend_x64(&mut code, R10, rx, arg_ty.bits(64), true);
-                                        x64::store_disp(&mut code, 8, R10, RSP, off);
+                                        X64EmitCtx::extend_x64(&mut code.0, R10, rx, arg_ty.bits(64), true);
+                                        x64::store_disp(&mut (&mut code.0, alloc), 8, R10, RSP, off);
                                     } else {
-                                        x64::store_disp(&mut code, 8, rx, RSP, off);
+                                        x64::store_disp(&mut (&mut code.0, alloc), 8, rx, RSP, off);
                                     }
                                 }
                             }
                             X64ArgLoc::StackPair(stack_off) => {
                                 let off = out_stack_base.wrapping_add(i32_of(stack_off));
-                                let r_lo = ctx.load_pair_half(&mut code, av, false, R10, 0)?;
-                                x64::store_disp(&mut code, 8, r_lo, RSP, off);
-                                let r_hi = ctx.load_pair_half(&mut code, av, true, R10, 0)?;
-                                x64::store_disp(&mut code, 8, r_hi, RSP, off.wrapping_add(8));
+                                let r_lo = ctx.load_pair_half(&mut code.0, av, false, R10, 0)?;
+                                x64::store_disp(&mut (&mut code.0, alloc), 8, r_lo, RSP, off);
+                                let r_hi = ctx.load_pair_half(&mut code.0, av, true, R10, 0)?;
+                                x64::store_disp(&mut (&mut code.0, alloc), 8, r_hi, RSP, off.wrapping_add(8));
                             }
                             X64ArgLoc::SysVByval { stack_off, size } => {
                                 let off = out_stack_base.wrapping_add(i32_of(stack_off));
-                                let src_r = ctx.load_gpr(&mut code, av, R11)?;
-                                X64EmitCtx::emit_byval_copy(&mut code, off, src_r, size);
+                                let src_r = ctx.load_gpr(&mut code.0, av, R11)?;
+                                X64EmitCtx::emit_byval_copy(&mut code.0, off, src_r, size)?;
                             }
                             X64ArgLoc::Win64ByvalGpr { reg, size, align } => {
                                 let a = (1u64 << align.min(12)).max(16);
-                                win64_byval_cur = win64_byval_cur.next_multiple_of(a);
+                                win64_byval_cur = align_u64(win64_byval_cur, a).ok_or(FRAME_OVERFLOW)?;
                                 let copy_off = ctx.win64_byval_base.wrapping_add(i32_of(win64_byval_cur));
                                 win64_byval_cur = win64_byval_cur.saturating_add(u64::from(size));
-                                let src_r = ctx.load_gpr(&mut code, av, R11)?;
-                                X64EmitCtx::emit_byval_copy(&mut code, copy_off, src_r, size);
-                                win64_byval_reg_leas.push((reg, copy_off));
+                                let src_r = ctx.load_gpr(&mut code.0, av, R11)?;
+                                X64EmitCtx::emit_byval_copy(&mut code.0, copy_off, src_r, size)?;
+                                win64_byval_reg_leas.0.push((reg, copy_off));
                             }
                             X64ArgLoc::Win64ByvalStack { stack_off, size, align } => {
                                 let a = (1u64 << align.min(12)).max(16);
-                                win64_byval_cur = win64_byval_cur.next_multiple_of(a);
+                                win64_byval_cur = align_u64(win64_byval_cur, a).ok_or(FRAME_OVERFLOW)?;
                                 let copy_off = ctx.win64_byval_base.wrapping_add(i32_of(win64_byval_cur));
                                 win64_byval_cur = win64_byval_cur.saturating_add(u64::from(size));
-                                let src_r = ctx.load_gpr(&mut code, av, R11)?;
-                                X64EmitCtx::emit_byval_copy(&mut code, copy_off, src_r, size);
+                                let src_r = ctx.load_gpr(&mut code.0, av, R11)?;
+                                X64EmitCtx::emit_byval_copy(&mut code.0, copy_off, src_r, size)?;
                                 let ptr_off = out_stack_base.wrapping_add(i32_of(stack_off));
-                                x64::lea_base_disp(&mut code, true, R10, RSP, copy_off);
-                                x64::store_disp(&mut code, 8, R10, RSP, ptr_off);
+                                x64::lea_base_disp(&mut (&mut code.0, alloc), true, R10, RSP, copy_off);
+                                x64::store_disp(&mut (&mut code.0, alloc), 8, R10, RSP, ptr_off);
                             }
                         }
                     }
-                    emit_parallel_x64_gpr(&mut code, gpr_moves, frame_reg, spill_base);
-                    emit_parallel_x64_xmm(&mut code, xmm_moves, frame_reg, spill_base, move_width);
-                    for &(reg, v) in remat.iter() {
-                        ctx.remat_gpr(&mut code, v, reg)?;
+                    emit_x64_copies(&mut code.0, moves, frame_reg, spill_base, move_width)?;
+                    for &(reg, v) in remat.as_slice() {
+                        ctx.remat_gpr(&mut code.0, v, reg)?;
                     }
-                    for &(reg, copy_off) in win64_byval_reg_leas.iter() {
-                        x64::lea_base_disp(&mut code, true, reg, RSP, copy_off);
+                    for &(reg, copy_off) in win64_byval_reg_leas.as_slice() {
+                        x64::lea_base_disp(&mut (&mut code.0, alloc), true, reg, RSP, copy_off);
                     }
                     for &reg in call_abi.spec().arg_gprs {
                         let width = at_u32(&sext_bits, to_idx(reg));
                         if width != 0 {
-                            X64EmitCtx::extend_x64(&mut code, reg, reg, width, true);
+                            X64EmitCtx::extend_x64(&mut code.0, reg, reg, width, true);
                         }
                     }
                     if call_abi == X64Abi::SysV64
                         && view.sigs.get(sig_id.index()).is_some_and(|s| s.bits & blaze_lir::func::SigRec::VARIADIC != 0)
                     {
                         // System V: `al` is an upper bound of the vector registers used.
-                        x64::mov_imm64(&mut code, RAX, u64::from(u32_of(fk)));
+                        x64::mov_imm64(&mut code.0, RAX, u64::from(u32_of(fk)));
                     }
                     if is_tail {
-                        ctx.emit_epilogue(&mut code);
+                        ctx.emit_epilogue(&mut code.0);
                         if let Some(target) = direct_target {
                             match call_mode {
                                 CallMode::DirectBl => {
-                                    let disp_at = u32_of(x64::jmp_rel32(&mut code));
-                                    with alloc = alloc { out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target, addend: -4 }); }
+                                    let disp_at = u32_of(x64::jmp_rel32(&mut (&mut code.0, alloc)));
+                                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target, addend: -4 });
                                 }
                                 CallMode::GotSlot => {
-                                    let disp_at = u32_of(x64::jmp_rip_got(&mut code));
-                                    with alloc = alloc { out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 }); }
+                                    let disp_at = u32_of(x64::jmp_rip_got(&mut (&mut code.0, alloc)));
+                                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
                                 }
                             }
                         } else {
-                            x64::jmp_r64(&mut code, R11);
+                            x64::jmp_r64(&mut (&mut code.0, alloc), R11);
                         }
                         return Ok((code, if is_explicit_tail { 1 } else { 2 }));
                     }
                     let call_start = u32_of(code.len());
                     if let Some(target) = direct_target {
-                        ctx.emit_relocated_call(&mut code, out, target);
+                        // The call site below owns both invoke and ordinary rows.
+                        ctx.emit_relocated_call(&mut code.0, out, target, false);
                     } else {
-                        x64::call_r64(&mut code, R11);
+                        x64::call_r64(&mut (&mut code.0, alloc), R11);
                     }
                     let call_len = u32_of(code.len()) - call_start;
                     if is_invoke {
@@ -8367,47 +8902,46 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         // offsets are known (`emit_x64_body` step 6).
                         let unwind_b = at_u32(view.extra, at + 3);
                         let action = landing_action(view.block_kind(Block(unwind_b)))?;
-                        with alloc = alloc { out.unwind.push(blaze_code::unwind::Row { start: call_start, len: call_len, landing: unwind_b, action }); }
-                    } else if ctx.has_landing {
+                        out.unwind.push(blaze_code::unwind::Row { start: call_start, len: call_len, landing: unwind_b, action });
+                    } else if ctx.record_continue {
                         // In a function with landing pads, the personality reads a call no row
                         // covers as "terminate": an ordinary call unwinds on.
-                        with alloc = alloc {
-                            out.unwind.push(blaze_code::unwind::Row {
-                                start: call_start,
-                                len: call_len,
-                                landing: 0,
-                                action: blaze_code::unwind::Action::Continue,
-                            });
-                        }
+                        out.unwind.push(blaze_code::unwind::Row {
+                            start: call_start,
+                            len: call_len,
+                            landing: 0,
+                            action: blaze_code::unwind::Action::Continue,
+                        });
                     }
                     if loc != X64Loc::None && ty != Ty::NONE {
                         if ty == Ty::F128 {
                             let (reg, spill) = ctx.dst_vec(inst)?;
-                            copy_xmm(&mut code, reg, 0);
-                            ctx.store_vec_spill(&mut code, reg, spill);
+                            copy_xmm(&mut code.0, reg, 0);
+                            ctx.store_vec_spill(&mut code.0, reg, spill);
                         } else if is_i128_ty(ty) {
-                            ctx.store_i128_result(&mut code, gpr_moves, loc);
+                            ctx.store_i128_result(&mut code.0, moves, loc)?;
                         } else if classify_x64_pair(&view, ty).is_some() {
-                            let members = view.members(ty);
-                            let t0 = Ty(members[0]);
-                            let t1 = Ty(members[1]);
+                            let &[a, b] = view.members(ty) else {
+                                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "invalid x86-64 return pair" });
+                            };
+                            let (t0, t1) = (Ty(a), Ty(b));
                             let fp0 = is_fp_ty(t0);
                             let fp1 = is_fp_ty(t1);
                             match loc {
                                 X64Loc::GprPair(d0, d1) => {
-                                    ctx.store_i128_result(&mut code, gpr_moves, loc);
+                                    ctx.store_i128_result(&mut code.0, moves, loc)?;
                                     if t0.bits(64) < 64 {
-                                        X64EmitCtx::narrow_x64(&mut code, d0, t0.bits(64));
+                                        X64EmitCtx::narrow_x64(&mut code.0, d0, t0.bits(64));
                                     }
                                     if t1.bits(64) < 64 {
-                                        X64EmitCtx::narrow_x64(&mut code, d1, t1.bits(64));
+                                        X64EmitCtx::narrow_x64(&mut code.0, d1, t1.bits(64));
                                     }
                                 }
                                 X64Loc::XmmPair(d0, d1) => {
-                                    xmm_moves.clear();
-                                    xmm_moves.push((X64Loc::Xmm(d0), X64Loc::Xmm(0)));
-                                    xmm_moves.push((X64Loc::Xmm(d1), X64Loc::Xmm(1)));
-                                    emit_parallel_x64_xmm(&mut code, xmm_moves, frame_reg, spill_base, move_width);
+                                    moves.clear();
+                                    moves.push((X64Loc::Xmm(d0), X64Loc::Xmm(0)));
+                                    moves.push((X64Loc::Xmm(d1), X64Loc::Xmm(1)));
+                                    emit_x64_copies(&mut code.0, moves, frame_reg, spill_base, move_width)?;
                                 }
                                 X64Loc::PairSpill(s0, s1) => {
                                     let (mut gr, mut fr) = (0usize, 0usize);
@@ -8415,62 +8949,61 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                         if let Some(d) = mfp {
                                             let sr = if fr == 0 { 0u8 } else { 1u8 };
                                             fr += 1;
-                                            x64::store_fp_disp(&mut code, d, sr, frame_reg, spill_off(spill_base, slot));
+                                            x64::store_fp_disp(&mut code.0, d, sr, frame_reg, spill_off(spill_base, slot));
                                         } else {
                                             let sr = if gr == 0 { RAX } else { RDX };
                                             gr += 1;
                                             if mty.bits(64) < 64 {
-                                                X64EmitCtx::narrow_x64(&mut code, sr, mty.bits(64));
+                                                X64EmitCtx::narrow_x64(&mut code.0, sr, mty.bits(64));
                                             }
-                                            x64::store_disp(&mut code, 8, sr, frame_reg, spill_off(spill_base, slot));
+                                            x64::store_disp(&mut (&mut code.0, alloc), 8, sr, frame_reg, spill_off(spill_base, slot));
                                         }
                                     }
                                 }
-                                _ => {}
+                                X64Loc::None | X64Loc::Gpr(_) | X64Loc::Xmm(_) | X64Loc::GprSpill(_) | X64Loc::XmmSpill(_)
+                                | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_)
+                                | X64Loc::AsmSpill(_) | X64Loc::WideOvfSpill(_) => {}
                             }
                         } else if let Some(double) = fp_ty {
-                            match loc {
-                                X64Loc::Xmm(d) if d != 0 => x64::movfp_rr(&mut code, double, d, 0),
-                                X64Loc::XmmSpill(s) => x64::store_fp_disp(&mut code, double, 0, frame_reg, spill_off(spill_base, s)),
-                                _ => {}
+                            if let X64Loc::Xmm(d) = loc {
+                                copy_fp(&mut code.0, double, d, 0);
+                            } else if let X64Loc::XmmSpill(s) = loc {
+                                x64::store_fp_disp(&mut code.0, double, 0, frame_reg, spill_off(spill_base, s));
                             }
                         } else {
-                            match loc {
-                                X64Loc::Gpr(d) => {
-                                    copy_gpr(&mut code, true, d, RAX);
-                                    if bits < 64 {
-                                        X64EmitCtx::narrow_x64(&mut code, d, bits);
-                                    }
+                            if let X64Loc::Gpr(d) = loc {
+                                copy_gpr(&mut code.0, true, d, RAX);
+                                if bits < 64 {
+                                    X64EmitCtx::narrow_x64(&mut code.0, d, bits);
                                 }
-                                X64Loc::GprSpill(s) => {
-                                    if bits < 64 {
-                                        X64EmitCtx::narrow_x64(&mut code, RAX, bits);
-                                    }
-                                    x64::store_disp(&mut code, 8, RAX, frame_reg, spill_off(spill_base, s));
+                            } else if let X64Loc::GprSpill(s) = loc {
+                                if bits < 64 {
+                                    X64EmitCtx::narrow_x64(&mut code.0, RAX, bits);
                                 }
-                                _ => {}
+                                x64::store_disp(&mut (&mut code.0, alloc), 8, RAX, frame_reg, spill_off(spill_base, s));
                             }
                         }
                     }
                     if is_invoke {
                         let normal = at_u32(view.extra, at + 2);
-                        jump_unless_next(&mut code, patches, normal);
+                        jump_unless_next(&mut code.0, patches, normal);
                     }
                 }
                 Op::Resume => {
                     // `_Unwind_Resume(exception)`: it does not return. Its call is a row of its
                     // own, as the unwinder looks the call up.
-                    let exc = ctx.load_gpr(&mut code, at_u32(view.data, inst), R10)?;
-                    copy_gpr(&mut code, true, ctx.func_abi.c_routine_arg_gprs()[0], exc);
-                    ctx.emit_runtime_call(&mut code, out, "_Unwind_Resume", true);
-                    x64::ud2(&mut code);
+                    let exc = ctx.load_gpr(&mut code.0, at_u32(view.data, inst), R10)?;
+                    let [first, ..] = ctx.func_abi.c_routine_arg_gprs();
+                    copy_gpr(&mut code.0, true, first, exc);
+                    ctx.emit_runtime_call(&mut code.0, out, "_Unwind_Resume", true);
+                    x64::ud2(&mut (&mut code.0, alloc));
                 }
                 Op::Jump => {
                     let at = to_idx(at_u32(view.data, inst));
                     let tb = at_u32(view.extra, at);
                     let argc = to_idx(at_u32(view.extra, at + 1));
-                    ctx.emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, tb, at + 2, argc)?;
-                    jump_unless_next(&mut code, patches, tb);
+                    ctx.emit_edge_x64(&mut code.0, moves, const_writes, tb, at + 2, argc)?;
+                    jump_unless_next(&mut code.0, patches, tb);
                 }
                 Op::Br => {
                     let at = to_idx(at_u32(view.data, inst));
@@ -8482,45 +9015,46 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let else_argc = to_idx(at_u32(view.extra, else_at + 1));
                     let cc = match at_fusion(fusion, inst) {
                         X64Fusion::CmpBr { cond, a, b: bv, op_ty } => {
-                            ctx.emit_cmp_x64(&mut code, cond, a, bv, op_ty)?;
+                            ctx.emit_cmp_x64(&mut code.0, cond, a, bv, op_ty)?;
                             cc_of(cond)
                         }
                         X64Fusion::TestImmBr { val, mask_imm, w64, on_nonzero, .. } => {
-                            let rv = ctx.load_gpr(&mut code, val, R10)?;
+                            let rv = ctx.load_gpr(&mut code.0, val, R10)?;
                             let imm = trunc_u32(at_opt(const_u64, to_idx(mask_imm)).ok_or(TierError::Refused {
                                 tier: TIER,
                                 inst: Some(u32_of(inst)),
                                 what: "missing test imm32 mask",
                             })?);
-                            x64::test_ri(&mut code, w64, rv, imm);
+                            x64::test_ri(&mut code.0, w64, rv, imm);
                             if on_nonzero { Cc::Ne } else { Cc::E }
                         }
                         X64Fusion::None | X64Fusion::Unreachable { .. } | X64Fusion::LeaAddScale { .. }
                         | X64Fusion::MemRspOff { .. } | X64Fusion::MemBaseOff { .. } | X64Fusion::MemSib { .. }
                         | X64Fusion::CmpSelect { .. } | X64Fusion::Fma { .. } => {
-                            let rc = ctx.load_gpr(&mut code, cv, R10)?;
-                            x64::test_rr(&mut code, false, rc, rc);
+                            let rc = ctx.load_gpr(&mut code.0, cv, R10)?;
+                            x64::test_rr(&mut (&mut code.0, alloc), false, rc, rc);
                             Cc::Ne
                         }
                     };
                     if then_argc == 0 && else_argc == 0 {
                         // Preserve the original condition when both edges fall through to the same block.
                         if next_block == Some(to_idx(then_b)) && then_b != else_b {
-                            let disp_at = x64::jcc_rel32(&mut code, cc.invert());
+                            let disp_at = x64::jcc_rel32(&mut (&mut code.0, alloc), cc.invert());
                             patches.push(Rel32Patch { disp_at, target_block: else_b });
                         } else {
-                            let disp_at = x64::jcc_rel32(&mut code, cc);
+                            let disp_at = x64::jcc_rel32(&mut (&mut code.0, alloc), cc);
                             patches.push(Rel32Patch { disp_at, target_block: then_b });
-                            jump_unless_next(&mut code, patches, else_b);
+                            jump_unless_next(&mut code.0, patches, else_b);
                         }
                     } else {
-                        let skip_then = x64::jcc_rel32(&mut code, cc.invert());
-                        ctx.emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, then_b, at + 3, then_argc)?;
-                        let jmp_t = x64::jmp_rel32(&mut code);
+                        let skip_then = x64::jcc_rel32(&mut (&mut code.0, alloc), cc.invert());
+                        ctx.emit_edge_x64(&mut code.0, moves, const_writes, then_b, at + 3, then_argc)?;
+                        let jmp_t = x64::jmp_rel32(&mut (&mut code.0, alloc));
                         patches.push(Rel32Patch { disp_at: jmp_t, target_block: then_b });
-                        patch_here(&mut code, skip_then);
-                        ctx.emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, else_b, else_at + 2, else_argc)?;
-                        jump_unless_next(&mut code, patches, else_b);
+                        let else_start = code.len();
+                        patch_x64_delta(code.as_mut_slice(), skip_then, skip_then + 4, else_start)?;
+                        ctx.emit_edge_x64(&mut code.0, moves, const_writes, else_b, else_at + 2, else_argc)?;
+                        jump_unless_next(&mut code.0, patches, else_b);
                     }
                 }
                 Op::Switch => {
@@ -8563,31 +9097,31 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         //   movsxd r10, dword ptr [r11 + r10*4]
                         //   add r10, r11
                         //   jmp r10
-                        let rscrut = ctx.load_gpr(&mut code, scrutinee, R10)?;
-                        copy_gpr(&mut code, true, R10, rscrut);
+                        let rscrut = ctx.load_gpr(&mut code.0, scrutinee, R10)?;
+                        copy_gpr(&mut code.0, true, R10, rscrut);
                         if scrut_bits < 64 {
-                            X64EmitCtx::narrow_x64(&mut code, R10, scrut_bits);
+                            X64EmitCtx::narrow_x64(&mut code.0, R10, scrut_bits);
                         }
                         if min_v != 0 {
                             if let Ok(imm) = i32::try_from(min_v.cast_signed()) {
-                                x64::alu_ri(&mut code, true, 5, R10, imm);
+                                x64::alu_ri(&mut (&mut code.0, alloc), true, 5, R10, imm);
                             } else {
-                                x64::mov_imm64(&mut code, R11, min_v);
-                                x64::alu_rr(&mut code, true, 0x29, R10, R11);
+                                x64::mov_imm64(&mut code.0, R11, min_v);
+                                x64::alu_rr(&mut (&mut code.0, alloc), true, 0x29, R10, R11);
                             }
                         }
-                        x64::alu_ri(&mut code, true, 7, R10, i32_of(span - 1));
-                        let ja_default = x64::jcc_rel32(&mut code, Cc::A);
-                        let lea_disp = x64::lea_rip_rel(&mut code, R11);
-                        x64::movsxd_sib(&mut code, R10, R11, R10, 2);
-                        x64::alu_rr(&mut code, true, 0x01, R10, R11);
-                        x64::jmp_r64(&mut code, R10);
+                        x64::alu_ri(&mut (&mut code.0, alloc), true, 7, R10, i32_of(span - 1));
+                        let ja_default = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::A);
+                        let lea_disp = x64::lea_rip_rel(&mut code.0, R11);
+                        x64::movsxd_sib(&mut code.0, R10, R11, R10, 2);
+                        x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, R10, R11);
+                        x64::jmp_r64(&mut (&mut code.0, alloc), R10);
 
                         let default_stub_off = if default_argc > 0 {
                             let stub = code.len();
-                            patch_rel32(&mut code, ja_default, stub);
-                            ctx.emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, default_block, at + 3, default_argc)?;
-                            let dj = x64::jmp_rel32(&mut code);
+                            patch_rel32(code.as_mut_slice(), ja_default, stub)?;
+                            ctx.emit_edge_x64(&mut code.0, moves, const_writes, default_block, at + 3, default_argc)?;
+                            let dj = x64::jmp_rel32(&mut (&mut code.0, alloc));
                             patches.push(Rel32Patch { disp_at: dj, target_block: default_block });
                             Some(stub)
                         } else {
@@ -8596,13 +9130,9 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         };
 
                         let table_base = code.len();
-                        patch_rel32(&mut code, lea_disp, table_base);
-                        let mut targets: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(span, alloc);
-                        let mut is_default_slot: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(span, alloc);
-                        for _ in 0..span {
-                            targets.push(default_block);
-                            is_default_slot.push(true);
-                        }
+                        patch_x64_delta(code.as_mut_slice(), lea_disp, lea_disp + 4, table_base)?;
+                        let mut targets = scratch_vec(cap::Vec::from_elem(default_block, span));
+                        let mut is_default_slot = scratch_vec(cap::Vec::from_elem(true, span));
                         let mut pos = cases_at + 1;
                         for _ in 0..num_cases {
                             let mut case_val = 0u64;
@@ -8614,31 +9144,34 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                             let case_argc = to_idx(at_u32(view.extra, pos + 1));
                             pos += 2 + case_argc;
                             let slot = to_idx(case_val - min_v);
-                            set_at(&mut targets, slot, case_block);
-                            set_at(&mut is_default_slot, slot, false);
+                            set_at(targets.as_mut_slice(), slot, case_block);
+                            set_at(is_default_slot.as_mut_slice(), slot, false);
                         }
                         for slot in 0..span {
                             let entry_at = code.len();
-                            code.extend_from_slice(&0i32.to_le_bytes());
-                            let target_off = if at_bool(&is_default_slot, slot) { default_stub_off } else { None };
-                            jt_patches.push(JumpTablePatch {
-                                entry_at,
-                                table_base,
-                                target_block: at_u32(&targets, slot),
-                                target_off,
-                            });
+                            code.0.extend_from_slice(&0i32.to_le_bytes());
+                            // Inline stubs already have a final offset. Only block starts need fixups.
+                            if let Some(stub) = default_stub_off.filter(|_| at_bool(is_default_slot.as_slice(), slot)) {
+                                patch_x64_delta(code.as_mut_slice(), entry_at, table_base, stub)?;
+                            } else {
+                                jt_patches.push(JumpTablePatch {
+                                    entry_at,
+                                    table_base,
+                                    target_block: at_u32(targets.as_slice(), slot),
+                                });
+                            }
                         }
                     } else {
                         // Sparse switch: linear compare-and-branch chain.
                         let w64 = wide || scrut_bits == 64;
-                        let cmp_word = |buf: &mut Vec<u8, Alloc<'a>>, reg: XReg, value: u64| {
+                        let cmp_word = |buf: &mut cap::Vec<u8>, reg: XReg, value: u64| {
                             if value == 0 {
-                                x64::test_rr(buf, w64, reg, reg);
+                                x64::test_rr(&mut (&mut *buf, alloc), w64, reg, reg);
                             } else if let Ok(imm) = i32::try_from(value.cast_signed()) {
-                                x64::alu_ri(buf, w64, 7, reg, imm);
+                                x64::alu_ri(&mut (&mut *buf, alloc), w64, 7, reg, imm);
                             } else {
                                 x64::mov_imm64(buf, R11, value);
-                                x64::alu_rr(buf, w64, 0x39, reg, R11);
+                                x64::alu_rr(&mut (&mut *buf, alloc), w64, 0x39, reg, R11);
                             }
                         };
                         let mut pos = cases_at + 1;
@@ -8660,33 +9193,35 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
 
                             let low_mismatch = if let Some(high) = high {
                                 // Read one half at a time so R11 stays available for the case constant.
-                                let lo = ctx.load_pair_half(&mut code, scrutinee, false, R10, 0)?;
-                                cmp_word(&mut code, lo, case_val);
-                                let skip = x64::jcc_rel32(&mut code, Cc::Ne);
-                                let hi = ctx.load_pair_half(&mut code, scrutinee, true, R10, 0)?;
-                                cmp_word(&mut code, hi, high);
+                                let lo = ctx.load_pair_half(&mut code.0, scrutinee, false, R10, 0)?;
+                                cmp_word(&mut code.0, lo, case_val);
+                                let skip = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                                let hi = ctx.load_pair_half(&mut code.0, scrutinee, true, R10, 0)?;
+                                cmp_word(&mut code.0, hi, high);
                                 Some(skip)
                             } else {
-                                let rscrut = ctx.load_gpr(&mut code, scrutinee, R10)?;
-                                cmp_word(&mut code, rscrut, case_val);
+                                let rscrut = ctx.load_gpr(&mut code.0, scrutinee, R10)?;
+                                cmp_word(&mut code.0, rscrut, case_val);
                                 None
                             };
                             if case_argc == 0 {
-                                let d = x64::jcc_rel32(&mut code, Cc::E);
+                                let d = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
                                 patches.push(Rel32Patch { disp_at: d, target_block: case_block });
                             } else {
-                                let skip = x64::jcc_rel32(&mut code, Cc::Ne);
-                                ctx.emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, case_block, case_args_start, case_argc)?;
-                                let d = x64::jmp_rel32(&mut code);
+                                let skip = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                                ctx.emit_edge_x64(&mut code.0, moves, const_writes, case_block, case_args_start, case_argc)?;
+                                let d = x64::jmp_rel32(&mut (&mut code.0, alloc));
                                 patches.push(Rel32Patch { disp_at: d, target_block: case_block });
-                                patch_here(&mut code, skip);
+                                let next_case = code.len();
+                                patch_x64_delta(code.as_mut_slice(), skip, skip + 4, next_case)?;
                             }
                             if let Some(skip) = low_mismatch {
-                                patch_here(&mut code, skip);
+                                let next_case = code.len();
+                                patch_x64_delta(code.as_mut_slice(), skip, skip + 4, next_case)?;
                             }
                         }
-                        ctx.emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, default_block, at + 3, default_argc)?;
-                        jump_unless_next(&mut code, patches, default_block);
+                        ctx.emit_edge_x64(&mut code.0, moves, const_writes, default_block, at + 3, default_argc)?;
+                        jump_unless_next(&mut code.0, patches, default_block);
                     }
                 }
                 Op::Return => {
@@ -8695,16 +9230,16 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     if retc == 0 {
                         // SysV64 and Win64 both require returning the hidden `sret` pointer in `RAX`!
                         if let Some(sp_inst) = ctx.sret_param {
-                            match at_loc(loc_of, sp_inst) {
-                                X64Loc::Gpr(s) if s != RAX => x64::mov_rr(&mut code, true, RAX, s),
-                                X64Loc::GprSpill(s) => x64::load_disp(&mut code, 8, RAX, frame_reg, spill_off(spill_base, s)),
-                                _ => {}
+                            let loc = at_loc(loc_of, sp_inst);
+                            if let X64Loc::Gpr(s) = loc {
+                                copy_gpr(&mut code.0, true, RAX, s);
+                            } else if let X64Loc::GprSpill(s) = loc {
+                                x64::load_disp(&mut (&mut code.0, alloc), 8, RAX, frame_reg, spill_off(spill_base, s));
                             }
                         }
                     } else if retc == 2 {
-                        gpr_moves.clear();
-                        xmm_moves.clear();
-                        let mut remat: Vec<(XReg, u32), Alloc<'a>> = Vec::new_in(alloc);
+                        moves.clear();
+                        let mut remat = scratch_vec(cap::Vec::<(XReg, u32)>::new());
                         let (mut gr, mut fr) = (0usize, 0usize);
                         for ridx in 0..2usize {
                             let rv = at_u32(view.extra, at + 1 + ridx);
@@ -8714,47 +9249,50 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                             if is_fp_ty(rty).is_some() {
                                 let dst = X64Loc::Xmm(if fr == 0 { 0 } else { 1 });
                                 fr += 1;
-                                xmm_moves.push((dst, src));
+                                moves.push((dst, src));
                             } else {
                                 let reg = if gr == 0 { RAX } else { RDX };
                                 gr += 1;
                                 if src == X64Loc::None {
-                                    remat.push((reg, rv));
+                                    remat.0.push((reg, rv));
                                 } else {
-                                    gpr_moves.push((X64Loc::Gpr(reg), src));
+                                    moves.push((X64Loc::Gpr(reg), src));
                                 }
                             }
                         }
-                        emit_parallel_x64_gpr(&mut code, gpr_moves, frame_reg, spill_base);
-                        emit_parallel_x64_xmm(&mut code, xmm_moves, frame_reg, spill_base, move_width);
-                        for &(reg, v) in remat.iter() {
-                            ctx.remat_gpr(&mut code, v, reg)?;
+                        emit_x64_copies(&mut code.0, moves, frame_reg, spill_base, move_width)?;
+                        for &(reg, v) in remat.as_slice() {
+                            ctx.remat_gpr(&mut code.0, v, reg)?;
                         }
                     } else if retc == 1 {
                         let rv = at_u32(view.extra, at + 1);
                         let rvi = to_idx(rv);
                         let rty = ty_at(view.tys, rvi);
                         if rty == Ty::F128 {
-                            let reg = ctx.load_vec(&mut code, rv, 0)?;
-                            copy_xmm(&mut code, 0, reg);
+                            let reg = ctx.load_vec(&mut code.0, rv, 0)?;
+                            copy_xmm(&mut code.0, 0, reg);
                         } else if is_i128_ty(rty) {
-                            gpr_moves.clear();
-                            if !queue_x64_pair(gpr_moves, X64Loc::GprPair(RAX, RDX), at_loc(loc_of, rvi)) {
+                            moves.clear();
+                            if !queue_x64_pair(moves, X64Loc::GprPair(RAX, RDX), at_loc(loc_of, rvi)) {
                                 return Err(TierError::Refused { tier: TIER, inst: Some(rv), what: "expected x64 i128 return pair" });
                             }
-                            emit_parallel_x64_gpr(&mut code, gpr_moves, frame_reg, spill_base);
+                            emit_x64_copies(&mut code.0, moves, frame_reg, spill_base, move_width)?;
                         } else if let Some(double) = is_fp_ty(rty) {
-                            match at_loc(loc_of, rvi) {
-                                X64Loc::Xmm(s) if s != 0 => x64::movfp_rr(&mut code, double, 0, s),
-                                X64Loc::XmmSpill(s) => x64::load_fp_disp(&mut code, double, 0, frame_reg, spill_off(spill_base, s)),
-                                _ => {}
+                            let loc = at_loc(loc_of, rvi);
+                            if let X64Loc::Xmm(s) = loc {
+                                copy_fp(&mut code.0, double, 0, s);
+                            } else if let X64Loc::XmmSpill(s) = loc {
+                                x64::load_fp_disp(&mut code.0, double, 0, frame_reg, spill_off(spill_base, s));
                             }
                         } else {
                             match at_loc(loc_of, rvi) {
-                                X64Loc::Gpr(s) if s != RAX => x64::mov_rr(&mut code, true, RAX, s),
-                                X64Loc::GprSpill(s) => x64::load_disp(&mut code, 8, RAX, frame_reg, spill_off(spill_base, s)),
-                                X64Loc::None => ctx.remat_gpr(&mut code, rv, RAX)?,
-                                _ => {}
+                                X64Loc::Gpr(s) => copy_gpr(&mut code.0, true, RAX, s),
+                                X64Loc::GprSpill(s) => x64::load_disp(&mut (&mut code.0, alloc), 8, RAX, frame_reg, spill_off(spill_base, s)),
+                                X64Loc::None => ctx.remat_gpr(&mut code.0, rv, RAX)?,
+                                X64Loc::Xmm(_) | X64Loc::XmmSpill(_)
+                                | X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_)
+                                | X64Loc::GprPair(..) | X64Loc::XmmPair(..) | X64Loc::PairSpill(..)
+                                | X64Loc::AsmSpill(_) | X64Loc::WideOvfSpill(_) => {}
                             }
                         }
                     }
@@ -8764,7 +9302,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         let ty = Ty(p.ty);
                         if ty.is_int() {
                             if Ext::from_byte(p.ext) == Some(Ext::Sext) && ty.bits(64) < 64 {
-                                X64EmitCtx::extend_x64(&mut code, reg, reg, ty.bits(64), true);
+                                X64EmitCtx::extend_x64(&mut code.0, reg, reg, ty.bits(64), true);
                             }
                             reg = RDX;
                         } else if ty.is_ptr() {
@@ -8772,69 +9310,75 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         }
                     }
                     if let Some(disp) = ctx.stack_guard_disp {
-                        guard_patches.push(stack_protect::emit_x86_64_epilogue_check(&mut code, disp, LINUX_X86_64_CANARY_OFFSET));
+                        guard_patches.push(stack_protect::emit_x86_64_epilogue_check(&mut (&mut code.0, alloc), disp, LINUX_X86_64_CANARY_OFFSET));
                     }
-                    ctx.emit_epilogue(&mut code);
-                    x64::ret(&mut code);
+                    ctx.emit_epilogue(&mut code.0);
+                    x64::ret(&mut (&mut code.0, alloc));
                 }
                 Op::TargetIntrinsic => {
                     let at = to_idx(at_u32(view.data, inst));
                     let name = view.intrinsic_name(IntrinsicId(at_u32(view.extra, at)));
                     if name == b"blaze.prefetch.r1" {
                         let ptr_v = at_u32(view.extra, at + 2);
-                        let rptr = ctx.load_gpr(&mut code, ptr_v, R10)?;
-                        x64::prefetcht0(&mut code, rptr, 0);
+                        let rptr = ctx.load_gpr(&mut code.0, ptr_v, R10)?;
+                        x64::prefetcht0(&mut code.0, rptr, 0);
                     } else if name == b"blaze.va_start_sysv64" {
                         let va = ctx.va_start.as_ref().ok_or(TierError::Refused {
                             tier: TIER,
                             inst: Some(u32_of(inst)),
                             what: "`blaze.va_start_sysv64` outside a SysV64 C-variadic definition",
                         })?;
-                        let dst = ctx.load_gpr(&mut code, at_u32(view.extra, at + 2), R10)?;
+                        let dst = ctx.load_gpr(&mut code.0, at_u32(view.extra, at + 2), R10)?;
                         // Little-endian adjacent u32 cursors form the first eightbyte.
-                        x64::mov_imm64(&mut code, R11, u64::from(va.gp_offset) | (u64::from(va.fp_offset) << 32));
-                        x64::store_disp(&mut code, 8, R11, dst, 0);
-                        x64::lea_base_disp(&mut code, true, R11, RBP, va.overflow_rbp);
-                        x64::store_disp(&mut code, 8, R11, dst, 8);
-                        x64::lea_base_disp(&mut code, true, R11, RBP, va.save_rbp);
-                        x64::store_disp(&mut code, 8, R11, dst, 16);
+                        x64::mov_imm64(&mut code.0, R11, u64::from(va.gp_offset) | (u64::from(va.fp_offset) << 32));
+                        x64::store_disp(&mut (&mut code.0, alloc), 8, R11, dst, 0);
+                        x64::lea_base_disp(&mut (&mut code.0, alloc), true, R11, RBP, va.overflow_rbp);
+                        x64::store_disp(&mut (&mut code.0, alloc), 8, R11, dst, 8);
+                        x64::lea_base_disp(&mut (&mut code.0, alloc), true, R11, RBP, va.save_rbp);
+                        x64::store_disp(&mut (&mut code.0, alloc), 8, R11, dst, 16);
                     } else if name == b"llvm.x86.sse2.pause" {
-                        code.extend_from_slice(&[0xF3, 0x90]);
+                        code.0.extend_from_slice(&[0xF3, 0x90]);
                     } else if name == b"llvm.x86.xgetbv" {
                         let (rd, sp) = ctx.dst_gpr(inst)?;
                         let xcr_v = at_u32(view.extra, at + 2);
-                        let rxcr = ctx.load_gpr(&mut code, xcr_v, R10)?;
-                        copy_gpr(&mut code, false, R10, rxcr);
-                        x64::push_r64(&mut code, RAX);
-                        x64::push_r64(&mut code, RCX);
-                        x64::push_r64(&mut code, RDX);
-                        x64::mov_rr(&mut code, false, RCX, R10);
+                        // XCR0 is feature detection. ECX=1 can observe the live
+                        // XINUSE bitmap, including state modified by earlier code.
+                        if at_opt(const_u64, to_idx(xcr_v)) != Some(0) {
+                            ctx.asm_effects.read_xstate();
+                        }
+                        let rxcr = ctx.load_gpr(&mut code.0, xcr_v, R10)?;
+                        copy_gpr(&mut code.0, false, R10, rxcr);
+                        x64::push_r64(&mut (&mut code.0, alloc), RAX);
+                        x64::push_r64(&mut (&mut code.0, alloc), RCX);
+                        x64::push_r64(&mut (&mut code.0, alloc), RDX);
+                        x64::mov_rr(&mut (&mut code.0, alloc), false, RCX, R10);
                         // `xgetbv`: reads XCR[ECX] into EDX:EAX.
-                        code.extend_from_slice(&[0x0F, 0x01, 0xD0]);
-                        x64::shift_ri(&mut code, true, 4, RDX, 32);
-                        x64::mov_rr(&mut code, false, R10, RAX);
-                        x64::alu_rr(&mut code, true, 0x09, R10, RDX);
-                        x64::pop_r64(&mut code, RDX);
-                        x64::pop_r64(&mut code, RCX);
-                        x64::pop_r64(&mut code, RAX);
-                        copy_gpr(&mut code, true, rd, R10);
-                        ctx.store_gpr_spill(&mut code, rd, sp);
-                    } else if let Some((data_bytes, is64)) = match name {
-                        b"llvm.x86.sse42.crc32.32.8" => Some((1u8, false)),
-                        b"llvm.x86.sse42.crc32.32.16" => Some((2u8, false)),
-                        b"llvm.x86.sse42.crc32.32.32" => Some((4u8, false)),
-                        b"llvm.x86.sse42.crc32.64.64" => Some((8u8, true)),
+                        code.0.extend_from_slice(&[0x0F, 0x01, 0xD0]);
+                        x64::shift_ri(&mut code.0, true, 4, RDX, 32);
+                        x64::mov_rr(&mut (&mut code.0, alloc), false, R10, RAX);
+                        x64::alu_rr(&mut (&mut code.0, alloc), true, 0x09, R10, RDX);
+                        x64::pop_r64(&mut (&mut code.0, alloc), RDX);
+                        x64::pop_r64(&mut (&mut code.0, alloc), RCX);
+                        x64::pop_r64(&mut (&mut code.0, alloc), RAX);
+                        copy_gpr(&mut code.0, true, rd, R10);
+                        ctx.store_gpr_spill(&mut code.0, rd, sp);
+                    } else if let Some(width) = match name {
+                        b"llvm.x86.sse42.crc32.32.8" => Some(x64::OperandWidth::B8),
+                        b"llvm.x86.sse42.crc32.32.16" => Some(x64::OperandWidth::B16),
+                        b"llvm.x86.sse42.crc32.32.32" => Some(x64::OperandWidth::B32),
+                        b"llvm.x86.sse42.crc32.64.64" => Some(x64::OperandWidth::B64),
                         _ => None,
                     } {
+                        let is64 = matches!(width, x64::OperandWidth::B64);
                         let (rd, sp) = ctx.dst_gpr(inst)?;
                         let crc_v = at_u32(view.extra, at + 2);
                         let data_v = at_u32(view.extra, at + 3);
-                        let rcrc = ctx.load_gpr(&mut code, crc_v, R10)?;
-                        let rdata = ctx.load_gpr(&mut code, data_v, R11)?;
-                        copy_gpr(&mut code, is64, R10, rcrc);
-                        x64::crc32_rr(&mut code, data_bytes, R10, rdata);
-                        copy_gpr(&mut code, is64, rd, R10);
-                        ctx.store_gpr_spill(&mut code, rd, sp);
+                        let rcrc = ctx.load_gpr(&mut code.0, crc_v, R10)?;
+                        let rdata = ctx.load_gpr(&mut code.0, data_v, R11)?;
+                        copy_gpr(&mut code.0, is64, R10, rcrc);
+                        x64::crc32_rr(&mut code.0, width, R10, rdata);
+                        copy_gpr(&mut code.0, is64, rd, R10);
+                        ctx.store_gpr_spill(&mut code.0, rd, sp);
                     } else {
                         return Err(TierError::Refused {
                             tier: TIER,
@@ -8845,9 +9389,9 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                 }
                 Op::Trap | Op::Unreachable => {
                     if let X64Fusion::Unreachable { ordinal } = at_fusion(fusion, inst) {
-                        emit_x64_intrinsic_trap(&mut code, out, Some(ordinal))?;
+                        emit_x64_intrinsic_trap(&mut code.0, out, Some(ordinal))?;
                     } else {
-                        x64::ud2(&mut code);
+                        x64::ud2(&mut (&mut code.0, alloc));
                     }
                 }
                 Op::AsmBr | Op::Suspend | Op::Cancelled | Op::GpuDiscard | Op::Asm | Op::TlsAddr | Op::Load | Op::Store
@@ -8860,7 +9404,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                 | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
                 | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
                 | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt
-                | Op::Bswap | Op::Bitrev | Op::Fminimum | Op::Fmaximum | Op::Freeze
+                | Op::Bswap | Op::Bitrev | Op::Freeze
                 | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
                 | Op::FuncAddr | Op::DataAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Splat
                 | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul
@@ -8877,14 +9421,16 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::opt::tests::{must_ok, must_ok_msg, must_some, must_some_msg};
     use blaze_code::record::Symbol;
     use blaze_lir::{
         AtomicRmw, Flags, Op, Ordering, Scalar, Ty,
         builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
         func::{BlockKind, Conv, ParamKind, RefKind, SlotKind},
     };
-    use blaze_own::Alloc;
+    use blaze_own::{Alloc, cap};
     use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces};
+    use crate::scratch_vec;
 
     use super::{CallMode, emit_opt_x64_with_stats};
 
@@ -8910,7 +9456,7 @@ mod tests {
         }
     }
 
-    struct NoNames;
+    pub(super) struct NoNames;
 
     impl Names for NoNames {
         fn name(&self, _of: Outside) -> Option<Named<'_>> {
@@ -8926,6 +9472,272 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
+    #[test]
+    fn x64_support_covers_the_legal_opcode_vocabulary() {
+        use blaze_lir::{ALL_OPS, LegalOp};
+        for &op in ALL_OPS {
+            let (support, effect) = super::x64_op_properties(op);
+            let rejected = matches!(op.legal_op(), LegalOp::NonCpu(_) | LegalOp::AsmBr
+                | LegalOp::Vconst | LegalOp::Swizzle | LegalOp::ReduceMul | LegalOp::ReduceFmul
+                | LegalOp::ReduceFmin | LegalOp::ReduceFmax | LegalOp::FrameAddress
+                | LegalOp::ReturnAddress | LegalOp::StackPointer);
+            assert_eq!(support == super::X64Support::Unsupported, rejected, "{op:?}");
+            if matches!(op.legal_op(), LegalOp::Conversion(_)) {
+                assert!(!effect, "{op:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_conversions_encode_mandatory_prefix_before_rex() {
+        use super::X64VecConvKind as Kind;
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut code = scratch_vec(cap::Vec::new());
+            for kind in [Kind::DqToPs, Kind::PsToDq, Kind::PsToPd, Kind::PdToPs, Kind::DqToPd] {
+                super::emit_packed_conversion(&mut code.0, kind, super::XMM14, super::XMM15);
+            }
+            assert_eq!(code.as_slice(), &[
+                0x45, 0x0f, 0x5b, 0xf7,
+                0xf3, 0x45, 0x0f, 0x5b, 0xf7,
+                0x45, 0x0f, 0x5a, 0xf7,
+                0x66, 0x45, 0x0f, 0x5a, 0xf7,
+                0xf3, 0x45, 0x0f, 0xe6, 0xf7,
+            ]);
+        }
+    }
+
+    #[test]
+    fn spill_pool_uses_the_victim_definition_and_inclusive_ends() {
+        let mut pool = super::SpillSlotPool::<1>::new(test_alloc());
+        let mut count = 0u32;
+        assert_eq!(pool.claim(&mut count, 0, 12), 0);
+        assert_eq!(pool.claim(&mut count, 1, 8), 1);
+        assert_eq!(pool.claim(&mut count, 2, 7), 2);
+        assert_eq!(pool.claim(&mut count, 13, 20), 0);
+        // At instruction 13 we evict a victim defined at 8. Slot 1 is
+        // already free at 13, but was still live at the victim's definition.
+        assert_eq!(pool.claim(&mut count, 8, 15), 2);
+        assert_eq!(pool.claim(&mut count, 9, 16), 1);
+        assert_eq!(pool.claim(&mut count, 21, 22), 0);
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn spill_pools_keep_vector_blocks_disjoint_from_reserved_ranges() {
+        let alloc = test_alloc();
+        let mut scalar = super::SpillSlotPool::<1>::new(alloc);
+        let mut v128 = super::SpillSlotPool::<2>::new(alloc);
+        let mut v256 = super::SpillSlotPool::<4>::new(alloc);
+        let mut v512 = super::SpillSlotPool::<8>::new(alloc);
+        let mut count = 0u32;
+        assert_eq!(v128.claim(&mut count, 0, 4), 0);
+        count += 3; // WideOvfSpill
+        assert_eq!(v256.claim(&mut count, 1, 4), 5);
+        count += 5; // asm outputs
+        assert_eq!(v512.claim(&mut count, 2, 4), 14);
+        assert_eq!(scalar.claim(&mut count, 3, 4), 22);
+        assert_eq!(v128.claim(&mut count, 4, 6), 23);
+        assert_eq!(v512.claim(&mut count, 5, 8), 14);
+        assert_eq!(v256.claim(&mut count, 5, 8), 5);
+        assert_eq!(v128.claim(&mut count, 5, 8), 0);
+        assert_eq!(scalar.claim(&mut count, 5, 8), 22);
+        assert_eq!(count, 25);
+    }
+
+    #[test]
+    fn spill_pool_reuses_leftmost_slots_across_tree_boundaries() {
+        let mut pool = super::SpillSlotPool::<1>::new(test_alloc());
+        let mut count = 0u32;
+        for i in 0..600usize {
+            assert_eq!(pool.claim(&mut count, i, 800 + i % 2), super::u32_of(i));
+        }
+        for parity in 0..2usize {
+            for i in (parity..600).step_by(2) {
+                assert_eq!(pool.claim(&mut count, 801 + parity, 900), super::u32_of(i));
+            }
+        }
+        assert_eq!(count, 600);
+        assert_eq!(pool.trees.len(), 10);
+    }
+
+    #[test]
+    fn runtime_calls_share_first_strong_target_across_producers() {
+        use super::{index_x64_outsides, resolve_x64_c_routine};
+        let alloc = test_alloc();
+        let mut out = blaze_tier::Emitted::new_in(alloc);
+        let mut targets = super::CRoutineTargets::new_in(alloc);
+        out.weak_outside("memcpy");
+        let original = out.outside("memmove");
+        out.outside("memmove");
+        index_x64_outsides(&mut targets, &out, 0);
+        for _ in 0..512 {
+            assert_eq!(resolve_x64_c_routine("memmove", &mut out, &mut targets), original);
+            assert_eq!(resolve_x64_c_routine("memcpy", &mut out, &mut targets), 3);
+            assert_eq!(resolve_x64_c_routine("__udivti3", &mut out, &mut targets), 4);
+        }
+        assert_eq!(targets.len(), 3);
+        assert_eq!(out.targets.len(), 5);
+        assert_eq!(out.targets[3].space, blaze_code::record::Space::Outside);
+    }
+
+    #[test]
+    fn parallel_copy_drains_fanout_before_disjoint_cycles() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            use super::X64Loc::GprSpill;
+            let mut code = scratch_vec(cap::Vec::with_capacity(22));
+            let mut moves = scratch_vec(cap::Vec::with_capacity(21));
+            let mut values = [0u32; 22];
+            for n in 0..20u32 {
+                values[super::to_idx(n)] = n;
+                let src = if n < 4 { n ^ 1 } else { 0 };
+                moves.0.push((GprSpill(n), GprSpill(src)));
+            }
+            moves.0.push((GprSpill(21), GprSpill(21)));
+            let slot = |loc: super::X64Loc| {
+                if let GprSpill(s) = loc {
+                    return s;
+                }
+                assert_eq!(loc, super::X64Loc::Gpr(super::R10));
+                20u32
+            };
+            must_ok_msg(super::emit_parallel_x64(&mut code.0, &mut moves.0, |buffer, dst, src| {
+                let (d, s) = (slot(dst), slot(src));
+                buffer.push(super::u8_of(d));
+                values[super::to_idx(d)] = values[super::to_idx(s)];
+                Ok(())
+            }), "scalar cycles");
+            assert!(moves.is_empty());
+            assert_eq!(code.len(), 22, "twenty moves and one save per cycle");
+            assert_eq!(&values[..4], &[1, 0, 3, 2]);
+            assert_eq!(&values[4..20], &[0; 16]);
+        }
+    }
+
+    #[test]
+    fn parallel_copy_validates_physical_spill_writers_before_eliding_identities() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            use super::X64Loc::{GprSpill, VecSpill, XmmSpill};
+            let mut code = scratch_vec(cap::Vec::new());
+            let mut moves = scratch_vec(cap::Vec::with_capacity(3));
+            moves.0.push((GprSpill(0), XmmSpill(0)));
+            let gp = (GprSpill(1), GprSpill(2));
+            let fp = (XmmSpill(1), XmmSpill(2));
+            for [first, second] in [[gp, fp], [fp, gp]] {
+                moves.0.push(first);
+                moves.0.push(second);
+                must_ok_msg(super::emit_parallel_x64(&mut code.0, &mut moves.0, |buf, dst, src| {
+                    assert_eq!((dst, src), gp);
+                    buf.push(1);
+                    Ok(())
+                }), "one physical copy");
+            }
+            assert_eq!(code.len(), 2);
+            for dst in [XmmSpill(1), VecSpill(0)] {
+                moves.0.clear();
+                moves.0.push((GprSpill(1), GprSpill(3)));
+                moves.0.push((dst, dst));
+                let result = super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128);
+                assert!(matches!(result, Err(super::TierError::Refused { .. })));
+                assert_eq!(code.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_copy_rejects_width_mismatch_before_cycle_save() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            use super::X64Loc::{Vec256Spill, VecSpill};
+            let mut moves = scratch_vec(cap::Vec::with_capacity(2));
+            moves.0.push((VecSpill(0), Vec256Spill(2)));
+            moves.0.push((VecSpill(2), VecSpill(0)));
+            let mut code = scratch_vec(cap::Vec::new());
+            let result = super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W256);
+            assert!(matches!(result, Err(super::TierError::Refused { .. })));
+            assert!(code.is_empty());
+        }
+    }
+
+    #[test]
+    fn parallel_copy_swaps_gpr_and_xmm_spills() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut moves = scratch_vec(cap::Vec::with_capacity(2));
+            moves.0.push((super::X64Loc::GprSpill(0), super::X64Loc::GprSpill(1)));
+            moves.0.push((super::X64Loc::XmmSpill(1), super::X64Loc::XmmSpill(0)));
+            let mut code = scratch_vec(cap::Vec::new());
+            must_ok_msg(super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128), "scalar swap");
+            let mut expected = scratch_vec(cap::Vec::<u8>::new());
+            super::x64::load_disp(&mut (&mut expected.0, alloc), 8, super::R10, super::RBP, 8);
+            super::x64::load_fp_disp(&mut expected.0, true, super::XMM15, super::RBP, 0);
+            super::x64::store_fp_disp(&mut expected.0, true, super::XMM15, super::RBP, 8);
+            super::x64::store_disp(&mut (&mut expected.0, alloc), 8, super::R10, super::RBP, 0);
+            assert_eq!(code.as_slice(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn parallel_copy_preserves_both_halves_of_vector_source() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            for half in 0..2u32 {
+                let mut moves = scratch_vec(cap::Vec::with_capacity(2));
+                moves.0.push((super::X64Loc::GprSpill(half), super::X64Loc::GprSpill(2 + half)));
+                moves.0.push((super::X64Loc::VecSpill(2), super::X64Loc::VecSpill(0)));
+                let mut code = scratch_vec(cap::Vec::new());
+                must_ok_msg(super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128), "vector cycle");
+                let mut expected = scratch_vec(cap::Vec::<u8>::new());
+                let off = super::i32_of(half) * 8;
+                super::x64::movdqu_load(&mut (&mut expected.0, alloc), super::XMM14, super::RBP, 0);
+                super::x64::load_disp(&mut (&mut expected.0, alloc), 8, super::R11, super::RBP, 16 + off);
+                super::x64::store_disp(&mut (&mut expected.0, alloc), 8, super::R11, super::RBP, off);
+                super::x64::movdqu_store(&mut (&mut expected.0, alloc), super::XMM14, super::RBP, 16);
+                assert_eq!(code.as_slice(), expected.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_copy_drains_two_readers_before_vector_store() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut moves = scratch_vec(cap::Vec::with_capacity(3));
+            moves.0.push((super::X64Loc::VecSpill(0), super::X64Loc::VecSpill(2)));
+            moves.0.push((super::X64Loc::GprSpill(2), super::X64Loc::GprSpill(0)));
+            moves.0.push((super::X64Loc::GprSpill(3), super::X64Loc::GprSpill(1)));
+            let mut code = scratch_vec(cap::Vec::new());
+            must_ok_msg(super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128), "two readers");
+            let mut expected = scratch_vec(cap::Vec::<u8>::new());
+            super::x64::movdqu_load(&mut (&mut expected.0, alloc), super::XMM14, super::RBP, 16);
+            super::x64::load_disp(&mut (&mut expected.0, alloc), 8, super::R11, super::RBP, 8);
+            super::x64::store_disp(&mut (&mut expected.0, alloc), 8, super::R11, super::RBP, 24);
+            super::x64::load_disp(&mut (&mut expected.0, alloc), 8, super::R11, super::RBP, 0);
+            super::x64::store_disp(&mut (&mut expected.0, alloc), 8, super::R11, super::RBP, 16);
+            super::x64::movdqu_store(&mut (&mut expected.0, alloc), super::XMM14, super::RBP, 0);
+            assert_eq!(code.as_slice(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn parallel_copy_refuses_before_overwriting_a_live_save() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut moves = scratch_vec(cap::Vec::with_capacity(3));
+            for (dst, src) in [(0u32, 3u32), (2, 5), (4, 1)] {
+                moves.0.push((super::X64Loc::VecSpill(dst), super::X64Loc::VecSpill(src)));
+            }
+            let mut code = scratch_vec(cap::Vec::new());
+            let result = super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128);
+            assert!(matches!(result, Err(super::TierError::Refused { .. })));
+            let mut expected = scratch_vec(cap::Vec::<u8>::new());
+            super::x64::movdqu_load(&mut (&mut expected.0, alloc), super::XMM14, super::RBP, 24);
+            assert_eq!(code.as_slice(), expected.as_slice());
+        }
+    }
+
     fn has_vex3(code: &[u8], map: u8, w: bool, l256: bool, opc: u8) -> bool {
         code.windows(5).any(|win| {
             win[0] == 0xc4
@@ -8937,6 +9749,47 @@ mod tests {
     }
 
     #[test]
+    fn fma_fusion_requires_contract_on_both_add_and_mul() {
+        let alloc = test_alloc();
+        let vty = must_some_msg(Ty::vector(Scalar::F32, 4), "v4f32");
+        for (add_flags, mul_flags, fused) in [
+            (Flags::REASSOC, Flags::CONTRACT, false),
+            (Flags::CONTRACT, Flags::REASSOC, false),
+            (Flags::CONTRACT, Flags::NONE, false),
+            (Flags::NONE, Flags::CONTRACT, false),
+            (Flags::CONTRACT, Flags::CONTRACT, true),
+        ] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(Ty::PTR);
+            let x = b.load(vty, Flags::NONE, p, 0, MemAttrs::aligned(4));
+            let y = b.load(vty, Flags::NONE, p, 16, MemAttrs::aligned(4));
+            let z = b.load(vty, Flags::NONE, p, 32, MemAttrs::aligned(4));
+            let product = b.binary(Op::Fmul, mul_flags, x, y);
+            let sum = b.binary(Op::Fadd, add_flags, product, z);
+            b.store(Flags::NONE, sum, p, 0, MemAttrs::aligned(4));
+            b.ret(&[]);
+            let func = must_ok_msg(b.finish_checked(), "vector multiply and add LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(
+                func.view(),
+                &NoNames,
+                CallMode::DirectBl,
+                Machine::AVX2 | Machine::FMA,
+                alloc,
+            ), "vector multiply and add emit");
+            let code = emitted.code.as_slice();
+            // Register allocation can select either vfmadd213ps or vfmadd231ps.
+            let fma = has_vex3(code, 2, false, false, 0xa8) || has_vex3(code, 2, false, false, 0xb8);
+            assert_eq!(fma, fused, "add={add_flags:?} mul={mul_flags:?} code={code:02x?}");
+            assert_eq!(has_vex3(code, 1, false, false, 0x59), !fused, "vmulps");
+            assert_eq!(has_vex3(code, 1, false, false, 0x58), !fused, "vaddps");
+        }
+    }
+
+    #[test]
     fn emits_fma3_for_vector_fma_and_mul_add_for_fmuladd_without_fma() {
         let alloc = test_alloc();
         for (elem, lanes, double, l256) in [
@@ -8945,7 +9798,7 @@ mod tests {
             (Scalar::F32, 8, false, true),
             (Scalar::F64, 4, true, true),
         ] {
-            let vty = Ty::vector(elem, lanes).expect("valid vector fp type");
+            let vty = must_some_msg(Ty::vector(elem, lanes), "valid vector fp type");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -8966,16 +9819,15 @@ mod tests {
             let res = b.ternary(Op::Fma, Flags::NONE, a, bv, c);
             b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
             b.ret(&[]);
-            let func = b.finish_checked().expect("vector Fma LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "vector Fma LIR builds");
 
-            let emitted = emit_opt_x64(
+            let emitted = must_ok_msg(emit_opt_x64(
                 func.view(),
                 &NoNames,
                 CallMode::DirectBl,
                 Machine::AVX2 | Machine::FMA,
                 alloc,
-            )
-            .expect("x86-64 FMA3 emits");
+            ), "x86-64 FMA3 emits");
             assert!(
                 has_vex3(&emitted.code, 2, double, l256, 0xb8),
                 "expected VEX 0F38 0xB8 (vfmadd231) for elem={elem:?} lanes={lanes}, got {:02x?}",
@@ -8990,7 +9842,7 @@ mod tests {
         }
 
         // `Op::Fmuladd` without `Machine::FMA` lowers to `vmulps` (0x59) + `vaddps` (0x58).
-        let v4f32 = Ty::vector(Scalar::F32, 4).expect("v4f32");
+        let v4f32 = must_some_msg(Ty::vector(Scalar::F32, 4), "v4f32");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -9011,10 +9863,9 @@ mod tests {
         let res = b.ternary(Op::Fmuladd, Flags::NONE, a, bv, c);
         b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
         b.ret(&[]);
-        let func = b.finish_checked().expect("vector Fmuladd LIR builds");
+        let func = must_ok_msg(b.finish_checked(), "vector Fmuladd LIR builds");
 
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-            .expect("Op::Fmuladd without Machine::FMA lowers to vmulps + vaddps");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "Op::Fmuladd without Machine::FMA lowers to vmulps + vaddps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x59), "expected vmulps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x58), "expected vaddps");
         assert!(!has_vex3(&emitted.code, 2, false, false, 0xb8), "must not emit FMA3 without Machine::FMA");
@@ -9023,25 +9874,29 @@ mod tests {
     #[test]
     fn emits_x86_xgetbv_target_intrinsic() {
         let alloc = test_alloc();
-        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
-        b.set_signature(sig);
-        let entry = b.create_block(BlockKind::Normal);
-        b.begin(entry);
-        let xcr = b.param(Ty::I32);
-        let intr_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
-        let intr_id = b.intrinsic("llvm.x86.xgetbv", intr_sig);
-        let val = b.target_intrinsic(intr_id, &[xcr]);
-        b.ret(&[val]);
-        let func = b.finish_checked().expect("xgetbv LIR builds");
-
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("llvm.x86.xgetbv emits on x86-64");
-        assert!(
-            emitted.code.windows(3).any(|w| w == [0x0F, 0x01, 0xD0]),
-            "expected xgetbv opcode 0F 01 D0 in {:02x?}",
-            emitted.code.as_slice()
-        );
+        for selector in [Some(0), Some(1), None] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let input = b.param(Ty::I32);
+            let xcr = match selector {
+                Some(index) => b.iconst(Ty::I32, index),
+                None => input,
+            };
+            let intr_id = b.intrinsic("llvm.x86.xgetbv", sig);
+            let val = b.target_intrinsic(intr_id, &[xcr]);
+            b.ret(&[val]);
+            let func = must_ok_msg(b.finish_checked(), "xgetbv LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "llvm.x86.xgetbv emits on x86-64");
+            assert!(emitted.code.windows(3).any(|w| w == [0x0F, 0x01, 0xD0]));
+            let marked = emitted.targets.iter().any(|target| {
+                target.space == blaze_code::record::Space::WeakOutside
+                    && target.symbol == Symbol::of_name("__blaze_x86_64_xgetbv")
+            });
+            assert_eq!(marked, selector != Some(0));
+        }
     }
 
     #[test]
@@ -9063,7 +9918,7 @@ mod tests {
             let intr_id = b.intrinsic(name, sig);
             let val = b.target_intrinsic(intr_id, &[a, d]);
             b.ret(&[val]);
-            let func = b.finish_checked().expect("crc32 LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "crc32 LIR builds");
             let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
                 .unwrap_or_else(|e| panic!("{name} emits on x86-64: {e}"));
             assert!(
@@ -9074,7 +9929,7 @@ mod tests {
         }
 
         // `llvm.x86.avx2.pshuf.b` emits `vpshufb ymm` (VEX.256.66.0F38 00) + `vzeroupper`.
-        let v32 = Ty::vector(Scalar::I8, 32).expect("v32i8");
+        let v32 = must_some_msg(Ty::vector(Scalar::I8, 32), "v32i8");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
@@ -9090,9 +9945,8 @@ mod tests {
         let vr = b.target_intrinsic(iid, &[va, vm]);
         b.store(Flags::NONE, vr, pout, 0, MemAttrs::aligned(0));
         b.ret(&[]);
-        let func = b.finish_checked().expect("avx2 pshufb LIR builds");
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-            .expect("llvm.x86.avx2.pshuf.b emits with AVX2");
+        let func = must_ok_msg(b.finish_checked(), "avx2 pshufb LIR builds");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "llvm.x86.avx2.pshuf.b emits with AVX2");
         assert!(has_vex3(&emitted.code, 2, false, true, 0x00), "expected vpshufb ymm in {:02x?}", emitted.code.as_slice());
         assert!(emitted.code.windows(2).any(|w| w == [0xc5, 0xf8]), "expected vzeroupper in {:02x?}", emitted.code.as_slice());
     }
@@ -9109,7 +9963,7 @@ mod tests {
             (Scalar::I32, 8, true),
             (Scalar::I64, 4, true),
         ] {
-            let vty = Ty::vector(scalar, lanes).expect("vec ty");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "vec ty");
             for (op, avx2_opc) in [(Op::Shl, 0x47u8), (Op::Lshr, 0x45), (Op::Ashr, 0x46)] {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(
@@ -9131,15 +9985,13 @@ mod tests {
                 let negated = b.unary(Op::Neg, Flags::NONE, flipped);
                 b.store(Flags::NONE, negated, pout, 0, MemAttrs::aligned(0));
                 b.ret(&[]);
-                let func = b.finish_checked().expect("vec shift LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "vec shift LIR builds");
 
                 if !avx2_only {
-                    let sse2 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                        .expect("baseline SSE2 vector shift/not/neg emits");
+                    let sse2 = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "baseline SSE2 vector shift/not/neg emits");
                     assert!(!sse2.code.is_empty());
                 }
-                let avx2 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                    .expect("AVX2 vector shift/not/neg emits");
+                let avx2 = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "AVX2 vector shift/not/neg emits");
                 let l256 = lanes * scalar.bits(64) == 256;
                 if scalar == Scalar::I32 || (scalar == Scalar::I64 && op != Op::Ashr) {
                     assert!(
@@ -9155,7 +10007,7 @@ mod tests {
     fn emits_vpmin_and_vpmax_for_i32_vectors_128_and_256() {
         let alloc = test_alloc();
         for (lanes, l256) in [(4u32, false), (8, true)] {
-            let vty = Ty::vector(Scalar::I32, lanes).expect("vNi32");
+            let vty = must_some_msg(Ty::vector(Scalar::I32, lanes), "vNi32");
             for (op, expected_opc) in [
                 (Op::Smin, 0x39u8),
                 (Op::Smax, 0x3d),
@@ -9180,10 +10032,9 @@ mod tests {
                 let r = b.binary(op, Flags::NONE, a, bv);
                 b.store(Flags::NONE, r, pout, 0, MemAttrs::aligned(4));
                 b.ret(&[]);
-                let func = b.finish_checked().expect("vector min/max LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "vector min/max LIR builds");
 
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                    .expect("vector min/max emits");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "vector min/max emits");
                 assert!(
                     has_vex3(&emitted.code, 2, false, l256, expected_opc),
                     "expected 0F38 {expected_opc:#04x} for {op:?} lanes={lanes}, got {:02x?}",
@@ -9206,10 +10057,9 @@ mod tests {
         let pf_id = b.intrinsic("blaze.prefetch.r1", pf_sig);
         b.target_intrinsic(pf_id, &[p]);
         b.ret(&[]);
-        let func = b.finish_checked().expect("prefetch LIR builds");
+        let func = must_ok_msg(b.finish_checked(), "prefetch LIR builds");
 
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("blaze.prefetch.r1 emits on baseline x86-64");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "blaze.prefetch.r1 emits on baseline x86-64");
         assert!(
             emitted.code.windows(2).any(|w| w == [0x0f, 0x18]),
             "expected PREFETCHT0 (0F 18), got {:02x?}",
@@ -9221,7 +10071,7 @@ mod tests {
     #[test]
     fn emits_vpshufb_for_blaze_neon_tbl16() {
         let alloc = test_alloc();
-        let v16i8 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+        let v16i8 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -9247,10 +10097,9 @@ mod tests {
         let res = b.target_intrinsic(tbl_id, &[tbl, idx]);
         b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
         b.ret(&[]);
-        let func = b.finish_checked().expect("tbl16 LIR builds");
+        let func = must_ok_msg(b.finish_checked(), "tbl16 LIR builds");
 
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-            .expect("blaze.neon.tbl16 emits with AVX2");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "blaze.neon.tbl16 emits with AVX2");
         assert!(
             has_vex3(&emitted.code, 1, false, false, 0xdc),
             "expected vpaddusb index clamp for NEON tbl16 parity"
@@ -9265,8 +10114,8 @@ mod tests {
     #[test]
     fn emits_exact_widening_dotprod_for_blaze_neon_sdot_and_udot() {
         let alloc = test_alloc();
-        let v16i8 = Ty::vector(Scalar::I8, 16).expect("v16i8");
-        let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+        let v16i8 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
+        let v4i32 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
         for (name, ext_opc) in [("blaze.neon.sdot", 0x20u8), ("blaze.neon.udot", 0x30u8)] {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(
@@ -9295,10 +10144,9 @@ mod tests {
             let res = b.target_intrinsic(dot_id, &[acc, a, bv]);
             b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
             b.ret(&[]);
-            let func = b.finish_checked().expect("sdot/udot LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "sdot/udot LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                .expect("blaze.neon.sdot/udot emits with AVX2");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "blaze.neon.sdot/udot emits with AVX2");
             assert!(has_vex3(&emitted.code, 2, false, true, ext_opc), "expected vpmov[sz]xbw ymm for {name}");
             assert!(has_vex3(&emitted.code, 1, false, true, 0xf5), "expected vpmaddwd ymm for {name}");
             assert!(has_vex3(&emitted.code, 3, false, true, 0x39), "expected vextracti128 for {name}");
@@ -9327,7 +10175,7 @@ mod tests {
         ];
 
         for &(scalar, lanes, ret_ty, test_lanes, is_fp) in cases {
-            let vty = Ty::vector(scalar, lanes).expect("vector ty");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "vector ty");
             for &lane in test_lanes {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(ret_ty)]);
@@ -9338,10 +10186,9 @@ mod tests {
                 let v = b.load(vty, Flags::NONE, p, 0, MemAttrs::aligned(0));
                 let elem = b.extract(v, lane);
                 b.ret(&[elem]);
-                let func = b.finish_checked().expect("extract LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "extract LIR builds");
 
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("baseline SSE2 Op::Extract must emit cleanly");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "baseline SSE2 Op::Extract must emit cleanly");
                 assert!(emitted.relocs.is_empty(), "extract must emit zero relocs");
                 assert_eq!(emitted.code.last().copied(), Some(0xc3), "extract fn must end in ret");
                 if !is_fp {
@@ -9374,7 +10221,7 @@ mod tests {
             (Scalar::F32, 8u32, Ty::F32, 5u32),
             (Scalar::F64, 4, Ty::F64, 3),
         ] {
-            let vty = Ty::vector(scalar, lanes).expect("avx2 vec ty");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "avx2 vec ty");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(ret_ty)]);
             b.set_signature(sig);
@@ -9384,10 +10231,9 @@ mod tests {
             let v = b.load(vty, Flags::NONE, p, 0, MemAttrs::aligned(0));
             let elem = b.extract(v, lane);
             b.ret(&[elem]);
-            let func = b.finish_checked().expect("avx2 extract LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "avx2 extract LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                .expect("AVX2 256-bit Op::Extract must emit cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "AVX2 256-bit Op::Extract must emit cleanly");
             assert!(
                 has_vex3(&emitted.code, 3, false, true, 0x39),
                 "expected vextracti128 for upper-half AVX2 extract ({scalar:?}x{lanes} lane={lane})"
@@ -9410,13 +10256,12 @@ mod tests {
             b.begin(entry);
             let dst = b.param(Ty::PTR);
             let src = b.param(Ty::PTR);
-            let len_c = b.iconst(Ty::I64, n as u128);
+            let len_c = b.iconst(Ty::I64, u128::from(super::u32_of(n)));
             b.bulk(Op::Memmove, Flags::NONE, dst, src, len_c, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_checked().expect("x64 small memmove LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "x64 small memmove LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("x64 small const memmove must emit cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "x64 small const memmove must emit cleanly");
             assert!(emitted.relocs.is_empty(), "n={n}: inline x64 memmove must have zero relocs");
             assert_eq!(emitted.code.last().copied(), Some(0xc3), "n={n}: inline x64 memmove must end in ret");
         }
@@ -9432,9 +10277,8 @@ mod tests {
         let len_c = b.iconst(Ty::I64, 64);
         b.bulk(Op::Memmove, Flags::NONE, dst, src, len_c, MemAttrs::aligned(0));
         b.ret(&[]);
-        let func = b.finish_checked().expect("x64 large memmove LIR builds");
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("x64 large memmove lowers to external memmove call");
+        let func = must_ok_msg(b.finish_checked(), "x64 large memmove LIR builds");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "x64 large memmove lowers to external memmove call");
         assert_eq!(emitted.relocs.len(), 1, "large memmove should emit 1 call reloc");
         assert_eq!(emitted.targets[0].symbol, Symbol::of_name("memmove"));
     }
@@ -9461,10 +10305,9 @@ mod tests {
             let d = b.param(ty);
             let r = b.binary(op, Flags::NONE, a, d);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("div/rem LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "div/rem LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("div/rem emits cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "div/rem emits cleanly");
             assert_eq!(
                 emitted.traps.len(),
                 expected_traps,
@@ -9472,7 +10315,7 @@ mod tests {
                 emitted.traps.len()
             );
             for trap in emitted.traps.iter() {
-                let off = usize::try_from(trap.at).expect("trap offset fits usize");
+                let off = must_ok_msg(usize::try_from(trap.at), "trap offset fits usize");
                 assert_eq!(
                     emitted.code.get(off..off + 2),
                     Some(&[0x0f, 0x0b][..]),
@@ -9514,11 +10357,10 @@ mod tests {
                 let x = b.param(ty);
                 let r = b.unary(op, Flags::NONE, x);
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("bit count LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "bit count LIR builds");
 
                 for features in [0, Machine::BMI2, Machine::X64_LEVEL] {
-                    let out = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, features, alloc)
-                        .expect("bit count emits");
+                    let out = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, features, alloc), "bit count emits");
                     // i128 zero scans test each half explicitly and use BSF/BSR.
                     let native = features == Machine::X64_LEVEL && (ty != Ty::I128 || op == Op::Popcnt);
                     assert_eq!(has_sse_op(&out.code, 0xf3, opcode), native, "{op:?} {ty:?} {features}");
@@ -9533,54 +10375,50 @@ mod tests {
     #[test]
     fn enforces_arch_aware_tail_call_limits_sysv64_6_gpr_vs_win64_4_slots() {
         let alloc = test_alloc();
-        let build_tail_candidate = |conv: Conv, n_args: usize| {
+        let build_tail_candidate = |conv: Conv, n_args: usize| with alloc = alloc {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
-            let mut params = blaze_own::Vec::with_capacity_in(n_args, alloc);
+            let mut params = scratch_vec(cap::Vec::with_capacity(n_args));
             for _ in 0..n_args {
-                params.push(Param::of(Ty::I64));
+                params.0.push(Param::of(Ty::I64));
             }
-            let sig = b.sig(conv, Variadic::No, &params, &[Param::of(Ty::I64)]);
+            let sig = b.sig(conv, Variadic::No, params.as_slice(), &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let callee = b.reference(RefKind::Func, 0);
             let entry = b.create_block(BlockKind::Normal);
             b.begin(entry);
-            let mut args = blaze_own::Vec::with_capacity_in(n_args, alloc);
+            let mut args = scratch_vec(cap::Vec::with_capacity(n_args));
             for _ in 0..n_args {
-                args.push(b.param(Ty::I64));
+                args.0.push(b.param(Ty::I64));
             }
-            let res = b.call(Flags::NONE, callee, sig, &args);
+            let res = b.call(Flags::NONE, callee, sig, args.as_slice());
             b.ret(&[res]);
-            b.finish_checked().expect("tail candidate LIR builds")
+            must_ok_msg(b.finish_checked(), "tail candidate LIR builds")
         };
 
         // SysV64: 6 GPRs -> tail-calls (`jmp rel32` 0xE9); 7 GPRs -> normal `call rel32` (0xE8)!
         let sysv6 = build_tail_candidate(Conv::SysV64, 6);
-        let e6 = emit_opt_x64(sysv6.view(), &OneCName("callee6"), CallMode::DirectBl, 0, alloc)
-            .expect("SysV64 6-arg TCO emits");
+        let e6 = must_ok_msg(emit_opt_x64(sysv6.view(), &OneCName("callee6"), CallMode::DirectBl, 0, alloc), "SysV64 6-arg TCO emits");
         assert_eq!(e6.relocs.len(), 1);
-        let op6 = e6.code[usize::try_from(e6.relocs[0].at).expect("at") - 1];
+        let op6 = e6.code[must_ok_msg(usize::try_from(e6.relocs[0].at), "at") - 1];
         assert_eq!(op6, 0xe9, "SysV64 6 GPR args must tail-call via jmp rel32 (0xE9)");
 
         let sysv7 = build_tail_candidate(Conv::SysV64, 7);
-        let e7 = emit_opt_x64(sysv7.view(), &OneCName("callee7"), CallMode::DirectBl, 0, alloc)
-            .expect("SysV64 7-arg non-TCO emits");
+        let e7 = must_ok_msg(emit_opt_x64(sysv7.view(), &OneCName("callee7"), CallMode::DirectBl, 0, alloc), "SysV64 7-arg non-TCO emits");
         assert_eq!(e7.relocs.len(), 1);
-        let op7 = e7.code[usize::try_from(e7.relocs[0].at).expect("at") - 1];
+        let op7 = e7.code[must_ok_msg(usize::try_from(e7.relocs[0].at), "at") - 1];
         assert_eq!(op7, 0xe8, "SysV64 7 GPR args MUST NOT tail-call (must emit call rel32 0xE8)");
 
         // Win64: 4 positional args -> tail-calls (`0xE9`); 5 positional args -> normal `call rel32` (`0xE8`)!
         let win4 = build_tail_candidate(Conv::Win64, 4);
-        let ew4 = emit_opt_x64(win4.view(), &OneCName("win4"), CallMode::DirectBl, 0, alloc)
-            .expect("Win64 4-arg TCO emits");
+        let ew4 = must_ok_msg(emit_opt_x64(win4.view(), &OneCName("win4"), CallMode::DirectBl, 0, alloc), "Win64 4-arg TCO emits");
         assert_eq!(ew4.relocs.len(), 1);
-        let opw4 = ew4.code[usize::try_from(ew4.relocs[0].at).expect("at") - 1];
+        let opw4 = ew4.code[must_ok_msg(usize::try_from(ew4.relocs[0].at), "at") - 1];
         assert_eq!(opw4, 0xe9, "Win64 4 positional args must tail-call via jmp rel32 (0xE9)");
 
         let win5 = build_tail_candidate(Conv::Win64, 5);
-        let ew5 = emit_opt_x64(win5.view(), &OneCName("win5"), CallMode::DirectBl, 0, alloc)
-            .expect("Win64 5-arg non-TCO emits");
+        let ew5 = must_ok_msg(emit_opt_x64(win5.view(), &OneCName("win5"), CallMode::DirectBl, 0, alloc), "Win64 5-arg non-TCO emits");
         assert_eq!(ew5.relocs.len(), 1);
-        let opw5 = ew5.code[usize::try_from(ew5.relocs[0].at).expect("at") - 1];
+        let opw5 = ew5.code[must_ok_msg(usize::try_from(ew5.relocs[0].at), "at") - 1];
         assert_eq!(opw5, 0xe8, "Win64 5 positional args MUST NOT tail-call (must emit call rel32 0xE8)");
     }
 
@@ -9610,9 +10448,8 @@ mod tests {
             let x = b.param(src_ty);
             let r = b.convert(op, flags, dst_ty, x);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("conv LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("conversion emits on baseline x86-64");
+            let func = must_ok_msg(b.finish_checked(), "conv LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "conversion emits on baseline x86-64");
             assert!(
                 has_sse_op(&emitted.code, prefix, opc),
                 "{op:?} ({src_ty:?} -> {dst_ty:?}) missing expected SSE op {prefix:02x} [REX] 0f {opc:02x}"
@@ -9630,18 +10467,16 @@ mod tests {
                 let x = b.param(ty);
                 let r = b.unary(op, Flags::NONE, x);
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("unary fp LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "unary fp LIR builds");
 
-                let base = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("baseline unary FP emits");
+                let base = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "baseline unary FP emits");
                 assert_eq!(base.code.last().copied(), Some(0xc3));
                 if matches!(op, Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround) {
                     assert!(
                         !base.code.windows(3).any(|w| w == [0x0f, 0x3a, 0x0a] || w == [0x0f, 0x3a, 0x0b]),
                         "baseline SSE2 {op:?} must not emit SSE4.1 roundss/roundsd"
                     );
-                    let sse41 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                        .expect("SSE4.1 round emits");
+                    let sse41 = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "SSE4.1 round emits");
                     let expect_opc = if ty == Ty::F64 { 0x0bu8 } else { 0x0au8 };
                     assert!(
                         sse41.code.windows(3).any(|w| w == [0x0f, 0x3a, expect_opc]),
@@ -9663,9 +10498,8 @@ mod tests {
                 let y = b.param(ty);
                 let r = b.binary(op, Flags::NONE, x, y);
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("binary fp LIR builds");
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("binary FP emits");
+                let func = must_ok_msg(b.finish_checked(), "binary fp LIR builds");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "binary FP emits");
                 if let Some(opc) = expected_opc {
                     assert!(
                         emitted.code.windows(2).any(|w| w == [0x0f, opc]),
@@ -9710,9 +10544,8 @@ mod tests {
                 let val = b.project(pair, 0);
                 let ovf = b.project(pair, 1);
                 b.ret(&[val, ovf]);
-                let func = b.finish_checked().expect("overflow LIR builds");
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("overflow + project emits");
+                let func = must_ok_msg(b.finish_checked(), "overflow LIR builds");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "overflow + project emits");
                 assert_eq!(emitted.code.last().copied(), Some(0xc3));
             }
         }
@@ -9729,9 +10562,8 @@ mod tests {
                 let y = b.param(ty);
                 let r = b.binary(op, Flags::NONE, x, y);
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("sat LIR builds");
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("sat op emits");
+                let func = must_ok_msg(b.finish_checked(), "sat LIR builds");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "sat op emits");
                 assert_eq!(emitted.code.last().copied(), Some(0xc3));
             }
         }
@@ -9744,9 +10576,8 @@ mod tests {
             let x = b.param(ty);
             let r = b.unary(Op::Bitrev, Flags::NONE, x);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("bitrev LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("bitrev emits");
+            let func = must_ok_msg(b.finish_checked(), "bitrev LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "bitrev emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
 
@@ -9778,9 +10609,8 @@ mod tests {
                 let c = b.iconst(Ty::I64, val);
                 b.ret(&[c]);
             }
-            let func = b.finish_checked().expect("dense switch LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("dense switch emits");
+            let func = must_ok_msg(b.finish_checked(), "dense switch LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "dense switch emits");
             assert!(
                 emitted.code.windows(4).any(|w| w == [0x4f, 0x63, 0x14, 0x93]),
                 "dense switch must emit movsxd r10, [r11 + r10*4] (4F 63 14 93)"
@@ -9808,9 +10638,8 @@ mod tests {
                 let c = b.iconst(Ty::I64, val);
                 b.ret(&[c]);
             }
-            let func = b.finish_checked().expect("sparse switch LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("sparse switch emits");
+            let func = must_ok_msg(b.finish_checked(), "sparse switch LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "sparse switch emits");
             assert!(
                 !emitted.code.windows(4).any(|w| w == [0x4f, 0x63, 0x14, 0x93]),
                 "sparse switch must use compare chain, not jump table"
@@ -9841,9 +10670,8 @@ mod tests {
             let old = b.project(pair, 0);
             let ok = b.project(pair, 1);
             b.ret(&[old, ok]);
-            let func = b.finish_checked().expect("cmpxchg LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("cmpxchg emits cleanly");
+            let func = must_ok_msg(b.finish_checked(), "cmpxchg LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "cmpxchg emits cleanly");
             let cmpxchg_opc = if ty == Ty::I8 { 0xb0u8 } else { 0xb1u8 };
             assert!(
                 emitted.code.windows(2).any(|w| w == [0x0f, cmpxchg_opc]) && emitted.code.contains(&0xf0),
@@ -9861,9 +10689,8 @@ mod tests {
                 let val = b.param(ty);
                 let r = b.atomic_rmw(rmw, Flags::NONE.with_ordering(Ordering::SeqCst), ptr, val, MemAttrs::aligned(0));
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("atomic_rmw LIR builds");
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("atomic_rmw emits cleanly");
+                let func = must_ok_msg(b.finish_checked(), "atomic_rmw LIR builds");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "atomic_rmw emits cleanly");
                 if rmw != AtomicRmw::Xchg {
                     assert!(
                         emitted.code.contains(&0xf0),
@@ -9892,9 +10719,8 @@ mod tests {
             let len = b.iconst(Ty::I64, n);
             b.bulk(op, Flags::NONE, dst, src, len, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_checked().expect("inline bulk LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("inline bulk emits");
+            let func = must_ok_msg(b.finish_checked(), "inline bulk LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "inline bulk emits");
             assert!(emitted.relocs.is_empty(), "inline {op:?} ({n}B) must have zero relocs");
         }
 
@@ -9911,9 +10737,8 @@ mod tests {
             let len = b.param(Ty::I64);
             b.bulk(op, Flags::NONE, dst, src, len, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_checked().expect("dynamic bulk LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("dynamic bulk emits external call");
+            let func = must_ok_msg(b.finish_checked(), "dynamic bulk LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "dynamic bulk emits external call");
             assert_eq!(emitted.relocs.len(), 1);
             assert_eq!(emitted.targets[0].symbol, Symbol::of_name(sym_name));
         }
@@ -9930,9 +10755,8 @@ mod tests {
             let len = b.iconst(Ty::I64, 8);
             let r = b.memcmp(pa, pb, len, MemAttrs::aligned(0));
             b.ret(&[r]);
-            let func = b.finish_checked().expect("inline memcmp LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("inline 8B memcmp emits");
+            let func = must_ok_msg(b.finish_checked(), "inline memcmp LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "inline 8B memcmp emits");
             assert!(emitted.relocs.is_empty(), "inline 8B memcmp must have zero relocs");
         }
         {
@@ -9951,9 +10775,8 @@ mod tests {
             let len = b.param(Ty::I64);
             let r = b.memcmp(pa, pb, len, MemAttrs::aligned(0));
             b.ret(&[r]);
-            let func = b.finish_checked().expect("dynamic memcmp LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("dynamic memcmp emits");
+            let func = must_ok_msg(b.finish_checked(), "dynamic memcmp LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "dynamic memcmp emits");
             assert_eq!(emitted.relocs.len(), 1);
             assert_eq!(emitted.targets[0].symbol, Symbol::of_name("memcmp"));
         }
@@ -9985,9 +10808,9 @@ mod tests {
             b.store(Flags::NONE, n, addr, 0, MemAttrs::aligned(3));
             let result = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
             b.ret(&[result]);
-            let func = b.finish_checked().expect("guarded leaf");
-            let out = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).expect("guarded leaf emits");
-            let prologue = out.code.windows(4).position(|w| w == [0x55, 0x48, 0x89, 0xe5]).unwrap();
+            let func = must_ok_msg(b.finish_checked(), "guarded leaf");
+            let out = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "guarded leaf emits");
+            let prologue = must_some(out.code.windows(4).position(|w| w == [0x55, 0x48, 0x89, 0xe5]));
             assert_eq!(out.unwind_frame.is_none(), wrapped);
             assert_eq!(prologue != 0, wrapped);
             if wrapped {
@@ -9997,10 +10820,10 @@ mod tests {
                 assert!(out.code.windows(11).any(|w| w == [0x48, 0x81, 0xec, 0, 0x10, 0, 0, 0x4c, 0x8b, 0x1c, 0x24]));
             }
             if matches!(variadic, Variadic::Yes) {
-                let test = out.code.windows(4).position(|w| w == [0x84, 0xc0, 0x0f, 0x84]).unwrap();
+                let test = must_some(out.code.windows(4).position(|w| w == [0x84, 0xc0, 0x0f, 0x84]));
                 let next = test + 8;
-                let skip = u32::from_le_bytes(out.code[test + 4..next].try_into().unwrap());
-                let saves = &out.code[next..next + usize::try_from(skip).unwrap()];
+                let skip = u32::from_le_bytes(must_ok(out.code[test + 4..next].try_into()));
+                let saves = &out.code[next..next + must_ok(usize::try_from(skip))];
                 assert_eq!(saves.windows(3).filter(|w| *w == [0xf3, 0x0f, 0x7f]).count(), 8);
             }
         }
@@ -10021,11 +10844,43 @@ mod tests {
         let fp = b.param(Ty::F64);
         let _ = b.call(Flags::NONE, callee, target, &[value; 7]);
         b.ret(&[fp, value]);
-        let func = b.finish_checked().expect("signed byte ABI");
-        let out = emit_opt_x64(func.view(), &OneCName("bytes"), CallMode::DirectBl, 0, alloc).expect("signed byte call");
+        let func = must_ok_msg(b.finish_checked(), "signed byte ABI");
+        let out = must_ok_msg(emit_opt_x64(func.view(), &OneCName("bytes"), CallMode::DirectBl, 0, alloc), "signed byte call");
         // Six MOVSX register arguments, one stack argument and one integer result.
         assert_eq!(out.code.windows(2).filter(|w| *w == [0x0f, 0xbe]).count(), 8);
         assert!(out.code.windows(4).any(|w| w == [0x48, 0x0f, 0xbe, 0xc0]));
+    }
+
+    #[test]
+    fn win64_asm_call_keeps_home_space_below_xmm_saves() {
+        use blaze_lir::builder::{AsmOperand, AsmPiece, RegKind};
+        use blaze_lir::func::AsmOperandKind;
+
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::Win64, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let callee = b.reference(RefKind::Func, 0);
+        let sym = AsmOperand { kind: AsmOperandKind::Sym, reg: "", reg_kind: RegKind::Class, aux: callee.0 };
+        let id = b.asm_block(
+            &[AsmPiece::Text("call "), AsmPiece::Operand { index: 0, modifier: None }],
+            &[sym], 0, "",
+        );
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.asm(id, Ty::NONE, &[]);
+        b.ret(&[]);
+        let func = must_ok_msg(b.finish_checked(), "Win64 inline assembly");
+        let out = must_ok_msg(emit_opt_x64(func.view(), &OneCName("callee"), CallMode::DirectBl, 0, alloc), "inline call emits");
+        // movdqu [rsp+32], xmm6 and its matching reload leave [rsp, rsp+32) free.
+        for opcode in [0x7f, 0x6f] {
+            assert!(out.code.windows(6).any(|w| w == [0xf3, 0x0f, opcode, 0x74, 0x24, 0x20]));
+        }
+        // Two GPR pushes below RBP, ten XMM slots and the home area.
+        assert_eq!(out.frame, 16 + 160 + 32);
+        assert_eq!(out.unwind_frame, Some(blaze_code::unwind::Frame { x_pairs: 0, d_pairs: 0b111 }));
+        // add rsp, 192; pop rsi; pop rdi; pop rbp; ret
+        assert!(out.code.ends_with(&[0x48, 0x81, 0xc4, 0xc0, 0, 0, 0, 0x5e, 0x5f, 0x5d, 0xc3]));
     }
 
     #[test]
@@ -10040,8 +10895,8 @@ mod tests {
         b.begin(entry);
         let _ = b.call(Flags::NONE, callee, target, &[]);
         b.ret(&[]);
-        let func = b.finish_checked().expect("mixed ABI");
-        let out = emit_opt_x64(func.view(), &OneCName("sysv"), CallMode::DirectBl, 0, alloc).expect("mixed ABI emits");
+        let func = must_ok_msg(b.finish_checked(), "mixed ABI");
+        let out = must_ok_msg(emit_opt_x64(func.view(), &OneCName("sysv"), CallMode::DirectBl, 0, alloc), "mixed ABI emits");
         assert!(out.code.starts_with(&[0x55, 0x48, 0x89, 0xe5, 0x57, 0x56]));
         assert!(out.code.ends_with(&[0x5e, 0x5f, 0x5d, 0xc3]));
         assert_eq!(out.code.windows(2).filter(|w| *w == [0x0f, 0x7f]).count(), 10);
@@ -10070,9 +10925,8 @@ mod tests {
             let s1 = b.binary(Op::Add, Flags::NONE, p0, p6);
             let s2 = b.binary(Op::Add, Flags::NONE, s1, p7);
             b.ret(&[s2]);
-            let func = b.finish_checked().expect("SysV64 8-GPR LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("SysV64 >6 GPR stacked args must emit");
+            let func = must_ok_msg(b.finish_checked(), "SysV64 8-GPR LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "SysV64 >6 GPR stacked args must emit");
             // Frame established (`push rbp; mov rbp, rsp` = 55 48 89 E5) and loads at [rbp+16] (0x10) & [rbp+24] (0x18).
             assert!(emitted.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "expected rbp frame for stacked args");
             let has_rbp_16 = emitted.code.windows(4).any(|w| w[1] == 0x8b && (w[2] & 0xc7) == 0x45 && w[3] == 0x10);
@@ -10096,9 +10950,8 @@ mod tests {
             let bv = b.param(Ty::F64);
             // Swap (a, b) -> return (b, a) in (xmm0, xmm1) via parallel XMM cycle-break!
             b.ret(&[bv, a]);
-            let func = b.finish_checked().expect("SysV64 FP pair return LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("SysV64 2-value FP return emits");
+            let func = must_ok_msg(b.finish_checked(), "SysV64 FP pair return LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "SysV64 2-value FP return emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
             // Must use XMM moves (66 ... 0F 6F), NOT GPR moves!
             assert!(emitted.code.windows(2).any(|w| w == [0x0f, 0x6f]), "expected XMM swap moves for (f64, f64) return");
@@ -10116,9 +10969,8 @@ mod tests {
             let v = b.param(Ty::I64);
             b.store(Flags::NONE, v, out_ptr, 0, MemAttrs::aligned(3));
             b.ret(&[]);
-            let func = b.finish_checked().expect("SysV64 sret LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("SysV64 sret emits");
+            let func = must_ok_msg(b.finish_checked(), "SysV64 sret LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "SysV64 sret emits");
             // `mov rax, rdi` (`48 89 F8`) returns sret pointer in RAX!
             assert!(
                 emitted.code.windows(3).any(|w| w == [0x48, 0x89, 0xf8]),
@@ -10159,10 +11011,9 @@ mod tests {
             let f_sum = b.convert(Op::SitoFp, Flags::NONE, Ty::F64, i_sum2);
             let out_f = b.binary(Op::Fadd, Flags::NONE, s2, f_sum);
             b.ret(&[out_f]);
-            let func = b.finish_checked().expect("Win64 full ABI LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "Win64 full ABI LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &OneCName("win64_callee"), CallMode::DirectBl, 0, alloc)
-                .expect("Win64 full ABI emits cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &OneCName("win64_callee"), CallMode::DirectBl, 0, alloc), "Win64 full ABI emits cleanly");
 
             // Frame established (`push rbp; mov rbp, rsp`), incoming 5th arg loaded from `[rbp + 48]` (`0x30`)!
             assert!(emitted.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "Win64 must establish rbp frame");
@@ -10200,9 +11051,8 @@ mod tests {
             let v = b.param(Ty::I64);
             b.store(Flags::NONE, v, out_ptr, 0, MemAttrs::aligned(3));
             b.ret(&[]);
-            let func = b.finish_checked().expect("Win64 sret LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("Win64 sret emits");
+            let func = must_ok_msg(b.finish_checked(), "Win64 sret LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "Win64 sret emits");
             assert!(
                 emitted.code.windows(3).any(|w| w == [0x48, 0x89, 0xc8]),
                 "Win64 sret must return RCX in RAX (mov rax, rcx = 48 89 C8), got {:02x?}",
@@ -10231,9 +11081,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let sum = b.binary(Op::Add, Flags::NONE, a, bv);
             b.ret(&[sum]);
-            let func = b.finish_checked().expect("i128 add LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 add emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 add LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 add emits");
             assert!(
                 emitted.code.windows(2).any(|w| (w[0] & 0xf8) == 0x48 && w[1] == 0x11),
                 "i128 Add must emit 64-bit adc (REX.W 11), got {:02x?}",
@@ -10258,9 +11107,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let diff = b.binary(Op::Sub, Flags::NONE, a, bv);
             b.ret(&[diff]);
-            let func = b.finish_checked().expect("i128 sub LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 sub emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 sub LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 sub emits");
             assert!(
                 emitted.code.windows(2).any(|w| (w[0] & 0xf8) == 0x48 && w[1] == 0x19),
                 "i128 Sub must emit 64-bit sbb (REX.W 19), got {:02x?}",
@@ -10284,9 +11132,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let prod = b.binary(Op::Mul, Flags::NONE, a, bv);
             b.ret(&[prod]);
-            let func = b.finish_checked().expect("i128 mul LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 mul emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 mul LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 mul emits");
             assert!(
                 emitted.code.windows(2).any(|w| w[0] == 0xf7 && (w[1] & 0x38) == 0x20),
                 "i128 Mul must emit mul r64 (F7 /4)"
@@ -10339,9 +11186,8 @@ mod tests {
             let s = b.convert(Op::Sext, Flags::NONE, Ty::I128, lo64);
             let res = b.binary(Op::Add, Flags::NONE, z, s);
             b.ret(&[res]);
-            let func = b.finish_checked().expect("i128 kitchen-sink LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 bitwise/shift/cast/mem/stack emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 kitchen-sink LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 bitwise/shift/cast/mem/stack emits");
             assert!(
                 emitted.code.windows(2).any(|w| w == [0x0f, 0xa4]),
                 "const i128 Shl < 64 must emit shld imm8 (0F A4)"
@@ -10381,9 +11227,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let cmp = b.icmp(cond, a, bv);
             b.ret(&[cmp]);
-            let func = b.finish_checked().expect("i128 icmp LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 icmp emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 icmp LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 icmp emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
 
@@ -10411,9 +11256,8 @@ mod tests {
             let q = b.binary(op, Flags::NONE, a, bv);
             let sum = b.binary(Op::Add, Flags::NONE, q, c);
             b.ret(&[sum]);
-            let func = b.finish_checked().expect("i128 div/rem LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, 0, alloc)
-                .expect("i128 div/rem emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 div/rem LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, 0, alloc), "i128 div/rem emits");
             assert_eq!(emitted.traps.len(), expected_traps, "{op:?} trap count");
             for trap in emitted.traps.iter() {
                 let off = usize::try_from(trap.at).unwrap_or(0);
@@ -10457,11 +11301,14 @@ mod tests {
             b.ret(&[sum]);
             b.begin(unwind);
             let exc = b.param(Ty::PTR);
+            // The personality must terminate on a second panic during cleanup.
+            let _ = b.call(Flags::NONE, callee, sig, &[x]);
             b.resume(exc);
-            let func = b.finish_checked().expect("i128 invoke LIR");
-            let emitted = emit_opt_x64(func.view(), &CalleeNames, CallMode::GotSlot, 0, alloc)
-                .expect("i128 invoke emits");
-            assert!(!emitted.unwind.is_empty(), "i128 invoke must record unwind row");
+            let func = must_ok_msg(b.finish_checked(), "i128 invoke LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &CalleeNames, CallMode::GotSlot, 0, alloc), "i128 invoke emits");
+            assert_eq!(emitted.unwind.len(), 2, "only invoke and resume get unwind rows");
+            assert_eq!(emitted.unwind[0].action, blaze_code::unwind::Action::Cleanup);
+            assert_eq!(emitted.unwind[1].action, blaze_code::unwind::Action::Continue);
         }
 
         // 8. `UaddSat`/`UsubSat`/`SaddSat`/`SsubSat`, `Bswap`, `Clz`/`Ctz`/`Popcnt`, `Umin`/`Umax`/`Smin`/`Smax`.
@@ -10489,9 +11336,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let r = b.binary(op, Flags::NONE, a, bv);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("i128 binary LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 sat/minmax emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 binary LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 sat/minmax emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
         for op in [Op::Bswap, Op::Clz, Op::Ctz, Op::Popcnt] {
@@ -10503,9 +11349,8 @@ mod tests {
             let a = b.param(Ty::I128);
             let r = b.unary(op, Flags::NONE, a);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("i128 unary LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 bitop emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 unary LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 bitop emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
     }
@@ -10514,13 +11359,16 @@ mod tests {
     fn emits_sysv64_tls_addr_with_fs_zero_and_got_pc32_relocs() {
         let alloc = test_alloc();
 
-        struct TlsNames;
+        struct TlsNames {
+            descriptor: Named<'static>,
+            getter: Named<'static>,
+        }
         impl Names for TlsNames {
             fn name(&self, of: Outside) -> Option<Named<'_>> {
                 match of {
-                    Outside::TlsDesc => Some(Named::Symbol(Symbol::of_name("tls_desc"))),
+                    Outside::TlsDesc => Some(self.descriptor),
                     Outside::Tls(0) => Some(Named::Symbol(Symbol::of_name("my_tls_var"))),
-                    Outside::TlsGetter => Some(Named::Symbol(Symbol::of_name("tls_getter"))),
+                    Outside::TlsGetter => Some(self.getter),
                     Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_) => None,
                 }
             }
@@ -10537,14 +11385,24 @@ mod tests {
         b.begin(entry);
         let addr = b.tls_addr(tls_ref);
         b.ret(&[addr]);
-        let func = b.finish_checked().expect("tls_addr LIR");
+        let func = must_ok_msg(b.finish_checked(), "tls_addr LIR");
+        assert!(super::require_x64_tls_target(func.view(), blaze_tier::Os::Linux).is_ok());
+        assert!(super::require_x64_tls_target(func.view(), blaze_tier::Os::MacOs).is_err());
+        assert!(super::require_x64_tls_target(func.view(), blaze_tier::Os::Device).is_err());
+        let mut names = TlsNames { descriptor: Named::C("tls_desc"), getter: Named::C("tls_getter") };
+        assert!(emit_opt_x64(func.view(), &names, CallMode::GotSlot, 0, alloc).is_ok());
+        names.getter = Named::WeakC("tls_getter");
+        assert!(emit_opt_x64(func.view(), &names, CallMode::GotSlot, 0, alloc).is_err());
+        names.getter = Named::Symbol(Symbol::of_name("tls_getter"));
+        names.descriptor = Named::WeakC("tls_desc");
+        assert!(emit_opt_x64(func.view(), &names, CallMode::GotSlot, 0, alloc).is_err());
+        names.descriptor = Named::Symbol(Symbol::of_name("tls_desc"));
 
         for (mode, expected_getter_kind) in [
             (CallMode::DirectBl, blaze_tier::RelocKind::Pc32),
             (CallMode::GotSlot, blaze_tier::RelocKind::GotPc32),
         ] {
-            let emitted = emit_opt_x64(func.view(), &TlsNames, mode, 0, alloc)
-                .expect("SysV64 Op::TlsAddr emits cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &names, mode, 0, alloc), "SysV64 Op::TlsAddr emits cleanly");
             assert!(
                 emitted.code.windows(9).any(|w| w == [0x64, 0x48, 0x8b, 0x14, 0x25, 0, 0, 0, 0]),
                 "Op::TlsAddr must read thread pointer via mov rdx, fs:[0]"
@@ -10589,10 +11447,9 @@ mod tests {
             let first = b.load(Ty::I64, Flags::NONE, arg_ptr, 0, MemAttrs::aligned(3));
             let res = b.call(Flags::NONE, callee, callee_sig, &[first, slot_ptr]);
             b.ret(&[res]);
-            let func = b.finish_checked().expect("SysV64 byval LIR");
+            let func = must_ok_msg(b.finish_checked(), "SysV64 byval LIR");
 
-            let emitted = emit_opt_x64(func.view(), &OneCName("byval_callee"), CallMode::DirectBl, 0, alloc)
-                .expect("SysV64 byval caller + callee emits");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &OneCName("byval_callee"), CallMode::DirectBl, 0, alloc), "SysV64 byval caller + callee emits");
             assert!(emitted.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "byval callee must establish rbp frame");
             // Incoming SysV64 byval address materialized via `lea r, [rbp + 16]` (`REX.W 8D 45/4D/... 10`).
             let has_lea_rbp_16 = emitted
@@ -10620,10 +11477,9 @@ mod tests {
             let src_ptr = b.param(Ty::PTR);
             let res = b.call(Flags::NONE, callee, callee_sig, &[src_ptr]);
             b.ret(&[res]);
-            let func = b.finish_checked().expect("Win64 byval LIR");
+            let func = must_ok_msg(b.finish_checked(), "Win64 byval LIR");
 
-            let emitted = emit_opt_x64(func.view(), &OneCName("win64_byval_callee"), CallMode::DirectBl, 0, alloc)
-                .expect("Win64 byval caller emits");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &OneCName("win64_byval_callee"), CallMode::DirectBl, 0, alloc), "Win64 byval caller emits");
             // Must pass pointer to local copy `[rsp + 32]` in `rcx`: `lea rcx, [rsp + 32]` (`48 8D 4C 24 20`)!
             assert!(
                 emitted.code.windows(5).any(|w| w == [0x48, 0x8d, 0x4c, 0x24, 0x20]),
@@ -10649,8 +11505,8 @@ mod tests {
             let y = b.param(Ty::I64);
             let s = b.binary(Op::Add, Flags::NONE, x, y);
             b.ret(&[s]);
-            let func = b.finish_checked().expect("leaf LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).expect("leaf emits");
+            let func = must_ok_msg(b.finish_checked(), "leaf LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "leaf emits");
             assert_eq!(emitted.frame, 0);
             assert_eq!(emitted.unwind_frame, None);
         }
@@ -10677,11 +11533,10 @@ mod tests {
             let s2 = b.binary(Op::Add, Flags::NONE, s1, bv);
             let s3 = b.binary(Op::Add, Flags::NONE, s2, c);
             b.ret(&[s3]);
-            let func = b.finish_checked().expect("framed LIR");
-            let emitted = emit_opt_x64(func.view(), &OneCName("ping"), CallMode::DirectBl, 0, alloc)
-                .expect("framed caller emits");
+            let func = must_ok_msg(b.finish_checked(), "framed LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &OneCName("ping"), CallMode::DirectBl, 0, alloc), "framed caller emits");
             assert!(emitted.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "must emit push rbp; mov rbp, rsp");
-            let uf = emitted.unwind_frame.expect("framed function must populate unwind_frame");
+            let uf = must_some_msg(emitted.unwind_frame, "framed function must populate unwind_frame");
             assert_eq!(uf.x_pairs, 0b00111, "must record rbx (bit 0), r12 (bit 1), r13 (bit 2) in x_pairs");
             assert_eq!(uf.d_pairs, 0);
             assert!(uf.word().is_ok(), "unwind_frame must encode to a valid Frame word");
@@ -10689,23 +11544,22 @@ mod tests {
             assert_eq!(emitted.frame, 32, "emitted.frame must equal total bytes below saved rbp");
             assert_eq!(emitted.frame % 16, 0, "emitted.frame must keep RSP 16-byte aligned");
             // And the record must seal cleanly into `bzcode10`!
-            let sealed = blaze_tier::record::seal(emitted).expect("framed x86-64 record must seal cleanly");
+            let sealed = must_ok_msg(blaze_tier::record::seal(emitted), "framed x86-64 record must seal cleanly");
             assert!(sealed.record().unwind_frame.is_some());
         }
     }
 
     #[test]
     fn emits_x64_bpg2_branch_weights_flip_emitted_block_order() {
-        use blaze_own::testing::TestHeap;
-
         use super::{emit_opt_x64_with_bpg2, emit_opt_x64_with_pgo};
-        use super::super::bolt::{Bpg2BodyKey, Bpg2Profile, BranchEntropyEntry};
+        use blaze_bpg2::{Bpg2BodyKey, Bpg2Profile, BranchEntropyEntry};
+        use blaze_own::DropWith;
 
         // Symmetric side-effecting diamond with distinct 32-bit immediates
         // (`0x1357_2469` in `arm_a` storing to `[ptr + 0]` vs `0x2469_1357` in `arm_b` storing to
         // `[ptr + 8]`): flipping `BPG2` branch weights on `entry`'s `Op::Br` must flip which arm
         // is emitted first in the x86-64 machine code (Rule 23: test the cause directly).
-        let alloc = test_alloc();
+        let alloc: Alloc<'static> = test_alloc();
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(
             Conv::SysV64,
@@ -10745,12 +11599,12 @@ mod tests {
         let out = b.param(Ty::I64);
         b.ret(&[out]);
 
-        let func = b.finish_checked().expect("bpg2 x64 diamond LIR builds");
+        let func = must_ok_msg(b.finish_checked(), "bpg2 x64 diamond LIR builds");
         let view = func.view();
-        let entry_br = u32::try_from(view.terminator(entry)).expect("entry br fits u32");
+        let entry_br = must_ok_msg(u32::try_from(view.terminator(entry)), "entry br fits u32");
         let sym = Symbol::of_name("x86_64::bpg2_diamond");
 
-        let prof_favor_a = Bpg2Profile::new_in(
+        let prof_favor_a: Bpg2Profile = Bpg2Profile::new_in(
             &[BranchEntropyEntry {
                 body: sym.0,
                 br_inst: entry_br,
@@ -10759,9 +11613,9 @@ mod tests {
                 mispredicts: 10,
             }],
             &[],
-            TestHeap,
+            alloc,
         );
-        let prof_favor_b = Bpg2Profile::new_in(
+        let prof_favor_b: Bpg2Profile = Bpg2Profile::new_in(
             &[BranchEntropyEntry {
                 body: sym.0,
                 br_inst: entry_br,
@@ -10770,27 +11624,27 @@ mod tests {
                 mispredicts: 10,
             }],
             &[],
-            TestHeap,
+            alloc,
         );
 
-        let em_a = emit_opt_x64_with_bpg2(
+        let em_a = must_ok_msg(emit_opt_x64_with_bpg2(
             view,
             &NoNames,
             CallMode::DirectBl,
             0,
             Some((prof_favor_a.as_view(), Bpg2BodyKey::from(sym))),
             alloc,
-        )
-        .expect("x64 emit favoring arm_a succeeds");
-        let em_b = emit_opt_x64_with_bpg2(
+        ), "x64 emit favoring arm_a succeeds");
+        let em_b = must_ok_msg(emit_opt_x64_with_bpg2(
             view,
             &NoNames,
             CallMode::DirectBl,
             0,
             Some((prof_favor_b.as_view(), Bpg2BodyKey::from(sym))),
             alloc,
-        )
-        .expect("x64 emit favoring arm_b succeeds");
+        ), "x64 emit favoring arm_b succeeds");
+        prof_favor_b.drop_with(alloc);
+        prof_favor_a.drop_with(alloc);
 
         let tag_a = 0x1357_2469u32.to_le_bytes();
         let tag_b = 0x2469_1357u32.to_le_bytes();
@@ -10819,15 +11673,14 @@ mod tests {
         let cb_favor_b = |src: usize, then_tgt: usize| -> Option<(u64, u64)> {
             if src == 0 && then_tgt == 1 { Some((50, 9_950)) } else { None }
         };
-        let em_cb = emit_opt_x64_with_pgo(
+        let em_cb = must_ok_msg(emit_opt_x64_with_pgo(
             view,
             &NoNames,
             CallMode::DirectBl,
             0,
             Some(&cb_favor_b),
             alloc,
-        )
-        .expect("x64 emit_with_pgo succeeds");
+        ), "x64 emit_with_pgo succeeds");
         assert_eq!(em_cb.code.as_slice(), em_b.code.as_slice());
     }
 
@@ -10878,26 +11731,24 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_verified().expect("x86-64 fast_mode loop LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "x86-64 fast_mode loop LIR verifies");
 
-            let (em_fast, st_fast) = emit_opt_x64_with_stats(
+            let (em_fast, st_fast) = must_ok_msg(emit_opt_x64_with_stats(
                 func.view(),
                 &NoNames,
                 CallMode::GotSlot,
                 Machine::X64_LEVEL,
                 true,
                 alloc,
-            )
-            .expect("x86-64 fast_mode emit must succeed");
-            let (em_opt, st_opt) = emit_opt_x64_with_stats(
+            ), "x86-64 fast_mode emit must succeed");
+            let (em_opt, st_opt) = must_ok_msg(emit_opt_x64_with_stats(
                 func.view(),
                 &NoNames,
                 CallMode::GotSlot,
                 Machine::X64_LEVEL,
                 false,
                 alloc,
-            )
-            .expect("x86-64 opt emit must succeed");
+            ), "x86-64 opt emit must succeed");
 
             assert_eq!(st_fast.fast_layout_hits, 1, "{conv:?} fast_mode must take compute_fast_block_layout");
             assert_eq!(st_fast.exttsp_layout_hits, 0, "{conv:?} fast_mode must skip Ext-TSP");
@@ -10964,15 +11815,14 @@ mod tests {
         let p_l = b.ptr_add(Flags::NONE, base, off_l);
         let loaded = b.load(Ty::I128, Flags::NONE, p_l, 0, MemAttrs::aligned(4));
         b.ret(&[loaded]);
-        let func = b.finish_verified().expect("i128 scaled ptr_add LIR verifies");
-        let em = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
-            .expect("x86-64 opt emit must handle i128 scaled ptr_add without skipping ptr_add");
+        let func = must_ok_msg(b.finish_verified(), "i128 scaled ptr_add LIR verifies");
+        let em = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc), "x86-64 opt emit must handle i128 scaled ptr_add without skipping ptr_add");
         assert!(blaze_tier::record::seal(em).is_ok());
 
         // 2. `vec64` (`<2 x i32>`, scale 3) and `vec128` (`<4 x i32>`, scale 4) scaled `ptr_add`.
         for (vty, shift_bits, align_log2) in [
-            (Ty::vector(Scalar::I32, 2).expect("v2i32"), 3u128, 3u8),
-            (Ty::vector(Scalar::I32, 4).expect("v4i32"), 4u128, 4u8),
+            (must_some_msg(Ty::vector(Scalar::I32, 2), "v2i32"), 3u128, 3u8),
+            (must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32"), 4u128, 4u8),
         ] {
             let mut vb = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let vsig = vb.sig(
@@ -10995,9 +11845,8 @@ mod tests {
             let pd = vb.ptr_add(Flags::NONE, dst, o2);
             vb.store(Flags::NONE, v, pd, 0, MemAttrs::aligned(align_log2));
             vb.ret(&[]);
-            let vfunc = vb.finish_verified().expect("vector scaled ptr_add LIR verifies");
-            let vem = emit_opt_x64(vfunc.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
-                .expect("x86-64 opt emit must handle vector scaled ptr_add without skipping ptr_add");
+            let vfunc = must_ok_msg(vb.finish_verified(), "vector scaled ptr_add LIR verifies");
+            let vem = must_ok_msg(emit_opt_x64(vfunc.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc), "x86-64 opt emit must handle vector scaled ptr_add without skipping ptr_add");
             assert!(blaze_tier::record::seal(vem).is_ok());
         }
     }
@@ -11034,7 +11883,7 @@ mod tests {
             let ovf8 = b.convert(Op::Zext, Flags::NONE, Ty::I8, ovf);
             b.store(Flags::NONE, ovf8, flag_ptr, 0, MemAttrs::aligned(0));
             b.ret(&[val]);
-            let func = b.finish_verified().expect("i128 overflow LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "i128 overflow LIR verifies");
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
                 .unwrap_or_else(|e| panic!("x86-64 opt emit failed for i128 {op:?}: {e:?}"));
             assert!(blaze_tier::record::seal(em).is_ok());
@@ -11060,7 +11909,7 @@ mod tests {
                 let rem = b.binary(Op::Frem, Flags::NONE, f, d);
                 let back = b.convert(f2i, Flags::NONE, Ty::I128, rem);
                 b.ret(&[back]);
-                let func = b.finish_verified().expect("i128 conv + frem LIR verifies");
+                let func = must_ok_msg(b.finish_verified(), "i128 conv + frem LIR verifies");
                 let em = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
                     .unwrap_or_else(|e| panic!("x86-64 opt emit failed for {fp:?} {i2f:?}/{f2i:?}: {e:?}"));
                 assert!(blaze_tier::record::seal(em).is_ok());
@@ -11109,14 +11958,13 @@ mod tests {
         let _p0 = b.param(Ty::I64);
         b.asm(asm_id, Ty::NONE, &[]);
         b.unreachable();
-        let func = b.finish_verified().expect("naked x64 LIR verifies");
+        let func = must_ok_msg(b.finish_verified(), "naked x64 LIR verifies");
 
         for (mode, want_kind) in [
             (CallMode::DirectBl, blaze_tier::RelocKind::Pc32),
             (CallMode::GotSlot, blaze_tier::RelocKind::GotPc32),
         ] {
-            let em = emit_opt_x64(func.view(), &OneSym, mode, Machine::X64_LEVEL, alloc)
-                .expect("naked x86-64 fn must emit bare instructions without prologue");
+            let em = must_ok_msg(emit_opt_x64(func.view(), &OneSym, mode, Machine::X64_LEVEL, alloc), "naked x86-64 fn must emit bare instructions without prologue");
             assert!(em.is_x86_64);
             assert!(em.unwind.is_empty(), "naked fn emits no unwind rows");
             // First instruction must be `test rdi, rdi` (`48 85 ff`), never `push rbp` (`55`).
@@ -11124,14 +11972,17 @@ mod tests {
             assert_eq!(em.relocs.len(), 1);
             assert_eq!(em.relocs[0].kind, want_kind);
             assert_eq!(em.relocs[0].addend, -4);
-            assert_eq!(em.targets.len(), 1);
+            assert_eq!(em.targets.len(), 2);
             assert_eq!(
-                em.targets[0],
+                em.targets[super::to_idx(em.relocs[0].target)],
                 blaze_code::record::Target { space: blaze_code::record::Space::Func, symbol: Symbol([0x42; 32]) }
             );
+            assert!(em.targets.iter().any(|target|
+                target.space == blaze_code::record::Space::WeakOutside
+                    && target.symbol == Symbol::of_name("__blaze_x86_64_impure_asm")
+            ));
 
-            let em_c = emit_opt_x64(func.view(), &OneCName("blaze_naked_callee"), mode, Machine::X64_LEVEL, alloc)
-                .expect("naked x86-64 fn with C sym emits");
+            let em_c = must_ok_msg(emit_opt_x64(func.view(), &OneCName("blaze_naked_callee"), mode, Machine::X64_LEVEL, alloc), "naked x86-64 fn with C sym emits");
             blaze_tier::record::seal(em_c).unwrap_or_else(|e| panic!("seal failed for {mode:?}: {e:?}"));
         }
     }
@@ -11150,8 +12001,8 @@ mod tests {
             (Scalar::I8, Scalar::I16, 16, Op::Sext, 0x20), // vpmovsxbw ymm, xmm
         ];
         for &(src_s, dst_s, lanes, op, want_opc) in widen_cases {
-            let src_ty = Ty::vector(src_s, lanes).expect("src vec");
-            let dst_ty = Ty::vector(dst_s, lanes).expect("dst vec");
+            let src_ty = must_some_msg(Ty::vector(src_s, lanes), "src vec");
+            let dst_ty = must_some_msg(Ty::vector(dst_s, lanes), "dst vec");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -11163,7 +12014,7 @@ mod tests {
             let widened = b.convert(op, Flags::NONE, dst_ty, v);
             b.store(Flags::NONE, widened, p_out, 0, MemAttrs::aligned(5));
             b.ret(&[]);
-            let func = b.finish_verified().expect("widen LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "widen LIR verifies");
 
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                 .unwrap_or_else(|e| panic!("AVX2 {op:?} {src_ty:?}->{dst_ty:?} failed: {e:?}"));
@@ -11179,8 +12030,8 @@ mod tests {
         }
 
         // Narrowing `Trunc` (`v4i64 -> v4i32`) under AVX2.
-        let v4i64 = Ty::vector(Scalar::I64, 4).expect("v4i64");
-        let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+        let v4i64 = must_some_msg(Ty::vector(Scalar::I64, 4), "v4i64");
+        let v4i32 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
@@ -11192,9 +12043,8 @@ mod tests {
         let narrow = b.convert(Op::Trunc, Flags::NONE, v4i32, v);
         b.store(Flags::NONE, narrow, p_out, 0, MemAttrs::aligned(4));
         b.ret(&[]);
-        let func = b.finish_verified().expect("trunc LIR verifies");
-        emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
-            .expect("AVX2 Trunc v4i64->v4i32 must emit cleanly");
+        let func = must_ok_msg(b.finish_verified(), "trunc LIR verifies");
+        must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc), "AVX2 Trunc v4i64->v4i32 must emit cleanly");
 
         // 64-bit -> 128-bit & 64-bit -> 256-bit widening `Zext`/`Sext` (`vpmov[sz]x*` reads low 64 bits).
         let widen64_cases: &[(Scalar, Scalar, u32, Op, bool, u8)] = &[
@@ -11206,8 +12056,8 @@ mod tests {
             (Scalar::I16, Scalar::I64, 4, Op::Sext, true, 0x24),
         ];
         for &(src_s, dst_s, lanes, op, want_l256, want_opc) in widen64_cases {
-            let src_ty = Ty::vector(src_s, lanes).expect("src vec64");
-            let dst_ty = Ty::vector(dst_s, lanes).expect("dst vec");
+            let src_ty = must_some_msg(Ty::vector(src_s, lanes), "src vec64");
+            let dst_ty = must_some_msg(Ty::vector(dst_s, lanes), "dst vec");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -11219,7 +12069,7 @@ mod tests {
             let widened = b.convert(op, Flags::NONE, dst_ty, v);
             b.store(Flags::NONE, widened, p_out, 0, MemAttrs::aligned(if want_l256 { 5 } else { 4 }));
             b.ret(&[]);
-            let func = b.finish_verified().expect("widen64 LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "widen64 LIR verifies");
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                 .unwrap_or_else(|e| panic!("AVX2 64-bit {op:?} {src_ty:?}->{dst_ty:?} failed: {e:?}"));
             assert!(
@@ -11256,7 +12106,7 @@ mod tests {
             (Scalar::I16, 16, Op::SsubSat, 0xe9, true),
         ];
         for &(scalar, lanes, op, want_opc, l256) in sat_cases {
-            let vty = Ty::vector(scalar, lanes).expect("sat vec ty");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "sat vec ty");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -11270,7 +12120,7 @@ mod tests {
             let res = b.binary(op, Flags::NONE, va, vb);
             b.store(Flags::NONE, res, po, 0, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_verified().expect("sat LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "sat LIR verifies");
 
             // AVX2 (`X64_LEVEL`) encoding check.
             let em_avx = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
@@ -11296,7 +12146,7 @@ mod tests {
 
         // AVX2 `i32` unsigned saturating add/sub (`vpminud`/`vpmaxud`) for 128-bit & 256-bit.
         for (lanes, l256) in [(4u32, false), (8, true)] {
-            let vty = Ty::vector(Scalar::I32, lanes).expect("v32");
+            let vty = must_some_msg(Ty::vector(Scalar::I32, lanes), "v32");
             for (op, want_0f38) in [(Op::UaddSat, 0x3bu8), (Op::UsubSat, 0x3fu8)] {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
@@ -11311,7 +12161,7 @@ mod tests {
                 let res = b.binary(op, Flags::NONE, va, vb);
                 b.store(Flags::NONE, res, po, 0, MemAttrs::aligned(0));
                 b.ret(&[]);
-                let func = b.finish_verified().expect("i32 sat LIR verifies");
+                let func = must_ok_msg(b.finish_verified(), "i32 sat LIR verifies");
                 let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                     .unwrap_or_else(|e| panic!("AVX2 {op:?} {vty:?} failed: {e:?}"));
                 assert!(has_vex3(&em.code, 2, false, l256, want_0f38));
@@ -11321,7 +12171,7 @@ mod tests {
 
         // Keep the lexer shuffle/saturating subtract pair even with a scalarized consumer.
         for mixed in [false, true] {
-            let v32 = Ty::vector(Scalar::I8, 32).expect("v32i8");
+            let v32 = must_some_msg(Ty::vector(Scalar::I8, 32), "v32i8");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -11342,19 +12192,17 @@ mod tests {
                 b.store(Flags::NONE, product, po, 32, MemAttrs::aligned(0));
             }
             b.ret(&[]);
-            let func = b.finish_verified().expect("utf8 avx2 pattern verifies");
+            let func = must_ok_msg(b.finish_verified(), "utf8 avx2 pattern verifies");
             let machine = Machine { arch: crate::Arch::X86_64, os: blaze_tier::Os::Linux, features: Machine::X64_LEVEL };
             assert_eq!(crate::opt::x64_lanes_needed(&func.view(), machine), mixed);
             let legal;
             let view = if mixed {
-                legal = crate::opt::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc)
-                    .expect("vector intrinsic with a scalarized consumer").0;
+                legal = must_ok_msg(crate::opt::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc), "vector intrinsic with a scalarized consumer").0;
                 legal.view()
             } else {
                 func.view()
             };
-            let em = emit_opt_x64(view, &NoNames, CallMode::DirectBl, machine.features, alloc)
-                .expect("vpshufb + UsubSat <32 x i8> must emit cleanly");
+            let em = must_ok_msg(emit_opt_x64(view, &NoNames, CallMode::DirectBl, machine.features, alloc), "vpshufb + UsubSat <32 x i8> must emit cleanly");
             assert!(has_vex3(&em.code, 2, false, true, 0x00), "expected vpshufb ymm");
             assert!(has_vex3(&em.code, 1, false, true, 0xd8), "expected vpsubusb ymm");
             assert!(blaze_tier::record::seal(em).is_ok());
@@ -11370,7 +12218,7 @@ mod tests {
             (Scalar::F32, 4, 1),
             (Scalar::F64, 4, 2),
         ] {
-            let vty = Ty::vector(scalar, lanes).expect("insert vec");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "insert vec");
             let sty = Ty::scalar(scalar);
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(sty), Param::of(Ty::PTR)], &[]);
@@ -11384,7 +12232,7 @@ mod tests {
             let ins = b.insert(v, sval, lane);
             b.store(Flags::NONE, ins, pout, 0, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_verified().expect("insert LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "insert LIR verifies");
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL | Machine::AVX512, alloc)
                 .unwrap_or_else(|e| panic!("Op::Insert {vty:?} lane {lane} failed: {e:?}"));
             assert!(blaze_tier::record::seal(em).is_ok());
@@ -11392,7 +12240,7 @@ mod tests {
 
         // 3. Vector FP `Fdiv`, `Sqrt`, `Fneg`, `Fabs` on 128-bit & 256-bit `f32`/`f64`.
         for (scalar, lanes, l256) in [(Scalar::F32, 4u32, false), (Scalar::F64, 2, false), (Scalar::F32, 8, true), (Scalar::F64, 4, true)] {
-            let vty = Ty::vector(scalar, lanes).expect("fp vec");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "fp vec");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -11409,7 +12257,7 @@ mod tests {
             let n = b.unary(Op::Fneg, Flags::NONE, s);
             b.store(Flags::NONE, n, po, 0, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_verified().expect("vec fp LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "vec fp LIR verifies");
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                 .unwrap_or_else(|e| panic!("AVX2 vec FP {vty:?} failed: {e:?}"));
             assert!(em.code.contains(&0x5e), "expected vdivps/vdivpd opcode 0x5e");
@@ -11424,7 +12272,7 @@ mod tests {
 
         // 4. Vector `ReduceUmin`, `ReduceUmax`, `ReduceSmin`, `ReduceSmax` across i8/i16/i32 (128 & 256-bit).
         for (scalar, lanes) in [(Scalar::I8, 16u32), (Scalar::I8, 32), (Scalar::I16, 8), (Scalar::I16, 16), (Scalar::I32, 4), (Scalar::I32, 8)] {
-            let vty = Ty::vector(scalar, lanes).expect("red vec");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "red vec");
             let sty = Ty::scalar(scalar);
             for op in [Op::ReduceUmin, Op::ReduceUmax, Op::ReduceSmin, Op::ReduceSmax] {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -11436,7 +12284,7 @@ mod tests {
                 let v = b.load(vty, Flags::NONE, pin, 0, MemAttrs::aligned(0));
                 let r = b.convert(op, Flags::NONE, sty, v);
                 b.ret(&[r]);
-                let func = b.finish_verified().expect("reduce LIR verifies");
+                let func = must_ok_msg(b.finish_verified(), "reduce LIR verifies");
                 let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                     .unwrap_or_else(|e| panic!("AVX2 {op:?} {vty:?} failed: {e:?}"));
                 assert!(blaze_tier::record::seal(em).is_ok());
@@ -11447,8 +12295,8 @@ mod tests {
         //    packed even when the second add needs two native registers.
         for (features, lanes, split) in [(Machine::X64_LEVEL, 8, false), (Machine::X64_LEVEL, 8, true), (0, 4, true)] {
             use blaze_tier::Tier as _;
-            let native = Ty::vector(Scalar::I32, lanes).expect("native i32 vector");
-            let wide = Ty::vector(Scalar::I32, lanes * 2).expect("double-width i32 vector");
+            let native = must_some_msg(Ty::vector(Scalar::I32, lanes), "native i32 vector");
+            let wide = must_some_msg(Ty::vector(Scalar::I32, lanes * 2), "double-width i32 vector");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
             b.set_signature(sig);
@@ -11467,14 +12315,13 @@ mod tests {
                 b.store(Flags::NONE, doubled, pin, 0, MemAttrs::aligned(0));
             }
             b.ret(&[prod]);
-            let func = b.finish_verified().expect("scalar intrinsic + reduce_mul verifies");
+            let func = must_ok_msg(b.finish_verified(), "scalar intrinsic + reduce_mul verifies");
             let x64_mach = Machine { arch: crate::Arch::X86_64, os: blaze_tier::Os::Linux, features };
             assert!(
                 crate::opt::x64_lanes_needed(&func.view(), x64_mach),
                 "scalar TargetIntrinsic must NOT disable x64_lanes_needed for unsupported ReduceMul"
             );
-            let (legal, _) = crate::opt::x64_legalized(func.view(), &RoutinePlaces::NONE, x64_mach, alloc)
-                .expect("mixed vector legalization");
+            let (legal, _) = must_ok_msg(crate::opt::x64_legalized(func.view(), &RoutinePlaces::NONE, x64_mach, alloc), "mixed vector legalization");
             let view = legal.view();
             assert!(!crate::opt::x64_lanes_needed(&view, x64_mach));
             assert_eq!(
@@ -11483,9 +12330,8 @@ mod tests {
             );
             assert!((0..view.len()).any(|i| view.op(i) == Op::TargetIntrinsic));
             assert!((0..view.len()).all(|i| view.op(i) != Op::ReduceMul));
-            let em = crate::opt::Optimizer::standalone()
-                .emit(func.verified(), &NoNames, x64_mach, alloc)
-                .expect("Optimizer must legalize ReduceMul despite scalar pause TargetIntrinsic");
+            let em = must_ok_msg(crate::opt::Optimizer::standalone()
+                .emit(func.verified(), &NoNames, x64_mach, alloc), "Optimizer must legalize ReduceMul despite scalar pause TargetIntrinsic");
             assert!(blaze_tier::record::seal(em).is_ok());
         }
     }
@@ -11508,9 +12354,8 @@ mod tests {
         let saved = b.stack_save();
         b.stack_restore(saved);
         b.ret(&[]);
-        let func = b.finish_verified().expect("stack_save + stack_restore LIR verifies");
-        let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("x86-64 must emit stack_save + stack_restore");
+        let func = must_ok_msg(b.finish_verified(), "stack_save + stack_restore LIR verifies");
+        let em = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "x86-64 must emit stack_save + stack_restore");
         // `mov rsp, <reg>` is `[0x48 | 0x4c, 0x89, modrm]` with `(modrm & 0xc7) == 0xc4`.
         let has_mov_rsp_from_reg = em.code.windows(3).any(|w| {
             (w[0] == 0x48 || w[0] == 0x4c) && w[1] == 0x89 && (w[2] & 0xc7) == 0xc4
@@ -11534,9 +12379,8 @@ mod tests {
         let _unused_ptr = b2.dyn_alloca(sz, align);
         b2.stack_restore(saved2);
         b2.ret(&[]);
-        let func2 = b2.finish_verified().expect("unused dyn_alloca + stack_restore verifies");
-        let em2 = emit_opt_x64(func2.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("x86-64 must emit unused dyn_alloca + stack_restore");
+        let func2 = must_ok_msg(b2.finish_verified(), "unused dyn_alloca + stack_restore verifies");
+        let em2 = must_ok_msg(emit_opt_x64(func2.view(), &NoNames, CallMode::DirectBl, 0, alloc), "x86-64 must emit unused dyn_alloca + stack_restore");
         assert!(em2.code.len() > em_code_len, "unused DynAlloca must still be emitted");
         assert!(blaze_tier::record::seal(em2).is_ok());
     }
@@ -11589,11 +12433,10 @@ mod tests {
         let final_acc = b.param(Ty::I64);
         b.ret(&[final_acc]);
 
-        let func = b.finish_verified().expect("nested loop + call LIR verifies");
-        let em = emit_opt_x64(func.view(), &OneCName("helper_fn"), CallMode::DirectBl, 0, alloc)
-            .expect("nested loop + call x86-64 emit must succeed");
+        let func = must_ok_msg(b.finish_verified(), "nested loop + call LIR verifies");
+        let em = must_ok_msg(emit_opt_x64(func.view(), &OneCName("helper_fn"), CallMode::DirectBl, 0, alloc), "nested loop + call x86-64 emit must succeed");
         // Live values `n` and `bias` cross the inner-loop call and must save callee-saved GPRs!
-        let unwind = em.unwind_frame.expect("nested loop with call must emit unwind frame");
+        let unwind = must_some_msg(em.unwind_frame, "nested loop with call must emit unwind frame");
         assert_ne!(unwind.x_pairs, 0, "values live across loop call must allocate callee-saved GPRs");
         assert!(blaze_tier::record::seal(em).is_ok());
     }

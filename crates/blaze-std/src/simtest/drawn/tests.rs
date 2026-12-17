@@ -55,7 +55,7 @@ fn nothing_given() -> DrawnGiven<'static> {
 /// `longest` elements or more, through the attribute's own body macro (so `_` is inferred as
 /// the start's `&Frame`).
 fn fails_from(longest: usize) -> impl Fn(&mut Given<'_>, &Draws<'_>) -> Result<(), Refused> {
-    crate::__test_body!(_cx: &Cx, xs: alloc::vec::Vec<u32, _> ; {
+    crate::test!(@body _cx: &Cx, xs: alloc::vec::Vec<u32, _> ; {
         assert!(xs.len() < longest, "a list of {} elements", xs.len());
     })
 }

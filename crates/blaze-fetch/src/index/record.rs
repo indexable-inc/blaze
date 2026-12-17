@@ -2,7 +2,7 @@
 //! and the validators its answer came with. The parser ([`super::line`]) writes it, the cache
 //! keeps it as written (one file under the directory grant, [`super::request::cache_path_in`]),
 //! and [`IndexView`] reads it in place: every offset, range and code is checked once, when it
-//! is opened, and never on a read after.
+//! is opened. Accessors use bounded reads within the verified layout.
 //!
 //! The form, every number little-endian:
 //!
@@ -24,10 +24,14 @@
 #![blaze::sans_io]
 
 use blaze_json::Str;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String};
 use blaze_text::{Put, Show, Writes as _};
 
-use super::line::Field;
+use super::line::{Bad, FIELDS, Field};
+
+pub(super) const MAX_RECORD_BYTES: u64 = 128 << 20;
+const MAX_VALIDATOR_BYTES: usize = 16 << 10;
 
 /// The first seven bytes of every index record.
 pub const MAGIC: [u8; 7] = *b"blzidx\0";
@@ -121,14 +125,7 @@ impl DepKind {
         }
     }
 
-    fn from_code(code: u8) -> Option<DepKind> {
-        match code {
-            0 => Some(DepKind::Normal),
-            1 => Some(DepKind::Development),
-            2 => Some(DepKind::Build),
-            _ => None,
-        }
-    }
+    const KINDS: [Self; 3] = [Self::Normal, Self::Development, Self::Build];
 }
 
 /// One version as the parser holds it before the record is written.
@@ -168,34 +165,43 @@ pub(crate) struct FRow {
 /// A file's rows as the parser builds them, every string in one buffer.
 pub(crate) struct Table<'a> {
     pub(crate) strings: String<Alloc<'a>>,
-    pub(crate) versions: Vec<VRow, Alloc<'a>>,
-    pub(crate) deps: Vec<DRow, Alloc<'a>>,
-    pub(crate) features: Vec<FRow, Alloc<'a>>,
-    pub(crate) values: Vec<Span, Alloc<'a>>,
+    pub(crate) versions: CapVec<VRow>,
+    pub(crate) deps: CapVec<DRow>,
+    pub(crate) features: CapVec<FRow>,
+    pub(crate) values: CapVec<Span>,
 }
 
-/// The record would pass `u32` offsets: more text than a record's spans address.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct TooLarge {
-    pub(crate) len: u64,
+impl Drop for Table<'_> {
+    fn drop(&mut self) {
+        // The string pool and all four columns grow from the parser's grant.
+        let grant = *self.strings.allocator();
+        with alloc = grant {
+            self.versions.clear_and_free();
+            self.deps.clear_and_free();
+            self.features.clear_and_free();
+            self.values.clear_and_free();
+        }
+    }
 }
 
 impl<'a> Table<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Table<'a> {
         Table {
             strings: String::new_in(alloc),
-            versions: Vec::new_in(alloc),
-            deps: Vec::new_in(alloc),
-            features: Vec::new_in(alloc),
-            values: Vec::new_in(alloc),
+            versions: CapVec::new(),
+            deps: CapVec::new(),
+            features: CapVec::new(),
+            values: CapVec::new(),
         }
     }
 
     /// `text` decoded into the strings.
-    pub(crate) fn text(&mut self, text: &Str<'_>) -> Span {
+    pub(crate) fn text(&mut self, text: &Str<'_>) -> Result<Span, Bad> {
+        // JSON unescaping never increases the input byte count.
+        self.strings.try_reserve(text.raw().len()).map_err(Bad::Alloc)?;
         let at = self.strings.len();
         text.decode_into(&mut self.strings);
-        self.span(at)
+        Ok(self.span(at))
     }
 
     /// `text` as it is, into the strings.
@@ -214,7 +220,8 @@ impl<'a> Table<'a> {
     }
 
     pub(crate) fn str(&self, span: Span) -> &str {
-        &self.strings.as_str()[span.at as usize..(span.at + span.len) as usize]
+        let start = span.at.widen_to::<usize>();
+        self.strings.as_str().get(start..).and_then(|tail| tail.get(..span.len.widen_to::<usize>())).unwrap_or("")
     }
 
     /// The record: the rows in `order` (indices into `versions`), `name` the file's and
@@ -225,83 +232,116 @@ impl<'a> Table<'a> {
         name: &str,
         validator: Validator<'_>,
         alloc: Alloc<'a>,
-    ) -> Result<Vec<u8, Alloc<'a>>, TooLarge> {
-        let name = self.plain(name);
+    ) -> Result<LinearGuard<CapVec<u8>, impl FnOnce(CapVec<u8>) + use<'a>>, Bad> {
         let (kind, validator) = match validator {
-            Validator::None => (VALIDATOR_NONE, Span::NONE),
-            Validator::Etag(text) => (VALIDATOR_ETAG, self.plain(text)),
-            Validator::LastModified(text) => (VALIDATOR_LAST_MODIFIED, self.plain(text)),
+            Validator::None => (VALIDATOR_NONE, None),
+            Validator::Etag(text) => (VALIDATOR_ETAG, Some(text)),
+            Validator::LastModified(text) => (VALIDATOR_LAST_MODIFIED, Some(text)),
         };
-        let total = HEADER as u64
-            + (order.len() * VERSION_ROW) as u64
-            + (self.deps.len() * DEP_ROW) as u64
-            + (self.features.len() * FEATURE_ROW) as u64
-            + (self.values.len() * VALUE) as u64
-            + self.strings.len() as u64;
-        if self.strings.len() as u64 >= u64::from(NONE_AT) || total > u64::from(u32::MAX) {
-            return Err(TooLarge { len: total });
+        // Name and validator are outside the file's byte limit. Check the
+        // complete allocation before appending either to the string pool.
+        let mut body = HEADER.widen_to::<u64>();
+        for (count, width) in [
+            (order.len(), VERSION_ROW),
+            (self.deps.len(), DEP_ROW),
+            (self.features.len(), FEATURE_ROW),
+            (self.values.len(), VALUE),
+            (self.strings.len(), 1),
+        ] {
+            body = body.saturating_add(count.widen_to::<u64>().saturating_mul(width.widen_to::<u64>()));
         }
-        let mut out = Vec::with_capacity_in(total as usize, alloc);
-        out.extend_from_slice(&MAGIC);
-        out.push(FORMAT);
-        for count in [order.len(), self.deps.len(), self.features.len(), self.values.len(), self.strings.len()] {
-            put32(&mut out, count as u32);
+        let validator_len = validator.map_or(0, str::len);
+        if validator_len > MAX_VALIDATOR_BYTES {
+            return Err(Bad::TooLarge { len: validator_len.widen_to::<u64>(), most: MAX_VALIDATOR_BYTES.widen_to::<u64>() });
         }
-        out.extend_from_slice(&[kind, 0, 0, 0]);
-        put_span(&mut out, validator);
-        put_span(&mut out, name);
-        out.extend_from_slice(&total.to_le_bytes());
-        out.extend_from_slice(&[0; 8]);
-        for at in order {
-            let row = &self.versions[*at as usize];
-            put_span(&mut out, row.name);
-            put_span(&mut out, row.vers);
-            out.extend_from_slice(&row.cksum);
-            put_span(&mut out, row.links);
-            put_span(&mut out, row.rust_version);
-            put_span(&mut out, row.pubtime);
-            put_run(&mut out, row.deps);
-            put_run(&mut out, row.features);
-            put32(&mut out, row.line);
-            put32(&mut out, row.v);
-            let (status, field) = match row.status {
-                Status::Candidate => (STATUS_CANDIDATE, 0),
-                Status::Yanked => (STATUS_YANKED, 0),
-                Status::Unsupported(_) => (STATUS_UNSUPPORTED, 0),
-                Status::Invalid(field) => (STATUS_INVALID, field.code()),
-            };
-            out.extend_from_slice(&[status, field, 0, 0, 0, 0, 0, 0]);
+        let total = body.saturating_add(name.len().widen_to::<u64>()).saturating_add(validator_len.widen_to::<u64>());
+        let most = MAX_RECORD_BYTES;
+        if total > most {
+            return Err(Bad::TooLarge { len: total, most });
         }
-        for dep in self.deps.as_slice() {
-            for span in [dep.name, dep.package, dep.req, dep.target, dep.registry] {
-                put_span(&mut out, span);
+        self.strings.try_reserve(name.len() + validator_len).map_err(Bad::Alloc)?;
+        let name = self.plain(name);
+        let validator = validator.map_or(Span::NONE, |text| self.plain(text));
+        let capacity = usize::try_from(total).map_err(|_overflow| Bad::TooLarge {
+            len: total,
+            most: usize::MAX.widen_to::<u64>(),
+        })?;
+        let mut out = LinearGuard::new(
+            with alloc = alloc { CapVec::<u8>::try_with_capacity(capacity) }.map_err(Bad::Alloc)?,
+            move |bytes| bytes.drop_with(alloc),
+        );
+        // The size calculation above covers every append, including the two extra strings.
+        with alloc = alloc {
+            out.extend_from_slice(&MAGIC);
+            out.push(FORMAT);
+            for count in [order.len(), self.deps.len(), self.features.len(), self.values.len(), self.strings.len()] {
+                let count = u32::try_from(count).map_err(|_overflow| Bad::TooLarge {
+                    len: count.widen_to::<u64>(),
+                    most: u64::from(u32::MAX),
+                })?;
+                put32(&mut out, count);
             }
-            put_run(&mut out, dep.features);
-            out.extend_from_slice(&[dep.kind.code(), dep.flags, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&[kind, 0, 0, 0]);
+            put_span(&mut out, validator);
+            put_span(&mut out, name);
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&[0; 8]);
+            for at in order {
+                let row = self.versions.get((*at).widen_to::<usize>()).ok_or(Bad::TooLarge {
+                    len: u64::from(*at) + 1,
+                    most: self.versions.len().widen_to::<u64>(),
+                })?;
+                put_span(&mut out, row.name);
+                put_span(&mut out, row.vers);
+                out.extend_from_slice(&row.cksum);
+                put_span(&mut out, row.links);
+                put_span(&mut out, row.rust_version);
+                put_span(&mut out, row.pubtime);
+                put_run(&mut out, row.deps);
+                put_run(&mut out, row.features);
+                put32(&mut out, row.line);
+                put32(&mut out, row.v);
+                let (status, field) = match row.status {
+                    Status::Candidate => (STATUS_CANDIDATE, 0),
+                    Status::Yanked => (STATUS_YANKED, 0),
+                    Status::Unsupported(_) => (STATUS_UNSUPPORTED, 0),
+                    Status::Invalid(field) => (STATUS_INVALID, field.code()),
+                };
+                out.extend_from_slice(&[status, field, 0, 0, 0, 0, 0, 0]);
+            }
+            for dep in self.deps.as_slice() {
+                for span in [dep.name, dep.package, dep.req, dep.target, dep.registry] {
+                    put_span(&mut out, span);
+                }
+                put_run(&mut out, dep.features);
+                out.extend_from_slice(&[dep.kind.code(), dep.flags, 0, 0, 0, 0, 0, 0]);
+            }
+            for feature in self.features.as_slice() {
+                put_span(&mut out, feature.name);
+                put_run(&mut out, feature.values);
+            }
+            for value in self.values.as_slice() {
+                put_span(&mut out, *value);
+            }
+            out.extend_from_slice(self.strings.as_bytes());
+            if out.len() != capacity {
+                return Err(Bad::TooLarge { len: out.len().widen_to::<u64>(), most: total });
+            }
         }
-        for feature in self.features.as_slice() {
-            put_span(&mut out, feature.name);
-            put_run(&mut out, feature.values);
-        }
-        for value in self.values.as_slice() {
-            put_span(&mut out, *value);
-        }
-        out.extend_from_slice(self.strings.as_bytes());
-        debug_assert_eq!(out.len() as u64, total);
         Ok(out)
     }
 }
 
-fn put32(out: &mut Vec<u8, Alloc<'_>>, n: u32) {
+fn put32(out: &mut CapVec<u8>, n: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&n.to_le_bytes());
 }
 
-fn put_span(out: &mut Vec<u8, Alloc<'_>>, span: Span) {
+fn put_span(out: &mut CapVec<u8>, span: Span) using alloc: Alloc<'_> {
     put32(out, span.at);
     put32(out, span.len);
 }
 
-fn put_run(out: &mut Vec<u8, Alloc<'_>>, run: Run) {
+fn put_run(out: &mut CapVec<u8>, run: Run) using alloc: Alloc<'_> {
     put32(out, run.first);
     put32(out, run.count);
 }
@@ -359,34 +399,39 @@ pub struct IndexView<'r> {
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    let mut word = [0; 4];
-    word.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(word)
+    // The layout guarantees a full word except for the absent version row,
+    // which has no dependencies, features, line or schema.
+    match bytes.get(at..) {
+        Some(&[a, b, c, d, ..]) => u32::from_le_bytes([a, b, c, d]),
+        Some(_) | None => 0,
+    }
 }
 
 impl<'r> IndexView<'r> {
     /// `bytes` as a record, every offset, run and code in it checked now.
     pub fn open(bytes: &'r [u8]) -> Result<IndexView<'r>, ViewRefused> {
-        let len = bytes.len() as u64;
+        let len = bytes.len().widen_to::<u64>();
         if bytes.len() < HEADER {
-            return Err(ViewRefused::Short { len, wanted: HEADER as u64 });
+            return Err(ViewRefused::Short { len, wanted: HEADER.widen_to::<u64>() });
         }
-        if bytes[..7] != MAGIC {
+        if !bytes.starts_with(&MAGIC) {
             return Err(ViewRefused::Magic);
         }
-        if bytes[7] != FORMAT {
-            return Err(ViewRefused::Old { format: bytes[7] });
+        let short = ViewRefused::Short { len, wanted: HEADER.widen_to::<u64>() };
+        let format = *bytes.get(7).ok_or(short)?;
+        if format != FORMAT {
+            return Err(ViewRefused::Old { format });
         }
         let (versions, deps, features, values, strings) =
             (u32_at(bytes, 8), u32_at(bytes, 12), u32_at(bytes, 16), u32_at(bytes, 20), u32_at(bytes, 24));
-        let mut said = [0; 8];
-        said.copy_from_slice(&bytes[48..56]);
-        let said = u64::from_le_bytes(said);
-        let wanted = HEADER as u64
-            + u64::from(versions) * VERSION_ROW as u64
-            + u64::from(deps) * DEP_ROW as u64
-            + u64::from(features) * FEATURE_ROW as u64
-            + u64::from(values) * VALUE as u64
+        let mut length = [0u8; 8];
+        length.copy_from_slice(bytes.get(48..56).ok_or(short)?);
+        let said = u64::from_le_bytes(length);
+        let wanted = HEADER.widen_to::<u64>()
+            + u64::from(versions) * VERSION_ROW.widen_to::<u64>()
+            + u64::from(deps) * DEP_ROW.widen_to::<u64>()
+            + u64::from(features) * FEATURE_ROW.widen_to::<u64>()
+            + u64::from(values) * VALUE.widen_to::<u64>()
             + u64::from(strings);
         if said != len {
             return Err(ViewRefused::Length { said, len });
@@ -394,9 +439,10 @@ impl<'r> IndexView<'r> {
         if wanted != len {
             return Err(ViewRefused::Short { len, wanted });
         }
-        let Ok(text) = core::str::from_utf8(&bytes[(len - u64::from(strings)) as usize..]) else {
-            return Err(ViewRefused::Utf8);
-        };
+        let start = bytes.len().checked_sub(strings.widen_to::<usize>()).ok_or(ViewRefused::Short { len, wanted })?;
+        let pool = bytes.get(start..).ok_or(ViewRefused::Short { len, wanted })?;
+        // The public refusal identifies the string pool as a whole and carries no offset.
+        let text = core::str::from_utf8(pool).map_err(|_invalid_pool| ViewRefused::Utf8)?;
         let view = IndexView { bytes, strings: text, versions, deps, features, values };
         view.check()?;
         Ok(view)
@@ -404,13 +450,18 @@ impl<'r> IndexView<'r> {
 
     /// Every span, run and code, once.
     fn check(&self) -> Result<(), ViewRefused> {
-        let kind = self.bytes[28];
-        if kind > VALIDATOR_LAST_MODIFIED || self.bytes[29..32] != [0, 0, 0] {
+        let Some(&[kind, 0, 0, 0]) = self.bytes.get(28..32) else {
+            return Err(ViewRefused::Code { at: 28 });
+        };
+        if kind > VALIDATOR_LAST_MODIFIED {
             return Err(ViewRefused::Code { at: 28 });
         }
         self.check_span(32, kind != VALIDATOR_NONE)?;
+        if u32_at(self.bytes, 36).widen_to::<usize>() > MAX_VALIDATOR_BYTES {
+            return Err(ViewRefused::Span { at: 32 });
+        }
         self.check_span(40, true)?;
-        for row in 0..self.versions as usize {
+        for row in 0..self.versions.widen_to::<usize>() {
             let at = self.versions_at() + row * VERSION_ROW;
             self.check_span(at, true)?;
             self.check_span(at + 8, true)?;
@@ -419,17 +470,19 @@ impl<'r> IndexView<'r> {
             }
             self.check_run(at + 72, self.deps)?;
             self.check_run(at + 80, self.features)?;
-            let (status, field) = (self.bytes[at + 96], self.bytes[at + 97]);
+            let Some(&[status, field, 0, 0, 0, 0, 0, 0]) = self.bytes.get(at + 96..at + VERSION_ROW) else {
+                return Err(ViewRefused::Code { at: (at + 96).widen_to::<u64>() });
+            };
             let known = match status {
                 STATUS_CANDIDATE | STATUS_YANKED | STATUS_UNSUPPORTED => field == 0,
-                STATUS_INVALID => Field::from_code(field).is_some(),
+                STATUS_INVALID => field != 0 && usize::from(field) <= FIELDS.len(),
                 _ => false,
             };
-            if !known || self.bytes[at + 98..at + VERSION_ROW] != [0; 6] {
-                return Err(ViewRefused::Code { at: (at + 96) as u64 });
+            if !known {
+                return Err(ViewRefused::Code { at: (at + 96).widen_to::<u64>() });
             }
         }
-        for row in 0..self.deps as usize {
+        for row in 0..self.deps.widen_to::<usize>() {
             let at = self.deps_at() + row * DEP_ROW;
             self.check_span(at, true)?;
             for field in [8, 24, 32] {
@@ -437,17 +490,19 @@ impl<'r> IndexView<'r> {
             }
             self.check_span(at + 16, true)?;
             self.check_run(at + 40, self.values)?;
-            let (kind, flags) = (self.bytes[at + 48], self.bytes[at + 49]);
-            if DepKind::from_code(kind).is_none() || flags & !FLAGS_ALL != 0 || self.bytes[at + 50..at + DEP_ROW] != [0; 6] {
-                return Err(ViewRefused::Code { at: (at + 48) as u64 });
+            let Some(&[kind, flags, 0, 0, 0, 0, 0, 0]) = self.bytes.get(at + 48..at + DEP_ROW) else {
+                return Err(ViewRefused::Code { at: (at + 48).widen_to::<u64>() });
+            };
+            if usize::from(kind) >= DepKind::KINDS.len() || flags & !FLAGS_ALL != 0 {
+                return Err(ViewRefused::Code { at: (at + 48).widen_to::<u64>() });
             }
         }
-        for row in 0..self.features as usize {
+        for row in 0..self.features.widen_to::<usize>() {
             let at = self.features_at() + row * FEATURE_ROW;
             self.check_span(at, true)?;
             self.check_run(at + 8, self.values)?;
         }
-        for row in 0..self.values as usize {
+        for row in 0..self.values.widen_to::<usize>() {
             self.check_span(self.values_at() + row * VALUE, true)?;
         }
         Ok(())
@@ -458,12 +513,8 @@ impl<'r> IndexView<'r> {
         if start == NONE_AT && len == 0 && !required {
             return Ok(());
         }
-        let end = u64::from(start) + u64::from(len);
-        let fits = end <= self.strings.len() as u64
-            && self.strings.is_char_boundary(start as usize)
-            && self.strings.is_char_boundary(end as usize);
-        if !fits {
-            return Err(ViewRefused::Span { at: at as u64 });
+        if self.strings.get(start.widen_to::<usize>()..).and_then(|tail| tail.get(..len.widen_to::<usize>())).is_none() {
+            return Err(ViewRefused::Span { at: at.widen_to::<u64>() });
         }
         Ok(())
     }
@@ -471,7 +522,7 @@ impl<'r> IndexView<'r> {
     fn check_run(&self, at: usize, rows: u32) -> Result<(), ViewRefused> {
         let (first, count) = (u32_at(self.bytes, at), u32_at(self.bytes, at + 4));
         if u64::from(first) + u64::from(count) > u64::from(rows) {
-            return Err(ViewRefused::Run { at: at as u64 });
+            return Err(ViewRefused::Run { at: at.widen_to::<u64>() });
         }
         Ok(())
     }
@@ -481,25 +532,29 @@ impl<'r> IndexView<'r> {
     }
 
     fn deps_at(&self) -> usize {
-        self.versions_at() + self.versions as usize * VERSION_ROW
+        self.versions_at() + self.versions.widen_to::<usize>() * VERSION_ROW
     }
 
     fn features_at(&self) -> usize {
-        self.deps_at() + self.deps as usize * DEP_ROW
+        self.deps_at() + self.deps.widen_to::<usize>() * DEP_ROW
     }
 
     fn values_at(&self) -> usize {
-        self.features_at() + self.features as usize * FEATURE_ROW
+        self.features_at() + self.features.widen_to::<usize>() * FEATURE_ROW
     }
 
     /// The span at `at`'s text: checked at open.
     fn text(&self, at: usize) -> &'r str {
-        let start = u32_at(self.bytes, at) as usize;
-        &self.strings[start..start + u32_at(self.bytes, at + 4) as usize]
+        self.opt_text(at).unwrap_or("")
     }
 
     fn opt_text(&self, at: usize) -> Option<&'r str> {
-        (u32_at(self.bytes, at) != NONE_AT).then(|| self.text(at))
+        let span = self.bytes.get(at..at + 8)?;
+        let start = u32_at(span, 0);
+        if start == NONE_AT {
+            return None;
+        }
+        self.strings.get(start.widen_to::<usize>()..)?.get(..u32_at(span, 4).widen_to::<usize>())
     }
 
     /// The file's name as it was asked for (lower case).
@@ -508,26 +563,29 @@ impl<'r> IndexView<'r> {
     }
 
     pub fn validator(&self) -> Validator<'r> {
-        match self.bytes[28] {
-            VALIDATOR_ETAG => Validator::Etag(self.text(32)),
-            VALIDATOR_LAST_MODIFIED => Validator::LastModified(self.text(32)),
-            _ => Validator::None,
+        match self.bytes.get(28).copied() {
+            Some(VALIDATOR_ETAG) => Validator::Etag(self.text(32)),
+            Some(VALIDATOR_LAST_MODIFIED) => Validator::LastModified(self.text(32)),
+            Some(_) | None => Validator::None,
         }
     }
 
     /// How many versions the file has.
     pub fn len(&self) -> usize {
-        self.versions as usize
+        self.versions.widen_to::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
         self.versions == 0
     }
 
-    /// Version `at`, in precedence order (`at < len`).
+    /// Version `at`, in precedence order. Out-of-range rows report
+    /// `Status::Invalid(Field::File)` with empty fields and no dependencies.
     pub fn version(&self, at: usize) -> VersionRow<'r> {
-        assert!(at < self.len(), "version {at} of an index record of {}", self.len());
-        VersionRow { view: *self, at: self.versions_at() + at * VERSION_ROW }
+        // The verified layout bounds valid offsets. At EOF every field
+        // read is absent, even if other tables follow the last version.
+        let at = if at < self.len() { self.versions_at() + at * VERSION_ROW } else { self.bytes.len() };
+        VersionRow { view: *self, at }
     }
 
     /// Every version, lowest precedence first.
@@ -562,9 +620,10 @@ impl<'r> VersionRow<'r> {
 
     /// The `.crate`'s SHA-256 (`cksum`); zeros for an [`Status::Invalid`] version without one.
     pub fn cksum(&self) -> [u8; 32] {
-        let mut sum = [0; 32];
-        sum.copy_from_slice(&self.view.bytes[self.at + 16..self.at + 48]);
-        sum
+        let Some(sum) = self.view.bytes.get(self.at + 16..self.at + 48) else {
+            return [0; 32];
+        };
+        sum.try_into().unwrap_or([0; 32])
     }
 
     pub fn links(&self) -> Option<&'r str> {
@@ -592,20 +651,22 @@ impl<'r> VersionRow<'r> {
     }
 
     pub fn status(&self) -> Status {
-        match self.view.bytes[self.at + 96] {
-            STATUS_YANKED => Status::Yanked,
-            STATUS_UNSUPPORTED => Status::Unsupported(self.schema()),
-            STATUS_INVALID => {
-                Status::Invalid(Field::from_code(self.view.bytes[self.at + 97]).unwrap_or_else(|| unreachable!("checked at open")))
+        match self.view.bytes.get(self.at + 96..self.at + 98) {
+            Some(&[STATUS_CANDIDATE, 0]) => Status::Candidate,
+            Some(&[STATUS_YANKED, 0]) => Status::Yanked,
+            Some(&[STATUS_UNSUPPORTED, 0]) => Status::Unsupported(self.schema()),
+            Some(&[STATUS_INVALID, field]) => {
+                let code = field.checked_sub(1).and_then(|n| FIELDS.get(usize::from(n)).copied());
+                Status::Invalid(code.unwrap_or(Field::File))
             }
-            _ => Status::Candidate,
+            Some(_) | None => Status::Invalid(Field::File),
         }
     }
 
     /// Its dependencies, in the line's order (none for an [`Status::Invalid`] version).
     pub fn deps(&self) -> impl Iterator<Item = DepRow<'r>> + 'r {
         let view = self.view;
-        let (first, count) = (u32_at(view.bytes, self.at + 72) as usize, u32_at(view.bytes, self.at + 76) as usize);
+        let (first, count) = (u32_at(view.bytes, self.at + 72).widen_to::<usize>(), u32_at(view.bytes, self.at + 76).widen_to::<usize>());
         (first..first + count).map(move |row| DepRow { view, at: view.deps_at() + row * DEP_ROW })
     }
 
@@ -613,14 +674,14 @@ impl<'r> VersionRow<'r> {
     /// see the module).
     pub fn features(&self) -> impl Iterator<Item = FeatureRow<'r>> + 'r {
         let view = self.view;
-        let (first, count) = (u32_at(view.bytes, self.at + 80) as usize, u32_at(view.bytes, self.at + 84) as usize);
+        let (first, count) = (u32_at(view.bytes, self.at + 80).widen_to::<usize>(), u32_at(view.bytes, self.at + 84).widen_to::<usize>());
         (first..first + count).map(move |row| FeatureRow { view, at: view.features_at() + row * FEATURE_ROW })
     }
 }
 
 /// The values of a run at `at`: a dependency's features or a feature's list.
 fn values_of<'r>(view: IndexView<'r>, at: usize) -> impl Iterator<Item = &'r str> + 'r {
-    let (first, count) = (u32_at(view.bytes, at) as usize, u32_at(view.bytes, at + 4) as usize);
+    let (first, count) = (u32_at(view.bytes, at).widen_to::<usize>(), u32_at(view.bytes, at + 4).widen_to::<usize>());
     (first..first + count).map(move |row| view.text(view.values_at() + row * VALUE))
 }
 
@@ -663,11 +724,13 @@ impl<'r> DepRow<'r> {
     }
 
     pub fn kind(&self) -> DepKind {
-        DepKind::from_code(self.view.bytes[self.at + 48]).unwrap_or_else(|| unreachable!("checked at open"))
+        self.view.bytes.get(self.at + 48)
+            .and_then(|&kind| DepKind::KINDS.get(usize::from(kind)).copied())
+            .unwrap_or(DepKind::Normal)
     }
 
     fn flag(&self, flag: u8) -> bool {
-        self.view.bytes[self.at + 49] & flag != 0
+        self.view.bytes.get(self.at + 49).is_some_and(|&flags| flags & flag != 0)
     }
 
     pub fn optional(&self) -> bool {

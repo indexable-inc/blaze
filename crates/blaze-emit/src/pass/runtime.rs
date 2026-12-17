@@ -28,9 +28,9 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{Op, Value};
+use blaze_lir::Op;
 
-use super::{BRK_DIV_OVERFLOW, EmitError, Pass, unsupported};
+use super::{BRK_DIV_OVERFLOW, Div128Op, EmitError, Pass, unsupported};
 use crate::Routine;
 use crate::enc::{self, Cond, Field, Reg, X0, X1, X2, X9};
 
@@ -50,9 +50,6 @@ const F32_2_127: u64 = (127 + 127) << 23;
 const F32_NEG_2_127: u64 = (1 << 31) | F32_2_127;
 const F32_NEG_1: u64 = (1 << 31) | (127 << 23);
 
-/// The most saturating cases one conversion has (`NaN`, above, below).
-const MOST_CASES: usize = 3;
-
 impl<A: Allocator> Pass<'_, '_, A> {
     /// `frem`: `fmod(a, b)` or `fmodf(a, b)`.
     pub(super) fn frem(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
@@ -68,7 +65,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// `udiv`, `urem`, `sdiv`, `srem` at `i128`: the checks, then the runtime's routine with
     /// the dividend in `x0:x1` and the divisor in `x2:x3`; the result comes back in `x0:x1`.
-    pub(super) fn wide_div(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    pub(super) fn wide_div(&mut self, inst: usize, op: Div128Op) -> Result<(), EmitError> {
         let mut o = self.view.operands(inst);
         let (a, b) = (o.value(), o.value());
         self.ld2(X0, X1, a);
@@ -76,7 +73,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // Zero is both words zero.
         self.put(enc::orr(X9, X2, X3));
         self.trap_if_zero(X9);
-        if op == Op::Sdiv {
+        if matches!(op, Div128Op::Sdiv) {
             // `-1` is both words all ones; `MIN` is a low word of 0 and a high word of 1 << 63.
             self.put(enc::and(X9, X2, X3));
             self.put(enc::cmn_imm(X9, 1));
@@ -90,11 +87,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.land(not_minus_one)?;
         }
         self.call_routine(match op {
-            Op::Udiv => Routine::Udivti3,
-            Op::Urem => Routine::Umodti3,
-            Op::Sdiv => Routine::Divti3,
-            Op::Srem => Routine::Modti3,
-            _ => return Err(unsupported(inst, op, "a 128-bit division routine for other than `udiv`, `urem`, `sdiv`, `srem`")),
+            Div128Op::Udiv => Routine::Udivti3,
+            Div128Op::Urem => Routine::Umodti3,
+            Div128Op::Sdiv => Routine::Divti3,
+            Div128Op::Srem => Routine::Modti3,
         });
         self.st2(X0, X1, inst);
         Ok(())
@@ -103,7 +99,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `sitofp`/`uitofp` from `i128` (the integer in `x0:x1`, the float back in `d0`/`s0`).
     pub(super) fn wide_to_float(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
         let a = self.view.operands(inst).value();
-        let double = Self::float_ty(self.view.ty(Value(inst as u32)))
+        let double = Self::float_ty(self.view.ty(super::inst_value(inst)?))
             .ok_or(unsupported(inst, op, "an `i128` to other than `f32` or `f64`"))?;
         self.ld2(X0, X1, a);
         self.call_routine(match (op == Op::SitoFp, double) {
@@ -124,39 +120,34 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let double = Self::float_ty(self.view.ty(a)).ok_or(unsupported(inst, op, "a float to `i128` from other than `f32` or `f64`"))?;
         let bits = |d: u64, s: u64| if double { d } else { s };
         self.float_out(V0, a, double);
-        let mut done = [0u32; MOST_CASES];
-        let mut n = 0;
-        if op == Op::FptoSi {
+        let done = if op == Op::FptoSi {
             // NaN: ordered with itself unless NaN.
             self.put(enc::fcmp(double, V0, V0));
-            done[n] = self.wide_unless(Cond::Vc, 0, 0)?;
-            n += 1;
+            let nan = self.wide_unless(Cond::Vc, 0, 0)?;
             // x >= 2^127: MAX. Ordered from here on, so `Lt` is "below".
             self.fcmp_const(double, bits(F64_2_127, F32_2_127));
-            done[n] = self.wide_unless(Cond::Lt, u64::MAX, u64::MAX >> 1)?;
-            n += 1;
+            let upper = self.wide_unless(Cond::Lt, u64::MAX, u64::MAX >> 1)?;
             // x < -2^127: MIN (-2^127 itself is MIN, in range).
             self.fcmp_const(double, bits(F64_NEG_2_127, F32_NEG_2_127));
-            done[n] = self.wide_unless(Cond::Ge, 0, 1 << 63)?;
-            n += 1;
+            let lower = self.wide_unless(Cond::Ge, 0, 1 << 63)?;
+            [Some(nan), Some(upper), Some(lower)]
         } else {
             // NaN or x <= -1.0: 0 (`Gt` is false when unordered); (-1, 0) truncates to 0 in
             // the routine, in range.
             self.fcmp_const(double, bits(F64_NEG_1, F32_NEG_1));
-            done[n] = self.wide_unless(Cond::Gt, 0, 0)?;
-            n += 1;
+            let lower = self.wide_unless(Cond::Gt, 0, 0)?;
             // x >= 2^128 (for `f32`, +inf): MAX. Ordered here, so `Mi` is "below".
             self.fcmp_const(double, bits(F64_2_128, F32_INF));
-            done[n] = self.wide_unless(Cond::Mi, u64::MAX, u64::MAX)?;
-            n += 1;
-        }
+            let upper = self.wide_unless(Cond::Mi, u64::MAX, u64::MAX)?;
+            [Some(lower), Some(upper), None]
+        };
         self.call_routine(match (op == Op::FptoSi, double) {
             (true, true) => Routine::Fixdfti,
             (false, true) => Routine::Fixunsdfti,
             (true, false) => Routine::Fixsfti,
             (false, false) => Routine::Fixunssfti,
         });
-        for &at in &done[..n] {
+        for at in done.into_iter().flatten() {
             self.land_b(at)?;
         }
         self.st2(X0, X1, inst);
@@ -186,9 +177,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Points the forward `b` at `at` (an `Imm26` field) here.
     fn land_b(&mut self, at: u32) -> Result<(), EmitError> {
         let word = Field::Imm26
-            .patch(self.word_at(at), i64::from(self.here()) - i64::from(at))
+            .patch(self.word_at(at)?, i64::from(self.here()) - i64::from(at))
             .ok_or(EmitError::TooLarge { what: "a branch inside one instruction's code (128 MiB)" })?;
-        self.set(at, word);
+        self.set(at, word)?;
         Ok(())
     }
 }

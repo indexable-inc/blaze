@@ -36,6 +36,11 @@ pub(crate) struct ParseSess {
 }
 
 impl ParseSess {
+    pub(crate) fn outside_file_lines(&self, config: &Config, span: Span) -> bool {
+        let lines = config.file_lines();
+        !lines.is_all() && !lines.intersects(&self.lookup_line_range(span))
+    }
+
     pub(crate) fn new(config: &Config) -> Result<ParseSess, ErrorKind> {
         let ignore_path_set = match IgnorePathSet::from_ignore_list(&config.ignore()) {
             Ok(ignore_path_set) => Arc::new(ignore_path_set),
@@ -78,7 +83,12 @@ impl ParseSess {
             // If we still can't find the module after searching for it in {dir_path},
             // surface the original error.
             if matches!(e, ModError::FileNotFound(..)) && relative.is_some() {
-                crate::expand_module::default_submod_path(id, None, dir_path).map_err(|_| e)
+                crate::expand_module::default_submod_path(id, None, dir_path).map_err(
+                    |fallback_err| match fallback_err {
+                        ModError::FileNotFound(..) => e,
+                        ModError::MultipleCandidates(..) | ModError::Resolve { .. } => fallback_err,
+                    },
+                )
             } else {
                 Err(e)
             }
@@ -110,15 +120,10 @@ impl ParseSess {
     }
 
     pub(crate) fn span_to_first_line_string(&self, span: Span) -> String {
-        let file_lines = self.source_map.span_to_lines(span).ok();
-
-        match file_lines {
-            Some(fl) => fl
-                .file
-                .get_line(fl.lines[0].line_index)
-                .map_or_else(String::new, |s| s.to_string()),
-            None => String::new(),
-        }
+        let file = self.span_to_file_contents(span);
+        file.lookup_line(span.lo())
+            .and_then(|line| file.get_line(line))
+            .map_or_else(String::new, |s| s.into_owned())
     }
 
     pub(crate) fn line_of_byte_pos(&self, pos: BytePos) -> usize {
@@ -130,11 +135,11 @@ impl ParseSess {
     }
 
     pub(crate) fn snippet_provider(&self, span: Span) -> SnippetProvider {
-        let source_file = self.source_map.lookup_char_pos(span.lo()).file;
+        let source_file = self.span_to_file_contents(span);
         SnippetProvider::new(
             source_file.start_pos,
             source_file.end_position(),
-            Arc::clone(source_file.src.as_ref().unwrap()),
+            source_file.src.clone().unwrap_or_default(),
         )
     }
 
@@ -148,7 +153,7 @@ impl ParseSess {
 
         self.source_map
             .get_source_file(&rustc_filename)
-            .and_then(|source_file| source_file.src.as_ref().map(crate::span::source_map::share_arc))
+            .and_then(|source_file| source_file.original_src())
     }
 }
 
@@ -196,7 +201,6 @@ impl ParseSess {
 }
 
 /// `error: message` and where, as a compiler would point at it.
-#[allow(clippy::print_stderr)]
 fn print_error(source_map: &SourceMap, error: &ParseError) {
     let loc = source_map.lookup_char_pos(error.span.lo());
     eprintln!(
@@ -210,23 +214,14 @@ fn print_error(source_map: &SourceMap, error: &ParseError) {
 
 impl LineRangeUtils for ParseSess {
     fn lookup_line_range(&self, span: Span) -> LineRange {
-        let snippet = self.source_map.span_to_snippet(span).unwrap_or_default();
-        let lo = self.source_map.lookup_line(span.lo()).unwrap();
-        let hi = self.source_map.lookup_line(span.hi()).unwrap();
-
-        debug_assert_eq!(
-            lo.sf.name, hi.sf.name,
-            "span crossed file boundary: lo: {lo:?}, hi: {hi:?}"
-        );
-
-        // in case the span starts with a newline, the line range is off by 1 without the
-        // adjustment below
-        let offset = 1 + if starts_with_newline(&snippet) { 1 } else { 0 };
-        // Line numbers start at 1
-        LineRange {
-            file: crate::span::source_map::share_arc(&lo.sf),
-            lo: lo.line + offset,
-            hi: hi.line + offset,
-        }
+        let file = self.span_to_file_contents(span);
+        let bounds = file.lookup_line(span.lo()).zip(file.lookup_line(span.hi()));
+        let (Some((lo, hi)), Ok(text)) = (bounds, file.snippet(span)) else {
+            // An invalid span intersects no selected lines.
+            return LineRange { file, lo: 1, hi: 0 };
+        };
+        // A leading newline advances only the start, never the end.
+        let lo = lo + 1 + usize::from(starts_with_newline(text));
+        LineRange { file, lo, hi: hi + 1 }
     }
 }

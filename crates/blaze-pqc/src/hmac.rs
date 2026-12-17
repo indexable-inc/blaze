@@ -17,78 +17,152 @@ pub const SHA384_BLOCK_LEN: usize = 128;
 /// SHA-384 digest / HMAC-SHA384 tag length in bytes.
 pub const SHA384_TAG_LEN: usize = 48;
 
-macro_rules! hmac_key {
-    ($name:ident, $hash:ident, $digest:path, $finish:ident, $block:ident, $tag:ident) => {
-        /// Reusable HMAC key holding the pre-hashed inner and outer key pads.
-        #[derive(Clone)]
-        pub struct $name {
-            inner: $hash,
-            outer: $hash,
-        }
-
-        impl $name {
-            /// Derive the inner and outer padded hash states from `key` (RFC 2104 §2).
-            #[must_use]
-            pub fn new(key: &[u8]) -> Self {
-                let mut block = [0u8; $block];
-                if key.len() > $block {
-                    let mut digest = $digest(key);
-                    if let Some(dst) = block.get_mut(..$tag) {
-                        dst.copy_from_slice(&digest);
-                    }
-                    zeroize_bytes(&mut digest);
-                } else if let Some(dst) = block.get_mut(..key.len()) {
-                    dst.copy_from_slice(key);
-                }
-
-                let mut ipad = [0x36u8; $block];
-                let mut opad = [0x5cu8; $block];
-                for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(block.iter()) {
-                    *ip ^= kb;
-                    *op ^= kb;
-                }
-                zeroize_bytes(&mut block);
-
-                let mut inner = $hash::new();
-                inner.update(&ipad);
-                let mut outer = $hash::new();
-                outer.update(&opad);
-
-                zeroize_bytes(&mut ipad);
-                zeroize_bytes(&mut opad);
-                Self { inner, outer }
-            }
-
-            /// Compute the HMAC tag over `first || middle[0] || ... || last`.
-            #[must_use]
-            pub fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> [u8; $tag] {
-                let mut inner = self.inner.clone();
-                inner.update(first);
-                for &part in middle {
-                    inner.update(part);
-                }
-                inner.update(last);
-                let mut inner_tag = inner.$finish();
-
-                let mut outer = self.outer.clone();
-                outer.update(&inner_tag);
-                zeroize_bytes(&mut inner_tag);
-                outer.$finish()
-            }
-
-            /// Compute the HMAC tag over `parts` concatenated.
-            #[must_use]
-            pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; $tag] {
-                self.sign_concat(&[], parts, &[])
-            }
-        }
-
-        redacted_debug!($name);
-    };
+#[derive(Clone)]
+struct Pads<const BLOCK: usize> {
+    ipad: [u8; BLOCK],
+    opad: [u8; BLOCK],
 }
 
-hmac_key!(HmacSha256Key, Sha256, blaze_sha256::digest, finish, SHA256_BLOCK_LEN, SHA256_TAG_LEN);
-hmac_key!(HmacSha384Key, Sha384, sha512::hash_384, finalize, SHA384_BLOCK_LEN, SHA384_TAG_LEN);
+impl<const BLOCK: usize> Drop for Pads<BLOCK> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.ipad);
+        zeroize_bytes(&mut self.opad);
+    }
+}
+
+impl<const BLOCK: usize> Pads<BLOCK> {
+    fn new<const TAG: usize>(key: &[u8], digest: impl FnOnce(&[u8]) -> [u8; TAG]) -> Self {
+        const { assert!(TAG <= BLOCK) }
+        // Normalize directly in Drop-protected storage.
+        let mut pads = Self { ipad: [0; BLOCK], opad: [0x5c; BLOCK] };
+        if key.len() > BLOCK {
+            let mut digest = digest(key);
+            for (dst, &byte) in pads.ipad.iter_mut().zip(digest.iter()) {
+                *dst = byte;
+            }
+            zeroize_bytes(&mut digest);
+        } else {
+            for (dst, &byte) in pads.ipad.iter_mut().zip(key.iter()) {
+                *dst = byte;
+            }
+        }
+
+        for (ip, op) in pads.ipad.iter_mut().zip(pads.opad.iter_mut()) {
+            *op ^= *ip;
+            *ip ^= 0x36;
+        }
+
+        pads
+    }
+}
+
+/// Reusable HMAC key owning both pads so every clone can wipe them on drop.
+#[derive(Clone)]
+pub struct HmacSha256Key {
+    pads: Pads<SHA256_BLOCK_LEN>,
+}
+
+impl HmacSha256Key {
+    /// Derive the inner and outer key pads from `key` (RFC 2104 §2).
+    #[must_use]
+    pub fn new(key: &[u8]) -> Self {
+        Self { pads: Pads::new(key, blaze_sha256::digest) }
+    }
+
+    /// Compute the HMAC tag over `first || middle[0] || ... || last`.
+    #[must_use]
+    pub fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> [u8; SHA256_TAG_LEN] {
+        let mut inner = Sha256::new();
+        inner.update(&self.pads.ipad);
+        inner.update(first);
+        for &part in middle {
+            inner.update(part);
+        }
+        inner.update(last);
+        let mut inner_tag = inner.finish();
+
+        let mut outer = Sha256::new();
+        outer.update(&self.pads.opad);
+        outer.update(&inner_tag);
+        zeroize_bytes(&mut inner_tag);
+        outer.finish()
+    }
+
+    /// Compute the HMAC tag over `parts` concatenated.
+    #[must_use]
+    pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; SHA256_TAG_LEN] {
+        self.sign_concat(&[], parts, &[])
+    }
+
+    /// Verify a full-length tag without branching on individual tag bytes.
+    #[must_use]
+    pub fn verify_parts(&self, parts: &[&[u8]], tag: &[u8]) -> bool {
+        let mut expected = self.sign_parts(parts);
+        let verified = crate::ct_eq(&expected, tag);
+        zeroize_bytes(&mut expected);
+        verified
+    }
+}
+
+impl core::fmt::Debug for HmacSha256Key {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HmacSha256Key([REDACTED])")
+    }
+}
+
+/// Reusable HMAC key owning both pads so every clone can wipe them on drop.
+#[derive(Clone)]
+pub struct HmacSha384Key {
+    pads: Pads<SHA384_BLOCK_LEN>,
+}
+
+impl HmacSha384Key {
+    /// Derive the inner and outer key pads from `key` (RFC 2104 §2).
+    #[must_use]
+    pub fn new(key: &[u8]) -> Self {
+        Self { pads: Pads::new(key, sha512::hash_384) }
+    }
+
+    /// Compute the HMAC tag over `first || middle[0] || ... || last`.
+    #[must_use]
+    pub fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> [u8; SHA384_TAG_LEN] {
+        let mut inner = Sha384::new();
+        inner.update(&self.pads.ipad);
+        inner.update(first);
+        for &part in middle {
+            inner.update(part);
+        }
+        inner.update(last);
+        let mut inner_tag = inner.finalize();
+
+        let mut outer = Sha384::new();
+        outer.update(&self.pads.opad);
+        outer.update(&inner_tag);
+        zeroize_bytes(&mut inner_tag);
+        outer.finalize()
+    }
+
+    /// Compute the HMAC tag over `parts` concatenated.
+    #[must_use]
+    pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; SHA384_TAG_LEN] {
+        self.sign_concat(&[], parts, &[])
+    }
+
+    /// Verify a full-length tag without branching on individual tag bytes.
+    #[must_use]
+    pub fn verify_parts(&self, parts: &[&[u8]], tag: &[u8]) -> bool {
+        let mut expected = self.sign_parts(parts);
+        let verified = crate::ct_eq(&expected, tag);
+        zeroize_bytes(&mut expected);
+        verified
+    }
+}
+
+impl core::fmt::Debug for HmacSha384Key {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HmacSha384Key([REDACTED])")
+    }
+}
 
 /// One-shot HMAC-SHA256 over `parts` concatenated.
 #[must_use]
@@ -104,8 +178,49 @@ pub fn hmac_sha384_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA384_TAG_LEN] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        HmacSha256Key, HmacSha384Key, SHA256_TAG_LEN, SHA384_TAG_LEN, hmac_sha256_parts,
+        hmac_sha384_parts,
+    };
     use crate::decode_hex;
+
+    #[test]
+    fn verification_rejects_extended_and_truncated_tags() {
+        let parts: &[&[u8]] = &[b"message"];
+        let key = HmacSha256Key::new(b"key");
+        let mut extended = [0; SHA256_TAG_LEN + 1];
+        let [tag @ .., _] = &mut extended;
+        *tag = key.sign_parts(parts);
+        assert!(!key.verify_parts(parts, &extended));
+
+        let key = HmacSha384Key::new(b"key");
+        let mut extended = [0; SHA384_TAG_LEN + 1];
+        let [tag @ .., _] = &mut extended;
+        *tag = key.sign_parts(parts);
+        let [prefix @ .., _] = &*tag;
+        assert!(!key.verify_parts(parts, prefix));
+        assert!(!key.verify_parts(parts, &extended));
+    }
+
+    #[test]
+    fn verification_requires_a_complete_matching_tag() {
+        assert!(core::mem::needs_drop::<HmacSha256Key>());
+        assert!(core::mem::needs_drop::<HmacSha384Key>());
+        let key = HmacSha256Key::new(b"key");
+        let mut tag = key.sign_parts(&[b"message"]);
+        assert!(key.verify_parts(&[b"mes", b"sage"], &tag));
+        let [first, rest @ ..] = &mut tag;
+        assert!(!key.verify_parts(&[b"message"], rest));
+        *first ^= 1;
+        assert!(!key.verify_parts(&[b"message"], &tag));
+
+        let key = HmacSha384Key::new(&[0xaa; 131]);
+        let mut tag = key.sign_parts(&[]);
+        assert!(key.verify_parts(&[], &tag));
+        let [.., last] = &mut tag;
+        *last ^= 1;
+        assert!(!key.verify_parts(&[], &tag));
+    }
 
     #[test]
     fn rfc4231_hmac_sha256_and_sha384_vectors() {

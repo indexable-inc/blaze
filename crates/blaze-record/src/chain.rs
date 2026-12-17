@@ -8,7 +8,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_ids::ContentId;
-use blaze_own::Vec as OwnVec;
+use blaze_own::{AllocFailure, Erased, cap::Vec};
 
 use crate::{
     keys::{AnswerKey, Digest, Slot, list_key},
@@ -56,6 +56,7 @@ pub trait Store {
 /// caller opens around it.
 ///
 /// Alone on its cache lines: every thread that looks up through the store adds to it.
+/// Each counter is independent and publishes no store data, so relaxed RMWs suffice.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 pub struct Tally {
@@ -85,10 +86,10 @@ impl Tally {
     }
 
     /// One walk, of `lists` read-lists, that found an answer when `hit`.
-    fn walked(&self, lists: u32, hit: bool) {
+    fn walked(&self, lists: u64, hit: bool) {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         if lists > 0 {
-            self.lists.fetch_add(u64::from(lists), Ordering::Relaxed);
+            self.lists.fetch_add(lists, Ordering::Relaxed);
         }
         if hit {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -116,7 +117,7 @@ pub struct Counts {
     pub lookups: u64,
     /// Those that found an answer ([`Found::Hit`], [`Walked::Found`]).
     pub hits: u64,
-    /// Read-lists read from the store and opened.
+    /// Read-lists opened, including generation probes and failed validations.
     pub lists: u64,
     /// Reads whose value now was asked for, each a hash made again by the caller: the ones
     /// that had none ([`lookup`]'s `digest` giving `None`) too.
@@ -126,10 +127,11 @@ pub struct Counts {
 impl Counts {
     /// `more` added to these: the counts of two tallies, or of two takes of one.
     pub fn add(&mut self, more: Counts) {
-        self.lookups += more.lookups;
-        self.hits += more.hits;
-        self.lists += more.lists;
-        self.reads += more.reads;
+        // Match the modulo arithmetic of Tally's atomic fetch_add.
+        self.lookups = self.lookups.wrapping_add(more.lookups);
+        self.hits = self.hits.wrapping_add(more.hits);
+        self.lists = self.lists.wrapping_add(more.lists);
+        self.reads = self.reads.wrapping_add(more.reads);
     }
 }
 
@@ -153,9 +155,11 @@ impl Bounds {
     /// so 4096 lists a base before [`Placed::Full`].
     pub const STANDARD: Bounds = Bounds::new(4, 1024);
 
+    /// Zero dimensions or more than u32::MAX slots yield a full, zero-capacity chain.
     pub const fn new(width: u32, generations: u32) -> Bounds {
-        assert!(width >= 1 && generations >= 1, "a chain has a slot and a generation");
-        assert!(width.checked_mul(generations).is_some(), "a chain's slots are counted in u32");
+        if width == 0 || generations == 0 || width.checked_mul(generations).is_none() {
+            return Bounds { width: 0, generations: 0 };
+        }
         Bounds { width, generations }
     }
 
@@ -191,6 +195,8 @@ impl fmt::Display for Doing {
 /// Why a lookup or a filing stopped. Never a miss: a miss is [`Found::Miss`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<E> {
+    /// The filing could not reserve a slot in its placement table.
+    Placement { at: Slot, why: AllocFailure },
     /// The store could not read, or would not keep, the value under `key`.
     Store { doing: Doing, key: ContentId, error: E },
     /// The slot `at` of the base's chain holds what is no read-list of that base.
@@ -202,6 +208,9 @@ pub enum Error<E> {
 impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Placement { at, why } => {
+                write!(f, "remembering generation {} slot {}: {why}", at.generation, at.n)
+            }
             Error::Store { doing, key, error } => write!(f, "{doing} under {key:x}: {error}"),
             Error::List { at, why } => {
                 write!(f, "generation {} slot {} of the chain holds {why}", at.generation, at.n)
@@ -223,13 +232,31 @@ fn get<S: Store>(
     store.get(kind, key).map_err(|error| Error::Store { doing, key: *key, error })
 }
 
+/// An occupied slot is evidence of a filed list only after checking its bytes.
+/// Search opens its own list to pass the borrowed view to the visitor.
+fn occupied<S: Store>(
+    store: &S,
+    base: &ContentId,
+    at: Slot,
+    key: &ContentId,
+    on_read: impl FnOnce(),
+) -> Result<Option<S::Held>, Error<S::Error>> {
+    let held = get(store, Kind::List, Doing::ReadingList, key)?;
+    if let Some(value) = &held {
+        on_read();
+        ListRef::open(S::bytes(value), base).map_err(|why| Error::List { at, why })?;
+    }
+    Ok(held)
+}
+
 /// What a lookup found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found<H> {
     /// The answer under `key`, whose read-list is in slot `at`: every read the list names has
     /// now the digest it had when the answer was kept.
     Hit { answer: H, key: ContentId, at: Slot },
-    /// No answer. `lists` read-lists were read. `full`: the chain is at its bound, so a list
+    /// No answer. `lists` read-lists were searched, excluding generation probes.
+    /// `full`: the chain is at its bound, so a list
     /// the chain does not hold cannot be placed ([`Placed::Full`]).
     Miss { lists: u32, full: bool },
 }
@@ -317,33 +344,38 @@ where
     V: FnMut(Slot, &[u8], ListRef<'_>) -> Result<Option<T>, E>,
 {
     let mut lists = 0;
-    let walked = walk_chain(store, bounds, base, visit, &mut lists);
-    store.tally().walked(lists, matches!(walked, Ok(Walked::Found { .. })));
+    let mut probes = 0;
+    let walked = walk_chain(store, bounds, base, visit, &mut lists, &mut probes);
+    store.tally().walked(u64::from(lists) + probes, matches!(walked, Ok(Walked::Found { .. })));
     walked
 }
 
-/// [`walk`], uncounted: `lists` is how many read-lists it read, whatever it came to.
+/// Count searched lists separately from probes, even on error.
 fn walk_chain<S, T, E, V>(
     store: &S,
     bounds: Bounds,
     base: &ContentId,
     mut visit: V,
     lists: &mut u32,
+    probes: &mut u64,
 ) -> Result<Walked<T>, E>
 where
     S: Store,
     E: From<Error<S::Error>>,
     V: FnMut(Slot, &[u8], ListRef<'_>) -> Result<Option<T>, E>,
 {
+    if bounds.width == 0 {
+        return Ok(Walked::Passed { lists: 0, full: true });
+    }
     match search(store, bounds, base, 0, &mut visit, lists)? {
         Searched::Hit(found, at) => return Ok(Walked::Found { found, at }),
         Searched::Ended => return Ok(Walked::Passed { lists: *lists, full: false }),
         Searched::Full => {}
     }
     let open = first_open(bounds.generations, |generation| {
-        let last = list_key(base, Slot { generation, n: bounds.width - 1 });
+        let at = Slot { generation, n: bounds.width - 1 };
         Ok::<bool, Error<S::Error>>(
-            get(store, Kind::List, Doing::ReadingList, &last)?.is_some(),
+            occupied(store, base, at, &list_key(base, at), || *probes += 1)?.is_some(),
         )
     })?;
     // The newest lists first. Generation 0 is searched above; the bound itself holds nothing.
@@ -439,13 +471,20 @@ pub enum Placed {
 pub struct Filing<'a, A: Allocator> {
     base: ContentId,
     bounds: Bounds,
-    placed: OwnVec<(Slot, &'a [u8]), A>,
+    alloc: Erased<A>,
+    placed: Vec<(Slot, &'a [u8])>,
     forgetful: bool,
+}
+
+impl<A: Allocator> Drop for Filing<'_, A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() { self.placed.clear_and_free(); }
+    }
 }
 
 impl<'a, A: Allocator> Filing<'a, A> {
     pub fn new_in(base: ContentId, bounds: Bounds, alloc: A) -> Filing<'a, A> {
-        Filing { base, bounds, placed: OwnVec::new_in(alloc), forgetful: false }
+        Filing { base, bounds, alloc: Erased::new(alloc), placed: Vec::new(), forgetful: false }
     }
 
     /// The planted bug of a flush's control: nothing placed is remembered, so the second list
@@ -456,11 +495,13 @@ impl<'a, A: Allocator> Filing<'a, A> {
         self
     }
 
-    fn remember(&mut self, at: Slot, list: &'a [u8]) {
+    fn remember<E>(&mut self, at: Slot, list: &'a [u8]) -> Result<(), Error<E>> {
         if !self.forgetful {
-            // alloc: one entry a list placed, for the length of one base's flush
-            self.placed.push((at, list));
+            with alloc = self.alloc.handle() {
+                self.placed.try_push((at, list)).map_err(|error| Error::Placement { at, why: error.why })?;
+            }
         }
+        Ok(())
     }
 
     fn placed_at(&self, at: Slot) -> Option<&'a [u8]> {
@@ -472,7 +513,7 @@ impl<'a, A: Allocator> Filing<'a, A> {
         if self.placed_at(at).is_some() {
             return Ok(true);
         }
-        Ok(get(store, Kind::List, Doing::ReadingList, &list_key(&self.base, at))?.is_some())
+        Ok(occupied(store, &self.base, at, &list_key(&self.base, at), || {})?.is_some())
     }
 
     /// Places `list` (the bytes [`crate::write_list`] wrote for this base) in the chain: in
@@ -483,6 +524,9 @@ impl<'a, A: Allocator> Filing<'a, A> {
         store: &S,
         list: &'a [u8],
     ) -> Result<Placed, Error<S::Error>> {
+        if self.bounds.width == 0 {
+            return Ok(Placed::Full);
+        }
         if let Some(placed) = self.place_in(store, 0, list, true)? {
             return Ok(placed);
         }
@@ -527,9 +571,9 @@ impl<'a, A: Allocator> Filing<'a, A> {
                 None => {}
             }
             let key = list_key(&self.base, at);
-            match get(store, Kind::List, Doing::ReadingList, &key)? {
+            match occupied(store, &self.base, at, &key, || {})? {
                 Some(held) if S::bytes(&held) == list => {
-                    self.remember(at, list);
+                    self.remember(at, list)?;
                     return Ok(Some(Placed::Kept(at)));
                 }
                 Some(_) => continue,
@@ -538,14 +582,22 @@ impl<'a, A: Allocator> Filing<'a, A> {
             if !put {
                 return Ok(None);
             }
+            // A bad write would permanently poison this write-once chain.
+            ListRef::open(list, &self.base).map_err(|why| Error::List { at, why })?;
+            // A successful put cannot be undone. Reserve its placement before publishing.
+            if !self.forgetful {
+                with alloc = self.alloc.handle() {
+                    self.placed.try_reserve(1).map_err(|why| Error::Placement { at, why })?;
+                }
+            }
             match store.put(Kind::List, key, list) {
                 Ok(()) => {
-                    self.remember(at, list);
+                    self.remember(at, list)?;
                     return Ok(Some(Placed::Written(at)));
                 }
-                Err(error) => match get(store, Kind::List, Doing::ReadingList, &key)? {
+                Err(error) => match occupied(store, &self.base, at, &key, || {})? {
                     Some(held) if S::bytes(&held) == list => {
-                        self.remember(at, list);
+                        self.remember(at, list)?;
                         return Ok(Some(Placed::Kept(at)));
                     }
                     Some(_) => continue,

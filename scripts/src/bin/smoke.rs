@@ -1,15 +1,15 @@
 //! smoke: the proof that a built blaze does its job, quoted by every merge to main (AGENTS.md
 //! rule proof-before-merge). `DOC` below is what its usage error prints.
 //!
-//!     cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "/root/inst/blaze", "work": "/root/smoke-1113"}' > quote.txt
-//!     cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
+//!     blaze run -q -p scripts --bin smoke -- '{"blaze": "/root/inst/blaze", "work": "/root/smoke-1113"}'
+//!     blaze run -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
 //!
 //! The class it closes (2026-11-13): a check that the code compiles stood in for a check that
 //! the tool works. Three pull requests were merged on compile checks; the merged blaze
 //! segfaulted at start, and after that fix could not finish a cold hello-world. So a merge
 //! carries the output of the built tool doing its job, tied to the exact tree and binary, and
-//! `.github/scripts/land.py` will neither open nor merge a pull request without it. The quote's
-//! format is defined here once: `land.py` asks this script (`verify`) and never reads it itself.
+//! `land` will neither open nor merge a pull request without it. The quote's
+//! format is defined here once: `land` asks this script (`verify`) and never reads it itself.
 //!
 //! Each project is built in a copy of its fixture (harness/versus/<name>: the manifest and
 //! lock files; the source is written here) under a fresh `BLAZE_HOME`, and each step is one
@@ -19,13 +19,13 @@
 //! rerun (its output's tail, the daemon's `serve.log`, the tail of its `.blaze/profile.txt`), and
 //! the steps after it run only where they still mean something; nothing is retried.
 
-#![feature(allocator_api)]
+#![forbid(unsafe_code)]
 
 /// What the usage error prints.
 const DOC: &str = r#"smoke: a built blaze doing its job on hello-world, as the quote a merge to main carries (rule proof-before-merge).
 
-    cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "<release blaze>", "work": "<empty dir>"}' > quote.txt
-    cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
+    blaze run -q -p scripts --bin smoke -- '{"blaze": "<release blaze>", "work": "<empty dir>"}'
+    blaze run -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
 
 A run (the quote on standard output and in <work>/quote.txt; what went wrong on standard error):
 
@@ -42,8 +42,7 @@ and BLAZE_HOME set:
     no-op      `blaze run` again, nothing changed: the same line
     body-edit  the printed number changed, `blaze run`: the new line
     comment    a comment line added at the top, `blaze run`: the line of the body edit
-    check      `blaze check`: exit 3 and its "incomplete" closing line while a stage `check` is
-               defined to run is not built (blaze-cli work.rs `CHECK_STAGES`); exit 0 once all are
+    check      `blaze check`: exit 0 and the line "0 errors: blaze check"
     test       `blaze test`: exit 0 and a summary reporting one test ran and passed
 
 The four `run` steps are a chain: after one fails, the rest of the chain is skipped (each is an
@@ -52,7 +51,7 @@ edit from the state the one before leaves). `check` and `test` always run. Exit 
 
 A verify: `quote` is any text holding exactly one quote (a pull request's body), `tree` the git
 tree hash of the commit being merged. Prints `ok` and exits 0 when the quote names that tree,
-clean, with every step ok; else prints why and exits 1. `.github/scripts/land.py` runs it.
+clean, with every step ok; else prints why and exits 1. `land` runs it.
 
 The quote:
 
@@ -66,16 +65,15 @@ The quote:
 "#;
 
 use std::{
-    alloc::Global,
     ffi::{OsStr, OsString},
-    fmt::Write as _,
+    fmt,
     fs::File,
-    io::Read as _,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use blaze_own::FixedVec;
 use blaze_script::{
     child::{self, Ended},
     exit, fail,
@@ -84,6 +82,11 @@ use blaze_script::{
 };
 use blaze_sha256::Sha256;
 use blaze_toolchain::{ToolchainId, ToolchainView};
+
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/file_chunks.rs"]
+mod file_chunks;
 
 const SCRIPT: &str = "smoke";
 /// The quote's first line; the number is its format's version, raised on any change to it.
@@ -106,9 +109,6 @@ const WARM: Duration = Duration::from_secs(60);
 const GIT: Duration = Duration::from_secs(60);
 /// How many of the last lines of a failed step's output, and of `serve.log`, are printed.
 const TAIL: usize = 40;
-/// The bytes read at a time when hashing a file: the binary is hundreds of MiB, streamed
-/// through one fixed buffer on the stack.
-const HASH_CHUNK: usize = 64 * 1024;
 
 /// One step of a project's smoke, in [`STEPS`]' order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -208,6 +208,9 @@ enum Verdict {
     Failed(String),
 }
 
+const MAX_STEPS: usize = PROJECTS.len() * STEPS.len();
+type StepLines = FixedVec<Line, MAX_STEPS>;
+
 /// A smoke quote: what ran, on which tree and binary, and how each step ended.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Quote {
@@ -220,37 +223,30 @@ struct Quote {
     /// `<os>-<arch>`.
     platform: String,
     cores: u32,
-    lines: Vec<Line, Global>,
+    lines: StepLines,
     verdict: Verdict,
 }
 
-impl Quote {
-    /// The quote as text: deterministic but for the times, one fact per line.
-    fn text(&self) -> String {
-        let mut out = String::new();
-        let _ = writeln!(out, "{HEADER}");
+impl fmt::Display for Quote {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "{HEADER}")?;
         match &self.dirty {
-            None => {
-                let _ = writeln!(out, "tree {}", self.tree);
-            }
-            Some(dirty) => {
-                let _ = writeln!(out, "tree {} +dirty {dirty}", self.tree);
-            }
+            None => writeln!(out, "tree {}", self.tree)?,
+            Some(dirty) => writeln!(out, "tree {} +dirty {dirty}", self.tree)?,
         }
-        let _ = writeln!(out, "binary {}", self.binary);
-        let _ = writeln!(out, "host {} {}", self.platform, self.cores);
+        writeln!(out, "binary {}", self.binary)?;
+        writeln!(out, "host {} {}", self.platform, self.cores)?;
         for line in &self.lines {
-            let _ = write!(out, "{:<5} {:<9} {:<7} ", line.project, line.step.word(), line.word.word());
-            let _ = match line.tenths {
-                Some(tenths) => writeln!(out, "{}.{}s", tenths / 10, tenths % 10),
-                None => writeln!(out, "-"),
-            };
+            write!(out, "{:<5} {:<9} {:<7} ", line.project, line.step.word(), line.word.word())?;
+            match line.tenths {
+                Some(tenths) => writeln!(out, "{}.{}s", tenths / 10, tenths % 10)?,
+                None => writeln!(out, "-")?,
+            }
         }
-        let _ = match &self.verdict {
+        match &self.verdict {
             Verdict::Ok => writeln!(out, "verdict ok"),
             Verdict::Failed(why) => writeln!(out, "verdict FAILED {why}"),
-        };
-        out
+        }
     }
 }
 
@@ -271,17 +267,14 @@ fn hex(bytes: &[u8]) -> String {
 /// The one quote in `text` (a file, a pull request's body: other lines around it are allowed,
 /// and each line is read trimmed, so a code fence or an indent around it does not matter).
 fn parse_quote(text: &str) -> Result<Quote, String> {
-    let mut lines = Vec::new_in(Global);
-    lines.extend(text.lines().map(str::trim));
-    let mut starts = lines.iter().enumerate().filter(|(_, line)| **line == HEADER).map(|(at, _)| at);
-    let Some(start) = starts.next() else {
+    let mut lines = text.lines().map(str::trim);
+    if !lines.any(|line| line == HEADER) {
         return Err(format!("no `{HEADER}` line: the text holds no smoke quote"));
-    };
-    if starts.next().is_some() {
+    }
+    if lines.clone().any(|line| line == HEADER) {
         return Err(format!("more than one `{HEADER}` block: keep only the quote of the tree being merged"));
     }
-    let body = &lines[start + 1..];
-    let tree_field = field(body, 0, "tree")?;
+    let tree_field = field(lines.next(), 0, "tree")?;
     let (tree, dirty) = match tree_field.split_once(" +dirty ") {
         Some((tree, dirty)) => (tree, Some(dirty)),
         None => (tree_field, None),
@@ -289,50 +282,49 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
     if !is_hex(tree, &TREE_LENS) || dirty.is_some_and(|it| !is_hex(it, &SHA256_LENS)) {
         return Err(format!("the quote's `tree {tree_field}` is not a git tree hash, with `+dirty <sha256>` or not"));
     }
-    let binary = field(body, 1, "binary")?;
+    let binary = field(lines.next(), 1, "binary")?;
     if !is_hex(binary, &SHA256_LENS) {
         return Err(format!("the quote's `binary {binary}` is not a sha256"));
     }
-    let host = field(body, 2, "host")?;
+    let host = field(lines.next(), 2, "host")?;
     let (platform, cores) = host
         .split_once(' ')
         .and_then(|(platform, cores)| Some((platform, cores.parse::<u32>().ok()?)))
         .filter(|(platform, _)| platform.contains('-'))
         .ok_or_else(|| format!("the quote's `host {host}` is not `<os>-<arch> <cores>`"))?;
-    let mut steps = Vec::new_in(Global);
-    let mut at = 3;
+    let mut steps = StepLines::new();
     // Bounded: one line of the body a turn.
     let verdict = loop {
-        let Some(line) = body.get(at) else { return Err("the quote ends before its `verdict` line".to_owned()) };
+        let Some(line) = lines.next() else { return Err("the quote ends before its `verdict` line".to_owned()) };
         if let Some(verdict) = line.strip_prefix("verdict ") {
             break match verdict.strip_prefix("FAILED ") {
-                _ if verdict == "ok" => Verdict::Ok,
+                None if verdict == "ok" => Verdict::Ok,
                 Some(why) if !why.trim().is_empty() => Verdict::Failed(why.to_owned()),
-                _ => return Err(format!("the quote's `verdict {verdict}` is neither `ok` nor `FAILED <why>`")),
+                None | Some(_) => return Err(format!("the quote's `verdict {verdict}` is neither `ok` nor `FAILED <why>`")),
             };
         }
-        steps.push(parse_line(line)?);
-        at += 1;
+        steps.push(parse_line(line)?).map_err(|e| format!("the quote exceeds {} steps", e.cap))?;
     };
     if steps.is_empty() || steps.len() % STEPS.len() != 0 {
         return Err(format!("the quote lists {} steps, not the {} of each project", steps.len(), STEPS.len()));
     }
-    let mut projects = Vec::new_in(Global);
+    let mut projects = FixedVec::<&str, { PROJECTS.len() }>::new();
     for chunk in steps.chunks(STEPS.len()) {
-        let project = &chunk[0].project;
-        if projects.contains(&project) {
+        let project = &chunk.first().ok_or_else(|| "empty project step list".to_owned())?.project;
+        if projects.contains(&project.as_str()) {
             return Err(format!("the quote lists project {project} twice"));
         }
-        projects.push(project);
+        projects.push(project.as_str()).map_err(|e| format!("the quote exceeds {} projects", e.cap))?;
         if chunk.iter().map(|line| (line.project == *project, line.step)).ne(STEPS.into_iter().map(|step| (true, step))) {
             return Err(format!("the quote's steps of {project} are not {}, in that order", STEPS.map(Step::word).join(", ")));
         }
     }
+    drop(projects);
     let all_ok = steps.iter().all(|line| line.word == Word::Ok);
     match (&verdict, all_ok) {
         (Verdict::Ok, false) => return Err("the quote says `verdict ok` over a step that is not ok".to_owned()),
         (Verdict::Failed(_), true) => return Err("the quote says `verdict FAILED` with every step ok".to_owned()),
-        _ => {}
+        (Verdict::Ok, true) | (Verdict::Failed(_), false) => {}
     }
     Ok(Quote {
         tree: tree.to_owned(),
@@ -346,8 +338,8 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
 }
 
 /// What follows `<name> ` on the quote's line `at` after its header.
-fn field<'a>(body: &[&'a str], at: usize, name: &str) -> Result<&'a str, String> {
-    let line: &'a str = body.get(at).copied().ok_or_else(|| format!("the quote ends before its `{name}` line"))?;
+fn field<'a>(line: Option<&'a str>, at: usize, name: &str) -> Result<&'a str, String> {
+    let line = line.ok_or_else(|| format!("the quote ends before its `{name}` line"))?;
     line.strip_prefix(name)
         .and_then(|rest| rest.strip_prefix(' '))
         .ok_or_else(|| format!("the quote's line {} is `{line}`, not its `{name} ...` line", at + 2))
@@ -359,7 +351,7 @@ fn parse_line(line: &str) -> Result<Line, String> {
     let (Some(project), Some(step), Some(word), Some(time), None) = (words.next(), words.next(), words.next(), words.next(), words.next()) else {
         return Err(format!("the quote's line `{line}` is not `<project> <step> <outcome> <time>`"));
     };
-    let named = !project.is_empty() && project.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let named = PROJECTS.contains(&project);
     let (Some(step), Some(word), true) = (Step::of(step), Word::of(word), named) else {
         return Err(format!("the quote's line `{line}` names no project, step and outcome this script knows"));
     };
@@ -368,7 +360,7 @@ fn parse_line(line: &str) -> Result<Line, String> {
         _ => {
             let parsed = time.strip_suffix('s').and_then(|it| it.split_once('.')).and_then(|(whole, tenth)| {
                 let tenth = (tenth.len() == 1).then(|| tenth.parse::<u64>().ok()).flatten()?;
-                Some(whole.parse::<u64>().ok()? * 10 + tenth)
+                whole.parse::<u64>().ok()?.checked_mul(10)?.checked_add(tenth)
             });
             Some(parsed.ok_or_else(|| format!("the quote's line `{line}` has a time that is not `<seconds>.<tenth>s` or `-`"))?)
         }
@@ -406,7 +398,7 @@ fn verify(text: &str, tree: &str) -> Result<(), String> {
 struct Run {
     blaze: String,
     work: String,
-    projects: Vec<String, Global>,
+    projects: Vec<String>,
     tree: String,
 }
 
@@ -449,13 +441,11 @@ impl Input for Asked {
             return Ok(Asked::Verify(verify));
         }
         let projects = f.ones_of("projects", &PROJECTS, &["hello"])?;
-        let distinct = projects.iter().enumerate().all(|(at, name)| !projects[..at].contains(name));
+        let distinct = projects.iter().enumerate().all(|(at, name)| !projects.iter().take(at).any(|seen| seen == name));
         if projects.is_empty() || !distinct {
             return Err(InputError(format!("{} names each project at most once, and one at least", f.at("projects"))));
         }
-        let mut named = Vec::new_in(Global);
-        named.extend(projects);
-        Ok(Asked::Run(Run { blaze: f.str("blaze", None)?, work: f.str("work", None)?, projects: named, tree: f.str("tree", Some("."))? }))
+        Ok(Asked::Run(Run { blaze: f.str("blaze", None)?, work: f.str("work", None)?, projects, tree: f.str("tree", Some("."))? }))
     }
 }
 
@@ -493,7 +483,13 @@ fn value() -> u32 {
 
 // One call into each dependency, so each is linked: 1 + 1 + 2 + 1 + 3.
 fn others() -> usize {
-    let digits = regex::Regex::new(r"^[0-9]+$").unwrap();
+    let digits = match regex::Regex::new(r"^[0-9]+$") {
+        Ok(digits) => digits,
+        Err(error) => {
+            eprintln!("six regex: {error}");
+            std::process::exit(1);
+        }
+    };
     let mut map: hashbrown::HashMap<u32, u32> = hashbrown::HashMap::new();
     map.insert(1, 2);
     let mut buffer = itoa::Buffer::new();
@@ -548,8 +544,7 @@ const STEP_TRACES: [(&str, &str); 2] = [
 /// `<log>.<name>`, e.g. `logs/hello-cold.profile.txt` for `log = logs/hello-cold` and
 /// `name = "profile.txt"`.
 fn archived_trace_path(log: &Path, name: &str) -> PathBuf {
-    let mut path = OsString::with_capacity(log.as_os_str().len() + 1 + name.len());
-    path.push(log);
+    let mut path = log.as_os_str().to_os_string();
     path.push(".");
     path.push(name);
     PathBuf::from(path)
@@ -601,36 +596,46 @@ fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst_toolchain:
     }
     let expected_id = ToolchainId(expected_bytes);
     let src_manifest = src_toolchain.join(pin_hex);
+    match src_manifest.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(format!("{}: expected a regular manifest", src_manifest.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
+    }
     let manifest_bytes = match std::fs::read(&src_manifest) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
     };
-    let Ok(view) = ToolchainView::open(&manifest_bytes, expected_id) else {
-        return Ok(false);
-    };
-    let mut pack_names: Vec<String, Global> = Vec::new_in(Global);
+    let view = ToolchainView::open(&manifest_bytes, expected_id)
+        .map_err(|e| format!("{}: invalid pinned toolchain manifest: {e:?}", src_manifest.display()))?;
+    let mut pack_names = std::collections::BTreeSet::new();
     for krate in view.crates() {
-        let hex_name = blaze_hex::Hex(&krate.pack).to_string();
-        if !pack_names.iter().any(|seen| seen == &hex_name) {
-            if !src_toolchain.join(&hex_name).is_file() {
-                return Ok(false);
-            }
-            pack_names.push(hex_name);
+        pack_names.insert(blaze_hex::Hex(&krate.pack).to_string());
+    }
+    for name in &pack_names {
+        let pack = src_toolchain.join(name);
+        match pack.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", pack.display())),
         }
     }
     std::fs::create_dir_all(dst_toolchain).map_err(|e| format!("{}: {e}", dst_toolchain.display()))?;
     let link_or_copy = |name: &str| -> Result<(), String> {
         let src = src_toolchain.join(name);
         let dst = dst_toolchain.join(name);
-        if dst.is_file() {
-            return Ok(());
-        }
         match std::fs::hard_link(&src, &dst) {
             Ok(()) => Ok(()),
-            Err(_) => std::fs::copy(&src, &dst)
-                .map(|_| ())
-                .map_err(|e| format!("copying {} to {}: {e}", src.display(), dst.display())),
+            Err(link) => {
+                let copy = || -> std::io::Result<u64> {
+                    let mut source = File::open(&src)?;
+                    let mut target = std::fs::OpenOptions::new().create_new(true).write(true).open(&dst)?;
+                    std::io::copy(&mut source, &mut target)
+                };
+                copy().map(|_| ()).map_err(|e| format!("linking {} to {}: {link}; copying: {e}", src.display(), dst.display()))
+            }
         }
     };
     for pack in &pack_names {
@@ -654,13 +659,6 @@ impl Smoke {
         ]
     }
 
-    fn argv(&self, words: &[&str]) -> Vec<String, Global> {
-        let mut argv = Vec::new_in(Global);
-        argv.push(self.blaze.display().to_string());
-        argv.extend(words.iter().map(|word| (*word).to_owned()));
-        argv
-    }
-
     fn log(&self, project: &str, what: &str) -> PathBuf {
         self.work.join("logs").join(format!("{project}-{what}"))
     }
@@ -668,15 +666,13 @@ impl Smoke {
     /// The project's copy of its fixture, with the source of the cold step.
     fn make(&self, project: &str, dir: &Path) -> Result<(), String> {
         let fixture = self.root.join(FIXTURES).join(project);
-        std::fs::create_dir_all(dir.join("src")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::create_dir(dir.join("src")).map_err(|e| format!("{}/src: {e}", dir.display()))?;
         for name in FIXTURE_FILES {
             let from = fixture.join(name);
-            if from.is_file() {
+            if name == "Cargo.toml" || from.try_exists().map_err(|e| format!("{}: {e}", from.display()))? {
                 std::fs::copy(&from, dir.join(name)).map_err(|e| format!("{} could not be copied: {e}", from.display()))?;
             }
-        }
-        if !dir.join("Cargo.toml").is_file() {
-            return Err(format!("{} has no Cargo.toml", fixture.display()));
         }
         let (body, comment) = Step::Cold.source_state();
         write_source(dir, project, body, comment)
@@ -684,13 +680,14 @@ impl Smoke {
 
     /// One step: its child under its deadline, and how it ended against what it must print.
     fn step(&self, project: &str, step: Step, dir: &Path, home: &Path) -> (Outcome, Option<Duration>) {
-        let words: &[&str] = match step {
-            Step::Check => &["check"],
-            Step::Test => &["test"],
-            _ => &["run"],
+        let command = match step {
+            Step::Check => "check",
+            Step::Test => "test",
+            Step::Cold | Step::NoOp | Step::BodyEdit | Step::Comment => "run",
         };
+        let argv = [self.blaze.display().to_string(), command.to_owned()];
         let log = self.log(project, step.word());
-        let ran = match child::run_logged(&self.argv(words), dir, &self.env(home), &log, step.limit()) {
+        let ran = match child::run_logged(&argv, dir, &self.env(home), &log, step.limit()) {
             Ok(ended) => ended,
             Err(why) => return (Outcome::Failed(why), None),
         };
@@ -702,12 +699,16 @@ impl Smoke {
             Ended::Exited(measured) => measured,
         };
         let wall = Duration::from_nanos(measured.wall_ns);
-        let outcome = match (step, measured.status) {
-            (Step::Check, CHECK_STATUS) => Outcome::Ok,
-            (Step::Check, status) => Outcome::Failed(format!("exited {status}, expected {CHECK_STATUS}")),
-            (_, 0) => Outcome::Ok,
-            (_, -1) => Outcome::Failed("was ended by a signal".to_owned()),
-            (_, status) => Outcome::Failed(format!("exited {status}")),
+        let outcome = match step {
+            Step::Check => match measured.status {
+                CHECK_STATUS => Outcome::Ok,
+                status => Outcome::Failed(format!("exited {status}, expected {CHECK_STATUS}")),
+            },
+            Step::Cold | Step::NoOp | Step::BodyEdit | Step::Comment | Step::Test => match measured.status {
+                0 => Outcome::Ok,
+                -1 => Outcome::Failed("was ended by a signal".to_owned()),
+                status => Outcome::Failed(format!("exited {status}")),
+            },
         };
         if !matches!(outcome, Outcome::Ok) {
             return (outcome, Some(wall));
@@ -716,7 +717,7 @@ impl Smoke {
             let out = log.with_extension("out");
             let outcome = match read_text_lossy(&out) {
                 Err(e) => Outcome::Failed(format!("its output {}: {e}", out.display())),
-                Ok(text) if text.lines().any(|it| it.contains(CHECK_SAYS)) => Outcome::Ok,
+                Ok(text) if text.lines().any(|it| it.trim() == CHECK_SAYS) => Outcome::Ok,
                 Ok(text) => Outcome::Failed(format!(
                     "exited {CHECK_STATUS} and printed no `{CHECK_SAYS}` line (its last line: `{}`)",
                     text.lines().last().unwrap_or("").trim_end()
@@ -767,10 +768,10 @@ impl Smoke {
 
     /// The six steps of `project`, each one's line pushed to `lines` and each failure's
     /// one-line reason to `failures`. A failure of this script's own setup ends it.
-    fn project(&self, project: &str, lines: &mut Vec<Line, Global>, failures: &mut Vec<String, Global>) {
+    fn project(&self, project: &str, lines: &mut StepLines, failures: &mut FixedVec<String, MAX_STEPS>) {
         let dir = self.work.join(project);
         let home = self.work.join(format!("{project}-home"));
-        if let Err(why) = std::fs::create_dir_all(&home)
+        if let Err(why) = std::fs::create_dir(&home)
             .map_err(|e| format!("{}: {e}", home.display()))
             .and_then(|()| {
                 let dst_toolchain = home.join(blaze_paths::home::names::TOOLCHAIN);
@@ -792,7 +793,7 @@ impl Smoke {
                     );
                     (Outcome::Skipped, None)
                 }
-                _ => {
+                None | Some(_) => {
                     if matches!(step, Step::BodyEdit | Step::Comment) {
                         let (body, comment) = step.source_state();
                         if let Err(why) = write_source(&dir, project, body, comment) {
@@ -811,7 +812,8 @@ impl Smoke {
                 let why = why.replace(['\n', '\r'], " ");
                 eprintln!("{SCRIPT}: {project} {} FAILED: {why}", step.word());
                 self.diagnose(project, step, &dir, &home);
-                failures.push(format!("{project} {}: {why}", step.word()));
+                failures.push(format!("{project} {}: {why}", step.word()))
+                    .unwrap_or_else(|e| fail(SCRIPT, &format!("recording smoke failure {}: {e}", e.value)));
                 if step.in_chain() && broken.is_none() {
                     broken = Some(step);
                 }
@@ -822,7 +824,8 @@ impl Smoke {
                 Outcome::TimedOut(_) => Word::TimedOut,
                 Outcome::Skipped => Word::Skipped,
             };
-            lines.push(Line { project: project.to_owned(), step, word, tenths: wall.map(tenths) });
+            lines.push(Line { project: project.to_owned(), step, word, tenths: wall.map(tenths) })
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("too many smoke steps: {e}")));
         }
     }
 }
@@ -857,47 +860,54 @@ fn print_tail(path: &Path) {
     }
 }
 
-/// `git <args>` in `root` under [`GIT`]'s deadline: its standard output's bytes.
-fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut argv = Vec::new_in(Global);
-    argv.push("git");
-    argv.extend_from_slice(args);
-    match run_within(&argv, root, GIT)? {
-        None => Err(format!("git {} did not end within {} s in {}", args.join(" "), GIT.as_secs(), root.display())),
+/// Standard output of a Git command in `root` under the [`GIT`] deadline.
+fn git_bytes(root: &Path, argv: &[&str]) -> Result<Vec<u8>, String> {
+    match run_within(argv, root, GIT)? {
+        None => Err(format!("{} did not end within {} s in {}", argv.join(" "), GIT.as_secs(), root.display())),
         Some(ran) if ran.status == 0 => Ok(ran.stdout),
-        Some(ran) => Err(format!("git {} exited {} in {}: {}", args.join(" "), ran.status, root.display(), ran.err().trim())),
+        Some(ran) => Err(format!("{} exited {} in {}: {}", argv.join(" "), ran.status, root.display(), ran.err().trim())),
     }
 }
 
 /// The sha256 of the file at `path`, streamed through a fixed buffer.
 fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; HASH_CHUNK];
-    // Bounded: the file's length, a chunk a turn, to its end.
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| format!("{}: {e}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
+    file_chunks::visit(path, |chunk| {
+        hasher.update(chunk);
+        Ok(())
+    })?;
     Ok(hasher.finish())
 }
 
 /// The checkout's tree, and the digest of what differs from it when anything does: `git diff
 /// HEAD --binary`, then each untracked file's path and its own sha256.
 fn named_tree(root: &Path) -> Result<(String, Option<String>), String> {
-    let tree = String::from_utf8_lossy(&git_bytes(root, &["rev-parse", "HEAD^{tree}"])?).trim().to_owned();
-    let diff = git_bytes(root, &["diff", "HEAD", "--binary"])?;
-    let untracked = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if git_bytes(root, &["git", "rev-parse", "--show-prefix"])?.as_slice() != b"\n" {
+        return Err(format!("{} must be the checkout root", root.display()));
+    }
+    let tree = String::from_utf8_lossy(&git_bytes(root, &["git", "rev-parse", "--verify", "HEAD^{tree}"])?).trim().to_owned();
+    if !is_hex(&tree, &TREE_LENS) {
+        return Err(format!("invalid git tree id {tree:?}"));
+    }
+    let diff = git_bytes(root, &["git", "diff", "--no-ext-diff", "--no-textconv", "--binary", &tree, "--"])?;
+    let untracked = git_bytes(root, &["git", "ls-files", "--others", "--exclude-standard", "-z"])?;
     if diff.is_empty() && untracked.is_empty() {
         return Ok((tree, None));
     }
     let mut hasher = Sha256::new();
     hasher.update(&diff);
     for path in untracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
-        hasher.update(path).update(&[0]).update(&sha256_file(&root.join(OsStr::from_bytes(path)))?);
+        let full = root.join(OsStr::from_bytes(path));
+        let kind = full.symlink_metadata().map_err(|e| format!("{}: {e}", full.display()))?.file_type();
+        hasher.update(path).update(&[0]);
+        if kind.is_symlink() {
+            let target = full.read_link().map_err(|e| format!("{}: {e}", full.display()))?;
+            hasher.update(target.as_os_str().as_bytes()).update(&[0]);
+        } else if kind.is_file() {
+            hasher.update(&sha256_file(&full)?);
+        } else {
+            return Err(format!("{}: cannot hash special file", full.display()));
+        }
     }
     Ok((tree, Some(hex(&hasher.finish()))))
 }
@@ -909,21 +919,25 @@ fn smoke(it: &Run) -> ! {
     if !blaze.is_file() {
         fail(SCRIPT, &format!("the blaze {} is not a file", blaze.display()));
     }
+    if blaze.to_str().is_none() {
+        fail(SCRIPT, &format!("the executable path is not UTF-8: {blaze:?}"));
+    }
     let work = PathBuf::from(&it.work);
     match std::fs::read_dir(&work) {
         Ok(mut listed) => {
-            if listed.next().is_some() {
-                fail(SCRIPT, &format!("the work directory {} is not empty", work.display()));
+            match listed.next() {
+                Some(Ok(_)) => fail(SCRIPT, &format!("the work directory {} is not empty", work.display())),
+                Some(Err(e)) => fail(SCRIPT, &format!("reading the work directory {}: {e}", work.display())),
+                None => {}
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => fail(SCRIPT, &format!("the work directory {}: {e}", work.display())),
     }
-    if let Err(e) = std::fs::create_dir_all(work.join("logs")) {
+    if let Err(e) = std::fs::create_dir_all(&work).and_then(|()| std::fs::create_dir(work.join("logs"))) {
         fail(SCRIPT, &format!("the work directory {}: {e}", work.display()));
     }
     let work = canon("work", &it.work);
-    #[allow(clippy::disallowed_methods, reason = "a script hands its own HOME and PATH to the blaze it runs, and resolves its ambient BLAZE_HOME toolchain shelf")]
     let (home_dir, ambient_blaze_home, path) = (
         std::env::var_os("HOME"),
         std::env::var_os(blaze_paths::env_vars::BLAZE_HOME),
@@ -936,17 +950,28 @@ fn smoke(it: &Run) -> ! {
     };
     let (tree, dirty) = named_tree(&root).unwrap_or_else(|why| fail(SCRIPT, &why));
     let binary = hex(&sha256_file(&blaze).unwrap_or_else(|why| fail(SCRIPT, &why)));
-    let cores = std::thread::available_parallelism().map_or(0, |it| u32::try_from(it.get()).unwrap_or(u32::MAX));
+    let cores = std::thread::available_parallelism()
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("reading available parallelism: {e}")));
+    let cores = u32::try_from(cores.get()).unwrap_or_else(|e| fail(SCRIPT, &format!("core count: {e}")));
     let run = Smoke { blaze, work: work.clone(), root, home_dir, ambient_toolchain_dir, path };
-    let (mut lines, mut failures) = (Vec::new_in(Global), Vec::new_in(Global));
+    let mut lines = StepLines::new();
+    let mut failures = FixedVec::new();
     for project in &it.projects {
         run.project(project, &mut lines, &mut failures);
+    }
+    let (final_tree, final_dirty) = named_tree(&run.root).unwrap_or_else(|why| fail(SCRIPT, &why));
+    if tree != final_tree || dirty != final_dirty {
+        fail(SCRIPT, "checkout changed during smoke, refusing to issue a quote");
+    }
+    if binary != hex(&sha256_file(&run.blaze).unwrap_or_else(|why| fail(SCRIPT, &why))) {
+        fail(SCRIPT, "binary changed during smoke, refusing to issue a quote");
     }
     let verdict = match failures.as_slice() {
         [] => Verdict::Ok,
         [only] => Verdict::Failed(only.clone()),
         [first, rest @ ..] => Verdict::Failed(format!("{first} (and {} more)", rest.len())),
     };
+    drop(failures);
     let ok = verdict == Verdict::Ok;
     let quote = Quote {
         tree,
@@ -957,21 +982,22 @@ fn smoke(it: &Run) -> ! {
         lines,
         verdict,
     };
-    let text = quote.text();
+    let text = quote.to_string();
     print!("{text}");
     let at = work.join("quote.txt");
-    if let Err(e) = std::fs::write(&at, &text) {
+    if let Err(e) = atomic::write(&at, text.as_bytes()) {
         fail(SCRIPT, &format!("{} could not be written: {e}", at.display()));
     }
-    eprintln!("{SCRIPT}: the quote is in {} (land.py's `smoke`); the logs are in {}", at.display(), work.join("logs").display());
+    eprintln!("{SCRIPT}: the quote is in {} (land's `smoke`); the logs are in {}", at.display(), work.join("logs").display());
     exit(if ok { 0 } else { 1 })
 }
 
 fn main() {
-    let mut args = Vec::new_in(Global);
-    args.extend(std::env::args().skip(1));
-    match args.as_slice() {
-        [one] => match input::parse::<Asked>(one, SCRIPT) {
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))));
+    match (args.next(), args.next()) {
+        (Some(one), None) => match input::parse::<Asked>(&one, SCRIPT) {
             Asked::Run(run) => smoke(&run),
             Asked::Verify(asked) => match verify(&asked.quote, &asked.tree) {
                 Ok(()) => {
@@ -984,7 +1010,7 @@ fn main() {
                 }
             },
         },
-        _ => {
+        (None, None) | (None, Some(_)) | (Some(_), Some(_)) => {
             eprintln!("usage: {SCRIPT} '<json>'\n\n{DOC}");
             exit(1)
         }
@@ -993,8 +1019,23 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Asked, COMMENT_LINE, HEADER, Line, Quote, STEPS, Step, StepLines, Verdict, Word,
+        archive_step_traces, expected, one_test_passed, parse_quote, seed_pinned_toolchain_shelf,
+        source, tenths, tenths_text, verify,
+    };
     use blaze_own::{DropWith, LinearGuard};
+    use blaze_script::input::{self, InputError};
+    use blaze_toolchain::ToolchainView;
+    use std::time::Duration;
+
+    #[track_caller]
+    fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
 
     const TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     const BINARY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -1004,9 +1045,10 @@ mod tests {
     }
 
     fn quote(words: [Word; 6], verdict: Verdict) -> Quote {
-        let mut lines = Vec::new_in(Global);
+        let mut lines = StepLines::new();
         for (step, (word, tenths)) in STEPS.into_iter().zip(words.into_iter().zip([312, 4, 11, 3, 9, 1])) {
-            lines.push(Line { project: "hello".to_owned(), step, word, tenths: (word != Word::Skipped).then_some(tenths) });
+            let line = Line { project: "hello".to_owned(), step, word, tenths: (word != Word::Skipped).then_some(tenths) };
+            assert!(lines.push(line).is_ok());
         }
         Quote { tree: TREE.to_owned(), dirty: None, binary: BINARY.to_owned(), platform: "linux-aarch64".to_owned(), cores: 128, lines, verdict }
     }
@@ -1047,7 +1089,7 @@ mod tests {
                     hello check     ok      0.9s\n\
                     hello test      ok      0.1s\n\
                     verdict ok\n";
-        assert_eq!(all_ok().text(), want);
+        assert_eq!(all_ok().to_string(), want);
     }
 
     #[test]
@@ -1059,16 +1101,29 @@ mod tests {
         let mut dirty = all_ok();
         dirty.dirty = Some(BINARY.to_owned());
         for quote in [all_ok(), failed, dirty] {
-            assert_eq!(parse_quote(&quote.text()), Ok(quote.clone()));
+            assert_eq!(parse_quote(&quote.to_string()), Ok(quote.clone()));
             // As a pull request's body holds it: text around it, in a fence.
-            let body = format!("Merge x: y\n\n- a commit\n\n```\n{}```\n", quote.text());
+            let body = format!("Merge x: y\n\n- a commit\n\n```\n{quote}```\n");
             assert_eq!(parse_quote(&body), Ok(quote));
         }
     }
 
     #[test]
+    fn quote_accepts_every_project_once() {
+        let mut quote = all_ok();
+        for mut line in all_ok().lines {
+            line.project = "six".to_owned();
+            assert!(quote.lines.push(line).is_ok());
+        }
+        let both = quote.to_string();
+        assert_eq!(parse_quote(&both), Ok(quote));
+        let extra = both.replace("verdict ok", "hello cold ok 1.0s\nverdict ok");
+        assert!(parse_quote(&extra).is_err());
+    }
+
+    #[test]
     fn a_malformed_quote_is_refused() {
-        let text = all_ok().text();
+        let text = all_ok().to_string();
         let twice = format!("{text}{text}");
         let ok_over_a_failure = text.replace("hello check     ok      0.9s", "hello check     FAILED  0.9s");
         let missing_step = text.replace("hello test      ok      0.1s\n", "");
@@ -1082,17 +1137,17 @@ mod tests {
 
     #[test]
     fn verify_holds_the_quote_to_the_tree() {
-        assert_eq!(verify(&all_ok().text(), TREE), Ok(()));
+        assert_eq!(verify(&all_ok().to_string(), TREE), Ok(()));
         let other = "1111111111111111111111111111111111111111";
-        assert!(verify(&all_ok().text(), other).is_err_and(|why| why.contains(other)));
+        assert!(verify(&all_ok().to_string(), other).is_err_and(|why| why.contains(other)));
         let mut dirty = all_ok();
         dirty.dirty = Some(BINARY.to_owned());
-        assert!(verify(&dirty.text(), TREE).is_err());
+        assert!(verify(&dirty.to_string(), TREE).is_err());
         let failed = quote(
             [Word::Ok, Word::Failed, Word::Skipped, Word::Skipped, Word::Ok, Word::Ok],
             Verdict::Failed("hello no-op: exited 101".to_owned()),
         );
-        assert!(verify(&failed.text(), TREE).is_err_and(|why| why.contains("exited 101")));
+        assert!(verify(&failed.to_string(), TREE).is_err_and(|why| why.contains("exited 101")));
     }
 
     #[test]
@@ -1116,27 +1171,27 @@ mod tests {
 
     #[test]
     fn step_traces_are_archived_before_later_steps_overwrite_them() {
-        let tmp = blaze_script::TempDir::new("smoke-traces-").expect("temp dir");
+        let tmp = must_ok(blaze_script::TempDir::new("smoke-traces-"), "temp dir");
         let project = tmp.path().join("hello");
         let logs = tmp.path().join("logs");
         let blaze_dir = project.join(blaze_paths::checkout::STATE);
-        std::fs::create_dir_all(&blaze_dir).expect("create .blaze dir");
-        std::fs::create_dir_all(&logs).expect("create logs dir");
+        must_ok(std::fs::create_dir_all(&blaze_dir), "create .blaze dir");
+        must_ok(std::fs::create_dir_all(&logs), "create logs dir");
 
         let profile = project.join(blaze_paths::checkout::PROFILE);
         let start = project.join(blaze_paths::checkout::START);
-        std::fs::write(&profile, "cold profile\n").expect("write cold profile");
-        std::fs::write(&start, "cold start\n").expect("write cold start");
+        must_ok(std::fs::write(&profile, "cold profile\n"), "write cold profile");
+        must_ok(std::fs::write(&start, "cold start\n"), "write cold start");
         assert_eq!(archive_step_traces(&project, &logs.join("hello-cold")), Ok(()));
 
         // A later step overwrites `.blaze/profile.txt` and has no `.blaze/start.txt`.
-        std::fs::write(&profile, "no-op profile\n").expect("write no-op profile");
-        std::fs::remove_file(&start).expect("remove start");
+        must_ok(std::fs::write(&profile, "no-op profile\n"), "write no-op profile");
+        must_ok(std::fs::remove_file(&start), "remove start");
         assert_eq!(archive_step_traces(&project, &logs.join("hello-no-op")), Ok(()));
 
-        assert_eq!(std::fs::read_to_string(logs.join("hello-cold.profile.txt")).expect("read cold profile"), "cold profile\n");
-        assert_eq!(std::fs::read_to_string(logs.join("hello-cold.start.txt")).expect("read cold start"), "cold start\n");
-        assert_eq!(std::fs::read_to_string(logs.join("hello-no-op.profile.txt")).expect("read no-op profile"), "no-op profile\n");
+        assert_eq!(must_ok(std::fs::read_to_string(logs.join("hello-cold.profile.txt")), "read cold profile"), "cold profile\n");
+        assert_eq!(must_ok(std::fs::read_to_string(logs.join("hello-cold.start.txt")), "read cold start"), "cold start\n");
+        assert_eq!(must_ok(std::fs::read_to_string(logs.join("hello-no-op.profile.txt")), "read no-op profile"), "no-op profile\n");
         assert!(!logs.join("hello-no-op.start.txt").exists());
 
         // A step that produced neither file is not an error.
@@ -1148,12 +1203,12 @@ mod tests {
 
     #[test]
     fn seed_pinned_toolchain_shelf_copies_only_manifest_and_referenced_packs() {
-        let tmp = blaze_script::TempDir::new("smoke-seed-tc-").expect("temp dir");
+        let tmp = must_ok(blaze_script::TempDir::new("smoke-seed-tc-"), "temp dir");
         let root = tmp.path().join("repo");
         let src_tc = tmp.path().join("ambient-tc");
         let dst_tc = tmp.path().join("fresh-home/toolchain");
-        std::fs::create_dir_all(root.join("crates/blaze-toolchain")).expect("pinned dir");
-        std::fs::create_dir_all(&src_tc).expect("src tc dir");
+        must_ok(std::fs::create_dir_all(root.join("crates/blaze-toolchain")), "pinned dir");
+        must_ok(std::fs::create_dir_all(&src_tc), "src tc dir");
 
         let pack_digest = [0x42u8; 32];
         let pack_hex = blaze_hex::Hex(&pack_digest).to_string();
@@ -1170,24 +1225,27 @@ mod tests {
             pack: pack_digest,
         };
         let alloc = blaze_own::testing::heap().alloc();
-        let manifest = blaze_toolchain::record::write(&[entry], &[], alloc).expect("write manifest");
+        let manifest = must_ok(blaze_toolchain::record::write(&[entry], &[], alloc), "write manifest");
         let manifest = LinearGuard::new(manifest, move |bytes| bytes.drop_with(alloc));
         let id = ToolchainView::id_of_bytes(&manifest);
         let id_hex = id.hex().as_str().to_owned();
 
-        std::fs::write(root.join("crates/blaze-toolchain/PINNED"), format!("{id_hex}\n")).expect("write PINNED");
-        std::fs::write(src_tc.join(&id_hex), &manifest[..]).expect("write manifest");
-        std::fs::write(src_tc.join("unrelated-stale-pack"), b"stale").expect("write stale");
+        must_ok(std::fs::write(root.join("crates/blaze-toolchain/PINNED"), format!("{id_hex}\n")), "write PINNED");
+        must_ok(std::fs::write(src_tc.join(&id_hex), &manifest[..]), "write manifest");
+        must_ok(std::fs::write(src_tc.join("unrelated-stale-pack"), b"stale"), "write stale");
 
         // Missing referenced pack -> returns Ok(false) and leaves dst untouched.
         assert_eq!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc), Ok(false));
         assert!(!dst_tc.exists());
 
         // Present referenced pack -> seeds ONLY manifest + referenced pack, never unrelated files.
-        std::fs::write(src_tc.join(&pack_hex), b"pack").expect("write pack");
+        must_ok(std::fs::write(src_tc.join(&pack_hex), b"pack"), "write pack");
         assert_eq!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc), Ok(true));
-        assert_eq!(std::fs::read(dst_tc.join(&id_hex)).expect("read dst manifest"), &manifest[..]);
-        assert_eq!(std::fs::read(dst_tc.join(&pack_hex)).expect("read dst pack"), b"pack");
+        assert_eq!(must_ok(std::fs::read(dst_tc.join(&id_hex)), "read dst manifest"), &manifest[..]);
+        assert_eq!(must_ok(std::fs::read(dst_tc.join(&pack_hex)), "read dst pack"), b"pack");
         assert!(!dst_tc.join("unrelated-stale-pack").exists());
+
+        must_ok(std::fs::write(src_tc.join(&id_hex), b"bad"), "damage fixture manifest");
+        assert!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc).is_err());
     }
 }

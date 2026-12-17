@@ -12,6 +12,7 @@ use std::{
     path::Path,
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Bool, Handle,
     fs::{
@@ -57,8 +58,8 @@ pub(super) struct Scratch {
 /// A record's name in [`Scratch::joined`], and whether it says the name came in (made, or
 /// renamed to), so a directory it names is walked.
 struct Span {
-    start: u32,
-    end: u32,
+    start: usize,
+    end: usize,
     came: bool,
 }
 
@@ -100,7 +101,7 @@ impl Watching {
             ReadDirectoryChangesW(
                 self.raw(),
                 self.buffer.ptr().cast(),
-                BUFFER as u32,
+                u32::try_from(BUFFER).map_err(io::Error::other)?,
                 Bool::TRUE,
                 FILTER,
                 core::ptr::null_mut(),
@@ -115,38 +116,38 @@ impl Watching {
     /// the scratch before any [`FileName`] is made, so a change costs its list and one name
     /// for each file it names.
     pub(super) fn take(&self, got: usize, paths: &mut Paths, scratch: &mut Scratch) -> Done {
-        if got == 0 {
+        if got == 0 || got > BUFFER {
             // alloc: none, an empty `Vec`.
             return Done::Changed { files: Vec::new(), lost: true };
         }
         // SAFETY: the read's completion was taken, so the system writes the buffer no more; it
         // wrote `got` bytes of it, read here as bytes while the watch holds it.
         let bytes =
-            unsafe { core::slice::from_raw_parts(self.buffer.ptr().cast_const(), got.min(BUFFER)) };
+            unsafe { core::slice::from_raw_parts(self.buffer.ptr().cast_const(), got) };
         let Scratch { name, joined, spans } = scratch;
         joined.clear();
         spans.clear();
         let dir = self.dir.as_str();
         let mut lost = parse(bytes, name, |action, name| {
-            let start = joined.len() as u32;
+            let start = joined.len();
             joined.push_str(dir);
             joined.push('/');
             joined.push_str(name);
             let came = matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME);
             // alloc: grown once to the most records a buffer holds, then kept.
-            spans.push(Span { start, end: joined.len() as u32, came });
+            spans.push(Span { start, end: joined.len(), came });
         });
-        let text = |span: &Span| &joined[span.start as usize..span.end as usize];
-        spans.sort_unstable_by(|a, b| text(a).cmp(text(b)));
+        let text = |span: &Span| joined.get(span.start..span.end);
+        spans.sort_unstable_by(|a, b| text(a).cmp(&text(b)));
         spans.dedup_by(|later, kept| {
             let same = text(later) == text(kept);
             kept.came |= same && later.came;
             same
         });
         // alloc: `Done::Changed`'s payload, once, as long as the names it can hold.
-        let mut files = Vec::with_capacity(spans.len());
+        let mut files = Vec::with_capacity(spans.len().min(BUFFER / 12));
         for span in spans.iter() {
-            let Some(named) = named(paths.root(), text(span)) else {
+            let Some(named) = text(span).and_then(|it| named(paths.root(), it)) else {
                 lost = true;
                 continue;
             };
@@ -158,7 +159,7 @@ impl Watching {
             files.push(named);
         }
         // What a walk added, or a short name made long, may be out of order.
-        if files.windows(2).any(|pair| pair[0] >= pair[1]) {
+        if files.windows(2).any(|pair| matches!(pair, [a, b] if a >= b)) {
             files.sort_unstable();
             files.dedup();
         }
@@ -200,19 +201,22 @@ fn is_dir(paths: &mut Paths, name: &FileName) -> bool {
 /// reused), to `each`. Whether changes were lost: where a record runs past the end or its
 /// name is not Unicode, the rest is.
 fn parse(bytes: &[u8], name: &mut String, mut each: impl FnMut(u32, &str)) -> bool {
-    let mut at = 0usize;
-    let u32_at =
-        |at: usize| bytes.get(at..at + 4).map(|it| u32::from_ne_bytes(it.try_into().unwrap()));
+    let mut rest = bytes;
     loop {
-        let (Some(next), Some(action), Some(len)) = (u32_at(at), u32_at(at + 4), u32_at(at + 8))
-        else {
+        let field = |at| super::word::<4>(rest, at).map(u32::from_ne_bytes);
+        let (Some(next), Some(action), Some(len)) = (field(0), field(4), field(8)) else {
             return true;
         };
-        let Some(wide) = bytes.get(at + 12..at + 12 + len as usize) else {
+        let (next, len) = (next.to_usize(), len.to_usize());
+        let Some(wide) = rest.get(12..).and_then(|tail| tail.get(..len)) else {
             return true;
         };
+        if len % 2 != 0 || (next != 0 && (next < 12 || len > next - 12)) {
+            return true;
+        }
         name.clear();
-        let units = wide.chunks_exact(2).map(|it| u16::from_ne_bytes([it[0], it[1]]));
+        let units = wide.iter().step_by(2).zip(wide.iter().skip(1).step_by(2))
+            .map(|(&lo, &hi)| u16::from_ne_bytes([lo, hi]));
         for unit in char::decode_utf16(units) {
             match unit {
                 Ok('\\') => name.push('/'),
@@ -224,7 +228,8 @@ fn parse(bytes: &[u8], name: &mut String, mut each: impl FnMut(u32, &str)) -> bo
         if next == 0 {
             return false;
         }
-        at += next as usize;
+        let Some(tail) = rest.get(next..) else { return true };
+        rest = tail;
     }
 }
 
@@ -234,27 +239,33 @@ fn long_name(path: &Path) -> Option<std::path::PathBuf> {
     let wide = sys::wide(path.as_os_str()).ok()?;
     // alloc: a short name made long, rare (above).
     let mut long = vec![0u16; 1024];
+    let room = u32::try_from(long.len()).ok()?;
     // SAFETY: a NUL-terminated path and a buffer of the length given.
-    let len = unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), long.len() as u32) };
-    let len = len as usize;
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), room) };
+    let len = len.to_usize();
     if len == 0 || len >= long.len() {
         return None;
     }
-    Some(std::ffi::OsString::from_wide(&long[..len]).into())
+    Some(std::ffi::OsString::from_wide(long.get(..len)?).into())
 }
 
 /// Every file and directory under `path` (named `name`) into `files`.
 fn walk(path: &Path, name: &FileName, files: &mut Vec<FileName>) -> io::Result<()> {
-    for entry in std::fs::read_dir(path)? {
+    let mut stack = vec![(std::fs::read_dir(path)?, name.clone())];
+    while let Some((entries, parent)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
         let entry = entry?;
-        // alloc: a directory come in, walked once (`take`).
+        // alloc: a directory come in, walked once.
         let Some(file) =
-            entry.file_name().to_str().and_then(|it| FileName::new(&format!("{name}/{it}")))
+            entry.file_name().to_str().and_then(|it| FileName::new(&format!("{parent}/{it}")))
         else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a name that is not Unicode"));
         };
         if entry.file_type()?.is_dir() {
-            walk(&entry.path(), &file, files)?;
+            stack.push((std::fs::read_dir(entry.path())?, file.clone()));
         }
         files.push(file);
     }
@@ -263,14 +274,15 @@ fn walk(path: &Path, name: &FileName, files: &mut Vec<FileName>) -> io::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FILE_ACTION_ADDED, parse};
 
     fn record(next: u32, action: u32, name: &str) -> Vec<u8> {
         let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_ne_bytes).collect();
         let mut bytes = Vec::new();
         bytes.extend(next.to_ne_bytes());
         bytes.extend(action.to_ne_bytes());
-        bytes.extend((wide.len() as u32).to_ne_bytes());
+        let Ok(len) = u32::try_from(wide.len()) else { panic!("watch name too long") };
+        bytes.extend(len.to_ne_bytes());
         bytes.extend(wide);
         while bytes.len() % 4 != 0 {
             bytes.push(0);
@@ -290,7 +302,7 @@ mod tests {
     fn records_are_read_to_their_end() {
         let first = record(0, FILE_ACTION_ADDED, "deep\\lib.rs");
         let mut bytes = record(0, 3, "keep");
-        let next = bytes.len() as u32;
+        let Ok(next) = u32::try_from(bytes.len()) else { panic!("watch record too long") };
         bytes.splice(0..4, next.to_ne_bytes());
         bytes.extend(first);
         let (records, lost) = records(&bytes);
@@ -313,7 +325,7 @@ mod tests {
     #[test]
     fn a_name_that_is_not_unicode_loses_the_rest() {
         let mut bytes = record(0, 3, "keep");
-        let next = bytes.len() as u32;
+        let Ok(next) = u32::try_from(bytes.len()) else { panic!("watch record too long") };
         bytes.splice(0..4, next.to_ne_bytes());
         let mut bad = record(0, 3, "x");
         bad[12..14].copy_from_slice(&0xD800u16.to_ne_bytes());

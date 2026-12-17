@@ -5,6 +5,7 @@
 mod tests;
 
 pub use blaze_blake3::{BLOCK_LEN, CHUNK_LEN, OUT_LEN};
+use blaze_int::Int;
 use blaze_blake3::{
     CHUNK_END, CHUNK_START, PARENT, ROOT, broadcast, bytes_of,
     lanes::{block_words, columns, rows_of},
@@ -55,15 +56,18 @@ pub fn derive_key_with(key: &ContextKey, material: &[u8]) -> [u8; 32] {
 /// Four scalar lanes on AArch64. AVX-512 short-input dispatch overrides the x86 width.
 pub(crate) const LANES: usize = if cfg!(target_arch = "aarch64") { 4 } else { 8 };
 
+pub(crate) const BLOCK_LEN_U32: u32 = blaze_int::Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN);
+
 type Cv = [u32; 8];
 
 /// A full vector of chunks or more. The optional extent header occupies part of
 /// block zero. No concatenation or scratch buffer proportional to the input.
 #[inline]
 pub(crate) fn tree(context: Option<&ContextKey>, prefix: &[u8], bytes: &[u8]) -> Option<[u8; 32]> {
-    let len = prefix.len() + bytes.len();
+    let len = prefix.len().checked_add(bytes.len())?;
     // Only AVX2 benefits from this transposed tree. Decode the key only on that path.
     if !cfg!(all(not(mblaze), target_arch = "x86_64"))
+        || prefix.len() > BLOCK_LEN
         || len < LANES * CHUNK_LEN
         || !blaze_blake3::cpu::has(blaze_blake3::cpu::Feature::Avx2)
     {
@@ -73,8 +77,7 @@ pub(crate) fn tree(context: Option<&ContextKey>, prefix: &[u8], bytes: &[u8]) ->
         Some(key) => (blaze_blake3::words_of(key), blaze_blake3::DERIVE_KEY_MATERIAL),
         None => (blaze_blake3::IV, 0),
     };
-    debug_assert!(prefix.len() <= BLOCK_LEN);
-    let root = subtree::<LANES>(&key, flags, prefix, bytes, 0, ROOT);
+    let root = subtree::<LANES>(&key, flags, prefix, bytes, 0, ROOT)?;
     Some(bytes_of(&root))
 }
 
@@ -83,37 +86,44 @@ pub(crate) fn tree(context: Option<&ContextKey>, prefix: &[u8], bytes: &[u8]) ->
 /// of the chunk count, and only the rightmost tail can need the stream engine.
 pub(crate) fn subtree<const N: usize>(
     key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8], counter: u64, root: u32,
-) -> Cv {
-    let len = prefix.len() + bytes.len();
+) -> Option<Cv> {
+    let len = prefix.len().checked_add(bytes.len())?;
     if len == N * CHUNK_LEN || len == 2 * N * CHUNK_LEN {
         return stripe::<N>(key, flags, prefix, bytes, counter, root);
     }
     if len < N * CHUNK_LEN {
-        debug_assert_eq!(root, 0);
+        if root != 0 {
+            return None;
+        }
         let mut tail = SubtreeHasher::new(key, flags, counter);
-        return tail.update(prefix).update(bytes).finalize_non_root();
+        return Some(tail.update(prefix).update(bytes).finalize_non_root());
     }
     let split = 1usize << (len - 1).ilog2();
-    let (left, right) = bytes.split_at(split - prefix.len());
-    let a = subtree::<N>(key, flags, prefix, left, counter, 0);
-    let b = subtree::<N>(key, flags, &[], right, counter + (split / CHUNK_LEN) as u64, 0);
-    parent(key, flags | root, a, b)
+    let offset = split.checked_sub(prefix.len())?;
+    let a = subtree::<N>(key, flags, prefix, bytes.get(..offset)?, counter, 0)?;
+    let next = counter.checked_add((split / CHUNK_LEN).widen_to::<u64>())?;
+    let b = subtree::<N>(key, flags, &[], bytes.get(offset..)?, next, 0)?;
+    Some(parent(key, flags | root, a, b))
 }
 
 fn parent(key: &Cv, flags: u32, left: Cv, right: Cv) -> Cv {
-    let block = [
-        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
-        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
-    ];
-    let output = blaze_blake3::compress(key, &block, 0, BLOCK_LEN as u32, flags | PARENT);
-    [output[0], output[1], output[2], output[3], output[4], output[5], output[6], output[7]]
+    let block = parent_words(left, right);
+    let [a, b, c, d, e, f, g, h, ..] =
+        blaze_blake3::compress(key, &block, 0, BLOCK_LEN_U32, flags | PARENT);
+    [a, b, c, d, e, f, g, h]
+}
+
+fn parent_words<T>(left: [T; 8], right: [T; 8]) -> [T; 16] {
+    let [a, b, c, d, e, f, g, h] = left;
+    let [i, j, k, l, m, n, o, p] = right;
+    [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
 }
 
 /// With two vectors, lane i of the first holds chunk 2i and lane i of the
 /// second holds chunk 2i+1. Their columns are already in parent message order.
 fn stripe<const N: usize>(
     key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8], counter: u64, root: u32,
-) -> Cv {
+) -> Option<Cv> {
     let step = (prefix.len() + bytes.len()) / (N * CHUNK_LEN);
     let initial = broadcast::<N>(key);
     let chunks = |odd: usize| {
@@ -123,36 +133,37 @@ fn stripe<const N: usize>(
         let mut tails = [[&[0u8; BLOCK_LEN]; N]; TRAILING];
         let mut lo = [0u32; N];
         let mut hi = [0u32; N];
-        for lane in 0..N {
+        for (lane, ((row, low), high)) in rows.iter_mut().zip(&mut lo).zip(&mut hi).enumerate() {
             let chunk = step * lane + odd;
-            let number = counter + chunk as u64;
-            lo[lane] = number as u32;
-            hi[lane] = (number >> 32) as u32;
-            let end = (chunk + 1) * CHUNK_LEN - prefix.len();
+            let number = counter.checked_add(chunk.widen_to::<u64>())?;
+            let [a, b, c, d, e, f, g, h] = number.to_le_bytes();
+            *low = u32::from_le_bytes([a, b, c, d]);
+            *high = u32::from_le_bytes([e, f, g, h]);
+            let end = ((chunk + 1) * CHUNK_LEN).checked_sub(prefix.len())?;
             let begin = end.saturating_sub(CHUNK_LEN);
-            let Some(data) = bytes.get(begin..end) else {
-                panic!("incomplete BLAKE3 stripe at chunk {chunk}");
-            };
+            let data = bytes.get(begin..end)?;
             let trailing = if chunk == 0 && !prefix.is_empty() {
-                let (head, rest) = data.split_at(BLOCK_LEN - prefix.len());
+                let take = BLOCK_LEN.checked_sub(prefix.len())?;
+                let head = data.get(..take)?;
                 let mut first = [0u8; BLOCK_LEN];
                 for (dst, src) in first.iter_mut().zip(prefix.iter().chain(head)) {
                     *dst = *src;
                 }
-                rows[lane] = block_words(&first);
-                rest
+                *row = block_words(&first);
+                data.get(take..)?
             } else {
-                let Some((head, rest)) = data.split_first_chunk::<BLOCK_LEN>() else {
-                    panic!("missing first block of BLAKE3 chunk {chunk}");
-                };
-                rows[lane] = block_words(head);
+                let (head, rest) = crate::split_prefix::<BLOCK_LEN>(data)?;
+                *row = block_words(head);
                 rest
             };
-            for (batch, block) in tails.iter_mut().zip(trailing.as_chunks::<BLOCK_LEN>().0) {
-                batch[lane] = block;
+            let mut remaining = trailing;
+            for batch in &mut tails {
+                let (block, rest) = crate::split_prefix::<BLOCK_LEN>(remaining)?;
+                *batch.get_mut(lane)? = block;
+                remaining = rest;
             }
         }
-        let full = [BLOCK_LEN as u32; N];
+        let full = [BLOCK_LEN_U32; N];
         let mut cv = compress(&initial, &columns(&rows), lo, hi, full, flags | CHUNK_START);
         for (index, batch) in tails.iter().enumerate() {
             for (row, &block) in rows.iter_mut().zip(batch) {
@@ -161,26 +172,25 @@ fn stripe<const N: usize>(
             let end = if index + 1 == TRAILING { CHUNK_END } else { 0 };
             cv = compress(&cv, &columns(&rows), lo, hi, full, flags | end);
         }
-        cv
+        Some(cv)
     };
-    let mut cv = chunks(0);
+    let mut cv = chunks(0)?;
     if step == 2 {
-        let right = chunks(1);
-        let message = [
-            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-            right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
-        ];
-        cv = compress(&initial, &message, [0; N], [0; N], [BLOCK_LEN as u32; N], flags | PARENT);
+        let right = chunks(1)?;
+        let message = parent_words(cv, right);
+        cv = compress(&initial, &message, [0; N], [0; N], [BLOCK_LEN_U32; N], flags | PARENT);
     }
     let mut nodes = rows_of(&cv);
     let mut count = N;
     while count > 2 {
         count /= 2;
         for i in 0..count {
-            nodes[i] = parent(key, flags, nodes[2 * i], nodes[2 * i + 1]);
+            let &[left, right, ..] = nodes.get(2 * i..)? else { return None };
+            *nodes.get_mut(i)? = parent(key, flags, left, right);
         }
     }
-    parent(key, flags | root, nodes[0], nodes[1])
+    let &[left, right, ..] = nodes.as_slice() else { return None };
+    Some(parent(key, flags | root, left, right))
 }
 
 /// The first eight words of each compression. Only AVX2 uses a specialized kernel here.
@@ -217,15 +227,15 @@ fn native_lanes_preserve_counter_carry_and_lengths() {
         let mut lengths = [0; N];
         for lane in 0..N {
             for row in &mut cv {
-                row[lane] ^= lane as u32;
+                row[lane] ^= lane.narrow_or_stop::<u32>();
             }
             for word in 0..16 {
-                words[word][lane] = ((word * N + lane) as u32).wrapping_mul(0x9e37_79b9);
+                words[word][lane] = (word * N + lane).narrow_or_stop::<u32>().wrapping_mul(0x9e37_79b9);
             }
-            counters[lane] = (1u64 << 32) - 2 + lane as u64;
-            low[lane] = counters[lane] as u32;
-            high[lane] = (counters[lane] >> 32) as u32;
-            lengths[lane] = 64 - 3 * lane as u32;
+            counters[lane] = (1u64 << 32) - 2 + lane.widen_to::<u64>();
+            low[lane] = counters[lane].truncate_to::<u32>();
+            high[lane] = (counters[lane] >> 32).truncate_to::<u32>();
+            lengths[lane] = 64 - 3 * lane.narrow_or_stop::<u32>();
         }
         let flags = blaze_blake3::CHUNK_END | blaze_blake3::DERIVE_KEY_MATERIAL;
         let result = compress(&cv, &words, low, high, lengths, flags);
@@ -262,20 +272,43 @@ mod native {
 
     const WIDTH: usize = 8;
 
-    // VPSHUFB indexes within each 128-bit half. Byte zero is the low byte.
-    macro_rules! rotate {
-        ($x:expr, 16) => {{
-            let mask = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
-            _mm256_shuffle_epi8($x, _mm256_broadcastsi128_si256(mask))
-        }};
-        ($x:expr, 8) => {{
-            let mask = _mm_setr_epi8(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
-            _mm256_shuffle_epi8($x, _mm256_broadcastsi128_si256(mask))
-        }};
-        ($x:expr, $r:literal) => {{
-            let x = $x;
-            _mm256_or_si256(_mm256_srli_epi32::<$r>(x), _mm256_slli_epi32::<{ 32 - $r }>(x))
-        }};
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mix(a: &mut Word, b: &mut Word, c: &mut Word, d: &mut Word, x: Word, y: Word) {
+        // VPSHUFB indexes within each 128-bit half. Byte zero is the low byte.
+        let rot16 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+        let rot8 = _mm_setr_epi8(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+        *a = add(add(*a, *b), x);
+        *d = _mm256_shuffle_epi8(xor(*d, *a), _mm256_broadcastsi128_si256(rot16));
+        *c = add(*c, *d);
+        let bc = xor(*b, *c);
+        *b = _mm256_or_si256(_mm256_srli_epi32::<12>(bc), _mm256_slli_epi32::<20>(bc));
+        *a = add(add(*a, *b), y);
+        *d = _mm256_shuffle_epi8(xor(*d, *a), _mm256_broadcastsi128_si256(rot8));
+        *c = add(*c, *d);
+        let bc = xor(*b, *c);
+        *b = _mm256_or_si256(_mm256_srli_epi32::<7>(bc), _mm256_slli_epi32::<25>(bc));
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn round<const R: usize>(state: &mut [Word; 16], m: &[Word; 16]) {
+        // Constant indices keep the permutation out of the register data path.
+        let [i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15] =
+            const { permutation(R) };
+        let word = |index: usize| match m.get(index) {
+            Some(&value) => value,
+            None => panic!("invalid BLAKE3 message index {index} in round {R}"),
+        };
+        let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] = state;
+        mix(s0, s4, s8, s12, word(i0), word(i1));
+        mix(s1, s5, s9, s13, word(i2), word(i3));
+        mix(s2, s6, s10, s14, word(i4), word(i5));
+        mix(s3, s7, s11, s15, word(i6), word(i7));
+        mix(s0, s5, s10, s15, word(i8), word(i9));
+        mix(s1, s6, s11, s12, word(i10), word(i11));
+        mix(s2, s7, s8, s13, word(i12), word(i13));
+        mix(s3, s4, s9, s14, word(i14), word(i15));
     }
 
     #[inline]
@@ -292,59 +325,35 @@ mod native {
         // are identity swizzles and need no runtime slice length checks.
         let load = |words: &[u32; N]| Word::from(Simd::<u32, N>::from_array(*words).resize::<WIDTH>(0));
         let splat = |word| Word::from(Simd::<u32, WIDTH>::splat(word));
-        let m = [
-            load(&message[0]), load(&message[1]), load(&message[2]), load(&message[3]),
-            load(&message[4]), load(&message[5]), load(&message[6]), load(&message[7]),
-            load(&message[8]), load(&message[9]), load(&message[10]), load(&message[11]),
-            load(&message[12]), load(&message[13]), load(&message[14]), load(&message[15]),
-        ];
-        let mut s = [
-            load(&cv[0]), load(&cv[1]), load(&cv[2]), load(&cv[3]),
-            load(&cv[4]), load(&cv[5]), load(&cv[6]), load(&cv[7]),
-            splat(IV[0]), splat(IV[1]), splat(IV[2]), splat(IV[3]),
+        let m = message.map(|words| load(&words));
+        let [a, b, c, d, e, f, g, h] = cv.map(|words| load(&words));
+        let [i, j, k, l, ..] = IV;
+        let mut state = [
+            a, b, c, d, e, f, g, h,
+            splat(i), splat(j), splat(k), splat(l),
             load(&low), load(&high), load(&len), splat(flags),
         ];
-        macro_rules! g {
-            ($a:literal, $b:literal, $c:literal, $d:literal, $x:expr, $y:expr) => {{
-                s[$a] = add(add(s[$a], s[$b]), $x);
-                s[$d] = rotate!(xor(s[$d], s[$a]), 16);
-                s[$c] = add(s[$c], s[$d]);
-                s[$b] = rotate!(xor(s[$b], s[$c]), 12);
-                s[$a] = add(add(s[$a], s[$b]), $y);
-                s[$d] = rotate!(xor(s[$d], s[$a]), 8);
-                s[$c] = add(s[$c], s[$d]);
-                s[$b] = rotate!(xor(s[$b], s[$c]), 7);
-            }};
-        }
-        // Constant indices keep the permutation out of the register data path.
-        macro_rules! round {
-            ($order:expr) => {{
-                const T: [usize; 16] = $order;
-                g!(0, 4, 8, 12, m[T[0]], m[T[1]]);
-                g!(1, 5, 9, 13, m[T[2]], m[T[3]]);
-                g!(2, 6, 10, 14, m[T[4]], m[T[5]]);
-                g!(3, 7, 11, 15, m[T[6]], m[T[7]]);
-                g!(0, 5, 10, 15, m[T[8]], m[T[9]]);
-                g!(1, 6, 11, 12, m[T[10]], m[T[11]]);
-                g!(2, 7, 8, 13, m[T[12]], m[T[13]]);
-                g!(3, 4, 9, 14, m[T[14]], m[T[15]]);
-            }};
-        }
-        round!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-        round!(SCHEDULE);
-        round!(permutation(2));
-        round!(permutation(3));
-        round!(permutation(4));
-        round!(permutation(5));
-        round!(permutation(6));
+        round::<0>(&mut state, &m);
+        round::<1>(&mut state, &m);
+        round::<2>(&mut state, &m);
+        round::<3>(&mut state, &m);
+        round::<4>(&mut state, &m);
+        round::<5>(&mut state, &m);
+        round::<6>(&mut state, &m);
+        let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] = state;
         let mut out = [[0; N]; 8];
-        for i in 0..8 {
-            out[i] = Simd::<u32, WIDTH>::from(xor(s[i], s[i + 8])).resize::<N>(0).to_array();
+        let left = [s0, s1, s2, s3, s4, s5, s6, s7];
+        let right = [s8, s9, s10, s11, s12, s13, s14, s15];
+        for ((dst, left), right) in out.iter_mut().zip(left).zip(right) {
+            *dst = Simd::<u32, WIDTH>::from(xor(left, right)).resize::<N>(0).to_array();
         }
         out
     }
 
     const fn permutation(mut round: usize) -> [usize; 16] {
+        if round == 0 {
+            return [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        }
         let mut order = SCHEDULE;
         while round > 1 {
             let prev = order;
@@ -371,7 +380,7 @@ pub use blaze_blake3::{
     finalize_subtrees_on, finalize_subtrees_with,
 };
 
-/// [`crate::ContentId::of_many_in`]'s way through what [`crate::many`]'s last blocks don't
+/// [`crate::ContentId::of_many_into`]'s way through what [`crate::many`]'s last blocks don't
 /// cover: every block of a one-chunk input before its last in [`crate::many::leading_lanes`],
 /// a lane each, and an input longer than a chunk through [`derive_key_with`].
 #[cfg(feature = "radix")]
@@ -384,7 +393,7 @@ impl crate::many::Leading for Many {
         inputs: &[&[u8]],
         members: &[u32],
         blocks: usize,
-        cvs: &mut blaze_own::Vec<[u32; 8], impl core::alloc::Allocator>,
+        cvs: &mut [[u32; 8]],
     ) {
         crate::many::leading_lanes(key, inputs, members, blocks, cvs);
     }

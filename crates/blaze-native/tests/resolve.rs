@@ -82,6 +82,29 @@ fn cross_archive_pull() {
     assert!(plan.imports.is_empty());
 }
 
+#[test]
+fn lazy_weak_winner_follows_pull_order_and_commons_merge_independent_maxima() {
+    let first = macho(&[Sym::WeakDef("_w"), Sym::Common("_c", 32, 2)]);
+    let second = macho(&[Sym::WeakDef("_w"), Sym::Common("_c", 8, 4), Sym::Def("_other")]);
+    let one = archive(&[("one.o", &first)]);
+    let two = archive(&[("two.o", &second)]);
+    let inputs = [
+        Input { from: origin("one"), bytes: &one, kind: InputKind::Archive { whole: false } },
+        Input { from: origin("two"), bytes: &two, kind: InputKind::Archive { whole: false } },
+    ];
+    let roots: [&[u8]; 2] = [b"_w", b"_other"];
+    let both = run(&inputs, &roots, &[]).expect("pull both members");
+    assert_eq!(both.objects.len(), 2);
+    assert_eq!(both.objects.first().map(|p| p.input), Some(0));
+    assert_eq!(resolution_of(&both, b"_w"), Some(Resolution::Defined { object: 0, symbol: 0 }));
+    assert_eq!(resolution_of(&both, b"_c"), Some(Resolution::Common { object: 0, symbol: 1, size: 32, align_log2: 4 }));
+
+    let reversed: [&[u8]; 2] = [b"_other", b"_w"];
+    let only_second = run(&inputs, &reversed, &[]).expect("weak definition already available");
+    assert_eq!(only_second.objects.len(), 1);
+    assert_eq!(only_second.objects.first().map(|p| p.input), Some(1));
+}
+
 /// Two strong definitions of one name in pulled members are an error (lld and ld64: "duplicate
 /// symbol"). `_f` is pulled from the first archive; `_g` pulls the second archive's member, which
 /// also defines `_f` strongly. Prints `Duplicate { name: [95, 102], .. }`.
@@ -159,7 +182,7 @@ fn weak_undefined_is_weak_import() {
 /// order. Prints `pulled [(0, 0), (0, 1), (0, 2)]`.
 #[test]
 fn whole_archive_pulls_all() {
-    let m0 = macho(&[Sym::Def("_a")]);
+    let m0 = macho(&[Sym::Def("_a"), Sym::WeakDef("_b")]);
     let m1 = macho(&[Sym::Def("_b")]);
     let m2 = macho(&[Sym::Common("_c", 16, 3)]);
     let lib = archive(&[("m0.o", &m0), ("m1.o", &m1), ("m2.o", &m2)]);
@@ -167,6 +190,7 @@ fn whole_archive_pulls_all() {
     let plan = run(&inputs, &[], &[]).expect("resolves");
     println!("pulled {:?}", pulled(&plan));
     assert_eq!(pulled(&plan), vec![(0, 0), (0, 1), (0, 2)]);
+    assert_eq!(resolution_of(&plan, b"_b"), Some(Resolution::Defined { object: 1, symbol: 0 }));
     assert_eq!(resolution_of(&plan, b"_c"), Some(Resolution::Common { object: 2, symbol: 0, size: 16, align_log2: 3 }));
 }
 
@@ -191,14 +215,14 @@ fn install_names() {
     assert_eq!((linked.library(), linked.platform()), (foundation, MAC));
     match source(MAC, Library { kind: LibraryKind::Dylib, name: "c++" }) {
         Ok(Source::Stub(at)) => assert_eq!(format!("{at}"), "usr/lib/libc++.tbd"),
-        other => panic!("`c++` is named by its stub: {other:?}"),
+        other @ (Ok(Source::Linked(_)) | Err(_)) => panic!("`c++` is named by its stub: {other:?}"),
     }
     let bad = Library { kind: LibraryKind::Framework, name: "../x" };
     assert_eq!(source(MAC, bad), Err(LibraryError::Name { kind: LibraryKind::Framework, name: "../x" }));
 
     match source(LINUX, Library { kind: LibraryKind::Dylib, name: "c" }) {
         Ok(Source::Linked(c)) => assert_eq!(c.install(), "libc.so.6"),
-        other => panic!("`c` is glibc's: {other:?}"),
+        other @ (Ok(Source::Stub(_)) | Err(_)) => panic!("`c` is glibc's: {other:?}"),
     }
     assert!(matches!(source(LINUX, Library { kind: LibraryKind::Dylib, name: "stdc++" }), Err(LibraryError::Undecided { .. })));
     assert_eq!(source(LINUX, foundation), Err(LibraryError::FrameworkOffMac { name: "Foundation" }));

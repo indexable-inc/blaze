@@ -4,6 +4,15 @@
 
 use blaze_math::pow;
 
+use crate::brdf::unit;
+
+/// Reject non-finite samples as missing light. Keep finite HDR in the
+/// framebuffer's f32 range, with headroom for products in f64.
+#[inline]
+pub(crate) fn radiance(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, f64::from(f32::MAX)) } else { 0.0 }
+}
+
 /// Tone-mapping operator applied to linear HDR radiance before sRGB display encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToneMap {
@@ -27,7 +36,7 @@ pub fn srgb_to_linear_u8(u: u8) -> f64 {
 /// Deterministic sRGB `[0, 1]` to linear `[0, 1]`.
 #[inline]
 pub fn srgb_to_linear(c: f64) -> f64 {
-    let c = c.clamp(0.0, 1.0);
+    let c = unit(c);
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -38,7 +47,7 @@ pub fn srgb_to_linear(c: f64) -> f64 {
 /// Deterministic linear `[0, 1]` to sRGB `[0, 1]`.
 #[inline]
 pub fn linear_to_srgb(c: f64) -> f64 {
-    let c = c.clamp(0.0, 1.0);
+    let c = unit(c);
     if c <= 0.0031308 {
         c * 12.92
     } else {
@@ -49,18 +58,21 @@ pub fn linear_to_srgb(c: f64) -> f64 {
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.
 #[inline]
 pub fn quantize_u8(v: f64) -> u8 {
-    let scaled = core::f64::math::round_ties_even(v.clamp(0.0, 1.0) * 255.0);
-    scaled.clamp(0.0, 255.0) as u8
+    if !v.is_finite() {
+        return 0;
+    }
+    let scaled = core::f64::math::round_ties_even(unit(v) * 255.0);
+    u8::try_from(crate::trunc_i64(scaled)).unwrap_or(u8::MAX)
 }
 
 /// Apply exposure (`rgb * exposure`) and tone mapping, returning display-ready linear `[0, 1]`
 /// (ready for `linear_to_srgb`).
 pub fn apply_tonemap(rgb: [f64; 3], exposure: f64, mode: ToneMap) -> [f64; 3] {
-    let e = exposure.max(0.0);
-    let c = [rgb[0].max(0.0) * e, rgb[1].max(0.0) * e, rgb[2].max(0.0) * e];
+    let e = radiance(exposure);
+    let c = rgb.map(|channel| radiance(channel) * e);
     match mode {
-        ToneMap::Linear => [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)],
-        ToneMap::Aces => [aces_channel(c[0]), aces_channel(c[1]), aces_channel(c[2])],
+        ToneMap::Linear => c.map(|v| v.clamp(0.0, 1.0)),
+        ToneMap::Aces => c.map(aces_channel),
         ToneMap::AgX => agx_transform(c, false),
         ToneMap::AgXPunchy => agx_transform(c, true),
     }
@@ -79,9 +91,10 @@ fn aces_channel(x: f64) -> f64 {
 /// AgX core (Troy Sobotka / Benjamin Wrensch minimal GLSL reference, exact in f64).
 fn agx_transform(rgb: [f64; 3], punchy: bool) -> [f64; 3] {
     // Inset matrix (sRGB linear -> AgX working space).
-    let r = 0.842479062253094 * rgb[0] + 0.0784335999999992 * rgb[1] + 0.0792237451477643 * rgb[2];
-    let g = 0.0423282422610123 * rgb[0] + 0.878468636469772 * rgb[1] + 0.0791661274605434 * rgb[2];
-    let b = 0.0423756549057051 * rgb[0] + 0.0784336 * rgb[1] + 0.879142973793104 * rgb[2];
+    let [red, green, blue] = rgb;
+    let r = 0.842479062253094 * red + 0.0784335999999992 * green + 0.0792237451477643 * blue;
+    let g = 0.0423282422610123 * red + 0.878468636469772 * green + 0.0791661274605434 * blue;
+    let b = 0.0423756549057051 * red + 0.0784336 * green + 0.879142973793104 * blue;
 
     const MIN_EV: f64 = -12.47393;
     const MAX_EV: f64 = 4.026069;
@@ -98,9 +111,9 @@ fn agx_transform(rgb: [f64; 3], punchy: bool) -> [f64; 3] {
     let eb = encode(b);
 
     // Outset matrix (AgX working space -> display sRGB-encoded space).
-    let mut or = (1.19687900512017 * er - 0.0528968517574562 * eg - 0.0529716355144438 * eb).clamp(0.0, 1.0);
-    let mut og = (-0.0980208811401368 * er + 1.15190312990417 * eg - 0.0980434501171241 * eb).clamp(0.0, 1.0);
-    let mut ob = (-0.0990297440797205 * er - 0.0989611768448433 * eg + 1.15107367264116 * eb).clamp(0.0, 1.0);
+    let mut or = (1.19687900512017 * er - 0.0980208811401368 * eg - 0.0990297440797205 * eb).clamp(0.0, 1.0);
+    let mut og = (-0.0528968517574562 * er + 1.15190312990417 * eg - 0.0989611768448433 * eb).clamp(0.0, 1.0);
+    let mut ob = (-0.0529716355144438 * er - 0.0980434501171241 * eg + 1.15107367264116 * eb).clamp(0.0, 1.0);
 
     if punchy {
         // Gentle punchy look (power 1.18 + 1.12 luma saturation).

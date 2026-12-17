@@ -51,7 +51,8 @@
 //! mark), so a move out of it is refused (E0508; blaze-flow moves.rs `move_out`).
 
 use blaze_flow::flow::{Block, BorrowKind, Local, Place, Proj, StmtKind};
-use blaze_own::Vec;
+use blaze_flow::ScratchVec;
+use blaze_own::{Alloc, BTreeSet, cap::Vec};
 use blaze_typeck::{ExprId, List, Mutbl, Name, PNode, Pat, PatId};
 use core::alloc::Allocator;
 
@@ -90,60 +91,99 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// first binding `PatId` of the same name within the same enclosing outermost `Pat::Or`
     /// (pre-order, left to right). Bindings outside any `Pat::Or` (such as synthetic
     /// temporaries in a destructuring assignment `(a, b) = expr`) are never aliased.
-    pub(crate) fn first_binds(&self, root: PatId, out: &mut Vec<(PatId, PatId), A>) -> Result<(), Refusal> {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
+    /// Returns the subpatterns containing bindings and those proving zero reference
+    /// peels in move mode. An immutable by-value binding with local type equal to
+    /// its pattern type proves no peel up to the nearest explicit reference pattern,
+    /// which resets the default binding mode.
+    pub(crate) fn first_binds(
+        &self,
+        root: PatId,
+        out: &mut Vec<(PatId, PatId, usize)>,
+    ) -> Result<(BTreeSet<PatId, A>, BTreeSet<PatId, A>), Refusal> using alloc: Alloc<'_> {
+        struct Subtree {
+            pat: PatId,
+            siblings: usize,
+            binds: bool,
+            no_peel: bool,
+            explicit_ref: bool,
+        }
+        let mut todo: ScratchVec<PatId, A> = ScratchVec::new_in(self.alloc);
+        let mut binds = BTreeSet::new_in(self.alloc);
+        let mut no_peel = BTreeSet::new_in(self.alloc);
+        // A standalone binding has neither alternatives nor projections to index.
+        if matches!(self.pattern(root)?, Pat::Bind { sub: None, .. } | Pat::Wild) {
+            return Ok((binds, no_peel));
+        }
+        let mut pending: ScratchVec<Subtree, A> = ScratchVec::new_in(self.alloc);
         let mut firsts: blaze_own::BTreeMap<Name, PatId, A> = blaze_own::BTreeMap::new_in(self.alloc);
         // Pending siblings below this depth are outside the outermost or-pattern.
         let mut outside = None;
         let mut steps = 0usize;
-        let mut or_steps = 0usize;
         todo.push(root);
         while let Some(q) = todo.pop() {
-            if outside.is_none() {
-                steps += 1;
-                if steps > self.body.pats.len() + 1 {
-                    return self.refuse_pat(Form::Bound, root);
-                }
-            } else {
-                or_steps += 1;
-                if or_steps > self.body.pats.len() + 1 {
-                    return self.refuse_pat(Form::Bound, root);
-                }
+            steps += 1;
+            if steps > self.body.pats.len() {
+                return self.refuse_pat(Form::Bound, root);
             }
             let pat = self.pattern(q)?;
             if outside.is_none() && matches!(pat, Pat::Or { .. }) {
                 outside = Some(todo.len());
-                or_steps = 1;
             }
-            if outside.is_some() && let Pat::Bind { name, .. } = pat {
-                if let Some(&first) = firsts.get(&name) {
-                    out.push((q, first));
-                } else {
-                    firsts.insert(name, q);
+            let mut subtree = Subtree {
+                pat: q,
+                siblings: todo.len(),
+                binds: false,
+                no_peel: false,
+                explicit_ref: matches!(pat, Pat::Ref { .. }),
+            };
+            if let Pat::Bind { name, ann, .. } = pat {
+                subtree.binds = true;
+                subtree.no_peel = ann.by_ref.is_none() && !ann.mutable
+                    && self.binding_ty(q)?.ty == self.pattern_type(q)?;
+                if outside.is_some() {
+                    if let Some(&first) = firsts.get(&name) {
+                        out.push((q, first, steps));
+                    } else {
+                        firsts.insert(name, q);
+                    }
                 }
             }
             let start = todo.len();
             self.sub_pats(pat, &mut todo)?;
             todo.as_mut_slice()[start..].reverse();
+            pending.push(subtree);
+            // When only outside siblings remain, fold each completed subtree
+            // into its parent once, even along deeply nested field projections.
+            while pending.last().map_or(false, |s| s.siblings == todo.len()) {
+                let Some(done) = pending.pop() else { return self.refuse_pat(Form::Malformed, q) };
+                if done.binds {
+                    binds.insert(done.pat);
+                }
+                if done.no_peel {
+                    no_peel.insert(done.pat);
+                }
+                if let Some(parent) = pending.last_mut() {
+                    parent.binds |= done.binds;
+                    parent.no_peel |= done.no_peel && !parent.explicit_ref;
+                }
+            }
             if outside == Some(todo.len()) {
                 firsts.clear();
                 outside = None;
             }
         }
-        Ok(())
+        Ok((binds, no_peel))
     }
 
     /// The local binding `p` (of type `lt`) binds: its name's first binding's in the same
     /// or-pattern when an earlier alternative made it ([`Self::first_binds`]), else a new one.
-    pub(crate) fn binding_local(&mut self, p: PatId, lt: TyD, alias: &[(PatId, PatId)]) -> Result<Local, Refusal> {
+    pub(crate) fn binding_local(&mut self, p: PatId, lt: TyD, first: PatId) -> Result<Local, Refusal> {
         let root = self.body.root;
-        let first = alias.iter().find(|&&(at, _)| at == p).map_or(p, |&(_, f)| f);
-        if first != p
-            && let Some(l) = self.get_pat_local(first)
-        {
+        let previous = if first == p { None } else { self.get_pat_local(first) };
+        if let Some(l) = previous {
             // The alternatives agree on the type (rules/pat.rs checks each against the scrutinee
             // and unifies a name's bindings); a disagreement here is a malformed table.
-            let same = match self.local_ty.get(l as usize).map(|t| t.ty) {
+            let same = match self.local_ty.get(crate::index32(l)).map(|t| t.ty) {
                 Some(pt) if pt == lt.ty => true,
                 Some(pt) => self.same_up_to_alias(pt, lt.ty, root)?,
                 None => false,
@@ -166,7 +206,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
 
     /// Before guard `g`: the by-value binding `p` (of type `lt`, its place `place` of type `ty`)
     /// as a temporary `&lt` borrowing the place, and the guard's uses of `p` (by its first
-    /// binding in `alias`) as `*tmp`. For an or-pattern, every alternative borrows into the
+    /// binding `first`) as `*tmp`. For an or-pattern, every alternative borrows into the
     /// same `&lt` temporary created by the first alternative.
     #[expect(clippy::too_many_arguments, reason = "one guard binding's frame")]
     pub(crate) fn guard_ref_binding(
@@ -176,13 +216,12 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         ty: TyD,
         lt: TyD,
         g: ExprId,
-        alias: &[(PatId, PatId)],
+        first: PatId,
     ) -> Result<(), Refusal> {
         let root = self.body.root;
         if ty.wrap.is_some() || !self.same_up_to_alias(ty.ty, lt.ty, root)? {
             return self.refuse_pat(Form::BindingMode, p);
         }
-        let first = alias.iter().find(|&&(at, _)| at == p).map_or(p, |&(_, f)| f);
         if let Some((star, prev_lt)) = self.upvar_places.get(&first).copied() {
             if prev_lt.ty != lt.ty && !self.same_up_to_alias(prev_lt.ty, lt.ty, root)? {
                 return self.refuse_pat(Form::OrPatternBinding, p);
@@ -217,21 +256,17 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         place: Place,
         ty: TyD,
         mode: u8,
-        stack: &mut Vec<BindItem, A>,
+        stack: &mut ScratchVec<BindItem, A>,
+        binds: &BTreeSet<PatId, A>,
     ) -> Result<(), Refusal> {
         let body = self.body;
-        let list = body.pat_lists.get(alts.range()).unwrap_or(&[]);
-        let mut any = false;
-        for &a in list {
-            if self.binds(a)? {
-                any = true;
-                break;
-            }
-        }
-        if !any {
+        let Some(list) = Self::indexed_slice(body.pat_lists, alts) else {
+            return self.refuse_pat(Form::Malformed, p);
+        };
+        if !binds.contains(&p) {
             return Ok(());
         }
-        let mut blocks: Vec<Block, A> = Vec::with_capacity_in(list.len(), self.alloc);
+        let mut blocks: ScratchVec<Block, A> = ScratchVec::with_capacity_in(list.len(), self.alloc);
         for _ in list {
             blocks.push(self.b.block());
         }
@@ -244,10 +279,10 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         // The work list pops last first: alternative 1's start, its pattern, its goto, then
         // alternative 2's, .., then the join.
         stack.push(BindItem::Start(join));
-        for (i, &a) in list.iter().enumerate().rev() {
+        for (&a, &block) in list.iter().zip(blocks.iter()).rev() {
             stack.push(BindItem::Goto(join, p));
             stack.push(BindItem::Pat(a, place, ty, mode));
-            stack.push(BindItem::Start(blocks[i]));
+            stack.push(BindItem::Start(block));
         }
         Ok(())
     }
@@ -264,7 +299,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         place: Place,
         ty: TyD,
         mode: u8,
-        stack: &mut Vec<BindItem, A>,
+        stack: &mut ScratchVec<BindItem, A>,
+        binds: &BTreeSet<PatId, A>,
     ) -> Result<(), Refusal> {
         let root = self.body.root;
         let node = self.node(ty.ty, root)?;
@@ -273,19 +309,20 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         };
         let unsized_ = matches!(node, PNode::Slice(_));
         let body = self.body;
-        let es = body.pat_lists.get(elems.range()).unwrap_or(&[]);
+        let Some(es) = Self::indexed_slice(body.pat_lists, elems) else {
+            return self.refuse_pat(Form::Malformed, p);
+        };
         let Ok(n) = u32::try_from(es.len()) else {
             return self.refuse_pat(Form::Bound, p);
         };
-        if rest.is_some_and(|r| r >= n) {
+        if rest.map_or(false, |r| r >= n) {
             return self.refuse_pat(Form::Malformed, p);
         }
         let fixed = n - u32::from(rest.is_some());
-        for (j, &sp) in es.iter().enumerate() {
-            if !self.binds(sp)? {
+        for (j, &sp) in (0..n).zip(es.iter()) {
+            if !binds.contains(&sp) {
                 continue;
             }
-            let j = j as u32;
             let (proj, t) = match rest {
                 Some(r) if j == r => {
                     // `rest @ ..`: its type is the checker's (`[T; N - k]` or `[T]`).

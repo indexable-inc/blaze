@@ -28,6 +28,7 @@
  *     mblaze_intrinsics.h / mblaze_atomics.h / mblaze_os_shim.h with zero collisions.
  */
 
+#include "mblaze_sys_state.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

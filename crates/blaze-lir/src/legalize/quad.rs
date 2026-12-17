@@ -10,11 +10,15 @@
 //! (`to_gt_ge_cmp_result`); on aarch64 the result is `i32` (`CmpResult = i32`, "Aarch64 uses
 //! `int` rather than a pointer-sized value").
 
-use super::{LegalizeError, Out};
+use super::{
+    LegalizeError, Out,
+    half::{SignOp, SignWidth},
+};
 use crate::{
     Op, Ty,
+    arith::{FloatBinary, FloatOp, FloatUnary, float_op},
     flags::{FloatCond, IntCond},
-    ty::Scalar,
+    ty::FloatFormat,
 };
 
 /// A compiler_builtins routine for `f128` (and the `f16` conversions through it).
@@ -114,7 +118,33 @@ impl SoftFloat {
 
     /// Its bit in [`super::Legalized::routines`].
     pub const fn bit(self) -> u32 {
-        1 << self as u32
+        match self {
+            Self::AddTf3 => 1 << 0,
+            Self::SubTf3 => 1 << 1,
+            Self::MulTf3 => 1 << 2,
+            Self::DivTf3 => 1 << 3,
+            Self::ExtendHfTf2 => 1 << 4,
+            Self::TruncTfHf2 => 1 << 5,
+            Self::ExtendSfTf2 => 1 << 6,
+            Self::ExtendDfTf2 => 1 << 7,
+            Self::TruncTfSf2 => 1 << 8,
+            Self::TruncTfDf2 => 1 << 9,
+            Self::FixTfDi => 1 << 10,
+            Self::FixTfTi => 1 << 11,
+            Self::FixUnsTfDi => 1 << 12,
+            Self::FixUnsTfTi => 1 << 13,
+            Self::FloatDiTf => 1 << 14,
+            Self::FloatTiTf => 1 << 15,
+            Self::FloatUnDiTf => 1 << 16,
+            Self::FloatUnTiTf => 1 << 17,
+            Self::EqTf2 => 1 << 18,
+            Self::LtTf2 => 1 << 19,
+            Self::LeTf2 => 1 << 20,
+            Self::GtTf2 => 1 << 21,
+            Self::GeTf2 => 1 << 22,
+            Self::UnordTf2 => 1 << 23,
+            Self::FmodF128 => 1 << 24,
+        }
     }
 
     /// Its C signature as compiler_builtins declares it: parameters, then the one result.
@@ -151,8 +181,8 @@ const SIGN: u128 = 1 << 127;
 const BIAS: u128 = 16383;
 
 /// The bits of `2^k` as an `f128`.
-const fn power_of_two(k: u32) -> u128 {
-    (BIAS + k as u128) << 112
+fn power_of_two(k: u32) -> u128 {
+    (BIAS + u128::from(k)) << 112
 }
 
 impl Out<'_, '_, '_> {
@@ -167,76 +197,70 @@ impl Out<'_, '_, '_> {
         src: Ty,
         args: &[u32],
     ) -> Result<Option<u32>, LegalizeError> {
-        let value = match op {
-            Op::Fadd => self.routine(inst, SoftFloat::AddTf3, args)?,
-            Op::Fsub => self.routine(inst, SoftFloat::SubTf3, args)?,
-            Op::Fmul => self.routine(inst, SoftFloat::MulTf3, args)?,
-            Op::Fdiv => self.routine(inst, SoftFloat::DivTf3, args)?,
+        let Some(kind) = float_op(op) else { return Ok(None) };
+        let missing = || LegalizeError::Refused { inst, op, what: "missing floating-point operand" };
+        let first = || args.first().copied().ok_or_else(missing);
+        let second = || args.get(1).copied().ok_or_else(missing);
+        let value = match kind {
+            FloatOp::Binary(FloatBinary::Fadd) => self.routine(inst, SoftFloat::AddTf3, args)?,
+            FloatOp::Binary(FloatBinary::Fsub) => self.routine(inst, SoftFloat::SubTf3, args)?,
+            FloatOp::Binary(FloatBinary::Fmul) => self.routine(inst, SoftFloat::MulTf3, args)?,
+            FloatOp::Binary(FloatBinary::Fdiv) => self.routine(inst, SoftFloat::DivTf3, args)?,
+            FloatOp::Binary(FloatBinary::Frem) => self.routine(inst, SoftFloat::FmodF128, args)?,
             // "fused or not as the consumer finds faster" (op.rs, `Fmuladd`): not fused.
-            Op::Fmuladd => {
-                let product = self.routine(inst, SoftFloat::MulTf3, &args[..2])?;
-                self.routine(inst, SoftFloat::AddTf3, &[product, args[2]])?
+            FloatOp::Fmuladd => {
+                let product = self.routine(inst, SoftFloat::MulTf3, args.get(..2).ok_or_else(missing)?)?;
+                self.routine(inst, SoftFloat::AddTf3, &[product, *args.get(2).ok_or_else(missing)?])?
             }
-            Op::Fneg | Op::Fabs | Op::Fcopysign => self.quad_sign(op, args),
-            Op::Fcmp => self.compare(inst, cond, args)?,
-            Op::Fpext => {
-                let r = match src.elem() {
-                    Scalar::F16 => SoftFloat::ExtendHfTf2,
-                    Scalar::F32 => SoftFloat::ExtendSfTf2,
-                    Scalar::F64 => SoftFloat::ExtendDfTf2,
-                    _ => return Err(self.refuse(inst, "an `fpext` to `f128` from a type that is not a narrower float")),
+            FloatOp::Unary(FloatUnary::Fneg) => self.float_sign(SignWidth::Quad, SignOp::Neg, first()?),
+            FloatOp::Unary(FloatUnary::Fabs) => self.float_sign(SignWidth::Quad, SignOp::Abs, first()?),
+            FloatOp::Binary(FloatBinary::Fcopysign) => {
+                self.float_sign(SignWidth::Quad, SignOp::CopySign(second()?), first()?)
+            }
+            FloatOp::Fcmp => self.compare(inst, cond, args)?,
+            FloatOp::Fpext => {
+                let r = match src.elem().float_format() {
+                    Some(FloatFormat { bits: 16, .. }) => SoftFloat::ExtendHfTf2,
+                    Some(FloatFormat { bits: 32, .. }) => SoftFloat::ExtendSfTf2,
+                    Some(FloatFormat { bits: 64, .. }) => SoftFloat::ExtendDfTf2,
+                    Some(_) | None => {
+                        return Err(self.refuse(inst, "an `fpext` to `f128` from a type that is not a narrower float"));
+                    }
                 };
                 self.routine(inst, r, args)?
             }
-            Op::Fptrunc => {
-                let r = match ty.elem() {
-                    Scalar::F16 => SoftFloat::TruncTfHf2,
-                    Scalar::F32 => SoftFloat::TruncTfSf2,
-                    Scalar::F64 => SoftFloat::TruncTfDf2,
-                    _ => return Err(self.refuse(inst, "an `fptrunc` of `f128` to a type that is not a narrower float")),
+            FloatOp::Fptrunc => {
+                let r = match ty.elem().float_format() {
+                    Some(FloatFormat { bits: 16, .. }) => SoftFloat::TruncTfHf2,
+                    Some(FloatFormat { bits: 32, .. }) => SoftFloat::TruncTfSf2,
+                    Some(FloatFormat { bits: 64, .. }) => SoftFloat::TruncTfDf2,
+                    Some(_) | None => {
+                        return Err(self.refuse(inst, "an `fptrunc` of `f128` to a type that is not a narrower float"));
+                    }
                 };
                 self.routine(inst, r, args)?
             }
-            Op::FptoSi | Op::FptoUi => self.to_int(inst, op == Op::FptoSi, ty, args[0])?,
-            Op::SitoFp | Op::UitoFp => self.from_int(inst, op == Op::SitoFp, src, args[0])?,
-            Op::Frem => self.routine(inst, SoftFloat::FmodF128, args)?,
-            Op::Sqrt => return Err(self.refuse(inst, "an `f128` square root (no compiler_builtins routine; libm's `sqrtf128` is not bound)")),
-            Op::Fma => return Err(self.refuse(inst, "an `f128` fused multiply-add (no compiler_builtins routine; libm's `fmaf128` is not bound)")),
-            Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround => {
+            FloatOp::FptoSi | FloatOp::FptoUi => self.to_int(inst, op == Op::FptoSi, ty, first()?)?,
+            FloatOp::SitoFp | FloatOp::UitoFp => self.from_int(inst, op == Op::SitoFp, src, first()?)?,
+            FloatOp::Unary(FloatUnary::Sqrt) => {
+                return Err(self.refuse(inst, "an `f128` square root (no compiler_builtins routine; libm's `sqrtf128` is not bound)"));
+            }
+            FloatOp::Fma => {
+                return Err(self.refuse(inst, "an `f128` fused multiply-add (no compiler_builtins routine; libm's `fmaf128` is not bound)"));
+            }
+            FloatOp::Unary(
+                FloatUnary::Floor | FloatUnary::Ceil | FloatUnary::Ftrunc | FloatUnary::Nearest | FloatUnary::Fround,
+            ) => {
                 return Err(self.refuse(inst, "an `f128` rounding to an integer (no compiler_builtins routine; libm's is not bound)"));
             }
-            Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum => {
+            FloatOp::Binary(
+                FloatBinary::FminNum | FloatBinary::FmaxNum | FloatBinary::Fminimum | FloatBinary::Fmaximum,
+            ) => {
                 return Err(self.refuse(inst, "an `f128` minimum or maximum (no compiler_builtins routine; libm's is not bound)"));
             }
-            _ => return Ok(None),
+            FloatOp::Fconst | FloatOp::FconstWide | FloatOp::Bitcast => return Ok(None),
         };
         Ok(Some(value))
-    }
-
-    /// `fneg`, `fabs` and `fcopysign` of `f128` on its bits: they change the sign bit only
-    /// (IEEE 754-2019 5.5.1, "Sign bit operations": "only the sign bit" is affected, NaN
-    /// payloads kept), which an integer operation on the bits does exactly.
-    fn quad_sign(&mut self, op: Op, args: &[u32]) -> u32 {
-        let a = self.emit(Op::Bitcast, 0, Ty::I128, 0, &[args[0]]);
-        let bits = match op {
-            Op::Fneg => {
-                let sign = self.iconst(Ty::I128, SIGN);
-                self.emit(Op::Xor, 0, Ty::I128, 0, &[a, sign])
-            }
-            Op::Fabs => {
-                let magnitude = self.iconst(Ty::I128, !SIGN);
-                self.emit(Op::And, 0, Ty::I128, 0, &[a, magnitude])
-            }
-            _ => {
-                let b = self.emit(Op::Bitcast, 0, Ty::I128, 0, &[args[1]]);
-                let magnitude = self.iconst(Ty::I128, !SIGN);
-                let sign = self.iconst(Ty::I128, SIGN);
-                let kept = self.emit(Op::And, 0, Ty::I128, 0, &[a, magnitude]);
-                let taken = self.emit(Op::And, 0, Ty::I128, 0, &[b, sign]);
-                self.emit(Op::Or, 0, Ty::I128, 0, &[kept, taken])
-            }
-        };
-        self.emit(Op::Bitcast, 0, Ty::F128, 0, &[bits])
     }
 
     /// `fcmp cond a, b` of `f128`: the libgcc routines' results against 0 (the module).

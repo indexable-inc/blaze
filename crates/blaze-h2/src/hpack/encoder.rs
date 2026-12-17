@@ -57,6 +57,7 @@ impl<'a> Encoder<'a> {
     /// An encoder whose table is at most `own_max` bytes, starting at the RFC's default
     /// SETTINGS_HEADER_TABLE_SIZE (4096) until the peer's SETTINGS say otherwise.
     pub fn new(own_max: u32, strings: Strings, alloc: Alloc<'a>) -> Encoder<'a> {
+        let own_max = own_max.min(super::MAX_TABLE_SIZE);
         let start = own_max.min(4096);
         let mut encoder = Encoder {
             table: Table::new(Side::Encoder, 4096, alloc),
@@ -74,6 +75,7 @@ impl<'a> Encoder<'a> {
     /// An encoder whose table both ends already agree is `max` bytes, with no size update owed:
     /// the starting point of RFC 7541 Appendix C.5 and C.6 ("using a header table size of 256").
     pub fn agreed(max: u32, strings: Strings, alloc: Alloc<'a>) -> Encoder<'a> {
+        let max = max.min(super::MAX_TABLE_SIZE);
         Encoder { table: Table::new(Side::Encoder, max, alloc), own_max: max, pending_min: None, pending_final: None, strings }
     }
 
@@ -100,9 +102,7 @@ impl<'a> Encoder<'a> {
         out: &mut Vec<u8>,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         if let Some(last) = self.pending_final.take() {
-            if let Some(min) = self.pending_min.take()
-                && min < last
-            {
+            if let Some(min) = self.pending_min.take().filter(|&min| min < last) {
                 put_int(out, 0x20, 5, min)?;
             }
             put_int(out, 0x20, 5, last)?;
@@ -116,11 +116,11 @@ impl<'a> Encoder<'a> {
     fn field(&mut self, field: Field<'_>, out: &mut Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let (static_full, static_name) = find_static(field.name, field.value);
         let (dynamic_full, dynamic_name) = self.find_dynamic(field.name, field.value);
-        let name_index = static_name.or(dynamic_name.map(|i| i + STATIC_LEN));
+        let name_index = static_name.or(dynamic_name.and_then(|i| i.checked_add(STATIC_LEN)));
         if field.sensitive {
             return self.literal(0x10, 4, name_index, field, out);
         }
-        if let Some(index) = static_full.or(dynamic_full.map(|i| i + STATIC_LEN)) {
+        if let Some(index) = static_full.or(dynamic_full.and_then(|i| i.checked_add(STATIC_LEN))) {
             return put_int(out, 0x80, 7, index);
         }
         if entry_size(field.name, field.value) > u64::from(self.table.max()) {
@@ -156,11 +156,12 @@ impl<'a> Encoder<'a> {
             Strings::Huffman => true,
             Strings::Shorter => coded <= bytes.len(),
         };
+        let len = if use_huffman { coded } else { bytes.len() };
+        let length = crate::wire_len("HPACK string length", len)?;
+        put_int(out, if use_huffman { 0x80 } else { 0 }, 7, length)?;
         if use_huffman {
-            put_int(out, 0x80, 7, u32::try_from(coded).unwrap_or(u32::MAX))?;
             huffman::encode(bytes, out)
         } else {
-            put_int(out, 0x00, 7, u32::try_from(bytes.len()).unwrap_or(u32::MAX))?;
             out.try_extend_from_slice(bytes)
         }
     }

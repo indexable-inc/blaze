@@ -4,7 +4,9 @@
 
 use core::fmt;
 
-use blaze_text::{Put, Show, Shown, Writes};
+use blaze_math::Singular;
+use blaze_own::AllocFailure;
+use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
 use blaze_units::{Angle, Length};
 
 use crate::level::Level;
@@ -141,20 +143,19 @@ impl Name {
                 end -= 1;
             }
         }
-        bytes[..end].copy_from_slice(&text.as_bytes()[..end]);
-        let mut len = end;
-        if cut {
-            bytes[len..len + 3].copy_from_slice(b"...");
-            len += 3;
+        let suffix = if cut { "..." } else { "" };
+        let mut len = 0u8;
+        for (dst, byte) in bytes.iter_mut().zip(text.bytes().take(end).chain(suffix.bytes())) {
+            *dst = byte;
+            len += 1; // At most CAP = 48 bytes.
         }
-        // `len <= CAP = 48`, which fits a byte.
-        Name { bytes, len: len as u8 }
+        Name { bytes, len }
     }
 
     /// The text.
     pub fn as_str(&self) -> &str {
         // Built from a `str` cut at a character boundary and ASCII dots: always UTF-8.
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        core::str::from_utf8(self.bytes.get(..usize::from(self.len)).unwrap_or_default()).unwrap_or("")
     }
 }
 
@@ -210,6 +211,14 @@ pub enum CadError {
     Full { what: &'static str, most: u64 },
     /// A node id that is not this graph's.
     Foreign { id: u32 },
+    /// A graph or curve buffer could not be allocated.
+    Alloc(AllocFailure),
+}
+
+impl From<AllocFailure> for CadError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
 }
 
 impl CadError {
@@ -251,6 +260,9 @@ impl Show for CadError {
             CadError::Full { what, most } => {
                 out.str("the graph's ").str(what).str(" table is full at ").int(*most).str(" (Limits)");
             }
+            CadError::Alloc(error) => {
+                out.str("CAD storage: ").put_display(error);
+            }
             CadError::Foreign { id } => {
                 out.str("node ").int(*id).str(" is not in this graph");
             }
@@ -261,6 +273,10 @@ impl Show for CadError {
 /// Why a compile was refused.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum CompileError {
+    /// A numeric result of lowering is outside the tape's domain.
+    NonFinite,
+    /// A pool or table would exceed the tape's index range.
+    StorageOverflow,
     /// A redistance node with no solved grid attached ([`crate::Graph::attach_grid`]).
     Unsolved { name: Option<Name> },
     /// The tape would pass [`crate::Limits::most_instrs`].
@@ -271,11 +287,33 @@ pub enum CompileError {
     Foreign { id: u32 },
     /// Choices made for another tape: `given` sites where the tape has `sites`.
     WrongChoices { sites: u64, given: u64 },
+    /// A lowered affine map has no finite inverse.
+    Singular(Singular),
+    /// A tape buffer could not be allocated.
+    Alloc(AllocFailure),
+}
+
+impl From<core::num::TryFromIntError> for CompileError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::StorageOverflow
+    }
 }
 
 impl Show for CompileError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            CompileError::Singular(error) => {
+                out.str("affine map has no finite inverse, determinant ").float(error.det);
+            }
+            CompileError::Alloc(error) => {
+                out.str("tape storage: ").put_display(error);
+            }
+            CompileError::NonFinite => {
+                out.str("field lowering produced a non-finite value");
+            }
+            CompileError::StorageOverflow => {
+                out.str("the tape's pool or table exceeds its index range");
+            }
             CompileError::Unsolved { name } => {
                 out.str("the redistance node");
                 if let Some(n) = name {
@@ -303,6 +341,8 @@ impl Show for CompileError {
 /// the tape is used: the reader trusts nothing but the schema digest it was built with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DecodeError {
+    /// A disallowed non-finite number begins at byte offset `at`.
+    NonFinite { at: u64 },
     /// The bytes end at `have` where `need` are needed.
     Short { need: u64, have: u64 },
     /// The first four bytes are not `BCFT`.
@@ -327,12 +367,20 @@ pub enum DecodeError {
     Trailing { extra: u64 },
     /// More values are live at once than registers ([`crate::Limits::most_registers`]).
     TooWide { most: u64 },
+    /// A tape buffer could not be allocated.
+    Alloc(AllocFailure),
 }
 
 impl Show for DecodeError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.str("tape bytes refused: ");
         match self {
+            DecodeError::Alloc(error) => {
+                out.str("tape storage: ").put_display(error);
+            }
+            DecodeError::NonFinite { at } => {
+                out.str("a non-finite value is invalid at byte ").int(*at);
+            }
             DecodeError::Short { need, have } => {
                 out.str("they end at byte ").int(*have).str(" where ").int(*need).str(" are needed");
             }
@@ -376,6 +424,10 @@ impl Show for DecodeError {
 /// Why an evaluation was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EvalError {
+    /// The scratch allocator rejected a buffer request.
+    Alloc(AllocFailure),
+    /// A coordinate, value or gradient is non-finite at sample `index`.
+    NonFinite { index: u64 },
     /// The coordinate and output slices differ in length.
     Lengths { x: u64, y: u64, z: u64, out: u64 },
     /// The coordinate, value, and gradient slices differ in length.
@@ -385,6 +437,12 @@ pub enum EvalError {
 impl Show for EvalError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            EvalError::Alloc(error) => {
+                out.str("field scratch: ").put_display(error);
+            }
+            EvalError::NonFinite { index } => {
+                out.str("field sample ").int(*index).str(" has a non-finite coordinate, value or gradient");
+            }
             EvalError::Lengths { x, y, z, out: o } => {
                 out.str("eval_points: x has ").int(*x).str(" values, y ").int(*y).str(", z ").int(*z).str(" and out ").int(*o);
                 out.str("; all four must be equal");
@@ -401,6 +459,8 @@ impl Show for EvalError {
 /// Why an inspection gave no answer.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum InspectError {
+    /// The scratch allocator rejected a buffer request.
+    Alloc(AllocFailure),
     /// The box or step budget ran out before the question was settled.
     Budget { what: &'static str, most: u64 },
     /// The tape's box is unbounded and no `within` box was given.
@@ -411,11 +471,16 @@ pub enum InspectError {
     Argument { arg: &'static str, value: f64, accepted: &'static str },
     /// Building a derived tape (a section) was refused.
     Compile(CompileError),
+    /// A field sample needed for inspection was refused.
+    Eval(EvalError),
 }
 
 impl Show for InspectError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            InspectError::Alloc(error) => {
+                out.str("field scratch: ").put_display(error);
+            }
             InspectError::Budget { what, most } => {
                 out.str(what).str(": the budget of ").int(*most).str(" ran out before the answer was settled");
             }
@@ -431,20 +496,49 @@ impl Show for InspectError {
             InspectError::Compile(e) => {
                 out.show(e);
             }
+            InspectError::Eval(e) => {
+                out.show(e);
+            }
         }
     }
 }
 
-macro_rules! show_errors {
-    ($($error:ident),+) => {$(
-        impl fmt::Display for $error {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(&Shown(self), f)
-            }
-        }
-
-        impl core::error::Error for $error {}
-    )+};
+impl fmt::Display for CadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
 }
 
-show_errors!(CadError, CompileError, DecodeError, EvalError, InspectError);
+impl core::error::Error for CadError {}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for CompileError {}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for DecodeError {}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for EvalError {}
+
+impl fmt::Display for InspectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for InspectError {}

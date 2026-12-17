@@ -17,7 +17,7 @@
 
 mod common;
 
-use common::guard_bytes;
+use common::{guard, guard_bytes};
 use blaze_export::native_dylib::{DylibError, FLAT_LOOKUP, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
@@ -58,72 +58,73 @@ fn put64(bytes: &mut [u8], at: u64, value: u64) {
 /// Two C functions (`_c_entry` at 0x4000, `_c_entry2` at 0x4004), one GOT cell bound to
 /// `_puts`, the descriptor, a data pointer to `_c_entry`, a data pointer to `_weak_hook + 8`,
 /// one Rust word, one initializer (`_c_entry2`), 16 bytes of zero fill; libraries c, z, m.
-fn image<'a>(word_pointer: bool) -> Image<'a> {
-    let a: Alloc<'a> = alloc();
-    let mut regions = blaze_own::Vec::new_in(a);
-    let rows: [(Region, u64, u64, u8); 12] = [
-        (Region::Text, 0x4000, 8, 2),
-        (Region::Const, 0x4008, 0, 0),
-        (Region::EhFrame, 0x4008, 0, 3),
-        (Region::UnwindInfo, 0x4008, 0, 2),
-        (Region::Got, 0x8000, 8, 3),
-        (Region::Data, 0xC000, 48, 3),
-        (Region::Words, 0xC030, 8, 3),
-        (Region::Inits, 0xC038, 8, 3),
-        (Region::ThreadVars, 0xC040, 0, 3),
-        (Region::ThreadData, 0xC040, 0, 0),
-        (Region::ThreadZero, 0xC040, 0, 0),
-        (Region::Zero, 0xC040, 16, 3),
-    ];
-    for (region, at, len, align_log2) in rows {
-        regions.push(Placed { region, at, len, align_log2 });
-    }
-    let mut bytes = blaze_own::Vec::new_in(a);
-    bytes.resize((0xC040 - START) as usize, 0);
-    put32(&mut bytes, 0x4000, RET);
-    put32(&mut bytes, 0x4004, RET);
-    // The descriptor (NATIVE.md 3.4): "BNL1", one word, one init, pad, word_at, init_at.
-    put32(&mut bytes, 0xC000, 0x424e_4c31);
-    put32(&mut bytes, 0xC004, 1);
-    put32(&mut bytes, 0xC008, 1);
-    put64(&mut bytes, 0xC010, 0xC030);
-    put64(&mut bytes, 0xC018, 0xC038);
-    let mut fixups = blaze_own::Vec::new_in(a);
-    fixups.push(Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } });
-    let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
-    fixups.push(Fixup { at: 0xC020, to: first });
-    fixups.push(Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } });
-    fixups.push(Fixup { at: 0xC038, to: FixTo::rebase(0x4004) });
-    let mut imports = blaze_own::Vec::new_in(a);
-    imports.push(Import { name: b"_puts", weak: false });
-    imports.push(Import { name: b"_weak_hook", weak: true });
-    let mut exports = blaze_own::Vec::new_in(a);
-    exports.push((b"___blaze_native_v1".as_slice(), 0xC000));
-    exports.push((b"_c_entry".as_slice(), 0x4000));
-    exports.push((b"_c_entry2".as_slice(), 0x4004));
-    let mut words = blaze_own::Vec::new_in(a);
-    words.push(b"_rust_six".as_slice());
-    let mut libraries = blaze_own::Vec::new_in(a);
-    libraries.push(mac_dylib("c", SYSTEM_STUB));
-    libraries.push(mac_dylib("z", Z_STUB));
-    libraries.push(mac_dylib("m", SYSTEM_STUB));
-    Image {
-        platform: Platform::MacosArm64,
-        regions,
-        bytes,
-        file_start: START,
-        end: 0xC050,
-        fixups,
-        tls: blaze_own::Vec::new_in(a),
-        imports,
-        exports,
-        words,
-        inits: 1,
-        descriptor_at: 0xC000,
-        libraries,
-        unwind: blaze_own::Vec::new_in(a),
-        frames: blaze_own::Vec::new_in(a),
-        eh_pointers: blaze_own::Vec::new_in(a),
+fn image<'a>(word_pointer: bool) -> common::TestGuard<Image<'a>> {
+    with alloc = alloc() {
+        let mut regions = cap::Vec::new();
+        let rows: [(Region, u64, u64, u8); 12] = [
+            (Region::Text, 0x4000, 8, 2),
+            (Region::Const, 0x4008, 0, 0),
+            (Region::EhFrame, 0x4008, 0, 3),
+            (Region::UnwindInfo, 0x4008, 0, 2),
+            (Region::Got, 0x8000, 8, 3),
+            (Region::Data, 0xC000, 48, 3),
+            (Region::Words, 0xC030, 8, 3),
+            (Region::Inits, 0xC038, 8, 3),
+            (Region::ThreadVars, 0xC040, 0, 3),
+            (Region::ThreadData, 0xC040, 0, 0),
+            (Region::ThreadZero, 0xC040, 0, 0),
+            (Region::Zero, 0xC040, 16, 3),
+        ];
+        for (region, at, len, align_log2) in rows {
+            regions.push(Placed { region, at, len, align_log2 });
+        }
+        let mut bytes = cap::Vec::new();
+        bytes.resize((0xC040 - START) as usize, 0);
+        put32(&mut bytes, 0x4000, RET);
+        put32(&mut bytes, 0x4004, RET);
+        // The descriptor (NATIVE.md 3.4): "BNL1", one word, one init, pad, word_at, init_at.
+        put32(&mut bytes, 0xC000, 0x424e_4c31);
+        put32(&mut bytes, 0xC004, 1);
+        put32(&mut bytes, 0xC008, 1);
+        put64(&mut bytes, 0xC010, 0xC030);
+        put64(&mut bytes, 0xC018, 0xC038);
+        let mut fixups = cap::Vec::new();
+        fixups.push(Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } });
+        let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
+        fixups.push(Fixup { at: 0xC020, to: first });
+        fixups.push(Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } });
+        fixups.push(Fixup { at: 0xC038, to: FixTo::rebase(0x4004) });
+        let mut imports = cap::Vec::new();
+        imports.push(Import { name: b"_puts", weak: false });
+        imports.push(Import { name: b"_weak_hook", weak: true });
+        let mut exports = cap::Vec::new();
+        exports.push((b"___blaze_native_v1".as_slice(), 0xC000));
+        exports.push((b"_c_entry".as_slice(), 0x4000));
+        exports.push((b"_c_entry2".as_slice(), 0x4004));
+        let mut words = cap::Vec::new();
+        words.push(b"_rust_six".as_slice());
+        let mut libraries = cap::Vec::new();
+        libraries.push(mac_dylib("c", SYSTEM_STUB));
+        libraries.push(mac_dylib("z", Z_STUB));
+        libraries.push(mac_dylib("m", SYSTEM_STUB));
+        guard(Image {
+            platform: Platform::MacosArm64,
+            regions,
+            bytes,
+            file_start: START,
+            end: 0xC050,
+            fixups,
+            tls: cap::Vec::new(),
+            imports,
+            exports,
+            words,
+            inits: 1,
+            descriptor_at: 0xC000,
+            libraries,
+            unwind: cap::Vec::new(),
+            frames: cap::Vec::new(),
+            eh_pointers: cap::Vec::new(),
+        })
     }
 }
 
@@ -298,7 +299,7 @@ fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type(
     let with = |count: usize| {
         let mut img = image(false);
         for stub in &stubs[..count] {
-            img.libraries.push(mac_dylib("z", stub.as_str()));
+            with alloc = alloc() { img.libraries.push(mac_dylib("z", stub.as_str())) };
         }
         img
     };
@@ -310,7 +311,7 @@ fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type(
     let (mut at, mut loads, mut signature) = (32usize, cap::Vec::new(), None);
     for _ in 0..ncmds {
         let (cmd, size) = (u32_at(&file, at), u32_at(&file, at + 4) as usize);
-        assert!(size > 0 && size.is_multiple_of(8), "cmdsize {size} at {at:#x}");
+        assert!(size > 0 && size % 8 == 0, "cmdsize {size} at {at:#x}");
         if cmd == 0xc {
             with alloc = alloc { loads.push(cstr(&file, at + u32_at(&file, at + 8) as usize)) };
         }

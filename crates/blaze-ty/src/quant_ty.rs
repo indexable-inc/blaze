@@ -15,6 +15,8 @@
 
 use core::fmt;
 
+use blaze_int::Cast;
+
 use crate::ids::{FloatTy, IntTy, UintTy};
 
 /// An arbitrary-width integer primitive outside the standard byte widths (`8, 16, 32, 64, 128`).
@@ -91,20 +93,20 @@ impl SubByteInt {
         if digits.is_empty() || digits.len() > 3 || digits[0] == b'0' {
             return None;
         }
-        let mut bits: u16 = 0;
+        let mut bits: u8 = 0;
         for &d in digits {
             if !d.is_ascii_digit() {
                 return None;
             }
-            bits = bits * 10 + u16::from(d - b'0');
+            bits = bits.checked_mul(10)?.checked_add(d - b'0')?;
         }
-        let bits = u8::try_from(bits).ok()?;
         Self::new(bits, signed)
     }
 
     /// Exact logical bit width of values of this type.
     #[inline]
     pub const fn bit_width(self) -> u8 {
+        assert!(Self::is_valid_width(self.bits), "invalid arbitrary integer width");
         self.bits
     }
 
@@ -118,7 +120,7 @@ impl SubByteInt {
     /// for automatic bit-granularity packing inside `Soa<T>` columns.
     #[inline]
     pub const fn is_sub_byte(self) -> bool {
-        self.bits < 8
+        self.bits >= 1 && self.bits < 8
     }
 
     /// Number of elements packed per byte in a dense bit-packed column when `bits` divides `8`
@@ -147,25 +149,20 @@ impl SubByteInt {
     /// Smallest power-of-two machine container width in bits (`8, 16, 32, 64, 128`).
     #[inline]
     pub const fn storage_bits(self) -> u8 {
-        match self.bits {
+        match self.bit_width() {
             1..=8 => 8,
             9..=16 => 16,
             17..=32 => 32,
             33..=64 => 64,
-            _ => 128,
+            65..=127 => 128,
+            0 | 128..=255 => unreachable!(),
         }
     }
 
     /// Standalone ABI storage size in bytes (smallest power-of-two byte container: `1, 2, 4, 8, 16`).
     #[inline]
     pub const fn storage_bytes(self) -> u32 {
-        match self.bits {
-            1..=8 => 1,
-            9..=16 => 2,
-            17..=32 => 4,
-            33..=64 => 8,
-            _ => 16,
-        }
+        Cast::<u8, u32>::widen(self.storage_bits() / 8)
     }
 
     /// Standalone ABI alignment in bytes on 64-bit targets (equals [`Self::storage_bytes`]).
@@ -177,8 +174,9 @@ impl SubByteInt {
     /// Minimum representable value as `i128`: `0` for unsigned, `-2^(bits-1)` for signed.
     #[inline]
     pub const fn min_value(self) -> i128 {
+        let bits = self.bit_width();
         if self.signed {
-            -(1i128 << (self.bits - 1))
+            -(1i128 << (bits - 1))
         } else {
             0
         }
@@ -187,17 +185,15 @@ impl SubByteInt {
     /// Maximum representable value as `i128`: `2^bits - 1` for unsigned, `2^(bits-1) - 1` for signed.
     #[inline]
     pub const fn max_value(self) -> i128 {
-        if self.signed {
-            (1i128 << (self.bits - 1)) - 1
-        } else {
-            (1i128 << self.bits) - 1
-        }
+        // Form the mask unsigned so u127 never evaluates i128::MIN - 1.
+        let mask = self.bit_mask();
+        (if self.signed { mask >> 1 } else { mask }).cast_signed()
     }
 
     /// Low `bits`-wide mask `(1 << bits) - 1`.
     #[inline]
     pub const fn bit_mask(self) -> u128 {
-        (1u128 << self.bits) - 1
+        (1u128 << self.bit_width()) - 1
     }
 
     /// Unused niche bit patterns in the standalone container (`2^storage_bits - 2^bits`).
@@ -206,8 +202,8 @@ impl SubByteInt {
     /// `Option<u24>` stays 4 bytes.
     #[inline]
     pub const fn niche_count(self) -> u128 {
-        let valid = 1u128 << self.bits;
         let sb = self.storage_bits();
+        let valid = 1u128 << self.bits;
         if sb >= 128 {
             // 2^128 - 2^bits = (u128::MAX - valid) + 1
             (u128::MAX - valid) + 1
@@ -219,7 +215,7 @@ impl SubByteInt {
     /// Compact payload code stored in `blaze-ty::Tys` column `a`.
     #[inline]
     pub const fn code(self) -> u32 {
-        ((self.signed as u32) << 8) | (self.bits as u32)
+        u32::from_le_bytes([self.bit_width(), if self.signed { 1 } else { 0 }, 0, 0])
     }
 
     /// Decodes a [`Self::code`] payload back into a validated [`SubByteInt`].
@@ -229,7 +225,7 @@ impl SubByteInt {
             return None;
         }
         let signed = (code >> 8) != 0;
-        let bits = (code & 0xff) as u8;
+        let [bits, ..] = code.to_le_bytes();
         Self::new(bits, signed)
     }
 }
@@ -577,10 +573,7 @@ impl NumericTy {
             "f128" => Some(Self::Float(FloatTy::F128)),
             _ => {
                 if let Some(sf) = SmallFloat::from_name(name) {
-                    Some(match sf {
-                        SmallFloat::F16 => Self::Float(FloatTy::F16),
-                        other => Self::SmallFloat(other),
-                    })
+                    Some(Self::SmallFloat(sf).canonical())
                 } else {
                     SubByteInt::from_name(name).map(Self::SubByteInt)
                 }
@@ -593,7 +586,8 @@ impl NumericTy {
     pub const fn canonical(self) -> Self {
         match self {
             Self::SmallFloat(SmallFloat::F16) => Self::Float(FloatTy::F16),
-            other => other,
+            Self::Int(_) | Self::Uint(_) | Self::Float(_) | Self::SubByteInt(_)
+            | Self::SmallFloat(SmallFloat::Bf16 | SmallFloat::F8E4M3 | SmallFloat::F8E5M2) => self,
         }
     }
 
@@ -601,7 +595,10 @@ impl NumericTy {
     #[inline]
     pub const fn bit_width(self, ptr_bits: u8) -> u8 {
         match self {
-            Self::Int(IntTy::Isize) | Self::Uint(UintTy::Usize) => ptr_bits,
+            Self::Int(IntTy::Isize) | Self::Uint(UintTy::Usize) => {
+                assert!(matches!(ptr_bits, 8 | 16 | 32 | 64 | 128), "invalid pointer width");
+                ptr_bits
+            }
             Self::Int(IntTy::I8) | Self::Uint(UintTy::U8) => 8,
             Self::Int(IntTy::I16) | Self::Uint(UintTy::U16) | Self::Float(FloatTy::F16) => 16,
             Self::Int(IntTy::I32) | Self::Uint(UintTy::U32) | Self::Float(FloatTy::F32) => 32,
@@ -618,7 +615,7 @@ impl NumericTy {
         match self {
             Self::SubByteInt(sb) => sb.storage_bytes(),
             Self::SmallFloat(sf) => sf.storage_bytes(),
-            other => (other.bit_width(ptr_bits) as u32) / 8,
+            Self::Int(_) | Self::Uint(_) | Self::Float(_) => Cast::<u8, u32>::widen(self.bit_width(ptr_bits)) / 8,
         }
     }
 
@@ -632,7 +629,7 @@ impl NumericTy {
         match self {
             Self::Int(_) => Some((self.bit_width(ptr_bits), true)),
             Self::Uint(_) => Some((self.bit_width(ptr_bits), false)),
-            Self::SubByteInt(sb) => Some((sb.bits, sb.signed)),
+            Self::SubByteInt(sb) => Some((sb.bit_width(), sb.signed)),
             Self::Float(_) | Self::SmallFloat(_) => None,
         }
     }
@@ -650,6 +647,9 @@ impl NumericTy {
 pub const fn classify_cast(src: NumericTy, dst: NumericTy, ptr_bits: u8) -> CastKind {
     let src = src.canonical();
     let dst = dst.canonical();
+    // Validate public width fields even for identity casts.
+    let src_int = src.as_int_bits(ptr_bits);
+    let dst_int = dst.as_int_bits(ptr_bits);
     if matches!(
         (src, dst),
         (NumericTy::Int(a), NumericTy::Int(b)) if a.code() == b.code()
@@ -669,10 +669,11 @@ pub const fn classify_cast(src: NumericTy, dst: NumericTy, ptr_bits: u8) -> Cast
         return CastKind::Identity;
     }
 
-    match (src.as_int_bits(ptr_bits), dst.as_int_bits(ptr_bits)) {
+    match (src_int, dst_int) {
         (Some((sb, s_signed)), Some((db, d_signed))) => match (s_signed, d_signed) {
             (false, false) | (true, true) => {
-                if sb < db {
+                // usize/isize may have exactly the fixed-width destination's range.
+                if sb <= db {
                     CastKind::LosslessWiden
                 } else {
                     CastKind::ExplicitNarrow
@@ -697,7 +698,7 @@ pub const fn classify_cast(src: NumericTy, dst: NumericTy, ptr_bits: u8) -> Cast
                     CastKind::ExplicitFloatLossy
                 }
             } else {
-                CastKind::ExplicitFloatLossy
+                unreachable!()
             }
         }
         (Some((sb, s_signed)), None) => {
@@ -707,15 +708,15 @@ pub const fn classify_cast(src: NumericTy, dst: NumericTy, ptr_bits: u8) -> Cast
                 // Signed `i<sb>`: `-(2^(sb-1))` is a power of two (needs `sb - 1 <= max_exp`) and
                 // `2^(sb-1) - 1` needs `sb - 1 <= p`.
                 let sig_bits = df.frac_bits + 1;
-                let needed_sig = if s_signed { sb.saturating_sub(1) } else { sb };
-                let needed_exp = sb.saturating_sub(1) as i32;
+                let needed_sig = if s_signed { sb - 1 } else { sb };
+                let needed_exp = Cast::<u8, i32>::widen(sb - 1);
                 if needed_sig <= sig_bits && needed_exp <= df.max_exp {
                     CastKind::LosslessWiden
                 } else {
                     CastKind::ExplicitIntToFloat
                 }
             } else {
-                CastKind::ExplicitIntToFloat
+                unreachable!()
             }
         }
         (None, Some(_)) => CastKind::ExplicitFloatToInt,
@@ -727,7 +728,8 @@ mod tests {
     use blaze_own::testing::heap;
     use blaze_sim::{Config, check};
 
-    use super::*;
+    use super::{CastKind, NumericTy, SmallFloat, SubByteInt, classify_cast};
+    use crate::ids::{FloatTy, IntTy, UintTy};
     use crate::print::{DefaultNames, Out, print};
     use crate::tys::{TyKind, Tys};
 
@@ -736,6 +738,40 @@ mod tests {
         fn str(&mut self, s: &str) {
             assert!(self.0.try_push_str(s).is_ok(), "printed type exceeds buffer");
         }
+    }
+
+    #[test]
+    fn full_width_unsigned_max_and_niches() {
+        let Some(u127) = SubByteInt::unsigned(127) else { panic!("valid u127 rejected") };
+        assert_eq!(u127.max_value(), i128::MAX);
+        assert_eq!(u127.niche_count(), 1u128 << 127);
+        assert_eq!(SubByteInt::signed(127).map(SubByteInt::max_value), Some(i128::MAX >> 1));
+    }
+
+    #[test]
+    fn pointer_casts_follow_target_range() {
+        let word = NumericTy::Uint(UintTy::Usize);
+        let fixed = NumericTy::Uint(UintTy::U32);
+        assert_eq!(classify_cast(word, fixed, 32), CastKind::LosslessWiden);
+        assert_eq!(classify_cast(fixed, word, 32), CastKind::LosslessWiden);
+        assert_eq!(classify_cast(word, fixed, 64), CastKind::ExplicitNarrow);
+        assert_eq!(classify_cast(word, NumericTy::Int(IntTy::I32), 32), CastKind::ExplicitSignChange);
+        assert!(classify_cast(NumericTy::Int(IntTy::I64), NumericTy::Int(IntTy::Isize), 64).is_lossless());
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid pointer width")]
+    fn zero_width_pointer_cannot_widen_to_float() {
+        classify_cast(NumericTy::Uint(UintTy::Usize), NumericTy::Float(FloatTy::F32), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid arbitrary integer width")]
+    fn invalid_integer_cannot_get_identity_proof() {
+        let invalid = SubByteInt { bits: 0, signed: true };
+        assert!(!invalid.is_sub_byte());
+        let bad = NumericTy::SubByteInt(invalid);
+        classify_cast(bad, bad, 64);
     }
 
     #[test]
@@ -875,7 +911,9 @@ mod tests {
     fn sim_sub_byte_int_properties() {
         use blaze_sim::Broke;
         check(Config::cases(256), |t| -> Result<(), Broke> {
-            let bits = u8::try_from(t.range(1..128, "bits")).unwrap_or(1);
+            let width = t.range(1..128, "bits");
+            let bits = u8::try_from(width)
+                .map_err(|_| Broke::Oracle(std::format!("out-of-range width {width}")))?;
             let signed = t.coin("signed");
             if matches!(bits, 8 | 16 | 32 | 64) {
                 if SubByteInt::new(bits, signed).is_some() {

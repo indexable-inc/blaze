@@ -6,8 +6,7 @@
 //!   `NoMutableAlias`, `ValidBitPattern`, `CustomInvariant`), graduating from
 //!   [`UnsafeProofStatus::Unproven`] to [`UnsafeProofStatus::Proved`] via [`ProofKernel`] or
 //!   explicitly audited [`UnsafeProofStatus::TrustedAxiom`].
-//! - [`write_unproven_diagnostic`]: zero-`core::fmt`, zero-stored-allocator actionable diagnostic
-//!   builder emitting `"unproven unsafe obligation: ... — discharge with ProofWitness"`.
+//! - [`write_unproven_diagnostic`]: writes an actionable diagnostic without storing an allocator.
 //! - [`RefinementSpec`] & [`check_refinement`]: proves that an imperative / SIMD / `unsafe`
 //!   kernel matches a pure functional reference specification across bounded algebraic/interval
 //!   preconditions using `blaze-verify`'s existing unbounded inductive solver and [`ProofKernel`],
@@ -19,17 +18,19 @@
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith};
 
+use crate::ProofHint;
+use crate::hint::synthesize_proof_hint;
 use crate::ir::{
-    ExprId, Model, PredId, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
+    ExprId, IntSort, Model, PredId, ProveBudget, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
 };
 use crate::proof_db::{
-    BodyDigest, CertDigest, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert,
+    BodyDigest, CertDigest, DigestComponent, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert,
     ProofDb, ProofDbError, ProofKernel, ProofKey, ProofObligation, ProofWitness,
     RefinementWitnessData, SpecDigest, TaggedHasher, UnsafeDischargeWitnessData, rule_bits,
-    witness_tags,
+    domain_point_count, witness_tags,
 };
 use crate::solver::{
-    UnknownReason, Verdict, VerifiedProof, prove_pred, verify_contract,
+    ProofDigest, UnknownReason, Verdict, VerifiedProof, prove_pred, verify_contract,
 };
 use crate::vc::VcObligation;
 
@@ -96,7 +97,9 @@ impl UnsafeObligationKind {
     #[inline]
     pub const fn guidance(self) -> &'static str {
         match self {
-            UnsafeObligationKind::PtrInBounds => "prove 0 <= offset < len for dereferenced pointer",
+            UnsafeObligationKind::PtrInBounds => {
+                "prove live && 0 <= offset && offset + width <= len for dereferenced pointer"
+            }
             UnsafeObligationKind::PtrAligned => "prove address is aligned to target layout",
             UnsafeObligationKind::PtrNonNull => "prove pointer address is strictly non-zero",
             UnsafeObligationKind::NoMutableAlias => "prove disjointness of mutable references",
@@ -197,7 +200,31 @@ impl UnsafeObligation {
         proof_key: ProofKey,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<UnsafeDischargeOutcome<'id>, UnsafeProveError> {
-        let ob_digest = self.obligation_digest(ir).map_err(UnsafeProveError::IrError)?;
+        self.status = UnsafeProofStatus::Unproven;
+        // Hashing walks the predicate under the same arena cap as the solver.
+        // Exhaustion here is an open goal, before the kernel sees any witness.
+        let ob_digest = match self.obligation_digest(ir) {
+            Ok(digest) => digest,
+            Err(error @ VerifyError::StepBudgetExhausted { used, .. }) => {
+                let reason = UnknownReason::IrError(error);
+                let hint = synthesize_proof_hint(
+                    ir, self.precondition, reason, ProveBudget::from_limits(ir.limits(), 0),
+                    u64::from(used), 0, alloc,
+                );
+                return Ok(UnsafeDischargeOutcome::Unknown { reason, hint, steps_used: used });
+            }
+            Err(error) => return Err(UnsafeProveError::IrError(error)),
+        };
+        self.prove_goal(ir, proof_key, ob_digest, alloc)
+    }
+
+    fn prove_goal<'id>(
+        &mut self,
+        ir: &VerifyIr<'id>,
+        proof_key: ProofKey,
+        ob_digest: ObligationDigest,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<UnsafeDischargeOutcome<'id>, UnsafeProveError> {
         let verdict = prove_pred(ir, self.precondition, alloc);
         match verdict {
             Verdict::Proved(backing_proof) => {
@@ -224,8 +251,8 @@ impl UnsafeObligation {
             Verdict::Counterexample { model, steps_used, .. } => {
                 Ok(UnsafeDischargeOutcome::Counterexample { model, steps_used })
             }
-            Verdict::Unknown { reason, steps_used, .. } => {
-                Ok(UnsafeDischargeOutcome::Unknown { reason, steps_used })
+            Verdict::Unknown { reason, hint, steps_used, .. } => {
+                Ok(UnsafeDischargeOutcome::Unknown { reason, hint, steps_used })
             }
         }
     }
@@ -234,11 +261,42 @@ impl UnsafeObligation {
     /// [`ProofKernel::check_witness`], transitioning `self.status` to `Proved` on acceptance.
     pub fn discharge_with_witness(
         &mut self,
+        ir: &VerifyIr<'_>,
         obligation: &ProofObligation,
         witness: &ProofWitness,
     ) -> Result<ProofCert, UnsafeProveError> {
+        self.status = UnsafeProofStatus::Unproven;
         let cert = ProofKernel::check_witness(obligation, witness)
             .map_err(UnsafeProveError::KernelRejected)?;
+        // A witness and its own obligation can agree while describing a different goal.
+        let backing = ProofDigest::predicate(ir, self.precondition)
+            .map_err(UnsafeProveError::IrError)?;
+        match witness {
+            ProofWitness::BoundsWitness(data) if self.kind == UnsafeObligationKind::PtrInBounds => {
+                if data.solver_proof.map(|proof| proof.digest()) != Some(backing) {
+                    return Err(UnsafeProveError::KernelRejected(KernelReject::DigestMismatch {
+                        component: DigestComponent::BoundsSolver,
+                    }));
+                }
+            }
+            ProofWitness::UnsafeDischargeWitness(_) => {
+                let digest = self.obligation_digest(ir).map_err(UnsafeProveError::IrError)?;
+                if !cert.matches_unsafe_goal(digest, self.kind.required_rule_mask(), backing) {
+                    return Err(UnsafeProveError::KernelRejected(KernelReject::DigestMismatch {
+                        component: DigestComponent::UnsafeObligation,
+                    }));
+                }
+            }
+            ProofWitness::BoundsWitness(_)
+            | ProofWitness::InductiveInvariantWitness(_)
+            | ProofWitness::RefinementWitness(_)
+            | ProofWitness::SmtUnsatCoreWitness(_) => {
+                return Err(UnsafeProveError::KernelRejected(KernelReject::WitnessKindMismatch {
+                    expected_tag: witness_tags::UNSAFE_DISCHARGE,
+                    got_tag: witness.tag(),
+                }));
+            }
+        }
         self.status = UnsafeProofStatus::Proved { cert_digest: cert.cert_digest() };
         Ok(cert)
     }
@@ -249,7 +307,8 @@ impl UnsafeObligation {
         &mut self,
         reason: &str,
     ) -> Result<AxiomReasonDigest, UnsafeProveError> {
-        if reason.is_empty() {
+        if reason.trim().is_empty() {
+            self.status = UnsafeProofStatus::Unproven;
             return Err(UnsafeProveError::EmptyAxiomReason);
         }
         let digest = AxiomReasonDigest::from_reason(reason);
@@ -281,6 +340,7 @@ pub enum UnsafeDischargeOutcome<'id> {
     },
     Unknown {
         reason: UnknownReason,
+        hint: ProofHint,
         steps_used: u32,
     },
 }
@@ -312,7 +372,7 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for UnsafeDischargeOutcome<'id
 }
 
 /// Writes an actionable diagnostic message into `out` if `ob.status` is
-/// [`UnsafeProofStatus::Unproven`], using zero `core::fmt` and zero stored allocators.
+/// [`UnsafeProofStatus::Unproven`] without storing an allocator.
 ///
 /// Format:
 /// `"unproven unsafe obligation: <item_name> (+<span_offset>): <kind> (<guidance>) — discharge with ProofWitness"`
@@ -410,6 +470,7 @@ pub enum RefinementOutcome<'id> {
     Unknown {
         failing_vc: Option<VcObligation>,
         reason: UnknownReason,
+        hint: ProofHint,
         steps_used: u32,
     },
 }
@@ -459,13 +520,26 @@ pub fn check_refinement<'id>(
     spec: &RefinementSpec,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<RefinementOutcome<'id>, UnsafeProveError> {
-    if spec.domain_min > spec.domain_max {
+    let sort = ir.var_info(spec.domain_var).map_err(UnsafeProveError::IrError)?.sort;
+    if spec.domain_min > spec.domain_max
+        || !sort.contains(spec.domain_min)
+        || !sort.contains(spec.domain_max)
+    {
         return Err(UnsafeProveError::InvalidDomainRange {
             min: spec.domain_min,
             max: spec.domain_max,
         });
     }
 
+    ir.pred(spec.precondition).map_err(UnsafeProveError::IrError)?;
+    ir.expr(spec.spec_output).map_err(UnsafeProveError::IrError)?;
+    let body_digest = BodyDigest::from_ir_stmt(ir, spec.impl_body, alloc)
+        .map_err(UnsafeProveError::IrError)?;
+    if body_digest != spec.impl_digest {
+        return Err(UnsafeProveError::KernelRejected(KernelReject::DigestMismatch {
+            component: DigestComponent::RefinementImpl,
+        }));
+    }
     let dom_var_e = ir.var(spec.domain_var, alloc).map_err(UnsafeProveError::IrError)?;
     let dom_min_e = ir.const_int(spec.domain_min, alloc).map_err(UnsafeProveError::IrError)?;
     let dom_max_e = ir.const_int(spec.domain_max, alloc).map_err(UnsafeProveError::IrError)?;
@@ -475,10 +549,16 @@ pub fn check_refinement<'id>(
     let full_req = ir.and(spec.precondition, dom_guard, alloc).map_err(UnsafeProveError::IrError)?;
 
     let impl_out_e = ir.var(spec.impl_output_var, alloc).map_err(UnsafeProveError::IrError)?;
-    let ensures = ir.eq(impl_out_e, spec.spec_output, alloc).map_err(UnsafeProveError::IrError)?;
+    // Evaluate the reference on entry. Otherwise WP rewrites both sides when
+    // the implementation overwrites an input used by the reference.
+    let expected = ir.fresh_var(IntSort::Int, alloc).map_err(UnsafeProveError::IrError)?;
+    let snapshot = ir.assign(expected, spec.spec_output, alloc).map_err(UnsafeProveError::IrError)?;
+    let body = ir.seq(&[snapshot, spec.impl_body], alloc).map_err(UnsafeProveError::IrError)?;
+    let expected_e = ir.var(expected, alloc).map_err(UnsafeProveError::IrError)?;
+    let ensures = ir.eq(impl_out_e, expected_e, alloc).map_err(UnsafeProveError::IrError)?;
 
     let contract = ir
-        .make_contract("refinement_check", full_req, ensures, spec.impl_body, alloc)
+        .make_contract("refinement_check", full_req, ensures, body, alloc)
         .map_err(UnsafeProveError::IrError)?;
 
     let verdict = verify_contract(ir, &contract, alloc).map_err(UnsafeProveError::IrError)?;
@@ -492,6 +572,7 @@ pub fn check_refinement<'id>(
                     impl_digest: spec.impl_digest,
                     domain_min: spec.domain_min,
                     domain_max: spec.domain_max,
+                    required_equivalence_digest: proof.digest(),
                 },
             };
             let witness = ProofWitness::RefinementWitness(RefinementWitnessData {
@@ -512,18 +593,9 @@ pub fn check_refinement<'id>(
                 counterexample: RefinementCounterexample { failing_vc, model, steps_used },
             })
         }
-        Verdict::Unknown { failing_vc, reason, steps_used } => {
-            Ok(RefinementOutcome::Unknown { failing_vc, reason, steps_used })
+        Verdict::Unknown { failing_vc, reason, hint, steps_used } => {
+            Ok(RefinementOutcome::Unknown { failing_vc, reason, hint, steps_used })
         }
-    }
-}
-
-fn domain_point_count(min: i128, max: i128) -> u64 {
-    let diff = max.abs_diff(min);
-    let points = diff.saturating_add(1);
-    match u64::try_from(points) {
-        Ok(v) => v,
-        Err(_) => u64::MAX,
     }
 }
 
@@ -571,6 +643,124 @@ pub struct EntryParamFacts {
     pub valid_bits: Option<VarId>,
     pub no_mut_alias: Option<VarId>,
     pub slice_len: Option<VarId>,
+}
+
+/// An element range and its full bounds goal. A live allocation may be empty.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DerefAccess {
+    base: EntryParamFacts,
+    offset: ExprId,
+    width: ExprId,
+    predicate: PredId,
+}
+
+impl DerefAccess {
+    fn build<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        offset: ExprId,
+        width: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let Some(live) = base.live else { return Ok(None) };
+        let len = match base.kind {
+            EntryParamKind::SharedRef { .. }
+            | EntryParamKind::MutRef { .. }
+            | EntryParamKind::UnsafeCellRef { .. }
+            | EntryParamKind::Zst => ir.const_int(1, alloc)?,
+            EntryParamKind::SharedSlice { .. }
+            | EntryParamKind::MutSlice { .. }
+            | EntryParamKind::RawPtr { .. }
+            | EntryParamKind::NonNullPtr { .. } => {
+                let Some(len) = base.slice_len else { return Ok(None) };
+                ir.var(len, alloc)?
+            }
+            EntryParamKind::Scalar => return Ok(None),
+        };
+        let live = ir.var(live, alloc)?;
+        let one = ir.const_int(1, alloc)?;
+        let zero = ir.const_int(0, alloc)?;
+        let is_live = ir.eq(live, one, alloc)?;
+        let offset_ok = ir.le(zero, offset, alloc)?;
+        let width_ok = ir.le(zero, width, alloc)?;
+        let end = ir.add(offset, width, alloc)?;
+        let end_ok = ir.le(end, len, alloc)?;
+        let start_ok = ir.and(is_live, offset_ok, alloc)?;
+        let extent_ok = ir.and(width_ok, end_ok, alloc)?;
+        let predicate = ir.and(start_ok, extent_ok, alloc)?;
+        Ok(Some(Self { base, offset, width, predicate }))
+    }
+
+    /// Returns no goal when either liveness or allocation length is unavailable.
+    pub fn new<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        offset: ExprId,
+        width: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        Self::build(ir, base, offset, width, alloc)
+    }
+
+    pub fn single_element<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        offset: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let width = ir.const_int(1, alloc)?;
+        Self::build(ir, base, offset, width, alloc)
+    }
+
+    pub fn zero_offset_element<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let offset = ir.const_int(0, alloc)?;
+        Self::single_element(ir, base, offset, alloc)
+    }
+
+    pub fn extent<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        extent: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let offset = ir.const_int(0, alloc)?;
+        Self::build(ir, base, offset, extent, alloc)
+    }
+
+    /// Pointer arithmetic may reach the end only when no element is accessed.
+    pub fn one_past_end<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        offset: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let width = ir.const_int(0, alloc)?;
+        Self::build(ir, base, offset, width, alloc)
+    }
+
+    pub const fn base(&self) -> EntryParamFacts {
+        self.base
+    }
+
+    pub const fn offset(&self) -> ExprId {
+        self.offset
+    }
+
+    pub const fn width(&self) -> ExprId {
+        self.width
+    }
+
+    pub const fn predicate(&self) -> PredId {
+        self.predicate
+    }
+
+    pub const fn into_obligation(&self, item_id: ItemId, span_offset: u32) -> UnsafeObligation {
+        UnsafeObligation::new(item_id, span_offset, UnsafeObligationKind::PtrInBounds, self.predicate)
+    }
 }
 
 fn conjoin_var_eq_one<'id>(
@@ -668,7 +858,7 @@ pub enum UnsafeCachedDischarge<'id> {
     /// Refuted with a concrete counterexample model.
     Counterexample { model: Model<'id>, steps_used: u32 },
     /// Solver could not soundly decide the obligation (Rule 3: never silently accepted).
-    Unknown { reason: UnknownReason, steps_used: u32 },
+    Unknown { reason: UnknownReason, hint: ProofHint, steps_used: u32 },
 }
 
 impl<'id> UnsafeCachedDischarge<'id> {
@@ -709,10 +899,11 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for UnsafeCachedDischarge<'id>
 /// (`(item_body_digest, inline_spec_digest, ordered_callee_spec_digests)` — strictly excluding
 /// callee bodies, Rule 21).
 ///
-/// On cache hit with matching witness tag and required rule mask, marks `ob.status` as
+/// On cache hit with the exact obligation, predicate and rule mask, marks `ob.status` as
 /// [`UnsafeProofStatus::Proved`] immediately without re-running the solver. On cache miss,
-/// invokes [`UnsafeObligation::prove_and_discharge`] and inserts the sealed [`ProofCert`] into
-/// `db`.
+/// proves the predicate and inserts the sealed [`ProofCert`] into `db`.
+/// A different proved goal under an occupied key returns
+/// [`ProofDbError::ConflictingCertForKey`] and leaves the obligation unproven.
 pub fn prove_or_reuse_unsafe_obligation<'id>(
     ob: &mut UnsafeObligation,
     ir: &VerifyIr<'id>,
@@ -721,24 +912,41 @@ pub fn prove_or_reuse_unsafe_obligation<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<UnsafeCachedDischarge<'id>, UnsafeProveError> {
     let required_mask = ob.kind.required_rule_mask();
-    if let Some(cert) = db.get(proof_key)
-        && cert.witness_kind_tag() == witness_tags::UNSAFE_DISCHARGE
-        && (cert.checked_rules_mask() & required_mask) == required_mask
-    {
-        ob.status = UnsafeProofStatus::Proved { cert_digest: cert.cert_digest() };
-        return Ok(UnsafeCachedDischarge::CacheHit { cert });
+    ob.status = UnsafeProofStatus::Unproven;
+    let digest = match ob.obligation_digest(ir) {
+        Ok(digest) => digest,
+        Err(error @ VerifyError::StepBudgetExhausted { used, .. }) => {
+            let reason = UnknownReason::IrError(error);
+            let hint = synthesize_proof_hint(
+                ir, ob.precondition, reason, ProveBudget::from_limits(ir.limits(), 0),
+                u64::from(used), 0, alloc,
+            );
+            return Ok(UnsafeCachedDischarge::Unknown { reason, hint, steps_used: used });
+        }
+        Err(error) => return Err(UnsafeProveError::IrError(error)),
+    };
+    if let Some(cert) = db.get(proof_key) {
+        let backing = ProofDigest::predicate(ir, ob.precondition)
+            .map_err(UnsafeProveError::IrError)?;
+        if cert.matches_unsafe_goal(digest, required_mask, backing) {
+            ob.status = UnsafeProofStatus::Proved { cert_digest: cert.cert_digest() };
+            return Ok(UnsafeCachedDischarge::CacheHit { cert });
+        }
     }
 
-    match ob.prove_and_discharge(ir, proof_key, alloc)? {
+    match ob.prove_goal(ir, proof_key, digest, alloc)? {
         UnsafeDischargeOutcome::Discharged { cert, backing_proof } => {
-            let _ = db.insert(cert, alloc).map_err(UnsafeProveError::ProofDbError)?;
+            if let Err(error) = db.insert(cert, alloc) {
+                ob.status = UnsafeProofStatus::Unproven;
+                return Err(UnsafeProveError::ProofDbError(error));
+            }
             Ok(UnsafeCachedDischarge::ProvedAndCached { cert, backing_proof })
         }
         UnsafeDischargeOutcome::Counterexample { model, steps_used } => {
             Ok(UnsafeCachedDischarge::Counterexample { model, steps_used })
         }
-        UnsafeDischargeOutcome::Unknown { reason, steps_used } => {
-            Ok(UnsafeCachedDischarge::Unknown { reason, steps_used })
+        UnsafeDischargeOutcome::Unknown { reason, hint, steps_used } => {
+            Ok(UnsafeCachedDischarge::Unknown { reason, hint, steps_used })
         }
     }
 }

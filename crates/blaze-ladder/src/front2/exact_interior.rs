@@ -64,7 +64,7 @@ impl<'a> Exacts<'a> {
     /// Block `block`'s interior; `None` when `block` is no async block of the body.
     pub fn of(&self, block: tc::ExprId) -> Option<&BlockInterior<'a>> {
         let index = self.blocks.binary_search_by_key(&block.0, |(id, _)| id.0).ok()?;
-        Some(&self.blocks[index].1)
+        Some(&self.blocks.as_slice().get(index)?.1)
     }
 }
 
@@ -73,26 +73,23 @@ impl<'a> Exacts<'a> {
 pub fn exact_interiors<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
-    done: &tc::Checked<'_>,
+    exec: &tc::CheckedExecBody<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Option<Exacts<'a>>, tc::CheckError> {
-    let exprs = &body.typeck.exprs;
-    if !exprs.iter().any(|e| matches!(e, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. })) {
+    let mut coroutines = blaze_build::coroutines_in(exec).peekable();
+    if coroutines.peek().is_none() {
         return Ok(None);
     }
+    let done = exec.checked();
     let langs = BorrowLangs::of(r.index);
     let facts = gather_facts(r, body.typeck.owner, done, langs, alloc);
     // Every fn's signature regions are its head record's, read in place (D148).
     let reader = r.store.regions.reader(r.store.work_alloc());
     let nested = NestedFacts::new(facts.read_by(&reader, r.store.tys.view()));
     let tys = body.tys.view(&r.store.tys)?;
-    let view = body.typeck.view(tys);
+    let view = tc::BodyView { types: tys, ..exec.body() };
     let mut blocks = Covariant::new(Vec::new(), alloc);
-    for (i, e) in exprs.iter().enumerate() {
-        if !matches!(e, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. }) {
-            continue;
-        }
-        let block = tc::ExprId(i as u32);
+    for (_, block) in coroutines {
         // The WITNESS lowering (one_call.rs `Erased`): what the state stores needs no region, so
         // a region refusal of the borrow lowering (tempo's 45 and 65 rows) no longer leaves the
         // row a superset; only a form or layout refusal does (typeck.md "Witness records", W1).

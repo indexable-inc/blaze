@@ -7,6 +7,7 @@ use super::*;
 
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(target_os = "linux", link(name = "m"))]
+#[expect(unsafe_code, reason = "declare the math and compiler runtime ABIs for native relocations")]
 unsafe extern "C" {
     fn fmod(a: f64, b: f64) -> f64;
     fn fmodf(a: f32, b: f32) -> f32;
@@ -29,29 +30,30 @@ unsafe extern "C" {
 #[cfg(target_arch = "aarch64")]
 pub(super) fn routine_at(routine: blaze_emit::Routine) -> u64 {
     use blaze_emit::Routine as R;
+    #[expect(unsafe_code, reason = "declare libc memory routine addresses for native relocations")]
     unsafe extern "C" {
         fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
         fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
         fn memset(dst: *mut u8, byte: i32, n: usize) -> *mut u8;
     }
     match routine {
-        R::Memcpy => memcpy as usize as u64,
-        R::Memmove => memmove as usize as u64,
-        R::Memset => memset as usize as u64,
-        R::Fmod => fmod as usize as u64,
-        R::Fmodf => fmodf as usize as u64,
-        R::Udivti3 => __udivti3 as usize as u64,
-        R::Umodti3 => __umodti3 as usize as u64,
-        R::Divti3 => __divti3 as usize as u64,
-        R::Modti3 => __modti3 as usize as u64,
-        R::Floattidf => __floattidf as usize as u64,
-        R::Floatuntidf => __floatuntidf as usize as u64,
-        R::Floattisf => __floattisf as usize as u64,
-        R::Floatuntisf => __floatuntisf as usize as u64,
-        R::Fixdfti => __fixdfti as usize as u64,
-        R::Fixunsdfti => __fixunsdfti as usize as u64,
-        R::Fixsfti => __fixsfti as usize as u64,
-        R::Fixunssfti => __fixunssfti as usize as u64,
+        R::Memcpy => host_address::<unsafe extern "C" fn(_, _, _) -> _>(memcpy),
+        R::Memmove => host_address::<unsafe extern "C" fn(_, _, _) -> _>(memmove),
+        R::Memset => host_address::<unsafe extern "C" fn(_, _, _) -> _>(memset),
+        R::Fmod => host_address::<unsafe extern "C" fn(_, _) -> _>(fmod),
+        R::Fmodf => host_address::<unsafe extern "C" fn(_, _) -> _>(fmodf),
+        R::Udivti3 => host_address::<unsafe extern "C" fn(_, _) -> _>(__udivti3),
+        R::Umodti3 => host_address::<unsafe extern "C" fn(_, _) -> _>(__umodti3),
+        R::Divti3 => host_address::<unsafe extern "C" fn(_, _) -> _>(__divti3),
+        R::Modti3 => host_address::<unsafe extern "C" fn(_, _) -> _>(__modti3),
+        R::Floattidf => host_address::<unsafe extern "C" fn(_) -> _>(__floattidf),
+        R::Floatuntidf => host_address::<unsafe extern "C" fn(_) -> _>(__floatuntidf),
+        R::Floattisf => host_address::<unsafe extern "C" fn(_) -> _>(__floattisf),
+        R::Floatuntisf => host_address::<unsafe extern "C" fn(_) -> _>(__floatuntisf),
+        R::Fixdfti => host_address::<unsafe extern "C" fn(_) -> _>(__fixdfti),
+        R::Fixunsdfti => host_address::<unsafe extern "C" fn(_) -> _>(__fixunsdfti),
+        R::Fixsfti => host_address::<unsafe extern "C" fn(_) -> _>(__fixsfti),
+        R::Fixunssfti => host_address::<unsafe extern "C" fn(_) -> _>(__fixunssfti),
         R::UnwindResume => panic!("no wide-integer test calls `_Unwind_Resume`"),
         R::Memcmp => panic!("no wide-integer test calls `memcmp`"),
     }
@@ -107,10 +109,10 @@ fn float_rem_wide_div_and_wide_casts_run() {
     let u64_ = PNode::Uint(UintTy::U64);
     w.func(1, "main", &[], u64_);
     let mut b = BodyBuf::new();
-    let u64_ty = b.types.intern(u64_).expect("a type interns");
-    let f64_ty = b.types.intern(F64).expect("a type interns");
-    let u128_ty = b.types.intern(PNode::Uint(UintTy::U128)).expect("a type interns");
-    let i128_ty = b.types.intern(PNode::Int(IntTy::I128)).expect("a type interns");
+    let Ok(u64_ty) = b.types.intern(u64_) else { panic!("a type interns") };
+    let Ok(f64_ty) = b.types.intern(F64) else { panic!("a type interns") };
+    let Ok(u128_ty) = b.types.intern(PNode::Uint(UintTy::U128)) else { panic!("a type interns") };
+    let Ok(i128_ty) = b.types.intern(PNode::Int(IntTy::I128)) else { panic!("a type interns") };
     let i128_ = Some(IntSuffix::Int(IntTy::I128));
     let u128_ = Some(IntSuffix::Uint(UintTy::U128));
     let cast = |b: &mut BodyBuf, x: ExprId, ty: PTy| b.e(Expr::Cast { operand: x, ty });
@@ -185,6 +187,6 @@ fn float_rem_wide_div_and_wide_casts_run() {
         assert!(text.contains(op), "no `{op}` in the built function:\n{text}");
     }
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native_with(&[(PANIC_CONST, host_panic_const as usize as u64)], &[(MAIN, None, &built)]), 255);
+    assert_eq!(run_native_with(&[(PANIC_CONST, host_address::<extern "C" fn() -> _>(host_panic_const))], &[(MAIN, None, &built)]), 255);
     let _ = built;
 }

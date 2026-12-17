@@ -176,10 +176,10 @@ impl Drop for Listener {
         // threads driver ends a listen on its accept thread, after the hang-ups) leaves that
         // one's be. The look and the unlink are two calls: a rename into the name between them
         // is still lost, a window of one system call where it was the whole exit before.
-        if let Listener::Unix { path: Some((path, made)), .. } = self
-            && Made::of(path).is_ok_and(|now| now == *made)
-        {
-            _ = std::fs::remove_file(&*path);
+        if let Listener::Unix { path: Some((path, made)), .. } = self {
+            if Made::of(path).is_ok_and(|now| now == *made) {
+                _ = std::fs::remove_file(&*path);
+            }
         }
     }
 }
@@ -195,15 +195,18 @@ pub(crate) fn listen(root: &Path, at: &Address, options: &crate::sockopt::Tcp) -
         Address::Unix(name) => {
             let path = root.join(name.as_str());
             crate::fs::make_parent_unsynced(&path)?;
-            if path.exists() {
-                if UnixStream::connect(&path).is_ok() {
-                    return Err(io::Error::new(
+            if path.try_exists()? {
+                match crate::raw::retry_io(|| UnixStream::connect(&path)) {
+                    Ok(_) => return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         // alloc: an error path.
                         format!("{}: another process listens on it", path.display()),
-                    ));
+                    )),
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(&path)?;
+                    }
+                    Err(error) => return Err(error),
                 }
-                std::fs::remove_file(&path)?;
             }
             if std::os::unix::net::SocketAddr::from_pathname(&path).is_err() {
                 return Err(io::Error::new(
@@ -288,6 +291,13 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
     })
 }
 
+fn sun_path_offset() -> usize {
+    let un = core::mem::MaybeUninit::<sys::sockaddr_un>::uninit();
+    let base = un.as_ptr();
+    // SAFETY: both addresses lie in the same object. No field is read.
+    unsafe { core::ptr::addr_of!((*base).sun_path).addr() - base.addr() }
+}
+
 /// The listening socket a service manager passed as `fd`, for [`Address::Inherited`]: a
 /// close-on-exec copy of it, once it is a listening stream socket bound at `at`.
 fn inherited(root: &Path, fd: RawFd, at: &crate::FileName) -> io::Result<Listener> {
@@ -301,7 +311,7 @@ fn inherited(root: &Path, fd: RawFd, at: &crate::FileName) -> io::Result<Listene
             format!("the socket passed as fd {fd} for {}: {what}", path.display()),
         )
     };
-    let copy = blaze_sys::posix::io::dup_at_least(Fd::new(fd), 0, true).map_err(|error| {
+    let copy = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(Fd::new(fd), 0, true)).map_err(|error| {
         let error = io::Error::from_raw_os_error(i32::from(error.raw()));
         // alloc: an error path.
         refused(format!("not open ({error})"))
@@ -337,14 +347,14 @@ fn inherited(root: &Path, fd: RawFd, at: &crate::FileName) -> io::Result<Listene
     }
     // SAFETY: the system wrote a `sockaddr_un` (its family is AF_UNIX), which `storage` holds.
     let un = unsafe { &*(&raw const storage).cast::<sys::sockaddr_un>() };
-    let named = (len as usize)
-        .saturating_sub(core::mem::offset_of!(sys::sockaddr_un, sun_path))
+    let named = usize::try_from(len).map_err(|error| refused(error.to_string()))?
+        .saturating_sub(sun_path_offset())
         .min(un.sun_path.len());
-    let named = &un.sun_path[..named];
-    let bound = &named[..named.iter().position(|&it| it == 0).unwrap_or(named.len())];
-    if !bound.iter().map(|&it| it as u8).eq(path.as_os_str().as_bytes().iter().copied()) {
+    let bound = un.sun_path.iter().take(named).take_while(|&&it| it != 0)
+        .map(|&it| u8::from_ne_bytes(it.to_ne_bytes()));
+    if !bound.clone().eq(path.as_os_str().as_bytes().iter().copied()) {
         // alloc: an error path.
-        let bound: Vec<u8> = bound.iter().map(|&it| it as u8).collect();
+        let bound: Vec<u8> = bound.collect();
         // alloc: an error path.
         return Err(refused(format!("bound at {:?}, not there", String::from_utf8_lossy(&bound))));
     }
@@ -379,7 +389,7 @@ fn accepting(
     const OPTIONS: usize = 24 + 164;
     // Larger than `socket_fdinfo` (792 bytes): the call refuses a smaller buffer only.
     let mut info = [0u64; 256];
-    let size = core::mem::size_of_val(&info) as c_int;
+    let size = c_int::try_from(core::mem::size_of_val(&info)).map_err(io::Error::other)?;
     let pid = blaze_sys::posix::thread::getpid();
     // SAFETY: `info` is valid for writes of `size` bytes, and the call writes at most that.
     let got = unsafe {
@@ -394,21 +404,22 @@ fn accepting(
     if got <= 0 {
         return Err(io::Error::last_os_error());
     }
-    let bytes = crate::pod::bytes_of(&info);
-    let int =
-        |at: usize| c_int::from_ne_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-    if (got as usize) < OPTIONS + 2
-        || int(TYPE) != option(sys::SO_TYPE)?
-        || int(FAMILY) != sys::AF_UNIX
-            && int(FAMILY) != sys::AF_INET
-            && int(FAMILY) != sys::AF_INET6
+    let layout = || io::Error::other(
+        "the kernel's description of the socket is not laid out as <sys/proc_info.h> says",
+    );
+    let bytes = crate::pod::bytes_of(&info).get(..usize::try_from(got).map_err(|_| layout())?)
+        .ok_or_else(layout)?;
+    let int = |at: usize| -> io::Result<c_int> {
+        let field = bytes.get(at..at + 4).ok_or_else(layout)?;
+        Ok(c_int::from_ne_bytes(field.try_into().map_err(|_| layout())?))
+    };
+    if int(TYPE)? != option(sys::SO_TYPE)?
+        || !matches!(int(FAMILY)?, sys::AF_UNIX | sys::AF_INET | sys::AF_INET6)
     {
-        return Err(io::Error::other(
-            "the kernel's description of the socket is not laid out as <sys/proc_info.h> says",
-        ));
+        return Err(layout());
     }
-    let options =
-        core::ffi::c_short::from_ne_bytes(bytes[OPTIONS..OPTIONS + 2].try_into().expect("2 bytes"));
+    let field = bytes.get(OPTIONS..OPTIONS + 2).ok_or_else(layout)?;
+    let options = core::ffi::c_short::from_ne_bytes(field.try_into().map_err(|_| layout())?);
     Ok(c_int::from(options) & sys::SO_ACCEPTCONN != 0)
 }
 
@@ -432,15 +443,9 @@ impl Socket {
     /// ring's accepts go into its table of slots, so only that driver makes one this way).
     #[cfg(target_os = "macos")]
     pub(crate) fn from_fd(fd: OwnedFd, unix: bool) -> Socket {
-        use std::os::fd::IntoRawFd as _;
-        let raw = fd.into_raw_fd();
         match unix {
-            // SAFETY: `raw` came from `fd.into_raw_fd()`, a connected socket of the kind `unix`
-            // names, so it is owned once, here; a wrong kind would make std's stream calls fail,
-            // not UB.
-            true => Socket::Unix(unsafe { UnixStream::from_raw_fd(raw) }),
-            // SAFETY: as above, a TCP socket.
-            false => Socket::Tcp(unsafe { TcpStream::from_raw_fd(raw) }),
+            true => Socket::Unix(UnixStream::from(fd)),
+            false => Socket::Tcp(TcpStream::from(fd)),
         }
     }
 
@@ -465,7 +470,8 @@ impl Socket {
         let most = most.min(RECV_MOST);
         // alloc: none once `into` has room for `most` more, as a reused buffer has.
         into.reserve(most);
-        let spare = &mut into.spare_capacity_mut()[..most];
+        let spare = into.spare_capacity_mut().get_mut(..most)
+            .ok_or_else(|| io::Error::other("insufficient socket receive capacity"))?;
         loop {
             #[cfg(target_os = "linux")]
             let res = blaze_sys::linux::recvmsg(
@@ -480,6 +486,9 @@ impl Socket {
                 usize::try_from(got).map_err(|_| blaze_sys::posix::signal::errno())
             };
             match res {
+                Ok(got) if got > most => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "recv exceeded its buffer"));
+                }
                 Ok(got) => {
                     // SAFETY: the call wrote `got` bytes, at most `most`, from the start of the
                     // spare room, right after `into`'s length.
@@ -519,7 +528,8 @@ impl Socket {
         };
         match shut {
             Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
-            other => other,
+            Ok(()) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }
@@ -534,7 +544,8 @@ pub(crate) fn connect(root: &Path, at: &Address, options: &crate::sockopt::Tcp) 
             let stream = blaze_mem::scratch::with_path(|path| {
                 path.push(root);
                 path.push(name.as_str());
-                UnixStream::connect(&*path)
+                // Each interrupted attempt drops its socket inside std.
+                crate::raw::retry_io(|| UnixStream::connect(&*path))
             })?;
             Ok(Socket::Unix(stream))
         }
@@ -566,18 +577,18 @@ pub(crate) fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
                     format!("{}: longer than a socket's path may be", path.display()),
                 ));
             }
-            un.sun_family = sys::AF_UNIX as sa_family_t;
+            un.sun_family = sa_family_t::try_from(sys::AF_UNIX).map_err(io::Error::other)?;
             for (to, &from) in un.sun_path.iter_mut().zip(bytes) {
-                *to = from as core::ffi::c_char;
+                *to = core::ffi::c_char::from_ne_bytes([from]);
             }
-            let len = core::mem::offset_of!(sys::sockaddr_un, sun_path) + bytes.len() + 1;
+            let len = sun_path_offset() + bytes.len() + 1;
             Ok((len, sys::AF_UNIX))
         })?,
         Address::Inherited { .. } => return Err(not_connectable(at)),
         Address::Tcp(SocketAddr::V4(address)) => {
             // SAFETY: as above.
             let in4 = unsafe { &mut *(&raw mut storage).cast::<sys::sockaddr_in>() };
-            in4.sin_family = sys::AF_INET as sa_family_t;
+            in4.sin_family = sa_family_t::try_from(sys::AF_INET).map_err(io::Error::other)?;
             in4.sin_port = address.port().to_be();
             in4.sin_addr = sys::in_addr { s_addr: u32::from_ne_bytes(address.ip().octets()) };
             (size_of::<sys::sockaddr_in>(), sys::AF_INET)
@@ -585,7 +596,7 @@ pub(crate) fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
         Address::Tcp(SocketAddr::V6(address)) => {
             // SAFETY: as above.
             let in6 = unsafe { &mut *(&raw mut storage).cast::<sys::sockaddr_in6>() };
-            in6.sin6_family = sys::AF_INET6 as sa_family_t;
+            in6.sin6_family = sa_family_t::try_from(sys::AF_INET6).map_err(io::Error::other)?;
             in6.sin6_port = address.port().to_be();
             in6.sin6_flowinfo = address.flowinfo();
             in6.sin6_addr = sys::in6_addr { s6_addr: address.ip().octets() };
@@ -593,31 +604,50 @@ pub(crate) fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
             (size_of::<sys::sockaddr_in6>(), sys::AF_INET6)
         }
     };
-    set_len(&mut storage, len);
-    Ok(SockAddr { storage, len: len as socklen_t, domain })
+    let len = set_len(&mut storage, len)?;
+    Ok(SockAddr { storage, len, domain })
 }
 
 /// Every address starts with its length on Apple's systems.
 #[cfg(target_os = "macos")]
-fn set_len(storage: &mut sys::sockaddr_storage, len: usize) {
-    storage.ss_len = len as u8;
+fn set_len(storage: &mut sys::sockaddr_storage, len: usize) -> io::Result<socklen_t> {
+    storage.ss_len = u8::try_from(len).map_err(io::Error::other)?;
+    Ok(socklen_t::from(storage.ss_len))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn set_len(_: &mut sys::sockaddr_storage, _: usize) {}
+fn set_len(_: &mut sys::sockaddr_storage, len: usize) -> io::Result<socklen_t> {
+    socklen_t::try_from(len).map_err(io::Error::other)
+}
+
+/// Resolve a pending connect after the socket becomes writable.
+pub(crate) fn connect_result(socket: Fd) -> Result<(), Errno> {
+    match crate::raw::retry_intr(|| sys::pending_error(socket)) {
+        Ok(None) => Ok(()),
+        Ok(Some(errno)) | Err(errno) => Err(errno),
+    }
+}
 
 /// A socket of `domain`, of the kind `connect` takes, not yet connected.
 pub(crate) fn stream_socket(domain: c_int) -> io::Result<OwnedFd> {
-    let fd = sys::socket(domain, sys::SOCK_STREAM, 0)
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
+    socket(domain, sys::SOCK_STREAM).map_err(|(_, error)| error)
+}
+
+/// Set close-on-exec at creation on Linux so a concurrent exec cannot inherit the socket.
+pub(crate) fn socket(domain: c_int, kind: c_int) -> Result<OwnedFd, (&'static str, io::Error)> {
+    #[cfg(target_os = "linux")]
+    let kind = kind | sys::SOCK_CLOEXEC;
+    let fd = sys::socket(domain, kind, 0)
+        .map_err(|error| ("socket", io::Error::from_raw_os_error(i32::from(error.raw()))))?;
     // SAFETY: the call returned a descriptor of its own.
     let fd = unsafe { OwnedFd::from_raw_fd(fd.raw()) };
-    set_cloexec(fd.as_raw_fd())?;
+    #[cfg(not(target_os = "linux"))]
+    set_cloexec(fd.as_raw_fd()).map_err(|error| ("FD_CLOEXEC", error))?;
     Ok(fd)
 }
 
 pub(crate) fn set_cloexec(fd: RawFd) -> io::Result<()> {
-    blaze_sys::posix::io::set_close_on_exec(Fd::new(fd), true)
+    crate::raw::retry_intr(|| blaze_sys::posix::io::set_close_on_exec(Fd::new(fd), true))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 

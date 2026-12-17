@@ -48,12 +48,10 @@ impl Label {
 
 impl fmt::Write for Label {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut take = s.len().min(LABEL - self.len);
-        while !s.is_char_boundary(take) {
-            take -= 1;
-        }
-        self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-        self.len += take;
+        let prefix = bstd::safety::truncate_utf8(s, LABEL - self.len);
+        let end = self.len + prefix.len();
+        self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(prefix.as_bytes());
+        self.len = end;
         Ok(())
     }
 }
@@ -101,10 +99,11 @@ impl Records {
     /// the record is its kind's largest so far.
     pub(crate) fn made(&mut self, kind: Kind, payload: usize, name: impl FnOnce() -> Label) {
         let row = &mut self.kinds[kind.index()];
+        let payload = bstd::int::Cast::<usize, u64>::widen(payload);
         row.records += 1;
-        row.bytes += payload as u64;
-        if row.records == 1 || payload as u64 > row.largest {
-            row.largest = payload as u64;
+        row.bytes += payload;
+        if row.records == 1 || payload > row.largest {
+            row.largest = payload;
             row.of = name();
         }
     }
@@ -113,13 +112,15 @@ impl Records {
     /// [`Section::ALL`]'s order); `name` names its crate, asked only when it is the largest so far.
     pub(crate) fn scope(&mut self, parts: [usize; SECTIONS], payload: usize, name: impl FnOnce() -> Label) {
         let s = &mut self.scope;
+        let payload = bstd::int::Cast::<usize, u64>::widen(payload);
+        let parts = parts.map(bstd::int::Cast::<usize, u64>::widen);
         s.records += 1;
         for (sum, part) in s.summed.iter_mut().zip(parts) {
-            *sum += part as u64;
+            *sum += part;
         }
-        if s.records == 1 || payload as u64 > s.largest {
-            s.largest = payload as u64;
-            s.parts = parts.map(|part| part as u64);
+        if s.records == 1 || payload > s.largest {
+            s.largest = payload;
+            s.parts = parts;
             s.of = name();
         }
     }
@@ -173,9 +174,10 @@ impl TaskFrames {
     /// A frame a task of `kind` ran in ended with `used` bytes used.
     pub(crate) fn ended(&mut self, kind: Kind, used: usize) {
         let row = &mut self.kinds[kind.index()];
+        let used = bstd::int::Cast::<usize, u64>::widen(used);
         row.frames += 1;
-        row.summed += used as u64;
-        row.most = row.most.max(used as u64);
+        row.summed += used;
+        row.most = row.most.max(used);
     }
 }
 
@@ -194,7 +196,7 @@ impl fmt::Display for TaskFrames {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Kind, LABEL, Label, Records, SECTIONS};
 
     /// Three records of two kinds give two rows, each with its kind's count and sum and its
     /// largest named; a smaller record after the largest does not take its name. Prints

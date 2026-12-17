@@ -74,7 +74,7 @@ pub enum SseError {
     /// A pending event's accumulated fields exceeded [`SseLimits::most_event_bytes`].
     EventTooLarge { limit: usize },
     /// A line contained invalid UTF-8 bytes.
-    InvalidUtf8,
+    InvalidUtf8(core::str::Utf8Error),
     /// The caller's allocator refused an allocation.
     Alloc(AllocFailure),
 }
@@ -88,7 +88,7 @@ impl fmt::Display for SseError {
             SseError::EventTooLarge { limit } => {
                 write!(f, "bstd::sse: event payload exceeds limit of {limit} bytes")
             }
-            SseError::InvalidUtf8 => f.write_str("bstd::sse: invalid UTF-8 in stream"),
+            SseError::InvalidUtf8(err) => write!(f, "bstd::sse: invalid UTF-8 in stream line ({err})"),
             SseError::Alloc(err) => write!(f, "bstd::sse: allocation failed ({err})"),
         }
     }
@@ -235,7 +235,7 @@ impl<A: Allocator + Copy> SseParser<A> {
 
     fn interpret_line(&mut self, plant_skip_space_strip: bool) -> Result<(), SseError> {
         let line = core::str::from_utf8(self.line_buf.as_slice())
-            .map_err(|_| SseError::InvalidUtf8)?;
+            .map_err(SseError::InvalidUtf8)?;
 
         if line.starts_with(':') {
             return Ok(());

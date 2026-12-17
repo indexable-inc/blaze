@@ -32,11 +32,12 @@ pub const BM25_LEN_NORM_EPS: f32 = 1e-6;
 #[inline]
 pub const fn pack_embedding_64(v: &[f32; COSINE_DIMS]) -> [Vec4; COSINE_LANES] {
     let mut out = [Vec4::splat(0.0); COSINE_LANES];
-    let mut i = 0usize;
-    while i < COSINE_LANES {
-        let b = i * 4;
-        out[i] = vec4(v[b], v[b + 1], v[b + 2], v[b + 3]);
-        i += 1;
+    let mut components: &[f32] = v;
+    let mut lanes: &mut [Vec4] = &mut out;
+    while let ([x, y, z, w, rest @ ..], [lane, tail @ ..]) = (components, lanes) {
+        *lane = vec4(*x, *y, *z, *w);
+        components = rest;
+        lanes = tail;
     }
     out
 }
@@ -65,23 +66,20 @@ pub const fn pack_bm25_query_params(idf_exact: f32, idf_prefix: f32, k1: f32, b_
 pub fn cosine_similarity_64(t: Thread, query: &[Vec4; 16], docs: &[Vec4], scores: &RawOut<f32>) {
     let out = Out::new(scores);
     let doc_idx: usize = t.global().x.widen_to::<usize>();
-    let doc_count = docs.len() / COSINE_LANES;
-    if doc_idx >= out.len() || doc_idx >= doc_count {
+    if doc_idx >= out.len() {
         return;
     }
+    let Some(doc) = docs.chunks_exact(COSINE_LANES).nth(doc_idx) else {
+        return;
+    };
 
-    let base = doc_idx * COSINE_LANES;
     let mut dot_qd = 0.0f32;
     let mut norm_q_sq = 0.0f32;
     let mut norm_d_sq = 0.0f32;
-    let mut lane = 0usize;
-    while lane < COSINE_LANES {
-        let q = query[lane];
-        let d = docs[base + lane];
+    for (&q, &d) in query.iter().zip(doc) {
         dot_qd += dot(q, d);
         norm_q_sq += dot(q, q);
         norm_d_sq += dot(d, d);
-        lane += 1;
     }
 
     let score = if norm_q_sq > COSINE_NORM_SQ_EPS && norm_d_sq > COSINE_NORM_SQ_EPS {
@@ -89,7 +87,8 @@ pub fn cosine_similarity_64(t: Thread, query: &[Vec4; 16], docs: &[Vec4], scores
     } else {
         0.0
     };
-    let _ = out.try_write(&t, score);
+    // Nonparticipating rows of a padded dispatch intentionally write nothing.
+    out.try_write(&t, score);
 }
 
 /// Kernel 2: Batched 256-bit trigram Bloom signature screening over `N` documents (`&[UVec4]`,
@@ -108,28 +107,21 @@ pub fn trigram_bloom_filter(
 ) {
     let out = Out::new(matches);
     let doc_idx: usize = t.global().x.widen_to::<usize>();
-    let doc_cap = docs.len() / 2;
     let param_docs: usize = params.y.widen_to::<usize>();
-    let doc_limit = param_docs.min(out.len()).min(doc_cap);
-    if doc_idx >= doc_limit {
+    if doc_idx >= param_docs.min(out.len()) {
         return;
     }
+    let Some(&[d0, d1]) = docs.chunks_exact(2).nth(doc_idx) else {
+        return;
+    };
 
-    let clause_cap = clauses.len() / 2;
     let max_clauses: usize = MAX_BLOOM_CLAUSES.widen_to::<usize>();
     let param_clauses: usize = params.x.widen_to::<usize>();
-    let clause_count = param_clauses.min(max_clauses).min(clause_cap);
-
-    let d_base = doc_idx * 2;
-    let d0 = docs[d_base];
-    let d1 = docs[d_base + 1];
+    let clause_count = param_clauses.min(max_clauses);
 
     let mut hit_mask = 0u32;
-    let mut c = 0usize;
-    while c < clause_count {
-        let c_base = c * 2;
-        let m0 = clauses[c_base];
-        let m1 = clauses[c_base + 1];
+    for (c, pair) in clauses.chunks_exact(2).take(clause_count).enumerate() {
+        let &[m0, m1] = pair else { return };
         let miss0 = m0 ^ (d0 & m0);
         let miss1 = m1 ^ (d1 & m1);
         let miss = miss0 | miss1;
@@ -137,10 +129,10 @@ pub fn trigram_bloom_filter(
         if any_miss == 0 {
             hit_mask |= 1u32 << c;
         }
-        c += 1;
     }
 
-    let _ = out.try_write(&t, hit_mask);
+    // Nonparticipating rows of a padded dispatch intentionally write nothing.
+    out.try_write(&t, hit_mask);
 }
 
 /// Kernel 3: Batched Okapi BM25F scoring across `N` documents.
@@ -152,12 +144,11 @@ pub fn trigram_bloom_filter(
 pub fn bm25_batch_score(t: Thread, params: &Vec4, doc_stats: &[Vec4], scores: &RawOut<f32>) {
     let out = Out::new(scores);
     let doc_idx: usize = t.global().x.widen_to::<usize>();
-    let limit = out.len().min(doc_stats.len());
-    if doc_idx >= limit {
+    if doc_idx >= out.len() {
         return;
     }
 
-    let s = doc_stats[doc_idx];
+    let Some(&s) = doc_stats.get(doc_idx) else { return };
     let tf_exact = s.x;
     let tf_prefix = s.y;
     let len_norm = if s.z > BM25_LEN_NORM_EPS { s.z } else { BM25_LEN_NORM_EPS };
@@ -170,12 +161,16 @@ pub fn bm25_batch_score(t: Thread, params: &Vec4, doc_stats: &[Vec4], scores: &R
     let k1_norm = k1 * len_norm;
 
     let mut score = path_prior;
-    if tf_exact > 0.0 {
-        score += (idf_exact * (tf_exact * k1_plus_1)) / (tf_exact + k1_norm);
+    // A malformed negative k1 can cancel a positive term frequency.
+    let exact_den = tf_exact + k1_norm;
+    if tf_exact > 0.0 && exact_den != 0.0 {
+        score += (idf_exact * (tf_exact * k1_plus_1)) / exact_den;
     }
-    if tf_prefix > 0.0 {
-        score += (idf_prefix * (tf_prefix * k1_plus_1)) / (tf_prefix + k1_norm);
+    let prefix_den = tf_prefix + k1_norm;
+    if tf_prefix > 0.0 && prefix_den != 0.0 {
+        score += (idf_prefix * (tf_prefix * k1_plus_1)) / prefix_den;
     }
 
-    let _ = out.try_write(&t, score);
+    // Nonparticipating rows of a padded dispatch intentionally write nothing.
+    out.try_write(&t, score);
 }

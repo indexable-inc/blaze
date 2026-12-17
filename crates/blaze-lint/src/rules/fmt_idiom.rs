@@ -19,12 +19,12 @@ pub(crate) const RULE: Module = Module {
     template: Template::FmtIdiom,
     name: "fmt-idiom",
     lint: "fmt_idiom",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "hex-lut",
-            message: "hand-rolled hex lookup table: use `blaze_hex` or `blaze_text::Writer::hex_bytes` instead",
+            message: "hand-rolled hex lookup table: use `bstd::hex` or `blaze_text::Writes::hex_bytes` instead",
         },
         Kind {
             name: "json-escape",
@@ -32,7 +32,7 @@ pub(crate) const RULE: Module = Module {
         },
         Kind {
             name: "unit-format",
-            message: "hand-rolled byte-size or duration formatter: use `blaze_text::Writes::{bytes, duration}` instead",
+            message: "hand-rolled byte-size or duration formatter: use `blaze_text::Writes::byte_count` or `blaze_text::Writes::duration` instead",
         },
     ],
 };
@@ -53,17 +53,16 @@ pub(crate) fn is_magic_number_token(k: K, raw: &str) -> bool {
     match k {
         K::Int => is_hex_0x20(raw) || is_number_value(raw, 1024) || is_number_value(raw, 1_000_000_000),
         K::Float => is_float_value(raw, "1024") || is_float_value(raw, "1000000000") || is_scientific_1e9(raw),
-        _ => false,
+        K::Ident | K::Raw | K::Life | K::Lit | K::P(_) | K::Hole | K::Other => false,
     }
 }
 
 /// Fused single-pass entry point called on `K::Lit` tokens when `!view.scope.in_fmt_impl`.
 #[inline]
 pub(crate) fn check_hex_lit(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
-    if let Some(tok) = view.tok(i)
-        && tok.end.saturating_sub(tok.start) >= 18
-        && let Some(content) = string_or_bytes_content(view.str_at(i))
-        && content.eq_ignore_ascii_case("0123456789abcdef")
+    let Some(tok) = view.tok(i) else { return };
+    if tok.end.saturating_sub(tok.start) >= 18
+        && string_or_bytes_content(view.str_at(i)).is_some_and(|s| s.eq_ignore_ascii_case("0123456789abcdef"))
     {
         sink.report(view.span(i, i), HEX_LUT);
     }
@@ -73,34 +72,9 @@ pub(crate) fn check_hex_lit(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usi
 /// Returns `Some(close + 1)` to skip nested functions inside the checked body.
 #[inline]
 pub(crate) fn check_fn_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, j: usize) -> Option<usize> {
-    if let Some(open) = find_fn_body_open(view, j + 1)
-        && let Some(close) = view.closing(open)
-    {
-        check_fn_body(view, sink, open + 1, close);
-        return Some(close + 1);
-    }
-    None
-}
-
-/// Finds the opening `{` of a `fn` body starting after the `fn` keyword, stopping on `;` (trait
-/// method declaration or extern fn).
-fn find_fn_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
-    let n = view.len();
-    let mut k = start;
-    // Bounded: each turn moves `k` forward (brackets jump to their close).
-    while k < n {
-        if view.punct(k, b'{') {
-            return Some(k);
-        }
-        if view.punct(k, b';') {
-            return None;
-        }
-        if view.punct(k, b'(') || view.punct(k, b'[') {
-            k = view.closing(k)?;
-        }
-        k += 1;
-    }
-    None
+    let (_, _, open, close) = crate::rules::find_fn_parts(view, j)?;
+    check_fn_body(view, sink, open + 1, close);
+    Some(close + 1)
 }
 
 /// Checks one function body (`from..to`) for hand-rolled JSON control-character escapes and
@@ -160,17 +134,15 @@ fn check_fn_body(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, from: usize, to: 
                     }
                 }
             }
-            _ => {}
+            Some(K::Raw | K::Life | K::P(_) | K::Hole | K::Other) | None => {}
         }
         k += 1;
     }
 
-    if has_ctrl_check && let Some(span) = json_escape_span {
+    if let Some(span) = json_escape_span.filter(|_| has_ctrl_check) {
         sink.report(span, JSON_ESCAPE);
     }
-    if has_1024 && let Some(span) = byte_unit_span {
-        sink.report(span, UNIT_FORMAT);
-    } else if has_1e9 && let Some(span) = time_unit_span {
+    if let Some(span) = byte_unit_span.filter(|_| has_1024).or(time_unit_span.filter(|_| has_1e9)) {
         sink.report(span, UNIT_FORMAT);
     }
 }
@@ -361,6 +333,10 @@ mod tests {
         assert_eq!(
             kinds(R, "fn esc(c: char) { if c.is_ascii_control() { let _ = \"\\\\u{:04x}\"; } }"),
             ["json-escape"]
+        );
+        assert_eq!(
+            kinds(R, r#"fn fmt_units(n: u64) -> &str using { alloc: Alloc<'_> } { if n >= 1024 { "KiB" } else { "B" } }"#),
+            ["unit-format"]
         );
         assert_eq!(
             kinds(R, "fn fmt_bytes(n: u64) -> &'static str { if n >= 1024 { \"KiB\" } else { \"B\" } }"),

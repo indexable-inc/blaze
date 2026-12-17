@@ -2,6 +2,8 @@
 //! allocator must be this binary's global one (`bstd::test::installed` says so before the
 //! count is read, so a zero is never a missing counter).
 
+#![cfg(feature = "batteries")]
+
 use bstd::{
     entry::{MAIN_BUDGET, MAIN_SCRATCH},
     io::{Io, Limits, SimWorld},

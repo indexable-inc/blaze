@@ -60,7 +60,7 @@ impl InlineMath {
         let em = self.em(size, look);
         let s = &self.set;
         let pad = if self.display { look.display_pad } else { look.inline_pad };
-        Hole { start: self.at, end: self.at + 1, width: s.width * em, ascent: s.height * em, descent: s.depth * em, pad }
+        Hole { start: self.at, end: self.at.saturating_add(1), width: s.width * em, ascent: s.height * em, descent: s.depth * em, pad }
     }
 }
 
@@ -80,14 +80,14 @@ impl InlineTag {
     /// The mark's hole, when it has one.
     #[must_use]
     pub fn mark(&self) -> Option<usize> {
-        self.tag.mark.then(|| self.end - 1)
+        self.tag.mark.then_some(self.end).and_then(|end| end.checked_sub(1))
     }
 
     /// The label's range: after the icon's hole, before the meta and the mark.
     #[must_use]
     pub fn label(&self) -> (usize, usize) {
-        let end = self.meta.map_or_else(|| self.mark().unwrap_or(self.end), |(a, _)| a - 1);
-        (self.start + 1, end)
+        let end = self.meta.map_or_else(|| self.mark().unwrap_or(self.end), |(a, _)| a.saturating_sub(1));
+        (self.start.saturating_add(1), end)
     }
 }
 
@@ -160,7 +160,7 @@ impl Inline {
     /// ([`InlineMath::hole`]).
     #[must_use]
     pub fn holes(&self, size: f32, look: &MathLook) -> Vec<Hole> {
-        let hole = |at: usize, em: f32| Hole { start: at, end: at + 1, width: size * em, ascent: 0.0, descent: 0.0, pad: 0.0 };
+        let hole = |at: usize, em: f32| Hole { start: at, end: at.saturating_add(1), width: size * em, ascent: 0.0, descent: 0.0, pad: 0.0 };
         let mut out: Vec<Hole> = self
             .tags
             .iter()
@@ -175,26 +175,26 @@ impl Inline {
 /// The longest a formula may be written, in bytes: a delimiter that is never closed does not swallow the message.
 const MATH_MAX: usize = 4000;
 
-/// A formula found at `chars[i]`: its LaTeX's range (between the delimiters), where it ends (past its closer) and whether it
+/// A formula found at `i`, including its full source, the LaTeX between the delimiters and whether it
 /// is displayed. `$…$` and `\(…\)` are inline, `$$…$$` and `\[…\]` displayed; a backslash before a `$` is no delimiter (an
 /// escape: a dollar). A formula has something in it, and stops short of a blank line, of the next code span and of
 /// [`MATH_MAX`] bytes, so a delimiter never closed does not swallow the words.
-fn math_at(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, usize, bool)> {
-    let (open, close, display) = match (chars[i], chars.get(i + 1)) {
+fn math_at(chars: &[char], i: usize) -> Option<(&[char], &[char], bool)> {
+    let (open, close, display) = match (*chars.get(i)?, chars.get(i + 1)) {
         ('\\', Some('(')) => (2, close_of(chars, i + 2, &['\\', ')']), false),
         ('\\', Some('[')) => (2, close_of(chars, i + 2, &['\\', ']']), true),
         ('$', Some('$')) => (2, close_of(chars, i + 2, &['$', '$']), true),
-        ('$', _) => (1, dollar_close(chars, i), false),
-        _ => return None,
+        ('$', Some(_) | None) => (1, dollar_close(chars, i), false),
+        (_, Some(_) | None) => return None,
     };
     let c = close?;
-    let tex = i + open..c;
-    (!chars[tex.clone()].iter().all(|c| c.is_whitespace())).then_some((tex, c + open, display))
+    let tex = chars.get(i + open..c)?;
+    (!tex.iter().all(|c| c.is_whitespace())).then_some((chars.get(i..c + open)?, tex, display))
 }
 
 /// Whether the newline at `chars[j]` starts a blank line (the end of a paragraph).
 fn blank_after(chars: &[char], j: usize) -> bool {
-    chars[j + 1..].iter().find(|&&c| c != ' ' && c != '\t') == Some(&'\n')
+    chars.iter().skip(j + 1).find(|&&c| c != ' ' && c != '\t') == Some(&'\n')
 }
 
 /// Where `close` is from `from`, unless a blank line, a code span or the cap comes first. A backslash takes the character
@@ -202,10 +202,10 @@ fn blank_after(chars: &[char], j: usize) -> bool {
 fn close_of(chars: &[char], from: usize, close: &[char]) -> Option<usize> {
     let (mut j, mut bytes) = (from, 0usize);
     while j < chars.len() && bytes <= MATH_MAX {
-        if chars[j..].starts_with(close) {
+        if chars.get(j..)?.starts_with(close) {
             return Some(j);
         }
-        match chars[j] {
+        match *chars.get(j)? {
             '\\' => {
                 bytes += 1;
                 j += 1;
@@ -230,14 +230,14 @@ fn dollar_close(chars: &[char], i: usize) -> Option<usize> {
     }
     let (mut j, mut bytes) = (i + 1, 0usize);
     while j < chars.len() && bytes <= MATH_MAX {
-        match chars[j] {
+        match *chars.get(j)? {
             '\\' => {
                 bytes += 1;
                 j += 1;
             }
             '\n' if blank_after(chars, j) => return None,
             '`' if code_span(chars, j).is_some() => return None,
-            '$' => return (!chars[j - 1].is_whitespace() && !chars.get(j + 1).is_some_and(char::is_ascii_digit)).then_some(j),
+            '$' => return (!chars.get(j - 1)?.is_whitespace() && !chars.get(j + 1).is_some_and(char::is_ascii_digit)).then_some(j),
             _ => {}
         }
         bytes += chars.get(j).map_or(0, |c| c.len_utf8());
@@ -246,21 +246,18 @@ fn dollar_close(chars: &[char], i: usize) -> Option<usize> {
     None
 }
 
-/// The formula `chars[i..next]` (its LaTeX `tex`) set into `out` at `at`: a hole it is drawn in when it typesets, else
+/// The formula (its source and LaTeX) set into `out` at `at`: a hole it is drawn in when it typesets, else
 /// its source as written, as inline code.
-#[expect(clippy::too_many_arguments, reason = "the parser's cursor (out, at, chars, i) and one formula's span, as before")]
 fn emit_math(
     out: &mut Inline,
     at: &mut usize,
-    chars: &[char],
-    i: usize,
-    tex: core::ops::Range<usize>,
-    next: usize,
+    source: &[char],
+    tex: &[char],
     display: bool,
     formulas: &mut Formulas<'static>,
 ) {
-    let source: String = chars[i..next].iter().collect();
-    let latex: String = chars[tex].iter().collect();
+    let source: String = source.iter().collect();
+    let latex: String = tex.iter().collect();
     let start = *at;
     match formulas.typeset(&latex, display) {
         Ok(set) => {
@@ -305,7 +302,7 @@ pub const CHIP_RADIUS: f32 = 3.0;
 /// span's carets are half of each room outside its glyphs.
 #[must_use]
 pub fn chip_room(units: &[u16], lo: usize, hi: usize, size: f32) -> (f32, f32) {
-    let spaced = |u: Option<&u16>| u.is_none_or(|&u| char::from_u32(u32::from(u)).is_some_and(char::is_whitespace));
+    let spaced = |u: Option<&u16>| u.map_or(true, |&u| char::from_u32(u32::from(u)).is_some_and(char::is_whitespace));
     let side = |spaced: bool| size * (CHIP_INSET_EM + if spaced { 0.0 } else { CHIP_GAP_EM });
     let before = if lo == 0 { 0.0 } else { side(spaced(units.get(lo - 1))) };
     (before, side(spaced(units.get(hi))))
@@ -331,12 +328,11 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
         *at += c.len_utf16();
     };
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(&c) = chars.get(i) {
         // A formula, before an escape takes its `\(` for a bracket or emphasis its `_` and `*`.
-        if let Some((tex, next, display)) = math_at(&chars, i) {
-            emit_math(&mut out, &mut at, &chars, i, tex, next, display, formulas);
-            i = next;
+        if let Some((source, tex, display)) = math_at(&chars, i) {
+            emit_math(&mut out, &mut at, source, tex, display, formulas);
+            i += source.len();
             continue;
         }
         // A `$$` that opens no formula is two dollars, neither of them an opener.
@@ -346,11 +342,14 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
             i += 2;
             continue;
         }
-        match c {
-            '\\' if chars.get(i + 1).is_some_and(|n| n.is_ascii_punctuation()) => {
-                push(&mut out, &mut at, chars[i + 1]);
+        if c == '\\' {
+            if let Some(&escaped) = chars.get(i + 1).filter(|n| n.is_ascii_punctuation()) {
+                push(&mut out, &mut at, escaped);
                 i += 2;
+                continue;
             }
+        }
+        match c {
             // A backslash before a newline: a hard line break.
             '\\' if chars.get(i + 1) == Some(&'\n') => {
                 push(&mut out, &mut at, '\n');
@@ -399,7 +398,7 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
                         strike = None;
                     }
                     None if n <= 2 && left && has_closer(&chars, i + n, '~', n, forms) => strike = Some((at, n)),
-                    _ => {
+                    Some(_) | None => {
                         for _ in 0..n {
                             push(&mut out, &mut at, '~');
                         }
@@ -409,9 +408,9 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
             }
             '*' | '_' => {
                 let n = run(&chars, i, c);
-                let before = i.checked_sub(1).map(|k| chars[k]);
+                let before = i.checked_sub(1).and_then(|k| chars.get(k)).copied();
                 let after = chars.get(i + n).copied();
-                let space = |ch: Option<char>| ch.is_none_or(char::is_whitespace);
+                let space = |ch: Option<char>| ch.map_or(true, char::is_whitespace);
                 // `_` inside a word (snake_case) is a letter; `*` with spaces both sides is a star.
                 let word = |ch: Option<char>| ch.is_some_and(char::is_alphanumeric);
                 let opens = !space(after) && (c == '*' || !word(before));
@@ -446,7 +445,7 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
                 if let Some((shown, href, next)) = autolink(&chars, i) {
                     // <https://...> and <someone@host>: the address as written, a link to it.
                     let start = at;
-                    for &ch in &chars[shown] {
+                    for &ch in shown {
                         push(&mut out, &mut at, ch);
                     }
                     out.links.push((start, at, href));
@@ -464,9 +463,9 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
                 // [words](url): the words, the url dropped. A link holds no link (GitHub's rule): an address in its
                 // words is words.
                 Some((words, url, next)) => {
-                    let inner = inline(&chars[words].iter().collect::<String>(), forms, formulas);
+                    let inner = inline(&words.iter().collect::<String>(), forms, formulas);
                     // A link to what a component is (a pull request) is that component's chip, its words kept.
-                    let href: String = chars[url.clone()].iter().collect();
+                    let href: String = url.iter().collect();
                     if let Some(tag) = forms.from_url(href.trim(), Some(&inner.text)) {
                         emit_tag(&mut out, &mut at, tag);
                         i = next;
@@ -488,7 +487,7 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
                     for f in inner.math {
                         out.math.push(InlineMath { at: f.at + base, ..f });
                     }
-                    out.links.push((base, at, chars[url].iter().collect()));
+                    out.links.push((base, at, href));
                     i = next;
                 }
                 None => {
@@ -498,7 +497,8 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
             },
             _ => match bare_url(&chars, i) {
                 // A bare https://, http:// or www. address: its words as written, a link to it.
-                Some((next, href)) => {
+                Some((shown, href)) => {
+                    let next = i + shown.len();
                     // An address of what a component is (a pull request): its chip.
                     if let Some(tag) = forms.from_url(&href, None) {
                         emit_tag(&mut out, &mut at, tag);
@@ -506,7 +506,7 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
                         continue;
                     }
                     let start = at;
-                    for &ch in &chars[i..next] {
+                    for &ch in shown {
                         push(&mut out, &mut at, ch);
                     }
                     out.links.push((start, at, href));
@@ -520,12 +520,18 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
         }
     }
     // Emphasis as runs: each UTF-16 stretch between span edges gets the face of the spans over it; code keeps its face.
-    let mut edges: Vec<usize> = spans.iter().flat_map(|&(a, b, _)| [a, b]).collect();
+    // Each face has only one open slot. Toggle its bit at each edge, including coincident edges.
+    let mut edges: Vec<(usize, u8)> = spans.iter().flat_map(|&(a, b, k)| [(a, k), (b, k)]).collect();
     edges.sort_unstable();
-    edges.dedup();
-    for w in edges.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let k = spans.iter().filter(|s| s.0 <= a && b <= s.1).fold(0u8, |k, s| k | s.2);
+    let mut chips: Vec<(usize, usize)> = out.code.iter().copied().chain(out.tags.iter().map(|t| (t.start, t.end))).collect();
+    chips.sort_unstable();
+    let mut first = 0usize;
+    let mut k = 0u8;
+    for (&(a, bit), &(b, _)) in edges.iter().zip(edges.iter().skip(1)) {
+        k ^= bit;
+        if a == b {
+            continue;
+        }
         let face = match k {
             3 => Face::BoldItalic,
             2 => Face::Bold,
@@ -534,9 +540,10 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
         };
         // Cut around the code spans inside it.
         let mut from = a;
-        let mut chips: Vec<(usize, usize)> = out.code.iter().copied().chain(out.tags.iter().map(|t| (t.start, t.end))).collect();
-        chips.sort_unstable();
-        for &(cs, ce) in chips.iter().filter(|(cs, ce)| *ce > a && *cs < b) {
+        while chips.get(first).is_some_and(|chip| chip.1 <= a) {
+            first += 1;
+        }
+        for &(cs, ce) in chips.iter().skip(first).take_while(|(cs, _)| *cs < b) {
             if cs > from {
                 out.runs.push(Run { start: from, end: cs, face });
             }
@@ -553,12 +560,12 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
 
 /// How many `c`s run from `i`.
 fn run(chars: &[char], i: usize, c: char) -> usize {
-    chars[i..].iter().take_while(|&&t| t == c).count()
+    chars.iter().skip(i).take_while(|&&t| t == c).count()
 }
 
 /// Past the spaces and tabs from `i` (a continuation line's indent).
 fn past_indent(chars: &[char], i: usize) -> usize {
-    i + chars[i..].iter().take_while(|&&t| t == ' ' || t == '\t').count()
+    i + chars.iter().skip(i).take_while(|&&t| t == ' ' || t == '\t').count()
 }
 
 /// Where the last code span, chip or link of `out` ends: a line break's trailing spaces are never taken from before it.
@@ -576,9 +583,9 @@ fn punct(c: char) -> bool {
 /// CommonMark has it: not before white space, and if before punctuation, only after white space or punctuation; and the
 /// mirror. The text's edges count as white space.
 fn flanking(chars: &[char], i: usize, n: usize) -> (bool, bool) {
-    let before = i.checked_sub(1).map(|k| chars[k]);
+    let before = i.checked_sub(1).and_then(|k| chars.get(k)).copied();
     let after = chars.get(i + n).copied();
-    let space = |ch: Option<char>| ch.is_none_or(char::is_whitespace);
+    let space = |ch: Option<char>| ch.map_or(true, char::is_whitespace);
     let loose = |ch: Option<char>| space(ch) || ch.is_some_and(punct);
     let left = !space(after) && (!after.is_some_and(punct) || loose(before));
     let right = !space(before) && (!before.is_some_and(punct) || loose(after));
@@ -595,9 +602,13 @@ fn has_closer(chars: &[char], from: usize, c: char, want: usize, forms: &Forms) 
             j = next;
             continue;
         }
-        if chars[j] == c {
+        if chars.get(j) == Some(&c) {
             let n = run(chars, j, c);
-            let closes = if c == '~' { n == want && flanking(chars, j, n).1 } else { n >= want && j > 0 && !chars[j - 1].is_whitespace() };
+            let closes = if c == '~' {
+                n == want && flanking(chars, j, n).1
+            } else {
+                n >= want && j.checked_sub(1).and_then(|k| chars.get(k)).is_some_and(|t| !t.is_whitespace())
+            };
             if closes {
                 return true;
             }
@@ -612,73 +623,85 @@ fn has_closer(chars: &[char], from: usize, c: char, want: usize, forms: &Forms) 
 /// Where a construct [`inline`] reads whole ends, when one starts at `i`: a formula, an escape, a code span (or an unclosed run of
 /// ticks, which stays ticks), a link, an inline component, an autolink or a bare address.
 fn atom(chars: &[char], i: usize, forms: &Forms) -> Option<usize> {
-    if let Some((_, next, _)) = math_at(chars, i) {
-        return Some(next);
+    if let Some((source, _, _)) = math_at(chars, i) {
+        return Some(i + source.len());
     }
-    match chars[i] {
+    match *chars.get(i)? {
         '\\' => chars.get(i + 1).is_some_and(|n| n.is_ascii_punctuation()).then_some(i + 2),
         '`' => Some(code_span(chars, i).map_or(i + run(chars, i, '`'), |(_, next)| next)),
         '[' => link(chars, i).map(|(_, _, next)| next),
         '<' => autolink(chars, i).map(|(_, _, next)| next).or_else(|| forms.tag(chars, i).map(|(_, next)| next)),
-        _ => bare_url(chars, i).map(|(next, _)| next),
+        _ => bare_url(chars, i).map(|(shown, _)| i + shown.len()),
     }
+}
+
+/// The unmodified text between two matching runs of backticks and the position past the closing run.
+fn between_ticks(chars: &[char], i: usize, ticks: usize) -> Option<(&[char], usize)> {
+    if ticks == 0 {
+        return None;
+    }
+    let start = i + ticks;
+    let j = (start..chars.len()).find(|&j| chars.get(j - 1) != Some(&'`') && run(chars, j, '`') == ticks)?;
+    Some((chars.get(start..j)?, j + ticks))
 }
 
 /// The code span the ticks at `i` open: its words (a line break in them a space; one space each side taken off when both
 /// are there and it is not all spaces) and where it ends. None when no run of as many ticks closes it.
 fn code_span(chars: &[char], i: usize) -> Option<(String, usize)> {
-    let ticks = run(chars, i, '`');
-    // The closing run of exactly as many ticks.
-    let j = (i + ticks..chars.len()).find(|&j| run(chars, j, '`') == ticks && chars[j - 1] != '`')?;
-    let inner: String = chars[i + ticks..j].iter().map(|&c| if c == '\n' { ' ' } else { c }).collect();
-    let inner = if inner.starts_with(' ') && inner.ends_with(' ') && inner.trim() != "" { inner[1..inner.len() - 1].to_owned() } else { inner };
-    Some((inner, j + ticks))
+    let (text, next) = between_ticks(chars, i, run(chars, i, '`'))?;
+    let inner: String = text.iter().map(|&c| if c == '\n' { ' ' } else { c }).collect();
+    let inner = match inner.strip_prefix(' ').and_then(|s| s.strip_suffix(' ')) {
+        Some(trimmed) if !trimmed.trim().is_empty() => trimmed.to_owned(),
+        Some(_) | None => inner,
+    };
+    Some((inner, next))
 }
 
-/// The link `[words](url)` at `i`: its words' and url's ranges in `chars`, and where it ends.
-fn link(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, core::ops::Range<usize>, usize)> {
-    let j = i + 1 + chars[i + 1..].iter().position(|&t| t == ']')?;
+/// The words, URL and end position of a link `[words](url)` at `i`.
+fn link(chars: &[char], i: usize) -> Option<(&[char], &[char], usize)> {
+    let j = i + 1 + chars.get(i + 1..)?.iter().position(|&t| t == ']')?;
     if chars.get(j + 1) != Some(&'(') {
         return None;
     }
-    let k = j + 2 + chars[j + 2..].iter().position(|&t| t == ')')?;
-    Some((i + 1..j, j + 2..k, k + 1))
+    let k = j + 2 + chars.get(j + 2..)?.iter().position(|&t| t == ')')?;
+    Some((chars.get(i + 1..j)?, chars.get(j + 2..k)?, k + 1))
 }
 
 /// The autolink at `i` (CommonMark's): `<scheme:anything>` (a scheme of 2 to 32 letters, digits, `+`, `.` or `-` after a
 /// letter; no space, `<` or `>` in it), a link to itself, or `<someone@host>`, a `mailto:` link. Its words (the address,
 /// without the brackets), where it goes and where it ends.
-fn autolink(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, String, usize)> {
-    let end = i + 1 + chars[i + 1..].iter().position(|&t| t == '>' || t == '<' || t.is_whitespace() || t.is_control())?;
-    if chars[end] != '>' || end == i + 1 {
+fn autolink(chars: &[char], i: usize) -> Option<(&[char], String, usize)> {
+    let end = i + 1 + chars.get(i + 1..)?.iter().position(|&t| t == '>' || t == '<' || t.is_whitespace() || t.is_control())?;
+    if chars.get(end) != Some(&'>') || end == i + 1 {
         return None;
     }
-    let inner = &chars[i + 1..end];
+    let inner = chars.get(i + 1..end)?;
     let address: String = inner.iter().collect();
     let scheme = inner.iter().position(|&t| t == ':').is_some_and(|n| {
         (2..=32).contains(&n)
-            && inner[0].is_ascii_alphabetic()
-            && inner[..n].iter().all(|&t| t.is_ascii_alphanumeric() || matches!(t, '+' | '.' | '-'))
+            && inner.first().is_some_and(char::is_ascii_alphabetic)
+            && inner.iter().take(n).all(|&t| t.is_ascii_alphanumeric() || matches!(t, '+' | '.' | '-'))
     });
     if scheme {
-        return Some((i + 1..end, address, end + 1));
+        return Some((inner, address, end + 1));
     }
     let at = inner.iter().position(|&t| t == '@')?;
-    let (local, host) = (&inner[..at], &inner[at + 1..]);
+    let (local, host) = (inner.get(..at)?, inner.get(at + 1..)?);
     let local_ok = !local.is_empty() && local.iter().all(|&t| t.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_`{|}~-".contains(t));
     let label_ok = |l: &[char]| {
-        (1..=63).contains(&l.len()) && l.iter().all(|&t| t.is_ascii_alphanumeric() || t == '-') && l[0] != '-' && l[l.len() - 1] != '-'
+        (1..=63).contains(&l.len()) && l.iter().all(|&t| t.is_ascii_alphanumeric() || t == '-')
+            && l.first() != Some(&'-') && l.last() != Some(&'-')
     };
     let host_ok = !host.is_empty() && host.split(|&t| t == '.').all(label_ok);
-    (local_ok && host_ok).then(|| (i + 1..end, format!("mailto:{address}"), end + 1))
+    (local_ok && host_ok).then(|| (inner, format!("mailto:{address}"), end + 1))
 }
 
 /// GitHub's extended autolink at `i`: `https://`, `http://` or `www.` where a word may start (the text's start, after
 /// white space or one of `*_~(`), a domain (letters, digits, `-`, `_` in labels split by dots; `www.` needs a dot after
 /// it, and no `_` in its last two labels), then anything up to white space or `<`, less trailing punctuation (`?!.,:*_~'"`,
-/// a `)` it does not balance, an entity's `&name;`). Where it ends and where it goes (`http://` before a `www.`).
-fn bare_url(chars: &[char], i: usize) -> Option<(usize, String)> {
-    if !(i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], '*' | '_' | '~' | '(')) {
+/// a `)` it does not balance, an entity's `&name;`). Returns the visible text and target (`http://` before a `www.`).
+fn bare_url(chars: &[char], i: usize) -> Option<(&[char], String)> {
+    if i.checked_sub(1).and_then(|k| chars.get(k)).is_some_and(|&c| !c.is_whitespace() && !matches!(c, '*' | '_' | '~' | '(')) {
         return None;
     }
     let starts = |s: &str| s.chars().enumerate().all(|(k, c)| chars.get(i + k) == Some(&c));
@@ -691,29 +714,31 @@ fn bare_url(chars: &[char], i: usize) -> Option<(usize, String)> {
     } else {
         return None;
     };
-    let domain_end = domain_at + chars[domain_at..].iter().take_while(|&&t| t.is_alphanumeric() || matches!(t, '-' | '_' | '.')).count();
-    let domain = &chars[domain_at..domain_end];
+    let domain_end = domain_at + chars.get(domain_at..)?.iter().take_while(|&&t| t.is_alphanumeric() || matches!(t, '-' | '_' | '.')).count();
+    let domain = chars.get(domain_at..domain_end)?;
     let labels: Vec<&[char]> = domain.split(|&t| t == '.').filter(|l| !l.is_empty()).collect();
     // `www.` and at least one label after it; a scheme's domain may be one label (localhost).
     if labels.len() < if www { 2 } else { 1 } || labels.iter().rev().take(2).any(|l| l.contains(&'_')) {
         return None;
     }
-    let mut end = domain_end + chars[domain_end..].iter().take_while(|&&t| !t.is_whitespace() && t != '<').count();
+    let mut end = domain_end + chars.get(domain_end..)?.iter().take_while(|&&t| !t.is_whitespace() && t != '<').count();
+    let suffix = chars.get(domain_end..end)?;
+    let open = suffix.iter().filter(|&&t| t == '(').count();
+    let mut close = suffix.iter().filter(|&&t| t == ')').count();
     while end > domain_at {
-        let last = chars[end - 1];
+        let last = *chars.get(end - 1)?;
         if "?!.,:*_~'\"".contains(last) {
             end -= 1;
         } else if last == ')' {
-            let open = chars[i..end].iter().filter(|&&t| t == '(').count();
-            let close = chars[i..end].iter().filter(|&&t| t == ')').count();
             if close <= open {
                 break;
             }
+            close -= 1;
             end -= 1;
         } else if last == ';' {
             // `&amp;` at the end is an entity, not part of the address.
-            let name = chars[domain_at..end - 1].iter().rev().take_while(|t| t.is_ascii_alphanumeric()).count();
-            if name == 0 || end - 1 - name <= domain_at || chars[end - 2 - name] != '&' {
+            let name = chars.get(domain_at..end - 1)?.iter().rev().take_while(|t| t.is_ascii_alphanumeric()).count();
+            if name == 0 || end - 1 - name <= domain_at || chars.get(end - 2 - name) != Some(&'&') {
                 break;
             }
             end -= name + 2;
@@ -725,8 +750,9 @@ fn bare_url(chars: &[char], i: usize) -> Option<(usize, String)> {
     if end <= domain_at + usize::from(www) * 4 {
         return None;
     }
-    let url: String = chars[i..end].iter().collect();
-    Some((end, if www { format!("http://{url}") } else { url }))
+    let shown = chars.get(i..end)?;
+    let url: String = shown.iter().collect();
+    Some((shown, if www { format!("http://{url}") } else { url }))
 }
 
 /// A table column's alignment, from its delimiter cell: `:--` left, `:-:` centre, `--:` right, `---` unsaid.
@@ -755,13 +781,12 @@ pub struct Table {
 pub fn cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let chars: Vec<char> = t.chars().collect();
-    let mut out = vec![String::new()];
+    let mut out = Vec::new();
+    let mut cur = String::new();
     let mut ended = false;
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(&c) = chars.get(i) {
         ended = false;
-        let cur = out.last_mut().expect("one cell at least");
         match c {
             '\\' => {
                 cur.push(c);
@@ -771,17 +796,15 @@ pub fn cells(line: &str) -> Vec<String> {
                 i += 2;
             }
             '`' => {
-                let n = chars[i..].iter().take_while(|&&t| t == '`').count();
-                let close = (i + n..chars.len())
-                    .find(|&j| chars[j - 1] != '`' && chars[j..].iter().take_while(|&&t| t == '`').count() == n);
+                let n = run(&chars, i, '`');
                 let ticks = "`".repeat(n);
-                match close {
-                    Some(j) => {
-                        let inner: String = chars[i + n..j].iter().collect();
+                match between_ticks(&chars, i, n) {
+                    Some((text, next)) => {
+                        let inner: String = text.iter().collect();
                         cur.push_str(&ticks);
                         cur.push_str(&inner.replace("\\|", "|"));
                         cur.push_str(&ticks);
-                        i = j + n;
+                        i = next;
                     }
                     None => {
                         cur.push_str(&ticks);
@@ -790,7 +813,9 @@ pub fn cells(line: &str) -> Vec<String> {
                 }
             }
             '|' => {
-                out.push(String::new());
+                if i != 0 {
+                    out.push(core::mem::take(&mut cur));
+                }
                 ended = true;
                 i += 1;
             }
@@ -800,11 +825,8 @@ pub fn cells(line: &str) -> Vec<String> {
             }
         }
     }
-    if t.starts_with('|') {
-        out.remove(0);
-    }
-    if ended && !out.is_empty() {
-        out.pop();
+    if !ended {
+        out.push(cur);
     }
     out.into_iter().map(|c| c.trim().to_owned()).collect()
 }
@@ -850,7 +872,7 @@ pub fn table(lines: &[&str]) -> Option<(Table, usize)> {
     let n = head.len();
     let mut rows = Vec::new();
     let mut used = 2;
-    for l in &lines[2..] {
+    for l in lines.iter().skip(2) {
         if l.trim().is_empty() || !l.contains('|') {
             break;
         }
@@ -976,7 +998,7 @@ mod tests {
     /// A GitHub table's cells: pipes in code spans and escaped pipes do not split, ragged rows are evened to the header,
     /// alignment comes from the delimiter line.
     #[test]
-    fn tables_split_into_cells() {
+    fn tables_split_into_cells() -> Result<(), &'static str> {
         assert_eq!(cells(r"| a | `x|y` | b \| c |"), ["a", "`x|y`", r"b \| c"]);
         assert_eq!(cells("a | b"), ["a", "b"]);
         assert_eq!(cells(r"| `a\|b` | ``c ` | d`` |"), ["`a|b`", "``c ` | d``"]);
@@ -987,7 +1009,7 @@ mod tests {
         assert_eq!(delimiter("| a | --- |"), None);
         assert_eq!(delimiter("- item"), None);
         let lines = ["| name | n |", "|:--|--:|", "| **a** | 1 |", "| b |", "| c | 3 | extra |", "", "after"];
-        let (t, used) = table(&lines).unwrap();
+        let (t, used) = table(&lines).ok_or("missing table")?;
         assert_eq!(used, 5);
         assert_eq!(t.head, ["name", "n"]);
         assert_eq!(t.align, [Align::Left, Align::Right]);
@@ -997,6 +1019,7 @@ mod tests {
         assert!(table(&["| a | b |", "| c | d |"]).is_none());
         // An escaped pipe shows as a pipe.
         assert_eq!(inline(&cells(r"| a \| b |")[0]).text, "a | b");
+        Ok(())
     }
 
     /// Each link's words as shown and where it goes.
@@ -1127,7 +1150,7 @@ mod tests {
         let m = inline("a **bold** and *it* with `co*de*` [link](http://x) 2 * 3 snake_case_name");
         assert_eq!(m.text, "a bold and it with co*de* link 2 * 3 snake_case_name");
         let face = |s: &str| {
-            let at = m.text.find(s).unwrap();
+            let at = m.text.find(s)?;
             m.runs.iter().find(|r| r.start == at).map(|r| r.face)
         };
         assert_eq!(face("bold"), Some(Face::Bold));

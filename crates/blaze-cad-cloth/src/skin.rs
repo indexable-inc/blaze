@@ -17,25 +17,98 @@
 
 #![blaze::sans_io]
 
+use blaze_int::idx;
 use blaze_math::{Vec3, cos, sin};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_units::Length;
 
 use crate::pose_sweep::JointRot;
 use crate::collider::MeshCollider;
 use crate::detail::GarmentMesh;
-use crate::gltf_io::{JointDef, LoadedGlb};
-use crate::push;
+use crate::gltf_io::{GlbColumns, JointDef, LoadedGlb};
+use crate::{ClothError, Scratch, at, at_mut, push};
+use crate::ClothError::Invalid;
+
+pub(crate) use crate::detail::finite_point as finite;
+
+pub(crate) fn valid_mesh(points: &[Vec3], triangles: &[[u32; 3]]) -> bool {
+    points.len() <= crate::MAX_ELEMENTS && triangles.len() <= crate::MAX_ELEMENTS
+        && points.iter().all(|&p| finite(p))
+        && triangles.iter().all(|t| t.iter().all(|&v| idx(v) < points.len()))
+}
+
+fn weight_sum(j: [u16; 4], w: [f32; 4], count: usize) -> Result<f64, ClothError> {
+    let mut sum = 0.0;
+    for (joint, weight) in j.into_iter().zip(w) {
+        if !weight.is_finite() || weight < 0.0 || (weight > 0.0 && usize::from(joint) >= count) {
+            return Err(Invalid("invalid skin influence"));
+        }
+        sum += f64::from(weight);
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(Invalid("empty skin influence"));
+    }
+    Ok(sum)
+}
+
+pub(crate) fn check_skin(n: usize, joints: &[[u16; 4]], weights: &[[f32; 4]], count: usize) -> Result<(), ClothError> {
+    if n > crate::MAX_ELEMENTS || joints.len() != n || weights.len() != n || count > usize::from(u16::MAX) + 1 {
+        return Err(Invalid("skin dimensions"));
+    }
+    for (&j, &w) in joints.iter().zip(weights) {
+        weight_sum(j, w, count)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_merge(body: &LoadedGlb<'_>, head: &LoadedGlb<'_>) -> Result<(), ClothError> {
+    let head = head.get();
+    let body = body.get();
+    if body.joints.is_empty() || !valid_mesh(&body.positions, &body.triangles) || !valid_mesh(&head.positions, &head.triangles)
+        || head.positions.len() > crate::MAX_ELEMENTS - body.positions.len()
+        || head.triangles.len() > crate::MAX_ELEMENTS - body.triangles.len() {
+        return Err(Invalid("mannequin mesh indices"));
+    }
+    check_skin(body.positions.len(), &body.joints_0, &body.weights_0, body.joints.len())?;
+    let mut name_bytes = crate::MAX_ELEMENTS;
+    for joint in body.joints.iter() {
+        name_bytes = name_bytes.checked_sub(joint.name().len()).ok_or(Invalid("joint name budget"))?;
+    }
+    if !head.joints_0.is_empty() || !head.weights_0.is_empty() {
+        check_skin(head.positions.len(), &head.joints_0, &head.weights_0, body.joints.len())?;
+    }
+    Ok(())
+}
 
 /// Result of transferring smooth skin weights to a [`GarmentMesh`].
-pub struct SkinnedWeights<'a> {
-    pub joints_0: Vec<[u16; 4], Alloc<'a>>,
-    pub weights_0: Vec<[f32; 4], Alloc<'a>>,
+pub struct SkinnedWeights<'a>(pub(crate) crate::Storage<'a, SkinColumns>);
+
+impl SkinnedWeights<'_> {
+    pub fn get(&self) -> &SkinColumns {
+        &self.0.0
+    }
+}
+
+#[blaze::linear]
+pub struct SkinColumns {
+    pub joints_0: Vec<[u16; 4]>,
+    pub weights_0: Vec<[f32; 4]>,
+}
+
+impl DropWith<Alloc<'_>> for SkinColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.joints_0.drop_with(alloc);
+        self.weights_0.drop_with(alloc);
+    }
 }
 
 /// Finding emitted by [`body_clearance_check`] or [`pose_fit_check`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ClearanceFinding {
+    /// Present when the verification itself failed, including failed allocations.
+    pub cause: Option<ClothError>,
+    /// `u32::MAX` means the check could not certify any clearance.
     pub worst_vertex: u32,
     pub position: Vec3,
     /// Minimum signed distance to the body mesh (negative = penetration).
@@ -55,12 +128,15 @@ pub fn merge_skinned_mannequin<'a>(
     body: &LoadedGlb<'_>,
     head: &LoadedGlb<'_>,
     alloc: Alloc<'a>,
-) -> Result<LoadedGlb<'a>, AllocFailure> {
-    let mut positions = Vec::new_in(alloc);
-    let mut triangles = Vec::new_in(alloc);
-    let mut joints_0 = Vec::new_in(alloc);
-    let mut weights_0 = Vec::new_in(alloc);
-    let mut joints = Vec::new_in(alloc);
+) -> Result<LoadedGlb<'a>, ClothError> {
+    check_merge(body, head)?;
+    let head = head.get();
+    let body = body.get();
+    let mut positions = Scratch::new(alloc);
+    let mut triangles = Scratch::new(alloc);
+    let mut joints_0 = Scratch::new(alloc);
+    let mut weights_0 = Scratch::new(alloc);
+    let mut joints = Scratch::new(alloc);
 
     for &p in body.positions.iter() {
         push(&mut positions, p)?;
@@ -75,7 +151,7 @@ pub fn merge_skinned_mannequin<'a>(
         push(&mut weights_0, w)?;
     }
 
-    let head_base = positions.len() as u32;
+    let head_base = crate::checked_int::<u32, _>(positions.len(), Invalid("head offset"))?;
     for &p in head.positions.iter() {
         push(&mut positions, p)?;
     }
@@ -90,12 +166,13 @@ pub fn merge_skinned_mannequin<'a>(
             push(&mut weights_0, w)?;
         }
     } else {
-        // Fallback if an unskinned head mesh is ever passed: bind to `head` or root joint.
-        let head_j = body
+        // An unskinned head can only be attached to an explicit head joint.
+        let head_index = body
             .joints
             .iter()
-            .position(|j| core::str::from_utf8(&j.name).ok() == Some("head"))
-            .unwrap_or(0) as u16;
+            .position(|j| j.name() == b"head")
+            .ok_or(Invalid("missing head joint"))?;
+        let head_j = crate::checked_int::<u16, _>(head_index, Invalid("head joint index"))?;
         for _ in 0..head.positions.len() {
             push(&mut joints_0, [head_j, 0, 0, 0])?;
             push(&mut weights_0, [1.0, 0.0, 0.0, 0.0])?;
@@ -103,14 +180,12 @@ pub fn merge_skinned_mannequin<'a>(
     }
 
     for j in body.joints.iter() {
-        let mut nm = Vec::new_in(alloc);
-        for &b in j.name.iter() {
-            push(&mut nm, b)?;
-        }
+        let mut nm = Scratch::new(alloc);
+        nm.try_extend_from_slice(j.name())?;
         push(
             &mut joints,
             JointDef {
-                name: nm,
+                name: crate::owned(nm.into_vec(), alloc),
                 parent: j.parent,
                 translation: j.translation,
                 rotation: j.rotation,
@@ -120,13 +195,20 @@ pub fn merge_skinned_mannequin<'a>(
         )?;
     }
 
-    Ok(LoadedGlb { positions, triangles, joints_0, weights_0, joints })
+    Ok(LoadedGlb(crate::owned(GlbColumns {
+        positions: positions.into_vec(),
+        triangles: triangles.into_vec(),
+        joints_0: joints_0.into_vec(),
+        weights_0: weights_0.into_vec(),
+        joints: joints.into_vec(),
+    }, alloc)))
 }
 
 /// Transfer smooth 57-joint skin weights from the rigged body `body_glb` (accelerated by
 /// `body_collider`) onto every vertex of `garment`, followed by `smooth_iters` rounds of
 /// topological Laplacian weight smoothing on soft cloth vertices (rigid hardware vertices stay
 /// locked to their mount point's single bone weight vector!).
+/// Each vertex and directed adjacency permits up to 65,536 joint updates.
 pub fn transfer_skin_weights<'a>(
     garment: &GarmentMesh<'_>,
     body_glb: &LoadedGlb<'_>,
@@ -134,65 +216,68 @@ pub fn transfer_skin_weights<'a>(
     smooth_iters: u32,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<SkinnedWeights<'a>, AllocFailure> {
-    let n_verts = garment.positions.len();
-    let n_joints = body_glb.joints.len().max(1);
+) -> Result<SkinnedWeights<'a>, ClothError> {
+    let rig = body_glb.get();
+    let geometry = garment.get();
+    let n_verts = geometry.positions.len();
+    let n_joints = rig.joints.len();
+    check_skin(rig.positions.len(), &rig.joints_0, &rig.weights_0, n_joints)?;
+    if n_joints == 0 || !garment.valid_topology() || geometry.rigid_anchor.len() != n_verts
+        || body_collider.positions().len() != rig.positions.len()
+        || !valid_mesh(body_collider.positions(), body_collider.triangles()) {
+        return Err(Invalid("weight transfer topology"));
+    }
+    // Smoothing holds two dense f32 matrices at once. Limit each to 128 MiB.
+    let cells = n_verts.checked_mul(n_joints)
+        .filter(|&n| n <= 32 * 1024 * 1024)
+        .ok_or(Invalid("skin matrix size"))?;
+    if n_verts != 0 && idx(smooth_iters) > crate::MAX_ITERATIONS.min(65_536 / n_joints) {
+        return Err(Invalid("skin smoothing work budget"));
+    }
 
     // Dense weight matrix during projection & smoothing (n_verts * n_joints floats in scratch).
-    let mut dense = Vec::new_in(scratch);
-    for _ in 0..(n_verts * n_joints) {
+    let mut dense = Scratch::new(scratch);
+    for _ in 0..cells {
         push(&mut dense, 0.0f32)?;
     }
 
     let mut samples = [(0u32, Vec3::ZERO, [0.0f64; 3], 0.0f64); 6];
-    for vi in 0..n_verts {
-        let query_p = garment.rigid_anchor[vi].unwrap_or(garment.positions[vi]);
+    for ((&anchor, &position), row) in geometry.rigid_anchor.iter().zip(geometry.positions.iter())
+        .zip(dense.as_mut_slice().chunks_exact_mut(n_joints)) {
+        let query_p = anchor.unwrap_or(position);
+        if !finite(query_p) { return Err(Invalid("non-finite rigid anchor")); }
         let found = body_collider.nearest_surface_samples(query_p, &mut samples);
-        let row = &mut dense[vi * n_joints..(vi + 1) * n_joints];
-        if found == 0 || body_glb.joints_0.is_empty() {
-            row[0] = 1.0;
-            continue;
-        }
-        let d0_sq = samples[0].3;
+        let samples = samples.get(..found).ok_or(Invalid("surface sample count"))?;
+        let d0_sq = samples.first().ok_or(Invalid("no surface sample"))?.3;
         // Adaptive smooth kernel bandwidth: wider away from skin (loose hems/pockets) so weights
         // never snap discontinuously between torso and arm bones!
         let sigma2 = (d0_sq * 1.5).max(0.018 * 0.018);
-        let mut w_total = 0.0f64;
-        for s in &samples[..found] {
+        for s in samples {
             let (ti, _, bary, d2) = *s;
-            let [ia, ib, ic] = body_collider.triangles[ti as usize];
-            let k_w = 1.0 / (d2 + sigma2);
-            w_total += k_w;
-            let tri_verts = [(ia as usize, bary[0]), (ib as usize, bary[1]), (ic as usize, bary[2])];
-            for (bv, bw) in tri_verts {
-                if bv < body_glb.joints_0.len() && bw > 0.0 {
-                    let jv = body_glb.joints_0[bv];
-                    let wv = body_glb.weights_0[bv];
-                    for slot in 0..4 {
-                        let ji = jv[slot] as usize;
-                        let jw = wv[slot] as f64;
-                        if ji < n_joints && jw > 0.0 {
-                            row[ji] += (k_w * bw * jw) as f32;
-                        }
+            let triangle = at(body_collider.triangles(), idx(ti))?;
+            if !d2.is_finite() || d2 < 0.0 || bary.iter().any(|&b| !b.is_finite()) {
+                return Err(Invalid("invalid surface sample"));
+            }
+            let denom = d2 + sigma2;
+            if !denom.is_finite() { return Err(Invalid("skin kernel overflow")); }
+            let k_w = 1.0 / denom;
+            for (v, bw) in triangle.into_iter().zip(bary) {
+                let i = idx(v);
+                let jv = at(&rig.joints_0, i)?;
+                let wv = at(&rig.weights_0, i)?;
+                let scale = k_w * bw.max(0.0) / weight_sum(jv, wv, n_joints)?;
+                for (joint, weight) in jv.into_iter().zip(wv) {
+                    if weight > 0.0 {
+                        let cell = row.get_mut(usize::from(joint)).ok_or(Invalid("skin joint index"))?;
+                        *cell += crate::narrow_f32(scale * f64::from(weight));
                     }
                 }
             }
         }
-        if w_total > 1e-12 {
-            let mut sum = 0.0f32;
-            for x in row.iter() {
-                sum += *x;
-            }
-            if sum > 1e-9 {
-                let inv = 1.0 / sum;
-                for x in row.iter_mut() {
-                    *x *= inv;
-                }
-            } else {
-                row[0] = 1.0;
-            }
-        } else {
-            row[0] = 1.0;
+        let sum = row.iter().fold(0.0f64, |acc, &x| acc + f64::from(x));
+        if !sum.is_finite() || sum <= 0.0 { return Err(Invalid("invalid projected skin weights")); }
+        for x in row.iter_mut() {
+            *x = crate::narrow_f32(f64::from(*x) / sum);
         }
     }
 
@@ -200,8 +285,8 @@ pub fn transfer_skin_weights<'a>(
     // skin-weight smoothing flows seamlessly across every sewn seam (`front_fly`, `jacket_cf_zip`,
     // `armscye`, `collar`) and two sewn panels NEVER tear apart during animation!
     if smooth_iters > 0 && n_verts > 0 {
-        let mut adj_edges = Vec::new_in(scratch);
-        for &[a, b, c] in garment.triangles.iter() {
+        let mut adj_edges = Scratch::new(scratch);
+        for &[a, b, c] in geometry.triangles.iter() {
             let ra = garment.weld_of(a);
             let rb = garment.weld_of(b);
             let rc = garment.weld_of(c);
@@ -212,53 +297,57 @@ pub fn transfer_skin_weights<'a>(
             push(&mut adj_edges, (rc, ra))?;
             push(&mut adj_edges, (ra, rc))?;
         }
-        adj_edges.sort_unstable();
-        let mut row_start = Vec::new_in(scratch);
+        adj_edges.as_mut_slice().sort_unstable();
+        let mut row_start = Scratch::new(scratch);
         for _ in 0..=n_verts {
             push(&mut row_start, 0usize)?;
         }
         // Compact unique adjacency edges.
-        let mut unique_nbrs = Vec::new_in(scratch);
+        let mut unique_nbrs = Scratch::new(scratch);
         let mut prev = (u32::MAX, u32::MAX);
-        for &(u, v) in adj_edges.iter() {
+        for &(u, v) in adj_edges.as_slice().iter() {
             if u != v && (u, v) != prev {
                 prev = (u, v);
                 push(&mut unique_nbrs, v)?;
-                row_start[u as usize + 1] += 1;
+                *row_start.as_mut_slice().get_mut(idx(u) + 1).ok_or(Invalid("adjacency row"))? += 1;
             }
         }
-        for i in 0..n_verts {
-            row_start[i + 1] += row_start[i];
+        let mut offset = 0;
+        for count in row_start.as_mut_slice().iter_mut() {
+            offset += *count;
+            *count = offset;
         }
 
-        let mut next_dense = Vec::new_in(scratch);
-        for &x in dense.iter() {
+        let mut next_dense = Scratch::new(scratch);
+        for &x in dense.as_slice().iter() {
             push(&mut next_dense, x)?;
         }
 
         for _ in 0..smooth_iters {
-            for vi in 0..n_verts {
-                let r = garment.weld_of(vi as u32) as usize;
-                let off = vi * n_joints;
-                if r != vi || garment.rigid_anchor[vi].is_some() {
-                    next_dense[off..off + n_joints].copy_from_slice(&dense[r * n_joints..(r + 1) * n_joints]);
+            let rows = dense.as_slice().chunks_exact(n_joints);
+            for (vi, (dest, &anchor)) in next_dense.as_mut_slice().chunks_exact_mut(n_joints)
+                .zip(geometry.rigid_anchor.iter()).enumerate() {
+                let id = crate::checked_int::<u32, _>(vi, Invalid("skin vertex index"))?;
+                let r = idx(garment.weld_of(id));
+                let source = rows.clone().nth(r).ok_or(Invalid("skin weld root"))?;
+                let start = at(row_start.as_slice(), vi)?;
+                let end = at(row_start.as_slice(), vi + 1)?;
+                if r != vi || anchor.is_some() || start == end {
+                    // Both slices are exact chunks of the same width.
+                    dest.copy_from_slice(source);
                     continue;
                 }
-                let s = row_start[vi];
-                let e = row_start[vi + 1];
-                if e == s {
-                    next_dense[off..off + n_joints].copy_from_slice(&dense[off..off + n_joints]);
-                    continue;
+                let neighbors = unique_nbrs.as_slice().get(start..end).ok_or(Invalid("adjacency range"))?;
+                let degree = crate::checked_int::<u32, _>(neighbors.len(), Invalid("skin degree"))?;
+                let nbr_w = 0.50f32 / crate::narrow_f32(f64::from(degree));
+                for (out, &x) in dest.iter_mut().zip(source) {
+                    *out = x * 0.50;
                 }
-                let deg = (e - s) as f32;
-                let self_w = 0.50f32;
-                let nbr_w = 0.50f32 / deg;
-                for j in 0..n_joints {
-                    let mut acc = dense[off + j] * self_w;
-                    for &nb in &unique_nbrs[s..e] {
-                        acc += dense[(nb as usize) * n_joints + j] * nbr_w;
+                for &nb in neighbors {
+                    let other = rows.clone().nth(idx(nb)).ok_or(Invalid("skin neighbor"))?;
+                    for (out, &x) in dest.iter_mut().zip(other) {
+                        *out += x * nbr_w;
                     }
-                    next_dense[off + j] = acc;
                 }
             }
             core::mem::swap(&mut dense, &mut next_dense);
@@ -267,11 +356,12 @@ pub fn transfer_skin_weights<'a>(
 
     // Quantize to top-4 influences normalized to 1.0 strictly on canonical welded roots, then copy
     // bit-for-bit identical `(joints_0, weights_0)` to every UV-split seam twin!
-    let mut joints_0 = Vec::new_in(alloc);
-    let mut weights_0 = Vec::new_in(alloc);
+    let mut joints_0 = Scratch::new(alloc);
+    let mut weights_0 = Scratch::new(alloc);
     for vi in 0..n_verts {
-        let r = garment.weld_of(vi as u32) as usize;
-        let row = &dense[r * n_joints..(r + 1) * n_joints];
+        let id = crate::checked_int::<u32, _>(vi, Invalid("skin vertex index"))?;
+        let r = idx(garment.weld_of(id));
+        let row = dense.as_slice().chunks_exact(n_joints).nth(r).ok_or(Invalid("skin weld root"))?;
         let mut top_j = [0u16; 4];
         let mut top_w = [0.0f32; 4];
         for (ji, &w) in row.iter().enumerate() {
@@ -279,73 +369,89 @@ pub fn transfer_skin_weights<'a>(
                 continue;
             }
             // Insert into sorted top-4 descending.
-            for slot in 0..4 {
-                if w > top_w[slot] {
-                    for shift in (slot + 1..4).rev() {
-                        top_w[shift] = top_w[shift - 1];
-                        top_j[shift] = top_j[shift - 1];
-                    }
-                    top_w[slot] = w;
-                    top_j[slot] = ji as u16;
-                    break;
+            let mut joint = crate::checked_int::<u16, _>(ji, Invalid("joint index"))?;
+            let mut weight = w;
+            let mut shifting = false;
+            for (prior_j, prior_w) in top_j.iter_mut().zip(top_w.iter_mut()) {
+                if shifting || weight > *prior_w {
+                    shifting = true;
+                    core::mem::swap(prior_w, &mut weight);
+                    core::mem::swap(prior_j, &mut joint);
                 }
             }
         }
-        let sum = top_w[0] + top_w[1] + top_w[2] + top_w[3];
-        if sum > 1e-9 {
+        let [a, b, c, d] = top_w;
+        let sum = a + b + c + d;
+        if sum.is_finite() && sum > 1e-9 {
             let inv = 1.0 / sum;
             for w in top_w.iter_mut() {
                 *w *= inv;
             }
         } else {
-            top_j = [0, 0, 0, 0];
-            top_w = [1.0, 0.0, 0.0, 0.0];
+            return Err(Invalid("empty smoothed skin weights"));
         }
         push(&mut joints_0, top_j)?;
         push(&mut weights_0, top_w)?;
     }
 
-    Ok(SkinnedWeights { joints_0, weights_0 })
+    Ok(SkinnedWeights(crate::owned(SkinColumns {
+        joints_0: joints_0.into_vec(),
+        weights_0: weights_0.into_vec(),
+    }, alloc)))
 }
 
-/// Remove triangles belonging to `inner_layer` (e.g. `0` = undershirt) whose vertices are all
-/// strictly covered by the outer garment (`outer_collider` negative signed distance deeper than
-/// `cull_margin`, or below `keep_above_y`), guaranteeing zero inner-layer poke-through in ANY pose!
+/// Compact the inner layer and its material and panel columns in one pass.
+/// Remove covered faces and faces crossing the upper neckline (`keep_at_most_y`).
 pub fn cull_occluded_inner_layer(
     garment: &mut GarmentMesh<'_>,
     inner_layer: u8,
     keep_above_y: f64,
     keep_below_y: f64,
     keep_max_abs_x: f64,
+    keep_at_most_y: f64,
 ) -> usize {
+    let garment = garment.columns_mut();
     let orig = garment.triangles.len();
     let has_tri_panel = garment.tri_panel.len() == orig;
+    if garment.tri_fabric.len() != orig || garment.tri_layer.len() != orig
+        || (!has_tri_panel && !garment.tri_panel.is_empty()) || !valid_mesh(&garment.positions, &garment.triangles)
+        || !keep_above_y.is_finite() || !keep_below_y.is_finite()
+        || !keep_max_abs_x.is_finite() || !keep_at_most_y.is_finite() {
+        // Culling is optional. Preserve all triangles when visibility cannot be established.
+        return 0;
+    }
     let mut write = 0usize;
     for read in 0..orig {
-        let tri = garment.triangles[read];
-        let layer = garment.tri_layer[read];
+        let Some(&tri) = garment.triangles.get(read) else { return 0 };
+        let Some(&layer) = garment.tri_layer.get(read) else { return 0 };
         let mut keep = true;
         if layer == inner_layer {
-            let pa = garment.positions[tri[0] as usize];
-            let pb = garment.positions[tri[1] as usize];
-            let pc = garment.positions[tri[2] as usize];
+            let [Some(pa), Some(pb), Some(pc)] = tri.map(|v| garment.positions.get(idx(v))) else {
+                return 0;
+            };
             let max_y = pa.y.max(pb.y).max(pc.y);
             let min_y = pa.y.min(pb.y).min(pc.y);
             let max_x = pa.x.abs().max(pb.x.abs()).max(pc.x.abs());
             let min_z = pa.z.min(pb.z).min(pc.z);
             // Keep only the visible front V-throat collarbone zone of the undershirt (strictly
             // inside the collar opening so zero specks ever poke through shoulders or back!).
-            if (max_y < keep_above_y && min_y > keep_below_y) || max_x > keep_max_abs_x || min_z > 0.045 {
+            if (max_y < keep_above_y && min_y > keep_below_y)
+                || max_y > keep_at_most_y || max_x > keep_max_abs_x || min_z > 0.045 {
                 keep = false;
             }
         }
         if keep {
-            garment.triangles[write] = tri;
-            garment.tri_fabric[write] = garment.tri_fabric[read];
-            garment.tri_layer[write] = layer;
+            let Some(&fabric) = garment.tri_fabric.get(read) else { return 0 };
+            let (Some(t), Some(f), Some(l)) = (garment.triangles.get_mut(write),
+                garment.tri_fabric.get_mut(write), garment.tri_layer.get_mut(write)) else { return 0 };
             if has_tri_panel {
-                garment.tri_panel[write] = garment.tri_panel[read];
+                let Some(&panel) = garment.tri_panel.get(read) else { return 0 };
+                let Some(dest) = garment.tri_panel.get_mut(write) else { return 0 };
+                *dest = panel;
             }
+            *t = tri;
+            *f = fabric;
+            *l = layer;
             write += 1;
         }
     }
@@ -366,15 +472,41 @@ pub fn body_clearance_check(
     body_collider: &MeshCollider<'_>,
     min_required: Length,
 ) -> Result<Length, ClearanceFinding> {
-    check_clearance(&garment.triangles, body_collider, min_required, |vi| garment.positions[vi])
+    check_clearance(&garment.get().triangles, body_collider, min_required, |vi| {
+        garment.get().positions.get(vi).copied().ok_or_else(unchecked_clearance)
+    })
+}
+
+/// No vertex could certify clearance. MAX is outside every accepted mesh.
+pub(crate) fn unchecked_clearance() -> ClearanceFinding {
+    clearance_failure(Invalid("invalid or absent clearance sample"))
+}
+
+pub(crate) fn clearance_failure(cause: ClothError) -> ClearanceFinding {
+    ClearanceFinding { cause: Some(cause), worst_vertex: u32::MAX, position: Vec3::ZERO,
+        min_clearance: Length::mm(0.0), violating_vertices: 0 }
+}
+
+pub(crate) fn checked_length(m: f64) -> Option<Length> {
+    if !m.is_finite() || (m * 1e9).abs() >= 9.223_372_036_854_775e18 {
+        return None;
+    }
+    Some(Length::m(m))
+}
+
+pub(crate) fn clearance_length(m: f64) -> Result<Length, ClearanceFinding> {
+    checked_length(m).ok_or_else(unchecked_clearance)
 }
 
 fn check_clearance(
     triangles: &[[u32; 3]],
     body_collider: &MeshCollider<'_>,
     min_required: Length,
-    position: impl Fn(usize) -> Vec3,
+    position: impl Fn(usize) -> Result<Vec3, ClearanceFinding>,
 ) -> Result<Length, ClearanceFinding> {
+    if triangles.is_empty() || body_collider.triangles().is_empty() {
+        return Err(unchecked_clearance());
+    }
     let req_m = min_required.as_m();
     let mut worst_d = f64::INFINITY;
     let mut worst_v = 0u32;
@@ -384,10 +516,12 @@ fn check_clearance(
     // Only check vertices referenced by active triangles.
     for &[a, b, c] in triangles.iter() {
         for v in [a, b, c] {
-            let p = position(v as usize);
+            let p = position(idx(v))?;
+            if !finite(p) { return Err(unchecked_clearance()); }
             let q = body_collider.query(p);
+            if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(unchecked_clearance()); }
             if q.signed_dist < req_m {
-                violating += 1;
+                violating = violating.saturating_add(1);
             }
             if q.signed_dist < worst_d {
                 worst_d = q.signed_dist;
@@ -398,13 +532,14 @@ fn check_clearance(
     }
     if violating > 0 {
         Err(ClearanceFinding {
+            cause: None,
             worst_vertex: worst_v,
             position: worst_p,
-            min_clearance: Length::m(worst_d),
+            min_clearance: clearance_length(worst_d)?,
             violating_vertices: violating,
         })
     } else {
-        Ok(Length::m(if worst_d.is_finite() { worst_d } else { 0.0 }))
+        clearance_length(worst_d)
     }
 }
 
@@ -419,41 +554,72 @@ pub fn pose_fit_check(
     min_required: Length,
     scratch: Alloc<'_>,
 ) -> Result<Length, ClearanceFinding> {
-    if body_glb.joints.is_empty() || body_glb.joints_0.is_empty() {
-        return Ok(Length::mm(0.0));
+    let rig = body_glb.get();
+    let count = rig.joints.len();
+    check_skin(rig.positions.len(), &rig.joints_0, &rig.weights_0, count)
+        .map_err(clearance_failure)?;
+    check_skin(garment.get().positions.len(), &weights.get().joints_0, &weights.get().weights_0, count)
+        .map_err(clearance_failure)?;
+    if !arm_drop_rad.is_finite() || !valid_mesh(&rig.positions, &rig.triangles)
+        || !valid_mesh(&garment.get().positions, &garment.get().triangles) {
+        return Err(unchecked_clearance());
     }
-    let skin_mats = match compute_arm_drop_skin_matrices(&body_glb.joints, arm_drop_rad, scratch) {
+    let skin_mats = match compute_arm_drop_skin_matrices(&rig.joints, arm_drop_rad, scratch) {
         Ok(m) => m,
-        Err(_) => return Ok(Length::mm(0.0)),
+        Err(e) => return Err(clearance_failure(e)),
     };
 
     // Skin body vertices into the test pose and build posed body collider.
-    let mut posed_body_pos = Vec::new_in(scratch);
-    for i in 0..body_glb.positions.len() {
-        let p = lbs_point(body_glb.positions[i], body_glb.joints_0[i], body_glb.weights_0[i], &skin_mats);
-        if posed_body_pos.try_push(p).is_err() {
-            return Ok(Length::mm(0.0));
-        }
+    let mut posed_body_pos = Scratch::new(scratch);
+    for ((&point, &joints), &weights) in rig.positions.iter()
+        .zip(rig.joints_0.iter()).zip(rig.weights_0.iter()) {
+        let p = lbs_point(point, joints, weights, skin_mats.as_slice())
+            .map_err(clearance_failure)?;
+        push(&mut posed_body_pos, p).map_err(|e| clearance_failure(e.into()))?;
     }
-    let posed_body_col = match MeshCollider::build(&posed_body_pos, &body_glb.triangles, false, scratch) {
+    let posed_body_col = match MeshCollider::build(posed_body_pos.as_slice(), &rig.triangles, false, scratch) {
         Ok(c) => c,
-        Err(_) => return Ok(Length::mm(0.0)),
+        Err(e) => return Err(clearance_failure(e)),
     };
 
-    check_clearance(&garment.triangles, &posed_body_col, min_required, |vi| {
-        lbs_point(garment.positions[vi], weights.joints_0[vi], weights.weights_0[vi], &skin_mats)
+    check_clearance(&garment.get().triangles, &posed_body_col, min_required, |vi| {
+        lbs_point(
+            *garment.get().positions.get(vi).ok_or_else(unchecked_clearance)?,
+            *weights.get().joints_0.get(vi).ok_or_else(unchecked_clearance)?,
+            *weights.get().weights_0.get(vi).ok_or_else(unchecked_clearance)?,
+            skin_mats.as_slice(),
+        )
+            .map_err(clearance_failure)
     })
 }
 
 /// A posed mannequin state (e.g. relaxed A-pose with arms lowered 34° and elbows gently bent 8°)
 /// carrying the posed body vertex positions, posed joint world positions, and exact 4×4 skinning
 /// matrices so garments draped in A-pose can be **exact-inverse-skinned** back to T-pose bind!
-pub struct PosedMannequin<'a> {
-    pub positions: Vec<Vec3, Alloc<'a>>,
+pub struct PosedMannequin<'a>(pub(crate) crate::Storage<'a, PoseColumns>);
+
+impl PosedMannequin<'_> {
+    pub fn get(&self) -> &PoseColumns {
+        &self.0.0
+    }
+}
+
+#[blaze::linear]
+pub struct PoseColumns {
+    pub positions: Vec<Vec3>,
     /// Per-joint column-major 4×4 skinning matrix `W_j(pose) * IBM_j`.
-    pub skin_mats: Vec<[f64; 16], Alloc<'a>>,
+    pub skin_mats: Vec<[f64; 16]>,
     /// Per-joint world origin in the posed state (for automatic sleeve LimbTube axes!).
-    pub joint_world_pos: Vec<Vec3, Alloc<'a>>,
+    pub joint_world_pos: Vec<Vec3>,
+}
+
+impl DropWith<Alloc<'_>> for PoseColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.positions.drop_with(alloc);
+        self.skin_mats.drop_with(alloc);
+        self.joint_world_pos.drop_with(alloc);
+    }
 }
 
 /// Pose `body_glb` into a relaxed standing A-pose using exact **world-space pivot rotations**
@@ -464,7 +630,8 @@ pub fn pose_body_for_drape<'a>(
     arm_drop_rad: f64,
     elbow_bend_rad: f64,
     alloc: Alloc<'a>,
-) -> Result<PosedMannequin<'a>, AllocFailure> {
+) -> Result<PosedMannequin<'a>, ClothError> {
+    if !arm_drop_rad.is_finite() || !elbow_bend_rad.is_finite() { return Err(Invalid("drape angle")); }
     let rots = [
         JointRot { joint: "upperarm_l", axis: [0.0, 0.0, 1.0], angle_rad: arm_drop_rad },
         JointRot { joint: "upperarm_r", axis: [0.0, 0.0, 1.0], angle_rad: -arm_drop_rad },
@@ -472,7 +639,7 @@ pub fn pose_body_for_drape<'a>(
         JointRot { joint: "lowerarm_r", axis: [0.0, 1.0, 0.0], angle_rad: elbow_bend_rad },
     ];
     let count = if elbow_bend_rad.abs() > 1e-6 { 4 } else { 2 };
-    pose_joints(body_glb, &rots[..count], PoseMode::Drape, alloc)
+    pose_joints(body_glb, rots.get(..count).ok_or(Invalid("drape rotation count"))?, PoseMode::Drape, alloc)
 }
 
 // Preserve each consumer's rotation thresholds and floating-point skinning order.
@@ -498,123 +665,110 @@ pub(crate) fn pose_joints<'a>(
     rots: &[JointRot],
     mode: PoseMode,
     alloc: Alloc<'a>,
-) -> Result<PosedMannequin<'a>, AllocFailure> {
-    let n_joints = body_glb.joints.len();
-    let mut world = Vec::new_in(alloc);
-    let mut computed = Vec::new_in(alloc);
+) -> Result<PosedMannequin<'a>, ClothError> {
+    let rig = body_glb.get();
+    let n_joints = rig.joints.len();
+    if n_joints > usize::from(u16::MAX) + 1 { return Err(Invalid("too many joints")); }
+    if rig.positions.len() > crate::MAX_ELEMENTS { return Err(Invalid("too many posed vertices")); }
+    // Every rotation may need both a name lookup and a complete subtree walk.
+    let rotation_budget = n_joints.saturating_add(rots.len()).saturating_mul(1024);
+    if rots.len() > crate::MAX_ITERATIONS || (n_joints != 0 && rots.len() > rotation_budget / n_joints) {
+        return Err(Invalid("joint rotation work budget"));
+    }
+    let order = joint_order(&rig.joints, alloc)?;
+    let mut world = Scratch::new(alloc);
+    let mut affected = Scratch::new(alloc);
     for _ in 0..n_joints {
         push(&mut world, [0.0; 16])?;
-        push(&mut computed, false)?;
+        push(&mut affected, false)?;
     }
-
-    // 1. Compute bind-pose world matrices parent-before-child (bounded loop, rule 18).
-    let mut remaining = n_joints;
-    let mut guard = 0usize;
-    while remaining > 0 && guard <= n_joints {
-        guard += 1;
-        for i in 0..n_joints {
-            if computed[i] {
-                continue;
-            }
-            if let Some(p) = body_glb.joints[i].parent {
-                if !computed[p as usize] {
-                    continue;
-                }
-            }
-            let local = mat4_from_trs(
-                body_glb.joints[i].translation,
-                body_glb.joints[i].rotation,
-                body_glb.joints[i].scale,
-            );
-            world[i] = match body_glb.joints[i].parent {
-                Some(p) => mat4_mul(world[p as usize], local),
-                None => local,
-            };
-            computed[i] = true;
-            remaining -= 1;
-        }
+    for &i in order.as_slice().iter() {
+        let j = rig.joints.get(i).ok_or(Invalid("joint index"))?;
+        let local = mat4_from_trs(j.translation, j.rotation, j.scale);
+        let transform = match j.parent {
+            Some(p) => mat4_mul(at(world.as_slice(), idx(p))?, local),
+            None => local,
+        };
+        *at_mut(world.as_mut_slice(), i)? = transform;
     }
-
-    let is_descendant = |mut ji: usize, anc: usize| -> bool {
-        let mut steps = 0usize;
-        while steps <= n_joints {
-            if ji == anc {
-                return true;
-            }
-            match body_glb.joints[ji].parent {
-                Some(p) => ji = p as usize,
-                None => return false,
-            }
-            steps += 1;
-        }
-        false
-    };
 
     // 2. Apply each requested world-space pivot rotation to the target joint and its subtree.
     for rot in rots.iter() {
         if matches!(mode, PoseMode::Sweep) && rot.angle_rad.abs() <= 1e-12 {
             continue;
         }
-        let ji_opt = body_glb
+        let ji_opt = rig
             .joints
             .iter()
-            .position(|j| core::str::from_utf8(&j.name).ok() == Some(rot.joint));
+            .position(|j| j.name() == rot.joint.as_bytes());
         if let Some(ji) = ji_opt {
-            let piv = Vec3::new(world[ji][12], world[ji][13], world[ji][14]);
-            let ax = Vec3::new(rot.axis[0], rot.axis[1], rot.axis[2]);
+            let [.., x, y, z, _] = at(world.as_slice(), ji)?;
+            let piv = Vec3::new(x, y, z);
+            let [ax, ay, az] = rot.axis;
+            let ax = Vec3::new(ax, ay, az);
             let axis = match mode {
                 PoseMode::Drape => ax,
-                PoseMode::Sweep | PoseMode::Canonical => ax.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0)),
+                PoseMode::Sweep | PoseMode::Canonical => ax.normalized().ok_or(Invalid("rotation axis"))?,
             };
+            if !finite(axis) || !rot.angle_rad.is_finite() { return Err(Invalid("pose rotation")); }
             let m = pivot_rot(piv, axis, rot.angle_rad);
-            for i in 0..n_joints {
-                if is_descendant(i, ji) {
-                    world[i] = mat4_mul(m, world[i]);
+            for &i in order.as_slice().iter() {
+                let parent = rig.joints.get(i).ok_or(Invalid("joint index"))?.parent;
+                let rotate = i == ji || match parent {
+                    Some(p) => at(affected.as_slice(), idx(p))?,
+                    None => false,
+                };
+                *at_mut(affected.as_mut_slice(), i)? = rotate;
+                if rotate {
+                    let transform = world.as_mut_slice().get_mut(i).ok_or(Invalid("joint index"))?;
+                    *transform = mat4_mul(m, *transform);
                 }
             }
         }
     }
 
-    let mut skin_mats = Vec::new_in(alloc);
-    let mut joint_world_pos = Vec::new_in(alloc);
-    for i in 0..n_joints {
-        let mut ibm = [0.0f64; 16];
-        for k in 0..16 {
-            ibm[k] = body_glb.joints[i].inverse_bind[k] as f64;
-        }
-        push(&mut skin_mats, mat4_mul(world[i], ibm))?;
-        push(&mut joint_world_pos, Vec3::new(world[i][12], world[i][13], world[i][14]))?;
+    let mut skin_mats = Scratch::new(alloc);
+    let mut joint_world_pos = Scratch::new(alloc);
+    for (&transform, joint) in world.as_slice().iter().zip(rig.joints.iter()) {
+        let m = mat4_mul(transform, joint.inverse_bind.map(f64::from));
+        if m.iter().any(|x| !x.is_finite()) { return Err(Invalid("non-finite skin matrix")); }
+        push(&mut skin_mats, m)?;
+        let [.., x, y, z, _] = transform;
+        push(&mut joint_world_pos, Vec3::new(x, y, z))?;
     }
 
-    let mut positions = Vec::new_in(alloc);
-    let has_skin =
-        !skin_mats.is_empty() && body_glb.joints_0.len() == body_glb.positions.len() && body_glb.weights_0.len() == body_glb.positions.len();
-    for i in 0..body_glb.positions.len() {
+    let mut positions = Scratch::new(alloc);
+    let has_skin = !rig.joints_0.is_empty() || !rig.weights_0.is_empty();
+    if has_skin || !matches!(mode, PoseMode::Sweep) {
+        check_skin(rig.positions.len(), &rig.joints_0, &rig.weights_0, n_joints)?;
+    }
+    for (i, &point) in rig.positions.iter().enumerate() {
         let p = match mode {
-            PoseMode::Sweep if !has_skin => body_glb.positions[i],
+            PoseMode::Sweep if !has_skin => point,
             PoseMode::Canonical => {
-                let m = blended_mat4(body_glb.joints_0[i], body_glb.weights_0[i], &skin_mats);
-                mul_point(m, body_glb.positions[i])
+                let m = blended_mat4(at(&rig.joints_0, i)?, at(&rig.weights_0, i)?, skin_mats.as_slice())?;
+                mul_point(m, point)
             }
             PoseMode::Sweep | PoseMode::Drape => {
-                lbs_point(body_glb.positions[i], body_glb.joints_0[i], body_glb.weights_0[i], &skin_mats)
+                lbs_point(point, at(&rig.joints_0, i)?, at(&rig.weights_0, i)?, skin_mats.as_slice())?
             }
         };
+        if !finite(p) { return Err(Invalid("non-finite posed vertex")); }
         push(&mut positions, p)?;
     }
 
-    Ok(PosedMannequin {
-        positions,
-        skin_mats,
-        joint_world_pos,
-    })
+    Ok(PosedMannequin(crate::owned(PoseColumns {
+        positions: positions.into_vec(),
+        skin_mats: skin_mats.into_vec(),
+        joint_world_pos: joint_world_pos.into_vec(),
+    }, alloc)))
 }
 
 /// Look up a joint's posed world position by exact glTF joint name.
 pub fn find_joint_pos(body_glb: &LoadedGlb<'_>, posed: &PosedMannequin<'_>, name: &str) -> Option<Vec3> {
-    for (i, j) in body_glb.joints.iter().enumerate() {
-        if core::str::from_utf8(&j.name).ok() == Some(name) {
-            return posed.joint_world_pos.get(i).copied();
+    for (i, j) in body_glb.get().joints.iter().enumerate() {
+        if j.name() == name.as_bytes() {
+            return posed.get().joint_world_pos.get(i).copied();
         }
     }
     None
@@ -628,195 +782,234 @@ pub fn unskin_garment_to_bind<'a>(
     weights: &SkinnedWeights<'_>,
     posed: &PosedMannequin<'_>,
     alloc: Alloc<'a>,
-) -> Result<GarmentMesh<'a>, AllocFailure> {
+) -> Result<GarmentMesh<'a>, ClothError> {
+    let columns = draped.get();
+    let n = columns.positions.len();
+    let t = columns.triangles.len();
+    if !draped.valid_topology() || columns.panels.len() > crate::MAX_ELEMENTS
+        || columns.normals.len() != n || columns.uvs.len() != n
+        || columns.rigid_anchor.len() != n || columns.tri_fabric.len() != t || columns.tri_layer.len() != t
+        || (!columns.rest_pos_m.is_empty() && columns.rest_pos_m.len() != n)
+        || (!columns.colors.is_empty() && columns.colors.len() != n)
+        || ((!columns.panels.is_empty() || !columns.tri_panel.is_empty()) && !draped.valid_panel_assignments())
+        || !columns.uvs.iter().copied().all(crate::detail::finite_uv)
+        || !columns.rest_pos_m.iter().copied().all(crate::detail::finite_uv)
+        || !columns.rigid_anchor.iter().flatten().copied().all(finite) {
+        return Err(Invalid("unskin garment topology"));
+    }
+    check_skin(n, &weights.get().joints_0, &weights.get().weights_0, posed.get().skin_mats.len())?;
     let mut out = GarmentMesh::new(alloc);
-    for &pm in draped.panels.iter() {
-        push(&mut out.panels, pm)?;
+    for &pm in columns.panels.iter() {
+        crate::push_in(&mut out.columns_mut().panels, pm, alloc)?;
     }
-    for i in 0..draped.positions.len() {
-        let r = draped.weld_of(i as u32) as usize;
-        let m = blended_mat4(weights.joints_0[r], weights.weights_0[r], &posed.skin_mats);
-        let p_bind = invert_affine_point(m, draped.positions[r]);
-        let n_bind = invert_linear(m, draped.normals[r], draped.normals[r]).normalized().unwrap_or(draped.normals[r]);
-        push(&mut out.positions, p_bind)?;
-        push(&mut out.normals, n_bind)?;
-        push(&mut out.uvs, draped.uvs[i])?;
-        if i < draped.rest_pos_m.len() {
-            push(&mut out.rest_pos_m, draped.rest_pos_m[i])?;
-        } else {
-            push(&mut out.rest_pos_m, draped.uvs[i])?;
+    for i in 0..columns.positions.len() {
+        let rep = draped.weld_of(crate::checked_int::<u32, _>(i, Invalid("unskin vertex index"))?);
+        let r = idx(rep);
+        let m = blended_mat4(at(&weights.get().joints_0, r)?, at(&weights.get().weights_0, r)?, &posed.get().skin_mats)?;
+        let p_bind = invert_affine_point(m, at(&columns.positions, r)?)?;
+        // The inverse deformation maps normals by the transpose of the forward linear map.
+        let normal = at(&columns.normals, i)?;
+        let [xx, xy, xz, _, yx, yy, yz, _, zx, zy, zz, ..] = m;
+        let n_bind = Vec3::new(
+            Vec3::new(xx, xy, xz).dot(normal),
+            Vec3::new(yx, yy, yz).dot(normal),
+            Vec3::new(zx, zy, zz).dot(normal),
+        ).normalized().filter(|&v| finite(v)).ok_or(Invalid("invalid bind normal"))?;
+        crate::push_in(&mut out.columns_mut().positions, p_bind, alloc)?;
+        crate::push_in(&mut out.columns_mut().normals, n_bind, alloc)?;
+        crate::push_in(&mut out.columns_mut().uvs, at(&columns.uvs, i)?, alloc)?;
+        if !columns.rest_pos_m.is_empty() {
+            crate::push_in(&mut out.columns_mut().rest_pos_m, at(&columns.rest_pos_m, i)?, alloc)?;
         }
-        push(&mut out.colors, draped.colors.get(i).copied().unwrap_or([0, 255, 0, 128]))?;
-        push(&mut out.rigid_anchor, draped.rigid_anchor[i])?;
-        push(&mut out.weld_rep, r as u32)?;
+        if !columns.colors.is_empty() {
+            crate::push_in(&mut out.columns_mut().colors, at(&columns.colors, i)?, alloc)?;
+        }
+        crate::push_in(&mut out.columns_mut().rigid_anchor, at(&columns.rigid_anchor, i)?, alloc)?;
+        crate::push_in(&mut out.columns_mut().weld_rep, rep, alloc)?;
     }
-    for i in 0..draped.triangles.len() {
-        push(&mut out.triangles, draped.triangles[i])?;
-        push(&mut out.tri_fabric, draped.tri_fabric[i])?;
-        push(&mut out.tri_layer, draped.tri_layer[i])?;
-        if i < draped.tri_panel.len() {
-            push(&mut out.tri_panel, draped.tri_panel[i])?;
-        }
+    out.reserve_triangles(t, !columns.tri_panel.is_empty())?;
+    for (i, &triangle) in columns.triangles.iter().enumerate() {
+        out.append_triangle(
+            triangle, at(&columns.tri_fabric, i)?, at(&columns.tri_layer, i)?, columns.tri_panel.get(i).copied(),
+        )?;
     }
     Ok(out)
 }
 
-pub(crate) fn blended_mat4(jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Mat4 {
+pub(crate) fn blended_mat4(jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Result<Mat4, ClothError> {
+    let sum = weight_sum(jv, wv, skin.len())?;
     let mut m = [0.0f64; 16];
-    for slot in 0..4 {
-        let w = wv[slot] as f64;
+    for (joint, weight) in jv.into_iter().zip(wv) {
+        let w = f64::from(weight) / sum;
         if w <= 0.0 {
             continue;
         }
-        let ji = (jv[slot] as usize).min(skin.len().saturating_sub(1));
-        for k in 0..16 {
-            m[k] += skin[ji][k] * w;
+        let transform = skin.get(usize::from(joint)).ok_or(Invalid("skin joint index"))?;
+        for (out, &x) in m.iter_mut().zip(transform) {
+            *out += x * w;
         }
     }
-    m
+    if m.iter().any(|v| !v.is_finite()) { return Err(Invalid("invalid blended matrix")); }
+    Ok(m)
 }
 
 /// Exact analytical inverse of column-major 4×4 affine matrix applied to point `p`.
-pub(crate) fn invert_affine_point(m: Mat4, p: Vec3) -> Vec3 {
-    invert_linear(m, Vec3::new(p.x - m[12], p.y - m[13], p.z - m[14]), p)
-}
-
-fn invert_linear(m: Mat4, v: Vec3, singular: Vec3) -> Vec3 {
-    let a00 = m[0]; let a01 = m[4]; let a02 = m[8];
-    let a10 = m[1]; let a11 = m[5]; let a12 = m[9];
-    let a20 = m[2]; let a21 = m[6]; let a22 = m[10];
+pub(crate) fn invert_affine_point(m: Mat4, p: Vec3) -> Result<Vec3, ClothError> {
+    let [a00, a10, a20, _, a01, a11, a21, _, a02, a12, a22, _, tx, ty, tz, _] = m;
+    let v = Vec3::new(p.x - tx, p.y - ty, p.z - tz);
     let det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
-    if det.abs() <= 1e-12 {
-        return singular;
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return Err(Invalid("singular inverse skin matrix"));
     }
     let inv = 1.0 / det;
-    Vec3::new(
+    let out = Vec3::new(
         ((a11 * a22 - a12 * a21) * v.x + (a02 * a21 - a01 * a22) * v.y + (a01 * a12 - a02 * a11) * v.z) * inv,
         ((a12 * a20 - a10 * a22) * v.x + (a00 * a22 - a02 * a20) * v.y + (a02 * a10 - a00 * a12) * v.z) * inv,
         ((a10 * a21 - a11 * a20) * v.x + (a01 * a20 - a00 * a21) * v.y + (a00 * a11 - a01 * a10) * v.z) * inv,
-    )
+    );
+    if !finite(out) { return Err(Invalid("inverse skin overflow")); }
+    Ok(out)
 }
 
 /// Column-major 4×4 matrix helpers for exact glTF LBS pose evaluation.
 type Mat4 = [f64; 16];
 
 fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let [a00, a10, a20, a30, a01, a11, a21, a31, a02, a12, a22, a32, a03, a13, a23, a33] = a;
     let mut out = [0.0f64; 16];
-    for col in 0..4 {
-        for row in 0..4 {
-            out[col * 4 + row] = a[0 * 4 + row] * b[col * 4 + 0]
-                + a[1 * 4 + row] * b[col * 4 + 1]
-                + a[2 * 4 + row] * b[col * 4 + 2]
-                + a[3 * 4 + row] * b[col * 4 + 3];
+    for (dest, col) in out.chunks_exact_mut(4).zip(b.chunks_exact(4)) {
+        if let ([x, y, z, w], &[u, v, s, t]) = (dest, col) {
+            *x = a00 * u + a01 * v + a02 * s + a03 * t;
+            *y = a10 * u + a11 * v + a12 * s + a13 * t;
+            *z = a20 * u + a21 * v + a22 * s + a23 * t;
+            *w = a30 * u + a31 * v + a32 * s + a33 * t;
         }
     }
     out
 }
 
 fn mat4_from_trs(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> Mat4 {
+    let [tx, ty, tz] = t;
+    let [sx, sy, sz] = s;
     let [x, y, z, w] = q;
     let xx = x * x; let yy = y * y; let zz = z * z;
     let xy = x * y; let xz = x * z; let yz = y * z;
     let wx = w * x; let wy = w * y; let wz = w * z;
     [
-        (1.0 - 2.0 * (yy + zz)) * s[0], (2.0 * (xy + wz)) * s[0],       (2.0 * (xz - wy)) * s[0],       0.0,
-        (2.0 * (xy - wz)) * s[1],       (1.0 - 2.0 * (xx + zz)) * s[1], (2.0 * (yz + wx)) * s[1],       0.0,
-        (2.0 * (xz + wy)) * s[2],       (2.0 * (yz - wx)) * s[2],       (1.0 - 2.0 * (xx + yy)) * s[2], 0.0,
-        t[0],                           t[1],                           t[2],                           1.0,
+        (1.0 - 2.0 * (yy + zz)) * sx, (2.0 * (xy + wz)) * sx,       (2.0 * (xz - wy)) * sx,       0.0,
+        (2.0 * (xy - wz)) * sy,       (1.0 - 2.0 * (xx + zz)) * sy, (2.0 * (yz + wx)) * sy,       0.0,
+        (2.0 * (xz + wy)) * sz,       (2.0 * (yz - wx)) * sz,       (1.0 - 2.0 * (xx + yy)) * sz, 0.0,
+        tx,                           ty,                           tz,                           1.0,
     ]
 }
 
 fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
     [
-        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
     ]
+}
+
+// Each parent chain stops at a previously emitted joint. A second visit to a
+// pending joint identifies a cycle without recursion or repeated full scans.
+fn joint_order<'a>(joints: &[JointDef<'_>], alloc: Alloc<'a>) -> Result<Scratch<'a, usize>, ClothError> {
+    let mut order = Scratch::new(alloc);
+    let mut state = Scratch::new(alloc);
+    for j in joints {
+        let norm = j.rotation.iter().fold(0.0f64, |a, &x| a + x * x);
+        if !norm.is_finite() || (norm - 1.0).abs() > 1e-3 || j.scale.iter().any(|&v| !v.is_finite() || v == 0.0)
+            || j.translation.iter().any(|v| !v.is_finite()) || j.inverse_bind.iter().any(|v| !v.is_finite()) {
+            return Err(Invalid("invalid joint transform"));
+        }
+        push(&mut state, 0u8)?;
+    }
+    for start in 0..joints.len() {
+        let base = order.len();
+        let mut i = start;
+        loop {
+            let status = state.as_mut_slice().get_mut(i).ok_or(Invalid("joint parent index"))?;
+            if *status == 2 { break; }
+            if *status == 1 { return Err(Invalid("cyclic joint parents")); }
+            *status = 1;
+            push(&mut order, i)?;
+            match joints.get(i).ok_or(Invalid("joint index"))?.parent {
+                None => break,
+                Some(p) => i = idx(p),
+            }
+        }
+        let path = order.as_mut_slice().get_mut(base..).ok_or(Invalid("joint path"))?;
+        path.reverse();
+        for &v in path.iter() {
+            *at_mut(state.as_mut_slice(), v)? = 2;
+        }
+    }
+    Ok(order)
 }
 
 fn compute_arm_drop_skin_matrices<'a>(
     joints: &[JointDef<'_>],
     arm_drop_rad: f64,
     alloc: Alloc<'a>,
-) -> Result<Vec<Mat4, Alloc<'a>>, AllocFailure> {
+) -> Result<Scratch<'a, Mat4>, ClothError> {
     let n = joints.len();
-    let mut world = Vec::new_in(alloc);
+    let mut world = Scratch::new(alloc);
     for _ in 0..n {
         push(&mut world, [0.0; 16])?;
     }
-    let mut computed = Vec::new_in(alloc);
-    for _ in 0..n {
-        push(&mut computed, false)?;
+    let order = joint_order(joints, alloc)?;
+    for &i in order.as_slice().iter() {
+        let j = joints.get(i).ok_or(Invalid("joint index"))?;
+        let name = j.name();
+        let mut rot = j.rotation;
+        if name == b"upperarm_l" || name == b"upperarm_r" {
+            let half = (if name == b"upperarm_l" { -0.5 } else { 0.5 }) * arm_drop_rad;
+            rot = quat_mul([0.0, 0.0, sin(half), cos(half)], rot);
+        }
+        let local = mat4_from_trs(j.translation, rot, j.scale);
+        let transform = match j.parent {
+            Some(p) => mat4_mul(at(world.as_slice(), idx(p))?, local),
+            None => local,
+        };
+        *at_mut(world.as_mut_slice(), i)? = transform;
     }
 
-    // Iterative parent-before-child world transform pass.
-    let mut remaining = n;
-    let mut guard = 0usize;
-    while remaining > 0 && guard <= n {
-        guard += 1;
-        for i in 0..n {
-            if computed[i] {
-                continue;
-            }
-            if let Some(p) = joints[i].parent {
-                if !computed[p as usize] {
-                    continue;
-                }
-            }
-            let name = core::str::from_utf8(&joints[i].name).unwrap_or("");
-            let mut rot = joints[i].rotation;
-            if name == "upperarm_l" {
-                let half = -0.5 * arm_drop_rad;
-                let dq = [0.0, 0.0, sin(half), cos(half)];
-                rot = quat_mul(dq, rot);
-            } else if name == "upperarm_r" {
-                let half = 0.5 * arm_drop_rad;
-                let dq = [0.0, 0.0, sin(half), cos(half)];
-                rot = quat_mul(dq, rot);
-            }
-            let local = mat4_from_trs(joints[i].translation, rot, joints[i].scale);
-            world[i] = match joints[i].parent {
-                Some(p) => mat4_mul(world[p as usize], local),
-                None => local,
-            };
-            computed[i] = true;
-            remaining -= 1;
-        }
-    }
-
-    let mut skin = Vec::new_in(alloc);
-    for i in 0..n {
-        let mut ibm = [0.0f64; 16];
-        for k in 0..16 {
-            ibm[k] = joints[i].inverse_bind[k] as f64;
-        }
-        push(&mut skin, mat4_mul(world[i], ibm))?;
+    let mut skin = Scratch::new(alloc);
+    for (&transform, joint) in world.as_slice().iter().zip(joints) {
+        let m = mat4_mul(transform, joint.inverse_bind.map(f64::from));
+        if m.iter().any(|x| !x.is_finite()) { return Err(Invalid("invalid arm skin matrix")); }
+        push(&mut skin, m)?;
     }
     Ok(skin)
 }
 
 #[inline]
 pub(crate) fn mul_point(m: Mat4, p: Vec3) -> Vec3 {
+    let [a00, a10, a20, _, a01, a11, a21, _, a02, a12, a22, _, tx, ty, tz, _] = m;
     Vec3::new(
-        m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
-        m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
-        m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+        a00 * p.x + a01 * p.y + a02 * p.z + tx,
+        a10 * p.x + a11 * p.y + a12 * p.z + ty,
+        a20 * p.x + a21 * p.y + a22 * p.z + tz,
     )
 }
 
 #[inline]
-pub(crate) fn lbs_point(p: Vec3, jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Vec3 {
+pub(crate) fn lbs_point(p: Vec3, jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Result<Vec3, ClothError> {
+    let sum = weight_sum(jv, wv, skin.len())?;
     let mut acc = Vec3::ZERO;
-    for slot in 0..4 {
-        let w = wv[slot] as f64;
+    for (joint, weight) in jv.into_iter().zip(wv) {
+        let w = f64::from(weight) / sum;
         if w <= 0.0 {
             continue;
         }
-        let ji = (jv[slot] as usize).min(skin.len().saturating_sub(1));
-        acc = acc + mul_point(skin[ji], p) * w;
+        let transform = skin.get(usize::from(joint)).ok_or(Invalid("skin joint index"))?;
+        acc = acc + mul_point(*transform, p) * w;
     }
-    acc
+    if !finite(acc) { return Err(Invalid("non-finite skinned position")); }
+    Ok(acc)
 }
 
 /// Thresholds for [`verify_garment_integrity`]: hard-fail engineering gate catching ripped seams,
@@ -846,11 +1039,16 @@ pub struct GarmentIntegrityReport {
 /// skinning mismatch, morph-target rip, NaN/Inf coordinate, or stray triangle spike.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GarmentIntegrityFinding {
+    InvalidTopology,
+    InvalidSkin,
+    InvalidMorph { morph_idx: usize },
     NonFiniteVertex { vertex: u32 },
     SeamSplitCrack { vertex: u32, rep: u32, gap_mm: f64, position: Vec3 },
     SeamWeightMismatch { vertex: u32, rep: u32 },
     SeamMorphSplit { morph_idx: usize, vertex: u32, rep: u32, gap_mm: f64 },
     MeshSpikeDetected { tri: u32, edge_mm: f64, position: Vec3 },
+    /// Exact cause of a failed skin dimension or influence check.
+    Skin(ClothError),
 }
 
 /// Automated SOTA garment verification gate: FAILS HARD with an exact diagnostic if ANY sewn seam
@@ -862,7 +1060,24 @@ pub fn verify_garment_integrity(
     morph_deltas: &[&[Vec3]],
     opts: GarmentIntegrityOpts,
 ) -> Result<GarmentIntegrityReport, GarmentIntegrityFinding> {
-    let n = garment.positions.len();
+    let geometry = garment.get();
+    let n = geometry.positions.len();
+    if n == 0 || geometry.triangles.is_empty() || geometry.tri_layer.len() != geometry.triangles.len() || !garment.valid_topology() {
+        if let Some(i) = geometry.positions.iter().position(|&p| !finite(p)) {
+            let vertex = crate::checked_int::<u32, _>(i, GarmentIntegrityFinding::InvalidTopology)?;
+            return Err(GarmentIntegrityFinding::NonFiniteVertex { vertex });
+        }
+        return Err(GarmentIntegrityFinding::InvalidTopology);
+    }
+    if let Some(w) = weights {
+        check_skin(n, &w.get().joints_0, &w.get().weights_0, usize::from(u16::MAX) + 1)
+            .map_err(GarmentIntegrityFinding::Skin)?;
+    }
+    for (morph_idx, deltas) in morph_deltas.iter().enumerate() {
+        if deltas.len() != n || !deltas.iter().all(|&p| finite(p)) {
+            return Err(GarmentIntegrityFinding::InvalidMorph { morph_idx });
+        }
+    }
     let max_crack_m = opts.max_seam_crack.as_m();
     let max_morph_m = opts.max_morph_seam_crack.as_m();
     let max_edge_m = opts.max_cloth_edge.as_m();
@@ -872,64 +1087,63 @@ pub fn verify_garment_integrity(
     let mut worst_morph_m = 0.0f64;
     let mut worst_edge_m = 0.0f64;
 
-    for i in 0..n {
-        let p = garment.positions[i];
-        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
-            return Err(GarmentIntegrityFinding::NonFiniteVertex { vertex: i as u32 });
-        }
-        let r = garment.weld_of(i as u32) as usize;
-        if r != i && r < n {
+    for (i, &p) in geometry.positions.iter().enumerate() {
+        let vertex = crate::checked_int::<u32, _>(i, GarmentIntegrityFinding::InvalidTopology)?;
+        let rep = garment.weld_of(vertex);
+        let r = idx(rep);
+        if r != i {
             pairs_checked += 1;
-            let gap = (p - garment.positions[r]).length();
+            let root = *geometry.positions.get(r).ok_or(GarmentIntegrityFinding::InvalidTopology)?;
+            let gap = (p - root).length();
             if gap > worst_crack_m {
                 worst_crack_m = gap;
             }
-            if gap > max_crack_m {
+            if !gap.is_finite() || gap > max_crack_m {
                 return Err(GarmentIntegrityFinding::SeamSplitCrack {
-                    vertex: i as u32,
-                    rep: r as u32,
+                    vertex,
+                    rep,
                     gap_mm: gap * 1000.0,
                     position: p,
                 });
             }
             if let Some(w) = weights {
-                if w.joints_0[i] != w.joints_0[r] || w.weights_0[i] != w.weights_0[r] {
-                    return Err(GarmentIntegrityFinding::SeamWeightMismatch { vertex: i as u32, rep: r as u32 });
+                if w.get().joints_0.get(i) != w.get().joints_0.get(r) || w.get().weights_0.get(i) != w.get().weights_0.get(r) {
+                    return Err(GarmentIntegrityFinding::SeamWeightMismatch { vertex, rep });
                 }
             }
             for (mi, deltas) in morph_deltas.iter().enumerate() {
-                if i < deltas.len() && r < deltas.len() {
-                    let mgap = (deltas[i] - deltas[r]).length();
-                    if mgap > worst_morph_m {
-                        worst_morph_m = mgap;
-                    }
-                    if mgap > max_morph_m {
-                        return Err(GarmentIntegrityFinding::SeamMorphSplit {
-                            morph_idx: mi,
-                            vertex: i as u32,
-                            rep: r as u32,
-                            gap_mm: mgap * 1000.0,
-                        });
-                    }
+                let (&delta, &root_delta) = deltas.get(i).zip(deltas.get(r))
+                    .ok_or(GarmentIntegrityFinding::InvalidMorph { morph_idx: mi })?;
+                let mgap = (delta - root_delta).length();
+                if mgap > worst_morph_m {
+                    worst_morph_m = mgap;
+                }
+                if !mgap.is_finite() || mgap > max_morph_m {
+                    return Err(GarmentIntegrityFinding::SeamMorphSplit {
+                        morph_idx: mi,
+                        vertex,
+                        rep,
+                        gap_mm: mgap * 1000.0,
+                    });
                 }
             }
         }
     }
 
-    for (ti, &[a, b, c]) in garment.triangles.iter().enumerate() {
-        if garment.tri_layer[ti] > 2 {
+    for (ti, (&tri, &layer)) in geometry.triangles.iter().zip(geometry.tri_layer.iter()).enumerate() {
+        if layer > 2 {
             continue;
         }
-        let pa = garment.positions[a as usize];
-        let pb = garment.positions[b as usize];
-        let pc = garment.positions[c as usize];
+        let [Some(pa), Some(pb), Some(pc)] = tri.map(|v| geometry.positions.get(idx(v)).copied()) else {
+            return Err(GarmentIntegrityFinding::InvalidTopology);
+        };
         let max_e = (pb - pa).length().max((pc - pb).length()).max((pa - pc).length());
         if max_e > worst_edge_m {
             worst_edge_m = max_e;
         }
-        if max_e > max_edge_m {
+        if !max_e.is_finite() || max_e > max_edge_m {
             return Err(GarmentIntegrityFinding::MeshSpikeDetected {
-                tri: ti as u32,
+                tri: crate::checked_int::<u32, _>(ti, GarmentIntegrityFinding::InvalidTopology)?,
                 edge_mm: max_e * 1000.0,
                 position: (pa + pb + pc) * (1.0 / 3.0),
             });

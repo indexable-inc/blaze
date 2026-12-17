@@ -21,6 +21,8 @@ use crate::{AstNode, SyntaxNode, syntax_node::RustLanguage};
 /// A "pointer" to a [`SyntaxNode`], via location in the source code.
 pub type SyntaxNodePtr = syntax_tree::ast::SyntaxNodePtr<RustLanguage>;
 
+const _: () = assert!(core::mem::size_of::<SyntaxNodePtr>() == 12);
+
 /// Like [`SyntaxNodePtr`], but remembers the type of node.
 pub struct AstPtr<N: AstNode> {
     raw: SyntaxNodePtr,
@@ -59,9 +61,8 @@ impl<N: AstNode> AstPtr<N> {
         AstPtr { raw: SyntaxNodePtr::new(node.syntax()), _ty: PhantomData }
     }
 
-    pub fn to_node(&self, root: &SyntaxNode) -> N {
-        let syntax_node = self.raw.to_node(root);
-        N::cast(syntax_node).unwrap()
+    pub fn try_to_node(&self, root: &SyntaxNode) -> Option<N> {
+        N::cast(self.raw.try_to_node(root)?)
     }
 
     pub fn syntax_node_ptr(&self) -> SyntaxNodePtr {
@@ -120,9 +121,17 @@ impl<N: AstNode> From<AstPtr<N>> for SyntaxNodePtr {
 fn test_local_syntax_ptr() {
     use crate::{AstNode, SourceFile, ast};
 
-    let file = SourceFile::parse("struct Foo { f: u32, }", parser::Edition::CURRENT).ok().unwrap();
-    let field = file.syntax().descendants().find_map(ast::RecordField::cast).unwrap();
-    let ptr = SyntaxNodePtr::new(field.syntax());
+    let file = match SourceFile::parse("struct Foo { f: u32, }", parser::Edition::CURRENT).ok() {
+        Ok(file) => file,
+        Err(errors) => panic!("invalid struct: {errors:?}"),
+    };
+    let Some(field) = file.syntax().descendants().find_map(ast::RecordField::cast) else {
+        panic!("missing record field");
+    };
+    let typed = AstPtr::new(&field);
+    assert_eq!(typed.try_to_node(file.syntax()).as_ref(), Some(&field));
+    assert!(typed.try_to_node(field.syntax()).is_none());
+    let ptr = typed.syntax_node_ptr();
     let field_syntax = ptr.to_node(file.syntax());
     assert_eq!(field.syntax(), &field_syntax);
 }

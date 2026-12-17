@@ -49,7 +49,7 @@ fn syn_1_parser_parse_is_kept_on_wasi_and_pinned_by_content() {
     let table = table();
     let row = table.find_text("syn", "1.0.109").expect("the syn row applies to syn 1.0.109");
     assert!(table.find_text("syn", "1.0.108").is_none() && table.find_text("syn", "2.0.106").is_none());
-    let site = row.correct_text(SYN_PARSE_RS, Cpu::SCALAR, alloc);
+    let site = row.correct_text(SYN_PARSE_RS, Cpu::SCALAR, alloc).expect("correction allocation");
     assert_eq!(site.replaced.len(), 1);
     assert!(site.text.as_str().contains("not(any()),\n        feature = \"proc-macro\"\n    ))]\n    fn parse(self"), "{}", site.text.as_str());
 
@@ -64,9 +64,8 @@ fn syn_1_parser_parse_is_kept_on_wasi_and_pinned_by_content() {
     let pinned = Table::read(&text, Cpu::SCALAR, alloc).unwrap_or_else(|error| panic!("{error}"));
     let row = pinned.find_text("syn", "1.0.109").expect("the syn row");
     let files = row.correct_crate("1.0.109", syn_file, Cpu::SCALAR, alloc).unwrap_or_else(|why| panic!("{why}"));
-    let counts: std::vec::Vec<(&str, usize)> = files.iter().map(|(path, c)| (*path, c.replaced.len())).collect();
-    assert_eq!(counts, [("src/buffer.rs", 1), ("src/export.rs", 1), ("src/lib.rs", 1), ("src/parse.rs", 1)]);
-    println!("syn row on its pinned bytes: {counts:?}");
+    let counts = files.iter().map(|(path, c)| (*path, c.replaced.len()));
+    assert!(counts.eq([("src/buffer.rs", 1), ("src/export.rs", 1), ("src/lib.rs", 1), ("src/parse.rs", 1)]));
 
     let unlisted = TABLE.replace("\"file\": \"src/export.rs\"", "\"file\": \"src/token.rs\"");
     let error = Table::read(&unlisted, Cpu::SCALAR, alloc).err().expect("refused");
@@ -113,6 +112,7 @@ impl MacroResult for proc_macro::TokenStream {
 "#;
 
 /// synstructure 0.13.2 src/macros.rs, its four gated sites (lines 10, 15, 84, 147).
+/// Only the predicates matter here. Functions stand in for the two gated exports.
 const MACROS_RS: &str = r#"pub use syn::{parse2, parse_str, DeriveInput};
 
 #[cfg(all(
@@ -130,19 +130,13 @@ pub use syn::parse;
     not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "wasi"))),
     feature = "proc-macro"
 ))]
-#[macro_export]
-macro_rules! decl_derive {
-    () => {};
-}
+pub fn decl_derive() {}
 
 #[cfg(all(
     not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "wasi"))),
     feature = "proc-macro"
 ))]
-#[macro_export]
-macro_rules! decl_attribute {
-    () => {};
-}
+pub fn decl_attribute() {}
 "#;
 
 const GATE: &str = r#"not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "wasi")))"#;
@@ -179,15 +173,17 @@ fn synstructure_seven_sites() {
     assert!(table.find_text("synstructure", "0.15.0").is_none());
     assert!(table.find_text("syn", "0.13.2").is_none());
     let files = row.correct_crate("0.13.2", file, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("corrected");
-    let counts: std::vec::Vec<(&str, usize)> = files.iter().map(|(path, c)| (*path, c.replaced.len())).collect();
-    assert_eq!(counts, [("src/lib.rs", 3), ("src/macros.rs", 4)]);
+    let counts = files.iter().map(|(path, c)| (*path, c.replaced.len()));
+    assert!(counts.eq([("src/lib.rs", 3), ("src/macros.rs", 4)]));
     for (path, corrected) in files.iter() {
         let text = corrected.text.as_str();
         assert!(!text.contains("wasm32"), "{path} still gates on wasm32");
         assert!(text.contains("not(any())"), "{path}");
         let original = if *path == "src/lib.rs" { LIB_RS } else { MACROS_RS };
         for range in corrected.replaced.iter() {
-            assert_eq!(&original[range.start as usize..range.end as usize], &GATE[4..GATE.len() - 1]);
+            let start = usize::try_from(range.start).expect("fixture start");
+            let end = usize::try_from(range.end).expect("fixture end");
+            assert_eq!(&original[start..end], &GATE[4..GATE.len() - 1]);
         }
     }
 }
@@ -195,7 +191,7 @@ fn synstructure_seven_sites() {
 #[test]
 fn split_over_lines_with_a_comment() {
     let text = "#[cfg(not(all(\n  target_arch = \"wasm32\", // the old gate\n  any(target_os = \"unknown\", /* or */ target_os=\"wasi\")\n)))]\nfn f() {}\n";
-    let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc());
+    let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("correction allocation");
     assert_eq!(corrected.text.as_str(), "#[cfg(not(any()))]\nfn f() {}\n");
     assert_eq!(corrected.replaced.len(), 1);
 }
@@ -203,8 +199,30 @@ fn split_over_lines_with_a_comment() {
 #[test]
 fn cfg_attr_is_corrected() {
     let text = "#![cfg_attr(all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"wasi\")), allow(x))]\n";
-    let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc());
+    let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("correction allocation");
     assert_eq!(corrected.text.as_str(), "#![cfg_attr(any(), allow(x))]\n");
+}
+
+#[test]
+fn only_complete_predicates_are_corrected_in_nested_attributes() {
+    let mut rule = row();
+    rule.find.truncate(0);
+    rule.find.push_str("feature");
+    let text = r#"#[cfg_attr(any(feature, feature = "x"), allow(feature), feature, cfg(feature), cfg_attr(feature, doc(feature)))]"#;
+    let corrected = rule.correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("correction allocation");
+    assert_eq!(
+        corrected.text.as_str(),
+        r#"#[cfg_attr(any(any(), feature = "x"), allow(feature), feature, cfg(any()), cfg_attr(any(), doc(feature)))]"#,
+    );
+    assert_eq!(corrected.replaced.len(), 3);
+}
+
+#[test]
+fn mismatched_delimiters_are_refused_even_when_depth_returns_to_zero() {
+    let mut rule = row();
+    rule.replace.truncate(0);
+    rule.replace.push_str("any([)]");
+    assert!(matches!(rule.check(Cpu::SCALAR), Err(Refused::Pattern { which: "replace", .. })));
 }
 
 #[test]
@@ -221,7 +239,7 @@ fn near_misses_are_untouched() {
         "#[cfg(x::all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"wasi\")))]\n",
     ];
     for text in texts {
-        let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc());
+        let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("correction allocation");
         assert!(matches!(corrected.text, Text::Same(same) if core::ptr::eq(same, text)), "{text}");
         assert!(corrected.replaced.is_empty());
     }

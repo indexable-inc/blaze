@@ -18,6 +18,7 @@
 //! blaze-scope test an_edit_voids_only_the_items_it_touches`:
 //! `test tests::items_grain::an_edit_voids_only_the_items_it_touches ... ok`.
 
+use blaze_own::blaze_int::idx;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::Alloc;
 
@@ -85,7 +86,7 @@ fn key_of(record: &ItemsRecord<'_>, name: &str) -> ItemKey {
 fn text_of<'t>(text: &'t str, row: &ItemRow<'_>) -> &'t str {
     let span = row.text.unwrap_or_else(|| panic!("row {:?} has no place", row.name));
     assert!(span.at == At::File(0), "row {:?} is not in the file: {:?}", row.name, span.at);
-    &text[span.start as usize..(span.start + span.len) as usize]
+    &text[idx(span.start)..idx(span.start + span.len)]
 }
 
 /// A fresh row read at today's place: its text is `want` and its body changed as `body`.
@@ -112,9 +113,9 @@ fn an_edit_voids_only_the_items_it_touches() {
     let original = RecordItems::new(&[names.key], Now { record: bytes, text: BEFORE }, bump);
     let record = original.record(0).expect("the original items record");
     let (f, gk) = (key_of(record, "f"), key_of(record, "g"));
-    let was_f = record.item(f).ok().flatten().unwrap_or_else(|| panic!("no row for `f`"));
-    let was_g = record.item(gk).ok().flatten().unwrap_or_else(|| panic!("no row for `g`"));
-    let pieces_g = record.pieces(gk).ok().flatten().unwrap_or_else(|| panic!("no grain row for `g`"));
+    let was_f = record.item(f).expect("read item record").unwrap_or_else(|| panic!("no row for `f`"));
+    let was_g = record.item(gk).expect("read item record").unwrap_or_else(|| panic!("no row for `g`"));
+    let pieces_g = record.pieces(gk).expect("read item record").unwrap_or_else(|| panic!("no grain row for `g`"));
 
     // 1. The same text: every row as written.
     for (key, was, want) in [(f, &was_f, F_TEXT), (gk, &was_g, G_TEXT)] {

@@ -57,6 +57,13 @@ fn make_rect(w: i64, h: i64) -> impl Measure {
     Rect { w, h }
 }
 
+fn checked_rect(w: i64, h: i64) -> Result<(impl Measure, i64), u8> {
+    if w == 0 {
+        return Err(1);
+    }
+    Ok((make_rect(w, h), w))
+}
+
 fn score_dyn(m: &dyn Measure) -> i64 {
     m.score()
 }
@@ -83,7 +90,22 @@ fn record_pair(calls: &mut u32) -> Counts {
     Counts::Pair(*calls, *calls + 1)
 }
 
+struct Filter<'a> {
+    predicate: &'a dyn Fn(&str) -> bool,
+}
+
+impl Filter<'_> {
+    fn accepts(&self, name: Option<&str>) -> bool {
+        name.is_some_and(self.predicate)
+    }
+}
+
 fn main() {
+    let predicate = |s: &str| s.len() == 2;
+    let filter = Filter { predicate: &predicate };
+    assert!(filter.accepts(Some("hi")));
+    assert!(!filter.accepts(Some("nope")));
+    assert!(!filter.accepts(None));
     // A destructuring let evaluates its initializer once, regardless of the binding count.
     let mut calls = 0u32;
     let Ok(()) = record_call(&mut calls);
@@ -106,6 +128,10 @@ fn main() {
     let applied = apply_twice(10i64, |v: i64| v + delta);
     let built = make_rect(2i64, 6i64);
     let built_score = built.score();
+    let (checked, width) = checked_rect(2, 6).unwrap();
+    assert_eq!(checked.score(), built_score);
+    assert_eq!(width, 2);
+    assert_eq!(checked_rect(0, 6).err(), Some(1u8));
 
     println!("dyn={} {}", d1, d2);
     println!("assoc={}", first_val);

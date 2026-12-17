@@ -14,6 +14,7 @@
 //! (`InvocationCollector::take_first_attr`). Which one is the cells' answer, so the item is sent
 //! as calls ([`CallRole`]) and lowered by its keep call when no name took it.
 
+use blaze_hash::cap::Set;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_surface::{AttrKind, CallRole, CallShape, Item, ItemDetail, ItemIndex, MacroCallDecl};
@@ -91,26 +92,38 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// The item's own text is not lowered here, as for any item an attribute macro may take.
     /// Under [`AttrOrder::DerivesAtOnce`] (the planted bug) the first stage sends every derive
     /// and every name.
-    pub(super) fn after_derive_takers(&mut self, idx: ItemIndex, item: &Item, attrs: &Attrs<'t, '_>, whole: &'t str, answered: usize) {
+    pub(super) fn after_derive_takers(&mut self, idx: ItemIndex, item: &Item, attrs: &Attrs<'t, '_>, whole: &'t str, answered: usize, run: usize) {
         let at = item.range.start;
         let at_once = self.order == AttrOrder::DerivesAtOnce;
-        let run = ran_before(attrs, answered);
         // The derives this stage sends: up to the stage's first name.
-        let upto = if at_once { attrs.derives.len() } else { attrs.derives_before[answered] };
+        let Some(before) = attrs.derives_before.get(answered..) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "missing after-derive counts");
+            return;
+        };
+        let Some(&first) = before.first() else {
+            self.note(LowerNoteKind::ItemNotRead, at, "missing after-derive attribute");
+            return;
+        };
+        let upto = if at_once { attrs.derives.len() } else { first };
         // The stage's names: from the first unanswered one to the next `#[derive]`.
-        let mut end = answered;
-        while end < attrs.others.len() && (at_once || attrs.derives_before[end] == upto) {
-            end += 1;
-        }
-        self.derive_calls(idx, item, at, &attrs.derives[run..upto], whole);
+        let end = answered + before.iter().take_while(|&&n| at_once || n == upto).count();
+        let (Some(derives), Some(names)) = (attrs.derives.get(run..upto), attrs.others.get(answered..end)) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "invalid after-derive range");
+            return;
+        };
+        let Ok(answered_here) = u32::try_from(end) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "too many after-derive attributes");
+            return;
+        };
+        self.derive_calls(idx, item, at, derives, whole);
         let place = self.call_in_text(idx, item, whole);
         let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
-        let mut takers = guard(Vec::<&'t str>::new(), self.scratch);
-        for (&name, &derives_before) in attrs.others[answered..end].iter().zip(attrs.derives_before[answered..end].iter()) {
-            if takers.0.contains(&name) {
+        let mut takers = guard(Set::<&'t str>::new(), self.scratch);
+        for (&name, &derives_before) in names.iter().zip(before.iter()) {
+            let first = with alloc = self.scratch { takers.0.insert(name) };
+            if !first {
                 continue;
             }
-            with alloc = self.scratch { takers.0.push(name); }
             let Some(parsed) = parse_path(name, self.krate, self.alloc) else {
                 self.note(LowerNoteKind::AttrMacroNotLowered { attr: name }, at, name);
                 continue;
@@ -132,7 +145,6 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let call = self.key(self.owner, "kept after derive", KEEP_PATH);
         let pos = self.next_pos();
         with alloc = self.alloc { self.out.decls.0.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Keep }); }
-        let answered_here = u32::try_from(end).expect("an item's attributes are counted in u32");
         let src = CallSrc { module: self.module, owner: None, name: KEEP_PATH, input: whole, kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit: false, place, tokens, answered: answered_here, on: None };
         self.out.calls.push((call, src));
         if upto == attrs.derives.len() {
@@ -145,17 +157,23 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// place. A variant or a field a false `cfg` removes is passed over with what it holds (rustc
     /// strips it before the derive sees the item).
     fn member_checks(&mut self, idx: ItemIndex, item: &Item, sent: &[&'t str]) using alloc: Alloc<'_> {
-        // (name, the offset of the entry it is first written on): few per item, so a list.
+        let mut seen = guard(Set::new(), alloc);
+        for &name in sent {
+            seen.0.insert(name);
+        }
+        // Preserve first-use order independently of the membership index.
         let mut uses = guard(Vec::<(&'t str, u32)>::new(), alloc);
         let outline = self.outline;
-        let end = item.end.at();
-        let mut at = idx.at() + 1;
+        let end = item.end.0;
+        let mut at = idx.0.saturating_add(1);
         // A work list over the item's entries in order: a skipped entry is skipped with the
         // entries written inside it (`end`), no recursion.
         while at < end {
-            let index = ItemIndex(u32::try_from(at).expect("an outline's entries are counted in u32"));
-            let member = outline.item(index);
-            let past = member.end.at().max(at + 1);
+            let Some(member) = outline.items().get(ItemIndex(at).at()) else {
+                self.note(LowerNoteKind::ItemNotRead, item.range.start, "member outside fragment outline");
+                return;
+            };
+            let past = member.end.0.max(at + 1);
             if !matches!(member.detail, ItemDetail::Variant { .. } | ItemDetail::Field { .. }) {
                 at = past;
                 continue;
@@ -172,8 +190,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             // One-segment names alone: a helper is one segment, and a path on a member is an
             // attribute macro in a field's place, not checked (the stated limit above).
             for &name in read.others.iter().filter(|name| !name.contains("::")) {
-                if !sent.contains(&name) {
-                    push_once(&mut uses.0, name, member.range.start);
+                if seen.0.insert(name) {
+                    uses.0.push((name, member.range.start));
                 }
             }
             at += 1;
@@ -198,22 +216,5 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             // A check, not a call that can grow the textual scope (`Lower::attr_checks`' span).
             self.checks_sent += 1;
         }
-    }
-}
-
-/// How many of the item's derives ran before its after-derive name `answered` (the first not
-/// answered): those written before the last answered name (`Attrs::derives_before`), 0 when none
-/// is answered (attr-order-1).
-pub(super) fn ran_before(attrs: &Attrs<'_, '_>, answered: usize) -> usize {
-    match answered.checked_sub(1) {
-        Some(last) => attrs.derives_before[last],
-        None => 0,
-    }
-}
-
-/// `name` at `offset`, unless already listed (the first place is kept).
-fn push_once<'t>(uses: &mut Vec<(&'t str, u32)>, name: &'t str, offset: u32) using alloc: Alloc<'_> {
-    if !uses.iter().any(|&(listed, _)| listed == name) {
-        uses.push((name, offset));
     }
 }

@@ -34,6 +34,9 @@ use crate::{
     store::Put,
 };
 
+const SLOT_BITS: u32 = 6;
+const SHAPE_SLOTS: usize = 1 << SLOT_BITS;
+
 /// The most shapes one key may have. A run reads the same things every time, whatever is in
 /// them, so a key has one shape, or a few where a read decides what else is read; past this,
 /// lookup would be a search.
@@ -44,7 +47,7 @@ use crate::{
 /// [`Filed::Full`](crate::driver::Filed::Full): nothing certifies the request and the next one
 /// settles each unit by its mark, a rebuild of nothing (before read-addressing it failed the
 /// request after filing everything). Expansions and script runs (blaze-expansion) refuse.
-pub const MAX_SHAPES: u32 = 64;
+pub const MAX_SHAPES: u32 = 1 << SLOT_BITS;
 
 /// The key the `slot`th shape of `key` is filed under.
 pub fn shape_slot<K: Kind>(key: Key<K>, slot: u32) -> Key<K> {
@@ -168,6 +171,11 @@ enum Stage {
     Done,
 }
 
+fn count_lookup(checks: &mut Checks) -> Result<(), OutsideError> {
+    checks.key_lookups = checks.key_lookups.checked_add(1).ok_or(OutsideError::Misused("key lookup count overflow"))?;
+    Ok(())
+}
+
 /// Looks for a valid value of `key`. Each shape's answers are asked once; each address is read
 /// once; nothing is checked after a hit. On a miss it remembers each shape it read (by digest),
 /// so filing the run ([`Lookup::filer`]) reads no slot again.
@@ -181,7 +189,7 @@ pub struct Lookup<'s, K: Kind> {
     /// command's, of the certificate) hands on, so nothing is read twice.
     hit_bytes: Option<blaze_format::Aligned>,
     /// The digests of the shapes at slots `0..filled`.
-    seen: [ContentId; MAX_SHAPES as usize],
+    seen: [ContentId; SHAPE_SLOTS],
     filled: u32,
 }
 
@@ -194,7 +202,7 @@ impl<'s, K: Kind<Root = Traced>> Lookup<'s, K> {
             address: None,
             found: None,
             hit_bytes: None,
-            seen: [ContentId([0; 32]); MAX_SHAPES as usize],
+            seen: [ContentId([0; 32]); SHAPE_SLOTS],
             filled: 0,
         }
     }
@@ -207,10 +215,13 @@ impl<'s, K: Kind<Root = Traced>> Lookup<'s, K> {
             return Err(OutsideError::Misused("a filing from a lookup that did not miss on its key"));
         }
         let digest = record::digest(shape);
-        let stage = match self.seen[..self.filled as usize].iter().position(|seen| *seen == digest) {
-            Some(_) => FileStage::PutValue,
-            None if self.filled < MAX_SHAPES => FileStage::PutShape(self.filled),
-            None => return Err(OutsideError::TooManyShapes { key: self.key.id() }),
+        let seen = self.seen.get(..crate::index(self.filled)).ok_or(OutsideError::TooManyShapes { key: self.key.id() })?;
+        let stage = if seen.contains(&digest) {
+            FileStage::PutValue
+        } else if self.filled < MAX_SHAPES {
+            FileStage::PutShape(self.filled)
+        } else {
+            return Err(OutsideError::TooManyShapes { key: self.key.id() });
         };
         Ok(Filer { settled, stage })
     }
@@ -237,14 +248,15 @@ impl<'s, K: Kind<Root = Traced>> Lookup<'s, K> {
         let Stage::Shape(slot) = self.stage else {
             return Err(OutsideError::Misused("a shape given to a lookup that asked none"));
         };
-        checks.key_lookups += 1;
+        count_lookup(checks)?;
         let Some(record) = record else {
             self.end(Found::Miss);
             return Ok(None);
         };
         let at = shape_slot(self.key, slot);
         let shape = shape_of(record, &at).map_err(|why| OutsideError::Record { key: at.id(), why })?;
-        self.seen[slot as usize] = record::digest(shape);
+        let seen = self.seen.get_mut(crate::index(slot)).ok_or(OutsideError::TooManyShapes { key: self.key.id() })?;
+        *seen = record::digest(shape);
         self.filled = slot + 1;
         self.address = Some(AddressHasher::new(self.key, shape));
         self.stage = Stage::Answers(slot);
@@ -256,8 +268,12 @@ impl<'s, K: Kind<Root = Traced>> Lookup<'s, K> {
         let (Stage::Answers(slot), Some(address)) = (self.stage, self.address.as_mut()) else {
             return Err(OutsideError::Misused("answers given to a lookup that asked none"));
         };
-        checks.read_lists += 1;
-        checks.facts_compared += now.len() as u32;
+        let Ok(count) = u32::try_from(now.len()) else {
+            return Err(OutsideError::Misused("answer list exceeds u32"));
+        };
+        let compared = checks.facts_compared.checked_add(count).ok_or(OutsideError::Misused("fact count overflow"))?;
+        checks.read_lists = checks.read_lists.checked_add(1).ok_or(OutsideError::Misused("read list count overflow"))?;
+        checks.facts_compared = compared;
         now.iter().for_each(|answer| address.answer(answer));
         self.stage = Stage::Value(slot);
         Ok(())
@@ -269,7 +285,7 @@ impl<'s, K: Kind<Root = Traced>> Lookup<'s, K> {
             return Err(OutsideError::Misused("a value given to a lookup that asked none"));
         };
         let address = address.finish::<K>();
-        checks.key_lookups += 1;
+        count_lookup(checks)?;
         match record {
             Some(bytes) => {
                 let hit = proof::hit(self.snap, address, bytes)
@@ -314,17 +330,19 @@ pub struct Settled<K> {
 /// what is there then (an edit is a new input; nothing is retried here).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Raced {
+    /// First differing answer, capped at the largest reportable position.
     pub at: u32,
 }
 
 /// A run of `key` that asked `shape` and got `then`, settled against the answers `now` after it
 /// ended: equal, and it is filed at the address they make.
 pub fn settle<K: Kind>(key: Key<K>, shape: &[u8], then: &[ContentId], now: &[ContentId], checks: &mut Checks) -> Result<Settled<K>, Raced> {
-    checks.read_lists += 1;
+    // A full metrics counter must not change whether the answers agree.
+    checks.read_lists = checks.read_lists.saturating_add(1);
     for at in 0..then.len().max(now.len()) {
-        checks.facts_compared += 1;
+        checks.facts_compared = checks.facts_compared.saturating_add(1);
         if then.get(at) != now.get(at) {
-            return Err(Raced { at: at as u32 });
+            return Err(Raced { at: u32::try_from(at).unwrap_or(u32::MAX) });
         }
     }
     Ok(Settled { key, address: address(key, shape, then) })
@@ -373,7 +391,7 @@ impl<K: Kind<Root = Traced>> Filer<K> {
         let FileStage::Read(slot) = self.stage else {
             return Err(OutsideError::Misused("a read given to a filer that asked none"));
         };
-        checks.key_lookups += 1;
+        count_lookup(checks)?;
         let at = shape_slot(self.settled.key, slot);
         match record {
             None => {
@@ -401,7 +419,9 @@ impl<K: Kind<Root = Traced>> Filer<K> {
             (FileStage::PutValue, Put::Other) => {
                 return Err(OutsideError::TwoValues { key: self.settled.key.id(), address: self.settled.address.id() });
             }
-            _ => return Err(OutsideError::Misused("a put given to a filer that asked none")),
+            (FileStage::Read(_) | FileStage::Done, Put::Written | Put::Same | Put::Other) => {
+                return Err(OutsideError::Misused("a put given to a filer that asked none"));
+            }
         }
         Ok(())
     }

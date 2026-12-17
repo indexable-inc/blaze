@@ -70,6 +70,8 @@ pub struct Pool {
     samples: [DepthSample; DEPTH_SAMPLES],
     /// Samples offered: the ring holds the last `min(sampled, DEPTH_SAMPLES)`.
     sampled: u64,
+    /// Keep advancing even when the lifetime sample count saturates.
+    next_sample: usize,
 }
 
 impl Pool {
@@ -84,6 +86,7 @@ impl Pool {
         longest: None,
         samples: [DepthSample::ZERO; DEPTH_SAMPLES],
         sampled: 0,
+        next_sample: 0,
     };
 
     /// The worker's loop began at `at_ns`.
@@ -98,43 +101,43 @@ impl Pool {
 
     #[inline]
     pub fn worked(&mut self, ns: u64) {
-        self.working_ns = self.working_ns.wrapping_add(ns);
+        self.working_ns = self.working_ns.saturating_add(ns);
     }
 
     #[inline]
     pub fn parked(&mut self, ns: u64) {
-        self.parked_ns = self.parked_ns.wrapping_add(ns);
+        self.parked_ns = self.parked_ns.saturating_add(ns);
     }
 
     #[inline]
     pub fn idled(&mut self, ns: u64) {
-        self.idle_ns = self.idle_ns.wrapping_add(ns);
+        self.idle_ns = self.idle_ns.saturating_add(ns);
     }
 
     #[inline]
     pub(super) fn task_ended(&mut self, name: &'static str, ns: u64, failed: bool) {
-        self.tasks += 1;
+        self.tasks = self.tasks.saturating_add(1);
         if failed {
-            self.failed += 1;
+            self.failed = self.failed.saturating_add(1);
         }
         match self.longest {
             Some(longest) if longest.ns >= ns => {}
-            _ => self.longest = Some(Longest { name, ns }),
+            Some(_) | None => self.longest = Some(Longest { name, ns }),
         }
     }
 
     /// One sample of the ready queue: a store into the ring.
     #[inline]
     pub fn sample(&mut self, sample: DepthSample) {
-        let at = (self.sampled % DEPTH_SAMPLES as u64) as usize;
-        self.samples[at] = sample;
-        self.sampled += 1;
+        self.samples[self.next_sample] = sample;
+        self.next_sample = (self.next_sample + 1) % DEPTH_SAMPLES;
+        self.sampled = self.sampled.saturating_add(1);
     }
 
     /// The ring's samples, oldest first.
     pub fn samples(&self) -> impl Iterator<Item = &DepthSample> {
-        let held = if self.sampled < DEPTH_SAMPLES as u64 { self.sampled as usize } else { DEPTH_SAMPLES };
-        let first = if self.sampled < DEPTH_SAMPLES as u64 { 0 } else { (self.sampled % DEPTH_SAMPLES as u64) as usize };
+        let held = crate::int::Cast::<u64, usize>::saturate(self.sampled).min(DEPTH_SAMPLES);
+        let first = if held < DEPTH_SAMPLES { 0 } else { self.next_sample };
         (0..held).map(move |n| &self.samples[(first + n) % DEPTH_SAMPLES])
     }
 
@@ -149,6 +152,6 @@ impl Pool {
 
     /// Working, parked and idle together.
     pub fn accounted(&self) -> u64 {
-        self.working_ns.wrapping_add(self.parked_ns).wrapping_add(self.idle_ns)
+        self.working_ns.saturating_add(self.parked_ns).saturating_add(self.idle_ns)
     }
 }

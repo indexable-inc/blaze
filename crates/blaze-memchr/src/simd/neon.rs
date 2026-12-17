@@ -15,9 +15,12 @@ use core::arch::aarch64::{
 use super::ByteMask;
 use super::swar::sum_u64_bytes;
 
-/// Zero-cost marker proving NEON ISA availability inside an `unsafe` block for both `rustc`
+/// Zero-cost marker for the caller's NEON proof inside an `unsafe` block for both `rustc`
 /// (avoiding `unused_unsafe` on `+neon` targets) and `blaze` (which requires `unsafe` for
 /// `#[target_feature(enable = "neon")]` intrinsics).
+///
+/// # Safety
+/// The target must support NEON, as required by this module's compile-time gate.
 #[inline(always)]
 const unsafe fn neon_proven() {}
 
@@ -43,7 +46,7 @@ impl ByteChunk {
     /// Load the first full chunk, with no alignment requirement.
     #[inline]
     pub fn load_unaligned(bytes: &[u8]) -> Option<Self> {
-        let chunk = bytes.first_chunk::<16>()?;
+        let chunk = crate::simd::load_prefix::<16>(bytes)?;
         // SAFETY: The array contains 16 readable bytes and `vld1q_u8` accepts unaligned addresses;
         // NEON availability is guaranteed by this module's `cfg(target_feature = "neon")`.
         let lanes = unsafe { vld1q_u8(chunk.as_ptr()) };

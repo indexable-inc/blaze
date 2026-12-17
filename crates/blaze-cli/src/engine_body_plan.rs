@@ -41,26 +41,47 @@
 //! so its unit's losing the body moves those reads. Which units reach a file is the plan's (each
 //! row's NAME): a `mod` that moves a reach moves the reached file's plan.
 
+use bstd::int::idx;
 use core::fmt;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::ABSENT;
-use blaze_drive::view::{MemberView, UnitView, ViewKey, ViewPlan, at_view};
+use blaze_drive::view::{MemberView, ViewKey, ViewPlan, at_view};
 use blaze_drive::{Kind, Locate, Name};
 use blaze_engine::{CellId, Task, View};
 use blaze_hash::HashSet;
 use blaze_ids::ContentId;
-use blaze_own::Vec;
+use std::vec::Vec;
+use blaze_run::guarded::GuardedVec;
 use blaze_scope::names_cells::{NameCell, Section};
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::mem::Frame;
 use std::alloc::Global;
 
-use crate::engine_bodies::reported_path;
 use crate::engine_plan_cfg::{Cut, PlanCuts, file_cuts, part_cut};
 use crate::engine_tasks::{CELLS, Outlined, WHOLE};
 use crate::guarded::{Scratch, dedup_sorted};
 use blaze_expand::Tri;
+
+/// Planner slices are sorted. A report over a reordered subset still resolves by name.
+pub(crate) fn outline_for<'o, 'h>(outlined: &'o [Outlined<'h>], file: Name) -> Option<&'o Outlined<'h>> {
+    match outlined.binary_search_by_key(&file, |one| one.name) {
+        Ok(at) => outlined.get(at),
+        Err(_) => outlined.iter().find(|one| one.name == file),
+    }
+}
+
+/// Profile and test reports cannot return placement errors. Keep the identity and the
+/// failure in the report when the final outline or its checkout path is unavailable.
+pub(crate) fn reported_path<'o>(outlined: &'o [Outlined<'_>], name: Name) -> std::borrow::Cow<'o, str> {
+    let Some(file) = outline_for(outlined, name) else {
+        return std::borrow::Cow::Owned(std::format!("<missing outline for {name:?}>"));
+    };
+    match core::str::from_utf8(&file.path) {
+        Ok(path) => std::borrow::Cow::Borrowed(path),
+        Err(error) => std::borrow::Cow::Owned(std::format!("<invalid UTF-8 path for {name:?}: {error}, bytes {:?}>", file.path.as_slice())),
+    }
+}
 
 /// Where the rule is (rule 19).
 const RULE: &str = "engine_body_plan.rs";
@@ -116,16 +137,7 @@ pub(crate) fn source_at_views(source: ContentId, views: &[ViewKey]) -> ContentId
     h.finish()
 }
 
-/// One unit of the crate list, as a decision reads it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Unit {
-    /// Its `CrateScope` task's name.
-    pub(crate) name: Name,
-    /// The first 8 bytes of its crate key: whose cells a `NameCell` names.
-    pub(crate) prefix: [u8; 8],
-    /// Its cfg holds `test` (a test harness): ranked after every unit without.
-    pub(crate) test: bool,
-}
+pub(crate) use blaze_cli_records::unit::Unit;
 
 /// What one unit's records say of one file its module tree reaches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,12 +210,12 @@ pub(crate) enum Decision {
 /// Every member unit's word on the files and bodies it reaches: what each body's
 /// decision is made from. Built once a Bodies phase (engine_bodies.rs `groups`).
 pub(crate) struct Holders<'f> {
-    units: Vec<Unit, Global>,
-    by_name: Vec<(Name, u32), Global>,
+    units: Vec<Unit>,
+    by_name: Vec<(Name, usize)>,
     /// Sorted by (file, unit), one a (file, unit).
-    files: Vec<FileClaim<'f>, Global>,
+    files: Vec<FileClaim<'f>>,
     /// Sorted by (name, unit), one a (name, unit).
-    bodies: Vec<BodyClaim, Global>,
+    bodies: Vec<BodyClaim>,
 }
 
 /// The two not-held proof cells for one unit: `files` (`NameCell::Files`, moving only when the
@@ -217,25 +229,24 @@ pub(crate) struct UnitCells {
     pub(crate) cfg_atoms: CellId,
 }
 
-fn unit_index(names: impl ExactSizeIterator<Item = Name>) -> impl ExactSizeIterator<Item = (Name, u32)> {
-    names.enumerate().map(|(at, name)| (name, u32::try_from(at).expect("unit index exceeds u32")))
+fn unit_index(names: impl ExactSizeIterator<Item = Name>) -> impl ExactSizeIterator<Item = (Name, usize)> {
+    names.enumerate().map(|(at, name)| (name, at))
 }
 
-fn unit_at(index: &[(Name, u32)], name: Name) -> Option<u32> {
+fn unit_at(index: &[(Name, usize)], name: Name) -> Option<u32> {
     let at = index.partition_point(|one| one.0 < name);
-    index.get(at).filter(|one| one.0 == name).map(|one| one.1)
+    u32::try_from(index.get(at).filter(|one| one.0 == name)?.1).ok()
 }
 
 impl<'f> Holders<'f> {
     /// Reach ranks rows. Claims are queried by unit index, independent of rank.
-    pub(crate) fn new(units: Vec<Unit, Global>, mut files: Vec<FileClaim<'f>, Global>, bodies: impl Iterator<Item = BodyClaim>) -> Holders<'f> {
-        let mut by_name = Vec::with_capacity_in(units.len(), Global);
+    pub(crate) fn new(units: Vec<Unit>, mut files: Vec<FileClaim<'f>>, bodies: impl Iterator<Item = BodyClaim>) -> Holders<'f> {
+        let mut by_name = Vec::with_capacity(units.len());
         by_name.extend(unit_index(units.iter().map(|one| one.name)));
         by_name.sort_unstable();
         files.sort_by_key(|one| (one.file, one.unit));
         files.dedup_by_key(|one| (one.file, one.unit));
-        let mut claims: Vec<BodyClaim, Global> = Vec::new_in(Global);
-        claims.extend(bodies);
+        let mut claims: Vec<BodyClaim> = bodies.collect();
         claims.sort_by_key(|one| (one.name, one.unit));
         claims.dedup_by_key(|one| (one.name, one.unit));
         Holders { units, by_name, files, bodies: claims }
@@ -263,7 +274,7 @@ impl<'f> Holders<'f> {
     /// claims alone: no other unit's word decides it. `passed` gets the unit when the row is not
     /// its body (its not-held cell, [`Holders::cells`], is what the row reads: the unit that
     /// comes to hold it moves it), and `reads` the cells of its refusal.
-    pub(crate) fn decide(&self, name: Name, file: Name, unit: u32, passed: &mut Vec<u32, Global>, reads: &mut Vec<CellId, Global>) -> Decision {
+    pub(crate) fn decide(&self, name: Name, file: Name, unit: u32, passed: &mut Vec<u32>, reads: &mut Vec<CellId>) -> Decision {
         passed.clear();
         reads.clear();
         let claims = self.file_claims(file);
@@ -342,11 +353,11 @@ impl<'f> Holders<'f> {
     /// What a row is a function of: its `passed` unit's not-held cells (`NameCell::Files` when the
     /// file itself is not held; `NameCell::Files` + `NameCell::CfgAtoms` when the file is held but
     /// the entry is cfg'd out, as its enclosing cfg chain is already folded into its task key) and
-    /// its refusal's `reads`, in the phase frame. A checked body canonicalizes these with its other IDs.
-    pub(crate) fn cells<'a>(unit_cells: &[UnitCells], decided: Decision, passed: &[u32], reads: &[CellId], frame: &'a Frame) -> Vec<CellId, &'a Frame> {
+    /// its refusal's `reads`, sorted and deduplicated in the phase frame.
+    pub(crate) fn cells<'a>(unit_cells: &[UnitCells], decided: Decision, passed: &[u32], reads: &[CellId], frame: &'a Frame) -> &'a [CellId] {
         let file_only = matches!(decided, Decision::NotHeld);
         let extra = if file_only { passed.len() } else { passed.len().saturating_mul(2) };
-        let mut ids = Vec::with_capacity_in(extra + reads.len(), frame);
+        let mut ids = blaze_own::Vec::with_capacity_in(extra + reads.len(), frame);
         for &unit in passed.iter() {
             if let Some(&pair) = usize::try_from(unit).ok().and_then(|i| unit_cells.get(i)) {
                 ids.push(pair.files);
@@ -356,7 +367,9 @@ impl<'f> Holders<'f> {
             }
         }
         ids.extend_from_slice(reads);
-        ids
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_bump_slice()
     }
 }
 
@@ -528,14 +541,14 @@ fn walk_files(
         while let Some(name) = next.pop() {
             if !seen.insert(name) { continue; }
             let at = outlined.binary_search_by(|one| one.name.cmp(&name)).map_err(|_| Unoutlined { file: name, root })?;
-            let file = cuts.and_then(|cuts| cuts.file(at));
-            if let Some(f) = file
-                && f.own.cuts(test)
-            {
-                if test_cut.is_some() && f.own.cuts_by_test(test) {
-                    cut_next.push(name);
+            let file = cuts.map(|cuts| cuts.file(at)).transpose().map_err(|error| Unoutlined { file: error.file, root })?.flatten();
+            if let Some(f) = file {
+                if f.own.cuts(test) {
+                    if test_cut.is_some() && f.own.cuts_by_test(test) {
+                        cut_next.push(name);
+                    }
+                    continue;
                 }
-                continue;
             }
             reached.push(name);
             if let Ok(record) = &outlined[at].made {
@@ -667,7 +680,7 @@ pub(crate) struct Reacher {
     /// entry's cut is read under.
     pub(crate) test_atom: Tri,
     /// Its crate's name in [`Reach`]'s names: (from, past).
-    name: (u32, u32),
+    name: (usize, usize),
 }
 
 /// A member unit the members record does not hold, or holds as another unit: its reach is not
@@ -705,7 +718,7 @@ pub(crate) struct FoundEdge {
 pub(crate) fn found_units(list: &CrateList<'_>, scoped: Option<&crate::engine_check::ScopedUnits>, g: blaze_own::Alloc<'static>) -> Scratch<'static, (Name, bool, Name)> {
     with alloc = g {
         let mut units = Scratch::new();
-        for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
+        for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.map_or(true, |s| s.allows(*at))) {
             units.push((root_file(list, at), list.test(at), blaze_drive::key::crate_scope_name(&list.key(at))));
         }
         units.sort_unstable();
@@ -822,8 +835,10 @@ impl<'r> LazyReach<'r> {
             let mut files = Scratch::new();
             for (rank_idx, &at) in self.member_at.iter().enumerate() {
                 let rank = u32::try_from(rank_idx).unwrap_or(u32::MAX);
-                let kept = self.members.member(at).expect("member verified by Reach::of_members_shared");
-                files.extend_from_iter(member_files(kept).map(|file| (file, rank)));
+                // of_members_shared admitted only members in this immutable view.
+                if let Some(kept) = self.members.member(at) {
+                    files.extend_from_iter(member_files(kept).map(|file| (file, rank)));
+                }
             }
             files.sort_unstable();
             dedup_sorted(&mut files);
@@ -835,8 +850,8 @@ impl<'r> LazyReach<'r> {
         if let Some(flat) = self.flat.get() {
             return slice_ranks(flat.as_slice(), file);
         }
-        if let Some(&cached) = self.cache.borrow().get(&file) {
-            return self.matches[cached].get().expect("cached rank slot populated").as_slice();
+        if let Some(cached) = self.cache.borrow().get(&file).and_then(|&at| self.matches.get(at)).and_then(|slot| slot.get()) {
+            return cached.as_slice();
         }
         let slot = self.cache.borrow().len();
         if slot >= LAZY_REACH_MATERIALIZE_AT {
@@ -846,8 +861,7 @@ impl<'r> LazyReach<'r> {
         with alloc = self.alloc {
             let mut matched: Scratch<'static, (Name, u32)> = Scratch::new();
             for (rank_idx, &at) in self.member_at.iter().enumerate() {
-                let kept = self.members.member(at).expect("member verified by Reach::of_members_shared");
-                if member_files(kept).any(|slot| slot == file) {
+                if self.members.member(at).is_some_and(|kept| member_files(kept).any(|slot| slot == file)) {
                     matched.push((file, u32::try_from(rank_idx).unwrap_or(u32::MAX)));
                 }
             }
@@ -874,7 +888,7 @@ pub(crate) struct Reach {
     /// The member units in rank: non-test units first, then the crate list's order (rule 25:
     /// the graph's record fixes it; no map order).
     units: Scratch<'static, Reacher>,
-    by_name: Scratch<'static, (Name, u32)>,
+    by_name: Scratch<'static, (Name, usize)>,
     /// File-to-rank index (flat or lazy over the cached members record).
     files: ReachFiles,
     /// The units' crates' names, end to end ([`Reacher`]'s spans).
@@ -894,11 +908,11 @@ impl Reach {
         with alloc = g {
             let mut units: Scratch<'static, (usize, Reacher)> = Scratch::new();
             let views = UnitViews::new(list, g);
-            for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
+            for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.map_or(true, |s| s.allows(*at))) {
                 let key = list.key(at);
-                let from = u32::try_from(names.len()).unwrap_or(u32::MAX);
+                let from = names.len();
                 names.extend_from_slice(CrateGraph::name(list, at).as_bytes());
-                let name = (from, u32::try_from(names.len()).unwrap_or(u32::MAX));
+                let name = (from, names.len());
                 units.push((at, Reacher { unit: blaze_drive::key::crate_scope_name(&key), root: root_file(list, at), view: views.view(at), test: list.test(at), test_atom: crate::engine_plan_cfg::test_atom(list, at), name }));
             }
             units.sort_by_key(|(at, _)| (list.test(*at), *at));
@@ -942,8 +956,7 @@ impl Reach {
     /// How a printed finding names the unit at `rank` (engine_lines.rs `ViewUnit`).
     pub(crate) fn label(&self, rank: u32) -> Option<crate::engine_lines::ViewUnit<'_>> {
         let one = self.units.get(usize::try_from(rank).ok()?)?;
-        let start = usize::try_from(one.name.0).ok()?;
-        let end = usize::try_from(one.name.1).ok()?;
+        let (start, end) = one.name;
         let name = core::str::from_utf8(self.names.get(start..end)?).ok()?;
         Some(crate::engine_lines::ViewUnit { test: one.test, name })
     }
@@ -957,32 +970,39 @@ impl Reach {
             let mut names: Scratch<'static, u8> = Scratch::new();
             let ranked = Reach::ranked(list, scoped, &mut names, g);
             let sorted = Self::sorted_found(found, g);
-            let found_of = |rank: u32| edges_of(&sorted, ranked[rank as usize].1.unit);
             let mut by_root: Scratch<'static, (Name, u8, u32)> = Scratch::with_capacity(ranked.len());
             for (rank, (_, one)) in ranked.iter().enumerate() {
-                by_root.push((one.root, one.test_atom as u8, u32::try_from(rank).expect("member rank exceeds u32")));
+                by_root.push((one.root, match one.test_atom { Tri::No => 0, Tri::Yes => 1, Tri::Unknown => 2 }, u32::try_from(rank).map_err(|_| Unoutlined { file: one.root, root: one.root })?));
             }
             by_root.sort_unstable();
             let mut files: Scratch<'static, (Name, u32)> = Scratch::new();
             let mut test_cut = HashSet::new_in(g);
             let cuts = PlanCuts::of(outlined, g);
-            for group in by_root.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-                let test = ranked[group[0].2 as usize].1.test_atom;
+            for group in crate::adjacent_runs(&by_root, |a, b| (a.0, a.1) == (b.0, b.1)) {
+                let Some(&(root, _, rank)) = group.first() else { break };
+                let unit = |rank: u32| ranked.get(idx(rank)).map(|row| row.1).ok_or(Unoutlined { file: root, root });
+                let leader = unit(rank)?;
+                let test = leader.test_atom;
                 // One walk for the group while its units' found files are the same; else one each.
-                let first = found_of(group[0].2);
-                let same = group.iter().all(|(_, _, rank)| {
-                    let own = found_of(*rank);
-                    own.len() == first.len() && own.iter().zip(first.iter()).all(|(a, b)| a.file == b.file)
-                });
+                let first = edges_of(&sorted, leader.unit);
+                let mut same = true;
+                for &(_, _, rank) in group.iter().skip(1) {
+                    let own = edges_of(&sorted, unit(rank)?.unit);
+                    if own.len() != first.len() || own.iter().zip(first.iter()).any(|(a, b)| a.file != b.file) {
+                        same = false;
+                        break;
+                    }
+                }
                 if same {
-                    let tree = walk_files(outlined, Some(&cuts), group[0].0, test, first, Some(&mut test_cut), g)?;
+                    let tree = walk_files(outlined, Some(&cuts), root, test, first, Some(&mut test_cut), g)?;
                     for (_, _, rank) in group.iter() {
                         files.extend_from_iter(tree.iter().map(|file| (*file, *rank)));
                     }
                     continue;
                 }
                 for (_, _, rank) in group.iter() {
-                    let tree = walk_files(outlined, Some(&cuts), group[0].0, test, found_of(*rank), Some(&mut test_cut), g)?;
+                    let found = edges_of(&sorted, unit(*rank)?.unit);
+                    let tree = walk_files(outlined, Some(&cuts), root, test, found, Some(&mut test_cut), g)?;
                     files.extend_from_iter(tree.iter().map(|file| (*file, *rank)));
                 }
             }
@@ -1051,14 +1071,16 @@ impl Reach {
     /// any file in `files`, sorted and deduplicated: passed as `closed` to `read_needed` in
     /// `ready_pre_heads` so every member reaching an entering `Signature` task has its complete
     /// module tree outlined before `HeadsStage::run_phase` runs.
-    pub(crate) fn roots_reaching(&self, files: &[Name], out: &mut Vec<Name, blaze_own::Alloc<'static>>) {
-        let mut visited = HashSet::new_in(*out.allocator());
+    pub(crate) fn roots_reaching(&self, files: &[Name], out: &mut blaze_own::cap::Vec<Name>) using alloc: blaze_own::Alloc<'_> {
+        let mut visited = HashSet::new_in(alloc);
         for &file in files {
             for &(_, rank) in self.ranks(file) {
-                if visited.insert(rank) && let Some(reacher) = self.unit(rank) {
-                    out.push(reacher.root);
-                    for edge in self.found_of(reacher.unit) {
-                        out.push(edge.file);
+                if visited.insert(rank) {
+                    if let Some(reacher) = self.unit(rank) {
+                        out.push(reacher.root);
+                        for edge in self.found_of(reacher.unit) {
+                            out.push(edge.file);
+                        }
                     }
                 }
             }
@@ -1073,29 +1095,20 @@ impl Reach {
     /// (engine_bodies.rs `plan_views`), the setup's ([`task_rows`], engine_bodies.rs `groups`)
     /// and the printed view of a shared body's block.
     pub(crate) fn body_ranks(&self, file: Name, cut: Cut) -> impl Iterator<Item = u32> + '_ {
-        self.ranks(file).iter().map(|one| one.1).filter(move |rank| usize::try_from(*rank).ok().and_then(|i| self.units.get(i)).is_some_and(|unit| !cut.cuts(unit.test_atom)))
+        self.ranks(file).iter().map(|one| one.1).filter(move |rank| usize::try_from(*rank).ok().and_then(|i| self.units.get(i)).map_or(false, |unit| !cut.cuts(unit.test_atom)))
     }
 
     /// The views of the units with a row of the body of `file` whose cut is `cut`, in rank,
     /// into `views` (cleared first): what [`ViewPlan::view_of`] is asked over.
-    pub(crate) fn views_into<A: core::alloc::Allocator>(&self, file: Name, cut: Cut, views: &mut Vec<ViewKey, A>) {
+    pub(crate) fn views_into(&self, file: Name, cut: Cut, views: &mut blaze_own::cap::Vec<ViewKey>) using alloc: blaze_own::Alloc<'_> {
         views.clear();
-        views.extend(self.body_ranks(file, cut).filter_map(|rank| usize::try_from(rank).ok().and_then(|i| self.units.get(i))).map(|one| one.view));
-    }
-
-    /// The view of the unit at `rank` among the rows of the body of `file` whose cut is `cut`
-    /// under `P`; `None` when the unit has no row of it (it does not reach the file, or its
-    /// `test` cuts the entry). `views`: scratch.
-    pub(crate) fn view_in<P: ViewPlan, A: core::alloc::Allocator>(&self, file: Name, cut: Cut, rank: u32, views: &mut Vec<ViewKey, A>) -> Option<UnitView> {
-        let at = self.body_ranks(file, cut).position(|one| one == rank)?;
-        self.views_into(file, cut, views);
-        Some(P::view_of(views, at))
+        views.extend_from_iter(self.body_ranks(file, cut).filter_map(|rank| self.units.get(idx(rank))).map(|one| one.view));
     }
 
     /// Whether the unit at `rank` keeps its row of a body whose cut is `cut` only because plan
     /// time cannot decide it: "undecided at plan time" ([`Outside::profile`]).
     pub(crate) fn undecided(&self, rank: u32, cut: Cut) -> bool {
-        usize::try_from(rank).ok().and_then(|i| self.units.get(i)).is_some_and(|unit| cut.under(unit.test_atom) == Tri::Unknown)
+        usize::try_from(rank).ok().and_then(|i| self.units.get(i)).map_or(false, |unit| cut.under(unit.test_atom) == Tri::Unknown)
     }
 
     /// The first file (by name) on which unit `unit`'s module tree as walked today (`walked`,
@@ -1110,8 +1123,9 @@ impl Reach {
                 first_difference(mine.map(|one| one.0), walked)
             }
             ReachFiles::Lazy(lazy) => {
-                let at = lazy.member_at[rank as usize];
-                let kept = lazy.members.member(at).expect("member verified by Reach::of_members_shared");
+                let Some(kept) = lazy.member_at.get(idx(rank)).and_then(|&at| lazy.members.member(at)) else {
+                    return Some(walked.first().copied().unwrap_or(unit));
+                };
                 with alloc = lazy.alloc {
                     let mut mine: Scratch<'static, Name> = Scratch::new();
                     mine.extend_from_iter(member_files(kept));
@@ -1170,14 +1184,14 @@ pub(crate) fn task_rows<P: ViewPlan>(tasks: &[Task], outlined: &[Outlined<'_>], 
             let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&file)) else { continue };
             let Ok(record) = &outlined[at].made else { continue };
             let reached = !reach.ranks(file).is_empty();
-            let cuts = file_cuts(&outlined[at], g);
+            let cuts = file_cuts(&outlined[at], g).map_err(|error| error.file)?;
             for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
                 let cut = part_cut(cuts.as_ref(), part);
                 ranks.clear();
                 views.clear();
                 for rank in reach.body_ranks(file, cut) {
                     ranks.push(rank);
-                    views.push(reach.units[rank as usize].view);
+                    views.push(reach.unit(rank).ok_or(file)?.view);
                 }
                 let rows = u32::try_from(ranks.len()).unwrap_or(u32::MAX);
                 if !reached {
@@ -1221,7 +1235,7 @@ pub(crate) enum OutsideIs {
 /// The bodies of this request no unit holds, by name: said once a file, counted.
 pub(crate) struct Outside {
     /// (name, file name, why), sorted by name after [`Outside::finish`].
-    bodies: Vec<(Name, Name, OutsideIs), Global>,
+    bodies: Vec<(Name, Name, OutsideIs)>,
     /// The entered rows whose unit keeps them only because plan time could not decide their
     /// entry's cfg under its `test` ([`Reach::undecided`]): the profile's "undecided at plan
     /// time: N".
@@ -1241,7 +1255,7 @@ pub(crate) struct RowsByView {
 
 impl Outside {
     pub(crate) fn new() -> Outside {
-        Outside { bodies: Vec::new_in(Global), undecided: 0 }
+        Outside { bodies: Vec::new(), undecided: 0 }
     }
 
     pub(crate) fn push(&mut self, name: Name, file: Name, is: OutsideIs) {
@@ -1260,8 +1274,8 @@ impl Outside {
     }
 
     /// The outlines no unit holds this request, by stable file name, sorted, each once.
-    fn not_held<'f>(&self, frame: &'f Frame) -> Vec<Name, &'f Frame> {
-        let mut files: Vec<Name, &'f Frame> = Vec::new_in(frame);
+    fn not_held<'f>(&self, frame: &'f Frame) -> GuardedVec<'f, Name> {
+        let mut files: GuardedVec<'f, Name> = GuardedVec::new_in(frame.arena().alloc());
         files.extend(self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld).map(|one| one.1));
         files.sort_unstable();
         files.dedup();
@@ -1272,12 +1286,13 @@ impl Outside {
     /// unit's when every outline of it ([`by_file`]: one a name it is planned by,
     /// [`outline_at_path`]) is. A file one crate holds by one name and another crate cuts by
     /// another is checked, by the first, and never noted (D191). In `frame`.
-    fn files<'f>(&self, outlined: &[Outlined<'_>], frame: &'f Frame) -> Vec<u32, &'f Frame> {
+    fn files<'f>(&self, outlined: &[Outlined<'_>], frame: &'f Frame) -> GuardedVec<'f, u32> {
         let not_held = self.not_held(frame);
-        let mut files: Vec<u32, &'f Frame> = Vec::new_in(frame);
-        for file in by_file(outlined, frame).chunk_by(|a, b| a.0 == b.0) {
-            if file.iter().all(|one| not_held.binary_search(&outlined[one.1 as usize].name).is_ok()) {
-                files.push(file[0].1);
+        let mut files: GuardedVec<'f, u32> = GuardedVec::new_in(frame.arena().alloc());
+        for file in crate::adjacent_runs(&by_file(outlined, frame), |a, b| a.0 == b.0) {
+            let outside = file.iter().all(|one| outlined.get(idx(one.1)).is_some_and(|row| not_held.binary_search(&row.name).is_ok()));
+            if let Some(first) = file.first().filter(|_| outside) {
+                files.push(first.1);
             }
         }
         files.sort_unstable();
@@ -1305,34 +1320,34 @@ impl Outside {
                 lines.keep(*name, block);
             }
         }
-        let mut entered_files: Vec<Name, &Frame> = Vec::new_in(frame);
+        let mut entered_files: GuardedVec<'_, Name> = GuardedVec::new_in(frame.arena().alloc());
         entered_files.extend(entered);
         entered_files.sort_unstable();
         entered_files.dedup();
         let not_held = self.not_held(frame);
         // One pass per path. A held entered outline clears the note. If no
         // entered outline holds it, keep the previous block unless all are known.
-        let mut decided: Vec<(u32, bool), &Frame> = Vec::new_in(frame);
-        for file in by_file(outlined, frame).chunk_by(|a, b| a.0 == b.0) {
+        let mut decided: GuardedVec<'_, (u32, bool)> = GuardedVec::new_in(frame.arena().alloc());
+        for file in crate::adjacent_runs(&by_file(outlined, frame), |a, b| a.0 == b.0) {
             let mut any = false;
             let mut all_outside = true;
             let mut held = false;
             for &(_, at) in file {
-                let name = outlined[at as usize].name;
+                let name = outlined[idx(at)].name;
                 let entered = entered_files.binary_search(&name).is_ok();
                 let outside = not_held.binary_search(&name).is_ok();
                 any |= entered;
                 all_outside &= outside;
                 held |= entered && !outside;
             }
-            if !held {
-                decided.push((file[0].1, any && all_outside));
+            if let Some(first) = file.first().filter(|_| !held) {
+                decided.push((first.1, any && all_outside));
             }
         }
         decided.sort_unstable_by_key(|one| one.0);
         let parents = core::cell::OnceCell::new();
         for (at, emit) in decided.iter().copied() {
-            let name = note_name(&outlined[at as usize].path);
+            let name = note_name(&outlined[idx(at)].path);
             if emit {
                 let parents = parents.get_or_init(|| parent_paths(outlined, frame));
                 lines.note(name, crate::engine_lines::Class::Outside, std::format!("{}", FileWords { outlined, file: at, parents }).as_bytes());
@@ -1357,13 +1372,13 @@ impl Outside {
     /// The plan's line of the profile: the body rows entered, by view ([`RowsByView`]), the
     /// entries no unit's records hold, the files no unit holds and their bodies, and the first
     /// files' paths (8 at most). Its scratch is `frame`'s.
-    pub(crate) fn profile(&self, entered: usize, rows: RowsByView, outlined: &[Outlined<'_>], into: &mut blaze_own::String<&Frame>, frame: &Frame) {
+    pub(crate) fn profile(&self, entered: usize, rows: RowsByView, outlined: &[Outlined<'_>], into: &mut blaze_own::String<&Frame>, frame: &Frame) -> fmt::Result {
         use core::fmt::Write as _;
         let absent = self.bodies.iter().filter(|one| one.2 == OutsideIs::EntryAbsent).count();
         let mut files = self.files(outlined, frame);
-        files.sort_unstable_by_key(|at| outlined[*at as usize].name);
+        files.sort_unstable_by_key(|at| outlined[idx(*at)].name);
         // A file's bodies once: by its first outline (a file named twice has two).
-        let in_files = self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld && files.binary_search_by_key(&one.1, |at| outlined[*at as usize].name).is_ok()).count();
+        let in_files = self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld && files.binary_search_by_key(&one.1, |at| outlined[idx(*at)].name).is_ok()).count();
         writeln!(
             into,
             "bodies: {entered} rows entered; {absent} entries of outlines not in their unit's records (cfg or macro); {} file(s) no unit holds (cfg or macro) ({in_files} bodies); base rows {} checked, {} not; view rows {} checked, {} not; undecided at plan time: {}",
@@ -1373,12 +1388,13 @@ impl Outside {
             rows.view_checked,
             rows.view_not,
             self.undecided,
-        ).expect("write body profile to frame string");
+        )?;
         for file in files.iter().take(8) {
-            let one = &outlined[*file as usize];
+            let one = &outlined[idx(*file)];
             let path = reported_path(core::slice::from_ref(one), one.name);
-            writeln!(into, "bodies: no unit holds: {path}").expect("write unheld path to frame string");
+            writeln!(into, "bodies: no unit holds: {path}")?;
         }
+        Ok(())
     }
 }
 
@@ -1395,8 +1411,8 @@ fn bodies_of(outlined: &[Outlined<'_>], file: u32) -> usize {
 
 /// The outlines with bodies, each with its path, sorted by (path, index): a run of one path is
 /// one file's outlines, one a name it is planned by ([`outline_at_path`]).
-fn by_file<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> Vec<(&'o [u8], u32), &'f Frame> {
-    let mut files: Vec<(&'o [u8], u32), &'f Frame> = Vec::with_capacity_in(outlined.len(), frame);
+fn by_file<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> GuardedVec<'f, (&'o [u8], u32)> {
+    let mut files: GuardedVec<'f, (&'o [u8], u32)> = GuardedVec::with_capacity_in(outlined.len(), frame.arena().alloc());
     for (at, one) in outlined.iter().enumerate() {
         let at = u32::try_from(at).unwrap_or(u32::MAX);
         if bodies_of(outlined, at) > 0 {
@@ -1409,18 +1425,18 @@ fn by_file<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> Vec<(&'o [
 
 /// For each child path, the first outline of each parent path that names it.
 /// Multiple editions can name a path, so deduplicate by path, not file name.
-fn parent_paths<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> Vec<(&'o [u8], usize), &'f Frame> {
-    let mut parents = Vec::new_in(frame);
+fn parent_paths<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> GuardedVec<'f, (&'o [u8], usize)> {
+    let mut parents = GuardedVec::new_in(frame.arena().alloc());
     let mut seen = HashSet::new_in(frame);
     for (at, one) in outlined.iter().enumerate() {
         let Ok(record) = &one.made else { continue };
         for part in record.parts.iter() {
-            if matches!(part.locate, Locate::File { edition } if !crate::data_include::is_data(edition))
-                && let Ok(child) = outlined.binary_search_by_key(&part.name, |o| o.name)
-            {
-                let path = outlined[child].path.as_slice();
-                if seen.insert((path, one.path.as_slice())) {
-                    parents.push((path, at));
+            if matches!(part.locate, Locate::File { edition } if !crate::data_include::is_data(edition)) {
+                if let Ok(child) = outlined.binary_search_by_key(&part.name, |o| o.name) {
+                    let path = outlined[child].path.as_slice();
+                    if seen.insert((path, one.path.as_slice())) {
+                        parents.push((path, at));
+                    }
                 }
             }
         }
@@ -1442,7 +1458,7 @@ struct FileWords<'o, 'h> {
 
 impl fmt::Display for FileWords<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let one = &self.outlined[self.file as usize];
+        let Some(one) = self.outlined.get(idx(self.file)) else { return f.write_str("missing file outline") };
         let path = one.path.as_slice();
         let count = bodies_of(self.outlined, self.file);
         let text = reported_path(core::slice::from_ref(one), one.name);
@@ -1451,7 +1467,7 @@ impl fmt::Display for FileWords<'_, '_> {
         let rest = &self.parents[from..];
         let parents = &rest[..rest.partition_point(|one| one.0 == path)];
         for (said, &(_, at)) in parents.iter().enumerate() {
-            let one = &self.outlined[at];
+            let Some(one) = self.outlined.get(at) else { return f.write_str("missing parent outline") };
             let parent = reported_path(core::slice::from_ref(one), one.name);
             f.write_fmt(format_args!("{}the `mod` in `{parent}`", if said == 0 { "by " } else { ", or " }))?;
         }
@@ -1531,7 +1547,7 @@ pub(crate) fn checked_references(checked: &blaze_typeck::Checked<'_>, mut emit: 
             | Question::Attrs(_) | Question::TraitDef(_) | Question::AssocParent(_)
             | Question::ConstParams(_) | Question::AssocGenerics(..) | Question::TypeAlias(_)
             | Question::FieldDefaults(_) | Question::MemberVisible(..) | Question::MemberUnstable(..)
-            | Question::AdtHeader(_) | Question::ConstCall(_) => {}
+            | Question::AdtHeader(_) | Question::ConstCall(_) | Question::SameCrate(_) => {}
         }
     }
     for &node in checked.types.view().nodes() {
@@ -1714,7 +1730,12 @@ impl<'a> OpenedHeldBodies<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, CrateD189Parts, FoundEdge, GuardedVec, HeldBodiesLoadError, Kind, LazyReach, Locate,
+        Name, OpenedHeldBodies, OutlineReachMode, Outlined, Reach, ReachFiles, Reacher, Scratch, Tri, Unit,
+        Unoutlined, ViewKey, checked_references, d189_parts_of, found_edges, reached_in_mode,
+        reached_with_found, slice_ranks,
+    };
     use blaze_engine::pages::FilePlace;
     use crate::engine_members_record as rec;
 
@@ -1727,8 +1748,8 @@ mod tests {
         let mut empty = [0u8; HEADER_LEN];
         let offset = CHECKED_RECORD_MAGIC.len();
         empty[..offset].copy_from_slice(&CHECKED_RECORD_MAGIC);
-        empty[offset..offset + 4].copy_from_slice(&u32::try_from(COLS.len()).expect("column count").to_le_bytes());
-        let mut checked = decode(&empty, alloc).expect("empty checked record");
+        empty[offset..offset + 4].copy_from_slice(&u32::try_from(COLS.len()).unwrap_or_else(|e| panic!("column count: {e:?}")).to_le_bytes());
+        let mut checked = decode(&empty, alloc).unwrap_or_else(|e| panic!("empty checked record: {e:?}"));
         checked.needs.questions.extend_from_slice(&[
             Question::FnSig(ItemKey(1)),
             Question::Const(ItemKey(2)),
@@ -1736,8 +1757,8 @@ mod tests {
             Question::Closure(ItemKey(4), 0),
             Question::Coroutine(ItemKey(5), 0),
         ]);
-        let raw = encode(&checked, alloc).expect("encode body facts");
-        let reopened = decode(&raw, alloc).expect("decode body facts");
+        let raw = encode(&checked, alloc).unwrap_or_else(|e| panic!("encode body facts: {e:?}"));
+        let reopened = decode(&raw, alloc).unwrap_or_else(|e| panic!("decode body facts: {e:?}"));
         let mut found = with alloc = alloc { Scratch::new() };
         checked_references(&reopened, |key| with alloc = alloc { found.push(key) });
         assert_eq!(found.as_slice(), &[ItemKey(2), ItemKey(3), ItemKey(4), ItemKey(5)]);
@@ -1807,9 +1828,9 @@ mod tests {
                 let slot = Name::file(path.as_bytes());
                 all_files.push(slot);
                 if i % 2 == 0 {
-                    h0.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([i as u8; 32]) });
+                    h0.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([u8::try_from(i).unwrap_or_else(|e| panic!("test file fits u8: {e:?}")); 32]) });
                 }
-                h1.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([i as u8; 32]) });
+                h1.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([u8::try_from(i).unwrap_or_else(|e| panic!("test file fits u8: {e:?}")); 32]) });
             }
             let extra = Name::file(b"crate/src/only_u0_not_held.rs");
             all_files.push(extra);
@@ -1829,7 +1850,7 @@ mod tests {
                 not_held: Scratch::new(),
             });
             let bytes = writer.finish();
-            let view = rec::View::open(&bytes, g).expect("open members");
+            let view = rec::View::open(&bytes, g).unwrap_or_else(|e| panic!("open members: {e:?}"));
             let rc = blaze_own::Rc::new_in(view, g);
             let mut member_at = Scratch::with_capacity(2);
             member_at.extend_from_slice(&[0, 1]);
@@ -1869,7 +1890,7 @@ mod tests {
         }
 
         let src = "#![no_core]\npub fn outer() { struct Local; let _ = Local; }\n";
-        let frame = bstd::mem::Frame::with_reserve(16 << 20, bstd::mem::Tag::Nameres).expect("test frame");
+        let frame = bstd::mem::Frame::with_reserve(16 << 20, bstd::mem::Tag::Nameres).unwrap_or_else(|e| panic!("test frame: {e:?}"));
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -1892,20 +1913,20 @@ mod tests {
             script: None,
         };
         let texts = MemTexts(src);
-        let names = resolve_crates(&[input], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve_crates");
+        let names = resolve_crates(&[input], Sysroot::default(), &texts, &BodiesPar, bump).unwrap_or_else(|e| panic!("resolve_crates: {e:?}"));
         let c = names.krate(0);
         assert!(!c.bodies.is_empty(), "outer() must be held under BlockScopes::Bodies");
 
-        let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v2");
+        let hb_bytes = write_held_bodies(c, alloc).unwrap_or_else(|e| panic!("write BZHB v2: {e:?}"));
         let hb_key = ContentId::of("d189-test-hb", &hb_bytes);
         let tree_key = ContentId::of("d189-test-tree", c.tree_record);
         let fx_key = ContentId::of("d189-test-fx", b"fx");
         let task = Name::new(Kind::CrateScope, krate_key.0);
-        let held_count = u32::try_from(c.bodies.len()).expect("held count fits u32");
+        let held_count = u32::try_from(c.bodies.len()).unwrap_or_else(|e| panic!("held count fits u32: {e:?}"));
 
         // Plain record without parts yields None.
         let plain = write_plain_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], 0, alloc);
-        let Stored::Whole(plain_whole) = open(&plain).expect("open plain") else { panic!("expected whole") };
+        let Stored::Whole(plain_whole) = open(&plain).unwrap_or_else(|e| panic!("open plain: {e:?}")) else { panic!("expected whole") };
         assert!(d189_parts_of(task, &plain_whole).is_none());
 
         // Listed record carries all three D189 part keys and held_count.
@@ -1916,8 +1937,8 @@ mod tests {
         ];
         let listed = Listed { parts: &parts, paths: &[], findings: &[] };
         let head = write_listed_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], &listed, 0, alloc);
-        let Stored::Whole(whole) = open(&head).expect("open listed") else { panic!("expected whole") };
-        let parsed = d189_parts_of(task, &whole).expect("d189_parts_of extracts D189 parts");
+        let Stored::Whole(whole) = open(&head).unwrap_or_else(|e| panic!("open listed: {e:?}")) else { panic!("expected whole") };
+        let parsed = d189_parts_of(task, &whole).unwrap_or_else(|| panic!("d189_parts_of extracts D189 parts"));
         assert_eq!(parsed.held_bodies, Key(hb_key));
         assert_eq!(parsed.held_count, held_count);
         assert_eq!(parsed.tree_record, Key(tree_key));
@@ -1925,14 +1946,15 @@ mod tests {
 
         // OpenedHeldBodies::open_bytes + solve_body_scope solves via body_scope_from_records.
         let wrong_count = CrateD189Parts { held_count: 0, ..parsed };
-        assert!(matches!(
-            OpenedHeldBodies::open_bytes(wrong_count, &hb_bytes, c.tree_record, bump),
-            Err(HeldBodiesLoadError::HeldCount { listed: 0, actual, .. }) if actual == c.bodies.len()
-        ));
-        let opened = OpenedHeldBodies::open_bytes(parsed, &hb_bytes, c.tree_record, bump).expect("open_bytes");
-        let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
-        let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
-        let items_bytes = blaze_scope::items_record::encode(c, alloc).expect("encode ItemsRecord");
+        match OpenedHeldBodies::open_bytes(wrong_count, &hb_bytes, c.tree_record, bump) {
+            Err(HeldBodiesLoadError::HeldCount { listed, actual, .. }) => assert_eq!((listed, actual), (0, c.bodies.len())),
+            Err(error) => panic!("unexpected held bodies failure: {error}"),
+            Ok(_) => panic!("accepted an incorrect held count"),
+        }
+        let opened = OpenedHeldBodies::open_bytes(parsed, &hb_bytes, c.tree_record, bump).unwrap_or_else(|e| panic!("open_bytes: {e:?}"));
+        let names_bytes = encode_names(blaze_own::Arena::of(bump), c).unwrap_or_else(|e| panic!("encode NamesRecord: {e:?}"));
+        let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).unwrap_or_else(|e| panic!("check NamesRecord: {e:?}")));
+        let items_bytes = blaze_scope::items_record::encode(c, alloc).unwrap_or_else(|e| panic!("encode ItemsRecord: {e:?}"));
         let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(
             aligned(&items_bytes, bump),
             alloc,
@@ -1942,9 +1964,9 @@ mod tests {
                     .transpose()
             },
         )
-        .expect("open ItemsRecord");
+        .unwrap_or_else(|e| panic!("open ItemsRecord: {e:?}"));
         let files_slice = bump.alloc_slice_copy(c.files.as_slice());
-        let host = RecordHost::new(names_rec, items_rec, opened.tree_bytes(), c, files_slice, bump).expect("RecordHost::new");
+        let host = RecordHost::new(names_rec, items_rec, opened.tree_bytes(), c, files_slice, bump).unwrap_or_else(|e| panic!("RecordHost::new: {e:?}"));
         let deps = BodyDeps::of_names(&names, 0, alloc);
         let prepares = Prepares::new_in(bump);
 
@@ -1952,14 +1974,14 @@ mod tests {
         assert!(opened.held_body(held_key).is_some());
         let solved = opened
             .solve_body_scope(&host, held_key, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
-            .expect("solve_body_scope")
-            .expect("held body solved");
+            .unwrap_or_else(|e| panic!("solve_body_scope: {e:?}"))
+            .unwrap_or_else(|| panic!("held body solved"));
         assert!(!solved.blocks.is_empty(), "block scope must be solved from BZHB + BZMT records");
         let absent = blaze_id::ItemKey(ContentId([0xEE; 32]));
         assert!(
             opened
                 .solve_body_scope(&host, absent, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
-                .expect("absent returns Ok(None)")
+                .unwrap_or_else(|e| panic!("absent returns Ok(None): {e:?}"))
                 .is_none()
         );
     }
@@ -2009,7 +2031,7 @@ mod tests {
 
         // 1. Ready partial outline: `swarm/main.rs` + `swarm/ui.rs` are loaded; standing sibling
         //    `docs.rs` was intentionally deferred and is absent from `outlined`.
-        let mut partial: Vec<Outlined<'static>, blaze_own::Alloc<'static>> = Vec::new_in(g);
+        let mut partial: GuardedVec<'static, Outlined<'static>> = GuardedVec::new_in(g);
         partial.push(make_outlined(swarm_root, b"scripts/src/bin/swarm/main.rs", &[swarm_ui]));
         partial.push(make_outlined(swarm_ui, b"scripts/src/bin/swarm/ui.rs", &[]));
         partial.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -2029,15 +2051,15 @@ mod tests {
             "PartialReady must skip a deferred standing sibling root instead of failing Unoutlined"
         );
         let walked = reached_in_mode(&partial, swarm_root, OutlineReachMode::PartialReady, g)
-            .expect("PartialReady walks loaded swarm root")
-            .expect("swarm root is present in partial outlines");
+            .unwrap_or_else(|e| panic!("PartialReady walks loaded swarm root: {e:?}"))
+            .unwrap_or_else(|| panic!("swarm root is present in partial outlines"));
         let mut expected_walked = [swarm_root, swarm_ui];
         expected_walked.sort_unstable();
         assert_eq!(walked.as_slice(), expected_walked.as_slice());
 
         // Rule-3 control: if `swarm/main.rs` IS in `outlined` (edited root) but its child `ui.rs`
         // was NOT loaded, `PartialReady` MUST still fail with `Unoutlined { file: swarm_ui, root: swarm_root }`.
-        let mut incomplete_child: Vec<Outlined<'static>, blaze_own::Alloc<'static>> = Vec::new_in(g);
+        let mut incomplete_child: GuardedVec<'static, Outlined<'static>> = GuardedVec::new_in(g);
         incomplete_child.push(make_outlined(swarm_root, b"scripts/src/bin/swarm/main.rs", &[swarm_ui]));
         assert_eq!(
             reached_in_mode(&incomplete_child, swarm_root, OutlineReachMode::PartialReady, g),
@@ -2059,7 +2081,7 @@ mod tests {
         partial.sort_unstable_by_key(|one| one.name);
         let mut union = [swarm_root, swarm_found, swarm_ui];
         union.sort_unstable();
-        assert_eq!(reached_with_found(&partial, swarm_root, &seeds, g).expect("complete walk").as_slice(), union.as_slice());
+        assert_eq!(reached_with_found(&partial, swarm_root, &seeds, g).unwrap_or_else(|e| panic!("complete walk: {e:?}")).as_slice(), union.as_slice());
         let swarm_reacher = Reacher {
             unit: swarm_unit,
             root: swarm_root,
@@ -2093,8 +2115,11 @@ mod tests {
         assert_eq!(reach.disagrees(swarm_unit, &expected_walked), None);
         assert_eq!(reach.disagrees(swarm_unit, &[swarm_root]), Some(swarm_ui));
         assert_eq!(reach.disagrees(docs_unit, &[]), Some(docs_root));
-        let mut roots: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
-        reach.roots_reaching(&[swarm_ui], &mut roots);
+        let roots = with alloc = g {
+            let mut roots = crate::guarded::Scratch::new();
+            reach.roots_reaching(&[swarm_ui], &mut roots);
+            roots
+        };
         let mut expected_roots = [swarm_root, swarm_found];
         expected_roots.sort_unstable();
         assert_eq!(

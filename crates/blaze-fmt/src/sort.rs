@@ -5,86 +5,11 @@ use crate::iter::{EitherOrBoth, IterExt};
 /// Iterator which breaks an identifier into various [VersionChunk]s.
 struct VersionChunkIter<'a> {
     ident: &'a str,
-    start: usize,
 }
 
 impl<'a> VersionChunkIter<'a> {
     pub(crate) fn new(ident: &'a str) -> Self {
-        Self { ident, start: 0 }
-    }
-
-    fn parse_numeric_chunk(
-        &mut self,
-        mut chars: core::str::CharIndices<'a>,
-    ) -> Option<VersionChunk<'a>> {
-        let mut end = self.start;
-        let mut is_end_of_chunk = false;
-
-        while let Some((idx, c)) = chars.next() {
-            end = self.start + idx;
-
-            if c.is_ascii_digit() {
-                continue;
-            }
-
-            is_end_of_chunk = true;
-            break;
-        }
-
-        let source = if is_end_of_chunk {
-            let value = &self.ident[self.start..end];
-            self.start = end;
-            value
-        } else {
-            let value = &self.ident[self.start..];
-            self.start = self.ident.len();
-            value
-        };
-
-        let zeros = source.chars().take_while(|c| *c == '0').count();
-        let value = source.parse::<usize>().ok()?;
-
-        Some(VersionChunk::Number {
-            value,
-            zeros,
-            source,
-        })
-    }
-
-    fn parse_str_chunk(
-        &mut self,
-        mut chars: core::str::CharIndices<'a>,
-    ) -> Option<VersionChunk<'a>> {
-        let mut end = self.start;
-        let mut is_end_of_chunk = false;
-
-        while let Some((idx, c)) = chars.next() {
-            end = self.start + idx;
-
-            if c == '_' {
-                is_end_of_chunk = true;
-                break;
-            }
-
-            if !c.is_ascii_digit() {
-                continue;
-            }
-
-            is_end_of_chunk = true;
-            break;
-        }
-
-        let source = if is_end_of_chunk {
-            let value = &self.ident[self.start..end];
-            self.start = end;
-            value
-        } else {
-            let value = &self.ident[self.start..];
-            self.start = self.ident.len();
-            value
-        };
-
-        Some(VersionChunk::Str(source))
+        Self { ident }
     }
 }
 
@@ -92,19 +17,29 @@ impl<'a> Iterator for VersionChunkIter<'a> {
     type Item = VersionChunk<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut chars = self.ident[self.start..].char_indices();
-        let (_, next) = chars.next()?;
-
-        if next == '_' {
-            self.start = self.start + next.len_utf8();
+        if let Some(rest) = self.ident.strip_prefix('_') {
+            self.ident = rest;
             return Some(VersionChunk::Underscore);
         }
 
-        if next.is_ascii_digit() {
-            return self.parse_numeric_chunk(chars);
+        let numeric = self.ident.chars().next()?.is_ascii_digit();
+        let end = self
+            .ident
+            .find(|c: char| c == '_' || c.is_ascii_digit() != numeric)
+            .unwrap_or(self.ident.len());
+        let (source, rest) = self.ident.split_at(end);
+        self.ident = rest;
+        if !numeric {
+            return Some(VersionChunk::Str(source));
         }
 
-        self.parse_str_chunk(chars)
+        // Compare arbitrarily long digit runs without parsing them into an integer.
+        let value = source.trim_start_matches('0');
+        Some(VersionChunk::Number {
+            value,
+            zeros: source.len() - value.len(),
+            source,
+        })
     }
 }
 
@@ -117,7 +52,7 @@ enum VersionChunk<'a> {
     Str(&'a str),
     /// A numeric chunk in the version sort. Keeps track of the numeric value and leading zeros.
     Number {
-        value: usize,
+        value: &'a str,
         zeros: usize,
         source: &'a str,
     },
@@ -156,7 +91,7 @@ pub(crate) fn version_sort(a: &str, b: &str) -> core::cmp::Ordering {
                         core::cmp::Ordering::Equal => {
                             continue;
                         }
-                        order @ _ => return order,
+                        order @ (core::cmp::Ordering::Less | core::cmp::Ordering::Greater) => return order,
                     }
                 }
                 (
@@ -170,7 +105,7 @@ pub(crate) fn version_sort(a: &str, b: &str) -> core::cmp::Ordering {
                         zeros: lzb,
                         ..
                     },
-                ) => match va.cmp(&vb) {
+                ) => match va.len().cmp(&vb.len()).then_with(|| va.cmp(vb)) {
                     core::cmp::Ordering::Equal => {
                         if lza == lzb {
                             continue;
@@ -183,7 +118,7 @@ pub(crate) fn version_sort(a: &str, b: &str) -> core::cmp::Ordering {
                         }
                         continue;
                     }
-                    order @ _ => return order,
+                    order @ (core::cmp::Ordering::Less | core::cmp::Ordering::Greater) => return order,
                 },
             },
         }

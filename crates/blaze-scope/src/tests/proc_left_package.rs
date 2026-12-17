@@ -26,14 +26,14 @@
 
 use std::string::{String, ToString};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
 use blaze_expand::seen::SeenRoot;
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, Produced, ReadAnswer, ReadKind, Reads, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, Produced, ReadAnswer, ReadKind, Reads};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::Alloc;
-use blaze_surface::{CallShape, Edition};
+use blaze_surface::CallShape;
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
 use super::entry::input;
@@ -117,10 +117,9 @@ impl SourceTexts<'static> for Workspace {
         };
         let mut reads = Reads::new_in(alloc);
         for (subject, digest) in &list {
-            reads.push(ReadKind::ProcMacro, subject, digest.map_or(ReadAnswer::Absent, ReadAnswer::Digest)).map_err(|_| refused)?;
+            reads.push(ReadKind::ProcMacro, subject, digest.map_or(ReadAnswer::Absent, ReadAnswer::Digest)).expect("record proc macro fixture read");
         }
-        let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        Ok(super::procs::transparent_output(tokens, reads))
+        Ok(super::procs::transparent_output(text, reads, alloc))
     }
 
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'static>> {

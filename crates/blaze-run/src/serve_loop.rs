@@ -33,10 +33,11 @@
 
 use core::fmt;
 
+use blaze_own::blaze_int::{Cast, idx};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, VecDeque};
+use blaze_own::{Alloc, cap::VecDeque};
 
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guard, GuardedVec, guard};
 use crate::Nanos;
 
 /// A child, by its place in the order the driver started them: dense from zero.
@@ -227,11 +228,11 @@ struct ChildRow<'a, H: Handles> {
     state: ChildState,
     deadline: Nanos,
     /// The child's asks not yet answered, oldest first; the front's seq is `first`.
-    slots: VecDeque<Slot<H>, Alloc<'a>>,
+    slots: Guard<'a, VecDeque<Slot<H>>>,
     first: u64,
     /// Asks held by workers now.
     given: u32,
-    /// Asks never answered: what it asked once killed, and what it left at its exit.
+    /// Accepted asks minus answers written. A dropped answer still counts at reap.
     unanswered: u32,
 }
 
@@ -246,7 +247,7 @@ pub struct ServeLoop<'a, H: Handles, P: Planted<ServePlant> = NoPlant> {
     /// Workers holding nothing, the last freed on top.
     idle: GuardedVec<'a, WorkerId>,
     /// Asks waiting for a worker, oldest first (an entry whose child died is skipped when met).
-    waiting: VecDeque<(ChildId, Seq), Alloc<'a>>,
+    waiting: Guard<'a, VecDeque<(ChildId, Seq)>>,
     /// Live children's deadlines, a binary min-heap (an entry whose child left serving is
     /// dropped when it reaches the top).
     deadlines: GuardedVec<'a, (Nanos, ChildId)>,
@@ -268,7 +269,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         if workers == 0 {
             return Err(ServeError::NoWorkers);
         }
-        let count = workers as usize;
+        let count = idx(workers);
         let mut held = GuardedVec::new();
         held.try_reserve(count).map_err(|_| ServeError::Full { what: "workers' holds" })?;
         let mut idle = GuardedVec::new();
@@ -284,7 +285,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
             open: 0,
             held,
             idle,
-            waiting: VecDeque::new_in(alloc),
+            waiting: guard(VecDeque::new(), alloc),
             deadlines: GuardedVec::new(),
             last: Nanos(0),
             steps: 0,
@@ -298,7 +299,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
 
     /// Child `child`'s state, if it started.
     pub fn child(&self, child: ChildId) -> Option<ChildState> {
-        self.children.get(child.0 as usize).map(|row| row.state)
+        self.children.get(idx(child.0)).map(|row| row.state)
     }
 
     /// The loop's own work so far, in units of one queue entry moved or one event taken.
@@ -327,11 +328,14 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
             return Err(ServeError::ClockBack { now, last: self.last });
         }
         self.last = now;
-        self.steps += 1;
+        self.steps = self.steps.saturating_add(1);
         if self.plant.has(ServePlant::SweepEveryChild) {
-            self.steps += self.children.len() as u64;
+            self.steps = self.steps.saturating_add(Cast::<usize, u64>::widen(self.children.len()));
         }
-        self.expire(now, effects)?;
+        // An observed exit wins a tie with its own deadline. Other children
+        // still expire before we emit the reap, in the usual deadline order.
+        let exited = if let Event::Exited { child } = &event { Some(*child) } else { None };
+        self.expire(now, exited, effects)?;
         match event {
             Event::Started { child, deadline } => self.started(child, deadline, now, effects)?,
             Event::Asked { child, ask } => self.asked(child, ask)?,
@@ -348,18 +352,18 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         self.dispatch(effects)?;
         self.prune();
         if self.state == State::Closed && self.open == 0 && self.idle.len() == self.held.len() {
-            self.state = State::Ended;
             push(effects, Effect::Ended)?;
+            self.state = State::Ended;
         }
         Ok(())
     }
 
     fn row(&mut self, child: ChildId) -> Result<&mut ChildRow<'a, H>, ServeError> {
-        self.children.get_mut(child.0 as usize).ok_or(ServeError::NoChild { child })
+        self.children.get_mut(idx(child.0)).ok_or(ServeError::NoChild { child })
     }
 
     fn started(&mut self, child: ChildId, deadline: Nanos, now: Nanos, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
-        let next = ChildId(self.children.len() as u32);
+        let next = ChildId(u32::try_from(self.children.len()).map_err(|_| ServeError::Full { what: "child ids" })?);
         if child != next {
             return Err(ServeError::StartedOutOfOrder { child, next });
         }
@@ -367,9 +371,15 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
             return Err(ServeError::StartedClosed { child });
         }
         let alloc = self.children.alloc();
-        let row = ChildRow { state: ChildState::Serving, deadline, slots: VecDeque::new_in(alloc), first: 0, given: 0, unanswered: 0 };
+        let open = self.open.checked_add(1).ok_or(ServeError::Full { what: "live children" })?;
+        if deadline <= now {
+            effects.try_reserve(1).map_err(|_| ServeError::Full { what: "effects" })?;
+        } else {
+            self.deadlines.try_reserve(1).map_err(|_| ServeError::Full { what: "deadlines" })?;
+        }
+        let row = ChildRow { state: ChildState::Serving, deadline, slots: guard(VecDeque::new(), alloc), first: 0, given: 0, unanswered: 0 };
         self.children.try_push(row).map_err(|_| ServeError::Full { what: "children" })?;
-        self.open += 1;
+        self.open = open;
         if deadline <= now {
             return self.kill(child, KillWhy::Deadline { deadline }, effects);
         }
@@ -377,27 +387,43 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 
     fn asked(&mut self, child: ChildId, ask: H::Ask) -> Result<(), ServeError> {
-        let row = self.row(child)?;
-        match row.state {
-            ChildState::Ended => Err(ServeError::AskedAfterExit { child }),
-            // Dead to the loop: never handed to a worker, counted at its reap.
-            ChildState::Closed => {
-                row.unanswered += 1;
-                Ok(())
-            }
-            ChildState::Serving => {
-                let seq = Seq(row.first + row.slots.len() as u64);
-                row.slots.try_push_back(Slot::Waiting(ask)).map_err(|_| ServeError::Full { what: "a child's asks" })?;
-                self.waiting.try_push_back((child, seq)).map_err(|_| ServeError::Full { what: "asks waiting for a worker" })
+        let row = self.children.get_mut(idx(child.0)).ok_or(ServeError::NoChild { child })?;
+        if row.state == ChildState::Ended {
+            return Err(ServeError::AskedAfterExit { child });
+        }
+        let unanswered = row.unanswered.checked_add(1).ok_or(ServeError::Full { what: "unanswered asks" })?;
+        if row.state == ChildState::Serving {
+            // Reserve both queues before publishing either half of an ask.
+            let end = row.first.checked_add(u64::from(unanswered)).ok_or(ServeError::Full { what: "ask sequence" })?;
+            with alloc = self.waiting.1 {
+                self.waiting.0.try_reserve(1).map_err(|_| ServeError::Full { what: "asks waiting for a worker" })?;
+                with alloc = row.slots.1 {
+                    row.slots.0.try_push_back(Slot::Waiting(ask)).map_err(|_| ServeError::Full { what: "a child's asks" })?;
+                }
+                self.waiting.0.push_back((child, Seq(end - 1)));
             }
         }
+        row.unanswered = unanswered;
+        Ok(())
     }
 
     fn made(&mut self, worker: WorkerId, answer: H::Answer, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
-        let workers = self.held.len() as u32;
-        let hold = self.held.get_mut(worker.0 as usize).ok_or(ServeError::NoWorker { worker, workers })?;
-        let (child, seq) = hold.take().ok_or(ServeError::WorkerIdle { worker })?;
+        let workers = u32::try_from(self.held.len()).map_err(|_| ServeError::Full { what: "workers' holds" })?;
+        let hold = self.held.get_mut(idx(worker.0)).ok_or(ServeError::NoWorker { worker, workers })?;
+        let (child, seq) = (*hold).ok_or(ServeError::WorkerIdle { worker })?;
+        // Before releasing the worker, reserve the whole answer prefix this
+        // completion unlocks. Only the first outstanding ask scans ahead.
+        let row = self.children.get(idx(child.0)).ok_or(ServeError::NoChild { child })?;
+        let count = if row.state != ChildState::Serving || seq.0 < row.first || self.plant.has(ServePlant::AnswerAsMade) {
+            1
+        } else if seq.0 == row.first {
+            1 + row.slots.0.iter().skip(1).take_while(|slot| matches!(slot, Slot::Made(_))).count()
+        } else {
+            0
+        };
+        effects.try_reserve(count).map_err(|_| ServeError::Full { what: "effects" })?;
         self.idle.try_push(worker).map_err(|_| ServeError::Full { what: "idle workers" })?;
+        *hold = None;
         let plant = self.plant;
         let row = self.row(child)?;
         row.given = row.given.saturating_sub(1);
@@ -408,8 +434,9 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
             }
             return push(effects, Effect::Dropped { child, seq, answer });
         }
-        let at = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })? as usize;
-        let slot = row.slots.get_mut(at).ok_or(ServeError::LostSlot { child, seq })?;
+        let offset = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })?;
+        let at = usize::try_from(offset).map_err(|_| ServeError::LostSlot { child, seq })?;
+        let slot = row.slots.0.get_mut(at).ok_or(ServeError::LostSlot { child, seq })?;
         if plant.has(ServePlant::AnswerAsMade) {
             *slot = Slot::Written;
             push(effects, Effect::Answer { child, seq, answer })?;
@@ -424,19 +451,20 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         let mut moved = 0u64;
         let row = self.row(child)?;
         loop {
-            match row.slots.front() {
+            match row.slots.0.front() {
                 Some(Slot::Made(_)) | Some(Slot::Written) => {}
-                _ => break,
+                Some(Slot::Waiting(_) | Slot::Given) | None => break,
             }
             let seq = Seq(row.first);
-            let Some(slot) = row.slots.pop_front() else { break };
+            let Some(slot) = row.slots.0.pop_front() else { break };
             row.first += 1;
+            row.unanswered -= 1;
             moved += 1;
             if let Slot::Made(answer) = slot {
-                push(effects, Effect::Answer { child, seq, answer })?;
+                effects.push(Effect::Answer { child, seq, answer });
             }
         }
-        self.steps += moved;
+        self.steps = self.steps.saturating_add(moved);
         Ok(())
     }
 
@@ -447,22 +475,25 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
             return Err(ServeError::ExitedTwice { child });
         }
         // Asks a worker holds come back as `Dropped`; the rest die with the child.
-        let left = row.slots.iter().filter(|slot| !matches!(slot, Slot::Given | Slot::Written)).count() as u32;
-        let unanswered = row.unanswered + left + row.given;
-        row.first += row.slots.len() as u64;
-        row.slots.clear();
+        let unanswered = row.unanswered;
+        let full = ServeError::Full { what: "ask sequence" };
+        let count = Cast::<usize, u64>::widen(row.slots.0.len());
+        let end = row.first.checked_add(count).ok_or(full)?;
+        push(effects, Effect::Reap { child, unanswered })?;
+        row.first = end;
+        row.slots = guard(VecDeque::new(), row.slots.1);
         if !plant.has(ServePlant::ExitKeepsServing) {
             row.state = ChildState::Ended;
             self.open -= 1;
         }
-        push(effects, Effect::Reap { child, unanswered })
+        Ok(())
     }
 
     fn kill(&mut self, child: ChildId, why: KillWhy, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         let row = self.row(child)?;
         if row.state == ChildState::Serving {
-            row.state = ChildState::Closed;
             push(effects, Effect::Kill { child, why })?;
+            row.state = ChildState::Closed;
         }
         Ok(())
     }
@@ -473,39 +504,54 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         }
         // Once per run: the live children, each killed once.
         let mut at = 0;
-        while let Some(heap_top) = self.heap_pop() {
+        while let Some(&(_, child)) = self.deadlines.first() {
             at += 1;
-            let (_, child) = heap_top;
             self.kill(child, KillWhy::Stopped, effects)?;
+            self.heap_pop();
         }
-        self.steps += at;
+        self.steps = self.steps.saturating_add(at);
         Ok(())
     }
 
     /// Kills every serving child whose deadline is at or before `now`.
-    fn expire(&mut self, now: Nanos, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn expire(&mut self, now: Nanos, exited: Option<ChildId>, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        // If another kill or the reap cannot be emitted, restore the exiting
+        // child's deadline in the vacated heap slot.
+        let mut deferred = None;
+        let mut result = Ok(());
         while let Some(&(deadline, child)) = self.deadlines.first() {
             if deadline > now {
                 break;
             }
-            self.heap_pop();
-            self.steps += 1;
-            let serving = self.children.get(child.0 as usize).is_some_and(|row| row.state == ChildState::Serving && row.deadline == deadline);
+            let serving = self.children.get(idx(child.0)).is_some_and(|row| row.state == ChildState::Serving && row.deadline == deadline);
             if serving {
-                self.kill(child, KillWhy::Deadline { deadline }, effects)?;
+                if exited == Some(child) {
+                    deferred = Some((deadline, child));
+                } else if let Err(error) = self.kill(child, KillWhy::Deadline { deadline }, effects) {
+                    result = Err(error);
+                    break;
+                }
+            }
+            self.heap_pop();
+            self.steps = self.steps.saturating_add(1);
+        }
+        if let Some(entry) = deferred {
+            result = result.and_then(|()| effects.try_reserve(1).map_err(|_| ServeError::Full { what: "effects" }));
+            if result.is_err() {
+                self.heap_push(entry)?;
             }
         }
-        Ok(())
+        result
     }
 
     /// Drops heap tops whose child left serving, so [`ServeLoop::next_wake`] names a live one.
     fn prune(&mut self) {
         while let Some(&(_, child)) = self.deadlines.first() {
-            if self.children.get(child.0 as usize).is_some_and(|row| row.state == ChildState::Serving) {
+            if self.children.get(idx(child.0)).is_some_and(|row| row.state == ChildState::Serving) {
                 break;
             }
             self.heap_pop();
-            self.steps += 1;
+            self.steps = self.steps.saturating_add(1);
         }
     }
 
@@ -513,30 +559,35 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     fn dispatch(&mut self, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         let give_busy = self.plant.has(ServePlant::GiveBusy);
         let skip_second = self.plant.has(ServePlant::SkipSecondAsk);
-        while !self.idle.is_empty() || (give_busy && !self.waiting.is_empty()) {
-            let Some((child, seq)) = self.waiting.pop_front() else { break };
-            self.steps += 1;
-            let row = self.row(child)?;
+        while !self.idle.is_empty() || (give_busy && !self.waiting.0.is_empty()) {
+            let Some(&(child, seq)) = self.waiting.0.front() else { break };
+            self.steps = self.steps.saturating_add(1);
+            let row = self.children.get_mut(idx(child.0)).ok_or(ServeError::NoChild { child })?;
             if row.state != ChildState::Serving || seq.0 < row.first {
+                self.waiting.0.pop_front();
                 continue;
             }
             if skip_second && row.given > 0 {
+                self.waiting.0.pop_front();
                 continue;
             }
-            let at = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })? as usize;
-            let slot = row.slots.get_mut(at).ok_or(ServeError::LostSlot { child, seq })?;
+            let offset = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })?;
+            let at = usize::try_from(offset).map_err(|_| ServeError::LostSlot { child, seq })?;
+            let slot = row.slots.0.get_mut(at).ok_or(ServeError::LostSlot { child, seq })?;
+            effects.try_reserve(1).map_err(|_| ServeError::Full { what: "effects" })?;
             let Slot::Waiting(ask) = core::mem::replace(slot, Slot::Given) else {
                 return Err(ServeError::LostSlot { child, seq });
             };
+            self.waiting.0.pop_front();
             row.given += 1;
             let worker = match self.idle.pop() {
                 Some(worker) if !give_busy => worker,
                 Some(_) | None => WorkerId(0),
             };
-            if let Some(hold) = self.held.get_mut(worker.0 as usize) {
+            if let Some(hold) = self.held.get_mut(idx(worker.0)) {
                 *hold = Some((child, seq));
             }
-            push(effects, Effect::Give { worker, child, seq, ask })?;
+            effects.push(Effect::Give { worker, child, seq, ask });
         }
         Ok(())
     }
@@ -547,7 +598,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         let mut at = heap.len() - 1;
         while at > 0 {
             let up = (at - 1) / 2;
-            if heap[up] <= heap[at] {
+            if !heap.get(up).is_some_and(|parent| *parent > entry) {
                 break;
             }
             heap.swap(up, at);
@@ -557,28 +608,26 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 
     fn heap_pop(&mut self) -> Option<(Nanos, ChildId)> {
-        let len = self.deadlines.len();
-        if len == 0 {
-            return None;
-        }
-        self.deadlines.as_mut_slice().swap(0, len - 1);
-        let top = self.deadlines.pop();
+        let last = self.deadlines.pop()?;
         let heap = self.deadlines.as_mut_slice();
+        let Some(first) = heap.first_mut() else { return Some(last) };
+        let top = core::mem::replace(first, last);
         let mut at = 0;
         loop {
             let left = 2 * at + 1;
-            if left >= heap.len() {
-                break;
-            }
+            let Some(left_child) = heap.get(left) else { break };
             let right = left + 1;
-            let least = if right < heap.len() && heap[right] < heap[left] { right } else { left };
-            if heap[at] <= heap[least] {
+            let (least, child) = match heap.get(right) {
+                Some(other) if other < left_child => (right, other),
+                Some(_) | None => (left, left_child),
+            };
+            if last <= *child {
                 break;
             }
             heap.swap(at, least);
             at = least;
         }
-        top
+        Some(top)
     }
 }
 

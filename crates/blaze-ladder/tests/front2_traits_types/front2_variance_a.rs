@@ -14,6 +14,7 @@
 //! - the sampler's case (tempo): iterating `&Vec<(&'static str, u8)>`, `Iter<'_, T>` covariant
 //!   in `T` through `NonNull` and `PhantomData`.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::{BorrowVerdict, FactsPlant};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
@@ -148,7 +149,7 @@ fn assert_with_const_path(x: u64) {
 ";
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(d.start as usize..d.end as usize).unwrap_or("<out of range>"))).collect();
+    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(usize::try_from(d.start).must("source offset")..usize::try_from(d.end).must("source offset")).unwrap_or("<out of range>"))).collect();
     format!("{found:?} refused {:?}", v.refused)
 }
 
@@ -161,18 +162,18 @@ fn root() -> &'static Root {
 #[test]
 fn variance_of_every_adt_parameter() {
     let root = root();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/va/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "va", dir: "/va/", root: "/va/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, root.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(root.alloc());
     let name_of = |b: &BodyRef<'_>| -> String {
@@ -187,7 +188,7 @@ fn variance_of_every_adt_parameter() {
             BodyRef::Free(k) => k,
             BodyRef::Member { container, .. } => container,
         };
-        names.item_text(k).expect("the body's item text").text
+        names.item_text(k).must("the body's item text").text
     };
     // One body checked with one plant: (clean and checked, has a finding, refused, the line).
     let mut check = |n: &str, plant: FactsPlant| -> (bool, bool, bool, String) {

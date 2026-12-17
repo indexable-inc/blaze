@@ -69,12 +69,27 @@ enum ARow {
     More,
 }
 
+/// Shared by the archive, plan and lesson clocks. Only the numeric fields are used.
+pub(super) fn local_time(secs: u64) -> Option<libc::tm> {
+    let Ok(t) = libc::time_t::try_from(secs) else { return None };
+    // SAFETY: Darwin tm contains only integers and a raw pointer, all valid at zero.
+    // The input and exclusive output are distinct and live for the call. Never
+    // inspect a failed conversion or dereference the borrowed zone name.
+    unsafe {
+        let mut tm: libc::tm = core::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        Some(tm)
+    }
+}
+
 /// Local midnight today (ms since the epoch).
 fn midnight(now: u64) -> u64 {
-    let secs = (now / 1000) as libc::time_t;
-    // SAFETY: localtime_r writes the broken-down time into `tm`, which lives for the call.
-    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    unsafe { libc::localtime_r(&secs, &mut tm) };
+    let Some(tm) = local_time(now / 1000) else {
+        eprintln!("harness-native: archive: local midnight unavailable for {now} ms, using UTC");
+        return now - now % DAY;
+    };
     let into = u64::try_from(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec).unwrap_or(0) * 1000
         + now % 1000;
     now.saturating_sub(into)
@@ -100,10 +115,7 @@ fn fmt_when(ms: u64, today: u64) -> String {
     if ms == 0 {
         return String::new();
     }
-    let secs = (ms / 1000) as libc::time_t;
-    // SAFETY: as in `midnight`.
-    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    unsafe { libc::localtime_r(&secs, &mut tm) };
+    let Some(tm) = local_time(ms / 1000) else { return "Unknown time".to_owned() };
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] =
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -111,8 +123,8 @@ fn fmt_when(ms: u64, today: u64) -> String {
     match section(ms, today) {
         "Today" => hm,
         "Yesterday" => format!("Yest. {hm}"),
-        "This week" => format!("{} {hm}", DAYS[tm.tm_wday.clamp(0, 6) as usize]),
-        _ => format!("{} {}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday),
+        "This week" => format!("{} {hm}", DAYS.get(usize::try_from(tm.tm_wday).unwrap_or(7)).copied().unwrap_or("?")),
+        _ => format!("{} {}", MONTHS.get(usize::try_from(tm.tm_mon).unwrap_or(12)).copied().unwrap_or("?"), tm.tm_mday),
     }
 }
 
@@ -140,7 +152,7 @@ impl App {
     /// Set the search to `q` (the list goes back to its top).
     fn set_archive_query(&mut self, q: &str) {
         let v = self.world.entity_from_id(self.archive_view());
-        if v.try_cloned::<&ArchiveQuery>().is_none_or(|o| o.s.as_str() != q) {
+        if v.try_cloned::<&ArchiveQuery>().map_or(true, |o| o.s.as_str() != q) {
             v.set(ArchiveQuery { s: q.into() });
             self.archive_scroll_to(0.0);
         }
@@ -150,7 +162,7 @@ impl App {
     /// Turn chip `i` on.
     pub(super) fn set_archive_chip(&mut self, i: u8) {
         let v = self.world.entity_from_id(self.archive_view());
-        if v.try_cloned::<&ArchiveFilter>().is_none_or(|f| f.chip != i) {
+        if v.try_cloned::<&ArchiveFilter>().map_or(true, |f| f.chip != i) {
             v.set(ArchiveFilter { chip: i });
             self.archive_scroll_to(0.0);
         }
@@ -176,7 +188,7 @@ impl App {
     /// Where the focused pane's back affordance goes, if anywhere.
     pub(super) fn back_target(&self) -> Option<u64> {
         let p = self.focused_pane()?;
-        self.world.entity_from_id(p).target(Back::id(), 0).filter(|t| t.is_alive()).map(|t| *t.id())
+        self.world.entity_from_id(p).target(Back::id(), 0).filter(|t| t.is_alive()).map(|t| t.id().0)
     }
 
     /// Go back (cmd+[, the title bar's chevron): whether there was somewhere to go.
@@ -242,7 +254,14 @@ impl App {
         let chip = self.archive_chip();
         let q = self.archive_query().to_lowercase();
         let q = q.trim();
-        let items: Vec<u64> = model::archived_in(w, self.alloc).iter().rev().copied().collect();
+        let items = match model::archived_in(w, self.alloc) {
+            Ok(items) => items,
+            Err(cause) => {
+                eprintln!("harness-native: archive rows: {cause}");
+                return (Vec::new(), Some("Could not load the archive"));
+            }
+        };
+        let items = items.as_slice();
         let set: HashSet<u64> = items.iter().copied().collect();
         let is_session = |e: u64| w.entity_from_id(e).has(model::Object::id());
         let nested = q.is_empty() && chip <= 1;
@@ -250,7 +269,7 @@ impl App {
             w.entity_from_id(e)
                 .parent()
                 .filter(|p| p.has(model::Object::id()))
-                .map(|p| *p.id())
+                .map(|p| p.id().0)
                 .filter(|p| set.contains(p))
         };
         let chip_ok = |e: u64| match chip {
@@ -275,7 +294,7 @@ impl App {
         };
         let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
         if nested {
-            for &e in &items {
+            for &e in items.iter().rev() {
                 if let Some(p) = parent_in(e) {
                     kids.entry(p).or_default().push(e);
                 }
@@ -284,7 +303,7 @@ impl App {
         let today = midnight(model::now_ms());
         let mut out: Vec<(String, &'static str, ARow)> = Vec::new();
         let mut last: Option<&'static str> = None;
-        for &e in &items {
+        for &e in items.iter().rev() {
             if !chip_ok(e) || !q_ok(e) || (nested && parent_in(e).is_some()) {
                 continue;
             }
@@ -293,7 +312,7 @@ impl App {
                 last = Some(sec);
                 out.push((format!("sec:{sec}"), "hn.ArchSection", ARow::Section(sec)));
             }
-            let under = kids.get(&e).map_or(&[][..], Vec::as_slice);
+            let under = kids.get(&e).map(Vec::as_slice).unwrap_or_default();
             out.push((
                 format!("a{e}"),
                 "hn.ArchRow",
@@ -309,7 +328,9 @@ impl App {
                 }
             }
         }
-        let exhausted = w.try_get::<&model::History>(|h| h.exhausted).unwrap_or(false);
+        let exhausted = w.try_get::<&model::History>(|h| {
+            matches!(h.0, model::Paging::Recent(None) | model::Paging::Exhausted)
+        }).unwrap_or(false);
         // "Nothing archived yet" only once every older page is in: before that the foot's "Load older runs" is the truth.
         let note = (out.is_empty() && (exhausted || !items.is_empty()))
             .then_some(if items.is_empty() { "Nothing archived yet" } else { NOTHING_MATCHES });
@@ -342,7 +363,7 @@ impl App {
                 for_each(
                     list,
                     "hn.Chip",
-                    CHIPS.iter().enumerate().map(|(i, c)| (format!("c{i}"), (i as u8, *c))),
+                    (0u8..).zip(CHIPS).map(|(i, c)| (format!("c{i}"), (i, c))),
                     |row, (i, label), new| {
                         if new {
                             row.set(HoverAmt::default());
@@ -362,7 +383,7 @@ impl App {
         let looks = RowLooks::of(w, clear);
         let step = crate::look::width(w, "indent");
         let today = midnight(model::now_ms());
-        let loading = w.try_get::<&model::History>(|h| h.loading).unwrap_or(false);
+        let paging = w.try_get::<&model::History>(|h| h.0).unwrap_or_default();
         let mut foot_seen = false;
         let list_rect = list.entity().try_cloned::<&Laid>();
         // Only the rows in view are entities (recycled as the list scrolls); paging asks the daemon once the foot shows.
@@ -380,16 +401,18 @@ impl App {
                 }
             });
         }
+        let row_at = |i: u32| rows.get(usize::try_from(i).unwrap_or(usize::MAX));
         view::lazy_for_each_of(
             lazy,
-            rows.len() as u32,
-            |i| rows[i as usize].0.as_str(),
-            |i| rows[i as usize].1,
+            u32::try_from(rows.len()).unwrap_or(u32::MAX),
+            |i| row_at(i).map_or("", |r| r.0.as_str()),
+            |i| row_at(i).map_or("", |r| r.1),
             |row, i, fresh| {
                 if fresh {
                     row.set(HoverAmt::default());
                 }
-                match rows[i as usize].2 {
+                let Some((_, _, kind)) = row_at(i) else { return };
+                match *kind {
                     ARow::Section(s) => {
                         if let Some(p) = row.part("label") {
                             p.text(s);
@@ -397,33 +420,33 @@ impl App {
                     }
                     ARow::More => {
                         if let Some(p) = row.part("label") {
-                            p.text(if loading {
-                                "Loading older runs\u{2026}"
-                            } else {
-                                "Load older runs"
+                            p.text(match paging {
+                                model::Paging::AwaitingPoll => "Waiting for runs\u{2026}",
+                                model::Paging::Loading(_) => "Loading older runs\u{2026}",
+                                model::Paging::Recent(Some(_)) | model::Paging::Ready(_) => "Load older runs",
+                                model::Paging::Retry(_) => "Could not load older runs. Click to retry",
+                                model::Paging::Recent(None) | model::Paging::Exhausted => "",
                             });
                         }
                         let laid = row.entity().try_cloned::<&Laid>();
                         foot_seen = matches!((laid, list_rect), (Some(r), Some(l)) if r.h > 0.0 && r.y < l.y + l.h);
                     }
                     ARow::Item { e, depth, kids } => {
-                        self.fill_arch_row(row, e, depth, kids, &looks, step, today)
+                        self.fill_arch_row(row, e, (depth, kids), &looks, step, today)
                     }
                 }
             },
         );
-        if foot_seen && !loading {
+        if foot_seen && matches!(paging, model::Paging::Recent(Some(_)) | model::Paging::Ready(_)) {
             self.request_older();
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fill_arch_row(
         &self,
         row: View<'_>,
         e: u64,
-        depth: usize,
-        kids: usize,
+        (depth, kids): (usize, usize),
         looks: &RowLooks,
         step: f32,
         today: u64,
@@ -433,7 +456,7 @@ impl App {
         row.action(&format!("arch:open:{e}"));
         set_if(row, looks.clear);
         if let Some(p) = row.part("indent") {
-            let s = Size { w: Sizing::fixed(depth as f32 * step), h: Sizing::fixed(1.0) };
+            let s = Size { w: Sizing::fixed(super::count(depth) * step), h: Sizing::fixed(1.0) };
             if p.entity().try_cloned::<&Size>() != Some(s) {
                 p.set(s);
             }
@@ -484,10 +507,10 @@ impl App {
                 (Some(_), 0) => o
                     .parent()
                     .filter(|p| p.has(model::Object::id()))
-                    .map(|p| format!("in {}", self.name_of(*p.id())))
+                    .map(|p| format!("in {}", self.name_of(p.id().0)))
                     .unwrap_or_default(),
                 (None, _) if kids > 0 => format!("{kids} run{}", if kids == 1 { "" } else { "s" }),
-                _ => String::new(),
+                (Some(_), _) | (None, _) => String::new(),
             };
             p.text(&text);
         }
@@ -508,7 +531,7 @@ impl App {
                 ("pending" | "skipped", _) => {
                     (self.status_of(e).to_owned(), looks.faint, looks.clear)
                 }
-                _ => (String::new(), looks.faint, looks.clear),
+                (_, Some(_) | None) => (String::new(), looks.faint, looks.clear),
             };
             if let Some(t) = b.part("code") {
                 t.text(&text);
@@ -532,7 +555,10 @@ impl App {
     /// The title bar's line under "Archive": how many objects it holds, and while a chip or a search narrows it, how
     /// many of them show.
     pub(super) fn archive_subtitle(&self) -> String {
-        let n = model::archived_in(self.world.world_ref(), self.alloc).len();
+        let n = match model::archived_in(self.world.world_ref(), self.alloc) {
+            Ok(items) => items.as_slice().len(),
+            Err(cause) => return format!("Cannot count archived objects: {cause}"),
+        };
         let all = format!("{n} archived");
         let chip = self.archive_chip();
         if chip == 0 && self.archive_query().trim().is_empty() {
@@ -541,35 +567,24 @@ impl App {
         let shown =
             self.archive_rows().0.iter().filter(|(_, _, r)| matches!(r, ARow::Item { .. })).count();
         let what =
-            if chip == 0 { "matching".to_owned() } else { CHIPS[usize::from(chip)].to_lowercase() };
+            if chip == 0 { "matching".to_owned() } else { CHIPS.get(usize::from(chip)).copied().unwrap_or("matching").to_lowercase() };
         format!("{all}  \u{00B7}  {shown} {what}")
     }
 
-    /// Ask the daemon for the page of runs older than the oldest the world holds.
+    /// The footer may retry a failed page. Search hits never move the unfiltered cursor.
     pub(super) fn request_older(&self) {
         let w = self.world.world_ref();
-        if w.try_get::<&model::History>(|h| h.loading || h.exhausted).unwrap_or(true) {
-            return;
-        }
-        let mut oldest: Option<u64> = None;
-        self.world
-            .new_query::<&model::Run>()
-            .each_entity(|_, r| oldest = Some(oldest.map_or(r.n, |o| o.min(r.n))));
-        match oldest {
-            Some(n) if n > 1 => {
-                w.set(model::History { loading: true, exhausted: false });
-                self.link.runs_page(n);
-            }
-            // Nothing older than r1 (or no runs at all yet: the poll brings the newest first).
-            Some(_) => w.set(model::History { loading: false, exhausted: true }),
-            None => {}
+        let paging = w.try_get::<&model::History>(|h| h.0).unwrap_or_default();
+        if let model::Paging::Recent(Some(n)) | model::Paging::Ready(n) | model::Paging::Retry(n) = paging {
+            w.set(model::History(model::Paging::Loading(n)));
+            self.link.runs_page(n);
         }
     }
 
     fn archive_scroll_to(&self, y: f32) {
         if let Some(l) = self.archive_list() {
             let e = self.world.entity_from_id(l);
-            if e.try_cloned::<&ScrollStateOf>().is_none_or(|s| (s.y - y).abs() > 0.001) {
+            if e.try_cloned::<&ScrollStateOf>().map_or(true, |s| (s.y - y).abs() > 0.001) {
                 e.set(ScrollStateOf { x: 0.0, y });
             }
         }
@@ -621,7 +636,7 @@ impl App {
         let t = self.arch_scroll.clock.elapsed().as_secs_f64();
         self.arch_scroll.engine.configure(sidebar::config(r.w, r.h, content, self.arch_scroll.y, self.arch_scroll.rev, 1.0 / f64::from(self.grid.scale.max(0.5))));
         self.arch_scroll.engine.advance(t);
-        let y = self.arch_scroll.engine.report().y as f32;
+        let y = super::scalar(self.arch_scroll.engine.report().y);
         self.arch_scroll.y = y;
         self.archive_scroll_to(y);
         if self.arch_scroll.engine.needs_frame() {
@@ -663,7 +678,7 @@ impl App {
     pub(super) fn archive_open_first(&mut self) {
         let first = self.archive_rows().0.into_iter().find_map(|(_, _, r)| match r {
             ARow::Item { e, .. } => Some(e),
-            _ => None,
+            ARow::Section(_) | ARow::More => None,
         });
         if let Some(e) = first {
             self.open_from_archive(e);

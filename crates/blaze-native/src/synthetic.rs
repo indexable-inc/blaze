@@ -80,7 +80,7 @@ pub fn of_unmangled(platform: Platform, name: &[u8]) -> Option<Synthetic<'_>> {
 /// `__dso_handle` to dynamic symbols in `libc.so.6`, so `dlsym` cannot find them in `libc.so.6`.
 /// Synthesizing these stubs inside each guest ELF image gives the image its own DSO-bound
 /// exports (passing its own `__dso_handle`, ELF header at address 0) without a host sysroot.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum NonsharedStub {
     /// `pthread_atfork` / `__pthread_atfork`: forwards `(x0, x1, x2, __dso_handle)` to `__register_atfork`.
     PthreadAtfork,
@@ -209,8 +209,9 @@ fn macho(name: &[u8]) -> Option<Synthetic<'_>> {
 
 /// `<segment>$<section>`, both non-empty (a segment name holds no `$`).
 fn section(rest: &[u8], end: bool) -> Option<Synthetic<'_>> {
-    let at = rest.iter().position(|&b| b == b'$')?;
-    let (segment, section) = (&rest[..at], &rest[at + 1..]);
+    let mut parts = rest.splitn(2, |&b| b == b'$');
+    let segment = parts.next()?;
+    let section = parts.next()?;
     (!segment.is_empty() && !section.is_empty()).then_some(Synthetic::Section { segment, section, end })
 }
 

@@ -18,7 +18,7 @@ use bstd::fs::Fs;
 use bstd::mem::Frame;
 
 use crate::boot_image::{DatumInput, Geometry, GroupInput, ImageView, NONE_U32, SlotEntry, build_image_par};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::engine_native::{NativeAsk, NativeLoadMode, NativeSend};
 use crate::graph::TargetTriple;
 use crate::store::CxPar;
@@ -32,7 +32,8 @@ use super::walk_cache::RowOutcome;
 pub(super) const TLS_SPECIALS: [Special<'static>; 2] = [Special::Getter, Special::Ender];
 
 fn refused(why: impl blaze_text::Show, frame: &Frame, heap: &'static Heap) -> CliError {
-    let text = blaze_text::text_in(frame, |out| out.str("JIT bundle: ").show(&why));
+    let mut text = blaze_own::String::new_in(frame);
+    text.str("JIT bundle: ").show(&why);
     box_err(ExportCliError::JitLauncher { shown: super::error::owned_str(text.as_str(), heap.alloc()) }, heap)
 }
 
@@ -54,7 +55,9 @@ fn native_archive_name<'f>(hex: &str, platform: Platform, frame: &'f Frame) -> b
         Platform::MacosArm64 => ".dylib",
         Platform::LinuxArm64 | Platform::LinuxX86_64 => ".so",
     };
-    blaze_text::text_in(frame, |out| out.str("lib").str(hex).str(ext))
+    let mut name = blaze_own::String::new_in(frame);
+    name.str("lib").str(hex).str(ext);
+    name
 }
 
 /// Only skipped function instances may supply lazy slots. The entry and
@@ -258,9 +261,19 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let mut datums = Vec::new_in(alloc);
     let mut has_tls = false;
     for chunk in decoded {
-        let (code, data, tls) = chunk.map_err(|(symbol, why)| refused(
-            blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap,
-        ))?;
+        let (code, data, tls) = match chunk {
+            Ok(decoded) => decoded,
+            Err((symbol, why)) => {
+                if let Some(later) = walk_error {
+                    bstd::error::ignored(later, super::error::Ignore::AfterFailure);
+                }
+                let failure = refused(
+                    blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap,
+                );
+                bstd::error::ignored(why, crate::Ignore::ReturnedAsText);
+                return Err(failure);
+            }
+        };
         records.extend_from_slice(code.as_slice());
         datums.extend_from_slice(data.as_slice());
         has_tls |= tls;
@@ -517,8 +530,8 @@ mod tests {
     }
 
     #[test]
-    fn native_archive_name_is_deterministic_and_host_path_free() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    fn native_archive_name_is_deterministic_and_host_path_free() -> Result<(), bstd::mem::MemError> {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)?;
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let mac = native_archive_name(hex, Platform::MacosArm64, &frame);
         let lin_a64 = native_archive_name(hex, Platform::LinuxArm64, &frame);
@@ -529,5 +542,6 @@ mod tests {
         assert!(blaze_launch::bundle_archive::validate_archive_name(mac.as_str()));
         assert!(blaze_launch::bundle_archive::validate_archive_name(lin_a64.as_str()));
         assert!(blaze_launch::bundle_archive::validate_archive_name(lin_x64.as_str()));
+        Ok(())
     }
 }

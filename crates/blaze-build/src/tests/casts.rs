@@ -27,14 +27,14 @@ fn wide_pointers_enums_and_fn_items_cast() {
     w.func(3, "id", &[U32], U32);
     w.enum_(40, &[("X", CtorKind::Unit, &[]), ("Y", CtorKind::Unit, &[]), ("Z", CtorKind::Unit, &[])]);
     let mut b = BodyBuf::new();
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let u32_ty = b.types.intern(U32).expect("a type interns");
-    let slice = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
-    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice)).expect("a type interns");
-    let raw_slice = b.types.intern(PNode::Ptr(Mutbl::Not, slice)).expect("a type interns");
-    let raw_u8 = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)).expect("a type interns");
-    let fl = b.types.intern_list(&[u32_ty, u32_ty]).expect("a list interns");
-    let fn_ty = b.types.intern(PNode::FnPtr(fl, blaze_typeck::FnPtrHeader::RUST)).expect("a type interns");
+    let u8_ty = fixture_ok(b.types.intern(U8), "a type interns");
+    let u32_ty = fixture_ok(b.types.intern(U32), "a type interns");
+    let slice = fixture_ok(b.types.intern(PNode::Slice(u8_ty)), "a type interns");
+    let ref_slice = fixture_ok(b.types.intern(PNode::Ref(Mutbl::Not, slice)), "a type interns");
+    let raw_slice = fixture_ok(b.types.intern(PNode::Ptr(Mutbl::Not, slice)), "a type interns");
+    let raw_u8 = fixture_ok(b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)), "a type interns");
+    let fl = fixture_ok(b.types.intern_list(&[u32_ty, u32_ty]), "a list interns");
+    let fn_ty = fixture_ok(b.types.intern(PNode::FnPtr(fl, blaze_typeck::FnPtrHeader::RUST)), "a type interns");
     let (a, s, p, q, f, z) = (b.bind("a"), b.bind("s"), b.bind("p"), b.bind("q"), b.bind("f"), b.bind("z"));
     let e5 = b.int(5, None);
     let e6 = b.int(6, None);
@@ -88,6 +88,6 @@ fn wide_pointers_enums_and_fn_items_cast() {
     let mut g = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let id = build_instance(&w, &callee, ItemKey(3), root, &[], &mut g).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(ItemKey(3), &id), (MAIN, &built)]) as u32, 2507);
+    assert_eq!(run_native(&[(ItemKey(3), &id), (MAIN, &built)]) & u64::from(u32::MAX), 2507);
     let _ = (built, id);
 }

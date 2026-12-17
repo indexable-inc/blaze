@@ -251,7 +251,7 @@ fn pure_add(a: u32, b: u32) -> u32 using {} {
 }
 
 fn leaf(x: u32) -> u32 using alloc: &HeapCtx, clock: &Clock {
-    pure_add(x, alloc.tag + clock.tick)
+    pure_add(a: x, b: alloc.tag + clock.tick)
 }
 
 fn mid(x: u32) -> u32 using alloc: &HeapCtx, clock: &Clock {
@@ -275,7 +275,7 @@ pub extern "C" fn main() -> i32 {
         let r3 = top(1); // (1*2 + 1) + 10 + 3 = 16 (restored c1!)
         (r1, r2, r3)
     };
-    let d = pure_add(4, 5); // 9
+    let d = pure_add(a: 4, b: 5); // 9
     // 18 + 22 + 16 + 9 = 65
     (a + b + c + d) as i32
 }
@@ -893,14 +893,14 @@ pub extern "C" fn main() -> i32 {
         let h1 = HeapCtx::new(10);
         let h2 = HeapCtx::new(20);
         with r1 = &h1, r2 = &h2 {
-            let pair = make_pair(5, 7);
+            let pair = make_pair(a: 5, b: 7);
             sum_pair(pair) // 15 + 27 = 42
         }
     };
     let s2 = {
         region r1 = HeapCtx::new(10);
         region r2 = AuxCtx { tag: 20, drops: Counter::new() };
-        let (b1, b2) = make_buf_pair(1, 2);
+        let (b1, b2) = make_buf_pair(a: 1, b: 2);
         consume_buf(b1) + consume_aux(b2) // 11 + 22 = 33
     };
     // 42 + 33 = 75

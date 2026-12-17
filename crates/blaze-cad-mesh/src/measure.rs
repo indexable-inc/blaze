@@ -15,14 +15,15 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 use blaze_units::{Area, Length, Volume};
 
 use crate::check::Verified;
 use crate::geom::{Aabb, D3, M3, add, cross, distance, dot, length, length_up, scale, sub, tri_normal, unit, wide};
-use crate::ids::TriId;
+use crate::ids::VertexId;
 use crate::mesh::MeshView;
-use crate::vecs::{Dsu, Half, V, at, edge_runs, filled, halves, len32, spots};
+use crate::{item, slot};
+use crate::vecs::{Dsu, Half, V, at, edge_runs, filled, halves, len32, rows3, spots};
 use crate::weld::least_first;
 
 /// The box of every vertex (used or not).
@@ -34,12 +35,21 @@ pub fn bounds(view: &MeshView<'_>) -> Aabb {
     b
 }
 
+/// The box of the triangles alone. A distant unused vertex must not change
+/// a solid's dimensions or the numerical origin of its mass integrals.
+pub fn surface_bounds(view: &MeshView<'_>) -> Aabb {
+    let mut b = Aabb::EMPTY;
+    for &v in view.triangles().iter().flatten() {
+        b.include(view.position(VertexId(v)));
+    }
+    b
+}
+
 /// The surface's area, summed in triangle order.
 pub fn area(view: &MeshView<'_>) -> f64 {
     let mut total = 0.0;
-    for t in 0..view.triangle_count() {
-        let c = view.corners(TriId(t));
-        total += length(tri_normal(wide(c[0]), wide(c[1]), wide(c[2]))) * 0.5;
+    for [a, b, c] in view.iter_corners() {
+        total += length(tri_normal(wide(a), wide(b), wide(c))) * 0.5;
     }
     total
 }
@@ -47,37 +57,50 @@ pub fn area(view: &MeshView<'_>) -> f64 {
 /// Each triangle's connected component, the components numbered in the order of their first
 /// triangle. Two triangles are connected when they share an edge (a pair of positions).
 #[derive(Debug)]
-pub struct Components<'a> {
-    pub of_triangle: Vec<u32, Alloc<'a>>,
+#[blaze::linear]
+pub struct Components {
+    pub of_triangle: Vec<u32>,
     pub count: u32,
 }
 
-/// `view`'s components, in `alloc` (which also holds the scratch, freed before return).
-pub fn components<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Components<'a>, AllocFailure> {
-    let spots = spots(view.positions(), alloc)?;
-    let halves = halves(view.triangles(), &spots.of_vertex, alloc)?;
-    components_from(&halves, view.triangle_count(), alloc)
+impl DropWith<Alloc<'_>> for Components {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.of_triangle.drop_with(alloc);
+    }
 }
 
-pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<'a>) -> Result<Components<'a>, AllocFailure> {
+/// `view`'s components, in `alloc` (which also holds the scratch, freed before return).
+pub fn components<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
+    let spots = spots(view.positions(), alloc)?;
+    let halves = halves(view.triangles(), &spots.of_vertex, alloc);
+    spots.drop_with(alloc);
+    components_from(halves?.as_slice(), view.triangle_count(), alloc)
+}
+
+pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
     let mut dsu = Dsu::new(triangles, alloc)?;
     for (start, end) in edge_runs(halves) {
-        for h in &halves[start + 1..end] {
-            dsu.union(halves[start].tri, h.tri);
+        let run = halves.get(start..end).ok_or_else(|| crate::column_overflow(halves.len(), end))?;
+        if let Some((first, rest)) = run.split_first() {
+            for h in rest {
+                dsu.union(first.tri, h.tri);
+            }
         }
     }
     let mut number: V<'_, u32> = filled(at(triangles), u32::MAX, alloc)?;
     let mut of_triangle = filled(at(triangles), 0u32, alloc)?;
     let mut count = 0u32;
-    for t in 0..triangles {
-        let root = dsu.find(t);
-        if number[at(root)] == u32::MAX {
-            number[at(root)] = count;
+    for (t, component) in of_triangle.as_mut_slice().iter_mut().enumerate() {
+        let root = dsu.find(len32(t));
+        let id = slot(number.as_mut_slice(), at(root))?;
+        if *id == u32::MAX {
+            *id = count;
             count += 1;
         }
-        of_triangle[at(t)] = number[at(root)];
+        *component = *id;
     }
-    Ok(Components { of_triangle, count })
+    Ok(Components { of_triangle: of_triangle.into_vec(), count })
 }
 
 /// The mass properties of the solid a verified mesh bounds (positions in metres), for unit
@@ -97,37 +120,36 @@ pub struct MassProps {
 /// See the module's documentation for the method.
 pub fn mass_properties(mesh: &Verified<'_>) -> MassProps {
     let view = mesh.view();
-    let o = bounds(&view).centre();
+    let o = surface_bounds(&view).centre();
     let mut volume = 0.0f64;
     let mut first = [0.0f64; 3];
     let mut c = [[0.0f64; 3]; 3];
-    for t in 0..view.triangle_count() {
-        let p = view.corners(TriId(t));
-        let (a, b, cc) = (sub(wide(p[0]), o), sub(wide(p[1]), o), sub(wide(p[2]), o));
+    for p in view.iter_corners() {
+        let [a, b, cc] = p.map(|point| sub(wide(point), o));
         let det = dot(a, cross(b, cc));
         let s = add(add(a, b), cc);
         volume += det / 6.0;
         first = add(first, scale(s, det / 24.0));
-        for i in 0..3 {
-            for j in 0..3 {
-                c[i][j] += det / 120.0 * (a[i] * a[j] + b[i] * b[j] + cc[i] * cc[j] + s[i] * s[j]);
+        let [ax, ay, az] = a;
+        let [bx, by, bz] = b;
+        let [cx, cy, cz] = cc;
+        let [sx, sy, sz] = s;
+        let axes = [(ax, bx, cx, sx), (ay, by, cy, sy), (az, bz, cz, sz)];
+        for (row, (ai, bi, ci, si)) in c.iter_mut().zip(axes) {
+            for (entry, (aj, bj, cj, sj)) in row.iter_mut().zip(axes) {
+                *entry += det / 120.0 * (ai * aj + bi * bj + ci * cj + si * sj);
             }
         }
     }
     let centre = scale(first, 1.0 / volume);
-    let mut cc = c;
-    for i in 0..3 {
-        for j in 0..3 {
-            cc[i][j] -= volume * centre[i] * centre[j];
+    for (row, ci) in c.iter_mut().zip(centre) {
+        for (entry, cj) in row.iter_mut().zip(centre) {
+            *entry -= volume * ci * cj;
         }
     }
-    let trace = cc[0][0] + cc[1][1] + cc[2][2];
-    let mut inertia = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            inertia[i][j] = if i == j { trace - cc[i][j] } else { -cc[i][j] };
-        }
-    }
+    let [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = c;
+    let trace = xx + yy + zz;
+    let inertia = [[trace - xx, -xy, -xz], [-yx, trace - yy, -yz], [-zx, -zy, trace - zz]];
     // A verified mesh is finite and closed with positive volume, so both are finite.
     MassProps { volume: Volume::m3(volume), area: Area::m2(area(&view)), centroid: add(o, centre), inertia }
 }
@@ -136,9 +158,9 @@ pub fn mass_properties(mesh: &Verified<'_>) -> MassProps {
 pub(crate) fn signed_volume(points: &[[f32; 3]], triangles: &[[u32; 3]], o: D3) -> f64 {
     let mut volume = 0.0;
     for tri in triangles {
-        let a = sub(wide(points[at(tri[0])]), o);
-        let b = sub(wide(points[at(tri[1])]), o);
-        let c = sub(wide(points[at(tri[2])]), o);
+        // A missing vertex invalidates the integral rather than dropping a face.
+        let Ok(corners) = rows3(points, *tri) else { return f64::NAN };
+        let [a, b, c] = corners.map(|p| sub(wide(p), o));
         volume += dot(a, cross(b, c)) / 6.0;
     }
     volume
@@ -182,21 +204,21 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
             genus: Some(0),
         });
     }
-    let sp = spots(view.positions(), scratch)?;
+    let sp = crate::vecs::guard(spots(view.positions(), scratch)?, scratch);
     let hs = halves(view.triangles(), &sp.of_vertex, scratch)?;
     // Count only unique position spots actually referenced by triangles (isolated vertices do not
     // contribute to the surface's Euler characteristic).
     let mut used = filled(at(sp.count()), false, scratch)?;
     for tri in view.triangles() {
         for &v in tri {
-            used[at(sp.of_vertex[at(v)])] = true;
+            *slot(used.as_mut_slice(), at(item(&sp.of_vertex, at(v))?))? = true;
         }
     }
-    let vertices = len32(used.iter().filter(|&&u| u).count());
+    let vertices = len32(used.as_slice().iter().filter(|&&u| u).count());
     let mut edges = 0u32;
     let mut open_edges = 0u32;
     let mut non_manifold_edges = 0u32;
-    for (start, end) in edge_runs(&hs) {
+    for (start, end) in edge_runs(hs.as_slice()) {
         edges += 1;
         let deg = end - start;
         if deg == 1 {
@@ -205,12 +227,20 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
             non_manifold_edges += 1;
         }
     }
-    let comps = components_from(&hs, triangles, scratch)?;
+    let comps = components_from(hs.as_slice(), triangles, scratch)?;
+    let components = comps.count;
+    comps.drop_with(scratch);
     let euler = i64::from(vertices) - i64::from(edges) + i64::from(triangles);
     let genus = if open_edges == 0 && non_manifold_edges == 0 {
-        let two_g = 2 * i64::from(comps.count) - euler;
+        let two_g = 2 * i64::from(components) - euler;
         if two_g >= 0 && two_g % 2 == 0 {
-            u32::try_from(two_g / 2).ok()
+            // E <= 3F, C <= F, so g <= 2F and MeshView bounds F by u32::MAX / 3.
+            let Ok(genus) = u32::try_from(two_g / 2) else {
+                return Err(AllocFailure::CapacityOverflow {
+                    what: "mesh genus", len: at(triangles), additional: at(triangles),
+                });
+            };
+            Some(genus)
         } else {
             None
         }
@@ -221,7 +251,7 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
         vertices,
         edges,
         triangles,
-        components: comps.count,
+        components,
         open_edges,
         non_manifold_edges,
         euler,
@@ -273,19 +303,18 @@ pub fn crease_profile(view: &MeshView<'_>, o: CreaseProfileOpts<'_>) -> Result<C
         });
     }
     let s = o.scratch;
-    let sp = spots(view.positions(), s)?;
+    let sp = crate::vecs::guard(spots(view.positions(), s)?, s);
     let hs = halves(view.triangles(), &sp.of_vertex, s)?;
     let mut normals: V<'_, Option<D3>> = filled(at(tris), None, s)?;
     let mut areas: V<'_, f64> = filled(at(tris), 0.0, s)?;
-    for t in 0..tris {
-        let raw = view.triangles()[at(t)];
-        let v = least_first([sp.of_vertex[at(raw[0])], sp.of_vertex[at(raw[1])], sp.of_vertex[at(raw[2])]]);
-        let a = wide(view.positions()[at(sp.first[at(v[0])])]);
-        let b = wide(view.positions()[at(sp.first[at(v[1])])]);
-        let c = wide(view.positions()[at(sp.first[at(v[2])])]);
-        let n = tri_normal(a, b, c);
-        areas[at(t)] = length(n) * 0.5;
-        normals[at(t)] = unit(n);
+    let position = |i| -> Result<D3, AllocFailure> {
+        Ok(wide(item(view.positions(), at(item(&sp.first, at(i))?))?))
+    };
+    for ((&raw, area), normal) in view.triangles().iter().zip(areas.as_mut_slice().iter_mut()).zip(normals.as_mut_slice().iter_mut()) {
+        let [a, b, c] = least_first(rows3(&sp.of_vertex, raw)?);
+        let n = tri_normal(position(a)?, position(b)?, position(c)?);
+        *area = length(n) * 0.5;
+        *normal = unit(n);
     }
 
     let cos_bevel = f64::from(o.cos_bevel);
@@ -297,34 +326,33 @@ pub fn crease_profile(view: &MeshView<'_>, o: CreaseProfileOpts<'_>) -> Result<C
     let mut sharp_len = 0.0f64;
     let mut on_bevel = filled(at(tris), false, s)?;
 
-    for (start, end) in edge_runs(&hs) {
+    for (start, end) in edge_runs(hs.as_slice()) {
         if end - start != 2 {
             continue;
         }
-        let h0 = hs[start];
-        let h1 = hs[start + 1];
-        let (Some(n0), Some(n1)) = (normals[at(h0.tri)], normals[at(h1.tri)]) else { continue };
+        let h0 = item(hs.as_slice(), start)?;
+        let h1 = item(hs.as_slice(), start + 1)?;
+        let Some(n0) = item(normals.as_slice(), at(h0.tri))? else { continue };
+        let Some(n1) = item(normals.as_slice(), at(h1.tri))? else { continue };
         let c = dot(n0, n1);
-        let p0 = wide(view.positions()[at(sp.first[at(h0.lo)])]);
-        let p1 = wide(view.positions()[at(sp.first[at(h0.hi)])]);
-        let elen = distance(p0, p1);
+        let elen = distance(position(h0.lo)?, position(h0.hi)?);
         if c <= cos_sharp {
             sharp_edges += 1;
             sharp_len += elen;
         } else if c <= cos_bevel {
             bevel_edges += 1;
             bevel_len += elen;
-            on_bevel[at(h0.tri)] = true;
-            on_bevel[at(h1.tri)] = true;
+            *slot(on_bevel.as_mut_slice(), at(h0.tri))? = true;
+            *slot(on_bevel.as_mut_slice(), at(h1.tri))? = true;
         } else {
             smooth_edges += 1;
         }
     }
 
     let mut band_area = 0.0f64;
-    for t in 0..tris {
-        if on_bevel[at(t)] {
-            band_area += areas[at(t)];
+    for (&bevel, &area) in on_bevel.as_slice().iter().zip(areas.as_slice().iter()) {
+        if bevel {
+            band_area += area;
         }
     }
     Ok(CreaseProfile {

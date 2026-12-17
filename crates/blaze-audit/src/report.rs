@@ -19,11 +19,13 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, format, string::String, string::ToString, vec::Vec};
+use alloc::{borrow::ToOwned, format, string::String, string::ToString};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use alloc::alloc::Global;
-use core::fmt::Write as _;
+use core::fmt;
 
 use blaze_data::{Map, ToValue, Value};
+use blaze_own::CollectIn;
 
 use crate::policy::{Accept, Severity};
 
@@ -40,12 +42,33 @@ fn text(text: &str) -> Value<Global> {
     text.to_value(Global)
 }
 
+/// Both report schemas use insertion order. Never present a partial report as success
+/// if a future field cannot be represented in JSON.
+pub(crate) fn report_json(value: &Value<Global>) -> String {
+    let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::COMPACT };
+    match blaze_json::to_string_in(value, options, Global) {
+        Ok(json) => json.as_str().to_owned(),
+        Err(why) => {
+            let diagnostic = text(&why.to_string());
+            match blaze_json::to_string_in(&diagnostic, options, Global) {
+                Ok(message) => format!(r#"{{"ok":false,"error":{}}}"#, message.as_str()),
+                // The two error kinds contain only numbers and fixed variant names,
+                // so their debug forms are safe even when text encoding itself failed.
+                Err(second) => format!(
+                    r#"{{"ok":false,"error":"audit report: {:?}, diagnostic: {:?}"}}"#,
+                    why.what, second.what
+                ),
+            }
+        }
+    }
+}
+
 fn opt_text(text: &Option<String>) -> Value<Global> {
     text.as_deref().to_value(Global)
 }
 
-fn texts(texts: &[String]) -> Value<Global> {
-    Value::List(blaze_own::Vec::from_iter_in(texts.iter().map(|it| text(it)), Global))
+pub(crate) fn texts(items: &[String]) -> Value<Global> {
+    Value::List(items.iter().map(|item| text(item)).collect_in(Global))
 }
 
 impl ToValue<Global> for Severity {
@@ -137,7 +160,8 @@ impl ToValue<Global> for Report {
 }
 
 /// One finding.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Finding {
     pub severity: Severity,
     /// The rule: one of the crate's rule names ([`crate::WEAK_SOURCE_PIN`], …).
@@ -151,7 +175,7 @@ pub struct Finding {
     /// The whole sentence: what, where, and what to do.
     pub said: String,
     /// The shortest chain from a workspace member to the package, each `name version`.
-    pub chain: Vec<String, Global>,
+    pub chain: Vec<String>,
     /// The least version that fixes it, and whether it is semver-compatible.
     pub fix: Option<String>,
     pub compatible: bool,
@@ -159,9 +183,9 @@ pub struct Finding {
     pub change: Option<String>,
     /// The functions the advisory names as affected. Whether the build reaches them was not
     /// checked.
-    pub functions: Vec<String, Global>,
+    pub functions: Vec<String>,
     pub url: Option<String>,
-    pub aliases: Vec<String, Global>,
+    pub aliases: Vec<String>,
     pub cvss: Option<String>,
     pub date: Option<String>,
     /// The acceptance that covers it (or covered it, when `expired`).
@@ -170,10 +194,20 @@ pub struct Finding {
     pub expired: Option<String>,
 }
 
+impl DropWith<Alloc<'_>> for Finding {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.chain.drop_with(alloc);
+        self.functions.drop_with(alloc);
+        self.aliases.drop_with(alloc);
+    }
+}
+
 impl Finding {
     /// A finding with only what every finding has.
-    pub fn new(severity: Severity, rule: &'static str, package: &str, version: &str, said: String) -> Finding {
-        Finding {
+    pub(crate) fn new<'a>(
+        severity: Severity, rule: &'static str, package: &str, version: &str, said: String,
+    ) -> LinearGuard<Finding, impl FnOnce(Finding) + 'a> using alloc: Alloc<'a> {
+        LinearGuard::new(Finding {
             severity,
             rule,
             package: package.to_owned(),
@@ -181,24 +215,24 @@ impl Finding {
             advisory: None,
             title: String::new(),
             said,
-            chain: Vec::new_in(Global),
+            chain: Vec::new(),
             fix: None,
             compatible: false,
             change: None,
-            functions: Vec::new_in(Global),
+            functions: Vec::new(),
             url: None,
-            aliases: Vec::new_in(Global),
+            aliases: Vec::new(),
             cvss: None,
             date: None,
             accepted: None,
             expired: None,
-        }
+        }, move |finding: Finding| finding.drop_with(alloc))
     }
 
     /// The order findings are reported in: errors first, then by package, version, rule and
-    /// advisory, then the sentence, so no two findings tie unless they are the same.
-    fn key(&self) -> (Severity, &str, &str, &str, Option<&str>, &str) {
-        (self.severity, &self.package, &self.version, self.rule, self.advisory.as_deref(), &self.said)
+    /// advisory and sentence. Alternate index URLs can yield distinct chains for the same advisory.
+    fn key(&self) -> (Severity, &str, &str, &str, Option<&str>, &str, &[String]) {
+        (self.severity, &self.package, &self.version, self.rule, self.advisory.as_deref(), &self.said, &self.chain)
     }
 }
 
@@ -227,7 +261,8 @@ pub struct PinnedFacts {
 }
 
 /// What `blaze audit` found.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Report {
     pub version: u32,
     pub today: String,
@@ -239,9 +274,17 @@ pub struct Report {
     pub packages: usize,
     pub database: Option<DatabaseFacts>,
     /// What was not checked, and why, one sentence each.
-    pub not_checked: Vec<String, Global>,
-    pub pinned: Vec<PinnedFacts, Global>,
-    pub findings: Vec<Finding, Global>,
+    pub not_checked: Vec<String>,
+    pub pinned: Vec<PinnedFacts>,
+    pub findings: Vec<Finding>,
+}
+
+impl DropWith<Alloc<'_>> for Report {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.not_checked.drop_with(alloc);
+        self.pinned.drop_with(alloc);
+        self.findings.drop_with_alloc_elems(alloc);
+    }
 }
 
 impl Report {
@@ -250,15 +293,18 @@ impl Report {
         today: String,
         packages: usize,
         database: Option<DatabaseFacts>,
-        mut not_checked: Vec<String, Global>,
-        mut pinned: Vec<PinnedFacts, Global>,
-        mut findings: Vec<Finding, Global>,
-    ) -> Report {
+        #[blaze::consumes] not_checked: Vec<String>,
+        #[blaze::consumes] pinned: Vec<PinnedFacts>,
+        #[blaze::consumes] findings: Vec<Finding>,
+    ) -> Report using alloc: Alloc<'_> {
+        let mut not_checked = LinearGuard::new(not_checked, |v: Vec<String>| v.drop_with(alloc));
+        let mut pinned = LinearGuard::new(pinned, |v: Vec<PinnedFacts>| v.drop_with(alloc));
+        let mut findings = LinearGuard::new(findings, |v: Vec<Finding>| v.drop_with_alloc_elems(alloc));
         findings.sort_by(|a, b| a.key().cmp(&b.key()));
-        findings.dedup();
-        pinned.sort();
-        not_checked.sort();
-        not_checked.dedup();
+        findings.dedup_with(|it| it.drop_with(alloc));
+        pinned.sort_unstable();
+        not_checked.sort_unstable();
+        not_checked.dedup_with(drop);
         let count = |severity| findings.iter().filter(|it| it.severity == severity).count();
         let (errors, warnings, accepted) = (count(Severity::Error), count(Severity::Warning), count(Severity::Accepted));
         Report {
@@ -270,103 +316,107 @@ impl Report {
             accepted,
             packages,
             database,
-            not_checked,
-            pinned,
-            findings,
+            not_checked: LinearGuard::dismiss(not_checked),
+            pinned: LinearGuard::dismiss(pinned),
+            findings: LinearGuard::dismiss(findings),
         }
     }
 
-    /// The report as JSON, one line.
+    /// The report as JSON, one line. Encoding failures return an `ok: false` error object.
     pub fn json(&self) -> String {
-        let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::COMPACT };
-        match blaze_json::to_string_in(&self.to_value(Global), options, Global) {
-            Ok(json) => json.as_str().to_owned(),
-            Err(why) => unreachable!("a report of strings and numbers has a JSON form: {why}"),
-        }
+        report_json(&self.to_value(Global))
     }
 
     /// The report for people: the answer first, then each finding, then what was not checked.
     pub fn text(&self) -> String {
         let mut out = String::new();
+        match self.write_text(&mut out) {
+            Ok(()) => out,
+            Err(why) => format!("Cannot format audit report: {why}"),
+        }
+    }
+
+    fn write_text(&self, out: &mut impl fmt::Write) -> fmt::Result {
         let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
-        _ = write!(
+        write!(
             out,
             "blaze audit: {}, {}, {} accepted, over {} locked",
             plural(self.errors, "error"),
             plural(self.warnings, "warning"),
             self.accepted,
             plural(self.packages, "package")
-        );
+        )?;
         match &self.database {
             Some(db) => {
-                _ = write!(out, "; advisories from `{}` ({}, {} withdrawn", db.path, db.advisories, db.withdrawn);
+                write!(out, "; advisories from `{}` ({}, {} withdrawn", db.path, db.advisories, db.withdrawn)?;
                 if let (Some(newest), Some(age)) = (&db.newest, db.age_days) {
-                    _ = write!(out, ", newest {newest}, {age} days old");
+                    write!(out, ", newest {newest}, {age} days old")?;
                 }
-                out.push(')');
+                out.write_char(')')?;
             }
-            None => out.push_str("; no advisory database"),
+            None => out.write_str("; no advisory database")?,
         }
-        out.push('\n');
-        for finding in &self.findings {
+        out.write_char('\n')?;
+        for finding in self.findings.iter() {
             let severity = match finding.severity {
                 Severity::Error => "error",
                 Severity::Warning => "warning",
                 Severity::Accepted => "accepted",
             };
-            _ = write!(out, "\n{severity}[{}]", finding.rule);
+            write!(out, "\n{severity}[{}]", finding.rule)?;
             if let Some(id) = &finding.advisory {
-                _ = write!(out, " {id}");
+                write!(out, " {id}")?;
             }
-            if finding.package.is_empty() {
-            } else if finding.version.is_empty() {
-                _ = write!(out, " `{}`", finding.package);
-            } else {
-                _ = write!(out, " `{} {}`", finding.package, finding.version);
+            if !finding.package.is_empty() {
+                if finding.version.is_empty() {
+                    write!(out, " `{}`", finding.package)?;
+                } else {
+                    write!(out, " `{} {}`", finding.package, finding.version)?;
+                }
             }
             if !finding.title.is_empty() {
-                _ = write!(out, ": {}", finding.title);
+                write!(out, ": {}", finding.title)?;
             }
-            out.push('\n');
-            _ = writeln!(out, "  {}", finding.said);
+            out.write_char('\n')?;
+            writeln!(out, "  {}", finding.said)?;
             if finding.chain.len() > 1 {
-                _ = writeln!(out, "  via {}", finding.chain.join(" → "));
+                writeln!(out, "  via {}", finding.chain.join(" → "))?;
             }
             match (&finding.fix, &finding.change) {
                 (Some(fix), Some(change)) => {
-                    _ = writeln!(out, "  fixed in {fix}: {change}");
+                    writeln!(out, "  fixed in {fix}: {change}")?;
                 }
                 (Some(fix), None) => {
-                    _ = writeln!(out, "  fixed in {fix}, a semver-incompatible upgrade");
+                    writeln!(out, "  fixed in {fix}, a semver-incompatible upgrade")?;
                 }
                 (None, _) if finding.advisory.is_some() && finding.rule != crate::UNMAINTAINED => {
-                    _ = writeln!(out, "  no fixed version");
+                    writeln!(out, "  no fixed version")?;
                 }
                 (None, _) => {}
             }
             if !finding.functions.is_empty() {
-                _ = writeln!(out, "  affected functions: {} (whether the build reaches them was not checked)", finding.functions.join(", "));
+                writeln!(out, "  affected functions: {} (whether the build reaches them was not checked)", finding.functions.join(", "))?;
             }
             if let Some(accept) = &finding.accepted {
                 match &finding.expired {
                     Some(day) => {
-                        _ = writeln!(out, "  accepted until {day}, which has passed: {}", accept.reason);
+                        writeln!(out, "  accepted until {day}, which has passed: {}", accept.reason)?;
                     }
                     None => {
-                        _ = writeln!(out, "  accepted until {}: {}", accept.until, accept.reason);
+                        writeln!(out, "  accepted until {}: {}", accept.until, accept.reason)?;
                     }
                 }
             }
             if let Some(url) = &finding.url {
-                _ = writeln!(out, "  {url}");
+                writeln!(out, "  {url}")?;
             }
         }
         if !self.not_checked.is_empty() {
-            out.push('\n');
-            for said in &self.not_checked {
-                _ = writeln!(out, "not checked: {said}");
+            out.write_char('\n')?;
+            for said in self.not_checked.iter() {
+                writeln!(out, "not checked: {said}")?;
             }
         }
-        out
+        Ok(())
     }
 }

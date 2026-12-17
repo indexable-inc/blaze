@@ -26,12 +26,13 @@
 use core::fmt::Write as _;
 
 use blaze_id::ItemKey;
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use crate::guarded::{GuardedString, guard};
 use blaze_surface::RecordBytes;
 
-use super::{ItemsRecord, ItemsRecordError, key_at, le32, pad, put32, u32_of};
+use super::{ItemsRecord, ItemsRecordError, le32, pad, put32, u32_of};
 use crate::attr_values::{ATTRS, RowRefusal, RowValue, ValueRow};
 
 /// The header field holding how many rows the section has (0: no section).
@@ -62,37 +63,37 @@ impl core::fmt::Write for ByteCounter {
 }
 
 /// Exact UTF-8 byte length of the value/refusal texts [`append`] writes for `rows`.
-fn text_len(rows: &[ValueRow<'_>]) -> usize {
+pub(super) fn text_len(rows: &[ValueRow<'_>]) -> Result<usize, ItemsRecordError> {
     let mut total = 0usize;
     for row in rows.iter() {
         match row.value {
             Ok(value) => total = total.saturating_add(value.len()),
             Err(refused) => {
                 let mut counter = ByteCounter(0);
-                let _ = write!(counter, "{refused}");
+                write!(counter, "{refused}").map_err(|why| ItemsRecordError::RefusalFormat { item: row.item, why })?;
                 total = total.saturating_add(counter.0);
             }
         }
     }
-    total
+    Ok(total)
 }
 
 /// Exact upper bound on the bytes (including 16-byte alignment padding) that [`append`] pushes
 /// onto `out` for `rows`, so callers can pre-size `out` without reallocating on a bump allocator
 /// even for arbitrarily long `link_name`/`export_name` values or refusal messages.
-pub(super) fn encoded_len_bound(rows: &[ValueRow<'_>]) -> usize {
-    if rows.is_empty() {
+pub(super) fn encoded_len_bound(rows: usize, text_bytes: usize) -> usize {
+    if rows == 0 {
         return 0;
     }
     super::ALIGN
-        .saturating_add(rows.len().saturating_mul(VALUE_ROW))
+        .saturating_add(rows.saturating_mul(VALUE_ROW))
         .saturating_add(TEXT_HEAD)
-        .saturating_add(text_len(rows))
+        .saturating_add(text_bytes)
 }
 
 /// Appends the section for `rows` (the solve's, `CrateNames::values`) to `out`, a record whose
 /// header is written, and sets its count and offset in the header. No rows: nothing is written.
-pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>]) -> Result<(), ItemsRecordError> using alloc: Alloc<'_> {
+pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>], text_bytes: usize) -> Result<(), ItemsRecordError> using alloc: Alloc<'_> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -107,9 +108,9 @@ pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>]) -> Result
     if order.windows(2).any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1)) {
         return Err(ItemsRecordError::Short { what: "the value table (two rows of one item and attribute)", at: 0 });
     }
-    let mut text = GuardedString::with_capacity_in(text_len(rows), alloc);
+    let mut text = GuardedString::with_capacity_in(text_bytes, alloc);
     let mut spans = guard(Vec::with_capacity(order.len()), alloc);
-    for &(_, _, i) in order.iter() {
+    for &(item, _, i) in order.iter() {
         let start = text.len();
         let state = match rows[i].value {
             Ok(value) => {
@@ -117,13 +118,13 @@ pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>]) -> Result
                 VALUE
             }
             Err(refused) => {
-                write!(text, "{refused}").map_err(|_| ItemsRecordError::TooBig { what: "a value row's refusal" })?;
+                write!(text, "{refused}").map_err(|why| ItemsRecordError::RefusalFormat { item, why })?;
                 REFUSED
             }
         };
         spans.0.push((state, u32_of(start, "the value table's text")?, u32_of(text.len() - start, "a value row's text")?));
     }
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the value table")?;
     let count = u32_of(order.len(), "the value table's rows")?;
     for (&(item, attr, _), &(state, start, len)) in order.iter().zip(spans.0.iter()) {
@@ -136,30 +137,43 @@ pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>]) -> Result
     put32(out, u32_of(text.len(), "the value table's text")?);
     out.extend_from_slice(&[0u8; TEXT_HEAD - 4]);
     out.extend_from_slice(text.as_bytes());
-    let field = 8 + 4 * F_VALUES_COUNT;
-    out[field..field + 4].copy_from_slice(&count.to_le_bytes());
-    let field = 8 + 4 * F_VALUES_AT;
-    out[field..field + 4].copy_from_slice(&at.to_le_bytes());
-    Ok(())
+    super::cols::patch_dir(out, 8 + 4 * F_VALUES_COUNT, [count, at])
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ValueTable {
+    base: usize,
+    count: usize,
+    text_at: usize,
+}
+
+impl ValueTable {
+    /// The unfiled list ends the record unless a final, aligned value table follows.
+    pub(super) fn open(bytes: &[u8], previous_end: usize) -> Result<Option<Self>, ItemsRecordError> {
+        let base = idx(le32(bytes, 8 + 4 * F_VALUES_AT));
+        let count = idx(le32(bytes, 8 + 4 * F_VALUES_COUNT));
+        let short = || ItemsRecordError::Short { what: "the value table", at: base };
+        if count == 0 {
+            if base != 0 || previous_end != bytes.len() {
+                return Err(short());
+            }
+            return Ok(None);
+        }
+        if crate::names_record::padded_end(previous_end) != Some(base)
+            || bytes.get(previous_end..base).map_or(true, |padding| padding.iter().any(|&byte| byte != 0))
+        {
+            return Err(short());
+        }
+        let head = count.checked_mul(VALUE_ROW).and_then(|len| base.checked_add(len)).ok_or_else(short)?;
+        let text_at = head.checked_add(TEXT_HEAD).filter(|&end| end <= bytes.len()).ok_or_else(short)?;
+        if idx(le32(bytes, head)) != bytes.len() - text_at {
+            return Err(short());
+        }
+        Ok(Some(Self { base, count, text_at }))
+    }
 }
 
 impl<'a> ItemsRecord<'a> {
-    /// The section's rows' offset and count, and its text's offset and length, checked to lie in
-    /// the record. `None`: the crate wrote no section (no value written as a call).
-    fn value_table(&self) -> Result<Option<(usize, usize, usize, usize)>, ItemsRecordError> {
-        let (base, count) = (self.field(F_VALUES_AT) as usize, self.field(F_VALUES_COUNT) as usize);
-        if count == 0 {
-            return Ok(None);
-        }
-        let short = || ItemsRecordError::Short { what: "the value table", at: base };
-        let head = count.checked_mul(VALUE_ROW).and_then(|len| base.checked_add(len)).filter(|end| end + TEXT_HEAD <= self.bytes.len()).ok_or_else(short)?;
-        let (text_at, text_len) = (head + TEXT_HEAD, le32(self.bytes, head) as usize);
-        if text_at.checked_add(text_len).is_none_or(|end| end > self.bytes.len()) {
-            return Err(short());
-        }
-        Ok(Some((base, count, text_at, text_len)))
-    }
-
     /// The value of `attr` (`link_name` or `export_name`) on `item`, written as a macro call and
     /// expanded at the item by the crate's solve: `Ok(value)` its string,
     /// `Err(RowRefusal::Recorded(words))` the refusal's words. One binary search of the section;
@@ -167,7 +181,7 @@ impl<'a> ItemsRecord<'a> {
     /// such attribute).
     pub fn attr_value(&self, item: ItemKey, attr: &str) -> Result<Option<RowValue<'a>>, ItemsRecordError> {
         let Some(attr) = attr_byte(attr) else { return Ok(None) };
-        let Some((base, count, text_at, text_len)) = self.value_table()? else { return Ok(None) };
+        let Some(ValueTable { base, count, text_at }) = self.values else { return Ok(None) };
         let row_key = |i: usize| {
             let r = base + i * VALUE_ROW;
             (&self.bytes[r..r + 32], self.bytes[r + 32])
@@ -187,13 +201,14 @@ impl<'a> ItemsRecord<'a> {
             return Ok(None);
         }
         let r = base + lo * VALUE_ROW;
-        debug_assert_eq!(key_at(self.bytes, r), item);
-        let (state, start, len) = (self.bytes[r + 33], le32(self.bytes, r + 36) as usize, le32(self.bytes, r + 40) as usize);
-        if start.checked_add(len).is_none_or(|end| end > text_len) {
-            return Err(ItemsRecordError::Short { what: "a value row's text", at: lo });
-        }
-        let bytes = &self.bytes[text_at + start..text_at + start + len];
-        let text = core::str::from_utf8(bytes).map_err(|_| ItemsRecordError::Utf8 { what: "a value row's text", at: lo })?;
+        let (state, start, len) = (self.bytes[r + 33], idx(le32(self.bytes, r + 36)), idx(le32(self.bytes, r + 40)));
+        let short = || ItemsRecordError::Short { what: "a value row's text", at: lo };
+        let at = text_at.checked_add(start).ok_or_else(short)?;
+        let bytes = at.checked_add(len).and_then(|end| self.bytes.get(at..end)).ok_or_else(short)?;
+        let text = core::str::from_utf8(bytes).map_err(|why| ItemsRecordError::Utf8 {
+            what: "a value row's text",
+            at: at.saturating_add(why.valid_up_to()),
+        })?;
         match state {
             VALUE => Ok(Some(Ok(text))),
             REFUSED => Ok(Some(Err(RowRefusal::Recorded(text)))),
@@ -215,14 +230,18 @@ mod tests {
         out.resize(8 + 4 * (F_VALUES_AT + 1), 0);
         out[..4].copy_from_slice(b"head");
         let before: std::vec::Vec<u8> = out.iter().copied().collect();
-        with alloc = alloc { append(&mut out, &[]) }.unwrap_or_else(|e| panic!("append of no rows: {e:?}"));
+        with alloc = alloc { append(&mut out, &[], 0) }.unwrap_or_else(|e| panic!("append of no rows: {e:?}"));
         assert_eq!(out.as_slice(), before.as_slice(), "no rows, no byte");
 
-        let row = ValueRow { item: ItemKey(blaze_id::ContentId([1; 32])), attr: "link_name", value: Ok("sym"), reads: &[] };
-        with alloc = alloc { append(&mut out, &[row]) }.unwrap_or_else(|e| panic!("append of one row: {e:?}"));
+        let rows = [ValueRow { item: ItemKey(blaze_id::ContentId([1; 32])), attr: "link_name", value: Ok("sym"), reads: &[] }];
+        let text_bytes = text_len(&rows).expect("measure one row");
+        with alloc = alloc { append(&mut out, &rows, text_bytes) }.unwrap_or_else(|e| panic!("append of one row: {e:?}"));
         assert!(out.len() > before.len(), "twin: one row writes the section");
         assert_eq!(le32(&out, 8 + 4 * F_VALUES_COUNT), 1);
         assert_ne!(le32(&out, 8 + 4 * F_VALUES_AT), 0);
+        assert!(matches!(ValueTable::open(&out, before.len()), Ok(Some(_))));
+        out.extend_from_slice(&[0]);
+        assert!(ValueTable::open(&out, before.len()).is_err());
     }
 
     /// Pre-sizing `out` with `encoded_len_bound` prevents reallocation even for >250-byte
@@ -241,12 +260,13 @@ mod tests {
             ValueRow { item: ItemKey(blaze_id::ContentId([3; 32])), attr: "export_name", value: Ok(long_export.as_str()), reads: &[] },
         ];
         let base_len = 8 + 4 * (F_VALUES_AT + 1) + 5; // unaligned tail to exercise pad()
-        let bound = encoded_len_bound(&rows);
+        let text_bytes = text_len(&rows).expect("measure long values");
+        let bound = encoded_len_bound(rows.len(), text_bytes);
         let mut out: RecordBytes<'_> = RecordBytes::with_capacity_in(base_len + bound, alloc);
         out.resize(base_len, 0);
         let ptr_before = out.as_ptr();
         let cap_before = out.capacity();
-        with alloc = alloc { append(&mut out, &rows) }.expect("append long values");
+        with alloc = alloc { append(&mut out, &rows, text_bytes) }.expect("append long values");
         assert_eq!(out.as_ptr(), ptr_before, "out must not reallocate when pre-sized with encoded_len_bound");
         assert_eq!(out.capacity(), cap_before, "out capacity must stay unchanged");
         assert!(out.len() <= base_len + bound, "encoded bytes must fit within encoded_len_bound");

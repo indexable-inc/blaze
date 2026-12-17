@@ -39,6 +39,10 @@ pub(super) const COVERED: &[LintId] = &[
 
 #[test]
 fn paired_impls() {
+    check("clippy::derived_hash_with_manual_eq",
+        "#[derive(Hash)] #[blaze::reflect] struct T; impl ::core::cmp::PartialEq for T {}", &[
+            "#[blaze::reflect] struct T; impl ::core::cmp::PartialEq for T {}",
+        ]);
     check("clippy::derive_ord_xor_partial_ord",
         "#[derive(Ord)] struct T; impl ::core::cmp::PartialOrd for T {}", &[
             "#[derive(Ord)] struct T; impl ::core::cmp::PartialOrd for U {}",
@@ -163,6 +167,26 @@ fn uninit_assumed_init() {
             "unsafe fn f() -> u8 { ::core::mem::MaybeUninit::<u8>::new(1).assume_init() }",
             "unsafe fn f() -> u8 { custom::MaybeUninit::<u8>::uninit().assume_init() }",
             "unsafe fn f<u8>() -> u8 { ::core::mem::MaybeUninit::<u8>::uninit().assume_init() }",
+        ]);
+}
+
+#[test]
+fn uninit_read_in_match_arm() {
+    check("clippy::uninit_assumed_init",
+        "unsafe fn f() -> u8 { match () { () => ::core::mem::MaybeUninit::<::core::primitive::u8>::uninit().assume_init_read() } }",
+        &[
+            "unsafe fn f() -> u8 { ::core::mem::MaybeUninit::<::core::primitive::u8>::new(0).assume_init_read() }",
+            "unsafe fn f() -> () { ::core::mem::MaybeUninit::<()>::uninit().assume_init_read() }",
+        ]);
+}
+
+#[test]
+fn uninit_reference_is_invalid_regardless_of_pointee() {
+    check("clippy::uninit_assumed_init",
+        "unsafe fn f<T>() { let _ = ::core::mem::MaybeUninit::<&mut T,>::uninit().assume_init(); }",
+        &[
+            "unsafe fn f<T>(x: &T) { let _ = ::core::mem::MaybeUninit::<&T>::new(x).assume_init(); }",
+            "unsafe fn f<T>() { let _ = ::core::mem::MaybeUninit::<&T>::uninit().as_ptr(); }",
         ]);
 }
 
@@ -293,6 +317,16 @@ fn mut_from_ref() {
 
 #[test]
 fn match_str_case_mismatch() {
+    for positive in [
+        r#"fn f() { "Hi".to_ascii_lowercase().as_str().match { "Hi" => {}, _ => {} } }"#,
+        r#"fn f() { "Hi".to_uppercase().as_str() |> match { "hi" => {}, _ => {} } }"#,
+    ] {
+        check("clippy::match_str_case_mismatch", positive, &[
+            r#"fn f() { "Hi".to_ascii_lowercase().as_str().match { "hi" => {}, _ => {} } }"#,
+            r#"fn f() { "Hi".to_uppercase().as_str() |> match { "HI" => {}, _ => {} } }"#,
+            r#"fn f() { x.to_ascii_lowercase().as_str().match { "Hi" => {}, _ => {} } }"#,
+        ]);
+    }
     check("clippy::match_str_case_mismatch",
         "fn f() { match \"Hi\".to_ascii_lowercase().as_str() { \"Hi\" => {}, _ => {} } }", &[
             "fn f() { match \"Hi\".to_ascii_lowercase().as_str() { \"hi\" => {}, _ => {} } }",

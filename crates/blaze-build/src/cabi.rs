@@ -24,7 +24,7 @@
 //! and NSAA (next stacked argument address):
 //! - C.1: a float takes `v[NSRN]` if NSRN < 8. C.2: an HFA of `n` takes `v[NSRN..NSRN+n]` if
 //!   they fit; C.3: otherwise NSRN becomes 8 and it goes on the stack.
-//! - C.8: an argument of 16-byte alignment rounds NGRN up to even. C.9/C.10: an integer or a
+//! - C.8: an argument of 16-byte alignment rounds NGRN up to even except on Apple. C.9/C.10: an integer or a
 //!   composite of `w` 8-byte words takes `x[NGRN..NGRN+w]` if they fit; C.11: otherwise NGRN
 //!   becomes 8 and it goes on the stack.
 //! - The stack: AAPCS64 rounds NSAA to the larger of 8 and the argument's alignment and its
@@ -74,6 +74,8 @@ pub enum CAbiError {
     Layout(LayoutError),
     /// A type the convention is not built for, named.
     Refused { ty: PTy, why: &'static str },
+    /// An invalid HFA supplied directly to `assign`.
+    InvalidHfa { count: u8, size: u8 },
     /// More than 2^31 bytes of stacked arguments.
     TooLarge,
 }
@@ -82,6 +84,7 @@ impl fmt::Display for CAbiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CAbiError::Layout(e) => write!(f, "a C argument's type: {e}"),
+            CAbiError::InvalidHfa { count, size } => write!(f, "invalid C HFA of {count} elements of {size} bytes"),
             CAbiError::Refused { ty, why } => write!(f, "type {} in an `extern \"C\"` signature: blaze does not pass {why}", ty.0),
             CAbiError::TooLarge => f.write_str("a C call's stacked arguments pass 2 GiB"),
         }
@@ -103,7 +106,7 @@ fn float_size(p: Prim) -> Option<u8> {
         Prim::F32 => Some(4),
         Prim::F64 => Some(8),
         Prim::F128 => Some(16),
-        _ => None,
+        Prim::Int { .. } | Prim::Ptr => None,
     }
 }
 
@@ -120,13 +123,24 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
     }
     // Every type met by value, by an explicit stack: unions and enums of fields refused; the
     // fundamental members counted, each a scalar layout (a newtype of one included).
-    let mut stack: Vec<PTy, A> = Vec::new_in(scratch);
-    let mut parts: Vec<PTy, A> = Vec::new_in(scratch);
-    stack.push(ty);
+    let erased = blaze_own::Erased::new(scratch);
+    let arena = erased.handle();
+    let mut stack = crate::guarded::scratch(blaze_own::cap::Vec::new(), arena);
+    let mut parts = crate::guarded::scratch(blaze_own::cap::Vec::new(), arena);
+    with alloc = arena { stack.push(ty); }
     let mut float: Option<u8> = None;
     let mut members = 0u64;
     let mut homogeneous = true;
+    let mut visits = crate::instance::PtyMap::new_in(scratch);
     while let Some(t) = stack.pop() {
+        // Count multiplicity through four for HFA classification. Five copies
+        // of any nonempty subtree disqualify it, and every distinct subtree
+        // must still be visited to reject unsupported members.
+        let count = visits.get(t).unwrap_or(0u8);
+        if count == 5 {
+            continue;
+        }
+        visits.set(t, count + 1);
         let tid = ls.of(t, cx)?;
         let tl = *ls.get(tid);
         if tl.is_zst() {
@@ -135,41 +149,42 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
         // A transparent value has its field's ABI, including when it is a member of an HFA.
         let t = tl.call_ty;
         let node = cx.ground.view().get(t).copied();
+        // Structural sum arms overlap. They are not simultaneous HFA members,
+        // even when the tag and largest arm happen to fill their combined size.
+        if matches!(node, Some(PNode::Union(_))) {
+            return Err(refused("a union"));
+        }
         // Its `repr`: answered, as the layout above read it; an unmade head refuses by name.
-        let simd = match node {
-            Some(PNode::Adt(key, _)) => cx.facts.repr(key).map_err(|m| LayoutError { ty: t, why: m.head() })?.simd,
-            _ => false,
-        };
-        match node {
+        if let Some(PNode::Adt(key, _)) = node {
             // A short vector (layout/simd.rs) is a fundamental type of its own (AAPCS64 5.9):
             // passed in ONE SIMD register, never as an HFA of its lanes or in `x` registers.
-            Some(PNode::Adt(..)) if simd => {
+            if cx.facts.repr(key).map_err(|m| LayoutError { ty: t, why: m.head() })?.simd {
                 return Err(refused("a `repr(simd)` vector (AAPCS64 passes it in one SIMD register, which blaze's C calls do not build yet)"));
             }
-            Some(PNode::Adt(key, _)) => match cx.facts.adt(key).map(|a| a.kind) {
-                Some(AdtKind::Union) => return Err(refused("a union")),
-                Some(AdtKind::Enum) if tl.scalar.is_none() => return Err(refused("an enum with fields")),
-                _ => {}
-            },
-            _ => {}
+            let adt = cx.facts.adt(key).ok_or(refused("an ADT without a definition"))?;
+            match adt.kind {
+                AdtKind::Union => return Err(refused("a union")),
+                AdtKind::Enum if tl.scalar.is_none() => return Err(refused("an enum with fields")),
+                AdtKind::Struct | AdtKind::Enum => {}
+            }
         }
         if let Some(s) = tl.scalar {
             members += 1;
             match (float_size(s.prim), float) {
                 (Some(f), None) if members == 1 => float = Some(f),
                 (Some(f), Some(g)) if f == g => {}
-                _ => homogeneous = false,
+                (None, _) | (Some(_), None) | (Some(_), Some(_)) => homogeneous = false,
             }
             continue;
         }
         parts.clear();
-        ls.field_types(t, cx, &mut parts)?;
+        with alloc = arena { ls.field_types(t, cx, &mut parts) }?;
         match (node, parts.first().copied()) {
             (Some(PNode::Array(_, n)), Some(e)) => {
                 let n = cx.ground.view().value_u64(n).ok_or(refused("an array whose length is not a value"))?;
                 // More than four elements is no HFA: push at most five to say so.
                 for _ in 0..n.min(5) {
-                    stack.push(e);
+                    with alloc = arena { stack.push(e); }
                 }
             }
             // A wide pointer: two non-float members.
@@ -177,9 +192,9 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
                 members += 2;
                 homogeneous = false;
             }
-            _ => {
+            (_, Some(_)) => {
                 for &p in parts.iter().rev() {
-                    stack.push(p);
+                    with alloc = arena { stack.push(p); }
                 }
             }
         }
@@ -193,7 +208,7 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
     match (l.scalar, float, homogeneous) {
         (Some(_), Some(size), _) => Ok(Class::Float { size }),
         (Some(s), None, _) => Ok(Class::Int {
-            size: u8::try_from(l.size).unwrap_or(u8::MAX),
+            size: u8::try_from(l.size).map_err(|_| refused("an oversized integer scalar"))?,
             signed: matches!(s.prim, Prim::Int { signed: true, .. }),
         }),
         (None, Some(size), true)
@@ -201,7 +216,8 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
                 && l.size == members * u64::from(size)
                 && u32::from(l.align) >= size.trailing_zeros() =>
         {
-            Ok(Class::Hfa { count: u8::try_from(members).unwrap_or(4), size })
+            let count = u8::try_from(members).map_err(|_| refused("an oversized HFA"))?;
+            Ok(Class::Hfa { count, size })
         }
         (None, ..) => Ok(Class::Composite { size: l.size, align: l.align }),
     }
@@ -222,6 +238,7 @@ pub(crate) fn pass_of<A: Allocator + Copy>(
     let class = class_of(layouts, layout.call_ty, cx, scratch).map_err(|error| match error {
         CAbiError::Layout(error) => crate::shims::layout_error(error),
         CAbiError::Refused { why, .. } => refuse(why),
+        CAbiError::InvalidHfa { .. } => refuse("an invalid homogeneous float aggregate"),
         CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
     })?;
     // Machine-independent layouts carry no architecture. The function convention,
@@ -279,7 +296,10 @@ pub(crate) fn pass_of<A: Allocator + Copy>(
                 .map_err(|why| crate::shims::layout_error(LayoutError { ty, why }))?;
             match rust {
                 wide @ Pass::Wide { .. } => wide,
-                _ => Pass::Words { size: size as u32 },
+                Pass::Ignore | Pass::Scalar { .. } | Pass::Ref | Pass::Memory { .. }
+                | Pass::Words { .. } | Pass::Hfa { .. } => Pass::Words {
+                    size: u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?,
+                },
             }
         }
     })
@@ -329,22 +349,30 @@ struct State {
 }
 
 impl State {
-    fn stack(&mut self, size: u64, align: u8, platform: Platform, variadic: bool) -> Result<Place, CAbiError> {
+    fn stack(&mut self, size: u64, align: u32, platform: Platform, variadic: bool) -> Result<Place, CAbiError> {
+        let align = 1u64.checked_shl(align).ok_or(CAbiError::TooLarge)?;
         let (size, align) = match (platform, variadic) {
-            (Platform::Apple, false) => (size, 1u64 << align),
-            _ => (size.div_ceil(8) * 8, (1u64 << align).max(8)),
+            (Platform::Apple, false) => (size, align),
+            (Platform::Apple, true) | (Platform::Aapcs, _) => (
+                size.checked_add(7).ok_or(CAbiError::TooLarge)? & !7, align.max(8),
+            ),
         };
-        let at = self.nsaa.div_ceil(align) * align;
-        self.nsaa = at + size;
-        if self.nsaa > i32::MAX as u64 {
+        let mask = align - 1;
+        let at = self.nsaa.checked_add(mask).ok_or(CAbiError::TooLarge)? & !mask;
+        let end = at.checked_add(size).ok_or(CAbiError::TooLarge)?;
+        if i32::try_from(end).is_err() {
             return Err(CAbiError::TooLarge);
         }
-        Ok(Place::Stack { offset: at as u32, size: size as u32 })
+        self.nsaa = end;
+        Ok(Place::Stack {
+            offset: u32::try_from(at).map_err(|_| CAbiError::TooLarge)?,
+            size: u32::try_from(size).map_err(|_| CAbiError::TooLarge)?,
+        })
     }
 
     fn gprs(&mut self, words: u8, align16: bool) -> Option<Place> {
         if align16 {
-            self.ngrn = self.ngrn.div_ceil(2) * 2;
+            self.ngrn += self.ngrn % 2;
         }
         if self.ngrn + words <= 8 {
             let first = self.ngrn;
@@ -362,7 +390,7 @@ impl State {
 pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platform: Platform, out: &mut Vec<ArgLoc, A>) -> Result<(), CAbiError> {
     let mut s = State { ngrn: 0, nsrn: 0, nsaa: 0 };
     for (i, &c) in args.iter().enumerate() {
-        let variadic = variadic_from.is_some_and(|v| i >= v);
+        let variadic = variadic_from.map_or(false, |v| i >= v);
         let on_stack = variadic && platform == Platform::Apple;
         let loc = match c {
             Class::Ignore => ArgLoc::Ignore,
@@ -372,17 +400,20 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                     Place::Fpr { first: s.nsrn - 1, count: 1 }
                 } else {
                     s.nsrn = 8;
-                    s.stack(u64::from(size), size.trailing_zeros() as u8, platform, variadic)?
+                    s.stack(u64::from(size), size.trailing_zeros(), platform, variadic)?
                 };
                 ArgLoc::Direct { at, ext: Ext::None }
             }
             Class::Hfa { count, size } => {
-                let at = if !on_stack && s.nsrn + count <= 8 {
+                if !(1..=4).contains(&count) || !matches!(size, 2 | 4 | 8 | 16) {
+                    return Err(CAbiError::InvalidHfa { count, size });
+                }
+                let at = if !on_stack && count <= 8 - s.nsrn {
                     s.nsrn += count;
                     Place::Fpr { first: s.nsrn - count, count }
                 } else {
                     s.nsrn = 8;
-                    s.stack(u64::from(count) * u64::from(size), size.trailing_zeros() as u8, platform, variadic)?
+                    s.stack(u64::from(count) * u64::from(size), size.trailing_zeros(), platform, variadic)?
                 };
                 ArgLoc::Direct { at, ext: Ext::None }
             }
@@ -390,27 +421,27 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                 let ext = match (platform, size < 4, signed) {
                     (Platform::Apple, true, true) => Ext::Sext32,
                     (Platform::Apple, true, false) => Ext::Zext32,
-                    _ => Ext::None,
+                    (Platform::Aapcs, _, _) | (Platform::Apple, false, _) => Ext::None,
                 };
-                let words = size.div_ceil(8);
-                let at = match (on_stack, s.gprs(words, size == 16)) {
+                let words = size / 8 + u8::from(size % 8 != 0);
+                let at = match (on_stack, s.gprs(words, platform == Platform::Aapcs && size == 16)) {
                     (false, Some(at)) => at,
-                    _ => s.stack(u64::from(size), size.trailing_zeros() as u8, platform, variadic)?,
+                    (true, _) | (false, None) => s.stack(u64::from(size), size.trailing_zeros(), platform, variadic)?,
                 };
                 ArgLoc::Direct { at, ext }
             }
             Class::Composite { size, .. } if size > 16 => {
                 let at = match (on_stack, s.gprs(1, false)) {
                     (false, Some(at)) => at,
-                    _ => s.stack(8, 3, platform, variadic)?,
+                    (true, _) | (false, None) => s.stack(8, 3, platform, variadic)?,
                 };
                 ArgLoc::Indirect { at }
             }
             Class::Composite { size, align } => {
-                let words = size.div_ceil(8) as u8;
-                let at = match (on_stack, s.gprs(words, align == 4)) {
+                let words = u8::from(size != 0) + u8::from(size > 8);
+                let at = match (on_stack, s.gprs(words, platform == Platform::Aapcs && align == 4)) {
                     (false, Some(at)) => at,
-                    _ => s.stack(size, align, platform, variadic)?,
+                    (true, _) | (false, None) => s.stack(size, u32::from(align), platform, variadic)?,
                 };
                 ArgLoc::Direct { at, ext: Ext::None }
             }
@@ -424,11 +455,11 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
 pub fn ret(c: Class) -> RetLoc {
     match c {
         Class::Ignore => RetLoc::Ignore,
-        Class::Int { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size.div_ceil(8) }),
+        Class::Int { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size / 8 + u8::from(size % 8 != 0) }),
         Class::Float { .. } => RetLoc::Direct(Place::Fpr { first: 0, count: 1 }),
         Class::Hfa { count, .. } => RetLoc::Direct(Place::Fpr { first: 0, count }),
         Class::Composite { size, .. } if size > 16 => RetLoc::Indirect,
-        Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size.div_ceil(8) as u8 }),
+        Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: u8::from(size != 0) + u8::from(size > 8) }),
     }
 }
 

@@ -1,0 +1,53 @@
+{
+  "crate": "blaze-text-size",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4170,
+  "fixed": [
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Prevent release-mode arithmetic wraparound in TextSize/TextRange and add fallible UTF-8-safe range/slicing helpers",
+      "mechanism": "Enforced checked addition/subtraction in TextSize and checked range-end arithmetic before constructing TextRange; added fallible range constructors and UTF-8 boundary-safe slicing helpers while preserving existing infallible indexing contracts.",
+      "files": [
+        "crates/blaze-text-size/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4049,
+      "lane": "H183",
+      "severity": "P3",
+      "summary": "Audit text arithmetic and UTF-8 range contracts",
+      "mechanism": "Reviewed crates/blaze-text-size/src/lib.rs. Existing checked constructors, arithmetic and UTF-8 slicing already cover invalid input. No production change was needed.",
+      "files": []
+    },
+    {
+      "pr": 4120,
+      "lane": "H243",
+      "severity": "P3",
+      "summary": "Audit UTF-8 offsets and range interfaces",
+      "mechanism": "The manifest has no workspace dependencies. Reviewed core and alloc conversions and syntax-tree range use. No source change needed. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": []
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Minimal #![no_std] text-offset/range primitive crate; Wave-3 audit and adversarial review complete."
+  },
+  "conclusions": [
+    "TextSize and TextRange arithmetic is wrap-safe in release builds and exposes fallible UTF-8-safe slicing helpers (#3926).",
+    "H183 static review found no remaining P0 or P1 issues. Infallible constructors, conversions, operators and indexing preserve their documented bounds. No compilation or tests ran.",
+    "H215 rechecked overflow, inverted bounds, UTF-8 slicing and Stage-0 syntax. No source change needed. Static review only.",
+    "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found.",
+    "H351 Static review found no production casts targeted by blaze_edition_as_cast, stored allocator vectors or listed Stage-0 traps. No source changes, compilation or tests.",
+    "H391 P2. In lib.rs TextLen measures native byte lengths and TextSize::of returns Result<TextSize, TryFromIntError>. Removed TextRange::at in favor of checked_at and range translation. The affected callers found across crates were in syntax, syntax-tree and the local tests. Retained TextRange::new for external callers including test-utils and preserved operator and indexing contracts. No macros or vectors found. Static review only. No compilation or tests.",
+    "H423 No macro_rules definitions or blaze-own containers in the offset and range types. Static review only, no compilation or tests.",
+    "H449 Already on edition = \"blaze-2026.11\". Removed five production expect calls and two direct indexes. The usize conversion widens two u16 halves on targets with at least 32 bits. Strict addition and subtraction retain overflow traps in all profiles. Indexing delegates to the standard UTF-8 range implementation. Zero remaining unwrap/expect, unchecked indexing, numeric casts, macro definitions, std usage or Deref implementations. Static review only.",
+    "H490 Reviewed #4323 widening, strict arithmetic and UTF-8 indexing. Identical empty TextRanges now compare Equal, preserving the ordering of distinct touching ranges. Added maximum-offset, checked arithmetic, widening and shared and mutable UTF-8 boundary coverage. Static review only, no builds or tests.",
+    "H502 Removed six unwrap calls from text size and range tests. Zero internal macro_rules! definitions and zero unwrap, expect, unwrap_err or expect_err calls in src and tests. Static review only, no builds or tests."
+  ]
+}

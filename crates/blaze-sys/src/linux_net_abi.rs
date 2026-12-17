@@ -7,7 +7,7 @@
 //!
 //! Zero `unsafe`, zero heap allocation, zero panics.
 
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 
 // ============================================================================
 // UDP GSO / GRO socket options (`linux/udp.h`) & `io_uring` zero-copy RX (`linux/io_uring.h`)
@@ -37,11 +37,11 @@ pub const OP_RECVMSG_MULTISHOT: u8 = OP_RECVMSG;
 pub const OP_SEND_ZC: u8 = 47;
 
 /// `IORING_OP_SENDMSG_ZC` (`linux/io_uring.h`, Linux 6.1): zero-copy `sendmsg` transmit.
-pub const OP_SENDMSG_ZC: u8 = 53;
+pub const OP_SENDMSG_ZC: u8 = 48;
 
 /// `IORING_OP_RECV_ZC` (`linux/io_uring.h`, Linux 6.15+): hardware zero-copy receive into a
 /// registered ZCRX interface queue (`IORING_REGISTER_ZCRX_IFQ`).
-pub const IORING_OP_RECV_ZC: u8 = 57;
+pub const IORING_OP_RECV_ZC: u8 = 58;
 
 /// `IORING_REGISTER_ZCRX_IFQ` (`linux/io_uring.h`, Linux 6.15+): register a NIC RX queue and
 /// refill ring for zero-copy receive (`IORING_OP_RECV_ZC`).
@@ -286,7 +286,11 @@ pub struct XdpDesc {
 // ============================================================================
 
 /// Maximum inline WQE payload size written directly into a ConnectX `mlx5` BlueFlame register.
-pub const MLX5_BF_MAX_INLINE_BYTES: usize = 256;
+pub const MLX5_BF_MAX_INLINE_BYTES: usize = crate::u32_to_usize({
+    let [lo, hi] = INLINE_BYTES.to_le_bytes();
+    u32::from_le_bytes([lo, hi, 0, 0])
+});
+const INLINE_BYTES: u16 = 256;
 
 /// Required cache-line alignment (bytes) for an `mlx5` BlueFlame MMIO doorbell register.
 pub const MLX5_BF_ALIGNMENT: usize = 64;
@@ -341,7 +345,7 @@ impl RdmaDeviceCap {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn name_bytes(&self) -> &[u8] {
-        let len = (self.name_len as usize).min(self.name.len());
+        let len = usize::from(self.name_len).min(self.name.len());
         match self.name.get(..len) {
             Some(slice) => slice,
             None => &[],
@@ -370,9 +374,9 @@ impl RdmaDeviceCap {
 #[blaze::nopanic]
 pub const fn default_cap_for_kind(kind: RdmaDeviceKind, uverbs_present: bool) -> RdmaDeviceCap {
     let (inline_max_bytes, max_sge, blueflame, srd) = match kind {
-        RdmaDeviceKind::MellanoxConnectX => (MLX5_BF_MAX_INLINE_BYTES as u16, 16, true, false),
+        RdmaDeviceKind::MellanoxConnectX => (INLINE_BYTES, 16, true, false),
         RdmaDeviceKind::AwsEfa => (32, 2, false, true),
-        RdmaDeviceKind::AzureMlx5Sriov => (MLX5_BF_MAX_INLINE_BYTES as u16, 16, true, false),
+        RdmaDeviceKind::AzureMlx5Sriov => (INLINE_BYTES, 16, true, false),
         RdmaDeviceKind::Unknown => (64, 4, false, false),
     };
     RdmaDeviceCap {
@@ -411,9 +415,9 @@ pub fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
         }
     }
     let slice = bytes.get(start..end)?;
-    let digits = match (slice.first(), slice.get(1)) {
-        (Some(&b'0'), Some(&b'x' | &b'X')) => slice.get(2..)?,
-        _ => slice,
+    let digits = match slice {
+        [b'0', b'x' | b'X', rest @ ..] => rest,
+        other => other,
     };
     if digits.is_empty() || digits.len() > 4 {
         return None;
@@ -526,33 +530,33 @@ const _: () = {
     // io_uring Linux 6.15+ ZCRX ABI
     assert!(size_of::<ZcrxOffsets>() == 32);
     assert!(align_of::<ZcrxOffsets>() == 8);
-    assert!(offset_of!(ZcrxOffsets, head) == 0);
-    assert!(offset_of!(ZcrxOffsets, tail) == 4);
-    assert!(offset_of!(ZcrxOffsets, rqes) == 8);
-    assert!(offset_of!(ZcrxOffsets, resv2) == 12);
-    assert!(offset_of!(ZcrxOffsets, resv) == 16);
+    assert!(core::mem::offset_of!(ZcrxOffsets, head) == 0);
+    assert!(core::mem::offset_of!(ZcrxOffsets, tail) == 4);
+    assert!(core::mem::offset_of!(ZcrxOffsets, rqes) == 8);
+    assert!(core::mem::offset_of!(ZcrxOffsets, resv2) == 12);
+    assert!(core::mem::offset_of!(ZcrxOffsets, resv) == 16);
 
     assert!(size_of::<ZcrxAreaReg>() == 48);
     assert!(align_of::<ZcrxAreaReg>() == 8);
-    assert!(offset_of!(ZcrxAreaReg, addr) == 0);
-    assert!(offset_of!(ZcrxAreaReg, len) == 8);
-    assert!(offset_of!(ZcrxAreaReg, rq_area_token) == 16);
-    assert!(offset_of!(ZcrxAreaReg, flags) == 24);
-    assert!(offset_of!(ZcrxAreaReg, dmabuf_fd) == 28);
-    assert!(offset_of!(ZcrxAreaReg, resv2) == 32);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, addr) == 0);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, len) == 8);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, rq_area_token) == 16);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, flags) == 24);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, dmabuf_fd) == 28);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, resv2) == 32);
 
     assert!(size_of::<ZcrxIfqReg>() == 96);
     assert!(align_of::<ZcrxIfqReg>() == 8);
-    assert!(offset_of!(ZcrxIfqReg, if_idx) == 0);
-    assert!(offset_of!(ZcrxIfqReg, if_rxq) == 4);
-    assert!(offset_of!(ZcrxIfqReg, rq_entries) == 8);
-    assert!(offset_of!(ZcrxIfqReg, flags) == 12);
-    assert!(offset_of!(ZcrxIfqReg, area_ptr) == 16);
-    assert!(offset_of!(ZcrxIfqReg, region_ptr) == 24);
-    assert!(offset_of!(ZcrxIfqReg, offsets) == 32);
-    assert!(offset_of!(ZcrxIfqReg, zcrx_id) == 64);
-    assert!(offset_of!(ZcrxIfqReg, resv2) == 68);
-    assert!(offset_of!(ZcrxIfqReg, resv) == 72);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, if_idx) == 0);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, if_rxq) == 4);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, rq_entries) == 8);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, flags) == 12);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, area_ptr) == 16);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, region_ptr) == 24);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, offsets) == 32);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, zcrx_id) == 64);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, resv2) == 68);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, resv) == 72);
 
     assert!(size_of::<ZcrxRqe>() == 16);
     assert!(align_of::<ZcrxRqe>() == 8);
@@ -562,45 +566,53 @@ const _: () = {
     // AF_XDP ABI (`linux/if_xdp.h`)
     assert!(size_of::<SockaddrXdp>() == 16);
     assert!(align_of::<SockaddrXdp>() == 4);
-    assert!(offset_of!(SockaddrXdp, sxdp_family) == 0);
-    assert!(offset_of!(SockaddrXdp, sxdp_flags) == 2);
-    assert!(offset_of!(SockaddrXdp, sxdp_ifindex) == 4);
-    assert!(offset_of!(SockaddrXdp, sxdp_queue_id) == 8);
-    assert!(offset_of!(SockaddrXdp, sxdp_shared_umem_fd) == 12);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_family) == 0);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_flags) == 2);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_ifindex) == 4);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_queue_id) == 8);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_shared_umem_fd) == 12);
 
     assert!(size_of::<XdpUmemReg>() == 32);
     assert!(align_of::<XdpUmemReg>() == 8);
-    assert!(offset_of!(XdpUmemReg, addr) == 0);
-    assert!(offset_of!(XdpUmemReg, len) == 8);
-    assert!(offset_of!(XdpUmemReg, chunk_size) == 16);
-    assert!(offset_of!(XdpUmemReg, headroom) == 20);
-    assert!(offset_of!(XdpUmemReg, flags) == 24);
-    assert!(offset_of!(XdpUmemReg, tx_metadata_len) == 28);
+    assert!(core::mem::offset_of!(XdpUmemReg, addr) == 0);
+    assert!(core::mem::offset_of!(XdpUmemReg, len) == 8);
+    assert!(core::mem::offset_of!(XdpUmemReg, chunk_size) == 16);
+    assert!(core::mem::offset_of!(XdpUmemReg, headroom) == 20);
+    assert!(core::mem::offset_of!(XdpUmemReg, flags) == 24);
+    assert!(core::mem::offset_of!(XdpUmemReg, tx_metadata_len) == 28);
 
     assert!(size_of::<XdpRingOffset>() == 32);
     assert!(align_of::<XdpRingOffset>() == 8);
-    assert!(offset_of!(XdpRingOffset, producer) == 0);
-    assert!(offset_of!(XdpRingOffset, consumer) == 8);
-    assert!(offset_of!(XdpRingOffset, desc) == 16);
-    assert!(offset_of!(XdpRingOffset, flags) == 24);
+    assert!(core::mem::offset_of!(XdpRingOffset, producer) == 0);
+    assert!(core::mem::offset_of!(XdpRingOffset, consumer) == 8);
+    assert!(core::mem::offset_of!(XdpRingOffset, desc) == 16);
+    assert!(core::mem::offset_of!(XdpRingOffset, flags) == 24);
 
     assert!(size_of::<XdpMmapOffsets>() == 128);
     assert!(align_of::<XdpMmapOffsets>() == 8);
-    assert!(offset_of!(XdpMmapOffsets, rx) == 0);
-    assert!(offset_of!(XdpMmapOffsets, tx) == 32);
-    assert!(offset_of!(XdpMmapOffsets, fr) == 64);
-    assert!(offset_of!(XdpMmapOffsets, cr) == 96);
+    assert!(core::mem::offset_of!(XdpMmapOffsets, rx) == 0);
+    assert!(core::mem::offset_of!(XdpMmapOffsets, tx) == 32);
+    assert!(core::mem::offset_of!(XdpMmapOffsets, fr) == 64);
+    assert!(core::mem::offset_of!(XdpMmapOffsets, cr) == 96);
 
     assert!(size_of::<XdpDesc>() == 16);
     assert!(align_of::<XdpDesc>() == 8);
-    assert!(offset_of!(XdpDesc, addr) == 0);
-    assert!(offset_of!(XdpDesc, len) == 8);
-    assert!(offset_of!(XdpDesc, options) == 12);
+    assert!(core::mem::offset_of!(XdpDesc, addr) == 0);
+    assert!(core::mem::offset_of!(XdpDesc, len) == 8);
+    assert!(core::mem::offset_of!(XdpDesc, options) == 12);
 };
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, OP_RECVMSG,
+        OP_RECVMSG_MULTISHOT, OP_SENDMSG_ZC, OP_SEND_ZC, RdmaDeviceKind, SOL_UDP, SOL_XDP,
+        SockaddrXdp, UDP_GRO, UDP_SEGMENT, XDP_COPY, XDP_MMAP_OFFSETS, XDP_RX_RING, XDP_TX_RING,
+        XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_REG, XDP_USE_NEED_WAKEUP,
+        XDP_ZEROCOPY, XdpDesc, XdpMmapOffsets, XdpUmemReg, ZcrxAreaReg, ZcrxIfqReg,
+        classify_infiniband_device, parse_hex_u16,
+    };
+    use core::mem::{align_of, size_of};
 
     #[test]
     fn abi_constants_match_linux_uapi() {
@@ -611,7 +623,8 @@ mod tests {
         assert_eq!(IORING_RECV_MULTISHOT, 2);
         assert_eq!(OP_RECVMSG_MULTISHOT, 10);
         assert_eq!(OP_SEND_ZC, 47);
-        assert_eq!(IORING_OP_RECV_ZC, 57);
+        assert_eq!(OP_SENDMSG_ZC, 48);
+        assert_eq!(IORING_OP_RECV_ZC, 58);
         assert_eq!(IORING_REGISTER_ZCRX_IFQ, 32);
 
         assert_eq!(AF_XDP, 44);

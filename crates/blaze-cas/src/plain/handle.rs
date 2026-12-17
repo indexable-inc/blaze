@@ -23,14 +23,15 @@ use core::{
 use std::{alloc::Global, sync::Arc, thread::ThreadId};
 
 use blaze_core::{Driver, Mapping, Native, SharedMap, lock::Lock};
-use blaze_own::{CachePadded, Share};
+use blaze_int::Int;
+use blaze_own::{CachePadded, Erased, Share, cap};
 use blaze_keyed::{
     kind::{Key as KeyOf, Kind, Namespace, Tag},
-    store::{Compacted, ENTRY, Generation, Holder, Put, Read, RootRef, Store, StoreError, TwoValues},
+    store::{Compacted, ENTRY, Generation, HEADER, Holder, Put, Read, RootRef, SegmentId, Store, StoreError, TwoValues},
 };
 
 use super::{
-    core::{Batch, Held, MachineNeedles, PutError, machine_in},
+    core::{Held, MachineNeedles, PutError, machine_in},
     driven::Driven,
     format::{self, Entry, Segment},
     settings::Settings,
@@ -71,8 +72,13 @@ impl Mapped {
         }
     }
 
-    fn payload(&self, entry: &Entry) -> &[u8] {
-        &self.map.bytes()[entry.at as usize..(entry.at + u64::from(entry.len)) as usize]
+    fn payload(&self, entry: &Entry) -> Option<&[u8]> {
+        let Ok(start) = usize::try_from(entry.at) else { return None };
+        let end = start.checked_add(entry.len.widen_to::<usize>())?;
+        if start < HEADER || end.widen_to::<u64>() > self.seg.index_at {
+            return None;
+        }
+        self.map.bytes().get(start..end)
     }
 }
 
@@ -113,8 +119,7 @@ pub struct PlainStore<D: Driver, A: Allocator + Clone> {
     sidecars: Option<SidecarMapped>,
     /// How many of `table`'s indexes are in: published with `Release` after their inserts.
     len: CachePadded<AtomicUsize>,
-    /// Seqlock-style parity counter bumped around retiring compacted segments from `live` so
-    /// lock-free readers never miss a record moved into a newer merged segment.
+    /// Published after replacement mappings are visible and before any old row is retired.
     table_epoch: CachePadded<AtomicU64>,
     /// The namespaces a read asks, in order.
     reads: Vec<Namespace>,
@@ -132,8 +137,8 @@ pub struct PlainStore<D: Driver, A: Allocator + Clone> {
     by_thread: SharedMap<ThreadId, usize, Global>,
     /// The generation the table holds, for the proof of a record read from a lane.
     generation: CachePadded<AtomicU64>,
-    /// Commits whose flushed batches were let go: a read that missed in the table and then in
-    /// its lane while one ended asks the table again.
+    /// Successful commits published before any flushed batch is let go. A reader or putter
+    /// that misses in the table and then in its lane across publication probes again.
     released: CachePadded<AtomicU64>,
 }
 
@@ -172,7 +177,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             generation: CachePadded::new(AtomicU64::new(0)),
             released: CachePadded::new(AtomicU64::new(0)),
         };
-        it.refresh(&it.writer.lock());
+        it.refresh(&it.writer.lock())?;
         Ok(it)
     }
 
@@ -184,49 +189,67 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
 
     /// What the writer mapped since the last refresh, into the table; called under the
     /// writer's lock, so one refresher at a time.
-    fn refresh(&self, writer: &Driven<D, S>) {
+    fn refresh(&self, writer: &Driven<D, S>) -> Result<(), StoreError> {
         let core = writer.core();
         let generation = Generation(core.generation());
         let rows = core.named_rows();
-        let mut live_ids: Vec<u64> = Vec::with_capacity_in(rows.len(), Global);
-        live_ids.extend(rows.iter().filter(|it| it.local && !core.is_segment_dropped(it.id)).map(|it| it.id));
-        live_ids.sort_unstable();
-        let is_live = |id: u64| live_ids.binary_search(&id).is_ok();
-        let from = self.len.load(Ordering::Relaxed);
-        let table = self.table.pin();
-        for at in from..core.mapped_count() {
-            let proved = core.mapped_at(at);
-            let seg = *proved.seg();
-            let sidecar = core.sidecar_ref_for(&seg);
-            let replaced = table.insert(
-                at,
-                Mapped {
-                    seg,
-                    map: proved.mapping().share(),
-                    proof: proved.proof(generation),
-                    sidecar,
-                    live: AtomicBool::new(is_live(seg.id)),
-                },
-            );
-            assert!(replaced.is_none(), "the table is insert-only: index {at} is inserted once");
-        }
-        self.generation.store(core.generation(), Ordering::Relaxed);
-        self.len.store(core.mapped_count(), Ordering::Release);
-        let mut retiring = false;
-        for at in 0..from {
-            if let Some(mapped) = table.get(&at) {
-                let want = is_live(mapped.seg.id);
-                if mapped.live.load(Ordering::Relaxed) != want {
-                    if !retiring {
-                        self.table_epoch.fetch_add(1, Ordering::AcqRel);
-                        retiring = true;
-                    }
-                    mapped.live.store(want, Ordering::Release);
+        let owner = Erased::new(Global);
+        with (alloc = owner.handle()) {
+            let mut live_ids = cap::Vec::with_capacity(rows.len());
+            live_ids.extend_from_iter(rows.iter().filter(|it| it.local && !core.is_segment_dropped(it.id)).map(|it| it.digest));
+            live_ids.sort_unstable();
+            let is_live = |seg: &Segment| live_ids.binary_search(&seg.digest).is_ok();
+            let from = self.len.load(Ordering::Relaxed);
+            let table = self.table.pin();
+            for at in from..core.mapped_count() {
+                let proved = core.try_mapped_at(at).ok_or(StoreError::Unfinished { what: "refreshing the mapped segment table" })?;
+                let seg = *proved.seg();
+                let sidecar = core.sidecar_ref_for(&seg);
+                // A prior refresh may have unwound before publishing len. Never
+                // retire an entry that find_pass already lent, even on failure.
+                let inserted = table.try_insert(
+                    at,
+                    Mapped {
+                        seg,
+                        map: proved.mapping().share(),
+                        proof: proved.proof(generation),
+                        sidecar,
+                        live: AtomicBool::new(is_live(&seg)),
+                    },
+                );
+                if let Err(occupied) = inserted {
+                    let what = if occupied.current.seg.digest == occupied.not_inserted.seg.digest {
+                        "duplicate segment in the insert-only mapping table"
+                    } else {
+                        "conflicting segment digests in the insert-only mapping table"
+                    };
+                    return Err(StoreError::Other { what });
                 }
             }
-        }
-        if retiring {
-            self.table_epoch.fetch_add(1, Ordering::Release);
+            // A replacement may itself be an old, resurrected mapping. Activate all
+            // such rows before retiring anything, just as for newly inserted rows.
+            let mut retired = cap::Vec::new();
+            for at in 0..from {
+                if let Some(mapped) = table.get(&at) {
+                    let want = is_live(&mapped.seg);
+                    if mapped.live.load(Ordering::Relaxed) != want {
+                        if want {
+                            mapped.live.store(true, Ordering::Release);
+                        } else {
+                            retired.push(mapped);
+                        }
+                    }
+                }
+            }
+            self.generation.store(core.generation(), Ordering::Release);
+            self.len.store(core.mapped_count(), Ordering::Release);
+            if !retired.is_empty() {
+                self.table_epoch.fetch_add(1, Ordering::Release);
+                for mapped in retired.iter() {
+                    mapped.live.store(false, Ordering::Release);
+                }
+            }
+            Ok(())
         }
     }
 
@@ -234,24 +257,24 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     /// lock, no check, Ribbon-accelerated and skipping compacted/retired segments.
     fn find(&self, spaces: &[Namespace], key: &blaze_ids::ContentId) -> Option<(&Mapped, Entry)> {
         let probe_key = Key(*key);
-        let epoch = self.table_epoch.load(Ordering::Acquire);
-        let skip_retired = (epoch & 1) == 0;
-        if let Some(hit) = self.find_pass(spaces, &probe_key, skip_retired) {
-            return Some(hit);
+        loop {
+            let epoch = self.table_epoch.load(Ordering::Acquire);
+            let hit = self.find_pass(spaces, &probe_key);
+            // Observing a retirement also observes its epoch. Retry even a hit
+            // in case we skipped a moved record in a higher-priority namespace.
+            if self.table_epoch.load(Ordering::Acquire) == epoch {
+                return hit;
+            }
         }
-        if skip_retired && self.table_epoch.load(Ordering::Acquire) != epoch {
-            return self.find_pass(spaces, &probe_key, false);
-        }
-        None
     }
 
-    fn find_pass(&self, spaces: &[Namespace], key: &Key, skip_retired: bool) -> Option<(&Mapped, Entry)> {
+    fn find_pass(&self, spaces: &[Namespace], key: &Key) -> Option<(&Mapped, Entry)> {
         let len = self.len.load(Ordering::Acquire);
         let table = self.table.pin();
         for space in spaces {
             for at in (0..len).rev() {
                 let Some(mapped) = table.get(&at) else { continue };
-                if skip_retired && !mapped.live.load(Ordering::Acquire) {
+                if !mapped.live.load(Ordering::Acquire) {
                     continue;
                 }
                 if mapped.seg.namespace != *space {
@@ -259,44 +282,35 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                 }
                 if let Some(i) = mapped.probe(self.sidecars.as_ref(), key) {
                     let run = mapped.run();
-                    // SAFETY: the table is insert-only: each index is inserted once, under the
-                    // writer's lock, and never removed or replaced, so the shared table never
-                    // retires the allocation of a value while the map lives; values are boxed
-                    // one by one and a resize moves pointers, not values. The map lives as long as
-                    // `self`, so the value outlives the guard's borrow for `&self`'s lifetime.
-                    // Its mapping's bytes are the segment's for as long as the clone lives.
-                    let mapped: &Mapped = unsafe { &*(mapped as *const Mapped) };
-                    return Some((mapped, Entry::read(&run[i * ENTRY..(i + 1) * ENTRY])));
+                    // SAFETY: SharedMap boxes each entry and resizes by copying pointers.
+                    // refresh uses only try_insert, so even a duplicate cannot retire the
+                    // box. The pin acquired the published entry, which stays allocated for
+                    // &self. Its Mapping retains the immutable bytes and live is atomic.
+                    let mapped: &Mapped = unsafe { &*core::ptr::from_ref(mapped) };
+                    let row = crate::prefix::<ENTRY>(run.get(i.checked_mul(ENTRY)?..)?)?;
+                    return Some((mapped, Entry::read(row)));
                 }
             }
         }
         None
     }
 
-    /// The lane at `id`.
-    fn lane_at(&self, id: LaneId) -> &Lock<Lane> {
-        let lanes = self.lanes.pin();
-        let lane = lanes.get(&id.0).expect("a lane id is made with its lane");
-        // SAFETY: as for `table` in `find`: `lanes` is insert-only (each index inserted once,
-        // by `lane`, never removed or replaced), its values allocated one by one, and the map
-        // lives as long as `self`.
-        unsafe { &*(lane.as_ref() as *const Lock<Lane>) }
-    }
-
     /// A new lane, for one worker: its puts touch only it until the commit. A worker that puts
     /// through [`Store::put`] gets one on its first put; a pool that names its workers (a
     /// simulation's) asks for them here.
     pub fn lane(&self) -> Result<LaneId, StoreError> {
-        let id = self.next_lane.fetch_add(1, Ordering::Relaxed);
-        if id >= LANES_MOST {
+        let Ok(id) = self.next_lane.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id < LANES_MOST).then(|| id + 1)
+        }) else {
             return Err(StoreError::Other { what: "more threads put into one plain store than its lane cap, LANES_MOST" });
-        }
+        };
         let mut open = Vec::with_capacity_in(self.writes.len(), Global);
         open.extend(self.writes.iter().map(|it| Held::new(*it)));
         let lanes = self.lanes.pin();
         let lane = Lock::new("store.plain.lane", Lane { open, flushing: None });
-        let replaced = lanes.insert(id, CachePadded::new(lane));
-        assert!(replaced.is_none(), "lane {id} is made once");
+        if lanes.try_insert(id, CachePadded::new(lane)).is_err() {
+            return Err(StoreError::Other { what: "duplicate lane id" });
+        }
         Ok(LaneId(id))
     }
 
@@ -324,33 +338,58 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         if !self.writes.contains(&namespace) {
             return Err(PutError::NotWritable { namespace });
         }
-        if namespace != Namespace::LOCAL
-            && let Some((at, needle)) = machine_in(&self.needles, value)
-        {
-            return Err(PutError::Machine { key, namespace, at, needle });
-        }
-        if let Some((mapped, entry)) = self.find(core::slice::from_ref(&namespace), &key.0) {
-            let kept = mapped.payload(&entry);
-            if entry.tag == tag && kept == value {
-                return Ok(Put::Same);
+        if namespace != Namespace::LOCAL {
+            if let Some((at, needle)) = machine_in(&self.needles, value) {
+                return Err(PutError::Machine { key, namespace, at, needle });
             }
-            return Err(PutError::Mismatch(two_values(&key, Holder::Committed, entry.tag, kept, tag, value)));
         }
-        let mut state = self.lane_at(lane).lock();
+        let committed = || -> Option<Result<Put, PutError>> {
+            let (mapped, entry) = self.find(core::slice::from_ref(&namespace), &key.0)?;
+            let Some(kept) = mapped.payload(&entry) else {
+                return Some(Err(PutError::NotWritable { namespace }));
+            };
+            if entry.tag == tag && kept == value {
+                return Some(Ok(Put::Same));
+            }
+            Some(Err(PutError::Mismatch(two_values(&key, Holder::Committed, entry.tag, kept, tag, value))))
+        };
+        let released = self.released.load(Ordering::Acquire);
+        if let Some(answer) = committed() {
+            return answer;
+        }
+        let lanes = self.lanes.pin();
+        let mut state = lanes.get(&lane.0).ok_or(PutError::NotWritable { namespace })?.lock();
         if let Some((kept_tag, kept)) = state.flushing.iter().flat_map(|it| it.iter()).filter(|it| it.batch().namespace() == namespace).find_map(|it| it.get(&key)) {
             if kept_tag == tag && kept == value {
                 return Ok(Put::Same);
             }
             return Err(PutError::Mismatch(two_values(&key, Holder::ThisProcess, kept_tag, kept, tag, value)));
         }
-        let held = state.open.iter_mut().find(|it| it.batch().namespace() == namespace).expect("a lane holds a batch for each namespace written");
+        if self.released.load(Ordering::Acquire) != released {
+            if let Some(answer) = committed() {
+                return answer;
+            }
+        }
+        // A failed commit must be able to restore both batches in one offset space.
+        let flushing = state.flushing.iter().flat_map(|it| it.iter())
+            .find(|it| it.batch().namespace() == namespace).map_or(0, |it| it.batch().bytes());
+        let held = state.open.iter_mut().find(|it| it.batch().namespace() == namespace)
+            .ok_or(PutError::NotWritable { namespace })?;
+        let end = flushing.saturating_add(held.batch().bytes()).saturating_add(value.len().widen_to::<u64>());
+        if (end > format::OFFSET_MOST || format::aligned(end) > (usize::MAX >> 1).widen_to::<u64>())
+            && held.get(&key).is_none()
+        {
+            return Err(PutError::TooLong { key, len: value.len().widen_to::<u64>() });
+        }
         held.put(key, tag, value)
     }
 
     /// The record under `key` in `lane`'s puts not yet committed, in `self.reads`' order,
     /// copied into `frame`; the frame back on a miss.
     fn lane_copy<A: Allocator>(&self, lane: LaneId, key: &Key, frame: A) -> Result<(Tag, Vec<u8, A>), A> {
-        let state = self.lane_at(lane).lock();
+        let lanes = self.lanes.pin();
+        let Some(registered) = lanes.get(&lane.0) else { return Err(frame) };
+        let state = registered.lock();
         match state.get_any(&self.reads, key) {
             Some((tag, bytes)) => {
                 let mut out = Vec::with_capacity_in(bytes.len(), frame);
@@ -368,16 +407,16 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     pub fn get<A: Allocator>(&self, lane: Option<LaneId>, key: &Key, frame: A) -> Option<(Tag, Vec<u8, A>, Proof)> {
         let released = self.released.load(Ordering::Acquire);
         if let Some((mapped, entry)) = self.find(&self.reads, &key.0) {
-            return Some(copied(mapped, &entry, frame));
+            return copied(mapped, &entry, frame);
         }
         let frame = match self.lane_copy(lane?, key, frame) {
-            Ok((tag, bytes)) => return Some((tag, bytes, own_proof(self.generation.load(Ordering::Relaxed)))),
+            Ok((tag, bytes)) => return Some((tag, bytes, own_proof(self.generation.load(Ordering::Acquire)))),
             Err(frame) => frame,
         };
-        if self.released.load(Ordering::Acquire) != released
-            && let Some((mapped, entry)) = self.find(&self.reads, &key.0)
-        {
-            return Some(copied(mapped, &entry, frame));
+        if self.released.load(Ordering::Acquire) != released {
+            if let Some((mapped, entry)) = self.find(&self.reads, &key.0) {
+                return copied(mapped, &entry, frame);
+            }
         }
         None
     }
@@ -387,44 +426,68 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         let mut writer = self.writer.lock();
         // Each lane's batches, moved out for this commit and kept readable by its worker; a
         // lane's lock is held for the swap only, so its worker puts on into a fresh batch.
-        let mut taken: Vec<(usize, Arc<Vec<Held>, Global>)> = Vec::new_in(Global);
-        for (&id, lane) in self.lanes.pin().iter() {
-            let mut state = lane.lock();
-            debug_assert!(state.flushing.is_none(), "a commit lets go of what it took before the next starts");
-            if !state.holds() {
-                continue;
+        let lanes = self.lanes.pin();
+        let owner = Erased::new(Global);
+        with (alloc = owner.handle()) {
+            let mut ordered = cap::Vec::new();
+            ordered.extend_from_iter(lanes.iter());
+            ordered.sort_unstable_by_key(|&(id, _)| *id);
+            if ordered.iter().any(|(_, lane)| lane.lock().flushing.is_some()) {
+                return Err(StoreError::Busy { phase: "finishing a previous lane commit" });
             }
-            let mut fresh = Vec::with_capacity_in(self.writes.len(), Global);
-            fresh.extend(self.writes.iter().map(|it| Held::new(*it)));
-            let open = core::mem::replace(&mut state.open, fresh);
-            let flushing = Arc::new_in(open, Global);
-            state.flushing = Some(Arc::clone(&flushing));
-            taken.push((id, flushing));
-        }
-        let mut batches: Vec<&Batch> = Vec::new_in(Global);
-        for (_, held) in &taken {
-            batches.extend(held.iter().map(Held::batch).filter(|it| !it.is_empty()));
-        }
-        let outcome = writer.commit_with(&batches);
-        drop(batches);
-        if outcome.is_ok() {
-            // The new segments in the table before any lane lets go of its flushed batches.
-            self.refresh(&writer);
-        }
-        for (id, flushing) in taken {
-            let mut state = self.lane_at(LaneId(id)).lock();
-            state.flushing = None;
-            if outcome.is_err() {
-                // Given back, ahead of the puts made while the commit ran.
-                let mut back = Arc::try_unwrap(flushing).unwrap_or_else(|_| unreachable!("the commit and the lane held the only two"));
-                for (back, since) in back.iter_mut().zip(state.open.iter()) {
-                    back.absorb(since);
+            let mut taken = cap::Vec::new();
+            for &(_, lane) in ordered.iter() {
+                let mut state = lane.lock();
+                if !state.holds() {
+                    continue;
                 }
-                state.open = back;
+                let mut fresh = Vec::with_capacity_in(self.writes.len(), Global);
+                fresh.extend(self.writes.iter().map(|it| Held::new(*it)));
+                let open = core::mem::replace(&mut state.open, fresh);
+                let flushing = Arc::new_in(open, Global);
+                state.flushing = Some(Arc::clone(&flushing));
+                taken.push((lane, flushing));
             }
+            let outcome = {
+                let mut batches = cap::Vec::new();
+                for (_, held) in taken.iter() {
+                    batches.extend_from_iter(held.iter().map(|it| it.batch()).filter(|it| !it.is_empty()));
+                }
+                writer.commit_with(&batches)
+            };
+            let publication = if outcome.is_ok() {
+                // Publish both the table and the retry signal before any lane can miss its batch.
+                self.refresh(&writer).map(|()| {
+                    self.released.fetch_add(1, Ordering::Release);
+                })
+            } else {
+                Ok(())
+            };
+            let mut restore = Ok(());
+            taken.reverse();
+            while let Some((lane, flushing)) = taken.pop() {
+                let mut state = lane.lock();
+                state.flushing = None;
+                if outcome.is_err() || publication.is_err() {
+                    // Given back, ahead of the puts made while the commit ran.
+                    match Arc::try_unwrap(flushing) {
+                        Ok(mut back) => {
+                            for (back, since) in back.iter_mut().zip(state.open.iter()) {
+                                back.absorb(since);
+                            }
+                            state.open = back;
+                        }
+                        Err(shared) => {
+                            state.flushing = Some(shared);
+                            restore = Err(StoreError::Other { what: "a failed commit still has a shared lane batch" });
+                        }
+                    }
+                }
+            }
+            restore?;
+            publication?;
+            outcome.map(|it| Generation(it.generation))
         }
-        self.released.fetch_add(1, Ordering::Release);
-        outcome.map(|it| Generation(it.generation))
     }
 
     /// The writer, for what the trait does not cover (pull, publish, scrub).
@@ -442,15 +505,15 @@ fn own_proof(generation: u64) -> Proof {
 /// A read of kind `asked` at `key`, which holds `held_len` bytes of kind `held_tag` (rule 21):
 /// no value of the read's to compare, so no length and no differing byte.
 fn read_of_another_kind(key: blaze_ids::ContentId, asked: Tag, held: Holder, held_tag: Tag, held_len: usize) -> TwoValues {
-    TwoValues { key, tag: asked, len: None, held_tag, held_len: held_len as u64, held, differs_at: None }
+    TwoValues { key, tag: asked, len: None, held_tag, held_len: held_len.widen_to::<u64>(), held, differs_at: None }
 }
 
 /// `entry`'s payload in `mapped`, copied into `frame`, with its tag and proof.
-fn copied<A: Allocator>(mapped: &Mapped, entry: &Entry, frame: A) -> (Tag, Vec<u8, A>, Proof) {
-    let payload = mapped.payload(entry);
+fn copied<A: Allocator>(mapped: &Mapped, entry: &Entry, frame: A) -> Option<(Tag, Vec<u8, A>, Proof)> {
+    let payload = mapped.payload(entry)?;
     let mut bytes = Vec::with_capacity_in(payload.len(), frame);
     bytes.extend_from_slice(payload);
-    (entry.tag, bytes, mapped.proof)
+    Some((entry.tag, bytes, mapped.proof))
 }
 
 // `S`, the store's allocator: `A` is the trait's, a read's frame.
@@ -478,10 +541,12 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         let released = self.released.load(Ordering::Acquire);
         let mut found = self.find(&self.reads, &key.id());
         if found.is_none() {
-            if let Some(lane) = self.own_lane()
-                && self.lane_at(lane).lock().get_any(&self.reads, &Key(key.id())).is_some()
-            {
-                return Err(StoreError::Uncommitted { tag: K::TAG, key: key.id() });
+            if let Some(lane) = self.own_lane() {
+                let lanes = self.lanes.pin();
+                let registered = lanes.get(&lane.0).ok_or(StoreError::Other { what: "calling thread lost its registered lane" })?;
+                if registered.lock().get_any(&self.reads, &Key(key.id())).is_some() {
+                    return Err(StoreError::Uncommitted { tag: K::TAG, key: key.id() });
+                }
             }
             if self.released.load(Ordering::Acquire) != released {
                 found = self.find(&self.reads, &key.id());
@@ -489,9 +554,12 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         }
         let Some((mapped, entry)) = found else { return Ok(None) };
         if entry.tag != K::TAG {
-            return Err(StoreError::TwoValues(read_of_another_kind(key.id(), K::TAG, Holder::Committed, entry.tag, entry.len as usize)));
+            return Err(StoreError::TwoValues(read_of_another_kind(key.id(), K::TAG, Holder::Committed, entry.tag, entry.len.widen_to::<usize>())));
         }
-        Ok(Some(Read { bytes: mapped.payload(&entry), from: mapped.proof }))
+        let bytes = mapped.payload(&entry).ok_or(StoreError::Layout {
+            segment: SegmentId(mapped.seg.digest), what: "record outside its payload area", at: entry.at,
+        })?;
+        Ok(Some(Read { bytes, from: mapped.proof }))
     }
 
     /// Into the calling thread's lane: no shared lock ([`PlainStore::put_in`]).
@@ -517,23 +585,159 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         // The lanes' puts first, so the compaction's commit holds only its root.
         self.commit_lanes()?;
         let mut writer = self.writer.lock();
-        let mut keys = Vec::with_capacity_in(roots.len(), Global);
-        keys.extend(roots.iter().map(|it| Key(it.key)));
-        writer.root("compact", &keys)?;
+        let owner = Erased::new(Global);
+        with (alloc = owner.handle()) {
+            let mut keys = cap::Vec::with_capacity(roots.len());
+            keys.extend_from_iter(roots.iter().map(|it| Key(it.key)));
+            writer.root("compact", &keys)?;
+        }
         writer.core_mut().set_cap(cap);
         writer.commit_with(&[])?;
         // Each slice replaces at least one segment, so one a segment (and one to say there is
         // no more) bounds them.
-        let most = writer.core().segments().len() as u32 + 1;
+        let most = u32::try_from(writer.core().segments().len()).unwrap_or(u32::MAX).saturating_add(1);
         let slices = writer.compact_foreground(most)?;
-        self.refresh(&writer);
+        self.refresh(&writer)?;
         let mut out = Compacted::default();
         for it in &slices {
-            out.kept += it.kept;
-            out.freed += it.dropped;
-            out.kept_bytes += it.bytes_out;
-            out.freed_bytes += it.bytes_in.saturating_sub(it.bytes_out);
+            out.kept = out.kept.saturating_add(it.kept);
+            out.freed = out.freed.saturating_add(it.dropped);
+            out.kept_bytes = out.kept_bytes.saturating_add(it.bytes_out);
+            out.freed_bytes = out.freed_bytes.saturating_add(it.bytes_in.saturating_sub(it.bytes_out));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, sync::mpsc, thread};
+
+    use blaze_core::{FileName, sim::{Faults, Sim}};
+    use blaze_ids::ContentId;
+    use blaze_keyed::kind::Certificate;
+
+    use super::{Driven, Global, Key, KeyOf, Kind, Namespace, Ordering, PlainStore, Put, PutError, Store, StoreError};
+    use crate::{must_ok, must_some};
+    use crate::plain::{Liveness, LockStep, PlainConfig};
+
+    fn store() -> PlainStore<Sim, Global> {
+        let cfg = PlainConfig {
+            dir: must_some(FileName::new("plain"), "store directory"),
+            tags: 0,
+            cap_bytes: u64::MAX,
+            boot: 1,
+            nonce: 17,
+            durable: true,
+            machine: PlainConfig::empty_machine(Global),
+            writes: vec![Namespace::LOCAL],
+            reads: vec![Namespace::LOCAL],
+            liveness: Liveness::Everything,
+            lock_step: LockStep::Backoff,
+        };
+        let sim = Sim::new(17, Faults::default());
+        let writer = must_ok(Driven::with(sim, Path::new("/sim"), cfg, Global), "open");
+        must_ok(PlainStore::new(writer), "map")
+    }
+
+    #[test]
+    fn a_refresh_cannot_make_a_previously_retired_record_visible() {
+        let store = store();
+        let lane = must_ok(store.lane(), "lane");
+        let key = Key(ContentId::of("retired", b"old"));
+        must_ok(store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, b"old"), "put");
+        must_ok(store.commit_lanes(), "commit");
+        let (mapped, _) = must_some(store.find(&store.reads, &key.0), "live");
+        mapped.live.store(false, Ordering::Release);
+        // A later refresh has published replacements for unrelated records.
+        store.table_epoch.fetch_add(1, Ordering::Release);
+        assert!(store.get(None, &key, Global).is_none());
+        assert_eq!(must_ok(store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, b"old"), "put again"), Put::Written);
+    }
+
+    #[test]
+    fn repeated_lane_exhaustion_does_not_reuse_insert_only_slots() {
+        let store = store();
+        store.next_lane.store(usize::MAX, Ordering::Relaxed);
+        assert!(store.lane().is_err());
+        assert!(store.lane().is_err());
+    }
+
+    #[test]
+    fn readers_keep_their_own_records_through_lane_release() {
+        let store = &store();
+        for round in 0..16u8 {
+            thread::scope(|scope| {
+                let (ready, workers) = mpsc::channel();
+                for worker in 0..2u8 {
+                    let ready = ready.clone();
+                    scope.spawn(move || {
+                        let value = [worker, round];
+                        let key = KeyOf::<Certificate>::from_id(ContentId::of("lane read", &value));
+                        assert_eq!(must_ok(store.put(&key, Namespace::LOCAL, &value), "put"), Put::Written);
+                        let lane = must_some(store.own_lane(), "put created a lane");
+                        let (published, done) = mpsc::channel();
+                        must_ok(ready.send(published), "committer waiting");
+                        drop(ready);
+                        loop {
+                            let finished = match done.try_recv() {
+                                Ok(()) => true,
+                                Err(mpsc::TryRecvError::Empty) => false,
+                                Err(mpsc::TryRecvError::Disconnected) => panic!("committer stopped before publication"),
+                            };
+                            let (_, bytes, _) = must_some(store.get(Some(lane), &Key(key.id()), Global), "own get");
+                            assert_eq!(bytes.as_slice(), &value);
+                            let read = must_some(must_ok(store.read(&key, Global), "read"), "own read");
+                            assert_eq!(read.bytes.as_slice(), &value);
+                            match store.map(&key) {
+                                Ok(Some(mapped)) => assert_eq!(mapped.bytes, &value),
+                                Ok(None) => panic!("worker {worker} lost its record in round {round}"),
+                                Err(StoreError::Uncommitted { .. }) if !finished => {}
+                                Err(why) => panic!("worker {worker} could not map its record in round {round}: {why:?}"),
+                            }
+                            if finished {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(ready);
+                let mut waiting = workers.into_iter();
+                let workers = [must_some(waiting.next(), "first worker"), must_some(waiting.next(), "second worker")];
+                assert!(waiting.next().is_none());
+                must_ok(store.commit_lanes(), "commit both lanes");
+                for published in workers {
+                    must_ok(published.send(()), "reader waiting");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn conflicting_put_during_release_cannot_poison_the_next_commit() {
+        let store = store();
+        let lane = must_ok(store.lane(), "lane");
+        for round in 0..32u8 {
+            let key = Key(ContentId::of("lane conflict", &[round]));
+            let put = |value: &[u8]| store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, value);
+            assert_eq!(must_ok(put(b"first"), "put"), Put::Written);
+            thread::scope(|scope| {
+                let commit = scope.spawn(|| store.commit_lanes());
+                loop {
+                    match put(b"other") {
+                        Err(PutError::Mismatch(_)) => {}
+                        Err(why) => panic!("unexpected refusal in round {round}: {why:?}"),
+                        Ok(outcome) => panic!("conflicting put accepted in round {round}: {outcome:?}"),
+                    }
+                    assert_eq!(must_ok(put(b"first"), "repeat put"), Put::Same);
+                    if commit.is_finished() {
+                        break;
+                    }
+                }
+                must_ok(must_ok(commit.join(), "committer"), "first commit");
+            });
+            must_ok(store.commit_lanes(), "no conflicting record left in the lane");
+            assert_eq!(must_some(store.get(None, &key, Global), "committed").1, b"first");
+        }
     }
 }

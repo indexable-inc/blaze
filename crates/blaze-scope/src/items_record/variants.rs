@@ -79,11 +79,11 @@ impl<'a> VariantsCols<'a> {
 pub(super) fn append<'a, V>(
     out: &mut RecordBytes<'_>,
     enums: &HashMap<ItemKey, V, Alloc<'a>>,
+    total_variants: usize,
 ) -> Result<(), ItemsRecordError> using alloc: Alloc<'_>
 where
     V: core::ops::Deref<Target = [Variant<&'a str>]>,
 {
-    let total_variants: usize = enums.values().map(|v| v.len()).sum();
     let mut rows = guard(Vec::with_capacity(total_variants), alloc);
     for (owner, variants) in enums.iter() {
         for (index, v) in variants.iter().enumerate() {
@@ -92,7 +92,7 @@ where
     }
     let rows = rows.0.as_mut_slice();
     rows.sort_unstable();
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the variant table")?;
     let count = u32_of(rows.len(), "the variant table's rows")?;
     if !rows.is_empty() {
@@ -105,16 +105,12 @@ where
             buf.0.push((owner.0.0, u64::from(*index)));
         }
         let (owners, indices) = buf.0.columns();
-        let mut scratch = blaze_own::Vec::with_capacity_in(id_col_bound(rows.len()), alloc);
-        let enum_len = encode_opt_id(owners, "the variant table's enum keys", alloc, &mut scratch, out)?;
-        let idx_len = encode_opt_u64(indices, 0, "the variant table's indices", alloc, &mut scratch, out)?;
-        patch_dir(out, dir_at, [enum_len, idx_len]);
+        let mut scratch = guard(Vec::with_capacity(id_col_bound(rows.len())), alloc);
+        let enum_len = encode_opt_id(owners, "the variant table's enum keys", &mut scratch.0, out)?;
+        let idx_len = encode_opt_u64(indices, 0, "the variant table's indices", &mut scratch.0, out)?;
+        patch_dir(out, dir_at, [enum_len, idx_len])?;
     }
-    let field = 8 + 4 * F_VARIANTS_COUNT;
-    out[field..field + 4].copy_from_slice(&count.to_le_bytes());
-    let field = 8 + 4 * F_VARIANTS_AT;
-    out[field..field + 4].copy_from_slice(&at.to_le_bytes());
-    Ok(())
+    super::cols::patch_dir(out, 8 + 4 * F_VARIANTS_COUNT, [count, at])
 }
 
 impl<'a> ItemsRecord<'a> {
@@ -185,14 +181,14 @@ mod tests {
         for i in 0..COUNT {
             distinct_ids.push(ContentId::of("distinct enum owner", &i.to_le_bytes()).0);
         }
-        let mut scratch = blaze_own::Vec::with_capacity_in(id_col_bound(COUNT), alloc);
-        let scratch_ptr = scratch.as_ptr();
-        let scratch_cap = scratch.capacity();
+        let mut scratch = with alloc = alloc { guard(Vec::with_capacity(id_col_bound(COUNT)), alloc) };
+        let scratch_ptr = scratch.0.as_ptr();
+        let scratch_cap = scratch.0.capacity();
         let mut col_out: RecordBytes<'_> = RecordBytes::with_capacity_in(id_col_bound(COUNT), alloc);
         let col_ptr = col_out.as_ptr();
-        let written = encode_opt_id(&distinct_ids, "distinct owners", alloc, &mut scratch, &mut col_out).expect("encode_opt_id");
-        assert_eq!(scratch.as_ptr(), scratch_ptr, "scratch must not reallocate for distinct IDs");
-        assert_eq!(scratch.capacity(), scratch_cap, "scratch capacity must not grow");
+        let written = with alloc = alloc { encode_opt_id(&distinct_ids, "distinct owners", &mut scratch.0, &mut col_out) }.expect("encode_opt_id");
+        assert_eq!(scratch.0.as_ptr(), scratch_ptr, "scratch must not reallocate for distinct IDs");
+        assert_eq!(scratch.0.capacity(), scratch_cap, "scratch capacity must not grow");
         assert_eq!(col_out.as_ptr(), col_ptr, "column output must not reallocate");
         assert!(usize::try_from(written).expect("fits") <= id_col_bound(COUNT), "written bytes must stay within id_col_bound");
 
@@ -211,7 +207,7 @@ mod tests {
         out.resize(base_len, 0);
         let out_ptr = out.as_ptr();
         let out_cap = out.capacity();
-        with alloc = alloc { append(&mut out, &enums) }.expect("append variants");
+        with alloc = alloc { append(&mut out, &enums, COUNT) }.expect("append variants");
         assert_eq!(out.as_ptr(), out_ptr, "out must not reallocate for distinct 1-variant enums");
         assert_eq!(out.capacity(), out_cap, "out capacity must stay unchanged");
         assert!(out.len() <= base_len + bound, "encoded bytes must fit within encoded_len_bound");

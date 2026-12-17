@@ -1,0 +1,46 @@
+{
+  "crate": "blaze-impls",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Validate crate-graph closure padding, bucket metadata integrity, and crate ownership for impl and lang-item lookups",
+      "mechanism": "Validated graph closure padding bits and index bounds with explicit Graph error variants (lib.rs, lookup.rs, lang.rs), validated bucket hashes, row counts, nonempty buckets, crate ownership, and reconstructed bucket identity (lookup.rs), enforced defining-crate membership for lang items (lang.rs), and removed Stage-0-incompatible let-chains.",
+      "files": [
+        "crates/blaze-impls/src/lang.rs",
+        "crates/blaze-impls/src/lib.rs",
+        "crates/blaze-impls/src/lookup.rs"
+      ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible is_none_or in bitset lookup",
+      "mechanism": "Replaced .is_none_or in lib.rs with Stage-0-compatible match/map_or and verified workspace signature parity.",
+      "files": [
+        "crates/blaze-impls/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live impl/lang-item lookup layer over blaze-surface records, consumed by blaze-ladder and blaze-bootstrap."
+  },
+  "conclusions": [
+    "H442 The only expect calls are inside a cfg(test) closure-row test. PR #4274 changed no source API here. No static edition blockers found.",
+    "All 3 source files audited and cleared of P0/P1 defects; candidate iteration remains lazy and terminates on errors (#3914).",
+    "H249 (#4127) replaced Stage-0-incompatible is_none_or in lib.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production blaze_own::Vec or `as` casts. The blaze_own allocator call is test-only.",
+    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 static audit found no legacy containers or unchecked production indexing. Closure validation and lazy lookups already propagate errors. Explicit expects are test-only."
+  ]
+}

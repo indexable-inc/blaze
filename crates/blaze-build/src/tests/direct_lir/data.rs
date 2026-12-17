@@ -1,7 +1,10 @@
 use super::*;
 
 fn assert_returns_42(stage: &crate::AirStageB<Global>) {
-    let result = blaze_lir::eval::run_in(stage.lir.view(), &[], 10_000, Global).expect("run direct LIR");
+    let result = match blaze_lir::eval::run_in(stage.lir.view(), &[], 10_000, Global) {
+        Ok(result) => result,
+        Err(err) => panic!("run direct LIR: {err:?}"),
+    };
     assert!(matches!(&result, Run::Returned(values) if values.as_slice() == &[Val::Int(42)]), "{result:?}");
 }
 

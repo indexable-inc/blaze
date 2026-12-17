@@ -9,6 +9,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control};
 use crate::{
+    int::Int,
     Plant,
     sync::{Building, Frozen},
 };
@@ -67,12 +68,12 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     for (step, op) in plan.ops.iter().enumerate() {
         match *op {
             Op::Clone(at) if !handles.is_empty() => {
-                let copy = Frozen::clone(&handles[at as usize % handles.len()]);
+                let copy = Frozen::clone(&handles[at.truncate_to::<usize>() % handles.len()]);
                 handles.push(copy);
             }
-            Op::Drop(at) if !handles.is_empty() => drop(handles.remove(at as usize % handles.len())),
+            Op::Drop(at) if !handles.is_empty() => drop(handles.remove(at.truncate_to::<usize>() % handles.len())),
             Op::Read(at) if !handles.is_empty() => {
-                let read = &handles[at as usize % handles.len()];
+                let read = &handles[at.truncate_to::<usize>() % handles.len()];
                 if read.rows[..read.len] != plan.built[..] {
                     return Err(format!("step {step}: a handle read {:?}, not what was built", &read.rows[..read.len]));
                 }
@@ -82,10 +83,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             }
             Op::Clone(_) | Op::Drop(_) | Op::Read(_) => {}
         }
-        if let Some(first) = handles.first()
-            && Frozen::handles(first) != handles.len()
-        {
-            return Err(format!("step {step}: {} handles alive, the value counts {}", handles.len(), Frozen::handles(first)));
+        if let Some(first) = handles.first() {
+            if Frozen::handles(first) != handles.len() {
+                return Err(format!("step {step}: {} handles alive, the value counts {}", handles.len(), Frozen::handles(first)));
+            }
         }
         if !handles.is_empty() && drops.get() != 0 {
             return Err(format!("step {step}: the value was dropped with {} handles alive", handles.len()));

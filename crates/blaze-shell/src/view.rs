@@ -73,15 +73,18 @@ impl CellMetrics {
     /// Exact logical width of `text` in `face` with exact CoreText regular vs bold glyph advances.
     pub fn measure_styled(&self, text: &str, face: TextFace, bold: bool) -> f32 {
         if face == TextFace::Mono {
-            return text.chars().count() as f32 * self.cw;
+            return crate::count_f32(text.chars().count()) * self.cw;
         }
         if face == TextFace::MonoSmall {
-            return text.chars().count() as f32 * (self.cw * 0.84);
+            return crate::count_f32(text.chars().count()) * (self.cw * 0.84);
         }
         // Use exact measured CoreText glyph advances when populated (`Fonts::cell_metrics`).
-        let use_bold_table = (bold || face == TextFace::Heading) && self.ui_bold_adv[b'n' as usize - 32] > 0.0;
+        let advance = |table: &[f32; 95], ascii: u8| {
+            table.get(usize::from(ascii.saturating_sub(32))).copied().unwrap_or_default()
+        };
+        let use_bold_table = (bold || face == TextFace::Heading) && advance(&self.ui_bold_adv, b'n') > 0.0;
         let table = if use_bold_table { &self.ui_bold_adv } else { &self.ui_adv };
-        if table[b'n' as usize - 32] > 0.0 {
+        if advance(table, b'n') > 0.0 {
             let ratio = match face {
                 TextFace::Mono | TextFace::MonoSmall => 1.0,
                 TextFace::Ui => 1.0,
@@ -89,16 +92,16 @@ impl CellMetrics {
                 TextFace::Heading => 1.18 / 0.94,
                 TextFace::Chrome => self.chrome_ratio,
             };
-            let fallback_non_ascii = table[b'm' as usize - 32].max(self.cw * 0.85);
+            let fallback_non_ascii = advance(table, b'm').max(self.cw * 0.85);
             let mut sum = 0.0f32;
             for ch in text.chars() {
-                let code = ch as u32;
+                let code = u32::from(ch);
                 if (32..=126).contains(&code) {
-                    sum += table[(code - 32) as usize];
+                    sum += table.get(crate::u32_to_usize(code - 32)).copied().unwrap_or(fallback_non_ascii);
                 } else if ch == '·' {
-                    sum += table[b'.' as usize - 32] * 1.05;
+                    sum += advance(table, b'.') * 1.05;
                 } else if ch == '—' || ch == '…' {
-                    sum += table[b'M' as usize - 32] * 1.1;
+                    sum += advance(table, b'M') * 1.1;
                 } else {
                     sum += fallback_non_ascii;
                 }
@@ -257,7 +260,7 @@ pub struct CustomSymbolQuad {
 /// Logical display width for a custom emoji / symbol badge of height `h`.
 #[inline]
 pub fn symbol_badge_width(text: &str, h: f32) -> f32 {
-    let clusters = crate::config::symbol_cluster_count(text).clamp(1, 6) as f32;
+    let clusters = crate::count_f32(crate::config::symbol_cluster_count(text).clamp(1, 6));
     (clusters * h * 1.12).max(h)
 }
 
@@ -557,35 +560,30 @@ pub fn extract_visual_lines(runs: &[TextRun], m: CellMetrics, min_y: f32, max_y:
         return Vec::new();
     }
     eligible.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
-            .unwrap_or(core::cmp::Ordering::Equal)
-            .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal))
+        a.y.total_cmp(&b.y)
+            .then_with(|| a.x.total_cmp(&b.x))
     });
     let mut grouped: Vec<(f32, Vec<&TextRun>)> = Vec::new();
     for run in eligible {
-        if let Some((ly, row)) = grouped.last_mut()
-            && (run.y - *ly).abs() <= m.ch * 0.45
-        {
+        if let Some((_, row)) = grouped.last_mut().filter(|line| (run.y - line.0).abs() <= m.ch * 0.45) {
             row.push(run);
         } else {
             grouped.push((run.y, vec![run]));
         }
     }
-    let mut out = Vec::with_capacity(grouped.len());
+    let mut out = Vec::with_capacity(grouped.len().min(4096));
     for (ly, mut row) in grouped {
-        row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal));
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut chars: Vec<(f32, char)> = Vec::new();
         let mut prev_end_x: Option<f32> = None;
         for run in row {
-            if let Some(pe) = prev_end_x
-                && run.x - pe >= m.cw * 0.65
-            {
+            if let Some(pe) = prev_end_x.filter(|&pe| run.x - pe >= m.cw * 0.65) {
                 chars.push((pe, ' '));
             }
             for (ci, ch) in run.text.chars().enumerate() {
-                chars.push((run.x + ci as f32 * m.cw, ch));
+                chars.push((run.x + crate::count_f32(ci) * m.cw, ch));
             }
-            prev_end_x = Some(run.x + run.text.chars().count() as f32 * m.cw);
+            prev_end_x = Some(run.x + crate::count_f32(run.text.chars().count()) * m.cw);
         }
         if !chars.is_empty() {
             out.push(VisualLine { y: ly, chars });
@@ -600,11 +598,10 @@ pub fn output_nav_geometry(
     m: CellMetrics,
     nav: OutputNav,
 ) -> (Option<[f32; 4]>, Vec<[f32; 4]>, String) {
-    if lines.is_empty() {
+    let li = nav.line.min(lines.len().saturating_sub(1));
+    let Some(row) = lines.get(li) else {
         return (None, Vec::new(), String::new());
-    }
-    let li = nav.line.min(lines.len() - 1);
-    let row = &lines[li];
+    };
     let ci = nav.col.min(row.chars.len().saturating_sub(1));
     let cx = row.chars.get(ci).map(|(x, _)| *x).unwrap_or(0.0);
     let cursor_rect = Some([cx, row.y, cx + m.cw, row.y + m.ch]);
@@ -634,11 +631,11 @@ pub fn output_nav_geometry(
                 (s.min(e), e.max(s))
             }
         };
-        let x0 = line.chars[sc].0;
-        let x1 = line.chars[ec].0 + m.cw;
-        rects.push([x0, line.y, x1, line.y + m.ch]);
-        let s: String = line.chars[sc..=ec].iter().map(|(_, c)| *c).collect();
-        text_lines.push(s);
+        let selected = line.chars.get(sc..=ec).unwrap_or_default();
+        if let (Some(&(x0, _)), Some(&(x1, _))) = (selected.first(), selected.last()) {
+            rects.push([x0, line.y, x1 + m.cw, line.y + m.ch]);
+            text_lines.push(selected.iter().map(|(_, c)| *c).collect::<String>());
+        }
     }
     (cursor_rect, rects, text_lines.join("\n"))
 }
@@ -662,35 +659,29 @@ pub fn compute_text_selection(
         return (Vec::new(), String::new());
     }
     eligible.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
-            .unwrap_or(core::cmp::Ordering::Equal)
-            .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal))
+        a.y.total_cmp(&b.y)
+            .then_with(|| a.x.total_cmp(&b.x))
     });
 
     // Group runs into visual lines by vertical proximity.
     let mut lines: Vec<(f32, Vec<&TextRun>)> = Vec::new();
     for run in eligible {
-        if let Some((ly, row)) = lines.last_mut()
-            && (run.y - *ly).abs() <= m.ch * 0.45
-        {
+        if let Some((_, row)) = lines.last_mut().filter(|line| (run.y - line.0).abs() <= m.ch * 0.45) {
             row.push(run);
         } else {
             lines.push((run.y, vec![run]));
         }
     }
     for (_, row) in &mut lines {
-        row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal));
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
     }
 
     // Normalize anchor/head into top-to-bottom, left-to-right order.
-    let same_row = (sel.anchor[1] - sel.head[1]).abs() <= m.ch * 0.55;
-    let (start, end) = if same_row {
-        if sel.anchor[0] <= sel.head[0] {
-            (sel.anchor, sel.head)
-        } else {
-            (sel.head, sel.anchor)
-        }
-    } else if sel.anchor[1] < sel.head[1] {
+    let [ax, ay] = sel.anchor;
+    let [hx, hy] = sel.head;
+    let same_row = (ay - hy).abs() <= m.ch * 0.55;
+    let forward = if same_row { ax <= hx } else { ay < hy };
+    let ([start_x, start_y], [end_x, end_y]) = if forward {
         (sel.anchor, sel.head)
     } else {
         (sel.head, sel.anchor)
@@ -700,10 +691,10 @@ pub fn compute_text_selection(
     let line_for_y = |py: f32| -> Option<usize> {
         lines.iter().position(|(ly, _)| py >= *ly - 2.0 && py <= *ly + m.ch + 2.0)
     };
-    let first_line = line_for_y(start[1])
-        .or_else(|| lines.iter().position(|(ly, _)| *ly + m.ch >= start[1]));
-    let last_line = line_for_y(end[1])
-        .or_else(|| lines.iter().rposition(|(ly, _)| *ly <= end[1]));
+    let first_line = line_for_y(start_y)
+        .or_else(|| lines.iter().position(|(ly, _)| *ly + m.ch >= start_y));
+    let last_line = line_for_y(end_y)
+        .or_else(|| lines.iter().rposition(|(ly, _)| *ly <= end_y));
     let (Some(l0), Some(l1)) = (first_line, last_line) else {
         return (Vec::new(), String::new());
     };
@@ -715,8 +706,8 @@ pub fn compute_text_selection(
     let mut out_lines: Vec<String> = Vec::new();
 
     for (li, (ly, row)) in lines.iter().enumerate().take(l1 + 1).skip(l0) {
-        let row_x0 = if li == l0 { start[0] } else { f32::NEG_INFINITY };
-        let row_x1 = if li == l1 { end[0] } else { f32::INFINITY };
+        let row_x0 = if li == l0 { start_x } else { f32::NEG_INFINITY };
+        let row_x1 = if li == l1 { end_x } else { f32::INFINITY };
 
         let mut line_txt = String::new();
         let mut prev_end_x: Option<f32> = None;
@@ -726,28 +717,26 @@ pub fn compute_text_selection(
         for run in row {
             let nchars = run.text.chars().count();
             let run_x0 = run.x;
-            let run_x1 = run.x + nchars as f32 * m.cw;
+            let run_x1 = run.x + crate::count_f32(nchars) * m.cw;
             if run_x1 <= row_x0 || run_x0 >= row_x1 {
                 continue;
             }
             let c0 = if row_x0 <= run_x0 {
                 0
             } else {
-                (((row_x0 - run_x0) / m.cw).floor().max(0.0) as usize).min(nchars)
+                crate::pixel_count(((row_x0 - run_x0) / m.cw).floor()).min(nchars)
             };
             let c1 = if row_x1 >= run_x1 {
                 nchars
             } else {
-                (((row_x1 - run_x0) / m.cw).ceil().max(0.0) as usize).min(nchars)
+                crate::pixel_count(((row_x1 - run_x0) / m.cw).ceil()).min(nchars)
             };
             if c0 >= c1 {
                 continue;
             }
-            let sx0 = run_x0 + c0 as f32 * m.cw;
-            let sx1 = run_x0 + c1 as f32 * m.cw;
-            if let Some(pe) = prev_end_x
-                && sx0 - pe >= m.cw * 0.65
-            {
+            let sx0 = run_x0 + crate::count_f32(c0) * m.cw;
+            let sx1 = run_x0 + crate::count_f32(c1) * m.cw;
+            if prev_end_x.is_some_and(|pe| sx0 - pe >= m.cw * 0.65) {
                 line_txt.push(' ');
             }
             for ch in run.text.chars().skip(c0).take(c1 - c0) {
@@ -758,9 +747,7 @@ pub fn compute_text_selection(
             rect_x1 = rect_x1.max(sx1);
         }
 
-        if let Some(rx0) = rect_x0
-            && rect_x1 > rx0
-        {
+        if let Some(rx0) = rect_x0.filter(|&rx0| rect_x1 > rx0) {
             rects.push([rx0, *ly, rect_x1, *ly + m.ch]);
             out_lines.push(line_txt);
         }
@@ -788,32 +775,28 @@ pub fn select_at_point(
     if row.is_empty() {
         return None;
     }
-    row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal));
-    let ly = row[0].y + m.ch * 0.5;
+    row.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let ly = row.first()?.y + m.ch * 0.5;
     if whole_line {
         let min_x = row.first()?.x;
         let last = row.last()?;
-        let max_x = last.x + last.text.chars().count() as f32 * m.cw;
+        let max_x = last.x + crate::count_f32(last.text.chars().count()) * m.cw;
         return Some(TextSelection { anchor: [min_x, ly], head: [max_x, ly] });
     }
     for run in row {
-        let chars: Vec<char> = run.text.chars().collect();
-        let run_x1 = run.x + chars.len() as f32 * m.cw;
-        if x >= run.x - m.cw * 0.25 && x <= run_x1 + m.cw * 0.25 && !chars.is_empty() {
-            let idx = (((x - run.x) / m.cw).floor().max(0.0) as usize).min(chars.len() - 1);
+        let count = run.text.chars().count();
+        let run_x1 = run.x + crate::count_f32(count) * m.cw;
+        if x >= run.x - m.cw * 0.25 && x <= run_x1 + m.cw * 0.25 && count > 0 {
+            let idx = crate::pixel_count(((x - run.x) / m.cw).floor()).min(count - 1);
             let is_word = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';');
-            let want_word = is_word(chars[idx]);
-            let mut s = idx;
-            while s > 0 && is_word(chars[s - 1]) == want_word {
-                s -= 1;
-            }
-            let mut e = idx + 1;
-            while e < chars.len() && is_word(chars[e]) == want_word {
-                e += 1;
-            }
+            let (byte, ch) = run.text.char_indices().nth(idx)?;
+            let want_word = is_word(ch);
+            let same = |c: &char| is_word(*c) == want_word;
+            let s = idx - run.text.get(..byte)?.chars().rev().take_while(same).count();
+            let e = idx + run.text.get(byte..)?.chars().take_while(same).count();
             return Some(TextSelection {
-                anchor: [run.x + s as f32 * m.cw, ly],
-                head: [run.x + e as f32 * m.cw, ly],
+                anchor: [run.x + crate::count_f32(s) * m.cw, ly],
+                head: [run.x + crate::count_f32(e) * m.cw, ly],
             });
         }
     }
@@ -878,123 +861,61 @@ pub struct Scene {
     pub clear_color: [f32; 3],
 }
 
-macro_rules! rect_methods {
-    ($layer:ident, $round_rect:ident, $shadow:ident) => {
-        pub fn $round_rect(
-            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
-            border_color: [f32; 4], clip_id: u32,
-        ) {
-            self.$layer.push(RectInst {
-                rect: [x0, y0, x1, y1],
-                color: fill,
-                border_color,
-                params: [radius, border_w, 0.0, prim_kind::ROUND_RECT],
-                clip_info: [clip_id, 0, 0, 0],
-            });
-        }
-
-        pub fn $shadow(
-            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4],
-            clip_id: u32,
-        ) {
-            self.$layer.push(RectInst {
-                rect: [x0, y0, x1, y1],
-                color,
-                border_color: [0.0; 4],
-                params: [radius, 0.0, blur, prim_kind::SHADOW],
-                clip_info: [clip_id, 0, 0, 0],
-            });
-        }
-    };
+fn round_rect_inst(
+    rect: [f32; 4], radius: f32, color: [f32; 4], border_w: f32, border_color: [f32; 4], clip_id: u32,
+) -> RectInst {
+    RectInst {
+        rect, color, border_color,
+        params: [radius, border_w, 0.0, prim_kind::ROUND_RECT],
+        clip_info: [clip_id, 0, 0, 0],
+    }
 }
 
-macro_rules! line_method {
-    ($layer:ident, $line:ident) => {
-        pub fn $line(
-            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4],
-            clip_id: u32,
-        ) {
-            self.$layer.push(RectInst {
-                rect: [x0, y0, x1, y1],
-                color,
-                border_color: [0.0; 4],
-                params: [thickness, 0.0, 0.0, prim_kind::LINE],
-                clip_info: [clip_id, 0, 0, 0],
-            });
-        }
-    };
+fn shadow_inst(rect: [f32; 4], radius: f32, blur: f32, color: [f32; 4], clip_id: u32) -> RectInst {
+    RectInst {
+        rect, color, border_color: [0.0; 4],
+        params: [radius, 0.0, blur, prim_kind::SHADOW],
+        clip_info: [clip_id, 0, 0, 0],
+    }
 }
 
-macro_rules! circle_method {
-    ($layer:ident, $circle:ident) => {
-        pub fn $circle(
-            &mut self, cx: f32, cy: f32, radius: f32, fill: [f32; 4], clip_id: u32,
-        ) {
-            self.$layer.push(RectInst {
-                rect: [cx - radius, cy - radius, cx + radius, cy + radius],
-                color: fill,
-                border_color: [0.0; 4],
-                params: [radius, 0.0, 0.0, prim_kind::CIRCLE],
-                clip_info: [clip_id, 0, 0, 0],
-            });
-        }
-    };
+fn line_inst(rect: [f32; 4], thickness: f32, color: [f32; 4], clip_id: u32) -> RectInst {
+    RectInst {
+        rect,
+        color,
+        border_color: [0.0; 4],
+        params: [thickness, 0.0, 0.0, prim_kind::LINE],
+        clip_info: [clip_id, 0, 0, 0],
+    }
 }
 
-macro_rules! image_methods {
-    ($layer:ident, $image:ident, $avatar_image:ident) => {
-        pub fn $image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
-            self.$layer.push(ImageQuad { x, y, w, h, path, alpha: 1.0, circle: false, clip_id });
-        }
-
-        pub fn $avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
-            self.$layer.push(ImageQuad {
-                x,
-                y,
-                w: size,
-                h: size,
-                path,
-                alpha: 1.0,
-                circle: true,
-                clip_id,
-            });
-        }
-    };
+fn circle_inst(cx: f32, cy: f32, radius: f32, ring_width: f32, color: [f32; 4], clip_id: u32) -> RectInst {
+    RectInst {
+        rect: [cx - radius, cy - radius, cx + radius, cy + radius],
+        color,
+        border_color: [0.0; 4],
+        params: [radius, ring_width, 0.0, prim_kind::CIRCLE],
+        clip_info: [clip_id, 0, 0, 0],
+    }
 }
 
-macro_rules! icon_method {
-    ($layer:ident, $svg_icon:ident) => {
-        pub fn $svg_icon(
-            &mut self, x: f32, y: f32, size: f32, name: &'static str, clip_id: u32,
-        ) {
-            self.$layer.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
-        }
-    };
+impl ImageQuad {
+    fn image(x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) -> Self {
+        Self { x, y, w, h, path, alpha: 1.0, circle: false, clip_id }
+    }
+
+    fn avatar(x: f32, y: f32, size: f32, path: String, clip_id: u32) -> Self {
+        Self { x, y, w: size, h: size, path, alpha: 1.0, circle: true, clip_id }
+    }
 }
 
-macro_rules! text_method {
-    ($layer:ident, $text_with_face:ident) => {
-        pub fn $text_with_face(
-            &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-            italic: bool, face: TextFace, clip_id: u32,
-        ) {
-            let s = text.into();
-            if !s.is_empty() {
-                self.$layer.push(TextRun { font: FontSetId::WINDOW, x, y, text: s, color, bold, italic, face, clip_id });
-            }
-        }
-    };
-}
-
-macro_rules! styled_text {
-    ($layer:ident, $method:ident, $face:ident) => {
-        pub fn $method(
-            &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-            italic: bool, clip_id: u32,
-        ) {
-            self.$layer(x, y, text, color, bold, italic, TextFace::$face, clip_id);
-        }
-    };
+fn push_text_run(
+    runs: &mut Vec<TextRun>, x: f32, y: f32, text: String, color: [f32; 4], bold: bool, italic: bool,
+    face: TextFace, clip_id: u32,
+) {
+    if !text.is_empty() {
+        runs.push(TextRun { font: FontSetId::WINDOW, x, y, text, color, bold, italic, face, clip_id });
+    }
 }
 
 impl Scene {
@@ -1036,7 +957,16 @@ impl Scene {
 
     /// Push a rounded-rect clip region and return its GPU table index (`clip_id`).
     pub fn push_clip(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> u32 {
-        let id = self.clips.len() as u32;
+        // Reserve the final ID for a zero-area clip so exhaustion never reveals
+        // content outside a pane or aliases an earlier clip.
+        const EMPTY_CLIP: u32 = 65_535;
+        let id = u32::try_from(self.clips.len()).unwrap_or(u32::MAX);
+        if id >= EMPTY_CLIP {
+            if id == EMPTY_CLIP {
+                self.clips.push(ClipRectGpu { rect: [0.0; 4], params: [0.0; 4] });
+            }
+            return EMPTY_CLIP;
+        }
         self.clips.push(ClipRectGpu {
             rect: [x0, y0, x1, y1],
             params: [radius, 0.0, 0.0, 0.0],
@@ -1044,28 +974,125 @@ impl Scene {
         id
     }
 
-    rect_methods!(rects, round_rect, shadow);
-    rect_methods!(overlay_rects, overlay_round_rect, overlay_shadow);
-    line_method!(over_rects, line);
-    line_method!(overlay_rects, overlay_line);
-    circle_method!(rects, circle);
-    circle_method!(over_rects, over_circle);
-    image_methods!(image_quads, image, avatar_image);
-    image_methods!(overlay_images, overlay_image, overlay_avatar_image);
-    icon_method!(icon_quads, svg_icon);
-    icon_method!(overlay_icons, overlay_svg_icon);
-    text_method!(text_runs, text_with_face);
-    text_method!(overlay_text, overlay_text_with_face);
-    styled_text!(text_with_face, text, Mono);
-    styled_text!(text_with_face, mono_small, MonoSmall);
-    styled_text!(text_with_face, ui_text, Ui);
-    styled_text!(text_with_face, ui_small, UiSmall);
-    styled_text!(overlay_text_with_face, overlay_text_run, Mono);
-    styled_text!(overlay_text_with_face, overlay_mono_small, MonoSmall);
-    styled_text!(overlay_text_with_face, overlay_ui_text, Ui);
-    styled_text!(overlay_text_with_face, overlay_ui_small, UiSmall);
+    // Layout learns the lower edge only after measuring the contents.
+    pub(crate) fn set_rect_bottom(&mut self, idx: usize, bottom: f32) {
+        if let Some(edge) = self.rects.get_mut(idx).and_then(|r| r.rect.last_mut()) {
+            *edge = bottom;
+        }
+    }
 
-    #[allow(clippy::too_many_arguments)]
+    pub fn round_rect(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
+        border_color: [f32; 4], clip_id: u32,
+    ) {
+        self.rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, border_w, border_color, clip_id));
+    }
+
+    pub fn shadow(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4], clip_id: u32,
+    ) {
+        self.rects.push(shadow_inst([x0, y0, x1, y1], radius, blur, color, clip_id));
+    }
+
+    pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
+        self.image_quads.push(ImageQuad::image(x, y, w, h, path, clip_id));
+    }
+
+    pub fn avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
+        self.image_quads.push(ImageQuad::avatar(x, y, size, path, clip_id));
+    }
+
+    pub fn text_with_face(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, face: TextFace, clip_id: u32,
+    ) {
+        push_text_run(&mut self.text_runs, x, y, text.into(), color, bold, italic, face, clip_id);
+    }
+
+    pub fn overlay_round_rect(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
+        border_color: [f32; 4], clip_id: u32,
+    ) {
+        self.overlay_rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, border_w, border_color, clip_id));
+    }
+
+    pub fn overlay_shadow(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4], clip_id: u32,
+    ) {
+        self.overlay_rects.push(shadow_inst([x0, y0, x1, y1], radius, blur, color, clip_id));
+    }
+
+    pub fn overlay_image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
+        self.overlay_images.push(ImageQuad::image(x, y, w, h, path, clip_id));
+    }
+
+    pub fn overlay_avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
+        self.overlay_images.push(ImageQuad::avatar(x, y, size, path, clip_id));
+    }
+
+    pub fn overlay_text_with_face(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, face: TextFace, clip_id: u32,
+    ) {
+        push_text_run(&mut self.overlay_text, x, y, text.into(), color, bold, italic, face, clip_id);
+    }
+
+    pub fn text(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
+    }
+
+    pub fn mono_small(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
+    }
+
+    pub fn ui_text(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::Ui, clip_id);
+    }
+
+    pub fn ui_small(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::UiSmall, clip_id);
+    }
+
+    pub fn overlay_text_run(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
+    }
+
+    pub fn overlay_mono_small(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
+    }
+
+    pub fn overlay_ui_text(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::Ui, clip_id);
+    }
+
+    pub fn overlay_ui_small(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::UiSmall, clip_id);
+    }
+
     pub fn over_round_rect(
         &mut self,
         x0: f32,
@@ -1076,13 +1103,27 @@ impl Scene {
         fill: [f32; 4],
         clip_id: u32,
     ) {
-        self.over_rects.push(RectInst {
-            rect: [x0, y0, x1, y1],
-            color: fill,
-            border_color: [0.0; 4],
-            params: [radius, 0.0, 0.0, prim_kind::ROUND_RECT],
-            clip_info: [clip_id, 0, 0, 0],
-        });
+        self.over_rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, 0.0, [0.0; 4], clip_id));
+    }
+
+    pub fn line(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4], clip_id: u32,
+    ) {
+        self.over_rects.push(line_inst([x0, y0, x1, y1], thickness, color, clip_id));
+    }
+
+    pub fn overlay_line(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4], clip_id: u32,
+    ) {
+        self.overlay_rects.push(line_inst([x0, y0, x1, y1], thickness, color, clip_id));
+    }
+
+    pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, fill: [f32; 4], clip_id: u32) {
+        self.rects.push(circle_inst(cx, cy, radius, 0.0, fill, clip_id));
+    }
+
+    pub fn over_circle(&mut self, cx: f32, cy: f32, radius: f32, fill: [f32; 4], clip_id: u32) {
+        self.over_ring(cx, cy, radius, 0.0, fill, clip_id);
     }
 
     pub fn over_ring(
@@ -1094,16 +1135,17 @@ impl Scene {
         color: [f32; 4],
         clip_id: u32,
     ) {
-        self.over_rects.push(RectInst {
-            rect: [cx - radius, cy - radius, cx + radius, cy + radius],
-            color,
-            border_color: [0.0; 4],
-            params: [radius, ring_width, 0.0, prim_kind::CIRCLE],
-            clip_info: [clip_id, 0, 0, 0],
-        });
+        self.over_rects.push(circle_inst(cx, cy, radius, ring_width, color, clip_id));
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub fn svg_icon(&mut self, x: f32, y: f32, size: f32, name: &'static str, clip_id: u32) {
+        self.svg_icon_alpha(x, y, size, name, 1.0, clip_id);
+    }
+
+    pub fn overlay_svg_icon(&mut self, x: f32, y: f32, size: f32, name: &'static str, clip_id: u32) {
+        self.overlay_icons.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
+    }
+
     pub fn svg_icon_alpha(
         &mut self,
         x: f32,
@@ -1118,7 +1160,6 @@ impl Scene {
 
     /// Draw a full-color Retina emoji or custom Unicode symbol (e.g. `"🦑"`, `"👋🌎"`), returning
     /// its logical horizontal width in pixels.
-    #[allow(clippy::too_many_arguments)]
     pub fn emoji_symbol(
         &mut self,
         x: f32,
@@ -1141,7 +1182,6 @@ impl Scene {
         w
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn custom_symbol(
         &mut self,
         x: f32,
@@ -1156,7 +1196,6 @@ impl Scene {
         self.custom_symbols.push(CustomSymbolQuad { x, y, w, h, name, tint, alpha, clip_id });
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn heading_text(
         &mut self,
         x: f32,
@@ -1169,7 +1208,6 @@ impl Scene {
     }
 
     /// Fixed-size native macOS titlebar & pane-header SF Pro text (immune to `Cmd+`/`Cmd-` zoom).
-    #[allow(clippy::too_many_arguments)]
     pub fn chrome_text(
         &mut self,
         x: f32,
@@ -1187,17 +1225,18 @@ impl Scene {
     }
 
     fn clipped_rect(&self, rect: HitRect, clip_id: u32) -> Option<HitRect> {
-        let Some(clip) = self.clips.get(clip_id as usize) else {
+        let Some(clip) = self.clips.get(crate::u32_to_usize(clip_id)) else {
             return Some(rect);
         };
-        let x0 = rect.x0.max(clip.rect[0]);
-        let y0 = rect.y0.max(clip.rect[1]);
-        let x1 = rect.x1.min(clip.rect[2]);
-        let y1 = rect.y1.min(clip.rect[3]);
+        let [left, top, right, bottom] = clip.rect;
+        let x0 = rect.x0.max(left);
+        let y0 = rect.y0.max(top);
+        let x1 = rect.x1.min(right);
+        let y1 = rect.y1.min(bottom);
         (x1 > x0 && y1 > y0).then_some(HitRect::new(x0, y0, x1, y1))
     }
 
-    /// Record a hit target clipped against `self.clips[clip_id]` so scrolled-off buttons
+    /// Record a hit target clipped against `clip_id` so scrolled-off buttons
     /// behind the top bar or docked input card can never intercept mouse clicks.
     pub fn push_hit_clipped(&mut self, rect: HitRect, clip_id: u32, action: HitAction) {
         if let Some(rect) = self.clipped_rect(rect, clip_id) {
@@ -1210,7 +1249,7 @@ impl Scene {
         self.hit_regions.iter().rev().find(|r| r.rect.contains(x, y)).map(|region| region.action.clone())
     }
 
-    /// Record a hoverable region clipped against `self.clips[clip_id]`.
+    /// Record a hoverable region clipped against `clip_id`.
     pub fn push_hover_clipped(&mut self, rect: HitRect, clip_id: u32, kind: HoverKind) {
         if let Some(rect) = self.clipped_rect(rect, clip_id) {
             self.hover_regions.push(HoverRegion { rect, kind });
@@ -1222,7 +1261,7 @@ impl Scene {
         self.hover_regions.iter().rev().find(|r| r.rect.contains(x, y))
     }
 
-    /// Record a scrollable table viewport clipped against `self.clips[clip_id]`.
+    /// Record a scrollable table viewport clipped against `clip_id`.
     pub fn push_scroll_region(
         &mut self,
         rect: HitRect,
@@ -1241,7 +1280,7 @@ impl Scene {
         self.scroll_regions.iter().rev().find(|r| r.rect.contains(x, y)).copied()
     }
 
-    /// Record a draggable item clipped against `self.clips[clip_id]`.
+    /// Record a draggable item clipped against `clip_id`.
     pub fn push_drag_source_clipped(&mut self, rect: HitRect, clip_id: u32, payload: DragPayload) {
         if let Some(rect) = self.clipped_rect(rect, clip_id) {
             self.drag_sources.push(DragSource { rect, payload });
@@ -1286,113 +1325,91 @@ impl Scene {
         );
         let pane_clip = self.push_clip(pane_rect.x0, pane_rect.y0, pane_rect.x1, pane_rect.y1, radius);
 
-        let mut clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len());
-        let mut overlay_clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len());
+        let mut clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len().min(4096));
+        let mut overlay_clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len().min(4096));
         for (i, c) in sub.clips.iter().enumerate() {
             if i == 0 {
                 clip_map.push(pane_clip);
                 overlay_clip_map.push(0);
             } else {
-                let cx0 = (c.rect[0] + dx).max(pane_rect.x0);
-                let cy0 = (c.rect[1] + dy).max(pane_rect.y0);
-                let cx1 = (c.rect[2] + dx).min(pane_rect.x1).max(cx0);
-                let cy1 = (c.rect[3] + dy).min(pane_rect.y1).max(cy0);
-                let id = self.push_clip(cx0, cy0, cx1, cy1, c.params[0]);
+                let [left, top, right, bottom] = c.rect;
+                let [clip_radius, ..] = c.params;
+                let cx0 = (left + dx).max(pane_rect.x0);
+                let cy0 = (top + dy).max(pane_rect.y0);
+                let cx1 = (right + dx).min(pane_rect.x1).max(cx0);
+                let cy1 = (bottom + dy).min(pane_rect.y1).max(cy0);
+                let id = self.push_clip(cx0, cy0, cx1, cy1, clip_radius);
                 clip_map.push(id);
 
                 if is_focused {
-                    let ox0 = (c.rect[0] + dx).max(0.0);
-                    let oy0 = (c.rect[1] + dy).max(0.0);
-                    let ox1 = (c.rect[2] + dx).min(win_w).max(ox0);
-                    let oy1 = (c.rect[3] + dy).min(win_h).max(oy0);
-                    overlay_clip_map.push(self.push_clip(ox0, oy0, ox1, oy1, c.params[0]));
+                    let ox0 = (left + dx).max(0.0);
+                    let oy0 = (top + dy).max(0.0);
+                    let ox1 = (right + dx).min(win_w).max(ox0);
+                    let oy1 = (bottom + dy).min(win_h).max(oy0);
+                    overlay_clip_map.push(self.push_clip(ox0, oy0, ox1, oy1, clip_radius));
                 } else {
                     overlay_clip_map.push(0);
                 }
             }
         }
         let map_clip = |cid: u32| -> u32 {
-            clip_map.get(cid as usize).copied().unwrap_or(pane_clip)
+            clip_map.get(crate::u32_to_usize(cid)).copied().unwrap_or(pane_clip)
         };
         let map_ov_clip = |cid: u32| -> u32 {
-            overlay_clip_map.get(cid as usize).copied().unwrap_or(0)
+            overlay_clip_map.get(crate::u32_to_usize(cid)).copied().unwrap_or(0)
         };
-        let xlat_rect = |mut r: RectInst, cid: u32| -> RectInst {
-            r.rect[0] += dx;
-            r.rect[1] += dy;
-            r.rect[2] += dx;
-            r.rect[3] += dy;
-            r.clip_info[0] = cid;
+        let translate_bounds = |[x0, y0, x1, y1]: [f32; 4]| [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
+        let xlat_rect = |mut r: RectInst, overlay: bool| -> RectInst {
+            r.rect = translate_bounds(r.rect);
+            let [cid, ..] = &mut r.clip_info;
+            *cid = if overlay { map_ov_clip(*cid) } else { map_clip(*cid) };
             r
         };
         let translate = |r: HitRect| HitRect::new(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy);
 
-        for r in sub.rects {
-            let cid = map_clip(r.clip_info[0]);
-            self.rects.push(xlat_rect(r, cid));
-        }
-        for mut t in sub.text_runs {
-            t.font = font;
-            t.x += dx;
-            t.y += dy;
-            t.clip_id = map_clip(t.clip_id);
-            self.text_runs.push(t);
-        }
-        macro_rules! translate_quads {
-            ($map:ident, $($layer:ident),+) => {
-                $(
-                    for mut quad in sub.$layer {
-                        quad.x += dx;
-                        quad.y += dy;
-                        quad.clip_id = $map(quad.clip_id);
-                        self.$layer.push(quad);
-                    }
-                )+
-            };
-        }
-        translate_quads!(map_clip, icon_quads, emoji_quads, custom_symbols, image_quads);
-        for r in sub.over_rects {
-            let cid = map_clip(r.clip_info[0]);
-            self.over_rects.push(xlat_rect(r, cid));
-        }
+        let text = |clip_id, t: TextRun| TextRun { x: t.x + dx, y: t.y + dy, font, clip_id, ..t };
+        let icon = |clip_id, q: IconQuad| IconQuad { x: q.x + dx, y: q.y + dy, clip_id, ..q };
+        let image = |clip_id, q: ImageQuad| ImageQuad { x: q.x + dx, y: q.y + dy, clip_id, ..q };
+        self.rects.extend(sub.rects.into_iter().map(|r| xlat_rect(r, false)));
+        self.text_runs.extend(sub.text_runs.into_iter().map(|t| text(map_clip(t.clip_id), t)));
+        self.icon_quads.extend(sub.icon_quads.into_iter().map(|q| icon(map_clip(q.clip_id), q)));
+        self.emoji_quads.extend(sub.emoji_quads.into_iter().map(|q| EmojiQuad {
+            x: q.x + dx, y: q.y + dy, clip_id: map_clip(q.clip_id), ..q
+        }));
+        self.custom_symbols.extend(sub.custom_symbols.into_iter().map(|q| CustomSymbolQuad {
+            x: q.x + dx, y: q.y + dy, clip_id: map_clip(q.clip_id), ..q
+        }));
+        self.image_quads.extend(sub.image_quads.into_iter().map(|q| image(map_clip(q.clip_id), q)));
+        self.over_rects.extend(sub.over_rects.into_iter().map(|r| xlat_rect(r, false)));
 
-        macro_rules! translate_regions {
-            ($($layer:ident),+) => {
-                $(
-                    for mut region in sub.$layer {
-                        if let Some(rect) = self.clipped_rect(translate(region.rect), pane_clip) {
-                            region.rect = rect;
-                            self.$layer.push(region);
-                        }
-                    }
-                )+
-            };
+        for r in sub.hit_regions {
+            self.push_hit_clipped(translate(r.rect), pane_clip, r.action);
         }
-        translate_regions!(hit_regions, hover_regions, scroll_regions, drag_sources);
+        for r in sub.hover_regions {
+            self.push_hover_clipped(translate(r.rect), pane_clip, r.kind);
+        }
+        for r in sub.scroll_regions {
+            self.push_scroll_region(translate(r.rect), pane_clip, r.block, r.max_scroll_y, r.max_scroll_x);
+        }
+        for r in sub.drag_sources {
+            self.push_drag_source_clipped(translate(r.rect), pane_clip, r.payload);
+        }
 
         if is_focused {
             for (slug, ay) in sub.anchors {
                 self.anchors.push((slug, ay + dy));
             }
             for r in sub.overlay_rects {
-                let cid = map_ov_clip(r.clip_info[0]);
-                self.overlay_rects.push(xlat_rect(r, cid));
+                self.overlay_rects.push(xlat_rect(r, true));
             }
-            translate_quads!(map_ov_clip, overlay_icons, overlay_images);
-            for mut t in sub.overlay_text {
-                t.font = font;
-                t.x += dx;
-                t.y += dy;
-                t.clip_id = map_ov_clip(t.clip_id);
-                self.overlay_text.push(t);
-            }
+            self.overlay_icons.extend(sub.overlay_icons.into_iter().map(|q| icon(map_ov_clip(q.clip_id), q)));
+            self.overlay_images.extend(sub.overlay_images.into_iter().map(|q| image(map_ov_clip(q.clip_id), q)));
+            self.overlay_text.extend(sub.overlay_text.into_iter().map(|t| text(map_ov_clip(t.clip_id), t)));
             self.composer_rect = translate(sub.composer_rect);
             self.inline_pty_rect = sub.inline_pty_rect.map(translate);
-            self.composer_text_origin = [
-                sub.composer_text_origin[0] + dx,
-                sub.composer_text_origin[1] + dy,
-            ];
-            self.cursor_rect = sub.cursor_rect.map(|c| [c[0] + dx, c[1] + dy, c[2] + dx, c[3] + dy]);
+            let [x, y] = sub.composer_text_origin;
+            self.composer_text_origin = [x + dx, y + dy];
+            self.cursor_rect = sub.cursor_rect.map(translate_bounds);
             self.popover_rect = sub.popover_rect.map(translate);
             self.total_content_height = sub.total_content_height;
             self.scroll_viewport_height = sub.scroll_viewport_height;
@@ -1420,18 +1437,15 @@ pub fn format_value_cell_at(val: &Value<'_>, now_ns: Option<i64>) -> String {
         Value::Record(r) => format!("{{record {}}}", r.len()),
         Value::Table(t) => format!("[table {}x{}]", t.nrows(), t.ncols()),
         Value::Nothing => "—".to_owned(),
-        Value::Date(dt) => {
+        Value::Date(_) | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
+        | Value::Size(_) | Value::Duration(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+        | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
             let mut out = String::new();
-            if let Some(now) = now_ns {
+            if let (Value::Date(dt), Some(now)) = (val, now_ns) {
                 let _ = blaze_sh::format_relative_time(*dt, now, &mut out);
             } else {
                 let _ = val.format_cell(&mut out);
             }
-            out
-        }
-        _ => {
-            let mut out = String::new();
-            let _ = val.format_cell(&mut out);
             out
         }
     }
@@ -1485,22 +1499,19 @@ pub fn truncate_middle(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
+    if s.chars().nth(max_chars).is_none() {
         return s.to_owned();
     }
     if max_chars <= 3 {
         return truncate_chars(s, max_chars);
     }
-    let keep_tail = ((max_chars - 1) * 2 / 3).max(4).min(max_chars - 2);
+    let keep_tail = ((max_chars - 1).saturating_mul(2) / 3).max(4).min(max_chars - 2);
     let keep_head = max_chars - 1 - keep_tail;
-    let mut out = String::with_capacity(s.len());
-    for &c in &chars[..keep_head] {
-        out.push(c);
-    }
+    let mut out = String::with_capacity(max_chars.min(4096));
+    out.extend(s.chars().take(keep_head));
     out.push('…');
-    for &c in &chars[chars.len() - keep_tail..] {
-        out.push(c);
+    if let Some((tail, _)) = s.char_indices().rev().nth(keep_tail - 1) {
+        out.push_str(s.get(tail..).unwrap_or_default());
     }
     out
 }
@@ -1510,8 +1521,7 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
+    if s.chars().nth(max_chars).is_none() {
         return s.to_owned();
     }
     if max_chars == 1 {

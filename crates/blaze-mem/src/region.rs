@@ -19,7 +19,7 @@
 use core::{
     ops::Range,
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 // The mutex is `RESERVED_GROWTH`'s (below).
 use std::sync::PoisonError;
@@ -28,6 +28,10 @@ use crate::{MemError, OsError, Tag, huge::Pages, os, tag};
 
 /// The largest single commit: past it a region grows 64 MB per system call.
 const MAX_STEP: usize = 64 << 20;
+
+const UNCLAIMED: u8 = 0;
+const PREFIX: u8 = 1;
+const RANGES: u8 = 2;
 
 /// Held while a region of the reserved pool grows: mapping hugetlb pages over a range replaces
 /// what is there, so unlike `mprotect` two growers must never map the same range. Growth of
@@ -48,12 +52,10 @@ fn huge_unit() -> usize {
 /// A range of reserved address space whose prefix `[base, base + committed)` is readable and
 /// writable. Any thread may commit more ([`Region::ensure`]); giving pages back takes `&mut`.
 pub struct Region {
-    base: NonNull<u8>,
-    raw_base: NonNull<u8>,
-    raw_len: usize,
+    mapping: os::Reservation,
     reserved: usize,
     committed: AtomicUsize,
-    /// High-water mark of offsets ever purged/discarded (`MADV_FREE_REUSABLE` on macOS):
+    /// Upper bound on offsets ever purged/discarded (`MADV_FREE_REUSABLE` on macOS):
     /// subsequent `ensure()` only issues `MADV_FREE_REUSE` over `[old_committed, new_committed.min(purged_hwm))`.
     purged_hwm: AtomicUsize,
     /// The unit of commits below [`huge_unit`], and of all of them on base pages.
@@ -64,6 +66,9 @@ pub struct Region {
     /// Made by [`Region::reserve_sparse`]: every byte readable and writable from the start, and
     /// `committed` the prefix its owner said it uses.
     sparse: bool,
+    /// Chosen once, before publishing a prefix or charging a range. Separate counter
+    /// checks would let both modes win concurrently, or forget the mode on last eviction.
+    sparse_mode: AtomicU8,
     /// Of a sparse region counted by ranges ([`Region::reuse`], [`Region::evict`]), the bytes
     /// made the process's and not given back since: what its tag holds of it besides
     /// `committed`, which such a region leaves at what its reservation counted.
@@ -71,10 +76,12 @@ pub struct Region {
     tag: Tag,
 }
 
-// SAFETY: a region is an address range and counters; commits from any thread are atomic and
-// idempotent (`ensure`), and what lives in the range is the owner's to synchronize.
+// SAFETY: the mapping is process-wide and can be released on any thread. Moving Region
+// transfers its sole release obligation, without moving or dropping any values in it.
 unsafe impl Send for Region {}
-// SAFETY: as for `Send`: `&Region` only commits, which any number of threads may do at once.
+// SAFETY: shared operations expose only raw pointers. Counters are atomic, overlapping
+// commits preserve data, and RESERVED_GROWTH serializes replacement of unpublished pages.
+// Purge and eviction require the caller to exclude conflicting accesses.
 unsafe impl Sync for Region {}
 
 impl Region {
@@ -128,6 +135,7 @@ impl Region {
     pub fn reserve_sparse(bytes: usize, tag: Tag) -> Result<Region, MemError> {
         let granule = os::page_size().max(64 << 10);
         let reserved = crate::align::checked_align_up(bytes.max(1), granule)
+            .filter(|&size| size <= (usize::MAX >> 1))
             .ok_or(MemError::TooLarge { tag, what: "a reservation", wanted: bytes })?;
         let res = os::reserve_sparse(reserved).map_err(|os| MemError::Reserve {
             tag,
@@ -137,9 +145,7 @@ impl Region {
         tag::reserved(tag, reserved);
         tag::base_pages(reserved);
         let region = Region {
-            base: res.base,
-            raw_base: res.raw_base,
-            raw_len: res.raw_len,
+            mapping: res,
             reserved,
             committed: AtomicUsize::new(0),
             purged_hwm: AtomicUsize::new(0),
@@ -147,6 +153,7 @@ impl Region {
             pages: Pages::Base,
             node: None,
             sparse: true,
+            sparse_mode: AtomicU8::new(UNCLAIMED),
             held: AtomicUsize::new(0),
             tag,
         };
@@ -164,6 +171,7 @@ impl Region {
         let granule = os::page_size().max(64 << 10);
         let whole = if pages.is_huge() { huge_unit() } else { granule };
         let reserved = crate::align::checked_align_up(bytes.max(1), whole)
+            .filter(|&size| size <= (usize::MAX >> 1))
             .ok_or(MemError::TooLarge { tag, what: "a reservation", wanted: bytes })?;
         let transparent = pages == Pages::Transparent;
         let res = match node {
@@ -176,9 +184,7 @@ impl Region {
             tag::base_pages(reserved);
         }
         Ok(Region {
-            base: res.base,
-            raw_base: res.raw_base,
-            raw_len: res.raw_len,
+            mapping: res,
             reserved,
             committed: AtomicUsize::new(0),
             purged_hwm: AtomicUsize::new(0),
@@ -186,6 +192,7 @@ impl Region {
             pages,
             node,
             sparse: false,
+            sparse_mode: AtomicU8::new(PREFIX),
             held: AtomicUsize::new(0),
             tag,
         })
@@ -216,7 +223,7 @@ impl Region {
         }
         // SAFETY: the range is this region's whole reservation, alive while `self` is, and a
         // policy change touches no data.
-        unsafe { os::bind(self.base, self.reserved, node) }.map_err(|os| MemError::Reserve {
+        unsafe { os::bind(self.base(), self.reserved, node) }.map_err(|os| MemError::Reserve {
             tag: self.tag,
             bytes: self.reserved,
             os,
@@ -231,7 +238,7 @@ impl Region {
     }
 
     pub fn base(&self) -> NonNull<u8> {
-        self.base
+        self.mapping.base
     }
 
     /// The address `offset` bytes into the reservation.
@@ -246,10 +253,8 @@ impl Region {
         if offset > self.reserved {
             self.past_reservation(offset);
         }
-        // SAFETY: `base` is not null and `base + offset` stays inside the reservation (checked
-        // just above), which the kernel gave whole, so it does not wrap around the address
-        // space.
-        unsafe { NonNull::new_unchecked(self.base.as_ptr().wrapping_add(offset)) }
+        // SAFETY: the reservation bound was checked above.
+        unsafe { self.at_unchecked(offset) }
     }
 
     /// [`Region::at`] without its check, for a caller whose own bound already implies it, on a
@@ -262,9 +267,8 @@ impl Region {
     #[inline(always)]
     pub unsafe fn at_unchecked(&self, offset: usize) -> NonNull<u8> {
         debug_assert!(offset <= self.reserved);
-        // SAFETY: `base` is not null and `base + offset` stays inside the reservation (the
-        // caller's contract), which the kernel gave whole, so it does not wrap around.
-        unsafe { NonNull::new_unchecked(self.base.as_ptr().wrapping_add(offset)) }
+        NonNull::new(self.base().as_ptr().wrapping_add(offset))
+            .unwrap_or_else(|| self.past_reservation(offset))
     }
 
     #[cold]
@@ -306,6 +310,12 @@ impl Region {
     /// kernel refuses.
     #[inline]
     pub fn ensure(&self, len: usize) -> Result<(), MemError> {
+        // Windows commits the whole sparse reservation at creation, so even the
+        // first prefix request takes this fast path.
+        #[cfg(windows)]
+        if self.sparse && len != 0 && len <= self.reserved {
+            self.claim_mode(PREFIX, "committing a prefix of");
+        }
         if len <= self.committed.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -345,9 +355,7 @@ impl Region {
             return Ok(());
         }
         if self.sparse {
-            if self.held.load(Ordering::Acquire) != 0 {
-                self.mixed("committing a prefix of");
-            }
+            self.claim_mode(PREFIX, "committing a prefix of");
             // Readable and writable already: only the count moves.
             self.publish(target);
             return Ok(());
@@ -395,18 +403,18 @@ impl Region {
                         MemError::Commit { tag: self.tag, bytes: target - start, os }
                     })?;
                     let unit = huge_unit();
-                    if self.pages == Pages::Transparent && before < unit && target > unit {
+                    if self.pages == Pages::Transparent && before <= unit && target > unit {
                         // SAFETY: `[base, base + unit)` is huge-aligned (the reservation's base is)
                         // and committed (`target > unit`), inside the reservation.
-                        unsafe { os::promote_first(self.base, unit) };
+                        unsafe { os::promote_first(self.base(), unit) };
                     }
                 }
                 return Ok(());
             }
         }
         let start = crate::align::align_down(from, os::page_size());
-        // SAFETY: `[start, target)` is granule-aligned (so page-aligned) and inside the
-        // reservation (`target <= reserved`), which lives as long as `self`.
+        // SAFETY: both ends are page-aligned, even after a sub-granule discard. The
+        // range stays in this live reservation and overlapping commits preserve data.
         unsafe { os::commit(self.at(start), target - start) }.map_err(|os| MemError::Commit {
             tag: self.tag,
             bytes: target - start,
@@ -414,9 +422,9 @@ impl Region {
         })?;
         let unit = huge_unit();
         if self.pages == Pages::Transparent && from > 0 && from < unit && target > unit {
-            // SAFETY: `[base, base + unit)` is huge-aligned (the reservation's base is) and
-            // committed (`target > unit`), inside the reservation.
-            unsafe { os::collapse(self.base, unit) };
+            // SAFETY: the first unit is committed and in bounds. Only Linux requires
+            // huge alignment, which its reservation provides. Other targets do nothing.
+            unsafe { os::collapse(self.base(), unit) };
         }
         self.publish(target);
         Ok(())
@@ -431,14 +439,12 @@ impl Region {
             return Ok(());
         }
         let unit = huge_unit();
-        let start = crate::align::align_down(from, self.granule);
         let base_end = target.min(unit);
-        if start < base_end {
-            // SAFETY: `[start, base_end)` is granule-aligned and inside the reservation; the
-            // first huge page's worth is never mapped from the pool, so this only changes the
-            // protection of reserved space.
-            unsafe { os::commit(self.at(start), base_end - start) }
-                .map_err(|os| MemError::Commit { tag: self.tag, bytes: base_end - start, os })?;
+        if from < base_end {
+            // SAFETY: even a sub-granule discard leaves a page-aligned prefix. The rest
+            // up to base_end lies inside the reservation and never uses pool mappings.
+            unsafe { os::commit(self.at(from), base_end - from) }
+                .map_err(|os| MemError::Commit { tag: self.tag, bytes: base_end - from, os })?;
         }
         let huge_from = from.max(unit);
         if target > huge_from {
@@ -447,8 +453,12 @@ impl Region {
             // page are whole huge pages, `unit`), inside the reservation and not committed
             // (`huge_from >= from`), so nothing reaches it; the lock held makes this the only
             // commit of it.
-            unsafe { os::commit_reserved(self.at(huge_from), target - huge_from, self.node) }
-                .map_err(|os| MemError::Commit { tag: self.tag, bytes: target - huge_from, os })?;
+            return unsafe {
+                os::commit_reserved(self.at(huge_from), target - huge_from, self.node, || {
+                    self.publish(target);
+                })
+            }
+            .map_err(|os| MemError::Commit { tag: self.tag, bytes: target - huge_from, os });
         }
         self.publish(target);
         Ok(())
@@ -491,7 +501,8 @@ impl Region {
     /// # Errors
     ///
     /// On a sparse region ([`Region::reserve_sparse`]), whose bytes must stay readable: its
-    /// owner reads past the committed prefix.
+    /// owner reads past the committed prefix. An OS error can leave a shortened prefix;
+    /// call [`Region::ensure`] before accessing the suffix again.
     pub fn decommit_after(&mut self, keep: usize) -> Result<(), OsError> {
         if self.sparse {
             return Err(OsError::SparseDecommit { tag: self.tag, reserved: self.reserved });
@@ -503,11 +514,21 @@ impl Region {
         if keep >= committed {
             return Ok(());
         }
-        // SAFETY: `[keep, committed)` is aligned to its unit (huge-aligned where it covers pool
-        // pages, which start at a huge page and end at a committed length past it), inside the
-        // reservation, and `&mut self` says nothing borrows the region's memory.
-        let remapped = unsafe { os::decommit(self.at(keep), committed - keep, self.pages) }?;
+        // The syscall meter can unwind after a successful remap. Withdraw the suffix
+        // first so ensure cannot take its fast path over a PROT_NONE mapping.
         *self.committed.get_mut() = keep;
+        tag::sub(self.tag, committed - keep);
+        tag::decommitted(committed - keep);
+        // SAFETY: the old suffix lies in the live mapping and covers whole pages
+        // (whole pool pages past the first huge unit). Exclusive access retires it.
+        let remapped = match unsafe { os::decommit(self.at(keep), committed - keep, self.pages) } {
+            Ok(remapped) => remapped,
+            Err(error) => {
+                // A refused decommit leaves the old pages accessible.
+                self.publish(committed);
+                return Err(error);
+            }
+        };
         // If `[keep, committed)` covered everything up to `purged_hwm` and was remapped with fresh
         // zero pages (macOS `MAP_FIXED`), no page at `>= keep` remains `MADV_FREE_REUSABLE`.
         if remapped {
@@ -516,10 +537,8 @@ impl Region {
                 *hwm = (*hwm).min(keep);
             }
         }
-        tag::sub(self.tag, committed - keep);
-        tag::decommitted(committed - keep);
         #[cfg(target_os = "linux")]
-        if remapped && let Some(node) = self.node {
+        if let (true, Some(node)) = (remapped, self.node) {
             // SAFETY: the range just mapped afresh, inside this live reservation and holding no
             // page; the new mapping lost the placement, which this puts back.
             unsafe { os::bind(self.at(keep), committed - keep, node) }?;
@@ -539,6 +558,7 @@ impl Region {
     /// # Errors
     ///
     /// On a sparse region ([`Region::reserve_sparse`]), whose bytes must stay readable.
+    /// An OS error can leave a shortened prefix, as in [`Region::decommit_after`].
     pub fn discard_after(&mut self, keep: usize) -> Result<(), OsError> {
         if self.sparse {
             return Err(OsError::SparseDecommit { tag: self.tag, reserved: self.reserved });
@@ -555,21 +575,29 @@ impl Region {
         if keep >= committed {
             return Ok(());
         }
-        // SAFETY: `[keep, committed)` is page-aligned (and huge-aligned past the first huge page
-        // on huge regions), inside the reservation, and `&mut self` says nothing borrows the
-        // region's memory.
-        let remapped = unsafe { os::discard(self.at(keep), committed - keep, self.pages) }?;
+        // As for decommit_after, retire pages before the meter can unwind. Include
+        // them in reuse tracking even if it unwinds just after MADV_FREE_REUSABLE.
         *self.committed.get_mut() = keep;
-        if !remapped {
-            let hwm = self.purged_hwm.get_mut();
-            if committed > *hwm {
-                *hwm = committed;
-            }
-        }
         tag::sub(self.tag, committed - keep);
         tag::decommitted(committed - keep);
+        let old_hwm = *self.purged_hwm.get_mut();
+        *self.purged_hwm.get_mut() = old_hwm.max(committed);
+        // SAFETY: the exclusively retired suffix covers whole pages in our live
+        // reservation, including whole huge pages wherever it intersects the pool.
+        let remapped = match unsafe { os::discard(self.at(keep), committed - keep, self.pages) } {
+            Ok(remapped) => remapped,
+            Err(error) => {
+                // No replacement took place. Restore the original prefix and accounting.
+                *self.purged_hwm.get_mut() = old_hwm;
+                self.publish(committed);
+                return Err(error);
+            }
+        };
+        if remapped {
+            *self.purged_hwm.get_mut() = old_hwm;
+        }
         #[cfg(target_os = "linux")]
-        if remapped && let Some(node) = self.node {
+        if let (true, Some(node)) = (remapped, self.node) {
             // SAFETY: the range just mapped afresh, inside this live reservation and holding no
             // page; the new mapping lost the placement, which this puts back.
             unsafe { os::bind(self.at(keep), committed - keep, node) }?;
@@ -582,13 +610,18 @@ impl Region {
     /// them the process's again before they are touched. Pages of the reserved pool are kept:
     /// one given back would be faulted in again on the next touch, which kills the process
     /// when the pool has none free. Returns the bytes given back: 0 when the kernel refused
-    /// them, or the target gives none back, so a caller never counts resident pages as gone.
+    /// them, the region is sparse (use [`Region::evict`]), or the target gives none back.
     ///
     /// # Safety
     ///
-    /// Nothing reads the range's contents again before writing them, and nothing touches it
-    /// before [`Region::reuse`] is called over it.
+    /// No live references may cover the pages. Exclude access during purge and until
+    /// [`Region::reuse`] succeeds, then initialize the bytes before reading them.
     pub unsafe fn purge(&self, from: usize, len: usize) -> usize {
+        // A sparse prefix cannot be recommitted by reuse (it requires range mode).
+        // In particular, MEM_DECOMMIT would leave ensure reporting inaccessible pages.
+        if self.sparse {
+            return 0;
+        }
         let page = os::page_size();
         let Some(start) = crate::align::checked_align_up(from, page) else { return 0 };
         let mut end =
@@ -599,10 +632,11 @@ impl Region {
         if end <= start {
             return 0;
         }
-        // SAFETY: `[start, end)` is page-aligned, committed, and the caller says nothing
-        // holds data in it.
+        // Record a conservative bound before the meter can unwind after purge.
+        self.purged_hwm.fetch_max(end, Ordering::Release);
+        // SAFETY: [start, end) contains only whole committed pages of this reservation.
+        // The caller excludes references and access until reuse.
         if unsafe { os::purge(self.at(start), end - start) } {
-            self.purged_hwm.fetch_max(end, Ordering::Release);
             end - start
         } else {
             0
@@ -618,14 +652,15 @@ impl Region {
     ///   `purged_hwm` so reuse tracking stays sound.
     ///
     /// Each input range is rounded inward to whole pages and clamped to the purgeable committed
-    /// prefix (base pages only on [`Pages::Reserved`]). Allocates nothing on the heap.
+    /// prefix (base pages only on [`Pages::Reserved`]). Sparse regions return zero as in
+    /// [`Region::purge`]. Allocates nothing on the heap.
     ///
     /// # Safety
     ///
-    /// Nothing reads any byte inside the ranges again before writing it, and nothing touches
-    /// them before [`Region::reuse`] is called over them.
+    /// As for [`Region::purge`] for each range. In particular, `ranges` itself must
+    /// remain outside all pages being purged.
     pub unsafe fn purge_batch(&self, ranges: &[Range<usize>]) -> usize {
-        if ranges.is_empty() {
+        if self.sparse || ranges.is_empty() {
             return 0;
         }
         let page = os::page_size();
@@ -639,10 +674,9 @@ impl Region {
         let mut buf: [Range<usize>; os::EVICT_BATCH] = core::array::from_fn(|_| 0..0);
         let mut len = 0usize;
         let mut total = 0usize;
-        let mut max_purged_end = 0usize;
 
         let coalesce = |buf: &mut [Range<usize>], count: usize| -> usize {
-            let (active, _) = buf.split_at_mut(count);
+            let active = buf.get_mut(..count).unwrap_or_else(|| crate::sync::abort());
             active.sort_unstable_by_key(|r| r.start);
             let mut merged = 0usize;
             for i in 0..count {
@@ -665,71 +699,71 @@ impl Region {
             merged
         };
 
-        let flush = |batch: &[Range<usize>], total: &mut usize, max_end: &mut usize| -> bool {
-            if batch.is_empty() {
-                return true;
-            }
+        let flush = |batch: &[Range<usize>], total: &mut usize| -> bool {
+            let Some(last) = batch.last() else { return true };
             let asked: usize = batch.iter().map(Range::len).sum();
-            // SAFETY: every range in `batch` is non-empty, page-aligned, inside `[0, limit)` of
-            // this live reservation, and the caller guarantees nothing reads or touches them
-            // before `reuse`.
-            let given = unsafe { os::purge_batch(self.base, batch) };
-            *total += given;
-            if given > 0 {
-                let mut rem = given;
-                for r in batch {
-                    let rlen = r.len();
-                    if rem >= rlen {
-                        *max_end = (*max_end).max(r.end);
-                        rem -= rlen;
-                    } else {
-                        if rem > 0 {
-                            *max_end = (*max_end).max(r.start + rem);
-                        }
-                        break;
-                    }
-                    if rem == 0 {
-                        break;
-                    }
-                }
-            }
+            // Sorted disjoint runs end at or before last.end. As in purge, track
+            // even a partial batch if the syscall meter unwinds after a call.
+            self.purged_hwm.fetch_max(last.end, Ordering::Release);
+            // SAFETY: every range in `batch` is non-empty, page-aligned, inside [0, limit)
+            // of this live reservation, and inaccessible to callers until reuse.
+            let given = unsafe { os::purge_batch(self.base(), batch) };
+            let Some(sum) = total.checked_add(given) else { return false };
+            *total = sum;
             given == asked
         };
 
-        let mut ok = true;
-        for r in ranges {
-            let Some(start) = crate::align::checked_align_up(r.start, page) else { continue };
-            let end = crate::align::align_down(r.end, page).min(limit);
-            if end <= start {
-                continue;
-            }
-            if let Some(slot) = buf.get_mut(len) {
+        // Ordered inputs stream once. For arbitrary order, a full buffer keeps
+        // its lower half and finishes collecting that address window before
+        // flushing. Revisit only the unprocessed suffix of the address space.
+        // Clipping both ends also splits any run straddling a window boundary.
+        let ordered = ranges.len() > os::EVICT_BATCH
+            && ranges.iter().zip(ranges.iter().skip(1)).all(|(a, b)| a.start <= b.start);
+        let mut floor = 0;
+        'windows: while floor < limit {
+            let mut ceiling = limit;
+            for r in ranges {
+                let Some(start) = crate::align::checked_align_up(r.start, page) else { continue };
+                let start = start.max(floor);
+                let end = crate::align::align_down(r.end, page).min(ceiling);
+                if end <= start {
+                    continue;
+                }
+                let slot = buf.get_mut(len).unwrap_or_else(|| crate::sync::abort());
                 *slot = start..end;
                 len += 1;
-            }
-            if len == os::EVICT_BATCH {
-                len = coalesce(&mut buf, len);
-                // Flush once the coalesced batch is at least half full so long contiguous runs
-                // keep merging while disjoint inputs amortize sorting.
-                if len >= os::EVICT_BATCH / 2 {
-                    if let Some(slice) = buf.get(..len) {
-                        ok = flush(slice, &mut total, &mut max_purged_end);
-                    }
-                    len = 0;
-                    if !ok {
-                        break;
+                if len == os::EVICT_BATCH {
+                    len = coalesce(&mut buf, len);
+                    if len >= os::EVICT_BATCH / 2 {
+                        if ordered {
+                            // Later ranges cannot start before the final run.
+                            let (last, prefix) = buf.get(..len)
+                                .and_then(|runs| runs.split_last())
+                                .unwrap_or_else(|| crate::sync::abort());
+                            floor = last.start;
+                            if !flush(prefix, &mut total) {
+                                break 'windows;
+                            }
+                            let carry = last.clone();
+                            *buf.first_mut().unwrap_or_else(|| crate::sync::abort()) = carry;
+                            len = 1;
+                        } else if ranges.len() > os::EVICT_BATCH {
+                            len /= 2;
+                            ceiling = buf.get(..len)
+                                .and_then(|runs| runs.last())
+                                .unwrap_or_else(|| crate::sync::abort())
+                                .end;
+                        }
                     }
                 }
             }
-        }
-        if ok && len > 0 {
             len = coalesce(&mut buf, len);
-            if let Some(slice) = buf.get(..len) {
-                flush(slice, &mut total, &mut max_purged_end);
+            let batch = buf.get(..len).unwrap_or_else(|| crate::sync::abort());
+            if !flush(batch, &mut total) {
+                break;
             }
-        }
-        if max_purged_end > 0 {
-            self.purged_hwm.fetch_max(max_purged_end, Ordering::Release);
+            len = 0;
+            floor = ceiling;
         }
         total
     }
@@ -737,7 +771,7 @@ impl Region {
     /// Makes `[from, from + len)` (rounded out to pages), which [`Region::purge`] may have given
     /// back in part, the process's again before it is written: macOS counts the pages back
     /// into the footprint, Windows commits them; elsewhere nothing to do. An error when the
-    /// kernel refuses (Windows' commit limit).
+    /// kernel refuses reuse on macOS or commitment on Windows.
     ///
     /// Of a sparse region ([`Region::reserve_sparse`]) counted by ranges, it is how a range
     /// becomes the owner's: any range of the reservation, page-aligned at both ends, counted to
@@ -748,9 +782,12 @@ impl Region {
     /// read zeros until written. Its owner reuses a range it does not hold: one held already
     /// would be counted twice.
     ///
+    /// Returns [`MemError::TooLarge`] if the page-rounded end of a non-sparse range
+    /// overflows, or [`MemError::Exhausted`] if sparse accounting would exceed the reservation.
+    ///
     /// # Panics
     ///
-    /// When the range passes what is committed, naming both and the region's tag: only pages
+    /// When the representable range passes what is committed, naming both and the region's tag: only pages
     /// once committed are ever purged. Of a sparse region, when the range is not page-aligned,
     /// passes the reservation, or the region is counted by its prefix ([`Region::ensure`]),
     /// naming the region.
@@ -761,8 +798,13 @@ impl Region {
         }
         let page = os::page_size();
         let start = crate::align::align_down(from, page);
-        let end =
-            crate::align::checked_align_up(from.saturating_add(len), page).unwrap_or(usize::MAX);
+        let end = from.checked_add(len)
+            .and_then(|end| crate::align::checked_align_up(end, page))
+            .ok_or(MemError::TooLarge {
+                tag: self.tag,
+                what: "the end of a reuse range",
+                wanted: usize::MAX,
+            })?;
         let committed = self.committed();
         assert!(
             end <= committed,
@@ -783,6 +825,23 @@ impl Region {
     }
 }
 
+/// A provisional reuse returns its charge on error or unwind. Eviction
+/// accumulates completed bytes here before the syscall meter can unwind.
+struct SparseRelease<'a> {
+    region: &'a Region,
+    bytes: usize,
+}
+
+impl Drop for SparseRelease<'_> {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.region.held.fetch_sub(self.bytes, Ordering::AcqRel);
+            tag::sub(self.region.tag, self.bytes);
+            tag::decommitted(self.bytes);
+        }
+    }
+}
+
 impl Region {
     /// [`Region::reuse`] of a sparse region: counts the range and makes it the process's.
     #[track_caller]
@@ -791,18 +850,28 @@ impl Region {
         if end == from {
             return Ok(());
         }
-        self.by_ranges("reusing");
-        self.held.fetch_add(len, Ordering::AcqRel);
+        let previous = self.claim_mode(RANGES, "reusing");
+        self.held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            held.checked_add(len).filter(|&sum| sum <= self.reserved)
+        }).map_err(|held| MemError::Exhausted {
+            tag: self.tag,
+            reserved: self.reserved,
+            wanted: held.saturating_add(len),
+        })?;
         tag::add(self.tag, len);
         tag::committed(len);
-        // SAFETY: `[from, end)` is page-aligned inside this live reservation (checked above),
-        // every byte of which is mapped readable and writable.
-        if let Err(os) = unsafe { os::reuse(self.at(from), len) } {
-            self.held.fetch_sub(len, Ordering::AcqRel);
-            tag::sub(self.tag, len);
-            tag::decommitted(len);
-            return Err(MemError::Commit { tag: self.tag, bytes: len, os });
+        // The first claimant owns pages that have never been evicted. They
+        // are writable already, even on Windows. Only an established range
+        // owner can encounter a reuse error, so failure never fixes the mode.
+        if previous == UNCLAIMED {
+            return Ok(());
         }
+        let mut rollback = SparseRelease { region: self, bytes: len };
+        // SAFETY: [from, end) is page-aligned inside this live sparse reservation.
+        // Reuse is idempotent if the meter unwinds after a successful syscall.
+        unsafe { os::reuse(self.at(from), len) }
+            .map_err(|os| MemError::Commit { tag: self.tag, bytes: len, os })?;
+        rollback.bytes = 0;
         Ok(())
     }
 
@@ -810,8 +879,9 @@ impl Region {
     /// region counted by ranges back to the kernel, and says how many bytes went: the store's
     /// pool evicting a batch of pages no one pins. The region's tag falls by those bytes now, as the system's own count does:
     ///
-    /// - Linux: `MADV_DONTNEED`, every 256 ranges one `process_madvise` of this process, so a
-    ///   batch costs one TLB flush. The pages read zeros when next touched.
+    /// - Linux: `MADV_DONTNEED`, up to 256 complete ranges per `process_madvise` within the
+    ///   kernel's iovec byte limit. Larger single runs use `madvise` directly. The pages
+    ///   read zeros when next touched.
     /// - macOS: `MADV_FREE_REUSABLE` per range, out of `phys_footprint` at once; their bytes are
     ///   unspecified until [`Region::reuse`] and a write.
     /// - Windows: `MEM_DECOMMIT` per range. A decommitted page faults when read, so there an
@@ -821,8 +891,8 @@ impl Region {
     /// Never plain `MADV_FREE`, which the kernel goes on counting (rule `one-memory-measure`).
     ///
     /// The ranges go in order, and the kernel's refusal stops the call: the bytes given back are
-    /// those of the ranges of a prefix of `ranges`, each whole, and the rest stay resident and
-    /// counted. That costs memory, not correctness, and the owner finds which went by summing
+    /// those of the ranges of a prefix of `ranges`, each whole. A partially advised range
+    /// stays fully counted and may be retried. The owner finds which went by summing
     /// lengths. Adjacent ranges are best merged by the owner first: a range is an `iovec`.
     ///
     /// # Errors
@@ -830,19 +900,24 @@ impl Region {
     /// [`MemError::Evict`] when this system cannot give the pages back at all, checked once per
     /// process (`os::check_evict`): on Linux a kernel without `process_madvise` of any advice
     /// for its own process. Nothing is given back then.
+    /// Returns [`MemError::TooLarge`] if the sum of the range lengths overflows.
     ///
     /// # Panics
     ///
     /// When the region is not sparse (a committed prefix is given back with
     /// [`Region::purge`] or [`Region::decommit_after`]), is counted by its prefix, a range is
-    /// not page-aligned or passes the reservation, or the ranges come to more than the region
-    /// holds; each names the region.
+    /// not page-aligned or passes the reservation, or the total fits in `usize` but exceeds
+    /// the bytes held by the region.
     ///
     /// # Safety
     ///
-    /// Nothing holds a reference into the ranges or reads them but through
-    /// [`crate::racy::copy_out`] (the pool's pins are none, its state words `Evicting`), and
-    /// each range was made the process's with [`Region::reuse`] and not given back since.
+    /// No plain reference (including `ranges`) may overlap the pages. Only on
+    /// Linux may [`crate::racy::copy_out`] race eviction. Elsewhere exclude
+    /// all access, even atomic reads, until reuse, and reinitialize before
+    /// reading as required by Darwin's `MADV_FREE_REUSABLE` contract.
+    /// For batches that pass validation,
+    /// each page must be held by this caller after [`Region::reuse`] and evicted once,
+    /// with no overlapping ranges in this batch or concurrent evictions.
     #[track_caller]
     pub unsafe fn evict(&self, ranges: &[Range<usize>]) -> Result<usize, MemError> {
         if !self.sparse {
@@ -852,11 +927,25 @@ impl Region {
                 self.tag, self.reserved,
             );
         }
-        self.by_ranges("evicting");
         let mut asked = 0usize;
         for range in ranges {
+            assert!(range.start <= range.end, "reversed eviction range {range:?} for {:?}", self.tag);
             self.checked_range(range.start, range.len(), "evicting");
-            asked += range.len();
+            asked = asked.checked_add(range.len()).ok_or(MemError::TooLarge {
+                tag: self.tag,
+                what: "a sparse eviction batch",
+                wanted: usize::MAX,
+            })?;
+        }
+        // An empty batch has no ranges to account for. Like a zero-length reuse,
+        // it must leave an untouched reservation available for prefix growth.
+        if asked == 0 {
+            return Ok(0);
+        }
+        // Only reuse can establish range accounting. An invalid eviction on
+        // an untouched reservation must leave it available for prefix use.
+        if self.sparse_mode.load(Ordering::Acquire) == PREFIX {
+            self.mixed("evicting");
         }
         let held = self.held.load(Ordering::Acquire);
         assert!(
@@ -866,17 +955,12 @@ impl Region {
             self.tag,
             self.reserved,
         );
-        if asked == 0 {
-            return Ok(0);
-        }
         os::check_evict().map_err(|os| MemError::Evict { tag: self.tag, os })?;
-        // SAFETY: each range is page-aligned inside this live sparse reservation (checked
-        // above), and the caller says nothing references or reads them but atomically.
-        let given = unsafe { os::evict(self.base, ranges) };
-        self.held.fetch_sub(given, Ordering::AcqRel);
-        tag::sub(self.tag, given);
-        tag::decommitted(given);
-        Ok(given)
+        let mut released = SparseRelease { region: self, bytes: 0 };
+        // SAFETY: checked whole pages in this live sparse reservation. The caller
+        // owns each once and excludes access except for Linux atomic reads.
+        unsafe { os::evict(self.base(), ranges, &mut released.bytes) };
+        Ok(released.bytes)
     }
 
     /// The bytes of a sparse region counted by ranges that are the process's now: what
@@ -892,7 +976,7 @@ impl Region {
         let end = from.checked_add(len).filter(|&end| end <= self.reserved);
         match end {
             Some(end) if from % page == 0 && end % page == 0 => end,
-            _ => panic!(
+            Some(_) | None => panic!(
                 "{doing} bytes {from} to {} of a sparse {:?} region of {} reserved bytes: a range \
                  must be whole pages of {page} bytes inside the reservation",
                 from.saturating_add(len),
@@ -902,13 +986,18 @@ impl Region {
         }
     }
 
-    /// Panics unless this sparse region is counted by ranges: nothing committed past what its
-    /// reservation counted (all of it on Windows, none elsewhere).
+    /// Claim a sparse accounting mode and return the mode before the claim.
     #[track_caller]
-    fn by_ranges(&self, doing: &str) {
-        let initial = if cfg!(windows) { self.reserved } else { 0 };
-        if self.committed() != initial {
-            self.mixed(doing);
+    fn claim_mode(&self, mode: u8, doing: &str) -> u8 {
+        if self.sparse_mode.load(Ordering::Acquire) == mode {
+            return mode;
+        }
+        match self.sparse_mode.compare_exchange(
+            UNCLAIMED, mode, Ordering::AcqRel, Ordering::Acquire,
+        ) {
+            Ok(previous) => previous,
+            Err(chosen) if chosen == mode => chosen,
+            Err(_) => self.mixed(doing),
         }
     }
 
@@ -935,15 +1024,6 @@ impl Drop for Region {
         let committed = *self.committed.get_mut();
         tag::sub(self.tag, committed);
         tag::decommitted(committed);
-        // SAFETY: `raw_base` and `raw_len` are this reservation's own, and the region is gone, so
-        // nothing reaches its memory.
-        unsafe {
-            os::release(os::Reservation {
-                base: self.base,
-                raw_base: self.raw_base,
-                raw_len: self.raw_len,
-            })
-        };
         tag::released(self.tag, self.reserved);
         if self.pages == Pages::Base {
             tag::base_pages_released(self.reserved);

@@ -106,7 +106,7 @@
 //! binary's read path (`read`, a folder origin, no `sign`) names no `std` at all.
 
 #![no_std]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, btreemap_alloc, register_tool, custom_inner_attributes)]
 // `#![blaze::sans_io]` in each core module; inert under rustc.
 #![register_tool(blaze)]
@@ -120,6 +120,7 @@ pub mod bundle;
 mod bundle_sketch;
 #[cfg(feature = "sign")]
 pub mod cmd;
+#[cfg(feature = "compute")]
 pub mod compute_driver;
 pub mod exec;
 pub mod expire;
@@ -170,6 +171,32 @@ pub use store_bundle::{
 pub use trust::Signer;
 pub use trust::{PublicKey, Refusal, Trusted, Why};
 pub use wire::Bounded;
+
+/// Wire lengths cover the full address space, including in const size limits.
+#[inline]
+const fn wide(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    let bytes = value.to_le_bytes();
+    #[cfg(target_pointer_width = "32")]
+    let bytes = {
+        let [a, b, c, d] = value.to_le_bytes();
+        [a, b, c, d, 0, 0, 0, 0]
+    };
+    u64::from_le_bytes(bytes)
+}
+
+/// A 32-bit wire count fits every supported target's address width.
+#[inline]
+const fn index(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    let bytes = value.to_le_bytes();
+    #[cfg(target_pointer_width = "64")]
+    let bytes = {
+        let [a, b, c, d] = value.to_le_bytes();
+        [a, b, c, d, 0, 0, 0, 0]
+    };
+    usize::from_le_bytes(bytes)
+}
 
 /// A bug planted by a test, to show the oracle catches it: only ever in this crate's tests.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

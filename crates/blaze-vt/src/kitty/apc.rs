@@ -87,10 +87,16 @@ impl<'a> Handler<'a> {
 
     /// Turn a protocol on or off (`enable`); a disabled protocol's strings are ignored.
     pub fn set_enabled(&mut self, protocol: Protocol, max_bytes: Option<MaxBytes>) {
-        match protocol {
-            Protocol::Kitty => self.opts.kitty = max_bytes,
-            Protocol::Glyph => self.opts.glyph = max_bytes,
+        // A parser already holds its original cap. Do not let an in-flight
+        // command finish under a revoked or reduced allowance.
+        let (limit, active) = match protocol {
+            Protocol::Kitty => (&mut self.opts.kitty, matches!(self.state, State::Kitty(_))),
+            Protocol::Glyph => (&mut self.opts.glyph, matches!(self.state, State::Glyph(_))),
+        };
+        if active && limit.is_some_and(|old| max_bytes.map_or(true, |new| new.0 < old.0)) {
+            self.state = State::Ignore(Dropped::Unrecognized);
         }
+        *limit = max_bytes;
     }
 
     /// `ESC _` was seen: a new string begins, dropping any unfinished one.
@@ -111,17 +117,19 @@ impl<'a> Handler<'a> {
                     }
                 }
                 if byte == b';' {
-                    self.state = match (&buf[..*len] == b"25a1", self.opts.glyph) {
+                    self.state = match (*len == buf.len() && *buf == *b"25a1", self.opts.glyph) {
                         (true, Some(max)) => State::Glyph(glyph::Parser::new(max.0, self.alloc)),
-                        _ => State::Ignore(Dropped::Unrecognized),
+                        (false, Some(_)) | (false, None) | (true, None) => {
+                            State::Ignore(Dropped::Unrecognized)
+                        },
                     };
                     return;
                 }
-                if *len >= buf.len() {
+                let Some(slot) = buf.get_mut(*len) else {
                     self.state = State::Ignore(Dropped::Unrecognized);
                     return;
-                }
-                buf[*len] = byte;
+                };
+                *slot = byte;
                 *len += 1;
             }
             State::Kitty(p) => {
@@ -281,7 +289,7 @@ impl<'a> Apc<'a> {
                     Dropped::Kitty(_) => &mut self.stats.kitty_errors,
                     Dropped::Glyph(_) => &mut self.stats.glyph_errors,
                 };
-                *n += 1;
+                *n = n.saturating_add(1);
                 ApcOutcome::default()
             }
             Ok(ApcCommand::Kitty(cmd)) => {
@@ -298,7 +306,7 @@ impl<'a> Apc<'a> {
                 }
                 let reply = glyph::execute(&mut self.glossary, &req, self.alloc);
                 if reply.is_none() {
-                    self.stats.glyph_unanswered += 1;
+                    self.stats.glyph_unanswered = self.stats.glyph_unanswered.saturating_add(1);
                 }
                 ApcOutcome { reply: reply.map(Reply::Glyph), cursor: None, waits_on_host: false }
             }
@@ -508,6 +516,15 @@ mod tests {
     }
 
     #[test]
+    fn disable_cancels_an_in_flight_command() {
+        let mut h = handler();
+        h.start();
+        h.feed_slice(b"Ga=d,d=A");
+        h.set_enabled(Protocol::Kitty, None);
+        assert_eq!(h.end().err(), Some(Dropped::Unrecognized));
+    }
+
+    #[test]
     fn not_started_and_restart() {
         let mut h = handler();
         assert_eq!(h.end().err(), Some(Dropped::NotStarted));
@@ -607,7 +624,8 @@ mod tests {
             split.start();
             let mut rest = s;
             while !rest.is_empty() {
-                let n = 1 + tape.below(rest.len() as u64, "split") as usize;
+                let len = u64::try_from(rest.len()).expect("input length fits u64");
+                let n = 1 + usize::try_from(tape.below(len, "split")).expect("split fits input");
                 let (head, tail) = rest.split_at(n);
                 if tape.coin("slice or bytes") {
                     split.feed_slice(head);

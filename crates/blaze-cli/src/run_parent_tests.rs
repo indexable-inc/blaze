@@ -27,7 +27,17 @@ use bstd::io::{Io, Limits, SimWorld};
 use bstd::mem::TASK_FRAME;
 use bstd::test::BUDGET;
 
-use super::*;
+use super::{
+    Alloc, BodyIds, Builder, Built, ByHash, COLD_DEPTH2_MAX_TEXT_BYTES, COLD_PREFETCH_FANOUT,
+    COLD_SPEC_MAX_TEXT_BYTES, CapScratch, CapVec, CodeBuilder, CodeKey, CodeRefusal, CodeStore,
+    CodeSymbol, Codes, Datum, Down, EntryError, ExecutedSym, Exit, Folder, Form, Front, Gate, Isa,
+    ItemKey, Kept, Lazy, List, ListHeld, Met, Needed, Needs, NotRunnable, OptOverride, Os,
+    OverflowChecks, ParentError, PgoWeights, PooledJob, PooledLookup, Publication, RecordId,
+    Resolve, Resolved, Row, RunError, Runnable, Sent, Settings, Slot, SpecGroup, SpecialMade,
+    SpeculatedSym, Start, StartHead, Symbol, Tally, Tier, TierName, TodayGroup, TodayRows, Up,
+    VerifiedRecordBytes, WireOut, ahead_of, ahead_of_closed, cold_spec_limit, content_key, split,
+    start_list, status_of, wire_out,
+};
 use crate::run_ids::{Checked, Missing};
 use crate::start_list::Line;
 use crate::store::plain_place::{Facts, config, open};
@@ -297,7 +307,7 @@ fn for_each_toy_named(entry: &[u8], mut f: impl FnMut(Symbol)) {
             at += 20;
             continue;
         }
-        at += 20 + len as usize;
+        at += 20 + bstd::int::idx(len);
     }
 }
 
@@ -313,7 +323,7 @@ fn for_each_toy_vtable(entry: &[u8], mut f: impl FnMut(u128) -> Result<(), Paren
         }
         at += match len {
             u32::MAX | TLS_ROW | VT_ROW => 20,
-            len => 20 + len as usize,
+            len => 20 + bstd::int::idx(len),
         };
     }
     Ok(())
@@ -463,7 +473,7 @@ impl Make for ToyMaker<'_> {
             for &callee in callees.iter() {
                 let name = name_of(callee);
                 entry.extend_from_slice(&callee.to_le_bytes());
-                entry.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                entry.extend_from_slice(&u32::try_from(name.len()).expect("fixture length").to_le_bytes());
                 entry.extend_from_slice(&name);
             }
             static_rows(tabled.0, |bytes| entry.extend_from_slice(bytes));
@@ -522,7 +532,7 @@ impl Form for ToyForm {
                 at += 20;
                 continue;
             }
-            let len = len as usize;
+            let len = bstd::int::idx(len);
             out.push(ItemKey(u128::from_le_bytes(wide)), &entry[at + 20..at + 20 + len]);
             at += 20 + len;
         }
@@ -704,7 +714,7 @@ fn an_absent_workspace_body_is_refused_and_an_unknown_symbol_is_unknown() {
     let (calls, starts) = (Cell::new(0), Cell::new(0));
     let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: false, root: MAIN }, &mut folder, &mut store, builder(), alloc);
     match lazy.resolve(&symbol_of(MAIN)) {
-        Err(ParentError::NotChecked { function, symbol, why }) => {
+        Err(ParentError::NotChecked { function, path: None, symbol, why }) => {
             assert_eq!((function, symbol, why), (ItemKey(MAIN), symbol_of(MAIN).0, NotRunnable::Checked(Checked::Absent(Missing::NoRecord))));
         }
         other => panic!("an unchecked body was answered: {other:?}"),
@@ -1082,7 +1092,16 @@ pub(super) fn statics_before_publish(bytes: &[u8], folder: &ToyFolder) -> Result
                 }
                 published += 1;
             }
-            _ => {}
+            Down::Declare { .. }
+            | Down::Failed { .. }
+            | Down::Personality { .. }
+            | Down::Native { .. }
+            | Down::Hooks { .. }
+            | Down::Promote { .. }
+            | Down::Bytes { .. }
+            | Down::SlotSig { .. }
+            | Down::PatchSlot { .. }
+            | Down::UpdateBlob { .. } => {}
         }
         at += len;
     }
@@ -1254,10 +1273,21 @@ fn a_record_naming_a_vtable_stands_on_its_datum() {
     let mut sent = Covariant::new(CapVec::new(), alloc);
     let mut at = 0;
     while let Some((item, len)) = split(&out[at..]).expect("the frames") {
-        match Down::decode(item).expect("a message") {
-            (_, Down::Declare { pairs }) => assert!(pairs.iter().any(|it| it.symbol == symbol_of(LEAF)), "the method word's instance was not declared: {said:?}"),
-            (_, Down::Data { data }) => with alloc = alloc { sent.extend_from_iter(data.iter().map(|it| (it.symbol, it.record))) },
-            _ => {}
+        match Down::decode(item).expect("a message").1 {
+            Down::Declare { pairs } => assert!(pairs.iter().any(|it| it.symbol == symbol_of(LEAF)), "the method word's instance was not declared: {said:?}"),
+            Down::Data { data } => with alloc = alloc { sent.extend_from_iter(data.iter().map(|it| (it.symbol, it.record))) },
+            Down::Publish { .. }
+            | Down::Positioned { .. }
+            | Down::Failed { .. }
+            | Down::Personality { .. }
+            | Down::Native { .. }
+            | Down::ThreadLocals { .. }
+            | Down::Hooks { .. }
+            | Down::Promote { .. }
+            | Down::Bytes { .. }
+            | Down::SlotSig { .. }
+            | Down::PatchSlot { .. }
+            | Down::UpdateBlob { .. } => {}
         }
         at += len;
     }
@@ -1711,7 +1741,16 @@ fn publish_precomputed_emits_bytes_declare_data_publish_and_answers_later_needs_
             Down::Declare { .. } => "Declare",
             Down::Data { .. } => "Data",
             Down::Publish { .. } => "Publish",
-            _ => "Other",
+            Down::Positioned { .. }
+            | Down::Failed { .. }
+            | Down::Personality { .. }
+            | Down::Native { .. }
+            | Down::ThreadLocals { .. }
+            | Down::Hooks { .. }
+            | Down::Promote { .. }
+            | Down::SlotSig { .. }
+            | Down::PatchSlot { .. }
+            | Down::UpdateBlob { .. } => "Other",
         };
         with alloc = alloc { seen.push(kind); }
         rest = &rest[len..];
@@ -1965,7 +2004,7 @@ fn begin_pooled_demand_unknown_symbol_settles_promptly_after_in_flight_window_dr
     let unknown_sym = Symbol([0xFE; 32]);
     let first_wait = match must_ok(lazy.begin_pooled_demand(&unknown_sym, shared), "probe unknown 1") {
         PooledLookup::AlreadyInFlight { waiting_on } => waiting_on,
-        _ => panic!("expected AlreadyInFlight while in_flight is non-empty"),
+        PooledLookup::Ready | PooledLookup::Unknown | PooledLookup::Begun(_) => panic!("expected AlreadyInFlight while in_flight is non-empty"),
     };
 
     // Finish `first_wait` cleanly so its row transitions `How::Making -> How::Done`.
@@ -1993,7 +2032,7 @@ fn begin_pooled_demand_unknown_symbol_settles_promptly_after_in_flight_window_dr
     // Next probe waits on `second_sym` (still in the original in-flight window).
     let second_wait = match must_ok(lazy.begin_pooled_demand(&unknown_sym, shared), "probe unknown 2") {
         PooledLookup::AlreadyInFlight { waiting_on } => waiting_on,
-        _ => panic!("expected AlreadyInFlight on remaining original in-flight job"),
+        PooledLookup::Ready | PooledLookup::Unknown | PooledLookup::Begun(_) => panic!("expected AlreadyInFlight on remaining original in-flight job"),
     };
     assert_eq!(second_wait, second_sym);
 
@@ -2211,7 +2250,7 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
             let mut at = 0;
             while at + 20 <= entry.len() {
                 let item = u128::from_le_bytes(entry[at..at + 16].try_into().expect("item"));
-                let len = u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")) as usize;
+                let len = bstd::int::idx(u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")));
                 let name = &entry[at + 20..at + 20 + len];
                 out.push(ItemKey(item), name);
                 at += 20 + len;
@@ -2276,10 +2315,10 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
             with alloc = entry.get().1 {
                 if tabled.0 == FAN_ROOT {
                     for i in 0..FAN_COUNT {
-                        let callee = FAN_BASE + (i as u128);
+                        let callee = FAN_BASE + bstd::int::Cast::<usize, u128>::widen(i);
                         let n = fan_name(callee);
                         entry.extend_from_slice(&callee.to_le_bytes());
-                        entry.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                        entry.extend_from_slice(&u32::try_from(n.len()).expect("fixture length").to_le_bytes());
                         entry.extend_from_slice(&n);
                     }
                 }
@@ -2355,8 +2394,8 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         let mut pgo: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
         for i in 0..FAN_COUNT {
             pgo.insert(
-                fan_sym(FAN_BASE + (i as u128)).0,
-                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + (i as u64),
+                fan_sym(FAN_BASE + bstd::int::Cast::<usize, u128>::widen(i)).0,
+                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + bstd::int::Cast::<usize, u64>::widen(i),
             );
         }
         let mut callees = Covariant::new(CapVec::new(), alloc);
@@ -2368,6 +2407,32 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         assert_eq!(callees.len(), FAN_COUNT, "hot PGO-weighted spec_limit=24 must prefetch all 24 callees (past old cap of 16)");
         assert_eq!(lazy.in_flight_len(), FAN_COUNT);
         lazy.withdraw_all_in_flight().expect("withdraw");
+
+        // Only half a deeper hop fits before cumulative credit runs out.
+        // Return its rows to Waiting so restarting from edge zero would duplicate them.
+        let mut wave = crate::code_pool::ReachableWave::for_run(false, alloc).expect("cold wave");
+        wave.ready(root_sym.0, 1);
+        let cold = crate::code_pool::ReachableRoots(None);
+        let half = COLD_PREFETCH_FANOUT / 2;
+        let limit = FAN_COUNT + half;
+        callees.clear();
+        for pass in 0..2 {
+            let (parent, depth) = wave.next_parent(limit).expect("remaining edges");
+            assert_eq!((parent, depth), (root_sym.0, 2));
+            lazy.prefetch_wave(parent, depth, &cold, limit, shared, None, &mut wave, &mut callees, &mut cached_ready);
+            assert_eq!(callees.len(), (pass + 1) * half);
+            assert_eq!(lazy.tally().wave_resumed_jobs, pass * half);
+            lazy.withdraw_all_in_flight().expect("release wave permits");
+            if pass == 0 {
+                assert!(!lazy.can_prefetch_wave(limit));
+                for _ in 0..half {
+                    lazy.note_executed_speculative();
+                }
+            }
+        }
+        assert_eq!(wave.next_parent(limit), None, "resume must preserve deeper-hop fanout");
+        let unique: BTreeSet<_> = callees.iter().map(|(job, _)| job.symbol).collect();
+        assert_eq!(unique.len(), COLD_PREFETCH_FANOUT);
     }
 
     // 2. Now `FAN_ROOT` is cached in `store`: test `prewarm_pgo_frontier` with `prior_symbols = None`
@@ -2379,7 +2444,7 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         let mut pgo: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
         pgo.insert(fan_sym(FAN_ROOT).0, 5000);
         for i in 0..FAN_COUNT {
-            pgo.insert(fan_sym(FAN_BASE + (i as u128)).0, (i as u64) + 10);
+            pgo.insert(fan_sym(FAN_BASE + bstd::int::Cast::<usize, u128>::widen(i)).0, bstd::int::Cast::<usize, u64>::widen(i) + 10);
         }
         let mut jobs = Covariant::new(CapVec::new(), alloc);
         let mut cached_ready = Covariant::new(CapVec::new(), alloc);
@@ -2388,8 +2453,8 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         assert_eq!(cached_ready[0].0, fan_sym(FAN_ROOT).0);
         assert_eq!(enqueued, 20, "spec_limit=20 must enqueue 20 speculative jobs (> 16)");
         assert_eq!(jobs.len(), 20);
-        assert_eq!(jobs[0].1, (FAN_COUNT as u64 - 1) + 10, "highest-weight callee must be scheduled first");
-        assert_eq!(jobs[19].1, (FAN_COUNT as u64 - 20) + 10, "20th callee must match exact top-20 cutoff");
+        assert_eq!(jobs[0].1, (bstd::int::Cast::<usize, u64>::widen(FAN_COUNT) - 1) + 10, "highest-weight callee must be scheduled first");
+        assert_eq!(jobs[19].1, (bstd::int::Cast::<usize, u64>::widen(FAN_COUNT) - 20) + 10, "20th callee must match exact top-20 cutoff");
         for pair in jobs.as_slice().windows(2) {
             assert!(pair[0].1 >= pair[1].1, "enqueued jobs must be in non-increasing weight order");
         }
@@ -2434,7 +2499,7 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
                 let mut at = 0;
                 while at + 20 <= entry.len() {
                     let item = u128::from_le_bytes(entry[at..at + 16].try_into().expect("item"));
-                    let len = u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")) as usize;
+                    let len = bstd::int::idx(u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")));
                     out.push(ItemKey(item), &entry[at + 20..at + 20 + len]);
                     at += 20 + len;
                 }
@@ -2477,7 +2542,7 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
                     let push_callee = |c: u128, buf: &mut CapVec<u8>| {
                         let n = name_of(c);
                         buf.extend_from_slice(&c.to_le_bytes());
-                        buf.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(&u32::try_from(n.len()).expect("fixture length").to_le_bytes());
                         buf.extend_from_slice(&n);
                     };
                     match tabled.0 {
@@ -2679,7 +2744,7 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
             let mut at = 0;
             while at + 20 <= entry.len() {
                 let item = u128::from_le_bytes(entry[at..at + 16].try_into().expect("item"));
-                let len = u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")) as usize;
+                let len = bstd::int::idx(u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")));
                 let name = &entry[at + 20..at + 20 + len];
                 out.push(ItemKey(item), name);
                 at += 20 + len;
@@ -2744,18 +2809,18 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
             with alloc = entry.get().1 {
                 if tabled.0 == ROOT {
                     for i in 0..TOTAL_CALLEES {
-                        let callee = BASE + (i as u128);
+                        let callee = BASE + bstd::int::Cast::<usize, u128>::widen(i);
                         let n = name_of(callee);
                         entry.extend_from_slice(&callee.to_le_bytes());
-                        entry.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                        entry.extend_from_slice(&u32::try_from(n.len()).expect("fixture length").to_le_bytes());
                         entry.extend_from_slice(&n);
                     }
                 } else if tabled.0 == SECOND_ROOT {
                     for i in 0..4usize {
-                        let callee = SECOND_BASE + (i as u128);
+                        let callee = SECOND_BASE + bstd::int::Cast::<usize, u128>::widen(i);
                         let n = name_of(callee);
                         entry.extend_from_slice(&callee.to_le_bytes());
-                        entry.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                        entry.extend_from_slice(&u32::try_from(n.len()).expect("fixture length").to_le_bytes());
                         entry.extend_from_slice(&n);
                     }
                 }
@@ -2918,8 +2983,8 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         pgo.insert(symbol_of(BASE + 1).0, 100);
         for i in 2..TOTAL_CALLEES {
             pgo.insert(
-                symbol_of(BASE + (i as u128)).0,
-                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + (i as u64) * 100,
+                symbol_of(BASE + bstd::int::Cast::<usize, u128>::widen(i)).0,
+                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + bstd::int::Cast::<usize, u64>::widen(i) * 100,
             );
         }
 
@@ -3061,11 +3126,11 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     let lent = open(Sim::new(52, Faults::default()), cfg, alloc).expect("open opt store");
     let isa = builder().isa;
     let machine = portable_opt_machine(isa);
-    let producer = crate::producers::lto_producer_id(&builder());
+    let producer = crate::producers::lto_producer_id(&builder()).expect("LTO producer");
     let (calls, starts) = (Cell::new(0), Cell::new(0));
     let front = |id| TierUpFront::new(ToyFront { calls: &calls, starts: &starts, clean: true, root: A }, &lent, isa, machine, id, alloc);
     let mut store = MemoryStore::new_in(alloc);
-    let declare_call = |code: &mut Emitted<'_>, target| {
+    let declare_call = |code: &mut Emitted<'_>, target| with alloc = alloc {
         code.relro.resize(8, 0);
         let symbol = CodeSymbol(symbol_of(target).0);
         code.targets.push(Target { space: Space::Func, symbol });
@@ -3073,7 +3138,7 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
         code.declared.push(DeclaredRow { symbol, kind: DeclaredKind::Instance, item: target, at: 0, len: 20 });
         code.text.extend_from_slice(&name_of(target));
     };
-    let mut baseline = |item, instruction: u32| {
+    let mut baseline = |item, instruction: u32| with alloc = alloc {
         let mut code = Emitted::new_in(alloc);
         code.code.extend_from_slice(&instruction.to_le_bytes());
         code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
@@ -3082,11 +3147,10 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
         } else if item == D {
             declare_call(&mut code, SHOUT);
         }
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        record::encode(&record::seal(code).expect("baseline"), &mut bytes);
-        let key = CodeKey(blaze_ids::ContentId::of("startup test baseline", &bytes));
-        store.put(CodeClass::Program, key, &bytes).expect("put baseline");
-        Row { symbol: symbol_of(item), key, record: RecordId(blaze_blake3::hash(&bytes)) }
+        let bytes = record::encoded(&record::seal(code).expect("baseline"), alloc);
+        let key = CodeKey(blaze_ids::ContentId::of("startup test baseline", bytes.as_slice()));
+        store.put(CodeClass::Program, key, bytes.as_slice()).expect("put baseline");
+        Row { symbol: symbol_of(item), key, record: RecordId(blaze_blake3::hash(bytes.as_slice())) }
     };
     let a = baseline(A, 0xd280_0020);
     let b = baseline(B, 0xd280_0040);
@@ -3101,17 +3165,16 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     // D declares SHOUT in its baseline. C's opt-only LEAF edge must fail.
     for (row, target) in [(a, B), (b, A), (c, LEAF), (d, SHOUT), (changed_b, A)] {
         let mut code = Emitted::new_in(alloc);
-        code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        with alloc = alloc { code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); }
         declare_call(&mut code, target);
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        record::encode(&record::seal(code).expect("optimized function"), &mut bytes);
+        let bytes = record::encoded(&record::seal(code).expect("optimized function"), alloc);
         let deps = [(b.symbol.0, [0x55; 32])];
         assert!(save_opt_cas_with_inlined(
-            &lent, row.symbol.0, row.key.0.0, isa, machine.features, producer, &bytes,
+            &lent, row.symbol.0, row.key.0.0, isa, machine.features, producer, bytes.as_slice(),
             if row == a { &deps } else { &[] },
             |sym| (*sym == b.symbol.0).then_some(b.key.0.0), &mut roots, alloc,
         ).expect("save opt"));
-        optimized.insert(row.key.0.0, RecordId(blaze_blake3::hash(&bytes)));
+        optimized.insert(row.key.0.0, RecordId(blaze_blake3::hash(bytes.as_slice())));
     }
     assert_eq!(roots.len(), 6, "five code pointers and the BZSI manifest");
     // Only A and D executed. A needs B's inline proof and a call slot.
@@ -3248,13 +3311,14 @@ fn cached_opt_records_wait_for_static_data_on_demand_and_replay() {
     let (calls, starts) = (Cell::new(0), Cell::new(0));
 
     let mut opt = Emitted::new_in(alloc);
-    opt.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-    opt.relro.extend_from_slice(&[0; 8]);
-    let target = opt.target(Target { space: Space::Static, symbol: blaze_ladder::symbols::static_symbol(ItemKey(T)) });
-    opt.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target, addend: 0 });
+    with alloc = alloc {
+        opt.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        opt.relro.extend_from_slice(&[0; 8]);
+        let target = opt.target(Target { space: Space::Static, symbol: blaze_ladder::symbols::static_symbol(ItemKey(T)) });
+        opt.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target, addend: 0 });
+    }
     record::declare(&mut opt, &BasicDeclares).expect("declare opt static");
-    let mut opt_bytes = blaze_own::Vec::new_in(alloc);
-    record::encode(&record::seal(opt).expect("seal opt static"), &mut opt_bytes);
+    let opt_bytes = record::encoded(&record::seal(opt).expect("seal opt static"), alloc);
     let opt_id = RecordId(blaze_blake3::hash(opt_bytes.as_slice()));
 
     let front = || OptFront {
@@ -3347,19 +3411,18 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
 
     // 2. Provide real sealed opt `CodeRecord`s for BOTH position-free `MAIN` AND positioned `B`
     //    (with a `Position` row resolved via `for_publication`); leave `A` without opt.
-    let opt_main_bytes = {
+    let opt_main_bytes = with alloc = alloc {
         let mut rec = blaze_tier::record::Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let mut out = blaze_own::Vec::new_in(alloc);
-        blaze_tier::record::encode(&blaze_tier::record::seal(rec).expect("seal main opt"), &mut out);
+        let out = blaze_tier::record::encoded(&blaze_tier::record::seal(rec).expect("seal main opt"), alloc);
         out.as_slice().to_vec()
     };
     let opt_main_id = RecordId(blaze_blake3::hash(&opt_main_bytes));
     assert_ne!(opt_main_id, main_row.record, "opt record id must differ from canonical -O0 id");
 
     let opt_b_values = [99u32.to_le_bytes()].concat();
-    let opt_b_bytes = {
+    let opt_b_bytes = with alloc = alloc {
         let mut rec = blaze_tier::record::Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0100u32.to_le_bytes()); // mov x0, #8
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
@@ -3371,8 +3434,7 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
             site: 1,
             field: blaze_code::record::PositionField::Line,
         });
-        let mut out = blaze_own::Vec::new_in(alloc);
-        blaze_tier::record::encode(&blaze_tier::record::seal(rec).expect("seal positioned b opt"), &mut out);
+        let out = blaze_tier::record::encoded(&blaze_tier::record::seal(rec).expect("seal positioned b opt"), alloc);
         out.as_slice().to_vec()
     };
     let opt_b_id = RecordId(blaze_blake3::hash(&opt_b_bytes));
@@ -3421,7 +3483,17 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
             }
             Down::Publish { slot, record, .. } => published.push((slot, record)),
             Down::Positioned { slot, record, values, .. } => positioned.push((slot, record, values.to_vec())),
-            _ => {}
+            Down::Declare { .. }
+            | Down::Failed { .. }
+            | Down::Personality { .. }
+            | Down::Native { .. }
+            | Down::Data { .. }
+            | Down::ThreadLocals { .. }
+            | Down::Hooks { .. }
+            | Down::Promote { .. }
+            | Down::SlotSig { .. }
+            | Down::PatchSlot { .. }
+            | Down::UpdateBlob { .. } => {}
         }
         at += len;
     }
@@ -3747,7 +3819,7 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
             .iter()
             .filter_map(|l| match l {
                 Line::Code(r) => Some(r.symbol.0),
-                _ => None,
+                Line::Datum(_) | Line::Named(_) | Line::Values(_) => None,
             })
             .collect();
         assert_eq!(

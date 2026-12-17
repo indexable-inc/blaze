@@ -11,11 +11,12 @@
 //!
 //! A sans-IO core: [`Marks::new`] builds every mark into its owner's allocator (the renderer, which uploads the buffers,
 //! and the painter, which places marks), with a scratch allocator for the parse.
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, cap, replace_linear};
 use blaze_text::{Put, Show, Shown, Writes};
 
-use crate::slug::{self, Outline, PathBuilder, Quad};
-use crate::vector::{PathError, Seg};
+use crate::numeric::to_f32;
+use crate::slug::{self, Contours, Outline, PathBuilder};
+use crate::vector::{PathError, Scratch, Seg};
 
 /// The vendored marks: name, then the SVG file (a 24 by 24 viewBox, as Simple Icons draws every mark).
 const SOURCES: &[(&str, &str)] = &[
@@ -81,10 +82,18 @@ impl core::fmt::Display for MarkError {
 
 /// Every vendored mark, parsed and packed: the buffers the glyph pipeline reads, and each mark's place in them.
 pub struct Marks<'a> {
-    pub names: Vec<&'static str, Alloc<'a>>,
-    pub marks: Vec<Mark, Alloc<'a>>,
-    pub curves: Vec<[f32; 4], Alloc<'a>>,
-    pub bands: Vec<u32, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    pub(crate) marks: cap::Vec<Mark>,
+    pub(crate) curves: cap::Vec<[f32; 4]>,
+    pub(crate) bands: cap::Vec<u32>,
+}
+
+impl Drop for Marks<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.marks, cap::Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.curves, cap::Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.bands, cap::Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> Marks<'a> {
@@ -94,10 +103,10 @@ impl<'a> Marks<'a> {
     /// A vendored SVG that does not load, named ([`MarkError`]); the tests hold that none does.
     pub fn new(alloc: Alloc<'a>, scratch: Alloc<'_>) -> Result<Self, MarkError> {
         let mut out = Marks {
-            names: Vec::with_capacity_in(SOURCES.len(), alloc),
-            marks: Vec::with_capacity_in(SOURCES.len(), alloc),
-            curves: Vec::new_in(alloc),
-            bands: Vec::new_in(alloc),
+            alloc,
+            marks: with alloc = alloc { cap::Vec::with_capacity(SOURCES.len()) },
+            curves: cap::Vec::new(),
+            bands: cap::Vec::new(),
         };
         for &(name, svg) in SOURCES {
             let fail = |why| MarkError { name, why };
@@ -105,9 +114,12 @@ impl<'a> Marks<'a> {
             let contours = parse(d, scratch).map_err(|e| fail(MarkWhy::Path(e)))?;
             let o = Outline::new(contours, scratch).ok_or(fail(MarkWhy::DrawsNothing))?;
             let (centroid, spread) = ink(&o, scratch);
-            let p = slug::pack_into(&o, &mut out.curves, &mut out.bands, scratch);
-            out.names.push(name);
-            out.marks.push(Mark { bbox: p.bbox, band: p.band, gdata: p.gdata, centroid, spread });
+            let p = slug::pack_into(&o, &mut out.curves, &mut out.bands, alloc, scratch);
+            if p.bbox == [0.0; 4] {
+                return Err(fail(MarkWhy::DrawsNothing));
+            }
+            let mark = Mark { bbox: p.bbox, band: p.band, gdata: p.gdata, centroid, spread };
+            with alloc = alloc { out.marks.push(mark); }
         }
         Ok(out)
     }
@@ -115,7 +127,7 @@ impl<'a> Marks<'a> {
     /// The mark called `name`.
     #[must_use]
     pub fn mark(&self, name: &str) -> Option<&Mark> {
-        self.names.iter().position(|n| *n == name).map(|i| &self.marks[i])
+        SOURCES.iter().position(|(n, _)| *n == name).and_then(|i| self.marks.as_slice().get(i))
     }
 }
 
@@ -127,55 +139,55 @@ pub fn place(m: &Mark, x: f32, y: f32, side: f32) -> ([f32; 4], [f32; 4]) {
     let s = ((side * SPREAD / m.spread.max(1e-6)) * (side * FILL / long))
         .sqrt()
         .min(side * MAX_FILL / long);
-    let c = [((x0 + x1) * 0.5 + m.centroid[0]) * 0.5, ((y0 + y1) * 0.5 + m.centroid[1]) * 0.5];
+    let [mx, my] = m.centroid;
+    let (mid_x, mid_y) = (((x0 + x1) * 0.5 + mx) * 0.5, ((y0 + y1) * 0.5 + my) * 0.5);
     let (cx, cy) = (x + side * 0.5, y + side * 0.5);
-    let rect = [cx + (x0 - c[0]) * s, cy - (y1 - c[1]) * s, (x1 - x0) * s, (y1 - y0) * s];
+    let rect = [cx + (x0 - mid_x) * s, cy - (y1 - mid_y) * s, (x1 - x0) * s, (y1 - y0) * s];
     (rect, [x0, y1, x1, y0])
 }
 
 /// The `d` of an SVG's first `<path>`.
 fn path_data(svg: &str) -> Option<&str> {
-    let at = svg.find("<path")?;
-    let rest = &svg[at..];
-    let d = rest.find(" d=\"")? + 4;
-    let end = rest[d..].find('"')?;
-    Some(&rest[d..d + end])
+    let (_, rest) = svg.split_once("<path")?;
+    let (_, data) = rest.split_once(" d=\"")?;
+    Some(data.split_once('"')?.0)
 }
 
 /// The covered area's centroid and RMS radius about it (ems), sampled on a grid over the bounds with the nonzero rule;
 /// the edges are cut in `scratch`.
 fn ink(o: &Outline<'_>, scratch: Alloc<'_>) -> ([f32; 2], f32) {
-    const N: usize = 128;
-    let mut segs: Vec<([f32; 2], [f32; 2]), Alloc<'_>> = Vec::with_capacity_in(o.curves.len() * 8, scratch);
-    segs.extend(o.curves.iter().flat_map(|q| (0..8).map(move |i| (q.at(i as f32 / 8.0), q.at((i + 1) as f32 / 8.0)))));
+    const N: u16 = 128;
+    let mut segs = Scratch::with_capacity(o.curves.len().min(4096) * 8, scratch);
+    segs.extend_from_iter(o.curves.iter().flat_map(|q| (0u8..8).map(move |i| (q.at(f32::from(i) / 8.0), q.at(f32::from(i + 1) / 8.0)))));
     let [x0, y0, x1, y1] = o.bbox;
-    let (dx, dy) = ((x1 - x0) / N as f32, (y1 - y0) / N as f32);
+    let (dx, dy) = ((x1 - x0) / f32::from(N), (y1 - y0) / f32::from(N));
     // The covered cells' count, the sum of their centres and of their squares: the centroid and spread from sums alone.
-    let (mut n, mut sum, mut sq) = (0usize, [0.0f64; 2], 0.0f64);
+    let (mut n, mut sx, mut sy, mut sq) = (0u32, 0.0f64, 0.0f64, 0.0f64);
     for j in 0..N {
-        let py = y0 + (j as f32 + 0.5) * dy;
+        let py = y0 + (f32::from(j) + 0.5) * dy;
         for i in 0..N {
-            let px = x0 + (i as f32 + 0.5) * dx;
-            let mut wind = 0i32;
-            for &(a, b) in segs.iter() {
-                if (a[1] <= py) != (b[1] <= py) {
-                    let t = (py - a[1]) / (b[1] - a[1]);
-                    if a[0] + t * (b[0] - a[0]) > px {
-                        wind += if b[1] > a[1] { 1 } else { -1 };
+            let px = x0 + (f32::from(i) + 0.5) * dx;
+            let mut wind = 0isize;
+            for &([ax, ay], [bx, by]) in segs.iter() {
+                if (ay <= py) != (by <= py) {
+                    let t = (py - ay) / (by - ay);
+                    if ax + t * (bx - ax) > px {
+                        wind += if by > ay { 1 } else { -1 };
                     }
                 }
             }
             if wind != 0 {
                 n += 1;
-                sum = [sum[0] + f64::from(px), sum[1] + f64::from(py)];
+                sx += f64::from(px);
+                sy += f64::from(py);
                 sq += f64::from(px) * f64::from(px) + f64::from(py) * f64::from(py);
             }
         }
     }
-    let count = n.max(1) as f64;
-    let c = [sum[0] / count, sum[1] / count];
-    let r2 = (sq / count - (c[0] * c[0] + c[1] * c[1])).max(0.0);
-    ([c[0] as f32, c[1] as f32], r2.sqrt() as f32)
+    let count = f64::from(n.max(1));
+    let (cx, cy) = (sx / count, sy / count);
+    let r2 = (sq / count - (cx * cx + cy * cy)).max(0.0);
+    ([to_f32(cx), to_f32(cy)], to_f32(r2.sqrt()))
 }
 
 /// SVG path data `d` (viewBox units, y down) as closed contours of quadratics in ems (y up: the viewBox's foot is 0),
@@ -183,18 +195,19 @@ fn ink(o: &Outline<'_>, scratch: Alloc<'_>) -> ([f32; 2], f32) {
 ///
 /// # Errors
 /// The path data does not read ([`PathError`]).
-pub fn parse<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Vec<Quad, Alloc<'a>>, Alloc<'a>>, PathError> {
+pub fn parse<'a>(d: &str, alloc: Alloc<'a>) -> Result<Contours<'a>, PathError> {
     let mut pb = PathBuilder::new_in(alloc);
-    let em = |p: [f64; 2]| [p[0] / VIEW, (VIEW - p[1]) / VIEW];
-    for s in crate::vector::segments(d, alloc)?.iter() {
-        match *s {
+    let em = |[x, y]: [f64; 2]| [x / VIEW, (VIEW - y) / VIEW];
+    crate::vector::read_segments(d, |s| {
+        match s {
             Seg::Move(p) => pb.move_to(em(p)),
             Seg::Line(p) => pb.line_to(em(p)),
             Seg::Quad(c, p) => pb.quad_to(em(c), em(p)),
             Seg::Cubic(c1, c2, p) => pb.cubic_to(em(c1), em(c2), em(p)),
             Seg::Close => pb.close(),
         }
-    }
+        Ok(())
+    })?;
     Ok(pb.finish())
 }
 
@@ -206,25 +219,30 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
-    fn area(d: &str) -> f64 {
-        parse(d, alloc()).unwrap().iter().map(|c| slug::signed_area(c)).sum::<f64>() * VIEW * VIEW
+    fn area(d: &str) -> Result<f64, PathError> {
+        Ok(parse(d, alloc())?.as_slice().iter().map(|c| slug::signed_area(c.as_slice())).sum::<f64>() * VIEW * VIEW)
     }
 
     #[test]
-    fn path_data_parses_every_command_absolute_and_relative() {
+    fn path_data_parses_every_command_absolute_and_relative() -> Result<(), PathError> {
         // A 10 square, absolute (H V Z) and relative (h v z, packed numbers): same area either way.
-        assert!((area("M2 2H12V12H2Z").abs() - 100.0).abs() < 1e-3);
-        assert!((area("m2 2h10v10h-10z").abs() - 100.0).abs() < 1e-3);
+        assert!((area("M2 2H12V12H2Z")?.abs() - 100.0).abs() < 1e-3);
+        assert!((area("m2 2h10v10h-10z")?.abs() - 100.0).abs() < 1e-3);
         // Implicit lineto after a moveto, and numbers that run together ("-.5.5" is -0.5 then 0.5).
-        assert!((area("M0 0 10 0 10 10 0 10z").abs() - 100.0).abs() < 1e-3);
-        assert_eq!(parse("M1-.5.5 2z", alloc()).unwrap()[0].len(), 2);
+        assert!((area("M0 0 10 0 10 10 0 10z")?.abs() - 100.0).abs() < 1e-3);
+        assert_eq!(parse("M1-.5.5 2z", alloc())?.as_slice().first().map(|row| row.len()), Some(2));
         // A circle of radius 5 from two half arcs (flags packed with no separators) comes out at pi r^2.
-        let circle = area("M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z").abs();
+        let circle = area("M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z")?.abs();
         assert!((circle - core::f64::consts::PI * 25.0).abs() < 0.05, "{circle}");
         // S reflects the last cubic's control point; T the last quadratic's; both close up.
         assert!(parse("M0 0C1 2 3 2 4 0S7-2 8 0Q9 2 10 0T12 0Z", alloc()).is_ok());
-        // Every vendored mark parses and packs.
-        assert_eq!(Marks::new(alloc(), alloc()).unwrap().marks.len(), SOURCES.len());
         assert!(parse("M0 0X1 1", alloc()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_vendored_mark_parses_and_packs() -> Result<(), MarkError> {
+        assert_eq!(Marks::new(alloc(), alloc())?.marks.len(), SOURCES.len());
+        Ok(())
     }
 }

@@ -107,7 +107,7 @@ pub fn cap_of(items: usize) -> usize {
 pub(crate) fn key_crate(r: &Records<'_, '_>, k: ItemKey) -> Option<usize> {
     let lib = match r.keys.origin(k) {
         Some(Origin::Member { container, .. }) => r.keys.library_in(r.names, *container)?,
-        _ => r.keys.library_in(r.names, k)?,
+        Some(Origin::Item(_)) | None => r.keys.library_in(r.names, k)?,
     };
     r.names.crate_of(lib)
 }
@@ -125,7 +125,7 @@ pub(crate) fn by_crate(r: &Records<'_, '_>, fns: &[(ItemKey, Reached)]) -> Vec<(
     for &c in crates.0.iter() {
         match out.last_mut() {
             Some((last, n)) if *last == c => *n += 1,
-            _ => out.push((c, 1)),
+            Some(_) | None => out.push((c, 1)),
         }
     }
     out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -160,15 +160,18 @@ pub(crate) fn capped_report(r: &Records<'_, '_>, census: &Census<'_>) -> String 
     keys.sort_unstable();
     let mut repeats = guard(CapVec::new(), alloc);
     let repeats = &mut repeats.0;
-    let mut i = 0;
-    while i < keys.len() {
-        let j = keys[i..].iter().position(|k| *k != keys[i]).map_or(keys.len(), |n| i + n);
-        if j - i > 1 {
+    let mut keys = keys.iter().copied().peekable();
+    while let Some(key) = keys.next() {
+        let mut count = 1usize;
+        while keys.peek() == Some(&key) {
+            let _ = keys.next();
+            count += 1;
+        }
+        if count > 1 {
             with alloc = alloc {
-                repeats.push((j - i, keys[i]));
+                repeats.push((count, key));
             }
         }
-        i = j;
     }
     repeats.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let _ = writeln!(out, "TABLED MORE THAN ONCE: {} keys", repeats.len());
@@ -310,23 +313,27 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
                         None
                     }
                     Some(lib) if matches!(world.resolver().detail(lib), Some(ItemDetail::Fn { .. })) => Some(tc::Def::Fn(checker_of(lib))),
-                    _ => None,
+                    Some(_) | None => None,
                 },
                 None => {
                     names.clear();
-                    let (start, len) = (bp.segments.start as usize, bp.segments.len as usize);
-                    let Some(segs) = view.segments.get(start..start + len) else { continue };
+                    let (Ok(start), Ok(len)) = (usize::try_from(bp.segments.start), usize::try_from(bp.segments.len)) else { continue };
+                    let Some(segs) = view.segments.get(start..).and_then(|tail| tail.get(..len)) else { continue };
                     with alloc = alloc {
                         names.extend_from_iter(segs.iter().map(|s| s.name));
                     }
-                    match world.path(bp.scope, tc::PathIdx(at as u32), names.as_slice()) {
-                        Ok(Ok(p)) if p.consumed as usize == names.len() => Some(p.def),
+                    let Ok(path) = u32::try_from(at) else {
+                        by_type += 1;
+                        continue;
+                    };
+                    match world.path(bp.scope, tc::PathIdx(path), names.as_slice()) {
+                        Ok(Ok(p)) if usize::try_from(p.consumed) == Ok(names.len()) => Some(p.def),
                         // `Type::f`: the fn is found on the type's impls, by its type.
                         Ok(Ok(_)) => {
                             by_type += 1;
                             None
                         }
-                        _ => None,
+                        Ok(Err(_)) | Err(_) => None,
                     }
                 }
             };
@@ -355,8 +362,7 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
 
 /// The class of a cause: its `Debug` form up to the first field.
 fn class_of(debug: &str) -> Box<str> {
-    let end = debug.find(['(', ' ', '{']).unwrap_or(debug.len());
-    Box::from(&debug[..end])
+    Box::from(debug.split(['(', ' ', '{']).next().unwrap_or(debug))
 }
 
 fn body_failed(e: &BodyError) -> Reached {
@@ -378,6 +384,7 @@ pub fn lower_class(e: &BodyError) -> String {
             Some(super::body::BodyFinding::Macro { cause, .. }) => format!(": Macro {cause}"),
             Some(super::body::BodyFinding::Unhandled { syntax, why, .. }) => format!(": Unhandled {syntax:?} {}", class_chain(&format!("{why:?}"), 3)),
             Some(super::body::BodyFinding::Diag { kind, .. }) => format!(": Diag {}", class_of(&format!("{kind:?}"))),
+            Some(super::body::BodyFinding::PointerRow { error, .. }) => format!(": PointerRow {error:?}"),
             Some(super::body::BodyFinding::CfgOut) => String::from(": CfgOut"),
             None => String::new(),
         },
@@ -395,7 +402,9 @@ pub fn lower_class(e: &BodyError) -> String {
             HeadError::Item(_, why) => format!(": Item {}", class_chain(&format!("{why:?}"), 3)),
             other => format!(": {}", class_of(&format!("{other:?}"))),
         },
-        _ => String::new(),
+        BodyError::NoText(_) | BodyError::Cfg(_) | BodyError::Generics { .. } | BodyError::Record { .. }
+        | BodyError::Rounds { .. } | BodyError::Table { .. } | BodyError::PatternName { .. } | BodyError::Traits { .. }
+        | BodyError::NoHead(_) | BodyError::NoBody(_) | BodyError::Const { .. } | BodyError::Made { .. } => String::new(),
     };
     format!("{}{cause}", class_of(&d))
 }
@@ -412,10 +421,14 @@ pub fn lower_refusal(e: &BodyError) -> String {
             // the variable, the message): "`env!` failed" alone does not say which (rule 19).
             Some(super::body::BodyFinding::Macro { path, why, cause, .. }) if cause.starts_with("Failed(Diagnostic") => format!("{class}, the call of `{path}!`: {why}"),
             Some(super::body::BodyFinding::Macro { path, .. }) => format!("{class}, the call of `{path}!`"),
-            _ => class,
+            Some(super::body::BodyFinding::PointerRow { error, .. }) => format!("{class}, {error}"),
+            Some(super::body::BodyFinding::Unhandled { .. } | super::body::BodyFinding::Diag { .. } | super::body::BodyFinding::CfgOut) | None => class,
         },
         BodyError::Calls { .. } => format!("{class} (errors of the program, not a refusal)"),
-        _ => class,
+        BodyError::NoText(_) | BodyError::Cfg(_) | BodyError::Generics { .. } | BodyError::Record { .. }
+        | BodyError::Rounds { .. } | BodyError::Table { .. } | BodyError::PatternName { .. } | BodyError::Traits { .. }
+        | BodyError::NoHead(_) | BodyError::NoBody(_) | BodyError::Const { .. } | BodyError::Made { .. }
+        | BodyError::Convert { .. } | BodyError::Head { .. } => class,
     }
 }
 
@@ -433,7 +446,8 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
         CheckFail::Resolve { owner, item, error, args } => {
             let at = match error {
                 tc::ResolveError::NotGround { item: stopped } => format!(" (stopped at `{}`)", fn_shown(r, *stopped)),
-                _ => String::new(),
+                tc::ResolveError::Missing(_) | tc::ResolveError::NoImpl { .. }
+                | tc::ResolveError::Overlap { .. } | tc::ResolveError::Check(_) => String::new(),
             };
             let shown = format!("in `{}`, the call of `{}` at [{args}]: {error}{at}", fn_shown(r, *owner), fn_shown(r, *item));
             (format!("check: {}", class_of(&format!("{e:?}"))), shown)
@@ -449,13 +463,15 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
             let class = match error {
                 HeadError::Item(lib, why) => {
                     let chain = class_chain(&format!("{why:?}"), 3);
-                    let path = match why {
-                        Why::Resolve(_, at) => r.names.item_text(*lib).and_then(|t| t.text.get(at.start as usize..at.end as usize)),
-                        _ => None,
+                    let path = match why.as_ref() {
+                        Why::Resolve(_, at) => r.names.item_text(*lib).and_then(|t| t.text.get(usize::try_from(at.start).ok()?..usize::try_from(at.end).ok()?)),
+                        Why::Need(_) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..)
+                        | Why::NoCheckerType(..) | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..)
+                        | Why::TypeMacro(..) | Why::PatternType(..) | Why::ConstPath(..) | Why::NeedConst(..) | Why::Regions(_) => None,
                     };
                     match path {
                         Some(path) => {
-                            let cut = path.char_indices().nth(80).map_or(path, |(i, _)| &path[..i]);
+                            let cut = path.char_indices().nth(80).and_then(|(i, _)| path.get(..i)).unwrap_or(path);
                             format!("check: Head: Item: {chain}: `{cut}`")
                         }
                         None => format!("check: Head: Item: {chain}"),
@@ -478,7 +494,7 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
                         }
                         words.push_str(word);
                     }
-                    let cut = words.char_indices().nth(60).map_or(&*words, |(i, _)| &words[..i]);
+                    let cut = words.char_indices().nth(60).and_then(|(i, _)| words.get(..i)).unwrap_or(&words);
                     format!("check: Diags: {} {cut}", code.code())
                 }
                 None => String::from("check: Diags"),
@@ -505,7 +521,10 @@ fn diags_failed(r: &Records<'_, '_>, k: ItemKey, e: &CheckFail) -> Reached {
     let Reached::Failed { detail, .. } = &mut out else { return out };
     let diags: &[(_, _, _)] = match e {
         CheckFail::Diags { diags, .. } => diags,
-        _ => &[],
+        CheckFail::Gap { .. } | CheckFail::NothingToFill { .. } | CheckFail::Head { .. } | CheckFail::Buckets { .. }
+        | CheckFail::Tables { .. } | CheckFail::ImplQuestion { .. } | CheckFail::Check { .. } | CheckFail::Rounds { .. }
+        | CheckFail::Const { .. } | CheckFail::Resolve { .. } | CheckFail::ReadsDiffer { .. } | CheckFail::InlineFor { .. }
+        | CheckFail::Frame { .. } => &[],
     };
     let name = fn_shown(r, k);
     let text = match r.keys.library_in(r.names, k) {
@@ -515,8 +534,8 @@ fn diags_failed(r: &Records<'_, '_>, k: ItemKey, e: &CheckFail) -> Reached {
     let first = text.and_then(|t| t.lines().next()).unwrap_or("?");
     let mut d = format!("{name} (`{first}`): {detail}");
     for (_, at, _) in diags {
-        let covered = text.and_then(|t| t.get(at.start as usize..at.end as usize)).unwrap_or("?");
-        let cut = covered.char_indices().nth(240).map_or(covered, |(i, _)| &covered[..i]);
+        let covered = text.and_then(|t| t.get(usize::try_from(at.start).ok()?..usize::try_from(at.end).ok()?)).unwrap_or("?");
+        let cut = covered.char_indices().nth(240).and_then(|(i, _)| covered.get(..i)).unwrap_or(covered);
         d.push_str(&format!("\n    text {}..{}: {cut}", at.start, at.end));
     }
     *detail = d.into_boxed_str();
@@ -528,8 +547,14 @@ fn diags_failed(r: &Records<'_, '_>, k: ItemKey, e: &CheckFail) -> Reached {
 /// failed selection, kept under the callee's key).
 fn queue_targets(r: &mut Records<'_, '_>, scope: &BodyScope<'_>, owner: ItemKey, c: &mut Checked<'_>, queue: &mut Vec<(ItemKey, Option<Reached>), Global>) {
     for i in 0..c.callees.len() {
-        let item = c.callees.column::<1>()[i];
-        let args = c.callees.column::<2>()[i];
+        let Some((&item, &args)) = c.callees.column::<1>().get(i).zip(c.callees.column::<2>().get(i)) else {
+            queue.push((owner, Some(Reached::Failed {
+                class: Box::from("incomplete callee table"),
+                detail: format!("missing item or arguments for call {i}").into_boxed_str(),
+                refusal: None,
+            })));
+            break;
+        };
         // A builtin `clone` at a closure of this body: its captures' `Copy` asked here, where
         // records are made (check.rs `reach_capture_copy`).
         let target = callee_target(r, scope, owner, item, args, &mut c.types).and_then(|t| match t {
@@ -577,14 +602,18 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         }
     }
     let mut queue: Vec<(ItemKey, Option<Reached>), Global> = Vec::new_in(Global);
+    let mut instances = Instances::default();
+    let mut census = Census { fns: Vec::new_in(Global), bodies: Vec::new_in(Global), recipes: Vec::new_in(Global), capped: false, queued: 0, cap, items, forced: within.most_fns.is_some(), waiting: Vec::new_in(Global), not_followed: 0, edges: Vec::new_in(Global), instance_pairs: Vec::new_in(Global) };
     for l in FnLang::ALL {
         let Some(lib) = r.index.fn_lang(l) else { continue };
-        queue.push(match r.keys.item(lib) {
-            Ok(k) => (k, None),
-            Err(clash) => (clash.key, Some(Reached::Failed { class: Box::from("key clash"), detail: format!("{clash}").into_boxed_str(), refusal: None })),
-        });
+        match r.keys.item(lib) {
+            Ok(k) => queue.push((k, None)),
+            Err(clash) => {
+                note_edges(&mut census.edges, AMBIENT, &[(clash.key, None)], &[]);
+                instances.key_failure(clash);
+            }
+        }
     }
-    let mut census = Census { fns: Vec::new_in(Global), bodies: Vec::new_in(Global), recipes: Vec::new_in(Global), capped: false, queued: 0, cap, items, forced: within.most_fns.is_some(), waiting: Vec::new_in(Global), not_followed: 0, edges: Vec::new_in(Global), instance_pairs: Vec::new_in(Global) };
     note_edges(&mut census.edges, AMBIENT, &queue, &[]);
     queue.extend(also.iter().map(|&k| (k, None)));
     // What the builder calls on its own for what the reached bodies write, queued as read.
@@ -609,9 +638,8 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
                 queue_by_name(r, body, s.scope, &mut queue, &mut census.not_followed);
             }
         }
-        note_edges(&mut census.edges, s.owner, &queue[queue_mark..], &census.fns[fns_mark..]);
+        note_edges(&mut census.edges, s.owner, queue.get(queue_mark..).unwrap_or_default(), census.fns.get(fns_mark..).unwrap_or_default());
     }
-    let mut instances = Instances::default();
     // The fn read last, with the queue's and the census's lengths when its reading began: what
     // was queued or filed since is its edges, noted before the next pop.
     let mut reading: Option<(ItemKey, usize, usize)> = None;
@@ -620,7 +648,7 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
     loop {
     while let Some((k, decided)) = {
         if let Some((from, q, f)) = reading.take() {
-            note_edges(&mut census.edges, from, &queue[q.min(queue.len())..], &census.fns[f.min(census.fns.len())..]);
+            note_edges(&mut census.edges, from, queue.get(q..).unwrap_or_default(), census.fns.get(f..).unwrap_or_default());
         }
         queue.pop()
     } {
@@ -642,7 +670,7 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         // From here every fn queued and outcome filed until the next pop is `k`'s reading.
         reading = Some((k, queue.len(), census.fns.len()));
         if matches!(decided, Some(Reached::AtInstance | Reached::AtObject)) {
-            instances.declared.insert(k, ());
+            instances.declared.insert(k, None);
         }
         if census.fns.len() >= census.cap {
             census.capped = true;
@@ -657,12 +685,12 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         }
         // A fn of a crate the walk is not limited to: its head is the store's (made where a
         // body that calls it was checked); it is neither lowered nor walked.
-        if let Some(crates) = within.crates
-            && !key_crate(r, k).is_some_and(|c| crates.contains(&c))
-        {
-            let detail = format!("`{}` is of a crate outside the walk's ({} crates named)", fn_shown(r, k), crates.len());
-            census.fns.push((k, Reached::Failed { class: Box::from(OUTSIDE), detail: detail.into_boxed_str(), refusal: None }));
-            continue;
+        if let Some(crates) = within.crates {
+            if !key_crate(r, k).is_some_and(|c| crates.contains(&c)) {
+                let detail = format!("`{}` is of a crate outside the walk's ({} crates named)", fn_shown(r, k), crates.len());
+                census.fns.push((k, Reached::Failed { class: Box::from(OUTSIDE), detail: detail.into_boxed_str(), refusal: None }));
+                continue;
+            }
         }
         // A fn whose head says it has no body (a foreign fn's declaration, an intrinsic's):
         // nothing to lower; what calls it is the table's to say.
@@ -735,15 +763,21 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
                 continue;
             }
         };
-        let scope = body.scope(&spell);
-        // Each async block's state recipe is made with the check (coroutine_recipes.rs).
-        let done = expand_res.and_then(|()| check_body(r, &body, &scope)).and_then(|c| {
+        let done = expand_res.and_then(|()| check_body(r, &body, &body.scope(&spell)));
+        let done = done.and_then(|mut c| {
+            if !tc::project_owned(&mut body.typeck, tc::PTys::EMPTY, &mut c, alloc)
+                .map_err(|error| CheckFail::Check { owner: body.owner, error })?
+            {
+                return Ok(None);
+            }
             super::coroutine_recipes::recipes_of(r, &body, &c, &mut census.recipes, alloc)
                 .map_err(|error| CheckFail::Check { owner: body.owner, error })?;
-            Ok(c)
+            Ok(Some(c))
         });
+        let scope = body.scope(&spell);
         let checked = match done {
-            Ok(mut c) => {
+            Ok(None) => None,
+            Ok(Some(mut c)) => {
                 queue_targets(r, &scope, body.owner, &mut c, &mut queue);
                 census.fns.push((k, Reached::Checked));
                 needs.read(r, body.owner, Some(&body), &c, &mut queue, &mut census.fns);
@@ -765,7 +799,7 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
     }
     // The last fn read before the list ran dry (or the cap stopped it).
     if let Some((from, q, f)) = reading.take() {
-        note_edges(&mut census.edges, from, &queue[q.min(queue.len())..], &census.fns[f.min(census.fns.len())..]);
+        note_edges(&mut census.edges, from, queue.get(q..).unwrap_or_default(), census.fns.get(f..).unwrap_or_default());
     }
     // What a reached static's or constant's initializer names is reached too
     // (reach/initializers.rs): its fns are walked before the instances' round.
@@ -778,6 +812,6 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         break;
     }
     }
-    census.instance_pairs = instances.into_pairs();
+    instances.finish(&mut census);
     census
 }

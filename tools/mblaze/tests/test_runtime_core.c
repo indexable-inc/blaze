@@ -321,6 +321,18 @@ static void test_str_operations(void) {
     CHECK(mb_str_find_substr(mb_str_from_cstr("aaaaaab"), mb_str_from_cstr("aaab"), &idx) && idx == 3u);
     CHECK(!mb_str_find_substr(mb_str_from_cstr("aaaaaab"), mb_str_from_cstr("aaac"), &idx));
 
+    /* Only CRLF and LF terminate lines. */
+    {
+        const char text[] = "a\r\n\nb\r";
+        MbLines lines = mb_str_lines(text, sizeof(text) - 1u);
+        const char *line;
+        size_t len;
+        CHECK(mb_lines_next(&lines, &line, &len) && len == 1u && line[0] == 'a');
+        CHECK(mb_lines_next(&lines, &line, &len) && len == 0u);
+        CHECK(mb_lines_next(&lines, &line, &len) && len == 2u && memcmp(line, "b\r", len) == 0);
+        CHECK(!mb_lines_next(&lines, &line, &len));
+    }
+
     /* trim_ascii */
     CHECK(mb_str_is_empty(mb_str_trim_ascii(empty)));
     CHECK(mb_str_is_empty(mb_str_trim_ascii(mb_str_from_cstr(" \t\r\n\f "))));
@@ -722,6 +734,24 @@ static void test_sorts_adversarial_and_stability(void) {
 static void test_fmt_and_parse(void) {
     uint8_t raw[128];
     MbFmtBuf b = mb_fmt_buf_init(raw, sizeof(raw));
+
+    {
+        char digits[129];
+        float f = 0.0f;
+        double d = 0.0;
+        memset(digits, '0', sizeof(digits));
+        digits[0] = '1';
+        digits[1] = '.';
+        CHECK(mb_str_parse_f32(digits, 128u, &f) && f == 1.0f);
+        CHECK(mb_str_parse_f64(digits, 128u, &d) && d == 1.0);
+        CHECK(mb_str_parse_f32(digits, sizeof(digits), &f) && f == 1.0f);
+        digits[128] = '!';
+        CHECK(!mb_str_parse_f64(digits, sizeof(digits), &d) && d == 1.0);
+        CHECK(!mb_str_parse_f32(" 1", 2u, &f));
+        CHECK(!mb_str_parse_f64("-0x1p2", 6u, &d));
+        CHECK(!mb_str_parse_f32("nan(1)", 6u, &f));
+        CHECK(mb_str_parse_f64("-.25e1", 6u, &d) && d == -2.5);
+    }
 
     /* u64 */
     CHECK(mb_fmt_u64(&b, 0ULL) && str_eq_cstr(mb_fmt_buf_as_str(&b), "0"));

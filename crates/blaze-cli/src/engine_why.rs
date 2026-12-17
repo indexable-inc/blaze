@@ -55,7 +55,7 @@ pub(crate) fn query_causal(
 ) -> Result<Option<Status>, CliError> {
     let frame = cx.frame();
     let mut bytes = Bytes::new_in(frame, "causal provenance parquet");
-    match root.read_all(cx, &Path::new(crate::engine_check::CAUSAL)?, &mut bytes) {
+    match root.read_all_confined(cx, &Path::new(crate::engine_check::CAUSAL)?, &mut bytes) {
         Ok(_) => {}
         Err(err) if matches!(err.kind, bstd::fs::FsKind::NotFound) => {
             return match query {
@@ -130,21 +130,20 @@ fn find_target_row<'g, A: core::alloc::Allocator>(
     // 2. Prefix match for suffixed labels (`b/src/lib.rs::h (bodies ...)` or `a/src/lib.rs::f (head)`).
     if norm.contains("::") {
         if let Some(row) = graph.rows().iter().find(|r| {
-            r.label.as_str().strip_prefix(norm).is_some_and(|rest| rest.starts_with(' '))
+            r.label.as_str().strip_prefix(norm).map_or(false, |rest| rest.starts_with(' '))
         }) {
             return Some(row);
         }
         // 2b. Nested item chain (`path::mod::item`) matched uniquely against `path::item`.
-        if let Some((path, chain)) = norm.split_once("::")
-            && let Some((_, leaf)) = chain.rsplit_once("::")
+        if let Some((path, leaf)) = norm.split_once("::")
+            .and_then(|(path, chain)| chain.rsplit_once("::").map(|(_, leaf)| (path, leaf)))
         {
             let mut matched = None;
             let mut count = 0usize;
             for row in graph.rows().iter() {
-                if let Some(rest) = row.label.as_str().strip_prefix(path)
-                    && let Some(item_rest) = rest.strip_prefix("::")
-                    && (item_rest == leaf
-                        || item_rest.strip_prefix(leaf).is_some_and(|tail| tail.starts_with(' ')))
+                if row.label.as_str().strip_prefix(path)
+                    .and_then(|rest| rest.strip_prefix("::"))
+                    .map_or(false, |item| item == leaf || item.strip_prefix(leaf).map_or(false, |tail| tail.starts_with(' ')))
                 {
                     matched = Some(row);
                     count += 1;
@@ -292,8 +291,12 @@ pub(crate) fn explain(
             // edition chosen in its place.
             Ok((kept, _)) => {
                 let editions = crate::engine_units::stored_editions(cx, &mut store, &kept.records, frame)?;
-                let names = Names { cx, root, leaves: &pointer.leaves, kept: &kept, editions: &editions, frame };
-                walk(&names, target, &mut text, || crate::engine_answer::load_lines(cx, &mut store, pointer.lines, opts.heap.shared()))?
+                let mut names = Names {
+                    cx, root, leaves: &pointer.leaves, kept: &kept, editions: &editions, frame,
+                    paths: blaze_hash::HashMap::new_in(frame), next_leaf: 0,
+                    outlined: blaze_hash::HashSet::new_in(frame), chains: blaze_hash::HashMap::new_in(frame),
+                };
+                walk(&mut names, target, &mut text, || crate::engine_answer::load_lines(cx, &mut store, pointer.lines, opts.heap.shared()))?
             }
         },
     };
@@ -316,16 +319,20 @@ struct Names<'n, 'm, 'a> {
     cx: &'n Cx,
     root: &'n Dir<ReadWrite>,
     leaves: &'n Leaves<'m>,
+    paths: blaze_hash::HashMap<Name, &'m str, &'n Frame>,
+    next_leaf: usize,
+    outlined: blaze_hash::HashSet<Name, &'n Frame>,
+    chains: blaze_hash::HashMap<Name, blaze_own::String<&'n Frame>, &'n Frame>,
     kept: &'n Kept<'a>,
     /// Each member crate's edition, from the stored unit graph, or why that graph did not read.
     editions: &'n Result<crate::engine_units::Editions<'n>, crate::engine_units::BackRefused>,
     frame: &'n Frame,
 }
 
-impl Names<'_, '_, '_> {
+impl<'n, 'm> Names<'n, 'm, '_> {
     /// The edition `path` is outlined under: its crate's, from the stored unit graph. `Err`
     /// says why there is none (rule 3).
-    fn edition_of(&self, path: &str) -> Result<blaze_surface::Edition, blaze_own::String<&Frame>> {
+    fn edition_of(&self, path: &str) -> Result<blaze_surface::Edition, blaze_own::String<&'n Frame>> {
         let mut why = blaze_own::String::new_in(self.frame);
         match self.editions {
             Ok(editions) => match editions.of(path) {
@@ -337,27 +344,43 @@ impl Names<'_, '_, '_> {
         Err(why)
     }
 
-    /// The checkout path whose outline task is `file`, from the leaf table.
-    fn path_of(&self, file: Name) -> Option<&str> {
-        (0..self.leaves.len()).map(|k| self.leaves.path(k)).find(|path| Name::file(path.as_bytes()) == file)
+    /// Index the leaf table lazily. A long cause chain hashes each path at most once.
+    fn path_of(&mut self, file: Name) -> Option<&'m str> {
+        if let Some(&path) = self.paths.get(&file) {
+            return Some(path);
+        }
+        while self.next_leaf < self.leaves.len() {
+            let path = self.leaves.path(self.next_leaf);
+            self.next_leaf += 1;
+            let name = Name::file(path.as_bytes());
+            self.paths.entry(name).or_insert(path);
+            if name == file {
+                return Some(path);
+            }
+        }
+        None
     }
 
-    /// `path`'s text outlined under `edition` (its crate's, [`Names::edition_of`]), each item
-    /// with a body by its chain of names, as `(chain, body)`.
-    fn bodies(&self, path: &str, edition: blaze_surface::Edition) -> Result<blaze_own::Vec<(blaze_own::String<&Frame>, Name), &Frame>, CliError> {
+    /// Index names once per source file. The initial target lookup also needs the
+    /// first body in source order matching the requested chain.
+    fn index_bodies(&mut self, path: &str, edition: blaze_surface::Edition, target: Option<&str>) -> Result<Option<Name>, CliError> {
+        let file = Name::file(path.as_bytes());
+        if target.is_none() && self.outlined.contains(&file) {
+            return Ok(None);
+        }
         let mut bytes = Bytes::new_in(self.frame, "a source file `blaze why` names an item in");
-        self.root.read_all(self.cx, &Path::new(path)?, &mut bytes)?;
+        self.root.read_all_confined(self.cx, &Path::new(path)?, &mut bytes)?;
         let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "a source file is not UTF-8" })?;
         let erased = blaze_own::Erased::new(self.frame);
         let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
-        let file = Name::file(path.as_bytes());
-        let mut found = blaze_own::Vec::new_in(self.frame);
+        let mut found = None;
         for item in outline.items().iter() {
             let mut chain = blaze_own::String::new_in(self.frame);
             let mut at = Some(item);
-            let mut names: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(self.frame);
+            let erased = blaze_own::Erased::new(self.frame);
+            let mut names = with alloc = erased.handle() { crate::guarded::Scratch::new() };
             while let Some(entry) = at {
-                names.push(entry.name.map_or("_", |range| entry.text(text, range)));
+                with alloc = erased.handle() { names.push(entry.name.map_or("_", |range| entry.text(text, range))); }
                 at = entry.parent.map(|up| outline.item(up));
             }
             for (i, name) in names.iter().rev().enumerate() {
@@ -366,27 +389,37 @@ impl Names<'_, '_, '_> {
                 }
                 chain.push_str(name);
             }
-            found.push((chain, work::body_name(file, &outline, item, text)));
+            let name = work::body_name(file, &outline, item, text);
+            if found.is_none() && target == Some(chain.as_str()) {
+                found = Some(name);
+            }
+            self.chains.entry(name).or_insert(chain);
         }
+        self.outlined.insert(file);
         Ok(found)
     }
 
     /// `name` as a path: a file's, a body's `file::item`, or its kind and subject.
-    fn label(&self, name: Name) -> Result<blaze_own::String<&Frame>, CliError> {
+    fn label(&mut self, name: Name) -> Result<blaze_own::String<&'n Frame>, CliError> {
         let mut shown = blaze_own::String::new_in(self.frame);
         let file = self.kept.answer.rows.get(&name).map_or(name, |row| row.file);
         let path = match name.kind {
             Kind::FileItems | Kind::BodyCheck => self.path_of(if name.kind == Kind::FileItems { name } else { file }),
-            _ => None,
+            Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group
+            | Kind::Expansion | Kind::Signature | Kind::ImplBucket | Kind::Code | Kind::Test
+            | Kind::CrateScope | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script
+            | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => None,
         };
         match (name.kind, path) {
             (Kind::FileItems, Some(path)) => line_into(&mut shown, format_args!("`{path}`'s outline")),
             (Kind::BodyCheck, Some(path)) => match self.edition_of(path) {
-                Ok(edition) => match self.bodies(path, edition)?.iter().find(|(_, body)| *body == name) {
-                    // Its edition said: the one its file was outlined under to find it.
-                    Some((chain, _)) => line_into(&mut shown, format_args!("the body of `{path}::{chain}` (read as edition {edition}, its crate's in the stored unit graph)")),
-                    None => line_into(&mut shown, format_args!("a body in `{path}` no item of its text names today (read as edition {edition})")),
-                },
+                Ok(edition) => {
+                    let _target = self.index_bodies(path, edition, None)?;
+                    match self.chains.get(&name) {
+                        Some(chain) => line_into(&mut shown, format_args!("the body of `{path}::{chain}` (read as edition {edition}, its crate's in the stored unit graph)")),
+                        None => line_into(&mut shown, format_args!("a body in `{path}` no item of its text names today (read as edition {edition})")),
+                    }
+                }
                 Err(why) => line_into(&mut shown, format_args!("a body in `{path}` ({why})")),
             },
             (kind, _) => {
@@ -421,11 +454,12 @@ fn cell_words(id: &CellId, into: &mut blaze_own::String<&Frame>) {
 
 /// The task `target` names, then each step of why it was entered, into `text`.
 fn walk<'m, 'a>(
-    names: &Names<'_, '_, '_>,
+    names: &mut Names<'_, '_, '_>,
     target: &str,
     text: &mut blaze_own::String<&Frame>,
     load_lines: impl FnOnce() -> Result<Result<crate::engine_lines::Last<'m, 'a>, crate::engine_answer::Unreadable>, CliError>,
 ) -> Result<Status, CliError> {
+    let target = target.strip_prefix("./").unwrap_or(target);
     let (path, item) = match target.split_once("::") {
         Some((path, item)) => (path, Some(item)),
         None => (target, None),
@@ -441,8 +475,8 @@ fn walk<'m, 'a>(
                     return Ok(Status::FAILED);
                 }
             };
-            match names.bodies(path, edition)?.iter().find(|(chain, _)| chain.as_str() == item) {
-                Some((_, body)) => *body,
+            match names.index_bodies(path, edition, Some(item))? {
+                Some(body) => body,
                 None => {
                     line(text, format_args!("`{path}` has no item `{item}` with a body today"));
                     return Ok(Status::FAILED);
@@ -451,14 +485,13 @@ fn walk<'m, 'a>(
         }
     };
     let kept = names.kept;
-    if !kept.answer.rows.contains_key(&start) {
+    let Some(row) = kept.answer.rows.get(&start) else {
         line(text, format_args!("{} is no task of the stored answer (request {})", names.label(start)?, kept.answer.serial.0));
         return Ok(Status::FAILED);
-    }
+    };
     // A refused body that stands on its reads (FR1): its stored refusal, and the first read
     // whose move would enter it again. A failed body whose refusal is not stored is an error.
-    if let Some(row) = kept.answer.rows.get(&start)
-        && start.kind == Kind::BodyCheck
+    if start.kind == Kind::BodyCheck
         && !kept.answer.owed_tasks.contains_key(&start)
         && row.reads.iter().all(|(id, saw)| kept.answer.cell(id) == *saw)
     {
@@ -487,7 +520,7 @@ fn walk<'m, 'a>(
     }
     // One step a task, each task once: the chain ends at the edit, or at a task seen already.
     let mut at = start;
-    let mut seen: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::new_in(names.frame);
+    let mut seen = blaze_hash::HashSet::new_in(names.frame);
     loop {
         let label = names.label(at)?;
         let Some(&(request, cause)) = kept.causes.get(&at) else {
@@ -508,10 +541,10 @@ fn walk<'m, 'a>(
                 line(text, format_args!("{label}: entered in request {n}{latest}: a read moved: {definer}'s {cell} ({was:x} to {now:x})"));
             }
         }
-        seen.push(at);
+        seen.insert(at);
         match cause {
             Cause::ReadMoved { read, .. } if !seen.contains(&read.of) => at = read.of,
-            _ => break,
+            Cause::ReadMoved { .. } | Cause::New | Cause::KeyMoved | Cause::Owed | Cause::Inline => break,
         }
     }
     Ok(Status::OK)
@@ -544,7 +577,7 @@ pub(crate) fn with_kept<R>(
             Ok((kept, _)) => Some(with(&kept)),
             Err(_) => None,
         },
-        _ => None,
+        Some(Err(_)) | None => None,
     };
     crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
     drop(store);

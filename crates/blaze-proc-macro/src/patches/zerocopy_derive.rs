@@ -18,8 +18,8 @@ enum Derive {
     Unaligned,
 }
 
-pub(crate) struct ZerocopyPlan {
-    adt: ParsedAdt,
+pub(crate) struct ZerocopyPlan<'a> {
+    adt: ParsedAdt<'a>,
     derive: Derive,
     patch: u32,
     packed_one: bool,
@@ -32,27 +32,31 @@ pub(crate) struct ZerocopyPlan {
 // proof here because upstream can emit a different, unsized implementation.
 fn sized_tail(stream: &TokenStream<'_>, start: usize, end: usize, ty: &str) -> bool {
     let tokens = stream.tokens();
-    match tokens[start].kind {
+    let Some(token) = tokens.get(start) else { return false };
+    match token.kind {
         TokenKind::Punct { char: '&' | '*', .. } => true,
         TokenKind::Ident { raw: Raw::No, .. } => {
             matches!(stream.text_at(start), "fn" | "unsafe" | "extern")
         }
-        TokenKind::Open(Delim::Bracket) => stream.close_of(start).is_some_and(|close| {
+        TokenKind::Open(Delim::Bracket) => stream.close_of(start).map_or(false, |close| {
             close + 1 == end && find_top_level(stream, start + 1, close, &[';']) < close
         }),
         TokenKind::Open(Delim::Paren) => stream.close_of(start) == Some(start + 1) && end == start + 2,
-        _ => ty.strip_prefix("::core::primitive::").is_some_and(|primitive| {
+        TokenKind::Punct { char: ':', .. } => ty.strip_prefix("::core::primitive::").map_or(false, |primitive| {
             matches!(primitive, "bool" | "char" | "f32" | "f64" | "i8" | "i16" | "i32"
                 | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize")
         }),
+        TokenKind::Punct { .. } | TokenKind::Ident { raw: Raw::Yes, .. }
+        | TokenKind::Open(Delim::Brace | Delim::Invisible) | TokenKind::Close(_)
+        | TokenKind::Literal { .. } => false,
     }
 }
 
-pub(crate) fn plan_zerocopy(
-    stream: &TokenStream<'_>,
+pub(crate) fn plan_zerocopy<'a>(
+    stream: &TokenStream<'a>,
     macro_name: &str,
     version: Option<&str>,
-) -> Result<ZerocopyPlan, Declined> {
+) -> Result<ZerocopyPlan<'a>, Declined> {
     let derive = match macro_name {
         "FromBytes" => Derive::FromBytes,
         "IntoBytes" => Derive::IntoBytes,
@@ -76,7 +80,7 @@ pub(crate) fn plan_zerocopy(
     {
         return Err(Declined::Attribute);
     }
-    if adt.variants.iter().flat_map(|variant| &variant.fields).any(|field| {
+    if adt.variants.iter().flat_map(|variant| variant.fields.iter()).any(|field| {
         (field.ty_range.0..field.ty_range.1).any(|at| {
             is_ident(stream, at, "Self") || is_punct(stream, at, '!') || is_punct(stream, at, '#')
         })
@@ -91,7 +95,7 @@ pub(crate) fn plan_zerocopy(
     let mut needs_padding_check = false;
     let known_layout_repr_c = if derive == Derive::KnownLayout {
         let repr = bytemuck_repr(&adt.attrs).ok_or(Declined::Attribute)?;
-        if repr.c && let Some(field) = adt.variants[0].fields.last() {
+        if let Some(field) = adt.variants.first().ok_or(Declined::Shape)?.fields.last().filter(|_| repr.c) {
             let (start, end) = field.ty_range;
             if !sized_tail(stream, start, end, &field.ty) {
                 return Err(Declined::Shape);
@@ -104,25 +108,25 @@ pub(crate) fn plan_zerocopy(
     if matches!(derive, Derive::IntoBytes | Derive::Unaligned) {
         let repr = bytemuck_repr(&adt.attrs).ok_or(Declined::Attribute)?;
         packed_one = repr.packed == Some(1);
-        if !(repr.c || repr.transparent || packed_one) || repr.packed.is_some_and(|n| n > 1)
-            || (derive == Derive::Unaligned && repr.align.is_some_and(|n| n > 1))
+        if !(repr.c || repr.transparent || packed_one) || repr.packed.map_or(false, |n| n > 1)
+            || (derive == Derive::Unaligned && repr.align.map_or(false, |n| n > 1))
         {
             return Err(Declined::Attribute);
         }
         needs_padding_check = derive == Derive::IntoBytes && !repr.transparent && !packed_one
-            && (adt.variants[0].fields.len() > 1 || repr.align.is_some_and(|n| n > 1));
+            && (adt.variants.first().ok_or(Declined::Shape)?.fields.len() > 1 || repr.align.map_or(false, |n| n > 1));
     }
     if matches!(derive, Derive::KnownLayout | Derive::IntoBytes | Derive::FromBytes) && generic {
         // IntoBytes needs an unconditional padding assertion. Generic FromBytes
         // also needs per-field validators for its broader TryFromBytes impl.
         return Err(Declined::Generics);
     }
-    if (derive == Derive::KnownLayout || needs_padding_check)
-        && let Some(field) = adt.variants[0].fields.last()
+    if let Some(field) = adt.variants.first().and_then(|variant| variant.fields.last())
+        .filter(|_| derive == Derive::KnownLayout || needs_padding_check)
     {
         let (start, end) = field.ty_range;
-        let slice = matches!(stream.tokens()[start].kind, TokenKind::Open(Delim::Bracket))
-            && stream.close_of(start).is_some_and(|close| {
+        let slice = matches!(stream.tokens().get(start).map(|token| token.kind), Some(TokenKind::Open(Delim::Bracket)))
+            && stream.close_of(start).map_or(false, |close| {
                 close + 1 == end && find_top_level(stream, start + 1, close, &[';']) == close
             });
         if slice || is_ident(stream, start, "dyn") || (start + 1 == end && is_ident(stream, start, "str")) {
@@ -132,7 +136,7 @@ pub(crate) fn plan_zerocopy(
     Ok(ZerocopyPlan { adt, derive, patch, packed_one, needs_padding_check, known_layout_repr_c })
 }
 
-pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan) -> String {
+pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan<'_>) -> String {
     let ZerocopyPlan { adt, derive, patch, packed_one, needs_padding_check, known_layout_repr_c } = plan;
     let name = &adt.name;
     let impl_generics = adt.impl_generics(None);
@@ -144,7 +148,7 @@ pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan) -> String {
         Derive::KnownLayout => None,
         Derive::Unaligned => (!*packed_one).then_some("Unaligned"),
     };
-    let fields = || adt.variants.iter().flat_map(|variant| &variant.fields);
+    let fields = || adt.variants.iter().flat_map(|variant| variant.fields.iter());
     let mut bounds = adt.where_predicates.clone();
     if let Some(field_trait) = field_trait {
         for field in fields() {
@@ -152,7 +156,7 @@ pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan) -> String {
         }
     } else if *derive == Derive::KnownLayout {
         bounds.push("Self: ::core::marker::Sized".to_owned());
-        if *known_layout_repr_c && let Some(field) = adt.variants[0].fields.last() {
+        if let Some(field) = adt.variants.first().and_then(|v| v.fields.last()).filter(|_| *known_layout_repr_c) {
             bounds.push(format!("{}: ::zerocopy::KnownLayout", field.ty));
         }
     }
@@ -166,7 +170,7 @@ pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan) -> String {
         }
         output.push_str("), \"zerocopy: struct has padding\");\n");
     }
-    // These are trait impls in the consuming crate. The field bounds and layout
+    // SAFETY: For the generated unsafe impls the field bounds and layout
     // assertions above establish the invariants required by the zerocopy traits.
     let mut emit_impl = |trait_name: &str, body: &str| {
         let _ = writeln!(

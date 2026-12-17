@@ -47,30 +47,33 @@
 //! # Records
 //!
 //! A verdict is a record under its [`CheckKey`]: the check, the digests of the shape tapes it
-//! read, its arguments in nanometres / micro-arcseconds and [`CHECK_SCHEMA`]. Moving a part
-//! changes no key of a check of that part alone (its tape is unplaced); editing a detail node
-//! changes none (the tapes are `Detail::Shape`).
+//! read, its arguments, search budgets and [`CHECK_SCHEMA`]. Translation preserves a single-part
+//! check key. Directional checks use the build or pull direction in the part's local frame.
+//! Editing a detail node changes no key (the tapes are `Detail::Shape`).
 
 #![blaze::sans_io]
 
 use blaze_cad_field::{
     AtLeastInside, Bound, CadPlant, Choices, CompileOpts, Detail, Digest, DistanceStopOpts, Ex, Gap, Graph, InspectError, Lanes,
-    Level, Name, Points, Scratch, Solid, Tape, compile, distance_between_stopping, eval_box, eval_grad, eval_point, eval_points,
+    Level, Name, Points, Scratch, Solid, Tape, compile, distance_between_stopping, eval_box_with, eval_grad, eval_point, eval_points,
     simplify,
 };
 use blaze_math::{Aabb3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, Vec};
+use crate::VecGuard;
+use blaze_own::{Alloc, FixedVec, Xxh64};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
-use crate::region::finite_aabb;
+use crate::region::{checked_m, checked_point, finite_aabb};
 use crate::{DraftPlant, FitPlant, InterferencePlant, ModelError, OverhangPlant, Part, WallPlant, placed_tape};
 
 /// The checks' record layout; bumped when a verdict's meaning or a key's fields change, or when
 /// the same key can get another verdict (2: the wall is the inward chord; 3: [`min_wall`]'s
-/// samples are bracketed, so places once unsettled now settle).
-pub const CHECK_SCHEMA: u32 = 3;
+/// samples are bracketed, so places once unsettled now settle; 4: incomplete normal probes remain open;
+/// 5: include search budgets, exact local directions, projection tolerance and assembly witness order;
+/// 6: reject stalled subdivisions and degenerate projection steps).
+pub const CHECK_SCHEMA: u32 = 6;
 
 /// Minimum tape instruction count worth running `simplify` on during octree descent.
 const MIN_SIMPLIFY_INSTRS: usize = 16;
@@ -93,12 +96,28 @@ pub enum CheckKind {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CheckKey {
     pub check: CheckKind,
-    /// The shape tapes' digests (sorted, for the symmetric [`no_interference`]; the second is
-    /// zero for a check of one tape; folded deterministically for an N-part assembly).
+    /// Both bounded search digests for a pair, sorted. For one tape, its search digest and a digest of extra
+    /// search parameters. For assemblies, the ordered digest of placed tapes and witness names.
     pub tapes: [Digest; 2],
     /// The arguments, nanometres, micro-arcseconds, or counts, in the check's order.
     pub args: [i64; 3],
     pub schema: u32,
+}
+
+/// Use the spare digest slot for the inputs that do not fit in three scalar arguments.
+/// Each check kind has a fixed layout. Length-prefix variable-width names.
+fn check_digest(feed: impl FnOnce(&mut dyn FnMut(&[u8]))) -> Digest {
+    let mut lanes = [0, 1, 2, 3].map(Xxh64::new);
+    feed(&mut |bytes| {
+        for lane in &mut lanes {
+            lane.update(bytes);
+        }
+    });
+    let mut bytes = [0; 32];
+    for (hash, word) in lanes.iter().zip(bytes.chunks_exact_mut(8)) {
+        word.copy_from_slice(&hash.finish().to_le_bytes());
+    }
+    bytes
 }
 
 /// Why a check did not settle.
@@ -284,13 +303,14 @@ impl Show for ThinWall {
 /// "gap of 1.2 to 1.21 mm, under the 5 mm clearance", or "parts meet, under the 5 mm clearance"
 impl Show for Interference {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        if self.gap[1].as_nm() <= 0 {
+        let [lo, hi] = self.gap;
+        if hi.as_nm() <= 0 {
             out.put_str("parts meet");
         } else {
             out.put_str("gap of ");
-            put_mm(out, self.gap[0].as_nm(), 3);
+            put_mm(out, lo.as_nm(), 3);
             out.put_str(" to ");
-            put_mm(out, self.gap[1].as_nm(), 3);
+            put_mm(out, hi.as_nm(), 3);
             out.put_str(" mm");
         }
         out.put_str(", under the ");
@@ -302,9 +322,10 @@ impl Show for Interference {
 /// "cover and deck: gap of 1.2 to 1.21 mm, under the 5 mm clearance"
 impl Show for AssemblyInterference {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.put_str(self.names[0].as_str());
+        let [a, b] = &self.names;
+        out.put_str(a.as_str());
         out.put_str(" and ");
-        out.put_str(self.names[1].as_str());
+        out.put_str(b.as_str());
         out.put_str(": ");
         Interference { gap: self.gap, clearance: self.clearance }.show(out);
     }
@@ -432,17 +453,24 @@ fn try_simplify<'s>(cur: &Tape<'_>, choices: Choices<'_>, scratch: Alloc<'s>) ->
 }
 
 /// Evaluate the centres of `kids` (`1..=8`) in one SIMD batch (`Lanes::Eight` / `Lanes::Four` /
-/// `Lanes::One`), writing results into `out[..kids.len()]`.
+/// `Lanes::One`), writing results into the matching prefix of `out`.
 fn batch_eval_centers(t: &Tape<'_>, kids: &[Aabb3], out: &mut [f64; 8], sc: &mut Scratch<'_>) -> Result<(), ModelError> {
     let n = kids.len();
     let mut xs = [0.0f64; 8];
     let mut ys = [0.0f64; 8];
     let mut zs = [0.0f64; 8];
-    for i in 0..n {
-        let c = kids[i].center();
-        xs[i] = c.x;
-        ys[i] = c.y;
-        zs[i] = c.z;
+    let too_many = || ModelError::Argument {
+        function: "batch_eval_centers", arg: "kids", accepted: "at most eight children",
+    };
+    let x = xs.get_mut(..n).ok_or_else(too_many)?;
+    let y = ys.get_mut(..n).ok_or_else(too_many)?;
+    let z = zs.get_mut(..n).ok_or_else(too_many)?;
+    let out = out.get_mut(..n).ok_or_else(too_many)?;
+    for (((x, y), z), kid) in x.iter_mut().zip(y.iter_mut()).zip(z.iter_mut()).zip(kids) {
+        let c = kid.center();
+        *x = c.x;
+        *y = c.y;
+        *z = c.z;
     }
     let lanes = if n == 8 {
         Lanes::Eight
@@ -451,7 +479,7 @@ fn batch_eval_centers(t: &Tape<'_>, kids: &[Aabb3], out: &mut [f64; 8], sc: &mut
     } else {
         Lanes::One
     };
-    eval_points(t, Points { x: &xs[..n], y: &ys[..n], z: &zs[..n] }, &mut out[..n], lanes, sc)?;
+    eval_points(t, Points { x, y, z }, out, lanes, sc)?;
     Ok(())
 }
 
@@ -472,8 +500,8 @@ pub struct MinWallOpts<'s> {
     pub tolerance: Length = Length::nm(1_000),
     /// Cells the search may look at (rule 18).
     pub most_boxes: u64 = 1 << 24,
-    /// Field evaluations one sample's bracket and ray may take; a sample that spends them is
-    /// unsettled.
+    /// Field evaluations for one sample's bracket and ray, capped at 4096.
+    /// A sample that exhausts the budget is unsettled.
     pub most_steps_per_point: u32 = 1 << 12,
 }
 
@@ -494,6 +522,8 @@ const SPLIT_LEVELS: u32 = 4;
 /// The ray's least step is the wall over this: a gap in the material narrower across the ray
 /// can be missed.
 const RAY_STEPS: f64 = 1024.0;
+/// Covers the ray, Newton steps and bisections even across the full f64 exponent range.
+const MAX_PROBE_STEPS: u32 = 4096;
 
 /// The field at points, counted (the cost model's unit), with one sample's budget.
 struct Probe<'a, 't, 's> {
@@ -508,28 +538,30 @@ struct Probe<'a, 't, 's> {
 
 impl Probe<'_, '_, '_> {
     /// The field at `p`, outside any sample's budget (a cell's centre test).
-    fn point(&mut self, p: Vec3) -> f64 {
-        self.points += 1;
+    fn point(&mut self, p: Vec3) -> Result<f64, blaze_own::AllocFailure> {
+        self.points = self.points.saturating_add(1);
         eval_point(self.t, p, self.sc)
     }
 
     /// The field at `p` within the sample's budget; `None` once it is spent.
-    fn f(&mut self, p: Vec3) -> Option<f64> {
+    fn f(&mut self, p: Vec3) -> Result<Option<f64>, ModelError> {
         if self.used >= self.most {
-            return None;
+            return Ok(None);
         }
         self.used += 1;
-        Some(self.point(p))
+        let v = self.point(p)?;
+        Ok(v.is_finite().then_some(v))
     }
 
     /// The field and its gradient at `p` within the sample's budget.
-    fn grad(&mut self, p: Vec3) -> Option<(f64, Vec3)> {
+    fn grad(&mut self, p: Vec3) -> Result<Option<(f64, Vec3)>, ModelError> {
         if self.used >= self.most {
-            return None;
+            return Ok(None);
         }
         self.used += 1;
-        self.points += 1;
-        Some(eval_grad(self.t, p, self.sc))
+        self.points = self.points.saturating_add(1);
+        let (v, g) = eval_grad(self.t, p, self.sc)?;
+        Ok(v.is_finite().then_some((v, g)))
     }
 }
 
@@ -545,7 +577,7 @@ enum Projected {
     /// Newton's steps did not settle, and the centre, the steps and the corners are all of one
     /// sign.
     NoBracket,
-    /// The budget was spent.
+    /// The budget was spent or a field sample was not finite.
     Spent,
 }
 
@@ -561,113 +593,114 @@ enum Sample {
 
 /// The surface crossing between `a` (field `va`) and `b` (of the other sign), narrowed by
 /// bisection on the sign to the tolerance: its inside end, with the gradient there.
-fn narrow(pr: &mut Probe<'_, '_, '_>, a: Vec3, va: f64, b: Vec3, tol: f64) -> Projected {
+fn narrow(pr: &mut Probe<'_, '_, '_>, a: Vec3, va: f64, b: Vec3, tol: f64) -> Result<Projected, ModelError> {
     let (mut inn, mut out) = if va < 0.0 { (a, b) } else { (b, a) };
     while (out - inn).length() > tol {
         let mid = inn + (out - inn) * 0.5;
-        let Some(vm) = pr.f(mid) else { return Projected::Spent };
+        if mid == inn || mid == out {
+            return Ok(Projected::Spent);
+        }
+        let Some(vm) = pr.f(mid)? else { return Ok(Projected::Spent) };
         if vm < 0.0 {
             inn = mid;
         } else {
             out = mid;
         }
     }
-    let Some((_, g)) = pr.grad(inn) else { return Projected::Spent };
-    Projected::At(OnSurface { p: inn, g })
+    let Some((_, g)) = pr.grad(inn)? else { return Ok(Projected::Spent) };
+    Ok(Projected::At(OnSurface { p: inn, g }))
 }
 
 /// A sample in `cell` (module documentation, SAMPLING). `newton_only` is the planted
 /// `NoBracket`.
-fn project(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, tol: f64, newton_only: bool) -> Projected {
+fn project(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, tol: f64, newton_only: bool) -> Result<Projected, ModelError> {
     let c = cell.center();
     let reach = (cell.hi - cell.lo).length();
-    let Some((v0, g0)) = pr.grad(c) else { return Projected::Spent };
+    if !reach.is_finite() {
+        return Ok(Projected::Spent);
+    }
+    let Some((v0, g0)) = pr.grad(c)? else { return Ok(Projected::Spent) };
     let (mut p, mut v, mut g) = (c, v0, g0);
+    let step = |p: Vec3, v: f64, g: Vec3| {
+        let gg = g.dot(g);
+        if !gg.is_finite() || gg < f64::MIN_POSITIVE || v.abs() > f64::MAX * gg.min(1.0) {
+            return None;
+        }
+        let q = p - g * (v / gg);
+        crate::region::finite_vec3(q).then_some(q)
+    };
     if newton_only {
         // PLANTED: Newton's steps alone, until the budget is spent.
         loop {
             if v.abs() <= tol {
-                return Projected::At(OnSurface { p, g });
+                return Ok(Projected::At(OnSurface { p, g }));
             }
-            let gg = g.dot(g);
-            if !(gg > 0.0 && gg.is_finite() && v.is_finite()) {
-                return Projected::Spent;
-            }
-            p = p - g * (v / gg);
-            let Some((vq, gq)) = pr.grad(p) else { return Projected::Spent };
+            let Some(q) = step(p, v, g) else { return Ok(Projected::Spent) };
+            p = q;
+            let Some((vq, gq)) = pr.grad(p)? else { return Ok(Projected::Spent) };
             (v, g) = (vq, gq);
         }
     }
     for _ in 0..NEWTON_STEPS {
         if v.abs() <= tol {
-            return Projected::At(OnSurface { p, g });
+            return Ok(Projected::At(OnSurface { p, g }));
         }
-        let gg = g.dot(g);
-        if !(gg > 0.0 && gg.is_finite() && v.is_finite()) {
-            break;
-        }
-        let q = p - g * (v / gg);
+        let Some(q) = step(p, v, g) else { break };
         // A step out of the cell's reach (or not finite) finds no sample of this cell.
         if !((q - c).length() <= reach) {
             break;
         }
-        let Some((vq, gq)) = pr.grad(q) else { return Projected::Spent };
-        if !vq.is_finite() {
-            break;
-        }
+        let Some((vq, gq)) = pr.grad(q)? else { return Ok(Projected::Spent) };
         if (vq < 0.0) != (v < 0.0) {
             return narrow(pr, p, v, q, tol);
         }
         (p, v, g) = (q, vq, gq);
     }
     if v.abs() <= tol {
-        return Projected::At(OnSurface { p, g });
-    }
-    if !v0.is_finite() {
-        return Projected::NoBracket;
+        return Ok(Projected::At(OnSurface { p, g }));
     }
     for k in cell.corners() {
-        let Some(vk) = pr.f(k) else { return Projected::Spent };
-        if vk.is_finite() && (vk < 0.0) != (v0 < 0.0) {
+        let Some(vk) = pr.f(k)? else { return Ok(Projected::Spent) };
+        if (vk < 0.0) != (v0 < 0.0) {
             return narrow(pr, c, v0, k, tol);
         }
     }
-    Projected::NoBracket
+    Ok(Projected::NoBracket)
 }
 
 /// The wall at a sample of `cell` (module documentation): its chord along the inward normal,
 /// against `wall` (metres).
-fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant: impl Planted<WallPlant>) -> Sample {
+fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant: impl Planted<WallPlant>) -> Result<Sample, ModelError> {
     pr.used = 0;
-    let s = match project(pr, cell, tol, plant.has(WallPlant::NoBracket)) {
+    let s = match project(pr, cell, tol, plant.has(WallPlant::NoBracket))? {
         Projected::At(s) => s,
-        Projected::NoBracket => return Sample::NoBracket,
-        Projected::Spent => return Sample::Open,
+        Projected::NoBracket => return Ok(Sample::NoBracket),
+        Projected::Spent => return Ok(Sample::Open),
     };
     let p = s.p;
     let gl = s.g.length();
-    if !(gl > 0.0 && gl.is_finite()) {
-        return Sample::Open;
+    if !(gl > f64::EPSILON && gl.is_finite()) {
+        return Ok(Sample::Open);
     }
     let inward = s.g * (-1.0 / gl);
     if plant.has(WallPlant::TangentBall) {
         // PLANTED: thin where a ball of diameter `wall` tangent at `p` does not fit.
         let r = wall / 2.0;
-        let Some(f) = pr.f(p + inward * r) else { return Sample::Open };
+        let Some(f) = pr.f(p + inward * r)? else { return Ok(Sample::Open) };
         let depth = -f;
-        return if depth < r - tol { Sample::Thin { at: p, thickness: r + depth } } else { Sample::Thick };
+        return Ok(if depth < r - tol { Sample::Thin { at: p, thickness: r + depth } } else { Sample::Thick });
     }
     // Start two tolerances in: past the surface the sample is within a tolerance of.
     let x0 = 2.0 * tol / gl.min(1.0);
     if x0 >= wall {
-        return Sample::Thick;
+        return Ok(Sample::Thick);
     }
     // ONE BALL: inside, `-f` is the distance to the boundary, so the ball of that radius about
     // the ray's middle is solid; reaching both ends with a tolerance to spare, the ray stays in.
     let middle = (x0 + wall) / 2.0;
-    let Some(fm) = pr.f(p + inward * middle) else { return Sample::Open };
+    let Some(fm) = pr.f(p + inward * middle)? else { return Ok(Sample::Open) };
     if -fm >= (wall - x0) / 2.0 + tol {
-        return Sample::Thick;
+        return Ok(Sample::Thick);
     }
     // March by `|f|` (no step crosses the surface), at least `least`, until the ray leaves.
     let least = tol.max(wall / RAY_STEPS);
@@ -675,9 +708,9 @@ fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant:
     let mut x = x0;
     let left = loop {
         if x >= wall {
-            return Sample::Thick;
+            return Ok(Sample::Thick);
         }
-        let Some(f) = pr.f(p + inward * x) else { return Sample::Open };
+        let Some(f) = pr.f(p + inward * x)? else { return Ok(Sample::Open) };
         if f >= 0.0 {
             break f;
         }
@@ -689,7 +722,10 @@ fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant:
     if left > tol {
         while b - a > tol {
             let mid = a + (b - a) / 2.0;
-            let Some(f) = pr.f(p + inward * mid) else { return Sample::Open };
+            if mid == a || mid == b {
+                return Ok(Sample::Open);
+            }
+            let Some(f) = pr.f(p + inward * mid)? else { return Ok(Sample::Open) };
             if f >= 0.0 {
                 b = mid;
             } else {
@@ -698,17 +734,17 @@ fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant:
         }
     }
     if b >= wall {
-        return Sample::Thick;
+        return Ok(Sample::Thick);
     }
     // A wall's far side faces the near one: the ray leaves through a face within 60 degrees of
     // facing it. One that leaves through a face it runs along (from a sharp edge, or past a
     // convex face curving away) measured no wall.
-    let Some((_, gq)) = pr.grad(p + inward * b) else { return Sample::Open };
+    let Some((_, gq)) = pr.grad(p + inward * b)? else { return Ok(Sample::Open) };
     let gql = gq.length();
     if !(gql > 0.0 && gql.is_finite()) {
-        return Sample::Open;
+        return Ok(Sample::Open);
     }
-    if gq.dot(inward) >= 0.5 * gql { Sample::Thin { at: p, thickness: b } } else { Sample::Thick }
+    Ok(if gq.dot(inward) >= 0.5 * gql { Sample::Thin { at: p, thickness: b } } else { Sample::Thick })
 }
 
 /// [`min_wall`] with a planted bug, for the tests' controls.
@@ -733,7 +769,10 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
     let s_tape = compile(g, part.solid.id(), CompileOpts { alloc: o.scratch, detail: Detail::Shape, .. }).map_err(ModelError::Compile)?;
     let key = CheckKey {
         check: CheckKind::MinWall,
-        tapes: [s_tape.digest(), [0; 32]],
+        tapes: [s_tape.search_digest(), check_digest(|h| {
+            h(&o.most_boxes.to_le_bytes());
+            h(&o.most_steps_per_point.to_le_bytes());
+        })],
         args: [o.wall.as_nm(), i64::from(o.samples_per_wall), o.tolerance.as_nm()],
         schema: CHECK_SCHEMA,
     };
@@ -749,14 +788,14 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
     walk_surface(
         &s_tape, key, leaf, o.most_boxes, o.most_steps_per_point, 0, 0, &mut Scratch::new(o.scratch), o.scratch,
         margin, |_, _| false, |p| p,
-        |pr, c| match wall_at(pr, c, wall, tol, plant) {
+        |pr, c| Ok(match wall_at(pr, c, wall, tol, plant)? {
             Sample::Thick => CellResult::Clear,
             Sample::Thin { at, thickness } => {
-                CellResult::Found(ThinWall { at: lengths(at), thickness: Length::m(thickness), wall: o.wall })
+                CellResult::Found(ThinWall { at: checked_point(at)?, thickness: checked_m(thickness)?, wall: o.wall })
             }
             Sample::NoBracket => CellResult::Refine,
             Sample::Open => CellResult::Open,
-        },
+        }),
     )
 }
 
@@ -782,28 +821,29 @@ fn walk_surface<'s, W>(
     margin: Option<f64>,
     prune: impl Fn(&Aabb3, f64) -> bool,
     witness: impl Fn(Vec3) -> Vec3,
-    mut sample: impl FnMut(&mut Probe<'_, '_, '_>, &Aabb3) -> CellResult<W>,
+    mut sample: impl FnMut(&mut Probe<'_, '_, '_>, &Aabb3) -> Result<CellResult<W>, ModelError>,
 ) -> Result<Checked<W>, ModelError> {
     let root = s_tape.aabb();
     let floor = leaf / f64::from(1u32 << SPLIT_LEVELS);
-    let mut frames: Vec<TapeFrame<'_>, Alloc<'_>> = Vec::new_in(scratch);
-    let mut stack: Vec<(Aabb3, bool), Alloc<'_>> = Vec::new_in(scratch);
-    stack.try_push((root, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
+    let mut frames: VecGuard<'_, TapeFrame<'_>> = VecGuard::new(scratch);
+    let mut stack: VecGuard<'_, (Aabb3, bool)> = VecGuard::new(scratch);
+    stack.try_push((root, false)).map_err(crate::push_failure("a check's box stack"))?;
     let mut samples: u64 = 0;
     let mut open: u64 = 0;
     let mut near: Option<Vec3> = None;
     let mut vals = [0.0f64; 8];
 
     loop {
-        while frames.last().is_some_and(|f| stack.len() <= f.stack_base) {
+        while frames.as_slice().last().is_some_and(|f| stack.as_slice().len() <= f.stack_base) {
             frames.pop();
         }
         let Some((c, center_tested)) = stack.pop() else { break };
-        boxes += 1;
-        if boxes > most_boxes {
+        if boxes >= most_boxes {
+            let boxes = boxes.saturating_add(1);
             let verdict = Verdict::Unknown(Unsettled::Budget { boxes });
             return Ok(Checked { verdict, key, boxes, samples, points });
         }
+        boxes += 1;
         let side = c.longest_side();
         let sampling = side <= leaf;
         if sampling {
@@ -813,12 +853,13 @@ fn walk_surface<'s, W>(
         if prune(&c, reach) {
             continue;
         }
-        let cur_tape = active_tape(s_tape, &frames);
+        let cur_tape = active_tape(s_tape, frames.as_slice());
         // `|f| <= distance` at every level: a centre farther from zero than the half diagonal
         // has no boundary point in its cell.
         if !center_tested {
-            points += 1;
-            if eval_point(cur_tape, c.center(), sc).abs() > reach / 2.0 {
+            points = points.saturating_add(1);
+            let value = eval_point(cur_tape, c.center(), sc)?;
+            if value.is_finite() && value.abs() > reach / 2.0 {
                 continue;
             }
         }
@@ -826,7 +867,7 @@ fn walk_surface<'s, W>(
         // over a cell that small it excludes what the centre test does. Larger cells and the
         // parts of a split one take it.
         if !sampling || side <= leaf / 2.0 {
-            let (iv, choices) = eval_box(cur_tape, &c, sc);
+            let (iv, choices) = eval_box_with(cur_tape, &c, sc, NoPlant)?;
             if iv.lo() > 0.0 || iv.hi() < 0.0 {
                 continue;
             }
@@ -834,40 +875,42 @@ fn walk_surface<'s, W>(
                 let sub = if side > leaf * 2.0 { try_simplify(cur_tape, choices, scratch)? } else { None };
                 if let Some(tape) = sub {
                     frames
-                        .try_push(TapeFrame { tape, region: c, stack_base: stack.len() })
-                        .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
+                        .try_push(TapeFrame { tape, region: c, stack_base: stack.as_slice().len() })
+                        .map_err(crate::push_failure("a check's tape stack"))?;
                 }
-                let child_tape = active_tape(s_tape, &frames);
-                let (kids, n) = split(&c);
-                if boxes + (n as u64) <= most_boxes {
-                    batch_eval_centers(child_tape, &kids[..n], &mut vals, sc)?;
-                    points += n as u64;
-                    for i in 0..n {
-                        let k = kids[i];
+                let child_tape = active_tape(s_tape, frames.as_slice());
+                let kids = split(&c)?;
+                let n = u64::try_from(kids.len()).map_err(crate::out_of_range(ModelError::Argument {
+                    function: "walk_surface", arg: "kids", accepted: "a representable batch size",
+                }))?;
+                if most_boxes - boxes >= n {
+                    batch_eval_centers(child_tape, kids.as_slice(), &mut vals, sc)?;
+                    points = points.saturating_add(n);
+                    for (&k, &value) in kids.iter().zip(vals.iter()) {
                         let k_sampling = k.longest_side() <= leaf;
-                        if vals[i].abs() > (k.hi - k.lo).length() / 2.0 {
+                        if value.is_finite() && value.abs() > (k.hi - k.lo).length() / 2.0 {
                             boxes += 1;
                             if k_sampling {
                                 samples += 1;
                             }
                         } else {
-                            stack.try_push((k, true)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
+                            stack.try_push((k, true)).map_err(crate::push_failure("a check's box stack"))?;
                         }
                     }
                 } else {
-                    for k in &kids[..n] {
-                        stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
+                    for k in kids.as_slice() {
+                        stack.try_push((*k, false)).map_err(crate::push_failure("a check's box stack"))?;
                     }
                 }
                 continue;
             }
         }
         let t = match margin {
-            Some(extra) => tape_for_box(s_tape, &frames, &Aabb3::around(c.center(), Vec3::splat(reach + extra))),
+            Some(extra) => tape_for_box(s_tape, frames.as_slice(), &Aabb3::around(c.center(), Vec3::splat(reach + extra))),
             None => s_tape,
         };
-        let mut pr = Probe { t, sc, points, used: 0, most: most_steps };
-        let res = sample(&mut pr, &c);
+        let mut pr = Probe { t, sc, points, used: 0, most: most_steps.min(MAX_PROBE_STEPS) };
+        let res = sample(&mut pr, &c)?;
         points = pr.points;
         match res {
             CellResult::Clear => {}
@@ -875,9 +918,8 @@ fn walk_surface<'s, W>(
                 return Ok(Checked { verdict: Verdict::Found(found), key, boxes, samples, points });
             }
             CellResult::Refine if side > floor => {
-                let (kids, n) = split(&c);
-                for k in &kids[..n] {
-                    stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
+                for k in split(&c)?.as_slice() {
+                    stack.try_push((*k, false)).map_err(crate::push_failure("a check's box stack"))?;
                 }
             }
             CellResult::Refine | CellResult::Open => {
@@ -887,7 +929,7 @@ fn walk_surface<'s, W>(
         }
     }
     let verdict = match near {
-        Some(p) => Verdict::Unknown(Unsettled::Open { cells: open, near: lengths(p) }),
+        Some(p) => Verdict::Unknown(Unsettled::Open { cells: open, near: checked_point(p)? }),
         None => Verdict::Pass,
     };
     Ok(Checked { verdict, key, boxes, samples, points })
@@ -932,12 +974,22 @@ pub fn no_interference_planted(
     if o.tolerance < Length::ZERO {
         return Err(ModelError::Argument { function: "no_interference", arg: "tolerance", accepted: "a length at least zero" });
     }
-    let (a, b) = if !b.level().at_least(Level::Outside) && a.level().at_least(Level::Outside) { (b, a) } else { (a, b) };
-    let (da, db) = (a.digest(), b.digest());
+    for (arg, tape) in [("a", a), ("b", b)] {
+        if tape.aabb().is_empty() {
+            return Err(ModelError::EmptySolid { function: "no_interference", arg });
+        }
+    }
+    // The field search subdivides its first operand, which must be bounded. Prefer an
+    // outside distance for the second and break ties consistently under a finite budget.
+    let (da, db) = (a.search_digest(), b.search_digest());
+    let rank = |t: &Tape<'_>, digest: Digest| (!finite_aabb(&t.aabb()), t.level().at_least(Level::Outside), digest);
+    let swap = rank(a, da) > rank(b, db);
+    let (a, b) = if swap { (b, a) } else { (a, b) };
+    let most_boxes = o.most_boxes.min(a.limits().most_boxes).min(b.limits().most_boxes);
     let key = CheckKey {
         check: CheckKind::NoInterference,
         tapes: if da <= db { [da, db] } else { [db, da] },
-        args: [o.clearance.as_nm(), o.tolerance.as_nm(), 0],
+        args: [o.clearance.as_nm(), o.tolerance.as_nm(), i64::from(most_boxes)],
         schema: CHECK_SCHEMA,
     };
     let mut sc = Scratch::new(o.scratch);
@@ -945,71 +997,108 @@ pub fn no_interference_planted(
     let gap = distance_between_stopping(
         a,
         b,
-        DistanceStopOpts { tolerance: o.tolerance.as_m(), most_boxes: o.most_boxes, stop_below: Some(c), stop_above: Some(c) },
+        DistanceStopOpts { tolerance: o.tolerance.as_m(), most_boxes, stop_below: Some(c), stop_above: Some(c) },
         &mut sc,
     )
     .map_err(ModelError::Inspect)?;
     let (verdict, boxes) = match gap {
-        Gap::Empty => return Err(ModelError::EmptySolid { function: "no_interference", arg: "a" }),
+        Gap::Empty => return Err(ModelError::EmptySolid { function: "no_interference", arg: if swap { "b" } else { "a" } }),
         Gap::Settled(iv) => (
-            judge(iv.lo(), iv.hi(), c, o.clearance, || Unsettled::Straddles { lo: Length::m(iv.lo()), hi: Length::m(iv.hi()) }),
+            judge(iv.lo(), iv.hi(), c, o.clearance, || Ok(Unsettled::Straddles { lo: checked_m(iv.lo())?, hi: checked_m(iv.hi())? }))?,
             0,
         ),
-        Gap::BudgetSpent { so_far, boxes } => (judge(so_far.lo(), so_far.hi(), c, o.clearance, || Unsettled::Budget { boxes }), boxes),
+        Gap::BudgetSpent { so_far, boxes } => (judge(so_far.lo(), so_far.hi(), c, o.clearance, || Ok(Unsettled::Budget { boxes }))?, boxes),
     };
     let verdict = match verdict {
         Verdict::Unknown(_) if plant.has(InterferencePlant::UnknownPasses) => Verdict::Pass,
-        v => v,
+        Verdict::Pass => Verdict::Pass,
+        Verdict::Found(f) => Verdict::Found(f),
+        Verdict::Unknown(u) => Verdict::Unknown(u),
     };
     Ok(Checked { verdict, key, boxes, samples: 0, points: 0 })
 }
 
-fn judge(lo: f64, hi: f64, c: f64, clearance: Length, open: impl FnOnce() -> Unsettled) -> Verdict<Interference> {
-    if hi < c {
-        Verdict::Found(Interference { gap: [Length::m(lo), Length::m(hi)], clearance })
+fn judge(lo: f64, hi: f64, c: f64, clearance: Length, open: impl FnOnce() -> Result<Unsettled, ModelError>) -> Result<Verdict<Interference>, ModelError> {
+    if !lo.is_finite() || hi.is_nan() || hi < lo {
+        return Err(ModelError::Argument { function: "no_interference", arg: "gap", accepted: "an ordered interval with a finite lower bound" });
+    }
+    Ok(if hi < c {
+        Verdict::Found(Interference { gap: [checked_m(lo)?, checked_m(hi)?], clearance })
     } else if lo >= c {
         Verdict::Pass
     } else {
-        Verdict::Unknown(open())
-    }
+        Verdict::Unknown(open()?)
+    })
 }
 
-/// Deterministic order-independent key fold for an assembly of `n` placed tape digests.
-fn assembly_tapes_key(digests: &mut [Digest]) -> [Digest; 2] {
-    digests.sort_unstable();
-    match digests {
-        [] => [[0; 32], [0; 32]],
-        [a] => [*a, [0; 32]],
-        [a, b] => [*a, *b],
-        many => {
-            let mut acc0 = [0u64; 4];
-            let mut acc1 = [0x9e37_79b9_7f4a_7c15u64; 4];
-            for d in many.iter() {
-                for lane in 0..4 {
-                    let word = u64::from_le_bytes([
-                        d[lane * 8],
-                        d[lane * 8 + 1],
-                        d[lane * 8 + 2],
-                        d[lane * 8 + 3],
-                        d[lane * 8 + 4],
-                        d[lane * 8 + 5],
-                        d[lane * 8 + 6],
-                        d[lane * 8 + 7],
-                    ]);
-                    acc0[lane] = acc0[lane].rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ word;
-                    acc1[lane] = acc1[lane].rotate_left(29).wrapping_add(word).wrapping_mul(0x94d0_49bb_1331_11eb);
-                }
-            }
-            let pack = |w: [u64; 4]| -> Digest {
-                let mut out = [0u8; 32];
-                for lane in 0..4 {
-                    out[lane * 8..lane * 8 + 8].copy_from_slice(&w[lane].to_le_bytes());
-                }
-                out
-            };
-            [pack(acc0), pack(acc1)]
+/// Median BVH with one part per node. Each slice stores its root at the midpoint.
+pub(crate) struct PartNode {
+    index: usize,
+    bounds: Aabb3,
+    subtree: Aabb3,
+}
+
+pub(crate) fn spatial_index<'a>(boxes: impl Iterator<Item = Aabb3>, alloc: Alloc<'a>) -> Result<VecGuard<'a, PartNode>, ModelError> {
+    fn build(nodes: &mut [PartNode]) {
+        if nodes.is_empty() {
+            return;
+        }
+        let mut bounds = Aabb3::EMPTY;
+        for node in nodes.iter() {
+            bounds = bounds.union(&node.bounds);
+        }
+        let span = bounds.hi - bounds.lo;
+        let coordinate = |v: Vec3| {
+            if span.x >= span.y && span.x >= span.z { v.x } else if span.y >= span.z { v.y } else { v.z }
+        };
+        let mid = nodes.len() / 2;
+        nodes.sort_unstable_by(|a, b| {
+            coordinate(a.bounds.center()).total_cmp(&coordinate(b.bounds.center()))
+                .then(a.index.cmp(&b.index))
+        });
+        // Each child has at most half the nodes, bounding both walks by usize::BITS.
+        let (left, rest) = nodes.split_at_mut(mid);
+        if let Some((root, right)) = rest.split_first_mut() {
+            root.subtree = bounds;
+            build(left);
+            build(right);
         }
     }
+
+    let mut nodes = VecGuard::new(alloc);
+    for (index, bounds) in boxes.enumerate() {
+        if bounds.is_empty() {
+            return Err(ModelError::EmptySolid { function: "spatial_index", arg: "bounds" });
+        }
+        if !finite_aabb(&bounds) {
+            return Err(ModelError::Inspect(InspectError::Unbounded { what: "spatial index bounds" }));
+        }
+        nodes.try_push(PartNode { index, bounds, subtree: bounds })
+            .map_err(crate::push_failure("spatial index"))?;
+    }
+    build(nodes.as_mut_slice());
+    Ok(nodes)
+}
+
+/// Visit near subtrees first so a nearest-neighbor query can tighten its search radius.
+pub(crate) fn visit_parts(
+    nodes: &[PartNode],
+    query: &Aabb3,
+    radius: &mut f64,
+    visit: &mut impl FnMut(usize, &mut f64) -> Result<(), ModelError>,
+) -> Result<(), ModelError> {
+    let gap = |slice: &[PartNode]| slice.get(slice.len() / 2).map_or(f64::INFINITY, |n| query.gap(&n.subtree));
+    let (left, rest) = nodes.split_at(nodes.len() / 2);
+    let Some((root, right)) = rest.split_first() else { return Ok(()) };
+    if query.gap(&root.subtree) > *radius {
+        return Ok(());
+    }
+    let (near, far) = if gap(left) <= gap(right) { (left, right) } else { (right, left) };
+    visit_parts(near, query, radius, visit)?;
+    if query.gap(&root.bounds) <= *radius {
+        visit(root.index, radius)?;
+    }
+    visit_parts(far, query, radius, visit)
 }
 
 /// All-pairs interference check over `parts` in their assembly placements, with O(1) AABB
@@ -1038,24 +1127,30 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
     }
     let s = o.scratch;
     let n = parts.len();
-    let mut tapes: Vec<Tape<'_>, Alloc<'_>> = Vec::new_in(s);
-    tapes.try_reserve(n).map_err(|_| ModelError::Alloc { what: "assembly interference tapes" })?;
-    let mut aabbs: Vec<Aabb3, Alloc<'_>> = Vec::new_in(s);
-    aabbs.try_reserve(n).map_err(|_| ModelError::Alloc { what: "assembly interference boxes" })?;
-    let mut digests: Vec<Digest, Alloc<'_>> = Vec::new_in(s);
-    digests.try_reserve(n).map_err(|_| ModelError::Alloc { what: "assembly interference digests" })?;
+    crate::part_number(n)?;
+    let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::new(s);
 
     for part in parts {
         let t = placed_tape(g, part, Detail::Shape, s)?;
-        aabbs.try_push(t.aabb()).map_err(|_| ModelError::Alloc { what: "assembly interference boxes" })?;
-        digests.try_push(t.digest()).map_err(|_| ModelError::Alloc { what: "assembly interference digests" })?;
-        tapes.try_push(t).map_err(|_| ModelError::Alloc { what: "assembly interference tapes" })?;
+        tapes.try_push(t).map_err(crate::push_failure("assembly interference tapes"))?;
     }
 
+    // A finding names the first offending pair by input index and name.
+    let assembly = check_digest(|h| {
+        for (part, tape) in parts.iter().zip(tapes.as_slice().iter()) {
+            let name = part.name.as_str().as_bytes();
+            h(&tape.search_digest());
+            h(&tape.limits().most_boxes.to_le_bytes());
+            // The byte count fits in one byte because Name::CAP is 48.
+            let [len, ..] = name.len().to_le_bytes();
+            h(&[len]);
+            h(name);
+        }
+    });
     let key = CheckKey {
         check: CheckKind::NoInterferenceAssembly,
-        tapes: assembly_tapes_key(&mut digests),
-        args: [o.clearance.as_nm(), o.tolerance.as_nm(), n as i64],
+        tapes: [assembly, [0; 32]],
+        args: [o.clearance.as_nm(), o.tolerance.as_nm(), i64::from(o.most_boxes)],
         schema: CHECK_SCHEMA,
     };
 
@@ -1063,21 +1158,33 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
     let mut total_boxes: u64 = 0;
     let mut first_unknown: Option<Unsettled> = None;
 
-    for i in 0..n {
-        for j in (i + 1)..n {
-            // O(1) AABB broad-phase pruning.
-            let (ai, aj) = (&aabbs[i], &aabbs[j]);
-            if !ai.is_empty() && !aj.is_empty() && finite_aabb(ai) && finite_aabb(aj) && ai.gap(aj) >= c {
-                continue;
+    let tree = spatial_index(tapes.as_slice().iter().map(|t| t.aabb()), s)?;
+    let mut candidates = VecGuard::new(s);
+    for (i, (part, tape)) in parts.iter().zip(tapes.as_slice().iter()).enumerate() {
+        candidates.clear();
+        let mut radius = c;
+        let bounds = tape.aabb();
+        visit_parts(tree.as_slice(), &bounds, &mut radius, &mut |j, _| {
+            if j > i {
+                let other = tapes.as_slice().get(j).ok_or(ModelError::NoPart { id: crate::part_number(j)? })?;
+                if bounds.gap(&other.aabb()) < c {
+                    candidates.try_push(j).map_err(crate::push_failure("interference candidates"))?;
+                }
             }
-            let checked = no_interference(&tapes[i], &tapes[j], o)?;
+            Ok(())
+        })?;
+        candidates.as_mut_slice().sort_unstable();
+        for &j in candidates.as_slice() {
+            let id = crate::part_number(j)?;
+            let other = tapes.as_slice().get(j).ok_or(ModelError::NoPart { id })?;
+            let checked = no_interference(tape, other, o)?;
             total_boxes = total_boxes.saturating_add(checked.boxes);
             match checked.verdict {
                 Verdict::Pass => {}
                 Verdict::Found(f) => {
                     let found = AssemblyInterference {
-                        pair: [i as u32, j as u32],
-                        names: [parts[i].name, parts[j].name],
+                        pair: [crate::part_number(i)?, id],
+                        names: [part.name, parts.get(j).ok_or(ModelError::NoPart { id })?.name],
                         gap: f.gap,
                         clearance: o.clearance,
                     };
@@ -1139,7 +1246,9 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
     let t = compile(g, out.id(), CompileOpts { alloc: o.scratch, detail: Detail::Shape, .. }).map_err(ModelError::Compile)?;
     let key = CheckKey {
         check: CheckKind::FitsWithin,
-        tapes: [t.digest(), [0; 32]],
+        tapes: [t.search_digest(), check_digest(|h| {
+            h(&o.most_boxes.to_le_bytes());
+        })],
         args: [o.tolerance.as_nm(), 0, 0],
         schema: CHECK_SCHEMA,
     };
@@ -1152,8 +1261,8 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
     }
     let tol = o.tolerance.as_m();
     let mut sc = Scratch::new(o.scratch);
-    let mut frames: Vec<TapeFrame<'_>, Alloc<'_>> = Vec::new_in(o.scratch);
-    let mut stack: Vec<Aabb3, Alloc<'_>> = Vec::new_in(o.scratch);
+    let mut frames: VecGuard<'_, TapeFrame<'_>> = VecGuard::new(o.scratch);
+    let mut stack: VecGuard<'_, Aabb3> = VecGuard::new(o.scratch);
     push(&mut stack, root)?;
     let mut boxes: u64 = 0;
     let mut points: u64 = 0;
@@ -1161,17 +1270,18 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
     let mut near: Option<Vec3> = None;
 
     loop {
-        while frames.last().is_some_and(|f| stack.len() <= f.stack_base) {
+        while frames.as_slice().last().is_some_and(|f| stack.as_slice().len() <= f.stack_base) {
             frames.pop();
         }
         let Some(c) = stack.pop() else { break };
-        boxes += 1;
-        if boxes > o.most_boxes {
+        if boxes >= o.most_boxes {
+            let boxes = boxes.saturating_add(1);
             return Ok(Checked { verdict: Verdict::Unknown(Unsettled::Budget { boxes }), key, boxes, samples: 0, points });
         }
-        let cur_tape = active_tape(&t, &frames);
+        boxes += 1;
+        let cur_tape = active_tape(&t, frames.as_slice());
         let side = c.longest_side();
-        let (f, choices) = eval_box(cur_tape, &c, &mut sc);
+        let (f, choices) = eval_box_with(cur_tape, &c, &mut sc, NoPlant)?;
         if f.lo() > -tol {
             continue;
         }
@@ -1179,9 +1289,14 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
         let eval_t = sub.as_ref().unwrap_or(cur_tape);
         let centre = c.center();
         points += 1;
-        let v = eval_point(eval_t, centre, &mut sc);
+        let v = eval_point(eval_t, centre, &mut sc)?;
+        if !v.is_finite() {
+            open += 1;
+            near.get_or_insert(centre);
+            continue;
+        }
         if v < -tol {
-            let found = Overhang { at: lengths(centre), depth: Length::m(-v) };
+            let found = Overhang { at: checked_point(centre)?, depth: checked_m(-v)? };
             return Ok(Checked { verdict: Verdict::Found(found), key, boxes, samples: 0, points });
         }
         if side <= tol {
@@ -1191,16 +1306,15 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
         }
         if let Some(tape) = sub {
             frames
-                .try_push(TapeFrame { tape, region: c, stack_base: stack.len() })
-                .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
+                .try_push(TapeFrame { tape, region: c, stack_base: stack.as_slice().len() })
+                .map_err(crate::push_failure("a check's tape stack"))?;
         }
-        let (kids, n) = split(&c);
-        for k in &kids[..n] {
+        for k in split(&c)?.as_slice() {
             push(&mut stack, *k)?;
         }
     }
     let verdict = match near {
-        Some(p) => Verdict::Unknown(Unsettled::Open { cells: open, near: lengths(p) }),
+        Some(p) => Verdict::Unknown(Unsettled::Open { cells: open, near: checked_point(p)? }),
         None => Verdict::Pass,
     };
     Ok(Checked { verdict, key, boxes, samples: 0, points })
@@ -1218,58 +1332,61 @@ fn box_dot(lo: Vec3, hi: Vec3, u: Vec3) -> f64 {
 #[derive(Clone, Copy)]
 struct MinNode {
     lb: f64,
-    side: f64,
     b: Aabb3,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MinNode>() == 56);
 
 impl MinNode {
     /// Order by smallest `lb`, breaking ties by smallest `side` (depth-first straight to a flat
     /// bottom face so finding `z_min` takes `O(log(H / tol))` pops instead of scanning the face).
     #[inline]
     fn better_than(&self, other: &Self) -> bool {
-        self.lb < other.lb || (self.lb == other.lb && self.side < other.side)
+        self.lb < other.lb || (self.lb == other.lb && self.b.longest_side() < other.b.longest_side())
     }
 }
 
-fn min_heap_push(h: &mut Vec<MinNode, Alloc<'_>>, node: MinNode) -> Result<(), ModelError> {
-    h.try_push(node).map_err(|_| ModelError::Alloc { what: "a check's extent heap" })?;
-    let mut i = h.len() - 1;
+const INVALID_HEAP: ModelError = ModelError::Argument {
+    function: "min_along", arg: "heap", accepted: "a complete binary heap",
+};
+
+fn min_heap_push(h: &mut VecGuard<'_, MinNode>, node: MinNode) -> Result<(), ModelError> {
+    let mut i = h.as_slice().len();
+    h.try_push(node).map_err(crate::push_failure("a check's extent heap"))?;
     while i > 0 {
         let p = (i - 1) / 2;
-        if !h[i].better_than(&h[p]) {
+        let parent = *h.as_slice().get(p).ok_or(INVALID_HEAP)?;
+        if !node.better_than(&parent) {
             break;
         }
-        h.swap(p, i);
+        *h.as_mut_slice().get_mut(i).ok_or(INVALID_HEAP)? = parent;
         i = p;
     }
+    *h.as_mut_slice().get_mut(i).ok_or(INVALID_HEAP)? = node;
     Ok(())
 }
 
-fn min_heap_pop(h: &mut Vec<MinNode, Alloc<'_>>) -> Option<MinNode> {
-    let n = h.len();
-    if n == 0 {
-        return None;
-    }
-    h.swap(0, n - 1);
-    let top = h.pop();
-    let n = h.len();
+fn min_heap_pop(h: &mut VecGuard<'_, MinNode>) -> Result<Option<MinNode>, ModelError> {
+    let Some(last) = h.pop() else { return Ok(None) };
+    let Some(&top) = h.as_slice().first() else { return Ok(Some(last)) };
     let mut i = 0;
-    loop {
-        let (l, r) = (2 * i + 1, 2 * i + 2);
-        let mut m = i;
-        if l < n && h[l].better_than(&h[m]) {
-            m = l;
-        }
-        if r < n && h[r].better_than(&h[m]) {
-            m = r;
-        }
-        if m == i {
+    // Only internal nodes have children, so 2*i + 2 <= len.
+    while i < h.as_slice().len() / 2 {
+        let left = 2 * i + 1;
+        let child = *h.as_slice().get(left).ok_or(INVALID_HEAP)?;
+        let (next, best) = match h.as_slice().get(left + 1) {
+            Some(&right) if right.better_than(&child) => (left + 1, right),
+            Some(_) | None => (left, child),
+        };
+        if !best.better_than(&last) {
             break;
         }
-        h.swap(i, m);
-        i = m;
+        *h.as_mut_slice().get_mut(i).ok_or(INVALID_HEAP)? = best;
+        i = next;
     }
-    top
+    *h.as_mut_slice().get_mut(i).ok_or(INVALID_HEAP)? = last;
+    Ok(Some(top))
 }
 
 /// Result of locating the solid's minimum extent `min_{f(p) <= 0} dot(p, u)`.
@@ -1291,86 +1408,85 @@ fn min_along(
     sc: &mut Scratch<'_>,
     scratch: Alloc<'_>,
 ) -> Result<MinExtent, ModelError> {
-    let mut heap: Vec<MinNode, Alloc<'_>> = Vec::new_in(scratch);
-    min_heap_push(&mut heap, MinNode { lb: box_dot(root.lo, root.hi, u), side: root.longest_side(), b: root })?;
+    let mut heap: VecGuard<'_, MinNode> = VecGuard::new(scratch);
+    min_heap_push(&mut heap, MinNode { lb: box_dot(root.lo, root.hi, u), b: root })?;
     let mut ub = f64::INFINITY;
-    while let Some(node) = min_heap_pop(&mut heap) {
+    while let Some(node) = min_heap_pop(&mut heap)? {
         if ub.is_finite() && ub - node.lb <= tol {
             return Ok(MinExtent::Found(node.lb));
         }
         if node.lb >= ub {
             break;
         }
-        *boxes += 1;
-        if *boxes > most_boxes {
+        if *boxes >= most_boxes {
+            *boxes = (*boxes).saturating_add(1);
             return Ok(MinExtent::Budget);
         }
+        *boxes += 1;
         let c = node.b.center();
         *points += 1;
-        if eval_point(t, c, sc) <= 0.0 {
+        let value = eval_point(t, c, sc)?;
+        if !value.is_finite() {
+            return Err(ModelError::Argument { function: "min_along", arg: "field", accepted: "finite field samples" });
+        }
+        if value <= 0.0 {
             ub = ub.min(c.dot(u));
             if ub - node.lb <= tol {
                 return Ok(MinExtent::Found(node.lb));
             }
         }
-        if (ub.is_finite() && node.side <= tol * 0.25) || node.side <= 1e-9 {
+        let side = node.b.longest_side();
+        if (ub.is_finite() && side <= tol * 0.25) || side <= 1e-9 {
             continue;
         }
-        let (kids, n) = split(&node.b);
-        for k in &kids[..n] {
+        for k in split(&node.b)?.as_slice() {
             let klb = box_dot(k.lo, k.hi, u);
             if klb >= ub {
                 continue;
             }
-            let (iv, _) = eval_box(t, k, sc);
+            let (iv, _) = eval_box_with(t, k, sc, NoPlant)?;
             if iv.lo() > 0.0 {
                 continue;
             }
-            min_heap_push(&mut heap, MinNode { lb: klb, side: k.longest_side(), b: *k })?;
+            min_heap_push(&mut heap, MinNode { lb: klb, b: *k })?;
         }
     }
     if ub.is_finite() { Ok(MinExtent::Found(ub)) } else { Ok(MinExtent::Empty) }
-}
-
-/// Deterministic key word packing a unit direction and a tolerance (nm) into one `i64`.
-fn dir_tol_key(u: Vec3, tol_nm: i64) -> i64 {
-    let q = |x: f64| core::f64::math::round(x * 1_000_000.0) as i64;
-    let mut h = (tol_nm as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    for c in [q(u.x), q(u.y), q(u.z)] {
-        h = h.rotate_left(17).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (c as u64);
-    }
-    h as i64
 }
 
 /// Recover a verified outward unit normal at surface sample `s`. Uses the AD gradient `s.g` when
 /// non-zero (verifying its outward sign at distance `eps` to guard against `O(1e-16)` sign flips
 /// on primitives like `Cone` that compute `±sqrt(dx^2 + dy^2)`), and falls back to central
 /// differences at `eps` if AD vanished right on an exact zero of `sqrt`.
-fn surface_normal(pr: &mut Probe<'_, '_, '_>, s: &OnSurface, eps: f64) -> Option<Vec3> {
-    let gl = s.g.length();
-    if gl > 0.0 && gl.is_finite() {
-        let mut n = s.g * (1.0 / gl);
-        if let (Some(fp), Some(fm)) = (pr.f(s.p + n * eps), pr.f(s.p - n * eps))
-            && fp < 0.0
-            && fm > 0.0
-        {
+fn surface_normal(pr: &mut Probe<'_, '_, '_>, s: &OnSurface, eps: f64) -> Result<Option<Vec3>, ModelError> {
+    if let Some(mut n) = s.g.normalized() {
+        let Some(fp) = pr.f(s.p + n * eps)? else { return Ok(None) };
+        let Some(fm) = pr.f(s.p - n * eps)? else { return Ok(None) };
+        if fp < 0.0 && fm > 0.0 {
             n = -n;
         }
-        return Some(n);
+        return Ok(Some(n));
     }
-    let fx = pr.f(s.p + Vec3::new(eps, 0.0, 0.0))? - pr.f(s.p - Vec3::new(eps, 0.0, 0.0))?;
-    let fy = pr.f(s.p + Vec3::new(0.0, eps, 0.0))? - pr.f(s.p - Vec3::new(0.0, eps, 0.0))?;
-    let fz = pr.f(s.p + Vec3::new(0.0, 0.0, eps))? - pr.f(s.p - Vec3::new(0.0, 0.0, eps))?;
-    let fd = Vec3::new(fx, fy, fz);
-    let fl = fd.length();
-    if fl > 0.0 && fl.is_finite() { Some(fd * (1.0 / fl)) } else { None }
+    let mut difference = |offset: Vec3| -> Result<Option<f64>, ModelError> {
+        let Some(plus) = pr.f(s.p + offset)? else { return Ok(None) };
+        Ok(pr.f(s.p - offset)?.map(|minus| plus - minus))
+    };
+    let Some(fx) = difference(Vec3::new(eps, 0.0, 0.0))? else { return Ok(None) };
+    let Some(fy) = difference(Vec3::new(0.0, eps, 0.0))? else { return Ok(None) };
+    let Some(fz) = difference(Vec3::new(0.0, 0.0, eps))? else { return Ok(None) };
+    Ok(Vec3::new(fx, fy, fz).normalized())
 }
 
 fn normalize_dir(dir: [f64; 3], function: &'static str, arg: &'static str) -> Result<Vec3, ModelError> {
     if !dir.iter().all(|v| v.is_finite()) {
         return Err(ModelError::Argument { function, arg, accepted: "a finite non-zero direction" });
     }
-    let v = Vec3::new(dir[0], dir[1], dir[2]);
+    let [x, y, z] = dir;
+    let scale = x.abs().max(y.abs()).max(z.abs());
+    if scale == 0.0 {
+        return Err(ModelError::Argument { function, arg, accepted: "a finite non-zero direction" });
+    }
+    let v = Vec3::new(x / scale, y / scale, z / scale);
     v.normalized().ok_or(ModelError::Argument { function, arg, accepted: "a finite non-zero direction" })
 }
 
@@ -1401,10 +1517,12 @@ struct SurfaceHit {
 }
 
 impl SurfaceHit {
-    fn world(self) -> ([Length; 3], [f64; 3]) {
+    fn world(self) -> Result<([Length; 3], [f64; 3]), ModelError> {
         let at_world = self.lin.apply(self.p_local) + self.shift;
-        let n_world = self.lin.apply(self.n_local).normalized().unwrap_or(self.n_local);
-        (lengths(at_world), n_world.to_array())
+        let n_world = self.lin.apply(self.n_local).normalized().ok_or(ModelError::Argument {
+            function: "surface normal", arg: "placement", accepted: "a non-singular rigid placement",
+        })?;
+        Ok((checked_point(at_world)?, n_world.to_array()))
     }
 }
 
@@ -1420,7 +1538,7 @@ fn check_surface_normals<K: Ex, P: Planted<CadPlant>, W, F>(
     mut check: F,
 ) -> Result<Checked<W>, ModelError>
 where
-    F: FnMut(f64, SurfaceHit) -> Option<W>,
+    F: FnMut(f64, SurfaceHit) -> Result<Option<W>, ModelError>,
 {
     if cfg.sample_size <= Length::ZERO {
         return Err(ModelError::Argument { function: cfg.function, arg: "sample_size", accepted: "a length above zero" });
@@ -1437,14 +1555,23 @@ where
     let world_dir = normalize_dir(cfg.dir, cfg.function, cfg.dir_arg)?;
     let lin = part.placement.linear();
     let shift = part.placement.shift_m();
-    let local_dir = lin.transpose().apply(world_dir).normalized().unwrap_or(world_dir);
+    let local_dir = lin.transpose().apply(world_dir).normalized().ok_or(ModelError::Argument {
+        function: cfg.function, arg: "placement", accepted: "a non-singular rigid placement",
+    })?;
 
     let s_tape = compile(g, part.solid.id(), CompileOpts { alloc: cfg.scratch, detail: Detail::Shape, .. })
         .map_err(ModelError::Compile)?;
     let key = CheckKey {
         check: cfg.check,
-        tapes: [s_tape.digest(), [0; 32]],
-        args: [cfg.angle.as_microarcsec(), cfg.sample_size.as_nm(), dir_tol_key(local_dir, cfg.base_tolerance.as_nm())],
+        tapes: [s_tape.search_digest(), check_digest(|h| {
+            for x in local_dir.to_array() {
+                h(&x.to_le_bytes());
+            }
+            h(&cfg.tolerance.as_nm().to_le_bytes());
+            h(&cfg.most_boxes.to_le_bytes());
+            h(&cfg.most_steps_per_point.to_le_bytes());
+        })],
+        args: [cfg.angle.as_microarcsec(), cfg.sample_size.as_nm(), cfg.base_tolerance.as_nm()],
         schema: CHECK_SCHEMA,
     };
     let eval_dir = if cfg.flip_eval_dir { -local_dir } else { local_dir };
@@ -1483,18 +1610,18 @@ where
         // Even when a planted bug flips eval_dir, exclude the base along local_dir.
         |c, reach| box_dot(c.hi, c.lo, local_dir) + reach <= base_cut,
         |p| lin.apply(p) + shift,
-        |pr, c| match project(pr, c, tol, false) {
+        |pr, c| Ok(match project(pr, c, tol, false)? {
             Projected::At(s) if s.p.dot(local_dir) <= base_cut => CellResult::Clear,
             Projected::At(s) => {
-                let Some(n_local) = surface_normal(pr, &s, eps) else {
-                    return CellResult::Open;
+                let Some(n_local) = surface_normal(pr, &s, eps)? else {
+                    return Ok(CellResult::Open);
                 };
-                check(n_local.dot(eval_dir), SurfaceHit { lin, shift, p_local: s.p, n_local })
+                check(n_local.dot(eval_dir), SurfaceHit { lin, shift, p_local: s.p, n_local })?
                     .map_or(CellResult::Clear, CellResult::Found)
             }
             Projected::NoBracket => CellResult::Refine,
             Projected::Spent => CellResult::Open,
-        },
+        }),
     )
 }
 
@@ -1519,7 +1646,8 @@ pub struct OverhangOpts<'s> {
     pub tolerance: Length = Length::nm(1_000),
     /// Cells the search may look at (rule 18).
     pub most_boxes: u64 = 1 << 24,
-    /// Field evaluations one sample's projection may take; a sample that spends them is unsettled.
+    /// Field evaluations for one sample's projection, capped at 4096.
+    /// A sample that exhausts the budget is unsettled.
     pub most_steps_per_point: u32 = 1 << 12,
 }
 
@@ -1570,11 +1698,11 @@ pub fn overhang_check_planted<K: Ex, P: Planted<CadPlant>>(
         },
         |d, hit| {
             if d < -sin_max - 1e-9 {
-                let (at, normal) = hit.world();
+                let (at, normal) = hit.world()?;
                 let angle = Angle::radians(blaze_math::asin((-d).clamp(0.0, 1.0)));
-                Some(OverhangFace { at, normal, angle, max_angle: o.max_angle })
+                Ok(Some(OverhangFace { at, normal, angle, max_angle: o.max_angle }))
             } else {
-                None
+                Ok(None)
             }
         },
     )
@@ -1601,7 +1729,8 @@ pub struct DraftOpts<'s> {
     pub tolerance: Length = Length::nm(1_000),
     /// Cells the search may look at (rule 18).
     pub most_boxes: u64 = 1 << 24,
-    /// Field evaluations one sample's projection may take; a sample that spends them is unsettled.
+    /// Field evaluations for one sample's projection, capped at 4096.
+    /// A sample that exhausts the budget is unsettled.
     pub most_steps_per_point: u32 = 1 << 12,
 }
 
@@ -1655,11 +1784,11 @@ pub fn draft_angle_check_planted<K: Ex, P: Planted<CadPlant>>(
         |d_raw, hit| {
             let d = if ignore_sign { d_raw.abs() } else { d_raw };
             if d < sin_min - 1e-9 {
-                let (at, normal) = hit.world();
+                let (at, normal) = hit.world()?;
                 let angle = Angle::radians(blaze_math::asin(d_raw.clamp(-1.0, 1.0)));
-                Some(DraftFace { at, normal, angle, min_draft: o.min_draft, undercut: d_raw < -1e-9 })
+                Ok(Some(DraftFace { at, normal, angle, min_draft: o.min_draft, undercut: d_raw < -1e-9 }))
             } else {
-                None
+                Ok(None)
             }
         },
     )
@@ -1667,40 +1796,105 @@ pub fn draft_angle_check_planted<K: Ex, P: Planted<CadPlant>>(
 
 // ---- common helpers ----------------------------------------------------------------------
 
-fn lengths(p: Vec3) -> [Length; 3] {
-    [Length::m(p.x), Length::m(p.y), Length::m(p.z)]
-}
-
-fn push(stack: &mut Vec<Aabb3, Alloc<'_>>, b: Aabb3) -> Result<(), ModelError> {
-    stack.try_push(b).map_err(|_| ModelError::Alloc { what: "a check's box stack" })
+fn push(stack: &mut VecGuard<'_, Aabb3>, b: Aabb3) -> Result<(), ModelError> {
+    stack.try_push(b).map_err(crate::push_failure("a check's box stack"))
 }
 
 /// The cell cut at the middle of each axis at least half as long as its longest (so cells stay
 /// near cubes however flat the start): two, four or eight children, in a fixed order.
-pub(crate) fn split(b: &Aabb3) -> ([Aabb3; 8], usize) {
+fn split(b: &Aabb3) -> Result<FixedVec<Aabb3, 8>, ModelError> {
     let size = b.hi - b.lo;
     let longest = b.longest_side();
-    let cut = [size.x * 2.0 >= longest, size.y * 2.0 >= longest, size.z * 2.0 >= longest];
     let mid = b.center();
-    let mut out = [*b; 8];
-    let mut n = 0;
+    let cut = [
+        size.x * 2.0 >= longest && b.lo.x < mid.x && mid.x < b.hi.x,
+        size.y * 2.0 >= longest && b.lo.y < mid.y && mid.y < b.hi.y,
+        size.z * 2.0 >= longest && b.lo.z < mid.z && mid.z < b.hi.z,
+    ];
+    if !cut.iter().any(|&axis| axis) {
+        return Err(ModelError::Argument {
+            function: "split", arg: "bounds", accepted: "a representable interior midpoint on a long axis",
+        });
+    }
+    let [cut_x, cut_y, cut_z] = cut;
+    let mut out = FixedVec::new();
     for i in 0..8usize {
-        let bit = [i & 1 != 0, i & 2 != 0, i & 4 != 0];
-        if (bit[0] && !cut[0]) || (bit[1] && !cut[1]) || (bit[2] && !cut[2]) {
+        let (x, y, z) = (i & 1 != 0, i & 2 != 0, i & 4 != 0);
+        if (x && !cut_x) || (y && !cut_y) || (z && !cut_z) {
             continue;
         }
         let (mut lo, mut hi) = (b.lo, b.hi);
-        if cut[0] {
-            if bit[0] { lo.x = mid.x } else { hi.x = mid.x }
+        if cut_x {
+            if x { lo.x = mid.x } else { hi.x = mid.x }
         }
-        if cut[1] {
-            if bit[1] { lo.y = mid.y } else { hi.y = mid.y }
+        if cut_y {
+            if y { lo.y = mid.y } else { hi.y = mid.y }
         }
-        if cut[2] {
-            if bit[2] { lo.z = mid.z } else { hi.z = mid.z }
+        if cut_z {
+            if z { lo.z = mid.z } else { hi.z = mid.z }
         }
-        out[n] = Aabb3::new(lo, hi);
-        n += 1;
+        out.push(Aabb3::new(lo, hi)).map_err(|blaze_own::Full { .. }| ModelError::Argument {
+            function: "split", arg: "bounds", accepted: "at most eight children",
+        })?;
     }
-    (out, n)
+    Ok(out)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{InterferenceOpts, OverhangOpts, no_interference, no_interference_assembly, overhang_check};
+    use blaze_cad_field::{BoxOpts, CompileOpts, Detail, Graph, GraphOpts, HalfSpaceOpts, Name, Placement, compile};
+    use blaze_units::Length;
+    use crate::{ModelError, Part, PartOpts, placed_tape};
+
+    #[test]
+    fn surface_key_distinguishes_direction_tolerance_and_budgets() -> Result<(), ModelError> {
+        let scratch = blaze_own::testing::heap().alloc();
+        let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
+        let solid = g.cuboid(BoxOpts { size: [Length::mm(10.0); 3], .. })?;
+        let part = Part::new(&mut g, PartOpts { solid, name: "cube" })?;
+        let opts = OverhangOpts { scratch, most_boxes: 1, .. };
+        let key = |o| overhang_check(&g, &part, o).map(|check| check.key);
+        let baseline = key(opts)?;
+        assert_ne!(baseline, key(OverhangOpts { build_dir: [1e-7, 0.0, 1.0], ..opts })?);
+        assert_ne!(baseline, key(OverhangOpts { tolerance: Length::nm(2_000), ..opts })?);
+        assert_ne!(baseline, key(OverhangOpts { most_boxes: 2, ..opts })?);
+        assert_ne!(baseline, key(OverhangOpts { most_steps_per_point: 1, ..opts })?);
+        Ok(())
+    }
+
+    #[test]
+    fn symmetric_pair_search_and_ordered_assembly_witnesses() -> Result<(), ModelError> {
+        let scratch = blaze_own::testing::heap().alloc();
+        let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
+        let big = g.cuboid(BoxOpts { size: [Length::mm(100.0); 3], .. })?;
+        let small = g.cuboid(BoxOpts { size: [Length::mm(1.0); 3], .. })?;
+        let a: Part = Part::new(&mut g, PartOpts { solid: big, name: "a" })?.weaken();
+        let b: Part = Part::new(&mut g, PartOpts { solid: small, name: "b" })?
+            .moved_to(Placement::shift(Length::mm(30.0), Length::ZERO, Length::ZERO)).weaken();
+        let ta = placed_tape(&mut g, &a, Detail::Shape, scratch)?;
+        let tb = placed_tape(&mut g, &b, Detail::Shape, scratch)?;
+        let opts = InterferenceOpts { scratch, clearance: Length::mm(1.0), most_boxes: 1, .. };
+        let ab = no_interference(&ta, &tb, opts)?;
+        let ba = no_interference(&tb, &ta, opts)?;
+        assert_eq!(ab.key, ba.key);
+        assert_eq!(ab.verdict, ba.verdict);
+        let half = g.half_space(HalfSpaceOpts { .. })?;
+        let unbounded = compile(&g, half.id(), CompileOpts { alloc: scratch, .. })?;
+        let forward = no_interference(&ta, &unbounded, opts)?;
+        let reverse = no_interference(&unbounded, &ta, opts)?;
+        assert_eq!(forward, reverse);
+        let empty = g.empty()?;
+        let te = compile(&g, empty.id(), CompileOpts { alloc: scratch, .. })?;
+        assert!(matches!(no_interference(&te, &ta, opts), Err(ModelError::EmptySolid { arg: "a", .. })));
+        assert!(matches!(no_interference(&ta, &te, opts), Err(ModelError::EmptySolid { arg: "b", .. })));
+        let more = InterferenceOpts { most_boxes: 2, ..opts };
+        assert_ne!(ab.key, no_interference(&ta, &tb, more)?.key);
+        let first = no_interference_assembly(&mut g, &[a, b], opts)?;
+        let reversed = no_interference_assembly(&mut g, &[b, a], opts)?;
+        assert_ne!(first.key, reversed.key);
+        let renamed = Part { name: Name::new("other"), ..a };
+        assert_ne!(first.key, no_interference_assembly(&mut g, &[renamed, b], opts)?.key);
+        Ok(())
+    }
 }

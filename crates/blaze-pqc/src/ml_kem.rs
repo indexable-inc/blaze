@@ -11,6 +11,7 @@
 //!   verified `< 3329` once when constructing [`MlKem768EncapKey`] / [`MlKem1024EncapKey`].
 //! - Strict FIPS 203 §7.3 decapsulation key validation: verifies both `H(ek) == dk[h]` and the
 //!   embedded `ek` modulus check when constructing [`MlKem768DecapKey`] / [`MlKem1024DecapKey`].
+//!   Import also requires canonical private polynomial coefficients.
 //! - Constant-time implicit rejection in decapsulation: ciphertext equality comparison and
 //!   selection between `K'` and `J(z || c)` execute with zero secret-dependent branches.
 //! - Barrett modular multiplication and compression use zero variable-time division instructions.
@@ -19,6 +20,7 @@
 
 use core::fmt;
 
+use crate::ct::Choice;
 use crate::sha3::{Sha3_512, Shake128, Shake256, sha3_256, shake256_parts};
 use crate::{ct_eq, ct_eq_mask, ct_select_bytes, zeroize_bytes};
 
@@ -85,6 +87,13 @@ impl SharedSecret {
         Self(bytes)
     }
 
+    /// Transfer a KEM result out of scratch storage, wiping the source.
+    pub(crate) fn take_from(bytes: &mut [u8; SHARED_SECRET_LEN]) -> Self {
+        let secret = Self(*bytes);
+        zeroize_bytes(bytes);
+        secret
+    }
+
     /// Borrow the 32 shared secret bytes.
     #[inline]
     #[must_use]
@@ -100,7 +109,17 @@ impl SharedSecret {
     }
 }
 
-redacted_debug!(SharedSecret, wipe 0);
+impl core::fmt::Debug for SharedSecret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SharedSecret([REDACTED])")
+    }
+}
+
+impl Drop for SharedSecret {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.0);
+    }
+}
 
 impl PartialEq for SharedSecret {
     fn eq(&self, other: &Self) -> bool {
@@ -175,11 +194,11 @@ const fn bit_rev7(mut x: u16) -> u16 {
 
 const fn build_zetas() -> [u16; 128] {
     let mut table = [0u16; 128];
-    let mut idx = 0usize;
+    let mut remaining: &mut [u16] = &mut table;
     let mut i = 0u16;
-    while idx < 128 {
-        table[idx] = pow_mod(17, bit_rev7(i));
-        idx += 1;
+    while let Some((slot, rest)) = remaining.split_first_mut() {
+        *slot = pow_mod(17, bit_rev7(i));
+        remaining = rest;
         i += 1;
     }
     table
@@ -187,11 +206,11 @@ const fn build_zetas() -> [u16; 128] {
 
 const fn build_gammas() -> [u16; 128] {
     let mut table = [0u16; 128];
-    let mut idx = 0usize;
+    let mut remaining: &mut [u16] = &mut table;
     let mut i = 0u16;
-    while idx < 128 {
-        table[idx] = pow_mod(17, 2 * bit_rev7(i) + 1);
-        idx += 1;
+    while let Some((slot, rest)) = remaining.split_first_mut() {
+        *slot = pow_mod(17, 2 * bit_rev7(i) + 1);
+        remaining = rest;
         i += 1;
     }
     table
@@ -213,10 +232,7 @@ impl Poly {
     const ZERO: Self = Self([0u16; N]);
 
     fn zeroize(&mut self) {
-        for c in self.0.iter_mut() {
-            *c = 0;
-        }
-        core::hint::black_box(&self.0);
+        crate::ct::zeroize_u16(&mut self.0);
     }
 
     fn add_assign(&mut self, rhs: &Self) {
@@ -391,12 +407,19 @@ fn decode_pair([b0, b1, b2]: [u8; 3]) -> [u16; 2] {
     ]
 }
 
-/// Decode a full 384-byte polynomial with branchless reduction for secret coefficients.
-fn byte_decode_12_mod_q(bytes: &[u8]) -> Poly {
+fn decoded_pairs(mut bytes: &[u8]) -> impl Iterator<Item = [u16; 2]> + '_ {
+    core::iter::from_fn(move || {
+        let [b0, b1, b2, rest @ ..] = bytes else { return None };
+        bytes = rest;
+        Some(decode_pair([*b0, *b1, *b2]))
+    })
+}
+
+/// Key import checks canonicality before any polynomial enters the arithmetic core.
+fn byte_decode_12(bytes: &[u8]) -> Poly {
     let mut poly = Poly::ZERO;
-    for (dst, &src) in poly.0.as_chunks_mut::<2>().0.iter_mut().zip(bytes.as_chunks::<3>().0) {
-        let [x, y] = decode_pair(src);
-        *dst = [reduce_once(x), reduce_once(y)];
+    for (dst, pair) in poly.0.chunks_exact_mut(2).zip(decoded_pairs(bytes)) {
+        dst.copy_from_slice(&pair);
     }
     poly
 }
@@ -475,10 +498,9 @@ fn hash_g(a: &[u8], b: &[u8]) -> ([u8; 32], [u8; 32]) {
     let mut full = h.finalize();
     let mut first = [0u8; 32];
     let mut second = [0u8; 32];
-    if let Some((l, r)) = full.split_at_checked(32) {
-        first.copy_from_slice(l);
-        second.copy_from_slice(r);
-    }
+    let (l, r) = full.split_at(32);
+    first.copy_from_slice(l);
+    second.copy_from_slice(r);
     zeroize_bytes(&mut full);
     (first, second)
 }
@@ -492,17 +514,23 @@ fn hash_j(z: &[u8; 32], c: &[u8]) -> [u8; SHARED_SECRET_LEN] {
 // Generic FIPS 203 core parameterized over (K, DU, DV)
 // ---------------------------------------------------------------------------
 
+fn canonical_coefficients(bytes: &[u8]) -> Choice {
+    let mut valid = Choice::TRUE;
+    for [x, y] in decoded_pairs(bytes) {
+        valid = valid.and(Choice::from_u16_lt(x, Q)).and(Choice::from_u16_lt(y, Q));
+    }
+    valid
+}
+
 /// Validate `ek` per FIPS 203 §7.2: exact length and every 12-bit coefficient `< 3329`.
 fn validate_ek<const K: usize>(ek: &[u8]) -> Result<(), MlKemError> {
     let expected = 384 * K + 32;
     if ek.len() != expected {
         return Err(MlKemError::InvalidLength { expected, got: ek.len() });
     }
-    for &chunk in ek.as_chunks::<3>().0.iter().take(128 * K) {
-        let [x, y] = decode_pair(chunk);
-        if x >= Q || y >= Q {
-            return Err(MlKemError::InvalidEncapsulationKey);
-        }
+    let (t_hat, _) = ek.split_at(384 * K);
+    if !canonical_coefficients(t_hat).declassify_bool() {
+        return Err(MlKemError::InvalidEncapsulationKey);
     }
     Ok(())
 }
@@ -521,7 +549,10 @@ fn validate_dk<const K: usize>(dk: &[u8]) -> Result<(), MlKemError> {
         .ok_or(MlKemError::InvalidDecapsulationKey)?;
     validate_ek::<K>(ek).map_err(|_| MlKemError::InvalidDecapsulationKey)?;
     let h_computed = sha3_256(ek);
-    if !ct_eq(&h_computed, h_stored) {
+    // Additionally require a canonical encoding of the private NTT coefficients.
+    let (s_hat, _) = dk.split_at(dk_pke_len);
+    let valid = canonical_coefficients(s_hat).and(crate::ct::ct_eq_bytes(&h_computed, h_stored));
+    if !valid.declassify_bool() {
         return Err(MlKemError::InvalidDecapsulationKey);
     }
     Ok(())
@@ -529,11 +560,13 @@ fn validate_dk<const K: usize>(dk: &[u8]) -> Result<(), MlKemError> {
 
 /// FIPS 203 Algorithms 13 & 16 (`ML-KEM.KeyGen_internal`).
 fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
-    mut d: [u8; 32],
-    mut z: [u8; 32],
-) -> ([u8; EK_LEN], [u8; DK_LEN]) {
+    d: &mut [u8; 32],
+    z: &mut [u8; 32],
+    dk: &mut [u8; DK_LEN],
+) -> [u8; EK_LEN] {
     let k_byte = u8::try_from(K).unwrap_or(0);
-    let (rho, mut sigma) = hash_g(&d, &[k_byte]);
+    let (rho, mut sigma) = hash_g(d, &[k_byte]);
+    zeroize_bytes(d);
 
     let mut s_hat = [Poly::ZERO; K];
     let mut e_hat = [Poly::ZERO; K];
@@ -549,8 +582,8 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
         nonce = nonce.wrapping_add(1);
     }
 
+    zeroize_bytes(&mut sigma);
     let mut ek = [0u8; EK_LEN];
-    let mut dk = [0u8; DK_LEN];
 
     // t_hat = A_hat * s_hat + e_hat; encode t_hat into ek and s_hat into dk_pke.
     for i in 0..K {
@@ -559,15 +592,18 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
         for (j, s_j) in s_hat.iter().enumerate() {
             let col_j = u8::try_from(j).unwrap_or(0);
             let a_ij = sample_ntt(&rho, col_j, row_i);
-            let prod = multiply_ntts(&a_ij, s_j);
+            let mut prod = multiply_ntts(&a_ij, s_j);
             acc.add_assign(&prod);
+            prod.zeroize();
         }
         if let Some(slot) = ek.get_mut(i * 384..(i + 1) * 384) {
             byte_encode(&acc, 12, slot);
         }
+        acc.zeroize();
         if let Some(slot) = dk.get_mut(i * 384..(i + 1) * 384) {
-            let s_i = s_hat.get(i).copied().unwrap_or(Poly::ZERO);
-            byte_encode(&s_i, 12, slot);
+            if let Some(s_i) = s_hat.get(i) {
+                byte_encode(s_i, 12, slot);
+            }
         }
     }
 
@@ -585,12 +621,10 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
         h_slot.copy_from_slice(&h_ek);
     }
     if let Some(z_slot) = dk.get_mut(dk_pke_len + EK_LEN + 32..dk_pke_len + EK_LEN + 64) {
-        z_slot.copy_from_slice(&z);
+        z_slot.copy_from_slice(z);
     }
 
-    zeroize_bytes(&mut d);
-    zeroize_bytes(&mut z);
-    zeroize_bytes(&mut sigma);
+    zeroize_bytes(z);
     for p in s_hat.iter_mut() {
         p.zeroize();
     }
@@ -598,7 +632,7 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
         p.zeroize();
     }
 
-    (ek, dk)
+    ek
 }
 
 /// FIPS 203 Algorithm 14 (`K-PKE.Encrypt`).
@@ -611,7 +645,7 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
     let mut t_hat = [Poly::ZERO; K];
     for (i, slot) in t_hat.iter_mut().enumerate() {
         if let Some(chunk) = ek.get(i * 384..(i + 1) * 384) {
-            *slot = byte_decode_12_mod_q(chunk);
+            *slot = byte_decode_12(chunk);
         }
     }
     let mut rho = [0u8; 32];
@@ -644,8 +678,9 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
             let row_j = u8::try_from(j).unwrap_or(0);
             // (A^T)[i][j] = A[j][i] = SampleNTT(rho || i || j).
             let a_ji = sample_ntt(&rho, col_i, row_j);
-            let prod = multiply_ntts(&a_ji, y_j);
+            let mut prod = multiply_ntts(&a_ji, y_j);
             acc.add_assign(&prod);
+            prod.zeroize();
         }
         acc.inv_ntt();
         if let Some(e1_i) = e1.get(i) {
@@ -657,6 +692,7 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
         if let Some(slot) = ct.get_mut(i * u_poly_bytes..(i + 1) * u_poly_bytes) {
             byte_encode(&acc, DU, slot);
         }
+        acc.zeroize();
     }
 
     // mu = Decompress_1(ByteDecode_1(m))
@@ -668,8 +704,9 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
     // v = NTT^-1(sum_i t_hat[i] * y_hat[i]) + e2 + mu
     let mut v = Poly::ZERO;
     for (t_i, y_i) in t_hat.iter().zip(y_hat.iter()) {
-        let prod = multiply_ntts(t_i, y_i);
+        let mut prod = multiply_ntts(t_i, y_i);
         v.add_assign(&prod);
+        prod.zeroize();
     }
     v.inv_ntt();
     v.add_assign(&e2);
@@ -690,6 +727,7 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
     for p in e1.iter_mut() {
         p.zeroize();
     }
+    v.zeroize();
     e2.zeroize();
     mu.zeroize();
 
@@ -718,10 +756,11 @@ fn kpke_decrypt<const K: usize, const DU: u32, const DV: u32>(
 
         let mut s_i = dk_pke
             .get(i * 384..(i + 1) * 384)
-            .map(byte_decode_12_mod_q)
+            .map(byte_decode_12)
             .unwrap_or(Poly::ZERO);
-        let prod = multiply_ntts(&s_i, &u_i);
+        let mut prod = multiply_ntts(&s_i, &u_i);
         inner.add_assign(&prod);
+        prod.zeroize();
         s_i.zeroize();
     }
     inner.inv_ntt();
@@ -749,14 +788,14 @@ fn kpke_decrypt<const K: usize, const DU: u32, const DV: u32>(
 /// FIPS 203 Algorithm 17 (`ML-KEM.Encaps_internal`).
 fn mlkem_encaps<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usize>(
     ek: &[u8],
-    mut m: [u8; 32],
+    m: &mut [u8; 32],
 ) -> ([u8; CT_LEN], SharedSecret) {
     let h_ek = sha3_256(ek);
-    let (k_shared, mut r) = hash_g(&m, &h_ek);
-    let ct = kpke_encrypt::<K, DU, DV, CT_LEN>(ek, &m, &r);
-    zeroize_bytes(&mut m);
+    let (mut k_shared, mut r) = hash_g(m, &h_ek);
+    let ct = kpke_encrypt::<K, DU, DV, CT_LEN>(ek, m, &r);
+    zeroize_bytes(m);
     zeroize_bytes(&mut r);
-    (ct, SharedSecret(k_shared))
+    (ct, SharedSecret::take_from(&mut k_shared))
 }
 
 /// FIPS 203 Algorithm 18 (`ML-KEM.Decaps_internal`) with constant-time implicit rejection.
@@ -784,160 +823,343 @@ fn mlkem_decaps<
     let mut m_prime = kpke_decrypt::<K, DU, DV>(dk_pke, ct);
     let (mut k_prime, mut r_prime) = hash_g(&m_prime, h_slice);
     let mut k_bar = hash_j(&z, ct);
-    let ct_prime = kpke_encrypt::<K, DU, DV, CT_LEN>(ek_pke, &m_prime, &r_prime);
+    let mut ct_prime = kpke_encrypt::<K, DU, DV, CT_LEN>(ek_pke, &m_prime, &r_prime);
 
     // Constant-time selection: 0xFF if ct == ct_prime, 0x00 otherwise (with black_box barrier).
-    let eq_mask = if PLANT_SKIP_IMPLICIT_REJECT { 0xff } else { ct_eq_mask(ct, &ct_prime) };
+    let eq_mask = ct_eq_mask(ct, &ct_prime);
+    #[cfg(test)]
+    let eq_mask = if PLANT_SKIP_IMPLICIT_REJECT { 0xff } else { eq_mask };
     let mut out = [0u8; SHARED_SECRET_LEN];
     ct_select_bytes(eq_mask, &k_prime, &k_bar, &mut out);
 
+    zeroize_bytes(&mut ct_prime);
     zeroize_bytes(&mut m_prime);
     zeroize_bytes(&mut r_prime);
     zeroize_bytes(&mut k_prime);
     zeroize_bytes(&mut k_bar);
     zeroize_bytes(&mut z);
 
-    SharedSecret(out)
+    SharedSecret::take_from(&mut out)
 }
 
 // ---------------------------------------------------------------------------
 // Public FIPS 203 types, specialized by rank and compression widths.
 // ---------------------------------------------------------------------------
 
-macro_rules! mlkem_types {
-    ($k:literal, $du:literal, $dv:literal,
-     $ek:ident, $dk:ident, $ct:ident, $pair:ident,
-     $ek_len:ident, $dk_len:ident, $ct_len:ident) => {
-        /// Validated FIPS 203 ML-KEM encapsulation (public) key.
-        #[derive(Clone, PartialEq, Eq, Debug)]
-        pub struct $ek {
-            bytes: [u8; $ek_len],
-        }
-
-        impl $ek {
-            /// Decode and validate an ML-KEM encapsulation key (FIPS 203 §7.2 modulus check).
-            pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
-                validate_ek::<$k>(bytes)?;
-                let mut arr = [0u8; $ek_len];
-                arr.copy_from_slice(bytes);
-                Ok(Self { bytes: arr })
-            }
-
-            /// Borrow the wire representation.
-            #[inline]
-            #[must_use]
-            pub const fn as_bytes(&self) -> &[u8; $ek_len] {
-                &self.bytes
-            }
-
-            /// Encapsulate a fresh shared secret using explicit 32-byte randomness `m` (FIPS 203 Alg. 17).
-            #[must_use]
-            pub fn encapsulate(&self, m: [u8; 32]) -> ($ct, SharedSecret) {
-                let (ct, ss) = mlkem_encaps::<$k, $du, $dv, $ct_len>(&self.bytes, m);
-                ($ct { bytes: ct }, ss)
-            }
-        }
-
-        /// Validated FIPS 203 ML-KEM decapsulation (secret) key.
-        ///
-        /// Redacts itself in `Debug` and zeroizes its backing bytes on `Drop`.
-        pub struct $dk {
-            bytes: [u8; $dk_len],
-        }
-
-        impl $dk {
-            /// Decode and validate an ML-KEM decapsulation key (FIPS 203 §7.3).
-            pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
-                validate_dk::<$k>(bytes)?;
-                let mut arr = [0u8; $dk_len];
-                arr.copy_from_slice(bytes);
-                Ok(Self { bytes: arr })
-            }
-
-            /// Borrow the wire representation.
-            #[inline]
-            #[must_use]
-            pub const fn as_bytes(&self) -> &[u8; $dk_len] {
-                &self.bytes
-            }
-
-            /// Decapsulate `ct` in constant time with implicit rejection (FIPS 203 Alg. 18).
-            #[must_use]
-            pub fn decapsulate(&self, ct: &$ct) -> SharedSecret {
-                mlkem_decaps::<$k, $du, $dv, $ct_len, false>(&self.bytes, &ct.bytes)
-            }
-        }
-
-        redacted_debug!($dk, wipe bytes);
-
-        /// FIPS 203 ciphertext.
-        #[derive(Clone, PartialEq, Eq, Debug)]
-        pub struct $ct {
-            bytes: [u8; $ct_len],
-        }
-
-        impl $ct {
-            wire_codec!($ct_len, MlKemError);
-        }
-
-        /// FIPS 203 ML-KEM key pair.
-        pub struct $pair {
-            ek: $ek,
-            dk: $dk,
-        }
-
-        impl $pair {
-            /// Deterministically generate an ML-KEM key pair from explicit seeds `(d, z)`
-            /// (FIPS 203 Alg. 16).
-            #[must_use]
-            pub fn generate(d: [u8; 32], z: [u8; 32]) -> Self {
-                let (ek_bytes, dk_bytes) = mlkem_keygen::<$k, $ek_len, $dk_len>(d, z);
-                Self { ek: $ek { bytes: ek_bytes }, dk: $dk { bytes: dk_bytes } }
-            }
-
-            /// Borrow the encapsulation (public) key.
-            #[inline]
-            #[must_use]
-            pub const fn encap_key(&self) -> &$ek {
-                &self.ek
-            }
-
-            /// Borrow the decapsulation (secret) key.
-            #[inline]
-            #[must_use]
-            pub const fn decap_key(&self) -> &$dk {
-                &self.dk
-            }
-
-            /// Split into owned encapsulation (public) and decapsulation (secret) keys.
-            #[inline]
-            #[must_use]
-            pub fn into_parts(self) -> ($ek, $dk) {
-                (self.ek, self.dk)
-            }
-        }
-
-        keypair_debug!($pair, ek, dk);
-    };
+/// Validated FIPS 203 ML-KEM encapsulation (public) key.
+#[derive(Clone, Eq, Debug)]
+pub struct MlKem768EncapKey {
+    bytes: [u8; MLKEM768_EK_LEN],
 }
 
-mlkem_types!(
-    3, 10, 4,
-    MlKem768EncapKey, MlKem768DecapKey, MlKem768Ciphertext, MlKem768KeyPair,
-    MLKEM768_EK_LEN, MLKEM768_DK_LEN, MLKEM768_CT_LEN
-);
-mlkem_types!(
-    4, 11, 5,
-    MlKem1024EncapKey, MlKem1024DecapKey, MlKem1024Ciphertext, MlKem1024KeyPair,
-    MLKEM1024_EK_LEN, MLKEM1024_DK_LEN, MLKEM1024_CT_LEN
-);
+impl PartialEq for MlKem768EncapKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
+}
+
+impl MlKem768EncapKey {
+    /// Decode and validate an ML-KEM encapsulation key (FIPS 203 §7.2 modulus check).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
+        validate_ek::<3>(bytes)?;
+        let mut arr = [0u8; MLKEM768_EK_LEN];
+        arr.copy_from_slice(bytes);
+        Ok(Self { bytes: arr })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; MLKEM768_EK_LEN] {
+        &self.bytes
+    }
+
+    /// Encapsulate a fresh shared secret using explicit 32-byte randomness `m` (FIPS 203 Alg. 17).
+    #[must_use]
+    pub fn encapsulate(&self, mut m: [u8; 32]) -> (MlKem768Ciphertext, SharedSecret) {
+        let (ct, ss) = mlkem_encaps::<3, 10, 4, MLKEM768_CT_LEN>(&self.bytes, &mut m);
+        (MlKem768Ciphertext { bytes: ct }, ss)
+    }
+}
+
+/// Validated FIPS 203 ML-KEM decapsulation (secret) key.
+///
+/// Redacts itself in `Debug` and zeroizes its backing bytes on `Drop`.
+pub struct MlKem768DecapKey {
+    bytes: [u8; MLKEM768_DK_LEN],
+}
+
+impl MlKem768DecapKey {
+    /// Decode and validate an ML-KEM decapsulation key (FIPS 203 §7.3).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
+        validate_dk::<3>(bytes)?;
+        let mut key = Self { bytes: [0u8; MLKEM768_DK_LEN] };
+        key.bytes.copy_from_slice(bytes);
+        Ok(key)
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; MLKEM768_DK_LEN] {
+        &self.bytes
+    }
+
+    /// Decapsulate `ct` in constant time with implicit rejection (FIPS 203 Alg. 18).
+    #[must_use]
+    pub fn decapsulate(&self, ct: &MlKem768Ciphertext) -> SharedSecret {
+        mlkem_decaps::<3, 10, 4, MLKEM768_CT_LEN, false>(&self.bytes, &ct.bytes)
+    }
+}
+
+impl core::fmt::Debug for MlKem768DecapKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MlKem768DecapKey([REDACTED])")
+    }
+}
+
+impl Drop for MlKem768DecapKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
+
+/// FIPS 203 ciphertext.
+#[derive(Clone, Eq, Debug)]
+pub struct MlKem768Ciphertext {
+    bytes: [u8; MLKEM768_CT_LEN],
+}
+
+impl PartialEq for MlKem768Ciphertext {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
+}
+
+impl MlKem768Ciphertext {
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            MlKemError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; MLKEM768_CT_LEN] {
+        &self.bytes
+    }
+}
+
+/// FIPS 203 ML-KEM key pair.
+pub struct MlKem768KeyPair {
+    ek: MlKem768EncapKey,
+    dk: MlKem768DecapKey,
+}
+
+impl MlKem768KeyPair {
+    /// Deterministically generate an ML-KEM key pair from explicit seeds `(d, z)`
+    /// (FIPS 203 Alg. 16).
+    #[must_use]
+    pub fn generate(mut d: [u8; 32], mut z: [u8; 32]) -> Self {
+        let mut dk = MlKem768DecapKey { bytes: [0u8; MLKEM768_DK_LEN] };
+        let ek_bytes = mlkem_keygen::<3, MLKEM768_EK_LEN, MLKEM768_DK_LEN>(&mut d, &mut z, &mut dk.bytes);
+        Self { ek: MlKem768EncapKey { bytes: ek_bytes }, dk }
+    }
+
+    /// Borrow the encapsulation (public) key.
+    #[inline]
+    #[must_use]
+    pub const fn encap_key(&self) -> &MlKem768EncapKey {
+        &self.ek
+    }
+
+    /// Borrow the decapsulation (secret) key.
+    #[inline]
+    #[must_use]
+    pub const fn decap_key(&self) -> &MlKem768DecapKey {
+        &self.dk
+    }
+
+    /// Split into owned encapsulation (public) and decapsulation (secret) keys.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (MlKem768EncapKey, MlKem768DecapKey) {
+        (self.ek, self.dk)
+    }
+}
+
+impl core::fmt::Debug for MlKem768KeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MlKem768KeyPair")
+            .field("ek", &self.ek)
+            .field("dk", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Validated FIPS 203 ML-KEM encapsulation (public) key.
+#[derive(Clone, Eq, Debug)]
+pub struct MlKem1024EncapKey {
+    bytes: [u8; MLKEM1024_EK_LEN],
+}
+
+impl PartialEq for MlKem1024EncapKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
+}
+
+impl MlKem1024EncapKey {
+    /// Decode and validate an ML-KEM encapsulation key (FIPS 203 §7.2 modulus check).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
+        validate_ek::<4>(bytes)?;
+        let mut arr = [0u8; MLKEM1024_EK_LEN];
+        arr.copy_from_slice(bytes);
+        Ok(Self { bytes: arr })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; MLKEM1024_EK_LEN] {
+        &self.bytes
+    }
+
+    /// Encapsulate a fresh shared secret using explicit 32-byte randomness `m` (FIPS 203 Alg. 17).
+    #[must_use]
+    pub fn encapsulate(&self, mut m: [u8; 32]) -> (MlKem1024Ciphertext, SharedSecret) {
+        let (ct, ss) = mlkem_encaps::<4, 11, 5, MLKEM1024_CT_LEN>(&self.bytes, &mut m);
+        (MlKem1024Ciphertext { bytes: ct }, ss)
+    }
+}
+
+/// Validated FIPS 203 ML-KEM decapsulation (secret) key.
+///
+/// Redacts itself in `Debug` and zeroizes its backing bytes on `Drop`.
+pub struct MlKem1024DecapKey {
+    bytes: [u8; MLKEM1024_DK_LEN],
+}
+
+impl MlKem1024DecapKey {
+    /// Decode and validate an ML-KEM decapsulation key (FIPS 203 §7.3).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
+        validate_dk::<4>(bytes)?;
+        let mut key = Self { bytes: [0u8; MLKEM1024_DK_LEN] };
+        key.bytes.copy_from_slice(bytes);
+        Ok(key)
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; MLKEM1024_DK_LEN] {
+        &self.bytes
+    }
+
+    /// Decapsulate `ct` in constant time with implicit rejection (FIPS 203 Alg. 18).
+    #[must_use]
+    pub fn decapsulate(&self, ct: &MlKem1024Ciphertext) -> SharedSecret {
+        mlkem_decaps::<4, 11, 5, MLKEM1024_CT_LEN, false>(&self.bytes, &ct.bytes)
+    }
+}
+
+impl core::fmt::Debug for MlKem1024DecapKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MlKem1024DecapKey([REDACTED])")
+    }
+}
+
+impl Drop for MlKem1024DecapKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
+
+/// FIPS 203 ciphertext.
+#[derive(Clone, Eq, Debug)]
+pub struct MlKem1024Ciphertext {
+    bytes: [u8; MLKEM1024_CT_LEN],
+}
+
+impl PartialEq for MlKem1024Ciphertext {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
+}
+
+impl MlKem1024Ciphertext {
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            MlKemError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; MLKEM1024_CT_LEN] {
+        &self.bytes
+    }
+}
+
+/// FIPS 203 ML-KEM key pair.
+pub struct MlKem1024KeyPair {
+    ek: MlKem1024EncapKey,
+    dk: MlKem1024DecapKey,
+}
+
+impl MlKem1024KeyPair {
+    /// Deterministically generate an ML-KEM key pair from explicit seeds `(d, z)`
+    /// (FIPS 203 Alg. 16).
+    #[must_use]
+    pub fn generate(mut d: [u8; 32], mut z: [u8; 32]) -> Self {
+        let mut dk = MlKem1024DecapKey { bytes: [0u8; MLKEM1024_DK_LEN] };
+        let ek_bytes = mlkem_keygen::<4, MLKEM1024_EK_LEN, MLKEM1024_DK_LEN>(&mut d, &mut z, &mut dk.bytes);
+        Self { ek: MlKem1024EncapKey { bytes: ek_bytes }, dk }
+    }
+
+    /// Borrow the encapsulation (public) key.
+    #[inline]
+    #[must_use]
+    pub const fn encap_key(&self) -> &MlKem1024EncapKey {
+        &self.ek
+    }
+
+    /// Borrow the decapsulation (secret) key.
+    #[inline]
+    #[must_use]
+    pub const fn decap_key(&self) -> &MlKem1024DecapKey {
+        &self.dk
+    }
+
+    /// Split into owned encapsulation (public) and decapsulation (secret) keys.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (MlKem1024EncapKey, MlKem1024DecapKey) {
+        (self.ek, self.dk)
+    }
+}
+
+impl core::fmt::Debug for MlKem1024KeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MlKem1024KeyPair")
+            .field("ek", &self.ek)
+            .field("dk", &"[REDACTED]")
+            .finish()
+    }
+}
 
 /// Crate-internal ML-KEM-768 encapsulation over an already-validated 1184-byte `ek` slice
 /// (used by [`crate::hybrid::XWingPublicKey`] to uphold verify-once).
 #[inline]
 pub(crate) fn encapsulate_768_prevalidated(
     ek_bytes: &[u8],
-    m: [u8; 32],
+    m: &mut [u8; 32],
 ) -> (MlKem768Ciphertext, SharedSecret) {
     let (ct, ss) = mlkem_encaps::<3, 10, 4, MLKEM768_CT_LEN>(ek_bytes, m);
     (MlKem768Ciphertext { bytes: ct }, ss)
@@ -945,7 +1167,34 @@ pub(crate) fn encapsulate_768_prevalidated(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        MLKEM1024_CT_LEN, MLKEM1024_DK_LEN, MLKEM1024_EK_LEN, MLKEM768_CT_LEN, MLKEM768_DK_LEN,
+        MLKEM768_EK_LEN, MlKem1024Ciphertext, MlKem1024DecapKey, MlKem1024EncapKey,
+        MlKem1024KeyPair, MlKem768Ciphertext, MlKem768DecapKey, MlKem768EncapKey, MlKem768KeyPair,
+        MlKemError, N, Poly, Q, SHARED_SECRET_LEN, Sha3_512, SharedSecret, add_mod, compress_d,
+        encapsulate_768_prevalidated, hash_j, mlkem_decaps, mlkem_keygen, mul_mod, multiply_ntts,
+        sha3_256, sub_mod,
+    };
+
+    #[test]
+    fn kem_scratch_wipes_preserve_only_the_result() {
+        let mut bytes = [0xab; SHARED_SECRET_LEN];
+        let secret = SharedSecret::take_from(&mut bytes);
+        assert_eq!(bytes, [0; SHARED_SECRET_LEN]);
+        assert_eq!(secret.as_bytes(), &[0xab; SHARED_SECRET_LEN]);
+        let mut poly = Poly([Q - 1; N]);
+        poly.zeroize();
+        assert_eq!(poly.0, Poly::ZERO.0);
+
+        let mut d = [1; 32];
+        let mut z = [2; 32];
+        let mut m = [3; 32];
+        let mut dk = [0u8; MLKEM768_DK_LEN];
+        let ek = mlkem_keygen::<3, MLKEM768_EK_LEN, MLKEM768_DK_LEN>(&mut d, &mut z, &mut dk);
+        let (ct, ss) = encapsulate_768_prevalidated(&ek, &mut m);
+        assert_eq!([d, z, m], [[0; 32]; 3]);
+        assert_eq!(mlkem_decaps::<3, 10, 4, MLKEM768_CT_LEN, false>(&dk, ct.as_bytes()), ss);
+    }
 
     #[test]
     fn ntt_and_compression_exact_invariants() {
@@ -999,8 +1248,8 @@ mod tests {
 
         let kp = MlKem768KeyPair::generate(d, z);
         // Key serialization round-trip validates cleanly.
-        let ek = MlKem768EncapKey::from_bytes(kp.encap_key().as_bytes()).expect("valid ek");
-        let dk = MlKem768DecapKey::from_bytes(kp.decap_key().as_bytes()).expect("valid dk");
+        let ek = crate::ok(MlKem768EncapKey::from_bytes(kp.encap_key().as_bytes()), "valid ek");
+        let dk = crate::ok(MlKem768DecapKey::from_bytes(kp.decap_key().as_bytes()), "valid dk");
 
         // FIPS 203 §7.3 layout check: dk[1152..2336] == ek, dk[2336..2368] == H(ek), dk[2368..2400] == z.
         assert_eq!(&dk.as_bytes()[1152..2336], ek.as_bytes().as_slice());
@@ -1008,14 +1257,14 @@ mod tests {
         assert_eq!(&dk.as_bytes()[2368..2400], &z);
 
         let (ct, ss_enc) = ek.encapsulate(m);
-        let ct_rt = MlKem768Ciphertext::from_bytes(ct.as_bytes()).expect("valid ct");
+        let ct_rt = crate::ok(MlKem768Ciphertext::from_bytes(ct.as_bytes()), "valid ct");
         let ss_dec = dk.decapsulate(&ct_rt);
         assert_eq!(ss_enc, ss_dec);
 
         // Corrupted ciphertext must yield pseudorandom implicit-rejection secret J(z || ct_bad).
         let mut bad_ct_bytes = *ct.as_bytes();
         bad_ct_bytes[0] ^= 0x01;
-        let bad_ct = MlKem768Ciphertext::from_bytes(&bad_ct_bytes).expect("bad ct len");
+        let bad_ct = crate::ok(MlKem768Ciphertext::from_bytes(&bad_ct_bytes), "bad ct len");
         let ss_rej = dk.decapsulate(&bad_ct);
         assert_ne!(ss_rej, ss_enc);
         let expected_rej = hash_j(&z, &bad_ct_bytes);
@@ -1034,8 +1283,8 @@ mod tests {
         let m = [0x66u8; 32];
 
         let kp = MlKem1024KeyPair::generate(d, z);
-        let ek = MlKem1024EncapKey::from_bytes(kp.encap_key().as_bytes()).expect("valid ek");
-        let dk = MlKem1024DecapKey::from_bytes(kp.decap_key().as_bytes()).expect("valid dk");
+        let ek = crate::ok(MlKem1024EncapKey::from_bytes(kp.encap_key().as_bytes()), "valid ek");
+        let dk = crate::ok(MlKem1024DecapKey::from_bytes(kp.decap_key().as_bytes()), "valid dk");
 
         // FIPS 203 §7.3 layout check: dk[1536..3104] == ek, dk[3104..3136] == H(ek), dk[3136..3168] == z.
         assert_eq!(&dk.as_bytes()[1536..3104], ek.as_bytes().as_slice());
@@ -1048,10 +1297,26 @@ mod tests {
 
         let mut bad_ct_bytes = *ct.as_bytes();
         bad_ct_bytes[MLKEM1024_CT_LEN - 1] ^= 0x80;
-        let bad_ct = MlKem1024Ciphertext::from_bytes(&bad_ct_bytes).expect("bad ct len");
+        let bad_ct = crate::ok(MlKem1024Ciphertext::from_bytes(&bad_ct_bytes), "bad ct len");
         let ss_rej = dk.decapsulate(&bad_ct);
         assert_ne!(ss_rej, ss_enc);
         assert_eq!(ss_rej.as_bytes(), &hash_j(&z, &bad_ct_bytes));
+    }
+
+    #[test]
+    fn wire_lengths_and_final_coefficient_are_strict() {
+        assert!(MlKem768Ciphertext::from_bytes(&[0; MLKEM768_CT_LEN - 1]).is_err());
+        assert!(MlKem768Ciphertext::from_bytes(&[0; MLKEM768_CT_LEN + 1]).is_err());
+        assert!(MlKem1024Ciphertext::from_bytes(&[0; MLKEM1024_CT_LEN - 1]).is_err());
+        assert!(MlKem1024Ciphertext::from_bytes(&[0; MLKEM1024_CT_LEN + 1]).is_err());
+        assert!(MlKem1024DecapKey::from_bytes(&[0; MLKEM1024_DK_LEN - 1]).is_err());
+        assert!(MlKem1024DecapKey::from_bytes(&[0; MLKEM1024_DK_LEN + 1]).is_err());
+        let mut ek = [0; MLKEM1024_EK_LEN];
+        // Last coefficient occupies the high nibble and final byte before rho.
+        ek[MLKEM1024_EK_LEN - 33] = 0xd0;
+        assert!(MlKem1024EncapKey::from_bytes(&ek).is_ok()); // q - 1
+        ek[MLKEM1024_EK_LEN - 34] = 0x10;
+        assert_eq!(MlKem1024EncapKey::from_bytes(&ek), Err(MlKemError::InvalidEncapsulationKey));
     }
 
     #[test]
@@ -1079,6 +1344,15 @@ mod tests {
         assert_eq!(
             MlKem768EncapKey::from_bytes(&[0u8; 10]),
             Err(MlKemError::InvalidLength { expected: MLKEM768_EK_LEN, got: 10 })
+        );
+
+        // Last private coefficient is Q, leaving the embedded ek and hash intact.
+        let mut noncanonical = *kp.decap_key().as_bytes();
+        noncanonical[1150] = (noncanonical[1150] & 0x0f) | 0x10;
+        noncanonical[1151] = 0xd0;
+        assert_eq!(
+            MlKem768DecapKey::from_bytes(&noncanonical).err(),
+            Some(MlKemError::InvalidDecapsulationKey)
         );
 
         // Corrupt H(ek) inside dk -> InvalidDecapsulationKey.

@@ -1,4 +1,5 @@
 use crate::grammar::attributes::OUTER_ATTR_FIRST;
+use crate::parser::TraitParamScan;
 
 use super::*;
 
@@ -45,8 +46,8 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
     use Flavor::*;
 
     let (bra, ket) = match flavor {
-        Closure => (T![|], T![|]),
-        FnDef | TraitFn2015 | FnPointer => (T!['('], T![')']),
+        Closure => (PIPE, PIPE),
+        FnDef | TraitFn2015 | FnPointer => (L_PAREN, R_PAREN),
     };
 
     let list_marker = p.start();
@@ -68,6 +69,8 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
         }
     }
 
+    // Missing commas can leave many parameter starts before the same delimiter.
+    let mut scan = TraitParamScan::default();
     while !p.at(EOF) && !p.at(ket) {
         // test param_outer_arg
         // fn f(#[attr1] pat: Type) {}
@@ -83,13 +86,13 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
         if !at_param_first(p) {
             p.error("expected value parameter");
             m.abandon(p);
-            if p.eat(T![,]) {
+            if p.eat(COMMA) {
                 continue;
             }
             break;
         }
-        param(p, m, flavor);
-        if !p.eat(T![,]) {
+        param(p, m, flavor, &mut scan);
+        if !p.eat(COMMA) {
             if at_param_first(p) {
                 p.error("expected `,`");
             } else {
@@ -102,7 +105,7 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
         m.abandon(p);
     }
 
-    p.expect(ket);
+    p.expect_token(ket);
     list_marker.complete(p, PARAM_LIST);
 }
 
@@ -115,18 +118,18 @@ fn at_param_first<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.at_ts(PARAM_FIRST.union(OUTER_ATTR_FIRST)) || patterns::at_record_pat(p)
 }
 
-fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
+fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor, scan: &mut TraitParamScan) {
     match flavor {
         // test param_list_vararg
         // extern "C" { fn printf(format: *const i8, ..., _: u8) -> i32; }
-        Flavor::FnDef | Flavor::TraitFn2015 | Flavor::FnPointer if p.eat(T![...]) => {}
+        Flavor::FnDef | Flavor::TraitFn2015 | Flavor::FnPointer if p.eat(DOT3) => {}
 
         // test trait_fn_unnamed_params 2015
         // trait T { fn f(&self, *const u8, Option<&u8>, x: u8, _: &u8, &u8) -> u8; }
         Flavor::TraitFn2015
             if !is_named_param(p)
                 && !is_ref_mut_named_param(p)
-                && !p.trait2015_param_is_pattern() =>
+                && !p.trait2015_param_is_pattern(scan) =>
         {
             types::type_(p)
         }
@@ -135,12 +138,12 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
         // fn foo(..., (x, y): (i32, i32)) {}
         Flavor::FnDef | Flavor::TraitFn2015 => {
             if at_comptime_param(p) {
-                p.bump_remap(T![comptime]);
+                p.bump_remap(COMPTIME_KW);
             }
             opt_prefix_view_param(p);
             patterns::pattern(p);
             if !variadic_param(p) {
-                if p.at(T![:]) {
+                if p.at(COLON) {
                     types::ascription(p);
                     verify::opt_refinement_clause(p);
                 } else {
@@ -165,7 +168,7 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
         Flavor::FnPointer => {
             let has_comptime = at_comptime_param(p) && is_name_before_colon(p, 1);
             if has_comptime {
-                p.bump_remap(T![comptime]);
+                p.bump_remap(COMPTIME_KW);
             }
             let ref_mut = !is_named_param(p) && is_ref_mut_named_param(p);
             if has_comptime || ref_mut || is_named_param(p) {
@@ -176,7 +179,7 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
                     p.error("patterns aren't allowed in function pointer types");
                 }
                 if !variadic_param(p) {
-                    if p.at(T![:]) {
+                    if p.at(COLON) {
                         types::ascription(p);
                         verify::opt_refinement_clause(p);
                     } else {
@@ -193,10 +196,10 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
         // }
         Flavor::Closure => {
             if at_comptime_param(p) {
-                p.bump_remap(T![comptime]);
+                p.bump_remap(COMPTIME_KW);
             }
             patterns::pattern_single(p);
-            if p.at(T![:]) && !p.at(T![::]) {
+            if p.at(COLON) && !p.at(COLON2) {
                 types::ascription(p);
                 verify::opt_refinement_clause(p);
             }
@@ -209,9 +212,9 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
 /// starts `x:`, `&x:`, `&&x:` or `mut x:`, where `x` is any identifier, keywords and `_`
 /// included.
 fn is_named_param<S: Sink>(p: &Parser<'_, S>) -> bool {
-    let offset = if p.at(T![&&]) {
+    let offset = if p.at(AMP2) {
         2
-    } else if p.at(T![&]) || p.at(T![mut]) {
+    } else if p.at(AMP) || p.at(MUT_KW) {
         1
     } else {
         0
@@ -222,20 +225,20 @@ fn is_named_param<S: Sink>(p: &Parser<'_, S>) -> bool {
 /// Whether a parameter starts `&mut x:`, which rustc's `is_named_param` misses: it parses `&mut x`
 /// as a type, fails at the `:` and reads it again as a pattern.
 fn is_ref_mut_named_param<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(T![&]) && p.nth_at(1, T![mut]) && is_name_before_colon(p, 2)
+    p.at(AMP) && p.nth_at(1, MUT_KW) && is_name_before_colon(p, 2)
 }
 
 fn is_name_before_colon<S: Sink>(p: &Parser<'_, S>, n: usize) -> bool {
     let name = p.nth(n);
-    (name.is_any_identifier() || name == T![_])
-        && p.nth_at(n + 1, T![:])
-        && !p.nth_at(n + 1, T![::])
+    (name.is_any_identifier() || name == UNDERSCORE)
+        && p.nth_at(n + 1, COLON)
+        && !p.nth_at(n + 1, COLON2)
 }
 
 fn variadic_param<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-    if p.at(T![:]) && p.nth_at(1, T![...]) {
-        p.bump(T![:]);
-        p.bump(T![...]);
+    if p.at(COLON) && p.nth_at(1, DOT3) {
+        p.bump(COLON);
+        p.bump(DOT3);
         true
     } else {
         false
@@ -261,25 +264,25 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
         // fn f(mut self::S: S) {}
         // fn g(&'l self::S: &S) {}
         // fn h(&'l mut self::S: &mut S) {}
-        p.nth_at(n, T![self]) && !p.nth_at(n + 1, T![::])
+        p.nth_at(n, SELF_KW) && !p.nth_at(n + 1, COLON2)
     };
     let mut self_pos = 0;
-    if p.at(T![mut]) {
+    if p.at(MUT_KW) {
         self_pos += 1;
     }
     if is_isolated_self(p, self_pos) {
-        p.eat(T![mut]);
+        p.eat(MUT_KW);
         self_as_name(p);
         // test arb_self_types
         // impl S {
         //     fn a(self: &Self) {}
         //     fn b(mut self: Box<Self>) {}
         // }
-        if p.at(T![:]) {
+        if p.at(COLON) {
             types::ascription(p);
         }
     } else {
-        if !p.at(T![&]) {
+        if !p.at(AMP) {
             return Err(m);
         }
         let mut self_pos = 1;
@@ -288,7 +291,7 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
         }
         // `&uniq self`, `&'a uniq self` (`#![blaze::uniq]`): `uniq` where `mut` would be.
         let uniq = uniq::nth_at_receiver(p, self_pos);
-        if p.nth_at(self_pos, T![mut]) || uniq {
+        if p.nth_at(self_pos, MUT_KW) || uniq {
             self_pos += 1;
         }
         // Prefix partial-struct view borrow on `self`: `&{vel} self`, `&'a mut {pos, vel} self`.
@@ -301,24 +304,24 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
             return Err(m);
         }
 
-        p.bump(T![&]);
+        p.bump(AMP);
         if p.at(LIFETIME_IDENT) {
             lifetime(p);
         }
-        if !p.eat(T![mut]) && uniq {
-            p.bump_remap(T![mut]);
+        if !p.eat(MUT_KW) && uniq {
+            p.bump_remap(MUT_KW);
         }
         if has_prefix_view {
             field_view_braces(p);
         }
         self_as_name(p);
-        if p.at(T![.]) && p.nth_at(1, T!['{']) {
+        if p.at(DOT) && p.nth_at(1, L_CURLY) {
             field_view(p);
         }
     }
     m.complete(p, SELF_PARAM);
-    if !p.at(T![')']) {
-        p.expect(T![,]);
+    if !p.at(R_PAREN) {
+        p.expect_token(COMMA);
     }
     Ok(())
 }
@@ -326,20 +329,20 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
 /// Whether the parser is at a `comptime` parameter qualifier (`comptime T: Type`,
 /// `comptime mut n: usize`), never consuming a plain parameter named `comptime: u32`.
 fn at_comptime_param<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at_contextual_kw(T![comptime])
-        && !matches!(p.nth(1), T![:] | T![::] | T![,] | T![')'] | T![|] | T![<] | T![!] | EOF)
+    p.at_contextual_kw(COMPTIME_KW)
+        && !matches!(p.nth(1), COLON | COLON2 | COMMA | R_PAREN | PIPE | L_ANGLE | BANG | EOF)
 }
 
 /// Whether the parser is at a prefix view list `{fields}` immediately followed by a type
 /// inside a reference type (`&{vel} Body`, `&'a mut {pos} Body`).
 pub(super) fn at_prefix_view_type<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.prefix_view_end(0).is_some_and(|after| types::TYPE_FIRST.contains(p.peek_kind(after)))
+    p.prefix_view_end(0).map_or(false, |after| types::TYPE_FIRST.contains(p.peek_kind(after)))
 }
 
 /// Parses an optional prefix partial-struct view qualifier on a named parameter
 /// (`&{vel} other: &Body`, `&'a mut {pos, vel} other: &mut Body`).
 fn opt_prefix_view_param<S: Sink>(p: &mut Parser<'_, S>) {
-    if !p.at(T![&]) {
+    if !p.at(AMP) {
         return;
     }
     let mut pos = 1;
@@ -347,7 +350,7 @@ fn opt_prefix_view_param<S: Sink>(p: &mut Parser<'_, S>) {
         pos += 1;
     }
     let uniq = uniq::nth_at_receiver(p, pos);
-    if p.nth_at(pos, T![mut]) || uniq {
+    if p.nth_at(pos, MUT_KW) || uniq {
         pos += 1;
     }
     let Some(after) = p.prefix_view_end(pos) else {
@@ -356,12 +359,12 @@ fn opt_prefix_view_param<S: Sink>(p: &mut Parser<'_, S>) {
     if !p.is_name_before_colon_at(after) {
         return;
     }
-    p.bump(T![&]);
+    p.bump(AMP);
     if p.at(LIFETIME_IDENT) {
         lifetime(p);
     }
-    if !p.eat(T![mut]) && uniq {
-        p.bump_remap(T![mut]);
+    if !p.eat(MUT_KW) && uniq {
+        p.bump_remap(MUT_KW);
     }
     field_view_braces(p);
 }
@@ -372,64 +375,58 @@ fn opt_prefix_view_param<S: Sink>(p: &mut Parser<'_, S>) {
 /// children of the enclosing `SELF_PARAM` or `REF_TYPE`. Parsed in every crate: no Rust program
 /// has `.{` after a `self` parameter or reference type, so every Rust program parses unchanged.
 pub(super) fn field_view<S: Sink>(p: &mut Parser<'_, S>) {
-    p.bump(T![.]);
+    p.bump(DOT);
     field_view_braces(p);
 }
 
 /// Parses the `{a, mut b}` / `{.. - b}` / `{}` field-view list shared by postfix (`.{...}`)
 /// and prefix (`&{pos} self`, `&mut {pos} Body`) view syntax.
 pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
-    p.bump(T!['{']);
-    while !p.at(EOF) && !p.at(T!['}']) {
-        if p.at(T![..]) {
-            p.bump(T![..]);
+    const MISSING_EXCLUSION: &str = "expected a field name after `-` in view type";
+    p.bump(L_CURLY);
+    while !p.at(EOF) && !p.at(R_CURLY) {
+        if p.at(DOT2) {
+            p.bump(DOT2);
             // Support `&self.{.. - b}` and chained `&self.{.. - a - b}`.
-            while p.eat(T![-]) {
-                if !bump_view_field_name(p) {
-                    p.err_and_bump("expected a field name after `-` in view type");
-                    break;
-                }
+            while p.eat(MINUS) {
+                bump_view_field_name(p, MISSING_EXCLUSION);
             }
-        } else if p.eat(T![-]) {
+        } else if p.eat(MINUS) {
             // Support comma-separated exclusions `&self.{.. - a, - b}`.
-            if !bump_view_field_name(p) {
-                p.err_and_bump("expected a field name after `-` in view type");
-                continue;
-            }
+            bump_view_field_name(p, MISSING_EXCLUSION);
         } else {
             // Support per-field `mut` (or `uniq` under `#![blaze::uniq]`): `&self.{a, mut b}`.
-            if !p.eat(T![mut])
-                && p.at_contextual_kw(T![uniq])
+            if !p.eat(MUT_KW)
+                && p.at_contextual_kw(UNIQ_KW)
                 && p.uniq_gate(0)
                 && matches!(p.nth(1), IDENT | INT_NUMBER)
             {
-                p.bump_remap(T![mut]);
+                p.bump_remap(MUT_KW);
             }
-            if !bump_view_field_name(p) {
-                p.err_and_bump("expected a field name in view type");
-                continue;
-            }
+            bump_view_field_name(p, "expected a field name in view type");
         }
-        if !p.at(T!['}']) && !p.expect(T![,]) {
+        if !p.at(R_CURLY) && !p.expect_token(COMMA) {
             break;
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(R_CURLY);
 }
 
-fn bump_view_field_name<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+fn bump_view_field_name<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
     if p.at(IDENT) || p.at(INT_NUMBER) {
         let m = p.start();
         p.bump_any();
         m.complete(p, NAME_REF);
-        true
+    } else if matches!(p.current(), R_CURLY | COMMA | EOF) {
+        // Leave separators and the closer to the field list, even after a modifier.
+        p.error(message);
     } else {
-        false
+        p.err_and_bump(message);
     }
 }
 
 fn self_as_name<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
-    p.bump(T![self]);
+    p.bump(SELF_KW);
     m.complete(p, NAME);
 }

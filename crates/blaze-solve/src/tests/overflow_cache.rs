@@ -13,9 +13,9 @@
 //! The goal: `Wrap<Nest<Nest<Nest<Nest<u8>>>>>: Deep` holds (four `Nest` impls and `Wrap`'s over
 //! `u8`'s), but needs more depth than a limit of 3 gives.
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 
@@ -34,6 +34,9 @@ struct Wrap<T>(T)
 impl Deep for u8
 impl<T> Deep for Nest<T> where T: Deep
 impl<T> Deep for Wrap<T> where T: Deep
+impl<T> Copy for Wrap<T> where T: Deep
+case marker = overflow_cache.rs
+goal Wrap<Nest<Nest<Nest<Nest<u8>>>>>: Copy => yes
 case child = overflow_cache.rs
 goal Nest<Nest<Nest<Nest<u8>>>>: Deep => overflow
 case parent = overflow_cache.rs
@@ -70,7 +73,7 @@ fn ask_in_order(asks: &[(&str, u32)]) -> Vec<Answer> {
                 let mut a = Arena { tys: &mut tys, vars: &mut vars };
                 world.names.pred(&mut a, sc, g.line, p, &mut cl).map_err(|e| format!("line {}: {e}", g.line))?;
             }
-            let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+            let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
             solver.set_recursion_limit(limit);
             let a = solver
                 .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
@@ -84,6 +87,14 @@ fn ask_in_order(asks: &[(&str, u32)]) -> Vec<Answer> {
 
 fn overflowed(a: Answer) -> bool {
     matches!(a, Answer::Maybe(c) if c.is_overflow())
+}
+
+#[test]
+fn warm_marker_cannot_bypass_a_smaller_recursion_limit() {
+    let answers = ask_in_order(&[("marker", 64), ("marker", 1), ("marker", 64)]);
+    assert_eq!(answers[0], Answer::Yes);
+    assert!(overflowed(answers[1]));
+    assert_eq!(answers[2], Answer::Yes);
 }
 
 /// `child` at limit 2 overflows and is filed as an overflow entry at depth 2; `parent` at

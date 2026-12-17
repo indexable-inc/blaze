@@ -17,6 +17,29 @@ use crate::outputs::{FileError, FileLimits, FileMode, NoteKind, OutFileRef, Outp
 use crate::probe::{self, Table};
 use crate::probe_ask::Ask;
 
+pub(crate) trait Required<T> {
+    #[track_caller]
+    fn required(self, context: &str) -> T;
+}
+
+impl<T, E: core::fmt::Debug> Required<T> for Result<T, E> {
+    fn required(self, context: &str) -> T {
+        match self {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
+}
+
+impl<T> Required<T> for Option<T> {
+    fn required(self, context: &str) -> T {
+        match self {
+            Some(value) => value,
+            None => panic!("{context}: missing value"),
+        }
+    }
+}
+
 fn instr(line: &str) -> Instr<'_> {
     match parse(line.as_bytes()) {
         Line::Instr(_, instr) => instr,
@@ -43,7 +66,6 @@ fn every_documented_instruction_in_both_syntaxes() {
             ("rustc-link-search=crate=/c", Instr::LinkSearch { kind: SearchKind::Crate, path: "/c" }),
             ("rustc-link-search=all=/a", Instr::LinkSearch { kind: SearchKind::All, path: "/a" }),
             ("rustc-link-search=/plain", Instr::LinkSearch { kind: SearchKind::Unspecified, path: "/plain" }),
-            ("rustc-link-search=C:=x", Instr::LinkSearch { kind: SearchKind::Unspecified, path: "C:=x" }),
             ("rustc-link-arg=-Wl,-z", Instr::LinkArg { to: LinkTo::All, arg: "-Wl,-z" }),
             ("rustc-link-arg-bins=-x", Instr::LinkArg { to: LinkTo::Bins, arg: "-x" }),
             ("rustc-link-arg-bin=tool=-y", Instr::LinkArg { to: LinkTo::Bin("tool"), arg: "-y" }),
@@ -72,6 +94,10 @@ fn every_documented_instruction_in_both_syntaxes() {
         assert_eq!(parse(at("rustc-env==v").as_bytes()), Line::Malformed { key: "rustc-env", why: Malformed::Env });
         assert_eq!(parse(at("rustc-link-search=bogus=/x").as_bytes()), Line::Malformed { key: "rustc-link-search", why: Malformed::LinkSearch });
         assert_eq!(parse(at("rustc-link-search=native=").as_bytes()), Line::Malformed { key: "rustc-link-search", why: Malformed::LinkSearch });
+        for bad in ["C:=x", "../lib", "/out/../lib", "//server/share", "dir\\file"] {
+            assert_eq!(parse(at(&format!("rustc-link-search={bad}")).as_bytes()), Line::Malformed { key: "rustc-link-search", why: Malformed::LinkSearch });
+            assert_eq!(parse(at(&format!("rerun-if-changed={bad}")).as_bytes()), Line::Malformed { key: "rerun-if-changed", why: Malformed::RerunPath });
+        }
         assert_eq!(parse(at("rustc-link-lib=").as_bytes()), Line::Malformed { key: "rustc-link-lib", why: Malformed::LinkLib });
         assert_eq!(parse(at("rustc-link-arg-bin=-y").as_bytes()), Line::Malformed { key: "rustc-link-arg-bin", why: Malformed::LinkArgBin });
     }
@@ -86,6 +112,74 @@ fn every_documented_instruction_in_both_syntaxes() {
         assert_eq!(parse(plain.as_bytes()), Line::Plain, "{plain:?}");
     }
     assert_eq!(parse(b"cargo:rustc-cfg=\xff"), Line::Malformed { key: "", why: Malformed::NotUtf8 });
+}
+
+#[test]
+fn directive_keys_and_required_values_are_checked_in_both_syntaxes() {
+    for prefix in ["cargo:", "cargo::"] {
+        for rest in [
+            " =x", "rustc-env =K=v", "rustc-env= =x", "rustc-check-cfg= ",
+            "rustc-link-arg-bin=bin=", "rustc-link-arg-bin= =flag", "rustc-link-arg=",
+            "rustc-cdylib-link-arg=\t", "rustc-link-arg-cdylib=", "rustc-link-search==/lib",
+            "rerun-if-env-changed=", "rerun-if-env-changed=FOO=bar", "rerun-if-changed= ",
+            "rustc-env=K=v\r\r", "rustc-env=K=v\nnext", "metadata=x\0y",
+        ] {
+            assert!(matches!(parse(format!("{prefix}{rest}").as_bytes()), Line::Malformed { .. }), "{rest}");
+        }
+        assert_eq!(instr(&format!("{prefix}rustc-link-search=native=/lib a=b\r")), Instr::LinkSearch { kind: SearchKind::Native, path: "/lib a=b" });
+        assert_eq!(instr(&format!("{prefix}rustc-link-arg-bin=tool=-Wl,a=b")), Instr::LinkArg { to: LinkTo::Bin("tool"), arg: "-Wl,a=b" });
+    }
+    assert!(matches!(parse(b"cargo::metadata= =value"), Line::Malformed { why: Malformed::Metadata, .. }));
+    assert_eq!(instr("cargo::metadata=k=a=b"), Instr::Metadata { key: "k", value: "a=b" });
+    assert_eq!(instr("cargo:k="), Instr::Metadata { key: "k", value: "" });
+}
+
+#[test]
+fn cfg_escapes_use_the_literal_grammar_and_preserve_spelling() {
+    for value in [r#""\q""#, r#""\x80""#, r#""\u{D800}""#, r#""x" "y""#] {
+        assert!(matches!(parse(format!("cargo::rustc-cfg=k={value}").as_bytes()), Line::Malformed { why: Malformed::Cfg, .. }));
+    }
+    let out = Outputs::read(br#"cargo:rustc-cfg=k="a\"=\x41\u{df}""#, OUT, OutputLimits::DEFAULT, Alloc::global()).required("valid cfg");
+    assert_eq!(out.cfgs[0].1.as_ref().map(|value| value.as_str()), Some(r#"a\"=\x41\u{df}"#));
+    round_trip(&out);
+}
+
+#[test]
+fn library_shape_is_shared_by_directives_and_flags() {
+    for bad in ["=x", "static=", "bad=x", "static==x", "static:=x", "static:+bundle,-bundle=x",
+                "dylib:+whole-archive=x", "static:bundle=x", "x:", ":x", "x:y:z"] {
+        for prefix in ["cargo:", "cargo::"] {
+            assert!(matches!(parse(format!("{prefix}rustc-link-lib={bad}").as_bytes()), Line::Malformed { why: Malformed::LinkLib, .. }), "{bad}");
+        }
+        assert_eq!(flags(&format!("-l{bad}")).next(), Some(Err(Malformed::LinkLib)), "{bad}");
+    }
+    assert_eq!(flags("-lstatic:+bundle,-verbatim=z:alias").next(), Some(Ok(Instr::LinkLib("static:+bundle,-verbatim=z:alias"))));
+    for bad in ["", "\t", "-l-O", "-L\"path with space\"", "-l'z'", "-Ldir\\ name"] {
+        assert_eq!(flags(bad).next(), Some(Err(Malformed::Flags)), "{bad}");
+    }
+    assert_eq!(flags("-L\u{a0} -lz").next(), Some(Err(Malformed::LinkSearch)));
+    let out = Outputs::read(b"cargo:rustc-flags=-lz -lstatic=\ncargo::rustc-link-lib=static=", OUT, OutputLimits::DEFAULT, Alloc::global()).required("diagnostics");
+    assert_eq!(out.link_libs.len(), 1);
+    assert_eq!(out.errors.len(), 2);
+    round_trip(&out);
+}
+
+#[test]
+fn directive_limit_counts_expanded_flags_but_ignores_plain_output() {
+    let limit = crate::outputs::MAX_DIRECTIVES;
+    let mut printed = "cargo:rerun-if-changed=x\n".repeat(limit - 1);
+    printed.push_str("plain\ncargo::rustc-flags=-lz");
+    let alloc = Alloc::global();
+    assert!(Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).is_ok());
+    printed.push_str(" -Lm");
+    assert_eq!(Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).err(), Some(OutputError::TooManyDirectives { line: limit + 1, limit }));
+
+    let mut bytes = GuardedVec::new_in(alloc);
+    Outputs::new_in(OUT, alloc).encode_into(&mut bytes);
+    let at = 8 + 4 + OUT.len();
+    let count = u32::try_from(limit + 1).required("wire count");
+    bytes[at..at + 4].copy_from_slice(&count.to_le_bytes());
+    assert_eq!(OutputsRef::open(&bytes).err(), Some(RecordError::Length { at, value: u64::from(count) }));
 }
 
 #[test]
@@ -109,7 +203,7 @@ fn rustc_flags_carry_only_l_and_big_l() {
 #[test]
 fn output_limits_stop_a_hostile_script() {
     let mut out = b"cargo:rustc-cfg=ok\ncargo:rustc-env=BIG=".to_vec();
-    out.extend(std::iter::repeat_n(b'x', 1 << 20));
+    out.resize(out.len() + (1 << 20), b'x');
     out.extend_from_slice(b"\ncargo:rustc-cfg=after\n");
     let limits = OutputLimits::DEFAULT;
     match lines(&out, limits) {
@@ -129,8 +223,9 @@ fn files_out_of_out_dir_or_too_large_are_refused() {
     let alloc = Alloc::global();
     let mut out = Outputs::new_in(OUT, alloc);
     let limits = FileLimits { bytes: 10, files: 2 };
-    for bad in ["", "/etc/passwd", "../x.rs", "a/../../x", "a//b", "./x"] {
+    for bad in ["", "/etc/passwd", "../x.rs", "a/../../x", "a//b", "./x", "..\\x", "dir/C:x", "a\rb", "a\nb"] {
         assert_eq!(out.add_file(bad, b"", limits, alloc), Err(FileError::BadName), "{bad:?}");
+        assert_eq!(out.add_stored(bad, 0, FileMode::Plain, [0; 32], limits, alloc), Err(FileError::BadName), "{bad:?}");
     }
     assert_eq!(out.add_file("b.rs", b"12345", limits, alloc), Ok(()));
     assert_eq!(out.add_file("b.rs", b"1", limits, alloc), Err(FileError::Twice));
@@ -140,6 +235,11 @@ fn files_out_of_out_dir_or_too_large_are_refused() {
     let names: std::vec::Vec<&str> = out.files.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["a/x.rs", "b.rs"]);
     assert_eq!(out.file("b.rs"), Some(&b"12345"[..]));
+    // A record arriving from storage must pass the same name check as a producer.
+    out.files[0].name = GuardedString::from_str_in("..\\x.rs", alloc);
+    let mut bytes = GuardedVec::new_in(alloc);
+    out.encode_into(&mut bytes);
+    assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::OutDir { .. })));
 }
 
 /// What a real script of each class printed, read: serde's (a version probe's cfgs) and
@@ -222,7 +322,8 @@ fn the_record_round_trips_byte_for_byte() {
             let name = format!("f{}/x.rs", tape.below(5, "name"));
             let mut bytes = [0u8; 9];
             tape.fill(&mut bytes, "bytes");
-            let _ = out.add_file(&name, &bytes[..tape.index(10, "len")], FileLimits::DEFAULT, alloc);
+            let added = out.add_file(&name, &bytes[..tape.index(10, "len")], FileLimits::DEFAULT, alloc);
+            assert!(matches!(added, Ok(()) | Err(FileError::Twice)), "{added:?}");
         }
         while tape.more(3, "stored file") {
             let name = format!("f{}/lib.a", tape.below(5, "name"));
@@ -230,10 +331,45 @@ fn the_record_round_trips_byte_for_byte() {
             tape.fill(&mut sha256, "digest");
             let mode = if tape.coin("executable") { FileMode::Executable } else { FileMode::Plain };
             let len = tape.below(1 << 20, "len") << 12;
-            let _ = out.add_stored(&name, len, mode, sha256, FileLimits::DEFAULT, alloc);
+            let added = out.add_stored(&name, len, mode, sha256, FileLimits::DEFAULT, alloc);
+            assert!(matches!(added, Ok(()) | Err(FileError::Twice)), "{added:?}");
         }
         round_trip(&out);
     });
+}
+
+#[test]
+fn records_reject_fields_that_cannot_come_from_directives() {
+    let alloc = Alloc::global();
+    let mut out = Outputs::read(b"cargo:rustc-cfg=k=\"v\"\ncargo:rustc-link-lib=z\ncargo:rustc-link-search=/o\ncargo:rustc-link-arg-bin=b=-x", OUT, OutputLimits::DEFAULT, alloc)
+        .required("valid directives");
+    let refused = |out: &Outputs<'_>| {
+        let mut bytes = GuardedVec::new_in(alloc);
+        out.encode_into(&mut bytes);
+        assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::Kind { .. })));
+    };
+    round_trip(&out);
+    out.cfgs[0].1 = Some(GuardedString::from_str_in(r"\q", alloc));
+    refused(&out);
+    out.cfgs[0].1 = Some(GuardedString::from_str_in("v\\", alloc));
+    refused(&out);
+    out.cfgs[0].1 = None;
+    out.cfgs[0].0 = GuardedString::from_str_in("1k", alloc);
+    refused(&out);
+    out.cfgs.clear();
+    out.link_libs[0] = GuardedString::from_str_in("static=", alloc);
+    refused(&out);
+    out.link_libs[0].truncate(0);
+    refused(&out);
+    out.link_libs.clear();
+    out.link_search[0].1.truncate(0);
+    refused(&out);
+    out.link_search.clear();
+    out.link_args[0].arg.truncate(0);
+    refused(&out);
+    out.link_args[0].arg.push('x');
+    out.link_args[0].bin.push('=');
+    refused(&out);
 }
 
 #[test]
@@ -246,7 +382,7 @@ fn a_record_with_a_bad_kind_or_layout_is_refused() {
     // The kind byte follows the layout word, the `OUT_DIR` and four counts, then this
     // section's count.
     let at = 8 + 4 + OUT.len() + 4 * 4 + 4;
-    assert_eq!(bytes[at], SearchKind::Native as u8);
+    assert_eq!(bytes[at], SearchKind::Native.tag());
     bytes[at] = 9;
     assert_eq!(OutputsRef::open(&bytes).err(), Some(RecordError::Kind { at }));
     bytes[0] ^= 1;
@@ -260,10 +396,16 @@ fn a_record_with_a_bad_kind_or_layout_is_refused() {
 /// The `OUT_DIR` of the tests' records: the shape `env` gives a unit.
 const OUT: &str = "/target/debug/build/x-0123456789abcdef/out";
 
-/// A host that answers nothing: every ask the record does not answer reaches it.
-struct Nothing;
+/// A host with no environment or files that permits library macros in one crate.
+struct TestHost;
 
-impl blaze_expand::ExpandCx for Nothing {
+const LIBRARY: blaze_expand::CrateItemKey = blaze_expand::CrateItemKey(blaze_ids::ContentId([1; 32]));
+
+impl blaze_expand::ExpandCx for TestHost {
+    fn allows_library_macros(&self, krate: blaze_expand::CrateItemKey) -> bool {
+        krate == LIBRARY
+    }
+
     fn env(&self, _: &str) -> Result<Option<&str>, blaze_expand::HostError> {
         Ok(None)
     }
@@ -290,6 +432,20 @@ impl blaze_expand::ExpandCx for Nothing {
     }
 }
 
+#[test]
+fn script_cx_forwards_library_macro_permission_by_crate() -> Result<(), RecordError> {
+    use blaze_expand::ExpandCx;
+
+    let alloc = Alloc::global();
+    let mut bytes = GuardedVec::new_in(alloc);
+    Outputs::new_in(OUT, alloc).encode_into(&mut bytes);
+    let cx = crate::cx::ScriptCx { inner: TestHost, out: OutputsRef::open(&bytes)? };
+    let other = blaze_expand::CrateItemKey(blaze_ids::ContentId([2; 32]));
+    assert!(cx.allows_library_macros(LIBRARY));
+    assert!(!cx.allows_library_macros(other));
+    Ok(())
+}
+
 /// mime_guess 2.0.5 prints `rustc-env=MIME_TYPES_GENERATED_PATH=<OUT_DIR>/mime_types_generated.rs`
 /// and its library reads `include!(env!("MIME_TYPES_GENERATED_PATH"))`: the path the script saw
 /// must name the record's file, and `env!("OUT_DIR")` must be that same folder. (Before the
@@ -303,7 +459,7 @@ fn a_path_the_script_printed_into_out_dir_names_the_records_file() {
     out.add_file("mime_types_generated.rs", b"static X: u8 = 1;", FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     let mut bytes = GuardedVec::new_in(alloc);
     out.encode_into(&mut bytes);
-    let cx = crate::cx::ScriptCx { inner: Nothing, out: OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}")) };
+    let cx = crate::cx::ScriptCx { inner: TestHost, out: OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}")) };
     assert_eq!(cx.env("OUT_DIR").ok(), Some(Some(OUT)));
     let path = cx.env("MIME_TYPES_GENERATED_PATH").ok().flatten().unwrap_or_else(|| panic!("no MIME_TYPES_GENERATED_PATH"));
     assert!(matches!(cx.include(path, IncludeAs::Str), Ok(Included::Bytes(b"static X: u8 = 1;"))));
@@ -340,7 +496,7 @@ fn a_stored_file_is_read_through_the_area_only_when_asked() {
     let text: &'static [u8] = b"pub const BINDINGS: u8 = 7;";
     let sha256 = [7u8; 32];
     let mut out = Outputs::new_in(OUT, alloc);
-    out.add_stored("bindings.rs", text.len() as u64, FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
+    out.add_stored("bindings.rs", crate::wire_len(text.len()), FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(out.add_file("bindings.rs", b"", FileLimits::DEFAULT, alloc), Err(FileError::Twice));
     assert_eq!(out.add_stored("bindings.rs", 1, FileMode::Plain, sha256, FileLimits::DEFAULT, alloc), Err(FileError::Twice));
     // Only the count of files is limited: a stored file of any length is taken.
@@ -354,10 +510,10 @@ fn a_stored_file_is_read_through_the_area_only_when_asked() {
     assert!(matches!(bindings, OutFileRef::Stored(StoredRef { len: 27, mode: FileMode::Plain, .. })), "{bindings:?}");
     assert_eq!(read.bytes_of(bindings).err().map(|e| e.why), Some(StoredWhy::NoArea));
     let path = format!("{OUT}/bindings.rs");
-    let bare = crate::cx::ScriptCx { inner: Nothing, out: read };
+    let bare = crate::cx::ScriptCx { inner: TestHost, out: read };
     assert!(matches!(bare.include(&path, IncludeAs::Str), Err(blaze_expand::HostError { why: HostWhy::Unreadable, .. })));
     let area = OneFile { sha256, bytes: text };
-    let cx = crate::cx::ScriptCx { inner: Nothing, out: read.with_area(&area) };
+    let cx = crate::cx::ScriptCx { inner: TestHost, out: read.with_area(&area) };
     assert!(matches!(cx.include(&path, IncludeAs::Str), Ok(Included::Bytes(b"pub const BINDINGS: u8 = 7;"))));
     // The area's file of another length than the record's is refused.
     let short = OneFile { sha256, bytes: b"pub" };
@@ -367,9 +523,9 @@ fn a_stored_file_is_read_through_the_area_only_when_asked() {
     assert_eq!(read.with_area(&area).bytes_of(archive).err().map(|e| e.why), Some(StoredWhy::NotThere));
     // The crate's digest covers the stored entry (control: one byte of its digest moved).
     let mut other = Outputs::new_in(OUT, alloc);
-    other.add_stored("bindings.rs", text.len() as u64, FileMode::Plain, [8u8; 32], FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
+    other.add_stored("bindings.rs", crate::wire_len(text.len()), FileMode::Plain, [8u8; 32], FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     let mut same = Outputs::new_in(OUT, alloc);
-    same.add_stored("bindings.rs", text.len() as u64, FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
+    same.add_stored("bindings.rs", crate::wire_len(text.len()), FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     let digest = |o: &Outputs<'_>| {
         let mut b = GuardedVec::new_in(alloc);
         o.encode_into(&mut b);
@@ -406,7 +562,7 @@ fn a_native_input_s_variable_is_its_guest_path_and_never_overwrites() {
     let given = given_env(&features, &cfg, &[]);
     let plain = env(&given, alloc);
     let mut given_cef = plain.clone();
-    given_cef.give_native("CEF_PATH", "/native/cef", alloc).expect("unset before");
+    given_cef.give_native("CEF_PATH", "/native/cef", alloc).required("unset before");
     assert_eq!(given_cef.get("CEF_PATH"), Some("/native/cef"));
     assert!(given_cef.vars.windows(2).all(|w| w[0].0.as_str() < w[1].0.as_str()), "still sorted, each once");
     let (mut a, mut b) = (GuardedVec::new_in(alloc), GuardedVec::new_in(alloc));
@@ -443,7 +599,7 @@ fn the_environment_of_a_unit() {
     assert_eq!(get("CARGO_MANIFEST_DIR"), "/package");
     assert_eq!(get("CARGO_MANIFEST_PATH"), "/package/Cargo.toml");
     // D96 (3): a member's sees its dir under its workspace.
-    let member = Given { seen: SeenRoot::member("crates/zstd").expect("a plain dir"), ..given };
+    let member = Given { seen: SeenRoot::member("crates/zstd").required("a plain dir"), ..given };
     assert_eq!(crate::env::env(&member, alloc).get("CARGO_MANIFEST_DIR"), Some("/workspace/crates/zstd"));
     assert_eq!(get("CARGO_MANIFEST_LINKS"), "zstd");
     assert_eq!(get("CARGO_FEATURE_ZDICT_BUILDER"), "1");
@@ -502,7 +658,7 @@ fn script_jobs_are_told_to_the_run_and_never_keyed() {
     let fifo = fifo_owned.as_str();
     let want_flags = std::format!("-j --jobserver-fds=fifo:{fifo} --jobserver-auth=fifo:{fifo}");
     assert_eq!(makeflags(fifo, alloc).as_str(), want_flags.as_str());
-    let shared = |n: u32| Jobs::Shared { workers: core::num::NonZeroU32::new(n).expect("a count"), fifo };
+    let shared = |n: u32| Jobs::Shared { workers: core::num::NonZeroU32::new(n).required("a count"), fifo };
     let native = keyed.for_run(shared(12), alloc);
     assert_eq!(native.get("NUM_JOBS"), Some("12"));
     assert_eq!(native.get("CARGO_MAKEFLAGS"), Some(makeflags(fifo, alloc).as_str()));
@@ -603,7 +759,7 @@ fn a_row_changed_only_in_runs_out_dir_changes_the_key() {
     let features = [blaze_unit_graph::Text::from_str_in("std", alloc)];
     let e = env(&given_env(&features, &[], &[]), alloc);
     let key_of = |text: &str| -> ContentId {
-        let tools = crate::host_tools::host_tools(text, "t", alloc).expect("a whole row");
+        let tools = crate::host_tools::host_tools(text, "t", alloc).required("a whole row");
         let keys = [crate::key::HostToolKey::of(&tools[0], "sh", [8; 32])];
         let inputs = KeyInputs {
             module: [1; 32],

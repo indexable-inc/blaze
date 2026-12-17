@@ -1,0 +1,115 @@
+{
+  "crate": "blaze-lazy-demand",
+  "status": "clean",
+  "lane": "H495",
+  "edition_2026_11_ready": true,
+  "wave": 3,
+  "last_pr": 4060,
+  "fixed": [
+    {
+      "lane": "H495",
+      "severity": "P1",
+      "summary": "Keep all modules when demand edges, membership or item identities are incomplete. Preserve large stage overlap ratios.",
+      "mechanism": "Compare CSR cardinalities with module edges, item edges and item rows and detect duplicate sorted item IDs before granting pruning. Decline outlined analysis on missing child files. Sum stage spans in u128 before scaling and division. Replaced 66 test expect calls with fallible propagation. Added five tests covering malformed endpoints, duplicate IDs, reachable and disconnected cycles, parallel edges, empty dispatch, and maximum weights and times.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3871,
+      "lane": "H7C",
+      "severity": "P1",
+      "summary": "Extract blaze-lazy-demand out of blaze-cli as a clean #![no_std] #![blaze::sans_io] core crate",
+      "mechanism": "Separated lazy demand scheduling state machine from CLI I/O into standalone no_std sans-IO crate.",
+      "files": [
+        "crates/blaze-lazy-demand/Cargo.toml",
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free untrusted-source and degenerate-graph sweep in blaze-lazy-demand (H178)",
+      "mechanism": "Hardened graph construction, sparse crate IDs, cycle handling, duplicate work ID rejection, scheduler indexing, arithmetic, UTF-8 slicing, token parsing, and fallible scratch allocation propagation while keeping #![no_std], #![forbid(unsafe_code)], zero Stage-0 traps, and exhaustive enum matches.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H227",
+      "severity": "P1",
+      "summary": "Bound grouped import expansion and make demand decisions deterministic.",
+      "mechanism": "Limit use groups to 128 levels and copied segments to 16 times the token count. Decline pruning on truncated groups, duplicate file names or conflicting glob roots. Preserve raw keyword imports and pub(self) semantics. Break sort ties by slot or unit ID.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H299",
+      "severity": "P1",
+      "summary": "Make reachability scratch allocation fallible and check scheduler slot bounds before allocation.",
+      "mechanism": "Grow queues only as slots are discovered and mark a slot after insertion succeeds. Select the full workspace if a reached item has an invalid module slot or if visited flags, queues or skipped-file output cannot be allocated. Check the last zero-based slot against u32 before copying work units.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H412",
+      "severity": "P1",
+      "summary": "Handle graph and scheduler allocation failures and remove stored wake buffers.",
+      "mechanism": "Use fallible cap::Vec construction for graph tables, CSR offsets, work scheduling and live session data. Return allocation failures from solve, reserving all-workspace selection for incomplete traversals. Distinguish invalid graphs, cycles and allocation refusals. Send wake events directly to a callback. Return frame slices from test-only demand and cone helpers. Added allocation refusal, cycle and wake assertions.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H458",
+      "severity": "P1",
+      "summary": "Remove direct bstd paths from demand analysis and its tests.",
+      "mechanism": "Accept Provide for Arena, use Alloc for skipped files and sets, and preserve duplicate binding order with blaze_own::Vec::try_sort_stable_by. Tests use Erased<HeapArena>, explicit formatting and bump-backed strings. The existing blaze-std dependency pulls in blaze-mem, enabling blaze-own/std for HeapArena.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "The analyzer still declines pruning via Option when graph construction or solving fails.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ],
+      "blocked_by": "The analyzer caller in crates/blaze-cli/src/engine_check.rs matches Option and returns default counters on None."
+    },
+    {
+      "severity": "P2",
+      "summary": "LivePlanError::Cycle carries the typed coordinator error, including allocation failures. The CLI still labels all such errors as cycles.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ],
+      "blocked_by": "One exhaustive match at crates/blaze-cli/src/engine_check.rs:8836-8837 prevents adding a separate top-level allocation variant."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Extracted cleanly from blaze-cli as #![no_std] #![blaze::sans_io] in #3871."
+  },
+  "conclusions": [
+    "H495 static audit only. No builds or tests. Zero unwrap or expect calls remain. Graph storage follows materialized slices, work slots are bounded before copying, and sparse IDs do not set allocation capacity. Public signatures are unchanged.",
+    "H458 static audit/refactor only. No local builds, checks or tests ran. Verified the CLI Frame provider, skipped_module_files.as_slice(), attribute re-export and live streaming signatures. No caller or manifest changes needed. No direct std or bstd references, numeric or pointer casts, macro definitions, allow attributes or unsafe code found.",
+    "Pure #![no_std] #![blaze::sans_io] demand state machine with zero open P0/P1 issues and optimal crate boundary (#3871).",
+    "Wave-3 H178 (#4060) hardened blaze-lazy-demand against hostile Rust source and degenerate/cyclic demand graphs with zero remaining P0/P1s.",
+    "H227 source review only. File offsets are confined to source slicing. Attribute recursion already has a 64-level budget.",
+    "H251 static audit found no workspace signature drift or listed Stage-0 constructs. StreamingCoordinator now rejects edges with missing producers or consumers before scheduling. Extended regression coverage for both endpoints. No compilation or test execution.",
+    "H299 static review passed all six safe-by-default rules. Dense graph storage follows materialized input rows. Attribute recursion retains its 64-level budget. Checked blaze-own vector APIs, no_std imports and unchanged public signatures. No compilation or tests.",
+    "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. Production matches are nine occurrences in comments and two keyword string literals. No source changes, compilation or tests.",
+    "H344 static audit. Migrated private graph, adjacency, scheduler and session vectors to cap::Vec with guarded construction and allocator-matched teardown. Frame scratch uses bump cleanup and borrowed path segments. Kept stored vectors at public DemandPlan and completion boundaries. Checked slot conversions and inline fixture writes. No compilation or tests.",
+    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests.",
+    "H412 static review. No direct external callers of LazyModuleGraph::build or solve, StreamingCoordinator::new or complete, or test-only plan helpers. Preserved the live-session and outlined-module entry points. Only skipped_module_files retains a stored vector. No builds or tests."
+  ]
+}

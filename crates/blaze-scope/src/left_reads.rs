@@ -54,9 +54,9 @@ pub fn file_left_reads<'a, S: SourceTexts<'a> + ?Sized>(sources: &S, krate: usiz
     let seen = env.seen();
     let tree = served_tree(env.read_folder(), seen);
     let list = reads.list();
-    let span = span.start.min(list.len())..span.end.min(list.len());
+    let Some(span) = list.get(span.start..span.end.min(list.len())) else { return 0 };
     let mut filed = 0u32;
-    for (index, read) in list[span.start..span.end].iter().enumerate() {
+    for (index, read) in span.iter().enumerate() {
         if read.kind != ReadKind::ProcMacro {
             continue;
         }
@@ -65,8 +65,7 @@ pub fn file_left_reads<'a, S: SourceTexts<'a> + ?Sized>(sources: &S, krate: usiz
             continue;
         }
         // One finding per read (rule 77): a file this run read before is filed once.
-        let before = &list[span.start..span.start + index];
-        if before.iter().any(|it| it.kind == ReadKind::ProcMacro && reads.subject(it).strip_prefix("file:") == Some(in_tree)) {
+        if span.iter().take(index).any(|it| it.kind == ReadKind::ProcMacro && reads.subject(it).strip_prefix("file:") == Some(in_tree)) {
             continue;
         }
         let mut path = guard(String::new(), alloc);
@@ -78,7 +77,7 @@ pub fn file_left_reads<'a, S: SourceTexts<'a> + ?Sized>(sources: &S, krate: usiz
             path.0.push_str(in_tree);
         }
         sources.left_package(krate, LeftPackage { from: call.from, at: call.at, call: call.call, shape: call.shape, path: &path.0 });
-        filed += 1;
+        filed = filed.saturating_add(1);
     }
     filed
 }
@@ -147,6 +146,7 @@ mod tests {
         }
         let call = CallAt { from: "/0/crates/m/src/lib.rs", at: 40, call: "macros::sol", shape: CallShape::FnLike };
         let all = 0..reads.list().len();
+        assert_eq!(file_left_reads(&member, 0, call, &reads, all.end..1, alloc), 0);
         assert_eq!(file_left_reads(&member, 0, call, &reads, all.clone(), alloc), 1, "the sibling's file, read twice, is one finding");
         assert_eq!(member.told.get(), 1);
         assert_eq!(file_left_reads(&member, 0, call, &reads, 0..2, alloc), 0, "its own file and an env read are no finding");

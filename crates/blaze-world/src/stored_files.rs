@@ -10,7 +10,7 @@ use blaze_build_script::outputs::{StoredBytes, StoredError, StoredRef, StoredWhy
 /// Stored files, each mapped read-only from `<folder>/<sha256 hex>` the first time a reader
 /// asks it, and never before. Opening a record maps nothing, so `check` of a crate that
 /// includes a native script's `bindings.rs` maps that one file and never the 810 MB archive
-/// beside it; a link maps the archive. A mapping reads no page until its bytes are read.
+/// beside it; a link maps the archive. Each mapping is verified once before publication.
 pub struct StoredFiles {
     /// `None`: there is no area (the command has no home, or an exported folder has no
     /// `files`): each ask is refused [`StoredWhy::NoArea`].
@@ -38,22 +38,30 @@ impl StoredBytes for StoredFiles {
         let refused = |why: StoredWhy| StoredError { sha256: *file.sha256, why };
         let folder = self.folder.as_ref().ok_or(refused(StoredWhy::NoArea))?;
         let at = self.files.binary_search_by(|(digest, _)| digest.cmp(file.sha256)).map_err(|_| refused(StoredWhy::NotThere))?;
-        let mapped = self.files[at].1.get_or_init(|| {
+        let (_, slot) = self.files.get(at).ok_or_else(|| refused(StoredWhy::NotThere))?;
+        let mapped = slot.get_or_init(|| {
             let mut name = [0u8; 64];
             match blaze_core::Mapping::map_file(&folder.join(blaze_hex::encode_array_str(file.sha256, &mut name))) {
-                Ok(mapping) => Ok(mapping),
+                Ok(mapping) if blaze_fetch::peer::sha256(mapping.bytes()) == *file.sha256 => Ok(mapping),
+                Ok(_) => Err(StoredWhy::Unreadable),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(StoredWhy::NotThere),
                 Err(_) => Err(StoredWhy::Unreadable),
             }
         });
-        mapped.as_ref().map(blaze_core::Mapping::bytes).map_err(|why| refused(*why))
+        let bytes = mapped.as_ref().map_err(|why| refused(*why))?.bytes();
+        // Length is a claim of the individual record, not a property of the digest slot.
+        let found = u64::try_from(bytes.len()).map_err(|_| refused(StoredWhy::Unreadable))?;
+        if found != file.len {
+            return Err(refused(StoredWhy::Length { found }));
+        }
+        Ok(bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use blaze_build_script::guarded::GuardedVec;
-    use blaze_build_script::outputs::{FileLimits, FileMode, OutFileRef, Outputs, StoredWhy};
+    use blaze_build_script::outputs::{FileLimits, FileMode, OutFileRef, Outputs, StoredBytes, StoredRef, StoredWhy};
     use blaze_unit_graph::UnitId;
 
     use super::StoredFiles;
@@ -67,23 +75,36 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let dir = std::env::temp_dir().join(std::format!("blaze-world-stored-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("files")).expect("a test folder");
+        if let Err(err) = std::fs::create_dir_all(dir.join("files")) {
+            panic!("a test folder: {err:?}");
+        }
         let bytes = b"pub const X: u32 = 1;\n";
-        // The area names a file by the digest the record gives (the writer computed it); this
-        // reader checks lengths, not digests.
-        let digest = [9u8; 32];
+        let len = match u64::try_from(bytes.len()) {
+            Ok(len) => len,
+            Err(err) => panic!("fixture length: {err:?}"),
+        };
+        let digest = blaze_fetch::peer::sha256(bytes);
         let mut hex = [0u8; 64];
-        std::fs::write(dir.join("files").join(blaze_hex::encode_array_str(&digest, &mut hex)), bytes).expect("the stored file");
+        if let Err(err) = std::fs::write(dir.join("files").join(blaze_hex::encode_array_str(&digest, &mut hex)), bytes) {
+            panic!("the stored file: {err:?}");
+        }
         let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
-        outputs.add_stored("bindings.rs", bytes.len() as u64, FileMode::Plain, digest, FileLimits::DEFAULT, alloc).expect("a stored file");
-        outputs.add_stored("gone.rs", 3, FileMode::Plain, [7; 32], FileLimits::DEFAULT, alloc).expect("a stored file");
+        if let Err(err) = outputs.add_stored("bindings.rs", len, FileMode::Plain, digest, FileLimits::DEFAULT, alloc) {
+            panic!("a stored file: {err:?}");
+        }
+        if let Err(err) = outputs.add_stored("gone.rs", 3, FileMode::Plain, [7; 32], FileLimits::DEFAULT, alloc) {
+            panic!("a stored file: {err:?}");
+        }
         let mut record = GuardedVec::new_in(alloc);
         outputs.encode_into(&mut record);
 
         let read = |folder: Option<std::path::PathBuf>| {
-            let records = ScriptRecords::new([(UnitId(3), record.as_slice())], alloc).expect("a record");
+            let records = match ScriptRecords::new([(UnitId(3), record.as_slice())], alloc) {
+                Ok(records) => records,
+                Err(err) => panic!("a record: {err:?}"),
+            };
             let area = StoredFiles::new(folder, records.stored_digests());
-            let opened = records.with_area(&area).outputs(UnitId(3)).expect("unit 3's record");
+            let Some(opened) = records.with_area(&area).outputs(UnitId(3)) else { panic!("unit 3's record") };
             let file = |name: &str| match opened.file(name) {
                 Some(OutFileRef::Stored(stored)) => opened.bytes_of(OutFileRef::Stored(stored)).map(<[u8]>::to_vec).map_err(|e| e.why),
                 other => panic!("{name}: {other:?}"),
@@ -92,7 +113,22 @@ mod tests {
         };
         let (with, gone) = read(Some(dir.join("files")));
         let (without, _) = read(None);
-        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let area = StoredFiles::new(Some(dir.join("files")), [digest, digest]);
+            let mut file = StoredRef { name: "bindings.rs", len: 1, mode: FileMode::Plain, sha256: &digest };
+            let Err(err) = area.bytes(&file) else { panic!("expected a length error") };
+            assert_eq!(err.why, StoredWhy::Length { found: len });
+            file.len = len;
+            assert_eq!(area.bytes(&file), Ok(bytes.as_slice()));
+        }
+        let path = dir.join("files").join(blaze_hex::encode_array_str(&digest, &mut hex));
+        if let Err(err) = std::fs::write(path, b"pub const X: u32 = 2;\n") {
+            panic!("same-length corruption: {err:?}");
+        }
+        assert_eq!(read(Some(dir.join("files"))).0, Err(StoredWhy::Unreadable));
+        if let Err(err) = std::fs::remove_dir_all(&dir) {
+            panic!("remove stored files: {err:?}");
+        }
         assert_eq!(with, Ok(bytes.to_vec()));
         assert_eq!(gone, Err(StoredWhy::NotThere));
         assert_eq!(without, Err(StoredWhy::NoArea));

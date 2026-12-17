@@ -78,7 +78,8 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::time::Duration;
 
-use blaze_own::{FrameTexts, Vec};
+use blaze_build_script::guarded::GuardedVec;
+use blaze_own::Vec;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Changes, Cursor, Dir, Fs, FsKind, JournalError, Lost, ReadWrite, ReplayTimes};
@@ -205,7 +206,7 @@ impl fmt::Display for SweepLooks {
             c.listed,
             c.stamped,
             c.proved,
-            self.wall_ns as f64 / 1e6
+            crate::metric(self.wall_ns) / 1e6
         )
     }
 }
@@ -232,7 +233,7 @@ pub(crate) struct HelperRow {
 
 impl fmt::Display for HelperRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "journal helper ({}): asked in {:.2} ms (floor: one socket round trip and its barrier); ", self.by, self.ask_ns as f64 / 1e6)?;
+        write!(f, "journal helper ({}): asked in {:.2} ms (floor: one socket round trip and its barrier); ", self.by, crate::metric(self.ask_ns) / 1e6)?;
         match self.names {
             Some(names) => write!(f, "vouched, {names} name(s); ")?,
             None => f.write_str("did not vouch; ")?,
@@ -284,11 +285,7 @@ impl fmt::Write for Said {
             self.len += text.len();
             return Ok(());
         }
-        let mut end = room;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        for part in [&text[..end], Said::CUT] {
+        for part in [bstd::safety::truncate_utf8(text, room), Said::CUT] {
             self.bytes[self.len..self.len + part.len()].copy_from_slice(part.as_bytes());
             self.len += part.len();
         }
@@ -350,7 +347,7 @@ impl Replays {
 
 impl fmt::Display for Replays {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ms = |ns: u64| ns as f64 / 1e6;
+        let ms = |ns: u64| crate::metric(ns) / 1e6;
         write!(f, "replays: {} stream(s) in {:.1} ms, the longest {:.1} ms (floor: one stream, its history since the place and one cookie heard)", self.units, ms(self.ns), ms(self.most_ns))?;
         if self.longest != ReplayTimes::default() {
             // What the parts do not sum to is this crate's own time around the call.
@@ -358,7 +355,7 @@ impl fmt::Display for Replays {
         }
         if self.units > 0 {
             match self.place_age_ns {
-                Some(age) => write!(f, "; its place {:.2} s old", age as f64 / 1e9)?,
+                Some(age) => write!(f, "; its place {:.2} s old", crate::metric(age) / 1e9)?,
                 None => f.write_str("; its place's age unknown (no place, or kept with no time)")?,
             }
         }
@@ -414,6 +411,15 @@ pub(crate) enum Where {
     Home = 1,
 }
 
+impl Where {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Checkout => 0,
+            Self::Home => 1,
+        }
+    }
+}
+
 /// One replayed folder: its name (relative to the checkout, or `""` for the checkout or the
 /// home folder itself), the place to save, and what it heard.
 struct Unit<'f> {
@@ -461,8 +467,9 @@ impl<'f> Heard<'f> {
 
 /// A request's replays, taken before any file of the checkout is read.
 pub(crate) struct Taken<'f> {
-    names: FrameTexts<'f>,
-    units: Vec<Unit<'f>, &'f Frame>,
+    frame: &'f Frame,
+    names: sweep::CapTexts<'f>,
+    units: crate::guarded::Scratch<'f, Unit<'f>>,
     pub(crate) journal: JournalUse,
     pub(crate) events: u64,
     /// The oldest saved event ID a checkout unit was replayed from by its events.
@@ -541,53 +548,59 @@ impl<'m> Stored<'m> {
     /// No place saved.
     pub(crate) const NONE: Stored<'static> = Stored { bytes: &[0, 0] };
 
+    /// The private Places constructors only copy a validated record or encode whole units.
+    pub(crate) fn from_places(places: &'m crate::journal_checkpoint::Places<'_>) -> Self {
+        Self { bytes: places.encoded() }
+    }
+
+    fn read_unit(bytes: &'m [u8], at: &mut usize) -> Option<(u8, &'m str, Cursor)> {
+        let start = *at;
+        let kind = *bytes.get(start)?;
+        if kind > Where::Home.byte() {
+            return None;
+        }
+        let len = usize::from(u16::from_le_bytes([*bytes.get(start + 1)?, *bytes.get(start + 2)?]));
+        let end = start + UNIT_FIXED + len;
+        let name = core::str::from_utf8(bytes.get(start + 3..start + 3 + len)?).ok()?;
+        let cursor = Cursor::decode(bytes.get(start + 3 + len..end)?)?;
+        *at = end;
+        Some((kind, name, cursor))
+    }
+
     /// The places in `bytes`, all of them: `None` when they are not whole (an older pointer).
     pub(crate) fn of(bytes: &'m [u8]) -> Option<Stored<'m>> {
         let stored = Stored { bytes };
         let mut at = 2;
         let units = usize::from(u16::from_le_bytes([*bytes.first()?, *bytes.get(1)?]));
         for _ in 0..units {
-            let len = usize::from(u16::from_le_bytes([*bytes.get(at + 1)?, *bytes.get(at + 2)?]));
-            let name = bytes.get(at + 3..at + 3 + len)?;
-            core::str::from_utf8(name).ok()?;
-            let cursor = bytes.get(at + 3 + len..at + UNIT_FIXED + len)?;
-            Cursor::decode(cursor)?;
-            if *bytes.get(at)? > Where::Home as u8 {
-                return None;
-            }
-            at += UNIT_FIXED + len;
+            Self::read_unit(bytes, &mut at)?;
         }
         let trailer = bytes.len() - at.min(bytes.len());
         (at <= bytes.len() && (trailer == 0 || trailer == 8 || trailer == 8 + HELPER_PLACE)).then_some(stored)
     }
 
     /// The bytes after the units: `taken`, then `helper` where kept.
-    fn trailer(&self) -> &'m [u8] {
-        let units = usize::from(u16::from_le_bytes([self.bytes[0], self.bytes[1]]));
+    fn trailer(&self) -> Option<&'m [u8]> {
+        let units = self.unit_count();
         let mut at = 2;
         for _ in 0..units {
             // Checked whole by `of`.
-            at += UNIT_FIXED + usize::from(u16::from_le_bytes([self.bytes[at + 1], self.bytes[at + 2]]));
+            at += UNIT_FIXED + usize::from(u16::from_le_bytes([*self.bytes.get(at + 1)?, *self.bytes.get(at + 2)?]));
         }
-        &self.bytes[at..]
+        self.bytes.get(at..)
     }
 
     /// The wall time the places were taken (the form's `taken`), when kept.
     pub(crate) fn taken_wall_ns(&self) -> Option<u64> {
-        let taken: [u8; 8] = self.trailer().get(..8)?.try_into().ok()?;
+        let taken: [u8; 8] = self.trailer()?.get(..8)?.try_into().ok()?;
         Some(u64::from_le_bytes(taken))
     }
 
     /// The journal helper's place kept beside the checkout unit's (the form's `helper`).
     pub(crate) fn helper_place(&self) -> Option<[u8; HELPER_PLACE]> {
-        self.trailer().get(8..8 + HELPER_PLACE)?.try_into().ok()
+        self.trailer()?.get(8..8 + HELPER_PLACE)?.try_into().ok()
     }
 
-    /// `helper` appended to places [`Stored::encode_units`] just wrote WITH a `taken` (the
-    /// form keeps a helper's place only after one).
-    pub(crate) fn encode_helper(helper: [u8; HELPER_PLACE], out: &mut Vec<u8, &Frame>) {
-        out.extend_from_slice(&helper);
-    }
 
     /// The bytes of this form, as [`Stored::of`] read them (journal_checkpoint.rs keeps them in
     /// a checkpoint record).
@@ -597,7 +610,8 @@ impl<'m> Stored<'m> {
 
     /// `units` (where, name, place) appended to `out` in this form, in their order: the one
     /// encoder of it ([`Taken::encode`], and journal_checkpoint.rs's merged places).
-    pub(crate) fn encode_units<'u>(units: impl Iterator<Item = (u8, &'u str, Cursor)>, taken_wall_ns: Option<u64>, out: &mut Vec<u8, &Frame>) {
+    /// On overflow keep no cursors, forcing a full sweep, and report failure to the caller.
+    pub(crate) fn encode_units<'u>(units: impl Iterator<Item = (u8, &'u str, Cursor)>, taken_wall_ns: Option<u64>, out: &mut Vec<u8, &Frame>) -> bool {
         // The count is written once the units are: a place for it first.
         let count_at = out.len();
         out.extend_from_slice(&[0, 0]);
@@ -606,10 +620,13 @@ impl<'m> Stored<'m> {
         for (at, name, cursor) in units {
             // At most two places' units (a pointer's and a checkpoint's), each one unit (the
             // checkout's folder) or a few from an older pointer.
-            count = count.checked_add(1).expect("at most two places of a few units each");
+            let (Some(next), Ok(len)) = (count.checked_add(1), u16::try_from(name.len())) else {
+                out.truncate(count_at + 2);
+                return false;
+            };
+            count = next;
             out.push(at);
-            // A unit's name is one part of a path: under 64 KiB.
-            out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(name.as_bytes());
             cursor_bytes.clear();
             cursor.encode(&mut cursor_bytes);
@@ -619,31 +636,32 @@ impl<'m> Stored<'m> {
         if let Some(taken) = taken_wall_ns {
             out.extend_from_slice(&taken.to_le_bytes());
         }
+        true
+    }
+
+    /// Count from the complete header validated by `of`.
+    pub(crate) fn unit_count(&self) -> usize {
+        match self.bytes {
+            [lo, hi, ..] => usize::from(u16::from_le_bytes([*lo, *hi])),
+            [] | [_] => 0,
+        }
     }
 
     /// Each unit's (where, name, place), in the order saved.
     pub(crate) fn units(&self) -> impl Iterator<Item = (u8, &'m str, Cursor)> + 'm {
         let bytes = self.bytes;
-        let units = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+        let units = self.unit_count();
         let mut at = 2;
-        (0..units).map(move |_| {
-            let len = usize::from(u16::from_le_bytes([bytes[at + 1], bytes[at + 2]]));
-            // Checked whole by `of`.
-            let name = core::str::from_utf8(&bytes[at + 3..at + 3 + len]).expect("checked by Stored::of");
-            let cursor = Cursor::decode(&bytes[at + 3 + len..]).expect("checked by Stored::of");
-            let kind = bytes[at];
-            at += UNIT_FIXED + len;
-            (kind, name, cursor)
-        })
+        (0..units).map_while(move |_| Self::read_unit(bytes, &mut at))
     }
 
     fn cursor_of(&self, at: Where, name: &str) -> Option<Cursor> {
-        self.units().find(|(kind, it, _)| *kind == at as u8 && *it == name).map(|(_, _, cursor)| cursor)
+        self.units().find(|(kind, it, _)| *kind == at.byte() && *it == name).map(|(_, _, cursor)| cursor)
     }
 
     /// Whether the stored answer kept a usable journal cursor for the checkout root.
     pub(crate) fn has_checkout_cursor(&self) -> bool {
-        self.cursor_of(Where::Checkout, "").is_some_and(|cursor| cursor != Cursor::None)
+        self.cursor_of(Where::Checkout, "").map_or(false, |cursor| cursor != Cursor::None)
     }
 }
 
@@ -735,8 +753,9 @@ pub(crate) fn judge(since: Option<Cursor>, now: Cursor, whole: Option<Lost>, pla
     };
     match plant {
         JournalPlant::ResetTrusted => whole.filter(|why| *why != Lost::Reset).map(Refused::Lost),
-        _ if !continues(since, now) => Some(Refused::Lost(Lost::Reset)),
-        _ => whole.map(Refused::Lost),
+        JournalPlant::None | JournalPlant::LostIgnored | JournalPlant::FolderNameIgnored => {
+            if continues(since, now) { whole.map(Refused::Lost) } else { Some(Refused::Lost(Lost::Reset)) }
+        }
     }
 }
 
@@ -746,7 +765,10 @@ fn continues(since: Cursor, now: Cursor) -> bool {
         (Cursor::FsEvents { event: a, volume: v }, Cursor::FsEvents { event: b, volume: w }) => v == w && a <= b,
         (Cursor::Usn { volume: v, journal: j, next: a }, Cursor::Usn { volume: w, journal: k, next: b }) => v == w && j == k && a <= b,
         (Cursor::Sim { journal: j, next: a }, Cursor::Sim { journal: k, next: b }) => j == k && a <= b,
-        _ => false,
+        (Cursor::None, _) | (_, Cursor::None)
+        | (Cursor::FsEvents { .. }, Cursor::Usn { .. } | Cursor::Sim { .. })
+        | (Cursor::Usn { .. }, Cursor::FsEvents { .. } | Cursor::Sim { .. })
+        | (Cursor::Sim { .. }, Cursor::Usn { .. } | Cursor::FsEvents { .. }) => false,
     }
 }
 
@@ -757,7 +779,7 @@ pub(crate) struct CheckoutChanges<'t, 'f> {
     /// The place replayed to: this command's, saved with its answer.
     pub(crate) now: JournalPlace,
     /// The paths named, relative to the checkout, sorted, each once.
-    pub(crate) changed: Vec<&'t str, &'f Frame>,
+    pub(crate) changed: GuardedVec<'f, &'t str>,
     /// A folder of the checkout under which git ignores every untracked name throughout the
     /// window `since..now`: blaze's own (`.blaze`), when its ignore file read
     /// [`sweep::HOME_IGNORE_TEXT`] BEFORE this command's replay. The proof: that read is inside
@@ -841,8 +863,9 @@ impl<'t> Taken<'t> {
         let taken_wall_ns = clock.wall().as_ns();
         let git = worktree_git_needs_check(cx, fs, root, stored.taken_wall_ns(), taken_wall_ns, frame)?;
         Ok(Taken {
-            names: FrameTexts::new(),
-            units: Vec::new_in(frame),
+            frame,
+            names: sweep::CapTexts::new(),
+            units: with alloc = frame.arena().alloc() { crate::guarded::Scratch::new() },
             journal: JournalUse::Used,
             events: 0,
             since: None,
@@ -868,8 +891,8 @@ impl<'t> Taken<'t> {
     /// new place is one moment with the journal's `journal`. Judged as a replay's answer is
     /// ([`judge`]: the unit's stored place and `journal` must be one journal, in order).
     pub(crate) fn vouched(&mut self, stored: Stored<'_>, names: &'t [&'t str], journal: Cursor) {
-        let arena = (*self.units.allocator()).arena();
-        let name_at = self.names.push(&arena, "");
+        let arena = self.frame.arena();
+        let name_at = bstd::int::idx(self.names.push(&arena, ""));
         let since = stored.cursor_of(Where::Checkout, "");
         let heard = Heard { replayed: None, asked: names };
         self.heard(Where::Checkout, "", name_at, since, journal, None, heard);
@@ -892,10 +915,10 @@ impl<'t> Taken<'t> {
     /// when no prior checkout cursor was stored: equivalent to replaying from `Cursor::None` and
     /// then calling [`Taken::pair_with_helper`], without opening a redundant OS journal stream.
     pub(crate) fn refused_with_helper_place(&mut self, journal: Cursor, helper: [u8; HELPER_PLACE]) {
-        let arena = (*self.units.allocator()).arena();
-        let name_at = self.names.push(&arena, "");
+        let arena = self.frame.arena();
+        let name_at = bstd::int::idx(self.names.push(&arena, ""));
         self.refuse(Refused::NoCursor);
-        self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: Some(journal), since: None, heard: None });
+        with alloc = self.frame.arena().alloc() { self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: Some(journal), since: None, heard: None }); }
         self.helper_place = Some(helper);
     }
 
@@ -904,11 +927,11 @@ impl<'t> Taken<'t> {
     /// faster than paying FSEvents stream setup). Leaves `cursor: None` so no stale cursor is
     /// written; every leaf of the checkout is statted.
     pub(crate) fn refused_without_replay(&mut self) {
-        let arena = (*self.units.allocator()).arena();
-        let name_at = self.names.push(&arena, "");
+        let arena = self.frame.arena();
+        let name_at = bstd::int::idx(self.names.push(&arena, ""));
         self.refuse(Refused::NoCursor);
         self.direct_sweep = true;
-        self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: None, since: None, heard: None });
+        with alloc = self.frame.arena().alloc() { self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: None, since: None, heard: None }); }
     }
 
     /// Zero-I/O direct-sweep constructor for [`crate::journal_ask::ReplayPolicy::use_direct_sweep`]:
@@ -917,8 +940,9 @@ impl<'t> Taken<'t> {
     /// unconditionally (`direct_sweep = true`, `cursor = None`, `heard = None`, `marked_for_io = None`).
     pub(crate) fn direct_sweep(clock: &Clock, frame: &'t Frame) -> Taken<'t> {
         let mut taken = Taken {
-            names: FrameTexts::new(),
-            units: Vec::new_in(frame),
+            frame,
+            names: sweep::CapTexts::new(),
+            units: with alloc = frame.arena().alloc() { crate::guarded::Scratch::new() },
             journal: JournalUse::Used,
             events: 0,
             since: None,
@@ -975,8 +999,8 @@ impl<'t> Taken<'t> {
     /// One unit replayed; where the system keeps no journal, none and every row statted.
     fn replay(&mut self, cx: &Cx, clock: &Clock, dir: &Dir<ReadWrite>, at: Where, name: &str, stored: Stored<'_>) {
         let cx = cx.span("sweep: one folder's journal replayed");
-        let arena = (*self.units.allocator()).arena();
-        let name_at = self.names.push(&arena, name);
+        let arena = self.frame.arena();
+        let name_at = bstd::int::idx(self.names.push(&arena, name));
         let since = stored.cursor_of(at, name);
         let started = clock.now();
         let asked = dir.changes_since(&cx, since.unwrap_or(Cursor::None));
@@ -992,7 +1016,7 @@ impl<'t> Taken<'t> {
             }
             Err(error) => {
                 self.refuse(Refused::Failed(error));
-                self.units.push(Unit { at, name: name_at, cursor: None, since, heard: None });
+                with alloc = self.frame.arena().alloc() { self.units.push(Unit { at, name: name_at, cursor: None, since, heard: None }); }
                 return;
             }
         };
@@ -1032,7 +1056,7 @@ impl<'t> Taken<'t> {
                 };
             }
         }
-        self.units.push(Unit { at, name: name_at, cursor, since, heard });
+        with alloc = self.frame.arena().alloc() { self.units.push(Unit { at, name: name_at, cursor, since, heard }); }
     }
 
     /// What the journal says changed in the checkout, for a change-driven answer (E3: the git
@@ -1047,9 +1071,9 @@ impl<'t> Taken<'t> {
         let heard = unit.heard.as_ref()?;
         let since = unit.since.and_then(place_of)?;
         let now = unit.cursor.and_then(place_of)?;
-        let mut changed: Vec<&str, &'f Frame> = Vec::with_capacity_in(heard.told(), frame);
-        changed.extend(heard.files());
-        changed.extend(heard.lost().map(|(under, _)| under));
+        let mut changed = GuardedVec::with_capacity_in(heard.told(), blaze_own::Alloc::of(frame));
+        changed.extend_from_iter(heard.files());
+        changed.extend_from_iter(heard.lost().map(|(under, _)| under));
         changed.sort_unstable();
         changed.dedup();
         Some(CheckoutChanges { since, now, changed, ignored_whole: self.blazes_ignored.then_some(sweep::HOME) })
@@ -1074,7 +1098,7 @@ impl<'t> Taken<'t> {
 
     /// Which rows of `last` the sweep looks at. With neither journal nor snapshot
     /// proof, `None` means all rows. Otherwise one mark per row, in table order.
-    pub(crate) fn marked<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<Vec<bool, &'f Frame>> {
+    pub(crate) fn marked<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<GuardedVec<'f, bool>> {
         self.marked_why(last, frame).map(|(marks, _)| marks)
     }
 
@@ -1085,15 +1109,15 @@ impl<'t> Taken<'t> {
 
     /// [`Taken::marked`]: [`marks`] of each unit's names, then a build script's reads by
     /// [`ServedReach`]; and why each row is looked at.
-    fn marked_why<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<(Vec<bool, &'f Frame>, SweepParts)> {
+    fn marked_why<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<(GuardedVec<'f, bool>, SweepParts)> {
         let tree = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
-        let same_tree = tree.as_deref().is_some_and(|tree| last.matches_tree(tree));
+        let same_tree = tree.as_deref().map_or(false, |tree| last.matches_tree(tree));
         let virtual_rows = tree.is_some() || last.has_snapshot();
         if self.journal == JournalUse::NoneOnThisOs && !same_tree {
             return None;
         }
         // Each unit's names and lost subtrees, relative to it, as sorted columns.
-        let mut views: Vec<UnitView<'_>, &Frame> = Vec::with_capacity_in(self.units.len(), frame);
+        let mut views = GuardedVec::with_capacity_in(self.units.len(), blaze_own::Alloc::of(frame));
         let mut reach = ServedReach { whole: false, told: false };
         for unit in self.units.iter() {
             let name = self.names.text(unit.name);
@@ -1101,7 +1125,7 @@ impl<'t> Taken<'t> {
             let skip_own = unit.at == Where::Checkout && name.is_empty();
             let folders = skip_own.then_some(OwnFolders { target_tagged: self.target_tagged });
             let index = unit.heard.as_ref().and_then(|changes| Index::of(changes.files(), changes.lost(), folders, JournalPlant::None, frame));
-            if skip_own && let (Some(changes), Some(_)) = (&unit.heard, &index) {
+            if let (true, Some(changes), Some(_)) = (skip_own, &unit.heard, &index) {
                 // `.git` and `target` count here: a script's git fact reads `.git`.
                 let blazes = |path: &str| path.split('/').next() == Some(sweep::HOME);
                 let told = changes.files().any(|it| !blazes(it))
@@ -1158,11 +1182,13 @@ impl<'t> Taken<'t> {
 
     /// The places to save in the pointer (the [`Stored`] form): each unit replayed.
     pub(crate) fn encode(&self, out: &mut Vec<u8, &Frame>) {
-        let saved = self.units.iter().filter_map(|unit| unit.cursor.map(|cursor| (unit.at as u8, self.names.text(unit.name), cursor)));
-        Stored::encode_units(saved, Some(self.taken_wall_ns), out);
+        let saved = self.units.iter().filter_map(|unit| unit.cursor.map(|cursor| (unit.at.byte(), self.names.text(unit.name), cursor)));
+        if !Stored::encode_units(saved, Some(self.taken_wall_ns), out) {
+            return;
+        }
         if let Some(helper) = self.helper_place {
             // After the `taken` just written, as the form keeps it.
-            Stored::encode_helper(helper, out);
+            out.extend_from_slice(&helper);
         }
     }
 
@@ -1200,8 +1226,8 @@ pub(crate) struct UnitView<'a> {
 
 /// Which rows of `last` the sweep looks at (sans-IO), one mark a row, in its order: a row is
 /// looked at when it is in no unit, or its unit's index is none or reaches it.
-pub(crate) fn marks<'f>(last: &Leaves<'_>, units: &[UnitView<'_>], plant: JournalPlant, frame: &'f Frame) -> Vec<bool, &'f Frame> {
-    let mut marks = Vec::with_capacity_in(last.len(), frame);
+pub(crate) fn marks<'f>(last: &Leaves<'_>, units: &[UnitView<'_>], plant: JournalPlant, frame: &'f Frame) -> GuardedVec<'f, bool> {
+    let mut marks = GuardedVec::with_capacity_in(last.len(), frame.arena().alloc());
     for i in 0..last.len() {
         let row = last.row(i);
         // A row in no replayed unit (the fact mount's, the home's) is looked at.
@@ -1311,9 +1337,9 @@ pub(crate) struct OwnFolders {
 /// One unit's journal as sorted columns, relative to it.
 pub(crate) struct Index<'a> {
     /// The names told and lost subtree roots, sorted.
-    files: Vec<&'a str, &'a Frame>,
+    files: GuardedVec<'a, &'a str>,
     /// Each told name as (its folder, its last part), sorted.
-    children: Vec<(&'a str, &'a str), &'a Frame>,
+    children: GuardedVec<'a, (&'a str, &'a str)>,
 }
 
 impl<'a> Index<'a> {
@@ -1324,8 +1350,9 @@ impl<'a> Index<'a> {
     /// lost: every row of it is looked at ([`judge`] refuses such a unit first; this keeps the
     /// index sound alone).
     pub(crate) fn of(files: impl Iterator<Item = &'a str>, lost: impl Iterator<Item = (&'a str, Lost)>, skip_own: Option<OwnFolders>, plant: JournalPlant, frame: &'a Frame) -> Option<Index<'a>> {
-        let mut index = Index { files: Vec::new_in(frame), children: Vec::new_in(frame) };
-        let kept = |path: &str| skip_own.is_none_or(|folders| !own(path, folders.target_tagged));
+        let scratch = blaze_own::Alloc::of(frame);
+        let mut index = Index { files: GuardedVec::new_in(scratch), children: GuardedVec::new_in(scratch) };
+        let kept = |path: &str| skip_own.map_or(true, |folders| !own(path, folders.target_tagged));
         for file in files.filter(|it| kept(it)) {
             index.files.push(file);
             let (folder, last) = file.rsplit_once('/').unwrap_or(("", file));
@@ -1457,7 +1484,7 @@ fn normalize_rel_inside_checkout<'f>(base: &str, rel: &str, frame: &'f Frame) ->
     if rel.starts_with('/') {
         return None;
     }
-    let mut parts: Vec<&str, &Frame> = Vec::new_in(frame);
+    let mut parts = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     for part in base.split('/').chain(rel.split('/')) {
         match part {
             "" | "." => {}
@@ -1482,7 +1509,7 @@ fn resolve_abs_path<'f>(base_abs: &str, target: &str, frame: &'f Frame) -> Optio
     if !base_abs.starts_with('/') && !target.starts_with('/') {
         return None;
     }
-    let mut parts: Vec<&str, &Frame> = Vec::new_in(frame);
+    let mut parts = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     let source = if target.starts_with('/') { "" } else { base_abs };
     for part in source.split('/').chain(target.split('/')) {
         match part {
@@ -1612,9 +1639,9 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
     let Some((gitdir_parent, gitdir_leaf)) = open_parent_of_abs(cx, fs, gitdir_str, errors) else {
         return true;
     };
-    let head_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/HEAD");
-    let index_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/index");
-    let commondir_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/commondir");
+    let head_rel = blaze_own::text::format(frame, core::format_args!("{gitdir_leaf}/HEAD"));
+    let index_rel = blaze_own::text::format(frame, core::format_args!("{gitdir_leaf}/index"));
+    let commondir_rel = blaze_own::text::format(frame, core::format_args!("{gitdir_leaf}/commondir"));
     if dir_path_changed_since(cx, &gitdir_parent, gitdir_leaf, cutoff_ns, true, errors)
         || dir_path_changed_since(cx, &gitdir_parent, head_rel.as_str(), cutoff_ns, true, errors)
         || dir_path_changed_since(cx, &gitdir_parent, index_rel.as_str(), cutoff_ns, false, errors)
@@ -1655,8 +1682,8 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
         Some((dir, leaf)) => (dir, *leaf),
         None => (&gitdir_parent, gitdir_leaf),
     };
-    let packed_refs = bstd::mem::format_in!(frame, "{common_leaf}/packed-refs");
-    let refs_tags = bstd::mem::format_in!(frame, "{common_leaf}/refs/tags");
+    let packed_refs = blaze_own::text::format(frame, core::format_args!("{common_leaf}/packed-refs"));
+    let refs_tags = blaze_own::text::format(frame, core::format_args!("{common_leaf}/refs/tags"));
     if (common_str != gitdir_str && dir_path_changed_since(cx, common_parent, common_leaf, cutoff_ns, true, errors))
         || dir_path_changed_since(cx, common_parent, packed_refs.as_str(), cutoff_ns, false, errors)
         || dir_path_changed_since(cx, common_parent, refs_tags.as_str(), cutoff_ns, false, errors)
@@ -1670,18 +1697,18 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
         HeadRef::Detached => false,
         HeadRef::Malformed => true,
         HeadRef::Symbolic(refname) => {
-            let ref_in_common = bstd::mem::format_in!(frame, "{common_leaf}/{refname}");
+            let ref_in_common = blaze_own::text::format(frame, core::format_args!("{common_leaf}/{refname}"));
             if dir_path_changed_since(cx, common_parent, ref_in_common.as_str(), cutoff_ns, false, errors) {
                 return true;
             }
             if let Some((parent, _)) = refname.rsplit_once('/') {
-                let parent_dir = bstd::mem::format_in!(frame, "{common_leaf}/{parent}");
+                let parent_dir = blaze_own::text::format(frame, core::format_args!("{common_leaf}/{parent}"));
                 if dir_path_changed_since(cx, common_parent, parent_dir.as_str(), cutoff_ns, false, errors) {
                     return true;
                 }
             }
             if common_str != gitdir_str {
-                let ref_in_gitdir = bstd::mem::format_in!(frame, "{gitdir_leaf}/{refname}");
+                let ref_in_gitdir = blaze_own::text::format(frame, core::format_args!("{gitdir_leaf}/{refname}"));
                 if dir_path_changed_since(cx, &gitdir_parent, ref_in_gitdir.as_str(), cutoff_ns, false, errors) {
                     return true;
                 }
@@ -1725,7 +1752,7 @@ fn worktree_git_forced(cx: &Cx, fs: &Fs, root: &Dir<ReadWrite>, stored_taken_ns:
         if rel_gitdir.is_empty() {
             return Ok(true);
         }
-        let commondir_rel = bstd::mem::format_in!(frame, "{}/commondir", rel_gitdir.as_str());
+        let commondir_rel = blaze_own::text::format(frame, core::format_args!("{}/commondir", rel_gitdir.as_str()));
         let Ok(commondir_path) = Path::new(commondir_rel.as_str()) else {
             return Ok(unverified(errors));
         };
@@ -1762,21 +1789,25 @@ mod tests;
 
 #[cfg(test)]
 #[test]
-fn outside_reads_and_lost_paths_survive_journal_filtering() {
-    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+fn outside_reads_and_lost_paths_survive_journal_filtering() -> Result<(), std::string::String> {
+    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)
+        .map_err(|error| std::format!("test frame: {error:?}"))?;
     let lost = [("z", Lost::Rescan), ("a/b", Lost::Rescan), ("a/x.bl", Lost::Rescan)];
     let index = Index::of(core::iter::empty(), lost.into_iter(), None, JournalPlant::None, &frame)
-        .expect("no whole-root loss");
+        .ok_or("unexpected whole-root loss")?;
     assert!(index.reaches(LeafKind::Slot, 0, "a/b/lib.rs", JournalPlant::None));
     assert!(!index.reaches(LeafKind::Slot, 0, "a/b-other/lib.rs", JournalPlant::None));
     assert!(index.reaches(LeafKind::Slot, MODULE, "a/x.rs", JournalPlant::None));
     assert!(!script_row_uses_asks(LeafKind::ScriptFile, 0, "../data.txt", false));
     assert!(script_row_uses_asks(LeafKind::ScriptFile, 0, "data.txt", false));
+    Ok(())
 }
 
 #[cfg(test)]
 mod worktree_git_tests {
-    use super::*;
+    use super::{
+        Frame, HeadRef, normalize_rel_inside_checkout, parse_gitdir, parse_head_ref, resolve_abs_path,
+    };
     use bstd::mem::Tag;
 
     #[test]
@@ -1794,8 +1825,8 @@ mod worktree_git_tests {
     }
 
     #[test]
-    fn path_normalization_keeps_inside_checkout_and_resolves_commondir() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("test frame");
+    fn path_normalization_keeps_inside_checkout_and_resolves_commondir() -> Result<(), bstd::mem::MemError> {
+        let frame = Frame::with_reserve(1 << 20, Tag::Other)?;
         assert_eq!(normalize_rel_inside_checkout("", ".git/modules/a", &frame).as_ref().map(blaze_own::String::as_str), Some(".git/modules/a"));
         assert_eq!(normalize_rel_inside_checkout(".git/worktrees/wt", "../..", &frame).as_ref().map(blaze_own::String::as_str), Some(".git"));
         assert_eq!(normalize_rel_inside_checkout(".git/worktrees/wt", "../../../outside", &frame).as_ref().map(blaze_own::String::as_str), Some("outside"));
@@ -1810,5 +1841,6 @@ mod worktree_git_tests {
             resolve_abs_path("/a/b", "/x/y/../z", &frame).as_ref().map(blaze_own::String::as_str),
             Some("/x/z"),
         );
+        Ok(())
     }
 }

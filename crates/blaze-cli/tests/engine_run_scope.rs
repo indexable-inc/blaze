@@ -22,6 +22,8 @@
 //! Run: `cargo test -p blaze-cli --test engine_run_scope` (needs the toolchain's shelf in the
 //! owner's home, as tests/command_rungs.rs does).
 
+#![cfg(target_os = "macos")]
+
 mod support;
 
 use std::path::Path;
@@ -88,6 +90,7 @@ fn blaze(dir: &Path, home: &Path, command: &str, args: &[&str]) -> Said {
         .current_dir(dir)
         .env("PWD", dir)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&stdout).expect("capture blaze's standard output"))
@@ -120,7 +123,6 @@ fn broken_error_printed(said: &Said) -> bool {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn run_compiles_only_what_its_program_calls() {
     let files = [("Cargo.toml", MANIFEST), ("src/lib.rs", BROKEN), ("src/bin/ok.rs", OK), ("src/bin/bad.rs", BAD)];
     fixture("engine_run_scope", &files, |dir, home| {

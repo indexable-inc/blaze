@@ -24,8 +24,13 @@
 //! blaze-only.
 
 #![no_std]
-#![feature(allocator_api, register_tool)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+#![blaze::trust(
+    unsafe,
+    reason = "Portable marks snapshot-independent keys and ItemKey transparently wraps ContentId"
+)]
+#![expect(unsafe_code, reason = "Portable declarations and the documented ItemKey slice view")]
 #![deny(blaze::std_use)]
 
 mod carried;
@@ -83,20 +88,22 @@ pub use crate::carried::Carried;
 ///
 /// # Safety
 ///
-/// An implementor's every value means the same thing in every process, on every host blaze
-/// runs on, and in every snapshot: it holds no interned id (no `Gid`), no address, no index
-/// whose meaning is an order reached at run time, and nothing of the machine (a path, a time,
-/// a host name). A table keyed by one may outlive `Memo::next`, and a record holding one may be
-/// read by another process: an impl that breaks this hands out ids of dead arenas or reads one
-/// item's work as another's. It is `unsafe` because the compiler cannot check that contract.
+/// The logical value must have the same meaning across processes, hosts and snapshots.
+/// It must never depend on an interned id, address, run-time insertion order or machine
+/// state. Callers must preserve that property when choosing inputs (for example, never
+/// encode a pointer as a `u64`). A table keyed by one may outlive `Memo::next`.
+///
+/// This marker provides no layout, byte-validity or lifetime guarantees. Encode values
+/// field by field in a fixed byte order, and encode references by their referents.
+/// Never use this bound alone to justify a raw memory copy or extend a borrow.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not `blaze_id::Portable`: it may not be written to a record or key a table that outlives a snapshot",
     note = "an interned id is local to its snapshot: write its `blaze_id::ItemKey` (`blaze_id::key_of`) and read it back with `blaze_id::resolve`"
 )]
 pub unsafe trait Portable {}
 
-// SAFETY: every type below is its plain bits, the same on every host and in every snapshot; none
-// names anything interned.
+// SAFETY: unit, truth values, Unicode scalars and fixed-width integers (including
+// nonzero subsets) have target-independent values regardless of native byte order.
 unsafe impl Portable for () {}
 unsafe impl Portable for bool {}
 unsafe impl Portable for char {}
@@ -120,18 +127,25 @@ unsafe impl Portable for core::num::NonZeroI16 {}
 unsafe impl Portable for core::num::NonZeroI32 {}
 unsafe impl Portable for core::num::NonZeroI64 {}
 unsafe impl Portable for core::num::NonZeroI128 {}
+// SAFETY: the value is the UTF-8 text, independent of its storage.
 unsafe impl Portable for str {}
+// SAFETY: a content digest is a fixed sequence of 32 bytes.
 unsafe impl Portable for ContentId {}
+// SAFETY: a fingerprint is a fixed-width u128 digest.
 unsafe impl Portable for Fingerprint {}
+// SAFETY: the sole field is a portable digest of item identity.
 unsafe impl Portable for ItemKey {}
+// SAFETY: the sole field is a portable digest of crate identity.
 unsafe impl Portable for CrateItemKey {}
+// SAFETY: the only fields are a CrateItemKey and an ItemKey, both portable.
 unsafe impl Portable for NoItem {}
 
 // SAFETY: every element is `Portable`.
 unsafe impl<T: Portable, const N: usize> Portable for [T; N] {}
 // SAFETY: every element is `Portable`.
 unsafe impl<T: Portable> Portable for [T] {}
-// SAFETY: what it borrows is `Portable`, and the borrow cannot outlive what it points at.
+// SAFETY: only the portable referent contributes to the value. The reference
+// retains its original lifetime and its address never participates in encoding.
 unsafe impl<T: Portable + ?Sized> Portable for &T {}
 // SAFETY: nothing, or a `Portable` value.
 unsafe impl<T: Portable> Portable for Option<T> {}
@@ -172,7 +186,7 @@ unsafe impl<
 ///
 /// It has rustc's `DefPathHash` shape: bytes 0..8 are the first 8 of its crate's key
 /// ([`ItemKey::crate_prefix`]), the top bit of byte 8 says whether it is of something inside a
-/// body ([`ItemKey::is_inner`]), and the other 247 bits are the hash.
+/// body ([`ItemKey::is_inner`]), and the other 191 bits are the item hash.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 #[repr(transparent)]
 pub struct ItemKey(pub ContentId);
@@ -180,10 +194,16 @@ pub struct ItemKey(pub ContentId);
 impl ItemKey {
     /// 32-byte words viewed as keys in place, with no copy: what a record's key column is read as.
     pub fn slice_of(words: &[[u8; 32]]) -> &[ItemKey] {
-        // SAFETY: `ItemKey` is `#[repr(transparent)]` over `ContentId`, itself
-        // `#[repr(transparent)]` over `[u8; 32]`: the same size (32) and alignment (1), and every
-        // bit pattern is valid. So `words` is `words.len()` keys at the same address, borrowed for
-        // the same lifetime.
+        const _: () = {
+            assert!(core::mem::size_of::<ItemKey>() == 32);
+            assert!(core::mem::align_of::<ItemKey>() == 1);
+        };
+        // SAFETY: ItemKey and ContentId are both repr(transparent) wrappers around
+        // [u8; 32] with no invalid bit patterns, padding or interior mutability.
+        // The cast preserves provenance and the non-null, aligned pointer even
+        // for an empty slice. Identical stride and count preserve the initialized
+        // range in one allocation and its isize bound. The result shares the
+        // input borrow and cannot outlive it.
         unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<ItemKey>(), words.len()) }
     }
     /// The bit of byte 8 that says a key is of something inside a body: an item of a block,
@@ -198,7 +218,8 @@ impl ItemKey {
 
     /// Whether the key is of something inside a body ([`ItemKey::INNER`]).
     pub fn is_inner(&self) -> bool {
-        self.0.0[8] & ItemKey::INNER != 0
+        let [_, _, _, _, _, _, _, _, flags, ..] = self.0.0;
+        flags & ItemKey::INNER != 0
     }
 
     /// Whether the key is of an item of `krate`, by its first 8 bytes. Two crates of one

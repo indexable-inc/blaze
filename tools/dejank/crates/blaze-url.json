@@ -1,0 +1,132 @@
+{
+  "crate": "blaze-url",
+  "status": "clean",
+  "lane": "H555",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Report URL test failures at the caller.",
+      "mechanism": "Match successful and refused parses explicitly and check the scheme separator before comparing normalized schemes.",
+      "files": [
+        "crates/blaze-url/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden IPv6/embedded-IPv4 validation and authority/whitespace/percent-escape/fragment parsing in blaze-url",
+      "mechanism": "Enforced strict IPv6 and embedded-IPv4 validation and fixed authority, whitespace, percent-escape, and fragment parsing edge cases.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/tests.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
+    },
+    {
+      "pr": 3947,
+      "lane": "H92",
+      "severity": "P1",
+      "summary": "Redact rejected URL credentials from Debug and Display diagnostics in blaze-url",
+      "mechanism": "Prevented rejected userinfo/credentials from leaking into Debug and Display error output while preserving public error fields, and added regression coverage.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/tests.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Share URL target storage and lowercase schemes in place",
+      "mechanism": "Shared target storage with the original URL buffer and lowercased schemes in place in url.rs to avoid redundant allocation/copying, with regression tests.",
+      "files": [
+        "crates/blaze-url/src/tests.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Replace checked splits in host and URL parsing.",
+      "mechanism": "Guard the byte offset and the string boundary before splitting, preserving existing errors.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
+    },
+    {
+      "lane": "H260",
+      "summary": "Reject ambiguous numeric hosts and inconsistent network authorities.",
+      "mechanism": "Reuse the const IPv4 octet check for hosts ending in a number. Require authorities for ws, wss and ftp through their default ports and prevent javascript and data from acquiring a network origin through an explicit port.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/url.rs",
+        "crates/blaze-url/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check host and target accesses and cap query reservations.",
+      "mechanism": "Walk byte slices by pattern, bound decimal accumulation in u16 and check stored target ranges.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Handle diagnostic write refusals and host and authority errors explicitly. Generate test strings directly and check port narrowing.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/url.rs",
+        "crates/blaze-url/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Removed the test std import. Formatting, String and ToString now use the existing alloc crate.",
+      "files": [
+        "crates/blaze-url/src/lib.rs",
+        "crates/blaze-url/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H480",
+      "summary": "Bound URL copies and host-port scans, reject escaped ASCII controls and backslashes, and offer explicit dot-segment normalization.",
+      "mechanism": "Enforce 64 KiB before copying URLs, schemes or error input and 259 bytes before scanning host:port. Inspect escaped octets without a decode buffer. Keep target() verbatim and resolve absolute path dots in normalized_target() with bounded output and no recursion. Cover limits, IP and authority syntax, escapes, queries and root clipping.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/lib.rs",
+        "crates/blaze-url/src/tests.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] URL and host parser; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
+  },
+  "conclusions": [
+    "H555 static review only. Removed 16 unwrap and expect calls and 19 error extraction calls. No allocator-bearing vectors or guards were present.",
+    "Strict IPv6/embedded-IPv4 parsing, authority/percent-escape/fragment rules, and credential redaction in diagnostics are hardened by construction (#3925, #3947).",
+    "Cross-crate seam audit with blaze-semver confirmed no direct dependency or conversion mismatch (#3947, H92).",
+    "Wave-3 H188 audit hardened URL allocation bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "Wave 4 H234 static audit. Authority splits respect UTF-8 boundaries. Percent escapes are validated and preserved as written. Workspace signatures match.",
+    "H260 static review found no listed Stage-0 incompatibilities. Raw targets preserve dot segments and validated escapes. Opaque schemes remain subject to caller policy. Added inline regressions without running builds or tests.",
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. check_literal still panics on invalid input to enforce host! literal validation.",
+    "H376 static review only. No stored-allocator vectors or blaze-std dependency. Added coverage for full diagnostic length after overflow.",
+    "H410 static audit found no stored-allocator blaze_own containers, macro_rules! definitions or unchecked input indexing. HostPort and Url parsing return typed errors. The compile-time assertion pub const fn host::check_literal(raw: &str) -> () is re-exported at crates/blaze-std/src/net.rs:96 and invoked by host! at net.rs:104 and Setup::net at simtest/granted.rs:266.",
+    "H410 left global alloc text ownership unchanged. UrlError::url is alloc::string::String and Scheme and Url share Arc-backed text. crates/blaze-std/src/url.rs:11 re-exports these types. Url::parse(raw: &str) -> Result<Url, UrlError> feeds crates/blaze-http/src/{client.rs:814,1599,h3/endpoint.rs:768,tests.rs:455}, crates/blaze-std/src/{requests.rs:707,tests/explicit.rs:472,tests/hosted.rs:195,408,tests/narrows.rs:302,519,tests/requests.rs:104,146,323,tests/requests_servers.rs:201}, crates/blaze-cli/src/store.rs:2348,2659 and crates/blaze-tool-deploy/src/deploy.rs:326,1037,2193. No builds or tests run.",
+    "H447 static review found no caller mismatch. Like ConstPath::new and join, host::check_literal is public and callable at runtime. Its assert! panics on invalid input. The host! macro forces constant evaluation, but Setup::net does not. Treat this as a production panic under the documented blaze-2026.11 policy even though the lint scan does not establish a compiler rejection. Runtime parsing via HostPort::parse returns typed errors."
+  ],
+  "edition_2026_11_ready": false
+}

@@ -6,12 +6,27 @@
 
 use core::ptr;
 
-use blaze_own::{Alloc, AllocFailure, RawBuf};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, Int, LinearGuard, cap::BrandedVec};
 
 use crate::key::RadixKey;
 use crate::merge;
 use crate::plant::{self, Plant};
 use crate::radix::{self, Run, Word, image};
+
+/// Reserve uninitialized slots. The guard releases them even if a key or comparison
+/// unwinds. Length stays zero because the sort retains ownership of every element.
+#[inline]
+pub(crate) fn with_scratch<T>(
+    alloc: Alloc<'_>,
+    capacity: usize,
+    run: impl FnOnce(&mut BrandedVec<'_, T>) -> Result<(), AllocFailure>,
+) -> Result<(), AllocFailure> {
+    BrandedAlloc::scope(alloc, |cx| {
+        let storage = BrandedVec::<T>::try_with_capacity_in(cx, capacity)?;
+        let mut guard = LinearGuard::new(storage, |v| v.free(cx));
+        run(&mut guard)
+    })
+}
 
 /// Up to this many keys, an insertion sort on the images. Measured (`cost threshold`, best of
 /// 5, ns a key): at 4 keys insertion 0.55 against core's 0.59 (u32) and 0.43 against 0.46
@@ -61,11 +76,14 @@ fn sort_word<T: RadixKey, W: Word>(v: &mut [T]) {
     }
 }
 
-/// [`sort`] with scratch of `v.len()` keys from `alloc` (asked only from [`lsd_from`] of the
-/// varying digits, on input not in order): a least-significant-digit radix sort over the digits on which the
-/// keys differ, one read and one write of every key a digit. Keys wider than 16 bytes are read
-/// a byte at a time, a digit every key shares skipped.
+/// [`sort`] with scratch of `v.len()` keys from `alloc` for unordered input. The radix
+/// path starts at [`lsd_from`] of the varying digits for word keys, or [`LSD_FROM`] for
+/// keys wider than 16 bytes. Both skip digits every key shares.
 pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
+    // A ZST slice can have usize::MAX entries, all with the same image.
+    if size_of::<T>() == 0 {
+        return Ok(());
+    }
     if const { T::BYTES <= 4 } {
         sort_in_word::<T, u32>(alloc, v)
     } else if const { T::BYTES <= 8 } {
@@ -77,11 +95,14 @@ pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFa
             v.sort_unstable_by(T::cmp_image);
             return Ok(());
         }
-        let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(v.len(), alloc)?;
-        // SAFETY: the scratch has room for `v.len()` keys and is its own allocation; a
-        // `RadixKey`'s `byte` is pure (its first promise).
-        unsafe { radix::lsd_bytes(v, scratch.ptr(), T::BYTES, T::byte) };
-        Ok(())
+        if crate::is_sorted(v) {
+            return Ok(());
+        }
+        if v.iter().zip(v.iter().skip(1)).all(|(a, b)| a.cmp_image(b).is_ge()) {
+            v.reverse();
+            return Ok(());
+        }
+        kernels::lsd(alloc, v)
     }
 }
 
@@ -111,53 +132,72 @@ fn sort_in_word<T: RadixKey, W: Word>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(
         v.sort_unstable_by_key(image::<T, W>);
         return Ok(());
     }
-    let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(n, alloc)?;
-    // SAFETY: the scratch has room for `n` keys and is its own allocation; a `RadixKey`'s
-    // image is pure (its first promise).
-    unsafe { radix::lsd(v, scratch.ptr(), digits.as_slice(), image::<T, W>) };
-    Ok(())
+    with_scratch::<T>(alloc, n, |scratch| {
+        // SAFETY: the scratch has room for `n` keys and is its own allocation; a `RadixKey`'s
+        // image is pure (its first promise).
+        unsafe { radix::lsd(v, scratch.as_mut_ptr(), digits.as_slice(), image::<T, W>) };
+        Ok(())
+    })
 }
 
 /// The kernels without the thresholds in front of them, for `examples/cost.rs` to find where
 /// each wins: what the thresholds above were set from.
 #[doc(hidden)]
 pub mod kernels {
-    use blaze_own::{Alloc, AllocFailure, RawBuf};
+    use blaze_own::{Alloc, AllocFailure};
 
     use crate::key::RadixKey;
     use crate::radix::{self, image};
 
-    /// The insertion sort on the images (keys of at most 8 bytes).
+    /// Insertion sort on the images, comparing wider keys in full.
     pub fn insertion<T: RadixKey>(v: &mut [T]) {
-        assert!(T::BYTES <= 8, "blaze_sort::kernels: a key wider than a word");
-        radix::insertion(v, image::<T, u64>);
+        if size_of::<T>() == 0 {
+            return;
+        }
+        if const { T::BYTES <= 8 } {
+            radix::insertion(v, image::<T, u64>);
+        } else {
+            super::merge::insertion(v, &mut |a, b| a.cmp_image(b).is_lt());
+        }
     }
 
-    /// core's unstable sort on the images (keys of at most 8 bytes).
+    /// core's unstable sort on the images.
     pub fn core_on_images<T: RadixKey>(v: &mut [T]) {
-        assert!(T::BYTES <= 8, "blaze_sort::kernels: a key wider than a word");
-        v.sort_unstable_by_key(image::<T, u64>);
+        if const { T::BYTES <= 8 } {
+            v.sort_unstable_by_key(image::<T, u64>);
+        } else {
+            v.sort_unstable_by(T::cmp_image);
+        }
     }
 
-    /// The in-place radix sort at any length (keys of at most 8 bytes).
+    /// In-place radix sort for keys up to 8 bytes, comparison sort for wider keys.
     pub fn msd<T: RadixKey>(v: &mut [T]) {
-        assert!(T::BYTES <= 8, "blaze_sort::kernels: a key wider than a word");
-        if v.len() < 2 {
+        if const { T::BYTES > 8 } {
+            return core_on_images(v);
+        }
+        if v.len() < 2 || size_of::<T>() == 0 {
             return;
         }
         let digits = radix::varying(v, image::<T, u64>);
         radix::msd::<T, u64, 8>(v, digits.as_slice(), image::<T, u64>);
     }
 
-    /// The radix sort through scratch at any length (keys of at most 8 bytes).
+    /// The radix sort through scratch at any length.
     pub fn lsd<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
-        assert!(T::BYTES <= 8, "blaze_sort::kernels: a key wider than a word");
-        let digits = radix::varying(v, image::<T, u64>);
-        let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(v.len(), alloc)?;
-        // SAFETY: room for `v.len()` keys in an allocation of its own; a `RadixKey`'s image
-        // is pure.
-        unsafe { radix::lsd(v, scratch.ptr(), digits.as_slice(), image::<T, u64>) };
-        Ok(())
+        if v.len() < 2 || size_of::<T>() == 0 {
+            return Ok(());
+        }
+        super::with_scratch::<T>(alloc, v.len(), |scratch| {
+            if const { T::BYTES <= 8 } {
+                let digits = radix::varying(v, image::<T, u64>);
+                // SAFETY: disjoint scratch for every key and a pure image.
+                unsafe { radix::lsd(v, scratch.as_mut_ptr(), digits.as_slice(), image::<T, u64>) };
+            } else {
+                // SAFETY: the same scratch guarantee and pure image bytes.
+                unsafe { radix::lsd_bytes(v, scratch.as_mut_ptr(), T::BYTES, T::byte) };
+            }
+            Ok(())
+        })
     }
 }
 
@@ -171,11 +211,13 @@ trait Index: Copy {
 impl Index for u32 {
     #[inline(always)]
     fn of(at: usize) -> u32 {
-        at as u32
+        // sort_by_key_in selects this impl only after converting v.len()
+        // to u32, and fill_pairs enumerates indices strictly below it.
+        at.truncate_to::<u32>()
     }
     #[inline(always)]
     fn at(self) -> usize {
-        self as usize
+        self.widen_to::<usize>()
     }
 }
 
@@ -190,22 +232,27 @@ impl Index for usize {
     }
 }
 
-/// Sorts `v` stably by `key`, for any `T`, in time linear in `v.len()` and with no comparison:
-/// `key` is called once a value, in order, and its image paired with the value's index; the
-/// pairs are sorted by a least-significant-digit radix sort (stable by construction, the
-/// indices starting in order), over the digits on which the keys differ; then `v` is permuted
-/// in place by cycles, each value moved once and nothing of `T` called.
+/// Sorts `v` stably by `key`, for any `T`. Calls `key` once per value in order and pairs
+/// each image with the original index. Small inputs use insertion sort or compare
+/// (image, index) pairs. Larger inputs use stable least-significant-digit radix sort.
+/// The values are gathered into scratch and copied back without calling anything of `T`.
 ///
 /// Scratch from `alloc`: two buffers of `v.len()` pairs, a pair being the key's image (4, 8
 /// or 16 bytes, or the key itself when wider) and a `u32` index (`usize` past `u32::MAX`
-/// values), as aligned: 16 bytes a value for a `u64` key, 8 for a `u32` one. A panic in `key`
-/// leaves `v` as it was.
+/// values), as aligned: 16 bytes a value for a `u64` key, 8 for a `u32` one. If a value
+/// does not fit a pair's size or alignment, the gather uses another buffer of `v.len()`
+/// values. A panic in `key` leaves `v` in its original order.
 pub fn sort_by_key_in<T, K: RadixKey>(
     alloc: Alloc<'_>,
     v: &mut [T],
     key: impl Fn(&T) -> K,
 ) -> Result<(), AllocFailure> {
-    if v.len() < 2 {
+    // No permutation is observable here, but key calls can have side effects.
+    // Avoid allocating pairs for ZST slices that can span the full usize range.
+    if v.len() < 2 || size_of::<T>() == 0 {
+        for value in v.iter() {
+            let _ = key(value);
+        }
         return Ok(());
     }
     if u32::try_from(v.len()).is_ok() {
@@ -228,12 +275,13 @@ fn by_key<T, K: RadixKey, I: Index>(
         by_key_word::<T, K, u128, I>(alloc, v, key)
     } else {
         let n = v.len();
-        let mut pairs = RawBuf::<(K, I), Alloc<'_>>::try_with_capacity_in(pair_room(n)?, alloc)?;
-        let (pairs, scratch) = fill_pairs(&mut pairs, v, |value| key(value));
-        // SAFETY: the scratch is the buffer's second half, `n` pairs, apart from the first;
-        // a `RadixKey`'s `byte` is pure.
-        unsafe { radix::lsd_bytes(pairs, scratch, K::BYTES, |pair, at| pair.0.byte(at)) };
-        permute(alloc, v, pairs, scratch)
+        with_scratch::<(K, I)>(alloc, pair_room(n)?, |buf| {
+            let (pairs, scratch) = fill_pairs(buf, v, |value| key(value));
+            // SAFETY: the scratch is the buffer's second half, `n` pairs, apart from the first;
+            // a `RadixKey`'s `byte` is pure.
+            unsafe { radix::lsd_bytes(pairs, scratch, K::BYTES, |pair, at| pair.0.byte(at)) };
+            permute(alloc, v, pairs, scratch)
+        })
     }
 }
 
@@ -243,29 +291,30 @@ fn by_key_word<T, K: RadixKey, W: Word, I: Index>(
     key: impl Fn(&T) -> K,
 ) -> Result<(), AllocFailure> {
     let n = v.len();
-    let mut pairs = RawBuf::<(W, I), Alloc<'_>>::try_with_capacity_in(pair_room(n)?, alloc)?;
-    let (pairs, scratch) = fill_pairs(&mut pairs, v, |value| image::<K, W>(&key(value)));
-    if radix::run(pairs, |pair| pair.0) == Run::Ascending {
-        // Already in order: a stable sort moves nothing.
-        return Ok(());
-    }
-    if n <= TINY {
-        radix::insertion(pairs, |pair| pair.0);
-    } else {
-        let digits = radix::varying(pairs, |pair| pair.0);
-        if n < lsd_from(digits.as_slice().len()) {
-            // Each pair holds its value's index, so no two pairs are equal and the unstable
-            // sort of (image, index) is the stable order.
-            pairs.sort_unstable_by_key(|pair| (pair.0, pair.1.at()));
-        } else if plant::on(Plant::ByKeyUnstable) {
-            radix::msd::<(W, I), W, 16>(pairs, digits.as_slice(), |pair| pair.0);
-        } else {
-            // SAFETY: the scratch is the buffer's second half, `n` pairs, apart from the
-            // first; the key of a pair is a field, pure.
-            unsafe { radix::lsd(pairs, scratch, digits.as_slice(), |pair| pair.0) };
+    with_scratch::<(W, I)>(alloc, pair_room(n)?, |buf| {
+        let (pairs, scratch) = fill_pairs(buf, v, |value| image::<K, W>(&key(value)));
+        if radix::run(pairs, |pair| pair.0) == Run::Ascending {
+            // Already in order: a stable sort moves nothing.
+            return Ok(());
         }
-    }
-    permute(alloc, v, pairs, scratch)
+        if n <= TINY {
+            radix::insertion(pairs, |pair| pair.0);
+        } else {
+            let digits = radix::varying(pairs, |pair| pair.0);
+            if n < lsd_from(digits.as_slice().len()) {
+                // Each pair holds its value's index, so no two pairs are equal and the unstable
+                // sort of (image, index) is the stable order.
+                pairs.sort_unstable_by_key(|pair| (pair.0, pair.1.at()));
+            } else if plant::on(Plant::ByKeyUnstable) {
+                radix::msd::<(W, I), W, 16>(pairs, digits.as_slice(), |pair| pair.0);
+            } else {
+                // SAFETY: the scratch is the buffer's second half, `n` pairs, apart from the
+                // first; the key of a pair is a field, pure.
+                unsafe { radix::lsd(pairs, scratch, digits.as_slice(), |pair| pair.0) };
+            }
+        }
+        permute(alloc, v, pairs, scratch)
+    })
 }
 
 /// The pairs a sort by key of `n` values needs: `2 * n`, which overflows only for a slice of
@@ -278,19 +327,20 @@ fn pair_room(n: usize) -> Result<usize, AllocFailure> {
 /// gives them, and the rest of the buffer as scratch. `make` is called once a value, in order;
 /// a panic in it leaves `v` untouched and the buffer's pairs `Copy`, nothing to drop.
 fn fill_pairs<'b, T, P: Copy, I: Index>(
-    buf: &'b mut RawBuf<(P, I), Alloc<'_>>,
+    buf: &'b mut BrandedVec<'_, (P, I)>,
     v: &[T],
     make: impl Fn(&T) -> P,
 ) -> (&'b mut [(P, I)], *mut (P, I)) {
     let n = v.len();
-    let base = buf.ptr();
+    let base = buf.as_mut_ptr();
     for (at, value) in v.iter().enumerate() {
         // SAFETY: `at < n`, and the buffer has room for `2 * n` pairs.
-        unsafe { base.add(at).write((make(value), I::of(at))) };
+        unsafe { base.wrapping_add(at).write((make(value), I::of(at))) };
     }
     // SAFETY: the first `n` slots were written just now; the next `n` are the buffer's, apart
     // from them, and the borrow of `buf` keeps the buffer alive for `'b`.
-    unsafe { (core::slice::from_raw_parts_mut(base, n), base.add(n)) }
+    let pairs = unsafe { core::slice::from_raw_parts_mut(base, n) };
+    (pairs, base.wrapping_add(n))
 }
 
 /// Moves `v`'s values so that position `i` holds the value that was at `order[i]`'s index: a
@@ -311,12 +361,15 @@ fn permute<T, P: Copy, I: Index>(
     if const { size_of::<T>() <= size_of::<(P, I)>() && align_of::<T>() <= align_of::<(P, I)>() } {
         // SAFETY: `spare` has room for `n` pairs apart from `order` and `v`, and a `T` is no
         // larger nor more aligned than a pair, so it has room for `n` values at their
-        // alignment.
+        // alignment. Sorting only moved the n pairs with distinct original indices.
         unsafe { gather(v, order, spare.cast::<T>()) };
     } else {
-        let out = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(n, alloc)?;
-        // SAFETY: the buffer has room for `n` values and is its own allocation.
-        unsafe { gather(v, order, out.ptr()) };
+        return with_scratch::<T>(alloc, n, |out| {
+            // SAFETY: the buffer has room for n values in its own allocation.
+            // Sorting only moved the n pairs with distinct original indices.
+            unsafe { gather(v, order, out.as_mut_ptr()) };
+            Ok(())
+        });
     }
     Ok(())
 }
@@ -327,16 +380,17 @@ fn permute<T, P: Copy, I: Index>(
 /// each index of `0..v.len()` once (the radix sort only moves pairs), with `order.len() ==
 /// v.len()`.
 unsafe fn gather<T, P: Copy, I: Index>(v: &mut [T], order: &[(P, I)], out: *mut T) {
+    let n = v.len();
     let base = v.as_mut_ptr();
-    // SAFETY: each index read is below `n` (the caller's permutation), so each source is in
-    // `v`; every value is copied out once and the block copied back whole, so each is in `v`
-    // exactly once at the end, and nothing between can unwind.
-    unsafe {
-        for (at, pair) in order.iter().enumerate() {
-            ptr::copy_nonoverlapping(base.add(pair.1.at()), out.add(at), 1);
-        }
-        ptr::copy_nonoverlapping(out, base, v.len());
+    for (at, pair) in order.iter().enumerate() {
+        let from = base.wrapping_add(pair.1.at());
+        // SAFETY: both permutation indices are below n. The separate scratch
+        // has no drop glue, so v still owns every element until the block copy.
+        unsafe { ptr::copy_nonoverlapping(from, out.wrapping_add(at), 1) };
     }
+    // SAFETY: out contains each value once, disjoint from v. This single
+    // non-unwinding copy replaces v with the complete permutation.
+    unsafe { ptr::copy_nonoverlapping(out, base, n) };
 }
 
 /// Stable sort of `v` by `Ord`, scratch from `alloc`. For a [`RadixKey`] this is [`sort_in`]:
@@ -361,8 +415,9 @@ pub fn sort_unstable<T: Ord>(v: &mut [T]) {
     <T as Spec>::unstable(v);
 }
 
-/// Unstable sort of `v` by `compare`, in place: core's.
-pub fn sort_unstable_by<T>(v: &mut [T], compare: impl FnMut(&T, &T) -> core::cmp::Ordering) {
+/// Core's unstable sort only permutes the slice, preserving every linear element
+/// even if the comparison panics.
+pub fn sort_unstable_by<T>(#[blaze::consumes] v: &mut [T], compare: impl FnMut(&T, &T) -> core::cmp::Ordering) {
     v.sort_unstable_by(compare);
 }
 

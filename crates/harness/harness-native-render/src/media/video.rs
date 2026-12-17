@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_av_foundation::{
     AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemStatus, AVPlayerItemVideoOutput, AVPlayerStatus,
@@ -33,27 +33,29 @@ use objc2_core_foundation::{CFData, CFRetained, CFString};
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetDataSize, CVPixelBufferGetPixelFormatType, CVPixelBufferIsPlanar,
     kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferContentLightLevelInfoKey,
     kCVImageBufferMasteringDisplayColorVolumeKey, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG,
     kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_64RGBAHalf, kCVReturnSuccess,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
-use objc2_metal::{MTLPixelFormat, MTLTexture};
+use objc2_metal::{MTLCommandBuffer, MTLPixelFormat, MTLTexture};
 
 use super::{FORGET_SECS, VideoSpec, VideoState};
 use crate::gpu::{Dev, Tex};
 use crate::hdr::{Transfer, WHITE_NITS};
+use crate::numeric::{to_f32, to_f64, to_u32};
 
-/// Frames a player keeps mapped: the one shown and those the window's frames in flight (gpu.rs FRAMES) still sample. One
-/// older than these is let go only once no pass or shader render still reads it.
+/// Recent mappings kept by a live player. Window and shader commands independently
+/// retain the CoreVideo resources they sample until GPU completion.
 pub const KEEP_FRAMES: usize = 4;
 /// How close to the end (seconds) counts as the end: the last frame's time is a frame short of the duration.
 const END_SLACK: f64 = 0.05;
 /// The timescale a seek asks in (CMTime's units a second): finer than any frame rate.
 const SEEK_TIMESCALE: i32 = 600;
 
-/// One video frame mapped into Metal, alive while anything may sample it.
+/// One video frame mapped into Metal for binding during command encoding.
 pub(crate) struct Frame {
     pub(crate) tex: Tex,
     /// How its texels encode light, as `SurfaceInst::hdr`: x the transfer (`Transfer`), y the peak in SDR-white units
@@ -64,6 +66,27 @@ pub(crate) struct Frame {
     /// The CoreVideo texture and its pixel buffer: while these live, AVFoundation does not recycle the buffer `tex` reads.
     _cv: CFRetained<CVMetalTexture>,
     _buf: Retained<CVPixelBuffer>,
+}
+
+impl Frame {
+    /// The command retains Metal textures, but CoreVideo also needs its wrapper and backing
+    /// buffer held until completion, even when Media or an entire player goes away first.
+    pub(crate) fn retain_samples<'a>(
+        cmd: &ProtocolObject<dyn MTLCommandBuffer>,
+        frames: impl Iterator<Item = &'a Frame>,
+    ) {
+        let pins: Vec<_> = frames.map(|f| (f._cv.clone(), f._buf.clone())).collect();
+        if pins.is_empty() {
+            return;
+        }
+        let hold = block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // Capture only the owned handles. Metal releases the block after it runs.
+            let _ = &pins;
+        });
+        // SAFETY: the uncommitted command copies this block. CoreVideo retain/release
+        // is thread-safe. The block neither accesses pixel data nor captures Rc or AVPlayer.
+        unsafe { cmd.addCompletedHandler(block2::RcBlock::as_ptr(&hold)) };
+    }
 }
 
 struct Player {
@@ -112,9 +135,7 @@ fn secs(t: CMTime) -> Option<f64> {
     if !flags.contains(CMTimeFlags::Valid) || flags.intersects(CMTimeFlags::ImpliedValueFlagsMask) {
         return None;
     }
-    // SAFETY: CMTimeGetSeconds reads a valid, finite CMTime passed by value.
-    let s = unsafe { t.seconds() };
-    s.is_finite().then_some(s)
+    (t.timescale > 0).then(|| to_f64(t.value) / f64::from(t.timescale))
 }
 
 const ZERO: CMTime = CMTime { value: 0, timescale: 1, flags: CMTimeFlags::Valid, epoch: 0 };
@@ -122,12 +143,6 @@ const ZERO: CMTime = CMTime { value: 0, timescale: 1, flags: CMTimeFlags::Valid,
 /// An NSError's words.
 fn words(e: Option<Retained<objc2_foundation::NSError>>) -> String {
     e.map_or_else(|| "AVFoundation gave no reason".to_owned(), |e| e.localizedDescription().to_string())
-}
-
-/// A CoreFoundation string constant as the NSString it is (toll-free bridged).
-fn bridged(s: &CFString) -> &NSString {
-    // SAFETY: CFStringRef and NSString* are toll-free bridged: the same object, usable as either.
-    unsafe { &*core::ptr::from_ref(s).cast::<NSString>() }
 }
 
 impl Player {
@@ -149,7 +164,7 @@ impl Player {
         let format = NSNumber::numberWithUnsignedInt(kCVPixelFormatType_64RGBAHalf);
         let metal = NSNumber::numberWithBool(true);
         let (format, metal): (&AnyObject, &AnyObject) = (&format, &metal);
-        let attrs = NSDictionary::<NSString, AnyObject>::from_slices(&[bridged(format_key), bridged(metal_key)], &[format, metal]);
+        let attrs = NSDictionary::<NSString, AnyObject>::from_slices::<NSString>(&[format_key.as_ref(), metal_key.as_ref()], &[format, metal]);
         // SAFETY: AVFoundation's documented constructors and setters with live arguments; the attributes dictionary holds
         // CoreVideo keys with NSNumber values, the types those keys take. The item, output and player are retained here and
         // released (output first taken off the item) by Drop.
@@ -179,19 +194,36 @@ impl Player {
         }
     }
 
+    fn set_playing(&self, play: bool) {
+        // SAFETY: Player retains the AVPlayer and cannot leave its creating main thread.
+        unsafe {
+            if play {
+                self.player.play();
+            } else {
+                self.player.pause();
+            }
+        }
+    }
+
+    // A terminal error suppresses future steps, including any later pause request.
+    fn fail(&mut self, why: String) {
+        self.set_playing(false);
+        self.error = Some(why);
+    }
+
     fn seek(&self, to: CMTime) {
         // SAFETY: AVPlayer's documented seek, exact (zero tolerance both ways), with valid CMTimes.
         unsafe { self.player.seekToTime_toleranceBefore_toleranceAfter(to, ZERO, ZERO) };
     }
 
     fn ready(&self) -> bool {
-        // SAFETY: AVPlayerItem's status getter.
+        // SAFETY: main-thread getter on the retained item.
         (unsafe { self.item.status() }) == AVPlayerItemStatus::ReadyToPlay
     }
 
     /// Why it cannot play, once AVFoundation says.
     fn failure(&self) -> Option<String> {
-        // SAFETY: AVPlayerItem's and AVPlayer's status and error getters.
+        // SAFETY: both objects are retained on their main thread. Errors are optional.
         unsafe {
             if self.item.status() == AVPlayerItemStatus::Failed {
                 return Some(format!("{}: {}", self.src, words(self.item.error())));
@@ -204,12 +236,12 @@ impl Player {
     }
 
     fn time(&self) -> f64 {
-        // SAFETY: AVPlayerItem's currentTime getter.
+        // SAFETY: the retained item returns its time by value on its main thread.
         secs(unsafe { self.item.currentTime() }).unwrap_or(0.0)
     }
 
     fn duration(&self) -> Option<f64> {
-        // SAFETY: AVPlayerItem's duration getter (indefinite until loaded).
+        // SAFETY: main-thread getter on the retained item. secs rejects indefinite durations.
         secs(unsafe { self.item.duration() }).filter(|d| *d > 0.0)
     }
 
@@ -220,49 +252,42 @@ impl Player {
             return;
         }
         if let Some(why) = self.failure() {
-            // SAFETY: AVPlayer's pause.
-            unsafe { self.player.pause() };
-            self.error = Some(why);
+            self.fail(why);
             return;
         }
         self.looped = spec.looped;
         if self.muted != Some(spec.muted) {
-            // SAFETY: AVPlayer's muted setter.
+            // SAFETY: the retained player is main-thread confined and takes a bool.
             unsafe { self.player.setMuted(spec.muted) };
             self.muted = Some(spec.muted);
         }
-        if let Some(s) = spec.seek.filter(|s| s.is_finite()) {
-            // SAFETY: CMTimeMakeWithSeconds of a finite number.
-            self.seek(unsafe { CMTime::with_seconds(s.max(0.0), SEEK_TIMESCALE) });
+        if let Some(s) = spec.seek {
+            // SAFETY: CMTimeMakeWithSeconds only receives finite seconds.
+            let target = s.is_finite().then(|| unsafe { CMTime::with_seconds(s.max(0.0), SEEK_TIMESCALE) });
+            let Some(target) = target.filter(|t| secs(*t).is_some()) else {
+                self.fail(format!("{}: seek time {s} is out of range", self.src));
+                return;
+            };
+            self.seek(target);
             self.ended = false;
         }
         if self.play != Some(spec.play) {
-            // SAFETY: AVPlayer's play and pause.
-            unsafe {
-                if spec.play {
-                    if self.ended {
-                        self.seek(ZERO);
-                        self.ended = false;
-                    }
-                    self.player.play();
-                } else {
-                    self.player.pause();
-                }
+            if spec.play && self.ended {
+                self.seek(ZERO);
+                self.ended = false;
             }
+            self.set_playing(spec.play);
             self.play = Some(spec.play);
         }
         if spec.play
             && !self.ended
-            && let Some(end) = self.duration()
-            && self.time() >= end - END_SLACK
+            && self.duration().is_some_and(|end| self.time() >= end - END_SLACK)
         {
             if self.looped {
                 self.seek(ZERO);
-                // SAFETY: AVPlayer's play.
-                unsafe { self.player.play() };
+                self.set_playing(true);
             } else {
-                // SAFETY: AVPlayer's pause.
-                unsafe { self.player.pause() };
+                self.set_playing(false);
                 self.ended = true;
             }
         }
@@ -271,16 +296,18 @@ impl Player {
             self.seek(ZERO);
             self.prerolled = true;
         }
-        if pull {
+        // Do not grow the mapping queue while a window command still owns its
+        // oldest entry. AVPlayer supplies the current frame when we resume.
+        if pull && (self.frames.len() < KEEP_FRAMES || self.frames.front().is_some_and(|f| f.sampled.get() <= done)) {
             match cache {
                 Ok(cache) => self.pull(cache),
-                Err(why) => self.error = Some(format!("{}: {why}", self.src)),
+                Err(why) => self.fail(format!("{}: {why}", self.src)),
             }
         }
-        // Let go of frames past the last KEEP_FRAMES once no window pass (sampled <= done) or shader render (another Rc)
-        // still reads them.
+        // Trim older mappings after the window passes that sampled them complete.
+        // Shader commands have their own CoreVideo retains and need no Rc here.
         while self.frames.len() > KEEP_FRAMES
-            && self.frames.front().is_some_and(|f| f.sampled.get() <= done && Rc::strong_count(f) == 1)
+            && self.frames.front().is_some_and(|f| f.sampled.get() <= done)
         {
             self.frames.pop_front();
         }
@@ -293,7 +320,7 @@ impl Player {
         // it), and the out pointer for the display time may be null.
         let buf = unsafe {
             let at = self.output.itemTimeForHostTime(host);
-            if !self.output.hasNewPixelBufferForItemTime(at) {
+            if secs(at).is_none() || !self.output.hasNewPixelBufferForItemTime(at) {
                 return;
             }
             self.output.copyPixelBufferForItemTime_itemTimeForDisplay(at, core::ptr::null_mut())
@@ -301,9 +328,21 @@ impl Player {
         // A null buffer means nothing is to be shown for that time: keep the last frame.
         let Some(buf) = buf else { return };
         let (w, h) = (CVPixelBufferGetWidth(&buf), CVPixelBufferGetHeight(&buf));
+        // The output attributes request this layout, but validate the actual buffer.
+        // GPU-only mapping does not lock or dereference the CPU base address.
+        let stride = CVPixelBufferGetBytesPerRow(&buf);
+        if w == 0 || h == 0 || CVPixelBufferIsPlanar(&buf)
+            || w.checked_mul(h).map_or(true, |n| n > crate::gpu::MAX_FRAME_PIXELS)
+            || CVPixelBufferGetPixelFormatType(&buf) != kCVPixelFormatType_64RGBAHalf
+            || stride % 8 != 0 || w > stride / 8
+            || stride.checked_mul(h).map_or(true, |size| isize::try_from(size).is_err() || size > CVPixelBufferGetDataSize(&buf))
+        {
+            self.fail(format!("{}: invalid RGBA16Float frame ({w}x{h}, stride {stride})", self.src));
+            return;
+        }
         let mut out: *mut CVMetalTexture = core::ptr::null_mut();
-        // SAFETY: a live cache and a live, Metal-compatible RGBA half-float pixel buffer (the output's attributes ask for one), mapped
-        // whole as plane 0; `out` is a valid place for the result, which comes with +1 retain count (Create rule).
+        // SAFETY: live cache and checked packed RGBA half-float buffer mapped whole as
+        // plane 0. The cache checks Metal compatibility. The result slot is writable.
         let r = unsafe {
             CVMetalTextureCache::create_texture_from_image(
                 None,
@@ -317,14 +356,16 @@ impl Player {
                 NonNull::from(&mut out),
             )
         };
-        let Some(cv) = NonNull::new(out).filter(|_| r == kCVReturnSuccess) else {
-            self.error = Some(format!("{}: CoreVideo could not map a {w}x{h} frame into Metal (CVReturn {r})", self.src));
+        let mapped = NonNull::new(out).map(|cv| {
+            // SAFETY: a non-null Create output carries one retain, adopted before testing status.
+            unsafe { CFRetained::from_raw(cv) }
+        });
+        let Some(cv) = mapped.filter(|_| r == kCVReturnSuccess) else {
+            self.fail(format!("{}: CoreVideo could not map a {w}x{h} frame into Metal (CVReturn {r})", self.src));
             return;
         };
-        // SAFETY: `cv` is the +1 reference CVMetalTextureCacheCreateTextureFromImage made.
-        let cv = unsafe { CFRetained::from_raw(cv) };
         let Some(tex) = CVMetalTextureGetTexture(&cv) else {
-            self.error = Some(format!("{}: CoreVideo gave a frame with no Metal texture", self.src));
+            self.fail(format!("{}: CoreVideo gave a frame with no Metal texture", self.src));
             return;
         };
         let hdr = encoding(&buf);
@@ -333,10 +374,13 @@ impl Player {
     }
 
     fn state(&self) -> VideoState {
-        // SAFETY: AVPlayer's and AVPlayerItem's getters.
+        // SAFETY: both main-thread objects are retained and return values by copy.
         let (control, size) = unsafe { (self.player.timeControlStatus(), self.item.presentationSize()) };
-        let natural = (size.width >= 1.0 && size.height >= 1.0).then(|| (size.width.round() as u32, size.height.round() as u32));
-        let mapped = self.frames.back().map(|f| (f.tex.width() as u32, f.tex.height() as u32));
+        let natural = (size.width.is_finite() && size.height.is_finite() && size.width >= 1.0 && size.height >= 1.0)
+            .then(|| (to_u32(size.width.round()), to_u32(size.height.round())));
+        let mapped = self.frames.back().and_then(|f| {
+            Some((u32::try_from(f.tex.width()).ok()?, u32::try_from(f.tex.height()).ok()?))
+        });
         VideoState {
             ready: self.ready(),
             time: self.time(),
@@ -353,7 +397,7 @@ impl Player {
         if !self.pulling || self.error.is_some() {
             return false;
         }
-        // SAFETY: AVPlayer's timeControlStatus getter.
+        // SAFETY: main-thread status read on the retained player.
         let control = unsafe { self.player.timeControlStatus() };
         self.frames.is_empty() || (!self.ended && control != AVPlayerTimeControlStatus::Paused)
     }
@@ -361,7 +405,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        // SAFETY: AVPlayer's pause; the output is taken off its item before both are released.
+        // SAFETY: all three main-thread objects remain retained. open attached this output exactly once.
         unsafe {
             self.player.pause();
             self.item.removeOutput(&self.output);
@@ -375,21 +419,17 @@ impl Videos {
     }
 
     /// CoreVideo's Metal texture cache, made once.
-    fn cache(&mut self) -> Result<&CVMetalTextureCache, &str> {
-        let dev = &self.dev;
-        let made = self.cache.get_or_insert_with(|| {
-            let mut out: *mut CVMetalTextureCache = core::ptr::null_mut();
-            // SAFETY: a live device, no attributes, and a valid place for the result (+1, Create rule).
-            let r = unsafe { CVMetalTextureCache::create(None, None, dev, None, NonNull::from(&mut out)) };
-            match NonNull::new(out).filter(|_| r == kCVReturnSuccess) {
-                // SAFETY: the +1 reference CVMetalTextureCacheCreate made.
-                Some(c) => Ok(unsafe { CFRetained::from_raw(c) }),
-                None => Err(format!("CoreVideo made no Metal texture cache (CVReturn {r})")),
-            }
+    fn make_cache(dev: &Dev) -> Result<CFRetained<CVMetalTextureCache>, String> {
+        let mut out: *mut CVMetalTextureCache = core::ptr::null_mut();
+        // SAFETY: a live device, no attributes, and a valid place for the result (+1, Create rule).
+        let r = unsafe { CVMetalTextureCache::create(None, None, dev, None, NonNull::from(&mut out)) };
+        let cache = NonNull::new(out).map(|c| {
+            // SAFETY: adopt the Create retain immediately, including on a status error.
+            unsafe { CFRetained::from_raw(c) }
         });
-        match made {
-            Ok(c) => Ok(&**c),
-            Err(why) => Err(why.as_str()),
+        match cache.filter(|_| r == kCVReturnSuccess) {
+            Some(c) => Ok(c),
+            None => Err(format!("CoreVideo made no Metal texture cache (CVReturn {r})")),
         }
     }
 
@@ -398,14 +438,14 @@ impl Videos {
     pub(crate) fn prepare(&mut self, specs: &[&VideoSpec], sampled: &HashSet<u64>, now: Instant, done: u64) {
         let mtm = MainThreadMarker::new();
         if self.cache.is_none() && !specs.is_empty() {
-            let _ = self.cache();
+            self.cache = Some(Self::make_cache(&self.dev));
         }
         if let Some(Ok(c)) = &self.cache {
             // CoreVideo asks for this periodically: it recycles textures no one holds.
             c.flush(0);
         }
         for spec in specs {
-            let stale = self.slots.get(&spec.key).is_none_or(|s| match &s.entry {
+            let stale = self.slots.get(&spec.key).map_or(true, |s| match &s.entry {
                 Entry::Live(p) => p.src != spec.src,
                 Entry::Broken { src, .. } => *src != spec.src,
             });
@@ -438,9 +478,17 @@ impl Videos {
                 p.step(spec, pull, cache, done);
             }
         }
-        // Players unasked for: paused and released (Drop). One whose frames a pass may still sample keeps them alive through
-        // its Rc'd frames only if a shader holds one; the window's command buffer retains the textures it binds.
+        // Submitted commands hold their own CoreVideo references.
         self.slots.retain(|_, s| now.duration_since(s.seen).as_secs_f64() < FORGET_SECS);
+    }
+
+    pub(crate) fn retain_samples(&self, cmd: &ProtocolObject<dyn MTLCommandBuffer>, serial: u64) {
+        let frames = self.slots.values().filter_map(|slot| {
+            let Entry::Live(p) = &slot.entry else { return None };
+            let frame = p.frames.back()?;
+            (frame.sampled.get() == serial).then_some(frame.as_ref())
+        });
+        Frame::retain_samples(cmd, frames);
     }
 
     /// The newest frame of `key`'s video, marked drawn by window frame `serial`.
@@ -457,8 +505,8 @@ impl Videos {
         p.frames.back().map(|f| f.hdr)
     }
 
-    /// The newest frame of `key`'s video and how many it has pulled, for a shader that samples it (it holds the Rc while
-    /// its render is in flight).
+    /// The newest frame and version. The shader holds the Rc while encoding,
+    /// then its command holds the CoreVideo resources until completion.
     pub(crate) fn frame(&self, key: u64) -> Option<(Rc<Frame>, u64)> {
         let Entry::Live(p) = &self.slots.get(&key)?.entry else { return None };
         p.frames.back().map(|f| (f.clone(), p.version))
@@ -521,11 +569,20 @@ fn encoding(buf: &CVPixelBuffer) -> [f32; 4] {
     let bytes = |v: Option<CFRetained<objc2_core_foundation::CFType>>| v.and_then(|v| v.downcast_ref::<CFData>().map(CFData::to_vec));
     // MaxCLL: two big-endian u16, MaxCLL then MaxFALL, in cd/m² (CTA-861.3). Mastering display colour volume: six u16
     // primaries, two u16 white point, then max and min luminance as big-endian u32 in 0.0001 cd/m² (SMPTE ST 2086).
-    let max_cll = bytes(cll).filter(|b| b.len() >= 2).map(|b| f32::from(u16::from_be_bytes([b[0], b[1]])));
-    let mastering_max = bytes(mastering)
-        .filter(|b| b.len() >= 20)
-        .map(|b| u32::from_be_bytes([b[16], b[17], b[18], b[19]]) as f32 * 0.0001);
+    let max_cll = bytes(cll).and_then(|b| {
+        let [hi, lo, ..] = b.as_slice() else { return None };
+        Some(f32::from(u16::from_be_bytes([*hi, *lo])))
+    });
+    let mastering_max = bytes(mastering).and_then(|b| {
+        let [a, b, c, d, ..] = b.get(16..)? else { return None };
+        Some(to_f32(u32::from_be_bytes([*a, *b, *c, *d])) * 0.0001)
+    });
     let nits = max_cll.filter(|n| *n > 0.0).or(mastering_max.filter(|n| *n > 0.0));
     let peak = nits.map_or(0.0, |n| n / WHITE_NITS);
-    [transfer as u32 as f32, peak, if is(&primaries, bt2020) { 1.0 } else { 0.0 }, 0.0]
+    let signal = match transfer {
+        Transfer::Srgb => 0.0,
+        Transfer::Pq => 1.0,
+        Transfer::Hlg => 2.0,
+    };
+    [signal, peak, if is(&primaries, bt2020) { 1.0 } else { 0.0 }, 0.0]
 }

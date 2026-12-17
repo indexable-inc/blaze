@@ -1,6 +1,8 @@
 //! io_uring's three calls: what the `Uring` driver and the wait ring are made with. The
 //! rings themselves (the mapped queues, the SQEs and CQEs) stay the driver's.
 
+use core::mem::{align_of, size_of};
+
 use super::{
     fs::{OwnedFd, arg, owned},
     nr, raw,
@@ -14,28 +16,36 @@ pub use crate::linux_net_abi::{
     ZcrxAreaReg, ZcrxCqe, ZcrxIfqReg, ZcrxOffsets, ZcrxRqe,
 };
 
-flag_set! {
-    /// `io_uring_setup`'s flags.
-    SetupFlags: u32 {
-        /// `IORING_SETUP_SQPOLL`.
-        SQ_POLL = 1 << 1;
-        /// `IORING_SETUP_CQSIZE`.
-        CQ_SIZE = 1 << 3;
-        /// `IORING_SETUP_CLAMP`.
-        CLAMP = 1 << 4;
-        /// `IORING_SETUP_R_DISABLED` (5.10): the ring starts disabled, enabled by
-        /// [`Register::EnableRings`] from the thread that will issue on it.
-        /// replaces blaze_core::wait::ring::SETUP_R_DISABLED (a private copy; the libc crate has no io_uring items)
-        R_DISABLED = 1 << 6;
-        /// `IORING_SETUP_SUBMIT_ALL`.
-        SUBMIT_ALL = 1 << 7;
-        /// `IORING_SETUP_COOP_TASKRUN`.
-        COOP_TASKRUN = 1 << 8;
-        /// `IORING_SETUP_SINGLE_ISSUER`.
-        SINGLE_ISSUER = 1 << 12;
-        /// `IORING_SETUP_DEFER_TASKRUN`.
-        DEFER_TASKRUN = 1 << 13;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SetupFlagsDomain {}
+
+impl crate::flags::Domain for SetupFlagsDomain {
+    const NAME: &'static str = "SetupFlags";
+}
+
+/// `io_uring_setup`'s flags.
+pub type SetupFlags = crate::flags::Flags<u32, SetupFlagsDomain>;
+
+impl SetupFlags {
+    /// `IORING_SETUP_SQPOLL`.
+    pub const SQ_POLL: Self = Self::from_bits(1 << 1);
+    /// `IORING_SETUP_CQSIZE`.
+    pub const CQ_SIZE: Self = Self::from_bits(1 << 3);
+    /// `IORING_SETUP_CLAMP`.
+    pub const CLAMP: Self = Self::from_bits(1 << 4);
+    /// `IORING_SETUP_R_DISABLED` (5.10): the ring starts disabled, enabled by
+    /// [`Register::EnableRings`] from the thread that will issue on it.
+    /// replaces blaze_core::wait::ring::SETUP_R_DISABLED (a private copy; the libc crate has no io_uring items)
+    pub const R_DISABLED: Self = Self::from_bits(1 << 6);
+    /// `IORING_SETUP_SUBMIT_ALL`.
+    pub const SUBMIT_ALL: Self = Self::from_bits(1 << 7);
+    /// `IORING_SETUP_COOP_TASKRUN`.
+    pub const COOP_TASKRUN: Self = Self::from_bits(1 << 8);
+    /// `IORING_SETUP_SINGLE_ISSUER`.
+    pub const SINGLE_ISSUER: Self = Self::from_bits(1 << 12);
+    /// `IORING_SETUP_DEFER_TASKRUN`.
+    pub const DEFER_TASKRUN: Self = Self::from_bits(1 << 13);
 }
 
 /// `struct io_sqring_offsets`.
@@ -90,14 +100,22 @@ pub struct UringParams {
 /// it made into `params`. [`Errno::NoSys`] where a seccomp filter refuses io_uring (blaze's
 /// sandbox): the process then waits with the direct driver, chosen once in `main`, never by
 /// trying this call.
+/// Rejects caller-backed ring memory and registered indices with [`Errno::Inval`].
 /// replaces libc::syscall(libc::SYS_io_uring_setup) (as blaze_sys::linux::io_uring_setup(entries, &mut UringParams); returns Result<OwnedFd, Errno>, the site's -1 check becomes the Err; a probe with a null params pointer is blaze_sys::linux::probe_setup_null)
 /// replaces libc::SYS_io_uring_setup
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn io_uring_setup(entries: u32, params: &mut UringParams) -> Result<OwnedFd, Errno> {
+    // NO_MMAP keeps user addresses past this borrow. REGISTERED_FD_ONLY
+    // returns a table index whose numeric value may name an unrelated fd.
+    const NO_MMAP: u32 = 1 << 14;
+    const REGISTERED_FD_ONLY: u32 = 1 << 15;
+    if params.flags & (NO_MMAP | REGISTERED_FD_ONLY) != 0 {
+        return Err(Errno::Inval);
+    }
     // SAFETY: `params` is a live `io_uring_params` the kernel reads and writes.
     owned(unsafe {
-        raw::syscall2(nr::IO_URING_SETUP, entries as usize, core::ptr::from_mut(params) as usize)
+        raw::syscall2(nr::IO_URING_SETUP, raw::unsigned(entries), core::ptr::from_mut(params).expose_provenance())
     })
 }
 
@@ -110,30 +128,36 @@ pub fn io_uring_setup(entries: u32, params: &mut UringParams) -> Result<OwnedFd,
 pub fn probe_setup_null() -> Errno {
     // SAFETY: `params` is null (0); the kernel fails before creating a ring and reads or writes
     // no user memory.
-    match raw::check(unsafe { raw::syscall2(nr::IO_URING_SETUP, 8, 0) }) {
+    match owned(unsafe { raw::syscall2(nr::IO_URING_SETUP, 8, 0) }) {
         Err(errno) => errno,
         Ok(fd) => {
-            // SAFETY: if a kernel ever returned a descriptor despite null `params`, close it so
-            // it does not leak.
-            _ = unsafe { raw::syscall1(nr::CLOSE, fd) };
+            drop(fd);
             Errno::from_raw(0)
         }
     }
 }
 
-flag_set! {
-    /// `io_uring_enter`'s flags. `IORING_ENTER_EXT_ARG` is set by [`io_uring_enter`] itself
-    /// when it is given an [`EnterWait`].
-    EnterFlags: u32 {
-        /// `IORING_ENTER_GETEVENTS`: wait for `min_complete` completions.
-        GET_EVENTS = 1 << 0;
-        /// `IORING_ENTER_SQ_WAKEUP`: wake the kernel's submission thread.
-        SQ_WAKEUP = 1 << 1;
-        /// `IORING_ENTER_ABS_TIMER` (6.12): the wait's time is an absolute time on the ring's
-        /// clock (`CLOCK_MONOTONIC` unless registered otherwise), not a length.
-        /// replaces blaze_core::wait::ring::ENTER_ABS_TIMER (a private copy; the libc crate has no io_uring items)
-        ABS_TIMER = 1 << 5;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum EnterFlagsDomain {}
+
+impl crate::flags::Domain for EnterFlagsDomain {
+    const NAME: &'static str = "EnterFlags";
+}
+
+/// `io_uring_enter`'s flags. `IORING_ENTER_EXT_ARG` is set by [`io_uring_enter`] itself
+/// when it is given an [`EnterWait`].
+pub type EnterFlags = crate::flags::Flags<u32, EnterFlagsDomain>;
+
+impl EnterFlags {
+    /// `IORING_ENTER_GETEVENTS`: wait for `min_complete` completions.
+    pub const GET_EVENTS: Self = Self::from_bits(1 << 0);
+    /// `IORING_ENTER_SQ_WAKEUP`: wake the kernel's submission thread.
+    pub const SQ_WAKEUP: Self = Self::from_bits(1 << 1);
+    /// `IORING_ENTER_ABS_TIMER` (6.12): the wait's time is an absolute time on the ring's
+    /// clock (`CLOCK_MONOTONIC` unless registered otherwise), not a length.
+    /// replaces blaze_core::wait::ring::ENTER_ABS_TIMER (a private copy; the libc crate has no io_uring items)
+    pub const ABS_TIMER: Self = Self::from_bits(1 << 5);
 }
 
 /// `IORING_ENTER_EXT_ARG`.
@@ -158,6 +182,17 @@ struct GeteventsArg {
     ts: u64,
 }
 
+const _: () = {
+    assert!(size_of::<UringParams>() == 120);
+    assert!(core::mem::offset_of!(UringParams, sq_off) == 40);
+    assert!(core::mem::offset_of!(UringParams, cq_off) == 80);
+    assert!(core::mem::offset_of!(SqOffsets, array) == 24);
+    assert!(core::mem::offset_of!(CqOffsets, cqes) == 20);
+    assert!(size_of::<GeteventsArg>() == 24);
+    assert!(core::mem::offset_of!(GeteventsArg, ts) == 16);
+    assert!(size_of::<SigSet>() == 8);
+};
+
 /// One `io_uring_enter`: `to_submit` submissions handed over, and with
 /// [`EnterFlags::GET_EVENTS`] a wait for `min_complete` completions as `wait` says: how many
 /// submissions the kernel took. A wait whose time ran out is [`ETIME`] (the kernel's `ETIME`,
@@ -166,8 +201,9 @@ struct GeteventsArg {
 ///
 /// # Safety
 ///
-/// Every submission entry the ring holds is valid for its operation: its buffers and paths
-/// live until its completion is reaped.
+/// Each submission must be valid for its operation, including exclusive access to output
+/// buffers and no mutation of inputs until the final completion (including any zero-copy
+/// notification). An interrupted wait does not cancel submissions.
 /// replaces libc::syscall(libc::SYS_io_uring_enter) (as blaze_sys::linux::io_uring_enter(ring: Fd, to_submit, min_complete, EnterFlags, Option<&EnterWait>); EnterWait builds IORING_ENTER_EXT_ARG's io_uring_getevents_arg for you; returns Result<u32, Errno>; a registered wait region (IORING_ENTER_EXT_ARG_REG) is blaze_sys::linux::io_uring_enter_reg_wait)
 /// replaces libc::SYS_io_uring_enter
 #[blaze::noalloc]
@@ -184,12 +220,16 @@ pub unsafe fn io_uring_enter(
         None => (flags.bits(), 0, 0),
         Some(wait) => {
             argument = GeteventsArg {
-                sigmask: wait.mask.as_ref().map_or(0, |it| core::ptr::from_ref(it) as u64),
-                sigmask_sz: if wait.mask.is_some() { size_of::<SigSet>() as u32 } else { 0 },
+                sigmask: wait.mask.as_ref().map_or(0, |it| raw::wide(core::ptr::from_ref(it).expose_provenance())),
+                sigmask_sz: if wait.mask.is_some() {
+                    u32::try_from(size_of::<SigSet>()).map_err(raw::overflow)?
+                } else {
+                    0
+                },
                 pad: 0,
-                ts: wait.left.as_ref().map_or(0, |it| core::ptr::from_ref(it) as u64),
+                ts: wait.left.as_ref().map_or(0, |it| raw::wide(core::ptr::from_ref(it).expose_provenance())),
             };
-            (flags.bits() | ENTER_EXT_ARG, core::ptr::from_ref(&argument) as usize, size_of::<GeteventsArg>())
+            (flags.bits() | ENTER_EXT_ARG, core::ptr::addr_of!(argument).expose_provenance(), size_of::<GeteventsArg>())
         }
     };
     // SAFETY: the argument (null for none) is a live `io_uring_getevents_arg` of the size
@@ -199,14 +239,14 @@ pub unsafe fn io_uring_enter(
         raw::syscall6(
             nr::IO_URING_ENTER,
             arg(ring),
-            to_submit as usize,
-            min_complete as usize,
-            flags as usize,
+            raw::unsigned(to_submit),
+            raw::unsigned(min_complete),
+            raw::unsigned(flags),
             pointer,
             size,
         )
     })
-    .map(|taken| taken as u32)
+    .and_then(|taken| u32::try_from(taken).map_err(raw::overflow))
 }
 
 /// `ETIME`: what an [`io_uring_enter`] whose time ran out returns (62 on Linux; not
@@ -299,7 +339,7 @@ pub struct RegionDesc {
 pub struct MemRegionReg {
     /// `region_uptr`: the address of a live, writable [`RegionDesc`] for the call: the
     /// kernel copies it in and writes it back (`copy_to_user`, its `mmap_offset`), so it is
-    /// made from `ptr::from_mut`, never from a shared reference.
+    /// made from a mutable pointer, never from a shared reference.
     pub region_uptr: u64,
     /// `flags`: [`MEM_REGION_REG_WAIT_ARG`] or 0.
     pub flags: u64,
@@ -373,7 +413,8 @@ const ENTER_EXT_ARG_REG: u32 = 1 << 6;
 /// # Safety
 ///
 /// As [`io_uring_enter`]'s; and `at` is the offset of a [`RegWait`] inside the registered
-/// region, which the caller wrote and does not write during the call.
+/// region, which the caller initialized and does not write during the call. A nonzero
+/// `sigmask` must point to a readable kernel signal set for the duration of the wait.
 /// replaces libc::syscall(libc::SYS_io_uring_enter) with IORING_ENTER_EXT_ARG_REG (as blaze_sys::linux::io_uring_enter_reg_wait(ring, to_submit, min_complete, EnterFlags::GET_EVENTS | maybe ABS_TIMER, offset); EXT_ARG and EXT_ARG_REG are set here)
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -392,14 +433,14 @@ pub unsafe fn io_uring_enter_reg_wait(
         raw::syscall6(
             nr::IO_URING_ENTER,
             arg(ring),
-            to_submit as usize,
-            min_complete as usize,
-            flags as usize,
+            raw::unsigned(to_submit),
+            raw::unsigned(min_complete),
+            raw::unsigned(flags),
             at,
             size_of::<RegWait>(),
         )
     })
-    .map(|taken| taken as u32)
+    .and_then(|taken| u32::try_from(taken).map_err(raw::overflow))
 }
 
 /// `IORING_RSRC_REGISTER_SPARSE`: [`RsrcRegister::flags`]'s bit for a table of empty slots
@@ -510,49 +551,65 @@ const _: () = {
 
 /// `io_uring_register`, one typed request. Used by the ring's registered buffers
 /// (`Effect::WriteFrom`'s spans of the page pool) and files.
+/// A short file-table update returns [`Errno::Io`]. A prefix may already have changed.
 ///
 /// # Safety
 ///
-/// For [`Register::Buffers`], each address and length is memory that stays mapped until the
-/// buffers are unregistered or the ring is closed. For [`Register::Files2`] and
-/// [`Register::FilesUpdate2`], `data` (and `tags`, where not 0) is the address of `nr` live
+/// For [`Register::Buffers`], each range must be writable, mapped through the last use,
+/// and never submitted again after unmapping. Registration pins pages independently of
+/// the virtual mapping until unregister or ring teardown. For non-sparse [`Register::Files2`]
+/// and [`Register::FilesUpdate2`], `data` (and `tags`, where not 0) is the address of `nr` live
 /// entries for the call. For [`Register::PbufRing`], `ring_addr` is `ring_entries` entries of
 /// memory that stays mapped while the group is registered. For [`Register::MemRegion`],
 /// `region_uptr` names a live descriptor the caller holds exclusively (the kernel writes it
 /// back), and its `user_addr` is `size` bytes, a whole number of pages and page-aligned, that
-/// stay mapped until the ring is closed. For [`Register::ZcrxIfq`], `area_ptr` names a live
-/// [`ZcrxAreaReg`], `region_ptr` names a live [`RegionDesc`], and both the packet buffer area
-/// and refill ring memory stay mapped until the ring is closed.
+/// stay mapped until the ring is closed. For [`Register::ZcrxIfq`], `area_ptr` and
+/// `region_ptr` name distinct, exclusively writable [`ZcrxAreaReg`] and [`RegionDesc`]
+/// descriptors for the call. Keep packet and refill memory mapped while registered and
+/// synchronize access with the kernel and device through the queue ownership protocol.
 /// replaces libc::syscall(libc::SYS_io_uring_register) (as blaze_sys::linux::io_uring_register(ring: Fd, Register::...); opcodes 0..=3 (buffers, files), ENABLE_RINGS (12), FILES2 (13), FILES_UPDATE2 (14), PBUF_RING (22), UNREGISTER_PBUF_RING (23), FILE_ALLOC_RANGE (25), ZCRX_IFQ (32), MEM_REGION (34); returns Result<(), Errno>)
 /// replaces libc::SYS_io_uring_register
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), Errno> {
+    let mut expected_update = None;
     let (opcode, pointer, count) = match request {
-        Register::Buffers(buffers) => (0, buffers.as_ptr() as usize, buffers.len()),
+        Register::Buffers(buffers) => (0, buffers.as_ptr().expose_provenance(), buffers.len()),
         Register::UnregisterBuffers => (1, 0, 0),
-        Register::Files(files) => (2, files.as_ptr() as usize, files.len()),
+        Register::Files(files) => (2, files.as_ptr().expose_provenance(), files.len()),
         Register::UnregisterFiles => (3, 0, 0),
         Register::Files2(table) => {
-            (13, core::ptr::from_ref(table) as usize, size_of::<RsrcRegister>())
+            (13, core::ptr::from_ref(table).expose_provenance(), size_of::<RsrcRegister>())
         }
         Register::FilesUpdate2(update) => {
-            (14, core::ptr::from_ref(update) as usize, size_of::<RsrcUpdate2>())
+            expected_update = Some(raw::unsigned(update.nr));
+            (14, core::ptr::from_ref(update).expose_provenance(), size_of::<RsrcUpdate2>())
         }
-        Register::PbufRing(reg) => (22, core::ptr::from_ref(reg) as usize, 1),
-        Register::UnregisterPbufRing(reg) => (23, core::ptr::from_ref(reg) as usize, 1),
-        Register::FileAllocRange(range) => (25, core::ptr::from_ref(range) as usize, 0),
+        Register::PbufRing(reg) => (22, core::ptr::from_ref(reg).expose_provenance(), 1),
+        Register::UnregisterPbufRing(reg) => (23, core::ptr::from_ref(reg).expose_provenance(), 1),
+        Register::FileAllocRange(range) => (25, core::ptr::from_ref(range).expose_provenance(), 0),
         Register::EnableRings => (12, 0, 0),
-        Register::MemRegion(reg) => (34, core::ptr::from_ref(reg) as usize, 1),
+        Register::MemRegion(reg) => (34, core::ptr::from_ref(reg).expose_provenance(), 1),
         Register::ZcrxIfq(reg) => {
-            (IORING_REGISTER_ZCRX_IFQ as usize, core::ptr::from_mut(reg) as usize, 1)
+            (raw::unsigned(IORING_REGISTER_ZCRX_IFQ), core::ptr::from_mut(reg).expose_provenance(), 1)
         }
     };
-    // SAFETY: the argument (null for none) is `count` live entries, or the one live struct
-    // the opcode reads, which the kernel reads during the call and does not keep; the caller
-    // answers for the memory the structs' addresses name.
-    raw::check(unsafe { raw::syscall4(nr::IO_URING_REGISTER, arg(ring), opcode, pointer, count) })
-        .map(|_| ())
+    // Linux takes an unsigned int nr_args, even on 64-bit targets.
+    if count > raw::unsigned(u32::MAX) {
+        return Err(Errno::Overflow);
+    }
+    // SAFETY: the matched opcode receives null, an exact live slice or a live ABI struct.
+    // ZcrxIfq has an exclusive borrow for writeback. The caller guarantees validity and
+    // synchronization of nested pointers and registered pages after this call.
+    let result = raw::check(unsafe {
+        raw::syscall4(nr::IO_URING_REGISTER, arg(ring), opcode, pointer, count)
+    })?;
+    if let Some(expected) = expected_update {
+        if result != expected {
+            return Err(Errno::Io);
+        }
+    }
+    Ok(())
 }
 
 /// The typed registrations on the real kernel: a sparse table, its allocation range, a slot
@@ -560,7 +617,20 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
 /// where a kernel checks the reserved words inverted).
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BufReg, ETIME, EnterFlags, Errno, FileIndexRange, MEM_REGION_REG_WAIT_ARG, MEM_REGION_TYPE_USER,
+        MemRegionReg, REG_WAIT_TS, RSRC_REGISTER_SPARSE, RegWait, RegionDesc, Register, RsrcRegister,
+        RsrcUpdate2, SetupFlags, UringParams, io_uring_enter_reg_wait, io_uring_register,
+        io_uring_setup, probe_setup_null, raw,
+    };
+
+    #[test]
+    fn setup_requires_kernel_memory_and_an_owned_descriptor() {
+        for flags in [1 << 14, 1 << 15, 3 << 14] {
+            let mut params = UringParams { flags, ..UringParams::default() };
+            assert!(matches!(io_uring_setup(1, &mut params), Err(Errno::Inval)));
+        }
+    }
 
     #[test]
     fn probe_setup_null_returns_kernel_errno() {
@@ -600,11 +670,15 @@ mod tests {
                 Err(other) => panic!("FILE_ALLOC_RANGE: {other}"),
             }
             let fds = [ring.fd().raw()];
-            let set = RsrcUpdate2 { offset: 0, data: fds.as_ptr() as u64, nr: 1, ..RsrcUpdate2::default() };
+            let set = RsrcUpdate2 { offset: 0, data: raw::wide(fds.as_ptr().expose_provenance()), nr: 1, ..RsrcUpdate2::default() };
             assert_eq!(io_uring_register(ring.fd(), Register::FilesUpdate2(&set)), Err(Errno::BadF), "a ring's own file is refused");
             let empty = [-1i32];
-            let clear = RsrcUpdate2 { offset: 0, data: empty.as_ptr() as u64, nr: 1, ..RsrcUpdate2::default() };
+            let clear = RsrcUpdate2 { offset: 0, data: raw::wide(empty.as_ptr().expose_provenance()), nr: 1, ..RsrcUpdate2::default() };
             assert_eq!(io_uring_register(ring.fd(), Register::FilesUpdate2(&clear)), Ok(()));
+            // Linux reports a positive prefix count when the second slot fails.
+            let partial = [-1, ring.fd().raw()];
+            let update = RsrcUpdate2 { data: raw::wide(partial.as_ptr().expose_provenance()), nr: 2, ..clear };
+            assert_eq!(io_uring_register(ring.fd(), Register::FilesUpdate2(&update)), Err(Errno::Io));
             let none = BufReg { bgid: 7, ..BufReg::default() };
             let answer = io_uring_register(ring.fd(), Register::UnregisterPbufRing(&none));
             assert!(matches!(answer, Err(Errno::NoEnt | Errno::Inval)), "{answer:?}");
@@ -616,6 +690,7 @@ mod tests {
     #[test]
     fn a_registered_wait_region_ends_a_wait_at_its_time() {
         use super::super::mem::{MapFlags, Prot, mmap, munmap};
+        use crate::test_support::ok;
         use super::super::wait::{ClockId, clock_gettime};
         let flags = SetupFlags::R_DISABLED | SetupFlags::SINGLE_ISSUER | SetupFlags::DEFER_TASKRUN;
         let mut params = UringParams { flags: flags.bits(), ..UringParams::default() };
@@ -629,28 +704,28 @@ mod tests {
         };
         const PAGE: usize = 1 << 16; // a whole number of pages on 4 KiB, 16 KiB and 64 KiB kernels
         // SAFETY: a new anonymous mapping the kernel places; nothing else uses it.
-        let region = unsafe {
+        let region = ok(unsafe {
             mmap(None, PAGE, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
-        }
-        .unwrap();
+        });
         // The kernel writes the descriptor back (its `mmap_offset`): a writable local.
-        let mut desc = RegionDesc { user_addr: region.as_ptr() as u64, size: PAGE as u64, flags: MEM_REGION_TYPE_USER, ..RegionDesc::default() };
-        let reg = MemRegionReg { region_uptr: core::ptr::from_mut(&mut desc) as u64, flags: MEM_REGION_REG_WAIT_ARG, resv: [0; 2] };
-        // SAFETY: the region stays mapped until after the ring is closed, below.
+        let mut desc = RegionDesc { user_addr: raw::wide(region.as_ptr().expose_provenance()), size: raw::wide(PAGE), flags: MEM_REGION_TYPE_USER, ..RegionDesc::default() };
+        let reg = MemRegionReg { region_uptr: raw::wide(core::ptr::from_mut(&mut desc).expose_provenance()), flags: MEM_REGION_REG_WAIT_ARG, resv: [0; 2] };
+        // SAFETY: desc is an exclusive writable local. Its aligned whole-page region
+        // stays mapped until after the ring is closed, below.
         match unsafe { io_uring_register(ring.fd(), Register::MemRegion(&reg)) } {
             Ok(()) => {}
             Err(Errno::Inval) => {
                 eprintln!("skipped: this kernel has no MEM_REGION (6.13)");
                 drop(ring);
                 // SAFETY: the mapping made above; nothing uses it now.
-                unsafe { munmap(region, PAGE) }.unwrap();
+                ok(unsafe { munmap(region, PAGE) });
                 return;
             }
             Err(other) => panic!("MEM_REGION: {other}"),
         }
         // SAFETY: no submission entries yet.
         assert_eq!(unsafe { io_uring_register(ring.fd(), Register::EnableRings) }, Ok(()));
-        let past = clock_gettime(ClockId::Monotonic).unwrap();
+        let past = ok(clock_gettime(ClockId::Monotonic));
         // SAFETY: offset 0 of the registered region, a live, aligned, writable page.
         unsafe { region.cast::<RegWait>().write(RegWait { ts: past, flags: REG_WAIT_TS, ..RegWait::ZERO }) };
         // SAFETY: no submissions; the region's entry at 0 was written above.
@@ -660,6 +735,6 @@ mod tests {
         assert_eq!(entered, Err(ETIME));
         drop(ring);
         // SAFETY: the ring that registered the region is closed; nothing uses the page.
-        unsafe { munmap(region, PAGE) }.unwrap();
+        ok(unsafe { munmap(region, PAGE) });
     }
 }

@@ -13,6 +13,7 @@ use blaze_drive::{Finding, Key, Name, Part, PathOf, Tool};
 use blaze_engine::{STAGES, Stage, Tools};
 use blaze_ids::ContentId;
 use bstd::cx::Cx;
+use bstd::int::Int as _;
 
 use crate::CliError;
 use crate::store::{CommandStore, Store};
@@ -44,11 +45,11 @@ const RECORD_FORM: &str = "blaze-cli engine record key 2";
 /// request reads the record of a row that stands by it.
 pub(crate) fn record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], payload: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new(RECORD_FORM);
-    h.update(&key.0.0).update(&out.0).update(&(reads.len() as u64).to_le_bytes());
+    h.update(&key.0.0).update(&out.0).update(&reads.len().widen_to::<u64>().to_le_bytes());
     for (read, digest) in reads.iter() {
-        h.update(&[read.kind as u8]).update(&read.subject.0).update(&digest.0);
+        h.update(&[read.kind.wire_byte()]).update(&read.subject.0).update(&digest.0);
     }
-    h.update(&(payload.len() as u64).to_le_bytes()).update(payload);
+    h.update(&payload.len().widen_to::<u64>().to_le_bytes()).update(payload);
     Key(h.finish())
 }
 
@@ -57,13 +58,13 @@ pub(crate) fn record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], 
 /// Covers every `Part` so two records with different sidecar keys never collide under one key (rule 21).
 pub(crate) fn listed_record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], parts: &[Part], payload: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new("blaze-cli engine listed record key 1");
-    h.update(&key.0.0).update(&out.0).update(&(reads.len() as u64).to_le_bytes());
+    h.update(&key.0.0).update(&out.0).update(&reads.len().widen_to::<u64>().to_le_bytes());
     for (read, digest) in reads.iter() {
-        h.update(&[read.kind as u8]).update(&read.subject.0).update(&digest.0);
+        h.update(&[read.kind.wire_byte()]).update(&read.subject.0).update(&digest.0);
     }
-    h.update(&(parts.len() as u64).to_le_bytes());
+    h.update(&parts.len().widen_to::<u64>().to_le_bytes());
     for part in parts.iter() {
-        h.update(&[part.name.kind as u8]).update(&part.name.subject.0);
+        h.update(&[part.name.kind.wire_byte()]).update(&part.name.subject.0);
         match part.locate {
             blaze_drive::Locate::Source(id) => {
                 h.update(&[0]).update(&id.0);
@@ -77,7 +78,7 @@ pub(crate) fn listed_record_key(key: Key, out: ContentId, reads: &[(Name, Conten
         }
         h.update(&part.place.to_le_bytes());
     }
-    h.update(&(payload.len() as u64).to_le_bytes()).update(payload);
+    h.update(&payload.len().widen_to::<u64>().to_le_bytes()).update(payload);
     Key(h.finish())
 }
 
@@ -95,7 +96,7 @@ pub(crate) struct Put<'r> {
     pub(crate) extras: Option<&'r Extras>,
     /// Non-expansion CAS sidecars owned by the task and pinned beside it via `index_beside`
     /// (work.rs `Record::sidecars`), accounted separately from macro expansions (`ExtraLine`).
-    pub(crate) sidecars: &'r [(ContentId, blaze_own::Vec<u8, std::alloc::Global>)],
+    pub(crate) sidecars: &'r [(ContentId, std::vec::Vec<u8>)],
 }
 
 pub(crate) enum PutHead<'r> {
@@ -150,15 +151,15 @@ impl<'r> Listing<'r> {
 pub(crate) fn children<A: core::alloc::Allocator + Copy>(
     cx: &Cx, store: &mut dyn Store<'_>, put: &Put<'_>, parts: &[&[u8]], stage: Stage,
     ledger: &mut Ledger, alloc: A,
-) -> Result<blaze_own::Vec<Key, A>, CliError> {
+) -> Result<std::vec::Vec<Key, A>, CliError> {
     // Strict bottom-up Merkle commit order: write every child expansion record and D189
     // sidecar BEFORE writing the parent record and its `beside` index, so an interrupted run
     // or a mid-loop `COMMIT_BYTES` flush can never commit a parent `CrateScope` record whose
     // child expansion or sidecar records are absent from the store.
     let extra_count = put.extras.map_or(0, |e| e.records.len());
     let sidecar_count = put.sidecars.len();
-    let mut beside = blaze_own::Vec::with_capacity_in(extra_count + sidecar_count, alloc);
-    if extra_count > 0 || sidecar_count > 0 || put.extras.is_some_and(|e| e.calls > 0) {
+    let mut beside = std::vec::Vec::with_capacity_in(extra_count + sidecar_count, alloc);
+    if extra_count > 0 || sidecar_count > 0 || put.extras.map_or(false, |e| e.calls > 0) {
         if let Some(extras) = put.extras {
             let (mut written, mut skipped) = (0u32, 0u32);
             for (key, bytes) in extras.records.iter() {
@@ -223,9 +224,17 @@ pub(crate) fn put_all(cx: &Cx, store: &mut CommandStore<'_, '_, impl blaze_core:
             }
             PutHead::Build(Some(listing)) => {
                 let mut paths = std::vec::Vec::with_capacity_in(listing.paths.len(), alloc);
-                paths.extend(listing.paths.iter().map(|&(name, at, to, module)| PathOf { name, path: &listing.path_bytes[at as usize..to as usize], module }));
+                for &(name, at, to, module) in listing.paths.iter() {
+                    let invalid = CliError::Text { what: "invalid path range in a record listing" };
+                    let (Ok(at), Ok(to)) = (usize::try_from(at), usize::try_from(to)) else { return Err(invalid) };
+                    let path = listing.path_bytes.get(at..to).ok_or(invalid)?;
+                    paths.push(PathOf { name, path, module });
+                }
                 let mut findings = std::vec::Vec::with_capacity_in(listing.findings.len(), alloc);
-                findings.extend(listing.findings.iter().map(|&(rule, start, end, at, to)| Finding { rule, start, end, message: &listing.messages[at..to] }));
+                for &(rule, start, end, at, to) in listing.findings.iter() {
+                    let message = listing.messages.get(at..to).ok_or(CliError::Text { what: "invalid message range in a record listing" })?;
+                    findings.push(Finding { rule, start, end, message });
+                }
                 let listed = blaze_drive::record::Listed { parts: listing.parts, paths: &paths, findings: &findings };
                 built = blaze_drive::record::write_listed_head(put.name, put.source, put.out, put.reads, &listed, put.payload.len(), alloc);
                 &built
@@ -277,18 +286,20 @@ pub(crate) fn outline_from<A: core::alloc::Allocator + Copy>(name: Name, key: Ke
         made.parts.reserve_exact(parts.len());
         made.parts.extend(parts);
     }
+    let invalid = || OutlineBack::Unreadable { name, key, why: None };
     let path_count = view.paths().size_hint().0;
     if path_count > 0 {
         made.paths.reserve_exact(path_count);
         let mut path_bytes = 0usize;
         for path in view.paths() {
-            path_bytes += path.path.len();
+            path_bytes = path_bytes.checked_add(path.path.len()).ok_or_else(invalid)?;
         }
+        u32::try_from(path_bytes).map_err(|_| invalid())?;
         made.path_bytes.reserve_exact(path_bytes);
         for path in view.paths() {
-            let at = u32::try_from(made.path_bytes.len()).unwrap_or(u32::MAX);
+            let at = u32::try_from(made.path_bytes.len()).map_err(|_| invalid())?;
             made.path_bytes.extend_from_slice(path.path);
-            let end = u32::try_from(made.path_bytes.len()).unwrap_or(u32::MAX);
+            let end = u32::try_from(made.path_bytes.len()).map_err(|_| invalid())?;
             made.paths.push((path.name, at, end, path.module));
         }
     }
@@ -297,7 +308,7 @@ pub(crate) fn outline_from<A: core::alloc::Allocator + Copy>(name: Name, key: Ke
         made.findings.reserve_exact(finding_count);
         let mut msg_bytes = 0usize;
         for finding in view.findings() {
-            msg_bytes += finding.message.len();
+            msg_bytes = msg_bytes.checked_add(finding.message.len()).ok_or_else(invalid)?;
         }
         made.messages.reserve_exact(msg_bytes);
         for finding in view.findings() {
@@ -454,7 +465,7 @@ impl Ledger {
         #[cfg(test)]
         {
             let mut h = blaze_ids::Hasher::new(PUTS_DIGEST);
-            h.update(&key.0.0).update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
+            h.update(&key.0.0).update(&bytes.len().widen_to::<u64>().to_le_bytes()).update(bytes);
             self.fold_digest(h.finish());
         }
         #[cfg(not(test))]
@@ -462,7 +473,9 @@ impl Ledger {
         if put == blaze_keyed::store::Put::Written {
             let copies = &mut self.extra_copies[stage.index()];
             copies.0 += 1;
-            copies.1 += (bytes.len().div_ceil(16).max(1) * 16) as u64;
+            // Slice lengths fit in isize, leaving room for alignment in u64.
+            let padded = (bytes.len().widen_to::<u64>().max(1) + 15) & !15;
+            copies.1 += padded;
         }
     }
 
@@ -479,11 +492,11 @@ impl Ledger {
     /// counted when written.
     pub(crate) fn put_extra(&mut self, stage: Stage, key: Key, bytes: &[u8], put: blaze_keyed::store::Put) {
         self.put_sidecar(stage, key, bytes, put);
-        if put == blaze_keyed::store::Put::Written
-            && let Some(line) = self.extras.get_mut(stage.index())
-        {
-            line.puts += 1;
-            line.bytes += u64::try_from(bytes.len()).unwrap_or(0);
+        if put == blaze_keyed::store::Put::Written {
+            if let Some(line) = self.extras.get_mut(stage.index()) {
+                line.puts += 1;
+                line.bytes += u64::try_from(bytes.len()).unwrap_or(0);
+            }
         }
     }
 
@@ -493,7 +506,7 @@ impl Ledger {
     /// with the payload).
     pub(crate) fn extras_named(&mut self, stage: Stage, calls: u32, written: u32, held: usize) {
         self.extras[stage.index()].same += u64::from(calls.saturating_sub(written));
-        self.results[stage.index()] += held as u64;
+        self.results[stage.index()] += held.widen_to::<u64>();
     }
 
     /// A record of `stage` put under `key`, its bytes the concatenation of `parts`, its payload
@@ -502,15 +515,16 @@ impl Ledger {
         let len: usize = parts.iter().map(|part| part.len()).sum();
         let line = &mut self.lines[stage.index()];
         line.puts += 1;
-        line.bytes += len as u64;
+        let len = len.widen_to::<u64>();
+        line.bytes += len;
         // The meter (D169): one put and its bytes, on the thread that put it.
         blaze_meter::add(blaze_meter::Count::StorePuts, 1);
-        blaze_meter::add(blaze_meter::Count::StorePutBytes, len as u64);
-        self.results[stage.index()] += payload as u64;
+        blaze_meter::add(blaze_meter::Count::StorePutBytes, len);
+        self.results[stage.index()] += payload.widen_to::<u64>();
         #[cfg(test)]
         {
             let mut h = blaze_ids::Hasher::new(PUTS_DIGEST);
-            h.update(&key.0.0).update(&(len as u64).to_le_bytes());
+            h.update(&key.0.0).update(&len.to_le_bytes());
             for part in parts {
                 h.update(part);
             }
@@ -523,7 +537,7 @@ impl Ledger {
     /// `payload` bytes of a result of `stage` freed after its put.
     pub(crate) fn released(&mut self, stage: Stage, payload: usize) {
         let held = &mut self.results[stage.index()];
-        *held = held.saturating_sub(payload as u64);
+        *held = held.saturating_sub(payload.widen_to::<u64>());
     }
 
     /// A phase of `stage` merged and put: the store's copies since the last merge are this
@@ -544,8 +558,10 @@ impl Ledger {
 
     #[cfg(test)]
     fn fold_digest(&mut self, id: ContentId) {
-        for (slot, chunk) in self.digest.iter_mut().zip(id.0.as_chunks::<8>().0) {
-            *slot = slot.wrapping_add(u64::from_le_bytes(*chunk));
+        for (slot, chunk) in self.digest.iter_mut().zip(id.0.chunks_exact(8)) {
+            let mut word = [0; 8];
+            word.copy_from_slice(chunk);
+            *slot = slot.wrapping_add(u64::from_le_bytes(word));
         }
     }
 

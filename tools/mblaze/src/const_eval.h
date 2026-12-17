@@ -375,6 +375,9 @@ MbConstVal mb_cval_enum_tuple(
 bool mb_cval_eq(const MbConstVal *a, const MbConstVal *b);
 bool mb_cval_as_u64(const MbConstVal *v, uint64_t *out);
 bool mb_cval_as_i64(const MbConstVal *v, int64_t *out);
+/* Requires an I64, U64, I128 or U128 value and a non-null sign output. */
+MbU128 mb_cval_integer_magnitude(const MbConstVal *v, bool *negative);
+MbPrimKind mb_integer_sign_prim(MbPrimKind prim, bool sign);
 void mb_cval_format_into(MbStrBuf *sb, const MbConstVal *v);
 const char *mb_const_err_name(MbConstErrKind err);
 
@@ -407,6 +410,8 @@ bool mb_i128_checked_rem(MbI128 a, MbI128 b, MbI128 *out);
  * ========================================================================= */
 
 bool mb_const_eval_expr(MbConstEnv *env, const MbExpr *expr, MbConstVal *out);
+/* Use a known module scope (including the root) without searching definitions. */
+bool mb_const_eval_in_scope(MbConstEnv *env, const MbExpr *expr, MbStr scope, MbConstVal *out);
 bool mb_const_eval_const(MbConstEnv *env, MbStr name, MbConstVal *out);
 bool mb_const_eval_fn_call(
     MbConstEnv *env,
@@ -424,6 +429,18 @@ bool mb_const_eval_array_len(MbConstEnv *env, const MbExpr *len_expr, uint64_t *
 bool mb_const_layout_of_type(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout);
 bool mb_const_size_of(MbConstEnv *env, const MbType *ty, uint64_t *out_size);
 bool mb_const_align_of(MbConstEnv *env, const MbType *ty, uint64_t *out_align);
+/* Consume one dotted field path segment. A NULL remainder ends the path. */
+MbStr mb_offset_path_part(MbStr *path);
+bool mb_offset_field_matches(const MbItem *item, MbStr name, MbStr part);
+/* Resolve Variant.field for both constant layout and C member selection.
+ * Tuple fields use decimal indices. Returns NULL for an invalid path. */
+const MbType *mb_enum_offset_field(
+    const MbItem *en,
+    MbStr variant_name,
+    MbStr field_name,
+    const MbVariantDecl **variant,
+    size_t *index
+);
 bool mb_const_offset_of(
     MbConstEnv *env,
     const MbType *ty,
@@ -474,5 +491,6 @@ bool mb_const_instantiate_struct(
 );
 const MbConstMonoEntry *mb_const_find_mono(const MbConstEnv *env, MbStr mangled_key);
 uint64_t mb_reflect_type_id(const MbType *ty);
+MbStr mb_reflect_field_name(MbArena *arena, const MbItem *def, const MbVariantDecl *variant, size_t index);
 
 #endif /* MBLAZE_CONST_EVAL_H */

@@ -135,12 +135,23 @@ mod tests {
         let vb = b.iconst(Ty::I64, u128::from(b_val));
         let (lo, hi) = build_pmull64(&mut b, va, vb);
         b.ret(&[lo, hi]);
-        let func: Func<TestHeap> = b.finish_checked().expect("valid pmull64 LIR");
-        match run_in(func.view(), &[], 1_000_000, TestHeap).expect("LIR eval") {
+        let func: Func<TestHeap> = match b.finish_checked() {
+            Ok(value) => value,
+            Err(err) => panic!("{}: {err:?}", "valid pmull64 LIR"),
+        };
+        let outcome = match run_in(func.view(), &[], 1_000_000, TestHeap) {
+            Ok(outcome) => outcome,
+            Err(err) => panic!("{}: {err:?}", "LIR eval"),
+        };
+        match outcome {
             Outcome::Returned(v) => match (v.first(), v.get(1)) {
                 (Some(Val::Int(lo)), Some(Val::Int(hi))) => {
-                    let lo64 = u64::try_from(*lo).expect("u64 lo");
-                    let hi64 = u64::try_from(*hi).expect("u64 hi");
+                    let Ok(lo64) = u64::try_from(*lo) else {
+                        panic!("u64 lo");
+                    };
+                    let Ok(hi64) = u64::try_from(*hi) else {
+                        panic!("u64 hi");
+                    };
                     u128::from(lo64) | (u128::from(hi64) << 64)
                 }
                 other => panic!("expected two Ints, got {other:?}"),
@@ -159,10 +170,20 @@ mod tests {
         let vb = b.iconst(Ty::I8, u128::from(b_val));
         let res = build_pmull8(&mut b, va, vb);
         b.ret(&[res]);
-        let func: Func<TestHeap> = b.finish_checked().expect("valid pmull8 LIR");
-        match run_in(func.view(), &[], 1_000_000, TestHeap).expect("LIR eval") {
+        let func: Func<TestHeap> = match b.finish_checked() {
+            Ok(value) => value,
+            Err(err) => panic!("{}: {err:?}", "valid pmull8 LIR"),
+        };
+        let outcome = match run_in(func.view(), &[], 1_000_000, TestHeap) {
+            Ok(outcome) => outcome,
+            Err(err) => panic!("{}: {err:?}", "LIR eval"),
+        };
+        match outcome {
             Outcome::Returned(v) => match v.first() {
-                Some(Val::Int(x)) => u16::try_from(*x).expect("u16 bits"),
+                Some(Val::Int(x)) => match u16::try_from(*x) {
+                    Ok(value) => value,
+                    Err(err) => panic!("{}: {err:?}", "u16 bits"),
+                },
                 other => panic!("expected Int, got {other:?}"),
             },
             other => panic!("did not return: {other:?}"),
@@ -192,6 +213,7 @@ mod tests {
             let want = ref_pmull64(a, b);
             assert_eq!(got, want, "pmull64({a:#x}, {b:#x})");
             #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            #[expect(unsafe_code, reason = "compare with hardware polynomial multiplication on AES-enabled AArch64")]
             unsafe {
                 let hw = core::arch::aarch64::vmull_p64(a, b);
                 assert_eq!(got, hw, "hw mismatch pmull64({a:#x}, {b:#x})");

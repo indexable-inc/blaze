@@ -115,6 +115,8 @@ pub enum FrontmatterAllowed {
 }
 
 /// The tokens of `input`, as `rustc_lexer::tokenize(input, frontmatter)` gives them.
+/// A token longer than u32::MAX bytes is emitted as UTF-8-aligned Unknown
+/// fragments. Its contents are never reinterpreted as fresh tokens.
 pub fn tokenize(input: &str, frontmatter: FrontmatterAllowed, cpu: Cpu) -> Tokens<'_> {
     Tokens { cursor: Cursor::new(input, 0, frontmatter == FrontmatterAllowed::Yes, cpu, Plant::Clean) }
 }
@@ -124,13 +126,33 @@ pub struct Tokens<'a> {
     cursor: Cursor<'a>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Tokens<'static>>() == 40);
+
 impl Iterator for Tokens<'_> {
     type Item = Token;
 
     #[inline]
     fn next(&mut self) -> Option<Token> {
-        let token = self.cursor.advance_token();
-        if token.kind == TokenKind::Eof { None } else { Some(token) }
+        // While draining an oversized token, start marks the unreported
+        // suffix and pos stays at the end of the entire token.
+        let start = self.cursor.start;
+        if start == self.cursor.pos {
+            let token = self.cursor.advance_token();
+            if token.kind == TokenKind::Eof {
+                return None;
+            }
+            if self.cursor.pos - start <= u32::MAX.widen_to::<usize>() {
+                return Some(token);
+            }
+        }
+        let mut end = start.saturating_add(u32::MAX.widen_to::<usize>()).min(self.cursor.pos);
+        while !self.cursor.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let len = u32::try_from(end - start).unwrap_or(u32::MAX);
+        self.cursor.start = end;
+        Some(Token { kind: TokenKind::Unknown, len })
     }
 }
 
@@ -265,7 +287,7 @@ pub(crate) fn block_comment_end(cpu: Cpu, bytes: &[u8], from: usize) -> (usize, 
                     return (at, true);
                 }
             }
-            _ => {}
+            (Some(_) | None, Some(_) | None) => {}
         }
     }
 }
@@ -273,7 +295,6 @@ pub(crate) fn block_comment_end(cpu: Cpu, bytes: &[u8], from: usize) -> (usize, 
 /// rustc_lexer's `Cursor`, by byte offset into the whole text.
 pub(crate) struct Cursor<'a> {
     text: &'a str,
-    bytes: &'a [u8],
     pos: usize,
     /// Where the token being lexed starts.
     start: usize,
@@ -282,9 +303,12 @@ pub(crate) struct Cursor<'a> {
     plant: Plant,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Cursor<'static>>() == 40);
+
 impl<'a> Cursor<'a> {
     pub(crate) fn new(text: &'a str, pos: usize, frontmatter: bool, cpu: Cpu, plant: Plant) -> Self {
-        Cursor { text, bytes: text.as_bytes(), pos, start: pos, frontmatter, cpu, plant }
+        Cursor { text, pos, start: pos, frontmatter, cpu, plant }
     }
 
     pub(crate) fn pos(&self) -> usize {
@@ -293,12 +317,12 @@ impl<'a> Cursor<'a> {
 
     #[inline(always)]
     fn char_at(&self, at: usize) -> Option<char> {
-        let &byte = self.bytes.get(at)?;
+        let &byte = self.text.as_bytes().get(at)?;
         if byte < 0x80 {
             return Some(char::from(byte));
         }
         // `at` is a character boundary: every step of the cursor is a whole character.
-        self.text[at..].chars().next()
+        self.text.get(at..)?.chars().next()
     }
 
     /// The `n`th character from the cursor (0 is the next), `'\0'` past the end.
@@ -326,13 +350,14 @@ impl<'a> Cursor<'a> {
 
     #[inline(always)]
     fn is_eof(&self) -> bool {
-        self.pos >= self.bytes.len()
+        self.pos >= self.text.len()
     }
 
     #[inline(always)]
     fn pos_within_token(&self) -> u32 {
-        // rustc_lexer's lengths are `u32` too; a token of 4 GiB is past every source file.
-        (self.pos - self.start).narrow_or_stop::<u32>()
+        // Tokens::next discards the kind and suffix of oversized tokens.
+        // Structural scans always use the full-width cursor position.
+        u32::try_from(self.pos - self.start).unwrap_or(u32::MAX)
     }
 
     #[inline(always)]
@@ -352,13 +377,18 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    #[inline(always)]
+    fn remaining(&self) -> &'a [u8] {
+        self.text.as_bytes().get(self.pos..).unwrap_or_default()
+    }
+
     fn eat_until(&mut self, byte: u8) {
-        let found = find_byte(self.cpu, &self.bytes[self.pos..], byte);
-        self.pos = found.map_or(self.bytes.len(), |index| self.pos + index);
+        let found = find_byte(self.cpu, self.remaining(), byte);
+        self.pos = found.map_or(self.text.len(), |index| self.pos + index);
     }
 
     fn starts_with(&self, prefix: &[u8]) -> bool {
-        self.bytes[self.pos..].starts_with(prefix)
+        self.remaining().starts_with(prefix)
     }
 
     /// `eat_while(is_id_continue)`: ASCII by mask, then a character at a time past each
@@ -366,8 +396,8 @@ impl<'a> Cursor<'a> {
     #[inline(always)]
     fn eat_id_continue(&mut self) {
         loop {
-            self.pos += scan_ascii_ident_continue(self.cpu, &self.bytes[self.pos..]);
-            match self.bytes.get(self.pos) {
+            self.pos += scan_ascii_ident_continue(self.cpu, self.remaining());
+            match self.text.as_bytes().get(self.pos) {
                 Some(&byte) if byte >= 0x80 => {
                     let c = self.first();
                     if !is_id_continue(c) {
@@ -375,7 +405,7 @@ impl<'a> Cursor<'a> {
                     }
                     self.pos += c.len_utf8();
                 }
-                _ => return,
+                Some(_) | None => return,
             }
         }
     }
@@ -386,7 +416,7 @@ impl<'a> Cursor<'a> {
     /// match this replaced is `advance_token_reference`, which the tests compare it against.
     #[inline]
     pub(crate) fn advance_token(&mut self) -> Token {
-        let Some(&byte) = self.bytes.get(self.pos) else {
+        let Some(&byte) = self.text.as_bytes().get(self.pos) else {
             return Token { kind: TokenKind::Eof, len: 0 };
         };
         let fronted = if self.frontmatter { self.frontmatter_start() } else { None };
@@ -422,7 +452,7 @@ impl<'a> Cursor<'a> {
         self.eat_while(|ch| ch != '\n' && is_horizontal_whitespace(ch));
         let invalid_infostring = self.first() != '\n';
 
-        let rest = &self.bytes[self.pos..];
+        let rest = self.remaining();
         if let Some(closing) = find_fence(rest, length_opening) {
             self.pos += closing + 1 + length_opening;
             self.eat_until(b'\n');
@@ -438,7 +468,7 @@ impl<'a> Cursor<'a> {
                     self.pos += potential;
                     self.eat_until(b'\n');
                 }
-                None => self.pos = self.bytes.len(),
+                None => self.pos = self.text.len(),
             }
         }
         TokenKind::Frontmatter { has_invalid_preceding_whitespace, invalid_infostring }
@@ -448,10 +478,10 @@ impl<'a> Cursor<'a> {
     /// ASCII, and no byte of a multi-byte character equals either.
     fn line_comment(&mut self) -> TokenKind {
         self.pos += 1;
-        let doc_style = match (self.bytes.get(self.pos), self.bytes.get(self.pos + 1)) {
+        let doc_style = match (self.text.as_bytes().get(self.pos), self.text.as_bytes().get(self.pos + 1)) {
             (Some(b'!'), _) => Some(DocStyle::Inner),
             (Some(b'/'), next) if next != Some(&b'/') => Some(DocStyle::Outer),
-            _ => None,
+            (Some(_) | None, Some(_) | None) => None,
         };
         self.eat_until(b'\n');
         TokenKind::LineComment { doc_style }
@@ -460,25 +490,25 @@ impl<'a> Cursor<'a> {
     /// After the `/`, with a `*` at the cursor. Lookahead by byte, as in `line_comment`.
     fn block_comment(&mut self) -> TokenKind {
         self.pos += 1;
-        let doc_style = match (self.bytes.get(self.pos), self.bytes.get(self.pos + 1)) {
+        let doc_style = match (self.text.as_bytes().get(self.pos), self.text.as_bytes().get(self.pos + 1)) {
             (Some(b'!'), _) => Some(DocStyle::Inner),
             (Some(b'*'), next) if !matches!(next, Some(b'*' | b'/')) => Some(DocStyle::Outer),
-            _ => None,
+            (Some(_) | None, Some(_) | None) => None,
         };
-        let (end, terminated) = block_comment_end(self.cpu, self.bytes, self.pos);
+        let (end, terminated) = block_comment_end(self.cpu, self.text.as_bytes(), self.pos);
         self.pos = end;
         TokenKind::BlockComment { doc_style, terminated }
     }
 
     fn whitespace(&mut self) -> TokenKind {
         loop {
-            let rest = self.bytes.get(self.pos..).unwrap_or_default();
+            let rest = self.remaining();
             self.pos += if self.cpu.path == Path::Scalar {
                 scalar_oracle::skip_ascii_whitespace(rest)
             } else {
                 simd::skip_ascii_whitespace(rest)
             };
-            match self.bytes.get(self.pos) {
+            match self.text.as_bytes().get(self.pos) {
                 Some(&byte) if byte >= 0x80 => {
                     let c = self.first();
                     if !is_whitespace(c) {
@@ -486,7 +516,7 @@ impl<'a> Cursor<'a> {
                     }
                     self.pos += c.len_utf8();
                 }
-                _ => break,
+                Some(_) | None => break,
             }
         }
         TokenKind::Whitespace
@@ -496,10 +526,10 @@ impl<'a> Cursor<'a> {
         self.eat_id_continue();
         // By byte: the three prefix quotes are ASCII, and only a non-ASCII character can be an
         // emoji, so only a byte of `0x80` and above decodes.
-        match self.bytes.get(self.pos) {
+        match self.text.as_bytes().get(self.pos) {
             Some(b'#' | b'"' | b'\'') => TokenKind::UnknownPrefix,
             Some(&byte) if byte >= 0x80 && is_emoji(self.first()) => self.invalid_ident(),
-            _ => TokenKind::Ident,
+            Some(_) | None => TokenKind::Ident,
         }
     }
 
@@ -510,7 +540,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn c_or_byte_string(&mut self, prefix: Prefix) -> TokenKind {
-        match (self.bytes.get(self.pos), prefix) {
+        match (self.text.as_bytes().get(self.pos), prefix) {
             (Some(b'\''), Prefix::Byte) => {
                 self.pos += 1;
                 let first = self.first();
@@ -521,7 +551,7 @@ impl<'a> Cursor<'a> {
                 }
                 TokenKind::Literal { kind: LiteralKind::Byte { terminated }, suffix_start }
             }
-            (Some(b'"'), _) => {
+            (Some(b'"'), Prefix::Byte | Prefix::C) => {
                 self.pos += 1;
                 let terminated = self.double_quoted_string();
                 let suffix_start = self.pos_within_token();
@@ -534,7 +564,7 @@ impl<'a> Cursor<'a> {
                 };
                 TokenKind::Literal { kind, suffix_start }
             }
-            (Some(b'r'), _) if matches!(self.bytes.get(self.pos + 1), Some(b'"' | b'#')) => {
+            (Some(b'r'), Prefix::Byte | Prefix::C) if matches!(self.text.as_bytes().get(self.pos + 1), Some(b'"' | b'#')) => {
                 self.pos += 1;
                 let n_hashes = self.raw_double_quoted_string();
                 let suffix_start = self.pos_within_token();
@@ -547,7 +577,7 @@ impl<'a> Cursor<'a> {
                 };
                 TokenKind::Literal { kind, suffix_start }
             }
-            _ => self.ident_or_unknown_prefix(),
+            (_, Prefix::Byte | Prefix::C) => self.ident_or_unknown_prefix(),
         }
     }
 
@@ -615,7 +645,7 @@ impl<'a> Cursor<'a> {
     fn lifetime_or_char(&mut self) -> TokenKind {
         let first = self.first();
         let starts_with_number = first.is_ascii_digit();
-        let can_be_a_lifetime = self.bytes.get(self.pos + first.len_utf8()) != Some(&b'\'')
+        let can_be_a_lifetime = self.text.as_bytes().get(self.pos + first.len_utf8()) != Some(&b'\'')
             && (is_id_start(first) || starts_with_number)
             && self.plant != Plant::LifetimeAsChar;
 
@@ -628,7 +658,7 @@ impl<'a> Cursor<'a> {
             return TokenKind::Literal { kind: LiteralKind::Char { terminated }, suffix_start };
         }
 
-        if first == 'r' && self.bytes.get(self.pos + 1) == Some(&b'#') {
+        if first == 'r' && self.text.as_bytes().get(self.pos + 1) == Some(&b'#') {
             let name = self.char_at(self.pos + 2).unwrap_or(EOF_CHAR);
             if is_id_start(name) {
                 self.pos += 2 + name.len_utf8();
@@ -640,18 +670,18 @@ impl<'a> Cursor<'a> {
         self.pos += first.len_utf8();
         self.eat_id_continue();
 
-        match self.bytes.get(self.pos) {
+        match self.text.as_bytes().get(self.pos) {
             Some(b'\'') => {
                 self.pos += 1;
                 TokenKind::Literal { kind: LiteralKind::Char { terminated: true }, suffix_start: self.pos_within_token() }
             }
             Some(b'#') if !starts_with_number => TokenKind::UnknownPrefixLifetime,
-            _ => TokenKind::Lifetime { starts_with_number },
+            Some(_) | None => TokenKind::Lifetime { starts_with_number },
         }
     }
 
     fn single_quoted_string(&mut self, first: char) -> bool {
-        if first != '\\' && self.bytes.get(self.pos + first.len_utf8()) == Some(&b'\'') {
+        if first != '\\' && self.text.as_bytes().get(self.pos + first.len_utf8()) == Some(&b'\'') {
             self.pos += first.len_utf8() + 1;
             return true;
         }
@@ -677,13 +707,13 @@ impl<'a> Cursor<'a> {
     }
 
     fn double_quoted_string(&mut self) -> bool {
-        match quoted_end(self.cpu, self.bytes, self.pos, self.plant) {
+        match quoted_end(self.cpu, self.text.as_bytes(), self.pos, self.plant) {
             Some(end) => {
                 self.pos = end;
                 true
             }
             None => {
-                self.pos = self.bytes.len();
+                self.pos = self.text.len();
                 false
             }
         }
@@ -695,21 +725,21 @@ impl<'a> Cursor<'a> {
         if self.cpu.path == crate::cpu::Path::Scalar {
             return self.raw_double_quoted_string_scalar();
         }
-        let n_start_hashes = match self.bytes.get(self.pos) {
-            Some(&b'#') => match self.bytes.get(self.pos + 1) {
+        let n_start_hashes = match self.text.as_bytes().get(self.pos) {
+            Some(&b'#') => match self.text.as_bytes().get(self.pos + 1) {
                 Some(&b'#') => {
-                    let n = simd::count_leading_byte(self.bytes.get(self.pos..)?, b'#', usize::MAX);
+                    let n = simd::count_leading_byte(self.text.as_bytes().get(self.pos..)?, b'#', usize::MAX);
                     self.pos += n;
                     n
                 }
-                _ => {
+                Some(_) | None => {
                     self.pos += 1;
                     1
                 }
             },
-            _ => 0,
+            Some(_) | None => 0,
         };
-        if self.bytes.get(self.pos) != Some(&b'"') {
+        if self.text.as_bytes().get(self.pos) != Some(&b'"') {
             self.bump();
             return None;
         }
@@ -729,7 +759,7 @@ impl<'a> Cursor<'a> {
                     return None;
                 }
                 self.pos += 1;
-                if self.bytes.get(self.pos) == Some(&b'#') {
+                if self.text.as_bytes().get(self.pos) == Some(&b'#') {
                     self.pos += 1;
                     return Some(1);
                 }
@@ -741,7 +771,7 @@ impl<'a> Cursor<'a> {
                 return None;
             }
             self.pos += 1;
-            let matched = simd::count_leading_byte(self.bytes.get(self.pos..)?, b'#', n_start_hashes);
+            let matched = simd::count_leading_byte(self.text.as_bytes().get(self.pos..)?, b'#', n_start_hashes);
             self.pos += matched;
             if matched == n_start_hashes {
                 return u8::try_from(n_start_hashes).ok();
@@ -750,7 +780,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn raw_double_quoted_string_scalar(&mut self) -> Option<u8> {
-        let mut n_start_hashes = 0u32;
+        // Oversized tokens are split only after scanning the full delimiter.
+        let mut n_start_hashes = 0usize;
         while self.first() == '#' {
             n_start_hashes += 1;
             self.bump();
@@ -776,7 +807,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_decimal_digits(&mut self) {
-        let rest = &self.bytes[self.pos..];
+        let rest = self.remaining();
         self.pos += if self.cpu.path == Path::Scalar {
             scalar_oracle::scan_ascii_digits_or_underscore(rest)
         } else {
@@ -787,9 +818,9 @@ impl<'a> Cursor<'a> {
     /// After a base prefix or exponent marker, underscores alone mean an empty run.
     /// Skip them first so any progress in the remaining run proves it contains a digit.
     fn eat_required_digits(&mut self) -> bool {
-        if self.bytes.get(self.pos) == Some(&b'_') {
+        if self.text.as_bytes().get(self.pos) == Some(&b'_') {
             self.pos += 1;
-            let rest = &self.bytes[self.pos..];
+            let rest = self.remaining();
             self.pos += if self.cpu.path == Path::Scalar {
                 scalar_oracle::count_leading_byte(rest, b'_', rest.len())
             } else {
@@ -812,7 +843,7 @@ impl<'a> Cursor<'a> {
         let a_byte = Simd::<u8, 16>::splat(b'a');
         let five = Simd::<u8, 16>::splat(5);
         let under = Simd::<u8, 16>::splat(b'_');
-        while let Some(chunk) = self.bytes.get(self.pos..).and_then(<[u8]>::first_chunk::<16>) {
+        while let Some(chunk) = crate::vector::block_at::<16>(self.text.as_bytes(), self.pos) {
             let v = Simd::<u8, 16>::from_array(*chunk);
             let is_digit = (v - zero).simd_le(nine);
             let is_af = ((v | lower) - a_byte).simd_le(five);
@@ -836,8 +867,8 @@ impl<'a> Cursor<'a> {
 
     fn eat_hexadecimal_digits_scalar(&mut self, has_digits: bool) -> bool {
         let mut flags = 0u8;
-        while let Some(&byte) = self.bytes.get(self.pos) {
-            let class = HEX_BYTE[usize::from(byte)];
+        while let Some(&byte) = self.text.as_bytes().get(self.pos) {
+            let Some(&class) = HEX_BYTE.get(usize::from(byte)) else { break };
             if class == 0 {
                 break;
             }
@@ -848,7 +879,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_float_exponent(&mut self) -> bool {
-        if matches!(self.bytes.get(self.pos), Some(b'-' | b'+')) {
+        if matches!(self.text.as_bytes().get(self.pos), Some(b'-' | b'+')) {
             self.pos += 1;
         }
         self.eat_required_digits()
@@ -868,21 +899,12 @@ impl<'a> Cursor<'a> {
 /// Class of a byte inside a hexadecimal literal: `0` = stop, `1` = `_`, `2` = hex digit.
 const HEX_BYTE: [u8; 256] = {
     let mut table = [0u8; 256];
-    table[b'_' as usize] = 1;
-    let mut b = b'0';
-    while b <= b'9' {
-        table[b as usize] = 2;
-        b += 1;
-    }
-    let mut b = b'a';
-    while b <= b'f' {
-        table[b as usize] = 2;
-        b += 1;
-    }
-    let mut b = b'A';
-    while b <= b'F' {
-        table[b as usize] = 2;
-        b += 1;
+    let mut rest = table.as_mut_slice();
+    let mut byte = 0u8;
+    while let Some((slot, tail)) = rest.split_first_mut() {
+        *slot = if byte == b'_' { 1 } else if byte.is_ascii_hexdigit() { 2 } else { 0 };
+        rest = tail;
+        byte = byte.wrapping_add(1);
     }
     table
 };
@@ -897,10 +919,10 @@ enum Prefix {
 /// start only at a newline.
 fn find_fence(rest: &[u8], length: usize) -> Option<usize> {
     let mut from = 0;
-    while let Some(found) = memchr(b'\n', &rest[from..]) {
+    while let Some(found) = memchr(b'\n', rest.get(from..)?) {
         let newline = from + found;
-        let dashes = &rest[newline + 1..];
-        if dashes.len() >= length && dashes[..length].iter().all(|&b| b == b'-') {
+        let dashes = rest.get(newline + 1..)?;
+        if dashes.get(..length).is_some_and(|run| run.iter().all(|&b| b == b'-')) {
             return Some(newline);
         }
         from = newline + 1;
@@ -914,11 +936,11 @@ fn dashes_alone(rest: &[u8]) -> Option<usize> {
     let mut base = 0;
     let mut left = rest;
     while let Some(closing) = memmem::find(left, b"---") {
-        let line_start = memrchr(b'\n', &left[..closing]).map_or(0, |i| i + 1);
-        if left[line_start..closing].iter().all(|&b| b == b' ' || b == b'\t') {
+        let line_start = memrchr(b'\n', left.get(..closing)?).map_or(0, |i| i + 1);
+        if left.get(line_start..closing)?.iter().all(|&b| b == b' ' || b == b'\t') {
             return Some(closing + base);
         }
-        left = &left[closing + 3..];
+        left = left.get(closing + 3..)?;
         base += closing + 3;
     }
     None

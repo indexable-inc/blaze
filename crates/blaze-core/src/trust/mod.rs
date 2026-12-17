@@ -31,7 +31,7 @@ use std::{
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "Security.framework and CoreFoundation calls, opened at first use")]
+#[expect(unsafe_code, reason = "Security.framework and CoreFoundation calls, opened at first use")]
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -88,10 +88,10 @@ impl<A: Allocator> Roots<A> {
 
     /// Each root's DER, in the order added.
     pub fn each(&self) -> impl Iterator<Item = &[u8]> {
-        let mut start = 0usize;
-        self.ends.iter().map(move |end| {
-            let der = &self.bytes[start..*end as usize];
-            start = *end as usize;
+        self.ends.iter().scan(0usize, move |start, &end| {
+            let Ok(end) = usize::try_from(end) else { return None };
+            let der = self.bytes.get(*start..end);
+            *start = end;
             der
         })
     }
@@ -110,10 +110,10 @@ impl<A: Allocator> Roots<A> {
         if self.holds(der) {
             return Ok(());
         }
-        if self.ends.len() as u32 >= MOST_ROOTS {
+        if u32::try_from(self.ends.len()).map_err(|_| Over::Roots)? >= MOST_ROOTS {
             return Err(Over::Roots);
         }
-        let end = self.bytes.len() + der.len();
+        let end = self.bytes.len().checked_add(der.len()).ok_or(Over::Roots)?;
         let Ok(end) = u32::try_from(end) else { return Err(Over::Roots) };
         self.bytes.extend_from_slice(der);
         self.ends.push(end);

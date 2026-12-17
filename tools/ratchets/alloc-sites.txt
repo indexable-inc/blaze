@@ -87,11 +87,9 @@ harness/harness-native-ui-layout	0	0	0	11
 harness/harness-native-ui-node-api	0	0	0	1
 harness/harness-native-ui-view	10	0	0	11
 harness/harness-video	0	0	0	2
-harness/vendor/hyperion-ecs	0	0	0	13
 harness/vendor/hyperion-manifest-types	0	0	0	3
 intern	8	0	0	0
 parser	32	0	0	22
-paths	0	0	0	1
 syntax	23	0	0	63
 syntax-tree	48	0	0	29
 test-utils	0	0	0	20

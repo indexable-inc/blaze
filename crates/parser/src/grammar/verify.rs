@@ -14,50 +14,176 @@
 
 use super::*;
 
-/// Whether the parser is at a clause's keyword, or at the end of a clause list.
-fn at_clause_boundary<S: Sink>(p: &Parser<'_, S>) -> bool {
-    matches!(p.current(), EOF | T!['{'] | T![;] | T!['}']) || at_clause_kw(p, 0)
+fn at_clause_end<S: Sink>(p: &Parser<'_, S>) -> bool {
+    matches!(p.current(), EOF | L_CURLY | SEMICOLON | R_CURLY)
+}
+
+/// Answers for each token in the last angle scan. A comparison such as
+/// `ensures < x < y` can otherwise rescan every later comma-separated predicate.
+#[derive(Default)]
+struct ClauseAngles {
+    base: usize,
+    qualified: Vec<bool>,
+}
+
+/// After a comma, predicate starters take precedence over calls, indexing,
+/// macro invocations and ambiguous infix operators on a clause name.
+fn starts_next_clause<S: Sink>(p: &Parser<'_, S>, angles: &mut ClauseAngles) -> bool {
+    if !at_clause_kw(p, 0) {
+        return false;
+    }
+    // A qualified path starts a predicate, but `ensures < 5` continues one.
+    if p.nth(1) == L_ANGLE {
+        return qualified_clause_path(p, 1, angles);
+    }
+    // Raw leading tokens also cover ==, >=, >> and ||.
+    !matches!(
+        p.nth(1),
+        EOF | L_CURLY | SEMICOLON | R_CURLY | COMMA | DOT | PLUS | SLASH | PERCENT
+            | CARET | PIPE | QUESTION | AS_KW | EQ | R_ANGLE
+    ) && !p.nth_at(1, NEQ) && !p.nth_at(1, AMP2)
+}
+
+fn qualified_clause_path<S: Sink>(
+    p: &Parser<'_, S>,
+    start: usize,
+    angles: &mut ClauseAngles,
+) -> bool {
+    let open = p.token_index() + start;
+    if let Some(&qualified) = angles.qualified.get(open - angles.base) {
+        return qualified;
+    }
+    angles.base = open;
+    angles.qualified.clear();
+    angles.qualified.push(false);
+    let mut nested = Vec::new();
+    let mut offset = start + 1;
+    loop {
+        let kind = p.peek_kind(offset);
+        if matches!(kind, EOF | L_CURLY | R_CURLY | SEMICOLON) {
+            return false;
+        }
+        angles.qualified.push(false);
+        if kind == L_ANGLE {
+            nested.push(Some(offset - start));
+        } else if kind == COMMA {
+            // The comma rules out only its innermost opener. Keep its depth
+            // so the corresponding close cannot match an enclosing opener.
+            let Some(inner) = nested.last_mut() else { return false };
+            *inner = None;
+        } else if kind == R_ANGLE && !p.nth_at(offset - 1, THIN_ARROW) {
+            let qualified = p.nth_at(offset + 1, COLON2);
+            match nested.pop() {
+                Some(Some(index)) => angles.qualified[index] = qualified,
+                Some(None) => {}
+                None => {
+                    angles.qualified[0] = qualified;
+                    return qualified;
+                }
+            }
+        }
+        offset += 1;
+    }
+}
+
+#[test]
+fn nested_clause_angles_share_one_scan() {
+    let text = "ensures < x < y, ensures <A, B>::C, ensures <fn() -> T>::OK";
+    let edition = crate::Edition::CURRENT;
+    let input = crate::LexedStr::new(edition, text).to_input(edition);
+    let mut p = Parser::new(&input);
+    let mut angles = ClauseAngles::default();
+    let mut answers = Vec::new();
+    while !p.at(EOF) {
+        if at_clause_kw(&p, 0) {
+            answers.push(starts_next_clause(&p, &mut angles));
+            assert_eq!(angles.base, 1);
+        }
+        p.bump_any();
+    }
+    assert_eq!(answers, [false, false, true]);
 }
 
 /// The clause keyword the parser is at.
 fn clause_kw<S: Sink>(p: &Parser<'_, S>) -> Option<SyntaxKind> {
-    [T![requires], T![recommends], T![ensures], T![decreases], T![invariant]]
+    [REQUIRES_KW, RECOMMENDS_KW, ENSURES_KW, DECREASES_KW, INVARIANT_KW]
         .into_iter()
         .find(|&kw| p.at_contextual_kw(kw))
 }
 
 pub(super) fn at_clause_kw<S: Sink>(p: &Parser<'_, S>, n: usize) -> bool {
-    p.nth_at_contextual_kw(n, T![requires])
-        || p.nth_at_contextual_kw(n, T![recommends])
-        || p.nth_at_contextual_kw(n, T![ensures])
-        || p.nth_at_contextual_kw(n, T![decreases])
-        || p.nth_at_contextual_kw(n, T![invariant])
+    p.nth_at_contextual_kw(n, REQUIRES_KW)
+        || p.nth_at_contextual_kw(n, RECOMMENDS_KW)
+        || p.nth_at_contextual_kw(n, ENSURES_KW)
+        || p.nth_at_contextual_kw(n, DECREASES_KW)
+        || p.nth_at_contextual_kw(n, INVARIANT_KW)
+}
+
+/// After a predicate, a trailing comma may introduce another predicate whose
+/// type happens to be named `requires`, e.g. `where T: Copy, requires<T>: Clone`.
+pub(super) fn clause_after_predicate<S: Sink>(p: &Parser<'_, S>, comma: bool) -> bool {
+    if !at_clause_kw(p, 0) {
+        return false;
+    }
+    !comma || follows_clause_keyword(p)
+}
+
+/// A contextual clause keyword may itself name a type in a where predicate.
+pub(super) fn follows_clause_keyword<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if matches!(p.nth(1), COLON | L_ANGLE) {
+        return false;
+    }
+    // Only the colon after the group distinguishes a type macro
+    // (`requires!(T): Clone`) from a negation (`requires !(x > 0)`).
+    if p.nth(1) != BANG || !matches!(p.nth(2), L_PAREN | L_BRACK | L_CURLY) {
+        return true;
+    }
+    let mut depth = 1usize;
+    let mut offset = 3usize;
+    while depth != 0 {
+        let kind = p.peek_kind(offset);
+        if kind == EOF {
+            return true;
+        }
+        if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
+            depth += 1;
+        } else if matches!(kind, R_PAREN | R_BRACK | R_CURLY) {
+            depth -= 1;
+        }
+        offset += 1;
+    }
+    p.peek_kind(offset) != COLON
 }
 
 /// The comma-separated expressions of a clause, up to the next clause or the body.
-fn expr_list<S: Sink>(p: &mut Parser<'_, S>) {
-    while !at_clause_boundary(p) {
+fn expr_list<S: Sink>(p: &mut Parser<'_, S>, angles: &mut ClauseAngles) {
+    if at_clause_end(p) {
+        p.error("expected a contract expression");
+        return;
+    }
+    loop {
         expressions::expr_no_struct(p);
-        if !p.eat(T![,]) {
+        if !p.eat(COMMA) || at_clause_end(p) || starts_next_clause(p, angles) {
             break;
         }
     }
 }
 
 /// One clause: its keyword, then its expressions.
-fn clause<S: Sink>(p: &mut Parser<'_, S>, kw: SyntaxKind) {
+fn clause<S: Sink>(p: &mut Parser<'_, S>, kw: SyntaxKind, angles: &mut ClauseAngles) {
     let m = p.start();
     p.bump_remap(kw);
     // Clauses are part of the signature: parsed in full in an outline too.
-    p.in_full(expr_list);
+    p.in_full(|p| expr_list(p, angles));
     m.complete(p, SPEC_CLAUSE);
 }
 
 /// A function's clauses, between its where clause and its body.
 pub(super) fn fn_clauses<S: Sink>(p: &mut Parser<'_, S>) {
-    for kw in [T![requires], T![recommends], T![ensures], T![decreases]] {
+    let mut angles = ClauseAngles::default();
+    for kw in [REQUIRES_KW, RECOMMENDS_KW, ENSURES_KW, DECREASES_KW] {
         if p.at_contextual_kw(kw) {
-            clause(p, kw);
+            clause(p, kw, &mut angles);
         }
     }
     if at_clause_kw(p, 0) {
@@ -66,7 +192,7 @@ pub(super) fn fn_clauses<S: Sink>(p: &mut Parser<'_, S>) {
         let m = p.start();
         p.error("expected the function's body: clauses come in the order `requires`, `recommends`, `ensures`, `decreases`, each once");
         while let Some(kw) = clause_kw(p) {
-            clause(p, kw);
+            clause(p, kw, &mut angles);
         }
         m.complete(p, ERROR);
     }
@@ -74,26 +200,27 @@ pub(super) fn fn_clauses<S: Sink>(p: &mut Parser<'_, S>) {
 
 /// A loop's clauses, between its head and its body, in any order, as Verus takes them.
 pub(super) fn loop_clauses<S: Sink>(p: &mut Parser<'_, S>) {
+    let mut angles = ClauseAngles::default();
     loop {
-        let kw = if p.at_contextual_kw(T![invariant]) {
-            T![invariant]
-        } else if p.at_contextual_kw(T![ensures]) {
-            T![ensures]
-        } else if p.at_contextual_kw(T![decreases]) {
-            T![decreases]
+        let kw = if p.at_contextual_kw(INVARIANT_KW) {
+            INVARIANT_KW
+        } else if p.at_contextual_kw(ENSURES_KW) {
+            ENSURES_KW
+        } else if p.at_contextual_kw(DECREASES_KW) {
+            DECREASES_KW
         } else {
             break;
         };
-        clause(p, kw);
+        clause(p, kw, &mut angles);
     }
 }
 
 /// Optional inline refinement predicate (`where <expr>`) on a delimited parameter
 /// (`x: T where <expr>`) or named return type (`-> (r: T where <expr>)`).
 pub(super) fn opt_refinement_clause<S: Sink>(p: &mut Parser<'_, S>) {
-    if p.at(T![where]) {
+    if p.at(WHERE_KW) {
         let c = p.start();
-        p.bump(T![where]);
+        p.bump(WHERE_KW);
         p.in_full(expressions::expr_no_struct);
         c.complete(p, SPEC_CLAUSE);
     }
@@ -102,24 +229,46 @@ pub(super) fn opt_refinement_clause<S: Sink>(p: &mut Parser<'_, S>) {
 /// `-> (name: Type)` or `-> (name: Type where <expr>)`: a function's return type with a name for
 /// its `ensures` and optional inline refinement predicate.
 fn at_named_ret_type<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(T!['(']) && p.nth_at(1, IDENT) && p.nth_at(2, T![:]) && !p.nth_at(2, T![::])
+    p.at(L_PAREN) && p.nth_at(1, IDENT) && p.nth_at(2, COLON) && !p.nth_at(2, COLON2)
+}
+
+/// Preserve a type item following an incomplete signature. A metatype return
+/// may instead introduce a contract such as `-> type ensures <T as Tr>::OK`.
+pub(super) fn at_type_item<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !p.at(TYPE_KW) {
+        return false;
+    }
+    if !p.nth_at(1, IDENT) {
+        return p.nth_at(1, CONST_KW);
+    }
+    if at_clause_kw(p, 1)
+        && (p.nth_at(2, COLON2)
+            || (p.nth_at(2, L_ANGLE) && qualified_clause_path(p, 2, &mut ClauseAngles::default())))
+    {
+        return false;
+    }
+    matches!(p.nth(2), EQ | L_ANGLE | SEMICOLON | COLON | WHERE_KW)
 }
 
 /// A function's return type, named or not. The name is looked for after `->` is bumped: the
 /// parser's positions count raw tokens, and `->` is two of them (`-`, `>`).
 pub(super) fn fn_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-    if !p.at(T![->]) {
+    if !p.at(THIN_ARROW) {
         return false;
     }
     let m = p.start();
-    p.bump(T![->]);
+    p.bump(THIN_ARROW);
     if at_named_ret_type(p) {
-        p.bump(T!['(']);
+        p.bump(L_PAREN);
         patterns::pattern(p);
-        p.expect(T![:]);
+        p.expect_token(COLON);
         types::type_no_bounds(p);
         opt_refinement_clause(p);
-        p.expect(T![')']);
+        p.expect_token(R_PAREN);
+    } else if at_type_item(p) {
+        // Leave a following type item for its enclosing item list. In particular,
+        // `-> type {` starts a body, while `-> type Foo =` is missing a return type.
+        p.error("expected type");
     } else {
         p.with_ret_type(types::type_no_bounds);
     }

@@ -7,7 +7,8 @@ use blaze_text::{Put, Show, Writes};
 
 /// Reserves a compact scratch buffer, translating allocator errors for the solver.
 pub(crate) fn alloc_vec<T>(cap: usize) -> Result<CompactVec<T>, FormalError> using alloc: Alloc<'_> {
-    CompactVec::try_with_capacity(cap).map_err(|_| FormalError::AllocFailure)
+    // Reserve at most one maximum-size octagon matrix. Larger worklists grow fallibly.
+    CompactVec::try_with_capacity(cap.min(1 << 20)).map_err(|_| FormalError::AllocFailure)
 }
 
 /// Content-addressed 32-byte BLAKE3 seal attached to every Rule-74 proof token.

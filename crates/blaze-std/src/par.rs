@@ -38,7 +38,7 @@
 //!   the chunks run on the pool's workers. Each left half is a task that cuts its own half in
 //!   a scope of its own (a scope is its thread's), so the tree of halves is a tree of scopes.
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use core::{
     convert::Infallible,
     fmt,
@@ -231,7 +231,8 @@ pub fn for_each_weighted<D: Split + Send>(
     }
     // Partition `data` into contiguous weighted slices, then sort heaviest-first (LPT) so long
     // runs start immediately. Uses `cx.frame()` so scratch dies with the task.
-    let mut chunks: Vec<(u64, Option<D>), &blaze_mem::Frame> = Vec::new_in(cx.frame());
+    let alloc = Alloc::of(cx.frame());
+    let mut chunks = LinearGuard::new(Vec::<(u64, Option<D>)>::new(), move |v| v.drop_with(alloc));
     let mut rest = data;
     let mut i = 0usize;
     while i < len {
@@ -247,11 +248,11 @@ pub fn for_each_weighted<D: Split + Send>(
         }
         let (head, tail) = rest.split(take);
         rest = tail;
-        chunks.push((sum, Some(head)));
+        with alloc = alloc { chunks.push((sum, Some(head))); }
         i += take;
     }
     // Longest processing time first; ties keep original order (deterministic).
-    chunks.sort_by(|a, b| b.0.cmp(&a.0));
+    chunks.as_mut_slice().sort_by(|a, b| b.0.cmp(&a.0));
     run_chunks(cx, scope, chunks.as_mut_slice(), scratch, &work)
 }
 
@@ -311,7 +312,7 @@ pub fn for_each_dynamic<T: Sync>(
         cx.check().map_err(ParError::Stopped)?;
         return Ok(());
     }
-    let workers = (scope.workers() as usize).max(1).min(len.div_ceil(min_grain.get()));
+    let workers = usize::try_from(scope.workers()).unwrap_or(usize::MAX).max(1).min(crate::chunks_for(len, min_grain.get()));
     let next = AtomicUsize::new(0);
     let min_g = min_grain.get();
     let run_worker = |wcx: &Cx| -> Result<(), ParError> {
@@ -322,12 +323,13 @@ pub fn for_each_dynamic<T: Sync>(
                 return Ok(());
             }
             let remaining = len - cur;
-            let take = (remaining / (workers * 2)).max(min_g).min(remaining);
-            let start = next.fetch_add(take, Ordering::AcqRel);
-            if start >= len {
-                return Ok(());
+            let take = (remaining / workers / 2).max(min_g).min(remaining);
+            // Claim only the range measured above. A stale fetch_add could wrap the cursor.
+            let start = cur;
+            let end = cur + take;
+            if next.compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                continue;
             }
-            let end = (start + take).min(len);
             work(wcx, start, &items[start..end]);
         }
     };
@@ -406,7 +408,8 @@ fn dispatch_groups<G: Send>(
         _ => {
             let mid = groups.len() / 2;
             let (left, right) = groups.split_at_mut(mid);
-            let target_cluster = (base as u32) % cluster_count;
+            // Reduce before narrowing so large group indices keep their cluster.
+            let target_cluster = crate::int::Cast::<usize, u32>::truncate(base % crate::int::idx(cluster_count));
             let task = scope.may_overlap_in_group(target_cluster, "bstd.par.by_group", scratch, move |wcx| {
                 let res = match wcx.scope_with(|inner| dispatch_groups(wcx, inner, left, base, cluster_count, scratch, work)) {
                     Ok(res) => res,
@@ -444,7 +447,7 @@ where
     J: Fn(R, R) -> R + Sync,
 {
     let items = ops.grain.items.get();
-    let chunks = len.div_ceil(items);
+    let chunks = crate::chunks_for(len, items);
     if chunks <= 1 {
         cx.check().map_err(ParError::Stopped)?;
         return Ok((ops.fold)((ops.identity)(), data));
@@ -454,33 +457,32 @@ where
     // Which half runs first: under `Inline` one after the other, so the simulation draws it, and
     // a native world takes the left; a pool runs them at once.
     let right_first = cx.io().with_sim(|sim| sim.rng().coin()).unwrap_or(false);
-    let mut right = Some(right);
-    let mut ran_right = None;
-    if right_first && let Some(right) = right.take() {
-        ran_right = Some(cut(cx, scope, right, len - at, ops));
-    }
     // The left half's task cuts its own half in a scope of its own: a scope is its thread's
     // (not `Sync`), so the task, which may run on another worker, cannot spawn on `scope`.
-    let task = scope.may_overlap("bstd.par", ops.grain.scratch, move |cx| {
+    let spawn_left = || scope.may_overlap("bstd.par", ops.grain.scratch, move |cx| {
         let left = match cx.scope_with(|inner| cut(cx, inner, left, at, ops)) {
             Ok(left) => left,
             Err(failed) => Err(ParError::Task(failed)),
         };
         Ok::<_, Infallible>(left)
     });
-    if let Some(right) = right.take() {
-        ran_right = Some(cut(cx, scope, right, len - at, ops));
-    }
+    let (task, right) = if right_first {
+        let result = cut(cx, scope, right, len - at, ops);
+        (spawn_left(), result)
+    } else {
+        let task = spawn_left();
+        (task, cut(cx, scope, right, len - at, ops))
+    };
     let left = match task.join(cx) {
         Ok(left) => left,
         Err(failed) => Err(ParError::Task(failed)),
     };
-    let right = ran_right.expect("bstd::par: the right half ran, before or after the left");
     let (left, right) = (left?, right?);
-    Ok(match (cx.plant(), right_first) {
-        // The planted bug: joined in the order they ran.
-        (Plant::ParJoinsInRunOrder, true) => (ops.join)(right, left),
-        _ => (ops.join)(left, right),
+    // The planted bug: joined in the order they ran.
+    Ok(if right_first && matches!(cx.plant(), Plant::ParJoinsInRunOrder) {
+        (ops.join)(right, left)
+    } else {
+        (ops.join)(left, right)
     })
 }
 
@@ -491,7 +493,7 @@ where
 pub fn balanced_grain(len: usize, workers: NonZeroU32, min_grain: usize) -> usize {
     let w = usize::try_from(workers.get()).unwrap_or(1).max(1);
     let target_leaves = w.saturating_mul(4).min(512).max(1);
-    len.div_ceil(target_leaves).max(min_grain.max(1))
+    crate::chunks_for(len, target_leaves).max(min_grain.max(1))
 }
 
 /// Shared immutable dispatch parameters for statically unrolled binary-tree mutable-slice
@@ -745,7 +747,7 @@ where
     }
     let min_g = min_grain.max(1);
     let max_w = usize::try_from(workers.get()).unwrap_or(1).max(1);
-    let effective_workers = max_w.min(len.div_ceil(min_g)).max(1);
+    let effective_workers = max_w.min(crate::chunks_for(len, min_g)).max(1);
     if effective_workers <= 1 || len <= min_g {
         let mut state = init()?;
         return work(cx, 0..len, &mut state);
@@ -766,11 +768,12 @@ where
             }
             let remaining = len - cur;
             let take = (remaining / divisor).max(min_g).min(remaining);
-            let start = next.fetch_add(take, Ordering::AcqRel);
-            if start >= len {
-                return Ok(());
+            // Claim only the range measured above. A stale fetch_add could wrap the cursor.
+            let start = cur;
+            let end = cur + take;
+            if next.compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                continue;
             }
-            let end = start.saturating_add(take).min(len);
             if let Err(err) = work(wcx, start..end, &mut state) {
                 failed.store(true, Ordering::Release);
                 return Err(err);
@@ -807,7 +810,7 @@ mod unified_fanout_tests {
         Boom(usize),
     }
 
-    crate::enum_from!(TestErr { Task(TaskError) });
+    blaze_own::enum_from!(TestErr { Task(TaskError) });
 
     fn nz32(n: u32) -> NonZeroU32 {
         match NonZeroU32::new(n) {

@@ -130,7 +130,7 @@ use core::{
 use blaze_core::wait::{Clock, Deadline};
 use blaze_int::Int as _;
 use blaze_mem::Frame;
-use blaze_own::Arc;
+use blaze_own::{Alloc, Arc, DropWith, Erased, LinearGuard, cap};
 
 use crate::{
     Plant, Stopped,
@@ -367,7 +367,10 @@ impl Live {
     #[track_caller]
     fn prepare<T>(&self, name: &'static str, scratch: usize) -> Result<(u32, Frame), Task<'_, T>> {
         self.last.set(name);
-        let index = self.placed.get() + 1;
+        let Some(index) = self.placed.get().checked_add(1) else {
+            let error = self.fail(u32::MAX, name, TaskWhy::Failed("scope exhausted its task indices".to_owned()));
+            return Err(Scope::handle(name, Held::Ended(Err(error))));
+        };
         self.placed.set(index);
         match Frame::with_reserve(scratch, blaze_mem::Tag::Frames) {
             Ok(frame) => Ok((index, frame)),
@@ -497,9 +500,7 @@ impl Live {
             Ok(prepared) => prepared,
             Err(failed) => return failed,
         };
-        if let (Some(pool), Some(tally)) = (self.cx.pool(), &self.shared)
-            && self.workers() > 1
-        {
+        if let (Some(pool), Some(tally), true) = (self.cx.pool(), &self.shared, self.workers() > 1) {
             let (queued, job) = self.pool_job(tally, name, index, frame, Start::Open, task);
             let here = self.cx.here();
             let spawned = match group {
@@ -582,7 +583,13 @@ fn outlast_now(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: D
     match waited {
         Ok(true) => return,
         Ok(false) => {}
-        Err(why) => panic!("bstd::task {task} of a scope in {}: the join's park failed: {why}", cx.name()),
+        // Unwinding could release a frame still borrowed by a worker. Record the failure
+        // and drain through the same cancellation and grace period as a deadline.
+        Err(why) => tally.record_failure(u32::MAX, TaskError {
+            scope: cx.name(),
+            task,
+            why: TaskWhy::Failed(alloc::format!("the join's park failed: {why}")),
+        }),
     }
     tally.cancel();
     let clock = *pool.clock();
@@ -720,99 +727,6 @@ impl<T> Drop for Pending<T> {
     }
 }
 
-// Both scope policies expose the same operations on Live. Keep their policy-specific docs at the call sites.
-macro_rules! scope_methods {
-    (
-        $(#[$may_overlap:meta])* may_overlap;
-        $(#[$groups:meta])* groups;
-        $(#[$may_overlap_in_group:meta])* may_overlap_in_group;
-        $(#[$must_overlap:meta])* must_overlap;
-        $(#[$workers:meta])* workers;
-        $(#[$narrow_workers:meta])* narrow_workers;
-        $(#[$cancel:meta])* cancel;
-        $(#[$cx:meta])* cx;
-        $(#[$running:meta])* running;
-    ) => {
-        $(#[$may_overlap])*
-        #[track_caller]
-        pub fn may_overlap<T: Send, E: fmt::Display>(
-            &self,
-            name: &'static str,
-            scratch: usize,
-            task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-        ) -> Task<'_, T> {
-            self.live.may_overlap(name, scratch, task)
-        }
-
-        $(#[$groups])*
-        pub fn groups(&self) -> u32 {
-            self.live.groups()
-        }
-
-        $(#[$may_overlap_in_group])*
-        #[track_caller]
-        pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
-            &self,
-            group: u32,
-            name: &'static str,
-            scratch: usize,
-            task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-        ) -> Task<'_, T> {
-            self.live.spawn_optional(Some(group), name, scratch, task)
-        }
-
-        $(#[$must_overlap])*
-        #[track_caller]
-        pub fn must_overlap<T: Send, E: fmt::Display>(
-            &self,
-            name: &'static str,
-            scratch: usize,
-            task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-        ) -> Result<Task<'_, T>, NoParallelism> {
-            self.live.must_overlap(name, scratch, task)
-        }
-
-        $(#[$workers])*
-        #[blaze::nopanic]
-        #[blaze::noalloc]
-        #[blaze::nonblocking]
-        pub fn workers(&self) -> u32 {
-            self.live.workers()
-        }
-
-        $(#[$narrow_workers])*
-        #[blaze::nopanic]
-        #[blaze::noalloc]
-        #[blaze::nonblocking]
-        pub fn narrow_workers(&self, most: NonZeroU32, class: Class) {
-            self.live.narrow_workers(most, class);
-        }
-
-        $(#[$cancel])*
-        #[blaze::noalloc]
-        #[blaze::nonblocking]
-        pub fn cancel(&self) {
-            self.live.cancel();
-        }
-
-        $(#[$cx])*
-        #[blaze::nopanic]
-        #[blaze::noalloc]
-        #[blaze::nonblocking]
-        pub fn cx(&self) -> &Cx {
-            &self.live.cx
-        }
-
-        $(#[$running])*
-        #[blaze::nopanic]
-        #[blaze::noalloc]
-        #[blaze::nonblocking]
-        pub fn running(&self) -> usize {
-            self.live.running()
-        }
-    };
-}
-
 impl<'p> Scope<'p> {
     /// The scope whose context is `cx`, from [`Cx::scope`].
     #[track_caller]
@@ -837,73 +751,122 @@ impl<'p> Scope<'p> {
         }
     }
 
-    scope_methods! {
-        /// Runs `task` as the task `name` of this scope, which may overlap what follows it or not:
-        /// the code must be correct either way (the module's doc). With no worker free it runs
-        /// inline, now, to completion: always under `Inline`, so siblings run in spawn order. An
-        /// error it returns, or a panic, cancels the scope: the next wait of each task after it
-        /// ends with [`Stopped::Cancelled`], and the scope fails with the first. A `Task` value of
-        /// a process's exit is never made: the exit unwinds on.
-        ///
-        /// `scratch` is the most bytes the task's frame (`cx.frame()`) hands out: an allocation
-        /// past it is the task's [`Stopped::OutOfMemory`], naming the task. It is reserved as
-        /// address space here and committed as it is used.
-        ///
-        /// Under `Threads` the task is queued (its spawner's worker's own queue, or an injection
-        /// queue from outside the pool) and runs on whichever worker starts it, or on its joiner if
-        /// none has; it runs inline as under `Inline` when the scope is narrowed to one worker or
-        /// the queue is full (a bound of [`threads::DEQUE`] per worker and [`threads::INJECT`] per
-        /// group: a spawn never waits for room and never grows a queue). The closure and its result
-        /// are `Send` in every layout, so code proven under `Inline` runs unchanged on the pool.
-        may_overlap;
+    /// Runs `task` as the task `name` of this scope, which may overlap what follows it or not:
+    /// the code must be correct either way (the module's doc). With no worker free it runs
+    /// inline, now, to completion: always under `Inline`, so siblings run in spawn order. An
+    /// error it returns, or a panic, cancels the scope: the next wait of each task after it
+    /// ends with [`Stopped::Cancelled`], and the scope fails with the first. A `Task` value of
+    /// a process's exit is never made: the exit unwinds on.
+    ///
+    /// `scratch` is the most bytes the task's frame (`cx.frame()`) hands out: an allocation
+    /// past it is the task's [`Stopped::OutOfMemory`], naming the task. It is reserved as
+    /// address space here and committed as it is used.
+    ///
+    /// Under `Threads` the task is queued (its spawner's worker's own queue, or an injection
+    /// queue from outside the pool) and runs on whichever worker starts it, or on its joiner if
+    /// none has; it runs inline as under `Inline` when the scope is narrowed to one worker or
+    /// the queue is full (a bound of [`threads::DEQUE`] per worker and [`threads::INJECT`] per
+    /// group: a spawn never waits for room and never grows a queue). The closure and its result
+    /// are `Send` in every layout, so code proven under `Inline` runs unchanged on the pool.
+    #[track_caller]
+    pub fn may_overlap<T: Send, E: fmt::Display>(
+        &self,
+        name: &'static str,
+        scratch: usize,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+    ) -> Task<'_, T> {
+        self.live.may_overlap(name, scratch, task)
+    }
 
-        /// How many L3-cache / core-class worker groups this scope's pool has (1 under `Inline` or
-        /// when narrowed to a single worker). Used by [`crate::par::by_group`] to keep related work
-        /// (e.g. a crate or module shard) hot inside one L3 cache cluster.
-        groups;
+    /// How many L3-cache / core-class worker groups this scope's pool has (1 under `Inline` or
+    /// when narrowed to a single worker). Used by [`crate::par::by_group`] to keep related work
+    /// (e.g. a crate or module shard) hot inside one L3 cache cluster.
+    pub fn groups(&self) -> u32 {
+        self.live.groups()
+    }
 
-        /// Like [`Scope::may_overlap`], steering the task onto L3-cache `group` (modulo
-        /// [`Scope::groups`]) so the task and any sub-tasks it spawns stay warm inside one L3/CCX
-        /// cluster on multi-cluster CPUs (EPYC, Graviton, Apple Silicon).
-        may_overlap_in_group;
+    /// Like [`Scope::may_overlap`], steering the task onto L3-cache `group` (modulo
+    /// [`Scope::groups`]) so the task and any sub-tasks it spawns stay warm inside one L3/CCX
+    /// cluster on multi-cluster CPUs (EPYC, Graviton, Apple Silicon).
+    #[track_caller]
+    pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
+        &self,
+        group: u32,
+        name: &'static str,
+        scratch: usize,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+    ) -> Task<'_, T> {
+        self.live.spawn_optional(Some(group), name, scratch, task)
+    }
 
-        /// Runs `task` as the task `name` of this scope, at the same time as what follows it: for
-        /// code that is correct only if both make progress at once (the module's doc). Where the
-        /// scope has fewer than the two workers that needs ([`Scope::workers`]), the task does not
-        /// run, no frame is made for it, nothing waits, and the answer is [`NoParallelism`]; the
-        /// scope is not failed by it, so the caller says what follows (usually `?`). Always so
-        /// under `Inline`, which has one worker. `scratch` is the task's frame, as
-        /// [`Scope::may_overlap`]'s.
-        ///
-        /// Under `Threads` the task is handed to a worker that is idle now (searching or parked),
-        /// its spawner's group first, which starts it before anything else. It is refused the
-        /// same way when no worker is idle at that moment, or when the scope already has
-        /// `workers - 1` tasks out (its budget, the spawner being one): a spawn never waits for a
-        /// worker.
-        must_overlap;
+    /// Runs `task` as the task `name` of this scope, at the same time as what follows it: for
+    /// code that is correct only if both make progress at once (the module's doc). Where the
+    /// scope has fewer than the two workers that needs ([`Scope::workers`]), the task does not
+    /// run, no frame is made for it, nothing waits, and the answer is [`NoParallelism`]; the
+    /// scope is not failed by it, so the caller says what follows (usually `?`). Always so
+    /// under `Inline`, which has one worker. `scratch` is the task's frame, as
+    /// [`Scope::may_overlap`]'s.
+    ///
+    /// Under `Threads` the task is handed to a worker that is idle now (searching or parked),
+    /// its spawner's group first, which starts it before anything else. It is refused the
+    /// same way when no worker is idle at that moment, or when the scope already has
+    /// `workers - 1` tasks out (its budget, the spawner being one): a spawn never waits for a
+    /// worker.
+    #[track_caller]
+    pub fn must_overlap<T: Send, E: fmt::Display>(
+        &self,
+        name: &'static str,
+        scratch: usize,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+    ) -> Result<Task<'_, T>, NoParallelism> {
+        self.live.must_overlap(name, scratch, task)
+    }
 
-        /// How many of its tasks the scope runs at once: the layout's [`Layout::workers`], narrowed
-        /// by [`Scope::narrow_workers`]. One under `Inline`.
-        workers;
+    /// How many of its tasks the scope runs at once: the layout's [`Layout::workers`], narrowed
+    /// by [`Scope::narrow_workers`]. One under `Inline`.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn workers(&self) -> u32 {
+        self.live.workers()
+    }
 
-        /// Lets the scope run at most `most` of its tasks at once from now on, as `class`; both
-        /// only narrow. A scope narrowed to one runs as the one-thread executor does: every
-        /// [`Scope::may_overlap`] inline and in order, every [`Scope::must_overlap`] refused. A
-        /// scope narrowed to [`Class::Background`] queues its tasks, and the scopes in them, on the
-        /// pool's background queues: on a background worker (macOS: an efficiency core, at utility
-        /// QoS), or on a foreground worker only when it sees no foreground work.
-        narrow_workers;
+    /// Lets the scope run at most `most` of its tasks at once from now on, as `class`; both
+    /// only narrow. A scope narrowed to one runs as the one-thread executor does: every
+    /// [`Scope::may_overlap`] inline and in order, every [`Scope::must_overlap`] refused. A
+    /// scope narrowed to [`Class::Background`] queues its tasks, and the scopes in them, on the
+    /// pool's background queues: on a background worker (macOS: an efficiency core, at utility
+    /// QoS), or on a foreground worker only when it sees no foreground work.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn narrow_workers(&self, most: NonZeroU32, class: Class) {
+        self.live.narrow_workers(most, class);
+    }
 
-        /// Cancels the scope: the next wait of each task under it ends with
-        /// [`Stopped::Cancelled`].
-        cancel;
+    /// Cancels the scope: the next wait of each task under it ends with
+    /// [`Stopped::Cancelled`].
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn cancel(&self) {
+        self.live.cancel();
+    }
 
-        /// The scope's own context.
-        cx;
+    /// The scope's own context.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn cx(&self) -> &Cx {
+        &self.live.cx
+    }
 
-        /// How many of its tasks are running (or, under `Threads`, queued) now: none, under
-        /// `Inline`, outside a task.
-        running;
+    /// How many of its tasks are running (or, under `Threads`, queued) now: none, under
+    /// `Inline`, outside a task.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn running(&self) -> usize {
+        self.live.running()
     }
 
     /// The scope finished: once each of its tasks has ended (waited for until `cx`'s
@@ -941,49 +904,102 @@ impl<'p> SupervisorScope<'p> {
         }
     }
 
-    scope_methods! {
-        /// Spawns `task` inside this supervisor scope. An error or panic in `task` is captured on its
-        /// [`Task::join`] result WITHOUT cancelling healthy sibling tasks.
-        may_overlap;
+    /// Spawns `task` inside this supervisor scope. An error or panic in `task` is captured on its
+    /// [`Task::join`] result WITHOUT cancelling healthy sibling tasks.
+    #[track_caller]
+    pub fn may_overlap<T: Send, E: fmt::Display>(
+        &self,
+        name: &'static str,
+        scratch: usize,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+    ) -> Task<'_, T> {
+        self.live.may_overlap(name, scratch, task)
+    }
 
-        /// How many L3-cache / core-class worker groups this supervisor scope's pool has.
-        groups;
+    /// How many L3-cache / core-class worker groups this supervisor scope's pool has.
+    pub fn groups(&self) -> u32 {
+        self.live.groups()
+    }
 
-        /// Like [`SupervisorScope::may_overlap`], steering the task onto L3-cache `group`.
-        may_overlap_in_group;
+    /// Like [`SupervisorScope::may_overlap`], steering the task onto L3-cache `group`.
+    #[track_caller]
+    pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
+        &self,
+        group: u32,
+        name: &'static str,
+        scratch: usize,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+    ) -> Task<'_, T> {
+        self.live.spawn_optional(Some(group), name, scratch, task)
+    }
 
-        /// Runs `task` concurrently beside its spawner inside this supervisor scope, isolating its
-        /// failure from siblings.
-        must_overlap;
+    /// Runs `task` concurrently beside its spawner inside this supervisor scope, isolating its
+    /// failure from siblings.
+    #[track_caller]
+    pub fn must_overlap<T: Send, E: fmt::Display>(
+        &self,
+        name: &'static str,
+        scratch: usize,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+    ) -> Result<Task<'_, T>, NoParallelism> {
+        self.live.must_overlap(name, scratch, task)
+    }
 
-        /// How many of its tasks the supervisor scope runs at once.
-        workers;
+    /// How many of its tasks the supervisor scope runs at once.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn workers(&self) -> u32 {
+        self.live.workers()
+    }
 
-        /// Narrows the supervisor scope's worker concurrency and queue class.
-        narrow_workers;
+    /// Narrows the supervisor scope's worker concurrency and queue class.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn narrow_workers(&self, most: NonZeroU32, class: Class) {
+        self.live.narrow_workers(most, class);
+    }
 
-        /// Cooperatively cancels this supervisor scope and all of its children (without cancelling
-        /// the enclosing parent context).
-        cancel;
+    /// Cooperatively cancels this supervisor scope and all of its children (without cancelling
+    /// the enclosing parent context).
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn cancel(&self) {
+        self.live.cancel();
+    }
 
-        /// The supervisor scope's own context.
-        cx;
+    /// The supervisor scope's own context.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn cx(&self) -> &Cx {
+        &self.live.cx
+    }
 
-        /// How many of its tasks are currently running or queued.
-        running;
+    /// How many of its tasks are currently running or queued.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn running(&self) -> usize {
+        self.live.running()
     }
 
     /// Waits for every child task in this supervisor scope to finish and run cleanup.
     ///
     /// Returns `Ok(())` once all children have settled (individual child errors/panics were
     /// captured on their [`Task::join`] handles), or `Err(TaskError { why: TaskWhy::Unended, .. })`
-    /// if tasks remained unended when the wait stopped.
+    /// if tasks remained unended when the wait stopped. A failure to park the joining
+    /// thread is reported after draining the children, even if every child succeeded.
     #[blaze::consumes]
     pub fn join(mut self, cx: &Cx) -> Result<(), TaskError> {
         self.unfinished.finished();
         self.live.armed = false;
         match self.live.settle(cx.deadline()) {
-            Settled::All => Ok(()),
+            Settled::All => match self.live.take_failed() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
             Settled::Left { running, stopped } => Err(TaskError {
                 scope: self.live.cx.name(),
                 task: self.live.last.get(),
@@ -1042,24 +1058,23 @@ impl Drop for RaceFinishGuard<'_> {
 /// cancels all siblings, waits for every spawned task to finish cleanup, and returns the failure
 /// of the lowest input index (`TaskError`).
 #[track_caller]
-pub fn join_all<T, E, F, I, A>(
+pub fn join_all<T, E, F, I>(
     cx: &Cx,
     scratch: usize,
-    alloc: A,
     tasks: I,
-) -> Result<blaze_own::Vec<T, A>, TaskError>
+) -> Result<cap::Vec<T>, TaskError>
+using alloc: Alloc<'_>
 where
     T: Send,
     E: fmt::Display,
     F: FnOnce(&Cx) -> Result<T, E> + Send,
     I: IntoIterator<Item = (&'static str, F)>,
     I::IntoIter: ExactSizeIterator,
-    A: core::alloc::Allocator + Clone,
 {
     let iter = tasks.into_iter();
     let count = iter.len();
     if count == 0 {
-        return Ok(blaze_own::Vec::new_in(alloc));
+        return Ok(cap::Vec::new());
     }
     let count_u32 = count.narrow::<u32>().map_err(|err| TaskError {
         scope: cx.name(),
@@ -1067,12 +1082,12 @@ where
         why: TaskWhy::Failed(err.to_string()),
     })?;
 
-    let mut slots: blaze_own::Vec<Option<T>, A> = blaze_own::Vec::new_in(alloc.clone());
-    if slots.try_reserve(count).is_err() {
+    let mut slots = LinearGuard::new(cap::Vec::<Option<T>>::new(), move |v| v.drop_with(alloc));
+    if let Err(error) = slots.try_reserve(count) {
         return Err(TaskError {
             scope: cx.name(),
             task: "join_all",
-            why: TaskWhy::OutOfMemory(Stopped::OutOfMemory { arena: cx.name(), asked: count }),
+            why: TaskWhy::OutOfMemory(crate::mem::scratch_oom(error, cx.name())),
         });
     }
     for _ in 0..count {
@@ -1080,7 +1095,7 @@ where
     }
 
     let scope = cx.scope();
-    let mut batch = match scope.batch::<T, A>(count_u32, alloc.clone()) {
+    let mut batch = match scope.batch::<T, _>(count_u32, alloc) {
         Ok(batch) => batch,
         Err(err) => {
             scope.join(cx)?;
@@ -1108,7 +1123,7 @@ where
     let mut first_err: Option<(u32, TaskError)> = None;
     batch.join_each(cx, |joined| match joined.result {
         Ok(val) => {
-            if let Some(slot) = slots.get_mut(joined.index.widen_to::<usize>()) {
+            if let Some(slot) = slots.as_mut_slice().get_mut(joined.index.widen_to::<usize>()) {
                 *slot = Some(val);
             }
         }
@@ -1128,16 +1143,16 @@ where
         return Err(err);
     }
 
-    let mut out: blaze_own::Vec<T, A> = blaze_own::Vec::new_in(alloc);
-    if out.try_reserve(count).is_err() {
+    let mut out = LinearGuard::new(cap::Vec::<T>::new(), move |v| v.drop_with(alloc));
+    if let Err(error) = out.try_reserve(count) {
         return Err(TaskError {
             scope: cx.name(),
             task: "join_all",
-            why: TaskWhy::OutOfMemory(Stopped::OutOfMemory { arena: cx.name(), asked: count }),
+            why: TaskWhy::OutOfMemory(crate::mem::scratch_oom(error, cx.name())),
         });
     }
-    for slot in slots.into_iter() {
-        let Some(val) = slot else {
+    for slot in slots.as_mut_slice() {
+        let Some(val) = slot.take() else {
             return Err(TaskError {
                 scope: cx.name(),
                 task: "join_all",
@@ -1146,7 +1161,7 @@ where
         };
         out.push(val);
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Races 2+ tasks inside a lexical [`SupervisorScope`]: the first task to finish immediately
@@ -1186,17 +1201,22 @@ where
         why: TaskWhy::Failed(err.to_string()),
     })?;
 
-    let mut outcomes: blaze_own::Vec<Option<(&'static str, Result<T, TaskError>)>, A> =
-        blaze_own::Vec::new_in(alloc.clone());
-    if outcomes.try_reserve(count).is_err() {
+    let storage = Erased::new(alloc.clone());
+    let scratch_alloc = storage.handle();
+    let mut outcomes = LinearGuard::new(
+        cap::Vec::<Option<(&'static str, Result<T, TaskError>)>>::new(),
+        move |v| v.drop_with(scratch_alloc),
+    );
+    let reserved = with alloc = scratch_alloc { outcomes.try_reserve(count) };
+    if let Err(error) = reserved {
         return Err(TaskError {
             scope: cx.name(),
             task: "race",
-            why: TaskWhy::OutOfMemory(Stopped::OutOfMemory { arena: cx.name(), asked: count }),
+            why: TaskWhy::OutOfMemory(crate::mem::scratch_oom(error, cx.name())),
         });
     }
     for _ in 0..count {
-        outcomes.push(None);
+        with alloc = scratch_alloc { outcomes.push(None); }
     }
 
     let winner = AtomicU32::new(u32::MAX);
@@ -1259,7 +1279,7 @@ where
         {
             scope.cancel();
         }
-        if let Some(slot) = outcomes.get_mut(joined.index.widen_to::<usize>()) {
+        if let Some(slot) = outcomes.as_mut_slice().get_mut(joined.index.widen_to::<usize>()) {
             *slot = Some((joined.name, joined.result));
         }
     });
@@ -1268,6 +1288,7 @@ where
 
     let win_idx = winner.load(Ordering::Acquire);
     let win_slot = outcomes
+        .as_mut_slice()
         .get_mut(win_idx.widen_to::<usize>())
         .and_then(Option::take);
     match win_slot {

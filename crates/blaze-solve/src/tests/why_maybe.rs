@@ -8,9 +8,9 @@
 //! differently, cannot be decided (rustc's E0282 / E0283); a recursion past the limit is
 //! E0275.
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 
@@ -60,7 +60,7 @@ fn chain(text: &str) -> (Vec<Reached>, Leaf) {
         }
         let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let env = solver.env(&mut tys, &world, &env_cl, &mut reads).map_err(|s| format!("the env: {s:?}"))?;
-        let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+        let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
         let why = solver
             .why_maybe(&mut tys, &mut Stopping(&world), TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
             .map_err(|s| format!("line {}: why_maybe stopped: {s:?}", g.line))?;
@@ -128,13 +128,14 @@ fn two_where_clauses_may_hold() {
 #[test]
 fn the_depth_limit() {
     let (steps, leaf) = chain("case c = why_maybe.rs\ntrait Foo\nimpl<T> Foo for T where Vec<T>: Foo\ngoal u8: Foo => overflow\n");
-    assert!(steps.len() > 2, "the growing chain: {}", steps.len());
+
     // Clause 1: `Vec<T>: Foo`, after the implied `T: Sized`, which holds. At the deepest
     // frame the limit is met by whichever of its goals is entered first there: clause 0,
     // `Vec<..Vec<u8>..>: Sized`, which holds by Rust's rules but cannot be entered at the
     // limit (eval.rs `maybe_cause` follows the first goal still pending, the one that
     // overflowed). So the last step may be clause 0; every step above it is clause 1.
-    let (last, above) = steps[1..].split_last().expect("more than two steps");
+    let [_, above @ .., last] = steps.as_slice() else { panic!("short chain: {steps:?}") };
+    assert!(!above.is_empty(), "the growing chain: {}", steps.len());
     assert!(above.iter().all(|s| matches!(s, Reached::ImplClause { clause: 1, .. })), "each step above the limit the impl's where-clause `Vec<T>: Foo`: {steps:?}");
     assert!(matches!(last, Reached::ImplClause { clause: 0 | 1, .. }), "the step at the limit is one of the impl's two clauses: {steps:?}");
     assert!(matches!(leaf, Leaf::Limit(LimitHit::Depth { .. })), "the recursion limit: {leaf:?}");

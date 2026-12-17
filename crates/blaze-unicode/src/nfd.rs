@@ -37,24 +37,25 @@ enum Parts {
 }
 
 impl Parts {
-    fn of(c: char) -> Parts {
+    fn of(c: char) -> Option<Parts> {
         let cp = u32::from(c);
         if (S_BASE..S_BASE + S_COUNT).contains(&cp) {
             let index = cp - S_BASE;
             let l = L_BASE + index / (V_COUNT * T_COUNT);
             let v = V_BASE + index % (V_COUNT * T_COUNT) / T_COUNT;
-            return match index % T_COUNT {
+            return Some(match index % T_COUNT {
                 0 => Parts::Hangul { jamo: [l, v, 0], len: 2 },
                 t => Parts::Hangul { jamo: [l, v, T_BASE + t], len: 3 },
-            };
+            });
         }
         let at = tables::NFD.partition_point(|&(key, _, _)| key < cp);
         match tables::NFD.get(at) {
             Some(&(key, start, len)) if key == cp => {
                 let start = usize::from(start);
-                Parts::Table(&tables::NFD_CHARS[start..start + usize::from(len)])
+                let end = start.checked_add(usize::from(len))?;
+                tables::NFD_CHARS.get(start..end).map(Parts::Table)
             }
-            _ => Parts::Itself(c),
+            Some(_) | None => Some(Parts::Itself(c)),
         }
     }
 
@@ -66,12 +67,12 @@ impl Parts {
         }
     }
 
-    /// The `i`-th, `i` below [`Parts::len`].
-    fn get(self, i: usize) -> char {
+    /// The `i`-th scalar, if present.
+    fn get(self, i: usize) -> Option<char> {
         match self {
-            Parts::Hangul { jamo, .. } => char::from_u32(jamo[i]).expect("a Hangul jamo"),
-            Parts::Table(parts) => char::from_u32(parts[i]).expect("a decomposition is characters"),
-            Parts::Itself(c) => c,
+            Parts::Hangul { jamo, len } => char::from_u32(*jamo.get(..len)?.get(i)?),
+            Parts::Table(parts) => char::from_u32(*parts.get(i)?),
+            Parts::Itself(c) => (i == 0).then_some(c),
         }
     }
 }
@@ -114,18 +115,16 @@ pub fn nfd_chars(s: &str) -> Nfd<'_> {
 impl Nfd<'_> {
     /// The part at `place` and the place after it; `None` past the last.
     fn part(&self, place: Place) -> Option<(char, Place)> {
-        let c = self.text[place.at..].chars().next()?;
-        let parts = Parts::of(c);
-        let after = match place.part + 1 < parts.len() {
-            true => Place { at: place.at, part: place.part + 1 },
-            false => Place { at: place.at + c.len_utf8(), part: 0 },
+        let c = self.text.get(place.at..)?.chars().next()?;
+        let parts = Parts::of(c)?;
+        let scalar = parts.get(place.part)?;
+        let part = place.part.checked_add(1)?;
+        let after = if part < parts.len() {
+            Place { at: place.at, part }
+        } else {
+            Place { at: place.at.checked_add(c.len_utf8())?, part: 0 }
         };
-        Some((parts.get(place.part), after))
-    }
-
-    /// The part at `place`, which is inside a run this iterator found.
-    fn in_run(&self, place: Place) -> (char, Place) {
-        self.part(place).expect("a run is inside the text")
+        Some((scalar, after))
     }
 }
 
@@ -158,7 +157,7 @@ impl Iterator for Nfd<'_> {
                 State::Run { start, end, class, scan } => {
                     let mut at = scan;
                     while at != end {
-                        let (c, after) = self.in_run(at);
+                        let (c, after) = self.part(at)?;
                         at = after;
                         if combining_class(c) == class {
                             self.state = State::Run { start, end, class, scan: at };
@@ -169,10 +168,10 @@ impl Iterator for Nfd<'_> {
                     let mut higher: Option<u8> = None;
                     let mut at = start;
                     while at != end {
-                        let (c, after) = self.in_run(at);
+                        let (c, after) = self.part(at)?;
                         at = after;
                         let it = combining_class(c);
-                        if it > class && higher.is_none_or(|higher| it < higher) {
+                        if it > class && higher.map_or(true, |higher| it < higher) {
                             higher = Some(it);
                         }
                     }
@@ -190,6 +189,55 @@ impl Iterator for Nfd<'_> {
 /// is never moved in front of it.
 pub fn nfd<E: core::iter::Extend<char>>(s: &str, out: &mut E) {
     out.extend(nfd_chars(s));
+}
+
+fn compose(first: char, second: char) -> Option<char> {
+    let (a, b) = (u32::from(first), u32::from(second));
+    if (L_BASE..L_BASE + 19).contains(&a) && (V_BASE..V_BASE + V_COUNT).contains(&b) {
+        return char::from_u32(S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT);
+    }
+    if (S_BASE..S_BASE + S_COUNT).contains(&a) && (a - S_BASE) % T_COUNT == 0
+        && (T_BASE + 1..T_BASE + T_COUNT).contains(&b)
+    {
+        return char::from_u32(a + (b - T_BASE));
+    }
+    let pairs = crate::composition::PAIRS;
+    let at = pairs.partition_point(|&(x, y, _)| (x, y) < (a, b));
+    let &(x, y, result) = pairs.get(at)?;
+    if (x, y) == (a, b) { char::from_u32(result) } else { None }
+}
+
+/// Compose the output of [`nfd_chars`] in place, returning its NFC prefix.
+/// A retained mark blocks composition with the same or a lower class. A
+/// consumed mark does not block a later composition, including Hangul LV + T.
+pub fn compose_nfd(chars: &mut [char]) -> &[char] {
+    let mut starter: Option<usize> = None;
+    let mut last = 0;
+    let mut written = 0;
+    // Each input emits at most one scalar. At loop entry, written <= read < chars.len()
+    // and any starter is in the already written prefix, strictly before written.
+    let mut read = 0;
+    while let Some(&c) = chars.get(read) {
+        read += 1;
+        let class = combining_class(c);
+        if last == 0 || last < class {
+            if let Some(slot) = starter.and_then(|at| chars.get_mut(at)) {
+                if let Some(composed) = compose(*slot, c) {
+                    *slot = composed;
+                    continue;
+                }
+            }
+        }
+        if class == 0 {
+            starter = Some(written);
+        }
+        last = class;
+        if written < read - 1 {
+            chars.copy_within(read - 1..read, written);
+        }
+        written += 1;
+    }
+    chars.split_at(written).0
 }
 
 /// Whether `a` and `b` are canonically equivalent under Unicode Normalization (UAX #15):

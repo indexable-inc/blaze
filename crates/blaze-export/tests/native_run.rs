@@ -35,7 +35,7 @@
 
 mod common;
 
-use common::guard_bytes;
+use common::{guard, guard_bytes};
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -118,23 +118,25 @@ fn sym(name: &str) -> Symbol {
 fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> RecordBytes<'static> {
     let a = alloc();
     let mut r = Emitted::new_in(a);
-    for &inst in code {
-        r.code.extend_from_slice(&inst.to_le_bytes());
-    }
-    for &(at, target) in sites {
-        let index = r.target(target);
-        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
-        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
-    }
-    for &(at, name) in outside {
-        let index = r.outside(name);
-        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
-        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
-    }
-    if let Some(frame) = frame {
-        r.unwind_frame = Some(frame);
-        for row in rows {
-            r.unwind.push(*row);
+    with alloc = a {
+        for &inst in code {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        for &(at, target) in sites {
+            let index = r.target(target);
+            r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+            r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+        }
+        for &(at, name) in outside {
+            let index = r.outside(name);
+            r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+            r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+        }
+        if let Some(frame) = frame {
+            r.unwind_frame = Some(frame);
+            for row in rows {
+                r.unwind.push(*row);
+            }
         }
     }
     declare(&mut r, &BasicDeclares).unwrap();
@@ -210,7 +212,7 @@ fn compile(source: &str, name: &str, dir: &Path) -> cap::Vec<u8> using alloc: Al
 fn native<'a>(object: &'a [u8], file: &'a str, wanted: Wanted<'a>) -> Image<'a> {
     let a = alloc();
     let inputs = [Input { from: Origin { package: "native-run", file }, bytes: object, kind: InputKind::Object }];
-    let planned = plan(NativePlatform::MacosArm64, &inputs, wanted, FixedState, a).unwrap_or_else(|e| panic!("resolve {file}: {e:?}"));
+    let planned = guard(plan(NativePlatform::MacosArm64, &inputs, wanted, FixedState, a).unwrap_or_else(|e| panic!("resolve {file}: {e:?}")));
     lay(&planned, &inputs, Layout::MACOS_ARM64, a).unwrap_or_else(|e| panic!("lay {file}: {e:?}"))
 }
 
@@ -234,7 +236,7 @@ fn cxx_throw_is_caught_inside_the_native_code() {
     let alloc = alloc();
     let object = with alloc = alloc { compile(THROW_CATCH, "throw_catch", &dir) };
     let libraries = throw_catch_libraries();
-    let image = native(&object, "throw_catch.o", Wanted { roots: THROW_CATCH_ROOTS, rust: &[], libraries: &libraries });
+    let image = guard(native(&object, "throw_catch.o", Wanted { roots: THROW_CATCH_ROOTS, rust: &[], libraries: &libraries }));
     // main: w0 = 42; w0 = native_throw_catch(w0); exit(w0).
     let main = rec(
         &[
@@ -248,7 +250,7 @@ fn cxx_throw_is_caught_inside_the_native_code() {
         Some(Frame::PLAIN),
         &[],
     );
-    let functions = [RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Fast }];
+    let functions = [RecordFunction { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Tier::Fast }];
     let program = RecordsProgramIn {
         name: "native-throw-catch",
         functions: &functions,
@@ -357,13 +359,13 @@ fn run_callback_program(name: &str, without_rows: bool) -> ExitStatus {
     let dir = scratch(name);
     let alloc = alloc();
     let object = with alloc = alloc { compile(CALLS_BACK, "calls_back", &dir) };
-    let mut image = native(&object, "calls_back.o", Wanted { roots: CALLS_BACK_ROOTS, rust: CALLS_BACK_RUST, libraries: &[] });
+    let mut image = guard(native(&object, "calls_back.o", Wanted { roots: CALLS_BACK_ROOTS, rust: CALLS_BACK_RUST, libraries: &[] }));
     if without_rows {
         drop_unwind(&mut image);
     }
     let records = records();
     let names = ["main", "rust_panics", "personality"];
-    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(&records[k]).unwrap(), tier: Tier::Fast });
+    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(records[k].as_slice()).unwrap(), tier: Tier::Fast });
     let exports = [CExport { name: b"rust_panics", symbol: sym("rust_panics") }];
     let program = RecordsProgramIn {
         name,

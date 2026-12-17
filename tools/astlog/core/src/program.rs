@@ -84,9 +84,23 @@ fn parse_match(args: &[Sexpr], line: usize) -> Result<Parsed<Atom>, Error> {
         let message = "match form is (match <lang> \"<query>\")".to_owned();
         return Err(Error::Dsl { line, message });
     };
+    // Native query steps use 16-bit indices, including generated steps for
+    // alternation and repetition. Bound the source before extracting names.
+    if query.len() > 8192 || query.contains('\0') {
+        return Err(Error::Dsl {
+            line,
+            message: "tree-sitter query exceeds 8192 bytes or contains NUL".to_owned(),
+        });
+    }
     let mut captures: Vec<String> = Vec::new();
     for name in capture_names(query) {
         if !captures.iter().any(|seen| seen == name) {
+            if captures.len() >= 128 {
+                return Err(Error::Dsl {
+                    line,
+                    message: "tree-sitter query exceeds 128 capture columns".to_owned(),
+                });
+            }
             captures.push(name.to_owned());
         }
     }
@@ -120,29 +134,29 @@ fn resolve_lang(name: &str, line: usize) -> Result<Lang, Error> {
 /// is validated for real by `tree_sitter::Query::new` at evaluation setup.
 fn capture_names(query: &str) -> Vec<&str> {
     let mut names = Vec::new();
-    let mut rest = query;
     let mut in_string = false;
-    let mut chars = rest.char_indices();
-    while let Some((at, c)) = chars.next() {
+    let mut chars = query.chars();
+    while let Some(c) = chars.next() {
         match c {
             '"' => in_string = !in_string,
             '\\' if in_string => {
                 chars.next();
             }
             ';' if !in_string => {
-                for (_, c) in chars.by_ref() {
+                for c in chars.by_ref() {
                     if c == '\n' {
                         break;
                     }
                 }
             }
             '@' if !in_string => {
-                rest = &query[at + 1..];
-                let end = rest
-                    .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
-                    .unwrap_or(rest.len());
-                if end > 0 {
-                    names.push(&rest[..end]);
+                let rest = chars.as_str();
+                if let Some(name) = rest
+                    .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                    .next()
+                    .filter(|name| !name.is_empty())
+                {
+                    names.push(name);
                 }
             }
             _ => {}

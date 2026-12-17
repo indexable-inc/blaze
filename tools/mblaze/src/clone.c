@@ -41,6 +41,27 @@ static const char *prim_mangle_name(MbPrimKind p) {
     return "unit";
 }
 
+/* Primitive and reference-to-primitive spellings are self-delimiting. Keep
+ * fnptr_ref_unit_ret_ref_unit as used by the Stage-1 harness. Other type
+ * names can contain separators such as _ret_, so frame them by byte length. */
+static void mangle_type_part(MbStrBuf *sb, const MbType *ty) {
+    const MbType *base = ty;
+    MbStrBuf part;
+    while (base != NULL && base->kind == MB_TY_REF) {
+        base = base->inner;
+    }
+    if (base == NULL || base->kind == MB_TY_PRIM) {
+        mb_mangle_type_into(sb, ty);
+        return;
+    }
+    mb_strbuf_init(&part);
+    mb_mangle_type_into(&part, ty);
+    mb_strbuf_push_u64(sb, (uint64_t)part.len);
+    mb_strbuf_push_char(sb, '_');
+    mb_strbuf_push_str(sb, mb_strbuf_as_str(&part));
+    mb_strbuf_free(&part);
+}
+
 void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
     size_t i;
     if (ty == NULL) {
@@ -55,6 +76,13 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             mb_strbuf_push_cstr(sb, prim_mangle_name(ty->prim));
             return;
         case MB_TY_NAMED:
+            /* Preserve the Stage-1 signature spelling. The first signature
+             * part cannot be "named" (primitive, reference, length or ret).
+             * Escape even user names that already start with fnptr_named_. */
+            if (ty->name.ptr != NULL && ty->name.len >= 6u &&
+                memcmp(ty->name.ptr, "fnptr_", 6u) == 0) {
+                mb_strbuf_push_cstr(sb, "fnptr_named_");
+            }
             mb_strbuf_push_str(sb, ty->name);
             for (i = 0u; i < ty->type_arg_count; i += 1u) {
                 mb_strbuf_push_cstr(sb, "__");
@@ -105,15 +133,33 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             return;
         case MB_TY_ASSOC_PROJ:
             mb_strbuf_push_cstr(sb, "assoc_");
-            mb_mangle_type_into(sb, ty->inner);
+            mangle_type_part(sb, ty->inner);
+            mb_strbuf_push_cstr(sb, "__trait");
+            mb_strbuf_push_u64(sb, (uint64_t)ty->path_seg_count);
+            for (i = 0u; i < ty->path_seg_count; i += 1u) {
+                mb_strbuf_push_char(sb, '_');
+                mb_strbuf_push_u64(sb, (uint64_t)ty->path_segs[i].len);
+                mb_strbuf_push_char(sb, '_');
+                mb_strbuf_push_str(sb, ty->path_segs[i]);
+            }
             mb_strbuf_push_cstr(sb, "__");
+            mb_strbuf_push_u64(sb, (uint64_t)ty->name.len);
+            mb_strbuf_push_char(sb, '_');
             mb_strbuf_push_str(sb, ty->name);
             if (ty->projection_trait_arg_count > 0u) {
                 mb_strbuf_push_cstr(sb, "__trait_args");
                 mb_strbuf_push_u64(sb, (uint64_t)ty->projection_trait_arg_count);
                 for (i = 0u; i < ty->projection_trait_arg_count; i += 1u) {
                     mb_strbuf_push_cstr(sb, "__");
-                    mb_mangle_type_into(sb, ty->projection_trait_args[i]);
+                    mangle_type_part(sb, ty->projection_trait_args[i]);
+                }
+            }
+            if (ty->type_arg_count > 0u) {
+                mb_strbuf_push_cstr(sb, "__assoc_args");
+                mb_strbuf_push_u64(sb, (uint64_t)ty->type_arg_count);
+                for (i = 0u; i < ty->type_arg_count; i += 1u) {
+                    mb_strbuf_push_cstr(sb, "__");
+                    mangle_type_part(sb, ty->type_args[i]);
                 }
             }
             return;
@@ -129,8 +175,10 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             mb_strbuf_push_cstr(sb, "fnptr");
             for (i = 0u; i < ty->type_arg_count; i += 1u) {
                 mb_strbuf_push_char(sb, '_');
-                mb_mangle_type_into(sb, ty->type_args[i]);
+                mangle_type_part(sb, ty->type_args[i]);
             }
+            mb_strbuf_push_cstr(sb, "_ret_");
+            mangle_type_part(sb, ty->inner);
             return;
     }
 }
@@ -329,6 +377,7 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
         return NULL;
     }
     out = (MbPat *)mb_arena_alloc(arena, sizeof(MbPat), 8u);
+    /* The syntax prefix includes both range literal suffixes. */
     memcpy(out, pat, offsetof(MbPat, resolved_enum_idx));
     out->resolved_enum_idx = -1;
     out->resolved_variant_idx = -1;
@@ -345,6 +394,9 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
     }
     if (pat->path_seg_count > 0u) {
         out->path_segs = clone_segs_subst(arena, pat->path_segs, pat->path_seg_count, s);
+    }
+    if (pat->range_end_seg_count > 0u) {
+        out->range_end_segs = clone_segs_subst(arena, pat->range_end_segs, pat->range_end_seg_count, s);
     }
     if (pat->tuple_bind_count > 0u) {
         out->tuple_binds = (MbStr *)mb_arena_alloc_array(arena, pat->tuple_bind_count, sizeof(MbStr), 8u);
@@ -432,9 +484,14 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
             if (rep->const_is_bool) {
                 out->kind = MB_EXPR_BOOL;
                 out->bool_val = (rep->array_len != 0u);
+            } else if (rep->prim == MB_PRIM_CHAR) {
+                out->kind = MB_EXPR_CHAR;
+                out->char_val = (uint32_t)rep->array_len;
+                out->int_suffix = MB_PRIM_CHAR;
             } else {
                 out->kind = MB_EXPR_INT;
                 out->int_val = rep->array_len;
+                out->int_val_hi = 0u;
                 out->int_suffix = (rep->prim != MB_PRIM_NONE) ? rep->prim : MB_PRIM_USIZE;
             }
             return out;
@@ -568,7 +625,8 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
                     MbStr generic = it->generics[g].name;
                     MbStr name = s->names[i];
                     if (mb_str_eq(name, generic) ||
-                        (name.len >= generic.len + 2u && memcmp(name.ptr, generic.ptr, generic.len) == 0 &&
+                        (name.ptr != NULL && name.len >= 2u && generic.len <= name.len - 2u &&
+                         mb_str_eq((MbStr){name.ptr, generic.len}, generic) &&
                          name.ptr[generic.len] == ':' && name.ptr[generic.len + 1u] == ':')) {
                         shadowed = true;
                         break;

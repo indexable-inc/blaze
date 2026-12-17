@@ -35,13 +35,45 @@ pub struct ClangPin<'t> {
     pub sha256: [u8; 32],
 }
 
+/// The specific reason a pin field could not be used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PinWhy {
+    Shape,
+    Duplicate { at: usize },
+    Json(blaze_json::Error),
+    Digest(blaze_hex::DecodeError),
+    SizeOverflow,
+}
+
+impl PinWhy {
+    fn size(error: core::num::ParseIntError) -> Self {
+        if error.kind() == &core::num::IntErrorKind::PosOverflow {
+            Self::SizeOverflow
+        } else {
+            Self::Shape
+        }
+    }
+}
+
+impl core::fmt::Display for PinWhy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Shape => f.write_str("missing or invalid value"),
+            Self::Duplicate { at } => write!(f, "duplicate field at byte {at}"),
+            Self::Json(error) => write!(f, "{error}"),
+            Self::Digest(error) => write!(f, "{error}"),
+            Self::SizeOverflow => f.write_str("size exceeds u64"),
+        }
+    }
+}
+
 /// A pin table that does not say what is asked of it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PinError<'t> {
     /// No row for the target.
     NoRow { target: &'t str },
     /// The row is there but `field` is missing or not of its form.
-    Malformed { target: &'t str, field: &'static str },
+    Malformed { target: &'t str, field: &'static str, why: PinWhy },
     /// The target's C library headers are not pinned (`null`): no native script runs there.
     NoSysroot { target: &'t str },
     /// The table's top-level `version` is missing or not `<major>.<rest>` with a numeric major:
@@ -53,7 +85,7 @@ impl core::fmt::Display for PinError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             PinError::NoRow { target } => write!(f, "{CLANG_PATH}: no pinned C toolchain for {target} (D69): its native build scripts cannot run"),
-            PinError::Malformed { target, field } => write!(f, "{CLANG_PATH}: {target}'s row has no `{field}` of its form (D69)"),
+            PinError::Malformed { target, field, why } => write!(f, "{CLANG_PATH}: {target} field {field}: {why} (D69)"),
             PinError::NoSysroot { target } => write!(
                 f,
                 "{CLANG_PATH}: no sysroot pinned for {target}: its C library headers (a glibc sysroot by digest, D69) are not fetched yet, so no native build script runs there"
@@ -66,59 +98,93 @@ impl core::fmt::Display for PinError<'_> {
     }
 }
 
-/// The text of the object that follows `"key":` at or after `from`, up to its matching close,
-/// with braces counted by a loop (no recursion); `None` when absent.
-pub(crate) fn object<'t>(text: &'t str, key: &str, from: usize) -> Option<(&'t str, usize)> {
-    let mut at = from;
-    loop {
-        let found = text.get(at..)?.find('"')? + at;
-        let rest = text.get(found + 1..)?;
-        if rest.starts_with(key) && rest[key.len()..].starts_with('"') {
-            let after = found + 2 + key.len();
-            let colon = text.get(after..)?.trim_start();
-            let colon = colon.strip_prefix(':')?.trim_start();
-            let start = text.len() - colon.len();
-            if !colon.starts_with('{') {
-                return Some((&text[start..start + colon.find([',', '}', '\n']).unwrap_or(colon.len())], start));
+/// One direct field of a pin table. Scan through EOF so a duplicate or a
+/// malformed suffix cannot turn an incomplete lookup into a grant. Key and
+/// scalar strings must be borrowable verbatim (no JSON escapes).
+fn pin_field<'t>(text: &'t str, key: &str, from: usize) -> Result<Option<(&'t str, usize)>, PinWhy> {
+    use blaze_json::{Event, Limits, Reader};
+
+    // The reader's inline stack holds 1024 levels. Pin tables use fewer than ten.
+    let scratch = blaze_own::Inline::<0>::new();
+    let limits = Limits { most_depth: 64, ..Limits::SHIPPED };
+    let mut reader = Reader::new_in(text.as_bytes(), limits, &scratch).map_err(PinWhy::Json)?;
+    let mut found = None;
+    while let Some(item) = reader.next().map_err(PinWhy::Json)? {
+        if let Event::Key(field) = item.event {
+            if reader.depth() != 1 || field.as_plain().ok_or(PinWhy::Shape)? != key || item.at < from {
+                continue;
             }
-            let mut depth = 0usize;
-            for (i, c) in colon.char_indices() {
-                match c {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some((&colon[..=i], start));
-                        }
+            if found.is_some() {
+                return Err(PinWhy::Duplicate { at: item.at });
+            }
+            let value = reader.next().map_err(PinWhy::Json)?.ok_or(PinWhy::Shape)?;
+            let start = value.at;
+            let end = match value.event {
+                Event::StartMap => loop {
+                    let next = reader.next().map_err(PinWhy::Json)?.ok_or(PinWhy::Shape)?;
+                    if reader.depth() == 1 {
+                        break next.at + 1;
                     }
-                    _ => {}
+                },
+                Event::Text(s) => start + s.as_plain().ok_or(PinWhy::Shape)?.len() + 2,
+                Event::Int(_) if text.as_bytes().get(start).is_some_and(u8::is_ascii_digit) => {
+                    start + text.get(start..).ok_or(PinWhy::Shape)?.bytes().take_while(u8::is_ascii_digit).count()
                 }
-            }
-            return None;
+                Event::Null => start + 4,
+                Event::Int(_) | Event::Bool(_) | Event::Float(_) | Event::StartList | Event::EndList | Event::EndMap | Event::Key(_) => return Err(PinWhy::Shape),
+            };
+            found = Some((text.get(start..end).ok_or(PinWhy::Shape)?, start));
         }
-        at = found + 1;
+    }
+    Ok(found)
+}
+
+pub(crate) fn object<'t>(text: &'t str, key: &str, from: usize) -> Option<(&'t str, usize)> {
+    match pin_object(text, key, from) {
+        Ok(value) => value,
+        Err(_) => None,
     }
 }
 
-/// The string or number value of `"key":` in `body`, quotes removed.
-pub(crate) fn scalar<'t>(body: &'t str, key: &str) -> Option<&'t str> {
-    let (value, _) = object(body, key, 0)?;
-    let value = value.trim();
-    Some(value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value))
+fn pin_object<'t>(text: &'t str, key: &str, from: usize) -> Result<Option<(&'t str, usize)>, PinWhy> {
+    match pin_field(text, key, from)? {
+        Some((body, at)) if body.starts_with('{') => Ok(Some((body, at))),
+        Some(_) => Err(PinWhy::Shape),
+        None => Ok(None),
+    }
 }
 
+/// Optional grants must distinguish an absent field from a malformed field.
+pub(crate) fn optional_string<'t>(body: &'t str, key: &str) -> Result<Option<&'t str>, PinWhy> {
+    pin_field(body, key, 0)?.map(|(raw, _)| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(PinWhy::Shape)).transpose()
+}
+
+/// Required plain string. Callers report the missing or malformed field.
+pub(crate) fn scalar<'t>(body: &'t str, key: &str) -> Option<&'t str> {
+    match optional_string(body, key) {
+        Ok(value) => value,
+        Err(_) => None,
+    }
+}
 
 /// `target`'s pinned archive in the table `text` ([`blaze_pins::CLANG_JSON`]).
 pub fn clang_pin<'t>(text: &'t str, target: &'t str) -> Result<ClangPin<'t>, PinError<'t>> {
-    let malformed = |field| PinError::Malformed { target, field };
-    let release = scalar(text, "release").ok_or(malformed("release"))?;
-    let (targets, _) = object(text, "targets", 0).ok_or(PinError::NoRow { target })?;
-    let (row, _) = object(targets, target, 0).ok_or(PinError::NoRow { target })?;
-    let name = scalar(row, "name").ok_or(malformed("name"))?;
-    let size = scalar(row, "size").and_then(|s| s.parse().ok()).ok_or(malformed("size"))?;
-    let sha256 = scalar(row, "sha256")
-        .and_then(|s| blaze_hex::decode_array::<32>(s.as_bytes()).ok())
-        .ok_or(malformed("sha256"))?;
+    let invalid = |field, why| PinError::Malformed { target, field, why };
+    let malformed = |field| invalid(field, PinWhy::Shape);
+    let release = optional_string(text, "release").map_err(|why| invalid("release", why))?.ok_or(malformed("release"))?;
+    let (targets, _) = pin_object(text, "targets", 0).map_err(|why| invalid("targets", why))?.ok_or(PinError::NoRow { target })?;
+    let (row, _) = pin_object(targets, target, 0).map_err(|why| invalid("targets", why))?.ok_or(PinError::NoRow { target })?;
+    let name = optional_string(row, "name").map_err(|why| invalid("name", why))?.ok_or(malformed("name"))?;
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\\', ':']) || name.chars().any(char::is_control) {
+        return Err(malformed("name"));
+    }
+    let (size, _) = pin_field(row, "size", 0).map_err(|why| invalid("size", why))?.ok_or(malformed("size"))?;
+    let size = size.parse::<u64>().map_err(|error| invalid("size", PinWhy::size(error)))?;
+    if size == 0 {
+        return Err(malformed("size"));
+    }
+    let hex = optional_string(row, "sha256").map_err(|why| invalid("sha256", why))?.ok_or(malformed("sha256"))?;
+    let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|error| invalid("sha256", PinWhy::Digest(error)))?;
     if !release.starts_with("https://") {
         return Err(malformed("release"));
     }
@@ -140,67 +206,11 @@ pub const LINUX_HOST_SYSROOT_MARKER: &str = "include/features.h";
 /// a non-empty parent root are yielded, as that parent root (e.g. `/nix/store/...-glibc-dev`).
 /// Sans-IO: no filesystem access; callers check `<candidate>/include/features.h`.
 pub fn for_each_nix_sysroot_candidate<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
-    let bytes = flags.as_bytes();
-    let mut at = 0usize;
-    let mut expect_dir = false;
-    let next_token = |at: &mut usize| -> Option<&'a str> {
-        while let Some(&b) = bytes.get(*at) {
-            if !b.is_ascii_whitespace() {
-                break;
-            }
-            *at += 1;
-        }
-        let &quote = bytes.get(*at)?;
-        if quote == b'"' || quote == b'\'' {
-            *at += 1;
-            let start = *at;
-            while let Some(&b) = bytes.get(*at) {
-                if b == quote {
-                    break;
-                }
-                *at += 1;
-            }
-            let token = flags.get(start..*at)?;
-            if bytes.get(*at) == Some(&quote) {
-                *at += 1;
-            }
-            Some(token)
-        } else {
-            let start = *at;
-            while let Some(&b) = bytes.get(*at) {
-                if b.is_ascii_whitespace() {
-                    break;
-                }
-                *at += 1;
-            }
-            flags.get(start..*at)
-        }
-    };
-    let mut emit_dir = |raw: &'a str| {
-        let trimmed = raw.trim_end_matches('/');
-        if let Some(root) = trimmed.strip_suffix("/include").filter(|root| root.starts_with('/')) {
+    for_each_flag_dir(flags, ["-isystem", "-idirafter"], |dir| {
+        if let Some(root) = dir.strip_suffix("/include").filter(|root| root.starts_with('/')) {
             each(root);
         }
-    };
-    while let Some(token) = next_token(&mut at) {
-        if expect_dir {
-            expect_dir = false;
-            emit_dir(token);
-            continue;
-        }
-        if token == "-isystem" || token == "-idirafter" {
-            expect_dir = true;
-            continue;
-        }
-        if let Some(dir) = token.strip_prefix("-isystem").or_else(|| token.strip_prefix("-idirafter")).filter(|dir| !dir.is_empty()) {
-            let unquoted = dir
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| dir.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                .unwrap_or(dir);
-            emit_dir(unquoted);
-        }
-    }
+    });
 }
 
 /// Yields each candidate Linux libc library/CRT directory named by `-B` or `-L` flags in `flags`
@@ -210,107 +220,71 @@ pub fn for_each_nix_sysroot_candidate<'a>(flags: &'a str, mut each: impl FnMut(&
 /// Recognizes separated (`-L /nix/store/.../lib`, `-B "/nix/store/.../lib/"`) and joined
 /// (`-B/nix/store/.../lib/`, `-L/nix/store/.../lib`) forms. Yields normalized absolute paths with
 /// trailing slashes removed. Sans-IO: callers check for link artifacts such as `crt1.o`/`libc.so`.
-pub fn for_each_nix_lib_candidate<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
-    let bytes = flags.as_bytes();
-    let mut at = 0usize;
-    let mut expect_dir = false;
-    let next_token = |at: &mut usize| -> Option<&'a str> {
-        while let Some(&b) = bytes.get(*at) {
-            if !b.is_ascii_whitespace() {
-                break;
-            }
-            *at += 1;
-        }
-        let &quote = bytes.get(*at)?;
-        if quote == b'"' || quote == b'\'' {
-            *at += 1;
-            let start = *at;
-            while let Some(&b) = bytes.get(*at) {
-                if b == quote {
-                    break;
-                }
-                *at += 1;
-            }
-            let token = flags.get(start..*at)?;
-            if bytes.get(*at) == Some(&quote) {
-                *at += 1;
-            }
-            Some(token)
-        } else {
-            let start = *at;
-            while let Some(&b) = bytes.get(*at) {
-                if b.is_ascii_whitespace() {
-                    break;
-                }
-                *at += 1;
-            }
-            flags.get(start..*at)
-        }
-    };
-    let mut emit_dir = |raw: &'a str| {
-        let trimmed = raw.trim_end_matches('/');
-        if trimmed.starts_with('/') && trimmed.len() > 1 {
-            each(trimmed);
-        }
-    };
-    while let Some(token) = next_token(&mut at) {
-        if expect_dir {
-            expect_dir = false;
-            emit_dir(token);
-            continue;
-        }
-        if token == "-B" || token == "-L" {
-            expect_dir = true;
-            continue;
-        }
-        if let Some(dir) = token.strip_prefix("-B").or_else(|| token.strip_prefix("-L")).filter(|dir| !dir.is_empty()) {
-            let unquoted = dir
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| dir.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                .unwrap_or(dir);
-            emit_dir(unquoted);
-        }
-    }
+pub fn for_each_nix_lib_candidate<'a>(flags: &'a str, each: impl FnMut(&'a str)) {
+    for_each_flag_dir(flags, ["-B", "-L"], each);
 }
 
-/// Yields whitespace-delimited shell-like tokens from `flags` (stripping outer `"` / `'`),
-/// using only checked slicing (sans-IO, zero panics, zero allocations).
-fn for_each_shell_token<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
-    let bytes = flags.as_bytes();
-    let mut at = 0usize;
-    while let Some(&b) = bytes.get(at) {
-        if b.is_ascii_whitespace() {
-            at += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            at += 1;
-            let start = at;
-            while let Some(&c) = bytes.get(at) {
-                if c == b {
-                    break;
-                }
-                at += 1;
-            }
-            if let Some(tok) = flags.get(start..at) {
-                each(tok);
-            }
-            if bytes.get(at) == Some(&b) {
-                at += 1;
-            }
+fn for_each_flag_dir<'a>(flags: &'a str, names: [&str; 2], mut each: impl FnMut(&'a str)) {
+    let mut expect_dir = false;
+    for_each_shell_token(flags, |token| {
+        let Some(token) = token else {
+            expect_dir = false;
+            return;
+        };
+        let raw = if expect_dir {
+            expect_dir = false;
+            token
+        } else if names.contains(&token) {
+            expect_dir = true;
+            return;
+        } else if let Some(dir) = names.iter().find_map(|name| token.strip_prefix(*name)) {
+            unquote(dir)
         } else {
-            let start = at;
-            while let Some(&c) = bytes.get(at) {
-                if c.is_ascii_whitespace() {
-                    break;
-                }
-                at += 1;
+            return;
+        };
+        let dir = raw.trim_end_matches('/');
+        if dir.starts_with('/') && dir.len() > 1 {
+            each(dir);
+        }
+    });
+}
+
+fn unquote(word: &str) -> &str {
+    word.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .or_else(|| word.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(word)
+}
+
+/// Borrow whole Nix words, including joined quoted paths. An unterminated
+/// quote or escape requiring a rewritten token cannot yield a partial path.
+/// Report that word as None so it still consumes a pending option's value.
+fn for_each_shell_token<'a>(flags: &'a str, mut each: impl FnMut(Option<&'a str>)) {
+    let mut start = 0;
+    let mut quote = None;
+    let mut borrowed = true;
+    let mut chars = flags.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        if quote == Some(ch) {
+            quote = None;
+        } else if ch == '\\' && quote != Some('\'') {
+            borrowed = false;
+            if chars.next().is_none() {
+                break;
             }
-            if let Some(tok) = flags.get(start..at) {
-                each(tok);
+        } else if quote.is_none() {
+            if matches!(ch, '"' | '\'') {
+                quote = Some(ch);
+            } else if ch.is_ascii_whitespace() {
+                if start < at {
+                    each(if borrowed { flags.get(start..at).map(unquote) } else { None });
+                }
+                start = at + 1;
+                borrowed = true;
             }
         }
+    }
+    if start < flags.len() {
+        each(if borrowed && quote.is_none() { flags.get(start..).map(unquote) } else { None });
     }
 }
 
@@ -320,6 +294,7 @@ fn for_each_shell_token<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
 /// Sans-IO.
 pub fn nix_dynamic_linker_in_flags(flags: &str) -> Option<&str> {
     fn take_abs<'a>(found: &mut Option<&'a str>, raw: &'a str) {
+        let raw = unquote(raw);
         if found.is_none() && raw.starts_with('/') && raw.len() > 1 {
             *found = Some(raw);
         }
@@ -327,6 +302,10 @@ pub fn nix_dynamic_linker_in_flags(flags: &str) -> Option<&str> {
     let mut found: Option<&str> = None;
     let mut expect_path = false;
     for_each_shell_token(flags, |token| {
+        let Some(token) = token else {
+            expect_path = false;
+            return;
+        };
         if found.is_some() {
             return;
         }
@@ -368,7 +347,7 @@ pub fn nix_dynamic_linker_in_flags(flags: &str) -> Option<&str> {
 pub fn for_each_nix_rpath_in_flags<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
     let mut expect_dir = false;
     let mut emit = |raw: &'a str| {
-        for piece in raw.split(':') {
+        for piece in unquote(raw).split(':') {
             let trimmed = piece.trim_end_matches('/');
             if trimmed.starts_with('/') && trimmed.len() > 1 {
                 each(trimmed);
@@ -376,6 +355,10 @@ pub fn for_each_nix_rpath_in_flags<'a>(flags: &'a str, mut each: impl FnMut(&'a 
         }
     };
     for_each_shell_token(flags, |token| {
+        let Some(token) = token else {
+            expect_dir = false;
+            return;
+        };
         if expect_dir {
             expect_dir = false;
             emit(token);
@@ -388,7 +371,7 @@ pub fn for_each_nix_rpath_in_flags<'a>(flags: &'a str, mut each: impl FnMut(&'a 
         if let Some(dir) = token
             .strip_prefix("--rpath=")
             .or_else(|| token.strip_prefix("-rpath="))
-            .or_else(|| token.strip_prefix("-R").filter(|d| d.starts_with('/')))
+            .or_else(|| token.strip_prefix("-R").filter(|d| unquote(d).starts_with('/')))
         {
             emit(dir);
             return;
@@ -406,7 +389,7 @@ pub fn for_each_nix_rpath_in_flags<'a>(flags: &'a str, mut each: impl FnMut(&'a 
                 } else if let Some(dir) = part
                     .strip_prefix("--rpath=")
                     .or_else(|| part.strip_prefix("-rpath="))
-                    .or_else(|| part.strip_prefix("-R").filter(|d| d.starts_with('/')))
+                    .or_else(|| part.strip_prefix("-R").filter(|d| unquote(d).starts_with('/')))
                 {
                     emit(dir);
                 }
@@ -432,12 +415,18 @@ pub enum Sysroot {
 /// `target`'s sysroot row: `"macos-sdk"`, `"linux-host"`, a 64-hex digest, or `null`
 /// ([`PinError::NoSysroot`]).
 pub fn sysroot<'t>(text: &'t str, target: &'t str) -> Result<Sysroot, PinError<'t>> {
-    let (rows, _) = object(text, "sysroots", 0).ok_or(PinError::NoSysroot { target })?;
-    match scalar(rows, target) {
-        None | Some("null") => Err(PinError::NoSysroot { target }),
-        Some("macos-sdk") => Ok(Sysroot::MacosSdk),
-        Some("linux-host") => Ok(Sysroot::LinuxHost),
-        Some(hex) => blaze_hex::decode_array::<32>(hex.as_bytes()).ok().map(|sha256| Sysroot::Pinned { sha256 }).ok_or(PinError::Malformed { target, field: "sysroots" }),
+    let invalid = |why| PinError::Malformed { target, field: "sysroots", why };
+    let (rows, _) = pin_object(text, "sysroots", 0).map_err(invalid)?.ok_or(PinError::NoSysroot { target })?;
+    let malformed = invalid(PinWhy::Shape);
+    match pin_field(rows, target, 0).map_err(invalid)? {
+        None | Some(("null", _)) => Err(PinError::NoSysroot { target }),
+        Some(("\"macos-sdk\"", _)) => Ok(Sysroot::MacosSdk),
+        Some(("\"linux-host\"", _)) => Ok(Sysroot::LinuxHost),
+        Some((raw, _)) => {
+            let hex = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(malformed)?;
+            let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|error| invalid(PinWhy::Digest(error)))?;
+            Ok(Sysroot::Pinned { sha256 })
+        }
     }
 }
 
@@ -466,32 +455,50 @@ pub struct CrossSysrootPin<'t> {
 
 /// Reads `target`'s `"cross_sysroots"` row from `text` ([`blaze_pins::CLANG_JSON`]).
 pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysrootPin<'t>, PinError<'t>> {
-    let malformed = |field| PinError::Malformed { target, field };
-    let (rows, _) = object(text, "cross_sysroots", 0).ok_or(PinError::NoSysroot { target })?;
-    let (row, _) = object(rows, target, 0).ok_or(PinError::NoSysroot { target })?;
-    if !row.starts_with('{') {
-        return Err(PinError::NoSysroot { target });
+    let invalid = |field, why| PinError::Malformed { target, field, why };
+    let malformed = |field| invalid(field, PinWhy::Shape);
+    let (rows, _) = pin_object(text, "cross_sysroots", 0).map_err(|why| invalid("cross_sysroots", why))?.ok_or(PinError::NoSysroot { target })?;
+    let (row, _) = pin_object(rows, target, 0).map_err(|why| invalid("cross_sysroots", why))?.ok_or(PinError::NoSysroot { target })?;
+    let env_var = optional_string(row, "env_var").map_err(|why| invalid("env_var", why))?.ok_or(malformed("env_var"))?;
+    let rel_dir = optional_string(row, "rel_dir").map_err(|why| invalid("rel_dir", why))?.ok_or(malformed("rel_dir"))?;
+    let format = optional_string(row, "format").map_err(|why| invalid("format", why))?.ok_or(malformed("format"))?;
+    let marker = optional_string(row, "marker").map_err(|why| invalid("marker", why))?.ok_or(malformed("marker"))?;
+    if !env_var.chars().eq(pinned_sysroot_env_chars(target)) {
+        return Err(malformed("env_var"));
     }
-    let env_var = scalar(row, "env_var").ok_or(malformed("env_var"))?;
-    let rel_dir = scalar(row, "rel_dir").ok_or(malformed("rel_dir"))?;
-    let format = scalar(row, "format").ok_or(malformed("format"))?;
-    let marker = scalar(row, "marker").ok_or(malformed("marker"))?;
-    let url = match scalar(row, "url") {
-        None | Some("null") => None,
+    if !crate::outputs::valid_output_name(rel_dir) || target.contains(['/', ':']) || rel_dir.strip_prefix(".blaze/sysroots/") != Some(target) {
+        return Err(malformed("rel_dir"));
+    }
+    if !crate::outputs::valid_output_name(marker) || marker.contains(':') || marker.chars().any(char::is_control) {
+        return Err(malformed("marker"));
+    }
+    let raw = |field| pin_field(row, field, 0).map(|value| value.map(|(text, _)| text)).map_err(|why| invalid(field, why));
+    let string = |field| match raw(field)? {
+        None | Some("null") => Ok(None),
+        Some(value) => value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map(Some).ok_or(malformed(field)),
+    };
+    let url = match string("url")? {
+        None => None,
         Some(u) if u.starts_with("https://") => Some(u),
         Some(_) => return Err(malformed("url")),
     };
-    let size = match scalar(row, "size") {
+    let size = match raw("size")? {
         None | Some("null") => None,
-        Some(s) => Some(s.parse::<u64>().map_err(|_| malformed("size"))?),
+        Some(s) => Some(s.parse::<u64>().map_err(|error| invalid("size", PinWhy::size(error)))?),
     };
-    let sha256 = match scalar(row, "sha256") {
-        None | Some("null") => None,
+    let sha256 = match string("sha256")? {
+        None => None,
         Some(hex) => Some(
             blaze_hex::decode_array::<32>(hex.as_bytes())
-                .map_err(|_| malformed("sha256"))?,
+                .map_err(|error| invalid("sha256", PinWhy::Digest(error)))?,
         ),
     };
+    if url.is_some() != size.is_some() || size == Some(0) {
+        return Err(malformed("size"));
+    }
+    if url.is_some() && sha256.is_none() {
+        return Err(malformed("sha256"));
+    }
     Ok(CrossSysrootPin { target, env_var, rel_dir, format, marker, url, size, sha256 })
 }
 
@@ -581,7 +588,7 @@ impl<'a> VerifiedPinnedSysroot<'a> {
 /// Typed refusal when resolving or verifying a [`Sysroot::Pinned`] (Rule 3: never fall back silently).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PinnedSysrootError<'a> {
-    /// Neither `BLAZE_SYSROOT_<TRIPLE>` nor `HOME` was set.
+    /// No valid location for the requested target.
     NoLocation { target: &'a str },
     /// The resolved sysroot path does not exist or lacks its expected marker.
     Missing { target: &'a str, path: &'a str, source: PinnedSysrootSource },
@@ -600,9 +607,9 @@ impl PinnedSysrootError<'_> {
             PinnedSysrootError::NoLocation { target } => {
                 out.push_str("missing pinned sysroot for `");
                 out.push_str(target);
-                out.push_str("`: neither `");
+                out.push_str("`: check the target, `");
                 out.extend(pinned_sysroot_env_chars(target));
-                out.push_str("` nor `HOME` is set; install the verified sysroot at `~/.blaze/sysroots/");
+                out.push_str("` and `HOME`. Install the verified sysroot at `~/.blaze/sysroots/");
                 out.push_str(target);
                 out.push_str("` or set `");
                 out.extend(pinned_sysroot_env_chars(target));
@@ -661,16 +668,22 @@ impl PinnedSysrootError<'_> {
 /// Resolves the candidate path for a [`Sysroot::Pinned`] target without performing IO:
 /// prefers a non-empty `env_override` (`BLAZE_SYSROOT_<TRIPLE>`), otherwise
 /// `<home>/.blaze/sysroots/<target>`. Refuses loudly with [`PinnedSysrootError::NoLocation`] when
-/// neither is provided.
+/// neither is provided or the target or selected path is invalid.
 pub fn resolve_pinned_sysroot_path<'t, 'a>(
     target: &'t str,
     env_override: Option<&str>,
     home: Option<&str>,
     alloc: Alloc<'a>,
 ) -> Result<(GuardedString<'a>, PinnedSysrootSource), PinnedSysrootError<'t>> {
+    if !crate::outputs::valid_output_name(target) || target.contains(['/', ':']) || target.chars().any(char::is_control) {
+        return Err(PinnedSysrootError::NoLocation { target });
+    }
     if let Some(dir) = env_override {
         let trimmed = dir.trim_end_matches('/');
-        if !trimmed.is_empty() {
+        if !dir.is_empty() {
+            if !trimmed.strip_prefix('/').is_some_and(crate::outputs::valid_output_name) {
+                return Err(PinnedSysrootError::NoLocation { target });
+            }
             return Ok((GuardedString::from_str_in(trimmed, alloc), PinnedSysrootSource::EnvVar));
         }
     }
@@ -678,7 +691,7 @@ pub fn resolve_pinned_sysroot_path<'t, 'a>(
         return Err(PinnedSysrootError::NoLocation { target });
     };
     let trimmed_home = home.trim_end_matches('/');
-    if trimmed_home.is_empty() {
+    if !trimmed_home.strip_prefix('/').is_some_and(crate::outputs::valid_output_name) {
         return Err(PinnedSysrootError::NoLocation { target });
     }
     Ok((default_pinned_sysroot_dir(trimmed_home, target, alloc), PinnedSysrootSource::HomeDefault))
@@ -696,6 +709,11 @@ pub fn verify_pinned_sysroot<'a>(
     expected_sha256: [u8; 32],
     mut probe_sha256: impl FnMut(&str) -> Option<[u8; 32]>,
 ) -> Result<VerifiedPinnedSysroot<'a>, PinnedSysrootError<'a>> {
+    if !path.trim_end_matches('/').strip_prefix('/').is_some_and(crate::outputs::valid_output_name)
+        || !crate::outputs::valid_output_name(target) || target.contains(['/', ':']) || target.chars().any(char::is_control)
+    {
+        return Err(PinnedSysrootError::NoLocation { target });
+    }
     let Some(got) = probe_sha256(path) else {
         return Err(PinnedSysrootError::Missing { target, path, source });
     };
@@ -1010,26 +1028,53 @@ pub const DETERMINISTIC_SCRIPT_ENV: [(&str, &str); 5] = [
 /// it ([`depfile_reads`]), which the runner reads into the read list and removes. Sorted by name.
 pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> {
     let text = |parts: &[&str]| with alloc = alloc { join_output(parts) };
+    // bindgen reads shlex words. cc reads them only with CC_SHELL_ESCAPED_FLAGS.
+    // Leave ordinary paths verbatim, including for consumers of the raw env.
+    let word = |path: &str| {
+        let mut out = GuardedString::new_in(alloc);
+        if !path.is_empty() && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./-+:".contains(&b)) {
+            out.push_str(path);
+        } else {
+            out.push('\'');
+            for ch in path.chars() {
+                if ch == '\'' {
+                    out.push_str("'\\''");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('\'');
+        }
+        out
+    };
     let mut env = GuardedVec::new_in(alloc);
     let mut put = |k: &str, v: GuardedString<'a>| env.push((text(&[k]), v));
     if !c.shelf.dir.is_empty() {
         let [clang, clangxx, ar] = c.shelf.programs(alloc);
+        let resource = word(c.shelf.resource_dir(alloc).as_str());
         match c.sysroot_kind {
             Sysroot::MacosSdk => {
+                let sdk = word(c.sysroot);
+                let out_dir = word(c.out_dir);
+                let package = word(c.package);
+                let mount = word(c.seen.mount());
+                if sdk.as_str() != c.sysroot || out_dir.as_str() != c.out_dir || package.as_str() != c.package || mount.as_str() != c.seen.mount() {
+                    put("CC_SHELL_ESCAPED_FLAGS", text(&["1"]));
+                }
                 let flags = text(&[
                     "-isysroot ",
-                    c.sysroot,
+                    sdk.as_str(),
                     " -ffile-prefix-map=",
-                    c.out_dir,
+                    out_dir.as_str(),
                     "=/out -ffile-prefix-map=",
-                    c.package,
+                    package.as_str(),
                     "=",
-                    c.seen.mount(),
+                    mount.as_str(),
                     " -fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument",
                 ]);
                 put("AR", ar);
                 // D112 N5: libclang in the script's process finds no builtin headers by itself.
-                put("BINDGEN_EXTRA_CLANG_ARGS", text(&["-isysroot ", c.sysroot, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
+                put("BINDGEN_EXTRA_CLANG_ARGS", text(&["-isysroot ", sdk.as_str(), " -resource-dir ", resource.as_str()]));
                 put("CC", clang);
                 put("CFLAGS", flags.clone());
                 put("CXX", clangxx);
@@ -1043,9 +1088,9 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, (GuardedSt
                 // `-ffile-prefix-map`, and split NixOS link flags live in `c.linux_clang_cfg` applied
                 // via `CCC_OVERRIDE_OPTIONS` (Rule 25, Rule 30).
                 let flags = text(&["-fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument"]);
-                let sysroot_prefix = linux_sysroot_prefix(c.sysroot);
+                let sysroot_prefix = word(linux_sysroot_prefix(c.sysroot));
                 put("AR", ar);
-                put("BINDGEN_EXTRA_CLANG_ARGS", text(&["--sysroot=", sysroot_prefix, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
+                put("BINDGEN_EXTRA_CLANG_ARGS", text(&["--sysroot=", sysroot_prefix.as_str(), " -resource-dir ", resource.as_str()]));
                 put("CC", clang);
                 if let Some(cfg_path) = c.linux_clang_cfg {
                     put("CCC_OVERRIDE_OPTIONS", linux_clang_override_options(cfg_path, alloc));
@@ -1071,7 +1116,8 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, (GuardedSt
 
 // Assemble strings directly in the representation the public toolchain APIs return.
 fn join_output<'a>(parts: &[&str]) -> GuardedString<'a> using alloc: Alloc<'a> {
-    let mut out = GuardedString::with_capacity(parts.iter().map(|part| part.len()).sum());
+    let capacity = parts.iter().fold(0usize, |size, part| size.saturating_add(part.len()));
+    let mut out = GuardedString::with_capacity(capacity);
     for part in parts {
         out.push_str(part);
     }
@@ -1083,24 +1129,39 @@ fn join_output<'a>(parts: &[&str]) -> GuardedString<'a> using alloc: Alloc<'a> {
 /// What it misses: module maps and the SDK's `.tbd` stubs a link reads, and anything libclang
 /// read inside the script's own process (bindgen); those are covered by the SDK's version in
 /// the key.
+/// Skip invalid guest paths individually and leave prior reads intact.
 pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>, alloc: Alloc<'a>) {
-    let Some(colon) = text.find(": ") else { return };
+    let Some(deps) = text.match_indices(':').find_map(|(at, _)| {
+        text.get(at + 1..).filter(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace))
+    }) else { return };
     let mut word = GuardedString::new_in(alloc);
     with alloc = alloc {
-        let mut chars = text[colon + 1..].chars().peekable();
+        let mut chars = deps.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
-                '\\' => match chars.next() {
-                    Some('\n') => {}
-                    Some('\r') => {
+                '$' if chars.next_if_eq(&'$').is_some() => word.push('$'),
+                '\\' => match chars.peek().copied() {
+                    Some('\n' | '\r') => {
+                        chars.next();
                         chars.next_if_eq(&'\n');
+                        if !word.is_empty() {
+                            if crate::instr::valid_guest_path(word.as_str()) {
+                                out.push(word);
+                            }
+                            word = GuardedString::new();
+                        }
                     }
-                    Some(other) => word.push(other),
-                    None => {}
+                    Some(other @ (' ' | '\t' | '#' | ':')) => {
+                        chars.next();
+                        word.push(other);
+                    }
+                    Some(_) | None => word.push('\\'),
                 },
                 ' ' | '\t' | '\n' | '\r' => {
                     if !word.is_empty() {
-                        out.push(word);
+                        if crate::instr::valid_guest_path(word.as_str()) {
+                            out.push(word);
+                        }
                         word = GuardedString::new();
                     }
                 }
@@ -1108,7 +1169,7 @@ pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>
             }
         }
     }
-    if !word.is_empty() {
+    if crate::instr::valid_guest_path(word.as_str()) {
         out.push(word);
     }
 }
@@ -1119,17 +1180,19 @@ pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>
 /// compiler's `-ffile-prefix-map` does for the objects.
 pub fn map_paths<'a>(text: &[u8], pairs: &[(&str, &str)], alloc: Alloc<'a>) -> GuardedVec<'a, u8> {
     let mut out = GuardedVec::with_capacity_in(text.len(), alloc);
-    let mut at = 0;
-    'scan: while at < text.len() {
+    let mut remaining = text;
+    'scan: while let Some((&byte, tail)) = remaining.split_first() {
         for (real, shown) in pairs {
-            if !real.is_empty() && text[at..].starts_with(real.as_bytes()) {
-                out.extend_from_slice(shown.as_bytes());
-                at += real.len();
-                continue 'scan;
+            if !real.is_empty() {
+                if let Some(rest) = remaining.strip_prefix(real.as_bytes()) {
+                    out.extend_from_slice(shown.as_bytes());
+                    remaining = rest;
+                    continue 'scan;
+                }
             }
         }
-        out.push(text[at]);
-        at += 1;
+        out.push(byte);
+        remaining = tail;
     }
     out
 }
@@ -1140,14 +1203,14 @@ pub const HEADERS_DOMAIN: &str = "blaze v2 build-script headers read 1";
 /// The digest of the sysroot headers a run read: each `(path under the sysroot, its bytes'
 /// SHA-256)`, sorted and deduplicated here, so the order the compiles finished in is not in it.
 pub fn headers_digest(reads: &mut [(&str, [u8; 32])]) -> ContentId {
-    reads.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    reads.sort_unstable();
     let mut hasher = Hasher::new(HEADERS_DOMAIN);
-    let mut last: Option<&str> = None;
+    let mut last = None;
     for (path, digest) in reads.iter() {
-        if last == Some(*path) {
+        if last == Some((*path, digest)) {
             continue;
         }
-        last = Some(path);
+        last = Some((*path, digest));
         hasher.part(path.as_bytes()).part(digest);
     }
     hasher.finish()

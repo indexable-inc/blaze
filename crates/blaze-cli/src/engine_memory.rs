@@ -215,13 +215,13 @@ impl NamesMemory {
             self.wave_frame = (frame, wave);
         }
         scratch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let at_once = scratch.len().min(workers as usize);
-        let sum: u64 = scratch[..at_once].iter().map(|(bytes, _)| *bytes).sum();
+        let at_once = scratch.len().min(bstd::int::idx(workers));
+        let sum = scratch.iter().take(at_once).fold(0u64, |sum, (bytes, _)| sum.saturating_add(*bytes));
         if sum > self.at_once.0 {
-            self.at_once = (sum, at_once as u32, wave);
+            self.at_once = (sum, u32::try_from(at_once).unwrap_or(workers), wave);
         }
-        self.tasks += scratch.len() as u64;
-        self.scratch += scratch.iter().map(|(bytes, _)| *bytes).sum::<u64>();
+        self.tasks += bstd::int::Cast::<usize, u64>::widen(scratch.len());
+        self.scratch = scratch.iter().fold(self.scratch, |sum, (bytes, _)| sum.saturating_add(*bytes));
         for &(bytes, name) in scratch.iter().take(LARGEST) {
             self.keep(bytes, name);
         }
@@ -229,11 +229,13 @@ impl NamesMemory {
 
     /// `name`'s scratch among the largest kept, if it is.
     fn keep(&mut self, bytes: u64, name: Name) {
-        let Some(at) = self.largest.iter().position(|kept| kept.is_none_or(|(most, other)| bytes > most || (bytes == most && name < other))) else { return };
-        for i in (at + 1..LARGEST).rev() {
-            self.largest[i] = self.largest[i - 1];
+        let Some(at) = self.largest.iter().position(|kept| kept.map_or(true, |(most, other)| bytes > most || (bytes == most && name < other))) else { return };
+        if let Some(tail) = self.largest.get_mut(at..) {
+            tail.rotate_right(1);
+            if let Some(first) = tail.first_mut() {
+                *first = Some((bytes, name));
+            }
         }
-        self.largest[at] = Some((bytes, name));
     }
 }
 
@@ -283,7 +285,7 @@ impl<'l> BodyFrames<'l> {
             }
             sum.grew = sum.grew.saturating_add(bytes);
             sum.bodies += 1;
-            if sum.most.is_none_or(|(most, _)| bytes > most) {
+            if sum.most.map_or(true, |(most, _)| bytes > most) {
                 sum.most = Some((bytes, label));
             }
             if at == InStretch::Later {

@@ -4,9 +4,9 @@
 
 use std::{format, string::String};
 
-use blaze_own::FixedString;
+use blaze_own::{DropWith, FixedString, FixedVec, cap::Vec, testing::heap};
 
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guard, guard};
 
 use blaze_id::{ContentId, ItemKey};
 use blaze_sim::{Broke, Config, Tape};
@@ -28,35 +28,44 @@ enum M {
     U8,
     Param(u32),
     Var(usize),
-    Tuple(GuardedVec<'static, usize>),
+    Tuple(FixedVec<usize, 3>),
     Ref(usize),
     Slice(usize),
-    Adt(u8, GuardedVec<'static, usize>),
+    Adt(u8, FixedVec<usize, 3>),
 }
 
 
 struct Model {
-    nodes: GuardedVec<'static, M>,
+    nodes: Vec<M>,
 }
 
 impl Default for Model {
     fn default() -> Self {
-        Self { nodes: GuardedVec::new_in(blaze_own::testing::heap().alloc()) }
+        Self { nodes: Vec::new() }
     }
 }
 
-fn collect_vec<T>(items: impl IntoIterator<Item = T>) -> GuardedVec<'static, T> {
+impl Drop for Model {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.nodes, Vec::new()).drop_with(heap().alloc());
+    }
+}
+
+fn collect_vec<T>(items: impl IntoIterator<Item = T>) -> Guard<'static, Vec<T>> {
     let items = items.into_iter();
-    let mut out = GuardedVec::with_capacity_in(items.size_hint().0, blaze_own::testing::heap().alloc());
-    for item in items {
-        out.push(item);
+    let alloc = heap().alloc();
+    let mut out = guard(with alloc = alloc { Vec::with_capacity(items.size_hint().0) }, alloc);
+    with alloc = alloc {
+        for item in items {
+            out.0.push(item);
+        }
     }
     out
 }
 
 impl Model {
     fn push(&mut self, m: M) -> usize {
-        self.nodes.push(m);
+        with alloc = heap().alloc() { self.nodes.push(m); }
         self.nodes.len() - 1
     }
 
@@ -78,7 +87,10 @@ impl Model {
         match tape.index(4, "node kind") {
             0 => {
                 let len = tape.index(4, "tuple len");
-                let kids = collect_vec((0..len).map(|_| self.draw(tape, depth - 1, vars, params)));
+                let mut kids = FixedVec::new();
+                for _ in 0..len {
+                    assert!(kids.push(self.draw(tape, depth - 1, vars, params)).is_ok());
+                }
                 self.push(M::Tuple(kids))
             }
             1 => {
@@ -91,7 +103,10 @@ impl Model {
             }
             _ => {
                 let d = tape.int_in(0u8..=1, "adt");
-                let kids = collect_vec((0..usize::from(d) + 1).map(|_| self.draw(tape, depth - 1, vars, params)));
+                let mut kids = FixedVec::new();
+                for _ in 0..=d {
+                    assert!(kids.push(self.draw(tape, depth - 1, vars, params)).is_ok());
+                }
                 self.push(M::Adt(d, kids))
             }
         }
@@ -100,12 +115,9 @@ impl Model {
     /// Structural equality of two model terms (variables by number).
     fn eq(&self, a: usize, b: usize) -> bool {
         match (&self.nodes[a], &self.nodes[b]) {
+            (M::Adt(d, _), M::Adt(e, _)) if d != e => false,
             (M::Tuple(x), M::Tuple(y)) | (M::Adt(_, x), M::Adt(_, y)) => {
-                let same_head = match (&self.nodes[a], &self.nodes[b]) {
-                    (M::Adt(d, _), M::Adt(e, _)) => d == e,
-                    _ => true,
-                };
-                same_head && x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| self.eq(*p, *q))
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| self.eq(*p, *q))
             }
             (M::Ref(x), M::Ref(y)) | (M::Slice(x), M::Slice(y)) => self.eq(*x, *y),
             (x, y) => x == y,
@@ -125,13 +137,13 @@ fn build(tys: &mut Tys<'_>, m: &Model, at: usize, vars: &[Ty], params: Option<&[
         M::I32 => Ty::int(IntTy::I32),
         M::U8 => Ty::uint(UintTy::U8),
         M::Param(i) => match params {
-            Some(p) => p[usize::try_from(*i).unwrap_or(0)],
+            Some(p) => p[crate::ids::ix(*i)],
             None => tys.param(*i),
         },
         M::Var(v) => vars[*v],
         M::Tuple(k) => {
-            let kids: GuardedVec<'static, Ty> = collect_vec(k.iter().map(|c| build(tys, m, *c, vars, params)));
-            tys.tuple_of(&kids)
+            let kids = collect_vec(k.iter().map(|c| build(tys, m, *c, vars, params)));
+            tys.tuple_of(&kids.0)
         }
         M::Ref(k) => {
             let t = build(tys, m, *k, vars, params);
@@ -142,8 +154,8 @@ fn build(tys: &mut Tys<'_>, m: &Model, at: usize, vars: &[Ty], params: Option<&[
             tys.slice(t)
         }
         M::Adt(d, k) => {
-            let kids: GuardedVec<'static, Ty> = collect_vec(k.iter().map(|c| build(tys, m, *c, vars, params)));
-            let l = tys.mk_ty_list(&kids);
+            let kids = collect_vec(k.iter().map(|c| build(tys, m, *c, vars, params)));
+            let l = tys.mk_ty_list(&kids.0);
             let def = tys.def(key(*d));
             tys.adt(def, l)
         }
@@ -172,7 +184,7 @@ fn interning_is_structural() {
 /// Robinson unification over the model: the slow reference.
 fn model_unify(m: &Model, a: usize, b: usize, sub: &mut [Option<usize>]) -> bool {
     let mut work = collect_vec([(a, b)]);
-    while let Some((x, y)) = work.pop() {
+    while let Some((x, y)) = work.0.pop() {
         let x = walk(m, x, sub);
         let y = walk(m, y, sub);
         match (&m.nodes[x], &m.nodes[y]) {
@@ -194,7 +206,7 @@ fn model_unify(m: &Model, a: usize, b: usize, sub: &mut [Option<usize>]) -> bool
                     return false;
                 }
                 for pair in p.iter().copied().zip(q.iter().copied()) {
-                    work.push(pair);
+                    with alloc = heap().alloc() { work.0.push(pair); }
                 }
             }
             (M::Adt(d, p), M::Adt(e, q)) => {
@@ -202,10 +214,10 @@ fn model_unify(m: &Model, a: usize, b: usize, sub: &mut [Option<usize>]) -> bool
                     return false;
                 }
                 for pair in p.iter().copied().zip(q.iter().copied()) {
-                    work.push(pair);
+                    with alloc = heap().alloc() { work.0.push(pair); }
                 }
             }
-            (M::Ref(p), M::Ref(q)) | (M::Slice(p), M::Slice(q)) => work.push((*p, *q)),
+            (M::Ref(p), M::Ref(q)) | (M::Slice(p), M::Slice(q)) => with alloc = heap().alloc() { work.0.push((*p, *q)) },
             (p, q) => {
                 if p != q {
                     return false;
@@ -228,13 +240,13 @@ fn walk(m: &Model, mut x: usize, sub: &[Option<usize>]) -> usize {
 
 fn occurs(m: &Model, v: usize, t: usize, sub: &[Option<usize>]) -> bool {
     let mut work = collect_vec([t]);
-    while let Some(x) = work.pop() {
+    while let Some(x) = work.0.pop() {
         let x = walk(m, x, sub);
         match &m.nodes[x] {
             M::Var(w) if *w == v => return true,
-            M::Tuple(k) | M::Adt(_, k) => work.extend_from_slice(k),
-            M::Ref(k) | M::Slice(k) => work.push(*k),
-            _ => {}
+            M::Tuple(k) | M::Adt(_, k) => with alloc = heap().alloc() { work.0.extend_from_slice(k) },
+            M::Ref(k) | M::Slice(k) => with alloc = heap().alloc() { work.0.push(*k) },
+            M::Bool | M::I32 | M::U8 | M::Param(_) | M::Var(_) => {}
         }
     }
     false
@@ -251,9 +263,10 @@ fn unify_matches_robinson() {
         let model_ok = model_unify(&m, a, b, &mut sub[..nvars]);
 
         let mut cx = TyCx::new_in(blaze_own::testing::heap().alloc());
-        let vars: GuardedVec<'static, Ty> = collect_vec((0..nvars).map(|_| cx.next_ty_var()));
-        let ta = build(&mut cx.tys, &m, a, &vars, None);
-        let tb = build(&mut cx.tys, &m, b, &vars, None);
+        let vars = collect_vec((0..nvars).map(|_| cx.next_ty_var()));
+        let vars = vars.0.as_slice();
+        let ta = build(&mut cx.tys, &m, a, vars, None);
+        let tb = build(&mut cx.tys, &m, b, vars, None);
         let got = cx.eq(ta.arg(), tb.arg(), &mut AllInvariant);
         oracle(got.is_ok() == model_ok, || format!("blaze: {got:?}, model unifies: {model_ok}"))?;
         if got.is_ok() {
@@ -284,13 +297,13 @@ fn snapshots(tape: &Tape, p: SnapPlant) -> Result<(), Broke> {
         SnapPlant::ForgetIntUndo => Plant::ForgetIntUndo,
     };
     let n = 1 + tape.index(5, "vars");
-    let mut vars: GuardedVec<'static, Ty> = GuardedVec::new_in(blaze_own::testing::heap().alloc());
+    let mut vars = FixedVec::<Ty, 5>::new();
     for _ in 0..n {
-        vars.push(match tape.index(3, "var kind") {
+        assert!(vars.push(match tape.index(3, "var kind") {
             0 => cx.next_ty_var(),
             1 => cx.next_int_var(),
             _ => cx.next_float_var(),
-        });
+        }).is_ok());
     }
     // Some bindings before the snapshot, kept.
     let before_ops = tape.index(3, "ops before");
@@ -298,7 +311,8 @@ fn snapshots(tape: &Tape, p: SnapPlant) -> Result<(), Broke> {
     for _ in 0..before_ops {
         kept += usize::from(random_op(tape, &mut cx, &vars));
     }
-    let before: GuardedVec<'static, Ty> = collect_vec(vars.iter().map(|v| cx.resolve_ty(*v)));
+    let before = collect_vec(vars.iter().map(|v| cx.resolve_ty(*v)));
+    let before = before.0.as_slice();
     let s = cx.snapshot();
     let ops = 1 + tape.index(6, "ops");
     for _ in 0..ops {
@@ -356,7 +370,7 @@ fn substitution_matches_the_model() {
         let t = m.draw(tape, 4, 0, 3);
         let args = core::array::from_fn::<_, 3, _>(|_| m.draw(tape, 2, 0, 0));
         let mut cx = TyCx::new_in(blaze_own::testing::heap().alloc());
-        let arg_tys: GuardedVec<'static, Ty> = collect_vec(args.iter().map(|a| build(&mut cx.tys, &m, *a, &[], None)));
+        let arg_tys = args.map(|a| build(&mut cx.tys, &m, a, &[], None));
         let list = cx.tys.mk_ty_list(&arg_tys);
         let term = build(&mut cx.tys, &m, t, &[], None);
         let got = cx.subst_ty(term, list).map_err(|e| Broke::Oracle(format!("substitution refused: {e}")))?;
@@ -372,14 +386,14 @@ fn substitution_matches_the_model() {
 
 fn reaches(m: &Model, from: usize, to: usize) -> bool {
     let mut work = collect_vec([from]);
-    while let Some(x) = work.pop() {
+    while let Some(x) = work.0.pop() {
         if x == to {
             return true;
         }
         match &m.nodes[x] {
-            M::Tuple(k) | M::Adt(_, k) => work.extend_from_slice(k),
-            M::Ref(k) | M::Slice(k) => work.push(*k),
-            _ => {}
+            M::Tuple(k) | M::Adt(_, k) => with alloc = heap().alloc() { work.0.extend_from_slice(k) },
+            M::Ref(k) | M::Slice(k) => with alloc = heap().alloc() { work.0.push(*k) },
+            M::Bool | M::I32 | M::U8 | M::Param(_) | M::Var(_) => {}
         }
     }
     false
@@ -430,7 +444,7 @@ fn aliases_defer_unless_structural() {
     let alias = cx.tys.alias(AliasKind::Projection, item, args);
     let i32_ = Ty::int(IntTy::I32);
     assert_eq!(cx.eq(alias.arg(), i32_.arg(), &mut AllInvariant), Ok(true));
-    let goals: GuardedVec<'static, _> = collect_vec(cx.goals().iter().copied());
+    let goals = cx.goals();
     assert_eq!(goals.len(), 1, "one projection goal");
     match cx.tys.pred_kind(goals[0]) {
         PredKind::Projection(a, t) => {
@@ -529,7 +543,8 @@ fn node_at_round_trips_every_node_and_refuses_the_rest() {
             let at = m.draw(tape, 3, vars.len(), 2);
             build(&mut cx.tys, &m, at, &vars, None);
         }
-        let _ = cx.tys.const_value(Ty::uint(UintTy::Usize), u128::from(tape.index(9, "len") as u32));
+        let len = blaze_int::Cast::<usize, u128>::widen(tape.index(9, "len"));
+        let _ = cx.tys.const_value(Ty::uint(UintTy::Usize), len);
         let classes = [
             (crate::ids::TAG_TY, cx.tys.ty.len()),
             (crate::ids::TAG_REGION, cx.tys.re.len()),
@@ -538,7 +553,8 @@ fn node_at_round_trips_every_node_and_refuses_the_rest() {
         ];
         for (tag, rows) in classes {
             for i in 0..rows {
-                let bits = (u32::try_from(i).unwrap_or(u32::MAX) << 2) | tag;
+                let Ok(row) = u32::try_from(i) else { panic!("arena row exceeds u32") };
+                let bits = (row << 2) | tag;
                 let got = cx.tys.node_at(bits);
                 oracle(got.map(Node::bits) == Some(bits), || format!("node_at({bits:#x}) of row {i} gave {got:?}"))?;
                 let Some(node) = got else { continue };
@@ -551,7 +567,8 @@ fn node_at_round_trips_every_node_and_refuses_the_rest() {
                     oracle(l.node() == node, || format!("{node:?} as a list is {l:?}"))?;
                 }
             }
-            let past = (u32::try_from(rows).unwrap_or(u32::MAX) << 2) | tag;
+            let Ok(row_count) = u32::try_from(rows) else { panic!("arena length exceeds u32") };
+            let past = (row_count << 2) | tag;
             oracle(cx.tys.node_at(past).is_none(), || format!("node_at({past:#x}) past {rows} rows of class {tag}"))?;
         }
         oracle(Ty::BOOL.node().as_region().is_none() && Region::STATIC.node().as_ty().is_none(), || {
@@ -562,21 +579,24 @@ fn node_at_round_trips_every_node_and_refuses_the_rest() {
 
 /// The variables a tape makes and binds: types, ints, floats and consts.
 struct Tape4 {
-    tys: GuardedVec<'static, Ty>,
-    consts: GuardedVec<'static, crate::Const>,
+    tys: FixedVec<Ty, 6>,
+    consts: FixedVec<crate::Const, 3>,
 }
 
 fn tape_vars(tape: &Tape, cx: &mut TyCx<'_>) -> Tape4 {
     let n = 2 + tape.index(5, "vars");
-    let mut tys = GuardedVec::new_in(blaze_own::testing::heap().alloc());
+    let mut tys = FixedVec::new();
     for _ in 0..n {
-        tys.push(match tape.index(3, "var kind") {
+        assert!(tys.push(match tape.index(3, "var kind") {
             0 => cx.next_ty_var(),
             1 => cx.next_int_var(),
             _ => cx.next_float_var(),
-        });
+        }).is_ok());
     }
-    let consts = collect_vec((0..1 + tape.index(3, "const vars")).map(|_| cx.next_const_var()));
+    let mut consts = FixedVec::new();
+    for _ in 0..1 + tape.index(3, "const vars") {
+        assert!(consts.push(cx.next_const_var()).is_ok());
+    }
     Tape4 { tys, consts }
 }
 
@@ -587,7 +607,8 @@ fn tape_op(tape: &Tape, cx: &mut TyCx<'_>, v: &Tape4) {
         let b = if tape.coin("const b var") {
             v.consts[tape.index(v.consts.len(), "const b")]
         } else {
-            cx.tys.const_value(Ty::uint(UintTy::Usize), u128::from(tape.index(3, "value") as u32))
+            let value = blaze_int::Cast::<usize, u128>::widen(tape.index(3, "value"));
+            cx.tys.const_value(Ty::uint(UintTy::Usize), value)
         };
         let _ = cx.eq(a.arg(), b.arg(), &mut AllInvariant);
         return;
@@ -608,9 +629,9 @@ fn tape_op(tape: &Tape, cx: &mut TyCx<'_>, v: &Tape4) {
 }
 
 /// Every variable of every table, by its row, with the kind the binding log names it by.
-fn every_var(cx: &TyCx<'_>) -> GuardedVec<'static, (crate::VarId, Node)> {
+fn every_var(cx: &TyCx<'_>) -> Guard<'static, Vec<(crate::VarId, Node)>> {
     use crate::kind::{ct, ty};
-    let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
+    let mut out = guard(Vec::new(), heap().alloc());
     for (kind, tag, k) in [
         (VarKind::Ty, crate::ids::TAG_TY, ty::TY_VAR),
         (VarKind::Int, crate::ids::TAG_TY, ty::INT_VAR),
@@ -618,9 +639,9 @@ fn every_var(cx: &TyCx<'_>) -> GuardedVec<'static, (crate::VarId, Node)> {
         (VarKind::Const, crate::ids::TAG_CONST, ct::VAR),
     ] {
         for i in 0..cx.vars.var_count(kind) {
-            let index = u32::try_from(i).unwrap_or(u32::MAX);
+            let Ok(index) = u32::try_from(i) else { panic!("variable index exceeds u32") };
             let row = cx.var_row(tag, k, index);
-            out.push((crate::VarId { kind, index }, Node((row << 2) | tag)));
+            with alloc = heap().alloc() { out.0.push((crate::VarId { kind, index }, Node((row << 2) | tag))); }
         }
     }
     out
@@ -635,8 +656,8 @@ fn probe_node(cx: &TyCx<'_>, n: Node) -> Node {
 }
 
 /// The unbound roots, whose `probe` is themselves.
-fn unbound_roots(cx: &TyCx<'_>) -> GuardedVec<'static, crate::VarId> {
-    collect_vec(every_var(cx).iter().copied().filter(|(_, n)| probe_node(cx, *n) == *n).map(|(v, _)| v))
+fn unbound_roots(cx: &TyCx<'_>) -> Guard<'static, Vec<crate::VarId>> {
+    collect_vec(every_var(cx).0.iter().copied().filter(|(_, n)| probe_node(cx, *n) == *n).map(|(v, _)| v))
 }
 
 fn binding_log(tape: &Tape, plant: Plant) -> Result<(), Broke> {
@@ -644,16 +665,16 @@ fn binding_log(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     cx.vars.plant = plant;
     let v = tape_vars(tape, &mut cx);
     let ops = 1 + tape.index(8, "ops");
-    let mut snaps = GuardedVec::new_in(blaze_own::testing::heap().alloc());
+    let mut snaps = FixedVec::<_, 8>::new();
     for step in 0..ops {
         if tape.one_in(4, "open") {
-            snaps.push((cx.snapshot(), cx.vars.bindings().len()));
+            assert!(snaps.push((cx.snapshot(), cx.vars.bindings().len())).is_ok());
         }
         // (2): probe equals shallow_resolve and writes nothing.
         let undo = cx.vars.undo_len();
-        let probed: GuardedVec<'static, (Node, Node)> = collect_vec(every_var(&cx).iter().map(|(_, n)| (*n, probe_node(&cx, *n))));
+        let probed = collect_vec(every_var(&cx).0.iter().map(|(_, n)| (*n, probe_node(&cx, *n))));
         oracle(cx.vars.undo_len() == undo, || format!("step {step}: probing wrote {} undo entries", cx.vars.undo_len() - undo))?;
-        for &(n, p) in probed.iter() {
+        for &(n, p) in probed.0.iter() {
             let s = match n.as_ty() {
                 Some(t) => cx.shallow_resolve(t).node(),
                 None => cx.shallow_resolve_const(n.konst()).node(),
@@ -665,11 +686,12 @@ fn binding_log(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let before = cx.vars.bindings().len();
         tape_op(tape, &mut cx, &v);
         let after = unbound_roots(&cx);
-        let mut changed: GuardedVec<'static, crate::VarId> = collect_vec(roots.iter().filter(|r| !after.contains(r)).copied());
-        let mut logged: GuardedVec<'static, crate::VarId> = collect_vec(cx.vars.bindings()[before..].iter().copied());
-        changed.sort_unstable();
-        logged.sort_unstable();
-        logged.dedup();
+        let mut changed = collect_vec(roots.0.iter().filter(|r| !after.0.contains(r)).copied());
+        let mut logged = collect_vec(cx.vars.bindings()[before..].iter().copied());
+        changed.0.sort_unstable();
+        logged.0.sort_unstable();
+        logged.0.dedup();
+        let (changed, logged) = (changed.0.as_slice(), logged.0.as_slice());
         oracle(changed == logged, || format!("step {step}: the log grew by {logged:?}, the roots that changed are {changed:?}"))?;
         if tape.one_in(3, "close") {
             if let Some((s, len)) = snaps.pop() {
@@ -752,7 +774,7 @@ fn var_node_names_each_variable_and_nothing_past_the_count() {
         assert_eq!(cx.var_node(v), Some(n), "{v:?}");
     }
     for kind in [VarKind::Ty, VarKind::Int, VarKind::Float, VarKind::Const, VarKind::Region] {
-        let past = cx.vars.var_count(kind) as u32;
+        let Ok(past) = u32::try_from(cx.vars.var_count(kind)) else { panic!("variable count exceeds u32") };
         assert_eq!(cx.var_node(VarId { kind, index: past }), None, "{kind:?}");
     }
 }
@@ -811,14 +833,14 @@ fn effect_poly_map_pure_vs_suspend_lowering_mode() {
 /// `EffectRowSet::union`, deduplicates variables, specializes to `PlainFn` for `(PURE, PURE)` and
 /// `MachineCoroutine` for `(PURE, SUSPEND)`, and enforces the inline variable bound.
 #[test]
-fn effect_poly_zip_with_multi_var_union_and_specialization() {
+fn effect_poly_zip_with_multi_var_union_and_specialization() -> Result<(), EffectPolyError> {
     let e1 = EffectVar(1);
     let e2 = EffectVar(2);
     let f_row = EffectRowSet::poly(EffectSet::ALLOC, e1);
     let g_row = EffectRowSet::poly(EffectSet::PURE, e2);
 
-    let zip_row = f_row.union(g_row).expect("two vars fit in inline row set");
-    let zip_rev = g_row.union(f_row).expect("union is commutative");
+    let zip_row = f_row.union(g_row)?;
+    let zip_rev = g_row.union(f_row)?;
     assert_eq!(zip_row, zip_rev, "canonical variable order makes union commutative");
     assert_eq!(zip_row.base(), EffectSet::ALLOC);
     assert_eq!(zip_row.vars(), &[e1, e2]);
@@ -828,7 +850,7 @@ fn effect_poly_zip_with_multi_var_union_and_specialization() {
     assert_eq!(zip_row.lowering_mode(), None);
 
     // Union deduplicates shared variables cleanly.
-    let deduped = zip_row.union(EffectRowSet::poly(EffectSet::PURE, e1)).expect("dedup keeps var count at 2");
+    let deduped = zip_row.union(EffectRowSet::poly(EffectSet::PURE, e1))?;
     assert_eq!(deduped, zip_row);
 
     // `(PURE, PURE)` -> `ALLOC`, `PlainFn` (no coroutine overhead).
@@ -860,12 +882,14 @@ fn effect_poly_zip_with_multi_var_union_and_specialization() {
 
     // Exceeding `MAX_ROW_VARS` fails with `TooManyEffectVars`.
     let mut row = EffectRowSet::PURE;
-    for i in 0..u32::try_from(MAX_ROW_VARS).unwrap_or(4) {
-        row = row.union(EffectRowSet::poly(EffectSet::PURE, EffectVar(i))).expect("within MAX_ROW_VARS");
+    let Ok(limit) = u32::try_from(MAX_ROW_VARS) else { panic!("effect row capacity exceeds u32") };
+    for i in 0..limit {
+        row = row.union(EffectRowSet::poly(EffectSet::PURE, EffectVar(i)))?;
     }
     assert_eq!(row.var_count(), MAX_ROW_VARS);
     let overflow = row.union(EffectRowSet::poly(EffectSet::PURE, EffectVar(99)));
     assert_eq!(overflow, Err(EffectPolyError::TooManyEffectVars { max: MAX_ROW_VARS }));
+    Ok(())
 }
 
 /// `dyn Fn` object-safety: non-suspending callbacks (`ALLOC | PANIC`, `PURE`) coerce when within
@@ -898,7 +922,7 @@ fn effect_poly_dyn_fn_object_safety_and_subtyping() {
 /// `specialize_call` enforces caller effect allowances (`EffectExceedsAllowed`) and rejects
 /// partially bound polymorphic rows (`UnboundEffectVar`).
 #[test]
-fn effect_poly_specialize_call_rejects_disallowed_and_unbound() {
+fn effect_poly_specialize_call_rejects_disallowed_and_unbound() -> Result<(), EffectPolyError> {
     let e1 = EffectVar(10);
     let e2 = EffectVar(20);
 
@@ -919,8 +943,7 @@ fn effect_poly_specialize_call_rejects_disallowed_and_unbound() {
 
     // Missing binding for `e2` fails with `UnboundEffectVar(e2)`.
     let zip_row = EffectRowSet::poly(EffectSet::ALLOC, e1)
-        .union(EffectRowSet::poly(EffectSet::PURE, e2))
-        .expect("two vars fit");
+        .union(EffectRowSet::poly(EffectSet::PURE, e2))?;
     assert_eq!(
         specialize_call(zip_row, &[(e1, EffectSet::PURE)], EffectSet::HOST_ALL),
         Err(EffectPolyError::UnboundEffectVar(e2))
@@ -930,6 +953,7 @@ fn effect_poly_specialize_call_rejects_disallowed_and_unbound() {
         specialize_call(zip_row, &[], EffectSet::HOST_ALL),
         Err(EffectPolyError::UnboundEffectVar(e1))
     );
+    Ok(())
 }
 
 /// Algebraic laws of `EffectRowSet`: commutativity, idempotence, instantiation order-independence,

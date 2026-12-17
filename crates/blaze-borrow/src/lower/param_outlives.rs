@@ -40,32 +40,185 @@
 //! is strictly additive and sound: invalid outlives still fail `UnprovenOutlives`.
 
 use blaze_flow::flow::Origin;
-use blaze_own::{BTreeMap, BTreeSet, Vec};
+use blaze_flow::ScratchVec;
+use blaze_own::{BTreeMap, BTreeSet};
 use blaze_typeck::region_facts::{ClauseView, Outlives, RegionFacts, UnreadWhy};
 use blaze_typeck::regions::{NotKnown, Region, Unknown, region_arity};
-use blaze_typeck::{ExprId, ItemKey, List, PNode, PTy, PTys};
+use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy, PTys};
 use core::alloc::Allocator;
+use core::hash::{Hash, Hasher};
 
 use crate::lower::{CallBounds, Facts, Form, Lower, MOST_POSITIONS, OutlivesType, Plant, Refusal, SigLife, TyD};
+use crate::relate::StructuralHash;
 
 pub use blaze_typeck::borrow_air::ParamOrigin;
+
+/// Body types index the laid signature. Once an equality is followed both
+/// the type and its region column come from the owner's clause instead.
+#[derive(Clone, Copy)]
+enum ArgumentSlots<'a> {
+    Body(u32),
+    Clause(&'a [Region]),
+}
+
+impl ArgumentSlots<'_> {
+    fn skip(self, count: u32) -> Option<Self> {
+        match self {
+            Self::Body(at) => at.checked_add(count).map(Self::Body),
+            Self::Clause(rs) => {
+                let Ok(n) = usize::try_from(count) else { return None };
+                rs.get(n..).map(Self::Clause)
+            }
+        }
+    }
+}
 
 /// Read bounds in discovery order per parameter. Precomputed facts retain their
 /// multiplicity, while additional walks only contribute previously unseen pairs.
 pub(super) struct ParamBounds<A: Allocator> {
-    by_param: BTreeMap<u32, Vec<Origin, A>, A>,
+    by_param: BTreeMap<u32, ScratchVec<Origin, A>, A>,
     seen: BTreeSet<(u32, Origin), A>,
+    declared: Option<BTreeMap<u32, ScratchVec<Region, A>, A>>,
+    projections: core::cell::OnceCell<BTreeMap<(ItemKey, Name, u32), ProjectionGroup<A>, A>>,
+}
+
+/// Rigid inputs use the complete region key. A clause that binds an input
+/// lifetime must still be unified against the actual slots in grain.rs.
+pub(super) struct ProjectionGroup<A: Allocator> {
+    // Each erased argument class is identified by its first clause row.
+    shapes: BTreeMap<u64, ScratchVec<(List, usize), A>, A>,
+    rows: BTreeMap<(usize, Option<u64>), ScratchVec<usize, A>, A>,
+    // Before comparing argument types, implied bounds validate each plain
+    // column and, at the first valid one, the body's slot range. Keep that
+    // refusal order even for columns the structural index rules out.
+    plain_before_error: bool,
+    error: Option<Form>,
+}
+
+fn region_key(regions: impl Iterator<Item = Option<Region>>) -> u64 {
+    let mut h = StructuralHash::new();
+    for r in regions {
+        r.hash(&mut h);
+    }
+    h.finish()
+}
+
+impl<A: Allocator + Copy> ProjectionGroup<A> {
+    fn class(&self, hash: u64, heads: PTys<'_>, tys: PTys<'_>, args: &[PTy]) -> Option<usize> {
+        for &(list, first) in self.shapes.get(&hash)?.iter() {
+            // Only readable lists enter the index.
+            let Ok(other) = heads.list(list) else { return None };
+            if other.len() == args.len() && args.iter().zip(other).all(|(&a, &b)| erased_pty_eq(tys, a, heads, b)) {
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    fn add(&mut self, tys: PTys<'_>, args: List, cv: ClauseView<'_>, row: usize, alloc: A) {
+        let inputs = cv.col.child(args.len)
+            .and_then(|rhs| cv.col.as_slice().len().checked_sub(rhs.len()))
+            .and_then(|n| cv.col.as_slice().get(..n));
+        let types = tys.list(args);
+        if cv.binders == 0 && self.error.is_none() {
+            if types.is_err() {
+                self.error = Some(Form::SigColumnType);
+            } else if cv.col.children().checked_sub(1) != Some(args.len) || inputs.is_none() {
+                self.error = Some(Form::SigUnaligned);
+            } else {
+                self.plain_before_error = true;
+            }
+        }
+        let (Ok(types), Some(inputs)) = (types, inputs) else { return };
+        let Some(hash) = erased_args_key(tys, types) else { return };
+        let shape = match self.class(hash, tys, tys, types) {
+            Some(first) => first,
+            None => {
+                self.shapes.entry(hash).or_insert_with(|| ScratchVec::new_in(alloc)).push((args, row));
+                row
+            }
+        };
+        let regions = if inputs.iter().any(|r| matches!(r, Region::Late { binder: 0, var } if *var < cv.binders)) {
+            None
+        } else {
+            Some(region_key(inputs.iter().copied().map(Some)))
+        };
+        self.rows.entry((shape, regions)).or_insert_with(|| ScratchVec::new_in(alloc)).push(row);
+    }
+
+    fn bucket(&self, shape: usize, regions: Option<u64>) -> &[usize] {
+        self.rows.get(&(shape, regions)).map_or(&[], |rows| rows.as_slice())
+    }
+
+    pub(super) fn matching(&self, tys: PTys<'_>, args: &[PTy], mine: &[Option<Region>]) -> ProjectionRows<'_> {
+        let class = erased_args_key(tys, args).and_then(|hash| self.class(hash, tys, tys, args));
+        let Some(shape) = class else { return ProjectionRows { exact: &[], bound: &[] } };
+        ProjectionRows {
+            exact: self.bucket(shape, Some(region_key(mine.iter().copied()))),
+            bound: self.bucket(shape, None),
+        }
+    }
+}
+
+/// Merge the two disjoint buckets in the original declaration order.
+pub(super) struct ProjectionRows<'a> {
+    exact: &'a [usize],
+    bound: &'a [usize],
+}
+
+impl Iterator for ProjectionRows<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let rows = match (self.exact.first(), self.bound.first()) {
+            (Some(a), Some(b)) if b < a => &mut self.bound,
+            (Some(_), Some(_) | None) => &mut self.exact,
+            (None, Some(_)) => &mut self.bound,
+            (None, None) => return None,
+        };
+        let current = *rows;
+        let (&row, rest) = current.split_first()?;
+        *rows = rest;
+        Some(row)
+    }
 }
 
 impl<A: Allocator + Copy> ParamBounds<A> {
     pub(super) fn new_in(alloc: A) -> Self {
-        Self { by_param: BTreeMap::new_in(alloc), seen: BTreeSet::new_in(alloc) }
+        Self {
+            by_param: BTreeMap::new_in(alloc),
+            seen: BTreeSet::new_in(alloc),
+            declared: None,
+            projections: core::cell::OnceCell::new(),
+        }
+    }
+
+    /// Index this owner's clauses once. The structural and region checks at
+    /// each use still distinguish different instances of the same projection.
+    pub(super) fn projection_group(&self, views: &[ClauseView<'_>], tys: PTys<'_>, key: (ItemKey, Name, u32)) -> Option<&ProjectionGroup<A>> {
+        let rows = self.projections.get_or_init(|| {
+            let alloc = *self.by_param.allocator();
+            let mut index = BTreeMap::new_in(alloc);
+            for (i, cv) in views.iter().enumerate() {
+                if let Ok(PNode::ExProj { trait_, name, args, .. }) = tys.node(cv.col.ty()) {
+                    let group = index.entry((trait_, name, args.len)).or_insert_with(|| ProjectionGroup {
+                        shapes: BTreeMap::new_in(alloc),
+                        rows: BTreeMap::new_in(alloc),
+                        plain_before_error: false,
+                        error: None,
+                    });
+                    group.add(tys, args, *cv, i, alloc);
+                }
+            }
+            index
+        });
+        rows.get(&key)
     }
 
     fn record(&mut self, param: u32, outer: Origin, precomputed: bool) {
         if self.seen.insert((param, outer)) || precomputed {
             let alloc = *self.by_param.allocator();
-            self.by_param.entry(param).or_insert_with(|| Vec::new_in(alloc)).push(outer);
+            self.by_param.entry(param).or_insert_with(|| ScratchVec::new_in(alloc)).push(outer);
         }
     }
 
@@ -79,14 +232,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// whether it holds another type whose lifetimes the lowering does not count as positions:
     /// an alias, an opaque type, a closure, a coroutine, a trait object, an inference variable,
     /// an error, or a fn pointer whose parameters or result hold a reference.
-    pub(crate) fn unplaced(&self, t: PTy, e: ExprId, params: &mut Vec<u32, A>) -> Result<bool, Refusal> {
-        self.outlives_components(t, e, params, false)
-    }
-
-    /// For a bound on the value itself, a closure or async block stores its captures.
-    /// A projection of that same value can depend on other types (e.g. its output).
-    /// Only open the captures for the former, and only with an exact capture witness.
-    pub(crate) fn outlives_components(&self, t: PTy, e: ExprId, params: &mut Vec<u32, A>, captures: bool) -> Result<bool, Refusal> {
+    ///
+    /// For a bound on the value itself, open captures only with an exact witness.
+    pub(crate) fn outlives_components(&self, t: PTy, e: ExprId, params: &mut ScratchVec<u32, A>) -> Result<bool, Refusal> {
         let mut stack = crate::lower::TyStack::new(t, self.alloc);
         let mut steps = 0u32;
         while let Some(t) = stack.pop() {
@@ -96,14 +244,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             }
             match self.node(t, e)? {
                 PNode::Param(u) => params.push(u),
-                PNode::Closure { owner, ordinal, .. } if captures && owner == self.body.owner => {
-                    let Some(upvars) = self.ck.closures.column::<3>().get(ordinal as usize) else {
+                PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
+                    let Ok(row) = usize::try_from(ordinal) else { return self.refuse(Form::Bound, e) };
+                    let Some(upvars) = self.ck.closures.column::<3>().get(row) else {
                         return self.refuse(Form::Malformed, e);
                     };
                     let Some(tuple) = *upvars else { return Ok(true) };
                     stack.push(tuple);
                 }
-                PNode::Future(block, _, _) if captures => {
+                PNode::Future(block, _, _) => {
                     if !matches!(self.expr(block)?, blaze_typeck::Expr::AsyncBlock { .. })
                         || !matches!(self.ck.coroutine_witness(block), Some(blaze_typeck::CoroutineWitness::NeedsSavedLocals | blaze_typeck::CoroutineWitness::Complete))
                     {
@@ -111,13 +260,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                     // The borrow of a by-reference capture is already a position of the
                     // value in npos. Its referent can additionally contain a caller parameter.
-                    let rows = self.ck.captures.column::<0>();
-                    let start = rows.partition_point(|&at| at < block);
-                    for i in start..rows.len() {
-                        if rows[i] != block { break; }
-                        let pat = self.ck.captures.column::<1>()[i];
-                        let Some(&ty) = self.ck.local_ty.get(pat.ix()) else { return self.refuse(Form::Malformed, e) };
-                        stack.push(ty);
+                    if <blaze_typeck::ActiveEnv as blaze_typeck::EnvRule>::PLACES {
+                        for field in crate::lower::grain::capture_fields(self.ck, block) {
+                            let Some(ty) = field.place_ty(self.ck) else { return self.refuse(Form::Malformed, e) };
+                            stack.push(ty);
+                        }
+                    } else {
+                        for field in crate::lower::grain::whole_fields(self.ck, block) {
+                            let Some(ty) = field.place_ty(self.ck) else { return self.refuse(Form::Malformed, e) };
+                            stack.push(ty);
+                        }
                     }
                 }
                 // A bound on the value itself (`g::<impl Sized>(h(&s))`, `T: 'static`): an
@@ -125,18 +277,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 // hidden output's regions laid into them, RFC 1214 / the Reference, "impl
                 // Trait", "Capturing"), which the bound relates as it does a reference's; its
                 // type arguments are walked for the caller's parameters and for what has none.
-                // For a projection of the value (`captures` false) it stays unplaced.
-                PNode::Opaque(_, l) if captures => stack.extend_from_slice(self.list(l, e)?),
+                PNode::Opaque(_, l) | PNode::FnPtr(l, _) => stack.extend_from_slice(self.list(l, e)?),
                 PNode::Alias { .. }
-                | PNode::Opaque(_, _)
                 | PNode::Dynamic(_)
                 | PNode::Closure { .. }
-                | PNode::Future(..)
                 | PNode::Coroutine { .. }
                 | PNode::Infer
                 | PNode::Error => return Ok(true),
-                PNode::FnPtr(l, _) if captures => stack.extend_from_slice(self.list(l, e)?),
-                PNode::FnPtr(l, _) | PNode::FnDef(_, l) => {
+                PNode::FnDef(_, l) => {
                     for &x in self.list(l, e)? {
                         if self.npos(x, e)? > 0 {
                             return Ok(true);
@@ -193,21 +341,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     // when `Facts::implied_bounds()` returned `None` (e.g. because `Adt` or
                     // another signature type contains an unnormalized `PNode::Alias`). Keeping
                     // `param_unsure` preserves refusal on unproven bounds from the ADT itself.
-                    if under != u32::MAX
-                        && let Some(&outer) = usize::try_from(start.saturating_add(under)).ok().and_then(|ix| self.origs.get(ix))
-                        && self.inner_bound_origs.binary_search(&outer).is_err()
-                    {
-                        self.param_implied.insert(u, outer);
+                    if under != u32::MAX {
+                        let Some(ix) = start.checked_add(under) else { return self.refuse(Form::Bound, e) };
+                        let Ok(ix) = usize::try_from(ix) else { return self.refuse(Form::Bound, e) };
+                        let Some(&outer) = self.origs.get(ix) else { return self.refuse(Form::SigUnaligned, e) };
+                        if self.inner_bound_origs.binary_search(&outer).is_err() {
+                            self.param_implied.insert(u, outer);
+                        }
                     }
                 }
                 PNode::Ref(_, i) | PNode::OutRef(i) => {
                     // Never let a higher-ranked binder (`for<'x> fn(&'x U)` or
                     // `dyn for<'x> Fn(&'x U)`) overwrite an outer free reference or imply `U: 'x`.
-                    let next_under = match usize::try_from(start.saturating_add(at)).ok().and_then(|ix| self.origs.get(ix)) {
-                        Some(o) if self.inner_bound_origs.binary_search(o).is_err() => at,
-                        Some(_) | None => under,
-                    };
-                    stack.push((i, at + 1, next_under, in_adt));
+                    let Some(ix) = start.checked_add(at) else { return self.refuse(Form::Bound, e) };
+                    let Ok(ix) = usize::try_from(ix) else { return self.refuse(Form::Bound, e) };
+                    let Some(o) = self.origs.get(ix) else { return self.refuse(Form::SigUnaligned, e) };
+                    let next_under = if self.inner_bound_origs.binary_search(o).is_err() { at } else { under };
+                    let Some(child) = at.checked_add(1) else { return self.refuse(Form::Bound, e) };
+                    stack.push((i, child, next_under, in_adt));
                 }
                 PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => stack.push((i, at, under, in_adt)),
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::FnPtr(l, _) => {
@@ -217,7 +368,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let mut off = at;
                     for &x in self.list(l, e)? {
                         stack.push((x, off, under, in_adt));
-                        off += self.npos(x, e)?;
+                        let Some(next) = off.checked_add(self.npos(x, e)?) else { return self.refuse(Form::Bound, e) };
+                        off = next;
                     }
                 }
                 PNode::Adt(k, l) => {
@@ -228,11 +380,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     // without resolving owner `ExProj` equalities (e.g. `MutexGuard<'g, C::RawMutex, T>`
                     // under `C: RawCondvarTimed<RawMutex = R>`), whereas `adt_implied_param_bounds`
                     // resolves aliases through `regions.clauses(owner)`.
-                    self.adt_implied_param_bounds(k, l, start + at, lifetimes, adt.is_enum, e)?;
-                    let mut off = at + lifetimes;
+                    let Some(first) = start.checked_add(at) else { return self.refuse(Form::Bound, e) };
+                    let Some(mut off) = at.checked_add(lifetimes) else { return self.refuse(Form::Bound, e) };
+                    self.adt_implied_param_bounds(k, l, first, lifetimes, adt.is_enum, e)?;
                     for &x in self.list(l, e)? {
                         stack.push((x, off, under, in_adt || lifetimes > 0));
-                        off += self.npos(x, e)?;
+                        let Some(next) = off.checked_add(self.npos(x, e)?) else { return self.refuse(Form::Bound, e) };
+                        off = next;
                     }
                 }
                 // RFC 1214 for `dyn Trait<'a, U, Assoc = &'b V> + 'o`:
@@ -241,7 +395,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 //   their bounds, and `ExTrait(tr, args)` implies `tr`'s declared non-`Self` parameter
                 //   outlives (`trait Tr<'a, T: 'a>` -> `T: 'a`).
                 PNode::Dynamic(l) if <R::Grain as crate::lower::grain::Grain>::SLOTS => {
-                    let mut off = at + 1;
+                    let Some(mut off) = at.checked_add(1) else { return self.refuse(Form::Bound, e) };
                     let mut dyn_complete = true;
                     for &pred in self.list(l, e)? {
                         let pn = self.npos(pred, e)?;
@@ -249,11 +403,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             PNode::ExAuto(_) => {}
                             PNode::ExTrait(tr, args) => {
                                 if let Some(tl) = self.facts.trait_lifetimes(tr) {
-                                    self.trait_implied_param_bounds(tr, args, start + off, tl, e)?;
-                                    let mut a_off = off + tl;
+                                    let Some(first) = start.checked_add(off) else { return self.refuse(Form::Bound, e) };
+                                    let Some(mut a_off) = off.checked_add(tl) else { return self.refuse(Form::Bound, e) };
+                                    self.trait_implied_param_bounds(tr, args, first, tl, e)?;
                                     for &x in self.list(args, e)? {
                                         stack.push((x, a_off, u32::MAX, in_adt));
-                                        a_off += self.npos(x, e)?;
+                                        let Some(next) = a_off.checked_add(self.npos(x, e)?) else { return self.refuse(Form::Bound, e) };
+                                        a_off = next;
                                     }
                                 } else {
                                     dyn_complete = false;
@@ -261,10 +417,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             }
                             PNode::ExProj { trait_: tr, name, args, term } => {
                                 if let Some(al) = self.facts.alias_lifetimes(tr, name) {
-                                    let mut a_off = off + al;
+                                    let Some(mut a_off) = off.checked_add(al) else { return self.refuse(Form::Bound, e) };
                                     for &x in self.list(args, e)? {
                                         stack.push((x, a_off, u32::MAX, in_adt));
-                                        a_off += self.npos(x, e)?;
+                                        let Some(next) = a_off.checked_add(self.npos(x, e)?) else { return self.refuse(Form::Bound, e) };
+                                        a_off = next;
                                     }
                                     stack.push((term, a_off, u32::MAX, in_adt));
                                 } else {
@@ -305,7 +462,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                                 dyn_complete = false;
                             }
                         }
-                        off += pn;
+                        let Some(next) = off.checked_add(pn) else { return self.refuse(Form::Bound, e) };
+                        off = next;
                     }
                     if !dyn_complete && !self.implied_given {
                         self.param_all_unsure = true;
@@ -314,14 +472,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 PNode::Dynamic(_) if self.implied_given => {}
                 PNode::Alias { .. } => {
                     if under != u32::MAX {
-                        let outer_idx = match (usize::try_from(start), usize::try_from(under)) {
-                            (Ok(s), Ok(u)) => s.checked_add(u),
-                            (Err(_), _) | (_, Err(_)) => None,
-                        };
-                        if let Some(&outer) = outer_idx.and_then(|ix| self.origs.get(ix))
-                            && self.inner_bound_origs.binary_search(&outer).is_err()
-                        {
-                            self.push_param_outlives_of_arg(t, outer, e)?;
+                        let Some(ix) = start.checked_add(under) else { return self.refuse(Form::Bound, e) };
+                        let Ok(ix) = usize::try_from(ix) else { return self.refuse(Form::Bound, e) };
+                        let Some(&outer) = self.origs.get(ix) else { return self.refuse(Form::SigUnaligned, e) };
+                        if self.inner_bound_origs.binary_search(&outer).is_err() {
+                            let Some(first) = start.checked_add(at) else { return self.refuse(Form::Bound, e) };
+                            self.push_param_outlives_of_arg(t, first, outer, e)?;
                         }
                     }
                     // What an unnormalized alias implies beyond owner `ExProj` equalities is not
@@ -374,10 +530,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 if u < b.unread_below || b.trait_bounded.binary_search(&u).is_ok() {
                     certain = false;
                 }
-                for &(subject, r) in b.outlives {
-                    if subject == OutlivesType::Param(u) && known {
-                        let x = self.universal(r);
-                        self.b.known(o, x);
+                if known {
+                    // Each parameter creates its placeholder once. Consume its rows in
+                    // declaration order without rescanning every other parameter's rows.
+                    let alloc = self.alloc;
+                    let declared = self.param_implied.declared.get_or_insert_with(|| {
+                        let mut index = BTreeMap::new_in(alloc);
+                        for &(subject, r) in b.outlives {
+                            if let OutlivesType::Param(p) = subject {
+                                index.entry(p).or_insert_with(|| ScratchVec::new_in(alloc)).push(r);
+                            }
+                        }
+                        index
+                    });
+                    if let Some(rows) = declared.remove(&u) {
+                        for &r in rows.iter() {
+                            let x = self.universal(r);
+                            self.b.known(o, x);
+                        }
                     }
                 }
             }
@@ -466,9 +636,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         };
         let tys = facts.region_tys().unwrap_or(self.tys);
         let arity = crate::lower::one_call::FactsArity { facts };
-        let mut stack = Vec::new_in(self.alloc);
-        let mut regs = Vec::new_in(self.alloc);
-        let mut params = Vec::new_in(self.alloc);
+        let mut stack = ScratchVec::new_in(self.alloc);
+        let mut regs = ScratchVec::new_in(self.alloc);
+        let mut params = ScratchVec::new_in(self.alloc);
         if has_type_outlives {
             let index = clause_index(views, self.alloc);
             for o in outs.iter() {
@@ -495,15 +665,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         // - non-`Self` trait parameter outlives (`where U: Tr<'a, V>` where `trait Tr<'x, X: 'x>`
         //   -> `V: 'a`).
         // Additive only: unread or non-outlives supertraits leave `param_origin`'s `certain` intact.
-        let mut super_regs: Vec<Region, A> = Vec::new_in(self.alloc);
-        let mut non_self_outs: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
-        let mut arg_spans = Vec::new_in(self.alloc);
+        let mut super_regs: ScratchVec<Region, A> = ScratchVec::new_in(self.alloc);
+        let mut non_self_outs: ScratchVec<(u32, Region), A> = ScratchVec::new_in(self.alloc);
         for cv in views.iter() {
             let Ok(PNode::ExTrait(tr, args_list)) = tys.node(cv.col.ty()) else { continue };
             let Ok(args) = tys.list(args_list) else { continue };
             let Some(&first) = args.first() else { continue };
             let own_lts = cv.col.own();
-            let col_slots = cv.col.as_slice();
             super_regs.clear();
             collect_supertrait_self_outlives(regions, tys, tr, own_lts, &mut super_regs, self.alloc);
             non_self_outs.clear();
@@ -517,12 +685,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let ot = self.universal(r);
                     self.param_implied.insert(u, ot);
                 }
-            } else if !super_regs.is_empty()
-                && let Ok(first_slots_u32) = blaze_typeck::regions::slots(tys, first, &arity, self.alloc)
-                && let Ok(first_slots) = usize::try_from(first_slots_u32)
-                && let Some(first_end) = own_lts.len().checked_add(first_slots)
-                && let Some(first_slice) = col_slots.get(own_lts.len()..first_end)
-            {
+            } else if !super_regs.is_empty() {
+                let Some(first_slice) = cv.col.child(0) else { return self.refuse(Form::SigUnaligned, e) };
                 for &r in super_regs.iter() {
                     if decompose_type_outlives(tys, &arity, first, first_slice, r, &mut stack, &mut regs, &mut params).is_ok() {
                         self.record_components(r, &regs, &params);
@@ -530,21 +694,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
             }
             if !non_self_outs.is_empty() {
-                let mut arg_off = own_lts.len();
-                arg_spans.clear();
-                for &a in args {
-                    let Ok(n) = blaze_typeck::regions::slots(tys, a, &arity, self.alloc) else { break };
-                    let Some(next) = usize::try_from(n).ok().and_then(|n| arg_off.checked_add(n)) else { break };
-                    let Some(slice) = col_slots.get(arg_off..next) else { break };
-                    arg_spans.push((a, slice));
-                    arg_off = next;
-                }
-                // The complete column must align before committing any argument.
-                if arg_spans.len() != args.len() {
-                    continue;
+                if usize::try_from(cv.col.children()) != Ok(args.len()) {
+                    return self.refuse(Form::SigUnaligned, e);
                 }
                 for &(p, r) in non_self_outs.iter() {
-                    let Some(&(ty, slice)) = usize::try_from(p).ok().and_then(|i| arg_spans.get(i)) else { continue };
+                    let Ok(i) = usize::try_from(p) else { return self.refuse(Form::Bound, e) };
+                    let Some(&ty) = args.get(i) else { return self.refuse(Form::SigUnaligned, e) };
+                    let Some(slice) = cv.col.child(p) else { return self.refuse(Form::SigUnaligned, e) };
                     if decompose_type_outlives(tys, &arity, ty, slice, r, &mut stack, &mut regs, &mut params).is_ok() {
                         self.record_components(r, &regs, &params);
                     }
@@ -573,14 +729,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let facts: &'b F = self.facts;
         let regions = facts.regions();
         let tys = facts.region_tys().unwrap_or(self.tys);
-        let mut extracted = Vec::new_in(self.alloc);
+        let mut extracted = ScratchVec::new_in(self.alloc);
         let identity = |r: Region| match r {
             Region::Static => Some(r),
             Region::Param(i) if i < lifetimes => Some(r),
             Region::Param(_) | Region::Late { .. } => None,
         };
         collect_trait_non_self_param_outlives(regions, tys, tr, identity, &mut extracted, self.alloc);
-        self.apply_implied_bounds(args, &extracted, 1, lifetimes, |i| lt_start.saturating_add(i), e)
+        self.apply_implied_bounds(args, &extracted, 1, lifetimes, lt_start, e)
     }
 
     /// Fallback RFC 1214 implied bounds on type parameters inside an ADT `k` appearing in the
@@ -605,10 +761,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             return Ok(());
         }
         let facts: &'b F = self.facts;
-        let mut extracted: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
+        let mut extracted: ScratchVec<(u32, Region), A> = ScratchVec::new_in(self.alloc);
         extract_adt_param_outlives(facts, self.tys, adt, is_enum, &mut extracted, self.alloc);
 
-        self.apply_implied_bounds(args, &extracted, 0, lifetimes, |i| lt_start + i, e)
+        self.apply_implied_bounds(args, &extracted, 0, lifetimes, lt_start, e)
     }
 
     fn apply_implied_bounds(
@@ -617,16 +773,30 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         extracted: &[(u32, Region)],
         first_param: u32,
         lifetimes: u32,
-        position: impl Fn(u32) -> u32,
+        lt_start: u32,
         e: ExprId,
     ) -> Result<(), Refusal> {
+        if extracted.is_empty() {
+            return Ok(());
+        }
+        let Some(mut next) = lt_start.checked_add(lifetimes) else { return self.refuse(Form::Bound, e) };
+        let mut starts = ScratchVec::with_capacity_in(args.len(), self.alloc);
+        for &arg in args {
+            starts.push(next);
+            let Some(end) = next.checked_add(self.npos(arg, e)?) else { return self.refuse(Form::Bound, e) };
+            next = end;
+        }
         for &(p, r) in extracted {
-            let Some(i) = p.checked_sub(first_param).and_then(|i| usize::try_from(i).ok()) else { continue };
+            let Some(offset) = p.checked_sub(first_param) else { continue };
+            let Ok(i) = usize::try_from(offset) else { return self.refuse(Form::Bound, e) };
             let Some(&arg) = args.get(i) else { continue };
+            let Some(&start) = starts.get(i) else { return self.refuse(Form::SigUnaligned, e) };
             let outer = match r {
                 Region::Static => self.universal(Region::Static),
                 Region::Param(li) if li < lifetimes => {
-                    let Some(&o) = usize::try_from(position(li)).ok().and_then(|i| self.origs.get(i)) else { continue };
+                    let Some(index) = lt_start.checked_add(li) else { return self.refuse(Form::Bound, e) };
+                    let Ok(index) = usize::try_from(index) else { return self.refuse(Form::Bound, e) };
+                    let Some(&o) = self.origs.get(index) else { return self.refuse(Form::SigUnaligned, e) };
                     if self.inner_bound_origs.binary_search(&o).is_ok() {
                         continue;
                     }
@@ -634,7 +804,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
                 Region::Param(_) | Region::Late { .. } => continue,
             };
-            self.push_param_outlives_of_arg(arg, outer, e)?;
+            self.push_param_outlives_of_arg(arg, start, outer, e)?;
         }
         Ok(())
     }
@@ -644,7 +814,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// Stops at opaques, closures, futures, dynamic trait objects, and fn pointers; resolves
     /// `PNode::Alias` through the owner's declared `ExProj` equalities (`C: Tr<Assoc = R>`)
     /// so RFC 1214 implied bounds on associated types propagate to the equated parameter.
-    fn push_param_outlives_of_arg(&mut self, arg: PTy, outer: Origin, e: ExprId) -> Result<(), Refusal> {
+    fn push_param_outlives_of_arg(&mut self, arg: PTy, start: u32, outer: Origin, e: ExprId) -> Result<(), Refusal> {
         let facts: &'b F = self.facts;
         let regions = facts.regions();
         let head_tys = facts.region_tys().unwrap_or(self.tys);
@@ -652,44 +822,96 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             Ok(v) => Some(v),
             Err(blaze_typeck::region_facts::RegionsUnread { .. }) => None,
         };
-        // `(ty, in_head_tys, alias_hops)`
-        let mut stack: crate::lower::SmallStack<(PTy, bool, u8), 16, A> = crate::lower::SmallStack::new_in(self.alloc);
-        stack.push((arg, false, 0));
+        let arity = crate::lower::one_call::FactsArity { facts };
+        let mut stack: crate::lower::SmallStack<(PTy, ArgumentSlots<'_>), 16, A> = crate::lower::SmallStack::new_in(self.alloc);
+        stack.push((arg, ArgumentSlots::Body(start)));
+        // An equality may feed itself. Expand each distinct RHS once for this outer origin.
+        let mut followed = BTreeSet::new_in(self.alloc);
         let mut steps = 0u32;
-        while let Some((t, in_head, hops)) = stack.pop() {
+        while let Some((t, slots)) = stack.pop() {
             steps += 1;
             if steps > MOST_POSITIONS {
                 return self.refuse(Form::Bound, e);
             }
-            let cur_tys = if in_head { head_tys } else { self.tys };
+            let cur_tys = match slots {
+                ArgumentSlots::Body(_) => self.tys,
+                ArgumentSlots::Clause(_) => head_tys,
+            };
             let Ok(node) = cur_tys.node(t) else {
-                if in_head {
-                    continue;
-                }
                 return self.refuse(Form::Malformed, e);
             };
             match node {
                 PNode::Param(u) => {
                     self.param_implied.insert(u, outer);
                 }
-                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => {
-                    stack.push((i, in_head, hops));
+                PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => stack.push((i, slots)),
+                PNode::Ref(_, i) | PNode::OutRef(i) => {
+                    let Some(child) = slots.skip(1) else { return self.refuse(Form::SigUnaligned, e) };
+                    stack.push((i, child));
                 }
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => {
-                    let Ok(xs) = cur_tys.list(l) else {
-                        if in_head {
-                            continue;
-                        }
-                        return self.refuse(Form::Malformed, e);
-                    };
+                    let Ok(own) = region_arity(t, node, &arity) else { return self.refuse(Form::UnknownAdt, e) };
+                    let Some(mut children) = slots.skip(own) else { return self.refuse(Form::SigUnaligned, e) };
+                    let Ok(xs) = cur_tys.list(l) else { return self.refuse(Form::Malformed, e) };
                     for &x in xs {
-                        stack.push((x, in_head, hops));
+                        match children {
+                            ArgumentSlots::Body(at) => {
+                                stack.push((x, children));
+                                let Some(next) = at.checked_add(self.npos(x, e)?) else { return self.refuse(Form::Bound, e) };
+                                children = ArgumentSlots::Body(next);
+                            }
+                            ArgumentSlots::Clause(rs) => {
+                                let Ok(n) = blaze_typeck::regions::slots(head_tys, x, &arity, self.alloc) else {
+                                    return self.refuse(Form::SigColumnType, e);
+                                };
+                                let Ok(n) = usize::try_from(n) else { return self.refuse(Form::Bound, e) };
+                                if n > rs.len() {
+                                    return self.refuse(Form::SigUnaligned, e);
+                                }
+                                let (child, rest) = rs.split_at(n);
+                                stack.push((x, ArgumentSlots::Clause(child)));
+                                children = ArgumentSlots::Clause(rest);
+                            }
+                        }
+                    }
+                    if matches!(children, ArgumentSlots::Clause(rest) if !rest.is_empty()) {
+                        return self.refuse(Form::SigUnaligned, e);
                     }
                 }
-                PNode::Alias { trait_, name, args } if hops < 4 => {
+                PNode::Alias { trait_, name, args } => {
                     let Some(views) = owner_views else { continue };
-                    let Ok(a_args) = cur_tys.list(args) else { continue };
-                    for cv in views.iter() {
+                    let Ok(a_args) = cur_tys.list(args) else { return self.refuse(Form::Malformed, e) };
+                    let Some(group) = self.param_implied.projection_group(views, head_tys, (trait_, name, args.len)) else { continue };
+                    if !group.plain_before_error {
+                        if let Some(form) = group.error {
+                            return self.refuse(form, e);
+                        }
+                        continue;
+                    }
+                    let (regions, origins) = match slots {
+                        // The positions grain collapses the whole alias to one
+                        // origin, so only an empty input key can be proved.
+                        ArgumentSlots::Body(_) if !<R::Grain as crate::lower::grain::Grain>::SLOTS => (region_key(core::iter::empty()), None),
+                        ArgumentSlots::Body(at) => {
+                            let Some(end) = at.checked_add(self.npos(t, e)?) else { return self.refuse(Form::Bound, e) };
+                            let (Ok(at), Ok(end)) = (usize::try_from(at), usize::try_from(end)) else { return self.refuse(Form::Bound, e) };
+                            let Some(actual) = self.origs.get(at..end) else { return self.refuse(Form::SigUnaligned, e) };
+                            // universal() appends freshly allocated origins in increasing order.
+                            let hash = region_key(actual.iter().map(|o| match self.uni.binary_search_by_key(o, |pair| pair.1) {
+                                Ok(i) => Some(self.uni[i].0),
+                                Err(_) => None,
+                            }));
+                            (hash, Some(actual))
+                        }
+                        ArgumentSlots::Clause(rs) => (region_key(rs.iter().copied().map(Some)), None),
+                    };
+                    if let Some(form) = group.error {
+                        return self.refuse(form, e);
+                    }
+                    let Some(hash) = erased_args_key(cur_tys, a_args) else { continue };
+                    let Some(shape) = group.class(hash, head_tys, cur_tys, a_args) else { continue };
+                    for &row in group.bucket(shape, Some(regions)) {
+                        let Some(cv) = views.get(row) else { return self.refuse(Form::SigUnaligned, e) };
                         if cv.binders != 0 {
                             continue;
                         }
@@ -699,17 +921,30 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         if et != trait_ || en != name {
                             continue;
                         }
-                        let Ok(e_args) = head_tys.list(eargs) else { continue };
-                        if a_args.len() != e_args.len() {
-                            continue;
+                        // The projection key is its own trait/GAT lifetimes plus
+                        // every argument's slots. The final child belongs to the
+                        // equality's RHS and becomes the next work item's column.
+                        if cv.col.children().checked_sub(1) != Some(eargs.len) {
+                            return self.refuse(Form::SigUnaligned, e);
                         }
-                        if a_args.iter().zip(e_args.iter()).all(|(&a, &b)| erased_pty_eq(cur_tys, a, head_tys, b)) {
-                            stack.push((term, true, hops + 1));
+                        let Some(rhs) = cv.col.child(eargs.len) else { return self.refuse(Form::SigUnaligned, e) };
+                        let Some(end) = cv.col.as_slice().len().checked_sub(rhs.len()) else { return self.refuse(Form::SigUnaligned, e) };
+                        let key = &cv.col.as_slice()[..end];
+                        let same_regions = match (slots, origins) {
+                            (ArgumentSlots::Body(_), None) => key.is_empty(),
+                            (ArgumentSlots::Body(_), Some(actual)) => {
+                                actual.len() == key.len() && actual.iter().zip(key).all(|(o, r)| self.uni_index.get(r) == Some(o))
+                            }
+                            (ArgumentSlots::Clause(rs), None | Some(_)) => rs == key,
+                        };
+                        if same_regions && !key.iter().any(|r| matches!(r, Region::Late { .. })) {
+                            if followed.insert((term, rhs)) {
+                                stack.push((term, ArgumentSlots::Clause(rhs)));
+                            }
                         }
                     }
                 }
-                PNode::Alias { .. }
-                | PNode::Bool
+                PNode::Bool
                 | PNode::Char
                 | PNode::Int(_)
                 | PNode::Uint(_)
@@ -755,15 +990,16 @@ fn supplemental_bounds<'a, A: Allocator>(
     alloc: A,
     mut visit: impl FnMut(ClauseView<'a>, Region),
 ) {
-    if let Ok(outs) = regions.outlives(owner)
-        && !outs.is_empty()
-    {
+    if let Ok(outs) = regions.outlives(owner) {
+        if outs.is_empty() {
+            return;
+        }
         let index = clause_index(views, alloc);
         for &o in outs {
-            if let Outlives::Type { clause, region } = o
-                && let Some(&cv) = index.get(&clause)
-            {
-                visit(cv, region);
+            if let Outlives::Type { clause, region } = o {
+                if let Some(&cv) = index.get(&clause) {
+                    visit(cv, region);
+                }
             }
         }
     }
@@ -793,7 +1029,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     fallback_tys: blaze_typeck::PTys<'_>,
     adt: ItemKey,
     is_enum: bool,
-    extracted: &mut Vec<(u32, Region), A>,
+    extracted: &mut ScratchVec<(u32, Region), A>,
     alloc: A,
 ) {
     const MAX_ADT_DEPTH: u8 = 4;
@@ -811,27 +1047,27 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     let tys = facts.region_tys().unwrap_or(fallback_tys);
     let arity = crate::lower::one_call::FactsArity { facts };
 
-    let mut nodes = Vec::new_in(alloc);
+    let mut nodes = ScratchVec::new_in(alloc);
     let mut nested_indices = BTreeMap::new_in(alloc);
-    let mut per_node: Vec<Vec<(u32, Region), A>, A> = Vec::new_in(alloc);
-    let mut edges: Vec<NestedEdge<'_>, A> = Vec::new_in(alloc);
+    let mut per_node: ScratchVec<ScratchVec<(u32, Region), A>, A> = ScratchVec::new_in(alloc);
+    let mut edges: ScratchVec<NestedEdge<'_>, A> = ScratchVec::new_in(alloc);
 
     nodes.push((adt, is_enum, 0u8));
-    per_node.push(Vec::new_in(alloc));
+    per_node.push(ScratchVec::new_in(alloc));
 
-    let mut stack: Vec<(PTy, bool), A> = Vec::new_in(alloc);
-    let mut regs: Vec<Region, A> = Vec::new_in(alloc);
-    let mut params: Vec<u32, A> = Vec::new_in(alloc);
-    let mut super_regs: Vec<Region, A> = Vec::new_in(alloc);
-    let mut fstack: Vec<(PTy, Option<Region>), A> = Vec::new_in(alloc);
-    let mut fparams: Vec<(u32, Region), A> = Vec::new_in(alloc);
-    let mut fnested: Vec<(ItemKey, bool, List, &[Region]), A> = Vec::new_in(alloc);
+    let mut stack: ScratchVec<(PTy, bool), A> = ScratchVec::new_in(alloc);
+    let mut regs: ScratchVec<Region, A> = ScratchVec::new_in(alloc);
+    let mut params: ScratchVec<u32, A> = ScratchVec::new_in(alloc);
+    let mut super_regs: ScratchVec<Region, A> = ScratchVec::new_in(alloc);
+    let mut fstack: ScratchVec<(PTy, Option<Region>), A> = ScratchVec::new_in(alloc);
+    let mut fparams: ScratchVec<(u32, Region), A> = ScratchVec::new_in(alloc);
+    let mut fnested: ScratchVec<(ItemKey, bool, List, &[Region]), A> = ScratchVec::new_in(alloc);
 
     let mut seen = BTreeSet::new_in(alloc);
     let mut idx = 0usize;
     while idx < nodes.len() {
         let Some(&(cur_adt, cur_is_enum, depth)) = nodes.get(idx) else { break };
-        let mut cur_out: Vec<(u32, Region), A> = Vec::new_in(alloc);
+        let mut cur_out: ScratchVec<(u32, Region), A> = ScratchVec::new_in(alloc);
 
         if let Ok(views) = regions.clauses(cur_adt) {
             supplemental_bounds(regions, cur_adt, views, alloc, |cv, target| {
@@ -860,24 +1096,23 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
             }
         }
 
-        if !cur_is_enum
-            && let Some(nfields) = facts.field_count(cur_adt, 0)
-            && nfields <= MAX_ADT_FIELDS
-        {
+        let fields = if cur_is_enum { None } else { facts.field_count(cur_adt, 0) };
+        if let Some(nfields) = fields.filter(|&n| n <= MAX_ADT_FIELDS) {
             let record_nested = depth + 1 < MAX_ADT_DEPTH;
             for fi in 0..nfields {
                 let Ok(col) = regions.field(cur_adt, 0, fi) else { continue };
                 fparams.clear();
                 fnested.clear();
                 if walk_column(tys, &arity, col.ty(), col.as_slice(), None, &mut fstack, |node, own, under| {
-                    if let PNode::Param(p) = node && let Some(r) = under {
+                    if let (PNode::Param(p), Some(r)) = (node, under) {
                         fparams.push((p, r));
                     }
-                    if record_nested && let PNode::Adt(k, args) = node
-                        && let Ok(xs) = tys.list(args) && !xs.is_empty()
-                        && let Some(af) = facts.adt(k)
-                    {
-                        fnested.push((k, af.is_enum, args, own));
+                    if let (true, PNode::Adt(k, args)) = (record_nested, node) {
+                        if tys.list(args).map_or(false, |xs| !xs.is_empty()) {
+                            if let Some(af) = facts.adt(k) {
+                                fnested.push((k, af.is_enum, args, own));
+                            }
+                        }
                     }
                     // Do not carry an enclosing reference across a projection or binder.
                     if matches!(node, PNode::Ref(..) | PNode::OutRef(_)) {
@@ -896,7 +1131,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
                             cur_out.push(pair);
                         }
                     }
-                    for (inner_adt, inner_is_enum, args, own_slots) in fnested.drain(..) {
+                    for &(inner_adt, inner_is_enum, args, own_slots) in fnested.iter() {
                         let child_idx = if inner_adt == adt {
                             0
                         } else if let Some(&pos) = nested_indices.get(&inner_adt) {
@@ -905,7 +1140,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
                             let pos = nodes.len();
                             let _ = nested_indices.insert(inner_adt, pos);
                             nodes.push((inner_adt, inner_is_enum, depth + 1));
-                            per_node.push(Vec::new_in(alloc));
+                            per_node.push(ScratchVec::new_in(alloc));
                             pos
                         } else {
                             continue;
@@ -923,7 +1158,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     }
 
     // Bounded bottom-up fixed-point propagation over discovered nested struct edges.
-    let mut additions: Vec<(u32, Region), A> = Vec::new_in(alloc);
+    let mut additions: ScratchVec<(u32, Region), A> = ScratchVec::new_in(alloc);
     for _ in 0..MAX_ADT_DEPTH {
         let mut changed = false;
         for edge in edges.iter() {
@@ -968,13 +1203,22 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     }
 }
 
-/// Structural region-erased equality between `a` (in `tys_a`) and `b` (in `tys_b`), bounded by
-/// an explicit fixed stack so malformed cycles never recurse or grow unboundedly.
-fn erased_pty_eq(tys_a: PTys<'_>, a: PTy, tys_b: PTys<'_>, b: PTy) -> bool {
-    const MAX_EQ_DEPTH: u32 = 16;
-    const MAX_EQ_STACK: usize = 64;
-    // Compare node payloads with the call rule, but visit const children across
-    // tables too. Push ExProj's term before its arguments as in the bounded walk.
+const MAX_EQ_STACK: usize = 64;
+
+/// Hashing and comparison read the same bounded stream of node payloads.
+/// node_shape clears table-local handles but keeps list lengths and const bits.
+struct ErasedNodes {
+    stack: [(PTy, u32); MAX_EQ_STACK],
+    len: usize,
+    remaining: u32,
+}
+
+impl ErasedNodes {
+    fn new(root: PTy) -> Self {
+        Self { stack: [(root, 0); MAX_EQ_STACK], len: 1, remaining: MOST_POSITIONS }
+    }
+
+    // Push ExProj's term before its arguments to preserve the stack limit.
     fn children(node: PNode) -> (Option<PTy>, Option<PTy>, Option<List>) {
         match node {
             PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::OutRef(t) | PNode::Slice(t)
@@ -990,47 +1234,61 @@ fn erased_pty_eq(tys_a: PTys<'_>, a: PTy, tys_b: PTys<'_>, b: PTy) -> bool {
             | PNode::ExAuto(_) | PNode::Infer | PNode::Error => (None, None, None),
         }
     }
-    let mut stack = [(a, b, 0u32); MAX_EQ_STACK];
-    let mut len = 1usize;
-    while len > 0 {
-        len -= 1;
-        let Some(&(ca, cb, depth)) = stack.get(len) else {
-            return false;
-        };
+
+    /// Called only with pending nodes. None means the comparison cannot succeed.
+    fn step(&mut self, tys: PTys<'_>) -> Option<PNode> {
+        const MAX_EQ_DEPTH: u32 = 16;
+        self.remaining = self.remaining.checked_sub(1)?;
+        self.len = self.len.checked_sub(1)?;
+        let &(ty, depth) = self.stack.get(self.len)?;
         if depth > MAX_EQ_DEPTH {
-            return false;
+            return None;
         }
-        let (Ok(na), Ok(nb)) = (tys_a.node(ca), tys_b.node(cb)) else {
-            return false;
-        };
-        if let (PNode::ConstValue { bits: x, .. }, PNode::ConstValue { bits: y, .. }) = (na, nb) {
-            if x != y {
-                return false;
-            }
-        } else if matches!(na, PNode::Infer | PNode::Error) || !crate::head_eq(na, nb) {
-            return false;
+        let Ok(node) = tys.node(ty) else { return None };
+        if matches!(node, PNode::Infer | PNode::Error) {
+            return None;
         }
-        let (a1, a2, la) = children(na);
-        let (b1, b2, lb) = children(nb);
-        for (x, y) in [(a1, b1), (a2, b2)] {
-            if let (Some(x), Some(y)) = (x, y) {
-                let Some(slot) = stack.get_mut(len) else { return false };
-                *slot = (x, y, depth + 1);
-                len += 1;
+        let (a, b, list) = Self::children(node);
+        for child in [a, b].into_iter().flatten() {
+            *self.stack.get_mut(self.len)? = (child, depth + 1);
+            self.len += 1;
+        }
+        if let Some(list) = list {
+            let Ok(xs) = tys.list(list) else { return None };
+            if xs.len() > MAX_EQ_STACK - self.len {
+                return None;
+            }
+            for &x in xs {
+                self.stack[self.len] = (x, depth + 1);
+                self.len += 1;
             }
         }
-        if let (Some(la), Some(lb)) = (la, lb) {
-            let (Ok(xs), Ok(ys)) = (tys_a.list(la), tys_b.list(lb)) else { return false };
-            if xs.len() != ys.len() || xs.len() > MAX_EQ_STACK - len {
-                return false;
-            }
-            for (&x, &y) in xs.iter().zip(ys.iter()) {
-                stack[len] = (x, y, depth + 1);
-                len += 1;
-            }
+        Some(blaze_typeck::node_shape(node))
+    }
+}
+
+fn erased_args_key(tys: PTys<'_>, args: &[PTy]) -> Option<u64> {
+    let mut h = StructuralHash::new();
+    for &arg in args {
+        let mut nodes = ErasedNodes::new(arg);
+        while nodes.len != 0 {
+            nodes.step(tys)?.hash(&mut h);
         }
     }
-    true
+    Some(h.finish())
+}
+
+/// Exact cross-table comparison, including const children, even on a hash collision.
+pub(super) fn erased_pty_eq(tys_a: PTys<'_>, a: PTy, tys_b: PTys<'_>, b: PTy) -> bool {
+    let mut left = ErasedNodes::new(a);
+    let mut right = ErasedNodes::new(b);
+    while left.len != 0 {
+        let (Some(x), Some(y)) = (left.step(tys_a), right.step(tys_b)) else { return false };
+        if x != y {
+            return false;
+        }
+    }
+    right.len == 0
 }
 
 const MAX_TRAIT_LTS: usize = 16;
@@ -1044,7 +1302,7 @@ pub(crate) fn collect_supertrait_self_outlives<A: Allocator + Copy>(
     tys: blaze_typeck::PTys<'_>,
     trait_: ItemKey,
     own_lts: &[Region],
-    out: &mut Vec<Region, A>,
+    out: &mut ScratchVec<Region, A>,
     alloc: A,
 ) {
     type LtMap = [Option<Region>; MAX_TRAIT_LTS];
@@ -1062,14 +1320,14 @@ pub(crate) fn collect_supertrait_self_outlives<A: Allocator + Copy>(
     };
     let mut init_map: LtMap = [None; MAX_TRAIT_LTS];
     let init_len = own_lts.len().min(MAX_TRAIT_LTS);
-    for (slot, &r) in init_map[..init_len].iter_mut().zip(own_lts[..init_len].iter()) {
+    for (slot, &r) in init_map.iter_mut().zip(own_lts.iter()) {
         *slot = match r {
             Region::Static | Region::Param(_) => Some(r),
             Region::Late { .. } => None,
         };
     }
 
-    let mut queue: Vec<(ItemKey, LtMap, usize), A> = Vec::new_in(alloc);
+    let mut queue: ScratchVec<(ItemKey, LtMap, usize), A> = ScratchVec::new_in(alloc);
     let mut visited = BTreeSet::new_in(alloc);
     let mut seen = BTreeSet::new_in(alloc);
     for &r in out.iter() {
@@ -1084,11 +1342,10 @@ pub(crate) fn collect_supertrait_self_outlives<A: Allocator + Copy>(
         head += 1;
         let Ok(cur_views) = regions.clauses(cur_tr) else { continue };
         supplemental_bounds(regions, cur_tr, cur_views, alloc, |cv, target| {
-            if matches!(tys.node(cv.col.ty()), Ok(PNode::Param(0)))
-                && let Some(mapped) = map_region(target, &cur_map, cur_len)
-                && seen.insert(mapped)
-            {
-                out.push(mapped);
+            if matches!(tys.node(cv.col.ty()), Ok(PNode::Param(0))) {
+                if let Some(mapped) = map_region(target, &cur_map, cur_len).filter(|&r| seen.insert(r)) {
+                    out.push(mapped);
+                }
             }
         });
         for scv in cur_views.iter() {
@@ -1107,7 +1364,7 @@ pub(crate) fn collect_supertrait_self_outlives<A: Allocator + Copy>(
             let super_own = scv.col.own();
             let next_len = super_own.len().min(MAX_TRAIT_LTS);
             let mut next_map: LtMap = [None; MAX_TRAIT_LTS];
-            for (slot, &r) in next_map[..next_len].iter_mut().zip(super_own[..next_len].iter()) {
+            for (slot, &r) in next_map.iter_mut().zip(super_own.iter()) {
                 *slot = map_region(r, &cur_map, cur_len);
             }
             let entry = (super_tr, next_map, next_len);
@@ -1126,17 +1383,15 @@ fn collect_trait_non_self_param_outlives<A: Allocator + Copy>(
     tys: PTys<'_>,
     trait_: ItemKey,
     map: impl Fn(Region) -> Option<Region>,
-    out: &mut Vec<(u32, Region), A>,
+    out: &mut ScratchVec<(u32, Region), A>,
     alloc: A,
 ) {
     let Ok(views) = regions.clauses(trait_) else { return };
     let mut seen = BTreeSet::new_in(alloc);
     supplemental_bounds(regions, trait_, views, alloc, |cv, target| {
-        if let Ok(PNode::Param(p)) = tys.node(cv.col.ty())
-            && p >= 1
-            && let Some(mapped) = map(target)
-            && seen.insert((p, mapped))
-        {
+        let Ok(PNode::Param(p)) = tys.node(cv.col.ty()) else { return };
+        let Some(mapped) = map(target) else { return };
+        if p >= 1 && seen.insert((p, mapped)) {
             out.push((p, mapped));
         }
     });
@@ -1148,7 +1403,7 @@ fn push_structural_params<A: Allocator>(
     tys: PTys<'_>,
     root: PTy,
     region: Region,
-    out: &mut Vec<(u32, Region), A>,
+    out: &mut ScratchVec<(u32, Region), A>,
 ) {
     let mut stack = [PTy(0); 32];
     stack[0] = root;
@@ -1223,9 +1478,9 @@ fn decompose_type_outlives<F: blaze_typeck::regions::Arity, A: Allocator>(
     root: PTy,
     slots: &[Region],
     target: Region,
-    stack: &mut Vec<(PTy, bool), A>,
-    regs: &mut Vec<Region, A>,
-    params: &mut Vec<u32, A>,
+    stack: &mut ScratchVec<(PTy, bool), A>,
+    regs: &mut ScratchVec<Region, A>,
+    params: &mut ScratchVec<u32, A>,
 ) -> Result<(), Form> {
     regs.clear();
     params.clear();
@@ -1247,13 +1502,13 @@ fn decompose_type_outlives<F: blaze_typeck::regions::Arity, A: Allocator>(
 
 /// Visit every node in slot order, passing the visitor's result to each child.
 /// The caller commits its scratch output only after the whole column aligns.
-fn walk_column<'s, F: blaze_typeck::regions::Arity, A: Allocator, S: Copy>(
+pub(super) fn walk_column<'s, F: blaze_typeck::regions::Arity, A: Allocator, S: Copy>(
     tys: PTys<'_>,
     arity: &F,
     root: PTy,
     slots: &'s [Region],
     initial: S,
-    stack: &mut Vec<(PTy, S), A>,
+    stack: &mut ScratchVec<(PTy, S), A>,
     mut visit: impl FnMut(PNode, &'s [Region], S) -> S,
 ) -> Result<(), Form> {
     stack.clear();

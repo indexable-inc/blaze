@@ -58,23 +58,23 @@ fn zlib(bytes: &[u8]) -> StdVec<u8> {
 }
 
 fn entry_header(number: u8, size: usize, out: &mut StdVec<u8>) {
-    let mut size = size as u64;
-    let mut byte = (number << 4) | (size & 15) as u8;
+    let mut size = u64::try_from(size).expect("pack entry size");
+    let mut byte = (number << 4) | (size & 15).to_le_bytes()[0];
     size >>= 4;
     while size > 0 {
         out.push(byte | 0x80);
-        byte = (size & 0x7f) as u8;
+        byte = (size & 0x7f).to_le_bytes()[0];
         size >>= 7;
     }
     out.push(byte);
 }
 
 fn ofs(back: u64, out: &mut StdVec<u8>) {
-    let mut bytes = vec![(back & 0x7f) as u8];
+    let mut bytes = vec![(back & 0x7f).to_le_bytes()[0]];
     let mut n = back >> 7;
     while n > 0 {
         n -= 1;
-        bytes.push(0x80 | (n & 0x7f) as u8);
+        bytes.push(0x80 | (n & 0x7f).to_le_bytes()[0]);
         n >>= 7;
     }
     bytes.reverse();
@@ -82,7 +82,7 @@ fn ofs(back: u64, out: &mut StdVec<u8>) {
 }
 
 fn varint(n: usize, out: &mut StdVec<u8>) {
-    let (bytes, len) = blaze_leb128::encode_u64(n as u64);
+    let (bytes, len) = blaze_leb128::encode_u64(u64::try_from(n).expect("delta size"));
     out.extend_from_slice(&bytes[..len]);
 }
 
@@ -101,15 +101,13 @@ fn delta(base: &[u8], ops: &[Op]) -> (StdVec<u8>, StdVec<u8>) {
                 target.extend_from_slice(&base[*off..off + len]);
                 let mut cmd = 0x80u8;
                 let mut args = StdVec::new();
-                for i in 0..4 {
-                    let b = (off >> (8 * i)) as u8;
+                for (i, b) in off.to_le_bytes().into_iter().take(4).enumerate() {
                     if b != 0 {
                         cmd |= 1 << i;
                         args.push(b);
                     }
                 }
-                for i in 0..3 {
-                    let b = (len >> (8 * i)) as u8;
+                for (i, b) in len.to_le_bytes().into_iter().take(3).enumerate() {
                     if b != 0 {
                         cmd |= 0x10 << i;
                         args.push(b);
@@ -120,7 +118,7 @@ fn delta(base: &[u8], ops: &[Op]) -> (StdVec<u8>, StdVec<u8>) {
             }
             Op::Insert(bytes) => {
                 target.extend_from_slice(bytes);
-                body.push(bytes.len() as u8);
+                body.push(u8::try_from(bytes.len()).expect("insert length"));
                 body.extend_from_slice(bytes);
             }
         }
@@ -151,10 +149,10 @@ fn write_pack(objects: &[(Kind, StdVec<u8>, How)], deltas: &[StdVec<u8>], early:
     order.extend((0..objects.len()).filter(|&i| !early[i]));
     let mut out = StdVec::from(&b"PACK"[..]);
     out.extend_from_slice(&2u32.to_be_bytes());
-    out.extend_from_slice(&(objects.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32::try_from(objects.len()).expect("pack count").to_be_bytes());
     let mut at = vec![0u64; objects.len()];
     for i in order {
-        at[i] = out.len() as u64;
+        at[i] = u64::try_from(out.len()).expect("pack offset");
         let (kind, bytes, how) = &objects[i];
         match how {
             How::Whole => {
@@ -266,10 +264,10 @@ fn build(tape: &Tape) -> Built {
         let mut entries = dirs.remove(dir).unwrap_or_default();
         for (child, name) in [("src/bin", "bin"), ("src", "src"), ("docs", "docs")] {
             let parent = child.rsplit_once('/').map_or("", |(p, _)| p);
-            if parent == dir
-                && let Some(&oid) = tree_of.get(child)
-            {
-                entries.push((name.to_string(), 0o040000, oid));
+            if parent == dir {
+                if let Some(&oid) = tree_of.get(child) {
+                    entries.push((name.to_string(), 0o040000, oid));
+                }
             }
         }
         if entries.is_empty() && !dir.is_empty() {
@@ -296,15 +294,16 @@ fn measure(
     deltas: &[StdVec<u8>],
     files: &BTreeMap<String, (Mode, StdVec<u8>)>,
 ) -> Stats {
-    let mut stats = Stats { objects: objects.len() as u32, ..Stats::default() };
+    let mut stats = Stats { objects: u32::try_from(objects.len()).expect("pack count"), ..Stats::default() };
     let mut depth: StdVec<u16> = StdVec::new();
     for (at, (_, bytes, how)) in objects.iter().enumerate() {
-        stats.sizes.push(bytes.len() as u64);
-        stats.total += bytes.len() as u64;
+        let size = u64::try_from(bytes.len()).expect("object size");
+        stats.sizes.push(size);
+        stats.total += size;
         let deep = match how {
             How::Whole => 0,
             How::Ofs(base) | How::Ref(base) => {
-                stats.sizes.push(deltas[at].len() as u64);
+                stats.sizes.push(u64::try_from(deltas[at].len()).expect("delta size"));
                 depth[*base] + 1
             }
         };
@@ -313,8 +312,9 @@ fn measure(
     }
     for path in files.keys() {
         stats.files += 1;
-        stats.longest_path = stats.longest_path.max(path.len() as u64);
-        stats.dir_depth = stats.dir_depth.max(path.matches('/').count() as u16);
+        stats.longest_path = stats.longest_path.max(u64::try_from(path.len()).expect("path length"));
+        let depth = u16::try_from(path.matches('/').count()).expect("directory depth");
+        stats.dir_depth = stats.dir_depth.max(depth);
     }
     stats
 }
@@ -358,7 +358,7 @@ fn read_back(
     .map_err(ReadBack::Tree)?;
     let mut got = BTreeMap::new();
     for (path, mode, object) in listed {
-        let mut bytes = vec![0u8; object.size as usize];
+        let mut bytes = vec![0u8; usize::try_from(object.size).expect("blob size")];
         index.read(object, &mut bytes).map_err(ReadBack::Read)?;
         got.insert(path, (mode, bytes));
     }
@@ -719,13 +719,19 @@ fn warranted(stats: &Stats, why: ReadBack) -> Result<CapPoint, CapBroken> {
             PackWhy::ObjectOver { size, most } if size > most && stats.sizes.contains(&size) => Ok(CapPoint::ObjectOver),
             PackWhy::TotalOver { most } if stats.total > most => Ok(CapPoint::TotalOver),
             PackWhy::DepthOver { most } if stats.depth > most => Ok(CapPoint::DeltaDepthOver),
-            _ => unwarranted,
+            PackWhy::Short | PackWhy::Magic | PackWhy::Version { .. } | PackWhy::Checksum
+            | PackWhy::ObjectsOver { .. } | PackWhy::Header | PackWhy::Type { .. } | PackWhy::ObjectOver { .. }
+            | PackWhy::TotalOver { .. } | PackWhy::Inflate(_) | PackWhy::Size { .. } | PackWhy::BaseOffset { .. }
+            | PackWhy::Delta(_) | PackWhy::MissingBase { .. } | PackWhy::DepthOver { .. }
+            | PackWhy::Trailing { .. } | PackWhy::Id { .. } | PackWhy::Alloc(_) => unwarranted,
         },
         ReadBack::Tree(e) => match e.why {
             TreeWhy::FilesOver { most } if stats.files > most => Ok(CapPoint::FilesOver),
             TreeWhy::PathOver { most } if stats.longest_path > u64::from(most) => Ok(CapPoint::PathOver),
             TreeWhy::DepthOver { most } if stats.dir_depth > most => Ok(CapPoint::TreeDepthOver),
-            _ => unwarranted,
+            TreeWhy::Missing { .. } | TreeWhy::NotKind { .. } | TreeWhy::Commit | TreeWhy::Entry
+            | TreeWhy::Name | TreeWhy::Mode { .. } | TreeWhy::PathOver { .. } | TreeWhy::FilesOver { .. }
+            | TreeWhy::DepthOver { .. } | TreeWhy::Read(_) | TreeWhy::Alloc(_) => unwarranted,
         },
     }
 }
@@ -1027,17 +1033,9 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
     pack.extend_from_slice(&2u32.to_be_bytes());
     let mut items: StdVec<(Oid, u32)> = StdVec::new();
     for (oid, bytes) in [(oid_a, blob_a.as_slice()), (oid_b, blob_b.as_slice())] {
-        let off = pack.len() as u32;
+        let off = u32::try_from(pack.len()).expect("v1 offset");
         items.push((oid, off));
-        let mut size = bytes.len() as u64;
-        let mut byte = (3u8 << 4) | (size & 0x0f) as u8;
-        size >>= 4;
-        while size > 0 {
-            pack.push(byte | 0x80);
-            byte = (size & 0x7f) as u8;
-            size >>= 7;
-        }
-        pack.push(byte);
+        entry_header(3, bytes.len(), &mut pack);
         let mut z = Vec::new_in(heap());
         blaze_deflate::zlib(bytes, blaze_deflate::Level::Fast, heap(), &mut z).expect("zlib");
         pack.extend_from_slice(z.as_slice());
@@ -1049,8 +1047,8 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
     items.sort_by(|a, b| a.0.0.cmp(&b.0.0));
     let mut idx = StdVec::new();
     for first in 0..=255u8 {
-        let count = items.iter().filter(|(oid, _)| oid.0[0] <= first).count() as u32;
-        idx.extend_from_slice(&count.to_be_bytes());
+        let count = items.iter().filter(|(oid, _)| oid.0[0] <= first).count();
+        idx.extend_from_slice(&u32::try_from(count).expect("v1 fanout").to_be_bytes());
     }
     for (oid, off) in &items {
         idx.extend_from_slice(&off.to_be_bytes());
@@ -1062,10 +1060,11 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
 
     let parsed = Idx::parse(&idx, 16).expect("v1 idx parses");
     assert_eq!(parsed.len(), 2);
-    let pack_end = pack.len() as u64 - 20;
+    let pack_len = u64::try_from(pack.len()).expect("pack length");
+    let pack_end = pack_len - 20;
     for (oid, off) in &items {
         let at = parsed.search(oid).expect("oid found in v1 idx");
-        assert_eq!(parsed.offset(at, pack_end), Ok(*off as u64));
+        assert_eq!(parsed.offset(at, pack_end), Ok(u64::from(*off)));
     }
 
     struct MemPack<'a>(&'a [u8]);
@@ -1083,8 +1082,8 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
             if pack_idx != 0 {
                 return Ok(false);
             }
-            let start = offset as usize;
-            let end = start + len as usize;
+            let (Ok(start), Ok(len)) = (usize::try_from(offset), usize::try_from(len)) else { return Ok(false) };
+            let Some(end) = start.checked_add(len) else { return Ok(false) };
             let Some(slice) = self.0.get(start..end) else { return Ok(false) };
             out.clear();
             out.extend_from_slice(slice);
@@ -1092,8 +1091,14 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         }
     }
 
-    let mut db = ObjectDb::new(&[(&idx, pack.len() as u64)], PACK, heap()).expect("odb");
+    let mut db = ObjectDb::new(&[(&idx, pack_len)], PACK, heap()).expect("odb");
     let mut src = MemPack(&pack);
+    // A duplicate OID must still select the first pack. MemPack only services pack zero.
+    let pair = [(&idx[..], pack_len); 2];
+    let mut multi = ObjectDb::new(&pair, PACK, heap()).expect("two packs");
+    let mut chosen = Vec::new_in(heap());
+    assert_eq!(multi.read_object(&oid_a, &mut src, &mut chosen), Ok(Some(Kind::Blob)));
+    assert_eq!(chosen.as_slice(), blob_a);
     let mut out = Vec::new_in(heap());
     assert_eq!(db.read_object(&oid_a, &mut src, &mut out), Ok(Some(Kind::Blob)));
     assert_eq!(out.as_slice(), blob_a);
@@ -1105,11 +1110,11 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         let tight = crate::PackLimits {
             most_objects: 2,
             most_object: 1024,
-            most_total: (blob_a.len() + blob_b.len()) as u64,
+            most_total: u64::try_from(blob_a.len() + blob_b.len()).expect("blob sizes"),
             most_depth: 8,
             most_cache: 0,
         };
-        let mut tight_db = ObjectDb::new(&[(&idx, pack.len() as u64)], tight, heap()).expect("tight odb");
+        let mut tight_db = ObjectDb::new(&[(&idx, pack_len)], tight, heap()).expect("tight odb");
         for _ in 0..4 {
             assert_eq!(tight_db.read_object(&oid_a, &mut src, &mut out), Ok(Some(Kind::Blob)));
             assert_eq!(out.as_slice(), blob_a);
@@ -1131,28 +1136,20 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         dpack.extend_from_slice(b"PACK");
         dpack.extend_from_slice(&2u32.to_be_bytes());
         dpack.extend_from_slice(&2u32.to_be_bytes());
-        let base_off = dpack.len() as u32;
+        let base_off = u32::try_from(dpack.len()).expect("base offset");
         {
-            let mut size = base_bytes.len() as u64;
-            let mut b = (3u8 << 4) | (size & 0x0f) as u8;
-            size >>= 4;
-            while size > 0 {
-                dpack.push(b | 0x80);
-                b = (size & 0x7f) as u8;
-                size >>= 7;
-            }
-            dpack.push(b);
+            entry_header(3, base_bytes.len(), &mut dpack);
             let mut zb = Vec::new_in(heap());
             blaze_deflate::zlib(base_bytes, blaze_deflate::Level::Fast, heap(), &mut zb).expect("zlib");
             dpack.extend_from_slice(zb.as_slice());
         }
-        let delta_off = dpack.len() as u32;
+        let delta_off = u32::try_from(dpack.len()).expect("delta offset");
         // Type 6 = OFS_DELTA, inflated size = delta_stream.len() (9).
-        dpack.push((6u8 << 4) | (delta_stream.len() as u8));
+        entry_header(6, delta_stream.len(), &mut dpack);
         // Encoded positive offset back = delta_off - base_off (< 128 -> single byte).
         let back = delta_off - base_off;
         assert!(back < 128);
-        dpack.push(back as u8);
+        ofs(u64::from(back), &mut dpack);
         let mut zdelta = Vec::new_in(heap());
         blaze_deflate::zlib(delta_stream.as_slice(), blaze_deflate::Level::Fast, heap(), &mut zdelta).expect("zlib");
         dpack.extend_from_slice(zdelta.as_slice());
@@ -1163,8 +1160,8 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         ditems.sort_by(|a, b| a.0.0.cmp(&b.0.0));
         let mut didx = StdVec::new();
         for first in 0..=255u8 {
-            let c = ditems.iter().filter(|(o, _)| o.0[0] <= first).count() as u32;
-            didx.extend_from_slice(&c.to_be_bytes());
+            let count = ditems.iter().filter(|(o, _)| o.0[0] <= first).count();
+            didx.extend_from_slice(&u32::try_from(count).expect("v1 fanout").to_be_bytes());
         }
         for (o, off) in &ditems {
             didx.extend_from_slice(&off.to_be_bytes());
@@ -1177,11 +1174,12 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         let tight = crate::PackLimits {
             most_objects: 2,
             most_object: 1024,
-            most_total: (base_bytes.len() + derived_bytes.len()) as u64,
+            most_total: u64::try_from(base_bytes.len() + derived_bytes.len()).expect("delta blob sizes"),
             most_depth: 8,
             most_cache: 0,
         };
-        let mut ddb = ObjectDb::new(&[(&didx, dpack.len() as u64)], tight, heap()).expect("delta odb");
+        let dpack_len = u64::try_from(dpack.len()).expect("delta pack length");
+        let mut ddb = ObjectDb::new(&[(&didx, dpack_len)], tight, heap()).expect("delta odb");
         let mut dsrc = MemPack(&dpack);
         // Read delta FIRST (charges base + derived), then base directly (must NOT double-charge base).
         assert_eq!(ddb.read_object(&derived_oid, &mut dsrc, &mut out), Ok(Some(Kind::Blob)));
@@ -1194,7 +1192,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
     let mut flipped_v1 = idx.clone();
     flipped_v1[1024 + 4] ^= 0x01;
     assert!(matches!(
-        ObjectDb::new(&[(&flipped_v1, pack.len() as u64)], PACK, heap()),
+        ObjectDb::new(&[(&flipped_v1, pack_len)], PACK, heap()),
         Err((_, StoreWhy::Id { .. }))
     ));
 
@@ -1212,7 +1210,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         let sha = blaze_sha1::digest(&unsorted[..body_len]);
         unsorted[body_len..].copy_from_slice(&sha);
         assert!(matches!(
-            ObjectDb::new(&[(&unsorted, pack.len() as u64)], PACK, heap()),
+            ObjectDb::new(&[(&unsorted, pack_len)], PACK, heap()),
             Err((_, StoreWhy::IdxFanout { .. }))
         ));
     }
@@ -1242,7 +1240,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         let sha = blaze_sha1::digest(&v2);
         v2.extend_from_slice(&sha);
         assert!(matches!(
-            ObjectDb::new(&[(&v2, pack.len() as u64)], PACK, heap()),
+            ObjectDb::new(&[(&v2, pack_len)], PACK, heap()),
             Err((_, StoreWhy::IdxFanout { byte: 0x42 }))
         ));
     }
@@ -1251,4 +1249,118 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
     let mut bad = vec![0u8; 1065];
     bad[0] = 0;
     assert_eq!(Idx::parse(&bad, 16).err(), Some((0, StoreWhy::IdxMagic)));
+}
+
+#[test]
+fn read_binds_public_coordinates_before_writing() {
+    let bytes = write_pack(&[(Kind::Blob, b"abc".to_vec(), How::Whole)], &[StdVec::new()], &[false]);
+    let mut index = Index::new_in(&bytes, PACK, heap()).expect("index");
+    let found = index.find(&oid_of(Kind::Blob, b"abc")).expect("blob");
+    let mut out = Vec::new_in(heap());
+    for wrong in [
+        crate::Found { at: u32::MAX, ..found },
+        crate::Found { oid: Oid([0; 20]), ..found },
+        crate::Found { kind: Kind::Tree, ..found },
+        crate::Found { size: u64::MAX, ..found },
+    ] {
+        let mut dst = [7; 3];
+        assert!(index.read(wrong, &mut dst).is_err());
+        assert_eq!(dst, [7; 3]);
+        assert!(index.read_vec(wrong, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn size_boundaries_and_implicit_copy_length() {
+    let mut header = [0xff; 10];
+    header[0] = 0xbf;
+    header[9] = 15;
+    assert_eq!(crate::pack::entry_header(&header, &mut 0), Some((3, u64::MAX)));
+    header[9] = 16;
+    assert_eq!(crate::pack::entry_header(&header, &mut 0), None);
+    let mut out = Vec::new_in(heap());
+    let base = vec![42; 65536];
+    let copy = [128, 128, 4, 128, 128, 4, 128];
+    crate::store::apply_delta(&base, &copy, 65536, &mut out).expect("implicit 64 KiB copy");
+    assert_eq!(out.as_slice(), base.as_slice());
+    assert!(crate::store::apply_delta(&[], &[0, 128, 128, 4], 65536, &mut out).is_err());
+    assert!(out.is_empty());
+}
+
+#[test]
+fn impossible_count_points_to_the_header() {
+    let mut bytes = write_pack(&[], &[], &[]);
+    bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+    let trailer = blaze_sha1::digest(&bytes[..12]);
+    bytes[12..].copy_from_slice(&trailer);
+    assert!(matches!(
+        Index::new_in(&bytes, PACK, heap()),
+        Err(PackError { at: 8, entry: None, why: PackWhy::Header })
+    ));
+}
+
+#[test]
+fn independent_ofs_chains_inflate_each_root_once() {
+    // One more chain than cache slots. A breadth-first walk evicts the
+    // first level before the second can use it.
+    let mut objects = StdVec::new();
+    let mut deltas = StdVec::new();
+    for root in 0u8..65 {
+        objects.push((Kind::Blob, vec![root], How::Whole));
+        deltas.push(StdVec::new());
+        for byte in [root + 65, root + 130] {
+            let parent = objects.len() - 1;
+            objects.push((Kind::Blob, vec![byte], How::Ofs(parent)));
+            deltas.push(vec![1, 1, 1, byte]);
+        }
+    }
+    let bytes = write_pack(&objects, &deltas, &[false; 65 * 3]);
+    let index = Index::new_in(&bytes, PACK, heap()).expect("independent chains");
+    assert_eq!(index.stats().misses, 65);
+}
+
+#[test]
+fn ref_uses_the_shallower_of_two_ofs_bases() {
+    // The first chain produces x at depth two. Only the second chain's
+    // depth-one copy of x leaves room for the reference delta.
+    let objects = [
+        (Kind::Blob, vec![b'a'], How::Whole),
+        (Kind::Blob, vec![b'b'], How::Ofs(0)),
+        (Kind::Blob, vec![b'x'], How::Ofs(1)),
+        (Kind::Blob, vec![b'c'], How::Whole),
+        (Kind::Blob, vec![b'x'], How::Ofs(3)),
+        (Kind::Blob, vec![b'y'], How::Ref(2)),
+    ];
+    let insert = |byte: u8| vec![1, 1, 1, byte];
+    let deltas = [StdVec::new(), insert(b'b'), insert(b'x'), StdVec::new(), insert(b'x'), insert(b'y')];
+    let limits = PackLimits { most_depth: 2, most_cache: 0, ..PACK };
+    for c_first in [false, true] {
+        let bytes = write_pack(&objects, &deltas, &[false, false, false, c_first, false, false]);
+        let mut index = Index::new_in(&bytes, limits, heap()).expect("shortest base");
+        let found = index.find(&oid_of(Kind::Blob, b"y")).expect("reference delta");
+        let mut out = [0];
+        index.read(found, &mut out).expect("read within depth limit");
+        assert_eq!(&out, b"y");
+    }
+}
+
+#[test]
+fn ref_queue_resolves_forward_dependencies_and_stops_without_a_root() {
+    let objects = [
+        (Kind::Blob, b"a".to_vec(), How::Whole),
+        (Kind::Blob, b"b".to_vec(), How::Ref(0)),
+        (Kind::Blob, b"c".to_vec(), How::Ref(1)),
+    ];
+    let deltas = [StdVec::new(), vec![1, 1, 1, b'b'], vec![1, 1, 1, b'c']];
+    let bytes = write_pack(&objects, &deltas, &[false, true, true]);
+    let mut index = Index::new_in(&bytes, PACK, heap()).expect("forward references");
+    let found = index.find(&oid_of(Kind::Blob, b"c")).expect("resolved");
+    let mut out = [0];
+    index.read(found, &mut out).expect("read");
+    assert_eq!(&out, b"c");
+    let shallow = PackLimits { most_depth: 1, ..PACK };
+    assert!(matches!(Index::new_in(&bytes, shallow, heap()), Err(PackError { why: PackWhy::DepthOver { .. }, .. })));
+    let cycle = write_pack(&[(Kind::Blob, b"a".to_vec(), How::Ref(0))], &[vec![1, 1, 1, b'a']], &[false]);
+    assert!(matches!(Index::new_in(&cycle, PACK, heap()), Err(PackError { why: PackWhy::MissingBase { .. }, .. })));
 }

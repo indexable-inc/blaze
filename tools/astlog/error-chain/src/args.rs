@@ -28,25 +28,35 @@ impl Args {
     ///
     /// # Errors
     ///
-    /// [`ArgError::NotUnicode`] for an argument that is not UTF-8.
+    /// See [`Self::new`] for encoding and size errors.
     pub fn from_env() -> Result<Self, ArgError> {
         Self::new(std::env::args_os().skip(1))
     }
 
     /// # Errors
     ///
-    /// [`ArgError::NotUnicode`] for an argument that is not UTF-8.
+    /// [`ArgError::NotUnicode`] for an argument that is not UTF-8, or
+    /// [`ArgError::TooLarge`] if the argument list exceeds the storage budget.
     pub fn new(args: impl IntoIterator<Item = OsString>) -> Result<Self, ArgError> {
         let mut items = Vec::new();
+        // Include the slot so even a stream of empty arguments has a finite cost.
+        let mut remaining = 8 * 1024 * 1024usize;
         for (at, arg) in args.into_iter().enumerate() {
+            remaining = remaining
+                .checked_sub(std::mem::size_of::<Option<String>>())
+                .and_then(|left| left.checked_sub(arg.capacity()))
+                .ok_or(ArgError::TooLarge)?;
             let arg = arg.into_string().map_err(|arg| ArgError::NotUnicode { at: at + 1, arg })?;
             items.push(Some(arg));
         }
-        let flags_end = items.iter().position(|it| it.as_deref() == Some("--"));
-        let flags_end = flags_end.map_or(items.len(), |at| {
-            items[at] = None;
-            at
-        });
+        let mut flags_end = items.len();
+        for (at, item) in items.iter_mut().enumerate() {
+            if item.as_deref() == Some("--") {
+                *item = None;
+                flags_end = at;
+                break;
+            }
+        }
         Ok(Self { items, flags_end })
     }
 
@@ -62,7 +72,7 @@ impl Args {
     /// [`ArgError::Repeated`] when given twice, [`ArgError::UnexpectedValue`] for `--json=x`.
     pub fn switch(&mut self, names: &[&str]) -> Result<bool, ArgError> {
         let mut found = false;
-        for item in &mut self.items[..self.flags_end] {
+        for item in self.items.iter_mut().take(self.flags_end) {
             let Some(arg) = item.as_deref() else { continue };
             let flag = arg.split_once('=').map_or(arg, |(flag, _)| flag);
             if !names.contains(&flag) {
@@ -84,28 +94,32 @@ impl Args {
     ///
     /// # Errors
     ///
-    /// [`ArgError::MissingValue`] for a last `--relation` or one followed by a flag,
+    /// [`ArgError::MissingValue`] for an empty value, a last `--relation` or one followed by a flag,
     /// [`ArgError::Repeated`] when given twice.
     pub fn value(&mut self, name: &str) -> Result<Option<String>, ArgError> {
         let mut found = None;
-        for at in 0..self.flags_end {
-            let Some(arg) = self.items[at].as_deref() else { continue };
+        let mut items = self.items.iter_mut().take(self.flags_end);
+        while let Some(item) = items.next() {
+            let Some(arg) = item.as_deref() else { continue };
             let value = if arg == name {
-                let next = self.items[at + 1..self.flags_end].first_mut().and_then(Option::take);
+                let next = items.next().and_then(Option::take);
                 match next {
                     Some(value) if !is_flag(&value) => value,
-                    _ => return Err(ArgError::MissingValue { flag: name.to_owned() }),
+                    Some(_) | None => return Err(ArgError::MissingValue { flag: name.to_owned() }),
                 }
             } else if let Some(value) = arg.strip_prefix(name).and_then(|it| it.strip_prefix('=')) {
                 value.to_owned()
             } else {
                 continue;
             };
+            if value.is_empty() {
+                return Err(ArgError::MissingValue { flag: name.to_owned() });
+            }
             if found.is_some() {
                 return Err(ArgError::Repeated { flag: name.to_owned() });
             }
             found = Some(value);
-            self.items[at] = None;
+            *item = None;
         }
         Ok(found)
     }
@@ -144,6 +158,7 @@ fn is_flag(arg: &str) -> bool {
 /// A command line its command does not accept.
 #[derive(Debug)]
 pub enum ArgError {
+    TooLarge,
     /// Argument `at` (1-based, after the program name) is not UTF-8.
     NotUnicode { at: usize, arg: OsString },
     UnknownFlag { flag: String },
@@ -162,6 +177,7 @@ pub enum ArgError {
 impl fmt::Display for ArgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::TooLarge => f.write_str("argument list exceeds 8 MiB storage limit"),
             Self::NotUnicode { at, arg } => write!(f, "argument {at} is not UTF-8: {arg:?}"),
             Self::UnknownFlag { flag } => write!(f, "unknown flag `{flag}`"),
             Self::MissingValue { flag } => write!(f, "`{flag}` needs a value"),
@@ -183,8 +199,16 @@ impl std::error::Error for ArgError {}
 mod tests {
     use super::{ArgError, Args};
 
+    #[track_caller]
     fn args(line: &[&str]) -> Args {
-        Args::new(line.iter().map(Into::into)).expect("UTF-8 arguments")
+        Args::new(line.iter().map(Into::into))
+            .unwrap_or_else(|error| panic!("failed to parse UTF-8 arguments: {error}"))
+    }
+
+    #[test]
+    fn rejects_excessive_argument_storage() {
+        let arg = std::ffi::OsString::with_capacity(8 * 1024 * 1024);
+        assert!(matches!(Args::new([arg]), Err(ArgError::TooLarge)));
     }
 
     #[test]
@@ -200,6 +224,16 @@ mod tests {
         assert_eq!(spaced.value("--relation")?.as_deref(), Some("x"));
         assert_eq!(spaced.finish()?, ["p"]);
         Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_values_in_both_spellings() {
+        for mut line in [args(&["--relation="]), args(&["--relation", ""])] {
+            assert!(matches!(
+                line.value("--relation"),
+                Err(ArgError::MissingValue { flag }) if flag == "--relation"
+            ));
+        }
     }
 
     #[test]

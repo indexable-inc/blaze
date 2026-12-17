@@ -5,8 +5,8 @@
 //! the same result for every input. "Plain old data" is not that condition for a sort: a
 //! `(key, payload)` struct with `Ord` on the key alone is plain, and stability shows on it.
 //! Stability is unobservable exactly where values that compare equal are one value: integers,
-//! `bool`, `char`, floats under their total order, and arrays and tuples of those, which is
-//! [`RadixKey`]; a struct is one when its type says so ([`radix_key!`]).
+//! `bool`, `char`, floats under their total order, and arrays and tuples of those.
+//! Structs can opt in by implementing [`RadixKey`] under the same safety contract.
 //!
 //! | operation | general form (core) | here, and when |
 //! |---|---|---|
@@ -70,9 +70,13 @@
 //! pair buffer's allocation and the gather are fixed costs); [`sort_in`] on 8-digit keys at
 //! 4096 (0.96x u64), the price of the varying-digit pass in front of [`lsd_from`].
 
+#![expect(
+    unsafe_code,
+    reason = "radix scatters, permutation, merge and SIMD reads carry local safety proofs"
+)]
 #![no_std]
 #![feature(min_specialization, rustc_attrs, portable_simd)]
-#![allow(internal_features, reason = "`min_specialization` and `rustc_specialization_trait`, within the subset std itself uses (the specializing impls' notes)")]
+#![expect(internal_features, reason = "`min_specialization` and `rustc_specialization_trait`, within the subset std itself uses (the specializing impls' notes)")]
 // `#![blaze::sans_io]` on each module and `#![blaze::trust]` below name blaze's tool; inert
 // under rustc.
 #![feature(register_tool, custom_inner_attributes)]
@@ -81,10 +85,6 @@
 #![blaze::trust(
     unsafe,
     reason = "the radix scatters write each key at its digit's next slot unchecked (sound by `RadixKey`'s promise that the image is pure); the merge and the permutation move values through raw pointers with a guard that refills the gap; plain keys are read as bytes or lanes (`PlainKey`'s promise of no padding and byte equality); each block names what it relies on"
-)]
-#![expect(
-    blaze::as_cast,
-    reason = "a key's image is truncated to the word it is sorted in and a digit to a byte, and a `u32` index widened; each cast is that truncation or widening"
 )]
 
 #[cfg(test)]

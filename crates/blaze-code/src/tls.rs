@@ -91,7 +91,15 @@ pub const TABLE_SLOTS: i32 = 32;
 pub const CAP: u64 = 65_536;
 
 /// One `VarRow`, little-endian: `size`, `align`, `init`, `init_len`.
+/// Panics if the getter cannot round the allocation or copy the initializer
+/// without overflow. A zero initializer address may be awaiting relocation.
 pub fn var_row(size: u64, align: u64, init: u64, init_len: u64) -> [u8; ROW_BYTES] {
+    assert!(align.is_power_of_two(), "TLS alignment must be a power of two");
+    // Mirror blaze-build's tls::index getter. It rounds before aligned_alloc
+    // and then writes the original size, even if the rounded size wrapped.
+    assert!(size.max(1).checked_add(align.max(16) - 1).is_some(), "TLS allocation rounding overflow");
+    assert!(init_len <= size, "TLS initializer exceeds variable size");
+    assert!(init.checked_add(init_len).is_some(), "TLS initializer address overflow");
     let mut row = [0u8; ROW_BYTES];
     let fields = [(ROW_SIZE, size), (ROW_ALIGN, align), (ROW_INIT, init), (ROW_INIT_LEN, init_len)];
     for (at, value) in fields {
@@ -102,7 +110,12 @@ pub fn var_row(size: u64, align: u64, init: u64, init_len: u64) -> [u8; ROW_BYTE
 }
 
 /// The descriptor's bytes, little-endian: `key`, `root`, `count`, `cap`, `vars`.
+/// Panics if the slot or row array is misaligned, wraps or exceeds capacity.
 pub fn descriptor(key: u64, root: u64, count: u64, cap: u64, vars: u64) -> [u8; DESC_BYTES] {
+    assert!(count <= cap && cap <= CAP, "invalid TLS row count or capacity");
+    assert!(root % 8 == 0 && vars % 8 == 0, "unaligned TLS root or rows");
+    let stride = u64::try_from(ROW_BYTES).expect("TLS row size fits u64");
+    assert!(vars.checked_add(cap * stride).is_some(), "TLS row array address overflow");
     let mut desc = [0u8; DESC_BYTES];
     let fields = [(DESC_KEY, key), (DESC_ROOT, root), (DESC_COUNT, count), (DESC_CAP, cap), (DESC_VARS, vars)];
     for (at, value) in fields {
@@ -115,6 +128,68 @@ pub fn descriptor(key: u64, root: u64, count: u64, cap: u64, vars: u64) -> [u8; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_relocation_placeholders_and_small_alignments_are_valid() {
+        let row = var_row(4, 1, 0, 4);
+        assert_eq!(&row[24..], &4u64.to_le_bytes());
+        let desc = descriptor(0, ROOT_OWN | 16, CAP, CAP, 0);
+        assert_eq!(&desc[16..24], &CAP.to_le_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "power of two")]
+    fn rejects_non_power_of_two_alignment() {
+        var_row(64, 24, 0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "rounding overflow")]
+    fn rejects_overflow_at_getter_minimum_alignment() {
+        var_row(u64::MAX - 7, 1, 0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds variable size")]
+    fn rejects_oversized_initializer() {
+        var_row(8, 8, 0, 9);
+    }
+
+    #[test]
+    #[should_panic(expected = "initializer address overflow")]
+    fn rejects_wrapping_initializer() {
+        var_row(8, 8, u64::MAX - 7, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "row count")]
+    fn rejects_unreserved_rows() {
+        descriptor(0, 0, 2, 1, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "capacity")]
+    fn rejects_excess_capacity_before_stride_multiplication() {
+        descriptor(0, 0, 0, u64::MAX, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "unaligned TLS")]
+    fn rejects_misaligned_root() {
+        descriptor(0, ROOT_OWN | 1, 0, 1, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "unaligned TLS")]
+    fn rejects_misaligned_row_array() {
+        descriptor(0, 0, 0, 1, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "array address overflow")]
+    fn rejects_wrapping_row_array() {
+        descriptor(0, 0, 0, 1, u64::MAX - 31);
+    }
 
     #[test]
     fn aarch64_hosted_root_offset_matches_pt_tls_layout() {

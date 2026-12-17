@@ -56,7 +56,10 @@ impl ExpandCx for NoCx {
 }
 
 fn tokens(text: &str) -> TokenStream<'static> {
-    lex(text, Edition::E2021, blaze_own::testing::heap().alloc()).expect("the test's text lexes")
+    match lex(text, Edition::E2021, blaze_own::testing::heap().alloc()) {
+        Ok(tokens) => tokens,
+        Err(error) => panic!("test text failed to lex: {error:?}"),
+    }
 }
 
 fn rules(body: &str) -> MacroDefinition<'static> {
@@ -120,11 +123,12 @@ fn run_cases(strict: bool) -> [u64; 5] {
             if !strict {
                 continue;
             }
-            match expanded.expect("the call expands") {
-                Expanded::Expansion(exp) => {
+            match expanded {
+                Ok(Expanded::Expansion(exp)) => {
                     assert!(exp.diagnostics.is_empty(), "`{text}` of `{body}` gave a diagnostic");
                 }
-                Expanded::NeedsExpanded(_) => panic!("`{text}` of `{body}` has no nested call"),
+                Err(error) => panic!("expanding `{text}` of `{body}`: {error:?}"),
+                Ok(Expanded::NeedsExpanded(_)) => panic!("`{text}` of `{body}` has no nested call"),
             }
         }
     }

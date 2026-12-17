@@ -2,6 +2,8 @@
 //! `Heap4` (blaze-own's, re-exported here) under every refusal. `Heap4`'s model test and its
 //! planted control live with it, in blaze-own's src/tests/heap4.rs.
 
+#![forbid(unsafe_code)]
+
 use std::{format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
@@ -76,6 +78,25 @@ fn wheel_case(tape: &Tape) -> Result<(), Broke> {
 #[test]
 fn timer_wheel_matches_a_list_of_deadlines() {
     blaze_sim::check(Config::cases(400), wheel_case);
+}
+
+#[test]
+fn due_and_cascaded_ties_keep_fifo_order_after_cancellation() {
+    let alloc = counted();
+    let mut wheel = TimerWheel::new_in(0, &alloc);
+    for deadline in [0, 1, 65, 4096, u64::MAX] {
+        let first = wheel.insert(deadline, 1);
+        let middle = wheel.insert(deadline, 2);
+        let third = wheel.insert(deadline, 3);
+        let tail = wheel.insert(deadline, 4);
+        assert_eq!(wheel.cancel(tail), Some(4));
+        assert_eq!(wheel.cancel(middle), Some(2));
+        let last = wheel.insert(deadline, 5);
+        assert_eq!(wheel.poll(deadline), Some((first, 1)));
+        assert_eq!(wheel.poll(deadline), Some((third, 3)));
+        assert_eq!(wheel.poll(deadline), Some((last, 5)));
+        assert_eq!(wheel.poll(deadline), None);
+    }
 }
 
 #[test]

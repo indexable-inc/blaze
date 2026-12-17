@@ -17,7 +17,7 @@
 //!     stages:   info, read {stream?, offset?, ...}
 //! The old ops (send, screen, resize, kill, run_kill, run_read, ...) stay as aliases.
 use crate::daemon::Daemon;
-use crate::err::{Context, Result, bail, err};
+use crate::err::{Context, Error, Result};
 use crate::json::{self, J};
 use crate::proto::{self, H, List, Map, Reply, Request as Req, Value};
 use crate::sync::Mutex;
@@ -42,7 +42,7 @@ pub fn parse(id: &str) -> Option<Target> {
     match rest.split_once('.') {
         Some((r, k)) if r.bytes().all(|b| b.is_ascii_digit()) => Some(Target::Stage(format!("r{r}"), k.parse().ok()?)),
         None if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) => Some(Target::Run(id.to_string())),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
@@ -61,7 +61,7 @@ pub fn resolve(d: &Daemon, id_or_name: &str) -> Result<String> {
         return Ok(id);
     }
     let past = db::object_by_name(id_or_name);
-    past.ok_or_else(|| err!("no object {id_or_name:?} (want s7, r12, r12.0 or a name)"))
+    past.ok_or_else(|| Error::msg(format!("no object {id_or_name:?} (want s7, r12, r12.0 or a name)")))
 }
 
 fn kind_of(d: &Daemon, id: &str, a: H) -> String {
@@ -80,9 +80,9 @@ fn session_num(v: Option<&Value>, a: H) -> Result<Option<u64>> {
         Some(Value::Float(_)) => None,
         Some(Value::Text(s)) => match parse(s.as_str()) {
             Some(Target::Session(n)) => Some(n),
-            _ => bail!("parent {:?} of an agent must be a session (s7)", s.as_str()),
+            Some(Target::Run(_) | Target::Stage(_, _)) | None => return Err(Error::msg(format!("parent {:?} of an agent must be a session (s7)", s.as_str()))),
         },
-        Some(other) => bail!("bad parent {}", json::line(other, a)),
+        Some(other) => return Err(Error::msg(format!("bad parent {}", json::line(other, a)))),
     })
 }
 
@@ -96,14 +96,14 @@ fn spawn_value(d: &Arc<Daemon>, mut v: Value, a: H) -> Result<Value> {
     let kind = if kind == "run" { "proc" } else { kind.as_str() };
     let name = J::of(&v).k("name").str().map(str::to_string);
     let _g = SPAWN.lock();
-    if let Some(n) = &name
-        && let Some(id) = live_named(d, n)
-    {
-        let k = kind_of(d, &id, a);
-        if k != kind {
-            bail!("name {n:?} is held by running {k} object {id}, not a {kind}");
+    if let Some(n) = &name {
+        if let Some(id) = live_named(d, n) {
+            let k = kind_of(d, &id, a);
+            if k != kind {
+                return Err(Error::msg(format!("name {n:?} is held by running {k} object {id}, not a {kind}")));
+            }
+            return Ok(value!(in a; { "id": id, "kind": k, "name": n, "existing": true }));
         }
-        return Ok(value!(in a; { "id": id, "kind": k, "name": n, "existing": true }));
     }
     // A parent may be given by name.
     let parent_str = J::of(&v).k("parent").str().map(str::to_owned);
@@ -128,9 +128,9 @@ fn spawn_value(d: &Arc<Daemon>, mut v: Value, a: H) -> Result<Value> {
             Some(Value::Text(p)) => match parse(p.as_str()) {
                 Some(Target::Session(n)) => session = Some(n),
                 Some(Target::Run(r)) => parent = Some(r),
-                _ => bail!("parent {:?} must be a session (s7) or a run (r12)", p.as_str()),
+                Some(Target::Stage(_, _)) | None => return Err(Error::msg(format!("parent {:?} must be a session (s7) or a run (r12)", p.as_str()))),
             },
-            Some(other) => bail!("bad parent {}", json::line(other, a)),
+            Some(other) => return Err(Error::msg(format!("bad parent {}", json::line(other, a)))),
         }
         let r = runs::spawn(
             cmd, cwd, env, jv.k("clear_env").bool().unwrap_or(false), session, parent, jv.k("stdin").str().map(str::to_string),
@@ -151,8 +151,8 @@ fn spawn_value(d: &Arc<Daemon>, mut v: Value, a: H) -> Result<Value> {
         }
         // Claude and Codex are chat sessions unless asked for their terminal UI (`mode: "tui"`, or `--tui` in args).
         let choice = crate::daemon::launch_choice(kind, &mut args, model, effort, jv.k("mode").is("tui"))?;
-        let cols = jv.k("cols").u64().map_or(140, |c| c as u16);
-        let rows = jv.k("rows").u64().map_or(45, |r| r as u16);
+        let cols = u16::try_from(jv.k("cols").u64().unwrap_or(140)).context("cols out of range")?;
+        let rows = u16::try_from(jv.k("rows").u64().unwrap_or(45)).context("rows out of range")?;
         let n = d.spawn_full(kind, &args, parent, cwd, jv.k("prompt").str(), name.clone(), &env, cols, rows, choice)?;
         format!("s{n}")
     };
@@ -196,28 +196,28 @@ fn info_value(d: &Daemon, id: &str, a: H) -> Result<Value> {
         Some(Target::Stage(r, k)) => {
             let m = runs::run_status(&r, a)?;
             let jm = J::of(&m);
-            let s = jm.k("stages").i(k).get().ok_or_else(|| err!("run {r} has no stage {k}"))?;
+            let s = jm.k("stages").i(k).get().ok_or_else(|| Error::msg(format!("run {r} has no stage {k}")))?;
             let js = J::of(s);
             value!(in a; {
                 "id": id, "kind": "stage", "name": null, "parent": r, "cwd": jm.k("cwd").get(), "cmd": js.k("text").get(), "status": js.k("status").get(),
                 "exit_code": js.k("exit_code").get(), "signal": js.k("signal").get(), "created_ms": js.k("start_ms").get(), "ended_ms": js.k("end_ms").get(), "pid": js.k("pid").get(),
             })
         }
-        None => bail!("bad object id {id:?}"),
+        None => return Err(Error::msg(format!("bad object id {id:?}"))),
     })
 }
 
 fn known(id: &str, a: H) -> Result<Value> {
     let v = db::object(id, a);
     if v.is_null() {
-        bail!("no object {id}");
+        return Err(Error::msg(format!("no object {id}")));
     }
     Ok(v)
 }
 
 fn sig_num(v: Option<&Value>) -> Result<i32> {
     if let Some(n) = v.and_then(Value::as_i64) {
-        return Ok(n as i32);
+        return i32::try_from(n).map_err(|e| Error::msg(format!("invalid signal {n}: {e}")));
     }
     let s = v.and_then(Value::as_str).unwrap_or("TERM").to_ascii_uppercase();
     Ok(match s.trim_start_matches("SIG") {
@@ -231,7 +231,7 @@ fn sig_num(v: Option<&Value>) -> Result<i32> {
         "STOP" => libc::SIGSTOP,
         "CONT" => libc::SIGCONT,
         "WINCH" => libc::SIGWINCH,
-        other => other.parse().map_err(|_| err!("unknown signal {s:?}"))?,
+        other => other.parse().with_context(|| format!("unknown signal {s:?}"))?,
     })
 }
 
@@ -248,7 +248,8 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
             "prompt" | "send" => {
                 let mut images = List::new_in(a);
                 for s in ja.k("images").list().iter().filter_map(Value::as_str) {
-                    images.push(proto::text(s, a));
+                    let image = proto::Str::try_from_str_in(s, a)?;
+                    images.try_push(image).map_err(|refused| refused.why)?;
                 }
                 handle(Req::Send {
                     id: n,
@@ -276,14 +277,15 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                 Ok(Reply::Ok)
             }
             "resize" => handle(Req::Resize {
-                id: n, cols: ja.k("cols").u64().context("resize needs cols")? as u16, rows: ja.k("rows").u64().context("resize needs rows")? as u16,
+                id: n,
+                cols: u16::try_from(ja.k("cols").u64().context("resize needs cols")?).context("cols out of range")?,
+                rows: u16::try_from(ja.k("rows").u64().context("resize needs rows")?).context("rows out of range")?,
             }),
             "kill" => handle(Req::Kill { id: n }),
             "forget" => handle(Req::Forget { id: n }),
             "rename" => handle(Req::Rename { id: n, title: arg_text("title").context("rename needs args.title (\"\": its name taken away)")? }),
             "signal" => {
-                let pid = d.get(n)?.pid().ok_or_else(|| err!("{id} has no pid"))?;
-                unsafe { libc::kill(pid as i32, sig_num(args.get("sig"))?) };
+                d.get(n)?.signal(sig_num(args.get("sig"))?)?;
                 Ok(Reply::Ok)
             }
             "screen" => handle(Req::Screen { id: n }),
@@ -292,7 +294,7 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                 messages::sync_object(&id, a)?;
                 Ok(Reply::Ok)
             }
-            m => bail!("{id} ({}) has no method {m:?} (prompt input interrupt resize kill signal screen info sync forget rename)", kind_of(d, &id, a)),
+            m => return Err(Error::msg(format!("{id} ({}) has no method {m:?} (prompt input interrupt resize kill signal screen info sync forget rename)", kind_of(d, &id, a)))),
         },
         Some(Target::Run(r)) => {
             let rec = |v: Value| proto::record(v, a).map(Reply::Record);
@@ -310,16 +312,16 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                     runs::run_wait(&r, ja.k("timeout_ms").u64(), a)?;
                     info(d, &r, a).map(Reply::Record)
                 }
-                "read" => rec(read(&r, ja.k("stage").u64().map(|k| k as usize), args, a)?),
-                m => bail!("{id} (proc) has no method {m:?} (stdin close_stdin kill signal interrupt info wait read)"),
+                "read" => rec(read(&r, ja.k("stage").u64().map(usize::try_from).transpose()?, args, a)?),
+                m => return Err(Error::msg(format!("{id} (proc) has no method {m:?} (stdin close_stdin kill signal interrupt info wait read)"))),
             }
         }
         Some(Target::Stage(r, k)) => match method {
             "info" | "status" => info(d, &id, a).map(Reply::Record),
             "read" => proto::record(read(&r, Some(k), args, a)?, a).map(Reply::Record),
-            m => bail!("{id} (stage) has no method {m:?} (info read)"),
+            m => return Err(Error::msg(format!("{id} (stage) has no method {m:?} (info read)"))),
         },
-        None => bail!("bad object id {id:?}"),
+        None => return Err(Error::msg(format!("bad object id {id:?}"))),
     }
 }
 
@@ -330,7 +332,7 @@ fn read(id: &str, stage: Option<usize>, args: &Value, a: H) -> Result<Value> {
         stage,
         ja.k("stream").str().unwrap_or(harness_proto::msg::DEFAULT_STREAM),
         ja.k("offset").u64().unwrap_or(0),
-        ja.k("max_bytes").u64().map(|n| n as usize),
+        ja.k("max_bytes").u64().map(usize::try_from).transpose()?,
         ja.k("wait_ms").u64().unwrap_or(0),
         a,
     )
@@ -348,10 +350,10 @@ fn explicit_sub_agent(kind: &str, name: Option<&str>, model: Option<&str>, effor
         return Ok(());
     }
     let mut missing = Vec::new();
-    if name.is_none_or(str::is_empty) {
+    if name.map_or(true, str::is_empty) {
         missing.push("name");
     }
-    if model.is_none_or(str::is_empty) {
+    if model.map_or(true, str::is_empty) {
         missing.push("model");
     }
     // The effort is required exactly when the model's listed entry takes efforts: a kind that has listed none yet
@@ -359,14 +361,14 @@ fn explicit_sub_agent(kind: &str, name: Option<&str>, model: Option<&str>, effor
     let takes_effort = model.is_some_and(|m| {
         crate::chat::models::snapshot().get(kind).and_then(|l| l.iter().find(|c| c.is(m))).is_some_and(|c| !c.efforts.is_empty())
     });
-    if takes_effort && effort.is_none_or(str::is_empty) {
+    if takes_effort && effort.map_or(true, str::is_empty) {
         missing.push("effort");
     }
     if !missing.is_empty() {
-        bail!("a {kind} sub agent needs an explicit {}: spawn('{kind}', {{ name, model, effort, prompt }})", missing.join(", "));
+        return Err(Error::msg(format!("a {kind} sub agent needs an explicit {}: spawn('{kind}', {{ name, model, effort, prompt }})", missing.join(", "))));
     }
     if let Some(flag) = args.iter().find(|a| ["--model", "--effort"].iter().any(|f| a == f || a.starts_with(&format!("{f}=")))) {
-        bail!("{flag} in args: say the model and effort as spawn's own model and effort fields");
+        return Err(Error::msg(format!("{flag} in args: say the model and effort as spawn's own model and effort fields")));
     }
     Ok(())
 }

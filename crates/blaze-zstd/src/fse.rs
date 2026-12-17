@@ -1,9 +1,7 @@
 //! RFC 8878 §4.1 Finite State Entropy (FSE) tables, sequence code tables, and bitstreams.
 
-use core::alloc::Allocator;
-
 use blaze_own::blaze_int::Cast;
-use blaze_own::{AllocFailure, Int, Pow2Array, Vec, low_u32};
+use blaze_own::{AllocFailure, Int, Pow2Array, low_u32};
 
 use crate::ZstdError;
 
@@ -226,52 +224,6 @@ pub(crate) fn encode_of(offset_value: u32) -> Option<(u8, u32, u32)> {
 }
 
 // ---------------------------------------------------------------------------
-// Reverse bitstream writer (RFC 8878 §4.1 / §4.2); reader lives in `blaze_own::RevBitCursor`.
-// ---------------------------------------------------------------------------
-
-/// Writes bits LSB-first in bulk 4-byte flushes and appends the RFC 8878 terminating `1` sentinel
-/// bit so that [`blaze_own::RevBitCursor`] pops fields in the exact reverse order they were written.
-pub(crate) struct BitWriter<A: Allocator> {
-    out: Vec<u8, A>,
-    buf: u64,
-    bits: u32,
-}
-
-impl<A: Allocator> BitWriter<A> {
-    pub(crate) fn try_with_capacity_in(cap: usize, alloc: A) -> Result<Self, AllocFailure> {
-        Ok(Self { out: Vec::try_with_capacity_in(cap, alloc)?, buf: 0, bits: 0 })
-    }
-
-    #[inline(always)]
-    pub(crate) fn write_bits(&mut self, val: u32, n: u32) -> Result<(), AllocFailure> {
-        if n == 0 {
-            return Ok(());
-        }
-        let masked = if n >= 32 { u64::from(val) } else { u64::from(val) & ((1u64 << n) - 1) };
-        self.buf |= masked << self.bits;
-        self.bits += n;
-        if self.bits >= 32 {
-            self.out.try_extend_from_slice(&self.buf.truncate_to::<u32>().to_le_bytes())?;
-            self.buf >>= 32;
-            self.bits -= 32;
-        }
-        Ok(())
-    }
-
-    /// Flush into an existing `Vec<u8, A>` (appending the finished reverse bitstream).
-    pub(crate) fn finish_into(mut self, dst: &mut Vec<u8, A>) -> Result<(), AllocFailure> {
-        while self.bits >= 8 {
-            self.out.try_push(self.buf.truncate_to::<u8>()).map_err(|r| r.why)?;
-            self.buf >>= 8;
-            self.bits -= 8;
-        }
-        self.buf |= 1u64 << self.bits;
-        self.out.try_push(self.buf.truncate_to::<u8>()).map_err(|r| r.why)?;
-        dst.try_extend_from_slice(self.out.as_slice())
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Forward bitstream reader & writer for FSE table headers (RFC 8878 §4.1.1)
 // ---------------------------------------------------------------------------
 
@@ -317,20 +269,20 @@ impl<'a> FwdBitReader<'a> {
 
     #[inline]
     const fn bytes_consumed(&self) -> usize {
-        self.bit_pos.div_ceil(8)
+        self.bit_pos / 8 + if self.bit_pos % 8 == 0 { 0 } else { 1 }
     }
 }
 
 /// Forward LSB-first bit writer for RFC 8878 §4.1.1 FSE distribution headers.
-pub(crate) struct FwdBitWriter<'a, A: Allocator> {
-    out: &'a mut Vec<u8, A>,
+pub(crate) struct FwdBitWriter<F> {
+    write_byte: F,
     buf: u64,
     bits: u32,
 }
 
-impl<'a, A: Allocator> FwdBitWriter<'a, A> {
-    pub(crate) fn new(out: &'a mut Vec<u8, A>) -> Self {
-        Self { out, buf: 0, bits: 0 }
+impl<F: FnMut(u8) -> Result<(), AllocFailure>> FwdBitWriter<F> {
+    pub(crate) fn new(write_byte: F) -> Self {
+        Self { write_byte, buf: 0, bits: 0 }
     }
 
     #[inline]
@@ -342,25 +294,25 @@ impl<'a, A: Allocator> FwdBitWriter<'a, A> {
         self.buf |= masked << self.bits;
         self.bits += n;
         while self.bits >= 8 {
-            self.out.try_push(self.buf.truncate_to::<u8>()).map_err(|r| r.why)?;
+            (self.write_byte)(self.buf.truncate_to::<u8>())?;
             self.buf >>= 8;
             self.bits -= 8;
         }
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<(), AllocFailure> {
+    pub(crate) fn finish(mut self) -> Result<(), AllocFailure> {
         if self.bits > 0 {
-            self.out.try_push(self.buf.truncate_to::<u8>()).map_err(|r| r.why)?;
+            (self.write_byte)(self.buf.truncate_to::<u8>())?;
         }
         Ok(())
     }
 }
 
-fn write_fse_header_inner<A: Allocator>(
+fn write_fse_header_inner(
     norm: &[i16],
     accuracy_log: u8,
-    out: &mut Vec<u8, A>,
+    write_byte: impl FnMut(u8) -> Result<(), AllocFailure>,
 ) -> Result<bool, AllocFailure> {
     if !(5..=MAX_FSE_LOG).contains(&accuracy_log) || norm.len() > MAX_FSE_SYMBOLS {
         return Ok(false);
@@ -380,7 +332,7 @@ fn write_fse_header_inner<A: Allocator>(
         return Ok(false);
     }
 
-    let mut bw = FwdBitWriter::new(out);
+    let mut bw = FwdBitWriter::new(write_byte);
     bw.write(u32::from(accuracy_log - 5), 4)?;
 
     let mut remaining: i32 = table_size + 1;
@@ -398,11 +350,11 @@ fn write_fse_header_inner<A: Allocator>(
         let small_bits = nb_bits.wrapping_sub(1);
 
         if count < max {
-            bw.write(count.cast_unsigned(), small_bits)?;
+            bw.write(u32::from_ne_bytes(count.to_ne_bytes()), small_bits)?;
         } else if count < threshold {
-            bw.write(count.cast_unsigned(), nb_bits)?;
+            bw.write(u32::from_ne_bytes(count.to_ne_bytes()), nb_bits)?;
         } else {
-            bw.write((count + max).cast_unsigned(), nb_bits)?;
+            bw.write(u32::from_ne_bytes((count + max).to_ne_bytes()), nb_bits)?;
         }
 
         if prob == -1 {
@@ -419,9 +371,7 @@ fn write_fse_header_inner<A: Allocator>(
 
         if prob == 0 && remaining > 1 {
             let mut zeros: usize = 0;
-            while let Some(&next_p) = norm.get(idx)
-                && next_p == 0
-            {
+            while norm.get(idx) == Some(&0) {
                 zeros += 1;
                 idx += 1;
             }
@@ -440,14 +390,14 @@ fn write_fse_header_inner<A: Allocator>(
     Ok(true)
 }
 
-/// Write an RFC 8878 §4.1.1 FSE distribution header for `norm` (`accuracy_log` in `5..=9`) into
-/// `out`. Exact inverse of [`FseDecTable::decode_header_and_build`].
-pub(crate) fn write_fse_header<A: Allocator>(
+/// Write an RFC 8878 §4.1.1 FSE distribution header for `norm` (`accuracy_log` in `5..=9`) one
+/// byte at a time. Exact inverse of [`FseDecTable::decode_header_and_build`].
+pub(crate) fn write_fse_header(
     norm: &[i16],
     accuracy_log: u8,
-    out: &mut Vec<u8, A>,
+    write_byte: impl FnMut(u8) -> Result<(), AllocFailure>,
 ) -> Result<(), ZstdError> {
-    if !write_fse_header_inner(norm, accuracy_log, out)? {
+    if !write_fse_header_inner(norm, accuracy_log, write_byte)? {
         return Err(ZstdError::CorruptFse);
     }
     Ok(())
@@ -735,7 +685,7 @@ impl FseDecTable {
                 symbol_next.set_masked(sym_idx, 1);
                 total = total.wrapping_add(1);
             } else if prob > 0 {
-                let count_u16 = prob.cast_unsigned();
+                let count_u16 = u16::from_ne_bytes(prob.to_ne_bytes());
                 symbol_next.set_masked(sym_idx, count_u16);
                 total = total.wrapping_add(usize::from(count_u16));
             } else if prob < -1 {
@@ -758,7 +708,7 @@ impl FseDecTable {
             if prob <= 0 {
                 continue;
             }
-            let count = usize::from(prob.cast_unsigned());
+            let count = usize::from(u16::from_ne_bytes(prob.to_ne_bytes()));
             let sym_u8 = sym_idx.truncate_to::<u8>();
             let entry = FseDecEntry { symbol: sym_u8, num_bits: 0, baseline: 0 };
             for _ in 0..count {
@@ -835,8 +785,9 @@ impl FseDecTable {
             return None;
         }
 
-        let mut remaining: i32 = (1i32 << u32::from(accuracy_log)) + 1;
-        let mut threshold: i32 = 1i32 << u32::from(accuracy_log);
+        let table_size = 1i32 << u32::from(accuracy_log);
+        let mut remaining = table_size + 1;
+        let mut threshold = table_size;
         let mut nb_bits: u32 = u32::from(accuracy_log) + 1;
         let mut norm = Pow2Array::<i16, MAX_FSE_SYMBOLS>::splat(0);
         let mut symbol: usize = 0;
@@ -868,14 +819,14 @@ impl FseDecTable {
             }
             let max: i32 = (2 * threshold - 1) - remaining;
             let small_bits = nb_bits - 1;
-            let small = reader.peek(small_bits).cast_signed();
+            let small = i32::from_ne_bytes(reader.peek(small_bits).to_ne_bytes());
             let count: i32 = if small < max {
                 if !reader.consume(small_bits) {
                     return None;
                 }
                 small
             } else {
-                let full = reader.peek(nb_bits).cast_signed();
+                let full = i32::from_ne_bytes(reader.peek(nb_bits).to_ne_bytes());
                 if !reader.consume(nb_bits) {
                     return None;
                 }
@@ -883,6 +834,10 @@ impl FseDecTable {
             };
 
             let prob = count - 1;
+            // A single symbol filling the table requires RLE mode (RFC 8878 §3.1.1.3.2).
+            if prob == table_size {
+                return None;
+            }
             if prob == -1 {
                 remaining -= 1;
             } else if prob > 0 {
@@ -1286,7 +1241,7 @@ impl FseEncTable {
             if prob <= 0 {
                 continue;
             }
-            let count = usize::from(prob.cast_unsigned());
+            let count = usize::from(u16::from_ne_bytes(prob.to_ne_bytes()));
             let sym_u8 = sym.truncate_to::<u8>();
             for _ in 0..count {
                 table_sym.set_masked(pos, sym_u8);
@@ -1420,13 +1375,10 @@ mod tests {
         let total: u32 = counts.iter().copied().sum();
         for log in [5u8, 6, 7, 8] {
             let mut norm = [0i16; 16];
-            let max_sym = normalize_fse_counts(&counts, total, log, &mut norm);
-            assert!(max_sym.is_some());
-            if let Some(m) = max_sym
-                && let Some(slice) = norm.get(..=m)
-            {
-                assert_norm_matches_dec(slice, log);
-            }
+            let max_sym = normalize_fse_counts(&counts, total, log, &mut norm)
+                .expect("custom counts must normalize");
+            let slice = norm.get(..=max_sym).expect("normalized symbol must fit");
+            assert_norm_matches_dec(slice, log);
         }
     }
 }

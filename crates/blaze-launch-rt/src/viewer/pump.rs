@@ -96,16 +96,15 @@ impl<'a> RunMeta<'a> {
                     if let Ok(at) = value.trim().parse::<u64>() {
                         meta.started_ms = at;
                     }
-                } else if let Some(value) = line.strip_prefix("slot=")
-                    && let Some((id, name)) = value.split_once(':')
-                    && let Ok(id) = id.trim().parse::<u32>()
-                {
-                    slots.push((id, line_no, name.trim()));
+                } else if let Some((id, name)) = line.strip_prefix("slot=").and_then(|value| value.split_once(':')) {
+                    if let Ok(id) = id.trim().parse::<u32>() {
+                        slots.get_mut().0.push((id, line_no, name.trim()));
+                    }
                 }
             }
             // Sort borrowed names once, then own only the last name for each id.
-            slots.sort_unstable_by_key(|&(id, line_no, _)| (id, line_no));
-            for (at, &(id, _, name)) in slots.iter().enumerate() {
+            slots.as_mut_slice().sort_unstable_by_key(|&(id, line_no, _)| (id, line_no));
+            for (at, &(id, _, name)) in slots.as_slice().iter().enumerate() {
                 if slots.as_slice().get(at + 1).is_some_and(|next| next.0 == id) {
                     continue;
                 }
@@ -272,6 +271,8 @@ pub struct Pump<'a, R: Ring> {
     ticks: u32,
     stopped: bool,
     actions: Covariant<'a, Vec<Action<'a>>>,
+    runs_changed: bool,
+    builds_changed: bool,
     scratch: Guarded<'a, Vec<u8>>,
 }
 
@@ -292,6 +293,8 @@ impl<'a, R: Ring> Pump<'a, R> {
             ticks: 0,
             stopped: false,
             actions: Covariant::new(Vec::new(), alloc),
+            runs_changed: false,
+            builds_changed: false,
             scratch: guard(Vec::new(), alloc),
         };
         pump.dir_changed();
@@ -299,14 +302,27 @@ impl<'a, R: Ring> Pump<'a, R> {
         pump
     }
 
-    /// The actions asked since the last take, in order.
+    /// Emit each full snapshot once after its batch of changes. Queuing every
+    /// intermediate prefix would retain quadratic bytes until the next take.
     pub fn take_actions(&mut self) -> Guarded<'a, Vec<Action<'a>>> {
+        with alloc = self.alloc {
+            if self.runs_changed {
+                let text = self.runs_json();
+                self.actions.get_mut().0.push(Action::BroadcastText { text });
+                self.runs_changed = false;
+            }
+            if self.builds_changed {
+                let text = self.builds_json();
+                self.actions.get_mut().0.push(Action::BroadcastText { text });
+                self.builds_changed = false;
+            }
+        }
         guard(blaze_own::replace_linear(&mut self.actions.get_mut().0, Vec::new()), self.alloc)
     }
 
     /// Whether actions are waiting to be taken.
     pub fn has_actions(&self) -> bool {
-        !self.actions.get().0.is_empty()
+        self.runs_changed || self.builds_changed || !self.actions.get().0.is_empty()
     }
 
     /// When the driver must call [`Pump::advance`] next, if nothing else happens first:
@@ -324,9 +340,7 @@ impl<'a, R: Ring> Pump<'a, R> {
                 take(dead.saturating_add(self.config.collect_after));
             }
         }
-        if let Some(idle) = self.idle_since
-            && !self.stopped
-        {
+        if let Some(idle) = self.idle_since.filter(|_| !self.stopped) {
             take(idle.saturating_add(self.config.idle_expiry));
         }
         next
@@ -349,10 +363,16 @@ impl<'a, R: Ring> Pump<'a, R> {
         self.stopped
     }
 
+    /// Timestamp ready events after a potentially long wait, before handling them.
+    /// Timers run separately so a simultaneous viewer join can cancel expiry.
+    pub(super) fn woke(&mut self, now: Duration) {
+        self.now = self.now.max(now);
+    }
+
     /// The clock is at `now`: what is due runs (attach retries, the tick, collection, expiry).
     pub fn advance(&mut self, now: Duration) {
         with alloc = self.alloc {
-            self.now = self.now.max(now);
+            self.woke(now);
             let now = self.now;
             for attaching in self.attaching.get_mut().0.iter_mut() {
                 if attaching.at.is_some_and(|at| at <= now) {
@@ -366,21 +386,20 @@ impl<'a, R: Ring> Pump<'a, R> {
             }
             let collect_after = self.config.collect_after;
             let runs = &mut self.runs.get_mut().0;
-            let mut kept = 0;
-            for at in 0..runs.len() {
-                if runs[at].dead_since.is_some_and(|dead| dead.saturating_add(collect_after) <= now) {
-                    let stem = core::mem::replace(&mut runs[at].id, guard(String::new(), self.alloc));
-                    self.actions.get_mut().0.push(Action::Remove { stem });
+            let before = runs.len();
+            let actions = &mut self.actions.get_mut().0;
+            let owner = self.alloc;
+            runs.retain_mut(|run| {
+                if run.dead_since.is_some_and(|dead| dead.saturating_add(collect_after) <= now) {
+                    let stem = core::mem::replace(&mut run.id, guard(String::new(), owner));
+                    with alloc = owner { actions.push(Action::Remove { stem }); }
+                    false
                 } else {
-                    if kept != at {
-                        runs.swap(kept, at);
-                    }
-                    kept += 1;
+                    true
                 }
-            }
-            if kept != runs.len() {
-                runs.truncate(kept);
-                self.broadcast_runs();
+            });
+            if before != runs.len() {
+                self.runs_changed = true;
             }
             self.settle();
         }
@@ -397,14 +416,14 @@ impl<'a, R: Ring> Pump<'a, R> {
                     let mut dropped = 0;
                     // At most a ring's worth: a writer faster than the drop cannot hold it here.
                     while dropped < cap {
-                        self.scratch.clear();
-                        let took = run.ring.drain_into(self.config.drain_most, &mut self.scratch);
+                        self.scratch.get_mut().0.clear();
+                        let took = run.ring.drain_into(self.config.drain_most, &mut self.scratch.get_mut().0);
                         dropped += took;
                         if took < self.config.drain_most {
                             break;
                         }
                     }
-                    self.scratch.clear();
+                    self.scratch.get_mut().0.clear();
                 }
             }
             self.viewers.get_mut().0.push(conn);
@@ -419,14 +438,7 @@ impl<'a, R: Ring> Pump<'a, R> {
     /// Viewer `conn` is gone.
     pub fn viewer_left(&mut self, conn: ConnId) {
         let viewers = &mut self.viewers.get_mut().0;
-        let mut kept = 0;
-        for at in 0..viewers.len() {
-            if viewers[at] != conn {
-                viewers.swap(kept, at);
-                kept += 1;
-            }
-        }
-        viewers.truncate(kept);
+        viewers.retain_mut(|id| *id != conn);
         self.settle();
     }
 
@@ -446,12 +458,17 @@ impl<'a, R: Ring> Pump<'a, R> {
     /// The listing asked: new and changed builds are read, new rings attached.
     pub fn listed(&mut self, entries: &[Listed<'_>]) {
         with alloc = self.alloc {
+            // Reads are answered only after this listing returns.
+            let mut room = self.config.builds_most.saturating_sub(self.builds.get().0.len());
             for entry in entries {
                 if entry.name.ends_with(".build.json") {
                     let found = self.builds.get().0.binary_search_by(|build| build.name.get().0.as_str().cmp(entry.name));
                     let read = match found {
                         Ok(at) => self.builds.get().0.get(at).is_some_and(|build| build.modified != entry.modified),
-                        Err(_) if self.builds.get().0.len() < self.config.builds_most => true,
+                        Err(_) if room != 0 => {
+                            room -= 1;
+                            true
+                        }
                         Err(_) => {
                             let name = guard(String::from_str(entry.name), self.alloc);
                             self.actions.get_mut().0.push(Action::Report { error: PumpError::TooManyBuilds { name } });
@@ -512,11 +529,16 @@ impl<'a, R: Ring> Pump<'a, R> {
                 }
                 Err(at) => {
                     let name = guard(String::from_str(name), self.alloc);
+                    // A reply from an earlier listing can arrive after a later
+                    // listing filled the last slot. Updates still fit above.
+                    if self.builds.get().0.len() >= self.config.builds_most {
+                        self.actions.get_mut().0.push(Action::Report { error: PumpError::TooManyBuilds { name } });
+                        return;
+                    }
                     self.builds.get_mut().0.insert_shift(at, Build { name, modified, json });
                 }
             }
-            let builds = self.builds_json();
-            self.actions.get_mut().0.push(Action::BroadcastText { text: builds });
+            self.builds_changed = true;
         }
     }
 
@@ -525,14 +547,7 @@ impl<'a, R: Ring> Pump<'a, R> {
     pub fn attached(&mut self, stem: &str, ring: R, meta: RunMeta<'a>) {
         with alloc = self.alloc {
             let attaching = &mut self.attaching.get_mut().0;
-            let mut kept = 0;
-            for at in 0..attaching.len() {
-                if attaching[at].stem.get().0.as_str() != stem {
-                    attaching.swap(kept, at);
-                    kept += 1;
-                }
-            }
-            attaching.truncate(kept);
+            attaching.retain_mut(|entry| entry.stem.get().0.as_str() != stem);
             let Err(at) = self.run_at(stem) else {
                 return;
             };
@@ -542,13 +557,13 @@ impl<'a, R: Ring> Pump<'a, R> {
             let id = guard(String::from_str(stem), self.alloc);
             self.runs.get_mut().0.insert_shift(at, Run { id, meta, ring, alive: true, ended: false, dead_since: None });
             let mut text = guard(String::new(), self.alloc);
-            text.push_str(r#"{"type":"run_started","run":"#);
+            text.get_mut().0.push_str(r#"{"type":"run_started","run":"#);
             if let Some(run) = self.runs.get().0.get(at) {
-                write_run(&mut text, run);
+                write_run(&mut text.get_mut().0, run);
             }
-            text.push('}');
+            text.get_mut().0.push('}');
             self.actions.get_mut().0.push(Action::BroadcastText { text });
-            self.broadcast_runs();
+            self.runs_changed = true;
             self.settle();
         }
     }
@@ -592,9 +607,7 @@ impl<'a, R: Ring> Pump<'a, R> {
             run.ended |= alone;
             changed = true;
         }
-        if changed {
-            self.broadcast_runs();
-        }
+        self.runs_changed |= changed;
         self.settle();
     }
 
@@ -612,14 +625,14 @@ impl<'a, R: Ring> Pump<'a, R> {
     pub fn runs_json(&self) -> Guarded<'a, String> {
         with alloc = self.alloc {
             let mut out = guard(String::new(), self.alloc);
-            out.push_str(r#"{"type":"runs","runs":["#);
+            out.get_mut().0.push_str(r#"{"type":"runs","runs":["#);
             for (at, run) in self.runs.get().0.iter().enumerate() {
                 if at > 0 {
-                    out.push(',');
+                    out.get_mut().0.push(',');
                 }
-                write_run(&mut out, run);
+                write_run(&mut out.get_mut().0, run);
             }
-            out.push_str("]}");
+            out.get_mut().0.push_str("]}");
             out
         }
     }
@@ -628,27 +641,20 @@ impl<'a, R: Ring> Pump<'a, R> {
     pub fn builds_json(&self) -> Guarded<'a, String> {
         with alloc = self.alloc {
             let mut out = guard(String::new(), self.alloc);
-            out.push_str(r#"{"type":"builds","builds":["#);
+            out.get_mut().0.push_str(r#"{"type":"builds","builds":["#);
             for (at, build) in self.builds.get().0.iter().enumerate() {
                 if at > 0 {
-                    out.push(',');
+                    out.get_mut().0.push(',');
                 }
-                out.push_str(build.json.get().0.as_str());
+                out.get_mut().0.push_str(build.json.get().0.as_str());
             }
-            out.push_str("]}");
+            out.get_mut().0.push_str("]}");
             out
         }
     }
 
     fn run_at(&self, stem: &str) -> Result<usize, usize> {
         self.runs.get().0.binary_search_by(|run| run.id.get().0.as_str().cmp(stem))
-    }
-
-    fn broadcast_runs(&mut self) {
-        with alloc = self.alloc {
-            let text = self.runs_json();
-            self.actions.get_mut().0.push(Action::BroadcastText { text });
-        }
     }
 
     /// One drain: each run's events to every viewer as one binary frame, a dead run's
@@ -660,25 +666,25 @@ impl<'a, R: Ring> Pump<'a, R> {
             let mut full = false;
             let mut changed = false;
             for run in self.runs.get_mut().0.iter_mut().filter(|run| !run.ended) {
-                self.scratch.clear();
-                batch_header(&mut self.scratch, run.id.get().0.as_str());
-                let drained = run.ring.drain_into(most, &mut self.scratch);
+                self.scratch.get_mut().0.clear();
+                batch_header(&mut self.scratch.get_mut().0, run.id.get().0.as_str());
+                let drained = run.ring.drain_into(most, &mut self.scratch.get_mut().0);
                 if drained > 0 {
                     full |= drained >= most;
-                    let bytes = guard(Vec::from_slice(&self.scratch), self.alloc);
+                    let bytes = guard(Vec::from_slice(self.scratch.as_slice()), self.alloc);
                     self.actions.get_mut().0.push(Action::BroadcastBinary { bytes });
                 } else if !run.alive {
                     run.ended = true;
                     let mut text = guard(String::new(), self.alloc);
-                    text.push_str(r#"{"type":"run_ended","id":""#);
-                    push_json_text(&mut text, run.id.get().0.as_str());
-                    text.push_str(r#"","status":0}"#);
+                    text.get_mut().0.push_str(r#"{"type":"run_ended","id":""#);
+                    push_json_text(&mut text.get_mut().0, run.id.get().0.as_str());
+                    text.get_mut().0.push_str(r#"","status":0}"#);
                     self.actions.get_mut().0.push(Action::BroadcastText { text });
                     changed = true;
                 }
             }
             if changed || self.ticks % self.config.runs_every.max(1) == 0 {
-                self.broadcast_runs();
+                self.runs_changed = true;
             }
             let next = if full { self.now } else { self.now.saturating_add(self.config.tick) };
             self.next_tick = Some(next);
@@ -728,7 +734,7 @@ fn write_run<R: Ring>(out: &mut String, run: &Run<'_, R>) using alloc: Alloc<'_>
     out.push_str(r#"{"id":""#);
     push_json_text(out, run.id.get().0.as_str());
     write_fmt(out, format_args!(r#"","pid":{},"package":""#, run.meta.pid));
-    push_json_text(out, &run.meta.package);
+    push_json_text(out, run.meta.package.as_str());
     write_fmt(out, format_args!(
         r#"","alive":{},"started_ms":{},"stats":{{"cap":{},"pushed":{},"popped":{},"dropped":{},"shadow_overflows":{},"unwound_spans":{}}},"slots":{{"#,
         run.alive,
@@ -745,7 +751,7 @@ fn write_run<R: Ring>(out: &mut String, run: &Run<'_, R>) using alloc: Alloc<'_>
             out.push(',');
         }
         write_fmt(out, format_args!(r#""{id}":""#));
-        push_json_text(out, name);
+        push_json_text(out, name.as_str());
         out.push('"');
     }
     out.push_str("}}");

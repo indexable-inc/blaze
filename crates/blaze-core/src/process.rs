@@ -12,21 +12,18 @@
 //! driver's loop stuck in a turn, as the daemon's was inside a maintain pass on 72e9a0dd; or its
 //! [`Finish`] dropped unreaped) is named, with what waits for its exit, by whoever asks.
 
-#[allow(
-    unsafe_code,
-    reason = "fork, exec and the calls the child makes before exec, which std cannot make"
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    expect(unsafe_code, reason = "adopt descriptors and pass live argument buffers to vfork or posix_spawn")
 )]
 mod spawn;
 
-#[allow(
-    unsafe_code,
-    reason = "a linked child: copies of inherited descriptors, the group's kill, the macOS exit watch (kqueue)"
-)]
 pub mod linked;
 
 #[cfg(test)]
 mod tests;
 
+use blaze_own::{Alloc, AllocFailure, DropWith, cap};
 use blaze_sys::{Errno, Fd, posix::{io::{PollEvents, PollFd}, proc, types::pid_t}};
 use std::{
     fmt, io,
@@ -201,25 +198,29 @@ impl fmt::Display for Unreaped {
 /// Every child started and not yet reaped, oldest first, each with what waits for it and
 /// whether it already exited: a zombie whose waiter is an effect says its driver's loop
 /// stopped polling. Reads each child's state without reaping it.
-pub fn unreaped() -> Vec<Unreaped> {
+/// Release the report with the same allocator that created it.
+pub fn unreaped() -> Result<cap::Vec<Unreaped>, AllocFailure> using alloc: Alloc<'_> {
     let now = Instant::now();
     let listed: Vec<(pid_t, PathBuf, Waiter, Duration)> = (CHILDREN.lock().iter())
         .map(|it| {
             (it.pid, it.program.clone(), it.waiter, now.saturating_duration_since(it.started))
         }) // clone: the program's path, out of the lock, once per report
         .collect(); // alloc: a stall report's list, once per report
-    listed
-        .into_iter()
-        .map(|(pid, program, waiter, age)| {
-            let state = match crate::raw::has_exited(pid) {
-                Ok(true) => State::Exited,
-                Ok(false) => State::Running,
-                Err(error) if error.raw_os_error() == Some(i32::from(Errno::Child.raw())) => State::Gone,
-                Err(error) => State::Unknown(error.raw_os_error().unwrap_or(0)),
-            };
-            Unreaped { pid, program, waiter, age, state }
-        })
-        .collect() // alloc: as above
+    // Query the kernel and call the report allocator only after releasing the list lock.
+    let mut report = cap::Vec::try_with_capacity(listed.len())?;
+    for (pid, program, waiter, age) in listed {
+        let state = match crate::raw::has_exited(pid) {
+            Ok(true) => State::Exited,
+            Ok(false) => State::Running,
+            Err(error) if error.raw_os_error() == Some(i32::from(Errno::Child.raw())) => State::Gone,
+            Err(error) => State::Unknown(error.raw_os_error().unwrap_or(0)),
+        };
+        if let Err(refused) = report.try_push(Unreaped { pid, program, waiter, age, state }) {
+            report.drop_with(alloc);
+            return Err(refused.why);
+        }
+    }
+    Ok(report)
 }
 
 /// A child's place in [`CHILDREN`], held by its [`Finish`]: dropped once [`reap`] took the
@@ -360,14 +361,26 @@ pub(crate) fn start(
     })?;
     let executed = Instant::now();
     let pid = spawned.pid;
+    let listed = Listed::new(pid, n, &command.program);
     #[cfg(target_os = "linux")]
     let limit = cgroup.map_or(Limit::None, Limit::Cgroup);
     #[cfg(target_os = "macos")]
     let limit = match command.memory {
-        Some(bytes) => Limit::Footprint(crate::footprint::Watch::start(pid, bytes)),
+        Some(bytes) => match crate::footprint::Watch::start(pid, bytes) {
+            Ok(watch) => Limit::Footprint(watch),
+            Err(error) => {
+                // The child is already running. Never hand it out without its limit.
+                kill(pid);
+                let error = match reap(pid) {
+                    Ok(_) => error,
+                    // alloc: an error path.
+                    Err(reap_error) => io::Error::other(format!("{error}; reaping {pid}: {reap_error}")),
+                };
+                return Err(removing(error));
+            }
+        },
         None => Limit::None,
     };
-    let listed = Listed::new(pid, n, &command.program);
     Ok(Started {
         pid,
         #[cfg(target_os = "linux")]
@@ -478,7 +491,9 @@ impl Finish {
                     ))
                 }))
             }
-            _ => None,
+            (Sandbox::Off | Sandbox::On { trace: false, .. }, _, _)
+            | (Sandbox::On { trace: true, .. }, None, _)
+            | (Sandbox::On { trace: true, .. }, Some(_), None) => None,
         };
         if let Some(scratch) = &self.scratch {
             _ = std::fs::remove_dir_all(scratch);
@@ -499,11 +514,14 @@ fn cpu_duration(sec: i64, usec: i64) -> Duration {
 #[cfg(target_os = "linux")]
 fn rusage_fields(rusage: &blaze_sys::posix::thread::rusage) -> (u64, Duration, Duration, u64, u64, u64, u64) {
     let count = |it: i64| u64::try_from(it).unwrap_or(0);
-    let peak_rss = count(rusage.max_rss_kb) * 1024;
-    let user = cpu_duration(rusage.user[0], rusage.user[1]);
-    let system = cpu_duration(rusage.system[0], rusage.system[1]);
+    let peak_rss = count(rusage.max_rss_kb).saturating_mul(1024);
+    let [user_sec, user_usec] = rusage.user;
+    let [system_sec, system_usec] = rusage.system;
+    let user = cpu_duration(user_sec, user_usec);
+    let system = cpu_duration(system_sec, system_usec);
     // `rest` is `ru_ixrss`..=`ru_nivcsw`: minflt=3, majflt=4, nvcsw=11, nivcsw=12.
-    (peak_rss, user, system, count(rusage.rest[3]), count(rusage.rest[4]), count(rusage.rest[11]), count(rusage.rest[12]))
+    let [_, _, _, minor, major, .., voluntary, involuntary] = rusage.rest;
+    (peak_rss, user, system, count(minor), count(major), count(voluntary), count(involuntary))
 }
 
 /// Extracts `(peak_rss, user, system, minor_faults, major_faults, nvcsw, nivcsw)` from `rusage`.
@@ -514,7 +532,8 @@ fn rusage_fields(rusage: &blaze_sys::posix::thread::rusage) -> (u64, Duration, D
     let user = cpu_duration(rusage.user.sec, i64::from(rusage.user.usec));
     let system = cpu_duration(rusage.system.sec, i64::from(rusage.system.usec));
     // `rest` is `ru_nswap`..=`ru_nivcsw`: nvcsw=6, nivcsw=7.
-    (peak_rss, user, system, count(rusage.minflt), count(rusage.majflt), count(rusage.rest[6]), count(rusage.rest[7]))
+    let [.., voluntary, involuntary] = rusage.rest;
+    (peak_rss, user, system, count(rusage.minflt), count(rusage.majflt), count(voluntary), count(involuntary))
 }
 
 /// Reaps `pid`, waiting until it has exited: its status and what it used. The one reap of a
@@ -529,7 +548,7 @@ pub(crate) fn reap(pid: pid_t) -> io::Result<(core::ffi::c_int, blaze_sys::posix
         match crate::wait::reap("a child's exit, to reap it", pid, None, &clock) {
             Ok(crate::wait::Waited::Ready(reaped)) => Ok(reaped),
             Ok(crate::wait::Waited::Deadline) => {
-                unreachable!("a reap with no deadline ended at one")
+                Err(io::Error::other("a reap with no deadline ended at one"))
             }
             Err(error) => Err(io::Error::from(error)),
         }
@@ -603,7 +622,8 @@ pub(crate) fn communicate(
     if let Some(fd) = &stdin {
         crate::raw::set_nonblocking(fd.as_fd())?;
     }
-    let mut written = 0;
+    let mut remaining = input;
+    let invalid = || io::Error::other("invalid process pipe index or byte count");
     let mut outputs = [Some(stdout), Some(stderr)];
     // alloc: none until the process writes; what it writes is the exit's payload.
     let mut said: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
@@ -614,13 +634,13 @@ pub(crate) fn communicate(
         let mut which = [None; 3];
         let mut n = 0;
         if let Some(fd) = &stdin {
-            fds[n] = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::OUT);
+            *fds.get_mut(n).ok_or_else(invalid)? = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::OUT);
             n += 1;
         }
         for (at, fd) in outputs.iter().enumerate() {
             if let Some(fd) = fd {
-                fds[n] = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::IN);
-                which[n] = Some(at);
+                *fds.get_mut(n).ok_or_else(invalid)? = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::IN);
+                *which.get_mut(n).ok_or_else(invalid)? = Some(at);
                 n += 1;
             }
         }
@@ -628,12 +648,13 @@ pub(crate) fn communicate(
             let [stdout, stderr] = said;
             return Ok((stdout, stderr));
         }
-        match crate::raw::poll(&mut fds[..n], -1) {
+        let fds = fds.get_mut(..n).ok_or_else(invalid)?;
+        match crate::raw::poll(fds, -1) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
-        for (polled, which) in fds[..n].iter().zip(which) {
+        for (polled, which) in fds.iter().zip(which) {
             if polled.found() == PollEvents::NONE {
                 continue;
             }
@@ -641,9 +662,9 @@ pub(crate) fn communicate(
                 None => {
                     // Listed this round, so still open: only this arm closes it.
                     let Some(fd) = &stdin else { continue };
-                    let broken = match crate::raw::write(fd.as_fd(), &input[written..]) {
+                    let broken = match crate::raw::write(fd.as_fd(), remaining) {
                         Ok(wrote) => {
-                            written += wrote;
+                            remaining = remaining.get(wrote..).ok_or_else(invalid)?;
                             false
                         }
                         Err(error) => !matches!(
@@ -652,19 +673,19 @@ pub(crate) fn communicate(
                         ),
                     };
                     // Done, or the process is not reading (EPIPE and the rest): its input ends.
-                    if written == input.len() || broken || !polled.found().contains(PollEvents::OUT) {
+                    if remaining.is_empty() || broken || !polled.found().contains(PollEvents::OUT) {
                         stdin = None;
                     }
                 }
                 Some(at) => {
-                    let Some(fd) = &outputs[at] else { continue };
+                    let output = outputs.get_mut(at).ok_or_else(invalid)?;
+                    let Some(fd) = output.as_ref() else { continue };
                     match crate::raw::read(fd.as_fd(), &mut chunk) {
-                        Ok(0) => outputs[at] = None,
-                        Ok(read) => said[at].extend_from_slice(&chunk[..read]),
-                        Err(error) => match error.kind() {
-                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {}
-                            _ => outputs[at] = None,
-                        },
+                        Ok(0) => *output = None,
+                        Ok(read) => said.get_mut(at).ok_or_else(invalid)?
+                            .extend_from_slice(chunk.get(..read).ok_or_else(invalid)?),
+                        Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                        Err(_) => *output = None,
                     }
                 }
             }

@@ -5,14 +5,14 @@
 
 mod throughput;
 
-use core::fmt::Write as _;
+use blaze_own::text::format_into;
+use blaze_own::Alloc;
 
-use blaze_own::{Alloc, String as OwnString};
-
+use super::push_json_str;
 use crate::html::{HtmlDoc, write_escaped, write_href};
 use crate::schema::{Block, Description, FilmBeat, FilmChapter, FilmNum, FilmText, Served};
 use crate::world::SiteWorld;
-use crate::{BuildInputs, SiteGenError};
+use crate::{BuildInputs, RenderBuffer, SiteGenError};
 
 const DEFAULT_FLAME: &[&str] = &[
     "..........k.....",
@@ -64,7 +64,7 @@ const SPEED_ROWS: &[SpeedRow] = &[
     SpeedRow { label: "ripgrep", note: "Text search", cargo_ms: 1_180, blaze_ms: 62 },
 ];
 
-fn write_pixel_paths<'a>(out: &mut OwnString<Alloc<'a>>, rows: &[&str], inks: &[(u8, &str)]) {
+fn write_pixel_paths<'a>(out: &mut RenderBuffer<'a>, rows: &[&str], inks: &[(u8, &str)]) {
     for &(ch, cls) in inks {
         out.push_str("<path class=\"");
         out.push_str(cls);
@@ -72,16 +72,16 @@ fn write_pixel_paths<'a>(out: &mut OwnString<Alloc<'a>>, rows: &[&str], inks: &[
         for (y, row) in rows.iter().enumerate() {
             let bytes = row.as_bytes();
             let mut x = 0usize;
-            while x < bytes.len() {
-                if bytes[x] != ch {
+            while let Some(&pixel) = bytes.get(x) {
+                if pixel != ch {
                     x += 1;
                     continue;
                 }
                 let mut w = 1usize;
-                while x + w < bytes.len() && bytes[x + w] == ch {
+                while bytes.get(x + w) == Some(&ch) {
                     w += 1;
                 }
-                let _ = write!(out, "M{x} {y}h{w}v1h-{w}z");
+                format_into(out, format_args!("M{x} {y}h{w}v1h-{w}z"));
                 x += w;
             }
         }
@@ -89,25 +89,24 @@ fn write_pixel_paths<'a>(out: &mut OwnString<Alloc<'a>>, rows: &[&str], inks: &[
     }
 }
 
-fn write_dither_pattern<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, cls: &str) {
+fn write_dither_pattern<'a>(out: &mut RenderBuffer<'a>, id: &str, cls: &str) {
     let levels: [u8; 8] = [15, 13, 11, 9, 7, 5, 3, 1];
     out.push_str("<pattern id=\"");
     out.push_str(id);
     out.push_str("\" width=\"4\" height=\"8\" patternUnits=\"userSpaceOnUse\" patternTransform=\"scale(2)\"><path class=\"");
     out.push_str(cls);
     out.push_str("\" d=\"");
-    for (y, &lv) in levels.iter().enumerate() {
-        let row = BAYER[y % 4];
+    for (y, (&lv, row)) in levels.iter().zip(BAYER.iter().cycle()).enumerate() {
         for (x, &t) in row.iter().enumerate() {
             if t < lv {
-                let _ = write!(out, "M{x} {y}h1v1h-1z");
+                format_into(out, format_args!("M{x} {y}h1v1h-1z"));
             }
         }
     }
     out.push_str("\"/></pattern>");
 }
 
-fn write_defs<'a>(out: &mut OwnString<Alloc<'a>>) {
+fn write_defs<'a>(out: &mut RenderBuffer<'a>) {
     out.push_str("<svg class=\"defs\" width=\"0\" height=\"0\" aria-hidden=\"true\" focusable=\"false\"><defs>");
     out.push_str(r##"<linearGradient id="fire-bar"><stop stop-color="var(--amber)"/><stop offset=".55" stop-color="var(--copper)"/><stop offset="1" stop-color="#c64c24"/></linearGradient>"##);
     write_dither_pattern(out, "dither-moss", "dz-moss");
@@ -124,30 +123,30 @@ fn write_defs<'a>(out: &mut OwnString<Alloc<'a>>) {
     out.push_str("</symbol></defs></svg>\n");
 }
 
-fn write_px<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, w: u32, h: u32, cls: &str) {
+fn write_px<'a>(out: &mut RenderBuffer<'a>, id: &str, w: u32, h: u32, cls: &str) {
     out.push_str("<svg class=\"px");
     if !cls.is_empty() {
         out.push(' ');
         out.push_str(cls);
     }
-    let _ = write!(out, "\" width=\"{w}\" height=\"{h}\" aria-hidden=\"true\" focusable=\"false\"><use href=\"#{id}\"/></svg>");
+    format_into(out, format_args!("\" width=\"{w}\" height=\"{h}\" aria-hidden=\"true\" focusable=\"false\"><use href=\"#{id}\"/></svg>"));
 }
 
-fn write_dither<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ink: &str) {
+fn write_dither<'a>(out: &mut RenderBuffer<'a>, cls: &str, ink: &str) {
     out.push_str("<svg class=\"dither");
     if !cls.is_empty() {
         out.push(' ');
         out.push_str(cls);
     }
-    let _ = write!(out, "\" width=\"100%\" height=\"16\" aria-hidden=\"true\" focusable=\"false\"><rect width=\"100%\" height=\"100%\" fill=\"url(#dither-{ink})\"/></svg>");
+    format_into(out, format_args!("\" width=\"100%\" height=\"16\" aria-hidden=\"true\" focusable=\"false\"><rect width=\"100%\" height=\"100%\" fill=\"url(#dither-{ink})\"/></svg>"));
 }
 
-fn write_fmt_ms<'a>(out: &mut OwnString<Alloc<'a>>, ms: u32) {
+fn write_fmt_ms<'a>(out: &mut RenderBuffer<'a>, ms: u32) {
     if ms >= 1_000 {
         let hundredths = (ms + 5) / 10;
-        let _ = write!(out, "{}.{:02} s", hundredths / 100, hundredths % 100);
+        format_into(out, format_args!("{}.{:02} s", hundredths / 100, hundredths % 100));
     } else {
-        let _ = write!(out, "{ms} ms");
+        format_into(out, format_args!("{ms} ms"));
     }
 }
 
@@ -155,12 +154,12 @@ fn speedup(row: &SpeedRow) -> u32 {
     (row.cargo_ms + row.blaze_ms / 2) / row.blaze_ms
 }
 
-fn write_bar_pct<'a>(out: &mut OwnString<Alloc<'a>>, ms: u32, scale: u32) {
+fn write_bar_pct<'a>(out: &mut RenderBuffer<'a>, ms: u32, scale: u32) {
     let hundredths = ((u64::from(ms) * 10_000) / u64::from(scale.max(1))).max(50);
-    let _ = write!(out, "{}.{:02}", hundredths / 100, hundredths % 100);
+    format_into(out, format_args!("{}.{:02}", hundredths / 100, hundredths % 100));
 }
 
-fn write_bar_svg<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ms: u32, scale: u32, name: &str) {
+fn write_bar_svg<'a>(out: &mut RenderBuffer<'a>, cls: &str, ms: u32, scale: u32, name: &str) {
     out.push_str("<svg class=\"sp-svg\" aria-hidden=\"true\"><g class=\"");
     out.push_str(cls);
     out.push_str("\"><rect data-bar=\"");
@@ -174,7 +173,7 @@ fn write_bar_svg<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ms: u32, scale: 
     out.push_str("%\" height=\"33%\" /></g></svg>");
 }
 
-fn write_head_assets<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, title_fonts: bool) {
+fn write_head_assets<'a>(out: &mut RenderBuffer<'a>, served: Served, title_fonts: bool) {
     if title_fonts {
         out.push_str("<link rel=\"preload\" href=\"");
         write_href(out, served, "/fonts/Jersey10-Regular-subset.woff2");
@@ -197,8 +196,22 @@ fn write_head_assets<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, title_f
     out.push_str("\" />\n");
 }
 
+// Keep the bundled artwork inline for CSS. Custom artwork is rendered in an
+// image context, with no input bytes interpreted as HTML.
+fn write_artwork<'a>(out: &mut RenderBuffer<'a>, svg: &str, bundled: &str) {
+    if svg.trim() == bundled.trim() {
+        out.push_str(bundled.trim());
+    } else if !svg.is_empty() {
+        out.push_str("<img alt=\"\" src=\"data:image/svg+xml,");
+        for byte in svg.bytes() {
+            format_into(out, format_args!("%{byte:02X}"));
+        }
+        out.push_str("\" />");
+    }
+}
+
 /// On scene artwork the lettering is always cream. Reading pages follow the OS theme.
-pub(super) fn write_wordmark<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, themed: bool) {
+pub(super) fn write_wordmark<'a>(out: &mut RenderBuffer<'a>, served: Served, themed: bool) {
     let mark = crate::world::WORDMARK;
     out.push_str("<picture class=\"logo-mark\">");
     if themed {
@@ -212,10 +225,10 @@ pub(super) fn write_wordmark<'a>(out: &mut OwnString<Alloc<'a>>, served: Served,
     write_href(out, served, "/brand/fire/still-dark.svg");
     out.push_str("\" /><img src=\"");
     write_href(out, served, mark.dark);
-    let _ = write!(out, "\" width=\"{}\" height=\"{}\" alt=\"blaze\" /></picture>", mark.width, mark.height);
+    format_into(out, format_args!("\" width=\"{}\" height=\"{}\" alt=\"blaze\" /></picture>", mark.width, mark.height));
 }
 
-fn write_bar<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, is_charter: bool) {
+fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served, is_charter: bool) {
     out.push_str("<header class=\"bar\"><div class=\"bar-left\"><a class=\"logo wordmark lnk\" href=\"");
     write_href(out, served, "/");
     out.push_str("\">");
@@ -236,20 +249,14 @@ fn write_bar<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, is_charter: boo
     out.push_str("\">RFCs</a><a class=\"lnk hud-chip\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub<span class=\"chip-ext\" aria-hidden=\"true\">\u{2197}</span></a></nav></header>\n");
 }
 
-fn write_install_block<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, where_tag: &str) {
+fn write_install_block<'a>(out: &mut RenderBuffer<'a>, served: Served, where_tag: &str) {
     out.push_str("<div class=\"install\" data-os=\"unix\"><div class=\"install-os\" role=\"tablist\" aria-label=\"Install platform\">");
-    let _ = write!(
-        out,
-        "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"true\" data-os-pick=\"unix\" data-cmd=\"{INSTALL_UNIX}\" data-prompt=\"$ \" data-done=\"Copied\" data-track=\"install-os-unix-{where_tag}\">macOS / Linux</button>"
-    );
-    let _ = write!(
-        out,
-        "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"false\" data-os-pick=\"windows\" data-cmd=\"{INSTALL_WIN}\" data-prompt=\"&gt; \" data-done=\"Copied\" data-track=\"install-os-windows-{where_tag}\">Windows <span class=\"os-note\">(experimental)</span></button></div>"
-    );
-    let _ = write!(
-        out,
-        "<code class=\"cmd\" data-copy=\"{INSTALL_UNIX}\" data-track=\"copy-install-{where_tag}\"><span class=\"cmd-text\"><span class=\"cmd-prompt\" aria-hidden=\"true\">$ </span><span class=\"cmd-line\">{INSTALL_UNIX}</span></span><button type=\"button\" class=\"cmd-hint\" aria-label=\"Copy install command\">"
-    );
+    format_into(out, format_args!("<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"true\" data-os-pick=\"unix\" data-cmd=\"{INSTALL_UNIX}\" data-prompt=\"$ \" data-done=\"Copied\" data-track=\"install-os-unix-{where_tag}\">macOS / Linux</button>"
+    ));
+    format_into(out, format_args!("<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"false\" data-os-pick=\"windows\" data-cmd=\"{INSTALL_WIN}\" data-prompt=\"&gt; \" data-done=\"Copied\" data-track=\"install-os-windows-{where_tag}\">Windows <span class=\"os-note\">(experimental)</span></button></div>"
+    ));
+    format_into(out, format_args!("<code class=\"cmd\" data-copy=\"{INSTALL_UNIX}\" data-track=\"copy-install-{where_tag}\"><span class=\"cmd-text\"><span class=\"cmd-prompt\" aria-hidden=\"true\">$ </span><span class=\"cmd-line\">{INSTALL_UNIX}</span></span><button type=\"button\" class=\"cmd-hint\" aria-label=\"Copy install command\">"
+    ));
     write_px(out, "px-copy", 16, 18, "cmd-mark");
     out.push_str("<span class=\"cmd-label\">Copy</span></button><span class=\"cmd-done\" aria-hidden=\"true\">Copied</span></code><span class=\"sr\" role=\"status\" data-cmd-said></span>");
     out.push_str("<a class=\"repo\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\" data-gh-endpoint=\"");
@@ -259,47 +266,36 @@ fn write_install_block<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, where
     out.push_str("<span data-gh-stars>3,131</span><span class=\"sr\"> stars</span></span></a></div>\n");
 }
 
-fn write_json_inline_str<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '<' => out.push_str("\\u003c"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Result<(), SiteGenError> {
+fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result<(), SiteGenError> {
     out.push_str("{\"chapters\":[");
-    for (ci, &ch_ent) in sw.world.parent_children_slice(sw.film_root).iter().enumerate() {
+    let mut separator = "";
+    for &ch_ent in sw.world.parent_children_slice(sw.film_root) {
         let Some(ch) = sw.world.get::<FilmChapter>(ch_ent)? else { continue };
-        if ci > 0 {
-            out.push(',');
+        if !ch.seconds.is_finite() {
+            return Err(SiteGenError::InvalidData { what: "non-finite chapter duration" });
         }
-        let _ = write!(
-            out,
-            "{{\"id\":\"{}\",\"title\":\"{}\",\"scene\":\"{}\",\"seconds\":{},\"beats\":[",
-            ch.id,
-            ch.title,
-            ch.scene.as_str(),
-            ch.seconds
-        );
+        out.push_str(separator);
+        separator = ",";
+        out.push_str("{\"id\":");
+        push_json_str(out, ch.id);
+        out.push_str(",\"title\":");
+        push_json_str(out, ch.title);
+        out.push_str(",\"scene\":");
+        push_json_str(out, ch.scene.as_str());
+        format_into(out, format_args!(",\"seconds\":{},\"beats\":[", ch.seconds));
         let mut bi = 0usize;
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(beat) = sw.world.get::<FilmBeat>(kid)? {
+                if !beat.from.is_finite() || !beat.to.is_finite() {
+                    return Err(SiteGenError::InvalidData { what: "non-finite beat time" });
+                }
                 if bi > 0 {
                     out.push(',');
                 }
                 bi += 1;
                 out.push_str("{\"text\":");
-                write_json_inline_str(out, beat.text);
-                let _ = write!(out, ",\"from\":{},\"to\":{}", beat.from, beat.to);
+                push_json_str(out, beat.text);
+                format_into(out, format_args!(",\"from\":{},\"to\":{}", beat.from, beat.to));
                 if beat.card {
                     out.push_str(",\"card\":true");
                 }
@@ -314,7 +310,11 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Re
                     out.push(',');
                 }
                 ni += 1;
-                let _ = write!(out, "\"{}\":{}", num.key, num.value);
+                if !num.value.is_finite() {
+                    return Err(SiteGenError::InvalidData { what: "non-finite film number" });
+                }
+                push_json_str(out, num.key);
+                format_into(out, format_args!(":{}", num.value));
             }
         }
         out.push_str("},\"texts\":{");
@@ -325,9 +325,9 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Re
                     out.push(',');
                 }
                 ti += 1;
-                write_json_inline_str(out, txt.key);
+                push_json_str(out, txt.key);
                 out.push(':');
-                write_json_inline_str(out, txt.text);
+                push_json_str(out, txt.text);
             }
         }
         out.push_str("}}");
@@ -342,7 +342,7 @@ pub(crate) fn render_home<'a>(
     served: Served,
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
-) -> Result<OwnString<Alloc<'a>>, SiteGenError> {
+) -> Result<RenderBuffer<'a>, SiteGenError> {
     let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
     let page_title = "blaze: the Rust compiler built for AI agents";
     let mut min_speedup = u32::MAX;
@@ -354,9 +354,9 @@ pub(crate) fn render_home<'a>(
         max_speedup = max_speedup.max(ratio);
         max_ms = max_ms.max(row.cargo_ms);
     }
-    let mut description = OwnString::with_capacity_in(110, alloc);
-    let _ = write!(description, "Across six projects, median warm rebuilds were {min_speedup}× to {max_speedup}× faster with Blaze than with Cargo.");
-    let desc = description.as_str();
+    let mut description = RenderBuffer::new_in(110, alloc);
+    format_into(&mut description, format_args!("Across six projects, median warm rebuilds were {min_speedup}× to {max_speedup}× faster with Blaze than with Cargo."));
+    let desc = description.as_str()?;
 
     doc.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -378,11 +378,11 @@ pub(crate) fn render_home<'a>(
         .meta_prop("og:title", page_title)
         .meta_prop("og:description", desc);
     if !served.origin.is_empty() {
-        let _ = write!(
-            doc.buf,
-            "<link rel=\"canonical\" href=\"{}{}/\" />\n<meta property=\"og:url\" content=\"{}{}/\" />\n<meta property=\"og:image\" content=\"{}{}/og.png\" />\n",
-            served.origin, served.base, served.origin, served.base, served.origin, served.base
-        );
+        let origin = served.origin;
+        doc.raw("<link rel=\"canonical\" href=\"").text(origin).text(served.base)
+            .raw("/\" />\n<meta property=\"og:url\" content=\"").text(origin).text(served.base)
+            .raw("/\" />\n<meta property=\"og:image\" content=\"").text(origin).text(served.base)
+            .raw("/og.png\" />\n");
     }
     doc.raw("<link rel=\"preload\" href=\"");
     write_href(&mut doc.buf, served, "/brand/first-fire-phone.webp");
@@ -411,7 +411,7 @@ pub(crate) fn render_home<'a>(
     doc.raw(r#"<button type="button" class="print-sound" aria-pressed="false" aria-label="Scene sound"><svg width="18" height="18" viewBox="0 0 12 12" aria-hidden="true" fill="currentColor" shape-rendering="crispEdges"><path d="M0 4h2V3h1V2h1V1h2v10H4v-1H3V9H2V8H0z"/><path class="muted" d="M7 4h1v1H7zm3 0h1v1h-1zM8 5h2v2H8zM7 7h1v1H7zm3 0h1v1h-1z"/><path class="audible" d="M7 4h1v4H7zM9 2h1v1H9zm1 1h1v1h-1zm1 1h1v4h-1zm-1 4h1v1h-1zM9 9h1v1H9z"/></svg>Sound</button>"#);
     write_dither(&mut doc.buf, "dither-hero", "page");
     doc.raw("<div class=\"hero-words\"><h1 class=\"title\"><span>The Rust compiler built for AI agents.</span></h1><p class=\"hero-sub\">");
-    let _ = write!(doc.buf, r##"Across six projects, median warm rebuilds were <a href="#proof">{min_speedup}× to {max_speedup}× faster</a> with Blaze than with Cargo.</p><div class="hero-dock">"##);
+    format_into(&mut doc.buf, format_args!(r##"Across six projects, median warm rebuilds were <a href="#proof">{min_speedup}× to {max_speedup}× faster</a> with Blaze than with Cargo.</p><div class="hero-dock">"##));
     write_install_block(&mut doc.buf, served, "top");
     doc.raw("<nav class=\"paths\" aria-label=\"Start here\"><a class=\"path\" href=\"#instant\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "path-cur");
@@ -425,29 +425,25 @@ pub(crate) fn render_home<'a>(
 
     // Scoreboard
     doc.raw("<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\"><header class=\"score-head\"><h2 class=\"view-title score-claim\" id=\"proof-heading\">How fast is a <span>one-function</span> edit?</h2><p class=\"score-example\">We added an unused local variable to one function in each of six projects. With warm caches, Blaze’s median speedup over Cargo was <strong>");
-    let _ = write!(doc.buf, "{min_speedup}\u{00d7} to {max_speedup}\u{00d7}");
+    format_into(&mut doc.buf, format_args!("{min_speedup}\u{00d7} to {max_speedup}\u{00d7}"));
     doc.raw("</strong>.</p></header>");
     doc.raw("<div class=\"board machine\" data-score data-first=\"");
     doc.raw(HELIX.label);
     doc.raw("\"><p class=\"pick-head\" aria-hidden=\"true\"><span>Project</span><span class=\"ph-r\">Cargo</span><span class=\"ph-r\">Blaze</span><span class=\"board-title\">Speedup over Cargo</span></p><div class=\"picks\" role=\"group\" aria-label=\"Projects\">");
     for row in SPEED_ROWS {
         let ratio = speedup(row);
-        let _ = write!(
-            doc.buf,
-            "<button type=\"button\" class=\"pick\" disabled data-pick=\"{}\" data-cargo-ms=\"{}\" data-blaze-ms=\"{}\" aria-pressed=\"{}\" aria-label=\"Replay {}. Cargo ",
+        format_into(&mut doc.buf, format_args!("<button type=\"button\" class=\"pick\" disabled data-pick=\"{}\" data-cargo-ms=\"{}\" data-blaze-ms=\"{}\" aria-pressed=\"{}\" aria-label=\"Replay {}. Cargo ",
             row.label, row.cargo_ms, row.blaze_ms, row.label == HELIX.label, row.label
-        );
+        ));
         // Keep the accessible name stable while the visible counters update each frame.
         write_fmt_ms(&mut doc.buf, row.cargo_ms);
         doc.raw(". Blaze ");
         write_fmt_ms(&mut doc.buf, row.blaze_ms);
-        let _ = write!(doc.buf, ". {ratio}\u{00d7} faster.\">");
+        format_into(&mut doc.buf, format_args!(". {ratio}\u{00d7} faster.\">"));
         write_px(&mut doc.buf, "px-play", 10, 18, "pick-cur");
-        let _ = write!(
-            doc.buf,
-            "<span class=\"pick-name\" title=\"{}\">{}</span><span class=\"pick-bars\"><svg class=\"pick-speed\" aria-hidden=\"true\"><rect fill=\"url(#fire-bar)\" width=\"",
+        format_into(&mut doc.buf, format_args!("<span class=\"pick-name\" title=\"{}\">{}</span><span class=\"pick-bars\"><svg class=\"pick-speed\" aria-hidden=\"true\"><rect fill=\"url(#fire-bar)\" width=\"",
             row.note, row.label
-        );
+        ));
         write_bar_pct(&mut doc.buf, ratio, max_speedup);
         doc.raw("%\" height=\"100%\"/></svg>");
         write_bar_svg(&mut doc.buf, "sp-cargo", row.cargo_ms, max_ms, "cargo");
@@ -457,7 +453,7 @@ pub(crate) fn render_home<'a>(
         write_fmt_ms(&mut doc.buf, row.cargo_ms);
         doc.raw("</span><span data-v=\"cargo\"></span></span><span class=\"pick-b\"><span class=\"sr\">Blaze </span><span class=\"pick-final\">");
         write_fmt_ms(&mut doc.buf, row.blaze_ms);
-        let _ = write!(doc.buf, "</span><span data-v=\"blaze\"></span></span><span class=\"pick-x\">{ratio}\u{00d7}</span></button>");
+        format_into(&mut doc.buf, format_args!("</span><span data-v=\"blaze\"></span></span><span class=\"pick-x\">{ratio}\u{00d7}</span></button>"));
     }
     doc.raw("</div><div class=\"board-run\" hidden><button type=\"button\" class=\"run-btn\" data-run aria-describedby=\"replay-hint\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "run-ico");
@@ -481,7 +477,7 @@ pub(crate) fn render_home<'a>(
     write_install_block(&mut doc.buf, served, "end");
     doc.raw("<p class=\"mission\">We’re building Blaze so you can turn an idea into a working tool and put it to use on your agent’s next task.</p>");
     doc.raw("<div class=\"sign\" id=\"sign\"><div class=\"letter\" id=\"community-heading\"><p class=\"closing\">I hope you enjoy using blaze. If you have any thoughts, please reach out. I would love to work with your team.</p><div class=\"sig-row\"><div class=\"sig-svg\" aria-hidden=\"true\">");
-    doc.raw(inputs.signature_svg);
+    write_artwork(&mut doc.buf, inputs.signature_svg, include_str!("../../../blaze-site/assets/signature.svg"));
     doc.raw("</div>");
     write_px(&mut doc.buf, "px-flame", 48, 48, "flame flame-l");
     doc.raw("</div><p class=\"sign-line\">Andrew Gazelka, CEO of Indexable</p><p class=\"sign-contact\"><a class=\"lnk\" href=\"mailto:andrew@ix.dev\">andrew@ix.dev</a><a class=\"lnk\" href=\"https://x.com/andrewgazelka\" target=\"_blank\" rel=\"noopener noreferrer\">@andrewgazelka on X</a></p></div></div></div></section>\n");
@@ -504,7 +500,7 @@ pub(crate) fn render_home<'a>(
     doc.raw("<script type=\"application/json\" id=\"film-script\">");
     write_film_json(sw, &mut doc.buf)?;
     doc.raw("</script>\n</body>\n</html>\n");
-    Ok(doc.finish())
+    Ok(doc.finish()?)
 }
 
 /// Render `/charter` (`dist/charter.html`) directly from the `blaze-ecs` `page_charter` entity.
@@ -512,7 +508,7 @@ pub(crate) fn render_charter<'a>(
     sw: &SiteWorld<'a>,
     served: Served,
     alloc: Alloc<'a>,
-) -> Result<OwnString<Alloc<'a>>, SiteGenError> {
+) -> Result<RenderBuffer<'a>, SiteGenError> {
     let desc = sw
         .world
         .get::<Description>(sw.page_charter)?
@@ -560,7 +556,7 @@ pub(crate) fn render_charter<'a>(
             for &kid in sw.world.parent_children_slice(sec_ent) {
                 if let Some(Block::Paragraph(body)) = sw.world.get::<Block>(kid)? {
                     doc.raw("<p class=\"charter-body\">");
-                    crate::html::render_inline(body, served, &mut cites, &mut doc.buf);
+                    crate::html::render_inline(body, served, &mut cites, &mut doc.buf)?;
                     doc.raw("</p>");
                 }
             }
@@ -576,5 +572,5 @@ pub(crate) fn render_charter<'a>(
     write_href(&mut doc.buf, served, "/paper.pdf");
     doc.raw("\">Paper</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></footer>\n</main>\n</body>\n</html>\n");
 
-    Ok(doc.finish())
+    Ok(doc.finish()?)
 }

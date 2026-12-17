@@ -12,6 +12,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_zir::{Edition, RangeU32, SyntaxKind, ZirView, word_kind};
 
+use crate::rules::prefer_bstd_battery::{ScopeImports, cap_exports, parse_collection_bit};
 use crate::sequences::{
     ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, NE, NO_WORD, OPEN, OTHER,
     SAW_AMP, SAW_ATTR_SPECIAL, SAW_BUCKET_VEC, SAW_CAPABILITY, SAW_CELL, SAW_COLLECT,
@@ -30,14 +31,23 @@ use crate::sequences::{
     WC_LOCK_TYPE, WC_MOD_ALLOC_LOOP, WC_MOD_ANY, WC_MOD_COLLECT, WC_MOD_COMPILE_PAT,
     WC_MOD_CORE_ASSERT, WC_MOD_DISCARDED, WC_MOD_FREESTANDING, WC_MOD_HOST_TARGET,
     WC_MOD_PTR_CHASE, WC_MOD_SHARED_LOCK, WC_MOD_SPELLING_KW, WC_MOD_SPELLING_METHOD,
-    WC_MOD_STORE_DROP, WC_MOD_SWALLOWED_ERROR, WC_MOD_WILDCARD_IR, WC_MOD_ZIP,
+    WC_MOD_STORE_DROP, WC_MOD_SWALLOWED_ERROR, WC_MOD_ZIP,
     WC_PRINT_MACRO, WC_RENAME, WC_SANS_IO, WC_STATIC, WORD_CLASS, WORD_MASK, WORD_TRIGGERS,
     lookup_word_in,
 };
 use crate::{
     Arg, Block, Cost, Finding, Findings, Fix, LintError, Mark, ONLY_OWN, Owner, Rule, RuleSet, Run, Scope, Span,
-    Template, TestBits, Unit, Walk, count,
+    Template, TestBits, Unit, Walk, count, low_u32,
 };
+
+/// Single-word function modifiers. Callers handle visibility and `extern "ABI"` groups.
+pub(crate) fn is_fn_modifier(word: &str) -> bool {
+    matches!(
+        word,
+        "default" | "const" | "async" | "unsafe" | "safe" | "gen" | "final"
+            | "pure" | "comptime" | "spec" | "proof"
+    )
+}
 
 /// The capability vector supports only the shift and swap entries in the vector rename table.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,20 +73,13 @@ const SEQUENCE_RULES: [Rule; 11] = [
 ];
 
 /// Precomputed bitmask of [`SEQUENCE_RULES`] for O(1) check in [`Pass::walk`].
-const SEQUENCE_RULES_MASK: u128 = {
-    let mut mask = 0u128;
-    let mut i = 0;
-    while i < SEQUENCE_RULES.len() {
-        mask |= 1u128 << (SEQUENCE_RULES[i] as u16);
-        i += 1;
-    }
-    mask
-};
+const SEQUENCE_RULES_MASK: crate::RuleMask = RuleSet::only(&SEQUENCE_RULES).enabled_bits();
 
 /// Sentinel in `Scratch::match_pos` for non-delimiter or unmatched delimiter tokens.
 pub(crate) const NO_MATCH_POS: u32 = u32::MAX;
 
-/// Lex-time context flag bits packed into the top 6 bits of `Tok::wf` (zero memory growth!).
+/// Lex-time context flag bits packed into the top 7 bits of `Tok::wf`.
+const TF_IN_COMPTIME: u16 = 1 << 9;
 pub(crate) const TF_IN_LOOP: u16 = 1 << 10;
 pub(crate) const TF_AFTER_DOT: u16 = 1 << 11;
 pub(crate) const TF_AFTER_COLONS: u16 = 1 << 12;
@@ -111,7 +114,12 @@ pub(crate) fn token_kind(kind: TokenKind) -> K {
         TokenKind::Lifetime { .. } | TokenKind::RawLifetime => K::Life,
         TokenKind::Literal { kind: LiteralKind::Int { .. }, .. } => K::Int,
         TokenKind::Literal { kind: LiteralKind::Float { .. }, .. } => K::Float,
-        TokenKind::Literal { .. } => K::Lit,
+        TokenKind::Literal {
+            kind: LiteralKind::Char { .. } | LiteralKind::Byte { .. } | LiteralKind::Str { .. }
+                | LiteralKind::ByteStr { .. } | LiteralKind::CStr { .. } | LiteralKind::RawStr { .. }
+                | LiteralKind::RawByteStr { .. } | LiteralKind::RawCStr { .. },
+            ..
+        } => K::Lit,
         TokenKind::Semi => K::P(b';'),
         TokenKind::Comma => K::P(b','),
         TokenKind::Dot => K::P(b'.'),
@@ -139,7 +147,10 @@ pub(crate) fn token_kind(kind: TokenKind) -> K {
         TokenKind::Slash => K::P(b'/'),
         TokenKind::Caret => K::P(b'^'),
         TokenKind::Percent => K::P(b'%'),
-        _ => K::Other,
+        TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } | TokenKind::Whitespace
+        | TokenKind::Frontmatter { .. } | TokenKind::InvalidIdent | TokenKind::UnknownPrefix
+        | TokenKind::UnknownPrefixLifetime | TokenKind::GuardedStrPrefix | TokenKind::Unknown
+        | TokenKind::Eof => K::Other,
     }
 }
 
@@ -148,8 +159,8 @@ pub(crate) struct Tok {
     pub(crate) start: u32,
     pub(crate) end: u32,
     pub(crate) k: K,
-    /// Low 10 bits: identifier number in `sequences::WORDS` (`NO_WORD = 0x03FF`, up to 1,023
-    /// words). High 6 bits: lex-time context flags (`TF_*`), keeping `size_of::<Tok>() == 12`.
+    /// Low 9 bits: identifier number in `sequences::WORDS` or `NO_WORD`.
+    /// High 7 bits: lex-time context flags (`TF_*`), keeping `size_of::<Tok>() == 12`.
     pub(crate) wf: u16,
 }
 
@@ -169,6 +180,13 @@ impl Tok {
     #[inline(always)]
     pub(crate) const fn in_loop(self) -> bool {
         (self.wf & TF_IN_LOOP) != 0
+    }
+
+    /// In a `comptime` block or function body. Unrolling `inline for` alone does
+    /// not imply that its body runs at compile time.
+    #[inline(always)]
+    pub(crate) const fn in_comptime(self) -> bool {
+        (self.wf & TF_IN_COMPTIME) != 0
     }
 
     #[inline(always)]
@@ -201,6 +219,12 @@ impl Tok {
 #[derive(Clone, Copy)]
 struct Frame {
     block: Block,
+    import_prefix: Option<bool>,
+    in_module: bool,
+    assoc: bool,
+    in_is_empty: bool,
+    in_const: bool,
+    saved_const_depth: Option<u32>,
     /// A trait's braces whose attributes say `#[blaze::query]`: the fns directly in it are
     /// facts `query-option` reads ([`crate::Scope::query`]).
     query: bool,
@@ -210,7 +234,10 @@ struct Frame {
     /// Enclosing scope's locally-bound battery names (`mod <name>` / non-battery `use ...::<name>`),
     /// restored on leaving a module/function/impl/trait block.
     saved_battery_bound: u128,
-    /// True when this `{` opened a `where const { ... }` block inside a `fn` signature (so its
+    saved_cap_types: u16,
+    saved_digest_context: bool,
+    saved_impl_copy_params: u32,
+    /// True when this `{` opened a `where const { ... }` or `using { ... }` group inside a `fn` signature (so its
     /// matching `}` decrements `Sig::depth` rather than ending a function body).
     in_sig: bool,
 }
@@ -234,11 +261,13 @@ struct FnRec {
 #[derive(Clone, Copy)]
 struct Sig {
     item: u32,
+    fn_at: usize,
     depth: u32,
 }
 
 #[derive(Clone, Copy)]
 struct MutBinding {
+    previous: Option<usize>,
     range: Span,
     name: Tok,
     mut_start: u32,
@@ -248,7 +277,8 @@ struct MutBinding {
     shadowed: bool,
 }
 
-struct MutBorrows {
+struct MutBorrows<'u> {
+    names: blaze_hash::cap::Map<&'u str, usize>,
     delimiter_depth: u32,
     brace_depth: u32,
     pending: Vec<MutBinding>,
@@ -266,6 +296,9 @@ pub(crate) enum Plan {
     Strip { tokens: [Span; 4] },
     /// Replace one token span with fixed text (e.g. `mut` -> `uniq` in `&mut` / `ref mut`).
     Replace { range: Span, text: &'static str },
+    /// Replace a path and remove its allocator argument, leaving the element
+    /// type available for independent edits.
+    ReplaceAndDelete { range: Span, text: &'static str, delete: Span },
     /// Rewrite `&recv[..N] == RHS` -> `recv.starts_with(RHS)` in three disjoint edits:
     /// delete `&`, replace `[..N] == ` with `.starts_with(`, and insert `)` after `RHS`.
     WrapStartsWith { amp: Span, middle: Span, after_rhs: u32 },
@@ -276,6 +309,8 @@ pub(crate) enum Plan {
     NegateReplace { bang_at: u32, range: Span, text: &'static str },
     /// `range` replaced by the UTF-8 slice `text` in `Pass::fix_buf` (empty for deletion).
     ReplaceBuf { range: Span, text: Run },
+    /// Keep the signature available for independent type edits.
+    MoveEffects { delete: Span, at: u32, text: Run },
 }
 
 /// A finding before test code is known.
@@ -308,16 +343,26 @@ const ALLOCATING: [(&str, usize); 9] = [
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HandleKind {
-    /// Thread-local non-atomic handle (`Rc`, `ARc`): autofix to `.local_share()`.
-    Local,
-    /// Cross-thread atomic handle (`Arc`, `AArc`, `ThinArc`, `AThinArc`, `ThinStr`, `AThinStr`): autofix to `.share()`.
-    Shared,
+    /// A handle name alone does not establish whether a sharing method exists.
+    Unknown,
+    /// The capability handle has an inherent share method.
+    Capability,
+}
+
+/// Clone calls arrive in token order. Fields can be declared after their uses,
+/// but locals can only be resolved from the current function prefix.
+struct HandleIndex<'u> {
+    index_uses: Option<blaze_hash::cap::Map<usize, usize>>,
+    owners: blaze_hash::cap::Map<(usize, &'u str), Option<RenameReceiver>>,
+    fields: blaze_hash::cap::Map<&'u str, usize>,
+    fields_ready: bool,
+    locals: blaze_hash::cap::Map<&'u str, (usize, usize)>,
+    local_cursor: usize,
 }
 
 fn classify_handle(word: &str) -> Option<HandleKind> {
     match word {
-        "Rc" | "ARc" => Some(HandleKind::Local),
-        "Arc" | "AArc" | "ThinArc" | "AThinArc" | "ThinStr" | "AThinStr" => Some(HandleKind::Shared),
+        "Rc" | "Arc" | "ThinArc" | "ThinArcSlice" | "ThinStr" => Some(HandleKind::Unknown),
         _ => None,
     }
 }
@@ -378,15 +423,6 @@ pub(crate) struct TestRegion {
     attr_end: u32,
 }
 
-/// Block-frame entry tracked during the single lex pass to compute `TF_IN_LOOP` on every token
-/// with `whole == split` parity (nested `fn`/`impl`/`trait`/`mod` reset loop depth).
-#[derive(Clone, Copy)]
-enum LexBlock {
-    Normal,
-    LoopBody,
-    ItemBoundary(u16),
-}
-
 /// Reusable per-pass work buffers, kept across units by [`crate::Units::lint_all`] and
 /// [`crate::lint_in_with`] / [`crate::lint_own_with`] to eliminate per-unit heap allocations.
 pub struct Scratch<'a> {
@@ -394,24 +430,16 @@ pub struct Scratch<'a> {
     buffers: LinearGuard<(ScratchBuffers, Alloc<'a>), fn((ScratchBuffers, Alloc<'a>))>,
 }
 
-#[derive(Clone, Copy)]
-struct ProofRegion {
-    span: Span,
-    is_trust: bool,
-}
-
 struct ScratchBuffers {
+    line_comments: Vec<Span>,
     toks: Vec<Tok>,
     match_pos: Vec<u32>,
+    local_allows: Vec<crate::RuleMask>,
     delim_stack: Vec<u32>,
     lex_blocks: Vec<LexBlock>,
     cands: Vec<Cand>,
     fix_buf: Vec<u8>,
     regions: Vec<TestRegion>,
-    reasons: Vec<Span>,
-    ct_regions: Vec<Span>,
-    ct_expects: Vec<Span>,
-    proof_regions: Vec<ProofRegion>,
     frames: Vec<Frame>,
     bodies: Vec<u32>,
     fns: Vec<FnRec>,
@@ -422,23 +450,21 @@ impl<'a> Scratch<'a> {
     /// Allocates an empty scratch workspace backed by `alloc`.
     pub fn new_in(alloc: Alloc<'a>) -> Scratch<'a> {
         let buffers = ScratchBuffers {
+            line_comments: Vec::new(),
             toks: Vec::new(),
             match_pos: Vec::new(),
+            local_allows: Vec::new(),
             delim_stack: Vec::new(),
             lex_blocks: Vec::new(),
             cands: Vec::new(),
             fix_buf: Vec::new(),
             regions: Vec::new(),
-            reasons: Vec::new(),
-            ct_regions: Vec::new(),
-            ct_expects: Vec::new(),
-            proof_regions: Vec::new(),
             frames: Vec::new(),
             bodies: Vec::new(),
             fns: Vec::new(),
             children: Vec::new(),
         };
-        Scratch { alloc, buffers: LinearGuard::new((buffers, alloc), ScratchBuffers::release as fn(_)) }
+        Scratch { alloc, buffers: LinearGuard::new((buffers, alloc), ScratchBuffers::release) }
     }
 
     /// Empties every work buffer while retaining allocated capacities for the next unit.
@@ -455,17 +481,15 @@ impl<'a> Scratch<'a> {
 
 impl ScratchBuffers {
     fn clear(&mut self) {
+        self.line_comments.clear();
         self.toks.clear();
         self.match_pos.clear();
+        self.local_allows.clear();
         self.delim_stack.clear();
         self.lex_blocks.clear();
         self.cands.clear();
         self.fix_buf.clear();
         self.regions.clear();
-        self.reasons.clear();
-        self.ct_regions.clear();
-        self.ct_expects.clear();
-        self.proof_regions.clear();
         self.frames.clear();
         self.bodies.clear();
         self.fns.clear();
@@ -474,20 +498,19 @@ impl ScratchBuffers {
 
     fn release((buffers, alloc): (Self, Alloc<'_>)) {
         let Self {
-            toks, match_pos, delim_stack, lex_blocks, cands, fix_buf, regions, reasons,
-            ct_regions, ct_expects, proof_regions, frames, bodies, fns, children,
+            line_comments,
+            toks, match_pos, local_allows, delim_stack, lex_blocks, cands, fix_buf, regions,
+            frames, bodies, fns, children,
         } = buffers;
+        line_comments.drop_with(alloc);
         toks.drop_with(alloc);
         match_pos.drop_with(alloc);
+        local_allows.drop_with(alloc);
         delim_stack.drop_with(alloc);
         lex_blocks.drop_with(alloc);
         cands.drop_with(alloc);
         fix_buf.drop_with(alloc);
         regions.drop_with(alloc);
-        reasons.drop_with(alloc);
-        ct_regions.drop_with(alloc);
-        ct_expects.drop_with(alloc);
-        proof_regions.drop_with(alloc);
         frames.drop_with(alloc);
         bodies.drop_with(alloc);
         fns.drop_with(alloc);
@@ -551,7 +574,11 @@ fn run<'a>(
     scratch.clear();
     // Sized by the unit's own bytes (about one token per five), not its children's; only grows
     // when a unit exceeds the high-water mark already held by `scratch`.
-    let need_toks = own_bytes(unit) / 5 + 8;
+    // Every real token consumes a byte or more, but an empty hole also gets
+    // a token. Keep even its index below the u32::MAX delimiter sentinel.
+    let bytes = own_bytes(unit);
+    count(bytes.checked_add(unit.holes.len()).ok_or(LintError::TooMany)?)?;
+    let need_toks = bytes / 5 + 8;
     if scratch.toks.capacity() < need_toks {
         scratch.toks.reserve(need_toks);
     }
@@ -562,6 +589,11 @@ fn run<'a>(
         scratch.children.reserve(unit.holes.len());
     }
     let mut pass = Pass {
+        line_comments: &mut scratch.line_comments,
+        line_cache: None,
+        attr_cache: None,
+        const_depth: None,
+        exit_cursor: 0,
         rules,
         alloc: pass_alloc,
         text: unit.text,
@@ -569,15 +601,17 @@ fn run<'a>(
         scope: unit.scope,
         toks: &mut scratch.toks,
         match_pos: &mut scratch.match_pos,
+        local_allows: &mut scratch.local_allows,
         delim_stack: &mut scratch.delim_stack,
         lex_blocks: &mut scratch.lex_blocks,
         cands: &mut scratch.cands,
         fix_buf: &mut scratch.fix_buf,
         regions: &mut scratch.regions,
-        reasons: &mut scratch.reasons,
-        ct_regions: &mut scratch.ct_regions,
-        ct_expects: &mut scratch.ct_expects,
-        proof_regions: &mut scratch.proof_regions,
+        lock_until: 0,
+        ct_until: 0,
+        ct_expect_until: 0,
+        proof_until: 0,
+        trust_until: 0,
         frames: &mut scratch.frames,
         bodies: &mut scratch.bodies,
         fns: &mut scratch.fns,
@@ -606,8 +640,20 @@ fn run<'a>(
         has_holes: !unit.holes.is_empty(),
         battery_reported: 0,
         battery_bound: unit.scope.battery_bound,
+        cap_types: unit.scope.cap_types,
     };
     pass.lex(unit.holes, tokens)?;
+    if unit.scope.blaze_edition && (rules.runs(Rule::AmbiguousPositionalArgs) || rules.runs(Rule::UncheckedIntArith)) {
+        let view = crate::rules::View {
+            text: pass.text,
+            toks: pass.toks,
+            match_pos: pass.match_pos,
+            saw_allow_attr: pass.saw_allow_attr,
+            local_allows: pass.local_allows,
+            scope: pass.scope,
+        };
+        crate::rules::edition_unit(rules, &view, pass.cands, pass.fix_buf);
+    }
     match wave1.active.waves() {
         (false, false) => pass.walk::<false, false>(false, wave1),
         (true, false) => pass.walk::<true, false>(false, wave1),
@@ -615,7 +661,7 @@ fn run<'a>(
         (true, true) => pass.walk::<true, true>(false, wave1),
     }
     crate::rules::record_cost(rules, unit.scope, &mut pass.cost);
-    let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
+    let test_at_end = pass.test_at(low_u32(unit.text.len().saturating_sub(1)));
     let from = count(out.list.len())?;
     with alloc = out.allocator() { pass.emit(out.columns_mut())?; }
     let to = count(out.list.len())?;
@@ -644,6 +690,11 @@ pub(crate) fn run_file_imports<'a>(
     let scratch = &mut scratch.buffers.0;
     scratch.clear();
     let mut pass = Pass {
+        line_comments: &mut scratch.line_comments,
+        line_cache: None,
+        attr_cache: None,
+        const_depth: None,
+        exit_cursor: 0,
         rules: &only,
         alloc: pass_alloc,
         text,
@@ -651,15 +702,17 @@ pub(crate) fn run_file_imports<'a>(
         scope,
         toks: &mut scratch.toks,
         match_pos: &mut scratch.match_pos,
+        local_allows: &mut scratch.local_allows,
         delim_stack: &mut scratch.delim_stack,
         lex_blocks: &mut scratch.lex_blocks,
         cands: &mut scratch.cands,
         fix_buf: &mut scratch.fix_buf,
         regions: &mut scratch.regions,
-        reasons: &mut scratch.reasons,
-        ct_regions: &mut scratch.ct_regions,
-        ct_expects: &mut scratch.ct_expects,
-        proof_regions: &mut scratch.proof_regions,
+        lock_until: 0,
+        ct_until: 0,
+        ct_expect_until: 0,
+        proof_until: 0,
+        trust_until: 0,
         frames: &mut scratch.frames,
         bodies: &mut scratch.bodies,
         fns: &mut scratch.fns,
@@ -688,6 +741,7 @@ pub(crate) fn run_file_imports<'a>(
         has_holes: false,
         battery_reported: 0,
         battery_bound: scope.battery_bound,
+        cap_types: scope.cap_types,
     };
     pass.lex(&[], None)?;
     pass.walk::<false, false>(true, &mut crate::wave1::Stream::disabled());
@@ -704,11 +758,18 @@ pub(crate) fn run_file_imports<'a>(
 
 /// The bytes of `unit` outside its holes (holes not yet checked: a bad one only mis-sizes).
 fn own_bytes(unit: &Unit<'_>) -> usize {
-    let holes: usize = unit.holes.iter().map(|h| h.end.saturating_sub(h.start) as usize).sum();
-    unit.text.len().saturating_sub(holes)
+    // This reservation estimate precedes validation of potentially overlapping holes.
+    unit.holes.iter().fold(unit.text.len(), |n, h| n.saturating_sub(crate::index(h.end.saturating_sub(h.start))))
 }
 
 pub(crate) struct Pass<'u, 's, 'a> {
+    line_comments: &'s mut Vec<Span>,
+    line_cache: Option<(Span, crate::Context)>,
+    /// First non-attribute token and byte end of the target of a stacked attribute list.
+    attr_cache: Option<(usize, u32)>,
+    /// Group depth in a const or static item. Only a top-level semicolon ends it.
+    const_depth: Option<u32>,
+    exit_cursor: usize,
     rules: &'u RuleSet,
     pub(crate) alloc: Alloc<'a>,
     pub(crate) text: &'u str,
@@ -716,21 +777,22 @@ pub(crate) struct Pass<'u, 's, 'a> {
     pub(crate) scope: Scope,
     pub(crate) toks: &'s mut Vec<Tok>,
     pub(crate) match_pos: &'s mut Vec<u32>,
+    pub(crate) local_allows: &'s mut Vec<crate::RuleMask>,
     delim_stack: &'s mut Vec<u32>,
+    /// Loop membership immediately outside each open brace. Restore it on close,
+    /// including across nested item boundaries, without a saturating depth counter.
     lex_blocks: &'s mut Vec<LexBlock>,
     pub(crate) cands: &'s mut Vec<Cand>,
     pub(crate) fix_buf: &'s mut Vec<u8>,
     /// Test code: each region's range, flavor, and prefix-max end.
     regions: &'s mut Vec<TestRegion>,
-    /// What each `#[blaze::lock_exception(..)]` covers (D179): the statement, field, `static`,
-    /// `const` or item after it ([`Pass::reason_end`]).
-    reasons: &'s mut Vec<Span>,
-    /// What each `#[blaze::constant_time]` / `#![blaze::constant_time]` covers.
-    ct_regions: &'s mut Vec<Span>,
-    /// What each `#[expect(blaze::constant_time, reason = "..")]` covers.
-    ct_expects: &'s mut Vec<Span>,
-    /// What each local `#[blaze::proof(..)]` or `#[blaze::trust(unsafe, reason = "..")]` covers.
-    proof_regions: &'s mut Vec<ProofRegion>,
+    /// Attributes are recorded and queried only at the current token, in source order.
+    /// Each maximum exclusive end covers all still-active scopes, including outer ones.
+    lock_until: u32,
+    ct_until: u32,
+    ct_expect_until: u32,
+    proof_until: u32,
+    trust_until: u32,
     frames: &'s mut Vec<Frame>,
     /// The functions whose bodies are open, innermost last (indices of `fns`).
     bodies: &'s mut Vec<u32>,
@@ -767,6 +829,28 @@ pub(crate) struct Pass<'u, 's, 'a> {
     has_holes: bool,
     battery_reported: u128,
     battery_bound: u128,
+    cap_types: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopHeader {
+    None,
+    ForPattern,
+    Iterator,
+    While,
+    Loop,
+}
+
+#[derive(Clone, Copy)]
+struct LexBlock {
+    in_loop_body: bool,
+    in_comptime: bool,
+    pending_item: bool,
+    comptime_item: bool,
+    item_group_depth: u32,
+    header: LoopHeader,
+    prefix_matches: u32,
+    loop_group_depth: u32,
 }
 
 /// Lightweight streaming state kept across `lex_run` gaps between holes to populate `Tok::wf`
@@ -779,20 +863,23 @@ struct LexState {
     prev_let: bool,
     attr_pending: u8,
     attr_bracket_depth: u32,
-    loop_depth: u16,
+    in_loop_body: bool,
+    in_comptime: bool,
+    comptime_item: bool,
     pending_item: bool,
     after_fn: bool,
     item_group_depth: u32,
     in_impl_header: bool,
     impl_group_depth: u32,
-    pending_loop_brace: bool,
+    header: LoopHeader,
     after_for: bool,
     after_loop: bool,
-    in_while_cond: bool,
+    prefix_matches: u32,
     loop_group_depth: u32,
 }
 
 pub(crate) struct ZirTokens<'t> {
+    unit: usize,
     words: &'t [u32],
     ranges: &'t [RangeU32],
     edition: Edition,
@@ -807,6 +894,7 @@ impl<'t> ZirTokens<'t> {
             Some(item) => view.item_tokens.get(item).ok_or(bad)?.as_range(),
         };
         Ok(Self {
+            unit,
             words: view.raw_tokens.get(range.clone()).ok_or(bad)?,
             ranges: view.token_ranges.get(range).ok_or(bad)?,
             edition: view.edition,
@@ -825,16 +913,18 @@ impl LexState {
             prev_let: false,
             attr_pending: 0,
             attr_bracket_depth: 0,
-            loop_depth: 0,
+            in_loop_body: false,
+            in_comptime: false,
+            comptime_item: false,
             pending_item: false,
             after_fn: false,
             item_group_depth: 0,
             in_impl_header: false,
             impl_group_depth: 0,
-            pending_loop_brace: false,
+            header: LoopHeader::None,
             after_for: false,
             after_loop: false,
-            in_while_cond: false,
+            prefix_matches: 0,
             loop_group_depth: 0,
         }
     }
@@ -848,7 +938,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let mut at = 0usize;
         let mut st = LexState::new();
         for (index, hole) in holes.iter().enumerate() {
-            let (start, end) = (hole.start as usize, hole.end as usize);
+            let (start, end) = (crate::index(hole.start), crate::index(hole.end));
             let fits = start >= at
                 && end >= start
                 && end <= len
@@ -857,7 +947,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if !fits {
                 return Err(LintError::BadHole { index, hole: *hole });
             }
-            self.read_run(at, start, &mut st, tokens.as_mut());
+            self.read_run(at, start, &mut st, tokens.as_mut())?;
             self.toks.push(Tok::new(hole.start, hole.end, K::Hole, NO_WORD, 0));
             self.match_pos.push(NO_MATCH_POS);
             st.prev_dot = 0;
@@ -870,23 +960,40 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             st.prev_end = hole.end;
             at = end;
         }
-        self.read_run(at, len, &mut st, tokens.as_mut());
+        self.read_run(at, len, &mut st, tokens.as_mut())?;
+        self.delim_stack.clear();
+        self.index_angles();
+        if self.saw_allow_attr {
+            let view = crate::rules::View {
+                text: self.text,
+                toks: self.toks,
+                match_pos: self.match_pos,
+                saw_allow_attr: true,
+                local_allows: &[],
+                scope: self.scope,
+            };
+            crate::rules::scope_track::index(&view, self.local_allows);
+        }
         Ok(())
     }
 
-    fn read_run(&mut self, from: usize, to: usize, st: &mut LexState, tokens: Option<&mut ZirTokens<'_>>) using alloc: Alloc<'_> {
-        match tokens {
-            Some(tokens) => self.read_zir_run(from, to, st, tokens),
-            None => self.lex_run(from, to, st),
-        }
-    }
-
-    fn read_zir_run(&mut self, from: usize, to: usize, st: &mut LexState, tokens: &mut ZirTokens<'_>) using alloc: Alloc<'_> {
+    fn read_run(
+        &mut self,
+        from: usize,
+        to: usize,
+        st: &mut LexState,
+        tokens: Option<&mut ZirTokens<'_>>,
+    ) -> Result<(), LintError> using alloc: Alloc<'_> {
         if from >= to {
-            return;
+            return Ok(());
         }
-        let file_start = tokens.base + from as u32;
-        let file_end = tokens.base + to as u32;
+        let Some(tokens) = tokens else {
+            self.lex_run(from, to, st);
+            return Ok(());
+        };
+        let bad = LintError::BadZirUnit { unit: tokens.unit };
+        let file_start = tokens.base.checked_add(low_u32(from)).ok_or(bad)?;
+        let file_end = tokens.base.checked_add(low_u32(to)).ok_or(bad)?;
         let skipped = if tokens.ranges.first().is_some_and(|range| range.start < file_start) {
             tokens.ranges.partition_point(|range| range.start < file_start)
         } else {
@@ -895,51 +1002,63 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let mut consumed = skipped;
         let mut at = from;
         for (&word, range) in tokens.words[skipped..].iter().zip(&tokens.ranges[skipped..]) {
-            if range.end > file_end {
+            if range.start >= file_end {
                 break;
+            }
+            // A ZIR view can be supplied independently of the unit plan. Check once
+            // before publishing spans used to slice text throughout the rule walk.
+            if range.start < file_start || range.end <= range.start || range.end > file_end {
+                return Err(bad);
             }
             let start = range.start - tokens.base;
             let end = range.end - tokens.base;
-            self.read_zir_trivia(at, start as usize, st);
-            let kind = word_kind(word);
-            match kind {
-                SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::COMMENT => {
-                    self.read_zir_trivia(start as usize, end as usize, st);
-                }
-                // These parser tokens group source that the lint lexer reads one lexeme at a time.
-                SyntaxKind::FRONTMATTER | SyntaxKind::SHEBANG => self.lex_run(start as usize, end as usize, st),
-                // A grouped operator such as `..=` must yield the same touching single-byte
-                // punctuation tokens as the source pass, including their individual spans.
-                _ if end.saturating_sub(start) > 1 && kind.is_punct() => self.lex_run(start as usize, end as usize, st),
-                _ => {
-                    let text = &self.bytes[start as usize..end as usize];
-                    let k = match kind {
-                        SyntaxKind::IDENT if text.starts_with(b"r#") || text.starts_with(b"k#") => K::Raw,
-                        SyntaxKind::IDENT | SyntaxKind::UNDERSCORE => K::Ident,
-                        SyntaxKind::LIFETIME_IDENT => K::Life,
-                        SyntaxKind::INT_NUMBER => K::Int,
-                        SyntaxKind::FLOAT_NUMBER => K::Float,
-                        _ if kind.is_literal() => K::Lit,
-                        _ if kind.is_keyword(tokens.edition) => K::Ident,
-                        _ if kind.is_punct() && text.len() == 1 => K::P(text[0]),
-                        _ => K::Other,
-                    };
-                    self.push_token(k, start, end, st);
-                }
+            let text = self.text.get(crate::index(start)..crate::index(end)).ok_or(bad)?;
+            if crate::index(start) < at {
+                return Err(bad);
             }
-            at = end as usize;
+            self.read_zir_trivia(at, crate::index(start), st);
+            let kind = word_kind(word);
+            if matches!(kind, SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::COMMENT) {
+                self.read_zir_trivia(crate::index(start), crate::index(end), st);
+            } else if matches!(kind, SyntaxKind::FRONTMATTER | SyntaxKind::SHEBANG)
+                || (text.len() > 1 && kind.is_punct())
+            {
+                // Grouped operators like `..=` need individual punctuation spans.
+                self.lex_run(crate::index(start), crate::index(end), st);
+            } else {
+                let k = if kind == SyntaxKind::IDENT && (text.starts_with("r#") || text.starts_with("k#")) {
+                    K::Raw
+                } else if matches!(kind, SyntaxKind::IDENT | SyntaxKind::UNDERSCORE) || kind.is_keyword(tokens.edition) {
+                    K::Ident
+                } else if kind == SyntaxKind::LIFETIME_IDENT {
+                    K::Life
+                } else if kind == SyntaxKind::INT_NUMBER {
+                    K::Int
+                } else if kind == SyntaxKind::FLOAT_NUMBER {
+                    K::Float
+                } else if kind.is_literal() {
+                    K::Lit
+                } else if kind.is_punct() && text.len() == 1 {
+                    K::P(text.as_bytes()[0])
+                } else {
+                    K::Other
+                };
+                self.push_token(k, start, end, st);
+            }
+            at = crate::index(end);
             consumed += 1;
         }
         tokens.words = &tokens.words[consumed..];
         tokens.ranges = &tokens.ranges[consumed..];
         self.read_zir_trivia(at, to, st);
+        Ok(())
     }
 
-    // Whitespace and ordinary comments aren't included in the packed parser words. Only the
-    // alloc-comments rule needs tokens from those gaps. The lexer distinguishes line comments
+    // Whitespace and ordinary comments aren't included in the packed parser words.
+    // The lexer distinguishes line comments
     // from `//` inside a block comment, and visits only gaps containing a comment opener.
     fn read_zir_trivia(&mut self, from: usize, to: usize, st: &mut LexState) using alloc: Alloc<'_> {
-        if self.rules.runs(Rule::Allocs) && memchr(b'/', &self.bytes[from..to]).is_some() {
+        if memchr(b'/', &self.bytes[from..to]).is_some() {
             self.lex_run(from, to, st);
         }
     }
@@ -949,13 +1068,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         }
         let slice = &self.bytes[from..to];
-        if is_ignorable_gap(slice, true) {
-            if self.rules.runs(Rule::Allocs) && memchr(b'/', slice).is_some() {
-                self.scan_gap_alloc_comments(from, to);
+        if is_ignorable_gap(slice) {
+            if memchr(b'/', slice).is_some() {
+                self.scan_gap_comments(from, to);
             }
             return;
         }
-        let mut pos = from as u32;
+        let mut pos = low_u32(from);
         for token in tokenize(&self.text[from..to], FrontmatterAllowed::No, Cpu::BASELINE) {
             let start = pos;
             let end = pos + token.len;
@@ -963,10 +1082,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let k = match token.kind {
                 TokenKind::Whitespace | TokenKind::BlockComment { .. } => continue,
                 TokenKind::LineComment { .. } => {
-                    if self.rules.runs(Rule::Allocs) {
-                        self.cost.add(Rule::Allocs);
-                        self.alloc_comment(start, end);
-                    }
+                    self.line_comment(start, end);
                     continue;
                 }
                 TokenKind::Eof => break,
@@ -982,11 +1098,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let mut trig = 0u64;
         let word = match k {
             K::Ident => {
-                let at = start as usize;
-                let len = (end - start) as usize;
+                let at = crate::index(start);
+                let len = crate::index(end - start);
                 let w = lookup_word_in(self.bytes, at, len);
+                // `using { cap: Custom }` can introduce a capability without
+                // mentioning any of the built-in capability names.
+                if w == NO_WORD && len == 5 && self.text.get(at..crate::index(end)) == Some("using") {
+                    self.saw |= SAW_CAPABILITY;
+                }
                 if w != NO_WORD {
-                    trig = WORD_TRIGGERS[w as usize];
+                    trig = WORD_TRIGGERS[usize::from(w)];
                     self.saw |= trig;
                     if (trig & SAW_VEC) != 0 {
                         self.vec_count = self.vec_count.saturating_add(1);
@@ -996,7 +1117,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             K::Int | K::Float => {
                 if (self.saw & SAW_FMT_MAGIC) == 0 {
-                    let raw = &self.text[start as usize..end as usize];
+                    let raw = &self.text[crate::index(start)..crate::index(end)];
                     if crate::rules::fmt_idiom::is_magic_number_token(k, raw) {
                         self.saw |= SAW_FMT_MAGIC;
                     }
@@ -1004,6 +1125,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 NO_WORD
             }
             K::P(b'.') => {
+                self.saw |= SAW_SEQ;
+                NO_WORD
+            }
+            K::P(b'>') if self.toks.last().is_some_and(|t| t.k == K::P(b'|') && t.end == start) => {
+                // A pipe can stand in for the only method dot in the item.
                 self.saw |= SAW_SEQ;
                 NO_WORD
             }
@@ -1019,7 +1145,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.saw |= SAW_LIT;
                 NO_WORD
             }
-            _ => NO_WORD,
+            K::Raw | K::Life | K::P(_) | K::Hole | K::Other => NO_WORD,
         };
 
         // Compute O(1) context flags (`TF_*`) packed directly into `Tok::wf`.
@@ -1044,7 +1170,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 st.attr_bracket_depth += 1;
             } else if k == K::P(b']') {
                 st.attr_bracket_depth -= 1;
-            } else if word == W_ALLOW || word == W_EXPECT {
+            } else if word == W_ALLOW || word == W_EXPECT
+                || (k == K::Ident && self.text.get(crate::index(start)..crate::index(end)) == Some("allow_unsafe"))
+            {
                 self.saw_allow_attr = true;
             }
             true
@@ -1064,7 +1192,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     flags |= TF_IN_ATTR;
                     true
                 }
-                _ => {
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {
                     st.attr_pending = 0;
                     false
                 }
@@ -1077,22 +1205,23 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 st.after_fn = false;
                 if matches!(k, K::Ident | K::Raw) {
                     st.pending_item = true;
+                    st.comptime_item = self.comptime_fn(self.toks.len().saturating_sub(1));
                     st.item_group_depth = 0;
                 }
             }
             if st.after_for {
                 st.after_for = false;
                 if k != K::P(b'<') && word != W_CONST {
-                    st.pending_loop_brace = true;
-                    st.in_while_cond = false;
+                    st.header = LoopHeader::ForPattern;
+                    st.prefix_matches = 0;
                     st.loop_group_depth = 0;
                 }
             }
             if st.after_loop {
                 st.after_loop = false;
                 if k == K::P(b'{') {
-                    st.pending_loop_brace = true;
-                    st.in_while_cond = false;
+                    st.header = LoopHeader::Loop;
+                    st.prefix_matches = 0;
                     st.loop_group_depth = 0;
                 }
             }
@@ -1109,7 +1238,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     if st.in_impl_header {
                         st.impl_group_depth = st.impl_group_depth.saturating_add(1);
                     }
-                    if st.pending_loop_brace {
+                    if st.header != LoopHeader::None {
                         st.loop_group_depth = st.loop_group_depth.saturating_add(1);
                     }
                 }
@@ -1120,7 +1249,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     if st.in_impl_header {
                         st.impl_group_depth = st.impl_group_depth.saturating_sub(1);
                     }
-                    if st.pending_loop_brace {
+                    if st.header != LoopHeader::None {
                         st.loop_group_depth = st.loop_group_depth.saturating_sub(1);
                     }
                 }
@@ -1131,70 +1260,106 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     if st.in_impl_header && st.impl_group_depth == 0 {
                         st.in_impl_header = false;
                     }
-                    if st.pending_loop_brace && st.loop_group_depth == 0 {
-                        st.pending_loop_brace = false;
-                        st.in_while_cond = false;
+                    if st.loop_group_depth == 0 {
+                        st.header = LoopHeader::None;
+                        st.prefix_matches = 0;
                     }
                 }
                 K::P(b'{') => {
-                    let blk = if st.pending_item && st.item_group_depth == 0 {
-                        let saved = st.loop_depth;
-                        st.loop_depth = 0;
-                        st.pending_item = false;
+                    let at = self.toks.len();
+                    let item = st.pending_item && st.item_group_depth == 0 && !self.signature_group(at);
+                    let prev = self.toks.last().copied();
+                    let comptime = self.is_word(prev, "comptime")
+                        && !prev.is_some_and(|p| p.after_dot() || p.after_colons());
+                    // A block-valued operand belongs to the header. A for
+                    // iterator runs once, while a while condition repeats.
+                    let operand = prev.is_some_and(|p| matches!(p.word(),
+                        W_MATCH | W_IN | W_WHILE | W_CONST | W_UNSAFE)
+                        || (p.k == K::P(b'!') && self.back(at, 2)
+                            .is_some_and(|name| matches!(name.k, K::Ident | K::Raw))));
+                    // A pattern can have its own braces before `in`. Each
+                    // prefix match also consumes one arm group before the body.
+                    let candidate = matches!(st.header, LoopHeader::Iterator | LoopHeader::While | LoopHeader::Loop)
+                        && st.loop_group_depth == 0
+                        && !operand && !comptime;
+                    let loop_body = candidate && st.prefix_matches == 0;
+                    if candidate && !loop_body {
+                        st.prefix_matches -= 1;
+                    }
+                    let resume = !loop_body && !item;
+                    self.lex_blocks.push(LexBlock {
+                        in_loop_body: st.in_loop_body,
+                        in_comptime: st.in_comptime,
+                        pending_item: st.pending_item && !item,
+                        comptime_item: st.comptime_item,
+                        item_group_depth: st.item_group_depth,
+                        header: if resume { st.header } else { LoopHeader::None },
+                        prefix_matches: if resume { st.prefix_matches } else { 0 },
+                        loop_group_depth: st.loop_group_depth,
+                    });
+                    st.in_loop_body |= st.header == LoopHeader::While;
+                    st.header = LoopHeader::None;
+                    st.prefix_matches = 0;
+                    st.loop_group_depth = 0;
+                    st.pending_item = false;
+                    if item {
+                        st.in_loop_body = false;
+                        st.in_comptime = st.comptime_item;
                         st.in_impl_header = false;
-                        st.pending_loop_brace = false;
-                        st.in_while_cond = false;
-                        LexBlock::ItemBoundary(saved)
-                    } else if st.pending_loop_brace && st.loop_group_depth == 0 {
-                        st.pending_loop_brace = false;
-                        st.in_while_cond = false;
-                        st.loop_depth = st.loop_depth.saturating_add(1);
-                        LexBlock::LoopBody
-                    } else {
-                        if st.in_impl_header && st.impl_group_depth == 0 {
-                            st.in_impl_header = false;
-                        }
-                        LexBlock::Normal
-                    };
-                    self.lex_blocks.push(blk);
+                    } else if comptime {
+                        st.in_comptime = true;
+                    } else if loop_body {
+                        st.in_loop_body = true;
+                    } else if st.in_impl_header && st.impl_group_depth == 0 {
+                        st.in_impl_header = false;
+                    }
                 }
                 K::P(b'}') => {
-                    if let Some(blk) = self.lex_blocks.pop() {
-                        match blk {
-                            LexBlock::LoopBody => {
-                                st.loop_depth = st.loop_depth.saturating_sub(1);
-                            }
-                            LexBlock::ItemBoundary(saved) => {
-                                st.loop_depth = saved;
-                            }
-                            LexBlock::Normal => {}
-                        }
+                    if let Some(saved) = self.lex_blocks.pop() {
+                        st.in_loop_body = saved.in_loop_body;
+                        st.in_comptime = saved.in_comptime;
+                        st.pending_item = saved.pending_item;
+                        st.comptime_item = saved.comptime_item;
+                        st.item_group_depth = saved.item_group_depth;
+                        st.header = saved.header;
+                        st.prefix_matches = saved.prefix_matches;
+                        st.loop_group_depth = saved.loop_group_depth;
                     }
                 }
                 K::Ident if (flags & TF_AFTER_DOT) == 0 => match word {
                     W_FN => {
                         st.after_fn = true;
                     }
-                    W_IMPL => {
+                    W_IMPL if !st.pending_item => {
                         st.pending_item = true;
+                        st.comptime_item = false;
                         st.item_group_depth = 0;
                         st.in_impl_header = true;
                         st.impl_group_depth = 0;
                     }
                     W_TRAIT | W_MOD => {
                         st.pending_item = true;
+                        st.comptime_item = false;
                         st.item_group_depth = 0;
                     }
                     W_FOR => {
                         if st.in_impl_header && st.impl_group_depth == 0 {
                             st.in_impl_header = false;
                         } else {
-                            st.after_for = true;
+                            st.after_for = !matches!(self.word(self.toks.last().copied()), Some("inline" | "comptime"));
                         }
                     }
+                    W_IN if st.header == LoopHeader::ForPattern && st.loop_group_depth == 0 => {
+                        st.header = LoopHeader::Iterator;
+                    }
+                    W_MATCH if matches!(st.header, LoopHeader::Iterator | LoopHeader::While)
+                        && st.loop_group_depth == 0 && !self.after_pipe(self.toks.len()) =>
+                    {
+                        st.prefix_matches += 1;
+                    }
                     W_WHILE => {
-                        st.pending_loop_brace = true;
-                        st.in_while_cond = true;
+                        st.header = LoopHeader::While;
+                        st.prefix_matches = 0;
                         st.loop_group_depth = 0;
                     }
                     W_LOOP => {
@@ -1202,10 +1367,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                     _ => {}
                 },
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
             }
 
-            if st.loop_depth > 0 || st.in_while_cond {
+            if st.in_comptime {
+                flags |= TF_IN_COMPTIME;
+            } else if st.in_loop_body || st.header == LoopHeader::While {
                 flags |= TF_IN_LOOP;
                 if trig != 0 {
                     self.saw_in_loop |= trig;
@@ -1219,7 +1386,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.match_pos.push(NO_MATCH_POS);
         match k {
             K::P(b'(' | b'[' | b'{') => {
-                self.delim_stack.push(tok_idx as u32);
+                self.delim_stack.push(low_u32(tok_idx));
             }
             K::P(close_ch @ (b')' | b']' | b'}')) => {
                 let want_open = match close_ch {
@@ -1227,15 +1394,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     b']' => b'[',
                     _ => b'{',
                 };
-                if let Some(&open) = self.delim_stack.last()
-                    && self.toks[open as usize].k == K::P(want_open)
-                {
-                    self.delim_stack.pop();
-                    self.match_pos[open as usize] = tok_idx as u32;
-                    self.match_pos[tok_idx] = open;
+                if let Some(open) = self.delim_stack.pop() {
+                    // A stray closer invalidates the group even if a matching closer follows.
+                    if self.toks[crate::index(open)].k == K::P(want_open) {
+                        self.match_pos[crate::index(open)] = low_u32(tok_idx);
+                        self.match_pos[tok_idx] = open;
+                    } else {
+                        self.delim_stack.clear();
+                    }
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
 
         // Update 1-token lookbehind state for the next token.
@@ -1250,23 +1419,47 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             0
         };
         st.prev_decl_intro =
-            word != NO_WORD && (WORD_CLASS[word as usize] & WC_DECL_INTRO) != 0;
+            word != NO_WORD && (WORD_CLASS[usize::from(word)] & WC_DECL_INTRO) != 0;
         st.prev_let = word == W_LET;
         st.prev_end = end;
     }
 
-    /// Runs `alloc_comment` on each `//` line comment inside a gap already verified by
+    fn comptime_fn(&self, fn_at: usize) -> bool {
+        let mut at = fn_at;
+        while let Some(t) = self.back(at, 1) {
+            if self.is_word(Some(t), "comptime") {
+                return true;
+            }
+            if t.k != K::Lit && t.word() != W_EXTERN
+                && !(t.k == K::Ident && is_fn_modifier(self.str_of(t)))
+            {
+                break;
+            }
+            at -= 1;
+        }
+        false
+    }
+
+    fn line_comment(&mut self, start: u32, end: u32) using alloc: Alloc<'_> {
+        self.line_comments.push(Span::new(start, end));
+        if self.rules.runs(Rule::Allocs) {
+            self.cost.add(Rule::Allocs);
+            self.alloc_comment(start, end);
+        }
+    }
+
+    /// Records each `//` line comment inside a gap already verified by
     /// `is_ignorable_gap` to contain only ASCII whitespace and `//` line comments.
-    fn scan_gap_alloc_comments(&mut self, from: usize, to: usize) {
+    fn scan_gap_comments(&mut self, from: usize, to: usize) using alloc: Alloc<'_> {
         let mut i = from;
         // Bounded: each turn advances `i` past whitespace or one line comment.
         while i < to {
             match self.bytes[i] {
                 b' ' | b'\n' | b'\r' | b'\t' => i += 1,
                 b'/' => {
-                    let end = memchr(b'\n', &self.bytes[i + 2..to]).map_or(to, |nl| i + 2 + nl);
-                    self.cost.add(Rule::Allocs);
-                    self.alloc_comment(i as u32, end as u32);
+                    let Some(rest) = self.bytes.get(i + 2..to) else { break };
+                    let end = memchr(b'\n', rest).map_or(to, |nl| i + 2 + nl);
+                    self.line_comment(low_u32(i), low_u32(end));
                     i = if end < to { end + 1 } else { to };
                 }
                 _ => break,
@@ -1288,15 +1481,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     #[inline]
     fn str_of(&self, t: Tok) -> &'u str {
-        &self.text[t.start as usize..t.end as usize]
+        &self.text[crate::index(t.start)..crate::index(t.end)]
     }
 
     #[inline]
     fn word(&self, t: Option<Tok>) -> Option<&'u str> {
-        match t {
-            Some(t) if t.k == K::Ident => Some(self.str_of(t)),
-            _ => None,
-        }
+        t.filter(|t| t.k == K::Ident).map(|t| self.str_of(t))
     }
 
     #[inline]
@@ -1307,10 +1497,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// `::` starting at token `i`.
     #[inline]
     fn colons_at(&self, i: usize) -> bool {
-        match (self.tok(i), self.tok(i + 1)) {
-            (Some(a), Some(b)) => a.k == K::P(b':') && b.k == K::P(b':') && a.end == b.start,
-            _ => false,
-        }
+        let (Some(a), Some(b)) = (self.tok(i), self.tok(i + 1)) else { return false };
+        a.k == K::P(b':') && b.k == K::P(b':') && a.end == b.start
     }
 
     /// `::` just before token `i`.
@@ -1325,6 +1513,30 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.tok(i).is_some_and(|t| t.after_dot())
     }
 
+    #[inline]
+    fn token_view(&self) -> crate::rules::View<'u, '_> {
+        crate::rules::View {
+            text: self.text,
+            toks: self.toks,
+            match_pos: self.match_pos,
+            saw_allow_attr: self.saw_allow_attr,
+            local_allows: self.local_allows,
+            scope: self.scope,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn after_pipe(&self, i: usize) -> bool {
+        self.token_view().after_pipe(i)
+    }
+
+    /// A bare pipe target invokes the path. Exclude intermediate path
+    /// segments and macro invocations, but keep comparisons like `|> f != 0`.
+    pub(crate) fn piped_call(&self, i: usize) -> bool {
+        let view = self.token_view();
+        crate::loop_tokens::terminal_target(&view, i) && crate::rules::scope_track::piped_path(&view, i)
+    }
+
     /// The `)`, `]` or `}` that closes the bracket at `open`, resolved in O(1) via `match_pos`.
     #[inline]
     pub(crate) fn closing(&self, open: usize) -> Option<usize> {
@@ -1333,16 +1545,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return None;
         }
         let m = *self.match_pos.get(open)?;
-        if m != NO_MATCH_POS { Some(m as usize) } else { None }
+        if m != NO_MATCH_POS { Some(crate::index(m)) } else { None }
     }
 
     /// The closing `}` token index of the innermost open `{` frame in O(1) via `match_pos`, or
     /// `None` if unclosed / outside any brace frame.
     #[inline]
     pub(crate) fn enclosing_brace_end(&self) -> Option<usize> {
-        let open = self.frames.last()?.open_tok as usize;
+        let open = crate::index(self.frames.last()?.open_tok);
         let m = *self.match_pos.get(open)?;
-        if m != NO_MATCH_POS { Some(m as usize) } else { None }
+        if m != NO_MATCH_POS { Some(crate::index(m)) } else { None }
     }
 
     // ---- lines --------------------------------------------------------------------------
@@ -1357,81 +1569,30 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         memchr(b'\n', &self.bytes[pos..]).map_or(self.bytes.len(), |n| pos + n)
     }
 
-    /// The comment walk of clones.rs's `clone_comment`, from the line that starts at `start`
-    /// up, `budget` lines at most: the first line that decides, and how far up it is. A comment
-    /// line with the mark decides it; a comment line without goes on; a line of code with a
-    /// comment of its own, an empty line, or one ending in `;`, `{` or `}` stops; any other
-    /// line of code (a statement's unended line) goes on. At the item's first line the walk
-    /// goes on in the parent's text, which `above` says.
-    fn walk_up(&self, start: usize, budget: u8, mark: fn(&str) -> Option<Mark>, above: Walk) -> Walk {
-        let mut line_start = start;
-        let mut k = 1u8;
-        // Bounded: `budget` turns at most.
-        while k <= budget {
-            if line_start == 0 {
-                let consumed = k - 1;
-                return if above.dist != 0 && above.dist + consumed <= budget {
-                    Walk { dist: above.dist + consumed, mark: above.mark }
-                } else {
-                    Walk::NONE
-                };
-            }
-            let end = line_start - 1;
-            let from = self.line_start(end);
-            line_start = from;
-            let line = self.text[from..end].trim();
-            if line.starts_with("//") {
-                if let Some(found) = mark(line) {
-                    return Walk { dist: k, mark: found };
-                }
-            } else {
-                let code = line.split("//").next().unwrap_or("").trim_end();
-                if code.len() < line.len() || code.is_empty() || code.ends_with([';', '{', '}']) {
-                    return Walk { dist: k, mark: Mark::Stop };
-                }
-            }
-            k += 1;
+    /// Return only lexer-proven comments. Text in raw strings or block comments
+    /// cannot justify an unsafe operation, even on a line beginning with `//`.
+    fn comment_on_line(&self, start: usize, end: usize) -> Option<&'u str> {
+        let i = self.line_comments.partition_point(|s| crate::index(s.start) < start);
+        let span = self.line_comments.get(i)?;
+        if crate::index(span.start) >= end {
+            return None;
         }
-        Walk::NONE
+        self.text.get(crate::index(span.start)..crate::index(span.end))
     }
 
-    /// The mark of the site at `pos`: on its own line, after the item on its last line, or
-    /// above it by [`Pass::walk_up`].
-    fn look(&self, pos: usize, mark: fn(&str) -> Option<Mark>, above: Walk, after: Option<Mark>) -> Option<Mark> {
-        let start = self.line_start(pos);
-        let end = self.line_end(pos);
-        if let Some(found) = mark(&self.text[start..end]) {
-            return Some(found);
-        }
-        if end == self.text.len()
-            && let Some(found) = after
-        {
-            return Some(found);
-        }
-        let walk = self.walk_up(start, LOOK_UP, mark, above);
-        (walk.dist != 0 && walk.mark != Mark::Stop).then_some(walk.mark)
-    }
-
-    /// How many lines above the line starting at `start` the nearest recursion mark is, within
-    /// three; 0 for none.
-    fn recursion_mark_above(&self, start: usize, above: u8) -> u8 {
-        let mut line_start = start;
-        let mut k = 1u8;
-        // Bounded: three turns at most.
-        while k <= RECURSION_LOOK_UP {
-            if line_start == 0 {
-                let consumed = k - 1;
-                return if above != 0 && above + consumed <= RECURSION_LOOK_UP { above + consumed } else { 0 };
+    /// Sites arrive in token order, so every line and its bounded lookback
+    /// are classified once, including when a line has many child items.
+    fn line_context(&mut self, pos: u32) -> crate::Context {
+        if let Some((line, context)) = self.line_cache {
+            if line.start <= pos && pos <= line.end {
+                return context;
             }
-            let end = line_start - 1;
-            let from = self.line_start(end);
-            line_start = from;
-            if self.text[from..end].trim_start().starts_with(RECURSION_MARK) {
-                return k;
-            }
-            k += 1;
         }
-        0
+        let start = self.line_start(crate::index(pos));
+        let end = self.line_end(crate::index(pos));
+        let context = self.classify_line(start, end);
+        self.line_cache = Some((Span::new(low_u32(start), low_u32(end)), context));
+        context
     }
 
     /// Whether only spaces are before `pos` on its line.
@@ -1447,16 +1608,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     fn in_module(&self) -> bool {
-        self.scope.in_module || self.frames.iter().any(|f| f.block == Block::Module)
+        self.frames.last().map_or(self.scope.in_module, |f| f.in_module)
     }
 
     /// Whether the nearest function body or container is a container (recursion.rs's `assoc`).
     fn assoc_now(&self) -> bool {
-        self.frames
-            .iter()
-            .rev()
-            .find(|f| f.block == Block::Fn || f.block.container())
-            .map_or(self.scope.assoc, |f| f.block.container())
+        self.frames.last().map_or(self.scope.assoc, |f| f.assoc)
     }
 
     #[inline]
@@ -1499,6 +1656,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         wave1: &mut crate::wave1::Stream<'_, '_>,
     ) using alloc: Alloc<'_> {
         let n = self.toks.len();
+        self.enter_import_scope(0, n, false);
         let run_seqs = (self.saw & SAW_SEQ) != 0
             && (self.rules.runs_any(SEQUENCE_RULES_MASK) || (WAVE1 && wave1.runs_sequences()));
         let run_attr = (self.saw & SAW_ATTR_SPECIAL) != 0;
@@ -1511,9 +1669,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_fmt_idiom = !self.scope.in_fmt_impl && self.rules.runs(Rule::FmtIdiom);
         let run_battery = self.rules.runs(Rule::PreferBstdBattery);
         let run_module_stream = !top_level_imports && crate::rules::Stream::enabled(self.rules);
+        let read_impl_bounds = !top_level_imports && (self.has_holes || self.rules.runs(Rule::UncheckedSliceCopyCast));
         let run_edition = !top_level_imports && self.scope.blaze_edition
             && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
-        let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream);
+        // Item declarations can shadow uses that precede them in the same scope.
+        let wrappers = if run_edition && self.rules.runs(Rule::LegacyContainerWrapper) {
+            crate::rules::WrapperLocals::collect(&self.token_view())
+        } else {
+            crate::rules::WrapperLocals::new()
+        };
+        let mut module_stream = crate::rules::Stream::new(self.saw, (run_module_stream && n != 0).then_some(self.rules));
+        let read_symbols = self.rules.runs(Rule::UncheckedSymbolUnderscoreStrip);
+        // A const argument before an impl body can itself contain another impl.
+        let mut pending_impls = Vec::new();
         let run_mut_borrows = self.saw_let_mut && (self.saw & SAW_AMP) != 0
             && self.rules.runs(Rule::MutForUniqBorrow);
         let run_io_refs = (self.saw & SAW_IO) != 0 && self.rules.runs(Rule::IoRef);
@@ -1521,16 +1689,30 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_vec_runs = self.vec_count >= 3 && self.rules.runs(Rule::ParallelVecs);
         let run_linear = (self.saw_in_loop & SAW_LINEAR_OP) != 0 && self.rules.runs(Rule::LinearInLoop);
         let mut mut_borrows = MutBorrows {
+            names: blaze_hash::cap::Map::new(),
             delimiter_depth: 0, brace_depth: 0, active: Vec::new(), pending: Vec::new(),
+        };
+        let mutations = if (self.saw & SAW_MUT) != 0 && self.rules.runs(Rule::UnusedMut) {
+            Some(crate::autofix::Mutations::new(self.text, self.toks, self.match_pos))
+        } else {
+            None
         };
         let mut io_refs = crate::autofix::IoRefs::new();
         let mut imports = crate::autofix::Imports::new(top_level_imports);
         let mut vec_runs = crate::autofix::ParallelVecs::default();
         let mut linear_methods = crate::linear_in_loop::LinearMethods::new();
         let mut map_errors = crate::rules::lossy_map_err::Bindings::new();
+        let mut store_bindings = crate::rules::silent_store_error_drop::Bindings::new();
+        let mut handles = HandleIndex {
+            index_uses: None,
+            owners: blaze_hash::cap::Map::new(),
+            fields: blaze_hash::cap::Map::new(), fields_ready: false,
+            locals: blaze_hash::cap::Map::new(), local_cursor: 0,
+        };
         let mut deferred: Vec<Cand> = Vec::new();
         let mut seq_state: u16 = 0;
         let mut seq_skip_until: usize = 0;
+        let mut next_test = (0, false);
         let mut std_table_at: usize = usize::MAX;
         let mut i = 0;
         // Bounded: one turn per token (fuses walk, L1-resident `SEQ_DFA`, `heap_leak`,
@@ -1545,26 +1727,27 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if WAVE1 || WAVE2 {
                 let function_end = self.frames.last().and_then(|frame| {
                     if frame.block == Block::Fn {
-                        self.match_pos.get(frame.open_tok as usize).map(|&end| end as usize)
+                        self.match_pos.get(crate::index(frame.open_tok)).map(|&end| crate::index(end))
                     } else {
                         None
                     }
                 });
+                wave1.cap_types = self.cap_types;
                 wave1.token::<WAVE1, WAVE2>(
                     self.text, self.toks, self.match_pos, i, self.in_use, function_end,
-                    self.frames.last().map_or(usize::MAX, |frame| frame.open_tok as usize),
+                    self.frames.last().map_or(usize::MAX, |frame| crate::index(frame.open_tok)),
                 );
             }
             let before = self.cands.len();
             if run_imports {
-                let scope_open = self.frames.last().map(|frame| frame.open_tok as usize);
+                let scope_open = self.frames.last().map(|frame| crate::index(frame.open_tok));
                 self.import_event(i, t, scope_open, &mut imports);
             }
             if top_level_imports {
                 match t.k {
                     K::P(b'{') if run_imports => self.open_brace(i),
                     K::P(b'}') if run_imports => { self.frames.pop(); }
-                    _ => {}
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
                 }
                 i += 1;
                 continue;
@@ -1586,27 +1769,70 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     deferred.push(cand);
                 }
             }
-            let map_call = run_map_err && t.after_dot() && !t.in_attr()
+            let map_call = run_map_err && !t.in_attr()
                 && (t.word() == crate::sequences::W_MAP_ERR || (t.k == K::Raw && self.str_of(t) == "r#map_err"));
-            if map_call || map_errors.active() || run_module_stream || run_edition {
+            let error_class = if t.k == K::Ident && t.word() != NO_WORD {
+                WORD_CLASS[usize::from(t.word())]
+            } else if t.k == K::Raw {
+                match self.str_of(t) {
+                    "r#Err" => WC_MOD_STORE_DROP | WC_MOD_SWALLOWED_ERROR,
+                    "r#ok" | "r#ignored" => WC_MOD_STORE_DROP,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let store_word = error_class & WC_MOD_STORE_DROP != 0 && !t.in_attr()
+                && self.rules.runs(Rule::SilentStoreErrorDrop);
+            let err_arm = error_class & WC_MOD_SWALLOWED_ERROR != 0 && !t.in_attr()
+                && (t.k == K::Raw || t.word() == crate::sequences::W_ERR)
+                && self.rules.runs(Rule::SwallowedErrorCause);
+            let generic_impl = read_impl_bounds && t.k == K::Ident && t.word() == W_IMPL
+                && !t.in_attr() && !t.after_dot() && !t.after_colons()
+                && self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'));
+            if store_word || err_arm || map_call || map_errors.active() || generic_impl
+                || run_module_stream || run_edition
+            {
                 let view = crate::rules::View {
                     text: self.text,
                     toks: &self.toks[..],
                     match_pos: &self.match_pos[..],
                     saw_allow_attr: self.saw_allow_attr,
+                    local_allows: &self.local_allows[..],
                     scope: self.scope,
                 };
                 if map_errors.active() {
                     map_errors.observe(&view, i, t);
                 }
-                if map_call {
-                    map_errors.check(&view, i, self.rules);
+                if (store_word || err_arm) && i >= module_stream.quoted_until() {
+                    let brace = self.frames.last().map(|frame| crate::index(frame.open_tok));
+                    if store_word {
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SilentStoreErrorDrop, alloc };
+                        store_bindings.check_word(&view, i, brace, &mut sink);
+                    }
+                    if err_arm {
+                        crate::rules::swallowed_error_cause::err_arm(&view, i, brace, &mut map_errors);
+                    }
+                }
+                if generic_impl {
+                    let end = crate::rules::item_terminator(&view, i + 1, false);
+                    if let Some(body) = end.filter(|&j| view.punct(j, b'{')) {
+                        let mask = crate::rules::unchecked_slice_copy_cast::impl_copy_params(&view, i, body);
+                        if mask != 0 {
+                            pending_impls.push((body, mask));
+                        }
+                    }
                 }
                 if run_module_stream {
-                    module_stream.token(self.rules, &view, self.cands, i);
+                    module_stream.token(self.rules, &view, self.cands, i, self.in_use);
                 }
-                if run_edition {
-                    crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use);
+                if (map_call || run_edition) && i >= module_stream.quoted_until() {
+                    if map_call {
+                        map_errors.check(&view, i, self.rules);
+                    }
+                    if run_edition {
+                        crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use, &wrappers);
+                    }
                 }
             }
             if run_seqs && i >= seq_skip_until {
@@ -1614,8 +1840,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     match t.k {
                         K::Ident => {
                             let w = t.word();
-                            if (w as usize) < SEQ_WORD_COUNT {
-                                let to = SEQ_DFA.root_of_sym(w as u8);
+                            if usize::from(w) < SEQ_WORD_COUNT {
+                                let to = SEQ_DFA.root_of_sym(w.to_le_bytes()[0]);
                                 if to != 0 {
                                     seq_state = to;
                                     if SEQ_DFA.has_match(to) {
@@ -1635,7 +1861,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 }
                             }
                         }
-                        _ => {}
+                        K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
                     }
                 } else {
                     let (sym, width) = self.symbol(i, t);
@@ -1645,15 +1871,48 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.fire_seq_matches::<WAVE1>(seq_state, i + width - 1, &mut std_table_at, wave1);
                     }
                 }
+                if t.k == K::Ident && usize::from(t.word()) < SEQ_WORD_COUNT
+                    && !t.in_attr() && !t.in_comptime() && (t.after_colons() || self.after_pipe(i))
+                {
+                    self.pipe_sequence(i, t, seq_state);
+                }
             }
             match t.k {
                 K::Hole => {
-                    self.hole(t);
+                    let mut inherited = if read_symbols { module_stream.symbol_bits(i) } else { 0 };
+                    if let Some(mask) = self.local_allows.get(i) {
+                        for (rule, flag) in [
+                            (Rule::UncheckedSymbolUnderscoreStrip, crate::allowed::ALLOW_SYMBOL_STRIP),
+                            (Rule::TransmuteLifetimeExtend, crate::allowed::ALLOW_TRANSMUTE),
+                            (Rule::UncheckedNanPartialCmpSort, crate::allowed::ALLOW_PARTIAL_SORT),
+                            (Rule::UnboundedWithCapacity, crate::allowed::ALLOW_CAPACITY),
+                            (Rule::Stage0UnsupportedStd, crate::allowed::ALLOW_STAGE0),
+                            (Rule::UnorderedMapIterInCodegen, crate::allowed::ALLOW_UNORDERED),
+                        ] {
+                            if mask.contains(rule) {
+                                inherited |= flag;
+                            }
+                        }
+                    }
+                    self.hole(i, t, inherited);
                     self.defining = false;
                 }
-                K::P(b'{') => self.open_brace(i),
+                K::P(b'{') => {
+                    self.open_brace(i);
+                    // Only direct methods inherit impl bounds. Nested items start fresh.
+                    self.scope.impl_copy_params = 0;
+                    if pending_impls.last().is_some_and(|&(body, _)| body == i) {
+                        if let Some((_, mask)) = pending_impls.pop() {
+                            self.scope.impl_copy_params = mask;
+                        }
+                    }
+                }
                 K::P(b'}') => {
                     if let Some(frame) = self.frames.pop() {
+                        self.const_depth = frame.saved_const_depth;
+                        self.cap_types = frame.saved_cap_types;
+                        self.scope.has_digest_context = frame.saved_digest_context;
+                        self.scope.impl_copy_params = frame.saved_impl_copy_params;
                         if frame.in_sig {
                             if let Some(sig) = &mut self.sig {
                                 sig.depth = sig.depth.saturating_sub(1);
@@ -1672,6 +1931,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 K::P(b';') => {
+                    if self.const_depth == Some(0) {
+                        self.const_depth = None;
+                    }
                     self.in_use = false;
                     self.header = None;
                     if self.sig.is_some_and(|s| s.depth == 0) {
@@ -1681,12 +1943,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::P(b'(') => self.deeper(),
                 K::P(b'[') => {
                     self.deeper();
-                    if self.rules.runs(Rule::Stops) {
+                    if self.rules.runs(Rule::Stops)
+                        && !(self.scope.blaze_edition && self.rules.runs(Rule::UncheckedIndexInProd))
+                    {
                         self.cost.add(Rule::Stops);
                         self.index(i);
                     }
                 }
                 K::P(b')' | b']') => {
+                    if let Some(depth) = &mut self.const_depth {
+                        *depth = depth.saturating_sub(1);
+                    }
                     if let Some(sig) = &mut self.sig {
                         sig.depth = sig.depth.saturating_sub(1);
                     }
@@ -1694,8 +1961,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::P(b'#') => {
                     if run_attr {
                         self.attribute(i, t);
-                    } else if self.rules.runs(Rule::UnprovenUnsafe) {
-                        self.unsafe_proven_attr(i, t);
+                    } else if !t.in_attr() && self.rules.runs(Rule::UnprovenUnsafe) {
+                        self.unsafe_proven_attr(i);
                     }
                     if run_nema && i >= self.nema_skip_until {
                         let view = crate::rules::View {
@@ -1703,10 +1970,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::NoExpectTooManyArgs, alloc };
-                        if let Some(next) = crate::rules::no_expect_many_args::check_attr_at(&view, &mut sink, i) {
+                        if let Some(next) = crate::rules::no_expect_many_args::check_attr_at(
+                            &view, &mut sink, i, &mut next_test,
+                        ) {
                             self.nema_skip_until = next;
                         }
                     }
@@ -1738,6 +2008,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 toks: &self.toks[..],
                                 match_pos: &self.match_pos[..],
                                 saw_allow_attr: self.saw_allow_attr,
+                                local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
                             let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling, alloc };
@@ -1751,34 +2022,41 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         if next_tok.k == K::P(b':') && t.end == next_tok.start {
                             let prev = self.toks[i - 1];
                             let rhs = self.toks[i + 2];
-                            if prev.k == K::Ident
-                                && rhs.k == K::Ident
-                                && !prev.after_colons()
+                            if matches!(prev.k, K::Ident | K::Raw)
+                                && matches!(rhs.k, K::Ident | K::Raw)
                                 && !prev.after_dot()
                                 && !prev.in_attr()
                             {
-                                let in_test = self.test_at(prev.start) != TestBits::NONE;
                                 let view = crate::rules::View {
                                     text: self.text,
                                     toks: &self.toks[..],
                                     match_pos: &self.match_pos[..],
                                     saw_allow_attr: self.saw_allow_attr,
+                                    local_allows: &self.local_allows[..],
                                     scope: self.scope,
                                 };
-                                let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
-                                crate::rules::prefer_bstd_battery::check_qualified_at(
-                                    &view,
-                                    &mut sink,
-                                    i - 1,
-                                    in_test,
-                                    &mut self.battery_reported,
-                                    self.battery_bound,
-                                );
+                                if !view.has_path_prefix(i - 1) {
+                                    // Leading `::` resolves directly in the extern prelude.
+                                    let bound = if prev.after_colons() { 0 } else { self.battery_bound };
+                                    let in_test = self.test_at(prev.start) != TestBits::NONE;
+                                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
+                                    crate::rules::prefer_bstd_battery::check_qualified_at(
+                                        &view, &mut sink, i - 1, in_test, &mut self.battery_reported, bound,
+                                    );
+                                }
                             }
                         }
                     }
                 }
-                K::Ident => self.on_word(i, t, &mut map_errors),
+                K::Ident => {
+                    if self.sig.is_none() && !t.in_attr()
+                        && (t.word() == crate::sequences::W_STATIC
+                            || (t.word() == W_CONST && self.tok(i + 2).is_some_and(|n| n.k == K::P(b':'))))
+                    {
+                        self.const_depth.get_or_insert(0);
+                    }
+                    self.on_word(i, t, module_stream.quoted_until(), &mut handles, mutations.as_ref());
+                }
                 K::Raw => self.defining = false,
                 K::Lit => {
                     if !self.scope.in_hermetic && self.rules.runs(Rule::RawSandboxExec) {
@@ -1791,13 +2069,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom, alloc };
                         crate::rules::fmt_idiom::check_hex_lit(&view, &mut sink, i);
                     }
                 }
-                _ => {}
+                K::Life | K::Int | K::Float | K::P(_) | K::Other => {}
             }
             i += 1;
         }
@@ -1805,7 +2084,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         for &binding in mut_borrows.active.iter() {
             self.finish_mut_borrow(binding);
         }
+        if let Some(index) = mutations {
+            index.free();
+        }
+        wrappers.free();
+        pending_impls.free();
         mut_borrows.active.free();
+        mut_borrows.names.free();
+        handles.fields.free();
+        handles.owners.free();
+        if let Some(uses) = handles.index_uses {
+            uses.free();
+        }
+        handles.locals.free();
         mut_borrows.pending.free();
         self.finish_io_refs(io_refs);
         self.finish_imports(imports);
@@ -1816,20 +2107,29 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 deferred.push(cand);
             }
         }
+        // Preserve the original group order, then order any additional groups by rule ID.
+        const DEFERRED_RANK: [usize; Rule::COUNT + 1] = {
+            let mut ranks = [0; Rule::COUNT + 1];
+            let mut i = 0;
+            while i <= Rule::COUNT {
+                ranks[i] = 5 + i;
+                i += 1;
+            }
+            ranks[Rule::MutForUniqBorrow.index()] = 0;
+            ranks[Rule::IoRef.index()] = 1;
+            ranks[Rule::UnusedImport.index()] = 2;
+            ranks[Rule::ParallelVecs.index()] = 3;
+            ranks[Rule::LinearInLoop.index()] = 4;
+            ranks
+        };
         deferred.sort_unstable_by_key(|cand| {
-            let rank = match cand.template.rule() {
-                Rule::MutForUniqBorrow => 0,
-                Rule::IoRef => 1,
-                Rule::UnusedImport => 2,
-                Rule::ParallelVecs => 3,
-                Rule::LinearInLoop => 4,
-                _ => 5,
-            };
-            (rank, cand.range.start, cand.range.end)
+            let rank = DEFERRED_RANK[cand.template.rule().index()];
+            (rank, cand.range.start, cand.range.end, cand.template.id())
         });
         self.cands.extend_from_slice(&deferred);
         deferred.free();
         map_errors.finish(self.cands);
+        store_bindings.free();
         module_stream.finish(self.cands);
         if !top_level_imports && self.rules.runs_any(RuleSet::COMPLEXITY_DENY_MASK) {
             crate::complexity_lint::run_for_pass(
@@ -1844,28 +2144,92 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     #[inline]
     fn deeper(&mut self) {
+        if let Some(depth) = &mut self.const_depth {
+            *depth += 1;
+        }
         if let Some(sig) = &mut self.sig {
             sig.depth += 1;
         }
     }
 
+    /// A return type named `using` (possibly qualified) ends at the body brace.
+    fn signature_group(&self, open: usize) -> bool {
+        let Some(prev) = self.back(open, 1) else { return false };
+        match prev.k {
+            K::Ident => prev.word() == W_CONST || (open >= 3 && self.str_of(prev) == "using"
+                && !self.colons_before(open - 1) && !self.arrow(open - 2)),
+            K::P(b'!') => self.back(open, 2).is_some_and(|t| matches!(t.k, K::Ident | K::Raw)),
+            K::P(b'<') => true,
+            // Distinguish `T<A, {N}>` from `where A: Trait, { body }`.
+            // During lexing only the prefix and its delimiter index exist.
+            K::P(b',' | b'=') => {
+                let mut at = open - 1;
+                let mut depth = 0usize;
+                for _ in 0..4096 {
+                    let Some(tok) = self.back(at, 1) else { return false };
+                    at -= 1;
+                    match tok.k {
+                        K::P(b')' | b']' | b'}') => {
+                            let Some(group) = self.token_view().opening(at) else { return false };
+                            at = group;
+                        }
+                        K::P(b'>') if !self.arrow(at) && !self.after_pipe(at + 1) => depth += 1,
+                        K::P(b'<') if depth == 0 => return true,
+                        K::P(b'<') => depth = depth.saturating_sub(1),
+                        K::P(b'(' | b'[' | b'{' | b';') | K::Hole => return false,
+                        K::Ident if tok.word() == W_FN || self.str_of(tok) == "where" => return false,
+                        K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Other | K::P(_) => {}
+                    }
+                }
+                false
+            }
+            K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => false,
+        }
+    }
+
     fn open_brace(&mut self, open_tok: usize) using alloc: Alloc<'_> {
+        let mut in_is_empty = self.frames.last().is_some_and(|f| f.in_is_empty);
+        let mut in_const = self.const_depth.is_some() || self.frames.last().is_some_and(|f| f.in_const)
+            || self.is_word(self.back(open_tok, 1), "const");
+        let saved_const_depth = self.const_depth.take();
+        let in_module = self.in_module();
+        let assoc = self.assoc_now();
         let block = match self.sig {
             Some(sig) if sig.depth == 0 => {
-                // `where const { COND }` in a function signature opens a const block, not the body.
-                if self.is_word(self.back(open_tok, 1), "const") {
+                // These groups belong to the signature, before the function body.
+                if self.signature_group(open_tok) {
                     if let Some(s) = &mut self.sig {
                         s.depth += 1;
                     }
                     self.frames.push(Frame {
+                        import_prefix: None,
+                        in_module,
+                        assoc,
+                        in_is_empty,
+                        in_const,
+                        saved_const_depth,
                         block: Block::Other,
                         query: false,
-                        open_tok: open_tok as u32,
+                        open_tok: low_u32(open_tok),
                         saved_battery_bound: self.battery_bound,
+                        saved_cap_types: self.cap_types,
+                        saved_digest_context: self.scope.has_digest_context,
+                        saved_impl_copy_params: self.scope.impl_copy_params,
                         in_sig: true,
                     });
                     return;
                 }
+                in_is_empty = self.tok(sig.fn_at + 1)
+                    .is_some_and(|t| matches!(self.str_of(t), "is_empty" | "r#is_empty" | "k#is_empty"));
+                // A contextual modifier may follow `const`, e.g. `const pure comptime fn`.
+                let mut at = sig.fn_at;
+                while self.back(at, 1).is_some_and(|t| {
+                    t.k == K::Lit || t.word() == W_EXTERN
+                        || (t.k == K::Ident && t.word() != W_CONST && is_fn_modifier(self.str_of(t)))
+                }) {
+                    at -= 1;
+                }
+                in_const = self.is_word(self.back(at, 1), "const");
                 self.sig = None;
                 if sig.item != u32::MAX {
                     self.bodies.push(sig.item);
@@ -1879,23 +2243,34 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let query = block == Block::Trait && self.header_query;
         self.header = None;
         self.header_query = false;
+        let import_prefix = self.import_prefix(open_tok);
         self.frames.push(Frame {
+            import_prefix,
+            in_module: in_module || block == Block::Module,
+            assoc: block.container() || (block != Block::Fn && assoc),
+            in_is_empty,
+            in_const,
+            saved_const_depth,
             block,
             query,
-            open_tok: open_tok as u32,
+            open_tok: low_u32(open_tok),
             saved_battery_bound: self.battery_bound,
+            saved_cap_types: self.cap_types,
+            saved_digest_context: self.scope.has_digest_context,
+            saved_impl_copy_params: self.scope.impl_copy_params,
             in_sig: false,
         });
+        // Split modules have already resolved direct use items in their keyed scope.
+        let module = block == Block::Module && !self.has_holes;
+        let end = self.closing(open_tok).unwrap_or(self.toks.len());
+        self.enter_import_scope(open_tok + 1, end, module);
     }
 
-    /// A child item: its scope, from where it is in this item's text.
     /// Computes all four upward comment walks (`clone`, `safety`, `seqcst`, `recursion`) in a
     /// single backward pass of at most `LOOK_UP` lines (instead of four separate line scans).
-    fn hole(&mut self, t: Tok) using alloc: Alloc<'_> {
+    fn classify_line(&self, line: usize, after_end: usize) -> crate::Context {
         let parent = self.scope.context;
-        let line = self.line_start(t.start as usize);
-        let after_end = self.line_end(t.end as usize);
-        let rest = &self.text[t.end as usize..after_end];
+        let rest = self.comment_on_line(line, after_end);
         let at_end = after_end == self.text.len();
 
         let mut clone_above: Option<Walk> = None;
@@ -1910,7 +2285,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let consumed = k - 1;
                 if clone_above.is_none() {
                     let ab = parent.clone_above;
-                    clone_above = Some(if ab.dist != 0 && ab.dist + consumed <= LOOK_UP {
+                    clone_above = Some(if ab.dist != 0 && ab.dist <= LOOK_UP - consumed {
                         Walk { dist: ab.dist + consumed, mark: ab.mark }
                     } else {
                         Walk::NONE
@@ -1918,7 +2293,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 if safety_above.is_none() {
                     let ab = parent.safety_above;
-                    safety_above = Some(if ab.dist != 0 && ab.dist + consumed <= LOOK_UP {
+                    safety_above = Some(if ab.dist != 0 && ab.dist <= LOOK_UP - consumed {
                         Walk { dist: ab.dist + consumed, mark: ab.mark }
                     } else {
                         Walk::NONE
@@ -1926,7 +2301,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 if seqcst_above.is_none() {
                     let ab = parent.seqcst_above;
-                    seqcst_above = Some(if ab.dist != 0 && ab.dist + consumed <= LOOK_UP {
+                    seqcst_above = Some(if ab.dist != 0 && ab.dist <= LOOK_UP - consumed {
                         Walk { dist: ab.dist + consumed, mark: ab.mark }
                     } else {
                         Walk::NONE
@@ -1934,7 +2309,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 if recursion_above.is_none() {
                     let ab = parent.recursion_above;
-                    recursion_above = Some(if ab != 0 && ab + consumed <= RECURSION_LOOK_UP {
+                    recursion_above = Some(if ab != 0 && ab <= RECURSION_LOOK_UP.saturating_sub(consumed) {
                         ab + consumed
                     } else {
                         0
@@ -1946,28 +2321,22 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let from = self.line_start(end);
             ls = from;
             let trimmed = self.text[from..end].trim();
-            if trimmed.starts_with("//") {
-                if clone_above.is_none()
-                    && let Some(found) = clone_mark(trimmed)
-                {
-                    clone_above = Some(Walk { dist: k, mark: found });
+            let comment = self.comment_on_line(from, end);
+            if let Some(only) = comment.filter(|s| s.trim_end() == trimmed) {
+                if clone_above.is_none() {
+                    clone_above = clone_mark(only).map(|mark| Walk { dist: k, mark });
                 }
-                if safety_above.is_none()
-                    && let Some(found) = safety_mark(trimmed)
-                {
-                    safety_above = Some(Walk { dist: k, mark: found });
+                if safety_above.is_none() {
+                    safety_above = safety_mark(only).map(|mark| Walk { dist: k, mark });
                 }
-                if seqcst_above.is_none()
-                    && let Some(found) = seqcst_mark(trimmed)
-                {
-                    seqcst_above = Some(Walk { dist: k, mark: found });
+                if seqcst_above.is_none() {
+                    seqcst_above = seqcst_mark(only).map(|mark| Walk { dist: k, mark });
                 }
                 if recursion_above.is_none() && k <= RECURSION_LOOK_UP && trimmed.starts_with(RECURSION_MARK) {
                     recursion_above = Some(k);
                 }
             } else {
-                let code = trimmed.split("//").next().unwrap_or("").trim_end();
-                if code.len() < trimmed.len() || code.is_empty() || code.ends_with([';', '{', '}']) {
+                if comment.is_some() || trimmed.is_empty() || trimmed.ends_with([';', '{', '}']) {
                     let stop = Walk { dist: k, mark: Mark::Stop };
                     clone_above.get_or_insert(stop);
                     safety_above.get_or_insert(stop);
@@ -1987,19 +2356,37 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             k += 1;
         }
 
-        let has_rest_comment = memchr(b'/', rest.as_bytes()).is_some();
-        let context = crate::Context {
+        crate::Context {
             clone_above: clone_above.unwrap_or(Walk::NONE),
-            clone_after: (if has_rest_comment { clone_mark(rest) } else { None })
+            clone_after: rest.and_then(clone_mark)
                 .or(if at_end { parent.clone_after } else { None }),
             safety_above: safety_above.unwrap_or(Walk::NONE),
-            safety_after: (has_rest_comment && safety_mark(rest).is_some())
+            safety_after: rest.and_then(safety_mark).is_some()
                 || (at_end && parent.safety_after),
             seqcst_above: seqcst_above.unwrap_or(Walk::NONE),
-            seqcst_after: (has_rest_comment && seqcst_mark(rest).is_some())
+            seqcst_after: rest.and_then(seqcst_mark).is_some()
                 || (at_end && parent.seqcst_after),
             recursion_above: recursion_above.unwrap_or(0),
+        }
+    }
+
+    /// A child inherits marks above its first line and after its last line.
+    fn hole(&mut self, i: usize, t: Tok, inherited: u16) using alloc: Alloc<'_> {
+        let first = self.line_context(t.start);
+        let last = self.line_context(t.end);
+        let context = crate::Context {
+            clone_after: last.clone_after,
+            safety_after: last.safety_after,
+            seqcst_after: last.seqcst_after,
+            ..first
         };
+        let mut marks = self.scope.marks;
+        if self.in_trust_region(t.start) {
+            marks = marks.union(crate::rules::INHERITED_LOCAL_TRUST);
+        }
+        if let Some(&mask) = self.local_allows.get(i) {
+            marks = marks.union(crate::rules::inherited_safety(mask));
+        }
         let scope = Scope {
             test: self.test_at(t.start),
             block: self.innermost(),
@@ -2010,25 +2397,32 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             blaze_edition: self.scope.blaze_edition,
             sans_io: self.scope.sans_io,
             own_heads: self.scope.own_heads,
-            statics: self.scope.statics,
+            statics: self.scope.statics | inherited,
             lock_reason: self.scope.lock_reason || self.reasoned(t.start),
             // Only a hole directly in a marked trait's braces: a fn's body's items are not facts.
             query: self.frames.last().is_some_and(|f| f.query),
             trust_unsafe: self.scope.trust_unsafe,
             in_hermetic: self.scope.in_hermetic,
             in_fmt_impl: self.scope.in_fmt_impl,
-            marks: self.scope.marks,
+            marks,
             constant_time: self.scope.constant_time || self.in_ct_region(t.start),
             unsafe_proven: self.scope.unsafe_proven || self.in_proof_region(t.start),
             battery_bound: self.battery_bound,
+            cap_types: self.cap_types,
+            has_digest_context: self.scope.has_digest_context,
+            impl_copy_params: self.scope.impl_copy_params,
             context,
         };
         self.children.push(scope);
     }
 
     fn on_word(
-        &mut self, i: usize, t: Tok, map_errors: &mut crate::rules::lossy_map_err::Bindings<'u>,
+        &mut self, i: usize, t: Tok, quoted_until: usize,
+        handles: &mut HandleIndex<'u>, mutations: Option<&crate::autofix::Mutations<'u>>,
     ) using alloc: Alloc<'_> {
+        if self.rules.runs(Rule::Renamed) {
+            self.record_owner(handles, i, t);
+        }
         let word_id = t.word();
         if word_id == NO_WORD {
             // No sequence/dispatch rule reads this word; check custom lock identifiers (`*Mutex`,
@@ -2044,6 +2438,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     toks: &self.toks[..],
                     match_pos: &self.match_pos[..],
                     saw_allow_attr: self.saw_allow_attr,
+                    local_allows: &self.local_allows[..],
                     scope: self.scope,
                 };
                 let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock, alloc };
@@ -2057,13 +2452,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             return;
         }
-        let class = WORD_CLASS[word_id as usize];
+        let class = WORD_CLASS[usize::from(word_id)];
         let was_defining = core::mem::replace(&mut self.defining, class & WC_DEFINING != 0);
         let rules = self.rules;
         if class & WC_DISPATCHED != 0 {
             match word_id {
                 W_USE => {
-                    // A precise capture bound (`impl Trait + use<...>`) does not start an import.
+                    // A precise capture bound does not start an import.
                     if !t.in_attr() && !t.after_dot() && !t.after_colons()
                         && !self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'))
                     {
@@ -2075,6 +2470,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 toks: &self.toks[..],
                                 match_pos: &self.match_pos[..],
                                 saw_allow_attr: self.saw_allow_attr,
+                                local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
                             let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
@@ -2093,6 +2489,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 toks: &self.toks[..],
                                 match_pos: &self.match_pos[..],
                                 saw_allow_attr: self.saw_allow_attr,
+                                local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
                             crate::rules::prefer_bstd_battery::record_use_bound_at(
@@ -2105,7 +2502,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_AS => {
-                    if rules.runs(Rule::Casts) {
+                    if rules.runs(Rule::Casts)
+                        && !(self.scope.blaze_edition && rules.runs(Rule::BlazeEditionAsCast))
+                    {
                         self.cost.add(Rule::Casts);
                         self.cast(i, t);
                     }
@@ -2115,9 +2514,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_CLONE => {
-                    if rules.runs(Rule::Clones) {
+                    if !t.in_comptime() && !t.in_attr() && rules.runs(Rule::Clones) {
                         self.cost.add(Rule::Clones);
-                        self.clone_call(i, t);
+                        self.clone_call(i, t, handles);
                     }
                     if t.in_loop() && !t.in_attr() && rules.runs(Rule::CloneInLoop) {
                         let view = crate::rules::View {
@@ -2125,6 +2524,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CloneInLoop, alloc };
@@ -2135,7 +2535,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     self.cost.add(Rule::Allocs);
                     self.push(Template::AllocGlobal, t.start, t.end, None);
                 }
-                W_FN => {
+                W_FN if !t.in_attr() => {
                     self.fn_word(i, t);
                     if self.saw & crate::sequences::SAW_KEY_BUILDER != 0
                         && !t.in_attr()
@@ -2146,6 +2546,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink {
@@ -2161,8 +2562,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             self.cost.add(rule);
                         }
                     }
-                    if (self.saw & SAW_MUT) != 0 && rules.runs(Rule::UnusedMut) {
-                        self.check_unused_mut_fn_at(i);
+                    if let Some(index) = mutations {
+                        self.check_unused_mut_fn_at(i, index);
                     }
                     if (self.saw & SAW_CAPABILITY) != 0
                         && rules.runs(Rule::CapabilityShadowed)
@@ -2173,6 +2574,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CapabilityShadowed, alloc };
@@ -2190,6 +2592,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom, alloc };
@@ -2207,6 +2610,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
@@ -2223,6 +2627,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
@@ -2231,7 +2636,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
-                W_TYPE => {
+                W_TYPE if !t.in_attr() => {
                     self.type_word(i, t);
                     if rules.runs(Rule::Untyped) {
                         self.cost.add(Rule::Untyped);
@@ -2252,6 +2657,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
@@ -2270,6 +2676,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 toks: &self.toks[..],
                                 match_pos: &self.match_pos[..],
                                 saw_allow_attr: self.saw_allow_attr,
+                                local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
                             crate::rules::query_option::marks_query(&view, i)
@@ -2289,6 +2696,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         crate::rules::prefer_bstd_battery::record_mod_at(
@@ -2309,6 +2717,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ThreadBoundCache, alloc };
@@ -2325,6 +2734,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
@@ -2341,6 +2751,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelBuckets, alloc };
@@ -2352,10 +2763,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 W_FOR => {
                     if self.header == Some(Block::Impl) && !matches!(self.tok(i + 1), Some(n) if n.k == K::P(b'<')) {
                         self.header = Some(Block::TraitImpl);
-                    } else {
+                    } else if !t.in_comptime() && !t.in_attr()
+                        && !matches!(self.word(self.back(i, 1)), Some("inline" | "comptime"))
+                        && !self.is_word(self.tok(i + 1), "const")
+                    {
                         if rules.runs(Rule::ManualSliceIdioms) {
                             self.cost.add(Rule::ManualSliceIdioms);
-                            self.manual_index_loop(i, t);
+                            self.manual_index_loop(i, t, &mut handles.index_uses);
                         }
                         if (self.saw & SAW_LEN) != 0 && !t.in_attr() && rules.runs(Rule::IndexedSliceLoop) {
                             let view = crate::rules::View {
@@ -2363,6 +2777,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 toks: &self.toks[..],
                                 match_pos: &self.match_pos[..],
                                 saw_allow_attr: self.saw_allow_attr,
+                                local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
                             let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop, alloc };
@@ -2371,12 +2786,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_WHILE => {
-                    if (self.saw & SAW_LEN) != 0 && !t.in_attr() && rules.runs(Rule::IndexedSliceLoop) {
+                    if (self.saw & SAW_LEN) != 0 && !t.in_attr() && !t.in_comptime() && rules.runs(Rule::IndexedSliceLoop) {
                         let view = crate::rules::View {
                             text: self.text,
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop, alloc };
@@ -2384,14 +2800,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_SELF => {
-                    if let Some(sig) = self.sig
-                        && sig.depth == 1
-                        && let Some(fn_rec) = self.fns.get_mut(sig.item as usize)
-                    {
-                        fn_rec.has_self = true;
+                    if let Some(sig) = self.sig.filter(|sig| sig.depth == 1) {
+                        if let Some(fn_rec) = self.fns.get_mut(crate::index(sig.item)) {
+                            fn_rec.has_self = true;
+                        }
                     }
                 }
-                W_UNWRAP | W_EXPECT if rules.runs(Rule::Stops) => {
+                W_UNWRAP | W_EXPECT if i >= quoted_until && rules.runs(Rule::Stops)
+                    && !(self.scope.blaze_edition && rules.runs(Rule::UnwrapExpectInProd)) =>
+                {
                     self.cost.add(Rule::Stops);
                     self.stop(i, t, word_id);
                 }
@@ -2429,8 +2846,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     if rules.runs(Rule::MutForUniqBorrow) {
                         self.cost.add(Rule::MutForUniqBorrow);
                     }
-                    if !self.frames.is_empty() && self.saw_let_mut && rules.runs(Rule::UnusedMut) {
-                        self.check_unused_mut_let_at(i);
+                    if !self.frames.is_empty() && self.saw_let_mut {
+                        if let Some(index) = mutations {
+                            self.check_unused_mut_let_at(i, index);
+                        }
                     }
                 }
                 W_GET if rules.runs(Rule::MagicSliceLen) => {
@@ -2470,6 +2889,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 toks: &self.toks[..],
                                 match_pos: &self.match_pos[..],
                                 saw_allow_attr: self.saw_allow_attr,
+                                local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
                             let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
@@ -2488,6 +2908,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 toks: &self.toks[..],
                                 match_pos: &self.match_pos[..],
                                 saw_allow_attr: self.saw_allow_attr,
+                                local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
                             crate::rules::prefer_bstd_battery::record_extern_crate_bound_at(
@@ -2516,6 +2937,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             toks: &self.toks[..],
                             match_pos: &self.match_pos[..],
                             saw_allow_attr: self.saw_allow_attr,
+                            local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
@@ -2523,7 +2945,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_PROC_MACRO | W_PROC_MACRO_DERIVE | W_PROC_MACRO_ATTRIBUTE
-                    if rules.runs(Rule::ProcMacroDef)
+                    if i >= quoted_until && rules.runs(Rule::ProcMacroDef)
+                        && !(word_id == W_PROC_MACRO && rules.runs(Rule::ProcMacroFnLike))
+                        && !rules.macro_policy(self.scope.blaze_edition)
+                        && !(self.scope.blaze_edition && rules.runs(Rule::BlazeEditionProcMacro))
+                        && !self.colons_at(i + 1)
                         && self.back(i, 1).is_some_and(|b| b.k == K::P(b'['))
                         && self.back(i, 2).is_some_and(|b| b.k == K::P(b'#')) =>
                 {
@@ -2557,13 +2983,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     self.push(Template::UnsafeDisallowed, start, t.end, None);
                 }
                 W_ASM | W_GLOBAL_ASM | W_NAKED_ASM
-                    if rules.runs(Rule::UnsafeDisallowed)
-                        && !self.method(i)
-                        && let Some(bang) = self.tok(i + 1)
-                        && bang.k == K::P(b'!') =>
+                    if rules.runs(Rule::UnsafeDisallowed) && !self.method(i) =>
                 {
-                    self.cost.add(Rule::UnsafeDisallowed);
-                    self.push(Template::UnsafeDisallowed, t.start, bang.end, None);
+                    if let Some(bang) = self.tok(i + 1).filter(|bang| bang.k == K::P(b'!')) {
+                        self.cost.add(Rule::UnsafeDisallowed);
+                        self.push(Template::UnsafeDisallowed, t.start, bang.end, None);
+                    }
                 }
                 _ => {}
             }
@@ -2582,20 +3007,18 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             if class & WC_RENAME != 0 && rules.runs(Rule::Renamed) {
                 self.cost.add(Rule::Renamed);
-                self.renamed(i, t, self.str_of(t));
+                self.renamed(i, t, self.str_of(t), handles);
             }
             if class & WC_STATIC != 0 {
                 if rules.runs(Rule::ProcessStatic) {
                     self.cost.add(Rule::ProcessStatic);
                     self.process_static(i, t, word_id);
                 }
-                if word_id != W_THREAD_LOCAL
-                    && rules.runs(Rule::UnsafeDisallowed)
-                    && let Some(m) = self.tok(i + 1)
-                    && m.word() == W_MUT
-                {
-                    self.cost.add(Rule::UnsafeDisallowed);
-                    self.push(Template::UnsafeDisallowed, t.start, m.end, None);
+                if word_id != W_THREAD_LOCAL && rules.runs(Rule::UnsafeDisallowed) {
+                    if let Some(m) = self.tok(i + 1).filter(|m| m.word() == W_MUT) {
+                        self.cost.add(Rule::UnsafeDisallowed);
+                        self.push(Template::UnsafeDisallowed, t.start, m.end, None);
+                    }
                 }
             }
             if class & WC_SANS_IO != 0 && self.scope.sans_io && rules.runs(Rule::SansIoCore) {
@@ -2612,26 +3035,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     toks: &self.toks[..],
                     match_pos: &self.match_pos[..],
                     saw_allow_attr: self.saw_allow_attr,
+                    local_allows: &self.local_allows[..],
                     scope: self.scope,
                 };
-                let brace = self.frames.last().map(|frame| frame.open_tok as usize);
-                if (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
+                let brace = self.frames.last().map(|frame| crate::index(frame.open_tok));
+                if i >= quoted_until && !t.in_attr() && (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError, alloc };
-                    crate::rules::discarded_error::check_word(&view, i, word_id, brace, &mut sink);
-                }
-                if (class & WC_MOD_WILDCARD_IR) != 0 && rules.runs(Rule::WildcardInIrMatch) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::WildcardInIrMatch, alloc };
-                    let saw_marker = self.saw & crate::sequences::SAW_EXHAUSTIVE_IR != 0;
-                    crate::rules::wildcard_in_ir_match::check_match(&view, i, saw_marker, &mut sink);
-                }
-                if class & WC_MOD_STORE_DROP != 0 && !t.in_attr() && rules.runs(Rule::SilentStoreErrorDrop) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SilentStoreErrorDrop, alloc };
-                    crate::rules::silent_store_error_drop::check_word(&view, i, &mut sink);
-                }
-                if class & WC_MOD_SWALLOWED_ERROR != 0 && !t.in_attr()
-                    && word_id == crate::sequences::W_ERR && rules.runs(Rule::SwallowedErrorCause)
-                {
-                    crate::rules::swallowed_error_cause::err_arm(&view, i, brace, map_errors);
+                    crate::rules::discarded_error::check_word(
+                        &view, i, word_id, brace, rules.runs(Rule::IgnoredFallibleResult), &mut sink,
+                    );
                 }
                 if (class & WC_MOD_HOST_TARGET) != 0
                     && rules.runs(Rule::HostTargetFact)
@@ -2666,8 +3078,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && !t.in_attr()
                     && rules.runs(Rule::AllocInLoop)
                 {
+                    let capability = self.capability_constructor(i);
+                    let block_close = self.enclosing_brace_end();
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::AllocInLoop, alloc };
-                    crate::rules::alloc_in_loop::check_at(&view, &mut sink, i, word_id);
+                    crate::rules::alloc_in_loop::check_at(&view, &mut sink, i, word_id, capability, block_close);
                 }
                 if (class & WC_MOD_PTR_CHASE) != 0
                     && !t.in_attr()
@@ -2686,7 +3100,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     crate::rules::compile_in_loop::check_at(&view, &mut sink, i);
                 }
                 if (class & WC_MOD_ZIP) != 0
-                    && t.after_dot()
+                    && (t.after_dot() || view.after_pipe(i))
                     && !t.in_attr()
                     && (self.saw & SAW_ZIP) != 0
                     && rules.runs(Rule::ZipTruncating)
@@ -2695,7 +3109,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     crate::rules::zip_truncating::check_at(&view, &mut sink, i);
                 }
                 if (class & WC_MOD_COLLECT) != 0
-                    && t.after_dot()
+                    && (t.after_dot() || view.after_pipe(i))
                     && !t.in_attr()
                     && (self.saw & SAW_COLLECT) != 0
                     && rules.runs(Rule::CollectThenIter)
@@ -2732,11 +3146,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if t.in_attr() {
             return;
         }
-        let pos = t.start as usize;
-        if self.constant_time_attr(i, t) {
+        let pos = crate::index(t.start);
+        if self.constant_time_attr(i) {
             return;
         }
-        if self.rules.runs(Rule::UnprovenUnsafe) && self.unsafe_proven_attr(i, t) {
+        if self.rules.runs(Rule::UnprovenUnsafe) && self.unsafe_proven_attr(i) {
             return;
         }
         if self.rules.runs(Rule::LockWithoutReason) && self.lock_exception(i, t) {
@@ -2748,11 +3162,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         }
         let Some(close) = self.closing(open) else { return };
-        if self.rules.runs(Rule::Allocs)
-            && self.first_on_line(pos)
-            && let Some(end) = expects_implicit_allocator(&self.text[pos..self.toks[close].end as usize])
-        {
-            self.push(Template::AllocExpect, t.start, t.start + end as u32, None);
+        if self.rules.runs(Rule::Allocs) && self.first_on_line(pos) {
+            if let Some(end) = expects_implicit_allocator(&self.text[pos..crate::index(self.toks[close].end)]) {
+                self.push(Template::AllocExpect, t.start, t.start + low_u32(end), None);
+            }
         }
         let Some(flavor) = self.test_attribute(open + 1, close, inner) else { return };
         // Stacked attributes and items nested inside test modules need no repeat scan.
@@ -2760,7 +3173,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         }
         if inner {
-            let end = self.enclosing_brace_end().map_or(self.text.len() as u32, |at| self.toks[at].end);
+            let end = self.enclosing_brace_end().map_or(low_u32(self.text.len()), |at| self.toks[at].end);
             self.push_region(Span::new(t.start, end), flavor);
             return;
         }
@@ -2813,14 +3226,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 return t.start;
             }
             if let Some(close) = self.closing(j) {
-                if t.k == K::P(b'{') && !self.is_word(self.back(j, 1), "const") {
+                if t.k == K::P(b'{') && !self.signature_group(j) {
                     return self.toks[close].end;
                 }
                 j = close;
             }
             j += 1;
         }
-        self.text.len() as u32
+        low_u32(self.text.len())
     }
 
     // ---- casts --------------------------------------------------------------------------
@@ -2845,7 +3258,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// clones.rs: `.clone()` (not `..clone`), or `Clone::clone(`; its kind by its comment,
     /// then by its receiver's declaration in this item.
-    fn clone_call(&mut self, i: usize, t: Tok) {
+    fn clone_call(&mut self, i: usize, t: Tok, handles: &mut HandleIndex<'u>) using alloc: Alloc<'_> {
         let next = self.tok(i + 1);
         let receiver = if self.method(i) {
             let closes = matches!(next, Some(n) if n.k == K::P(b'('))
@@ -2855,26 +3268,26 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             self.receiver(i - 1)
         } else if self.colons_before(i) && self.is_word(self.back(i, 3), "Clone") {
-            if !matches!(next, Some(n) if n.k == K::P(b'(')) {
+            if !matches!(next, Some(n) if n.k == K::P(b'(')) && !self.piped_call(i) {
                 return;
             }
             None
+        } else if self.after_pipe(i) && self.piped_call(i) {
+            self.receiver(i.saturating_sub(2))
         } else {
             return;
         };
         let handle_kind = match receiver {
-            // A field's declaration is the file's, which an item does not see: its own
-            // text is read (clones.rs reads the whole file).
-            Some(Receiver { name, is_field: true }) => self.declared_handle(0, self.toks.len(), name, false),
-            Some(Receiver { name, is_field: false }) => self.declared_handle(self.last_fn.unwrap_or(0), i, name, true),
+            Some(recv) => self.declared_handle(handles, recv, i),
             None => None,
         };
-        let context = self.scope.context;
-        let template = match self.look(t.start as usize, clone_mark, context.clone_above, context.clone_after) {
+        let context = self.line_context(t.start);
+        let above = context.clone_above;
+        let template = match context.clone_after.or((above.dist != 0).then_some(above.mark)) {
             Some(Mark::Handle) => Template::CloneHandle,
             Some(Mark::ErrorPath) => Template::CloneErrorPath,
             Some(Mark::Deep) => Template::CloneDeep,
-            _ => {
+            None | Some(Mark::Stop | Mark::Unsorted | Mark::Safety | Mark::SeqCst) => {
                 if handle_kind.is_some() {
                     Template::CloneHandle
                 } else {
@@ -2886,9 +3299,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let end = if is_method { self.tok(i + 2).map_or(t.end, |c| c.end) } else { t.end };
         let plan = if is_method && template == Template::CloneHandle {
             match handle_kind {
-                Some(HandleKind::Local) => Plan::Replace { range: Span::new(t.start, t.end), text: "local_share" },
-                Some(HandleKind::Shared) => Plan::Replace { range: Span::new(t.start, t.end), text: "share" },
-                None => Plan::None,
+                Some(HandleKind::Capability) => Plan::Replace { range: Span::new(t.start, t.end), text: "share" },
+                Some(HandleKind::Unknown) | None => Plan::None,
             }
         } else {
             Plan::None
@@ -2896,86 +3308,108 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.push_cand(Cand { template, range: Span::new(t.start, end), arg: None, plan });
     }
 
-    /// clones.rs's `receiver_of`: the last name of the run of names and dots before the `.`
-    /// at `dot`, and whether it is a field (a dot in the run, or a `)` or `]` before it).
+    /// A receiver with a preceding field dot can be declared after the call.
+    /// Token context already accounts for intervening comments and whitespace.
     fn receiver(&self, dot: usize) -> Option<Receiver<'u>> {
-        let mut j = dot.checked_sub(1)?;
-        let last = self.tok(j)?;
+        let last = self.tok(dot.checked_sub(1)?)?;
         let name = match last.k {
             K::Ident => self.str_of(last),
-            K::Raw => &self.str_of(last)[2..],
-            _ => return None,
+            K::Raw => self.str_of(last).get(2..)?,
+            K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => return None,
         };
-        let mut run_start = j;
-        if last.k == K::Ident {
-            // Bounded: each turn moves `j` back by one token.
-            while j > 0 {
-                let (Some(before), Some(here)) = (self.tok(j - 1), self.tok(j)) else { break };
-                if before.end != here.start || !matches!(before.k, K::Ident | K::Int | K::Float | K::P(b'.')) {
-                    break;
-                }
-                j -= 1;
-                run_start = j;
-            }
-        }
-        let is_field = run_start < dot - 1 || matches!(self.back(run_start, 1), Some(b) if matches!(b.k, K::P(b')' | b']')));
-        Some(Receiver { name, is_field })
+        Some(Receiver { name, is_field: last.after_dot() })
     }
 
-    /// clones.rs's `declared_handle` over tokens `from..to`: `name: [&][mut] path::Arc<` or
-    /// `Rc<`, and with `assigned`, `name = path::Arc::..` or `Rc::..`.
-    fn declared_handle(&self, from: usize, to: usize, name: &str, assigned: bool) -> Option<HandleKind> {
-        let mut k = from;
-        // Bounded: one turn per token of the range.
-        while k < to {
-            if self.is_word(self.tok(k), name) {
-                let next = self.tok(k + 1);
-                if matches!(next, Some(n) if n.k == K::P(b':')) && !self.colons_at(k + 1) {
-                    if let Some(kind) = self.handle_type(k + 2) {
-                        return Some(kind);
+    /// Cache token positions, not capability resolution. Imports at each
+    /// call determine whether handle_at can suggest a sharing method.
+    fn declared_handle(
+        &self, index: &mut HandleIndex<'u>, recv: Receiver<'u>, call: usize,
+    ) -> Option<HandleKind> using alloc: Alloc<'_> {
+        if recv.is_field {
+            if !index.fields_ready {
+                for k in 0..self.toks.len() {
+                    let Some(name) = self.word(self.tok(k)) else { continue };
+                    if let Some(ty) = self.handle_type(k) {
+                        if !index.fields.contains_key(name) {
+                            index.fields.insert(name, ty);
+                        }
                     }
-                } else if assigned
-                    && let Some(eq) = next
-                    && eq.k == K::P(b'=')
-                    && !matches!(self.tok(k + 2), Some(n) if matches!(n.k, K::P(b'=' | b'>')) && n.start == eq.end)
-                    && let Some(kind) = self.handle_value(k + 2)
-                {
-                    return Some(kind);
+                }
+                index.fields_ready = true;
+            }
+            return self.handle_at(*index.fields.get(recv.name)?);
+        }
+        let from = self.last_fn.unwrap_or(0);
+        for k in index.local_cursor.max(from)..call {
+            let Some(name) = self.word(self.tok(k)) else { continue };
+            let ty = self.handle_type(k).or_else(|| self.handle_value(k));
+            if let Some(ty) = ty {
+                if !index.locals.get(name).is_some_and(|&(decl, _)| decl >= from) {
+                    index.locals.insert(name, (k, ty));
                 }
             }
-            k += 1;
         }
-        None
+        index.local_cursor = call;
+        let &(decl, ty) = index.locals.get(recv.name)?;
+        if decl < from {
+            return None;
+        }
+        self.handle_at(ty)
     }
 
-    fn handle_type(&self, mut k: usize) -> Option<HandleKind> {
-        // Bounded: each turn moves `k` forward past one `&`.
+    fn handle_type(&self, name: usize) -> Option<usize> {
+        if !matches!(self.tok(name + 1), Some(t) if t.k == K::P(b':')) || self.colons_at(name + 1) {
+            return None;
+        }
+        let mut k = name + 2;
         while matches!(self.tok(k), Some(t) if t.k == K::P(b'&')) {
             k += 1;
         }
-        if self.is_word(self.tok(k), "mut") {
+        if matches!(self.word(self.tok(k)), Some("mut" | "uniq")) {
             k += 1;
         }
         let last = self.path_end(k)?;
         if matches!(self.tok(last + 1), Some(t) if t.k == K::P(b'<')) {
-            classify_handle(self.word(self.tok(last)).unwrap_or(""))
-        } else {
-            None
+            classify_handle(self.word(self.tok(last))?)?;
+            return Some(last);
         }
+        None
     }
 
-    fn handle_value(&self, k: usize) -> Option<HandleKind> {
+    fn handle_at(&self, k: usize) -> Option<HandleKind> {
+        let word = self.word(self.tok(k))?;
+        let kind = classify_handle(word)?;
+        let cap = if self.colons_before(k) {
+            self.cap_path_before(k)
+                || (self.is_word(self.back(k, 3), "cap")
+                    && !self.colons_before(k - 3)
+                    && cap_exports(self.cap_types) & parse_collection_bit(word) != 0)
+        } else {
+            self.cap_types & parse_collection_bit(word) != 0
+        };
+        Some(if cap { HandleKind::Capability } else { kind })
+    }
+
+    fn handle_value(&self, name: usize) -> Option<usize> {
+        let eq = self.tok(name + 1)?;
+        let k = name + 2;
+        if eq.k != K::P(b'=')
+            || matches!(self.tok(k), Some(n) if matches!(n.k, K::P(b'=' | b'>')) && n.start == eq.end)
+        {
+            return None;
+        }
         let last = self.path_end(k)?;
         // `Arc::<T>::default()`: the path stops at a turbofish, its last word the type (as
         // clones.rs's `path_run` stops at the `<`).
-        if self.colons_at(last + 1) {
-            return classify_handle(self.word(self.tok(last)).unwrap_or(""));
-        }
-        if last >= k + 3 {
-            classify_handle(self.word(self.tok(last - 3)).unwrap_or(""))
+        let ty = if self.colons_at(last + 1) {
+            last
+        } else if last >= k + 3 {
+            last - 3
         } else {
-            None
-        }
+            return None;
+        };
+        classify_handle(self.word(self.tok(ty))?)?;
+        Some(ty)
     }
 
     /// The last token of the path `name (:: name)*` starting at `k`.
@@ -2996,13 +3430,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let name = self.tok(i + 1);
         let named = match name {
             Some(n) if n.k == K::Ident => Some(self.str_of(n)),
-            Some(n) if n.k == K::Raw => Some(&self.str_of(n)[2..]),
-            _ => None,
+            Some(n) if n.k == K::Raw => self.str_of(n).get(2..),
+            Some(_) | None => None,
         };
         let in_trait_impl = self.innermost() == Block::TraitImpl;
-        if let (Some(name), Some(name_tok)) = (named, name)
-            && !in_trait_impl
-        {
+        if let (Some(name), Some(name_tok), false) = (named, name, in_trait_impl) {
             let rules = self.rules;
             let needs_sig = rules.runs(Rule::Allocs)
                 || rules.runs(Rule::Untyped)
@@ -3010,20 +3442,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 || rules.runs(Rule::SwappableParameters)
                 || rules.runs(Rule::PrimitiveMeaning)
                 || rules.runs(Rule::AnonTupleReturn);
-            let close = if needs_sig { self.signature_end(i + 1) } else { None };
-            if rules.runs(Rule::Allocs)
-                && name != "main"
-                && let Some(close) = close
-                && let Some(ty) = self.fixes_allocator(i + 1, close)
-            {
-                self.push(Template::AllocSignature, t.start, name_tok.end, Some(Arg::Span(ty)));
+            let params = if needs_sig { self.fn_param_parens(i) } else { None };
+            let close = params.and_then(|(_, right)| self.fn_tail_end(right + 1));
+            if rules.runs(Rule::Allocs) && name != "main" {
+                if let Some(ty) = close.and_then(|end| self.fixes_allocator(i + 1, end)) {
+                    self.push(Template::AllocSignature, t.start, name_tok.end, Some(Arg::Span(ty)));
+                }
             }
             let main_module = self.scope.bin_root && !self.in_module();
-            if rules.runs(Rule::Untyped)
-                && !main_module
-                && !self.scope.build_script
-                && let Some(close) = close
-            {
+            if let Some(close) = close.filter(|_| rules.runs(Rule::Untyped) && !main_module && !self.scope.build_script) {
                 let found = self.untyped_errors(i + 1, close);
                 const KINDS: [Template; 4] =
                     [Template::UntypedString, Template::UntypedStr, Template::UntypedBoxed, Template::UntypedAnyhow];
@@ -3033,39 +3460,28 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
             }
-            if (rules.runs(Rule::BoolParam)
-                || rules.runs(Rule::SwappableParameters)
-                || rules.runs(Rule::PrimitiveMeaning))
-                && let Some(close) = close
-                && self.is_pub_fn(i)
-            {
-                self.check_newtype_params(i + 1, close, name);
-            }
-            if rules.runs(Rule::AnonTupleReturn)
-                && let Some(close) = close
-            {
-                self.check_anon_tuple_return(t.start, name_tok.end, i + 1, close);
+            if let (Some(close), Some((left, right))) = (close, params) {
+                if (rules.runs(Rule::BoolParam)
+                    || rules.runs(Rule::SwappableParameters)
+                    || rules.runs(Rule::PrimitiveMeaning))
+                    && self.is_pub_fn(i)
+                {
+                    self.check_newtype_params(left, right, name);
+                }
+                if rules.runs(Rule::AnonTupleReturn) {
+                    self.check_anon_tuple_return(t.start, name_tok.end, right + 1, close);
+                }
             }
         }
-        if self.sig.is_none()
-            && let Some(n) = name
-            && n.k == K::Ident
-        {
+        if let Some(n) = name.filter(|n| self.sig.is_none() && matches!(n.k, K::Ident | K::Raw)) {
             let run_rec = self.rules.runs(Rule::Recursion);
             let run_unproven = self.rules.runs(Rule::UnprovenUnsafe);
             let item = if run_rec || self.rules.runs(Rule::Renamed) || run_unproven {
-                let marked = if run_rec {
-                    self.recursion_mark_above(
-                        self.line_start(t.start as usize),
-                        self.scope.context.recursion_above,
-                    ) != 0
-                } else {
-                    false
-                };
+                let marked = run_rec && self.line_context(t.start).recursion_above != 0;
                 let has_contract = run_unproven && self.fn_has_contract(i);
-                let idx = self.fns.len() as u32;
+                let idx = low_u32(self.fns.len());
                 self.fns.push(FnRec {
-                    at: i as u32,
+                    at: low_u32(i),
                     name: Span::new(n.start, n.end),
                     assoc: self.assoc_now(),
                     has_self: false,
@@ -3077,13 +3493,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             } else {
                 u32::MAX
             };
-            self.sig = Some(Sig { item, depth: 0 });
+            self.sig = Some(Sig { item, fn_at: i, depth: 0 });
         }
     }
 
     /// untyped.rs's alias kind: `type X = <a Result with an untyped error>;`.
-    fn type_word(&mut self, i: usize, t: Tok) {
+    fn type_word(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
         if !self.rules.runs(Rule::Untyped) || (self.scope.bin_root && !self.in_module()) || self.scope.build_script {
+            return;
+        }
+        // `-> type` and `comptime T: type` introduce no alias.
+        if self.sig.is_some() || !self.tok(i + 1).is_some_and(|n| matches!(n.k, K::Ident | K::Raw)) {
             return;
         }
         let Some(close) = self.signature_end(i + 1) else { return };
@@ -3095,20 +3515,24 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
-    /// The `{` or `;` that ends the signature from token `from`: the first outside `(`, `[`,
-    /// `<` and `{` (the `>` of `->` closes none); `None` when a bracket closes that it did not
-    /// open.
+    /// End of a type alias. Jump over delimited groups, including array
+    /// lengths and const expressions. An unmatched angle cannot extend a
+    /// malformed declaration past a semicolon or the next alias.
     fn signature_end(&self, from: usize) -> Option<usize> {
         let mut depth = 0usize;
         let mut j = from;
         // Bounded: each turn moves `j` forward, to the last token at most.
         while let Some(t) = self.tok(j) {
             match t.k {
+                K::P(b'{') if depth == 0 && self.signature_group(j) => j = self.closing(j)?,
                 K::P(b'{' | b';') if depth == 0 => return Some(j),
-                K::P(b'(' | b'[' | b'<' | b'{') => depth += 1,
-                K::P(b'>') if self.arrow(j) => {}
-                K::P(b')' | b']' | b'>' | b'}') => depth = depth.checked_sub(1)?,
-                _ => {}
+                K::P(b'(' | b'[' | b'{') => j = self.closing(j)?,
+                K::P(b'<') => depth += 1,
+                K::P(b'>') if !self.arrow(j) && !self.after_pipe(j + 1) => depth = depth.checked_sub(1)?,
+                K::P(b')' | b']' | b'}' | b';') | K::Hole => return None,
+                K::Ident if t.word() == W_TYPE && self.tok(j + 1)
+                    .is_some_and(|n| matches!(n.k, K::Ident | K::Raw)) => return None,
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Other | K::P(_) => {}
             }
             j += 1;
         }
@@ -3132,145 +3556,75 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match t.k {
                 K::Ident => match self.str_of(t) {
                     "pub" => return true,
-                    "const" | "async" | "unsafe" | "extern" => continue,
+                    word if word == "extern" || is_fn_modifier(word) => continue,
                     _ => return false,
                 },
                 K::Lit => continue,
                 K::P(b')') => {
-                    let mut depth = 1usize;
-                    while j > 0 && depth > 0 {
-                        j -= 1;
-                        if let Some(p) = self.tok(j) {
-                            match p.k {
-                                K::P(b')') => depth += 1,
-                                K::P(b'(') => depth -= 1,
-                                _ => {}
-                            }
-                        }
-                    }
+                    let Some(open) = self.find_matching_open(j, b'(', b')') else { return false };
+                    j = open;
                 }
-                _ => return false,
+                K::Raw | K::Life | K::Int | K::Float | K::Hole | K::Other | K::P(_) => return false,
             }
         }
         false
     }
 
-    /// Checks a `pub fn`'s parameter list (`from..close`) for `Rule::BoolParam`,
-    /// `Rule::SwappableParameters`, and `Rule::PrimitiveMeaning` in one zero-allocation pass.
-    fn check_newtype_params(&mut self, from: usize, close: usize, fn_name: &str) {
-        let mut depth = 0usize;
-        let mut open_paren = None;
-        let mut j = from;
-        while j < close {
-            if let Some(t) = self.tok(j) {
-                match t.k {
-                    K::P(b'(') if depth == 0 => {
-                        open_paren = Some(j);
-                        break;
-                    }
-                    K::P(b'<' | b'[' | b'{') => depth += 1,
-                    K::P(b'>' | b']' | b'}') => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            j += 1;
-        }
-        let Some(lparen) = open_paren else { return };
-
-        let mut rparen = None;
-        let mut pdepth = 1usize;
-        let mut k = lparen + 1;
-        while k < close {
-            if let Some(t) = self.tok(k) {
-                match t.k {
-                    K::P(b'(') => pdepth += 1,
-                    K::P(b')') => {
-                        pdepth -= 1;
-                        if pdepth == 0 {
-                            rparen = Some(k);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            k += 1;
-        }
-        let Some(rparen) = rparen else { return };
-
-        let mut params: [ParsedParam; 16] = [ParsedParam {
-            name_span: Span::new(0, 0),
-            ty_span: Span::new(0, 0),
-            prim: None,
-            is_numeric: false,
-        }; 16];
-        let mut nparams = 0usize;
-
-        let mut seg_start = lparen + 1;
-        let mut bdepth = 0usize;
-        let mut idx = lparen + 1;
+    /// Check public function parameters together using the signature's indexed
+    /// delimiters, including functions with `Fn(...) -> T` generic bounds.
+    fn check_newtype_params(&mut self, lparen: usize, rparen: usize, fn_name: &str) {
+        // One parameter of lookahead suffices for adjacent swaps and the
+        // single-flag setter exemption, including long generated signatures.
+        let mut previous = None;
+        let mut named = 0usize;
+        let mut start = lparen + 1;
+        let mut angles = 0usize;
+        let mut idx = start;
         while idx <= rparen {
-            let at_end = idx == rparen;
-            let is_comma = !at_end && self.tok(idx).is_some_and(|t| t.k == K::P(b',') && bdepth == 0);
-            if !at_end {
-                if let Some(t) = self.tok(idx) {
-                    match t.k {
-                        K::P(b'(' | b'[' | b'<' | b'{') => bdepth += 1,
-                        K::P(b')' | b']' | b'>' | b'}') => bdepth = bdepth.saturating_sub(1),
-                        _ => {}
+            let Some(tok) = self.tok(idx) else { return };
+            if idx == rparen || (tok.k == K::P(b',') && angles == 0) {
+                if start < idx {
+                    let next = self.parse_param_slice(start, idx);
+                    if let Some(param) = previous {
+                        self.check_param(param, next, false);
                     }
+                    named += usize::from(next.is_some());
+                    previous = next;
                 }
-            }
-            if (is_comma || at_end) && seg_start < idx && nparams < params.len() {
-                if let Some(parsed) = self.parse_param_slice(seg_start, idx) {
-                    params[nparams] = parsed;
-                    nparams += 1;
+                start = idx + 1;
+            } else {
+                match tok.k {
+                    K::P(b'(' | b'[' | b'{') => {
+                        let Some(close) = self.closing(idx) else { return };
+                        idx = close;
+                    }
+                    K::P(b'<') => angles += 1,
+                    K::P(b'>') if !self.arrow(idx) && !self.after_pipe(idx + 1) => {
+                        angles = angles.saturating_sub(1);
+                    }
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
                 }
-                seg_start = idx + 1;
             }
             idx += 1;
         }
+        if let Some(param) = previous {
+            let setter = named == 1 && (fn_name.starts_with("set_") || fn_name == "from_bool");
+            self.check_param(param, None, setter);
+        }
+    }
 
-        let rules = self.rules;
-        let trivial_bool_setter = nparams == 1 && (fn_name.starts_with("set_") || fn_name == "from_bool");
-
-        for p_idx in 0..nparams {
-            let p = params[p_idx];
-            if rules.runs(Rule::BoolParam) && p.prim == Some(PrimKind::Bool) && !trivial_bool_setter {
-                self.push(
-                    Template::BoolParam,
-                    p.name_span.start,
-                    p.ty_span.end,
-                    Some(Arg::Span(p.name_span)),
-                );
-            }
-            if rules.runs(Rule::PrimitiveMeaning) && p.is_numeric {
-                let pname = p.name_span.of(self.text);
-                if carries_primitive_meaning(pname) {
-                    self.push(
-                        Template::PrimitiveMeaning,
-                        p.name_span.start,
-                        p.ty_span.end,
-                        Some(Arg::Span(p.ty_span)),
-                    );
-                }
-            }
-            if rules.runs(Rule::SwappableParameters) && p_idx + 1 < nparams {
-                let next = params[p_idx + 1];
-                if let (Some(k1), Some(k2)) = (p.prim, next.prim)
-                    && k1 == k2
-                {
-                    let n1 = p.name_span.of(self.text);
-                    let n2 = next.name_span.of(self.text);
-                    if !is_symmetric_param_pair(n1, n2) {
-                        self.push(
-                            Template::SwappableParameters,
-                            p.name_span.start,
-                            next.ty_span.end,
-                            Some(Arg::Span(p.ty_span)),
-                        );
-                    }
-                }
+    fn check_param(&mut self, p: ParsedParam, next: Option<ParsedParam>, setter: bool) {
+        if self.rules.runs(Rule::BoolParam) && p.prim == Some(PrimKind::Bool) && !setter {
+            self.push(Template::BoolParam, p.name_span.start, p.ty_span.end, Some(Arg::Span(p.name_span)));
+        }
+        if self.rules.runs(Rule::PrimitiveMeaning) && p.is_numeric && carries_primitive_meaning(p.name_span.of(self.text)) {
+            self.push(Template::PrimitiveMeaning, p.name_span.start, p.ty_span.end, Some(Arg::Span(p.ty_span)));
+        }
+        if let Some(next) = next {
+            if self.rules.runs(Rule::SwappableParameters) && p.prim.is_some() && p.prim == next.prim
+                && !is_symmetric_param_pair(p.name_span.of(self.text), next.name_span.of(self.text))
+            {
+                self.push(Template::SwappableParameters, p.name_span.start, next.ty_span.end, Some(Arg::Span(p.ty_span)));
             }
         }
     }
@@ -3282,22 +3636,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if t.k == K::P(b'#') {
                 j += 1;
                 if self.tok(j).is_some_and(|b| b.k == K::P(b'[')) {
-                    let mut d = 1usize;
-                    j += 1;
-                    while j < to && d > 0 {
-                        if let Some(tok) = self.tok(j) {
-                            match tok.k {
-                                K::P(b'[') => d += 1,
-                                K::P(b']') => d -= 1,
-                                _ => {}
-                            }
-                        }
-                        j += 1;
-                    }
+                    j = self.closing(j)? + 1;
                 }
                 continue;
             }
-            if t.k == K::Ident && self.str_of(t) == "mut" {
+            if t.k == K::Ident && (self.str_of(t) == "mut"
+                || (self.str_of(t) == "comptime" && self.tok(j + 1).is_some_and(|n| n.k == K::Ident)))
+            {
                 j += 1;
                 continue;
             }
@@ -3360,14 +3705,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         break;
                     }
                     K::P(b')' | b']' | b'>' | b'}') => depth = depth.saturating_sub(1),
-                    _ => {}
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
                 }
             }
             j += 1;
         }
         let Some(ret_from) = ret_start else { return };
 
-        // Stop at top-level `where`.
+        // Stop before top-level clauses. A capability type is not a return type.
         let mut ret_end = close;
         let mut d = 0usize;
         let mut k = ret_from;
@@ -3376,11 +3721,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 match t.k {
                     K::P(b'(' | b'[' | b'<' | b'{') => d += 1,
                     K::P(b')' | b']' | b'>' | b'}') => d = d.saturating_sub(1),
-                    K::Ident if d == 0 && self.str_of(t) == "where" => {
+                    K::Ident if d == 0 && matches!(self.str_of(t), "where" | "using" | "requires" | "ensures")
+                        && self.after_signature_type(k) => {
                         ret_end = k;
                         break;
                     }
-                    _ => {}
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
                 }
             }
             k += 1;
@@ -3453,7 +3799,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         has_state_type = true;
                     }
                 }
-                _ => {
+                K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {
                     has_token_in_elem = true;
                 }
             }
@@ -3495,7 +3841,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         break;
                     }
                     K::P(b';') if depth == 0 => return,
-                    _ => {}
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
                 }
             }
             j += 1;
@@ -3503,18 +3849,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let Some(open) = open else { return };
 
         // Count top-level `=> <int_literal>` arms inside `{ ... }`.
-        let mut bdepth = 1usize;
+        let Some(close) = self.closing(open) else { return };
         let mut int_arms = 0u32;
         let mut total_arms = 0u32;
         let mut k = open + 1;
-        while k < self.toks.len() && bdepth > 0 {
+        while k < close {
             let Some(t) = self.tok(k) else { break };
             match t.k {
-                K::P(b'{') => bdepth += 1,
-                K::P(b'}') => bdepth -= 1,
+                K::P(b'{' | b'(' | b'[') => {
+                    let Some(end) = self.closing(k) else { return };
+                    k = end;
+                }
                 K::P(b'=')
-                    if bdepth == 1
-                        && self.tok(k + 1).is_some_and(|g| g.k == K::P(b'>') && t.end == g.start) =>
+                    if self.tok(k + 1).is_some_and(|g| g.k == K::P(b'>') && t.end == g.start) =>
                 {
                     total_arms += 1;
                     // Check if arm body is a bare integer literal followed by `,` or `}`.
@@ -3527,11 +3874,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                     k += 1;
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
             }
             k += 1;
         }
-        if bdepth == 0 && total_arms >= 8 && int_arms >= 8 && int_arms * 4 >= total_arms * 3 {
+        if total_arms >= 8 && int_arms >= 8 && u64::from(int_arms) * 4 >= u64::from(total_arms) * 3 {
             self.push(
                 Template::HandWrittenDiscriminant,
                 match_tok.start,
@@ -3542,7 +3889,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// Flags `Arc<Vec<...>>` and `Arc<String>` (including path-qualified forms and optional
-    /// allocator parameters) in type syntax, advising `blaze_own::ThinArc` / `blaze_own::ThinStr`.
+    /// allocator parameters) in type syntax, advising `bstd::cap::ThinArcSlice` / `bstd::cap::ThinStr`.
     fn double_indirection_arc(&mut self, i: usize, arc_tok: Tok) {
         if self.method(i) || !matches!(self.tok(i + 1), Some(t) if t.k == K::P(b'<')) {
             return;
@@ -3568,7 +3915,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     let Some(str_close) = self.closing_angle_from(last + 1, 0, limit) else { return };
                     str_close + 1
                 }
-                _ => return,
+                Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_)) | None => return,
             },
             _ => return,
         };
@@ -3578,7 +3925,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let Some(close) = self.closing_angle_from(after_inner + 1, 1, limit) else { return };
                 close
             }
-            _ => return,
+            Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_)) | None => return,
         };
         let end = self.toks[arc_close].end;
         self.push(
@@ -3610,7 +3957,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         return Some(j);
                     }
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Other | K::P(_) => {}
             }
             j += 1;
         }
@@ -3632,40 +3979,38 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// The `<..>` opening at `open` (to `limit`): its count of top-level arguments (a trailing
     /// comma adds none), its first and its last argument as token ranges.
     fn type_args(&self, open: usize, limit: usize) -> Option<TypeArgs> {
-        let mut depth = 0usize;
+        let close = self.closing_angle(open, limit)?;
         let mut count = 0usize;
         let mut from = open + 1;
         let mut first = None;
         let mut last = (from, from);
-        let mut j = open;
-        // Bounded: one turn per token up to `limit`.
-        while j < limit {
+        let mut j = from;
+        // Visit only immediate children. Nested Result and allocator types
+        // have their own queries and must not rescan all descendants.
+        while j < close {
             let t = self.tok(j)?;
             match t.k {
-                K::P(b'<' | b'(' | b'[') => depth += 1,
-                K::P(b'>') if self.arrow(j) => {}
-                K::P(b'>' | b')' | b']') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        if j > from {
-                            count += 1;
-                            last = (from, j);
-                            first.get_or_insert(last);
-                        }
-                        return Some(TypeArgs { count, first: first.unwrap_or(last), last });
+                K::P(b'<') => j = self.closing_angle(j, close)?,
+                K::P(b'(' | b'[' | b'{') => j = self.closing(j)?,
+                K::P(b',') => {
+                    if from == j {
+                        return None;
                     }
-                }
-                K::P(b',') if depth == 1 => {
                     count += 1;
                     last = (from, j);
                     first.get_or_insert(last);
                     from = j + 1;
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
             }
             j += 1;
         }
-        None
+        if close > from {
+            count += 1;
+            last = (from, close);
+            first.get_or_insert(last);
+        }
+        Some(TypeArgs { count, first: first.unwrap_or(last), last })
     }
 
     /// allocs.rs's `fixes_allocator` over tokens `from..to`: the first type that fixes its
@@ -3676,7 +4021,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         while k < to {
             if let Some(word) = self.word(self.tok(k)) {
                 // Capability containers leave the allocator to the caller.
-                if matches!(word, "Vec" | "String" | "Box") && self.cap_path_before(k) {
+                if parse_collection_bit(word) != 0 && self.capability_constructor(k) {
                     k += 1;
                     continue;
                 }
@@ -3685,11 +4030,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if word == "String" && !next_open {
                     return Some(Span::new(t.start, t.end));
                 }
-                if let Some(&(_, arity)) = ALLOCATING.iter().find(|(name, _)| *name == word)
-                    && next_open
-                    && let Some(TypeArgs { count, last, .. }) = self.type_args(k + 1, to)
-                    && (count + 1 == arity || (count == arity && self.names_global(last)))
-                {
+                let fixed = next_open && ALLOCATING.iter().any(|&(name, arity)| {
+                    name == word && self.type_args(k + 1, to).is_some_and(|args| {
+                        args.count + 1 == arity || (args.count == arity && self.names_global(args.last))
+                    })
+                });
+                if fixed {
                     let end = self.closing_angle(k + 1, to).map_or(t.end, |c| self.toks[c].end);
                     return Some(Span::new(t.start, end));
                 }
@@ -3704,25 +4050,59 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         to > from && self.is_word(self.tok(to - 1), "Global") && (to - 1 == from || self.colons_before(to - 1))
     }
 
-    fn closing_angle(&self, open: usize, limit: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut j = open;
-        // Bounded: one turn per token up to `limit`.
-        while j < limit {
-            match self.tok(j)?.k {
-                K::P(b'<' | b'(' | b'[') => depth += 1,
-                K::P(b'>') if self.arrow(j) => {}
-                K::P(b'>' | b')' | b']') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(j);
+    /// An unfinished type cannot borrow a closing angle from the next item.
+    /// Keep function pointer types and qualified names inside their generic.
+    fn starts_item_in_angles(&self, i: usize, tok: Tok) -> bool {
+        if tok.after_dot() || tok.after_colons() {
+            return false;
+        }
+        let word = self.str_of(tok);
+        matches!(word, "trait" | "struct" | "enum" | "mod" | "static" | "pub" | "macro")
+            || (word == "impl" && self.token_view().punct(i + 1, b'<'))
+            || (matches!(word, "law" | "fn" | "quotient")
+                && crate::rules::decl_ident(&self.token_view(), i + 1).is_some())
+    }
+
+    /// Pair candidate type angles once for every rule. Ordinary groups isolate
+    /// comparisons from outer types. Only '<' needs a forward link, so reuse
+    /// its vacant delimiter slot and the lexer's stack.
+    fn index_angles(&mut self) using alloc: Alloc<'_> {
+        let Some(first) = self.toks.iter().position(|t| t.k == K::P(b'<')) else { return };
+        for (i, tok) in self.toks.iter().enumerate().skip(first) {
+            match tok.k {
+                K::P(b'<') => self.delim_stack.push(low_u32(i)),
+                K::P(b'>') if !self.after_pipe(i + 1) && !self.arrow(i)
+                    && !self.token_view().pair(i - 1, b'=', b'>') =>
+                {
+                    if let Some(&open) = self.delim_stack.last().filter(|&&pos| pos != NO_MATCH_POS) {
+                        let _ = self.delim_stack.pop();
+                        if let Some(slot) = self.match_pos.get_mut(crate::index(open)) {
+                            *slot = low_u32(i);
+                        }
                     }
                 }
-                _ => {}
+                K::P(b'(' | b'[' | b'{') => self.delim_stack.push(NO_MATCH_POS),
+                // A generic default uses a single '='. The first '=' of
+                // '==' or '=>' invalidates pending angles at this depth.
+                K::P(b'=') if !self.token_view().pair(i, b'=', b'=') && !self.token_view().pair(i, b'=', b'>') => {}
+                K::Ident if matches!(self.delim_stack.last(), None | Some(&NO_MATCH_POS))
+                    || !self.starts_item_in_angles(i, *tok) => {}
+                K::P(b')' | b']' | b'}' | b';' | b'=') | K::Hole | K::Ident => {
+                    while self.delim_stack.last().is_some_and(|&pos| pos != NO_MATCH_POS) {
+                        let _ = self.delim_stack.pop();
+                    }
+                    if matches!(tok.k, K::P(b')' | b']' | b'}')) {
+                        let _ = self.delim_stack.pop();
+                    }
+                }
+                K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Other | K::P(_) => {}
             }
-            j += 1;
         }
-        None
+        self.delim_stack.clear();
+    }
+
+    fn closing_angle(&self, open: usize, limit: usize) -> Option<usize> {
+        crate::rules::scope_track::matching_angle_close(&self.token_view(), open).filter(|&end| end < limit)
     }
 
     /// untyped.rs's `untyped_errors` over tokens `from..to`: per kind (string, str, boxed,
@@ -3741,9 +4121,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             Some(n) if n.k == K::P(b'<') => {
                                 self.type_args(k + 4, to).is_some_and(|args| args.count == 1)
                             }
-                            _ => true,
+                            Some(_) | None => true,
                         },
-                        _ => false,
+                        Some(_) | None => false,
                     };
                     if anyhow && found[3].is_none() {
                         let end = self.tok(k + 3).map_or(self.toks[k].end, |s| s.end);
@@ -3751,15 +4131,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 Some("Result") if matches!(self.tok(k + 1), Some(n) if n.k == K::P(b'<')) => {
-                    if let Some(TypeArgs { count, last, .. }) = self.type_args(k + 1, to)
-                        && count >= 2
-                        && let Some(kind) = self.error_kind(last)
-                        && found[kind].is_none()
-                    {
-                        found[kind] = Some(Span::new(self.toks[last.0].start, self.toks[last.1 - 1].end));
+                    if let Some(args) = self.type_args(k + 1, to).filter(|a| a.count >= 2) {
+                        let (start, end) = args.last;
+                        if let Some(kind) = self.error_kind(args.last) {
+                            found[kind].get_or_insert(Span::new(self.toks[start].start, self.toks[end - 1].end));
+                        }
                     }
                 }
-                _ => {}
+                Some(_) | None => {}
             }
             k += 1;
         }
@@ -3800,8 +4179,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 // Each `+` part's last segment before its `<`.
                 let mut part_end = a + 1;
                 let mut k = a + 1;
-                // Bounded: one turn per token of the first argument.
+                // Only top-level bounds belong to this dyn object. Skip any
+                // generic or grouped arguments of a bound in constant time.
                 while k <= b {
+                    if k < b {
+                        if self.toks[k].k == K::P(b'<') {
+                            k = self.closing_angle(k, b)? + 1;
+                            continue;
+                        }
+                        if let Some(end) = self.closing(k) {
+                            k = end + 1;
+                            continue;
+                        }
+                    }
                     let at_end = k == b || matches!(self.tok(k), Some(t) if t.k == K::P(b'+'));
                     if at_end {
                         let mut seg_end = part_end;
@@ -3839,7 +4229,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         return Some(k);
                     }
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
             }
             k += 1;
         }
@@ -3850,7 +4240,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// is (bare or `self::` for a free one, `Self::` or `self.` for an associated one).
     fn recursion_name(&mut self, i: usize, t: Tok) {
         let Some(&inner) = self.bodies.last() else { return };
-        let f = self.fns[inner as usize];
+        let f = self.fns[crate::index(inner)];
         if f.recursive || f.name.len() != t.end - t.start || f.name.of(self.text) != self.str_of(t) {
             return;
         }
@@ -3861,7 +4251,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Some(Called::Other) | None => false,
         };
         if recursive {
-            self.fns[inner as usize].recursive = true;
+            self.fns[crate::index(inner)].recursive = true;
             if !f.marked {
                 self.push(Template::Recursion, f.name.start, f.name.end, Some(Arg::Span(Span::new(t.start, t.end))));
             }
@@ -3872,26 +4262,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn call_of(&self, i: usize) -> Option<Called> {
         let mut j = i + 1;
         if self.colons_at(j) {
-            if !matches!(self.tok(j + 2), Some(t) if t.k == K::P(b'<')) {
-                return None;
-            }
-            let mut depth = 0usize;
-            let mut k = j + 2;
-            // Bounded: one turn per token to the turbofish's `>`.
-            loop {
-                match self.tok(k)?.k {
-                    K::P(b'<') => depth += 1,
-                    K::P(b'>') => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                if depth == 0 {
-                    break;
-                }
-                k += 1;
-            }
-            j = k + 1;
+            j = crate::rules::scope_track::matching_angle_close(&self.token_view(), j + 2)? + 1;
         }
-        if !matches!(self.tok(j), Some(t) if t.k == K::P(b'(')) {
+        if !matches!(self.tok(j), Some(t) if t.k == K::P(b'('))
+            && !(crate::rules::scope_track::piped_path(&self.token_view(), i)
+                && !self.colons_at(j) && crate::rules::macro_input_end(&self.token_view(), j).is_none())
+        {
             return None;
         }
         let prev = self.back(i, 1);
@@ -3904,16 +4280,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let chained = matches!(self.back(i, 3), Some(t) if t.k == K::P(b'.'));
                 Some(if receiver_self && !chained { Called::SelfMethod } else { Called::Other })
             }
-            _ if self.colons_before(i) => {
-                let longer = self.colons_before(i - 3);
+            Some(_) if self.colons_before(i) => {
+                let longer = i >= 3 && self.colons_before(i - 3);
                 Some(match self.word(self.back(i, 3)) {
                     Some("Self") if !longer => Called::SelfType,
                     Some("self") if !longer => Called::SelfModule,
-                    _ => Called::Other,
+                    Some(_) | None => Called::Other,
                 })
             }
             Some(p) if self.is_word(Some(p), "fn") || p.k == K::P(b'$') => None,
-            _ => Some(Called::Bare),
+            Some(_) | None => Some(Called::Bare),
         }
     }
 
@@ -3924,11 +4300,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn stop(&mut self, i: usize, t: Tok, word_id: u16) {
         let next = self.tok(i + 1);
         let method = self.method(i);
+        if !t.in_attr() && (self.after_pipe(i)
+            || (self.colons_before(i) && matches!(self.word(self.back(i, 3)), Some("Result" | "Option"))))
+            && self.piped_call(i)
+        {
+            let template = if word_id == W_UNWRAP { Template::StopUnwrap } else { Template::StopExpect };
+            self.push(template, t.start, t.end, None);
+            return;
+        }
         match word_id {
             W_UNWRAP if method && matches!(next, Some(n) if n.k == K::P(b'(')) => {
-                if let Some(close) = self.tok(i + 2)
-                    && close.k == K::P(b')')
-                {
+                if let Some(close) = self.tok(i + 2).filter(|c| c.k == K::P(b')')) {
                     self.push(Template::StopUnwrap, t.start, close.end, None);
                 }
             }
@@ -3945,20 +4327,26 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let Some(prev) = self.back(i, 1) else { return };
         let after_expression = match prev.k {
             K::Ident => !NOT_BEFORE_INDEX.contains(&self.str_of(prev)),
-            K::Raw => !NOT_BEFORE_INDEX.contains(&&self.str_of(prev)[2..]),
+            K::Raw => self.str_of(prev).get(2..).is_some_and(|name| !NOT_BEFORE_INDEX.contains(&name)),
             K::Int | K::Float => true,
             K::P(b')' | b']' | b'?') => true,
-            _ => false,
+            K::Life | K::Lit | K::Hole | K::Other | K::P(_) => false,
         };
         if !after_expression {
             return;
         }
         let Some(close) = self.closing(i) else { return };
-        if close == i + 1 || (i + 1..close).any(|k| matches!(self.tok(k), Some(t) if t.k == K::P(b';'))) {
+        if close == i + 1 || self.literal_or_range(i + 1, close) {
             return;
         }
-        if self.literal_or_range(i + 1, close) {
-            return;
+        // A semicolon inside a nested block or repeat expression is not a
+        // separator of this bracket pair. Visit each immediate child once.
+        let mut k = i + 1;
+        while k < close {
+            if self.toks[k].k == K::P(b';') {
+                return;
+            }
+            k = self.closing(k).unwrap_or(k) + 1;
         }
         let (open, end) = (self.toks[i], self.toks[close]);
         self.push(Template::StopIndex, open.start, end.end, None);
@@ -3967,8 +4355,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn literal_or_range(&self, from: usize, to: usize) -> bool {
         let literal = |a: usize, b: usize| b == a || (b == a + 1 && matches!(self.tok(a), Some(t) if t.k == K::Int));
         let mut k = from;
-        // Bounded: one turn per token inside the brackets.
-        while k + 1 < to {
+        // The left endpoint can only be empty or a single integer.
+        while k + 1 < to && k <= from + 1 {
             let (a, b) = (self.toks[k], self.toks[k + 1]);
             if a.k == K::P(b'.') && b.k == K::P(b'.') && a.end == b.start {
                 let mut rest = k + 2;
@@ -3994,95 +4382,31 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             )
     }
 
-    /// The one resolver of a grouped `use` tree's head, for every lint that asks (`ambient`'s
-    /// `std`/`alloc` heads, `sans-io-core`'s IO modules): when token `i` starts an entry of a
-    /// braced group whose `{` follows `<segment>::`, the token of the whole tree's first segment,
-    /// at any depth. `net` in `use core::{fmt, net::IpAddr};` and `alloc` in
-    /// `use core::{fmt::{self, Display}, alloc::{Allocator, Layout}};` give `core`; `io` in
-    /// `use ::std::{self, io::{self, Read}};` gives `std`; `alloc` in
-    /// `use {core::{alloc::Allocator}, alloc::vec::Vec};` gives `core` for the first and `None`
-    /// for the second. `None` when `i` starts no group entry or is a root itself
-    /// (`use {alloc::vec::Vec};`, `use ::{alloc::vec::Vec};`, `f(a, net::x)`, `{ net::x }`).
-    fn use_group_root(&self, i: usize) -> Option<usize> {
-        let mut entry = i;
-        let mut root = None;
-        // Bounded: each turn moves `entry` to the first segment of an enclosing group's prefix,
-        // strictly before it, so toward token 0.
-        while let Some(head) = self.use_group_prefix(entry) {
-            root = Some(head);
-            entry = head;
-        }
-        root
-    }
-
-    /// Whether a segment of the prefix of a `use` group enclosing token `i` is `std` or `bstd`,
-    /// at any depth and at any place in the prefix: `fs` in `use std::{fs}` and `os` in
-    /// `use super::std::{os::unix::net::UnixStream}` or `use bstd::{os::Fd}` are; `net` in
-    /// `use core::{net::IpAddr}` and `os` in `use crate::foo::{os::Target}` are not.
-    fn use_group_through_std(&self, i: usize) -> bool {
-        let mut entry = i;
-        // Bounded: each turn moves `entry` to the first segment of an enclosing group's prefix,
-        // strictly before it, so toward token 0.
-        while let Some(head) = self.use_group_prefix(entry) {
-            let mut seg = head;
-            // Bounded: each turn steps one segment forward, and the prefix ends before `entry`.
-            while seg < entry {
-                let t = self.toks[seg];
-                if t.word() == W_STD || self.str_of(t) == "bstd" {
-                    return true;
-                }
-                if !self.colons_at(seg + 1) {
-                    break;
-                }
-                seg += 3;
-            }
-            entry = head;
-        }
-        false
-    }
-
-    /// One level of [`Pass::use_group_root`]: when token `i` starts an entry of a braced group
-    /// (after its `{` or a `,`), the first segment of the path before the nearest enclosing
-    /// prefixed `{` (`core` for `net` in `core::{fmt, net::IpAddr}`; `a` in `a::b::{..}`).
-    /// Unprefixed braces in between (`use core::{{alloc::X}}`) are passed through.
-    fn use_group_prefix(&self, i: usize) -> Option<usize> {
-        let entry_start = |at: usize| matches!(self.back(at, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b','));
-        if !entry_start(i) {
+    /// Whether this import group has a prefix, and whether it includes std or bstd.
+    /// Inspect only the segments immediately before this brace. Parent groups
+    /// have already resolved their prefixes, even through anonymous subgroups.
+    fn import_prefix(&self, open: usize) -> Option<bool> {
+        if !self.in_use {
             return None;
         }
-        let mut depth = 0usize;
-        let mut j = i;
-        // Bounded: each turn steps `j` back by one token toward 0.
-        while j > 0 {
-            j -= 1;
-            let Some(&tok) = self.toks.get(j) else {
-                break;
-            };
-            match tok.k {
-                K::P(b'}') => depth += 1,
-                K::P(b'{') => {
-                    if depth > 0 {
-                        depth -= 1;
-                    } else {
-                        if self.prefixed_by_segment(j) {
-                            let mut head = j - 3;
-                            // Bounded: each turn moves `head` back by one segment.
-                            while self.prefixed_by_segment(head) {
-                                head -= 3;
-                            }
-                            return Some(head);
-                        }
-                        if !entry_start(j) {
-                            return None;
-                        }
-                    }
-                }
-                K::Ident | K::Raw | K::P(b':' | b',' | b'*') => {}
-                _ if depth > 0 => {}
-                _ => return None,
-            }
+        let mut through_std = self.frames.last().and_then(|frame| frame.import_prefix);
+        let mut at = open;
+        while self.prefixed_by_segment(at) {
+            at -= 3;
+            let word = self.str_of(self.toks[at]);
+            through_std = Some(through_std == Some(true)
+                || matches!(word, "std" | "bstd" | "r#std" | "r#bstd" | "k#std" | "k#bstd"));
         }
-        None
+        through_std
+    }
+
+    /// Only the first segment of an entry inherits the enclosing group's prefix.
+    fn use_group_root(&self, i: usize) -> Option<bool> {
+        if self.in_use && matches!(self.back(i, 1), Some(p) if matches!(p.k, K::P(b'{' | b','))) {
+            self.frames.last()?.import_prefix
+        } else {
+            None
+        }
     }
 
     /// ambient.rs: `std` or `alloc` as a path's first segment, followed by `::` or after the
@@ -4140,11 +4464,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn process_static(&mut self, i: usize, t: Tok, word_id: u16) {
         let next = self.tok(i + 1);
         if word_id == W_THREAD_LOCAL {
-            if let Some(bang) = next
-                && bang.k == K::P(b'!')
-                && !self.method(i)
-                && !self.thread_local_allowed(i + 2)
-            {
+            if let Some(bang) = next.filter(|b| {
+                b.k == K::P(b'!') && !self.method(i) && !self.thread_local_allowed(i + 2)
+            }) {
                 self.push(Template::StaticThreadLocal, t.start, bang.end, None);
             }
             return;
@@ -4154,9 +4476,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if named.is_some_and(|name| crate::allowed::allows(self.scope.statics, name)) {
             return;
         }
-        if let Some(m) = next
-            && self.is_word(next, "mut")
-        {
+        if let Some(m) = next.filter(|_| self.is_word(next, "mut")) {
             self.push(Template::StaticMut, t.start, m.end, None);
             return;
         }
@@ -4175,7 +4495,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     self.push(Template::StaticState, t.start, tok.end, Some(Arg::Span(Span::new(tok.start, tok.end))));
                     return;
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
             }
             j += 1;
         }
@@ -4193,7 +4513,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let name = if self.is_word(self.tok(k + 1), "mut") { self.word(self.tok(k + 2)) } else { self.word(self.tok(k + 1)) };
                 match name {
                     Some(name) if crate::allowed::allows(self.scope.statics, name) => any = true,
-                    _ => return false,
+                    Some(_) | None => return false,
                 }
             }
         }
@@ -4224,7 +4544,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             // is `core::net`; `use std::{fs, net::TcpStream}` is `std::fs` and `std::net`;
             // `use crate::foo::{os::Target}` is the crate's own; `use super::std::{os::..}` is std's).
             let reported = match self.use_group_root(i) {
-                Some(_) => self.use_group_through_std(i),
+                Some(through_std) => through_std,
                 None => {
                     // A bare head is std's only when the file does not make that name its own
                     // (`mod io;`, `use crate::io;`: the scope's `own_heads`, read by `OwnHeads::read`).
@@ -4278,7 +4598,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else if class & WC_PRINT_MACRO != 0 {
             match next {
                 Some(bang) if bang.k == K::P(b'!') && !self.method(i) => (Template::SansIoPrint, bang.end),
-                _ => return,
+                Some(_) | None => return,
             }
         } else {
             return;
@@ -4298,7 +4618,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Some("unix" | "wasi" | "windows") => {
                 self.colons_at(i + 4) && self.word(self.tok(i + 6)) == Some("ffi")
             }
-            _ => false,
+            Some(_) | None => false,
         }
     }
 
@@ -4308,7 +4628,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// [`Pass::reason_end`], has its reason. One whose arguments are not `tried` with one of
     /// D179's three shapes and a `why` that says something, each once and nothing else, is
     /// refused naming the attribute; it still covers what follows, so one mistake is one finding.
-    fn lock_exception(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
+    fn lock_exception(&mut self, i: usize, t: Tok) -> bool {
         let named = matches!(self.tok(i + 1), Some(b) if b.k == K::P(b'['))
             && self.is_word(self.tok(i + 2), "blaze")
             && self.colons_at(i + 3)
@@ -4319,7 +4639,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let open = i + 6;
         let args = match self.tok(open) {
             Some(p) if p.k == K::P(b'(') => self.closing(open),
-            _ => None,
+            Some(_) | None => None,
         };
         let close = match args {
             Some(close) => close,
@@ -4335,8 +4655,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if args.is_none() || !self.lock_reason_well_formed(open, close) {
             self.push(Template::LockBadReason, t.start, bracket.end, None);
         }
-        let end = self.reason_end(close + 2);
-        self.reasons.push(Span::new(t.start, end));
+        if !self.reasoned(t.start) {
+            self.lock_until = self.reason_end(close + 2);
+        }
         true
     }
 
@@ -4361,10 +4682,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 _ => return false,
             }
             j += 3;
-            match self.tok(j) {
-                Some(c) if j < close && c.k == K::P(b',') => j += 1,
-                _ if j == close => {}
-                _ => return false,
+            if j != close {
+                if j > close || !matches!(self.tok(j), Some(c) if c.k == K::P(b',')) {
+                    return false;
+                }
+                j += 1;
             }
         }
         tried && why
@@ -4375,24 +4697,20 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// value), a child item (its hole), the `}` that closes the first brace unless `else`
     /// follows it, or a closing bracket of an enclosing expression; the item's end when none.
     fn reason_end(&self, from: usize) -> u32 {
-        let mut depth = 0usize;
         let mut j = from;
         // Bounded: each turn moves `j` forward, to the last token at most.
         while let Some(t) = self.tok(j) {
             match t.k {
-                K::Hole if depth == 0 => return t.end,
-                K::P(b'{' | b'(' | b'[') => depth += 1,
-                K::P(c @ (b'}' | b')' | b']')) => {
-                    if depth == 0 {
-                        return t.start;
-                    }
-                    depth -= 1;
-                    if c == b'}' && depth == 0 && !self.is_word(self.tok(j + 1), "else") {
-                        return t.end;
+                K::Hole | K::P(b';' | b',') => return t.end,
+                K::P(b'{' | b'(' | b'[') => {
+                    let Some(close) = self.closing(j) else { return t.start };
+                    j = close;
+                    if t.k == K::P(b'{') && !self.is_word(self.tok(j + 1), "else") {
+                        return self.tok(j).map_or(t.start, |last| last.end);
                     }
                 }
-                K::P(b';' | b',') if depth == 0 => return t.end,
-                _ => {}
+                K::P(b'}' | b')' | b']') => return t.start,
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Other | K::P(_) => {}
             }
             j += 1;
         }
@@ -4402,19 +4720,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Byte `pos` is in what a `lock_exception` of this item covers.
     fn reasoned(&self, pos: u32) -> bool {
-        self.reasons.iter().any(|span| span.start <= pos && pos < span.end)
+        pos < self.lock_until
     }
 
     // ---- constant-time ------------------------------------------------------------------
 
     /// Byte `pos` is inside a `#[blaze::constant_time]` / `#![blaze::constant_time]` region.
     fn in_ct_region(&self, pos: u32) -> bool {
-        self.ct_regions.iter().any(|span| span.start <= pos && pos < span.end)
+        pos < self.ct_until
     }
 
     /// Byte `pos` is covered by a valid `#[expect(blaze::constant_time, reason = "..")]`.
     fn in_ct_expect(&self, pos: u32) -> bool {
-        self.ct_expects.iter().any(|span| span.start <= pos && pos < span.end)
+        pos < self.ct_expect_until
     }
 
     /// Skips stacked outer attributes `#[...]` starting at token `from`, returning the first
@@ -4430,36 +4748,21 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         from
     }
 
-    /// The end byte of the innermost `{ ... }` block enclosing token `from`, or the end of the
+    /// The end byte of the innermost `{ ... }` block enclosing the attribute, or the end of the
     /// unit's text when at top level.
-    fn enclosing_block_end(&self, from: usize) -> u32 {
-        let mut depth = 0usize;
-        let mut j = from;
-        // Bounded: one turn per token to the end of `self.toks`.
-        while let Some(tok) = self.tok(j) {
-            match tok.k {
-                K::P(b'{') => depth += 1,
-                K::P(b'}') => {
-                    if depth == 0 {
-                        return tok.end;
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        u32::try_from(self.text.len()).unwrap_or(u32::MAX)
+    fn enclosing_block_end(&self) -> u32 {
+        self.enclosing_brace_end().and_then(|at| self.tok(at))
+            .map_or(low_u32(self.text.len()), |close| close.end)
     }
 
     /// Recognizes `#[blaze::constant_time]`, `#![blaze::constant_time]`, and
     /// `#[expect(blaze::constant_time, reason = "..")]` / `#![expect(..)]`.
-    fn constant_time_attr(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
-        let (inner, open_bracket) = match (self.tok(i + 1), self.tok(i + 2)) {
-            (Some(b), _) if b.k == K::P(b'[') => (false, i + 1),
-            (Some(bang), Some(b)) if bang.k == K::P(b'!') && b.k == K::P(b'[') => (true, i + 2),
-            _ => return false,
-        };
+    fn constant_time_attr(&mut self, i: usize) -> bool {
+        let inner = matches!(self.tok(i + 1), Some(bang) if bang.k == K::P(b'!'));
+        let open_bracket = if inner { i + 2 } else { i + 1 };
+        if !matches!(self.tok(open_bracket), Some(b) if b.k == K::P(b'[')) {
+            return false;
+        }
         let head = open_bracket + 1;
         // `#[blaze::constant_time]` / `#![blaze::constant_time]`.
         if self.is_word(self.tok(head), "blaze")
@@ -4469,12 +4772,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         {
             let after = head + 5;
             let end = if inner {
-                self.enclosing_block_end(after)
+                self.enclosing_block_end()
             } else {
-                let target = self.skip_outer_attrs(after);
-                self.reason_end(target)
+                self.attr_target_end(after)
             };
-            self.ct_regions.push(Span::new(t.start, end));
+            self.ct_until = self.ct_until.max(end);
             return true;
         }
         // `#[expect(blaze::constant_time, reason = "..")]` / `#![expect(..)]`.
@@ -4491,12 +4793,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             let after = close_paren + 2;
             let end = if inner {
-                self.enclosing_block_end(after)
+                self.enclosing_block_end()
             } else {
-                let target = self.skip_outer_attrs(after);
-                self.reason_end(target)
+                self.attr_target_end(after)
             };
-            self.ct_expects.push(Span::new(t.start, end));
+            self.ct_expect_until = self.ct_expect_until.max(end);
             return true;
         }
         false
@@ -4506,43 +4807,24 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// and include a non-empty `reason = "<text>"` at depth 1.
     fn ct_expect_well_formed(&self, open: usize, close: usize) -> bool {
         let mut has_lint = false;
-        let mut has_reason = false;
-        let mut depth = 0usize;
         let mut j = open + 1;
-        // Bounded: each turn advances `j` by at least one token up to `close`.
+        // Consume whole comma-separated paths, then a single final reason.
+        // A suffix of another tool's path cannot grant this exemption.
         while j < close {
-            let Some(tok) = self.tok(j) else { break };
-            match tok.k {
-                K::P(b'(' | b'[' | b'{') => {
-                    depth += 1;
-                    j += 1;
-                }
-                K::P(b')' | b']' | b'}') => {
-                    depth = depth.saturating_sub(1);
-                    j += 1;
-                }
-                K::Ident if depth == 0 => {
-                    let w = self.str_of(tok);
-                    if w == "blaze"
-                        && self.colons_at(j + 1)
-                        && self.is_word(self.tok(j + 3), "constant_time")
-                    {
-                        has_lint = true;
-                        j += 4;
-                    } else if w == "reason"
-                        && matches!(self.tok(j + 1), Some(eq) if eq.k == K::P(b'='))
-                        && matches!(self.tok(j + 2), Some(lit) if lit.k == K::Lit && says_something(self.str_of(lit)))
-                    {
-                        has_reason = true;
-                        j += 3;
-                    } else {
-                        j += 1;
-                    }
-                }
-                _ => j += 1,
+            let Some(word) = self.word(self.tok(j)) else { return false };
+            if word == "reason" && matches!(self.tok(j + 1), Some(eq) if eq.k == K::P(b'=')) {
+                return has_lint
+                    && matches!(self.tok(j + 2), Some(lit) if lit.k == K::Lit && says_something(self.str_of(lit)))
+                    && (j + 3 == close || (j + 4 == close && self.toks[j + 3].k == K::P(b',')));
             }
+            let Some(last) = self.path_end(j) else { return false };
+            has_lint |= word == "blaze" && last == j + 3 && self.is_word(self.tok(last), "constant_time");
+            if last + 1 >= close || self.toks[last + 1].k != K::P(b',') {
+                return false;
+            }
+            j = last + 2;
         }
-        has_lint && has_reason
+        false
     }
 
     /// In a constant-time scope, flags `/` (`/=`) and `%` (`%=`) as variable-latency timing
@@ -4553,7 +4835,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         let end = match self.tok(i + 1) {
             Some(next) if next.k == K::P(b'=') && next.start == t.end => next.end,
-            _ => t.end,
+            Some(_) | None => t.end,
         };
         self.push(Template::ConstantTimeDiv, t.start, end, None);
     }
@@ -4563,7 +4845,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// no reason over it, here or on an ancestor item ([`crate::Scope::lock_reason`]), it is
     /// one finding over the path. `Self::new` inside the type's own impl is not seen (the rule
     /// says less, never more).
-    fn lock_ctor(&mut self, i: usize, t: Tok, w: &str) {
+    fn lock_ctor(&mut self, i: usize, t: Tok, w: &str) using alloc: Alloc<'_> {
         if self.in_use || self.method(i) || (self.colons_before(i) && !self.lock_path_head(i)) || !self.colons_at(i + 1) {
             return;
         }
@@ -4595,11 +4877,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && lit.k == K::Lit
                     && matches!(after.k, K::P(b',' | b')'))
                     && self.str_of(lit).len() >= 2
-                    && self.str_of(lit).starts_with('"') =>
+                    && self.str_of(lit).starts_with('"')
+                    && self.str_of(lit).ends_with('"') =>
             {
                 Some(Arg::Span(Span::new(lit.start + 1, lit.end - 1)))
             }
-            _ => None,
+            (Some(_), Some(_), Some(_)) | (None, _, _) | (_, None, _) | (_, _, None) => None,
         };
         self.push(Template::LockNoReason, t.start, ctor.end, name);
     }
@@ -4621,9 +4904,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if !opens {
             return;
         }
-        let context = self.scope.context;
-        let after = context.safety_after.then_some(Mark::Safety);
-        if self.look(t.start as usize, safety_mark, context.safety_above, after).is_none() {
+        let context = self.line_context(t.start);
+        if !context.safety_after && (context.safety_above.dist == 0 || context.safety_above.mark != Mark::Safety) {
             self.push(Template::UnsafeNoComment, t.start, t.end, None);
         }
     }
@@ -4636,7 +4918,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let is_item_or_block = match next {
             Some(n) if n.k == K::P(b'{') => true,
             Some(n) if n.k == K::Ident => matches!(n.word(), W_FN | W_IMPL | W_TRAIT | W_EXTERN),
-            _ => false,
+            Some(_) | None => false,
         };
         let is_attr = matches!(next, Some(n) if n.k == K::P(b'('))
             && matches!(self.back(i, 1), Some(b) if b.k == K::P(b'['))
@@ -4656,7 +4938,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let is_item_or_block = match next {
             Some(n) if n.k == K::P(b'{') => true,
             Some(n) if n.k == K::Ident => matches!(n.word(), W_FN | W_IMPL | W_TRAIT | W_EXTERN),
-            _ => false,
+            Some(_) | None => false,
         };
         let is_attr = matches!(next, Some(n) if n.k == K::P(b'('))
             && matches!(self.back(i, 1), Some(b) if b.k == K::P(b'['))
@@ -4678,7 +4960,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let is_block = match next {
             Some(n) if n.k == K::P(b'{') => true,
             Some(n) if n.k == K::Lit => matches!(self.tok(i + 2), Some(b) if b.k == K::P(b'{')),
-            _ => false,
+            Some(_) | None => false,
         };
         if is_block {
             self.push(Template::UnsafeDisallowed, t.start, t.end, None);
@@ -4689,18 +4971,18 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Byte `pos` is covered by a local `#[blaze::proof(..)]` or `#[blaze::trust(unsafe, reason = "..")]`.
     fn in_proof_region(&self, pos: u32) -> bool {
-        self.proof_regions.iter().any(|r| r.span.start <= pos && pos < r.span.end)
+        pos < self.proof_until
     }
 
     /// Byte `pos` is covered by a local `#[blaze::trust(unsafe, reason = "..")]` boundary.
     fn in_trust_region(&self, pos: u32) -> bool {
-        self.proof_regions.iter().any(|r| r.is_trust && r.span.start <= pos && pos < r.span.end)
+        pos < self.trust_until
     }
 
     /// True iff the innermost enclosing function carries a `requires`/`ensures` or `where`
     /// refinement contract on its signature.
     fn enclosing_fn_has_contract(&self) -> bool {
-        self.bodies.last().is_some_and(|&idx| self.fns[idx as usize].has_contract)
+        self.bodies.last().is_some_and(|&idx| self.fns[crate::index(idx)].has_contract)
     }
 
     /// Recognizes local outer `#[blaze::proof(<non-empty>)]` and
@@ -4711,7 +4993,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// intentionally ignored here: it grants crate-level `WorkspaceUnsafe` permission only,
     /// while each `unsafe` block must still be machine-proved or locally marked as a trust
     /// boundary.
-    fn unsafe_proven_attr(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
+    fn unsafe_proven_attr(&mut self, i: usize) -> bool {
         if !matches!(self.tok(i + 1), Some(b) if b.k == K::P(b'['))
             || !self.is_word(self.tok(i + 2), "blaze")
             || !self.colons_at(i + 3)
@@ -4731,13 +5013,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return false;
         }
         let (valid, is_trust) = match self.str_of(name_tok) {
-            "proof" => (close_paren > open + 1, false),
+            "proof" => (close_paren > open + 1 && self.predicate_starts_at(open + 1), false),
             "trust" => (self.trust_unsafe_well_formed(open, close_paren), true),
             _ => return false,
         };
         if valid {
             let end = self.attr_target_end(close_paren + 2);
-            self.proof_regions.push(ProofRegion { span: Span::new(t.start, end), is_trust });
+            self.proof_until = self.proof_until.max(end);
+            if is_trust {
+                self.trust_until = self.trust_until.max(end);
+            }
         }
         true
     }
@@ -4771,10 +5056,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 _ => return false,
             }
-            match self.tok(j) {
-                Some(c) if j < close && c.k == K::P(b',') => j += 1,
-                _ if j == close => {}
-                _ => return false,
+            if j != close {
+                if j > close || !matches!(self.tok(j), Some(c) if c.k == K::P(b',')) {
+                    return false;
+                }
+                j += 1;
             }
         }
         has_unsafe && has_reason
@@ -4782,44 +5068,41 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// The end byte of the block, statement, or item covered by an outer attribute whose `]` ends
     /// just before token `after_attr`.
-    fn attr_target_end(&self, after_attr: usize) -> u32 {
+    fn attr_target_end(&mut self, after_attr: usize) -> u32 {
+        // Only top-level attribute heads reach this helper, in token order.
+        if let Some((target, end)) = self.attr_cache {
+            if after_attr <= target {
+                return end;
+            }
+        }
         let target = self.skip_outer_attrs(after_attr);
+        let end = self.target_end(target);
+        self.attr_cache = Some((target, end));
+        end
+    }
+
+    fn target_end(&self, target: usize) -> u32 {
         let eof = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
-        if let Some(first) = self.tok(target)
-            && first.k == K::Ident
-            && matches!(self.str_of(first), "let" | "return")
-        {
-            let mut depth = 0usize;
+        if matches!(self.word(self.tok(target)), Some("let" | "return")) {
             let mut j = target + 1;
-            // Bounded: each turn advances `j` by one token to the end of `self.toks`.
+            // Nested annotated statements have their own walk. Jump over their groups.
             while let Some(tok) = self.tok(j) {
                 match tok.k {
-                    K::P(b'{' | b'(' | b'[') => depth += 1,
-                    K::P(b'}' | b')' | b']') => {
-                        if depth == 0 {
-                            return tok.start;
-                        }
-                        depth -= 1;
+                    K::P(b'{' | b'(' | b'[') => {
+                        let Some(close) = self.closing(j) else { return tok.start };
+                        j = close;
                     }
-                    K::P(b';') if depth == 0 => return tok.end,
-                    _ => {}
+                    K::P(b'}' | b')' | b']') => return tok.start,
+                    K::P(b';') => return tok.end,
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
                 }
                 j += 1;
             }
             return eof;
         }
-        if let Some(fn_at) = self.fn_after_qualifiers(target)
-            && let Some(end_tok) = self.fn_body_or_semi(fn_at)
-        {
-            return match self.tok(end_tok) {
-                Some(tok) if tok.k == K::P(b';') => tok.end,
-                Some(_) => self.closing(end_tok).and_then(|c| self.tok(c)).map_or(eof, |c| c.end),
-                None => eof,
-            };
-        }
-        if let Some(impl_at) = self.impl_after_qualifiers(target)
-            && let Some(end_tok) = self.impl_body_or_semi(impl_at)
-        {
+        let item_end = self.fn_after_qualifiers(target).and_then(|f| self.fn_body_or_semi(f))
+            .or_else(|| self.impl_after_qualifiers(target).and_then(|i| self.impl_body_or_semi(i)));
+        if let Some(end_tok) = item_end {
             return match self.tok(end_tok) {
                 Some(tok) if tok.k == K::P(b';') => tok.end,
                 Some(_) => self.closing(end_tok).and_then(|c| self.tok(c)).map_or(eof, |c| c.end),
@@ -4860,7 +5143,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match tok.k {
                 K::P(b';') if depth == 0 => return Some(j),
                 K::P(b'{') if depth == 0 => {
-                    if self.is_word(self.back(j, 1), "const") {
+                    if self.signature_group(j) {
                         depth += 1;
                     } else {
                         return Some(j);
@@ -4868,15 +5151,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 K::P(b'(' | b'[' | b'{') => depth += 1,
                 K::P(b')' | b']' | b'}') => depth = depth.checked_sub(1)?,
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
             }
             j += 1;
         }
         None
     }
 
-    /// If token `from` starts a `fn` item (possibly preceded by `pub`, `pub(...)`, `default`,
-    /// `const`, `async`, `unsafe`, `extern "..."`), returns the token index of `fn`.
+    /// If `from` starts a function item, skip visibility, modifiers and ABI to find `fn`.
     fn fn_after_qualifiers(&self, from: usize) -> Option<usize> {
         let mut j = from;
         let mut steps = 0usize;
@@ -4895,7 +5177,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         j = self.closing(j)? + 1;
                     }
                 }
-                "default" | "const" | "async" | "unsafe" => j += 1,
+                word if is_fn_modifier(word) => j += 1,
                 "extern" => {
                     j += 1;
                     if matches!(self.tok(j), Some(lit) if lit.k == K::Lit) {
@@ -4915,24 +5197,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             j += 1;
         }
         if matches!(self.tok(j), Some(tok) if tok.k == K::P(b'<')) {
-            let mut gdepth = 1usize;
-            j += 1;
-            // Bounded: each turn advances `j` by one token.
-            while let Some(tok) = self.tok(j) {
-                match tok.k {
-                    K::P(b'<' | b'(' | b'[' | b'{') => gdepth += 1,
-                    K::P(b'>') if self.arrow(j) => {}
-                    K::P(b'>' | b')' | b']' | b'}') => {
-                        gdepth = gdepth.checked_sub(1)?;
-                        if gdepth == 0 {
-                            j += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
+            j = crate::rules::scope_track::matching_angle_close(&self.token_view(), j)? + 1;
         }
         if !matches!(self.tok(j), Some(tok) if tok.k == K::P(b'(')) {
             return None;
@@ -4940,35 +5205,37 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         Some((j, self.closing(j)?))
     }
 
-    /// The token index immediately after the parameter list `(...)` of the `fn` at `fn_at`.
-    fn fn_after_params(&self, fn_at: usize) -> Option<usize> {
-        let (_, close) = self.fn_param_parens(fn_at)?;
-        Some(close + 1)
+    /// The body or declaration terminator, skipping grouped capabilities,
+    /// const predicates and comparison operators in contract clauses.
+    fn fn_body_or_semi(&self, fn_at: usize) -> Option<usize> {
+        let (_, right) = self.fn_param_parens(fn_at)?;
+        self.fn_tail_end(right + 1)
     }
 
-    /// The `{` opening the body (or `;` ending a declaration) of the `fn` at token `fn_at`,
-    /// passing over `where const { ... }` and `requires`/`ensures` comparisons (`<`, `>`).
-    fn fn_body_or_semi(&self, fn_at: usize) -> Option<usize> {
-        let mut j = self.fn_after_params(fn_at)?;
-        let mut depth = 0usize;
-        // Bounded: each turn advances `j` by one token.
-        while let Some(tok) = self.tok(j) {
-            match tok.k {
-                K::P(b';') if depth == 0 => return Some(j),
-                K::P(b'{') if depth == 0 => {
-                    if self.is_word(self.back(j, 1), "const") {
-                        depth += 1;
-                    } else {
-                        return Some(j);
-                    }
-                }
-                K::P(b'(' | b'[' | b'{') => depth += 1,
-                K::P(b')' | b']' | b'}') => depth = depth.checked_sub(1)?,
-                _ => {}
-            }
-            j += 1;
+    fn fn_tail_end(&self, from: usize) -> Option<usize> {
+        crate::rules::item_terminator(&self.token_view(), from, true)
+    }
+
+    /// A contextual clause word must follow a complete type or parameter list.
+    /// A path segment, pointer target or trait name is not a clause.
+    fn after_signature_type(&self, at: usize) -> bool {
+        let Some(prev) = self.back(at, 1) else { return false };
+        match prev.k {
+            K::Ident => !matches!(self.str_of(prev), "impl" | "dyn" | "mut" | "const" | "as" | "where" | "ensures"),
+            K::Raw | K::P(b')' | b']' | b'}' | b'!') => true,
+            K::P(b'>') => !self.arrow(at - 1),
+            K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => false,
         }
-        None
+    }
+
+    fn predicate_starts_at(&self, at: usize) -> bool {
+        let Some(first) = self.tok(at) else { return false };
+        match first.k {
+            K::P(b'(') => self.closing(at).is_some_and(|end| end > at + 1),
+            K::P(b',' | b';' | b')' | b']' | b'}' | b':' | b'>' | b'=' | b'+') => false,
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) => true,
+            K::Hole | K::Other => false,
+        }
     }
 
     /// True iff any parameter inside `(open_paren + 1)..close_paren` carries an inline
@@ -4981,14 +5248,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         while j < close_paren {
             let Some(tok) = self.tok(j) else { break };
             match tok.k {
-                K::P(b'(' | b'[' | b'{') => depth += 1,
-                K::P(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
-                K::P(b':') if depth == 0 && !self.colons_at(j) => in_type = true,
+                K::P(b'(' | b'[' | b'{') => {
+                    let Some(end) = self.closing(j) else { return false };
+                    j = end;
+                }
+                K::P(b'<') => depth += 1,
+                K::P(b'>') if !self.arrow(j) => depth = depth.saturating_sub(1),
+                K::P(b':') if depth == 0 && !self.colons_at(j) && !self.colons_before(j + 1) => in_type = true,
                 K::P(b',') if depth == 0 => in_type = false,
-                K::Ident if depth == 0 && in_type && matches!(self.str_of(tok), "where" | "is") => {
+                K::Ident if depth == 0 && in_type && matches!(self.str_of(tok), "where" | "is")
+                    && self.after_signature_type(j) && self.predicate_starts_at(j + 1) => {
                     return true;
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
             }
             j += 1;
         }
@@ -5025,8 +5297,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     break;
                 }
                 K::P(b'{') if depth == 0 => {
-                    if self.is_word(self.back(j, 1), "const") {
-                        return true;
+                    if where_start.is_some() && self.is_word(self.back(j, 1), "const") {
+                        return self.closing(j).is_some_and(|end| end > j + 1);
+                    }
+                    if self.signature_group(j) {
+                        let Some(close) = self.closing(j) else { return false };
+                        j = close + 1;
+                        continue;
                     }
                     body_open = Some(j);
                     break;
@@ -5037,18 +5314,26 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     depth = next_depth;
                 }
                 K::Ident if depth == 0 => match self.str_of(tok) {
-                    "requires" => return true,
-                    "ensures" if accept_ensures => return true,
+                    "requires" | "ensures" if self.after_signature_type(j)
+                        && !matches!(self.tok(j + 1), Some(t) if t.k == K::P(b'{'))
+                        && self.predicate_starts_at(j + 1) => {
+                        if accept_ensures || self.str_of(tok) == "requires" {
+                            return true;
+                        }
+                        // The postcondition expression may itself call a function named requires.
+                        body_open = Some(j);
+                        break;
+                    }
                     "where" => where_start = Some(j + 1),
                     _ => {}
                 },
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
             }
             j += 1;
         }
         match (where_start, body_open) {
             (Some(ws), Some(end)) => self.where_has_refinement(ws, end),
-            _ => false,
+            (None, _) | (Some(_), None) => false,
         }
     }
 
@@ -5074,16 +5359,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                         seen_colon = true;
                     }
-                    K::P(b'<') if paren_depth == 0 => {
-                        if seen_colon || self.is_generic_angle_in_where(j, to) {
-                            angle_depth += 1;
-                        }
-                    }
+                    // A comparison before any single colon is itself a refinement.
+                    // Counting '<' as an opener also covers nested type arguments
+                    // without scanning to the matching '>' at every depth.
+                    K::P(b'<') if paren_depth == 0 => angle_depth += 1,
                     K::P(b'>') if paren_depth == 0 && angle_depth > 0 && !self.arrow(j) => {
                         angle_depth -= 1;
                     }
                     K::P(b',') if paren_depth == 0 && angle_depth == 0 => break,
-                    _ => {}
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other | K::P(_) => {}
                 }
                 j += 1;
             }
@@ -5093,34 +5377,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if j < to {
                 j += 1;
             }
-        }
-        false
-    }
-
-    /// True iff `<` at `open` (before `:` in a `where` predicate) opens generic type/lifetime
-    /// arguments (`for<'a>`, `Vec<A, B>:`, `<T as Tr>::Item:`) rather than a `<` comparison.
-    fn is_generic_angle_in_where(&self, open: usize, to: usize) -> bool {
-        if self.is_word(self.back(open, 1), "for") {
-            return true;
-        }
-        let mut depth = 1usize;
-        let mut j = open + 1;
-        // Bounded: each turn advances `j` by one token up to `to`.
-        while j < to {
-            let Some(tok) = self.tok(j) else { return false };
-            match tok.k {
-                K::P(b'<' | b'(' | b'[' | b'{') => depth += 1,
-                K::P(b'>') if self.arrow(j) => {}
-                K::P(b'>' | b')' | b']' | b'}') => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return tok.k == K::P(b'>')
-                            && matches!(self.tok(j + 1), Some(next) if next.k == K::P(b':'));
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
         }
         false
     }
@@ -5156,9 +5412,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 Some(n2) if n2.k == K::Ident && n2.word() == W_FN => Some(i + 2),
                 Some(n2) if n2.k == K::Lit => match self.tok(i + 3) {
                     Some(n3) if n3.k == K::Ident && n3.word() == W_FN => Some(i + 3),
-                    _ => None,
+                    Some(_) | None => None,
                 },
-                _ => None,
+                Some(_) | None => None,
             }
         } else {
             None
@@ -5168,7 +5424,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if !matches!(self.tok(fn_at + 1), Some(name) if matches!(name.k, K::Ident | K::Raw)) {
                 return;
             }
-            if self.scope.unsafe_proven
+            if self.scope.marks.has(crate::rules::INHERITED_LOCAL_TRUST)
                 || self.in_trust_region(t.start)
                 || self.fn_has_requires_contract(fn_at)
             {
@@ -5195,9 +5451,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if variant.k != K::Ident || variant.word() != W_SEQCST {
             return;
         }
-        let context = self.scope.context;
-        let after = context.seqcst_after.then_some(Mark::SeqCst);
-        if self.look(t.start as usize, seqcst_mark, context.seqcst_above, after).is_none() {
+        let context = self.line_context(t.start);
+        if !context.seqcst_after && (context.seqcst_above.dist == 0 || context.seqcst_above.mark != Mark::SeqCst) {
             self.push(Template::SeqCstUnexplained, t.start, variant.end, None);
         }
     }
@@ -5212,8 +5467,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         match t.k {
             K::Ident => {
                 let w = t.word();
-                if (w as usize) < SEQ_WORD_COUNT {
-                    (w as u8, 1)
+                if usize::from(w) < SEQ_WORD_COUNT {
+                    (w.to_le_bytes()[0], 1)
                 } else {
                     (OTHER, 1)
                 }
@@ -5226,10 +5481,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             K::P(b')') => (CLOSE, 1),
             K::P(b'!') => (BANG, 1),
             K::P(b'{') => (BRACE, 1),
-            K::P(b'|') => (BAR, 1),
+            K::P(b'|') if !joined(b'>') => (BAR, 1),
             K::P(b'<') => (LT, 1),
             // A hole is here too: no sequence matches across a child item.
-            _ => (OTHER, 1),
+            K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => (OTHER, 1),
         }
     }
 
@@ -5245,11 +5500,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         wave1: &mut crate::wave1::Stream<'_, '_>,
     ) {
         SEQ_DFA.for_each_match(state, |seq| {
-            let row = seq as usize;
+            let row = usize::from(seq);
             if WAVE1 {
                 wave1.sequence(crate::sequences::WAVE1_SEQUENCE_MASK[row], last);
             }
-            let first = last + 1 - SEQ_TOK_LEN[row] as usize;
+            let first = last + 1 - usize::from(SEQ_TOK_LEN[row]);
             let template = SEQS[row].template;
             let covered = first == *std_table_at
                 && matches!(template, Template::ReadHashSeed | Template::HasherDefault);
@@ -5259,6 +5514,108 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         });
     }
 
+    /// Probe the existing call rows without changing the streaming DFA. For
+    /// `x |> to_vec`, the `>` takes the place of the method dot. For bare
+    /// `x |> Box::new`, supply only the missing call opener. Both cuts discard
+    /// that synthetic opener, even at EOF.
+    fn pipe_sequence(&mut self, i: usize, t: Tok, state: u16) {
+        let method = self.after_pipe(i);
+        if !method && (state == 0 || self.tok(i + 1).is_some_and(|n| n.k == K::P(b'('))) {
+            return;
+        }
+        let prefix = if method {
+            let [symbol, _] = t.word().to_le_bytes();
+            SEQ_DFA.step(SEQ_DFA.root_of_sym(DOT), symbol)
+        } else {
+            state
+        };
+        if prefix == 0 {
+            return;
+        }
+        let call = SEQ_DFA.step(prefix, OPEN);
+        if call == 0 || !SEQ_DFA.has_match(call) {
+            return;
+        }
+        SEQ_DFA.for_each_match(call, |id| {
+            let row = usize::from(id);
+            let Some(seq) = SEQS.get(row) else { return };
+            if !matches!((method, seq.template, seq.cut),
+                (true, Template::HeapMethod, Cut::Inner)
+                | (false, Template::HeapConstructor | Template::BlockingOnPool, Cut::DropLast))
+                || !self.piped_call(i)
+            {
+                return;
+            }
+            let Some(&len) = SEQ_TOK_LEN.get(row) else { return };
+            if let Some(first) = (i + 2).checked_sub(usize::from(len)) {
+                self.on_sequence(row, first, i + 1);
+            }
+        });
+    }
+
+    /// Local imports are in scope even before their declaration. Skip nested groups by
+    /// delimiter index so each token belongs to a single scope, regardless of nesting.
+    fn enter_import_scope(&mut self, mut i: usize, end: usize, module: bool) {
+        // Whole files see direct imports here, including ones after a function.
+        // Outlined imports become holes and arrive through ModuleBindings instead.
+        let read_digest = matches!(self.innermost(), Block::File | Block::Module)
+            && (module || !self.scope.has_digest_context)
+            && (self.has_holes || self.rules.runs(Rule::LossyIoInDigest));
+        // An inline module without imports still resets the parent's bindings.
+        if self.saw & SAW_USE == 0 && !read_digest {
+            if module {
+                self.cap_types = 0;
+            }
+            return;
+        }
+        let mut imports = ScopeImports::default();
+        while i < end {
+            let t = self.toks[i];
+            // An unterminated group owns the remainder of the input. Each
+            // successive unclosed brace must not rescan the entire suffix.
+            if matches!(t.k, K::P(b'(' | b'[' | b'{')) && self.closing(i).is_none() {
+                break;
+            }
+            if t.k == K::P(b'#') && self.tok(i + 1).is_some_and(|open| open.k == K::P(b'[')) {
+                if let Some(close) = self.closing(i + 1) {
+                    if self.test_attribute(i + 2, close, false).is_some() {
+                        let stop = self.item_end(close + 1);
+                        while i < end && self.toks[i].start < stop {
+                            i = self.closing(i).unwrap_or(i) + 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if t.word() == W_USE && !t.in_attr() && !t.after_dot() && !t.after_colons()
+                && !self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'))
+            {
+                imports.read_use(&self.text[crate::index(t.end)..]);
+            } else if read_digest && t.word() == W_EXTERN && !t.in_attr()
+                && self.tok(i + 1).is_some_and(|next| next.word() == W_CRATE)
+            {
+                imports.read_extern(&self.text[crate::index(t.end)..]);
+            }
+            i = self.closing(i).unwrap_or(i) + 1;
+        }
+        self.cap_types = imports.resolve(self.cap_types, module);
+        if read_digest {
+            self.scope.has_digest_context = imports.digest_context(self.scope.has_digest_context, module);
+        }
+    }
+
+    fn capability_constructor(&self, first: usize) -> bool {
+        let head = crate::rules::scope_track::path_start(&self.token_view(), first);
+        let Some(root_tok) = self.tok(head) else { return false };
+        let root = self.str_of(root_tok);
+        if head != first {
+            return matches!(root, "blaze_own" | "bstd" | "blaze_hash")
+                || (root == "cap" && first == head + 3
+                    && cap_exports(self.cap_types) & parse_collection_bit(self.str_of(self.toks[first])) != 0);
+        }
+        !self.colons_before(first) && self.cap_types & parse_collection_bit(root) != 0
+    }
+
     /// Sequence `row` matched from token `first` to token `last`: its guard read, its finding
     /// pushed when its rule runs. Whether it was pushed.
     fn on_sequence(&mut self, row: usize, first: usize, last: usize) -> bool {
@@ -5266,9 +5623,23 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if !self.rules.runs(seq.template.rule()) {
             return false;
         }
+        if matches!(seq.template.rule(), Rule::AmbientHeap | Rule::BlockingOnPool)
+            && self.tok(first).is_some_and(|t| t.in_comptime() || t.in_attr())
+        {
+            return false;
+        }
+        if seq.template == Template::RawSync
+            && self.is_word(self.tok(first), "sync")
+            && self.colons_before(first)
+            && self.is_word(self.back(first, 3), "bstd")
+            && matches!(self.word(self.tok(last)), Some("RwLock" | "Barrier"))
+        {
+            return false;
+        }
         self.cost.add(seq.template.rule());
         let pass = match seq.guard {
             Guard::None => true,
+            Guard::GlobalHeap => !self.capability_constructor(first),
             Guard::NotMethod => !self.method(first) && !self.is_word(self.back(first, 1), "fn"),
             Guard::Unbounded => self.unbounded(last),
         };
@@ -5285,16 +5656,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let (a, b) = (self.toks[from], self.toks[to]);
         let arg = match seq.arg {
             ArgOf::None => None,
-            ArgOf::Row => Some(Arg::Int(row as u32)),
+            ArgOf::Row => Some(Arg::Int(low_u32(row))),
             ArgOf::FirstToken => {
                 let head = self.toks[first];
                 Some(Arg::Span(Span::new(head.start, head.end)))
             }
         };
-        let plan = match seq.template {
-            Template::UndoneDbg => self.dbg_fix(first),
-            _ => Plan::None,
-        };
+        let plan = if seq.template == Template::UndoneDbg { self.dbg_fix(first) } else { Plan::None };
         self.push_cand(Cand { template: seq.template, range: Span::new(a.start, b.end), arg, plan });
         true
     }
@@ -5303,13 +5671,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// `break`, `return` or `?`; a child item, a hole, is not read). A `break` of an inner loop
     /// or a `return` in a closure counts too: text cannot tell them apart, so the rule says less,
     /// never more. A brace that never closes in this item reports nothing.
-    fn unbounded(&self, brace: usize) -> bool {
+    fn unbounded(&mut self, brace: usize) -> bool {
         let Some(close) = self.closing(brace) else { return false };
-        // Bounded: one turn per token of the loop's body.
-        !(brace + 1..close).any(|k| {
-            let t = self.toks[k];
-            t.k == K::P(b'?') || (t.k == K::Ident && matches!(t.word(), W_BREAK | W_RETURN))
-        })
+        // Openers arrive in order. Nested loops share the prefix already
+        // searched, stopping at the first possible exit or a closing brace.
+        self.exit_cursor = self.exit_cursor.max(brace + 1);
+        while self.exit_cursor < close {
+            let t = self.toks[self.exit_cursor];
+            if t.k == K::P(b'?') || (t.k == K::Ident && matches!(t.word(), W_BREAK | W_RETURN)) {
+                return false;
+            }
+            self.exit_cursor += 1;
+        }
+        true
     }
 
     /// The fix of `dbg!(..)` whose `dbg` is token `at`: the four tokens `dbg`, `!`, `(`, `)`
@@ -5375,7 +5749,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     k = shut;
                 }
                 K::P(b'?') => value = true,
-                _ => return false,
+                K::P(_) | K::Int | K::Float | K::Lit | K::Life | K::Hole | K::Other => return false,
             }
             k += 1;
         }
@@ -5391,7 +5765,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// one only blaze-own has (`insert_many`, `try_insert_many`) and the receiver is unknown.
     /// Not reported otherwise: `insert`, `remove`, `contains` and `position` are also std's
     /// maps', sets', slices' and iterators'.
-    fn renamed(&mut self, i: usize, t: Tok, w: &str) {
+    fn renamed(&mut self, i: usize, t: Tok, w: &str, handles: &HandleIndex<'u>) {
         let Some(open) = self.tok(i + 1) else { return };
         if open.k != K::P(b'(') {
             return;
@@ -5401,10 +5775,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 Some(name) if !matches!(self.back(i, 3), Some(b) if b.k == K::P(b'.')) => {
                     // The bindings of the innermost open function's body before the call: the
                     // same tokens whether the function is linted alone or in its file.
-                    let body = self.bodies.last().map(|f| self.fns[*f as usize].at as usize);
-                    body.and_then(|from| self.owner_of_local(name, from, i))
+                    let body = self.bodies.last().map(|f| crate::index(self.fns[crate::index(*f)].at));
+                    body.and_then(|from| handles.owners.get(&(from, name)).copied().flatten())
                 }
-                _ => None,
+                Some(_) | None => None,
             }
         } else if self.colons_before(i) {
             i.checked_sub(3).and_then(|k| self.owner_of_path_end(k))
@@ -5434,69 +5808,60 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.push_cand(Cand {
                     template: Template::RenamedFixed,
                     range: Span::new(t.start, t.end),
-                    arg: Some(Arg::Int(row as u32)),
-                    plan: Plan::Rename { row: row as u32, name: Span::new(t.start, t.end), after },
+                    arg: Some(Arg::Int(low_u32(row))),
+                    plan: Plan::Rename { row: low_u32(row), name: Span::new(t.start, t.end), after },
                 });
             }
             None if ONLY_OWN.contains(&w) => {
                 if let Some(row) = renames.iter().position(|r| r.owner == Owner::Vec && r.old == w) {
-                    self.push(Template::RenamedReport, t.start, t.end, Some(Arg::Int(row as u32)));
+                    self.push(Template::RenamedReport, t.start, t.end, Some(Arg::Int(low_u32(row))));
                 }
             }
             None => {}
         }
     }
 
-    /// The owner every binding of `name` in tokens `from..to` agrees on, if one says one and
-    /// none says otherwise or is a pattern this cannot read.
-    fn owner_of_local(&self, name: &str, from: usize, to: usize) -> Option<RenameReceiver> {
-        let mut agreed: Option<RenameReceiver> = None;
-        let mut k = from;
-        // Bounded: one turn per token of the range.
-        while k < to {
-            if self.is_word(self.tok(k), name) {
-                let prev = self.back(k, 1);
-                let prev2 = self.back(k, 2);
-                let next = self.tok(k + 1);
-                let typed = matches!(next, Some(c) if c.k == K::P(b':')) && !self.colons_at(k + 1);
-                let after_let = self.is_word(prev, "let") || (self.is_word(prev, "mut") && self.is_word(prev2, "let"));
-                let param_open = |t: Option<Tok>| matches!(t, Some(p) if matches!(p.k, K::P(b'(' | b',')));
-                let param = typed && (param_open(prev) || (self.is_word(prev, "mut") && param_open(prev2)));
-                let closure = matches!(prev, Some(p) if p.k == K::P(b'|')) || matches!(next, Some(c) if c.k == K::P(b'|'));
-                let bound = self.is_word(prev, "for")
-                    || matches!(next, Some(c) if c.k == K::P(b'@'))
-                    || (matches!(prev, Some(p) if p.k == K::P(b'('))
-                        && matches!(next, Some(c) if c.k == K::P(b')'))
-                        && self.word(prev2).is_some_and(|w| w.starts_with(|c: char| c.is_ascii_uppercase())));
-                let says = if after_let {
-                    if typed {
-                        Some(self.owner_of_type(k + 2))
-                    } else if matches!(next, Some(c) if c.k == K::P(b'=')) {
-                        Some(self.owner_of_init(k + 2))
-                    } else {
-                        Some(None)
-                    }
-                } else if param {
-                    Some(self.owner_of_type(k + 2))
-                } else if closure || bound {
-                    Some(None)
-                } else {
-                    None
-                };
-                match says {
-                    Some(None) => return None,
-                    Some(Some(owner)) => {
-                        if agreed.is_some_and(|a| a != owner) {
-                            return None;
-                        }
-                        agreed = Some(owner);
-                    }
-                    None => {}
-                }
+    /// Accumulate binding agreement once per function/name. An unknown or
+    /// conflicting binding permanently rules out an automatic rewrite there.
+    fn record_owner(&self, handles: &mut HandleIndex<'u>, k: usize, token: Tok) using alloc: Alloc<'_> {
+        let from = match self.sig {
+            Some(sig) => sig.fn_at,
+            None => {
+                let Some(&body) = self.bodies.last() else { return };
+                crate::index(self.fns[crate::index(body)].at)
             }
-            k += 1;
-        }
-        agreed
+        };
+        let prev = self.back(k, 1);
+        let prev2 = self.back(k, 2);
+        let next = self.tok(k + 1);
+        let typed = matches!(next, Some(c) if c.k == K::P(b':')) && !self.colons_at(k + 1);
+        let after_let = self.is_word(prev, "let") || (self.is_word(prev, "mut") && self.is_word(prev2, "let"));
+        let param_open = |t: Option<Tok>| matches!(t, Some(p) if matches!(p.k, K::P(b'(' | b',')));
+        let param = typed && (param_open(prev) || (self.is_word(prev, "mut") && param_open(prev2)));
+        let closure = matches!(prev, Some(p) if p.k == K::P(b'|'))
+            || matches!(next, Some(c) if c.k == K::P(b'|')
+                && !self.tok(k + 2).is_some_and(|gt| gt.k == K::P(b'>') && c.end == gt.start));
+        let bound = self.is_word(prev, "for")
+            || matches!(next, Some(c) if c.k == K::P(b'@'))
+            || (matches!(prev, Some(p) if p.k == K::P(b'('))
+                && matches!(next, Some(c) if c.k == K::P(b')'))
+                && self.word(prev2).is_some_and(|w| w.starts_with(|c: char| c.is_ascii_uppercase())));
+        let owner = if param || (after_let && typed) {
+            self.owner_of_type(k + 2)
+        } else if after_let && matches!(next, Some(c) if c.k == K::P(b'=')) {
+            self.owner_of_init(k + 2)
+        } else if after_let || closure || bound {
+            None
+        } else {
+            return;
+        };
+        let key = (from, self.str_of(token));
+        let agreed = match handles.owners.get(&key) {
+            Some(&old) if old != owner => None,
+            Some(_) => return,
+            None => owner,
+        };
+        handles.owners.insert(key, agreed);
     }
 
     fn owner_of_type(&self, mut k: usize) -> Option<RenameReceiver> {
@@ -5524,20 +5889,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     fn cap_path_before(&self, k: usize) -> bool {
         k >= 6 && self.colons_before(k) && self.is_word(self.tok(k - 3), "cap")
-            && self.colons_before(k - 3) && self.is_word(self.tok(k - 6), "blaze_own")
+            && self.colons_before(k - 3) && matches!(self.word(self.tok(k - 6)), Some("blaze_own" | "bstd"))
     }
 
     /// A blaze-own collection type named at `k` and its last token. A bare `Vec` can
     /// also come from the standard library, so only fix a qualified vector path.
     fn owner_of_path(&self, k: usize) -> Option<(RenameReceiver, usize)> {
-        let alias = |w: &str| match w {
-            "ADeque" => Some(RenameReceiver::Named(Owner::Deque)),
-            "FrameSoa" => Some(RenameReceiver::Named(Owner::Soa)),
-            "FixedVec" => Some(RenameReceiver::Named(Owner::Fixed)),
-            _ => None,
-        };
+        let alias = |w: &str| (w == "FixedVec").then_some(RenameReceiver::Named(Owner::Fixed));
         let word = self.word(self.tok(k))?;
-        if word == "blaze_own" && self.colons_at(k + 1) {
+        if matches!(word, "blaze_own" | "bstd") && self.colons_at(k + 1) {
             if self.cap_path_before(k + 6) {
                 let named = self.word(self.tok(k + 6))?;
                 let owner = if named == "Vec" {
@@ -5548,6 +5908,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     return None;
                 };
                 return Some((owner, k + 6));
+            }
+            if word != "blaze_own" {
+                return None;
             }
             let named = self.word(self.tok(k + 3))?;
             let owner = match named {
@@ -5581,17 +5944,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// `let mut`, and raw identifiers (`r#mut`).
     fn mut_ref_amp(&mut self, i: usize, amp: Tok) {
         let Some(next) = self.tok(i + 1) else { return };
-        let mut_tok = if next.k == K::Ident && next.word() == W_MUT {
-            next
-        } else if next.k == K::Life
-            && let Some(after_life) = self.tok(i + 2)
-            && after_life.k == K::Ident
-            && after_life.word() == W_MUT
-        {
+        let mut_tok = if next.k == K::Life {
+            let Some(after_life) = self.tok(i + 2) else { return };
             after_life
         } else {
-            return;
+            next
         };
+        if mut_tok.k != K::Ident || mut_tok.word() != W_MUT {
+            return;
+        }
         self.push_cand(Cand {
             template: Template::MutRef,
             range: Span::new(amp.start, mut_tok.end),
@@ -5613,7 +5974,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
-    fn mut_borrow_event(&mut self, i: usize, tok: Tok, state: &mut MutBorrows) using alloc: Alloc<'_> {
+    fn mut_borrow_event(&mut self, i: usize, tok: Tok, state: &mut MutBorrows<'u>) using alloc: Alloc<'_> {
         match tok.k {
             K::P(b'{' | b'(' | b'[') => {
                 state.delimiter_depth += 1;
@@ -5629,6 +5990,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if tok.k == K::P(b'}') {
                     while state.active.last().is_some_and(|b| b.depth >= state.brace_depth) {
                         if let Some(binding) = state.active.pop() {
+                            let name = self.str_of(binding.name);
+                            if let Some(previous) = binding.previous {
+                                state.names.insert(name, previous);
+                            } else {
+                                // No shadowed binding to restore. Only absence matters.
+                                let _removed = state.names.remove(name);
+                            }
                             self.finish_mut_borrow(binding);
                         }
                     }
@@ -5639,6 +6007,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 while state.pending.last().is_some_and(|b| b.depth == state.delimiter_depth) {
                     if let Some(mut binding) = state.pending.pop() {
                         binding.depth = state.brace_depth;
+                        binding.previous = state.names.insert(self.str_of(binding.name), state.active.len());
                         state.active.push(binding);
                     }
                 }
@@ -5649,16 +6018,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let name = if is_mut { self.tok(i + 2) } else { Some(next) };
                 let Some(name) = name.filter(|t| t.k == K::Ident) else { return };
                 let spelling = self.str_of(name);
-                for binding in state.active.iter_mut().rev() {
-                    if binding.depth < state.brace_depth {
-                        break;
-                    }
-                    if !binding.shadowed && self.str_of(binding.name) == spelling {
-                        binding.shadowed = true;
-                    }
-                }
-                if is_mut && !spelling.starts_with('_')
-                    && self.tok(i + 3).is_some_and(|t| matches!(t.k, K::P(b'=' | b':')))
+                if (is_mut || state.names.contains_key(spelling)) && !spelling.starts_with('_')
+                    && self.tok(i + 2 + usize::from(is_mut)).is_some_and(|t| matches!(t.k, K::P(b'=' | b':')))
                 {
                     state.pending.push(MutBinding {
                         range: Span::new(tok.start, name.end),
@@ -5667,27 +6028,33 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         depth: state.delimiter_depth,
                         borrowed: false,
                         rebound: false,
-                        shadowed: false,
+                        shadowed: !is_mut,
+                        previous: None,
                     });
                 }
             }
             K::Ident if !state.active.is_empty() => {
                 let prev = self.back(i, 1);
+                // A declaration is not an assignment to the previous binding.
+                if state.pending.last().is_some_and(|binding| binding.name.start == tok.start) {
+                    return;
+                }
                 let borrowed = prev.is_some_and(|p| p.k == K::Ident && matches!(p.word(), W_UNIQ | W_MUT))
                     && self.back(i, 2).is_some_and(|p| p.k == K::P(b'&'));
                 let rebound = !borrowed && !prev.is_some_and(|p| matches!(p.k, K::P(b'.' | b':')))
                     && self.mut_borrow_assign(i);
                 if borrowed || rebound {
                     let spelling = self.str_of(tok);
-                    for binding in state.active.iter_mut() {
-                        if !binding.shadowed && !binding.rebound && self.str_of(binding.name) == spelling {
+                    if let Some(&id) = state.names.get(spelling) {
+                        let binding = &mut state.active[id];
+                        if !binding.shadowed && !binding.rebound {
                             binding.borrowed |= borrowed;
                             binding.rebound |= rebound;
                         }
                     }
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 
@@ -5703,7 +6070,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 after.map(|t| t.k) == next.map(|t| t.k)
                     && self.tok(i + 3).is_some_and(|t| t.k == K::P(b'='))
             }
-            _ => false,
+            None | Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other) => false,
         }
     }
 
@@ -5730,7 +6097,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return None;
         }
         let m = *self.match_pos.get(open_idx)?;
-        (m != NO_MATCH_POS).then_some(m as usize)
+        (m != NO_MATCH_POS).then_some(crate::index(m))
     }
 
     /// Parses a magic slice range inside tokens `[from..to)`:
@@ -5743,71 +6110,32 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if from >= to {
             return None;
         }
-        // Locate `..` (two adjacent `.` tokens) inside `[from..to)`.
-        let mut dd = None;
-        let mut j = from;
-        while j + 1 < to {
-            if let (Some(a), Some(b)) = (self.tok(j), self.tok(j + 1))
-                && a.k == K::P(b'.')
-                && b.k == K::P(b'.')
-                && a.end == b.start
-            {
-                dd = Some(j);
-                break;
-            }
-            j += 1;
-        }
-        let dd = dd?;
-        let mut rhs_start = dd + 2;
-        let mut inclusive = false;
-        if rhs_start < to
-            && let (Some(dot2), Some(eq)) = (self.tok(dd + 1), self.tok(rhs_start))
-            && eq.k == K::P(b'=')
-            && dot2.end == eq.start
-        {
-            inclusive = true;
-            rhs_start += 1;
-        }
-        let lhs_count = dd.saturating_sub(from);
-        let rhs_count = to.saturating_sub(rhs_start);
-        if rhs_count == 0 {
+        // The only accepted left operands are empty, zero, or one identifier.
+        // Never search a nested get's entire argument for a range.
+        let first = self.tok(from)?;
+        let dd = from + usize::from(first.k != K::P(b'.'));
+        if dd + 2 >= to {
             return None;
         }
-        // Case 1: `..N`, `0..N`, `..=N`, `0..=N`.
-        let is_zero_start = lhs_count == 0
-            || (lhs_count == 1
-                && self.tok(from).is_some_and(|t| t.k == K::Int && parse_small_uint(self.str_of(t)) == Some(0)));
-        if is_zero_start {
-            if rhs_count == 1
-                && let Some(end_tok) = self.tok(rhs_start)
-                && end_tok.k == K::Int
-                && let Some(n) = parse_small_uint(self.str_of(end_tok))
-            {
-                let len = if inclusive { n.checked_add(1)? } else { n };
-                if len >= 1 {
-                    return Some((len, true));
-                }
-            }
+        let (a, b) = (self.tok(dd)?, self.tok(dd + 1)?);
+        if a.k != K::P(b'.') || b.k != K::P(b'.') || a.end != b.start {
             return None;
         }
-        // Case 2: `pos..pos + N` or `pos..=pos + N` (same identifier on both sides).
-        if lhs_count == 1
-            && rhs_count == 3
-            && let (Some(l_id), Some(r_id), Some(plus), Some(n_tok)) =
-                (self.tok(from), self.tok(rhs_start), self.tok(rhs_start + 1), self.tok(rhs_start + 2))
-            && l_id.k == K::Ident
-            && r_id.k == K::Ident
-            && plus.k == K::P(b'+')
-            && n_tok.k == K::Int
-            && self.str_of(l_id) == self.str_of(r_id)
-            && let Some(n) = parse_small_uint(self.str_of(n_tok))
+        let next = self.tok(dd + 2)?;
+        let inclusive = next.k == K::P(b'=') && b.end == next.start;
+        let rhs = dd + 2 + usize::from(inclusive);
+        let zero = dd == from || (first.k == K::Int && parse_small_uint(self.str_of(first)) == Some(0));
+        if zero {
+            if rhs + 1 != to { return None; }
+        } else if rhs + 3 != to || first.k != K::Ident || self.tok(rhs)?.k != K::Ident
+            || self.str_of(first) != self.str_of(self.tok(rhs)?) || self.tok(rhs + 1)?.k != K::P(b'+')
         {
-            let len = if inclusive { n.checked_add(1)? } else { n };
-            if len >= 1 {
-                return Some((len, false));
-            }
+            return None;
         }
-        None
+        let number = self.tok(to - 1)?;
+        if number.k != K::Int { return None; }
+        let len = parse_small_uint(self.str_of(number))?.checked_add(usize::from(inclusive))?;
+        (len > 0).then_some((len, zero))
     }
 
     /// Computes the static byte/element length of a literal or `&[e1, e2, ...]` slice expression
@@ -5834,15 +6162,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if s >= e {
             return None;
         }
-        if s + 1 == e
-            && let Some(lit) = self.tok(s)
-            && lit.k == K::Lit
-        {
+        if s + 1 == e {
+            let lit = self.tok(s)?;
+            if lit.k != K::Lit { return None; }
             return static_str_lit_byte_len(self.str_of(lit));
         }
-        if self.tok(s).is_some_and(|t| t.k == K::P(b'['))
-            && self.tok(e - 1).is_some_and(|t| t.k == K::P(b']'))
-        {
+        if self.find_matching_delim(s, b'[', b']') == Some(e - 1) {
             return self.count_array_elems(s + 1, e - 1);
         }
         None
@@ -5856,27 +6181,27 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         let mut count = 0usize;
         let mut saw_token_in_elem = false;
-        let mut depth = 0u32;
         let mut j = from;
         while j < to {
-            let Some(tok) = self.tok(j) else { break };
+            let tok = self.tok(j)?;
             match tok.k {
                 K::P(b'(' | b'[' | b'{') => {
-                    depth += 1;
+                    let close = *self.match_pos.get(j)?;
+                    if close == NO_MATCH_POS || crate::index(close) >= to { return None; }
+                    j = crate::index(close);
                     saw_token_in_elem = true;
                 }
-                K::P(b')' | b']' | b'}') => {
-                    depth = depth.saturating_sub(1);
-                    saw_token_in_elem = true;
-                }
-                K::P(b';') if depth == 0 => return None,
-                K::P(b',') if depth == 0 => {
+                // A comma in a generic argument list or closure parameter list
+                // isn't an element boundary. An overcount can change equality
+                // into a successful starts_with check on a shorter prefix.
+                K::P(b';' | b')' | b']' | b'}' | b'<' | b'|') => return None,
+                K::P(b',') => {
                     if saw_token_in_elem {
                         count += 1;
                         saw_token_in_elem = false;
                     }
                 }
-                _ => {
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {
                     saw_token_in_elem = true;
                 }
             }
@@ -5897,21 +6222,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         match a.k {
             K::P(b'=') => Some((true, idx + 2)),
             K::P(b'!') => Some((false, idx + 2)),
-            _ => None,
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => None,
         }
     }
 
     /// Walks back one token to include the simple receiver identifier before `.get(...)` when
     /// available, solely for a clearer diagnostic span.
     fn receiver_start_before_dot(&self, dot_idx: usize, fallback: u32) -> u32 {
-        if dot_idx > 0
-            && let Some(prev) = self.tok(dot_idx - 1)
-            && prev.k == K::Ident
-        {
-            prev.start
-        } else {
-            fallback
-        }
+        self.back(dot_idx, 1).filter(|prev| prev.k == K::Ident).map_or(fallback, |prev| prev.start)
     }
 
     /// Checks `.get(0..N)`, `.get(..N)`, `.get(pos..pos + N)`, `.get(pos..=pos + N)`:
@@ -5925,10 +6243,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         }
         // Ignore `..get(` (impossible, but guard against range dot).
-        if i >= 2
-            && let (Some(a), Some(b)) = (self.tok(i - 2), self.tok(i - 1))
-            && a.k == K::P(b'.')
-            && a.end == b.start
+        if self.back(i, 2).is_some_and(|a| a.k == K::P(b'.') && self.back(i, 1).is_some_and(|b| a.end == b.start))
         {
             return;
         }
@@ -5946,21 +6261,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let start = self.receiver_start_before_dot(i - 1, get_tok.start);
 
         // Form A1: `.get(..) == Some(RHS)` or `!= Some(RHS)`.
-        if let Some((is_eq, after_op)) = self.eq_op_at(close_idx + 1)
-            && let (Some(some_tok), Some(some_open)) = (self.tok(after_op), self.tok(after_op + 1))
-            && some_tok.k == K::Ident
-            && some_tok.word() == W_SOME
-            && some_open.k == K::P(b'(')
-            && let Some(some_close) = self.find_matching_delim(after_op + 1, b'(', b')')
-            && some_close > after_op + 2
-            && let (Some(rhs_first), Some(rhs_last), Some(some_close_tok)) =
-                (self.tok(after_op + 2), self.tok(some_close - 1), self.tok(some_close))
-        {
+        let some = self.eq_op_at(close_idx + 1).and_then(|(is_eq, after_op)| {
+            let some = self.tok(after_op)?;
+            if some.k != K::Ident || some.word() != W_SOME { return None; }
+            let close = self.find_matching_delim(after_op + 1, b'(', b')')?;
+            if close <= after_op + 2 { return None; }
+            Some((is_eq, after_op, self.tok(after_op + 1)?, close,
+                self.tok(after_op + 2)?, self.tok(close - 1)?, self.tok(close)?))
+        });
+        if let Some((is_eq, after_op, some_open, some_close, rhs_first, rhs_last, some_close_tok)) = some {
             let rhs_span = Span::new(rhs_first.start, rhs_last.end);
             let full_span = Span::new(start, some_close_tok.end);
             let lit_len = self.static_slice_rhs_len(after_op + 2, some_close);
-            if let Some(expected) = lit_len
-                && expected != range_len
+            if lit_len.is_some_and(|expected| expected != range_len)
             {
                 self.push_cand(Cand {
                     template: Template::MagicSlicePrefixMismatch,
@@ -5970,7 +6283,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 });
                 return;
             }
-            let plan = if from_zero && is_eq {
+            let plan = if from_zero && is_eq && lit_len == Some(range_len) {
                 Plan::Replace { range: Span::new(get_tok.start, some_open.end), text: "starts_with(" }
             } else {
                 Plan::None
@@ -5985,44 +6298,38 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
 
         // Form A2: `.get(..).is_some_and(|x| x == RHS)`.
-        if let (Some(dot), Some(isa), Some(isa_open)) =
-            (self.tok(close_idx + 1), self.tok(close_idx + 2), self.tok(close_idx + 3))
-            && dot.k == K::P(b'.')
-            && isa.k == K::Ident
-            && isa.word() == W_IS_SOME_AND
-            && isa_open.k == K::P(b'(')
-            && let Some(isa_close) = self.find_matching_delim(close_idx + 3, b'(', b')')
-            && let Some(isa_close_tok) = self.tok(isa_close)
-        {
-            // Look for `|id| id == RHS` inside `is_some_and(...)`.
+        let predicate = self.find_matching_delim(close_idx + 3, b'(', b')').and_then(|close| {
+            let isa = self.tok(close_idx + 2)?;
             let b0 = close_idx + 4;
-            if let (Some(bar1), Some(param), Some(bar2), Some(lhs_id)) =
-                (self.tok(b0), self.tok(b0 + 1), self.tok(b0 + 2), self.tok(b0 + 3))
-                && bar1.k == K::P(b'|')
-                && param.k == K::Ident
-                && bar2.k == K::P(b'|')
-                && lhs_id.k == K::Ident
-                && self.str_of(param) == self.str_of(lhs_id)
-                && let Some((_, rhs_start)) = self.eq_op_at(b0 + 4)
-                && rhs_start < isa_close
-                && let (Some(rhs_first), Some(rhs_last)) = (self.tok(rhs_start), self.tok(isa_close - 1))
+            let param = self.tok(b0 + 1)?;
+            let lhs = self.tok(b0 + 3)?;
+            if self.tok(close_idx + 1)?.k != K::P(b'.') || isa.k != K::Ident || isa.word() != W_IS_SOME_AND
+                || self.tok(b0)?.k != K::P(b'|') || self.tok(b0 + 2)?.k != K::P(b'|')
+                || param.k != K::Ident || lhs.k != K::Ident || self.str_of(param) != self.str_of(lhs)
             {
-                let rhs_span = Span::new(rhs_first.start, rhs_last.end);
-                let full_span = Span::new(start, isa_close_tok.end);
-                let template = match self.static_slice_rhs_len(rhs_start, isa_close) {
-                    Some(expected) if expected != range_len => Template::MagicSlicePrefixMismatch,
-                    _ => Template::MagicSlicePrefix,
-                };
-                let is_eq = self.eq_op_at(b0 + 4).is_some_and(|(eq, _)| eq);
-                let rhs_is_ref_or_lit = rhs_first.k == K::Lit || rhs_first.k == K::P(b'&');
-                let plan = if template == Template::MagicSlicePrefix && from_zero && is_eq && rhs_is_ref_or_lit {
-                    Plan::Replace { range: Span::new(get_tok.start, rhs_first.start), text: "starts_with(" }
-                } else {
-                    Plan::None
-                };
-                self.push_cand(Cand { template, range: full_span, arg: Some(Arg::Span(rhs_span)), plan });
-                return;
+                return None;
             }
+            let (eq, rhs) = self.eq_op_at(b0 + 4)?;
+            if rhs >= close { return None; }
+            Some((eq, rhs, close, self.tok(rhs)?, self.tok(close - 1)?, self.tok(close)?))
+        });
+        if let Some((eq, rhs, close, first, last, end)) = predicate {
+            let rhs_span = Span::new(first.start, last.end);
+            let range = Span::new(start, end.end);
+            let len = self.static_slice_rhs_len(rhs, close);
+            let template = if len.is_some_and(|expected| expected != range_len) {
+                Template::MagicSlicePrefixMismatch
+            } else {
+                Template::MagicSlicePrefix
+            };
+            // Removing the closure must not make an arbitrary RHS execute eagerly.
+            let plan = if from_zero && eq && len == Some(range_len) && first.k == K::Lit {
+                Plan::Replace { range: Span::new(get_tok.start, first.start), text: "starts_with(" }
+            } else {
+                Plan::None
+            };
+            self.push_cand(Cand { template, range, arg: Some(Arg::Span(rhs_span)), plan });
+            return;
         }
 
         // Form C: standalone `.get(0..N)` / `.get(..N)` / `.get(pos..pos + N)`.
@@ -6065,9 +6372,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 (rhs_start + 1, Span::new(first.start, first.end), true)
             } else if first.k == K::P(b'&')
                 && self.tok(rhs_start + 1).is_some_and(|t| t.k == K::P(b'['))
-                && let Some(arr_close) = self.find_matching_delim(rhs_start + 1, b'[', b']')
-                && let Some(end_tok) = self.tok(arr_close)
             {
+                let Some(arr_close) = self.find_matching_delim(rhs_start + 1, b'[', b']') else { return };
+                let Some(end_tok) = self.tok(arr_close) else { return };
                 (arr_close + 1, Span::new(first.start, end_tok.end), true)
             } else if first.k == K::Ident {
                 (rhs_start + 1, Span::new(first.start, first.end), false)
@@ -6077,15 +6384,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             return;
         };
+        let Some(open_tok) = self.tok(open_idx) else { return };
         let template = match self.static_slice_rhs_len(rhs_start, rhs_end) {
             Some(expected) if expected != range_len => Template::MagicSlicePrefixMismatch,
-            _ => Template::MagicSlicePrefix,
+            Some(_) | None => Template::MagicSlicePrefix,
         };
         let plan = if template == Template::MagicSlicePrefix
             && from_zero
             && is_eq
             && rhs_is_ref_or_lit
-            && let Some(open_tok) = self.tok(open_idx)
         {
             Plan::WrapStartsWith {
                 amp: Span::new(amp.start, amp.end),
@@ -6143,36 +6450,24 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         while j < limit {
             let Some(tok) = self.tok(j) else { break };
             // Pattern 1: `[N..]` where `N == lit_len`.
-            if tok.k == K::P(b'[')
-                && let (Some(n_tok), Some(d1), Some(d2), Some(rb)) =
-                    (self.tok(j + 1), self.tok(j + 2), self.tok(j + 3), self.tok(j + 4))
-                && n_tok.k == K::Int
-                && parse_small_uint(self.str_of(n_tok)) == Some(lit_len)
-                && d1.k == K::P(b'.')
-                && d2.k == K::P(b'.')
-                && d1.end == d2.start
-                && rb.k == K::P(b']')
+            let Some(a) = self.tok(j + 1) else { break };
+            let Some(b) = self.tok(j + 2) else { break };
+            let Some(c) = self.tok(j + 3) else { break };
+            let end = if tok.k == K::P(b'[') && a.k == K::Int && parse_small_uint(self.str_of(a)) == Some(lit_len)
+                && b.k == K::P(b'.') && c.k == K::P(b'.') && b.end == c.start
             {
+                self.tok(j + 4).filter(|rb| rb.k == K::P(b']'))
+            } else if tok.k == K::Ident && a.k == K::P(b'+') && b.k == K::P(b'=') && a.end == b.start
+                && c.k == K::Int && parse_small_uint(self.str_of(c)) == Some(lit_len)
+            {
+                Some(c)
+            } else {
+                None
+            };
+            if let Some(last) = end {
                 self.push_cand(Cand {
                     template: Template::MagicSliceAdvance,
-                    range: Span::new(tok.start, rb.end),
-                    arg: Some(Arg::Span(prefix_span)),
-                    plan: Plan::None,
-                });
-                return;
-            }
-            // Pattern 2: `at += N;` or `at = N;` where `N == lit_len`.
-            if tok.k == K::Ident
-                && let (Some(op1), Some(op2), Some(n_tok)) = (self.tok(j + 1), self.tok(j + 2), self.tok(j + 3))
-                && op1.k == K::P(b'+')
-                && op2.k == K::P(b'=')
-                && op1.end == op2.start
-                && n_tok.k == K::Int
-                && parse_small_uint(self.str_of(n_tok)) == Some(lit_len)
-            {
-                self.push_cand(Cand {
-                    template: Template::MagicSliceAdvance,
-                    range: Span::new(tok.start, n_tok.end),
+                    range: Span::new(tok.start, last.end),
                     arg: Some(Arg::Span(prefix_span)),
                     plan: Plan::None,
                 });
@@ -6191,7 +6486,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return None;
         }
         let m = *self.match_pos.get(close_idx)?;
-        (m != NO_MATCH_POS).then_some(m as usize)
+        (m != NO_MATCH_POS).then_some(crate::index(m))
     }
 
     /// True if tokens inside `[from..to)` contain a top-level boolean comparison/logical operator
@@ -6201,15 +6496,20 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if from >= to {
             return false;
         }
-        let mut depth = 0u32;
+        // A lower-precedence pipe can pass a comparison to a non-boolean function.
+        // Wait for the whole expression before suggesting a conversion.
+        let mut boolean = false;
         let mut turbo_depth = 0u32;
         let mut j = from;
         while j < to {
             let Some(tok) = self.tok(j) else { break };
             match tok.k {
-                K::P(b'(' | b'[' | b'{') => depth += 1,
-                K::P(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
-                K::P(b'<') if depth == 0 => {
+                K::P(b'(' | b'[' | b'{') => {
+                    let Some(&close) = self.match_pos.get(j) else { return false };
+                    if close == NO_MATCH_POS || crate::index(close) >= to { return false; }
+                    j = crate::index(close);
+                }
+                K::P(b'<') => {
                     // Distinguish comparison `<` from turbofish `::<` (preceded by `::`) and `<<`.
                     let is_turbo = j >= 2
                         && self.tok(j - 1).is_some_and(|t| t.k == K::P(b':'))
@@ -6220,122 +6520,52 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     } else if is_shl {
                         j += 1;
                     } else {
-                        return true;
+                        boolean = true;
                     }
                 }
-                K::P(b'>') if depth == 0 => {
+                K::P(b'>') => {
                     if turbo_depth > 0 {
                         turbo_depth -= 1;
                     } else {
                         let is_shr = self.tok(j + 1).is_some_and(|t| t.k == K::P(b'>') && tok.end == t.start);
                         let is_arrow = j > from && self.tok(j - 1).is_some_and(|t| (t.k == K::P(b'-') || t.k == K::P(b'=')) && t.end == tok.start);
                         if !is_shr && !is_arrow {
-                            return true;
+                            boolean = true;
                         }
                         if is_shr {
                             j += 1;
                         }
                     }
                 }
-                K::P(b'=' | b'!') if depth == 0 => {
+                K::P(b'=' | b'!') => {
                     if self.tok(j + 1).is_some_and(|t| t.k == K::P(b'=') && tok.end == t.start) {
-                        return true;
+                        boolean = true;
                     }
                 }
-                K::P(b'&') if depth == 0 => {
+                K::P(b'&') => {
                     if self.tok(j + 1).is_some_and(|t| t.k == K::P(b'&') && tok.end == t.start) {
-                        return true;
+                        boolean = true;
                     }
                 }
-                K::P(b'|') if depth == 0 => {
-                    if self.tok(j + 1).is_some_and(|t| t.k == K::P(b'|') && tok.end == t.start) {
-                        return true;
+                K::P(b'|') => {
+                    if let Some(next) = self.tok(j + 1).filter(|t| tok.end == t.start) {
+                        if next.k == K::P(b'>') {
+                            return false;
+                        }
+                        boolean |= next.k == K::P(b'|');
                     }
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
             }
             j += 1;
         }
-        false
-    }
-
-    /// True if `at` sits inside a `const fn` or `const NAME: ... =` item (where non-const
-    /// `T::from(..)` cannot be called).
-    fn inside_const_context(&self, at: usize) -> bool {
-        let mut depth = 0u32;
-        let mut j = at;
-        while j > 0 {
-            j -= 1;
-            let Some(tok) = self.tok(j) else { break };
-            match tok.k {
-                K::P(b'}') => depth += 1,
-                K::P(b'{') => {
-                    if depth > 0 {
-                        depth -= 1;
-                    } else {
-                        // Look back up to 16 tokens before `{` for `const fn`.
-                        let lo = j.saturating_sub(24);
-                        let mut k = j;
-                        while k > lo {
-                            k -= 1;
-                            if let Some(t) = self.tok(k)
-                                && t.k == K::Ident
-                                && t.word() == W_FN
-                            {
-                                return k > 0
-                                    && self.tok(k - 1).is_some_and(|p| p.k == K::Ident && p.word() == W_CONST);
-                            }
-                        }
-                        return false;
-                    }
-                }
-                K::P(b';') if depth == 0 => return false,
-                K::Ident if depth == 0 && tok.word() == W_CONST => return true,
-                _ => {}
-            }
-        }
-        false
-    }
-
-    /// True if `at` sits directly inside a function named `target_name` (e.g. `fn is_empty`).
-    fn inside_fn_named(&self, at: usize, target_name: &str) -> bool {
-        let mut depth = 0u32;
-        let mut j = at;
-        while j > 0 {
-            j -= 1;
-            let Some(tok) = self.tok(j) else { break };
-            match tok.k {
-                K::P(b'}') => depth += 1,
-                K::P(b'{') => {
-                    if depth > 0 {
-                        depth -= 1;
-                    } else {
-                        let lo = j.saturating_sub(24);
-                        let mut k = j;
-                        while k > lo {
-                            k -= 1;
-                            if let Some(t) = self.tok(k)
-                                && t.k == K::Ident
-                                && t.word() == W_FN
-                            {
-                                return self
-                                    .tok(k + 1)
-                                    .is_some_and(|n| n.k == K::Ident && self.str_of(n) == target_name);
-                            }
-                        }
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
+        boolean
     }
 
     /// Flags provably boolean expressions cast via `as <int>` (`(a == b) as u32`, `(!flag) as u8`,
     /// `x.is_some() as usize`, `true as u64`) and attaches a mechanical `T::from(..)` auto-fix.
     fn bool_as_int(&mut self, i: usize, _as_tok: Tok) {
-        if i == 0 || self.in_use || self.inside_const_context(i) {
+        if i == 0 || self.in_use || self.const_depth.is_some() || self.frames.last().is_some_and(|f| f.in_const) {
             return;
         }
         let Some(ty_tok) = self.tok(i + 1) else { return };
@@ -6348,18 +6578,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         };
         let Some(prev) = self.tok(i - 1) else { return };
         // Case 1: `(bool_expr) as T` -> `T::from(bool_expr)`.
-        if prev.k == K::P(b')')
-            && let Some(open_idx) = self.find_matching_open(i - 1, b'(', b')')
-            && let Some(open_tok) = self.tok(open_idx)
-        {
+        if prev.k == K::P(b')') {
+            let Some(open_idx) = self.find_matching_open(i - 1, b'(', b')') else { return };
+            let Some(open_tok) = self.tok(open_idx) else { return };
             // Subcase 1a: `recv.is_*() as T` -> `T::from(recv.is_*())`.
-            if open_idx >= 2
-                && let (Some(method), Some(dot)) = (self.tok(open_idx - 1), self.tok(open_idx - 2))
-                && method.k == K::Ident
-                && dot.k == K::P(b'.')
-                && is_bool_method(self.str_of(method))
+            if self.back(open_idx, 1).is_some_and(|method| method.k == K::Ident && is_bool_method(self.str_of(method)))
+                && self.back(open_idx, 2).is_some_and(|dot| dot.k == K::P(b'.'))
             {
                 let expr_start = self.simple_chain_start(open_idx - 2);
+                if self.tok(open_idx - 2).is_some_and(|dot| expr_start == dot.start) { return; }
                 self.push_cand(Cand {
                     template: Template::BoolAsInt,
                     range: Span::new(expr_start, ty_tok.end),
@@ -6439,7 +6666,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // Never rewrite `self.len() == 0` inside `fn is_empty(&self)` (would cause infinite recursion!).
         if i >= 2
             && self.tok(i - 2).is_some_and(|t| t.k == K::Ident && t.word() == W_SELF)
-            && self.inside_fn_named(i, "is_empty")
+            && self.frames.last().is_some_and(|f| f.in_is_empty)
         {
             return;
         }
@@ -6449,29 +6676,22 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         }
         let op_idx = i + 3;
-        let (is_empty, rhs_tok, after_rhs_idx) = if let Some((is_eq, rhs_i)) = self.eq_op_at(op_idx)
-            && let Some(rhs) = self.tok(rhs_i)
-            && rhs.k == K::Int
-            && parse_small_uint(self.str_of(rhs)) == Some(0)
-        {
-            (is_eq, rhs, rhs_i + 1)
-        } else if let (Some(gt), Some(next)) = (self.tok(op_idx), self.tok(op_idx + 1))
-            && gt.k == K::P(b'>')
-            && next.k == K::Int
-            && parse_small_uint(self.str_of(next)) == Some(0)
-        {
-            (false, next, op_idx + 2)
-        } else if let (Some(gt), Some(eq), Some(rhs)) = (self.tok(op_idx), self.tok(op_idx + 1), self.tok(op_idx + 2))
-            && gt.k == K::P(b'>')
-            && eq.k == K::P(b'=')
-            && gt.end == eq.start
-            && rhs.k == K::Int
-            && parse_small_uint(self.str_of(rhs)) == Some(1)
-        {
-            (false, rhs, op_idx + 3)
+        let Some(op) = self.tok(op_idx) else { return };
+        let Some(next) = self.tok(op_idx + 1) else { return };
+        let (is_empty, rhs_i, expected) = if let Some((eq, rhs)) = self.eq_op_at(op_idx) {
+            (eq, rhs, 0)
+        } else if op.k == K::P(b'>') && next.k == K::P(b'=') && op.end == next.start {
+            (false, op_idx + 2, 1)
+        } else if op.k == K::P(b'>') {
+            (false, op_idx + 1, 0)
         } else {
             return;
         };
+        let Some(rhs_tok) = self.tok(rhs_i) else { return };
+        if rhs_tok.k != K::Int || parse_small_uint(self.str_of(rhs_tok)) != Some(expected) {
+            return;
+        }
+        let after_rhs_idx = rhs_i + 1;
         // Guard against compound RHS expressions like `bytes.len() >= 1 << 20` or `x.len() > 0 + n`.
         if self.tok(after_rhs_idx).is_some_and(|t| {
             matches!(t.k, K::P(b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'.' | b'^'))
@@ -6516,7 +6736,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Flags `for idx in 0..xs.len() { ... xs[idx] ... }` index loops that cause unchecked index
     /// stops and redundant bounds checks.
-    fn manual_index_loop(&mut self, i: usize, for_tok: Tok) {
+    fn manual_index_loop(
+        &mut self, i: usize, for_tok: Tok, index_uses: &mut Option<blaze_hash::cap::Map<usize, usize>>,
+    ) using alloc: Alloc<'_> {
         let (Some(idx_tok), Some(in_tok), Some(zero_tok), Some(d1), Some(d2)) =
             (self.tok(i + 1), self.tok(i + 2), self.tok(i + 3), self.tok(i + 4), self.tok(i + 5))
         else {
@@ -6557,30 +6779,38 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let Some(rb_idx) = self.find_matching_delim(i + 11, b'{', b'}') else {
             return;
         };
-        let idx_name = self.str_of(idx_tok);
-        let xs_name = self.str_of(xs_tok);
-        // Check if the loop body actually indexes `xs[idx]` (skipping `xs[idx] = ...` mutations
-        // only? No, `for x in &mut xs` / `xs.iter_mut()` is also cleaner than `xs[idx] = ...`!).
-        let mut j = i + 12;
-        while j + 3 < rb_idx {
-            if let (Some(a), Some(lb2), Some(b), Some(rb2)) =
-                (self.tok(j), self.tok(j + 1), self.tok(j + 2), self.tok(j + 3))
-                && a.k == K::Ident
-                && lb2.k == K::P(b'[')
-                && b.k == K::Ident
-                && rb2.k == K::P(b']')
-                && self.str_of(a) == xs_name
-                && self.str_of(b) == idx_name
-            {
-                self.push_cand(Cand {
-                    template: Template::IndexLoop,
-                    range: Span::new(for_tok.start, rp.end),
-                    arg: Some(Arg::Span(Span::new(xs_tok.start, xs_tok.end))),
-                    plan: Plan::None,
-                });
-                return;
+        // Index the next xs[idx] at every candidate header once. Nested
+        // index loops would otherwise revisit the whole innermost body.
+        if index_uses.is_none() {
+            let mut nearest = blaze_hash::cap::Map::new();
+            let mut uses = blaze_hash::cap::Map::new();
+            for j in (i..self.toks.len()).rev() {
+                let Some(a) = self.tok(j).filter(|t| t.k == K::Ident) else { continue };
+                if a.word() == W_FOR {
+                    if let (Some(idx), Some(xs)) = (self.tok(j + 1), self.tok(j + 6)) {
+                        if let Some(&at) = nearest.get(&(self.str_of(xs), self.str_of(idx))) {
+                            uses.insert(j, at);
+                        }
+                    }
+                }
+                if self.tok(j + 1).is_some_and(|t| t.k == K::P(b'['))
+                    && self.tok(j + 3).is_some_and(|t| t.k == K::P(b']'))
+                {
+                    if let Some(b) = self.tok(j + 2).filter(|t| t.k == K::Ident) {
+                        nearest.insert((self.str_of(a), self.str_of(b)), j);
+                    }
+                }
             }
-            j += 1;
+            nearest.free();
+            *index_uses = Some(uses);
+        }
+        if index_uses.as_ref().and_then(|uses| uses.get(&i)).is_some_and(|&at| at + 3 < rb_idx) {
+            self.push_cand(Cand {
+                template: Template::IndexLoop,
+                range: Span::new(for_tok.start, rp.end),
+                arg: Some(Arg::Span(Span::new(xs_tok.start, xs_tok.end))),
+                plan: Plan::None,
+            });
         }
     }
 
@@ -6611,68 +6841,30 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         let pat_span = Span::new(pat_first.start, pat_last.end);
         // Find bound variable `pos` in `Some(pos) = s.find(...)` just before `s.find(...)`.
-        let mut bound_pos = None;
-        let back_limit = i.saturating_sub(10);
-        let mut b = i;
-        while b > back_limit {
-            b -= 1;
-            if let (Some(some_t), Some(lp), Some(id), Some(rp)) =
-                (self.tok(b), self.tok(b + 1), self.tok(b + 2), self.tok(b + 3))
-                && some_t.k == K::Ident
-                && some_t.word() == W_SOME
-                && lp.k == K::P(b'(')
-                && id.k == K::Ident
-                && rp.k == K::P(b')')
-            {
-                bound_pos = Some(self.str_of(id));
-                break;
-            }
-        }
-        let Some(pos_name) = bound_pos else {
-            return;
-        };
+        let bound_pos = (i.saturating_sub(10)..i).rev().find_map(|b| {
+            let some = self.tok(b)?;
+            let id = self.tok(b + 2)?;
+            (some.k == K::Ident && some.word() == W_SOME && self.tok(b + 1)?.k == K::P(b'(')
+                && id.k == K::Ident && self.tok(b + 3)?.k == K::P(b')')).then_some(self.str_of(id))
+        });
+        let Some(pos_name) = bound_pos else { return };
         // Look ahead in the next 32 tokens for `[..pos]` or `[pos + 1..]`.
         let scan_end = close_idx + 32;
         let mut j = close_idx + 1;
         while j < scan_end {
             let Some(tok) = self.tok(j) else { break };
             if tok.k == K::P(b'[') {
-                // `[..pos]`
-                if let (Some(d1), Some(d2), Some(id), Some(rb)) =
-                    (self.tok(j + 1), self.tok(j + 2), self.tok(j + 3), self.tok(j + 4))
-                    && d1.k == K::P(b'.')
-                    && d2.k == K::P(b'.')
-                    && d1.end == d2.start
-                    && id.k == K::Ident
-                    && self.str_of(id) == pos_name
-                    && rb.k == K::P(b']')
-                {
-                    let start = self.receiver_start_before_dot(i - 1, find_tok.start);
-                    self.push_cand(Cand {
-                        template: Template::ManualFindSplit,
-                        range: Span::new(start, close_tok.end),
-                        arg: Some(Arg::Span(pat_span)),
-                        plan: Plan::None,
-                    });
-                    return;
-                }
-                // `[pos + 1..]`
-                if let (Some(id), Some(plus), Some(one), Some(d1), Some(d2), Some(rb)) = (
-                    self.tok(j + 1),
-                    self.tok(j + 2),
-                    self.tok(j + 3),
-                    self.tok(j + 4),
-                    self.tok(j + 5),
-                    self.tok(j + 6),
-                ) && id.k == K::Ident
-                    && self.str_of(id) == pos_name
-                    && plus.k == K::P(b'+')
-                    && one.k == K::Int
-                    && d1.k == K::P(b'.')
-                    && d2.k == K::P(b'.')
-                    && d1.end == d2.start
-                    && rb.k == K::P(b']')
-                {
+                let Some(a) = self.tok(j + 1) else { break };
+                let Some(b) = self.tok(j + 2) else { break };
+                let Some(c) = self.tok(j + 3) else { break };
+                let Some(d) = self.tok(j + 4) else { break };
+                let prefix = a.k == K::P(b'.') && b.k == K::P(b'.') && a.end == b.start
+                    && c.k == K::Ident && self.str_of(c) == pos_name && d.k == K::P(b']');
+                let suffix = a.k == K::Ident && self.str_of(a) == pos_name && b.k == K::P(b'+')
+                    && c.k == K::Int && parse_small_uint(self.str_of(c)) == Some(1)
+                    && d.k == K::P(b'.') && self.tok(j + 5).is_some_and(|t| t.k == K::P(b'.') && t.start == d.end)
+                    && self.tok(j + 6).is_some_and(|t| t.k == K::P(b']'));
+                if prefix || suffix {
                     let start = self.receiver_start_before_dot(i - 1, find_tok.start);
                     self.push_cand(Cand {
                         template: Template::ManualFindSplit,
@@ -6694,9 +6886,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if !self.test_at(alloc_tok.start).meets(TestBits::ANY) {
             return;
         }
-        if let (Some(c1), Some(c2), Some(glob), Some(lp), Some(rp)) =
+        let (Some(c1), Some(c2), Some(glob), Some(lp), Some(rp)) =
             (self.tok(i + 1), self.tok(i + 2), self.tok(i + 3), self.tok(i + 4), self.tok(i + 5))
-            && c1.k == K::P(b':')
+        else { return };
+        if c1.k == K::P(b':')
             && c2.k == K::P(b':')
             && c1.end == c2.start
             && glob.k == K::Ident
@@ -6718,8 +6911,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if !self.test_at(extern_tok.start).meets(TestBits::ANY) {
             return;
         }
-        if let (Some(krate), Some(std_tok)) = (self.tok(i + 1), self.tok(i + 2))
-            && krate.k == K::Ident
+        let (Some(krate), Some(std_tok)) = (self.tok(i + 1), self.tok(i + 2)) else { return };
+        if krate.k == K::Ident
             && krate.word() == W_CRATE
             && std_tok.k == K::Ident
             && std_tok.word() == W_STD
@@ -6737,7 +6930,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// allocs.rs's `keeps`: a line comment with `// alloc: <reason>`, the reason not empty.
     fn alloc_comment(&mut self, start: u32, end: u32) {
-        let comment = &self.text[start as usize..end as usize];
+        let comment = &self.text[crate::index(start)..crate::index(end)];
         let mut rest = comment;
         // Bounded: each turn moves past one `//`.
         while let Some(at) = rest.find("//") {
@@ -6751,6 +6944,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     // ---- the end ------------------------------------------------------------------------
+
+    fn fix_text(&self, text: Run) -> Result<&str, LintError> {
+        let bytes = self.fix_buf.get(text.range()).ok_or(LintError::TooMany)?;
+        core::str::from_utf8(bytes).map_err(|_| LintError::TooMany)
+    }
 
     /// The candidates outside the test code their rule exempts, written out.
     fn emit(&mut self, out: &mut crate::FindingColumns) -> Result<(), LintError> using alloc: Alloc<'_> {
@@ -6773,7 +6971,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match c.plan {
                 Plan::None => {}
                 Plan::Rename { row, name, after } => {
-                    let rename = renames[row as usize];
+                    let rename = renames[crate::index(row)];
                     let edits_from = count(out.edits.len())?;
                     out.push_edit(name, rename.new)?;
                     if after != u32::MAX {
@@ -6791,6 +6989,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 Plan::Replace { range, text } => {
                     let edits_from = count(out.edits.len())?;
                     out.push_edit(range, text)?;
+                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                }
+                Plan::ReplaceAndDelete { range, text, delete } => {
+                    let edits_from = count(out.edits.len())?;
+                    out.push_edit(range, text)?;
+                    out.push_edit(delete, "")?;
                     out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
                 Plan::WrapStartsWith { amp, middle, after_rhs } => {
@@ -6812,14 +7016,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     out.push_edit(range, text)?;
                     out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
+                Plan::MoveEffects { delete, at, text } => {
+                    let edits_from = count(out.edits.len())?;
+                    out.push_edit(delete, "")?;
+                    out.push_edit(Span::new(at, at), self.fix_text(text)?)?;
+                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                }
                 Plan::ReplaceBuf { range, text } => {
                     let edits_from = count(out.edits.len())?;
-                    let slice = self
-                        .fix_buf
-                        .get(text.range())
-                        .and_then(|b| core::str::from_utf8(b).ok())
-                        .unwrap_or("");
-                    out.push_edit(range, slice)?;
+                    out.push_edit(range, self.fix_text(text)?)?;
                     out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
             }
@@ -6920,44 +7125,77 @@ fn parse_small_uint(s: &str) -> Option<usize> {
 /// `r#"..."#`, `br#"..."#`) when statically decidable. Returns `None` for non-string literals or
 /// unrecognized escape sequences.
 fn static_str_lit_byte_len(lit: &str) -> Option<usize> {
-    // Raw strings / raw byte strings: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`.
-    let rest = lit.strip_prefix('b').unwrap_or(lit);
-    if let Some(after_r) = rest.strip_prefix('r') {
-        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
-        let inner = after_r.get(hashes..)?.strip_prefix('"')?;
-        let end = inner.len().checked_sub(1 + hashes)?;
-        let content = inner.get(..end)?;
-        return Some(content.len());
-    }
-    let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
+    let text = lit.strip_prefix('b').unwrap_or(lit);
+    let inner = string_contents(text)?;
     let mut len = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'\\' {
-            let Some(&esc) = bytes.get(i + 1) else { return None };
-            match esc {
-                b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"' => {
-                    len += 1;
-                    i += 2;
-                }
-                b'x' => {
-                    // `\xHH` is always 1 byte in byte strings and ASCII in strings (if < 0x80).
-                    const HEX_ESCAPE_LEN: usize = 4;
-                    if bytes.len().saturating_sub(i) < HEX_ESCAPE_LEN {
-                        return None;
-                    }
-                    len += 1;
-                    i += HEX_ESCAPE_LEN;
-                }
-                _ => return None,
-            }
-        } else {
-            len += 1;
-            i += 1;
-        }
-    }
+    visit_literal(inner, text.starts_with('r'), |_, width| {
+        len += width;
+    })?;
     Some(len)
+}
+
+/// Match exactly the opening raw delimiter, including its hash count.
+fn string_contents(text: &str) -> Option<&str> {
+    let body = if let Some(raw) = text.strip_prefix('r') {
+        let (hashes, quoted) = raw.split_at(raw.bytes().take_while(|&b| b == b'#').count());
+        quoted.strip_suffix(hashes)?
+    } else {
+        text
+    };
+    body.strip_prefix('"')?.strip_suffix('"')
+}
+
+/// Walk a literal without allocating. A hex escape occupies one byte even
+/// when its value in a byte string would require two bytes as UTF-8.
+fn visit_literal(inner: &str, raw: bool, mut emit: impl FnMut(char, usize)) -> Option<()> {
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        if raw || c != '\\' {
+            emit(c, c.len_utf8());
+            continue;
+        }
+        let escaped = match chars.next()? {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '0' => '\0',
+            c @ ('\\' | '"' | '\'') => c,
+            'x' => {
+                let hi = chars.next()?.to_digit(16)?;
+                let lo = chars.next()?.to_digit(16)?;
+                emit(char::from_u32(hi * 16 + lo)?, 1);
+                continue;
+            }
+            'u' => {
+                if chars.next()? != '{' { return None; }
+                let mut value = 0u32;
+                let mut digits = 0;
+                loop {
+                    let next = chars.next()?;
+                    if next == '}' { break; }
+                    if next == '_' && digits != 0 { continue; }
+                    if digits == 6 { return None; }
+                    value = value * 16 + next.to_digit(16)?;
+                    digits += 1;
+                }
+                if digits == 0 { return None; }
+                char::from_u32(value)?
+            }
+            newline @ ('\n' | '\r') => {
+                if newline == '\r' && chars.next()? != '\n' { return None; }
+                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    chars.next();
+                }
+                continue;
+            }
+            _ => return None,
+        };
+        emit(escaped, escaped.len_utf8());
+    }
+    Some(())
 }
 
 /// A type name that holds interior state: a cell (`Cell`, `RefCell`, `UnsafeCell`, `OnceCell`,
@@ -6975,17 +7213,19 @@ fn stateful(word: &str) -> bool {
 #[inline(always)]
 const fn swar_eq_byte(w: u64, byte: u8) -> u64 {
     let x = w ^ u64::from_ne_bytes([byte; 8]);
-    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+    // A subtract-one zero-byte test borrows across lanes, classifying
+    // a '!' immediately after a space as another space. Mask off each high
+    // bit before adding so no lane can carry into its neighbour.
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !(((x & LOW) + LOW) | x | LOW)
 }
 
-/// True when `bytes` (an inter-hole run) contains only ASCII whitespace — and, when
-/// `skip_line_comments` is true (`!rules.runs(Rule::Allocs)`), `//` line comments — so
-/// `blaze_lex::tokenize` would emit zero kept tokens and zero `AllocComment` callbacks.
+/// True when an inter-hole run contains only ASCII whitespace and line comments.
 ///
 /// Uses an 8-byte SWAR fast path to skip runs of ASCII whitespace (` `, `\n`, `\r`, `\t`)
 /// branchlessly before falling back to comment skipping or scalar tail bytes.
 #[inline]
-fn is_ignorable_gap(bytes: &[u8], skip_line_comments: bool) -> bool {
+fn is_ignorable_gap(bytes: &[u8]) -> bool {
     const ALL_HIGH: u64 = 0x8080_8080_8080_8080;
     let len = bytes.len();
     let mut i = 0usize;
@@ -7016,7 +7256,7 @@ fn is_ignorable_gap(bytes: &[u8], skip_line_comments: bool) -> bool {
                 continue;
             }
             let non_ws = !ws & ALL_HIGH;
-            i += (non_ws.trailing_zeros() >> 3) as usize;
+            i += crate::index(non_ws.trailing_zeros() >> 3);
             break;
         }
         if i >= len {
@@ -7024,7 +7264,7 @@ fn is_ignorable_gap(bytes: &[u8], skip_line_comments: bool) -> bool {
         }
         match bytes[i] {
             b' ' | b'\n' | b'\r' | b'\t' => i += 1,
-            b'/' if skip_line_comments && bytes.get(i + 1) == Some(&b'/') => {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
                 match memchr(b'\n', &bytes[i + 2..]) {
                     Some(nl) => i += 2 + nl + 1,
                     None => return true,
@@ -7040,14 +7280,11 @@ fn is_ignorable_gap(bytes: &[u8], skip_line_comments: bool) -> bool {
 /// `lock_exception`'s `why` or a `blaze::trust`'s `reason`. A byte or C string, or a char, is
 /// not one.
 pub(crate) fn says_something(literal: &str) -> bool {
-    let body = match literal.strip_prefix('r') {
-        Some(raw) => raw.trim_matches('#'),
-        None => literal,
-    };
-    match body.strip_prefix('"').and_then(|it| it.strip_suffix('"')) {
-        Some(inner) => !inner.trim().is_empty(),
-        None => false,
-    }
+    let Some(inner) = string_contents(literal) else { return false };
+    let mut meaningful = false;
+    visit_literal(inner, literal.starts_with('r'), |c, _| {
+        meaningful |= !c.is_whitespace() && !c.is_control();
+    }).is_some() && meaningful
 }
 
 // ---- marks and attributes, on text ------------------------------------------------------
@@ -7073,36 +7310,27 @@ fn clone_mark(line: &str) -> Option<Mark> {
     })
 }
 
-/// A `// SAFETY:` comment on `line` (any case, after `//` and spaces).
-fn safety_mark(line: &str) -> Option<Mark> {
+/// Scan the comment once, consuming whole slash runs even on banner lines.
+fn reason_mark(line: &str, label: &[u8], mark: Mark) -> Option<Mark> {
     let mut rest = line;
-    // Bounded: each turn moves past one `//`.
     while let Some(at) = rest.find("//") {
-        rest = &rest[at + 2..];
-        let said = rest.trim_start_matches(['/', '!']).trim_start();
-        if said.len() >= 6 && said.as_bytes()[..6].eq_ignore_ascii_case(b"safety") {
-            return Some(Mark::Safety);
+        rest = rest[at + 2..].trim_start_matches(['/', '!']).trim_start();
+        if rest.as_bytes().get(..label.len()).is_some_and(|s| s.eq_ignore_ascii_case(label))
+            && rest.get(label.len()..).is_some_and(|s| !s.trim_start().is_empty())
+        {
+            return Some(mark);
         }
     }
     None
 }
 
+fn safety_mark(line: &str) -> Option<Mark> {
+    reason_mark(line, b"safety:", Mark::Safety)
+}
+
 /// A `// seqcst: <why>` comment on `line` (any case, non-empty reason after `:`).
 fn seqcst_mark(line: &str) -> Option<Mark> {
-    let mut rest = line;
-    // Bounded: each turn moves past one `//`.
-    while let Some(at) = rest.find("//") {
-        rest = &rest[at + 2..];
-        let said = rest.trim_start_matches(['/', '!']).trim_start();
-        if said.len() >= 7
-            && said.as_bytes()[..6].eq_ignore_ascii_case(b"seqcst")
-            && let Some(why) = said[6..].strip_prefix(':').map(str::trim)
-            && !why.is_empty()
-        {
-            return Some(Mark::SeqCst);
-        }
-    }
-    None
+    reason_mark(line, b"seqcst:", Mark::SeqCst)
 }
 
 fn contains_ignore_case(text: &str, needle: &str) -> bool {
@@ -7113,22 +7341,6 @@ fn contains_ignore_case(text: &str, needle: &str) -> bool {
 #[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// The ratchet's `cfg_test` (`inner`: `inner_cfg_test`) at the start of `rest`: the attribute's
-/// length.
-pub(crate) fn cfg_test_end(rest: &str, inner: bool) -> Option<usize> {
-    let open = if inner { "#![cfg(" } else { "#[cfg(" };
-    let r = rest.strip_prefix(open)?;
-    if r.starts_with("test)]") {
-        return Some(open.len() + "test)]".len());
-    }
-    let inside = r.strip_prefix("all(test")?;
-    if inside.bytes().next().is_some_and(is_word_byte) {
-        return None;
-    }
-    let close = inside.find(']')?;
-    (close > 0 && inside.as_bytes()[close - 1] == b')').then(|| open.len() + "all(test".len() + close + 1)
 }
 
 /// allocs.rs's `allowed`: `#!?\[[^\]]*\b(?:allow|expect)\([^\]]*\bblaze::implicit_allocator\b`
@@ -7161,7 +7373,7 @@ fn expects_implicit_allocator(rest: &str) -> Option<usize> {
     while let Some(n) = inside[from..].find(LINT) {
         let at = from + n;
         let end = at + LINT.len();
-        if starts_word(at) && bytes.get(end).is_none_or(|b| !is_word_byte(*b)) {
+        if starts_word(at) && bytes.get(end).map_or(true, |b| !is_word_byte(*b)) {
             return Some(1 + skip + 1 + close.min(r.len()) + usize::from(close < r.len()));
         }
         from = at + 1;
@@ -7301,15 +7513,7 @@ fn carries_primitive_meaning(name: &str) -> bool {
 /// string-like literal token, returning its inner text (or `None` for char literals, etc.).
 #[inline]
 fn unquote_string_literal(lit: &str) -> Option<&str> {
-    let rest = lit
-        .strip_prefix("br")
-        .or_else(|| lit.strip_prefix("cr"))
-        .or_else(|| lit.strip_prefix('r'))
-        .map(|raw| raw.trim_matches('#'))
-        .or_else(|| lit.strip_prefix('b'))
-        .or_else(|| lit.strip_prefix('c'))
-        .unwrap_or(lit);
-    rest.strip_prefix('"')?.strip_suffix('"')
+    string_contents(lit.strip_prefix('b').or_else(|| lit.strip_prefix('c')).unwrap_or(lit))
 }
 
 /// True when `inner` names the macOS `sandbox-exec` binary directly (bare or `/usr/bin/`).
@@ -7323,12 +7527,97 @@ fn is_sandbox_exec_program(inner: &str) -> bool {
 mod tests {
     use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
 
+    #[test]
+    fn invalid_public_ranges_select_nothing() {
+        use crate::{Finding, Fix, Run, Span, Template};
+
+        let reversed = Span::new(2, 1);
+        assert!(reversed.is_empty());
+        assert_eq!(reversed.len(), 0);
+        assert_eq!(reversed.of("abc"), "");
+        assert_eq!(Span::new(1, 2).of("é"), "");
+        assert_eq!(Span::new(0, 2).of("é"), "é");
+        assert_eq!(Span::new(0, u32::MAX).of("abc"), "");
+
+        let args = Run { from: 1, to: 0 };
+        let fixes = Run { from: 0, to: u32::MAX };
+        assert!(args.is_empty());
+        assert_eq!(args.len(), 0);
+        let finding = Finding { template: Template::StopExpect, range: reversed, args, fixes };
+        let out = Findings::new_in(blaze_own::testing::heap().alloc());
+        assert!(out.args_of(&finding).is_empty());
+        assert!(out.fixes_of(&finding).is_empty());
+        assert!(out.edits_of(&Fix { edits: fixes }).is_empty());
+    }
+
+    #[test]
+    fn generic_argument_comma_does_not_authorize_prefix_fix() {
+        let text = "fn f(xs: &[u8]) -> bool { xs.get(..2) == Some(&[value::<A, B>()]) }";
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
+        let Ok(_) = lint(&RuleSet::only(&[Rule::MagicSliceLen]), &unit, alloc, &mut out) else { panic!("lint failed") };
+        assert_eq!(out.list.len(), 1);
+        assert!(out.list[0].fixes.is_empty());
+    }
+
+    #[test]
+    fn trust_requires_decoded_nonblank_text() {
+        assert!(!super::says_something(r#""\n\t\x20\u{2002}""#));
+        assert!(super::says_something(r#""\u{3b1}""#));
+        assert!(super::says_something(r##"r#"\n"#"##));
+        assert!(!super::says_something(r##"r#"missing hash""##));
+        assert_eq!(super::static_str_lit_byte_len(r#""\u{3b1}\x20""#), Some(3));
+    }
+
+    #[test]
+    fn whitespace_probe_has_no_cross_lane_borrow() {
+        assert!(!super::is_ignorable_gap(b" !      "));
+        assert!(super::is_ignorable_gap(b" \t\r\n    // !"));
+    }
+
+    #[test]
+    fn only_lexed_line_comments_can_justify_operations() {
+        for (text, count) in [
+            (r##"fn f() { let s = r#"// SAFETY: é // seqcst: ordering"#; unsafe {} a.load(Ordering::SeqCst); }"##, 2),
+            ("fn f() { /* // SAFETY: ok */ unsafe {} }", 1),
+            ("fn f() { unsafe {} unsafe {} } // SAFETY:", 2),
+            ("fn f() { unsafe {} unsafe {} } // SAFETY: valid", 0),
+            ("fn f() { let s = \"// SAFETY: é\"; unsafe {} } // seqcst: valid", 1),
+        ] {
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut out = Findings::new_in(alloc);
+            let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
+            let rules = RuleSet::only(&[Rule::UnsafeComment, Rule::SeqCstUnexplained]);
+            let Ok(_) = lint(&rules, &unit, alloc, &mut out) else { panic!("lint failed") };
+            assert_eq!(out.list.len(), count, "{text}");
+        }
+    }
+
+    #[test]
+    fn frame_context_survives_nested_blocks_and_resets_between_functions() {
+        for (rule, text, count) in [
+            (Rule::ManualSliceIdioms, "impl S { fn is_empty(&self) -> bool { if x { self.len() == 0 } else { false } } }", 0),
+            (Rule::BoolAsInt, "const fn f() { g(); { let x = true as u8; } } fn h() { let x = true as u8; }", 1),
+            (Rule::BoolAsInt, "const A: [u8; 1] = [true as u8]; fn h() { let x = true as u8; }", 1),
+            (Rule::BoolAsInt, "static A: [u8; 1] = [true as u8];", 0),
+            (Rule::Renamed, "fn f(v: &mut blaze_own::cap::Vec<u8>) { fn h(v: X) {} v.remove(0); }", 1),
+            (Rule::UnboundedWait, "fn f() { loop { loop {} break; } loop { g()?; } }", 1),
+        ] {
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut out = Findings::new_in(alloc);
+            let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
+            let Ok(_) = lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out) else { panic!("lint failed") };
+            assert_eq!(out.list.len(), count, "{text}");
+        }
+    }
+
     fn assert_ambient_kinds(text: &str, expected: &[&str]) {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
         let rules = RuleSet::only(&[Rule::Ambient]);
-        lint(&rules, &unit, alloc, &mut out).expect("lint");
+        let Ok(_) = lint(&rules, &unit, alloc, &mut out) else { panic!("lint failed") };
         assert_eq!(out.list.len(), expected.len(), "finding count for {text:?}");
         for (finding, &kind) in out.list.iter().zip(expected) {
             assert_eq!(finding.template.kind(), kind, "finding kind for {text:?}");

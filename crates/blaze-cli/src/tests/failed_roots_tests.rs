@@ -9,7 +9,10 @@
 //!
 //! A child of main.rs's tests: its helpers are theirs.
 
-use super::*;
+use super::{
+    BUDGET, Checked, Content, Durable, Io, Limits, Path, SimWorld, TASK_FRAME, View, check_each, check_view, fix,
+    stdout, write,
+};
 
 /// The agent view of `check` (plain lines, the same bytes for the same tree), and its output.
 fn agent(io: &Io) -> (Checked, std::string::String) {

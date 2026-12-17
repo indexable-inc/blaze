@@ -12,7 +12,7 @@
 //
 // A `FlatRoot` is counted by every cursor into its tree, and owns the tree. Cursors are not
 // `Send`: the count is a `Cell`. Two roots of one tree have equal cursors: a cursor's identity
-// is its tree's address and its number.
+// is its file tree's address, its part (if any), and its number.
 //
 // A cursor into a lazy node's part points at a `FlatRoot` of the part, which the file's
 // `FlatRoot` makes the first time a cursor enters the part and owns: such a root has no
@@ -40,7 +40,7 @@ use core::{
     ops::Range,
     ptr,
 };
-use std::sync::Arc;
+use std::{boxed::Box, sync::Arc, vec::Vec};
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::Kept;
@@ -165,7 +165,7 @@ impl FlatRoot {
 fn flat_ref(root: ptr::NonNull<FlatRoot>, at: u32) -> Ref {
     let (root, at) = match flat(&root).file {
         Some(lazy) if at == 0 => lazy,
-        _ => (root, at),
+        Some(_) | None => (root, at),
     };
     flat(&owner(root)).inc_rc();
     Ref { root, at }
@@ -197,7 +197,7 @@ fn up(root: ptr::NonNull<FlatRoot>, at: u32) -> Option<(ptr::NonNull<FlatRoot>, 
     let parent = flat(&root).tree.parent(at)?;
     Some(match flat(&root).file {
         Some(lazy) if parent == 0 => lazy,
-        _ => (root, parent),
+        Some(_) | None => (root, parent),
     })
 }
 
@@ -205,12 +205,12 @@ impl Ref {
     /// [`inner`] of this cursor, the tree borrowed from the cursor: where its children are.
     #[inline]
     fn inner_tree(&self) -> (&FlatTree, u32) {
-        let (root, at) = inner(self.root, self.at);
-        // SAFETY: `root` is this cursor's root or a part's root its file's root owns, and this
-        // cursor counts that file's root, so `root` lives while `self` is borrowed; it is only
-        // read through shared references. A part's root freed under a live cursor into its
-        // file would be read after free.
-        (&*unsafe { root.as_ref() }.tree, at)
+        // Borrow the part through the file tree. No cursor escapes to need a part root.
+        let tree = self.tree();
+        match tree.is_lazy(self.at) {
+            true => (tree.part(self.at), 0),
+            false => (tree, self.at),
+        }
     }
 }
 
@@ -258,6 +258,37 @@ pub(crate) fn copy_node(builder: &mut FlatTreeBuilder, node: &SyntaxNode) {
 
 pub type SyntaxElement = NodeOrToken<SyntaxNode, SyntaxToken>;
 
+impl<N: Eq, T> NodeOrToken<N, T> {
+    /// Walk past empty subtrees, climbing only as far as the requested root.
+    /// A next/previous token search can cross every ancestor in the file.
+    pub(crate) fn edge_token(
+        mut self,
+        root: Option<&N>,
+        child: impl Fn(&N) -> Option<Self>,
+        sibling: impl Fn(&N) -> Option<Self>,
+        parent: impl Fn(&N) -> Option<N>,
+    ) -> Option<T> {
+        loop {
+            let mut node = match self {
+                Self::Node(node) => node,
+                Self::Token(token) => return Some(token),
+            };
+            self = match child(&node) {
+                Some(first) => first,
+                None => loop {
+                    if Some(&node) == root {
+                        return None;
+                    }
+                    if let Some(next) = sibling(&node) {
+                        break next;
+                    }
+                    node = parent(&node)?;
+                },
+            };
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SyntaxNode(Ref);
 
@@ -291,6 +322,18 @@ impl Ref {
     }
 
     #[inline]
+    fn tree_top(&self) -> SyntaxNode {
+        SyntaxNode(flat_ref(owner(self.root), 0))
+    }
+
+    fn debug_cursor(&self, name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(name)
+            .field("kind", &self.kind())
+            .field("text_range", &self.text_range())
+            .finish()
+    }
+
+    #[inline]
     fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
         self.tree().next_sibling_or_token(self.at).map(|it| flat_element(self.root, it))
     }
@@ -301,8 +344,14 @@ impl Ref {
     }
 
     #[inline]
-    fn key(&self) -> (usize, u32) {
-        (Arc::as_ptr(&flat(&self.root).tree) as usize, self.at)
+    fn key(&self) -> (*const FlatTree, u32, u32) {
+        // Cloning a FlatTree shares the Arc of each already parsed part. Children
+        // in the two files have distinct parents even when their part is shared.
+        let (file, part) = match flat(&self.root).file {
+            Some(location) => location,
+            None => (self.root, crate::view::NodeId::FILE),
+        };
+        (Arc::as_ptr(&flat(&file).tree), part, self.at)
     }
 }
 
@@ -392,8 +441,10 @@ impl SyntaxNode {
     pub fn clone_subtree(&self) -> SyntaxNode {
         let (root, at) = (self.0.root, self.0.at);
         let tree = &flat(&root).tree;
-        let whole = flat(&root).file.is_none() && tree.range(0).start() == TextSize::from(0);
-        match at == 0 && whole {
+        // A sourced root can begin at zero yet cover only a prefix of the file.
+        let whole = at == 0 && flat(&root).file.is_none()
+            && usize::from(tree.range(0).len()) == tree.text().len();
+        match whole {
             true => SyntaxNode(flat_ref(root, 0)),
             // alloc: the copy's tree, shared by its cursors as every tree is
             false => SyntaxNode::new_flat_root(Arc::new(tree.subtree(at))),
@@ -549,11 +600,21 @@ impl SyntaxNode {
     }
 
     pub fn first_token(&self) -> Option<SyntaxToken> {
-        self.first_child_or_token()?.first_token()
+        self.first_child_or_token()?.edge_token(
+            Some(self),
+            |node| node.first_child_or_token(),
+            |node| node.next_sibling_or_token(),
+            |node| node.parent(),
+        )
     }
 
     pub fn last_token(&self) -> Option<SyntaxToken> {
-        self.last_child_or_token()?.last_token()
+        self.last_child_or_token()?.edge_token(
+            Some(self),
+            |node| node.last_child_or_token(),
+            |node| node.prev_sibling_or_token(),
+            |node| node.parent(),
+        )
     }
 
     #[inline]
@@ -588,12 +649,11 @@ impl SyntaxNode {
     }
 
     pub fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
-        <TokenAtOffset<SyntaxToken>>::at::<SyntaxElement>(
-            self.text_range(),
-            offset,
-            |range| self.child_or_token_at_range(range),
-            |it, offset| it.token_at_offset(offset),
-        )
+        TokenAtOffset::at(self, self.text_range(), offset, |node, byte| {
+            let (root, at) = inner(node.0.root, node.0.at);
+            let leaf = flat(&root).tree.last_starting(at, byte)?;
+            Some(flat_element(root, leaf))
+        })
     }
 
     pub fn covering_element(&self, range: TextRange) -> SyntaxElement {
@@ -636,17 +696,35 @@ impl SyntaxToken {
     pub fn next_token(&self) -> Option<SyntaxToken> {
         self.next_sibling_or_token()
             .or_else(|| self.ancestors().find_map(|it| it.next_sibling_or_token()))?
-            .first_token()
+            .edge_token(
+                None,
+                |node| node.first_child_or_token(),
+                |node| node.next_sibling_or_token(),
+                |node| node.parent(),
+            )
     }
 
     pub fn prev_token(&self) -> Option<SyntaxToken> {
         self.prev_sibling_or_token()
             .or_else(|| self.ancestors().find_map(|it| it.prev_sibling_or_token()))?
-            .last_token()
+            .edge_token(
+                None,
+                |node| node.last_child_or_token(),
+                |node| node.prev_sibling_or_token(),
+                |node| node.parent(),
+            )
     }
 }
 
 impl SyntaxElement {
+    #[inline]
+    fn siblings_with_tokens(self, direction: Direction) -> impl Iterator<Item = Self> {
+        iter::successors(Some(self), move |el| match direction {
+            Direction::Next => el.next_sibling_or_token(),
+            Direction::Prev => el.prev_sibling_or_token(),
+        })
+    }
+
     #[inline]
     pub fn text_range(&self) -> TextRange {
         self.dispatch(SyntaxNode::text_range, SyntaxToken::text_range)
@@ -699,113 +777,168 @@ impl SyntaxElement {
     pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
         self.dispatch(SyntaxNode::prev_sibling_or_token, SyntaxToken::prev_sibling_or_token)
     }
-
-    fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
-        assert!(self.text_range().start() <= offset && offset <= self.text_range().end());
-        match self {
-            // clone: the owned token the signature returns, a count bump
-            NodeOrToken::Token(token) => TokenAtOffset::Single(token.clone()),
-            NodeOrToken::Node(node) => node.token_at_offset(offset),
-        }
-    }
 }
 
 // region: impls
 
-macro_rules! impl_cursor {
-    ($name:ident, $variant:ident) => {
-        impl $name {
-            #[inline]
-            pub fn kind(&self) -> SyntaxKind {
-                self.0.kind()
-            }
+impl SyntaxNode {
+    #[inline]
+    pub fn kind(&self) -> SyntaxKind {
+        self.0.kind()
+    }
 
-            #[inline]
-            pub fn text_range(&self) -> TextRange {
-                self.0.text_range()
-            }
+    #[inline]
+    pub fn text_range(&self) -> TextRange {
+        self.0.text_range()
+    }
 
-            #[inline]
-            pub fn index(&self) -> usize {
-                self.0.index()
-            }
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.0.index()
+    }
 
-            #[inline]
-            pub fn parent(&self) -> Option<SyntaxNode> {
-                self.0.parent()
-            }
+    #[inline]
+    pub fn parent(&self) -> Option<SyntaxNode> {
+        self.0.parent()
+    }
 
-            #[inline]
-            pub fn tree_top(&self) -> SyntaxNode {
-                SyntaxNode(flat_ref(owner(self.0.root), 0))
-            }
+    #[inline]
+    pub fn tree_top(&self) -> SyntaxNode {
+        self.0.tree_top()
+    }
 
-            pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-                self.0.next_sibling_or_token()
-            }
+    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
+        self.0.next_sibling_or_token()
+    }
 
-            pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-                self.0.prev_sibling_or_token()
-            }
+    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
+        self.0.prev_sibling_or_token()
+    }
 
-            #[inline]
-            pub fn siblings_with_tokens(
-                &self,
-                direction: Direction,
-            ) -> impl Iterator<Item = SyntaxElement> {
-                // clone: the walk's owned first cursor, a count bump
-                let me: SyntaxElement = self.clone().into();
-                iter::successors(Some(me), move |el| match direction {
-                    Direction::Next => el.next_sibling_or_token(),
-                    Direction::Prev => el.prev_sibling_or_token(),
-                })
-            }
-        }
-
-        // Identity semantics for hash & eq
-        impl PartialEq for $name {
-            #[inline]
-            fn eq(&self, other: &$name) -> bool {
-                self.0.key() == other.0.key()
-            }
-        }
-
-        impl Eq for $name {}
-
-        impl Hash for $name {
-            #[inline]
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.0.key().hash(state);
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct(stringify!($name))
-                    .field("kind", &self.kind())
-                    .field("text_range", &self.text_range())
-                    .finish()
-            }
-        }
-
-        impl From<$name> for SyntaxElement {
-            #[inline]
-            fn from(value: $name) -> SyntaxElement {
-                NodeOrToken::$variant(value)
-            }
-        }
-    };
+    #[inline]
+    pub fn siblings_with_tokens(
+        &self,
+        direction: Direction,
+    ) -> impl Iterator<Item = SyntaxElement> {
+        // clone: the walk's owned first cursor, a count bump
+        SyntaxElement::from(self.clone()).siblings_with_tokens(direction)
+    }
 }
 
-impl_cursor!(SyntaxNode, Node);
-impl_cursor!(SyntaxToken, Token);
+impl PartialEq for SyntaxNode {
+    #[inline]
+    fn eq(&self, other: &SyntaxNode) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+
+impl Eq for SyntaxNode {}
+
+impl Hash for SyntaxNode {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.key().hash(state);
+    }
+}
+
+impl fmt::Debug for SyntaxNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.debug_cursor("SyntaxNode", f)
+    }
+}
+
+impl From<SyntaxNode> for SyntaxElement {
+    #[inline]
+    fn from(value: SyntaxNode) -> SyntaxElement {
+        NodeOrToken::Node(value)
+    }
+}
+
+impl SyntaxToken {
+    #[inline]
+    pub fn kind(&self) -> SyntaxKind {
+        self.0.kind()
+    }
+
+    #[inline]
+    pub fn text_range(&self) -> TextRange {
+        self.0.text_range()
+    }
+
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.0.index()
+    }
+
+    #[inline]
+    pub fn parent(&self) -> Option<SyntaxNode> {
+        self.0.parent()
+    }
+
+    #[inline]
+    pub fn tree_top(&self) -> SyntaxNode {
+        self.0.tree_top()
+    }
+
+    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
+        self.0.next_sibling_or_token()
+    }
+
+    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
+        self.0.prev_sibling_or_token()
+    }
+
+    #[inline]
+    pub fn siblings_with_tokens(
+        &self,
+        direction: Direction,
+    ) -> impl Iterator<Item = SyntaxElement> {
+        // clone: the walk's owned first cursor, a count bump
+        SyntaxElement::from(self.clone()).siblings_with_tokens(direction)
+    }
+}
+
+impl PartialEq for SyntaxToken {
+    #[inline]
+    fn eq(&self, other: &SyntaxToken) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+
+impl Eq for SyntaxToken {}
+
+impl Hash for SyntaxToken {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.key().hash(state);
+    }
+}
+
+impl fmt::Debug for SyntaxToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.debug_cursor("SyntaxToken", f)
+    }
+}
+
+impl From<SyntaxToken> for SyntaxElement {
+    #[inline]
+    fn from(value: SyntaxToken) -> SyntaxElement {
+        NodeOrToken::Token(value)
+    }
+}
 
 impl fmt::Display for SyntaxNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Plain display needs only the source slice, even for unexpanded lazy bodies.
+        // Explicit padding and truncation still apply to each token individually.
+        if f.width().is_none() && f.precision().is_none() {
+            let text = self.text_range().checked_slice(self.0.tree().text()).ok_or(fmt::Error)?;
+            return f.write_str(text);
+        }
         self.preorder_with_tokens()
             .filter_map(|event| match event {
                 WalkEvent::Enter(NodeOrToken::Token(token)) => Some(token),
-                _ => None,
+                WalkEvent::Enter(NodeOrToken::Node(_)) | WalkEvent::Leave(_) => None,
             })
             .try_for_each(|it| fmt::Display::fmt(&it, f))
     }
@@ -982,7 +1115,7 @@ impl Iterator for PreorderWithTokens {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
     use super::SyntaxNode;
     use crate::{FlatTree, FlatTreeBuilder, SyntaxKind, Text, TextRange};
@@ -991,6 +1124,34 @@ mod tests {
     const BODY: SyntaxKind = SyntaxKind(2);
     const WORD: SyntaxKind = SyntaxKind(3);
     const STATEMENT: SyntaxKind = SyntaxKind(4);
+
+    #[test]
+    fn token_walks_skip_empty_branches_but_stay_inside_the_requested_subtree() {
+        let mut builder = FlatTreeBuilder::new();
+        builder.start_node(FILE);
+        for text in ["a", "b", ""] {
+            builder.start_node(BODY);
+            builder.start_node(STATEMENT);
+            builder.finish_node();
+            builder.finish_node();
+            if !text.is_empty() {
+                builder.token(WORD, text);
+            }
+        }
+        builder.finish_node();
+        let root = SyntaxNode::new_flat_root(Arc::new(builder.finish()));
+        let Some(first) = root.first_token() else { panic!("missing first token") };
+        let Some(last) = root.last_token() else { panic!("missing last token") };
+        assert_eq!((first.text(), last.text()), ("a", "b"));
+        assert_eq!(first.next_token().as_ref(), Some(&last));
+        assert_eq!(last.prev_token().as_ref(), Some(&first));
+        assert!(first.prev_token().is_none());
+        assert!(last.next_token().is_none());
+        for empty in root.children() {
+            assert!(empty.first_token().is_none());
+            assert!(empty.last_token().is_none());
+        }
+    }
 
     /// A body's part: the body, one statement, its text one word.
     fn expand(
@@ -1013,7 +1174,9 @@ mod tests {
     /// `Arc`, so the counts show which roots live).
     #[test]
     fn a_cursor_into_a_part_keeps_its_file_and_the_last_frees_both() {
-        let mut builder = FlatTreeBuilder::sourced(String::from("ab{cd}").into());
+        let Ok(mut builder) = FlatTreeBuilder::sourced(String::from("ab{cd}").into()) else {
+            panic!("the six-byte source must fit in a flat tree");
+        };
         builder.start_node(FILE);
         builder.token(WORD, "ab");
         builder.lazy(BODY, 4);
@@ -1021,15 +1184,15 @@ mod tests {
         builder.expand_with(expand, 0);
         let tree = Arc::new(builder.finish());
         let root = SyntaxNode::new_flat_root(Arc::clone(&tree));
-        let body = root.first_child().unwrap();
+        let Some(body) = root.first_child() else { panic!("missing lazy body") };
         assert_eq!((body.kind(), body.is_lazy()), (BODY, true));
-        let statement = body.first_child().unwrap();
+        let Some(statement) = body.first_child() else { panic!("missing expanded statement") };
         let part = Arc::clone(tree.part(2));
         assert_eq!(Arc::strong_count(&part), 3, "the tree's, the part's root's and this one");
         drop((root, body));
         assert_eq!(statement.kind(), STATEMENT);
         assert_eq!(statement.text_range(), TextRange::new(2.into(), 6.into()));
-        let up = statement.parent().unwrap();
+        let Some(up) = statement.parent() else { panic!("statement lost its parent") };
         assert_eq!((up.kind(), up.parent().map(|it| it.kind())), (BODY, Some(FILE)));
         assert_eq!(up.first_child_token_text(), None, "the body's first child is a statement");
         assert_eq!(statement.first_child_token_text(), Some("{cd}"));

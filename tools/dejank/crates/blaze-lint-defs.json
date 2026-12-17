@@ -1,0 +1,208 @@
+{
+  "crate": "blaze-lint-defs",
+  "status": "dirty",
+  "edition_2026_11_ready": false,
+  "wave": 2,
+  "last_pr": 4110,
+  "fixed": [
+    {
+      "pr": 3910,
+      "lane": "H35",
+      "severity": "P1",
+      "summary": "Enforce registry bounds in LintId::from_bit, harden PHF length arithmetic, and eliminate finite-enum wildcards",
+      "mechanism": "Checked registry upper bounds in LintId::from_bit (set.rs), hardened PHF length arithmetic in index.rs, replaced finite-enum wildcard matches with exhaustive arms in lib.rs, and added unit tests in tests.rs.",
+      "files": [
+        "crates/blaze-lint-defs/src/index.rs",
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3932,
+      "lane": "H76",
+      "severity": "P1",
+      "summary": "Register 17 missing blaze::* tool lints with matching groups and default levels to align blaze-lint and blaze-lint-defs",
+      "mechanism": "Added all 17 unregistered blaze-lint tool slugs (double_indirection_arc, raw_sandbox_exec, io_ref, unused_import, unused_mut, heap_leak, constant_time, verified_by_construction, manual_wire_codec, manual_state_machine, manual_cap_threading, non_linear_transfer, silent_store_error_drop, incomplete_key_hash_destructure, lossy_map_err, eager_ok_or_construct, large_result_err) to lints.rs and names.rs within existing PHF and bitset capacities, unifying blaze-lint attribute/group/alias resolution against the canonical registry.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3985,
+      "lane": "H101",
+      "severity": "P0",
+      "summary": "Register 3 deny-by-default Horde P0 prevention lints (unchecked_align_round, branded_alloc_new, unchecked_slice_copy_cast) in blaze::general",
+      "mechanism": "Added blaze::unchecked_align_round, blaze::branded_alloc_new, and blaze::unchecked_slice_copy_cast to lints.rs and names.rs (347 Blaze definitions, 123 blaze::general members, 1460 total definitions within 23 bitset words / 1472 cap and 4096 PHF slots), leaving all pinned rustc and clippy counts/hashes unchanged.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4054,
+      "lane": "H153",
+      "severity": "P0",
+      "summary": "Register 2 deny-by-default Horde P0 prevention lints (unchecked_symbol_underscore_strip, transmute_lifetime_extend) in blaze::general",
+      "mechanism": "Added blaze::unchecked_symbol_underscore_strip and blaze::transmute_lifetime_extend to lints.rs and names.rs (349 Blaze definitions, 125 blaze::general members, 1462 total definitions within 23 bitset words / 1472 cap and 4096 PHF slots), preserving unconditional #![forbid(unsafe_code)] and all pinned rustc/clippy counts and hashes.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4110,
+      "lane": "H222",
+      "severity": "P0",
+      "summary": "Make LintId::from_bit panic-free (Option) and register deny-by-default blaze::unchecked_nan_partial_cmp_sort in blaze::general",
+      "mechanism": "Replaced panicking BitIndex::from_bit with checked LintId::from_bit(usize) -> Option<LintId> over BitArray<WORDS> and registered blaze::unchecked_nan_partial_cmp_sort at Deny in blaze::general (350 Blaze definitions, 126 blaze::general members, 1,463 total definitions within 23 bitset words / 1,472 cap and 4,096 PHF slots at seed 0, 366 buckets, max pilot 16).",
+      "files": [
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H280",
+      "severity": "P0",
+      "summary": "Add permanent prevention rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen",
+      "mechanism": "Registered all three at Deny in blaze::general. Seed 0 places all lint names in 4,096 slots with 367 buckets and maximum pilot 19. LintIds 605, 606 and 607 occupy slots 2752, 3056 and 1329. All 130 other names including aliases fit 512 slots. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H328",
+      "severity": "P0",
+      "summary": "Promote blaze_edition_as_cast and register unwrap_expect_in_prod, unchecked_index_in_prod and forbid_unsafe_by_default at Deny in blaze::edition.",
+      "mechanism": "The three new lints occupy LintIds 608 through 610. Reuse wildcard_enum_match and prefer_expect_over_allow. The registry has 356 Blaze lints and 1,469 total entries in 23 words. All names round-trip at seed 0 in 4,096 slots with 368 buckets and maximum pilot 12.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H362",
+      "severity": "P0",
+      "summary": "Pack 3 promotes lossy_map_err and registers no_macros_in_blaze_edition, ignored_fallible_result and unused_non_unit_return at Deny.",
+      "mechanism": "The 359 Blaze definitions bring the registry to 1,472 entries. LintSet reserves 24 words (1,536 bits). The lint PHF uses 4,096 slots, 369 buckets, seed 0 and maximum pilot 10.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H400",
+      "severity": "P0",
+      "summary": "Pack 4 registers legacy_vec_in_blaze_edition at Deny in blaze::edition.",
+      "mechanism": "The 360 Blaze definitions bring the registry to 1,473 entries in 24 words. The lint PHF uses 4,096 slots, 369 buckets, seed 0 and maximum pilot 10.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H421",
+      "severity": "P1",
+      "summary": "Audit Rule 138 container use and preserve the public lint options API.",
+      "mechanism": "Static inspection found no legacy container references or private allocator-storing containers in blaze-lint-defs. The registry uses inline FixedVec storage. LintOptions::opts publicly exposes alloc::vec::Vec<(String, Level)> and tests consume the field directly. No source changes were needed.",
+      "files": []
+    },
+    {
+      "lane": "H450",
+      "severity": "P1",
+      "summary": "Audit rules 127–138, clarify macro, pipeline and legacy container help, and remove unchecked registry lookups.",
+      "mechanism": "All twelve default to Deny. Rules 127–130 and 135–136 belong to blaze::general, including the two error checks also available on Rust packages. Rules 131–134 and 137–138 belong to blaze::edition. Added explicit group and metadata assertions, checked battery, level, name and group lookups, split bounded tool names without indexing, and used slice patterns for const set construction. Removed temporary test vectors and compared set insertion and removal results. Static review only. LINT_COUNT and PHF tables are unchanged.",
+      "files": [
+        "crates/blaze-lint-defs/src/batteries.rs",
+        "crates/blaze-lint-defs/src/index.rs",
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H482",
+      "severity": "P1",
+      "summary": "Align loop, combinator, and unwrap/expect help with runtime pipe targets, postfix matches, and test-wide unwrap denial.",
+      "mechanism": "Updated alloc_in_loop, clone_in_loop, manual_option_result_combinator, and unwrap_expect_in_prod descriptions (reflecting that unwrap_expect_in_prod now denies unwrap/expect everywhere in Blaze editions including tests). WildcardEnumMatch is typed Rule 99. ChainedStrMatch targets if/else chains. Neither requires new token or registry entries. No changes to lint identities, defaults, groups, counts or PHF tables. Static review only.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs"
+      ]
+    },
+    {
+      "lane": "H503",
+      "severity": "P2",
+      "summary": "Replace four blaze_phf::phf_table! invocations with explicit blaze_phf::Phf statics.",
+      "mechanism": "LEVEL_ATTRS, LINTS_BY_NAME (LINT_KEYS = &LINT_NAMES), OTHERS_BY_NAME and KNOWN_TOOLS use identical key slices, slots, buckets and Phf::new expressions, preserving bit-identical layout and lookups.",
+      "files": [
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/index.rs"
+      ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Verify the four phf_table! replacements from H503 (#4365).",
+      "mechanism": "Source review confirmed Phf::new for LINT_KEYS, OTHER_KEYS, KNOWN_TOOL_KEYS and LEVEL_ATTR_NAMES. H510 changed neither the tables nor LINT_COUNT.",
+      "files": [
+        "crates/blaze-lint-defs/src/index.rs",
+        "crates/blaze-lint-defs/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "lane": "H450",
+      "severity": "P2",
+      "summary": "The manifest already selects blaze-2026.11. Const tables, group ranges and infallible LintId lookups still depend on construction-time bounds and invariant assertions. LintOptions::opts owns unbounded ordered alloc::vec::Vec storage. A fixed bound would reject valid repeated flags and cap::Vec requires an allocator and drop protocol. Dynamic reference tests also use alloc collections.",
+      "files": [
+        "crates/blaze-lint-defs/src/batteries.rs",
+        "crates/blaze-lint-defs/src/clippy.rs",
+        "crates/blaze-lint-defs/src/index.rs",
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/options.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical #![no_std] lint metadata, PHF index, bitset, and group/level registry shared by blaze-lint, blaze-typeck, and blaze-audit; clean after H35 (#3910) and H76 lint/lint-defs seam alignment (#3932)."
+  },
+  "conclusions": [
+    "H503 static review only. No macro_rules! definitions or phf_table! calls remain. Lint identities, LINT_COUNT and WORDS are unchanged.",
+    "LintId::from_bit bounds, PHF length arithmetic, and exhaustive finite-enum matching are enforced (#3910).",
+    "All 109 registered blaze-lint item slugs (121 dense item-rule IDs, 344 Blaze definitions across 9 groups, 153 syntax-wave IDs) match blaze-lint-defs with zero orphan or unregistered tool lints (#3932).",
+    "H101 registered 3 new deny-by-default Horde P0 prevention lints (112 item tool slugs, 124 dense item-rule IDs, 347 Blaze definitions, 123 blaze::general members, 1460 total lints within 23 bitset words and 4096 PHF slots) (#3985).",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932, #3985).",
+    "H153 registers unchecked_symbol_underscore_strip and transmute_lifetime_extend at Deny in blaze::general (125 members, 349 Blaze definitions, 1462 total lints in 23 bitset words and 4096 PHF slots) (#4054).",
+    "H222 makes LintId::from_bit panic-free (Option) and registers unchecked_nan_partial_cmp_sort at Deny in blaze::general (126 members, 350 Blaze definitions, 1,463 total lints in 23 bitset words and 4,096 PHF slots) (#4110).",
+    "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
+    "H328 Pack 2 keeps the Rust and Clippy definitions unchanged and pins the Blaze edition defaults and lookup identities in registry tests. Verification was static only.",
+    "H362 Pack 3 verified exact index round trips with zero collisions across 1,910 keys in six PHF tables using BigInt arithmetic.",
+    "H400 Pack 4 verified 1,911 exact index round trips with zero collisions and rejected 5,732 negative probes in a BigInt simulation of four registry and two sequence PHF tables.",
+    "H421 found no runtime uses of FrameSortedMap or FrameVecIdx in either crate. All hits in blaze-lint are rule name tables or test fixtures. LINT_COUNT and the PHF tables are unchanged.",
+    "H482 keeps registry and lookup layout unchanged. Four help strings now describe the new syntax coverage and test-wide unwrap denial. H450 Stage-0 limitations remain open.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 4 -> 0. H503 (#4365) cleared all four sites. H450 remains open.",
+    "H514 moves glob_import to blaze::edition and adds five deny-by-default lints. The registry holds 1,478 lints in 4,096 PHF slots and 370 buckets. A BigInt simulation confirmed every key maps to its original table index at seed zero. The revised unchecked_int_arith description distinguishes token patterns from refinement proofs in blaze-typeck. This wording change received static review only.",
+    "H542 adds async_await_in_edition, legacy_proof_syntax and ad_hoc_const_or_safe_prefix to blaze::edition at Deny. The 368 Blaze lints bring the registry to 1,481 entries within the existing 24-word LintSet. A seed-zero BigInt simulation of 371 buckets and 4,096 slots verified every index and rejected each key with an appended underscore. Static review only.",
+    "H542 updates the descriptions of ambiguous_positional_args and unchecked_int_arith for natural pairs, underscore opt-outs, release overflow traps and the panic effect. Registry names and levels are unchanged. Static checks only."
+  ]
+}

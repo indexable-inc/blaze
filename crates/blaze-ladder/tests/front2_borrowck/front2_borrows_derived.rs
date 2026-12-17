@@ -86,24 +86,24 @@ fn control_moved() {
 /// The number on the printed flow's `findings N` line.
 fn findings(printed: &str) -> usize {
     let line = printed.lines().rev().find(|l| l.starts_with("findings ")).unwrap_or_else(|| panic!("no `findings` line in:\n{printed}"));
-    line["findings ".len()..].trim().parse().expect("a count")
+    crate::must_ok(line["findings ".len()..].trim().parse(), "a count")
 }
 
 #[test]
 fn derived_and_fmt_bodies_printed() {
     let heap = blaze_own::testing::heap();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let listed: Vec<(BodyRef<'_>, String, String)> = bodies
@@ -140,7 +140,7 @@ fn derived_and_fmt_bodies_printed() {
     let eq = print("eq", one("eq", ""));
     let partial_cmp = print("partial_cmp", one("partial_cmp", ""));
     let write = print("write", one("fmt", "write!"));
-    let derived_fmt_body = listed.iter().find(|(_, n, t)| n == "fmt" && !t.contains("write!")).map(|(b, _, _)| *b).expect("the derived `fmt`");
+    let derived_fmt_body = crate::must_some(listed.iter().find(|(_, n, t)| n == "fmt" && !t.contains("write!")).map(|(b, _, _)| *b), "the derived `fmt`");
     let derived_fmt = print("derived fmt", derived_fmt_body);
     let control_put = print("control_put", one("control_put", ""));
     let control_moved = print("control_moved", one("control_moved", ""));

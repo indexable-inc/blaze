@@ -20,10 +20,11 @@ use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
 use blaze_hash::Fnv1a64;
-use blaze_own::{DefaultIn, HostPath, String, Vec};
+use blaze_own::{DefaultIn, HostPath, String};
+use crate::OwnedVec;
 use blaze_text::{Writes, text_in};
 
-use crate::wire::{Out, float, names, or_default, pair_field, pair_opt, record, single, tag, unknown_tag};
+use crate::wire::{Out, float, named, or_default, pair_field, pair_opt, record, single, tag, unknown_tag};
 
 /// The socket's file name, in [`DIR`].
 pub const SOCK: &str = "host.sock";
@@ -35,9 +36,9 @@ pub const DIR: &str = "browser";
 
 /// `home`/[`DIR`]'s bytes in `alloc` (read them back with [`HostPath::from_bytes`]).
 #[must_use]
-pub fn dir<A: Allocator>(home: &HostPath, alloc: A) -> Vec<u8, A> {
+pub fn dir<A: Allocator>(home: &HostPath, alloc: A) -> crate::frame::Bytes<A> {
     let home = home.as_bytes();
-    let mut out = Vec::with_capacity_in(home.len() + 1 + DIR.len(), alloc);
+    let mut out = OwnedVec::with_capacity_in(home.len().min(4096) + 1 + DIR.len(), alloc);
     out.extend_from_slice(home);
     if !home.ends_with(b"/") {
         out.push(b'/');
@@ -197,13 +198,13 @@ pub enum KernelDown<A: Allocator> {
     Cdp { view: u64, message: String<A> },
     /// The view is gone (closed by someone, its renderer crashed, the host is stopping): why, in words.
     Closed { view: u64, why: String<A> },
-    Views { req: u64, views: Vec<ViewInfo<A>, A> },
-    Extensions { req: u64, extensions: Vec<Extension<A>, A> },
+    Views { req: u64, views: OwnedVec<ViewInfo<A>, A> },
+    Extensions { req: u64, extensions: OwnedVec<Extension<A>, A> },
     /// Where the Mac is ([`KernelUp::Location`]): degrees, the radius Core Location is sure of in metres, the altitude
     /// in metres when it has one (left out when None), and when the fix was taken (Unix ms).
     Location { req: u64, latitude: f64, longitude: f64, accuracy_m: f64, altitude_m: Option<f64>, at_ms: u64 },
     /// What Apple Maps found ([`KernelUp::Places`]).
-    Places { req: u64, places: Vec<Place<A>, A> },
+    Places { req: u64, places: OwnedVec<Place<A>, A> },
     /// A request with nothing else to say is done.
     Done { req: u64 },
     /// A request refused, naming the thing and why; `req` None (and left out) for the hello or a message that names no
@@ -237,7 +238,32 @@ pub enum PointerKind {
     Leave,
     Wheel,
 }
-names!(PointerKind { Move => "move", Down => "down", Up => "up", Leave => "leave", Wheel => "wheel" });
+
+impl PointerKind {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Down => "down",
+            Self::Up => "up",
+            Self::Leave => "leave",
+            Self::Wheel => "wheel",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for PointerKind {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for PointerKind {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Move, Self::Down, Self::Up, Self::Leave, Self::Wheel], Self::name)
+    }
+}
 
 /// A pointer event over a view.
 #[derive(Clone, Copy, PartialEq)]
@@ -265,7 +291,30 @@ pub enum KeyKind {
     /// The text a key typed, after the app's input method passed on it (CEF's CHAR), one per UTF-16 unit of `chars`.
     Char,
 }
-names!(KeyKind { Down => "down", Up => "up", Char => "char" });
+
+impl KeyKind {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Down => "down",
+            Self::Up => "up",
+            Self::Char => "char",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for KeyKind {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for KeyKind {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Down, Self::Up, Self::Char], Self::name)
+    }
+}
 
 /// A key event for the view that has focus.
 #[derive(Clone, PartialEq)]
@@ -350,7 +399,7 @@ pub enum AppUp<A: Allocator> {
 pub enum AppDown<A: Allocator> {
     Hello { schema: u32, pid: u32 },
     /// Every view, whole, after the hello and whenever one comes, goes or changes (url, title, loading, size).
-    Views { views: Vec<ViewInfo<A>, A> },
+    Views { views: OwnedVec<ViewInfo<A>, A> },
     /// The view's frames now go to `slots` IOSurfaces (this message's ports, in slot order), `w` by `h` pixels, BGRA8
     /// (sRGB), generation `generation` (`gen` on the wire): the app drops the previous generation's surfaces.
     Ring { view: u64, generation: u32, w: u32, h: u32, slots: u8 },
@@ -364,7 +413,7 @@ pub enum AppDown<A: Allocator> {
     ImeRect { view: u64, x: f32, y: f32, w: f32, h: f32 },
     Opened { req: u64, view: u64 },
     Closed { view: u64, why: String<A> },
-    Extensions { req: u64, extensions: Vec<Extension<A>, A> },
+    Extensions { req: u64, extensions: OwnedVec<Extension<A>, A> },
     /// UI view `view`'s page called `window.harnessPost(msg)` ([`AppUp::Open`]'s `ui`): `msg` exactly as it passed it.
     Message { view: u64, msg: String<A> },
     /// UI view `view`'s page tried to go to `url`, outside its origin (a link, `window.open`, a location change): the
@@ -738,8 +787,8 @@ impl<A: Allocator + Clone> FromValue<A> for Pointer {
                 y: single(f, "y")?,
                 button: or_default(f, "button", a)?,
                 clicks: or_default(f, "clicks", a)?,
-                dx: crate::wire::float_or_zero(f, "dx")? as f32,
-                dy: crate::wire::float_or_zero(f, "dy")? as f32,
+                dx: crate::wire::single_or_zero(f, "dx")?,
+                dy: crate::wire::single_or_zero(f, "dy")?,
                 mods: or_default(f, "mods", a)?,
             })
         })
@@ -868,36 +917,38 @@ mod tests {
     }
 
     #[test]
-    fn messages_round_trip() {
+    fn messages_round_trip() -> Result<(), crate::cbor::Error<TestHeap>> {
         let a = TestHeap;
         let up: AppUp<TestHeap> = AppUp::Pointer {
             view: 3,
             ev: Pointer { kind: PointerKind::Down, x: 1.5, y: 2.0, button: 0, clicks: 2, dx: 0.0, dy: 0.0, mods: mods::SHIFT },
         };
-        assert!(decode::<AppUp<_>, _>(&encode(&up, a), a).unwrap() == up);
+        assert!(decode::<AppUp<_>, _>(encode(&up, a).as_slice(), a)? == up);
         let down = KernelDown::Opened {
             req: 1,
             view: ViewInfo { view: 7, target: s("T"), size: [1280, 800], scale: 2.0, ..ViewInfo::default_in(a) },
         };
-        assert!(decode::<KernelDown<_>, _>(&encode(&down, a), a).unwrap() == down);
+        assert!(decode::<KernelDown<_>, _>(encode(&down, a).as_slice(), a)? == down);
         let ring: AppDown<TestHeap> = AppDown::Ring { view: 7, generation: 2, w: 2560, h: 1600, slots: 3 };
-        assert!(decode::<AppDown<_>, _>(&encode(&ring, a), a).unwrap() == ring);
+        assert!(decode::<AppDown<_>, _>(encode(&ring, a).as_slice(), a)? == ring);
         let open = AppUp::Open { req: 4, url: s("file:///a/index.html"), ui: true };
-        assert!(decode::<AppUp<_>, _>(&encode(&open, a), a).unwrap() == open);
+        assert!(decode::<AppUp<_>, _>(encode(&open, a).as_slice(), a)? == open);
         let msg = AppDown::Message { view: 7, msg: s(r#"{"t":"ready"}"#) };
-        assert!(decode::<AppDown<_>, _>(&encode(&msg, a), a).unwrap() == msg);
+        assert!(decode::<AppDown<_>, _>(encode(&msg, a).as_slice(), a)? == msg);
+        Ok(())
     }
 
     #[test]
-    fn a_view_that_is_not_ui_writes_no_ui_field() {
+    fn a_view_that_is_not_ui_writes_no_ui_field() -> Result<(), crate::cbor::Error<TestHeap>> {
         // The kernel's fixtures (KernelDown::Opened, Views) stay byte for byte what they were.
         let a = TestHeap;
         let plain = ViewInfo { view: 1, ..ViewInfo::default_in(a) };
         let ui = ViewInfo { ui: true, ..plain.clone() };
         let plain_bytes = encode(&plain, a);
-        assert!(!plain_bytes.windows(2).any(|w| w == b"ui"));
+        assert!(!plain_bytes.as_slice().windows(2).any(|w| w == b"ui"));
         assert!(encode(&ui, a) != plain_bytes);
-        assert!(decode::<ViewInfo<_>, _>(&encode(&ui, a), a).unwrap() == ui);
+        assert!(decode::<ViewInfo<_>, _>(encode(&ui, a).as_slice(), a)? == ui);
+        Ok(())
     }
 
     /// The exact names: the same FNV-1a 64 the inline loop computed before (offset 0xcbf29ce484222325, prime

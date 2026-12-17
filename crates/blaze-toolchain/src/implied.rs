@@ -39,7 +39,7 @@
 //! Only attributes that can change the answer have their predicates evaluated: a
 //! `#![cfg_attr(debug_assertions, allow(dead_code))]` is not refused.
 
-use blaze_own::cap::{BTreeSet, String, ThinStr, Vec};
+use blaze_own::cap::{BTreeSet, ThinStr, Vec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// What a unit's root gives it from the sysroot with nothing in its manifest.
@@ -55,7 +55,8 @@ pub enum ImplicitSysroot {
 }
 
 impl ImplicitSysroot {
-    pub(crate) const fn byte(self) -> u8 {
+    /// Stable sysroot tag shared by the manifest and world keys.
+    pub const fn byte(self) -> u8 {
         match self {
             ImplicitSysroot::None => 1,
             ImplicitSysroot::Core => 2,
@@ -94,7 +95,7 @@ pub struct RootFacts {
 /// How many files one crate's modules may span.
 pub const MAX_FILES: usize = 4096;
 
-type ErrorPath<'a> = (String, Alloc<'a>);
+type ErrorPath<'a> = (ThinStr, Alloc<'a>);
 
 /// Why a crate's files could not be read for its sysroot: the file (its path in the pack) the
 /// refusal is in, and why (its `line` is in that file).
@@ -104,7 +105,7 @@ pub struct CrateRefused<'t, 'a> {
 }
 
 impl CrateRefused<'_, '_> {
-    /// The path in the pack, including after the scan queue has been released.
+    /// The path in the pack, or empty if the root path itself could not be allocated.
     pub fn file(&self) -> &str {
         self.file.0.as_str()
     }
@@ -124,12 +125,12 @@ impl core::fmt::Display for CrateRefused<'_, '_> {
 
 impl core::error::Error for CrateRefused<'_, '_> {}
 
-/// Why a root's text could not be read for its sysroot. `line` is 1-based in the root file.
+/// Why a root's text could not be read for its sysroot. `line` is 1-based and saturates at `u32::MAX`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ImpliedRefused<'t> {
     /// A comment, string, character or bracket that does not close.
     Unclosed { what: &'static str, line: u32 },
-    /// A cfg predicate this reader does not take, with the reason.
+    /// Why a cfg predicate or module's liveness could not be evaluated.
     Predicate { why: &'static str, line: u32 },
     /// A predicate word that is no `all`, `any` or `not`.
     UnknownPredicate { name: &'t str, line: u32 },
@@ -148,6 +149,10 @@ pub enum ImpliedRefused<'t> {
     TwoModuleFiles { name: &'t str, line: u32 },
     /// A `#[path]` that is no plain string, or one that leaves the pack (`..` past its top).
     ModulePath { line: u32 },
+    /// A constructed module path could not be decoded.
+    PathEncoding { line: u32, why: core::str::Utf8Error },
+    /// The scan could not allocate storage for paths or traversal state.
+    Alloc { line: u32, why: AllocFailure },
     /// More than [`MAX_FILES`] module files.
     TooManyFiles,
 }
@@ -169,6 +174,8 @@ impl core::fmt::Display for ImpliedRefused<'_> {
             }
             ImpliedRefused::TwoModuleFiles { name, line } => write!(f, "line {line}: `mod {name};` has both `{name}.rs` and `{name}/mod.rs` (E0761)"),
             ImpliedRefused::ModulePath { line } => write!(f, "line {line}: a `#[path]` that is no plain string or leaves the crate's pack"),
+            ImpliedRefused::PathEncoding { line, why } => write!(f, "line {line}: invalid module path encoding: {why}"),
+            ImpliedRefused::Alloc { line, why } => write!(f, "line {line}: while scanning modules: {why}"),
             ImpliedRefused::TooManyFiles => write!(f, "the crate's modules span more than {MAX_FILES} files"),
         }
     }
@@ -180,14 +187,16 @@ impl core::error::Error for ImpliedRefused<'_> {}
 pub const MAX_DEPTH: usize = 32;
 
 fn line_of(text: &str, at: usize) -> u32 {
-    let lines = text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count();
-    1 + u32::from_le_bytes(lines.to_le_bytes()[..4].try_into().expect("four low bytes"))
+    let lines = text.bytes().take(at).filter(|b| *b == b'\n').count();
+    u32::try_from(lines).unwrap_or(u32::MAX).saturating_add(1)
 }
 
 /// One token of Rust's lexical grammar, as far as attributes and item heads need it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tok<'t> {
     Ident(&'t str),
+    /// The name without `r#`, usable as an identifier but never a keyword.
+    Raw(&'t str),
     /// A plain or raw string literal with no escape in it: its text.
     Str(&'t str),
     /// Any other literal (an escaped, byte or C string, a character, a number) or a lifetime.
@@ -211,11 +220,15 @@ struct Lexer<'t> {
 
 impl<'t> Lexer<'t> {
     fn byte(&self, at: usize) -> Option<u8> {
-        if at < self.end { Some(self.text.as_bytes()[at]) } else { None }
+        if at < self.end { self.text.as_bytes().get(at).copied() } else { None }
     }
 
     fn line(&self, at: usize) -> u32 {
         line_of(self.text, at)
+    }
+
+    fn token_text(&self, start: usize) -> Result<&'t str, ImpliedRefused<'t>> {
+        self.text.get(start..self.at).ok_or_else(|| ImpliedRefused::Unclosed { what: "token", line: self.line(start) })
     }
 
     /// Past whitespace and comments (inner and outer doc comments are attributes that give no
@@ -235,7 +248,7 @@ impl<'t> Lexer<'t> {
                 (Some(b'/'), Some(b'*')) => {
                     let start = self.at;
                     self.at += 2;
-                    let mut depth = 1u32;
+                    let mut depth = 1usize;
                     while depth > 0 {
                         match (self.byte(self.at), self.byte(self.at + 1)) {
                             (None, _) => return Err(ImpliedRefused::Unclosed { what: "block comment", line: self.line(start) }),
@@ -247,11 +260,11 @@ impl<'t> Lexer<'t> {
                                 depth -= 1;
                                 self.at += 2;
                             }
-                            _ => self.at += 1,
+                            (Some(_), _) => self.at += 1,
                         }
                     }
                 }
-                _ => return Ok(()),
+                (None, _) | (Some(_), _) => return Ok(()),
             }
         }
     }
@@ -269,8 +282,9 @@ impl<'t> Lexer<'t> {
                     self.at += 2;
                 }
                 Some(b'"') => {
+                    let text = self.token_text(open + 1)?;
                     self.at += 1;
-                    return Ok((&self.text[open + 1..self.at - 1], escaped));
+                    return Ok((text, escaped));
                 }
                 Some(_) => self.at += 1,
             }
@@ -295,7 +309,7 @@ impl<'t> Lexer<'t> {
             match self.byte(self.at) {
                 None => return Err(ImpliedRefused::Unclosed { what: "raw string", line: self.line(open) }),
                 Some(b'"') if (1..=hashes).all(|k| self.byte(self.at + k) == Some(b'#')) => {
-                    let text = &self.text[start..self.at];
+                    let text = self.token_text(start)?;
                     self.at += 1 + hashes;
                     return Ok(text);
                 }
@@ -333,7 +347,7 @@ impl<'t> Lexer<'t> {
             return Ok(());
         }
         // A lifetime or a label.
-        while self.byte(self.at).is_some_and(ident_byte) {
+        while self.byte(self.at).map_or(false, ident_byte) {
             self.at += 1;
         }
         Ok(())
@@ -354,16 +368,16 @@ impl<'t> Lexer<'t> {
                 Tok::Lit
             }
             b'0'..=b'9' => {
-                while self.byte(self.at).is_some_and(ident_byte) {
+                while self.byte(self.at).map_or(false, ident_byte) {
                     self.at += 1;
                 }
                 Tok::Lit
             }
             c if ident_byte(c) => {
-                while self.byte(self.at).is_some_and(ident_byte) {
+                while self.byte(self.at).map_or(false, ident_byte) {
                     self.at += 1;
                 }
-                let word = &self.text[start..self.at];
+                let word = self.token_text(start)?;
                 match (word, self.byte(self.at)) {
                     ("b" | "c", Some(b'"')) => {
                         self.quoted()?;
@@ -379,17 +393,17 @@ impl<'t> Lexer<'t> {
                             if word == "r" { Tok::Str(text) } else { Tok::Lit }
                         }
                         // `r#ident`: a raw identifier.
-                        None if word == "r" && self.byte(self.at + 1).is_some_and(ident_byte) => {
+                        None if word == "r" && self.byte(self.at + 1).map_or(false, ident_byte) => {
                             self.at += 1;
                             let name = self.at;
-                            while self.byte(self.at).is_some_and(ident_byte) {
+                            while self.byte(self.at).map_or(false, ident_byte) {
                                 self.at += 1;
                             }
-                            Tok::Ident(&self.text[name..self.at])
+                            Tok::Raw(self.token_text(name)?)
                         }
                         None => Tok::Ident(word),
                     },
-                    _ => Tok::Ident(word),
+                    (_, Some(_)) | (_, None) => Tok::Ident(word),
                 }
             }
             b'(' | b'[' | b'{' => {
@@ -411,7 +425,7 @@ impl<'t> Lexer<'t> {
     /// Past a bracketed group whose opener was just read at `open`: the range inside it.
     fn group(&mut self, open: usize) -> Result<(usize, usize), ImpliedRefused<'t>> {
         let inside = self.at;
-        let mut depth = 1u32;
+        let mut depth = 1usize;
         loop {
             match self.next()? {
                 None => return Err(ImpliedRefused::Unclosed { what: "bracket", line: self.line(open) }),
@@ -437,7 +451,15 @@ pub type Cfg<'c> = &'c [(&'c str, Option<&'c str>)];
 enum Holds<'t> {
     Yes,
     No,
-    Unknown(ImpliedRefused<'t>),
+    Unknown(Undecided<'t>),
+}
+
+/// Retain the source offset until an edge actually needs this answer. Counting
+/// lines eagerly rescans the file prefix for every profile-gated item.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Undecided<'t> {
+    Profile(&'t str, &'t str, usize),
+    Predicate(&'t str, &'t str, usize),
 }
 
 impl<'t> Holds<'t> {
@@ -447,19 +469,19 @@ impl<'t> Holds<'t> {
 
     /// Both: `No` wins over an unknown, which wins over `Yes`.
     fn and(self, other: Holds<'t>) -> Holds<'t> {
-        match (self, other) {
-            (Holds::No, _) | (_, Holds::No) => Holds::No,
-            (Holds::Unknown(e), _) | (_, Holds::Unknown(e)) => Holds::Unknown(e),
-            _ => Holds::Yes,
+        match self {
+            Holds::No => Holds::No,
+            Holds::Yes => other,
+            Holds::Unknown(_) => if other == Holds::No { Holds::No } else { self },
         }
     }
 
     /// Either: `Yes` wins over an unknown, which wins over `No`.
     fn or(self, other: Holds<'t>) -> Holds<'t> {
-        match (self, other) {
-            (Holds::Yes, _) | (_, Holds::Yes) => Holds::Yes,
-            (Holds::Unknown(e), _) | (_, Holds::Unknown(e)) => Holds::Unknown(e),
-            _ => Holds::No,
+        match self {
+            Holds::Yes => Holds::Yes,
+            Holds::No => other,
+            Holds::Unknown(_) => if other == Holds::Yes { Holds::Yes } else { self },
         }
     }
 
@@ -467,7 +489,7 @@ impl<'t> Holds<'t> {
         match self {
             Holds::Yes => Holds::No,
             Holds::No => Holds::Yes,
-            unknown => unknown,
+            Holds::Unknown(e) => Holds::Unknown(e),
         }
     }
 
@@ -476,14 +498,15 @@ impl<'t> Holds<'t> {
         match self {
             Holds::Yes => Ok(true),
             Holds::No => Ok(false),
-            Holds::Unknown(e) => Err(e),
+            Holds::Unknown(Undecided::Profile(name, text, at)) => Err(ImpliedRefused::ProfileAtom { name, line: line_of(text, at) }),
+            Holds::Unknown(Undecided::Predicate(name, text, at)) => Err(ImpliedRefused::UnknownPredicate { name, line: line_of(text, at) }),
         }
     }
 }
 
-fn atom<'t>(name: &'t str, value: Option<&str>, cfg: Cfg<'_>, text: &str, at: usize) -> Holds<'t> {
+fn atom<'t>(name: &'t str, value: Option<&str>, cfg: Cfg<'_>, text: &'t str, at: usize) -> Holds<'t> {
     if name == "debug_assertions" {
-        return Holds::Unknown(ImpliedRefused::ProfileAtom { name, line: line_of(text, at) });
+        return Holds::Unknown(Undecided::Profile(name, text, at));
     }
     Holds::of(cfg.iter().any(|(n, v)| *n == name && *v == value))
 }
@@ -505,7 +528,7 @@ fn predicate<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<bool, ImpliedRefuse
 /// recursion); `lx` is left just past it. A predicate this reader does not take, or a
 /// profile's atom, is `Unknown` (its refusal kept); a token no predicate holds is refused.
 fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefused<'t>> {
-    let mut stack = [(Combine::All, Holds::No, 0u32); MAX_DEPTH];
+    let mut stack = [(Combine::All, Holds::No, 0usize); MAX_DEPTH];
     let mut depth = 0usize;
     loop {
         let before = lx.at;
@@ -513,7 +536,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
             return Err(ImpliedRefused::Predicate { why: "a cfg predicate cut short", line: lx.line(before) });
         };
         let value = match tok {
-            Tok::Ident(name) => {
+            Tok::Ident(name) | Tok::Raw(name) => {
                 let save = lx.at;
                 match lx.next()? {
                     Some((Tok::Open(b'('), open)) => {
@@ -528,41 +551,45 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
                             }
                         };
                         if !matches!(name, "all" | "any" | "not") {
-                            Holds::Unknown(ImpliedRefused::UnknownPredicate { name, line: lx.line(at) })
+                            Holds::Unknown(Undecided::Predicate(name, lx.text, at))
                         } else {
-                            if depth == MAX_DEPTH {
-                                return Err(ImpliedRefused::TooDeep { line: lx.line(at) });
-                            }
-                            stack[depth] = (kind, Holds::of(kind == Combine::All), 0);
+                            let slot = stack.get_mut(depth).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
+                            *slot = (kind, Holds::of(kind == Combine::All), 0);
                             depth += 1;
                             continue;
                         }
                     }
                     Some((Tok::Punct(b'='), _)) => match lx.next()? {
                         Some((Tok::Str(value), _)) => atom(name, Some(value), cfg, lx.text, at),
-                        _ => return Err(ImpliedRefused::ValueForm { line: lx.line(at) }),
+                        Some(_) | None => return Err(ImpliedRefused::ValueForm { line: lx.line(at) }),
                     },
-                    _ => {
+                    Some(_) | None => {
                         lx.at = save;
-                        atom(name, None, cfg, lx.text, at)
+                        match name {
+                            "true" if matches!(tok, Tok::Ident(_)) => Holds::Yes,
+                            "false" if matches!(tok, Tok::Ident(_)) => Holds::No,
+                            _ => atom(name, None, cfg, lx.text, at),
+                        }
                     }
                 }
             }
             Tok::Punct(b',') if depth > 0 => continue,
             Tok::Close(b')') if depth > 0 => {
                 depth -= 1;
-                let (kind, acc, n) = stack[depth];
+                let &(kind, acc, n) = stack.get(depth).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
                 if kind == Combine::Not && n != 1 {
                     return Err(ImpliedRefused::Predicate { why: "`not(..)` of other than one predicate", line: lx.line(at) });
                 }
                 acc
             }
-            _ => return Err(ImpliedRefused::Predicate { why: "a token no cfg predicate holds", line: lx.line(at) }),
+            Tok::Str(_) | Tok::Lit | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) => {
+                return Err(ImpliedRefused::Predicate { why: "a token no cfg predicate holds", line: lx.line(at) });
+            }
         };
         if depth == 0 {
             return Ok(value);
         }
-        let top = &mut stack[depth - 1];
+        let top = stack.get_mut(depth - 1).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
         top.2 += 1;
         top.1 = match top.0 {
             Combine::All => top.1.and(value),
@@ -574,9 +601,9 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
 
 /// The attributes inside a `cfg_attr(pred, a, b, ..)` whose `(` was just read: `pred`'s
 /// start, and the ranges of `a`, `b`, .. pushed onto `out`; `lx` is left past the `)`.
-fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges) -> Result<usize, ImpliedRefused<'t>> {
+fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges, child_depth: usize) -> Result<usize, ImpliedRefused<'t>> {
     let pred = lx.at;
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     // Past the predicate, to its depth-0 comma.
     loop {
         match lx.next()? {
@@ -596,12 +623,12 @@ fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges) -> Result<usize, Imp
             None => return Err(ImpliedRefused::Unclosed { what: "`cfg_attr`", line: lx.line(pred) }),
             Some((Tok::Open(_), _)) => depth += 1,
             Some((Tok::Close(_), at)) if depth == 0 => {
-                out.push((start, at), lx.text, at)?;
+                out.push((start, at), child_depth, lx.text, at)?;
                 return Ok(pred);
             }
             Some((Tok::Close(_), _)) => depth -= 1,
             Some((Tok::Punct(b','), at)) if depth == 0 => {
-                out.push((start, at), lx.text, at)?;
+                out.push((start, at), child_depth, lx.text, at)?;
                 start = lx.at;
             }
             Some(_) => {}
@@ -611,34 +638,32 @@ fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges) -> Result<usize, Imp
 
 /// A bounded work list of attribute ranges.
 struct Ranges {
-    items: [(usize, usize); MAX_DEPTH],
+    items: [((usize, usize), usize); MAX_DEPTH],
     len: usize,
 }
 
 impl Ranges {
     fn new() -> Ranges {
-        Ranges { items: [(0, 0); MAX_DEPTH], len: 0 }
+        Ranges { items: [((0, 0), 0); MAX_DEPTH], len: 0 }
     }
 
-    fn push<'t>(&mut self, range: (usize, usize), text: &str, at: usize) -> Result<(), ImpliedRefused<'t>> {
-        if self.len == MAX_DEPTH {
-            return Err(ImpliedRefused::TooDeep { line: line_of(text, at) });
-        }
-        self.items[self.len] = range;
+    fn push<'t>(&mut self, range: (usize, usize), depth: usize, text: &str, at: usize) -> Result<(), ImpliedRefused<'t>> {
+        let slot = self.items.get_mut(self.len).ok_or_else(|| ImpliedRefused::TooDeep { line: line_of(text, at) })?;
+        *slot = (range, depth);
         self.len += 1;
         Ok(())
     }
 
-    fn pop(&mut self) -> Option<(usize, usize)> {
+    fn pop(&mut self) -> Option<((usize, usize), usize)> {
         self.len = self.len.checked_sub(1)?;
-        Some(self.items[self.len])
+        self.items.get(self.len).copied()
     }
 }
 
 /// The first word of the attribute at `range` (`None` for an empty one or a path).
 fn word_of<'t>(text: &'t str, range: (usize, usize)) -> Result<Option<(&'t str, Lexer<'t>)>, ImpliedRefused<'t>> {
     let mut lx = Lexer { text, at: range.0, end: range.1 };
-    let Some((Tok::Ident(word), _)) = lx.next()? else { return Ok(None) };
+    let Some((Tok::Ident(word) | Tok::Raw(word), _)) = lx.next()? else { return Ok(None) };
     let mut after = lx;
     if let Some((Tok::Punct(b':'), _)) = after.next()? {
         return Ok(None);
@@ -658,8 +683,10 @@ fn expand<'t>(
     mut each: impl FnMut(&'t str, Lexer<'t>) -> Result<(), ImpliedRefused<'t>>,
 ) -> Result<(), ImpliedRefused<'t>> {
     let mut work = Ranges::new();
-    work.push(range, text, range.0)?;
-    while let Some(range) = work.pop() {
+    work.push(range, 0, text, range.0)?;
+    // Pending work alone cannot bound a single-child chain. Track depth
+    // per entry so independent siblings do not consume each other's limit.
+    while let Some((range, depth)) = work.pop() {
         let Some((word, mut lx)) = word_of(text, range)? else { continue };
         if word != "cfg_attr" {
             if relevant(word) {
@@ -667,20 +694,24 @@ fn expand<'t>(
             }
             continue;
         }
+        if depth == MAX_DEPTH {
+            return Err(ImpliedRefused::TooDeep { line: lx.line(range.0) });
+        }
         let Some((Tok::Open(b'('), _)) = lx.next()? else { continue };
         let mut parts = Ranges::new();
-        let pred = cfg_attr_parts(&mut lx, &mut parts)?;
+        let pred = cfg_attr_parts(&mut lx, &mut parts, depth + 1)?;
         let mut any = false;
-        for part in &parts.items[..parts.len] {
-            any |= word_of(text, *part)?.is_some_and(|(w, _)| w == "cfg_attr" || relevant(w));
+        let parts = parts.items.get(..parts.len).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(range.0) })?;
+        for &(part, _) in parts {
+            any |= word_of(text, part)?.map_or(false, |(w, _)| w == "cfg_attr" || relevant(w));
         }
         if !any {
             continue;
         }
         let mut p = Lexer { text, at: pred, end: range.1 };
         if predicate(&mut p, cfg)? {
-            for part in &parts.items[..parts.len] {
-                work.push(*part, text, part.0)?;
+            for &(part, child_depth) in parts {
+                work.push(part, child_depth, text, part.0)?;
             }
         }
     }
@@ -690,7 +721,7 @@ fn expand<'t>(
 /// The sysroot facts of a crate whose root file is `root` (its path in the crate's pack), every
 /// module file read by its pack path through `read` (`None`: no UTF-8 file there), under the
 /// unit's `cfg` (the target's atoms and `feature = ".."` per feature on). A work list of
-/// files, each read once; no recursion.
+/// files, each scanned once per child-directory context; no recursion.
 pub fn crate_facts<'t, 'a>(root: &str, read: impl Fn(&str) -> Option<&'t str>, cfg: Cfg<'_>, alloc: Alloc<'a>) -> Result<RootFacts, CrateRefused<'t, 'a>> {
     with alloc = alloc { scan_crate(root, read, cfg) }
 }
@@ -700,41 +731,53 @@ using alloc: Alloc<'a> {
     fn release_path(#[blaze::consumes] (file, alloc): ErrorPath<'_>) {
         file.drop_with(alloc);
     }
-    let refused = |file: &str, why: ImpliedRefused<'t>| {
-        let path = with alloc = alloc { String::from_str(file) };
-        CrateRefused { file: LinearGuard::new((path, alloc), release_path as for<'b> fn(ErrorPath<'b>)), why }
+    let owned_refusal = |file: ThinStr, why: ImpliedRefused<'t>| {
+        CrateRefused { file: LinearGuard::new((file, alloc), release_path), why }
+    };
+    // Keep the path even if indexing it failed for lack of memory.
+    let refused = |file: &ThinStr, why: ImpliedRefused<'t>| {
+        owned_refusal(file.share(), why)
     };
     // Each file: its pack path, whether its own module's children sit beside it (a root, a
     // `mod.rs`, or a file a `#[path]` loads: rustc's owned directory) or under its stem, and
     // whether the `mod` that loads it is live (`Unknown` under a profile's atom).
     let release = move |v: Vec<Found<'t>>| v.drop_with_fn(alloc, |f| f.path.drop_with(alloc));
-    let mut files = LinearGuard::new(Vec::with_capacity(1), release);
+    let mut files = LinearGuard::new(Vec::new(), release);
     let mut found = LinearGuard::new(Vec::new(), release);
     // The queue and the index share each path. Preserve first-discovery order for diagnostics.
-    let mut seen = LinearGuard::new(BTreeSet::new(), move |mut paths: BTreeSet<ThinStr>| {
+    // A file reached both as `mod x;` and by `#[path = "x.rs"]` has
+    // different children in those contexts, even though the bytes coincide.
+    let release_index = move |mut paths: BTreeSet<ThinStr>| {
         with alloc = alloc {
             while let Some(path) = paths.pop_first() {
                 path.drop_with(alloc);
             }
         }
         paths.drop_with(alloc);
-    });
-    files.push(Found { path: ThinStr::from_str(root), owned: true, live: Holds::Yes });
-    remember(&mut seen, &files[0].path);
+    };
+    let mut owned_paths = LinearGuard::new(BTreeSet::new(), release_index);
+    let mut stem_paths = LinearGuard::new(BTreeSet::new(), release_index);
+    let root = ThinStr::try_from_str(root).map_err(|err| owned_refusal(ThinStr::empty(), scan_alloc(err, 1)))?;
+    files.try_push(Found { path: root, owned: true, live: Holds::Yes })
+        .map_err(|err| owned_refusal(err.value.path, scan_alloc(err.why, 1)))?;
+    let mut unique_files = 1;
     let mut facts = RootFacts { sysroot: ImplicitSysroot::Std, extern_core: false, extern_alloc: false, extern_std: false };
     let mut dir = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     let mut next = 0;
-    while next < files.len() {
+    while let Some(entry) = files.get(next) {
         let at = next;
         next += 1;
-        let shown = files[at].path.as_str();
-        let path = shown.as_bytes();
+        let current = &entry.path;
+        if at == 0 {
+            remember(&mut owned_paths, current).map_err(|why| refused(current, why))?;
+        }
+        let shown = current.as_str();
         let Some(text) = read(shown) else {
             // A module file was found by `read` before it was listed: only the root can be absent.
-            return Err(refused(shown, ImpliedRefused::NoRoot));
+            return Err(refused(current, ImpliedRefused::NoRoot));
         };
         let start = if at == 0 {
-            let (sysroot, start) = root_inner(text, cfg).map_err(|why| refused(shown, why))?;
+            let (sysroot, start) = root_inner(text, cfg).map_err(|why| refused(current, why))?;
             facts.sysroot = sysroot;
             start
         } else if text.starts_with('\u{feff}') {
@@ -742,50 +785,61 @@ using alloc: Alloc<'a> {
         } else {
             0
         };
-        let cut = path.iter().rposition(|b| *b == b'/');
-        let parent = &path[..cut.unwrap_or(0)];
+        let (parent, name) = shown.rsplit_once('/').unwrap_or(("", shown));
+        let parent = parent.as_bytes();
+        let name = name.as_bytes();
         dir.clear();
-        dir.extend_from_slice(parent);
-        let name = &path[cut.map_or(0, |c| c + 1)..];
-        if !files[at].owned && name != b"mod.rs".as_slice() {
-            push_segment(&mut dir, name.strip_suffix(b".rs".as_slice()).unwrap_or(name));
+        dir.try_extend_from_slice(parent).map_err(|err| refused(current, scan_alloc(err, 1)))?;
+        if !entry.owned && name != b"mod.rs".as_slice() {
+            push_segment(&mut dir, name.strip_suffix(b".rs".as_slice()).unwrap_or(name))
+                .map_err(|err| refused(current, scan_alloc(err, 1)))?;
         }
-        scan_file(text, start, cfg, files[at].live, parent, &mut dir, &read, &mut facts, &mut found).map_err(|why| refused(shown, why))?;
+        scan_file(text, start, cfg, entry.live, parent, &mut dir, &read, &mut facts, &mut found).map_err(|why| refused(current, why))?;
         found.reverse();
         while let Some(file) = found.pop() {
             let file = LinearGuard::new(file, move |f: Found<'t>| f.path.drop_with(alloc));
+            let (seen, other) = if file.owned { (&mut owned_paths, &stem_paths) } else { (&mut stem_paths, &owned_paths) };
             if seen.contains(file.path.as_str()) {
                 continue;
             }
-            if files.len() == MAX_FILES {
-                return Err(refused(files[at].path.as_str(), ImpliedRefused::TooManyFiles));
+            if !other.contains(file.path.as_str()) {
+                if unique_files == MAX_FILES {
+                    let source = files.get(at).ok_or_else(|| refused(&file.path, ImpliedRefused::NoRoot))?;
+                    return Err(refused(&source.path, ImpliedRefused::TooManyFiles));
+                }
+                unique_files += 1;
             }
-            remember(&mut seen, &file.path);
-            files.reserve(1);
-            files.push(LinearGuard::dismiss(file));
+            remember(seen, &file.path).map_err(|why| refused(&file.path, why))?;
+            files.try_push(LinearGuard::dismiss(file))
+                .map_err(|err| owned_refusal(err.value.path, scan_alloc(err.why, 1)))?;
         }
     }
     Ok(facts)
 }
 
 /// Only called for new paths. A rejected insert returns ownership of the shared handle.
-fn remember(seen: &mut BTreeSet<ThinStr>, path: &ThinStr) using alloc: Alloc<'_> {
+fn remember(seen: &mut BTreeSet<ThinStr>, path: &ThinStr) -> Result<(), ImpliedRefused<'static>> using alloc: Alloc<'_> {
     if let Err(err) = seen.try_insert(path.share()) {
         err.value.drop_with(alloc);
-        panic!("indexing module path: {}", err.why);
+        return Err(scan_alloc(err.why, 1));
     }
+    Ok(())
+}
+
+fn scan_alloc(why: AllocFailure, line: u32) -> ImpliedRefused<'static> {
+    ImpliedRefused::Alloc { why, line }
 }
 
 /// `segment` appended to the path `dir` with a `/` between.
-fn push_segment(dir: &mut Vec<u8>, segment: &[u8]) using alloc: Alloc<'_> {
+fn push_segment(dir: &mut Vec<u8>, segment: &[u8]) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     if !dir.is_empty() {
-        dir.push(b'/');
+        dir.try_push(b'/').map_err(|err| err.why)?;
     }
-    dir.extend_from_slice(segment);
+    dir.try_extend_from_slice(segment)
 }
 
-/// `path` with its `.` and `..` segments taken out, into `out`; `None` when a `..` leaves the top.
-fn normalized(path: &[u8], out: &mut Vec<u8>) -> Option<()> using alloc: Alloc<'_> {
+/// Remove `.` and `..` segments, refusing a `..` that leaves the top.
+fn normalized(path: &[u8], out: &mut Vec<u8>, line: &impl Fn() -> u32) -> Result<(), ImpliedRefused<'static>> using alloc: Alloc<'_> {
     out.clear();
     for segment in path.split(|b| *b == b'/') {
         match segment {
@@ -793,14 +847,14 @@ fn normalized(path: &[u8], out: &mut Vec<u8>) -> Option<()> using alloc: Alloc<'
             b".." => {
                 let cut = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
                 if out.is_empty() {
-                    return None;
+                    return Err(ImpliedRefused::ModulePath { line: line() });
                 }
                 out.truncate(cut);
             }
-            _ => push_segment(out, segment),
+            _ => push_segment(out, segment).map_err(|err| scan_alloc(err, line()))?,
         }
     }
-    Some(())
+    Ok(())
 }
 
 /// One brace a file's scan is inside: whether what it holds is live, the length of the
@@ -810,7 +864,7 @@ fn normalized(path: &[u8], out: &mut Vec<u8>) -> Option<()> using alloc: Alloc<'
 struct Brace<'t> {
     live: Holds<'t>,
     dir_len: usize,
-    group: u32,
+    group: usize,
     module: bool,
 }
 
@@ -846,16 +900,41 @@ fn scan_file<'t>(
     // The outer attributes read since the last item or statement ended: whether their `cfg`s
     // hold, and the `#[path]` among them.
     let mut pending_live = Holds::Yes;
-    let mut pending_path: Option<&'t str> = None;
+    let mut pending_path: Option<Lexer<'t>> = None;
+    // Only a simple path starting immediately after the outer attributes can
+    // introduce a macro item. A macro in a signature belongs to that item.
+    #[derive(Clone, Copy)]
+    enum Prefix {
+        Start,
+        Segment,
+        Colon,
+        Separator,
+        Other,
+    }
+    let mut prefix = Prefix::Start;
     // `(` and `[` open inside the innermost brace.
-    let mut group = 0u32;
-    let mut inline = 0u32;
+    let mut group = 0usize;
+    let mut inline = 0usize;
     let mut candidate = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     let mut path_buf = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     while let Some((tok, at)) = lx.next()? {
         // Count only on refusal. Counting on every module would rescan each prefix.
         let line = || line_of(text, at);
         let live = braces.last().map_or(file_live, |b| b.live).and(pending_live);
+        // Module items never end at a comma. A generic parameter or where-clause
+        // separator must keep the item's cfg in force through its body.
+        let in_module = braces.last().map_or(true, |b| b.module);
+        let boundary = group == 0 && (matches!(tok, Tok::Punct(b';'))
+            || (matches!(tok, Tok::Punct(b',')) && !in_module));
+        prefix = match tok {
+            Tok::Punct(b'#') if matches!(prefix, Prefix::Start) => Prefix::Start,
+            Tok::Ident(_) | Tok::Raw(_) if matches!(prefix, Prefix::Start | Prefix::Separator) => Prefix::Segment,
+            Tok::Punct(b':') if matches!(prefix, Prefix::Start | Prefix::Segment) => Prefix::Colon,
+            Tok::Punct(b':') if matches!(prefix, Prefix::Colon) => Prefix::Separator,
+            Tok::Open(b'{') | Tok::Close(b'}') => Prefix::Start,
+            Tok::Punct(_) if boundary => Prefix::Start,
+            Tok::Ident(_) | Tok::Raw(_) | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) | Tok::Str(_) | Tok::Lit => Prefix::Other,
+        };
         match tok {
             Tok::Punct(b'#') => {
                 let save = lx.at;
@@ -869,14 +948,16 @@ fn scan_file<'t>(
                     continue;
                 };
                 let range = lx.group(open)?;
+                // A parameter's cfg inside a module item's signature cannot disable the item.
+                if !inner && in_module && !matches!(prefix, Prefix::Start) {
+                    continue;
+                }
                 let (mut holds, mut path) = (Holds::Yes, None);
                 expand(text, range, cfg, |w| matches!(w, "cfg" | "path"), |word, mut rest| {
                     let at_rest = rest.at;
                     if word == "path" {
-                        match (rest.next()?, rest.next()?) {
-                            (Some((Tok::Punct(b'='), _)), Some((Tok::Str(p), _))) => path = Some(p),
-                            _ => return Err(ImpliedRefused::ModulePath { line: rest.line(at_rest) }),
-                        }
+                        // A later cfg can still disable the module.
+                        path = Some(rest);
                         return Ok(());
                     }
                     let Some((Tok::Open(b'('), _)) = rest.next()? else {
@@ -899,37 +980,54 @@ fn scan_file<'t>(
             }
             Tok::Ident("mod") if group == 0 => {
                 let save = lx.at;
-                let (Some((Tok::Ident(name), _)), Some((after, _))) = (lx.next()?, lx.next()?) else {
+                let (Some((Tok::Ident(name) | Tok::Raw(name), _)), Some((after, _))) = (lx.next()?, lx.next()?) else {
                     lx.at = save;
                     continue;
+                };
+                let path = match pending_path {
+                    Some(mut rest) if live != Holds::No => {
+                        let at_rest = rest.at;
+                        match (rest.next()?, rest.next()?) {
+                            (Some((Tok::Punct(b'='), _)), Some((Tok::Str(p), _)))
+                                if !p.is_empty() && !p.starts_with('/') && !p.contains('\\') && !p.contains(':') && !p.contains('\0') => Some(p),
+                            (None, _) | (Some(_), _) => return Err(ImpliedRefused::ModulePath { line: rest.line(at_rest) }),
+                        }
+                    }
+                    Some(_) | None => None,
                 };
                 match after {
                     Tok::Punct(b';') => {
                         if live != Holds::No {
-                            let base: &[u8] = if inline == 0 { parent } else { &dir[..] };
-                            let owned = module_file(name, pending_path, base, &dir[..], read, (&mut candidate, &mut path_buf), line)?;
-                            found.reserve(1);
-                            let path = ThinStr::from_str(core::str::from_utf8(&path_buf).expect("joined UTF-8 module path"));
-                            found.push(Found { path, owned, live });
+                            let base: &[u8] = if inline == 0 { parent } else { dir.as_slice() };
+                            let owned = module_file(name, path, base, dir.as_slice(), read, (&mut candidate, &mut path_buf), line)?;
+                            let path = core::str::from_utf8(&path_buf).map_err(|why| ImpliedRefused::PathEncoding { line: line(), why })?;
+                            let path = ThinStr::try_from_str(path).map_err(|err| scan_alloc(err, line()))?;
+                            if let Err(err) = found.try_push(Found { path, owned, live }) {
+                                err.value.path.drop_with(alloc);
+                                return Err(scan_alloc(err.why, line()));
+                            }
                         }
+                        prefix = Prefix::Start;
                         pending_live = Holds::Yes;
                         pending_path = None;
                     }
                     Tok::Open(b'{') => {
-                        braces.push(Brace { live, dir_len: dir.len(), group, module: true });
-                        push_segment(dir, pending_path.unwrap_or(name).as_bytes());
+                        braces.try_push(Brace { live, dir_len: dir.len(), group, module: true })
+                            .map_err(|err| scan_alloc(err.why, line()))?;
+                        push_segment(dir, path.unwrap_or(name).as_bytes()).map_err(|err| scan_alloc(err, line()))?;
                         inline += 1;
                         group = 0;
+                        prefix = Prefix::Start;
                         pending_live = Holds::Yes;
                         pending_path = None;
                     }
-                    _ => lx.at = save,
+                    Tok::Ident(_) | Tok::Raw(_) | Tok::Str(_) | Tok::Lit | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) => lx.at = save,
                 }
             }
             Tok::Ident("extern") => {
                 let save = lx.at;
                 match (lx.next()?, lx.next()?) {
-                    (Some((Tok::Ident("crate"), _)), Some((Tok::Ident(name), _))) => {
+                    (Some((Tok::Ident("crate"), _)), Some((Tok::Ident(name) | Tok::Raw(name), _))) => {
                         let slot = match name {
                             "core" => Some(&mut facts.extern_core),
                             "alloc" => Some(&mut facts.extern_alloc),
@@ -940,14 +1038,14 @@ fn scan_file<'t>(
                             *slot |= live.known()?;
                         }
                     }
-                    _ => lx.at = save,
+                    (None, _) | (Some(_), _) => lx.at = save,
                 }
             }
             // A `macro` item (decl_macro): its rules are no items.
             Tok::Ident("macro") if group == 0 => {
                 let save = lx.at;
                 let mut probe = lx;
-                if let Some((Tok::Ident(_), _)) = probe.next()? {
+                if let Some((Tok::Ident(_) | Tok::Raw(_), _)) = probe.next()? {
                     let mut skipped = false;
                     for _ in 0..2 {
                         let mut more = probe;
@@ -957,11 +1055,14 @@ fn scan_file<'t>(
                                 probe = more;
                                 skipped = true;
                             }
-                            _ => break,
+                            Some(_) | None => break,
                         }
                     }
                     if skipped {
                         lx = probe;
+                        prefix = Prefix::Start;
+                        pending_live = Holds::Yes;
+                        pending_path = None;
                         continue;
                     }
                 }
@@ -969,25 +1070,35 @@ fn scan_file<'t>(
             }
             // A macro call or `macro_rules!` body: its tokens are no items (see the module's
             // documentation for what an expansion writes).
-            Tok::Ident(_) => {
+            Tok::Ident("if" | "while" | "return" | "break" | "yield" | "else" | "match" | "in") => {}
+            Tok::Ident(_) | Tok::Raw(_) => {
                 let save = lx.at;
                 let mut probe = lx;
                 if matches!(probe.next()?, Some((Tok::Punct(b'!'), _))) {
                     let mut body = probe;
                     let mut opened = body.next()?;
-                    if let Some((Tok::Ident(_), _)) = opened {
+                    if matches!(tok, Tok::Ident("macro_rules")) && matches!(opened, Some((Tok::Ident(_) | Tok::Raw(_), _))) {
                         opened = body.next()?;
                     }
-                    if let Some((Tok::Open(_), open)) = opened {
+                    if let Some((Tok::Open(delimiter), open)) = opened {
                         body.group(open)?;
                         lx = body;
+                        // A braced macro item has no terminating semicolon.
+                        if delimiter == b'{' && group == 0 && matches!(prefix, Prefix::Segment) {
+                            prefix = Prefix::Start;
+                            pending_live = Holds::Yes;
+                            pending_path = None;
+                        } else {
+                            prefix = Prefix::Other;
+                        }
                         continue;
                     }
                 }
                 lx.at = save;
             }
             Tok::Open(b'{') => {
-                braces.push(Brace { live, dir_len: dir.len(), group, module: false });
+                braces.try_push(Brace { live, dir_len: dir.len(), group, module: false })
+                    .map_err(|err| scan_alloc(err.why, line()))?;
                 group = 0;
                 pending_live = Holds::Yes;
                 pending_path = None;
@@ -1008,12 +1119,15 @@ fn scan_file<'t>(
             }
             Tok::Open(_) => group += 1,
             Tok::Close(_) => group = group.checked_sub(1).ok_or_else(|| ImpliedRefused::Unclosed { what: "bracket closed before it opened", line: line() })?,
-            Tok::Punct(b';' | b',') if group == 0 => {
+            Tok::Punct(_) if boundary => {
                 pending_live = Holds::Yes;
                 pending_path = None;
             }
-            _ => {}
+            Tok::Punct(_) | Tok::Str(_) | Tok::Lit => {}
         }
+    }
+    if !braces.is_empty() || group != 0 {
+        return Err(ImpliedRefused::Unclosed { what: "bracket", line: lx.line(lx.at) });
     }
     Ok(())
 }
@@ -1030,45 +1144,49 @@ fn module_file<'t>(
     (scratch, out): (&mut Vec<u8>, &mut Vec<u8>),
     line: impl Fn() -> u32,
 ) -> Result<bool, ImpliedRefused<'t>> using alloc: Alloc<'_> {
-    let exists = |p: &[u8]| core::str::from_utf8(p).ok().and_then(read).is_some();
+    let exists = |p: &[u8]| {
+        core::str::from_utf8(p)
+            .map(|path| read(path).is_some())
+            .map_err(|why| ImpliedRefused::PathEncoding { line: line(), why })
+    };
+    let allocation = |err| scan_alloc(err, line());
     out.clear();
     if let Some(path) = path {
         scratch.clear();
-        scratch.extend_from_slice(base);
-        push_segment(scratch, path.as_bytes());
-        normalized(scratch, out).ok_or_else(|| ImpliedRefused::ModulePath { line: line() })?;
-        if !exists(out) {
+        scratch.try_extend_from_slice(base).map_err(allocation)?;
+        push_segment(scratch, path.as_bytes()).map_err(allocation)?;
+        normalized(scratch, out, &line)?;
+        if !exists(out)? {
             return Err(ImpliedRefused::ModuleFile { name, line: line() });
         }
         return Ok(true);
     }
-    scratch.clear();
-    scratch.extend_from_slice(dir);
-    push_segment(scratch, name.as_bytes());
+    normalized(dir, scratch, &line)?;
+    push_segment(scratch, name.as_bytes()).map_err(allocation)?;
     let stem = scratch.len();
-    scratch.extend_from_slice(b".rs");
-    let flat = exists(scratch);
+    scratch.try_extend_from_slice(b".rs").map_err(allocation)?;
+    let flat = exists(scratch)?;
     scratch.truncate(stem);
-    scratch.extend_from_slice(b"/mod.rs");
-    let nested = exists(scratch);
+    scratch.try_extend_from_slice(b"/mod.rs").map_err(allocation)?;
+    let nested = exists(scratch)?;
     match (flat, nested) {
         (true, true) => Err(ImpliedRefused::TwoModuleFiles { name, line: line() }),
         (false, false) => Err(ImpliedRefused::ModuleFile { name, line: line() }),
         (true, false) => {
             scratch.truncate(stem);
-            scratch.extend_from_slice(b".rs");
-            out.extend_from_slice(scratch);
+            scratch.try_extend_from_slice(b".rs").map_err(allocation)?;
+            out.try_extend_from_slice(scratch).map_err(allocation)?;
             Ok(false)
         }
         (false, true) => {
-            out.extend_from_slice(scratch);
+            out.try_extend_from_slice(scratch).map_err(allocation)?;
             Ok(true)
         }
     }
 }
 
-/// A crate root's inner attributes, before its first item: its sysroot, and where its items
-/// start.
+/// Read the root's sysroot and keep the inner attributes for the item scan,
+/// where a crate-level `#![cfg]` controls the liveness of every item.
 fn root_inner<'t>(text: &'t str, cfg: Cfg<'_>) -> Result<(ImplicitSysroot, usize), ImpliedRefused<'t>> {
     let mut at = 0;
     if text.starts_with('\u{feff}') {
@@ -1076,23 +1194,22 @@ fn root_inner<'t>(text: &'t str, cfg: Cfg<'_>) -> Result<(ImplicitSysroot, usize
     }
     let mut lx = Lexer { text, at, end: text.len() };
     // A shebang: `#!` not followed (past whitespace and comments) by `[`.
-    if text[at..].starts_with("#!") {
+    if text.get(at..).map_or(false, |tail| tail.starts_with("#!")) {
         let mut probe = Lexer { text, at: at + 2, end: text.len() };
         probe.trivia()?;
         if probe.byte(probe.at) != Some(b'[') {
-            while lx.byte(lx.at).is_some_and(|c| c != b'\n') {
+            while lx.byte(lx.at).map_or(false, |c| c != b'\n') {
                 lx.at += 1;
             }
         }
     }
+    let start = lx.at;
     let (mut no_std, mut no_core) = (false, false);
     // The inner attributes, before the first item.
     loop {
-        let save = lx.at;
         let inner = matches!(lx.next()?, Some((Tok::Punct(b'#'), _))) && matches!(lx.next()?, Some((Tok::Punct(b'!'), _)));
         let open = if inner { lx.next()? } else { None };
         let Some((Tok::Open(b'['), open)) = open else {
-            lx.at = save;
             break;
         };
         let range = lx.group(open)?;
@@ -1114,7 +1231,7 @@ fn root_inner<'t>(text: &'t str, cfg: Cfg<'_>) -> Result<(ImplicitSysroot, usize
     } else {
         ImplicitSysroot::Std
     };
-    Ok((sysroot, lx.at))
+    Ok((sysroot, start))
 }
 
 /// The toolchain's sysroot units of one target and side, by index in its unit list.
@@ -1146,24 +1263,28 @@ pub fn first_in_cycle(deps: &[&[u32]], alloc: Alloc<'_>) -> Result<Option<usize>
         let mut states = LinearGuard::new(Vec::try_from_elem(State::New, deps.len())?, move |v: Vec<State>| v.drop_with(alloc));
         let mut stack = LinearGuard::new(Vec::new(), move |v: Vec<(usize, usize)>| v.drop_with(alloc));
         for root in 0..deps.len() {
-            if matches!(states[root], State::Done) {
+            let Some(state) = states.get_mut(root) else { return Ok(Some(root)) };
+            if matches!(*state, State::Done) {
                 continue;
             }
-            states[root] = State::Visiting;
+            *state = State::Visiting;
             stack.try_push((root, 0)).map_err(|e| e.why)?;
             while let Some(&mut (unit, ref mut next)) = stack.last_mut() {
-                let Some(&dep) = deps[unit].get(*next) else {
-                    states[unit] = State::Done;
+                let Some(edges) = deps.get(unit) else { return Ok(Some(root)) };
+                let Some(&dep) = edges.get(*next) else {
+                    let Some(state) = states.get_mut(unit) else { return Ok(Some(root)) };
+                    *state = State::Done;
                     stack.pop();
                     continue;
                 };
                 *next += 1;
-                let dep = usize::try_from(dep).expect("unit index fits usize");
-                match states.get(dep) {
-                    Some(State::Done) => continue,
-                    Some(State::Visiting) | None => return Ok(Some(root)),
-                    Some(State::New) => {
-                        states[dep] = State::Visiting;
+                let Ok(dep) = usize::try_from(dep) else { return Ok(Some(root)) };
+                let Some(state) = states.get_mut(dep) else { return Ok(Some(root)) };
+                match *state {
+                    State::Done => continue,
+                    State::Visiting => return Ok(Some(root)),
+                    State::New => {
+                        *state = State::Visiting;
                         stack.try_push((dep, 0)).map_err(|e| e.why)?;
                     }
                 }
@@ -1176,6 +1297,7 @@ pub fn first_in_cycle(deps: &[&[u32]], alloc: Alloc<'_>) -> Result<Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::cap::String;
     use crate::record::{self, CrateIn, RecordRefused, Role, TargetIn, UnitIn, UnitKind};
     use crate::ToolchainView;
 
@@ -1187,7 +1309,10 @@ mod tests {
     }
 
     fn of(text: &str) -> RootFacts {
-        root_facts(text, MAC).unwrap_or_else(|e| panic!("{e}"))
+        match root_facts(text, MAC) {
+            Ok(facts) => facts,
+            Err(e) => panic!("{e}"),
+        }
     }
 
     /// A crate of `files` (pack path, text), its root the first.
@@ -1198,16 +1323,104 @@ mod tests {
     }
 
     #[test]
+    fn disabled_module_skips_path_validation() {
+        for source in [
+            r#"#[cfg(false)] #[path = r"win\shim.rs"] mod shim; extern crate alloc;"#,
+            r#"#[path = r"win\shim.rs"] #[cfg(false)] mod shim; extern crate alloc;"#,
+        ] {
+            assert!(of(source).extern_alloc);
+        }
+        assert_eq!(root_facts(r#"#[path = r"win\shim.rs"] mod shim;"#, MAC), Err(ImpliedRefused::ModulePath { line: 1 }));
+    }
+
+    #[test]
+    fn raw_keyword_macro_skips_its_input() {
+        assert!(of("r#if! { mod missing; } extern crate alloc;").extern_alloc);
+    }
+
+    #[test]
+    fn braced_return_type_macro_keeps_function_cfg() {
+        let facts = of("#![no_std] #[cfg(false)] fn f() -> ty!{} { extern crate std; }");
+        assert!(!facts.extern_std);
+        assert!(of("#![no_std] #[cfg(false)] crate::x!{} extern crate std;").extern_std);
+    }
+
+    #[test]
+    fn root_cfg_and_macro_item_boundaries_control_edges() {
+        let off = of("#![no_std] #![cfg_attr(unix, cfg(windows))] mod missing; extern crate std;");
+        assert!(!off.extern_std);
+        let live = of("#![no_std] #[cfg(false)] macro_rules! x { () => {} } #[cfg(true)] extern crate std;");
+        assert!(live.extern_std);
+        assert!(of("#![no_std] #[cfg(windows)] x! {} extern crate alloc;").extern_alloc);
+        assert!(of("#![no_std] fn f(ok: bool) { if !ok { extern crate std; } }").extern_std);
+        assert!(matches!(root_facts("mod x { extern crate std;", MAC), Err(ImpliedRefused::Unclosed { .. })));
+        assert!(matches!(root_facts("fn f(", MAC), Err(ImpliedRefused::Unclosed { .. })));
+    }
+
+    #[test]
+    fn module_identity_includes_child_directory() {
+        for root in [
+            r#"mod x; #[path = "x.rs"] mod alias;"#,
+            r#"#[path = "x.rs"] mod alias; mod x;"#,
+        ] {
+            let files = [
+                ("lib.rs", root),
+                ("x.rs", "mod child;"),
+                ("x/child.rs", "extern crate alloc;"),
+                ("child.rs", "extern crate std;"),
+            ];
+            let facts = match files_of(&files, MAC) {
+                Ok(value) => value,
+                Err(err) => panic!("both child directories: {err:?}"),
+            };
+            assert!(facts.extern_alloc && facts.extern_std);
+        }
+        let files = [("lib.rs", r#"#[path = "./nested"] mod m { mod x; }"#), ("nested/x.rs", "extern crate alloc;")];
+        let normalized = match files_of(&files, MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("normalized: {err:?}"),
+        };
+        assert!(normalized.extern_alloc);
+        for bad in [r#"#[path = "/x.rs"] mod x;"#, r#"#[path = ".."] mod m { mod x; }"#] {
+            assert_eq!(root_facts(bad, MAC), Err(ImpliedRefused::ModulePath { line: 1 }));
+        }
+    }
+
+    #[test]
+    fn nested_single_child_cfg_attr_is_bounded() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut source = String::from_str("#![");
+            for _ in 0..=MAX_DEPTH {
+                source.push_str("cfg_attr(unix,");
+            }
+            source.push_str("no_std");
+            for _ in 0..=MAX_DEPTH {
+                source.push_str(")");
+            }
+            source.push_str("]");
+            assert_eq!(root_facts(source.as_str(), MAC), Err(ImpliedRefused::TooDeep { line: 1 }));
+            source.drop_with(alloc);
+        }
+    }
+
+    #[test]
     fn module_paths_are_visited_once_and_errors_outlive_the_queue() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
         let erased = blaze_own::Erased::new(&counting);
         let cycle = "#[path = \"./lib.rs\"] mod again; extern crate alloc;";
-        let facts = crate_facts("lib.rs", |p| (p == "lib.rs").then_some(cycle), MAC, erased.handle()).expect("already queued");
+        let facts = match crate_facts("lib.rs", |p| (p == "lib.rs").then_some(cycle), MAC, erased.handle()) {
+            Ok(value) => value,
+            Err(err) => panic!("already queued: {err:?}"),
+        };
         assert!(facts.extern_alloc);
         counting.assert_empty();
         let broken = [("lib.rs", "mod child;"), ("child.rs", "mod ok;\nmod gone;"), ("child/ok.rs", "")];
         let read = |p: &str| broken.iter().find(|(path, _)| *path == p).map(|(_, text)| *text);
-        let error = crate_facts("lib.rs", read, MAC, erased.handle()).expect_err("missing second child");
+        let error = match crate_facts("lib.rs", read, MAC, erased.handle()) {
+            Err(err) => err,
+            Ok(value) => panic!("missing second child: got Ok({value:?})"),
+        };
         assert_eq!(error.file(), "child.rs");
         assert_eq!(error.why, ImpliedRefused::ModuleFile { name: "gone", line: 2 });
         drop(error);
@@ -1224,13 +1437,25 @@ mod tests {
     fn an_extern_crate_in_any_module_file_is_an_edge() {
         let root = "#![no_std]\nextern crate alloc;\nmod rt;\n";
         let rt = "pub(crate) type Mark = u8;\nextern crate std;\n";
-        let nested = files_of(&[("src/lib.rs", root), ("src/rt.rs", rt)], MAC).expect("reads");
+        let nested = match files_of(&[("src/lib.rs", root), ("src/rt.rs", rt)], MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(nested.extern_std && nested.extern_alloc && nested.sysroot == ImplicitSysroot::Core, "{nested:?}");
-        let off = files_of(&[("src/lib.rs", "#![no_std]\n#[cfg(windows)]\nmod rt;\n"), ("src/rt.rs", rt)], MAC).expect("reads");
+        let off = match files_of(&[("src/lib.rs", "#![no_std]\n#[cfg(windows)]\nmod rt;\n"), ("src/rt.rs", rt)], MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(!off.extern_std, "CONTROL: under a cfg that does not hold the module is not read: {off:?}");
-        let inner_off = files_of(&[("src/lib.rs", root), ("src/rt.rs", "#![cfg(windows)]\nextern crate std;\n")], MAC).expect("reads");
+        let inner_off = match files_of(&[("src/lib.rs", root), ("src/rt.rs", "#![cfg(windows)]\nextern crate std;\n")], MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(!inner_off.extern_std, "a `#![cfg]` that does not hold takes its file's items");
-        let on = files_of(&[("src/lib.rs", "#![no_std]\n#[cfg(unix)]\nmod rt;\n"), ("src/rt.rs", rt)], MAC).expect("reads");
+        let on = match files_of(&[("src/lib.rs", "#![no_std]\n#[cfg(unix)]\nmod rt;\n"), ("src/rt.rs", rt)], MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(on.extern_std, "a cfg that holds");
         // Deeper: an inline module's `mod`, a `name/mod.rs`, a non-root file's child under its
         // stem, a `#[path]`, a block and a rename.
@@ -1241,7 +1466,10 @@ mod tests {
             ("src/a/b/c/d.rs", "fn f() { extern crate std as s; }\n"),
             ("src/other/p.rs", "extern crate core;\n"),
         ];
-        let deep = files_of(&deep, MAC).expect("reads");
+        let deep = match files_of(&deep, MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(deep.extern_std && deep.extern_core, "{deep:?}");
         let in_macro = of("#![no_std]\nmacro_rules! m { () => { extern crate std; } }\nm! { extern crate std; }\nmacro m2($x:tt) { extern crate std; }\n");
         assert!(!in_macro.extern_std, "a macro's tokens are no items: {in_macro:?}");
@@ -1255,10 +1483,18 @@ mod tests {
         assert!(!ruled_out.extern_std, "`all(.., false)` is false whatever the profile");
         let fn_args = of("#![no_std]\n#[cfg(windows)]\nfn f(a: u8, b: u8) { extern crate std; }\nfn g() {}\n");
         assert!(!fn_args.extern_std, "a `,` inside the head keeps the item's cfg to its body");
+        let generics = of("#![no_std]\n#[cfg(windows)] fn f<T, U>() { extern crate std; }\nfn g<#[cfg(windows)] T, U>() { extern crate alloc; }");
+        assert!(!generics.extern_std && generics.extern_alloc, "only the item cfg controls its body");
         // A live `mod` with no file, or with two, is refused by name.
-        let missing = files_of(&[("src/lib.rs", "mod gone;\n")], MAC).expect_err("no file");
+        let missing = match files_of(&[("src/lib.rs", "mod gone;\n")], MAC) {
+            Err(err) => err,
+            Ok(value) => panic!("no file: got Ok({value:?})"),
+        };
         assert!(blaze_own::TextHead::<255>::shown(&missing).kept().contains("`mod gone;`"), "{missing}");
-        let two = files_of(&[("src/lib.rs", "mod x;\n"), ("src/x.rs", ""), ("src/x/mod.rs", "")], MAC).expect_err("two files");
+        let two = match files_of(&[("src/lib.rs", "mod x;\n"), ("src/x.rs", ""), ("src/x/mod.rs", "")], MAC) {
+            Err(err) => err,
+            Ok(value) => panic!("two files: got Ok({value:?})"),
+        };
         assert!(blaze_own::TextHead::<255>::shown(&two).kept().contains("E0761"), "{two}");
     }
 
@@ -1293,12 +1529,19 @@ mod tests {
         assert_eq!(of("#![cfg_attr(test, no_std)]").sysroot, ImplicitSysroot::Std, "CONTROL: `test` is false");
         let libc = "#![cfg_attr(feature = \"rustc-dep-of-std\", feature(link_cfg, no_core))]\n#![cfg_attr(not(feature = \"rustc-dep-of-std\"), no_std)]\n#![cfg_attr(feature = \"rustc-dep-of-std\", no_core)]";
         let dep_of_std: &[(&str, Option<&str>)] = &[("feature", Some("rustc-dep-of-std")), ("unix", None)];
-        let in_std = root_facts(libc, dep_of_std).expect("libc reads");
+        let in_std = match root_facts(libc, dep_of_std) {
+            Ok(value) => value,
+            Err(err) => panic!("libc reads: {err:?}"),
+        };
         assert_eq!(in_std.sysroot, ImplicitSysroot::None);
         assert_eq!(of(libc).sysroot, ImplicitSysroot::Core);
         let gated = "#![cfg_attr(not(any(feature = \"std\", all(unix, not(unix)))), no_std)]";
         assert_eq!(of(gated).sysroot, ImplicitSysroot::Core);
-        assert_eq!(root_facts(gated, &[("feature", Some("std"))]).expect("reads").sysroot, ImplicitSysroot::Std);
+        let with_std = match root_facts(gated, &[("feature", Some("std"))]) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
+        assert_eq!(with_std.sysroot, ImplicitSysroot::Std);
         assert_eq!(of("#![cfg_attr(unix, cfg_attr(target_os = \"macos\", no_std))]").sysroot, ImplicitSysroot::Core, "nested");
         assert_eq!(of("#![cfg_attr(debug_assertions, allow(dead_code))]").sysroot, ImplicitSysroot::Std);
         assert!(matches!(root_facts("#![cfg_attr(debug_assertions, no_std)]", MAC), Err(ImpliedRefused::ProfileAtom { name: "debug_assertions", line: 1 })));
@@ -1316,7 +1559,10 @@ mod tests {
         let plain = of(own);
         assert_eq!(plain.sysroot, ImplicitSysroot::Core);
         assert!(!plain.extern_std && plain.extern_alloc && plain.extern_core);
-        let with_std = root_facts(own, &[("feature", Some("std"))]).expect("reads");
+        let with_std = match root_facts(own, &[("feature", Some("std"))]) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(with_std.extern_std, "CONTROL: under `std` it is live");
         let stacked = of("#![no_std]\n#[cfg(test)]\n#[macro_use]\nextern crate std;\nfn g<'a>(x: &'a u8) -> char { let _ = *x; '}' }\nextern crate core;");
         assert!(!stacked.extern_std && stacked.extern_core, "the `#[cfg(test)]` holds to its item only; a `'}}'` closes nothing");
@@ -1337,22 +1583,29 @@ mod tests {
         assert_eq!(implied_edges(&none_row, units, |_| false), [None, None, None]);
         // A std edge from a crate std is built from is a cycle: found, by unit.
         let deps: [&[u32]; 3] = [&[], &[0, 2], &[1]];
-        let found = first_in_cycle(&deps, blaze_own::testing::heap().alloc()).expect("memory");
+        let found = match first_in_cycle(&deps, blaze_own::testing::heap().alloc()) {
+            Ok(value) => value,
+            Err(err) => panic!("memory: {err:?}"),
+        };
         assert!(matches!(found, Some(1 | 2)), "{found:?}");
         let dag: [&[u32]; 3] = [&[], &[0], &[1, 0]];
-        assert_eq!(first_in_cycle(&dag, blaze_own::testing::heap().alloc()).expect("memory"), None);
+        assert_eq!(first_in_cycle(&dag, blaze_own::testing::heap().alloc()), Ok(None), "memory");
         let forward: [&[u32]; 4] = [&[1, 2], &[2], &[3], &[]];
         let heap = blaze_own::testing::heap().alloc();
-        assert_eq!(first_in_cycle(&forward, heap).expect("memory"), None);
-        assert_eq!(first_in_cycle(&[&[2], &[], &[2]], heap).expect("memory"), Some(0));
-        assert_eq!(first_in_cycle(&[&[], &[2]], heap).expect("memory"), Some(1));
+        assert_eq!(first_in_cycle(&forward, heap), Ok(None), "memory");
+        assert_eq!(first_in_cycle(&[&[2], &[], &[2]], heap), Ok(Some(0)), "memory");
+        assert_eq!(first_in_cycle(&[&[], &[2]], heap), Ok(Some(1)), "memory");
     }
 
     fn manifest(sysroot: ImplicitSysroot) -> crate::tests::Bytes {
         let crates = [CrateIn { name: "core", version: "0.0.0", edition: "2024", lib: "core", root: "src/lib.rs", dir: "core", role: Role::Core, pack_kind: 3, pack_len: 0, pack: [0; 32] }];
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot }];
         let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &units, cfg: &[] }];
-        crate::tests::Bytes::own(record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record"))
+        let record = match record::write(&crates, &targets, blaze_own::testing::heap().alloc()) {
+            Ok(value) => value,
+            Err(err) => panic!("a record: {err:?}"),
+        };
+        crate::tests::Bytes::own(record)
     }
 
     /// The unit row carries its sysroot; a manifest of the form before it (`BLZTCH02`, cut
@@ -1361,15 +1614,21 @@ mod tests {
     #[test]
     fn the_row_holds_the_sysroot_and_an_old_manifest_is_refused() {
         let bytes = manifest(ImplicitSysroot::Core);
-        let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("this form opens");
-        let row = view.units("aarch64-apple-darwin").expect("the target").next().expect("a unit");
+        let bytes = bytes.as_ref();
+        let view = match ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)) {
+            Ok(value) => value,
+            Err(err) => panic!("this form opens: {err:?}"),
+        };
+        let Some(mut units) = view.units("aarch64-apple-darwin") else { panic!("the target") };
+        let Some(row) = units.next() else { panic!("a unit") };
         assert_eq!(row.sysroot, ImplicitSysroot::Core);
-        let mut old = crate::tests::Bytes::copy(&bytes);
+        let mut old = crate::tests::Bytes::copy(bytes);
+        let old = old.as_mut();
         old[..8].copy_from_slice(b"BLZTCH02");
         let body = old.len() - 32;
         let digest = blaze_pack::Blake3::of(&old[..body]).0;
         old[body..].copy_from_slice(&digest);
-        let refused = ToolchainView::open(&old, ToolchainView::id_of_bytes(&old)).err();
+        let refused = ToolchainView::open(old, ToolchainView::id_of_bytes(old)).err();
         assert_eq!(refused, Some(RecordRefused::OldForm { found: *b"BLZTCH02" }));
     }
 }

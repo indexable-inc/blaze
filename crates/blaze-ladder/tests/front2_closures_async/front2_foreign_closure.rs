@@ -104,7 +104,7 @@ fn is_fn(f: &str, name: &str) -> bool {
 
 /// The survey of `PRELUDE + tail`: the left-out rows `(fn, cause)`, the refused build rows
 /// `(fn, class)`, and the instances built and tried.
-fn survey(tail: &str) -> (Vec<(String, String)>, Vec<(String, String)>, u64, u64) {
+fn survey(tail: &str) -> (Vec<(String, String)>, Vec<(String, String)>, usize, usize) {
     let text = format!("{PRELUDE}{tail}");
     let files = [SourceFile { path: "src/main.rs", text: &text }];
     let tc = Toolchain::none(blaze_own::Alloc::global());
@@ -114,7 +114,7 @@ fn survey(tail: &str) -> (Vec<(String, String)>, Vec<(String, String)>, u64, u64
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey(&names, &frame, &files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("BUILDS: no survey: {e}"));
     let left: Vec<(String, String)> = left_out.iter().map(|(f, class)| (f.to_string(), class.to_string())).collect();
@@ -124,7 +124,7 @@ fn survey(tail: &str) -> (Vec<(String, String)>, Vec<(String, String)>, u64, u64
     let rows: Vec<(String, String)> = refused.iter().map(|(f, class)| (f.to_string(), class.to_string())).collect();
     let shown: Vec<String> = rows.iter().map(|(f, class)| format!("{f}: {class}")).collect();
     println!("BUILDS: {} of {} instances ({} refused: {})", counts.built, counts.tried, rows.len(), shown.join("; "));
-    (left, rows, counts.built as u64, counts.tried as u64)
+    (left, rows, counts.built, counts.tried)
 }
 
 /// `main` and `run` check clean, and `run::<{closure in main}>` builds: no row refuses `run`
@@ -163,8 +163,8 @@ fn a_closure_whose_owner_has_an_error_is_refused_by_its_owner() {
         "no row is a closure gap without its owner: {rows:?}"
     );
     // The world's own refusal, for an owner with no clean check: the owner by path, the ordinal.
-    let rows_table = ClosureRows::new_in(Global);
-    let why = rows_table.get(ItemKey(0x5eed), 2).expect_err("no owner was filed");
+    let rows_table = ClosureRows::new_in(blaze_own::Alloc::global());
+    let why = crate::must_err(rows_table.get(ItemKey(0x5eed), 2), "no owner was filed");
     assert_eq!(why, Missing::NotChecked);
     let text = format!("{}", gap_text(ItemKey(0x5eed), "`bad`", 2, why));
     println!("GAP: {text}");

@@ -2,7 +2,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
-use crate::guarded::{GuardedVec, guard};
+use crate::guarded::{Guarded, GuardedVec, guard};
 use blaze_own::{Alloc, Bump};
 use blaze_own::cap::Vec;
 
@@ -11,7 +11,7 @@ use blaze_surface::{ScopeBuilder, ScopeView};
 use super::{BuiltDeps, CellError, Cells, EnumNames, FragId, MemberRefusal, Members};
 use crate::Def;
 use crate::facts::ScopeFacts;
-use crate::resolve::Built;
+use crate::resolve::{BodySite, Built};
 use crate::scope::Resolved;
 use crate::task::NamesPart;
 
@@ -22,6 +22,7 @@ pub const MOST_ROUNDS: u32 = 64;
 /// Why the cell core wrote no scopes for a crate, naming the thing.
 #[derive(Clone, Debug)]
 pub enum Unwritten {
+    TextualLimit { module: ItemKey },
     Load(CellError),
     Run(CellError),
     /// A module with `count` imports or calls the core holds as outside what it follows, or
@@ -41,6 +42,7 @@ pub enum Unwritten {
 impl core::fmt::Display for Unwritten {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Unwritten::TextualLimit { module } => write!(f, "module {module:?}: textual cut exceeds the record limit"),
             Unwritten::Load(e) => write!(f, "the cell core's load: {e}"),
             Unwritten::Run(e) => write!(f, "the cell core's run: {e}"),
             Unwritten::Unknown { module, count, why } => {
@@ -82,9 +84,9 @@ pub(crate) struct Solved<'a> {
 /// Solves the crate under `root` with the cell core and writes each of its modules' scopes.
 /// `expand_batch(batch)` expands a deterministic wave of resolved calls in ascending `ItemId`
 /// order. [`ScopeFacts::with_expansion`] lends each expansion to the solver. `made` appends
-/// new modules from expansions and blocks. `places` says where a block's body is written. `held` lists the
-/// places of the bodies whose blocks are left to their own solve (D189 step 4,
-/// `BlockScopes::Bodies`), each counted into [`Solved::cuts`]. When `par_workers > 1` and
+/// new modules from expansions and blocks. `places` says where a block's body is written.
+/// `cut_sites` lists the bodies and attribute calls counted into [`Solved::cuts`].
+/// When `par_workers > 1` and
 /// `par_alloc` is `Some` (a thread-safe allocator living for `'a`), `NamesPart::Scopes` builds
 /// module scopes in parallel via `par.map` and merges them in exact sorted `ItemKey` order.
 #[expect(clippy::too_many_arguments, reason = "the solve's inputs, each named; one caller")]
@@ -96,7 +98,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     root: ItemKey,
     expand_batch: &dyn Fn(&[(ItemKey, Def)]),
     made: &dyn Fn(&mut GuardedVec<'_, ItemKey>),
-    held: &dyn Fn(&mut GuardedVec<'_, (ItemKey, u32)>),
+    cut_sites: &dyn Fn(&mut GuardedVec<'_, BodySite>, &mut GuardedVec<'_, (ItemKey, u32)>),
     check: Option<&dyn Fn() -> u64>,
     plant: crate::task::DecidePlant,
     groups: bool,
@@ -112,7 +114,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     let solve_in = |solver_alloc: Alloc<'_>| -> Result<Solved<'a>, Unwritten> {
         let deps = BuiltDeps { built, alloc: out_alloc, asks: true, through: core::cell::Cell::new(None) };
         // A one-group solve reads its members' texts alone (edit.rs).
-        let read = |k: ItemKey| only.is_none_or(|o| o.holds(k));
+        let read = |k: ItemKey| only.map_or(true, |o| o.holds(k));
         // Every other module of the crate from its group's record when a member first reads it,
         // its scope kept to be written as it was.
         let records = only.map(|o| OutsideRecords { o, alloc: bump, recorded: core::cell::RefCell::new(GuardedVec::new_in(out_alloc)) });
@@ -127,17 +129,17 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         // The root's scope gathers every module's expanded `#[macro_export]`s (task/exports.rs
         // `publish_expanded_exports` reads every scope): a group holding the root reads every
         // module's record, the rest only those its members read.
-        let every = only.is_some_and(|o| o.holds(root));
+        let every = only.map_or(false, |o| o.holds(root));
         if let (Some(r), Some(_)) = (&records, only) {
             if check.is_some() {
                 return Err(Unwritten::Member(MemberRefusal::DecideCheck));
             }
             c.outside = Some(r);
             part(NamesPart::Outside);
-            c.pend(0..c.modules.len() as super::ModId);
+            c.pend(0..c.module_count(root).map_err(Unwritten::Load)?);
             c.fill_macro_use_children();
             if every {
-                for m in 0..c.modules.len() as super::ModId {
+                for m in 0..c.module_count(root).map_err(Unwritten::Load)? {
                     c.fill_pending(m);
                 }
             }
@@ -151,7 +153,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         loop {
             let seen = discovered.len();
             made(&mut discovered);
-            let extra = c.unloaded(&mut discovered[seen..]);
+            let extra = c.unloaded(discovered.get_mut(seen..).ok_or(Unwritten::Rounds)?);
             if extra.is_empty() {
                 break;
             }
@@ -176,32 +178,31 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
             part(NamesPart::Run);
             c.run_batched(facts, expand_batch, &[]).map_err(Unwritten::Run)?;
         }
-        // Each held body's cut of its module's textual sequence, over the final fragments.
-        let mut at: GuardedVec<'_, (ItemKey, u32)> = GuardedVec::new_in(solver_alloc);
-        held(&mut at);
-        at.sort_unstable();
-        at.dedup();
-        let mut cuts: GuardedVec<'a, ((ItemKey, u32), u32)> = GuardedVec::with_capacity_in(at.len(), out_alloc);
-        c.textual_cuts(&at, &mut cuts);
         part(NamesPart::Scopes);
         // A member that read a module the solve holds neither the text nor a record of saw it as
         // unknown: the refusal names the cause, before any scope's unknowns (E13's on-demand
         // driver, cells/lazy.rs, solves that module first and asks again).
-        if let Some(r) = c.member_refusal {
+        if let Some(r) = c.member_refusal.take() {
             return Err(Unwritten::Member(r));
         }
-        let ix = c.write_index(solver_alloc);
+        let mut sites = GuardedVec::new_in(solver_alloc);
+        let mut at = GuardedVec::new_in(solver_alloc);
+        cut_sites(&mut sites, &mut at);
+        let mut cuts = GuardedVec::new_in(out_alloc);
+        let ix = c.write_index_at(solver_alloc, &sites, &mut at, &mut cuts).map_err(|module| Unwritten::TextualLimit { module })?;
         let mut keys: GuardedVec<'_, ItemKey> = GuardedVec::with_capacity_in(c.modules.len(), solver_alloc);
         keys.extend(c.modules.iter().filter(|m| !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));
         keys.sort_unstable();
         let extra_recorded = records.as_ref().map_or(0, |r| r.recorded.borrow().len());
         let mut done: HashMap<ItemKey, Resolved<'a, &'a str>, Alloc<'a>> = HashMap::with_capacity_in(keys.len() + extra_recorded, out_alloc);
-        if let Some(shared_alloc) = par_alloc.filter(|_| par_workers > 1 && keys.len() >= 16) {
+        let batch_scopes = par_workers > 1 && keys.len() >= 16;
+        if let Some(shared_alloc) = par_alloc.filter(|_| batch_scopes) {
             // `&Cells` and `&WriteIndex` are read-only during `Cells::scope`; swapping `c.alloc`
             // temporarily to the thread-safe `shared_alloc` ensures the ephemeral `seen`/`stack`
             // scratch inside `scope()` never touches the single-threaded `solver_alloc` frame.
             let saved_alloc = core::mem::replace(&mut c.alloc, shared_alloc);
-            let mut built_scopes = GuardedVec::with_capacity_in(keys.len(), solver_alloc);
+            let mut built_scopes: GuardedVec<'_, Option<(ItemKey, Guarded<'a, ScopeBuilder<&'a str>>, u32)>> =
+                GuardedVec::with_capacity_in(keys.len(), solver_alloc);
             par.map(
                 keys.len(),
                 |idx| {
@@ -263,13 +264,13 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         };
         // A one-group solve writes its members' groups alone.
         part(NamesPart::Groups);
-        let groups = if groups { c.groups(&|k| read(k) && done.contains_key(&k), &own, out_alloc).map_err(Unwritten::Groups)? } else { GuardedVec::new_in(out_alloc) };
+        let groups = if groups { c.groups(&|k| read(k) && done.contains_key(&k), &own, &done, out_alloc).map_err(Unwritten::Groups)? } else { GuardedVec::new_in(out_alloc) };
         let used_dep_prefixes = c.used_dep_prefixes(out_alloc);
-        if let Some(r) = c.member_refusal {
+        if let Some(r) = c.member_refusal.take() {
             return Err(Unwritten::Member(r));
         }
         let final_macro_use = c.outer.macro_use_changed.then(|| with alloc = out_alloc {
-            let mut list = Vec::with_capacity(c.macro_use.len());
+            let mut list = Vec::<blaze_surface::MacroUseCrate<&'a str>>::with_capacity(c.macro_use.len());
             for slot in c.macro_use.iter() {
                 let only = slot.only.as_ref().map(|names| Vec::from_slice(names));
                 list.push(blaze_surface::MacroUseCrate { root: slot.root, only });
@@ -278,13 +279,21 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         });
         Ok(Solved { done, added_externs, final_macro_use, decide, groups, cuts, used_dep_prefixes })
     };
+    // The result owns output buffers, even when the solve uses scratch.
     let mut result = None;
     let mode = solve_scratch(&mut |solver_alloc| {
-        result = Some(solve_in(solver_alloc));
+        if result.is_none() {
+            result = Some(solve_in(solver_alloc));
+        }
     });
     match (mode, result) {
         (crate::task::Scratch::Reset, Some(res)) => res,
-        _ => solve_in(out_alloc),
+        (crate::task::Scratch::Reset, None) | (crate::task::Scratch::Kept, None | Some(Err(_))) => solve_in(out_alloc),
+        (crate::task::Scratch::Kept, Some(Ok(Solved { final_macro_use: None, .. }))) => solve_in(out_alloc),
+        (crate::task::Scratch::Kept, Some(Ok(Solved { final_macro_use: Some(macro_use), .. }))) => {
+            macro_use.drop_with_each(out_alloc, out_alloc);
+            solve_in(out_alloc)
+        }
     }
 }
 
@@ -327,7 +336,7 @@ impl<'a> super::Outside<&'a str> for OutsideRecords<'_, 'a> {
         let Some(g) = self.o.records.group_of(key) else { return Ok(None) };
         let scope = g.scope_of(key).map_err(|error| MemberRefusal::Record { module: key, error })?;
         let globs = g.globs_of(key).ok_or(MemberRefusal::NoGlobsCell { module: key })?;
-        let view = ScopeView::read(crate::resolve::aligned(scope, self.alloc)).map_err(|_| MemberRefusal::Scope { module: key })?;
+        let view = ScopeView::read(crate::resolve::aligned(scope, self.alloc)).map_err(|error| MemberRefusal::Scope { module: key, error })?;
         into.macro_exports = view.macro_exports().next().is_some();
         into.bindings.extend(view.bindings());
         into.globs.extend(view.globs());

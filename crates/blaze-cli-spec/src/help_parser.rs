@@ -18,11 +18,23 @@ pub fn strip_ansi_and_overstrike_in(raw: &str) -> String using alloc: Alloc<'_> 
     let mut out = String::new();
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
+        if matches!(ch, '\x1b' | '\u{9b}' | '\u{9d}') {
+            if ch == '\u{9b}' || (ch == '\x1b' && chars.next_if_eq(&'[').is_some()) {
                 for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() || c == '~' {
+                    if ('@'..='~').contains(&c) || c == '\n' {
+                        if c == '\n' {
+                            out.push(c);
+                        }
+                        break;
+                    }
+                }
+            } else if ch == '\u{9d}' || chars.next_if_eq(&']').is_some() {
+                while let Some(c) = chars.next() {
+                    if c == '\n' {
+                        out.push(c);
+                        break;
+                    }
+                    if matches!(c, '\x07' | '\u{9c}') || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
                         break;
                     }
                 }
@@ -30,12 +42,17 @@ pub fn strip_ansi_and_overstrike_in(raw: &str) -> String using alloc: Alloc<'_> 
             continue;
         }
         if ch == '\x08' {
-            if let Some((start, _)) = out.as_str().char_indices().next_back() {
-                out.truncate(start);
+            if let Some((start, prev)) = out.as_str().char_indices().next_back() {
+                if prev != '\n' {
+                    out.truncate(start);
+                }
             }
             continue;
         }
-        out.push(ch);
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        out.push(if ch.is_control() && !matches!(ch, '\t' | '\n') { ' ' } else { ch });
     }
     out
 }
@@ -55,8 +72,7 @@ fn parse_help<'a>(command: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a
     }
     let mut i = 0usize;
 
-    while i < lines.len() {
-        let line = lines[i];
+    while let Some(&line) = lines.as_slice().get(i) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             i += 1;
@@ -108,7 +124,7 @@ fn parse_help<'a>(command: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a
 // before compacting so that discarded owners can be consumed in a single pass.
 pub(crate) fn deduplicate(spec: &mut CliSpec<'_>) using alloc: Alloc<'_> {
     let mut seen = BTreeSet::new();
-    let mut keep = Vec::with_capacity(spec.flags.len().max(spec.subcommands.len()));
+    let mut keep = Vec::with_capacity(spec.flags.len().max(spec.subcommands.len()).min(4096));
     for flag in spec.flags.iter() {
         let fresh = seen.insert((flag.long.is_some(), flag.primary()));
         if fresh && flag.long.is_some() {
@@ -119,7 +135,7 @@ pub(crate) fn deduplicate(spec: &mut CliSpec<'_>) using alloc: Alloc<'_> {
         keep.push(fresh);
     }
     seen.free();
-    compact(&mut spec.flags, |i, _| keep[i]);
+    compact(&mut spec.flags, |i, _| keep.as_slice().get(i) == Some(&true));
     keep.clear();
 
     let mut names = BTreeSet::new();
@@ -127,7 +143,7 @@ pub(crate) fn deduplicate(spec: &mut CliSpec<'_>) using alloc: Alloc<'_> {
         keep.push(names.insert(sub.name.as_str()));
     }
     names.free();
-    compact(&mut spec.subcommands, |i, _| keep[i]);
+    compact(&mut spec.subcommands, |i, _| keep.as_slice().get(i) == Some(&true));
     keep.free();
 }
 
@@ -136,33 +152,26 @@ pub(crate) fn compact<'a, T: DropWith<Alloc<'a>>>(
     keep: impl Fn(usize, &T) -> bool,
 ) using alloc: Alloc<'a> {
     let mut end = 0;
-    for i in 0..items.len() {
-        if keep(i, &items[i]) {
-            items.as_mut_slice().swap(end, i);
+    let mut i = 0;
+    while let Some(item) = items.as_slice().get(i) {
+        if keep(i, item) {
+            // end counts kept items, so end <= i and both positions are in bounds.
+            if end != i {
+                items.as_mut_slice().swap(end, i);
+            }
             end += 1;
         }
+        i += 1;
     }
     while items.len() > end {
-        items.pop().expect("nonempty discarded suffix").drop_with(alloc);
+        let Some(discarded) = items.pop() else { break };
+        discarded.drop_with(alloc);
     }
 }
 
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
+pub(super) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return false;
-    }
-    for win in h.windows(n.len()) {
-        if win
-            .iter()
-            .zip(n.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-        {
-            return true;
-        }
-    }
-    false
+    !n.is_empty() && haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn is_section_header(trimmed: &str) -> bool {
@@ -196,8 +205,7 @@ fn parse_flag_line(
     let (spec_part, mut desc) = split_spec_and_desc(trimmed);
 
     let mut consumed_next = false;
-    if desc.is_empty() && *idx + 1 < lines.len() {
-        let next = lines[*idx + 1];
+    if let Some(&next) = lines.get(*idx + 1).filter(|_| desc.is_empty()) {
         let next_trim = next.trim();
         let next_indent = next.len() - next.trim_start_matches([' ', '\t']).len();
         if !next_trim.is_empty()
@@ -216,31 +224,28 @@ fn parse_flag_line(
     true
 }
 
-fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
-    let bytes = trimmed.as_bytes();
-    let mut i = 0usize;
-    let mut angle_depth = 0u32;
-    let mut bracket_depth = 0u32;
-    while i < bytes.len() {
-        match bytes[i] {
+pub(super) fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
+    let mut angle_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (i, b) in trimmed.bytes().enumerate() {
+        match b {
             b'<' => angle_depth += 1,
             b'>' => angle_depth = angle_depth.saturating_sub(1),
             b'[' => bracket_depth += 1,
             b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'\t' if angle_depth == 0 && bracket_depth == 0 && i > 0 => {
-                return (trimmed[..i].trim_end(), trimmed[i..].trim());
-            }
-            b' ' if angle_depth == 0
-                && bracket_depth == 0
-                && i > 0
-                && i + 1 < bytes.len()
-                && bytes[i + 1] == b' ' =>
+            b'\t' | b' ' if i > 0 && angle_depth == 0 && bracket_depth == 0
+                && !matches!(trimmed.as_bytes().get(i - 1), Some(b' ' | b'\t'))
+                && (b == b'\t' || matches!(trimmed.as_bytes().get(i + 1), Some(b' ' | b'\t'))) =>
             {
-                return (trimmed[..i].trim_end(), trimmed[i..].trim());
+                if let (Some(spec), Some(desc)) = (trimmed.get(..i), trimmed.get(i..)) {
+                    if spec.ends_with(',') && desc.trim_start().starts_with('-') {
+                        continue;
+                    }
+                    return (spec.trim_end(), desc.trim());
+                }
             }
             _ => {}
         }
-        i += 1;
     }
     (trimmed, "")
 }
@@ -261,7 +266,7 @@ fn parse_flag_spec_chunk(
     let mut raw_tokens: Vec<&str> = Vec::new();
     let bytes = spec_part.as_bytes();
     let mut start = None;
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'<' | b'[' => {
@@ -273,9 +278,9 @@ fn parse_flag_spec_chunk(
             b'>' | b']' => {
                 depth = depth.saturating_sub(1);
             }
-            b' ' | b',' | b'/' | b'|' if depth == 0 => {
-                if let Some(s) = start.take() {
-                    raw_tokens.push(&spec_part[s..i]);
+            b' ' | b'\t' | b',' | b'/' | b'|' if depth == 0 => {
+                if let Some(token) = start.take().and_then(|s| spec_part.get(s..i)) {
+                    raw_tokens.push(token);
                 }
             }
             _ => {
@@ -285,8 +290,8 @@ fn parse_flag_spec_chunk(
             }
         }
     }
-    if let Some(s) = start {
-        raw_tokens.push(&spec_part[s..]);
+    if let Some(token) = start.and_then(|s| spec_part.get(s..)) {
+        raw_tokens.push(token);
     }
 
     for &tok in raw_tokens.iter() {
@@ -350,10 +355,9 @@ fn parse_flag_spec_chunk(
     parsed
 }
 
-fn split_inline_value(tok: &str) -> (&str, Option<&str>) {
-    if let Some(pos) = tok.find(['=', '[']) {
-        let name = &tok[..pos];
-        let val = tok[pos..].trim_start_matches('=');
+pub(super) fn split_inline_value(tok: &str) -> (&str, Option<&str>) {
+    if let Some((name, rest)) = tok.find(['=', '[', '<']).and_then(|pos| tok.get(..pos).zip(tok.get(pos..))) {
+        let val = rest.trim_start_matches('=');
         let hint = if val.is_empty() { None } else { Some(val) };
         (name, hint)
     } else {
@@ -373,11 +377,11 @@ fn is_valid_long_flag(s: &str) -> bool {
         && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
 }
 
-fn is_valid_short_flag(s: &str) -> bool {
+pub(super) fn is_valid_short_flag(s: &str) -> bool {
     let Some(rest) = s.strip_prefix('-') else {
         return false;
     };
-    rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '?')
+    rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '?' | '.'))
 }
 
 fn parse_subcommand_line(trimmed: &str) -> Option<SubcommandSpec> using alloc: Alloc<'_> {
@@ -421,7 +425,28 @@ fn collapse_spaces(s: &str) -> String using alloc: Alloc<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{parse_help_output_in, strip_ansi_and_overstrike_in};
+
+    #[test]
+    fn controls_do_not_escape_help_or_erase_a_line_boundary() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let clean = strip_ansi_and_overstrike_in("雪\x08é\x1b]0;title\x07\u{9b}31m!\0\n\x08next");
+            assert_eq!(clean.as_str(), "é! \nnext");
+            clean.free();
+        }
+    }
+
+    #[test]
+    fn attached_value_hints_end_before_the_description() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let spec = parse_help_output_in("tool", "  -o<FILE>, --output=<FILE>\tWrite output", alloc);
+        assert_eq!(spec.flags.len(), 1);
+        assert_eq!(spec.flags[0].short.as_deref(), Some("-o"));
+        assert_eq!(spec.flags[0].long.as_deref(), Some("--output"));
+        assert_eq!(spec.flags[0].value_hint.as_deref(), Some("<FILE>"));
+        assert_eq!(spec.flags[0].description.as_str(), "Write output");
+    }
 
     #[test]
     fn parses_claude_commander_help_no_std() {

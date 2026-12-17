@@ -18,20 +18,6 @@
 //! alignment and the offsets the tree reads; `tests` in each area compares them, and every
 //! constant, with the `libc` crate's own, once, and goes with that dev-dependency.
 
-// The same POSIX name often has different numbers in the two ABIs.
-macro_rules! posix_int {
-    ($( $(#[$doc:meta])* $name:ident = { linux: $linux:expr, macos: $macos:expr }; )+) => {
-        $(
-            $(#[$doc])*
-            #[cfg(target_os = "linux")]
-            pub const $name: core::ffi::c_int = $linux;
-            $(#[$doc])*
-            #[cfg(target_os = "macos")]
-            pub const $name: core::ffi::c_int = $macos;
-        )+
-    };
-}
-
 pub mod io;
 pub mod net;
 pub mod proc;
@@ -39,10 +25,47 @@ pub mod signal;
 pub mod thread;
 pub mod types;
 
+/// Retry restartable operations up to 16 attempts, returning EINTR under sustained
+/// interruption. Never use this for close, which may already have released its fd.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn retry_intr<T, #[blaze::noalloc] #[blaze::nopanic] F: FnMut() -> Result<T, crate::Errno>>(
+    mut operation: F,
+) -> Result<T, crate::Errno> {
+    let mut retries = 15u8;
+    loop {
+        match operation() {
+            Err(crate::Errno::Intr) if retries != 0 => retries = retries.wrapping_sub(1),
+            Ok(value) => return Ok(value),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// pthread and posix_spawn calls return the error number directly, without setting errno.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn returned(code: core::ffi::c_int) -> Result<(), crate::Errno> {
-    if code == 0 { Ok(()) } else { Err(crate::Errno::from_raw(code as u16)) }
+    if code == 0 {
+        return Ok(());
+    }
+    let code = u16::try_from(code).map_err(crate::overflow)?;
+    Err(crate::Errno::from_raw(code))
+}
+
+#[cfg(test)]
+#[track_caller]
+fn same_shape<A, B>() {
+    assert_eq!(core::mem::size_of::<A>(), core::mem::size_of::<B>());
+    assert_eq!(core::mem::align_of::<A>(), core::mem::align_of::<B>());
+}
+
+#[cfg(test)]
+#[track_caller]
+fn abi_number<T: TryInto<i64>>(value: T) -> i64 {
+    match value.try_into() {
+        Ok(number) => number,
+        Err(_) => panic!("ABI constant outside i64"),
+    }
 }

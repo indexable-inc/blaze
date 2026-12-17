@@ -1,107 +1,162 @@
 //! Every exit code a blaze process ends with on purpose, in one list ([`Exit`]): the CLI, the
 //! daemon (`blaze serve`), the sandbox launchers and the children blaze forks before they exec.
 //!
-//! Each code is one line of `exits!`, with its doc (what the process did and why it ended),
-//! its name and its one-line meaning; the enum, [`Exit::from_code`], [`Exit::name`] and
-//! [`Exit::describe`] are made from that line, so none is kept in sync by hand. The enum is
-//! `#[repr(i32)]`, so two codes that collide are refused by the compiler. Every code is below
-//! 128, where a shell's statuses for a process a signal ended begin ([`INTERRUPTED`]).
+//! The enum's discriminants and both directions of conversion share the same status
+//! constants. The compiler rejects duplicate discriminants. Every code is below 128,
+//! where a shell's statuses for a process a signal ended begin ([`INTERRUPTED`]).
 //!
 //! The numbers are observed by scripts and tests: a code, once given, keeps its number.
 
 use core::fmt;
 
-/// Makes [`Exit`] and its tables from one list: `Variant = code, "NAME", "meaning";`.
-macro_rules! exits {
-    ($($(#[$doc:meta])* $variant:ident = $code:literal, $name:literal, $meaning:literal;)*) => {
-        /// An exit code a blaze process ends with on purpose (the module's doc).
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        #[repr(i32)]
-        pub enum Exit {
-            $($(#[$doc])* $variant = $code,)*
-        }
-
-        impl Exit {
-            /// Every code, in the list's order.
-            pub const ALL: &'static [Exit] = &[$(Exit::$variant),*];
-
-            /// The code that names `code`; `None` for a code that is none of blaze's.
-            #[must_use]
-            pub const fn from_code(code: i32) -> Option<Exit> {
-                match code {
-                    $($code => Some(Exit::$variant),)*
-                    _ => None,
-                }
-            }
-
-            /// Its name, as the source said it before the list: `LOOP_STALLED`.
-            #[must_use]
-            pub const fn name(self) -> &'static str {
-                match self {
-                    $(Exit::$variant => $name,)*
-                }
-            }
-
-            /// What a process that ended with it did, in one line.
-            #[must_use]
-            pub const fn describe(self) -> &'static str {
-                match self {
-                    $(Exit::$variant => $meaning,)*
-                }
-            }
-        }
-    };
+mod status {
+    pub(super) const USAGE: i32 = 1;
+    pub(super) const NO_TESTS: i32 = 4;
+    pub(super) const STOP_STALLED: i32 = 75;
+    pub(super) const LOOP_STALLED: i32 = 76;
+    pub(super) const MEMORY_CEILING: i32 = 77;
+    pub(super) const UNHELD: i32 = 78;
+    pub(super) const SERVED: i32 = 79;
+    pub(super) const WORKERS_LOST: i32 = 80;
+    pub(super) const FAILED: i32 = 101;
+    pub(super) const COULD_NOT: i32 = 125;
+    pub(super) const EXEC_FAILED: i32 = 127;
 }
 
-exits! {
+/// An exit code a blaze process ends with on purpose (the module's doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum Exit {
     /// The CLI refused its command line and did nothing: clap's code for a command line it
     /// refuses.
-    Usage = 1, "USAGE", "its command line was refused";
+    Usage = status::USAGE,
     /// `blaze test` or `blaze bench` built what it was asked and ran no test: its selection (a
     /// name filter, `--skip`, a package with no tests) matched nothing, and no `--no-tests pass`
     /// said that is meant. The number is cargo-nextest's for the same end (`NO_TESTS_RUN`), so a
     /// script tells "nothing ran" from "a test failed" (101) by the code alone.
-    NoTests = 4, "NO_TESTS", "its test run ran no test";
+    NoTests = status::NO_TESTS,
     /// The daemon's stop made no progress for its bound (`serve::stop`): it ends without its
     /// image, having written what it was inside.
-    StopStalled = 75, "STOP_STALLED", "its stop made no progress for the stall bound, and it ended without its image";
+    StopStalled = status::STOP_STALLED,
     /// The daemon's loop did not finish a turn while nothing else moved for its stall bound
     /// (`serve::stop`): deadlocked, it reaped no child and answered no client, and ends having
     /// written what it was inside and which children it left unreaped.
-    LoopStalled = 76, "LOOP_STALLED", "its loop made no progress for the stall bound";
+    LoopStalled = status::LOOP_STALLED,
     /// The daemon's footprint passed its memory ceiling: its own watch (`serve::stop`) wrote what it held, by
     /// tag, and what each thread was inside, then ended it rather than let it take the machine
     /// down.
-    MemoryCeiling = 77, "MEMORY_CEILING", "its footprint passed its memory ceiling";
+    MemoryCeiling = status::MEMORY_CEILING,
     /// The daemon was started to exit once nothing holds it (`BLAZE_DAEMON_EXIT_UNHELD`,
     /// `serve::unheld`), and no client or launcher connection was open for its grace: it
     /// stopped itself as `blaze stop` stops it, its image written.
-    Unheld = 78, "UNHELD", "no connection held it for its grace, and it stopped itself, its image written";
+    Unheld = status::UNHELD,
     /// A daemon started while another held its state found that one listening at its socket
     /// (two commands started one at once): it started none over it, and the command that
     /// started it connects to the one listening (`serve::hold`, `cli::daemon::connect`).
-    Served = 79, "SERVED", "another daemon of its state listens at its socket, so it started none";
+    Served = status::SERVED,
     /// The daemon's task watchdog (`serve::stuck`) found more threads stuck where nothing can
     /// unwind them (a lock or a signal that never comes) than its bound, a quarter of the
     /// workers and at least two: each failed its build, but the pool has lost them for good
     /// and a stuck thread holds what it held, so the daemon ends, having written what each
     /// thread was inside, and the next command starts a whole one.
-    WorkersLost = 80, "WORKERS_LOST", "more of its threads were stuck for good than its bound, so it ended";
+    WorkersLost = status::WORKERS_LOST,
     /// A build or test failed, or the CLI met an error of its own: cargo's code for both.
-    Failed = 101, "FAILED", "a build or test failed, or blaze met an error of its own";
+    Failed = status::FAILED,
     /// A sandbox launcher could not make the sandbox, so the program it was given did not run:
     /// the code `env` ends with when it can't run what it is given.
-    CouldNot = 125, "COULD_NOT", "its sandbox could not be made, so the program did not run";
+    CouldNot = status::COULD_NOT,
     /// A child blaze forked could not exec its program (it is missing, not executable, or
     /// still open for writing): a shell's code for a command it could not run.
-    ExecFailed = 127, "EXEC_FAILED", "it could not exec its program";
+    ExecFailed = status::EXEC_FAILED,
 }
 
 impl Exit {
+    /// Every code, in the list's order.
+    pub const ALL: &'static [Exit] = &[
+        Self::Usage,
+        Self::NoTests,
+        Self::StopStalled,
+        Self::LoopStalled,
+        Self::MemoryCeiling,
+        Self::Unheld,
+        Self::Served,
+        Self::WorkersLost,
+        Self::Failed,
+        Self::CouldNot,
+        Self::ExecFailed,
+    ];
+
     /// Its number, the status the process ends with.
     #[must_use]
     pub const fn code(self) -> i32 {
-        self as i32
+        match self {
+            Self::Usage => status::USAGE,
+            Self::NoTests => status::NO_TESTS,
+            Self::StopStalled => status::STOP_STALLED,
+            Self::LoopStalled => status::LOOP_STALLED,
+            Self::MemoryCeiling => status::MEMORY_CEILING,
+            Self::Unheld => status::UNHELD,
+            Self::Served => status::SERVED,
+            Self::WorkersLost => status::WORKERS_LOST,
+            Self::Failed => status::FAILED,
+            Self::CouldNot => status::COULD_NOT,
+            Self::ExecFailed => status::EXEC_FAILED,
+        }
+    }
+
+    /// The code that names `code`; `None` for a code that is none of blaze's.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Option<Exit> {
+        match code {
+            status::USAGE => Some(Self::Usage),
+            status::NO_TESTS => Some(Self::NoTests),
+            status::STOP_STALLED => Some(Self::StopStalled),
+            status::LOOP_STALLED => Some(Self::LoopStalled),
+            status::MEMORY_CEILING => Some(Self::MemoryCeiling),
+            status::UNHELD => Some(Self::Unheld),
+            status::SERVED => Some(Self::Served),
+            status::WORKERS_LOST => Some(Self::WorkersLost),
+            status::FAILED => Some(Self::Failed),
+            status::COULD_NOT => Some(Self::CouldNot),
+            status::EXEC_FAILED => Some(Self::ExecFailed),
+            _ => None,
+        }
+    }
+
+    /// The symbolic name of the code, for example `LOOP_STALLED`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Usage => "USAGE",
+            Self::NoTests => "NO_TESTS",
+            Self::StopStalled => "STOP_STALLED",
+            Self::LoopStalled => "LOOP_STALLED",
+            Self::MemoryCeiling => "MEMORY_CEILING",
+            Self::Unheld => "UNHELD",
+            Self::Served => "SERVED",
+            Self::WorkersLost => "WORKERS_LOST",
+            Self::Failed => "FAILED",
+            Self::CouldNot => "COULD_NOT",
+            Self::ExecFailed => "EXEC_FAILED",
+        }
+    }
+
+    /// What a process that ended with it did, in one line.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Usage => "its command line was refused",
+            Self::NoTests => "its test run ran no test",
+            Self::StopStalled => "its stop made no progress for the stall bound, and it ended without its image",
+            Self::LoopStalled => "its loop made no progress for the stall bound",
+            Self::MemoryCeiling => "its footprint passed its memory ceiling",
+            Self::Unheld => "no connection held it for its grace, and it stopped itself, its image written",
+            Self::Served => "another daemon of its state listens at its socket, so it started none",
+            Self::WorkersLost => "more of its threads were stuck for good than its bound, so it ended",
+            Self::Failed => "a build or test failed, or blaze met an error of its own",
+            Self::CouldNot => "its sandbox could not be made, so the program did not run",
+            Self::ExecFailed => "it could not exec its program",
+        }
     }
 }
 
@@ -139,7 +194,7 @@ impl fmt::Display for Said {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Exit, said};
 
     #[test]
     fn every_exit_code_round_trips_and_stays_below_signal_deaths() {

@@ -10,21 +10,21 @@
 //! | [`narrow_or_stop`](Int::narrow_or_stop) | the same value, or a panic naming it and both types, at the caller (`#[track_caller]`) | the pairs of `narrow`, where a value that does not fit is a bug: say the invariant in a comment beside it |
 //! | [`truncate_to`](Int::truncate_to) | the low bits, kept on purpose (hash mixing, codecs) | pairs whose target has no more bits than the source on every supported target |
 //! | [`saturate`](Int::saturate) | the value, clamped to the target's range | the pairs of `narrow` |
-//! | `core`'s `cast_signed`, `cast_unsigned` (stable, `const`) | the same bits read with the other sign | pairs of equal width |
+//! | `T::from_ne_bytes(x.to_ne_bytes())` | the same bits read with the other sign | pairs of equal width |
 //!
 //! `use blaze_int::Int` brings the methods; `x.widen_to::<u64>()` names the target where
 //! inference does not. A conversion that `as` does in one step and that is two things, such as
 //! `i32 as u64` (sign-extend, then reinterpret), is written as its two steps here:
-//! `x.widen_to::<i64>().cast_unsigned()`, or `x.cast_unsigned().widen_to::<u64>()` to
-//! zero-extend.
+//! `u64::from_ne_bytes(x.widen_to::<i64>().to_ne_bytes())`, or
+//! `u32::from_ne_bytes(x.to_ne_bytes()).widen_to::<u64>()` to zero-extend.
 //!
 //! Why `widen_to` and `truncate_to`, not `widen` and `truncate`: the pinned nightly's `core` has
 //! unstable inherent `widen` and `truncate` (`integer_widen_truncate`, rust-lang/rust#154330)
 //! for same-sign pairs only and with `usize` taken as possibly 16 bits (no `u32 -> usize`, no
 //! `usize -> u64`, the two the tree needs most). A trait method of the same name draws
 //! `unstable_name_collisions` at every call today, and once they are stable the inherent method
-//! wins and every pair it lacks stops compiling. `core`'s `cast_signed`/`cast_unsigned` are
-//! stable and are this crate's reinterpretations: one home, so none is written here.
+//! wins and every pair it lacks stops compiling. Equal-width reinterpretations use
+//! `core`'s const native-endian byte conversions, which also work during bootstrap.
 //!
 //! Every conversion is also a `const fn` of [`Cast`], the one home of the code:
 //! `Cast::<u64, u32>::narrow(x)`, `Cast::<u32, usize>::widen(x)`; the traits call it. Trait
@@ -58,14 +58,13 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// The tests' `format!` and `catch_unwind`: `core` has neither.
-#[cfg(test)]
-extern crate std;
-
 use core::{fmt, marker::PhantomData};
 
-/// The conversions from `S` to `T` as `const fn`s, one inherent impl per pair the table has:
-/// `Cast::<u64, u32>::narrow(x)`. Never made: it only names the pair.
+mod narrow;
+mod truncate;
+mod widen;
+
+/// Names a source and target for const conversions such as `Cast::<u64, u32>::narrow(x)`.
 pub struct Cast<S, T>(PhantomData<fn(S) -> T>);
 
 /// A value that did not fit, as wide as any integer: unsigned when its type is.
@@ -187,6 +186,19 @@ pub trait Int: Copy {
     }
 }
 
+impl Int for u8 {}
+impl Int for u16 {}
+impl Int for u32 {}
+impl Int for u64 {}
+impl Int for u128 {}
+impl Int for usize {}
+impl Int for i8 {}
+impl Int for i16 {}
+impl Int for i32 {}
+impl Int for i64 {}
+impl Int for i128 {}
+impl Int for isize {}
+
 /// An id as an index: `u32` to `usize`, which loses nothing where `usize` has 32 bits or more.
 #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
 #[inline(always)]
@@ -201,204 +213,19 @@ pub const fn len32(len: usize) -> Result<u32, Narrowed> {
     Cast::<usize, u32>::narrow(len)
 }
 
-/// The table: for each primitive integer, its sign and the targets of each conversion. Calls
-/// `$then!` with it, so the impls and the tests are made from the same rows. A source's
-/// `widen`, `widen_ptr` and `narrow` together name each other integer type once; `truncate` is
-/// the part of `narrow` whose target has no more bits on a 32-bit or a 64-bit target.
-/// `widen_ptr` are the widenings that need `usize`/`isize` of at least 32 bits.
-macro_rules! table {
-    ($then:ident) => {
-        $then! {
-            u8 unsigned: widen [u16, u32, u64, u128, usize, i16, i32, i64, i128, isize] widen_ptr []
-                narrow [i8] truncate [];
-            u16 unsigned: widen [u32, u64, u128, usize, i32, i64, i128] widen_ptr [isize]
-                narrow [u8, i8, i16] truncate [u8, i8];
-            u32 unsigned: widen [u64, u128, i64, i128] widen_ptr [usize]
-                narrow [u8, u16, i8, i16, i32, isize] truncate [u8, u16, i8, i16];
-            u64 unsigned: widen [u128, i128] widen_ptr []
-                narrow [u8, u16, u32, usize, i8, i16, i32, i64, isize]
-                truncate [u8, u16, u32, usize, i8, i16, i32, isize];
-            u128 unsigned: widen [] widen_ptr []
-                narrow [u8, u16, u32, u64, usize, i8, i16, i32, i64, i128, isize]
-                truncate [u8, u16, u32, u64, usize, i8, i16, i32, i64, isize];
-            usize unsigned: widen [u64, u128, i128] widen_ptr []
-                narrow [u8, u16, u32, i8, i16, i32, i64, isize] truncate [u8, u16, u32, i8, i16, i32];
-            i8 signed: widen [i16, i32, i64, i128, isize] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize] truncate [];
-            i16 signed: widen [i32, i64, i128, isize] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize, i8] truncate [u8, i8];
-            i32 signed: widen [i64, i128] widen_ptr [isize]
-                narrow [u8, u16, u32, u64, u128, usize, i8, i16] truncate [u8, u16, i8, i16];
-            i64 signed: widen [i128] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32, isize]
-                truncate [u8, u16, u32, usize, i8, i16, i32, isize];
-            i128 signed: widen [] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, isize]
-                truncate [u8, u16, u32, u64, usize, i8, i16, i32, i64, isize];
-            isize signed: widen [i64, i128] widen_ptr []
-                narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32] truncate [u8, u16, u32, i8, i16, i32];
-        }
-    };
+// Copy the low bytes in significance order, extending with the source sign
+// byte when needed. Both lengths are constants fixed by integer types.
+#[inline(always)]
+const fn resize_le<const N: usize>(mut src: &[u8], extension: u8) -> [u8; N] {
+    let mut bytes = [extension; N];
+    let mut dst: &mut [u8] = &mut bytes;
+    while let (Some((byte, rest)), Some((slot, tail))) = (src.split_first(), dst.split_first_mut()) {
+        *slot = *byte;
+        src = rest;
+        dst = tail;
+    }
+    bytes
 }
-
-macro_rules! impls {
-    ($(
-        $s:ident $sign:ident: widen [$($w:ident),*] widen_ptr [$($p:ident),*]
-            narrow [$($n:ident),*] truncate [$($t:ident),*];
-    )*) => {
-        $(
-            impl Int for $s {}
-            $( widen! { $s => $w } )*
-            $(
-                #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
-                widen! { $s => $p }
-            )*
-            $( narrow! { $s $sign => $n } )*
-            $( truncate! { $s => $t } )*
-        )*
-    };
-}
-
-macro_rules! widen {
-    ($s:ident => $t:ident) => {
-        impl Cast<$s, $t> {
-            /// The same value: every value of the source fits.
-            #[inline(always)]
-            pub const fn widen(x: $s) -> $t {
-                x as $t
-            }
-        }
-
-        impl Widen<$t> for $s {
-            #[inline(always)]
-            fn widened(self) -> $t {
-                Cast::<$s, $t>::widen(self)
-            }
-        }
-    };
-}
-
-macro_rules! narrow {
-    ($s:ident unsigned => $t:ident) => {
-        // `x as u128` of a `u128` source is the value itself: the table's one body for all.
-        #[allow(clippy::unnecessary_cast)]
-        impl Cast<$s, $t> {
-            /// Range-checked conversion returning `Err(wide)` without constructing [`Narrowed`].
-            #[inline(always)]
-            const fn try_cast(x: $s) -> Result<$t, u128> {
-                let wide = x as u128;
-                if wide <= <$t>::MAX as u128 { Ok(x as $t) } else { Err(wide) }
-            }
-
-            /// The same value, or a [`Narrowed`] naming it.
-            #[inline(always)]
-            pub const fn narrow(x: $s) -> Result<$t, Narrowed> {
-                match Self::try_cast(x) {
-                    Ok(it) => Ok(it),
-                    Err(wide) => Err(Narrowed { value: Value::Unsigned(wide), from: stringify!($s), to: stringify!($t) }),
-                }
-            }
-
-            /// The value clamped to the target's range.
-            #[inline(always)]
-            pub const fn saturate(x: $s) -> $t {
-                match Self::try_cast(x) {
-                    Ok(it) => it,
-                    Err(_) => <$t>::MAX,
-                }
-            }
-        }
-        narrow! { @common $s => $t }
-    };
-    ($s:ident signed => $t:ident) => {
-        // `x as i128` of an `i128` source is the value itself: the table's one body for all.
-        #[allow(clippy::unnecessary_cast)]
-        impl Cast<$s, $t> {
-            /// Range-checked conversion returning `Err(wide)` without constructing [`Narrowed`].
-            #[inline(always)]
-            const fn try_cast(x: $s) -> Result<$t, i128> {
-                let wide = x as i128;
-                let fits = if wide < 0 { wide >= <$t>::MIN as i128 } else { wide as u128 <= <$t>::MAX as u128 };
-                if fits { Ok(x as $t) } else { Err(wide) }
-            }
-
-            /// The same value, or a [`Narrowed`] naming it.
-            #[inline(always)]
-            pub const fn narrow(x: $s) -> Result<$t, Narrowed> {
-                match Self::try_cast(x) {
-                    Ok(it) => Ok(it),
-                    Err(wide) => Err(Narrowed { value: Value::Signed(wide), from: stringify!($s), to: stringify!($t) }),
-                }
-            }
-
-            /// The value clamped to the target's range.
-            #[inline(always)]
-            pub const fn saturate(x: $s) -> $t {
-                match Self::try_cast(x) {
-                    Ok(it) => it,
-                    Err(_) if x < 0 => <$t>::MIN,
-                    Err(_) => <$t>::MAX,
-                }
-            }
-        }
-        narrow! { @common $s => $t }
-    };
-    (@common $s:ident => $t:ident) => {
-        impl Cast<$s, $t> {
-            /// The same value; one that does not fit is a bug. The panic names both types (a
-            /// `const fn` cannot format the value; [`Int::narrow_or_stop`] names it too).
-            #[inline(always)]
-            #[track_caller]
-            pub const fn narrow_or_stop(x: $s) -> $t {
-                match Self::try_cast(x) {
-                    Ok(it) => it,
-                    Err(_) => panic!(concat!(
-                        "blaze_int: narrow_or_stop: a ",
-                        stringify!($s),
-                        " value does not fit in ",
-                        stringify!($t),
-                        " (an invariant the caller states was broken)"
-                    )),
-                }
-            }
-        }
-
-        impl Narrow<$t> for $s {
-            #[inline(always)]
-            fn narrowed(self) -> Result<$t, Narrowed> {
-                Cast::<$s, $t>::narrow(self)
-            }
-        }
-
-        impl Saturate<$t> for $s {
-            #[inline(always)]
-            fn saturated(self) -> $t {
-                Cast::<$s, $t>::saturate(self)
-            }
-        }
-    };
-}
-
-macro_rules! truncate {
-    ($s:ident => $t:ident) => {
-        impl Cast<$s, $t> {
-            /// The low bits of the source, on purpose.
-            #[inline(always)]
-            pub const fn truncate(x: $s) -> $t {
-                x as $t
-            }
-        }
-
-        impl Truncate<$t> for $s {
-            #[inline(always)]
-            fn truncated(self) -> $t {
-                Cast::<$s, $t>::truncate(self)
-            }
-        }
-    };
-}
-
-table!(impls);
 
 /// A `usize` statically proved strictly less than `N` (checked once at construction,
 /// Rule 74 `verify-once` and Rule 76 `correct-by-construction`).
@@ -448,6 +275,9 @@ impl<const N: usize> Idx<N> {
 pub mod time;
 
 pub use time::{Clock, Deadline, Nanos};
+
+#[cfg(test)]
+mod pair_tests;
 
 #[cfg(test)]
 mod tests;

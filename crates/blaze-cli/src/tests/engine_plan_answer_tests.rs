@@ -11,7 +11,7 @@
 //! the stage writes no byte either way.
 
 use super::engine_check_tests::{engine_opts, opts, profile, profile_lines, three_crates};
-use super::*;
+use super::{BUDGET, Durable, Io, Limits, Path, SimWorld, TASK_FRAME, engine_check, write};
 
 use crate::engine_units::{PLAN_PLANT, PlanPlant, PlanRows, Units};
 

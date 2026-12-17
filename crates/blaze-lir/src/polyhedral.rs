@@ -34,20 +34,18 @@ impl AffineExpr {
     ///
     /// Panics if `dim` is at least `MAX_DIMS`.
     pub const fn var(dim: usize) -> Self {
+        // A zero expression for an invalid axis could certify a false proof.
+        assert!(dim < MAX_DIMS);
         let mut expr = Self::constant(0);
         expr.coeffs[dim] = 1;
         expr
     }
 
-    /// Constructs a parameter expression.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` is at least `MAX_PARAMS`.
-    pub const fn param(index: usize) -> Self {
+    /// Reject out-of-range parameters so a zero expression cannot certify a false proof.
+    pub fn param(index: usize) -> Result<Self, PolyhedralError> {
         let mut expr = Self::constant(0);
-        expr.param_coeffs[index] = 1;
-        expr
+        *expr.param_coeffs.get_mut(index).ok_or(PolyhedralError::DimensionMismatch)? = 1;
+        Ok(expr)
     }
 
     pub const fn linear(
@@ -96,8 +94,8 @@ impl AffineExpr {
 
     fn fits(&self, depth: usize, params: usize) -> bool {
         depth <= MAX_DIMS && params <= MAX_PARAMS
-            && self.coeffs[depth..].iter().all(|&a| a == 0)
-            && self.param_coeffs[params..].iter().all(|&a| a == 0)
+            && self.coeffs.iter().skip(depth).all(|&a| a == 0)
+            && self.param_coeffs.iter().skip(params).all(|&a| a == 0)
     }
 
     pub fn eval(&self, iters: &[i64], params: &[i64]) -> Option<i128> {
@@ -181,7 +179,7 @@ pub struct LoopDomain {
 
 impl LoopDomain {
     pub fn new(depth: u8, num_params: u8) -> Result<Self, PolyhedralError> {
-        if depth == 0 || depth as usize > MAX_DIMS || num_params as usize > MAX_PARAMS {
+        if depth == 0 || usize::from(depth) > MAX_DIMS || usize::from(num_params) > MAX_PARAMS {
             return Err(PolyhedralError::InvalidDomain);
         }
         Ok(Self { depth, num_params, constraints: [AffineConstraint::ZERO; MAX_DOMAIN_CONSTRAINTS], len: 0 })
@@ -196,7 +194,8 @@ impl LoopDomain {
     }
 
     pub fn constraints(&self) -> &[AffineConstraint] {
-        &self.constraints[..self.len as usize]
+        // append commits len only after a checked copy into this array.
+        self.constraints.split_at(usize::from(self.len)).0
     }
 
     pub fn add_constraint(&mut self, constraint: AffineConstraint) -> Result<(), PolyhedralError> {
@@ -207,26 +206,29 @@ impl LoopDomain {
         if constraints.iter().any(|c| !self.fits(&c.expr)) {
             return Err(PolyhedralError::DimensionMismatch);
         }
-        let start = self.len as usize;
-        let end = start + constraints.len();
+        let start = usize::from(self.len);
+        let end = start.checked_add(constraints.len()).ok_or(PolyhedralError::CapacityExceeded)?;
         let dst = self.constraints.get_mut(start..end).ok_or(PolyhedralError::CapacityExceeded)?;
         dst.copy_from_slice(constraints);
-        self.len = end as u8;
+        let Ok(len) = u8::try_from(end) else {
+            return Err(PolyhedralError::CapacityExceeded);
+        };
+        self.len = len;
         Ok(())
     }
 
     pub fn add_rect_bound(&mut self, dim: usize, lo: i64, hi_exclusive: i64) -> Result<(), PolyhedralError> {
-        if dim >= self.depth as usize {
+        if dim >= usize::from(self.depth) {
             return Err(PolyhedralError::DimensionMismatch);
         }
         self.add_interval(AffineExpr::var(dim), lo, hi_exclusive)
     }
 
     pub fn add_param_bound(&mut self, index: usize, lo: i64, hi_exclusive: i64) -> Result<(), PolyhedralError> {
-        if index >= self.num_params as usize {
+        if index >= usize::from(self.num_params) {
             return Err(PolyhedralError::DimensionMismatch);
         }
-        self.add_interval(AffineExpr::param(index), lo, hi_exclusive)
+        self.add_interval(AffineExpr::param(index)?, lo, hi_exclusive)
     }
 
     fn add_interval(&mut self, expr: AffineExpr, lo: i64, hi: i64) -> Result<(), PolyhedralError> {
@@ -239,7 +241,7 @@ impl LoopDomain {
     }
 
     pub fn contains(&self, iters: &[i64], params: &[i64]) -> Option<bool> {
-        if iters.len() != self.depth as usize || params.len() != self.num_params as usize {
+        if iters.len() != usize::from(self.depth) || params.len() != usize::from(self.num_params) {
             return None;
         }
         for c in self.constraints() {
@@ -251,13 +253,13 @@ impl LoopDomain {
     }
 
     fn fits(&self, expr: &AffineExpr) -> bool {
-        expr.fits(self.depth as usize, self.num_params as usize)
+        expr.fits(usize::from(self.depth), usize::from(self.num_params))
     }
 
     /// Decides whether the domain contains an integer point within the given solver budget.
     pub fn feasibility(&self, budget: SolverBudget) -> Feasibility using alloc: Alloc<'_> {
         let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
-        if append_domain(&mut rows, self, 0, self.depth as usize, budget).is_none() {
+        if append_domain(&mut rows, self, 0, usize::from(self.depth), budget).is_none() {
             return Feasibility::Unknown;
         }
         Solver::new(budget, SolverPolicy::SOUND).run(&mut rows)
@@ -281,30 +283,29 @@ pub struct AffineAccess {
 }
 
 impl AffineAccess {
-    const fn new<const N: usize>(array_id: u32, kind: AccessKind, terms: [AffineExpr; N]) -> Self {
-        let mut subscripts = [AffineExpr::constant(0); MAX_SUBSCRIPTS];
-        let mut index = 0;
-        while index < N {
-            subscripts[index] = terms[index];
-            index += 1;
-        }
-        Self { array_id, kind, rank: N as u8, subscripts }
+    const fn new(array_id: u32, kind: AccessKind, x: AffineExpr, y: Option<AffineExpr>) -> Self {
+        let zero = AffineExpr::constant(0);
+        let (rank, second) = match y {
+            Some(value) => (2, value),
+            None => (1, zero),
+        };
+        Self { array_id, kind, rank, subscripts: [x, second, zero, zero] }
     }
 
     pub const fn read_1d(array_id: u32, x: AffineExpr) -> Self {
-        Self::new(array_id, AccessKind::Read, [x])
+        Self::new(array_id, AccessKind::Read, x, None)
     }
 
     pub const fn write_1d(array_id: u32, x: AffineExpr) -> Self {
-        Self::new(array_id, AccessKind::Write, [x])
+        Self::new(array_id, AccessKind::Write, x, None)
     }
 
     pub const fn read_2d(array_id: u32, x: AffineExpr, y: AffineExpr) -> Self {
-        Self::new(array_id, AccessKind::Read, [x, y])
+        Self::new(array_id, AccessKind::Read, x, Some(y))
     }
 
     pub const fn write_2d(array_id: u32, x: AffineExpr, y: AffineExpr) -> Self {
-        Self::new(array_id, AccessKind::Write, [x, y])
+        Self::new(array_id, AccessKind::Write, x, Some(y))
     }
 
     pub fn read_nd(array_id: u32, subscripts: &[AffineExpr]) -> Result<Self, PolyhedralError> {
@@ -323,8 +324,11 @@ impl AffineAccess {
             return Err(PolyhedralError::DimensionMismatch);
         }
         let mut subscripts = [AffineExpr::constant(0); MAX_SUBSCRIPTS];
-        subscripts[..terms.len()].copy_from_slice(terms);
-        Ok(Self { array_id, kind, rank: terms.len() as u8, subscripts })
+        subscripts.get_mut(..terms.len()).ok_or(PolyhedralError::CapacityExceeded)?.copy_from_slice(terms);
+        let Ok(rank) = u8::try_from(terms.len()) else {
+            return Err(PolyhedralError::CapacityExceeded);
+        };
+        Ok(Self { array_id, kind, rank, subscripts })
     }
 
     pub const fn rank(&self) -> u8 {
@@ -332,7 +336,8 @@ impl AffineAccess {
     }
 
     pub fn subscripts(&self) -> &[AffineExpr] {
-        &self.subscripts[..self.rank as usize]
+        // Both constructors bound rank by MAX_SUBSCRIPTS.
+        self.subscripts.split_at(usize::from(self.rank)).0
     }
 
     /// Evaluates the active subscripts. Entries at and above `rank()` are zero.
@@ -428,20 +433,20 @@ struct Row {
 impl Row {
     const ZERO: Self = Self { coeffs: [0; MAX_VARS], rhs: 0, equality: false };
 
-    fn expression(expr: &AffineExpr, domain: &LoopDomain, offset: usize, params: usize) -> Self {
-        let depth = domain.depth as usize;
+    fn expression(expr: &AffineExpr, domain: &LoopDomain, offset: usize, params: usize) -> Option<Self> {
+        let depth = usize::from(domain.depth);
         let mut row = Self::ZERO;
-        for (dst, &src) in row.coeffs[offset..offset + depth].iter_mut().zip(&expr.coeffs) {
+        for (dst, &src) in row.coeffs.get_mut(offset..)?.get_mut(..depth)?.iter_mut().zip(&expr.coeffs) {
             *dst = i128::from(src);
         }
-        for (dst, &src) in row.coeffs[params..params + domain.num_params as usize]
+        for (dst, &src) in row.coeffs.get_mut(params..)?.get_mut(..usize::from(domain.num_params))?
             .iter_mut().zip(&expr.param_coeffs)
         {
             *dst = i128::from(src);
         }
         // Widening an i64 leaves enough headroom to negate it.
         row.rhs = -i128::from(expr.constant);
-        row
+        Some(row)
     }
 
     fn difference(mut self, rhs: &Self) -> Option<Self> {
@@ -506,7 +511,7 @@ fn append_domain(
     budget: SolverBudget,
 ) -> Option<()> using alloc: Alloc<'_> {
     for constraint in domain.constraints() {
-        push_row(rows, &Row::expression(&constraint.expr, domain, offset, params), budget)?;
+        push_row(rows, &Row::expression(&constraint.expr, domain, offset, params)?, budget)?;
     }
     Some(())
 }
@@ -573,7 +578,7 @@ impl Solver {
             if counts.lowers == 0 || counts.uppers == 0 {
                 let mut index = 0;
                 while index < rows.len() {
-                    if rows[index].coeffs[column] == 0 {
+                    if *rows.as_slice().get(index)?.coeffs.get(column)? == 0 {
                         index += 1;
                     } else {
                         rows.remove_swap(index);
@@ -596,7 +601,7 @@ impl Solver {
     fn prepare(&self, rows: &mut Vec<Row>) -> Option<bool> {
         let mut index = 0;
         while index < rows.len() {
-            match rows[index].normalize(self.policy)? {
+            match rows.as_mut_slice().get_mut(index)?.normalize(self.policy)? {
                 RowState::Contradiction => return Some(false),
                 RowState::Tautology => { rows.remove_swap(index); }
                 RowState::Keep => index += 1,
@@ -606,13 +611,14 @@ impl Solver {
         while first < rows.len() {
             let mut second = first + 1;
             while second < rows.len() {
-                let a = &rows[first];
-                let b = &rows[second];
+                let a = rows.as_slice().get(first)?;
+                let b = rows.as_slice().get(second)?;
                 if a.equality == b.equality && a.coeffs == b.coeffs {
                     if a.equality && a.rhs != b.rhs {
                         return Some(false);
                     }
-                    rows[first].rhs = a.rhs.min(b.rhs);
+                    let tight = a.rhs.min(b.rhs);
+                    rows.as_mut_slice().get_mut(first)?.rhs = tight;
                     rows.remove_swap(second);
                 } else {
                     second += 1;
@@ -624,10 +630,10 @@ impl Solver {
         // therefore the same tight opposite pairs as multi-variable equalities.
         let mut first = 0;
         while first < rows.len() {
-            if !rows[first].equality {
+            if !rows.as_slice().get(first)?.equality {
                 for second in first + 1..rows.len() {
-                    let a = &rows[first];
-                    let b = &rows[second];
+                    let a = rows.as_slice().get(first)?;
+                    let b = rows.as_slice().get(second)?;
                     if b.equality || !a.coeffs.iter().zip(&b.coeffs)
                         .all(|(&x, &y)| x.checked_neg() == Some(y))
                     {
@@ -638,7 +644,7 @@ impl Solver {
                         return Some(false);
                     }
                     if width == 0 && self.budget.max_eq_steps != 0 {
-                        rows[first].equality = true;
+                        rows.as_mut_slice().get_mut(first)?.equality = true;
                         rows.remove_swap(second);
                         break;
                     }
@@ -668,8 +674,8 @@ impl Solver {
     }
 
     fn substitute(rows: &mut Vec<Row>, index: usize, column: usize, divisor: i128) -> Option<()> {
-        let equation = rows[index];
-        let sign = equation.coeffs[column].signum();
+        let equation = *rows.as_slice().get(index)?;
+        let sign = equation.coeffs.get(column)?.signum();
         let mut quotients = [0; MAX_VARS];
         for (q, &a) in quotients.iter_mut().zip(&equation.coeffs) {
             *q = nearest_quotient(a.checked_mul(sign)?, divisor)?;
@@ -683,7 +689,7 @@ impl Solver {
         // equation's other coefficients become centered remainders. A nonzero
         // remainder reduces the smallest pivot magnitude; otherwise GCD reduces it.
         for row in rows.as_mut_slice() {
-            let factor = row.coeffs[column];
+            let factor = *row.coeffs.get(column)?;
             if factor == 0 {
                 continue;
             }
@@ -694,7 +700,7 @@ impl Solver {
             }
             row.rhs = row.rhs.checked_sub(factor.checked_mul(constant)?)?;
             if divisor == 1 {
-                row.coeffs[column] = 0;
+                *row.coeffs.get_mut(column)? = 0;
             }
         }
         Some(())
@@ -703,9 +709,10 @@ impl Solver {
     fn split_equalities(&self, rows: &mut Vec<Row>) -> Option<bool> using alloc: Alloc<'_> {
         let mut changed = false;
         for index in 0..rows.len() {
-            if rows[index].equality {
-                rows[index].equality = false;
-                let opposite = Row::ZERO.difference(&rows[index])?;
+            let row = rows.as_mut_slice().get_mut(index)?;
+            if row.equality {
+                row.equality = false;
+                let opposite = Row::ZERO.difference(row)?;
                 push_row(rows, &opposite, self.budget)?;
                 changed = true;
             }
@@ -717,10 +724,11 @@ impl Solver {
         let mut bounds = [Interval::default(); MAX_VARS];
         for row in rows {
             let mut nonzero = row.coeffs.iter().enumerate().filter(|(_, a)| **a != 0);
-            if let Some((column, &a)) = nonzero.next()
-                && nonzero.next().is_none()
-            {
-                let interval = &mut bounds[column];
+            if let Some((column, &a)) = nonzero.next() {
+                if nonzero.next().is_some() {
+                    continue;
+                }
+                let interval = bounds.get_mut(column)?;
                 if a > 0 {
                     let hi = row.rhs.div_euclid(a);
                     interval.upper = Some(interval.upper.map_or(hi, |old| old.min(hi)));
@@ -729,9 +737,7 @@ impl Solver {
                     let lo = row.rhs.checked_div_euclid(a)?;
                     interval.lower = Some(interval.lower.map_or(lo, |old| old.max(lo)));
                 }
-                if let (Some(lo), Some(hi)) = (interval.lower, interval.upper)
-                    && lo > hi
-                {
+                if matches!((interval.lower, interval.upper), (Some(lo), Some(hi)) if lo > hi) {
                     return Some(false);
                 }
             }
@@ -793,18 +799,20 @@ impl Solver {
         depth: usize,
     ) -> Option<Feasibility> using alloc: Alloc<'_> {
         let mut shadow = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
-        for row in rows.iter().filter(|row| row.coeffs[column] == 0) {
-            push_row(&mut shadow, row, self.budget)?;
+        for row in rows {
+            if *row.coeffs.get(column)? == 0 {
+                push_row(&mut shadow, row, self.budget)?;
+            }
         }
         for (lower, upper) in opposite_sign_pairs(rows, column) {
-            let a = lower.coeffs[column].checked_neg()?;
-            let b = upper.coeffs[column];
+            let a = lower.coeffs.get(column)?.checked_neg()?;
+            let b = *upper.coeffs.get(column)?;
             let divisor = gcd(a, b);
             let (left, right) = (b / divisor, a / divisor);
             let mut combined = Row::ZERO;
             for (j, dst) in combined.coeffs.iter_mut().enumerate() {
                 if j != column {
-                    *dst = weighted(left, lower.coeffs[j], right, upper.coeffs[j])?;
+                    *dst = weighted(left, *lower.coeffs.get(j)?, right, *upper.coeffs.get(j)?)?;
                 }
             }
             combined.rhs = weighted(left, lower.rhs, right, upper.rhs)?;
@@ -823,8 +831,8 @@ impl Solver {
     fn solve_gray(&mut self, rows: &[Row], column: usize, depth: usize) -> Option<Feasibility> using alloc: Alloc<'_> {
         let mut splinter = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
         for (lower, upper) in opposite_sign_pairs(rows, column) {
-            let a = lower.coeffs[column].checked_neg()?;
-            let b = upper.coeffs[column];
+            let a = lower.coeffs.get(column)?.checked_neg()?;
+            let b = *upper.coeffs.get(column)?;
             if a == 1 || b == 1 {
                 continue;
             }
@@ -862,9 +870,13 @@ fn nearest_quotient(value: i128, divisor: i128) -> Option<i128> {
 }
 
 fn opposite_sign_pairs(rows: &[Row], column: usize) -> impl Iterator<Item = (&Row, &Row)> {
-    rows.iter().filter(move |row| row.coeffs[column] < 0).flat_map(move |lower| {
-        rows.iter().filter(move |row| row.coeffs[column] > 0).map(move |upper| (lower, upper))
-    })
+    rows.iter()
+        .filter(move |row| matches!(row.coeffs.get(column), Some(&a) if a < 0))
+        .flat_map(move |lower| {
+            rows.iter()
+                .filter(move |row| matches!(row.coeffs.get(column), Some(&a) if a > 0))
+                .map(move |upper| (lower, upper))
+        })
 }
 
 fn weighted(a: i128, x: i128, b: i128, y: i128) -> Option<i128> {
@@ -975,7 +987,7 @@ impl AffineBoundsProof {
 }
 
 const fn all_levels(depth: u8) -> u8 {
-    u8::MAX >> (u8::BITS - depth as u32)
+    u8::MAX >> (8u8 - depth)
 }
 
 pub fn prove_loop_independence(
@@ -1050,7 +1062,9 @@ fn prove_band(
 }
 
 fn validate_accesses(domain: &LoopDomain, accesses: &[AffineAccess]) -> Result<u16, PolyhedralError> {
-    let count = u16::try_from(accesses.len()).map_err(|_| PolyhedralError::CapacityExceeded)?;
+    let Ok(count) = u16::try_from(accesses.len()) else {
+        return Err(PolyhedralError::CapacityExceeded);
+    };
     if accesses.iter().any(|a| a.subscripts().iter().any(|expr| !domain.fits(expr))) {
         return Err(PolyhedralError::DimensionMismatch);
     }
@@ -1079,7 +1093,7 @@ fn dependence(
 ) -> Result<Feasibility, PolyhedralError> using alloc: Alloc<'_> {
     let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
     for (index, a) in accesses.iter().enumerate() {
-        for (offset, b) in accesses[index..].iter().enumerate() {
+        for (offset, b) in accesses.iter().skip(index).enumerate() {
             if a.array_id != b.array_id || (a.kind == AccessKind::Read && b.kind == AccessKind::Read) {
                 continue;
             }
@@ -1126,35 +1140,105 @@ fn build_pair(
     policy: SolverPolicy,
 ) -> Option<()> using alloc: Alloc<'_> {
     let budget = SolverBudget::DEFAULT;
-    let depth = domain.depth as usize;
+    let depth = usize::from(domain.depth);
     let params = 2 * depth;
     append_domain(rows, domain, 0, params, budget)?;
     append_domain(rows, domain, depth, params, budget)?;
-    let level = direction.level as usize;
+    let level = usize::from(direction.level);
     for dim in 0..=level {
         let mut row = Row::ZERO;
-        row.coeffs[dim] = 1;
-        row.coeffs[depth + dim] = -1;
+        *row.coeffs.get_mut(dim)? = 1;
+        *row.coeffs.get_mut(depth + dim)? = -1;
         row.equality = dim != level;
         row.rhs = if row.equality { 0 } else { -1 };
         push_row(rows, &row, budget)?;
     }
     if let Some(q) = direction.backward {
-        let q = q as usize;
+        let q = usize::from(q);
         let mut row = Row::ZERO;
         let sign = if policy.enable_direction_sign { 1 } else { -1 };
-        row.coeffs[q] = -sign;
-        row.coeffs[depth + q] = sign;
+        *row.coeffs.get_mut(q)? = -sign;
+        *row.coeffs.get_mut(depth + q)? = sign;
         row.rhs = -1;
         push_row(rows, &row, budget)?;
     }
     for (a, b) in left.subscripts().iter().zip(right.subscripts()) {
-        let mut row = Row::expression(a, domain, 0, params)
-            .difference(&Row::expression(b, domain, depth, params))?;
+        let mut row = Row::expression(a, domain, 0, params)?
+            .difference(&Row::expression(b, domain, depth, params)?)?;
         row.equality = true;
         push_row(rows, &row, budget)?;
     }
     Some(())
+}
+
+/// For nonnegative coefficients the last point maximizes both the product
+/// and the sum. Even u64::MAX² + u64::MAX fits u128. Check operands
+/// separately because a zero factor can mask an unrepresentable operand.
+pub(crate) fn affine_in_bounds(last: u64, scale: u64, offset: u64, len: u64, max: u64) -> bool {
+    let high = u128::from(scale) * u128::from(last) + u128::from(offset);
+    last <= max && scale <= max && len <= max && high < u128::from(len)
+}
+
+/// A contiguous byte interval starting at stride * iteration + offset.
+#[derive(Clone, Copy)]
+pub(crate) struct ByteAccess {
+    pub stride: i64,
+    pub offset: i64,
+    pub width: i64,
+}
+
+/// Fusion reverses precisely the pairs (first[i], second[j]) with j < i.
+/// Banerjee extrema occur at the three vertices of that integer triangle.
+/// For unequal strides, intersect the remaining byte band with the integer
+/// lattice using the same bounded solver as multidimensional subscripts.
+pub(crate) fn fusion_independent(
+    first: ByteAccess,
+    second: ByteAccess,
+    last: i64,
+) -> bool using alloc: Alloc<'_> {
+    if last < 0 || first.width <= 0 || second.width <= 0 {
+        return false;
+    }
+    if last == 0 {
+        return true;
+    }
+    let a = i128::from(first.stride);
+    let b = i128::from(second.stride);
+    let n = i128::from(last);
+    let delta = i128::from(second.offset) - i128::from(first.offset);
+    // Overlap iff delta - width1 < a*i - b*j < delta + width2.
+    // Both products have magnitude < 2^126 even for i64::MIN strides.
+    let end = a * n;
+    let corner = end - b * (n - 1);
+    let lo = (delta - i128::from(first.width) + 1).max(a.min(end).min(corner));
+    let hi = (delta + i128::from(second.width) - 1).min(a.max(end).max(corner));
+    if lo > hi {
+        return true;
+    }
+    // After intersection the byte band has magnitude < 2^65.
+    let divisor = gcd(if a < 0 { -a } else { a }, if b < 0 { -b } else { b });
+    if divisor != 0 && lo + (-lo).rem_euclid(divisor) > hi {
+        return true;
+    }
+    if a == b || a == 0 || b == 0 {
+        // The difference depends only on i-j, j, or i. Every multiple
+        // between the extrema occurs (only zero when both strides vanish).
+        return false;
+    }
+    // Keep the signed byte band in i128. Each row means x*i + y*j <= rhs.
+    let budget = SolverBudget { max_constraints: 16, max_splinters: 8, max_eq_steps: 16 };
+    let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
+    for (x, y, rhs) in [(0, -1, 0), (-1, 1, -1), (1, 0, n), (-a, b, -lo), (a, -b, hi)] {
+        let mut row = Row::ZERO;
+        let [first, second, ..] = &mut row.coeffs;
+        *first = x;
+        *second = y;
+        row.rhs = rhs;
+        if push_row(&mut rows, &row, budget).is_none() {
+            return false;
+        }
+    }
+    Solver::new(budget, SolverPolicy::SOUND).run(&mut rows) == Feasibility::Unsat
 }
 
 pub fn prove_bounds_in_range(
@@ -1174,8 +1258,8 @@ fn prove_bounds(
     if !domain.fits(idx) || !domain.fits(len) {
         return Err(PolyhedralError::DimensionMismatch);
     }
-    let params = domain.depth as usize;
-    let index = Row::expression(idx, domain, 0, params);
+    let params = usize::from(domain.depth);
+    let index = Row::expression(idx, domain, 0, params).ok_or(PolyhedralError::DimensionMismatch)?;
     let mut lower = index;
     lower.rhs = lower.rhs.checked_sub(1).ok_or(PolyhedralError::Overflow)?;
     let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
@@ -1184,7 +1268,7 @@ fn prove_bounds(
         PolyhedralError::BoundsViolation { is_lower: true },
     )?;
     if policy.enable_upper_bound {
-        let upper = Row::expression(len, domain, 0, params)
+        let upper = Row::expression(len, domain, 0, params).ok_or(PolyhedralError::DimensionMismatch)?
             .difference(&index).ok_or(PolyhedralError::Overflow)?;
         require_unsat(
             bounds_violation(&mut rows, domain, &upper, policy),
@@ -1202,7 +1286,7 @@ fn bounds_violation(
 ) -> Feasibility using alloc: Alloc<'_> {
     rows.clear();
     let budget = SolverBudget::DEFAULT;
-    if append_domain(rows, domain, 0, domain.depth as usize, budget).is_none()
+    if append_domain(rows, domain, 0, usize::from(domain.depth), budget).is_none()
         || push_row(rows, violation, budget).is_none()
     {
         return Feasibility::Unknown;
@@ -1212,14 +1296,21 @@ fn bounds_violation(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AccessKind, AffineAccess, AffineConstraint, AffineExpr, Alloc, ByteAccess, DropWith,
+        Feasibility, LinearGuard, LoopDomain, MAX_DIMS, MAX_PARAMS, PermutableBandProof,
+        PolyhedralError, Row, Solver, SolverBudget, SolverPolicy, Vec, affine_in_bounds, fmt,
+        fusion_independent, prove_band, prove_bounds, prove_bounds_in_range, prove_level_independence,
+        prove_levels, prove_loop_independence, prove_permutable_band, push_row,
+    };
+    use crate::tests::{must_ok, must_some};
     use blaze_own::testing::{TestHeap, heap};
     use blaze_sim::{Broken, Config, Tape};
 
     fn rect(extents: &[i64]) -> LoopDomain {
-        let mut domain = LoopDomain::new(extents.len() as u8, 0).unwrap();
+        let mut domain = must_ok(LoopDomain::new(must_ok(u8::try_from(extents.len())), 0));
         for (dim, &extent) in extents.iter().enumerate() {
-            domain.add_rect_bound(dim, 0, extent).unwrap();
+            must_ok(domain.add_rect_bound(dim, 0, extent));
         }
         domain
     }
@@ -1232,12 +1323,12 @@ mod tests {
             let i = AffineExpr::var(0);
             let one = AffineExpr::constant(1);
             let write = AffineAccess::write_1d(0, i);
-            let independent = prove_loop_independence(&domain, &[write]).unwrap();
+            let independent = must_ok(prove_loop_independence(&domain, &[write]));
             assert!(independent.is_fully_independent());
             assert!(independent.can_vectorize(0) && independent.can_parallelize(0));
             for accesses in [
-                [write, AffineAccess::read_1d(0, i.checked_sub(one).unwrap())],
-                [write, AffineAccess::read_1d(0, i.checked_add(one).unwrap())],
+                [write, AffineAccess::read_1d(0, must_some(i.checked_sub(one)))],
+                [write, AffineAccess::read_1d(0, must_some(i.checked_add(one)))],
             ] {
                 assert_eq!(
                     prove_loop_independence(&domain, &accesses),
@@ -1249,12 +1340,60 @@ mod tests {
                 prove_loop_independence(&domain, &[waw]),
                 Err(PolyhedralError::DependenceFound { level: 0 }),
             );
-            let even = i.scale(2).unwrap();
+            let even = must_some(i.scale(2));
             let disjoint = [
                 AffineAccess::write_1d(0, even),
-                AffineAccess::read_1d(0, even.checked_add(one).unwrap()),
+                AffineAccess::read_1d(0, must_some(even.checked_add(one))),
             ];
-            assert!(prove_loop_independence(&domain, &disjoint).unwrap().is_fully_independent());
+            assert!(must_ok(prove_loop_independence(&domain, &disjoint)).is_fully_independent());
+        }
+    }
+
+    #[test]
+    fn byte_dependence_matches_ordered_iteration_pairs() {
+        let alloc = heap().alloc();
+        with alloc = alloc {
+            for a in -5..=5 {
+                for b in -5..=5 {
+                    for offset in -12..=12 {
+                        for (wa, wb) in [(1, 1), (2, 1), (1, 4), (4, 2)] {
+                            let first = ByteAccess { stride: a, offset: 0, width: wa };
+                            let second = ByteAccess { stride: b, offset, width: wb };
+                            let conflict = (1..=5).any(|i| (0..i).any(|j| {
+                                let x = a * i;
+                                let y = b * j + offset;
+                                x < y + wb && y < x + wa
+                            }));
+                            assert_eq!(fusion_independent(first, second, 5), !conflict,
+                                "strides {a}, {b}, widths {wa}, {wb}, offset {offset}");
+                        }
+                    }
+                }
+            }
+            let up = ByteAccess { stride: i64::MAX, offset: i64::MAX, width: 8 };
+            let down = ByteAccess { stride: i64::MIN, offset: i64::MIN, width: 8 };
+            assert!(fusion_independent(up, down, i64::MAX));
+            assert!(fusion_independent(down, up, i64::MAX));
+            let fixed = ByteAccess { stride: 0, ..up };
+            assert!(fusion_independent(fixed, fixed, 0));
+            assert!(!fusion_independent(fixed, fixed, 1));
+            assert!(!fusion_independent(ByteAccess { width: 0, ..up }, down, 1));
+        }
+    }
+
+    #[test]
+    fn affine_bound_requires_representable_operands_and_strict_end() {
+        for max in [u64::from(u32::MAX >> 1), u64::from(u32::MAX), u64::MAX >> 1, u64::MAX] {
+            assert!(affine_in_bounds(0, max, max - 1, max, max));
+            assert!(affine_in_bounds(max, 0, 0, 1, max));
+            assert!(!affine_in_bounds(0, 0, 0, 0, max));
+            assert!(!affine_in_bounds(1, max - 1, 1, max, max));
+            assert!(!affine_in_bounds(max, max, max, max, max));
+            if let Some(too_big) = max.checked_add(1) {
+                assert!(!affine_in_bounds(too_big, 0, 0, 1, max));
+                assert!(!affine_in_bounds(0, too_big, 0, 1, max));
+                assert!(!affine_in_bounds(0, 0, 0, too_big, max));
+            }
         }
     }
 
@@ -1263,7 +1402,7 @@ mod tests {
         let one = AffineExpr::constant(1);
         [
             AffineAccess::write_2d(0, i, j),
-            AffineAccess::read_2d(0, i.checked_sub(one).unwrap(), j.checked_add(one).unwrap()),
+            AffineAccess::read_2d(0, must_some(i.checked_sub(one)), must_some(j.checked_add(one))),
         ]
     }
 
@@ -1278,29 +1417,29 @@ mod tests {
                 AffineAccess::write_2d(2, m, n),
             ];
             let domain = rect(&[4, 5, 6]);
-            let independent = prove_level_independence(&domain, &gemm, 0b011).unwrap();
+            let independent = must_ok(prove_level_independence(&domain, &gemm, 0b011));
             assert_eq!(independent.independent_mask(), 0b011);
             assert!(!independent.is_level_independent(2));
             assert_eq!(
                 prove_loop_independence(&domain, &gemm),
                 Err(PolyhedralError::DependenceFound { level: 2 }),
             );
-            let band = PermutableBandProof::from_independence(independent, 0, 1).unwrap();
+            let band = must_some(PermutableBandProof::from_independence(independent, 0, 1));
             assert!(band.covers(0, 1));
 
             let [i, j] = [0, 1].map(AffineExpr::var);
             let one = AffineExpr::constant(1);
             let wavefront = [
                 AffineAccess::write_2d(0, i, j),
-                AffineAccess::read_2d(0, i.checked_sub(one).unwrap(), j),
-                AffineAccess::read_2d(0, i, j.checked_sub(one).unwrap()),
+                AffineAccess::read_2d(0, must_some(i.checked_sub(one)), j),
+                AffineAccess::read_2d(0, i, must_some(j.checked_sub(one))),
             ];
             let domain = rect(&[5, 5]);
             assert_eq!(
                 prove_loop_independence(&domain, &wavefront),
                 Err(PolyhedralError::DependenceFound { level: 0 }),
             );
-            assert!(prove_permutable_band(&domain, &wavefront, 0, 1).unwrap().covers(0, 1));
+            assert!(must_ok(prove_permutable_band(&domain, &wavefront, 0, 1)).covers(0, 1));
             assert_eq!(
                 prove_permutable_band(&domain, &anti_diagonal(), 0, 1),
                 Err(PolyhedralError::NotPermutable { outer: 0, inner: 1 }),
@@ -1315,19 +1454,19 @@ mod tests {
         use crate::{BlockKind, Builder, IntCond, Op, Ty};
 
         let [i, j] = [0, 1].map(AffineExpr::var);
-        let n = AffineExpr::param(0);
-        let mut domain = LoopDomain::new(2, 1).unwrap();
-        domain.add_param_bound(0, 0, 9).unwrap();
+        let n = must_ok(AffineExpr::param(0));
+        let mut domain = must_ok(LoopDomain::new(2, 1));
+        must_ok(domain.add_param_bound(0, 0, 9));
         for constraint in [
             AffineConstraint::var_ge(0, 0),
             AffineConstraint::lt(i, n),
             AffineConstraint::var_ge(1, 0),
             AffineConstraint::lt(j, i),
         ] {
-            domain.add_constraint(constraint.unwrap()).unwrap();
+            must_ok(domain.add_constraint(must_some(constraint)));
         }
         let alloc = heap().alloc();
-        let proof = with alloc = alloc { prove_bounds_in_range(&domain, &j, &n) }.unwrap();
+        let proof = with alloc = alloc { must_ok(prove_bounds_in_range(&domain, &j, &n)) };
         assert_eq!(proof.depth(), 2);
         assert_eq!(
             with alloc = alloc { prove_bounds_in_range(&domain, &i, &i) },
@@ -1344,12 +1483,12 @@ mod tests {
         let len = builder.iconst(Ty::I64, 8);
         let comparison = proof.emit_assume(&mut builder, idx, len);
         builder.ret(&[idx]);
-        let verified = builder.finish_verified().unwrap();
+        let verified = must_ok(builder.finish_verified());
         let view = verified.view();
-        let pos = view.data[comparison.index()] as usize;
+        let pos = crate::index(view.data[comparison.index()]);
         assert_eq!(view.op(comparison.index()), Op::Icmp);
-        assert_eq!(&view.extra[pos..pos + 3], &[IntCond::Ult as u32, idx.0, len.0]);
-        let assume = (0..view.len()).find(|&inst| view.op(inst) == Op::Assume).unwrap();
+        assert_eq!(&view.extra[pos..pos + 3], &[IntCond::Ult.word(), idx.0, len.0]);
+        let assume = must_some((0..view.len()).find(|&inst| view.op(inst) == Op::Assume));
         assert_eq!(view.data[assume], comparison.0);
     }
 
@@ -1397,26 +1536,28 @@ mod tests {
 
     #[test]
     fn deepest_paired_domain_shares_all_symbolic_parameters() {
-        let mut domain = LoopDomain::new(MAX_DIMS as u8, MAX_PARAMS as u8).unwrap();
+        assert_eq!(AffineExpr::param(MAX_PARAMS), Err(PolyhedralError::DimensionMismatch));
+        let depth = must_ok(u8::try_from(MAX_DIMS));
+        let mut domain = must_ok(LoopDomain::new(depth, must_ok(u8::try_from(MAX_PARAMS))));
         for axis in 0..MAX_DIMS {
-            domain.add_rect_bound(axis, 0, 2).unwrap();
+            must_ok(domain.add_rect_bound(axis, 0, 2));
         }
         for param in 0..MAX_PARAMS {
-            domain.add_param_bound(param, 0, 3).unwrap();
+            must_ok(domain.add_param_bound(param, 0, 3));
         }
         let innermost = AffineExpr::var(MAX_DIMS - 1);
-        let last_param = AffineExpr::param(MAX_PARAMS - 1);
-        let subscript = innermost.checked_add(last_param).unwrap();
+        let last_param = must_ok(AffineExpr::param(MAX_PARAMS - 1));
+        let subscript = must_some(innermost.checked_add(last_param));
         let mut access = [AffineAccess::write_1d(0, subscript)];
         let alloc = heap().alloc();
         with alloc = alloc {
             let mask = 1 << (MAX_DIMS - 1);
-            let proof = prove_level_independence(&domain, &access, mask).unwrap();
+            let proof = must_ok(prove_level_independence(&domain, &access, mask));
             assert_eq!(proof.independent_mask(), mask);
             access[0] = AffineAccess::write_1d(0, last_param);
             assert_eq!(
                 prove_level_independence(&domain, &access, mask),
-                Err(PolyhedralError::DependenceFound { level: (MAX_DIMS - 1) as u8 }),
+                Err(PolyhedralError::DependenceFound { level: depth - 1 }),
             );
         }
     }
@@ -1524,7 +1665,7 @@ mod tests {
             for j in 0..nj {
                 for k in 0..nk {
                     let point = [i, j, k];
-                    if domain.contains(&point[..depth], &[]).unwrap() {
+                    if must_some(domain.contains(&point[..depth], &[])) {
                         points[count] = point;
                         count += 1;
                     }
@@ -1535,19 +1676,19 @@ mod tests {
         let mut facts = LatticeFacts { carried: 0, backward: [0; 3], bounds_safe: true };
         for left in &points[..count] {
             let left = &left[..depth];
-            let value = idx.eval(left, &[]).unwrap();
-            facts.bounds_safe &= (0..len.eval(left, &[]).unwrap()).contains(&value);
+            let value = must_some(idx.eval(left, &[]));
+            facts.bounds_safe &= (0..must_some(len.eval(left, &[]))).contains(&value);
             for right in &points[..count] {
                 let right = &right[..depth];
                 if left >= right {
                     continue;
                 }
-                let p = left.iter().zip(right).position(|(i, j)| i != j).unwrap();
+                let p = must_some(left.iter().zip(right).position(|(i, j)| i != j));
                 let aliases = accesses.iter().any(|a| {
                     accesses.iter().any(|b| {
                         a.array_id == b.array_id
                             && (a.kind == AccessKind::Write || b.kind == AccessKind::Write)
-                            && a.eval(left, &[]).unwrap() == b.eval(right, &[]).unwrap()
+                            && must_some(a.eval(left, &[])) == must_some(b.eval(right, &[]))
                     })
                 });
                 if aliases {
@@ -1613,8 +1754,8 @@ mod tests {
         let [i, j, k] = [0, 1, 2].map(AffineExpr::var);
         if tape.bool("coupled domain") && depth > 1 {
             let offset = AffineExpr::constant(tape.int_in(-1_i64..=2, "coupled offset"));
-            let constraint = AffineConstraint::le(j, i.checked_add(offset).unwrap()).unwrap();
-            domain.add_constraint(constraint).unwrap();
+            let constraint = must_some(AffineConstraint::le(j, must_some(i.checked_add(offset))));
+            must_ok(domain.add_constraint(constraint));
         }
         let accesses = [(); 2].map(|()| {
             let array = tape.int_in(0_u32..=1, "array");
@@ -1633,7 +1774,7 @@ mod tests {
         };
         compare_with_lattice(&domain, extents, &accesses, idx, len, policy)?;
 
-        let separable = [AffineAccess::write_nd(0, &[i, j, k][..dims]).unwrap()];
+        let separable = [must_ok(AffineAccess::write_nd(0, &[i, j, k][..dims]))];
         let full_mask = (1 << depth) - 1;
         if prove_levels(&domain, &separable, full_mask, policy).is_err()
             || (depth > 1 && prove_band(&domain, &separable, 0, depth - 1, policy).is_err())
@@ -1668,7 +1809,7 @@ mod tests {
         let four = AffineExpr::constant(4);
         let domain = rect(&[4]);
         let reverse_raw = [
-            AffineAccess::read_1d(0, i.checked_sub(one).unwrap()),
+            AffineAccess::read_1d(0, must_some(i.checked_sub(one))),
             AffineAccess::write_1d(0, i),
         ];
         compare_with_lattice(&domain, [4, 1, 1], &reverse_raw, i, four, policy)?;

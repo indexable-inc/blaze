@@ -4,6 +4,8 @@
 //! [`recvmsg`], and no control message (a passed descriptor, credentials) is carried. Each is
 //! a field of [`MsgHdr`] left null, and gets its typed form when a driver needs it.
 
+use core::mem::size_of;
+
 use super::{
     fs::{OwnedFd, arg, owned},
     nr, raw,
@@ -42,15 +44,23 @@ pub enum SockKind {
     SeqPacket,
 }
 
-flag_set! {
-    /// The flags a new socket's descriptor gets (`socket`, `accept4`).
-    /// replaces libc::SOCK_NONBLOCK (blaze_sys::linux::SockFlags::NONBLOCK in the typed calls; or `blaze_sys::posix::net::SOCK_STREAM | SockFlags::NONBLOCK.bits() as c_int` with posix::net::socket; Linux only)
-    SockFlags: u32 {
-        /// `SOCK_NONBLOCK`.
-        NONBLOCK = 0o4000;
-        /// `SOCK_CLOEXEC`.
-        CLOSE_ON_EXEC = 0o2000000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SockFlagsDomain {}
+
+impl crate::flags::Domain for SockFlagsDomain {
+    const NAME: &'static str = "SockFlags";
+}
+
+/// The flags a new socket's descriptor gets (`socket`, `accept4`).
+/// replaces libc::SOCK_NONBLOCK (blaze_sys::linux::SockFlags::NONBLOCK in the typed calls; or `blaze_sys::posix::net::SOCK_STREAM | SockFlags::NONBLOCK.bits() as c_int` with posix::net::socket; Linux only)
+pub type SockFlags = crate::flags::Flags<u32, SockFlagsDomain>;
+
+impl SockFlags {
+    /// `SOCK_NONBLOCK`.
+    pub const NONBLOCK: Self = Self::from_bits(0o4000);
+    /// `SOCK_CLOEXEC`.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0o2000000);
 }
 
 /// `socket`: a new socket of `family` and `kind`, of the family's default protocol.
@@ -64,7 +74,7 @@ pub fn socket(family: Family, kind: SockKind, flags: SockFlags) -> Result<OwnedF
     };
     // SAFETY: the call takes numbers and no memory.
     owned(unsafe {
-        raw::syscall3(nr::SOCKET, family.raw() as usize, (kind | flags.bits()) as usize, 0)
+        raw::syscall3(nr::SOCKET, usize::from(family.raw()), raw::unsigned(kind | flags.bits()), 0)
     })
 }
 
@@ -78,7 +88,7 @@ pub struct UnixAddr {
 
 /// `struct sockaddr_in`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(C)]
+#[repr(C, align(4))]
 pub struct V4Addr {
     family: u16,
     port_be: [u8; 2],
@@ -156,9 +166,9 @@ impl SockAddr {
     #[blaze::nopanic]
     fn raw(&self) -> (usize, usize) {
         match self {
-            SockAddr::Unix(it) => (core::ptr::from_ref(it) as usize, size_of::<UnixAddr>()),
-            SockAddr::V4(it) => (core::ptr::from_ref(it) as usize, size_of::<V4Addr>()),
-            SockAddr::V6(it) => (core::ptr::from_ref(it) as usize, size_of::<V6Addr>()),
+            SockAddr::Unix(it) => (core::ptr::from_ref(it).expose_provenance(), size_of::<UnixAddr>()),
+            SockAddr::V4(it) => (core::ptr::from_ref(it).expose_provenance(), size_of::<V4Addr>()),
+            SockAddr::V6(it) => (core::ptr::from_ref(it).expose_provenance(), size_of::<V6Addr>()),
         }
     }
 }
@@ -178,7 +188,7 @@ pub fn connect(socket: Fd, to: &SockAddr) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn bind(socket: Fd, at: &SockAddr) -> Result<(), Errno> {
     let (address, len) = at.raw();
-    // SAFETY: as `connect`.
+    // SAFETY: `at.raw()` pairs a live initialized sockaddr with its exact byte size.
     raw::check(unsafe { raw::syscall3(nr::BIND, arg(socket), address, len) }).map(|_| ())
 }
 
@@ -187,7 +197,7 @@ pub fn bind(socket: Fd, at: &SockAddr) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn listen(socket: Fd, backlog: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::LISTEN, arg(socket), backlog as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::LISTEN, arg(socket), raw::unsigned(backlog)) }).map(|_| ())
 }
 
 /// `accept4`: the next connection of a listening socket, its descriptor with `flags`. The
@@ -196,32 +206,44 @@ pub fn listen(socket: Fd, backlog: u32) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn accept4(socket: Fd, flags: SockFlags) -> Result<OwnedFd, Errno> {
     // SAFETY: no address is asked for (both pointers null), so the kernel writes no memory.
-    owned(unsafe { raw::syscall4(nr::ACCEPT4, arg(socket), 0, 0, flags.bits() as usize) })
+    owned(unsafe { raw::syscall4(nr::ACCEPT4, arg(socket), 0, 0, raw::unsigned(flags.bits())) })
 }
 
-flag_set! {
-    /// `sendmsg`'s and `recvmsg`'s flags.
-    /// replaces libc::MSG_PEEK (blaze_sys::posix::net::MsgFlags::PEEK; both systems)
-    /// replaces libc::MSG_WAITALL (blaze_sys::posix::net::MsgFlags::WAIT_ALL; both systems)
-    /// replaces libc::MSG_DONTWAIT (blaze_sys::posix::net::MsgFlags::DONT_WAIT; both systems)
-    MsgFlags: u32 {
-        /// `MSG_PEEK`.
-        PEEK = 0x02;
-        /// `MSG_DONTWAIT`.
-        DONT_WAIT = 0x40;
-        /// `MSG_WAITALL`.
-        WAIT_ALL = 0x100;
-        /// `MSG_NOSIGNAL`: a send to a closed peer is [`Errno::Pipe`] and no `SIGPIPE`.
-        NO_SIGNAL = 0x4000;
-        /// `MSG_CMSG_CLOEXEC`.
-        CMSG_CLOSE_ON_EXEC = 0x4000_0000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MsgFlagsDomain {}
+
+impl crate::flags::Domain for MsgFlagsDomain {
+    const NAME: &'static str = "MsgFlags";
 }
+
+/// `sendmsg`'s and `recvmsg`'s flags.
+/// replaces libc::MSG_PEEK (blaze_sys::posix::net::MsgFlags::PEEK; both systems)
+/// replaces libc::MSG_WAITALL (blaze_sys::posix::net::MsgFlags::WAIT_ALL; both systems)
+/// replaces libc::MSG_DONTWAIT (blaze_sys::posix::net::MsgFlags::DONT_WAIT; both systems)
+pub type MsgFlags = crate::flags::Flags<u32, MsgFlagsDomain>;
+
+impl MsgFlags {
+    /// `MSG_PEEK`.
+    pub const PEEK: Self = Self::from_bits(0x02);
+    /// `MSG_DONTWAIT`.
+    pub const DONT_WAIT: Self = Self::from_bits(0x40);
+    /// `MSG_WAITALL`.
+    pub const WAIT_ALL: Self = Self::from_bits(0x100);
+    /// `MSG_NOSIGNAL`: a send to a closed peer is [`Errno::Pipe`] and no `SIGPIPE`.
+    pub const NO_SIGNAL: Self = Self::from_bits(0x4000);
+    /// `MSG_CMSG_CLOEXEC`.
+    pub const CMSG_CLOSE_ON_EXEC: Self = Self::from_bits(0x4000_0000);
+}
+
+// A borrowed send has no completion token to keep payloads alive past the syscall.
+pub(super) const MSG_ZEROCOPY: u32 = 0x0400_0000;
 
 include!("../iovec.rs");
 
 #[cfg(test)]
 mod uninit_tests {
+    use crate::test_support::ok;
     use super::{IoSliceMut, MsgFlags, recvmsg};
     use core::mem::MaybeUninit;
 
@@ -230,10 +252,15 @@ mod uninit_tests {
     #[test]
     fn a_receive_fills_uninitialized_room() {
         assert_eq!(size_of::<IoSliceMut<'_>>(), size_of::<libc::iovec>());
-        let [a, b] = super::super::sock::socketpair(1, 1, 0).unwrap(); // AF_UNIX, SOCK_STREAM
+        let [a, b] = ok(super::super::sock::socketpair(1, 1, 0)); // AF_UNIX, SOCK_STREAM
+        assert_eq!(super::sendmsg(a.fd(), &[], MsgFlags::from_bits(super::MSG_ZEROCOPY)), Err(crate::Errno::Inval));
         assert_eq!(crate::linux::write(a.fd(), b"blaze"), Ok(5));
         let mut room = [MaybeUninit::<u8>::uninit(); 16];
-        let got = recvmsg(b.fd(), &mut [IoSliceMut::uninit(&mut room)], MsgFlags::NONE).unwrap();
+        assert_eq!(
+            recvmsg(b.fd(), &mut [IoSliceMut::uninit(&mut room)], MsgFlags::from_bits(0x20)),
+            Err(crate::Errno::Inval)
+        );
+        let got = ok(recvmsg(b.fd(), &mut [IoSliceMut::uninit(&mut room)], MsgFlags::NONE));
         assert_eq!(got, 5);
         // SAFETY: the receive initialized the first `got` bytes.
         let bytes: [u8; 5] = core::array::from_fn(|n| unsafe { room[n].assume_init() });
@@ -246,31 +273,40 @@ mod uninit_tests {
 struct MsgHdr {
     name: usize,
     name_len: u32,
+    name_pad: u32,
     iov: usize,
     iov_len: usize,
     control: usize,
     control_len: usize,
     flags: i32,
+    flags_pad: u32,
 }
+
+const _: () = assert!(size_of::<MsgHdr>() == size_of::<crate::posix::net::msghdr>());
 
 /// `sendmsg`: the bytes of `parts`, in order, sent on the socket: how many were sent, which
 /// may be fewer than all (the caller continues). `Effect::Send`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn sendmsg(socket: Fd, parts: &[IoSlice<'_>], flags: MsgFlags) -> Result<usize, Errno> {
+    if flags.bits() & MSG_ZEROCOPY != 0 {
+        return Err(Errno::Inval);
+    }
     let message = MsgHdr {
         name: 0,
         name_len: 0,
-        iov: parts.as_ptr() as usize,
+        name_pad: 0,
+        iov: parts.as_ptr().expose_provenance(),
         iov_len: parts.len(),
         control: 0,
         control_len: 0,
         flags: 0,
+        flags_pad: 0,
     };
-    // SAFETY: `message` is a live `msghdr` naming `parts.len()` live `iovec`s, each over
-    // live bytes the kernel only reads; no name and no control (null); nothing is kept.
+    // SAFETY: the initialized header points at parts.len() live iovecs of borrowed bytes.
+    // No name/control pointers or deferred MSG_ZEROCOPY reads.
     raw::check(unsafe {
-        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::from_ref(&message) as usize, flags.bits() as usize)
+        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::addr_of!(message).expose_provenance(), raw::unsigned(flags.bits()))
     })
 }
 
@@ -279,20 +315,26 @@ pub fn sendmsg(socket: Fd, parts: &[IoSlice<'_>], flags: MsgFlags) -> Result<usi
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn recvmsg(socket: Fd, parts: &mut [IoSliceMut<'_>], flags: MsgFlags) -> Result<usize, Errno> {
+    // Input MSG_TRUNC may count discarded bytes, even an entire uncopied TCP read.
+    if flags.bits() & u32::from_ne_bytes(crate::posix::net::MSG_TRUNC.to_ne_bytes()) != 0 {
+        return Err(Errno::Inval);
+    }
     let mut message = MsgHdr {
         name: 0,
         name_len: 0,
-        iov: parts.as_mut_ptr() as usize,
+        name_pad: 0,
+        iov: parts.as_mut_ptr().expose_provenance(),
         iov_len: parts.len(),
         control: 0,
         control_len: 0,
         flags: 0,
+        flags_pad: 0,
     };
     // SAFETY: `message` is a live `msghdr` naming `parts.len()` live `iovec`s, each over
     // memory this call holds exclusively and the kernel writes at most its length of; no
     // name and no control (null); nothing is kept.
     raw::check(unsafe {
-        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::from_mut(&mut message) as usize, flags.bits() as usize)
+        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::addr_of_mut!(message).expose_provenance(), raw::unsigned(flags.bits()))
     })
 }
 
@@ -360,21 +402,21 @@ pub enum SockOpt {
 /// `SOL_SOCKET`, `IPPROTO_TCP`, `SOL_UDP` and `IPPROTO_IPV6`.
 const SOL_SOCKET: usize = 1;
 const IPPROTO_TCP: usize = 6;
-const SOL_UDP: usize = crate::linux_net_abi::SOL_UDP as usize;
+const SOL_UDP: usize = raw::signed(crate::linux_net_abi::SOL_UDP);
 const IPPROTO_IPV6: usize = 41;
 
 /// An `int` option's value of `on`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 const fn flag(on: bool) -> Result<[i32; 2], Errno> {
-    Ok([on as i32, 0])
+    Ok([if on { 1 } else { 0 }, 0])
 }
 
 /// An `int` option's value of `n`; [`Errno::Inval`] past `i32::MAX`, which no `int` holds.
 #[blaze::noalloc]
 #[blaze::nopanic]
-const fn count(n: u32) -> Result<[i32; 2], Errno> {
-    if n > i32::MAX as u32 { Err(Errno::Inval) } else { Ok([n as i32, 0]) }
+fn count(n: u32) -> Result<[i32; 2], Errno> {
+    Ok([i32::try_from(n).map_err(raw::invalid)?, 0])
 }
 
 impl SockOpt {
@@ -382,7 +424,7 @@ impl SockOpt {
     /// two) and its length.
     #[blaze::noalloc]
     #[blaze::nopanic]
-    const fn raw(self) -> Result<(usize, usize, [i32; 2], usize), Errno> {
+    fn raw(self) -> Result<(usize, usize, [i32; 2], usize), Errno> {
         const INT: usize = size_of::<i32>();
         const LINGER: usize = size_of::<[i32; 2]>();
         let (level, name, value, len) = match self {
@@ -404,13 +446,13 @@ impl SockOpt {
             SockOpt::V6Only(on) => (IPPROTO_IPV6, 26, flag(on), INT),
             SockOpt::UdpSegment(seg) => (
                 SOL_UDP,
-                crate::linux_net_abi::UDP_SEGMENT as usize,
-                Ok([seg as i32, 0]),
+                raw::signed(crate::linux_net_abi::UDP_SEGMENT),
+                Ok([i32::from(seg), 0]),
                 INT,
             ),
             SockOpt::UdpGro(on) => (
                 SOL_UDP,
-                crate::linux_net_abi::UDP_GRO as usize,
+                raw::signed(crate::linux_net_abi::UDP_GRO),
                 flag(on),
                 INT,
             ),
@@ -431,6 +473,6 @@ pub fn setsockopt(socket: Fd, option: SockOpt) -> Result<(), Errno> {
     let (level, name, value, len) = option.raw()?;
     // SAFETY: `value` is live memory of at least `len` bytes (an `int`, or `struct linger`'s
     // two `int`s) the kernel reads and does not keep.
-    raw::check(unsafe { raw::syscall5(nr::SETSOCKOPT, arg(socket), level, name, value.as_ptr() as usize, len) })
+    raw::check(unsafe { raw::syscall5(nr::SETSOCKOPT, arg(socket), level, name, value.as_ptr().expose_provenance(), len) })
         .map(|_| ())
 }

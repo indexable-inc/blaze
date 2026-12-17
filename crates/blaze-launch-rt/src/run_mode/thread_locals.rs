@@ -17,8 +17,8 @@
 //!
 //! **An index** ([`Made::index_word`]): a record's load site of thread-local `S` is bound on its
 //! first placement: `S` gets the next index, its row (`size` and `align` of the template,
-//! `init` its address, `init_len` its size) is written, `count` raised, and an 8-byte word
-//! holding the index is the site's word. All of it through the write view before the record's
+//! `init` its address, `init_len` its size) and its 8-byte index word are written before
+//! `count` is raised. All of it through the write view before the record's
 //! slot word is stored, so no thread reads a row or a word before both hold. The access path
 //! (blaze-emit pass/tls_index.rs) takes no lock and asks the parent nothing: the table in line,
 //! the getter on a miss.
@@ -32,10 +32,76 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_code::tls::{CAP, DESC_BYTES, DESC_COUNT, ROW_BYTES, descriptor, var_row};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol as WireSymbol;
-use blaze_own::cap;
-use crate::guarded::{Guarded, guard};
+use blaze_own::blaze_int::{Cast, idx};
 
-use super::{Act, MOST_STATICS, Memory, RunMode, RunModeError, StaticAt};
+use super::{Act, HashIndexMap, MOST_STATICS, Memory, RunMode, RunModeError, StaticAt};
+
+// CAP is a wire u64. Ensure all rows fit the host reservation before narrowing.
+const _: () = assert!(CAP <= crate::wide((usize::MAX - DESC_BYTES) / ROW_BYTES));
+pub(super) const DESCRIPTOR_LEN: usize = DESC_BYTES + Cast::<u64, usize>::truncate(CAP) * ROW_BYTES;
+
+/// Only the next unpublished row and its freshly reserved index may be filled.
+/// A failed publication can restart that row with a new index word.
+pub(super) struct TlsWrites {
+    descriptor: u64,
+    count: u64,
+    next: WriteStep,
+}
+
+#[derive(Clone, Copy)]
+enum WriteStep {
+    Idle,
+    Row(u64),
+    Index(u64),
+    Count,
+}
+
+impl TlsWrites {
+    pub(super) fn new(descriptor: u64) -> Self {
+        Self { descriptor, count: 0, next: WriteStep::Idle }
+    }
+
+    pub(super) fn begin(&mut self, word: u64) -> Result<(), RunModeError> {
+        if self.count >= CAP {
+            return Err(RunModeError::ThreadLocalsFull);
+        }
+        self.next = WriteStep::Row(word);
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, at: u64, bytes: &[u8]) -> Result<Self, RunModeError> {
+        let bad = RunModeError::DataPast { at, len: crate::wide(bytes.len()) };
+        if at % 8 != 0 {
+            return Err(bad);
+        }
+        let descriptor = self.descriptor;
+        let mut count = self.count;
+        let next = match self.next {
+            WriteStep::Idle => return Err(bad),
+            WriteStep::Row(word) => {
+                // The whole descriptor was reserved and begin bounded count by CAP.
+                if at != descriptor + crate::wide(DESC_BYTES) + count * crate::wide(ROW_BYTES) || bytes.len() != ROW_BYTES {
+                    return Err(bad);
+                }
+                WriteStep::Index(word)
+            }
+            WriteStep::Index(word) => {
+                if at != word || bytes != &count.to_le_bytes() {
+                    return Err(bad);
+                }
+                WriteStep::Count
+            }
+            WriteStep::Count => {
+                count += 1;
+                if at != descriptor + u64::from(DESC_COUNT.cast_unsigned()) || bytes != &count.to_le_bytes() {
+                    return Err(bad);
+                }
+                WriteStep::Idle
+            }
+        };
+        Ok(Self { descriptor, count, next })
+    }
+}
 
 /// The run's thread-locals: not told yet, told (the two symbols), or made.
 pub(super) enum ThreadLocals<'a> {
@@ -47,8 +113,8 @@ pub(super) enum ThreadLocals<'a> {
 /// The descriptor made: its address, and each thread-local's index word.
 pub(super) struct Made<'a> {
     at: u64,
-    /// Sorted by symbol: each thread-local numbered, with the word holding its index.
-    vars: Guarded<'a, cap::Vec<(CodeSymbol, u64)>>,
+    /// Symbol to index word. Row numbers follow first use, independent of hash table growth.
+    vars: HashIndexMap<'a, u64>,
 }
 
 impl<'a> ThreadLocals<'a> {
@@ -60,29 +126,28 @@ impl<'a> ThreadLocals<'a> {
 impl Made<'_> {
     /// The word holding thread-local `symbol`'s index, numbering it on its first use: its row
     /// written from `template` (the static under the same symbol, placed before the record
-    /// naming it, or why there is none), `count` raised, then the word stored.
+    /// naming it, or why there is none), the word stored, then `count` raised.
     pub(super) fn index_word(
         &mut self,
         symbol: CodeSymbol,
         template: Result<StaticAt, RunModeError>,
         memory: &mut impl Memory,
     ) -> Result<u64, RunModeError> {
-        let pos = match self.vars.get().0.binary_search_by_key(&symbol, |&(it, _)| it) {
-            Ok(at) => return Ok(self.vars.get().0[at].1),
-            Err(pos) => pos,
-        };
+        if let Some(&word) = self.vars.get(&symbol.0) {
+            return Ok(word);
+        }
         let template = template?;
-        let index = self.vars.get().0.len() as u64;
+        let index = crate::wide(self.vars.len());
         if index >= CAP {
             return Err(RunModeError::ThreadLocalsFull);
         }
+        let word = memory.reserve_tls_index()?;
         let row = var_row(template.len, template.align, template.at, template.len);
-        memory.write(self.at + DESC_BYTES as u64 + index * ROW_BYTES as u64, &row)?;
-        memory.write(self.at + DESC_COUNT as u64, &(index + 1).to_le_bytes())?;
-        let word = memory.reserve(8, 8)?;
+        memory.write(self.at + crate::wide(DESC_BYTES) + index * crate::wide(ROW_BYTES), &row)?;
         memory.write(word, &index.to_le_bytes())?;
-        let (vars, alloc) = self.vars.get_mut();
-        with alloc = *alloc { vars.insert_shift(pos, (symbol, word)); }
+        // A failed word write must not expose a row that the next symbol can reuse.
+        memory.write(self.at + u64::from(DESC_COUNT.cast_unsigned()), &(index + 1).to_le_bytes())?;
+        self.vars.insert(symbol.0, word);
         Ok(word)
     }
 }
@@ -112,25 +177,40 @@ impl RunMode<'_> {
         let ThreadLocals::Told { descriptor: symbol, ender } = self.thread_locals else {
             return Err(RunModeError::NotBuilt { what: "a thread-local descriptor made twice or before it was told" });
         };
+        if self.statics.contains_key(&symbol.0) || self.told.contains_key(&symbol.0) {
+            return Err(RunModeError::StaticTwice { symbol: WireSymbol(symbol.0) });
+        }
+        if self.slots.bound_outside.contains_key(&symbol.0) {
+            return Err(RunModeError::DefinedAfterBound { symbol });
+        }
+        let Ok(index) = u32::try_from(self.statics.len()) else {
+            return Err(RunModeError::StaticsFull);
+        };
+        if self.told.len() >= idx(MOST_STATICS.saturating_sub(index)) {
+            return Err(RunModeError::StaticsFull);
+        }
         let (slot, new) = self.slots.number(ender)?;
         if new {
             memory.stub(slot)?;
         }
-        let key = memory.thread_key(memory.thunk(slot))?;
-        let index = u32::try_from(self.statics.len()).ok().filter(|&n| n < MOST_STATICS).ok_or(RunModeError::StaticsFull)?;
-        let len = DESC_BYTES + CAP as usize * ROW_BYTES;
-        let at = memory.reserve(len, 16)?;
-        if self.statics.contains_key(&symbol.0) {
-            return Err(RunModeError::StaticTwice { symbol: WireSymbol(symbol.0) });
+        // Reserve before creating the process-lifetime key. Native publication now has
+        // both a validated static word and room for the full descriptor.
+        let at = memory.reserve_tls_descriptor()?;
+        // Made::index_word can now address every row and the count without wrapping.
+        if at == 0 || at % 16 != 0 || at.checked_add(crate::wide(DESCRIPTOR_LEN)).is_none() {
+            return Err(RunModeError::NotBuilt { what: "invalid thread-local descriptor reservation" });
         }
+        let pending = memory.pending_thread_key(memory.thunk(slot))?;
+        let key = pending.value;
         // The header alone: the rows are written as indexes are given (zero until then, as the
         // reservation is).
-        let header = descriptor(key.key, key.root, 0, CAP, at + DESC_BYTES as u64);
+        let header = descriptor(key.key, key.root, 0, CAP, at + crate::wide(DESC_BYTES));
         // In the code area: the program only reads the descriptor; its rows are written by the
         // control thread through the write view ([`super::Memory::write`]).
         memory.publish_static(index, at, &header, super::Room::Code)?;
-        self.statics.insert(symbol.0, StaticAt { index, at, len: u64::try_from(DESC_BYTES).unwrap_or(0), align: 16 });
-        self.thread_locals = ThreadLocals::Made(Made { at, vars: guard(cap::Vec::new(), self.alloc) });
+        pending.release();
+        self.statics.insert(symbol.0, StaticAt { index, at, len: crate::wide(DESC_BYTES), align: 16 });
+        self.thread_locals = ThreadLocals::Made(Made { at, vars: HashIndexMap::new_in(self.alloc) });
         Ok(())
     }
 }
@@ -140,6 +220,44 @@ impl RunMode<'_> {
 pub struct ThreadKey {
     pub key: u64,
     pub root: u64,
+}
+
+/// Owns an unpublished native key until its descriptor becomes visible.
+pub struct PendingThreadKey {
+    value: ThreadKey,
+    #[cfg(target_os = "linux")]
+    native: Option<blaze_sys::posix::thread::pthread_key_t>,
+    #[cfg(not(target_os = "linux"))]
+    native: Option<u64>,
+}
+
+impl PendingThreadKey {
+    pub(super) fn simulated(value: ThreadKey) -> Self {
+        Self { value, native: None }
+    }
+
+    pub(super) fn release(mut self) -> ThreadKey {
+        self.native = None;
+        self.value
+    }
+}
+
+impl Drop for PendingThreadKey {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(key) = self.native.take() {
+            // On failed root lookup or publication, pthread_key_delete
+            // consumes the one cleanup attempt. Retrying could delete a recycled key,
+            // and Drop has no error channel separate from the primary failure.
+            #[cfg(target_os = "macos")]
+            let _ = blaze_sys::posix::thread::key_delete(key);
+            #[cfg(not(target_os = "macos"))]
+            {
+                // SAFETY: this is the unpublished key returned at creation, still owned here.
+                let _ = unsafe { blaze_sys::posix::thread::pthread_key_delete(key) };
+            }
+        }
+    }
 }
 
 /// The run's [`Made`], for `record`'s site naming thread-local `symbol`: refused before the
@@ -154,16 +272,21 @@ pub(super) fn made<'m, 'a>(state: &'m mut ThreadLocals<'a>, record: RecordId, sy
 /// The process's side: the key made with `ender` (the ender's entry thunk) as its destructor,
 /// and the descriptor's `root` word.
 #[cfg(unix)]
-pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
+pub(super) fn native_thread_key(ender: u64) -> Result<PendingThreadKey, RunModeError> {
     let Ok(ender) = usize::try_from(ender) else { return Err(RunModeError::NotBuilt { what: "an ender past the address space" }) };
     if ender == 0 {
         return Err(RunModeError::NotBuilt { what: "a thread-local key with no ender" });
     }
-    // SAFETY: `ender` is the entry thunk of the ender's slot, stubbed before this call: the C
-    // function `fn(t: *mut Table)` blaze-build's `tls::index::ender` builds, compiled on its
-    // first call (the thunk loads the slot word; the stub asks the parent). One pointer
-    // argument, no result: the ABI of pthread's destructor type.
-    let destructor = unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(*mut core::ffi::c_void)>(ender) };
+    #[cfg(target_arch = "aarch64")]
+    if ender % 4 != 0 {
+        return Err(RunModeError::NotBuilt { what: "an unaligned AArch64 thread-local ender" });
+    }
+    let entry = core::ptr::with_exposed_provenance::<()>(ender);
+    // SAFETY: Unix targets here use equal-width code and data pointers. The address
+    // is non-null. NativeMemory supplies the process-lifetime entry thunk installed
+    // before key creation, with the C ABI of tls::index::ender (one table pointer,
+    // no result). The test supplies a static function of the same ABI.
+    let destructor = unsafe { core::mem::transmute::<*const (), unsafe extern "C" fn(*mut core::ffi::c_void)>(entry) };
     #[cfg(target_os = "macos")]
     let key = blaze_sys::posix::thread::key_create(Some(destructor))
         .map_err(|error| RunModeError::ThreadKey { errno: i32::from(error.raw()) })?;
@@ -176,23 +299,15 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
         if errno != 0 {
             return Err(RunModeError::ThreadKey { errno });
         }
-        u64::from(key)
+        key
     };
-    match root_word(key) {
-        Ok(root) => Ok(ThreadKey { key, root }),
-        Err(why) => {
-            #[cfg(target_os = "macos")]
-            let _ = blaze_sys::posix::thread::key_delete(key);
-            #[cfg(not(target_os = "macos"))]
-            // SAFETY: the key was made above and no thread holds a value under it yet.
-            unsafe { blaze_sys::posix::thread::pthread_key_delete(key as blaze_sys::posix::thread::pthread_key_t) };
-            Err(why)
-        }
-    }
+    let mut pending = PendingThreadKey { value: ThreadKey { key: u64::from(key), root: 0 }, native: Some(key) };
+    pending.value.root = root_word(pending.value.key)?;
+    Ok(pending)
 }
 
 #[cfg(not(unix))]
-pub(super) fn native_thread_key(_ender: u64) -> Result<ThreadKey, RunModeError> {
+pub(super) fn native_thread_key(_ender: u64) -> Result<PendingThreadKey, RunModeError> {
     Err(RunModeError::NotBuilt { what: "thread-locals off AArch64 macOS/Linux and x86-64 Linux" })
 }
 
@@ -300,17 +415,61 @@ const fn select_auxv_source(probe: Result<usize, blaze_sys::Errno>) -> Result<Au
     }
 }
 
-/// Reads this Linux executable's `PT_TLS` `(p_memsz, p_align)` from its auxiliary vector.
+// The ladder API reports an offset (zero before PT_TLS is available). The runtime
+// can additionally identify the failed kernel operation and preserve its errno.
 #[cfg(all(target_os = "linux", not(blaze_stage0_rustc), any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn read_linux_pt_tls() -> Result<(u64, u64), u64> {
-    use blaze_sys::facts::Aux;
-    let source = select_auxv_source(blaze_sys::linux::auxv::prctl_get_auxv(&mut [])).map_err(|_| 0u64)?;
-    let aux = match source {
-        AuxvSource::Prctl => Aux::from_prctl(),
-        AuxvSource::Proc => Aux::from_proc(),
+mod hosted {
+    use super::{AuxvSource, RunModeError, select_auxv_source};
+    use blaze_sys::facts::{Aux, AuxError};
+
+    pub(super) enum Failure {
+        Aux(AuxError),
+        Offset(u64),
     }
-    .map_err(|_| 0u64)?;
-    aux.pt_tls().ok_or(0u64)
+
+    impl Failure {
+        pub(super) fn offset(self) -> u64 {
+            match self {
+                Self::Aux(_) => 0,
+                Self::Offset(offset) => offset,
+            }
+        }
+
+        pub(super) fn runtime(self) -> RunModeError {
+            let (call, errno) = match self {
+                Self::Offset(offset) => return RunModeError::TlsRoot { offset },
+                Self::Aux(AuxError::Prctl(errno)) => ("prctl(PR_GET_AUXV)", errno),
+                Self::Aux(AuxError::Proc(errno)) => ("read /proc/self/auxv", errno),
+                Self::Aux(AuxError::TooLong) => return RunModeError::NotBuilt { what: "oversized Linux auxiliary vector" },
+                Self::Aux(AuxError::Malformed) => return RunModeError::NotBuilt { what: "malformed Linux auxiliary vector" },
+                Self::Aux(AuxError::Missing { key }) => return RunModeError::NotBuilt { what: key },
+                Self::Aux(AuxError::Invalid { field }) => return RunModeError::NotBuilt { what: field },
+                Self::Aux(AuxError::Length { .. } | AuxError::Version { .. }) => {
+                    return RunModeError::NotBuilt { what: "invalid Linux auxiliary vector encoding" };
+                }
+            };
+            RunModeError::Sys(crate::sys::SysError { call, errno: i32::from(errno.raw()), at: 0, len: 0 })
+        }
+    }
+
+    pub(super) fn root() -> Result<u64, Failure> {
+        #[cfg(target_arch = "aarch64")]
+        use blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls as root_offset;
+        #[cfg(target_arch = "aarch64")]
+        use super::encode_aarch64_root_offset as encode;
+        #[cfg(target_arch = "x86_64")]
+        use super::{encode_x86_64_root_offset as encode, x86_64_hosted_root_offset_from_pt_tls as root_offset};
+
+        let source = select_auxv_source(blaze_sys::linux::auxv::prctl_get_auxv(&mut []))
+            .map_err(|errno| Failure::Aux(AuxError::Prctl(errno)))?;
+        let aux = match source {
+            AuxvSource::Prctl => Aux::from_prctl(),
+            AuxvSource::Proc => Aux::from_proc(),
+        }.map_err(Failure::Aux)?;
+        let (memsz, align) = aux.pt_tls().ok_or(Failure::Offset(0))?;
+        let offset = root_offset(memsz, align).ok_or(Failure::Offset(memsz))?;
+        encode(offset).map_err(Failure::Offset)
+    }
 }
 
 /// Computes the Linux AArch64 descriptor `root` word (slot offset from `tpidr_el0` with
@@ -324,18 +483,13 @@ pub fn linux_aarch64_hosted_tls_root() -> Result<u64, u64> {
         // SAFETY: reading `tpidr_el0` has no effect; EL0 may read it on Linux, where it is the
         // thread pointer the static TLS block is addressed from.
         unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
-        let Ok(root_addr) = u64::try_from(ROOT.as_ptr().addr()) else {
-            return Err(0);
-        };
+        // Generated code reconstructs the slot pointer from TP and this offset.
+        let root_addr = crate::wide(ROOT.as_ptr().expose_provenance());
         encode_aarch64_root_offset(root_addr.wrapping_sub(tp))
     }
     #[cfg(not(blaze_stage0_rustc))]
     {
-        let (p_memsz, p_align) = read_linux_pt_tls()?;
-        let Some(offset) = blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(p_memsz, p_align) else {
-            return Err(p_memsz);
-        };
-        encode_aarch64_root_offset(offset)
+        hosted::root().map_err(hosted::Failure::offset)
     }
 }
 
@@ -350,18 +504,13 @@ pub fn linux_x86_64_hosted_tls_root() -> Result<u64, u64> {
         // SAFETY: `fs:[0]` holds the thread control block's own address on x86-64 Linux (the TCB's
         // first word, as the psABI's TLS layout requires): a read with no effect.
         unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
-        let Ok(root_addr) = u64::try_from(ROOT.as_ptr().addr()) else {
-            return Err(0);
-        };
+        // Generated code reconstructs the slot pointer from TP and this offset.
+        let root_addr = crate::wide(ROOT.as_ptr().expose_provenance());
         encode_x86_64_root_offset(root_addr.wrapping_sub(tp))
     }
     #[cfg(not(blaze_stage0_rustc))]
     {
-        let (p_memsz, p_align) = read_linux_pt_tls()?;
-        let Some(offset) = x86_64_hosted_root_offset_from_pt_tls(p_memsz, p_align) else {
-            return Err(p_memsz);
-        };
-        encode_x86_64_root_offset(offset)
+        hosted::root().map_err(hosted::Failure::offset)
     }
 }
 
@@ -372,22 +521,25 @@ pub fn linux_x86_64_hosted_tls_root() -> Result<u64, u64> {
 fn root_word(key: u64) -> Result<u64, RunModeError> {
     match key.checked_mul(8) {
         Some(offset) if offset & blaze_code::tls::ROOT_OWN == 0 => Ok(offset),
-        _ => Err(RunModeError::TlsRoot { offset: key }),
+        Some(_) | None => Err(RunModeError::TlsRoot { offset: key }),
     }
 }
 
-/// The descriptor's `root` word on Linux AArch64: the static `PT_TLS` hosted-run slot offset from
-/// `tpidr_el0`, with `ROOT_OWN` set.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+/// The descriptor's root word relative to the architecture's thread pointer.
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn root_word(_key: u64) -> Result<u64, RunModeError> {
-    linux_aarch64_hosted_tls_root().map_err(|offset| RunModeError::TlsRoot { offset })
-}
-
-/// The descriptor's `root` word on x86-64 Linux: the static `PT_TLS` hosted-run slot offset from
-/// `fs:[0]` (negative: the static TLS block is below the thread pointer), with `ROOT_OWN` set.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn root_word(_key: u64) -> Result<u64, RunModeError> {
-    linux_x86_64_hosted_tls_root().map_err(|offset| RunModeError::TlsRoot { offset })
+    #[cfg(blaze_stage0_rustc)]
+    {
+        #[cfg(target_arch = "aarch64")]
+        let root = linux_aarch64_hosted_tls_root();
+        #[cfg(target_arch = "x86_64")]
+        let root = linux_x86_64_hosted_tls_root();
+        root.map_err(|offset| RunModeError::TlsRoot { offset })
+    }
+    #[cfg(not(blaze_stage0_rustc))]
+    {
+        hosted::root().map_err(hosted::Failure::runtime)
+    }
 }
 
 /// Any other Unix system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
@@ -399,6 +551,31 @@ fn root_word(_key: u64) -> Result<u64, RunModeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_writes_only_accept_the_next_row_word_and_count() {
+        let descriptor = 0x1000;
+        let row = descriptor + crate::wide(DESC_BYTES);
+        let count = descriptor + u64::from(DESC_COUNT.cast_unsigned());
+        let word = descriptor + crate::wide(DESCRIPTOR_LEN);
+        let mut writes = TlsWrites::new(descriptor);
+        let bytes = [0; ROW_BYTES];
+        assert!(writes.validate(row, &bytes).is_err());
+        writes.begin(word).expect("reserve index");
+        assert!(writes.validate(descriptor, &bytes).is_err());
+        assert!(writes.validate(row + 1, &bytes).is_err());
+        assert!(writes.validate(row, &[0; 8]).is_err());
+        assert!(writes.validate(count, &1u64.to_le_bytes()).is_err());
+        writes = writes.validate(row, &bytes).expect("row");
+        assert!(writes.validate(word + 8, &[0; 8]).is_err());
+        writes = writes.validate(word, &[0; 8]).expect("index");
+        assert!(writes.validate(count, &2u64.to_le_bytes()).is_err());
+        writes = writes.validate(count, &1u64.to_le_bytes()).expect("count");
+        writes.begin(word + 8).expect("second index");
+        assert!(writes.validate(row, &bytes).is_err());
+        writes = writes.validate(row + crate::wide(ROW_BYTES), &bytes).expect("second row");
+        assert!(writes.validate(word, &1u64.to_le_bytes()).is_err());
+    }
 
     #[test]
     fn x86_64_hosted_root_offset_matches_pt_tls_layout() {
@@ -456,11 +633,14 @@ mod tests {
     #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[test]
     fn native_thread_key_gives_valid_per_thread_root_slot() {
-        unsafe extern "C" fn noop_ender(_table: *mut core::ffi::c_void) {}
-        let tk = native_thread_key(noop_ender as *const () as usize as u64).expect("native_thread_key succeeds");
+        extern "C" fn noop_ender(_table: *mut core::ffi::c_void) {}
+        let ender: extern "C" fn(*mut core::ffi::c_void) = noop_ender;
+        // SAFETY: the test destructor is a thin C function pointer.
+        let pending = native_thread_key(unsafe { crate::fn_address(ender) }).expect("native_thread_key succeeds");
+        let tk = pending.release();
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
+        let slot_addr = {
             assert_ne!(tk.root & blaze_code::tls::ROOT_OWN, 0, "Linux sets ROOT_OWN");
             let offset = tk.root & !blaze_code::tls::ROOT_OWN;
             assert_eq!(offset & blaze_code::tls::ROOT_OWN, 0, "cleared offset never uses bit 63");
@@ -468,31 +648,46 @@ mod tests {
             let tp: u64;
             // SAFETY: reading `tpidr_el0` has no effect on Linux AArch64.
             unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
-            let slot_addr = usize::try_from(tp.wrapping_add(offset)).expect("64-bit address");
-            // SAFETY: the hosted root slot belongs to this thread's static PT_TLS block.
-            unsafe {
-                let prev = (slot_addr as *const usize).read();
-                (slot_addr as *mut usize).write(0x1111_4444);
-                assert_eq!((slot_addr as *const usize).read(), 0x1111_4444);
-                (slot_addr as *mut usize).write(prev);
-            }
-        }
+            tp.checked_add(offset).expect("AArch64 hosted slot address overflow")
+        };
 
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
+        let slot_addr = {
             assert_ne!(tk.root & blaze_code::tls::ROOT_OWN, 0, "Linux sets ROOT_OWN");
             let offset = ((tk.root << 1).cast_signed() >> 1).cast_unsigned();
             let tp: u64;
             // SAFETY: `fs:[0]` holds the TCB self-pointer on Linux x86-64.
             unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
-            let slot_addr = usize::try_from(tp.wrapping_add(offset)).expect("64-bit address");
-            // SAFETY: the hosted root slot belongs to this thread's static PT_TLS block.
-            unsafe {
-                let prev = (slot_addr as *const usize).read();
-                (slot_addr as *mut usize).write(0x1111_4444);
-                assert_eq!((slot_addr as *const usize).read(), 0x1111_4444);
-                (slot_addr as *mut usize).write(prev);
-            }
+            tp.checked_add_signed(offset.cast_signed()).expect("x86-64 hosted slot address overflow")
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            let addr = usize::try_from(slot_addr).expect("64-bit address");
+            assert_ne!(addr, 0);
+            assert_eq!(addr % 8, 0);
+            #[cfg(blaze_stage0_rustc)]
+            let slot = {
+                assert_eq!(addr, ROOT.as_ptr().addr());
+                ROOT.as_ptr()
+            };
+            #[cfg(not(blaze_stage0_rustc))]
+            let slot = core::ptr::with_exposed_provenance_mut::<*mut u8>(addr);
+            let mut marker = 0u8;
+            let probe = &raw mut marker;
+            // SAFETY: stage 0 uses the Cell's own pointer. In a Blaze executable
+            // the loader supplies the zero-initialized second PT_TLS root word,
+            // located by the validated ELF layout and this thread's TP above.
+            // Only this thread accesses its aligned slot. No calls into hosted
+            // code or assertions intervene before the original pointer is restored.
+            let observed = unsafe {
+                let prev = slot.read_volatile();
+                slot.write_volatile(probe);
+                let read_back = slot.read_volatile();
+                slot.write_volatile(prev);
+                read_back
+            };
+            assert_eq!(observed, probe);
         }
 
         #[cfg(target_os = "macos")]
@@ -502,11 +697,12 @@ mod tests {
         }
 
         #[cfg(target_os = "macos")]
-        let _ = blaze_sys::posix::thread::key_delete(tk.key);
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: `tk.key` was created above and no thread holds a value under it.
-        unsafe {
-            blaze_sys::posix::thread::pthread_key_delete(tk.key as blaze_sys::posix::thread::pthread_key_t);
+        blaze_sys::posix::thread::key_delete(tk.key).expect("delete test TLS key");
+        #[cfg(target_os = "linux")]
+        {
+            let key = blaze_sys::posix::thread::pthread_key_t::try_from(tk.key).expect("native key round trip");
+            // SAFETY: `tk.key` was created above and no thread holds a value under it.
+            assert_eq!(unsafe { blaze_sys::posix::thread::pthread_key_delete(key) }, 0);
         }
     }
 }

@@ -279,10 +279,11 @@ impl<'r> Request<'r> {
         }
     }
 
-    /// The parameters of `f`, one of this request's `macro_fns`.
-    pub fn params_of(&self, f: &MacroFn<'r>) -> &[MacroParam<'r>] {
+    /// The parameters of `f`, or None for an out-of-range request assembled by hand.
+    pub fn params_of(&self, f: &MacroFn<'r>) -> Option<&[MacroParam<'r>]> {
         let start = crate::at(f.params_start);
-        &self.macro_params[start..start + crate::at(f.params_len)]
+        let end = f.params_start.checked_add(f.params_len)?;
+        self.macro_params.as_slice().get(start..crate::at(end))
     }
 }
 
@@ -296,20 +297,22 @@ impl Request<'_> {
 }
 
 struct Cursor<'k, 't> {
-    toks: &'k [Tok<'t>],
-    next: usize,
+    remaining: &'k [Tok<'t>],
     /// Where the call ends, for an error at the end.
     end: u32,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Cursor<'_, '_>>() == 24);
+
 impl<'k, 't> Cursor<'k, 't> {
     fn peek(&self) -> Option<Tok<'t>> {
-        self.toks.get(self.next).copied()
+        self.remaining.first().copied()
     }
 
     fn take(&mut self) -> Option<Tok<'t>> {
-        let tok = self.peek()?;
-        self.next += 1;
+        let (&tok, rest) = self.remaining.split_first()?;
+        self.remaining = rest;
         Some(tok)
     }
 
@@ -323,21 +326,27 @@ impl<'k, 't> Cursor<'k, 't> {
     fn ident(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         match self.take() {
             Some(tok @ Tok { kind: TokKind::Ident(text), .. }) => Ok((text, tok)),
-            other => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Ident))),
+            other @ (Some(Tok { kind: TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Ident)))
+            }
         }
     }
 
     fn string(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         match self.take() {
             Some(tok @ Tok { kind: TokKind::Str(text), .. }) => Ok((text, tok)),
-            other => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Str))),
+            other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Str)))
+            }
         }
     }
 
     fn semi(&mut self, arg: Arg) -> Result<(), GrammarError> {
         match self.take() {
             Some(Tok { kind: TokKind::Punct(';'), .. }) => Ok(()),
-            other => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Semi))),
+            other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Semi)))
+            }
         }
     }
 
@@ -366,7 +375,9 @@ impl<'k, 't> Cursor<'k, 't> {
     fn punct(&mut self, arg: Arg, want: char) -> Result<(), GrammarError> {
         match self.take() {
             Some(Tok { kind: TokKind::Punct(p), .. }) if p == want => Ok(()),
-            other => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Punct(want)))),
+            other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Punct(want))))
+            }
         }
     }
 
@@ -375,10 +386,10 @@ impl<'k, 't> Cursor<'k, 't> {
     }
 
     /// A C identifier (a macro's or a parameter's name).
-    fn c_name(&mut self, arg: Arg) -> Result<&'t str, GrammarError> {
+    fn c_name(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         let (text, tok) = self.ident(arg)?;
         match is_c_identifier(text) {
-            true => Ok(text),
+            true => Ok((text, tok)),
             false => Err(self.error(Some(arg), Some(tok), GrammarFault::Type)),
         }
     }
@@ -398,13 +409,17 @@ impl<'k, 't> Cursor<'k, 't> {
             match self.take() {
                 Some(Tok { kind: TokKind::Ident("const"), .. }) => {}
                 Some(Tok { kind: TokKind::Ident("mut"), .. }) => muts |= 1 << depth,
-                other => return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type))),
+                other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                    return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type)));
+                }
             }
             depth += 1;
         }
         let (name, tok) = match self.take() {
             Some(tok @ Tok { kind: TokKind::Ident(text), .. }) => (text, tok),
-            other => return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type))),
+            other @ (Some(Tok { kind: TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type)));
+            }
         };
         if !is_c_identifier(name) || (name == "c_void" && depth == 0) {
             return Err(self.error(Some(arg), Some(tok), GrammarFault::Type));
@@ -417,7 +432,7 @@ impl<'k, 't> Cursor<'k, 't> {
 /// the end of the arguments).
 pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError> using alloc: Alloc<'r> {
     let mut result = Request::new("", alloc);
-    let mut c = Cursor { toks, next: 0, end };
+    let mut c = Cursor { remaining: toks, end };
     let mut module: Option<&'r str> = None;
     let mut link: Option<&'r str> = None;
     let mut seen = crate::scoped(BTreeSet::<(Arg, &'r str)>::new());
@@ -453,7 +468,9 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                     return Err(c.error(Some(arg), Some(word), GrammarFault::Repeated));
                 }
                 let bare = text.strip_prefix("r#").unwrap_or(text);
-                if bare.is_empty() || bare.as_bytes()[0].is_ascii_digit() || !bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                if bare.as_bytes().first().map_or(true, u8::is_ascii_digit)
+                    || !bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::Name));
                 }
                 module = Some(text);
@@ -467,7 +484,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
             }
             Arg::Define => {
                 let (name, tok) = c.ident(arg)?;
-                if !is_c_identifier(name) {
+                if !is_c_identifier(name) || name == "defined" {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::Name));
                 }
                 let value = match c.peek() {
@@ -482,10 +499,14 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                             (Some(Tok { kind: TokKind::Ident(text) | TokKind::Str(text), .. }), false) => {
                                 Some(DefineValue { negative, text })
                             }
-                            (other, _) => return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Value))),
+                            (other @ (Some(Tok { kind: TokKind::Punct(_), .. }) | None), _)
+                            | (other @ Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_), .. }), true) => {
+                                return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Value)));
+                            }
                         }
                     }
-                    _ => None,
+                    Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. })
+                    | None => None,
                 };
                 if !seen.insert((arg, name)) {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::DefinedTwice));
@@ -508,7 +529,9 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                 let on = match c.take() {
                     Some(Tok { kind: TokKind::Ident("on"), .. }) => true,
                     Some(Tok { kind: TokKind::Ident("off"), .. }) => false,
-                    other => return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Switch))),
+                    other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                        return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Switch)));
+                    }
                 };
                 if inline_bodies.is_some() {
                     return Err(c.error(Some(arg), Some(word), GrammarFault::Repeated));
@@ -516,8 +539,8 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                 inline_bodies = Some(on);
             }
             Arg::MacroFn => {
-                let name_tok = c.peek();
-                let name = c.c_name(arg)?;
+                let (name, tok) = c.c_name(arg)?;
+                let name_tok = Some(tok);
                 c.punct(arg, '(')?;
                 let params_start = narrow_count(written_params.len(), &c, arg, name_tok)?;
                 while !c.at_punct(')') {
@@ -526,7 +549,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                     if count > MOST_ARGUMENTS {
                         return Err(c.error(Some(arg), name_tok, GrammarFault::TooMany));
                     }
-                    let param = c.c_name(arg)?;
+                    let (param, _) = c.c_name(arg)?;
                     c.punct(arg, ':')?;
                     let ty = c.macro_type(arg)?;
                     written_params.push(MacroParam { name: param, ty });
@@ -543,8 +566,9 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                     }
                     false => None,
                 };
-                let params_len = narrow_count(written_params.len(), &c, arg, name_tok)? - params_start;
-                let tok = name_tok.expect("a name was taken");
+                let params_len = narrow_count(written_params.len(), &c, arg, name_tok)?
+                    .checked_sub(params_start)
+                    .ok_or_else(|| c.error(Some(arg), name_tok, GrammarFault::TooMany))?;
                 if !seen.insert((arg, name)) {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::DefinedTwice));
                 }
@@ -571,7 +595,10 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
     for (f, tok) in macro_fns.iter() {
         let start = narrow_count(result.macro_params.len(), &c, Arg::MacroFn, Some(*tok))?;
         let first = crate::at(f.params_start);
-        result.macro_params.extend_from_slice(&written_params[first..first + crate::at(f.params_len)]);
+        let params = first.checked_add(crate::at(f.params_len))
+            .and_then(|end| written_params.as_slice().get(first..end))
+            .ok_or_else(|| c.error(Some(Arg::MacroFn), Some(*tok), GrammarFault::TooMany))?;
+        result.macro_params.extend_from_slice(params);
         result.macro_fns.push(MacroFn { params_start: start, ..*f });
     }
     result.module = module;

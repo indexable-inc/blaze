@@ -6,8 +6,10 @@
 //! CodeView `RSDS` / header identity parsing, and WHPX guest-RAM bounds checks are unit-tested
 //! on every host (Rule 14, Rule 25, Rule 73).
 
+use core::mem::size_of;
+
 use crate::fs_watch::{WatchEvent, WatchEventKind, WatchToken};
-use crate::{CoreTicks, Errno, Timespec};
+use crate::{CoreTicks, Errno, Timespec, u32_to_usize, u128_from_u64, usize_to_u64};
 
 /// 4 KiB page size used for WHPX guest-physical address and host RAM alignment.
 pub const WHPX_PAGE_SIZE: u64 = 4096;
@@ -178,22 +180,10 @@ pub const fn filetime_to_unix_timespec(low: u32, high: u32) -> Timespec {
     let secs_1601 = ticks / FILETIME_TICKS_PER_SEC;
     let rem_ticks = ticks % FILETIME_TICKS_PER_SEC;
     let nsec_u64 = rem_ticks.wrapping_mul(100);
-    let sec = if secs_1601 >= WINDOWS_TO_UNIX_EPOCH_SECS {
-        let delta = secs_1601.wrapping_sub(WINDOWS_TO_UNIX_EPOCH_SECS);
-        if delta > i64::MAX.cast_unsigned() {
-            i64::MAX
-        } else {
-            delta.cast_signed()
-        }
-    } else {
-        let neg_mag = WINDOWS_TO_UNIX_EPOCH_SECS.wrapping_sub(secs_1601);
-        if neg_mag > i64::MAX.cast_unsigned() {
-            i64::MIN
-        } else {
-            0i64.wrapping_sub(neg_mag.cast_signed())
-        }
-    };
-    Timespec { sec, nsec: nsec_u64.cast_signed() }
+    // Even u64::MAX ticks is under 2^41 seconds. Both epochs and their difference fit i64.
+    let sec = i64::from_ne_bytes(secs_1601.to_ne_bytes())
+        .wrapping_sub(i64::from_ne_bytes(WINDOWS_TO_UNIX_EPOCH_SECS.to_ne_bytes()));
+    Timespec { sec, nsec: i64::from_ne_bytes(nsec_u64.to_ne_bytes()) }
 }
 
 /// Converts a `QueryPerformanceCounter` `(ticks, frequency)` pair into a monotonic [`Timespec`]
@@ -204,8 +194,8 @@ pub const fn qpc_to_timespec(ticks: i64, freq: i64) -> Option<Timespec> {
     if ticks < 0 || freq <= 0 {
         return None;
     }
-    let t = ticks.cast_unsigned();
-    let f = freq.cast_unsigned();
+    let t = u64::from_ne_bytes(ticks.to_ne_bytes());
+    let f = u64::from_ne_bytes(freq.to_ne_bytes());
     let Some(secs) = t.checked_div(f) else {
         return None;
     };
@@ -220,19 +210,9 @@ pub const fn qpc_to_timespec(ticks: i64, freq: i64) -> Option<Timespec> {
     };
     let [n0, n1, n2, n3, n4, n5, n6, n7, ..] = nsec_128.to_le_bytes();
     let nsec = i64::from_le_bytes([n0, n1, n2, n3, n4, n5, n6, n7]);
-    let sec = if secs > i64::MAX.cast_unsigned() {
-        i64::MAX
-    } else {
-        secs.cast_signed()
-    };
+    // Positive frequency means secs <= ticks <= i64::MAX.
+    let sec = i64::from_ne_bytes(secs.to_ne_bytes());
     Some(Timespec { sec, nsec })
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn u128_from_u64(v: u64) -> u128 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
-    u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
 }
 
 /// Converts Win32 `GetSystemTimes` 100 ns counters into [`CoreTicks`].
@@ -269,20 +249,6 @@ pub const fn map_windows_file_action(action: u32) -> (WatchEventKind, bool) {
     }
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    #[cfg(target_pointer_width = "64")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3])
-    }
-}
-
 /// Parses a raw `ReadDirectoryChangesW` output buffer (a linked run of `FILE_NOTIFY_INFORMATION`
 /// headers) into [`WatchEvent`] entries for `token`.
 ///
@@ -308,18 +274,18 @@ pub fn parse_windows_notify_buffer(
         let Some(hdr) = buf.get(offset..end) else {
             break;
         };
-        let [n0, n1, n2, n3, a0, a1, a2, a3, l0, l1, l2, l3] = match hdr {
-            [n0, n1, n2, n3, a0, a1, a2, a3, l0, l1, l2, l3] => {
-                [*n0, *n1, *n2, *n3, *a0, *a1, *a2, *a3, *l0, *l1, *l2, *l3]
-            }
-            _ => break,
+        let &[n0, n1, n2, n3, a0, a1, a2, a3, l0, l1, l2, l3] = hdr else {
+            break;
         };
         let next_entry_offset = u32::from_le_bytes([n0, n1, n2, n3]);
         let action = u32::from_le_bytes([a0, a1, a2, a3]);
         let name_len = u32_to_usize(u32::from_le_bytes([l0, l1, l2, l3]));
 
         // Validate that the advertised UTF-16 file name fits within the remaining buffer.
-        if end.checked_add(name_len).is_none_or(|name_end| name_end > buf.len()) {
+        let Some(name_end) = end.checked_add(name_len) else {
+            break;
+        };
+        if name_len & 1 != 0 || name_end > buf.len() {
             break;
         }
 
@@ -333,13 +299,10 @@ pub fn parse_windows_notify_buffer(
             break;
         }
         let step = u32_to_usize(next_entry_offset);
-        if step < HEADER_BYTES {
-            break;
-        }
         let Some(next_off) = offset.checked_add(step) else {
             break;
         };
-        if next_off >= buf.len() {
+        if next_off < name_end || next_off >= buf.len() {
             break;
         }
         offset = next_off;
@@ -356,7 +319,7 @@ pub enum WhvMapRangeError {
     EmptyRange,
     /// `host_offset`, `guest_address`, or `size_in_bytes` is not 4 KiB page-aligned.
     Unaligned,
-    /// `host_offset + size_in_bytes` overflows or exceeds the backing `AnonymousPrivateGuestRam`.
+    /// Either range overflows or the host range exceeds the backing `AnonymousPrivateGuestRam`.
     OutOfBounds,
 }
 
@@ -385,24 +348,10 @@ pub const fn whpx_validate_gpa_mapping(
     let Some(end) = host_off_u64.checked_add(size_in_bytes) else {
         return Err(WhvMapRangeError::OutOfBounds);
     };
-    if end > ram_len_u64 {
+    if end > ram_len_u64 || guest_address.checked_add(size_in_bytes).is_none() {
         return Err(WhvMapRangeError::OutOfBounds);
     }
     Ok(())
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn usize_to_u64(v: usize) -> u64 {
-    #[cfg(target_pointer_width = "64")]
-    {
-        u64::from_le_bytes(v.to_le_bytes())
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        let [b0, b1, b2, b3] = v.to_le_bytes();
-        u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
 }
 
 // ---- UTF-16 to UTF-8 (zero-alloc, nopanic) ---------------------------------------------------
@@ -583,10 +532,8 @@ fn pe_u8_at(bytes: &[u8], at: usize) -> Option<u8> {
 fn pe_le_u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     let end = at.checked_add(size_of::<u16>())?;
     let slice = bytes.get(at..end)?;
-    match slice {
-        [b0, b1] => Some(u16::from_le_bytes([*b0, *b1])),
-        _ => None,
-    }
+    let &[b0, b1] = slice else { return None };
+    Some(u16::from_le_bytes([b0, b1]))
 }
 
 #[blaze::noalloc]
@@ -594,10 +541,8 @@ fn pe_le_u16_at(bytes: &[u8], at: usize) -> Option<u16> {
 fn pe_le_u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     let end = at.checked_add(size_of::<u32>())?;
     let slice = bytes.get(at..end)?;
-    match slice {
-        [b0, b1, b2, b3] => Some(u32::from_le_bytes([*b0, *b1, *b2, *b3])),
-        _ => None,
-    }
+    let &[b0, b1, b2, b3] = slice else { return None };
+    Some(u32::from_le_bytes([b0, b1, b2, b3]))
 }
 
 #[blaze::noalloc]
@@ -605,12 +550,8 @@ fn pe_le_u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 fn pe_le_u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     let end = at.checked_add(size_of::<u64>())?;
     let slice = bytes.get(at..end)?;
-    match slice {
-        [b0, b1, b2, b3, b4, b5, b6, b7] => {
-            Some(u64::from_le_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7]))
-        }
-        _ => None,
-    }
+    let &[b0, b1, b2, b3, b4, b5, b6, b7] = slice else { return None };
+    Some(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
 }
 
 /// Validates the 64-byte DOS header (`MZ` magic and bounded `e_lfanew`) and returns `e_lfanew`.
@@ -964,7 +905,16 @@ pub fn parse_pe_file_build_id(file: &[u8]) -> Option<PeBuildId> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CODEVIEW_RSDS_SIGNATURE, CoreTicks, Errno, FILETIME_TICKS_PER_SEC, IMAGE_DEBUG_TYPE_CODEVIEW,
+        IMAGE_SCN_MEM_READ, PE32_OPT_SIGNATURE, PE32PLUS_OPT_SIGNATURE, PE_DOS_SIGNATURE,
+        PE_HEADER_ID_LEN, PE_NT_SIGNATURE, PeBuildId, Timespec, Utf16DecodeError,
+        WINDOWS_TO_UNIX_EPOCH_SECS, WatchEvent, WatchEventKind, WatchToken, filetime_to_unix_timespec,
+        parse_pe_build_id, parse_pe_file_build_id, parse_pe_header_info, parse_windows_notify_buffer,
+        qpc_to_timespec, utf16_to_utf8, validate_beneath_relative_utf16, whpx_validate_gpa_mapping,
+        win32_error_to_errno, windows_times_to_core_ticks,
+    };
+    use crate::test_support::some;
 
     fn utf16(s: &str) -> std::vec::Vec<u16> {
         s.encode_utf16().collect()
@@ -989,20 +939,24 @@ mod tests {
         assert!(validate_beneath_relative_utf16(&utf16(".")).is_err());
         assert!(validate_beneath_relative_utf16(&utf16("a\\\\b")).is_err());
         assert!(validate_beneath_relative_utf16(&utf16("a\\")).is_err());
-        let with_nul = [b'a' as u16, 0, b'b' as u16];
+        let with_nul = [u16::from(b'a'), 0, u16::from(b'b')];
         assert!(validate_beneath_relative_utf16(&with_nul).is_err());
     }
 
     #[test]
     fn filetime_and_qpc_conversions_are_exact() {
         // Unix epoch 1970-01-01T00:00:00Z = 11_644_473_600 * 10_000_000 ticks.
+        let convert = |ticks: u64| {
+            let [a, b, c, d, e, f, g, h] = ticks.to_le_bytes();
+            filetime_to_unix_timespec(u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
+        };
         let unix_epoch_ticks = WINDOWS_TO_UNIX_EPOCH_SECS * FILETIME_TICKS_PER_SEC;
-        let ts = filetime_to_unix_timespec(unix_epoch_ticks as u32, (unix_epoch_ticks >> 32) as u32);
+        let ts = convert(unix_epoch_ticks);
         assert_eq!(ts, Timespec { sec: 0, nsec: 0 });
 
         // 1970-01-01T00:00:01.234567800Z
         let t1 = unix_epoch_ticks + FILETIME_TICKS_PER_SEC + 2_345_678;
-        let ts1 = filetime_to_unix_timespec(t1 as u32, (t1 >> 32) as u32);
+        let ts1 = convert(t1);
         assert_eq!(ts1, Timespec { sec: 1, nsec: 234_567_800 });
 
         // QPC: 10 MHz clock, 15_000_000 ticks = 1.5s.
@@ -1163,11 +1117,11 @@ mod tests {
         assert!(parse_pe_file_build_id(&disk) == Some(PeBuildId::CodeViewRsds(want)));
 
         // Verify section readability check accepts .rdata and rejects unreadable section.
-        let info = parse_pe_header_info(&disk).expect("valid PE headers");
+        let info = some(parse_pe_header_info(&disk));
         assert!(info.is_readable_rva_range(&disk, 0x2000, 56));
         let mut no_read = disk;
         write_u32(&mut no_read, 328 + 36, 0x0000_0040); // drop IMAGE_SCN_MEM_READ
-        let info_nr = parse_pe_header_info(&no_read).expect("valid PE headers");
+        let info_nr = some(parse_pe_header_info(&no_read));
         assert!(!info_nr.is_readable_rva_range(&no_read, 0x2000, 56));
     }
 
@@ -1213,26 +1167,26 @@ mod tests {
     #[test]
     fn stripped_pe64_returns_deterministic_header_identity_sensitive_to_header_changes() {
         let base = build_synthetic_pe64(None, 0x6700_0010, 1024);
-        let id_mem = parse_pe_build_id(&base).expect("stripped PE must still yield deterministic id");
-        let id_disk = parse_pe_file_build_id(&base).expect("disk stripped PE must yield same id");
+        let id_mem = some(parse_pe_build_id(&base));
+        let id_disk = some(parse_pe_file_build_id(&base));
         assert!(matches!(id_mem, PeBuildId::HeaderIdentity(_)));
         assert!(id_mem == id_disk);
         assert_eq!(id_mem.as_bytes().len(), PE_HEADER_ID_LEN);
 
         // Changing TimeDateStamp must change the identity.
         let diff_ts = build_synthetic_pe64(None, 0x6700_0011, 1024);
-        let id_ts = parse_pe_build_id(&diff_ts).expect("valid stripped PE");
+        let id_ts = some(parse_pe_build_id(&diff_ts));
         assert!(id_mem != id_ts);
 
         // Changing SizeOfImage must change the identity.
         let diff_sz = build_synthetic_pe64(None, 0x6700_0010, 2048);
-        let id_sz = parse_pe_build_id(&diff_sz).expect("valid stripped PE");
+        let id_sz = some(parse_pe_build_id(&diff_sz));
         assert!(id_mem != id_sz);
 
         // Changing section header must change the identity.
         let mut diff_sec = base;
         diff_sec[328..334].copy_from_slice(b".text\0");
-        let id_sec = parse_pe_build_id(&diff_sec).expect("valid stripped PE");
+        let id_sec = some(parse_pe_build_id(&diff_sec));
         assert!(id_mem != id_sec);
     }
 

@@ -41,7 +41,7 @@ use blaze_pins::{COMMIT_HASH, RUSTC_V};
 use crate::guarded::{GuardedString, GuardedVec};
 use crate::probe_ask::{self, Ask, Compile, Snippet, classify};
 
-const QUESTION_DOMAIN: &str = "blaze build-script probe question";
+const QUESTION_DOMAIN: &str = "blaze build-script probe question 2";
 const PROBE_CHECK_DOMAIN: &str = "blaze build-script probe checker";
 
 /// The most names in quotes a snippet may hold (the variables its key holds): a table's cap
@@ -96,7 +96,6 @@ pub const DROPPED: &[(&str, &str)] = &[
     ("-g", "debug info"),
     ("-L", "a search path: a probe's crates are the toolchain's; one found only by a path is `Cause::ExternCrate`"),
     ("-l", "a native library to link: a probe that links is refused (`Why::Links`)"),
-    ("--emit", "the kinds beyond whether code is generated (`Compile::codegen`, keyed) change what is written, never whether it compiles"),
 ];
 
 /// The crate types whose `link` output runs a linker (rlib, lib and staticlib are archives).
@@ -206,7 +205,15 @@ fn at_of(args: &[&str], value: &str) -> usize {
 /// Reads a spawn of `rustc` as a [`Line`]: probe_ask's reader, then every flag held to what
 /// blaze models (module docs).
 pub fn read_line<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Line<'a, 's>, Refused> {
-    let ask = classify(args, alloc).map_err(|refused| Refused { at: refused.at, why: Why::Line(refused.why) })?;
+    let ask = classify(args, alloc).map_err(|refused| {
+        let at = refused.at;
+        let why = if refused.why == probe_ask::Why::Repeated && args.get(at).is_some_and(|arg| *arg == "--print" || arg.starts_with("--print=")) {
+            Why::PrintTwice
+        } else {
+            Why::Line(refused.why)
+        };
+        Refused { at, why }
+    })?;
     match ask {
         Ask::Version { verbose } => Ok(Line::Version { verbose }),
         Ask::Print { what, target } => {
@@ -218,11 +225,12 @@ pub fn read_line<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Line<'a, 
             Ok(Line::Print { what, target })
         }
         Ask::Compile(mut compile) => {
+            let invalid_flag = || Refused { at: args.len(), why: Why::Line(probe_ask::Why::UnknownFlag) };
             let mut kept = 0;
             for read in 0..compile.flags.len() {
-                let flag = compile.flags[read];
+                let &flag = compile.flags.get(read).ok_or_else(invalid_flag)?;
                 if keep_flag(args, flag)? {
-                    compile.flags[kept] = flag;
+                    *compile.flags.get_mut(kept).ok_or_else(invalid_flag)? = flag;
                     kept += 1;
                 }
             }
@@ -259,22 +267,14 @@ fn keep_flag(args: &[&str], (letter, value): (u8, &str)) -> Result<bool, Refused
 /// A `--print` line may hold only `--print` (once), `--target` and how errors are printed.
 fn print_words(args: &[&str]) -> Result<(), Refused> {
     const TAKES: &[&str] = &["--print", "--target", "--color", "--error-format", "--diagnostic-width"];
-    let mut prints = 0;
     let mut at = 0;
-    while at < args.len() {
-        let arg = args[at];
+    while let Some(&arg) = args.get(at) {
         let (name, joined) = match arg.split_once('=') {
             Some((name, _)) => (name, true),
             None => (arg, false),
         };
         if !TAKES.contains(&name) {
             return Err(Refused { at, why: Why::PrintFlag });
-        }
-        if name == "--print" {
-            prints += 1;
-            if prints > 1 {
-                return Err(Refused { at, why: Why::PrintTwice });
-            }
         }
         at += if joined { 1 } else { 2 };
     }
@@ -384,9 +384,9 @@ fn valid_name(name: &str) -> bool {
 /// The file stem of `path`, as `Path::file_stem` makes it.
 fn stem(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
-    match file.rfind('.') {
-        None | Some(0) => file,
-        Some(at) => &file[..at],
+    match file.rsplit_once('.') {
+        None | Some(("", _)) => file,
+        Some((stem, _)) => stem,
     }
 }
 
@@ -398,17 +398,21 @@ pub fn needed_env_names<'a, 's>(source: &'s [u8]) -> Option<GuardedVec<'a, &'s s
     for (at, _) in source.iter().enumerate().filter(|(_, b)| **b == b'"') {
         let start = at + 1;
         let mut end = start;
-        while end < source.len() && (source[end] == b'_' || source[end].is_ascii_alphanumeric()) {
+        while source.get(end).is_some_and(|b| *b == b'_' || b.is_ascii_alphanumeric()) {
             end += 1;
         }
-        if end > start && source.get(end) == Some(&b'"') && !source[start].is_ascii_digit() {
-            let name = core::str::from_utf8(&source[start..end]).expect("ASCII identifier bytes");
-            names.push(name);
+        if end > start && source.get(end) == Some(&b'"') && !source.get(start)?.is_ascii_digit() {
+            let Ok(name) = core::str::from_utf8(source.get(start..end)?) else { return None };
+            if !names.contains(&name) {
+                if names.len() == MOST_NAMES {
+                    return None;
+                }
+                names.push(name);
+            }
         }
     }
     names.sort_unstable();
-    names.dedup();
-    (names.len() <= MOST_NAMES).then_some(names)
+    Some(names)
 }
 
 /// The line made a [`Probe`] with what its child sees and the snippet's bytes (`source`: empty
@@ -433,7 +437,7 @@ pub fn probe<'a, 's>(line: Line<'a, 's>, args: &[&'s str], source: &'s [u8], chi
             return Err(Refused { at: at_of(args, out), why: Why::OutputRead });
         }
         // `--emit=kind=-` or `--emit kind=-`: the word holding the kinds.
-        let kinds = |at: usize, arg: &str| arg.starts_with("--emit=") || (at > 0 && args[at - 1] == "--emit");
+        let kinds = |at: usize, arg: &str| arg.starts_with("--emit=") || at.checked_sub(1).and_then(|i| args.get(i)) == Some(&"--emit");
         if let Some(at) = args.iter().enumerate().position(|(at, arg)| kinds(at, arg) && arg.split(',').any(|kind| kind.ends_with("=-"))) {
             return Err(Refused { at, why: Why::OutputRead });
         }
@@ -443,7 +447,7 @@ pub fn probe<'a, 's>(line: Line<'a, 's>, args: &[&'s str], source: &'s [u8], chi
         return Err(Refused { at: line.input_at, why: Why::Links });
     }
     let (name, explicit) = match (line.crate_name, line.input) {
-        (Some(name), _) => (name, true),
+        (Some(name), Snippet::File(_) | Snippet::Stdin) => (name, true),
         (None, Snippet::File(path)) => (stem(path), false),
         (None, Snippet::Stdin) => ("rust_out", false),
     };
@@ -480,7 +484,7 @@ pub struct CheckerId(pub ContentId);
 /// identity of blaze's target definitions (a target's cfgs and its sysroot's records).
 pub fn checker_id(front_end: &ContentId, implemented: &[&str], targets: &ContentId) -> CheckerId {
     let mut h = Hasher::new(PROBE_CHECK_DOMAIN);
-    h.id(front_end).id(targets).update(&(implemented.len() as u64).to_le_bytes());
+    h.id(front_end).id(targets).update(&crate::wire_len(implemented.len()).to_le_bytes());
     for name in implemented {
         h.part(name.as_bytes());
     }
@@ -490,6 +494,12 @@ pub fn checker_id(front_end: &ContentId, implemented: &[&str], targets: &Content
 /// A question's key: its record's name in the store.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct ProbeKey(pub ContentId);
+
+impl ProbeKey {
+    fn display_prefix(&self) -> Result<&[u8], core::fmt::Error> {
+        self.0.0.get(..8).ok_or(core::fmt::Error)
+    }
+}
 
 impl Question<'_, '_> {
     /// What the answer is a function of, normalized (module docs).
@@ -503,7 +513,7 @@ impl Question<'_, '_> {
                 // `--test`, the cfgs, the kept flags and the snippet's bytes.
                 h.part(b"compile").id(&c.line.key(c.target, c.source));
                 h.opt_part(c.bootstrap);
-                h.update(&(c.env.len() as u64).to_le_bytes());
+                h.update(&crate::wire_len(c.env.len()).to_le_bytes());
                 for (name, value) in c.env.iter() {
                     h.part(name.as_bytes()).opt_part(*value);
                 }
@@ -636,7 +646,7 @@ pub struct Malformed {
 }
 
 /// A record: the kind (0 accepted, 1 rejected, 2 printed), then for 1 and 2 the text's length
-/// (u32 little-endian) and its UTF-8 bytes. Nothing else: the key names the question.
+/// (u64 little-endian) and its UTF-8 bytes. Nothing else: the key names the question.
 pub fn encode<'a>(stored: &Stored<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, u8> {
     with alloc = alloc { encode_record(stored) }
 }
@@ -647,10 +657,10 @@ fn encode_record<'a>(stored: &Stored<'_>) -> GuardedVec<'a, u8> using alloc: All
         Stored::Rejected { first } => (1, Some(*first)),
         Stored::Printed { text } => (2, Some(*text)),
     };
-    let mut out = GuardedVec::with_capacity(5 + text.map_or(0, str::len));
+    let mut out = GuardedVec::with_capacity(text.map_or(0, str::len).saturating_add(9));
     out.push(kind);
     if let Some(text) = text {
-        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crate::wire_len(text.len()).to_le_bytes());
         out.extend_from_slice(text.as_bytes());
     }
     out
@@ -665,12 +675,13 @@ pub fn decode(bytes: &[u8]) -> Result<Stored<'_>, Malformed> {
     if kind > 2 {
         return Err(Malformed { at: 0 });
     }
-    let len: [u8; 4] = rest.get(..4).and_then(|len| len.try_into().ok()).ok_or(Malformed { at: 1 })?;
-    let text = &rest[4..];
-    if text.len() != u32::from_le_bytes(len) as usize {
-        return Err(Malformed { at: 5 });
+    let mut len = [0; 8];
+    len.copy_from_slice(rest.get(..8).ok_or(Malformed { at: 1 })?);
+    let text = rest.get(8..).ok_or(Malformed { at: 1 })?;
+    if crate::wire_len(text.len()) != u64::from_le_bytes(len) {
+        return Err(Malformed { at: 9 });
     }
-    let text = core::str::from_utf8(text).map_err(|e| Malformed { at: 5 + e.valid_up_to() })?;
+    let text = core::str::from_utf8(text).map_err(|e| Malformed { at: 9 + e.valid_up_to() })?;
     Ok(if kind == 1 { Stored::Rejected { first: text } } else { Stored::Printed { text } })
 }
 
@@ -684,7 +695,7 @@ pub struct Exit<'a> {
 
 fn exit<'a>(code: i32, stdout: &[u8], stderr: &[u8]) -> Exit<'a> using alloc: Alloc<'a> {
     let newline = !stderr.is_empty() && !stderr.ends_with(b"\n");
-    let mut error = GuardedVec::with_capacity(stderr.len() + usize::from(newline));
+    let mut error = GuardedVec::with_capacity(stderr.len().saturating_add(usize::from(newline)));
     error.extend_from_slice(stderr);
     if newline {
         error.push(b'\n');
@@ -720,10 +731,10 @@ pub enum Stop<'a, E> {
 impl<E: core::fmt::Display> core::fmt::Display for Stop<'_, E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Stop::Unknown { key, cause } => write!(f, "blaze cannot answer this probe (key {:02x?}): {cause}", &key.0.0[..8]),
-            Stop::Read { key, why } => write!(f, "the record of probe {:02x?} could not be read: {why}", &key.0.0[..8]),
-            Stop::Write { key, why } => write!(f, "the record of probe {:02x?} could not be written: {why}", &key.0.0[..8]),
-            Stop::Malformed { key, at } => write!(f, "the record of probe {:02x?} is malformed at byte {at}", &key.0.0[..8]),
+            Stop::Unknown { key, cause } => write!(f, "blaze cannot answer this probe (key {:02x?}): {cause}", key.display_prefix()?),
+            Stop::Read { key, why } => write!(f, "the record of probe {:02x?} could not be read: {why}", key.display_prefix()?),
+            Stop::Write { key, why } => write!(f, "the record of probe {:02x?} could not be written: {why}", key.display_prefix()?),
+            Stop::Malformed { key, at } => write!(f, "the record of probe {:02x?} is malformed at byte {at}", key.display_prefix()?),
         }
     }
 }
@@ -743,11 +754,16 @@ pub fn answer<'a, C: ProbeChecker + ?Sized, R: ProbeRecords + ?Sized>(probe: &Pr
     let key = question.key(&checker.id());
     if let Some(bytes) = records.get(&key, alloc).map_err(|why| Stop::Read { key, why })? {
         let stored = decode(&bytes).map_err(|bad| Stop::Malformed { key, at: bad.at })?;
-        return Ok(stored.exit(alloc));
+        return match (question, stored) {
+            (Question::Compile(_), Stored::Accepted | Stored::Rejected { .. })
+            | (Question::Print(_), Stored::Printed { .. }) => Ok(stored.exit(alloc)),
+            (Question::Compile(_), Stored::Printed { .. })
+            | (Question::Print(_), Stored::Accepted | Stored::Rejected { .. }) => Err(Stop::Malformed { key, at: 0 }),
+        };
     }
     let stored_text;
     let stored = match (question, checker.check(question, alloc)) {
-        (_, ProbeAnswer::Unknown(cause)) => return Err(Stop::Unknown { key, cause }),
+        (Question::Compile(_) | Question::Print(_), ProbeAnswer::Unknown(cause)) => return Err(Stop::Unknown { key, cause }),
         (Question::Compile(c), ProbeAnswer::Checked(checked)) => {
             // `RUSTC_BOOTSTRAP` is keyed on its own; every other read must be a held name.
             if let Some(name) = checked.env_read.iter().find(|name| name.as_str() != "RUSTC_BOOTSTRAP" && !c.env.iter().any(|(held, _)| *held == name.as_str())) {
@@ -846,7 +862,7 @@ pub mod fake {
 
     impl core::fmt::Display for Twice {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "another answer is already written under probe {:02x?} (rule 21)", &self.0.0.0[..8])
+            write!(f, "another answer is already written under probe {:02x?} (rule 21)", self.0.display_prefix()?)
         }
     }
 
@@ -875,9 +891,9 @@ pub mod fake {
 
         fn put(&mut self, key: &ProbeKey, bytes: &[u8]) -> Result<(), Twice> {
             if let Some((_, held)) = self.rows.0.iter().find(|(have, _)| have == key) {
-                return if held[..] == *bytes { Ok(()) } else { Err(Twice(*key)) };
+                return if held.as_slice() == bytes { Ok(()) } else { Err(Twice(*key)) };
             }
-            let alloc = self.rows.1;
+            let alloc = self.rows.allocator();
             with alloc = alloc {
                 let mut held = Scratch::with_capacity(bytes.len());
                 held.extend_from_slice(bytes);

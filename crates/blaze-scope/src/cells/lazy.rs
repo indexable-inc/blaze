@@ -50,26 +50,36 @@ pub const MOST_SOLVES: usize = 65_536;
 impl MemberRefusalOf for Unwritten {
     fn member_refusal(&self) -> Option<MemberRefusal> {
         match self {
-            Unwritten::Member(r) => Some(*r),
-            _ => None,
+            Unwritten::Member(r) => Some(r.clone()),
+            Unwritten::TextualLimit { .. } | Unwritten::Load(_) | Unwritten::Run(_)
+            | Unwritten::Unknown { .. } | Unwritten::Rounds | Unwritten::Decide(_)
+            | Unwritten::Groups(_) => None,
         }
     }
 }
 
 impl MemberRefusalOf for crate::resolve::NamesError<'_> {
     fn member_refusal(&self) -> Option<MemberRefusal> {
+        use crate::resolve::NamesError;
         match self {
-            crate::resolve::NamesError::Cells { error, .. } => error.member_refusal(),
-            _ => None,
+            NamesError::Cells { error, .. } => error.member_refusal(),
+            NamesError::Graph(_) | NamesError::CratePrefix { .. } | NamesError::NoSuchDep { .. }
+            | NamesError::RootNotRead { .. } | NamesError::SourceUnread { .. } | NamesError::WalkUnbounded { .. }
+            | NamesError::OutlineWorker { .. } | NamesError::OutlineCount { .. } | NamesError::RootRecord { .. }
+            | NamesError::NotResolved { .. } | NamesError::DepNotFinished { .. } | NamesError::TreeRecord { .. }
+            | NamesError::InvalidRecursionLimit { .. } | NamesError::ProcExports { .. } | NamesError::KeyBeginning { .. } => None,
         }
     }
 }
 
 impl MemberRefusalOf for crate::crate_scope::CrateScopeError<'_> {
     fn member_refusal(&self) -> Option<MemberRefusal> {
+        use crate::crate_scope::CrateScopeError;
         match self {
-            crate::crate_scope::CrateScopeError::Names(e) => e.member_refusal(),
-            _ => None,
+            CrateScopeError::Names(e) => e.member_refusal(),
+            CrateScopeError::Need(_) | CrateScopeError::Record { .. } | CrateScopeError::NoSuchDep { .. }
+            | CrateScopeError::NeedNotWaitedOn { .. } | CrateScopeError::Stalled { .. }
+            | CrateScopeError::Write { .. } | CrateScopeError::OwnRecord { .. } | CrateScopeError::ReadList { .. } => None,
         }
     }
 }
@@ -104,7 +114,7 @@ impl<'a> Demanded<'a> {
 
 impl GroupRecords for Demanded<'_> {
     fn group_of(&self, module: ItemKey) -> Option<GroupRef<'_>> {
-        self.by_module.get(&module).map(|&i| GroupRef::of(&self.groups[i]))
+        self.by_module.get(&module).and_then(|&i| self.groups.get(i)).map(GroupRef::of)
     }
 }
 
@@ -194,9 +204,10 @@ where
 
 /// Keeps a solved group; one already held must be the same record.
 fn keep<'a, R>(into: &mut Demanded<'a>, g: NameGroup<'a>) -> Result<(), DemandError<R>> {
-    if let Some(&i) = into.by_module.get(&g.members[0]) {
-        let held = &into.groups[i];
-        return if held.members[..] == g.members[..] && held.bytes[..] == g.bytes[..] { Ok(()) } else { Err(DemandError::Recut { module: g.members[0] }) };
+    let Some(&first) = g.members.first() else { return Ok(()) };
+    if let Some(&i) = into.by_module.get(&first) {
+        let held = into.groups.get(i).ok_or(DemandError::Recut { module: first })?;
+        return if held.members[..] == g.members[..] && held.bytes[..] == g.bytes[..] { Ok(()) } else { Err(DemandError::Recut { module: first }) };
     }
     if let Some(&m) = g.members.iter().find(|m| into.by_module.contains_key(*m)) {
         return Err(DemandError::Recut { module: m });

@@ -39,12 +39,13 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{Scalar, Ty, Value};
+use blaze_lir::{Ty, Value};
 
+use super::probe::PROBE_STEP;
 use super::{EmitError, FloatWidth, Pass};
 use crate::Os;
-use crate::enc::{self, FP, Reg, SP, Size, X9, X16};
-use crate::opt::soft_fp_abi::FpAbiTarget;
+use crate::enc::{self, FP, Reg, SP, Size, X9, X16, ZR};
+use crate::opt::soft_fp_abi::{FpAbiTarget, natural};
 
 /// One stacked argument's place: its offset in the area and the bytes it takes there (1, 2, 4,
 /// 8 or 16).
@@ -61,22 +62,6 @@ pub(crate) struct Nsaa {
     next: u32,
 }
 
-/// A value's natural size in bytes, which is also its alignment: every scalar LIR type a
-/// signature takes (pass.rs `check_sig`); `None` for any other.
-pub(crate) fn natural(ty: Ty) -> Option<u32> {
-    if !ty.is_scalar() {
-        return None;
-    }
-    match ty.elem() {
-        Scalar::I1 | Scalar::I8 => Some(1),
-        Scalar::I16 | Scalar::F16 => Some(2),
-        Scalar::I32 | Scalar::F32 => Some(4),
-        Scalar::I64 | Scalar::Ptr | Scalar::F64 => Some(8),
-        Scalar::I128 | Scalar::F128 => Some(16),
-        Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
-    }
-}
-
 impl Nsaa {
     pub(crate) const fn new(os: Os) -> Nsaa {
         Nsaa { os, next: 0 }
@@ -86,7 +71,7 @@ impl Nsaa {
     pub(crate) fn place(&mut self, ty: Ty) -> Option<Stacked> {
         let n = natural(ty)?;
         let bytes = FpAbiTarget::Aapcs64 { apple: self.os == Os::MacOs }.stack_slot(n);
-        let at = self.next.checked_next_multiple_of(bytes)?;
+        let at = crate::scalar::align_u32(self.next, bytes)?;
         self.next = at.checked_add(bytes)?;
         Some(Stacked { at, bytes })
     }
@@ -140,13 +125,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// the value are unspecified).
     pub(super) fn stacked_in(&mut self, inst: usize, ty: Ty, slot: Stacked) -> Result<(), EmitError> {
         let bits = self.cell_bits(ty).ok_or(EmitError::Signature { why: "a stacked parameter that is not a scalar" })?;
-        let from = 16 + slot.at;
-        let from = i32::try_from(from).map_err(|_| EmitError::TooLarge { what: "a stacked parameter's offset" })?;
+        let too_far = EmitError::TooLarge { what: "a stacked parameter's signed 32-bit offset from x29" };
+        let Ok(offset) = i32::try_from(slot.at) else { return Err(too_far) };
+        let from = offset.checked_add(16).ok_or(too_far)?;
         if bits == 128 {
             let off = self.cell_of(inst);
             self.mem(true, Size::X, X9, FP, from);
             self.st_sp(X9, off);
-            self.mem(true, Size::X, X9, FP, from + 8);
+            self.mem(true, Size::X, X9, FP, from.checked_add(8).ok_or(too_far)?);
             self.st_sp(X9, off + 8);
             return Ok(());
         }
@@ -158,37 +144,44 @@ impl<A: Allocator> Pass<'_, '_, A> {
         Ok(())
     }
 
-    /// `rt` to the `size` bytes at `sp + off` (any `off` below 16 MiB): `str` with its scaled
+    /// `x9` to the `size` bytes at `sp + off` (any `off` below 16 MiB): `str` with its scaled
     /// immediate where it reaches, else through [`super::FAR`].
-    pub(super) fn st_sp_sized(&mut self, size: Size, rt: Reg, off: u32) {
-        debug_assert_ne!(rt, super::FAR, "a value stored from the far-address register (pass.rs `FAR`)");
-        let scale = size as u32;
+    pub(super) fn st_sp_sized(&mut self, size: Size, off: u32) {
+        let scale = super::size_bits(size);
         match off % (1 << scale) == 0 && (off >> scale) < 4096 {
-            true => self.put(enc::str(size, rt, SP, off >> scale)),
+            true => self.put(enc::str(size, X9, SP, off >> scale)),
             false => {
                 self.sp_addr(super::FAR, off);
-                self.put(enc::str(size, rt, super::FAR, 0));
+                self.put(enc::str(size, X9, super::FAR, 0));
             }
         }
     }
 
-    /// Opens the call's area of `area` bytes (a multiple of 16 below [`MOST_AREA`]): `sub sp`.
-    pub(super) fn open_area(&mut self, area: u32) {
-        if area >> 12 != 0 {
-            self.put(enc::sub_imm(SP, SP, area >> 12, true));
+    /// The prologue may leave up to `PROBE_STEP - 16` bytes untouched. Probe the first
+    /// 16 bytes before descending farther, then every page. The first argument store
+    /// at `[sp]` touches the final partial page, including for a 16-byte area.
+    pub(super) fn open_area(&mut self, mut area: u32) {
+        if area > 16 {
+            self.put(enc::stp_pre(ZR, ZR, SP, -16));
+            area -= 16;
         }
-        if area & 0xfff != 0 {
-            self.put(enc::sub_imm(SP, SP, area & 0xfff, false));
+        while area >= PROBE_STEP {
+            self.put(enc::sub_imm(SP, SP, PROBE_STEP >> 12, true));
+            self.put(enc::str(Size::X, ZR, SP, 0));
+            area -= PROBE_STEP;
+        }
+        if area != 0 {
+            self.put(enc::sub_imm(SP, SP, area, false));
         }
     }
 
-    /// Closes it: `add sp`, the same immediates.
-    pub(super) fn close_area(&mut self, area: u32) {
+    /// Compensates for the open area in a frame address or in `sp` itself.
+    pub(super) fn add_area(&mut self, reg: Reg, area: u32) {
         if area >> 12 != 0 {
-            self.put(enc::add_imm(SP, SP, area >> 12, true));
+            self.put(enc::add_imm(reg, reg, area >> 12, true));
         }
         if area & 0xfff != 0 {
-            self.put(enc::add_imm(SP, SP, area & 0xfff, false));
+            self.put(enc::add_imm(reg, reg, area & 0xfff, false));
         }
     }
 
@@ -198,24 +191,26 @@ impl<A: Allocator> Pass<'_, '_, A> {
         for arg in named {
             let (at, bytes) = (arg.slot.at, arg.slot.bytes);
             if let Some(copy) = arg.byval {
-                // The copy's address; its stretch is `area` farther from the lowered `sp`.
-                self.byval_addr(X9, copy + area);
-                self.st_sp_sized(Size::X, X9, at);
+                // Only the frame-relative offset is guaranteed to fit the patched
+                // pair of imm12 fields. Add the outgoing area separately.
+                self.byval_addr(X9, copy);
+                self.add_area(X9, area);
+                self.st_sp_sized(Size::X, at);
                 continue;
             }
             let cell = self.cell_of(arg.value.index()) + area;
             if bytes == 16 {
                 self.ld_sp(X9, cell);
-                self.st_sp_sized(Size::X, X9, at);
+                self.st_sp_sized(Size::X, at);
                 self.ld_sp(X9, cell + 8);
-                self.st_sp_sized(Size::X, X9, at + 8);
+                self.st_sp_sized(Size::X, at + 8);
                 continue;
             }
             self.ld_sp(X9, cell);
             if arg.sext != 0 {
                 self.widen_signed(X9, arg.sext);
             }
-            self.st_sp_sized(size_of_bytes(bytes), X9, at);
+            self.st_sp_sized(size_of_bytes(bytes), at);
         }
     }
 
@@ -235,17 +230,20 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     /// Writes the frame's size `frame` into every [`Pass::restore_sp`].
-    pub(super) fn patch_restores(&mut self, frame: u32) {
+    pub(super) fn patch_restores(&mut self, frame: u32) -> Result<(), EmitError> {
         let scratch = self.scratch;
         let fixes = with alloc = scratch {
             super::scratch_vec(blaze_own::replace_linear(&mut self.sp_fixes, blaze_own::cap::Vec::new()))
         };
-        for &at in fixes.iter() {
-            self.set(at, enc::sub_imm(X16, FP, frame >> 12, true));
-            self.set(at + 4, enc::sub_imm(X16, X16, frame & 0xfff, false));
+        for &at in fixes.as_slice().iter() {
+            self.set(at, enc::sub_imm(X16, FP, frame >> 12, true))?;
+            let second = at.checked_add(4)
+                .ok_or(EmitError::TooLarge { what: "the second stack restore instruction's offset" })?;
+            self.set(second, enc::sub_imm(X16, X16, frame & 0xfff, false))?;
         }
         with alloc = self.scratch {
             blaze_own::replace_linear(&mut self.sp_fixes, fixes.into_vec()).free();
         }
+        Ok(())
     }
 }

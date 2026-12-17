@@ -2,31 +2,37 @@
 //! `Facile` Analytical Microarchitectural Cost Model (IISWC '23) + `staticdeps` Memory-Carried
 //! Store-to-Load Forwarding Dependence Analysis over typed [`super::mfunc::MFunc`].
 //!
-//! Computes the exact analytical steady-state loop throughput bound
-//! `T_loop = max(FE, Issue, Ports, RecMII)` in sub-microsecond, zero-allocation, `#![no_std]`
-//! integer arithmetic:
+//! Estimates the steady-state loop throughput bound
+//! `T_loop = max(FE, Issue, Ports, RecMII)` using `#![no_std]` integer arithmetic.
+//! Only oversized parallel-copy operand lists require scratch allocation.
 //! 1. **Macro-Op Fusion (`FE` & `Issue`)**: accounts for target-specific adjacent fusion pairs
 //!    (`adds`/`subs`/`ands`/`cmp`/`tst` + `b.cc`, `and`/`ubfm` + `cbz`/`cbnz`, and Apple M5
 //!    `adrp` + `addlo12`/`ldr [base, #off]`).
 //! 2. **Hall Subset Port Pressure (`Ports`)**: exact `max_{S != ∅} uops(S) / |S|` over the 7
 //!    disjoint hardware port groups via 7-bit Sum-over-Subsets DP (`2^7 = 128` states, zero LP
 //!    solver needed, captures shared ALU/MUL/BR and shared Load/Store AGU contention exactly).
-//! 3. **Exact `RecMII` + `staticdeps` Memory-Carried Forwarding**: condenses intra-iteration
+//! 3. **Bounded `RecMII` + `staticdeps` Memory-Carried Forwarding**: condenses intra-iteration
 //!    (`d = 0`) DAG paths and loop-carried (`d = 1`) register + stride-aware store-to-load
-//!    forwarding edges, then computes exact maximum cycle mean via Karp's theorem. Comparing
+//!    forwarding edges, then uses Karp's theorem for up to 32 targets.
+//!    Larger graphs use a conservative critical-path bound. Comparing
 //!    `RecMII` with vs. without memory-carried edges causally distinguishes
 //!    [`FacileBottleneck::MemoryCarried`] from [`FacileBottleneck::RecMii`].
 //! 4. **5-Metric Pareto Dominance ([`pareto_strictly_better`])**: requires a strict win on
 //!    `t_loop_millicycles` (loops) or `l_crit_millicycles` (straight-line) with zero regression on
 //!    `fused_uops`, `peak_regs`, and `code_bytes`.
+//!
+//! The model owns the machine-IR dependency and fusion facts consumed by the
+//! scheduler. It depends on mfunc, blaze_tier target descriptors and blaze_own.
 
-use super::mfunc::{AddrMode, MBlock, MFunc, MInstFlags, MOp, MReg, NO_VFLAG, PReg};
-use super::msched::{
-    OpClass, RegEffects, TargetModel, cbz_tested_reg, classify_op, is_cbz_fusible,
-    is_cmp_br_fusible, is_flag_cond_branch,
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, blaze_int::idx as to_idx_u32, cap::BrandedVec};
+use blaze_tier::{Machine, Os};
+
+use super::mfunc::{
+    AddrMode, FpAluOp, LogicalKind, MBlock, MCond, MFunc, MInstFlags, MOp, MReg, NO_VFLAG,
+    PReg, VecAluOp,
 };
 
-/// Maximum instructions analyzed in one stack-only `Facile` slice (matches `msched::WINDOW_MAX`).
+/// Maximum instructions in a model slice or scheduling window.
 pub const FACILE_MAX_INSTS: usize = 128;
 
 /// Maximum distinct loop-carried recurrence target instructions tracked in the condensed Karp graph.
@@ -67,11 +73,6 @@ const PORT_MASK_MEM: u8 = PORT_LOAD_ONLY | PORT_STORE_ONLY | PORT_LDST_SHARED;
 // -----------------------------------------------------------------------------
 
 #[inline]
-fn to_idx_u32(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
 fn u16_of(v: u32) -> u16 {
     u16::try_from(v).unwrap_or(u16::MAX)
 }
@@ -83,13 +84,158 @@ fn div_ceil_mc(num_uops: u32, width: u32) -> u32 {
     }
     let w = u64::from(width.max(1));
     let scaled = u64::from(num_uops).saturating_mul(1000);
-    let q = scaled.div_ceil(w);
+    let q = 1 + (scaled - 1) / w;
     u32::try_from(q).unwrap_or(u32::MAX)
 }
 
 // -----------------------------------------------------------------------------
 // 1. Calibrated `FacileTarget` Microarchitecture Presets
 // -----------------------------------------------------------------------------
+
+/// Measured microarchitectural parameters for [`TargetModel::calibrated`] (Rule 83).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CalibratedTargetOpts {
+    /// Baseline ISA & microarchitecture model supplying ISA flags, page size, and fusion defaults.
+    pub base: TargetModel,
+    /// Measured front-end decode/dispatch width (instructions/cycle; clamped to `>= 1`).
+    pub decode_width: u8,
+    /// Measured integer ALU execution pipes per cycle (clamped to `>= 1`).
+    pub alu_pipes: u8,
+    /// Measured load/store execution pipes per cycle (clamped to `>= 1`).
+    pub ldst_pipes: u8,
+    /// Measured FP/NEON SIMD execution pipes per cycle (clamped to `>= 1`).
+    pub fp_pipes: u8,
+    /// Measured integer multiply execution pipes per cycle (clamped to `>= 1`).
+    pub mul_pipes: u8,
+    /// Measured L1 load-to-use latency in cycles (clamped to `>= 1`).
+    pub load_latency: u8,
+    /// Measured 64-bit integer multiply latency in cycles (clamped to `>= 1`).
+    pub mul_latency: u8,
+    /// Measured scalar FP / NEON ALU latency in cycles (clamped to `>= 1`).
+    pub fp_latency: u8,
+    /// Measured branch misprediction penalty in cycles (clamped to `>= 1`).
+    pub branch_mispredict_cycles: u8,
+}
+
+impl CalibratedTargetOpts {
+    /// Initializes calibration options from `base` so callers may override measured fields via
+    /// struct update syntax (`CalibratedTargetOpts { load_latency: 5, ..CalibratedTargetOpts::from_base(base) }`).
+    #[inline]
+    pub const fn from_base(base: TargetModel) -> Self {
+        Self {
+            base,
+            decode_width: base.decode_width,
+            alu_pipes: base.alu_pipes,
+            ldst_pipes: base.ldst_pipes,
+            fp_pipes: base.fp_pipes,
+            mul_pipes: base.mul_pipes,
+            load_latency: base.load_latency,
+            mul_latency: base.mul_latency,
+            fp_latency: base.fp_latency,
+            branch_mispredict_cycles: base.branch_mispredict_cycles,
+        }
+    }
+}
+
+/// Microarchitectural and ISA model driving AArch64 machine scheduling across Apple Silicon Macs
+/// and Linux Arm64 servers (Graviton 5 / Neoverse V3) through one shared code path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TargetModel {
+    pub decode_width: u8,
+    pub alu_pipes: u8,
+    pub ldst_pipes: u8,
+    pub fp_pipes: u8,
+    pub mul_pipes: u8,
+    pub load_latency: u8,
+    pub mul_latency: u8,
+    pub fp_latency: u8,
+    pub branch_mispredict_cycles: u8,
+    pub macro_fuse_cmp_br: bool,
+    pub macro_fuse_adrp_add: bool,
+    pub page_size: u32,
+    pub has_cssc: bool,
+    pub has_lse: bool,
+    pub has_sve2: bool,
+}
+
+impl TargetModel {
+    /// Apple Silicon M5 (macOS arm64): 10-wide decode, 8 ALU / 3 LD / 2 ST (`ldst_pipes = 3` load
+    /// cap; exact 3-ld / 2-st split modeled in [`FacileTarget::APPLE_M5`]) / 4 FP / 2 MUL, 16 KiB pages.
+    pub const APPLE_M5: Self = Self {
+        decode_width: 10,
+        alu_pipes: 8,
+        ldst_pipes: 3,
+        fp_pipes: 4,
+        mul_pipes: 2,
+        load_latency: 4,
+        mul_latency: 3,
+        fp_latency: 3,
+        branch_mispredict_cycles: 14,
+        macro_fuse_cmp_br: true,
+        macro_fuse_adrp_add: true,
+        page_size: 16384,
+        has_cssc: true,
+        has_lse: true,
+        has_sve2: false,
+    };
+
+    /// AWS Graviton 5 / Arm Neoverse V3 (Linux arm64): 8-wide decode, 6 ALU / 3 LDST / 4 FP / 2 MUL,
+    /// 4 KiB pages, SVE2 enabled.
+    pub const GRAVITON5_NEOVERSE_V3: Self = Self {
+        decode_width: 8,
+        alu_pipes: 6,
+        ldst_pipes: 3,
+        fp_pipes: 4,
+        mul_pipes: 2,
+        load_latency: 4,
+        mul_latency: 3,
+        fp_latency: 3,
+        branch_mispredict_cycles: 12,
+        macro_fuse_cmp_br: true,
+        macro_fuse_adrp_add: true,
+        page_size: 4096,
+        has_cssc: true,
+        has_lse: true,
+        has_sve2: true,
+    };
+
+    /// Derives a [`TargetModel`] from a [`blaze_tier::Machine`] target descriptor.
+    #[inline]
+    pub const fn from_machine(machine: Machine) -> Self {
+        let mut model = match machine.os {
+            Os::MacOs => Self::APPLE_M5,
+            Os::Linux | Os::Device => Self::GRAVITON5_NEOVERSE_V3,
+        };
+        model.has_lse = (machine.features & Machine::LSE) != 0;
+        model.has_cssc = (machine.features & Machine::CSSC) != 0;
+        model
+    }
+
+    /// Constructs a [`TargetModel`] with widths and latencies supplied by an on-device µbench
+    /// calibrator while preserving ISA feature flags, page size, and fusion defaults from
+    /// `opts.base` (Rule 83). Zero values are clamped to `1`.
+    #[inline]
+    pub const fn calibrated(opts: CalibratedTargetOpts) -> Self {
+        let mut model = opts.base;
+        model.decode_width = if opts.decode_width == 0 { 1 } else { opts.decode_width };
+        model.alu_pipes = if opts.alu_pipes == 0 { 1 } else { opts.alu_pipes };
+        model.ldst_pipes = if opts.ldst_pipes == 0 { 1 } else { opts.ldst_pipes };
+        model.fp_pipes = if opts.fp_pipes == 0 { 1 } else { opts.fp_pipes };
+        model.mul_pipes = if opts.mul_pipes == 0 { 1 } else { opts.mul_pipes };
+        model.load_latency = if opts.load_latency == 0 { 1 } else { opts.load_latency };
+        model.mul_latency = if opts.mul_latency == 0 { 1 } else { opts.mul_latency };
+        model.fp_latency = if opts.fp_latency == 0 { 1 } else { opts.fp_latency };
+        model.branch_mispredict_cycles =
+            if opts.branch_mispredict_cycles == 0 { 1 } else { opts.branch_mispredict_cycles };
+        model
+    }
+
+    /// Converts this [`TargetModel`] to its calibrated [`FacileTarget`] microarchitecture profile.
+    #[inline]
+    pub const fn to_facile(self) -> FacileTarget {
+        FacileTarget::from_target_model(self)
+    }
+}
 
 /// Calibrated microarchitectural parameters for the analytical `Facile` cost model.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,48 +330,47 @@ impl FacileTarget {
     /// Total integer ALU ports (`INT_PURE + INT_MUL + INT_BR`).
     #[inline]
     pub const fn int_alu_ports(self) -> u8 {
-        self.port_caps[0].saturating_add(self.port_caps[1]).saturating_add(self.port_caps[2])
+        let [alu, mul, branch, ..] = self.port_caps;
+        alu.saturating_add(mul).saturating_add(branch)
     }
 
     /// Total load-capable ports (`LOAD_ONLY + LDST_SHARED`).
     #[inline]
     pub const fn load_ports(self) -> u8 {
-        self.port_caps[3].saturating_add(self.port_caps[5])
+        let [_, _, _, load, _, shared, _] = self.port_caps;
+        load.saturating_add(shared)
     }
 
     /// Total store-capable ports (`STORE_ONLY + LDST_SHARED`).
     #[inline]
     pub const fn store_ports(self) -> u8 {
-        self.port_caps[4].saturating_add(self.port_caps[5])
+        let [_, _, _, _, store, shared, _] = self.port_caps;
+        store.saturating_add(shared)
     }
 
     /// Total FP/SIMD ports (`FP_SIMD`).
     #[inline]
     pub const fn fp_simd_ports(self) -> u8 {
-        self.port_caps[6]
+        let [.., fp] = self.port_caps;
+        fp
     }
 
     /// Total branch execution ports (`INT_BR`).
     #[inline]
     pub const fn branch_ports(self) -> u8 {
-        self.port_caps[2]
+        let [_, _, branch, ..] = self.port_caps;
+        branch
     }
 
     /// Bitmask of port groups whose capacity is strictly positive.
     #[inline]
-    const fn active_port_mask(self) -> u8 {
-        let mut mask = 0u8;
-        let mut g = 0usize;
-        while g < NUM_PORT_GROUPS {
-            if self.port_caps[g] > 0 {
-                mask |= 1u8 << g;
-            }
-            g += 1;
-        }
-        mask
+    fn active_port_mask(self) -> u8 {
+        self.port_caps.iter().enumerate().fold(0, |mask, (g, &cap)| {
+            mask | (u8::from(cap != 0) << g)
+        })
     }
 
-    /// Maps a [`TargetModel`] from `msched` to its calibrated [`FacileTarget`].
+    /// Maps a [`TargetModel`] to its calibrated [`FacileTarget`].
     #[inline]
     pub const fn from_target_model(model: TargetModel) -> Self {
         if model.decode_width == TargetModel::APPLE_M5.decode_width
@@ -344,6 +489,10 @@ pub const fn pareto_strictly_better(
     after: FacileCostVector,
     is_loop: bool,
 ) -> ParetoVerdict {
+    // A failed graph bound cannot establish a strict scheduling improvement.
+    if before.fused_uops == u32::MAX || after.fused_uops == u32::MAX {
+        return ParetoVerdict::Rejected(ParetoRejectReason::NoStrictTimingWin);
+    }
     if after.fused_uops > before.fused_uops {
         return ParetoVerdict::Rejected(ParetoRejectReason::FusedUopsRegressed {
             before: before.fused_uops,
@@ -417,6 +566,438 @@ pub const fn pareto_strictly_better(
 // -----------------------------------------------------------------------------
 // 3. Per-Instruction Classification, Fusion, and `staticdeps` Memory Metadata
 // -----------------------------------------------------------------------------
+
+/// Operand dependencies shared by the list scheduler and the Facile cost model.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RegEffects {
+    /// Physical GPR mask: bits `0..=30` = `X0..=X30`, bit `31` = `SP` (`XZR` sets 0).
+    pub(super) phys_gpr_defs: u32,
+    pub(super) phys_gpr_uses: u32,
+    /// Physical SIMD/FP mask: bits `0..=31` = `V0..=V31`.
+    pub(super) phys_fp_defs: u32,
+    pub(super) phys_fp_uses: u32,
+    /// Virtual register defs (`VReg.0`), max 3 (e.g. `Ldp` with writeback).
+    vreg_defs: [u32; 3],
+    vreg_def_len: u8,
+    /// Virtual register uses (`VReg.0`), max 4.
+    vreg_uses: [u32; 4],
+    vreg_use_len: u8,
+    pub(super) writes_flags: bool,
+    pub(super) reads_flags: bool,
+}
+
+impl RegEffects {
+    pub(super) const EMPTY: Self = Self {
+        phys_gpr_defs: 0,
+        phys_gpr_uses: 0,
+        phys_fp_defs: 0,
+        phys_fp_uses: 0,
+        vreg_defs: [0; 3],
+        vreg_def_len: 0,
+        vreg_uses: [0; 4],
+        vreg_use_len: 0,
+        writes_flags: false,
+        reads_flags: false,
+    };
+
+    #[inline]
+    fn add_reg(reg: MReg, gpr: &mut u32, fp: &mut u32, flags: &mut bool, ids: &mut [u32], len: &mut u8) {
+        match reg {
+            MReg::P(PReg::Gpr(r)) if r <= 30 => *gpr |= 1u32 << r,
+            MReg::P(PReg::Sp) => *gpr |= 1u32 << 31,
+            MReg::P(PReg::V(r)) if r <= 31 => *fp |= 1u32 << r,
+            MReg::P(PReg::Nzcv) => *flags = true,
+            MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Xzr) => {}
+            MReg::V(v) => {
+                let n = usize::from(*len);
+                if ids.get(..n).unwrap_or(&[]).contains(&v.0) {
+                    return;
+                }
+                if let Some(slot) = ids.get_mut(n) {
+                    *slot = v.0;
+                    *len = (*len).saturating_add(1);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn add_def(&mut self, reg: MReg) {
+        Self::add_reg(
+            reg, &mut self.phys_gpr_defs, &mut self.phys_fp_defs, &mut self.writes_flags,
+            &mut self.vreg_defs, &mut self.vreg_def_len,
+        );
+    }
+
+    #[inline]
+    pub(super) fn add_use(&mut self, reg: MReg) {
+        Self::add_reg(
+            reg, &mut self.phys_gpr_uses, &mut self.phys_fp_uses, &mut self.reads_flags,
+            &mut self.vreg_uses, &mut self.vreg_use_len,
+        );
+    }
+
+    #[inline]
+    pub(super) fn vreg_defs_slice(&self) -> &[u32] {
+        self.vreg_defs.get(..usize::from(self.vreg_def_len)).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(super) fn vreg_uses_slice(&self) -> &[u32] {
+        self.vreg_uses.get(..usize::from(self.vreg_use_len)).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn add_addr(&mut self, addr: AddrMode) {
+        match addr {
+            AddrMode::BaseOff { base, .. } => {
+                self.add_use(base);
+            }
+            AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => {
+                self.add_use(base);
+                self.add_use(idx);
+            }
+            AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } => {
+                self.add_use(base);
+                self.add_def(base);
+            }
+        }
+    }
+}
+
+/// Decoded operation and address facts. Each consumer assigns its own costs and resources.
+#[derive(Clone, Copy)]
+pub(super) enum OpClass {
+    Alu,
+    MovImm { imm: u64, wide: bool },
+    Step { reg: MReg, delta: i32 },
+    Mul,
+    Div,
+    Branch,
+    Load { addr: AddrMode, bytes: u32 },
+    Store { addr: AddrMode, bytes: u32 },
+    LoadPair { base: MReg, off: i16, post_idx: bool, pre_idx: bool, bytes: u32 },
+    StorePair { base: MReg, off: i16, post_idx: bool, pre_idx: bool, bytes: u32 },
+    Fp,
+    FpExtended,
+    FpDivSqrt,
+    Prefetch,
+    Crc,
+    AtomicLoad { base: MReg, bytes: u32 },
+    ReleaseStore { base: MReg, bytes: u32 },
+    ExclusiveStore { base: MReg, bytes: u32 },
+    AtomicRmw { base: MReg, bytes: u32 },
+    RawBarrier,
+    Nop,
+    ParallelCopy,
+}
+
+pub(super) fn classify_op(op: MOp, vflag_def: u32, vflag_use: u32, info: &mut RegEffects) -> OpClass {
+    info.writes_flags = op.writes_flags() || vflag_def != NO_VFLAG;
+    info.reads_flags = op.reads_flags() || vflag_use != NO_VFLAG;
+    match op {
+        MOp::MovImm { dst, imm, wide } => {
+            info.add_def(dst);
+            OpClass::MovImm { imm, wide }
+        }
+        MOp::Adrp { dst } | MOp::AdrTable { dst, .. } => {
+            info.add_def(dst);
+            OpClass::Alu
+        }
+        MOp::AddImm { dst, rn, imm12, shift12, .. }
+        | MOp::SubImm { dst, rn, imm12, shift12, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            if dst == rn {
+                let delta = if shift12 { i32::from(imm12) << 12 } else { i32::from(imm12) };
+                let delta = if matches!(op, MOp::SubImm { .. }) { delta.saturating_neg() } else { delta };
+                OpClass::Step { reg: dst, delta }
+            } else {
+                OpClass::Alu
+            }
+        }
+        MOp::Mov { dst, src: rn, .. }
+        | MOp::MovSp { dst, src: rn }
+        | MOp::LogicalImm { dst, rn, .. }
+        | MOp::Ubfm { dst, rn, .. }
+        | MOp::Sbfm { dst, rn, .. }
+        | MOp::Rbit { dst, rn, .. }
+        | MOp::Clz { dst, rn, .. }
+        | MOp::Rev { dst, rn, .. }
+        | MOp::AddLo12 { dst, rn }
+        | MOp::Mvn { dst, rm: rn, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            OpClass::Alu
+        }
+        MOp::Bfxil { dst, rn, .. } => {
+            // `bfxil` preserves unmodified bits of `dst`, so it both reads and writes `dst`.
+            info.add_use(dst);
+            info.add_use(rn);
+            info.add_def(dst);
+            OpClass::Alu
+        }
+        MOp::AddReg { dst, rn, rm, .. }
+        | MOp::SubReg { dst, rn, rm, .. }
+        | MOp::AddExt { dst, rn, rm, .. }
+        | MOp::SubExt { dst, rn, rm, .. }
+        | MOp::LogicalReg { dst, rn, rm, .. }
+        | MOp::ShiftVar { dst, rn, rm, .. }
+        | MOp::Extr { dst, rn, rm, .. }
+        | MOp::Umin { dst, rn, rm, .. }
+        | MOp::Umax { dst, rn, rm, .. }
+        | MOp::Smin { dst, rn, rm, .. }
+        | MOp::Smax { dst, rn, rm, .. }
+        | MOp::Csel { dst, rn, rm, .. }
+        | MOp::Csinc { dst, rn, rm, .. }
+        | MOp::Csinv { dst, rn, rm, .. }
+        | MOp::Csneg { dst, rn, rm, .. }
+        | MOp::CarryAddSub { dst, rn, rm, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            OpClass::Alu
+        }
+        MOp::Mul { dst, rn, rm, .. }
+        | MOp::Umulh { dst, rn, rm }
+        | MOp::Smulh { dst, rn, rm } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            OpClass::Mul
+        }
+        MOp::Madd { dst, rn, rm, ra, .. } | MOp::Msub { dst, rn, rm, ra, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            info.add_use(ra);
+            OpClass::Mul
+        }
+        MOp::Udiv { dst, rn, rm, .. } | MOp::Sdiv { dst, rn, rm, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            OpClass::Div
+        }
+        MOp::CmpImm { rn: reg, .. }
+        | MOp::TstImm { rn: reg, .. }
+        | MOp::CcmpImm { rn: reg, .. } => {
+            info.add_use(reg);
+            OpClass::Alu
+        }
+        MOp::Blr { target: reg }
+        | MOp::Br { target: reg }
+        | MOp::Cbz { rt: reg, .. }
+        | MOp::Cbnz { rt: reg, .. }
+        | MOp::Tbz { rt: reg, .. }
+        | MOp::Tbnz { rt: reg, .. } => {
+            info.add_use(reg);
+            OpClass::Branch
+        }
+        MOp::CmpReg { rn, rm, .. } | MOp::TstReg { rn, rm, .. } | MOp::CcmpReg { rn, rm, .. } => {
+            info.add_use(rn);
+            info.add_use(rm);
+            OpClass::Alu
+        }
+        MOp::Ldr { dst, addr, size, .. } => {
+            info.add_addr(addr);
+            info.add_def(dst);
+            OpClass::Load { addr, bytes: size.byte_size() }
+        }
+        MOp::Str { src, addr, size } => {
+            info.add_use(src);
+            info.add_addr(addr);
+            OpClass::Store { addr, bytes: size.byte_size() }
+        }
+        MOp::Ldp { dst0, dst1, base, off, size, post_idx, pre_idx } => {
+            info.add_use(base);
+            info.add_def(dst0);
+            info.add_def(dst1);
+            if post_idx || pre_idx {
+                info.add_def(base);
+            }
+            OpClass::LoadPair {
+                base, off, post_idx, pre_idx, bytes: size.byte_size().saturating_mul(2),
+            }
+        }
+        MOp::Stp { src0, src1, base, off, size, post_idx, pre_idx } => {
+            info.add_use(src0);
+            info.add_use(src1);
+            info.add_use(base);
+            if post_idx || pre_idx {
+                info.add_def(base);
+            }
+            OpClass::StorePair {
+                base, off, post_idx, pre_idx, bytes: size.byte_size().saturating_mul(2),
+            }
+        }
+        MOp::FpAlu { op: fp_op, dst, rn, rm, ra, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            if let Some(m) = rm {
+                info.add_use(m);
+            }
+            if let Some(a) = ra {
+                info.add_use(a);
+            }
+            if matches!(fp_op, FpAluOp::Div | FpAluOp::Sqrt) {
+                OpClass::FpDivSqrt
+            } else if matches!(fp_op, FpAluOp::Madd | FpAluOp::Msub) {
+                OpClass::FpExtended
+            } else {
+                OpClass::Fp
+            }
+        }
+        MOp::FpCmp { rn, rm, .. } => {
+            info.add_use(rn);
+            info.add_use(rm);
+            OpClass::Fp
+        }
+        MOp::Fcsel { dst, rn, rm, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            OpClass::Fp
+        }
+        MOp::VecAlu { op: vec_op, dst, rn, rm, .. } => {
+            if !matches!(vec_op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
+                info.add_use(rn);
+            }
+            if let Some(m) = rm {
+                info.add_use(m);
+            }
+            if vec_op.is_rmw() {
+                info.add_use(dst);
+            }
+            info.add_def(dst);
+            if matches!(
+                vec_op,
+                VecAluOp::Mul
+                    | VecAluOp::Mla
+                    | VecAluOp::Mls
+                    | VecAluOp::Fmul
+                    | VecAluOp::Fmla
+                    | VecAluOp::Fmls
+                    | VecAluOp::Sdot
+                    | VecAluOp::Udot
+                    | VecAluOp::Mull { .. }
+            ) {
+                OpClass::FpExtended
+            } else {
+                OpClass::Fp
+            }
+        }
+        MOp::RawWord { defs_gpr, uses_gpr, defs_fp, uses_fp, is_mem_barrier, .. } => {
+            info.phys_gpr_defs = defs_gpr;
+            info.phys_gpr_uses = uses_gpr;
+            info.phys_fp_defs = defs_fp;
+            info.phys_fp_uses = uses_fp;
+            if is_mem_barrier { OpClass::RawBarrier } else { OpClass::Alu }
+        }
+        MOp::Prfm { base, .. } => {
+            info.add_use(base);
+            OpClass::Prefetch
+        }
+        MOp::Crc32 { dst, rn, rm, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            OpClass::Crc
+        }
+        MOp::Sha256H { dst, rn, rm }
+        | MOp::Sha256H2 { dst, rn, rm }
+        | MOp::Sha256Su1 { dst, rn, rm } => {
+            info.add_use(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            info.add_def(dst);
+            OpClass::FpExtended
+        }
+        MOp::Sha256Su0 { dst, rn } => {
+            info.add_use(dst);
+            info.add_use(rn);
+            info.add_def(dst);
+            OpClass::Fp
+        }
+        MOp::Ldar { dst, base, size } | MOp::Ldxr { dst, base, size, .. } => {
+            info.add_def(dst);
+            info.add_use(base);
+            OpClass::AtomicLoad { base, bytes: size.byte_size() }
+        }
+        MOp::Stlr { src, base, size } => {
+            info.add_use(src);
+            info.add_use(base);
+            OpClass::ReleaseStore { base, bytes: size.byte_size() }
+        }
+        MOp::LseRmw { dst, val, base, size, .. } => {
+            info.add_def(dst);
+            info.add_use(val);
+            info.add_use(base);
+            OpClass::AtomicRmw { base, bytes: size.byte_size() }
+        }
+        MOp::LseCas { dst_expected, new_val, base, size, .. } => {
+            info.add_use(dst_expected);
+            info.add_use(new_val);
+            info.add_use(base);
+            info.add_def(dst_expected);
+            OpClass::AtomicRmw { base, bytes: size.byte_size() }
+        }
+        MOp::Stxr { status, src, base, size, .. } => {
+            info.add_use(src);
+            info.add_use(base);
+            info.add_def(status);
+            OpClass::ExclusiveStore { base, bytes: size.byte_size() }
+        }
+        MOp::Bl | MOp::BExt | MOp::B { .. } | MOp::BCond { .. } | MOp::Ret
+        | MOp::Brk { .. } | MOp::Udf => OpClass::Branch,
+        MOp::Nop => OpClass::Nop,
+        MOp::ParallelCopy { .. } => OpClass::ParallelCopy,
+    }
+}
+
+/// Returns `true` if instruction `op` is a conditional flag-reading branch (`b.cc`, not `al`/`nv`).
+#[inline]
+pub(super) fn is_flag_cond_branch(op: &MOp) -> bool {
+    matches!(*op, MOp::BCond { cond, .. } if !matches!(cond, MCond::Al | MCond::Nv))
+}
+
+/// Returns `true` if `op` macro-op fuses with an immediately following `BCond` on Apple Silicon
+/// and Arm Neoverse V3 (`cmp`/`tst`/`adds`/`subs`/`ands`).
+#[inline]
+pub(super) fn is_cmp_br_fusible(op: &MOp) -> bool {
+    matches!(
+        *op,
+        MOp::CmpImm { .. }
+            | MOp::CmpReg { .. }
+            | MOp::TstImm { .. }
+            | MOp::TstReg { .. }
+            | MOp::AddImm { sets_flags: true, .. }
+            | MOp::SubImm { sets_flags: true, .. }
+            | MOp::AddReg { sets_flags: true, .. }
+            | MOp::SubReg { sets_flags: true, .. }
+            | MOp::LogicalImm { kind: LogicalKind::Ands, .. }
+            | MOp::LogicalReg { kind: LogicalKind::Ands, .. }
+    )
+}
+
+/// Returns the tested register if `op` is `Cbz` or `Cbnz`.
+#[inline]
+pub(super) fn cbz_tested_reg(op: &MOp) -> Option<MReg> {
+    if let MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. } = *op {
+        Some(rt)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `op` (`and` or `ubfm`) macro-op fuses with an adjacent `Cbz`/`Cbnz` testing `rt`.
+#[inline]
+pub(super) fn is_cbz_fusible(op: &MOp, rt: MReg) -> bool {
+    matches!(
+        *op,
+        MOp::LogicalReg { dst, kind: LogicalKind::And, .. } | MOp::Ubfm { dst, .. } if dst == rt
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct MemAccess {
@@ -577,7 +1158,10 @@ fn classify_facile_op(
             (PORT_MASK_INT_ALU, 1)
         }
         OpClass::Step { reg, delta } => {
-            info.stride_update = Some((reg, delta));
+            // A W-register write clears the high half of its X register.
+            if matches!(op, MOp::AddImm { wide: true, .. } | MOp::SubImm { wide: true, .. }) {
+                info.stride_update = Some((reg, delta));
+            }
             (PORT_MASK_INT_ALU, 1)
         }
         OpClass::Mul => (PORT_INT_MUL, mul_lat),
@@ -647,50 +1231,21 @@ fn intervals_overlap(off_a: i64, bytes_a: u32, off_b: i64, bytes_b: u32) -> bool
     off_a < end_b && off_b < end_a
 }
 
-/// `staticdeps` same-iteration store-to-load forwarding predicate.
-#[inline]
-fn mem_may_forward_same_iter(store: MemAccess, load: MemAccess) -> bool {
-    if !store.is_store || !load.is_load {
-        return false;
+/// Walk backwards from the load. Offsets are relative to the base *before*
+/// each instruction, so include the store's writeback but not the load's.
+fn base_delta(ci: FacileOpInfo, base: MReg, delta: i64) -> Option<i64> {
+    if let Some((reg, step)) = ci.stride_update {
+        if reg == base {
+            return delta.checked_add(i64::from(step));
+        }
     }
-    match (store.base, load.base) {
-        (Some(sb), Some(lb)) if sb == lb => match (store.off, load.off) {
-            (Some(so), Some(lo)) => {
-                intervals_overlap(i64::from(so), store.bytes, i64::from(lo), load.bytes)
-            }
-            _ => true,
-        },
-        (Some(MReg::P(PReg::Sp)), _) | (_, Some(MReg::P(PReg::Sp))) => false,
-        (Some(_), Some(_)) => false,
-        _ => true,
-    }
-}
-
-/// `staticdeps` loop-carried (`d = 1`) store-to-load forwarding predicate with constant base stride.
-///
-/// If base `b` advances by `stride` per iteration, store at `b + so` in iteration `k` forwards to
-/// load at `(b + stride) + lo` in iteration `k + 1` iff `[so, so + s_bytes)` overlaps
-/// `[lo + stride, lo + stride + l_bytes)`.
-#[inline]
-fn mem_may_forward_next_iter(store: MemAccess, load: MemAccess, base_stride: Option<i64>) -> bool {
-    if !store.is_store || !load.is_load {
-        return false;
-    }
-    match (store.base, load.base) {
-        (Some(sb), Some(lb)) if sb == lb => match (store.off, load.off, base_stride) {
-            (Some(so), Some(lo), Some(stride)) => {
-                let next_lo = i64::from(lo).saturating_add(stride);
-                intervals_overlap(i64::from(so), store.bytes, next_lo, load.bytes)
-            }
-            (Some(so), Some(lo), None) => {
-                intervals_overlap(i64::from(so), store.bytes, i64::from(lo), load.bytes)
-            }
-            _ => true,
-        },
-        (Some(MReg::P(PReg::Sp)), _) | (_, Some(MReg::P(PReg::Sp))) => false,
-        (Some(_), Some(_)) => false,
-        _ => true,
-    }
+    let written = match base {
+        MReg::P(PReg::Gpr(r)) => r > 30 || ci.regs.phys_gpr_defs & (1u32 << r) != 0,
+        MReg::P(PReg::Sp) => ci.regs.phys_gpr_defs & (1u32 << 31) != 0,
+        MReg::P(PReg::V(_) | PReg::Nzcv | PReg::Xzr) => true,
+        MReg::V(v) => ci.regs.vreg_defs_slice().contains(&v.0),
+    };
+    if written { None } else { Some(delta) }
 }
 
 // -----------------------------------------------------------------------------
@@ -702,16 +1257,16 @@ fn compute_hall_ports_mc(uops_by_mask: &[u32; NUM_PORT_SUBSETS], target: FacileT
     let mut sos = *uops_by_mask;
     for bit in 0..NUM_PORT_GROUPS {
         let step = 1usize << bit;
-        for s in 0..NUM_PORT_SUBSETS {
-            if (s & step) != 0 {
-                sos[s] = sos[s].saturating_add(sos[s ^ step]);
+        for group in sos.chunks_exact_mut(2 * step) {
+            let (lower, upper) = group.split_at_mut(step);
+            for (dst, &src) in upper.iter_mut().zip(lower.iter()) {
+                *dst = dst.saturating_add(src);
             }
         }
     }
 
     let mut max_mc = 0u32;
-    for s in 1..NUM_PORT_SUBSETS {
-        let uops = sos[s];
+    for (s, &uops) in sos.iter().enumerate().skip(1) {
         if uops == 0 {
             continue;
         }
@@ -733,122 +1288,64 @@ fn compute_hall_ports_mc(uops_by_mask: &[u32; NUM_PORT_SUBSETS], target: FacileT
 
 /// Backward liveness sweep over `infos[0..n]` computing peak simultaneously live registers
 /// (physical GPRs `X0..=X30` + physical FP/SIMD `V0..=V31` + distinct SSA `VReg`s).
-fn compute_peak_regs(infos: &[FacileOpInfo], n: usize, is_loop: bool) -> u16 {
+fn compute_peak_regs(
+    infos: &[FacileOpInfo],
+    n: usize,
+    is_loop: bool,
+    virtual_pressure: &[u32; FACILE_MAX_INSTS],
+) -> u16 {
     if n == 0 {
         return 0;
-    }
-
-    // Compact up to 128 distinct SSA VRegs appearing in the slice into `0..n_vregs`.
-    let mut vreg_ids = [0u32; FACILE_MAX_INSTS];
-    let mut n_vregs = 0usize;
-    let map_vreg = |id: u32, table: &mut [u32; FACILE_MAX_INSTS], count: &mut usize| -> Option<usize> {
-        for (idx, &existing) in table.iter().enumerate().take(*count) {
-            if existing == id {
-                return Some(idx);
-            }
-        }
-        if *count < FACILE_MAX_INSTS {
-            let idx = *count;
-            table[idx] = id;
-            *count += 1;
-            Some(idx)
-        } else {
-            None
-        }
-    };
-
-    let mut vdef_masks = [0u128; FACILE_MAX_INSTS];
-    let mut vuse_masks = [0u128; FACILE_MAX_INSTS];
-    for (i, ci) in infos.iter().enumerate().take(n) {
-        let mut dm = 0u128;
-        for &v in ci.regs.vreg_defs_slice() {
-            if let Some(lid) = map_vreg(v, &mut vreg_ids, &mut n_vregs) {
-                dm |= 1u128 << lid;
-            }
-        }
-        let mut um = 0u128;
-        for &v in ci.regs.vreg_uses_slice() {
-            if let Some(lid) = map_vreg(v, &mut vreg_ids, &mut n_vregs) {
-                um |= 1u128 << lid;
-            }
-        }
-        vdef_masks[i] = dm;
-        vuse_masks[i] = um;
     }
 
     // Seed live-out with registers defined without a subsequent intra-slice consumer (and for loops,
     // upward-exposed registers that remain live across the backedge).
     let mut upward_gpr = 0u32;
     let mut upward_fp = 0u32;
-    let mut upward_v = 0u128;
     let mut seen_def_gpr = 0u32;
     let mut seen_def_fp = 0u32;
-    let mut seen_def_v = 0u128;
     let mut unconsumed_gpr = 0u32;
     let mut unconsumed_fp = 0u32;
-    let mut unconsumed_v = 0u128;
 
-    for (i, ci) in infos.iter().enumerate().take(n) {
+    for ci in infos.iter().take(n) {
         let ug = ci.regs.phys_gpr_uses & 0x7fff_ffff;
         let uf = ci.regs.phys_fp_uses;
-        let uv = vuse_masks[i];
         upward_gpr |= ug & !seen_def_gpr;
         upward_fp |= uf & !seen_def_fp;
-        upward_v |= uv & !seen_def_v;
 
         unconsumed_gpr &= !ug;
         unconsumed_fp &= !uf;
-        unconsumed_v &= !uv;
 
         let dg = ci.regs.phys_gpr_defs & 0x7fff_ffff;
         let df = ci.regs.phys_fp_defs;
-        let dv = vdef_masks[i];
         seen_def_gpr |= dg;
         seen_def_fp |= df;
-        seen_def_v |= dv;
         unconsumed_gpr |= dg;
         unconsumed_fp |= df;
-        unconsumed_v |= dv;
     }
 
     let mut live_gpr = unconsumed_gpr | if is_loop { upward_gpr } else { 0 };
     let mut live_fp = unconsumed_fp | if is_loop { upward_fp } else { 0 };
-    let mut live_v = unconsumed_v | if is_loop { upward_v } else { 0 };
 
-    let mut peak = live_gpr
-        .count_ones()
-        .saturating_add(live_fp.count_ones())
-        .saturating_add(live_v.count_ones());
-
-    for i in (0..n).rev() {
-        let ci = infos[i];
+    // Each instruction's simultaneous set also covers its live-in and live-out.
+    let mut peak = 0u32;
+    for (ci, &pressure) in infos.iter().zip(virtual_pressure).take(n).rev() {
         let dg = ci.regs.phys_gpr_defs & 0x7fff_ffff;
         let df = ci.regs.phys_fp_defs;
-        let dv = vdef_masks[i];
         let ug = ci.regs.phys_gpr_uses & 0x7fff_ffff;
         let uf = ci.regs.phys_fp_uses;
-        let uv = vuse_masks[i];
 
         // Simultaneous live set while executing `i` (inputs read while outputs written).
         let during = (live_gpr | dg | ug)
             .count_ones()
             .saturating_add((live_fp | df | uf).count_ones())
-            .saturating_add((live_v | dv | uv).count_ones());
+            .saturating_add(pressure);
         if during > peak {
             peak = during;
         }
 
         live_gpr = (live_gpr & !dg) | ug;
         live_fp = (live_fp & !df) | uf;
-        live_v = (live_v & !dv) | uv;
-
-        let before = live_gpr
-            .count_ones()
-            .saturating_add(live_fp.count_ones())
-            .saturating_add(live_v.count_ones());
-        if before > peak {
-            peak = before;
-        }
     }
 
     u16_of(peak)
@@ -856,42 +1353,37 @@ fn compute_peak_regs(infos: &[FacileOpInfo], n: usize, is_loop: bool) -> u16 {
 
 /// Exact Karp maximum cycle mean (in millicycles) on a small directed graph `adj[0..m][0..m]`
 /// where every edge has loop distance `d = 1` and non-negative integer latency (`-1` = no edge).
-fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize) -> u32 {
+fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize) -> Option<u32> {
     if m == 0 {
-        return 0;
+        return Some(0);
     }
     const NEG_INF: i32 = i32::MIN / 4;
     let mut dp = [[NEG_INF; MAX_REC_NODES]; MAX_REC_NODES + 1];
-    for cell in dp[0].iter_mut().take(m) {
-        *cell = 0;
-    }
-
+    dp.first_mut()?.get_mut(..m)?.fill(0);
     for k in 0..m {
-        for (u, row) in adj.iter().enumerate().take(m) {
-            let cur = dp[k][u];
+        let (past, future) = dp.split_at_mut_checked(k + 1)?;
+        let next = future.first_mut()?;
+        for (&cur, row) in past.last()?.iter().zip(adj).take(m) {
             if cur <= NEG_INF / 2 {
                 continue;
             }
-            for (v, &w) in row.iter().enumerate().take(m) {
+            for (best, &w) in next.iter_mut().zip(row).take(m) {
                 if w >= 0 {
-                    let cand = cur.saturating_add(w);
-                    if cand > dp[k + 1][v] {
-                        dp[k + 1][v] = cand;
-                    }
+                    *best = (*best).max(cur.saturating_add(w));
                 }
             }
         }
     }
 
     let mut best_mc = 0u32;
-    for (v, &fm) in dp[m].iter().enumerate().take(m) {
+    for (v, &fm) in dp.get(m)?.iter().enumerate().take(m) {
         if fm <= NEG_INF / 2 {
             continue;
         }
         let mut min_ratio_mc = u32::MAX;
         let mut saw_any = false;
         for (k, dp_row) in dp.iter().enumerate().take(m) {
-            let fk = dp_row[v];
+            let fk = *dp_row.get(v)?;
             if fk <= NEG_INF / 2 {
                 continue;
             }
@@ -900,9 +1392,9 @@ fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize)
             let ratio_mc = if diff <= 0 {
                 0
             } else {
-                let num = u64::try_from(diff).unwrap_or(0).saturating_mul(1000);
-                let den = u64::try_from(m - k).unwrap_or(1);
-                u32::try_from(num.div_ceil(den)).unwrap_or(u32::MAX)
+                let num = u64::from(diff.unsigned_abs()).saturating_mul(1000);
+                let Ok(den) = u64::try_from(m - k) else { return None };
+                u32::try_from(num / den + u64::from(num % den != 0)).unwrap_or(u32::MAX)
             };
             if ratio_mc < min_ratio_mc {
                 min_ratio_mc = ratio_mc;
@@ -912,34 +1404,55 @@ fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize)
             best_mc = min_ratio_mc;
         }
     }
-    best_mc
+    Some(best_mc)
 }
 
-#[derive(Clone, Copy)]
-struct BackEdge {
-    from: u8,
-    to: u8,
-    lat: u8,
-    is_mem: bool,
+fn copy_operands<'a>(func: &'a MFunc<'_>, op: MOp) -> &'a [(MReg, MReg)] {
+    if let MOp::ParallelCopy { start, len } = op {
+        let start = to_idx_u32(start);
+        let end = start.saturating_add(usize::from(len)).min(func.copy_pairs.len());
+        return func.copy_pairs.get(start..end).unwrap_or(&[]);
+    }
+    &[]
 }
 
-/// Core stack-only `Facile` analyzer over an ordered slice of instructions (`n <= FACILE_MAX_INSTS`).
 fn analyze_indexed_ops(
     func: &MFunc<'_>,
     inst_indices: &[usize],
     is_loop: bool,
     target: FacileTarget,
 ) -> FacileCostVector {
+    BrandedAlloc::scope(func.allocator(), |alloc| {
+        analyze_graph(func, inst_indices, is_loop, target, alloc)
+    }).unwrap_or(FacileCostVector {
+        // Reserve saturated costs for an inconsistent internal graph. The
+        // Pareto gate rejects this value for either side of a comparison.
+        t_loop_millicycles: u32::MAX,
+        l_crit_millicycles: u32::MAX,
+        fused_uops: u32::MAX,
+        peak_regs: u16::MAX,
+        code_bytes: u32::MAX,
+        binding_bottleneck: FacileBottleneck::Frontend,
+    })
+}
+
+fn analyze_graph(
+    func: &MFunc<'_>,
+    inst_indices: &[usize],
+    is_loop: bool,
+    target: FacileTarget,
+    alloc: &BrandedAlloc<'_, Alloc<'_>>,
+) -> Option<FacileCostVector> {
     let n = inst_indices.len().min(FACILE_MAX_INSTS);
     if n == 0 {
-        return FacileCostVector {
+        return Some(FacileCostVector {
             t_loop_millicycles: 0,
             l_crit_millicycles: 0,
             fused_uops: 0,
             peak_regs: 0,
             code_bytes: 0,
             binding_bottleneck: FacileBottleneck::Frontend,
-        };
+        });
     }
 
     let active_ports = target.active_port_mask();
@@ -947,50 +1460,43 @@ fn analyze_indexed_ops(
     let mut infos = [FacileOpInfo::EMPTY; FACILE_MAX_INSTS];
 
     for (i, &g_idx) in inst_indices.iter().enumerate().take(n) {
-        let op = func.ops.get(g_idx).copied().unwrap_or(MOp::Nop);
+        let op = func.ops.get(g_idx).copied()?;
         let flags = func.flags.get(g_idx).copied().unwrap_or(MInstFlags::NONE);
         let vdef = func.vflag_def.get(g_idx).copied().unwrap_or(NO_VFLAG);
         let vuse = func.vflag_use.get(g_idx).copied().unwrap_or(NO_VFLAG);
-        ops[i] = op;
-        infos[i] = classify_facile_op(op, flags, vdef, vuse, target);
+        *ops.get_mut(i)? = op;
+        *infos.get_mut(i)? = classify_facile_op(op, flags, vdef, vuse, target);
     }
 
     // 1. Apply exact target macro-op fusion across adjacent instruction pairs.
     let mut fused_zero_edge = [false; FACILE_MAX_INSTS];
     let mut i = 0usize;
     while i + 1 < n {
-        let a = ops[i];
-        let b = ops[i + 1];
-        if target.fuses_cmp_br && ((is_cmp_br_fusible(&a) && is_flag_cond_branch(&b)) || is_cbz_pair(&a, &b)) {
-            infos[i].port_mask = clamp_port_mask(PORT_INT_BR, active_ports);
-            infos[i + 1].decode_uops = 0;
-            infos[i + 1].issue_uops = 0;
-            infos[i + 1].port_uops = 0;
-            infos[i + 1].port_mask = 0;
-            infos[i + 1].lat = 0;
-            fused_zero_edge[i + 1] = true;
-            i += 2;
+        let a = ops.get(i).copied()?;
+        let b = ops.get(i + 1).copied()?;
+        let branch = target.fuses_cmp_br
+            && ((is_cmp_br_fusible(&a) && is_flag_cond_branch(&b)) || is_cbz_pair(&a, &b));
+        if branch || (target.fuses_adrp_add && is_adrp_add_pair(&a, &b)) {
+            if branch {
+                infos.get_mut(i)?.port_mask = clamp_port_mask(PORT_INT_BR, active_ports);
+            }
+            let second = infos.get_mut(i + 1)?;
+            second.decode_uops = 0;
+            second.issue_uops = 0;
+            second.port_uops = 0;
+            second.port_mask = 0;
+            second.lat = 0;
+        } else if target.fuses_adrp_add && is_adrp_ldr_pair(&a, &b) {
+            let first = infos.get_mut(i)?;
+            first.port_uops = 0;
+            first.port_mask = 0;
+            infos.get_mut(i + 1)?.decode_uops = 0;
+        } else {
+            i += 1;
             continue;
         }
-        if target.fuses_adrp_add && is_adrp_add_pair(&a, &b) {
-            infos[i + 1].decode_uops = 0;
-            infos[i + 1].issue_uops = 0;
-            infos[i + 1].port_uops = 0;
-            infos[i + 1].port_mask = 0;
-            infos[i + 1].lat = 0;
-            fused_zero_edge[i + 1] = true;
-            i += 2;
-            continue;
-        }
-        if target.fuses_adrp_add && is_adrp_ldr_pair(&a, &b) {
-            infos[i].port_uops = 0;
-            infos[i].port_mask = 0;
-            infos[i + 1].decode_uops = 0;
-            fused_zero_edge[i + 1] = true;
-            i += 2;
-            continue;
-        }
-        i += 1;
+        *fused_zero_edge.get_mut(i + 1)? = true;
+        i += 2;
     }
 
     // 2. Accumulate frontend, issue, code bytes, and Hall port-mask histograms.
@@ -1005,7 +1511,8 @@ fn analyze_indexed_ops(
         code_bytes = code_bytes.saturating_add(u32::from(ci.code_bytes));
         if ci.port_uops > 0 && ci.port_mask != 0 {
             let m = usize::from(ci.port_mask) & (NUM_PORT_SUBSETS - 1);
-            uops_by_mask[m] = uops_by_mask[m].saturating_add(u32::from(ci.port_uops));
+            let bucket = uops_by_mask.get_mut(m)?;
+            *bucket = bucket.saturating_add(u32::from(ci.port_uops));
         }
     }
 
@@ -1016,20 +1523,121 @@ fn analyze_indexed_ops(
     // 3. Build intra-iteration (`d = 0`) register RAW and `staticdeps` store->load forwarding DAGs.
     let mut d0_reg_succs = [0u128; FACILE_MAX_INSTS];
     let mut d0_mem_succs = [0u128; FACILE_MAX_INSTS];
+    let mut d1_mem_succs = [0u128; FACILE_MAX_INSTS];
     let mut last_gpr_def = [None::<usize>; 32];
     let mut last_fp_def = [None::<usize>; 32];
     let mut last_flag_def: Option<usize> = None;
 
+    // Parallel copies bypass the four-use/three-def RegEffects limit. Size
+    // the sweep for both operands of every pair, including repeated sources.
+    let capacity = infos.get(..n)?.iter().zip(ops.get(..n)?).map(|(ci, &op)| {
+        ci.regs.vreg_uses_slice().len() + ci.regs.vreg_defs_slice().len()
+            + 2 * copy_operands(func, op).len()
+    }).sum::<usize>();
+    let mut stack_events = [(0u32, 0u8, false); 7 * FACILE_MAX_INSTS];
+    let overflow_len = if capacity > stack_events.len() { capacity } else { 0 };
+    let mut overflow = LinearGuard::new(
+        BrandedVec::from_elem_in(alloc, (0u32, 0u8, false), overflow_len),
+        |v| v.free(alloc),
+    );
+    let events = if overflow_len == 0 {
+        stack_events.get_mut(..capacity)?
+    } else {
+        overflow.as_mut_slice()
+    };
+    let mut count = 0usize;
+    for (i, ci) in infos.iter_mut().take(n).enumerate() {
+        let Ok(pos) = u8::try_from(i) else { return None }; // At most 128 instructions per window.
+        for &id in ci.regs.vreg_uses_slice() {
+            *events.get_mut(count)? = (id, pos, false);
+            count += 1;
+        }
+        for &id in ci.regs.vreg_defs_slice() {
+            *events.get_mut(count)? = (id, pos, true);
+            count += 1;
+        }
+        for &(dst, src) in copy_operands(func, ops.get(i).copied()?) {
+            for (reg, def) in [(src, false), (dst, true)] {
+                let (gpr, fp) = if def {
+                    (&mut ci.regs.phys_gpr_defs, &mut ci.regs.phys_fp_defs)
+                } else {
+                    (&mut ci.regs.phys_gpr_uses, &mut ci.regs.phys_fp_uses)
+                };
+                match reg {
+                    MReg::V(v) => {
+                        *events.get_mut(count)? = (v.0, pos, def);
+                        count += 1;
+                    }
+                    MReg::P(PReg::Gpr(r)) if r <= 30 => *gpr |= 1u32 << r,
+                    MReg::P(PReg::V(r)) if r <= 31 => *fp |= 1u32 << r,
+                    MReg::P(PReg::Sp) => *gpr |= 1u32 << 31,
+                    MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Nzcv | PReg::Xzr) => {}
+                }
+            }
+        }
+    }
+    // Sorting uses before defs makes simultaneous swaps read the old values.
+    let events = events.get_mut(..count)?;
+    events.sort_unstable();
+    // Bound each later latch lookup to two events per instruction, even
+    // when a copy broadcasts one source to thousands of destinations.
+    let mut unique = 0usize;
+    for i in 0..count {
+        if unique == 0 || events.get(i).copied()? != events.get(unique - 1).copied()? {
+            *events.get_mut(unique)? = events.get(i).copied()?;
+            unique += 1;
+        }
+    }
+    let events = events.get(..unique)?;
+    let mut pressure_delta = [0i32; FACILE_MAX_INSTS + 1];
+    let mut cursor = 0usize;
+    while cursor < events.len() {
+        let id = events.get(cursor).copied()?.0;
+        let upward = !events.get(cursor).copied()?.2;
+        let mut last_def = None::<usize>;
+        let mut next = 0usize;
+        let mut unconsumed = false;
+        while cursor < events.len() && events.get(cursor).copied()?.0 == id {
+            let (_, pos, def) = events.get(cursor).copied()?;
+            let v = usize::from(pos);
+            if def {
+                last_def = Some(v);
+            } else if let Some(u) = last_def {
+                *d0_reg_succs.get_mut(u)? |= 1u128 << v;
+            }
+            // A use extends liveness back to the previous event. A def
+            // starts a new interval. Count a read-modify-write only once.
+            if next <= v {
+                *pressure_delta.get_mut(if def { v } else { next })? += 1;
+                *pressure_delta.get_mut(v + 1)? -= 1;
+            }
+            next = v + 1;
+            unconsumed = def;
+            cursor += 1;
+        }
+        if unconsumed || (is_loop && upward) {
+            *pressure_delta.get_mut(next)? += 1;
+            *pressure_delta.get_mut(n)? -= 1;
+        }
+    }
+    let mut virtual_pressure = [0u32; FACILE_MAX_INSTS];
+    let mut live = 0u32;
+    for i in 0..n {
+        live = live.saturating_add_signed(pressure_delta.get(i).copied()?);
+        *virtual_pressure.get_mut(i)? = live;
+    }
+
+    let has_store = infos.get(..n)?.iter().any(|ci| ci.mem.is_store);
     for v in 0..n {
-        let iv = infos[v];
+        let iv = infos.get(v).copied()?;
 
         // Physical GPR RAW edges from most recent defs.
         let mut g_uses = iv.regs.phys_gpr_uses;
         while g_uses != 0 {
             let r = to_idx_u32(g_uses.trailing_zeros());
             g_uses &= g_uses - 1;
-            if let Some(u) = last_gpr_def[r] {
-                d0_reg_succs[u] |= 1u128 << v;
+            if let Some(u) = last_gpr_def.get(r).copied()? {
+                *d0_reg_succs.get_mut(u)? |= 1u128 << v;
             }
         }
         // Physical FP/SIMD RAW edges from most recent defs.
@@ -1037,38 +1645,45 @@ fn analyze_indexed_ops(
         while f_uses != 0 {
             let r = to_idx_u32(f_uses.trailing_zeros());
             f_uses &= f_uses - 1;
-            if let Some(u) = last_fp_def[r] {
-                d0_reg_succs[u] |= 1u128 << v;
+            if let Some(u) = last_fp_def.get(r).copied()? {
+                *d0_reg_succs.get_mut(u)? |= 1u128 << v;
             }
         }
         // Architectural flag RAW edge.
-        if iv.regs.reads_flags
-            && let Some(u) = last_flag_def
-        {
-            d0_reg_succs[u] |= 1u128 << v;
-        }
-        // Virtual register RAW edges (scan backward for most recent def of each used VReg).
-        for &vu in iv.regs.vreg_uses_slice() {
-            for u in (0..v).rev() {
-                let defs = infos[u].regs.vreg_defs_slice();
-                if defs.contains(&vu) {
-                    d0_reg_succs[u] |= 1u128 << v;
-                    break;
-                }
+        if iv.regs.reads_flags {
+            if let Some(u) = last_flag_def {
+                *d0_reg_succs.get_mut(u)? |= 1u128 << v;
             }
         }
-        // `staticdeps` intra-iteration store->load forwarding edges.
-        if iv.mem.is_load {
-            for u in (0..v).rev() {
-                if mem_may_forward_same_iter(infos[u].mem, iv.mem) {
-                    d0_mem_succs[u] |= 1u128 << v;
-                    if infos[u].mem.base == iv.mem.base
-                        && infos[u].mem.off.is_some()
-                        && infos[u].mem.off == iv.mem.off
-                        && infos[u].mem.bytes >= iv.mem.bytes
-                    {
-                        break;
+        // Scan only the intervening updates, including the wraparound
+        // for a previous-iteration store. A changed or unrelated base
+        // cannot prove disjointness, even for distinct physical registers.
+        if has_store && iv.mem.is_load {
+            let mut delta = Some(0i64);
+            let steps = if is_loop { v + n } else { v };
+            for step in 0..steps {
+                let u = if step < v { v - 1 - step } else { n - 1 - (step - v) };
+                let ci = infos.get(u).copied()?;
+                if let Some(base) = iv.mem.base {
+                    if matches!(ops.get(u).copied()?, MOp::ParallelCopy { .. }) && matches!(base, MReg::V(_)) {
+                        delta = None;
                     }
+                    delta = delta.and_then(|d| base_delta(ci, base, d));
+                }
+                if !ci.mem.is_store {
+                    continue;
+                }
+                if ci.mem.base == iv.mem.base {
+                    if let (Some(so), Some(lo), Some(d)) = (ci.mem.off, iv.mem.off, delta) {
+                        if !intervals_overlap(i64::from(so), ci.mem.bytes, i64::from(lo) + d, iv.mem.bytes) {
+                            continue;
+                        }
+                    }
+                }
+                if step < v {
+                    *d0_mem_succs.get_mut(u)? |= 1u128 << v;
+                } else {
+                    *d1_mem_succs.get_mut(u)? |= 1u128 << v;
                 }
             }
         }
@@ -1078,13 +1693,13 @@ fn analyze_indexed_ops(
         while g_defs != 0 {
             let r = to_idx_u32(g_defs.trailing_zeros());
             g_defs &= g_defs - 1;
-            last_gpr_def[r] = Some(v);
+            *last_gpr_def.get_mut(r)? = Some(v);
         }
         let mut f_defs = iv.regs.phys_fp_defs;
         while f_defs != 0 {
             let r = to_idx_u32(f_defs.trailing_zeros());
             f_defs &= f_defs - 1;
-            last_fp_def[r] = Some(v);
+            *last_fp_def.get_mut(r)? = Some(v);
         }
         if iv.regs.writes_flags {
             last_flag_def = Some(v);
@@ -1092,271 +1707,230 @@ fn analyze_indexed_ops(
     }
 
     // 4. Compute intra-iteration critical path `L_crit` (including intra-iteration forwarding).
-    let fwd_lat = i32::from(target.store_to_load_fwd_latency.max(1));
-    let mut crit_start = [0i32; FACILE_MAX_INSTS];
-    let mut l_crit_cycles = 0i32;
+    let fwd_lat = target.store_to_load_fwd_latency.max(1);
+    let mut crit_start = [0u32; FACILE_MAX_INSTS];
+    let mut l_crit_cycles = 0u32;
     for u in 0..n {
-        let u_start = crit_start[u];
-        let u_lat = i32::from(infos[u].lat);
+        let u_start = crit_start.get(u).copied()?;
+        let u_lat = u32::from(infos.get(u).copied()?.lat);
         let u_done = u_start.saturating_add(u_lat);
         if u_done > l_crit_cycles {
             l_crit_cycles = u_done;
         }
 
-        let mut rmask = d0_reg_succs[u];
+        let mut rmask = d0_reg_succs.get(u).copied()?;
         while rmask != 0 {
             let v = to_idx_u32(rmask.trailing_zeros());
             rmask &= rmask - 1;
-            let edge_w = if v == u + 1 && fused_zero_edge[v] { 0 } else { u_lat };
+            let edge_w = if v == u + 1 && fused_zero_edge.get(v).copied()? { 0 } else { u_lat };
             let cand = u_start.saturating_add(edge_w);
-            if cand > crit_start[v] {
-                crit_start[v] = cand;
-            }
+            let best = crit_start.get_mut(v)?;
+            *best = (*best).max(cand);
         }
-        let mut mmask = d0_mem_succs[u];
+        let mut mmask = d0_mem_succs.get(u).copied()?;
         while mmask != 0 {
             let v = to_idx_u32(mmask.trailing_zeros());
             mmask &= mmask - 1;
-            let cand = u_start.saturating_add(fwd_lat);
-            if cand > crit_start[v] {
-                crit_start[v] = cand;
-            }
+            let cand = u_start.saturating_add(u32::from(fwd_lat));
+            let best = crit_start.get_mut(v)?;
+            *best = (*best).max(cand);
         }
     }
-    let l_crit_millicycles = u32::try_from(l_crit_cycles)
-        .unwrap_or(0)
-        .saturating_mul(1000);
+    // At most 128 byte-sized latencies plus one forwarding delay.
+    let l_crit_millicycles = l_crit_cycles * 1000;
 
     // 5. Loop-carried (`d = 1`) recurrence & `staticdeps` memory-carried Karp `RecMII`.
     let mut rec_mii_reg_mc = 0u32;
     let mut rec_mii_all_mc = 0u32;
 
     if is_loop {
-        let mut back_edges = [BackEdge { from: 0, to: 0, lat: 0, is_mem: false }; FACILE_MAX_INSTS * 2];
-        let mut n_back = 0usize;
-        let mut push_back = |from: usize, to: usize, lat: u8, is_mem: bool| {
-            if n_back < back_edges.len() {
-                back_edges[n_back] = BackEdge {
-                    from: u8::try_from(from).unwrap_or(0),
-                    to: u8::try_from(to).unwrap_or(0),
-                    lat,
-                    is_mem,
-                };
-                n_back += 1;
-            }
-        };
+        let mut d1_reg_succs = [0u128; FACILE_MAX_INSTS];
 
         // 5a. Upward-exposed GPR & FP reads connect from the block's last def (`d = 1`).
         let mut killed_gpr = 0u32;
         let mut killed_fp = 0u32;
+        let mut killed_flags = false;
         for v in 0..n {
-            let iv = infos[v];
-            let mut g_up = (iv.regs.phys_gpr_uses & 0x7fff_ffff) & !killed_gpr;
+            let iv = infos.get(v).copied()?;
+            let mut g_up = iv.regs.phys_gpr_uses & !killed_gpr;
             while g_up != 0 {
                 let r = to_idx_u32(g_up.trailing_zeros());
                 g_up &= g_up - 1;
-                if let Some(u) = last_gpr_def[r] {
-                    push_back(u, v, infos[u].lat.max(1), false);
+                if let Some(u) = last_gpr_def.get(r).copied()? {
+                    *d1_reg_succs.get_mut(u)? |= 1u128 << v;
                 }
             }
             let mut f_up = iv.regs.phys_fp_uses & !killed_fp;
             while f_up != 0 {
                 let r = to_idx_u32(f_up.trailing_zeros());
                 f_up &= f_up - 1;
-                if let Some(u) = last_fp_def[r] {
-                    push_back(u, v, infos[u].lat.max(1), false);
+                if let Some(u) = last_fp_def.get(r).copied()? {
+                    *d1_reg_succs.get_mut(u)? |= 1u128 << v;
                 }
             }
-            killed_gpr |= iv.regs.phys_gpr_defs & 0x7fff_ffff;
+            if iv.regs.reads_flags && !killed_flags {
+                if let Some(u) = last_flag_def {
+                    *d1_reg_succs.get_mut(u)? |= 1u128 << v;
+                }
+            }
+            killed_flags |= iv.regs.writes_flags;
+            killed_gpr |= iv.regs.phys_gpr_defs;
             killed_fp |= iv.regs.phys_fp_defs;
         }
 
         // 5b. SSA latch `ParallelCopy` backedges (`(dst, src)` feeds upward-exposed `dst` reads).
         for (p_idx, &op) in ops.iter().enumerate().take(n) {
-            if let MOp::ParallelCopy { start, len } = op {
-                let cs = to_idx_u32(start);
-                let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                for &(dst, src) in func.copy_pairs.get(cs..ce).unwrap_or(&[]) {
-                    if let (MReg::V(vd), MReg::V(vs)) = (dst, src) {
-                        let mut producer = None;
-                        for u in (0..p_idx).rev() {
-                            let defs = infos[u].regs.vreg_defs_slice();
-                            if defs.contains(&vs.0) {
-                                producer = Some(u);
+            for &(dst, src) in copy_operands(func, op) {
+                if let (MReg::V(vd), MReg::V(vs)) = (dst, src) {
+                    let end = events.partition_point(|&(id, pos, _)| {
+                        id < vs.0 || (id == vs.0 && usize::from(pos) < p_idx)
+                    });
+                    let producer = events.get(..end)?.iter().rev()
+                        .take_while(|event| event.0 == vs.0)
+                        .find(|event| event.2);
+                    if let Some(&(_, pos, _)) = producer {
+                        let u = usize::from(pos);
+                        let start = events.partition_point(|event| event.0 < vd.0);
+                        for &(id, use_pos, def) in events.get(start..)? {
+                            if id != vd.0 || def {
                                 break;
                             }
-                        }
-                        if let Some(u) = producer {
-                            for (v, iv) in infos.iter().enumerate().take(n) {
-                                let uses = iv.regs.vreg_uses_slice();
-                                if uses.contains(&vd.0) {
-                                    push_back(u, v, infos[u].lat.max(1), false);
-                                }
-                            }
+                            *d1_reg_succs.get_mut(u)? |= 1u128 << use_pos;
                         }
                     }
                 }
             }
         }
 
-        // 5c. Compute per-base net constant stride across the loop body for `staticdeps`.
-        let mut stride_regs = [MReg::XZR; 16];
-        let mut stride_vals = [0i64; 16];
-        let mut stride_valid = [false; 16];
-        let mut n_strides = 0usize;
-        for ci in infos.iter().take(n) {
-            if let Some((reg, delta)) = ci.stride_update {
-                let mut found = None;
-                for (s, &sr) in stride_regs.iter().enumerate().take(n_strides) {
-                    if sr == reg {
-                        found = Some(s);
-                        break;
-                    }
-                }
-                if let Some(s) = found {
-                    stride_vals[s] = stride_vals[s].saturating_add(i64::from(delta));
-                } else if n_strides < stride_regs.len() {
-                    stride_regs[n_strides] = reg;
-                    stride_vals[n_strides] = i64::from(delta);
-                    stride_valid[n_strides] = true;
-                    n_strides += 1;
-                }
-            }
-        }
-        // Invalidate any tracked stride register overwritten by a non-constant instruction.
-        for ci in infos.iter().take(n) {
-            for s in 0..n_strides {
-                if !stride_valid[s] {
-                    continue;
-                }
-                let reg = stride_regs[s];
-                let writes_reg = match reg {
-                    MReg::P(PReg::Gpr(r)) if r <= 30 => (ci.regs.phys_gpr_defs & (1u32 << r)) != 0,
-                    MReg::V(v) => ci.regs.vreg_defs_slice()
-                        .contains(&v.0),
-                    _ => false,
-                };
-                if writes_reg && ci.stride_update.is_none_or(|(sr, _)| sr != reg) {
-                    stride_valid[s] = false;
-                }
-            }
-        }
-
-        // 5d. `staticdeps` loop-carried (`d = 1`) store->load forwarding edges.
+        // 5c. Keep all previous-iteration memory edges as bitsets.
+        // A large memory graph must not crowd out a tractable register graph.
+        let mut reg_targets = 0u128;
+        let mut mem_targets = 0u128;
         for u in 0..n {
-            if !infos[u].mem.is_store {
-                continue;
-            }
-            let base_stride = infos[u].mem.base.and_then(|base| {
-                for s in 0..n_strides {
-                    if stride_regs[s] == base {
-                        return if stride_valid[s] { Some(stride_vals[s]) } else { None };
-                    }
-                }
-                Some(0i64)
-            });
-            for v in 0..n {
-                if !infos[v].mem.is_load {
-                    continue;
-                }
-                if mem_may_forward_next_iter(infos[u].mem, infos[v].mem, base_stride) {
-                    push_back(u, v, target.store_to_load_fwd_latency.max(1), true);
+            reg_targets |= d1_reg_succs.get(u).copied()?;
+            mem_targets |= d1_mem_succs.get(u).copied()?;
+        }
+        let all_targets = reg_targets | mem_targets;
+        let exact_all = to_idx_u32(all_targets.count_ones()) <= MAX_REC_NODES;
+        let exact_reg = to_idx_u32(reg_targets.count_ones()) <= MAX_REC_NODES;
+        let mut targets = if exact_all { all_targets } else { reg_targets };
+        if !exact_reg {
+            // A register-only backedge costs its producer's latency (at least one).
+            for u in 0..n {
+                if d1_reg_succs.get(u).copied()? != 0 {
+                    let path = crit_start.get(u).copied()? + u32::from(infos.get(u).copied()?.lat.max(1));
+                    rec_mii_reg_mc = rec_mii_reg_mc.max(path * 1000);
                 }
             }
         }
-
-        // 5e. Condense `d = 0` DAG paths onto `V_back` (`m <= MAX_REC_NODES`) and run Karp twice
-        //     (register-only vs. register + `staticdeps` memory-carried).
+        if !exact_all {
+            // Only charge forwarding latency to a graph with memory edges.
+            if mem_targets == 0 && d0_mem_succs.get(..n)?.iter().all(|&mask| mask == 0) {
+                rec_mii_all_mc = rec_mii_reg_mc;
+            } else {
+                rec_mii_all_mc = rec_mii_reg_mc.max((l_crit_cycles + u32::from(fwd_lat)) * 1000);
+            }
+        }
         let mut rec_nodes = [0usize; MAX_REC_NODES];
         let mut inst_to_node = [u8::MAX; FACILE_MAX_INSTS];
         let mut m = 0usize;
-        for be in back_edges.iter().take(n_back) {
-            let tgt = usize::from(be.to);
-            if inst_to_node[tgt] == u8::MAX && m < MAX_REC_NODES {
-                inst_to_node[tgt] = u8::try_from(m).unwrap_or(u8::MAX);
-                rec_nodes[m] = tgt;
-                m += 1;
-            }
+        while exact_reg && targets != 0 {
+            let tgt = to_idx_u32(targets.trailing_zeros());
+            targets &= targets - 1;
+            let Ok(node) = u8::try_from(m) else { return None };
+            *inst_to_node.get_mut(tgt)? = node;
+            *rec_nodes.get_mut(m)? = tgt;
+            m += 1;
         }
 
         if m > 0 {
+            let fwd_lat = i32::from(fwd_lat);
             let mut adj_reg = [[-1i32; MAX_REC_NODES]; MAX_REC_NODES];
             let mut adj_all = [[-1i32; MAX_REC_NODES]; MAX_REC_NODES];
 
             for src_node in 0..m {
-                let start_inst = rec_nodes[src_node];
+                let start_inst = rec_nodes.get(src_node).copied()?;
                 let mut dist_reg = [-1i32; FACILE_MAX_INSTS];
                 let mut dist_all = [-1i32; FACILE_MAX_INSTS];
-                dist_reg[start_inst] = 0;
-                dist_all[start_inst] = 0;
+                *dist_reg.get_mut(start_inst)? = 0;
+                if exact_all {
+                    *dist_all.get_mut(start_inst)? = 0;
+                }
 
                 for u in start_inst..n {
-                    let dr = dist_reg[u];
-                    let da = dist_all[u];
+                    let dr = dist_reg.get(u).copied()?;
+                    let da = dist_all.get(u).copied()?;
                     if dr < 0 && da < 0 {
                         continue;
                     }
-                    let u_lat = i32::from(infos[u].lat);
-                    let mut rmask = d0_reg_succs[u];
+                    let u_lat = i32::from(infos.get(u).copied()?.lat);
+                    let mut rmask = d0_reg_succs.get(u).copied()?;
                     while rmask != 0 {
                         let v = to_idx_u32(rmask.trailing_zeros());
                         rmask &= rmask - 1;
-                        let edge_w = if v == u + 1 && fused_zero_edge[v] { 0 } else { u_lat };
+                        let edge_w = if v == u + 1 && fused_zero_edge.get(v).copied()? { 0 } else { u_lat };
                         if dr >= 0 {
                             let cand = dr.saturating_add(edge_w);
-                            if cand > dist_reg[v] {
-                                dist_reg[v] = cand;
-                            }
+                            let best = dist_reg.get_mut(v)?;
+                            *best = (*best).max(cand);
                         }
                         if da >= 0 {
                             let cand = da.saturating_add(edge_w);
-                            if cand > dist_all[v] {
-                                dist_all[v] = cand;
-                            }
+                            let best = dist_all.get_mut(v)?;
+                            *best = (*best).max(cand);
                         }
                     }
                     if da >= 0 {
-                        let mut mmask = d0_mem_succs[u];
+                        let mut mmask = d0_mem_succs.get(u).copied()?;
                         while mmask != 0 {
                             let v = to_idx_u32(mmask.trailing_zeros());
                             mmask &= mmask - 1;
                             let cand = da.saturating_add(fwd_lat);
-                            if cand > dist_all[v] {
-                                dist_all[v] = cand;
-                            }
+                            let best = dist_all.get_mut(v)?;
+                            *best = (*best).max(cand);
                         }
                     }
                 }
 
-                for be in back_edges.iter().take(n_back) {
-                    let from = usize::from(be.from);
-                    let to = usize::from(be.to);
-                    let dst_node = usize::from(inst_to_node[to]);
-                    if dst_node >= m {
-                        continue;
+                for from in 0..n {
+                    let mut mask = d1_reg_succs.get(from).copied()?;
+                    if exact_all {
+                        mask |= d1_mem_succs.get(from).copied()?;
                     }
-                    let bl = i32::from(be.lat);
-                    if !be.is_mem && dist_reg[from] >= 0 {
-                        let total = dist_reg[from].saturating_add(bl);
-                        if total > adj_reg[src_node][dst_node] {
-                            adj_reg[src_node][dst_node] = total;
+                    while mask != 0 {
+                        let to = to_idx_u32(mask.trailing_zeros());
+                        mask &= mask - 1;
+                        let dst = usize::from(inst_to_node.get(to).copied()?);
+                        let bit = 1u128 << to;
+                        let mut lat = 0i32;
+                        if d1_reg_succs.get(from).copied()? & bit != 0 {
+                            lat = i32::from(infos.get(from).copied()?.lat.max(1));
+                            if dist_reg.get(from).copied()? >= 0 {
+                                let edge = adj_reg.get_mut(src_node)?.get_mut(dst)?;
+                                *edge = (*edge).max(dist_reg.get(from).copied()? + lat);
+                            }
                         }
-                    }
-                    if dist_all[from] >= 0 {
-                        let total = dist_all[from].saturating_add(bl);
-                        if total > adj_all[src_node][dst_node] {
-                            adj_all[src_node][dst_node] = total;
+                        if d1_mem_succs.get(from).copied()? & bit != 0 {
+                            lat = lat.max(fwd_lat);
+                        }
+                        if dist_all.get(from).copied()? >= 0 {
+                            let edge = adj_all.get_mut(src_node)?.get_mut(dst)?;
+                            *edge = (*edge).max(dist_all.get(from).copied()? + lat);
                         }
                     }
                 }
             }
 
-            rec_mii_reg_mc = karp_max_cycle_mean_mc(&adj_reg, m);
-            rec_mii_all_mc = karp_max_cycle_mean_mc(&adj_all, m);
+            rec_mii_reg_mc = karp_max_cycle_mean_mc(&adj_reg, m)?;
+            if exact_all {
+                rec_mii_all_mc = karp_max_cycle_mean_mc(&adj_all, m)?;
+            } else {
+                rec_mii_all_mc = rec_mii_all_mc.max(rec_mii_reg_mc);
+            }
         }
     }
 
-    let peak_regs = compute_peak_regs(&infos, n, is_loop);
+    let peak_regs = compute_peak_regs(&infos, n, is_loop, &virtual_pressure);
     let rec_mii_mc = if is_loop { rec_mii_all_mc } else { 0 };
     let t_loop_millicycles = fe_mc.max(issue_mc).max(ports_mc).max(rec_mii_mc);
 
@@ -1376,14 +1950,14 @@ fn analyze_indexed_ops(
         FacileBottleneck::Frontend
     };
 
-    FacileCostVector {
+    Some(FacileCostVector {
         t_loop_millicycles,
         l_crit_millicycles,
         fused_uops,
         peak_regs,
         code_bytes,
         binding_bottleneck,
-    }
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -1392,8 +1966,8 @@ fn analyze_indexed_ops(
 
 /// Analyzes basic block `block` of `func` with the analytical `Facile` + `staticdeps` cost model.
 ///
-/// Caps analysis cleanly at [`FACILE_MAX_INSTS`] (`128`) instructions so cost evaluation stays
-/// strictly `O(1)` bounded and stack-only.
+/// Caps analysis at [`FACILE_MAX_INSTS`] (`128`) instructions. Parallel copies also
+/// require visiting their side-table entries.
 pub fn analyze_mfunc_block(
     func: &MFunc<'_>,
     block: MBlock,
@@ -1439,18 +2013,19 @@ pub fn analyze_window_with_order(
     let body_len = order.len().min(max_body);
     let mut indices = [0usize; FACILE_MAX_INSTS];
     let mut count = 0usize;
+    let mut slots = indices.iter_mut();
 
     for &local in order.iter().take(body_len) {
         let g = w_start.saturating_add(local);
-        if g < n_ops {
-            indices[count] = g;
+        if g < n_ops && let Some(slot) = slots.next() {
+            *slot = g;
             count += 1;
         }
     }
     if include_tail_branch {
         let tail = w_start.saturating_add(order.len());
-        if tail < n_ops && count < FACILE_MAX_INSTS {
-            indices[count] = tail;
+        if tail < n_ops && let Some(slot) = slots.next() {
+            *slot = tail;
             count += 1;
         }
     }

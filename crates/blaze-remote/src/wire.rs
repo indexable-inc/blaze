@@ -1,5 +1,4 @@
-//! Little-endian fields of the bucket's objects. Every decoder checks an object's whole length
-//! before it reads a field, so these index without a further check.
+//! Little-endian fields of the bucket's objects. Missing or incomplete fields return `None`.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -11,30 +10,39 @@ use blaze_own::Vec;
 
 use crate::trust::Why;
 
-pub(crate) fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+pub(crate) fn field<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    let source = bytes.get(at..)?.get(..N)?;
+    let mut field = [0; N];
+    field.copy_from_slice(source);
+    Some(field)
 }
 
-pub(crate) fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+pub(crate) fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    field(bytes, at).map(u32::from_le_bytes)
 }
 
-pub(crate) fn id_at(bytes: &[u8], at: usize) -> ContentId {
-    ContentId(bytes[at..at + 32].try_into().expect("32 bytes"))
+pub(crate) fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    field(bytes, at).map(u64::from_le_bytes)
 }
 
-pub(crate) fn key_at(bytes: &[u8], at: usize) -> [u8; 32] {
-    bytes[at..at + 32].try_into().expect("32 bytes")
+pub(crate) fn id_at(bytes: &[u8], at: usize) -> Option<ContentId> {
+    field(bytes, at).map(ContentId)
 }
 
-pub(crate) fn sig_at(bytes: &[u8], at: usize) -> [u8; 64] {
-    bytes[at..at + 64].try_into().expect("64 bytes")
+pub(crate) fn key_at(bytes: &[u8], at: usize) -> Option<[u8; 32]> {
+    field(bytes, at)
 }
 
+pub(crate) fn sig_at(bytes: &[u8], at: usize) -> Option<[u8; 64]> {
+    field(bytes, at)
+}
+
+#[cfg(feature = "sign")]
 pub(crate) fn put_u32<A: Allocator>(out: &mut Vec<u8, A>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "sign")]
 pub(crate) fn put_u64<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
@@ -53,19 +61,17 @@ pub struct Bounded<T, const MOST: usize, A: Allocator>(Vec<T, A>);
 impl<T, const MOST: usize, A: Allocator> Bounded<T, MOST, A> {
     /// `items`, or [`Why::TooMany`] when there are more than `MOST`.
     pub fn new(items: Vec<T, A>) -> Result<Bounded<T, MOST, A>, Why> {
-        if items.len() > MOST {
-            return Err(Why::TooMany { count: items.len() as u64, most: MOST as u64 });
-        }
-        Ok(Bounded(items))
+        let count = crate::wide(items.len());
+        Self::within_limit(items).ok_or(Why::TooMany { count, most: crate::wide(MOST) })
+    }
+
+    pub(crate) fn within_limit(items: Vec<T, A>) -> Option<Self> {
+        if items.len() <= MOST { Some(Bounded(items)) } else { None }
     }
 
     /// No items, in `alloc`.
     pub fn empty(alloc: A) -> Bounded<T, MOST, A> {
         Bounded(Vec::new_in(alloc))
-    }
-
-    pub fn into_vec(self) -> Vec<T, A> {
-        self.0
     }
 }
 

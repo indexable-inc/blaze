@@ -30,6 +30,7 @@
 //! and "test blaze-ladder: exit 0; 3 passed, 0 failed".
 
 
+use crate::test_assert::Must;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::program::run_entry::{RootStart, Unhosted};
@@ -84,10 +85,10 @@ fn names_of(implicit: Implicit) -> &'static Names<'static> {
 #[test]
 fn a_blaze_root_with_no_hosted_entry_is_refused_on_the_solved_front() {
     let names = names_of(BLAZE_NO_EXPANSION);
-    let start = RootStart::of_names(names).expect("the names hold crate 0");
+    let start = RootStart::of_names(names).must("the names hold crate 0");
     assert_eq!(start, RootStart::Hosted, "a blaze-edition root (bstd, neither `#![no_core]` nor `#![no_std]`) starts hosted");
     assert!(start.unexported().is_err(), "a hosted root that exports nothing has no other start");
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let sources = [SourceFile { path: "src/main.rs", text: ROOT }];
     match Front2Program::new(names, frame, &sources, blaze_own::Alloc::global()) {
         Err(e @ Front2Refusal::NoHostedStart) => {
@@ -107,10 +108,10 @@ fn a_blaze_root_with_no_hosted_entry_is_refused_on_the_solved_front() {
 fn a_rust_root_without_std_still_starts_at_main() {
     let rust = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2024), proc_macro: false, entry: false };
     let names = names_of(rust);
-    let start = RootStart::of_names(names).expect("the names hold crate 0");
+    let start = RootStart::of_names(names).must("the names hold crate 0");
     assert_eq!(start, RootStart::LangStart);
     assert_eq!(start.unexported(), Ok(Unhosted::LangStart));
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let sources = [SourceFile { path: "src/main.rs", text: ROOT }];
     let program = Front2Program::new(names, frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("a std-less Rust program is refused: {e}"));
     assert!(matches!(program.start(), Some(Entry2::Direct(_))), "a program that links no std starts at its `fn main`: {:?}", program.start());
@@ -121,23 +122,23 @@ fn a_rust_root_without_std_still_starts_at_main() {
 #[test]
 fn a_rust_root_with_std_starts_through_lang_start() {
     let text = "fn main() {}\n";
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let place = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(place.clone())).unwrap_or_else(|e| panic!("the toolchain at {place}: {e}"));
     let files = [("/hello/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "hello", dir: "/hello/", root: "/hello/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names: Names<'_> = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let start = RootStart::of_names(&names).expect("the names hold crate 0");
+    let start = RootStart::of_names(&names).must("the names hold crate 0");
     assert_eq!(start, RootStart::LangStart, "an edition-2024 root with std");
     assert_eq!(start.unexported(), Ok(Unhosted::LangStart));
     let linked = linked_lang_start(&names, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the start rule: {e}"));
-    let lib = linked.expect("a program with std links `#[lang = \"start\"]`");
-    let name = names.item_text(lib).and_then(|t| t.name).expect("lang_start has a name");
-    let krate = names.crate_of(lib).expect("lang_start is in a crate");
-    let module = names.module_of(lib).and_then(|m| names.krate(krate).path_of(m)).expect("lang_start's module");
+    let lib = linked.must("a program with std links `#[lang = \"start\"]`");
+    let name = names.item_text(lib).and_then(|t| t.name).must("lang_start has a name");
+    let krate = names.crate_of(lib).must("lang_start is in a crate");
+    let module = names.module_of(lib).and_then(|m| names.krate(krate).path_of(m)).must("lang_start's module");
     let path = format!("{module}::{name}");
     assert!(path.ends_with("rt::lang_start"), "the `#[lang = \"start\"]` item is `{path}`, not std's `rt::lang_start`");
 }

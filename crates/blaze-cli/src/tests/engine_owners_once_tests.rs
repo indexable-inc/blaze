@@ -9,7 +9,7 @@
 //! crate for itself, and the count rises to at least one a task.
 
 use super::engine_check_tests::{engine_opts, opts};
-use super::*;
+use super::{Io, Limits, SimWorld, write};
 
 use crate::engine_heads::{HeadJobs, ListingsPlant, UnitCounts};
 

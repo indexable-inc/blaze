@@ -32,67 +32,37 @@ pub fn parse(value: &[u8]) -> Result<Rgb, InvalidFormat> {
         return Err(InvalidFormat);
     }
 
-    if input[0] == b'#' {
-        let channels = |w: usize| -> Result<Rgb, InvalidFormat> {
-            Ok(Rgb {
-                r: from_hex(&input[1..1 + w])?,
-                g: from_hex(&input[1 + w..1 + 2 * w])?,
-                b: from_hex(&input[1 + 2 * w..1 + 3 * w])?,
-            })
-        };
-        return match input.len() {
-            4 => channels(1),
-            7 => channels(2),
-            10 => channels(3),
-            13 => channels(4),
-            _ => Err(InvalidFormat),
-        };
-    }
-
-    if let Some(rgb) = x11(input) {
-        return Ok(rgb);
-    }
-
-    match input.len() {
-        3 => {
-            return Ok(Rgb {
-                r: from_hex(&input[0..1])?,
-                g: from_hex(&input[1..2])?,
-                b: from_hex(&input[2..3])?,
-            });
+    let (digits, hash) = match input.strip_prefix(b"#") {
+        Some(digits) => (digits, true),
+        None => {
+            if let Some(rgb) = x11(input) {
+                return Ok(rgb);
+            }
+            (input, false)
         }
-        6 => {
-            return Ok(Rgb {
-                r: from_hex(&input[0..2])?,
-                g: from_hex(&input[2..4])?,
-                b: from_hex(&input[4..6])?,
-            });
+    };
+    if hash || matches!(digits.len(), 3 | 6) {
+        if !matches!(digits.len(), 3 | 6 | 9 | 12) {
+            return Err(InvalidFormat);
         }
-        _ => {}
+        let mut channels = digits.chunks_exact(digits.len() / 3);
+        return Ok(Rgb {
+            r: from_hex(channels.next().ok_or(InvalidFormat)?)?,
+            g: from_hex(channels.next().ok_or(InvalidFormat)?)?,
+            b: from_hex(channels.next().ok_or(InvalidFormat)?)?,
+        });
     }
 
-    if input.len() < b"rgb:a/a/a".len() || &input[0..3] != b"rgb" {
-        return Err(InvalidFormat);
-    }
-    let mut i = 3;
-    let intensity = input[i] == b'i';
-    if intensity {
-        i += 1;
-    }
-    if input[i] != b':' {
-        return Err(InvalidFormat);
-    }
-    i += 1;
-    let channel = |s: &[u8]| if intensity { from_intensity(s) } else { from_hex(s) };
-
-    let end = position(input, i, b'/').ok_or(InvalidFormat)?;
-    let r = channel(&input[i..end])?;
-    i = end + 1;
-    let end = position(input, i, b'/').ok_or(InvalidFormat)?;
-    let g = channel(&input[i..end])?;
-    i = end + 1;
-    let b = channel(&input[i..])?;
-    Ok(Rgb { r, g, b })
+    let (body, intensity) = match input.strip_prefix(b"rgbi:") {
+        Some(body) => (body, true),
+        None => (input.strip_prefix(b"rgb:").ok_or(InvalidFormat)?, false),
+    };
+    let mut parts = body.splitn(3, |&c| c == b'/');
+    let mut channel = || {
+        let s = parts.next().ok_or(InvalidFormat)?;
+        if intensity { from_intensity(s) } else { from_hex(s) }
+    };
+    Ok(Rgb { r: channel()?, g: channel()?, b: channel()? })
 }
 
 /// 1–4 hex digits, scaled from 4, 8, 12 or 16 bits to 8 (color.zig:613 `fromHex`).
@@ -108,36 +78,46 @@ fn from_hex(value: &[u8]) -> Result<u8, InvalidFormat> {
         _ => 0xFFFF,
     };
     // At most 0xFFFF * 255 / 1, so it fits; the quotient is at most 255.
-    u8::try_from(color * 255 / divisor).map_err(|_| InvalidFormat)
+    let Ok(channel) = u8::try_from(color * 255 / divisor) else { return Err(InvalidFormat) };
+    Ok(channel)
 }
 
 /// A float in 0.0–1.0, scaled to 0–255 and truncated (color.zig:596 `fromIntensity`).
 fn from_intensity(value: &[u8]) -> Result<u8, InvalidFormat> {
-    let s = core::str::from_utf8(value).map_err(|_| InvalidFormat)?;
-    let i: f64 = s.parse().map_err(|_| InvalidFormat)?;
+    let Ok(s) = core::str::from_utf8(value) else { return Err(InvalidFormat) };
+    let Ok(i) = s.parse::<f64>() else { return Err(InvalidFormat) };
     if i.is_nan() || !(0.0..=1.0).contains(&i) {
         return Err(InvalidFormat);
     }
-    // In 0.0..=255.0 after the check, so the cast truncates as Zig's @intFromFloat does.
-    Ok((i * 255.0) as u8)
-}
-
-fn position(s: &[u8], from: usize, b: u8) -> Option<usize> {
-    s.get(from..)?.iter().position(|&c| c == b).map(|p| p + from)
+    // Truncate only the fractional part, as Zig's @intFromFloat does.
+    let intensity = crate::kitty::num::trunc_u32(i * 255.0);
+    let Ok(channel) = u8::try_from(intensity) else { return Err(InvalidFormat) };
+    Ok(channel)
 }
 
 /// `std.mem.trim`: strip any of `set` from both ends.
 pub(crate) fn trim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
-    let start = s.iter().position(|c| !set.contains(c)).unwrap_or(s.len());
-    let end = s.iter().rposition(|c| !set.contains(c)).map_or(start, |e| e + 1);
-    &s[start..end]
+    let mut rest = s;
+    while let Some((first, tail)) = rest.split_first() {
+        if !set.contains(first) {
+            break;
+        }
+        rest = tail;
+    }
+    while let Some((last, head)) = rest.split_last() {
+        if !set.contains(last) {
+            break;
+        }
+        rest = head;
+    }
+    rest
 }
 
 /// Zig's `std.fmt.parseUnsigned(T, buf, base)` with `T`'s maximum as `max`: no sign, `_`
 /// between digits ignored (not first or last), `None` for an empty string, a bad digit or
 /// overflow.
 pub(crate) fn zig_parse_unsigned(buf: &[u8], base: u32, max: u64) -> Option<u64> {
-    if buf.is_empty() || buf[0] == b'_' || buf[buf.len() - 1] == b'_' {
+    if !(2..=36).contains(&base) || *buf.first()? == b'_' || *buf.last()? == b'_' {
         return None;
     }
     let mut acc: u64 = 0;
@@ -158,9 +138,9 @@ pub(crate) fn zig_parse_unsigned(buf: &[u8], base: u32, max: u64) -> Option<u64>
 /// [`zig_parse_unsigned`]. For an unsigned `T` (`min == 0`), `-0` is 0 and any other negative
 /// is an overflow.
 pub(crate) fn zig_parse_int(buf: &[u8], min: i64, max: i64) -> Option<i64> {
-    let (neg, digits) = match buf.first() {
-        Some(b'+') => (false, &buf[1..]),
-        Some(b'-') => (true, &buf[1..]),
+    let (neg, digits) = match buf {
+        [b'+', digits @ ..] => (false, digits),
+        [b'-', digits @ ..] => (true, digits),
         _ => (false, buf),
     };
     let bound = if neg { min.unsigned_abs() } else { max.unsigned_abs() };
@@ -177,10 +157,9 @@ pub(crate) fn zig_parse_int(buf: &[u8], min: i64, max: i64) -> Option<i64> {
 /// (`"medium spring green"` and `"MediumSpringGreen"` are both names; `"Forest Green"` is one
 /// because rgb.txt lists `forest green`).
 pub fn x11(name: &[u8]) -> Option<Rgb> {
-    X11.binary_search_by(|(n, ..)| cmp_lower(n, name)).ok().map(|i| {
-        let (_, r, g, b) = X11[i];
-        Rgb { r, g, b }
-    })
+    let Ok(i) = X11.binary_search_by(|(n, ..)| cmp_lower(n, name)) else { return None };
+    let &(_, r, g, b) = X11.get(i)?;
+    Some(Rgb { r, g, b })
 }
 
 /// `table` (already lower case) against `key` lowered.
@@ -220,35 +199,28 @@ pub type Palette = [Rgb; 256];
 pub const DEFAULT_PALETTE: Palette = default_palette();
 
 const fn default_palette() -> Palette {
-    let mut p = [Rgb { r: 0, g: 0, b: 0 }; 256];
-    let mut i = 0;
-    while i < 16 {
-        p[i] = BASE16[i];
-        i += 1;
-    }
     const fn level(v: u8) -> u8 {
         if v == 0 { 0 } else { v * 40 + 55 }
     }
-    let mut r = 0;
-    while r < 6 {
-        let mut g = 0;
-        while g < 6 {
-            let mut b = 0;
-            while b < 6 {
-                p[i] = rgb(level(r), level(g), level(b));
-                i += 1;
-                b += 1;
-            }
-            g += 1;
+    let mut p = [rgb(0, 0, 0); 256];
+    let mut slots: &mut [Rgb] = &mut p;
+    let mut named: &[Rgb] = &BASE16;
+    let mut n = 0u8;
+    while let Some((slot, rest)) = slots.split_first_mut() {
+        slots = rest;
+        if let Some((color, tail)) = named.split_first() {
+            *slot = *color;
+            named = tail;
+        } else {
+            // The 216 cube entries count blue fastest, then green, then red.
+            *slot = if n < 216 {
+                rgb(level(n / 36), level(n / 6 % 6), level(n % 6))
+            } else {
+                let v = (n - 216) * 10 + 8;
+                rgb(v, v, v)
+            };
+            n += 1;
         }
-        r += 1;
-    }
-    let mut k: u8 = 0;
-    while k < 24 {
-        let v = k * 10 + 8;
-        p[i] = rgb(v, v, v);
-        i += 1;
-        k += 1;
     }
     p
 }
@@ -258,14 +230,23 @@ const fn default_palette() -> Palette {
 pub struct PaletteMask([u64; 4]);
 
 impl PaletteMask {
+    fn word<T>([a, b, c, d]: [T; 4], i: u8) -> T {
+        match i {
+            0..=63 => a,
+            64..=127 => b,
+            128..=191 => c,
+            192..=255 => d,
+        }
+    }
+
     pub fn set(&mut self, i: u8) {
-        self.0[usize::from(i >> 6)] |= 1 << (i & 63);
+        *Self::word(self.0.each_mut(), i) |= 1 << (i & 63);
     }
     pub fn unset(&mut self, i: u8) {
-        self.0[usize::from(i >> 6)] &= !(1 << (i & 63));
+        *Self::word(self.0.each_mut(), i) &= !(1 << (i & 63));
     }
     pub fn is_set(&self, i: u8) -> bool {
-        self.0[usize::from(i >> 6)] & (1 << (i & 63)) != 0
+        Self::word(self.0, i) & (1 << (i & 63)) != 0
     }
     pub fn count(&self) -> u32 {
         self.0.iter().map(|w| w.count_ones()).sum()
@@ -299,13 +280,18 @@ impl DynamicPalette {
     }
 
     pub fn set(&mut self, i: u8, color: Rgb) {
-        self.current[usize::from(i)] = color;
-        self.mask.set(i);
+        if let Some(slot) = self.current.get_mut(usize::from(i)) {
+            *slot = color;
+            self.mask.set(i);
+        }
     }
 
     pub fn reset(&mut self, i: u8) {
-        self.current[usize::from(i)] = self.original[usize::from(i)];
-        self.mask.unset(i);
+        let index = usize::from(i);
+        if let (Some(slot), Some(original)) = (self.current.get_mut(index), self.original.get(index)) {
+            *slot = *original;
+            self.mask.unset(i);
+        }
     }
 
     pub fn reset_all(&mut self) {
@@ -328,8 +314,10 @@ impl DynamicPalette {
     pub fn change_default(&mut self, def: Palette) {
         self.original = def;
         let mut current = def;
-        for i in self.mask.iter() {
-            current[usize::from(i)] = self.current[usize::from(i)];
+        for i in self.mask.iter().map(usize::from) {
+            if let (Some(slot), Some(&color)) = (current.get_mut(i), self.current.get(i)) {
+                *slot = color;
+            }
         }
         self.current = current;
     }
@@ -392,7 +380,13 @@ impl Special {
 
     /// Its OSC 4 number: 256 + n.
     pub fn osc4(self) -> u16 {
-        256 + self as u16
+        match self {
+            Self::Bold => 256,
+            Self::Underline => 257,
+            Self::Blink => 258,
+            Self::Reverse => 259,
+            Self::Italic => 260,
+        }
     }
 }
 
@@ -427,7 +421,18 @@ impl Dynamic {
 
     /// Its OSC number, 10–19.
     pub fn code(self) -> u8 {
-        self as u8
+        match self {
+            Self::Foreground => 10,
+            Self::Background => 11,
+            Self::Cursor => 12,
+            Self::PointerForeground => 13,
+            Self::PointerBackground => 14,
+            Self::TektronixForeground => 15,
+            Self::TektronixBackground => 16,
+            Self::HighlightBackground => 17,
+            Self::TektronixCursor => 18,
+            Self::HighlightForeground => 19,
+        }
     }
 
     pub fn from_code(code: u8) -> Option<Dynamic> {
@@ -440,28 +445,21 @@ impl Dynamic {
     }
 }
 
-fn hex2(out: &mut [u8], v: u8) {
-    out[..2].copy_from_slice(&blaze_hex::byte(v));
-}
-
 /// `rgb:rr/gg/bb` (color.zig:519 `encodeRgb8`), what an OSC 21 reply carries.
 pub fn rgb8(c: Rgb) -> [u8; 12] {
-    let mut o = *b"rgb:00/00/00";
-    hex2(&mut o[4..6], c.r);
-    hex2(&mut o[7..9], c.g);
-    hex2(&mut o[10..12], c.b);
-    o
+    let [r, rr] = blaze_hex::byte(c.r);
+    let [g, gg] = blaze_hex::byte(c.g);
+    let [b, bb] = blaze_hex::byte(c.b);
+    [b'r', b'g', b'b', b':', r, rr, b'/', g, gg, b'/', b, bb]
 }
 
 /// `rgb:rrrr/gggg/bbbb`, each channel × 257 (color.zig:526 `encodeRgb16`), what an OSC 4 and
 /// OSC 10–12 reply carries.
 pub fn rgb16(c: Rgb) -> [u8; 18] {
-    let mut o = *b"rgb:0000/0000/0000";
-    for (at, v) in [(4, c.r), (9, c.g), (14, c.b)] {
-        hex2(&mut o[at..at + 2], v);
-        hex2(&mut o[at + 2..at + 4], v);
-    }
-    o
+    let [r, rr] = blaze_hex::byte(c.r);
+    let [g, gg] = blaze_hex::byte(c.g);
+    let [b, bb] = blaze_hex::byte(c.b);
+    [b'r', b'g', b'b', b':', r, rr, r, rr, b'/', g, gg, g, gg, b'/', b, bb, b, bb]
 }
 
 /// Every name in X11's rgb.txt (as ghostty ships it, src/terminal/res/rgb.txt, 782 names),
@@ -1547,6 +1545,7 @@ mod tests {
         assert_eq!(zig_parse_int(b"+", 0, 9), None);
         assert_eq!(zig_parse_unsigned(b"65_535", 10, 65535), Some(65535));
         assert_eq!(zig_parse_unsigned(b"65536", 10, 65535), None);
+        assert_eq!(zig_parse_unsigned(b"1", 37, 9), None);
         assert_eq!(zig_parse_unsigned(b"+0", 10, 9), None);
     }
 
@@ -1555,9 +1554,9 @@ mod tests {
     fn encode_round_trips() {
         blaze_sim::check(blaze_sim::Config::cases(300), |tape| {
             let v = c(
-                tape.int_in(0..=255, "r") as u8,
-                tape.int_in(0..=255, "g") as u8,
-                tape.int_in(0..=255, "b") as u8,
+                u8::try_from(tape.int_in(0..=255i32, "r")).expect("8-bit red"),
+                u8::try_from(tape.int_in(0..=255i32, "g")).expect("8-bit green"),
+                u8::try_from(tape.int_in(0..=255i32, "b")).expect("8-bit blue"),
             );
             assert_eq!(parse(&rgb16(v)), Ok(v));
             assert_eq!(parse(&rgb8(v)), Ok(v));

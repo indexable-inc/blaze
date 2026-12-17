@@ -46,9 +46,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let Expr::If { then, .. } = self.expr_c(cc, e)? else { return Err(malformed("an `if let` that is not an `if`")) };
         let dst = self.reg(cc, Kind::V);
         let fail = self.list(cc);
-        cc.tasks.push(C::IfLetEnd { e, dst, fail });
-        cc.tasks.push(C::Eval(then, Mode::Value));
-        cc.tasks.push(C::CondLink { e: cond, fail });
+        with alloc = self.alloc {
+            cc.tasks.try_push(C::IfLetEnd { e, dst, fail })?;
+            cc.tasks.try_push(C::Eval(then, Mode::Value))?;
+            cc.tasks.try_push(C::CondLink { e: cond, fail })?;
+        }
         Ok(())
     }
 
@@ -59,19 +61,40 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             C::CondLink { e, fail } => match self.expr_c(cc, e)? {
                 // Left before right: the right is pushed first, so it is taken after.
                 Expr::Binary { op: BinOp::And, lhs, rhs } => {
-                    cc.tasks.push(C::CondLink { e: rhs, fail });
-                    cc.tasks.push(C::CondLink { e: lhs, fail });
+                    with alloc = self.alloc {
+                        cc.tasks.try_push(C::CondLink { e: rhs, fail })?;
+                        cc.tasks.try_push(C::CondLink { e: lhs, fail })?;
+                    }
                 }
                 Expr::Let { pat, init } => {
                     // As a `match` scrutinee: a register local is matched through a copy unless
                     // the pattern binds by reference.
                     let mode = if !self.binds_by_ref(cc, pat) && self.reg_local(cc, init).is_some() { Mode::Value } else { Mode::Place };
-                    cc.tasks.push(C::CondLet { e, fail });
-                    cc.tasks.push(C::Eval(init, mode));
+                    with alloc = self.alloc {
+                        cc.tasks.try_push(C::CondLet { e, fail })?;
+                        cc.tasks.try_push(C::Eval(init, mode))?;
+                    }
                 }
-                _ => {
-                    cc.tasks.push(C::CondBool { e, fail });
-                    cc.tasks.push(C::Eval(e, Mode::Value));
+                Expr::Binary {
+                    op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                        | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                        | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Or,
+                    ..
+                }
+                | Expr::Missing | Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Paren(_)
+                | Expr::Block { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. }
+                | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+                | Expr::Unary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                | Expr::FormatArgs { .. } | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_)
+                | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {
+                    with alloc = self.alloc {
+                        cc.tasks.try_push(C::CondBool { e, fail })?;
+                        cc.tasks.try_push(C::Eval(e, Mode::Value))?;
+                    }
                 }
             },
             C::CondLet { e, fail } => {
@@ -91,20 +114,30 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let t = self.pop_r(cc)?;
                 self.emit(code, cc, Op::Move { dst, src: t });
                 let end = self.jump(code, cc);
-                self.patch(code, cc, fail);
+                self.patch(code, cc, fail)?;
                 match else_ {
                     Some(x) => {
-                        cc.tasks.push(C::IfElse { e, dst, jump: end });
-                        cc.tasks.push(C::Eval(x, Mode::Value));
+                        with alloc = self.alloc {
+                            cc.tasks.try_push(C::IfElse { e, dst, jump: end })?;
+                            cc.tasks.try_push(C::Eval(x, Mode::Value))?;
+                        }
                     }
                     None => {
                         self.emit_unit(code, cc, dst)?;
-                        self.patch_one(code, end);
-                        cc.rs.push(dst);
+                        self.patch_one(code, end)?;
+                        with alloc = self.alloc {
+                            cc.rs.try_push(dst)?;
+                        }
                     }
                 }
             }
-            _ => return Err(malformed("a task that is not a condition link's")),
+            C::Eval(..) | C::Adjust(..) | C::Unary(_) | C::Binary(_) | C::Cast(_) | C::Ref(..)
+            | C::RawRef(_) | C::Deref(_) | C::Field(_) | C::Index(_) | C::Aggregate(_) | C::Repeat(_)
+            | C::Struct(_) | C::Call(_) | C::Assign(_) | C::AssignOp(_) | C::IfCond(_)
+            | C::IfThen { .. } | C::IfElse { .. } | C::Logic(_) | C::LogicEnd { .. } | C::Block { .. }
+            | C::BlockEnd(_) | C::StmtEnd { .. } | C::Let { .. } | C::LetElse { .. } | C::LoopBody(_)
+            | C::LoopEnd(_) | C::Break(_) | C::Return(_) | C::Match(_) | C::Arm { .. } | C::Guard { .. }
+            | C::ArmBody { .. } | C::ConstTryFail { .. } => return Err(malformed("a task that is not a condition link's")),
         }
         Ok(())
     }
@@ -117,7 +150,7 @@ mod tests {
     use crate::fixture::{World, int_of};
 
     fn eval_int(w: &mut World, name: &str) -> Result<u128, String> {
-        w.eval(name).map(int_of).map_err(|e| alloc::format!("{:?}", e.refusal))
+        w.eval(name).map_err(|e| e.refusal).and_then(int_of).map_err(|e| alloc::format!("{e:?}"))
     }
 
     /// The Reference, "If expressions", "if let": "If the value of the scrutinee matches the
@@ -159,17 +192,26 @@ mod tests {
         w.konst(
             "CH",
             "u32",
-            "{ let x = Opt::Has(3); let y = Opt::Has(4); if let Opt::Has(a) = x && a > 2 && let Opt::Has(b) = y { a * 10 + b } else { 0 } }",
+            concat!(
+                "{ let x = Opt::Has(3); let y = Opt::Has(4); if let Opt::Has(a) = x ",
+                "&& a > 2 && let Opt::Has(b) = y { a * 10 + b } else { 0 } }",
+            ),
         );
         w.konst(
             "CF",
             "u32",
-            "{ let x = Opt::Has(3); let y = Opt::Has(4); if let Opt::Has(a) = x && a > 3 && let Opt::Has(b) = y { a * 10 + b } else { 9 } }",
+            concat!(
+                "{ let x = Opt::Has(3); let y = Opt::Has(4); if let Opt::Has(a) = x ",
+                "&& a > 3 && let Opt::Has(b) = y { a * 10 + b } else { 9 } }",
+            ),
         );
         w.konst(
             "CN",
             "u32",
-            "{ let x = Opt::Has(3); let y = Opt::No; if let Opt::Has(a) = x && let Opt::Has(b) = y { a + b } else { 8 } }",
+            concat!(
+                "{ let x = Opt::Has(3); let y = Opt::No; if let Opt::Has(a) = x ",
+                "&& let Opt::Has(b) = y { a + b } else { 8 } }",
+            ),
         );
         w.konst(
             "W",

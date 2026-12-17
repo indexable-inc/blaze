@@ -293,23 +293,29 @@ const fn ct_desc(kind: u8) -> Desc {
     }
 }
 
-macro_rules! table {
-    ($name:ident, $f:ident, $n:expr) => {
-        pub(crate) const $name: [Desc; $n] = {
-            let mut t = [Desc::BAD; $n];
-            let mut k: u8 = 0;
-            while ix8(k) < $n {
-                t[ix8(k)] = $f(k);
-                k += 1;
-            }
-            t
-        };
-    };
+enum Class {
+    Ty,
+    Region,
+    Const,
 }
 
-table!(TY, ty_desc, ty::COUNT);
-table!(RE, re_desc, re::COUNT);
-table!(CT, ct_desc, ct::COUNT);
+const fn table<const N: usize>(class: Class) -> [Desc; N] {
+    let mut entries = [Desc::BAD; N];
+    let mut k = 0_u8;
+    while ix8(k) < N {
+        entries[ix8(k)] = match class {
+            Class::Ty => ty_desc(k),
+            Class::Region => re_desc(k),
+            Class::Const => ct_desc(k),
+        };
+        k += 1;
+    }
+    entries
+}
+
+pub(crate) const TY: [Desc; ty::COUNT] = table(Class::Ty);
+pub(crate) const RE: [Desc; re::COUNT] = table(Class::Region);
+pub(crate) const CT: [Desc; ct::COUNT] = table(Class::Const);
 
 /// Whether `kind` is a kind of class `tag` (a list has none).
 pub(crate) fn valid(tag: u32, kind: u8) -> bool {

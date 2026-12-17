@@ -37,7 +37,7 @@
 use core::fmt;
 
 use blaze_code::record::Symbol;
-use blaze_own::{Alloc, cap};
+use blaze_own::{Alloc, AllocFailure, cap};
 use blaze_tier::sample::{EdgeRow, Profile, ProfileRow, SampleEntry, Startup};
 
 use crate::guarded::{Guarded, guard};
@@ -133,8 +133,8 @@ pub(crate) const fn caller_from_with(entry: &SampleEntry, leaf: &Range, plant: P
     if matches!(plant, Plant::LrAlways) {
         return CallerFrom::Lr;
     }
-    // `pc` is inside `leaf` (the caller found it there), so the subtraction does not wrap.
-    if entry.pc - leaf.low < PROLOGUE_BYTES || is_ret(entry.word) {
+    // Public callers can supply a mismatched range. Only trust a frame after its prologue.
+    if entry.pc >= leaf.high || entry.pc.saturating_sub(leaf.low) < PROLOGUE_BYTES || is_ret(entry.word) {
         CallerFrom::Lr
     } else {
         CallerFrom::Frame
@@ -176,15 +176,15 @@ pub(crate) fn attribute_with<'a>(
 ) -> Result<(Profile<'a>, Summary), AttributeError> {
     with alloc = alloc {
     let mut summary = Summary::default();
-    let mut leaves = guard(cap::Vec::with_capacity(entries.len()), alloc);
-    let mut pairs = guard(cap::Vec::with_capacity(entries.len()), alloc);
+    let mut leaves = guard(cap::Vec::try_with_capacity(entries.len()).map_err(AttributeError::Alloc)?, alloc);
+    let mut pairs = guard(cap::Vec::try_with_capacity(entries.len()).map_err(AttributeError::Alloc)?, alloc);
     for entry in entries {
         let Some(leaf) = placed.find(entry.pc) else {
             summary.outside += 1;
             continue;
         };
         summary.attributed += 1;
-        leaves.push(leaf.symbol);
+        leaves.get_mut().0.push(leaf.symbol);
         let ret = match caller_from_with(entry, leaf, plant) {
             CallerFrom::Lr => entry.lr,
             CallerFrom::Frame => entry.frame_ret,
@@ -193,25 +193,28 @@ pub(crate) fn attribute_with<'a>(
             summary.no_caller += 1;
             continue;
         }
-        match placed.find(ret.wrapping_sub(WORD)) {
+        match ret.checked_sub(WORD).and_then(|pc| placed.find(pc)) {
             Some(caller) => {
                 summary.edges += 1;
-                pairs.push((caller.symbol, leaf.symbol));
+                pairs.get_mut().0.push((caller.symbol, leaf.symbol));
             }
             None => summary.caller_outside += 1,
         }
     }
     let mut profile = Profile::new_in(alloc);
-    leaves.sort_unstable();
-    for run in leaves.chunk_by(|a, b| a == b) {
-        let samples = count(run.len(), run[0], None)?;
-        profile.rows.push(ProfileRow { symbol: run[0], samples });
+    leaves.as_mut_slice().sort_unstable();
+    for run in leaves.as_slice().chunk_by(|a, b| a == b) {
+        if let Some(&symbol) = run.first() {
+            let samples = count(run.len(), symbol, None)?;
+            profile.rows.try_push(ProfileRow { symbol, samples }).map_err(|err| AttributeError::Alloc(err.why))?;
+        }
     }
-    pairs.sort_unstable();
-    for run in pairs.chunk_by(|a, b| a == b) {
-        let (caller, callee) = run[0];
-        let samples = count(run.len(), callee, Some(caller))?;
-        profile.edges.push(EdgeRow { caller, callee, samples });
+    pairs.as_mut_slice().sort_unstable();
+    for run in pairs.as_slice().chunk_by(|a, b| a == b) {
+        if let Some(&(caller, callee)) = run.first() {
+            let samples = count(run.len(), callee, Some(caller))?;
+            profile.edges.try_push(EdgeRow { caller, callee, samples }).map_err(|err| AttributeError::Alloc(err.why))?;
+        }
     }
     Ok((profile, summary))
     }
@@ -219,36 +222,38 @@ pub(crate) fn attribute_with<'a>(
 
 /// A row's count as the record's `u32`, refused by name past it.
 fn count(len: usize, symbol: Symbol, caller: Option<Symbol>) -> Result<u32, AttributeError> {
-    u32::try_from(len).map_err(|_| AttributeError::TooMany { symbol, caller, samples: len as u64 })
+    u32::try_from(len).map_err(|_| AttributeError::TooMany { symbol, caller, samples: crate::wide(len) })
 }
 
 /// The startup record as the parent's first-call machine sees calls come: each symbol's first
 /// call, in order, until the program's entry has returned control ([`FirstCalls::close`]).
 pub struct FirstCalls<'a> {
     startup: Startup<'a>,
-    /// The symbols in `startup.order`, sorted: the uniqueness check (the order itself is the record).
-    seen: Guarded<'a, cap::Vec<Symbol>>,
+    /// Membership only. Inserting an early key must not shift every later symbol.
+    seen: Guarded<'a, cap::BTreeMap<Symbol, ()>>,
     closed: bool,
 }
 
 impl<'a> FirstCalls<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> FirstCalls<'a> {
-        FirstCalls { startup: Startup::new_in(alloc), seen: guard(cap::Vec::new(), alloc), closed: false }
+        FirstCalls { startup: Startup::new_in(alloc), seen: guard(cap::BTreeMap::new(), alloc), closed: false }
     }
 
     /// `symbol` was called for the first time in this run, as far as the caller knows; a symbol
     /// already recorded is nothing, and so is any call after [`FirstCalls::close`].
-    pub fn called(&mut self, symbol: Symbol) {
-        if self.closed {
-            return;
+    pub fn called(&mut self, symbol: Symbol) -> Result<(), AllocFailure> {
+        if self.closed || self.seen.get().0.contains_key(&symbol) {
+            return Ok(());
         }
         let (seen, alloc) = self.seen.get_mut();
-        if let Err(at) = seen.binary_search(&symbol) {
-            with alloc = *alloc {
-                seen.insert_shift(at, symbol);
+        with alloc = *alloc {
+            // Reserve before inserting. Either failure must leave the symbol retryable.
+            self.startup.order.try_reserve(1)?;
+            if seen.try_insert(symbol, ()).map_err(|err| err.why)?.is_none() {
                 self.startup.order.push(symbol);
             }
         }
+        Ok(())
     }
 
     /// The program's entry returned control: later first calls are not startup.
@@ -265,6 +270,7 @@ impl<'a> FirstCalls<'a> {
 /// Why attribution refused, naming the thing (rule 19); the design point is D100 point 4.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttributeError {
+    Alloc(AllocFailure),
     /// A placed range of no bytes.
     EmptyRange { symbol: Symbol, low: u64, high: u64 },
     /// Two placed ranges overlap: `second` begins at `at`, inside `first`.
@@ -276,27 +282,28 @@ pub enum AttributeError {
 impl fmt::Display for AttributeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            AttributeError::Alloc(error) => write!(f, "sample attribution allocation failed: {error}"),
             AttributeError::EmptyRange { symbol, low, high } => write!(
                 f,
                 "attribution (D100 point 4): the placed range of {:02x?} is empty ({low:#x}..{high:#x})",
-                &symbol.0[..8]
+                symbol.0.first_chunk::<8>().ok_or(fmt::Error)?
             ),
             AttributeError::Overlap { first, second, at } => write!(
                 f,
                 "attribution (D100 point 4): the placed range of {:02x?} begins at {at:#x}, inside that of {:02x?}",
-                &second.0[..8],
-                &first.0[..8]
+                second.0.first_chunk::<8>().ok_or(fmt::Error)?,
+                first.0.first_chunk::<8>().ok_or(fmt::Error)?
             ),
             AttributeError::TooMany { symbol, caller: None, samples } => write!(
                 f,
                 "attribution (D100 point 4): {:02x?} has {samples} samples, past a profile row's u32",
-                &symbol.0[..8]
+                symbol.0.first_chunk::<8>().ok_or(fmt::Error)?
             ),
             AttributeError::TooMany { symbol, caller: Some(caller), samples } => write!(
                 f,
                 "attribution (D100 point 4): the edge {:02x?} -> {:02x?} has {samples} samples, past a profile edge's u32",
-                &caller.0[..8],
-                &symbol.0[..8]
+                caller.0.first_chunk::<8>().ok_or(fmt::Error)?,
+                symbol.0.first_chunk::<8>().ok_or(fmt::Error)?
             ),
         }
     }

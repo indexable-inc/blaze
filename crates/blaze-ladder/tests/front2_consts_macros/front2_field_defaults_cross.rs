@@ -17,6 +17,7 @@
 //! tests/front2_field_defaults.rs.
 
 
+use crate::test_assert::Must;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Texts, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -68,17 +69,17 @@ impl<'t> SourceTexts<'t> for WithDep<'t> {
 #[test]
 fn an_options_struct_from_another_crate() {
     let alloc = Alloc::global();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     // Both crates on the blaze edition: the feature is on unasked.
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), USER.to_string())];
     let dep_files = [("/opts/src/lib.rs".to_string(), OPTS.to_string())];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates: Vec<CrateInput<'_>> = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).must("crate index")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     assert!(sysroot.core.is_some() && sysroot.bstd.is_some(), "the toolchain at {shelf} has `core` and `bstd` units");
     let dep = crates.len();
@@ -99,7 +100,7 @@ fn an_options_struct_from_another_crate() {
     });
     let texts = WithDep { base: &inputs.texts, dep, files: &dep_files };
     let names = resolve_crates(&crates, sysroot, &texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let sources = [SourceFile { path: "src/main.rs", text: USER }];
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
@@ -138,20 +139,20 @@ fn an_options_struct_from_another_crate() {
 
     // The library ADT's head record carries its field defaults.
     let found = names::path(&names, names.root(dep), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Opts"] }, alloc).unwrap_or_else(|e| panic!("`opts::Opts`: {e}"));
-    let lib = found.whole(1).expect("`opts::Opts` named").key;
+    let lib = found.whole(1).must("`opts::Opts` named").key;
     store.ensure(&names, &mut front.keys, Want::Adt(lib)).unwrap_or_else(|e| panic!("`opts::Opts`'s head: {e:?}"));
-    let filed: Vec<_> = store.field_defaults.get(&checker_of(lib)).expect("`opts::Opts` files its field defaults").iter().copied().collect();
+    let filed: Vec<_> = store.field_defaults.get(&checker_of(lib)).must("`opts::Opts` files its field defaults").iter().copied().collect();
     assert_eq!(filed.iter().filter(|d| d.is_some()).count(), 2, "`width` and `wrap` have defaults, `name` none: {filed:?}");
-    let bytes = encode(from_store(&store, HeadAt::Adt(lib)).expect("made"), store.tys.view(), alloc).unwrap_or_else(|e| panic!("`opts::Opts` not encoded: {e}"));
+    let bytes = encode(from_store(&store, HeadAt::Adt(lib)).must("made"), store.tys.view(), alloc).unwrap_or_else(|e| panic!("`opts::Opts` not encoded: {e}"));
     let decoded = decode(&bytes, None, &store.tys, alloc).unwrap_or_else(|e| panic!("`opts::Opts` not decoded: {e}"));
-    let lowered = from_store(&store, HeadAt::Adt(lib)).expect("made");
+    let lowered = from_store(&store, HeadAt::Adt(lib)).must("made");
     if let Some(part) = same(lowered, decoded.as_ref(), store.tys.view()) {
         panic!("`opts::Opts`: the decoded head differs from the lowered one in {part}");
     }
     // Each default is a fn record of its own: the anonymous constant, with its text.
     for k in filed.iter().flatten() {
         let head = from_store(&store, HeadAt::Fn(*k)).unwrap_or_else(|e| panic!("the default {k:?}'s head: {e}"));
-        let text = head.text().expect("a default's head keeps its text");
+        let text = head.text().must("a default's head keeps its text");
         assert!(text.starts_with("const _: "), "the default {k:?}'s text is its constant: {text:?}");
         let fn_bytes = encode(head, store.tys.view(), alloc).unwrap_or_else(|e| panic!("the default {k:?} not encoded: {e}"));
         decode(&fn_bytes, Some(text), &store.tys, alloc).unwrap_or_else(|e| panic!("the default {k:?} not decoded: {e}"));

@@ -17,14 +17,14 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith};
 
-use crate::MeshLimits;
+use crate::{MeshLimits, slot};
 use crate::geom::{P3, plus_zeros, point_order};
 use crate::ids::{MaterialRole, PartId, TriId};
-use crate::mesh::{Column, Mesh, MeshVecs, ShapeError, built, empty_vecs};
+use crate::mesh::{Column, Mesh, MeshVecs, ShapeError, built};
 use crate::shade::{ShadeError, vertex_normals};
-use crate::vecs::{V, at, counting, filled, len32, push};
+use crate::vecs::{V, at, counting, filled, len32, push, rows3};
 
 /// What to do with pairs of opposite triangles on the same three vertices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +64,7 @@ pub struct Welded<'a> {
 pub enum WeldError {
     Length { column: Column, len: usize, want: usize },
     TooManyTriangles { triangles: usize, most: u32 },
+    TooManyVertices { vertices: usize, most: u32 },
     NonFinite { tri: TriId, corner: u8, at: P3 },
     Normals(ShadeError),
     Alloc(AllocFailure),
@@ -74,9 +75,10 @@ pub enum WeldError {
 pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, WeldError> {
     let scratch = opts.scratch;
     let t = soup.corners.len();
-    if t > blaze_int::idx(opts.limits.most_triangles) {
-        return Err(WeldError::TooManyTriangles { triangles: t, most: opts.limits.most_triangles });
-    }
+    // Corner ids, including the exclusive end of the permutation, must fit u32.
+    let most = opts.limits.most_triangles.min(u32::MAX / 3);
+    let corners = t.checked_mul(3).filter(|_| t <= at(most))
+        .ok_or(WeldError::TooManyTriangles { triangles: t, most })?;
     if soup.parts.len() != t {
         return Err(WeldError::Length { column: Column::Parts, len: soup.parts.len(), want: t });
     }
@@ -91,89 +93,98 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
             }
         }
     }
-    let corner_at = |c: u32| -> P3 { plus_zeros(soup.corners[at(c / 3)][at(c % 3)]) };
-    let mut order = counting(len32(t * 3), scratch)?;
-    order.sort_unstable_by(|&a, &b| point_order(corner_at(a), corner_at(b)).then(a.cmp(&b)));
-    let mut vertex_of = filled(t * 3, 0u32, scratch)?;
-    let mut positions: V<'_, P3> = Vec::new_in(scratch);
-    for &c in order.iter() {
+    // The permutation only contains corner ids below 3 * t.
+    let corner_at = |c: u32| -> P3 {
+        let point = soup.corners.get(at(c / 3)).and_then(|tri| tri.get(at(c % 3)));
+        plus_zeros(point.copied().unwrap_or_default())
+    };
+    let mut order = counting(len32(corners), scratch)?;
+    order.as_mut_slice().sort_unstable_by(|&a, &b| point_order(corner_at(a), corner_at(b)).then(a.cmp(&b)));
+    let mut vertex_of = filled(corners, 0u32, scratch)?;
+    let mut positions: V<'_, P3> = V::new_in(scratch);
+    for &c in order.as_slice().iter() {
         let p = corner_at(c);
-        if positions.last().is_none_or(|&q| point_order(p, q).is_ne()) {
+        if positions.as_slice().last().map_or(true, |&q| point_order(p, q).is_ne()) {
             push(&mut positions, p)?;
         }
-        vertex_of[at(c)] = len32(positions.len()) - 1;
+        *slot(vertex_of.as_mut_slice(), at(c))? = len32(positions.len()).saturating_sub(1);
     }
     let mut degenerate = 0u32;
-    let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = Vec::try_with_capacity_in(t, scratch)?;
-    for i in 0..t {
-        let v = [vertex_of[i * 3], vertex_of[i * 3 + 1], vertex_of[i * 3 + 2]];
-        if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] {
+    let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = V::try_with_capacity_in(t, scratch)?;
+    for ((vertices, &part), &role) in vertex_of.as_slice().chunks_exact(3).zip(soup.parts).zip(soup.roles) {
+        let &[a, b, c] = vertices else {
+            return Err(WeldError::Length { column: Column::Triangles, len: vertices.len(), want: 3 });
+        };
+        if a == b || b == c || a == c {
             degenerate += 1;
             continue;
         }
-        push(&mut keyed, (least_first(v), soup.parts[i], soup.roles[i]))?;
+        push(&mut keyed, (least_first([a, b, c]), part, role))?;
     }
-    keyed.sort_unstable();
+    keyed.as_mut_slice().sort_unstable();
     let before = keyed.len();
-    keyed.dedup_by(|b, a| a.0 == b.0);
+    keyed.dedup_by_key(|x| x.0);
     let duplicates = len32(before - keyed.len());
     let mut keep = filled(keyed.len(), true, scratch)?;
     let mut twins = 0u32;
     if opts.twins == Twins::Remove {
-        let mut sets: V<'_, ([u32; 3], u32)> = Vec::try_with_capacity_in(keyed.len(), scratch)?;
-        for (i, k) in keyed.iter().enumerate() {
+        let mut sets: V<'_, ([u32; 3], u32)> = V::try_with_capacity_in(keyed.len(), scratch)?;
+        for (i, k) in keyed.as_slice().iter().enumerate() {
             let mut s = k.0;
             s.sort_unstable();
             push(&mut sets, (s, len32(i)))?;
         }
-        sets.sort_unstable();
+        sets.as_mut_slice().sort_unstable();
         // Duplicates are gone, so a set holds at most its two orientations.
-        for pair in sets.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                keep[at(pair[0].1)] = false;
-                keep[at(pair[1].1)] = false;
-                twins += 1;
+        for pair in sets.as_slice().windows(2) {
+            if let [left, right] = pair {
+                if left.0 == right.0 {
+                    *slot(keep.as_mut_slice(), at(left.1))? = false;
+                    *slot(keep.as_mut_slice(), at(right.1))? = false;
+                    twins += 1;
+                }
             }
         }
     }
     let mut used = filled(positions.len(), u32::MAX, scratch)?;
-    for (i, k) in keyed.iter().enumerate() {
-        if keep[i] {
+    for (k, &retain) in keyed.as_slice().iter().zip(keep.as_slice().iter()) {
+        if retain {
             for &v in &k.0 {
-                used[at(v)] = 0;
+                *slot(used.as_mut_slice(), at(v))? = 0;
             }
         }
     }
-    let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
-    for (v, slot) in used.iter_mut().enumerate() {
+    let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
+    for (&position, slot) in positions.as_slice().iter().zip(used.as_mut_slice().iter_mut()) {
         if *slot == 0 {
-            *slot = len32(out.positions.len());
-            push(&mut out.positions, positions[v])?;
-            push(&mut out.normals, [0.0; 3])?;
+            if out.data.positions.len() >= at(opts.limits.most_vertices) {
+                return Err(WeldError::TooManyVertices {
+                    vertices: out.data.positions.len() + 1,
+                    most: opts.limits.most_vertices,
+                });
+            }
+            *slot = len32(out.data.positions.len());
+            crate::vecs::append(out.alloc, &mut out.data.positions, position)?;
+            crate::vecs::append(out.alloc, &mut out.data.normals, [0.0; 3])?;
         }
     }
-    for (i, k) in keyed.iter().enumerate() {
-        if keep[i] {
-            push(&mut out.triangles, [used[at(k.0[0])], used[at(k.0[1])], used[at(k.0[2])]])?;
-            push(&mut out.parts, k.1)?;
-            push(&mut out.roles, k.2)?;
+    for (k, &retain) in keyed.as_slice().iter().zip(keep.as_slice().iter()) {
+        if retain {
+            crate::vecs::append(out.alloc, &mut out.data.triangles, rows3(used.as_slice(), k.0)?)?;
+            crate::vecs::append(out.alloc, &mut out.data.parts, k.1)?;
+            crate::vecs::append(out.alloc, &mut out.data.roles, k.2)?;
         }
     }
     let mesh = built(out).map_err(WeldError::Built)?;
     let normals = vertex_normals(&mesh.view(), opts.alloc).map_err(WeldError::Normals)?;
     let mut vecs = mesh.into_vecs();
-    vecs.normals = normals;
+    blaze_own::replace_linear(&mut vecs.data.normals, normals).drop_with(opts.alloc);
     Ok(Welded { mesh: built(vecs).map_err(WeldError::Built)?, degenerate, duplicates, twins })
 }
 
 /// The triangle turned to start at its least vertex, keeping its orientation.
 #[inline]
-pub(crate) fn least_first(v: [u32; 3]) -> [u32; 3] {
-    if v[0] < v[1] && v[0] < v[2] {
-        v
-    } else if v[1] < v[2] {
-        [v[1], v[2], v[0]]
-    } else {
-        [v[2], v[0], v[1]]
-    }
+pub(crate) fn least_first<T: Ord + Copy>(v: [T; 3]) -> [T; 3] {
+    let [a, b, c] = v;
+    v.min([b, c, a]).min([c, a, b])
 }

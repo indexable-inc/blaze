@@ -3,7 +3,7 @@
 //! Widgets attach [`ClickAct`] to clickable entities (e.g. `ArchiveRow` -> `"archive:open"`,
 //! `Hang::disclose` -> `"toggle:{obj}"`). When the input pass activates an entity, [`click`] walks
 //! up the parent chain and queues every matching [`ClickAct`] for `App::actions` to drain via [`drain`].
-//! Behind `HARNESS_NATIVE_EXPLORER=1`, Blaze's native sans-IO `blaze_ecs::explorer` endpoint is logged.
+//! Behind `HARNESS_NATIVE_EXPLORER=1`, Blaze's native sans-IO `blaze_ecs_explorer` endpoint is logged.
 use harness_native_flecs::prelude::*;
 use std::sync::Mutex;
 
@@ -31,7 +31,7 @@ pub fn install(world: &World, explorer: Explorer) {
     world.component::<ClickAct>().writable();
     if explorer == Explorer::On {
         eprintln!(
-            "harness-native: legacy C FlecsRest on port {EXPLORER_PORT} was removed; inspect via world API or blaze_ecs::explorer (WorldRef::handle_explorer_http)"
+            "harness-native: legacy C FlecsRest on port {EXPLORER_PORT} was removed; inspect via world API or blaze_ecs_explorer (WorldRef::handle_explorer_http)"
         );
     }
 }

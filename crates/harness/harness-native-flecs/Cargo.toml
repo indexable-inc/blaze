@@ -7,7 +7,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition = "blaze-2026.11"
+edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
@@ -17,6 +17,7 @@ json = []
 [dependencies]
 blaze-data.workspace = true
 blaze-ecs.workspace = true
+blaze-ecs-explorer.workspace = true
 blaze-json.workspace = true
 blaze-own = { workspace = true, features = ["std"] }
 blaze-std.workspace = true

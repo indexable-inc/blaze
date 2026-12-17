@@ -38,28 +38,45 @@ use core::{
 };
 
 use crate::{
+    blaze_int::idx,
     error::{AllocFailure, abort_count_overflow, fail},
     spec::CloneSlice,
 };
 
 /// Strong-count value stored by [`ThinArc::make_immortal`].
 ///
-/// Any count with bit 31 set (`(count as i32) < 0`) is treated as immortal. Placing the mark at
-/// `0xC000_0000` leaves over one billion counts of headroom in both directions so any racing
-/// `fetch_add(1)` or `fetch_sub(1)` that passed the relaxed immortal check just before
-/// `make_immortal` wrote the mark still stays strictly inside `[0x8000_0000, 0xFFFF_FFFF]` and
-/// can never wrap to `0` or reach `1`.
-const IMMORTAL_MARK: u32 = 0xC000_0000;
+/// Bit 31 marks an immortal block. At most `MAX_REFCOUNT` counted owners can still decrement
+/// after the mark is stored. Uncounted clones already observed the mark, so atomic coherence
+/// keeps their drops from reading a pre-mark count, even after transfer to another thread.
+pub(crate) const IMMORTAL_MARK: u32 = 0xC000_0000;
 
 /// Public sentinel value reported by `strong_count` for immortal handles.
-const IMMORTAL_COUNT: usize = u32::MAX as usize;
+pub(crate) const IMMORTAL_COUNT: usize = idx(u32::MAX);
 
 /// Maximum mortal strong count before aborting to prevent overflow into the immortal range.
-const MAX_REFCOUNT: u32 = 0x3FFF_FFFF;
+const MAX_REFCOUNT: u32 = 1 << 30;
 
 #[inline(always)]
-const fn is_immortal_count(count: u32) -> bool {
-    (count as i32) < 0
+pub(crate) const fn is_immortal_count(count: u32) -> bool {
+    count & (1 << 31) != 0
+}
+
+/// A shared borrow allows arbitrarily many concurrent clones. Check and increment in one
+/// atomic step so none can increment an immortal mark or race past the mortal count limit.
+#[inline]
+pub(crate) fn clone_count<T>(strong: &AtomicU32) {
+    // Relaxed: the borrowed owner keeps the block live. Drop orders access before reclamation.
+    let mut count = strong.load(Relaxed);
+    while !is_immortal_count(count) {
+        // A relaxed read can report a stale limit after a drop or immortalization.
+        // Confirm it in modification order without incrementing past the limit.
+        let next = if count >= MAX_REFCOUNT { count } else { count + 1 };
+        match strong.compare_exchange_weak(count, next, Relaxed, Relaxed) {
+            Ok(_) if count >= MAX_REFCOUNT => abort_count_overflow(type_name::<T>()),
+            Ok(_) => return,
+            Err(now) => count = now,
+        }
+    }
 }
 
 /// Fixed 8-byte prefix at offset 0 of every [`ThinArc`] block (and of [`EMPTY_STR`]).
@@ -90,21 +107,20 @@ static EMPTY_STR: HeaderPrefix = HeaderPrefix { strong: AtomicU32::new(u32::MAX)
 /// Independent of `len`; matches the offset returned by [`Layout::extend`] in [`block_layout`].
 #[inline(always)]
 const fn data_offset<H, T, A>() -> usize {
-    size_of::<ThinArcHeader<H, A>>().next_multiple_of(align_of::<T>())
+    crate::arc::header_offset(size_of::<ThinArcHeader<H, A>>(), align_of::<T>())
 }
 
-/// Computes the combined `(layout, data_offset)` for a [`ThinArcHeader<H, A>`] followed by
+/// Computes the combined `(layout, data_offset, stored_len)` for either thin header followed by
 /// `[T; len]`, padded to the combined alignment.
 #[inline]
-fn block_layout<H, T, A>(len: usize) -> Option<(Layout, usize)> {
-    if len > u32::MAX as usize {
-        return None;
-    }
-    let header_layout = Layout::new::<ThinArcHeader<H, A>>();
-    let slice_layout = Layout::array::<T>(len).ok()?;
-    let (combined, offset) = header_layout.extend(slice_layout).ok()?;
-    debug_assert_eq!(offset, data_offset::<H, T, A>());
-    Some((combined.pad_to_align(), offset))
+pub(crate) fn block_layout<Header, T>(len: usize) -> Result<(Layout, usize, u32), AllocFailure> {
+    let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len: 0, additional: len };
+    let stored_len = u32::try_from(len).map_err(|_| overflow)?;
+    let header_layout = Layout::new::<Header>();
+    let slice_layout = Layout::array::<T>(len).map_err(|_| overflow)?;
+    let (combined, offset) = header_layout.extend(slice_layout).map_err(|_| overflow)?;
+    debug_assert_eq!(offset, crate::arc::header_offset(header_layout.size(), align_of::<T>()));
+    Ok((combined.pad_to_align(), offset, stored_len))
 }
 
 /// A thin (single-pointer) atomically reference-counted header `H` paired with an inline slice
@@ -113,7 +129,7 @@ fn block_layout<H, T, A>(len: usize) -> Option<(Layout, usize)> {
 /// # Invariants
 ///
 /// - For every public constructor of `ThinArc`, `ptr` points to a live block allocated by `alloc`
-///   with `block_layout::<H, T, A>(len)`, with full-block provenance; its `HeaderPrefix`,
+///   with `block_layout::<ThinArcHeader<H, A>, T>(len)`, with full-block provenance; its `HeaderPrefix`,
 ///   `alloc`, `header`, and `len` trailing `T` values at `data_offset::<H, T, A>()` are
 ///   initialized, and `strong` accounts for this handle (or is immortal). Evidence: [`tests::drop_counts_no_leaks_no_double_drops`].
 /// - For the private empty-string sentinel used exclusively by [`ThinStr`], `ptr` points to
@@ -149,7 +165,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     /// Allocates a new `ThinArc` containing `header` and the elements yielded by `items` in
     /// `alloc`; panics with [`AllocFailure`] if memory cannot be obtained.
     ///
-    /// Panics if `items` yields fewer elements than its [`ExactSizeIterator::len`].
+    /// Panics if `items` yields fewer or more elements than its [`ExactSizeIterator::len`].
     #[track_caller]
     pub fn new_in<I>(header: H, items: I, alloc: A) -> ThinArc<H, T, A>
     where
@@ -170,13 +186,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     {
         let mut iter = items.into_iter();
         let len = iter.len();
-        let Some((layout, offset)) = block_layout::<H, T, A>(len) else {
-            return Err(AllocFailure::CapacityOverflow {
-                what: type_name::<T>(),
-                len: 0,
-                additional: len,
-            });
-        };
+        let (layout, offset, stored_len) = block_layout::<ThinArcHeader<H, A>, T>(len)?;
         let block = alloc
             .allocate(layout)
             .map_err(|_| AllocFailure::Refused { what: type_name::<ThinArc<H, T, A>>(), layout })?
@@ -203,12 +213,13 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
             unsafe { data_ptr.add(i).write(item) };
             *written = i + 1;
         }
+        assert!(iter.next().is_none(), "blaze_own::ThinArc: ExactSizeIterator yielded more items than len()");
         DropGuard::dismiss(written);
         // SAFETY: `block` is aligned to `ThinArcHeader<H, A>` and uninitialized in its header
         // prefix; `header` and `alloc` move in once.
         unsafe {
             block.as_ptr().cast::<ThinArcHeader<H, A>>().write(ThinArcHeader {
-                prefix: HeaderPrefix { strong: AtomicU32::new(1), len: len as u32 },
+                prefix: HeaderPrefix { strong: AtomicU32::new(1), len: stored_len },
                 alloc,
                 header,
             });
@@ -243,13 +254,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         T: Clone,
     {
         let len = slice.len();
-        let Some((layout, offset)) = block_layout::<H, T, A>(len) else {
-            return Err(AllocFailure::CapacityOverflow {
-                what: type_name::<T>(),
-                len: 0,
-                additional: len,
-            });
-        };
+        let (layout, offset, stored_len) = block_layout::<ThinArcHeader<H, A>, T>(len)?;
         let block = alloc
             .allocate(layout)
             .map_err(|_| AllocFailure::Refused { what: type_name::<ThinArc<H, T, A>>(), layout })?
@@ -274,7 +279,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         // region; `header` and `alloc` move in once.
         unsafe {
             block.as_ptr().cast::<ThinArcHeader<H, A>>().write(ThinArcHeader {
-                prefix: HeaderPrefix { strong: AtomicU32::new(1), len: len as u32 },
+                prefix: HeaderPrefix { strong: AtomicU32::new(1), len: stored_len },
                 alloc,
                 header,
             });
@@ -303,7 +308,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     /// Reference to the inline slice `[T]`.
     #[inline]
     pub fn slice(&self) -> &[T] {
-        let len = self.prefix().len as usize;
+        let len = idx(self.prefix().len);
         if len == 0 {
             &[]
         } else {
@@ -321,7 +326,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     /// Number of elements in the inline slice.
     #[inline]
     pub fn len(&self) -> usize {
-        self.prefix().len as usize
+        idx(self.prefix().len)
     }
 
     /// Whether the inline slice has zero elements.
@@ -348,15 +353,15 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         unsafe { &(*self.ptr.as_ptr().cast::<ThinArcHeader<H, A>>()).alloc }
     }
 
-    /// Current strong reference count (`u32::MAX as usize` when immortal).
+    /// Current strong reference count (`u32::MAX` when immortal).
     #[inline]
     pub fn strong_count(&self) -> usize {
         let count = self.strong().load(Relaxed);
-        if is_immortal_count(count) { IMMORTAL_COUNT } else { count as usize }
+        if is_immortal_count(count) { IMMORTAL_COUNT } else { idx(count) }
     }
 
     /// Marks this allocation as immortal so all future [`Clone`] and [`Drop`] calls skip atomic
-    /// RMW instructions (`fetch_add`/`fetch_sub`) and never deallocate the block.
+    /// RMW instructions and never deallocate the block.
     #[inline]
     pub fn make_immortal(&self) {
         if !is_immortal_count(self.strong().load(Relaxed)) {
@@ -386,7 +391,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         if self.strong().load(Acquire) != 1 {
             return None;
         }
-        let len = self.prefix().len as usize;
+        let len = idx(self.prefix().len);
         // SAFETY: `strong == 1` and we hold `&mut self`, so no other handle exists. `header` and
         // `[T; len]` occupy disjoint byte ranges inside the allocation.
         unsafe {
@@ -471,22 +476,15 @@ impl<A: Allocator> ThinArc<(), u8, A> {
 impl<H, T, A: Allocator> Clone for ThinArc<H, T, A> {
     #[inline]
     fn clone(&self) -> ThinArc<H, T, A> {
-        // Fast path for immortal handles: a single relaxed load, zero atomic RMW.
-        let cur = self.strong().load(Relaxed);
-        if !is_immortal_count(cur) {
-            // Relaxed: the existing handle keeps the allocation alive; Drop's Release/Acquire
-            // synchronizes accesses before deallocation.
-            let old = self.strong().fetch_add(1, Relaxed);
-            if !is_immortal_count(old) && old > MAX_REFCOUNT {
-                abort_count_overflow(type_name::<T>());
-            }
-        }
+        clone_count::<T>(self.strong());
         ThinArc { ptr: self.ptr, _marker: PhantomData }
     }
 }
 
-// SAFETY (`may_dangle`): `Drop` drops the owned `H` and `[T]` (`PhantomData<(H, T, A)>` informs
-// dropck) and reads nothing else of them.
+// SAFETY: `PhantomData<(H, T, A)>` records ownership for dropck. The two
+// `may_dangle` parameters are accessed only by drop glue for the header and
+// elements. The prefix supplies the length independently, and `A` stays live
+// until both destructors and deallocation have completed.
 unsafe impl<#[may_dangle] H, #[may_dangle] T, A: Allocator> Drop for ThinArc<H, T, A> {
     #[inline]
     fn drop(&mut self) {
@@ -512,9 +510,8 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     #[inline(never)]
     fn drop_slow(&mut self) {
         let block = self.ptr;
-        let len = self.prefix().len as usize;
-        // SAFETY: a live heap block was allocated with `block_layout::<H, T, A>(len)`.
-        let (layout, offset) = unsafe { block_layout::<H, T, A>(len).unwrap_unchecked() };
+        let len = idx(self.prefix().len);
+        let (layout, offset, _) = block_layout::<ThinArcHeader<H, A>, T>(len).unwrap_or_else(|why| fail(why));
         let hdr = block.as_ptr().cast::<ThinArcHeader<H, A>>();
         // SAFETY: we are the sole owner; move `alloc` out once so it stays available to
         // deallocate the block even if dropping `header` or any `T` panics.
@@ -659,7 +656,7 @@ impl<A: Allocator> ThinStr<A> {
         self.inner.is_empty()
     }
 
-    /// Current strong reference count (`u32::MAX as usize` when immortal).
+    /// Current strong reference count (`u32::MAX` when immortal).
     #[inline]
     pub fn strong_count(&self) -> usize {
         self.inner.strong_count()
@@ -692,7 +689,6 @@ impl<A: Allocator> Clone for ThinStr<A> {
 }
 
 impl_str_traits!(A, B: Allocator, ThinStr<A>, ThinStr<B>);
-impl_str_fmt!(A: Allocator, ThinStr<A>);
 
 #[cfg(test)]
 mod tests {
@@ -713,7 +709,7 @@ mod tests {
 
     use super::{ThinArc, ThinArcSlice, ThinStr};
     use crate::{
-        AThinArc, AThinStr, Erased,
+        Erased,
         testing::{Counting, TestHeap, every_failure},
     };
 
@@ -730,11 +726,6 @@ mod tests {
         assert_eq!(size_of::<ThinArc<[u64; 4], [u8; 64], Global>>(), size_of::<usize>());
         assert_eq!(size_of::<Option<ThinArc<[u64; 4], [u8; 64], Global>>>(), size_of::<usize>());
 
-        // Non-ZST Alloc<'a> stored inside the heap header keeps the handle 8 bytes!
-        assert_eq!(size_of::<AThinArc<'static, [u64; 4], u32>>(), size_of::<usize>());
-        assert_eq!(size_of::<Option<AThinArc<'static, [u64; 4], u32>>>(), size_of::<usize>());
-        assert_eq!(size_of::<AThinStr<'static>>(), size_of::<usize>());
-        assert_eq!(size_of::<Option<AThinStr<'static>>>(), size_of::<usize>());
         assert_eq!(size_of::<ThinStr<Global>>(), size_of::<usize>());
         assert_eq!(size_of::<Option<ThinStr<Global>>>(), size_of::<usize>());
     }
@@ -911,8 +902,7 @@ mod tests {
 
             // Over-aligned T with non-ZST Alloc<'a> handle!
             let erased = Erased::new(&counting);
-            let b: AThinArc<'_, u8, Aligned64> =
-                ThinArc::from_header_and_slice_in(7u8, &vals, erased.handle());
+            let b = ThinArc::from_header_and_slice_in(7u8, &vals, erased.handle());
             assert_eq!(*b.header(), 7);
             assert_eq!((b.as_ptr() as usize) % align_of::<Aligned64>(), 0);
             assert_eq!(b.slice(), &vals);
@@ -942,6 +932,7 @@ mod tests {
     #[test]
     fn zst_drop_count() {
         static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+        #[repr(align(64))]
         struct ZstDrop;
         impl Drop for ZstDrop {
             fn drop(&mut self) {
@@ -954,6 +945,10 @@ mod tests {
         {
             let arc = ThinArc::new_in((), (0..7).map(|_| ZstDrop), &counting);
             assert_eq!(arc.len(), 7);
+            let last = arc.clone();
+            drop(arc);
+            assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 0);
+            assert_eq!((last.slice().as_ptr() as usize) % align_of::<ZstDrop>(), 0);
         }
         assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 7);
         counting.assert_empty();
@@ -969,11 +964,12 @@ mod tests {
             }
         }
 
-        // Intentional leak for an immortal handle, allocated from Global.
         let arc = ThinArc::new_in(Watch(StdArc::clone(&drops)), [1u32, 2, 3, 4], Global);
         assert!(!arc.is_immortal());
         assert_eq!(arc.strong_count(), 1);
+        let before_mark = arc.clone();
         arc.make_immortal();
+        drop(before_mark);
         assert!(arc.is_immortal());
         assert_eq!(arc.strong_count(), u32::MAX as usize);
 
@@ -993,8 +989,13 @@ mod tests {
                 });
             }
         });
-        drop(arc);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(arc.strong().load(Ordering::Relaxed), super::IMMORTAL_MARK);
+        // Test-only cleanup: all threads joined and all clones are gone. Restore the sole
+        // owner so Miri can check reclamation without suppressing leak detection.
+        arc.strong().store(1, Ordering::Relaxed);
+        drop(arc);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1084,9 +1085,8 @@ mod tests {
             assert_ne!(s1, s4);
             assert!(s1 < s4);
 
-            // Works with Alloc<'a> handle (`AThinStr`) as well.
             let erased = Erased::new(&counting);
-            let a_str: AThinStr<'_> = ThinStr::from_str_in(text, erased.handle());
+            let a_str = ThinStr::from_str_in(text, erased.handle());
             assert_eq!(a_str, s1);
             assert_eq!(format!("{a_str}"), text);
             assert_eq!(format!("{a_str:?}"), format!("{text:?}"));
@@ -1120,7 +1120,8 @@ mod tests {
         }
         counting.assert_empty();
 
-        let mut imm = ThinArc::new_in(1u32, [2u32], Global);
+        let storage = crate::Inline::<64>::new();
+        let mut imm = ThinArc::new_in(1u32, [2u32], &storage);
         imm.make_immortal();
         assert!(imm.get_mut().is_none());
     }

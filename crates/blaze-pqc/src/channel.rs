@@ -143,7 +143,7 @@ pub enum ChannelError {
     InvalidPeerKey,
     /// Server's `SLH-DSA-SHAKE-128s` handshake signature failed verification.
     SignatureVerificationFailed,
-    /// Record AEAD tag verification (`AES-256-GCM` or `ChaCha20-Poly1305`) failed.
+    /// Record AEAD tag generation or verification failed.
     AuthenticationFailed,
     /// Record sequence number did not match the expected strictly monotonic counter.
     SequenceMismatch { expected: u64, got: u64 },
@@ -226,12 +226,8 @@ pub fn encode_u32_frame(payload: &[u8], out: &mut [u8]) -> Result<usize, Channel
         len: payload.len(),
         max: MAX_FRAME_PAYLOAD_LEN,
     })?;
-    if let Some(hdr) = out.get_mut(..4) {
-        hdr.copy_from_slice(&len_u32.to_be_bytes());
-    }
-    if let Some(body) = out.get_mut(4..needed) {
-        body.copy_from_slice(payload);
-    }
+    *output_field(out, 0)? = len_u32.to_be_bytes();
+    out.get_mut(4..needed).ok_or(ChannelError::MalformedFrame)?.copy_from_slice(payload);
     Ok(needed)
 }
 
@@ -257,23 +253,30 @@ fn check_length(len: usize) -> Result<(), ChannelError> {
 
 // The frame limit applies to plaintext, excluding any sequence number and authentication tag.
 fn decode_length(frame: &[u8], overhead: usize) -> Result<(u32, usize), ChannelError> {
-    let expected = 4 + overhead;
+    let expected = overhead.checked_add(4).ok_or(ChannelError::MalformedFrame)?;
     if frame.len() < expected {
         return Err(ChannelError::TruncatedFrame { expected, got: frame.len() });
     }
-    let header = frame.first_chunk::<4>().ok_or(ChannelError::MalformedFrame)?;
-    let wire_len = u32::from_be_bytes(*header);
+    let header: [u8; 4] = frame
+        .get(..4)
+        .ok_or(ChannelError::MalformedFrame)?
+        .try_into()
+        .map_err(|_| ChannelError::MalformedFrame)?;
+    let wire_len = u32::from_be_bytes(header);
     let len = usize::try_from(wire_len).map_err(|_| ChannelError::MalformedFrame)?;
     let body_len = len.checked_sub(overhead).ok_or(ChannelError::MalformedFrame)?;
     check_length(body_len)?;
-    if frame.len() != len.saturating_add(4) {
+    if len.checked_add(4) != Some(frame.len()) {
         return Err(ChannelError::MalformedFrame);
     }
     Ok((wire_len, body_len))
 }
 
 fn read_handshake(frame: &[u8], expected: usize) -> Result<[u8; X25519_PK_LEN], ChannelError> {
-    if frame.len() != expected {
+    if frame.len() > expected {
+        return Err(ChannelError::MalformedFrame);
+    }
+    if frame.len() < expected {
         return Err(ChannelError::TruncatedFrame { expected, got: frame.len() });
     }
     decode_u32_frame(frame)?;
@@ -291,9 +294,11 @@ fn read_handshake(frame: &[u8], expected: usize) -> Result<[u8; X25519_PK_LEN], 
 }
 
 fn output_field<const N: usize>(out: &mut [u8], offset: usize) -> Result<&mut [u8; N], ChannelError> {
-    out.get_mut(offset..)
-        .and_then(|tail| tail.first_chunk_mut::<N>())
-        .ok_or(ChannelError::MalformedFrame)
+    let end = offset.checked_add(N).ok_or(ChannelError::MalformedFrame)?;
+    out.get_mut(offset..end)
+        .ok_or(ChannelError::MalformedFrame)?
+        .try_into()
+        .map_err(|_| ChannelError::MalformedFrame)
 }
 
 fn write_handshake(
@@ -394,7 +399,11 @@ pub struct ClientHandshakeState {
     server_slh_pk: SlhDsaShake128sPublicKey,
 }
 
-redacted_debug!(ClientHandshakeState);
+impl core::fmt::Debug for ClientHandshakeState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ClientHandshakeState([REDACTED])")
+    }
+}
 
 impl ClientHandshakeState {
     /// Complete the client side of the 5-family handshake using `server_resp_frame` and optional
@@ -404,9 +413,20 @@ impl ClientHandshakeState {
         psk: Option<&Psk>,
         server_resp_frame: &[u8],
     ) -> Result<SecureChannel, ChannelError> {
+        let result = self.finish_once(psk, server_resp_frame);
+        // Failed attempts consume the ephemeral keys too.
+        self.secrets = None;
+        result
+    }
+
+    fn finish_once(
+        &self,
+        psk: Option<&Psk>,
+        server_resp_frame: &[u8],
+    ) -> Result<SecureChannel, ChannelError> {
+        let secrets = self.secrets.as_ref().ok_or(ChannelError::HandshakeAlreadyFinished)?;
         // 1. Validate u32 frame length, magic, and version.
         let server_x25519_pk = read_handshake(server_resp_frame, SERVER_RESP_FRAME_LEN)?;
-        let secrets = self.secrets.as_ref().ok_or(ChannelError::HandshakeAlreadyFinished)?;
 
         // 2. Verify the server's SLH-DSA-SHAKE-128s signature over the transcript BEFORE
         //    decapsulating any ciphertexts or deriving traffic keys.
@@ -430,7 +450,8 @@ impl ClientHandshakeState {
             multi_hash_combine(DOMAIN_FULL_TRANSCRIPT, &[&sig_digest, slh_sig.as_bytes()]);
 
         // 3. Parse and decapsulate the 4 ephemeral server responses in place.
-        let mut ss_x25519 = x25519_checked(secrets.x25519_sk.0, server_x25519_pk)
+        let ss_x25519 = x25519_checked(secrets.x25519_sk.0, server_x25519_pk)
+            .map(|mut bytes| SharedSecret::take_from(&mut bytes))
             .map_err(|_| ChannelError::InvalidPeerKey)?;
 
         let mlkem_ct_slice = server_resp_frame
@@ -457,7 +478,7 @@ impl ClientHandshakeState {
 
         // 4. Derive directional CascadedAead keys from all 5 shared secrets + optional PSK + transcript.
         let channel = derive_channel_keys(
-            &ss_x25519,
+            ss_x25519.as_bytes(),
             &ss_mlkem,
             &ss_frodo,
             &ss_hqc,
@@ -466,10 +487,7 @@ impl ClientHandshakeState {
             full_transcript_hash,
             true,
         );
-        zeroize_bytes(&mut ss_x25519);
 
-        // Immediately drop and zeroize all ephemeral secrets in place.
-        self.secrets = None;
         Ok(channel)
     }
 }
@@ -492,7 +510,10 @@ impl MaxSkepticHandshake {
         mut client_entropy: [u8; 64],
         out: &mut [u8],
     ) -> Result<(ClientHandshakeState, usize), ChannelError> {
-        check_output(out, CLIENT_INIT_FRAME_LEN).inspect_err(|_| zeroize_bytes(&mut client_entropy))?;
+        if let Err(error) = check_output(out, CLIENT_INIT_FRAME_LEN) {
+            zeroize_bytes(&mut client_entropy);
+            return Err(error);
+        }
 
         // Expand 512-bit explicit caller entropy into independent per-primitive seeds via SHAKE256.
         let mut xof = Shake256::new();
@@ -501,49 +522,50 @@ impl MaxSkepticHandshake {
         zeroize_bytes(&mut client_entropy);
         let mut reader = xof.finalize_xof();
 
-        let mut x25519_sk_bytes = [0u8; 32];
-        let mut mlkem_d = [0u8; 32];
-        let mut mlkem_z = [0u8; 32];
-        let mut frodo_seed = [0u8; FRODO976_KEYGEN_SEED_LEN];
-        let mut hqc_seed = [0u8; HQC128_KEYGEN_SEED_LEN];
-        let mut mc_rand = [0u8; MCELIECE_348864_SEED_LEN];
-        reader.read(&mut x25519_sk_bytes);
-        reader.read(&mut mlkem_d);
-        reader.read(&mut mlkem_z);
-        reader.read(&mut frodo_seed);
-        reader.read(&mut hqc_seed);
-        reader.read(&mut mc_rand);
+        let mut x25519_sk = EphemeralX25519Secret([0u8; 32]);
+        reader.read(&mut x25519_sk.0);
 
         // 1. Ephemeral X25519 key pair.
-        let x25519_pk = x25519_public_key(x25519_sk_bytes);
+        let x25519_pk = x25519_public_key(x25519_sk.0);
         write_handshake(out, CLIENT_INIT_PAYLOAD_LEN, &x25519_pk)?;
 
         // 2. Ephemeral ML-KEM-1024 key pair.
+        let mut mlkem_d = [0u8; 32];
+        reader.read(&mut mlkem_d);
+        let mut mlkem_z = [0u8; 32];
+        reader.read(&mut mlkem_z);
         let mlkem_kp = MlKem1024KeyPair::generate(mlkem_d, mlkem_z);
         zeroize_bytes(&mut mlkem_d);
         zeroize_bytes(&mut mlkem_z);
-        if let Some(dst) = out.get_mut(OFF_MLKEM..OFF_CI_FRODO) {
-            dst.copy_from_slice(mlkem_kp.encap_key().as_bytes());
-        }
+        out.get_mut(OFF_MLKEM..OFF_CI_FRODO)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(mlkem_kp.encap_key().as_bytes());
 
         // 3. Ephemeral FrodoKEM-976 key pair (written directly into `out` to avoid a 15 KB stack copy).
         let mut frodo_sk = Frodo976SecretKey::zeroed();
-        frodokem::keygen_into(&frodo_seed, output_field(out, OFF_CI_FRODO)?, frodo_sk.as_bytes_mut());
+        let frodo_out = output_field(out, OFF_CI_FRODO)?;
+        let mut frodo_seed = [0u8; FRODO976_KEYGEN_SEED_LEN];
+        reader.read(&mut frodo_seed);
+        frodokem::keygen_into(&frodo_seed, frodo_out, frodo_sk.as_bytes_mut());
         zeroize_bytes(&mut frodo_seed);
 
         // 4. Ephemeral HQC-128 key pair.
+        let mut hqc_seed = [0u8; HQC128_KEYGEN_SEED_LEN];
+        reader.read(&mut hqc_seed);
         let hqc_kp = Hqc128KeyPair::generate(&hqc_seed);
         zeroize_bytes(&mut hqc_seed);
-        if let Some(dst) = out.get_mut(OFF_CI_HQC..OFF_CI_MC) {
-            dst.copy_from_slice(hqc_kp.public_key().as_bytes());
-        }
+        out.get_mut(OFF_CI_HQC..OFF_CI_MC)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(hqc_kp.public_key().as_bytes());
 
         // 5. Static Classic McEliece encapsulation to the server's pinned 261 KiB PK.
+        let mut mc_rand = [0u8; MCELIECE_348864_SEED_LEN];
+        reader.read(&mut mc_rand);
         let (mc_ct, ss_mceliece) = mceliece::encapsulate(server_id.mc_pk, &mc_rand);
         zeroize_bytes(&mut mc_rand);
-        if let Some(dst) = out.get_mut(OFF_CI_MC..CLIENT_INIT_FRAME_LEN) {
-            dst.copy_from_slice(mc_ct.as_bytes());
-        }
+        out.get_mut(OFF_CI_MC..CLIENT_INIT_FRAME_LEN)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(mc_ct.as_bytes());
 
         // Bind ClientInit frame and server's pinned static McEliece PK into compact 32-byte hashes.
         let frame_bytes = out
@@ -554,7 +576,7 @@ impl MaxSkepticHandshake {
 
         let state = ClientHandshakeState {
             secrets: Some(ClientEphemeralSecrets {
-                x25519_sk: EphemeralX25519Secret(x25519_sk_bytes),
+                x25519_sk,
                 mlkem_kp,
                 frodo_sk,
                 hqc_kp,
@@ -564,7 +586,6 @@ impl MaxSkepticHandshake {
             mc_pk_hash,
             server_slh_pk: server_id.slh_pk,
         };
-        zeroize_bytes(&mut x25519_sk_bytes);
 
         Ok((state, CLIENT_INIT_FRAME_LEN))
     }
@@ -580,47 +601,6 @@ impl MaxSkepticHandshake {
         mut server_entropy: [u8; 64],
         out: &mut [u8],
     ) -> Result<(SecureChannel, usize), ChannelError> {
-        check_output(out, SERVER_RESP_FRAME_LEN).inspect_err(|_| zeroize_bytes(&mut server_entropy))?;
-        let client_x25519_pk = read_handshake(client_init_frame, CLIENT_INIT_FRAME_LEN)
-            .inspect_err(|_| zeroize_bytes(&mut server_entropy))?;
-
-        // Parse & validate all remaining handshake components up front.
-        let mlkem_ek = MlKem1024EncapKey::from_bytes(
-            client_init_frame
-                .get(OFF_MLKEM..OFF_CI_FRODO)
-                .ok_or(ChannelError::MalformedFrame)?,
-        )
-        .map_err(|_| {
-            zeroize_bytes(&mut server_entropy);
-            ChannelError::InvalidPeerKey
-        })?;
-        let frodo_pk: &[u8; FRODO976_PK_LEN] = client_init_frame
-            .get(OFF_CI_FRODO..OFF_CI_HQC)
-            .ok_or(ChannelError::MalformedFrame)?
-            .try_into()
-            .map_err(|_| {
-                zeroize_bytes(&mut server_entropy);
-                ChannelError::InvalidPeerKey
-            })?;
-        let hqc_pk = Hqc128PublicKey::from_bytes(
-            client_init_frame
-                .get(OFF_CI_HQC..OFF_CI_MC)
-                .ok_or(ChannelError::MalformedFrame)?,
-        )
-        .map_err(|_| {
-            zeroize_bytes(&mut server_entropy);
-            ChannelError::InvalidPeerKey
-        })?;
-        let mc_ct = McEliece348864Ciphertext::from_bytes(
-            client_init_frame
-                .get(OFF_CI_MC..CLIENT_INIT_FRAME_LEN)
-                .ok_or(ChannelError::MalformedFrame)?,
-        )
-        .map_err(|_| {
-            zeroize_bytes(&mut server_entropy);
-            ChannelError::InvalidPeerKey
-        })?;
-
         // Expand 512-bit explicit server entropy into independent per-primitive coins via SHAKE256.
         let mut xof = Shake256::new();
         xof.update(b"blaze-pqc-channel-server-seeds-v1\0");
@@ -628,55 +608,71 @@ impl MaxSkepticHandshake {
         zeroize_bytes(&mut server_entropy);
         let mut reader = xof.finalize_xof();
 
+        check_output(out, SERVER_RESP_FRAME_LEN)?;
+        let client_x25519_pk = read_handshake(client_init_frame, CLIENT_INIT_FRAME_LEN)?;
+
+        // Parse & validate all remaining handshake components up front.
+        let mlkem_ek = MlKem1024EncapKey::from_bytes(
+            client_init_frame
+                .get(OFF_MLKEM..OFF_CI_FRODO)
+                .ok_or(ChannelError::MalformedFrame)?,
+        )
+        .map_err(|_| ChannelError::InvalidPeerKey)?;
+        let frodo_pk: &[u8; FRODO976_PK_LEN] = client_init_frame
+            .get(OFF_CI_FRODO..OFF_CI_HQC)
+            .ok_or(ChannelError::MalformedFrame)?
+            .try_into()
+            .map_err(|_| ChannelError::InvalidPeerKey)?;
+        let hqc_pk = Hqc128PublicKey::from_bytes(
+            client_init_frame
+                .get(OFF_CI_HQC..OFF_CI_MC)
+                .ok_or(ChannelError::MalformedFrame)?,
+        )
+        .map_err(|_| ChannelError::InvalidPeerKey)?;
+        let mc_ct = McEliece348864Ciphertext::from_bytes(
+            client_init_frame
+                .get(OFF_CI_MC..CLIENT_INIT_FRAME_LEN)
+                .ok_or(ChannelError::MalformedFrame)?,
+        )
+        .map_err(|_| ChannelError::InvalidPeerKey)?;
+
         let mut x25519_sk = [0u8; 32];
-        let mut mlkem_m = [0u8; 32];
-        let mut frodo_mu = [0u8; FRODO976_ENCAPS_SEED_LEN];
-        let mut hqc_rand = [0u8; HQC128_ENCAPS_SEED_LEN];
-        let mut slh_rand = [0u8; 16];
         reader.read(&mut x25519_sk);
-        reader.read(&mut mlkem_m);
-        reader.read(&mut frodo_mu);
-        reader.read(&mut hqc_rand);
-        reader.read(&mut slh_rand);
 
         // 1. Ephemeral X25519 key agreement (reject weak low-order client keys).
         let server_x25519_pk = x25519_public_key(x25519_sk);
         let ss_x25519_res = x25519_checked(x25519_sk, client_x25519_pk);
         zeroize_bytes(&mut x25519_sk);
-        let mut ss_x25519 = match ss_x25519_res {
-            Ok(ss) => ss,
-            Err(_) => {
-                zeroize_bytes(&mut mlkem_m);
-                zeroize_bytes(&mut frodo_mu);
-                zeroize_bytes(&mut hqc_rand);
-                zeroize_bytes(&mut slh_rand);
-                return Err(ChannelError::InvalidPeerKey);
-            }
-        };
+        let ss_x25519 = ss_x25519_res
+            .map(|mut bytes| SharedSecret::take_from(&mut bytes))
+            .map_err(|_| ChannelError::InvalidPeerKey)?;
 
         write_handshake(out, SERVER_RESP_PAYLOAD_LEN, &server_x25519_pk)?;
 
         // 2. ML-KEM-1024 encapsulation.
+        let mut mlkem_m = [0u8; 32];
+        reader.read(&mut mlkem_m);
         let (mlkem_ct, ss_mlkem) = mlkem_ek.encapsulate(mlkem_m);
         zeroize_bytes(&mut mlkem_m);
-        if let Some(dst) = out.get_mut(OFF_MLKEM..OFF_SR_FRODO) {
-            dst.copy_from_slice(mlkem_ct.as_bytes());
-        }
+        out.get_mut(OFF_MLKEM..OFF_SR_FRODO)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(mlkem_ct.as_bytes());
 
         // 3. FrodoKEM-976 encapsulation (ciphertext written directly into `out`).
-        let ss_frodo = frodokem::encapsulate_ss32_into(
-            frodo_pk,
-            &frodo_mu,
-            output_field(out, OFF_SR_FRODO)?,
-        );
+        let frodo_out = output_field(out, OFF_SR_FRODO)?;
+        let mut frodo_mu = [0u8; FRODO976_ENCAPS_SEED_LEN];
+        reader.read(&mut frodo_mu);
+        let ss_frodo = frodokem::encapsulate_ss32_into(frodo_pk, &frodo_mu, frodo_out);
         zeroize_bytes(&mut frodo_mu);
 
         // 4. HQC-128 encapsulation.
+        let mut hqc_rand = [0u8; HQC128_ENCAPS_SEED_LEN];
+        reader.read(&mut hqc_rand);
         let (hqc_ct, ss_hqc) = hqc_pk.encapsulate(&hqc_rand);
         zeroize_bytes(&mut hqc_rand);
-        if let Some(dst) = out.get_mut(OFF_SR_HQC..OFF_SR_SIG) {
-            dst.copy_from_slice(hqc_ct.as_bytes());
-        }
+        out.get_mut(OFF_SR_HQC..OFF_SR_SIG)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(hqc_ct.as_bytes());
 
         // 5. Classic McEliece decapsulation (constant-time implicit rejection on invalid CT).
         let ss_mceliece = mceliece::decapsulate(server_sk.mc_sk, &mc_ct);
@@ -687,21 +683,23 @@ impl MaxSkepticHandshake {
         let mc_pk_hash = multi_hash_combine(DOMAIN_MCPK_HASH, &[server_sk.mc_pk]);
         let sig_digest = signature_digest(out, &client_init_hash, &mc_pk_hash, &server_slh_pk)?;
 
+        let mut slh_rand = [0u8; 16];
+        reader.read(&mut slh_rand);
         let slh_sig = server_sk
             .slh_sk
-            .sign(&sig_digest, SLH_SIG_CONTEXT, Some(slh_rand))
-            .map_err(|_| ChannelError::SignatureVerificationFailed)?;
+            .sign(&sig_digest, SLH_SIG_CONTEXT, Some(slh_rand));
         zeroize_bytes(&mut slh_rand);
+        let slh_sig = slh_sig.map_err(|_| ChannelError::SignatureVerificationFailed)?;
 
-        if let Some(dst) = out.get_mut(OFF_SR_SIG..SERVER_RESP_FRAME_LEN) {
-            dst.copy_from_slice(slh_sig.as_bytes());
-        }
+        out.get_mut(OFF_SR_SIG..SERVER_RESP_FRAME_LEN)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(slh_sig.as_bytes());
 
         let full_transcript_hash =
             multi_hash_combine(DOMAIN_FULL_TRANSCRIPT, &[&sig_digest, slh_sig.as_bytes()]);
 
         let channel = derive_channel_keys(
-            &ss_x25519,
+            ss_x25519.as_bytes(),
             &ss_mlkem,
             &ss_frodo,
             &ss_hqc,
@@ -710,7 +708,6 @@ impl MaxSkepticHandshake {
             full_transcript_hash,
             false,
         );
-        zeroize_bytes(&mut ss_x25519);
 
         Ok((channel, SERVER_RESP_FRAME_LEN))
     }
@@ -763,16 +760,18 @@ fn derive_channel_keys(
     zeroize_bytes(&mut master_secret);
 
     let (tx_key, rx_key, tx_dir, rx_dir) = if is_client {
-        (c2s_key, s2c_key, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT)
+        (&c2s_key, &s2c_key, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT)
     } else {
-        (s2c_key, c2s_key, DIR_SERVER_TO_CLIENT, DIR_CLIENT_TO_SERVER)
+        (&s2c_key, &c2s_key, DIR_SERVER_TO_CLIENT, DIR_CLIENT_TO_SERVER)
     };
+    let tx = CascadedAead::new(*tx_key);
+    let rx = CascadedAead::new(*rx_key);
     zeroize_bytes(&mut c2s_key);
     zeroize_bytes(&mut s2c_key);
 
     SecureChannel {
-        tx: CascadedAead::new(tx_key),
-        rx: CascadedAead::new(rx_key),
+        tx,
+        rx,
         tx_seq: 0,
         rx_seq: 0,
         tx_dir,
@@ -862,27 +861,22 @@ impl SecureChannel {
         let seq = self.tx_seq;
         let ct_end = RECORD_HEADER_LEN.saturating_add(plaintext.len());
 
-        if let Some(hdr_len) = out.get_mut(..4) {
-            hdr_len.copy_from_slice(&payload_len_u32.to_be_bytes());
-        }
-        if let Some(hdr_seq) = out.get_mut(4..RECORD_HEADER_LEN) {
-            hdr_seq.copy_from_slice(&seq.to_be_bytes());
-        }
+        *output_field(out, 0)? = payload_len_u32.to_be_bytes();
+        *output_field(out, 4)? = seq.to_be_bytes();
 
         let nonce = Self::make_nonce(self.tx_dir, seq);
         let aad = Self::make_aad(self.tx_dir, payload_len_u32, seq);
 
-        let tag = {
-            let ct_buf = out
-                .get_mut(RECORD_HEADER_LEN..ct_end)
-                .ok_or(ChannelError::MalformedFrame)?;
-            ct_buf.copy_from_slice(plaintext);
-            self.tx.seal_in_place(nonce, &aad, ct_buf)
-        };
-
-        if let Some(tag_dst) = out.get_mut(ct_end..total_len) {
-            tag_dst.copy_from_slice(&tag);
-        }
+        let (prefix, trailer) = out.split_at_mut(ct_end);
+        let tag_dst = output_field::<CASCADED_TAG_LEN>(trailer, 0)?;
+        let ct_buf = prefix.get_mut(RECORD_HEADER_LEN..).ok_or(ChannelError::MalformedFrame)?;
+        ct_buf.copy_from_slice(plaintext);
+        let mut tag = self.tx.try_seal_in_place(nonce, &aad, ct_buf).map_err(|_| {
+            zeroize_bytes(ct_buf);
+            ChannelError::AuthenticationFailed
+        })?;
+        *tag_dst = tag;
+        zeroize_bytes(&mut tag);
 
         self.tx_seq += 1;
         Ok(total_len)
@@ -913,7 +907,7 @@ impl SecureChannel {
         let ct_src = frame
             .get(RECORD_HEADER_LEN..ct_end)
             .ok_or(ChannelError::MalformedFrame)?;
-        let tag_arr: [u8; CASCADED_TAG_LEN] = frame
+        let tag_arr: &[u8; CASCADED_TAG_LEN] = frame
             .get(ct_end..)
             .ok_or(ChannelError::MalformedFrame)?
             .try_into()
@@ -924,7 +918,7 @@ impl SecureChannel {
 
         let nonce = Self::make_nonce(self.rx_dir, seq);
         let aad = Self::make_aad(self.rx_dir, payload_len_u32, seq);
-        if self.rx.open_in_place(nonce, &aad, out_slice, &tag_arr).is_err() {
+        if self.rx.open_in_place(nonce, &aad, out_slice, tag_arr).is_err() {
             // `CascadedAead::open_in_place` already zeroizes `out_slice`.
             return Err(ChannelError::AuthenticationFailed);
         }
@@ -957,7 +951,13 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    use super::*;
+    use super::{
+        CASCADED_TAG_LEN, CLIENT_INIT_FRAME_LEN, ChannelError, MCELIECE_348864_PK_LEN,
+        MCELIECE_348864_SEED_LEN, MaxSkepticHandshake, McEliece348864SecretKey, OFF_MLKEM,
+        OFF_SR_SIG, Psk, RECORD_HEADER_LEN, RECORD_OVERHEAD_LEN, SERVER_RESP_FRAME_LEN,
+        SecureChannel, ServerIdentity, ServerSecretIdentity, decode_length, decode_u32_frame,
+        encode_u32_frame, output_field,
+    };
     use crate::mceliece::{KeygenScratch, keygen_into as mceliece_keygen_into};
     use crate::slh_dsa::{SLH_DSA_SHAKE_128S_SEED_LEN, SlhDsaShake128sKeyPair};
 
@@ -970,14 +970,20 @@ mod tests {
     fn server_fixture() -> &'static TestServerFixture {
         static FIXTURE: OnceLock<TestServerFixture> = OnceLock::new();
         FIXTURE.get_or_init(|| {
-            let mut mc_pk: Box<[u8; MCELIECE_348864_PK_LEN]> = vec![0u8; MCELIECE_348864_PK_LEN]
-                .into_boxed_slice()
-                .try_into()
-                .expect("exact McEliece pk len");
+            let bytes = vec![0u8; MCELIECE_348864_PK_LEN].into_boxed_slice();
+            let Ok(mut mc_pk): Result<Box<[u8; MCELIECE_348864_PK_LEN]>, _> = bytes.try_into() else {
+                panic!("incorrect McEliece public key length");
+            };
             let mut mc_sk = McEliece348864SecretKey::zeroed();
             let mut scratch = Box::new(KeygenScratch::new());
-            mceliece_keygen_into(&[0x33u8; MCELIECE_348864_SEED_LEN], &mut mc_pk, &mut mc_sk, &mut scratch)
-                .expect("mceliece keygen");
+            if let Err(error) = mceliece_keygen_into(
+                &[0x33u8; MCELIECE_348864_SEED_LEN],
+                &mut mc_pk,
+                &mut mc_sk,
+                &mut scratch,
+            ) {
+                panic!("McEliece keygen failed: {error:?}");
+            }
 
             let mut slh_seed = [0u8; SLH_DSA_SHAKE_128S_SEED_LEN];
             for (i, dst) in slh_seed.iter_mut().enumerate() {
@@ -993,7 +999,7 @@ mod tests {
         client_psk: Option<&Psk>,
         server_psk: Option<&Psk>,
         seed_tag: u8,
-    ) -> (SecureChannel, SecureChannel) {
+    ) -> Result<(SecureChannel, SecureChannel), ChannelError> {
         let fix = server_fixture();
         let server_pub = ServerIdentity {
             mc_pk: &fix.mc_pk,
@@ -1010,8 +1016,7 @@ mod tests {
             &server_pub,
             [seed_tag.wrapping_add(0x10); 64],
             &mut cinit_buf,
-        )
-        .expect("client_init");
+        )?;
         assert_eq!(cinit_len, CLIENT_INIT_FRAME_LEN);
 
         let mut sresp_buf = vec![0u8; SERVER_RESP_FRAME_LEN];
@@ -1021,37 +1026,35 @@ mod tests {
             &cinit_buf[..cinit_len],
             [seed_tag.wrapping_add(0x80); 64],
             &mut sresp_buf,
-        )
-        .expect("server_respond");
+        )?;
         assert_eq!(sresp_len, SERVER_RESP_FRAME_LEN);
 
         let client_ch =
-            MaxSkepticHandshake::client_finish(&mut cstate, client_psk, &sresp_buf[..sresp_len])
-                .expect("client_finish");
+            MaxSkepticHandshake::client_finish(&mut cstate, client_psk, &sresp_buf[..sresp_len])?;
         // Single-use guarantee: reusing handshake state fails with HandshakeAlreadyFinished.
         assert_eq!(
             MaxSkepticHandshake::client_finish(&mut cstate, client_psk, &sresp_buf[..sresp_len])
                 .err(),
             Some(ChannelError::HandshakeAlreadyFinished)
         );
-        (client_ch, server_ch)
+        Ok((client_ch, server_ch))
     }
 
     #[test]
-    fn full_5_family_handshake_with_psk_and_bidirectional_records() {
+    fn full_5_family_handshake_with_psk_and_bidirectional_records() -> Result<(), ChannelError> {
         let psk = Psk::from_bytes([0xa5u8; 32]);
-        let (mut client, mut server) = establish_pair(Some(&psk), Some(&psk), 1);
+        let (mut client, mut server) = establish_pair(Some(&psk), Some(&psk), 1)?;
         assert_eq!(client.session_id(), server.session_id());
 
         // Client -> Server message.
         let msg1 = b"hello from 5-family post-quantum client (X25519+MLKEM1024+Frodo976+HQC128+McEliece)";
         let mut frame1 = vec![0u8; msg1.len() + RECORD_OVERHEAD_LEN];
-        let f1_len = client.seal_frame(msg1, &mut frame1).expect("seal c2s");
+        let f1_len = client.seal_frame(msg1, &mut frame1)?;
         assert_eq!(f1_len, msg1.len() + RECORD_OVERHEAD_LEN);
         assert_eq!(client.tx_seq(), 1);
 
         let mut out1 = vec![0u8; msg1.len()];
-        let n1 = server.open_frame(&frame1[..f1_len], &mut out1).expect("open c2s");
+        let n1 = server.open_frame(&frame1[..f1_len], &mut out1)?;
         assert_eq!(&out1[..n1], msg1);
         assert_eq!(server.rx_seq(), 1);
 
@@ -1060,29 +1063,30 @@ mod tests {
             .map(|i| u8::try_from((i * 13 + 3) & 0xff).unwrap_or(0))
             .collect();
         let mut big_frame = vec![0u8; big_msg.len() + RECORD_OVERHEAD_LEN];
-        let bf_len = server.seal_frame(&big_msg, &mut big_frame).expect("seal 80 KiB s2c");
+        let bf_len = server.seal_frame(&big_msg, &mut big_frame)?;
         let mut big_out = vec![0u8; big_msg.len()];
-        let bn = client.open_frame(&big_frame[..bf_len], &mut big_out).expect("open 80 KiB s2c");
+        let bn = client.open_frame(&big_frame[..bf_len], &mut big_out)?;
         assert_eq!(bn, big_msg.len());
         assert_eq!(big_out, big_msg);
 
         // Also verify u32 framing directly carries a full 261 KiB Classic McEliece PK.
         let fix = server_fixture();
         let mut mc_frame = vec![0u8; MCELIECE_348864_PK_LEN + 4];
-        let mc_n = encode_u32_frame(&fix.mc_pk[..], &mut mc_frame).expect("encode 261 KB pk");
+        let mc_n = encode_u32_frame(&fix.mc_pk[..], &mut mc_frame)?;
         assert_eq!(mc_n, MCELIECE_348864_PK_LEN + 4);
-        assert_eq!(decode_u32_frame(&mc_frame[..mc_n]).expect("decode"), &fix.mc_pk[..]);
+        assert_eq!(decode_u32_frame(&mc_frame[..mc_n])?, &fix.mc_pk[..]);
+        Ok(())
     }
 
     #[test]
-    fn wrong_psk_fails_cleanly() {
+    fn wrong_psk_fails_cleanly() -> Result<(), ChannelError> {
         let psk_a = Psk::from_bytes([0x11u8; 32]);
         let psk_b = Psk::from_bytes([0x22u8; 32]);
-        let (mut client, mut server) = establish_pair(Some(&psk_a), Some(&psk_b), 2);
+        let (mut client, mut server) = establish_pair(Some(&psk_a), Some(&psk_b), 2)?;
 
         let msg = b"must not decrypt under mismatched PSK";
         let mut frame = vec![0u8; msg.len() + RECORD_OVERHEAD_LEN];
-        let flen = client.seal_frame(msg, &mut frame).expect("seal");
+        let flen = client.seal_frame(msg, &mut frame)?;
         let mut out = vec![0xffu8; msg.len()];
         assert_eq!(
             server.open_frame(&frame[..flen], &mut out),
@@ -1091,18 +1095,19 @@ mod tests {
         assert!(out.iter().all(|&b| b == 0));
 
         // PSK vs no-PSK also fails cleanly.
-        let (mut client2, mut server2) = establish_pair(Some(&psk_a), None, 3);
-        let flen2 = client2.seal_frame(msg, &mut frame).expect("seal");
+        let (mut client2, mut server2) = establish_pair(Some(&psk_a), None, 3)?;
+        let flen2 = client2.seal_frame(msg, &mut frame)?;
         let mut out2 = vec![0xffu8; msg.len()];
         assert_eq!(
             server2.open_frame(&frame[..flen2], &mut out2),
             Err(ChannelError::AuthenticationFailed)
         );
         assert!(out2.iter().all(|&b| b == 0));
+        Ok(())
     }
 
     #[test]
-    fn tampered_transcript_and_slh_dsa_signature_fail_authentication() {
+    fn tampered_transcript_and_slh_dsa_signature_fail_authentication() -> Result<(), ChannelError> {
         let fix = server_fixture();
         let server_pub = ServerIdentity {
             mc_pk: &fix.mc_pk,
@@ -1117,8 +1122,7 @@ mod tests {
         // Case 1: Tamper a ciphertext byte inside ServerResp body -> SLH-DSA signature rejects.
         let mut cinit = vec![0u8; CLIENT_INIT_FRAME_LEN];
         let (mut cstate, _) =
-            MaxSkepticHandshake::client_init(&server_pub, [0x41u8; 64], &mut cinit)
-                .expect("client_init");
+            MaxSkepticHandshake::client_init(&server_pub, [0x41u8; 64], &mut cinit)?;
         let mut sresp = vec![0u8; SERVER_RESP_FRAME_LEN];
         let (_srv1, _) = MaxSkepticHandshake::server_respond(
             &server_sec,
@@ -1126,46 +1130,54 @@ mod tests {
             &cinit,
             [0x42u8; 64],
             &mut sresp,
-        )
-        .expect("server_respond");
+        )?;
 
         let mut tampered_body = sresp.clone();
-        *tampered_body.get_mut(OFF_MLKEM + 10).expect("ML-KEM ciphertext byte") ^= 0x01;
+        let Some(byte) = tampered_body.get_mut(OFF_MLKEM + 10) else {
+            panic!("missing ML-KEM ciphertext byte");
+        };
+        *byte ^= 0x01;
         assert_eq!(
             MaxSkepticHandshake::client_finish(&mut cstate, None, &tampered_body).err(),
             Some(ChannelError::SignatureVerificationFailed)
         );
 
+        assert!(cstate.secrets.is_none());
+        assert_eq!(cstate.finish(None, &[]).err(), Some(ChannelError::HandshakeAlreadyFinished));
+        assert_eq!(
+            cstate.finish(None, &sresp).err(),
+            Some(ChannelError::HandshakeAlreadyFinished)
+        );
+
         // Case 2: Tamper a byte inside the SLH-DSA signature itself -> rejects.
         let (mut cstate2, _) =
-            MaxSkepticHandshake::client_init(&server_pub, [0x43u8; 64], &mut cinit)
-                .expect("client_init 2");
+            MaxSkepticHandshake::client_init(&server_pub, [0x43u8; 64], &mut cinit)?;
         let (_srv2, _) = MaxSkepticHandshake::server_respond(
             &server_sec,
             None,
             &cinit,
             [0x44u8; 64],
             &mut sresp,
-        )
-        .expect("server_respond 2");
+        )?;
         let mut tampered_sig = sresp;
         tampered_sig[OFF_SR_SIG + 5] ^= 0x80;
         assert_eq!(
             MaxSkepticHandshake::client_finish(&mut cstate2, None, &tampered_sig).err(),
             Some(ChannelError::SignatureVerificationFailed)
         );
+        Ok(())
     }
 
     #[test]
-    fn replayed_and_reordered_frames_rejected() {
-        let (mut client, mut server) = establish_pair(None, None, 4);
+    fn replayed_and_reordered_frames_rejected() -> Result<(), ChannelError> {
+        let (mut client, mut server) = establish_pair(None, None, 4)?;
 
         let m0 = b"frame zero";
         let m1 = b"frame one";
         let mut f0 = vec![0u8; m0.len() + RECORD_OVERHEAD_LEN];
         let mut f1 = vec![0u8; m1.len() + RECORD_OVERHEAD_LEN];
-        let n0 = client.seal_frame(m0, &mut f0).expect("seal 0");
-        let n1 = client.seal_frame(m1, &mut f1).expect("seal 1");
+        let n0 = client.seal_frame(m0, &mut f0)?;
+        let n1 = client.seal_frame(m1, &mut f1)?;
 
         // Out-of-order delivery (frame 1 before frame 0) is rejected.
         let mut out = vec![0u8; 64];
@@ -1176,7 +1188,7 @@ mod tests {
         assert_eq!(server.rx_seq(), 0);
 
         // In-order frame 0 succeeds.
-        let pt0_len = server.open_frame(&f0[..n0], &mut out).expect("open 0");
+        let pt0_len = server.open_frame(&f0[..n0], &mut out)?;
         assert_eq!(&out[..pt0_len], m0);
 
         // Replay of frame 0 is rejected.
@@ -1186,17 +1198,34 @@ mod tests {
         );
 
         // In-order frame 1 succeeds.
-        let pt1_len = server.open_frame(&f1[..n1], &mut out).expect("open 1");
+        let pt1_len = server.open_frame(&f1[..n1], &mut out)?;
         assert_eq!(&out[..pt1_len], m1);
+        Ok(())
     }
 
     #[test]
-    fn tampered_ciphertext_or_tag_rejected_and_wiped_and_nonce_overflow_refused() {
-        let (mut client, mut server) = establish_pair(None, None, 5);
+    fn record_length_requires_the_exact_tag_and_header() -> Result<(), ChannelError> {
+        let overhead = 8 + CASCADED_TAG_LEN;
+        let mut frame = [0u8; RECORD_OVERHEAD_LEN];
+        *output_field(&mut frame, 0)? = 40u32.to_be_bytes();
+        assert_eq!(decode_length(&frame, overhead), Ok((40, 0)));
+        let [short @ .., _] = &frame;
+        assert!(matches!(decode_length(short, overhead), Err(ChannelError::TruncatedFrame { .. })));
+        *output_field(&mut frame, 0)? = 39u32.to_be_bytes();
+        assert_eq!(decode_length(&frame, overhead), Err(ChannelError::MalformedFrame));
+        *output_field(&mut frame, 0)? = 41u32.to_be_bytes();
+        assert_eq!(decode_length(&frame, overhead), Err(ChannelError::MalformedFrame));
+        assert_eq!(decode_length(&frame, usize::MAX), Err(ChannelError::MalformedFrame));
+        Ok(())
+    }
+
+    #[test]
+    fn tampered_ciphertext_or_tag_rejected_and_wiped_and_nonce_overflow_refused() -> Result<(), ChannelError> {
+        let (mut client, mut server) = establish_pair(None, None, 5)?;
 
         let msg = b"secret payload requiring atomic wipe on tamper";
         let mut frame = vec![0u8; msg.len() + RECORD_OVERHEAD_LEN];
-        let flen = client.seal_frame(msg, &mut frame).expect("seal");
+        let flen = client.seal_frame(msg, &mut frame)?;
 
         // Flip ciphertext bit, inner tag bit, and outer tag bit.
         let positions = [
@@ -1228,5 +1257,6 @@ mod tests {
             server.open_frame(&frame[..flen], &mut out),
             Err(ChannelError::NonceOverflow)
         );
+        Ok(())
     }
 }

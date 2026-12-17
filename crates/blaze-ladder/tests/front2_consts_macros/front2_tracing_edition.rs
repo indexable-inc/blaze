@@ -25,6 +25,7 @@
 //! NOT YET RUN: written by a write-only lane (2026-11-21). Every verdict is printed first.
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
+use crate::test_assert::Must;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Texts, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
@@ -123,7 +124,7 @@ impl<'t> SourceTexts<'t> for WithLibs<'t> {
 /// Each user body's verdict: `Some(n)` checked with `n` findings, `None` refused; each printed.
 fn verdicts() -> Vec<(&'static str, Option<usize>)> {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
+    let home = std::env::var("HOME").must("HOME");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let root = "/user/src/main.rs";
@@ -134,12 +135,12 @@ fn verdicts() -> Vec<(&'static str, Option<usize>)> {
         dir: "/user/",
         root,
         files: &user_files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("an edition"),
         panic: blaze_build::Panic::Unwind,
     };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates: Vec<CrateInput<'_>> = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).must("crate index")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     assert!(sysroot.core.is_some(), "the toolchain at {shelf} has a `core` unit");
     let first = crates.len();
@@ -170,9 +171,9 @@ fn verdicts() -> Vec<(&'static str, Option<usize>)> {
     let texts = WithLibs { base: &inputs.texts, first, files: &lib_files };
     let names = resolve_crates(&crates, sysroot, &texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (three crates): {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: USER }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("checker frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("the body checker: {e}"));
-    let key_of = |name: &str| names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect(name);
+    let key_of = |name: &str| names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).must(name);
     let mut out = Vec::new();
     for name in ["closure_2018", "call_2018", "closure_2024", "call_2024", "call_direct", "owned_2018"] {
         let (types, v) = world.check_borrows(BodyRef::Free(key_of(name)), alloc);

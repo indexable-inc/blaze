@@ -5,16 +5,16 @@ pub(crate) const RULE: Module = Module {
     template: Template::DuplicateContainer,
     name: "duplicate-container",
     lint: "duplicate_container",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
             name: "legacy-container",
-            message: "use the canonical `using alloc: Alloc<'_>` container (`Vec`, `String`, `Soa`, `Map`, `Set`, `Box`, `Buckets`, `Lists`, `BitCol`, `SmallTagCol`, `FlatMap`, `FlatSet`) instead of a duplicate `A*`/`B*`/`Frame*`/`Unmanaged*` container family",
+            message: "use `blaze_own::cap::{Vec, String, Box}` and `blaze_hash::cap::{Map, Set}` (also in `bstd::cap`) with `using alloc: Alloc<'_>` and `DropWith<Alloc<'_>>`",
         },
         Kind {
             name: "cap-alias",
-            message: "drop the transitional `Cap*` alias and use the canonical container name (`Vec`, `String`, `Map`, `Set`, `Box`, `Soa`) directly",
+            message: "drop the transitional `Cap*` alias and use the canonical name from `bstd::cap` directly",
         },
     ],
 };
@@ -52,13 +52,6 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         }
         0
     };
-    if let Some(prev) = i.checked_sub(1) {
-        if view.punct(prev, b'.')
-            || matches!(view.ident(prev), Some("struct" | "enum" | "type" | "trait" | "fn" | "mod"))
-        {
-            return;
-        }
-    }
     sink.report(view.span(i, i), kind);
 }
 
@@ -97,9 +90,23 @@ mod tests {
     }
 
     #[test]
+    fn container_names_in_declarations_and_import_aliases_are_bindings() {
+        for (rule, scope, kind) in [
+            (Rule::DuplicateContainer, FILE, "legacy-container"),
+            (Rule::LegacyVecInBlazeEdition, FILE.in_blaze_edition(), "legacy-vec-in-blaze-edition"),
+        ] {
+            for text in ["union FrameVec { n: u32 }", "use other::Thing as FrameVec;", "use other::{Thing as FrameVec};"] {
+                assert!(found(rule, text, scope).is_empty(), "{text}");
+            }
+            assert_eq!(found(rule, "use other::FrameVec as Rows;", scope), [(kind, "FrameVec")]);
+            assert_eq!(found(rule, "type Row<T> = <T as FrameVec>::Item;", scope), [(kind, "FrameVec")]);
+        }
+    }
+
+    #[test]
     fn skips_canonical_names_declarations_members_and_trivia() {
         none(Rule::DuplicateContainer, &[
-            "use bstd::{Vec, String, Map, Set, Soa, Box, Buckets, Lists, BitCol, SmallTagCol, FlatMap, FlatSet};",
+            "use bstd::cap::{Vec, String, Map, Set, Soa, Box, Buckets, Lists, BitCol, SmallTagCol, FlatMap, FlatSet};",
             "pub struct FrameSet;",
             "pub type ABox = Vec<u8>;",
             "pub enum FrameMap {}",

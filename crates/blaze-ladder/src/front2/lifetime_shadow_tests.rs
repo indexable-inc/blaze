@@ -29,19 +29,19 @@ fn main() {}
 fn a_head_shadowing_a_lifetime_in_scope_is_refused() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = blaze_own::format_in!(alloc, "{home}/{}", blaze_paths::home::TOOLCHAIN);
-    let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
+    let shelf = std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(shelf.as_str().into())), "installed toolchain");
     let files = [("/shadow/src/main.rs".to_string(), SOURCE.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024");
     let user = UserCrate { name: "shadow", dir: "/shadow/", root: "/shadow/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
     let erased = blaze_own::Erased::new(&frame);
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "front2");
     let bodies = world.bodies(alloc);
     let body = |want: &str| {
         bodies
@@ -49,7 +49,7 @@ fn a_head_shadowing_a_lifetime_in_scope_is_refused() {
             .find_map(|&(body, _)| match body {
                 BodyRef::Member { name, .. } if name == want => Some(body),
                 BodyRef::Free(k) if names.item_text(k)?.name == Some(want) => Some(body),
-                _ => None,
+                BodyRef::Member { .. } | BodyRef::Free(_) => None,
             })
             .unwrap_or_else(|| panic!("missing fixture fn `{want}`"))
     };

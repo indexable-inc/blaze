@@ -24,7 +24,7 @@ use core::fmt;
 use blaze_core::claim_table::{Claimed, TaskId};
 use blaze_ids::ContentId;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, FixedString, FixedVec, LinearGuard, format_into};
+use blaze_own::{Alloc, DropWith, FixedString, FixedVec, LinearGuard};
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::ask::{ASK_REFUSED, AskError, Asked, Asker, AskerOpts, Board, Given, Maker, Plant, Step};
@@ -210,7 +210,7 @@ fn run_case(tape: &Tape, p: P) -> Result<(), Broke> using alloc: Alloc<'static> 
     let bodies = w.early.len();
     let board = Board::new_in(64, u32::try_from(bodies).expect("at most three bodies") + 1, alloc).map_err(|e| {
         let mut text = Default::default();
-        format_into!(&mut text, "{e}");
+        fmt::write(&mut text, format_args!("{e}")).expect("format board error");
         Broke::Harness(text)
     })?;
     let observer = TaskId(u32::try_from(bodies).expect("at most three bodies"));
@@ -416,7 +416,7 @@ fn a_chain_past_the_bound_is_refused_and_ends_its_claims() {
     let (out, words) = chain_of_four(2);
     let error = out.expect_err("a chain of four under a bound of two");
     let mut why = FixedString::<256>::new();
-    format_into!(&mut why, "{error}");
+    fmt::write(&mut why, format_args!("{error}")).expect("format bound error");
     assert!(why.contains("2 deep"), "{why}");
     let refused = Given::Failed(ASK_REFUSED).word();
     assert_eq!(words, [Some(refused), Some(refused), Some(refused), None],"every claim held ended refused; fact 3 never claimed");
@@ -428,4 +428,55 @@ fn the_same_chain_under_a_bound_it_fits_is_made() {
     assert_eq!(out.expect("chain fits"), Asked::Ready(Given::Made(value(0))));
     let expected: [Option<u32>; 4] = core::array::from_fn(|f| Some(value(f)));
     assert_eq!(words, expected);
+}
+
+#[test]
+fn early_resume_keeps_one_waiter_link() {
+    let alloc = heap();
+    let board = Board::new_in(4, 2, alloc).expect("two tasks");
+    let mut w = World::default();
+    w.deps.push(FixedVec::new()).expect("one fact");
+    let starts = RefCell::new([0u32; MOST_FACTS]);
+    let broke = RefCell::new(None);
+    let mut maker = SimMaker { world: &w, starts: &starts, broke: &broke };
+    let mut owner = Asker::new(AskerOpts { board: &board, me: TaskId(0), alloc, .. });
+    let mut reader = Asker::new(AskerOpts { board: &board, me: TaskId(1), alloc, .. });
+    let parked = Asked::Parked { on: need(0) };
+    assert_eq!(owner.ask(&mut maker, need(0), 0, &mut |_| {}).expect("claim"), Asked::Yielded);
+    assert_eq!(reader.ask(&mut maker, need(0), 1, &mut |_| {}).expect("wait"), parked);
+    assert_eq!(reader.resume(&mut maker, 1, &mut |_| {}).expect("still waiting"), parked);
+    assert_eq!(reader.counts().parked, 1);
+    let mut woken = None;
+    let ready = Asked::Ready(Given::Made(value(0)));
+    let answer = owner.resume(&mut maker, 1, &mut |t| assert_eq!(woken.replace(t), None));
+    assert_eq!(answer.expect("publish"), ready);
+    assert_eq!(woken, Some(TaskId(1)));
+    assert_eq!(reader.resume(&mut maker, 1, &mut |_| {}).expect("read"), ready);
+}
+
+#[test]
+fn each_cycle_need_is_needed_by_its_successor() {
+    let alloc = heap();
+    let board = Board::new_in(8, 3, alloc).expect("three tasks");
+    let mut w = World::default();
+    for next in [1, 2, 0] {
+        let mut deps = FixedVec::new();
+        deps.push(next).expect("one edge");
+        w.deps.push(deps).expect("three facts");
+    }
+    let starts = RefCell::new([0u32; MOST_FACTS]);
+    let broke = RefCell::new(None);
+    let mut maker = SimMaker { world: &w, starts: &starts, broke: &broke };
+    let mut a = Asker::new(AskerOpts { board: &board, me: TaskId(0), alloc, .. });
+    let mut b = Asker::new(AskerOpts { board: &board, me: TaskId(1), alloc, .. });
+    let mut c = Asker::new(AskerOpts { board: &board, me: TaskId(2), alloc, .. });
+    assert_eq!(a.ask(&mut maker, need(0), 0, &mut |_| {}).expect("claim a"), Asked::Yielded);
+    assert_eq!(c.ask(&mut maker, need(2), 1, &mut |_| {}).expect("wait on a"), Asked::Parked { on: need(0) });
+    assert_eq!(b.ask(&mut maker, need(1), 1, &mut |_| {}).expect("wait on c"), Asked::Parked { on: need(2) });
+    let err = a.resume(&mut maker, 1, &mut |t| assert_eq!(t, TaskId(2))).expect_err("a closes the cycle");
+    let AskError::Cycle { needs } = err else { panic!("expected a cycle") };
+    assert_eq!(needs.as_slice(), &[need(0), need(2), need(1)]);
+    let failed = Asked::Ready(Given::Failed(1));
+    assert_eq!(c.resume(&mut maker, 1, &mut |t| assert_eq!(t, TaskId(1))).expect("fail c"), failed);
+    assert_eq!(b.resume(&mut maker, 1, &mut |_| {}).expect("fail b"), failed);
 }

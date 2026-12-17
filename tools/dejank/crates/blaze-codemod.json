@@ -1,0 +1,116 @@
+{
+  "crate": "blaze-codemod",
+  "lane": "H493",
+  "edition_2026_11_ready": true,
+  "zero_as_cast": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3973,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H493",
+      "severity": "P1",
+      "summary": "Protect pipe operators, preserve string substitutions and keep generated imports idempotent around aliases and comments.",
+      "mechanism": "Treat |> as joint punctuation in patterns and edits and recognize absolute paths after it. Resolve cooked string continuations before substituting $rest. Compare grouped self aliases against the requested import and consume complete trailing comment tokens before inserting a use line.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Replace O(K*L) repeated line-splice edits with single-pass O(L + K log K) sorted non-overlapping span splicing",
+      "mechanism": "Sorted and validated non-overlapping byte spans before a single output assembly pass, returning explicit errors on invalid/overlapping spans and using exhaustive token/literal matches.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3941,
+      "lane": "H73",
+      "severity": "P1",
+      "summary": "Eliminate recursive backtracking, delimiter/index hazards, token fusion, unsafe $rest escaping, and malformed import/migration rewrites",
+      "mechanism": "Replaced recursive TokenPattern backtracking and repeated suffix scans with iterative bounded matching, precompiled capture slots, validated delimiter pairing, and explicit work-limit errors; enforced lexical path boundaries without fusing adjacent tokens while preserving comments/trivia; added lexer-aware $rest escaping and template validation; separated script headers from rule fragments, validated use paths, deduplicated nested grouped/self imports, and removed forbidden integer casts.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3973,
+      "lane": "H105",
+      "severity": "P1",
+      "summary": "Close numeric/operator/raw-string token fusion, doc-comment match/migration loss, and BOM/CRLF import seam bugs",
+      "mechanism": "Guarded numeric literal, raw-string, and multi-char operator boundaries against fusion and partial `<-` matches; advanced past outer matches rejected for doc comments so independent nested matches still apply; preserved doc comments during allocator migration and preserved BOM and CRLF formatting on generated imports.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Reject malformed token ranges and invalid edit offsets",
+      "mechanism": "Check delimiter bounds and angle balance when splitting arguments, exclude return arrows and require UTF-8 boundaries for edits.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Preserve missing-token handling on Stage-0",
+      "mechanism": "Use negated is_some_and checks for delimiter validation and match the optional token kind explicitly for import aliases.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Bound speculative allocation for source rewrites",
+      "mechanism": "Limit initial reservations to 1,024 edits or 64 KiB of text and retain fallible growth. Six-rule static audit only. No builds or tests.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Remove stored allocators from codemod vectors and retain token length errors",
+      "mechanism": "Guard cap::Vec scratch buffers through fallible rewrites, release retained hunks through the source allocator and report conversion causes with byte offsets. Migration rules and CLI entry points are unchanged. Source review only.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H460",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove implicit slice dereferencing from MatchHunks.",
+      "mechanism": "Use MatchHunks::as_slice for previews, counts, equality, debug formatting and tests. The CLI uses the plan renderers and never dereferences MatchHunks.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean single-file #![no_std] zero-unsafe sans-IO lexical codemod engine over blaze-lex. H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
+  },
+  "conclusions": [
+    "H493 static review only. No builds or tests ran. Public signatures and edition readiness flags are unchanged.",
+    "H460 static audit and edits only. No local builds, checks or tests ran. No external callers of the token and argument helpers changed by #4292. The CLI still uses the same rule and rendering signatures.",
+    "Span edit application is single-pass O(L + K log K) with explicit overlap errors (#3881).",
+    "Full line-by-line audit of lib.rs completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], explicit allocators, and Stage-0 compatibility (#3941).",
+    "Semantic name resolution and type-driven allocator inference remain intentionally outside this lexical codemod engine (#3941).",
+    "Cross-crate seam with blaze-fmt verified: token-boundary fusion guards, UTF-8 span slicing, doc-comment retention, and BOM/CRLF handling agree cleanly (#3973).",
+    "H523 LLM-first whole-port: glob imports 1->0, unwrap/expect 81->0, finite-enum wildcards ->0; added canonical / effect row and named call argument support with call-scoped label classification. Static review only; no builds or tests run.",
+    "H557 Pattern visitors borrow scratch slices and MatchHunks owns its entries during construction. The migration prefix matrix covers Box and the fixture checks that drop_with survives rewriting. Static review only."
+  ]
+}

@@ -1,6 +1,7 @@
 //! Inline component hover card prefabs (`hn::ChatPeek*`, `hn::Peek*`, ported from `scene/widgets/peek.flecs`).
 
 use crate::look::Breath;
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Pointer, Pressable};
 use harness_native_ui_layout_api::{Align, FixedSize, Flex, FlexAxis, Justify, Opens, Padding, Side, Size, SizeKind, Sizing};
@@ -8,13 +9,6 @@ use harness_native_ui_look_api::{Fill, HoverLook, PressLook, Shape, TextStyle};
 use harness_native_ui_node_api::{Clip, Placed};
 use harness_native_ui_spring_api::Spring;
 use harness_native_ui_text_api::{Icon, Picture, Surface};
-
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
 
 fn hover_of(f: Fill, pad: f32, radius: f32) -> HoverLook {
     HoverLook { dark: f.dark, light: f.light, pad, radius }
@@ -25,14 +19,14 @@ fn press_of(f: Fill) -> PressLook {
 }
 
 pub fn build(w: WorldRef<'_>) {
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_on_accent = w.var::<Fill>("tone_on_accent");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_gh_ci_failure = w.var::<Fill>("tone_gh_ci_failure");
-    let tone_gh_ci_pending = w.var::<Fill>("tone_gh_ci_pending");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_on_accent = tone(w, "tone_on_accent");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_gh_ci_failure = tone(w, "tone_gh_ci_failure");
+    let tone_gh_ci_pending = tone(w, "tone_gh_ci_pending");
 
     let menu_gap = tok(w, "menu_gap");
     let inline_peek_gap = tok(w, "inline_peek_gap");

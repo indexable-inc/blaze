@@ -32,18 +32,16 @@ use blaze_swiss::sync::Once;
 /// [`LazyKey::get_or`]: a lazy key filled from a key its caller drew.
 mod drawn;
 
-// libc's door to the operating system's randomness (POSIX 2024; macOS 10.12, glibc 2.25, musl,
-// wasi-libc): fills `len` bytes, at most 256, and returns 0, or -1 with `errno` set.
+// SAFETY: libc declares getentropy(void *, size_t) returning int under the C ABI.
+// The caller supplies writable storage for at most 256 bytes.
 #[cfg(not(windows))]
-#[allow(blaze::sans_io_core, reason = "`SipKey::random`'s draw, kept until intern takes a handed key")]
 unsafe extern "C" {
     fn getentropy(buf: *mut u8, len: usize) -> i32;
 }
 
-// Windows CNG `ProcessPrng` (bcryptprimitives.dll): fills `cbdata` bytes from the OS CSPRNG
-// and returns non-zero on success.
+// SAFETY: bcryptprimitives.dll exports ProcessPrng(PBYTE, SIZE_T) returning
+// a 32-bit BOOL with the Windows system calling convention.
 #[cfg(windows)]
-#[allow(blaze::sans_io_core, reason = "`SipKey::random`'s draw, kept until intern takes a handed key")]
 #[link(name = "bcryptprimitives", kind = "raw-dylib")]
 unsafe extern "system" {
     fn ProcessPrng(pbdata: *mut u8, cbdata: usize) -> i32;
@@ -75,7 +73,6 @@ impl SipKey {
     /// Deprecated: take the key from bstd's `Io::sip_key` and hand it to [`SipKey::new`] (or
     /// [`LazyKey::get_or`]). Callers: intern/src/table.rs:48, and through [`LazyKey::get`]
     /// intern/src/intern.rs:62 and intern/src/intern_slice.rs:60.
-    #[allow(blaze::sans_io_core, reason = "the ambient draw kept until intern takes a handed key")]
     pub fn random() -> SipKey {
         let mut bytes = [0_u8; 16];
         #[cfg(not(windows))]
@@ -92,9 +89,11 @@ impl SipKey {
             let ok = unsafe { ProcessPrng(bytes.as_mut_ptr(), bytes.len()) };
             assert!(ok != 0, "ProcessPrng refused 16 bytes for a SipHash key ({ok})");
         }
-        let [low, high] = [&bytes[..8], &bytes[8..]]
-            .map(|half| u64::from_le_bytes(half.try_into().expect("eight bytes")));
-        SipKey::new(low, high)
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+        SipKey::new(
+            u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+            u64::from_le_bytes([i, j, k, l, m, n, o, p]),
+        )
     }
 
     /// The key's two words, for a format that stores it.
@@ -175,7 +174,7 @@ impl SipHasher {
     #[inline(always)]
     fn short_write(&mut self, word: u64, size: usize) {
         debug_assert!((1..=8).contains(&size) && (size == 8 || word >> (8 * size) == 0));
-        self.length += size;
+        self.length = self.length.wrapping_add(size);
         self.tail |= word << (8 * self.ntail);
         let needed = 8 - self.ntail;
         if size < needed {
@@ -191,20 +190,21 @@ impl SipHasher {
 impl Hasher for SipHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        self.length += bytes.len();
+        self.length = self.length.wrapping_add(bytes.len());
         let mut rest = bytes;
         if self.ntail != 0 {
             let fill = (8 - self.ntail).min(rest.len());
-            self.tail |= load(&rest[..fill]) << (8 * self.ntail);
+            let (prefix, suffix) = rest.split_at(fill);
+            self.tail |= load(prefix) << (8 * self.ntail);
             if self.ntail + fill < 8 {
                 self.ntail += fill;
                 return;
             }
             compress::<1>(&mut self.v, self.tail);
-            rest = &rest[fill..];
+            rest = suffix;
         }
-        while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
-            compress::<1>(&mut self.v, u64::from_le_bytes(*chunk));
+        while let Some((chunk, tail)) = crate::fold::take_block::<8>(rest) {
+            compress::<1>(&mut self.v, u64::from_le_bytes(chunk));
             rest = tail;
         }
         self.tail = load(rest);
@@ -213,7 +213,7 @@ impl Hasher for SipHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        finish::<1, 3>(self.v, ((self.length as u64) << 56) | self.tail)
+        finish::<1, 3>(self.v, (crate::word64(self.length) << 56) | self.tail)
     }
 
     #[inline]
@@ -238,43 +238,47 @@ impl Hasher for SipHasher {
 
     #[inline]
     fn write_u128(&mut self, it: u128) {
-        self.short_write(it as u64, 8);
-        self.short_write((it >> 64) as u64, 8);
+        let (lo, hi) = crate::fold::halves(it);
+        self.short_write(lo, 8);
+        self.short_write(hi, 8);
     }
 
     #[inline]
     fn write_usize(&mut self, it: usize) {
-        self.short_write(it as u64, 8);
+        self.short_write(crate::word64(it), 8);
     }
 
     #[inline]
     fn write_i8(&mut self, it: i8) {
-        self.write_u8(it as u8);
+        self.write_u8(u8::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_i16(&mut self, it: i16) {
-        self.write_u16(it as u16);
+        self.write_u16(u16::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_i32(&mut self, it: i32) {
-        self.write_u32(it as u32);
+        self.write_u32(u32::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_i64(&mut self, it: i64) {
-        self.write_u64(it as u64);
+        self.write_u64(u64::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_i128(&mut self, it: i128) {
-        self.write_u128(it as u128);
+        self.write_u128(u128::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_isize(&mut self, it: isize) {
-        self.write_u64(it as u64);
+        #[cfg(target_pointer_width = "64")]
+        self.write_i64(i64::from_ne_bytes(it.to_ne_bytes()));
+        #[cfg(target_pointer_width = "32")]
+        self.write_i64(i64::from(i32::from_ne_bytes(it.to_ne_bytes())));
     }
 }
 
@@ -283,22 +287,25 @@ impl Hasher for SipHasher {
 fn load(bytes: &[u8]) -> u64 {
     debug_assert!(bytes.len() <= 8);
     let mut word = [0; 8];
-    word[..bytes.len()].copy_from_slice(bytes);
+    for (slot, byte) in word.iter_mut().zip(bytes) {
+        *slot = *byte;
+    }
     u64::from_le_bytes(word)
 }
 
 #[inline(always)]
 fn round(v: &mut [u64; 4]) {
-    v[0] = v[0].wrapping_add(v[1]);
-    v[1] = v[1].rotate_left(13) ^ v[0];
-    v[0] = v[0].rotate_left(32);
-    v[2] = v[2].wrapping_add(v[3]);
-    v[3] = v[3].rotate_left(16) ^ v[2];
-    v[0] = v[0].wrapping_add(v[3]);
-    v[3] = v[3].rotate_left(21) ^ v[0];
-    v[2] = v[2].wrapping_add(v[1]);
-    v[1] = v[1].rotate_left(17) ^ v[2];
-    v[2] = v[2].rotate_left(32);
+    let [a, b, c, d] = v;
+    *a = a.wrapping_add(*b);
+    *b = b.rotate_left(13) ^ *a;
+    *a = a.rotate_left(32);
+    *c = c.wrapping_add(*d);
+    *d = d.rotate_left(16) ^ *c;
+    *a = a.wrapping_add(*d);
+    *d = d.rotate_left(21) ^ *a;
+    *c = c.wrapping_add(*b);
+    *b = b.rotate_left(17) ^ *c;
+    *c = c.rotate_left(32);
 }
 
 /// The state SipHash starts from under `key`.
@@ -315,9 +322,11 @@ fn init(key: SipKey) -> [u64; 4] {
 /// Takes in one word: `C` rounds.
 #[inline(always)]
 fn compress<const C: usize>(v: &mut [u64; 4], m: u64) {
-    v[3] ^= m;
+    let [.., last] = v;
+    *last ^= m;
     (0..C).for_each(|_| round(v));
-    v[0] ^= m;
+    let [first, ..] = v;
+    *first ^= m;
 }
 
 /// Takes in the last word (the bytes left, little-endian, and the length's low byte on top)
@@ -325,9 +334,11 @@ fn compress<const C: usize>(v: &mut [u64; 4], m: u64) {
 #[inline(always)]
 fn finish<const C: usize, const D: usize>(mut v: [u64; 4], last: u64) -> u64 {
     compress::<C>(&mut v, last);
-    v[2] ^= 0xff;
+    let [_, _, third, _] = &mut v;
+    *third ^= 0xff;
     (0..D).for_each(|_| round(&mut v));
-    v[0] ^ v[1] ^ v[2] ^ v[3]
+    let [a, b, c, d] = v;
+    a ^ b ^ c ^ d
 }
 
 /// SipHash-`C`-`D`: `C` rounds a word, `D` to finish.
@@ -335,9 +346,9 @@ fn finish<const C: usize, const D: usize>(mut v: [u64; 4], last: u64) -> u64 {
 pub(crate) fn sip<const C: usize, const D: usize>(key: SipKey, bytes: &[u8]) -> u64 {
     let mut v = init(key);
     let mut rest = bytes;
-    while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
-        compress::<C>(&mut v, u64::from_le_bytes(*chunk));
+    while let Some((chunk, tail)) = crate::fold::take_block::<8>(rest) {
+        compress::<C>(&mut v, u64::from_le_bytes(chunk));
         rest = tail;
     }
-    finish::<C, D>(v, ((bytes.len() as u64) << 56) | load(rest))
+    finish::<C, D>(v, (crate::word64(bytes.len()) << 56) | load(rest))
 }

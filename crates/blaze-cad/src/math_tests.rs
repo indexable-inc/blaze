@@ -18,7 +18,7 @@
 
 use core::f64::consts::FRAC_PI_2;
 use core::fmt;
-use std::format;
+use crate::tests::test_text;
 
 use blaze_math::{Interval, TRIG_MEDIUM_BELOW, ulp_distance};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
@@ -59,19 +59,65 @@ impl fmt::Display for MathBroken {
 }
 
 // The harness's own planted bugs test the oracles, not blaze-math.
-blaze_sim::plants! {
-    enum MathPlant breaks MathBroken {
-        None,
-        /// The value moved one ulp past the bound before it is compared.
-        Nudge => MathBroken::Ulps { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MathPlant {
+    None,
+    /// The value moved one ulp past the bound before it is compared.
+    Nudge,
+}
+
+impl blaze_sim::Plants for MathPlant {}
+
+impl blaze_sim::Plant<MathBroken> for MathPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::Nudge];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Nudge => "Nudge",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MathBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::Nudge => blaze_sim::Expect::new(
+                stringify!(MathBroken::Ulps { .. }),
+                |broken| matches!(broken, MathBroken::Ulps { .. }),
+            ),
+        }
     }
 }
 
-blaze_sim::plants! {
-    enum HullPlant breaks MathBroken {
-        None,
-        /// The interval replaced by the value at its middle.
-        Shrunk => MathBroken::NotContained { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HullPlant {
+    None,
+    /// The interval replaced by the value at its middle.
+    Shrunk,
+}
+
+impl blaze_sim::Plants for HullPlant {}
+
+impl blaze_sim::Plant<MathBroken> for HullPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::Shrunk];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Shrunk => "Shrunk",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MathBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::Shrunk => blaze_sim::Expect::new(
+                stringify!(MathBroken::NotContained { .. }),
+                |broken| matches!(broken, MathBroken::NotContained { .. }),
+            ),
+        }
     }
 }
 
@@ -123,7 +169,7 @@ fn bound(f: F, x: f64, y: f64) -> u64 {
             // (`e^750 > 2^1024`), so both sides round to a signed zero or infinity. Below 750 the
             // bound is at most 752, so nothing saturates.
             let k = (y * x.abs().ln()).abs();
-            if y == 0.0 || x == 1.0 || !k.is_finite() || k > 750.0 { 0 } else { (1.0 + k).ceil() as u64 + 1 }
+            if y == 0.0 || x == 1.0 || !k.is_finite() || k > 750.0 { 0 } else { crate::trunc_u64((1.0 + k).ceil()) + 1 }
         }
     }
 }
@@ -194,9 +240,9 @@ fn draw(tape: &Tape, f: F, label: &'static str) -> f64 {
         1 => {
             // Near a multiple of pi/2, a few ulp away: small multiples and huge ones.
             let k = if tape.coin("huge multiple") {
-                tape.int_in(1..=(1i64 << 62), "multiple of pi/2") as f64
+                crate::i64_f64(tape.int_in(1..=(1i64 << 62), "multiple of pi/2"))
             } else {
-                tape.int_in(1..=1_000_000i64, "multiple of pi/2") as f64
+                crate::i64_f64(tape.int_in(1..=1_000_000i64, "multiple of pi/2"))
             };
             let n = tape.int_in(-4..=4i64, "ulps away");
             let base = k * FRAC_PI_2;
@@ -207,7 +253,7 @@ fn draw(tape: &Tape, f: F, label: &'static str) -> f64 {
             F::Exp => tape.f64_in(-745.0..=709.0, label),
             F::Ln => tape.f64_in(0.0..=1e6, label),
             F::Pow => tape.f64_in(0.0..=10.0, label),
-            _ => tape.f64_in(-100.0..=100.0, label),
+            F::Sin | F::Cos | F::Tan | F::Atan | F::Atan2 | F::Cbrt => tape.f64_in(-100.0..=100.0, label),
         },
         3 => f64::from_bits(tape.below(u64::MAX, label)),
         4 => {
@@ -290,12 +336,12 @@ fn interval_of(tape: &Tape, f: &'static str) -> (f64, f64) {
 fn hull_case(tape: &Tape, plant: impl Planted<HullPlant> + Copy) -> Result<(), Broken<MathBroken>> {
     let f = *tape.pick(&["exp", "ln", "sin", "cos", "sqrt", "atan2", "pow_const"], "interval function").unwrap_or(&"exp");
     let (lo, hi) = interval_of(tape, f);
-    let x = Interval::new(lo, hi).map_err(|e| Broken::Harness(format!("{e:?}")))?;
+    let x = Interval::new(lo, hi).map_err(|e| Broken::Harness(test_text(format_args!("{e:?}"))))?;
     // `pow_const` states `k > 0` (it is monotone increasing there); it does not refuse others.
     let k = *tape.pick(&[2.0, 3.0, 0.5, 1.5, 7.25], "exponent").unwrap_or(&2.0);
     // atan2's second operand: a box away from the cut half the time.
     let (xl, xh) = (tape.f64_in(-10.0..=10.0, "x low"), tape.f64_in(0.0..=3.0, "x width"));
-    let other = Interval::new(xl, xl + xh).map_err(|e| Broken::Harness(format!("{e:?}")))?;
+    let other = Interval::new(xl, xl + xh).map_err(|e| Broken::Harness(test_text(format_args!("{e:?}"))))?;
     let at_mid = |p: f64| -> (f64, f64) {
         match f {
             "exp" => (blaze_math::exp(p), p.exp()),

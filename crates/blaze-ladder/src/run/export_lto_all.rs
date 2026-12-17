@@ -22,7 +22,7 @@
 //!    borrowing lower-SCC `InlineBody`s and `CallClobbers` lock-free from `DagOutputs` and
 //!    consuming in-memory `BuiltLir`s with zero `BLZLIR03` encode/decode round-trip.
 
-use blaze_build::shape_mono::{Refusal, ShapeDeduper, TargetAbi};
+use blaze_build::shape_mono::Stats as ShapeStats;
 use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
@@ -33,24 +33,24 @@ use blaze_emit::{
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_lir::{
-    Block, BlockKind, Flags, Op, Ty,
+    Block, BlockKind, Flags, Op, Ty, VtableMethodOffset, VtableSlotOffset, find_vtable_load_slot,
     body::{Bodies, BodyId, DatumId, Target},
     defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DefuncSite, defunctionalize, defunctionalize_auto},
-    func::{FnAttrs, Inline, ParamKind, RefId, RefKind, RefRec, SigId},
+    func::{FnAttrs, Inline, RefId, RefKind, RefRec, SigId},
     inline::{
         ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided_with_cache,
     },
     lto::{
-        DagOutputs, LtoNodeWatch, LtoRunner, ModuleBody, OptimizedBody, SccOrder,
+        DagOutputs, HeapSymbol, LtoNodeWatch, LtoRunner, ModuleBody, OptimizedBody, SccOrder,
         SequentialLtoRunner, lto_optimize_module_par_with_budget_and_watch,
         promote_body_heap_to_stack_with_escape, summarize_escape_with_callees, tarjan_sccs,
     },
     pgo::{BodyWeight, PgoSiteTable, SiteEntry},
     simplify::{
-        AllocRole, RegBudget, SimplifyError,
+        HeapFwdCallRole, RegBudget, SimplifyError,
         devirt::{
             DirectTarget, IndirectTarget, direct_devirt, find_direct_func_addr_site,
-            find_vtable_load_site, sig_fingerprint, speculative_devirt,
+            sig_fingerprint, speculative_devirt,
         },
         rules::{RuleFuel, apply_rules},
         simplify_linear,
@@ -61,7 +61,7 @@ use blaze_lir::{
 };
 use blaze_own::blaze_int::{Int, idx as u32_idx};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, SharedAlloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, Vec};
 use blaze_tier::record::{MAGIC as BZCODE10_MAGIC, RelocKind, read as read_bzcode10};
 use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet};
 use blaze_typeck::ItemKey;
@@ -74,7 +74,7 @@ use super::{
     SymIndexMap, built_lir_size_hint, compute_loop_heat, decode_built_lir,
     encode_built_lir, find_body_idx, has_normal_return, hash_blzlir02_bytes_for_dedup,
     hash_built_lir_for_dedup, is_zero_call_leaf, pgo_cumulative_hot_cutoff,
-    push_vtable_datum, put_at, should_expand_non_seed,
+    put_at, should_expand_non_seed,
     should_keep_non_seed, EXPORT_PGO_PROFILE_DOMAIN, HOT_CALLER_HEAT_DIV, HOT_LEAF_THRESHOLD,
     MAX_IMPORT_HOPS, MAX_LOOP_DEPTH_EXP, PGO_DECAY_DEN, PGO_DECAY_NUM, STATIC_STRAIGHT_LINE_WEIGHT,
 };
@@ -82,7 +82,8 @@ use super::super::session::codec::{self, put_len, put_u32, put_u64};
 use crate::body_ids::Walk;
 use crate::code_records::{Callee, CodeRecordError, DirectIselAttempt, InstanceNames};
 use crate::front2::builtins_shim::BoundRef;
-use crate::guarded::{Covariant, Guarded, dedup_sorted, guard};
+use crate::guarded::{Covariant, Guarded, SharedVec, dedup_sorted, guard};
+use crate::run::make_one::quotient_arguments;
 use crate::run::make_one::session::{self, CompileSession, MachineDeclarations};
 use crate::symbols::{static_symbol, tls_symbol};
 
@@ -146,17 +147,16 @@ fn is_adj_reachable(
     let mut stack: [(usize, u8); 64] = [(0, 0); 64];
     let mut sp = 0usize;
     for &next_u32 in csr_row(adj_offsets, adj, from_node) {
-        if let Ok(next) = usize::try_from(next_u32)
-            && next != from_node
-            && sp < stack.len()
-        {
-            stack[sp] = (next, max_hops - 1);
-            sp += 1;
+        if let Ok(next) = usize::try_from(next_u32) {
+            if let Some(slot) = stack.get_mut(sp).filter(|_| next != from_node) {
+                *slot = (next, max_hops - 1);
+                sp += 1;
+            }
         }
     }
     while sp > 0 {
         sp -= 1;
-        let (cur, rem) = stack[sp];
+        let Some(&(cur, rem)) = stack.get(sp) else { return false };
         if has_adj_edge(adj_offsets, adj, cur, to_node) {
             return true;
         }
@@ -164,13 +164,14 @@ fn is_adj_reachable(
             continue;
         }
         for &next_u32 in csr_row(adj_offsets, adj, cur) {
-            if let Ok(next) = usize::try_from(next_u32)
-                && next != cur
-                && next != from_node
-                && sp < stack.len()
-            {
-                stack[sp] = (next, rem - 1);
-                sp += 1;
+            if let Ok(next) = usize::try_from(next_u32) {
+                if next == cur || next == from_node {
+                    continue;
+                }
+                if let Some(slot) = stack.get_mut(sp) {
+                    *slot = (next, rem - 1);
+                    sp += 1;
+                }
             }
         }
     }
@@ -301,10 +302,10 @@ pub fn extract_direct_calls(
         if target.space != Space::Func {
             continue;
         }
-        if let Some(&node_idx) = node_by_sym.get(&target.symbol.0)
-            && let Ok(node_u32) = u32::try_from(node_idx)
-        {
-            out.push(node_u32);
+        if let Some(&node_idx) = node_by_sym.get(&target.symbol.0) {
+            if let Ok(node_u32) = u32::try_from(node_idx) {
+                out.push(node_u32);
+            }
         }
     }
     out.sort_unstable();
@@ -337,6 +338,13 @@ pub struct ExportAllLtoOut<'a> {
     pub nominal_instances: u64,
     pub canonical_shapes: u64,
     pub dedup_saved: u64,
+    /// Generic rows folded by exact post-lowering equality. Pre-lowering
+    /// sharing happens upstream in the walk, before these rows exist.
+    pub quotient_hits: u64,
+    /// Eligible generic representatives retained by this LTO run.
+    pub quotient_misses: u64,
+    /// Missed generic rows without sufficient evidence for sharing.
+    pub quotient_ineligible: u64,
     /// Optimized rows replacing their baseline `HomeCodeStore` entries in the exported binary.
     pub rows: Vec<LtoRowResult, SharedAlloc<'static>>,
     /// Any `Space::Func` targets referenced by post-LTO records or vtables not yet in `Walk`.
@@ -479,7 +487,10 @@ fn read_keyed_section<'b, K>(
 
 fn read_fixed_section<'b, const N: usize>(r: &mut ByteReader<'b>) -> Option<&'b [[u8; N]]> {
     let len = r.len()?.checked_mul(N)?;
-    Some(r.take(len)?.as_chunks::<N>().0)
+    match blaze_own::pod::cast_slice(r.take(len)?) {
+        Ok(rows) => Some(rows),
+        Err(_) => None,
+    }
 }
 
 /// Zero-copy validates and decodes a `BLZOLT01` record into a [`CachedLtoView`].
@@ -556,20 +567,53 @@ pub fn decode_lto_scc_header(bytes: &[u8]) -> Option<CachedLtoView<'_>> {
     Some(view)
 }
 
+// A source may outlive its worker and be released by a different worker. Keep
+// the shared allocator with the index, never a worker's scratch allocation.
+type ForeignIndex = (CapMap<ItemKey, usize>, SharedAlloc<'static>);
+
+struct IndexedForeignStatics {
+    rows: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
+    index: LinearGuard<ForeignIndex, fn(ForeignIndex)>,
+}
+
+impl IndexedForeignStatics {
+    fn new(rows: Vec<BuiltForeignStatic, SharedAlloc<'static>>) -> Self {
+        fn release(#[blaze::consumes] (map, shared): ForeignIndex) {
+            map.drop_with(shared.local());
+        }
+        let shared = *rows.allocator();
+        let release_index: fn(ForeignIndex) = release;
+        let local = shared.local();
+        let mut index = with alloc = local {
+            LinearGuard::new((CapMap::with_capacity(rows.len()), shared), release_index)
+        };
+        with alloc = local {
+            for (at, row) in rows.iter().enumerate() {
+                index.0.entry(row.item).or_insert(at);
+            }
+        }
+        Self { rows, index }
+    }
+
+    fn lookup(&self, item: ItemKey) -> Option<&BuiltForeignStatic> {
+        self.rows.get(*self.index.0.get(&item)?)
+    }
+}
+
 /// Self-contained post-LTO inlineable body stored in the active wavefront frontier and optionally
 /// embedded in `BLZOLT01` for incremental cache-hit inlining. All `imported_refs` are already
 /// flattened into its own reference tables, so callers resolve imports in 1 hop with zero
 /// transitive chains across dropped batches.
 struct InlineBody {
     func: blaze_lir::Func<SharedAlloc<'static>>,
-    funcs: Vec<BuiltCallee, SharedAlloc<'static>>,
-    statics: Vec<ItemKey, SharedAlloc<'static>>,
-    c_statics: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
-    vtables: Vec<Symbol, SharedAlloc<'static>>,
+    funcs: SharedVec<BuiltCallee>,
+    statics: SharedVec<ItemKey>,
+    c_statics: IndexedForeignStatics,
+    vtables: SharedVec<Symbol>,
     vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-    tls: Vec<ItemKey, SharedAlloc<'static>>,
-    c_text: Vec<u8, SharedAlloc<'static>>,
-    declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+    tls: SharedVec<ItemKey>,
+    c_text: SharedVec<u8>,
+    declared: SharedVec<(ItemKey, SharedVec<u8>)>,
     approx_bytes: usize,
 }
 
@@ -577,17 +621,18 @@ impl InlineBody {
     #[expect(clippy::too_many_arguments, reason = "takes ownership of the flattened LIR tables without cloning them")]
     fn new(
         func: blaze_lir::Func<SharedAlloc<'static>>,
-        funcs: Vec<BuiltCallee, SharedAlloc<'static>>,
-        statics: Vec<ItemKey, SharedAlloc<'static>>,
+        funcs: SharedVec<BuiltCallee>,
+        statics: SharedVec<ItemKey>,
         c_statics: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
-        vtables: Vec<Symbol, SharedAlloc<'static>>,
+        vtables: SharedVec<Symbol>,
         vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-        tls: Vec<ItemKey, SharedAlloc<'static>>,
-        c_text: Vec<u8, SharedAlloc<'static>>,
-        declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+        tls: SharedVec<ItemKey>,
+        c_text: SharedVec<u8>,
+        declared: SharedVec<(ItemKey, SharedVec<u8>)>,
     ) -> Self {
         let mut body = Self {
-            func, funcs, statics, c_statics, vtables, vtable_data, tls, c_text, declared, approx_bytes: 0,
+            func, funcs, statics, c_statics: IndexedForeignStatics::new(c_statics),
+            vtables, vtable_data, tls, c_text, declared, approx_bytes: 0,
         };
         body.approx_bytes = body.estimate_bytes();
         body
@@ -597,10 +642,6 @@ impl InlineBody {
         session::callee_at(&self.c_text, &self.funcs, place)
     }
 
-    fn foreign_static(&self, item: ItemKey) -> Option<(&str, bool)> {
-        session::foreign_static(&self.c_text, &self.c_statics, item)
-    }
-
     fn estimate_bytes(&self) -> usize {
         self.func
             .ops
@@ -608,6 +649,8 @@ impl InlineBody {
             .saturating_mul(16)
             .saturating_add(self.func.extra.len().saturating_mul(4))
             .saturating_add(self.funcs.len().saturating_mul(36))
+            .saturating_add(self.c_statics.rows.len().saturating_mul(32))
+            .saturating_add(self.c_statics.index.0.capacity().saturating_mul(32))
             .saturating_add(self.vtable_data.iter().map(|(_, b)| b.len() + 40).sum::<usize>())
             .saturating_add(self.declared.iter().map(|(_, n)| n.len() + 32).sum::<usize>())
             .saturating_add(self.c_text.len())
@@ -615,29 +658,29 @@ impl InlineBody {
     }
 }
 
-fn encode_inline_body(body: &InlineBody, alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
+fn encode_inline_body(body: &InlineBody, alloc: SharedAlloc<'static>) -> Option<SharedVec<u8>> {
     let func_bytes = blaze_lir::persist::to_bytes_in(&body.func.view(), alloc);
     let est = 64usize
         .saturating_add(func_bytes.len())
         .saturating_add(body.funcs.len().saturating_mul(33))
         .saturating_add(body.statics.len().saturating_mul(16))
-        .saturating_add(body.c_statics.len().saturating_mul(25))
+        .saturating_add(body.c_statics.rows.len().saturating_mul(25))
         .saturating_add(body.vtables.len().saturating_mul(32))
         .saturating_add(body.tls.len().saturating_mul(16))
         .saturating_add(body.c_text.len())
         .saturating_add(body.declared.len().saturating_mul(48));
-    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(est, alloc);
+    let mut out: SharedVec<u8> = SharedVec::with_capacity_in(est, alloc);
     put_len(&mut out, func_bytes.len())?;
-    out.extend_from_slice(func_bytes.as_slice());
+    out.extend_from_slice_in(func_bytes.as_slice());
 
     codec::put_funcs(&mut out, body.funcs.as_slice())?;
     codec::put_items(&mut out, body.statics.as_slice())?;
-    codec::put_c_statics(&mut out, body.c_statics.as_slice())?;
+    codec::put_c_statics(&mut out, body.c_statics.rows.as_slice())?;
     codec::put_symbols(&mut out, body.vtables.as_slice())?;
     codec::put_vtable_data(&mut out, body.vtable_data.as_slice())?;
     codec::put_items(&mut out, body.tls.as_slice())?;
     put_len(&mut out, body.c_text.len())?;
-    out.extend_from_slice(body.c_text.as_slice());
+    out.extend_from_slice_in(body.c_text.as_slice());
     codec::put_declared_rows(&mut out, body.declared.as_slice())?;
     Some(out)
 }
@@ -647,15 +690,29 @@ fn decode_inline_body(bytes: &[u8], alloc: SharedAlloc<'static>) -> Option<Inlin
     let func_len = r.len()?;
     let func = blaze_lir::persist::read_to_func_in(r.take(func_len)?, alloc).ok()?;
 
-    let funcs = r.table(alloc, ByteReader::callee)?;
-    let statics = r.items(alloc)?;
+    fn table<'a, T>(
+        reader: &mut ByteReader<'a>,
+        shared: SharedAlloc<'static>,
+        row: impl FnMut(&mut ByteReader<'a>) -> Option<T>,
+    ) -> Option<SharedVec<T>> {
+        let mut rows = SharedVec::new_in(shared);
+        reader.read_table(row, |value| rows.push_in(value))?;
+        Some(rows)
+    }
+
+    let funcs = table(&mut r, alloc, ByteReader::callee)?;
+    let statics = table(&mut r, alloc, |r| Some(ItemKey(r.u128()?)))?;
     let c_statics = r.c_statics(alloc)?;
-    let vtables = r.table(alloc, ByteReader::sym)?;
+    let vtables = table(&mut r, alloc, ByteReader::sym)?;
     let vtable_data = r.vtable_data(alloc)?;
-    let tls = r.items(alloc)?;
+    let tls = table(&mut r, alloc, |r| Some(ItemKey(r.u128()?)))?;
     let c_text_len = r.len()?;
-    let c_text = Vec::from_slice_in(r.take(c_text_len)?, alloc);
-    let declared = r.declared(alloc, true)?;
+    let c_text = SharedVec::from_slice_in(r.take(c_text_len)?, alloc);
+    let declared = table(&mut r, alloc, |r| {
+        let item = ItemKey(r.u128()?);
+        let len = r.len()?;
+        Some((item, SharedVec::from_slice_in(r.take(len)?, alloc)))
+    })?;
     if !r.at_end() {
         return None;
     }
@@ -663,13 +720,13 @@ fn decode_inline_body(bytes: &[u8], alloc: SharedAlloc<'static>) -> Option<Inlin
     Some(InlineBody::new(func, funcs, statics, c_statics, vtables, vtable_data, tls, c_text, declared))
 }
 
-fn encode_lto_scc_skipped(alloc: SharedAlloc<'static>) -> Vec<u8, SharedAlloc<'static>> {
-    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(46, alloc);
-    out.extend_from_slice(LTO_SCC_CACHE_MAGIC);
-    out.push(0); // Skipped
+fn encode_lto_scc_skipped(alloc: SharedAlloc<'static>) -> SharedVec<u8> {
+    let mut out: SharedVec<u8> = SharedVec::with_capacity_in(46, alloc);
+    out.extend_from_slice_in(LTO_SCC_CACHE_MAGIC);
+    out.push_in(0); // Skipped
     put_u64(&mut out, CallClobbers::C_ABI_ARM64.clobbered.0);
     put_u32(&mut out, 0); // inlined_bodies
-    out.push(0); // heat_flags
+    out.push_in(0); // heat_flags
     put_u64(&mut out, 0); // own_score
     put_u64(&mut out, 0); // pgo_body_weight
     put_u64(&mut out, u64::MAX); // escape_mask (conservative)
@@ -682,7 +739,7 @@ enum CachedBodyKind {
 }
 
 fn put_lto_body_header(
-    out: &mut Vec<u8, SharedAlloc<'static>>,
+    out: &mut SharedVec<u8>,
     clobbers: CallClobbers,
     inlined_bodies: u32,
     heat: BodyHeat,
@@ -711,16 +768,16 @@ fn put_lto_body_header(
         heat_flags |= HEAT_FLAG_HAS_INLINE_BODY;
     }
 
-    out.extend_from_slice(LTO_SCC_CACHE_MAGIC);
-    out.push(status);
+    out.extend_from_slice_in(LTO_SCC_CACHE_MAGIC);
+    out.push_in(status);
     put_u64(out, clobbers.clobbered.0);
     put_u32(out, inlined_bodies);
-    out.push(heat_flags);
+    out.push_in(heat_flags);
     put_u64(out, heat.own_score);
     put_u64(out, pgo_body_weight);
     put_u64(out, escape_mask);
     if let Some(profile) = deferred_profile {
-        out.push(match profile {
+        out.push_in(match profile {
             EmitProfile::Fast => 0,
             EmitProfile::MidOpt => 1,
             EmitProfile::Opt => 2,
@@ -737,16 +794,16 @@ fn encode_lto_scc_inline_only(
     emit_profile: EmitProfile,
     inline_body: &InlineBody,
     alloc: SharedAlloc<'static>,
-) -> Option<Vec<u8, SharedAlloc<'static>>> {
+) -> Option<SharedVec<u8>> {
     let inline_bytes = encode_inline_body(inline_body, alloc)?;
-    let mut out: Vec<u8, SharedAlloc<'static>> =
-        Vec::with_capacity_in(53usize.saturating_add(inline_bytes.len()), alloc);
+    let mut out: SharedVec<u8> =
+        SharedVec::with_capacity_in(53usize.saturating_add(inline_bytes.len()), alloc);
     put_lto_body_header(
         &mut out, clobbers, inlined_bodies, heat, pgo_body_weight, escape_mask,
         CachedBodyKind::InlineOnly(emit_profile),
     );
     put_len(&mut out, inline_bytes.len())?;
-    out.extend_from_slice(inline_bytes.as_slice());
+    out.extend_from_slice_in(inline_bytes.as_slice());
     Some(out)
 }
 
@@ -809,13 +866,13 @@ fn encode_lto_scc_optimized(
     record: &[u8],
     vtable_data: &[(Symbol, Vec<u8, SharedAlloc<'static>>)],
     extra_declared: &[(ItemKey, Vec<u8, SharedAlloc<'static>>)],
-    target_func_decls: &[DeclaredRow],
+    target_func_decls: &[(ItemKey, SharedVec<u8>)],
     target_statics: &[ItemKey],
     target_tls: &[ItemKey],
     hot_callees: &[Symbol],
     inline_body: Option<&InlineBody>,
     alloc: SharedAlloc<'static>,
-) -> Option<Vec<u8, SharedAlloc<'static>>> {
+) -> Option<SharedVec<u8>> {
     let inline_bytes = match inline_body {
         Some(ib) => Some(encode_inline_body(ib, alloc)?),
         None => None,
@@ -828,14 +885,14 @@ fn encode_lto_scc_optimized(
         .saturating_add(target_statics.len().saturating_mul(16))
         .saturating_add(target_tls.len().saturating_mul(16))
         .saturating_add(hot_callees.len().saturating_mul(32))
-        .saturating_add(inline_bytes.as_ref().map_or(0, Vec::len));
-    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(est, alloc);
+        .saturating_add(inline_bytes.as_ref().map_or(0, |bytes| bytes.len()));
+    let mut out: SharedVec<u8> = SharedVec::with_capacity_in(est, alloc);
     put_lto_body_header(
         &mut out, clobbers, inlined_bodies, heat, pgo_body_weight, escape_mask,
         CachedBodyKind::Optimized { has_inline_body: inline_bytes.is_some() },
     );
     put_len(&mut out, record.len())?;
-    out.extend_from_slice(record);
+    out.extend_from_slice_in(record);
 
     codec::put_vtable_data(&mut out, vtable_data)?;
     codec::put_declared_rows(&mut out, extra_declared)?;
@@ -847,7 +904,7 @@ fn encode_lto_scc_optimized(
     match inline_bytes {
         Some(ref ib) => {
             put_len(&mut out, ib.len())?;
-            out.extend_from_slice(ib.as_slice());
+            out.extend_from_slice_in(ib.as_slice());
         }
         None => {
             put_u32(&mut out, 0);
@@ -1205,9 +1262,9 @@ fn hash_lto_member(
             while sites.get(end).is_some_and(|s| s.caller == bid) {
                 end += 1;
             }
-            (bw, &sites[start..end], pgo.indirect_sites_for(bid))
+            (bw, sites.get(start..end).unwrap_or_default(), pgo.indirect_sites_for(bid))
         }
-        None => (0u64, &[][..], &[][..]),
+        None => (0u64, [].as_slice(), [].as_slice()),
     };
     h.update(&bw.to_le_bytes());
     h.update(&u64::try_from(sites_slice.len()).unwrap_or(u64::MAX).to_le_bytes());
@@ -1233,16 +1290,10 @@ fn hash_lto_callees<T: Copy>(
     hash_token: impl Fn(&mut blaze_ids::Hasher, T),
 ) {
     callees.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
-    let mut kept = 0usize;
-    for read in 0..callees.len() {
-        let entry = callees[read];
-        if kept == 0 || callees[kept - 1].0 != entry.0 {
-            callees[kept] = entry;
-            kept += 1;
-        }
-    }
-    h.update(&u64::try_from(kept).unwrap_or(u64::MAX).to_le_bytes());
-    for &(sym, token) in &callees[..kept] {
+    let mut previous = None;
+    let distinct = callees.iter().filter(move |entry| previous.replace(entry.0) != Some(entry.0));
+    h.update(&u64::try_from(distinct.clone().count()).unwrap_or(u64::MAX).to_le_bytes());
+    for &(sym, token) in distinct {
         h.update(&sym.0);
         hash_token(h, token);
     }
@@ -1355,10 +1406,10 @@ struct BatchOrigin {
     force_emitted: bool,
     lto_key: Option<[u8; 32]>,
     orig_unreachables: usize,
-    orig_refs: Vec<RefRec, SharedAlloc<'static>>,
+    orig_refs: SharedVec<RefRec>,
     funcs: Vec<BuiltCallee, SharedAlloc<'static>>,
     statics: Vec<ItemKey, SharedAlloc<'static>>,
-    c_statics: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
+    c_statics: IndexedForeignStatics,
     vtables: Vec<Symbol, SharedAlloc<'static>>,
     vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
     tls: Vec<ItemKey, SharedAlloc<'static>>,
@@ -1370,10 +1421,6 @@ struct BatchOrigin {
 impl BatchOrigin {
     fn callee_at(&self, place: u32) -> Option<Callee<'_>> {
         session::callee_at(&self.c_text, &self.funcs, place)
-    }
-
-    fn foreign_static(&self, item: ItemKey) -> Option<(&str, bool)> {
-        session::foreign_static(&self.c_text, &self.c_statics, item)
     }
 }
 
@@ -1506,7 +1553,7 @@ fn classify_batch_emit_profiles<'a, R: LtoRunner>(
                     let pgo_w = persisted_pgo.map(|pgo| pgo.body_weight(BodyId(orig.symbol.0)));
                     classify_body_emit_profile(mb.func.view(), effective_policy, pgo_w, zero_heat, effective_hot_threshold)
                 }
-                _ => EmitProfile::Fast,
+                (None, None) | (None, Some(_)) | (Some(_), None) => EmitProfile::Fast,
             };
             with alloc = alloc {
                 batch_profiles.0.push(profile);
@@ -1550,7 +1597,7 @@ enum BatchLtoBody {
     Hot(OptimizedBody<SharedAlloc<'static>>),
     ColdFast {
         func: blaze_lir::Func<SharedAlloc<'static>>,
-        imported_refs: Vec<ImportedRef, SharedAlloc<'static>>,
+        imported_refs: SharedVec<ImportedRef>,
         inlined_bodies: usize,
     },
 }
@@ -1723,15 +1770,15 @@ impl<F: FrontierView + ?Sized> Bodies for LtoFrontierBodies<'_, F> {
     }
 
     fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
-        let (rec, funcs, statics, c_statics, c_text, vtables, tls) =
+        let (rec, funcs, statics, c_statics, vtables, tls) =
             if let Some(idx) = find_body_idx(self.batch_by_sym, from.0) {
                 let b = self.batch_origins.get(idx)?;
                 let rec = b.orig_refs.get(reference.index())?;
-                (rec, &b.funcs, &b.statics, &b.c_statics, &b.c_text, &b.vtables, &b.tls)
+                (rec, b.funcs.as_slice(), b.statics.as_slice(), &b.c_statics, b.vtables.as_slice(), b.tls.as_slice())
             } else {
                 let b = self.frontier.get_inline_body(&from.0)?;
                 let rec = b.func.view().refs.get(reference.index())?;
-                (rec, &b.funcs, &b.statics, &b.c_statics, &b.c_text, &b.vtables, &b.tls)
+                (rec, b.funcs.as_slice(), b.statics.as_slice(), &b.c_statics, b.vtables.as_slice(), b.tls.as_slice())
             };
         let place = usize::try_from(rec.place).ok()?;
         match RefKind::from_word(rec.kind)? {
@@ -1741,7 +1788,7 @@ impl<F: FrontierView + ?Sized> Bodies for LtoFrontierBodies<'_, F> {
             },
             RefKind::Static => {
                 let &item = statics.get(place)?;
-                session::foreign_static(c_text, c_statics, item)
+                c_statics.lookup(item)
                     .is_none()
                     .then(|| Target::Datum(DatumId(static_symbol(item).0)))
             }
@@ -1752,11 +1799,12 @@ impl<F: FrontierView + ?Sized> Bodies for LtoFrontierBodies<'_, F> {
     }
 
     fn body(&self, id: BodyId) -> Option<blaze_lir::View<'_>> {
-        if self.allow_intra_batch
-            && let Some(b_idx) = find_body_idx(self.batch_by_sym, id.0)
-            && let Some(Some(cold_func)) = self.cold_batch_funcs.get(b_idx)
-        {
-            return Some(cold_func.view());
+        if self.allow_intra_batch {
+            if let Some(b_idx) = find_body_idx(self.batch_by_sym, id.0) {
+                if let Some(Some(cold_func)) = self.cold_batch_funcs.get(b_idx) {
+                    return Some(cold_func.view());
+                }
+            }
         }
         self.frontier.get_inline_body(&id.0).map(|ib| ib.func.view())
     }
@@ -1803,9 +1851,9 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
     progress: Option<&dyn super::LtoProgressSink>,
     shared: SharedAlloc<'static>,
     runner: &R,
-) -> Result<Vec<Option<BatchLtoBody>, SharedAlloc<'static>>, ExportLtoError> {
+) -> Result<SharedVec<Option<BatchLtoBody>>, ExportLtoError> {
     if cold_indices.is_empty() {
-        return Ok(Vec::new_in(shared));
+        return Ok(SharedVec::new_in(shared));
     }
     let bodies_overlay = LtoFrontierBodies {
         batch_origins,
@@ -1870,13 +1918,11 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
                     let simplified = simplify_linear(view, scratch)?;
                     return Ok(Some(BatchLtoBody::ColdFast {
                         func: simplified.view().to_func_in(shared),
-                        imported_refs: Vec::new_in(shared),
+                        imported_refs: SharedVec::new_in(shared),
                         inlined_bodies: 0,
                     }));
                 }
-                let mut imp_shared: Vec<ImportedRef, SharedAlloc<'static>> =
-                    Vec::with_capacity_in(inlined.imported_refs.len(), shared);
-                imp_shared.extend_from_slice(inlined.imported_refs.as_slice());
+                let imp_shared = SharedVec::from_slice_in(inlined.imported_refs.as_slice(), shared);
                 let simplified = simplify_linear(inlined.func.view(), scratch)?;
                 Ok(Some(BatchLtoBody::ColdFast {
                     func: simplified.view().to_func_in(shared),
@@ -1892,15 +1938,15 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
                 let simplified = simplify_linear(view, scratch)?;
                 Ok(Some(BatchLtoBody::ColdFast {
                     func: simplified.view().to_func_in(shared),
-                    imported_refs: Vec::new_in(shared),
+                    imported_refs: SharedVec::new_in(shared),
                     inlined_bodies: 0,
                 }))
             }
         })
         .map_err(ExportLtoError::Optimize)?;
-    let mut out = Vec::with_capacity_in(per_cold.len(), shared);
+    let mut out = SharedVec::with_capacity_in(per_cold.len(), shared);
     for item in per_cold {
-        out.push(item.map_err(ExportLtoError::Optimize)?);
+        out.push_in(item.map_err(ExportLtoError::Optimize)?);
     }
     Ok(out)
 }
@@ -1908,6 +1954,22 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
 enum RefOriginSource<'b> {
     Batch(&'b BatchOrigin, RefRec),
     Frontier(&'b InlineBody, RefRec),
+}
+
+impl<'b> RefOriginSource<'b> {
+    fn static_at(self, place: usize) -> Option<(ItemKey, Option<(&'b str, bool)>)> {
+        let (statics, foreign, text) = match self {
+            Self::Batch(src, _) => (src.statics.as_slice(), &src.c_statics, src.c_text.as_slice()),
+            Self::Frontier(src, _) => (src.statics.as_slice(), &src.c_statics, src.c_text.as_slice()),
+        };
+        let &item = statics.get(place)?;
+        // A malformed name is an invalid origin, never a local static.
+        let name = match foreign.lookup(item) {
+            Some(row) => Some((session::c_str(text, row.start, row.len)?, row.weak)),
+            None => None,
+        };
+        Some((item, name))
+    }
 }
 
 /// Resolves an `ImportedRef` from a batch body through intra-batch SCC layers to either a batch
@@ -1939,21 +2001,21 @@ fn resolve_batch_or_frontier_ref<'b, F: FrontierView + ?Sized>(
             return Err(ParLtoErr::BadRef { symbol: start_sym, what: "LTO body index", ref_id: cur_ref.0 });
         };
         let imp_refs = opt.imported_refs();
-        if let Ok(pos) = imp_refs.binary_search_by_key(&cur_ref, |r| r.caller_ref)
-            && let Some(imp) = imp_refs.get(pos)
-        {
-            if let Some(next_idx) = find_body_idx(batch_by_sym, imp.source_body.0) {
-                cur_batch = Some(next_idx);
-                cur_ref = imp.source_ref;
-                continue;
+        if let Ok(pos) = imp_refs.binary_search_by_key(&cur_ref, |r| r.caller_ref) {
+            if let Some(imp) = imp_refs.get(pos) {
+                if let Some(next_idx) = find_body_idx(batch_by_sym, imp.source_body.0) {
+                    cur_batch = Some(next_idx);
+                    cur_ref = imp.source_ref;
+                    continue;
+                }
+                if let Some(ib) = frontier.get_inline_body(&imp.source_body.0) {
+                    cur_batch = None;
+                    cur_frontier = Some(ib);
+                    cur_ref = imp.source_ref;
+                    continue;
+                }
+                return Err(ParLtoErr::UnresolvedImport { symbol: start_sym, source: imp.source_body.0 });
             }
-            if let Some(ib) = frontier.get_inline_body(&imp.source_body.0) {
-                cur_batch = None;
-                cur_frontier = Some(ib);
-                cur_ref = imp.source_ref;
-                continue;
-            }
-            return Err(ParLtoErr::UnresolvedImport { symbol: start_sym, source: imp.source_body.0 });
         }
         let Some(orig) = batch_origins.get(cur_idx) else {
             return Err(ParLtoErr::BadRef { symbol: start_sym, what: "origin body index", ref_id: cur_ref.0 });
@@ -2141,21 +2203,21 @@ fn ensure_frontier_inline_bodies<C: ExportLtoCache, R: LtoRunner>(
             }
 
             if !coord_fallback.0.is_empty() {
-                let mut to_decode: Vec<(Symbol, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-                    Vec::with_capacity_in(coord_fallback.0.len(), shared);
+                let mut to_decode: SharedVec<(Symbol, [u8; 32], SharedVec<u8>)> =
+                    SharedVec::with_capacity_in(coord_fallback.0.len(), shared);
                 for &(sym, is_tc, lto_key) in coord_fallback.0.iter() {
-                    let mut raw_res: Option<Result<Vec<u8, SharedAlloc<'static>>, ExportLtoError>> = None;
+                    let mut raw_res: Option<Result<SharedVec<u8>, ExportLtoError>> = None;
                     let hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
                         let res = decode_lto_scc_header(bytes)
                             .and_then(|hdr| hdr.inline_body_bytes)
-                            .map(|ib| Vec::from_slice_in(ib, shared))
+                            .map(|ib| SharedVec::from_slice_in(ib, shared))
                             .ok_or(ExportLtoError::CorruptCache { what: "BLZOLT01 InlineBody", key: lto_key });
                         raw_res = Some(res);
                     });
                     if hit {
                         cache.touch_with_class(is_tc, lto_key);
                         if let Some(res) = raw_res {
-                            to_decode.push((sym, lto_key, res?));
+                            to_decode.push_in((sym, lto_key, res?));
                         }
                     }
                 }
@@ -2192,13 +2254,16 @@ fn ensure_frontier_inline_bodies<C: ExportLtoCache, R: LtoRunner>(
                 };
                 let my_scc = node_sccs.get(node_idx).copied();
                 for &callee_u32 in csr_row(adj_offsets, adj, node_idx) {
-                    if let Ok(callee_idx) = usize::try_from(callee_u32)
-                        && node_sccs.get(callee_idx).copied() != my_scc
-                        && let Some(&next_sym) = node_symbols.get(callee_idx)
-                        && (with alloc = alloc { seen.0.insert(next_sym.0) })
-                    {
-                        with alloc = alloc {
-                            next_wave.0.push(next_sym);
+                    if let Ok(callee_idx) = usize::try_from(callee_u32) {
+                        if node_sccs.get(callee_idx).copied() != my_scc {
+                            if let Some(&next_sym) = node_symbols.get(callee_idx) {
+                                let inserted = with alloc = alloc { seen.0.insert(next_sym.0) };
+                                if inserted {
+                                    with alloc = alloc {
+                                        next_wave.0.push(next_sym);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2233,35 +2298,30 @@ fn collect_post_lto_func_deps(
     node_by_sym: &SymIndexMap,
     mut declare: Option<&mut dyn FnMut(Symbol)>,
     shared: SharedAlloc<'static>,
-) -> Result<Vec<usize, SharedAlloc<'static>>, CodeRecordError> {
-    let mut deps: Vec<usize, SharedAlloc<'static>> = Vec::new_in(shared);
+) -> Result<SharedVec<usize>, CodeRecordError> {
+    let mut deps: SharedVec<usize> = SharedVec::new_in(shared);
     let mut push_sym = |sym: Symbol| {
-        if let Some(target_u) = find_body_idx(node_by_sym, sym.0)
-            && target_u != self_node
-        {
-            deps.push(target_u);
+        if let Some(target_u) = find_body_idx(node_by_sym, sym.0).filter(|&u| u != self_node) {
+            deps.push_in(target_u);
         }
     };
     let mut push_ref = |ref_id: RefId| {
-        if let Some(place) = session::func_place(&view, ref_id)
-            && let Some(&BuiltCallee::Symbol(sym)) = funcs.get(place)
-        {
-            push_sym(sym);
+        if let Some(place) = session::func_place(&view, ref_id) {
+            if let Some(&BuiltCallee::Symbol(sym)) = funcs.get(place) {
+                push_sym(sym);
+            }
         }
     };
     for inst in 0..view.len() {
-        match view.op(inst) {
-            Op::Call | Op::Invoke | Op::TailCall => {
-                if let Some(id) = session::call_ref(&view, inst) {
-                    push_ref(id);
-                }
+        let op = view.op(inst);
+        if matches!(op, Op::Call | Op::Invoke | Op::TailCall) {
+            if let Some(id) = session::call_ref(&view, inst) {
+                push_ref(id);
             }
-            Op::FuncAddr => {
-                if let Some(&ref_word) = view.data.get(inst) {
-                    push_ref(RefId(ref_word));
-                }
+        } else if op == Op::FuncAddr {
+            if let Some(&ref_word) = view.data.get(inst) {
+                push_ref(RefId(ref_word));
             }
-            _ => {}
         }
     }
     for reloc in view.data_relocs {
@@ -2311,17 +2371,17 @@ fn build_batch_pgo_par<R: LtoRunner>(
     let Some(persisted) = persisted_pgo else {
         return Ok(static_pgo);
     };
-    let mut sub_sites: Vec<SiteEntry, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut sub_bodies: Vec<BodyWeight, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut sub_indirect: Vec<blaze_lir::pgo::IndirectSiteEntry, SharedAlloc<'static>> =
-        Vec::new_in(shared);
+    let mut sub_sites: SharedVec<SiteEntry> = SharedVec::new_in(shared);
+    let mut sub_bodies: SharedVec<BodyWeight> = SharedVec::new_in(shared);
+    let mut sub_indirect: SharedVec<blaze_lir::pgo::IndirectSiteEntry> =
+        SharedVec::new_in(shared);
     let all_sites = persisted.site_entries();
     let all_bodies = persisted.body_entries();
     for mb in mod_bodies.iter() {
-        if let Ok(bi) = all_bodies.binary_search_by_key(&mb.id, |b| b.body)
-            && let Some(&entry) = all_bodies.get(bi)
-        {
-            sub_bodies.push(entry);
+        if let Ok(bi) = all_bodies.binary_search_by_key(&mb.id, |b| b.body) {
+            if let Some(&entry) = all_bodies.get(bi) {
+                sub_bodies.push_in(entry);
+            }
         }
         // Body weights survive devirtualization. Instruction offsets do not. For these
         // bodies the static table above already describes the new call sites.
@@ -2331,10 +2391,10 @@ fn build_batch_pgo_par<R: LtoRunner>(
         let start = all_sites.partition_point(|s| s.caller < mb.id);
         let mut i = start;
         while let Some(&entry) = all_sites.get(i).filter(|s| s.caller == mb.id) {
-            sub_sites.push(entry);
+            sub_sites.push_in(entry);
             i += 1;
         }
-        sub_indirect.extend_from_slice(persisted.indirect_sites_for(mb.id));
+        sub_indirect.extend_in(persisted.indirect_sites_for(mb.id).iter().cloned());
     }
     if sub_sites.is_empty() && sub_bodies.is_empty() && sub_indirect.is_empty() {
         return Ok(static_pgo);
@@ -2366,10 +2426,10 @@ fn ensure_batch_callee_ref(
         if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
             continue;
         }
-        if let Some(Callee::Symbol(sym)) = orig.callee_at(rec.place)
-            && sym == callee_sym
-        {
-            return u32::try_from(idx).ok().map(RefId);
+        if let Some(Callee::Symbol(sym)) = orig.callee_at(rec.place) {
+            if sym == callee_sym {
+                return u32::try_from(idx).ok().map(RefId);
+            }
         }
     }
 
@@ -2380,7 +2440,7 @@ fn ensure_batch_callee_ref(
     }
     let rec = RefRec { place, kind: REF_KIND_FUNC_WORD };
     orig.funcs.push(BuiltCallee::Symbol(callee_sym));
-    orig.orig_refs.push(rec);
+    orig.orig_refs.push_in(rec);
     mb.func.refs.push(rec);
     let has_decl = orig
         .declared
@@ -2413,12 +2473,12 @@ fn find_callee_decl<'a, F: FrontierView + ?Sized>(
             }
         }
     }
-    if adj_callee_syms.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok()
-        && let Some(ib) = frontier.get_inline_body(&sym.0)
-    {
-        for (t, n) in ib.declared.iter() {
-            if crate::symbols::fn_symbol_of_name(n.as_slice()) == sym {
-                return Some((*t, n.as_slice()));
+    if adj_callee_syms.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok() {
+        if let Some(ib) = frontier.get_inline_body(&sym.0) {
+            for (t, n) in ib.declared.iter() {
+                if crate::symbols::fn_symbol_of_name(n.as_slice()) == sym {
+                    return Some((*t, n.as_slice()));
+                }
             }
         }
     }
@@ -2444,6 +2504,37 @@ fn symbols_for_key<K: Ord + Copy>(entries: &[(K, Symbol)], key: K) -> &[(K, Symb
     let start = entries.partition_point(|e| e.0 < key);
     let end = entries.partition_point(|e| e.0 <= key);
     entries.get(start..end).unwrap_or(&[])
+}
+
+/// Drop glue is callable through a known table. Only methods are candidates
+/// for a dynamic table load, using the same target width as the LIR recognizer.
+fn absorb_vtable(
+    ptr_bits: u8,
+    vsym: Symbol,
+    bytes: &[u8],
+    exact: &mut CapVec<(Symbol, VtableSlotOffset, Symbol)>,
+    dynamic: &mut CapVec<(VtableMethodOffset, Symbol)>,
+) -> Result<(), ExportLtoError> using alloc: Alloc<'_> {
+    let datum = DatumView::read(bytes).map_err(|error| ExportLtoError::Record {
+        symbol: vsym.0, error: CodeRecordError::VtableDatum(error),
+    })?;
+    for wi in 0..datum.words() {
+        let word = datum.word(wi);
+        if word.target == OWN_DATUM || word.addend != 0 {
+            continue;
+        }
+        // DatumView has checked every non-self target index.
+        let target = datum.target(u32_idx(word.target));
+        if target.space == Space::Func {
+            if let Some(slot) = VtableSlotOffset::from_u64_ptr_bits(ptr_bits, u64::from(word.at)) {
+                exact.push((vsym, slot, target.symbol));
+                if let Some(method) = slot.as_method() {
+                    dynamic.push((method, target.symbol));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// SCC-pure, deterministic whole-program CHA + vtable + PGO devirtualization over the current
@@ -2521,9 +2612,11 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         if batch_profiles.get(b_idx).copied().unwrap_or(EmitProfile::Fast) == EmitProfile::Fast {
             continue;
         }
-        if !mod_bodies.get(b_idx).is_some_and(|mb| non_cold_indirects(&mb.func.view()).next().is_some()) {
+        let Some(mb) = mod_bodies.get(b_idx) else { continue };
+        if non_cold_indirects(&mb.func.view()).next().is_none() {
             continue;
         }
+        let Ok(ptr_bits) = u8::try_from(mb.func.view().head.ptr_bits) else { continue };
         let Some(my_scc) = batch_origins
             .get(b_idx)
             .and_then(|o| node_scc.get(o.node_idx).copied())
@@ -2543,11 +2636,12 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 continue;
             };
             for &callee_u32 in csr_row(adj_offsets, adj, m_orig.node_idx) {
-                if let Ok(callee_idx) = usize::try_from(callee_u32)
-                    && node_scc.get(callee_idx).copied() != Some(my_scc)
-                    && let Some(&csym) = node_symbols.get(callee_idx)
-                {
-                    adj_callee_syms.0.push(csym);
+                if let Ok(callee_idx) = usize::try_from(callee_u32) {
+                    if node_scc.get(callee_idx).copied() != Some(my_scc) {
+                        if let Some(&csym) = node_symbols.get(callee_idx) {
+                            adj_callee_syms.0.push(csym);
+                        }
+                    }
                 }
             }
         }
@@ -2558,43 +2652,11 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         dyn_vt_slots.0.clear();
         addr_taken_by_sig.0.clear();
 
-        let absorb_vtable = |vsym: Symbol,
-                             vt_bytes: &[u8],
-                             exact_out: &mut CapVec<(Symbol, i32, Symbol)>,
-                             dyn_out: &mut CapVec<(i32, Symbol)>| {
-            let Ok(dv) = DatumView::read(vt_bytes) else {
-                return;
-            };
-            let tlen = dv.targets();
-            for wi in 0..dv.words() {
-                let word = dv.word(wi);
-                if word.target == OWN_DATUM || word.addend != 0 {
-                    continue;
-                }
-                let Ok(t_idx) = usize::try_from(word.target) else {
-                    continue;
-                };
-                if t_idx >= tlen {
-                    continue;
-                }
-                let target = dv.target(t_idx);
-                if target.space != Space::Func {
-                    continue;
-                }
-                if let Ok(off) = i32::try_from(word.at) {
-                    exact_out.push((vsym, off, target.symbol));
-                    if off >= 24 && (off & 7) == 0 {
-                        dyn_out.push((off, target.symbol));
-                    }
-                }
-            }
-        };
-
         let lookup_sig_fp = |sym: Symbol| -> Option<u64> {
-            if let Some(bi) = find_body_idx(batch_by_sym, sym.0)
-                && batch_sccs.0.get(bi).copied().flatten() == Some(my_scc)
-            {
-                return batch_sig_fps.0.get(bi).copied().flatten();
+            if let Some(bi) = find_body_idx(batch_by_sym, sym.0) {
+                if batch_sccs.0.get(bi).copied().flatten() == Some(my_scc) {
+                    return batch_sig_fps.0.get(bi).copied().flatten();
+                }
             }
             if adj_callee_syms.0.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok() {
                 return frontier
@@ -2607,7 +2669,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         for &csym in adj_callee_syms.0.iter() {
             if let Some(ib) = frontier.get_inline_body(&csym.0) {
                 for (vsym, bytes) in ib.vtable_data.iter() {
-                    absorb_vtable(*vsym, bytes.as_slice(), &mut exact_vt_slots.0, &mut dyn_vt_slots.0);
+                    absorb_vtable(ptr_bits, *vsym, bytes.as_slice(), &mut exact_vt_slots.0, &mut dyn_vt_slots.0)?;
                 }
             }
         }
@@ -2616,29 +2678,29 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 continue;
             };
             for (vsym, bytes) in m_orig.vtable_data.iter() {
-                absorb_vtable(*vsym, bytes.as_slice(), &mut exact_vt_slots.0, &mut dyn_vt_slots.0);
+                absorb_vtable(ptr_bits, *vsym, bytes.as_slice(), &mut exact_vt_slots.0, &mut dyn_vt_slots.0)?;
             }
             if let Some(m_mb) = mod_bodies.get(m) {
                 let mv = m_mb.func.view();
-                for inst in 0..mv.len() {
-                    if mv.op(inst) == Op::FuncAddr
-                        && let Some(&rw) = mv.data.get(inst)
-                        && let Some(rec) = m_orig.orig_refs.get(RefId(rw).index())
-                        && RefKind::from_word(rec.kind) == Some(RefKind::Func)
-                        && let Some(Callee::Symbol(fsym)) = m_orig.callee_at(rec.place)
-                        && let Some(fp) = lookup_sig_fp(fsym)
-                    {
+                let mut record_address = |id: RefId| {
+                    let Some(rec) = m_orig.orig_refs.get(id.index()) else { return };
+                    if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
+                        return;
+                    }
+                    let Some(Callee::Symbol(fsym)) = m_orig.callee_at(rec.place) else { return };
+                    if let Some(fp) = lookup_sig_fp(fsym) {
                         addr_taken_by_sig.0.push((fp, fsym));
+                    }
+                };
+                for inst in 0..mv.len() {
+                    if mv.op(inst) == Op::FuncAddr {
+                        if let Some(&rw) = mv.data.get(inst) {
+                            record_address(RefId(rw));
+                        }
                     }
                 }
                 for reloc in mv.data_relocs {
-                    if let Some(rec) = m_orig.orig_refs.get(RefId(reloc.target).index())
-                        && RefKind::from_word(rec.kind) == Some(RefKind::Func)
-                        && let Some(Callee::Symbol(fsym)) = m_orig.callee_at(rec.place)
-                        && let Some(fp) = lookup_sig_fp(fsym)
-                    {
-                        addr_taken_by_sig.0.push((fp, fsym));
-                    }
+                    record_address(RefId(reloc.target));
                 }
             }
         }
@@ -2666,17 +2728,15 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     direct_ready.0.push(DirectTarget::new(inst_u32, callee_ref, sig_id));
                     continue;
                 }
-                if let Some((Some(vt_ref), off, sig_id)) = find_vtable_load_site(view, inst)
-                    && let Some(vrec) = orig.orig_refs.get(vt_ref.index())
-                    && RefKind::from_word(vrec.kind) == Some(RefKind::Vtable)
-                    && let Ok(vplace) = usize::try_from(vrec.place)
-                    && let Some(&vsym) = orig.vtables.get(vplace)
-                {
-                    let start = exact_vt_slots.0.partition_point(|e| (e.0.0, e.1) < (vsym.0, off));
-                    if let Some(&(ev_sym, ev_off, callee_sym)) = exact_vt_slots.0.get(start)
-                        && ev_sym == vsym
-                        && ev_off == off
-                    {
+                let Some((Some(vt_ref), slot, sig_id)) = find_vtable_load_slot(view, inst) else { continue };
+                let Some(vrec) = orig.orig_refs.get(vt_ref.index()) else { continue };
+                if RefKind::from_word(vrec.kind) != Some(RefKind::Vtable) {
+                    continue;
+                }
+                let Some(&vsym) = orig.vtables.get(u32_idx(vrec.place)) else { continue };
+                let start = exact_vt_slots.0.partition_point(|e| (e.0.0, e.1) < (vsym.0, slot));
+                if let Some(&(ev_sym, ev_slot, callee_sym)) = exact_vt_slots.0.get(start) {
+                    if ev_sym == vsym && ev_slot == slot {
                         direct_syms.0.push((inst_u32, sig_id, callee_sym));
                     }
                 }
@@ -2685,9 +2745,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         // Snapshot names before each phase mutates the current body's declarations.
         let copy_decl = |origins: &[BatchOrigin], sym: Symbol| {
             let (item, name) = find_callee_decl(sym, origins, scc_members, adj_callee_syms.0.as_slice(), frontier)?;
-            let mut copy = Vec::with_capacity_in(name.len(), shared);
-            copy.extend_from_slice(name);
-            Some((sym, item, copy))
+            Some((sym, item, Covariant::from_slice_in(name, alloc)))
         };
         let mut resolved_direct = guard(CapVec::new(), alloc);
         for &(inst_u32, sig_id, callee_sym) in direct_syms.0.iter() {
@@ -2746,33 +2804,22 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 let Some((inst_u32, sig_id, call_sig_fp)) = indirect_call_sig(&view, inst) else { continue };
 
                 // Try dynamic vtable slot match first (filtering candidates by signature when known).
-                if let Some((None, off, _)) = find_vtable_load_site(view, inst) {
+                if let Some((None, VtableSlotOffset::Method(off), _)) = find_vtable_load_slot(view, inst) {
                     let mut matched: [Option<Symbol>; 3] = [None; 3];
                     let mut mlen = 0usize;
                     for &(_, csym) in symbols_for_key(dyn_vt_slots.0.as_slice(), off) {
-                        if let Some(cfp) = lookup_sig_fp(csym)
-                            && cfp != call_sig_fp
-                        {
+                        if lookup_sig_fp(csym).is_some_and(|cfp| cfp != call_sig_fp) {
                             continue;
                         }
                         if let Some(slot) = matched.get_mut(mlen) {
                             *slot = Some(csym);
                             mlen += 1;
                         } else {
-                            mlen = 3;
                             break;
                         }
                     }
-                    if mlen == 1
-                        && let Some(c1) = matched[0]
-                    {
-                        guarded_syms.0.push((inst_u32, sig_id, c1, None));
-                        continue;
-                    }
-                    if mlen == 2
-                        && let (Some(c1), Some(c2)) = (matched[0], matched[1])
-                    {
-                        guarded_syms.0.push((inst_u32, sig_id, c1, Some(c2)));
+                    if let [Some(c1), second, None] = matched {
+                        guarded_syms.0.push((inst_u32, sig_id, c1, second));
                         continue;
                     }
                 }
@@ -2799,9 +2846,9 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     let Some(r1) = ensure_batch_callee_ref(mb, orig, *c1, &(*t1, n1.as_slice()), shared) else {
                         continue;
                     };
-                    if let Some((c2, t2, n2)) = second
-                        && let Some(r2) = ensure_batch_callee_ref(mb, orig, *c2, &(*t2, n2.as_slice()), shared)
-                    {
+                    if let Some(r2) = second.as_ref().and_then(|(c2, t2, n2)| {
+                        ensure_batch_callee_ref(mb, orig, *c2, &(*t2, n2.as_slice()), shared)
+                    }) {
                         targets.0.push(IndirectTarget::bimorphic(*inst_u32, r1, 50, r2, 50, *sig_id));
                     } else {
                         targets.0.push(IndirectTarget::monomorphic(*inst_u32, r1, *sig_id, 100));
@@ -2833,14 +2880,12 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
 
                 let cand_start = defunc_cand_syms.0.len();
                 let mut overflowed = false;
-                if let Some((None, off, _)) = find_vtable_load_site(view, inst) {
+                if let Some((None, VtableSlotOffset::Method(off), _)) = find_vtable_load_slot(view, inst) {
                     for &(_, csym) in symbols_for_key(dyn_vt_slots.0.as_slice(), off) {
-                        if let Some(cfp) = lookup_sig_fp(csym)
-                            && cfp != call_sig_fp
-                        {
+                        if lookup_sig_fp(csym).is_some_and(|cfp| cfp != call_sig_fp) {
                             continue;
                         }
-                        if !defunc_cand_syms.0[cand_start..].contains(&csym) {
+                        if !defunc_cand_syms.0.iter().skip(cand_start).any(|&sym| sym == csym) {
                             if defunc_cand_syms.0.len().saturating_sub(cand_start) >= MAX_BATCH_DEFUNC_TARGETS {
                                 overflowed = true;
                                 break;
@@ -2885,54 +2930,58 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     resolved_cands.0.truncate(r_start);
                 }
             }
-            if !resolved_meta.0.is_empty()
-                && let (Some(mb), Some(orig)) = (mod_bodies.get_mut(b_idx), batch_origins.get_mut(b_idx))
-            {
-                let mut ref_pool = guard(CapVec::with_capacity(resolved_cands.0.len()), alloc);
-                let mut ref_ranges = guard(CapVec::with_capacity(resolved_meta.0.len()), alloc);
-                for &(inst_u32, sig_id, start, len) in resolved_meta.0.iter() {
-                    let p_start = ref_pool.0.len();
-                    let mut all_ok = true;
-                    for (csym, tabled, name_copy) in resolved_cands.0.get(start..start + len).unwrap_or(&[]) {
-                        if let Some(r) = ensure_batch_callee_ref(
-                            mb,
-                            orig,
-                            *csym,
-                            &(*tabled, name_copy.as_slice()),
-                            shared,
-                        ) {
-                            if !ref_pool.0[p_start..].contains(&r) {
-                                ref_pool.0.push(r);
+            if !resolved_meta.0.is_empty() {
+                if let (Some(mb), Some(orig)) = (mod_bodies.get_mut(b_idx), batch_origins.get_mut(b_idx)) {
+                    let mut ref_pool = guard(CapVec::with_capacity(resolved_cands.0.len()), alloc);
+                    let mut ref_ranges = guard(CapVec::with_capacity(resolved_meta.0.len()), alloc);
+                    for &(inst_u32, sig_id, start, len) in resolved_meta.0.iter() {
+                        let p_start = ref_pool.0.len();
+                        let mut all_ok = true;
+                        for (csym, tabled, name_copy) in resolved_cands.0.get(start..start + len).unwrap_or(&[]) {
+                            if let Some(r) = ensure_batch_callee_ref(
+                                mb,
+                                orig,
+                                *csym,
+                                &(*tabled, name_copy.as_slice()),
+                                shared,
+                            ) {
+                                if !ref_pool.0.iter().skip(p_start).any(|&id| id == r) {
+                                    ref_pool.0.push(r);
+                                }
+                            } else {
+                                all_ok = false;
+                                break;
                             }
+                        }
+                        let p_len = ref_pool.0.len().saturating_sub(p_start);
+                        if all_ok && p_len >= 2 {
+                            ref_ranges.0.push((inst_u32, sig_id, p_start, p_len));
                         } else {
-                            all_ok = false;
-                            break;
+                            ref_pool.0.truncate(p_start);
                         }
                     }
-                    let p_len = ref_pool.0.len().saturating_sub(p_start);
-                    if all_ok && p_len >= 2 {
-                        ref_ranges.0.push((inst_u32, sig_id, p_start, p_len));
-                    } else {
-                        ref_pool.0.truncate(p_start);
-                    }
-                }
-                if !ref_ranges.0.is_empty() {
-                    let mut sites = guard(CapVec::with_capacity(ref_ranges.0.len()), alloc);
-                    for &(inst_u32, sig_id, p_start, p_len) in ref_ranges.0.iter() {
-                        sites.0.push(
-                            DefuncSite::from_callee_set(
-                                inst_u32,
-                                sig_id,
-                                &ref_pool.0[p_start..p_start + p_len],
-                            )
-                            .with_default_policy(ClosedDefault::ColdIndirectFallback),
-                        );
-                    }
-                    let (def_func, def_stats) = defunctionalize(mb.func.view(), sites.0.as_slice(), alloc)
-                        .map_err(ExportLtoError::Optimize)?;
-                    if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
-                        renumbered.insert(mb.id);
-                        mb.func = def_func.view().to_func_in(shared);
+                    if !ref_ranges.0.is_empty() {
+                        let mut sites = guard(CapVec::with_capacity(ref_ranges.0.len()), alloc);
+                        for &(inst_u32, sig_id, p_start, p_len) in ref_ranges.0.iter() {
+                            sites.0.push(
+                                DefuncSite::from_callee_set(
+                                    inst_u32,
+                                    sig_id,
+                                    ref_pool.0.get(p_start..p_start + p_len).ok_or(ExportLtoError::BadRef {
+                                        symbol: orig.symbol.0,
+                                        what: "defunctionalization callee range",
+                                        ref_id: inst_u32,
+                                    })?,
+                                )
+                                .with_default_policy(ClosedDefault::ColdIndirectFallback),
+                            );
+                        }
+                        let (def_func, def_stats) = defunctionalize(mb.func.view(), sites.0.as_slice(), alloc)
+                            .map_err(ExportLtoError::Optimize)?;
+                        if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
+                            renumbered.insert(mb.id);
+                            mb.func = def_func.view().to_func_in(shared);
+                        }
                     }
                 }
             }
@@ -3013,34 +3062,11 @@ fn estimate_caller_live_pressure(view: blaze_lir::View<'_>) -> (RegSet, RegSet) 
     (gpr_set, fp_set)
 }
 
-/// Returns `true` iff `view`'s own signature passes strictly more than 8 GPR arguments or strictly
+/// Returns `true` iff `view`'s own signature passes strictly more than 8 GPR words or strictly
 /// more than 8 FP/NEON arguments (the only case where `InternalFast` saves stack argument traffic
 /// over AAPCS64).
 fn has_wide_abi_args(view: blaze_lir::View<'_>) -> bool {
-    let Some(sig) = view.sigs.get(usize::try_from(view.head.sig).unwrap_or(usize::MAX)) else {
-        return false;
-    };
-    let Some(first) = usize::try_from(sig.first).ok() else {
-        return false;
-    };
-    let Some(end) = first.checked_add(usize::from(sig.params)) else {
-        return false;
-    };
-    let params = view.sig_params.get(first..end).unwrap_or(&[]);
-    let mut gpr = 0u16;
-    let mut fp = 0u16;
-    for p in params {
-        let kind = ParamKind::from_byte(p.kind).unwrap_or(ParamKind::Value);
-        if kind == ParamKind::Sret {
-            continue;
-        }
-        let ty = Ty(p.ty);
-        if kind == ParamKind::Value && (ty.is_float() || ty.is_vector()) {
-            fp = fp.saturating_add(1);
-        } else {
-            gpr = gpr.saturating_add(1);
-        }
-    }
+    let (gpr, fp) = blaze_emit::opt::abi::count_sig_arg_classes(view);
     gpr > 8 || fp > 8
 }
 
@@ -3048,6 +3074,7 @@ fn has_wide_abi_args(view: blaze_lir::View<'_>) -> bool {
 /// eligibility verification prior to parallel emission.
 struct BatchAbiNames<'b, F: FrontierView + ?Sized> {
     b_idx: usize,
+    by_place: &'b CapMap<(usize, RefKind, u32), usize>,
     lto_slice: &'b [BatchLtoBody],
     origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
@@ -3064,10 +3091,7 @@ impl<'b, F: FrontierView + ?Sized> Names for BatchAbiNames<'b, F> {
             Outside::TlsGetter => return Some(Named::Symbol(crate::symbols::tls_getter_symbol())),
             Outside::TlsDesc => return Some(Named::Symbol(crate::symbols::tls_desc_symbol())),
         };
-        let opt = self.lto_slice.get(self.b_idx)?;
-        let ref_idx = opt.view().refs.iter().position(|r| {
-            RefKind::from_word(r.kind) == Some(want_kind) && r.place == want_place
-        })?;
+        let &ref_idx = self.by_place.get(&(self.b_idx, want_kind, want_place))?;
         let ref_id = RefId(u32::try_from(ref_idx).ok()?);
         let resolved = resolve_batch_or_frontier_ref(
             self.b_idx,
@@ -3095,16 +3119,7 @@ impl<'b, F: FrontierView + ?Sized> Names for BatchAbiNames<'b, F> {
                 })
             }
             RefKind::Static => {
-                let (item, foreign) = match resolved {
-                    RefOriginSource::Batch(src, _) => {
-                        let &it = src.statics.get(src_place)?;
-                        (it, src.foreign_static(it))
-                    }
-                    RefOriginSource::Frontier(src, _) => {
-                        let &it = src.statics.get(src_place)?;
-                        (it, src.foreign_static(it))
-                    }
-                };
+                let (item, foreign) = resolved.static_at(src_place)?;
                 Some(match foreign {
                     Some((cname, true)) => Named::WeakC(cname),
                     Some((cname, false)) => Named::C(cname),
@@ -3219,6 +3234,9 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
     let mut address_taken = with alloc = alloc {
         guard(CapVec::<bool>::with_capacity(bn), alloc)
     };
+    let mut eligibility = with alloc = alloc {
+        guard(CapVec::<[Option<bool>; 2]>::with_capacity(bn), alloc)
+    };
     for _ in 0..bn {
         with alloc = alloc {
             direct_callees.0.push(Covariant::new(CapVec::new(), alloc));
@@ -3228,6 +3246,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
         }
         with alloc = alloc {
             address_taken.0.push(false);
+            eligibility.0.push([None; 2]);
         }
     }
 
@@ -3240,23 +3259,24 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
             if let Ok(dv) = DatumView::read(vt_bytes.as_slice()) {
                 for ti in 0..dv.targets() {
                     let t = dv.target(ti);
-                    if t.space == Space::Func
-                        && let Some(target_b) = find_body_idx(batch_by_sym, t.symbol.0)
-                        && same_scc(b_idx, target_b)
-                        && let Some(slot) = address_taken.0.get_mut(target_b)
-                    {
-                        *slot = true;
+                    if t.space == Space::Func {
+                        if let Some(target_b) = find_body_idx(batch_by_sym, t.symbol.0) {
+                            if same_scc(b_idx, target_b) {
+                                if let Some(slot) = address_taken.0.get_mut(target_b) {
+                                    *slot = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
         for inst in 0..view.len() {
-            match view.op(inst) {
-                Op::Call | Op::Invoke | Op::TailCall => {
-                    if let Some(id) = session::call_ref(&view, inst)
-                        && let Some(c_bidx) = resolve_batch_callee(b_idx, id)
-                    {
+            let op = view.op(inst);
+            if matches!(op, Op::Call | Op::Invoke | Op::TailCall) {
+                if let Some(id) = session::call_ref(&view, inst) {
+                    if let Some(c_bidx) = resolve_batch_callee(b_idx, id) {
                         if let Some(row) = direct_callees.0.get_mut(b_idx) {
                             with alloc = alloc {
                                 row.push(c_bidx);
@@ -3269,22 +3289,21 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
                         }
                     }
                 }
-                Op::FuncAddr => {
-                    if let Some(&rw) = view.data.get(inst)
-                        && let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(rw))
-                        && let Some(slot) = address_taken.0.get_mut(t_bidx)
-                    {
-                        *slot = true;
+            } else if op == Op::FuncAddr {
+                if let Some(&rw) = view.data.get(inst) {
+                    if let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(rw)) {
+                        if let Some(slot) = address_taken.0.get_mut(t_bidx) {
+                            *slot = true;
+                        }
                     }
                 }
-                _ => {}
             }
         }
         for reloc in view.data_relocs {
-            if let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(reloc.target))
-                && let Some(slot) = address_taken.0.get_mut(t_bidx)
-            {
-                *slot = true;
+            if let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(reloc.target)) {
+                if let Some(slot) = address_taken.0.get_mut(t_bidx) {
+                    *slot = true;
+                }
             }
         }
     }
@@ -3333,6 +3352,41 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
 
     // 3. Confirm `InternalFast` ONLY for strictly SCC-closed wide-arg hot helpers whose callee and
     //    every intra-SCC hot caller pass `can_use_internal_fast_a64` (zero ABI mismatch!).
+    // The first role checked builds the shared ref index. Cache both successes
+    // and failures so a caller shared by many helpers is scanned only once per role.
+    let mut by_place = guard(CapMap::new(), alloc);
+    let mut eligible = |b_idx: usize, view: blaze_lir::View<'_>, role: InternalFastRole| {
+        let Some(roles) = eligibility.0.get_mut(b_idx) else { return false };
+        let first_check = *roles == [None; 2];
+        let [caller, callee] = roles;
+        let slot = match role {
+            InternalFastRole::Caller => caller,
+            InternalFastRole::Callee => callee,
+        };
+        if let Some(result) = *slot {
+            return result;
+        }
+        if first_check {
+            with alloc = alloc {
+                for (at, rec) in view.refs.iter().enumerate() {
+                    if let Some(kind) = RefKind::from_word(rec.kind) {
+                        by_place.0.entry((b_idx, kind, rec.place)).or_insert(at);
+                    }
+                }
+            }
+        }
+        let names = BatchAbiNames {
+            b_idx,
+            by_place: &by_place.0,
+            lto_slice,
+            origins: origins_slice,
+            batch_by_sym,
+            frontier,
+        };
+        let result = can_use_internal_fast_a64(view, &names, machine, role);
+        *slot = Some(result);
+        result
+    };
     for b_idx in 0..bn {
         let is_hot_opt = batch_profiles.get(b_idx).copied().unwrap_or(EmitProfile::Fast) != EmitProfile::Fast;
         if !is_hot_opt {
@@ -3395,19 +3449,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
             && matches!(plan.conv, CallConvKind::InternalFast | CallConvKind::PinnedScc)
             && has_wide_abi_args(opt.view())
         {
-            let callee_names = BatchAbiNames {
-                b_idx,
-                lto_slice,
-                origins: origins_slice,
-                batch_by_sym,
-                frontier,
-            };
-            if can_use_internal_fast_a64(
-                opt.view(),
-                &callee_names,
-                machine,
-                InternalFastRole::Callee,
-            ) {
+            if eligible(b_idx, opt.view(), InternalFastRole::Callee) {
                 let all_callers_ok = callers.iter().all(|&caller_b| {
                     if batch_profiles.get(caller_b).copied().unwrap_or(EmitProfile::Fast) == EmitProfile::Fast {
                         return false;
@@ -3415,19 +3457,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
                     let Some(caller_opt) = lto_slice.get(caller_b) else {
                         return false;
                     };
-                    let caller_names = BatchAbiNames {
-                        b_idx: caller_b,
-                        lto_slice,
-                        origins: origins_slice,
-                        batch_by_sym,
-                        frontier,
-                    };
-                    can_use_internal_fast_a64(
-                        caller_opt.view(),
-                        &caller_names,
-                        machine,
-                        InternalFastRole::Caller,
-                    )
+                    eligible(caller_b, caller_opt.view(), InternalFastRole::Caller)
                 });
                 if all_callers_ok {
                     internal_fast = true;
@@ -3502,10 +3532,10 @@ fn rank_hot_symbols_from_heats<'a, 's>(
             if let Some(slot) = caller_bonus.0.get_mut(caller_idx) {
                 *slot = u64::saturating_add(*slot, delta);
             }
-            if let Some(max_slot) = caller_max_callee.0.get_mut(caller_idx)
-                && callee_heat > *max_slot
-            {
-                *max_slot = callee_heat;
+            if let Some(max_slot) = caller_max_callee.0.get_mut(caller_idx) {
+                if callee_heat > *max_slot {
+                    *max_slot = callee_heat;
+                }
             }
         }
 
@@ -3779,15 +3809,15 @@ struct ParProbedMember {
     is_tc: bool,
     chosen_key: [u8; 32],
     member: CachedMember,
-    hot_callees: Vec<Symbol, SharedAlloc<'static>>,
-    declared: Vec<DeclaredRow, SharedAlloc<'static>>,
-    target_statics: Vec<ItemKey, SharedAlloc<'static>>,
-    target_tls: Vec<ItemKey, SharedAlloc<'static>>,
-    live_targets: Vec<usize, SharedAlloc<'static>>,
+    hot_callees: SharedVec<Symbol>,
+    declared: SharedVec<(ItemKey, SharedVec<u8>)>,
+    target_statics: SharedVec<ItemKey>,
+    target_tls: SharedVec<ItemKey>,
+    live_targets: SharedVec<usize>,
 }
 
 enum ParProbeScc {
-    Hit(Vec<ParProbedMember, SharedAlloc<'static>>),
+    Hit(SharedVec<ParProbedMember>),
     Miss,
     Corrupt([u8; 32]),
 }
@@ -3809,7 +3839,7 @@ fn par_probe_ready_wave<R: LtoRunner>(
     runner
         .par_map(scc_offsets.len().saturating_sub(1), shared, |idx, _scratch| {
             let comp = csr_row(scc_offsets, scc_nodes, idx);
-            let mut members = Vec::new_in(shared);
+            let mut members = SharedVec::new_in(shared);
             for &node in comp {
                 let u = u32_idx(node);
                 let (Some(&Some(key)), Some(&row), Some(&sym)) =
@@ -3830,25 +3860,23 @@ fn par_probe_ready_wave<R: LtoRunner>(
                             is_tc: flags.has(NodeFlags::TOOLCHAIN),
                             chosen_key,
                             member: hdr.member(sym, flags.has(NodeFlags::WORKSPACE)),
-                            hot_callees: Vec::new_in(shared),
-                            declared: Vec::new_in(shared),
-                            target_statics: Vec::new_in(shared),
-                            target_tls: Vec::new_in(shared),
-                            live_targets: Vec::new_in(shared),
+                            hot_callees: SharedVec::new_in(shared),
+                            declared: SharedVec::new_in(shared),
+                            target_statics: SharedVec::new_in(shared),
+                            target_tls: SharedVec::new_in(shared),
+                            live_targets: SharedVec::new_in(shared),
                         };
                         if hdr.status == CachedLtoStatus::Optimized {
-                            hdr.each_hot_callee(|csym| m.hot_callees.push(csym));
+                            hdr.each_hot_callee(|csym| m.hot_callees.push_in(csym));
                             hdr.each_func_decl(|t, n| {
                                 let fsym = crate::symbols::fn_symbol_of_name(n);
                                 if let Some(tu) = find_body_idx(node_by_sym, fsym.0) {
-                                    m.live_targets.push(tu);
+                                    m.live_targets.push_in(tu);
                                 }
-                                let mut name = Vec::with_capacity_in(n.len(), shared);
-                                name.extend_from_slice(n);
-                                m.declared.push((t, name));
+                                m.declared.push_in((t, SharedVec::from_slice_in(n, shared)));
                             });
-                            hdr.each_target_static(|it| m.target_statics.push(it));
-                            hdr.each_target_tls(|it| m.target_tls.push(it));
+                            hdr.each_target_static(|it| m.target_statics.push_in(it));
+                            hdr.each_target_tls(|it| m.target_tls.push_in(it));
                         }
                         m
                     },
@@ -3856,9 +3884,9 @@ fn par_probe_ready_wave<R: LtoRunner>(
                 match hit {
                     Ok(Some(member)) => {
                         if members.is_empty() {
-                            members.reserve_exact(comp.len());
+                            members.reserve_in(comp.len());
                         }
-                        members.push(member);
+                        members.push_in(member);
                     }
                     Ok(None) => return ParProbeScc::Miss,
                     Err(key) => return ParProbeScc::Corrupt(key),
@@ -3892,8 +3920,8 @@ struct SurvivingDeferredInput {
 struct DeferredEmitItem {
     input: SurvivingDeferredInput,
     clobbers: CallClobbers,
-    post_lto_deps: Vec<usize, SharedAlloc<'static>>,
-    pre_encoded: Option<Vec<u8, SharedAlloc<'static>>>,
+    post_lto_deps: SharedVec<usize>,
+    pre_encoded: Option<SharedVec<u8>>,
 }
 
 struct EmittedBatchItem {
@@ -3913,41 +3941,117 @@ struct EmittedBatchItem {
     record: Vec<u8, SharedAlloc<'static>>,
     vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
     extra_declared: Vec<(ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-    extra_walk_funcs: Vec<(Symbol, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-    extra_walk_statics: Vec<(Symbol, ItemKey), SharedAlloc<'static>>,
-    extra_walk_tls: Vec<(Symbol, ItemKey), SharedAlloc<'static>>,
-    unresolved_targets: Vec<CodeTarget, SharedAlloc<'static>>,
-    live_target_nodes: Vec<usize, SharedAlloc<'static>>,
-    hot_callees: Vec<Symbol, SharedAlloc<'static>>,
+    extra_walk_funcs: SharedVec<(Symbol, ItemKey, SharedVec<u8>)>,
+    extra_walk_statics: SharedVec<(Symbol, ItemKey)>,
+    extra_walk_tls: SharedVec<(Symbol, ItemKey)>,
+    unresolved_targets: SharedVec<CodeTarget>,
+    live_target_nodes: SharedVec<usize>,
+    hot_callees: SharedVec<Symbol>,
     inline_body: Option<InlineBody>,
-    pre_encoded: Option<Vec<u8, SharedAlloc<'static>>>,
+    pre_encoded: Option<SharedVec<u8>>,
     decode_err: Option<&'static str>,
 }
 
 /// Keep the exact set seen in the machine record through inline-body assembly.
 /// A direct target without a declaration must not be reintroduced as an unused ref.
 struct EmitTargets<'a> {
-    funcs: Vec<DeclaredRow, SharedAlloc<'static>>,
-    statics: Vec<ItemKey, SharedAlloc<'static>>,
-    tls: Vec<ItemKey, SharedAlloc<'static>>,
+    funcs: SharedVec<(ItemKey, SharedVec<u8>)>,
+    statics: SharedVec<ItemKey>,
+    tls: SharedVec<ItemKey>,
     seen_tf: Guarded<'a, CapSet<Symbol>>,
 }
 
-fn copy_vtable_data(
-    source: &[(Symbol, Vec<u8, SharedAlloc<'static>>)],
-    shared: SharedAlloc<'static>,
-) -> Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> {
-    let mut data = Vec::with_capacity_in(source.len(), shared);
-    for (vsym, bytes) in source {
-        push_vtable_datum(&mut data, *vsym, bytes.as_slice(), shared);
+// Batch and frontier tables stay alive and immutable throughout one emit. Their
+// addresses are local membership keys only, never part of output order or cache keys.
+fn first_source<T>(seen: &mut Guarded<'_, CapSet<[usize; 2]>>, source: &[T]) -> bool {
+    !source.is_empty() && (with alloc = seen.1 { seen.0.insert([source.as_ptr().addr(), source.len()]) })
+}
+
+/// First declaration wins. Only append imported symbol text when its row wins too.
+struct ForeignStaticData<'a> {
+    rows: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
+    seen: Guarded<'a, CapSet<ItemKey>>,
+}
+
+impl<'a> ForeignStaticData<'a> {
+    fn copy(
+        symbol: Symbol,
+        text: &[u8],
+        source: &[BuiltForeignStatic],
+        shared: SharedAlloc<'static>,
+        scratch: Alloc<'a>,
+    ) -> Result<Self, ParLtoErr> {
+        let mut rows = Vec::with_capacity_in(source.len(), shared);
+        let mut seen = with alloc = scratch { guard(CapSet::with_capacity(source.len()), alloc) };
+        for (index, &row) in source.iter().enumerate() {
+            // Validate even shadowed rows against the original caller text.
+            session::c_str(text, row.start, row.len).ok_or(ParLtoErr::BadRef {
+                symbol: symbol.0,
+                what: "caller foreign static name",
+                ref_id: index.saturate::<u32>(),
+            })?;
+            if (with alloc = scratch { seen.0.insert(row.item) }) {
+                rows.push(row);
+            }
+        }
+        Ok(Self { rows, seen })
     }
-    data
+
+    fn import(
+        &mut self,
+        item: ItemKey,
+        weak: bool,
+        append: impl FnOnce() -> Result<(u32, u32), ParLtoErr>,
+    ) -> Result<(), ParLtoErr> {
+        if (with alloc = self.seen.1 { self.seen.0.insert(item) }) {
+            let (start, len) = append()?;
+            self.rows.push(BuiltForeignStatic { item, start, len, weak });
+        }
+        Ok(())
+    }
+}
+
+type VtableDatum = (Symbol, Vec<u8, SharedAlloc<'static>>);
+
+/// Preserve first occurrence and payload in caller order, then import order.
+struct VtableData<'a> {
+    rows: Vec<VtableDatum, SharedAlloc<'static>>,
+    symbols: Guarded<'a, CapSet<Symbol>>,
+    sources: Guarded<'a, CapSet<[usize; 2]>>,
+}
+
+impl<'a> VtableData<'a> {
+    fn copy(source: &[VtableDatum], shared: SharedAlloc<'static>, scratch: Alloc<'a>) -> Self {
+        let mut data = Self {
+            rows: Vec::with_capacity_in(source.len(), shared),
+            symbols: with alloc = scratch { guard(CapSet::with_capacity(source.len()), alloc) },
+            sources: guard(CapSet::new(), scratch),
+        };
+        data.append(source);
+        data
+    }
+
+    fn append(&mut self, source: &[VtableDatum]) {
+        let shared = *self.rows.allocator();
+        for (symbol, bytes) in source {
+            if (with alloc = self.symbols.1 { self.symbols.0.insert(*symbol) }) {
+                self.rows.push((*symbol, Vec::from_slice_in(bytes.as_slice(), shared)));
+            }
+        }
+    }
+
+    // A vtable ref imports its origin's entire datum table, including dependencies.
+    fn import(&mut self, source: &[VtableDatum]) {
+        if first_source(&mut self.sources, source) {
+            self.append(source);
+        }
+    }
 }
 
 fn c_abi_clobbers(machine: Machine) -> CallClobbers {
     match machine.arch {
         Arch::X86_64 => CallClobbers::C_ABI_X64,
-        _ => CallClobbers::C_ABI_ARM64,
+        Arch::Arm64 | Arch::Nvptx64 | Arch::Amdgpu => CallClobbers::C_ABI_ARM64,
     }
 }
 
@@ -4056,14 +4160,15 @@ struct EmitWalk<'w> {
     live_index: Option<&'w SymIndexMap>,
 }
 
-fn add_declarations<'d>(
+fn add_declarations<'d, B: AsRef<[u8]>>(
     map: &mut CapMap<Symbol, (ItemKey, &'d [u8])>,
-    rows: &'d [DeclaredRow],
+    rows: &'d [(ItemKey, B)],
     scratch: Alloc<'_>,
 ) {
     with alloc = scratch {
         for (item, name) in rows {
-            map.entry(crate::symbols::fn_symbol_of_name(name)).or_insert((*item, name.as_slice()));
+            let bytes = name.as_ref();
+            map.entry(crate::symbols::fn_symbol_of_name(bytes)).or_insert((*item, bytes));
         }
     }
 }
@@ -4086,7 +4191,7 @@ impl CompileSession {
     fn emit_lto<'a, 'd>(
         plan: EmitPlan,
         heat: BodyHeat,
-        hot_callees: Vec<Symbol, SharedAlloc<'static>>,
+        hot_callees: SharedVec<Symbol>,
         vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
         verified: blaze_lir::Verified<'_>,
         resolved: LtoNames<'a, '_>,
@@ -4127,33 +4232,33 @@ impl CompileSession {
         ).map_err(|error| ParLtoErr::Record { symbol: symbol.0, error })?;
         drop(resolved);
         let record = Vec::from_slice_in(record_tmp.as_slice(), shared);
-        let mut live_target_nodes = Vec::new_in(shared);
+        let mut live_target_nodes = SharedVec::new_in(shared);
         let mut record_live = |symbol: Symbol| {
-            if let Some(index) = live_index && let Some(node) = find_body_idx(index, symbol.0) {
-                live_target_nodes.push(node);
+            if let Some(node) = live_index.and_then(|index| find_body_idx(index, symbol.0)) {
+                live_target_nodes.push_in(node);
             }
         };
         let (extra_declared, soft_float_set) = Self::extra_declarations(
             called_declared.as_slice(), shared, fn_alloc,
             if live_index.is_some() { Some(&mut record_live) } else { None },
         );
-        let mut target_func_decls: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut target_func_decls: SharedVec<(ItemKey, SharedVec<u8>)> = SharedVec::new_in(shared);
         let mut seen_tf = with alloc = fn_alloc {
             guard(CapSet::with_capacity(16), alloc)
         };
-        let mut target_statics: Vec<ItemKey, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut target_statics: SharedVec<ItemKey> = SharedVec::new_in(shared);
         let mut seen_ts = with alloc = fn_alloc {
             guard(CapSet::with_capacity(8), alloc)
         };
-        let mut target_tls: Vec<ItemKey, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut target_tls: SharedVec<ItemKey> = SharedVec::new_in(shared);
         let mut seen_tt = with alloc = fn_alloc {
             guard(CapSet::with_capacity(4), alloc)
         };
-        let mut extra_walk_funcs: Vec<(Symbol, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-            Vec::new_in(shared);
-        let mut extra_walk_statics: Vec<(Symbol, ItemKey), SharedAlloc<'static>> = Vec::new_in(shared);
-        let mut extra_walk_tls: Vec<(Symbol, ItemKey), SharedAlloc<'static>> = Vec::new_in(shared);
-        let mut unresolved_targets: Vec<CodeTarget, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut extra_walk_funcs: SharedVec<(Symbol, ItemKey, SharedVec<u8>)> =
+            SharedVec::new_in(shared);
+        let mut extra_walk_statics: SharedVec<(Symbol, ItemKey)> = SharedVec::new_in(shared);
+        let mut extra_walk_tls: SharedVec<(Symbol, ItemKey)> = SharedVec::new_in(shared);
+        let mut unresolved_targets: SharedVec<CodeTarget> = SharedVec::new_in(shared);
 
         let mut check_target = |t: CodeTarget| match t.space {
             Space::Func => {
@@ -4165,12 +4270,12 @@ impl CompileSession {
                 if let Some(&(item, name)) = decl_map.get(&t.symbol)
                     .or_else(|| walk_row.and_then(|&row| walk_func_decls_slice.get(row)))
                 {
-                    target_func_decls.push((item, Vec::from_slice_in(name, shared)));
+                    target_func_decls.push_in((item, SharedVec::from_slice_in(name, shared)));
                     if walk_row.is_none() {
-                        extra_walk_funcs.push((t.symbol, item, Vec::from_slice_in(name, shared)));
+                        extra_walk_funcs.push_in((t.symbol, item, SharedVec::from_slice_in(name, shared)));
                     }
                 } else if walk_row.is_none() {
-                    unresolved_targets.push(t);
+                    unresolved_targets.push_in(t);
                 }
             }
             Space::Static | Space::Tls => {
@@ -4187,12 +4292,12 @@ impl CompileSession {
                 }
                 let in_walk = walk_sym_index_ref.contains_key(&t.symbol.0);
                 if let Some(&item) = index.get(&t.symbol) {
-                    targets.push(item);
+                    targets.push_in(item);
                     if !in_walk {
-                        extra.push((t.symbol, item));
+                        extra.push_in((t.symbol, item));
                     }
                 } else if !in_walk {
-                    unresolved_targets.push(t);
+                    unresolved_targets.push_in(t);
                 }
             }
             Space::Vtable | Space::Outside | Space::WeakOutside => {}
@@ -4253,7 +4358,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             let plan = inp.plan;
             let ib = &inp.ib;
             let mut resolved = LtoNames::reconstruct(
-                plan.symbol, &ib.c_text, &ib.funcs, &ib.c_statics, &ib.statics, &ib.vtables, &ib.tls, fn_alloc,
+                plan.symbol, &ib.c_text, &ib.funcs, &ib.c_statics.rows, &ib.statics, &ib.vtables, &ib.tls, fn_alloc,
             )?;
             let (routines, verified) = with alloc = fn_alloc {
                 CompileSession::bind_lto(plan.symbol, ib.func.view(), bound_routines, &mut resolved.funcs)
@@ -4262,7 +4367,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             let mut decl_map = with alloc = fn_alloc {
                 guard(CapMap::<Symbol, (ItemKey, &[u8])>::with_capacity(ib.declared.len().max(8)), alloc)
             };
-            add_declarations(&mut decl_map.0, &ib.declared, fn_alloc);
+            add_declarations(&mut decl_map.0, ib.declared.as_slice(), fn_alloc);
             let abi_opts = OptRecordAbiOpts {
                 is_hot: plan.emit_profile != EmitProfile::Fast,
                 ..OptRecordAbiOpts::for_machine(machine)
@@ -4270,7 +4375,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             let loop_heat = with alloc = fn_alloc { compute_loop_heat(view) };
             let heat = plan.heat(view, Some(loop_heat));
             let (mut item, targets) = CompileSession::emit_lto(
-                plan, heat, Vec::new_in(shared), copy_vtable_data(&ib.vtable_data, shared),
+                plan, heat, SharedVec::new_in(shared), VtableData::copy(&ib.vtable_data, shared, fn_alloc).rows,
                 verified, resolved, routines, &[], abi_opts, &mut decl_map.0,
                 EmitWalk {
                     tls_getter, tls_desc, symbols: walk_sym_index_ref, declarations: walk_func_decls_slice,
@@ -4338,20 +4443,23 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     };
     let my_scc = node_scc_slice.get(orig.node_idx).copied().unwrap_or(u32::MAX);
 
-    let mut funcs_owned: Vec<BuiltCallee, SharedAlloc<'static>> =
-        Vec::with_capacity_in(orig.funcs.len() + opt.imported_refs().len(), shared);
-    funcs_owned.extend_from_slice(orig.funcs.as_slice());
-    let mut c_text = Vec::from_slice_in(&orig.c_text, shared);
-    let mut statics = Vec::from_slice_in(&orig.statics, shared);
-    let mut c_statics = Vec::from_slice_in(&orig.c_statics, shared);
-    let mut vtables = Vec::from_slice_in(&orig.vtables, shared);
-    let mut vtable_data = copy_vtable_data(&orig.vtable_data, shared);
-    let mut tls = Vec::from_slice_in(&orig.tls, shared);
+    let mut funcs_owned: SharedVec<BuiltCallee> =
+        SharedVec::with_capacity_in(orig.funcs.len() + opt.imported_refs().len(), shared);
+    funcs_owned.extend_from_slice_in(orig.funcs.as_slice());
+    let mut c_text = SharedVec::from_slice_in(&orig.c_text, shared);
+    let mut statics = SharedVec::from_slice_in(&orig.statics, shared);
+    let mut foreign_data = ForeignStaticData::copy(
+        orig.symbol, &orig.c_text, &orig.c_statics.rows, shared, fn_alloc,
+    )?;
+    let mut vtables = SharedVec::from_slice_in(&orig.vtables, shared);
+    let mut data = VtableData::copy(&orig.vtable_data, shared, fn_alloc);
+    let mut tls = SharedVec::from_slice_in(&orig.tls, shared);
 
     let mut decl_map = with alloc = fn_alloc {
         guard(CapMap::<Symbol, (ItemKey, &[u8])>::with_capacity(orig.declared.len().saturating_mul(2).max(8)), alloc)
     };
-    add_declarations(&mut decl_map.0, &orig.declared, fn_alloc);
+    add_declarations(&mut decl_map.0, orig.declared.as_slice(), fn_alloc);
+    let mut declaration_sources = guard(CapSet::new(), fn_alloc);
 
     let mut append_c_str = |s: &str, ref_id: u32| -> Result<(u32, u32), ParLtoErr> {
         let start = u32::try_from(c_text.len()).map_err(|_| ParLtoErr::BadRef {
@@ -4364,7 +4472,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             what: "imported C symbol len",
             ref_id,
         })?;
-        c_text.extend_from_slice(s.as_bytes());
+        c_text.extend_from_slice_in(s.as_bytes());
         Ok((start, len))
     };
 
@@ -4384,9 +4492,8 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             batch_by_sym_ref,
             frontier_ref,
         )?;
-        let (src_rec, src_decls): (RefRec, &[DeclaredRow]) = match resolved {
-            RefOriginSource::Batch(src, rec) => (rec, src.declared.as_slice()),
-            RefOriginSource::Frontier(src, rec) => (rec, src.declared.as_slice()),
+        let src_rec = match resolved {
+            RefOriginSource::Batch(_, rec) | RefOriginSource::Frontier(_, rec) => rec,
         };
         if RefKind::from_word(src_rec.kind) != Some(kind) {
             return Err(ParLtoErr::RefKindMismatch {
@@ -4394,7 +4501,18 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 ref_id: imp.caller_ref.0,
             });
         }
-        add_declarations(&mut decl_map.0, src_decls, fn_alloc);
+        match resolved {
+            RefOriginSource::Batch(src, _) => {
+                if first_source(&mut declaration_sources, src.declared.as_slice()) {
+                    add_declarations(&mut decl_map.0, src.declared.as_slice(), fn_alloc);
+                }
+            }
+            RefOriginSource::Frontier(src, _) => {
+                if first_source(&mut declaration_sources, src.declared.as_slice()) {
+                    add_declarations(&mut decl_map.0, src.declared.as_slice(), fn_alloc);
+                }
+            }
+        }
         let src_place = usize::try_from(src_rec.place).map_err(|_| bad_ref("origin ref place"))?;
         match kind {
             RefKind::Func => {
@@ -4412,30 +4530,20 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 put_at(&mut funcs_owned, place, owned_callee, orig.symbol.0, "imported func place", imp.caller_ref.0)?;
             }
             RefKind::Static => {
-                let (item, foreign) = match resolved {
-                    RefOriginSource::Batch(src, _) => src.statics.get(src_place)
-                        .map(|&item| (item, src.foreign_static(item))),
-                    RefOriginSource::Frontier(src, _) => src.statics.get(src_place)
-                        .map(|&item| (item, src.foreign_static(item))),
-                }.ok_or_else(|| bad_ref("origin static item"))?;
+                let (item, foreign) = resolved.static_at(src_place).ok_or_else(|| bad_ref("origin static item"))?;
                 put_at(&mut statics, place, item, orig.symbol.0, "imported static place", imp.caller_ref.0)?;
-                if let Some((cname, weak)) = foreign
-                    && !c_statics.iter().any(|cs| cs.item == item)
-                {
-                    let (start, len) = append_c_str(cname, imp.caller_ref.0)?;
-                    c_statics.push(BuiltForeignStatic { item, start, len, weak });
+                if let Some((cname, weak)) = foreign {
+                    foreign_data.import(item, weak, || append_c_str(cname, imp.caller_ref.0))?;
                 }
             }
             RefKind::Vtable => {
                 let (symbols, src_vt_data) = match resolved {
-                    RefOriginSource::Batch(src, _) => (&src.vtables, &src.vtable_data),
-                    RefOriginSource::Frontier(src, _) => (&src.vtables, &src.vtable_data),
+                    RefOriginSource::Batch(src, _) => (src.vtables.as_slice(), &src.vtable_data),
+                    RefOriginSource::Frontier(src, _) => (src.vtables.as_slice(), &src.vtable_data),
                 };
                 let &vsym = symbols.get(src_place).ok_or_else(|| bad_ref("origin vtable symbol"))?;
                 put_at(&mut vtables, place, vsym, orig.symbol.0, "imported vtable place", imp.caller_ref.0)?;
-                for (sym, bytes) in src_vt_data.iter() {
-                    push_vtable_datum(&mut vtable_data, *sym, bytes.as_slice(), shared);
-                }
+                data.import(src_vt_data);
             }
             RefKind::Tls => {
                 let item = match resolved {
@@ -4449,6 +4557,8 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         }
     }
 
+    let c_statics = foreign_data.rows;
+    let vtable_data = data.rows;
     let mut resolved = LtoNames::reconstruct(
         orig.symbol, &c_text, &funcs_owned, &c_statics, &statics, &vtables, &tls, fn_alloc,
     )?;
@@ -4483,33 +4593,29 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             }
             clobbers_lookup.escape_mask_of(c_node)
         };
-    let classify_alloc_ref =
-        |funcs: &[Callee<'_>], view_refs: &[RefRec], ref_id: RefId| -> Option<AllocRole> {
+    let heap_symbol =
+        |funcs: &[Callee<'_>], view_refs: &[RefRec], ref_id: RefId| -> Option<HeapSymbol> {
             let rec = view_refs.get(ref_id.index())?;
             if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
                 return None;
             }
             let place = usize::try_from(rec.place).ok()?;
-            match funcs.get(place)? {
-                Callee::C("__rust_alloc") => {
-                    Some(AllocRole::Alloc { size_arg: 0, align_arg: Some(1) })
-                }
-                Callee::C("malloc") => Some(AllocRole::Alloc { size_arg: 0, align_arg: None }),
-                Callee::C("__rust_dealloc") | Callee::C("free") => {
-                    Some(AllocRole::Dealloc { ptr_arg: 0 })
-                }
-                _ => None,
-            }
+            let Callee::C(name) = funcs.get(place)? else { return None };
+            HeapSymbol::resolve(name)
         };
     let promoted_func: Option<blaze_lir::Func<Alloc<'_>>> = if is_hot
         && !orig.force_emitted
-        && resolved.funcs.iter().any(|c| matches!(c, Callee::C("__rust_alloc" | "malloc")))
+        && resolved.funcs.iter().any(|c| {
+            matches!(c, Callee::C(name) if matches!(HeapSymbol::resolve(name), Some(HeapSymbol::RustAlloc | HeapSymbol::Malloc)))
+        })
     {
         let opt_view = opt.view();
         let funcs_slice = resolved.funcs.as_slice();
         promote_body_heap_to_stack_with_escape(
             opt_view,
-            |ref_id| classify_alloc_ref(funcs_slice, opt_view.refs, ref_id),
+            |ref_id| heap_symbol(funcs_slice, opt_view.refs, ref_id).and_then(HeapSymbol::allocation),
+            |ref_id, arity| heap_symbol(funcs_slice, opt_view.refs, ref_id)
+                .map_or(HeapFwdCallRole::ClobberingCall, |s| s.forwarding(arity)),
             |ref_id| lookup_callee_escape(funcs_slice, opt_view.refs, ref_id),
             fn_alloc,
         )
@@ -4517,7 +4623,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             SimplifyError::Verify(error) => {
                 ParLtoErr::Verify { symbol: orig.symbol.0, error }
             }
-            _ => ParLtoErr::BadRef {
+            SimplifyError::Build(_) | SimplifyError::Refused { .. } => ParLtoErr::BadRef {
                 symbol: orig.symbol.0,
                 what: "escape heap-to-stack promotion",
                 ref_id: 0,
@@ -4536,10 +4642,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         EmitProfile::MidOpt => Some(RuleFuel::default()),
         EmitProfile::Fast => None,
     };
-    let rewritten = if let Some(fuel) = fuel
-        && orig.traps.is_empty()
-        && matches!(machine.arch, Arch::Arm64 | Arch::X86_64)
-    {
+    let rewritten = if let Some(fuel) = fuel.filter(|_| orig.traps.is_empty() && matches!(machine.arch, Arch::Arm64 | Arch::X86_64)) {
         let colored = color_stack(input, fn_alloc)
             .map_err(|error| ParLtoErr::Verify { symbol: orig.symbol.0, error })?;
         let view = colored.as_ref().map_or(input, |func| func.view());
@@ -4582,9 +4685,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
     let loop_heat = if is_cold || is_noreturn {
         None
-    } else if !is_hot
-        && let Some(Some(cached_lh)) = pre_loop_heats_slice.get(b_idx).copied()
-    {
+    } else if let Some(Some(cached_lh)) = pre_loop_heats_slice.get(b_idx).copied().filter(|_| !is_hot) {
         Some(cached_lh)
     } else {
         Some(with alloc = fn_alloc { compute_loop_heat(view) })
@@ -4631,7 +4732,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         let mut seen_ib = with alloc = fn_alloc {
             guard(CapSet::with_capacity(16), alloc)
         };
-        let mut ib_decls: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut ib_decls: SharedVec<(ItemKey, SharedVec<u8>)> = SharedVec::new_in(shared);
         let mut push_ib_decl = |fsym: Symbol| {
             if fsym == tls_getter || !(with alloc = fn_alloc { seen_ib.0.insert(fsym) }) {
                 return;
@@ -4640,7 +4741,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 let &row = walk_sym_index_ref.get(&fsym.0)?;
                 walk_func_decls_slice.get(row)
             }) {
-                ib_decls.push((t, Vec::from_slice_in(ns, shared)));
+                ib_decls.push_in((t, SharedVec::from_slice_in(ns, shared)));
             }
         };
         for f in funcs_owned.iter() {
@@ -4681,7 +4782,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         }));
     }
 
-    let mut hot_callees: Vec<Symbol, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut hot_callees: SharedVec<Symbol> = SharedVec::new_in(shared);
     if heat.can_receive_caller_bonus {
         for b in 0..view.blocks() {
             let Ok(b_u32) = u32::try_from(b) else { break };
@@ -4690,11 +4791,10 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 continue;
             }
             let range = view.block(block);
-            if let Some(term) = range.end.checked_sub(1)
-                && term >= range.start
-                && matches!(view.op(term), Op::Trap | Op::Unreachable | Op::Resume)
-            {
-                continue;
+            if let Some(term) = range.end.checked_sub(1) {
+                if term >= range.start && matches!(view.op(term), Op::Trap | Op::Unreachable | Op::Resume) {
+                    continue;
+                }
             }
             for at in range {
                 if !matches!(view.op(at), Op::Call | Op::Invoke | Op::TailCall)
@@ -4704,19 +4804,22 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 }
                 let Some(id) = session::call_ref(&view, at) else { continue };
                 let Some(place) = session::func_place(&view, id) else { continue };
-                if let Some(&Callee::Symbol(csym)) = resolved.funcs.as_slice().get(place)
-                    && csym != orig.symbol
-                    && let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0)
-                    && (node_scc_slice.get(c_node).copied() == Some(my_scc)
-                        || is_adj_reachable(
-                            adj_offsets_slice,
-                            adj_slice,
-                            orig.node_idx,
-                            c_node,
-                            max_adj_hops,
-                        ))
-                {
-                    hot_callees.push(csym);
+                if let Some(&Callee::Symbol(csym)) = resolved.funcs.as_slice().get(place) {
+                    if csym != orig.symbol {
+                        if let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0) {
+                            if node_scc_slice.get(c_node).copied() == Some(my_scc)
+                                || is_adj_reachable(
+                                    adj_offsets_slice,
+                                    adj_slice,
+                                    orig.node_idx,
+                                    c_node,
+                                    max_adj_hops,
+                                )
+                            {
+                                hot_callees.push_in(csym);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4735,18 +4838,21 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         for (place, callee) in resolved.funcs.iter().enumerate() {
             let &Callee::Symbol(csym) = callee else { continue };
             let Ok(place) = u32::try_from(place) else { continue };
-            if let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0)
-                && node_scc_slice.get(c_node).copied() != Some(my_scc)
-                && is_adj_reachable(adj_offsets_slice, adj_slice, orig.node_idx, c_node, max_adj_hops)
-                && let Some(clob) = clobbers_lookup.clobbers_of(c_node)
-            {
-                with alloc = fn_alloc { callee_clobbers_buf.0.push((place, clob)); }
+            if let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0) {
+                if node_scc_slice.get(c_node).copied() != Some(my_scc)
+                    && is_adj_reachable(adj_offsets_slice, adj_slice, orig.node_idx, c_node, max_adj_hops)
+                {
+                    if let Some(clob) = clobbers_lookup.clobbers_of(c_node) {
+                        with alloc = fn_alloc { callee_clobbers_buf.0.push((place, clob)); }
+                    }
+                }
             }
-            if let Some(c_bidx) = find_body_idx(batch_by_sym_ref, csym.0)
-                && origins_slice.get(c_bidx).and_then(|o| node_scc_slice.get(o.node_idx).copied()) == Some(my_scc)
-                && batch_abi_slice.get(c_bidx).is_some_and(|d| d.internal_fast)
-            {
-                with alloc = fn_alloc { internal_fast_callees_buf.0.push(place); }
+            if let Some(c_bidx) = find_body_idx(batch_by_sym_ref, csym.0) {
+                if origins_slice.get(c_bidx).and_then(|o| node_scc_slice.get(o.node_idx).copied()) == Some(my_scc)
+                    && batch_abi_slice.get(c_bidx).is_some_and(|d| d.internal_fast)
+                {
+                    with alloc = fn_alloc { internal_fast_callees_buf.0.push(place); }
+                }
             }
         }
     }
@@ -4771,21 +4877,24 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     )?;
 
     let inline_body = if inlineable {
-        let mut ib_decls = Vec::with_capacity_in(targets.funcs.len(), shared);
+        let mut ib_decls = SharedVec::with_capacity_in(targets.funcs.len(), shared);
         for (t, n) in targets.funcs.iter() {
-            ib_decls.push((*t, Vec::from_slice_in(n, shared)));
+            ib_decls.push_in((*t, SharedVec::from_slice_in(n, shared)));
         }
         for f in funcs_owned.iter() {
-            if let BuiltCallee::Symbol(fsym) = *f
-                && (with alloc = fn_alloc { targets.seen_tf.0.insert(fsym) })
-                && let Some(&(t, ns)) = decl_map.0.get(&fsym)
-            {
-                ib_decls.push((t, Vec::from_slice_in(ns, shared)));
+            if let BuiltCallee::Symbol(fsym) = *f {
+                let inserted = with alloc = fn_alloc { targets.seen_tf.0.insert(fsym) };
+                if inserted {
+                    if let Some(&(t, ns)) = decl_map.0.get(&fsym) {
+                        ib_decls.push_in((t, SharedVec::from_slice_in(ns, shared)));
+                    }
+                }
             }
         }
         ib_decls.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
         Some(InlineBody::new(
-            view.to_func_in(shared), funcs_owned, statics, c_statics, vtables, copy_vtable_data(&item.vtable_data, shared),
+            view.to_func_in(shared), funcs_owned, statics, c_statics, vtables,
+            VtableData::copy(&item.vtable_data, shared, fn_alloc).rows,
             tls, c_text, ib_decls,
         ))
     } else {
@@ -4811,7 +4920,7 @@ struct DeferredMeta {
     emit_profile: EmitProfile,
     inlined_bodies: usize,
     pgo_body_weight: u64,
-    post_lto_deps: Vec<usize, SharedAlloc<'static>>,
+    post_lto_deps: SharedVec<usize>,
     unkeyed_ib: Option<InlineBody>,
 }
 
@@ -4822,7 +4931,7 @@ struct RepEmitRecord {
     heat: BodyHeat,
     pgo_body_weight: u64,
     inlined_bodies: usize,
-    hot_callees: Vec<Symbol, SharedAlloc<'static>>,
+    hot_callees: SharedVec<Symbol>,
     force_emitted: bool,
 }
 
@@ -4836,7 +4945,7 @@ struct CachedHitSink<'w, 'wa, 'a, 'm> {
     pgo: &'m mut PgoLog<'a>,
     extra: &'m mut ExtraWalkSink<'w, 'wa, 'a>,
     out_rows: &'m mut Vec<LtoRowResult, SharedAlloc<'static>>,
-    deferred_cached_nodes: &'m mut Vec<usize, SharedAlloc<'static>>,
+    deferred_cached_nodes: &'m mut SharedVec<usize>,
 }
 
 fn mark_adj_live(nodes: &mut NodeTable, adj_offsets: &[u32], adj: &[u32], u: usize) {
@@ -4869,7 +4978,7 @@ impl CachedHitSink<'_, '_, '_, '_> {
                 if let Some(slot) = self.nodes.flags_mut().get_mut(u) {
                     slot.set(NodeFlags::DEFERRED_CACHED);
                 }
-                self.deferred_cached_nodes.push(u);
+                self.deferred_cached_nodes.push_in(u);
                 return;
             }
             CachedLtoStatus::Optimized => {}
@@ -4893,21 +5002,21 @@ impl CachedHitSink<'_, '_, '_, '_> {
     fn absorb_parallel(&mut self, m: ParProbedMember) {
         let sym = m.member.heat.symbol;
         self.record_member(m.u, m.row, m.chosen_key, m.member);
-        for target in m.live_targets {
+        for target in m.live_targets.into_items() {
             if let Some(slot) = self.nodes.flags_mut().get_mut(target) {
                 slot.set(NodeFlags::LIVE_AFTER_INLINE);
             }
         }
-        for csym in m.hot_callees {
+        for csym in m.hot_callees.into_items() {
             self.pgo.record_hot_edge(sym, csym);
         }
-        for (t, n) in m.declared {
+        for (t, n) in m.declared.into_items() {
             self.extra.record_func(m.row, t, n.as_slice());
         }
-        for item in m.target_statics {
+        for item in m.target_statics.into_items() {
             self.extra.record_static(item);
         }
-        for item in m.target_tls {
+        for item in m.target_tls.into_items() {
             self.extra.record_tls(item);
         }
     }
@@ -4929,10 +5038,10 @@ impl CachedHitSink<'_, '_, '_, '_> {
         hdr.each_func_decl(|tabled, name| {
             self.extra.record_func(row, tabled, name);
             let fsym = crate::symbols::fn_symbol_of_name(name);
-            if let Some(target) = find_body_idx(self.node_by_sym, fsym.0)
-                && let Some(slot) = self.nodes.flags_mut().get_mut(target)
-            {
-                slot.set(NodeFlags::LIVE_AFTER_INLINE);
+            if let Some(target) = find_body_idx(self.node_by_sym, fsym.0) {
+                if let Some(slot) = self.nodes.flags_mut().get_mut(target) {
+                    slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                }
             }
         });
         hdr.each_target_static(|item| self.extra.record_static(item));
@@ -5064,9 +5173,7 @@ where
                 let Some(&row) = eligible_rows.get(u) else {
                     return (MissedLirSource::None, 0);
                 };
-                if let Some(slab) = in_memory_lir
-                    && let Some(sz) = slab.size_hint(row)
-                {
+                if let Some(sz) = in_memory_lir.and_then(|slab| slab.size_hint(row)) {
                     return (MissedLirSource::OptsInMemorySlab, u64::try_from(sz).unwrap_or(u64::MAX));
                 }
                 if let Some(sz) = reader.lir_size_hint(row) {
@@ -5089,6 +5196,15 @@ where
             .map_err(ExportLtoError::Optimize)?;
         for (&u, (src, est)) in missed_nodes.iter().zip(probed.into_iter()) {
             match src {
+                // The synchronous handoff is take-only. Move private generic
+                // rows once into the borrowable slab so hashing and emission
+                // see the same immutable input without a second decode.
+                MissedLirSource::SyncInMemory if nodes.flags().get(u).is_some_and(|flags| {
+                    flags.has(NodeFlags::GENERIC) && !flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN)
+                }) =>
+                {
+                    with alloc = alloc { fallback_nodes.0.push((u, true)); }
+                }
                 MissedLirSource::OptsInMemorySlab
                 | MissedLirSource::SyncInMemory
                 | MissedLirSource::SyncMmap => {
@@ -5101,7 +5217,7 @@ where
                 }
                 MissedLirSource::FallbackSlab => {
                     with alloc = alloc {
-                        fallback_nodes.0.push(u);
+                        fallback_nodes.0.push((u, false));
                     }
                 }
                 MissedLirSource::None => {
@@ -5116,9 +5232,7 @@ where
             let Some(&row) = eligible_rows.get(u) else {
                 continue;
             };
-            if let Some(slab) = in_memory_lir
-                && let Some(sz) = slab.size_hint(row)
-            {
+            if let Some(sz) = in_memory_lir.and_then(|slab| slab.size_hint(row)) {
                 if let Some(slot) = sources.as_mut_slice().get_mut(u) {
                     *slot = MissedLirSource::OptsInMemorySlab;
                 }
@@ -5127,7 +5241,7 @@ where
                 }
             } else {
                 with alloc = alloc {
-                    fallback_nodes.0.push(u);
+                    fallback_nodes.0.push((u, false));
                 }
             }
         }
@@ -5135,8 +5249,8 @@ where
 
     if !fallback_nodes.0.is_empty() {
         fallback_slab = InMemoryLirSlab::with_rows_in(walk_len, shared);
-        let mut raw_to_decode: Vec<(usize, usize, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-            Vec::new_in(shared);
+        let mut raw_to_decode: SharedVec<(usize, usize, [u8; 32], SharedVec<u8>)> =
+            SharedVec::new_in(shared);
         let mut missing_nodes = guard(CapVec::new(), alloc);
         let mut missing_rows = guard(CapVec::new(), alloc);
         let mut install = |u: usize, row: usize, im: InMemoryBuiltLir| {
@@ -5150,14 +5264,22 @@ where
             }
         };
 
-        for &u in fallback_nodes.0.iter() {
+        for &(u, from_sync) in fallback_nodes.0.iter() {
             let Some(&row) = eligible_rows.get(u) else {
                 continue;
             };
             let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
             let lir_key = nodes.lir_keys().get(u).copied().flatten();
             // Direct in-memory handoff from `ExportLtoCache` bypasses `BLZLIR03` decode completely.
-            if let Some(im) = cache.take_in_memory_lir(row) {
+            let handoff = if from_sync {
+                Some(sync_reader.and_then(|reader| reader.take_in_memory_lir(row))
+                    .ok_or_else(|| ExportLtoError::MissingBuiltLir {
+                        symbol: nodes.symbols().get(u).map_or([0; 32], |s| s.0),
+                    })?)
+            } else {
+                cache.take_in_memory_lir(row)
+            };
+            if let Some(im) = handoff {
                 if let Some(key) = lir_key {
                     cache.touch_with_class(is_tc, key);
                 }
@@ -5165,10 +5287,10 @@ where
                 install(u, row, im);
                 continue;
             }
-            let mut copied_raw: Option<([u8; 32], Vec<u8, SharedAlloc<'static>>)> = None;
+            let mut copied_raw: Option<([u8; 32], SharedVec<u8>)> = None;
             if let Some(key) = lir_key {
                 let hit = cache_get_slice_or_copy(cache, key, shared, |bytes| {
-                    copied_raw = Some((key, Vec::from_slice_in(bytes, shared)));
+                    copied_raw = Some((key, SharedVec::from_slice_in(bytes, shared)));
                 });
                 if hit {
                     if copied_raw.is_none() {
@@ -5182,10 +5304,10 @@ where
             } else if let Some(bytes) = cache.unkeyed_lir(row) {
                 let sym_key = nodes.symbols().get(u).map_or([0u8; 32], |s| s.0);
                 times.lir_hits = times.lir_hits.saturating_add(1);
-                copied_raw = Some((sym_key, Vec::from_slice_in(bytes, shared)));
+                copied_raw = Some((sym_key, SharedVec::from_slice_in(bytes, shared)));
             }
             if let Some((key, buf)) = copied_raw {
-                raw_to_decode.push((u, row, key, buf));
+                raw_to_decode.push_in((u, row, key, buf));
             } else {
                 with alloc = alloc {
                     missing_nodes.0.push(u);
@@ -5236,8 +5358,8 @@ where
                     ref_id: built_batch.len().saturate::<u32>(),
                 });
             }
-            let mut lir_puts_owned: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-                Vec::with_capacity_in(missing_nodes.0.len(), shared);
+            let mut lir_puts_owned: SharedVec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>)> =
+                SharedVec::with_capacity_in(missing_nodes.0.len(), shared);
             for ((&u, &row), (built, declared)) in
                 missing_nodes.0.iter().zip(missing_rows.0.iter()).zip(built_batch.into_iter())
             {
@@ -5250,7 +5372,7 @@ where
                             }),
                         })?;
                     let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                    lir_puts_owned.push((is_tc, key, encoded));
+                    lir_puts_owned.push_in((is_tc, key, encoded));
                 }
                 install(u, row, InMemoryBuiltLir { built, declared });
             }
@@ -5278,13 +5400,13 @@ fn propagate_live_deps(
             slot.set(NodeFlags::LIVE_AFTER_INLINE);
         }
         let target = dedup_rep_of.get(dep).copied().flatten().unwrap_or(dep);
-        if let Some(slot) = flags.get_mut(target)
-            && slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
-        {
-            slot.set(NodeFlags::LIVE_AFTER_INLINE);
-            with alloc = alloc {
-                if seen.insert(target) {
-                    worklist.push(target);
+        if let Some(slot) = flags.get_mut(target) {
+            if slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED) {
+                slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                with alloc = alloc {
+                    if seen.insert(target) {
+                        worklist.push(target);
+                    }
                 }
             }
         }
@@ -5302,7 +5424,7 @@ fn finish_deferred_emit_phase<'w, 'wa, 'a, B, R, C>(
     adj: &[u32],
     frontier: &mut CapMap<[u8; 32], InlineBody>,
     deferred_meta: &mut CapMap<usize, DeferredMeta>,
-    deferred_cached_nodes: &mut Vec<usize, SharedAlloc<'static>>,
+    deferred_cached_nodes: &mut SharedVec<usize>,
     machine: Machine,
     tls_getter: Symbol,
     tls_desc: Symbol,
@@ -5354,10 +5476,10 @@ where
                                 frontier: &mut CapMap<[u8; 32], InlineBody>,
                                 deferred_meta: &mut CapMap<usize, DeferredMeta>|
      -> Result<InlineBody, ExportLtoError> {
-        if let Some(meta) = deferred_meta.get_mut(&u)
-            && let Some(ib) = meta.unkeyed_ib.take()
-        {
-            return Ok(ib);
+        if let Some(meta) = deferred_meta.get_mut(&u) {
+            if let Some(ib) = meta.unkeyed_ib.take() {
+                return Ok(ib);
+            }
         }
         if let Some(ib) = frontier.remove(&sym.0) {
             return Ok(ib);
@@ -5458,7 +5580,7 @@ where
         }
     }
 
-    let mut surviving: Vec<SurvivingDeferredInput, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut surviving: SharedVec<SurvivingDeferredInput> = SharedVec::new_in(shared);
     for u in 0..num_nodes {
         let flags = nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
         if !flags.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
@@ -5506,7 +5628,7 @@ where
             metadata.ok_or(ExportLtoError::CorruptCache { what: "BLZOLT01 InlineOnly", key })?
         };
         let escape_mask = nodes.escape_masks().get(u).copied().unwrap_or(u64::MAX);
-        surviving.push(SurvivingDeferredInput {
+        surviving.push_in(SurvivingDeferredInput {
             plan: EmitPlan {
                 node_idx: u,
                 row,
@@ -5541,8 +5663,8 @@ where
             shared,
         )?;
 
-        let mut surv_puts: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-            Vec::with_capacity_in(surv_results.len(), shared);
+        let mut surv_puts: SharedVec<(bool, [u8; 32], SharedVec<u8>)> =
+            SharedVec::with_capacity_in(surv_results.len(), shared);
         for res in surv_results {
             let item = res.map_err(ExportLtoError::from)?;
             absorb_emitted(
@@ -5567,7 +5689,7 @@ fn probe_all_sccs_cache_hits<'w, 'wa, 'a, R, C>(
     node_by_sym: &SymIndexMap,
     adj_offsets: &[u32],
     adj: &[u32],
-    deferred_cached_nodes: &mut Vec<usize, SharedAlloc<'static>>,
+    deferred_cached_nodes: &mut SharedVec<usize>,
     optimized_bodies: &mut usize,
     total_inlined: &mut usize,
     cached_sccs: &mut usize,
@@ -5596,9 +5718,7 @@ where
         return Ok(scc_cached);
     }
 
-    let parallel = if let Some(reader) = sync_reader
-        && num_sccs >= 16
-    {
+    let parallel = if let Some(reader) = sync_reader.filter(|_| num_sccs >= 16) {
         Some(par_probe_ready_wave(
             runner,
             reader,
@@ -5646,7 +5766,7 @@ where
                 ParProbeScc::Corrupt(key) => return Err(corrupt(key)),
                 ParProbeScc::Miss => return miss(),
                 ParProbeScc::Hit(members) => {
-                    for m in members {
+                    for m in members.into_items() {
                         touch(m.is_tc, m.chosen_key);
                         hit_sink.absorb_parallel(m);
                     }
@@ -5715,10 +5835,10 @@ where
             let u = u32_idx(node_u32);
             for &callee_u32 in csr_row(adj_offsets, adj, u) {
                 let v = u32_idx(callee_u32);
-                if node_sccs.get(v).map(|&s| u32_idx(s)) != Some(scc_idx)
-                    && let Some(rc) = remaining_callers.get_mut(v)
-                {
-                    *rc = rc.saturating_sub(1);
+                if node_sccs.get(v).map(|&s| u32_idx(s)) != Some(scc_idx) {
+                    if let Some(rc) = remaining_callers.get_mut(v) {
+                        *rc = rc.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -5742,7 +5862,7 @@ enum SccMemberOutcome {
         node_idx: usize,
         is_toolchain: bool,
         lto_key: Option<[u8; 32]>,
-        encoded_skipped: Option<Vec<u8, SharedAlloc<'static>>>,
+        encoded_skipped: Option<SharedVec<u8>>,
     },
     ForceDeadStripped {
         node_idx: usize,
@@ -5756,11 +5876,11 @@ enum SccMemberOutcome {
 /// Completed output of one missed SCC published lock-free into [`DagOutputs`] for immediate
 /// consumption by caller SCCs without any batch barrier.
 struct SccCompleted {
-    members: Vec<SccMemberOutcome, SharedAlloc<'static>>,
+    members: SharedVec<SccMemberOutcome>,
     lir_hits: usize,
     inline_ns: u64,
     emit_ns: u64,
-    touched_lir_keys: Vec<(bool, [u8; 32]), SharedAlloc<'static>>,
+    touched_lir_keys: SharedVec<(bool, [u8; 32])>,
 }
 
 impl SccCompleted {
@@ -5774,7 +5894,8 @@ impl SccCompleted {
                 SccMemberOutcome::Emitted(e) if e.symbol.0 == *sym => {
                     return e.inline_body.as_ref();
                 }
-                _ => {}
+                SccMemberOutcome::Skipped { .. } | SccMemberOutcome::ForceDeadStripped { .. }
+                | SccMemberOutcome::Deferred(_) | SccMemberOutcome::Emitted(_) => {}
             }
         }
         None
@@ -5793,7 +5914,8 @@ impl SccCompleted {
                 SccMemberOutcome::Emitted(e) if e.node_idx == node_idx => {
                     return Some((e.clobbers, e.escape_mask));
                 }
-                _ => {}
+                SccMemberOutcome::Skipped { .. } | SccMemberOutcome::ForceDeadStripped { .. }
+                | SccMemberOutcome::Deferred(_) | SccMemberOutcome::Emitted(_) => {}
             }
         }
         None
@@ -5841,7 +5963,9 @@ fn into_dag_scc_err(err: ExportLtoError) -> DagSccErr {
         ExportLtoError::CorruptBuiltLir { key, error } => DagSccErr::CorruptBuiltLir { key, error },
         ExportLtoError::DecodeRecord { symbol, what } => DagSccErr::DecodeRecord { symbol, what },
         ExportLtoError::MissingBuiltLir { symbol } => DagSccErr::MissingBuiltLir { symbol },
-        _ => DagSccErr::DecodeRecord {
+        ExportLtoError::NotRunnable { .. } | ExportLtoError::BuildLir { .. }
+        | ExportLtoError::PgoRecord(_) | ExportLtoError::CorruptCache { .. }
+        | ExportLtoError::CacheRecordGone { .. } | ExportLtoError::MissingDeclared { .. } => DagSccErr::DecodeRecord {
             symbol: [0u8; 32],
             what: "unexpected coordinator-only LTO error in DAG worker",
         },
@@ -5892,10 +6016,10 @@ fn compute_scc_depths<'a>(
         let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
         let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
         for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
-            if let Some(slot) = depths.0.get_mut(u32_idx(caller_u32))
-                && next_depth > *slot
-            {
-                *slot = next_depth;
+            if let Some(slot) = depths.0.get_mut(u32_idx(caller_u32)) {
+                if next_depth > *slot {
+                    *slot = next_depth;
+                }
             }
         }
     }
@@ -5905,7 +6029,7 @@ fn compute_scc_depths<'a>(
 /// Result of Unlock #1 Phase 1 pre-emit `BLZLIR03` / `BuiltLir` content-hash dedup across missed
 /// non-PGO singleton SCCs.
 struct PreEmitDedupPlan<'a> {
-    shapes: blaze_build::shape_mono::Stats,
+    shapes: ShapeStats,
     /// `rep_of[u] = Some(rep)` iff singleton missed node `u` folds onto deterministic lowest-symbol
     /// representative `rep` (`rep != u`, `rep_of[rep] == None`).
     rep_of: Guarded<'a, CapVec<Option<usize>>>,
@@ -5924,111 +6048,89 @@ struct PreEmitDedupPlan<'a> {
     folded_count: usize,
 }
 
-// LTO has no type checker. Require a ground thin pointer argument and a
-// dependency-free pointer body. The full verified view, including signature,
-// operands and source positions, must match the representative exactly.
-fn pointer_argument(name: &[u8], owner: ItemKey, scratch: Alloc<'_>) -> Option<bool> {
-    use blaze_typeck::{PNode, PortableTys};
-    if crate::symbols::witness_call_context(name).is_some() {
-        return None;
-    }
-    let mut ground = PortableTys::new_in(scratch);
-    let (item, args) = crate::symbols::decode_instance(name, &mut ground, scratch).ok()?;
-    if item != owner || blaze_build::synthetic_item::is_synthetic_item_key(item) {
-        return None;
-    }
-    let ground = ground.view();
-    let &[ty] = ground.list(args).ok()? else { return None };
-    let node = ground.node(ty).ok()?;
-    let (PNode::Ref(_, inner) | PNode::Ptr(_, inner)) = node else { return None };
-    if !super::super::trivial_thin_pointee(ground.node(inner).ok()?) {
-        return None;
-    }
-    Some(matches!(node, PNode::Ref(..)))
+/// The LIR verifier sees local reference IDs, but only the enclosing
+/// BLZLIR03 record knows the bounds of the external reference tables.
+struct QuotientBindings<'a> {
+    funcs: usize,
+    statics: usize,
+    tls: usize,
+    vtables: usize,
+    c_text: &'a [u8],
+    declared: &'a [u8],
 }
 
-struct PointerOutlines<'a> {
-    shapes: ShapeDeduper<'static, Alloc<'a>>,
-    // Only canonical, accepted leaves own a snapshot. Refusals and aliases
-    // cost one dense ID each, independent of the size of VerifiedFunc.
-    first: Map<usize, (usize, NodeFlags, blaze_lir::VerifiedFunc<Alloc<'a>>), FixedState, Alloc<'a>>,
-    alloc: Alloc<'a>,
-}
-
-impl<'a> PointerOutlines<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
+impl<'a> QuotientBindings<'a> {
+    fn in_memory(built: &'a BuiltLir<SharedAlloc<'static>>, declared: &'a [u8]) -> Self {
         Self {
-            shapes: ShapeDeduper::new_in(alloc),
-            first: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            alloc,
+            funcs: built.funcs.len(),
+            statics: built.statics.len(),
+            tls: built.tls.len(),
+            vtables: built.vtables.len(),
+            c_text: built.c_text.as_slice(),
+            declared,
         }
     }
 
-    fn refuse(&mut self, reason: Refusal) {
-        self.shapes.push(Err(reason));
+    fn mapped(lir: super::BuiltLirView<'a>) -> Option<Self> {
+        Some(Self {
+            funcs: ByteReader::new(lir.funcs_bytes()).len()?,
+            statics: ByteReader::new(lir.statics_bytes()).len()?,
+            tls: ByteReader::new(lir.tls_bytes()).len()?,
+            vtables: ByteReader::new(lir.vtables_bytes()).len()?,
+            c_text: lir.c_text_bytes(),
+            declared: lir.declared_bytes(),
+        })
     }
+}
 
-    fn private(&mut self, flags: NodeFlags) -> bool {
-        if flags.has(NodeFlags::ROOT) {
-            self.refuse(Refusal::ExternallyVisible);
-            return false;
-        }
-        if flags.has(NodeFlags::ADDR_TAKEN) {
-            self.refuse(Refusal::AddressTaken);
-            return false;
-        }
-        true
+/// The walk already lowered each input. A source quotient alone cannot prove
+/// equality at this boundary. Bind the complete BLZLIR03 digest to its nominal
+/// owner, ABI arguments, policy, and declaration table. In particular, never
+/// normalize a self address or a callee through another row's ICF result.
+fn quotient_lir_hash(
+    arguments: blaze_ids::ContentId,
+    flags: NodeFlags,
+    hash: PreEmitLirHash,
+    view: blaze_lir::View<'_>,
+    bindings: QuotientBindings<'_>,
+    scratch: Alloc<'_>,
+) -> Option<PreEmitLirHash> {
+    if flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN)
+        || hash.used_alias || hash.is_self_recursive
+        || !view.intrinsics.is_empty() || !view.asms.is_empty()
+        || view.head.attrs & FnAttrs::NAKED != 0 || view.head.ptr_bits != 64
+    {
+        return None;
     }
-
-    fn push(
-        &mut self, u: usize, flags: NodeFlags, abi: TargetAbi, owner: ItemKey,
-        nonnull: bool, body: blaze_lir::Verified<'_>,
-    ) -> Option<usize> {
-        // The outline opcode filter permits loads and stores for spills.
-        // LTO lacks the source proof, so check the actual address operand.
-        let view = body.view();
-        if view.len() > 64 || !view.param_facts.is_empty()
-            || view.slots.iter().any(|slot| slot.size != 8
-                || slot.kind == blaze_lir::func::SlotKind::WorkgroupShared as u8)
-        {
-            self.refuse(Refusal::UnknownBody);
+    let view = blaze_lir::verify_in(view, scratch).ok()?.view();
+    for r in view.refs {
+        let count = match RefKind::from_word(r.kind)? {
+            RefKind::Func => bindings.funcs,
+            RefKind::Static => bindings.statics,
+            RefKind::Tls => bindings.tls,
+            RefKind::Vtable => bindings.vtables,
+            RefKind::Data => view.datas.len(),
+        };
+        if u32_idx(r.place) >= count {
             return None;
         }
-        let mut returned = false;
-        for at in 0..view.len() {
-            let op = view.op(at);
-            returned |= op == Op::Return;
-            if op != Op::Load && op != Op::Store {
-                continue;
-            }
-            let mut operands = view.operands(at);
-            let ty = if op == Op::Store { view.ty(operands.value()).0 } else { view.tys[at] };
-            let addr = operands.value().index();
-            if ty != Ty::PTR.0 || view.op(addr) != Op::SlotAddr || operands.offset() != 0
-                || view.mem_attrs(at).is_some_and(|a| a.pointee_align != 0 || a.range != 0)
-            {
-                self.refuse(Refusal::UnknownBody);
-                return None;
-            }
-        }
-        if !returned {
-            self.refuse(Refusal::UnknownBody);
-            return None;
-        }
-        let before = self.shapes.stats();
-        let policy = NodeFlags::WORKSPACE | NodeFlags::TOOLCHAIN | NodeFlags::LIR_ONLY | NodeFlags::EXTERNAL_REF;
-        let id = self.shapes.push_pointer_outline(abi, body, || Ok((owner, nonnull)), |i| {
-            let (_, other, func) = self.first.get(&i)?;
-            ((flags.0 ^ other.0) & policy == 0).then(|| func.verified())
-        });
-        if id.0 as u64 == before.nominal_instances {
-            if self.shapes.stats().ineligible == before.ineligible {
-                self.first.insert(id.0, (u, flags, body.to_verified_in(self.alloc)));
-            }
-            return None;
-        }
-        Some(self.first[&id.0].0)
     }
+    if (0..view.len()).any(|at| matches!(view.op(at),
+        Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect
+    )) {
+        return None;
+    }
+    let policy = NodeFlags::WORKSPACE | NodeFlags::TOOLCHAIN | NodeFlags::LIR_ONLY | NodeFlags::EXTERNAL_REF;
+    let mut h = blaze_ids::Hasher::new("blaze v2 export exact generic lir 1");
+    h.update(&arguments.0);
+    h.update(&(flags.0 & policy).to_le_bytes());
+    h.update(&hash.digest);
+    // The general ICF hash normalizes C names by their referenced slices.
+    // Keep the complete backing bytes and frame them separately from declarations.
+    h.update(&u64::try_from(bindings.c_text.len()).ok()?.to_le_bytes());
+    h.update(bindings.c_text);
+    h.update(bindings.declared);
+    Some(PreEmitLirHash { digest: h.finish().0, ..hash })
 }
 
 /// Runs Unlock #1 Phase 1 pre-emit canonical BLAKE3 LIR dedup over missed non-PGO singleton SCCs:
@@ -6036,7 +6138,8 @@ impl<'a> PointerOutlines<'a> {
 ///   c_statics, vtables, vtable_data, tls, traps, c_text, adj callees)` directly from zero-copy
 ///   `BLZLIR03` mmap bytes (`SyncMmap`) or in-memory `BuiltLir` (`OptsInMemorySlab` /
 ///   `FallbackSlab`), selecting the deterministic lowest-symbol representative (`sym.0`).
-/// - Pass 2 (mold-ICF style) re-hashes remaining depth > 0 singletons through Pass 1's alias map,
+/// - Generic rows use only Pass 1 and require exact callee symbols on both Thin and Full.
+/// - Pass 2 (mold-ICF style) re-hashes remaining non-generic depth > 0 singletons through Pass 1's alias map,
 ///   folding callers whose only difference was calling Pass-1-deduped callees.
 /// - Guards every fold with `scc_depths[rep_scc] == scc_depths[dup_scc]` so redirecting
 ///   `dup_scc -> caller` edges to `rep_scc -> caller` is strictly acyclic by construction.
@@ -6079,119 +6182,55 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
     };
 
     let abi = CompileSession::target_abi(machine.arch, machine.os);
-    let mut pointers = PointerOutlines::new(alloc);
+    let mut shapes = ShapeStats::default();
     let mut eligible = with alloc = alloc {
         guard(CapVec::with_capacity(missed_nodes.len()), alloc)
     };
-    {
-        let node_symbols = nodes.symbols();
-        let node_sccs = nodes.sccs();
-        for &u in missed_nodes {
-            let scc_idx = u32_idx(node_sccs.get(u).copied().unwrap_or(u32::MAX));
-            let row = eligible_rows[u];
-            let name = walk.name(row);
-            // Keep generics out of both general ICF passes, even after refusal.
-            if nodes.flags()[u].has(NodeFlags::GENERIC) {
-                let flags = nodes.flags()[u];
-                if !pointers.private(flags) {
-                    continue;
-                }
-                if sccs.component(scc_idx).len() != 1
-                    || !csr_row(adj_offsets, adj, u).is_empty()
-                    || node_has_pgo_data(node_symbols[u], persisted_pgo)
-                {
-                    pointers.refuse(Refusal::UnknownBody);
-                    continue;
-                }
-                let Some(abi) = abi else {
-                    pointers.refuse(Refusal::UnknownLayout);
-                    continue;
-                };
-                let before = pointers.shapes.stats().nominal_instances;
-                let mut consider = |view: blaze_lir::View<'_>| {
-                    if view.len() > 64 || !view.refs.is_empty() || !view.intrinsics.is_empty() {
-                        return None;
-                    }
-                    let owner = walk.tabled(row);
-                    let nonnull = pointer_argument(name, owner, alloc)?;
-                    let verified = blaze_lir::verify_in(view, alloc).ok()?;
-                    pointers.push(u, flags, abi, owner, nonnull, verified)
-                };
-                let slab = match sources[u] {
-                    MissedLirSource::OptsInMemorySlab => in_memory_lir,
-                    MissedLirSource::FallbackSlab => Some(fallback_slab),
-                    MissedLirSource::SyncMmap => {
-                        if let (Some(reader), Some(key)) = (sync_reader, nodes.lir_keys()[u]) {
-                            reader.get_slice_with(key, &mut |bytes| {
-                                let Ok(lir) = super::BuiltLirView::open(bytes) else { return };
-                                // Each framed table starts with a little-endian count.
-                                if lir.c_text_bytes().is_empty()
-                                    && [lir.funcs_bytes(), lir.statics_bytes(), lir.c_statics_bytes(),
-                                        lir.vtables_bytes(), lir.vtable_data_bytes(), lir.tls_bytes(),
-                                        lir.traps_bytes(), lir.declared_bytes()].iter().all(|s| *s == [0u8; 4])
-                                    && let Ok(view) = lir.func_view()
-                                {
-                                    rep_of.0[u] = consider(view);
-                                }
-                            });
-                        }
-                        None
-                    }
-                    MissedLirSource::SyncInMemory | MissedLirSource::None => None,
-                };
-                if let Some(slab) = slab {
-                    rep_of.0[u] = slab.with_ref(row, |im| {
-                        if im.declared.is_empty() && im.built.is_dependency_free() {
-                            consider(im.built.func.view())
-                        } else {
-                            None
-                        }
-                    }).flatten();
-                }
-                if pointers.shapes.stats().nominal_instances == before {
-                    pointers.refuse(Refusal::UnknownBody);
-                }
+    for &u in missed_nodes {
+        let (Some(&flags), Some(&scc), Some(&symbol), Some(&source), Some(&row)) = (
+            nodes.flags().get(u), nodes.sccs().get(u), nodes.symbols().get(u),
+            sources.get(u), eligible_rows.get(u),
+        ) else {
+            return Err(ExportLtoError::DecodeRecord {
+                symbol: nodes.symbols().get(u).map_or([0; 32], |s| s.0),
+                what: "missing node data during pre-emit deduplication",
+            });
+        };
+        let generic = flags.has(NodeFlags::GENERIC);
+        if generic {
+            // Count refusals provisionally. Only a successful digest in pass
+            // one proves that both the ABI and complete body were available.
+            shapes.nominal_instances += 1;
+            shapes.canonical_shapes += 1;
+            shapes.ineligible += 1;
+            if flags.has(NodeFlags::ROOT) {
+                shapes.externally_visible += 1;
                 continue;
             }
-            // Thin only shares exact leaves. Transitive ICF needs Full's SCC depths.
-            if scc_depths.is_none() || sccs.component(scc_idx).len() != 1 {
+            if flags.has(NodeFlags::ADDR_TAKEN) {
+                shapes.address_taken += 1;
                 continue;
             }
-            let Some(&sym) = node_symbols.get(u) else {
-                continue;
-            };
-            if node_has_pgo_data(sym, persisted_pgo) {
+            if abi.is_none() {
                 continue;
             }
-            let src = sources.get(u).copied().unwrap_or(MissedLirSource::None);
-            if matches!(
-                src,
-                MissedLirSource::OptsInMemorySlab
-                    | MissedLirSource::FallbackSlab
-                    | MissedLirSource::SyncMmap
-            ) {
-                with alloc = alloc {
-                    eligible.0.push(u);
-                }
-            }
+        } else if scc_depths.is_none() {
+            // General transitive ICF requires Full's SCC depths.
+            continue;
+        }
+        if sccs.component(u32_idx(scc)).len() != 1
+            || node_has_pgo_data(symbol, persisted_pgo)
+            || matches!(source, MissedLirSource::SyncInMemory | MissedLirSource::None)
+        {
+            continue;
+        }
+        let instance = generic.then(|| (walk.tabled(row), walk.name(row)));
+        with alloc = alloc {
+            eligible.0.push((u, instance));
         }
     }
 
-    let shapes = pointers.shapes.stats();
-    let mut folded_count = (shapes.nominal_instances - shapes.canonical_shapes) as usize;
-    drop(pointers);
-    if eligible.0.len() < 2 && folded_count == 0 {
-        return Ok(PreEmitDedupPlan {
-            shapes,
-            rep_of,
-            aliases_diff_sym,
-            rep_has_dups,
-            has_live_dup,
-            scc_rep,
-            folded_count: 0,
-        });
-    }
-
+    let mut folded_count = 0usize;
     let mut pass1_aliases: Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>> =
         Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(64) });
     let node_symbols = nodes.symbols();
@@ -6202,7 +6241,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
 
     // Fold direct matches first. Only surviving non-leaves can gain matches from those aliases.
     for rehash in [false, true] {
-        if eligible.0.len() < 2 {
+        if matches!(eligible.0.as_slice(), [] | [(_, None)]) {
             break;
         }
         let mut remaining = guard(CapVec::new(), alloc);
@@ -6210,10 +6249,11 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             if pass1_aliases.is_empty() {
                 break;
             }
-            for &u in eligible.0.iter() {
-                if rep_of.0.get(u).copied().flatten().is_none() && depth(u).copied().unwrap_or(0) > 0 {
+            for &(u, instance) in eligible.0.iter() {
+                // A post-lower quotient always retains exact callee identities.
+                if instance.is_none() && matches!(rep_of.0.get(u), Some(None)) && depth(u).copied().unwrap_or(0) > 0 {
                     with alloc = alloc {
-                        remaining.0.push(u);
+                        remaining.0.push((u, instance));
                     }
                 }
             }
@@ -6227,21 +6267,28 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
         let alias_map = rehash.then_some(&pass1_aliases);
         let hashes = runner
             .par_map(candidates.len(), shared, |pos, scratch| -> Option<PreEmitLirHash> {
-                let &u = candidates.get(pos)?;
+                let &(u, instance) = candidates.get(pos)?;
+                let arguments = match instance {
+                    Some((owner, name)) => Some(quotient_arguments(name, owner, scratch)?),
+                    None => None,
+                };
                 let &row = eligible_rows.get(u)?;
                 let &sym = node_symbols.get(u)?;
                 let flags = node_flags.get(u).copied().unwrap_or(NodeFlags::EMPTY);
                 let is_ws = flags.has(NodeFlags::WORKSPACE);
                 let is_lir_only = flags.has(NodeFlags::LIR_ONLY);
                 let edges = csr_row(adj_offsets, adj, u);
+                if arguments.is_some() && edges.iter().any(|&v| u32_idx(v) == u) {
+                    // General ICF deliberately drops self edges from its adjacency hash.
+                    return None;
+                }
                 let mut adj_syms = with alloc = scratch {
                     guard(CapVec::with_capacity(edges.len()), alloc)
                 };
                 for &callee_u32 in edges {
-                    if let Some(&csym) = node_symbols.get(u32_idx(callee_u32)) {
-                        with alloc = scratch {
-                            adj_syms.0.push(csym);
-                        }
+                    let &csym = node_symbols.get(u32_idx(callee_u32))?;
+                    with alloc = scratch {
+                        adj_syms.0.push(csym);
                     }
                 }
                 let src = sources.get(u).copied().unwrap_or(MissedLirSource::None);
@@ -6261,7 +6308,13 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                                 adj_syms.0.as_slice(),
                                 alias_map,
                                 scratch,
-                            );
+                            ).and_then(|hash| {
+                                let Some(args) = arguments else { return Some(hash) };
+                                let lir = super::BuiltLirView::open(bytes).ok()?;
+                                quotient_lir_hash(
+                                    args, flags, hash, lir.func_view().ok()?, QuotientBindings::mapped(lir)?, scratch,
+                                )
+                            });
                         });
                         return if hit { out } else { None };
                     }
@@ -6269,7 +6322,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                 };
 
                 slab.with_ref(row, |im| {
-                    hash_built_lir_for_dedup(
+                    let hash = hash_built_lir_for_dedup(
                         &im.built,
                         sym,
                         is_ws,
@@ -6277,6 +6330,13 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                         adj_syms.0.as_slice(),
                         alias_map,
                         scratch,
+                    )?;
+                    let Some(args) = arguments else { return Some(hash) };
+                    let mut declared = crate::guarded::OwnedVec::new_in(scratch);
+                    codec::put_declared_rows(&mut declared, im.declared.as_slice())?;
+                    quotient_lir_hash(
+                        args, flags, hash, im.built.func.view(),
+                        QuotientBindings::in_memory(&im.built, declared.as_slice()), scratch,
                     )
                 })?
             })
@@ -6286,8 +6346,11 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
         let mut best_by_digest = with alloc = alloc {
             guard(CapMap::<[u8; 32], (usize, Symbol, bool)>::with_capacity(candidates.len()), alloc)
         };
-        for (&u, h_opt) in candidates.iter().zip(hashes.iter()) {
+        for (&(u, instance), h_opt) in candidates.iter().zip(hashes.iter()) {
             let Some(h) = h_opt else { continue };
+            if instance.is_some() {
+                shapes.ineligible -= 1;
+            }
             let Some(&sym) = node_symbols.get(u) else { continue };
             with alloc = alloc {
                 let best = best_by_digest.0.entry(h.digest).or_insert((u, sym, h.used_alias));
@@ -6296,7 +6359,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                 }
             }
         }
-        for (&u, h_opt) in candidates.iter().zip(hashes.iter()) {
+        for (&(u, instance), h_opt) in candidates.iter().zip(hashes.iter()) {
             let Some(h) = h_opt else { continue };
             let Some(&(rep, rep_sym, rep_used_alias)) = best_by_digest.0.get(&h.digest) else { continue };
             if rep == u || depth(u) != depth(rep) {
@@ -6308,8 +6371,14 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             if let Some(slot) = aliases_diff_sym.0.get_mut(u) {
                 *slot = h.is_self_recursive || (rehash && (h.used_alias || rep_used_alias));
             }
-            if !rehash && let Some(&u_sym) = node_symbols.get(u) {
-                pass1_aliases.insert(u_sym.0, rep_sym);
+            if instance.is_some() {
+                shapes.canonical_shapes -= 1;
+            } else if !rehash {
+                let symbol = node_symbols.get(u).ok_or(ExportLtoError::DecodeRecord {
+                    symbol: rep_sym.0,
+                    what: "missing alias symbol during pre-emit deduplication",
+                })?;
+                pass1_aliases.insert(symbol.0, rep_sym);
             }
             folded_count = folded_count.saturating_add(1);
         }
@@ -6347,25 +6416,25 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                 *slot = Some(r_scc);
             }
             let u_flags = nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
-            if u_flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE)
-                && let Some(slot) = has_live_dup.0.get_mut(cur)
-            {
-                *slot = true;
+            if u_flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE) {
+                if let Some(slot) = has_live_dup.0.get_mut(cur) {
+                    *slot = true;
+                }
             }
             let u_rem = nodes.remaining_callers().get(u).copied().unwrap_or(0);
             if !diff_sym {
-                if u_rem > 0
-                    && let Some(slot) = nodes.remaining_callers_mut().get_mut(cur)
-                {
-                    *slot = slot.saturating_add(u_rem);
+                if u_rem > 0 {
+                    if let Some(slot) = nodes.remaining_callers_mut().get_mut(cur) {
+                        *slot = slot.saturating_add(u_rem);
+                    }
                 }
-            } else if u_rem > 0
-                && let Some(slot) = has_live_dup.0.get_mut(cur)
-            {
-                // A `diff_sym` duplicate (`is_self_recursive` or Pass-2 aliased) cannot be inlined
-                // by its callers, so any remaining caller of `u` prevents `cur` from being
-                // prematurely `ForceDeadStripped` during Stage D.
-                *slot = true;
+            } else if u_rem > 0 {
+                if let Some(slot) = has_live_dup.0.get_mut(cur) {
+                    // A `diff_sym` duplicate (`is_self_recursive` or Pass-2 aliased) cannot be inlined
+                    // by its callers, so any remaining caller of `u` prevents `cur` from being
+                    // prematurely `ForceDeadStripped` during Stage D.
+                    *slot = true;
+                }
             }
         }
     }
@@ -6384,6 +6453,9 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
 /// Materializes all pre-emit LIR deduped duplicate rows deterministically after Stage D and
 /// Phase D, reusing each representative's emitted `CodeRecord` / `BLZOLT01` cache entry (or
 /// `DeadStripped` / `Skipped` outcome) with zero re-optimization and zero re-emission.
+/// Keep both walk symbols so pinned exports and independently patchable slots
+/// remain addressable. Compact blaze-export layout folds these identical
+/// records and resolves relocations through the final ICF representative.
 #[expect(clippy::too_many_arguments, reason = "deterministic post-Phase-D materialization of pre-emit LIR dedup duplicates")]
 fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
     num_nodes: usize,
@@ -6406,13 +6478,13 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
     if dedup_plan.folded_count == 0 {
         return Ok(());
     }
-    let mut dedup_puts: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::new_in(shared);
+    let mut dedup_puts: SharedVec<(bool, [u8; 32], SharedVec<u8>)> =
+        SharedVec::new_in(shared);
 
     let copy_cached = |key| {
         let mut bytes = None;
         let hit = cache_get_slice_or_copy(cache, key, shared, |slice| {
-            bytes = Some(Vec::from_slice_in(slice, shared));
+            bytes = Some(SharedVec::from_slice_in(slice, shared));
         });
         (hit, bytes)
     };
@@ -6440,14 +6512,15 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
             }
             *skipped_dead_emit = skipped_dead_emit.saturating_add(1);
             out_rows.push(LtoRowResult::DeadStripped { row: dup_row, symbol: dup_sym });
-            if !diff_sym
-                && let (Some(rep_k), Some(dup_k)) = (
+            if !diff_sym {
+                if let (Some(rep_k), Some(dup_k)) = (
                     node_lto_keys.get(rep).copied().flatten(),
                     node_lto_keys.get(u).copied().flatten(),
-                )
-                && let (_, Some(buf)) = copy_cached(inline_only_lto_key(rep_k))
-            {
-                dedup_puts.push((dup_is_tc, inline_only_lto_key(dup_k), buf));
+                ) {
+                    if let (_, Some(buf)) = copy_cached(inline_only_lto_key(rep_k)) {
+                        dedup_puts.push_in((dup_is_tc, inline_only_lto_key(dup_k), buf));
+                    }
+                }
             }
             continue;
         }
@@ -6482,15 +6555,16 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
                     let rep_key = *rep_key;
                     let inlined_bodies = *inlined_bodies;
                     let mut chosen_key = rep_key;
-                    if !diff_sym
-                        && let Some(dk) = node_lto_keys.get(u).copied().flatten()
-                    {
-                        let dup_persist_key = emitted_lto_key(dk, rep_rec.force_emitted);
-                        if dup_persist_key != rep_key
-                            && let (true, Some(buf)) = copy_cached(rep_key)
-                        {
-                            dedup_puts.push((dup_is_tc, dup_persist_key, buf));
-                            chosen_key = dup_persist_key;
+                    if !diff_sym {
+                        if let Some(dk) = node_lto_keys.get(u).copied().flatten() {
+                            let dup_persist_key = emitted_lto_key(dk, rep_rec.force_emitted);
+                            if dup_persist_key != rep_key {
+                                let (true, Some(buf)) = copy_cached(rep_key) else {
+                                    return Err(ExportLtoError::CacheRecordGone { key: rep_key });
+                                };
+                                dedup_puts.push_in((dup_is_tc, dup_persist_key, buf));
+                                chosen_key = dup_persist_key;
+                            }
                         }
                     }
                     Some(LtoRowResult::Cached {
@@ -6517,10 +6591,10 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
         }
 
         // `rep` was Skipped (baseline `HomeCodeStore` record kept): mirror tombstone if safe.
-        if !diff_sym
-            && let Some(dk) = node_lto_keys.get(u).copied().flatten()
-        {
-            dedup_puts.push((dup_is_tc, dk, encode_lto_scc_skipped(shared)));
+        if !diff_sym {
+            if let Some(dk) = node_lto_keys.get(u).copied().flatten() {
+                dedup_puts.push_in((dup_is_tc, dk, encode_lto_scc_skipped(shared)));
+            }
         }
     }
 
@@ -6720,12 +6794,12 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     let hot_max_adj_hops = if is_thin { 1 } else { opts.policy.max_depth.saturating_add(1) };
     let comp_len = comp.len();
     let is_single_scc = comp_len == 1;
-    let mut members_out: Vec<SccMemberOutcome, SharedAlloc<'static>> =
-        Vec::with_capacity_in(comp_len, shared);
-    let mut touched_lir_keys: Vec<(bool, [u8; 32]), SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut members_out: SharedVec<SccMemberOutcome> =
+        SharedVec::with_capacity_in(comp_len, shared);
+    let mut touched_lir_keys: SharedVec<(bool, [u8; 32])> = SharedVec::new_in(shared);
     let mut worker_lir_hits = 0usize;
 
-    let mut scc_origins: Vec<BatchOrigin, SharedAlloc<'static>> = Vec::with_capacity_in(comp_len, shared);
+    let mut scc_origins: SharedVec<BatchOrigin> = SharedVec::with_capacity_in(comp_len, shared);
     let mut mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
         Vec::with_capacity_in(comp_len, shared);
     let mut scc_by_sym: SymIndexMap =
@@ -6748,7 +6822,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         if src != MissedLirSource::FallbackSlab {
             worker_lir_hits = worker_lir_hits.saturating_add(1);
             if let Some(key) = lir_key {
-                touched_lir_keys.push((is_tc, key));
+                touched_lir_keys.push_in((is_tc, key));
             }
         }
 
@@ -6761,7 +6835,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         };
         if !normal_keep && !lir_only {
             let encoded_skipped = lto_key.map(|_| encode_lto_scc_skipped(shared));
-            members_out.push(SccMemberOutcome::Skipped {
+            members_out.push_in(SccMemberOutcome::Skipped {
                 node_idx: u,
                 is_toolchain: is_tc,
                 lto_key,
@@ -6780,7 +6854,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             && !dedup_has_live_dup.get(u).copied().unwrap_or(false)
             && node_remaining_callers.get(u).copied().unwrap_or(0) == 0
         {
-            members_out.push(SccMemberOutcome::ForceDeadStripped {
+            members_out.push_in(SccMemberOutcome::ForceDeadStripped {
                 node_idx: u,
                 row,
                 symbol: sym,
@@ -6796,14 +6870,12 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             .iter()
             .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
             .count();
-        let mut orig_refs: Vec<RefRec, SharedAlloc<'static>> =
-            Vec::with_capacity_in(built.func.refs.len(), shared);
-        orig_refs.extend_from_slice(built.func.refs.as_slice());
+        let orig_refs = SharedVec::from_slice_in(built.func.refs.as_slice(), shared);
 
         let b_idx = scc_origins.len();
         scc_by_sym.insert(sym.0, b_idx);
         mod_bodies.push(ModuleBody { id: BodyId(sym.0), func: built.func });
-        scc_origins.push(BatchOrigin {
+        scc_origins.push_in(BatchOrigin {
             node_idx: u,
             row,
             symbol: sym,
@@ -6815,7 +6887,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             orig_refs,
             funcs: built.funcs,
             statics: built.statics,
-            c_statics: built.c_statics,
+            c_statics: IndexedForeignStatics::new(built.c_statics),
             vtables: built.vtables,
             vtable_data: built.vtable_data,
             tls: built.tls,
@@ -6850,7 +6922,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     let bn = scc_origins.len();
     if scc_profiles.0.len() != bn || mod_bodies.len() != bn {
         return Err(DagSccErr::DecodeRecord {
-            symbol: scc_origins[0].symbol.0,
+            symbol: scc_origins.first().map_or([0; 32], |origin| origin.symbol.0),
             what: "SCC profiles, origins and module bodies differ in length",
         });
     }
@@ -6876,18 +6948,18 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         Ok(optimized)
     };
     // A present None slot keeps the original function without cloning it.
-    let push_cold = |out: &mut Vec<BatchLtoBody, SharedAlloc<'static>>, func, optimized| {
+    let push_cold = |out: &mut SharedVec<BatchLtoBody>, func, optimized| {
         if let Some(body) = optimized {
-            out.push(body);
+            out.push_in(body);
         } else {
-            out.push(BatchLtoBody::ColdFast {
+            out.push_in(BatchLtoBody::ColdFast {
                 func,
-                imported_refs: Vec::new_in(shared),
+                imported_refs: SharedVec::new_in(shared),
                 inlined_bodies: 0,
             });
         }
     };
-    let lto_bodies: Vec<BatchLtoBody, SharedAlloc<'static>> = if hot_count == 0 {
+    let lto_bodies: SharedVec<BatchLtoBody> = if hot_count == 0 {
         let mut cold_indices = with alloc = scratch {
             guard(CapVec::<usize>::with_capacity(bn), alloc)
         };
@@ -6900,8 +6972,8 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             cold_indices.0.as_slice(), ColdFuncSource::All(mod_bodies.as_slice()),
             scc_origins.as_slice(), &mut inline_ns,
         )?;
-        let mut out = Vec::with_capacity_in(bn, shared);
-        for (mb, opt_cold) in mod_bodies.into_iter().zip(optimized_cold.into_iter()) {
+        let mut out = SharedVec::with_capacity_in(bn, shared);
+        for (mb, opt_cold) in mod_bodies.into_iter().zip(optimized_cold.into_items()) {
             push_cold(&mut out, mb.func, opt_cold);
         }
         out
@@ -6931,7 +7003,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         );
         let reg_budget = match machine.arch {
             Arch::X86_64 => RegBudget::X86_64,
-            _ => RegBudget::AARCH64,
+            Arch::Arm64 | Arch::Nvptx64 | Arch::Amdgpu => RegBudget::AARCH64,
         };
         let optimize_hot = |bodies, node_rows: &[usize],
                             cold_batch_funcs: &[Option<blaze_lir::Func<SharedAlloc<'static>>>],
@@ -6975,9 +7047,9 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 }
             }
             let lto = optimize_hot(mod_bodies, hot_rows.0.as_slice(), &[], &mut inline_ns)?;
-            let mut out = Vec::with_capacity_in(lto.bodies.len(), shared);
+            let mut out = SharedVec::with_capacity_in(lto.bodies.len(), shared);
             for opt in lto.bodies {
-                out.push(BatchLtoBody::Hot(opt));
+                out.push_in(BatchLtoBody::Hot(opt));
             }
             out
         } else {
@@ -6986,25 +7058,25 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             let mut hot_rows = with alloc = scratch {
                 guard(CapVec::<usize>::with_capacity(hot_count), alloc)
             };
-            let mut cold_batch_funcs: Vec<
-                Option<blaze_lir::Func<SharedAlloc<'static>>>,
-                SharedAlloc<'static>,
-            > = Vec::with_capacity_in(bn, shared);
+            let mut cold_batch_funcs: SharedVec<Option<blaze_lir::Func<SharedAlloc<'static>>>> =
+                SharedVec::with_capacity_in(bn, shared);
             let mut cold_indices = with alloc = scratch {
                 guard(CapVec::<usize>::with_capacity(bn.saturating_sub(hot_count)), alloc)
             };
-            for (b_idx, mb) in mod_bodies.into_iter().enumerate() {
-                if scc_profiles.0[b_idx] != EmitProfile::Fast {
+            for (b_idx, ((mb, &profile), origin)) in mod_bodies.into_iter()
+                .zip(scc_profiles.0.iter()).zip(scc_origins.iter()).enumerate()
+            {
+                if profile != EmitProfile::Fast {
                     hot_mod_bodies.push(mb);
                     with alloc = scratch {
-                        hot_rows.0.push(scc_origins[b_idx].row);
+                        hot_rows.0.push(origin.row);
                     }
-                    cold_batch_funcs.push(None);
+                    cold_batch_funcs.push_in(None);
                 } else {
                     with alloc = scratch {
                         cold_indices.0.push(b_idx);
                     }
-                    cold_batch_funcs.push(Some(mb.func));
+                    cold_batch_funcs.push_in(Some(mb.func));
                 }
             }
             let lto = optimize_hot(
@@ -7014,10 +7086,10 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 cold_indices.0.as_slice(), ColdFuncSource::Filtered(cold_batch_funcs.as_slice()),
                 scc_origins.as_slice(), &mut inline_ns,
             )?;
-            let mut cold_opt_iter = optimized_cold.into_iter();
+            let mut cold_opt_iter = optimized_cold.into_items();
             let mut hot_iter = lto.bodies.into_iter();
-            let mut out = Vec::with_capacity_in(bn, shared);
-            for (b_idx, cold_opt) in cold_batch_funcs.into_iter().enumerate() {
+            let mut out = SharedVec::with_capacity_in(bn, shared);
+            for (b_idx, cold_opt) in cold_batch_funcs.into_items().enumerate() {
                 let missing = |what| DagSccErr::Par(ParLtoErr::BadRef {
                     symbol: scc_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
                     what,
@@ -7030,7 +7102,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 } else {
                     let hot = hot_iter.next()
                         .ok_or_else(|| missing("missing hot LTO body after mixed-SCC merge"))?;
-                    out.push(BatchLtoBody::Hot(hot));
+                    out.push_in(BatchLtoBody::Hot(hot));
                 }
             }
             out
@@ -7066,10 +7138,10 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     };
     let max_adj_hops = hot_max_adj_hops;
     let emit_order = lpt_emit_order(lto_bodies.as_slice(), scc_origins.as_slice(), scratch);
-    let mut emitted_by_bidx: Vec<Option<Result<SccMemberOutcome, ParLtoErr>>, SharedAlloc<'static>> =
-        Vec::with_capacity_in(bn, shared);
+    let mut emitted_by_bidx: SharedVec<Option<Result<SccMemberOutcome, ParLtoErr>>> =
+        SharedVec::with_capacity_in(bn, shared);
     for _ in 0..bn {
-        emitted_by_bidx.push(None);
+        emitted_by_bidx.push_in(None);
     }
     let t_emit = now_ns();
     for &b_idx in emit_order.0.iter() {
@@ -7111,7 +7183,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     }
     let emit_ns = now_ns().saturating_sub(t_emit);
 
-    for (b_idx, slot) in emitted_by_bidx.into_iter().enumerate() {
+    for (b_idx, slot) in emitted_by_bidx.into_items().enumerate() {
         let Some(res) = slot else {
             return Err(DagSccErr::Par(ParLtoErr::BadRef {
                 symbol: scc_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
@@ -7119,7 +7191,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 ref_id: b_idx.saturate::<u32>(),
             }));
         };
-        members_out.push(res.map_err(DagSccErr::Par)?);
+        members_out.push_in(res.map_err(DagSccErr::Par)?);
     }
 
     // Multi-node recursive SCC: compute conservative SCC-union `CallClobbers` and patch
@@ -7172,7 +7244,7 @@ fn absorb_emitted<'w, 'wa, 'a>(
     rep_emit_records: &mut CapMap<usize, RepEmitRecord>,
     rep_needs_record: &[bool],
     times: &mut ExportLtoTimes,
-    batch_puts_owned: &mut Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
+    batch_puts_owned: &mut SharedVec<(bool, [u8; 32], SharedVec<u8>)>,
     shared: SharedAlloc<'static>,
 ) -> Result<(), ExportLtoError> {
     if let Some(what) = item.decode_err {
@@ -7243,7 +7315,7 @@ fn absorb_emitted<'w, 'wa, 'a>(
         if let Some(slot) = flags.get_mut(u) {
             slot.set_to(NodeFlags::HAS_INLINE_BODY, item.inline_body.is_some());
         }
-        for target in item.live_target_nodes {
+        for target in item.live_target_nodes.into_items() {
             if let Some(slot) = flags.get_mut(target) {
                 slot.set(NodeFlags::LIVE_AFTER_INLINE);
             }
@@ -7273,7 +7345,7 @@ fn absorb_emitted<'w, 'wa, 'a>(
 
     let persist_key = item.lto_key.map(|k| emitted_lto_key(k, item.force_emitted));
     if let (Some(key), Some(encoded)) = (persist_key, item.pre_encoded) {
-        batch_puts_owned.push((item.is_toolchain, key, encoded));
+        batch_puts_owned.push_in((item.is_toolchain, key, encoded));
         out_rows.push(LtoRowResult::Cached {
             row: item.row,
             symbol: item.symbol,
@@ -7315,8 +7387,8 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<(u64, u64), ExportLtoError> {
-    let mut batch_puts_owned: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::new_in(shared);
+    let mut batch_puts_owned: SharedVec<(bool, [u8; 32], SharedVec<u8>)> =
+        SharedVec::new_in(shared);
 
     let mut inline_ns = 0u64;
     let mut emit_ns = 0u64;
@@ -7329,10 +7401,10 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
         times.lir_hits = times.lir_hits.saturating_add(done.lir_hits);
         inline_ns = inline_ns.saturating_add(done.inline_ns);
         emit_ns = emit_ns.saturating_add(done.emit_ns);
-        for (is_tc, key) in done.touched_lir_keys {
+        for (is_tc, key) in done.touched_lir_keys.into_items() {
             cache.touch_with_class(is_tc, key);
         }
-        for member in done.members {
+        for member in done.members.into_items() {
             match member {
                 SccMemberOutcome::Skipped {
                     node_idx: u,
@@ -7352,7 +7424,7 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
                     mark_adj_live(nodes, adj_offsets, adj, u);
                     times.emit_misses = times.emit_misses.saturating_add(1);
                     if let (Some(key), Some(encoded)) = (lto_key, encoded_skipped) {
-                        batch_puts_owned.push((is_toolchain, key, encoded));
+                        batch_puts_owned.push_in((is_toolchain, key, encoded));
                     }
                 }
                 SccMemberOutcome::ForceDeadStripped { node_idx: u, row, symbol } => {
@@ -7376,7 +7448,7 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
                         slot.set(NodeFlags::DEFERRED | NodeFlags::HAS_INLINE_BODY);
                     }
                     if let (Some(k), Some(encoded)) = (plan.lto_key, d.pre_encoded) {
-                        batch_puts_owned.push((plan.is_toolchain, inline_only_lto_key(k), encoded));
+                        batch_puts_owned.push_in((plan.is_toolchain, inline_only_lto_key(k), encoded));
                     }
                     let unkeyed_ib = if plan.lto_key.is_none() {
                         Some(ib)
@@ -7429,9 +7501,12 @@ struct ThinNodeSummary {
 
 fn encode_thin_summary(summary: ThinNodeSummary) -> [u8; 41] {
     let mut out = [0u8; 41];
-    out[..8].copy_from_slice(LTO_THIN_SUMMARY_MAGIC);
-    out[8] = u8::from(summary.is_inline_candidate);
-    out[9..41].copy_from_slice(&summary.summary_hash);
+    let bytes = LTO_THIN_SUMMARY_MAGIC.iter().copied()
+        .chain(core::iter::once(u8::from(summary.is_inline_candidate)))
+        .chain(summary.summary_hash);
+    for (slot, byte) in out.iter_mut().zip(bytes) {
+        *slot = byte;
+    }
     out
 }
 
@@ -7552,9 +7627,7 @@ fn compute_thin_lto_keys<'a>(
             }
             let csym = node_symbols.get(v).copied().unwrap_or(Symbol([0u8; 32]));
             let sum = summaries.get(v).copied().flatten();
-            let token = if let Some(s) = sum
-                && s.is_inline_candidate
-            {
+            let token = if let Some(s) = sum.filter(|s| s.is_inline_candidate) {
                 let Some(Some(v_lk)) = node_lir_keys.get(v).copied() else {
                     continue 'node;
                 };
@@ -7609,25 +7682,25 @@ fn build_pre_inline_body(
     let mut seen = with alloc = scratch {
         guard(CapSet::<Symbol>::with_capacity(im.declared.len().max(8)), alloc)
     };
-    let mut declared: Vec<DeclaredRow, SharedAlloc<'static>> =
-        Vec::with_capacity_in(im.declared.len(), shared);
+    let mut declared: SharedVec<(ItemKey, SharedVec<u8>)> =
+        SharedVec::with_capacity_in(im.declared.len(), shared);
     for (t, n) in im.declared.iter() {
         let fsym = crate::symbols::fn_symbol_of_name(n.as_slice());
         if fsym != tls_getter && (with alloc = scratch { seen.0.insert(fsym) }) {
-            declared.push((*t, Vec::from_slice_in(n.as_slice(), shared)));
+            declared.push_in((*t, SharedVec::from_slice_in(n.as_slice(), shared)));
         }
     }
     declared.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
 
     InlineBody::new(
         built.func.view().to_func_in(shared),
-        Vec::from_slice_in(built.funcs.as_slice(), shared),
-        Vec::from_slice_in(built.statics.as_slice(), shared),
+        SharedVec::from_slice_in(built.funcs.as_slice(), shared),
+        SharedVec::from_slice_in(built.statics.as_slice(), shared),
         Vec::from_slice_in(built.c_statics.as_slice(), shared),
-        Vec::from_slice_in(built.vtables.as_slice(), shared),
-        copy_vtable_data(built.vtable_data.as_slice(), shared),
-        Vec::from_slice_in(built.tls.as_slice(), shared),
-        Vec::from_slice_in(built.c_text.as_slice(), shared),
+        SharedVec::from_slice_in(built.vtables.as_slice(), shared),
+        VtableData::copy(built.vtable_data.as_slice(), shared, scratch).rows,
+        SharedVec::from_slice_in(built.tls.as_slice(), shared),
+        SharedVec::from_slice_in(built.c_text.as_slice(), shared),
         declared,
     )
 }
@@ -7817,23 +7890,23 @@ fn mark_address_uses<'a>(
             let src_scc = src_node.and_then(|u| node_sccs.get(u).copied());
             for &target_row_u32 in walk.declared(r) {
                 let target_row = u32_idx(target_row_u32);
-                if let Some(&target_node_u32) = row_to_node.0.get(target_row)
-                    && target_node_u32 != u32::MAX
-                {
-                    let target_u = u32_idx(target_node_u32);
-                    if let Some(slot) = node_flags.get_mut(target_u) {
-                        if src_scc != node_sccs.get(target_u).copied() {
-                            slot.set(NodeFlags::EXTERNAL_REF);
-                        }
-                        let is_non_call_ref = match src_node {
-                            None => true,
-                            Some(src_u) => {
-                                src_u != target_u
-                                    && !has_adj_edge(adj_offsets, adj, src_u, target_u)
+                if let Some(&target_node_u32) = row_to_node.0.get(target_row) {
+                    if target_node_u32 != u32::MAX {
+                        let target_u = u32_idx(target_node_u32);
+                        if let Some(slot) = node_flags.get_mut(target_u) {
+                            if src_scc != node_sccs.get(target_u).copied() {
+                                slot.set(NodeFlags::EXTERNAL_REF);
                             }
-                        };
-                        if is_non_call_ref {
-                            slot.set(NodeFlags::ADDR_TAKEN);
+                            let is_non_call_ref = match src_node {
+                                None => true,
+                                Some(src_u) => {
+                                    src_u != target_u
+                                        && !has_adj_edge(adj_offsets, adj, src_u, target_u)
+                                }
+                            };
+                            if is_non_call_ref {
+                                slot.set(NodeFlags::ADDR_TAKEN);
+                            }
                         }
                     }
                 }
@@ -7874,16 +7947,16 @@ fn full_scc_callers<'a>(
                         if let Some(rc) = remaining_callers.get_mut(v) {
                             *rc = rc.saturating_add(1);
                         }
-                        if let Some(mark) = seen_callee_scc.0.get_mut(cs)
-                            && *mark != scc_u32
-                        {
-                            *mark = scc_u32;
-                            if let Some(d) = scc_caller_deg.0.get_mut(cs) {
-                                *d = d.saturating_add(1);
-                            }
-                            let cs_u32 = cs.saturate::<u32>();
-                            with alloc = alloc {
-                                scc_rev_edges.0.push((cs_u32, scc_u32));
+                        if let Some(mark) = seen_callee_scc.0.get_mut(cs) {
+                            if *mark != scc_u32 {
+                                *mark = scc_u32;
+                                if let Some(d) = scc_caller_deg.0.get_mut(cs) {
+                                    *d = d.saturating_add(1);
+                                }
+                                let cs_u32 = cs.saturate::<u32>();
+                                with alloc = alloc {
+                                    scc_rev_edges.0.push((cs_u32, scc_u32));
+                                }
                             }
                         }
                     }
@@ -7936,10 +8009,10 @@ fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCach
         let syms = nodes.symbols();
         let lirs = nodes.lir_keys();
         for u in 0..num_nodes {
-            if let (Some(&sym), Some(Some(lk))) = (syms.get(u), lirs.get(u).copied())
-                && let Some(slot) = summary_keys.0.get_mut(u)
-            {
-                *slot = Some(thin_summary_key(base, sym, lk));
+            if let (Some(&sym), Some(Some(lk))) = (syms.get(u), lirs.get(u).copied()) {
+                if let Some(slot) = summary_keys.0.get_mut(u) {
+                    *slot = Some(thin_summary_key(base, sym, lk));
+                }
             }
         }
     }
@@ -7969,10 +8042,7 @@ fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCach
             }
             Ok(())
         };
-        if let Some(reader) = sync_reader
-            && num_nodes >= 16
-            && summary_base.is_some()
-        {
+        if let Some(reader) = sync_reader.filter(|_| num_nodes >= 16 && summary_base.is_some()) {
             let hits = runner.par_map(num_nodes, shared, |u, _scratch| {
                 probe_thin_summary(keys.get(u).copied().flatten(), |key, visit| {
                     reader.get_slice_with(key, visit)
@@ -8025,8 +8095,8 @@ fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCach
                 })
             })
             .map_err(ExportLtoError::Optimize)?;
-        let mut encoded_summaries: Vec<(bool, [u8; 32], [u8; 41]), SharedAlloc<'static>> =
-            Vec::new_in(shared);
+        let mut encoded_summaries: SharedVec<(bool, [u8; 32], [u8; 41])> =
+            SharedVec::new_in(shared);
         for (&u, sum_opt) in missed_slice.iter().zip(computed.into_iter()) {
             if let Some(sum) = sum_opt {
                 if let Some(slot) = summaries.0.get_mut(u) {
@@ -8034,7 +8104,7 @@ fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCach
                 }
                 if let Some(Some(sk)) = summary_keys.0.get(u).copied() {
                     let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                    encoded_summaries.push((is_tc, sk, encode_thin_summary(sum)));
+                    encoded_summaries.push_in((is_tc, sk, encode_thin_summary(sum)));
                 }
             }
         }
@@ -8085,6 +8155,9 @@ where
             nominal_instances: 0,
             canonical_shapes: 0,
             dedup_saved: 0,
+            quotient_hits: 0,
+            quotient_misses: 0,
+            quotient_ineligible: 0,
             rows: Vec::new_in(shared),
             extra_walk_instances: Vec::new_in(shared),
             extra_walk_statics: Vec::new_in(shared),
@@ -8128,15 +8201,16 @@ where
         // encode_forest writes a u32 root count after the u128 item key,
         // followed by a node count and at least one u32 reference per root.
         let name = walk.name(row);
-        if let Some(forest) = name.get(16..)
-            && let Some(count) = ByteReader::new(forest).u32()
-            && count != 0 && u32_idx(count) <= forest.len().saturating_sub(8) / 4
-        {
-            flags.set(NodeFlags::GENERIC);
-            // A direct call edge cannot disprove a simultaneous FuncAddr,
-            // and root_from may have no declared edge at all. Share only
-            // compilation work. Preserve each nominal ABI and live row.
-            flags.set(NodeFlags::EXTERNAL_REF | NodeFlags::LIVE_AFTER_INLINE);
+        if let Some(forest) = name.get(16..) {
+            if let Some(count) = ByteReader::new(forest).u32() {
+                if count != 0 && u32_idx(count) <= forest.len().saturating_sub(8) / 4 {
+                    flags.set(NodeFlags::GENERIC);
+                    // A direct call edge cannot disprove a simultaneous FuncAddr,
+                    // and root_from may have no declared edge at all. Share only
+                    // compilation work. Preserve each nominal ABI and live row.
+                    flags.set(NodeFlags::EXTERNAL_REF | NodeFlags::LIVE_AFTER_INLINE);
+                }
+            }
         }
         with alloc = alloc {
             nodes.push(NodeRow {
@@ -8153,7 +8227,7 @@ where
 
     let node_by_sym_ref = &node_by_sym;
     let direct_calls_ref = &direct_calls_of;
-    let per_node_edges: Vec<Vec<u32, SharedAlloc<'static>>, SharedAlloc<'static>> = runner
+    let per_node_edges: Vec<SharedVec<u32>, SharedAlloc<'static>> = runner
         .par_map(num_nodes, shared, |u, scratch| {
             let mut local = guard(CapVec::new(), scratch);
             if let Some(&row) = eligible_rows.get(u) {
@@ -8161,13 +8235,11 @@ where
                 local.0.sort_unstable();
                 dedup_sorted(&mut local.0);
             }
-            let mut out = Vec::with_capacity_in(local.0.len(), shared);
-            out.extend_from_slice(local.0.as_slice());
-            out
+            SharedVec::from_slice_in(local.0.as_slice(), shared)
         })
         .map_err(ExportLtoError::Optimize)?;
 
-    let total_edges: usize = per_node_edges.iter().map(Vec::len).sum();
+    let total_edges: usize = per_node_edges.iter().map(|edges| edges.len()).sum();
     let mut adj_offsets = with alloc = alloc {
         guard(CapVec::<u32>::with_capacity(num_nodes.saturating_add(1)), alloc)
     };
@@ -8272,13 +8344,13 @@ where
     let mut walk_sym_index = with alloc = Alloc::from(shared) {
         guard(CapMap::<[u8; 32], usize>::with_capacity(walk.len()), alloc)
     };
-    let mut walk_func_decls: Vec<(ItemKey, &[u8]), SharedAlloc<'static>> =
-        Vec::with_capacity_in(walk.len(), shared);
+    let mut walk_func_decls: SharedVec<(ItemKey, &[u8])> =
+        SharedVec::with_capacity_in(walk.len(), shared);
     for r in 0..walk.len() {
         with alloc = Alloc::from(shared) {
             walk_sym_index.0.insert(walk.symbol(r).0, r);
         }
-        walk_func_decls.push((walk.tabled(r), walk.name(r)));
+        walk_func_decls.push_in((walk.tabled(r), walk.name(r)));
     }
     let walk_sym_index_ref = &walk_sym_index.0;
     let walk_func_decls_slice = walk_func_decls.as_slice();
@@ -8291,7 +8363,7 @@ where
     let mut deferred_meta = with alloc = Alloc::from(shared) {
         guard(CapMap::<usize, DeferredMeta>::with_capacity(if is_thin { 0 } else { 256 }), alloc)
     };
-    let mut deferred_cached_nodes: Vec<usize, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut deferred_cached_nodes: SharedVec<usize> = SharedVec::new_in(shared);
 
     let mut out_rows: Vec<LtoRowResult, SharedAlloc<'static>> = Vec::with_capacity_in(num_nodes, shared);
     let mut pgo_log = PgoLog::with_capacity_in(num_nodes, alloc);
@@ -8383,14 +8455,14 @@ where
                 for &u in missed_nodes.0.iter() {
                     for &callee_u32 in csr_row(adj_offsets, adj, u) {
                         let v = u32_idx(callee_u32);
-                        if v != u
-                            && summaries.0.get(v).copied().flatten().is_some_and(|s| s.is_inline_candidate)
-                            && let Some(mark) = needed_callee_mark.0.get_mut(v)
-                            && !*mark
-                        {
-                            *mark = true;
-                            with alloc = alloc {
-                                needed_callees.0.push(v);
+                        if v != u && summaries.0.get(v).copied().flatten().is_some_and(|s| s.is_inline_candidate) {
+                            if let Some(mark) = needed_callee_mark.0.get_mut(v) {
+                                if !*mark {
+                                    *mark = true;
+                                    with alloc = alloc {
+                                        needed_callees.0.push(v);
+                                    }
+                                }
                             }
                         }
                     }
@@ -8407,13 +8479,14 @@ where
                     let Some(&row) = eligible_rows.get(u) else {
                         continue;
                     };
-                    if !thin_lir_slab.has_row(row)
-                        && let Some(slot) = seen_load.0.get_mut(u)
-                        && !*slot
-                    {
-                        *slot = true;
-                        with alloc = alloc {
-                            extra_to_load.0.push(u);
+                    if !thin_lir_slab.has_row(row) {
+                        if let Some(slot) = seen_load.0.get_mut(u) {
+                            if !*slot {
+                                *slot = true;
+                                with alloc = alloc {
+                                    extra_to_load.0.push(u);
+                                }
+                            }
                         }
                     }
                 }
@@ -8486,7 +8559,10 @@ where
                     guard(CapVec::<(usize, usize)>::with_capacity(missed_nodes.0.len()), alloc)
                 };
                 for (pos, &u) in missed_nodes.0.iter().enumerate() {
-                    if plan.rep_of.0[u].is_some() {
+                    if plan.rep_of.0.get(u).ok_or(ExportLtoError::DecodeRecord {
+                        symbol: nodes.symbols().get(u).map_or([0; 32], |s| s.0),
+                        what: "missing ThinLTO representative slot",
+                    })?.is_some() {
                         continue;
                     }
                     let est = eligible_rows
@@ -8531,10 +8607,10 @@ where
                 drop(thin_lir_slab);
                 dedup_plan = Some(plan);
 
-                let mut ordered_slots: Vec<Option<SccDagOutput>, SharedAlloc<'static>> =
-                    Vec::with_capacity_in(missed_nodes.0.len(), shared);
+                let mut ordered_slots: SharedVec<Option<SccDagOutput>> =
+                    SharedVec::with_capacity_in(missed_nodes.0.len(), shared);
                 for _ in 0..missed_nodes.0.len() {
-                    ordered_slots.push(None);
+                    ordered_slots.push_in(None);
                 }
                 for (orig_pos, out) in par_results {
                     if let Some(slot) = ordered_slots.get_mut(orig_pos) {
@@ -8543,7 +8619,7 @@ where
                 }
                 let mut ordered_results: Vec<SccDagOutput, SharedAlloc<'static>> =
                     Vec::with_capacity_in(missed_nodes.0.len(), shared);
-                for slot in ordered_slots {
+                for slot in ordered_slots.into_items() {
                     if let Some(out) = slot {
                         ordered_results.push(out);
                     }
@@ -8681,8 +8757,10 @@ where
                             break;
                         }
                     }
-                    if any_anc && let Some(slot) = has_missed_ancestor.0.get_mut(cs) {
-                        *slot = true;
+                    if any_anc {
+                        if let Some(slot) = has_missed_ancestor.0.get_mut(cs) {
+                            *slot = true;
+                        }
                     }
                 }
 
@@ -8717,10 +8795,11 @@ where
                                 if callee_scc != scc_idx
                                     && scc_cached.0.get(callee_scc).copied().unwrap_or(false)
                                     && nodes.flags().get(callee_idx).is_some_and(|f| f.has(NodeFlags::HAS_INLINE_BODY))
-                                    && let Some(&csym) = nodes.symbols().get(callee_idx)
                                 {
-                                    with alloc = alloc {
-                                        cached_callee_seeds.0.push(csym);
+                                    if let Some(&csym) = nodes.symbols().get(callee_idx) {
+                                        with alloc = alloc {
+                                            cached_callee_seeds.0.push(csym);
+                                        }
                                     }
                                 }
                             }
@@ -8740,7 +8819,7 @@ where
                         {
                             u32::from(COLD_LEAF_INLINE_POLICY.max_depth)
                         }
-                        _ => u32::from(opts.policy.max_depth),
+                        AotTierPolicy::OptAll | AotTierPolicy::PgoGated { .. } => u32::from(opts.policy.max_depth),
                     };
                     ensure_frontier_inline_bodies(
                         cached_callee_seeds.0.as_slice(),
@@ -8930,9 +9009,7 @@ where
 
     // Propagate liveness from folded pre-emit dedup duplicates to their representatives (and for
     // skipped representatives, mark duplicate `adj` callees live first) BEFORE Phase D!
-    if let Some(ref plan) = dedup_plan
-        && plan.folded_count > 0
-    {
+    if let Some(plan) = dedup_plan.as_ref().filter(|plan| plan.folded_count > 0) {
         for u in 0..num_nodes {
             let Some(rep) = plan.rep_of.0.get(u).copied().flatten() else {
                 continue;
@@ -8948,10 +9025,10 @@ where
                     if let Some(slot) = nflags.get_mut(c) {
                         slot.set(NodeFlags::LIVE_AFTER_INLINE);
                     }
-                    if let Some(c_rep) = plan.rep_of.0.get(c).copied().flatten()
-                        && let Some(slot) = nflags.get_mut(c_rep)
-                    {
-                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                    if let Some(c_rep) = plan.rep_of.0.get(c).copied().flatten() {
+                        if let Some(slot) = nflags.get_mut(c_rep) {
+                            slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                        }
                     }
                 }
             }
@@ -8964,9 +9041,10 @@ where
             let rep_flags = nodes.flags().get(rep).copied().unwrap_or(NodeFlags::EMPTY);
             if rep_flags.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
                 && u_flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE)
-                && let Some(slot) = nodes.flags_mut().get_mut(rep)
             {
-                slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                if let Some(slot) = nodes.flags_mut().get_mut(rep) {
+                    slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                }
             }
         }
     }
@@ -9016,9 +9094,7 @@ where
     }
 
     // Materialize all pre-emit LIR deduped duplicates deterministically from their representatives.
-    if let Some(ref plan) = dedup_plan
-        && plan.folded_count > 0
-    {
+    if let Some(plan) = dedup_plan.as_ref().filter(|plan| plan.folded_count > 0) {
         materialize_dedup_duplicates(
             num_nodes,
             eligible_rows,
@@ -9075,7 +9151,10 @@ where
     Ok(ExportAllLtoOut {
         nominal_instances: shapes.nominal_instances,
         canonical_shapes: shapes.canonical_shapes,
-        dedup_saved: shapes.nominal_instances - shapes.canonical_shapes,
+        dedup_saved: shapes.quotient_hits(),
+        quotient_hits: shapes.quotient_hits(),
+        quotient_misses: shapes.quotient_misses(),
+        quotient_ineligible: shapes.quotient_ineligible(),
         rows: out_rows,
         extra_walk_instances,
         extra_walk_statics,
@@ -9136,16 +9215,200 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, AotTierPolicy, Arch, BZCODE10_MAGIC, BatchOrigin, BlockKind, Bodies, BodyHeat,
+        BodyId, BodyWeight, BoundRef, BuiltCallee, BuiltForeignStatic, BuiltLir, CachedLtoStatus,
+        CallClobbers, CapVec, CodeRecordError, CodeTarget, DagOutputs, DatumId, DeclaredRow,
+        EmitProfile, ExportLirBuilder, ExportLtoCache, ExportLtoError, ExportLtoMode,
+        ExportLtoOpts, ExportLtoSyncReader, FixedState, Flags, FnAttrs, ForeignStaticData,
+        Guarded, InMemoryLirSlab, IndexedForeignStatics, Inline, InlineBody, InlinePolicy,
+        InstanceNames, Int, ItemKey, LoopHeat, LtoProducerId, LtoRowResult, LtoRunner, Machine,
+        Map, MapOpts, ModuleBody, NoPgoBehavior, NodeFlags, NodeRow, NodeTable, Op,
+        OptRecordAbiOpts, ParLtoErr, PgoSiteTable, QuotientBindings, RefId, RefKind, RefRec,
+        RegSet, RelocKind, RoutinePlaces, SequentialLtoRunner, SharedAlloc, SharedVec,
+        SimplifyError, SiteEntry, Space, SymIndexMap, Symbol, Target, ThinNodeSummary, Ty, Vec,
+        VtableData, VtableMethodOffset, VtableSlotOffset, Walk, absorb_vtable,
+        classify_body_emit_profile, compute_scc_lpt_critical_path_priorities,
+        compute_scc_lto_keys, decode_inline_body, decode_lto_scc_header, decode_thin_summary,
+        encode_built_lir, encode_lto_scc_inline_only, encode_lto_scc_optimized,
+        encode_lto_scc_skipped, encode_thin_summary, extract_direct_calls, guard,
+        has_wide_abi_args, hash_blzlir02_bytes_for_dedup, hash_built_lir_for_dedup,
+        lpt_emit_order, lpt_sort_missed_sccs, optimize_export_all_par_cached,
+        optimize_export_all_par_with_calls, patch_lto_scc_clobbers, pgo_cumulative_hot_cutoff,
+        quotient_arguments, quotient_lir_hash, read_bzcode10, scc_lpt_weight, tarjan_sccs,
+    };
     use blaze_tier::record::{BasicDeclares, Emitted, Reloc, declare, encode, seal};
     use blaze_lir::{
         Builder, Full,
         builder::{Param, Variadic},
-        func::Conv,
+        func::{Conv, ParamKind},
     };
     use blaze_tier::Os as TierOs;
     use blaze_lir::lto::{DagReadyHeap, lto_optimize_module_par};
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+    #[test]
+    fn wide_abi_counts_register_words_per_class_and_excludes_sret() {
+        let wide = |params: &[Param]| {
+            let mut b = Builder::<_, Full>::new_in(64, blaze_own::testing::heap().alloc());
+            let sig = b.sig(Conv::C, Variadic::No, params, &[]);
+            b.set_signature(sig);
+            has_wide_abi_args(b.view())
+        };
+        let pair = Param::of(Ty::I128);
+        let sret = Param { kind: ParamKind::Sret, ..Param::of(Ty::PTR) };
+        assert!(!wide(&[pair; 4]));
+        assert!(wide(&[pair; 5]));
+        assert!(wide(&[pair, pair, pair, pair, Param::of(Ty::I64)]));
+        assert!(!wide(&[sret, pair, pair, pair, pair]));
+        assert!(!wide(&[Param::of(Ty::F64); 8]));
+        assert!(wide(&[Param::of(Ty::F64); 9]));
+    }
+
+    #[test]
+    fn wide_abi_rejects_missing_signature_or_truncated_params() {
+        let mut b = Builder::<_, Full>::new_in(64, blaze_own::testing::heap().alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128); 5], &[]);
+        b.set_signature(sig);
+        let mut missing = b.view();
+        missing.head.sig = u32::MAX;
+        assert!(!has_wide_abi_args(missing));
+        let mut truncated = b.view();
+        truncated.sig_params = &[];
+        assert!(!has_wide_abi_args(truncated));
+    }
+
+    #[test]
+    fn foreign_static_imports_preserve_caller_then_first_import_order() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let row = |id, start, weak| BuiltForeignStatic { item: ItemKey(id), start, len: 1, weak };
+        let caller = [row(9, 0, true), row(1, 1, false), row(9, 2, false)];
+        let mut text = SharedVec::from_slice_in(b"abc", shared);
+        let Ok(mut data) = ForeignStaticData::copy(Symbol([0; 32]), &text, &caller, shared, scratch) else {
+            panic!("valid caller names rejected");
+        };
+        for (id, name, weak) in [(4, b'd', false), (9, b'e', false), (2, b'f', true), (4, b'g', true)] {
+            assert!(data.import(ItemKey(id), weak, || {
+                let start = crate::must_ok(u32::try_from(text.len()), "fixture value fits u32");
+                text.push_in(name);
+                Ok((start, 1))
+            }).is_ok());
+        }
+        assert_eq!(text.as_slice(), b"abcdf");
+        assert_eq!(data.rows.as_slice(), &[caller[0], caller[1], row(4, 3, false), row(2, 4, true)]);
+    }
+
+    #[test]
+    fn malformed_duplicate_caller_static_is_rejected_before_deduplication() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let first = BuiltForeignStatic { item: ItemKey(9), start: 0, len: 1, weak: true };
+        let caller = [first, BuiltForeignStatic { start: 1, ..first }];
+        assert!(matches!(
+            ForeignStaticData::copy(Symbol([0; 32]), b"a", &caller, shared, scratch),
+            Err(ParLtoErr::BadRef { ref_id: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn foreign_static_index_selects_first_name_and_weakness() {
+        let shared = blaze_own::testing::heap().shared();
+        let rows = [
+            BuiltForeignStatic { item: ItemKey(5), start: 1, len: 2, weak: true },
+            BuiltForeignStatic { item: ItemKey(8), start: 0, len: 1, weak: false },
+            BuiltForeignStatic { item: ItemKey(5), start: 3, len: 1, weak: false },
+        ];
+        let table = IndexedForeignStatics::new(Vec::from_slice_in(&rows, shared));
+        assert_eq!(table.lookup(ItemKey(5)), Some(&rows[0]));
+        assert_eq!(table.lookup(ItemKey(8)), Some(&rows[1]));
+        assert_eq!(table.lookup(ItemKey(0)), None);
+    }
+
+    #[test]
+    fn vtable_slots_index_drop_only_for_exact_calls() {
+        use blaze_code::datum::{Datum, Place};
+        use blaze_code::record::Word;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let table = Symbol([1; 32]);
+        let drop_glue = Symbol([2; 32]);
+        let method = Symbol([3; 32]);
+        let mut datum = Datum::new_in(Place::ReadOnly, 3, alloc);
+        with alloc = alloc {
+            datum.bytes.extend_from_slice(&[0; 32]);
+            // Even a function relocation in a size or alignment word is not callable.
+            for (at, symbol) in [(0, drop_glue), (8, method), (16, method), (24, method)] {
+                let target = datum.target(CodeTarget { space: Space::Func, symbol });
+                datum.words.push(Word { at, target, addend: 0 });
+            }
+        }
+        let mut bytes = crate::code_records::EncodedRecord::new_in(alloc);
+        crate::must_ok(datum.seal(), "seal vtable datum").encode(&mut bytes);
+        let mut exact = guard(CapVec::new(), alloc);
+        let mut dynamic = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            crate::must_ok(absorb_vtable(64, table, bytes.as_slice(), &mut exact.0, &mut dynamic.0), "absorb vtable");
+        }
+        let first = crate::must_some(VtableMethodOffset::from_slot_index(64, 0), "valid vtable slot");
+        assert_eq!(exact.0.as_slice(), &[
+            (table, VtableSlotOffset::DropInPlace, drop_glue),
+            (table, VtableSlotOffset::Method(first), method),
+        ]);
+        assert_eq!(dynamic.0.as_slice(), &[(first, method)]);
+    }
+
+    #[test]
+    fn vtable_slots_follow_target_word_width() {
+        for (bits, word) in [(32, 4u64), (64, 8u64)] {
+            for at in [word, 2 * word, 3 * word + 1, 1u64 << 31] {
+                assert_eq!(VtableSlotOffset::from_u64_ptr_bits(bits, at), None);
+                assert_eq!(VtableMethodOffset::from_u64_ptr_bits(bits, at), None);
+            }
+            for index in [0, 1] {
+                let method = crate::must_some(VtableMethodOffset::from_slot_index(bits, index), "valid vtable slot");
+                let at = (3 + u64::from(index)) * word;
+                assert_eq!(VtableSlotOffset::from_u64_ptr_bits(bits, at), Some(VtableSlotOffset::Method(method)));
+            }
+        }
+    }
+
+    #[test]
+    fn vtable_imports_keep_first_bytes_and_complete_source_order() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let row = |id: u8, byte: u8| (Symbol([id; 32]), Vec::from_slice_in(&[byte], shared));
+        let caller = [row(9, 1), row(9, 2)];
+        let left = [row(4, 3), row(9, 4), row(2, 5)];
+        let right = [row(2, 6), row(8, 7), row(4, 8)];
+        let mut data = VtableData::copy(&caller, shared, scratch);
+        data.import(&left);
+        data.import(&right);
+        data.import(&left);
+        data.import(&[]);
+        assert_eq!(data.sources.0.len(), 2);
+        assert_eq!(data.rows.len(), 4);
+        for ((symbol, bytes), (id, byte)) in data.rows.iter().zip([(9u8, 1u8), (4, 3), (2, 5), (8, 7)]) {
+            assert_eq!(*symbol, Symbol([id; 32]));
+            assert_eq!(bytes.as_slice(), &[byte]);
+        }
+    }
+
+    #[test]
+    fn vtable_source_lookup_distinguishes_shared_prefixes() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let source = [
+            (Symbol([1; 32]), Vec::new_in(shared)),
+            (Symbol([2; 32]), Vec::new_in(shared)),
+        ];
+        let mut data = VtableData::copy(&[], shared, scratch);
+        data.import(&source[..1]);
+        data.import(&source);
+        assert_eq!(data.rows.len(), 2);
+        assert!(data.symbols.0.contains(&Symbol([2; 32])));
+        assert!(!data.symbols.0.contains(&Symbol([3; 32])));
+    }
 
     fn arm64_machine() -> Machine {
         Machine {
@@ -9156,15 +9419,15 @@ mod tests {
     }
 
     #[test]
-    fn pointer_outlines_require_private_equal_leaves_and_the_same_pointer_niche() {
+    fn quotient_requires_private_equal_bodies_arguments_and_exact_targets() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut plan = PointerOutlines::new(alloc);
-        let build = |callee: Option<u32>, offset: bool, deref: bool| {
-            let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let shared = blaze_own::testing::heap().shared();
+        let build = |callee: Option<Symbol>, offset: bool, deref: bool| {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
             let ptr = [Param::of(Ty::PTR)];
             let sig = b.sig(Conv::C, Variadic::No, &ptr, &ptr);
             b.set_signature(sig);
-            let target = callee.map(|place| b.reference(RefKind::Func, place));
+            let target = callee.map(|_| b.reference(RefKind::Func, 0));
             let start = b.create_block(BlockKind::Normal);
             b.begin(start);
             let mut x = b.param(Ty::PTR);
@@ -9179,33 +9442,65 @@ mod tests {
                 x = b.load(Ty::PTR, Flags::NONE, x, 0, blaze_lir::builder::MemAttrs::aligned(3));
             }
             b.ret(&[x]);
-            b.finish_verified().unwrap()
+            let mut funcs = Vec::new_in(shared);
+            if let Some(sym) = callee {
+                funcs.push(BuiltCallee::Symbol(sym));
+            }
+            BuiltLir {
+                func: crate::must_ok(b.finish_checked(), "valid LIR"), funcs,
+                statics: Vec::new_in(shared), c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared), vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared), traps: Vec::new_in(shared), c_text: Vec::new_in(shared),
+            }
         };
+        let symbol = Symbol::of_name("quotient");
+        let digest = |body: &BuiltLir<SharedAlloc<'static>>, flags: NodeFlags, args, decl: &[u8]| {
+            let hash = crate::must_some(hash_built_lir_for_dedup(body, symbol, false, false, &[], None, alloc), "hash LIR");
+            quotient_lir_hash(args, flags, hash, body.func.view(), QuotientBindings::in_memory(body, decl), alloc)
+        };
+        let flags = NodeFlags(NodeFlags::GENERIC);
+        let args = blaze_ids::ContentId([1; 32]);
         let id = build(None, false, false);
-        let flags = NodeFlags::EMPTY;
-        let abi = TargetAbi::AppleArm64;
-        let owner = ItemKey(37);
-        assert!(!plan.private(NodeFlags(NodeFlags::ADDR_TAKEN)));
-        assert!(!plan.private(NodeFlags(NodeFlags::ROOT)));
-        assert_eq!(plan.push(9, flags, abi, owner, false, id.verified()), None);
-        assert_eq!(plan.push(11, flags, abi, owner, false, id.verified()), Some(9));
-        assert_eq!(plan.push(12, flags, abi, owner, true, id.verified()), None);
-        assert_eq!(plan.push(13, flags, abi, ItemKey(38), false, id.verified()), None);
-        // Even matching local reference indices say nothing about selected
-        // trait methods or drop glue. Both call-bearing rows stay nominal.
-        for u in [14, 15] {
-            let with_call = build(Some(0), false, false);
-            assert_eq!(plan.push(u, flags, abi, owner, false, with_call.verified()), None);
+        let first = crate::must_some(digest(&id, flags, args, &[]), "compute quotient digest");
+        assert_eq!(digest(&id, flags, args, &[]), Some(first));
+        assert_eq!(digest(&id, NodeFlags(NodeFlags::ROOT), args, &[]), None);
+        assert_eq!(digest(&id, NodeFlags(NodeFlags::ADDR_TAKEN), args, &[]), None);
+        assert_ne!(crate::must_some(digest(&id, flags, blaze_ids::ContentId([2; 32]), &[]), "compute quotient digest"), first);
+        assert_ne!(crate::must_some(digest(&id, flags, args, b"extra"), "compute quotient digest"), first);
+        let mut cold = build(None, false, false);
+        cold.func.head.attrs |= FnAttrs::COLD;
+        assert_ne!(crate::must_some(digest(&cold, flags, args, &[]), "compute quotient digest"), first);
+        let mut foreign = build(None, false, false);
+        foreign.c_text.extend_from_slice(b"extra");
+        assert_ne!(digest(&foreign, flags, args, &[]), digest(&id, flags, args, b"extra"));
+        let encoded = crate::must_some(encode_built_lir(&foreign, &[], shared), "encode LIR");
+        let mapped = crate::must_ok(super::super::BuiltLirView::open(encoded.as_slice()), "open mapped LIR");
+        let mapped_hash = crate::must_some(hash_blzlir02_bytes_for_dedup(
+            encoded.as_slice(), symbol, false, false, &[], None, alloc,
+        ), "hash mapped LIR");
+        assert_eq!(
+            crate::must_some(quotient_lir_hash(
+                args, flags, mapped_hash, crate::must_ok(mapped.func_view(), "read mapped function"), crate::must_some(QuotientBindings::mapped(mapped), "read mapped bindings"), alloc,
+            ), "compute mapped quotient digest"),
+            crate::must_some(digest(&foreign, flags, args, &[0; 4]), "compute quotient digest"),
+        );
+        assert_ne!(crate::must_some(digest(&build(None, true, false), flags, args, &[]), "compute quotient digest"), first);
+        assert_ne!(crate::must_some(digest(&build(None, false, true), flags, args, &[]), "compute quotient digest"), first);
+        // The LIR contains local reference 0 in both cases. Its binding is
+        // part of the proof even if this is a trait call or drop glue.
+        let caller = |sym| digest(&build(Some(sym), false, false), flags, args, &[]);
+        assert_ne!(crate::must_some(caller(Symbol::of_name("a")), "hash caller"), crate::must_some(caller(Symbol::of_name("b")), "hash caller"));
+        assert_eq!(caller(symbol), None);
+        let mut unbound = build(Some(Symbol::of_name("unbound")), false, false);
+        unbound.funcs.clear();
+        assert_eq!(digest(&unbound, flags, args, &[]), None);
+        for kind in [RefKind::Static, RefKind::Tls, RefKind::Vtable] {
+            let mut unbound = build(None, false, false);
+            let word = crate::must_some((0..=u32::from(u8::MAX))
+                .find(|&word| RefKind::from_word(word) == Some(kind)), "reference kind has a wire word");
+            unbound.func.refs.push(RefRec { kind: word, place: 0 });
+            assert_eq!(digest(&unbound, flags, args, &[]), None);
         }
-        let arithmetic = build(None, true, false);
-        assert_eq!(plan.push(16, flags, abi, owner, false, arithmetic.verified()), None);
-        // Equal dereferences would pass a byte comparison against each other.
-        let load = build(None, false, true);
-        for u in [17, 18] {
-            assert_eq!(plan.push(u, flags, abi, ItemKey(39), false, load.verified()), None);
-        }
-        let stats = plan.shapes.stats();
-        assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.address_taken), (11, 10, 1));
     }
 
     #[test]
@@ -9215,7 +9510,7 @@ mod tests {
 
         // 1. Skipped tombstone round-trip.
         let skipped = encode_lto_scc_skipped(shared);
-        let sh = decode_lto_scc_header(skipped.as_slice()).expect("decode skipped");
+        let sh = crate::must_some(decode_lto_scc_header(skipped.as_slice()), "decode skipped");
         assert_eq!(sh.status, CachedLtoStatus::Skipped);
         assert_eq!(sh.clobbers, CallClobbers::C_ABI_ARM64);
         assert_eq!(sh.escape_mask, u64::MAX);
@@ -9233,24 +9528,21 @@ mod tests {
             let one = b.iconst(blaze_lir::Ty::I64, 1);
             let y = b.binary(Op::Add, blaze_lir::Flags::NONE, x, one);
             b.ret(&[y]);
-            b.finish_checked().expect("valid leaf func")
+            crate::must_ok(b.finish_checked(), "valid leaf func")
         };
-        let mut funcs_v: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::new_in(shared);
-        funcs_v.push(BuiltCallee::Symbol(Symbol::of_name("callee_x")));
-        let mut decl_name: Vec<u8, SharedAlloc<'static>> = Vec::new_in(shared);
-        decl_name.extend_from_slice(b"callee_x_name");
-        let mut decls: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
-        decls.push((ItemKey(0x1234), decl_name));
+        let mut funcs_v: SharedVec<BuiltCallee> = SharedVec::new_in(shared);
+        funcs_v.push_in(BuiltCallee::Symbol(Symbol::of_name("callee_x")));
+        let decls = [(ItemKey(0x1234), SharedVec::from_slice_in(b"callee_x_name", shared))];
         let ib = InlineBody {
             func: func.view().to_func_in(shared),
             funcs: funcs_v,
-            statics: Vec::new_in(shared),
-            c_statics: Vec::new_in(shared),
-            vtables: Vec::new_in(shared),
+            statics: SharedVec::new_in(shared),
+            c_statics: IndexedForeignStatics::new(Vec::new_in(shared)),
+            vtables: SharedVec::new_in(shared),
             vtable_data: Vec::new_in(shared),
-            tls: Vec::new_in(shared),
-            c_text: Vec::new_in(shared),
-            declared: Vec::new_in(shared),
+            tls: SharedVec::new_in(shared),
+            c_text: SharedVec::new_in(shared),
+            declared: SharedVec::new_in(shared),
             approx_bytes: 128,
         };
         let heat = BodyHeat {
@@ -9272,7 +9564,7 @@ mod tests {
         let tls = [ItemKey(0xBEEF)];
 
         let escape_mask = 0x0000_0000_0000_000Au64;
-        let enc = encode_lto_scc_optimized(
+        let enc = crate::must_some(encode_lto_scc_optimized(
             clob,
             3,
             heat,
@@ -9281,16 +9573,15 @@ mod tests {
             b"sealed-code-rec",
             vts.as_slice(),
             &[],
-            decls.as_slice(),
+            &decls,
             &statics,
             &tls,
             &hot_callees,
             Some(&ib),
             shared,
-        )
-        .expect("encode BLZOLT01");
+        ), "encode BLZOLT01");
 
-        let view = decode_lto_scc_header(enc.as_slice()).expect("decode BLZOLT01");
+        let view = crate::must_some(decode_lto_scc_header(enc.as_slice()), "decode BLZOLT01");
         assert_eq!(view.status, CachedLtoStatus::Optimized);
         assert_eq!(view.clobbers, clob);
         assert_eq!(view.inlined_bodies, 3);
@@ -9302,9 +9593,8 @@ mod tests {
 
         // 3. InlineOnly round-trip preserves the emit profile, escape mask, and inline body.
         for profile in [EmitProfile::Fast, EmitProfile::MidOpt, EmitProfile::Opt] {
-            let inline_only = encode_lto_scc_inline_only(clob, 1, heat, 77, 0x05, profile, &ib, shared)
-                .expect("encode InlineOnly");
-            let io_view = decode_lto_scc_header(inline_only.as_slice()).expect("decode InlineOnly");
+            let inline_only = crate::must_some(encode_lto_scc_inline_only(clob, 1, heat, 77, 0x05, profile, &ib, shared), "encode InlineOnly");
+            let io_view = crate::must_some(decode_lto_scc_header(inline_only.as_slice()), "decode InlineOnly");
             assert_eq!(io_view.status, CachedLtoStatus::InlineOnly);
             assert_eq!(io_view.deferred_emit_profile, Some(profile));
             assert_eq!(io_view.clobbers, clob);
@@ -9316,13 +9606,12 @@ mod tests {
         }
 
         let mut got_vt = 0usize;
-        view.each_vtable(|s, b| -> Result<(), ()> {
+        crate::must_ok(view.each_vtable(|s, b| -> Result<(), ()> {
             assert_eq!(s, Symbol::of_name("vt_a"));
             assert_eq!(b, &[9, 8, 7]);
             got_vt += 1;
             Ok(())
-        })
-        .unwrap();
+        }), "visit vtable");
         assert_eq!(got_vt, 1);
 
         let mut got_decls = 0usize;
@@ -9333,8 +9622,7 @@ mod tests {
         });
         assert_eq!(got_decls, 1);
 
-        let dec_ib = decode_inline_body(view.inline_body_bytes.expect("inline body present"), shared)
-            .expect("decode inline body");
+        let dec_ib = crate::must_some(decode_inline_body(crate::must_some(view.inline_body_bytes, "inline body present"), shared), "decode inline body");
         assert_eq!(
             blaze_lir::persist::to_bytes_in(&func.view(), alloc).as_slice(),
             blaze_lir::persist::to_bytes_in(&dec_ib.func.view(), alloc).as_slice(),
@@ -9352,9 +9640,9 @@ mod tests {
     fn extract_direct_calls_captures_calls_and_arm64_tail_calls_but_ignores_func_addr() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut walk = Walk::new_in(alloc);
-        let r_call = walk.root::<()>( (ItemKey(1), b"callee_direct"), 16 ).unwrap();
-        let r_tail = walk.root::<()>( (ItemKey(2), b"callee_tail"), 16 ).unwrap();
-        let r_addr = walk.root::<()>( (ItemKey(3), b"callee_fnptr"), 16 ).unwrap();
+        let r_call = crate::must_ok(walk.root::<()>( (ItemKey(1), b"callee_direct"), 16 ), "register LTO row");
+        let r_tail = crate::must_ok(walk.root::<()>( (ItemKey(2), b"callee_tail"), 16 ), "register LTO row");
+        let r_addr = crate::must_ok(walk.root::<()>( (ItemKey(3), b"callee_fnptr"), 16 ), "register LTO row");
 
         let mut rec = Emitted::new_in(alloc);
         let t_call = rec.target(CodeTarget { space: Space::Func, symbol: walk.symbol(r_call) });
@@ -9376,8 +9664,8 @@ mod tests {
             rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
             rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
-        declare(&mut rec, &BasicDeclares).expect("declare");
-        let sealed = seal(rec).expect("seal");
+        crate::must_ok(declare(&mut rec, &BasicDeclares), "declare");
+        let sealed = crate::must_ok(seal(rec), "seal");
         // blaze_tier::record::encode writes to its stored-allocator byte buffer.
         let mut bytes = crate::code_records::EncodedRecord::new_in(alloc);
         encode(&sealed, &mut bytes);
@@ -9409,7 +9697,7 @@ mod tests {
         let mut node_scc = [0u32; 3];
         for scc_idx in 0..sccs.len() {
             for &n in sccs.component(scc_idx) {
-                node_scc[n as usize] = scc_idx as u32;
+                node_scc[blaze_own::blaze_int::idx(n)] = crate::must_ok(u32::try_from(scc_idx), "small test graph");
             }
         }
         let make_nodes = |lirs: [Option<[u8; 32]>; 3], ext: [bool; 3]| {
@@ -9523,7 +9811,7 @@ mod tests {
             let x1 = b.binary(Op::Add, Flags::NONE, x, c);
             let call_res = b.call(Flags::NONE, fref, sig, &[x1]);
             b.ret(&[call_res]);
-            let func = b.finish_checked().expect("valid caller");
+            let func = crate::must_ok(b.finish_checked(), "valid caller");
             let mut funcs = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(callee_sym));
             let mut cname = Vec::new_in(shared);
@@ -9560,7 +9848,7 @@ mod tests {
             let k = b.iconst(Ty::I64, addend);
             let y = b.binary(Op::Add, Flags::NONE, x, k);
             b.ret(&[y]);
-            let func = b.finish_checked().expect("valid leaf");
+            let func = crate::must_ok(b.finish_checked(), "valid leaf");
             (
                 BuiltLir {
                     func,
@@ -9609,7 +9897,7 @@ mod tests {
 
     struct MemCache {
         lir_keys: core::cell::RefCell<[Option<[u8; 32]>; 4]>,
-        store: core::cell::RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+        store: core::cell::RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
         gets: core::cell::Cell<usize>,
         shared: SharedAlloc<'static>,
     }
@@ -9636,8 +9924,7 @@ mod tests {
             Some(out)
         }
         fn put(&self, key: [u8; 32], bytes: &[u8]) {
-            let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-            v.extend_from_slice(bytes);
+            let v = SharedVec::from_slice_in(bytes, self.shared);
             self.store.borrow_mut().insert(key, v);
         }
         fn now_ns(&self) -> u64 { 0 }
@@ -9654,16 +9941,16 @@ mod tests {
         //   2: lib_leaf  (Toolchain)  -> returns x + addend
         //   3: lib_other (Toolchain)  -> unrelated leaf x + 99
         let mut walk = Walk::new_in(alloc);
-        let r_main = walk.root::<()>((ItemKey(10), b"ws_main"), 16).unwrap();
-        let r_outer = walk.root::<()>((ItemKey(20), b"lib_outer"), 16).unwrap();
-        let r_leaf = walk.root::<()>((ItemKey(30), b"lib_leaf"), 16).unwrap();
-        let r_other = walk.root::<()>((ItemKey(40), b"lib_other"), 16).unwrap();
+        let r_main = crate::must_ok(walk.root::<()>((ItemKey(10), b"ws_main"), 16), "register LTO row");
+        let r_outer = crate::must_ok(walk.root::<()>((ItemKey(20), b"lib_outer"), 16), "register LTO row");
+        let r_leaf = crate::must_ok(walk.root::<()>((ItemKey(30), b"lib_leaf"), 16), "register LTO row");
+        let r_other = crate::must_ok(walk.root::<()>((ItemKey(40), b"lib_other"), 16), "register LTO row");
         let rows = [r_main, r_outer, r_leaf, r_other];
 
         let sym_outer = walk.symbol(r_outer);
         let sym_leaf = walk.symbol(r_leaf);
 
-        let make_code_rec = |callee: Option<Symbol>| -> Vec<u8, SharedAlloc<'static>> {
+        let make_code_rec = |callee: Option<Symbol>| -> SharedVec<u8> {
             let mut rec = Emitted::new_in(alloc);
             if let Some(c) = callee {
                 let t = rec.target(CodeTarget { space: Space::Func, symbol: c });
@@ -9674,13 +9961,11 @@ mod tests {
                 rec.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
             }
             rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-            declare(&mut rec, &BasicDeclares).expect("declare");
-            let sealed = seal(rec).expect("seal");
+            crate::must_ok(declare(&mut rec, &BasicDeclares), "declare");
+            let sealed = crate::must_ok(seal(rec), "seal");
             let mut tmp = crate::code_records::EncodedRecord::new_in(alloc);
             encode(&sealed, &mut tmp);
-            let mut bytes = Vec::with_capacity_in(tmp.len(), shared);
-            bytes.extend_from_slice(tmp.as_slice());
-            bytes
+            SharedVec::from_slice_in(tmp.as_slice(), shared)
         };
         let code_recs = [
             make_code_rec(Some(sym_outer)),
@@ -9703,7 +9988,7 @@ mod tests {
             rows.iter().find_map(|r| match r {
                 LtoRowResult::Cached { row, inlined_bodies, .. } if *row == target_row => Some(*inlined_bodies),
                 LtoRowResult::Inline(b) if b.row == target_row => Some(b.inlined_bodies),
-                _ => None,
+                LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
             })
         };
 
@@ -9715,7 +10000,7 @@ mod tests {
 
         // 1. Cold run: all 4 rows optimize; non-workspace `lib_outer` inlines `lib_leaf`!
         let mut mb1 = builder(1, 7);
-        let out1 = optimize_export_all_par_cached(
+        let out1 = crate::must_ok(optimize_export_all_par_cached(
             &walk,
             &rows,
             |r| r == r_main,
@@ -9727,21 +10012,20 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("cold run");
+        ), "cold run");
         assert_eq!(out1.optimized_bodies, 4);
         assert_eq!((out1.cached_sccs, out1.rebuilt_sccs), (0, 4));
         assert_eq!(out1.times.emit_hits, 0);
         assert_eq!(out1.times.emit_misses, 4);
-        let outer_inlined = row_inlined(out1.rows.as_slice(), r_outer).expect("lib_outer optimized");
+        let outer_inlined = crate::must_some(row_inlined(out1.rows.as_slice(), r_outer), "lib_outer optimized");
         assert!(outer_inlined >= 1, "non-workspace lib_outer must inline lib_leaf (got {outer_inlined})");
-        let main_inlined = row_inlined(out1.rows.as_slice(), r_main).expect("ws_main optimized");
+        let main_inlined = crate::must_some(row_inlined(out1.rows.as_slice(), r_main), "ws_main optimized");
         assert!(main_inlined >= 1, "ws_main must inline lib_outer (got {main_inlined})");
 
         // 2. Warm run: 100% BLZOLT01 cache hits, ZERO LIR loads/builds, strictly 1 store lookup per SCC!
         cache.gets.set(0);
         let mut mb2 = builder(1, 7);
-        let out2 = optimize_export_all_par_cached(
+        let out2 = crate::must_ok(optimize_export_all_par_cached(
             &walk,
             &rows,
             |r| r == r_main,
@@ -9753,8 +10037,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("warm run");
+        ), "warm run");
         assert_eq!((out2.cached_sccs, out2.rebuilt_sccs), (4, 0), "warm run must short-circuit all 4 SCCs");
         assert_eq!(cache.gets.get(), 4, "single-node SCCs must probe and absorb in ONE store lookup each (zero double-read)");
         assert_eq!(out2.times.emit_hits, 4, "warm run must hit BLZOLT01 for all 4 bodies");
@@ -9767,7 +10050,7 @@ mod tests {
         // 3. Edit ONLY ws_main: 3 library rows hit BLZOLT01, ONLY ws_main re-optimizes (reloading lib_outer's InlineBody from BLZOLT01)!
         cache.lir_keys.borrow_mut()[r_main] = Some([0xAA; 32]);
         let mut mb3 = builder(42, 7);
-        let out3 = optimize_export_all_par_cached(
+        let out3 = crate::must_ok(optimize_export_all_par_cached(
             &walk,
             &rows,
             |r| r == r_main,
@@ -9779,19 +10062,18 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("partial edit caller");
+        ), "partial edit caller");
         assert_eq!((out3.cached_sccs, out3.rebuilt_sccs), (3, 1));
         assert_eq!(out3.times.emit_hits, 3, "only edited ws_main should miss BLZOLT01");
         assert_eq!(out3.times.emit_misses, 1);
         assert_eq!(mb3.built_rows.0.as_slice(), &[r_main], "only ws_main should build LIR");
-        let main_inlined_3 = row_inlined(out3.rows.as_slice(), r_main).expect("edited ws_main re-optimized");
+        let main_inlined_3 = crate::must_some(row_inlined(out3.rows.as_slice(), r_main), "edited ws_main re-optimized");
         assert!(main_inlined_3 >= 1, "edited ws_main must still inline cached lib_outer via BLZOLT01 InlineBody reload!");
 
         // 4. Edit lib_leaf: lib_leaf + lib_outer + ws_main invalidate, lib_other stays cached!
         cache.lir_keys.borrow_mut()[r_leaf] = Some([0xBB; 32]);
         let mut mb4 = builder(42, 13);
-        let out4 = optimize_export_all_par_cached(
+        let out4 = crate::must_ok(optimize_export_all_par_cached(
             &walk,
             &rows,
             |r| r == r_main,
@@ -9803,8 +10085,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("partial edit leaf");
+        ), "partial edit leaf");
         assert_eq!((out4.cached_sccs, out4.rebuilt_sccs), (1, 3));
         assert_eq!(out4.times.emit_hits, 1, "unrelated lib_other must stay cached on lib_leaf edit");
         assert_eq!(out4.times.emit_misses, 3);
@@ -9818,8 +10099,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         let mut walk = Walk::new_in(alloc);
-        let r_ws = walk.root::<()>((ItemKey(100), b"ws_entry"), 16).unwrap();
-        let r_cold = walk.root::<()>((ItemKey(200), b"lib_cold_helper"), 16).unwrap();
+        let r_ws = crate::must_ok(walk.root::<()>((ItemKey(100), b"ws_entry"), 16), "register LTO row");
+        let r_cold = crate::must_ok(walk.root::<()>((ItemKey(200), b"lib_cold_helper"), 16), "register LTO row");
         let rows = [r_ws, r_cold];
         let sym_cold = walk.symbol(r_cold);
 
@@ -9833,7 +10114,7 @@ mod tests {
             let x = b.param(blaze_lir::Ty::I64);
             let y = b.call(blaze_lir::Flags::NONE, fref, sig, &[x]);
             b.ret(&[y]);
-            let func = b.finish_checked().expect("valid ws");
+            let func = crate::must_ok(b.finish_checked(), "valid ws");
             let mut funcs = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(sym_cold));
             let mut cname = Vec::new_in(shared);
@@ -9866,7 +10147,7 @@ mod tests {
             let k = b.iconst(blaze_lir::Ty::I64, 9);
             let y = b.binary(Op::Add, blaze_lir::Flags::NONE, x, k);
             b.ret(&[y]);
-            let func = b.finish_checked().expect("valid cold");
+            let func = crate::must_ok(b.finish_checked(), "valid cold");
             (
                 BuiltLir {
                     func,
@@ -9908,7 +10189,7 @@ mod tests {
 
         struct StrictCache {
             lir_keys: [Option<[u8; 32]>; 2],
-            store: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            store: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for StrictCache {
@@ -9927,8 +10208,7 @@ mod tests {
                     assert_eq!(prev.as_slice(), bytes, "Rule 21: TwoValues collision under key {key:?}");
                     return;
                 }
-                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-                v.extend_from_slice(bytes);
+                let v = SharedVec::from_slice_in(bytes, self.shared);
                 map.insert(key, v);
             }
             fn now_ns(&self) -> u64 { 0 }
@@ -9944,16 +10224,17 @@ mod tests {
         let mut builder = TwoBuilder { build_ws: &build_ws_lir, build_cold: &build_cold_lir };
 
         let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
-            if row == r_ws
-                && let Some(&idx) = node_by_sym.get(&sym_cold.0)
-                && let Ok(u) = u32::try_from(idx)
-            {
-                out.push(u);
+            if row == r_ws {
+                if let Some(&idx) = node_by_sym.get(&sym_cold.0) {
+                    if let Ok(u) = u32::try_from(idx) {
+                        out.push(u);
+                    }
+                }
             }
         };
 
         // 1. Full mode: cold non-workspace row is skipped (writes `Skipped` tombstone under `lto_key`).
-        let full_out = optimize_export_all_par_with_calls(
+        let full_out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_ws,
@@ -9966,14 +10247,13 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("full mode");
+        ), "full mode");
         assert_eq!(full_out.rows.len(), 1, "full mode skips cold non-workspace row");
 
         // 2. LirOnly mode over the SAME cache: MUST NOT accept the `Skipped` tombstone, MUST emit
         //    opt machine code for the cold LirOnly row under `force_emit_lto_key` (no TwoValues!),
         //    and MUST still hit `ws_entry` from `BLZOLT01`!
-        let lir_out = optimize_export_all_par_with_calls(
+        let lir_out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_ws,
@@ -9986,13 +10266,12 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("lir_only mode");
+        ), "lir_only mode");
         assert_eq!(lir_out.rows.len(), 2, "every LirOnly row (including cold library fn) must emit machine code");
         assert_eq!(lir_out.times.emit_hits, 1, "ws_entry stays cached across Full -> LirOnly");
 
         // 3. Warm LirOnly re-run: BOTH rows (including forced-emit cold row) hit `BLZOLT01`!
-        let warm_out = optimize_export_all_par_with_calls(
+        let warm_out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_ws,
@@ -10005,8 +10284,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("warm lir_only mode");
+        ), "warm lir_only mode");
         assert_eq!(warm_out.rows.len(), 2);
         assert_eq!(warm_out.times.emit_hits, 2, "warm LirOnly must hit BLZOLT01 for both normal and forced-emit rows");
         assert_eq!(warm_out.times.emit_misses, 0);
@@ -10031,17 +10309,17 @@ mod tests {
         where
             F: Fn(usize, Alloc<'_>) -> T + Sync,
         {
-            let mut slots: Vec<Option<T>, SharedAlloc<'static>> = Vec::with_capacity_in(count, out_alloc);
+            let mut slots: SharedVec<Option<T>> = SharedVec::with_capacity_in(count, out_alloc);
             for _ in 0..count {
-                slots.push(None);
+                slots.push_in(None);
             }
             let scratch = blaze_own::testing::heap().alloc();
             for idx in (0..count).rev() {
                 slots[idx] = Some(f(idx, scratch));
             }
             let mut out = Vec::with_capacity_in(count, out_alloc);
-            for s in slots {
-                out.push(s.expect("slot filled"));
+            for s in slots.into_items() {
+                out.push(crate::must_some(s, "slot filled"));
             }
             Ok(out)
         }
@@ -10088,23 +10366,54 @@ mod tests {
     impl ExportLtoCache for NoExportLtoCache {}
 
     #[test]
+    fn quotient_pointer_metadata_and_owner_are_part_of_the_lto_partition() {
+        use blaze_typeck::{Mutbl, PNode, PortableTys, UintTy};
+        let alloc = blaze_own::testing::heap().alloc();
+        let key = |owner, width, reference, slice| {
+            let mut tys = PortableTys::new_in(alloc);
+            let mut inner = crate::must_ok(tys.intern(PNode::Uint(width)), "intern type");
+            if slice {
+                inner = crate::must_ok(tys.intern(PNode::Slice(inner)), "intern type");
+            }
+            let ptr = crate::must_ok(tys.intern(if reference {
+                PNode::Ref(Mutbl::Not, inner)
+            } else {
+                PNode::Ptr(Mutbl::Not, inner)
+            }), "intern type");
+            let args = crate::must_ok(tys.intern_list(&[ptr]), "intern arguments");
+            let mut name = guard(CapVec::new(), alloc);
+            with alloc = alloc {
+                crate::must_ok(crate::symbols::encode_instance_into(owner, args, tys.view(), &mut name.0), "encode instance");
+            }
+            crate::must_some(quotient_arguments(&name.0, owner, alloc), "read quotient arguments")
+        };
+        let owner = ItemKey(21);
+        let raw = key(owner, UintTy::U8, false, false);
+        assert_eq!(raw, key(owner, UintTy::U32, false, false));
+        assert_ne!(raw, key(owner, UintTy::U8, true, false));
+        assert_ne!(raw, key(owner, UintTy::U8, false, true));
+        assert_ne!(raw, key(ItemKey(22), UintTy::U8, false, false));
+        assert_eq!(key(owner, UintTy::U8, true, true), key(owner, UintTy::U32, true, true));
+    }
+
+    #[test]
     fn pointer_instances_emit_once_and_keep_both_walk_symbols_in_thin_and_full_lto() {
         use blaze_typeck::{Mutbl, PNode, PortableTys, UintTy};
         let shared = blaze_own::testing::heap().shared();
         let alloc = blaze_own::testing::heap().alloc();
         let mut walk = Walk::new_in(alloc);
-        let root = walk.root::<()>((ItemKey(20), b"entry"), 8).unwrap();
+        let root = crate::must_ok(walk.root::<()>((ItemKey(20), b"entry"), 8), "register LTO row");
         let owner = ItemKey(21);
         let mut tys = PortableTys::new_in(alloc);
         let rows = [UintTy::U8, UintTy::U32].map(|width| {
-            let inner = tys.intern(PNode::Uint(width)).unwrap();
-            let ptr = tys.intern(PNode::Ptr(Mutbl::Not, inner)).unwrap();
-            let args = tys.intern_list(&[ptr]).unwrap();
+            let inner = crate::must_ok(tys.intern(PNode::Uint(width)), "intern type");
+            let ptr = crate::must_ok(tys.intern(PNode::Ptr(Mutbl::Not, inner)), "intern type");
+            let args = crate::must_ok(tys.intern_list(&[ptr]), "intern arguments");
             let mut name = guard(CapVec::new(), alloc);
             with alloc = alloc {
-                crate::symbols::encode_instance_into(owner, args, tys.view(), &mut name.0).unwrap();
+                crate::must_ok(crate::symbols::encode_instance_into(owner, args, tys.view(), &mut name.0), "encode instance");
             }
-            walk.root_from::<()>(root, (owner, &name.0), 8).unwrap()
+            crate::must_ok(walk.root_from::<()>(root, (owner, &name.0), 8), "register LTO row")
         });
         let identity = |_| {
             let mut b = Builder::<_, Full>::new_in(64, shared);
@@ -10115,18 +10424,19 @@ mod tests {
             b.begin(entry);
             let x = b.param(Ty::PTR);
             b.ret(&[x]);
-            b.finish_checked().unwrap()
+            crate::must_ok(b.finish_checked(), "valid LIR")
         };
         let mut builder = ChainBuilder { add_counts: [0; 4], build_chain: &identity };
         let isa = blaze_emit::Isa {
             arch: Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs,
         };
         for opts in [ExportLtoOpts::for_export(isa), ExportLtoOpts::for_export_full(isa)] {
-            let result = optimize_export_all_par_with_calls(
+            let result = crate::must_ok(optimize_export_all_par_with_calls(
                 &walk, &rows, |_| true, |_| false, |_| true, |_, _, _, _| {},
                 &mut builder, opts, shared, alloc, &SequentialLtoRunner, &NoExportLtoCache,
-            ).unwrap();
+            ), "optimize export");
             assert_eq!((result.nominal_instances, result.canonical_shapes, result.dedup_saved), (2, 1, 1));
+            assert_eq!((result.quotient_hits, result.quotient_misses, result.quotient_ineligible), (1, 1, 0));
             assert_eq!(result.times.pre_emit_lir_dedup_folded, 1);
             let [LtoRowResult::Inline(a), LtoRowResult::Inline(b)] = result.rows.as_slice() else {
                 panic!("expected both uncached nominal outputs");
@@ -10210,12 +10520,12 @@ mod tests {
             let one = b.iconst(blaze_lir::Ty::I64, 1);
             for k in 0..adds {
                 let shifted = b.binary(Op::Lshr, blaze_lir::Flags::NONE, v, one);
-                let c = b.iconst(blaze_lir::Ty::I64, u128::try_from(k + 3).unwrap());
+                let c = b.iconst(blaze_lir::Ty::I64, crate::must_ok(u128::try_from(k + 3), "fixture value fits u128"));
                 let mixed = b.binary(Op::Add, blaze_lir::Flags::NONE, shifted, c);
                 v = b.binary(Op::Xor, blaze_lir::Flags::NONE, v, mixed);
             }
             b.ret(&[v]);
-            b.finish_checked().expect("valid chain func")
+            crate::must_ok(b.finish_checked(), "valid chain func")
         };
 
         // Four independent leaves with deliberately unsorted sizes: small(2), tie_hi_node(8), giant(40), tie_lo_node(8).
@@ -10228,11 +10538,11 @@ mod tests {
         let node_indices = [10usize, 30, 5, 20];
         let add_counts = [1usize, 6, 32, 6];
         let mut mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> = Vec::with_capacity_in(4, shared);
-        let mut origins: Vec<BatchOrigin, SharedAlloc<'static>> = Vec::with_capacity_in(4, shared);
+        let mut origins: SharedVec<BatchOrigin> = SharedVec::with_capacity_in(4, shared);
         for i in 0..4 {
             let func = build_chain_func(add_counts[i]);
             mod_bodies.push(ModuleBody { id: BodyId(syms[i].0), func });
-            origins.push(BatchOrigin {
+            origins.push_in(BatchOrigin {
                 node_idx: node_indices[i],
                 row: i,
                 symbol: syms[i],
@@ -10241,10 +10551,10 @@ mod tests {
                 force_emitted: false,
                 lto_key: None,
                 orig_unreachables: 0,
-                orig_refs: Vec::new_in(shared),
+                orig_refs: SharedVec::new_in(shared),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
-                c_statics: Vec::new_in(shared),
+                c_statics: IndexedForeignStatics::new(Vec::new_in(shared)),
                 vtables: Vec::new_in(shared),
                 vtable_data: Vec::new_in(shared),
                 tls: Vec::new_in(shared),
@@ -10254,15 +10564,14 @@ mod tests {
             });
         }
         let empty_pgo = PgoSiteTable::new_in(&[], &[], 1, shared);
-        let lto_mod = lto_optimize_module_par(
+        let lto_mod = crate::must_ok(lto_optimize_module_par(
             mod_bodies,
             &EmptyBodies,
             &empty_pgo,
             InlinePolicy::default(),
             shared,
             &SequentialLtoRunner,
-        )
-        .expect("lto_optimize_module_par");
+        ), "lto_optimize_module_par");
 
         let order = lpt_emit_order(lto_mod.bodies.as_slice(), origins.as_slice(), alloc);
         // Expected LPT order:
@@ -10275,10 +10584,10 @@ mod tests {
         // 3. End-to-end bit-identical determinism under reverse-execution `LtoRunner` vs `SequentialLtoRunner`.
 
         let mut walk = Walk::new_in(alloc);
-        let r0 = walk.root::<()>((ItemKey(500), b"fn_small"), 16).unwrap();
-        let r1 = walk.root::<()>((ItemKey(501), b"fn_mid_b"), 16).unwrap();
-        let r2 = walk.root::<()>((ItemKey(502), b"fn_giant"), 16).unwrap();
-        let r3 = walk.root::<()>((ItemKey(503), b"fn_mid_a"), 16).unwrap();
+        let r0 = crate::must_ok(walk.root::<()>((ItemKey(500), b"fn_small"), 16), "register LTO row");
+        let r1 = crate::must_ok(walk.root::<()>((ItemKey(501), b"fn_mid_b"), 16), "register LTO row");
+        let r2 = crate::must_ok(walk.root::<()>((ItemKey(502), b"fn_giant"), 16), "register LTO row");
+        let r3 = crate::must_ok(walk.root::<()>((ItemKey(503), b"fn_mid_a"), 16), "register LTO row");
         let rows = [r0, r1, r2, r3];
 
 
@@ -10288,7 +10597,7 @@ mod tests {
         let mut b_rev = ChainBuilder { add_counts, build_chain: &build_chain_func };
         let no_cache = NoExportLtoCache;
 
-        let out_seq = optimize_export_all_par_with_calls(
+        let out_seq = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -10301,9 +10610,8 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &no_cache,
-        )
-        .expect("seq LTO");
-        let out_rev = optimize_export_all_par_with_calls(
+        ), "seq LTO");
+        let out_rev = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -10316,8 +10624,7 @@ mod tests {
             alloc,
             &ReverseLtoRunner,
             &no_cache,
-        )
-        .expect("rev LTO");
+        ), "rev LTO");
 
         assert_eq!(out_seq.optimized_bodies, 4);
         assert_eq!(out_seq.optimized_bodies, out_rev.optimized_bodies);
@@ -10326,14 +10633,12 @@ mod tests {
         assert_eq!(out_seq.hot_symbols.as_slice(), out_rev.hot_symbols.as_slice());
         assert_eq!(out_seq.rows.len(), out_rev.rows.len());
         for (a, b) in out_seq.rows.iter().zip(out_rev.rows.iter()) {
-            match (a, b) {
-                (LtoRowResult::Inline(ba), LtoRowResult::Inline(bb)) => {
-                    assert_eq!(ba.row, bb.row);
-                    assert_eq!(ba.symbol, bb.symbol);
-                    assert_eq!(ba.record.as_slice(), bb.record.as_slice(), "emitted CodeRecord must be bit-identical");
-                }
-                _ => panic!("expected Inline results with NoExportLtoCache"),
-            }
+            let (LtoRowResult::Inline(ba), LtoRowResult::Inline(bb)) = (a, b) else {
+                panic!("expected Inline results with NoExportLtoCache");
+            };
+            assert_eq!(ba.row, bb.row);
+            assert_eq!(ba.symbol, bb.symbol);
+            assert_eq!(ba.record.as_slice(), bb.record.as_slice(), "emitted CodeRecord must be bit-identical");
         }
     }
 
@@ -10347,7 +10652,7 @@ mod tests {
         let mut node_scc = [0u32; 2];
         for scc_idx in 0..sccs.len() {
             for &n in sccs.component(scc_idx) {
-                node_scc[n as usize] = scc_idx as u32;
+                node_scc[blaze_own::blaze_int::idx(n)] = crate::must_ok(u32::try_from(scc_idx), "small test graph");
             }
         }
         let mut nodes = with alloc = alloc { NodeTable::with_capacity(2) };
@@ -10358,7 +10663,7 @@ mod tests {
             with alloc = alloc {
                 nodes.push(NodeRow {
                     symbol: syms[i],
-                    lir_key: Some([0xA0 + i as u8; 32]),
+                    lir_key: Some([0xA0 + crate::must_ok(u8::try_from(i), "two symbols"); 32]),
                     clobbers: CallClobbers::C_ABI_ARM64,
                     escape_mask: u64::MAX,
                     scc: node_scc[i],
@@ -10463,7 +10768,7 @@ mod tests {
             let k = b.iconst(Ty::I64, 7);
             let y = b.binary(Op::Add, Flags::NONE, x, k);
             b.ret(&[y]);
-            b.finish_checked().expect("valid straight-line fn")
+            crate::must_ok(b.finish_checked(), "valid straight-line fn")
         };
 
         let build_loop_caller_fn = |callee_sym: Symbol, callee_item: ItemKey, callee_name: &[u8]| -> (BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>) {
@@ -10498,7 +10803,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("valid loop caller");
+            let func = crate::must_ok(b.finish_checked(), "valid loop caller");
             let mut funcs = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(callee_sym));
             let mut cname = Vec::new_in(shared);
@@ -10531,7 +10836,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let y = b.call(Flags::NONE, fref, sig, &[x]);
             b.ret(&[y]);
-            let func = b.finish_checked().expect("valid straight caller");
+            let func = crate::must_ok(b.finish_checked(), "valid straight caller");
             let mut funcs = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(callee_sym));
             let mut cname = Vec::new_in(shared);
@@ -10621,7 +10926,7 @@ mod tests {
                 v = b.binary(Op::Add, Flags::NONE, v, k);
             }
             b.ret(&[v]);
-            b.finish_checked().expect("valid medium leaf fn")
+            crate::must_ok(b.finish_checked(), "valid medium leaf fn")
         };
 
         // 2. End-to-end check through `optimize_export_all_par_with_calls`:
@@ -10637,12 +10942,12 @@ mod tests {
         //        tiny `small_leaf`; `cold_med_caller` skips `medium_leaf`.
         //    - Explicit `AotTierPolicy::OptAll` optimizes all callers and inlines both leaf sizes.
         let mut walk = Walk::new_in(alloc);
-        let r_hot = walk.root::<()>((ItemKey(600), b"hot_caller"), 16).unwrap();
-        let r_cold_tiny = walk.root::<()>((ItemKey(601), b"cold_tiny_caller"), 16).unwrap();
-        let r_cold_med = walk.root::<()>((ItemKey(602), b"cold_med_caller"), 16).unwrap();
-        let r_loop = walk.root::<()>((ItemKey(603), b"loop_caller"), 16).unwrap();
-        let r_small = walk.root::<()>((ItemKey(604), b"small_leaf"), 16).unwrap();
-        let r_med = walk.root::<()>((ItemKey(605), b"medium_leaf"), 16).unwrap();
+        let r_hot = crate::must_ok(walk.root::<()>((ItemKey(600), b"hot_caller"), 16), "register LTO row");
+        let r_cold_tiny = crate::must_ok(walk.root::<()>((ItemKey(601), b"cold_tiny_caller"), 16), "register LTO row");
+        let r_cold_med = crate::must_ok(walk.root::<()>((ItemKey(602), b"cold_med_caller"), 16), "register LTO row");
+        let r_loop = crate::must_ok(walk.root::<()>((ItemKey(603), b"loop_caller"), 16), "register LTO row");
+        let r_small = crate::must_ok(walk.root::<()>((ItemKey(604), b"small_leaf"), 16), "register LTO row");
+        let r_med = crate::must_ok(walk.root::<()>((ItemKey(605), b"medium_leaf"), 16), "register LTO row");
         let rows = [r_hot, r_cold_tiny, r_cold_med, r_loop, r_small, r_med];
         let sym_hot = walk.symbol(r_hot);
         let sym_small = walk.symbol(r_small);
@@ -10716,18 +11021,19 @@ mod tests {
             } else {
                 None
             };
-            if let Some(sym) = target
-                && let Some(&idx) = node_by_sym.get(&sym.0)
-                && let Ok(u) = u32::try_from(idx)
-            {
-                out.push(u);
+            if let Some(sym) = target {
+                if let Some(&idx) = node_by_sym.get(&sym.0) {
+                    if let Ok(u) = u32::try_from(idx) {
+                        out.push(u);
+                    }
+                }
             }
         };
         let row_inlined = |results: &[LtoRowResult], target_row: usize| -> Option<usize> {
             results.iter().find_map(|r| match r {
                 LtoRowResult::Cached { row, inlined_bodies, .. } if *row == target_row => Some(*inlined_bodies),
                 LtoRowResult::Inline(b) if b.row == target_row => Some(b.inlined_bodies),
-                _ => None,
+                LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
             })
         };
 
@@ -10747,7 +11053,7 @@ mod tests {
             build_med_leaf: &build_medium_leaf_fn,
         };
         let no_cache = NoExportLtoCache;
-        let out_pgo = optimize_export_all_par_with_calls(
+        let out_pgo = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -10760,8 +11066,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &no_cache,
-        )
-        .expect("PgoGated with partial PGO must succeed");
+        ), "PgoGated with partial PGO must succeed");
         assert_eq!(out_pgo.optimized_bodies, 6);
         assert_eq!(out_pgo.times.hot_pgo_opt_bodies, 1, "strictly BPG1 PGO-hot body enters EmitProfile::Opt");
         assert_eq!(out_pgo.times.mid_opt_bodies, 1, "unprofiled loop body enters EmitProfile::MidOpt");
@@ -10802,7 +11107,7 @@ mod tests {
             build_small_leaf: &build_straight_fn,
             build_med_leaf: &build_medium_leaf_fn,
         };
-        let out_no_pgo = optimize_export_all_par_with_calls(
+        let out_no_pgo = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -10815,8 +11120,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &no_cache,
-        )
-        .expect("default --aot-experimental without PGO must succeed");
+        ), "default --aot-experimental without PGO must succeed");
         assert_eq!(out_no_pgo.optimized_bodies, 6);
         assert_eq!(out_no_pgo.times.hot_pgo_opt_bodies, 0, "unprofiled default StaticLoopsOnly must emit 0 HotPgoOpt bodies");
         assert_eq!(out_no_pgo.times.mid_opt_bodies, 1, "unprofiled loop caller must emit via MidOpt");
@@ -10856,7 +11160,7 @@ mod tests {
             build_small_leaf: &build_straight_fn,
             build_med_leaf: &build_medium_leaf_fn,
         };
-        let out_opt_all = optimize_export_all_par_with_calls(
+        let out_opt_all = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -10869,8 +11173,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &no_cache,
-        )
-        .expect("explicit OptAll without PGO must succeed");
+        ), "explicit OptAll without PGO must succeed");
         bstd::test::assert_eq!(out_opt_all.optimized_bodies, 6);
         bstd::test::assert_eq!(out_opt_all.times.hot_pgo_opt_bodies, 5, "explicit OptAll emits all 5 unique bodies via EmitProfile::Opt");
         bstd::test::assert_eq!(out_opt_all.times.mid_opt_bodies, 0);
@@ -10900,8 +11203,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         let mut walk = Walk::new_in(alloc);
-        let r0 = walk.root::<()>((ItemKey(700), b"unkeyed_fn"), 16).unwrap();
-        let r1 = walk.root::<()>((ItemKey(701), b"missing_fn"), 16).unwrap();
+        let r0 = crate::must_ok(walk.root::<()>((ItemKey(700), b"unkeyed_fn"), 16), "register LTO row");
+        let r1 = crate::must_ok(walk.root::<()>((ItemKey(701), b"missing_fn"), 16), "register LTO row");
         let sym0 = walk.symbol(r0);
         let sym1 = walk.symbol(r1);
 
@@ -10913,7 +11216,7 @@ mod tests {
         b.begin(entry);
         let x = b.param(Ty::I64);
         b.ret(&[x]);
-        let func = b.finish_checked().expect("valid func");
+        let func = crate::must_ok(b.finish_checked(), "valid func");
         let built = BuiltLir {
             func,
             funcs: Vec::new_in(shared),
@@ -10925,7 +11228,7 @@ mod tests {
             traps: Vec::new_in(shared),
             c_text: Vec::new_in(shared),
         };
-        let encoded_r0 = encode_built_lir(&built, &[], shared).expect("encode BLZLIR03");
+        let encoded_r0 = crate::must_some(encode_built_lir(&built, &[], shared), "encode BLZLIR03");
 
         struct NoFallbackTestBuilder<'w> {
             walk: &'w Walk<'w>,
@@ -10966,7 +11269,7 @@ mod tests {
 
         // 1. Unkeyed row served via `ExportLtoCache::unkeyed_lir` succeeds with 0 builder calls.
         let mut builder_ok = NoFallbackTestBuilder { walk: &walk, calls: 0 };
-        let ok_out = optimize_export_all_par_with_calls(
+        let ok_out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &[r0],
             |_| true,
@@ -10979,8 +11282,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("unkeyed_lir hit must succeed without calling ExportLirBuilder");
+        ), "unkeyed_lir hit must succeed without calling ExportLirBuilder");
         assert_eq!(builder_ok.calls, 0);
         assert_eq!(ok_out.optimized_bodies, 1);
         assert_eq!(ok_out.times.lir_hits, 1);
@@ -11026,7 +11328,7 @@ mod tests {
         let mut scc_of = [0usize; 5];
         for s in 0..sccs.len() {
             for &n in sccs.component(s) {
-                scc_of[n as usize] = s;
+                scc_of[blaze_own::blaze_int::idx(n)] = s;
             }
         }
         // Build reverse CSR scc_callers: scc(0) -> [scc(1)], scc(1) -> [scc(2)].
@@ -11041,8 +11343,8 @@ mod tests {
             acc += degs[s];
         }
         rev_offsets[5] = acc;
-        rev_edges[rev_offsets[scc_of[0]]] = scc_of[1] as u32;
-        rev_edges[rev_offsets[scc_of[1]]] = scc_of[2] as u32;
+        rev_edges[rev_offsets[scc_of[0]]] = crate::must_ok(u32::try_from(scc_of[1]), "five-node graph");
+        rev_edges[rev_offsets[scc_of[1]]] = crate::must_ok(u32::try_from(scc_of[2]), "five-node graph");
 
         let est = [2_000u64, 2_000, 2_000, 20_000, 100];
         let prios = compute_scc_lpt_critical_path_priorities(
@@ -11078,7 +11380,7 @@ mod tests {
         };
         let orig_clob = CallClobbers { clobbered: RegSet(0x0000_0000_0000_00ff) };
         let union_clob = CallClobbers { clobbered: RegSet(0x00ff_0000_000f_00ff) };
-        let mut encoded = encode_lto_scc_optimized(
+        let mut encoded = crate::must_some(encode_lto_scc_optimized(
             orig_clob,
             2,
             heat,
@@ -11093,10 +11395,9 @@ mod tests {
             &[],
             None,
             shared,
-        )
-        .expect("encode BLZOLT01");
+        ), "encode BLZOLT01");
         patch_lto_scc_clobbers(encoded.as_mut_slice(), union_clob);
-        let decoded = decode_lto_scc_header(encoded.as_slice()).expect("decode patched BLZOLT01");
+        let decoded = crate::must_some(decode_lto_scc_header(encoded.as_slice()), "decode patched BLZOLT01");
         assert_eq!(decoded.clobbers, union_clob);
         assert_eq!(decoded.inlined_bodies, 2);
         assert_eq!(decoded.escape_mask, 0x03);
@@ -11147,28 +11448,28 @@ mod tests {
         x64_e.targets.push(CodeTarget { space: Space::Func, symbol: s_func_addr });
 
         x64_e.code.push(0xe8);
-        let at_call = u32::try_from(x64_e.code.len()).unwrap();
+        let at_call = crate::must_ok(u32::try_from(x64_e.code.len()), "fixture value fits u32");
         x64_e.code.extend_from_slice(&0i32.to_le_bytes());
         x64_e.relocs.push(Reloc { at: at_call, in_relro: false, kind: RelocKind::Pc32, target: 0, addend: -4 });
 
         x64_e.code.extend_from_slice(&[0xff, 0x15]);
-        let at_got = u32::try_from(x64_e.code.len()).unwrap();
+        let at_got = crate::must_ok(u32::try_from(x64_e.code.len()), "fixture value fits u32");
         x64_e.code.extend_from_slice(&0i32.to_le_bytes());
         x64_e.relocs.push(Reloc { at: at_got, in_relro: false, kind: RelocKind::GotPc32, target: 2, addend: -4 });
 
         x64_e.code.extend_from_slice(&[0x48, 0x8b, 0x05]);
-        let at_addr = u32::try_from(x64_e.code.len()).unwrap();
+        let at_addr = crate::must_ok(u32::try_from(x64_e.code.len()), "fixture value fits u32");
         x64_e.code.extend_from_slice(&0i32.to_le_bytes());
         x64_e.relocs.push(Reloc { at: at_addr, in_relro: false, kind: RelocKind::GotPc32, target: 3, addend: -4 });
 
         x64_e.code.push(0xe9);
-        let at_jmp = u32::try_from(x64_e.code.len()).unwrap();
+        let at_jmp = crate::must_ok(u32::try_from(x64_e.code.len()), "fixture value fits u32");
         x64_e.code.extend_from_slice(&0i32.to_le_bytes());
         x64_e.relocs.push(Reloc { at: at_jmp, in_relro: false, kind: RelocKind::Pc32, target: 1, addend: -4 });
 
-        declare_bzcode10(&mut x64_e, &AllInstanceDeclares).expect("declare x64");
-        let mut x64_bytes = Vec::new_in(alloc);
-        encode_bzcode10(&seal_x86_64(x64_e).expect("seal x64"), &mut x64_bytes);
+        crate::must_ok(declare_bzcode10(&mut x64_e, &AllInstanceDeclares), "declare x64");
+        let mut x64_bytes = crate::code_records::EncodedRecord::new_in(alloc);
+        encode_bzcode10(&crate::must_ok(seal_x86_64(x64_e), "seal x64"), &mut x64_bytes);
 
         let mut out = guard(CapVec::new(), alloc);
         with alloc = alloc { extract_direct_calls(x64_bytes.as_slice(), Arch::X86_64, &node_by_sym, &mut out.0); }
@@ -11185,23 +11486,23 @@ mod tests {
         a64_e.code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
         a64_e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
         // `adrp x16; ldr x16; nop` (FuncAddr - ignored)
-        let addr_at = u32::try_from(a64_e.code.len()).unwrap();
+        let addr_at = crate::must_ok(u32::try_from(a64_e.code.len()), "fixture value fits u32");
         a64_e.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
         a64_e.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
         a64_e.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
         a64_e.relocs.push(Reloc { at: addr_at, in_relro: false, kind: RelocKind::GotPage21, target: 2, addend: 0 });
         a64_e.relocs.push(Reloc { at: addr_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: 2, addend: 0 });
         // `adrp x16; ldr x16; br x16` (tail call)
-        let tail_at = u32::try_from(a64_e.code.len()).unwrap();
+        let tail_at = crate::must_ok(u32::try_from(a64_e.code.len()), "fixture value fits u32");
         a64_e.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
         a64_e.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
         a64_e.code.extend_from_slice(&blaze_code::a64::BR_X16.to_le_bytes());
         a64_e.relocs.push(Reloc { at: tail_at, in_relro: false, kind: RelocKind::GotPage21, target: 1, addend: 0 });
         a64_e.relocs.push(Reloc { at: tail_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: 1, addend: 0 });
 
-        declare_bzcode10(&mut a64_e, &AllInstanceDeclares).expect("declare a64");
-        let mut a64_bytes = Vec::new_in(alloc);
-        encode_bzcode10(&seal(a64_e).expect("seal a64"), &mut a64_bytes);
+        crate::must_ok(declare_bzcode10(&mut a64_e, &AllInstanceDeclares), "declare a64");
+        let mut a64_bytes = crate::code_records::EncodedRecord::new_in(alloc);
+        encode_bzcode10(&crate::must_ok(seal(a64_e), "seal a64"), &mut a64_bytes);
 
         with alloc = alloc { extract_direct_calls(a64_bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out.0); }
         assert_eq!(out.0.as_slice(), &[1, 2], "ARM64 Branch26 & br x16 tail found; FuncAddr excluded");
@@ -11213,7 +11514,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         let mut walk = Walk::new_in(alloc);
-        let r0 = walk.root::<()>((ItemKey(800), b"x64_main"), 16).unwrap();
+        let r0 = crate::must_ok(walk.root::<()>((ItemKey(800), b"x64_main"), 16), "register LTO row");
         let sym0 = walk.symbol(r0);
 
         // `extern "C" fn x64_main(x: i32) -> i32 { exit(x); x }` calling external C `exit` via `Pc32`.
@@ -11227,7 +11528,7 @@ mod tests {
         let x = b.param(Ty::I32);
         let _ = b.call(Flags::NONE, ref_exit, exit_sig, &[x]);
         b.ret(&[x]);
-        let func = b.finish_checked().expect("valid x64 func");
+        let func = crate::must_ok(b.finish_checked(), "valid x64 func");
 
         let mut c_text: Vec<u8, SharedAlloc<'static>> = Vec::new_in(shared);
         c_text.extend_from_slice(b"exit");
@@ -11244,7 +11545,7 @@ mod tests {
             traps: Vec::new_in(shared),
             c_text,
         };
-        let encoded_r0 = encode_built_lir(&built, &[], shared).expect("encode BLZLIR03");
+        let encoded_r0 = crate::must_some(encode_built_lir(&built, &[], shared), "encode BLZLIR03");
 
         struct SingleCache<'a>(&'a [u8]);
         impl ExportLtoCache for SingleCache<'_> {
@@ -11258,7 +11559,7 @@ mod tests {
         let cache = SingleCache(encoded_r0.as_slice());
         let mut builder = UnusedBuilder("unkeyed_lir must supply BLZLIR03 without invoking ExportLirBuilder");
 
-        let out = optimize_export_all_par_with_calls(
+        let out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &[r0],
             |_| true,
@@ -11271,8 +11572,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("x86-64 export_lto_all must succeed");
+        ), "x86-64 export_lto_all must succeed");
 
         assert_eq!(out.optimized_bodies, 1);
         let Some(LtoRowResult::Inline(body)) = out.rows.first() else {
@@ -11280,7 +11580,7 @@ mod tests {
         };
         assert_eq!(body.symbol, sym0);
         assert!(body.record.as_slice().starts_with(&BZCODE10_MAGIC), "x86-64 LTO must emit native bzcode10");
-        let view = read_bzcode10(body.record.as_slice()).expect("decode x86-64 bzcode10");
+        let view = crate::must_ok(read_bzcode10(body.record.as_slice()), "decode x86-64 bzcode10");
         assert!(view.is_x86_64(), "x86-64 bzcode10 must set FLAG_X86_64");
         assert!(
             (0..view.relocs()).any(|i| view.reloc(i).kind == RelocKind::Pc32),
@@ -11321,7 +11621,7 @@ mod tests {
             let k = b.iconst(Ty::I64, add_const);
             let sum = b.binary(Op::Add, Flags::NONE, x, k);
             b.ret(&[sum]);
-            let func = b.finish_checked().expect("valid leaf func");
+            let func = crate::must_ok(b.finish_checked(), "valid leaf func");
             BuiltLir {
                 func,
                 funcs: Vec::new_in(shared),
@@ -11346,7 +11646,7 @@ mod tests {
             let fp = b.func_addr(ref_leaf);
             let res = b.call_indirect(Flags::NONE, fp, sig, &[x]);
             b.ret(&[res]);
-            let func = b.finish_checked().expect("valid indirect caller func");
+            let func = crate::must_ok(b.finish_checked(), "valid indirect caller func");
             let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(leaf_sym));
             BuiltLir {
@@ -11372,7 +11672,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let res = b.call(Flags::NONE, ref_leaf, sig, &[x]);
             b.ret(&[res]);
-            let func = b.finish_checked().expect("valid direct caller func");
+            let func = crate::must_ok(b.finish_checked(), "valid direct caller func");
             let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(leaf_sym));
             BuiltLir {
@@ -11391,13 +11691,13 @@ mod tests {
         // Strict shared cache emulating `HomeLtoCache` Rule-21 `TwoValues` rejection.
         struct StrictTwoTreeCache {
             producer: LtoProducerId,
-            row_lir_keys: Vec<[u8; 32], SharedAlloc<'static>>,
-            row_lir_bytes: Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+            row_lir_keys: SharedVec<[u8; 32]>,
+            row_lir_bytes: SharedVec<Vec<u8, SharedAlloc<'static>>>,
             /// When `true`, `get` returns `None` for `hide_key` so the second worktree must
             /// re-emit `caller` and write it back to `records`, proving byte-for-byte identity
             /// (simulating an interleaved/cold-put race or cross-tree re-emission).
             hide_key: RefCell<Option<[u8; 32]>>,
-            records: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            records: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             two_values: RefCell<Option<([u8; 32], usize, usize, usize)>>,
             shared: SharedAlloc<'static>,
         }
@@ -11443,31 +11743,30 @@ mod tests {
                     }
                     return;
                 }
-                let mut copy = Vec::with_capacity_in(bytes.len(), self.shared);
-                copy.extend_from_slice(bytes);
+                let copy = SharedVec::from_slice_in(bytes, self.shared);
                 map.insert(key, copy);
             }
         }
 
         // Worktree 1: `[caller, leaf_v1]` with empty `adj` (FuncAddr is NOT in `adj`).
         let mut walk1 = Walk::new_in(alloc);
-        let r_caller1 = walk1.root::<()>((ItemKey(9001), b"caller_3076"), 16).unwrap();
-        let r_leaf1 = walk1.root::<()>((ItemKey(9002), b"leaf_3076"), 16).unwrap();
+        let r_caller1 = crate::must_ok(walk1.root::<()>((ItemKey(9001), b"caller_3076"), 16), "register LTO row");
+        let r_leaf1 = crate::must_ok(walk1.root::<()>((ItemKey(9002), b"leaf_3076"), 16), "register LTO row");
         let sym_leaf = walk1.symbol(r_leaf1);
 
-        let caller_lir = encode_built_lir(&build_indirect_caller(sym_leaf), &[], shared).expect("encode caller");
-        let leaf_v1_lir = encode_built_lir(&build_leaf(1), &[], shared).expect("encode leaf v1");
-        let leaf_v2_lir = encode_built_lir(&build_leaf(99), &[], shared).expect("encode leaf v2");
-        let extra_lir = encode_built_lir(&build_direct_caller(sym_leaf), &[], shared).expect("encode extra");
+        let caller_lir = crate::must_some(encode_built_lir(&build_indirect_caller(sym_leaf), &[], shared), "encode caller");
+        let leaf_v1_lir = crate::must_some(encode_built_lir(&build_leaf(1), &[], shared), "encode leaf v1");
+        let leaf_v2_lir = crate::must_some(encode_built_lir(&build_leaf(99), &[], shared), "encode leaf v2");
+        let extra_lir = crate::must_some(encode_built_lir(&build_direct_caller(sym_leaf), &[], shared), "encode extra");
 
-        let mut row_lir_keys1 = Vec::new_in(shared);
-        row_lir_keys1.push([0x10; 32]); // caller (identical across both worktrees!)
-        row_lir_keys1.push([0x21; 32]); // leaf v1
-        let mut row_lir_bytes1 = Vec::new_in(shared);
+        let mut row_lir_keys1 = SharedVec::new_in(shared);
+        row_lir_keys1.push_in([0x10; 32]); // caller (identical across both worktrees!)
+        row_lir_keys1.push_in([0x21; 32]); // leaf v1
+        let mut row_lir_bytes1 = SharedVec::new_in(shared);
         let mut caller_lir_copy = Vec::with_capacity_in(caller_lir.len(), shared);
         caller_lir_copy.extend_from_slice(caller_lir.as_slice());
-        row_lir_bytes1.push(caller_lir_copy);
-        row_lir_bytes1.push(leaf_v1_lir);
+        row_lir_bytes1.push_in(caller_lir_copy);
+        row_lir_bytes1.push_in(leaf_v1_lir);
 
         let cache = StrictTwoTreeCache {
             producer: LtoProducerId::for_tests(b"strict-two-tree-3076"),
@@ -11484,7 +11783,7 @@ mod tests {
         opts.tier_policy = AotTierPolicy::OptAll;
 
         let mut builder = UnusedBuilder("pre-encoded BLZLIR03 must satisfy all misses");
-        let out1 = optimize_export_all_par_with_calls(
+        let out1 = crate::must_ok(optimize_export_all_par_with_calls(
             &walk1,
             &[r_caller1, r_leaf1],
             |_| true,
@@ -11497,11 +11796,10 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("worktree 1 LTO");
+        ), "worktree 1 LTO");
         assert!(cache.two_values.borrow().is_none());
 
-        let caller_key = out1
+        let caller_key = crate::must_some(out1
             .rows
             .iter()
             .find_map(|r| match r {
@@ -11512,28 +11810,27 @@ mod tests {
                     );
                     Some(*cache_key)
                 }
-                _ => None,
-            })
-            .expect("caller cached key");
+                LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
+            }), "caller cached key");
 
         // Worktree 2: leaf changed to `leaf_v2` AND `extra_caller` directly calls `leaf_v2`
         // (so `leaf_v2` is processed in wave 0 and placed into `frontier` BEFORE `caller` runs!).
         // Hide `caller_key` on read so worktree 2 re-emits `caller` and verifies exact byte equality
         // against worktree 1's committed `BLZOLT01` record.
         let mut walk2 = Walk::new_in(alloc);
-        let r_caller2 = walk2.root::<()>((ItemKey(9001), b"caller_3076"), 16).unwrap();
-        let r_leaf2 = walk2.root::<()>((ItemKey(9002), b"leaf_3076"), 16).unwrap();
-        let r_extra2 = walk2.root::<()>((ItemKey(9003), b"extra_3076"), 16).unwrap();
+        let r_caller2 = crate::must_ok(walk2.root::<()>((ItemKey(9001), b"caller_3076"), 16), "register LTO row");
+        let r_leaf2 = crate::must_ok(walk2.root::<()>((ItemKey(9002), b"leaf_3076"), 16), "register LTO row");
+        let r_extra2 = crate::must_ok(walk2.root::<()>((ItemKey(9003), b"extra_3076"), 16), "register LTO row");
         assert_eq!(walk2.symbol(r_leaf2), sym_leaf);
 
-        let mut row_lir_keys2 = Vec::new_in(shared);
-        row_lir_keys2.push([0x10; 32]); // SAME caller LIR key
-        row_lir_keys2.push([0x22; 32]); // CHANGED leaf_v2 LIR key
-        row_lir_keys2.push([0x33; 32]); // extra_caller
-        let mut row_lir_bytes2 = Vec::new_in(shared);
-        row_lir_bytes2.push(caller_lir);
-        row_lir_bytes2.push(leaf_v2_lir);
-        row_lir_bytes2.push(extra_lir);
+        let mut row_lir_keys2 = SharedVec::new_in(shared);
+        row_lir_keys2.push_in([0x10; 32]); // SAME caller LIR key
+        row_lir_keys2.push_in([0x22; 32]); // CHANGED leaf_v2 LIR key
+        row_lir_keys2.push_in([0x33; 32]); // extra_caller
+        let mut row_lir_bytes2 = SharedVec::new_in(shared);
+        row_lir_bytes2.push_in(caller_lir);
+        row_lir_bytes2.push_in(leaf_v2_lir);
+        row_lir_bytes2.push_in(extra_lir);
 
         let cache2 = StrictTwoTreeCache {
             producer: LtoProducerId::for_tests(b"strict-two-tree-3076"),
@@ -11545,7 +11842,7 @@ mod tests {
             shared,
         };
 
-        let out2 = optimize_export_all_par_with_calls(
+        let out2 = crate::must_ok(optimize_export_all_par_with_calls(
             &walk2,
             &[r_caller2, r_leaf2, r_extra2],
             |_| true,
@@ -11554,11 +11851,12 @@ mod tests {
             |row, node_by_sym, calls, scratch| with alloc = scratch {
                 calls.clear();
                 // Only `extra_caller -> leaf_v2` is a direct `adj` call; `caller` uses FuncAddr.
-                if row == r_extra2
-                    && let Some(&leaf_node) = node_by_sym.get(&sym_leaf.0)
-                    && let Ok(u) = u32::try_from(leaf_node)
-                {
-                    calls.push(u);
+                if row == r_extra2 {
+                    if let Some(&leaf_node) = node_by_sym.get(&sym_leaf.0) {
+                        if let Ok(u) = u32::try_from(leaf_node) {
+                            calls.push(u);
+                        }
+                    }
                 }
             },
             &mut builder,
@@ -11567,8 +11865,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache2,
-        )
-        .expect("worktree 2 LTO");
+        ), "worktree 2 LTO");
         assert!(
             cache2.two_values.borrow().is_none(),
             "Worktree 2 produced TwoValues collision under same BLZOLT01 key: {:?}",
@@ -11576,15 +11873,14 @@ mod tests {
         );
         // Confirm `extra_caller` (which HAS the `adj` edge `extra_caller -> leaf_v2`) DID inline `leaf_v2`
         // (planted-control proof: keyed `adj` inlining still fires!).
-        let extra_inlined = out2
+        let extra_inlined = crate::must_some(out2
             .rows
             .iter()
             .find_map(|r| match r {
                 LtoRowResult::Cached { row, inlined_bodies, .. } if *row == r_extra2 => Some(*inlined_bodies),
                 LtoRowResult::Inline(b) if b.row == r_extra2 => Some(b.inlined_bodies),
-                _ => None,
-            })
-            .expect("extra_caller row");
+                LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
+            }), "extra_caller row");
         assert_eq!(extra_inlined, 1, "keyed adj direct caller must still inline leaf_v2");
 
         // 2. Key completeness: `compute_scc_lto_keys` must move when `persisted_pgo` indirect
@@ -11628,10 +11924,10 @@ mod tests {
         //                  calls r_live_callee (`#[inline(never)]`, NOT inlined -> must emit!),
         //                  and takes FuncAddr(r_addr_taken) (not in `adj` -> ADDR_TAKEN -> must emit!).
         let mut walk = Walk::new_in(alloc);
-        let r_main = walk.root::<()>((ItemKey(9500), b"dead_strip_main"), 16).unwrap();
-        let r_helper = walk.root_from::<()>(r_main, (ItemKey(9501), b"dead_strip_helper"), 16).unwrap();
-        let r_live = walk.root_from::<()>(r_main, (ItemKey(9502), b"dead_strip_live_callee"), 16).unwrap();
-        let r_addr = walk.root_from::<()>(r_main, (ItemKey(9503), b"dead_strip_addr_taken"), 16).unwrap();
+        let r_main = crate::must_ok(walk.root::<()>((ItemKey(9500), b"dead_strip_main"), 16), "register LTO row");
+        let r_helper = crate::must_ok(walk.root_from::<()>(r_main, (ItemKey(9501), b"dead_strip_helper"), 16), "register LTO row");
+        let r_live = crate::must_ok(walk.root_from::<()>(r_main, (ItemKey(9502), b"dead_strip_live_callee"), 16), "register LTO row");
+        let r_addr = crate::must_ok(walk.root_from::<()>(r_main, (ItemKey(9503), b"dead_strip_addr_taken"), 16), "register LTO row");
         let rows = [r_main, r_helper, r_live, r_addr];
 
         let sym_helper = walk.symbol(r_helper);
@@ -11650,7 +11946,7 @@ mod tests {
             let y = b.binary(Op::Add, Flags::NONE, x, k);
             b.ret(&[y]);
             BuiltLir {
-                func: b.finish_checked().expect("leaf"),
+                func: crate::must_ok(b.finish_checked(), "leaf"),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -11694,7 +11990,7 @@ mod tests {
             }
             (
                 BuiltLir {
-                    func: b.finish_checked().expect("main"),
+                    func: crate::must_ok(b.finish_checked(), "main"),
                     funcs,
                     statics: Vec::new_in(shared),
                     c_statics: Vec::new_in(shared),
@@ -11710,10 +12006,10 @@ mod tests {
 
         let (main_lir, main_decls) = build_main();
         let lir_payloads = [
-            encode_built_lir(&main_lir, main_decls.as_slice(), shared).expect("encode main"),
-            encode_built_lir(&build_leaf(3, FnAttrs(0)), &[], shared).expect("encode helper"),
-            encode_built_lir(&build_leaf(5, FnAttrs(0).with_inline(Inline::Never)), &[], shared).expect("encode live"),
-            encode_built_lir(&build_leaf(7, FnAttrs(0)), &[], shared).expect("encode addr"),
+            crate::must_some(encode_built_lir(&main_lir, main_decls.as_slice(), shared), "encode main"),
+            crate::must_some(encode_built_lir(&build_leaf(3, FnAttrs(0)), &[], shared), "encode helper"),
+            crate::must_some(encode_built_lir(&build_leaf(5, FnAttrs(0).with_inline(Inline::Never)), &[], shared), "encode live"),
+            crate::must_some(encode_built_lir(&build_leaf(7, FnAttrs(0)), &[], shared), "encode addr"),
         ];
         let lir_keys = [[0xD1; 32], [0xD2; 32], [0xD3; 32], [0xD4; 32]];
 
@@ -11800,17 +12096,17 @@ mod tests {
             out.clear();
             if row == r_main {
                 for sym in [sym_helper, sym_live] {
-                    if let Some(&u) = node_by_sym.get(&sym.0)
-                        && let Ok(u32_id) = u32::try_from(u)
-                    {
-                        out.push(u32_id);
+                    if let Some(&u) = node_by_sym.get(&sym.0) {
+                        if let Ok(u32_id) = u32::try_from(u) {
+                            out.push(u32_id);
+                        }
                     }
                 }
             }
         };
 
         // Cold run: r_helper is inlined completely into r_main and dead-stripped before emit!
-        let out1 = optimize_export_all_par_with_calls(
+        let out1 = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -11823,8 +12119,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache1,
-        )
-        .expect("cold dead-strip run");
+        ), "cold dead-strip run");
         bstd::test::assert_eq!(out1.skipped_dead_emit, 1, "fully-inlined non-root helper MUST be dead-stripped (Rule 23)");
         bstd::test::assert_eq!(out1.optimized_bodies, 3, "main, live callee, and addr-taken callee must emit");
         assert!(cache1.snap.hits.load(Ordering::Relaxed) >= 4, "parallel sync_reader must serve BLZLIR03 reads");
@@ -11858,7 +12153,7 @@ mod tests {
             put_batches: AtomicUsize::new(0),
             shared,
         };
-        let out2 = optimize_export_all_par_with_calls(
+        let out2 = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -11871,8 +12166,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache2,
-        )
-        .expect("warm dead-strip run");
+        ), "warm dead-strip run");
         bstd::test::assert_eq!(out2.skipped_dead_emit, 1, "warm run must keep r_helper dead-stripped via InlineOnly cache");
         bstd::test::assert_eq!(out2.times.lir_hits, 0, "warm run must not decode any BLZLIR03");
         bstd::test::assert_eq!(out2.times.emit_misses, 0, "warm run must not re-emit any function");
@@ -11894,11 +12188,11 @@ mod tests {
         //   r_good (ROOT) -> r_mid (#[inline(never)]) -> r_leaf (#[inline(never)], non-escaping)
         //   r_bad  (ROOT) -> r_leak (#[inline(never)], stores p to sink -> escaping planted control!)
         let mut walk = Walk::new_in(alloc);
-        let r_good = walk.root::<()>((ItemKey(9700), b"esc_caller_good"), 16).unwrap();
-        let r_bad = walk.root::<()>((ItemKey(9701), b"esc_caller_bad"), 16).unwrap();
-        let r_mid = walk.root_from::<()>(r_good, (ItemKey(9702), b"esc_mid_read"), 16).unwrap();
-        let r_leaf = walk.root_from::<()>(r_mid, (ItemKey(9703), b"esc_leaf_read"), 16).unwrap();
-        let r_leak = walk.root_from::<()>(r_bad, (ItemKey(9704), b"esc_leak_ptr"), 16).unwrap();
+        let r_good = crate::must_ok(walk.root::<()>((ItemKey(9700), b"esc_caller_good"), 16), "register LTO row");
+        let r_bad = crate::must_ok(walk.root::<()>((ItemKey(9701), b"esc_caller_bad"), 16), "register LTO row");
+        let r_mid = crate::must_ok(walk.root_from::<()>(r_good, (ItemKey(9702), b"esc_mid_read"), 16), "register LTO row");
+        let r_leaf = crate::must_ok(walk.root_from::<()>(r_mid, (ItemKey(9703), b"esc_leaf_read"), 16), "register LTO row");
+        let r_leak = crate::must_ok(walk.root_from::<()>(r_bad, (ItemKey(9704), b"esc_leak_ptr"), 16), "register LTO row");
         let rows = [r_good, r_bad, r_mid, r_leaf, r_leak];
 
         let sym_mid = walk.symbol(r_mid);
@@ -11916,7 +12210,7 @@ mod tests {
             let v = b.load(Ty::I64, Flags::NONE, p, 0, blaze_lir::builder::MemAttrs::aligned(3));
             b.ret(&[v]);
             BuiltLir {
-                func: b.finish_checked().expect("leaf"),
+                func: crate::must_ok(b.finish_checked(), "leaf"),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -11947,7 +12241,7 @@ mod tests {
             decls.push((ItemKey(9703), name));
             (
                 BuiltLir {
-                    func: b.finish_checked().expect("mid"),
+                    func: crate::must_ok(b.finish_checked(), "mid"),
                     funcs,
                     statics: Vec::new_in(shared),
                     c_statics: Vec::new_in(shared),
@@ -11973,7 +12267,7 @@ mod tests {
             b.store(Flags::NONE, p, sink, 0, blaze_lir::builder::MemAttrs::aligned(3));
             b.ret(&[]);
             BuiltLir {
-                func: b.finish_checked().expect("leak"),
+                func: crate::must_ok(b.finish_checked(), "leak"),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -12022,7 +12316,7 @@ mod tests {
             decls.push((ItemKey(9702), name));
             (
                 BuiltLir {
-                    func: b.finish_checked().expect("good"),
+                    func: crate::must_ok(b.finish_checked(), "good"),
                     funcs,
                     statics: Vec::new_in(shared),
                     c_statics: Vec::new_in(shared),
@@ -12079,7 +12373,7 @@ mod tests {
             decls.push((ItemKey(9704), name));
             (
                 BuiltLir {
-                    func: b.finish_checked().expect("bad"),
+                    func: crate::must_ok(b.finish_checked(), "bad"),
                     funcs,
                     statics: Vec::new_in(shared),
                     c_statics: Vec::new_in(shared),
@@ -12095,16 +12389,16 @@ mod tests {
 
         let lir_keys = [[0xE1; 32], [0xE2; 32], [0xE3; 32], [0xE4; 32], [0xE5; 32]];
         let lir_payloads = [
-            encode_built_lir(&good_lir, good_decls.as_slice(), shared).expect("enc good"),
-            encode_built_lir(&bad_lir, bad_decls.as_slice(), shared).expect("enc bad"),
-            encode_built_lir(&mid_lir, mid_decls.as_slice(), shared).expect("enc mid"),
-            encode_built_lir(&leaf_lir, &[], shared).expect("enc leaf"),
-            encode_built_lir(&leak_lir, &[], shared).expect("enc leak"),
+            crate::must_some(encode_built_lir(&good_lir, good_decls.as_slice(), shared), "enc good"),
+            crate::must_some(encode_built_lir(&bad_lir, bad_decls.as_slice(), shared), "enc bad"),
+            crate::must_some(encode_built_lir(&mid_lir, mid_decls.as_slice(), shared), "enc mid"),
+            crate::must_some(encode_built_lir(&leaf_lir, &[], shared), "enc leaf"),
+            crate::must_some(encode_built_lir(&leak_lir, &[], shared), "enc leak"),
         ];
 
         struct EscCache {
             lir_keys: [[u8; 32]; 5],
-            records: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            records: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for EscCache {
@@ -12118,15 +12412,14 @@ mod tests {
                 Some(false)
             }
             fn put(&self, key: [u8; 32], bytes: &[u8]) {
-                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-                v.extend_from_slice(bytes);
+                let v = SharedVec::from_slice_in(bytes, self.shared);
                 self.records.borrow_mut().insert(key, v);
             }
         }
 
         let mut map = Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(32) });
         for (k, p) in lir_keys.iter().zip(lir_payloads.into_iter()) {
-            map.insert(*k, p);
+            map.insert(*k, SharedVec::from_slice_in(p.as_slice(), shared));
         }
         let cache = EscCache { lir_keys, records: RefCell::new(map), shared };
 
@@ -12146,15 +12439,16 @@ mod tests {
             } else {
                 None
             };
-            if let Some(sym) = target
-                && let Some(&u) = node_by_sym.get(&sym.0)
-                && let Ok(u32_id) = u32::try_from(u)
-            {
-                out.push(u32_id);
+            if let Some(sym) = target {
+                if let Some(&u) = node_by_sym.get(&sym.0) {
+                    if let Ok(u32_id) = u32::try_from(u) {
+                        out.push(u32_id);
+                    }
+                }
             }
         };
 
-        let out = optimize_export_all_par_with_calls(
+        let out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_good || r == r_bad,
@@ -12167,32 +12461,30 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("escape export LTO run");
+        ), "escape export LTO run");
 
         let key_for = |target_row: usize| -> [u8; 32] {
-            out.rows
+            crate::must_some(out.rows
                 .iter()
                 .find_map(|r| match r {
                     LtoRowResult::Cached { row, cache_key, .. } if *row == target_row => Some(*cache_key),
-                    _ => None,
-                })
-                .expect("cached row key")
+                    LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
+                }), "cached row key")
         };
 
         let recs = cache.records.borrow();
-        let leaf_hdr = decode_lto_scc_header(recs.get(&key_for(r_leaf)).unwrap().as_slice()).unwrap();
-        let mid_hdr = decode_lto_scc_header(recs.get(&key_for(r_mid)).unwrap().as_slice()).unwrap();
-        let leak_hdr = decode_lto_scc_header(recs.get(&key_for(r_leak)).unwrap().as_slice()).unwrap();
-        let good_hdr = decode_lto_scc_header(recs.get(&key_for(r_good)).unwrap().as_slice()).unwrap();
-        let bad_hdr = decode_lto_scc_header(recs.get(&key_for(r_bad)).unwrap().as_slice()).unwrap();
+        let leaf_hdr = crate::must_some(decode_lto_scc_header(crate::must_some(recs.get(&key_for(r_leaf)), "cached LTO record").as_slice()), "decode LTO record");
+        let mid_hdr = crate::must_some(decode_lto_scc_header(crate::must_some(recs.get(&key_for(r_mid)), "cached LTO record").as_slice()), "decode LTO record");
+        let leak_hdr = crate::must_some(decode_lto_scc_header(crate::must_some(recs.get(&key_for(r_leak)), "cached LTO record").as_slice()), "decode LTO record");
+        let good_hdr = crate::must_some(decode_lto_scc_header(crate::must_some(recs.get(&key_for(r_good)), "cached LTO record").as_slice()), "decode LTO record");
+        let bad_hdr = crate::must_some(decode_lto_scc_header(crate::must_some(recs.get(&key_for(r_bad)), "cached LTO record").as_slice()), "decode LTO record");
 
         assert_eq!(leaf_hdr.escape_mask, 0, "leaf_read must persist escape_mask == 0");
         assert_eq!(mid_hdr.escape_mask, 0, "mid_read must inherit escape_mask == 0 bottom-up from leaf_read");
         assert_eq!(leak_hdr.escape_mask & 1, 1, "leak_ptr param 0 must persist escaping bit");
 
         // Good caller promoted `__rust_alloc` to local stack slot & elided `__rust_dealloc` -> 0 Outside calls!
-        let good_code = read_bzcode10(good_hdr.record).expect("decode good bzcode10");
+        let good_code = crate::must_ok(read_bzcode10(good_hdr.record), "decode good bzcode10");
         let good_outside = (0..good_code.targets())
             .filter(|&i| good_code.target(i).space == Space::Outside)
             .count();
@@ -12202,7 +12494,7 @@ mod tests {
         );
 
         // Planted control: bad caller passes `__rust_alloc` to `leak_ptr` -> retains `__rust_alloc` + `__rust_dealloc`!
-        let bad_code = read_bzcode10(bad_hdr.record).expect("decode bad bzcode10");
+        let bad_code = crate::must_ok(read_bzcode10(bad_hdr.record), "decode bad bzcode10");
         let bad_outside = (0..bad_code.targets())
             .filter(|&i| bad_code.target(i).space == Space::Outside)
             .count();
@@ -12234,13 +12526,13 @@ mod tests {
             let one = b.iconst(Ty::I64, 1);
             for k in 0..adds {
                 let s = b.binary(Op::Lshr, Flags::NONE, v, one);
-                let c = b.iconst(Ty::I64, u128::try_from(k + 5 + seed).unwrap());
+                let c = b.iconst(Ty::I64, crate::must_ok(u128::try_from(k + 5 + seed), "fixture value fits u128"));
                 let m = b.binary(Op::Add, Flags::NONE, s, c);
                 v = b.binary(Op::Xor, Flags::NONE, v, m);
             }
             b.ret(&[v]);
             BuiltLir {
-                func: b.finish_checked().expect("valid synthetic body"),
+                func: crate::must_ok(b.finish_checked(), "valid synthetic body"),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -12264,10 +12556,10 @@ mod tests {
                 b'h',
                 b'n',
                 b'_',
-                b'0' + u8::try_from(i / 10).unwrap(),
-                b'0' + u8::try_from(i % 10).unwrap(),
+                b'0' + crate::must_ok(u8::try_from(i / 10), "fixture value fits u8"),
+                b'0' + crate::must_ok(u8::try_from(i % 10), "fixture value fits u8"),
             ];
-            let r = walk.root::<()>((ItemKey(10_000 + u128::try_from(i).unwrap()), &name), TOTAL).unwrap();
+            let r = crate::must_ok(walk.root::<()>((ItemKey(10_000 + crate::must_ok(u128::try_from(i), "fixture value fits u128")), &name), TOTAL), "register LTO row");
             with alloc = alloc { rows.0.push(r); }
             let adds = if i == HEAVY_ROW_IDX { 48 } else { 1 };
             slab.insert(r, build_body(adds, i), Vec::new_in(shared));
@@ -12328,26 +12620,26 @@ mod tests {
                 let mut ready = DagReadyHeap::with_capacity_in(node_count, out_alloc);
                 for (u, &deg) in deps_count.iter().enumerate() {
                     if deg == 0 {
-                        ready.push(priorities[u], u32::try_from(u).unwrap());
+                        ready.push(priorities[u], crate::must_ok(u32::try_from(u), "fixture value fits u32"));
                     }
                 }
-                let mut slots: Vec<Option<T>, SharedAlloc<'static>> = Vec::with_capacity_in(node_count, out_alloc);
+                let mut slots: SharedVec<Option<T>> = SharedVec::with_capacity_in(node_count, out_alloc);
                 for _ in 0..node_count {
-                    slots.push(None);
+                    slots.push_in(None);
                 }
                 let scratch = out_alloc.local();
                 while let Some((_, u_u32)) = ready.pop() {
-                    let u = usize::try_from(u_u32).unwrap();
+                    let u = crate::must_ok(usize::try_from(u_u32), "fixture value fits usize");
                     self.dispatched.borrow_mut().push(u);
                     let val = {
                         let view = SliceOutputs { slots: slots.as_slice() };
                         f(u, &view, scratch)
                     };
                     slots[u] = Some(val);
-                    let s = usize::try_from(dependents_offsets[u]).unwrap();
-                    let e = usize::try_from(dependents_offsets[u + 1]).unwrap();
+                    let s = crate::must_ok(usize::try_from(dependents_offsets[u]), "fixture value fits usize");
+                    let e = crate::must_ok(usize::try_from(dependents_offsets[u + 1]), "fixture value fits usize");
                     for &v_u32 in &dependents[s..e] {
-                        let v = usize::try_from(v_u32).unwrap();
+                        let v = crate::must_ok(usize::try_from(v_u32), "fixture value fits usize");
                         rem[v] -= 1;
                         if rem[v] == 0 {
                             ready.push(priorities[v], v_u32);
@@ -12355,8 +12647,8 @@ mod tests {
                     }
                 }
                 let mut out = Vec::with_capacity_in(node_count, out_alloc);
-                for s in slots {
-                    out.push(s.expect("slot filled"));
+                for s in slots.into_items() {
+                    out.push(crate::must_some(s, "slot filled"));
                 }
                 Ok(out)
             }
@@ -12369,7 +12661,7 @@ mod tests {
 
         let runner = RecordingDagRunner { dispatched: RefCell::new(std::vec::Vec::new()) };
         let mut builder = UnusedBuilder("in-memory BuiltLir fast-path must never invoke ExportLirBuilder");
-        let out = optimize_export_all_par_with_calls(
+        let out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             rows.0.as_slice(),
             |_| true,
@@ -12382,8 +12674,7 @@ mod tests {
             alloc,
             &runner,
             &ZeroDecodeCache,
-        )
-        .expect("LPT in-memory Kahn DAG must succeed");
+        ), "LPT in-memory Kahn DAG must succeed");
 
         let dispatched = runner.dispatched.borrow();
         bstd::test::assert_eq!(dispatched.len(), TOTAL, "all 51 SCCs must run in one continuous par_dag");
@@ -12453,13 +12744,13 @@ mod tests {
             for (u, &deg) in deps_count.iter().enumerate() {
                 rem.push(AtomicU32::new(deg));
                 if deg == 0 {
-                    ready_heap.push(priorities[u], u32::try_from(u).unwrap());
+                    ready_heap.push(priorities[u], crate::must_ok(u32::try_from(u), "fixture value fits u32"));
                 }
             }
-            let mut slots: Vec<bstd::sync::PublishOnce<T>, SharedAlloc<'static>> =
-                Vec::with_capacity_in(node_count, out_alloc);
+            let mut slots: SharedVec<bstd::sync::PublishOnce<T>> =
+                SharedVec::with_capacity_in(node_count, out_alloc);
             for _ in 0..node_count {
-                slots.push(bstd::sync::PublishOnce::new());
+                slots.push_in(bstd::sync::PublishOnce::new());
             }
 
             let label = if self.0.is_some() { "test: kahn ready" } else { "test: par kahn ready" };
@@ -12482,7 +12773,7 @@ mod tests {
                                 std::thread::yield_now();
                                 continue;
                             };
-                            let u = usize::try_from(u_u32).unwrap();
+                            let u = crate::must_ok(usize::try_from(u_u32), "fixture value fits usize");
                             if let Some(probe) = self.0 {
                                 // Task 1 is `caller_a` (deps=1); task 2 is unrelated `sibling_b` (deps=0).
                                 if deps_count[u] == 1 {
@@ -12505,10 +12796,10 @@ mod tests {
                             let val = f_ref(u, &view, scratch);
                             assert!(slots_ref[u].set(val).is_ok(), "duplicate publication for task {u}");
                             // Atomic Kahn forward-wake: `fetch_sub(1) == 1` immediately pushes caller!
-                            let s = usize::try_from(dependents_offsets[u]).unwrap();
-                            let e = usize::try_from(dependents_offsets[u + 1]).unwrap();
+                            let s = crate::must_ok(usize::try_from(dependents_offsets[u]), "fixture value fits usize");
+                            let e = crate::must_ok(usize::try_from(dependents_offsets[u + 1]), "fixture value fits usize");
                             for &v_u32 in &dependents[s..e] {
-                                let v = usize::try_from(v_u32).unwrap();
+                                let v = crate::must_ok(usize::try_from(v_u32), "fixture value fits usize");
                                 if rem_ref[v].fetch_sub(1, Ordering::AcqRel) == 1 {
                                     if let Some(probe) = self.0 {
                                         probe.atomic_wakes.fetch_add(1, Ordering::Relaxed);
@@ -12529,8 +12820,8 @@ mod tests {
             });
 
             let mut out = Vec::with_capacity_in(node_count, out_alloc);
-            for slot in slots {
-                out.push(slot.into_inner().expect("slot published"));
+            for slot in slots.into_items() {
+                out.push(crate::must_some(slot.into_inner(), "slot published"));
             }
             Ok(out)
         }
@@ -12547,9 +12838,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         let mut walk = Walk::new_in(alloc);
-        let r_leaf_a = walk.root::<()>((ItemKey(11_001), b"kahn_nobarrier_leaf_a"), 16).unwrap();
-        let r_caller_a = walk.root::<()>((ItemKey(11_002), b"kahn_nobarrier_caller_a"), 16).unwrap();
-        let r_sibling_b = walk.root::<()>((ItemKey(11_003), b"kahn_nobarrier_sibling_b"), 16).unwrap();
+        let r_leaf_a = crate::must_ok(walk.root::<()>((ItemKey(11_001), b"kahn_nobarrier_leaf_a"), 16), "register LTO row");
+        let r_caller_a = crate::must_ok(walk.root::<()>((ItemKey(11_002), b"kahn_nobarrier_caller_a"), 16), "register LTO row");
+        let r_sibling_b = crate::must_ok(walk.root::<()>((ItemKey(11_003), b"kahn_nobarrier_sibling_b"), 16), "register LTO row");
         let rows = [r_leaf_a, r_caller_a, r_sibling_b];
         let sym_leaf_a = walk.symbol(r_leaf_a);
 
@@ -12564,7 +12855,7 @@ mod tests {
             let y = b.binary(Op::Add, Flags::NONE, x, c);
             b.ret(&[y]);
             BuiltLir {
-                func: b.finish_checked().expect("leaf"),
+                func: crate::must_ok(b.finish_checked(), "leaf"),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -12588,7 +12879,7 @@ mod tests {
             let mut funcs = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(sym_leaf_a));
             BuiltLir {
-                func: b.finish_checked().expect("caller"),
+                func: crate::must_ok(b.finish_checked(), "caller"),
                 funcs,
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -12616,7 +12907,7 @@ mod tests {
         opts.in_memory_lir = Some(&slab);
 
         let mut builder = UnusedBuilder("in-memory slab serves all rows");
-        let out = optimize_export_all_par_with_calls(
+        let out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -12624,10 +12915,10 @@ mod tests {
             |_| true,
             |row, node_by_sym, calls, scratch| with alloc = scratch {
                 calls.clear();
-                if row == r_caller_a
-                    && let Some(&u) = node_by_sym.get(&sym_leaf_a.0)
-                {
-                    calls.push(u32::try_from(u).unwrap());
+                if row == r_caller_a {
+                    if let Some(&u) = node_by_sym.get(&sym_leaf_a.0) {
+                        calls.push(crate::must_ok(u32::try_from(u), "fixture value fits u32"));
+                    }
                 }
             },
             &mut builder,
@@ -12636,8 +12927,7 @@ mod tests {
             alloc,
             &ParKahnRunner(Some(&probe)),
             &NoExportLtoCache,
-        )
-        .expect("zero-barrier 2-thread Kahn DAG must succeed");
+        ), "zero-barrier 2-thread Kahn DAG must succeed");
 
         assert!(
             probe.caller_started_before_sibling_done.load(Ordering::Acquire),
@@ -12648,15 +12938,14 @@ mod tests {
             1,
             "leaf_a completion must atomically wake caller_a via fetch_sub(1) == 1"
         );
-        let caller_inlined = out
+        let caller_inlined = crate::must_some(out
             .rows
             .iter()
             .find_map(|r| match r {
                 LtoRowResult::Inline(b) if b.row == r_caller_a => Some(b.inlined_bodies),
                 LtoRowResult::Cached { row, inlined_bodies, .. } if *row == r_caller_a => Some(*inlined_bodies),
-                _ => None,
-            })
-            .expect("caller_a row");
+                LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
+            }), "caller_a row");
         bstd::test::assert_eq!(caller_inlined, 1, "caller_a must inline leaf_a directly from DagOutputs");
     }
 
@@ -12673,12 +12962,12 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         let mut walk = Walk::new_in(alloc);
-        let r_root = walk.root::<()>((ItemKey(12_000), b"det_root"), 16).unwrap();
-        let r_mid = walk.root::<()>((ItemKey(12_001), b"det_mid"), 16).unwrap();
-        let r_leaf = walk.root::<()>((ItemKey(12_002), b"det_leaf"), 16).unwrap();
-        let r_helper = walk.root_from::<()>(r_root, (ItemKey(12_003), b"det_dead_helper"), 16).unwrap();
-        let r_rec_a = walk.root::<()>((ItemKey(12_004), b"det_rec_a"), 16).unwrap();
-        let r_rec_b = walk.root::<()>((ItemKey(12_005), b"det_rec_b"), 16).unwrap();
+        let r_root = crate::must_ok(walk.root::<()>((ItemKey(12_000), b"det_root"), 16), "register LTO row");
+        let r_mid = crate::must_ok(walk.root::<()>((ItemKey(12_001), b"det_mid"), 16), "register LTO row");
+        let r_leaf = crate::must_ok(walk.root::<()>((ItemKey(12_002), b"det_leaf"), 16), "register LTO row");
+        let r_helper = crate::must_ok(walk.root_from::<()>(r_root, (ItemKey(12_003), b"det_dead_helper"), 16), "register LTO row");
+        let r_rec_a = crate::must_ok(walk.root::<()>((ItemKey(12_004), b"det_rec_a"), 16), "register LTO row");
+        let r_rec_b = crate::must_ok(walk.root::<()>((ItemKey(12_005), b"det_rec_b"), 16), "register LTO row");
         let rows = [r_root, r_mid, r_leaf, r_helper, r_rec_a, r_rec_b];
 
         let sym_mid = walk.symbol(r_mid);
@@ -12698,7 +12987,7 @@ mod tests {
             let y = b.binary(Op::Add, Flags::NONE, x, c);
             b.ret(&[y]);
             BuiltLir {
-                func: b.finish_checked().expect("leaf"),
+                func: crate::must_ok(b.finish_checked(), "leaf"),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -12724,7 +13013,7 @@ mod tests {
             let mut funcs = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(target));
             BuiltLir {
-                func: b.finish_checked().expect("single_call"),
+                func: crate::must_ok(b.finish_checked(), "single_call"),
                 funcs,
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -12751,7 +13040,7 @@ mod tests {
             funcs.push(BuiltCallee::Symbol(sym_mid));
             funcs.push(BuiltCallee::Symbol(sym_helper));
             BuiltLir {
-                func: b.finish_checked().expect("root"),
+                func: crate::must_ok(b.finish_checked(), "root"),
                 funcs,
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -12787,7 +13076,7 @@ mod tests {
             let mut funcs = Vec::new_in(shared);
             funcs.push(BuiltCallee::Symbol(peer));
             BuiltLir {
-                func: b.finish_checked().expect("rec_member"),
+                func: crate::must_ok(b.finish_checked(), "rec_member"),
                 funcs,
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -12813,9 +13102,9 @@ mod tests {
 
         struct DetCache {
             lir_keys: [[u8; 32]; 6],
-            lir_bytes: Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+            lir_bytes: SharedVec<Vec<u8, SharedAlloc<'static>>>,
             lir_reads: AtomicUsize,
-            puts: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            puts: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for DetCache {
@@ -12836,17 +13125,16 @@ mod tests {
                 Some(false)
             }
             fn put(&self, key: [u8; 32], bytes: &[u8]) {
-                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-                v.extend_from_slice(bytes);
+                let v = SharedVec::from_slice_in(bytes, self.shared);
                 self.puts.borrow_mut().insert(key, v);
             }
         }
 
-        let encode_all = || -> Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>> {
+        let encode_all = || -> SharedVec<Vec<u8, SharedAlloc<'static>>> {
             let built = make_all_built();
-            let mut v = Vec::with_capacity_in(6, shared);
+            let mut v = SharedVec::with_capacity_in(6, shared);
             for b in built.iter() {
-                v.push(encode_built_lir(b, &[], shared).expect("encode BLZLIR03"));
+                v.push_in(crate::must_some(encode_built_lir(b, &[], shared), "encode BLZLIR03"));
             }
             v
         };
@@ -12866,7 +13154,7 @@ mod tests {
             };
             for sym in targets {
                 if let Some(&u) = node_by_sym.get(&sym.0) {
-                    calls.push(u32::try_from(u).unwrap());
+                    calls.push(crate::must_ok(u32::try_from(u), "fixture value fits u32"));
                 }
             }
         };
@@ -12884,7 +13172,7 @@ mod tests {
             shared,
         };
         let mut builder = UnusedBuilder("all LIRs provided by cache or slab");
-        let out_seq = optimize_export_all_par_with_calls(
+        let out_seq = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_root,
@@ -12897,8 +13185,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache_seq,
-        )
-        .expect("seq run");
+        ), "seq run");
 
         // Run 2: 2-thread atomic Kahn par_dag + BLZLIR03 decode.
         let cache_par = DetCache {
@@ -12908,7 +13195,7 @@ mod tests {
             puts: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(16) })),
             shared,
         };
-        let out_par = optimize_export_all_par_with_calls(
+        let out_par = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_root,
@@ -12921,8 +13208,7 @@ mod tests {
             alloc,
             &ParKahnRunner(None),
             &cache_par,
-        )
-        .expect("par run");
+        ), "par run");
 
         // Run 3: 2-thread atomic Kahn par_dag + InMemoryLirSlab (ZERO BLZLIR03 reads!).
         let mut slab = InMemoryLirSlab::with_rows_in(6, shared);
@@ -12931,14 +13217,14 @@ mod tests {
         }
         let cache_mem = DetCache {
             lir_keys,
-            lir_bytes: Vec::new_in(shared),
+            lir_bytes: SharedVec::new_in(shared),
             lir_reads: AtomicUsize::new(0),
             puts: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(16) })),
             shared,
         };
         let mut mem_opts = base_opts;
         mem_opts.in_memory_lir = Some(&slab);
-        let out_mem = optimize_export_all_par_with_calls(
+        let out_mem = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_root,
@@ -12951,8 +13237,7 @@ mod tests {
             alloc,
             &ParKahnRunner(None),
             &cache_mem,
-        )
-        .expect("in-memory par run");
+        ), "in-memory par run");
 
         bstd::test::assert_eq!(slab.hits(), 6, "in-memory slab must serve all 6 bodies");
         bstd::test::assert_eq!(cache_mem.lir_reads.load(Ordering::Relaxed), 0, "in-memory run must decode 0 BLZLIR03 records");
@@ -12987,7 +13272,7 @@ mod tests {
             let seq_puts = cache_seq.puts.borrow();
             bstd::test::assert_eq!(other_puts.len(), seq_puts.len(), "{label}: BLZOLT01 put count");
             for (k, v) in seq_puts.iter() {
-                let ov = other_puts.get(k).expect("same BLZOLT01 key present");
+                let ov = crate::must_some(other_puts.get(k), "same BLZOLT01 key present");
                 assert_eq!(
                     ov.as_slice(),
                     v.as_slice(),
@@ -13035,7 +13320,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
             BuiltLir {
-                func: b.finish_checked().expect("valid loop fn"),
+                func: crate::must_ok(b.finish_checked(), "valid loop fn"),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -13062,7 +13347,7 @@ mod tests {
             let y = b.binary(Op::Add, Flags::NONE, x, k);
             b.ret(&[y]);
             BuiltLir {
-                func: b.finish_checked().expect("valid straight fn"),
+                func: crate::must_ok(b.finish_checked(), "valid straight fn"),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: Vec::new_in(shared),
@@ -13075,10 +13360,10 @@ mod tests {
         };
 
         let mut walk = Walk::new_in(alloc);
-        let r_loop = walk.root::<()>((ItemKey(8100), b"unprof_loop"), 8).unwrap();
-        let r_always = walk.root::<()>((ItemKey(8101), b"loop_free_always"), 8).unwrap();
-        let r_large_stack = walk.root::<()>((ItemKey(8102), b"large_stack_cold"), 8).unwrap();
-        let r_pgo_target = walk.root::<()>((ItemKey(8103), b"pgo_hot_straight"), 8).unwrap();
+        let r_loop = crate::must_ok(walk.root::<()>((ItemKey(8100), b"unprof_loop"), 8), "register LTO row");
+        let r_always = crate::must_ok(walk.root::<()>((ItemKey(8101), b"loop_free_always"), 8), "register LTO row");
+        let r_large_stack = crate::must_ok(walk.root::<()>((ItemKey(8102), b"large_stack_cold"), 8), "register LTO row");
+        let r_pgo_target = crate::must_ok(walk.root::<()>((ItemKey(8103), b"pgo_hot_straight"), 8), "register LTO row");
         let rows = [r_loop, r_always, r_large_stack, r_pgo_target];
         let sym_pgo_target = walk.symbol(r_pgo_target);
 
@@ -13098,7 +13383,7 @@ mod tests {
         let mut opts1 = ExportLtoOpts::for_export_full(blaze_emit::Isa { arch: Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts1.machine = arm64_machine();
         opts1.in_memory_lir = Some(&slab1);
-        let out_unprof = optimize_export_all_par_with_calls(
+        let out_unprof = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -13111,8 +13396,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &NoExportLtoCache,
-        )
-        .expect("unprofiled StaticLoopsOnly run");
+        ), "unprofiled StaticLoopsOnly run");
         bstd::test::assert_eq!(out_unprof.times.hot_pgo_opt_bodies, 0, "unprofiled build must emit 0 full Opt bodies");
         bstd::test::assert_eq!(out_unprof.times.mid_opt_bodies, 1, "unprofiled loop must route to MidOpt");
         bstd::test::assert_eq!(out_unprof.times.cold_fast_bodies, 3, "loop-free #[inline(always)] and 20KiB-stack bodies must stay ColdFast");
@@ -13128,7 +13412,7 @@ mod tests {
         let mut opts2 = opts1;
         opts2.in_memory_lir = Some(&slab2);
         opts2.pgo_bytes = Some(pgo_bytes.as_slice());
-        let out_pgo = optimize_export_all_par_with_calls(
+        let out_pgo = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -13141,8 +13425,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &NoExportLtoCache,
-        )
-        .expect("BPG1 PGO run");
+        ), "BPG1 PGO run");
         bstd::test::assert_eq!(out_pgo.times.hot_pgo_opt_bodies, 1, "BPG1 PGO-hot body must route to EmitProfile::Opt");
         bstd::test::assert_eq!(out_pgo.times.mid_opt_bodies, 1, "unprofiled loop under BPG1 must stay EmitProfile::MidOpt");
         bstd::test::assert_eq!(out_pgo.times.cold_fast_bodies, 2, "loop-free #[inline(always)] and large-stack stay ColdFast under BPG1");
@@ -13164,12 +13447,12 @@ mod tests {
         for i in 0..PROFILED_BODIES {
             let name = [
                 b'p',
-                b'0' + u8::try_from(i / 100).unwrap(),
-                b'0' + u8::try_from(i / 10 % 10).unwrap(),
-                b'0' + u8::try_from(i % 10).unwrap(),
+                b'0' + crate::must_ok(u8::try_from(i / 100), "fixture value fits u8"),
+                b'0' + crate::must_ok(u8::try_from(i / 10 % 10), "fixture value fits u8"),
+                b'0' + crate::must_ok(u8::try_from(i % 10), "fixture value fits u8"),
             ];
-            let item = ItemKey(15_000 + u128::try_from(i).unwrap());
-            rows.push(walk.root::<()>((item, &name), TOTAL).unwrap());
+            let item = ItemKey(15_000 + crate::must_ok(u128::try_from(i), "fixture value fits u128"));
+            rows.push(crate::must_ok(walk.root::<()>((item, &name), TOTAL), "register LTO row"));
         }
         let [
             (executed_loop, _),
@@ -13178,17 +13461,17 @@ mod tests {
             (cold_caller, _),
             (hinted_leaf, leaf_item),
         ] = EXTRA_NAMES.map(|name| {
-            let item = ItemKey(15_000 + u128::try_from(rows.len()).unwrap());
-            let row = walk.root::<()>((item, name), TOTAL).unwrap();
+            let item = ItemKey(15_000 + crate::must_ok(u128::try_from(rows.len()), "fixture value fits u128"));
+            let row = crate::must_ok(walk.root::<()>((item, name), TOTAL), "register LTO row");
             rows.push(row);
             (row, item)
         });
         let leaf_sym = walk.symbol(hinted_leaf);
         let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
-            if row == cold_caller
-                && let Some(&node) = node_by_sym.get(&leaf_sym.0)
-            {
-                out.push(u32::try_from(node).unwrap());
+            if row == cold_caller {
+                if let Some(&node) = node_by_sym.get(&leaf_sym.0) {
+                    out.push(crate::must_ok(u32::try_from(node), "fixture value fits u32"));
+                }
             }
         };
         let build_slab = |active_rows: &[usize]| {
@@ -13226,7 +13509,7 @@ mod tests {
                     }
                     b.ret(&[value]);
                 } else if row < PROFILED_BODIES {
-                    let salt = b.iconst(Ty::I64, u128::try_from(row).unwrap() + 1);
+                    let salt = b.iconst(Ty::I64, crate::must_ok(u128::try_from(row), "fixture value fits u128") + 1);
                     let result = b.binary(Op::Add, Flags::NONE, x, salt);
                     b.ret(&[result]);
                 } else {
@@ -13254,7 +13537,7 @@ mod tests {
                     let result = b.param(Ty::I64);
                     b.ret(&[result]);
                 }
-                let func = b.finish_checked().expect("valid export LTO fixture");
+                let func = crate::must_ok(b.finish_checked(), "valid export LTO fixture");
                 if row == hinted_leaf {
                     assert!((17..=32).contains(&func.view().len()));
                 }
@@ -13315,7 +13598,7 @@ mod tests {
                     without_pgo: NoPgoBehavior::StaticLoopsOnly,
                 };
             }
-            optimize_export_all_par_with_calls(
+            crate::must_ok(optimize_export_all_par_with_calls(
                 &walk,
                 active_rows,
                 |_| true,
@@ -13328,8 +13611,7 @@ mod tests {
                 alloc,
                 &SequentialLtoRunner,
                 &ClockCache(AtomicU64::new(1_000)),
-            )
-            .expect("export LTO succeeds")
+            ), "export LTO succeeds")
         };
 
         let explicit = BodyId([1; 32]);
@@ -13377,7 +13659,7 @@ mod tests {
         let cold_inlined = unprofiled.rows.iter().any(|result| match result {
             LtoRowResult::Inline(body) => body.row == cold_caller && body.inlined_bodies > 0,
             LtoRowResult::Cached { row, inlined_bodies, .. } => *row == cold_caller && *inlined_bodies > 0,
-            _ => false,
+            LtoRowResult::DeadStripped { .. } => false,
         });
         assert!(cold_inlined, "ColdFast inlines the hinted leaf above the unannotated cost threshold");
         assert!(unprofiled.times.inline_ns > 0, "SCC worker time is attributed to inline");
@@ -13415,7 +13697,7 @@ mod tests {
                 statics.push(it);
             }
             BuiltLir {
-                func: b.finish_checked().expect("valid leaf"),
+                func: crate::must_ok(b.finish_checked(), "valid leaf"),
                 funcs: Vec::new_in(shared),
                 statics,
                 c_statics: Vec::new_in(shared),
@@ -13445,7 +13727,7 @@ mod tests {
             decl.push((callee_item, cname));
             (
                 BuiltLir {
-                    func: b.finish_checked().expect("valid caller"),
+                    func: crate::must_ok(b.finish_checked(), "valid caller"),
                     funcs,
                     statics: Vec::new_in(shared),
                     c_statics: Vec::new_in(shared),
@@ -13462,11 +13744,9 @@ mod tests {
         // 1. Verify bit-identical BLAKE3 digest between in-memory `BuiltLir` and zero-copy `BLZLIR03` bytes!
         let sample = make_const_leaf(77, FnAttrs(0), Some(ItemKey(999)));
         let sample_sym = Symbol::of_name("sample_fn");
-        let encoded_sample = encode_built_lir(&sample, &[], shared).expect("encode BLZLIR03");
-        let h_mem = hash_built_lir_for_dedup(&sample, sample_sym, true, true, &[], None, alloc)
-            .expect("in-memory hash");
-        let h_wire = hash_blzlir02_bytes_for_dedup(encoded_sample.as_slice(), sample_sym, true, true, &[], None, alloc)
-            .expect("BLZLIR03 zero-copy hash");
+        let encoded_sample = crate::must_some(encode_built_lir(&sample, &[], shared), "encode BLZLIR03");
+        let h_mem = crate::must_some(hash_built_lir_for_dedup(&sample, sample_sym, true, true, &[], None, alloc), "in-memory hash");
+        let h_wire = crate::must_some(hash_blzlir02_bytes_for_dedup(encoded_sample.as_slice(), sample_sym, true, true, &[], None, alloc), "BLZLIR03 zero-copy hash");
         bstd::test::assert_eq!(h_mem, h_wire, "in-memory BuiltLir hash and zero-copy BLZLIR03 hash MUST be bit-identical");
 
         // 2. End-to-end Pass 1 + Pass 2 mold-ICF dedup + self-recursion dedup:
@@ -13474,12 +13754,12 @@ mod tests {
         //    - `dup_caller_a` calls `dup_leaf_a`, `dup_caller_b` calls `dup_leaf_b` -> 1 Pass-2 fold!
         //    - `self_rec_a` and `self_rec_b`: identical self-recursive fns -> 1 Pass-1 self-rec fold!
         let mut walk = Walk::new_in(alloc);
-        let r_la = walk.root::<()>((ItemKey(8200), b"dup_leaf_a"), 16).unwrap();
-        let r_lb = walk.root::<()>((ItemKey(8201), b"dup_leaf_b"), 16).unwrap();
-        let r_ca = walk.root::<()>((ItemKey(8202), b"dup_caller_a"), 16).unwrap();
-        let r_cb = walk.root::<()>((ItemKey(8203), b"dup_caller_b"), 16).unwrap();
-        let r_ra = walk.root::<()>((ItemKey(8204), b"self_rec_a"), 16).unwrap();
-        let r_rb = walk.root::<()>((ItemKey(8205), b"self_rec_b"), 16).unwrap();
+        let r_la = crate::must_ok(walk.root::<()>((ItemKey(8200), b"dup_leaf_a"), 16), "register LTO row");
+        let r_lb = crate::must_ok(walk.root::<()>((ItemKey(8201), b"dup_leaf_b"), 16), "register LTO row");
+        let r_ca = crate::must_ok(walk.root::<()>((ItemKey(8202), b"dup_caller_a"), 16), "register LTO row");
+        let r_cb = crate::must_ok(walk.root::<()>((ItemKey(8203), b"dup_caller_b"), 16), "register LTO row");
+        let r_ra = crate::must_ok(walk.root::<()>((ItemKey(8204), b"self_rec_a"), 16), "register LTO row");
+        let r_rb = crate::must_ok(walk.root::<()>((ItemKey(8205), b"self_rec_b"), 16), "register LTO row");
         let rows = [r_la, r_lb, r_ca, r_cb, r_ra, r_rb];
         let sym_la = walk.symbol(r_la);
         let sym_lb = walk.symbol(r_lb);
@@ -13501,7 +13781,7 @@ mod tests {
         let mut opts = ExportLtoOpts::for_export_full(blaze_emit::Isa { arch: Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts.machine = arm64_machine();
         opts.in_memory_lir = Some(&slab);
-        let out_fold = optimize_export_all_par_with_calls(
+        let out_fold = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -13520,10 +13800,10 @@ mod tests {
                 } else {
                     None
                 };
-                if let Some(s) = target
-                    && let Some(&u) = node_by_sym.get(&s.0)
-                {
-                    out.push(u.saturate::<u32>());
+                if let Some(s) = target {
+                    if let Some(&u) = node_by_sym.get(&s.0) {
+                        out.push(u.saturate::<u32>());
+                    }
                 }
             },
             &mut UnusedBuilder("in-memory slab must serve all bodies"),
@@ -13532,8 +13812,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &NoExportLtoCache,
-        )
-        .expect("pre-emit dedup run must succeed");
+        ), "pre-emit dedup run must succeed");
 
         bstd::test::assert_eq!(out_fold.optimized_bodies, 6, "all 6 rows must resolve cleanly in export output");
         bstd::test::assert_eq!(
@@ -13548,14 +13827,13 @@ mod tests {
         );
         // Verify both symbols in the leaf pair received identical valid sealed bzcode10 machine code!
         let rec_of = |target_row: usize| -> &[u8] {
-            out_fold
+            crate::must_some(out_fold
                 .rows
                 .iter()
                 .find_map(|r| match r {
                     LtoRowResult::Inline(b) if b.row == target_row => Some(b.record.as_slice()),
-                    _ => None,
-                })
-                .expect("inline record present")
+                    LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
+                }), "inline record present")
         };
         assert_eq!(rec_of(r_la), rec_of(r_lb), "folded leaf duplicate must share bit-identical sealed code record");
         assert!(read_bzcode10(rec_of(r_la)).is_ok(), "representative code record must decode cleanly");
@@ -13576,24 +13854,24 @@ mod tests {
             keyed_slab.insert(caller, built, decl);
         }
         let targets = edges.map(|(caller, leaf)| (caller, walk.symbol(leaf)));
-        let keyed = optimize_export_all_par_with_calls(
+        let keyed = crate::must_ok(optimize_export_all_par_with_calls(
             &walk, &rows[..4], |_| true, |_| false, |_| true,
             |row, node_by_sym, out, scratch| with alloc = scratch {
                 for (caller, leaf) in targets {
                     if row == caller {
-                        out.push(node_by_sym.get(&leaf.0).copied().expect("leaf node").saturate::<u32>());
+                        out.push(crate::must_some(node_by_sym.get(&leaf.0).copied(), "leaf node").saturate::<u32>());
                     }
                 }
             },
             &mut UnusedBuilder("in-memory slab must serve all bodies"),
             ExportLtoOpts { in_memory_lir: Some(&keyed_slab), ..opts },
             shared, alloc, &SequentialLtoRunner, &MemCache::new(shared),
-        ).expect("keyed Pass-2 fold");
+        ), "keyed Pass-2 fold");
         let cached_key = |target: usize| {
-            keyed.rows.iter().find_map(|result| match result {
+            crate::must_some(keyed.rows.iter().find_map(|result| match result {
                 LtoRowResult::Cached { row, cache_key, .. } if *row == target => Some(*cache_key),
-                _ => None,
-            }).expect("cached row")
+                LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
+            }), "cached row")
         };
         assert_eq!(keyed.times.pre_emit_lir_dedup_folded, 2);
         assert_eq!(cached_key(r_ca), cached_key(r_cb));
@@ -13601,12 +13879,12 @@ mod tests {
 
         // 3. Negative soundness check: differing constant, callee, static, or FnAttrs MUST NOT fold!
         let mut walk_diff = Walk::new_in(alloc);
-        let d_base = walk_diff.root::<()>((ItemKey(8300), b"diff_base"), 16).unwrap();
-        let d_const = walk_diff.root::<()>((ItemKey(8301), b"diff_const"), 16).unwrap();
-        let d_attr = walk_diff.root::<()>((ItemKey(8302), b"diff_attr"), 16).unwrap();
-        let d_static = walk_diff.root::<()>((ItemKey(8303), b"diff_static"), 16).unwrap();
-        let d_call1 = walk_diff.root::<()>((ItemKey(8304), b"diff_call_1"), 16).unwrap();
-        let d_call2 = walk_diff.root::<()>((ItemKey(8305), b"diff_call_2"), 16).unwrap();
+        let d_base = crate::must_ok(walk_diff.root::<()>((ItemKey(8300), b"diff_base"), 16), "register LTO row");
+        let d_const = crate::must_ok(walk_diff.root::<()>((ItemKey(8301), b"diff_const"), 16), "register LTO row");
+        let d_attr = crate::must_ok(walk_diff.root::<()>((ItemKey(8302), b"diff_attr"), 16), "register LTO row");
+        let d_static = crate::must_ok(walk_diff.root::<()>((ItemKey(8303), b"diff_static"), 16), "register LTO row");
+        let d_call1 = crate::must_ok(walk_diff.root::<()>((ItemKey(8304), b"diff_call_1"), 16), "register LTO row");
+        let d_call2 = crate::must_ok(walk_diff.root::<()>((ItemKey(8305), b"diff_call_2"), 16), "register LTO row");
         let diff_rows = [d_base, d_const, d_attr, d_static, d_call1, d_call2];
         let sym_base = walk_diff.symbol(d_base);
         let sym_const = walk_diff.symbol(d_const);
@@ -13623,7 +13901,7 @@ mod tests {
 
         let mut diff_opts = opts;
         diff_opts.in_memory_lir = Some(&diff_slab);
-        let out_diff = optimize_export_all_par_with_calls(
+        let out_diff = crate::must_ok(optimize_export_all_par_with_calls(
             &walk_diff,
             &diff_rows,
             |_| true,
@@ -13638,10 +13916,10 @@ mod tests {
                 } else {
                     None
                 };
-                if let Some(s) = target
-                    && let Some(&u) = node_by_sym.get(&s.0)
-                {
-                    out.push(u.saturate::<u32>());
+                if let Some(s) = target {
+                    if let Some(&u) = node_by_sym.get(&s.0) {
+                        out.push(u.saturate::<u32>());
+                    }
                 }
             },
             &mut UnusedBuilder("in-memory slab must serve all bodies"),
@@ -13650,8 +13928,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &NoExportLtoCache,
-        )
-        .expect("non-identical functions must succeed without folding");
+        ), "non-identical functions must succeed without folding");
 
         bstd::test::assert_eq!(
             out_diff.times.pre_emit_lir_dedup_folded,
@@ -13687,7 +13964,7 @@ mod tests {
             let xored = b.binary(Op::Xor, Flags::NONE, sum, x);
             b.ret(&[xored]);
             BuiltLir {
-                func: b.finish().expect("scalar cold func"),
+                func: crate::must_ok(b.finish(), "scalar cold func"),
                 funcs: Vec::new_in(a),
                 statics: Vec::new_in(a),
                 c_statics: Vec::new_in(a),
@@ -13719,7 +13996,7 @@ mod tests {
             let lo = b.convert(Op::Trunc, Flags::NONE, Ty::I64, prod);
             b.ret(&[lo]);
             BuiltLir {
-                func: b.finish().expect("i128 cold func"),
+                func: crate::must_ok(b.finish(), "i128 cold func"),
                 funcs: Vec::new_in(a),
                 statics: Vec::new_in(a),
                 c_statics: Vec::new_in(a),
@@ -13749,7 +14026,7 @@ mod tests {
             let result = b.target_intrinsic(crc32cx, &[crc, data]);
             b.ret(&[result]);
             BuiltLir {
-                func: b.finish().expect("CRC32C cold func"),
+                func: crate::must_ok(b.finish(), "CRC32C cold func"),
                 funcs: Vec::new_in(a),
                 statics: Vec::new_in(a),
                 c_statics: Vec::new_in(a),
@@ -13762,9 +14039,9 @@ mod tests {
         };
 
         let mut walk = Walk::new_in(alloc);
-        let r_scalar = walk.root::<&str>((ItemKey(9901), b"direct_isel_aot_scalar"), 64).expect("root scalar");
-        let r_i128 = walk.root::<&str>((ItemKey(9902), b"direct_isel_aot_i128"), 64).expect("root i128");
-        let r_unsupported = walk.root::<&str>((ItemKey(9903), b"direct_isel_aot_crc32c"), 64).expect("root CRC32C");
+        let r_scalar = crate::must_ok(walk.root::<&str>((ItemKey(9901), b"direct_isel_aot_scalar"), 64), "root scalar");
+        let r_i128 = crate::must_ok(walk.root::<&str>((ItemKey(9902), b"direct_isel_aot_i128"), 64), "root i128");
+        let r_unsupported = crate::must_ok(walk.root::<&str>((ItemKey(9903), b"direct_isel_aot_crc32c"), 64), "root CRC32C");
         let rows = [r_scalar, r_i128, r_unsupported];
 
         let mut slab = InMemoryLirSlab::with_rows_in(walk.len(), shared);
@@ -13780,7 +14057,7 @@ mod tests {
         opts.machine = machine;
         opts.in_memory_lir = Some(&slab);
 
-        let out = optimize_export_all_par_with_calls(
+        let out = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |_| true,
@@ -13793,27 +14070,26 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &NoExportLtoCache,
-        )
-        .expect("cold AOT export must emit all three bodies");
+        ), "cold AOT export must emit all three bodies");
 
         bstd::test::assert_eq!(out.times.cold_fast_bodies, 3, "all bodies route to EmitProfile::Fast");
         bstd::test::assert_eq!(out.times.direct_isel_hits, 2, "scalar and wide multiply must hit direct isel");
         bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "CRC32C must select misel_fast");
 
         let code_record = |row| {
-            let bytes = out.rows.iter().find_map(|r| match r {
+            let bytes = crate::must_some(out.rows.iter().find_map(|r| match r {
                 LtoRowResult::Inline(body) if body.row == row => Some(body.record.as_slice()),
-                _ => None,
-            }).expect("inline code record");
-            read_bzcode10(bytes).expect("valid bzcode10")
+                LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
+            }), "inline code record");
+            crate::must_ok(read_bzcode10(bytes), "valid bzcode10")
         };
         assert!(!code_record(r_unsupported).code().is_empty(), "CRC32C fallback must emit code");
         let empty_names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
         for (row, reference) in [(r_scalar, build_scalar_cold(shared)), (r_i128, build_i128_cold(shared))] {
             let rec_view = code_record(row);
             assert!(!rec_view.code().is_empty());
-            let ref_vf = blaze_lir::VerifiedFunc::new(reference.func).expect("verify reference");
-            let (ref_emitted, _, _, _) = blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
+            let ref_vf = crate::must_ok(blaze_lir::VerifiedFunc::new(reference.func), "verify reference");
+            let (ref_emitted, _, _, _) = crate::must_ok(blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
                 ref_vf.verified(),
                 &empty_names,
                 &RoutinePlaces::NONE,
@@ -13821,15 +14097,16 @@ mod tests {
                 OptRecordAbiOpts::for_machine_fast(machine),
                 &[],
                 alloc,
-            )
-            .expect("ref misel_fast emit");
+            ), "ref misel_fast emit");
             assert!(!ref_emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             #[expect(unsafe_code, reason = "execute scalar and wide AOT code with their shared C ABI signature")]
+            // SAFETY: both builders specify C (i64, i64) -> i64, even for the
+            // internal i128 multiply. Both native mappings outlive every call.
             unsafe {
-                let e_dir = blaze_launch_rt::exec::Executable::new(rec_view.code(), 0).expect("map direct aot");
-                let e_ref = blaze_launch_rt::exec::Executable::new(&ref_emitted.code, 0).expect("map ref aot");
+                let e_dir = crate::must_ok(blaze_launch_rt::exec::Executable::new(rec_view.code(), 0), "map direct aot");
+                let e_ref = crate::must_ok(blaze_launch_rt::exec::Executable::new(&ref_emitted.code, 0), "map ref aot");
                 let f_dir: extern "C" fn(i64, i64) -> i64 = e_dir.as_fn();
                 let f_ref: extern "C" fn(i64, i64) -> i64 = e_ref.as_fn();
                 for (x, y) in [(0, 0), (7, 13), (-42, 999), (0x1234_5678, -1), (i64::MAX, i64::MAX)] {
@@ -13906,10 +14183,10 @@ mod tests {
             let scc_v2_driver = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_driver), &opts, None, None, 100, alloc);
             let scc_v2_version = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_version), &opts, None, None, 100, alloc);
 
-            let k1 = scc_v1.0[0].expect("v1 BLZOLT01 key");
-            let k2_b = scc_v2_builder.0[0].expect("v2 builder BLZOLT01 key");
-            let k2_d = scc_v2_driver.0[0].expect("v2 driver BLZOLT01 key");
-            let k2_v = scc_v2_version.0[0].expect("v2 version BLZOLT01 key");
+            let k1 = crate::must_some(scc_v1.0[0], "v1 BLZOLT01 key");
+            let k2_b = crate::must_some(scc_v2_builder.0[0], "v2 builder BLZOLT01 key");
+            let k2_d = crate::must_some(scc_v2_driver.0[0], "v2 driver BLZOLT01 key");
+            let k2_v = crate::must_some(scc_v2_version.0[0], "v2 version BLZOLT01 key");
             assert_ne!(k1, k2_b, "BLZOLT01 key must differ across CodeBuilder producers");
             assert_ne!(k1, k2_d, "BLZOLT01 key must differ across LTO driver builds");
             assert_ne!(k1, k2_v, "BLZOLT01 key must differ across compiler versions");
@@ -13952,10 +14229,10 @@ mod tests {
         //   2: lib_leaf  -> returns x + addend (#[inline(never)])
         //   3: lib_other -> unrelated leaf
         let mut walk = Walk::new_in(alloc);
-        let r_main = walk.root::<()>((ItemKey(910), b"thin_ws_main"), 16).unwrap();
-        let r_outer = walk.root::<()>((ItemKey(920), b"thin_lib_outer"), 16).unwrap();
-        let r_leaf = walk.root::<()>((ItemKey(930), b"thin_lib_leaf"), 16).unwrap();
-        let r_other = walk.root::<()>((ItemKey(940), b"thin_lib_other"), 16).unwrap();
+        let r_main = crate::must_ok(walk.root::<()>((ItemKey(910), b"thin_ws_main"), 16), "register LTO row");
+        let r_outer = crate::must_ok(walk.root::<()>((ItemKey(920), b"thin_lib_outer"), 16), "register LTO row");
+        let r_leaf = crate::must_ok(walk.root::<()>((ItemKey(930), b"thin_lib_leaf"), 16), "register LTO row");
+        let r_other = crate::must_ok(walk.root::<()>((ItemKey(940), b"thin_lib_other"), 16), "register LTO row");
         let rows = [r_main, r_outer, r_leaf, r_other];
         let n = rows.len();
 
@@ -13974,7 +14251,7 @@ mod tests {
 
         struct ThinMemCache {
             lir_keys: RefCell<[Option<[u8; 32]>; 4]>,
-            store: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            store: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for ThinMemCache {
@@ -13992,8 +14269,7 @@ mod tests {
                 Some(out)
             }
             fn put(&self, key: [u8; 32], bytes: &[u8]) {
-                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-                v.extend_from_slice(bytes);
+                let v = SharedVec::from_slice_in(bytes, self.shared);
                 self.store.borrow_mut().insert(key, v);
             }
         }
@@ -14005,11 +14281,12 @@ mod tests {
                 1 => Some(sym_leaf),
                 _ => None,
             };
-            if let Some(sym) = target
-                && let Some(&idx) = node_by_sym.get(&sym.0)
-                && let Ok(u) = u32::try_from(idx)
-            {
-                out.push(u);
+            if let Some(sym) = target {
+                if let Some(&idx) = node_by_sym.get(&sym.0) {
+                    if let Ok(u) = u32::try_from(idx) {
+                        out.push(u);
+                    }
+                }
             }
         };
 
@@ -14029,7 +14306,7 @@ mod tests {
 
         // 1. Cold Thin run: all N functions compile.
         let mut mb1 = builder(7, true);
-        let cold = optimize_export_all_par_with_calls(
+        let cold = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -14042,14 +14319,13 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("cold thin run");
+        ), "cold thin run");
         assert_eq!(cold.times.lto_thin_cache_hits, 0);
         assert_eq!(cold.times.lto_thin_recompiled, n);
 
         // 2. Warm Thin run: 100% cache hits, 0 recompiles, 0 LIR builds.
         let mut mb2 = builder(7, true);
-        let warm = optimize_export_all_par_with_calls(
+        let warm = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -14062,8 +14338,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("warm thin run");
+        ), "warm thin run");
         assert_eq!(warm.times.lto_thin_cache_hits, n);
         assert_eq!(warm.times.lto_thin_recompiled, 0);
         assert!(mb2.built_rows.0.is_empty(), "warm thin run must never rebuild LIR");
@@ -14072,7 +14347,7 @@ mod tests {
         //    ONLY that 1 leaf recompiles; all N - 1 other functions hit cache directly!
         cache.lir_keys.borrow_mut()[r_leaf] = Some([0xBB; 32]);
         let mut mb3 = builder(13, true);
-        let edited = optimize_export_all_par_with_calls(
+        let edited = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -14085,8 +14360,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("edited leaf thin run");
+        ), "edited leaf thin run");
         assert_eq!(
             edited.times.lto_thin_recompiled, 1,
             "editing 1 leaf body without changing its inline summary must recompile ONLY 1 fn"
@@ -14107,7 +14381,7 @@ mod tests {
         //    STILL hit cache (1-hop bounded invalidation)!
         cache.lir_keys.borrow_mut()[r_leaf] = Some([0xCC; 32]);
         let mut mb4 = builder(13, false);
-        let promoted = optimize_export_all_par_with_calls(
+        let promoted = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -14120,8 +14394,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("summary promoted thin run");
+        ), "summary promoted thin run");
         assert_eq!(
             promoted.times.lto_thin_recompiled, 2,
             "making leaf inlineable must recompile leaf + its direct caller lib_outer only"
@@ -14134,7 +14407,7 @@ mod tests {
         let outer_inlined = promoted.rows.iter().find_map(|r| match r {
             LtoRowResult::Cached { row, inlined_bodies, .. } if *row == r_outer => Some(*inlined_bodies),
             LtoRowResult::Inline(b) if b.row == r_outer => Some(b.inlined_bodies),
-            _ => None,
+            LtoRowResult::Inline(_) | LtoRowResult::Cached { .. } | LtoRowResult::DeadStripped { .. } => None,
         });
         assert!(
             outer_inlined.is_some_and(|c| c >= 1),
@@ -14145,7 +14418,7 @@ mod tests {
         //    still stopping cleanly before 2-hop ws_main!
         cache.lir_keys.borrow_mut()[r_leaf] = Some([0xDD; 32]);
         let mut mb5 = builder(29, false);
-        let edited_inlineable = optimize_export_all_par_with_calls(
+        let edited_inlineable = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -14158,8 +14431,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("edited inlineable leaf thin run");
+        ), "edited inlineable leaf thin run");
         assert_eq!(edited_inlineable.times.lto_thin_recompiled, 2);
         assert_eq!(edited_inlineable.times.lto_thin_cache_hits, n - 2);
 
@@ -14173,7 +14445,7 @@ mod tests {
         opts_full.machine = arm64_machine();
         opts_full.tier_policy = AotTierPolicy::OptAll;
         let mut mb6 = builder(29, true);
-        let full_cold = optimize_export_all_par_with_calls(
+        let full_cold = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -14186,15 +14458,14 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("full lto over same cache");
+        ), "full lto over same cache");
         assert_eq!(full_cold.rebuilt_sccs, n, "Full mode keys must be strictly disjoint from Thin mode keys");
         assert_eq!(full_cold.times.lto_thin_cache_hits, 0);
         assert_eq!(full_cold.times.lto_thin_recompiled, 0);
 
         cache.lir_keys.borrow_mut()[r_leaf] = Some([0xEE; 32]);
         let mut mb7 = builder(31, true);
-        let full_edit = optimize_export_all_par_with_calls(
+        let full_edit = crate::must_ok(optimize_export_all_par_with_calls(
             &walk,
             &rows,
             |r| r == r_main,
@@ -14207,8 +14478,7 @@ mod tests {
             alloc,
             &SequentialLtoRunner,
             &cache,
-        )
-        .expect("full lto edit leaf");
+        ), "full lto edit leaf");
         assert_eq!(
             (full_edit.cached_sccs, full_edit.rebuilt_sccs),
             (1, 3),

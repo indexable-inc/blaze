@@ -35,11 +35,11 @@
 //! Every plant has a control that the oracle refuses by name, and `every_case_is_reached`
 //! fails by name for a case no run reaches.
 
-use std::{
+use alloc::{
     alloc::Global,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    marker::PhantomData,
 };
+use core::marker::PhantomData;
 
 const TEST_ALLOC: Global = Global;
 
@@ -48,7 +48,7 @@ use blaze_ids::ContentId;
 use blaze_sim::{Broke, Config, Flight, Nanos, Tape};
 
 use crate::{
-    PLANT, Plant,
+    PLANT, Plant, index, wide,
     driver::{
         Bodies, Done, Driver, Effect, Failure, Filed, Input, NO_UNIT, Outcome, Plan, Ran, Step, TableRef, Task, TaskFailed, UnitPlan,
         certificate_with, manifest_of,
@@ -90,12 +90,20 @@ fn digest(bytes: &[u8]) -> ContentId {
     record::digest(bytes)
 }
 
+fn model_byte(value: usize) -> u8 {
+    u8::try_from(value).expect("model index fits one byte")
+}
+
+fn model_word(value: usize) -> u32 {
+    u32::try_from(value).expect("model index or length fits one wire word")
+}
+
 fn unit_id(c: usize) -> ContentId {
-    ContentId([0x10 + c as u8; 32])
+    ContentId([0x10 + model_byte(c); 32])
 }
 
 fn owner(c: usize) -> Owner {
-    Owner([0x10 + c as u8; 8])
+    Owner([0x10 + model_byte(c); 8])
 }
 
 fn unit_of(owner: Owner) -> Option<usize> {
@@ -142,7 +150,7 @@ fn asker_fact() -> ContentId {
 }
 
 fn late_fact(var: usize) -> ContentId {
-    record::late_id(Late::Env as u8, VARS[var])
+    record::late_id(Late::Env.byte(), VARS[var])
 }
 
 /// The name a program prints for file `f` of unit `c`.
@@ -258,9 +266,9 @@ impl World {
             }
         }
         for var in self.env {
-            bytes.extend_from_slice(&[var.is_some() as u8, var.unwrap_or(0)]);
+            bytes.extend_from_slice(&[u8::from(var.is_some()), var.unwrap_or(0)]);
         }
-        bytes.extend(self.unreached.iter().flatten().map(|&unreached| unreached as u8));
+        bytes.extend(self.unreached.iter().flatten().map(|&unreached| u8::from(unreached)));
         bytes.extend(self.comments.iter().flatten().flatten());
         digest(&bytes)
     }
@@ -280,7 +288,7 @@ impl World {
 
     /// Variable `var` as unit `c` sees it: each unit its own value.
     fn env_value(&self, c: usize, var: usize) -> Option<ContentId> {
-        self.env[var].map(|v| digest(&[b'e', c as u8, v]))
+        self.env[var].map(|v| digest(&[b'e', model_byte(c), v]))
     }
 
     fn late_answer(&self, c: usize, var: usize) -> ContentId {
@@ -300,7 +308,7 @@ impl World {
         if self.items[c][0].sig == 2 {
             rows.push(Fact { id: extra_fact(c), digest: digest(b"extra") });
         }
-        let mut seen = vec![c as u8];
+        let mut seen = vec![model_byte(c)];
         seen.extend(self.items[c].iter().map(|item| item.sig));
         rows.push(Fact { id: record::seen_id(), digest: digest(&seen) });
         rows.sort_by_key(|fact| fact.id);
@@ -325,7 +333,7 @@ impl World {
     /// The answer now of `id` asked by unit `asker`'s surface (`body` false: its dependencies
     /// only) or a body: by value, from the model.
     fn value(&self, asker: usize, body: bool, id: &ContentId) -> Result<ContentId, String> {
-        let visible = |d: usize| DEPS[asker].contains(&(d as u32)) || (body && d == asker);
+        let visible = |d: usize| DEPS[asker].contains(&model_word(d)) || (body && d == asker);
         let route = record::route(id).map_err(|unrouted| format!("an unrouted ask {unrouted:?}"))?;
         Ok(match route {
             Route::Outside => match LATE[asker].iter().find(|&&(_, var)| late_fact(var) == *id) {
@@ -364,14 +372,14 @@ impl World {
     }
 
     fn surface_key(&self, c: usize) -> Key<Surface> {
-        let pieces: Vec<ContentId> = (0..ITEMS).map(|i| digest(&[b'p', i as u8, self.items[c][i].sig, self.items[c][i].layout])).collect();
+        let pieces: Vec<ContentId> = (0..ITEMS).map(|i| digest(&[b'p', model_byte(i), self.items[c][i].sig, self.items[c][i].layout])).collect();
         Surface::key(&SurfaceInputs { tool: TOOL, settings: SETTINGS, unit: unit_id(c), pieces: &pieces })
     }
 
     fn file_key(&self, c: usize, f: usize) -> Key<FileImage> {
         let (a, b) = (self.items[c][2 * f], self.items[c][2 * f + 1]);
         let [above_a, above_b] = self.comments[c][f];
-        let bytes = [c as u8, f as u8, above_a, a.sig, a.body, a.layout, above_b, b.sig, b.body, b.layout];
+        let bytes = [model_byte(c), model_byte(f), above_a, a.sig, a.body, a.layout, above_b, b.sig, b.body, b.layout];
         FileImage::key(&FileInputs { tool: TOOL, edition: 2021, bytes: &bytes })
     }
 
@@ -396,7 +404,7 @@ impl World {
         for f in 0..2 {
             let mut of: Vec<(StableId, Key<Body>)> = (2 * f..2 * f + 2).map(|i| (stable(c, i), self.body_key(c, i))).collect();
             of.sort_by_key(|(item, _)| *item);
-            files.push(FileItems { image: self.file_key(c, f), at: items.len() as u32, len: of.len() as u32 });
+            files.push(FileItems { image: self.file_key(c, f), at: model_word(items.len()), len: model_word(of.len()) });
             items.extend(of);
             names.push(record::printed_name(&file_name(c, f)));
         }
@@ -420,7 +428,7 @@ impl World {
                 Some(d) => self.rows(d).iter().find(|row| row.id == *id).map_or_else(|| record::absent(id), |row| row.digest),
                 None => record::GONE,
             }),
-            _ => Err("a plan asked a fact no surface holds".into()),
+            Route::Asker | Route::Outside | Route::Made(_) => Err("a plan asked a fact no surface holds".into()),
         }
     }
 
@@ -487,11 +495,11 @@ fn odd(answer: ContentId) -> bool {
 fn surface_task(world: &World, c: usize, plants: bool, earlier: u32, ask: &mut Ask<'_>) -> Result<Vec<u8>, String> {
     let mut asked = Asked::default();
     for &d in DEPS[c] {
-        if odd(asked.ask(ask, sig_fact(d as usize, 0))?) {
-            asked.ask(ask, sig_fact(d as usize, 1))?;
+        if odd(asked.ask(ask, sig_fact(index(d), 0))?) {
+            asked.ask(ask, sig_fact(index(d), 1))?;
         }
     }
-    let mut own = vec![c as u8];
+    let mut own = vec![model_byte(c)];
     own.extend(world.items[c].iter().map(|item| item.sig));
     let payload = asked.payload(&own, earlier, plants);
     Ok(record::write_read::<Surface, _>(world.surface_key(c), &asked.reads(plants), &world.rows(c), &payload, TEST_ALLOC).1)
@@ -506,7 +514,7 @@ fn body_task(world: &World, c: usize, i: usize, key: Key<Body>, plants: bool, ea
         asked.ask(ask, sig_fact(c, (i + 2) % ITEMS))?;
     }
     if c > 0 && i < 3 {
-        asked.ask(ask, sig_fact(DEPS[c][0] as usize, i))?;
+        asked.ask(ask, sig_fact(index(DEPS[c][0]), i))?;
     }
     asked.ask(ask, extra_fact(c))?;
     if i == 0 {
@@ -518,10 +526,10 @@ fn body_task(world: &World, c: usize, i: usize, key: Key<Body>, plants: bool, ea
     // Each unit's const reads the const of its last dependency: unit 2's reads unit 1's, whose
     // reads unit 0's, so with units 0 and 1 not asked one demand demands another; unit 3's
     // reads unit 0's too, beside unit 1's.
-    if let Some(&below) = DEPS[c].last()
-        && i == 3
-    {
-        asked.ask(ask, made_fact(below as usize))?;
+    if i == 3 {
+        if let Some(&below) = DEPS[c].last() {
+            asked.ask(ask, made_fact(index(below)))?;
+        }
     }
     for &(reader, var) in LATE[c] {
         if reader == i {
@@ -535,7 +543,7 @@ fn body_task(world: &World, c: usize, i: usize, key: Key<Body>, plants: bool, ea
         facts.push(Fact { id: sig_fact(c, 0), digest: digest(b"made by a body") });
         facts.sort_by_key(|fact| fact.id);
     }
-    let payload = asked.payload(&[c as u8, i as u8, item.sig, item.body], earlier, plants);
+    let payload = asked.payload(&[model_byte(c), model_byte(i), item.sig, item.body], earlier, plants);
     Ok(record::write_read::<Body, _>(key, &asked.reads(plants), &facts, &payload, TEST_ALLOC).1)
 }
 
@@ -598,7 +606,7 @@ const ROOTS: [(usize, usize); PROGRAMS] = [(2, 0), (3, 0)];
 const PSETTINGS: ContentId = ContentId([6; 32]);
 
 fn program_id(p: usize) -> ContentId {
-    ContentId([0x40 + p as u8; 32])
+    ContentId([0x40 + model_byte(p); 32])
 }
 
 fn program_plans(last: &[Option<Key<ProgramManifest>>; PROGRAMS]) -> Vec<ProgramPlan> {
@@ -677,14 +685,14 @@ fn plan_task(c: usize, i: usize, args: &[u8], mir: ContentId, also: Option<Conte
     let parity = layout.0[0] & 1;
     let mut callees: Vec<(StableId, Vec<u8>)> = Vec::new();
     if let Some(&below) = DEPS[c].last() {
-        callees.push((subject(below as usize, i), vec![parity]));
+        callees.push((subject(index(below), i), vec![parity]));
     }
     if odd(mir) && i + 1 < ITEMS {
         callees.push((subject(c, i + 1), args.to_vec()));
     }
     let (mut edges, mut bytes) = (Vec::new(), Vec::new());
     for (item, of) in &callees {
-        edges.push(PlanEdge { item: item.0, args_at: bytes.len() as u32, args_len: of.len() as u32, kind: 0, pad: 0, pad2: 0 });
+        edges.push(PlanEdge { item: item.0, args_at: model_word(bytes.len()), args_len: model_word(of.len()), kind: 0, pad: 0, pad2: 0 });
         bytes.extend_from_slice(of);
     }
     let mut describe = mir.0.to_vec();
@@ -746,7 +754,7 @@ fn patch_between(old: &[u8], new: &[u8]) -> Patch<Global> {
     for at in (0..new.len()).step_by(64) {
         let end = (at + 64).min(new.len());
         if old.get(at..end) != Some(&new[at..end]) {
-            writes.push(PatchWrite { at: at as u64, from: bytes.len() as u32, len: (end - at) as u32 });
+            writes.push(PatchWrite { at: wide(at), from: model_word(bytes.len()), len: model_word(end - at) });
             bytes.extend_from_slice(&new[at..end]);
         }
     }
@@ -754,7 +762,7 @@ fn patch_between(old: &[u8], new: &[u8]) -> Patch<Global> {
         true => PatchBase::Empty,
         false => PatchBase::Clone,
     };
-    Patch { base, len: new.len() as u64, writes, bytes }
+    Patch { base, len: wide(new.len()), writes, bytes }
 }
 
 /// `patch` applied to `file` as the host applies it: each write over its base, then cut to
@@ -764,13 +772,13 @@ fn apply_patch(file: &mut Vec<u8>, patch: &Patch<Global>) {
         file.clear();
     }
     for write in &patch.writes {
-        let (at, len) = (write.at as usize, write.len as usize);
+        let (at, len) = (usize::try_from(write.at).expect("model patch offset fits memory"), index(write.len));
         if file.len() < at + len {
             file.resize(at + len, 0);
         }
-        file[at..at + len].copy_from_slice(&patch.bytes[write.from as usize..write.from as usize + len]);
+        file[at..at + len].copy_from_slice(&patch.bytes[index(write.from)..index(write.from) + len]);
     }
-    file.resize(patch.len as usize, 0);
+    file.resize(usize::try_from(patch.len).expect("model patch length fits memory"), 0);
 }
 
 /// Item `i` of unit `c`'s one span table's anchor: of its subject, never its place.
@@ -932,18 +940,18 @@ const NO_ASK: TaskFailed = TaskFailed::Refused { what: "the model walk was answe
 
 impl Walker for ModelWalk {
     fn begin(&mut self, program: u32, kept: Kept<'_>, moved: &[Key<PlanRecord>], _units: &[Key<UnitManifest>]) -> Result<(), TaskFailed> {
-        let walk = self.programs.get_mut(program as usize).ok_or(NO_ASK)?;
+        let walk = self.programs.get_mut(index(program)).ok_or(NO_ASK)?;
         *walk = ModelProgram::default();
         if moved.windows(2).any(|pair| pair[0].id() >= pair[1].id()) || moved.iter().any(|key| kept.row(&key.id()).is_none()) {
             return Err(TaskFailed::Refused { what: "moved instances out of order, or not kept" });
         }
         walk.kept = kept.rows.iter().map(|row| row.instance).collect();
-        walk.ask_plan(ROOTS[program as usize], &[]);
+        walk.ask_plan(ROOTS[index(program)], &[]);
         Ok(())
     }
 
     fn ask(&mut self, program: u32) -> Option<WalkAsk<'_>> {
-        let walk = self.programs.get_mut(program as usize)?;
+        let walk = self.programs.get_mut(index(program))?;
         if let Some(ask) = walk.queue.pop_front() {
             let (item, instance, bytes) = walk.plans.get(&ask)?;
             // A kept instance is asked by the ask its row keeps (`walk.kept` is sorted).
@@ -967,7 +975,7 @@ impl Walker for ModelWalk {
 
     fn planned(&mut self, program: u32, ask: u32, plan: Planned<'_>) -> Result<(), TaskFailed> {
         let lines = self.lines;
-        let walk = self.programs.get_mut(program as usize).ok_or(NO_ASK)?;
+        let walk = self.programs.get_mut(index(program)).ok_or(NO_ASK)?;
         let (item, instance, _) = walk.plans.get(&ask).ok_or(NO_ASK)?;
         if plan.instance != *instance {
             return Err(TaskFailed::Refused { what: "a plan answered with another instance than its ask's" });
@@ -978,7 +986,17 @@ impl Walker for ModelWalk {
         }
         walk.pending -= 1;
         let payload = Aligned::copy_from(plan.payload);
-        let view = record::read_plan_payload(&payload).map_err(|_| TaskFailed::Refused { what: "a plan payload that does not open" })?;
+        let view = record::read_plan_payload(&payload).map_err(|error| {
+            use record::RecordError;
+            let what = match error {
+                RecordError::Malformed { what, .. } => what,
+                RecordError::Format(..) => "a plan payload that does not open",
+                RecordError::Unsorted { .. } => "unsorted plan rows",
+                RecordError::Kind { .. } | RecordError::Version { .. } => "wrong plan schema",
+                RecordError::Key { .. } | RecordError::Address { .. } => "wrong plan address",
+            };
+            TaskFailed::Refused { what }
+        })?;
         let mut callees = Vec::new();
         for edge in view.edges {
             let args = view.args_of(edge).ok_or(TaskFailed::Refused { what: "an edge's arguments out of bounds" })?;
@@ -1000,7 +1018,7 @@ impl Walker for ModelWalk {
     }
 
     fn coded(&mut self, program: u32, ask: u32, code: Key<CodeRecord>) -> Result<(), TaskFailed> {
-        let walk = self.programs.get_mut(program as usize).ok_or(NO_ASK)?;
+        let walk = self.programs.get_mut(index(program)).ok_or(NO_ASK)?;
         let instance = walk.code_of.remove(&ask).ok_or(NO_ASK)?;
         let row = walk.rows.get_mut(&instance.id()).ok_or(NO_ASK)?;
         row.1 = Some(code);
@@ -1008,7 +1026,7 @@ impl Walker for ModelWalk {
     }
 
     fn end(&mut self, program: u32) -> Result<WalkEnd<'_>, TaskFailed> {
-        let walk = self.programs.get_mut(program as usize).ok_or(NO_ASK)?;
+        let walk = self.programs.get_mut(index(program)).ok_or(NO_ASK)?;
         if !walk.queue.is_empty() || !walk.codes.is_empty() || !walk.code_of.is_empty() {
             return Err(TaskFailed::Refused { what: "a walk ended with asks not answered" });
         }
@@ -1126,7 +1144,7 @@ impl Sim {
         // The asker's own late table; under the plant, unit 1 is handed unit 0's.
         let of = match planted(Plant::LateOfAnotherUnit) && asker == 1 {
             true => 0,
-            false => asker as usize,
+            false => index(asker),
         };
         // A program's asks are of no unit: no late table (a plan may read no late fact).
         let late = match of < UNITS {
@@ -1158,22 +1176,22 @@ impl Sim {
                 let (world, earlier) = (self.world, self.requests.saturating_sub(1));
                 match task {
                     Task::Key { unit } => {
-                        let c = unit as usize;
+                        let c = index(unit);
                         let (files, items, names) = world.keyed(c);
                         Answer::Keyed(ticket, world.text_key(c), world.surface_key(c), files, items, names)
                     }
                     Task::Spans { program, unit, owner } => {
-                        let Some((c, i)) = item_of(owner).filter(|_| self.programs && (program as usize) < PROGRAMS) else {
+                        let Some((c, i)) = item_of(owner).filter(|_| self.programs && index(program) < PROGRAMS) else {
                             return Err(Broke::Oracle("a span task of no item, or of no program".into()));
                         };
-                        if unit as usize != c {
+                        if index(unit) != c {
                             return Err(Broke::Oracle(format!("unit {c} item {i}'s span task run as another unit's")));
                         }
                         let (reads, tables) = span_task(&world, c, i);
                         Answer::Spans(ticket, reads, tables)
                     }
                     Task::Surface { unit, key } => {
-                        let c = unit as usize;
+                        let c = index(unit);
                         if key != world.surface_key(c) {
                             return Err(Broke::Oracle(format!("unit {c}'s surface asked under another key")));
                         }
@@ -1187,7 +1205,7 @@ impl Sim {
                         Answer::Wrote(ticket, Aligned::copy_from(&bytes))
                     }
                     Task::Body { unit, item, key, steps } => {
-                        let c = unit as usize;
+                        let c = index(unit);
                         let Some(i) = (0..ITEMS).find(|&i| stable(c, i) == item) else {
                             return Err(Broke::Oracle(format!("a body task for no item of unit {c}")));
                         };
@@ -1218,7 +1236,7 @@ impl Sim {
                         Answer::Wrote(ticket, Aligned::copy_from(&bytes))
                     }
                     Task::Plan { program, key } => {
-                        let Some(((c, i), args)) = ask_of_plan(bytes).filter(|_| self.programs && (program as usize) < PROGRAMS) else {
+                        let Some(((c, i), args)) = ask_of_plan(bytes).filter(|_| self.programs && index(program) < PROGRAMS) else {
                             return Err(Broke::Oracle("a plan task of no item, or of no program".into()));
                         };
                         if key != plan_key(c, i, args) {
@@ -1309,7 +1327,7 @@ impl Sim {
             Effect::Put { ticket, tag, key, bytes, .. } => Answer::Put(ticket, tag, key, Aligned::copy_from(bytes)),
             Effect::Reads { ticket } => Answer::Reads(ticket),
             Effect::Link { ticket, program, changes, plans, spans, payload } => {
-                if !self.programs || program as usize >= PROGRAMS {
+                if !self.programs || index(program) >= PROGRAMS {
                     return Err(Broke::Oracle("a link step of no program".into()));
                 }
                 if changes.windows(2).any(|pair| pair[0].instance.id() >= pair[1].instance.id()) {
@@ -1372,11 +1390,11 @@ impl Sim {
                     true => Vec::new(),
                     false => image_file(payload),
                 };
-                self.patches[program as usize] = Some(patch_between(&old, &image_file(&state)));
+                self.patches[index(program)] = Some(patch_between(&old, &image_file(&state)));
                 Answer::Linked(ticket, state)
             }
             Effect::Image { ticket, program, from, to, patched } => {
-                if !self.programs || program as usize >= PROGRAMS {
+                if !self.programs || index(program) >= PROGRAMS {
                     return Err(Broke::Oracle("an image of no program".into()));
                 }
                 // A clone of the image named `from` (the store must hold it), the patch applied.
@@ -1388,7 +1406,7 @@ impl Sim {
                     },
                 };
                 if patched {
-                    let Some(patch) = self.patches[program as usize].take() else {
+                    let Some(patch) = self.patches[index(program)].take() else {
                         return Err(Broke::Oracle(format!("program {program}'s image patched with no link step's patch in this request")));
                     };
                     // A patch over a clone needs the image it clones; the host refuses one with none.
@@ -1408,7 +1426,7 @@ impl Sim {
                 Answer::Imaged(ticket, name, bytes)
             }
             Effect::Place { ticket, program, image } => {
-                if !self.programs || program as usize >= PROGRAMS {
+                if !self.programs || index(program) >= PROGRAMS {
                     return Err(Broke::Oracle("a place of no program".into()));
                 }
                 Answer::Placed(ticket, program, image.id())
@@ -1445,7 +1463,7 @@ impl Sim {
                 driver.give(Input::Imaged { ticket, outcome: Ok(()) });
             }
             Answer::Placed(ticket, program, image) => {
-                self.paths[program as usize] = Some(image);
+                self.paths[index(program)] = Some(image);
                 driver.give(Input::Placed { ticket, outcome: Ok(()) });
             }
             Answer::Put(ticket, tag, key, bytes) => {
@@ -1498,13 +1516,14 @@ impl Sim {
                 // it moved (its plan's address, result, code, targets or ask) or a span table
                 // did (its address or bytes): an edit no plan and no table reads, and a request
                 // repeated, write nothing of the program.
-                if built
-                    && let Some(was) = self.last_programs[p]
-                    && was != key
-                    && self.kept_rows(was)? == self.kept_rows(key)?
-                    && self.kept_spans(was)? == self.kept_spans(key)?
-                {
-                    return Err(Broke::Oracle(format!("program {p}'s kept manifest was filed again with no row moved")));
+                if let Some(was) = self.last_programs[p] {
+                    if built
+                        && was != key
+                        && self.kept_rows(was)? == self.kept_rows(key)?
+                        && self.kept_spans(was)? == self.kept_spans(key)?
+                    {
+                        return Err(Broke::Oracle(format!("program {p}'s kept manifest was filed again with no row moved")));
+                    }
                 }
                 // Every answer, a certified one too, leaves the path naming the image of the kept
                 // manifest it certified.
@@ -1564,10 +1583,8 @@ impl Sim {
             match act {
                 Act::Exit(outcome) => {
                     self.failures = driver.failures().cloned().collect();
-                    self.program_keys = (0..programs.len() as u32).map(|p| driver.program_manifest(p)).collect();
-                    if let Outcome::Certified { .. } = outcome
-                        && driver.certified().is_none()
-                    {
+                    self.program_keys = (0..model_word(programs.len())).map(|p| driver.program_manifest(p)).collect();
+                    if matches!(outcome, Outcome::Certified { .. }) && driver.certified().is_none() {
                         return Err(Broke::Oracle("a certified outcome with no certificate proof".into()));
                     }
                     return Ok(Some(outcome));
@@ -1633,45 +1650,46 @@ impl Sim {
 
     /// The rows of the kept manifest `key`, each with its targets and ask, by value.
     fn kept_rows(&self, key: Key<ProgramManifest>) -> Result<Vec<(KeptRow, Vec<ContentId>, Vec<u8>)>, Broke> {
-        let oracle = |e: &dyn std::fmt::Display| Broke::Oracle(format!("a kept manifest: {e}"));
+        let oracle = |e: &dyn core::fmt::Display| Broke::Oracle(format!("a kept manifest: {e}"));
         let bytes = self.get(ProgramManifest::TAG, key.id()).ok_or_else(|| Broke::Oracle("a kept manifest named is not held".into()))?;
         let root = record::open::<ProgramManifest>(bytes, &key).map_err(|e| oracle(&e))?;
         let parts = record::read_kept(root.payload.follow(bytes).map_err(|e| oracle(&e))?).map_err(|e| oracle(&e))?;
         let kept = Kept::of(&parts);
-        Ok(parts
-            .rows
+        parts.rows
             .iter()
             .map(|row| {
                 // Positions into the shared tables are not the row's content.
                 let mut at = *row;
                 (at.shape_at, at.target_at, at.ask_at) = (0, 0, 0);
-                (at, kept.targets_of(row).to_vec(), kept.ask_of(row).to_vec())
+                let targets = kept.targets_of(row).ok_or_else(|| oracle(&"invalid target range"))?;
+                let ask = kept.ask_of(row).ok_or_else(|| oracle(&"invalid ask range"))?;
+                Ok((at, targets.to_vec(), ask.to_vec()))
             })
-            .collect())
+            .collect()
     }
 
     /// The span tables of the kept manifest `key`, each with its reads, by value.
     fn kept_spans(&self, key: Key<ProgramManifest>) -> Result<Vec<(KeptSpan, Vec<Fact>)>, Broke> {
-        let oracle = |e: &dyn std::fmt::Display| Broke::Oracle(format!("a kept manifest: {e}"));
+        let oracle = |e: &dyn core::fmt::Display| Broke::Oracle(format!("a kept manifest: {e}"));
         let bytes = self.get(ProgramManifest::TAG, key.id()).ok_or_else(|| Broke::Oracle("a kept manifest named is not held".into()))?;
         let root = record::open::<ProgramManifest>(bytes, &key).map_err(|e| oracle(&e))?;
         let parts = record::read_kept(root.payload.follow(bytes).map_err(|e| oracle(&e))?).map_err(|e| oracle(&e))?;
-        Ok(parts
-            .spans
+        parts.spans
             .iter()
             .map(|span| {
                 // Positions into the shared reads are not the table's content.
                 let mut at = *span;
                 (at.read_at, at.read_len) = (0, 0);
-                (at, parts.span_reads_of(span).to_vec())
+                let reads = parts.span_reads_of(span).ok_or_else(|| oracle(&"invalid span read range"))?;
+                Ok((at, reads.to_vec()))
             })
-            .collect())
+            .collect()
     }
 
     /// That `image`, which program `p`'s `what` names, is a durable kept manifest's key and the
     /// store holds under it the image of that manifest's linker state.
     fn check_image(&self, p: usize, image: ContentId, what: &str) -> Result<(), Broke> {
-        let oracle = |e: &dyn std::fmt::Display| Broke::Oracle(format!("program {p}: {e}"));
+        let oracle = |e: &dyn core::fmt::Display| Broke::Oracle(format!("program {p}: {e}"));
         let Some(bytes) = self.get(ProgramManifest::TAG, image) else {
             return Err(Broke::Oracle(format!("program {p}'s {what} names an image whose kept manifest is not durable")));
         };
@@ -1691,7 +1709,7 @@ impl Sim {
     /// each plan and code it names, every fact its dictionary holds true now, and the linker's
     /// state the image of the fresh rows.
     fn check_program(&self, p: usize, key: Key<ProgramManifest>) -> Result<(), Broke> {
-        let oracle = |e: &dyn std::fmt::Display| Broke::Oracle(format!("program {p}: {e}"));
+        let oracle = |e: &dyn core::fmt::Display| Broke::Oracle(format!("program {p}: {e}"));
         let Some(bytes) = self.get(ProgramManifest::TAG, key.id()) else {
             return Err(Broke::Oracle(format!("program {p}'s kept manifest is named but the store does not hold it")));
         };
@@ -1717,7 +1735,7 @@ impl Sim {
                 && row.item == fresh.item.0
                 && row.plan == fresh.plan
                 && row.result == fresh.result
-                && kept.targets_of(row) == &fresh.targets[..];
+                && kept.targets_of(row) == Some(&fresh.targets[..]);
             if !same {
                 return Err(Broke::Oracle(format!("program {p}'s row is not what a fresh build files")));
             }
@@ -1737,15 +1755,14 @@ impl Sim {
             }
         }
         for fact in parts.dictionary {
-            let now = match record::kind_of(&fact.id) {
-                Some(FactKind::Mir) => {
-                    let found = (0..UNITS).flat_map(|c| (0..ITEMS).map(move |i| (c, i))).find(|&(c, i)| record::mir_id(&subject(c, i)) == fact.id);
-                    let Some((c, i)) = found else {
-                        return Err(Broke::Oracle(format!("program {p}'s dictionary holds a body of no item")));
-                    };
-                    self.world.body_result(c, i).map_err(Broke::Harness)?
-                }
-                _ => self.world.plan_value(&fact.id).map_err(Broke::Harness)?,
+            let now = if record::kind_of(&fact.id) == Some(FactKind::Mir) {
+                let found = (0..UNITS).flat_map(|c| (0..ITEMS).map(move |i| (c, i))).find(|&(c, i)| record::mir_id(&subject(c, i)) == fact.id);
+                let Some((c, i)) = found else {
+                    return Err(Broke::Oracle(format!("program {p}'s dictionary holds a body of no item")));
+                };
+                self.world.body_result(c, i).map_err(Broke::Harness)?
+            } else {
+                self.world.plan_value(&fact.id).map_err(Broke::Harness)?
             };
             if now != fact.digest {
                 return Err(Broke::Oracle(format!("program {p}'s dictionary holds a read that is not true now: not what a fresh build files")));
@@ -1783,7 +1800,7 @@ impl Sim {
             if (Key::from_id(span.key), StableId(span.owner)) != (span_at(c, i).key, subject(c, i)) {
                 return Err(Broke::Oracle(format!("program {p}'s span table is kept under another key or owner")));
             }
-            let reads = parts.span_reads_of(span);
+            let reads = parts.span_reads_of(span).ok_or_else(|| oracle(&"invalid span read range"))?;
             if reads.iter().any(|read| self.world.span_file_value(&read.id) != Some(read.digest)) {
                 return Err(Broke::Oracle(format!("program {p}'s span table holds a read that is not true now: not what a fresh build files")));
             }
@@ -1917,8 +1934,7 @@ enum Op {
     /// demands another; unit 0's is read by units 1 and 3 at once.
     Bodies(usize, Bodies),
     /// Item `i` of unit `c` becomes text the def map does not reach (its surface names it no
-    /// more): set before a unit's first request, as a flip is not yet re-examined (driver doc,
-    /// "Silent items").
+    /// more). Pair a flip with an edit that moves the unit and surface keys.
     Unreach(usize, usize),
     /// `n` comment lines above item `k` of file `f` of unit `c`: its file's text moves, and the
     /// lines of the items below the comment, and nothing any item means.
@@ -1983,8 +1999,8 @@ fn run_with<M: Memo>(
 }
 
 fn op(tape: &Tape) -> Op {
-    let c = tape.int_in(0..=(UNITS - 1) as u8, "unit") as usize;
-    let i = tape.int_in(0..=3u8, "item") as usize;
+    let c = usize::from(tape.int_in(0..=model_byte(UNITS - 1), "unit"));
+    let i = usize::from(tape.int_in(0..=3u8, "item"));
     let v = tape.int_in(0..=3u8, "value");
     // A comment edit is drawn last, so a tape drawn before it was one replays as it did.
     match tape.int_in(0..=10u8, "op") {
@@ -2229,6 +2245,27 @@ fn an_item_the_surface_does_not_name_gets_no_body_task() {
     caught(&ops, Plant::AsksUnnamedBodies, &["a body of an item its surface does not name was asked"], plain);
 }
 
+/// A surface edit in the other file changes which definitions exist while the
+/// item's file, body key and previously recorded reads all stay the same.
+#[test]
+fn an_unchanged_item_can_become_silent_and_then_named_again() {
+    let ops = [REQUEST, Op::Unreach(1, 1), Op::Layout(1, 2, 1), REQUEST];
+    let (_, mut sim) = run(&ops, &Tape::seeded(7), Plant::None, false, || RecordsOnly).unwrap();
+    sim.world.unreached[1][1] = false;
+    sim.apply(Op::Layout(1, 2, 2));
+    sim.request(&mut RecordsOnly, &Tape::seeded(11), None).unwrap().unwrap();
+}
+
+/// Reusing an unchanged file after editing its neighbour must give the same
+/// manifest as writing every file from scratch under the same mark.
+#[test]
+fn incremental_and_cold_builds_file_the_same_manifest() {
+    let edit = Op::Body(0, 0, 1);
+    let (_, incremental) = run(&[REQUEST, edit, REQUEST], &Tape::seeded(7), Plant::None, false, || RecordsOnly).unwrap();
+    let (_, cold) = run(&[edit, REQUEST], &Tape::seeded(11), Plant::None, false, || RecordsOnly).unwrap();
+    assert_eq!(incremental.last, cold.last);
+}
+
 /// Demands across units not asked: unit 2's const reads unit 1's, which reads unit 0's, and
 /// both are not asked, then the maker below is edited, then asked again.
 fn demand_ops() -> [Op; 8] {
@@ -2366,6 +2403,12 @@ fn programs_build_what_a_fresh_build_builds() {
             false => programs(&ops, tape, Plant::None),
         }
     });
+}
+
+#[test]
+fn audit_reruns_code_on_an_unchanged_program() {
+    let (outcomes, _) = run_with(&[REQUEST, REQUEST], &Tape::replay(&[]), Plant::None, false, true, || Audit).unwrap();
+    assert!(matches!(outcomes.last(), Some(Outcome::Built { ran, filed: Filed::Audited }) if ran.codes > 0));
 }
 
 /// The case job link5 found at seed 26 (shrunk): a program request; an edit of item 1; a request
@@ -2524,9 +2567,11 @@ fn keep_going(_: &[Op], tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let units: BTreeSet<u32> = sim
             .failures
             .iter()
-            .filter_map(|why| match *why {
-                Failure::Task { tag, unit, .. } if tag.0 == Body::TAG.0 => Some(unit),
-                _ => None,
+            .filter_map(|why| {
+                if let Failure::Task { tag, unit, .. } = *why {
+                    return (tag.0 == Body::TAG.0).then_some(unit);
+                }
+                None
             })
             .collect();
         if units != BTreeSet::from([1, 3]) || sim.failures.len() != 2 {
@@ -2690,7 +2735,7 @@ fn an_undo_files_nothing() {
 fn a_store_with_no_certificate_settles_through_marks() {
     let (outcome, _) = last_request(&[REQUEST, REQUEST], |sim| sim.disk.retain(|(tag, _), _| *tag != Certificate::TAG.0));
     let ran = built(&outcome);
-    assert_eq!((ran.marked, ran.surfaces, ran.bodies, ran.manifests), (UNITS as u32, 0, 0, 0), "{ran:?}");
+    assert_eq!((ran.marked, ran.surfaces, ran.bodies, ran.manifests), (model_word(UNITS), 0, 0, 0), "{ran:?}");
 }
 
 /// An undone edit with no certificate and no mark of the old tree: every record is found at
@@ -2732,12 +2777,12 @@ fn every_case_is_reached() {
     for seed in 0..48 {
         let mut ops = vec![REQUEST];
         for _ in 0..24 {
-            let (c, i, v) = (plans.index(UNITS, "unit"), plans.index(ITEMS, "item"), plans.below(4, "value") as u8);
+            let (c, i, v) = (plans.index(UNITS, "unit"), plans.index(ITEMS, "item"), u8::try_from(plans.below(4, "value")).expect("value below 4"));
             ops.push(match plans.below(10, "op") {
                 0..=3 => Op::Body(c, i, v),
                 4..=6 => Op::Sig(c, i, v),
                 7 => Op::Env(i % 2, (v > 0).then_some(v)),
-                8 => Op::Request { kill: Some(plans.below(60, "kill at") as u32 + 1) },
+                8 => Op::Request { kill: Some(u32::try_from(plans.below(60, "kill at")).expect("kill point below 60") + 1) },
                 _ => REQUEST,
             });
             if matches!(ops.last(), Some(Op::Env(..))) {
@@ -2748,7 +2793,7 @@ fn every_case_is_reached() {
         let (outcomes, _) =
             run(&ops, &Tape::seeded(seed), Plant::None, true, || RecordsOnly).unwrap_or_else(|why| panic!("seed {seed}: {why}"));
         let requests = ops.iter().filter(|op| matches!(op, Op::Request { .. })).count();
-        *cases.get_mut("killed").unwrap() += (requests - outcomes.len()) as u32;
+        *cases.get_mut("killed").unwrap() += model_word(requests - outcomes.len());
         for outcome in outcomes {
             let ran = match outcome {
                 Outcome::Certified { .. } => {
@@ -2840,9 +2885,9 @@ fn a_segment_ref_round_trips() {
 
     blaze_sim::check(Config::cases(200), |tape| {
         let digest = SegmentId(drawn_id(tape));
-        let index_at = tape.int_in(HEADER as u64 / ALIGN..=(1u64 << 24), "index at") * ALIGN;
+        let index_at = tape.int_in(wide(HEADER) / ALIGN..=(1u64 << 24), "index at") * ALIGN;
         let count = tape.int_in(0..=(1u32 << 20), "count");
-        let len = index_at + u64::from(count) * ENTRY as u64 + FOOTER as u64;
+        let len = index_at + u64::from(count) * wide(ENTRY) + wide(FOOTER);
         let made = SegmentRef::new(digest, len, index_at, count).unwrap_or_else(|why| panic!("{why}"));
         let row = made.encode();
         assert_eq!(SegmentRef::decode(&row), Ok(made));
@@ -2853,7 +2898,7 @@ fn a_segment_ref_round_trips() {
         assert_eq!(SegmentRef::decode(&padded), Err(WireError::Padding { at: 52 }));
         assert!(matches!(SegmentRef::new(digest, len + 1, index_at + 1, count), Err(WireError::Index { .. })));
         assert!(matches!(SegmentRef::new(digest, len + 1, index_at, count), Err(WireError::Index { .. })));
-        assert!(SegmentRef::new(digest, len, HEADER as u64 - ALIGN, count).is_err(), "an index inside the header");
+        assert!(SegmentRef::new(digest, len, wide(HEADER) - ALIGN, count).is_err(), "an index inside the header");
     });
 }
 
@@ -2894,7 +2939,7 @@ fn a_statement_round_trips() {
         let bytes = statement.encode();
         assert_eq!(&bytes[..Statement::BODY], &statement.body()[..]);
         assert_eq!(Statement::decode(&bytes), Ok(statement));
-        let cut = usize::from(tape.int_in(0..=Statement::LEN as u16 - 1, "cut"));
+        let cut = usize::from(tape.int_in(0..=u16::try_from(Statement::LEN).expect("statement size fits u16") - 1, "cut"));
         assert_eq!(Statement::decode(&bytes[..cut]), Err(WireError::Length { len: cut, wanted: Statement::LEN }));
         let mut extended = Vec::with_capacity_in(Statement::LEN + 1, TEST_ALLOC);
         extended.extend_from_slice(&bytes);
@@ -2911,12 +2956,13 @@ fn a_statement_round_trips() {
 
 /// The invariant: on a machine that is no trusted writer every package is filed in the
 /// machine's own namespace, whatever its origin: a fully local private build names no shared
-/// namespace. On a trusted writer, registry and toolchain packages are public and the rest the
-/// organisation's.
+/// namespace. On a trusted writer, registry and toolchain packages are public. Private
+/// packages stay local if the organisation's namespace is set to public.
 #[test]
 fn an_untrusted_machine_files_everything_locally() {
     use crate::kind::{Origin, namespace_of};
 
+    assert_eq!(namespace_of(Origin::Private, Namespace::PUBLIC, true), Namespace::LOCAL);
     blaze_sim::check(Config::cases(200), |tape| {
         let origin = match tape.int_in(0..=2u8, "origin") {
             0 => Origin::Registry { checksum: drawn_id(tape) },
@@ -2928,6 +2974,7 @@ fn an_untrusted_machine_files_everything_locally() {
         let trusted = namespace_of(origin, org, true);
         match origin {
             Origin::Registry { .. } | Origin::Toolchain => assert_eq!(trusted, Namespace::PUBLIC),
+            Origin::Private if org == Namespace::PUBLIC => assert_eq!(trusted, Namespace::LOCAL),
             Origin::Private => assert_eq!(trusted, org),
         }
     });

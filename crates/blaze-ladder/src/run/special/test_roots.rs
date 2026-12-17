@@ -56,7 +56,7 @@ impl fmt::Display for TestRefusal {
     }
 }
 
-impl core::error::Error for TestRefusal {}
+impl std::error::Error for TestRefusal {}
 
 /// Whether any crate in `lang_crates` declares `#[lang = "termination"]`.
 fn has_termination<'n, S: NamesSource<'n>>(names: S, lang_crates: &[usize]) -> bool {

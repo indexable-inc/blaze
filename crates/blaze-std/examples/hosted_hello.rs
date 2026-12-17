@@ -19,6 +19,7 @@ mod program {
     }
 }
 
+// SAFETY: the single #[bstd::main] above exports this symbol with this C ABI and signature.
 unsafe extern "C" {
     /// The program's hosted start, made by `#[bstd::main]` above.
     fn bstd_hosted_start(table: *const HostTable) -> i32;
@@ -31,8 +32,8 @@ fn host(heap: bstd::mem::Heap) -> (i32, Option<Vec<u8>>) {
     // No grant: `out` fills itself (D104; `Kind::fills_itself`), so the host answers it unasked.
     let hosting = Hosting::new(io.clone(), vec![String::from("hello")], Vec::new(), 4096, heap.shared());
     let table = hosting.table();
-    #[expect(unsafe_code, reason = "the host's call of the program's start, as `blaze run` makes it")]
-    // SAFETY: `table` is `hosting`'s, which lives across the call: the start's contract.
+    // SAFETY: the aligned local table and its boxed host outlive this synchronous call.
+    // Only this guest uses the host's exchange, and it keeps no pointers after return.
     let status = unsafe { bstd_hosted_start(&raw const table) };
     (status, io.script(|host| host.out.clone()))
 }
@@ -41,9 +42,14 @@ fn main() -> bstd::entry::Exit {
     // The host's heap is a grant bstd's entry hands its `main` (D120), as the program's is.
     bstd::entry::run_with_heap(bstd::entry::Os::process(), |_cx, _io, heap| {
         let (status, out) = host(heap);
-        let out = out.unwrap_or_default();
-        assert_eq!(status, 0, "the hosted hello ends 0");
-        assert_eq!(out, b"Hello, world!\n", "the hosted hello writes its line to the host's standard output");
+        let out = out.ok_or("hosted hello lost its simulated host")?;
         println!("hosted hello: status {status}, the host's standard output holds {:?}", String::from_utf8_lossy(&out));
+        if status != 0 {
+            return Err("hosted hello returned a nonzero status");
+        }
+        if out != b"Hello, world!\n" {
+            return Err("hosted hello did not write the expected line");
+        }
+        Ok(())
     })
 }

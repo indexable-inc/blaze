@@ -35,7 +35,13 @@ pub struct Interned<T: Internable> {
 impl<T: Internable> Interned<T> {
     #[inline]
     pub fn new(obj: T) -> Self {
-        Self { ptr: intern(obj) }
+        Self::new_in(T::storage(), obj)
+    }
+
+    #[inline]
+    fn new_in(storage: &InternStorage<T>, obj: T) -> Self {
+        let hash = storage.key.get().hash_one(&obj);
+        Self { ptr: storage.get().intern(hash, obj) }
     }
 
     /// Interns `obj`, as [`Interned::new`] does, handing out the handle with a lifetime.
@@ -53,14 +59,6 @@ impl<T: Internable> Interned<T> {
     fn as_ref_static<'a>(self) -> InternedRef<'a, T> {
         InternedRef { ptr: Ptr::new(self.ptr), _marker: PhantomData }
     }
-}
-
-/// The one copy of `obj` in `T::storage()`, interning it if it is not there.
-#[inline]
-fn intern<T: Internable>(obj: T) -> &'static T {
-    let storage = T::storage();
-    let hash = storage.key.get().hash_one(&obj);
-    storage.get().intern(hash, obj)
 }
 
 impl<T: Internable> Clone for Interned<T> {
@@ -204,10 +202,12 @@ pub struct InternStorage<T: ?Sized> {
     key: LazyKey,
 }
 
-#[allow(
-    clippy::new_without_default,
-    reason = "this a const fn, so it can't be default yet. See <https://github.com/rust-lang/rust/issues/63065>"
-)]
+impl<T: ?Sized> Default for InternStorage<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: ?Sized> InternStorage<T> {
     pub const fn new() -> Self {
         Self { store: OnceLock::new(), key: LazyKey::new() }
@@ -249,16 +249,14 @@ mod tests {
 
     use super::*;
 
+    #[cfg(not(blaze_check))]
     #[derive(PartialEq, Eq, Hash, Debug)]
-    #[cfg_attr(
-        blaze_check,
-        allow(dead_code, reason = "made only by a normal build's threaded test")
-    )]
     struct Name(u32);
+    #[cfg(not(blaze_check))]
     impl_internable!(Name);
 
-    const _: () = assert!(size_of::<Interned<Name>>() == size_of::<usize>());
-    const _: () = assert!(size_of::<InternedRef<'static, Name>>() == size_of::<usize>());
+    const _: () = assert!(size_of::<Interned<String>>() == size_of::<usize>());
+    const _: () = assert!(size_of::<InternedRef<'static, String>>() == size_of::<usize>());
 
     /// A value interned from many threads at once is one value: every thread gets the handle
     /// interned before them, and values first interned by racing threads are one per value.
@@ -268,10 +266,10 @@ mod tests {
         let held: Vec<_> = (0..64).map(|i| Interned::new(Name(i))).collect();
         std::thread::scope(|scope| {
             for _ in 0..16 {
-                scope.spawn(|| {
+                let _ = scope.spawn(|| {
                     for round in 0..20_000u32 {
                         let found = Interned::new(Name(round % 64));
-                        assert!(found == held[(round % 64) as usize]);
+                        assert!(found == held[usize::try_from(round % 64).unwrap()]);
                         let churned = Interned::new(Name(1000 + round % 7));
                         let again = Interned::new(Name(1000 + round % 7));
                         assert!(churned == again);
@@ -307,12 +305,12 @@ mod tests {
                 .collect();
             workers.into_iter().map(|it| it.join().unwrap()).collect()
         });
-        assert_eq!(<Racing as Internable>::storage().get().len(), VALUES as usize);
+        assert_eq!(<Racing as Internable>::storage().get().len(), usize::try_from(VALUES).unwrap());
         for (worker, handles) in seen.iter().enumerate() {
             for (i, handle) in handles.iter().enumerate() {
-                let n = (i as u64 + worker as u64 * 1_237) % VALUES;
-                assert!(ptr::eq(&**handle, &*Interned::new(Racing(n))));
-                assert_eq!(handle.0, n);
+                let n = (u64::try_from(i).unwrap() + u64::try_from(worker).unwrap() * 1_237) % VALUES;
+                assert!(ptr::eq(handle.ptr, Interned::new(Racing(n)).ptr));
+                assert_eq!(handle.ptr.0, n);
             }
         }
     }
@@ -329,13 +327,13 @@ mod tests {
     #[test]
     fn handles_stay_valid() {
         let early: Vec<_> = (0..256).map(|n| Interned::new(Text(format!("early {n}")))).collect();
-        let addresses: Vec<_> = early.iter().map(|it| ptr::from_ref(&**it)).collect();
+        let addresses: Vec<_> = early.iter().map(|it| ptr::from_ref(it.ptr)).collect();
         for n in 0..200_000 {
-            Interned::new(Text(format!("later {n}")));
+            let _ = Interned::new(Text(format!("later {n}")));
         }
         for (n, (handle, &at)) in early.iter().zip(&addresses).enumerate() {
-            assert_eq!(handle.0, format!("early {n}"));
-            assert!(ptr::eq(&**handle, at));
+            assert_eq!(handle.ptr.0, format!("early {n}"));
+            assert!(ptr::eq(handle.ptr, at));
             assert_eq!(Interned::new(Text(format!("early {n}"))), *handle);
         }
     }
@@ -349,9 +347,8 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.as_ref(), b.as_ref());
         assert_eq!(a.as_ref(), a.as_ref());
-        #[allow(clippy::clone_on_copy)]
-        let cloned = a.clone();
-        assert_eq!(a, cloned);
+        let copied = a;
+        assert_eq!(a, copied);
         assert_eq!(*a, "abc");
         assert_eq!(*b, "abc");
         assert_eq!(b.as_ref().to_owned(), a);
@@ -399,9 +396,9 @@ mod tests {
             let len = rng.index(24);
             let bytes: Vec<u8> = (0..len).map(|_| b"ab\0"[rng.index(3)]).collect();
             let handle = Interned::new(Keyed(bytes.clone()));
-            assert_eq!(handle.0, bytes);
-            let first = *model.entry(bytes).or_insert(ptr::from_ref(&*handle));
-            assert!(ptr::eq(first, &*handle), "one handle a value");
+            assert_eq!(handle.ptr.0, bytes);
+            let first = *model.entry(bytes).or_insert(handle.ptr);
+            assert!(ptr::eq(first, handle.ptr), "one handle a value");
         }
         let mut addresses: Vec<_> = model.values().map(|&at| at.addr()).collect();
         addresses.sort_unstable();
@@ -423,11 +420,11 @@ mod tests {
         let held = Interned::new(Counted(u64::MAX));
         blaze_alloc_count::assert_at_most(0, "an interned hit and a read", || {
             assert!(Interned::new(Counted(u64::MAX)) == held);
-            assert_eq!(held.0, u64::MAX);
+            assert_eq!(held.ptr.0, u64::MAX);
         });
         blaze_alloc_count::assert_at_most(0, "interning new values, tables growing", || {
             for n in 0..100_000 {
-                assert_eq!(Interned::new(Counted(n)).0, n);
+                assert_eq!(Interned::new(Counted(n)).ptr.0, n);
             }
         });
     }
@@ -438,14 +435,10 @@ mod tests {
 /// the first intern's of each value, every other copy is dropped once, and equal values get one
 /// handle.
 #[cfg(all(test, blaze_check))]
-#[allow(
-    unsafe_code,
-    reason = "each execution's storage is reached through a pointer the test sets and clears"
-)]
 mod model {
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     };
 
     use blaze_check::{
@@ -465,7 +458,7 @@ mod model {
     impl Counted {
         fn new(value: u64) -> (Counted, Arc<AtomicBool>) {
             let dropped = Arc::new(AtomicBool::new(false));
-            (Counted { value, dropped: dropped.clone() }, dropped)
+            (Counted { value, dropped: Arc::clone(&dropped) }, dropped)
         }
     }
 
@@ -489,18 +482,7 @@ mod model {
         }
     }
 
-    /// This execution's storage. A `static` one would keep the store the first execution made,
-    /// whose atomics each later execution starts again from null while its values stay.
-    static CURRENT: AtomicPtr<InternStorage<Counted>> = AtomicPtr::new(ptr::null_mut());
-
-    impl Internable for Counted {
-        fn storage() -> &'static InternStorage<Counted> {
-            // SAFETY: `model_first_interns_race` points `CURRENT` at a storage it frees only after
-            // joining every thread that interns, and clears it first. The model's threads are
-            // coroutines on its one OS thread, so this `Relaxed` load sees that store.
-            unsafe { CURRENT.load(Relaxed).as_ref() }.expect("a model's storage")
-        }
-    }
+    crate::impl_internable!(Counted);
 
     /// The sequential interner: bit `v` is set when value `v` is in it.
     #[derive(Clone, PartialEq, Eq, Hash, Default)]
@@ -519,12 +501,16 @@ mod model {
         }
     }
 
-    fn intern(history: &History<Set>, value: u64) -> Interned<Counted> {
+    fn intern(
+        storage: &InternStorage<Counted>,
+        history: &History<Set>,
+        value: u64,
+    ) -> Interned<Counted> {
         let mut handle = None;
         history.record(value, |&value| {
             let (copy, dropped) = Counted::new(value);
-            let interned = Interned::new(copy);
-            assert_eq!(interned.value, value, "a handle reads its value whole");
+            let interned = Interned::new_in(storage, copy);
+            assert_eq!(interned.ptr.value, value, "a handle reads its value whole");
             handle = Some(interned);
             !dropped.load(Relaxed)
         });
@@ -534,22 +520,22 @@ mod model {
     #[test]
     fn model_first_interns_race() {
         blaze_check::model(|| {
-            let storage = Box::new(InternStorage::<Counted>::new());
-            CURRENT.store(ptr::from_ref(&*storage).cast_mut(), Relaxed);
+            // Each execution needs fresh atomics. Both coroutines own the storage
+            // even if one unwinds while the other is suspended inside an intern.
+            let storage = Arc::new(InternStorage::<Counted>::new());
             let history = Arc::new(History::<Set>::new());
             let other = {
-                let history = history.clone();
-                thread::spawn(move || [1, 2].map(|value| intern(&history, value)))
+                let history = Arc::clone(&history);
+                let storage = Arc::clone(&storage);
+                thread::spawn(move || [1, 2].map(|value| intern(&storage, &history, value)))
             };
-            let two = intern(&history, 2);
-            let one = intern(&history, 1);
+            let two = intern(&storage, &history, 2);
+            let one = intern(&storage, &history, 1);
             let [one_there, two_there] = other.join().unwrap();
             history.check(Set::default());
             assert!(one == one_there && two == two_there, "equal values, one handle");
             assert!(one != two, "two values, two handles");
             assert_eq!(storage.get().len(), 2, "one store, made once");
-            CURRENT.store(ptr::null_mut(), Relaxed);
-            drop(storage);
         });
     }
 }

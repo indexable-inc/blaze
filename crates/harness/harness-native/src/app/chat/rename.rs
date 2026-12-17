@@ -30,7 +30,8 @@ impl Rename {
 fn along(d: &Draft, m: Move) -> usize {
     d.target(m).unwrap_or(match m {
         Move::Up | Move::LineStart => 0,
-        _ => d.text.len(),
+        Move::Left | Move::Right | Move::Down | Move::WordLeft | Move::WordRight
+        | Move::LineEnd | Move::DocStart | Move::DocEnd => d.text.len(),
     })
 }
 
@@ -112,7 +113,7 @@ impl App {
         let row = tree.part(&format!("o{obj}")).map(|r| r.id());
         let hit = self.world.lookup(APP).target(Hovered::id(), 0);
         let inside = hit.is_some_and(|h| {
-            core::iter::successors(Some(h), |n| n.parent()).take(32).any(|n| Some(*n.id()) == row)
+            core::iter::successors(Some(h), |n| n.parent()).take(32).any(|n| Some(n.id().0) == row)
         });
         if !inside {
             self.rename_end(true);
@@ -180,7 +181,8 @@ impl App {
     /// the window is key, blinking as the terminal's cursor does.
     pub(in crate::app) fn rename_caret(&self, row: View<'_>, [caret, anchor, lo, hi]: [u32; 4]) {
         let (Some(n), Some(r)) = (row.part("name"), self.rename.as_ref()) else { return };
-        let blink = self.look.themes[usize::from(self.dark)].blink;
+        let [light, dark] = &self.look.themes;
+        let blink = if self.dark { dark.blink } else { light.blink };
         let te = n.entity().try_cloned::<&TextEdit>().unwrap_or_default();
         let next = TextEdit { caret, anchor, mark_lo: lo, mark_hi: hi, focused: self.focused, blink, since: r.since, ..te };
         if next != te {

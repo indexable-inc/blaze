@@ -38,6 +38,7 @@ use std::{
 
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_build_script::git::{self, GitFiles};
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe::{self, Row, Table};
 use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
 use blaze_expand::seen::RepoDirError;
@@ -46,6 +47,7 @@ use blaze_own::Alloc;
 use crate::vfs::{self, filestat, Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
 pub use crate::sandbox::{Read, ScriptRoot};
+use crate::sandbox::{MAX_DIRECTORY_ENTRIES, MAX_INPUT_BYTES, read_input};
 
 /// The overflow observation names the first subject past this bound.
 pub const READS_CAP: usize = 1 << 16;
@@ -77,7 +79,7 @@ impl core::fmt::Display for FetchedTreeError {
             Self::Decode { path, why } => write!(f, "`{path}` of the fetched record does not decode: {why:?}"),
             Self::SubmoduleRow { path } => write!(f, "the submodule row `{path}` of the fetched record holds no 20-byte commit"),
             Self::SubmoduleCommit { path, gitlink } => {
-                write!(f, "the record handed for submodule `{path}` is not the git commit its gitlink names ({})", blaze_hex::Hex(&gitlink[..]))
+                write!(f, "the record handed for submodule `{path}` is not the git commit its gitlink names ({})", blaze_hex::Hex(gitlink))
             }
             Self::SubmoduleUnlinked { path } => write!(f, "a submodule record was handed for `{path}`, which no gitlink of the repository names"),
         }
@@ -115,33 +117,37 @@ pub fn fetched_tree<A: core::alloc::Allocator + Copy>(
     populated: &[Populated<'_>],
     alloc: A,
 ) -> Result<(Tree, ScriptRoot), FetchedTreeError> {
+    let mut remaining = blaze_fetch::unpack::Limits::REAL.pack;
     let Some(commit) = git else {
-        let (files, submodules) = record_rows(view, "", alloc)?;
+        let (files, submodules) = record_rows(view, "", alloc, &mut remaining)?;
         let tree = mem_tree_with_submodules(files.iter().map(|(p, b)| (p.as_str(), b.as_slice())), submodules.iter().map(|(p, c)| (p.as_str(), *c)), dir, None);
         return Ok((tree, ScriptRoot::package()));
     };
     let root = ScriptRoot::git(dir).map_err(|error| FetchedTreeError::RepoDir { dir: error.dir.to_owned() })?;
-    let (mut files, mut unfilled) = record_rows(view, "", alloc)?;
+    if populated.len() > crate::wide(remaining.most_files) {
+        return Err(FetchedTreeError::Decode { path: dir.to_owned(), why: blaze_fetch::PackRefused::FilesOver { most: remaining.most_files } });
+    }
+    let (mut files, mut unfilled) = record_rows(view, "", alloc, &mut remaining)?;
     let mut used = vec![false; populated.len()];
     // Each round fills the gitlinks a record handed for their path covers; a filled record's
     // own gitlinks join `unfilled` for the next round. Bounded: each record is used once.
     let mut submodules: Vec<(String, [u8; 20])> = Vec::new();
     while let Some((path, gitlink)) = unfilled.pop() {
-        let Some(at) = populated.iter().position(|it| it.path == path) else {
+        let Some((entry, filled)) = populated.iter().zip(&mut used).find(|(it, _)| it.path == path) else {
             submodules.push((path, gitlink));
             continue;
         };
-        let sub = &populated[at].view;
-        if used[at] || sub.kind() != blaze_fetch::pack::Kind::Git || sub.source()[..20] != gitlink || sub.source()[20..] != [0u8; 12] {
+        let sub = &entry.view;
+        if *filled || sub.kind() != blaze_fetch::pack::Kind::Git || !sub.source().starts_with(&gitlink) || !sub.source().ends_with(&[0u8; 12]) {
             return Err(FetchedTreeError::SubmoduleCommit { path, gitlink });
         }
-        used[at] = true;
-        let (sub_files, sub_links) = record_rows(sub, &path, alloc)?;
+        *filled = true;
+        let (sub_files, sub_links) = record_rows(sub, &path, alloc, &mut remaining)?;
         files.extend(sub_files);
         unfilled.extend(sub_links);
     }
-    if let Some(at) = used.iter().position(|used| !used) {
-        return Err(FetchedTreeError::SubmoduleUnlinked { path: populated[at].path.to_owned() });
+    if let Some((entry, _)) = populated.iter().zip(used).find(|(_, filled)| !*filled) {
+        return Err(FetchedTreeError::SubmoduleUnlinked { path: entry.path.to_owned() });
     }
     let tree = mem_tree_with_submodules(files.iter().map(|(p, b)| (p.as_str(), b.as_slice())), submodules.iter().map(|(p, c)| (p.as_str(), *c)), "", Some(commit));
     Ok((tree, root))
@@ -153,10 +159,22 @@ fn record_rows<A: core::alloc::Allocator + Copy>(
     view: &blaze_fetch::PackView<'_>,
     prefix: &str,
     alloc: A,
+    remaining: &mut blaze_fetch::pack::Limits,
 ) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, [u8; 20])>), FetchedTreeError> {
+    // All populated submodules contribute to the same in-memory checkout.
+    let limits = blaze_fetch::unpack::Limits::REAL.pack;
+    let refuse = |why| FetchedTreeError::Decode { path: prefix.to_owned(), why };
+    let count = u32::try_from(view.len()).map_err(|_| refuse(blaze_fetch::PackRefused::FilesOver { most: limits.most_files }))?;
+    remaining.most_files = remaining.most_files.checked_sub(count)
+        .ok_or_else(|| refuse(blaze_fetch::PackRefused::FilesOver { most: limits.most_files }))?;
+    remaining.most_bytes = remaining.most_bytes.checked_sub(view.raw_data_len())
+        .ok_or_else(|| refuse(blaze_fetch::PackRefused::BytesOver { most: limits.most_bytes }))?;
     let under = |path: &str| if prefix.is_empty() { path.to_owned() } else { format!("{prefix}/{path}") };
-    let (mut files, mut links) = (Vec::with_capacity(view.len()), Vec::new());
+    let (mut files, mut links) = (Vec::with_capacity(view.len().min(4096)), Vec::new());
     for entry in view.entries() {
+        if prefix.len() + usize::from(!prefix.is_empty()) + entry.path.len() > usize::from(limits.most_path) {
+            return Err(refuse(blaze_fetch::PackRefused::PathOver { most: limits.most_path }));
+        }
         if entry.mode == blaze_fetch::Mode::Submodule {
             let commit = entry.submodule_commit().ok_or_else(|| FetchedTreeError::SubmoduleRow { path: under(entry.path) })?;
             links.push((under(entry.path), commit));
@@ -306,7 +324,7 @@ impl core::fmt::Display for TreeFault {
                     "`{}` is inside unpopulated git submodule `{}` at commit {}",
                     path.display(),
                     submodule.display(),
-                    blaze_hex::Hex(&commit[..])
+                    blaze_hex::Hex(commit)
                 )
             }
             Self::Io { path, op, error } => write!(f, "cannot {op} `{}` in the served tree: {error}", path.display()),
@@ -321,8 +339,12 @@ fn missing(error: &std::io::Error) -> bool {
 /// `rel` of the tree at `root`, every link resolved: one `realpath` of an absolute path, held
 /// inside the root by a prefix check against the root resolved once ([`RealRoot`]). A link out
 /// of the tree, or one whose target leaves it, is [`TreeFault::Outside`].
-fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted<TreePlant>) -> Result<Option<(PathBuf, std::fs::Metadata)>, TreeFault> {
+pub(crate) fn disk_node(root: &RealRoot, rel: impl AsRef<Path>, plant: impl blaze_own::planted::Planted<TreePlant>) -> Result<Option<(PathBuf, std::fs::Metadata)>, TreeFault> {
+    let rel = rel.as_ref();
     let fault = |op, error| TreeFault::Io { path: PathBuf::from(rel), op, error };
+    if rel.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return Err(TreeFault::Outside(rel.to_owned()));
+    }
     let real = match std::fs::canonicalize(root.path().join(rel)) {
         Ok(path) => path,
         Err(error) if missing(&error) => return Ok(None),
@@ -334,10 +356,10 @@ fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted
     // blaze's own folder and cargo's tagged build folder are no part of the checkout a script
     // sees (blaze_build_script::served): absent, reached by name or through a link. Without
     // this a run read `.blaze/profile.txt`, which every command rewrites (turso c1851p).
-    if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next())
-        && !served_at_root(root, first.as_encoded_bytes())
-    {
-        return Ok(None);
+    if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next()) {
+        if !served_at_root(root, crate::sandbox::os_bytes(first))? {
+            return Ok(None);
+        }
     }
     let meta = std::fs::metadata(&real).map_err(|error| fault("stat", error))?;
     if !meta.is_file() && !meta.is_dir() {
@@ -349,22 +371,34 @@ fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted
 /// Whether the root entry `name` of the tree at `root` is served (blaze_build_script::served):
 /// for a `target`, its `CACHEDIR.TAG`'s first bytes are read, as many as the signature has, so
 /// every answer under `target` is a function of the tag (tagging it later moves them).
-fn served_at_root(root: &RealRoot, name: &[u8]) -> bool {
+pub(crate) fn served_at_root(root: &RealRoot, name: &[u8]) -> Result<bool, TreeFault> {
     use blaze_build_script::served::{self, CACHEDIR_SIGNATURE, CARGO_TARGET, CACHEDIR_TAG, RootName};
     use std::io::Read as _;
     if served::root_name(name) != RootName::Target {
-        return served::served_at_root(name, None);
+        return Ok(served::served_at_root(name, None));
+    }
+    // Checking the tag is itself a read. Resolve it inside the checkout without
+    // recursing through disk_node (which asks this question for every target path).
+    let tag = Path::new(CARGO_TARGET).join(CACHEDIR_TAG);
+    let fault = |op, error| TreeFault::Io { path: tag.clone(), op, error };
+    let real = match std::fs::canonicalize(root.path().join(&tag)) {
+        Ok(path) => path,
+        Err(error) if missing(&error) => return Ok(served::served_at_root(name, None)),
+        Err(error) => return Err(fault("resolve", error)),
+    };
+    if !real.starts_with(root.path()) {
+        return Err(TreeFault::Outside(tag));
+    }
+    if !std::fs::symlink_metadata(&real).map_err(|error| fault("stat", error))?.is_file() {
+        return Err(fault("read", std::io::Error::new(std::io::ErrorKind::InvalidData, "cache tag is not a regular file")));
     }
     let mut head = [0u8; CACHEDIR_SIGNATURE.len()];
-    let mut len = 0;
-    if let Ok(file) = std::fs::File::open(root.path().join(CARGO_TARGET).join(CACHEDIR_TAG)) {
-        let mut bounded = file.take(head.len() as u64);
-        while let Ok(read @ 1..) = bounded.read(&mut head[len..]) {
-            len += read;
-        }
-        return served::served_at_root(name, Some(&head[..len]));
+    let (mut file, _) = crate::include_reads::open_resolved(&real).map_err(|error| fault("open", error))?;
+    match file.read_exact(&mut head) {
+        Ok(()) => Ok(served::served_at_root(name, Some(&head))),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(served::served_at_root(name, None)),
+        Err(error) => Err(fault("read", error)),
     }
-    served::served_at_root(name, None)
 }
 
 pub const NOT_A_FILE: ContentId = ContentId([0xA1; 32]);
@@ -386,7 +420,7 @@ impl TreeRead {
             (Self::File, Node::Folder(_)) => Some(NOT_A_FILE),
             (Self::Listing, Node::Folder(entries)) => Some(listing_digest(entries)),
             (Self::Listing, Node::File(_)) => Some(NOT_A_FOLDER),
-            (Self::Stat, Node::File(bytes)) => Some(stat_answer(false, bytes.len() as u64)),
+            (Self::Stat, Node::File(bytes)) => Some(stat_answer(false, crate::wire_len(bytes.len()))),
             (Self::Stat, Node::Folder(_)) => Some(stat_answer(true, 0)),
         }
     }
@@ -411,10 +445,11 @@ impl NodeRead {
     }
 
     fn observation(self, found: Option<&Node<'_>>) -> (&'static str, Option<ContentId>) {
-        let (prefix, read) = match (self, found) {
-            (Self::Stat, _) => ("stat:", TreeRead::Stat),
-            (Self::OpenDirectory, _) | (Self::Open, Some(Node::Folder(_))) => ("dir:", TreeRead::Listing),
-            (Self::Open | Self::Bytes, _) => ("file:", TreeRead::File),
+        let (prefix, read) = match self {
+            Self::Stat => ("stat:", TreeRead::Stat),
+            Self::OpenDirectory => ("dir:", TreeRead::Listing),
+            Self::Open if matches!(found, Some(Node::Folder(_))) => ("dir:", TreeRead::Listing),
+            Self::Open | Self::Bytes => ("file:", TreeRead::File),
         };
         (prefix, read.observed(found))
     }
@@ -429,31 +464,38 @@ impl Tree {
         }
     }
 
-    /// Returns `true` when every component from the tree root to `rel` exists and is not a
+    /// Returns `true` only when every component from the tree root to `rel` exists and is not a
     /// symlink (always `true` for in-memory trees). A direct path's content/stat/listing can
     /// only move when the checkout journal reports a change to `rel` or one of its ancestors.
     pub fn is_direct(&self, rel: &str) -> bool {
         match self {
             Tree::Mem { .. } => true,
             Tree::Dir(root) => {
-                if rel.is_empty() {
-                    return true;
-                }
-                if rel.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+                // A tag edit changes visibility without changing the root's stamp
+                // or that of any path below target.
+                if rel.split('/').next() == Some(blaze_build_script::served::CARGO_TARGET)
+                    || (!rel.is_empty() && rel.split('/').any(|part| part.is_empty() || part == "." || part == ".."))
+                {
                     return false;
                 }
                 match disk_node(root, rel, blaze_own::planted::NoPlant) {
-                    Ok(Some((real, _))) => real == root.path().join(rel),
-                    _ => false,
+                    Ok(Some((real, meta))) => {
+                        if real != root.path().join(rel) {
+                            return false;
+                        }
+                        // A listing reports the resolved kind of each link. Its
+                        // target can change independently of the folder stamp.
+                        !meta.is_dir() || std::fs::read_dir(real).map_or(false, |mut entries| entries.all(|entry| {
+                            entry.map_or(false, |entry| {
+                                !(rel.is_empty() && entry.file_name() == blaze_build_script::served::CARGO_TARGET)
+                                    && entry.file_type().map_or(false, |kind| !kind.is_symlink())
+                            })
+                        }))
+                    }
+                    Ok(None) | Err(_) => false,
                 }
             }
         }
-    }
-
-    /// The bytes of the file `rel` of the tree; `None` when it is absent, a folder or a link
-    /// out of the tree.
-    pub fn file(&self, rel: &str) -> Option<Vec<u8>> {
-        self.file_bytes(rel).ok().flatten().map(Cow::into_owned)
     }
 
     fn submodule_covering(&self, rel: &str) -> Option<(&str, [u8; 20])> {
@@ -473,13 +515,15 @@ impl Tree {
                 if meta.is_dir() {
                     return Ok(None);
                 }
-                std::fs::read(path).map(|bytes| Some(Cow::Owned(bytes))).map_err(|error| TreeFault::Io { path: PathBuf::from(rel), op: "read", error })
+                crate::include_reads::open_resolved(&path).and_then(|(file, meta)| read_input(file, &meta))
+                    .map(|bytes| Some(Cow::Owned(bytes)))
+                    .map_err(|error| TreeFault::Io { path: PathBuf::from(rel), op: "read", error })
             }
             Tree::Mem { files, .. } => {
                 if let Some((submodule, commit)) = self.submodule_covering(rel) {
                     return Err(TreeFault::Submodule { path: PathBuf::from(rel), submodule: PathBuf::from(submodule), commit });
                 }
-                Ok(files.binary_search_by(|(path, _)| path.as_str().cmp(rel)).ok().map(|at| Cow::Borrowed(files[at].1.as_slice())))
+                Ok(files.binary_search_by(|(path, _)| path.as_str().cmp(rel)).ok().and_then(|at| files.get(at)).map(|(_, bytes)| Cow::Borrowed(bytes.as_slice())))
             }
         }
     }
@@ -487,49 +531,55 @@ impl Tree {
     /// What `rel` is: its bytes or its entries; `None` when absent. `Err`: a link out of the
     /// tree, or a path inside an unpopulated git submodule.
     pub(crate) fn node(&self, rel: &str) -> Result<Option<Node<'_>>, TreeFault> {
+        if !rel.is_empty() {
+            crate::include_reads::validate(rel).map_err(|error| TreeFault::Io { path: PathBuf::from(rel), op: "validate", error })?;
+        }
         match self {
             Tree::Dir(root) => {
                 let fault = |op, error| TreeFault::Io { path: PathBuf::from(rel), op, error };
                 let Some((real, meta)) = disk_node(root, rel, blaze_own::planted::NoPlant)? else { return Ok(None) };
                 if meta.is_dir() {
                     let dir = std::fs::read_dir(&real).map_err(|error| fault("list", error))?;
-                    let mut entries = dir.map(|entry| {
+                    let mut entries = Vec::new();
+                    for entry in dir {
                         let entry = entry.map_err(|error| fault("list", error))?;
-                        let kind = match std::fs::metadata(entry.path()) {
-                            Ok(meta) if meta.is_dir() => Filetype::Directory,
-                            Ok(_) => Filetype::RegularFile,
-                            Err(error) if missing(&error) => Filetype::RegularFile,
-                            Err(error) => return Err(fault("stat a directory entry of", error)),
+                        let name = entry.file_name();
+                        if real.as_path() == root.path() && !served_at_root(root, crate::sandbox::os_bytes(&name))? {
+                            continue;
+                        }
+                        if entries.len() >= crate::wide(MAX_DIRECTORY_ENTRIES) {
+                            return Err(fault("list", std::io::Error::new(std::io::ErrorKind::InvalidData, format!("directory exceeds {MAX_DIRECTORY_ENTRIES} entries"))));
+                        }
+                        let kind = entry.file_type().map_err(|error| fault("stat a directory entry of", error))?;
+                        let is_dir = if kind.is_symlink() {
+                            let child = Path::new(rel).join(&name);
+                            disk_node(root, child, blaze_own::planted::NoPlant)?.map_or(false, |(_, meta)| meta.is_dir())
+                        } else {
+                            kind.is_dir()
                         };
-                        Ok((entry.file_name().into_encoded_bytes(), kind))
-                    }).collect::<Result<Vec<_>, TreeFault>>()?;
-                    // The root's listing names neither folder `disk_node` serves as absent.
-                    if real.as_path() == root.path() {
-                        entries.retain(|(name, _)| served_at_root(root, name));
+                        entries.push((crate::sandbox::into_os_bytes(name), if is_dir { Filetype::Directory } else { Filetype::RegularFile }));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     return Ok(Some(Node::Folder(entries)));
                 }
-                let bytes = std::fs::read(&real).map_err(|error| fault("read", error))?;
+                let bytes = crate::include_reads::open_resolved(&real).and_then(|(file, meta)| read_input(file, &meta))
+                    .map_err(|error| fault("read", error))?;
                 Ok(Some(Node::File(Cow::Owned(bytes))))
             }
             Tree::Mem { files, submodules, .. } => {
-                if let Some((submodule, commit)) = self.submodule_covering(rel) {
-                    return Err(TreeFault::Submodule { path: PathBuf::from(rel), submodule: PathBuf::from(submodule), commit });
-                }
-                if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(rel)) {
-                    return Ok(Some(Node::File(Cow::Borrowed(&files[at].1))));
+                if let Some(bytes) = self.file_bytes(rel)? {
+                    return Ok(Some(Node::File(bytes)));
                 }
                 let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
                 let start = files.partition_point(|(path, _)| path.as_str() < prefix.as_str());
                 let mut entries: Vec<(Vec<u8>, Filetype)> = Vec::new();
-                for (path, _) in files[start..].iter().take_while(|(path, _)| path.starts_with(&prefix)) {
-                    let below = &path[prefix.len()..];
+                for (path, _) in files.iter().skip(start) {
+                    let Some(below) = path.strip_prefix(prefix.as_str()) else { break };
                     let (name, filetype) = match below.split_once('/') {
                         Some((name, _)) => (name, Filetype::Directory),
                         None => (below, Filetype::RegularFile),
                     };
-                    if entries.last().is_none_or(|(last, _)| last.as_slice() != name.as_bytes()) {
+                    if entries.last().map_or(true, |(last, _)| last.as_slice() != name.as_bytes()) {
                         entries.push((name.as_bytes().to_vec(), filetype));
                     }
                 }
@@ -599,6 +649,25 @@ pub fn owned_env(env: &blaze_build_script::Env<'_>, alloc: blaze_own::Alloc<'_>)
     run.vars.iter().map(|(name, value)| (name.as_str().to_owned(), value.as_str().to_owned())).collect()
 }
 
+impl ScriptRoot {
+    /// Resolve a Git working directory without accepting parent traversal.
+    pub(crate) fn git_folder(&self, cwd: &str) -> Option<String> {
+        if cwd.is_empty() || cwd.contains('\0') {
+            return None;
+        }
+        let seen = self.seen();
+        let joined;
+        let absolute = if cwd.starts_with('/') {
+            cwd
+        } else {
+            joined = format!("{seen}/{cwd}");
+            &joined
+        };
+        let rel = seen.in_tree(absolute)?;
+        normalized_path(rel)
+    }
+}
+
 impl Script {
     /// `OUT_DIR`, from the environment.
     pub fn out_dir(&self) -> &str {
@@ -645,57 +714,58 @@ pub enum SpawnRefusal {
     /// A try-compile no row of the table answers: its key, arguments and snippet, so the row
     /// can be written (with its reason) from this, and the target its key was made for (a
     /// macro-side run asks for wasm32-wasip1: a row of another target never answers it).
-    CannotAnswerYet { key: ContentId, args: Vec<String>, snippet: String, target: String },
+    CannotAnswerYet { key: ContentId, args: Arc<[String]>, snippet: String, target: String },
     /// `rustc` asked something that is neither a version nor a compile (`--print`), or a
     /// compile whose input file is not in the script's view.
-    RustcArgs { args: Vec<String> },
+    RustcArgs { args: Arc<[String]> },
     /// `rustc` with a line blaze's reader of a probe refuses (`probe_ask::classify`): the
     /// argument at `at` (the line's end for a missing input) and why.
-    RustcLine { args: Vec<String>, at: usize, why: probe_ask::Why },
+    RustcLine { args: Arc<[String]>, at: usize, why: probe_ask::Why },
     /// With the probe checker on (script_probes.rs): a `rustc` line blaze's checker does not
     /// take (`probe_check::read_line`, `probe_check::probe`): the argument at `at` and why.
-    ProbeLine { args: Vec<String>, at: usize, why: blaze_build_script::probe_check::Why },
+    ProbeLine { args: Arc<[String]>, at: usize, why: blaze_build_script::probe_check::Why },
     /// With the probe checker on: the checker cannot say (D193 point 5: a body not taken to its
     /// end, a sysroot it lacks, ...): the question's key and the stop's words. Never an exit.
-    ProbeUnknown { key: ContentId, args: Vec<String>, why: String },
+    ProbeUnknown { key: ContentId, args: Arc<[String]>, why: String },
     /// With the probe checker on: the probe records refused a read or a write, or a record
     /// under the key is not an answer: the key and the stop's words.
-    ProbeRecords { key: ContentId, args: Vec<String>, why: String },
+    ProbeRecords { key: ContentId, args: Arc<[String]>, why: String },
     /// A program the sandbox does not run (a shell command, a tool in a build, ...).
-    Program { program: String, args: Vec<String> },
+    Program { program: String, args: Arc<[String]> },
     /// A `git` question blaze does not answer from the checkout (D53): the command after `git`.
     Git { command: String, why: git::Refused },
     /// The spawn request is not the shim's encoding.
     Malformed(Malformed),
     /// A program that runs only in the deterministic sandbox, which is off here (D92, D94).
-    NoSandbox { program: String, args: Vec<String>, why: blaze_spawn::NoSandbox },
+    NoSandbox { program: String, args: Arc<[String]>, why: blaze_spawn::NoSandbox },
     /// The executor refused the spawn: its refusal's Display.
     Executor(String),
     /// A derived fact (pkg-config, `sw_vers`, a compiler's identity) not answered: why.
-    Fact { program: String, args: Vec<String>, why: String },
+    Fact { program: String, args: Arc<[String]>, why: String },
     /// A spawn for the executor from a script whose workspace is a folder on disk, whose
     /// digest the request's read grant needs and the router does not compute.
-    TreeOnDisk { program: String, args: Vec<String> },
+    TreeOnDisk { program: String, args: Arc<[String]> },
     /// A child's output sent somewhere the router does not take (a file, mode 3).
     Mode { program: String, stream: &'static str, mode: u8 },
     /// A spawn of a program the machine does not have (spawn_route.rs `program_found`, D192)
     /// that arrived without the shim's `found` question: the module was built with a process
     /// shim that cannot return `NotFound`, so it is not given an answer it would misread.
-    NotFoundUnasked { program: String, args: Vec<String> },
+    NotFoundUnasked { program: String, args: Arc<[String]> },
     /// The host has no pinned base tool set to look a spawned program up in.
     NoToolSet(crate::spawn_route::NoToolSet),
-    /// The memory frame one spawn's answer is made in could not be had (`blaze_mem::Frame::new`):
-    /// the program and the frame's error.
-    NoFrame { program: String, why: String },
+    /// The frame for decoding the request and preparing its answer was unavailable.
+    NoFrame(String),
 }
 
 /// How a spawn request is not the shim's encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Malformed {
-    /// It ends at this byte inside a field.
-    EndsAt(usize),
-    /// This field is not UTF-8.
-    NotUtf8(&'static str),
+    /// Preserve both the field and the cursor's byte offset and cause.
+    Field { name: &'static str, error: blaze_format::cursor::Error },
+    /// The standalone program lookup has no request frame.
+    ProgramUtf8(core::str::Utf8Error),
+    /// The named field has no such encoding.
+    Invalid(&'static str),
     /// More arguments than the shim ever sends.
     Arguments(u32),
     /// An empty argv: no program.
@@ -705,8 +775,9 @@ pub enum Malformed {
 impl core::fmt::Display for Malformed {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Malformed::EndsAt(at) => write!(f, "it ends at byte {at}"),
-            Malformed::NotUtf8(what) => write!(f, "{what} is not UTF-8"),
+            Malformed::Field { name, error } => write!(f, "{name}: {error}"),
+            Malformed::ProgramUtf8(error) => write!(f, "the program is not UTF-8: {error}"),
+            Malformed::Invalid(field) => write!(f, "invalid {field}"),
             Malformed::Arguments(n) => write!(f, "{n} arguments"),
             Malformed::NoProgram => f.write_str("no program"),
         }
@@ -722,7 +793,7 @@ impl core::fmt::Display for SpawnRefusal {
                     f,
                     "asked the compiler `rustc {}` about a snippet blaze cannot answer yet for the target `{target}` (probe {:02x?}, first line {first:?}): no row of the pinned table for `{target}` answers it",
                     args.join(" "),
-                    &key.0[..8]
+                    key.0.get(..8).unwrap_or(&key.0)
                 )
             }
             SpawnRefusal::RustcArgs { args } => write!(f, "asked the compiler `rustc {}`, which blaze does not answer", args.join(" ")),
@@ -734,8 +805,8 @@ impl core::fmt::Display for SpawnRefusal {
                 Some(arg) => write!(f, "asked the compiler `rustc {}`: its argument {at}, `{arg}`, is refused: {why}", args.join(" ")),
                 None => write!(f, "asked the compiler `rustc {}`, which is refused: {why}", args.join(" ")),
             },
-            SpawnRefusal::ProbeUnknown { key, args, why } => write!(f, "asked the compiler `rustc {}` (probe {:02x?}): {why}", args.join(" "), &key.0[..8]),
-            SpawnRefusal::ProbeRecords { key, args, why } => write!(f, "asked the compiler `rustc {}` (probe {:02x?}): {why}", args.join(" "), &key.0[..8]),
+            SpawnRefusal::ProbeUnknown { key, args, why } => write!(f, "asked the compiler `rustc {}` (probe {:02x?}): {why}", args.join(" "), key.0.get(..8).unwrap_or(&key.0)),
+            SpawnRefusal::ProbeRecords { key, args, why } => write!(f, "asked the compiler `rustc {}` (probe {:02x?}): {why}", args.join(" "), key.0.get(..8).unwrap_or(&key.0)),
             SpawnRefusal::Program { program, args } => write!(f, "spawned `{program} {}`, a program a build script may not run", args.join(" ")),
             SpawnRefusal::Git { command, why } => write!(f, "asked `git {command}`, which blaze does not answer from the checkout: {why}"),
             SpawnRefusal::Malformed(why) => write!(f, "made a spawn request blaze cannot read: {why}"),
@@ -758,7 +829,7 @@ impl core::fmt::Display for SpawnRefusal {
                 args.join(" ")
             ),
             SpawnRefusal::NoToolSet(why) => write!(f, "{why}"),
-            SpawnRefusal::NoFrame { program, why } => write!(f, "spawned `{program}`: no memory frame for its answer: {why}"),
+            SpawnRefusal::NoFrame(why) => write!(f, "no memory frame for the spawn request: {why}"),
         }
     }
 }
@@ -810,7 +881,7 @@ impl core::ops::Deref for OutDir {
 
 /// One `OUT_DIR` state a deferred request saw: each entry's name and, for a file, its digest
 /// (blaze-build-script outputs.rs `snap_digest`).
-pub(crate) type OutState = Vec<(String, Option<[u8; 32]>)>;
+pub(crate) type OutState = GuardedVec<'static, (String, Option<[u8; 32]>)>;
 
 /// One run's sandbox.
 pub struct ScriptSandbox {
@@ -823,19 +894,20 @@ pub struct ScriptSandbox {
     pub(crate) stderr: Vec<u8>,
     environ: Vec<u8>,
     pub(crate) reads: Vec<Read>,
+    read_index: BTreeMap<String, usize>,
     pub(crate) refused: Option<Refusal>,
     /// `proc_exit`'s code, when it exited.
     pub(crate) exit: Option<u32>,
     /// The C requests deferred, each argv joined by NUL, with the `OUT_DIR` state it saw (an
     /// index of `c_states`).
-    pub(crate) c_requests: Vec<(String, u32)>,
+    pub(crate) c_requests: GuardedVec<'static, (String, u32)>,
     /// Each deferred process-tree request (c_tasks.rs `is_tree`: `sh configure`, `make`): its
     /// index in `c_requests`, the guest folder it was spawned in, and the environment the
     /// child was given (spawn_route.rs `child_env`, sorted by name, each name once).
-    pub(crate) c_trees: Vec<(u32, String, Vec<(String, String)>)>,
+    pub(crate) c_trees: GuardedVec<'static, (u32, String, GuardedVec<'static, (String, String)>)>,
     /// The `OUT_DIR` states the deferred requests saw, and the bytes of their files by digest
     /// (blaze-build-script outputs.rs, THE C INPUTS).
-    pub(crate) c_states: Vec<OutState>,
+    pub(crate) c_states: crate::guarded::Guarded<'static, blaze_own::cap::Vec<OutState>>,
     pub(crate) c_held: BTreeMap<[u8; 32], Vec<u8>>,
     c_held_bytes: u64,
     /// `OUT_DIR`'s edit count when the last state was taken, and that state.
@@ -850,7 +922,7 @@ fn listing_digest(entries: &[(Vec<u8>, Filetype)]) -> ContentId {
 }
 
 fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
-    let mut bytes = vec![filetype as u8];
+    let mut bytes = vec![filetype.byte()];
     bytes.extend_from_slice(&size.to_le_bytes());
     file_answer(&bytes)
 }
@@ -859,8 +931,10 @@ fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
 /// sweep computes for the same path (blaze-cli engine_script_reads.rs), so one cell holds one
 /// digest whoever made it (rule 21).
 pub fn file_answer(bytes: &[u8]) -> ContentId {
-    ContentId::of("blaze build-script read", bytes)
+    ContentId::of(READ_DOMAIN, bytes)
 }
+
+pub(crate) const READ_DOMAIN: &str = "blaze build-script read";
 
 /// The answer a run records for a `stat:` read: a folder's is its kind alone (the [`Filestat`]
 /// handed out says size 0 and no time, inode or count, so nothing inside it is observed); a
@@ -876,10 +950,10 @@ pub fn stat_answer(is_dir: bool, size: u64) -> ContentId {
 /// whether it is a folder through any link), in name order: [`listing_digest`]'s bytes, one
 /// level, each entry not a folder counted a regular file as [`Tree::node`] lists it.
 pub fn listing_answer<'e>(entries: impl IntoIterator<Item = (&'e [u8], bool)>) -> ContentId {
-    let mut names = blaze_ids::Hasher::new("blaze build-script read");
+    let mut names = blaze_ids::Hasher::new(READ_DOMAIN);
     for (name, is_dir) in entries {
         let kind = if is_dir { Filetype::Directory } else { Filetype::RegularFile };
-        names.update(name).update(&[0, kind as u8]);
+        names.update(name).update(&[0, kind.byte()]);
     }
     names.finish()
 }
@@ -892,6 +966,18 @@ pub struct UnknownSubject(pub String);
 pub fn answer_now(tree: &Tree, subject: &str) -> Result<Option<ContentId>, UnknownSubject> {
     let unknown = || UnknownSubject(subject.to_owned());
     let (kind, rel) = subject.split_once(':').ok_or_else(unknown)?;
+    let scratch = || blaze_mem::Frame::new(blaze_mem::Tag::Other)
+        .map_err(|error| UnknownSubject(format!("{subject}: cannot allocate read scratch: {error}")));
+    if kind == "direct" {
+        let Tree::Dir(root) = tree else { return Err(unknown()) };
+        let source = crate::include_reads::open_root(root.path())
+            .map_err(|error| UnknownSubject(format!("{subject}: cannot open {}: {error}", root.path().display())))?;
+        let frame = scratch()?;
+        let erased = blaze_own::Erased::new(&frame);
+        return crate::script::direct_answer(root, &source, rel, READS_CAP, erased.handle(), |_| {})
+            .map(|(digest, _)| Some(digest))
+            .map_err(|why| UnknownSubject(format!("{subject}: {why:?}")));
+    }
     if matches!(kind, "git" | "git-scope") {
         let (folder, command) = match kind {
             "git" => {
@@ -900,11 +986,16 @@ pub fn answer_now(tree: &Tree, subject: &str) -> Result<Option<ContentId>, Unkno
             }
             _ => (rel, None),
         };
-        let words: Vec<&str> = command.into_iter().flat_map(|words| words.split(' ')).collect();
-        let scratch = blaze_own::Erased::new(words.allocator());
+        let frame = scratch()?;
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut words = GuardedVec::new_in(alloc);
+        words.extend_from_iter(command.into_iter().flat_map(|words| words.split(' ')));
         return Ok(match command {
-            Some(_) => git_answer(tree, folder, &words, scratch.handle()).ok(),
-            None => Some(scope_answer(status_scope(tree, folder, scratch.handle()))),
+            // A previously answered Git question can become unanswerable (e.g. HEAD
+            // disappeared). Absence invalidates the cached answer and reruns the script.
+            Some(_) => git_answer(tree, folder, &words, alloc).ok(),
+            None => Some(scope_answer(status_scope(tree, folder, alloc))),
         });
     }
     let op = match kind {
@@ -931,23 +1022,34 @@ enum Place {
     Ancestor(Vec<(Vec<u8>, Filetype)>),
 }
 
-/// `a/./b/../c` from `/`, as parts; `None` when it climbs above `/`.
-fn parts(path: &str) -> Option<Vec<&str>> {
-    let mut parts: Vec<&str> = Vec::new();
+/// Normalize guest separators and parents before mount selection. Reject host
+/// prefixes and controls even in components removed by a later parent.
+pub(crate) fn normalized_path(path: &str) -> Option<String> {
+    let mut normalized = String::new();
     for part in path.split('/') {
         match part {
             "" | "." => {}
+            ".." if normalized.is_empty() => return None,
             ".." => {
-                parts.pop()?;
+                normalized.truncate(normalized.rfind('/').unwrap_or(0));
             }
-            part => parts.push(part),
+            part => {
+                if !blaze_expand::is_root_relative(part) {
+                    return None;
+                }
+                if !normalized.is_empty() {
+                    normalized.push('/');
+                }
+                normalized.push_str(part);
+            }
         }
     }
-    Some(parts)
+    Some(normalized)
 }
 
 impl ScriptSandbox {
     pub fn new(script: Arc<Script>) -> ScriptSandbox {
+        let alloc = Alloc::global();
         let mut environ = Vec::new();
         for (name, value) in &script.env {
             environ.extend_from_slice(name.as_bytes());
@@ -965,11 +1067,12 @@ impl ScriptSandbox {
             stderr: Vec::new(),
             environ,
             reads: Vec::new(),
+            read_index: BTreeMap::new(),
             refused: None,
             exit: None,
-            c_requests: Vec::new(),
-            c_trees: Vec::new(),
-            c_states: Vec::new(),
+            c_requests: GuardedVec::new_in(alloc),
+            c_trees: GuardedVec::new_in(alloc),
+            c_states: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             c_held: BTreeMap::new(),
             c_held_bytes: 0,
             c_snapped: None,
@@ -994,13 +1097,13 @@ impl ScriptSandbox {
     /// The bytes held are capped at `OUT_DIR`'s own byte limit (rule 18): past it the script
     /// is refused by name.
     pub(crate) fn snap_out(&mut self) -> Result<u32, Stop> {
-        if let Some((edits, state)) = self.c_snapped
-            && edits == self.out.edits()
-        {
-            return Ok(state);
+        if let Some((edits, state)) = self.c_snapped {
+            if edits == self.out.edits() {
+                return Ok(state);
+            }
         }
         let limit = self.script.limits.out_dir_bytes;
-        let mut entries: OutState = Vec::with_capacity(self.out.len());
+        let mut entries = GuardedVec::with_capacity_in(self.out.len(), self.c_states.1);
         let mut over = None;
         for (name, bytes) in self.out.iter() {
             if name.is_empty() {
@@ -1011,11 +1114,11 @@ impl ScriptSandbox {
                 Some(bytes) => {
                     let digest = blaze_build_script::outputs::snap_digest(bytes);
                     if !self.c_held.contains_key(&digest) {
-                        self.c_held_bytes += bytes.len() as u64;
-                        if self.c_held_bytes > limit {
+                        let Some(next) = self.c_held_bytes.checked_add(crate::wire_len(bytes.len())).filter(|n| *n <= limit) else {
                             over = Some(name.as_str());
                             break;
-                        }
+                        };
+                        self.c_held_bytes = next;
                         self.c_held.insert(digest, bytes.clone());
                     }
                     entries.push((name.clone(), Some(digest)));
@@ -1028,14 +1131,15 @@ impl ScriptSandbox {
             );
             return Err(self.refuse(Refusal::OutDir(msg)));
         }
-        let state = match self.c_states.last() {
-            Some(last) if *last == entries => self.c_states.len() - 1,
-            _ => {
-                self.c_states.push(entries);
-                self.c_states.len() - 1
+        let state = match self.c_states.0.last() {
+            Some(last) if *last == entries => self.c_states.0.len() - 1,
+            Some(_) | None => {
+                let state = self.c_states.0.len();
+                with alloc = self.c_states.1 { self.c_states.0.push(entries); }
+                state
             }
         };
-        let state = u32::try_from(state).expect("snap_out: fewer states than spawns, and spawns are counted in u32");
+        let state = u32::try_from(state).map_err(|_| self.refuse(Refusal::OutDir("too many deferred OUT_DIR snapshots".into())))?;
         self.c_snapped = Some((self.out.edits(), state));
         Ok(state)
     }
@@ -1044,20 +1148,21 @@ impl ScriptSandbox {
         if self.reads.len() > READS_CAP {
             return; // the overflow witness already refuses this whole run
         }
-        if let Some(previous) = self.reads.iter().find(|it| it.subject == subject) {
-            if previous.digest == digest {
+        if let Some(&index) = self.read_index.get(&subject) {
+            if matches!(self.reads.get(index), Some(read) if read.digest == digest) {
                 return;
             }
             // Both answers contributed to one run. A single cell can never
             // prove both. Keep the conflicting subject for the engine's note.
             subject.insert_str(0, "changed-during-run:");
-            if self.reads.iter().any(|it| it.subject == subject) {
+            if self.read_index.contains_key(&subject) {
                 return;
             }
         }
         if self.reads.len() == READS_CAP {
             subject.insert_str(0, "read-limit:");
         }
+        self.read_index.insert(subject.clone(), self.reads.len());
         self.reads.push(Read { subject, digest });
     }
 
@@ -1079,26 +1184,31 @@ impl ScriptSandbox {
 
     /// Where `path` (from `/`, as wasi-libc passes it to the root's descriptor) is.
     fn place(&mut self, path: &[u8]) -> Result<Place, Stop> {
-        let Ok(text) = core::str::from_utf8(path) else {
-            return Err(self.refuse(Refusal::Path(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path)))));
+        let text = core::str::from_utf8(path).map_err(|error| {
+            self.refuse(Refusal::Path(format!("named the path {:?}, which is not UTF-8: {error}", String::from_utf8_lossy(path))))
+        })?;
+        let Some(normalized) = normalized_path(text) else {
+            return Err(self.refuse(Refusal::Path(format!("path {text:?} climbs above the root or contains a forbidden character"))));
         };
-        let Some(parts) = parts(text) else {
-            return Err(self.refuse(Refusal::Path(format!("named /{text}, which climbs above the root"))));
-        };
+        let mut parts = GuardedVec::new_in(self.c_states.1);
+        parts.extend_from_iter(normalized.split('/').filter(|part| !part.is_empty()));
         let mount = self.script.root.seen().mount();
-        if parts.first().is_some_and(|first| mount.strip_prefix('/') == Some(*first)) {
-            return Ok(Place::Work(parts[1..].join("/")));
+        if let Some((first, rest)) = parts.split_first() {
+            if mount.strip_prefix('/') == Some(*first) {
+                return Ok(Place::Work(rest.join("/")));
+            }
         }
         let out_dir = self.script.out_dir().to_owned();
-        let out: Vec<&str> = out_dir.split('/').filter(|it| !it.is_empty()).collect();
-        if parts.len() >= out.len() && parts[..out.len()] == out[..] {
-            return Ok(Place::Out(parts[out.len()..].join("/")));
+        let mut out = GuardedVec::new_in(self.c_states.1);
+        out.extend_from_iter(out_dir.split('/').filter(|it| !it.is_empty()));
+        if let Some(rest) = parts.strip_prefix(out.as_slice()) {
+            return Ok(Place::Out(rest.join("/")));
         }
         if let Some(place) = self.script.deps.place(&parts, &out) {
             return Ok(place);
         }
-        if parts.len() < out.len() && out[..parts.len()] == parts[..] {
-            return Ok(Place::Above(out[parts.len()].as_bytes().to_vec()));
+        if let Some(child) = out.strip_prefix(parts.as_slice()).and_then(|rest| rest.first()) {
+            return Ok(Place::Above(child.as_bytes().to_vec()));
         }
         Err(self.refuse(Refusal::Path(format!("named /{}, outside {mount} and OUT_DIR ({out_dir})", parts.join("/")))))
     }
@@ -1110,30 +1220,20 @@ impl ScriptSandbox {
         if at == ROOT_FD {
             return Ok(path.to_vec());
         }
-        let opened = at.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(at as usize)).and_then(Option::as_ref);
+        let opened = at.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(crate::wide(at))).and_then(Option::as_ref);
         match opened {
             Some(Opened::Ro { entries: Some(_), folder, .. }) => {
-                let mut joined = Vec::with_capacity(folder.len() + 1 + path.len());
+                let len = folder.len().checked_add(1).and_then(|n| n.checked_add(path.len())).ok_or(Errno::OVERFLOW)?;
+                let mut joined = Vec::new();
+                joined.try_reserve_exact(len).map_err(|_| Errno::NOMEM)?;
                 joined.extend_from_slice(folder);
                 joined.push(b'/');
                 joined.extend_from_slice(path);
                 Ok(joined)
             }
-            Some(_) => Err(Errno::NOTDIR),
+            Some(Opened::Ro { entries: None, .. } | Opened::Out { .. }) => Err(Errno::NOTDIR),
             None => Err(Errno::BADF),
         }
-    }
-
-    fn slot(&mut self, opened: Opened) -> u32 {
-        let slot = match self.opened.iter().position(Option::is_none) {
-            Some(slot) => slot,
-            None => {
-                self.opened.push(None);
-                self.opened.len() - 1
-            }
-        };
-        self.opened[slot] = Some(opened);
-        ROOT_FD + 1 + slot as u32
     }
 
     /// `OUT_DIR`'s entries under `dir`, sorted.
@@ -1141,8 +1241,11 @@ impl ScriptSandbox {
         let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
         self.out
             .iter()
-            .filter(|(path, _)| !path.is_empty() && path.starts_with(&prefix) && !path[prefix.len()..].contains('/'))
-            .map(|(path, bytes)| (path[prefix.len()..].as_bytes().to_vec(), if bytes.is_some() { Filetype::RegularFile } else { Filetype::Directory }))
+            .filter_map(|(path, bytes)| {
+                let name = path.strip_prefix(prefix.as_str())?;
+                if path.is_empty() || name.contains('/') { return None; }
+                Some((name.as_bytes().to_vec(), if bytes.is_some() { Filetype::RegularFile } else { Filetype::Directory }))
+            })
             .collect()
     }
 
@@ -1181,6 +1284,10 @@ impl ScriptSandbox {
         }
     }
 
+    pub(crate) fn out_file_open(&self, rel: &str) -> bool {
+        self.opened.iter().flatten().any(|fd| matches!(fd, Opened::Out { path, .. } if path == rel))
+    }
+
     /// `path_unlink_file` (`dir: false`) and `path_remove_directory` (`dir: true`).
     pub fn remove(&mut self, at: u32, path: &[u8], dir: bool) -> Answer<()> {
         let path = match self.from(at, path) {
@@ -1193,31 +1300,48 @@ impl ScriptSandbox {
                 Some(Some(_)) if dir => Ok(Err(Errno::NOTDIR)),
                 Some(None) if !dir => Ok(Err(Errno::ISDIR)),
                 Some(None) if !self.out_listing(&rel).is_empty() => Ok(Err(Errno::NOTEMPTY)),
+                Some(Some(_)) if self.out_file_open(&rel) => Ok(Err(Errno::NOTSUP)),
                 Some(_) => {
                     if let Some(Some(bytes)) = self.out.edit().remove(&rel) {
-                        self.out_bytes -= bytes.len() as u64;
+                        self.out_bytes -= crate::wire_len(bytes.len());
                     }
                     Ok(Ok(()))
                 }
             },
             Place::Work(rel) => Err(self.work_write(&rel)),
             Place::Dep { mount, rel } => Err(self.dep_write(mount, &rel)),
-            _ => Ok(Err(Errno::PERM)),
+            Place::Out(_) | Place::Above(_) | Place::Ancestor(_) => Ok(Err(Errno::PERM)),
         }
     }
 
     /// `path_rename`, within `OUT_DIR`.
     pub fn rename(&mut self, at: u32, from: &[u8], to_at: u32, to: &[u8]) -> Answer<()> {
-        let (from, to) = match (self.from(at, from), self.from(to_at, to)) {
-            (Ok(from), Ok(to)) => (from, to),
-            (Err(errno), _) | (_, Err(errno)) => return Ok(Err(errno)),
+        let from = match self.from(at, from) {
+            Ok(path) => path,
+            Err(errno) => return Ok(Err(errno)),
         };
-        let (from, to) = match (self.place(&from)?, self.place(&to)?) {
-            (Place::Out(from), Place::Out(to)) if !from.is_empty() && !to.is_empty() => (from, to),
-            (Place::Work(rel), _) | (_, Place::Work(rel)) => return Err(self.work_write(&rel)),
-            (Place::Dep { mount, rel }, _) | (_, Place::Dep { mount, rel }) => return Err(self.dep_write(mount, &rel)),
-            _ => return Ok(Err(Errno::PERM)),
+        let to = match self.from(to_at, to) {
+            Ok(path) => path,
+            Err(errno) => return Ok(Err(errno)),
         };
+        let (from, to) = (self.place(&from)?, self.place(&to)?);
+        // A workspace write takes precedence over a dependency write at either end.
+        for place in [&from, &to] {
+            if let Place::Work(rel) = place {
+                return Err(self.work_write(rel));
+            }
+        }
+        for place in [&from, &to] {
+            if let Place::Dep { mount, rel } = place {
+                return Err(self.dep_write(*mount, rel));
+            }
+        }
+        let (Place::Out(from), Place::Out(to)) = (from, to) else {
+            return Ok(Err(Errno::PERM));
+        };
+        if from.is_empty() || to.is_empty() {
+            return Ok(Err(Errno::PERM));
+        }
         let Some(Some(_)) = self.out.get(&from) else {
             // A folder is not renamed: no script of tempo's renames one.
             return Ok(Err(if self.out.contains_key(&from) { Errno::NOTSUP } else { Errno::NOENT }));
@@ -1225,9 +1349,24 @@ impl ScriptSandbox {
         if !self.out_parent_exists(&to) || matches!(self.out.get(&to), Some(None)) {
             return Ok(Err(Errno::NOENT));
         }
-        let bytes = self.out.edit().remove(&from).flatten().unwrap_or_default();
+        if from == to {
+            return Ok(Ok(()));
+        }
+        // OUT_DIR handles identify files by path. Never retarget a descriptor of
+        // the replaced file to the incoming file.
+        if self.out_file_open(&to) {
+            return Ok(Err(Errno::NOTSUP));
+        }
+        let Some(Some(bytes)) = self.out.edit().remove(&from) else { return Ok(Err(Errno::NOENT)) };
+        for fd in self.opened.iter_mut().flatten() {
+            if let Opened::Out { path, .. } = fd {
+                if *path == from {
+                    path.clone_from(&to);
+                }
+            }
+        }
         if let Some(Some(old)) = self.out.edit().insert(to, Some(bytes)) {
-            self.out_bytes -= old.len() as u64;
+            self.out_bytes -= crate::wire_len(old.len());
         }
         Ok(Ok(()))
     }
@@ -1236,21 +1375,23 @@ impl ScriptSandbox {
     pub fn set_size(&mut self, fd: u32, size: u64) -> Answer<()> {
         let path = match vfs::opened(&mut self.opened, fd) {
             Some(Opened::Out { path, write: true, .. }) => path.clone(),
-            Some(_) => return Ok(Err(Errno::BADF)),
-            None => return Ok(Err(Errno::BADF)),
+            Some(Opened::Out { write: false, .. } | Opened::Ro { .. }) | None => return Ok(Err(Errno::BADF)),
         };
-        let now = self.out.get(&path).and_then(|it| it.as_ref()).map_or(0, |b| b.len() as u64);
+        let Some(Some(file)) = self.out.get(&path) else { return Ok(Err(Errno::BADF)) };
+        let now = crate::wire_len(file.len());
+        if isize::try_from(size).is_err() { return Ok(Err(Errno::FBIG)); }
+        let Ok(new_len) = usize::try_from(size) else { return Ok(Err(Errno::FBIG)) };
         self.grow(size.saturating_sub(now))?;
         if let Some(Some(bytes)) = self.out.edit().get_mut(&path) {
-            bytes.resize(size as usize, 0);
+            bytes.resize(new_len, 0);
         }
-        self.out_bytes = self.out_bytes - now.min(self.out_bytes) + size.min(now) + size.saturating_sub(now);
+        self.out_bytes = self.out_bytes - now + size;
         Ok(Ok(()))
     }
 
     pub(crate) fn count_file(&mut self, rel: &str) -> Result<(), Stop> {
         let limit = self.script.limits.out_dir_files;
-        if self.out.len() > limit as usize {
+        if self.out.len() > crate::wide(limit) {
             return Err(self.refuse(Refusal::OutDir(format!("made {rel} in OUT_DIR, past its limit of {limit} files and folders"))));
         }
         Ok(())
@@ -1259,7 +1400,7 @@ impl ScriptSandbox {
     /// Admits `more` bytes into `OUT_DIR`.
     pub(crate) fn grow(&mut self, more: u64) -> Result<(), Stop> {
         let limit = self.script.limits.out_dir_bytes;
-        if self.out_bytes.saturating_add(more) > limit {
+        if self.out_bytes.checked_add(more).map_or(true, |total| total > limit) {
             return Err(self.refuse(Refusal::OutDir(format!("wrote more than {limit} bytes into OUT_DIR"))));
         }
         Ok(())
@@ -1267,17 +1408,17 @@ impl ScriptSandbox {
 
     pub(crate) fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), Stop> {
         let limits = self.script.limits;
-        if self.stdout.len() as u64 + bytes.len() as u64 > limits.output {
+        if self.stdout.len().checked_add(bytes.len()).map_or(true, |n| isize::try_from(n).is_err() || crate::wire_len(n) > limits.output) {
             return Err(self.refuse(Refusal::Output(format!("printed more than {} bytes", limits.output))));
         }
         for &byte in bytes {
             if byte == b'\n' {
                 self.line = 0;
             } else {
-                self.line += 1;
-                if self.line > limits.line {
+                if self.line >= limits.line {
                     return Err(self.refuse(Refusal::Output(format!("printed a line longer than {} bytes", limits.line))));
                 }
+                self.line += 1;
             }
         }
         self.stdout.extend_from_slice(bytes);
@@ -1286,7 +1427,13 @@ impl ScriptSandbox {
 
     /// A file's bytes for a spawn's snippet: `path` as the script named it, from `cwd`.
     pub(crate) fn snippet_file(&mut self, cwd: &str, path: &str) -> Result<Option<Vec<u8>>, Stop> {
-        let full = if path.starts_with('/') { path.to_owned() } else { format!("{cwd}/{path}") };
+        let full = if path.starts_with('/') {
+            path.to_owned()
+        } else if cwd.starts_with('/') {
+            format!("{cwd}/{path}")
+        } else {
+            format!("{}/{cwd}/{path}", self.script.cwd())
+        };
         Ok(match self.place(full.as_bytes())? {
             Place::Out(rel) => self.out.get(&rel).cloned().flatten(),
             Place::Work(rel) => {
@@ -1298,7 +1445,7 @@ impl ScriptSandbox {
                 self.record_node(rel, NodeRead::Bytes, found.as_ref());
                 match found {
                     Some(Node::File(bytes)) => Some(bytes.into_owned()),
-                    _ => None,
+                    Some(Node::Folder(_)) | None => None,
                 }
             }
             Place::Dep { mount, rel } => self.dep_file(mount, rel)?,
@@ -1330,9 +1477,8 @@ impl ScriptSandbox {
     /// recorded with its answer, so a later list that holds the program reruns the script
     /// (rule 21; fact_pins.rs `fact_now` answers it again).
     pub fn found(&mut self, program: &[u8]) -> Result<bool, Stop> {
-        let Ok(program) = core::str::from_utf8(program) else {
-            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::NotUtf8("the program")))));
-        };
+        let program = core::str::from_utf8(program)
+            .map_err(|error| self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::ProgramUtf8(error)))))?;
         let found = self.look_up(program)?;
         if !found {
             let subject = crate::spawn_route::absent_subject(&self.script.host, program);
@@ -1346,70 +1492,64 @@ impl ScriptSandbox {
     /// exit code and the two outputs, or the stop of the script.
     pub fn spawn(&mut self, request: &[u8]) -> Result<(), Stop> {
         self.spawns += 1;
-        let spawned = match crate::spawn_route::decode_full(request) {
-            Ok(spawned) => spawned,
-            Err(why) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(why)))),
-        };
-        let Some((program, args)) = spawned.argv.split_first() else {
-            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::NoProgram))));
-        };
-        let args_text: Vec<&str> = args.iter().map(String::as_str).collect();
-        let owned = || args.to_vec();
-        // An answer's text (a version line, a rejection's stderr) is made in a frame of this
-        // spawn and copied into the reply before it ends.
-        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
-            Ok(frame) => frame,
-            Err(e) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoFrame { program: program.clone(), why: format!("{e}") }))),
-        };
+        // The request lends its text and stdin. Only the argument and environment
+        // tables and the answer need storage for the duration of this spawn.
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other)
+            .map_err(|error| self.refuse(Refusal::Spawn(SpawnRefusal::NoFrame(error.to_string()))))?;
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
+        let spawned = crate::spawn_route::decode_full(request, alloc)
+            .map_err(|why| self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(why))))?;
+        let Some((&program, args)) = spawned.argv.split_first() else {
+            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::NoProgram))));
+        };
         let name = program.rsplit('/').next().unwrap_or(program);
         let found = self.look_up(program)?;
-        let routed = crate::spawn_route::route_with_stdin(
+        let routed = crate::spawn_route::route_with_stdin_in(
             program,
-            &args_text,
+            args,
             !spawned.stdin.is_empty(),
             self.script.c_mode,
             found,
             self.script.spawner.is_some(),
+            alloc,
         );
         let (code, stdout, stderr): (i32, Vec<u8>, Vec<u8>) = match routed {
             crate::spawn_route::Route::NotFound => {
-                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NotFoundUnasked { program: program.clone(), args: owned() })));
+                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NotFoundUnasked { program: program.to_owned(), args: spawned.refused_args() })));
             }
             crate::spawn_route::Route::Rustc => {
-                let env = crate::spawn_route::child_env(&self.script.env, &spawned);
-                let bootstrap_gated = env.iter().any(|(k, v)| k == "RUSTC_BOOTSTRAP" && v == "-1");
-                if bootstrap_gated && let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
-                    self.checked_probe(&probes, &args_text, &spawned, args)?
+                let script = Arc::clone(&self.script);
+                let env = crate::spawn_route::child_env(&script.env, &spawned, alloc);
+                let bootstrap_gated = env.iter().any(|&(k, v)| k == "RUSTC_BOOTSTRAP" && v == "-1");
+                if let Some(probes) = self.script.probes.as_ref().filter(|_| bootstrap_gated).map(blaze_own::Share::share) {
+                    self.checked_probe(&probes, args, &spawned, &env)?
                 } else {
-                    match probe_ask::classify(&args_text, alloc) {
-                        Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
+                    match probe_ask::classify(args, alloc) {
+                        Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: spawned.refused_args(), at: refused.at, why: refused.why }))),
                         Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
                         Ok(Ask::Print { what, target }) => {
-                            let env_refs: Vec<(&str, &str)> =
-                                self.script.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                             match crate::script::answer_rustc_print(
                                 what,
                                 target,
                                 &self.script.host,
                                 &self.script.target,
-                                &env_refs,
-                                &args_text,
+                                &env,
+                                args,
                             ) {
                                 Ok(text) => (0, text.into_bytes(), Vec::new()),
                                 Err(_) => {
                                     if let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
-                                        self.checked_probe(&probes, &args_text, &spawned, args)?
+                                        self.checked_probe(&probes, args, &spawned, &env)?
                                     } else {
-                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
+                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: spawned.refused_args() })));
                                     }
                                 }
                             }
                         }
                         Ok(Ask::Compile(compile)) => {
                             let script_cwd;
-                            let cwd = match spawned.cwd.as_deref() {
+                            let cwd = match spawned.cwd {
                                 Some(cwd) => cwd,
                                 None => {
                                     script_cwd = self.script.cwd();
@@ -1418,14 +1558,14 @@ impl ScriptSandbox {
                             };
                             let owned_bytes;
                             let bytes: Option<&[u8]> = match compile.input {
-                                Snippet::Stdin => Some(spawned.stdin.as_slice()),
+                                Snippet::Stdin => Some(spawned.stdin),
                                 Snippet::File(path) => {
                                     owned_bytes = self.snippet_file(cwd, path)?;
                                     owned_bytes.as_deref()
                                 }
                             };
                             let Some(bytes) = bytes else {
-                                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
+                                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: spawned.refused_args() })));
                             };
                             // Static fast table first (pinned TEMPO + trivial inner-attribute
                             // decider); any unanswered probe falls through to Blaze's front-end
@@ -1436,11 +1576,11 @@ impl ScriptSandbox {
                                 Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, alloc).as_bytes().to_vec()),
                                 Verdict::Unanswered(_) => {
                                     if let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
-                                        self.checked_probe(&probes, &args_text, &spawned, args)?
+                                        self.checked_probe(&probes, args, &spawned, &env)?
                                     } else {
                                         let snippet = String::from_utf8_lossy(bytes).into_owned();
                                         let (key, target) = (answered.key, answered.target.to_owned());
-                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::CannotAnswerYet { key, args: owned(), snippet, target })));
+                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::CannotAnswerYet { key, args: spawned.refused_args(), snippet, target })));
                                     }
                                 }
                             }
@@ -1450,17 +1590,18 @@ impl ScriptSandbox {
             }
             crate::spawn_route::Route::CargoVersion => (0, probe::cargo_version(alloc).as_bytes().to_vec(), Vec::new()),
             crate::spawn_route::Route::Git => {
-                let Some(owned_words) = git_words(name, &args_text) else {
+                let Some(owned_words) = git_words(name, args, alloc) else {
                     // A shell's `-c "git ..."` with quoting, a format or a glob (`log -1
                     // --pretty=format:'%cI'`, `describe --match "v*"`): no row reads it yet.
-                    let rest = args_text.get(1).and_then(|command| command.strip_prefix("git ")).unwrap_or("");
+                    let rest = args.get(1).and_then(|command| command.strip_prefix("git ")).unwrap_or("");
                     return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Git { command: rest.to_owned(), why: git::Refused::CannotAnswerYet })));
                 };
-                let words: Vec<&str> = owned_words.iter().map(String::as_str).collect();
+                let mut words = GuardedVec::with_capacity_in(owned_words.len(), alloc);
+                words.extend_from_iter(owned_words.iter().map(|word| word.as_str()));
                 let command = words.join(" ");
-                let folder = match &spawned.cwd {
+                let folder = match spawned.cwd {
                     None => Some(self.script.root.seen().folder().to_owned()),
-                    Some(cwd) => self.script.root.seen().in_tree(cwd).map(str::to_owned),
+                    Some(cwd) => self.script.root.git_folder(cwd),
                 };
                 let script = Arc::clone(&self.script);
                 let answered = folder.as_deref().ok_or(git::Refused::NoRepository).and_then(|folder| {
@@ -1486,56 +1627,69 @@ impl ScriptSandbox {
                 }
             }
             crate::spawn_route::Route::Fact(fact) => return self.spawn_fact(&fact, program, args, &spawned),
-            crate::spawn_route::Route::Deferred => return self.spawn_deferred(program, &spawned),
+            crate::spawn_route::Route::Deferred => return self.spawn_deferred(program, &spawned, alloc),
             crate::spawn_route::Route::Executor => return self.spawn_executor(program, args, &spawned),
             crate::spawn_route::Route::Refused => {
                 let why = self.script.spawn_setting.no_sandbox();
-                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoSandbox { program: program.clone(), args: owned(), why })));
+                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoSandbox { program: program.to_owned(), args: spawned.refused_args(), why })));
             }
         };
-        self.set_reply(code, &stdout, &stderr);
-        Ok(())
+        self.deliver(program, spawned.modes, code, &stdout, &stderr)
     }
 
     /// Records a deferred C/native compile request (`CMode::Deferred`) and replies exit 0 with
     /// empty streams. Shared by `Route::Deferred` and oversized-probe fallthrough.
-    pub(crate) fn spawn_deferred(&mut self, program: &str, spawned: &crate::spawn_route::Decoded) -> Result<(), Stop> {
+    pub(crate) fn spawn_deferred(&mut self, program: &str, spawned: &crate::spawn_route::Decoded<'_>, alloc: Alloc<'_>) -> Result<(), Stop> {
         // Its inputs the script made are captured now, by content: the script may remove or
         // rewrite them before the request runs (outputs.rs, THE C INPUTS).
         let state = self.snap_out()?;
         // Its relative paths made the guest paths they meant in the spawn's folder
         // (c_tasks.rs `rooted`): the request runs later, elsewhere.
         let script_cwd = self.script.cwd();
-        let cwd = match spawned.cwd.as_deref() {
+        let cwd = match spawned.cwd {
             None => script_cwd,
             Some(cwd) if cwd.starts_with('/') => cwd.to_owned(),
             Some(cwd) => format!("{script_cwd}/{cwd}"),
         };
-        let argv: Vec<&str> = spawned.argv.iter().map(String::as_str).collect();
         let mut text = String::new();
-        blaze_build_script::c_tasks::rooted(&argv, &cwd, &mut text).expect("script_sandbox: writing to a String does not fail");
+        // Each relative argument can repeat the entire working directory.
+        struct Request<'a>(&'a mut String, u64);
+        impl core::fmt::Write for Request<'_> {
+            fn write_str(&mut self, part: &str) -> core::fmt::Result {
+                self.1 = self.1.checked_sub(crate::wire_len(part.len())).ok_or(core::fmt::Error)?;
+                self.0.try_reserve(part.len()).map_err(|_| core::fmt::Error)?;
+                self.0.push_str(part);
+                Ok(())
+            }
+        }
+        let limit = self.script.limits.memory;
+        blaze_build_script::c_tasks::rooted(&spawned.argv, &cwd, &mut Request(&mut text, limit))
+            .map_err(|_| self.refuse(Refusal::Output(format!("cannot store a deferred command within {limit} bytes"))))?;
         // A process tree runs later with the folder and environment it was spawned with
         // (outputs.rs `CTree`): `configure` reads CC, CFLAGS and the rest.
         if blaze_build_script::c_tasks::is_tree(program) {
-            let env = crate::spawn_route::child_env(&self.script.env, spawned);
-            self.c_trees.push((self.c_requests.len() as u32, cwd, env));
+            let mut env = GuardedVec::new_in(self.c_states.1);
+            env.extend_from_iter(crate::spawn_route::child_env(&self.script.env, spawned, alloc)
+                .into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())));
+            let index = u32::try_from(self.c_requests.len())
+                .map_err(|_| self.refuse(Refusal::Output("too many deferred commands".into())))?;
+            self.c_trees.push((index, cwd, env));
         }
         self.c_requests.push((text, state));
-        self.set_reply(0, &[], &[]);
-        Ok(())
+        self.deliver(program, spawned.modes, 0, &[], &[])
     }
 }
 
 /// `git`'s arguments when the spawn is `git ...` or a shell's `-c "git ..."` (how smolgen and
 /// vergen call it) with one plain git command; `None` for anything else.
-pub(crate) fn git_words(name: &str, args: &[&str]) -> Option<Vec<String>> {
-    if name == "git" {
-        return Some(args.iter().map(|arg| (*arg).to_owned()).collect());
-    }
-    match args {
-        ["-c", command] if matches!(name, "sh" | "bash") => {
-            git::shell_git(command, Alloc::global()).map(|words| words.iter().map(|word| word.as_str().to_owned()).collect())
+pub(crate) fn git_words<'a>(name: &str, args: &[&str], alloc: Alloc<'a>) -> Option<GuardedVec<'a, blaze_build_script::guarded::GuardedString<'a>>> {
+    match (name, args) {
+        ("git", args) => {
+            let mut words = GuardedVec::with_capacity_in(args.len(), alloc);
+            words.extend_from_iter(args.iter().map(|arg| blaze_build_script::guarded::GuardedString::from_str_in(arg, alloc)));
+            Some(words)
         }
+        ("sh" | "bash", ["-c", command]) => git::shell_git(command, alloc),
         _ => None,
     }
 }
@@ -1563,7 +1717,6 @@ pub fn git_question<'a>(tree: &Tree, folder: &str, question: git::Question, allo
 /// granted to the script, through the same reader as [`git_question`] (E3, blaze-build-script
 /// git.rs `status_after`): byte-equal to its answer; the answer, how it was made, and what it
 /// listed and read of the ignore files.
-#[allow(clippy::too_many_arguments, reason = "the tree, the question, the previous answer and its proof, the place now, the allocator and the plant")]
 pub fn status_after<'a>(
     tree: &Tree,
     work: &str,
@@ -1708,11 +1861,14 @@ impl<'s> GitView<'s> {
 
     /// [`Self::inside`], telling a path absent from one behind a link or a non-folder.
     fn reach(&mut self, root: &Path, rel: &str) -> Reach {
-        if rel.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        if crate::include_reads::validate(rel).is_err() {
             return Reach::Absent;
         }
         for (end, _) in rel.match_indices('/') {
-            let folder = &rel[..end];
+            let Some(folder) = rel.get(..end) else {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return Reach::Absent;
+            };
             let Err(at) = self.real_folders.0.binary_search_by(|known| known.0.as_bytes().cmp(folder.as_bytes())) else { continue };
             match std::fs::symlink_metadata(root.join(folder)) {
                 Ok(meta) if meta.is_dir() => {}
@@ -1789,17 +1945,22 @@ impl GitFiles for GitView<'_> {
             }
             let start = into.len();
             use std::io::Read as _;
-            let read = std::fs::File::open(&path).and_then(|mut file| {
+            let read = crate::include_reads::open_resolved(&path).and_then(|(file, meta)| {
+                if meta.len() > MAX_INPUT_BYTES {
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+                }
+                let mut file = file.take(meta.len().saturating_add(1));
                 let mut chunk = [0u8; 16 << 10];
                 loop {
                     let n = file.read(&mut chunk)?;
                     if n == 0 {
-                        return Ok(());
+                        return crate::include_reads::verify_unchanged(&file, &meta);
                     }
                     if into.try_reserve(n).is_err() {
                         return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
                     }
-                    into.extend_from_slice(&chunk[..n]);
+                    let part = chunk.get(..n).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+                    into.extend_from_slice(part);
                 }
             });
             if read.is_err() {
@@ -1807,7 +1968,11 @@ impl GitFiles for GitView<'_> {
                 self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                 return false;
             }
-            return self.noted(rel, Some(&into[start..]));
+            let Some(bytes) = into.as_slice().get(start..) else {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return false;
+            };
+            return self.noted(rel, Some(bytes));
         }
         let bytes = match tree.file_bytes(rel) {
             Ok(bytes) => bytes,
@@ -1822,22 +1987,35 @@ impl GitFiles for GitView<'_> {
         true
     }
 
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut blaze_own::cap::Vec<u8>) -> bool using alloc: Alloc<'_> {
-        let Ok(len) = usize::try_from(len) else { return false };
+    fn read_range(&mut self, rel: &str, at: u64, raw_len: u64, into: &mut blaze_own::cap::Vec<u8>) -> bool using alloc: Alloc<'_> {
+        let Ok(len) = usize::try_from(raw_len) else { return false };
         let tree: &Tree = self.tree;
         match tree {
             Tree::Dir(root) => {
                 let Some(path) = self.inside(root, rel) else { return false };
                 // The last part is not followed either: a link here is not a file.
-                if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
-                    return false;
-                }
-                let Ok(file) = std::fs::File::open(path) else { return false };
+                let (file, meta) = match crate::include_reads::open_resolved(&path) {
+                    Ok(opened) => opened,
+                    Err(error) if missing(&error) => return false,
+                    Err(_) => {
+                        self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                        return false;
+                    }
+                };
                 let start = into.len();
-                if into.try_reserve(len).is_err() {
+                if raw_len > MAX_INPUT_BYTES {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                     return false;
                 }
-                into.resize(start + len, 0);
+                if at.checked_add(raw_len).map_or(true, |end| end > meta.len()) {
+                    return false;
+                }
+                if into.try_reserve(len).is_err() {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                    return false;
+                }
+                let Some(end) = start.checked_add(len) else { return false };
+                into.resize(end, 0);
                 #[cfg(unix)]
                 let read_ok = {
                     use std::os::unix::fs::FileExt;
@@ -1890,9 +2068,21 @@ impl GitFiles for GitView<'_> {
                 true
             }
             Tree::Mem { .. } => {
-                let Some(bytes) = self.tree.file(rel) else { return false };
-                let Some(range) = usize::try_from(at).ok().and_then(|at| bytes.get(at..at.checked_add(len)?)) else { return false };
-                into.extend_from_slice(range);
+                let bytes = match tree.file_bytes(rel) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => return false,
+                    Err(_) => {
+                        self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                        return false;
+                    }
+                };
+                let Ok(start) = usize::try_from(at) else { return false };
+                let Some(end) = start.checked_add(len) else { return false };
+                let Some(range) = bytes.get(start..end) else { return false };
+                if into.try_extend_from_slice(range).is_err() {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                    return false;
+                }
                 true
             }
         }
@@ -1910,20 +2100,28 @@ impl GitFiles for GitView<'_> {
                         return None;
                     }
                 };
-                let kind = match meta.file_type() {
-                    t if t.is_symlink() => git::FileKind::Symlink,
-                    t if t.is_dir() => git::FileKind::Dir,
-                    t if t.is_file() => git::FileKind::File,
-                    _ => git::FileKind::Other,
+                let file_type = meta.file_type();
+                let kind = if file_type.is_symlink() {
+                    git::FileKind::Symlink
+                } else if file_type.is_dir() {
+                    git::FileKind::Dir
+                } else if file_type.is_file() {
+                    git::FileKind::File
+                } else {
+                    git::FileKind::Other
                 };
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let (Ok(mtime_ns), Ok(ctime_ns)) = (u32::try_from(meta.mtime_nsec()), u32::try_from(meta.ctime_nsec())) else {
+                        self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                        return None;
+                    };
                     Some(git::FileStat {
                         kind,
                         size: meta.len(),
-                        mtime: (meta.mtime(), meta.mtime_nsec() as u32),
-                        ctime: (meta.ctime(), meta.ctime_nsec() as u32),
+                        mtime: (meta.mtime(), mtime_ns),
+                        ctime: (meta.ctime(), ctime_ns),
                         ino: meta.ino(),
                         uid: meta.uid(),
                         gid: meta.gid(),
@@ -1967,9 +2165,13 @@ impl GitFiles for GitView<'_> {
                 }
             }
             Tree::Mem { .. } => match self.tree.node(rel) {
-                Ok(Some(Node::File(bytes))) => Some(git::FileStat { kind: git::FileKind::File, size: bytes.len() as u64, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
+                Ok(Some(Node::File(bytes))) => Some(git::FileStat { kind: git::FileKind::File, size: crate::wire_len(bytes.len()), mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
                 Ok(Some(Node::Folder(_))) => Some(git::FileStat { kind: git::FileKind::Dir, size: 0, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
-                _ => None,
+                Ok(None) => None,
+                Err(_) => {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                    None
+                }
             },
         }
     }
@@ -2004,6 +2206,10 @@ impl GitFiles for GitView<'_> {
             };
             let start = into.len();
             for entry in dir {
+                if into.len() - start >= crate::wide(MAX_DIRECTORY_ENTRIES) {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                    return;
+                }
                 let Ok(entry) = entry else {
                     self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                     return;
@@ -2014,10 +2220,21 @@ impl GitFiles for GitView<'_> {
                 };
                 into.push(blaze_build_script::guarded::GuardedString::from_str(&name));
             }
-            into[start..].sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            let Some(names) = into.as_mut_slice().get_mut(start..) else {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return;
+            };
+            names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             return;
         }
-        let Ok(Some(Node::Folder(entries))) = self.tree.node(rel) else { return };
+        let entries = match self.tree.node(rel) {
+            Ok(Some(Node::Folder(entries))) => entries,
+            Ok(None | Some(Node::File(_))) => return,
+            Err(_) => {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return;
+            }
+        };
         for (name, _) in entries {
             if let Ok(name) = core::str::from_utf8(&name) {
                 into.push(blaze_build_script::guarded::GuardedString::from_str(name));
@@ -2043,7 +2260,7 @@ impl GitFiles for GitView<'_> {
             std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound => git::LinkUnread::NotALink,
             _ => git::LinkUnread::Unreadable,
         })?;
-        into.extend_from_slice(target.as_os_str().as_encoded_bytes());
+        into.extend_from_slice(crate::sandbox::os_bytes(target.as_os_str()));
         Ok(())
     }
 }
@@ -2057,7 +2274,9 @@ impl System for ScriptSandbox {
         Ok((&self.environ, self.script.env.len()))
     }
 
-    vfs::sandbox_methods!(opened);
+    fn close(&mut self, fd: u32) -> Answer<()> {
+        vfs::close(&mut self.opened, fd)
+    }
 
     fn write(&mut self, fd: u32, bytes: &[u8]) -> Answer<usize> {
         match fd {
@@ -2066,27 +2285,32 @@ impl System for ScriptSandbox {
                 return Ok(Ok(bytes.len()));
             }
             2 => {
-                self.stderr.extend_from_slice(bytes);
-                if self.stderr.len() > STDERR_TAIL {
-                    self.stderr.drain(..self.stderr.len() - STDERR_TAIL);
-                }
+                let Some(tail) = bytes.get(bytes.len().saturating_sub(STDERR_TAIL)..) else { return Ok(Err(Errno::OVERFLOW)) };
+                let discard = self.stderr.len().saturating_sub(STDERR_TAIL - tail.len());
+                self.stderr.drain(..discard);
+                self.stderr.extend_from_slice(tail);
                 return Ok(Ok(bytes.len()));
             }
             _ => {}
         }
         let (path, pos, append) = match vfs::opened(&mut self.opened, fd) {
             Some(Opened::Out { path, pos, append, write: true }) => (path.clone(), *pos, *append),
-            _ => return Ok(Err(Errno::BADF)),
+            Some(Opened::Out { write: false, .. } | Opened::Ro { .. }) | None => return Ok(Err(Errno::BADF)),
         };
-        let len = self.out.get(&path).and_then(|it| it.as_ref()).map_or(0, |b| b.len() as u64);
+        let Some(Some(file)) = self.out.get(&path) else { return Ok(Err(Errno::BADF)) };
+        if bytes.is_empty() { return Ok(Ok(0)); }
+        let len = crate::wire_len(file.len());
         let start = if append { len } else { pos };
-        let end = start + bytes.len() as u64;
+        let Some(end) = start.checked_add(crate::wire_len(bytes.len())) else { return Ok(Err(Errno::OVERFLOW)) };
+        if isize::try_from(end).is_err() { return Ok(Err(Errno::FBIG)); }
+        let (Ok(lo), Ok(hi)) = (usize::try_from(start), usize::try_from(end)) else { return Ok(Err(Errno::FBIG)) };
         self.grow(end.saturating_sub(len))?;
         if let Some(Some(file)) = self.out.edit().get_mut(&path) {
-            if (file.len() as u64) < end {
-                file.resize(end as usize, 0);
+            if file.len() < hi {
+                file.resize(hi, 0);
             }
-            file[start as usize..end as usize].copy_from_slice(bytes);
+            let Some(dest) = file.get_mut(lo..hi) else { return Ok(Err(Errno::OVERFLOW)) };
+            dest.copy_from_slice(bytes);
         }
         self.out_bytes += end.saturating_sub(len);
         if let Some(Opened::Out { pos, .. }) = vfs::opened(&mut self.opened, fd) {
@@ -2104,7 +2328,8 @@ impl System for ScriptSandbox {
             Some(Opened::Ro { bytes, pos, .. }) => (bytes, pos),
             Some(Opened::Out { path, pos, .. }) => match self.out.get(path.as_str()) {
                 Some(Some(bytes)) => (bytes, pos),
-                _ => return Ok(Err(Errno::ISDIR)),
+                Some(None) => return Ok(Err(Errno::ISDIR)),
+                None => return Ok(Err(Errno::BADF)),
             },
             None => return Ok(Err(Errno::BADF)),
         };
@@ -2127,11 +2352,11 @@ impl System for ScriptSandbox {
         Ok(match fd {
             0..=2 => Ok(filestat(Filetype::CharacterDevice, 0)),
             ROOT_FD => Ok(filestat(Filetype::Directory, 0)),
-            _ => match fd.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(at as usize)).and_then(Option::as_ref) {
+            _ => match fd.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(crate::wide(at))).and_then(Option::as_ref) {
                 Some(Opened::Ro { entries: Some(_), .. }) => Ok(filestat(Filetype::Directory, 0)),
-                Some(Opened::Ro { bytes, .. }) => Ok(filestat(Filetype::RegularFile, bytes.len() as u64)),
+                Some(Opened::Ro { bytes, .. }) => Ok(filestat(Filetype::RegularFile, crate::wire_len(bytes.len()))),
                 Some(Opened::Out { path, .. }) => match self.out.get(path.as_str()) {
-                    Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, bytes.len() as u64)),
+                    Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, crate::wire_len(bytes.len()))),
                     Some(None) => Ok(filestat(Filetype::Directory, 0)),
                     None => Err(Errno::NOENT),
                 },
@@ -2170,45 +2395,54 @@ impl System for ScriptSandbox {
                         Opened::Ro { bytes: bytes.into_owned(), pos: 0, entries: None, folder: Vec::new() }
                     }
                 };
-                Ok(Ok(self.slot(opened)))
+                crate::vfs::insert(&mut self.opened, opened)
             }
             Place::Above(entry) => {
                 if writes {
                     return Err(self.refuse(Refusal::Path("wrote above OUT_DIR, outside it".to_owned())));
                 }
-                Ok(Ok(self.slot(Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(vec![(entry, Filetype::Directory)]), folder: path.to_vec() })))
+                crate::vfs::insert(&mut self.opened, Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(vec![(entry, Filetype::Directory)]), folder: path.to_vec() })
             }
             Place::Dep { mount, rel } => self.dep_open(mount, rel, path, how),
             Place::Ancestor(entries) => self.ancestor_open(entries, path, writes),
             Place::Out(rel) => {
-                match self.out.get(&rel) {
+                let create = match self.out.get(&rel) {
                     Some(None) => {
                         if writes && !how.directory() {
                             return Ok(Err(Errno::ISDIR));
                         }
                         let entries = self.out_listing(&rel);
-                        return Ok(Ok(self.slot(Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(entries), folder: path.to_vec() })));
+                        return crate::vfs::insert(&mut self.opened, Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(entries), folder: path.to_vec() });
                     }
                     Some(Some(_)) if how.create() && how.exclusive() => return Ok(Err(Errno::EXIST)),
                     Some(Some(_)) if how.directory() => return Ok(Err(Errno::NOTDIR)),
-                    Some(Some(_)) => {}
+                    Some(Some(_)) => false,
                     None if !how.create() => return Ok(Err(Errno::NOENT)),
                     None => {
                         if !self.out_parent_exists(&rel) {
                             return Ok(Err(Errno::NOENT));
                         }
                         self.count_file(&rel)?;
-                        self.out.edit().insert(rel.clone(), Some(Vec::new()));
+                        true
                     }
+                };
+                // A failed descriptor allocation must leave OUT_DIR unchanged.
+                let write = how.write() || how.append();
+                let opened = |path| Opened::Out { path, pos: 0, append: how.append(), write };
+                if !create && !how.truncate() {
+                    return crate::vfs::insert(&mut self.opened, opened(rel));
                 }
-                if how.truncate()
-                    && let Some(Some(bytes)) = self.out.edit().get_mut(&rel)
-                {
-                    self.out_bytes -= bytes.len() as u64;
+                let fd = match crate::vfs::insert(&mut self.opened, opened(rel.clone()))? {
+                    Ok(fd) => fd,
+                    Err(errno) => return Ok(Err(errno)),
+                };
+                if create {
+                    self.out.edit().insert(rel, Some(Vec::new()));
+                } else if let Some(Some(bytes)) = self.out.edit().get_mut(&rel) {
+                    self.out_bytes -= crate::wire_len(bytes.len());
                     bytes.clear();
                 }
-                let write = how.write() || how.append();
-                Ok(Ok(self.slot(Opened::Out { path: rel, pos: 0, append: how.append(), write })))
+                Ok(Ok(fd))
             }
         }
     }
@@ -2227,7 +2461,7 @@ impl System for ScriptSandbox {
                 };
                 self.record_node(rel, NodeRead::Stat, found.as_ref());
                 let found = match found {
-                    Some(Node::File(bytes)) => Some((Filetype::RegularFile, bytes.len() as u64)),
+                    Some(Node::File(bytes)) => Some((Filetype::RegularFile, crate::wire_len(bytes.len()))),
                     Some(Node::Folder(_)) => Some((Filetype::Directory, 0)),
                     None => None,
                 };
@@ -2236,7 +2470,7 @@ impl System for ScriptSandbox {
             Place::Above(_) | Place::Ancestor(_) => Ok(Ok(filestat(Filetype::Directory, 0))),
             Place::Dep { mount, rel } => self.dep_stat(mount, rel),
             Place::Out(rel) => Ok(match self.out.get(&rel) {
-                Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, bytes.len() as u64)),
+                Some(Some(bytes)) => Ok(filestat(Filetype::RegularFile, crate::wire_len(bytes.len()))),
                 Some(None) => Ok(filestat(Filetype::Directory, 0)),
                 None => Err(Errno::NOENT),
             }),
@@ -2246,7 +2480,8 @@ impl System for ScriptSandbox {
     fn dir_entry(&mut self, fd: u32, cookie: u64) -> Answer<Option<Dirent<'_>>> {
         let Some(file) = vfs::opened(&mut self.opened, fd) else { return Ok(Err(Errno::BADF)) };
         let Opened::Ro { entries: Some(entries), .. } = file else { return Ok(Err(Errno::NOTDIR)) };
-        Ok(Ok(entries.get(cookie as usize).map(|(name, filetype)| Dirent { ino: 0, filetype: *filetype, name })))
+        let Ok(index) = usize::try_from(cookie) else { return Ok(Ok(None)) };
+        Ok(Ok(entries.get(index).map(|(name, filetype)| Dirent { ino: 0, filetype: *filetype, name })))
     }
 
     fn poll_oneoff(&mut self) -> Stop {
@@ -2300,7 +2535,8 @@ mod repo_root_tests;
 
 #[cfg(test)]
 mod submodule_tests {
-    use super::*;
+    use super::{Filetype, GitFiles, GitView, Node, git, mem_tree_with_submodules};
+    use crate::TestValue as _;
 
     #[test]
     fn mem_tree_skips_sibling_submodules_and_fails_closed_on_package_local_submodules() {
@@ -2312,9 +2548,9 @@ mod submodule_tests {
             None,
         );
         // Normal files and parent directory listing work; sibling submodule outside `pkg` is ignored.
-        assert!(tree.node("Cargo.toml").expect("manifest").is_some());
-        assert!(tree.node("sibling_sub").expect("outside dir").is_none());
-        let Some(Node::Folder(root_entries)) = tree.node("").expect("root dir") else {
+        assert!(tree.node("Cargo.toml").required("manifest").is_some());
+        assert!(tree.node("sibling_sub").required("outside dir").is_none());
+        let Some(Node::Folder(root_entries)) = tree.node("").required("root dir") else {
             panic!("root must be a folder");
         };
         assert!(root_entries.iter().any(|(name, ft)| name.as_slice() == b"v8" && *ft == Filetype::Directory));
@@ -2322,11 +2558,18 @@ mod submodule_tests {
 
         // Package-local submodule and any path beneath it fail closed with TreeFault::Submodule.
         for bad in ["v8", "v8/include/v8.h"] {
-            let err = tree.node(bad).err().expect("submodule path must fail closed");
+            let err = tree.node(bad).err().required("submodule path must fail closed");
             let msg = err.to_string();
             assert!(msg.contains("unpopulated git submodule `v8`"), "{msg}");
             assert!(msg.contains("abababababababababababababababababababab"), "{msg}");
             assert!(tree.file_bytes(bad).is_err());
         }
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut view = GitView::for_fact(&tree, alloc);
+        with alloc = alloc {
+            let mut names = crate::guarded::Scratch::new();
+            view.list("v8", &mut names);
+        }
+        assert!(matches!(view.fault, Some(git::Refused::CannotAnswerYet)));
     }
 }

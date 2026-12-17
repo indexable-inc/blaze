@@ -30,6 +30,7 @@ use super::{
     Exit, Waited,
     run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunError, RunFault, RunStep, RunWaited, whole_messages},
 };
+use crate::int::{Int, idx};
 use crate::{Stopped, procs::ProcId};
 
 /// The longest a piece of a message takes to arrive after the one before it.
@@ -164,17 +165,17 @@ impl<'s> SimChild<'s> {
         match self.acts[at] {
             Act::Send { message, .. } => message,
             Act::DieMidMessage { message, keep, .. } => &message[..keep.min(message.len())],
-            _ => &[],
+            Act::Await { .. } | Act::Exit { .. } | Act::Signal { .. } | Act::Hang => &[],
         }
     }
 
     /// How many sent bytes are not read yet.
     fn in_flight(&self) -> usize {
-        let mut left = 0;
+        let mut left = 0usize;
         let mut at = self.reading;
         while at < self.next {
             let bytes = self.sent(at).len();
-            left += if at == self.reading { bytes - self.read_off } else { bytes };
+            left = left.saturating_add(if at == self.reading { bytes - self.read_off } else { bytes });
             at += 1;
         }
         left
@@ -227,22 +228,22 @@ impl SimChild<'_> {
     ) -> Result<Message, RunError> {
         let until = self.until(RunStep::Recv, deadline)?;
         loop {
-            let want = match into.first_chunk::<PREFIX>() {
-                Some(prefix) => {
-                    let len = u32::from_be_bytes(*prefix);
-                    if len > most {
-                        return Err(self.error(RunStep::Recv, RunFault::Channel(ChannelError::TooLong { len, most })));
-                    }
-                    PREFIX + len as usize
+            let want = if let [a, b, c, d, ..] = into.as_slice() {
+                let len = u32::from_be_bytes([*a, *b, *c, *d]);
+                let most = most.min(u32::try_from(usize::MAX - PREFIX).unwrap_or(u32::MAX));
+                if len > most {
+                    return Err(self.error(RunStep::Recv, RunFault::Channel(ChannelError::TooLong { len, most })));
                 }
-                None => PREFIX,
+                PREFIX + idx(len)
+            } else {
+                PREFIX
             };
             if into.len() >= want {
                 return Ok(Message::Whole { len: want });
             }
             let flying = self.in_flight();
             if flying > 0 {
-                let delay = Duration::from_micros(self.draw(MOST_DELAY.as_micros() as u64 + 1));
+                let delay = Duration::from_micros(self.draw(MOST_DELAY.as_micros().truncate_to::<u64>() + 1));
                 let at = self.now.saturating_add(delay);
                 if at > until {
                     self.now = self.now.max(until);
@@ -258,9 +259,9 @@ impl SimChild<'_> {
                     self.act(due);
                 }
                 let flying = self.in_flight();
-                let n = 1 + self.draw(flying as u64) as usize;
-                self.mix(n as u64);
-                self.mix(at.as_micros() as u64);
+                let n = 1 + self.draw(flying.widen_to::<u64>()).truncate_to::<usize>();
+                self.mix(n.widen_to::<u64>());
+                self.mix(at.as_micros().truncate_to::<u64>());
                 self.deliver(into, n);
                 continue;
             }
@@ -272,7 +273,7 @@ impl SimChild<'_> {
             }
             match self.due() {
                 Some(at) if at <= until => self.act(at),
-                _ => {
+                Some(_) | None => {
                     self.now = self.now.max(until);
                     return Ok(Message::Deadline);
                 }
@@ -291,9 +292,9 @@ impl SimChild<'_> {
             return Err(self.error(RunStep::Send, RunFault::Channel(ChannelError::NotWhole { at: whole, of: bytes.len() })));
         }
         let mut at = 0;
-        while let Some(prefix) = bytes[at..].first_chunk::<PREFIX>() {
-            at += PREFIX + u32::from_be_bytes(*prefix) as usize;
-            self.answers += 1;
+        while let [a, b, c, d, ..] = &bytes[at..] {
+            at += PREFIX + idx(u32::from_be_bytes([*a, *b, *c, *d]));
+            self.answers = self.answers.saturating_add(1);
         }
         Ok(())
     }
@@ -307,7 +308,7 @@ impl SimChild<'_> {
             }
             match self.due() {
                 Some(at) if at <= until => self.act(at),
-                _ => {
+                Some(_) | None => {
                     self.now = self.now.max(until);
                     return Ok(None);
                 }

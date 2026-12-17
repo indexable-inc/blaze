@@ -12,6 +12,7 @@
 //! with astlog-core and the languages that implement them.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 #[cfg(test)]
@@ -28,9 +29,9 @@ mod naive;
 mod tests;
 
 use alloc::alloc::Global;
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 
-pub use crate::error::*;
+pub use crate::error::Error;
 pub use crate::eval::{
     Binding, Database, Evaluator, Facts, Limits, MAX_ROWS, Relation, Row, Value,
 };
@@ -39,9 +40,40 @@ pub use crate::program::{
     Segment, Severity, SourceAction, SourceAtom, Template, TemplateSyntax, Term, TextAction,
     TextKind, parse_template, terms,
 };
-pub use crate::sexpr::Sexpr;
+pub use crate::sexpr::{MAX_RULE_BYTES, Sexpr};
 
 type FError<F> = Error<<<F as Facts>::Lang as Language>::Error>;
+
+/// Per stratum, including the initial pass and the pass proving convergence.
+const MAX_ROUNDS: usize = 65_536;
+
+/// One shared allowance for work and allocation, including failed joins and duplicate rows.
+/// Charge in byte-sized units, with a minimum per operation so even empty rows cost fuel.
+struct Budget<S> {
+    remaining: core::cell::Cell<usize>,
+    cap: usize,
+    marker: core::marker::PhantomData<fn() -> S>,
+}
+
+impl<S: core::error::Error + 'static> Budget<S> {
+    fn new() -> Self {
+        Self::with_cap(256 * 1024 * 1024)
+    }
+
+    fn with_cap(cap: usize) -> Self {
+        Self { remaining: core::cell::Cell::new(cap), cap, marker: core::marker::PhantomData }
+    }
+
+    fn charge(&self, line: usize, units: usize) -> Result<(), Error<S>> {
+        let left = self.remaining.get().checked_sub(units.max(16)).ok_or(Error::Limit {
+            line,
+            resource: "evaluation work or allocation",
+            cap: self.cap,
+        })?;
+        self.remaining.set(left);
+        Ok(())
+    }
+}
 
 /// One action of one rewrite for one binding, its templates rendered.
 #[derive(Debug)]
@@ -73,7 +105,9 @@ type Ran<'p, F> = (
 /// # Errors
 ///
 /// A source's failure, a builtin given the wrong kind of value, a rewrite target bound to
-/// something other than a node, or a run past [`MAX_ROWS`] rows.
+/// something other than a node, a run past [`MAX_ROWS`] rows, or a rewrite whose output
+/// cannot fit in memory. A shared work budget also limits intermediate evaluation, including
+/// failed matches, duplicate candidates and rewrite expansion.
 pub fn run<'p, F: Facts>(program: &'p Program<F::Lang>, facts: &'p F) -> Result<Ran<'p, F>, FError<F>> {
     run_with(program, facts, Limits::DEFAULT)
 }
@@ -93,8 +127,13 @@ pub fn run_with<'p, F: Facts>(
     let mut planned = Vec::new();
     for rewrite in &program.rewrites {
         for binding in evaluator.bindings(&rewrite.body, rewrite.line)? {
+            evaluator.budget.charge(rewrite.line, rewrite.actions.len().saturating_mul(192))?;
+            planned.try_reserve(rewrite.actions.len()).map_err(|error| Error::Dsl {
+                line: rewrite.line,
+                message: format!("cannot reserve space for rewrite actions: {error}"),
+            })?;
             for action in &rewrite.actions {
-                planned.push(plan(facts, rewrite, action, &binding)?);
+                planned.push(plan(facts, rewrite, action, &binding, &evaluator.budget)?);
             }
         }
     }
@@ -106,6 +145,7 @@ fn plan<'p, F: Facts>(
     rewrite: &'p Rewrite<<F::Lang as Language>::Atom, <F::Lang as Language>::Action>,
     action: &'p Action<<F::Lang as Language>::Action>,
     binding: &Binding<F::Node>,
+    budget: &Budget<<F::Lang as Language>::Error>,
 ) -> Result<Planned<'p, F::Node, <F::Lang as Language>::Action>, FError<F>> {
     let action = match action {
         Action::Text(text) => {
@@ -119,15 +159,25 @@ fn plan<'p, F: Facts>(
                     what: target.what(),
                 });
             };
+            for name in binding.keys() {
+                budget.charge(text.line, name.len().saturating_add(128))?;
+            }
             PlannedAction::Text {
                 kind: text.kind,
                 node: *node,
-                text: render(facts, &text.template, binding)?,
+                text: render_with(facts, &text.template, binding, budget)?,
                 template: &text.template,
                 binding: binding.clone(), // clone: one binding per planned action
             }
         }
         Action::Source(source) => {
+            for term in &source.args {
+                let len = match term {
+                    Term::Text(text) | Term::Var(text) => text.len(),
+                    Term::Int(_) => 0,
+                };
+                budget.charge(source.line, len.saturating_add(64))?;
+            }
             let args = source
                 .args
                 .iter()
@@ -149,23 +199,45 @@ fn plan<'p, F: Facts>(
 ///
 /// # Errors
 ///
-/// [`Error::TemplateVar`] for a variable the binding lacks.
+/// [`Error::TemplateVar`] for a variable the binding lacks, or [`Error::Dsl`] if the rendered
+/// text exceeds 16 MiB or cannot fit in memory.
 pub fn render<F: Facts>(
     facts: &F,
     template: &Template,
     binding: &Binding<F::Node>,
 ) -> Result<String, FError<F>> {
+    render_with(facts, template, binding, &Budget::new())
+}
+
+fn render_with<F: Facts>(
+    facts: &F,
+    template: &Template,
+    binding: &Binding<F::Node>,
+    budget: &Budget<<F::Lang as Language>::Error>,
+) -> Result<String, FError<F>> {
     let mut out = String::new();
     for segment in &template.segments {
-        match segment {
-            Segment::Lit(lit) => out.push_str(lit),
+        let text = match segment {
+            Segment::Lit(lit) => Cow::Borrowed(lit.as_str()),
             Segment::Var(var) => {
                 let value = binding.get(var).ok_or_else(|| {
                     Error::TemplateVar { var: var.clone(), line: template.line }
                 })?;
-                out.push_str(&facts.value_text(value));
+                facts.value_text(value)
             }
+        };
+        budget.charge(template.line, text.len())?;
+        if out.len().saturating_add(text.len()) > 16 * 1024 * 1024 {
+            return Err(Error::Dsl {
+                line: template.line,
+                message: String::from("rendered text exceeds 16 MiB"),
+            });
         }
+        out.try_reserve(text.len()).map_err(|error| Error::Dsl {
+            line: template.line,
+            message: format!("cannot reserve space for rendered text: {error}"),
+        })?;
+        out.push_str(&text);
     }
     Ok(out)
 }

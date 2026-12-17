@@ -6,12 +6,12 @@
 
 #![blaze::sans_io]
 
-use blaze_own::Arena;
+use blaze_own::{Arena, FixedString};
 use blaze_text::Writes;
 
 use crate::ArenaGuard;
 use crate::dsl::RepoEnv;
-use crate::lock::{EnvLock, LockedPkg, VerifiedEnvLock};
+use crate::lock::{EnvLock, LockedPkg, VerifiedEnvLock, MAX_LOCK_PACKAGES, MAX_LOCK_VARS};
 use crate::types::{
     ArtifactBlake3, ArtifactSha256, CapManifestDigest, Digest32, EnvError, HostPlatform,
     LayerKind, SlsaAttestationDigest,
@@ -53,7 +53,7 @@ impl<'a> VerifiedArtifact<'a> {
 
 /// Verifies `input.raw_bytes` against expected BLAKE3 & SHA-256 and checks SLSA OIDC + `.blzcap`
 /// proofs ONCE (Rule 74), returning a [`VerifiedArtifact`] proof whose `store_rel_path` is
-/// content-addressed at `store/env/<16-hex-blake3>/bin`.
+/// content-addressed at `store/env/<64-hex-blake3>/bin`.
 pub fn verify_artifact<'a>(
     input: &ArtifactVerifyInput<'a>,
     arena: Arena<'a>,
@@ -95,11 +95,13 @@ pub fn verify_artifact<'a>(
 
     let mut hex_buf = [0u8; 64];
     let full_hex = actual_b3.encode_hex_into(&mut hex_buf);
-    let short_hex = full_hex.get(..16).unwrap_or(full_hex);
 
-    let store_rel_path = blaze_text::text_in_arena(&arena, |s| {
-        s.str("store/env/").str(short_hex).str("/bin")
-    });
+    let mut path = FixedString::<{ "store/env/".len() + 64 + "/bin".len() }>::new();
+    path.str("store/env/").str(full_hex).str("/bin");
+    let store_rel_path = arena.try_put_str(path.text().map_err(|overflow| EnvError::BoundsExceeded {
+        what: "artifact store path",
+        limit: overflow.capacity,
+    })?)?;
 
     let locked = LockedPkg {
         name: c.name,
@@ -112,6 +114,7 @@ pub fn verify_artifact<'a>(
         store_rel_path,
     };
 
+    locked.validate()?;
     Ok(VerifiedArtifact { locked })
 }
 
@@ -153,14 +156,23 @@ pub fn plan_env_update<'a>(
 ) -> Result<UpdatePlan<'a>, EnvError> {
     let mut actions: ArenaGuard<'a, UpdateAction<'a>> = ArenaGuard::new();
     let new_blaze = verified_blaze.as_locked();
+    if manifest.packages.len() > MAX_LOCK_PACKAGES || verified_pkgs.len() > MAX_LOCK_PACKAGES {
+        return Err(EnvError::BoundsExceeded { what: "update packages", limit: MAX_LOCK_PACKAGES });
+    }
+    if manifest.vars.len() > MAX_LOCK_VARS {
+        return Err(EnvError::BoundsExceeded { what: "update variables", limit: MAX_LOCK_VARS });
+    }
+    if let Some(prev) = current_lock {
+        if prev.lock().layer != layer {
+            return Err(EnvError::MalformedWireLine { line: 3, what: "update layer mismatch" });
+        }
+    }
 
     // 1. Diff Blaze binary pin.
     let pin_action = match current_lock {
         Some(prev) => {
             let old = &prev.lock().blaze_pin;
-            if old.exact_version == new_blaze.exact_version
-                && old.blake3_digest == new_blaze.blake3_digest
-            {
+            if *old == new_blaze {
                 UpdateAction::Keep { name: new_blaze.name, version: new_blaze.exact_version }
             } else {
                 UpdateAction::Upgrade {
@@ -180,31 +192,38 @@ pub fn plan_env_update<'a>(
     with alloc = arena.alloc() { actions.append(pin_action) }?;
 
     // 2. Match every declared package in `manifest` to a Rule-74 `VerifiedArtifact` proof.
+    let mut candidates = with alloc = arena.alloc() { ArenaGuard::try_from_slice(verified_pkgs) }?;
+    candidates.as_mut_slice().sort_unstable_by(|a, b| {
+        (a.locked.name, a.locked.target).cmp(&(b.locked.name, b.locked.target))
+    });
+    if candidates.as_slice().windows(2).any(|pair| {
+        matches!(pair, [a, b] if a.locked.name == b.locked.name && a.locked.target == b.locked.target)
+    }) {
+        return Err(EnvError::MalformedWireLine { line: 0, what: "ambiguous verified package" });
+    }
     let mut next_pkgs = ArenaGuard::new();
     for spec in manifest.packages.as_slice() {
-        let Some(found) = verified_pkgs
-            .iter()
-            .find(|v| v.locked.name == spec.name && v.locked.target == spec.target)
-        else {
+        let Ok(index) = candidates.as_slice().binary_search_by(|v| {
+            (v.locked.name, v.locked.target).cmp(&(spec.name, spec.target))
+        }) else {
             return Err(EnvError::MissingAttestation {
                 what: "verified package artifact matching manifest entry",
             });
         };
-        let locked = found.as_locked();
+        let locked = candidates.as_slice().get(index).ok_or(EnvError::InvalidLedger {
+            what: "verified package index out of range",
+        })?.as_locked();
         with alloc = arena.alloc() { next_pkgs.append(locked) }?;
 
         let prev_entry = current_lock.and_then(|c| {
-            c.lock()
-                .packages
-                .as_slice()
-                .iter()
-                .find(|p| p.name == locked.name && p.target == locked.target)
+            let rows = c.lock().packages.as_slice();
+            match rows.binary_search_by(|p| (p.name, p.target).cmp(&(locked.name, locked.target))) {
+                Ok(i) => rows.get(i),
+                Err(_) => None,
+            }
         });
         let action = match prev_entry {
-            Some(old)
-                if old.exact_version == locked.exact_version
-                    && old.blake3_digest == locked.blake3_digest =>
-            {
+            Some(old) if *old == locked => {
                 UpdateAction::Keep { name: locked.name, version: locked.exact_version }
             }
             Some(old) => UpdateAction::Upgrade {
@@ -224,22 +243,7 @@ pub fn plan_env_update<'a>(
         }
     }
 
-    // 3. Detect removed packages that were in `current_lock` but dropped from `manifest`.
-    if let Some(prev) = current_lock {
-        for old in prev.lock().packages.as_slice() {
-            let still_present = next_pkgs
-                .as_slice()
-                .iter()
-                .any(|p| p.name == old.name && p.target == old.target);
-            if !still_present {
-                with alloc = arena.alloc() {
-                    actions.append(UpdateAction::Remove { name: old.name, old_version: old.exact_version })?;
-                }
-            }
-        }
-    }
-
-    // 4. Copy explicit deterministic env vars from manifest.
+    // 3. Bind the sealed rows to the exact manifest before using the sorted index.
     let vars = with alloc = arena.alloc() { ArenaGuard::try_from_slice(manifest.vars.as_slice()) }?;
 
     let next_lock = VerifiedEnvLock::seal(
@@ -253,5 +257,17 @@ pub fn plan_env_update<'a>(
         arena,
     )?;
 
+    next_lock.validate_manifest(manifest)?;
+
+    if let Some(prev) = current_lock {
+        let rows = next_lock.lock().packages.as_slice();
+        for old in prev.lock().packages.as_slice() {
+            if rows.binary_search_by(|p| (p.name, p.target).cmp(&(old.name, old.target))).is_err() {
+                with alloc = arena.alloc() {
+                    actions.append(UpdateAction::Remove { name: old.name, old_version: old.exact_version })?;
+                }
+            }
+        }
+    }
     Ok(UpdatePlan { actions, next_lock })
 }

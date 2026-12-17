@@ -11,6 +11,7 @@ use blaze_lir::{
     func::{AsmOperandKind, Func},
 };
 
+use crate::test_support::{must_err_msg, must_ok, must_ok_msg};
 use crate::{
     EmitError, Isa,
     asm::{Assembler, Dialect},
@@ -20,15 +21,12 @@ use crate::{
 /// The resolved words of one template, or its source diagnostic.
 pub(crate) fn assembled(dialect: Dialect, text: &str) -> Result<Vec<u32>, crate::asm::AsmError> {
     let heap = blaze_own::testing::heap();
-    let mut code = Vec::new();
+    let mut code = crate::Code::new_in(heap.alloc());
     let mut reader = Assembler::new(dialect, &mut code, &[], heap.alloc());
     reader.feed(text.as_bytes())?;
-    let sym_sites = reader.finish()?;
-    with alloc = heap.alloc() {
-        sym_sites.free();
-    };
-    assert_eq!(code.len() % 4, 0, "A64 instructions are whole words");
-    Ok(code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+    drop(reader.finish()?);
+    assert_eq!(code.bytes.len() % 4, 0, "A64 instructions are whole words");
+    Ok(code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes(must_ok(w.try_into()))).collect())
 }
 
 fn words(dialect: Dialect, text: &str) -> Result<usize, crate::asm::AsmError> {
@@ -59,20 +57,20 @@ fn comments_make_no_words() {
 /// Prints: `asm::refused: line 2: a mnemonic the baseline tier's assembler has no row for: `frob``.
 #[test]
 fn unknown_mnemonic_refused_by_name() {
-    let e = words(Dialect::Darwin, "/* ok */\n  frob x0, #1").expect_err("`frob` is no AArch64 mnemonic");
+    let e = must_err_msg(words(Dialect::Darwin, "/* ok */\n  frob x0, #1"), "`frob` is no AArch64 mnemonic");
     assert_eq!((e.line, e.token.text()), (2, "frob"));
     assert_eq!(e.why, "a mnemonic the baseline tier's assembler has no row for");
-    let e = words(Dialect::Elf, "// a\n/* b */; frob").expect_err("ELF reads past `;`");
+    let e = must_err_msg(words(Dialect::Elf, "// a\n/* b */; frob"), "ELF reads past `;`");
     assert_eq!((e.line, e.token.text()), (2, "frob"));
-    let e = words(Dialect::Darwin, ".arch_extension crc").expect_err("a directive");
+    let e = must_err_msg(words(Dialect::Darwin, ".arch_extension crc"), "a directive");
     assert_eq!(e.token.text(), ".arch_extension");
-    let e = words(Dialect::Darwin, "2: frob").expect_err("a numeric label followed by an unknown instruction");
+    let e = must_err_msg(words(Dialect::Darwin, "2: frob"), "a numeric label followed by an unknown instruction");
     assert_eq!((e.line, e.token.text(), e.why), (1, "frob", "a mnemonic the baseline tier's assembler has no row for"));
-    let e = words(Dialect::Darwin, "named: frob").expect_err("only decimal local labels are supported");
+    let e = must_err_msg(words(Dialect::Darwin, "named: frob"), "only decimal local labels are supported");
     assert_eq!((e.line, e.token.text(), e.why), (1, "named:", "a label other than a decimal local label"));
-    let e = words(Dialect::Darwin, "/* open").expect_err("an unterminated comment");
+    let e = must_err_msg(words(Dialect::Darwin, "/* open"), "an unterminated comment");
     assert_eq!(e.token.text(), "/*");
-    let e = words(Dialect::Darwin, "/* a\n\n */ frob").expect_err("a comment across lines leaves its statement open");
+    let e = must_err_msg(words(Dialect::Darwin, "/* a\n\n */ frob"), "a comment across lines leaves its statement open");
     assert_eq!((e.line, e.token.text()), (3, "frob"));
     println!("asm::refused: line {}: {}: `frob`", 2, "a mnemonic the baseline tier's assembler has no row for");
 }
@@ -91,7 +89,7 @@ const OPERAND_0: AsmPiece<'static> = AsmPiece::Operand { index: 0, modifier: Non
 #[test]
 fn numeric_labels_choose_the_nearest_definition() {
     let text = "23: nop; b 23f; b 23b; 023:b 23b; b 23f; nop; 23:";
-    let got = assembled(Dialect::Elf, text).expect("repeated numbers at distinct PCs are legal");
+    let got = must_ok_msg(assembled(Dialect::Elf, text), "repeated numbers at distinct PCs are legal");
     assert_eq!(got, [0xd503201f, 0x14000002, 0x17fffffe, 0x14000000, 0x14000002, 0xd503201f]);
     println!("asm::labels: nearest forward, backward and same-PC targets");
 }
@@ -109,7 +107,7 @@ fn local_label_refusals_name_line_and_token() {
     ];
     for (text, expected_line, expected_token, expected_why) in cases {
         let f = barrier(Ty::I64, "reg", &[AsmPiece::Text(text)]);
-        let error = emitted_for(f.view(), &[], ISA).map(|_| ()).expect_err(expected_why);
+        let error = must_err_msg(emitted_for(f.view(), &[], ISA), expected_why);
         let EmitError::Asm { line, token, why, .. } = error else { panic!("expected a template diagnostic, got {error}") };
         assert_eq!((line, token.text(), why), (expected_line, expected_token, expected_why));
     }
@@ -119,11 +117,11 @@ fn local_label_refusals_name_line_and_token() {
 #[test]
 fn test_branch_displacement_limits() {
     let forward = format!("tbz x7, #63, 2f\n{}2:", "nop\n".repeat(8190));
-    assert_eq!(assembled(Dialect::Darwin, &forward).unwrap()[0], 0xb6fbffe7);
+    assert_eq!(must_ok(assembled(Dialect::Darwin, &forward))[0], 0xb6fbffe7);
     let back = format!("2:\n{}tbnz w1, #0, 2b", "nop\n".repeat(8192));
-    assert_eq!(assembled(Dialect::Darwin, &back).unwrap()[8192], 0x37040001);
+    assert_eq!(must_ok(assembled(Dialect::Darwin, &back))[8192], 0x37040001);
     let outside = format!("2:\n{}tbnz w1, #0, 2b", "nop\n".repeat(8193));
-    let err = assembled(Dialect::Darwin, &outside).expect_err("one word below the signed 14-bit minimum");
+    let err = must_err_msg(assembled(Dialect::Darwin, &outside), "one word below the signed 14-bit minimum");
     assert_eq!((err.line, err.token.text(), err.why), (8195, "2b", "local label outside this branch's displacement range"));
     println!("asm::tb: reaches -8192 and +8191 words");
 }
@@ -135,7 +133,7 @@ fn test_branch_displacement_limits() {
 #[test]
 fn emit_refuses_unknown_mnemonic() {
     let f = barrier(Ty::I64, "reg", &[AsmPiece::Text("// first\nfrob "), OPERAND_0]);
-    let error = emitted_for(f.view(), &[], ISA).map(|_| ()).expect_err("`frob` is refused");
+    let error = must_err_msg(emitted_for(f.view(), &[], ISA), "`frob` is refused");
     let EmitError::Asm { inst: _, line, why, token } = error else { panic!("not the asm refusal: {error:?}") };
     assert_eq!((line, token.text(), why), (2, "frob", "a mnemonic the baseline tier's assembler has no row for"));
     println!("asm::emit refused: {error}");
@@ -153,7 +151,7 @@ fn unsaved_registers_refused() {
             let id = b.asm_block(&[AsmPiece::Text("/* */")], &[operand], 0, "");
             b.asm(id, Ty::I64, &[p[0]])
         });
-        let error = emitted_for(f.view(), &[], ISA).map(|_| ()).expect_err(reg);
+        let error = must_err_msg(emitted_for(f.view(), &[], ISA), reg);
         assert!(matches!(error, EmitError::Unsupported { .. }), "{reg}: {error:?}");
     }
 }
@@ -161,9 +159,9 @@ fn unsaved_registers_refused() {
 /// The template's own bytes: the code of `body` less the code of the same block with an
 /// empty template (the same operands, so the same loads and stores).
 fn template_bytes(ty: Ty, class: &str, body: &[AsmPiece<'_>], isa: Isa) -> usize {
-    let with = emitted_for(barrier(ty, class, body).view(), &[], isa).expect("the barrier emits");
+    let with = must_ok_msg(emitted_for(barrier(ty, class, body).view(), &[], isa), "the barrier emits");
     // The empty template is no piece (blaze-lir verify.rs refuses an empty text piece).
-    let without = emitted_for(barrier(ty, class, &[]).view(), &[], isa).expect("the empty block emits");
+    let without = must_ok_msg(emitted_for(barrier(ty, class, &[]).view(), &[], isa), "the empty block emits");
     with.bytes.len() - without.bytes.len()
 }
 
@@ -187,7 +185,7 @@ fn barrier_returns_input_unchanged() {
         for isa in [Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs }, Isa { arch: crate::Arch::Arm64, lse: true, os: Os::Linux }] {
             assert_eq!(template_bytes(ty, class, template, isa), 0, "{class} {ty:?}: a comment is no instruction");
         }
-        let code = emitted_for(barrier(ty, class, template).view(), &[], ISA).expect("the barrier emits");
+        let code = must_ok_msg(emitted_for(barrier(ty, class, template).view(), &[], ISA), "the barrier emits");
         let exec = run::place(&code, |fixup| panic!("no literal word: {fixup:?}"));
         let bits = if ty == Ty::I32 {
             32
@@ -222,7 +220,8 @@ fn naked_fn_emits_bare_instructions_and_sym_call_site() {
         fn name(&self, of: Outside) -> Option<Named<'_>> {
             match of {
                 Outside::Func(0) => Some(Named::Symbol(Symbol([0x11; 32]))),
-                _ => None,
+                Outside::Func(1..) | Outside::Static(_) | Outside::Vtable(_)
+                | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
             }
         }
         fn routines(&self) -> crate::RoutinePlaces {
@@ -251,9 +250,8 @@ fn naked_fn_emits_bare_instructions_and_sym_call_site() {
     b.begin(entry);
     b.asm(asm_id, Ty::NONE, &[]);
     b.unreachable();
-    let verified = b.finish_verified().expect("naked LIR verifies");
-    let (record, _called) = emit_record(verified.verified(), &OneFn, &blaze_tier::RoutinePlaces::NONE, ISA, heap.alloc())
-        .expect("naked fn emits record");
+    let verified = must_ok_msg(b.finish_verified(), "naked LIR verifies");
+    let (record, _called) = must_ok_msg(emit_record(verified.verified(), &OneFn, &blaze_tier::RoutinePlaces::NONE, ISA, heap.alloc()), "naked fn emits record");
     // 2 words before bl + 3 words for bl site (adrp+ldr+blr) + 4 words after = 9 words = 36 bytes.
     assert_eq!(record.code.len(), 36, "bare naked instructions only (no prologue/epilogue/brk)");
     assert_eq!(record.relocs.len(), 2, "one GOT reloc pair for `bl {{sym}}`");
@@ -263,6 +261,6 @@ fn naked_fn_emits_bare_instructions_and_sym_call_site() {
     assert_eq!(record.relocs[1].kind, RelocKind::GotPageOff12);
     assert_eq!(record.frame, 0, "naked fn has no unwind frame word");
     // Verify `cbz x0, 2f` at offset 20 jumps forward 8 bytes (+2 words, over `str` to `ldp`).
-    let cbz = u32::from_le_bytes(record.code[20..24].try_into().unwrap());
+    let cbz = u32::from_le_bytes(must_ok(record.code[20..24].try_into()));
     assert_eq!(cbz, 0xb400_0040, "cbz x0, .+8");
 }

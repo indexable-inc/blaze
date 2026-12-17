@@ -95,13 +95,13 @@ fn inherited_projection_bounds_use_the_concrete_impl() {
     let alloc = blaze_own::testing::heap().alloc();
     let tc = Toolchain::none(alloc);
     let new = NewFront { package: "eb7", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    let texts = ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).expect("fixture texts");
+    let texts = super::must_ok(ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind), "fixture texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = super::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
-    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("front2");
+    let names = super::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
+    let frame = super::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
+    let mut world = super::must_ok(ProjectWorld::new(&names, &frame, &files, alloc), "front2");
     let bodies = world.bodies(alloc);
     for name in ["request", "payload", "receipt", "pass_receipt", "field", "logs", "recovered", "wrong_receipt", "unspecified"] {
         let mut matching = bodies.iter().filter_map(|&(body, _)| {

@@ -196,32 +196,32 @@ impl<'a> Resources<'a> {
 
     /// Whether another socket would be listed.
     pub fn wants_socket(&self) -> bool {
-        self.sockets.len() < MOST_SOCKETS
+        self.sockets.as_slice().len() < MOST_SOCKETS
     }
 
     /// Whether another file would be listed.
     pub fn wants_file(&self) -> bool {
-        self.files.len() < MOST_FILES
+        self.files.as_slice().len() < MOST_FILES
     }
 
     /// `socket` listed, if under [`MOST_SOCKETS`].
     pub fn push_socket(&mut self, socket: Socket) {
         if self.wants_socket() {
-            with alloc = self.alloc { self.sockets.push(socket); }
+            with alloc = self.alloc { self.sockets.get_mut().0.push(socket); }
         }
     }
 
     /// `path` listed, if non-empty and under [`MOST_FILES`].
     pub fn push_file(&mut self, path: &[u8]) {
         if self.wants_file() && !path.is_empty() {
-            with alloc = self.alloc { self.files.push(guard(Vec::from_slice(path), self.alloc)); }
+            with alloc = self.alloc { self.files.get_mut().0.push(guard(Vec::from_slice(path), self.alloc)); }
         }
     }
 
     /// The answer, appended to `out`.
     pub fn write_json(&self, out: &mut String) using alloc: Alloc<'_> {
         write_fmt(out, format_args!(r#"{{"pid":{},"fd_count":{},"sockets":["#, self.pid, self.fd_count));
-        for (at, socket) in self.sockets.iter().enumerate() {
+        for (at, socket) in self.sockets.as_slice().iter().enumerate() {
             if at > 0 {
                 out.push(',');
             }
@@ -238,12 +238,12 @@ impl<'a> Resources<'a> {
             write_fmt(out, format_args!(r#"","port":{}}}"#, socket.local.port));
         }
         out.push_str(r#"],"files":["#);
-        for (at, file) in self.files.iter().enumerate() {
+        for (at, file) in self.files.as_slice().iter().enumerate() {
             if at > 0 {
                 out.push(',');
             }
             out.push('"');
-            push_json_bytes(out, file);
+            push_json_bytes(out, file.as_slice());
             out.push('"');
         }
         out.push_str("]}");
@@ -259,10 +259,10 @@ impl<'a> Resources<'a> {
         self.fd_count = self.fd_count.saturating_add(1);
         match fd_link(target) {
             FdLink::Socket(inode) => {
-                if let Ok(at) = sockets.binary_search_by_key(&inode, |&(of, _)| of)
-                    && let Some(&(_, socket)) = sockets.get(at)
-                {
-                    self.push_socket(socket);
+                if let Ok(at) = sockets.binary_search_by_key(&inode, |&(of, _)| of) {
+                    if let Some((_, socket)) = sockets.get(at) {
+                        self.push_socket(*socket);
+                    }
                 }
             }
             FdLink::Path(path) => self.push_file(path),

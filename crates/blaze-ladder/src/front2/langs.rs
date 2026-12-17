@@ -164,16 +164,21 @@ fn in_core_kind<'n, S: super::source::NamesSource<'n>>(resolver: crate::resolve:
     let module = resolver.names.home_of(sized).ok_or("core's `Sized` is in no module the names library knows")?;
     let mut texts: [&str; 4] = ["crate"; 4];
     let n = path.len() + 1;
-    if n > texts.len() {
-        return Err("its path in core is longer than three segments");
-    }
-    texts[1..n].copy_from_slice(path);
-    let found = resolver.path(module, false, &texts[..n], ns).map_err(|_| "its path in core does not resolve")?;
-    if found.consumed as usize != n || found.kind != kind {
-        return Err(match kind {
-            Kind::Trait => "its path in core names no trait",
-            _ => "its path in core names no function",
-        });
+    let too_long = "its path in core is longer than three segments";
+    texts.get_mut(1..n).ok_or(too_long)?.copy_from_slice(path);
+    // A no-core unit may provide Sized without the rest of core. A missing
+    // path is a negative answer. Resolution failures still stop the check.
+    let found = match resolver.path(module, false, texts.get(..n).ok_or(too_long)?, ns) {
+        Ok(target) => target,
+        Err(crate::resolve::ResolveError::Path(blaze_scope::names::PathError {
+            why: blaze_scope::names::Why::NotFound, ..
+        })) => return Ok(None),
+        Err(crate::resolve::ResolveError::NoText { .. } | crate::resolve::ResolveError::Path(_)) => {
+            return Err("its path in core does not resolve");
+        }
+    };
+    if blaze_own::blaze_int::idx(found.consumed) != n || found.kind != kind {
+        return Err(if kind == Kind::Trait { "its path in core names no trait" } else { "its path in core names no function" });
     }
     Ok(Some(found.key))
 }
@@ -291,7 +296,6 @@ pub fn mark(item: LangItem) -> Mark {
         LangItem::GpuSubgroupUniform => "blaze_gpu_subgroup_uniform",
         LangItem::GpuVarying => "blaze_gpu_varying",
         LangItem::Soa => "blaze_soa",
-        LangItem::UnmanagedSoa => "blaze_unmanaged_soa",
         LangItem::DropWith => "blaze_drop_with",
         LangItem::Provide => "blaze_provide",
         LangItem::MemForget => return Mark::CoreFn(&["mem", "forget"]),
@@ -305,4 +309,4 @@ pub fn mark(item: LangItem) -> Mark {
 /// `core::mem::variant_count::<LangItem>()` and its order, so a new variant cannot be left out).
 /// The list's one home is blaze-typeck's `LangItem::ALL` (the checked-body record decodes a
 /// lang item by it).
-pub const ALL: [LangItem; 114] = LangItem::ALL;
+pub const ALL: [LangItem; LangItem::ALL.len()] = LangItem::ALL;

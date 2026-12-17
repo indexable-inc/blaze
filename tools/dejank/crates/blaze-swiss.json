@@ -1,0 +1,101 @@
+{
+  "crate": "blaze-swiss",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Public sync::SpinGuard Deref and DerefMut are required by crates/blaze-ids/src/lib.rs. Sharded::intern reads claimed.next and claimed.end at 715 and 721, assigns *claimed at 719 and increments claimed.next at 730. Model::run also calls self.made.lock().push at 1348 with the blaze_check guard alias.",
+    "At::index, find_or_vacant and vacant panic on overflow or exhaustion. Callers include crates/blaze-hash/src/raw.rs:188,213,442, cap.rs:249,335,722, frame_map.rs:312,401 and unmanaged_map.rs:283, plus crates/intern/src/arena.rs (probe, vacancy and hash index).",
+    "Index::vacancy, Index::insert, Index::table_failure, Built::swap and Backoff::long_round retain allocation, writer-state, capacity, publication and hang panics. crates/blaze-ids/src/lib.rs:675-683,707,737-739 relies on Grow::build, Built::publish, Backoff::snooze and Index::vacancy. crates/blaze-swiss/examples/index_cost.rs:116 calls Index::insert.",
+    "Unchecked production indexing remains in find_in and holds (probe groups), Grow::try_build (group values and successor log), and put (group and slot). Infallible writes cannot silently skip an invalid destination.",
+    "Table::try_new_in builds both allocator-owned boxed slices via blaze_own::Vec::try_with_capacity_in. The published tables must outlive the build scope.",
+    "Rust edition derives on the all-public fields of Ctrl, At, BackoffLimits and Hang require review when switching to Blaze auto-derives.",
+    "The no_std crate still imports std for tests. lib.rs uses scoped threads, Mutex, atomic keys, Vec, Box, BTreeMap and model Arc. sync.rs uses scoped threads, atomics, Vec, catch_unwind, String and format! to test initializer recovery and hang messages."
+  ],
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4286,
+  "fixed": [
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P0",
+      "summary": "Prevent shared spin guards from exposing a non-Sync value to multiple threads.",
+      "mechanism": "SpinGuard carries PhantomData<&mut T> on both acquisition paths. Sharing the guard now requires T: Sync while moving it requires T: Send. Trait assertions cover Cell and plain integers.",
+      "files": [
+        "crates/blaze-swiss/src/sync.rs"
+      ]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Terminate misses on full and tombstone-only tables without overwriting a live append-only tag.",
+      "mechanism": "Bound lookup and vacancy search to one traversal. Lookup reports absence on exhaustion. Insertion requires a real empty slot and fails explicitly if none exists. Regression cases include a live 0x80 tag after wraparound.",
+      "files": [
+        "crates/blaze-swiss/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Bound control masks and spin backoff.",
+      "mechanism": "Limit masks to eight slots and clamp backoff to at most 31 doublings.",
+      "files": [
+        "crates/blaze-swiss/src/lib.rs",
+        "crates/blaze-swiss/src/sync.rs"
+      ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P1",
+      "summary": "Compress probe paths during bulk table growth.",
+      "mechanism": "Grow::build uses the unpublished log to skip full groups already traversed during rehash.",
+      "files": [
+        "crates/blaze-swiss/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H278",
+      "severity": "P2",
+      "summary": "Remove the raw pointer addr call in the group layout fixture.",
+      "mechanism": "Use the group pointer as a byte address for both cache-line calculations.",
+      "files": [
+        "crates/blaze-swiss/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Guard index lookups and remove Stage-0 pointer helpers.",
+      "mechanism": "Use checked group and slot access, coerce group references to prefetch pointers and release retired tables through a bounded iterator.",
+      "files": [
+        "crates/blaze-swiss/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The no_std probe and index layer serves blaze-ids directly and intern through blaze-mem. The shared control word stays independent of each caller's value storage."
+  },
+  "conclusions": [
+    "H85 traced the seven-slot append-only arena and six-slot Index. Both copy full slots during growth, including tag 0x80. Only deleting tables reserve that tag through live_tag.",
+    "Index grows at three quarters occupancy, caps insertions during growth at seven eighths and rechecks the log under the writer lock. Dropping an unpublished growth clears the growth flag.",
+    "Static review found no remaining P0 or P1 issue in this pair.",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ARM64 weak-memory ordering, bulk rehash complexity, and Stage-0 compatibility.",
+    "H241 found no signature mismatch in integer conversions, allocation, model synchronization or simulation calls against origin/main and no listed Stage-0 traps.",
+    "H278 source review, 2 files. Integer, allocator and simulation APIs match. Replaced one raw pointer addr call in the cache-line assertion.",
+    "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed probe and publication bounds, infallible insertion contracts and the synchronization hang guard.",
+    "H368 source review. Restored .addr() in the cache-line alignment assertion after Stage-0 gained pointer address support in #4188.",
+    "H407 source review. Grow::try_build returns AllocFailure. Table::try_new_in reserves both blocks before initializing either. A FailAt regression covers both refusals, storage cleanup, growth retry and retained keys. Vacancy carries a checked log entry to fill. The live group slice bounds doubling before layout checks.",
+    "H407 kept At::index, find_or_vacant and vacant for blaze-hash, Index::vacancy, Grow::build, Built::publish and Backoff::snooze for blaze-ids, and Index::insert for the unowned index_cost example. blaze-mem re-exports this crate. No public stored-allocator container signatures. The private group and log slices still use Vec into Box<[T], A> because cap::Box requires Sized and a scoped BrandedVec cannot escape into published levels of the allocator-generic Rust 2024 Index.",
+    "H428 source audit removed all numeric casts and changed Claim::fill to ManuallyDrop at the existing disarm point. A failing initializer still drops the live claim. Table creation and publication now avoid direct level indexing. The own module scopes unsafe operations with a reasoned unsafe_code expectation. mblaze bootstrap lists blaze_swiss and its resolver supports slice patterns, is_some_and and ManuallyDrop. No builds or tests ran.",
+    "H456 reviewed every #4286 Swiss hunk statically. The fixed 31-level array admits the first-cell pattern. Both Once implementations return Result<(), T> from set. Growth publishes the new index level with a release store only after set succeeds. Native Claim::fill disarms rollback after make() returns in get_or_init and before writing the value, then publishes READY with release ordering before set or get_or_init returns. Test conversions match blaze_int::idx(u32), slot byte order and bounded key counts. No public API change or regression found. No builds or tests run.",
+    "H479 found no new defect under the serialized writer contract. Reviewed bounded tombstone probes, SWAR masks, group layout, log and level publication, Once rollback and Spin guard bounds. Added a test for a panic during log replay with a wrapped cluster of live 0x80 tags, checking growth retry and retention. Source review only."
+  ]
+}

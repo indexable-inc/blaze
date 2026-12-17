@@ -22,10 +22,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenKind, TokenStream, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenKind, TokenStream};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::Alloc;
-use blaze_surface::{CallRole, Edition, Namespace, PathKind};
+use blaze_surface::{CallRole, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
 use super::entry::input;
@@ -169,8 +169,7 @@ impl<'a> SourceTexts<'a> for World {
             }
             _ => return Err(refused),
         };
-        let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
+        Ok(super::procs::transparent_output(text, Reads::new_in(alloc), alloc))
     }
 }
 

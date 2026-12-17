@@ -1,62 +1,62 @@
 //! Parse the entire file before allowing host queries, including untaken arms.
 //! Only names on the import list below can denote library operations.
 
-use super::{BailReason, Expr, Function, Pattern, Program};
+use super::{Alloc, BailReason, Expr, Function, GuardedVec, Pattern, Program};
 use BailReason::{Limit, Syntax, Unsupported};
 
 type Parsed<T> = Result<T, BailReason>;
 
-struct Parser<'a> {
+struct Parser<'a, 'm> {
     rest: &'a [&'a str],
-    functions: Vec<&'a str>,
-    constants: Vec<&'a str>,
-    imports: Vec<(&'a str, String)>,
+    functions: GuardedVec<'m, &'a str>,
+    constants: GuardedVec<'m, &'a str>,
+    imports: GuardedVec<'m, (&'a str, String)>,
     depth: usize,
     // Iterative postfix and infix parsing adds AST depth without parser recursion.
     links: usize,
     checks: usize,
 }
 
-pub(super) fn parse(tokens: &[&str]) -> Parsed<Program> {
+pub(super) fn parse<'m>(tokens: &[&str]) -> Parsed<Program<'m>> using alloc: Alloc<'m> {
     let mut p = Parser {
-        rest: tokens, functions: Vec::new(), constants: Vec::new(),
-        imports: Vec::new(), depth: 0, links: 0, checks: 0,
+        rest: tokens, functions: GuardedVec::new(), constants: GuardedVec::new(),
+        imports: GuardedVec::new(), depth: 0, links: 0, checks: 0,
     };
     // Functions can call later definitions. Also exclude constant patterns from
     // the set of names that can be parsed as fresh bindings.
     for pair in tokens.windows(2) {
-        if pair[0] == "fn" {
-            let name = pair[1];
+        let &[keyword, name] = pair else { return Err(Syntax) };
+        if keyword == "fn" {
             if p.functions.contains(&name) || matches!(name, "Some" | "None" | "Ok" | "Err") {
                 return Err(Unsupported);
             }
             p.functions.push(name);
-        } else if matches!(pair[0], "const" | "static") {
-            if p.constants.contains(&pair[1]) || matches!(pair[1], "Some" | "None" | "Ok" | "Err") {
+        } else if matches!(keyword, "const" | "static") {
+            if p.constants.contains(&name) || matches!(name, "Some" | "None" | "Ok" | "Err") {
                 return Err(Unsupported);
             }
-            p.constants.push(pair[1]);
+            p.constants.push(name);
         }
     }
     if p.constants.iter().any(|name| p.functions.contains(name)) {
         return Err(Unsupported);
     }
-    let mut program = Program { functions: Vec::new(), globals: Vec::new(), checks: 0 };
+    let mut program = Program { functions: GuardedVec::new(), globals: GuardedVec::new(), checks: 0 };
     while !p.rest.is_empty() {
         if p.eat("use") {
             p.import("")?;
-            p.expect(";")?;
+            p.require_token(";")?;
         } else if p.eat("fn") {
             let name = p.ident()?.to_owned();
-            p.expect("(")?;
-            let mut params = Vec::new();
+            p.require_token("(")?;
+            let mut params = GuardedVec::new();
             while !p.eat(")") {
                 let param = p.binding()?;
-                p.expect(":")?;
+                p.require_token(":")?;
                 p.ty(0)?;
                 params.push(param);
                 if !p.eat(",") {
-                    p.expect(")")?;
+                    p.require_token(")")?;
                     break;
                 }
             }
@@ -80,20 +80,26 @@ fn literal(s: &str) -> bool {
         || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 'm> Parser<'a, 'm> {
     fn peek(&self) -> Parsed<&'a str> {
         self.rest.first().copied().ok_or(Syntax)
     }
 
     fn eat(&mut self, token: &str) -> bool {
-        if self.rest.first() != Some(&token) {
+        let Some((&first, rest)) = self.rest.split_first() else { return false };
+        if first != token {
             return false;
         }
-        self.rest = &self.rest[1..];
+        self.rest = rest;
         true
     }
 
-    fn expect(&mut self, token: &str) -> Parsed<()> {
+    fn consumed(&self, start: &'a [&'a str]) -> Parsed<&'a [&'a str]> {
+        let count = start.len().checked_sub(self.rest.len()).ok_or(Syntax)?;
+        start.get(..count).ok_or(Syntax)
+    }
+
+    fn require_token(&mut self, token: &str) -> Parsed<()> {
         if self.eat(token) { Ok(()) } else { Err(Syntax) }
     }
 
@@ -104,7 +110,7 @@ impl<'a> Parser<'a> {
         {
             return Err(Syntax);
         }
-        self.rest = &self.rest[1..];
+        self.rest = self.rest.get(1..).ok_or(Syntax)?;
         Ok(s)
     }
 
@@ -131,7 +137,7 @@ impl<'a> Parser<'a> {
                 while !self.eat("}") {
                     self.import(&path)?;
                     if !self.eat(",") {
-                        self.expect("}")?;
+                        self.require_token("}")?;
                         break;
                     }
                 }
@@ -193,28 +199,28 @@ impl<'a> Parser<'a> {
             return self.ty(depth + 1);
         }
         if self.eat("(") {
-            return self.expect(")");
+            return self.require_token(")");
         }
         if self.eat("[") {
             self.ty(depth + 1)?;
             if self.eat(";") {
                 let count = self.peek()?;
-                count.parse::<usize>().map_err(|_| Syntax)?;
-                self.expect(count)?;
+                count.parse::<usize>().map_err(BailReason::Integer)?;
+                self.require_token(count)?;
             }
-            return self.expect("]");
+            return self.require_token("]");
         }
         let name = self.path()?;
         match name.as_str() {
             "Option" | "core::option::Option" | "std::option::Option"
             | "Result" | "core::result::Result" | "std::result::Result" => {
-                self.expect("<")?;
+                self.require_token("<")?;
                 self.ty(depth + 1)?;
                 if name.ends_with("Result") {
-                    self.expect(",")?;
+                    self.require_token(",")?;
                     self.ty(depth + 1)?;
                 }
-                self.expect(">")
+                self.require_token(">")
             }
             "str" | "bool" | "String" | "std::string::String" | "std::path::PathBuf"
             | "std::path::Path" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64"
@@ -223,35 +229,35 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn constant(&mut self) -> Parsed<(String, Expr)> {
+    fn constant(&mut self) -> Parsed<(String, Expr<'m>)> using alloc: Alloc<'m> {
         let name = self.ident()?;
-        self.expect(":")?;
+        self.require_token(":")?;
         self.ty(0)?;
-        self.expect("=")?;
+        self.require_token("=")?;
         let start = self.rest;
         let value = self.expr(0)?;
         // Do not execute a runtime expression as a const initializer.
-        if start[..start.len() - self.rest.len()].iter().any(|s| {
+        if self.consumed(start)?.iter().any(|s| {
             !literal(s) && !matches!(*s, "&" | "[" | "]" | ",")
         }) {
             return Err(Unsupported);
         }
-        self.expect(";")?;
+        self.require_token(";")?;
         Ok((name.to_owned(), value))
     }
 
     fn pattern(&mut self) -> Parsed<Pattern> {
         let token = self.peek()?;
         if literal(token) {
-            self.expect(token)?;
+            self.require_token(token)?;
             return Ok(Pattern::Literal(token.to_owned()));
         }
         let mutable = self.eat("mut");
         let name = self.path()?;
         if !mutable && matches!(name.as_str(), "Some" | "Ok" | "Err") {
-            self.expect("(")?;
+            self.require_token("(")?;
             let binding = self.binding()?;
-            self.expect(")")?;
+            self.require_token(")")?;
             return Ok(Pattern::Variant(name, binding));
         }
         if name == "None" {
@@ -263,15 +269,15 @@ impl<'a> Parser<'a> {
         Ok(Pattern::Bind(name))
     }
 
-    fn block(&mut self) -> Parsed<Expr> {
-        self.expect("{")?;
+    fn block(&mut self) -> Parsed<Expr<'m>> using alloc: Alloc<'m> {
+        self.require_token("{")?;
         let scope = self.imports.len();
-        let mut body = Vec::new();
-        let mut constants = Vec::new();
+        let mut body = GuardedVec::new();
+        let mut constants = GuardedVec::new();
         while !self.eat("}") {
             if self.eat("use") {
                 self.import("")?;
-                self.expect(";")?;
+                self.require_token(";")?;
             } else if self.eat("const") || self.eat("static") {
                 let (name, value) = self.constant()?;
                 constants.push(Expr::Let(Pattern::Bind(name), Box::new(value), None));
@@ -281,16 +287,18 @@ impl<'a> Parser<'a> {
                 if self.eat(":") {
                     let start = self.rest;
                     self.ty(0)?;
-                    path_buf = matches!(&start[..start.len() - self.rest.len()],
+                    path_buf = matches!(self.consumed(start)?,
                         ["PathBuf"] | ["std", "::", "path", "::", "PathBuf"]);
                 }
-                self.expect("=")?;
+                self.require_token("=")?;
                 let mut value = self.expr(0)?;
                 if path_buf && matches!(&value, Expr::Method(_, method, _) if method == "into") {
-                    value = Expr::Call("std::path::PathBuf::from".to_owned(), vec![value]);
+                    let mut args = GuardedVec::new();
+                    args.push(value);
+                    value = Expr::Call("std::path::PathBuf::from".to_owned(), args);
                 }
                 let other = if self.eat("else") { Some(Box::new(self.block()?)) } else { None };
-                self.expect(";")?;
+                self.require_token(";")?;
                 body.push(Expr::Let(pattern, Box::new(value), other));
             } else {
                 let value = self.expr(0)?;
@@ -307,7 +315,7 @@ impl<'a> Parser<'a> {
         }
         self.imports.truncate(scope);
         if constants.is_empty() { return Ok(Expr::Block(body)); }
-        constants.extend(body);
+        constants.extend_from_iter(body);
         Ok(Expr::Block(constants))
     }
 
@@ -316,7 +324,7 @@ impl<'a> Parser<'a> {
         if self.links > 96 { Err(Limit) } else { Ok(()) }
     }
 
-    fn expr(&mut self, min: u8) -> Parsed<Expr> {
+    fn expr(&mut self, min: u8) -> Parsed<Expr<'m>> using alloc: Alloc<'m> {
         self.depth += 1;
         if self.depth > 40 {
             return Err(Limit);
@@ -326,13 +334,13 @@ impl<'a> Parser<'a> {
             self.link()?;
             let name = self.ident()?;
             let args = match name {
-                "stdout" | "status" => Vec::new(),
+                "stdout" | "status" => GuardedVec::new(),
                 "is_empty" | "trim" | "to_string" | "to_str" | "as_str" | "as_bytes"
                 | "contains" | "starts_with" | "ends_with" | "to_lowercase" | "unwrap_or"
                 | "unwrap_or_default" | "ok" | "is_ok" | "is_err" | "is_some" | "is_none"
                 | "unwrap" | "into" | "push" | "join" | "display" | "to_string_lossy"
                 | "success" => {
-                    self.expect("(")?;
+                    self.require_token("(")?;
                     self.args(")")?
                 }
                 _unknown => return Err(Unsupported),
@@ -350,7 +358,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.link()?;
-            self.expect(op)?;
+            self.require_token(op)?;
             let rhs = self.expr(prec + 1)?;
             left = Expr::Binary(Box::new(left), op.to_owned(), Box::new(rhs));
         }
@@ -358,12 +366,12 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn args(&mut self, end: &str) -> Parsed<Vec<Expr>> {
-        let mut args = Vec::new();
+    fn args(&mut self, end: &str) -> Parsed<GuardedVec<'m, Expr<'m>>> using alloc: Alloc<'m> {
+        let mut args = GuardedVec::new();
         while !self.eat(end) {
             args.push(self.expr(0)?);
             if !self.eat(",") {
-                self.expect(end)?;
+                self.require_token(end)?;
                 break;
             }
         }
@@ -372,18 +380,18 @@ impl<'a> Parser<'a> {
 
     // A skipped command or computed key cannot be validated by the host. Require
     // every such site to finish at least once before accepting the transcript.
-    fn checked(&mut self, expr: Expr) -> Expr {
+    fn checked(&mut self, expr: Expr<'m>) -> Expr<'m> {
         let index = self.checks;
         self.checks += 1;
         Expr::Checked(index, Box::new(expr))
     }
 
-    fn command(&mut self, mut receiver: Expr) -> Parsed<Expr> {
+    fn command(&mut self, mut receiver: Expr<'m>) -> Parsed<Expr<'m>> using alloc: Alloc<'m> {
         loop {
             self.link()?;
-            self.expect(".")?;
+            self.require_token(".")?;
             let method = self.ident()?;
-            self.expect("(")?;
+            self.require_token("(")?;
             let args = self.args(")")?;
             if !matches!((method, args.len()), ("arg" | "args" | "current_dir", 1) | ("output", 0)) {
                 return Err(BailReason::Command);
@@ -395,10 +403,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn primary(&mut self) -> Parsed<Expr> {
+    fn primary(&mut self) -> Parsed<Expr<'m>> using alloc: Alloc<'m> {
         let token = self.peek()?;
         if literal(token) {
-            self.expect(token)?;
+            self.require_token(token)?;
             return Ok(Expr::Literal(token.to_owned()));
         }
         if self.eat("!") {
@@ -420,7 +428,7 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::Unit);
             }
             let value = self.expr(0)?;
-            self.expect(")")?;
+            self.require_token(")")?;
             return Ok(value);
         }
         if self.eat("[") {
@@ -440,16 +448,26 @@ impl<'a> Parser<'a> {
         if self.eat("if") {
             let pattern = if self.eat("let") {
                 let pattern = self.pattern()?;
-                self.expect("=")?;
+                self.require_token("=")?;
                 Some(pattern)
             } else {
                 None
             };
-            let cond = self.expr(0)?;
+            // In a let chain, && starts a separate condition. Never absorb
+            // it into the scrutinee and then match the resulting boolean.
+            let cond = self.expr(if pattern.is_some() { 3 } else { 0 })?;
             let yes = self.block()?;
             let no = if self.eat("else") {
                 if self.peek()? == "if" {
-                    Some(Box::new(self.expr(0)?))
+                    // Postfix and binary operators apply to the entire if
+                    // expression, even when the first branch is taken.
+                    self.depth += 1;
+                    if self.depth > 40 {
+                        return Err(Limit);
+                    }
+                    let nested = self.primary()?;
+                    self.depth -= 1;
+                    Some(Box::new(nested))
                 } else {
                     Some(Box::new(self.block()?))
                 }
@@ -460,11 +478,11 @@ impl<'a> Parser<'a> {
         }
         if self.eat("match") {
             let value = self.expr(0)?;
-            self.expect("{")?;
-            let mut arms = Vec::new();
+            self.require_token("{")?;
+            let mut arms = GuardedVec::new();
             while !self.eat("}") {
                 let pattern = self.pattern()?;
-                self.expect("=>")?;
+                self.require_token("=>")?;
                 let arm = self.expr(0)?;
                 if !self.eat(",") && self.peek()? != "}"
                     && !matches!(&arm, Expr::Block(..) | Expr::If(..) | Expr::Match(..))

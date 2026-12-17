@@ -21,6 +21,7 @@
 //! arm's `MCall` is the struct's value.
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_panics.rs.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::{lower_fn, lower_member};
@@ -101,17 +102,17 @@ const CLEAN: [(&str, &str); 9] = [
 
 #[test]
 fn clones_through_front2() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/cln/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "cln", dir: "/cln/", root: "/cln/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let find = |krate: usize, segments: &[&str]| {
@@ -171,7 +172,7 @@ fn clones_through_front2() {
     }
     for (name, body, proves) in &bodies {
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("spelling");
+        let spell = Spelling::of(&view).must("spelling");
         let scope = body.scope(&spell);
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
         match check_body(&mut records, body, &scope) {
@@ -256,17 +257,17 @@ const CASES: [(&str, &str, Result<bool, ()>); 11] = [
 /// and both derived `clone`s. Owner: blaze-scope's body macro resolution ("Items inside bodies").
 #[test]
 fn unit_struct_patterns_through_front2() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/unt/src/main.rs".to_string(), UNIT.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "unt", dir: "/unt/", root: "/unt/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: UNIT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let prepared = Prepares::new_in(blaze_own::testing::bump());
@@ -286,9 +287,9 @@ fn unit_struct_patterns_through_front2() {
             Ok(body) => {
                 let view = body.lowered.view();
                 let binds = (0..view.pats.len()).any(|i| {
-                    matches!(view.pat(blaze_zir::body::PatId(i as u32)), Ok(blaze_zir::body::Pat::Bind { name, .. }) if view.name_text(name) == Ok(bound))
+                    matches!(view.pat(blaze_zir::body::PatId(u32::try_from(i).must("PatId index"))), Ok(blaze_zir::body::Pat::Bind { name, .. }) if view.name_text(name) == Ok(bound))
                 });
-                let spell = Spelling::of(&view).expect("spelling");
+                let spell = Spelling::of(&view).must("spelling");
                 let scope = body.scope(&spell);
                 let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
                 match check_body(&mut records, &body, &scope) {
@@ -304,7 +305,7 @@ fn unit_struct_patterns_through_front2() {
         let right = match (&got, want) {
             (Ok(b), Ok(w)) => *b == w,
             (Err(e), Err(())) => e.contains("PatternShadows"),
-            _ => false,
+            (Ok(_), Err(())) | (Err(_), Ok(_)) => false,
         };
         if !right {
             outcomes.push(line);
@@ -321,7 +322,7 @@ fn unit_struct_patterns_through_front2() {
     assert_eq!(bodies.len(), 3, "the three derived `clone`s were taken");
     for (name, body) in &bodies {
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("spelling");
+        let spell = Spelling::of(&view).must("spelling");
         let scope = body.scope(&spell);
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
         match check_body(&mut records, body, &scope) {

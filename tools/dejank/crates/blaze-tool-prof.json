@@ -1,0 +1,79 @@
+{
+  "crate": "blaze-tool-prof",
+  "status": "clean",
+  "wave": 5,
+  "last_pr": 4192,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Reject malformed traces, bound RPC replies, validate PIDs, propagate snapshot-save failures, fix exit codes, and deterministically pick latest snapshots",
+      "mechanism": "Hardened trace validation, bounded RPC reads while preserving completed replies, validated PID arguments, propagated snapshot save errors, fixed exit codes, and stabilized latest-snapshot selection in prof.rs.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Align RPC framing, home-path resolution, option conflict checks, snapshot-save failure status, and typed error diagnostics",
+      "mechanism": "Aligned RPC framing and home paths with shared blaze-tool-rt helpers, rejected conflicting CLI options, propagated non-zero status on snapshot save failure, and preserved typed errors to avoid diagnostic truncation in prof.rs.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Check frame length arithmetic, expand RpcError matches, and replace positional slicing",
+      "mechanism": "Checked length subtraction and explicitly matched every RpcError variant in exchange_frame, and replaced positional slicing with split_first in command.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ]
+    },
+    {
+      "pr": 4087,
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Bound profiler inputs and validate live socket paths.",
+      "mechanism": "Lease child frames for RPC, snapshot, JIT and probe buffers. Reject linked sockets, confine profile listings and check file sizes and metadata around reads.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use guarded scratch text for profiling tests. Preserve the RPC annotation types.",
+      "mechanism": "Replaced 19 unwrap/expect calls. Replaced 1 glob import with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean profiler CLI driver over blaze-profile and blaze-tool-rt; Wave-3 H91 seam audit complete (#3924, #3948). H331 static production audit. No production changes needed."
+  },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-prof/src/main.rs — main() starts the process runtime via blaze_tool_rt::entry::main and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
+  "conclusions": [
+    "Trace/PID validation, RPC bounds, and deterministic snapshot selection hardened in H41 (#3924).",
+    "Shared RPC framing, typed error preservation, and flag conflict checks closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit closed arithmetic/slicing and finite-enum wildcard issues (#4048).",
+    "H216 covered live profiling and saved profile inputs. No P0 or P1 findings remain.",
+    "H252 reviewed child frame leases, profile reads, RPC variants and JIT telemetry. No signature or listed Stage-0 issues found by inspection.",
+    "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 7 to zero. No local compilation.",
+    "H360 P2 (src/prof.rs). Remove temporary profile path and rendering owners. Bound generated names, borrow selectors and preserve path, size, UTF-8 and formatting causes.",
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
+    "H443 Replaced enum_from! with explicit ProfError conversions and used allocator-aware formatting directly in tests.",
+    "H476 Static audit bounded profile selectors, directory scans, JIT trace bytes, lines and symbol lengths. Checked selectors for drive prefixes and rejected known links, directories and special files before confined reads. Rejected noncanonical PIDs and unsafe display controls. Checked annotation tags and joined notes against the RPC decoder limit before allocation. Extended selector, annotation and malformed trace tests."
+  ]
+}

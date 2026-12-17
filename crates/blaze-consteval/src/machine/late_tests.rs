@@ -53,6 +53,10 @@ impl LayoutFacts for Withheld<'_> {
 }
 
 impl ConstWorld for Withheld<'_> {
+    fn code_signature(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        self.w.code_signature(item)
+    }
+
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
         self.w.body(item)
     }
@@ -90,7 +94,7 @@ struct Retried {
 
 fn answer(out: Result<super::Outcome<'_>, ConstError<'_>>) -> Result<u128, String> {
     match out {
-        Ok(Answer::Done(r)) => Ok(int_of(&r)),
+        Ok(Answer::Done(r)) => int_of(&r).map_err(|e| format!("{e:?}")),
         Ok(Answer::Need(n)) => Err(format!("need {n:?}")),
         Err(ConstError { refusal, .. }) => Err(format!("{refusal:?}")),
     }
@@ -112,19 +116,19 @@ fn retry(plant: Plant, rollover: bool) -> Retried {
     let withheld = Withheld { w: &w, adt: p };
     let first = answer(value_of_planted(&withheld, &mut layout, &mut codes, c, &mut ground, plant, alloc));
     let waits_after_first = codes.waits(mk);
-    let (&key, &slot) = codes.table.by.iter()
-        .find(|&(_, &i)| codes.table.list[i as usize].item == mk)
-        .expect("mk was compiled before its missing ADT was reached");
+    let Some((&key, &slot)) = codes.table.by.iter()
+        .find(|&(_, &i)| codes.table.list[crate::host_index(i)].item == mk)
+        else { panic!("mk should compile before its missing ADT is reached") };
     if rollover {
         // Age the pending slot without revisiting it. The next evaluation will
         // reuse its original generation number and must still recompile it.
-        assert_eq!(codes.table.list[slot as usize].compiled_in, 1);
+        assert_eq!(codes.table.list[crate::host_index(slot)].compiled_in, 1);
         codes.table.evaluation = u64::MAX;
     }
     let second = answer(value_of_planted(&w, &mut layout, &mut codes, c, &mut ground, plant, alloc));
     assert_eq!(codes.table.evaluation, if rollover { 1 } else { 2 });
     assert_eq!(codes.table.by.get(&key), Some(&slot), "call links keep the original mono key and code slot");
-    assert_eq!(codes.table.list[slot as usize].item, mk);
+    assert_eq!(codes.table.list[crate::host_index(slot)].item, mk);
     assert_eq!(codes.table.list.iter().filter(|code| code.item == mk).count(), 1);
     let waits_after_second = codes.waits(mk);
     let compiles = (codes.compiles(mk), codes.compiles(c), codes.compiles(one));
@@ -132,7 +136,7 @@ fn retry(plant: Plant, rollover: bool) -> Retried {
 }
 
 #[test]
-fn repeated_evaluations_rebuild_literal_provenance_and_reads() {
+fn repeated_evaluations_rebuild_literal_provenance_and_reads() -> Result<(), ConstError<'static>> {
     let mut world = World::new();
     let text = world.konst("TEXT", "&str", "\"abcde\"");
     let number = world.konst("N", "i32", "37");
@@ -143,18 +147,19 @@ fn repeated_evaluations_rebuild_literal_provenance_and_reads() {
     let mut codes = Codes::new_in(alloc);
     for item in [text, number, text, text] {
         let out = super::value_of(&world, &mut layout, &mut codes, item, super::List::EMPTY, &mut ground, super::Limits::DEFAULT, alloc);
-        let Answer::Done(record) = out.unwrap() else { panic!("missing fixture body") };
-        let body = world.body(item).unwrap().unwrap();
+        let Answer::Done(record) = out? else { panic!("missing fixture body") };
+        let Ok(Some(body)) = world.body(item) else { panic!("missing fixture body") };
         assert_eq!(record.reads.as_slice(), &[body.hash]);
         if item == text {
             assert_eq!(record.data.allocs.len(), 2);
             assert_eq!(record.data.allocs[1].bytes.as_slice(), b"abcde");
         } else {
             assert_eq!(record.data.allocs.len(), 1);
-            assert_eq!(int_of(&record), 37);
+            assert_eq!(int_of(&record), Ok(37));
         }
     }
     assert_eq!(codes.compiles(text), 1);
+    Ok(())
 }
 
 #[test]
@@ -172,12 +177,12 @@ fn named_fields_share_a_value_in_declaration_order() {
         let out = super::value_of(&world, &mut layout, &mut codes, item, super::List::EMPTY, &mut ground, super::Limits::DEFAULT, alloc);
         assert_eq!(answer(out), Ok(34));
     }
-    let first = codes.table.list[0].builds[0].value.expect("pooled P");
+    let Some(first) = codes.table.list[0].builds[0].value else { panic!("expected pooled P") };
     assert_eq!(codes.table.list[1].builds[0].value, Some(first));
 }
 
 #[test]
-fn mixed_instances_keep_their_order_and_wide_bits_in_the_live_pool() {
+fn mixed_instances_keep_their_order_and_wide_bits_in_the_live_pool() -> Result<(), blaze_typeck::CheckError> {
     use blaze_ty::unified::{ConstValId, ConstValRef, InternPool, InternPoolView, MonoKeyId};
     use blaze_typeck::{PNode, UintTy};
 
@@ -189,14 +194,14 @@ fn mixed_instances_keep_their_order_and_wide_bits_in_the_live_pool() {
     let mut ground = PortableTys::new_in(alloc);
     let mut layout = Layouts::new_in(alloc);
     let mut codes = Codes::new_in(alloc);
-    let t = ground.intern(PNode::Bool).unwrap();
-    let ty = ground.intern(PNode::Uint(UintTy::U128)).unwrap();
+    let t = ground.intern(PNode::Bool)?;
+    let ty = ground.intern(PNode::Uint(UintTy::U128))?;
     let wide = (1_u128 << 127) | 9;
-    let n = ground.intern(PNode::ConstValue { ty, bits: wide }).unwrap();
-    let low = ground.intern(PNode::ConstValue { ty, bits: 9 }).unwrap();
-    let tn = ground.intern_list(&[t, n]).unwrap();
-    let nt = ground.intern_list(&[n, t]).unwrap();
-    let tl = ground.intern_list(&[t, low]).unwrap();
+    let n = ground.intern(PNode::ConstValue { ty, bits: wide })?;
+    let low = ground.intern(PNode::ConstValue { ty, bits: 9 })?;
+    let tn = ground.intern_list(&[t, n])?;
+    let nt = ground.intern_list(&[n, t])?;
+    let tl = ground.intern_list(&[t, low])?;
     for (args, expected) in [(tn, 1), (nt, 2), (tl, 3), (nt, 3), (tn, 3)] {
         let out = super::value_of(&world, &mut layout, &mut codes, item, args, &mut ground, super::Limits::DEFAULT, alloc);
         assert_eq!(answer(out), Ok(37));
@@ -207,7 +212,7 @@ fn mixed_instances_keep_their_order_and_wide_bits_in_the_live_pool() {
 
     let pool = &codes.table.pool;
     let (bytes, remap) = pool.encode_snapshot_with_remap(alloc);
-    let view = InternPoolView::from_bytes(&bytes).unwrap();
+    let Ok(view) = InternPoolView::from_bytes(&bytes) else { panic!("invalid pool snapshot") };
     assert_eq!(view.len(), pool.len());
     for (&key, &slot) in codes.table.by.iter() {
         let mono = view.mono_key(MonoKeyId::from_raw(remap[key.index()].raw()));
@@ -216,13 +221,15 @@ fn mixed_instances_keep_their_order_and_wide_bits_in_the_live_pool() {
         assert_eq!(view.ty_list(mono.ty_list).len(), 1);
         let args = view.const_list(mono.const_list);
         assert_eq!(args.len(), 1);
-        let ConstValRef::Int { bits, .. } = view.const_val(ConstValId::from_raw(args.get(0).unwrap())) else {
+        let Some(raw) = args.get(0) else { panic!("missing pooled argument") };
+        let ConstValRef::Int { bits, .. } = view.const_val(ConstValId::from_raw(raw)) else {
             panic!("expected a pooled u128 argument");
         };
         assert_eq!(bits, if slot == 2 { 9 } else { wide });
     }
     let restored = InternPool::from_snapshot(view, alloc);
     assert_eq!(restored.encode_snapshot(alloc).as_slice(), bytes.as_slice());
+    Ok(())
 }
 
 fn missing_p(p: ItemKey) -> String {

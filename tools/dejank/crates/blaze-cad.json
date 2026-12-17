@@ -1,0 +1,334 @@
+{
+  "crate": "blaze-cad",
+  "status": "clean",
+  "wave": 7,
+  "last_pr": 4083,
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Rust std host I/O in examples remains. cabin, cost, hull, mirror, pbr_hero and power_cell use Rust std for timing, arguments, files, scoped threads and console output."
+  ],
+  "fixed": [
+    {
+      "pr": 0,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove stored allocator copies from GLB scene bindings and share heap setup across three searches.",
+      "mechanism": "Group three capability vectors in GlbSceneBindings under DropWith. Guard scene bindings and loaded scenes during rendering and the heap during search. Release duplicate STL and SVG outputs and the budget vector before assertions.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate quadratic name/feature/spatial/connectivity scans across model, asset, lint, check, fidelity, camera, place, and surface pipelines",
+      "mechanism": "Replaced quadratic name/feature/part searches with ordered indexes, replaced truncated connectivity walks and quadratic spatial/seam/decal scans with complete union-find and shared BVH acceleration, eliminated repeated ancestor walks in camera fidelity, and removed finite-enum wildcards, let-chains, and allow attributes.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Harden checkpointing, geometry/grid/measurement arithmetic, singular transforms, and error propagation across CAD facade",
+      "mechanism": "Added checked snapshot endpoints and monotonic CheckpointId lookup in tx.rs, validated snapshot references before mutation, checked erosion/redistance/section-grid/lattice/image sizing and measurement conversions, stabilized barycentrics and nonfinite probe/projection/transform checks, preserved verified mesh provenance, and ensured exhausted geometric checks cannot silently pass (CHECK_SCHEMA bumped to 4).",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/part.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tx.rs"
+      ]
+    },
+    {
+      "pr": 3954,
+      "lane": "H87",
+      "severity": "P1",
+      "summary": "Fix cross-crate CAD/mesh/field/out/picture/cloth/poly/print/PBR seam mismatches across coordinates, winding, bounds, color space, textures, and schema contracts",
+      "mechanism": "Removed double translation rounding on inverse placements and double placement on attached/reflected parts; normalized Y-up GLB previews to Z-up once; fixed Flecs axis conversion and LOD/collider index reservation; corrected cloth reflection winding and glTF 2.0 checking; switched mass/UV/plate/heatmap/blueprint consumers to indexed surface bounds; shared exact position topology with STEP/3MF and fixed STEP multi-solid/tolerance, OBJ material isolation, subnormal GLB quantization, reflected GLB tangents, and full GLB material/mask reading; aligned glTF UV orientation, linear-light decal compositing, single-application normal strength, baked map retention in HDR/wireframe/secondary renders, scale-aware ray thresholds, and straight-alpha coverage; included search bounds/budgets/tolerances/assembly identity in verdict cache keys (CHECK_SCHEMA 4 -> 5) and canonicalized interference operand order.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/part.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs",
+        "crates/blaze-cad-cloth/src/detail.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-field/src/graph.rs",
+        "crates/blaze-cad-field/src/inspect.rs",
+        "crates/blaze-cad-field/src/placement.rs",
+        "crates/blaze-cad-field/src/tape.rs",
+        "crates/blaze-cad-mesh/src/bake.rs",
+        "crates/blaze-cad-mesh/src/check.rs",
+        "crates/blaze-cad-mesh/src/lib.rs",
+        "crates/blaze-cad-mesh/src/measure.rs",
+        "crates/blaze-cad-mesh/src/quant.rs",
+        "crates/blaze-cad-mesh/src/uv_project.rs",
+        "crates/blaze-cad-mesh/src/vecs.rs",
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/threemf.rs",
+        "crates/blaze-cad-picture/src/lib.rs",
+        "crates/blaze-cad-picture/src/mesh.rs",
+        "crates/blaze-cad-picture/src/quad.rs",
+        "crates/blaze-cad-picture/src/shade.rs",
+        "crates/blaze-cad-poly/src/mesh.rs",
+        "crates/blaze-cad-print/src/dfm.rs",
+        "crates/blaze-cad-print/src/heatmap.rs"
+      ]
+    },
+    {
+      "pr": 4062,
+      "lane": "H196",
+      "severity": "P1",
+      "summary": "Bound camera reports and reject stalled geometry checks.",
+      "mechanism": "Cap each camera report table at 64 MiB, reject nonprogressing subdivisions and degenerate projection steps, and bump CHECK_SCHEMA to 6.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs"
+      ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Remove 8-pass triangle-budget cutoff and fix small SVG coordinate and subpath-close parsing",
+      "mechanism": "Removed the arbitrary 8-pass cap in asset.rs budget allocation and preserved sub-epsilon SVG coordinates and closed-subpath bitset tracking in surface.rs; verified bit-for-bit determinism, workspace signature parity, and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/surface.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Migrate private CAD scratch vectors and Model part and feature storage to blaze_own::cap::Vec.",
+      "mechanism": "VecGuard pairs scratch vectors with their allocation grant and calls drop_with on scope exit, including early errors. Model releases its private vectors using the names set's allocator. Public outputs and mesh ownership contracts stay unchanged.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P2",
+      "summary": "Preserve allocation causes and replace two local test macros.",
+      "mechanism": "ModelError::Allocation carries both the operation and the original allocation failure. Check conversion bounds and UTF-8 names explicitly. Use plain Rust for property and lint tests.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs",
+        "crates/blaze-cad/src/tx.rs"
+      ]
+    },
+    {
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Moved model name indexes and CAD output buffers to cap::BTreeSet and cap::Vec. Propagated field allocation failures through modeling, checks, fidelity, and rendering.",
+      "mechanism": "Model::add, mark_feature and restore_snapshot use fallible growth and one private grant for both name indexes and both part lists. build_game_asset_planted uses guarded feature and finish sets. allocate_budgets, contact_graph, export_section_svg and quad_preview_png return linear cap vectors. ExportedStl, FidelityReport and SvgPath2D implement DropWith for export_stl, check_mesh_fidelity_report[_planted] and parse_svg_path. GameAsset, AssetReport, GameAsset::export_flecs_prefab, Exported, SurfaceCurve, BakedTexture, CameraFidelityReport, GameCameraRig::standard_views, GlbViewRender, GlbRenderSet, GlbRevisionView and GlbRevisionComparison expose cap buffers through read-only owners with LinearGuard teardown. Mesh copies use MeshVecs::copy_from and roles_mut. Guarded lod_chain, convex_hull, decompose, read_glb[_with_materials], parsed decals, partial construction, and test outputs. evaluate_decal and evaluate_decal_with_footprint return Result<Option<DecalSample>, ModelError>. Wall and interference probes, camera and mesh fidelity, placement, lint, projection, baking and section sampling propagate eval_point, eval_grad and eval_box_with failures as ModelError::Allocation. Replaced numeric casts in test oracles.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/math_tests.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "lane": "H431",
+      "severity": "P2",
+      "summary": "Removed scratch vector and camera report deref implementations, direct test std use and imported model error conversion macro.",
+      "mechanism": "Use explicit slices, CameraFidelityReport::rows and Picture::pixels. Keep simulator findings typed, write diagnostics with core::fmt and guard all three PBR test planes with LinearGuard. Implement simulator Plant and model error conversions directly and retain the typed GLB read cause and operation in camera previews.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/math_tests.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Replace Owned dereferencing with explicit borrows across CAD and its examples.",
+      "mechanism": "Owned::get exposes the guarded value. Examples use slices, checked counts and elapsed durations. The hero renderer borrows texture maps, guards three frame buffers and joins scoped workers from a bounded array.",
+      "files": [
+        "crates/blaze-cad/examples/cabin.rs",
+        "crates/blaze-cad/examples/cost.rs",
+        "crates/blaze-cad/examples/hull.rs",
+        "crates/blaze-cad/examples/mirror.rs",
+        "crates/blaze-cad/examples/pbr_hero.rs",
+        "crates/blaze-cad/examples/power_cell.rs",
+        "crates/blaze-cad/examples/shared/hull_model.rs",
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Name CAD imports in tests, examples and crate documentation. Handle test failures explicitly.",
+      "mechanism": "Replace prelude and module globs with individual symbols and check fallible camera, model and geometry test operations.",
+      "files": [
+        "crates/blaze-cad/examples/cabin.rs",
+        "crates/blaze-cad/examples/cost.rs",
+        "crates/blaze-cad/examples/hull.rs",
+        "crates/blaze-cad/examples/mirror.rs",
+        "crates/blaze-cad/examples/pbr_hero.rs",
+        "crates/blaze-cad/examples/power_cell.rs",
+        "crates/blaze-cad/examples/shared/hull_model.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Compact silhouette adjacency, fidelity witnesses, branch-and-bound heaps and checkpoint spans.",
+      "mechanism": "Index only valid normals with dense u32 offsets. Borrow feature targets and keep one winning point with the existing maxima. Derive side length from bounds and store a second box only for dual-octree searches. Derive checkpoint starts from the preceding pool ends.",
+      "files": [
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/tx.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Legacy infallible mass_properties can panic on unrepresentable output (checked_mass_properties added); PublishProof is not bound to asset bytes; direct malformed AttachmentFrame::placement keeps identity fallback",
+      "files": [
+        "crates/blaze-cad/src/part.rs",
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/region.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "JPEG and optional glTF texture transforms remain outside full import fidelity; transparent material previews lack general multilayer compositing; preencoded texture transparency needs explicit metadata; distinct OBJ/Flecs names can collide after sanitization; discarded LODs lack switch-distance metadata",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/flecs.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Camera edge adjacency is still sorted separately per view; cloth COLOR_0 metadata can tint fabric in generic glTF viewers",
+      "files": [
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad/src/surface.rs",
+      "crates/blaze-cad/src/asset.rs"
+    ],
+    "notes": "Top-level CAD facade belongs together; surface rasterization and asset preparation are candidates for internal submodules only."
+  },
+  "conclusions": [
+    "H431 reviewed #4262 call sites, grant pairing and cleanup statically. Public Owned field access is required by existing examples. The platform math oracle still compares independent platform functions with blaze-math. No builds or tests ran.",
+    "Checked measurement, grid, and transform validation precedes geometry outputs; exhausted checks no longer silently pass (#3916).",
+    "Shared BVH and union-find indexing replaces quadratic spatial and connectivity scans across check, lint, fidelity, place, camera, and surface (#3916).",
+    "Cross-crate CAD/PBR tuple seam audit verified right-handed metre/Z-up and glTF Y-up (x, z, -y) conventions, fixed 26 P1 seam mismatches across 9 crates, bumped CHECK_SCHEMA to 5, and preserved #![no_std] and all existing public signatures with zero remaining P0/P1 findings after adversarial diff review (#3954).",
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit output determinism, cross-crate signature parity, and Stage-0 compatibility; fixed triangle-budget allocation termination and SVG coordinate/subpath-close parsing (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Replace 12 is_none_or calls and one div_ceil in CAD. Use map_or(true, ...) for fidelity and surface selection. Compute section cells with a u64 quotient and remainder flag before applying the one-cell minimum. Reviewed camera_fidelity.rs, fidelity.rs, place.rs, surface.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
+    "H279 Removed the redundant trailing .. from the mesh decimation test's PartOpts in tests.rs. In check.rs, spatial_index sorts nodes by center and index with sort_unstable_by, stores subtree bounds at the median and recurses on the slices excluding it. Static review only. No builds or tests ran.",
+    "H326 Checked part, checkpoint, mesh, grid and texture access. Bounded contact and sweep work, replaced numeric casts, and made infallible length and mass conversions saturate on overflow. Six-rule static audit only. No builds or tests ran.",
+    "H345 Guarded scratch vectors and found no production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
+    "H364 reviewed allocation failures, conversions and test macro replacements. Static review only. No builds or tests ran.",
+    "H399 found no blocking outside calls. blaze-std/src/cad.rs only re-exports items. Preserved the example call patterns for hull, cost, cabin, mirror, pbr_hero and power_cell in crates/blaze-cad/examples. FiniteF32, FiniteF64 and IntNarrowExt adoption awaits blaze-std dependency wiring and resolution of the optional CAD facade dependency cycle. Static source and caller inspection plus jq validation only. No local builds, checks or tests.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change.",
+    "H531 Default 64-bit rustc layout (not(mblaze)), in bytes. HalfEdge 32 -> 28, normal slot 32 -> 24 with degenerate faces omitted, FeatureAcc 320 -> 104, MinNode 64 -> 56, single-box MinEntry 104 -> 56 (dual stays 104), CheckpointSpan 20 -> 12. Private scratch and transaction records only. Static review only. No builds or tests ran."
+  ]
+}

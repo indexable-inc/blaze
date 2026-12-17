@@ -11,10 +11,11 @@ use blaze_own::{Alloc, DropWith};
 use super::{
     BoundaryMode, CuteTileAnnotation, ElemOp, IndexSpace, MonoidOp, NumericPolicy, ScalarTy, Shape,
 };
-use crate::numeric::{u32_to_f32, u32_to_usize, u64_low_u32, usize_low_u32};
+use crate::numeric::{u32_to_f32, u32_to_usize, usize_to_u32_sat};
 
 /// Dense typed handle to a node inside a [`ComputeGraph`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct ComputeNodeId(pub u32);
 
@@ -81,12 +82,12 @@ impl ComputeOp {
     pub fn for_each_input(self, mut f: impl FnMut(ComputeNodeId)) {
         match self {
             Self::Input { .. } => {}
-            Self::Map { inputs, arity, .. } => {
+            Self::Map { inputs: [first, second], arity, .. } => {
                 if arity >= 1 {
-                    f(inputs[0]);
+                    f(first);
                 }
                 if arity >= 2 {
-                    f(inputs[1]);
+                    f(second);
                 }
             }
             Self::MatMul { lhs, rhs, .. } => {
@@ -119,10 +120,10 @@ impl ComputeOp {
                 shape.hash_into(h);
                 h.update(&[ty.compute_tag()]);
             }
-            Self::Map { inputs, arity, kind, space } => {
+            Self::Map { inputs: [first, second], arity, kind, space } => {
                 h.update(&[1, arity])
-                    .update(&inputs[0].0.to_le_bytes())
-                    .update(&inputs[1].0.to_le_bytes());
+                    .update(&first.0.to_le_bytes())
+                    .update(&second.0.to_le_bytes());
                 kind.hash_into(h);
                 space.hash_into(h);
             }
@@ -196,7 +197,7 @@ impl ComputeOp {
 }
 
 /// One node in a [`ComputeGraph`]: operation, result shape, scalar type, and numeric contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct ComputeNode {
     pub op: ComputeOp,
     pub shape: Shape,
@@ -226,7 +227,7 @@ pub enum ComputeGraphError {
     /// A fused node violates its own [`NumericPolicy`] contract (e.g. `FusedFlashAttention`
     /// under `STRICT` policy).
     PolicyViolation { node: ComputeNodeId },
-    /// Invalid tiling or worklist bound (`0` tile size, waves, or capacity).
+    /// A graph, tensor or operation bound is invalid or cannot be represented.
     InvalidBound { node: ComputeNodeId },
     /// Graph has no outputs registered.
     EmptyOutputs,
@@ -272,7 +273,7 @@ impl fmt::Display for ComputeGraphError {
             Self::InvalidBound { node } => {
                 write!(
                     f,
-                    "AIR compute node {node:?} has invalid tile, worklist, FFT, or stencil bound"
+                    "AIR compute node {node:?} has invalid graph, tensor, tile, worklist, FFT, or stencil bound"
                 )
             }
             Self::EmptyOutputs => f.write_str("AIR compute graph has no outputs"),
@@ -320,6 +321,7 @@ pub struct ComputeGraph {
     nodes: Vec<ComputeNode>,
     outputs: Vec<ComputeNodeId>,
     dead: Vec<bool>,
+    mutation_error: Option<ComputeGraphError>,
     tiles: Vec<(ComputeNodeId, CuteTileAnnotation)>,
 }
 
@@ -338,6 +340,7 @@ impl ComputeGraph {
             nodes: Vec::new(),
             outputs: Vec::new(),
             dead: Vec::new(),
+            mutation_error: None,
             tiles: Vec::new(),
         }
     }
@@ -383,8 +386,10 @@ impl ComputeGraph {
 
     /// Fetches the optional CuTe storage annotation for a node.
     pub fn tile(&self, id: ComputeNodeId) -> Option<CuteTileAnnotation> {
-        let index = self.tiles.binary_search_by_key(&id, |entry| entry.0).ok()?;
-        Some(self.tiles[index].1)
+        match self.tiles.binary_search_by_key(&id, |entry| entry.0) {
+            Ok(index) => self.tiles.get(index).map(|entry| entry.1),
+            Err(_) => None,
+        }
     }
 
     /// Updates the CuTe storage annotation. Returns false if the node ID is out of bounds.
@@ -395,11 +400,20 @@ impl ComputeGraph {
             return false;
         }
         match (self.tiles.binary_search_by_key(&id, |entry| entry.0), tile) {
-            (Ok(index), Some(tile)) => self.tiles[index].1 = tile,
+            (Ok(index), Some(tile)) => {
+                let Some(entry) = self.tiles.get_mut(index) else { return false };
+                entry.1 = tile;
+            }
             (Ok(index), None) => {
                 self.tiles.remove_shift(index);
             }
-            (Err(index), Some(tile)) => self.tiles.insert_shift(index, (id, tile)),
+            (Err(index), Some(tile)) => {
+                if self.tiles.try_reserve(1).is_err() {
+                    self.mutation_error = Some(ComputeGraphError::InvalidBound { node: id });
+                    return false;
+                }
+                self.tiles.insert_shift(index, (id, tile));
+            }
             (Err(_), None) => {}
         }
         true
@@ -412,7 +426,15 @@ impl ComputeGraph {
 
     /// Appends a raw [`ComputeNode`] and returns its [`ComputeNodeId`].
     pub fn push_node(&mut self, node: ComputeNode) -> ComputeNodeId using alloc: Alloc<'_> {
-        let id = ComputeNodeId(usize_low_u32(self.nodes.len()));
+        let id = ComputeNodeId(usize_to_u32_sat(self.nodes.len()));
+        // Reserve MAX as an invalid handle, never alias an earlier node on exhaustion.
+        if id.0 == u32::MAX
+            || self.nodes.try_reserve(1).is_err()
+            || self.dead.try_reserve(1).is_err()
+        {
+            self.mutation_error = Some(ComputeGraphError::InvalidBound { node: id });
+            return ComputeNodeId(u32::MAX);
+        }
         self.nodes.push(node);
         self.dead.push(false);
         id
@@ -420,13 +442,15 @@ impl ComputeGraph {
 
     /// Marks `id` as a graph output.
     pub fn add_output(&mut self, id: ComputeNodeId) using alloc: Alloc<'_> {
-        self.outputs.push(id);
+        if self.outputs.len() >= u32_to_usize(u32::MAX) || self.outputs.try_push(id).is_err() {
+            self.mutation_error = Some(ComputeGraphError::InvalidBound { node: id });
+        }
     }
 
     /// Replaces the graph's output list with a single `id`.
     pub fn set_output(&mut self, id: ComputeNodeId) using alloc: Alloc<'_> {
         self.outputs.clear();
-        self.outputs.push(id);
+        self.add_output(id);
     }
 
     /// Adds a typed tensor input parameter node.
@@ -448,7 +472,7 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, ty) = self.node_shape_ty(input);
-        let space = IndexSpace::Dense { len: u64_low_u32(shape.elem_count()) };
+        let space = IndexSpace::Dense { len: u32::try_from(shape.elem_count()).unwrap_or(u32::MAX) };
         self.push_node(ComputeNode {
             op: ComputeOp::Map { inputs: [input, input], arity: 1, kind, space },
             shape,
@@ -489,7 +513,7 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, _) = self.node_shape_ty(input);
-        let space = IndexSpace::Dense { len: u64_low_u32(shape.elem_count()) };
+        let space = IndexSpace::Dense { len: u32::try_from(shape.elem_count()).unwrap_or(u32::MAX) };
         self.push_node(ComputeNode {
             op: ComputeOp::Map { inputs: [input, input], arity: 1, kind: ElemOp::Cast, space },
             shape,
@@ -507,7 +531,7 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, ty) = self.node_shape_ty(lhs);
-        let space = IndexSpace::Dense { len: u64_low_u32(shape.elem_count()) };
+        let space = IndexSpace::Dense { len: u32::try_from(shape.elem_count()).unwrap_or(u32::MAX) };
         self.push_node(ComputeNode {
             op: ComputeOp::Map { inputs: [lhs, rhs], arity: 2, kind, space },
             shape,
@@ -526,9 +550,9 @@ impl ComputeGraph {
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (lhs_shape, ty) = self.node_shape_ty(lhs);
         let (rhs_shape, _) = self.node_shape_ty(rhs);
-        let m = lhs_shape.dims[0];
-        let k = lhs_shape.dims[1];
-        let n = if transpose_rhs { rhs_shape.dims[0] } else { rhs_shape.dims[1] };
+        let [m, k, ..] = lhs_shape.dims;
+        let [rhs_rows, rhs_cols, ..] = rhs_shape.dims;
+        let n = if transpose_rhs { rhs_rows } else { rhs_cols };
         self.push_node(ComputeNode {
             op: ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs },
             shape: Shape::d2(m, n),
@@ -545,8 +569,9 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, ty) = self.node_shape_ty(input);
+        let [first, second, ..] = shape.dims;
         let (rows, cols) =
-            if shape.rank == 2 { (shape.dims[0], shape.dims[1]) } else { (1, shape.dims[0]) };
+            if shape.rank == 2 { (first, second) } else { (1, first) };
         self.push_node(ComputeNode {
             op: ComputeOp::Softmax { input, axis, rows, cols },
             shape,
@@ -599,8 +624,8 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, ty) = self.node_shape_ty(input);
-        let height = shape.dims[0];
-        let width = shape.dims[1];
+        let [height, width, ..] = shape.dims;
+
         self.push_node(ComputeNode {
             op: ComputeOp::Fft2d { input, width, height, inverse },
             shape,
@@ -618,8 +643,8 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, ty) = self.node_shape_ty(input);
-        let height = shape.dims[0];
-        let width = shape.dims[1];
+        let [height, width, ..] = shape.dims;
+
         self.push_node(ComputeNode {
             op: ComputeOp::Stencil2d { input, width, height, radius, boundary },
             shape,
@@ -630,13 +655,32 @@ impl ComputeGraph {
 
     /// Replaces a node in place for e-graph rewrites and clears its previous tile annotation.
     pub fn replace_node(&mut self, id: ComputeNodeId, node: ComputeNode) using alloc: Alloc<'_> {
-        self.nodes[id.index()] = node;
+        let Some(slot) = self.nodes.get_mut(id.index()) else {
+            self.record_invalid_mutation(id);
+            return;
+        };
+        *slot = node;
         self.set_tile(id, None);
     }
 
     /// Sets the dead flag for a node while retaining its ID.
     pub fn set_dead(&mut self, id: ComputeNodeId, is_dead: bool) {
-        self.dead[id.index()] = is_dead;
+        let Some(slot) = self.dead.get_mut(id.index()) else {
+            self.record_invalid_mutation(id);
+            return;
+        };
+        *slot = is_dead;
+    }
+
+    // The infallible rewrite API defers invalid handles to the next verification.
+    fn record_invalid_mutation(&mut self, target: ComputeNodeId) {
+        if self.mutation_error.is_none() {
+            self.mutation_error = Some(ComputeGraphError::InvalidNodeRef {
+                consumer: None,
+                target,
+                node_count: usize_to_u32_sat(self.nodes.len()),
+            });
+        }
     }
 
     #[inline]
@@ -647,44 +691,37 @@ impl ComputeGraph {
     /// Verifies structural invariants, acyclicity, shapes, and numeric contracts once,
     /// returning a [`VerifiedGraph`] proof token.
     pub fn verify(&self) -> Result<VerifiedGraph, ComputeGraphError> {
+        if let Some(error) = self.mutation_error {
+            return Err(error);
+        }
+        let Ok(output_count) = u32::try_from(self.outputs.len()) else {
+            return Err(ComputeGraphError::InvalidBound { node: ComputeNodeId(u32::MAX) });
+        };
         if self.outputs.is_empty() {
             return Err(ComputeGraphError::EmptyOutputs);
         }
-        let node_count = usize_low_u32(self.nodes.len());
+        let node_count = usize_to_u32_sat(self.nodes.len());
         let mut live_nodes = 0u32;
 
         for (idx, node) in self.nodes.iter().enumerate() {
-            let id = ComputeNodeId(usize_low_u32(idx));
-            if self.dead[idx] {
+            let id = ComputeNodeId(usize_to_u32_sat(idx));
+            if self.is_dead(id) {
                 continue;
             }
+            // push_node reserves MAX, so even an all-live graph fits this count.
             live_nodes += 1;
 
             if node.shape.rank > 4 {
                 return Err(ComputeGraphError::InvalidRank { node: id, rank: node.shape.rank });
             }
 
-            let mut ref_err: Option<ComputeGraphError> = None;
-            node.op.for_each_input(|dep| {
-                if ref_err.is_some() {
-                    return;
-                }
-                if dep.0 >= id.0 || dep.0 >= node_count {
-                    ref_err = Some(ComputeGraphError::InvalidNodeRef {
-                        consumer: Some(id),
-                        target: dep,
-                        node_count,
-                    });
-                } else if self.dead[dep.index()] {
-                    ref_err =
-                        Some(ComputeGraphError::DeadNodeRef { consumer: Some(id), target: dep });
-                }
-            });
-            if let Some(err) = ref_err {
-                return Err(err);
+            let mut bytes = node.ty.bytes();
+            for axis in 0..node.shape.rank {
+                let extent = node.shape.dim(axis).ok_or(ComputeGraphError::InvalidBound { node: id })?;
+                bytes = bytes.checked_mul(u64::from(extent))
+                    .ok_or(ComputeGraphError::InvalidBound { node: id })?;
             }
-
-            self.verify_node_semantics(id, node)?;
+            self.verify_node_semantics(id, node, node_count)?;
         }
 
         for &(node, tile) in self.tiles.iter() {
@@ -701,7 +738,7 @@ impl ComputeGraph {
                     node_count,
                 });
             }
-            if self.dead[out.index()] {
+            if self.is_dead(out) {
                 return Err(ComputeGraphError::DeadNodeRef { consumer: None, target: out });
             }
         }
@@ -709,7 +746,7 @@ impl ComputeGraph {
         Ok(VerifiedGraph {
             node_count,
             live_nodes,
-            output_count: usize_low_u32(self.outputs.len()),
+            output_count,
             digest: self.content_id(),
         })
     }
@@ -718,7 +755,23 @@ impl ComputeGraph {
         &self,
         id: ComputeNodeId,
         node: &ComputeNode,
+        node_count: u32,
     ) -> Result<(), ComputeGraphError> {
+        let operand_shape = |target: ComputeNodeId| {
+            let invalid = ComputeGraphError::InvalidNodeRef {
+                consumer: Some(id),
+                target,
+                node_count,
+            };
+            if target.0 >= id.0 {
+                return Err(invalid);
+            }
+            let producer = self.node(target).ok_or(invalid)?;
+            if self.is_dead(target) {
+                return Err(ComputeGraphError::DeadNodeRef { consumer: Some(id), target });
+            }
+            Ok(producer.shape)
+        };
         match node.op {
             ComputeOp::Input { shape, ty, .. } => {
                 if shape != node.shape {
@@ -736,7 +789,12 @@ impl ComputeGraph {
                     });
                 }
             }
-            ComputeOp::Map { inputs, arity, kind, .. } => {
+            ComputeOp::Map { inputs: [first, second], arity, kind, space } => {
+                if let IndexSpace::Dense { len } = space {
+                    if u64::from(len) != node.shape.elem_count() {
+                        return Err(ComputeGraphError::InvalidBound { node: id });
+                    }
+                }
                 let expected = kind.expected_arity();
                 if arity != expected {
                     return Err(ComputeGraphError::InvalidArity {
@@ -745,7 +803,7 @@ impl ComputeGraph {
                         actual: arity,
                     });
                 }
-                let s0 = self.nodes[inputs[0].index()].shape;
+                let s0 = operand_shape(first)?;
                 if s0 != node.shape {
                     return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
@@ -754,7 +812,7 @@ impl ComputeGraph {
                     });
                 }
                 if arity == 2 {
-                    let s1 = self.nodes[inputs[1].index()].shape;
+                    let s1 = operand_shape(second)?;
                     if s1 != s0 {
                         return Err(ComputeGraphError::ShapeMismatch {
                             node: id,
@@ -768,8 +826,8 @@ impl ComputeGraph {
                 }
             }
             ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
-                let ls = self.nodes[lhs.index()].shape;
-                let rs = self.nodes[rhs.index()].shape;
+                let ls = operand_shape(lhs)?;
+                let rs = operand_shape(rhs)?;
                 let exp_l = Shape::d2(m, k);
                 if ls != exp_l {
                     return Err(ComputeGraphError::ShapeMismatch {
@@ -796,7 +854,7 @@ impl ComputeGraph {
                 }
             }
             ComputeOp::Softmax { input, axis, rows, cols } => {
-                let ins = self.nodes[input.index()].shape;
+                let ins = operand_shape(input)?;
                 if axis >= ins.rank {
                     return Err(ComputeGraphError::InvalidAxis { node: id, axis, rank: ins.rank });
                 }
@@ -821,7 +879,12 @@ impl ComputeGraph {
             }
             ComputeOp::Reduce { input, axis, .. }
             | ComputeOp::FusedMapReduce { input, axis, .. } => {
-                let ins = self.nodes[input.index()].shape;
+                let ins = operand_shape(input)?;
+                if matches!(node.op, ComputeOp::FusedMapReduce { map_op: ElemOp::NegInfMask, .. })
+                    && ins.rank != 2
+                {
+                    return Err(ComputeGraphError::InvalidRank { node: id, rank: ins.rank });
+                }
                 let Some(exp) = ins.reduce_axis(axis) else {
                     return Err(ComputeGraphError::InvalidAxis { node: id, axis, rank: ins.rank });
                 };
@@ -842,7 +905,7 @@ impl ComputeGraph {
                 }
                 let exp = Shape::d2(seq_len, head_dim);
                 for dep in [q, k, v] {
-                    let s = self.nodes[dep.index()].shape;
+                    let s = operand_shape(dep)?;
                     if s != exp {
                         return Err(ComputeGraphError::ShapeMismatch {
                             node: id,
@@ -863,7 +926,7 @@ impl ComputeGraph {
                 if max_waves == 0 || capacity == 0 {
                     return Err(ComputeGraphError::InvalidBound { node: id });
                 }
-                let expected = self.nodes[initial.index()].shape;
+                let expected = operand_shape(initial)?;
                 if node.shape != expected {
                     return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
@@ -880,7 +943,7 @@ impl ComputeGraph {
                 {
                     return Err(ComputeGraphError::InvalidBound { node: id });
                 }
-                let ins = self.nodes[input.index()].shape;
+                let ins = operand_shape(input)?;
                 let valid_in =
                     ins == Shape::d2(height, width) || ins == Shape::d3(height, width, 2);
                 if !valid_in {
@@ -903,7 +966,7 @@ impl ComputeGraph {
                 if radius < 1 || radius > 4 || width == 0 || height == 0 {
                     return Err(ComputeGraphError::InvalidBound { node: id });
                 }
-                let ins = self.nodes[input.index()].shape;
+                let ins = operand_shape(input)?;
                 let exp = Shape::d2(height, width);
                 if ins != exp {
                     return Err(ComputeGraphError::ShapeMismatch {
@@ -926,10 +989,14 @@ impl ComputeGraph {
 
     /// Computes a deterministic BLAKE3 [`ContentId`] over all live nodes and outputs.
     pub fn content_id(&self) -> ContentId {
-        let mut h = Hasher::new("blaze air compute graph 1");
-        h.update(&usize_low_u32(self.nodes.len()).to_le_bytes());
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if self.dead[idx] {
+        let mut h = if self.mutation_error.is_some() {
+            Hasher::new("blaze air compute graph invalid mutation 1")
+        } else {
+            Hasher::new("blaze air compute graph 1")
+        };
+        h.update(&usize_to_u32_sat(self.nodes.len()).to_le_bytes());
+        for (node, &dead) in self.nodes.iter().zip(self.dead.iter()) {
+            if dead {
                 h.update(&[0]);
                 continue;
             }
@@ -939,7 +1006,7 @@ impl ComputeGraph {
             h.update(&[node.ty.compute_tag()]);
             node.policy.hash_into(&mut h);
         }
-        h.update(&usize_low_u32(self.outputs.len()).to_le_bytes());
+        h.update(&usize_to_u32_sat(self.outputs.len()).to_le_bytes());
         for &out in self.outputs.iter() {
             h.update(&out.0.to_le_bytes());
         }
@@ -961,8 +1028,8 @@ impl ComputeGraph {
     /// Estimated total floating-point / arithmetic operations across all live nodes.
     pub fn estimated_flops(&self) -> u64 {
         let mut total = 0u64;
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if self.dead[idx] {
+        for (node, &dead) in self.nodes.iter().zip(self.dead.iter()) {
+            if dead {
                 continue;
             }
             total = total.saturating_add(self.node_flops(node));
@@ -973,8 +1040,8 @@ impl ComputeGraph {
     /// Estimated total HBM memory traffic (reads + writes in bytes) across all live nodes.
     pub fn estimated_hbm_bytes(&self) -> u64 {
         let mut total = 0u64;
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if self.dead[idx] {
+        for (node, &dead) in self.nodes.iter().zip(self.dead.iter()) {
+            if dead {
                 continue;
             }
             total = total.saturating_add(self.node_hbm_bytes(node));
@@ -985,9 +1052,9 @@ impl ComputeGraph {
     /// Estimated host-to-device + device-to-host I/O boundary bytes (live inputs + outputs).
     pub fn estimated_io_bytes(&self) -> u64 {
         let mut total = 0u64;
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if !self.dead[idx] && matches!(node.op, ComputeOp::Input { .. }) {
-                total = total.saturating_add(self.tensor_bytes(ComputeNodeId(usize_low_u32(idx))));
+        for (node, &dead) in self.nodes.iter().zip(self.dead.iter()) {
+            if !dead && matches!(node.op, ComputeOp::Input { .. }) {
+                total = total.saturating_add(node.shape.elem_count().saturating_mul(node.ty.bytes()));
             }
         }
         for &out in self.outputs.iter() {
@@ -1076,13 +1143,13 @@ impl ComputeGraph {
         let out_bytes = node.shape.elem_count().saturating_mul(node.ty.bytes());
         match node.op {
             ComputeOp::Input { .. } => 0,
-            ComputeOp::Map { inputs, arity, .. } => {
+            ComputeOp::Map { inputs: [first, second], arity, .. } => {
                 let mut read = 0u64;
                 if arity >= 1 {
-                    read = read.saturating_add(self.tensor_bytes(inputs[0]));
+                    read = read.saturating_add(self.tensor_bytes(first));
                 }
-                if arity >= 2 && inputs[1] != inputs[0] {
-                    read = read.saturating_add(self.tensor_bytes(inputs[1]));
+                if arity >= 2 && second != first {
+                    read = read.saturating_add(self.tensor_bytes(second));
                 }
                 read.saturating_add(out_bytes)
             }
@@ -1119,9 +1186,12 @@ impl ComputeGraph {
 
 /// Maximum recursion depth for looplet simplification and co-iteration (`bounded-progress`).
 const MAX_LOOPLET_DEPTH: usize = 64;
+// Depth alone cannot bound a binary DAG that visits shared children repeatedly.
+const MAX_LOOPLET_VISITS: usize = 65_536;
 
 /// Dense typed handle to a [`LoopletNode`] inside a [`LoopletProgram`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct LoopletId(pub u32);
 
@@ -1155,12 +1225,10 @@ pub enum LoopletKind {
 }
 
 impl LoopletKind {
-    /// Constructs a [`LoopletKind::Run`] from an `f32`, normalizing `-0.0` to `+0.0`.
+    /// Constructs a constant run preserving all IEEE bits, including the sign of zero.
     #[inline]
     pub const fn run_f32(value: f32) -> Self {
-        let raw = value.to_bits();
-        let bits = if (raw & 0x7fff_ffff) == 0 { 0 } else { raw };
-        Self::Run { value_bits: bits }
+        Self::Run { value_bits: value.to_bits() }
     }
 
     /// Returns the constant `f32` value if this looplet is a [`LoopletKind::Run`].
@@ -1284,7 +1352,7 @@ impl LoopletKind {
 }
 
 /// One interval-bounded looplet node `[lo, hi)` in a [`LoopletProgram`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct LoopletNode {
     pub lo: u32,
     pub hi: u32,
@@ -1311,13 +1379,14 @@ impl LoopletNode {
 }
 
 /// Algebraic simplification and co-iteration counters recorded by [`LoopletProgram`].
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
+#[derive(Default)]
 pub struct LoopletSimplifyStats {
-    /// Count of zero-annihilator collapses (`Run(0) * x -> Run(0)`, `Scale(0)(x) -> Run(0)`).
+    /// Count of known products folded to signed zero.
     pub zero_collapses: u32,
     /// Count of constant-run folds (`Run(c) + Run(d) -> Run(c + d)`, identical `Sequence`/`Spike` merges).
     pub run_folds: u32,
-    /// Count of algebraic identity eliminations (`Run(0) + x -> x`, `Run(1) * x -> x`).
+    /// Count of identical-branch eliminations.
     pub identity_eliminations: u32,
     /// Count of empty-interval `[lo, lo)` eliminations.
     pub empty_eliminations: u32,
@@ -1413,9 +1482,10 @@ impl LoopletProgram {
         &mut self,
         node: LoopletNode,
     ) -> LoopletId using alloc: Alloc<'_> {
-        let raw_id = if let Ok(v) = u32::try_from(self.nodes.len()) { v } else { u32::MAX };
-        let id = LoopletId(raw_id);
-        self.nodes.push(node);
+        let id = LoopletId(usize_to_u32_sat(self.nodes.len()));
+        if id.0 == u32::MAX || self.nodes.try_push(node).is_err() {
+            return LoopletId(u32::MAX);
+        }
         id
     }
 
@@ -1451,8 +1521,7 @@ impl LoopletProgram {
         body: LoopletId,
         tail: f32,
     ) -> LoopletId using alloc: Alloc<'_> {
-        let raw = tail.to_bits();
-        let tail_bits = if (raw & 0x7fff_ffff) == 0 { 0 } else { raw };
+        let tail_bits = tail.to_bits();
         self.push(LoopletNode { lo, hi, kind: LoopletKind::Spike { body, tail_bits } })
     }
 
@@ -1581,16 +1650,22 @@ impl LoopletProgram {
     /// Algebraically simplifies `id` using Finch rewrite laws via an explicit bounded worklist
     /// (zero recursion):
     /// - Empty interval `[lo, hi)` (`lo >= hi`) -> `Run(0.0)`
-    /// - Zero-collapse: `Run(0) * x -> Run(0)`, `x * Run(0) -> Run(0)`, `Scale(0)(x) -> Run(0)`
-    /// - Constant folding: `Run(c) + Run(d) -> Run(c + d)`, `Run(c) - Run(d) -> Run(c - d)`,
-    ///   `Run(c) * Run(d) -> Run(c * d)`, `Scale(s)(Run(c)) -> Run(c * s)`
-    /// - Algebraic identities: `Run(0) + x -> x`, `x + Run(0) -> x`, `x - Run(0) -> x`,
-    ///   `Run(1) * x -> x`, `x * Run(1) -> x`, `Scale(1)(x) -> x`
+    /// - Only fold arithmetic on known runs. Unknown inputs may be signed zero, NaN
+    ///   or infinite, and this IR has no fast-math permission.
     /// - Piecewise merges: identical adjacent `Sequence(Run(c), Run(c)) -> Run(c)`,
     ///   degenerate `Spike(Run(c), c) -> Run(c)`, empty-half `Sequence` collapse.
     pub fn simplify(
         &mut self,
         root_id: LoopletId,
+    ) -> LoopletId using alloc: Alloc<'_> {
+        let mut remaining = MAX_LOOPLET_VISITS;
+        self.simplify_bounded(root_id, &mut remaining)
+    }
+
+    fn simplify_bounded(
+        &mut self,
+        root_id: LoopletId,
+        remaining: &mut usize,
     ) -> LoopletId using alloc: Alloc<'_> {
         enum Work {
             Visit {
@@ -1634,6 +1709,12 @@ impl LoopletProgram {
         while let Some(step) = work.pop() {
             match step {
                 Work::Visit { id, depth } => {
+                    if *remaining == 0 {
+                        work.free();
+                        results.free();
+                        return root_id;
+                    }
+                    *remaining -= 1;
                     if depth >= MAX_LOOPLET_DEPTH {
                         results.push(id);
                         continue;
@@ -1644,7 +1725,8 @@ impl LoopletProgram {
                     };
                     if node.lo >= node.hi {
                         if !node.kind.is_zero_run() {
-                            self.stats.empty_eliminations += 1;
+                            self.stats.empty_eliminations =
+                                self.stats.empty_eliminations.saturating_add(1);
                             let z = self.run(node.lo, node.lo, 0.0);
                             results.push(z);
                         } else {
@@ -1663,7 +1745,7 @@ impl LoopletProgram {
                         LoopletKind::Spike { body, tail_bits } => {
                             let tail = f32::from_bits(tail_bits);
                             if node.hi == node.lo.saturating_add(1) {
-                                self.stats.run_folds += 1;
+                                self.stats.run_folds = self.stats.run_folds.saturating_add(1);
                                 let r = self.run(node.lo, node.hi, tail);
                                 results.push(r);
                             } else {
@@ -1675,10 +1757,12 @@ impl LoopletProgram {
                         }
                         LoopletKind::Sequence { split, first, second } => {
                             if split <= node.lo {
-                                self.stats.empty_eliminations += 1;
+                                self.stats.empty_eliminations =
+                                    self.stats.empty_eliminations.saturating_add(1);
                                 work.push(Work::Visit { id: second, depth: depth + 1 });
                             } else if split >= node.hi {
-                                self.stats.empty_eliminations += 1;
+                                self.stats.empty_eliminations =
+                                    self.stats.empty_eliminations.saturating_add(1);
                                 work.push(Work::Visit { id: first, depth: depth + 1 });
                             } else {
                                 work.push(
@@ -1728,11 +1812,9 @@ impl LoopletProgram {
                 Work::FinishSpike { id, node, orig_body, tail_bits } => {
                     let s_body = results.pop().unwrap_or(orig_body);
                     let tail = f32::from_bits(tail_bits);
-                    let out = if let Some(bn) = self.nodes.as_slice().get(s_body.index()).copied()
-                        && let Some(c) = bn.kind.run_value()
-                        && c.to_bits() == tail_bits
-                    {
-                        self.stats.run_folds += 1;
+                    let body = self.node(s_body).and_then(|n| n.kind.run_value());
+                    let out = if let Some(c) = body.filter(|v| v.to_bits() == tail_bits) {
+                        self.stats.run_folds = self.stats.run_folds.saturating_add(1);
                         self.run(node.lo, node.hi, c)
                     } else if s_body != orig_body {
                         self.spike(node.lo, node.hi, s_body, tail)
@@ -1744,14 +1826,10 @@ impl LoopletProgram {
                 Work::FinishSequence { id, node, split, orig_first, orig_second } => {
                     let ss = results.pop().unwrap_or(orig_second);
                     let sf = results.pop().unwrap_or(orig_first);
-                    let out = if let (Some(fn_), Some(sn_)) = (
-                        self.nodes.as_slice().get(sf.index()).copied(),
-                        self.nodes.as_slice().get(ss.index()).copied(),
-                    ) && let (Some(cf), Some(cs)) =
-                        (fn_.kind.run_value(), sn_.kind.run_value())
-                        && cf.to_bits() == cs.to_bits()
-                    {
-                        self.stats.run_folds += 1;
+                    let out = if let Some(cf) = self.node(sf).and_then(|n| n.kind.run_value()).filter(|v| {
+                        self.node(ss).is_some_and(|n| n.kind == LoopletKind::run_f32(*v))
+                    }) {
+                        self.stats.run_folds = self.stats.run_folds.saturating_add(1);
                         self.run(node.lo, node.hi, cf)
                     } else if sf != orig_first || ss != orig_second {
                         self.sequence(node.lo, node.hi, split, sf, ss)
@@ -1764,16 +1842,13 @@ impl LoopletProgram {
                     let se = results.pop().unwrap_or(orig_else);
                     let st = results.pop().unwrap_or(orig_then);
                     let out = if st == se {
-                        self.stats.identity_eliminations += 1;
+                        self.stats.identity_eliminations =
+                            self.stats.identity_eliminations.saturating_add(1);
                         st
-                    } else if let (Some(tn), Some(en)) = (
-                        self.nodes.as_slice().get(st.index()).copied(),
-                        self.nodes.as_slice().get(se.index()).copied(),
-                    ) && let (Some(ct), Some(ce)) =
-                        (tn.kind.run_value(), en.kind.run_value())
-                        && ct.to_bits() == ce.to_bits()
-                    {
-                        self.stats.run_folds += 1;
+                    } else if let Some(ct) = self.node(st).and_then(|n| n.kind.run_value()).filter(|v| {
+                        self.node(se).is_some_and(|n| n.kind == LoopletKind::run_f32(*v))
+                    }) {
+                        self.stats.run_folds = self.stats.run_folds.saturating_add(1);
                         self.run(node.lo, node.hi, ct)
                     } else if st != orig_then || se != orig_else {
                         self.switch(node.lo, node.hi, cond_slot, threshold, st, se)
@@ -1785,93 +1860,23 @@ impl LoopletProgram {
                 Work::FinishThunk { id, node, expr_op, orig_lhs, orig_rhs } => {
                     let sr = if orig_rhs.is_some() { results.pop() } else { None };
                     let sl = results.pop().unwrap_or(orig_lhs);
-                    let l_node = self.nodes.as_slice().get(sl.index()).copied();
-                    let r_node = sr.and_then(|r| self.nodes.as_slice().get(r.index()).copied());
-
-                    let mut simplified_out = None;
-                    match expr_op {
-                        ElemOp::Mul => {
-                            let r_id = sr.unwrap_or(sl);
-                            let r_kind = r_node.map(|n| n.kind).or_else(|| l_node.map(|n| n.kind));
-                            let l_kind = l_node.map(|n| n.kind);
-                            if l_kind.is_some_and(LoopletKind::is_zero_run)
-                                || r_kind.is_some_and(LoopletKind::is_zero_run)
-                            {
-                                self.stats.zero_collapses += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, 0.0));
-                            } else if let (Some(lc), Some(rc)) = (
-                                l_kind.and_then(LoopletKind::run_value),
-                                r_kind.and_then(LoopletKind::run_value),
-                            ) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, lc * rc));
-                            } else if l_kind.is_some_and(LoopletKind::is_one_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(r_id);
-                            } else if r_kind.is_some_and(LoopletKind::is_one_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(sl);
-                            }
+                    let lhs = self.node(sl).and_then(|n| n.kind.run_value());
+                    let rhs = self.node(sr.unwrap_or(sl)).and_then(|n| n.kind.run_value());
+                    // An omitted rhs denotes a self-binary operation. Never infer a
+                    // constant from just one operand or erase an untyped cast.
+                    let folded = match expr_op {
+                        ElemOp::Mul => lhs.zip(rhs).map(|(a, b)| a * b),
+                        ElemOp::Add => lhs.zip(rhs).map(|(a, b)| a + b),
+                        ElemOp::Sub => lhs.zip(rhs).map(|(a, b)| a - b),
+                        ElemOp::Scale(bits) => lhs.map(|a| a * f32::from_bits(bits)),
+                        ElemOp::Cast | ElemOp::Exp | ElemOp::NegInfMask => None,
+                    };
+                    let out = if let Some(value) = folded {
+                        self.stats.run_folds = self.stats.run_folds.saturating_add(1);
+                        if value == 0.0 && matches!(expr_op, ElemOp::Mul | ElemOp::Scale(_)) {
+                            self.stats.zero_collapses = self.stats.zero_collapses.saturating_add(1);
                         }
-                        ElemOp::Add => {
-                            let r_id = sr.unwrap_or(sl);
-                            let l_kind = l_node.map(|n| n.kind);
-                            let r_kind = r_node.map(|n| n.kind).or(l_kind);
-                            if let (Some(lc), Some(rc)) = (
-                                l_kind.and_then(LoopletKind::run_value),
-                                r_kind.and_then(LoopletKind::run_value),
-                            ) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, lc + rc));
-                            } else if l_kind.is_some_and(LoopletKind::is_zero_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(r_id);
-                            } else if r_kind.is_some_and(LoopletKind::is_zero_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(sl);
-                            }
-                        }
-                        ElemOp::Sub => {
-                            let l_kind = l_node.map(|n| n.kind);
-                            let r_kind = r_node.map(|n| n.kind).or(l_kind);
-                            if let (Some(lc), Some(rc)) = (
-                                l_kind.and_then(LoopletKind::run_value),
-                                r_kind.and_then(LoopletKind::run_value),
-                            ) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, lc - rc));
-                            } else if r_kind.is_some_and(LoopletKind::is_zero_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(sl);
-                            }
-                        }
-                        ElemOp::Scale(bits) => {
-                            if (bits & 0x7fff_ffff) == 0 {
-                                self.stats.zero_collapses += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, 0.0));
-                            } else if bits == 0x3f80_0000 {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(sl);
-                            } else if let Some(lc) = l_node.and_then(|n| n.kind.run_value()) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(
-                                    node.lo,
-                                    node.hi,
-                                    lc * f32::from_bits(bits),
-                                ));
-                            }
-                        }
-                        ElemOp::Cast => {
-                            if let Some(lc) = l_node.and_then(|n| n.kind.run_value()) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, lc));
-                            }
-                        }
-                        ElemOp::Exp | ElemOp::NegInfMask => {}
-                    }
-
-                    let out = if let Some(v) = simplified_out {
-                        v
+                        self.run(node.lo, node.hi, value)
                     } else if sl != orig_lhs || sr != orig_rhs {
                         self.push(
                             LoopletNode {
@@ -1904,17 +1909,19 @@ impl LoopletProgram {
         &mut self,
         id: LoopletId,
     ) -> Option<f32> using alloc: Alloc<'_> {
-        let simplified = self.simplify(id);
+        let mut remaining = MAX_LOOPLET_VISITS;
+        let simplified = self.simplify_bounded(id, &mut remaining);
         let mut total = 0.0_f32;
         let mut stack = CompactVec::<(LoopletId, usize)>::new();
         stack.push((simplified, 0));
         let mut ok = true;
 
         while let Some((cur_id, depth)) = stack.pop() {
-            if depth >= MAX_LOOPLET_DEPTH {
+            if remaining == 0 || depth >= MAX_LOOPLET_DEPTH {
                 ok = false;
                 break;
             }
+            remaining -= 1;
             let Some(node) = self.nodes.as_slice().get(cur_id.index()).copied() else {
                 ok = false;
                 break;
@@ -1967,7 +1974,7 @@ impl LoopletProgram {
     /// Finch co-iteration combining two looplets `a` and `b` under `combine_op` (intersection for
     /// [`ElemOp::Mul`], union for [`ElemOp::Add`]/[`ElemOp::Sub`]) via an explicit bounded
     /// worklist (zero recursion):
-    /// - Enforces algebraic zero-collapse (`Run(0) * x -> Run(0)`) and run folding.
+    /// - Delegates run folding to the same IEEE arithmetic as standalone thunks.
     /// - Splits [`LoopletKind::Sequence`] and [`LoopletKind::Spike`] boundaries cleanly.
     /// - **Jumper-Demotion Rule (OOPSLA '25):** when co-iterating two [`LoopletKind::Jumper`]
     ///   looplets, demotes the smaller-stride (denser) `Jumper` to a [`LoopletKind::Stepper`]
@@ -1985,112 +1992,80 @@ impl LoopletProgram {
 
         let mut work: CompactVec<Work> = CompactVec::new();
         let mut results: CompactVec<LoopletId> = CompactVec::new();
+        let mut remaining = MAX_LOOPLET_VISITS;
         work.push(Work::Visit { a: root_a, b: root_b, depth: 0 });
 
         while let Some(step) = work.pop() {
             match step {
                 Work::Visit { a, b, depth } => {
-                    let sa = self.simplify(a);
-                    let sb = self.simplify(b);
+                    let sa = self.simplify_bounded(a, &mut remaining);
+                    let sb = self.simplify_bounded(b, &mut remaining);
                     let (Some(na), Some(nb)) = (
                         self.nodes.as_slice().get(sa.index()).copied(),
                         self.nodes.as_slice().get(sb.index()).copied(),
                     ) else {
-                        results.push(sa);
-                        continue;
+                        work.free();
+                        results.free();
+                        return LoopletId(u32::MAX);
                     };
 
                     let lo = na.lo.max(nb.lo);
                     let hi = na.hi.min(nb.hi);
                     if lo >= hi {
-                        self.stats.empty_eliminations += 1;
+                        self.stats.empty_eliminations =
+                            self.stats.empty_eliminations.saturating_add(1);
                         let z = self.run(lo, lo, 0.0);
                         results.push(z);
                         continue;
                     }
 
-                    // Fast algebraic short-circuits before structural splitting.
-                    if combine_op == ElemOp::Mul && (na.kind.is_zero_run() || nb.kind.is_zero_run())
-                    {
-                        self.stats.zero_collapses += 1;
-                        let z = self.run(lo, hi, 0.0);
-                        results.push(z);
+                    if remaining == 0 {
+                        // Preserve the expression without expanding another subtree.
+                        results.push(self.thunk_binary(lo, hi, combine_op, sa, sb));
                         continue;
                     }
-                    if let (Some(ca), Some(cb)) = (na.kind.run_value(), nb.kind.run_value()) {
-                        let folded = match combine_op {
-                            ElemOp::Add => Some(ca + cb),
-                            ElemOp::Sub => Some(ca - cb),
-                            ElemOp::Mul => Some(ca * cb),
-                            ElemOp::Scale(_) | ElemOp::Exp | ElemOp::NegInfMask | ElemOp::Cast => {
-                                None
-                            }
-                        };
-                        if let Some(val) = folded {
-                            self.stats.run_folds += 1;
-                            let r = self.run(lo, hi, val);
-                            results.push(r);
-                            continue;
-                        }
-                    }
-                    if combine_op == ElemOp::Add {
-                        if na.kind.is_zero_run() {
-                            self.stats.identity_eliminations += 1;
-                            let c = self.clamp_interval(sb, lo, hi);
-                            results.push(c);
-                            continue;
-                        }
-                        if nb.kind.is_zero_run() {
-                            self.stats.identity_eliminations += 1;
-                            let c = self.clamp_interval(sa, lo, hi);
-                            results.push(c);
-                            continue;
-                        }
-                    }
-
+                    remaining -= 1;
                     if depth < MAX_LOOPLET_DEPTH {
                         // Split Sequence boundaries to expose per-phase zero-runs and constant folds.
-                        if let LoopletKind::Sequence { split, first, second } = na.kind
-                            && split > lo
-                            && split < hi
-                        {
-                            let b_left = self.clamp_interval(sb, lo, split);
-                            let b_right = self.clamp_interval(sb, split, hi);
-                            work.push(Work::FinishSequence { lo, hi, split });
-                            work.push(
-                                Work::Visit { a: second, b: b_right, depth: depth + 1 },
-                            );
-                            work.push(Work::Visit { a: first, b: b_left, depth: depth + 1 });
-                            continue;
+                        if let LoopletKind::Sequence { split, first, second } = na.kind {
+                            if split > lo && split < hi {
+                                let b_left = self.clamp_interval(sb, lo, split, &mut remaining);
+                                let b_right = self.clamp_interval(sb, split, hi, &mut remaining);
+                                work.push(Work::FinishSequence { lo, hi, split });
+                                work.push(
+                                    Work::Visit { a: second, b: b_right, depth: depth + 1 },
+                                );
+                                work.push(Work::Visit { a: first, b: b_left, depth: depth + 1 });
+                                continue;
+                            }
                         }
-                        if let LoopletKind::Sequence { split, first, second } = nb.kind
-                            && split > lo
-                            && split < hi
-                        {
-                            let a_left = self.clamp_interval(sa, lo, split);
-                            let a_right = self.clamp_interval(sa, split, hi);
-                            work.push(Work::FinishSequence { lo, hi, split });
-                            work.push(
-                                Work::Visit { a: a_right, b: second, depth: depth + 1 },
-                            );
-                            work.push(Work::Visit { a: a_left, b: first, depth: depth + 1 });
-                            continue;
+                        if let LoopletKind::Sequence { split, first, second } = nb.kind {
+                            if split > lo && split < hi {
+                                let a_left = self.clamp_interval(sa, lo, split, &mut remaining);
+                                let a_right = self.clamp_interval(sa, split, hi, &mut remaining);
+                                work.push(Work::FinishSequence { lo, hi, split });
+                                work.push(
+                                    Work::Visit { a: a_right, b: second, depth: depth + 1 },
+                                );
+                                work.push(Work::Visit { a: a_left, b: first, depth: depth + 1 });
+                                continue;
+                            }
                         }
 
                         // Split Spike at `hi - 1` so body-vs-body simplifies without a branch in the hot loop.
-                        if let LoopletKind::Spike { body, tail_bits } = na.kind
-                            && hi > lo.saturating_add(1)
-                        {
-                            let split = hi - 1;
-                            let b_body = self.clamp_interval(sb, lo, split);
-                            let b_tail = self.clamp_interval(sb, split, hi);
-                            let a_tail = self.run(split, hi, f32::from_bits(tail_bits));
-                            work.push(Work::FinishSequence { lo, hi, split });
-                            work.push(
-                                Work::Visit { a: a_tail, b: b_tail, depth: depth + 1 },
-                            );
-                            work.push(Work::Visit { a: body, b: b_body, depth: depth + 1 });
-                            continue;
+                        if let LoopletKind::Spike { body, tail_bits } = na.kind {
+                            if hi > lo.saturating_add(1) && hi == na.hi {
+                                let split = hi - 1;
+                                let b_body = self.clamp_interval(sb, lo, split, &mut remaining);
+                                let b_tail = self.clamp_interval(sb, split, hi, &mut remaining);
+                                let a_tail = self.run(split, hi, f32::from_bits(tail_bits));
+                                work.push(Work::FinishSequence { lo, hi, split });
+                                work.push(
+                                    Work::Visit { a: a_tail, b: b_tail, depth: depth + 1 },
+                                );
+                                work.push(Work::Visit { a: body, b: b_body, depth: depth + 1 });
+                                continue;
+                            }
                         }
                     }
 
@@ -2114,7 +2089,7 @@ impl LoopletProgram {
                         },
                     ) = (na.kind, nb.kind)
                     {
-                        self.stats.jumper_demotions += 1;
+                        self.stats.jumper_demotions = self.stats.jumper_demotions.saturating_add(1);
                         let (lhs_id, rhs_id) = if a_stride <= b_stride {
                             let demoted_a =
                                 self.stepper(lo, hi, a_idx, a_val, a_pos, a_nnz, a_stride);
@@ -2134,14 +2109,14 @@ impl LoopletProgram {
                     }
 
                     let thunk = self.thunk_binary(lo, hi, combine_op, sa, sb);
-                    let simp = self.simplify(thunk);
+                    let simp = self.simplify_bounded(thunk, &mut remaining);
                     results.push(simp);
                 }
                 Work::FinishSequence { lo, hi, split } => {
                     let right = results.pop().unwrap_or(root_b);
                     let left = results.pop().unwrap_or(root_a);
                     let seq = self.sequence(lo, hi, split, left, right);
-                    let simp = self.simplify(seq);
+                    let simp = self.simplify_bounded(seq, &mut remaining);
                     results.push(simp);
                 }
             }
@@ -2155,17 +2130,35 @@ impl LoopletProgram {
 
     fn clamp_interval(
         &mut self,
-        id: LoopletId,
+        mut id: LoopletId,
         lo: u32,
         hi: u32,
+        remaining: &mut usize,
     ) -> LoopletId using alloc: Alloc<'_> {
-        let Some(node) = self.nodes.as_slice().get(id.index()).copied() else {
-            return id;
-        };
-        if node.lo == lo && node.hi == hi {
-            return id;
+        // Restrict the original piecewise function before changing its bounds.
+        // A clipped spike must not invent a new tail at the end of a prefix.
+        while let Some(node) = self.node(id).copied() {
+            if node.lo == lo && node.hi == hi {
+                return id;
+            }
+            let next = match node.kind {
+                LoopletKind::Spike { body, .. } if hi < node.hi => body,
+                LoopletKind::Sequence { split, first, .. } if hi <= split => first,
+                LoopletKind::Sequence { split, second, .. } if lo >= split => second,
+                LoopletKind::Spike { .. } | LoopletKind::Sequence { .. }
+                | LoopletKind::Lookup { .. } | LoopletKind::Run { .. }
+                | LoopletKind::Switch { .. } | LoopletKind::Thunk { .. }
+                | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => {
+                    return self.push(LoopletNode { lo, hi, kind: node.kind });
+                }
+            };
+            if next.index() >= id.index() || *remaining == 0 {
+                return LoopletId(u32::MAX);
+            }
+            *remaining -= 1;
+            id = next;
         }
-        self.push(LoopletNode { lo, hi, kind: node.kind })
+        id
     }
 
     /// Returns the number of input buffer pointer slots referenced across all nodes (`max_slot + 1`).

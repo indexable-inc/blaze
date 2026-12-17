@@ -9,7 +9,7 @@
 //! engine_check_tests.rs's helpers.
 
 use super::engine_check_tests::{engine_opts, entries, failed_dep, opts, said, three_crates};
-use super::*;
+use super::{Io, Limits, SimWorld, engine_check, stdout, write};
 
 /// One request with `opts` as given: its whole printed text and its counts.
 fn printed_with(io: &Io, opts: engine_check::Opts<'static>) -> (std::string::String, engine_check::Checked) {
@@ -152,7 +152,7 @@ pub(super) fn asked_twice(io: &Io) {
 /// every note of a body that reads `bad`'s head carries the constant's reason ("the value of a
 /// constant its type holds", or the first freeze's "needs the value of constant `BAD`"), and
 /// none says only that it "failed when first frozen". Rule 23: without piece 5 the second ask's
-/// note was `FreezeError::Again`'s own words, "not made again, as cell .. failed when first
+/// note was `FreezeFailure::Again`'s own words, "not made again, as cell .. failed when first
 /// frozen" (engine_bodies.rs `run_stretch`, the seed-refused words), with no reason.
 #[test]
 fn a_head_asked_again_quotes_its_own_reason() {
@@ -238,7 +238,7 @@ fn two_readers_of_a_failed_dependency_head(io: &Io) {
 /// ("heads: 1 head(s) failed: ..: first `..FixtureBad`"), the head a body froze, not a head task.
 /// Rule 23: a body's check first asks the head on the spot (front2 world_items.rs
 /// `store_want`, check.rs `make`), which drops the freeze's error and leaves it to the round's
-/// fill; that fill's ask is `FreezeError::Again`, which carries no reason. With the reason kept
+/// fill; that fill's ask is `FreezeFailure::Again`, which carries no reason. With the reason kept
 /// only where a body's task error carried it (the per-stretch table before), every body met
 /// only `Again` and printed "its reason was not kept"; without `RequestSeed::seed` telling the
 /// request (front2 tables/seeds.rs, `RequestHeads::refused`), each prints "never told why".

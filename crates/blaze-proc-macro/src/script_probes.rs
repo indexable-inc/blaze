@@ -17,23 +17,16 @@
 //! new front end, a new list of implemented features or new target definitions run the
 //! scripts that probe again (rule 21).
 
-use std::{
-    ptr,
-    sync::{
-        Arc,
-        atomic::{AtomicPtr, AtomicUsize, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe_ask::Snippet;
 use blaze_build_script::probe_check::{self, CheckerId, Child, Line, ProbeChecker, ProbeKey, ProbeRecords, Stop as ProbeStop};
 use blaze_own::Alloc;
 
-use crate::guarded::Scratch;
 use crate::record::{DirStore, FilesError};
 use crate::script_sandbox::{Refusal, ScriptSandbox, SpawnRefusal};
-use crate::spawn_route::{Decoded, child_env};
+use crate::spawn_route::Decoded;
 use crate::vfs::Stop;
 
 /// What answers a run's `rustc` probes when the command's setting turns the checker on.
@@ -77,7 +70,7 @@ impl core::fmt::Display for ProbeStoreError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ProbeStoreError::Files(error) => write!(f, "the probe records: {error}"),
-            ProbeStoreError::Twice(key) => write!(f, "another answer is already held under probe {:02x?} (rule 21)", &key.0.0[..8]),
+            ProbeStoreError::Twice(key) => write!(f, "another answer is already held under probe {:02x?} (rule 21)", key.0.0.get(..8).ok_or(core::fmt::Error)?),
         }
     }
 }
@@ -94,45 +87,22 @@ impl ProbeStore for DirStore {
     }
 }
 
-struct ProbeRow {
-    key: ProbeKey,
-    bytes: Vec<u8>,
-    next: *mut ProbeRow,
-}
-
-/// Answers held in memory, for a run without a store folder and for tests; [`Self::len`] is
-/// how many records were written.
+/// In-memory write-once answers. A single map operation decides publication,
+/// so readers observe the same rows as len() and no raw nodes need reclamation.
 pub struct MemProbeStore {
-    head: AtomicPtr<ProbeRow>,
-    count: AtomicUsize,
+    rows: blaze_core::lock::Lock<BTreeMap<ProbeKey, Arc<[u8]>>>,
 }
-
-// SAFETY: `ProbeRow` owns `(ProbeKey, Vec<u8>)` and moves across threads via Acquire/Release CAS.
-unsafe impl Send for MemProbeStore {}
-// SAFETY: Published nodes are immutable until `Drop` frees them under exclusive `&mut self`.
-unsafe impl Sync for MemProbeStore {}
 
 impl Default for MemProbeStore {
     fn default() -> Self {
-        Self { head: AtomicPtr::new(ptr::null_mut()), count: AtomicUsize::new(0) }
-    }
-}
-
-impl Drop for MemProbeStore {
-    fn drop(&mut self) {
-        let mut cur = *self.head.get_mut();
-        while !cur.is_null() {
-            // SAFETY: `&mut self` guarantees exclusive ownership; every node came from `Box::into_raw`.
-            let row = unsafe { Box::from_raw(cur) };
-            cur = row.next;
-        }
+        Self { rows: blaze_core::lock::Lock::new("build script probe answers", BTreeMap::new()) }
     }
 }
 
 impl MemProbeStore {
     /// How many records are held.
     pub fn len(&self) -> usize {
-        self.count.load(Ordering::Acquire)
+        self.rows.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -142,49 +112,14 @@ impl MemProbeStore {
 
 impl ProbeStore for MemProbeStore {
     fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<GuardedVec<'a, u8>>, ProbeStoreError> {
-        let mut cur = self.head.load(Ordering::Acquire);
-        while !cur.is_null() {
-            // SAFETY: Published nodes live until `self` is dropped.
-            let row = unsafe { &*cur };
-            if row.key == *key {
-                return Ok(Some(GuardedVec::from_slice_in(&row.bytes, alloc)));
-            }
-            cur = row.next;
-        }
-        Ok(None)
+        let held = self.rows.lock().get(key).cloned();
+        Ok(held.map(|bytes| GuardedVec::from_slice_in(&bytes, alloc)))
     }
 
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), ProbeStoreError> {
-        let node = Box::into_raw(Box::new(ProbeRow {
-            key: *key,
-            bytes: bytes.to_vec(),
-            next: ptr::null_mut(),
-        }));
-        let mut checked_to: *mut ProbeRow = ptr::null_mut();
-        loop {
-            let head = self.head.load(Ordering::Acquire);
-            let mut cur = head;
-            while cur != checked_to {
-                // SAFETY: Published nodes in `head..checked_to` live until `self` drops.
-                let row = unsafe { &*cur };
-                if row.key == *key {
-                    let equal = row.bytes.as_slice() == bytes;
-                    // SAFETY: `node` was never published; reclaim it here.
-                    drop(unsafe { Box::from_raw(node) });
-                    return if equal { Ok(()) } else { Err(ProbeStoreError::Twice(*key)) };
-                }
-                cur = row.next;
-            }
-            // SAFETY: `node` is unlinked and exclusively owned here.
-            unsafe { (*node).next = head };
-            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    self.count.fetch_add(1, Ordering::Release);
-                    return Ok(());
-                }
-                Err(_) => checked_to = head,
-            }
-        }
+        let incoming = Arc::<[u8]>::from(bytes);
+        let held = self.rows.lock().entry(*key).or_insert(incoming).clone();
+        if held.as_ref() == bytes { Ok(()) } else { Err(ProbeStoreError::Twice(*key)) }
     }
 }
 
@@ -261,8 +196,9 @@ pub fn answer_probe_keyed(
     let key = match &probe {
         probe_check::Probe::Asks(question) => question.key(&probes.checker.id()).0,
         probe_check::Probe::Version { verbose, host } => {
-            let mut h = blaze_ids::Hasher::new("blaze build-script probe version key 1");
-            h.update(&[u8::from(*verbose)]).part(host.as_bytes());
+            let mut h = blaze_ids::Hasher::new("blaze build-script probe version key 2");
+            h.update(&[u8::from(*verbose)]).part(host.as_bytes())
+                .part(blaze_build_script::probe::version(*verbose, host, alloc).as_str().as_bytes());
             h.finish()
         }
         probe_check::Probe::Rejected { stderr } => {
@@ -302,26 +238,26 @@ pub fn answer_probe(
 }
 
 impl ScriptSandbox {
-    /// The spawn of `rustc` with `args` (`args_text` the same words) answered through
+    /// The spawn of `rustc` with the same arguments and environment answered through
     /// `probes`: the child's exit code and its two outputs, or the script stopped by name.
-    pub(crate) fn checked_probe(&mut self, probes: &ScriptProbes, args_text: &[&str], spawned: &Decoded, args: &[String]) -> Result<(i32, Vec<u8>, Vec<u8>), Stop> {
+    pub(crate) fn checked_probe(&mut self, probes: &ScriptProbes, args_text: &[&str], spawned: &Decoded<'_>, env: &[(&str, &str)]) -> Result<(i32, Vec<u8>, Vec<u8>), Stop> {
         let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
             Ok(frame) => frame,
-            Err(error) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: args.to_vec(), why: format!("no frame for the probe's answer: {error}") }))),
+            Err(error) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: spawned.refused_args(), why: format!("no frame for the probe's answer: {error}") }))),
         };
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let line = match probe_check::read_line(args_text, alloc) {
             Ok(line) => line,
-            Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: args.to_vec(), at: refused.at, why: refused.why }))),
+            Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: spawned.refused_args(), at: refused.at, why: refused.why }))),
         };
         let owned_source;
         let source: &[u8] = match &line {
             Line::Compile(compile) => match compile.input {
-                Snippet::Stdin => spawned.stdin.as_slice(),
+                Snippet::Stdin => spawned.stdin,
                 Snippet::File(path) => {
                     let script_cwd;
-                    let cwd = match spawned.cwd.as_deref() {
+                    let cwd = match spawned.cwd {
                         Some(cwd) => cwd,
                         None => {
                             script_cwd = self.script.cwd();
@@ -334,32 +270,27 @@ impl ScriptSandbox {
                             &owned_source
                         }
                         // Not in the script's view: as the table's arm refuses it.
-                        None => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: args.to_vec() }))),
+                        None => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: spawned.refused_args() }))),
                     }
                 }
             },
             Line::Version { .. } | Line::Print { .. } => &[],
         };
-        let env = child_env(&self.script.env, spawned);
-        let reply = with alloc = alloc {
-            let mut env_refs = Scratch::with_capacity(env.len());
-            env_refs.extend_from_iter(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
-            // Mode 2: the child's standard output is piped to the script, which can read it.
-            answer_probe(probes, args_text, source, &self.script.host, env_refs.as_slice(), spawned.modes[0] == 2)
-        };
+        // Mode 2 pipes standard output back to the script.
+        let reply = answer_probe(probes, args_text, source, &self.script.host, env, matches!(spawned.modes, [2, _]));
         match reply {
             Ok(reply) => Ok((reply.code, reply.stdout, reply.stderr)),
             Err(ProbeRunError::NoFrame(why)) => {
-                Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: args.to_vec(), why })))
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: spawned.refused_args(), why })))
             }
             Err(ProbeRunError::Line { at, why }) => {
-                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: args.to_vec(), at, why })))
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: spawned.refused_args(), at, why })))
             }
             Err(ProbeRunError::Unknown { key, why }) => {
-                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeUnknown { key, args: args.to_vec(), why })))
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeUnknown { key, args: spawned.refused_args(), why })))
             }
             Err(ProbeRunError::Records { key, why }) => {
-                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeRecords { key, args: args.to_vec(), why })))
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeRecords { key, args: spawned.refused_args(), why })))
             }
         }
     }

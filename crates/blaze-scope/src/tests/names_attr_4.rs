@@ -21,7 +21,7 @@ use crate::resolve::{CrateInput, CrateNames, aligned};
 use crate::task::{MacroBody, Serial};
 use crate::{CallShape, ScopeError, Unresolved};
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// The attribute calls of `names`' root named `path`, by call.
 fn attr_calls(names: &CrateNames<'_>, path: &str) -> Vec<ItemKey> {
@@ -96,7 +96,7 @@ fn a_built_in_derive_s_helper_is_inert_on_its_item_alone_through_the_records() {
 
     // The record keeps the library's helper list.
     let dep = read_record(aligned(&all[1].record, bump), alloc).unwrap_or_else(|e| panic!("dep's record reads: {e:?}"));
-    let bodies: Vec<(&str, MacroBody<'_>)> = dep.macros.values().map(|m| (m.name, m.body)).collect();
+    let bodies: Vec<(&str, MacroBody<'_>)> = crate::resolve::by_item_key(&dep.macros, alloc).into_iter().map(|(_, m)| (m.name, m.body)).collect();
     assert!(
         bodies.iter().any(|(name, body)| *name == "Default" && matches!(body, MacroBody::BuiltinDerive { helpers: "default" })),
         "`Default`'s helpers are in dep's record: {bodies:?}"
@@ -124,12 +124,18 @@ pub fn ser(item: TokenStream) -> TokenStream { item }
 ";
 
 const PROC_USER: &str = "#![no_core]
+#![register_tool(xtool)]
 use macros::Ser;
+#[xtool::before]
 #[derive(Ser)]
+#[xtool::between]
+#[xtool::adjacent]
 #[serde(crate = \"x\")]
+#[xtool::after]
 pub struct Point {
     #[serde(rename = \"x\")]
     pub x: u8,
+    #[serdr]
     #[serdr]
     pub y: u8,
     #[cfg(any())]
@@ -160,6 +166,9 @@ fn a_proc_derive_s_helper_is_inert_on_its_item_fields_and_variants() {
     let crates = [input("user", "/user/lib.rs", &[("macros", 1)]), CrateInput { implicit, ..input("macros", "/macros/lib.rs", &[]) }];
     let names = resolved(&crates, &PROC_TEXTS);
     let user = names.krate(0);
+    for tool in ["xtool::before", "xtool::between", "xtool::adjacent", "xtool::after"] {
+        assert!(attr_calls(user, tool).is_empty(), "registered tool {tool} must remain inert");
+    }
     assert_eq!(attr_calls(user, "serde").len(), 2, "one `serde` check per derived item");
     assert_eq!(attr_calls(user, "serdr").len(), 1, "the undeclared name reaches the cells");
     assert!(attr_calls(user, "gone").is_empty(), "a field a false `cfg` removes is not read");

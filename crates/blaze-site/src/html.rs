@@ -4,10 +4,12 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero recursion, zero stops.
 
 use core::alloc::Allocator;
-use core::fmt::Write as _;
+use core::fmt;
 
 use blaze_ecs::{Entity, World};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_ecs::guarded::guard_in;
+use blaze_own::cap::Vec;
+use blaze_own::{AllocFailure, Erased, String as OwnString};
 
 use crate::error::SiteError;
 use crate::model::{
@@ -15,6 +17,33 @@ use crate::model::{
     Word,
 };
 use crate::palette::{ImageName, RoleName};
+
+// fmt::Error carries no payload, so retain the allocation failure at the sink.
+struct FallibleWriter<'a, A: Allocator> {
+    out: &'a mut OwnString<A>,
+    err: Option<AllocFailure>,
+}
+
+impl<A: Allocator> fmt::Write for FallibleWriter<'_, A> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.out.try_push_str(text).map_err(|err| {
+            self.err = Some(err);
+            fmt::Error
+        })
+    }
+}
+
+pub(crate) fn try_write_fmt<A: Allocator>(
+    out: &mut OwnString<A>,
+    args: fmt::Arguments<'_>,
+) -> Result<(), SiteError> {
+    let mut writer = FallibleWriter { out, err: None };
+    let result = fmt::write(&mut writer, args);
+    match writer.err {
+        Some(err) => Err(SiteError::Alloc(err)),
+        None => result.map_err(SiteError::Format),
+    }
+}
 
 /// Project the mounted `blaze_ecs::World` scene graph directly into semantic HTML.
 ///
@@ -25,7 +54,7 @@ use crate::palette::{ImageName, RoleName};
 ///
 /// Returns the number of ECS entities projected into the HTML tree.
 pub fn project_ecs_html<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     handles: &SiteEcsHandles<A>,
     model: &PageModel<A>,
     dark: bool,
@@ -36,12 +65,11 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
     let theme_name = if dark { "dark" } else { "light" };
     let mut projected: u32 = 1; // PageRoot
 
-    let _ = write!(
-        out,
+    try_write_fmt(out, format_args!(
         "<div class=\"page\" data-theme=\"{}\" data-ecs-entity=\"{}\" data-ecs-kind=\"page-root\">",
         theme_name,
         handles.root.slot(),
-    );
+    ))?;
 
     let root_children = world.children_slice(handles.root);
     let mut prev_was_label = false;
@@ -60,11 +88,10 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
 
         match block {
             Block::Bar { name, links, backed } => {
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<header class=\"bar\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:bar\">",
                     ent.slot()
-                );
+                ))?;
                 out.try_push_str("<div class=\"bar-left\"><span class=\"wordmark\">")?;
                 emit_words_html(world, handles, model, name.as_slice(), out)?;
                 out.try_push_str("</span><span class=\"bar-div\" aria-hidden=\"true\"></span><span class=\"backed\">")?;
@@ -74,43 +101,39 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                 out.try_push_str("</nav></header>")?;
             }
             Block::Title { words } => {
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<h1 class=\"title\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:title\">",
                     ent.slot()
-                );
+                ))?;
                 emit_words_html(world, handles, model, words.as_slice(), out)?;
                 out.try_push_str("</h1>")?;
             }
             Block::Label { words } => {
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<p class=\"label\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:label\">",
                     ent.slot()
-                );
+                ))?;
                 emit_words_html(world, handles, model, words.as_slice(), out)?;
                 out.try_push_str("</p>")?;
             }
             Block::Command { words, copy, button, .. } => {
                 let cls = if prev_was_label { "cmd-box after-label" } else { "cmd-box" };
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<div class=\"{}\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:command\">",
                     cls,
                     ent.slot()
-                );
+                ))?;
                 out.try_push_str("<code class=\"cmd-line\">")?;
                 emit_words_html(world, handles, model, words.as_slice(), out)?;
                 out.try_push_str("</code>")?;
 
                 let btn_ent = handles.copy_button;
-                let btn_hov = world.has_tag_typed::<SiteHovered>(btn_ent).unwrap_or(false);
-                let _ = write!(
-                    out,
+                let btn_hov = world.has_tag_typed::<SiteHovered>(btn_ent)?;
+                try_write_fmt(out, format_args!(
                     "<button type=\"button\" class=\"copy-btn\" data-ecs-entity=\"{}\" data-ecs-kind=\"copy-button\"{} data-copy=\"",
                     btn_ent.slot(),
                     if btn_hov { " data-ecs-hovered=\"1\"" } else { "" }
-                );
+                ))?;
                 push_escaped_attr(copy.as_str(), out)?;
                 out.try_push_str("\">")?;
                 emit_words_html(world, handles, model, button.as_slice(), out)?;
@@ -119,22 +142,20 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
             }
             Block::List { .. } => {
                 let cls = if prev_was_command { "list after-cmd" } else { "list" };
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<ul class=\"{}\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:list\">",
                     cls,
                     ent.slot()
-                );
+                ))?;
                 let n = emit_ecs_item_tree(world, handles, model, ent, false, out, alloc)?;
                 projected = projected.saturating_add(n);
                 out.try_push_str("</ul>")?;
             }
             Block::Soon { label, .. } => {
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<section class=\"soon\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:soon\">",
                     ent.slot()
-                );
+                ))?;
                 out.try_push_str("<p class=\"label\">")?;
                 emit_words_html(world, handles, model, label.as_slice(), out)?;
                 out.try_push_str("</p><ul class=\"list list-soon\">")?;
@@ -143,18 +164,17 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                 out.try_push_str("</ul></section>")?;
             }
             Block::Sign { image, closing, words, contact } => {
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<section class=\"sign\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:sign\">",
                     ent.slot()
-                );
+                ))?;
                 if !closing.is_empty() {
                     out.try_push_str("<p class=\"closing\">")?;
                     emit_words_html(world, handles, model, closing.as_slice(), out)?;
                     out.try_push_str("</p>")?;
                 }
                 out.try_push_str("<div class=\"sig-svg\" aria-hidden=\"true\">")?;
-                out.try_push_str(image.svg_source())?;
+                emit_icon_svg(*image, out)?;
                 out.try_push_str("</div><p class=\"sign-line\">")?;
                 emit_words_html(world, handles, model, words.as_slice(), out)?;
                 out.try_push_str("</p>")?;
@@ -166,11 +186,10 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                 out.try_push_str("</section>")?;
             }
             Block::Notes { notes } => {
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<section class=\"notes\" id=\"notes\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:notes\">",
                     ent.slot()
-                );
+                ))?;
                 out.try_push_str("<hr class=\"note-rule\" />")?;
                 for n in notes.as_slice() {
                     out.try_push_str("<p class=\"note\" id=\"note-")?;
@@ -184,11 +203,10 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                 out.try_push_str("</section>")?;
             }
             Block::Footer { links } => {
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<footer class=\"footer\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:footer\">",
                     ent.slot()
-                );
+                ))?;
                 emit_words_html(world, handles, model, links.as_slice(), out)?;
                 out.try_push_str("</footer>")?;
             }
@@ -200,14 +218,13 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
 
     // Also annotate the ECS FindBar entity & projection status badge
     let find_ent = handles.find_bar;
-    let find_foc = world.has_tag_typed::<SiteFocused>(find_ent).unwrap_or(false);
-    let _ = write!(
-        out,
+    let find_foc = world.has_tag_typed::<SiteFocused>(find_ent)?;
+    try_write_fmt(out, format_args!(
         "<div class=\"ecs-badge\" data-ecs-entity=\"{}\" data-ecs-kind=\"find-bar\"{}>HTML ECS projection &middot; {} entities</div>",
         find_ent.slot(),
         if find_foc { " data-ecs-focused=\"1\"" } else { "" },
         projected.saturating_add(1),
-    );
+    ))?;
     projected = projected.saturating_add(1);
 
     // Emit hover-card `<template data-tip-key="...">` bank so all tips work identically without WebGPU
@@ -248,7 +265,7 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
 
 /// Iteratively walk ECS `ChildOf` `SiteNodeKind::ListItem` children into nested `<li>` / `<ul>` HTML.
 fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     handles: &SiteEcsHandles<A>,
     model: &PageModel<A>,
     parent_block: Entity,
@@ -261,18 +278,26 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
         CloseSubUl,
         CloseLi,
     }
-    let mut stack: OwnVec<Step, A> = OwnVec::new_in(alloc);
+    let storage = Erased::new(alloc);
+    let scratch = storage.handle();
+    let mut stack = guard_in(Vec::<Step>::new(), scratch);
     let top_children = world.children_slice(parent_block);
     let mut ri = top_children.len();
     while ri > 0 {
         ri -= 1;
         if let Some(&ch) = top_children.get(ri) {
-            stack.try_push(Step::Enter { ent: ch, level: 0 }).map_err(|r| SiteError::Alloc(r.why))?;
+            with alloc = scratch {
+                stack.0.try_push(Step::Enter { ent: ch, level: 0 })
+            }
+            .map_err(|r| SiteError::Alloc(r.why))?;
         }
     }
 
     let mut count: u32 = 0;
-    while let Some(step) = stack.pop() {
+    // ChildOf has one parent per entity. Even a separately supplied world
+    // cannot legitimately visit more list items than there are live entities.
+    let mut remaining = world.live_count();
+    while let Some(step) = stack.0.pop() {
         match step {
             Step::CloseLi => out.try_push_str("</li>")?,
             Step::CloseSubUl => out.try_push_str("</ul>")?,
@@ -283,7 +308,8 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
                 let Some(node) = model.items_arena.get(usize::try_from(item_idx).unwrap_or(usize::MAX)) else {
                     continue;
                 };
-                count = count.saturating_add(1);
+                remaining = remaining.checked_sub(1).ok_or(SiteError::InvalidModel)?;
+                count = count.checked_add(1).ok_or(SiteError::InvalidModel)?;
                 let ecs_children = world.children_slice(ent);
                 let has_children = !ecs_children.is_empty();
                 let cls = if level == 0 {
@@ -295,26 +321,26 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
                 } else {
                     "sub sub-deep"
                 };
-                let _ = write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<li class=\"{}\" data-ecs-entity=\"{}\" data-ecs-kind=\"list-item\"><div class=\"item-line\">",
                     cls,
                     ent.slot()
-                );
+                ))?;
                 emit_words_html(world, handles, model, node.words.as_slice(), out)?;
                 out.try_push_str("</div>")?;
 
-                stack.try_push(Step::CloseLi).map_err(|r| SiteError::Alloc(r.why))?;
+                with alloc = scratch { stack.0.try_push(Step::CloseLi) }.map_err(|r| SiteError::Alloc(r.why))?;
                 if has_children {
                     out.try_push_str("<ul class=\"sub-list\">")?;
-                    stack.try_push(Step::CloseSubUl).map_err(|r| SiteError::Alloc(r.why))?;
+                    with alloc = scratch { stack.0.try_push(Step::CloseSubUl) }.map_err(|r| SiteError::Alloc(r.why))?;
                     let mut ci = ecs_children.len();
                     while ci > 0 {
                         ci -= 1;
                         if let Some(&ch) = ecs_children.get(ci) {
-                            stack
-                                .try_push(Step::Enter { ent: ch, level: level.saturating_add(1) })
-                                .map_err(|r| SiteError::Alloc(r.why))?;
+                            with alloc = scratch {
+                                stack.0.try_push(Step::Enter { ent: ch, level: level.saturating_add(1) })
+                            }
+                            .map_err(|r| SiteError::Alloc(r.why))?;
                         }
                     }
                 }
@@ -325,7 +351,7 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
 }
 
 fn emit_words_html<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     handles: &SiteEcsHandles<A>,
     model: &PageModel<A>,
     words: &[Word<A>],
@@ -394,12 +420,12 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
             let part_ent = handles.part_entities.get(usize::try_from(pid).unwrap_or(usize::MAX)).copied();
             out.try_push_str("<span class=\"cmd-part\"")?;
             if let Some(pe) = part_ent {
-                let _ = write!(out, " data-ecs-entity=\"{}\"", pe.slot());
-                if world.has_tag_typed::<SiteHovered>(pe).unwrap_or(false) {
+                try_write_fmt(out, format_args!(" data-ecs-entity=\"{}\"", pe.slot()))?;
+                if world.has_tag_typed::<SiteHovered>(pe)? {
                     out.try_push_str(" data-ecs-hovered=\"1\"")?;
                 }
             }
-            let _ = write!(out, " data-tip=\"part:{pid}\" tabindex=\"0\">");
+            try_write_fmt(out, format_args!(" data-tip=\"part:{pid}\" tabindex=\"0\">"))?;
             for k in i..=j {
                 if let Some(pw) = words.get(k) {
                     emit_single_word(pw, out)?;
@@ -453,7 +479,7 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
 }
 
 fn emit_link_open<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     handles: &SiteEcsHandles<A>,
     model: &PageModel<A>,
     lid: u32,
@@ -473,7 +499,7 @@ fn emit_link_open<A: Allocator + Copy + 'static>(
             out.try_push_str("#note-")?;
             push_escaped_attr(note.as_str(), out)?;
         } else if !l.href.is_empty() {
-            push_escaped_attr(l.href.as_str(), out)?;
+            push_escaped_attr(crate::href::safe_href(l.href.as_str()), out)?;
         } else {
             out.try_push('#')?;
         }
@@ -498,8 +524,8 @@ fn emit_link_open<A: Allocator + Copy + 'static>(
         }
     }
     if let Some(e) = ent {
-        let _ = write!(out, " data-ecs-entity=\"{}\"", e.slot());
-        if world.has_tag_typed::<SiteHovered>(e).unwrap_or(false) {
+        try_write_fmt(out, format_args!(" data-ecs-entity=\"{}\"", e.slot()))?;
+        if world.has_tag_typed::<SiteHovered>(e)? {
             out.try_push_str(" data-ecs-hovered=\"1\"")?;
         }
     }
@@ -507,21 +533,43 @@ fn emit_link_open<A: Allocator + Copy + 'static>(
     Ok(())
 }
 
+/// Only compiled-in assets reach this sink. Express the Helix artwork's
+/// presentation properties as SVG attributes under style-src-attr 'none'.
+fn emit_icon_svg<A: Allocator>(image: ImageName, out: &mut OwnString<A>) -> Result<(), SiteError> {
+    let mut svg = image.svg_source();
+    while let Some((before, styled)) = svg.split_once(" style=\"") {
+        out.try_push_str(before)?;
+        let (style, rest) = styled.split_once('"').ok_or(SiteError::InvalidModel)?;
+        for declaration in style.split(';') {
+            let (name, value) = declaration.split_once(':').ok_or(SiteError::InvalidModel)?;
+            if !matches!(name, "fill" | "fill-rule" | "clip-rule" | "stroke-linejoin" | "stroke-miterlimit") {
+                return Err(SiteError::InvalidModel);
+            }
+            out.try_push(' ')?;
+            out.try_push_str(name)?;
+            out.try_push_str("=\"")?;
+            push_escaped_attr(value, out)?;
+            out.try_push('"')?;
+        }
+        svg = rest;
+    }
+    out.try_push_str(svg)?;
+    Ok(())
+}
+
 fn emit_single_word<A: Allocator + Copy>(w: &Word<A>, out: &mut OwnString<A>) -> Result<(), SiteError> {
     if let Some(img) = w.image {
         let cls = match img {
             ImageName::Helix => "ico ico-helix",
-            _ if img.is_mask() => "ico ico-mask",
-            _ => "ico",
+            ImageName::Rust | ImageName::X | ImageName::Signature => "ico ico-mask",
+            ImageName::RsFile | ImageName::KindStruct | ImageName::Folder
+            | ImageName::Yc | ImageName::Mail => "ico",
         };
-        let h_em = (w.rise + w.drop).max(0.85);
-        let va_em = -w.drop;
-        let _ = write!(
-            out,
-            "<span class=\"{}\" style=\"height:{:.3}em;vertical-align:{:.3}em\" aria-hidden=\"true\">",
-            cls, h_em, va_em
-        );
-        out.try_push_str(img.svg_source())?;
+        // The external .ico stylesheet supplies the line box without inline CSS.
+        out.try_push_str("<span class=\"")?;
+        out.try_push_str(cls)?;
+        out.try_push_str("\" aria-hidden=\"true\">")?;
+        emit_icon_svg(img, out)?;
         out.try_push_str("</span>")?;
         return Ok(());
     }
@@ -583,12 +631,18 @@ fn role_css_class(role: RoleName) -> Option<&'static str> {
         RoleName::TitleMark | RoleName::SubMark => Some("r-mark"),
         RoleName::TipCode => Some("r-tipCode"),
         RoleName::TipPrompt => Some("r-tipPrompt"),
-        _ => None,
+        RoleName::Wordmark | RoleName::Bar | RoleName::Footer | RoleName::Backed
+        | RoleName::Title | RoleName::Label | RoleName::Button | RoleName::Item
+        | RoleName::Sub | RoleName::SubHead | RoleName::Badge | RoleName::RaceWho
+        | RoleName::RaceWhoLead | RoleName::RaceNum | RoleName::RaceNumLead
+        | RoleName::RaceUnit | RoleName::Sign | RoleName::Note | RoleName::TipTitle
+        | RoleName::Tip => None,
     }
 }
 
 fn push_escaped_char<A: Allocator>(ch: char, out: &mut OwnString<A>) -> Result<(), SiteError> {
     match ch {
+        '\0' => out.try_push('\u{fffd}')?,
         '&' => out.try_push_str("&amp;")?,
         '<' => out.try_push_str("&lt;")?,
         '>' => out.try_push_str("&gt;")?,

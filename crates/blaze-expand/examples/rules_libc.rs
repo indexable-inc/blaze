@@ -12,17 +12,19 @@
 //! [--sample FILE SECS]`: with `--sample` the named macros' calls are expanded for SECS seconds
 //! while macOS `sample` writes this process's call tree to FILE.
 
-#![feature(allocator_api)]
+#![forbid(unsafe_code)]
 
 #[path = "rules_compare/compare.rs"]
 mod compare;
+
+use compare::{count, ok, wide};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use blaze_expand::{
-    Call, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, Expanded, Export, HostAsk, HostError,
+    Call, CallSite, DefAt, DefSite, Edition, ExpandCx, Expanded, Export, HostAsk, HostError,
     HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, NestedKind, Place, PlaceOf,
     Prepared, ProcCall, Produced, TokenKind, TokenStream, call_key, expand_prepared, find_calls,
     lex, prepare,
@@ -82,7 +84,7 @@ const DEPTH: u32 = 256;
 const MAX_PAIRS: usize = 600_000;
 
 fn site() -> CallSite {
-    CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) }
+    CallSite::root(Edition::E2021)
 }
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -103,8 +105,8 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn last_ident(stream: &TokenStream<'_>, start: u32, end: u32) -> Option<String> {
     (start..end)
         .rev()
-        .find(|&at| matches!(stream.tokens()[at as usize].kind, TokenKind::Ident { .. }))
-        .map(|at| stream.text_at(at as usize).to_owned())
+        .find(|&at| matches!(stream.tokens()[wide(at)].kind, TokenKind::Ident { .. }))
+        .map(|at| stream.text_at(wide(at)).to_owned())
 }
 
 fn leak<T>(value: T) -> &'static T {
@@ -116,7 +118,7 @@ fn main() {
     // taken from the OS here, kept for the process's life since the leaked rows below hold
     // what it made, and handed down.
     let frame: &'static blaze_mem::Frame =
-        leak(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Expand).expect("the entry's frame"));
+        leak(ok(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Expand)));
     let erased: &'static blaze_own::Erased<&'static blaze_mem::Frame> = leak(blaze_own::Erased::new(frame));
     let alloc: Alloc<'static> = erased.handle();
     let mut args = std::env::args().skip(1);
@@ -130,8 +132,14 @@ fn main() {
             "--reps" => reps = args.next().and_then(|it| it.parse().ok()).unwrap_or(reps),
             "--oracle" => blaze_expand::rules_oracle(true),
             "--sample" => {
-                let file = args.next().expect("--sample FILE SECS");
-                let secs = args.next().and_then(|it| it.parse().ok()).expect("--sample FILE SECS");
+                let (Some(file), Some(seconds)) = (args.next(), args.next()) else {
+                    eprintln!("expected --sample FILE SECS");
+                    std::process::exit(2);
+                };
+                let Ok(secs) = seconds.parse::<u64>() else {
+                    eprintln!("invalid --sample duration: {seconds}");
+                    std::process::exit(2);
+                };
                 sample = Some((file, secs));
             }
             _ => folder = Some(PathBuf::from(arg)),
@@ -152,12 +160,10 @@ fn main() {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         let Ok(stream) = lex(&text, Edition::E2021, alloc) else { continue };
         let stream: &'static TokenStream<'static> = leak(stream);
-        let found = find_calls(stream, alloc).expect("the calls are listed");
+        let found = ok(find_calls(stream, alloc));
         for call in found.iter() {
             let inner = call.inner();
-            let input = stream
-                .copy_in(inner.start as usize..inner.end as usize, alloc)
-                .expect("a call's input copies");
+            let input = ok(stream.copy_in(wide(inner.start)..wide(inner.end), alloc));
             match call.kind {
                 NestedKind::MacroRules => {
                     let Some(name_at) = call.name else { continue };
@@ -170,7 +176,7 @@ fn main() {
                     };
                     let def: &'static MacroDefinition<'static> = leak(MacroDefinition::rules(input, at));
                     match prepare(def) {
-                        Ok(prepared) => defs.push(Def { name: stream.text_at(name_at as usize).to_owned(), prepared }),
+                        Ok(prepared) => defs.push(Def { name: stream.text_at(wide(name_at)).to_owned(), prepared }),
                         Err(_) => refused_defs += 1,
                     }
                 }
@@ -178,7 +184,7 @@ fn main() {
                     let Some(name) = last_ident(stream, call.path.start, call.path.end) else { continue };
                     calls.push(CallAt { name, input: leak(input), depth: 0 });
                 }
-                _ => {}
+                NestedKind::Macro2 => {}
             }
         }
     }
@@ -230,14 +236,14 @@ fn main() {
                     }
                     let Some(name) = last_ident(&exp.tokens, nested.path.start, nested.path.end) else { continue };
                     let inner = nested.inner();
-                    let Ok(mut input) = exp.tokens.copy_in(inner.start as usize..inner.end as usize, alloc) else {
+                    let Ok(mut input) = exp.tokens.copy_in(wide(inner.start)..wide(inner.end), alloc) else {
                         continue;
                     };
                     input.seal(key.0);
                     queue.push_back(CallAt { name, input: leak(input), depth: call.depth + 1 });
                 }
             }
-            Ok(_) => {}
+            Ok(Expanded::NeedsExpanded(_)) => {}
         }
     }
     println!(
@@ -251,11 +257,22 @@ fn main() {
     );
 
     // The macros measured: the ones named, else the eight with the most input.
-    let mut chosen: Vec<usize> = match names.is_empty() {
-        false => names
-            .iter()
-            .map(|name| *by_name.get(name.as_str()).unwrap_or_else(|| panic!("no `macro_rules! {name}` in the folder")))
-            .collect(),
+    let chosen: Vec<usize> = match names.is_empty() {
+        false => {
+            let mut selected = Vec::new();
+            for name in &names {
+                let Some(&idx) = by_name.get(name.as_str()) else {
+                    eprintln!("no `macro_rules! {name}` in the folder");
+                    std::process::exit(2);
+                };
+                if rows[idx].calls.is_empty() {
+                    eprintln!("no calls of `{name}!` to measure");
+                } else if !selected.contains(&idx) {
+                    selected.push(idx);
+                }
+            }
+            selected
+        }
         true => {
             let mut all: Vec<usize> = (0..defs.len()).filter(|&idx| !rows[idx].calls.is_empty()).collect();
             all.sort_by_key(|&idx| (core::cmp::Reverse(rows[idx].input), idx));
@@ -263,7 +280,6 @@ fn main() {
             all
         }
     };
-    chosen.dedup();
     let once = |list: &[(usize, &'static TokenStream<'static>)]| {
         for &(idx, input) in list {
             let call = Call::fn_like(input, site());
@@ -272,23 +288,30 @@ fn main() {
         }
     };
     if let Some((file, secs)) = &sample {
+        if chosen.is_empty() {
+            eprintln!("rules_libc: no calls to sample");
+            std::process::exit(2);
+        }
+        let Some(duration) = secs.checked_add(2).map(Duration::from_secs) else {
+            eprintln!("--sample duration too long: {secs}");
+            std::process::exit(2);
+        };
         // For the sampling profiler: the chosen macros' expansions alone, for `secs` seconds.
         let pid = std::process::id().to_string();
-        let mut child = std::process::Command::new("/usr/bin/sample")
+        let mut child = ok(std::process::Command::new("/usr/bin/sample")
             .args([pid.as_str(), &secs.to_string(), "-file", file.as_str()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("`sample` starts");
-        let until = Instant::now() + Duration::from_secs(*secs + 2);
+            .spawn());
+        let start = Instant::now();
         let mut rounds = 0u64;
-        while Instant::now() < until {
+        while start.elapsed() < duration {
             for &idx in &chosen {
                 once(&rows[idx].calls);
             }
             rounds += 1;
         }
-        let status = child.wait().expect("`sample` ends");
+        let status = ok(child.wait());
         println!("rules_libc: {rounds} rounds while sampled into {file} ({status})");
         return;
     }
@@ -304,7 +327,7 @@ fn main() {
             for _ in 0..reps {
                 once(&row.calls);
             }
-            start.elapsed().as_nanos() as f64 / reps as f64
+            count(start.elapsed().as_nanos()) / count(reps)
         };
         let _warm = pass();
         let ns = pass();
@@ -324,18 +347,18 @@ fn main() {
                 }
             }
         }
-        let floor = start.elapsed().as_nanos() as f64 / reps as f64;
+        let floor = count(start.elapsed().as_nanos()) / count(reps);
         let n = row.calls.len();
         println!(
             "  {}!: {n} calls, {} input tokens ({:.1} a call), {} output tokens: {:.2} us a call, {:.1} ns an input token, {:.1} ns an output token; floor {:.2} us a call ({:.2}x)",
             defs[idx].name,
             row.input,
-            row.input as f64 / n as f64,
+            count(row.input) / count(n),
             row.output,
-            ns / n as f64 / 1e3,
-            ns / row.input.max(1) as f64,
-            ns / row.output.max(1) as f64,
-            floor / n as f64 / 1e3,
+            ns / count(n) / 1e3,
+            ns / count(row.input.max(1)),
+            ns / count(row.output.max(1)),
+            floor / count(n) / 1e3,
             ns / floor.max(1.0),
         );
         all_ns += ns;
@@ -346,9 +369,9 @@ fn main() {
     println!(
         "  all {} macros: {all_calls} calls: {:.2} us a call, {:.1} ns an input token; floor {:.2} us a call ({:.2}x)",
         chosen.len(),
-        all_ns / all_calls.max(1) as f64 / 1e3,
-        all_ns / all_in.max(1) as f64,
-        all_floor / all_calls.max(1) as f64 / 1e3,
+        all_ns / count(all_calls.max(1)) / 1e3,
+        all_ns / count(all_in.max(1)),
+        all_floor / count(all_calls.max(1)) / 1e3,
         all_ns / all_floor.max(1.0),
     );
     // `--oracle`: both matchers on every arm tried; a difference fails the run.

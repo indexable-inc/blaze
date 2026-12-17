@@ -44,7 +44,7 @@ pub fn read(stdout: &str) -> Option<Said> {
         match field {
             "headline" => said.headline = Some(Text::marked(text)),
             "rule" => said.rule = Some(text.to_owned()), // alloc: as above
-            "fix" => said.fixes.push(Fix { note: None, lines: vec![text.to_owned()] }), // alloc: as above
+            "fix" => said.fixes.push(Fix::run(&[text])),
             "fix+" => match said.fixes.last_mut() {
                 Some(fix) => fix.lines.push(text.to_owned()), // alloc: as above
                 None => unread(said),

@@ -4,14 +4,15 @@
 //! https://doc.rust-lang.org/nightly/reference/conditional-compilation.html#the-cfg_select-macro
 //! ) for grammar.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
 use crate::ast;
 use crate::ast::token;
 use crate::ast::token::{Token, TokenKind};
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{ForceCollect, Parser, exp};
-use crate::span::Span;
+use crate::parse::stream::{Exp, ForceCollect, Parser};
+use crate::span::{Span, kw};
 use blaze_trace::debug;
 
 use crate::comment::contains_comment;
@@ -23,11 +24,12 @@ use crate::spanned::Spanned;
 pub(crate) fn parse_items_from_cfg_select<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
-) -> Result<Vec<ast::Item>, &'static str> {
+) -> Result<Vec<ast::Item>, String> {
     catch_unwind(AssertUnwindSafe(|| {
         parse_items_from_cfg_select_inner(psess, mac)
     }))
-    .map_err(|_| "failed to parse cfg_select!")?
+    .map_err(|payload| super::cfg_parse_failure("cfg_select!", payload))?
+    .map_err(String::from)
 }
 
 fn parse_items_from_cfg_select_inner<'a>(
@@ -43,19 +45,20 @@ fn parse_items_from_cfg_select_inner<'a>(
     let mut items = vec![];
 
     while parser.token.kind != TokenKind::Eof {
-        if !parser.eat_keyword(exp!(Underscore)) {
+        if !parser.eat_keyword(Exp::Kw(kw::Underscore)) {
             parser.parse_attr_item(ForceCollect::No).map_err(|e| {
                 e.cancel();
                 "Failed to parse attr item"
             })?;
         }
 
-        if !parser.eat(exp!(FatArrow)) {
+        if !parser.eat(Exp::Tok(TokenKind::FatArrow)) {
             return Err("Expected a fat arrow");
         }
 
         super::parse_cfg_block(&mut parser, &mut items, super::CfgMacro::Select)?;
-        if parser.eat(exp!(Eof)) {
+        parser.eat(Exp::Tok(TokenKind::Comma));
+        if parser.eat(Exp::Tok(TokenKind::Eof)) {
             break;
         }
     }
@@ -133,35 +136,26 @@ impl CfgSelectArm {
         // 2. It doesn't have a label
         // 3. It isn't an unsafe block
         // 4. It doesn't have any attributes
-        match &self.expr.kind {
-            ast::ExprKind::Block(b, label)
-                if b.stmts.len() == 1
-                    && label.is_none()
-                    && !is_unsafe_block(b)
-                    && self.expr.attrs.is_empty() =>
-            {
-                match &b.stmts[0].kind {
-                    // This is where we check that the inner block's statement is also a block
-                    ast::StmtKind::Expr(e) if matches!(e.kind, ast::ExprKind::Block(..)) => {
-                        let pre_span = b.span.shrink_to_lo().between(e.span());
-                        let pre_snippet = context.snippet(pre_span).trim();
-
-                        let post_span = e.span().shrink_to_hi().between(b.span.shrink_to_hi());
-                        let post_snippet = context.snippet(post_span).trim();
-
-                        if !contains_comment(pre_snippet) && !contains_comment(post_snippet) {
-                            // To prevent comment loss between the blocks we only want to return
-                            // the inner block if there aren't any pre / post comments.
-                            Some(e)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
+        let ast::ExprKind::Block(b, None) = &self.expr.kind else {
+            return None;
+        };
+        if b.stmts.len() != 1 || is_unsafe_block(b) || !self.expr.attrs.is_empty() {
+            return None;
         }
+        let ast::StmtKind::Expr(e) = &b.stmts.first()?.kind else {
+            return None;
+        };
+        if !matches!(e.kind, ast::ExprKind::Block(..)) {
+            return None;
+        }
+        let pre = b.span.shrink_to_lo().between(e.span());
+        let post = e.span().shrink_to_hi().between(b.span.shrink_to_hi());
+        if contains_comment(context.snippet_provider.span_to_snippet(pre)?)
+            || contains_comment(context.snippet_provider.span_to_snippet(post)?)
+        {
+            return None;
+        }
+        Some(e)
     }
 }
 
@@ -174,8 +168,8 @@ pub(crate) fn parse_cfg_select_arms(
     let result = catch_unwind(AssertUnwindSafe(|| parse_cfg_select_arms_inner(psess, ts)));
     match result {
         Ok(arms) => arms,
-        Err(..) => {
-            debug!("failed to parse cfg_select! arms");
+        Err(payload) => {
+            debug!("{}", super::cfg_parse_failure("cfg_select! arms", payload));
             None
         }
     }
@@ -186,7 +180,7 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
     let mut parser = Parser::new(psess, ts);
 
     while parser.token != token::Eof {
-        let predicate = if parser.eat_keyword(exp!(Underscore)) {
+        let predicate = if parser.eat_keyword(Exp::Kw(kw::Underscore)) {
             CfgSelectFormatPredicate::Wildcard(parser.prev_token.span)
         } else {
             let Ok(meta_item) = parser.parse_meta_item_inner().map_err(|e| e.cancel()) else {
@@ -197,7 +191,7 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
             CfgSelectFormatPredicate::Cfg(meta_item)
         };
 
-        if let Err(e) = parser.expect(exp!(FatArrow)) {
+        if let Err(e) = parser.require_token(Exp::Tok(TokenKind::FatArrow)) {
             e.cancel();
             debug!("Expected to find a `=>` after cfg_select! predicate.");
             return None;
@@ -210,8 +204,11 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
             return None;
         };
 
-        let trailing_comma = if parser.eat(exp!(Comma)) {
+        let braced = parser.prev_token.kind == TokenKind::CloseBrace;
+        let trailing_comma = if parser.eat(Exp::Tok(TokenKind::Comma)) {
             Some(parser.prev_token.span)
+        } else if !braced && parser.token.kind != TokenKind::Eof {
+            return None;
         } else {
             None
         };
@@ -223,6 +220,19 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
             trailing_comma,
         };
 
+        // The double-block rewrite emits only the predicate and body, and
+        // reconstructs the arrow and comma. Keep comments in these gaps.
+        let file = psess.span_to_file_contents(arm.arrow.span);
+        let gap = arm.predicate.span().between(arm.expr.span());
+        if !matches!(file.snippet(gap), Ok(text) if !contains_comment(text)) {
+            return None;
+        }
+        if let Some(comma) = arm.trailing_comma {
+            let gap = arm.expr.span().between(comma);
+            if !matches!(file.snippet(gap), Ok(text) if !contains_comment(text)) {
+                return None;
+            }
+        }
         cfg_select_predicates.push(arm);
     }
     Some(cfg_select_predicates)

@@ -31,8 +31,8 @@ const AT: (&str, u16) = ("127.0.0.1", 8090);
 /// The records, and the origin's objects by name.
 fn origin(signer: &Signer) -> (BTreeMap<ContentId, StdVec<u8>>, BTreeMap<String, StdVec<u8>>) {
     let mut truth = BTreeMap::new();
-    for i in 0..40u64 {
-        truth.insert(ContentId::of("http origin test", &i.to_le_bytes()), std::vec![i as u8; 1 + (i as usize * 37) % 300]);
+    for i in 0..40u8 {
+        truth.insert(ContentId::of("http origin test", &u64::from(i).to_le_bytes()), std::vec![i; 1 + (usize::from(i) * 37) % 300]);
     }
     let refs: StdVec<(RecordRef, &[u8])> = truth.iter().map(|(k, v)| (RecordRef { tag: Tag(3), key: *k }, v.as_slice())).collect();
     let mut segment = StdVec::new();
@@ -111,12 +111,12 @@ fn answer(cx: &Cx, conn: &Conn, folder: &Dir<ReadWrite>, lies: bool) -> Result<(
     };
     let wire = match whole {
         None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        Some(whole) if first >= whole.len() as u64 => {
+        Some(whole) if first >= bstd::int::Cast::<usize, u64>::widen(whole.len()) => {
             format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n\r\n", whole.len()).into_bytes()
         }
         Some(whole) => {
-            let end = (last + 1).min(whole.len() as u64);
-            let mut body = whole[first as usize..end as usize].to_vec();
+            let end = (last + 1).min(bstd::int::Cast::<usize, u64>::widen(whole.len()));
+            let mut body = whole[usize::try_from(first).expect("range start")..usize::try_from(end).expect("range end")].to_vec();
             if lies && name.starts_with("seg-") {
                 body[0] ^= 0x5a;
             }

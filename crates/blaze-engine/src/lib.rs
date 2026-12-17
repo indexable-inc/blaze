@@ -27,13 +27,43 @@
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
-// The tests' oracles and messages: `alloc`'s collections and `format!`. Rust's `std` only for
-// what bstd's edition does not give a test yet (std.md row S5b): `println!`/`eprintln!`,
-// `Mutex`, and shell_sim's real threads, machine clock and `catch_unwind`.
+// Test oracles use alloc for collections and formatting. The host tests also need
+// std for real threads, synchronization, the machine clock and panic recovery.
 #[cfg(test)]
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
+
+#[cfg(test)]
+mod test_support {
+    pub(crate) trait Require<T>: Sized {
+        #[track_caller]
+        fn require(self, message: &str) -> T;
+
+        #[track_caller]
+        fn checked_value(self) -> T {
+            self.require("expected a value")
+        }
+    }
+
+    impl<T, E: core::fmt::Debug> Require<T> for Result<T, E> {
+        fn require(self, message: &str) -> T {
+            match self {
+                Ok(value) => value,
+                Err(error) => panic!("{message}: {error:?}"),
+            }
+        }
+    }
+
+    impl<T> Require<T> for Option<T> {
+        fn require(self, message: &str) -> T {
+            match self {
+                Some(value) => value,
+                None => panic!("{message}: got None"),
+            }
+        }
+    }
+}
 
 pub mod action_sched;
 pub mod cell_table;
@@ -93,6 +123,6 @@ pub use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, se
 pub use crate::last_mem::{Ask, MemDefines, MemReads, MemSeen, StoredPages};
 pub use crate::overlay::{CellDelta, Fold, Generations, ModBloom, Overlay, RowFacts, Taken, Work};
 pub use crate::project::{PROJECT_MIN_RETIRED_FILES, ProjectStats, ProjectedBase, project_kept_base, should_project_kept_base};
-pub use crate::readers::{Edits, EditsIter, FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderEdits, ReaderEditsIter, ReaderIndex};
+pub use crate::readers::{Edits, EditsIter, FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderEdits, ReaderEditsIter, ReaderIndex, ReaderIndexOverflow};
 pub use crate::runs::{Runs, RunsCost};
 pub use crate::task_table::{CELL_CHUNK_SIZE, CellNo, TASK_CHUNK_MAGIC, TASK_CHUNK_SIZE, TaskChunk, TaskId, TaskTable, TaskTablePlant};

@@ -20,12 +20,13 @@ use blaze_units::{Angle, Length};
 pub const LINEAR_GRID: f64 = 1.0 / 1_099_511_627_776.0;
 const PER_UNIT: f64 = 1_099_511_627_776.0;
 
-/// blaze-units' angle grid as blaze-math's turn unit: a multiple of 4 below 2^52, checked when
-/// this crate compiles.
-pub(crate) const ANGLE_UNIT: TurnUnit = match TurnUnit::new(Angle::<blaze_units::Plain>::PER_TURN) {
-    Ok(u) => u,
-    Err(_) => panic!("blaze-units' angle grid does not divide a turn by four"),
-};
+/// Use exact quarter turns on the microarcsecond grid. For other grids use radians.
+pub(crate) fn sin_cos_angle(n: i64) -> (f64, f64) {
+    match TurnUnit::new(Angle::<blaze_units::Plain>::PER_TURN) {
+        Ok(unit) => sin_cos_turns(n, unit),
+        Err(_) => blaze_math::sin_cos(Angle::<blaze_units::Plain>::microarcsec(n).as_radians()),
+    }
+}
 
 /// An axis of a frame.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -55,13 +56,18 @@ pub struct Placement {
     shift: [i64; 3],
 }
 
-fn snap(v: f64) -> i64 {
-    // Every entry of a rotation is in [-1, 1], so the product is far inside i64.
-    core::f64::math::round(v * PER_UNIT) as i64
+// Infallible grid operations round ties away from zero and saturate on overflow.
+fn snap(units: f64) -> i64 {
+    crate::trunc_i64(core::f64::math::round(units))
+}
+
+/// Same strict bound as blaze_units::exact::to_grid, after conversion to grid units.
+pub(crate) fn fits_grid(value: f64) -> bool {
+    value.abs() < 9.223_372_036_854_775e18
 }
 
 pub(crate) fn snap_nm(v: f64) -> i64 {
-    core::f64::math::round(v * 1e9) as i64
+    snap(v * 1e9)
 }
 
 impl Placement {
@@ -78,7 +84,7 @@ impl Placement {
 
     /// A rotation about `axis` through the origin by `angle` (right-handed).
     pub fn rotation(axis: Axis, angle: Angle) -> Placement {
-        let (s, c) = sin_cos_turns(angle.as_microarcsec(), ANGLE_UNIT);
+        let (s, c) = sin_cos_angle(angle.as_microarcsec());
         let m = match axis {
             Axis::X => Mat3::rotation_x(s, c),
             Axis::Y => Mat3::rotation_y(s, c),
@@ -90,8 +96,11 @@ impl Placement {
     /// The frame whose local `z` axis points along `dir` and whose origin is `origin` (metres):
     /// local `x` is the component of world `z` (or world `x` when `dir` is vertical) across
     /// `dir`, local `y` completes a right-handed frame. Each entry is snapped to the grid.
-    /// `None` when `dir` has no length.
+    /// `None` when the direction cannot be normalized or the origin exceeds the grid.
     pub fn along(dir: Vec3, origin: Vec3) -> Option<Placement> {
+        if !origin.to_array().iter().all(|v| fits_grid(*v * 1e9)) {
+            return None;
+        }
         let z = dir.normalized()?;
         let up = if z.z.abs() > 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
         let x = (up - z * up.dot(z)).normalized()?;
@@ -110,8 +119,12 @@ impl Placement {
 
     /// This placement with its shift multiplied by `factor` and rounded to the nanometre: what
     /// a placement becomes when hoisted above a uniform scale by `factor` (the only rounding a
-    /// hoist does, at most half a nanometre per axis).
+    /// hoist does, at most half a nanometre per axis). Non-finite factors
+    /// leave the placement unchanged. Overflow saturates at the grid limits.
     pub fn with_shift_scaled(&self, factor: f64) -> Placement {
+        if !factor.is_finite() {
+            return *self;
+        }
         let s = self.shift_m() * factor;
         Placement { linear: self.linear, shift: [snap_nm(s.x), snap_nm(s.y), snap_nm(s.z)] }
     }
@@ -123,42 +136,38 @@ impl Placement {
 
     /// The mirror across the plane through the origin normal to `axis`.
     pub const fn mirror(axis: Axis) -> Placement {
-        let mut linear = Placement::IDENTITY.linear;
-        let i = axis.index();
-        linear[i][i] = -(1 << 40);
+        let unit = 1 << 40;
+        let [x, y, z] = match axis {
+            Axis::X => [-unit, unit, unit],
+            Axis::Y => [unit, -unit, unit],
+            Axis::Z => [unit, unit, -unit],
+        };
+        let linear = [[x, 0, 0], [0, y, 0], [0, 0, z]];
         Placement { linear, shift: [0; 3] }
     }
 
     fn from_linear(m: &Mat3, shift: [i64; 3]) -> Placement {
-        let mut linear = [[0; 3]; 3];
-        for (i, row) in linear.iter_mut().enumerate() {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = snap(m.rows[i][j]);
-            }
-        }
+        let linear = m.rows.map(|row| row.map(|v| snap(v * PER_UNIT)));
         Placement { linear, shift }
     }
 
-    /// The linear part as f64 (exact grid values).
+    /// The linear part in f64 precision (exact grid values).
     pub fn linear(&self) -> Mat3 {
-        let mut rows = [[0.0; 3]; 3];
-        for (i, row) in rows.iter_mut().enumerate() {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = self.linear[i][j] as f64 * LINEAR_GRID;
-            }
-        }
+        let rows = self.linear.map(|row| row.map(|v| crate::i64_f64(v) * LINEAR_GRID));
         Mat3::new(rows)
     }
 
     /// The shift in metres.
     pub fn shift_m(&self) -> Vec3 {
-        Vec3::new(self.shift[0] as f64 / 1e9, self.shift[1] as f64 / 1e9, self.shift[2] as f64 / 1e9)
+        let [x, y, z] = self.shift.map(crate::graph::m);
+        Vec3::new(x, y, z)
     }
 
     /// The grid values, for a key: nine linear entries then three shifts.
     pub fn key(&self) -> [i64; 12] {
-        let l = &self.linear;
-        [l[0][0], l[0][1], l[0][2], l[1][0], l[1][1], l[1][2], l[2][0], l[2][1], l[2][2], self.shift[0], self.shift[1], self.shift[2]]
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.linear;
+        let [x, y, z] = self.shift;
+        [a, b, c, d, e, f, g, h, i, x, y, z]
     }
 
     /// Whether this is the identity.
@@ -177,11 +186,8 @@ impl Placement {
         let a = self.linear();
         let m = a.mul(&inner.linear());
         let t = a.apply(inner.shift_m());
-        let shift = [
-            snap_nm(t.x).saturating_add(self.shift[0]),
-            snap_nm(t.y).saturating_add(self.shift[1]),
-            snap_nm(t.z).saturating_add(self.shift[2]),
-        ];
+        let [x, y, z] = self.shift;
+        let shift = [snap_nm(t.x).saturating_add(x), snap_nm(t.y).saturating_add(y), snap_nm(t.z).saturating_add(z)];
         Placement::from_linear(&m, shift)
     }
 
@@ -189,13 +195,9 @@ impl Placement {
     pub fn inverse(&self) -> Placement {
         let lt = self.linear().transpose();
         let t = lt.apply(self.shift_m());
-        let mut linear = [[0; 3]; 3];
-        for (i, row) in linear.iter_mut().enumerate() {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = self.linear[j][i];
-            }
-        }
-        Placement { linear, shift: [-snap_nm(t.x), -snap_nm(t.y), -snap_nm(t.z)] }
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.linear;
+        let linear = [[a, d, g], [b, e, h], [c, f, i]];
+        Placement { linear, shift: [snap_nm(-t.x), snap_nm(-t.y), snap_nm(-t.z)] }
     }
 
     /// Where the point `p` (metres) goes.
@@ -205,24 +207,18 @@ impl Placement {
 
     /// A box holding the image of `b`.
     pub fn apply_box(&self, b: &Aabb3) -> Aabb3 {
-        if b.is_empty() {
-            return *b;
-        }
-        let c = self.apply(b.center());
-        let h = self.linear().abs().apply(b.half());
-        Aabb3::around(c, h)
+        if self.is_identity() || b.is_empty() { *b } else { self.to_affine().apply_box(b) }
     }
 
     /// The local coordinates of a world point as the four constants of each row: local axis
     /// `i` is `rows[i][0] x + rows[i][1] y + rows[i][2] z + rows[i][3]` (the inverse map).
     pub fn local_rows(&self) -> [[f64; 4]; 3] {
-        let inv = self.inverse();
+        // Only the forward placement is snapped. Rounding its inverse shift again
+        // moves the evaluated field relative to the placed mesh and its bounds.
+        let inv = self.to_affine().inverse();
         let m = inv.linear();
-        let t = inv.shift_m().to_array();
-        let mut rows = [[0.0; 4]; 3];
-        for (i, row) in rows.iter_mut().enumerate() {
-            *row = [m.rows[i][0], m.rows[i][1], m.rows[i][2], t[i]];
-        }
-        rows
+        let [x, y, z] = inv.shift().to_array();
+        let [[a, b, c], [d, e, f], [g, h, i]] = m.rows;
+        [[a, b, c, x], [d, e, f, y], [g, h, i, z]]
     }
 }

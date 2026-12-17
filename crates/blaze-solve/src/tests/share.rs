@@ -2,11 +2,11 @@
 //! own BODY (a fresh solver, a fresh arena, its case's environment), all bodies over one table,
 //! and the answers and read sets are compared with the same bodies over no table.
 
-use std::collections::BTreeMap;
-use std::format;
-use std::string::String;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use std::sync::Mutex;
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 
@@ -97,7 +97,7 @@ impl<T: Tys> Source<T> for Body<'_> {
         false
     }
     fn goals(&self) -> Option<&dyn GoalShare> {
-        self.table.map(|t| t as &dyn GoalShare)
+        self.table.map(|t| -> &dyn GoalShare { t })
     }
 }
 
@@ -158,15 +158,16 @@ fn bodies(world: &World, f: &crate::testing::parse::FileA, table: Option<&Table>
         }
         let mut scratch: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let env = solver.env(&mut tys, world, &env_cl, &mut scratch).map_err(|s| format!("the env: {s:?}"))?;
-        let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+        let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
         let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let mut src = Body { world, table };
         let answer = solver
             .evaluate_from(&mut tys, &mut src, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
             .map_err(|s| format!("line {}: the solver stopped: {s:?}", g.line))?;
-        let projection_output = match c.pred {
-            Pred::Projection { term, .. } => Some(tys.kind(tys.shallow_resolve(term))),
-            _ => None,
+        let projection_output = if let Pred::Projection { term, .. } = c.pred {
+            Some(tys.kind(tys.shallow_resolve(term)))
+        } else {
+            None
         };
         let mut rs: Vec<Read> = reads.iter().copied().collect();
         rs.sort_unstable();
@@ -265,7 +266,7 @@ fn share_two_bodies_solve_once() {
     assert!(sum(&got, |s| s.shared_puts) >= 1, "{got:?}");
     assert_eq!(got[1].stats.frames, 0, "the second body solved nothing: {:?}", got[1].stats);
     assert!(got[0].stats.frames > 0, "{:?}", got[0].stats);
-    assert_eq!(table.len() as u64, sum(&got, |s| s.shared_puts));
+    assert_eq!(crate::len64(table.len()), sum(&got, |s| s.shared_puts));
     assert_eq!(sum(&got, |s| s.shared_refused_scope), 0);
 }
 
@@ -319,7 +320,7 @@ fn share_audit_passes_on_nested() {
     // bodies over one table, the first forward (it puts), the second reversed (it takes).
     let text = super::cost::nested_text();
     let plain = run(&text, None, false);
-    let n = plain.len() as u64;
+    let n = crate::len64(plain.len());
     for audit in [false, true] {
         let table = Table::new(ShareOpts { audit, ..ShareOpts::default() });
         let first = run(&text, Some(&table), false);
@@ -409,4 +410,101 @@ fn share_collision_is_refused() {
     let want = format!("{:?}", Stop::Error(SolveError::Share(ShareError::Collision { digest: 0 })));
     let want = &want[..want.find("digest").unwrap_or(want.len())];
     assert!(e.contains(want), "{e}");
+}
+
+/// Regression for ground marker fast-path contamination across `ParamEnv`s (`eval.rs::marker_of`):
+/// an unrelated env clause (`u8: Gate`) can flip a nested obligation of `W<u8>: Copy`, so the
+/// per-type marker cache (`tys.markers`) must only be read or written under an empty `ParamEnv`.
+#[test]
+fn marker_fast_path_does_not_contaminate_across_envs() {
+    let text = "\
+extern impl Copy for u8
+extern impl Clone for u8
+trait Gate
+auto_copy_pub struct Warm(u8)
+struct W<T>(T)
+impl<T> Copy for W<T> where T: Gate; T: Copy
+impl<T> Clone for W<T> where T: Copy
+case warm = marker_of (share.rs)
+goal Warm: Copy => yes
+case with_gate = marker_of (share.rs)
+env u8: Gate
+goal W<u8>: Copy => yes
+case empty_env = marker_of (share.rs)
+goal W<u8>: Copy => no
+";
+    let (world, f) = world_of(text).unwrap_or_else(|e| panic!("{e}"));
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let eval_case = |solver: &mut Solver<'static>, tys: &mut TestTys, case_idx: usize| -> Answer {
+        let case = &f.cases[case_idx];
+        let g = &case.goals[0];
+        let CheckA::Goal(p) = &g.check else { panic!("expected goal check") };
+        let mut vars = std::collections::HashMap::new();
+        let sc = Scope { params: &case.params, bound: &[] };
+        let mut env_cl: Vec<Clause> = Vec::new();
+        let mut cl: Vec<Clause> = Vec::new();
+        {
+            let mut a = Arena { tys, vars: &mut vars };
+            for e in &case.env {
+                world.names.pred(&mut a, sc, case.line, e, &mut env_cl).unwrap_or_else(|e| panic!("env: {e}"));
+            }
+            world.names.pred(&mut a, sc, g.line, p, &mut cl).unwrap_or_else(|e| panic!("goal: {e}"));
+        }
+        let mut scratch: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let env = solver.env(tys, &world, &env_cl, &mut scratch).unwrap_or_else(|s| panic!("env: {s:?}"));
+        let [c]: [Clause; 1] = cl.try_into().unwrap_or_else(|_| panic!("one predicate"));
+        let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        solver
+            .evaluate(tys, &world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
+            .unwrap_or_else(|s| panic!("evaluate: {s:?}"))
+    };
+
+    // Direction 1: non-empty env (`u8: Gate`) proves `W<u8>: Copy` first; empty env must still say `No`.
+    let mut tys = TestTys::new();
+    let mut solver = Solver::new_in(alloc);
+    assert_eq!(eval_case(&mut solver, &mut tys, 0), Answer::Yes);
+    assert_eq!(eval_case(&mut solver, &mut tys, 1), Answer::Yes);
+    assert_eq!(eval_case(&mut solver, &mut tys, 2), Answer::No);
+
+    // Direction 2: empty env caches `W<u8>: Copy = false` first; non-empty env (`u8: Gate`) must still say `Yes`.
+    let mut tys2 = TestTys::new();
+    let mut solver2 = Solver::new_in(alloc);
+    assert_eq!(eval_case(&mut solver2, &mut tys2, 0), Answer::Yes);
+    assert_eq!(eval_case(&mut solver2, &mut tys2, 2), Answer::No);
+    assert_eq!(eval_case(&mut solver2, &mut tys2, 1), Answer::Yes);
+}
+
+/// Regression for cycle-rerun read truncation (`eval.rs::rerun`): when a coinductive cycle head
+/// fails on iteration 1 via a nested obligation (`X: Gate`) and short-circuits on iteration 2 via
+/// its provisional `No`, the finalized read set must still retain `Impls(Gate, ...)` so a shared
+/// cache entry invalidates when `impl Gate for X` is later added.
+#[test]
+fn share_cycle_rerun_preserves_failing_subgoal_reads() {
+    let without_gate = "\
+coinductive trait Co
+trait Gate
+struct X
+impl Co for X where X: Co; X: Gate
+case cycle_reads = rerun (share.rs)
+goal X: Co => no
+";
+    let with_gate = "\
+coinductive trait Co
+trait Gate
+struct X
+impl Co for X where X: Co; X: Gate
+impl Gate for X
+case cycle_reads = rerun (share.rs)
+goal X: Co => yes
+";
+    let table = Table::new(ShareOpts::default());
+    let first = run(without_gate, Some(&table), false);
+    assert_eq!(first[0].answer, Answer::No);
+    let second = run(with_gate, Some(&table), false);
+    let plain = run(with_gate, None, false);
+    assert_eq!(plain[0].answer, Answer::Yes);
+    assert_same("cycle rerun preserves failing subgoal reads", &plain, &second);
+    assert_eq!(sum(&second, |s| s.shared_hits), 0, "{second:?}");
+    assert_eq!(sum(&second, |s| s.shared_refused_scope), 1, "{second:?}");
 }

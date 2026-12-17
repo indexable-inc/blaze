@@ -47,9 +47,7 @@ use super::{MemoryStore, PASSED, alloc, fixture, run_whole, walk_into};
 /// The lang items, `Copy` for the types copied out of `&self`, `AlignmentEnum`'s first eight
 /// variants as `A8`, `W` as `Alignment` (a named field, as core's `_inner_repr_trick`), `L` as
 /// `Layout` with core's two getters, and `pass` (a by-value round trip of an `L`).
-macro_rules! head {
-    () => {
-        "#![feature(no_core, lang_items, rustc_attrs)]
+const HEAD: &str = "#![feature(no_core, lang_items, rustc_attrs)]
 #![no_core]
 #![no_main]
 #![allow(internal_features, dead_code, unused_unsafe)]
@@ -130,15 +128,12 @@ impl L {
 fn pass(l: L) -> L {
     l
 }
-"
-    };
-}
+";
 
 /// `main`: `call` is the expression of `*mut u8` the row makes of `l`.
-macro_rules! main_of {
-    ($call:literal) => {
-        concat!(
-            "
+fn main_of(call: &str) -> String {
+    [
+        "
 #[unsafe(no_mangle)]
 pub extern \"C-unwind\" fn main() -> i32 {
     let mut n: usize = 0;
@@ -146,8 +141,8 @@ pub extern \"C-unwind\" fn main() -> i32 {
         let want: usize = 1usize << n;
         let l = pass(L { size: 16, align: w_of(n) });
         let p = unsafe { ",
-            $call,
-            " } as usize;
+        call,
+        " } as usize;
         if p == 3 {
             return (1 + n) as i32;
         }
@@ -164,15 +159,15 @@ pub extern \"C-unwind\" fn main() -> i32 {
     }
     250
 }
-"
-        )
-    };
+",
+    ].concat()
 }
 
 /// (s1): alloc's declaration and std's default, as the pinned texts write them.
-const S1: &str = concat!(
-    head!(),
-    "
+fn s1() -> String {
+    [
+        HEAD,
+        "
 unsafe extern \"Rust\" {
     #[rustc_nounwind]
     fn __rust_alloc(size: usize, align: W) -> *mut u8;
@@ -190,13 +185,15 @@ unsafe fn alloc(layout: L) -> *mut u8 {
     unsafe { __rust_alloc(layout.size(), layout.alignment()) }
 }
 ",
-    main_of!("alloc(l)")
-);
+        &main_of("alloc(l)"),
+    ].concat()
+}
 
 /// (s2): the default takes the declaration's types under the declaration's ABI.
-const S2: &str = concat!(
-    head!(),
-    "
+fn s2() -> String {
+    [
+        HEAD,
+        "
 unsafe extern \"Rust\" {
     #[rustc_nounwind]
     fn __rust_alloc(size: usize, align: W) -> *mut u8;
@@ -214,13 +211,15 @@ unsafe fn alloc(layout: L) -> *mut u8 {
     unsafe { __rust_alloc(layout.size(), layout.alignment()) }
 }
 ",
-    main_of!("alloc(l)")
-);
+        &main_of("alloc(l)"),
+    ].concat()
+}
 
 /// (s3): two scalars on both sides; only the ABI's name differs.
-const S3: &str = concat!(
-    head!(),
-    "
+fn s3() -> String {
+    [
+        HEAD,
+        "
 unsafe extern \"Rust\" {
     #[rustc_nounwind]
     fn __rust_alloc(size: usize, align: usize) -> *mut u8;
@@ -238,15 +237,17 @@ unsafe fn alloc(layout: L) -> *mut u8 {
     unsafe { __rust_alloc(layout.size(), layout.align()) }
 }
 ",
-    main_of!("alloc(l)")
-);
+        &main_of("alloc(l)"),
+    ].concat()
+}
 
 /// (s4): `__rust_realloc(ptr: NonNull<u8>, old_size, align: Alignment, new_size)` against
 /// std's `__rdl_realloc(ptr: *mut u8, old_size, align: usize, new_size)`; `P` stands for
 /// `NonNull<u8>` (`#[repr(transparent)]` over a raw pointer).
-const S4: &str = concat!(
-    head!(),
-    "
+fn s4() -> String {
+    [
+        HEAD,
+        "
 #[repr(transparent)]
 struct P {
     pointer: *const u8,
@@ -275,25 +276,27 @@ unsafe fn realloc(layout: L) -> *mut u8 {
     unsafe { __rust_realloc(P { pointer: 4096 as *const u8 }, layout.size(), layout.alignment(), 32) }
 }
 ",
-    main_of!("realloc(l)")
-);
+        &main_of("realloc(l)"),
+    ].concat()
+}
 
-const ROWS: [(&str, &str); 4] = [
-    ("(s1) Rust declaration (usize, W), C default (usize, usize)", S1),
-    ("(s2) control: Rust default (usize, W)", S2),
-    ("(s3) control: Rust declaration (usize, usize)", S3),
-    ("(s4) realloc: pointer newtype, W third, four parameters", S4),
+const ROWS: [(&str, fn() -> String); 4] = [
+    ("(s1) Rust declaration (usize, W), C default (usize, usize)", s1),
+    ("(s2) control: Rust default (usize, W)", s2),
+    ("(s3) control: Rust declaration (usize, usize)", s3),
+    ("(s4) realloc: pointer newtype, W third, four parameters", s4),
 ];
 
 /// Every row walked (the lazy path) and run whole (the eager path), every line printed, then
 /// every row asserted to 250 (the statuses are in the module doc).
 #[test]
 fn shim_abi_declaration_meets_default() {
-    let said = ROWS.map(|(name, text)| {
-        let f = fixture(text);
+    let said = ROWS.map(|(name, source)| {
+        let text = source();
+        let f = fixture(&text);
         let mut store = MemoryStore::new_in(alloc());
         let walked = walk_into(&f, &mut store);
-        let ran = run_whole(text);
+        let ran = run_whole(&text);
         match (&walked, &ran) {
             (Ok(counts), Ok(status)) => println!("shim abi {name}: walk {counts}; status {status}"),
             (Ok(counts), Err(e)) => println!("shim abi {name}: walk {counts}; status REFUSED: {e}"),

@@ -8,7 +8,7 @@
 //!   JSON, etc.) with [`BuiltinObjects`].
 
 use crate::buffer::{
-    CharClass, char_at, clamp_boundary, classify, line_bounds, next_char, prev_char,
+    CharClass, char_at, clamp_boundary, clamp_normal_cursor, classify, line_bounds, next_char, prev_char,
 };
 use crate::{MotionKind, Span};
 
@@ -98,7 +98,7 @@ impl TextObjectResolver for BuiltinObjects {
                 pair_object(text, cursor, scope, '<', '>', n).map(|sp| (sp, MotionKind::Charwise))
             }
             'p' => paragraph_object(text, cursor, scope, n).map(|sp| (sp, MotionKind::Linewise)),
-            's' => sentence_object(text, cursor, scope).map(|sp| (sp, MotionKind::Charwise)),
+            's' => sentence_object(text, cursor, scope, n).map(|sp| (sp, MotionKind::Charwise)),
             'l' => line_object(text, cursor, scope),
             _ => None,
         }
@@ -193,12 +193,19 @@ fn word_object(
         end = next_char(text, end);
     }
 
-    // Extend for `count > 1`.
-    for _ in 1..count {
-        if end >= text.len() {
-            break;
+    // Inner objects count whitespace runs. Around objects include the separator
+    // with a word, even when the cursor starts in the separator.
+    let counted = if scope == ObjectScope::Around && cls == CharClass::Whitespace { 0 } else { 1 };
+    for _ in counted..count {
+        let mut next = end;
+        if scope == ObjectScope::Around {
+            while char_at(text, next).is_some_and(char::is_whitespace) {
+                next = next_char(text, next);
+            }
         }
-        let next_cls = classify(char_at(text, end).unwrap(), big_word);
+        let Some(first) = char_at(text, next) else { break };
+        end = next_char(text, next);
+        let next_cls = classify(first, big_word);
         while end < text.len() && char_at(text, end).map(|c| classify(c, big_word)) == Some(next_cls) {
             end = next_char(text, end);
         }
@@ -227,55 +234,32 @@ fn word_object(
 fn quote_object(text: &str, cursor: usize, scope: ObjectScope, quote: char) -> Option<Span> {
     let lb = line_bounds(text, cursor);
     let cur = clamp_boundary(text, cursor).clamp(lb.start, lb.end);
-    let line = &text[lb.start..lb.end];
+    let line = text.get(lb.start..lb.end)?;
     let rel_cur = cur - lb.start;
 
-    // Collect unescaped quote byte offsets on the current line.
-    let mut positions = [0usize; 64];
-    let mut npos = 0usize;
+    // The first pair ending at or beyond the cursor encloses it or follows it.
+    let mut opening = None;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
         if escaped {
             escaped = false;
-            continue;
-        }
-        if ch == '\\' && quote != '\'' {
+        } else if ch == '\\' && quote != '\'' {
             escaped = true;
-            continue;
-        }
-        if ch == quote && npos < positions.len() {
-            positions[npos] = i;
-            npos += 1;
+        } else if ch == quote {
+            if let Some(start) = opening.take() {
+                if i >= rel_cur {
+                    let end = lb.start + i;
+                    return Some(match scope {
+                        ObjectScope::Inner => Span::new(start + quote.len_utf8(), end),
+                        ObjectScope::Around => Span::new(start, end + quote.len_utf8()),
+                    });
+                }
+            } else {
+                opening = Some(lb.start + i);
+            }
         }
     }
-    if npos < 2 {
-        return None;
-    }
-
-    // Prefer a pair `[q0, q1]` enclosing `rel_cur`; otherwise Vim searches forward on the line.
-    let mut chosen: Option<(usize, usize)> = None;
-    let mut k = 0;
-    while k + 1 < npos {
-        let q0 = positions[k];
-        let q1 = positions[k + 1];
-        if rel_cur >= q0 && rel_cur <= q1 {
-            chosen = Some((q0, q1));
-            break;
-        }
-        if q0 > rel_cur && chosen.is_none() {
-            chosen = Some((q0, q1));
-            break;
-        }
-        k += 2;
-    }
-    let (q0, q1) = chosen?;
-    let q_len = quote.len_utf8();
-    let abs0 = lb.start + q0;
-    let abs1 = lb.start + q1;
-    match scope {
-        ObjectScope::Inner => Some(Span::new(abs0 + q_len, abs1)),
-        ObjectScope::Around => Some(Span::new(abs0, abs1 + q_len)),
-    }
+    None
 }
 
 fn pair_object(
@@ -293,12 +277,11 @@ fn pair_object(
     let mut remaining = count;
     let mut depth = 0usize;
     let mut open_pos = None;
-    let mut p = if cur_on_open { next_char(text, cur) } else { cur };
+    let mut p = cur;
 
     if cur_on_open {
         open_pos = Some(cur);
         remaining -= 1;
-        p = cur;
     }
 
     while remaining > 0 && p > 0 {
@@ -320,7 +303,10 @@ fn pair_object(
     // If not inside a pair, look forward on the current line for the next `open` (standard Vim).
     let open_idx = match open_pos {
         Some(idx) if remaining == 0 => idx,
-        _ => {
+        // A missing outer level must not retarget a counted edit to a sibling.
+        Some(_) => return None,
+        None if count > 1 => return None,
+        None => {
             let lb = line_bounds(text, cur);
             let mut q = cur;
             let mut found = None;
@@ -363,12 +349,12 @@ fn pair_object(
 
 fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize) -> Option<Span> {
     let lb = line_bounds(text, cursor);
-    let on_blank = text[lb.start..lb.end].trim().is_empty();
+    let on_blank = text.get(lb.start..lb.end)?.trim().is_empty();
 
     let mut start = lb.start;
     while start > 0 {
         let prev = line_bounds(text, start - 1);
-        let prev_blank = text[prev.start..prev.end].trim().is_empty();
+        let prev_blank = text.get(prev.start..prev.end)?.trim().is_empty();
         if prev_blank != on_blank {
             break;
         }
@@ -380,12 +366,12 @@ fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize)
     let mut groups = 0usize;
     while end < text.len() {
         let next = line_bounds(text, end + 1);
-        let nb = text[next.start..next.end].trim().is_empty();
+        let nb = text.get(next.start..next.end)?.trim().is_empty();
         if nb != cur_blank {
             groups += 1;
             let target_groups = match scope {
                 ObjectScope::Inner => count,
-                ObjectScope::Around => count * 2,
+                ObjectScope::Around => count.saturating_mul(2),
             };
             if groups >= target_groups {
                 break;
@@ -394,14 +380,14 @@ fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize)
         }
         end = next.end;
     }
-    if end < text.len() && text.as_bytes()[end] == b'\n' {
+    if end < text.len() && text.as_bytes().get(end) == Some(&b'\n') {
         end += 1;
     }
     Some(Span::new(start, end))
 }
 
-fn sentence_object(text: &str, cursor: usize, scope: ObjectScope) -> Option<Span> {
-    let cur = clamp_boundary(text, cursor);
+fn sentence_object(text: &str, cursor: usize, scope: ObjectScope, count: usize) -> Option<Span> {
+    let cur = clamp_normal_cursor(text, cursor);
     let mut start = cur;
     while start > 0 {
         let p = prev_char(text, start);
@@ -414,16 +400,18 @@ fn sentence_object(text: &str, cursor: usize, scope: ObjectScope) -> Option<Span
         start = next_char(text, start);
     }
 
-    let mut end = cur;
-    while end < text.len() {
-        let ch = char_at(text, end).unwrap();
-        end = next_char(text, end);
-        if matches!(ch, '.' | '!' | '?') {
+    let mut end = cur.max(start);
+    let mut remaining = count;
+    while let Some(ch) = char_at(text, end) {
+        if ch == '\n' {
             break;
         }
-        if ch == '\n' {
-            end = prev_char(text, end);
-            break;
+        end = next_char(text, end);
+        if matches!(ch, '.' | '!' | '?') {
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
         }
     }
     if scope == ObjectScope::Around {
@@ -449,7 +437,7 @@ fn line_object(text: &str, cursor: usize, scope: ObjectScope) -> Option<(Span, M
             Some((Span::new(s, e), MotionKind::Charwise))
         }
         ObjectScope::Around => {
-            let end = if lb.end < text.len() && text.as_bytes()[lb.end] == b'\n' {
+            let end = if lb.end < text.len() && text.as_bytes().get(lb.end) == Some(&b'\n') {
                 lb.end + 1
             } else {
                 lb.end
@@ -467,13 +455,13 @@ fn segment_around_delim(
     scope: ObjectScope,
     trim_ws: bool,
 ) -> Option<Span> {
-    let line = &text[lb.start..lb.end];
+    let line = text.get(lb.start..lb.end)?;
     let rel_cur = cur.saturating_sub(lb.start);
     let d_len = delim.len_utf8();
 
-    // Find top-level (outside quotes) delimiter positions on the line.
-    let mut delims = [0usize; 64];
-    let mut nd = 0usize;
+    // Retain only the two surrounding unquoted delimiters, even on very long lines.
+    let mut left_delim = None;
+    let mut right_delim = None;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
@@ -493,31 +481,20 @@ fn segment_around_delim(
             in_quote = Some(ch);
             continue;
         }
-        if ch == delim && nd < delims.len() {
-            delims[nd] = i;
-            nd += 1;
+        if ch == delim {
+            if i + d_len <= rel_cur {
+                left_delim = Some(i);
+            } else {
+                right_delim = Some(i);
+                break;
+            }
         }
     }
-    if nd == 0 {
+    if left_delim.is_none() && right_delim.is_none() {
         return None;
     }
-
-    // Locate the segment `[seg_s, seg_e)` containing `rel_cur`.
-    let mut seg_s = 0usize;
-    let mut seg_e = line.len();
-    let mut left_delim: Option<usize> = None;
-    let mut right_delim: Option<usize> = None;
-
-    for &d in &delims[..nd] {
-        if d + d_len <= rel_cur {
-            seg_s = d + d_len;
-            left_delim = Some(d);
-        } else {
-            seg_e = d;
-            right_delim = Some(d);
-            break;
-        }
-    }
+    let seg_s = left_delim.map_or(0, |d| d + d_len);
+    let seg_e = right_delim.unwrap_or(line.len());
 
     match scope {
         ObjectScope::Inner => {

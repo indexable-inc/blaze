@@ -29,8 +29,7 @@ pub enum NpuIneligibleReason {
     ExceedsSramBudget { required: u64, available: u64 },
     /// Graph contains a scalar type (such as `f64`) unsupported by Apple Neural Engine hardware.
     UnsupportedScalarTy { node: ComputeNodeId, ty: ScalarTy },
-    /// Graph contains a spectral or stencil op (`Fft2d`, `Stencil2d`, `FusedMapStencil`)
-    /// unsupported on static Apple Neural Engine MIL graphs.
+    /// An operation or its parameters cannot be represented in the static FP16 MIL graph.
     UnsupportedOp { node: ComputeNodeId, op: &'static str },
     /// ANE cannot bind a zero-extent tensor.
     EmptyTensor { node: ComputeNodeId },
@@ -107,7 +106,7 @@ impl NpuProof {
 }
 
 /// Row-major NCHW FP16 geometry shared by MIL and IOSurface bindings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct AneTensorAbi {
     pub slot: u16,
     pub n: u32,
@@ -184,7 +183,7 @@ pub fn ane_tensor_abi_for(shape: Shape) -> AneTensorAbi {
     let elems = rows.saturating_mul(u64::from(w));
     let fp16_bytes = u64::from(ANE_FP16_BYTES);
     let align = u64::from(ANE_IOSURFACE_ROW_ALIGN);
-    let stride = (u64::from(w) * fp16_bytes).div_ceil(align) * align;
+    let stride = crate::numeric::ceil_div_u64(u64::from(w) * fp16_bytes, align) * align;
     AneTensorAbi {
         slot: 0,
         n,
@@ -198,7 +197,7 @@ pub fn ane_tensor_abi_for(shape: Shape) -> AneTensorAbi {
     }
 }
 
-/// Verifies a static dense graph and accounts for every live tensor in its FP16 footprint.
+/// Verifies a static dense graph and accounts for live tensors and expanded MIL intermediates.
 pub fn check_npu_eligible(
     graph: &ComputeGraph,
     sram_bytes: u64,
@@ -206,8 +205,10 @@ pub fn check_npu_eligible(
     if graph.outputs().is_empty() || graph.live_node_count() == 0 {
         return Err(NpuIneligibleReason::EmptyGraph);
     }
-    let verified = graph.verify().map_err(|_| NpuIneligibleReason::UnverifiedGraph)?;
-    if u16::try_from(graph.outputs().len() - 1).is_err() {
+    let Ok(verified) = graph.verify() else {
+        return Err(NpuIneligibleReason::UnverifiedGraph);
+    };
+    if graph.outputs().len() > usize::from(u16::MAX) + 1 {
         return Err(NpuIneligibleReason::AbiOverflow);
     }
 
@@ -216,7 +217,10 @@ pub fn check_npu_eligible(
     const SLOT_WORDS: usize = (1_usize << u16::BITS) / SLOT_WORD_BITS;
     let mut input_slots = [0u64; SLOT_WORDS];
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).unwrap_or(u32::MAX));
+        let Ok(raw_id) = u32::try_from(idx) else {
+            return Err(NpuIneligibleReason::AbiOverflow);
+        };
+        let id = ComputeNodeId(raw_id);
         if graph.is_dead(id) {
             continue;
         }
@@ -226,7 +230,9 @@ pub fn check_npu_eligible(
         match node.op {
             ComputeOp::Input { slot, .. } => {
                 let slot_index = usize::from(slot);
-                let word = &mut input_slots[slot_index / SLOT_WORD_BITS];
+                let word = input_slots
+                    .get_mut(slot_index / SLOT_WORD_BITS)
+                    .ok_or(NpuIneligibleReason::AbiOverflow)?;
                 let bit = 1u64 << (slot_index % SLOT_WORD_BITS);
                 if *word & bit != 0 {
                     return Err(NpuIneligibleReason::DuplicateInputSlot { slot });
@@ -251,23 +257,97 @@ pub fn check_npu_eligible(
             ComputeOp::FusedMapStencil { .. } => {
                 return Err(NpuIneligibleReason::UnsupportedOp { node: id, op: "FusedMapStencil" });
             }
+            // MIL tensors stay FP16 throughout. An FP16 identity cast cannot
+            // implement integer truncation, saturation or boolean conversion.
+            ComputeOp::Map { kind: ElemOp::Cast, .. }
+            | ComputeOp::FusedMapReduce { map_op: ElemOp::Cast, .. }
+                if !node.ty.is_float() =>
+            {
+                return Err(NpuIneligibleReason::UnsupportedScalarTy { node: id, ty: node.ty });
+            }
+            ComputeOp::Map { space: IndexSpace::Dense { .. }, kind: ElemOp::Scale(bits), .. }
+            | ComputeOp::FusedMapReduce { map_op: ElemOp::Scale(bits), .. }
+            | ComputeOp::FusedFlashAttention { scale_bits: bits, .. } => {
+                let scale = f32::from_bits(bits);
+                // At or below half the smallest FP16 subnormal, ties-to-even gives zero.
+                if !scale.is_finite()
+                    || scale.abs() > 65504.0
+                    || (scale != 0.0 && scale.abs() <= 1.0 / 33_554_432.0)
+                {
+                    return Err(NpuIneligibleReason::UnsupportedOp { node: id, op: "FP16 scale" });
+                }
+            }
             ComputeOp::Map { space: IndexSpace::Dense { .. }, .. }
             | ComputeOp::MatMul { .. }
             | ComputeOp::Softmax { .. }
             | ComputeOp::Reduce { .. }
-            | ComputeOp::FusedFlashAttention { .. }
             | ComputeOp::FusedMapReduce { .. } => {}
         }
 
+        // Count each materialized tensor once, including intermediates hidden
+        // by graph fusion. Reserve FP16 storage even for the boolean predicate.
+        // Mask temporaries are fill, band_part, equal and log.
+        let mask_temps = 4_u64;
+        let extra = match node.op {
+            ComputeOp::Map { kind: ElemOp::NegInfMask, .. } => Some((node.shape, mask_temps)),
+            ComputeOp::FusedMapReduce { input, map_op, .. } => {
+                let shape = graph.node(input).ok_or(NpuIneligibleReason::UnverifiedGraph)?.shape;
+                let masked = matches!(map_op, ElemOp::NegInfMask);
+                if masked && shape.rank != 2 {
+                    return Err(NpuIneligibleReason::UnsupportedOp { node: id, op: "2D causal mask" });
+                }
+                Some((shape, if masked { 1 + mask_temps } else { 1 }))
+            }
+            ComputeOp::FusedFlashAttention { seq_len, head_dim, causal, scale_bits, .. } => {
+                if !causal && is_native_scale(f32::from_bits(scale_bits), head_dim) {
+                    None
+                } else {
+                    // QK, scaled scores and probabilities, plus optional masked scores.
+                    Some((Shape::d2(seq_len, seq_len), if causal { 4 + mask_temps } else { 3 }))
+                }
+            }
+            ComputeOp::Input { .. }
+            | ComputeOp::Map { .. }
+            | ComputeOp::MatMul { .. }
+            | ComputeOp::Softmax { .. }
+            | ComputeOp::Reduce { .. }
+            | ComputeOp::Worklist { .. }
+            | ComputeOp::Fft2d { .. }
+            | ComputeOp::Stencil2d { .. }
+            | ComputeOp::FusedMapStencil { .. } => None,
+        };
+        if let Some((shape, count)) = extra {
+            let scratch = ane_tensor_abi_for(shape);
+            if scratch.row_stride_bytes == u32::MAX || usize::try_from(shape.elem_count()).is_err() {
+                return Err(NpuIneligibleReason::AbiOverflow);
+            }
+            required_sram = scratch.total_bytes
+                .checked_mul(count)
+                .and_then(|total| required_sram.checked_add(total))
+                .ok_or(NpuIneligibleReason::AbiOverflow)?;
+        }
         let abi = ane_tensor_abi_for(node.shape);
         let dims = abi.dims();
+        if let ComputeOp::Reduce { input, axis, .. }
+        | ComputeOp::FusedMapReduce { input, axis, .. } = node.op
+        {
+            let shape = graph.node(input).ok_or(NpuIneligibleReason::UnverifiedGraph)?.shape;
+            let reduced = mil_reduction_abi(shape, axis)?;
+            // A keep_dims reduction can occupy many more padded rows than its
+            // reshaped result. Charge the intermediate only when MIL emits both.
+            if reduced.dims() != dims {
+                required_sram = required_sram
+                    .checked_add(reduced.total_bytes)
+                    .ok_or(NpuIneligibleReason::AbiOverflow)?;
+            }
+        }
         if dims.contains(&0) {
             return Err(NpuIneligibleReason::EmptyTensor { node: id });
         }
         let packed_elems = abi.packed_fp16_bytes / u64::from(ANE_FP16_BYTES);
         if dims.into_iter().any(|dim| i32::try_from(dim).is_err())
             || abi.packed_fp16_bytes == u64::MAX
-            || u64::try_from(abi.elem_count).ok() != Some(packed_elems)
+            || u64::try_from(abi.elem_count) != Ok(packed_elems)
             || abi.row_stride_bytes == u32::MAX
             || abi.total_bytes == u64::MAX
         {
@@ -299,10 +379,10 @@ struct MilVar<'g> {
 
 impl fmt::Display for MilVar<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(node) = self.graph.node(self.id)
-            && let ComputeOp::Input { slot, .. } = node.op
-        {
-            return write!(f, "in{slot}");
+        if let Some(node) = self.graph.node(self.id) {
+            if let ComputeOp::Input { slot, .. } = node.op {
+                return write!(f, "in{slot}");
+            }
         }
         write!(f, "v{}", self.id.0)
     }
@@ -313,40 +393,23 @@ struct MilF32(f32);
 
 impl fmt::Display for MilF32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.is_nan() {
-            f.write_str("0.0")
-        } else if self.0 == f32::INFINITY {
-            f.write_str("65504.0")
-        } else if self.0 == f32::NEG_INFINITY {
-            f.write_str("-65504.0")
-        } else {
-            let clamped = if self.0 > 65504.0 {
-                65504.0
-            } else if self.0 < -65504.0 {
-                -65504.0
-            } else {
-                self.0
-            };
-            write!(f, "{clamped:.8}")
-        }
+        // Eligibility bounds scales. Keep enough fractional places to round-trip
+        // f32 values even near the first FP16 subnormal midpoint (2^-25).
+        write!(f, "{:.17}", self.0)
     }
 }
 
-/// Pure `#![no_std]` inverse square root `1.0 / sqrt(n)` accurate to <= 1 ULP for all `u32 > 0`.
-#[inline]
-fn inv_sqrt_u32(n: u32) -> f32 {
-    if n == 0 {
-        return 0.0;
+/// The native op hardcodes 1/sqrt(head_dim). Test whether it falls inside
+/// the requested scale's f32 rounding interval without a libm dependency.
+fn is_native_scale(scale: f32, head_dim: u32) -> bool {
+    if !(scale > 0.0 && scale <= 1.0) {
+        return false;
     }
-    let x = crate::numeric::u32_to_f32(n);
-    let mut y = f32::from_bits(0x5f37_59df_u32.wrapping_sub(x.to_bits() >> 1));
-    let half_x = 0.5 * x;
-    let mut i = 0u8;
-    while i < 4 {
-        y = y * (1.5 - half_x * y * y);
-        i += 1;
-    }
-    y
+    let bits = scale.to_bits();
+    let lo = (f64::from(scale) + f64::from(f32::from_bits(bits - 1))) * 0.5;
+    let hi = (f64::from(scale) + f64::from(f32::from_bits(bits + 1))) * 0.5;
+    let n = f64::from(head_dim);
+    lo * lo * n < 1.0 && hi * hi * n > 1.0
 }
 
 #[inline]
@@ -420,7 +483,10 @@ pub fn emit_ane_mil<W: Write>(
 
     // Emit every live compute node in topological order.
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).unwrap_or(u32::MAX));
+        let Ok(raw_id) = u32::try_from(idx) else {
+            return Err(AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow));
+        };
+        let id = ComputeNodeId(raw_id);
         if graph.is_dead(id) {
             continue;
         }
@@ -456,8 +522,9 @@ pub fn ane_input_abi(
     require_matching_graph(graph, proof)?;
     for (index, (input, shape)) in live_inputs(graph).enumerate() {
         if input == graph_slot {
-            let slot = u16::try_from(index)
-                .map_err(|_| AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow))?;
+            let Ok(slot) = u16::try_from(index) else {
+                return Err(AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow));
+            };
             return Ok(ane_tensor_abi_for(shape).with_slot(slot));
         }
     }
@@ -534,15 +601,7 @@ fn emit_mil_node<W: Write>(
             let k_v = MilVar { graph, id: k };
             let v_v = MilVar { graph, id: v_node };
             let scale_f32 = f32::from_bits(scale_bits);
-            let default_scale = inv_sqrt_u32(head_dim);
-            let scale_diff = if scale_f32 > default_scale {
-                scale_f32 - default_scale
-            } else {
-                default_scale - scale_f32
-            };
-            let is_default_scale = scale_diff <= 1e-4_f32;
-
-            if !causal && is_default_scale {
+            if !causal && is_native_scale(scale_f32, head_dim) {
                 writeln!(
                     out,
                     "        tensor<{ty}, [{o0}, {o1}, {o2}, {o3}]> v{v} = scaled_dot_product_attention(query={q_v}, key={k_v}, value={v_v})[name=string(\"v{v}\")];"
@@ -576,7 +635,7 @@ fn emit_mil_node<W: Write>(
 
             let logits_suffix = if causal {
                 let scaled_var = SuffixedVar(v, "_scaled");
-                emit_mil_causal_mask_add(ty, logits_dims, v, &scaled_var, "_logits", out)?;
+                emit_mil_causal_mask(ty, logits_dims, v, &scaled_var, "_logits", out)?;
                 "_logits"
             } else {
                 "_scaled"
@@ -607,7 +666,8 @@ fn emit_mil_node<W: Write>(
 
         ComputeOp::Softmax { input, axis, .. } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
+            let in_shape = graph.node(input)
+                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             let mil_axis = mil_axis_4d(in_shape, axis);
             let [d0, d1, d2, d3] = out_dims;
             writeln!(
@@ -623,23 +683,21 @@ fn emit_mil_node<W: Write>(
 
         ComputeOp::Reduce { input, op, axis } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
+            let in_shape = graph.node(input)
+                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             emit_mil_reduce(ty, in_shape, out_dims, axis, op, &in_v, v, out)
         }
 
-        ComputeOp::Map { inputs, arity, kind, .. } => {
-            let lhs_v = MilVar { graph, id: inputs[0] };
-            let rhs_v = if arity >= 2 {
-                MilVar { graph, id: inputs[1] }
-            } else {
-                MilVar { graph, id: inputs[0] }
-            };
+        ComputeOp::Map { inputs: [lhs, rhs], arity, kind, .. } => {
+            let lhs_v = MilVar { graph, id: lhs };
+            let rhs_v = MilVar { graph, id: if arity >= 2 { rhs } else { lhs } };
             emit_mil_elem_op(kind, ty, out_dims, &lhs_v, &rhs_v, v, "", out)
         }
 
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
+            let in_shape = graph.node(input)
+                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             let in_dims = ane_tensor_abi_for(in_shape).dims();
             emit_mil_elem_op(map_op, ty, in_dims, &in_v, &in_v, v, "_mapped", out)?;
             let mapped_name = SuffixedVar(v, "_mapped");
@@ -678,6 +736,14 @@ impl fmt::Display for SuffixedVar {
     }
 }
 
+fn mil_reduction_abi(mut shape: Shape, axis: u8) -> Result<AneTensorAbi, NpuIneligibleReason> {
+    if axis >= shape.rank {
+        return Err(NpuIneligibleReason::UnverifiedGraph);
+    }
+    *shape.dims.get_mut(usize::from(axis)).ok_or(NpuIneligibleReason::UnverifiedGraph)? = 1;
+    Ok(ane_tensor_abi_for(shape))
+}
+
 fn emit_mil_reduce<W: Write, X: fmt::Display>(
     ty: &'static str,
     in_shape: Shape,
@@ -688,11 +754,8 @@ fn emit_mil_reduce<W: Write, X: fmt::Display>(
     v: u32,
     out: &mut W,
 ) -> Result<(), AneEmitError> {
-    let in_dims = ane_tensor_abi_for(in_shape).dims();
     let mil_axis = mil_axis_4d(in_shape, axis);
-    let dim_idx = if mil_axis < 0 { 3usize } else { usize::try_from(mil_axis).expect("MIL axis is nonnegative") };
-    let mut red_dims = in_dims;
-    red_dims[dim_idx] = 1;
+    let red_dims = mil_reduction_abi(in_shape, axis).map_err(AneEmitError::Ineligible)?.dims();
     let reduce_fn = mil_reduce_op(op);
 
     writeln!(
@@ -724,9 +787,9 @@ fn emit_mil_reduce<W: Write, X: fmt::Display>(
     Ok(())
 }
 
-/// Emits a strictly upper-triangular (`col > row => -10000.0`, `col <= row => 0.0`) additive
-/// causal mask in MIL 1.3 using `const()`-bound `fill`, `band_part`, `sub`, and `add`.
-fn emit_mil_causal_mask_add<W: Write, X: fmt::Display>(
+/// Select the source inside the lower triangle and log(0) elsewhere.
+/// An additive penalty leaks large scores and propagates masked NaNs.
+fn emit_mil_causal_mask<W: Write, X: fmt::Display>(
     ty: &'static str,
     dims: [u32; 4],
     v: u32,
@@ -741,7 +804,11 @@ fn emit_mil_causal_mask_add<W: Write, X: fmt::Display>(
     )?;
     writeln!(
         out,
-        "        {ty} v{v}{dst_suffix}_mval = const()[name=string(\"v{v}{dst_suffix}_mval\"), val={ty}(-10000.0)];"
+        "        {ty} v{v}{dst_suffix}_mval = const()[name=string(\"v{v}{dst_suffix}_mval\"), val={ty}(1.0)];"
+    )?;
+    writeln!(
+        out,
+        "        {ty} v{v}{dst_suffix}_zero = const()[name=string(\"v{v}{dst_suffix}_zero\"), val={ty}(0.0)];"
     )?;
     writeln!(
         out,
@@ -761,11 +828,15 @@ fn emit_mil_causal_mask_add<W: Write, X: fmt::Display>(
     )?;
     writeln!(
         out,
-        "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix}_mask = sub(x=v{v}{dst_suffix}_mfill, y=v{v}{dst_suffix}_mtril)[name=string(\"v{v}{dst_suffix}_mask\")];"
+        "        tensor<bool, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix}_keep = equal(x=v{v}{dst_suffix}_mtril, y=v{v}{dst_suffix}_mfill)[name=string(\"v{v}{dst_suffix}_keep\")];"
     )?;
     writeln!(
         out,
-        "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix} = add(x={src_var}, y=v{v}{dst_suffix}_mask)[name=string(\"v{v}{dst_suffix}\")];"
+        "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix}_mask = log(epsilon=v{v}{dst_suffix}_zero, x=v{v}{dst_suffix}_mtril)[name=string(\"v{v}{dst_suffix}_mask\")];"
+    )?;
+    writeln!(
+        out,
+        "        tensor<{ty}, [{d0}, {d1}, {d2}, {d3}]> v{v}{dst_suffix} = select(cond=v{v}{dst_suffix}_keep, a={src_var}, b=v{v}{dst_suffix}_mask)[name=string(\"v{v}{dst_suffix}\")];"
     )?;
     Ok(())
 }
@@ -818,7 +889,7 @@ fn emit_mil_elem_op<W: Write>(
             )?;
         }
         ElemOp::NegInfMask => {
-            emit_mil_causal_mask_add(ty, dims, v, lhs_v, suffix, out)?;
+            emit_mil_causal_mask(ty, dims, v, lhs_v, suffix, out)?;
         }
         ElemOp::Cast => {
             writeln!(
@@ -832,4 +903,168 @@ fn emit_mil_elem_op<W: Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NumericPolicy, optimize_graph, tests::Sink};
+    use blaze_own::{
+        DropWith, Erased, LinearGuard, cap::String,
+        testing::{Counting, TestHeap},
+    };
+
+    #[test]
+    fn causal_mask_replaces_upper_triangle_instead_of_penalizing_scores() -> Result<(), AneEmitError> {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = LinearGuard::new(ComputeGraph::new(), |v| v.drop_with(alloc));
+            let policy = NumericPolicy::STRICT;
+            let x = graph.input(0, Shape::d2(2, 3), ScalarTy::F16, policy);
+            let y = graph.causal_mask(x, policy);
+            graph.set_output(y);
+            // The input and output alone fit, the four mask temporaries do not.
+            assert!(matches!(
+                check_npu_eligible(&graph, 256),
+                Err(NpuIneligibleReason::ExceedsSramBudget { required: 768, available: 256 })
+            ));
+            let proof = check_npu_eligible(&graph, u64::MAX).map_err(AneEmitError::Ineligible)?;
+            let mut source = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
+            emit_ane_mil(&graph, &proof, &mut Sink(&mut source, alloc))?;
+            let mil = source.as_str();
+            assert!(mil.contains("v1_keep = equal(x=v1_mtril, y=v1_mfill)"));
+            assert!(mil.contains("v1_mask = log(epsilon=v1_zero, x=v1_mtril)"));
+            assert!(mil.contains("v1 = select(cond=v1_keep, a=in0, b=v1_mask)"));
+        }
+        counting.assert_empty();
+        Ok(())
+    }
+
+    #[test]
+    fn fused_mask_requires_matrix_input() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
+            let policy = NumericPolicy::STRICT;
+            let input = graph.input(0, Shape::d1(3), ScalarTy::F16, policy);
+            let node = graph.push_node(ComputeNode {
+                op: ComputeOp::FusedMapReduce {
+                    input,
+                    map_op: ElemOp::NegInfMask,
+                    reduce_op: MonoidOp::Max,
+                    axis: 0,
+                },
+                shape: Shape::scalar(),
+                ty: ScalarTy::F16,
+                policy,
+            });
+            graph.set_output(node);
+            assert_eq!(
+                check_npu_eligible(&graph, u64::MAX),
+                Err(NpuIneligibleReason::UnsupportedOp { node, op: "2D causal mask" })
+            );
+            graph.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn eligibility_refuses_nonfloat_casts_even_when_fused() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            for ty in [ScalarTy::Bool, ScalarTy::I32, ScalarTy::U32] {
+                for fused in [false, true] {
+                    let mut graph = ComputeGraph::new();
+                    let policy = NumericPolicy::FLASH_F32;
+                    let input = graph.input(0, Shape::d2(2, 3), ScalarTy::F16, policy);
+                    let node = if fused {
+                        graph.push_node(ComputeNode {
+                            op: ComputeOp::FusedMapReduce {
+                                input,
+                                map_op: ElemOp::Cast,
+                                reduce_op: MonoidOp::Add,
+                                axis: 1,
+                            },
+                            shape: Shape::d1(2),
+                            ty,
+                            policy,
+                        })
+                    } else {
+                        graph.cast(input, ty, policy)
+                    };
+                    graph.set_output(node);
+                    assert_eq!(
+                        check_npu_eligible(&graph, u64::MAX),
+                        Err(NpuIneligibleReason::UnsupportedScalarTy { node, ty })
+                    );
+                    graph.free();
+                }
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn eligibility_refuses_unrepresentable_scale_before_emission() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            for factor in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 65536.0, 1.0e-9] {
+                let mut graph = ComputeGraph::new();
+                let policy = NumericPolicy::STRICT;
+                let x = graph.input(0, Shape::d1(8), ScalarTy::F16, policy);
+                let y = graph.scale(x, factor, policy);
+                graph.set_output(y);
+                assert_eq!(
+                    check_npu_eligible(&graph, u64::MAX),
+                    Err(NpuIneligibleReason::UnsupportedOp { node: y, op: "FP16 scale" })
+                );
+                graph.free();
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn native_attention_requires_the_default_scale() -> Result<(), AneEmitError> {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            // Adjacent FP16 values, closer than the former absolute tolerance.
+            for scale in [0.125_f32, 0.12493896484375_f32] {
+                let mut graph = LinearGuard::new(ComputeGraph::new(), |v| v.drop_with(alloc));
+                let policy = NumericPolicy::FLASH_F32;
+                let shape = Shape::d2(128, 64);
+                let q = graph.input(0, shape, ScalarTy::F32, policy);
+                let k = graph.input(1, shape, ScalarTy::F32, policy);
+                let v = graph.input(2, shape, ScalarTy::F32, policy);
+                let logits = graph.matmul(q, k, true, policy);
+                let scaled = graph.scale(logits, scale, policy);
+                let probs = graph.softmax(scaled, 1, policy);
+                let output = graph.matmul(probs, v, false, policy);
+                graph.set_output(output);
+                assert_eq!(optimize_graph(&mut graph).flash_attention_fused, 1);
+                // Four [128, 64] tensors fit in 64 KiB. Explicit [128, 128]
+                // score tensors must be included for non-native attention.
+                assert_eq!(check_npu_eligible(&graph, 65_536).is_ok(), scale == 0.125);
+                let proof = check_npu_eligible(&graph, u64::MAX).map_err(AneEmitError::Ineligible)?;
+                let mut source = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
+                emit_ane_mil(&graph, &proof, &mut Sink(&mut source, alloc))?;
+                assert_eq!(source.as_str().contains("scaled_dot_product_attention("), scale == 0.125);
+                if scale != 0.125 {
+                    assert!(source.as_str().contains("val=fp16(0.12493896484375000)"));
+                }
+            }
+        }
+        counting.assert_empty();
+        Ok(())
+    }
 }

@@ -10,12 +10,10 @@
 //! (`cntvct_el0` on arm64, `rdtsc` on x86-64). A span is two entries: one at enter, one at
 //! exit. The floor line times that alone: two counter reads and two slot writes.
 
-#![feature(allocator_api)]
-
 use std::{
     hint::black_box,
     sync::{Arc, Barrier, atomic::AtomicU64},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use blaze_trace::record::{self, Rings};
@@ -25,7 +23,7 @@ const SPANS: u64 = 2_000_000;
 /// One edge of a span written straight into the thread's ring: the floor.
 #[inline(always)]
 fn edge(site: u64, began: bool) {
-    black_box(record::emit([0x80 | u64::from(began) | site << 32, record::counter(), site]));
+    let _ = black_box(record::emit([0x80 | u64::from(began) | site << 32, record::counter(), site]));
 }
 
 #[derive(Clone, Copy)]
@@ -65,12 +63,12 @@ fn one(case: Case) -> f64 {
         Case::OursOff => ours_loop(),
         Case::OursRing => ours_ring_loop(),
     }
-    start.elapsed().as_nanos() as f64 / SPANS as f64
+    start.elapsed().div_duration_f64(Duration::from_nanos(SPANS))
 }
 
 /// The mean ns per span over `threads` threads running `case` at once.
-fn run(case: Case, threads: usize) -> f64 {
-    let gate = Arc::new(Barrier::new(threads));
+fn run(case: Case, threads: u16) -> f64 {
+    let gate = Arc::new(Barrier::new(usize::from(threads)));
     let handles: Vec<_> = (0..threads)
         .map(|_| {
             let gate = Arc::clone(&gate);
@@ -80,8 +78,11 @@ fn run(case: Case, threads: usize) -> f64 {
             })
         })
         .collect();
-    let all: Vec<f64> = handles.into_iter().map(|it| it.join().expect("a cost thread panicked")).collect();
-    all.iter().sum::<f64>() / all.len() as f64
+    let total: f64 = handles.into_iter().map(|handle| match handle.join() {
+        Ok(ns) => ns,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }).sum();
+    total / f64::from(threads)
 }
 
 /// ns per iteration of `body`, run `SPANS` times on this thread.
@@ -91,7 +92,7 @@ fn per(mut body: impl FnMut(u64)) -> f64 {
     for i in 0..SPANS {
         body(black_box(i));
     }
-    start.elapsed().as_nanos() as f64 / SPANS as f64
+    start.elapsed().div_duration_f64(Duration::from_nanos(SPANS))
 }
 
 /// The disabled path's intended cost: a static word, loaded relaxed, and a branch.
@@ -162,7 +163,8 @@ static HEAD: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
 fn slot(i: u64) -> &'static [AtomicU64] {
-    let at = (i as usize & 4095) * 4;
+    let Ok(index) = usize::try_from(i & 4095) else { panic!("12-bit slot index") };
+    let at = index * 4;
     &black_box(&SLOTS)[at..at + 4]
 }
 
@@ -173,8 +175,8 @@ fn ladder_on(lines: &mut Vec<(&'static str, f64)>) {
         "(g1) 4 relaxed stores into a slot",
         per(|i| {
             let s = slot(i);
-            for (w, it) in s.iter().enumerate() {
-                it.store(i + w as u64, Relaxed);
+            for (w, it) in (0u64..).zip(s) {
+                it.store(i + w, Relaxed);
             }
         }),
     ));
@@ -182,8 +184,8 @@ fn ladder_on(lines: &mut Vec<(&'static str, f64)>) {
         "(g2) 3 relaxed + the stamp Release",
         per(|i| {
             let s = slot(i);
-            for (w, it) in s[1..].iter().enumerate() {
-                it.store(i + w as u64, Relaxed);
+            for (w, it) in (0u64..).zip(&s[1..]) {
+                it.store(i + w, Relaxed);
             }
             s[0].store(i << 1, Release);
         }),
@@ -194,58 +196,58 @@ fn ladder_on(lines: &mut Vec<(&'static str, f64)>) {
             let s = slot(i);
             s[0].store(i << 1 | 1, Relaxed);
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: a barrier only.
+            // SAFETY: AArch64 DMB ISHST orders stores without touching registers, flags or stack.
             unsafe {
                 core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
             }
-            for (w, it) in s[1..].iter().enumerate() {
-                it.store(i + w as u64, Relaxed);
+            for (w, it) in (0u64..).zip(&s[1..]) {
+                it.store(i + w, Relaxed);
             }
             s[0].store(i << 1, Release);
         }),
     ));
     lines.push((
-        "(g4) + the head Release (the protocol)",
+        "(g4) + the head Release",
         per(|i| {
             let s = slot(i);
             s[0].store(i << 1 | 1, Relaxed);
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: a barrier only.
+            // SAFETY: AArch64 DMB ISHST orders stores without touching registers, flags or stack.
             unsafe {
                 core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
             }
-            for (w, it) in s[1..].iter().enumerate() {
-                it.store(i + w as u64, Relaxed);
+            for (w, it) in (0u64..).zip(&s[1..]) {
+                it.store(i + w, Relaxed);
             }
             s[0].store(i << 1, Release);
             HEAD.store(i + 1, Release);
         }),
     ));
     lines.push((
-        "(g5) the protocol, no barrier",
+        "(g5) the same stores, no barrier",
         per(|i| {
             let s = slot(i);
             s[0].store(i << 1 | 1, Relaxed);
-            for (w, it) in s[1..].iter().enumerate() {
-                it.store(i + w as u64, Relaxed);
+            for (w, it) in (0u64..).zip(&s[1..]) {
+                it.store(i + w, Relaxed);
             }
             s[0].store(i << 1, Release);
             HEAD.store(i + 1, Release);
         }),
     ));
-    lines.push(("(g) one slot write, barrier, no counter", per(|i| _ = black_box(record::emit([0x80, i, i])))));
+    lines.push(("(g) one ring write, no counter", per(|i| _ = black_box(record::emit([0x80, i, i])))));
     lines.push((
         "(h) two slot writes",
         per(|i| {
-            black_box(record::emit([0x80, i, i]));
-            black_box(record::emit([0x81, i, i]));
+            let _ = black_box(record::emit([0x80, i, i]));
+            let _ = black_box(record::emit([0x81, i, i]));
         }),
     ));
     lines.push((
         "(h2) two slot writes, two counter reads",
         per(|i| {
-            black_box(record::emit([0x80, record::counter(), i]));
-            black_box(record::emit([0x81, record::counter(), i]));
+            let _ = black_box(record::emit([0x80, record::counter(), i]));
+            let _ = black_box(record::emit([0x81, record::counter(), i]));
         }),
     ));
     lines.push((
@@ -267,7 +269,7 @@ fn main() {
         for i in 0..SPANS {
             black_box(i);
         }
-        start.elapsed().as_nanos() as f64 / SPANS as f64
+        start.elapsed().div_duration_f64(Duration::from_nanos(SPANS))
     };
     println!("{:<40} {:>10.2}", "empty loop", empty);
     // Nothing records until the rings are installed, once a process: the nothing-records case
@@ -275,15 +277,18 @@ fn main() {
     println!("{:<40} {:>10.2} {:>10.2}", Case::OursOff.name(), run(Case::OursOff, 1), run(Case::OursOff, 8));
     // The example is its own entry: its heap is the test capability (blaze-own's `testing`).
     let heap = blaze_own::testing::heap().shared();
-    let rings: &'static Rings =
-        blaze_own::Box::leak_static(blaze_own::Box::new_in(Rings::new_in(64, 1 << 12, heap).expect("the rings"), heap));
-    blaze_trace::install_rings(blaze_trace::RingConfig {
+    let rings = match Rings::new_in(64, 1 << 12, heap) {
+        Ok(rings) => blaze_own::Box::leak_static(blaze_own::Box::new_in(rings, heap)),
+        Err(error) => panic!("ring creation failed {error:?}"),
+    };
+    if let Err(error) = blaze_trace::install_rings(blaze_trace::RingConfig {
         rings,
         wants: |_| true,
         clock: record::Clock::Counter,
         limits: blaze_trace::TraceLimits::SHIPPED,
-    })
-    .expect("rings installed once");
+    }) {
+        panic!("ring installation failed {error:?}");
+    }
     ladder_on(&mut ladder);
     println!("{:<40} {:>10.2} {:>10.2}", Case::OursRing.name(), run(Case::OursRing, 1), run(Case::OursRing, 8));
     let floor = {
@@ -292,7 +297,7 @@ fn main() {
             edge(i & 0xffff, true);
             edge(i & 0xffff, false);
         }
-        start.elapsed().as_nanos() as f64 / SPANS as f64
+        start.elapsed().div_duration_f64(Duration::from_nanos(SPANS))
     };
     println!("{:<40} {:>10.2}", "floor: two ticks, two slot writes", floor);
     println!("counter: {:?} Hz; entries not recorded: {}", record::counter_hz(), record::unrecorded());

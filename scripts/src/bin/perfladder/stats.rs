@@ -15,7 +15,9 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
+use blaze_own::Int;
 use blaze_script::json::{self, Value};
+use super::MAX_QUADRATIC_SAMPLES;
 
 const Z_975: f64 = 1.959_963_984_540_054;
 const BOOTSTRAP_RESAMPLES: usize = 2_000;
@@ -25,6 +27,18 @@ const SUPERLINEAR_CI_LOW_THRESHOLD: f64 = 1.25;
 const JZS_CAUCHY_SCALE: f64 = FRAC_1_SQRT_2;
 const BF10_STRONG_H1: f64 = 10.0;
 const BF10_STRONG_H0: f64 = 0.1;
+
+/// Both halves and the power-of-two scaling are exact. Only the addition rounds.
+pub(super) fn u64_to_f64(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+pub(super) fn count_f64(count: usize) -> f64 {
+    u64_to_f64(count.widen_to::<u64>())
+}
 
 /// Sanitizes non-finite floats so JSON serialization (`blaze-json`) and tabular reports never fail.
 pub(super) fn finite_or(x: f64, fallback: f64) -> f64 {
@@ -54,14 +68,14 @@ impl SplitMix64 {
         if bound <= 1 {
             return 0;
         }
-        let raw = self.next_u64() % (bound as u64);
-        usize::try_from(raw).unwrap_or(0)
+        // The remainder is below a usize bound even on 32-bit hosts.
+        (self.next_u64() % bound.widen_to::<u64>()).truncate_to::<usize>()
     }
 
     /// Uniform in `(0.0, 1.0)` for deterministic synthetic noise in `selftest`.
     pub(super) fn next_unit_f64(&mut self) -> f64 {
         let bits = (self.next_u64() >> 11) | 1;
-        (bits as f64) / ((1_u64 << 53) as f64)
+        u64_to_f64(bits) / u64_to_f64(1_u64 << 53)
     }
 }
 
@@ -69,7 +83,7 @@ impl SplitMix64 {
 /// 2-pair blocks so linear thermal drift cancels exactly across every pair of blocks.
 pub(super) fn interleaved_schedule(max_pairs: usize, seed: u64) -> Vec<bool> {
     let mut rng = SplitMix64::new(seed);
-    let mut out = Vec::with_capacity(max_pairs);
+    let mut out = Vec::with_capacity(max_pairs.min(MAX_QUADRATIC_SAMPLES));
     let mut idx = 0;
     while idx < max_pairs {
         let first_ab = (rng.next_u64() & 1) == 0;
@@ -119,7 +133,7 @@ impl SampleSummary {
 pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
     let sorted = sorted_finite(xs);
     let n = sorted.len();
-    if n == 0 {
+    let Some(&min) = sorted.first() else {
         return SampleSummary {
             n: 0,
             min: 0.0,
@@ -131,8 +145,7 @@ pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
             p95_over_p50: 1.0,
             bimodal_or_noisy: false,
         };
-    }
-    let min = sorted[0];
+    };
     let p50 = percentile_sorted(&sorted, 0.50);
     let p95 = percentile_sorted(&sorted, 0.95);
     let p99 = percentile_sorted(&sorted, 0.99);
@@ -140,15 +153,15 @@ pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
     let q3 = percentile_sorted(&sorted, 0.75);
     let iqr = (q3 - q1).max(0.0);
 
-    let mut abs_devs: Vec<f64> = sorted.iter().map(|&x| (x - p50).abs()).collect();
+    let mut abs_devs: Vec<f64> = sorted.iter().map(|&x| (x - p50).abs().min(f64::MAX)).collect();
     abs_devs.sort_by(f64::total_cmp);
-    let mad = 1.4826 * median_sorted(&abs_devs);
+    let mad = (1.4826 * median_sorted(&abs_devs)).min(f64::MAX);
 
     let lo_fence = q1 - 1.5 * iqr;
     let hi_fence = q3 + 1.5 * iqr;
     let outliers = sorted.iter().filter(|&&x| x < lo_fence || x > hi_fence).count();
-    let outlier_fraction = (outliers as f64) / (n as f64);
-    let p95_over_p50 = if p50 > 0.0 { p95 / p50 } else { 1.0 };
+    let outlier_fraction = count_f64(outliers) / count_f64(n);
+    let p95_over_p50 = if p50 > 0.0 { (p95 / p50).min(f64::MAX) } else { 1.0 };
     let bimodal_or_noisy = p95_over_p50 > 1.5 || outlier_fraction > 0.15;
 
     SampleSummary {
@@ -170,20 +183,52 @@ fn sorted_finite(xs: &[f64]) -> Vec<f64> {
     out
 }
 
+/// Convert a rank only after rounding and bounding it to an existing sample index.
+/// The upper bound is a slice index or an exact-test count (at most 400).
+fn bounded_rank(rank: f64, max: usize) -> usize {
+    if rank.is_nan() || rank < 1.0 {
+        return 0;
+    }
+    if rank >= count_f64(max) {
+        return max;
+    }
+    // 1 <= rank < 2^64, so the unbiased exponent is in 0..=63.
+    // Moving the binary point to the units place discards the fraction.
+    let bits = rank.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    let significand = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    let whole = if exponent < 52 {
+        significand >> (52 - exponent)
+    } else {
+        significand << (exponent - 52)
+    };
+    usize::try_from(whole).unwrap_or(max)
+}
+
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
     if n == 0 {
         return 0.0;
     }
-    if n == 1 {
-        return sorted[0];
+    if let &[only] = sorted {
+        return only;
     }
-    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let pos = p.clamp(0.0, 1.0) * count_f64(n - 1);
     let lo_f = pos.floor();
-    let lo = (lo_f as usize).min(n - 1);
+    let lo = bounded_rank(lo_f, n - 1);
     let hi = (lo + 1).min(n - 1);
     let frac = pos - lo_f;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    let (Some(&a), Some(&b)) = (sorted.get(lo), sorted.get(hi)) else {
+        return f64::NAN;
+    };
+    if a < 0.0 && b > 0.0 {
+        // Opposite signs can overflow b - a.
+        a * (1.0 - frac) + b * frac
+    } else if frac <= 0.5 {
+        a + (b - a) * frac
+    } else {
+        b - (b - a) * (1.0 - frac)
+    }
 }
 
 fn median_sorted(sorted: &[f64]) -> f64 {
@@ -269,7 +314,7 @@ impl ModelFit {
             | ComplexityClass::NLogN
             | ComplexityClass::Quadratic
             | ComplexityClass::Cubic => self.c0 + self.c1 * self.class.basis(n_pos),
-            ComplexityClass::PowerLaw => self.c0 + self.c1 * n_pos.powf(self.exponent),
+            ComplexityClass::PowerLaw => (self.c1.ln() + self.exponent * n_pos.ln()).exp(),
         };
         finite_or(raw.max(0.0), 1e18).min(1e18)
     }
@@ -338,7 +383,7 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     if points.len() < 3 {
         return Err(format!("fit_scaling requires at least 3 measurements, got {}", points.len()));
     }
-    let mut pts: Vec<ScalingPoint> = Vec::with_capacity(points.len());
+    let mut pts: Vec<ScalingPoint> = Vec::with_capacity(points.len().min(MAX_QUADRATIC_SAMPLES));
     for (idx, pt) in points.iter().enumerate() {
         if !pt.n.is_finite() || pt.n <= 1.0 {
             return Err(format!("fit_scaling point {idx}: n must be finite and > 1, got {}", pt.n));
@@ -360,34 +405,41 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
 
     // 1. Theil-Sen robust median slope on (log2 N, log2 T(N)) + tie-adjusted Sen 95% CI.
     let log2_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.n.log2(), p.wall_ms.log2())).collect();
-    let mut slopes: Vec<f64> = Vec::with_capacity(pts.len().saturating_mul(pts.len()) / 2);
-    for (i, &(x_i, y_i)) in log2_pts.iter().enumerate() {
-        for &(x_j, y_j) in &log2_pts[(i + 1)..] {
-            let dx = x_j - x_i;
-            if dx > 1e-12 {
-                slopes.push((y_j - y_i) / dx);
-            }
+    let mut slopes: Vec<f64> = Vec::new();
+    let mut remaining = log2_pts.iter();
+    while let Some(&(x_i, y_i)) = remaining.next() {
+        let tail = remaining.as_slice();
+        let tied = tail.partition_point(|&(x, _)| x - x_i <= 1e-12);
+        let distinct = tail.get(tied..).ok_or("fit_scaling: invalid tie boundary")?;
+        slopes.try_reserve(distinct.len())
+            .map_err(|err| format!("fit_scaling: cannot allocate slope pairs: {err}"))?;
+        for &(x_j, y_j) in distinct {
+            slopes.push((y_j - y_i) / (x_j - x_i));
         }
     }
     if slopes.is_empty() {
         return Err("fit_scaling could not form any distinct-size slope pairs".to_owned());
     }
-    slopes.sort_by(f64::total_cmp);
+    slopes.sort_unstable_by(f64::total_cmp);
     let alpha_theil_sen = median_sorted(&slopes);
 
-    let n_f = pts.len() as f64;
-    let x_tie_corr = tie_variance_correction(&log2_pts, |p| p.0);
+    let n_f = count_f64(pts.len());
+    let (x_corr, x_pairs, x_triples) = tie_variance_correction(&log2_pts, |p| p.0);
     let mut y_sorted: Vec<f64> = log2_pts.iter().map(|p| p.1).collect();
     y_sorted.sort_by(f64::total_cmp);
-    let y_tie_corr = tie_variance_correction(&y_sorted, |&y| y);
-    let var_s = ((n_f * (n_f - 1.0) * (2.0 * n_f + 5.0) - x_tie_corr - y_tie_corr) / 18.0).max(1e-12);
+    let (y_corr, y_pairs, y_triples) = tie_variance_correction(&y_sorted, |&y| y);
+    // Kendall's S needs both cross terms when sizes and times both have ties.
+    let pairs = n_f * (n_f - 1.0);
+    let var_s = ((pairs * (2.0 * n_f + 5.0) - x_corr - y_corr) / 18.0
+        + x_pairs * y_pairs / (2.0 * pairs)
+        + x_triples * y_triples / (9.0 * pairs * (n_f - 2.0)))
+        .max(0.0);
     let c_alpha = Z_975 * var_s.sqrt();
     let m = slopes.len();
-    let offset = (((m as f64) - c_alpha) * 0.5).floor().max(0.0) as usize;
-    let lo_idx = offset.min((m - 1) / 2);
+    let lo_idx = bounded_rank((count_f64(m) - c_alpha) * 0.5, (m - 1) / 2);
     let hi_idx = (m - 1).saturating_sub(lo_idx);
-    let alpha_ci_low = slopes[lo_idx];
-    let alpha_ci_high = slopes[hi_idx];
+    let &alpha_ci_low = slopes.get(lo_idx).ok_or("fit_scaling: invalid lower rank")?;
+    let &alpha_ci_high = slopes.get(hi_idx).ok_or("fit_scaling: invalid upper rank")?;
 
     // 2. Robust residual MAD outlier filter so 10% GC/OS spikes do not poison AICc/BIC.
     let mut intercepts: Vec<f64> = log2_pts
@@ -409,7 +461,7 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     let mad_res = 1.4826 * median_sorted(&abs_dev);
     let outlier_thr = (3.5 * mad_res).max(0.35);
 
-    let mut inliers: Vec<ScalingPoint> = Vec::with_capacity(pts.len());
+    let mut inliers: Vec<ScalingPoint> = Vec::with_capacity(pts.len().min(MAX_QUADRATIC_SAMPLES));
     for (pt, &res) in pts.iter().zip(&residuals) {
         if (res - med_res).abs() <= outlier_thr {
             inliers.push(*pt);
@@ -426,19 +478,23 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     // 3. AICc / BIC model selection across all 7 candidate complexity classes.
     let mut candidates = Vec::with_capacity(ComplexityClass::ALL.len());
     for class in ComplexityClass::ALL {
-        candidates.push(fit_candidate_class(class, fit_pts));
+        let fit = fit_candidate_class(class, fit_pts);
+        if !fit.c0.is_finite() || !fit.c1.is_finite() || !fit.rss_log.is_finite()
+            || (class != ComplexityClass::Constant && fit.c1 <= 0.0)
+        {
+            return Err(format!("fit_scaling: {} model outside numeric range", class.label()));
+        }
+        candidates.push(fit);
     }
 
-    let mut best_idx = 0;
-    for (idx, cand) in candidates.iter().enumerate().skip(1) {
-        let best = &candidates[best_idx];
+    let (mut best, rest) = candidates.split_first().ok_or("fit_scaling: no candidate models")?;
+    for cand in rest {
         let better_aicc = cand.aicc + 1e-9 < best.aicc;
         let tie_better_bic = (cand.aicc - best.aicc).abs() <= 1e-9 && cand.bic + 1e-9 < best.bic;
         if better_aicc || tie_better_bic {
-            best_idx = idx;
+            best = cand;
         }
     }
-    let best = &candidates[best_idx];
     let best_class = best.class;
     let best_r_squared = best.r_squared;
     let best_aicc = best.aicc;
@@ -488,7 +544,11 @@ fn count_distinct_sorted<T>(items: &[T], key: impl Fn(&T) -> f64) -> usize {
     let mut prev: Option<f64> = None;
     for item in items {
         let v = key(item);
-        if prev.is_none_or(|p| (v - p).abs() > 1e-12) {
+        let distinct = match prev {
+            Some(p) => (v - p).abs() > 1e-12,
+            None => true,
+        };
+        if distinct {
             count += 1;
             prev = Some(v);
         }
@@ -496,27 +556,29 @@ fn count_distinct_sorted<T>(items: &[T], key: impl Fn(&T) -> f64) -> usize {
     count
 }
 
-fn tie_variance_correction<T>(sorted: &[T], key: impl Fn(&T) -> f64) -> f64 {
+fn tie_variance_correction<T>(sorted: &[T], key: impl Fn(&T) -> f64) -> (f64, f64, f64) {
     let mut corr = 0.0;
-    let mut i = 0;
-    while i < sorted.len() {
-        let v = key(&sorted[i]);
-        let mut j = i + 1;
-        while j < sorted.len() && (key(&sorted[j]) - v).abs() <= 1e-12 {
-            j += 1;
+    let mut pairs = 0.0;
+    let mut triples = 0.0;
+    let mut items = sorted.iter().peekable();
+    while let Some(first) = items.next() {
+        let v = key(first);
+        let mut t = 1.0_f64;
+        while items.next_if(|x| (key(x) - v).abs() <= 1e-12).is_some() {
+            t += 1.0;
         }
-        let t = (j - i) as f64;
         if t > 1.0 {
             corr += t * (t - 1.0) * (2.0 * t + 5.0);
+            pairs += t * (t - 1.0);
+            triples += t * (t - 1.0) * (t - 2.0);
         }
-        i = j;
     }
-    corr
+    (corr, pairs, triples)
 }
 
 fn fit_candidate_class(class: ComplexityClass, pts: &[ScalingPoint]) -> ModelFit {
     let m = pts.len();
-    let m_f = m as f64;
+    let m_f = count_f64(m);
     let log_y: Vec<f64> = pts.iter().map(|p| p.wall_ms.ln()).collect();
     let mean_y = log_y.iter().sum::<f64>() / m_f;
     let tss = log_y.iter().map(|&y| (y - mean_y) * (y - mean_y)).sum::<f64>();
@@ -626,7 +688,7 @@ fn fit_candidate_class(class: ComplexityClass, pts: &[ScalingPoint]) -> ModelFit
 }
 
 fn fit_basis_with_lambda(basis: &[f64], log_y: &[f64], lambda: f64) -> (f64, f64) {
-    let m_f = basis.len().max(1) as f64;
+    let m_f = count_f64(basis.len().max(1));
     let mut sum_diff = 0.0;
     for (&f, &y) in basis.iter().zip(log_y) {
         sum_diff += y - (lambda + f).max(1e-18).ln();
@@ -649,7 +711,7 @@ fn optimize_lambda(basis: &[f64], log_y: &[f64], lo_pos: f64, hi_pos: f64) -> (f
     let mut best_k = 0_usize;
     let mut best_val = f64::INFINITY;
     for k in 0..=steps {
-        let t = (k as f64) / (steps as f64);
+        let t = count_f64(k) / count_f64(steps);
         let lam = (lo_ln + t * (hi_ln - lo_ln)).exp();
         let (_, rss) = fit_basis_with_lambda(basis, log_y, lam);
         if rss < best_val {
@@ -657,8 +719,8 @@ fn optimize_lambda(basis: &[f64], log_y: &[f64], lo_pos: f64, hi_pos: f64) -> (f
             best_k = k;
         }
     }
-    let left_t = (best_k.saturating_sub(1) as f64) / (steps as f64);
-    let right_t = ((best_k + 1).min(steps) as f64) / (steps as f64);
+    let left_t = count_f64(best_k.saturating_sub(1)) / count_f64(steps);
+    let right_t = count_f64((best_k + 1).min(steps)) / count_f64(steps);
     let mut a = lo_ln + left_t * (hi_ln - lo_ln);
     let mut b = lo_ln + right_t * (hi_ln - lo_ln);
     let inv_phi = 0.618_033_988_749_894_9;
@@ -688,8 +750,8 @@ fn optimize_lambda(basis: &[f64], log_y: &[f64], lo_pos: f64, hi_pos: f64) -> (f
 }
 
 fn info_criteria(m: usize, k: usize, rss: f64) -> (f64, f64) {
-    let m_f = m.max(1) as f64;
-    let k_f = k as f64;
+    let m_f = count_f64(m.max(1));
+    let k_f = count_f64(k);
     let sigma2 = (rss / m_f).max(1e-12);
     let ll_term = m_f * sigma2.ln();
     let aic = ll_term + 2.0 * k_f;
@@ -762,7 +824,7 @@ pub(super) fn fit_amdahl(points: &[CorePoint]) -> Result<AmdahlReport, String> {
     if points.len() < 2 {
         return Err(format!("fit_amdahl requires at least 2 measurements, got {}", points.len()));
     }
-    let mut pts: Vec<CorePoint> = Vec::with_capacity(points.len());
+    let mut pts: Vec<CorePoint> = Vec::with_capacity(points.len().min(MAX_QUADRATIC_SAMPLES));
     for (idx, pt) in points.iter().enumerate() {
         if pt.cores == 0 {
             return Err(format!("fit_amdahl point {idx}: cores must be >= 1"));
@@ -783,7 +845,7 @@ pub(super) fn fit_amdahl(points: &[CorePoint]) -> Result<AmdahlReport, String> {
 
     let log_y: Vec<f64> = pts.iter().map(|p| p.wall_ms.ln()).collect();
     let cores_f: Vec<f64> = pts.iter().map(|p| f64::from(p.cores)).collect();
-    let m_f = pts.len() as f64;
+    let m_f = count_f64(pts.len());
     let mean_y = log_y.iter().sum::<f64>() / m_f;
     let tss = log_y.iter().map(|&y| (y - mean_y) * (y - mean_y)).sum::<f64>();
 
@@ -809,15 +871,15 @@ pub(super) fn fit_amdahl(points: &[CorePoint]) -> Result<AmdahlReport, String> {
     let mut best_k = 0_usize;
     let mut best_rss = f64::INFINITY;
     for k in 0..=grid {
-        let s = (k as f64) / (grid as f64);
+        let s = count_f64(k) / count_f64(grid);
         let (_, rss) = eval_s(s);
         if rss < best_rss {
             best_rss = rss;
             best_k = k;
         }
     }
-    let mut a = (best_k.saturating_sub(1) as f64) / (grid as f64);
-    let mut b = ((best_k + 1).min(grid) as f64) / (grid as f64);
+    let mut a = count_f64(best_k.saturating_sub(1)) / count_f64(grid);
+    let mut b = count_f64((best_k + 1).min(grid)) / count_f64(grid);
     let inv_phi = 0.618_033_988_749_894_9;
     let mut c = b - inv_phi * (b - a);
     let mut d = a + inv_phi * (b - a);
@@ -849,6 +911,9 @@ pub(super) fn fit_amdahl(points: &[CorePoint]) -> Result<AmdahlReport, String> {
         }
     }
 
+    if !t1_ms.is_finite() || t1_ms <= 0.0 {
+        return Err("fit_amdahl: inferred single-core time outside numeric range".to_owned());
+    }
     let max_cores = pts.last().map_or(1, |p| p.cores);
     let max_p_f = f64::from(max_cores);
     let factor_at_max = (serial_fraction + (1.0 - serial_fraction) / max_p_f).max(1e-12);
@@ -943,9 +1008,9 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
     if pairs.is_empty() {
         return Err("compare_ab requires at least 1 pair".to_owned());
     }
-    let mut a_vals = Vec::with_capacity(pairs.len());
-    let mut b_vals = Vec::with_capacity(pairs.len());
-    let mut deltas = Vec::with_capacity(pairs.len());
+    let mut a_vals = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
+    let mut b_vals = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
+    let mut deltas = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
     for (idx, p) in pairs.iter().enumerate() {
         if !p.baseline_ms.is_finite() || p.baseline_ms <= 0.0 {
             return Err(format!("compare_ab pair {idx}: invalid baseline_ms {}", p.baseline_ms));
@@ -955,16 +1020,29 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
         }
         a_vals.push(p.baseline_ms);
         b_vals.push(p.candidate_ms);
-        deltas.push((p.baseline_ms / p.candidate_ms).ln());
+        deltas.push(p.baseline_ms.ln() - p.candidate_ms.ln());
     }
 
     let baseline = summarize_samples(&a_vals);
     let candidate = summarize_samples(&b_vals);
-    let hl_delta = walsh_median(&deltas);
+    // All bootstrap and leave-one-out samples have at most this many Walsh averages.
+    let n = deltas.len();
+    let capacity = n.checked_add(1).and_then(|next| n.checked_mul(next))
+        .ok_or_else(|| format!("compare_ab: Walsh pair count overflow for {n} samples"))? / 2;
+    let mut walsh = Vec::new();
+    walsh.try_reserve_exact(capacity)
+        .map_err(|err| format!("compare_ab: cannot allocate Walsh averages: {err}"))?;
+    let hl_delta = walsh_median(&deltas, &mut walsh);
     let speedup_hl = hl_delta.exp();
-    let (ci_lo_delta, ci_hi_delta) = bca_bootstrap_ci(&deltas, hl_delta, seed);
+    let (ci_lo_delta, ci_hi_delta) = bca_bootstrap_ci(&deltas, hl_delta, seed, &mut walsh)?;
     let speedup_ci_low = ci_lo_delta.exp();
     let speedup_ci_high = ci_hi_delta.exp();
+    if [speedup_hl, speedup_ci_low, speedup_ci_high]
+        .iter()
+        .any(|&x| !x.is_finite() || x <= 0.0)
+    {
+        return Err("compare_ab: speedup or confidence limits outside numeric range".to_owned());
+    }
     let mann_whitney_p = mann_whitney_u_p_value(&a_vals, &b_vals);
     let wilcoxon_p = wilcoxon_signed_rank_p_value(&deltas);
     let bf10 = jzs_paired_bf10(&deltas);
@@ -999,53 +1077,63 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
 }
 
 /// One-sample Hodges-Lehmann estimator (median of Walsh pairwise averages `(x_i + x_j) / 2`).
-fn walsh_median(xs: &[f64]) -> f64 {
-    let n = xs.len();
-    if n == 0 {
+fn walsh_median(xs: &[f64], walsh: &mut Vec<f64>) -> f64 {
+    walsh.clear();
+    if xs.is_empty() {
         return 0.0;
     }
-    let mut walsh = Vec::with_capacity(n.saturating_mul(n + 1) / 2);
     for (i, &xi) in xs.iter().enumerate() {
-        for &xj in &xs[i..] {
+        for &xj in xs.iter().skip(i) {
             walsh.push(0.5 * (xi + xj));
         }
     }
-    walsh.sort_by(f64::total_cmp);
-    median_sorted(&walsh)
+    let len = walsh.len();
+    let (left, upper, _) = walsh.select_nth_unstable_by(len / 2, f64::total_cmp);
+    if len & 1 == 0 {
+        let lower = left.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        median_sorted(&[lower, *upper])
+    } else {
+        *upper
+    }
 }
 
 /// Deterministic BCa (bias-corrected & accelerated) bootstrap 95% CI with percentile fallback.
-fn bca_bootstrap_ci(deltas: &[f64], theta_hat: f64, seed: u64) -> (f64, f64) {
+fn bca_bootstrap_ci(
+    deltas: &[f64],
+    theta_hat: f64,
+    seed: u64,
+    walsh: &mut Vec<f64>,
+) -> Result<(f64, f64), String> {
     let n = deltas.len();
     if n <= 1 {
-        return (theta_hat, theta_hat);
+        return Ok((theta_hat, theta_hat));
     }
     let mut rng = SplitMix64::new(seed ^ 0xa5a5_5a5a_d3c3_b4a4);
     let mut sample = vec![0.0_f64; n];
     let mut boot = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
     for _ in 0..BOOTSTRAP_RESAMPLES {
         for slot in &mut sample {
-            *slot = deltas[rng.next_usize(n)];
+            *slot = *deltas.get(rng.next_usize(n)).ok_or("compare_ab: invalid bootstrap index")?;
         }
-        boot.push(walsh_median(&sample));
+        boot.push(walsh_median(&sample, walsh));
     }
     boot.sort_by(f64::total_cmp);
 
-    let first = boot[0];
-    let last = boot[boot.len() - 1];
+    let (&first, &last) = boot.first().zip(boot.last()).ok_or("compare_ab: no resamples")?;
     if (last - first).abs() <= 1e-12 || n < 4 {
-        return (percentile_sorted(&boot, 0.025), percentile_sorted(&boot, 0.975));
+        return Ok((percentile_sorted(&boot, 0.025), percentile_sorted(&boot, 0.975)));
     }
 
     let less = boot.iter().filter(|&&b| b < theta_hat - 1e-12).count();
     let equal = boot.iter().filter(|&&b| (b - theta_hat).abs() <= 1e-12).count();
-    let prop = ((less as f64) + 0.5 * (equal as f64)) / (BOOTSTRAP_RESAMPLES as f64);
-    let prop_clamped = prop.clamp(0.5 / (BOOTSTRAP_RESAMPLES as f64), 1.0 - 0.5 / (BOOTSTRAP_RESAMPLES as f64));
+    let resamples = count_f64(BOOTSTRAP_RESAMPLES);
+    let prop = (count_f64(less) + 0.5 * count_f64(equal)) / resamples;
+    let prop_clamped = prop.clamp(0.5 / resamples, 1.0 - 0.5 / resamples);
     let z0 = normal_inv_cdf(prop_clamped);
 
     // Jackknife leave-one-out acceleration.
-    let mut loo = Vec::with_capacity(n);
-    let mut sub = Vec::with_capacity(n - 1);
+    let mut loo = Vec::with_capacity(n.min(MAX_QUADRATIC_SAMPLES));
+    let mut sub = Vec::with_capacity((n - 1).min(MAX_QUADRATIC_SAMPLES));
     for skip in 0..n {
         sub.clear();
         for (idx, &v) in deltas.iter().enumerate() {
@@ -1053,9 +1141,9 @@ fn bca_bootstrap_ci(deltas: &[f64], theta_hat: f64, seed: u64) -> (f64, f64) {
                 sub.push(v);
             }
         }
-        loo.push(walsh_median(&sub));
+        loo.push(walsh_median(&sub, walsh));
     }
-    let mean_loo = loo.iter().sum::<f64>() / (n as f64);
+    let mean_loo = loo.iter().sum::<f64>() / count_f64(n);
     let mut num = 0.0;
     let mut den = 0.0;
     for &th in &loo {
@@ -1079,7 +1167,29 @@ fn bca_bootstrap_ci(deltas: &[f64], theta_hat: f64, seed: u64) -> (f64, f64) {
     let a_lo = bca_alpha(-Z_975, 0.025);
     let a_hi = bca_alpha(Z_975, 0.975);
     let (p_lo, p_hi) = if a_lo <= a_hi { (a_lo, a_hi) } else { (0.025, 0.975) };
-    (percentile_sorted(&boot, p_lo), percentile_sorted(&boot, p_hi))
+    Ok((percentile_sorted(&boot, p_lo), percentile_sorted(&boot, p_hi)))
+}
+
+/// Sum ranks for marked samples, averaging each group tied with its first value.
+fn rank_sum(sorted: &[(f64, bool)]) -> (f64, f64, bool) {
+    let mut sum = 0.0;
+    let mut tie_term = 0.0;
+    let mut items = sorted.iter().enumerate().peekable();
+    while let Some((i, &(value, marked))) = items.next() {
+        let mut count = 1_usize;
+        let mut selected = usize::from(marked);
+        while let Some((_, &(_, marked))) =
+            items.next_if(|(_, item)| (item.0 - value).abs() <= 1e-12)
+        {
+            count += 1;
+            selected += usize::from(marked);
+        }
+        let t = count_f64(count);
+        tie_term += t * t * t - t;
+        let avg_rank = count_f64(i) + 0.5 * (1.0 + t);
+        sum += count_f64(selected) * avg_rank;
+    }
+    (sum, tie_term, tie_term > 0.0)
 }
 
 /// Two-sided Mann-Whitney U p-value: exact DP when `n1 * n2 <= 400` without ties,
@@ -1091,7 +1201,7 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
         return 1.0;
     }
     let total_n = n1 + n2;
-    let mut combined: Vec<(f64, bool)> = Vec::with_capacity(total_n);
+    let mut combined: Vec<(f64, bool)> = Vec::with_capacity(total_n.min(MAX_QUADRATIC_SAMPLES));
     for &x in a {
         combined.push((x, true));
     }
@@ -1100,43 +1210,20 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
     }
     combined.sort_by(|x, y| x.0.total_cmp(&y.0));
 
-    let mut r1 = 0.0;
-    let mut tie_term = 0.0;
-    let mut has_ties = false;
-    let mut i = 0;
-    while i < combined.len() {
-        let val = combined[i].0;
-        let mut j = i + 1;
-        while j < combined.len() && (combined[j].0 - val).abs() <= 1e-12 {
-            j += 1;
-        }
-        let cnt = j - i;
-        if cnt > 1 {
-            has_ties = true;
-            let t = cnt as f64;
-            tie_term += t * t * t - t;
-        }
-        let avg_rank = 0.5 * ((i + 1 + j) as f64);
-        for item in &combined[i..j] {
-            if item.1 {
-                r1 += avg_rank;
-            }
-        }
-        i = j;
-    }
+    let (r1, tie_term, has_ties) = rank_sum(&combined);
 
-    let n1_f = n1 as f64;
-    let n2_f = n2 as f64;
+    let n1_f = count_f64(n1);
+    let n2_f = count_f64(n2);
     let u1 = r1 - 0.5 * n1_f * (n1_f + 1.0);
     let u2 = n1_f * n2_f - u1;
     let u_min = u1.min(u2).max(0.0);
 
     if !has_ties && n1.saturating_mul(n2) <= 400 {
-        let u_int = u_min.round() as usize;
+        let u_int = bounded_rank(u_min.round(), n1 * n2);
         return mann_whitney_exact_two_sided(n1, n2, u_int);
     }
 
-    let n_tot = (total_n as f64).max(2.0);
+    let n_tot = count_f64(total_n).max(2.0);
     let mean_u = 0.5 * n1_f * n2_f;
     let tie_factor = (1.0 - tie_term / (n_tot * (n_tot * n_tot - 1.0))).max(0.0);
     let var_u = (n1_f * n2_f * (n_tot + 1.0) / 12.0) * tie_factor;
@@ -1150,23 +1237,21 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
 fn mann_whitney_exact_two_sided(n1: usize, n2: usize, u_obs: usize) -> f64 {
     let max_u = n1 * n2;
     let limit = u_obs.min(max_u);
-    let mut dp = vec![vec![0.0_f64; limit + 1]; n2 + 1];
-    for row in &mut dp {
-        row[0] = 1.0;
-    }
-    for _i in 1..=n1 {
-        let mut next = vec![vec![0.0_f64; limit + 1]; n2 + 1];
-        next[0][0] = 1.0;
-        for j in 1..=n2 {
-            for u in 0..=limit {
-                let from_b = next[j - 1][u];
-                let from_a = if u >= j { dp[j][u - j] } else { 0.0 };
-                next[j][u] = from_a + from_b;
+    let base: Vec<f64> = (0..=limit).map(|u| if u == 0 { 1.0 } else { 0.0 }).collect();
+    let mut scratch = base.clone();
+    let mut dp = vec![base.clone(); n2];
+    for _ in 1..=n1 {
+        let mut previous = &base;
+        for (j, row) in (1..=n2).zip(&mut dp) {
+            scratch.copy_from_slice(previous);
+            for (cell, &from_a) in scratch.iter_mut().skip(j).zip(row.iter()) {
+                *cell += from_a;
             }
+            std::mem::swap(row, &mut scratch);
+            previous = row;
         }
-        dp = next;
     }
-    let tail_ways: f64 = dp[n2].iter().sum();
+    let tail_ways: f64 = dp.last().unwrap_or(&base).iter().sum();
     let total_ways = binomial_f64(n1 + n2, n1);
     if total_ways <= 0.0 {
         return 1.0;
@@ -1178,7 +1263,7 @@ fn binomial_f64(n: usize, k: usize) -> f64 {
     let k = k.min(n.saturating_sub(k));
     let mut acc = 1.0_f64;
     for i in 1..=k {
-        acc *= ((n - k + i) as f64) / (i as f64);
+        acc *= count_f64(n - k + i) / count_f64(i);
     }
     acc
 }
@@ -1198,41 +1283,19 @@ fn wilcoxon_signed_rank_p_value(deltas: &[f64]) -> f64 {
     }
     non_zero.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut w_plus = 0.0;
-    let mut tie_term = 0.0;
-    let mut has_ties = false;
-    let mut i = 0;
-    while i < m {
-        let val = non_zero[i].0;
-        let mut j = i + 1;
-        while j < m && (non_zero[j].0 - val).abs() <= 1e-12 {
-            j += 1;
-        }
-        let cnt = j - i;
-        if cnt > 1 {
-            has_ties = true;
-            let t = cnt as f64;
-            tie_term += t * t * t - t;
-        }
-        let avg_rank = 0.5 * ((i + 1 + j) as f64);
-        for item in &non_zero[i..j] {
-            if item.1 {
-                w_plus += avg_rank;
-            }
-        }
-        i = j;
-    }
-    let m_f = m as f64;
+    let (w_plus, tie_term, has_ties) = rank_sum(&non_zero);
+    let m_f = count_f64(m);
     let w_total = 0.5 * m_f * (m_f + 1.0);
     let w_min = w_plus.min(w_total - w_plus).max(0.0);
 
     if !has_ties && m <= 20 {
-        let limit = (w_min.round() as usize).min(m * (m + 1) / 2);
-        let mut ways = vec![0.0_f64; limit + 1];
-        ways[0] = 1.0;
+        let limit = bounded_rank(w_min.round(), m * (m + 1) / 2);
+        let mut ways: Vec<f64> = (0..=limit).map(|s| if s == 0 { 1.0 } else { 0.0 }).collect();
+        let mut prior = ways.clone();
         for rank in 1..=m {
-            for s in (rank..=limit).rev() {
-                ways[s] += ways[s - rank];
+            prior.copy_from_slice(&ways);
+            for (cell, &add) in ways.iter_mut().skip(rank).zip(&prior) {
+                *cell += add;
             }
         }
         let tail: f64 = ways.iter().sum();
@@ -1257,7 +1320,7 @@ fn jzs_paired_bf10(deltas: &[f64]) -> f64 {
     if n < 2 {
         return 1.0;
     }
-    let n_f = n as f64;
+    let n_f = count_f64(n);
     let nu = n_f - 1.0;
     let mean = deltas.iter().sum::<f64>() / n_f;
     let var = deltas
@@ -1281,15 +1344,15 @@ fn jzs_paired_bf10(deltas: &[f64]) -> f64 {
     // Substitute u = r / sqrt(g) on u in (0, 10] with 128 Simpson intervals (129 nodes).
     let steps = 128_usize;
     let u_max = 10.0_f64;
-    let h = u_max / (steps as f64);
+    let h = u_max / count_f64(steps);
     let mut log_terms = Vec::with_capacity(steps);
     let mut max_log = f64::NEG_INFINITY;
 
     for i in 1..=steps {
-        let u = (i as f64) * h;
+        let u = count_f64(i) * h;
         let w = if i == steps {
             1.0
-        } else if !i.is_multiple_of(2) {
+        } else if i & 1 != 0 {
             4.0
         } else {
             2.0
@@ -1363,22 +1426,26 @@ fn normal_inv_cdf(p: f64) -> f64 {
         3.754_408_661_907_416e0,
     ];
 
+    let [a0, a1, a2, a3, a4, a5] = A;
+    let [b0, b1, b2, b3, b4] = B;
+    let [c0, c1, c2, c3, c4, c5] = C;
+    let [d0, d1, d2, d3] = D;
     let p = p.clamp(1e-12, 1.0 - 1e-12);
     let p_low = 0.024_25;
     let p_high = 1.0 - p_low;
     if p < p_low {
         let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+        (((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5)
+            / ((((d0 * q + d1) * q + d2) * q + d3) * q + 1.0)
     } else if p <= p_high {
         let q = p - 0.5;
         let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+        (((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5) * q
+            / (((((b0 * r + b1) * r + b2) * r + b3) * r + b4) * r + 1.0)
     } else {
         let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+        -(((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5)
+            / ((((d0 * q + d1) * q + d2) * q + d3) * q + 1.0)
     }
 }
 
@@ -1561,7 +1628,7 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
             .into_iter()
             .enumerate()
             .map(|(i, c)| {
-                let noise = if i.is_multiple_of(2) { 1.005 } else { 0.995 };
+                let noise = if i & 1 == 0 { 1.005 } else { 0.995 };
                 let wall = t1 * (true_s + (1.0 - true_s) / f64::from(c)) * noise;
                 CorePoint { cores: c, wall_ms: wall }
             })
@@ -1602,21 +1669,21 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
             let eps_a = 1.0 + 0.015 * (rng.next_unit_f64() - 0.5);
             let eps_b = 1.0 + 0.015 * (rng.next_unit_f64() - 0.5);
             let (a_ms, b_ms) = if order_ab {
-                let a = 135.0 * (1.0 + drift_per_run * (step as f64)) * eps_a;
+                let a = 135.0 * (1.0 + drift_per_run * count_f64(step)) * eps_a;
                 step += 1;
-                let b = 100.0 * (1.0 + drift_per_run * (step as f64)) * eps_b;
+                let b = 100.0 * (1.0 + drift_per_run * count_f64(step)) * eps_b;
                 step += 1;
                 (a, b)
             } else {
-                let b = 100.0 * (1.0 + drift_per_run * (step as f64)) * eps_b;
+                let b = 100.0 * (1.0 + drift_per_run * count_f64(step)) * eps_b;
                 step += 1;
-                let a = 135.0 * (1.0 + drift_per_run * (step as f64)) * eps_a;
+                let a = 135.0 * (1.0 + drift_per_run * count_f64(step)) * eps_a;
                 step += 1;
                 (a, b)
             };
             pairs.push(AbPair { pair_index: idx, order_ab, baseline_ms: a_ms, candidate_ms: b_ms });
-            naive_a_sum += 135.0 * (1.0 + drift_per_run * (idx as f64));
-            naive_b_sum += 100.0 * (1.0 + drift_per_run * ((idx + schedule.len()) as f64));
+            naive_a_sum += 135.0 * (1.0 + drift_per_run * count_f64(idx));
+            naive_b_sum += 100.0 * (1.0 + drift_per_run * count_f64(idx + schedule.len()));
         }
         let naive_fooled = naive_b_sum > naive_a_sum;
         let res = compare_ab(&pairs, 3, 42);
@@ -1652,9 +1719,9 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
         let mut step = 0_usize;
         for (idx, &order_ab) in schedule.iter().enumerate() {
             // Symmetric paired noise (+/- delta) under linear thermal drift: exact null effect.
-            let mag = 0.012 + 0.004 * ((idx / 2) % 3) as f64;
-            let eps = if idx.is_multiple_of(2) { mag } else { -mag };
-            let drift = 1.0 + 0.02 * (step as f64);
+            let mag = 0.012 + 0.004 * count_f64((idx / 2) % 3);
+            let eps = if idx & 1 == 0 { mag } else { -mag };
+            let drift = 1.0 + 0.02 * count_f64(step);
             let a_ms = 100.0 * drift * (1.0 + eps);
             let b_ms = 100.0 * drift * (1.0 - eps);
             step += 2;
@@ -1702,4 +1769,23 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
     }
 
     cases
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bounded_rank, u64_to_f64};
+
+    #[test]
+    fn counters_round_once_and_ranks_truncate_within_bounds() {
+        assert_eq!(u64_to_f64((1_u64 << 32) + 1), 4_294_967_297.0);
+        assert_eq!(u64_to_f64((1_u64 << 53) + 1), 9_007_199_254_740_992.0);
+        assert_eq!(u64_to_f64(u64::MAX), 18_446_744_073_709_551_616.0);
+        assert_eq!(bounded_rank(f64::NAN, 7), 0);
+        assert_eq!(bounded_rank(0.99, 7), 0);
+        assert_eq!(bounded_rank(6.99, 7), 6);
+        assert_eq!(bounded_rank(f64::INFINITY, 7), 7);
+        if let Ok(wide) = usize::try_from(1_u64 << 60) {
+            assert_eq!(bounded_rank(u64_to_f64(1_u64 << 60), usize::MAX), wide);
+        }
+    }
 }

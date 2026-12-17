@@ -16,12 +16,14 @@
 //! The oracle is a model: a term drawn as a small tree, and its variables renumbered by first
 //! occurrence, printed. Two terms are equal up to renaming when the printings are equal.
 
-use std::boxed::Box;
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use blaze_own::Int as _;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Vec as OwnVec, cap};
+use crate::guarded::guard;
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::canon::Canon;
@@ -59,7 +61,7 @@ fn draw(tape: &Tape, depth: u32, nvars: usize) -> M {
             M::Tuple((0..n).map(|_| draw(tape, depth - 1, nvars)).collect())
         }
         2 => {
-            let d = tape.index(3, "adt") as u8;
+            let d = tape.index(3, "adt").truncate_to::<u8>();
             let n = tape.index(3, "adt arity");
             M::Adt(d, (0..n).map(|_| draw(tape, depth - 1, nvars)).collect())
         }
@@ -215,7 +217,7 @@ fn keys_case(tape: &Tape, plant: KeyPlant) -> Result<(), Broken<KeyBroken>> {
     }
     let mut order: Vec<usize> = (0..nvars).collect();
     tape.shuffle(&mut order, "b's variable order");
-    let mut b_vars = std::vec![Ty::NONE; nvars];
+    let mut b_vars = alloc::vec![Ty::NONE; nvars];
     for &v in &order {
         b_vars[v] = fresh(&mut tys)?;
     }
@@ -223,14 +225,15 @@ fn keys_case(tape: &Tape, plant: KeyPlant) -> Result<(), Broken<KeyBroken>> {
     let tb = build(&mut tys, &mb, &b_vars)?;
 
     let mut canon = Canon::new_in(alloc);
-    let (mut ka, mut kb) = (OwnVec::new_in(alloc), OwnVec::new_in(alloc));
-    canon.term(&tys, &mut ka, ta).map_err(|e| harness("canonicalising a", e))?;
+    let mut ka = guard(cap::Vec::new(), alloc);
+    let mut kb = guard(cap::Vec::new(), alloc);
+    with alloc = alloc { canon.term_into(&tys, &mut ka.0, ta) }.map_err(|e| harness("canonicalising a", e))?;
     if plant != KeyPlant::SharedCanon {
         canon.clear();
     }
-    canon.term(&tys, &mut kb, tb).map_err(|e| harness("canonicalising b", e))?;
+    with alloc = alloc { canon.term_into(&tys, &mut kb.0, tb) }.map_err(|e| harness("canonicalising b", e))?;
 
-    let keys_equal = ka.as_slice() == kb.as_slice();
+    let keys_equal = ka.0.as_slice() == kb.0.as_slice();
     let (a, b) = (shown(&ma), shown(&mb));
     if keys_equal != (a == b) {
         return Err(Broken::Oracle(KeyBroken::Disagree { keys_equal, a, b }));
@@ -252,4 +255,119 @@ fn canonical_keys_are_equal_exactly_up_to_renaming() {
 #[test]
 fn the_oracle_catches_a_canon_not_cleared_between_forms() {
     controls(Config::cases(400), |tape, plant: KeyPlant| keys_case(tape, plant));
+}
+
+#[test]
+fn gat_import_keeps_separate_lifetime_and_type_const_ordinals() -> Result<(), SolveError> {
+    use crate::facts::Portable;
+    use crate::fold::{Inst, Scratch, import, import_slice};
+
+    let mut tys = TestTys::new();
+    let mut scratch = Scratch::new_in(blaze_own::testing::heap().alloc());
+    let a = tys.mk(TyKind::ReStatic)?;
+    let t = tys.mk(TyKind::Bool)?;
+    let b = tys.mk(TyKind::ReParam(3))?;
+    let n = tys.fresh(VarKind::Const)?;
+    let nodes = [TyKind::ReParam(0), TyKind::Param(0), TyKind::ReParam(1), TyKind::ConstParam(1)];
+    let p = Portable { nodes: &nodes, lists: &[] };
+    let inst = Inst { args: &[a, t, b, n], bound: &[] };
+    let mut out = [Ty::NONE; 4];
+    let roots = [Ty(0), Ty(1), Ty(2), Ty(3)];
+    import_slice(&mut tys, &mut scratch, p, &roots, inst, &mut out, core::panic::Location::caller())?;
+    assert_eq!(out, [a, t, b, n]);
+    for (root, expected) in roots.into_iter().zip(out) {
+        assert_eq!(import(&mut tys, &mut scratch, p, root, inst)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn associated_const_predicates_check_the_normalized_value() -> Result<(), crate::Stop> {
+    use crate::assembly::{Clause, Goal};
+    use crate::eval::{Answer, Solver};
+    use crate::term::{AliasKind, Pred, Rigid, TypingMode, ValTy};
+    use crate::testing::parse::parse_file;
+    use crate::testing::world::{World, def_of};
+
+    let file = match parse_file("lang(sized) trait Sized\ntrait Count { const N: usize; }\nimpl Count for bool { const N: usize = {7}; }") {
+        Ok(file) => file,
+        Err(e) => panic!("const declarations: {e}"),
+    };
+    let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+    let facts = match World::build(&decls) {
+        Ok(world) => world,
+        Err(e) => panic!("const world: {e}"),
+    };
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut solver = Solver::new_in(alloc);
+    let mut reads = OwnVec::new_in(alloc);
+    let mut tys = TestTys::new();
+    let boolean = tys.mk(TyKind::Bool)?;
+    let size = tys.mk(TyKind::Uint(UintTy::Usize))?;
+    let args = tys.mk_list(&[boolean])?;
+    let item = def_of("assoc", "Count::N");
+    let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Const, item, args))?;
+    let rigid = tys.mk(TyKind::Alias(Rigid::Yes, AliasKind::Const, item, args))?;
+    let seven = tys.mk(TyKind::ConstValue(ValTy::USIZE, 7))?;
+    let byte = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::U8), 7))?;
+    let param = tys.mk(TyKind::ConstParam(0))?;
+    let invalid = Pred::ConstArgHasType { ct: param, ty: seven };
+    let env = solver.env(&mut tys, &facts, &[Clause { pred: invalid, bound: 0 }], &mut reads)?;
+    for (pred, expected) in [
+        (Pred::ConstEvaluatable(alias), Answer::Yes),
+        (Pred::ConstEvaluatable(rigid), Answer::Maybe(crate::Certainty::Ambiguous)),
+        (Pred::ConstArgHasType { ct: alias, ty: size }, Answer::Yes),
+        (Pred::ConstArgHasType { ct: alias, ty: boolean }, Answer::No),
+        (Pred::Eq { a: alias, b: seven }, Answer::Yes),
+        (Pred::Eq { a: alias, b: byte }, Answer::No),
+        (invalid, Answer::No),
+    ] {
+        let goal = Goal { env, pred, bound: 0 };
+        let answer = solver.evaluate(&mut tys, &facts, TypingMode::Analysis, goal, &mut reads)?;
+        assert_eq!(answer, expected, "{pred:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_keys_reject_invalid_integer_and_const_widths() -> Result<(), SolveError> {
+    use core::num::NonZeroU8;
+    use crate::term::{IntTy, ValTy};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = TestTys::new();
+    let mut canon = Canon::new_in(alloc);
+    let mut words = guard(cap::Vec::new(), alloc);
+    let Some(width) = NonZeroU8::new(129) else { panic!("129 is nonzero") };
+    let Some(u1) = UintTy::bits(1) else { panic!("u1 is valid") };
+    let signed = ValTy::Int(IntTy::Bits(width));
+    let unsigned = ValTy::Uint(u1);
+    assert_eq!(signed.code(), unsigned.code());
+    for bits in [8, 128, 129, 255] {
+        let Some(w) = NonZeroU8::new(bits) else { panic!("expected a nonzero width") };
+        for kind in [
+            TyKind::Int(IntTy::Bits(w)),
+            TyKind::Uint(UintTy::Bits(w)),
+            TyKind::ConstValue(ValTy::Int(IntTy::Bits(w)), 1),
+            TyKind::ConstValue(ValTy::Uint(UintTy::Bits(w)), 1),
+        ] {
+            let bad = tys.mk(kind)?;
+            let result = with alloc = alloc { canon.term_into(&tys, &mut words.0, bad) };
+            assert!(matches!(result, Err(SolveError::Malformed(_))));
+            assert!(words.0.is_empty());
+        }
+    }
+    let Some(i127) = IntTy::bits(127) else { panic!("i127 is valid") };
+    let Some(u127) = UintTy::bits(127) else { panic!("u127 is valid") };
+    for kind in [
+        TyKind::Int(i127),
+        TyKind::Uint(u127),
+        TyKind::ConstValue(unsigned, 1),
+    ] {
+        let valid = tys.mk(kind)?;
+        with alloc = alloc { canon.term_into(&tys, &mut words.0, valid) }?;
+        canon.clear();
+        words.0.clear();
+    }
+    Ok(())
 }

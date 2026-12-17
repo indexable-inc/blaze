@@ -56,6 +56,20 @@ impl Lane {
         }
     }
 
+    fn select_mut<T>(self, [fast, device]: &mut [T; LANES]) -> &mut T {
+        match self {
+            Lane::Fast => fast,
+            Lane::Device => device,
+        }
+    }
+
+    fn select<T>(self, [fast, device]: &[T; LANES]) -> &T {
+        match self {
+            Lane::Fast => fast,
+            Lane::Device => device,
+        }
+    }
+
     /// Its name in a thread's name, a span or an error.
     pub const fn name(self) -> &'static str {
         match self {
@@ -74,9 +88,11 @@ impl Lane {
 pub fn lane_of(effect: &Effect) -> Option<Lane> {
     match effect {
         // `F_FULLFSYNC`, `F_BARRIERFSYNC`, `fsync` of a file or a directory.
-        Effect::Sync { .. } | Effect::SyncDir { .. } | Effect::Barrier { .. } | Effect::WriteBack { .. } => {
-            Some(Lane::Device)
-        }
+        Effect::Sync { .. }
+        | Effect::SyncExisting { .. }
+        | Effect::SyncDir { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. } => Some(Lane::Device),
         // A durable write is a temporary file synced, then a rename and its directory synced;
         // a durable rename syncs the directories it touched.
         Effect::Write { .. } | Effect::Rename { .. } => Some(Lane::Device),
@@ -90,6 +106,7 @@ pub fn lane_of(effect: &Effect) -> Option<Lane> {
         | Effect::ReadLink { .. }
         | Effect::Append { .. }
         | Effect::Truncate { .. }
+        | Effect::TruncateExisting { .. }
         | Effect::WriteUnsynced { .. }
         | Effect::WriteAt { .. }
         | Effect::RenameUnsynced { .. }
@@ -306,14 +323,14 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
             backlog: 0,
             device: 0,
         };
-        Dispatch { lanes: [lane(limits[0]), lane(limits[1])], waits: Waits::default(), plant, _split: PhantomData }
+        Dispatch { lanes: limits.map(lane), waits: Waits::default(), plant, _split: PhantomData }
     }
 
     /// The lane an effect of `class` waits in.
     pub fn lane(&self, class: Lane) -> Lane {
         match class {
             Lane::Device if self.plant.has(LanePlant::DeviceOnFast) => Lane::Fast,
-            class => S::lane(class),
+            Lane::Fast | Lane::Device => S::lane(class),
         }
     }
 
@@ -323,7 +340,7 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
     pub fn place(&mut self, class: Lane) -> Result<(Ticket, Placed), Full> {
         let lane = self.lane(class);
         let unbounded = self.plant.has(LanePlant::BacklogUnbounded);
-        let state = &mut self.lanes[lane.index()];
+        let state = lane.select_mut(&mut self.lanes);
         let behind_device = state.device > 0;
         let ticket = Ticket { lane, class, behind_device };
         let placed = if state.at_threads < state.limits.at_threads && state.backlog == 0 {
@@ -332,17 +349,18 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
             state.backlog += 1;
             Placed::Backlog
         } else {
-            self.waits.lanes[lane.index()].refused += 1;
+            let refused = &mut lane.select_mut(&mut self.waits.lanes).refused;
+            *refused = (*refused).saturating_add(1);
             return Err(Full { lane, limits: state.limits });
         };
         if class == Lane::Device {
             state.device += 1;
         }
         if class == Lane::Fast && behind_device {
-            self.waits.fast_behind_device += 1;
+            self.waits.fast_behind_device = self.waits.fast_behind_device.saturating_add(1);
         }
         let threads = state.started;
-        let most = &mut self.waits.lanes[lane.index()].threads;
+        let most = &mut lane.select_mut(&mut self.waits.lanes).threads;
         *most = (*most).max(threads);
         Ok((ticket, placed))
     }
@@ -360,14 +378,14 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
     /// The first effect of `lane`'s backlog onto its threads, where they have room: whether a
     /// thread is started for it. `None` with nothing in the backlog or no room.
     pub fn promote(&mut self, lane: Lane) -> Option<bool> {
-        let state = &mut self.lanes[lane.index()];
+        let state = lane.select_mut(&mut self.lanes);
         if state.backlog == 0 || state.at_threads >= state.limits.at_threads {
             return None;
         }
         state.backlog -= 1;
         let start = Self::take_room(state);
         let threads = state.started;
-        let most = &mut self.waits.lanes[lane.index()].threads;
+        let most = &mut lane.select_mut(&mut self.waits.lanes).threads;
         *most = (*most).max(threads);
         Some(start)
     }
@@ -375,7 +393,7 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
     /// The thread `placed` or [`Dispatch::promote`] said to start could not be: its room and
     /// the thread given back; the effect fails, naming why (the driver's).
     pub fn not_started(&mut self, ticket: Ticket) {
-        let state = &mut self.lanes[ticket.lane.index()];
+        let state = ticket.lane.select_mut(&mut self.lanes);
         state.started -= 1;
         state.at_threads -= 1;
         if ticket.class == Lane::Device {
@@ -385,13 +403,13 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
 
     /// An effect's completion taken, the thread having taken it `waited_ns` after it was asked.
     pub fn ended(&mut self, ticket: Ticket, waited_ns: u64) {
-        let state = &mut self.lanes[ticket.lane.index()];
+        let state = ticket.lane.select_mut(&mut self.lanes);
         state.at_threads -= 1;
         if ticket.class == Lane::Device {
             state.device -= 1;
         }
-        let waits = &mut self.waits.lanes[ticket.lane.index()];
-        waits.taken += 1;
+        let waits = ticket.lane.select_mut(&mut self.waits.lanes);
+        waits.taken = waits.taken.saturating_add(1);
         waits.waited_ns = waits.waited_ns.saturating_add(waited_ns);
         waits.most_ns = waits.most_ns.max(waited_ns);
         if ticket.class == Lane::Fast && ticket.behind_device {
@@ -406,12 +424,12 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
 
     /// The threads `lane` has started.
     pub fn started(&self, lane: Lane) -> usize {
-        self.lanes[lane.index()].started
+        lane.select(&self.lanes).started
     }
 
     /// Effects at `lane`'s threads and in its backlog.
     pub fn held(&self, lane: Lane) -> (usize, usize) {
-        let state = &self.lanes[lane.index()];
+        let state = lane.select(&self.lanes);
         (state.at_threads, state.backlog)
     }
 }
@@ -426,7 +444,10 @@ mod tests {
 
     use blaze_sim::{Broke, Config, Tape};
 
-    use super::*;
+    use super::{
+        Dispatch, Full, LANES, Lane, LanePlant, Limits, NoPlant, OneLane, Placed, Planted,
+        Split, Ticket, TwoLanes,
+    };
 
     /// 100 ms: a barrier's time in the simulation.
     const BARRIER_NS: u64 = 100_000_000;
@@ -501,11 +522,11 @@ mod tests {
             for lane in Lane::ALL {
                 let i = lane.index();
                 for slot in &mut self.threads[i] {
-                    if slot.is_none()
-                        && let Some(job) = self.queues[i].pop_front()
-                    {
-                        self.ran[job.id].taken_ns = self.now;
-                        *slot = Some((job, self.now + job.takes_ns));
+                    if slot.is_none() {
+                        if let Some(job) = self.queues[i].pop_front() {
+                            self.ran[job.id].taken_ns = self.now;
+                            *slot = Some((job, self.now + job.takes_ns));
+                        }
                     }
                 }
             }
@@ -519,18 +540,20 @@ mod tests {
             for lane in Lane::ALL {
                 let i = lane.index();
                 for t in 0..self.threads[i].len() {
-                    if let Some((job, ends)) = self.threads[i][t]
-                        && ends == at
-                    {
-                        self.threads[i][t] = None;
-                        self.ran[job.id].ended_ns = at;
-                        self.dispatch.ended(job.ticket, self.ran[job.id].taken_ns - job.asked_ns);
-                        while let Some(start) = self.dispatch.promote(lane) {
-                            let job = self.backlogs[i].pop_front().expect("the core's backlog is the model's");
-                            if start {
-                                self.threads[i].push(None);
+                    if let Some((job, ends)) = self.threads[i][t] {
+                        if ends == at {
+                            self.threads[i][t] = None;
+                            self.ran[job.id].ended_ns = at;
+                            self.dispatch.ended(job.ticket, self.ran[job.id].taken_ns - job.asked_ns);
+                            while let Some(start) = self.dispatch.promote(lane) {
+                                let Some(job) = self.backlogs[i].pop_front() else {
+                                    panic!("the core's backlog is the model's");
+                                };
+                                if start {
+                                    self.threads[i].push(None);
+                                }
+                                self.queues[i].push_back(job);
                             }
-                            self.queues[i].push_back(job);
                         }
                     }
                 }
@@ -548,8 +571,8 @@ mod tests {
     /// device lane: at least as many as its threads), then a rename at a time drawn within the
     /// first barrier's, then some fast and device effects more.
     fn case<S: Split, P: Planted<LanePlant>>(tape: &Tape, plant: P) -> (Model<S, P>, usize, usize) {
-        let threads = 1 + tape.below(4, "threads a lane") as usize;
-        let barriers = threads + tape.below(8, "barriers past the threads") as usize;
+        let threads = 1 + tape.index(4, "threads a lane");
+        let barriers = threads + tape.index(8, "barriers past the threads");
         let limits = Limits { threads, at_threads: 64, backlog: 64 };
         let mut model = Model::<S, P>::new([limits, limits], plant);
         for _ in 0..barriers {
@@ -630,9 +653,9 @@ mod tests {
     /// is refused with `Full` naming the lane, and the counts do not move.
     fn caps(tape: &Tape, plant: LanePlant) -> Result<(), Broke> {
         let limits = Limits {
-            threads: 1 + tape.below(3, "threads") as usize,
-            at_threads: 1 + tape.below(6, "at the threads") as usize,
-            backlog: tape.below(6, "in the backlog") as usize,
+            threads: 1 + tape.index(3, "threads"),
+            at_threads: 1 + tape.index(6, "at the threads"),
+            backlog: tape.index(6, "in the backlog"),
         };
         let mut dispatch = Dispatch::<TwoLanes, LanePlant>::planted([limits, limits], plant);
         let lane = if tape.coin("the device lane") { Lane::Device } else { Lane::Fast };

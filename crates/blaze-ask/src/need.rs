@@ -108,7 +108,8 @@ impl Fact {
     }
 
     pub(crate) const fn byte(self) -> u8 {
-        self.index().to_le_bytes()[0]
+        let [byte, ..] = self.index().to_le_bytes();
+        byte
     }
 
     pub const fn name(self) -> &'static str {
@@ -128,7 +129,7 @@ impl Fact {
     pub const fn record(self) -> Record {
         match self {
             Fact::HiddenType | Fact::ConstValue => Record::Body,
-            _ => Record::Item,
+            Fact::Head | Fact::Members | Fact::ImplsOf | Fact::Inherent | Fact::Lang | Fact::Outline => Record::Item,
         }
     }
 
@@ -157,14 +158,7 @@ impl Detail {
     pub const WHOLE: Detail = Detail([0; 16]);
 
     pub const fn is_whole(self) -> bool {
-        let mut i = 0;
-        while i < 16 {
-            if self.0[i] != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        u128::from_le_bytes(self.0) == 0
     }
 }
 
@@ -191,29 +185,41 @@ impl Need {
         Need { fact, subject, detail: Detail::WHOLE }
     }
 
-    pub fn key(&self) -> NeedKey {
+    pub(crate) fn bytes(&self) -> [u8; 1 + 32 + 16] {
         let mut bytes = [0u8; 1 + 32 + 16];
-        bytes[0] = self.fact.byte();
-        bytes[1..33].copy_from_slice(&self.subject.0.0);
-        bytes[33..].copy_from_slice(&self.detail.0);
-        NeedKey(ContentId::of(NEED_DOMAIN, &bytes))
+        let [fact, rest @ ..] = &mut bytes;
+        *fact = self.fact.byte();
+        for (dst, src) in rest.iter_mut().zip(self.subject.0.0.iter().chain(self.detail.0.iter())) {
+            *dst = *src;
+        }
+        bytes
     }
+
+    pub fn key(&self) -> NeedKey {
+        NeedKey(ContentId::of(NEED_DOMAIN, &self.bytes()))
+    }
+}
+
+/// Pack a digest or board name in little-endian order, zero-padding the last word.
+pub(crate) fn padded_words<const N: usize>(bytes: &[u8]) -> [u64; N] {
+    let mut src = bytes.iter().copied();
+    core::array::from_fn(|_| u64::from_le_bytes(core::array::from_fn(|_| src.next().unwrap_or(0))))
 }
 
 impl NeedKey {
     /// The claim table's key: the digest as four words (the first picks the probe).
     pub fn claim_key(self) -> blaze_core::claim_table::Key {
-        let b = self.0.0;
-        let w = |i: usize| u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
-        blaze_core::claim_table::Key([w(0), w(8), w(16), w(24)])
+        blaze_core::claim_table::Key(padded_words(&self.0.0))
     }
 }
 
 impl fmt::Display for Need {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} of {}", self.fact.name(), blaze_hex::Hex(&self.subject.0.0[..4]))?;
+        let subject = self.subject.0.0.get(..4).ok_or(fmt::Error)?;
+        write!(f, "{} of {}", self.fact.name(), blaze_hex::Hex(subject))?;
         if !self.detail.is_whole() {
-            write!(f, " at {}", blaze_hex::Hex(&self.detail.0[..4]))?;
+            let detail = self.detail.0.get(..4).ok_or(fmt::Error)?;
+            write!(f, " at {}", blaze_hex::Hex(detail))?;
         }
         Ok(())
     }

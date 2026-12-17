@@ -193,7 +193,7 @@ pub fn reached(r: &mut Records<'_, '_>, k: ItemKey, alloc: Alloc<'_>) -> (Reache
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Refused;
 
     /// The refusal for a program that panics with no handler names the attribute and quotes
     /// the rule ([panic.panic_handler.unique]), and never reads as a missing symbol.

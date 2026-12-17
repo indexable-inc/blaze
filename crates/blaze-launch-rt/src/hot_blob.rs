@@ -1,4 +1,4 @@
-//! Lock-free, epoch-stamped live blob slab for hot-swapped comptime tables and GPU shaders
+//! Epoch-stamped live blob slab for hot-swapped comptime tables and GPU shaders
 //! (`Down::UpdateBlob { asset_id, bytes }`).
 //!
 //! Readers perform a single `Acquire` load of an `AtomicPtr` with zero locks and zero
@@ -10,7 +10,6 @@ use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::boxed::Box;
-use std::vec::Vec;
 
 use blaze_launch::wire::hot_patch::MAX_HOT_BLOB_BYTES;
 
@@ -49,16 +48,6 @@ impl fmt::Display for BlobError {
 
 impl core::error::Error for BlobError {}
 
-/// Immutable heap-allocated blob slab published atomically via `AtomicPtr`.
-#[repr(C)]
-struct BlobSlab {
-    generation: u64,
-    len: usize,
-    /// Pointer to immutable leaked `Box<[u8]>` slice storage (pinned until process exit or
-    /// epoch reclamation, matching the append-only code-area lifetime).
-    ptr: *const u8,
-}
-
 /// Snapshot view of a live hot-swapped blob returned by [`HotBlobTable::read`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlobView {
@@ -70,7 +59,7 @@ struct BlobSlot {
     /// 0 means unoccupied (when `occupied == 0`); `asset_id` may be any `u64` once `occupied == 1`.
     occupied: AtomicU64,
     asset_id: AtomicU64,
-    slab: AtomicPtr<BlobSlab>,
+    slab: AtomicPtr<BlobView>,
 }
 
 impl BlobSlot {
@@ -81,27 +70,24 @@ impl BlobSlot {
     };
 }
 
-/// Process-wide lock-free table of hot-swapped comptime/shader blobs.
+/// Process-wide table with lock-free reads of hot-swapped comptime/shader blobs.
 ///
 /// Single writer (the launcher control thread) publishes via [`HotBlobTable::publish`]; any
 /// number of guest/mutator threads read concurrently via [`HotBlobTable::read`] or
 /// [`__blaze_hot_blob_get`].
 pub struct HotBlobTable {
+    writer: std::sync::Mutex<()>,
     slots: [BlobSlot; MAX_LIVE_BLOBS],
     slot_count: AtomicUsize,
     generation: AtomicU64,
-    retired: [AtomicPtr<BlobSlab>; MAX_RETIRED_BLOBS],
+    retired: [AtomicPtr<BlobView>; MAX_RETIRED_BLOBS],
     retired_len: AtomicUsize,
 }
-
-// SAFETY: Every field is an atomic; single writer publishes immutable `BlobSlab` allocations via
-// `Release` and readers load via `Acquire`.
-unsafe impl Sync for HotBlobTable {}
-unsafe impl Send for HotBlobTable {}
 
 impl HotBlobTable {
     pub const fn new() -> HotBlobTable {
         HotBlobTable {
+            writer: std::sync::Mutex::new(()),
             slots: [BlobSlot::EMPTY; MAX_LIVE_BLOBS],
             slot_count: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
@@ -118,55 +104,46 @@ impl HotBlobTable {
         if bytes.len() > MAX_HOT_BLOB_BYTES {
             return Err(BlobError::TooLarge { len: bytes.len(), max: MAX_HOT_BLOB_BYTES });
         }
+        // `publish` takes &self. Serialize slot selection through retirement so
+        // concurrent writers cannot pair one asset id with another asset's slab
+        // or consume the same last retirement slot. Readers never take this lock.
+        // No state is mutated until the infallible atomic commit below. A
+        // poison during preparation leaves the previous publication intact.
+        let _writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = self.slot_count.load(Ordering::Acquire);
-        let mut found: Option<usize> = None;
-        for idx in 0..count {
-            if self.slots[idx].occupied.load(Ordering::Acquire) != 0
-                && self.slots[idx].asset_id.load(Ordering::Relaxed) == asset_id
-            {
-                found = Some(idx);
-                break;
+        let found = self.slots.iter().take(count).find(|slot| {
+            slot.occupied.load(Ordering::Acquire) != 0
+                && slot.asset_id.load(Ordering::Relaxed) == asset_id
+        });
+        let (slot, retirement) = match found {
+            Some(slot) => {
+                let index = self.retired_len.load(Ordering::Acquire);
+                let destination = self.retired.get(index)
+                    .ok_or(BlobError::RetiredFull { capacity: MAX_RETIRED_BLOBS })?;
+                (slot, Some((index, destination)))
             }
-        }
-        let slot_idx = match found {
-            Some(idx) => idx,
             None => {
-                if count >= MAX_LIVE_BLOBS {
-                    return Err(BlobError::TableFull { capacity: MAX_LIVE_BLOBS });
-                }
-                count
+                let slot = self.slots.get(count)
+                    .ok_or(BlobError::TableFull { capacity: MAX_LIVE_BLOBS })?;
+                (slot, None)
             }
         };
 
-        // Pre-check retired ring capacity before allocating if this replaces an existing slab.
-        let prev_ptr = self.slots[slot_idx].slab.load(Ordering::Acquire);
-        if !prev_ptr.is_null() && self.retired_len.load(Ordering::Acquire) >= MAX_RETIRED_BLOBS {
-            return Err(BlobError::RetiredFull { capacity: MAX_RETIRED_BLOBS });
-        }
-
+        let leaked_slice: &'static [u8] = Box::leak(Box::from(bytes));
+        let mut view = Box::new(BlobView { generation: 0, bytes: leaked_slice });
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-        let mut owned = Vec::with_capacity(bytes.len());
-        owned.extend_from_slice(bytes);
-        let leaked_slice: &'static [u8] = Box::leak(owned.into_boxed_slice());
-        let slab = Box::into_raw(Box::new(BlobSlab {
-            generation: next_gen,
-            len: leaked_slice.len(),
-            ptr: leaked_slice.as_ptr(),
-        }));
+        view.generation = next_gen;
+        let slab = Box::into_raw(view);
 
-        if found.is_none() {
-            self.slots[slot_idx].asset_id.store(asset_id, Ordering::Relaxed);
-            self.slots[slot_idx].slab.store(slab, Ordering::Release);
-            self.slots[slot_idx].occupied.store(1, Ordering::Release);
-            self.slot_count.store(count + 1, Ordering::Release);
+        if let Some((index, destination)) = retirement {
+            let old = slot.slab.swap(slab, Ordering::AcqRel);
+            destination.store(old, Ordering::Release);
+            self.retired_len.store(index + 1, Ordering::Release);
         } else {
-            let old = self.slots[slot_idx].slab.swap(slab, Ordering::AcqRel);
-            if !old.is_null() {
-                let r_idx = self.retired_len.fetch_add(1, Ordering::AcqRel);
-                if r_idx < MAX_RETIRED_BLOBS {
-                    self.retired[r_idx].store(old, Ordering::Release);
-                }
-            }
+            slot.asset_id.store(asset_id, Ordering::Relaxed);
+            slot.slab.store(slab, Ordering::Release);
+            slot.occupied.store(1, Ordering::Release);
+            self.slot_count.store(count + 1, Ordering::Release);
         }
         Ok(next_gen)
     }
@@ -174,23 +151,21 @@ impl HotBlobTable {
     /// Lock-free read of the current blob published under `asset_id`.
     pub fn read(&self, asset_id: u64) -> Option<BlobView> {
         let count = self.slot_count.load(Ordering::Acquire);
-        for idx in 0..count {
-            if self.slots[idx].occupied.load(Ordering::Acquire) == 0 {
+        for slot in self.slots.iter().take(count) {
+            if slot.occupied.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            if self.slots[idx].asset_id.load(Ordering::Relaxed) != asset_id {
+            if slot.asset_id.load(Ordering::Relaxed) != asset_id {
                 continue;
             }
-            let ptr = self.slots[idx].slab.load(Ordering::Acquire);
+            let ptr = slot.slab.load(Ordering::Acquire);
             if ptr.is_null() {
                 return None;
             }
-            // SAFETY: `ptr` was created by `Box::into_raw(Box::new(BlobSlab { .. }))` and is
-            // pinned for the lifetime of the process (never freed while retired).
-            let slab = unsafe { &*ptr };
-            // SAFETY: `slab.ptr` points to a leaked `Box<[u8]>` of length `slab.len`.
-            let bytes = unsafe { core::slice::from_raw_parts(slab.ptr, slab.len) };
-            return Some(BlobView { generation: slab.generation, bytes });
+            // SAFETY: Acquire observes the fully initialized Box::into_raw
+            // view. Both the immutable view and its static slice stay leaked
+            // even if the slot is replaced or the table itself is dropped.
+            return Some(unsafe { *ptr });
         }
         None
     }
@@ -211,7 +186,10 @@ pub static LIVE_BLOBS: HotBlobTable = HotBlobTable::new();
 /// generation to `out_gen` when non-null), or null if `asset_id` has not been published yet.
 ///
 /// # Safety
-/// If `out_len` or `out_gen` are non-null, they must be valid, aligned, writable pointers.
+/// Each non-null output must be aligned and writable for one value of its
+/// declared type, with exclusive access during this call. Treat the returned
+/// bytes as read-only even after a subsequent publication.
+// SAFETY: the launcher reserves this exported name for the guest C lookup ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __blaze_hot_blob_get(
     asset_id: u64,

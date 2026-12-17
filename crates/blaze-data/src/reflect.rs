@@ -9,7 +9,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, String as OwnString};
 
 use crate::{Int, Map, Value};
 
@@ -359,56 +359,56 @@ impl TypeReflect {
     /// offset, size, align}, ...]`).
     pub fn to_schema_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, AllocFailure> {
         let mut root = Map::new_in(alloc);
-        root.insert(
+        drop(root.try_insert(
             OwnString::try_from_str_in("kind", alloc)?,
             Value::Text(OwnString::try_from_str_in("struct", alloc)?),
-        );
-        root.insert(
+        )?);
+        drop(root.try_insert(
             OwnString::try_from_str_in("name", alloc)?,
             Value::Text(OwnString::try_from_str_in(self.name, alloc)?),
-        );
-        root.insert(
+        )?);
+        drop(root.try_insert(
             OwnString::try_from_str_in("size", alloc)?,
             Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(self.size))),
-        );
-        root.insert(
+        )?);
+        drop(root.try_insert(
             OwnString::try_from_str_in("align", alloc)?,
             Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(self.align))),
-        );
-        let mut list = OwnVec::try_with_capacity_in(self.fields.len(), alloc)?;
+        )?);
+        let mut list = crate::ArrayBuilder::try_with_capacity(self.fields.len(), alloc)?;
         for &f in self.fields {
             let mut fobj = Map::new_in(alloc);
-            fobj.insert(
+            drop(fobj.try_insert(
                 OwnString::try_from_str_in("name", alloc)?,
                 Value::Text(OwnString::try_from_str_in(f.name, alloc)?),
-            );
-            fobj.insert(
+            )?);
+            drop(fobj.try_insert(
                 OwnString::try_from_str_in("type", alloc)?,
                 Value::Text(OwnString::try_from_str_in(f.ty_name, alloc)?),
-            );
-            fobj.insert(
+            )?);
+            drop(fobj.try_insert(
                 OwnString::try_from_str_in("tag", alloc)?,
                 Value::Text(OwnString::try_from_str_in(f.type_tag.as_str(), alloc)?),
-            );
-            fobj.insert(
+            )?);
+            drop(fobj.try_insert(
                 OwnString::try_from_str_in("index", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.index))),
-            );
-            fobj.insert(
+            )?);
+            drop(fobj.try_insert(
                 OwnString::try_from_str_in("offset", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.offset))),
-            );
-            fobj.insert(
+            )?);
+            drop(fobj.try_insert(
                 OwnString::try_from_str_in("size", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.size))),
-            );
-            fobj.insert(
+            )?);
+            drop(fobj.try_insert(
                 OwnString::try_from_str_in("align", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.align))),
-            );
-            list.try_push(Value::Map(fobj)).map_err(|r| r.why)?;
+            )?);
+            list.try_push_value(Value::Map(fobj)).map_err(|r| r.why)?;
         }
-        root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
+        drop(root.try_insert(OwnString::try_from_str_in("fields", alloc)?, list.build())?);
         Ok(Value::Map(root))
     }
 }
@@ -425,6 +425,7 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::{FieldDesc, ReflectType, TypeReflect, TypeTag};
+    use crate::test_support::{ok, some};
 
     #[repr(C)]
     struct Particle {
@@ -460,6 +461,14 @@ mod tests {
     }
 
     #[test]
+    fn schema_propagates_every_allocation_failure() {
+        let events = ok(blaze_own::testing::every_failure(&heap().alloc(), |alloc| {
+            Particle::TYPE_REFLECT.to_schema_value(alloc).map(drop)
+        }));
+        assert!(events > 0);
+    }
+
+    #[test]
     fn type_reflect_offsets_match_offset_of_and_emit_explorer_schema() {
         let h = heap();
         let a = h.alloc();
@@ -471,10 +480,10 @@ mod tests {
         assert_eq!(tr.field_count(), 4);
         assert_eq!(tr.total_field_bytes(), 4 + 4 + 1 + 8);
 
-        let fx = tr.field_by_name("x").expect("x");
-        let fy = tr.field_by_name("y").expect("y");
-        let fa = tr.field_by_name("active").expect("active");
-        let fid = tr.field_by_name("id").expect("id");
+        let fx = some(tr.field_by_name("x"));
+        let fy = some(tr.field_by_name("y"));
+        let fa = some(tr.field_by_name("active"));
+        let fid = some(tr.field_by_name("id"));
         assert_eq!(fx.offset, core::mem::offset_of!(Particle, x));
         assert_eq!(fy.offset, core::mem::offset_of!(Particle, y));
         assert_eq!(fa.offset, core::mem::offset_of!(Particle, active));
@@ -484,14 +493,14 @@ mod tests {
         assert!(TypeTag::from_tag_str("bool") == TypeTag::Bool);
         assert!(TypeTag::from_tag_str("u64") == TypeTag::U64);
 
-        let schema = tr.to_schema_value(a).expect("schema");
+        let schema = ok(tr.to_schema_value(a));
         assert_eq!(schema.get("kind").and_then(|v| v.as_str()), Some("struct"));
         assert_eq!(schema.get("name").and_then(|v| v.as_str()), Some("Particle"));
-        let fields = schema.get("fields").and_then(|v| v.as_list()).expect("fields");
+        let fields = some(schema.get("fields").and_then(|v| v.as_list()));
         assert_eq!(fields.len(), 4);
         assert_eq!(
             fields.get(3).and_then(|f| f.get("offset")).and_then(|v| v.as_int()).and_then(|n| n.as_u64()),
-            Some(core::mem::offset_of!(Particle, id) as u64),
+            Some(ok(u64::try_from(core::mem::offset_of!(Particle, id)))),
         );
         assert_eq!(
             fields.get(2).and_then(|f| f.get("tag")).and_then(|v| v.as_str()),

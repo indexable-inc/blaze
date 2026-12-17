@@ -18,9 +18,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 mod error;
 mod out;
 mod plant;
@@ -34,6 +31,6 @@ mod tests;
 pub use error::{Error, Why};
 pub use out::Out;
 pub use plant::H1Plant;
-pub use redirect::{Follow, Hop, Origin, Redirects, is_redirect};
+pub use redirect::{Follow, Hop, Origin, Redirects, is_redirect, valid_authority};
 pub use request::{HeaderFault, Range, Request, check_header, write_request};
 pub use response::{ContentRange, Fed, Limits, Method, Response, ResponseOpts};

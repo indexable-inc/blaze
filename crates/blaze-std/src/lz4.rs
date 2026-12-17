@@ -15,7 +15,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AllocFailure, ByteCursor, Vec};
+use blaze_own::{Alloc, AllocFailure, ByteCursor, DropWith, Erased, LinearGuard, Vec, cap};
 
 use crate::digest::{Xxh32, xxh32};
 
@@ -254,19 +254,17 @@ impl core::error::Error for Lz4Error {}
 const MAX_FRAME_PREALLOC: usize = 16 << 20;
 
 #[inline]
-pub(crate) fn alloc_hash_table<A: Allocator>(alloc: A) -> Result<Vec<u32, A>, AllocFailure> {
-    let mut table = Vec::try_with_capacity_in(HASH_SIZE, alloc)?;
-    let zeros = [0u32; 256];
-    for _ in 0..(HASH_SIZE / zeros.len()) {
-        table.try_extend_from_slice(&zeros)?;
-    }
-    Ok(table)
+pub(crate) fn alloc_hash_table<'a>(
+    scratch: Alloc<'a>,
+) -> Result<impl core::ops::DerefMut<Target = cap::Vec<u32>> + 'a, AllocFailure> {
+    let table = with alloc = scratch { cap::Vec::<u32>::try_from_elem(0, HASH_SIZE) }?;
+    Ok(LinearGuard::new(table, move |v| v.drop_with(scratch)))
 }
 
 #[inline]
 pub(crate) fn read_u16_le_fast(bytes: &[u8], offset: usize) -> Option<u16> {
-    let arr = bytes.get(offset..)?.first_chunk::<2>()?;
-    Some(u16::from_le_bytes(*arr))
+    let &[a, b, ..] = bytes.get(offset..)? else { return None };
+    Some(u16::from_le_bytes([a, b]))
 }
 
 #[inline]
@@ -276,14 +274,16 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, Lz4Error> {
 
 #[inline]
 fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, Lz4Error> {
-    let arr = bytes.get(offset..).and_then(|s| s.first_chunk::<8>()).ok_or(Lz4Error::Truncated)?;
-    Ok(u64::from_le_bytes(*arr))
+    let &[a, b, c, d, e, f, g, h, ..] = bytes.get(offset..).ok_or(Lz4Error::Truncated)? else {
+        return Err(Lz4Error::Truncated);
+    };
+    Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
 }
 
 #[inline]
 pub(crate) fn read_u32_le_fast(bytes: &[u8], offset: usize) -> Option<u32> {
-    let arr = bytes.get(offset..)?.first_chunk::<4>()?;
-    Some(u32::from_le_bytes(*arr))
+    let &[a, b, c, d, ..] = bytes.get(offset..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 #[inline]
@@ -304,12 +304,12 @@ const fn extra_len_bytes(n: usize) -> usize {
 }
 
 #[cold]
-fn write_extra_len<A: Allocator>(cur: &mut ByteCursor<'_, A>, mut rem: usize) {
+fn write_extra_len<A: Allocator>(cur: &mut ByteCursor<'_, A>, mut rem: usize) -> Result<(), AllocFailure> {
     while rem >= 255 {
-        let _ = cur.push_within_cap(255);
+        cur.try_push(255)?;
         rem -= 255;
     }
-    let _ = cur.push_within_cap(u8::try_from(rem).unwrap_or(0));
+    cur.try_push(crate::int::Cast::<usize, u8>::truncate(rem))
 }
 
 #[inline]
@@ -365,21 +365,21 @@ fn compress_block_into_cursor<A: Allocator>(
             return Ok(false);
         }
         let token_lit = if lit_len >= 15 { 15u8 } else { u8::try_from(lit_len).unwrap_or(15) };
-        let _ = cur.push_within_cap(token_lit << 4);
+        cur.try_push(token_lit << 4)?;
         if lit_len >= 15 {
-            write_extra_len(cur, lit_len - 15);
+            write_extra_len(cur, lit_len - 15)?;
         }
-        let _ = cur.write_lits_wild(input, 0, lit_len);
+        cur.try_write_slice(input)?;
         return Ok(true);
     }
 
     let mf_limit = input.len() - MFLIMIT;
     let match_limit = input.len() - LASTLITERALS;
 
-    if let Some(seq0) = read_u32_le_fast(input, 0)
-        && let Some(slot) = table.get_mut(match_hash(seq0, HASH_PRIME))
-    {
-        *slot = 0;
+    if let Some(seq0) = read_u32_le_fast(input, 0) {
+        if let Some(slot) = table.get_mut(match_hash(seq0, HASH_PRIME)) {
+            *slot = 0;
+        }
     }
 
     let mut anchor: usize = 0;
@@ -432,13 +432,13 @@ fn compress_block_into_cursor<A: Allocator>(
         }
 
         let max_extra = match_limit.saturating_sub(ip + match_len);
-        if max_extra > 0
-            && let (Some(a), Some(b)) = (
+        if max_extra > 0 {
+            if let (Some(a), Some(b)) = (
                 input.get(cand + match_len..cand + match_len + max_extra),
                 input.get(ip + match_len..match_limit),
-            )
-        {
-            match_len += count_match(a, b);
+            ) {
+                match_len += count_match(a, b);
+            }
         }
 
         let lit_len = ip - anchor;
@@ -456,19 +456,19 @@ fn compress_block_into_cursor<A: Allocator>(
 
         let token_lit = if lit_len >= 15 { 15u8 } else { u8::try_from(lit_len).unwrap_or(15) };
         let token_ml = if ml_code >= 15 { 15u8 } else { u8::try_from(ml_code).unwrap_or(15) };
-        let _ = cur.push_within_cap((token_lit << 4) | token_ml);
+        cur.try_push((token_lit << 4) | token_ml)?;
 
         if lit_len >= 15 {
-            write_extra_len(cur, lit_len - 15);
+            write_extra_len(cur, lit_len - 15)?;
         }
         if lit_len > 0 {
-            let _ = cur.write_lits_wild(input, anchor, lit_len);
+            cur.try_write_slice(input.get(anchor..ip).ok_or(Lz4Error::Truncated)?)?;
         }
 
-        let _ = cur.write_array_within_cap(offset_u16.to_le_bytes());
+        cur.try_write_slice(&offset_u16.to_le_bytes())?;
 
         if ml_code >= 15 {
-            write_extra_len(cur, ml_code - 15);
+            write_extra_len(cur, ml_code - 15)?;
         }
         op += seq_bytes;
 
@@ -478,11 +478,12 @@ fn compress_block_into_cursor<A: Allocator>(
             break;
         }
 
-        if let Some(prev_idx) = ip.checked_sub(2)
-            && let Some(prev_seq) = read_u32_le_fast(input, prev_idx)
-            && let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME))
-        {
-            *slot = u32::try_from(prev_idx).unwrap_or(0);
+        if let Some(prev_idx) = ip.checked_sub(2) {
+            if let Some(prev_seq) = read_u32_le_fast(input, prev_idx) {
+                if let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME)) {
+                    *slot = u32::try_from(prev_idx).unwrap_or(0);
+                }
+            }
         }
     }
 
@@ -493,12 +494,12 @@ fn compress_block_into_cursor<A: Allocator>(
     }
 
     let token_lit = if tail_len >= 15 { 15u8 } else { u8::try_from(tail_len).unwrap_or(15) };
-    let _ = cur.push_within_cap(token_lit << 4);
+    cur.try_push(token_lit << 4)?;
     if tail_len >= 15 {
-        write_extra_len(cur, tail_len - 15);
+        write_extra_len(cur, tail_len - 15)?;
     }
     if tail_len > 0 {
-        let _ = cur.write_lits_wild(input, anchor, tail_len);
+        cur.try_write_slice(input.get(anchor..).ok_or(Lz4Error::Truncated)?)?;
     }
 
     Ok(true)
@@ -532,7 +533,8 @@ pub fn compress_block_in<A: Allocator + Copy>(
     let max_out = input.len().saturating_add(input.len() / 255).saturating_add(32);
     let mut out = Vec::try_with_capacity_in(max_out.saturating_add(32), alloc)?;
 
-    let mut table_vec = alloc_hash_table(alloc)?;
+    let scratch = Erased::new(alloc);
+    let mut table_vec = alloc_hash_table(scratch.handle())?;
     let table_arr: &mut [u32; HASH_SIZE] =
         table_vec.as_mut_slice().try_into().map_err(|_| Lz4Error::Truncated)?;
 
@@ -647,7 +649,7 @@ fn decompress_block_into<A: Allocator>(
                 Some(block_max) if block_max <= 256 * 1024 => {
                     input.len().saturating_mul(255).min(block_max).min(max_growth)
                 }
-                _ => input.len().saturating_mul(4).max(4096).min(max_growth).min(1 << 20),
+                Some(_) | None => input.len().saturating_mul(4).max(4096).min(max_growth).min(1 << 20),
             },
         };
         cur.try_reserve(initial.saturating_add(32))?;
@@ -813,17 +815,18 @@ pub fn compress_frame_in<A: Allocator + Copy>(
     out.try_extend_from_slice(desc_slice)?;
     out.try_extend_from_slice(&[hc])?;
 
-    let mut table_vec = if input.len() > MFLIMIT { Some(alloc_hash_table(alloc)?) } else { None };
+    let scratch = Erased::new(alloc);
+    let mut table_vec = if input.len() > MFLIMIT { Some(alloc_hash_table(scratch.handle())?) } else { None };
 
     for chunk in input.chunks(block_max) {
         let header_pos = out.len();
         out.try_extend_from_slice(&[0u8; 4])?;
         let payload_start = out.len();
 
-        let compressed_len = if chunk.len() > MFLIMIT
-            && let Some(ref mut tvec) = table_vec
-            && let Ok(table_arr) = <&mut [u32; HASH_SIZE]>::try_from(tvec.as_mut_slice())
-        {
+        let compressed_len = if chunk.len() > MFLIMIT {
+            let tvec = table_vec.as_mut().ok_or(Lz4Error::Truncated)?;
+            let table_arr: &mut [u32; HASH_SIZE] =
+                tvec.as_mut_slice().try_into().map_err(|_| Lz4Error::Truncated)?;
             table_arr.fill(0);
             let mut cur = out.byte_cursor();
             let fitted = compress_block_into_cursor(chunk, &mut cur, table_arr, chunk.len() - 1)?;
@@ -841,7 +844,7 @@ pub fn compress_frame_in<A: Allocator + Copy>(
                     limit: block_max,
                 })?
             }
-            _ => {
+            Some(_) | None => {
                 let size_u32 = u32::try_from(chunk.len()).map_err(|_| Lz4Error::BlockTooLarge {
                     size: chunk.len(),
                     limit: block_max,
@@ -852,10 +855,8 @@ pub fn compress_frame_in<A: Allocator + Copy>(
             }
         };
 
-        if let Some(d4) =
-            out.as_mut_slice().get_mut(header_pos..).and_then(|s| s.first_chunk_mut::<4>())
-        {
-            *d4 = header_u32.to_le_bytes();
+        if let Some(d4) = out.as_mut_slice().get_mut(header_pos..).and_then(|s| s.get_mut(..4)) {
+            d4.copy_from_slice(&header_u32.to_le_bytes());
         }
 
         if opts.block_checksum {
@@ -914,7 +915,7 @@ fn decompress_frame_in_planted<A: Allocator + Copy>(
             if (magic & LZ4_SKIPPABLE_MAGIC_MASK) == LZ4_SKIPPABLE_MAGIC_BASE {
                 let skip_len_u32 = read_u32_le(input, pos)?;
                 pos += 4;
-                let skip_len = usize::try_from(skip_len_u32).map_err(|_| Lz4Error::Truncated)?;
+                let skip_len = crate::int::idx(skip_len_u32);
                 let next_pos = pos.checked_add(skip_len).ok_or(Lz4Error::Truncated)?;
                 if next_pos > input.len() {
                     return Err(Lz4Error::Truncated);
@@ -1023,8 +1024,7 @@ fn decompress_frame_in_planted<A: Allocator + Copy>(
                 }
 
                 let is_uncompressed = (block_header & BLOCK_UNCOMPRESSED_BIT) != 0;
-                let block_len = usize::try_from(block_header & BLOCK_SIZE_MASK)
-                    .map_err(|_| Lz4Error::Truncated)?;
+                let block_len = crate::int::idx(block_header & BLOCK_SIZE_MASK);
                 if block_len > block_max_size {
                     return Err(Lz4Error::BlockTooLarge { size: block_len, limit: block_max_size });
                 }

@@ -785,6 +785,11 @@ pub fn resolve_credential(
     process: &mut impl CredentialProcess,
     alloc: Alloc<'_>,
 ) -> Result<ResolveOutcome, AuthError> {
+    if input.registry_name.len() > 4096 || input.index_url.len() > crate::index::request::MAX_URL_BYTES {
+        return Err(AuthError::InvalidConfig {
+            file: "registry", field: "name or index", why: "registry identifier exceeds size limit",
+        });
+    }
     let registry = fixed_truncate::<128>(input.registry_name);
     let env_token_var = registry_env_var_in(input.registry_name, "TOKEN", alloc);
     let env_token_fixed = fixed_truncate::<128>(env_token_var.as_str());
@@ -810,7 +815,7 @@ pub fn resolve_credential(
 
     // 2. `$CARGO_HOME/credentials.toml` (or legacy `$CARGO_HOME/credentials` when absent).
     let (cred_file_name, cred_text, cred_source) = match (input.files.credentials_toml, input.files.legacy_credentials) {
-        (Some(text), _) => ("$CARGO_HOME/credentials.toml", Some(text), CredentialSource::CredentialsToml),
+        (Some(text), Some(_) | None) => ("$CARGO_HOME/credentials.toml", Some(text), CredentialSource::CredentialsToml),
         (None, Some(text)) => ("$CARGO_HOME/credentials", Some(text), CredentialSource::LegacyCredentials),
         (None, None) => ("$CARGO_HOME/credentials.toml", None, CredentialSource::CredentialsToml),
     };
@@ -962,7 +967,7 @@ fn collect_providers(
 
     // Per-registry TOML `credential-provider` (project config > cargo config > credentials file).
     let cred_source = match (input.files.credentials_toml, input.files.legacy_credentials) {
-        (Some(t), _) => ("$CARGO_HOME/credentials.toml", Some(t)),
+        (Some(t), Some(_) | None) => ("$CARGO_HOME/credentials.toml", Some(t)),
         (None, Some(t)) => ("$CARGO_HOME/credentials", Some(t)),
         (None, None) => ("$CARGO_HOME/credentials.toml", None),
     };
@@ -984,10 +989,15 @@ fn collect_providers(
     // `$CARGO_HOME/config.toml`. Cargo evaluates global-credential-providers from last to first.
     match env.get("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS") {
         Ok(Some(raw)) => {
+            if raw.len() > MAX_CREDENTIALS_BYTES || raw.split(',').count() > MAX_PROVIDER_ARGS {
+                return Err(AuthError::InvalidConfig {
+                    file: "environment", field: "global-credential-providers", why: "provider list exceeds limit",
+                });
+            }
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 // Cargo allows comma- or whitespace-separated list in env (or single provider).
-                for entry in trimmed.rsplit(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for entry in trimmed.rsplit(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
                     out.reserve(1);
                     out.push(parse_provider_str("environment", "global-credential-providers", entry)?);
                 }
@@ -1054,6 +1064,11 @@ fn extract_global_providers(
                     why: "must be an array of provider strings",
                 });
             };
+            if list.len() > MAX_PROVIDER_ARGS {
+                return Err(AuthError::InvalidConfig {
+                    file, field: "global-credential-providers", why: "provider list exceeds limit",
+                });
+            }
             // Cargo evaluates `global-credential-providers` in reverse order (last wins).
             out.reserve(list.len());
             for s in list.iter().rev() {
@@ -1098,6 +1113,9 @@ fn parse_provider_str(
     field: &'static str,
     raw: &str,
 ) -> Result<ProviderSpec, AuthError> using alloc: Alloc<'_> {
+    if raw.len() > MAX_CREDENTIALS_BYTES {
+        return Err(AuthError::InvalidConfig { file, field, why: "credential provider exceeds size limit" });
+    }
     let mut parts = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     for token in raw.split_ascii_whitespace() {
         if parts.len() >= MAX_PROVIDER_ARGS {
@@ -1172,6 +1190,7 @@ fn run_provider(
         encode_credential_request_in(input.index_url, Some(input.registry_name), &mut stdin);
     }
     let extra_env = build_provider_env(input);
+    let most_bytes = input.max_process_output_bytes.min(MAX_PROCESS_OUTPUT_BYTES);
     let output = process
         .run(
             program,
@@ -1179,7 +1198,7 @@ fn run_provider(
             stdin.as_str().as_bytes(),
             &extra_env,
             input.process_timeout_ms,
-            input.max_process_output_bytes,
+            most_bytes,
         )
         .map_err(|failure| AuthError::ProcessFailed {
             registry: fixed_truncate(input.registry_name),
@@ -1187,6 +1206,13 @@ fn run_provider(
             failure,
         })?;
     let output = LinearGuard::new(output, |o| o.drop_with(alloc));
+    if output.stdout.len() > most_bytes {
+        return Err(AuthError::ProcessFailed {
+            registry: fixed_truncate(input.registry_name),
+            program: fixed_truncate(program),
+            failure: ProcessFailure::OutputTooLarge { most_bytes },
+        });
+    }
     if output.exit_code != 0 {
         return Err(AuthError::ProcessExitedNonZero {
             registry: fixed_truncate(input.registry_name),
@@ -1198,10 +1224,13 @@ fn run_provider(
     if plugin {
         return parse_credential_response_in(input.registry_name, program, output.stdout.as_slice(), alloc);
     }
-    let text = core::str::from_utf8(output.stdout.as_slice()).map_err(|_| AuthError::ProcessNonUtf8 {
-        registry: fixed_truncate(input.registry_name),
-        program: fixed_truncate(program),
-    })?;
+    // The public error names the provider and registry. Never include credential bytes.
+    let Ok(text) = core::str::from_utf8(output.stdout.as_slice()) else {
+        return Err(AuthError::ProcessNonUtf8 {
+            registry: fixed_truncate(input.registry_name),
+            program: fixed_truncate(program),
+        });
+    };
     let trimmed = text.trim_end_matches(['\r', '\n']);
     AuthToken::new(trimmed).map_err(|why| AuthError::InvalidToken {
         registry: fixed_truncate(input.registry_name),
@@ -1275,11 +1304,34 @@ pub fn parse_credential_response_in(
         program: fixed_truncate(program),
         detail: fixed_truncate(msg),
     };
-    let mut reader = JsonReader::new_in(stdout, PROCESS_JSON_LIMITS, alloc)
-        .map_err(|_| proto_err("response was not valid UTF-8 or exceeded JSON limits"))?;
+    // JSON diagnostics can quote the offending character, which may belong to a token.
+    // Keep the cause and offset while redacting all bytes from the provider.
+    let json_err = |error: blaze_json::Error| {
+        use blaze_json::What;
+
+        let reason = match error.what {
+            What::Utf8 => "invalid UTF-8",
+            What::TooLarge { .. } => "response exceeds the byte limit",
+            What::TooDeep { .. } => "nesting exceeds the depth limit",
+            What::End { .. } => "unexpected end of response",
+            What::Unexpected { .. } => "unexpected character",
+            What::Control { .. } => "control character in string",
+            What::BadEscape { .. } => "invalid escape",
+            What::LoneSurrogate => "unpaired surrogate",
+            What::LeadingZero => "leading zero",
+            What::NumberTooLong { .. } => "number exceeds the digit limit",
+            What::IntegerOutOfRange => "integer out of range",
+            What::FloatOutOfRange => "float out of range",
+            What::DuplicateKey => "duplicate key",
+        };
+        let mut detail = FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
+        detail.str("invalid JSON at byte ").int(error.at).str(": ").str(reason);
+        proto_err(detail.as_str())
+    };
+    let mut reader = JsonReader::new_in(stdout, PROCESS_JSON_LIMITS, alloc).map_err(json_err)?;
     let first = reader
         .next()
-        .map_err(|_| proto_err("response was not valid JSON"))?
+        .map_err(json_err)?
         .ok_or_else(|| proto_err("response was empty"))?;
     if !matches!(first.event, JsonEvent::StartMap) {
         return Err(proto_err("response must be a JSON object"));
@@ -1292,16 +1344,23 @@ pub fn parse_credential_response_in(
     let mut key = String::new_in(alloc);
 
     loop {
-        let next = reader
-            .next()
-            .map_err(|_| proto_err("malformed JSON in credential-process response"))?;
-        let Some(item) = next else { break };
-        let JsonEvent::Key(raw_key) = item.event else { break };
+        let next = reader.next().map_err(json_err)?;
+        let item = next.ok_or_else(|| proto_err("truncated credential-process response"))?;
+        if matches!(item.event, JsonEvent::EndMap) {
+            // The reader checks for trailing data only after yielding the closing brace.
+            if reader.next().map_err(json_err)?.is_some() {
+                return Err(proto_err("expected a single credential-process response"));
+            }
+            break;
+        }
+        let JsonEvent::Key(raw_key) = item.event else {
+            return Err(proto_err("expected a credential-process field name"));
+        };
         key.clear();
         raw_key.decode_into(&mut key);
         let val = reader
             .next()
-            .map_err(|_| proto_err("malformed JSON value in credential-process response"))?
+            .map_err(json_err)?
             .ok_or_else(|| proto_err("truncated JSON in credential-process response"))?;
         match key.as_str() {
             "v" => {
@@ -1319,7 +1378,14 @@ pub fn parse_credential_response_in(
             "token" => match val.event {
                 JsonEvent::Text(text) => token = Some(text.to_string_in(alloc)),
                 JsonEvent::Null => {}
-                _ => return Err(proto_err("`token` field must be a string")),
+                JsonEvent::Bool(_)
+                | JsonEvent::Int(_)
+                | JsonEvent::Float(_)
+                | JsonEvent::Key(_)
+                | JsonEvent::StartList
+                | JsonEvent::EndList
+                | JsonEvent::StartMap
+                | JsonEvent::EndMap => return Err(proto_err("`token` field must be a string")),
             },
             "errors" => {
                 if matches!(val.event, JsonEvent::StartList) {
@@ -1327,7 +1393,7 @@ pub fn parse_credential_response_in(
                     while reader.depth() > base {
                         let elem = reader
                             .next()
-                            .map_err(|_| proto_err("malformed `errors` array"))?
+                            .map_err(json_err)?
                             .ok_or_else(|| proto_err("truncated `errors` array"))?;
                         if let JsonEvent::Text(text) = elem.event {
                             if !errors.is_empty() {
@@ -1339,11 +1405,11 @@ pub fn parse_credential_response_in(
                         }
                     }
                 } else {
-                    skip_json_value(&mut reader, val.event).map_err(|()| proto_err("malformed `errors` value"))?;
+                    skip_json_value(&mut reader, val.event).map_err(json_err)?;
                 }
             }
             _ => {
-                skip_json_value(&mut reader, val.event).map_err(|()| proto_err("malformed JSON field"))?;
+                skip_json_value(&mut reader, val.event).map_err(json_err)?;
             }
         }
     }
@@ -1378,13 +1444,15 @@ pub fn parse_credential_response_in(
     }
 }
 
-fn skip_json_value(reader: &mut JsonReader<'_, Alloc<'_>>, event: JsonEvent<'_>) -> Result<(), ()> {
+fn skip_json_value(reader: &mut JsonReader<'_, Alloc<'_>>, event: JsonEvent<'_>) -> Result<(), blaze_json::Error> {
     if matches!(event, JsonEvent::StartMap | JsonEvent::StartList) {
         let base = reader.depth() - 1;
         while reader.depth() > base {
-            match reader.next() {
-                Ok(Some(_)) => {}
-                _ => return Err(()),
+            if reader.next()?.is_none() {
+                return Err(blaze_json::Error {
+                    at: reader.text().len(),
+                    what: blaze_json::What::End { expected: blaze_json::Expected::Value },
+                });
             }
         }
     }
@@ -1600,6 +1668,12 @@ impl<'t> TomlCursor<'t> {
             return Err(self.err(self.at));
         }
         self.at += 1;
+        // Each entry owns its expanded key. Bound repeated copies of a large table prefix.
+        if prefix.len() + parts.len() > 64
+            || prefix.iter().chain(parts.as_slice()).map(|p| p.as_str().len()).sum::<usize>() > 4096
+        {
+            return Err(self.err(self.at));
+        }
         Ok(clone_path(prefix, parts.as_slice()))
     }
 
@@ -1608,7 +1682,8 @@ impl<'t> TomlCursor<'t> {
         let Some(quote @ (b'"' | b'\'')) = self.peek() else { return Err(self.err(start)) };
         let quotes = [quote; 3];
         let multiline = self.starts_with(&quotes);
-        let delimiter = &quotes[..if multiline { 3 } else { 1 }];
+        let single = [quote];
+        let delimiter: &[u8] = if multiline { &quotes } else { &single };
         self.at += delimiter.len();
         if multiline {
             if self.peek() == Some(b'\r') {
@@ -1681,7 +1756,14 @@ impl<'t> TomlCursor<'t> {
         let Some(slice) = self.text.get(start..start + digits) else {
             return Err(self.err(start));
         };
-        let code = u32::from_str_radix(slice, 16).map_err(|_| self.err(start))?;
+        // Four or eight hex digits fit in u32. Report the first bad digit using
+        // the public TOML file, line and column diagnostic.
+        if let Some(offset) = slice.bytes().position(|byte| !byte.is_ascii_hexdigit()) {
+            return Err(self.err(start + offset));
+        }
+        let Ok(code) = u32::from_str_radix(slice, 16) else {
+            return Err(self.err(start));
+        };
         let ch = char::from_u32(code).ok_or_else(|| self.err(start))?;
         self.at += digits;
         Ok(ch)
@@ -1830,7 +1912,7 @@ impl<'t> TomlCursor<'t> {
                                     self.at += 1;
                                     true
                                 }
-                                _ => {
+                                Some(_) | None => {
                                     strings.drop_with_alloc_elems(alloc);
                                     return Err(self.err(self.at));
                                 }
@@ -1859,7 +1941,7 @@ impl<'t> TomlCursor<'t> {
                                     }
                                     out.push(TomlEntry { path, value: v });
                                 }
-                                (v, path, _) => {
+                                (v, path, true | false) => {
                                     if let Some(v) = v {
                                         v.drop_with(alloc);
                                     }
@@ -1891,7 +1973,7 @@ impl<'t> TomlCursor<'t> {
                                     self.at += 1;
                                     state = ParseValState::AfterValue(None);
                                 }
-                                _ => return Err(self.err(self.at)),
+                                Some(_) | None => return Err(self.err(self.at)),
                             }
                         }
                     }

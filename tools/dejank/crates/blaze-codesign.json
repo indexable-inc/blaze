@@ -1,0 +1,42 @@
+{
+  "crate": "blaze-codesign",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H481",
+      "severity": "P1",
+      "summary": "Reject invalid overlays, truncated hash tables and signatures whose aligned size exceeds the load command field.",
+      "mechanism": "Validate all supplied destination and replacement ranges before accepting the page digest, including ranges outside the current page. Bound the complete slot table before refreshing a page. Check padded size before emitting or accepting a signature header.",
+      "files": [
+        "crates/blaze-codesign/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H454",
+      "severity": "P2",
+      "summary": "Accept sorted overlays containing patches before the requested page.",
+      "mechanism": "Skip earlier ranges, reject unequal replacement lengths and cover a patch crossing the page boundary.",
+      "files": [
+        "crates/blaze-codesign/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Mach-O signature headers and SHA-256 page hashes depend only on the supplied bytes and signing parameters."
+  },
+  "conclusions": [
+    "H426 moved signing from blaze-export. The blaze_export::sign adapter supplies output buffers, patch spans and runner dispatch.",
+    "Production dependencies include only blaze-sha256. Static review only.",
+    "H454 static audit only. Signing constants, page hashes and signature layouts match the export adapter and patch consumers.",
+    "H481 static audit only. Added tests for malformed patch order and extent, signature field corruption and truncation, aligned size boundaries, invalid page sizes and incomplete hash tables.",
+    "H521 production and tests. Glob imports (use ...::*) remained at 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls remained at 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
+  ]
+}

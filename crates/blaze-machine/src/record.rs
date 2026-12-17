@@ -122,7 +122,8 @@ impl<'h, H, Req, Ans, const N: usize> RecordHandler<'h, H, Req, Ans, N> {
         script
     }
 
-    /// Emits copy-pasteable Rust [`Script`] unit-test source reproducing the exact transcript.
+    /// Emits Rust [`Script`] source for delivered outcomes. The caller's `Debug`
+    /// implementations must produce Rust expressions in the replay scope.
     pub fn emit_script_source(&self, out: &mut impl fmt::Write) -> fmt::Result
     where
         Req: fmt::Debug,
@@ -131,7 +132,11 @@ impl<'h, H, Req, Ans, const N: usize> RecordHandler<'h, H, Req, Ans, N> {
         if self.overflowed != 0 {
             return Err(fmt::Error);
         }
-        writeln!(out, "let mut script = Script::new();")?;
+        if N == DEFAULT_SCRIPT_CAP {
+            writeln!(out, "let mut script = Script::new();")?;
+        } else {
+            writeln!(out, "let mut script = Script::<_, _, {N}>::with_capacity();")?;
+        }
         for entry in self.entries.iter() {
             match entry {
                 TranscriptEntry::Answered { req, ans } => {
@@ -170,6 +175,14 @@ where
     Req: RecordableRequest + StepCopy,
 {
     type Error = H::Error;
+
+    fn discard(&mut self, #[blaze::consumes] request: Req) -> Result<(), Self::Error> {
+        self.inner.discard(request)
+    }
+
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        self.inner.finish_run()
+    }
 
     fn perform<Out>(
         &mut self,

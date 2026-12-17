@@ -1,12 +1,12 @@
 //! corpus: pure-Blaze `tmpfs`-isolated crates.io corpus runner with resumable JSONL checkpointing,
 //! bounded `tmpfs` budget enforcement, and Pareto failure-cluster reporting.
 //!
-//! Workspaces and logs live under a dedicated scratch root. Named suites share the host Blaze
-//! store by default, while isolated runs keep their store inside tmpfs.
+//! Workspaces and logs live under a dedicated scratch root. Runs share the host Blaze
+//! store by default. Isolated runs keep their store inside tmpfs.
 //!
 //!     blaze run -q -p scripts --bin corpus -- '{"source": "harness", "blaze": "/tmp/inst/bin/blaze"}'
-//!     blaze run -q -p scripts --bin corpus -- --source top --limit 100 --jobs 8 --timeout-secs 60
-//!     blaze run -q -p scripts --bin corpus -- --source local-cache --limit 50 --kind check
+//!     blaze run -q -p scripts --bin corpus -- --source top
+//!     blaze run -q -p scripts --bin corpus -- --source local-cache --limit 50 --no-promote
 //!     blaze run -q -p scripts --bin corpus -- selftest
 
 // `#[expect(blaze::..)]` names a blaze lint; inert under rustc.
@@ -24,48 +24,61 @@ const DOC: &str = r#"corpus: Blaze ecosystem compatibility and blast-radius repo
 Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
 
     source          "harness" | "top" | "local-cache" | "list" (default "harness", or "list" if list set)
-    limit           optional max crate count (default 100 for "top"/"local-cache", all for "harness"/"list")
+    limit           optional max crate count (default 500 for "top"/"local-cache", all for "harness"/"list")
     list            optional path to crate list file (JSON or `<name> <version>` lines; overrides `<root>/top-N.txt` cache)
     harness_path    path to harness corpus.json (default "harness/corpus.json"; CLI: --harness)
-    local_cache     read-only cargo cache dir (default "/home/ix/.cargo/registry/cache"; CLI: --local-cache)
-    kind            "check" | "test" (default "check"; CLI: --kind; "check" checks lib/bin bodies without #[cfg(test)]/dev-deps)
-    mode            "auto" | "wrapper" | "unpack" (default "auto"; CLI: --mode)
+    local_cache     read-only registry/cache under CARGO_HOME or $HOME/.cargo (CLI: --local-cache)
+    kind            "check" | "build" | "test" for single-stage runs (default "check", --kind)
+    order           "curriculum" (default, small leaves first) | "downloads" | "fastest" (--order)
+    promote         check, build, then test registry crates (default true, --promote | --no-promote)
+    hermetic_tests  prefer library tests, fail fast, skip network cases (default true,
+                    --hermetic-tests | --no-hermetic-tests)
+    mode            "auto" | "wrapper" | "unpack" (default "auto"; CLI: --mode). Wrappers stop at build.
     blaze           path to blaze binary (default "blaze"; CLI: --blaze)
     root            scratch root strictly under /tmp/ or /dev/shm/ (default "/tmp/blaze-corpus-run"; CLI: --root)
     jobs            concurrent crate workers 1..=64 (default 8; CLI: --jobs)
     blaze_workers   --workers per blaze subprocess 1..=64 (default 2; CLI: --blaze-workers)
     store_shards    number of sharded BLAZE_HOME stores 1..=64 (default 1; CLI: --store-shards)
-    timeout_secs    hard per-crate timeout in seconds 1..=3600 (default 60; CLI: --timeout-secs)
+    timeout_secs    time budget in seconds 1..=3600 (default 60, --timeout-secs)
+    stall_secs      kill after continuous inactivity for 2..=3600 seconds (default 15, --stall-secs)
+                    minimum allows for whole-second ps CPU time and sampling jitter
     max_tmpfs_gib   tmpfs budget ceiling in GiB 1..=120 before gc/halt (default 32; CLI: --max-tmpfs-gib)
-    checkpoint      resumable JSONL checkpoint path (default "<root>/checkpoint.jsonl"; CLI: --checkpoint)
+    checkpoint      flat JSONL results (--checkpoint). DAG runs resume from the ledger and can also export this file.
     report          optional Markdown Pareto report output path (CLI: --report)
     offline         pass --offline to blaze (default false; CLI: --offline)
-    warm_toolchain  run `blaze warm-toolchain` once before fanning out (default true; CLI: --no-warm)
+    warm_toolchain  warm the flat suite toolchain once before fanning out (default true; CLI: --no-warm)
     suite           optional "flagship" | "crater" | "rustc-suites" (CLI: --suite)
-    shared_store    default true for named suites, false otherwise (CLI: --shared-store | --isolated-store)
+    shared_store    reuse the host store (default true, --shared-store | --isolated-store)
     blaze_home      optional shared store home (default $BLAZE_HOME or $HOME/.blaze; CLI: --blaze-home)
     flagship_manifest path to pinned repos (default "tools/corpus-flagship.txt"; CLI: --flagship-manifest)
     fuel_limit      BLAZE_FUEL_LIMIT for child binaries that support it (default 1000000; CLI: --fuel)
     json_report     optional structured report path (CLI: --json-report)
-    baseline        optional previous JSON report to diff and use for scheduling (CLI: --baseline)
+    baseline        previous JSON report or DAG ledger JSONL for comparison (--baseline).
+                    DAG scheduling and checkpoint reuse use the run's ledger independently.
     rustc_repos_dir optional checkout directory (default "<root>/rustc-suites"; CLI: --rustc-repos-dir)
     only            array of names or exact name@version selectors (CLI: repeat --only)
-    iteration       "frontier" | "cluster" | "repros-only" | "full-sweep" (default "full-sweep";
-                    CLI: --frontier, --failed-only, --cluster <id>, --repros-only, --full-sweep)
+    dag             opt flagship or rustc-suites into DAG execution (--dag). Registry runs always use it.
+    rerun           retry failures and recheck passes if the compiler changed (default false, --rerun)
+    ratchet         regression summary path, JSON for .json or blaze-tab otherwise (--ratchet)
+                    --rerun and --ratchet fail on correctness regressions after writing reports
+    fix_queue       ranked fixes (default "<root>/fix-queue.json", --fix-queue)
+    clusters_tab    ranked clusters (default "<root>/clusters.tab", --clusters-tab)
+    iteration       "frontier" | "cluster" | "repros-only" | "full-sweep" (default frontier with history,
+                    full sweep otherwise). Use --frontier, --failed-only, --cluster <id>, --repros-only, --full-sweep.
     cluster         cluster ID, required for cluster iteration
     top             select the top N registry crates, 1..=5000 (CLI: --top)
     sync_mirror     populate missing archives in this directory (CLI: --sync-mirror)
     mirror          consult this archive and top-list cache first (CLI: --mirror)
-    ledger          JSONL history (default "<root>/ledger.jsonl" for iteration runs; CLI: --ledger)
-    target_layer    "l0" | "l1" | "l2" | "l3" | "l4" (default from kind; CLI: --target-layer)
+    ledger          JSONL history (default "<root>/ledger.jsonl" for DAG runs, --ledger)
+    target_layer    "l0" | "l1" | "l2" | "l3" | "l4" (default l4 for promotion, else from kind, --target-layer)
     max_ms_per_kloc, min_anomaly_ms, max_rss_mb_per_kloc, min_anomaly_rss_mb, timeout_ms
-                    anomaly thresholds and per-crate deadline (CLI: same names with hyphens)
-    shrink          minimize the highest blast-radius clusters (CLI: --shrink)
+                    anomaly thresholds and time budget (use hyphens in CLI flags)
+    shrink          minimize highest blast-radius clusters (default true, --shrink | --no-shrink)
     shrink_top      number of clusters to minimize (default 5; CLI: --shrink-top)
     repro_dir       source reproducer directory (default "tests/corpus_regressions"; CLI: --repro-dir)
     require_valid_rust  require syntax and, with ref_rustc, reference acceptance (default true;
                         CLI: --require-valid-rust | --no-require-valid-rust)
-    ref_rustc       optional reference compiler executable (CLI: --ref-rustc)
+    ref_rustc       optional reference compiler for self-contained crates (--ref-rustc)
 "#;
 
 use std::{
@@ -90,6 +103,10 @@ use blaze_script::{
     json, read_text_lossy, run_within, utc_now,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/sources.rs"]
+mod sources;
 #[path = "corpus/ledger.rs"]
 mod ledger;
 #[path = "corpus/mirror.rs"]
@@ -102,6 +119,16 @@ mod perses;
 mod scheduler;
 #[path = "corpus/driver.rs"]
 mod driver;
+#[path = "corpus/promotion.rs"]
+mod promotion;
+#[path = "corpus/watchdog.rs"]
+mod watchdog;
+#[path = "corpus/ratchet.rs"]
+mod ratchet;
+#[path = "corpus/rerun.rs"]
+mod rerun;
+#[path = "corpus/ladder_cases.rs"]
+mod ladder_cases;
 #[cfg(test)]
 #[path = "corpus/tests.rs"]
 mod harness_tests;
@@ -130,7 +157,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_MAX_TMPFS_GIB: u64 = 32;
 const MAX_TMPFS_GIB: u64 = 120;
-const DEFAULT_TOP_LIMIT: usize = 100;
+const DEFAULT_TOP_LIMIT: usize = 500;
 const DEFAULT_FUEL_LIMIT: u64 = 1_000_000;
 const MAX_FUEL_LIMIT: u64 = 1_000_000_000;
 const DEFAULT_FLAGSHIP_MANIFEST: &str = "tools/corpus-flagship.txt";
@@ -145,7 +172,6 @@ const MAX_FIRST_ERROR_CHARS: usize = 240;
 const MAX_SIGNATURE_CHARS: usize = 140;
 
 const DEFAULT_HARNESS_PATH: &str = "harness/corpus.json";
-const DEFAULT_LOCAL_CACHE: &str = "/home/ix/.cargo/registry/cache";
 
 #[expect(
     blaze::tmp_path,
@@ -193,13 +219,25 @@ impl Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Check,
+    Build,
     Test,
 }
 
 impl Kind {
+    fn from_target(layer: ledger::PassLayer) -> Self {
+        use ledger::PassLayer;
+        match layer {
+            PassLayer::None | PassLayer::L0ParseZir | PassLayer::L1ExpandResolve
+            | PassLayer::L2CheckTypeckBorrow => Self::Check,
+            PassLayer::L3Codegen => Self::Build,
+            PassLayer::L4TestParity => Self::Test,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Kind::Check => "check",
+            Kind::Build => "build",
             Kind::Test => "test",
         }
     }
@@ -207,6 +245,7 @@ impl Kind {
     fn parse(s: &str) -> Option<Kind> {
         match s {
             "check" => Some(Kind::Check),
+            "build" => Some(Kind::Build),
             "test" => Some(Kind::Test),
             _ => None,
         }
@@ -318,7 +357,7 @@ impl Default for Args {
         Args {
             harness: driver::HarnessOptions::default(),
             suite: None,
-            shared_store: false,
+            shared_store: true,
             blaze_home: None,
             flagship_manifest: PathBuf::from(DEFAULT_FLAGSHIP_MANIFEST),
             fuel_limit: DEFAULT_FUEL_LIMIT,
@@ -330,7 +369,7 @@ impl Default for Args {
             limit: None,
             list: None,
             harness_path: PathBuf::from(DEFAULT_HARNESS_PATH),
-            local_cache: PathBuf::from(DEFAULT_LOCAL_CACHE),
+            local_cache: PathBuf::new(),
             kind: Kind::Check,
             mode: Mode::Auto,
             blaze: "blaze".to_owned(),
@@ -358,13 +397,12 @@ impl Args {
     }
 
     fn effective_limit(&self) -> Option<usize> {
-        match (self.limit, self.source) {
-            (Some(n), _) => Some(n),
-            (None, Source::Top | Source::LocalCache) => Some(DEFAULT_TOP_LIMIT),
-            (None, Source::Harness | Source::List) => {
+        self.limit.or_else(|| match self.source {
+            Source::Top | Source::LocalCache => Some(DEFAULT_TOP_LIMIT),
+            Source::Harness | Source::List => {
                 (self.suite == Some(Suite::Crater)).then_some(DEFAULT_TOP_LIMIT)
             }
-        }
+        })
     }
 
     fn checkpoint_path(&self, validated_root: &Path) -> PathBuf {
@@ -377,6 +415,15 @@ impl Args {
 
 impl Input for Args {
     const FIELDS: &'static [&'static str] = &[
+        "dag",
+        "order",
+        "promote",
+        "hermetic_tests",
+        "rerun",
+        "ratchet",
+        "fix_queue",
+        "clusters_tab",
+        "stall_secs",
         "iteration",
         "cluster",
         "top",
@@ -434,17 +481,16 @@ impl Input for Args {
         let source = Source::parse(&source_raw)
             .ok_or_else(|| InputError(format!("{} is invalid: {source_raw}", f.at("source"))))?;
 
-        let limit = match f.get("limit") {
-            None | Some(Value::Null) => None,
-            Some(_) => {
-                let raw = f.int("limit", None)?;
-                if raw <= 0 {
-                    return Err(InputError(format!("{} must be >= 1, not {raw}", f.at("limit"))));
-                }
-                let n = usize::try_from(raw)
-                    .map_err(|_| InputError(format!("{} out of range: {raw}", f.at("limit"))))?;
-                Some(n)
+        let limit = if matches!(f.get("limit"), None | Some(Value::Null)) {
+            None
+        } else {
+            let raw = f.int("limit", None)?;
+            if raw <= 0 {
+                return Err(InputError(format!("{} must be >= 1, not {raw}", f.at("limit"))));
             }
+            let n = usize::try_from(raw)
+                .map_err(|e| InputError(format!("{} out of range: {raw}: {e}", f.at("limit"))))?;
+            Some(n)
         };
 
         let (source, limit) = harness.top.map_or((source, limit), |top| (Source::Top, Some(top)));
@@ -462,8 +508,8 @@ impl Input for Args {
         }
 
         let harness_path = PathBuf::from(f.str("harness_path", Some(DEFAULT_HARNESS_PATH))?);
-        let local_cache = PathBuf::from(f.str("local_cache", Some(DEFAULT_LOCAL_CACHE))?);
-        let kind_raw = f.one_of("kind", &["check", "test"], Some("check"))?;
+        let local_cache = optional_input_path(f, "local_cache")?.unwrap_or_default();
+        let kind_raw = f.one_of("kind", &["check", "build", "test"], Some("check"))?;
         let kind = Kind::parse(&kind_raw)
             .ok_or_else(|| InputError(format!("{} is invalid: {kind_raw}", f.at("kind"))))?;
         let mode_raw = f.one_of("mode", &["auto", "wrapper", "unpack"], Some("auto"))?;
@@ -509,11 +555,10 @@ impl Input for Args {
         let offline = f.bool("offline", Some(false))?;
         let warm_toolchain = f.bool("warm_toolchain", Some(true))?;
 
-        let default_shared = suite.is_some() || harness.prefers_shared_store();
         Ok(Args {
             harness,
             suite,
-            shared_store: f.bool("shared_store", Some(default_shared))?,
+            shared_store: f.bool("shared_store", Some(true))?,
             blaze_home: optional_input_path(f, "blaze_home")?,
             flagship_manifest: input_path(
                 f.str("flagship_manifest", Some(DEFAULT_FLAGSHIP_MANIFEST))?,
@@ -592,7 +637,7 @@ fn suite_jobs(suite: Option<Suite>) -> usize {
     match suite {
         None => DEFAULT_JOBS,
         Some(Suite::Flagship) => host_cores().clamp(1, 10),
-        Some(_) => host_cores().clamp(1, MAX_JOBS),
+        Some(Suite::Crater | Suite::RustcSuites) => host_cores().clamp(1, MAX_JOBS),
     }
 }
 
@@ -611,7 +656,7 @@ fn validate_selector(value: String) -> Result<String, String> {
     match value.rsplit_once('@') {
         Some((name, version)) if !name.trim().is_empty() && !version.trim().is_empty() => Ok(value),
         None if !value.trim().is_empty() => Ok(value),
-        _ => Err(format!("invalid only selector {value:?}; use a name or name@version")),
+        Some(_) | None => Err(format!("invalid only selector {value:?}; use a name or name@version")),
     }
 }
 
@@ -625,7 +670,7 @@ fn parse_bounded_usize(
     let default_i64 = i64::try_from(default).unwrap_or(1);
     let raw = f.int(name, Some(default_i64))?;
     let val = usize::try_from(raw)
-        .map_err(|_| InputError(format!("{} must be in {min}..={max}, not {raw}", f.at(name))))?;
+        .map_err(|e| InputError(format!("{} must be in {min}..={max}, not {raw}: {e}", f.at(name))))?;
     if !(min..=max).contains(&val) {
         return Err(InputError(format!("{} must be in {min}..={max}, not {val}", f.at(name))));
     }
@@ -642,11 +687,24 @@ fn parse_bounded_u64(
     let default_i64 = i64::try_from(default).unwrap_or(1);
     let raw = f.int(name, Some(default_i64))?;
     let val = u64::try_from(raw)
-        .map_err(|_| InputError(format!("{} must be in {min}..={max}, not {raw}", f.at(name))))?;
+        .map_err(|e| InputError(format!("{} must be in {min}..={max}, not {raw}: {e}", f.at(name))))?;
     if !(min..=max).contains(&val) {
         return Err(InputError(format!("{} must be in {min}..={max}, not {val}", f.at(name))));
     }
     Ok(val)
+}
+
+fn positive_flag<T>(flag: &str, value: &str, max: T) -> Result<T, String>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError> + std::fmt::Display + Ord + From<u8>,
+{
+    let n = value
+        .parse::<T>()
+        .map_err(|e| format!("{flag} must be an integer in 1..={max}, got {value:?}: {e}"))?;
+    if n < T::from(1) || n > max {
+        return Err(format!("{flag} must be in 1..={max}, got {n}"));
+    }
+    Ok(n)
 }
 
 /// Thin CLI flag adapter decoding directly into the canonical [`Args`] struct.
@@ -654,10 +712,8 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
     let mut args = Args::default();
     let mut source_set = false;
     let mut jobs_set = false;
-    let mut shared_store = None;
     let mut i = 0usize;
-    while i < argv.len() {
-        let flag = argv[i].as_str();
+    while let Some(flag) = argv.get(i).map(String::as_str) {
         let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
             *idx += 1;
             argv.get(*idx).cloned().ok_or_else(|| format!("missing value for {name}"))
@@ -668,8 +724,8 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
         }
         match flag {
             "--suite" => args.suite = Some(Suite::parse(&next_val(&mut i, flag)?)?),
-            "--shared-store" => shared_store = Some(true),
-            "--isolated-store" => shared_store = Some(false),
+            "--shared-store" => args.shared_store = true,
+            "--isolated-store" => args.shared_store = false,
             "--blaze-home" => args.blaze_home = Some(input_path(next_val(&mut i, flag)?, flag)?),
             "--flagship-manifest" => {
                 args.flagship_manifest = input_path(next_val(&mut i, flag)?, flag)?
@@ -681,11 +737,7 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
             }
             "--only" => args.only.push(validate_selector(next_val(&mut i, flag)?)?),
             "--fuel" => {
-                args.fuel_limit = next_val(&mut i, flag)?
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|fuel| (1..=MAX_FUEL_LIMIT).contains(fuel))
-                    .ok_or_else(|| format!("{flag} must be an integer in 1..={MAX_FUEL_LIMIT}"))?;
+                args.fuel_limit = positive_flag(flag, &next_val(&mut i, flag)?, MAX_FUEL_LIMIT)?;
             }
             "--source" => {
                 let v = next_val(&mut i, "--source")?;
@@ -695,14 +747,7 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
                 source_set = true;
             }
             "--limit" => {
-                let v = next_val(&mut i, "--limit")?;
-                let n: usize = v
-                    .parse()
-                    .map_err(|_| format!("--limit must be a positive integer, not {v:?}"))?;
-                if n == 0 {
-                    return Err("--limit must be >= 1".to_owned());
-                }
-                args.limit = Some(n);
+                args.limit = Some(positive_flag(flag, &next_val(&mut i, flag)?, usize::MAX)?);
             }
             "--list" => {
                 let v = next_val(&mut i, "--list")?;
@@ -718,12 +763,12 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
                 args.harness_path = PathBuf::from(next_val(&mut i, "--harness")?);
             }
             "--local-cache" => {
-                args.local_cache = PathBuf::from(next_val(&mut i, "--local-cache")?);
+                args.local_cache = input_path(next_val(&mut i, "--local-cache")?, "--local-cache")?;
             }
             "--kind" => {
                 let v = next_val(&mut i, "--kind")?;
                 args.kind = Kind::parse(&v)
-                    .ok_or_else(|| format!("--kind must be check|test, not {v:?}"))?;
+                    .ok_or_else(|| format!("--kind must be check|build|test, not {v:?}"))?;
             }
             "--mode" => {
                 let v = next_val(&mut i, "--mode")?;
@@ -742,67 +787,24 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
                 args.root = validate_tmpfs_root(Path::new(&v))?;
             }
             "--jobs" => {
-                let v = next_val(&mut i, "--jobs")?;
-                let n: usize = v.parse().map_err(|_| {
-                    format!("--jobs must be an integer in 1..={MAX_JOBS}, not {v:?}")
-                })?;
-                if !(1..=MAX_JOBS).contains(&n) {
-                    return Err(format!("--jobs must be in 1..={MAX_JOBS}, not {n}"));
-                }
-                args.jobs = n;
+                args.jobs = positive_flag(flag, &next_val(&mut i, flag)?, MAX_JOBS)?;
                 jobs_set = true;
             }
             "--blaze-workers" => {
-                let v = next_val(&mut i, "--blaze-workers")?;
-                let n: usize = v.parse().map_err(|_| {
-                    format!(
-                        "--blaze-workers must be an integer in 1..={MAX_BLAZE_WORKERS}, not {v:?}"
-                    )
-                })?;
-                if !(1..=MAX_BLAZE_WORKERS).contains(&n) {
-                    return Err(format!(
-                        "--blaze-workers must be in 1..={MAX_BLAZE_WORKERS}, not {n}"
-                    ));
-                }
-                args.blaze_workers = n;
+                args.blaze_workers =
+                    positive_flag(flag, &next_val(&mut i, flag)?, MAX_BLAZE_WORKERS)?;
             }
             "--store-shards" => {
-                let v = next_val(&mut i, "--store-shards")?;
-                let n: usize = v.parse().map_err(|_| {
-                    format!(
-                        "--store-shards must be an integer in 1..={MAX_STORE_SHARDS}, not {v:?}"
-                    )
-                })?;
-                if !(1..=MAX_STORE_SHARDS).contains(&n) {
-                    return Err(format!(
-                        "--store-shards must be in 1..={MAX_STORE_SHARDS}, not {n}"
-                    ));
-                }
-                args.store_shards = n;
+                args.store_shards =
+                    positive_flag(flag, &next_val(&mut i, flag)?, MAX_STORE_SHARDS)?;
             }
             "--timeout-secs" => {
-                let v = next_val(&mut i, "--timeout-secs")?;
-                let n: u64 = v.parse().map_err(|_| {
-                    format!(
-                        "--timeout-secs must be an integer in 1..={MAX_TIMEOUT_SECS}, not {v:?}"
-                    )
-                })?;
-                if !(1..=MAX_TIMEOUT_SECS).contains(&n) {
-                    return Err(format!(
-                        "--timeout-secs must be in 1..={MAX_TIMEOUT_SECS}, not {n}"
-                    ));
-                }
-                args.timeout_secs = n;
+                args.timeout_secs =
+                    positive_flag(flag, &next_val(&mut i, flag)?, MAX_TIMEOUT_SECS)?;
             }
             "--max-tmpfs-gib" => {
-                let v = next_val(&mut i, "--max-tmpfs-gib")?;
-                let n: u64 = v.parse().map_err(|_| {
-                    format!("--max-tmpfs-gib must be an integer in 1..={MAX_TMPFS_GIB}, not {v:?}")
-                })?;
-                if !(1..=MAX_TMPFS_GIB).contains(&n) {
-                    return Err(format!("--max-tmpfs-gib must be in 1..={MAX_TMPFS_GIB}, not {n}"));
-                }
-                args.max_tmpfs_gib = n;
+                args.max_tmpfs_gib =
+                    positive_flag(flag, &next_val(&mut i, flag)?, MAX_TMPFS_GIB)?;
             }
             "--checkpoint" => {
                 let v = next_val(&mut i, "--checkpoint")?;
@@ -840,8 +842,6 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
     if !jobs_set {
         args.jobs = suite_jobs(args.suite);
     }
-    args.shared_store =
-        shared_store.unwrap_or(args.suite.is_some() || args.harness.prefers_shared_store());
     args.root = validate_tmpfs_root(&args.root)?;
     if args.source == Source::List && args.list.is_none() {
         return Err("--list <path> is required when --source list is selected".to_owned());
@@ -937,7 +937,8 @@ fn check_linux_tmpfs_mount(root: &Path, shared_store: bool) -> Result<(), String
         }
     }
     // Shared runs can use disk-backed scratch under /tmp when /dev/shm is unavailable.
-    if best_fstype != "tmpfs" && !(shared_store && root.starts_with(ALLOWED_TMPFS_PREFIXES[0])) {
+    let [tmp_prefix, _] = ALLOWED_TMPFS_PREFIXES;
+    if best_fstype != "tmpfs" && !(shared_store && root.starts_with(tmp_prefix)) {
         return Err(format!(
             "refusing root {}: mount {best_mount} has filesystem type `{best_fstype}`, expected `tmpfs`",
             root.display()
@@ -959,6 +960,25 @@ struct CrateSpec {
 impl CrateSpec {
     fn id(&self) -> String {
         format!("{}@{}", self.name, self.version)
+    }
+
+    /// Keep the compressed-size proxy out of measured LOC and resource reports.
+    /// Zero asks the scheduler to use the separate package weight.
+    fn schedule_loc(&self, prior_loc: u64) -> u64 {
+        if prior_loc != 0 {
+            return prior_loc;
+        }
+        let Some(path) = &self.tarball else { return 0 };
+        match std::fs::metadata(path) {
+            Ok(meta) => (meta.len() / 40).max(1),
+            Err(error) => {
+                write_stderr(&format!(
+                    "{SCRIPT}: cannot estimate size of {}: {error}, using package weight\n",
+                    path.display(),
+                ));
+                0
+            }
+        }
     }
 
     fn registry(name: String, version: String, tarball: Option<PathBuf>) -> Self {
@@ -1069,12 +1089,32 @@ fn load_flagship_manifest(path: &Path) -> Result<Vec<FlagshipRepo>, String> {
     parse_flagship_manifest(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn schedule_lpt<T, W, K>(items: &mut [T], weight_of: W, tie_key: K)
-where
-    W: Fn(&T) -> u64,
-    K: Fn(&T) -> (&str, &str),
-{
-    items.sort_by(|a, b| weight_of(b).cmp(&weight_of(a)).then_with(|| tie_key(a).cmp(&tie_key(b))));
+fn schedule_flat(
+    pending: Vec<CrateSpec>,
+    order: scheduler::ScheduleOrder,
+    baseline: &[CrateResult],
+) -> Vec<CrateSpec> {
+    let prior: BTreeMap<_, _> = baseline
+        .iter()
+        .map(|row| ((row.name.as_str(), row.version.as_str()), row.wall_ms))
+        .collect();
+    // Enumerate before sorting to retain the source's download rank after checkpoint filtering.
+    let mut ranked: Vec<_> = pending
+        .into_iter()
+        .enumerate()
+        .map(|(download_rank, spec)| {
+            let meta = scheduler::CrateScheduleMeta {
+                loc: spec.schedule_loc(0),
+                prior_elapsed_ms: prior.get(&(spec.name.as_str(), spec.version.as_str())).copied()
+                    .filter(|ms| *ms != 0),
+                download_rank,
+                weight: spec.estimated_weight,
+            };
+            ((order.key(0, &meta), spec.id()), spec)
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ranked.into_iter().map(|(_, spec)| spec).collect()
 }
 
 fn estimate_crate_weight(name: &str) -> u64 {
@@ -1090,9 +1130,61 @@ fn estimate_crate_weight(name: &str) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Checkpoint {
+    kind: Kind,
+    blaze_binary_digest: String,
+    rev: String,
+    execution_profile: String,
+}
+
+impl Checkpoint {
+    fn profile(spec: &CrateSpec, args: &Args) -> String {
+        match &spec.project {
+            Some(Project::Flagship(repo)) => {
+                // Frame each field independently, retaining argument order and non-UTF8 values.
+                let mut hash = blaze_sha256::Sha256::new();
+                let mut field = |tag: u8, bytes: &[u8]| {
+                    hash.update(&[tag]).update(&bytes.len().to_le_bytes()).update(bytes);
+                };
+                field(0, repo.rev.as_bytes());
+                for arg in &repo.check_args {
+                    field(1, arg.as_bytes());
+                }
+                for (key, value) in &repo.env {
+                    field(2, key.as_bytes());
+                    field(3, value.as_encoded_bytes());
+                }
+                format!("{} flagship={}", driver::execution_profile(args), blaze_hex::Hex(&hash.finish()))
+            }
+            // Mutable local files and archives have no content proof.
+            Some(Project::Ui(_) | Project::Glacier(_) | Project::Perf(_)) => String::new(),
+            None if spec.tarball.is_some() || args.harness.mirror_dir().is_some()
+                || spec.version == "local" => String::new(),
+            None => driver::execution_profile(args),
+        }
+    }
+
+    fn new(spec: &CrateSpec, args: &Args, digest: &str) -> Self {
+        let rev = match &spec.project {
+            Some(Project::Flagship(repo)) => &repo.rev,
+            Some(Project::Ui(_) | Project::Glacier(_) | Project::Perf(_)) | None => &spec.version,
+        };
+        Self {
+            kind: Kind::from_target(driver::effective_target_layer(args)),
+            blaze_binary_digest: digest.to_owned(),
+            rev: rev.clone(),
+            execution_profile: Self::profile(spec, args),
+        }
+    }
+}
+
 /// One completed crate checkpoint row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CrateResult {
+    fail_kind: Option<ledger::FailKind>,
+    stages: Option<ledger::StageEvidence>,
+    checkpoint: Option<Checkpoint>,
     name: String,
     version: String,
     status: Status,
@@ -1105,6 +1197,11 @@ struct CrateResult {
 }
 
 impl CrateResult {
+    fn reusable_for(&self, identity: &Checkpoint) -> bool {
+        // A local checkout has no immutable revision.
+        !identity.execution_profile.is_empty() && self.checkpoint.as_ref() == Some(identity)
+    }
+
     fn to_json_line(&self) -> String {
         json::to_string(&self.to_json_value())
     }
@@ -1122,6 +1219,18 @@ impl CrateResult {
         obj.put("rss_bytes", json::of(&self.rss_bytes));
         obj.put("first_error", json::text(&self.first_error));
         obj.put("signature", json::text(&self.signature));
+        if let Some(failure) = &self.fail_kind {
+            obj.put("fail_kind", failure.to_json_value());
+        }
+        if let Some(stages) = self.stages {
+            stages.write(&mut obj);
+        }
+        if let Some(identity) = &self.checkpoint {
+            obj.put("kind", json::text(identity.kind.as_str()));
+            obj.put("blaze_binary_digest", json::text(&identity.blaze_binary_digest));
+            obj.put("rev", json::text(&identity.rev));
+            obj.put("execution_profile", json::text(&identity.execution_profile));
+        }
         Value::Map(obj)
     }
 
@@ -1150,7 +1259,7 @@ impl CrateResult {
             .and_then(Value::as_i64)
             .ok_or_else(|| "missing or non-int field `exit_code`".to_owned())?;
         let exit_code = i32::try_from(exit_code_i64)
-            .map_err(|_| format!("exit_code out of range: {exit_code_i64}"))?;
+            .map_err(|e| format!("exit_code out of range: {exit_code_i64}: {e}"))?;
         let wall_ms = obj
             .get("wall_ms")
             .and_then(Value::as_u64)
@@ -1164,7 +1273,22 @@ impl CrateResult {
         let rss_bytes = obj.get("rss_bytes").and_then(Value::as_u64).unwrap_or(0);
         let first_error = obj.get("first_error").and_then(Value::as_str).unwrap_or("").to_owned();
         let signature = obj.get("signature").and_then(Value::as_str).unwrap_or("").to_owned();
+        let checkpoint = obj.get("kind").and_then(Value::as_str).and_then(Kind::parse)
+            .map(|kind| {
+                let optional = |key: &str| {
+                    obj.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+                };
+                Checkpoint {
+                    kind,
+                    blaze_binary_digest: optional("blaze_binary_digest"),
+                    rev: optional("rev"),
+                    execution_profile: optional("execution_profile"),
+                }
+            });
         Ok(CrateResult {
+            fail_kind: obj.get("fail_kind").map(ledger::FailKind::from_json_value).transpose()?,
+            stages: obj.get("pass_layer").map(|_| ledger::StageEvidence::read(obj)).transpose()?,
+            checkpoint,
             name,
             version,
             status,
@@ -1274,14 +1398,16 @@ fn remove_tree_writable(path: &Path) -> std::io::Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && !chmod_done => {
                 chmod_done = true;
-                if let Some(p_str) = path.to_str()
-                    && let Err(_) = run_within(
-                        &["/bin/chmod", "-R", "u+w", p_str],
-                        Path::new("/"),
-                        Duration::from_secs(15),
-                    )
-                {
-                    // Proceed to retry remove_dir_all and surface original error if still denied.
+                let absolute = std::path::absolute(path)?;
+                let p_str = absolute.to_str().ok_or(err)?;
+                let ran = run_within(
+                    &["/bin/chmod", "-R", "u+w", p_str],
+                    Path::new("/"),
+                    Duration::from_secs(15),
+                ).map_err(std::io::Error::other)?
+                    .ok_or_else(|| std::io::Error::other(format!("chmod timed out: {p_str}")))?;
+                if ran.status != 0 {
+                    return Err(std::io::Error::other(format!("chmod {p_str}: {}", ran.err())));
                 }
             }
             Err(err) if is_dir_not_empty(&err) && retries < REMOVE_RETRY_ATTEMPTS => {
@@ -1302,13 +1428,23 @@ fn dir_size_bytes(root: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        // Other workers clean up their own workspaces during the measurement.
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir != root && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => fail(SCRIPT, &format!("measure {}: {e}", dir.display())),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => fail(SCRIPT, &format!("measure entry in {}: {e}", dir.display())),
+            };
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => fail(SCRIPT, &format!("measure {}: {e}", path.display())),
             };
             if meta.file_type().is_symlink() {
                 continue;
@@ -1372,9 +1508,9 @@ fn validate_relative_symlink_within(
             target.display()
         ));
     }
-    let rel_link = link_path.strip_prefix(src_root).map_err(|_| {
+    let rel_link = link_path.strip_prefix(src_root).map_err(|e| {
         format!(
-            "symlink {} is outside source root {}",
+            "symlink {} is outside source root {}: {e}",
             link_path.display(),
             src_root.display()
         )
@@ -1501,10 +1637,7 @@ fn prepare_shared_toolchain_source(
 ) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
     let bin_path = Path::new(blaze_bin);
-    if bin_path.is_file()
-        && let Some(bin_dir) = bin_path.parent()
-        && let Some(prefix_dir) = bin_dir.parent()
-    {
+    if let Some(prefix_dir) = bin_path.parent().and_then(Path::parent).filter(|_| bin_path.is_file()) {
         candidates.push(prefix_dir.join(blaze_paths::home::names::TOOLCHAIN));
     }
     candidates
@@ -1573,7 +1706,8 @@ fn parse_crates_json(text: &str, limit: Option<usize>) -> Result<Vec<CrateSpec>,
             .get("crates")
             .and_then(Value::as_list)
             .ok_or_else(|| "JSON object must contain a `crates` array".to_owned())?,
-        _ => return Err("crates JSON must be an array or an object with `crates`".to_owned()),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) =>
+            return Err("crates JSON must be an array or an object with `crates`".to_owned()),
     };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1638,10 +1772,7 @@ fn load_list_file(path: &Path, limit: Option<usize>) -> Result<Vec<CrateSpec>, S
             Some((n.trim(), v.trim()))
         } else {
             let mut parts = line.split_whitespace();
-            match (parts.next(), parts.next()) {
-                (Some(n), Some(v)) => Some((n, v)),
-                _ => None,
-            }
+            parts.next().zip(parts.next())
         };
         let Some((name, version)) = pair else {
             return Err(format!(
@@ -1698,7 +1829,7 @@ fn parse_curl_http_response(raw: &str) -> Result<(&str, u16), String> {
     };
     let code = code_str
         .parse::<u16>()
-        .map_err(|_| format!("invalid HTTP status trailer from curl: {code_str:?}"))?;
+        .map_err(|e| format!("invalid HTTP status trailer from curl: {code_str:?}: {e}"))?;
     Ok((body, code))
 }
 
@@ -1794,11 +1925,9 @@ fn fetch_crates_io_page(page: usize, expected_pages: usize) -> Result<String, St
 
 /// Atomically writes a cached Top-N list as `.json` (when extension is `.json`) or plain `<name> <version>` lines.
 fn write_top_cache(cache: &Path, specs: &[CrateSpec]) -> Result<(), String> {
-    if let Some(parent) = cache.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        return Err(format!("failed to create {}: {e}", parent.display()));
+    if let Some(parent) = cache.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let content = if cache.extension().and_then(|e| e.to_str()) == Some("json") {
         let items: Vec<Value> = specs
@@ -1820,37 +1949,34 @@ fn write_top_cache(cache: &Path, specs: &[CrateSpec]) -> Result<(), String> {
         }
         text
     };
-    let tmp_path = cache.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp_path, content)
-        .map_err(|e| format!("failed to write temp cache list {}: {e}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, cache).map_err(|e| {
-        if tmp_path.exists() && std::fs::remove_file(&tmp_path).is_err() {
-            // Best-effort cleanup of temp cache file.
-        }
-        format!("failed to finalize cache list {}: {e}", cache.display())
-    })
+    publish_cache(cache, &content)
+}
+
+fn publish_cache(cache: &Path, content: &str) -> Result<(), String> {
+    atomic::write(cache, content.as_bytes())
+        .map_err(|e| format!("write cache {}: {e}", cache.display()))
 }
 
 /// Fetches Top-N crates.io packages by downloads using `curl` with polite 1 req/sec pacing,
 /// retry/backoff on HTTP 429/5xx, and cached `<root>/top-N.txt` resume support.
 fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateSpec>, String> {
-    if let Some(cache) = cache_list
-        && cache.is_file()
-    {
-        let cached = load_list_file(cache, Some(limit))?;
-        if !cached.is_empty() {
-            write_stderr(&format!(
-                "{SCRIPT}: loading cached top-crates list from {} ({} crates)\n",
-                cache.display(),
-                cached.len()
-            ));
-            return Ok(cached);
+    if let Some(cache) = cache_list {
+        if cache.try_exists().map_err(|e| format!("inspect {}: {e}", cache.display()))? {
+            let cached = load_list_file(cache, Some(limit))?;
+            if !cached.is_empty() {
+                write_stderr(&format!(
+                    "{SCRIPT}: loading cached top-crates list from {} ({} crates)\n",
+                    cache.display(),
+                    cached.len()
+                ));
+                return Ok(cached);
+            }
         }
     }
 
-    let mut out = Vec::with_capacity(limit);
+    let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let expected_pages = limit.div_ceil(CRATES_IO_PAGE_SIZE).max(1);
+    let expected_pages = 1 + limit.saturating_sub(1) / CRATES_IO_PAGE_SIZE;
     let max_pages = expected_pages.saturating_add(2);
     for page in 1..=max_pages {
         if out.len() >= limit {
@@ -1894,12 +2020,9 @@ fn parse_crate_tarball_filename(filename: &str) -> Option<(String, String)> {
     let stem = filename.strip_suffix(".crate")?;
     let bytes = stem.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'-'
-            && let Some(&next) = bytes.get(idx + 1)
-            && next.is_ascii_digit()
-        {
-            let name = &stem[..idx];
-            let version = &stem[idx + 1..];
+        if b == b'-' && bytes.get(idx + 1).is_some_and(u8::is_ascii_digit) {
+            let name = stem.get(..idx)?;
+            let version = stem.get(idx + 1..)?;
             if valid_crate_name(name)
                 && valid_registry_token(version)
                 && SemVer::parse(version).is_some()
@@ -1911,21 +2034,7 @@ fn parse_crate_tarball_filename(filename: &str) -> Option<(String, String)> {
     None
 }
 
-/// Simple numeric semver key for choosing the newest cached version per crate.
-fn semver_sort_key(ver: &str) -> (u64, u64, u64, bool, String) {
-    let (core, pre) = match ver.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (ver, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    // Stable releases sort after pre-releases of the same major.minor.patch.
-    (major, minor, patch, pre.is_none(), pre.unwrap_or("").to_owned())
-}
-
-/// Scans `/home/ix/.cargo/registry/cache` read-only for `*.crate` tarballs.
+/// Scans the local registry cache read-only for `*.crate` tarballs.
 fn load_local_cache_crates(
     cache_dir: &Path,
     limit: Option<usize>,
@@ -1937,28 +2046,28 @@ fn load_local_cache_crates(
     let mut best: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     let mut stack = vec![cache_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("scan {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
             if meta.file_type().is_symlink() {
                 continue;
             }
             if meta.is_dir() {
                 stack.push(path);
-            } else if meta.is_file()
-                && let Some(fname) = path.file_name().and_then(|s| s.to_str())
-                && let Some((name, version)) = parse_crate_tarball_filename(fname)
-                && args.selects(&name, &version)
-            {
+            } else if meta.is_file() {
+                let Some((name, version)) = path.file_name().and_then(|s| s.to_str())
+                    .and_then(parse_crate_tarball_filename)
+                    .filter(|(name, version)| args.selects(name, version))
+                else {
+                    continue;
+                };
                 let replace = match best.get(&name) {
                     None => true,
-                    Some((cur_ver, cur_path)) => semver_sort_key(&version)
-                        .cmp(&semver_sort_key(cur_ver))
+                    Some((cur_ver, cur_path)) => SemVer::parse(&version)
+                        .cmp(&SemVer::parse(cur_ver))
                         .then_with(|| cur_path.cmp(&path))
                         .is_gt(),
                 };
@@ -1981,11 +2090,11 @@ fn load_local_cache_crates(
 /// Loads already-completed crates from a JSONL checkpoint file.
 fn load_checkpoint(path: &Path) -> Result<BTreeMap<(String, String), CrateResult>, String> {
     let mut completed = BTreeMap::new();
-    if !path.exists() {
-        return Ok(completed);
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read checkpoint {}: {e}", path.display()))?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(completed),
+        Err(e) => return Err(format!("failed to read checkpoint {}: {e}", path.display())),
+    };
     for (idx, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() {
@@ -2000,9 +2109,7 @@ fn load_checkpoint(path: &Path) -> Result<BTreeMap<(String, String), CrateResult
 
 /// Appends one compact JSONL line to the checkpoint file and flushes immediately.
 fn append_checkpoint(path: &Path, row: &CrateResult) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create checkpoint dir {}: {e}", parent.display()))?;
     }
@@ -2021,26 +2128,17 @@ fn append_checkpoint(path: &Path, row: &CrateResult) -> Result<(), String> {
 /// Strips ANSI CSI escape sequences so error matching and signature clustering stay clean.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            i += 2;
-            while i < bytes.len() {
-                let b = bytes[i];
-                i += 1;
-                if (0x40..=0x7e).contains(&b) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
                     break;
                 }
             }
             continue;
         }
-        if let Some(ch) = text[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        out.push(ch);
     }
     out
 }
@@ -2105,7 +2203,26 @@ fn is_generic_summary_error(line: &str) -> bool {
 }
 
 fn is_fuel_exhaustion(lower: &str) -> bool {
-    lower.contains("fuel exhausted")
+    lower.lines().any(|line| {
+        !is_non_fatal_warning_line(line)
+            && (line.contains("fuel exhausted")
+                || line.contains("out of fuel")
+                || line.contains("exceeded fuel limit")
+                || line.contains("fuel limit exceeded"))
+    })
+}
+
+// A successful program may print arbitrary prose. Require a diagnostic prefix
+// on the same line, and never replace a terminating signal with a fuel error.
+fn fuel_failure(lower: &str, exit_code: i32) -> bool {
+    if exit_code < 0 || exit_code >= 128 {
+        return false;
+    }
+    lower.lines().map(str::trim_start).any(|line| {
+        (exit_code != 0 || line.starts_with("blaze:") || line.starts_with("error:")
+            || line.starts_with("error[") || line.starts_with("note:"))
+            && is_fuel_exhaustion(line)
+    })
 }
 
 /// Warnings that must never mask a compile or refusal error.
@@ -2144,11 +2261,11 @@ fn extract_first_error(combined: &str) -> String {
     // Priority 1: panics, ICEs, fatal aborts.
     for (idx, line) in signal_lines.iter().enumerate() {
         if is_panic_or_crash_line(line) {
-            if line.contains("panicked at")
-                && let Some(next) = signal_lines.get(idx + 1)
-                && !next.starts_with("note:")
-                && !next.starts_with("stack backtrace:")
-            {
+            if let Some(next) = signal_lines.get(idx + 1).filter(|next| {
+                line.contains("panicked at")
+                    && !ledger::is_diagnostic_note(next)
+                    && !next.starts_with("stack backtrace:")
+            }) {
                 return truncate_chars(
                     &collapse_whitespace(&format!("{line}: {next}")),
                     MAX_FIRST_ERROR_CHARS,
@@ -2220,6 +2337,10 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
         Ended::TimedOut { .. } => (Status::Timeout, -124),
         Ended::Exited(m) => {
             let clean = strip_ansi(combined);
+            let lower_all = clean.to_ascii_lowercase();
+            if fuel_failure(&lower_all, m.status) {
+                return (Status::CompileErr, m.status);
+            }
             if m.status == 0 {
                 return if clean.lines().any(is_panic_or_crash_line) {
                     (Status::CrashSignal, 0)
@@ -2227,11 +2348,7 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
                     (Status::Ok, 0)
                 };
             }
-            let lower_all = clean.to_ascii_lowercase();
-            let lower_first = first_error.to_ascii_lowercase();
-            if is_fuel_exhaustion(&lower_all) {
-                return (Status::Timeout, m.status);
-            }
+            let lower_first = first_error.lines().next().unwrap_or_default().trim().to_ascii_lowercase();
             if m.status < 0
                 || m.status >= 128
                 || is_panic_or_crash_line(first_error)
@@ -2242,10 +2359,17 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
             {
                 return (Status::CrashSignal, m.status);
             }
-            if is_fetch_error(&lower_first) || is_fetch_error(&lower_all) {
+            if ledger::has_compiler_error(&lower_all) || ledger::has_compiler_error(&lower_first)
+                || lower_first.starts_with("note:") || lower_first.starts_with("help:")
+            {
+                return (Status::CompileErr, m.status);
+            }
+            if is_fetch_error(&lower_first) {
                 return (Status::FetchErr, m.status);
             }
-            if is_platform_skip(&lower_first, &lower_all) {
+            if ledger::explicit_platform_error(&lower_first, std::env::consts::OS)
+                || is_platform_skip(&lower_first, std::env::consts::OS)
+            {
                 return (Status::SkippedPlatform, m.status);
             }
             (Status::CompileErr, m.status)
@@ -2254,38 +2378,32 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
 }
 
 fn is_fetch_error(lower: &str) -> bool {
-    lower.contains("failed to fetch")
-        || lower.contains("failed to download")
-        || lower.contains("sparse index")
-        || lower.contains("404 not found")
-        || lower.contains("connection refused")
-        || lower.contains("dns lookup")
-        || lower.contains("no matching package named")
-        || lower.contains("could not resolve")
-        || lower.contains("checksum mismatch")
-        || lower.contains("offline mode")
+    lower.contains("no matching package named")
+        || (lower.contains("failed to get") && lower.contains("as a dependency"))
+        || (["failed to fetch", "failed to download", "failed to update", "failed to clone",
+            "unable to update", "checksum mismatch", "offline mode"]
+            .iter().any(|marker| lower.contains(*marker))
+            && ["crates.io", "registry", "sparse index", "git repository", "git+", ".git",
+                "github.com/", "dependency", ".crate", "failed to download `"]
+                .iter().any(|source| lower.contains(*source)))
 }
 
-fn is_platform_skip(lower_first: &str, lower_all: &str) -> bool {
-    let has_compile_err_macro = lower_all.contains("compile_error!")
-        || lower_first.contains("only supported on")
-        || lower_first.contains("only compiles on")
-        || lower_first.contains("unsupported target")
-        || lower_first.contains("unsupported platform")
-        || lower_first.contains("unsupported os");
-    if !has_compile_err_macro {
-        return false;
-    }
-    lower_all.contains("windows")
-        || lower_all.contains("macos")
-        || lower_all.contains("darwin")
-        || lower_all.contains("wasm")
-        || lower_all.contains("redox")
-        || lower_all.contains("fuchsia")
-        || lower_all.contains("android")
-        || lower_all.contains("ios")
-        || lower_all.contains("target_os")
-        || lower_all.contains("target_arch")
+fn is_platform_skip(lower_first: &str, host_os: &str) -> bool {
+    // A foreign name in a crate or source path before the diagnostic is insufficient.
+    [
+        "only supported on",
+        "only compiles on",
+        "unsupported target",
+        "unsupported platform",
+        "unsupported os",
+    ]
+    .iter()
+    .any(|marker| {
+        lower_first.split_once(*marker).is_some_and(|(_, targets)| {
+            ledger::mentions_foreign_platform(targets, host_os)
+                && ledger::mentions_foreign_platform(lower_first, host_os)
+        })
+    })
 }
 
 /// Replaces path tokens, hex addresses, hashes, thread names, AST node indices, and backticked
@@ -2311,7 +2429,7 @@ fn normalize_error_text(raw: &str) -> String {
     let scope = lower
         .find("the names record of crate")
         .and_then(|start| {
-            lower[start..].find("could not be read:").map(|offset| {
+            lower.get(start..)?.find("could not be read:").map(|offset| {
                 (
                     "ScopeRefusal: names record could not be read",
                     start + offset + "could not be read:".len(),
@@ -2326,8 +2444,10 @@ fn normalize_error_text(raw: &str) -> String {
                 )
             })
         });
-    if let Some((label, cause_start)) = scope {
-        let cause = clean[cause_start..].split(" (engine_bodies.rs").next().unwrap_or("").trim();
+    if let Some((label, cause)) = scope.and_then(|(label, start)| {
+        clean.get(start..).map(|tail| (label, tail))
+    }) {
+        let cause = cause.split(" (engine_bodies.rs").next().unwrap_or("").trim();
         return truncate_chars(
             &format!("{label}: {}", normalize_diagnostic(cause)),
             MAX_SIGNATURE_CHARS,
@@ -2389,30 +2509,29 @@ fn normalize_diagnostic(clean: &str) -> String {
 /// `, range: Range { ...` byte-offset noise from Blaze diagnostics so the root cause stays front and center.
 fn strip_blaze_diag_noise(s: &str) -> String {
     let mut cur = s;
-    if let Some(after_note) = cur.strip_prefix("note: `")
-        && let Some(idx) = after_note.find("`: body `")
+    if let Some((_, after_body)) = cur.strip_prefix("note: `")
+        .and_then(|note| note.split_once("`: body `"))
     {
-        let after_body = &after_note[idx + "`: body `".len()..];
-        if let Some(end_body) = after_body.find("`: ") {
-            cur = &after_body[end_body + "`: ".len()..];
+        if let Some((_, message)) = after_body.split_once("`: ") {
+            cur = message;
         }
     }
-    if let Some(range_pos) = cur.find(", range: Range {") {
-        cur = &cur[..range_pos];
+    if let Some((message, _)) = cur.split_once(", range: Range {") {
+        cur = message;
     }
     // Normalize `PTy(11)` / `PExpr(42)` / `PPat(7)` / `PStmt(3)` / `ItemKey(123)` node numbers.
     let mut out = String::with_capacity(cur.len());
     let bytes = cur.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while let Some(rest) = cur.get(i..) {
         let mut matched = false;
         for tag in [
             "PTy(", "PExpr(", "PPat(", "PStmt(", "PItem(", "Local(", "Block(", "ItemKey(", "DefId(",
         ] {
-            if cur[i..].starts_with(tag) {
+            if rest.starts_with(tag) {
                 let num_start = i + tag.len();
                 let mut num_end = num_start;
-                while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                while bytes.get(num_end).is_some_and(u8::is_ascii_digit) {
                     num_end += 1;
                 }
                 if num_end > num_start && bytes.get(num_end) == Some(&b')') {
@@ -2425,7 +2544,7 @@ fn strip_blaze_diag_noise(s: &str) -> String {
             }
         }
         if !matched {
-            if let Some(ch) = cur[i..].chars().next() {
+            if let Some(ch) = rest.chars().next() {
                 out.push(ch);
                 i += ch.len_utf8();
             } else {
@@ -2437,37 +2556,28 @@ fn strip_blaze_diag_noise(s: &str) -> String {
 }
 
 fn normalize_panic_thread_name(s: &str) -> String {
-    let Some(start) = s.find("thread '") else {
+    let Some((prefix, thread)) = s.split_once("thread '") else {
         return s.to_owned();
     };
-    let after = start + "thread '".len();
-    let Some(rel_end) = s[after..].find("' panicked") else {
+    let Some((_, suffix)) = thread.split_once("' panicked") else {
         return s.to_owned();
     };
-    let end = after + rel_end;
-    let mut out = String::with_capacity(s.len());
-    out.push_str(&s[..after]);
-    out.push_str("<thread>");
-    out.push_str(&s[end..]);
-    out
+    format!("{prefix}thread '<thread>' panicked{suffix}")
 }
 
 fn normalize_token(tok: &str) -> String {
     let start = tok.trim_start_matches(['(', '[', '"', '\'', '=']);
-    let prefix = &tok[..tok.len() - start.len()];
+    let prefix = tok.strip_suffix(start).unwrap_or("");
     let trimmed = start.trim_end_matches([',', ';', ')', ']', ':', '"', '\'']);
-    let suffix = &start[trimmed.len()..];
+    let suffix = start.strip_prefix(trimmed).unwrap_or("");
     let absolute = (trimmed.starts_with('/') && trimmed.len() > 1)
         || matches!(trimmed.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
-    if let Some((file, location)) = trimmed.split_once(".rs:")
-        && !location.is_empty()
-        && location
-            .split(':')
-            .all(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if let Some((file, _)) = trimmed.split_once(".rs:").filter(|(_, location)| {
+        location.split(':').all(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    }) {
         let path = file.replace('\\', "/");
         if let Some(file_tail) =
-            path.find("crates/blaze-").map(|pos| &path[pos..]).filter(|file| file.contains("/src/"))
+            path.find("crates/blaze-").and_then(|pos| path.get(pos..)).filter(|file| file.contains("/src/"))
         {
             return format!("{prefix}{file_tail}.rs:<line>{suffix}");
         }
@@ -2479,27 +2589,28 @@ fn normalize_token(tok: &str) -> String {
     let mut location = trimmed.rsplitn(3, ':');
     if let (Some(column), Some(line), Some(label)) =
         (location.next(), location.next(), location.next())
-        && !column.is_empty()
-        && column.bytes().all(|b| b.is_ascii_digit())
-        && !line.is_empty()
-        && line.bytes().all(|b| b.is_ascii_digit())
     {
-        return format!("{prefix}{label}:<line>{suffix}");
+        if !column.is_empty() && column.bytes().all(|b| b.is_ascii_digit())
+            && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{prefix}{label}:<line>{suffix}");
+        }
     }
-    if trimmed.starts_with("0x")
-        && trimmed.len() >= 6
-        && trimmed[2..].bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if trimmed.strip_prefix("0x").is_some_and(|digits| {
+        digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
         return format!("{prefix}0x<hex>{suffix}");
     }
     if matches!(trimmed.len(), 32 | 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return format!("{prefix}<hash>{suffix}");
     }
-    if trimmed.match_indices(['@', '-']).any(|(i, _)| {
-        let (name, version) = trimmed.split_at(i);
+    if trimmed.match_indices(['@', '-']).any(|(i, sep)| {
+        let (Some(name), Some(version)) = (trimmed.get(..i), trimmed.get(i + sep.len()..)) else {
+            return false;
+        };
         !name.is_empty()
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            && version[1..].split_once('.').is_some_and(|(major, rest)| {
+            && version.split_once('.').is_some_and(|(major, rest)| {
                 !major.is_empty()
                     && major.bytes().all(|b| b.is_ascii_digit())
                     && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -2523,9 +2634,6 @@ fn normalize_signature(
 ) -> String {
     match status {
         Status::Ok => "ok".to_owned(),
-        Status::Timeout if is_fuel_exhaustion(&first_error.to_ascii_lowercase()) => {
-            "timeout: fuel exhausted".to_owned()
-        }
         Status::Timeout => format!("timeout: exceeded {timeout_secs}s"),
         Status::CrashSignal => {
             let norm = normalize_error_text(first_error);
@@ -2580,51 +2688,81 @@ struct SemVer {
 
 impl SemVer {
     fn parse(raw: &str) -> Option<SemVer> {
-        let no_build = raw.split_once('+').map_or(raw, |(a, _)| a);
+        let valid_identifiers = |text: &str, prerelease: bool| {
+            text.split('.').all(|id| {
+                !id.is_empty()
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !(prerelease && id.len() > 1 && id.starts_with('0')
+                        && id.bytes().all(|b| b.is_ascii_digit()))
+            })
+        };
+        let no_build = match raw.split_once('+') {
+            Some((version, build)) if valid_identifiers(build, false) => version,
+            Some(_) => return None,
+            None => raw,
+        };
         let (core, pre) = match no_build.split_once('-') {
-            Some((c, p)) if !p.is_empty() => (c, Some(p.to_owned())),
-            _ => (no_build, None),
+            Some((c, p)) if valid_identifiers(p, true) => (c, Some(p.to_owned())),
+            Some(_) => return None,
+            None => (no_build, None),
+        };
+        let number = |s: &str| {
+            if s.len() > 1 && s.starts_with('0') {
+                return None;
+            }
+            s.parse::<u64>().ok()
         };
         let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let major = number(parts.next()?)?;
+        let minor = number(parts.next()?)?;
+        let patch = number(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
         Some(SemVer { major, minor, patch, pre })
     }
 
-    fn cmp_tuple(&self) -> (u64, u64, u64, bool, &str) {
-        (self.major, self.minor, self.patch, self.pre.is_none(), self.pre.as_deref().unwrap_or(""))
-    }
-
     fn cmp_ver(&self, other: &SemVer) -> std::cmp::Ordering {
-        self.cmp_tuple().cmp(&other.cmp_tuple())
+        // Canonical numeric identifiers have no leading zeros. Compare by length
+        // then digits so even identifiers wider than u64 sort numerically.
+        fn key(id: &str) -> (bool, usize, &str) {
+            let numeric = id.bytes().all(|b| b.is_ascii_digit());
+            (!numeric, if numeric { id.len() } else { 0 }, id)
+        }
+        (self.major, self.minor, self.patch, self.pre.is_none())
+            .cmp(&(other.major, other.minor, other.patch, other.pre.is_none()))
+            .then_with(|| {
+                let a = self.pre.as_deref().unwrap_or("");
+                let b = other.pre.as_deref().unwrap_or("");
+                a.split('.').map(key).cmp(b.split('.').map(key))
+            })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_ver(other)
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 /// Evaluates whether `ver` satisfies one Cargo SemVer requirement string (e.g. `^1.2`, `>=0.4, <2`, `~1.0.3`, `*`).
 fn semver_matches(req: &str, ver: &SemVer) -> bool {
-    let trimmed = req.trim();
-    if trimmed.is_empty() || trimmed == "*" {
-        return ver.pre.is_none();
-    }
-    let mut allow_pre = false;
-    let parts: Vec<&str> = trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return ver.pre.is_none();
-    }
-    for part in &parts {
-        if part.contains('-') {
-            allow_pre = true;
-        }
-    }
-    if ver.pre.is_some() && !allow_pre {
-        return false;
-    }
-    parts.iter().all(|part| comparator_matches(part, ver))
+    // Range membership and prerelease admission apply to the entire conjunction.
+    let mut admitted = ver.pre.is_none();
+    req.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .all(|part| comparator_matches(part, ver, &mut admitted))
+        && admitted
 }
 
-fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
-    let s = raw.trim();
+fn comparator_matches(s: &str, ver: &SemVer, admitted: &mut bool) -> bool {
     if s == "*" {
         return true;
     }
@@ -2648,8 +2786,13 @@ fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
 
     let no_build = rest.split_once('+').map_or(rest, |(a, _)| a);
     let (core, pre) = match no_build.split_once('-') {
-        Some((c, p)) if !p.is_empty() => (c, Some(p.to_owned())),
-        _ => (no_build, None),
+        Some((core, _)) => {
+            let Some(target) = SemVer::parse(rest) else { return false };
+            *admitted |= (target.major, target.minor, target.patch)
+                == (ver.major, ver.minor, ver.patch);
+            (core, target.pre)
+        }
+        None => (no_build, None),
     };
     let nums: Vec<&str> = core.split('.').collect();
     let parse_num = |idx: usize| -> Option<u64> {
@@ -2657,23 +2800,41 @@ fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
         if tok == "*" || tok == "x" || tok == "X" { None } else { tok.parse::<u64>().ok() }
     };
     let Some(major) = parse_num(0) else {
-        return true;
+        return matches!(s, "*" | "x" | "X");
     };
+    if nums.len() > 3 || nums.iter().any(|part| {
+        !matches!(*part, "*" | "x" | "X") && part.parse::<u64>().is_err()
+    }) {
+        return false;
+    }
     let minor = parse_num(1);
     let patch = parse_num(2);
+    if minor.is_none() && patch.is_some() {
+        return false;
+    }
+    // Bare wildcard requirements constrain the specified prefix, unlike explicit caret ranges.
+    let op = if rest == s && nums.iter().any(|n| matches!(*n, "*" | "x" | "X")) {
+        "="
+    } else {
+        op
+    };
     let target = SemVer { major, minor: minor.unwrap_or(0), patch: patch.unwrap_or(0), pre };
 
     match op {
         ">=" => ver.cmp_ver(&target) != std::cmp::Ordering::Less,
-        ">" => ver.cmp_ver(&target) == std::cmp::Ordering::Greater,
+        ">" => match (minor, patch) {
+            (None, None | Some(_)) => ver.major > major,
+            (Some(m), None) => (ver.major, ver.minor) > (major, m),
+            (Some(_), Some(_)) => ver.cmp_ver(&target) == std::cmp::Ordering::Greater,
+        },
         "<=" => match (minor, patch) {
-            (None, _) => ver.major <= major,
+            (None, None | Some(_)) => ver.major <= major,
             (Some(m), None) => (ver.major, ver.minor) <= (major, m),
             (Some(_), Some(_)) => ver.cmp_ver(&target) != std::cmp::Ordering::Greater,
         },
         "<" => ver.cmp_ver(&target) == std::cmp::Ordering::Less,
         "=" => match (minor, patch) {
-            (None, _) => ver.major == major,
+            (None, None | Some(_)) => ver.major == major,
             (Some(m), None) => ver.major == major && ver.minor == m,
             (Some(_), Some(_)) => ver.cmp_ver(&target) == std::cmp::Ordering::Equal,
         },
@@ -2716,6 +2877,7 @@ struct IndexDep {
     /// Actual crates.io package name.
     package: String,
     req: String,
+    target: Option<String>,
     optional: bool,
     default_features: bool,
     features: Vec<String>,
@@ -2736,46 +2898,46 @@ struct IndexVersion {
 
 /// Computes the RFC 2789 crates.io sparse-index relative path for `crate_name`.
 fn sparse_index_relpath(crate_name: &str) -> String {
+    if !valid_crate_name(crate_name) {
+        fail(SCRIPT, &format!("invalid sparse index crate name {crate_name:?}"));
+    }
     let lower = crate_name.to_ascii_lowercase();
-    match lower.len() {
-        1 => format!("1/{lower}"),
-        2 => format!("2/{lower}"),
-        3 => format!("3/{}/{lower}", &lower[..1]),
-        _ => format!("{}/{}/{lower}", &lower[..2], &lower[2..4]),
+    match lower.as_bytes() {
+        [] => fail(SCRIPT, "empty sparse index crate name"),
+        [_] => format!("1/{lower}"),
+        [_, _] => format!("2/{lower}"),
+        [a, _, _] => format!("3/{}/{lower}", char::from(*a)),
+        [a, b, c, d, ..] => format!(
+            "{}{}/{}{}/{lower}", char::from(*a), char::from(*b), char::from(*c), char::from(*d)
+        ),
     }
 }
 
-fn parse_sparse_index_ndjson(text: &str) -> Vec<IndexVersion> {
+fn parse_sparse_index_ndjson(text: &str, expected: &str) -> Result<Vec<IndexVersion>, String> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Some(obj) = json::parse(trimmed).ok().and_then(Value::into_map) else {
-            continue;
-        };
-        let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(vers) = obj.get("vers").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(semver) = SemVer::parse(vers) else {
-            continue;
-        };
+        let invalid = |field: &str| format!("sparse index {expected} line {}: invalid {field}", index + 1);
+        let obj = json::parse(trimmed)
+            .map_err(|e| invalid(&format!("JSON: {e}")))?
+            .into_map().ok_or_else(|| invalid("record"))?;
+        let name = obj.get("name").and_then(Value::as_str)
+            .filter(|s| s.eq_ignore_ascii_case(expected)).ok_or_else(|| invalid("name"))?;
+        let vers = obj.get("vers").and_then(Value::as_str)
+            .filter(|s| valid_registry_token(s)).ok_or_else(|| invalid("vers"))?;
+        let semver = SemVer::parse(vers).ok_or_else(|| invalid("semver"))?;
         let cksum = obj.get("cksum").and_then(Value::as_str).unwrap_or("").to_owned();
         let yanked = obj.get("yanked").and_then(Value::as_bool).unwrap_or(false);
 
         let mut deps = Vec::new();
         if let Some(dep_list) = obj.get("deps").and_then(Value::as_list) {
             for dep_val in dep_list {
-                let Some(dm) = dep_val.as_map() else {
-                    continue;
-                };
-                let Some(alias) = dm.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
+                let dm = dep_val.as_map().ok_or_else(|| invalid("dependency"))?;
+                let alias = dm.get("name").and_then(Value::as_str)
+                    .ok_or_else(|| invalid("dependency name"))?;
                 let package = dm
                     .get("package")
                     .and_then(Value::as_str)
@@ -2783,6 +2945,7 @@ fn parse_sparse_index_ndjson(text: &str) -> Vec<IndexVersion> {
                     .unwrap_or(alias)
                     .to_owned();
                 let req = dm.get("req").and_then(Value::as_str).unwrap_or("*").to_owned();
+                let target = dm.get("target").and_then(Value::as_str).map(str::to_owned);
                 let optional = dm.get("optional").and_then(Value::as_bool).unwrap_or(false);
                 let default_features =
                     dm.get("default_features").and_then(Value::as_bool).unwrap_or(true);
@@ -2799,6 +2962,7 @@ fn parse_sparse_index_ndjson(text: &str) -> Vec<IndexVersion> {
                     alias: alias.to_owned(),
                     package,
                     req,
+                    target,
                     optional,
                     default_features,
                     features,
@@ -2833,7 +2997,7 @@ fn parse_sparse_index_ndjson(text: &str) -> Vec<IndexVersion> {
             features,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Thread-safe on-tmpfs cache for crates.io sparse-index metadata.
@@ -2849,16 +3013,22 @@ impl SparseIndexCache {
     }
 
     fn get(&self, crate_name: &str) -> Result<Vec<IndexVersion>, String> {
+        if !valid_crate_name(crate_name) {
+            return Err(format!("invalid sparse index crate name {crate_name:?}"));
+        }
         let lower = crate_name.to_ascii_lowercase();
         {
-            let guard = self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = self.mem.lock()
+                .map_err(|e| format!("read sparse index cache for {crate_name}: {e}"))?;
             if let Some(cached) = guard.get(&lower) {
                 return Ok(cached.clone());
             }
         }
 
         let cache_file = self.dir.join(format!("{lower}.ndjson"));
-        let text = if cache_file.is_file() {
+        let cached = cache_file.try_exists()
+            .map_err(|e| format!("inspect {}: {e}", cache_file.display()))?;
+        let text = if cached {
             std::fs::read_to_string(&cache_file).map_err(|e| {
                 format!("failed to read sparse index cache {}: {e}", cache_file.display())
             })?
@@ -2881,27 +3051,19 @@ impl SparseIndexCache {
                     ran.err().trim()
                 ));
             }
-            let body = ran.out();
-            // Atomic temp+rename write into tmpfs cache so concurrent workers never read partial files.
-            let tmp_name =
-                format!("{lower}.{}.{:?}.tmp", std::process::id(), std::thread::current().id());
-            let tmp_path = self.dir.join(tmp_name.replace(['(', ')', ' '], "_"));
-            if std::fs::write(&tmp_path, &body).is_ok()
-                && std::fs::rename(&tmp_path, &cache_file).is_err()
-                && tmp_path.exists()
-                && std::fs::remove_file(&tmp_path).is_err()
-            {
-                // Best-effort cleanup of stale tmp file.
-            }
-            body
+            ran.out()
         };
 
-        let parsed = parse_sparse_index_ndjson(&text);
+        let parsed = parse_sparse_index_ndjson(&text, crate_name)?;
         if parsed.is_empty() {
             return Err(format!("sparse index returned no valid versions for `{crate_name}`"));
         }
+        if !cached {
+            publish_cache(&cache_file, &text)?;
+        }
         {
-            let mut guard = self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.mem.lock()
+                .map_err(|e| format!("update sparse index cache for {crate_name}: {e}"))?;
             guard.insert(lower, parsed.clone());
         }
         Ok(parsed)
@@ -3153,8 +3315,8 @@ fn extract_toml_path_value(trimmed_line: &str) -> Option<String> {
     let rest = rest.trim_start();
     let rest = rest.strip_prefix('=')?.trim_start();
     let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let value = rest[..end].trim();
+    let (path, _) = rest.split_once('"')?;
+    let value = path.trim();
     if value.is_empty() {
         None
     } else {
@@ -3168,7 +3330,7 @@ fn extract_toml_path_value(trimmed_line: &str) -> Option<String> {
 /// and records any explicit `path = "..."` entries from stripped target sections so those files
 /// can also be removed from the temporary check workspace (preventing ownerless-body failures).
 fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> StrippedManifest {
-    let mut out = String::with_capacity(toml_text.len() + 64);
+    let mut out = String::with_capacity(toml_text.len());
     let mut extra_paths = Vec::new();
     let mut skip_section = false;
     let mut skip_is_extra_target = false;
@@ -3211,10 +3373,8 @@ fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> StrippedManifest {
                 || inner.contains(".dev-dependencies.");
         }
         if skip_section {
-            if skip_is_extra_target
-                && let Some(p) = extract_toml_path_value(trimmed)
-            {
-                extra_paths.push(p);
+            if skip_is_extra_target {
+                extra_paths.extend(extract_toml_path_value(trimmed));
             }
             continue;
         }
@@ -3252,12 +3412,10 @@ fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> StrippedManifest {
 /// Removes `tests/`, `benches/`, `examples/`, and any explicit non-`src/` extra target files from
 /// a temporary unpacked crate workspace during `--kind check` so `blaze check` never flags stripped
 /// test/bench/example targets as ownerless bodies (`EXIT=3`).
-fn remove_extra_target_files_for_check(unpacked: &Path, extra_paths: &[String]) {
+fn remove_extra_target_files_for_check(unpacked: &Path, extra_paths: &[String]) -> Result<(), String> {
     for dir_name in ["tests", "benches", "examples"] {
         let dir = unpacked.join(dir_name);
-        if dir.exists() && remove_tree_writable(&dir).is_err() {
-            // Best-effort cleanup of stripped extra target directories.
-        }
+        remove_tree_writable(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
     }
     for rel in extra_paths {
         let p = Path::new(rel);
@@ -3283,11 +3441,24 @@ fn remove_extra_target_files_for_check(unpacked: &Path, extra_paths: &[String]) 
         if !safe || first_comp.is_none() || first_comp == Some(std::ffi::OsStr::new("src")) {
             continue;
         }
-        let target = unpacked.join(p);
-        if target.is_file() && std::fs::remove_file(&target).is_err() {
-            // Best-effort cleanup of explicit extra target file.
+        // A lexically relative manifest path can still cross an archive symlink.
+        let mut target = unpacked.to_path_buf();
+        for component in p.components() {
+            target.push(component);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_symlink() => {
+                    return Err(format!("refusing symlink in extra target {}", target.display()));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(format!("stat {}: {e}", target.display())),
+            }
+        }
+        if target.is_file() {
+            std::fs::remove_file(&target).map_err(|e| format!("remove {}: {e}", target.display()))?;
         }
     }
+    Ok(())
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -3299,7 +3470,7 @@ fn is_ident_continue(b: u8) -> bool {
 }
 
 fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i] != b'\n' {
+    while bytes.get(i).is_some_and(|&b| b != b'\n') {
         i += 1;
     }
     i
@@ -3308,28 +3479,29 @@ fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
 fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 2;
     let mut depth = 1usize;
-    while i + 1 < bytes.len() && depth > 0 {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+    while depth > 0 {
+        let Some(pair) = bytes.get(i..i + 2) else { return bytes.len() };
+        if pair == b"/*" {
             depth += 1;
             i += 2;
-        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+        } else if pair == b"*/" {
             depth -= 1;
             i += 2;
         } else {
             i += 1;
         }
     }
-    if depth > 0 { bytes.len() } else { i }
+    i
 }
 
 fn skip_quoted_string(bytes: &[u8], quote_pos: usize) -> usize {
     let mut i = quote_pos + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'\\' {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        if bytes[i] == b'"' {
+        if byte == b'"' {
             return i + 1;
         }
         i += 1;
@@ -3357,8 +3529,8 @@ fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     j += 1;
-    while j < bytes.len() {
-        if bytes[j] == b'"' {
+    while let Some(&byte) = bytes.get(j) {
+        if byte == b'"' {
             let mut k = j + 1;
             let mut matched = 0usize;
             while matched < hashes && bytes.get(k) == Some(&b'#') {
@@ -3383,7 +3555,7 @@ fn try_skip_char_literal(src: &str, quote_pos: usize) -> Option<usize> {
             return None;
         }
         i += 1;
-        while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+        while bytes.get(i).is_some_and(|&b| b != b'\'' && b != b'\n') {
             i += 1;
         }
         if bytes.get(i) == Some(&b'\'') {
@@ -3394,7 +3566,7 @@ fn try_skip_char_literal(src: &str, quote_pos: usize) -> Option<usize> {
     if next == b'\'' || next == b'\n' {
         return None;
     }
-    let ch = src[quote_pos + 1..].chars().next()?;
+    let ch = src.get(quote_pos + 1..)?.chars().next()?;
     let end = quote_pos + 1 + ch.len_utf8();
     if bytes.get(end) == Some(&b'\'') {
         Some(end + 1)
@@ -3416,7 +3588,7 @@ fn try_skip_non_code(src: &str, pos: usize) -> Option<usize> {
     if b == b'"' {
         return Some(skip_quoted_string(bytes, pos));
     }
-    let prev_ident = pos > 0 && is_ident_continue(bytes[pos - 1]);
+    let prev_ident = pos.checked_sub(1).and_then(|p| bytes.get(p)).copied().is_some_and(is_ident_continue);
     if !prev_ident {
         if let Some(end) = try_skip_raw_string(bytes, pos) {
             return Some(end);
@@ -3424,28 +3596,23 @@ fn try_skip_non_code(src: &str, pos: usize) -> Option<usize> {
         if matches!(b, b'b' | b'c') && bytes.get(pos + 1) == Some(&b'"') {
             return Some(skip_quoted_string(bytes, pos + 1));
         }
-        if b == b'b'
-            && bytes.get(pos + 1) == Some(&b'\'')
-            && let Some(end) = try_skip_char_literal(src, pos + 1)
-        {
-            return Some(end);
+        if b == b'b' && bytes.get(pos + 1) == Some(&b'\'') {
+            return try_skip_char_literal(src, pos + 1);
         }
     }
-    if b == b'\''
-        && let Some(end) = try_skip_char_literal(src, pos)
-    {
-        return Some(end);
+    if b == b'\'' {
+        return try_skip_char_literal(src, pos);
     }
     None
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
+    while let Some(&byte) = bytes.get(i) {
+        if byte.is_ascii_whitespace() {
             i += 1;
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i = skip_line_comment(bytes, i + 2);
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i = skip_block_comment(bytes, i);
         } else {
             break;
@@ -3461,14 +3628,14 @@ fn find_matching_delim(src: &str, open_pos: usize, open: u8, close: u8) -> Optio
     }
     let mut depth = 1usize;
     let mut i = open_pos + 1;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(next) = try_skip_non_code(src, i) {
             i = next;
             continue;
         }
-        if bytes[i] == open {
+        if byte == open {
             depth += 1;
-        } else if bytes[i] == close {
+        } else if byte == close {
             depth -= 1;
             if depth == 0 {
                 return Some(i);
@@ -3481,7 +3648,7 @@ fn find_matching_delim(src: &str, open_pos: usize, open: u8, close: u8) -> Optio
 
 fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
-    while i < bytes.len() && is_ident_continue(bytes[i]) {
+    while bytes.get(i).copied().is_some_and(is_ident_continue) {
         i += 1;
     }
     i
@@ -3494,43 +3661,50 @@ fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
 /// while `Names`/`Expand` evaluate it to `false` in both `Target::Lib` and `Target::TestLib`.
 const DISABLED_TEST_CFG_ATOM: &str = "feature = \"__blaze_corpus_disabled_test\"";
 
+/// The scanner uses byte offsets. Validate both ends before copying a token as UTF-8.
+fn cfg_span(src: &str, span: std::ops::Range<usize>) -> &str {
+    src.get(span.clone()).unwrap_or_else(|| {
+        fail(SCRIPT, &format!("invalid cfg rewrite span {span:?} in {} bytes", src.len()))
+    })
+}
+
 /// Rewrites bare `test` cfg predicate atoms to [`DISABLED_TEST_CFG_ATOM`] inside a `cfg(...)` /
 /// `cfg!(...)` predicate, preserving comments, string literals, `feature = "test"`, `test_debug`,
 /// `foo::test`, and `$test`.
 fn rewrite_cfg_predicate(pred: &str) -> String {
     let bytes = pred.as_bytes();
-    let mut out = String::with_capacity(pred.len() + 32);
+    let mut out = String::with_capacity(pred.len());
     let mut i = 0usize;
     let mut prev_sig: Option<u8> = None;
 
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(end) = try_skip_non_code(pred, i) {
-            out.push_str(&pred[i..end]);
-            if !bytes[i].is_ascii_whitespace() && !(bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(&b'/' | &b'*'))) {
+            out.push_str(cfg_span(pred, i..end));
+            if !byte.is_ascii_whitespace() && !(byte == b'/' && matches!(bytes.get(i + 1), Some(&b'/' | &b'*'))) {
                 prev_sig = Some(b'"');
             }
             i = end;
             continue;
         }
-        if bytes[i].is_ascii_whitespace() {
-            out.push(char::from(bytes[i]));
+        if byte.is_ascii_whitespace() {
+            out.push(char::from(byte));
             i += 1;
             continue;
         }
         // Preserve raw identifiers like `r#test` verbatim.
-        if bytes[i] == b'r'
+        if byte == b'r'
             && bytes.get(i + 1) == Some(&b'#')
             && bytes.get(i + 2).is_some_and(|&b| is_ident_start(b))
         {
             let end = scan_ident_end(bytes, i + 2);
-            out.push_str(&pred[i..end]);
+            out.push_str(cfg_span(pred, i..end));
             prev_sig = Some(b'a');
             i = end;
             continue;
         }
-        if is_ident_start(bytes[i]) {
+        if is_ident_start(byte) {
             let end = scan_ident_end(bytes, i);
-            let ident = &pred[i..end];
+            let ident = cfg_span(pred, i..end);
             if ident == "test"
                 && !matches!(prev_sig, Some(b':' | b'=' | b'$' | b'.'))
             {
@@ -3548,10 +3722,10 @@ fn rewrite_cfg_predicate(pred: &str) -> String {
             i = end;
             continue;
         }
-        if let Some(ch) = pred[i..].chars().next() {
+        if let Some(ch) = cfg_span(pred, i..pred.len()).chars().next() {
             out.push(ch);
             if ch.is_ascii() {
-                prev_sig = Some(bytes[i]);
+                prev_sig = Some(byte);
             }
             i += ch.len_utf8();
         } else {
@@ -3561,24 +3735,22 @@ fn rewrite_cfg_predicate(pred: &str) -> String {
     out
 }
 
-/// Rewrites `cfg_attr(<pred>, <attr...>)` inner arguments: rewrites `<pred>` via
-/// [`rewrite_cfg_predicate`], and also disables nested `cfg(...)`, `cfg_attr(...)`, or bare `test`
-/// in `<attr...>` (e.g. `#[cfg_attr(not(target_arch = "wasm32"), test)]`).
-fn rewrite_cfg_attr_inner(inner: &str) -> String {
+/// Split only at top-level ASCII commas, preserving whitespace and empty arguments.
+fn cfg_attr_parts(inner: &str) -> Vec<&str> {
     let bytes = inner.as_bytes();
-    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut parts = Vec::new();
     let mut seg_start = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
     let mut i = 0usize;
 
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(end) = try_skip_non_code(inner, i) {
             i = end;
             continue;
         }
-        match bytes[i] {
+        match byte {
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
             b'[' => bracket += 1,
@@ -3586,69 +3758,75 @@ fn rewrite_cfg_attr_inner(inner: &str) -> String {
             b'{' => brace += 1,
             b'}' => brace = brace.saturating_sub(1),
             b',' if paren == 0 && bracket == 0 && brace == 0 => {
-                parts.push((seg_start, i));
+                parts.push(cfg_span(inner, seg_start..i));
                 seg_start = i + 1;
             }
             _ => {}
         }
         i += 1;
     }
-    parts.push((seg_start, bytes.len()));
-
-    let mut out = String::with_capacity(inner.len() + 16);
-    for (idx, &(s, e)) in parts.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let slice = &inner[s..e];
-        if idx == 0 {
-            out.push_str(&rewrite_cfg_predicate(slice));
-        } else {
-            out.push_str(&rewrite_nested_attr_item(slice));
-        }
-    }
-    out
+    parts.push(cfg_span(inner, seg_start..inner.len()));
+    parts
 }
 
-fn rewrite_nested_attr_item(item: &str) -> String {
-    let bytes = item.as_bytes();
-    let start = skip_ws_and_comments(bytes, 0);
-    if start >= bytes.len() || !is_ident_start(bytes[start]) {
-        return item.to_owned();
+/// Rewrite nested `cfg_attr` arguments without growing the call stack with source depth.
+fn rewrite_cfg_attr_inner(inner: &str) -> String {
+    enum Piece<'a> {
+        Args(&'a str),
+        Attribute(&'a str),
+        Literal(&'a str),
     }
-    let ident_end = scan_ident_end(bytes, start);
-    let ident = &item[start..ident_end];
-    let after_ident = skip_ws_and_comments(bytes, ident_end);
-
-    if ident == "test" && after_ident >= bytes.len() {
-        let mut out = String::with_capacity(item.len() + DISABLED_TEST_CFG_ATOM.len() + 8);
-        out.push_str(&item[..start]);
-        out.push_str("cfg(");
-        out.push_str(DISABLED_TEST_CFG_ATOM);
-        out.push(')');
-        out.push_str(&item[ident_end..]);
-        return out;
-    }
-    if matches!(ident, "cfg" | "cfg_attr")
-        && bytes.get(after_ident) == Some(&b'(')
-        && let Some(close) = find_matching_delim(item, after_ident, b'(', b')')
-    {
-        let tail = skip_ws_and_comments(bytes, close + 1);
-        if tail >= bytes.len() {
-            let arg_inner = &item[after_ident + 1..close];
-            let rewritten = if ident == "cfg" {
-                rewrite_cfg_predicate(arg_inner)
-            } else {
-                rewrite_cfg_attr_inner(arg_inner)
-            };
-            let mut out = String::with_capacity(item.len() + 16);
-            out.push_str(&item[..after_ident + 1]);
-            out.push_str(&rewritten);
-            out.push_str(&item[close..]);
-            return out;
+    let mut out = String::with_capacity(inner.len());
+    let mut pending = vec![Piece::Args(inner)];
+    while let Some(piece) = pending.pop() {
+        let item = match piece {
+            Piece::Literal(text) => {
+                out.push_str(text);
+                continue;
+            }
+            Piece::Args(args) => {
+                let mut parts = cfg_attr_parts(args).into_iter();
+                if let Some(predicate) = parts.next() {
+                    out.push_str(&rewrite_cfg_predicate(predicate));
+                }
+                pending.extend(parts.rev().map(Piece::Attribute));
+                continue;
+            }
+            Piece::Attribute(item) => item,
+        };
+        out.push(',');
+        let bytes = item.as_bytes();
+        let start = skip_ws_and_comments(bytes, 0);
+        let ident_end = scan_ident_end(bytes, start);
+        let ident = cfg_span(item, start..ident_end);
+        let after_ident = skip_ws_and_comments(bytes, ident_end);
+        if ident == "test" && after_ident == bytes.len() {
+            out.push_str(cfg_span(item, 0..start));
+            out.push_str("cfg(");
+            out.push_str(DISABLED_TEST_CFG_ATOM);
+            out.push(')');
+            out.push_str(cfg_span(item, ident_end..item.len()));
+            continue;
         }
+        if matches!(ident, "cfg" | "cfg_attr") {
+            let close = find_matching_delim(item, after_ident, b'(', b')');
+            if let Some(end) = close.filter(|&pos| {
+                skip_ws_and_comments(bytes, pos + 1) == bytes.len()
+            }) {
+                out.push_str(cfg_span(item, 0..after_ident + 1));
+                pending.push(Piece::Literal(cfg_span(item, end..item.len())));
+                let args = cfg_span(item, after_ident + 1..end);
+                if ident == "cfg" {
+                    out.push_str(&rewrite_cfg_predicate(args));
+                } else {
+                    pending.push(Piece::Args(args));
+                }
+                continue;
+            }
+        }
+        out.push_str(item);
     }
-    item.to_owned()
+    out
 }
 
 /// Token-aware rewriter that disables `cfg(test)` predicates (`#[cfg(...)]`, `#![cfg(...)]`,
@@ -3661,44 +3839,42 @@ fn rewrite_nested_attr_item(item: &str) -> String {
 /// keeps 100% of real library/binary bodies checked while eliminating false dev-dep failures.
 fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
     let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len() + 32);
+    let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
 
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(end) = try_skip_non_code(src, i) {
-            out.push_str(&src[i..end]);
+            out.push_str(cfg_span(src, i..end));
             i = end;
             continue;
         }
 
         // Preserve raw identifiers (`r#cfg`, `r#test`) verbatim.
-        if bytes[i] == b'r'
+        if byte == b'r'
             && bytes.get(i + 1) == Some(&b'#')
             && bytes.get(i + 2).is_some_and(|&b| is_ident_start(b))
         {
             let end = scan_ident_end(bytes, i + 2);
-            out.push_str(&src[i..end]);
+            out.push_str(cfg_span(src, i..end));
             i = end;
             continue;
         }
 
         // Handle attributes `#[...]` and `#![...]`.
-        if bytes[i] == b'#' {
+        if byte == b'#' {
             let mut j = i + 1;
             let is_inner = bytes.get(j) == Some(&b'!');
             if is_inner {
                 j += 1;
             }
             j = skip_ws_and_comments(bytes, j);
-            if bytes.get(j) == Some(&b'[')
-                && let Some(close_bracket) = find_matching_delim(src, j, b'[', b']')
-            {
-                let attr_inner = &src[j + 1..close_bracket];
+            if let Some(close_bracket) = find_matching_delim(src, j, b'[', b']') {
+                let attr_inner = cfg_span(src, j + 1..close_bracket);
                 let inner_bytes = attr_inner.as_bytes();
                 let name_start = skip_ws_and_comments(inner_bytes, 0);
-                if name_start < inner_bytes.len() && is_ident_start(inner_bytes[name_start]) {
+                if inner_bytes.get(name_start).copied().is_some_and(is_ident_start) {
                     let name_end = scan_ident_end(inner_bytes, name_start);
-                    let name = &attr_inner[name_start..name_end];
+                    let name = cfg_span(attr_inner, name_start..name_end);
                     let after_name = skip_ws_and_comments(inner_bytes, name_end);
 
                     if !is_inner && name == "test" && after_name >= inner_bytes.len() {
@@ -3708,37 +3884,39 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
                         i = close_bracket + 1;
                         continue;
                     }
-                    if matches!(name, "cfg" | "cfg_attr")
-                        && inner_bytes.get(after_name) == Some(&b'(')
-                        && let Some(close_paren) =
-                            find_matching_delim(attr_inner, after_name, b'(', b')')
-                        && skip_ws_and_comments(inner_bytes, close_paren + 1) >= inner_bytes.len()
-                    {
-                        let arg_inner = &attr_inner[after_name + 1..close_paren];
+                    let close = match name {
+                        "cfg" | "cfg_attr" => find_matching_delim(attr_inner, after_name, b'(', b')'),
+                        _ => None,
+                    };
+                    if let Some(close_paren) = close.filter(|&pos| {
+                        skip_ws_and_comments(inner_bytes, pos + 1) >= inner_bytes.len()
+                    }) {
+                        let arg_inner = cfg_span(attr_inner, after_name + 1..close_paren);
                         let rewritten = if name == "cfg" {
                             rewrite_cfg_predicate(arg_inner)
                         } else {
                             rewrite_cfg_attr_inner(arg_inner)
                         };
-                        out.push_str(&src[i..j + 1 + after_name + 1]);
+                        out.push_str(cfg_span(src, i..j + 1 + after_name + 1));
                         out.push_str(&rewritten);
-                        out.push_str(&attr_inner[close_paren..]);
+                        out.push_str(cfg_span(attr_inner, close_paren..attr_inner.len()));
                         out.push(']');
                         i = close_bracket + 1;
                         continue;
                     }
                 }
-                out.push_str(&src[i..=close_bracket]);
+                out.push_str(cfg_span(src, i..close_bracket + 1));
                 i = close_bracket + 1;
                 continue;
             }
         }
 
         // Handle `cfg!(...)` / `cfg![...]` / `cfg!{...}` macro expressions.
-        if bytes[i] == b'c'
-            && src[i..].starts_with("cfg")
-            && (i == 0 || (!is_ident_continue(bytes[i - 1]) && bytes[i - 1] != b'.'))
-            && bytes.get(i + 3).is_none_or(|&b| !is_ident_continue(b))
+        if byte == b'c'
+            && bytes.get(i..i + 3) == Some(b"cfg".as_slice())
+            && !i.checked_sub(1).and_then(|p| bytes.get(p))
+                .is_some_and(|&b| is_ident_continue(b) || b == b'.')
+            && bytes.get(i + 3).map_or(true, |&b| !is_ident_continue(b))
         {
             let bang_pos = skip_ws_and_comments(bytes, i + 3);
             if bytes.get(bang_pos) == Some(&b'!') {
@@ -3747,23 +3925,23 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
                     Some(b'(') => Some((b'(', b')')),
                     Some(b'[') => Some((b'[', b']')),
                     Some(b'{') => Some((b'{', b'}')),
-                    _ => None,
+                    Some(_) | None => None,
                 };
-                if let Some((open, close)) = delims
-                    && let Some(close_pos) = find_matching_delim(src, delim_pos, open, close)
-                {
-                    let pred = &src[delim_pos + 1..close_pos];
+                if let Some(close_pos) = delims.and_then(|(open, close)| {
+                    find_matching_delim(src, delim_pos, open, close)
+                }) {
+                    let pred = cfg_span(src, delim_pos + 1..close_pos);
                     let rewritten = rewrite_cfg_predicate(pred);
-                    out.push_str(&src[i..delim_pos + 1]);
+                    out.push_str(cfg_span(src, i..delim_pos + 1));
                     out.push_str(&rewritten);
-                    out.push(char::from(close));
+                    out.push_str(cfg_span(src, close_pos..close_pos + 1));
                     i = close_pos + 1;
                     continue;
                 }
             }
         }
 
-        if let Some(ch) = src[i..].chars().next() {
+        if let Some(ch) = cfg_span(src, i..src.len()).chars().next() {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -3796,9 +3974,8 @@ fn neutralize_cfg_test_in_tree(root: &Path) -> Result<(), String> {
             } else if meta.is_file()
                 && path.extension().and_then(|e| e.to_str()) == Some("rs")
             {
-                let Ok(orig) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
+                let orig = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
                 let rewritten = neutralize_cfg_test_in_rust_source(&orig);
                 if rewritten != orig {
                     std::fs::write(&path, rewritten).map_err(|e| {
@@ -3855,7 +4032,10 @@ fn prepare_crate_workspace(
             Ok(work_dir.to_path_buf())
         }
         Mode::Unpack | Mode::Auto => {
-            let mirrored = mirror_dir.and_then(|dir| mirror::find_tarball(dir, &spec.name, &spec.version));
+            let mirrored = match mirror_dir {
+                Some(dir) => mirror::find_tarball(dir, &spec.name, &spec.version)?,
+                None => None,
+            };
             let tarball_path = match mirrored.as_ref().or(spec.tarball.as_ref()) {
                 Some(cached) => std::path::absolute(cached)
                     .map_err(|e| format!("resolve cached tarball {}: {e}", cached.display()))?,
@@ -3914,23 +4094,35 @@ fn prepare_crate_workspace(
             }
             let unpacked = work_dir.join(format!("{}-{}", spec.name, spec.version));
             let manifest_path = unpacked.join("Cargo.toml");
+            let lock_path = unpacked.join("Cargo.lock");
+            for path in [&unpacked, &manifest_path, &lock_path] {
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) if path == &unpacked && meta.is_dir() => {}
+                    Ok(meta) if path != &unpacked && meta.is_file() => {}
+                    Ok(_) => {
+                        return Err(format!("unexpected unpacked file type at {}", path.display()));
+                    }
+                    Err(e) if path == &lock_path && e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("stat {}: {e}", path.display())),
+                }
+            }
             if !manifest_path.is_file() {
                 return Err(format!(
                     "unpacked tarball missing Cargo.toml at {}",
                     unpacked.display()
                 ));
             }
-            if kind == Kind::Check {
+            if kind != Kind::Test {
                 let raw_toml = std::fs::read_to_string(&manifest_path)
                     .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
                 let stripped = strip_dev_and_extra_targets_from_toml(&raw_toml);
                 std::fs::write(&manifest_path, &stripped.manifest)
                     .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
-                remove_extra_target_files_for_check(&unpacked, &stripped.extra_paths);
+                remove_extra_target_files_for_check(&unpacked, &stripped.extra_paths)?;
                 neutralize_cfg_test_in_tree(&unpacked)?;
             }
             let lock = resolve_cargo_lock(spec, kind == Kind::Test, None, index)?;
-            std::fs::write(unpacked.join("Cargo.lock"), lock)
+            std::fs::write(lock_path, lock)
                 .map_err(|e| format!("failed to write Cargo.lock: {e}"))?;
             Ok(unpacked)
         }
@@ -3968,7 +4160,8 @@ fn run_corpus_git(
             read_text_lossy(&stdout).map_err(|e| format!("read {}: {e}", stdout.display()))
         }
         Ok(Ended::Exited(m)) => {
-            let detail = read_text_lossy(&stderr).unwrap_or_default();
+            let detail = read_text_lossy(&stderr)
+                .unwrap_or_else(|e| format!("read {}: {e}", stderr.display()));
             Err(format!(
                 "git {} in {} exited {}: {}",
                 args.join(" "),
@@ -3983,10 +4176,10 @@ fn run_corpus_git(
         Err(e) => Err(e),
     };
     for path in [stdout, stderr] {
-        if let Err(e) = std::fs::remove_file(&path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            write_stderr(&format!("{SCRIPT}: warning: remove {}: {e}\n", path.display()));
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                write_stderr(&format!("{SCRIPT}: warning: remove {}: {e}\n", path.display()));
+            }
         }
     }
     result
@@ -4167,21 +4360,27 @@ fn load_rustc_suites(
             checkout.join("fixed")
         };
         let paths = discover_rustc_inputs(&directory, prefix == "rustc-perf")?;
-        let tests = paths.into_iter().filter_map(|path| {
-            let relative = path.strip_prefix(&directory).ok()?.to_str()?;
+        let mut remaining = args.limit.unwrap_or(default_limit);
+        for path in paths {
+            if remaining == 0 {
+                break;
+            }
+            let relative = path.strip_prefix(&directory)
+                .map_err(|e| format!("strip {} from {}: {e}", directory.display(), path.display()))?
+                .to_str().ok_or_else(|| format!("non-UTF-8 suite path: {path:?}"))?;
             let name = format!("{prefix}/{relative}");
             if !args.selects(&name, &revision) {
-                return None;
+                continue;
             }
-            Some(CrateSpec {
+            specs.push(CrateSpec {
                 name,
                 version: revision.clone(),
                 tarball: None,
                 project: Some(project(path)),
                 estimated_weight: weight,
-            })
-        });
-        specs.extend(tests.take(args.limit.unwrap_or(default_limit)));
+            });
+            remaining -= 1;
+        }
     }
     Ok(specs)
 }
@@ -4302,9 +4501,14 @@ fn evaluate_ui_outcome(directives: &UiDirectives, ended: Ended, combined: &str) 
     }
     let first_error = extract_first_error(combined);
     let (status, code) = classify_status(ended, combined, &first_error);
-    match (directives.expect_pass, status) {
-        (false, Status::Ok) => (Status::CompileErr, code),
-        (false, Status::CompileErr) => {
+    if directives.expect_pass
+        || (status == Status::CompileErr && fuel_failure(&strip_ansi(combined).to_ascii_lowercase(), code))
+    {
+        return (status, code);
+    }
+    match status {
+        Status::Ok => (Status::CompileErr, code),
+        Status::CompileErr => {
             let output = strip_ansi(combined);
             if directives.error_patterns.iter().all(|pattern| output.contains(pattern)) {
                 (Status::Ok, code)
@@ -4312,13 +4516,17 @@ fn evaluate_ui_outcome(directives: &UiDirectives, ended: Ended, combined: &str) 
                 (status, code)
             }
         }
-        _ => (status, code),
+        Status::CrashSignal | Status::Timeout | Status::FetchErr | Status::SkippedPlatform => {
+            (status, code)
+        }
     }
 }
 
 fn evaluate_glacier_outcome(ended: Ended, combined: &str, first_error: &str) -> (Status, i32) {
     let (status, code) = classify_status(ended, combined, first_error);
-    if matches!(status, Status::CompileErr | Status::SkippedPlatform) {
+    if matches!(status, Status::CompileErr | Status::SkippedPlatform)
+        && !is_fuel_exhaustion(&first_error.to_ascii_lowercase())
+    {
         (Status::Ok, code)
     } else {
         (status, code)
@@ -4348,7 +4556,8 @@ fn rustc_suites_selftest() {
     );
     expect(
         SCRIPT,
-        evaluate_ui_outcome(&fail, ended(0), "") == (Status::CompileErr, 0),
+        evaluate_ui_outcome(&fail, ended(0), "") == (Status::CompileErr, 0)
+            && evaluate_ui_outcome(&fail, ended(0), "out of fuel") == (Status::CompileErr, 0),
         "UI unexpected pass",
     );
     let skipped = parse_ui_directives("//@ check-pass\n//@ aux-build: helper.rs");
@@ -4388,6 +4597,12 @@ fn rustc_suites_selftest() {
         SCRIPT,
         evaluate_glacier_outcome(ended(-1), "", "") == (Status::CrashSignal, -1),
         "Glacier reports signaled processes as failures",
+    );
+    let fuel = "error: out of fuel";
+    expect(
+        SCRIPT,
+        classify_status(ended(137), fuel, fuel) == (Status::CrashSignal, 137),
+        "shell-encoded SIGKILL takes precedence over fuel diagnostics",
     );
     expect(
         SCRIPT,
@@ -4500,7 +4715,8 @@ fn check_sharded_tmpfs_budget(
     logs_dir: &Path,
     force: bool,
 ) {
-    let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = state.lock()
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("read tmpfs budget: {e}")));
     guard.completed_since_check += 1;
     if !force && guard.completed_since_check < TMPFS_CHECK_INTERVAL_CRATES {
         return;
@@ -4521,7 +4737,7 @@ fn check_sharded_tmpfs_budget(
             format_mib_gib(guard.max_tmpfs_bytes)
         );
         write_stderr(&format!("{SCRIPT}: halting run: {msg}\n"));
-        guard.halted_reason = Some(msg);
+        guard.halted_reason.get_or_insert(msg);
         halted.store(true, Ordering::Relaxed);
         return;
     }
@@ -4535,19 +4751,24 @@ fn check_sharded_tmpfs_budget(
     let argv = vec![blaze_bin.to_owned(), "gc".to_owned()];
     for (shard_idx, env) in shard_envs.iter().enumerate() {
         let gc_log = logs_dir.join(format!("gc-shard-{shard_idx}"));
-        if let Err(err) = child::run_logged(&argv, &guard.root, env, &gc_log, GC_TIMEOUT) {
-            write_stderr(&format!(
-                "{SCRIPT}: warning: `blaze gc` (shard {shard_idx}) failed: {err}\n"
-            ));
+        match child::run_logged(&argv, &guard.root, env, &gc_log, GC_TIMEOUT) {
+            Ok(Ended::Exited(m)) if m.status == 0 => {}
+            Ok(Ended::Exited(m)) => write_stderr(&format!(
+                "{SCRIPT}: warning: blaze gc (shard {shard_idx}) exited {}\n", m.status
+            )),
+            Ok(Ended::TimedOut { .. }) => write_stderr(&format!(
+                "{SCRIPT}: warning: blaze gc (shard {shard_idx}) timed out\n"
+            )),
+            Err(err) => write_stderr(&format!(
+                "{SCRIPT}: warning: blaze gc (shard {shard_idx}) failed: {err}\n"
+            )),
         }
         for ext in ["out", "err"] {
             let p = gc_log.with_extension(ext);
-            if p.exists() && std::fs::remove_file(&p).is_err() {
-                // Best-effort log cleanup.
-            }
+            cleanup_log_file(&p);
         }
     }
-    guard.gc_runs += 1;
+    guard.gc_runs = guard.gc_runs.saturating_add(1);
 
     let after = dir_size_bytes(&guard.root);
     if after > guard.peak_tmpfs_bytes {
@@ -4560,7 +4781,7 @@ fn check_sharded_tmpfs_budget(
             format_mib_gib(guard.max_tmpfs_bytes)
         );
         write_stderr(&format!("{SCRIPT}: halting run: {msg}\n"));
-        guard.halted_reason = Some(msg);
+        guard.halted_reason.get_or_insert(msg);
         halted.store(true, Ordering::Relaxed);
     }
 }
@@ -4622,10 +4843,38 @@ fn run_one_crate(
         }
         Some(project) => prepare_rustc_project(project, &crate_work),
         None => {
+            if let Some(reason) = ledger::check_host_env_prefilter(
+                &spec.name, std::env::consts::OS, std::env::consts::ARCH,
+            ) {
+                return (CrateResult {
+                    fail_kind: None,
+                    stages: None,
+                    checkpoint: None,
+                    name: spec.name.clone(),
+                    version: spec.version.clone(),
+                    status: Status::SkippedPlatform,
+                    exit_code: 0,
+                    wall_ms: 0,
+                    warm_ms: None,
+                    rss_bytes: 0,
+                    first_error: reason.to_owned(),
+                    signature: format!("platform: {reason}"),
+                }, driver::RunMetrics {
+                    outcome: Some(ledger::PromotionOutcome::UpstreamEnvFail),
+                    ..driver::RunMetrics::default()
+                });
+            }
+            // Only a direct test invocation needs dev-dependencies up front.
+            let kind = if args.harness.promote {
+                Kind::Check
+            } else {
+                Kind::from_target(driver::effective_target_layer(args))
+            };
             prepare_crate_workspace(
-                spec, &crate_work, args.kind, args.mode, args.offline, index, args.harness.mirror_dir(),
+                spec, &crate_work.join("initial"), kind, args.mode, args.offline, index,
+                args.harness.mirror_dir(),
             )
-                .map(|dir| (dir, None))
+            .map(|dir| (dir, None))
         }
     };
     let (project_dir, directives) = match prepared {
@@ -4633,32 +4882,26 @@ fn run_one_crate(
         Err(err) => {
             cleanup_crate_workspace(&crate_work);
             let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let first_error = truncate_chars(&collapse_whitespace(&err), MAX_FIRST_ERROR_CHARS);
-            let status = if matches!(&spec.project, Some(Project::Flagship(_)))
-                || is_fetch_error(&first_error.to_ascii_lowercase())
-            {
-                Status::FetchErr
-            } else {
-                Status::CompileErr
-            };
-            let signature = normalize_signature(status, -1, &first_error, args.timeout_secs);
-            return (CrateResult {
-                name: spec.name.clone(),
-                version: spec.version.clone(),
-                status,
-                exit_code: -1,
-                wall_ms,
-                warm_ms: None,
-                rss_bytes: 0,
-                first_error,
-                signature,
-            }, driver::RunMetrics::default());
+            return promotion::preparation_failure(
+                spec, args, err, wall_ms, driver::RunMetrics::default(),
+            );
         }
     };
+
+    if spec.project.is_none() {
+        let result = promotion::run_prepared(
+            spec, args, &project_dir, child_env, &log_stem, Some((&crate_work, index)),
+        );
+        cleanup_crate_workspace(&crate_work);
+        return result;
+    }
 
     if directives.as_ref().is_some_and(|ui| ui.skip) {
         cleanup_crate_workspace(&crate_work);
         return (CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: spec.name.clone(),
             version: spec.version.clone(),
             status: Status::SkippedPlatform,
@@ -4690,149 +4933,146 @@ fn run_one_crate(
                 .map(|(key, value)| (key.as_str(), value.clone())),
         );
     }
-    let limit = Duration::from_millis(args.harness.budgets.timeout_ms);
-    let loc = if measure { ledger::count_crate_rust_loc(&project_dir) } else { 0 };
-    let (ended, combined) = run_crate_check(&argv, &project_dir, &env, &log_stem, limit);
-    let profile = if measure {
-        driver::read_profile(&project_dir)
-    } else {
-        ledger::ProfileMetrics::default()
-    };
-    let mut warm_ms = None;
-    let mut warm_failure = None;
-    if matches!(&spec.project, Some(Project::Perf(_)))
-        && matches!(ended, Ok(Ended::Exited(m)) if m.status == 0)
-    {
-        let (warm, diagnostics) = run_crate_check(&argv, &project_dir, &env, &log_stem, limit);
-        match warm {
-            Ok(warm) => {
-                warm_ms = Some(ended_wall_ms(warm, args.timeout_secs));
-                let error = extract_first_error(&diagnostics);
-                let (status, code) = classify_status(warm, &diagnostics, &error);
-                if status != Status::Ok {
-                    warm_failure = Some((status, code, error));
-                }
-            }
-            Err(error) => warm_failure = Some((Status::CrashSignal, -1, error)),
+    let run_crate_check = || {
+        use watchdog::WatchedEnded;
+
+        let started = Instant::now();
+        let (ended, diagnostics) = watchdog::run_crate_watched(
+            &argv,
+            &project_dir,
+            &env,
+            &log_stem,
+            args.harness.budgets.timeout_ms,
+            args.harness.stall_secs,
+        );
+        let mut metrics = driver::RunMetrics { diagnostics, ..driver::RunMetrics::default() };
+        if measure {
+            metrics.profile = driver::read_profile(&project_dir);
+            metrics.loc = ledger::count_crate_rust_loc(&project_dir);
         }
-    }
-
-    cleanup_crate_workspace(&crate_work);
-
-    let result = match ended {
-        Ok(outcome) => {
-            let wall_ms = ended_wall_ms(outcome, args.timeout_secs);
-            let rss_bytes = match outcome {
-                Ended::Exited(m) => m.rss_bytes,
-                Ended::TimedOut { .. } => 0,
-            };
-            let mut first_error = if matches!(outcome, Ended::Exited(m) if m.status == 0)
-                && !combined.lines().any(is_panic_or_crash_line)
-            {
-                String::new()
-            } else if matches!(outcome, Ended::TimedOut { .. }) {
-                let tail = extract_first_error(&combined);
-                if tail.is_empty() {
-                    format!("timed out after {} ms", args.harness.budgets.timeout_ms)
+        let (status, exit_code, wall_ms, rss_bytes, first_error) = match ended {
+            Ok(WatchedEnded::Exited(m)) => {
+                let outcome = Ended::Exited(m);
+                let combined = &metrics.diagnostics;
+                let mut error = extract_first_error(combined);
+                let (status, code) = if let Some(ui) = &directives {
+                    evaluate_ui_outcome(ui, outcome, combined)
+                } else if matches!(&spec.project, Some(Project::Glacier(_))) {
+                    evaluate_glacier_outcome(outcome, combined, &error)
                 } else {
-                    truncate_chars(
-                        &format!("timed out after {} ms (last: {tail})", args.harness.budgets.timeout_ms),
-                        MAX_FIRST_ERROR_CHARS,
-                    )
+                    classify_status(outcome, combined, &error)
+                };
+                if status == Status::CompileErr && code == 0 && directives.is_some()
+                    && !fuel_failure(&strip_ansi(combined).to_ascii_lowercase(), code)
+                {
+                    error = "expected a compilation error, but check succeeded".to_owned();
+                } else if status == Status::Ok {
+                    error.clear();
                 }
-            } else {
-                extract_first_error(&combined)
-            };
-            let (mut status, mut exit_code) = if let Some(ui) = &directives {
-                evaluate_ui_outcome(ui, outcome, &combined)
-            } else if matches!(&spec.project, Some(Project::Glacier(_))) {
-                evaluate_glacier_outcome(outcome, &combined, &first_error)
-            } else {
-                classify_status(outcome, &combined, &first_error)
-            };
-            if let Some((warm_status, warm_code, error)) = warm_failure {
-                status = warm_status;
-                exit_code = warm_code;
-                first_error = error;
-            } else if status == Status::CompileErr && exit_code == 0 && directives.is_some() {
-                first_error = "expected a compilation error, but check succeeded".to_owned();
-            } else if status == Status::Ok {
-                first_error.clear();
+                (status, code, m.wall_ns / 1_000_000, m.rss_bytes, error)
             }
-            let signature = normalize_signature(status, exit_code, &first_error, args.timeout_secs);
-            CrateResult {
-                name: spec.name.clone(),
-                version: spec.version.clone(),
-                status,
-                exit_code,
-                wall_ms,
-                warm_ms,
-                rss_bytes,
-                first_error,
-                signature,
+            Ok(WatchedEnded::Stalled { stall_ms, wall_ms, rss_bytes, last_phase }) => {
+                let error = format!("stalled for {stall_ms} ms in {last_phase}");
+                metrics.profile.slowest_phase = Some(last_phase.clone());
+                metrics.failure = Some(ledger::FailKind::StallHang { stall_ms, wall_ms, last_phase });
+                (Status::Timeout, -124, wall_ms, rss_bytes, error)
             }
-        }
-        Err(spawn_err) => {
-            let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let first_error =
-                truncate_chars(&collapse_whitespace(&spawn_err), MAX_FIRST_ERROR_CHARS);
-            let signature =
-                normalize_signature(Status::CrashSignal, -1, &first_error, args.timeout_secs);
-            CrateResult {
-                name: spec.name.clone(),
-                version: spec.version.clone(),
-                status: Status::CrashSignal,
-                exit_code: -1,
-                wall_ms,
-                warm_ms: None,
-                rss_bytes: 0,
-                first_error,
-                signature,
+            Ok(WatchedEnded::CeilingTimedOut { wall_ms, rss_bytes, last_phase }) => {
+                let error = format!("watchdog ceiling after {wall_ms} ms in {last_phase}");
+                metrics.profile.slowest_phase = Some(last_phase);
+                (Status::Timeout, -124, wall_ms, rss_bytes, error)
             }
-        }
+            Err(error) => {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let reason = truncate_chars(&collapse_whitespace(&error), MAX_FIRST_ERROR_CHARS);
+                (Status::FetchErr, -1, elapsed, 0, reason)
+            }
+        };
+        let signature = normalize_signature(status, exit_code, &first_error, args.timeout_secs);
+        let result = CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
+            name: spec.name.clone(),
+            version: spec.version.clone(),
+            status,
+            exit_code,
+            wall_ms,
+            warm_ms: None,
+            rss_bytes,
+            first_error,
+            signature,
+        };
+        (result, metrics)
     };
-    (result, driver::RunMetrics { profile, loc, diagnostics: combined })
+    let (mut result, mut metrics) = run_crate_check();
+    if matches!(&spec.project, Some(Project::Perf(_))) && result.status == Status::Ok {
+        // A warm failure may exit before writing either measurement. Keep the
+        // incremental cache, but clear the cold telemetry in this scratch copy.
+        for file in [blaze_paths::checkout::PROFILE, blaze_paths::checkout::START] {
+            let path = project_dir.join(file);
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                cleanup_crate_workspace(&crate_work);
+                return promotion::preparation_failure(
+                    spec, args, format!("clear {}: {error}", path.display()),
+                    result.wall_ms, driver::RunMetrics::default(),
+                );
+            }
+        }
+        let (warm, warm_metrics) = run_crate_check();
+        // Keep both timing columns, but classify failures using only the failing invocation.
+        let cold_ms = result.wall_ms;
+        let warm_ms = warm.wall_ms;
+        if warm.status != Status::Ok {
+            result = warm;
+            metrics = warm_metrics;
+        }
+        result.wall_ms = cold_ms;
+        result.warm_ms = Some(warm_ms);
+    }
+    cleanup_crate_workspace(&crate_work);
+    (result, metrics)
 }
 
 fn cleanup_crate_workspace(path: &Path) {
-    if path.exists()
-        && let Err(e) = remove_tree_writable(path)
-    {
+    if let Err(e) = remove_tree_writable(path) {
         write_stderr(&format!("{SCRIPT}: warning: failed to remove {}: {e}\n", path.display()));
     }
 }
 
-fn ended_wall_ms(ended: Ended, timeout_secs: u64) -> u64 {
-    match ended {
-        Ended::Exited(m) => m.wall_ns / 1_000_000,
-        Ended::TimedOut { after } => {
-            u64::try_from(after.as_millis()).unwrap_or(timeout_secs * 1000)
+fn cleanup_log_file(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            write_stderr(&format!("{SCRIPT}: warning: failed to remove {}: {e}\n", path.display()));
         }
     }
 }
 
-fn run_crate_check(
-    argv: &[String],
-    cwd: &Path,
-    env: &[(&str, OsString)],
+fn collect_diagnostics<T: std::fmt::Debug>(
+    mut ended: Result<T, String>,
     log: &Path,
-    limit: Duration,
-) -> (Result<Ended, String>, String) {
-    let ended = child::run_logged(argv, cwd, env, log, limit);
+) -> (Result<T, String>, String) {
     let mut combined = String::new();
     for extension in ["err", "out"] {
         let path = log.with_extension(extension);
-        if let Ok(text) = read_text_lossy(&path) {
-            combined.push_str(&text);
-            if !combined.ends_with('\n') {
-                combined.push('\n');
+        match read_text_lossy(&path) {
+            Ok(text) => {
+                combined.push_str(&text);
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+            }
+            Err(e) => {
+                let reason = format!("read diagnostics {}: {e}", path.display());
+                ended = Err(match ended {
+                    Ok(outcome) => format!("{outcome:?}: {reason}"),
+                    Err(prior) => format!("{prior}; {reason}"),
+                });
             }
         }
-        if let Err(e) = std::fs::remove_file(&path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            write_stderr(&format!("{SCRIPT}: warning: failed to remove {}: {e}\n", path.display()));
-        }
+        cleanup_log_file(&path);
     }
     (ended, combined)
 }
@@ -4934,7 +5174,7 @@ fn repro_command(row: &CrateResult, args: &Args) -> String {
     for (flag, value) in [
         ("--only", format!("{}@{}", row.name, row.version)),
         ("--source", args.source.as_str().to_owned()),
-        ("--kind", args.kind.as_str().to_owned()),
+        ("--kind", driver::blaze_subcommand(args).to_owned()),
         ("--mode", args.mode.as_str().to_owned()),
         ("--blaze", args.blaze.clone()),
         ("--blaze-workers", args.blaze_workers.to_string()),
@@ -4980,6 +5220,7 @@ struct ClusterDelta {
 }
 
 struct ReportDiff {
+    ratchet: ratchet::RatchetReport,
     regressions: Vec<CrateResult>,
     fixes: Vec<CrateResult>,
     new_clusters: Vec<ClusterDelta>,
@@ -4989,23 +5230,27 @@ struct ReportDiff {
     pass_rate_delta_tenths: i32,
 }
 
-fn diff_reports(baseline: &[CrateResult], current: &[CrateResult]) -> ReportDiff {
-    let baseline_items: BTreeMap<_, _> =
-        baseline.iter().map(|r| ((r.name.as_str(), r.version.as_str()), r)).collect();
-    let mut regressions = Vec::new();
-    let mut fixes = Vec::new();
-    for row in current {
-        if let Some(previous) = baseline_items.get(&(row.name.as_str(), row.version.as_str())) {
-            if previous.status == Status::Ok && row.status.is_failure() {
-                regressions.push(row.clone());
-            } else if previous.status.is_failure() && row.status == Status::Ok {
-                fixes.push(row.clone());
-            }
-        }
-    }
-    for rows in [&mut regressions, &mut fixes] {
-        rows.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
-    }
+fn diff_reports(
+    baseline: &[CrateResult],
+    baseline_kind: Kind,
+    current: &[CrateResult],
+    kind: Kind,
+) -> ReportDiff {
+    let ratchet = ratchet::RatchetReport::compare(
+        &ratchet::flat_entries(baseline, baseline_kind),
+        &ratchet::flat_entries(current, kind),
+    );
+    // Retain the full current diagnostics for consumers of the original flat JSON diff.
+    let rows: BTreeMap<_, _> = current
+        .iter()
+        .map(|row| (ledger::crate_id(&row.name, &row.version), row))
+        .collect();
+    let regressions = ratchet
+        .correctness_regressions
+        .iter()
+        .filter_map(|regression| rows.get(&regression.crate_id).copied().cloned())
+        .collect();
+    let fixes = ratchet.newly_fixed.iter().filter_map(|id| rows.get(id).copied().cloned()).collect();
     let baseline_groups = failure_groups(baseline);
     let current_groups = failure_groups(current);
     let cluster_changes = |groups: &[(&str, Vec<&CrateResult>)],
@@ -5029,6 +5274,7 @@ fn diff_reports(baseline: &[CrateResult], current: &[CrateResult]) -> ReportDiff
     let baseline_pass_rate_tenths = pass_rate(baseline);
     let current_pass_rate_tenths = pass_rate(current);
     ReportDiff {
+        ratchet,
         regressions,
         fixes,
         new_clusters: cluster_changes(&current_groups, &baseline_groups),
@@ -5087,7 +5333,10 @@ fn wall_quantiles(results: &[CrateResult]) -> (u64, u64, u64) {
     let mut walls: Vec<_> = results.iter().map(|r| r.wall_ms).collect();
     walls.sort_unstable();
     let median = walls.get(walls.len() / 2).copied().unwrap_or(0);
-    let p95 = walls.get(walls.len() * 95 / 100).copied().unwrap_or(0);
+    // floor(95 * n / 100) without overflowing the intermediate product.
+    let last = walls.len().saturating_sub(1);
+    let p95_index = last - last / 20;
+    let p95 = walls.get(p95_index).copied().unwrap_or(0);
     let max = walls.last().copied().unwrap_or(0);
     (median, p95, max)
 }
@@ -5098,7 +5347,7 @@ fn render_pareto_report(
     args: &Args,
     diff: Option<&ReportDiff>,
 ) -> String {
-    let mut out = String::new();
+    let mut out = diff.map(|d| d.ratchet.markdown()).unwrap_or_default();
     let total = results.len();
     let counts = outcome_counts(results);
     let [ok, _, _, _, _, skipped_platform] = counts;
@@ -5297,23 +5546,9 @@ fn render_markdown_diff(out: &mut String, diff: &ReportDiff) {
             delta_magnitude % 10
         ),
     );
-    for (label, rows) in [("Regressions", &diff.regressions), ("Fixes", &diff.fixes)] {
-        push_line(out, format_args!("- **{label} ({})**", rows.len()));
-        for row in rows {
-            push_line(
-                out,
-                format_args!(
-                    "  - {} → `{}`: {}",
-                    md_code(&format!("{}@{}", row.name, row.version)),
-                    row.status.as_str(),
-                    md_code(if row.first_error.is_empty() {
-                        &row.signature
-                    } else {
-                        &row.first_error
-                    })
-                ),
-            );
-        }
+    push_line(out, format_args!("- **Fixes ({})**", diff.fixes.len()));
+    for row in &diff.fixes {
+        push_line(out, format_args!("  - {}", md_code(&ledger::crate_id(&row.name, &row.version))));
     }
     for (label, clusters) in
         [("New Clusters", &diff.new_clusters), ("Resolved Clusters", &diff.resolved_clusters)]
@@ -5409,7 +5644,10 @@ fn render_json_report(
         report.put(field, value);
     }
     if let Some(diff) = diff {
+        report.put("regressions", diff.ratchet.regressions_json());
         report.put("diff", report_diff_json(diff));
+    } else {
+        report.put("regressions", ratchet::RatchetReport::default().regressions_json());
     }
     json::to_string_pretty(&Value::Map(report))
 }
@@ -5445,9 +5683,29 @@ fn report_diff_json(diff: &ReportDiff) -> Value {
     ])
 }
 
-fn parse_json_report_results(text: &str) -> Result<Vec<CrateResult>, String> {
+fn parse_report_kind(report: &Value) -> Result<Kind, String> {
+    let obj = report.as_map().ok_or_else(|| "JSON report must be an object".to_owned())?;
+    let kind = match obj.get("kind") {
+        None => Kind::Check,
+        Some(value) => value.as_str().and_then(Kind::parse)
+            .ok_or_else(|| "invalid baseline kind".to_owned())?,
+    };
+    // Older reports recorded the requested kind even for a synthetic probe.
+    if kind == Kind::Test && obj.get("mode").and_then(Value::as_str) == Some("wrapper")
+        && obj.get("suite").and_then(Value::as_str) != Some(Suite::Flagship.as_str())
+    {
+        return Ok(Kind::Build);
+    }
+    Ok(kind)
+}
+
+fn parse_json_report_results(text: &str) -> Result<(Kind, Vec<CrateResult>), String> {
     let report = json::parse(text).map_err(|e| format!("invalid JSON report: {e}"))?;
-    let Value::Map(ref report) = report else {
+    Ok((parse_report_kind(&report)?, parse_report_rows(&report)?))
+}
+
+fn parse_report_rows(report: &Value) -> Result<Vec<CrateResult>, String> {
+    let Value::Map(report) = report else {
         return Err("JSON report must be an object".to_owned());
     };
     if report.get("schema_version").and_then(Value::as_u64) != Some(1) {
@@ -5458,7 +5716,7 @@ fn parse_json_report_results(text: &str) -> Result<Vec<CrateResult>, String> {
         .and_then(Value::as_list)
         .ok_or_else(|| "JSON report must contain a results array".to_owned())?;
     let mut seen = BTreeSet::new();
-    let mut rows = Vec::with_capacity(results.len());
+    let mut rows = Vec::new();
     for (idx, value) in results.iter().enumerate() {
         let row =
             CrateResult::from_json_value(value).map_err(|e| format!("results[{idx}]: {e}"))?;
@@ -5497,15 +5755,16 @@ fn warm_one_shard(
     let warm_log = logs_dir.join(format!("warm-toolchain-shard-{shard_idx}"));
     let warm_dir = work_root.join(format!("_warmup-shard-{shard_idx}"));
     let warm_src = warm_dir.join("src");
-    let setup_ok = std::fs::create_dir_all(&warm_src).is_ok()
-        && std::fs::write(
+    let setup = std::fs::create_dir_all(&warm_src)
+        .and_then(|()| std::fs::write(
             warm_dir.join("Cargo.toml"),
             "[package]\nname = \"blaze-corpus-warmup\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
-        )
-        .is_ok()
-        && std::fs::write(warm_dir.join("build.rs"), "fn main() {}\n").is_ok()
-        && std::fs::write(warm_src.join("lib.rs"), "pub fn _warm() -> usize { 0 }\n").is_ok();
-    let result = if setup_ok {
+        ))
+        .and_then(|()| std::fs::write(warm_dir.join("build.rs"), "fn main() {}\n"))
+        .and_then(|()| std::fs::write(warm_src.join("lib.rs"), "pub fn _warm() -> usize { 0 }\n"));
+    let result = if let Err(e) = setup {
+        Err(format!("failed to prepare warmup dir {}: {e}", warm_dir.display()))
+    } else {
         let mut warm_argv = vec![
             args.blaze.clone(),
             "check".to_owned(),
@@ -5518,31 +5777,20 @@ fn warm_one_shard(
         match child::run_logged(&warm_argv, &warm_dir, child_env, &warm_log, WARM_TIMEOUT) {
             Ok(Ended::Exited(m)) if m.status == 0 => Ok(m.wall_ns),
             Ok(other) => {
-                let err_tail =
-                    read_text_lossy(&warm_log.with_extension("err")).unwrap_or_default();
-                Err(format!(
-                    "ended with {other:?} ({})",
-                    extract_first_error(&err_tail)
-                ))
+                let path = warm_log.with_extension("err");
+                let reason = match read_text_lossy(&path) {
+                    Ok(text) => extract_first_error(&text),
+                    Err(e) => format!("read {}: {e}", path.display()),
+                };
+                Err(format!("ended with {other:?} ({reason})"))
             }
             Err(e) => Err(format!("failed to run: {e}")),
         }
-    } else {
-        Err(format!("failed to prepare warmup dir {}", warm_dir.display()))
     };
-    if warm_dir.exists()
-        && let Err(e) = remove_tree_writable(&warm_dir)
-    {
-        write_stderr(&format!(
-            "{SCRIPT}: warning: failed to remove {}: {e}\n",
-            warm_dir.display()
-        ));
-    }
+    cleanup_crate_workspace(&warm_dir);
     for ext in ["out", "err"] {
         let p = warm_log.with_extension(ext);
-        if p.exists() && std::fs::remove_file(&p).is_err() {
-            // Best-effort log cleanup.
-        }
+        cleanup_log_file(&p);
     }
     result
 }
@@ -5550,15 +5798,28 @@ fn warm_one_shard(
 fn run_corpus(mut args: Args) {
     let run_started = Instant::now();
     args.harness.apply_legacy_timeout(args.timeout_secs);
-    if args.blaze.contains('/') {
+    if let Some(compiler) = &mut args.harness.ref_rustc {
+        if compiler.components().count() > 1 {
+            *compiler = std::path::absolute(&*compiler)
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("resolve {}: {e}", compiler.display())));
+        }
+    }
+    if Path::new(&args.blaze).components().count() > 1 {
         args.blaze = std::path::absolute(&args.blaze)
             .unwrap_or_else(|e| fail(SCRIPT, &format!("resolve {}: {e}", args.blaze)))
             .into_os_string()
             .into_string()
             .unwrap_or_else(|_| fail(SCRIPT, "resolved Blaze executable path is not UTF-8"));
     }
-    if matches!(args.harness.iteration, Some(ledger::IterationMode::ReprosOnly)) {
-        args.shared_store = true;
+    let host = HostEnv::capture().unwrap_or_else(|e| fail(SCRIPT, &e));
+    let offline_cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| host.user_home.join(".cargo"));
+    let offline_cargo_home = std::path::absolute(&offline_cargo_home)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("resolve {}: {e}", offline_cargo_home.display())));
+    if args.local_cache.as_os_str().is_empty() {
+        args.local_cache = offline_cargo_home.join("registry/cache");
     }
     let args = &args;
     let blaze_version = query_blaze_version(&args.blaze).unwrap_or_else(|e| fail(SCRIPT, &e));
@@ -5569,11 +5830,6 @@ fn run_corpus(mut args: Args) {
     if let Err(e) = check_linux_tmpfs_mount(&root, args.shared_store) {
         fail(SCRIPT, &e);
     }
-
-    let host = match HostEnv::capture() {
-        Ok(h) => h,
-        Err(e) => fail(SCRIPT, &e),
-    };
 
     let cargo_home = root.join("cargo-home");
     let work_root = root.join("work");
@@ -5605,7 +5861,6 @@ fn run_corpus(mut args: Args) {
         prepare_shared_toolchain_source(&args.blaze, &host, &root)
             .unwrap_or_else(|e| fail(SCRIPT, &e))
     });
-    let offline_cargo_home = host.user_home.join(".cargo");
     let cargo_for_child =
         if args.shared_store && args.offline { &offline_cargo_home } else { &cargo_home };
     let child_env = host.child_env_for_store(
@@ -5615,23 +5870,25 @@ fn run_corpus(mut args: Args) {
         args.fuel_limit,
     );
     if matches!(args.harness.iteration, Some(ledger::IterationMode::ReprosOnly)) {
+        if let Some(source) = &toolchain_source {
+            seed_tmpfs_blaze_home(source, &isolated_home).unwrap_or_else(|e| fail(SCRIPT, &e));
+        }
         let repro_plan = ledger::CorpusLedger::new().plan_iteration(
             &[],
             &ledger::IterationMode::ReprosOnly,
+            "",
+            &BTreeMap::new(),
             driver::effective_target_layer(args),
             &scheduler::DepGraph::new(),
             Some(args.harness.repro_dir.as_path()),
         );
-        driver::run_repro_files(&repro_plan.repro_files, args, &child_env, &logs_dir)
+        let passed = driver::run_repro_files(&repro_plan.repro_files, args, &child_env, &logs_dir)
             .unwrap_or_else(|e| fail(SCRIPT, &e));
+        if passed == 0 || passed != repro_plan.repro_files.len() {
+            fail(SCRIPT, &format!("{passed}/{} repros passed", repro_plan.repro_files.len()));
+        }
         return;
     }
-    let baseline = args.baseline.as_deref().map(|path| {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| fail(SCRIPT, &format!("read baseline {}: {e}", path.display())));
-        parse_json_report_results(&text)
-            .unwrap_or_else(|e| fail(SCRIPT, &format!("parse baseline {}: {e}", path.display())))
-    });
 
     let specs = load_suite_specs(args, &root, &child_env);
     let specs = match specs {
@@ -5643,8 +5900,11 @@ fn run_corpus(mut args: Args) {
         let stats = mirror::sync_mirror(dir, &specs, args.offline, &logs_dir)
             .unwrap_or_else(|e| fail(SCRIPT, &e));
         write_stderr(&format!("{SCRIPT}: mirror {} {stats:?}\n", dir.display()));
+        if stats.failed != 0 {
+            fail(SCRIPT, &format!("{} mirror downloads failed", stats.failed));
+        }
     }
-    if args.harness.uses_dag_pipeline(&root) {
+    if args.harness.uses_dag_pipeline(args.suite, &root) {
         if let Some(source) = &toolchain_source {
             seed_tmpfs_blaze_home(source, &isolated_home).unwrap_or_else(|e| fail(SCRIPT, &e));
         }
@@ -5678,6 +5938,12 @@ fn run_corpus(mut args: Args) {
         return;
     }
 
+    let baseline = args.baseline.as_deref().map(|path| {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("read baseline {}: {e}", path.display())));
+        parse_json_report_results(&text)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("parse baseline {}: {e}", path.display())))
+    });
     let checkpoint_path = args.checkpoint_path(&root);
     let checkpoint_enabled = args.only.is_empty() || args.checkpoint.is_some();
     let existing = if checkpoint_enabled {
@@ -5687,33 +5953,20 @@ fn run_corpus(mut args: Args) {
     };
 
     let mut pending = Vec::new();
+    let digest = rerun::compute_blaze_binary_digest(&args.blaze).unwrap_or_else(|e| fail(SCRIPT, &e));
     let mut resumed_results = Vec::new();
     for spec in &specs {
         let key = (spec.name.clone(), spec.version.clone());
-        if let Some(done) = existing.get(&key) {
+        let identity = Checkpoint::new(spec, args, &digest);
+        if let Some(done) = existing.get(&key).filter(|row| row.reusable_for(&identity)) {
             resumed_results.push(done.clone());
         } else {
             pending.push(spec.clone());
         }
     }
 
-    if args.suite.is_some() {
-        let prior: BTreeMap<_, _> = baseline
-            .iter()
-            .flatten()
-            .map(|r| ((r.name.as_str(), r.version.as_str()), r.wall_ms.max(1)))
-            .collect();
-        schedule_lpt(
-            &mut pending,
-            |spec| {
-                prior
-                    .get(&(spec.name.as_str(), spec.version.as_str()))
-                    .copied()
-                    .unwrap_or(spec.estimated_weight)
-            },
-            |spec| (&spec.name, &spec.version),
-        );
-    }
+    let prior: &[CrateResult] = baseline.as_ref().map_or(&[], |(_, rows)| rows.as_slice());
+    let pending = schedule_flat(pending, args.harness.order, prior);
 
     let worker_count = args.jobs.clamp(1, pending.len().max(1));
     let shard_count = if args.shared_store {
@@ -5721,6 +5974,9 @@ fn run_corpus(mut args: Args) {
     } else {
         args.store_shards.min(worker_count)
     };
+    if shard_count == 0 {
+        fail(SCRIPT, "at least one store shard is required");
+    }
     let shard_envs: Vec<_> = (0..shard_count)
         .map(|shard_idx| {
             let shard_home = shard_home_path(&root, shard_idx, shard_count);
@@ -5740,7 +5996,7 @@ fn run_corpus(mut args: Args) {
     write_stderr(&format!(
         "{SCRIPT}: {blaze_version} · source={} kind={} mode={} · {} total ({} resumed, {} pending) · jobs={}×workers={} · shards={} · root={}\n",
         args.source.as_str(),
-        args.kind.as_str(),
+        driver::blaze_subcommand(args),
         args.mode.as_str(),
         specs.len(),
         resumed_results.len(),
@@ -5781,16 +6037,15 @@ fn run_corpus(mut args: Args) {
                 }
             }
         } else {
-            let warm_msgs: Mutex<Vec<String>> = Mutex::new(Vec::with_capacity(shard_count));
             std::thread::scope(|scope| {
+                let mut warmups = Vec::new();
                 for (shard_idx, shard_env) in shard_envs.iter().enumerate() {
                     let work_root_ref = &work_root;
                     let logs_dir_ref = &logs_dir;
-                    let warm_msgs_ref = &warm_msgs;
                     let spawn_res = std::thread::Builder::new()
                         .name(format!("corpus-warm-{shard_idx}"))
                         .spawn_scoped(scope, move || {
-                            let msg = match warm_one_shard(
+                            match warm_one_shard(
                                 args,
                                 warm_workers,
                                 work_root_ref,
@@ -5806,23 +6061,19 @@ fn run_corpus(mut args: Args) {
                                 Err(err) => {
                                     format!("{SCRIPT}: warning: warmup shard {shard_idx} {err}\n")
                                 }
-                            };
-                            let mut guard = warm_msgs_ref
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.push(msg);
+                            }
                         });
-                    if let Err(e) = spawn_res {
-                        fail(SCRIPT, &format!("failed to spawn warmup shard {shard_idx}: {e}"));
-                    }
+                    warmups.push(spawn_res.unwrap_or_else(|e| {
+                        fail(SCRIPT, &format!("failed to spawn warmup shard {shard_idx}: {e}"))
+                    }));
+                }
+                for (shard_idx, worker) in warmups.into_iter().enumerate() {
+                    let message = worker.join().unwrap_or_else(|_| {
+                        fail(SCRIPT, &format!("warmup shard {shard_idx} panicked"))
+                    });
+                    write_stderr(&message);
                 }
             });
-            let msgs = warm_msgs
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for msg in msgs {
-                write_stderr(&msg);
-            }
         }
     }
 
@@ -5843,24 +6094,26 @@ fn run_corpus(mut args: Args) {
     let total_target = specs.len();
 
     let next_idx = AtomicUsize::new(0);
-    let results_buf: Mutex<Vec<CrateResult>> = Mutex::new(Vec::with_capacity(pending.len()));
+    let results_buf: Mutex<Vec<CrateResult>> = Mutex::new(Vec::new());
     let progress_buf: Mutex<Vec<String>> = Mutex::new(Vec::new());
     if !pending.is_empty() {
         std::thread::scope(|scope| {
-            let mut workers = Vec::with_capacity(worker_count);
-            for worker_id in 0..worker_count {
+            let mut workers = Vec::new();
+            for (worker_id, worker_env_ref) in
+                shard_env_refs.iter().copied().cycle().take(worker_count).enumerate()
+            {
                 let pending_ref = &pending;
                 let work_root_ref = &work_root;
                 let logs_dir_ref = &logs_dir;
                 let repos_dir_ref = &repos_dir;
                 let shard_envs_ref = shard_env_refs.as_slice();
-                let worker_env_ref = shard_envs_ref[worker_id % shard_envs_ref.len()];
                 let sparse_index_ref = &sparse_index;
                 let state_ref = &state;
                 let halted_ref = &halted;
                 let next_idx_ref = &next_idx;
                 let results_buf_ref = &results_buf;
                 let progress_buf_ref = &progress_buf;
+                let digest = &digest;
 
                 let spawn_res = std::thread::Builder::new()
                     .name(format!("corpus-w{worker_id}"))
@@ -5873,7 +6126,7 @@ fn run_corpus(mut args: Args) {
                             let Some(spec) = pending_ref.get(idx) else {
                                 break;
                             };
-                            let (res, _) = run_one_crate(
+                            let (mut res, metrics) = run_one_crate(
                                 spec,
                                 args,
                                 work_root_ref,
@@ -5884,17 +6137,21 @@ fn run_corpus(mut args: Args) {
                                 repos_dir_ref,
                                 false,
                             );
+                            res.checkpoint = Some(Checkpoint::new(spec, args, digest));
+                            if metrics.stage.is_some() || res.status.is_failure() {
+                                let entry = driver::build_ledger_entry(&res, &metrics, args, "");
+                                res.stages = metrics.stage.map(|_| entry.stages());
+                                res.fail_kind = Some(entry.fail_kind);
+                            }
                             let (done_n, summary_line) = {
                                 let mut guard = state_ref
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if checkpoint_enabled
-                                    && let Err(e) = append_checkpoint(&guard.checkpoint_path, &res)
-                                {
-                                    let mut pbuf = progress_buf_ref
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    pbuf.push(format!("{SCRIPT}: warning: {e}\n"));
+                                    .unwrap_or_else(|e| fail(SCRIPT, &format!("update runner state: {e}")));
+                                if checkpoint_enabled && guard.halted_reason.is_none() {
+                                    if let Err(e) = append_checkpoint(&guard.checkpoint_path, &res) {
+                                        guard.halted_reason = Some(e);
+                                        halted_ref.store(true, Ordering::Relaxed);
+                                    }
                                 }
                                 guard.counts.record(res.status);
                                 let done_n = guard.counts.done;
@@ -5938,7 +6195,7 @@ fn run_corpus(mut args: Args) {
                             {
                                 let mut pbuf = progress_buf_ref
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    .unwrap_or_else(|e| fail(SCRIPT, &format!("queue progress: {e}")));
                                 pbuf.push(line);
                                 if let Some(sline) = summary_line {
                                     pbuf.push(sline);
@@ -5947,7 +6204,7 @@ fn run_corpus(mut args: Args) {
                             {
                                 let mut rbuf = results_buf_ref
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    .unwrap_or_else(|e| fail(SCRIPT, &format!("queue results: {e}")));
                                 rbuf.push(res);
                             }
                         }
@@ -5960,8 +6217,8 @@ fn run_corpus(mut args: Args) {
             // Main thread drains progress lines to stderr so only the main thread locks stderr.
             loop {
                 let drained = {
-                    let mut pbuf =
-                        progress_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut pbuf = progress_buf.lock()
+                        .unwrap_or_else(|e| fail(SCRIPT, &format!("drain progress: {e}")));
                     std::mem::take(&mut *pbuf)
                 };
                 for line in drained {
@@ -5976,24 +6233,28 @@ fn run_corpus(mut args: Args) {
                 )]
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let remaining = {
-                let mut pbuf =
-                    progress_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut *pbuf)
-            };
-            for line in remaining {
-                write_stderr(&line);
+            for (worker_id, worker) in workers.into_iter().enumerate() {
+                if worker.join().is_err() {
+                    fail(SCRIPT, &format!("corpus worker {worker_id} panicked"));
+                }
             }
         });
+        let remaining = progress_buf.into_inner()
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("drain progress: {e}")));
+        for line in remaining {
+            write_stderr(&line);
+        }
     }
 
-    let fresh_results = results_buf.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fresh_results = results_buf.into_inner()
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("collect results: {e}")));
 
     // Final exact tmpfs peak measurement.
     check_sharded_tmpfs_budget(&state, &halted, &args.blaze, &shard_env_refs, &logs_dir, true);
 
     let (peak_tmpfs_bytes, gc_runs, halted_reason) = {
-        let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = state.lock()
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("read final runner state: {e}")));
         (guard.peak_tmpfs_bytes, guard.gc_runs, guard.halted_reason.clone())
     };
 
@@ -6011,7 +6272,7 @@ fn run_corpus(mut args: Args) {
     let meta = ReportMeta {
         blaze_version,
         source: args.source,
-        kind: if args.suite == Some(Suite::RustcSuites) { Kind::Check } else { args.kind },
+        kind: Kind::from_target(driver::effective_target_layer(args)),
         mode: args.mode,
         jobs: args.jobs,
         blaze_workers: args.blaze_workers,
@@ -6025,7 +6286,9 @@ fn run_corpus(mut args: Args) {
         halted_reason,
     };
 
-    let diff = baseline.as_deref().map(|previous| diff_reports(previous, &ordered));
+    let diff = baseline.as_ref().map(|(kind, previous)| {
+        diff_reports(previous, *kind, &ordered, meta.kind)
+    });
     let report_md = render_pareto_report(&ordered, &meta, args, diff.as_ref());
     if let Some(report_path) = &args.report {
         write_report(report_path, &report_md);
@@ -6040,13 +6303,12 @@ fn run_corpus(mut args: Args) {
 }
 
 fn write_report(path: &Path, text: &str) {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        fail(SCRIPT, &format!("create report directory {}: {e}", parent.display()));
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            fail(SCRIPT, &format!("create report directory {}: {e}", parent.display()));
+        }
     }
-    if let Err(e) = std::fs::write(path, text) {
+    if let Err(e) = atomic::write(path, text.as_bytes()) {
         fail(SCRIPT, &format!("write report {}: {e}", path.display()));
     }
 }
@@ -6089,15 +6351,41 @@ fn load_suite_specs(
                 {
                     return None;
                 }
-                let path = args.local_cache.join(format!("{name}-{version}.crate"));
-                let tarball = path.is_file().then_some(path);
-                Some(CrateSpec::registry(name.to_owned(), version.to_owned(), tarball))
+                Some(CrateSpec::registry(name.to_owned(), version.to_owned(), None))
             })
             .collect();
         if let Some(mut specs) = exact {
             let mut seen = BTreeSet::new();
             specs.retain(|spec| seen.insert((spec.name.clone(), spec.version.clone())));
             specs.truncate(limit.unwrap_or(usize::MAX));
+            // Cargo nests archives under a registry identifier. Never substitute
+            // an unrelated private registry's package for a crates.io selector.
+            let mut caches = vec![args.local_cache.clone()];
+            match std::fs::read_dir(&args.local_cache) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.map_err(|e| format!("read {}: {e}", args.local_cache.display()))?;
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if (name.starts_with("index.crates.io-") || name == "github.com-1ecc6299db9ec823")
+                            && entry.file_type().map_err(|e| format!("stat {}: {e}", entry.path().display()))?.is_dir()
+                        {
+                            caches.push(entry.path());
+                        }
+                    }
+                    caches.sort();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("read {}: {e}", args.local_cache.display())),
+            }
+            for spec in &mut specs {
+                for dir in &caches {
+                    if let Some(path) = mirror::find_tarball(dir, &spec.name, &spec.version)? {
+                        spec.tarball = Some(path);
+                        break;
+                    }
+                }
+            }
             return Ok(specs);
         }
     }
@@ -6112,11 +6400,7 @@ fn load_suite_specs(
         }
         Source::Top if args.offline => {
             let default_cache = default_top_cache_path(root, limit.unwrap_or(DEFAULT_TOP_LIMIT));
-            let cache = args
-                .list
-                .as_deref()
-                .or_else(|| default_cache.is_file().then_some(default_cache.as_path()))
-                .ok_or("offline top corpus needs a cached list or exact --only selectors")?;
+            let cache = args.list.as_deref().unwrap_or(&default_cache);
             load_list_file(cache, discovery_limit)
         }
         Source::Top => {
@@ -6168,8 +6452,36 @@ fn run_selftest_cases() {
     // 2. JSONL checkpoint write + resume + malformed-line refusal.
     let tmp = TempDir::new("blaze-corpus-selftest-")
         .unwrap_or_else(|e| fail(SCRIPT, &format!("TempDir failed: {e}")));
+    let binary = tmp.path().join("digest-fixture");
+    let bytes = vec![42_u8; 32_769];
+    std::fs::write(&binary, &bytes)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("write digest fixture: {e}")));
+    let path = binary.to_str().unwrap_or_else(|| fail(SCRIPT, "non-UTF8 fixture path"));
+    let digest = rerun::compute_blaze_binary_digest(path).unwrap_or_else(|e| fail(SCRIPT, &e));
+    check(
+        digest == blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string(),
+        "compiler digest includes every chunk and the final partial read",
+    );
+    let small = tmp.path().join("tiny.crate");
+    std::fs::write(&small, [0_u8; 80])
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("write size fixture: {e}")));
+    let large = CrateSpec::registry("large".to_owned(), "1".to_owned(), Some(binary));
+    let tiny = CrateSpec::registry("tiny".to_owned(), "1".to_owned(), Some(small));
+    check(
+        large.schedule_loc(37) == 37 && tiny.schedule_loc(0) == 2
+            && schedule_flat(vec![large, tiny], scheduler::ScheduleOrder::Curriculum, &[])
+                .first().is_some_and(|spec| spec.name == "tiny"),
+        "prior LOC takes precedence and cold crates of equal weight sort by archive size",
+    );
     let ckpt = tmp.path().join("checkpoint.jsonl");
+    let mut check_args = Args::default();
+    check_args.harness.promote = false;
+    let spec = CrateSpec::registry("serde".to_owned(), "1.0.219".to_owned(), None);
+    let identity = Checkpoint::new(&spec, &check_args, &digest);
     let row_ok = CrateResult {
+        fail_kind: None,
+        stages: None,
+        checkpoint: Some(identity.clone()),
         name: "serde".to_owned(),
         version: "1.0.219".to_owned(),
         status: Status::Ok,
@@ -6181,6 +6493,9 @@ fn run_selftest_cases() {
         signature: "ok".to_owned(),
     };
     let row_err = CrateResult {
+        fail_kind: None,
+        stages: None,
+        checkpoint: None,
         name: "tokio".to_owned(),
         version: "1.44.0".to_owned(),
         status: Status::CompileErr,
@@ -6202,6 +6517,44 @@ fn run_selftest_cases() {
             && loaded.get(&("serde".to_owned(), "1.0.219".to_owned())) == Some(&row_ok)
             && loaded.get(&("tokio".to_owned(), "1.44.0".to_owned())) == Some(&row_err),
         "checkpoint round-trips and resumes exact CrateResult rows",
+    );
+    let warm_entry = driver::build_ledger_entry(
+        &row_err, &driver::RunMetrics::default(), &check_args, "fixture",
+    );
+    check(
+        warm_entry.elapsed_ms == 200 && row_err.wall_ms == 1500 && row_err.warm_ms == Some(200),
+        "a warm failure is charged only for its own invocation",
+    );
+    let fuel_row = CrateResult {
+        fail_kind: Some(ledger::FailKind::PerfAnomaly {
+            slowest_phase: "check".to_owned(), ms_per_kloc: 10, fuel_exhausted: true,
+        }),
+        ..row_err.clone()
+    };
+    check(
+        CrateResult::from_json_line(&fuel_row.to_json_line()).is_ok_and(|row| {
+            ratchet::flat_entries(&[row], Kind::Check).values().any(|entry| {
+                entry.fuel_exhausted && Some(&entry.fail_kind) == fuel_row.fail_kind.as_ref()
+            })
+        }),
+        "flat checkpoint preserves fuel exhaustion even when the first error is unrelated",
+    );
+    let local = CrateSpec { project: Some(Project::Perf(tmp.path().to_owned())), ..spec.clone() };
+    let local_identity = Checkpoint::new(&local, &check_args, &digest);
+    let local_row = CrateResult { checkpoint: Some(local_identity.clone()), ..row_ok.clone() };
+    check(
+        local_identity.execution_profile.is_empty() && !local_row.reusable_for(&local_identity),
+        "an unhashed local path cannot establish a reusable pass",
+    );
+    let legacy = CrateResult { checkpoint: None, ..row_ok.clone() };
+    check(
+        row_ok.reusable_for(&identity) && !legacy.reusable_for(&identity)
+            && !row_ok.reusable_for(&Checkpoint { kind: Kind::Test, ..identity.clone() })
+            && !row_ok.reusable_for(&Checkpoint { rev: "changed".to_owned(), ..identity.clone() })
+            && !row_ok.reusable_for(&Checkpoint::new(&spec, &check_args, "changed"))
+            && ratchet::flat_entries(&[legacy], Kind::Check).get("serde@1.0.219")
+                .is_some_and(|row| row.check_passed && !row.build_passed && !row.test_passed),
+        "checkpoint reuse requires the same command, compiler and revision",
     );
     let bad_ckpt = tmp.path().join("bad.jsonl");
     check(
@@ -6234,6 +6587,9 @@ fn run_selftest_cases() {
     let cluster_rows = vec![
         row_ok.clone(),
         CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "a".to_owned(),
             version: "1.0.0".to_owned(),
             status: Status::CompileErr,
@@ -6245,6 +6601,9 @@ fn run_selftest_cases() {
             signature: sig_a.clone(),
         },
         CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "b".to_owned(),
             version: "2.0.0".to_owned(),
             status: Status::CompileErr,
@@ -6256,6 +6615,9 @@ fn run_selftest_cases() {
             signature: sig_b,
         },
         CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "c".to_owned(),
             version: "0.1.0".to_owned(),
             status: Status::Timeout,
@@ -6269,10 +6631,8 @@ fn run_selftest_cases() {
     ];
     let clusters = build_pareto_clusters(&cluster_rows, &Args::default());
     check(
-        clusters.len() == 2
-            && clusters[0].impacted_crates == 2
-            && clusters[0].signature == sig_a
-            && clusters[1].impacted_crates == 1,
+        matches!(clusters.as_slice(), [first, second]
+            if first.impacted_crates == 2 && first.signature == sig_a && second.impacted_crates == 1),
         "Pareto cluster leaderboard ranks largest failure cluster first",
     );
 
@@ -6281,8 +6641,22 @@ fn run_selftest_cases() {
         parse_crate_tarball_filename("proc-macro2-1.0.94.crate")
             == Some(("proc-macro2".to_owned(), "1.0.94".to_owned()))
             && parse_crate_tarball_filename("rand_chacha-0.10.0-alpha.1.crate")
-                == Some(("rand_chacha".to_owned(), "0.10.0-alpha.1".to_owned())),
+                == Some(("rand_chacha".to_owned(), "0.10.0-alpha.1".to_owned()))
+            && parse_crate_tarball_filename("foo-2-1.0.0.crate")
+                == Some(("foo-2".to_owned(), "1.0.0".to_owned()))
+            && parse_crate_tarball_filename("foo-1.2.crate").is_none(),
         "parse_crate_tarball_filename splits hyphenated crate names and versions accurately",
+    );
+    let precedence = [
+        "1.0.0-rc", "1.0.0-rc.2", "1.0.0-rc.10", "1.0.0-rc.a", "1.0.0",
+    ];
+    check(
+        precedence.iter().zip(precedence.iter().skip(1)).all(|(a, b)| {
+            SemVer::parse(a).zip(SemVer::parse(b)).is_some_and(|(a, b)| a < b)
+        }) && SemVer::parse("1.0.0-rc.2+build.1")
+            .zip(SemVer::parse("1.0.0-rc.2+build.2"))
+            .is_some_and(|(a, b)| a == b),
+        "archive and dependency ordering share SemVer precedence and ignore build metadata",
     );
 
     let cli_args = parse_cli_flags(&[
@@ -6327,6 +6701,7 @@ fn run_selftest_cases() {
         .unwrap_or_else(|e| fail(SCRIPT, &format!("selftest bad json parse failed: {e}")));
     check(input::of::<Args>(&bad_json, "").is_err(), "strict JSON Input refuses unknown fields");
 
+    ladder_cases::run().unwrap_or_else(|e| fail(SCRIPT, &e));
     run_report_selftest_cases();
     run_suite_selftest_cases();
     rustc_suites_selftest();
@@ -6335,42 +6710,62 @@ fn run_selftest_cases() {
 
 fn run_suite_selftest_cases() {
     let check = |holds: bool, what: &str| expect(SCRIPT, holds, what);
-    let mut schedule = ["serde", "tokio", "bevy", "reth", "regex"];
-    schedule_lpt(&mut schedule, |name| estimate_crate_weight(name), |name| (*name, ""));
+    let schedule = ["tokio", "serde", "bevy", "reth", "regex"]
+        .map(|name| CrateSpec::registry(name.to_owned(), "1".to_owned(), None));
+    let ordered = schedule_flat(schedule.to_vec(), scheduler::ScheduleOrder::Curriculum, &[]);
     check(
-        schedule == ["reth", "bevy", "tokio", "regex", "serde"],
-        "LPT prioritizes heavy work and breaks ties by name",
+        ordered.iter().map(|spec| spec.name.as_str()).eq(["serde", "regex", "tokio", "bevy", "reth"]),
+        "flat curriculum starts small and breaks weight ties by input order",
+    );
+    check(
+        schedule_flat(schedule.to_vec(), scheduler::ScheduleOrder::Downloads, &[]) == schedule,
+        "flat downloads order preserves the source ranking",
     );
 
     let names =
         ["reth", "bevy", "helix", "freya", "tokio", "clap", "ripgrep", "just", "syn", "serde"];
     let mut manifest = String::from("# fixture\n\n");
     for (index, name) in names.iter().enumerate() {
-        let extra = if *name == "tokio" { "--allow-unsafe | BUILD=1,MODE=fast" } else { "- | -" };
+        let extra = if *name == "tokio" { "--offline | BUILD=1,MODE=fast" } else { "- | -" };
         push_line(
             &mut manifest,
             format_args!("{name} | example/{name} | v1 | {index:040x} | {} | {extra}", index + 1),
         );
     }
+    let repos = parse_flagship_manifest(&manifest).unwrap_or_else(|e| fail(SCRIPT, &e));
     check(
-        parse_flagship_manifest(&manifest).is_ok_and(|repos| {
-            repos.iter().map(|repo| repo.name.as_str()).eq(names)
-                && repos[4].weight == 5
-                && repos[4].check_args == ["--allow-unsafe"]
-                && repos[4].env.len() == 2
-        }),
+        repos.iter().map(|repo| repo.name.as_str()).eq(names)
+            && repos.get(4).is_some_and(|repo| {
+                repo.weight == 5 && repo.check_args == ["--offline"] && repo.env.len() == 2
+            }),
         "flagship parses ten records, argument words and environment pairs",
     );
     check(
         parse_flagship_manifest("a | e/a | v1 | abcd | 1 | - | -").is_err(),
         "flagship rejects abbreviated pins",
     );
+    let Some(repo) = repos.get(4) else { fail(SCRIPT, "missing flagship fixture") };
+    let profile = |repo: FlagshipRepo| {
+        let spec = CrateSpec {
+            name: repo.name.clone(), version: repo.tag.clone(), estimated_weight: repo.weight,
+            tarball: None, project: Some(Project::Flagship(repo)),
+        };
+        Checkpoint::new(&spec, &Args::default(), "fixture").execution_profile
+    };
+    let original = profile(repo.clone());
+    check(
+        !original.is_empty()
+            && original != profile(FlagshipRepo { rev: "f".repeat(40), ..repo.clone() })
+            && original != profile(FlagshipRepo { check_args: Vec::new(), ..repo.clone() })
+            && original != profile(FlagshipRepo { env: Vec::new(), ..repo.clone() }),
+        "flagship passes depend on the pin, command arguments and environment",
+    );
     let on_disk = Path::new(DEFAULT_FLAGSHIP_MANIFEST);
     if on_disk.is_file() {
         check(
             load_flagship_manifest(on_disk).is_ok_and(|repos| {
                 repos.iter().map(|repo| repo.name.as_str()).eq(names)
-                    && repos[4].check_args.is_empty()
+                    && repos.get(4).is_some_and(|repo| repo.check_args.is_empty())
             }),
             "checked-in flagship pins match the expected repositories and Tokio uses default flags",
         );
@@ -6498,13 +6893,28 @@ fn run_report_selftest_cases() {
     let fuel = "error: fuel exhausted after 1_000_000 operations (BLAZE_FUEL_LIMIT)";
     let ended = Ended::Exited(child::Measured { wall_ns: 10, rss_bytes: 0, cpu_ns: 0, status: 1 });
     let (status, exit_code) = classify_status(ended, fuel, &extract_first_error(fuel));
+    for mixed in [
+        "error[E0308]: mismatched types\nnote: could not resolve unsupported target windows",
+        "error: unknown failure\nnote: compile_error!(\"requires Windows\")",
+        "error: could not compile crate\nnote: failed to fetch dependency",
+    ] {
+        check(
+            classify_status(ended, mixed, &extract_first_error(mixed)).0 == Status::CompileErr,
+            "compiler diagnostics take precedence over incidental environment keywords",
+        );
+    }
     check(
-        status == Status::Timeout
-            && normalize_signature(status, exit_code, fuel, 60) == "timeout: fuel exhausted",
+        status == Status::CompileErr
+            && normalize_signature(status, exit_code, fuel, 60) == "fuel exhausted"
+            && evaluate_glacier_outcome(ended, fuel, fuel).0 == Status::CompileErr
+            && evaluate_ui_outcome(&parse_ui_directives("//@ check-fail"), ended, fuel).0 == Status::CompileErr,
         "fuel exhaustion becomes a bounded failure with a stable signature",
     );
 
     let row = |name: &str, wall_ms, status: Status, signature: &str| CrateResult {
+        fail_kind: None,
+        stages: None,
+        checkpoint: None,
         name: name.to_owned(),
         version: "1.0.0".to_owned(),
         status,
@@ -6530,15 +6940,30 @@ fn run_report_selftest_cases() {
     ];
     let clusters = build_pareto_clusters(&examples, &args);
     check(
-        clusters.len() == 2
-            && clusters[0].rank == 1
-            && clusters[0].impacted_crates == 4
-            && clusters[0].examples == ["b@1.0.0", "aa@1.0.0", "c@1.0.0"]
-            && clusters[0].repro_cmd.contains("--suite crater --only b@1.0.0"),
+        matches!(clusters.as_slice(), [first, _]
+            if first.rank == 1
+                && first.impacted_crates == 4
+                && first.examples == ["b@1.0.0", "aa@1.0.0", "c@1.0.0"]
+                && first.repro_cmd.contains("--suite crater --only b@1.0.0")),
         "blast-radius ranking chooses the three smallest repros and pins the quickest example",
     );
 
     let serde_ok = row("serde", 20, Status::Ok, "ok");
+    let wrapper = Args { kind: Kind::Test, mode: Mode::Wrapper, ..Args::default() };
+    let legacy = json::object([("kind", json::text("test")), ("mode", json::text("wrapper"))]);
+    let flagship = json::object([
+        ("kind", json::text("test")),
+        ("mode", json::text("wrapper")),
+        ("suite", json::text("flagship")),
+    ]);
+    check(parse_report_kind(&flagship) == Ok(Kind::Test), "flagship checkouts run real tests");
+    let probe_kind = Kind::from_target(driver::effective_target_layer(&wrapper));
+    check(
+        probe_kind == Kind::Build && parse_report_kind(&legacy) == Ok(probe_kind)
+            && ratchet::flat_entries(std::slice::from_ref(&serde_ok), probe_kind)
+                .get("serde@1.0.0").is_some_and(|entry| entry.build_passed && !entry.test_passed),
+        "synthetic probes report a library build even when the requested stage was test",
+    );
     let log_err = row("log", 20, Status::CompileErr, "old error");
     let mut bench = row("bench", 40, Status::Ok, "ok");
     bench.warm_ms = Some(8);
@@ -6551,15 +6976,13 @@ fn run_report_selftest_cases() {
         skipped,
         row("other", 30, Status::CompileErr, "new error"),
     ];
-    let diff = diff_reports(&baseline, &current);
+    let diff = diff_reports(&baseline, args.kind, &current, args.kind);
     check(
-        diff.regressions.as_slice() == &current[..1]
-            && diff.fixes.as_slice() == &current[1..2]
-            && diff.new_clusters.len() == 1
-            && diff.new_clusters[0].signature == "new error"
-            && diff.new_clusters[0].impacted_crates == 2
-            && diff.resolved_clusters.len() == 1
-            && diff.resolved_clusters[0].signature == "old error"
+        current.get(..1) == Some(diff.regressions.as_slice())
+            && current.get(1..2) == Some(diff.fixes.as_slice())
+            && matches!(diff.new_clusters.as_slice(), [new]
+                if new.signature == "new error" && new.impacted_crates == 2)
+            && matches!(diff.resolved_clusters.as_slice(), [old] if old.signature == "old error")
             && diff.baseline_pass_rate_tenths == 667
             && diff.current_pass_rate_tenths == 500
             && diff.pass_rate_delta_tenths == -167,
@@ -6583,10 +7006,43 @@ fn run_report_selftest_cases() {
     };
     let markdown = render_pareto_report(&current, &meta, &args, Some(&diff));
     check(
-        markdown.contains("**Cluster #1 [2 crates]** (`compile_err`): `new error`")
+        markdown.starts_with("## Regressions")
+            && markdown.contains("**Cluster #1 [2 crates]** (`compile_err`): `new error`")
             && markdown.contains("**Pass Rate:** 50.0% (2 / 4)")
             && markdown.contains("| bench | 40 | 8 |"),
         "Markdown renders blast radius, runnable pass rate, and both benchmark timings",
+    );
+    let specs = ["slow", "unknown", "quick"]
+        .map(|name| CrateSpec::registry(name.to_owned(), "1.0.0".to_owned(), None));
+    let mut old = [row("slow", 200, Status::Ok, "ok"), row("quick", 40, Status::Ok, "ok")];
+    let ordered = schedule_flat(specs.to_vec(), scheduler::ScheduleOrder::Fastest, &old);
+    check(
+        ordered.iter().map(|spec| spec.name.as_str()).eq(["quick", "slow", "unknown"]),
+        "flat fastest prefers prior latency and leaves unknown costs until last",
+    );
+    let [_, quick] = &mut old;
+    quick.rss_bytes = 16 * MIB_BYTES;
+    let mut changed = old.clone();
+    let [slow, quick] = &mut changed;
+    slow.wall_ms = 250;
+    quick.rss_bytes = 20 * MIB_BYTES;
+    let at_limit = diff_reports(&old, args.kind, &changed, args.kind);
+    check(
+        !render_pareto_report(&changed, &meta, &args, Some(&at_limit)).starts_with("## Regressions"),
+        "exactly 25% growth does not trip the flat ratchet",
+    );
+    let [slow, quick] = &mut changed;
+    slow.wall_ms = 251;
+    quick.rss_bytes = 21 * MIB_BYTES;
+    let over_limit = diff_reports(&old, args.kind, &changed, args.kind);
+    let markdown = render_pareto_report(&changed, &meta, &args, Some(&over_limit));
+    check(
+        markdown.split_once("# Blaze").is_some_and(|(header, _)| {
+            header.starts_with("## Regressions")
+                && header.contains("slow@1.0.0")
+                && header.contains("quick@1.0.0")
+        }),
+        "wall time and RSS regressions lead the flat report without a correctness failure",
     );
     let rendered = render_json_report(&current, &meta, &args, Some(&diff));
     let report = json::parse(&rendered)
@@ -6605,8 +7061,10 @@ fn run_report_selftest_cases() {
                 .get("clusters")
                 .and_then(Value::as_list)
                 .is_some_and(|clusters| clusters.len() == 1)
+            && report.get("regressions") == Some(&diff.ratchet.regressions_json())
             && report.get("diff") == Some(&report_diff_json(&diff))
-            && parse_json_report_results(&rendered).is_ok_and(|rows| rows.as_slice() == current),
+            && parse_json_report_results(&rendered)
+                .is_ok_and(|(kind, rows)| kind == meta.kind && rows.as_slice() == current),
         "JSON report round-trips counts, clusters, baseline diff, and exact rows with warm timings",
     );
 }
@@ -6617,7 +7075,12 @@ fn selftest() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| {
+            fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))
+        }))
+        .collect();
     match args.as_slice() {
         [one] if one == "selftest" => selftest(),
         [one] if one == "-h" || one == "--help" => {
@@ -6640,8 +7103,44 @@ fn main() {
 }
 
 #[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Args, CrateResult, CrateSpec, DISABLED_TEST_CFG_ATOM, Duration, GIB_BYTES, HttpOutcome,
+        Kind, MIB_BYTES, Mode, Path, ReportMeta, RunningCounts, SemVer, Source, SparseIndexCache,
+        Status, TempDir, append_checkpoint, classify_http_status, default_top_cache_path,
+        extract_first_error, format_progress_summary, input, json, load_checkpoint, load_top_crates,
+        must_ok, neutralize_cfg_test_in_rust_source, normalize_signature, parse_cli_flags,
+        parse_curl_http_response, remove_extra_target_files_for_check, render_pareto_report,
+        resolve_cargo_lock, retry_backoff_for_attempt, run_selftest_cases, semver_matches,
+        shard_home_path, sparse_index_relpath, strip_dev_and_extra_targets_from_toml,
+        validate_tmpfs_root, write_top_cache,
+    };
+    #[cfg(unix)]
+    use super::{copy_tree_safe_symlinks, create_symlink, seed_tmpfs_blaze_home};
+
+    #[track_caller]
+    fn must_some<T>(value: Option<T>, context: &str) -> T {
+        let Some(value) = value else { panic!("{context}") };
+        value
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    fn must_err<T: std::fmt::Debug, E>(result: Result<T, E>, context: &str) -> E {
+        match result {
+            Err(error) => error,
+            Ok(value) => panic!("{context}: got {value:?}"),
+        }
+    }
 
     #[test]
     fn selftest_passes() {
@@ -6662,9 +7161,12 @@ mod tests {
 
     #[test]
     fn checkpoint_resume_skips_completed_and_preserves_order() {
-        let tmp = TempDir::new("blaze-corpus-unit-ckpt-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-ckpt-"), "tempdir");
         let ckpt = tmp.path().join("state.jsonl");
         let first = CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "alpha".to_owned(),
             version: "1.0.0".to_owned(),
             status: Status::Ok,
@@ -6676,6 +7178,9 @@ mod tests {
             signature: "ok".to_owned(),
         };
         let second = CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "beta".to_owned(),
             version: "2.1.0".to_owned(),
             status: Status::Timeout,
@@ -6686,9 +7191,9 @@ mod tests {
             first_error: "timed out after 60s".to_owned(),
             signature: "timeout: exceeded 60s".to_owned(),
         };
-        append_checkpoint(&ckpt, &first).expect("append first");
-        append_checkpoint(&ckpt, &second).expect("append second");
-        let loaded = load_checkpoint(&ckpt).expect("reload");
+        must_ok(append_checkpoint(&ckpt, &first), "append first");
+        must_ok(append_checkpoint(&ckpt, &second), "append second");
+        let loaded = must_ok(load_checkpoint(&ckpt), "reload");
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded.get(&("alpha".to_owned(), "1.0.0".to_owned())), Some(&first));
         assert_eq!(loaded.get(&("beta".to_owned(), "2.1.0".to_owned())), Some(&second));
@@ -6706,13 +7211,16 @@ mod tests {
         let s2 = normalize_signature(Status::CompileErr, 1, &e2, 60);
         assert_eq!(s1, s2);
         assert!(s1.contains("E0277"));
-        assert!(s1.contains("<path>"));
+        assert!(s1.contains("<src>.rs:<line>"));
     }
 
     #[test]
     fn pareto_report_contains_metrics_and_clusters() {
         let rows = vec![
             CrateResult {
+                fail_kind: None,
+                stages: None,
+                checkpoint: None,
                 name: "itoa".to_owned(),
                 version: "1.0.18".to_owned(),
                 status: Status::Ok,
@@ -6724,6 +7232,9 @@ mod tests {
                 signature: "ok".to_owned(),
             },
             CrateResult {
+                fail_kind: None,
+                stages: None,
+                checkpoint: None,
                 name: "foo".to_owned(),
                 version: "0.1.0".to_owned(),
                 status: Status::CompileErr,
@@ -6764,12 +7275,17 @@ mod tests {
         assert_eq!(sparse_index_relpath("syn"), "3/s/syn");
         assert_eq!(sparse_index_relpath("Serde"), "se/rd/serde");
 
-        let v105 = SemVer::parse("1.0.5").expect("semver");
-        let v120 = SemVer::parse("1.2.0").expect("semver");
-        let v200 = SemVer::parse("2.0.0").expect("semver");
-        let v023 = SemVer::parse("0.2.3").expect("semver");
-        let v030 = SemVer::parse("0.3.0").expect("semver");
+        let v105 = must_some(SemVer::parse("1.0.5"), "semver");
+        let v120 = must_some(SemVer::parse("1.2.0"), "semver");
+        let v200 = must_some(SemVer::parse("2.0.0"), "semver");
+        let v023 = must_some(SemVer::parse("0.2.3"), "semver");
+        let v030 = must_some(SemVer::parse("0.3.0"), "semver");
         assert!(semver_matches("^1.0", &v120));
+        assert!(semver_matches("^1.0.*", &v120));
+        assert!(!semver_matches("1.0.*", &v120));
+        assert!(!semver_matches("1.*.3", &v120));
+        assert!(!semver_matches(">1", &v120));
+        assert!(SemVer::parse("1.2.3.4").is_none());
         assert!(!semver_matches("^1.0", &v200));
         assert!(semver_matches("~1.0.1", &v105));
         assert!(!semver_matches("~1.0.1", &v120));
@@ -6777,28 +7293,32 @@ mod tests {
         assert!(!semver_matches("^0.2.1", &v030));
         assert!(semver_matches(">=1.0.0, <2.0.0", &v120));
 
-        let tmp = TempDir::new("blaze-corpus-unit-idx-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-idx-"), "tempdir");
         let idx_dir = tmp.path().join("sparse");
-        std::fs::create_dir_all(&idx_dir).expect("mkdir");
-        std::fs::write(
-            idx_dir.join("alpha.ndjson"),
-            r#"{"name":"alpha","vers":"1.0.0","deps":[{"name":"beta_alias","package":"beta","req":"^0.2","features":[],"optional":false,"default_features":true,"kind":"normal"},{"name":"crit","req":"^0.8","features":[],"optional":false,"default_features":true,"kind":"dev"}],"cksum":"aaaa","features":{},"yanked":false}"#,
-        )
-        .expect("write alpha");
-        std::fs::write(
-            idx_dir.join("beta.ndjson"),
-            concat!(
-                r#"{"name":"beta","vers":"0.2.1","deps":[],"cksum":"bbbb1","features":{},"yanked":false}"#,
-                "\n",
-                r#"{"name":"beta","vers":"0.2.9","deps":[],"cksum":"bbbb9","features":{},"yanked":false}"#,
-                "\n",
-                r#"{"name":"beta","vers":"0.3.0","deps":[],"cksum":"bbbb3","features":{},"yanked":false}"#
+        must_ok(std::fs::create_dir_all(&idx_dir), "mkdir");
+        must_ok(
+            std::fs::write(
+                idx_dir.join("alpha.ndjson"),
+                r#"{"name":"alpha","vers":"1.0.0","deps":[{"name":"beta_alias","package":"beta","req":"^0.2","features":[],"optional":false,"default_features":true,"kind":"normal"},{"name":"crit","req":"^0.8","features":[],"optional":false,"default_features":true,"kind":"dev"}],"cksum":"aaaa","features":{},"yanked":false}"#,
             ),
-        )
-        .expect("write beta");
+            "write alpha",
+        );
+        must_ok(
+            std::fs::write(
+                idx_dir.join("beta.ndjson"),
+                concat!(
+                    r#"{"name":"beta","vers":"0.2.1","deps":[],"cksum":"bbbb1","features":{},"yanked":false}"#,
+                    "\n",
+                    r#"{"name":"beta","vers":"0.2.9","deps":[],"cksum":"bbbb9","features":{},"yanked":false}"#,
+                    "\n",
+                    r#"{"name":"beta","vers":"0.3.0","deps":[],"cksum":"bbbb3","features":{},"yanked":false}"#
+                ),
+            ),
+            "write beta",
+        );
         let cache = SparseIndexCache::new(idx_dir, true);
         let spec = CrateSpec::registry("alpha".to_owned(), "1.0.0".to_owned(), None);
-        let lock = resolve_cargo_lock(&spec, false, None, &cache).expect("resolve");
+        let lock = must_ok(resolve_cargo_lock(&spec, false, None, &cache), "resolve");
         assert!(lock.contains("name = \"alpha\""));
         assert!(lock.contains("name = \"beta\""));
         assert!(lock.contains("version = \"0.2.9\""));
@@ -6846,26 +7366,29 @@ cc = \"1\"
 
     #[test]
     fn remove_extra_target_files_cleans_dirs_and_custom_paths_without_touching_src() {
-        let tmp = TempDir::new("blaze-corpus-unit-extra-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-extra-"), "tempdir");
         let root = tmp.path();
-        std::fs::create_dir_all(root.join("src")).expect("src dir");
-        std::fs::create_dir_all(root.join("tests")).expect("tests dir");
-        std::fs::create_dir_all(root.join("benches")).expect("benches dir");
-        std::fs::create_dir_all(root.join("examples")).expect("examples dir");
-        std::fs::create_dir_all(root.join("extra")).expect("extra dir");
-        std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib");
-        std::fs::write(root.join("tests/it.rs"), "#[test] fn a() {}\n").expect("write test");
-        std::fs::write(root.join("benches/b.rs"), "fn main() {}\n").expect("write bench");
-        std::fs::write(root.join("examples/e.rs"), "fn main() {}\n").expect("write example");
-        std::fs::write(root.join("extra/bench.rs"), "fn main() {}\n").expect("write extra");
+        must_ok(std::fs::create_dir_all(root.join("src")), "src dir");
+        must_ok(std::fs::create_dir_all(root.join("tests")), "tests dir");
+        must_ok(std::fs::create_dir_all(root.join("benches")), "benches dir");
+        must_ok(std::fs::create_dir_all(root.join("examples")), "examples dir");
+        must_ok(std::fs::create_dir_all(root.join("extra")), "extra dir");
+        must_ok(std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n"), "write lib");
+        must_ok(std::fs::write(root.join("tests/it.rs"), "#[test] fn a() {}\n"), "write test");
+        must_ok(std::fs::write(root.join("benches/b.rs"), "fn main() {}\n"), "write bench");
+        must_ok(std::fs::write(root.join("examples/e.rs"), "fn main() {}\n"), "write example");
+        must_ok(std::fs::write(root.join("extra/bench.rs"), "fn main() {}\n"), "write extra");
 
-        remove_extra_target_files_for_check(
-            root,
-            &[
-                "extra/bench.rs".to_owned(),
-                "src/lib.rs".to_owned(),
-                "../escape.rs".to_owned(),
-            ],
+        must_ok(
+            remove_extra_target_files_for_check(
+                root,
+                &[
+                    "extra/bench.rs".to_owned(),
+                    "src/lib.rs".to_owned(),
+                    "../escape.rs".to_owned(),
+                ],
+            ),
+            "remove extra targets",
         );
         assert!(root.join("src/lib.rs").is_file());
         assert!(!root.join("tests").exists());
@@ -6904,7 +7427,7 @@ pub fn fuzz_helper() {}
 #[cfg(all(test, not(loom)))]
 mod inline_tests {
     use itertools::Itertools;
-    use proptest::prelude::*;
+    use proptest::prelude::Strategy;
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -6936,7 +7459,7 @@ fn bare_unit_test() {}
 
     #[test]
     fn top_cache_txt_round_trips_and_skips_network_on_resume() {
-        let tmp = TempDir::new("blaze-corpus-unit-topcache-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-topcache-"), "tempdir");
         let cache = default_top_cache_path(tmp.path(), 1000);
         assert_eq!(cache, tmp.path().join("top-1000.txt"));
 
@@ -6945,20 +7468,19 @@ fn bare_unit_test() {}
             CrateSpec::registry("indexmap".to_owned(), "2.14.2".to_owned(), None),
             CrateSpec::registry("base64".to_owned(), "0.23.1".to_owned(), None),
         ];
-        write_top_cache(&cache, &specs).expect("write top-1000.txt");
-        let raw = std::fs::read_to_string(&cache).expect("read top-1000.txt");
+        must_ok(write_top_cache(&cache, &specs), "write top-1000.txt");
+        let raw = must_ok(std::fs::read_to_string(&cache), "read top-1000.txt");
         assert_eq!(raw, "serde 1.0.228\nindexmap 2.14.2\nbase64 0.23.1\n");
 
         // Resume via load_top_crates reads the cached file directly and honours `limit`.
-        let reloaded = load_top_crates(2, Some(&cache)).expect("load cached top");
+        let reloaded = must_ok(load_top_crates(2, Some(&cache)), "load cached top");
         assert_eq!(reloaded.len(), 2);
-        assert_eq!(reloaded[0], specs[0]);
-        assert_eq!(reloaded[1], specs[1]);
+        assert!(reloaded.iter().eq(specs.iter().take(2)));
     }
 
     #[test]
     fn crates_io_http_retry_and_backoff_handle_429_and_5xx() {
-        let (body, code) = parse_curl_http_response("{\"crates\":[]}\n200\n").expect("parse 200");
+        let (body, code) = must_ok(parse_curl_http_response("{\"crates\":[]}\n200\n"), "parse 200");
         assert_eq!(body, "{\"crates\":[]}");
         assert_eq!(code, 200);
         assert_eq!(classify_http_status(200), HttpOutcome::Ok);
@@ -7003,109 +7525,124 @@ fn bare_unit_test() {}
     #[cfg(unix)]
     #[test]
     fn copy_tree_safe_symlinks_preserves_clang_relative_symlinks_and_refuses_escapes() {
-        let tmp = TempDir::new("blaze-corpus-unit-clang-sym-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-clang-sym-"), "tempdir");
         let src_tc = tmp.path().join("src-toolchain");
         let clang_bin = src_tc.join("clang/abc123/bin");
         let clang_lib = src_tc.join("clang/abc123/lib");
-        std::fs::create_dir_all(&clang_bin).expect("mkdir clang bin");
-        std::fs::create_dir_all(&clang_lib).expect("mkdir clang lib");
-        std::fs::write(clang_bin.join("clang-23"), b"fake-clang-23").expect("write clang-23");
-        std::fs::write(clang_bin.join("lld"), b"fake-lld").expect("write lld");
-        std::fs::write(clang_lib.join("libclang.so.23.1.4"), b"fake-libclang")
-            .expect("write libclang");
+        must_ok(std::fs::create_dir_all(&clang_bin), "mkdir clang bin");
+        must_ok(std::fs::create_dir_all(&clang_lib), "mkdir clang lib");
+        must_ok(std::fs::write(clang_bin.join("clang-23"), b"fake-clang-23"), "write clang-23");
+        must_ok(std::fs::write(clang_bin.join("lld"), b"fake-lld"), "write lld");
+        must_ok(std::fs::write(clang_lib.join("libclang.so.23.1.4"), b"fake-libclang"), "write libclang");
 
-        create_symlink(Path::new("clang-23"), &clang_bin.join("clang")).expect("link clang");
-        create_symlink(Path::new("clang"), &clang_bin.join("clang++")).expect("link clang++");
-        create_symlink(Path::new("lld"), &clang_bin.join("ld.lld")).expect("link ld.lld");
-        create_symlink(
-            Path::new("libclang.so.23.1.4"),
-            &clang_lib.join("libclang.so.23.1"),
-        )
-        .expect("link libclang.so.23.1");
-        create_symlink(
-            Path::new("libclang.so.23.1"),
-            &clang_lib.join("libclang.so"),
-        )
-        .expect("link libclang.so");
-        create_symlink(Path::new("../bin/clang-23"), &clang_lib.join("parent-ok"))
-            .expect("link parent-ok");
+        must_ok(create_symlink(Path::new("clang-23"), &clang_bin.join("clang")), "link clang");
+        must_ok(create_symlink(Path::new("clang"), &clang_bin.join("clang++")), "link clang++");
+        must_ok(create_symlink(Path::new("lld"), &clang_bin.join("ld.lld")), "link ld.lld");
+        must_ok(
+            create_symlink(
+                Path::new("libclang.so.23.1.4"),
+                &clang_lib.join("libclang.so.23.1"),
+            ),
+            "link libclang.so.23.1",
+        );
+        must_ok(
+            create_symlink(
+                Path::new("libclang.so.23.1"),
+                &clang_lib.join("libclang.so"),
+            ),
+            "link libclang.so",
+        );
+        must_ok(
+            create_symlink(Path::new("../bin/clang-23"), &clang_lib.join("parent-ok")),
+            "link parent-ok",
+        );
 
         let dst_tc = tmp.path().join("dst-toolchain");
-        copy_tree_safe_symlinks(&src_tc, &dst_tc).expect("copy safe symlinks");
+        must_ok(copy_tree_safe_symlinks(&src_tc, &dst_tc), "copy safe symlinks");
 
         let dst_clang = dst_tc.join("clang/abc123/bin/clang");
         let dst_clangxx = dst_tc.join("clang/abc123/bin/clang++");
         let dst_lld = dst_tc.join("clang/abc123/bin/ld.lld");
         let dst_lib = dst_tc.join("clang/abc123/lib/libclang.so");
         let dst_parent_ok = dst_tc.join("clang/abc123/lib/parent-ok");
-        assert!(std::fs::symlink_metadata(&dst_clang).expect("stat clang").file_type().is_symlink());
-        assert_eq!(std::fs::read_link(&dst_clang).expect("read_link clang"), Path::new("clang-23"));
-        assert_eq!(std::fs::read_link(&dst_clangxx).expect("read_link clang++"), Path::new("clang"));
-        assert_eq!(std::fs::read_link(&dst_lld).expect("read_link ld.lld"), Path::new("lld"));
+        assert!(must_ok(std::fs::symlink_metadata(&dst_clang), "stat clang").file_type().is_symlink());
+        assert_eq!(must_ok(std::fs::read_link(&dst_clang), "read_link clang"), Path::new("clang-23"));
+        assert_eq!(must_ok(std::fs::read_link(&dst_clangxx), "read_link clang++"), Path::new("clang"));
+        assert_eq!(must_ok(std::fs::read_link(&dst_lld), "read_link ld.lld"), Path::new("lld"));
         assert_eq!(
-            std::fs::read_link(&dst_lib).expect("read_link libclang.so"),
+            must_ok(std::fs::read_link(&dst_lib), "read_link libclang.so"),
             Path::new("libclang.so.23.1")
         );
-        assert_eq!(std::fs::read(&dst_clangxx).expect("follow clang++"), b"fake-clang-23");
-        assert_eq!(std::fs::read(&dst_lld).expect("follow ld.lld"), b"fake-lld");
-        assert_eq!(std::fs::read(&dst_lib).expect("follow libclang.so"), b"fake-libclang");
-        assert_eq!(std::fs::read(&dst_parent_ok).expect("follow parent-ok"), b"fake-clang-23");
+        assert_eq!(must_ok(std::fs::read(&dst_clangxx), "follow clang++"), b"fake-clang-23");
+        assert_eq!(must_ok(std::fs::read(&dst_lld), "follow ld.lld"), b"fake-lld");
+        assert_eq!(must_ok(std::fs::read(&dst_lib), "follow libclang.so"), b"fake-libclang");
+        assert_eq!(must_ok(std::fs::read(&dst_parent_ok), "follow parent-ok"), b"fake-clang-23");
 
         // Seeding a shard home symlinks `toolchain/` directly with zero copy overhead.
         let shard0 = shard_home_path(tmp.path(), 0, 2);
         let shard1 = shard_home_path(tmp.path(), 1, 2);
-        seed_tmpfs_blaze_home(&dst_tc, &shard0).expect("seed shard 0");
-        seed_tmpfs_blaze_home(&dst_tc, &shard1).expect("seed shard 1");
+        must_ok(seed_tmpfs_blaze_home(&dst_tc, &shard0), "seed shard 0");
+        must_ok(seed_tmpfs_blaze_home(&dst_tc, &shard1), "seed shard 1");
         let s0_tc = shard0.join(blaze_paths::home::TOOLCHAIN);
         let s1_tc = shard1.join(blaze_paths::home::TOOLCHAIN);
-        assert!(std::fs::symlink_metadata(&s0_tc).expect("stat s0 tc").file_type().is_symlink());
-        assert!(std::fs::symlink_metadata(&s1_tc).expect("stat s1 tc").file_type().is_symlink());
+        assert!(must_ok(std::fs::symlink_metadata(&s0_tc), "stat s0 tc").file_type().is_symlink());
+        assert!(must_ok(std::fs::symlink_metadata(&s1_tc), "stat s1 tc").file_type().is_symlink());
         assert_eq!(
-            std::fs::read(s0_tc.join("clang/abc123/bin/clang")).expect("read via shard0"),
+            must_ok(std::fs::read(s0_tc.join("clang/abc123/bin/clang")), "read via shard0"),
             b"fake-clang-23"
         );
         assert_eq!(
-            std::fs::read(s1_tc.join("clang/abc123/bin/ld.lld")).expect("read via shard1"),
+            must_ok(std::fs::read(s1_tc.join("clang/abc123/bin/ld.lld")), "read via shard1"),
             b"fake-lld"
         );
 
         // Escaping relative symlink MUST be refused.
         let esc_src = tmp.path().join("esc-src");
-        std::fs::create_dir_all(esc_src.join("clang/bin")).expect("mkdir esc");
-        create_symlink(
-            Path::new("../../../etc/passwd"),
-            &esc_src.join("clang/bin/escape"),
-        )
-        .expect("create escaping link");
-        let esc_err = copy_tree_safe_symlinks(&esc_src, &tmp.path().join("esc-dst"))
-            .expect_err("escaping symlink must be refused");
+        must_ok(std::fs::create_dir_all(esc_src.join("clang/bin")), "mkdir esc");
+        must_ok(
+            create_symlink(
+                Path::new("../../../etc/passwd"),
+                &esc_src.join("clang/bin/escape"),
+            ),
+            "create escaping link",
+        );
+        let esc_err = must_err(
+            copy_tree_safe_symlinks(&esc_src, &tmp.path().join("esc-dst")),
+            "escaping symlink must be refused",
+        );
         assert!(esc_err.contains("escaping symlink"), "unexpected err: {esc_err}");
 
         // Absolute symlink MUST be refused.
         let abs_src = tmp.path().join("abs-src");
-        std::fs::create_dir_all(abs_src.join("clang/bin")).expect("mkdir abs");
-        create_symlink(Path::new("/etc/passwd"), &abs_src.join("clang/bin/abs"))
-            .expect("create absolute link");
-        let abs_err = copy_tree_safe_symlinks(&abs_src, &tmp.path().join("abs-dst"))
-            .expect_err("absolute symlink must be refused");
+        must_ok(std::fs::create_dir_all(abs_src.join("clang/bin")), "mkdir abs");
+        must_ok(
+            create_symlink(Path::new("/etc/passwd"), &abs_src.join("clang/bin/abs")),
+            "create absolute link",
+        );
+        let abs_err = must_err(
+            copy_tree_safe_symlinks(&abs_src, &tmp.path().join("abs-dst")),
+            "absolute symlink must be refused",
+        );
         assert!(abs_err.contains("absolute symlink"), "unexpected err: {abs_err}");
     }
 
     #[test]
     fn store_shards_cli_json_and_home_paths() {
-        let cli = parse_cli_flags(&[
-            "--jobs".to_owned(),
-            "8".to_owned(),
-            "--store-shards".to_owned(),
-            "4".to_owned(),
-        ])
-        .expect("parse --store-shards 4");
+        let cli = must_ok(
+            parse_cli_flags(&[
+                "--jobs".to_owned(),
+                "8".to_owned(),
+                "--store-shards".to_owned(),
+                "4".to_owned(),
+            ]),
+            "parse --store-shards 4",
+        );
         assert_eq!(cli.store_shards, 4);
         assert!(parse_cli_flags(&["--store-shards".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_cli_flags(&["--store-shards".to_owned(), "65".to_owned()]).is_err());
 
-        let jval = json::parse(r#"{"store_shards": 4, "jobs": 8}"#).expect("json");
-        let parsed = input::of::<Args>(&jval, "").expect("parse json store_shards");
+        let jval = must_ok(json::parse(r#"{"store_shards": 4, "jobs": 8}"#), "json");
+        let parsed = must_ok(input::of::<Args>(&jval, ""), "parse json store_shards");
         assert_eq!(parsed.store_shards, 4);
 
         #[expect(

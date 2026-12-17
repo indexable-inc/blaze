@@ -5,7 +5,7 @@
 //! # A model, in the shape an author (or a language model) writes it
 //!
 //! ```ignore
-//! use blaze_cad::prelude::*;
+//! use blaze_cad::prelude::{BoxOpts, Length, MinWallOpts, Model, ModelOpts, PartOpts, Shown, min_wall};
 //!
 //! let mut model = Model::new(ModelOpts { alloc, .. });
 //! let g = model.graph();
@@ -46,7 +46,7 @@
 //! writes nothing: tapes and graphs are recomputed from the text in microseconds.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes, core_float_math, default_field_values)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -54,9 +54,6 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
-
-#[cfg(test)]
-extern crate std;
 
 mod asset;
 mod camera_fidelity;
@@ -76,7 +73,7 @@ mod math_tests;
 mod tests;
 
 pub use asset::{
-    AssetBakeOpts, AssetFidelityPolicy, AssetPreset, AssetReport, BudgetInput, BudgetStatus, ExportedPart, GameAsset,
+    AssetBakeOpts, AssetFidelityPolicy, AssetPreset, AssetReport, BudgetInput, BudgetStatus, ExportedPart, GameAsset, GameAssetData,
     GameAssetOpts, PartDecal, PartFeature, PartFeatureReport, PartMaterialRegion, PartReport, PartSocket, PbrMeshOpts,
     PublishCheckOpts, PublishFailure, PublishPlant, PublishProof, allocate_budgets, build_game_asset,
     build_game_asset_planted, publish_game_asset,
@@ -102,7 +99,7 @@ pub use blaze_cad_picture::{
 };
 pub use blaze_pbr::{OwnedTexture, ProceduralKind, SurfacePbr, SynthesizedPack, synthesize_cc0_pack};
 pub use camera_fidelity::{
-    CameraFidelityOpts, CameraFidelityPlant, CameraFidelityReport, CameraLodReport, DecalLegibility, DecalSpec,
+    CameraFidelityOpts, CameraFidelityPlant, CameraFidelityReport, CameraFidelityRows, CameraLodReport, DecalLegibility, DecalSpec,
     GameCameraPreset, GameCameraRig, GlbPreviewOpts, GlbRenderSet, GlbRevisionComparison, GlbRevisionView, GlbViewRender,
     NamedCamera, SeamSpec, SeamVisibility, SilhouetteShift, check_camera_fidelity, check_camera_fidelity_planted,
     compare_glb_revisions, render_glb_views,
@@ -118,7 +115,7 @@ pub use check::{
 /// 290.039, -0.586) mm".
 pub use blaze_text::Shown;
 pub use export::{
-    ColliderMode, ExportLodOpts, ExportOpts, ExportStlOpts, Exported, ExportedStl, LodProjection, PartCount, STEEL, STEEL_ONLY,
+    ColliderMode, ExportLodOpts, ExportOpts, ExportStlOpts, Exported, ExportedData, ExportedStl, LodProjection, PartCount, STEEL, STEEL_ONLY,
     SectionSvgOpts, export_glb, export_section_svg, export_stl, picture, picture_exported_scene, picture_mesh, picture_studio,
     quad_preview_png, quad_preview_solid, transform_of,
 };
@@ -135,17 +132,17 @@ pub use fidelity::{
 };
 pub use part::{
     DecimatePartOpts, MassProperties, MeshPartOpts, Part, PartBudget, PartOpts, RoundEdgesOpts, TriangleBudget, assemble,
-    decimate_mesh, gyroid, intersect_all, mass_properties, mass_properties_planted, mesh_part, part_tape, placed, placed_tape,
+    checked_mass_properties, decimate_mesh, gyroid, intersect_all, mass_properties, mass_properties_planted, mesh_part, part_tape, placed, placed_tape,
     round_edges, round_edges_planted, union_all,
 };
 pub use region::{
     AttachmentFrame, Curve2dPoint, DerivedPanel, FilletKind, PanelOpts, PatternOpts, PatternResult, ProjectCurveOpts,
-    RegionSelector, SelectedRoundOpts, SurfaceCurve, SurfaceCurvePoint, SurfacePattern, SurfaceRegion, SurfaceRegionOpts,
+    RegionSelector, SelectedRoundOpts, SurfaceCurve, SurfaceCurveData, SurfaceCurvePoint, SurfacePattern, SurfaceRegion, SurfaceRegionOpts,
     SurfaceSweepOpts, SweptSurfaceFeature, TrimMode, derive_panel, fill_region_pattern, project_curve_to_surface, resolve_region,
     round_selected_edges, snap_to_surface, sweep_on_surface,
 };
 pub use surface::{
-    BakeOpts, BakedMaps, BakedTexture, Decal, DecalMaterial, DecalOpts, DecalProjection, DecalSample, DecalShape, EdgeWearMask,
+    BakeOpts, BakedMaps, BakedTexture, BakedTextureData, Decal, DecalMaterial, DecalOpts, DecalProjection, DecalSample, DecalShape, EdgeWearMask,
     FinishAssignment, FinishSample, MAX_SVG_SEGMENTS, MaterialRegion, MaterialRule, SeamClip, SurfaceFinish, SvgPath2D,
     SvgSegment, assign_material_regions, bake_surface_maps, baked_material, decal_feature_target, decal_stroke_width,
     evaluate_decal, evaluate_decal_with_footprint, evaluate_finish, parse_svg_path, svg_path_sd,
@@ -156,8 +153,137 @@ use blaze_cad_mesh::{CacheError, DecimateError, DecomposeError, HullError, LodEr
 use blaze_cad_out::{GlbError, PngError, StlError, SvgError};
 use blaze_cad_picture::PictureError;
 use blaze_own::planted::{NoPlant, Plants};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::{BTreeSet, Vec}, replace_linear};
 use blaze_units::Length;
+
+use scratch::VecGuard;
+
+/// Read-only owner for results whose callers need automatic cleanup. One grant
+/// releases the entire result. Shared access keeps its buffers on that grant.
+pub struct Owned<'a, T> {
+    storage: LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>,
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Owned<'a, T> {
+    pub(crate) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+        let release: fn((T, Alloc<'a>)) = |(value, grant)| value.drop_with(grant);
+        Self { storage: LinearGuard::new((value, alloc), release) }
+    }
+}
+
+impl<T> Owned<'_, T> {
+    /// Borrow the result without letting its storage escape the release grant.
+    pub fn get(&self) -> &T {
+        &self.storage.0
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Owned<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.get(), f)
+    }
+}
+
+mod scratch {
+    use blaze_own::{Alloc, AllocFailure, DropWith, Refused, cap::Vec, replace_linear};
+
+    /// Keep the growth and release grant paired across early returns. Only
+    /// expose slices so callers cannot swap buffers between different grants.
+    pub(super) struct VecGuard<'a, T> {
+        values: Vec<T>,
+        alloc: Alloc<'a>,
+    }
+
+    impl<'a, T> VecGuard<'a, T> {
+        pub(super) fn new(alloc: Alloc<'a>) -> Self {
+            Self { values: Vec::new(), alloc }
+        }
+
+        pub(super) fn try_with_capacity(capacity: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+            let values = with alloc = alloc { Vec::try_with_capacity(capacity) }?;
+            Ok(Self { values, alloc })
+        }
+
+        pub(super) fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+            with alloc = self.alloc { self.values.try_reserve(additional) }
+        }
+
+        pub(super) fn try_push(&mut self, #[blaze::consumes] value: T) -> Result<(), Refused<T>> {
+            with alloc = self.alloc { self.values.try_push(value) }
+        }
+
+        pub(super) fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocFailure>
+        where
+            T: Clone,
+        {
+            with alloc = self.alloc { self.values.try_extend_from_slice(other) }
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.values.clear();
+        }
+
+        pub(super) fn pop(&mut self) -> Option<T> {
+            self.values.pop()
+        }
+
+        pub(super) fn into_vec(mut self) -> Vec<T> {
+            replace_linear(&mut self.values, Vec::new())
+        }
+
+        pub(super) fn as_slice(&self) -> &[T] {
+            self.values.as_slice()
+        }
+
+        pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
+            self.values.as_mut_slice()
+        }
+    }
+
+    impl<T> Drop for VecGuard<'_, T> {
+        fn drop(&mut self) {
+            replace_linear(&mut self.values, Vec::new()).drop_with(self.alloc);
+        }
+    }
+}
+
+// Truncate a binary64 significand toward zero. Negative values and NaNs map to
+// zero, and a magnitude above the unsigned range saturates at the upper bound.
+fn trunc_u64(value: f64) -> u64 {
+    if value.is_nan() || value < 1.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    if exponent >= 64 {
+        return u64::MAX;
+    }
+    let significand = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
+    if exponent >= 52 { significand << (exponent - 52) } else { significand >> (52 - exponent) }
+}
+
+fn trunc_i64(value: f64) -> i64 {
+    let magnitude = trunc_u64(value.abs());
+    if value.is_sign_negative() {
+        i64::try_from(magnitude).map_or(i64::MIN, |n| -n)
+    } else {
+        i64::try_from(magnitude).unwrap_or(i64::MAX)
+    }
+}
+
+/// Convert a 64-bit count for reporting. Both halves and the power-of-two
+/// scaling are exact. Only the addition rounds.
+pub fn u64_f64(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+fn i64_f64(value: i64) -> f64 {
+    let magnitude = u64_f64(value.unsigned_abs());
+    if value < 0 { -magnitude } else { magnitude }
+}
 
 /// What the library refuses, each naming the thing.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -180,8 +306,10 @@ pub enum ModelError {
     NoPart { id: u32 },
     /// More parts than the model's cap.
     TooManyParts { most: u32 },
-    /// An allocation for `what` refused.
+    /// The requested storage size cannot be represented.
     Alloc { what: &'static str },
+    /// An allocator or collection rejected a request for `what`.
+    Allocation { what: &'static str, cause: blaze_own::AllocFailure },
     /// The kernel refused a node (it names the node and the argument).
     Cad(CadError),
     Compile(CompileError),
@@ -199,36 +327,183 @@ pub enum ModelError {
     Bake(BakeError),
     Picture(PictureError),
     Glb(GlbError),
+    GlbRead { function: &'static str, cause: GlbReadError },
     Flecs(FlecsError),
     Stl(StlError),
     Svg(SvgError),
     Png(PngError),
 }
 
+impl From<blaze_own::AllocFailure> for ModelError {
+    fn from(cause: blaze_own::AllocFailure) -> Self {
+        Self::Allocation { what: "field evaluation scratch", cause }
+    }
+}
+
+fn allocation(what: &'static str) -> impl FnOnce(blaze_own::AllocFailure) -> ModelError {
+    move |cause| ModelError::Allocation { what, cause }
+}
+
+fn push_failure<T>(what: &'static str) -> impl FnOnce(blaze_own::Refused<T>) -> ModelError {
+    move |blaze_own::Refused { why, .. }| ModelError::Allocation { what, cause: why }
+}
+
+// TryFromIntError carries no payload. Name the domain bound at the conversion site.
+fn out_of_range(error: ModelError) -> impl FnOnce(core::num::TryFromIntError) -> ModelError {
+    move |_range| error
+}
+
+fn part_number(index: usize) -> Result<u32, ModelError> {
+    u32::try_from(index).map_err(out_of_range(ModelError::TooManyParts { most: u32::MAX }))
+}
+
 // `?` on a layer's error gives the model's: one error type for an author to match.
-blaze_own::enum_from!(ModelError {
-    Cad(CadError),
-    Compile(CompileError),
-    Eval(EvalError),
-    Inspect(InspectError),
-    Mesh(MeshError),
-    Picture(PictureError),
-    Decimate(DecimateError),
-    Cache(CacheError),
-    Lod(LodError),
-    Hull(HullError),
-    Decompose(DecomposeError),
-    Shape(ShapeError),
-    Uv(UvError),
-    ProjectUv(ProjectUvError),
-    Bake(BakeError),
-    Flecs(FlecsError),
-    Glb(GlbError),
-    Stl(StlError),
-    Svg(SvgError),
-    Png(PngError),
-    PublishRejected(PublishFailure),
-});
+impl From<CadError> for ModelError {
+    #[inline]
+    fn from(cause: CadError) -> Self {
+        Self::Cad(cause)
+    }
+}
+
+impl From<CompileError> for ModelError {
+    #[inline]
+    fn from(cause: CompileError) -> Self {
+        Self::Compile(cause)
+    }
+}
+
+impl From<EvalError> for ModelError {
+    #[inline]
+    fn from(cause: EvalError) -> Self {
+        Self::Eval(cause)
+    }
+}
+
+impl From<InspectError> for ModelError {
+    #[inline]
+    fn from(cause: InspectError) -> Self {
+        Self::Inspect(cause)
+    }
+}
+
+impl From<MeshError> for ModelError {
+    #[inline]
+    fn from(cause: MeshError) -> Self {
+        Self::Mesh(cause)
+    }
+}
+
+impl From<PictureError> for ModelError {
+    #[inline]
+    fn from(cause: PictureError) -> Self {
+        Self::Picture(cause)
+    }
+}
+
+impl From<DecimateError> for ModelError {
+    #[inline]
+    fn from(cause: DecimateError) -> Self {
+        Self::Decimate(cause)
+    }
+}
+
+impl From<CacheError> for ModelError {
+    #[inline]
+    fn from(cause: CacheError) -> Self {
+        Self::Cache(cause)
+    }
+}
+
+impl From<LodError> for ModelError {
+    #[inline]
+    fn from(cause: LodError) -> Self {
+        Self::Lod(cause)
+    }
+}
+
+impl From<HullError> for ModelError {
+    #[inline]
+    fn from(cause: HullError) -> Self {
+        Self::Hull(cause)
+    }
+}
+
+impl From<DecomposeError> for ModelError {
+    #[inline]
+    fn from(cause: DecomposeError) -> Self {
+        Self::Decompose(cause)
+    }
+}
+
+impl From<ShapeError> for ModelError {
+    #[inline]
+    fn from(cause: ShapeError) -> Self {
+        Self::Shape(cause)
+    }
+}
+
+impl From<UvError> for ModelError {
+    #[inline]
+    fn from(cause: UvError) -> Self {
+        Self::Uv(cause)
+    }
+}
+
+impl From<ProjectUvError> for ModelError {
+    #[inline]
+    fn from(cause: ProjectUvError) -> Self {
+        Self::ProjectUv(cause)
+    }
+}
+
+impl From<BakeError> for ModelError {
+    #[inline]
+    fn from(cause: BakeError) -> Self {
+        Self::Bake(cause)
+    }
+}
+
+impl From<FlecsError> for ModelError {
+    #[inline]
+    fn from(cause: FlecsError) -> Self {
+        Self::Flecs(cause)
+    }
+}
+
+impl From<GlbError> for ModelError {
+    #[inline]
+    fn from(cause: GlbError) -> Self {
+        Self::Glb(cause)
+    }
+}
+
+impl From<StlError> for ModelError {
+    #[inline]
+    fn from(cause: StlError) -> Self {
+        Self::Stl(cause)
+    }
+}
+
+impl From<SvgError> for ModelError {
+    #[inline]
+    fn from(cause: SvgError) -> Self {
+        Self::Svg(cause)
+    }
+}
+
+impl From<PngError> for ModelError {
+    #[inline]
+    fn from(cause: PngError) -> Self {
+        Self::Png(cause)
+    }
+}
+
+impl From<PublishFailure> for ModelError {
+    #[inline]
+    fn from(cause: PublishFailure) -> Self {
+        Self::PublishRejected(cause)
+    }
+}
 
 /// [`Part::new`]'s planted bug.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -335,13 +610,43 @@ pub struct ModelOpts<'a> {
     pub most_parts: u32 = 1 << 16,
 }
 
+/// Order the stored, possibly truncated names by their exact text, including embedded NULs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NameKey(Name);
+
+impl Ord for NameKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0.as_str().cmp(other.0.as_str())
+    }
+}
+
+impl PartialOrd for NameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The graph and its named parts. Building solids is the graph's ([`Model::graph`]); the model
 /// keeps which of them are parts, under unique names, and where each sits.
 pub struct Model<'a> {
     graph: Graph<'a, NoPlant>,
-    parts: Vec<Part, Alloc<'a>>,
-    features: Vec<PartFeature, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    parts: Vec<Part>,
+    features: Vec<PartFeature>,
+    names: BTreeSet<NameKey>,
+    feature_names: BTreeSet<(NameKey, NameKey)>,
     most_parts: u32,
+}
+
+impl Drop for Model<'_> {
+    fn drop(&mut self) {
+        // Snapshot restoration rebuilds the name sets with this same grant.
+        let alloc = self.alloc;
+        replace_linear(&mut self.names, BTreeSet::new()).drop_with(alloc);
+        replace_linear(&mut self.feature_names, BTreeSet::new()).drop_with(alloc);
+        replace_linear(&mut self.parts, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.features, Vec::new()).drop_with(alloc);
+    }
 }
 
 impl<'a> Model<'a> {
@@ -349,8 +654,11 @@ impl<'a> Model<'a> {
     pub fn new(o: ModelOpts<'a>) -> Model<'a> {
         Model {
             graph: Graph::new(blaze_cad_field::GraphOpts { alloc: o.alloc, limits: o.limits }),
-            parts: Vec::new_in(o.alloc),
-            features: Vec::new_in(o.alloc),
+            alloc: o.alloc,
+            parts: Vec::new(),
+            features: Vec::new(),
+            names: BTreeSet::new(),
+            feature_names: BTreeSet::new(),
             most_parts: o.most_parts,
         }
     }
@@ -369,15 +677,19 @@ impl<'a> Model<'a> {
     /// the checks that need it, such as [`min_wall`]).
     pub fn add<K: Ex + Weakens<Bound>>(&mut self, o: PartOpts<'_, K>) -> Result<(PartId, Part<K>), ModelError> {
         let name = Name::new(o.name);
-        if self.parts.iter().any(|p| p.name == name) {
+        if self.names.contains(&NameKey(name)) {
             return Err(ModelError::DuplicateName { name });
         }
-        let id = u32::try_from(self.parts.len()).map_err(|_| ModelError::TooManyParts { most: self.most_parts })?;
+        let id = u32::try_from(self.parts.len()).map_err(out_of_range(ModelError::TooManyParts { most: self.most_parts }))?;
         if id >= self.most_parts {
             return Err(ModelError::TooManyParts { most: self.most_parts });
         }
         let part = Part::new(&mut self.graph, o)?;
-        self.parts.try_push(part.weaken::<Bound>()).map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
+        with alloc = self.alloc {
+            self.parts.try_reserve(1).map_err(allocation("the model's parts"))?;
+            self.names.try_insert(NameKey(name)).map_err(push_failure("the model's part names"))?;
+            self.parts.try_push(part.weaken::<Bound>()).map_err(push_failure("the model's parts"))?;
+        }
         Ok((PartId(id), part))
     }
 
@@ -386,18 +698,20 @@ impl<'a> Model<'a> {
         &self.parts
     }
 
-    fn part_index(&self, id: PartId) -> Result<usize, ModelError> {
-        usize::try_from(id.0).ok().filter(|&at| at < self.parts.len()).ok_or(ModelError::NoPart { id: id.0 })
-    }
-
     /// One part.
     pub fn part(&self, id: PartId) -> Result<&Part, ModelError> {
-        Ok(&self.parts[self.part_index(id)?])
+        let at = usize::try_from(id.0).map_err(out_of_range(ModelError::NoPart { id: id.0 }))?;
+        self.parts.get(at).ok_or(ModelError::NoPart { id: id.0 })
+    }
+
+    fn part_mut(&mut self, id: PartId) -> Result<&mut Part, ModelError> {
+        let at = usize::try_from(id.0).map_err(out_of_range(ModelError::NoPart { id: id.0 }))?;
+        self.parts.get_mut(at).ok_or(ModelError::NoPart { id: id.0 })
     }
 
     fn update_part(&mut self, id: PartId, apply: impl FnOnce(Part) -> Part) -> Result<(), ModelError> {
-        let at = self.part_index(id)?;
-        self.parts[at] = apply(self.parts[at]);
+        let part = self.part_mut(id)?;
+        *part = apply(*part);
         Ok(())
     }
 
@@ -413,6 +727,7 @@ impl<'a> Model<'a> {
 
     /// Assign a per-part triangle budget or tessellation override to one part.
     pub fn set_budget(&mut self, id: PartId, budget: PartBudget) -> Result<(), ModelError> {
+        budget.validate()?;
         self.update_part(id, |p| p.with_budget(budget))
     }
 
@@ -429,12 +744,17 @@ impl<'a> Model<'a> {
     pub fn mark_feature(&mut self, id: PartId, target: FeatureTarget) -> Result<(), ModelError> {
         let part_name = self.part(id)?.name;
         asset::validate_feature_target(part_name, &target)?;
-        if self.features.iter().any(|pf| pf.part == part_name && pf.target.name == target.name) {
-            return Err(ModelError::DuplicateFeatureName { part: part_name, feature: target.name });
+        with alloc = self.alloc {
+            self.features.try_reserve(1).map_err(allocation("the model's critical features"))?;
+            if !self.feature_names.try_insert((NameKey(part_name), NameKey(target.name)))
+                .map_err(push_failure("the model's feature names"))?
+            {
+                return Err(ModelError::DuplicateFeatureName { part: part_name, feature: target.name });
+            }
+            self.features.try_push(PartFeature { part: part_name, target })
+                .map_err(push_failure("the model's critical features"))?;
         }
-        self.features
-            .try_push(PartFeature { part: part_name, target })
-            .map_err(|_| ModelError::Alloc { what: "the model's critical features" })
+        Ok(())
     }
 
     /// All marked per-feature fidelity targets across the model (pass straight to
@@ -446,7 +766,7 @@ impl<'a> Model<'a> {
     /// Set one part's parent in the exported scene hierarchy (`parent` must have been added before
     /// `id` so the hierarchy is a forest by construction).
     pub fn set_parent(&mut self, id: PartId, parent: Option<PartId>) -> Result<(), ModelError> {
-        let at = self.part_index(id)?;
+        let part = self.part_mut(id)?;
         if let Some(par) = parent {
             if par.0 >= id.0 {
                 return Err(ModelError::Argument {
@@ -456,7 +776,7 @@ impl<'a> Model<'a> {
                 });
             }
         }
-        self.parts[at] = self.parts[at].with_parent(parent);
+        *part = part.with_parent(parent);
         Ok(())
     }
 
@@ -486,14 +806,53 @@ impl<'a> Model<'a> {
     /// (used by [`ModelTx::rollback`] and [`ModelTx::undo`]; the hash-consed [`Graph`] is
     /// append-only so every existing [`Solid`] id remains valid).
     pub fn restore_snapshot(&mut self, parts: &[Part], features: &[PartFeature]) -> Result<(), ModelError> {
-        self.parts.clear();
-        self.parts
-            .try_extend_from_slice(parts)
-            .map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
-        self.features.clear();
-        self.features
-            .try_extend_from_slice(features)
-            .map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
+        if parts.len() > usize::try_from(self.most_parts).unwrap_or(usize::MAX) {
+            return Err(ModelError::TooManyParts { most: self.most_parts });
+        }
+        let alloc = self.alloc;
+        let mut names = LinearGuard::new(BTreeSet::new(), |set| set.drop_with(alloc));
+        let mut feature_names = LinearGuard::new(BTreeSet::new(), |set| set.drop_with(alloc));
+        for (i, part) in parts.iter().enumerate() {
+            if usize::try_from(part.solid.id().index()).map_or(true, |idx| idx >= self.graph.len())
+                || part.parent.is_some_and(|p| usize::try_from(p.0).map_or(true, |idx| idx >= i))
+            {
+                return Err(ModelError::Argument {
+                    function: "Model::restore_snapshot",
+                    arg: "parts",
+                    accepted: "solid ids in this graph and parents preceding their children",
+                });
+            }
+            part.budget.validate()?;
+            if !(with alloc = alloc { names.try_insert(NameKey(part.name)) }).map_err(push_failure("the model's part names"))? {
+                return Err(ModelError::DuplicateName { name: part.name });
+            }
+        }
+        for pf in features {
+            if !names.contains(&NameKey(pf.part)) {
+                return Err(ModelError::UnknownFeaturePart { part: pf.part, feature: pf.target.name });
+            }
+            asset::validate_feature_target(pf.part, &pf.target)?;
+            if !(with alloc = alloc { feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name))) })
+                .map_err(push_failure("the model's feature names"))?
+            {
+                return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
+            }
+        }
+        // Reserve both lists before changing either one. A refused rollback leaves the model intact.
+        with alloc = alloc {
+            self.parts
+                .try_reserve(parts.len().saturating_sub(self.parts.len()))
+                .map_err(allocation("the model's parts"))?;
+            self.features
+                .try_reserve(features.len().saturating_sub(self.features.len()))
+                .map_err(allocation("the model's critical features"))?;
+            self.parts.clear();
+            self.parts.try_extend_from_slice(parts).map_err(allocation("the model's parts"))?;
+            self.features.clear();
+            self.features.try_extend_from_slice(features).map_err(allocation("the model's critical features"))?;
+        }
+        replace_linear(&mut self.names, LinearGuard::dismiss(names)).drop_with(alloc);
+        replace_linear(&mut self.feature_names, LinearGuard::dismiss(feature_names)).drop_with(alloc);
         Ok(())
     }
 }
@@ -545,7 +904,7 @@ pub mod prelude {
         Transmission, TriangleBudget, TrimMode, Up, UvAxis, UvError, UvGrainAxis, UvMapped, UvMode, UvOpts, Verdict, align_part,
         align_to_part, allocate_budgets, assemble, assign_material_regions, attach_tangents, auto_grid, bake_sdf_mask_map,
         bake_sdf_normal_map, bake_sdf_surface, bake_surface_maps, baked_material, build_game_asset, check_camera_fidelity,
-        check_mesh_fidelity, check_mesh_fidelity_report, compare_glb_revisions, compute_tangents, contact_graph, crease_profile,
+        checked_mass_properties, check_mesh_fidelity, check_mesh_fidelity_report, compare_glb_revisions, compute_tangents, contact_graph, crease_profile,
         decal_feature_target, decal_stroke_width, decimate_mesh, derive_panel, draft_angle_check, evaluate_decal,
         evaluate_finish, exact_bounds, export_glb, export_section_svg, export_stl, fill_region_pattern, fits_within,
         flecs_prefab, glb_textured, gyroid, intersect_all, lint_model, lint_model_planted, mass_properties, mesh_part, min_wall,
@@ -557,6 +916,15 @@ pub mod prelude {
 }
 
 /// Lengths in millimetres from three numbers: the commonest spelling of a size.
+///
+/// Components outside the nanometre grid saturate at the nearest endpoint. NaN maps to zero.
 pub fn mm3(x: f64, y: f64, z: f64) -> [Length; 3] {
-    [Length::mm(x), Length::mm(y), Length::mm(z)]
+    [x, y, z].map(|mm| {
+        // Largest binary64 millimetre magnitude below 2^63 nanometres.
+        if mm.abs() <= 9_223_372_036_854.775 {
+            Length::mm(mm)
+        } else {
+            Length::nm(trunc_i64(mm * 1_000_000.0))
+        }
+    })
 }

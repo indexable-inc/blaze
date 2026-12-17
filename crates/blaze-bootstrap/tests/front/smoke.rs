@@ -110,7 +110,7 @@ fn check_float_constants() {
 fn refuse_unmapped(outer: *const Table, starting: u32) -> ! {
     panic!(
         "task {starting} inside {outer:p}: {}\ntask {starting} starts at:\n{}",
-        if outer.addr() < LOWEST { "unmapped" } else { "misaligned" },
+        if (outer as usize) < LOWEST { "unmapped" } else { "misaligned" },
         std::backtrace::Backtrace::force_capture()
     )
 }
@@ -318,6 +318,13 @@ trait RunOne {
 
 struct Runner;
 
+// The child completes on the first poll and needs no scheduling.
+struct NoopWake;
+
+impl std::task::Wake for NoopWake {
+    fn wake(self: std::sync::Arc<Self>) {}
+}
+
 impl RunOne for Runner {
     async fn run(&self, row: u32, output: &mut u32) -> Result<u32, ()> {
         *output = row + 1;
@@ -433,7 +440,8 @@ fn main() {
     let mut running = std::vec::Vec::new();
     ask(&Runner, &mut running);
     let mut task = running.pop().unwrap();
-    let mut cx = Context::from_waker(Waker::noop());
+    let waker = Waker::from(std::sync::Arc::new(NoopWake));
+    let mut cx = Context::from_waker(&waker);
     assert!(matches!(task.child.as_mut().poll(&mut cx), Poll::Ready(Ok((41, 42)))));
     assert!(fork8::<u8>(1) == 256);
     let table = wrap(ENTRIES);

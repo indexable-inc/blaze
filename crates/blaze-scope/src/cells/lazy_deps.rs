@@ -38,10 +38,10 @@ use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_id::{CrateItemKey, ItemKey};
 use crate::guarded::GuardedVec;
-use blaze_own::{Alloc, Arena, Bump};
+use blaze_own::{Alloc, Arena, Bump, Int, blaze_int::idx};
 use blaze_surface::{Edition, ScopeBuilder, ScopeView};
 
-use super::edit::{MemberRefusal, Members, OneGroup, OneGroupRefusal, Solved};
+use super::edit::{MemberRefusal, MemberRefusalOf, Members, OneGroup, OneGroupRefusal, Solved};
 use super::groups::{NameGroup, RecordError};
 use super::lazy::{DemandError, Demanded, DemandedOpts, demand};
 use crate::crate_scope::Dep;
@@ -198,7 +198,7 @@ struct Sink<'a> {
 impl WantSink for Sink<'_> {
     fn want(&self, krate: u32, module: Option<ItemKey>, walk: bool) {
         let mut w = self.wants.borrow_mut();
-        let e = w.entry(krate).or_insert_with(|| Want { krate: krate as usize, modules: GuardedVec::new_in(self.alloc), walk: false });
+        let e = w.entry(krate).or_insert_with(|| Want { krate: idx(krate), modules: GuardedVec::new_in(self.alloc), walk: false });
         e.walk |= walk;
         if let Some(m) = module {
             e.modules.push(m);
@@ -309,15 +309,25 @@ impl core::fmt::Display for OnDemandCounts<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut first = true;
         for k in 0..self.names.len() {
-            if self.walks[k] == 0 && self.one_group_solves[k] == 0 && self.tree_reads[k] == 0 {
+            let (Some(walks), Some(solves), Some(reads), Some(bytes), Some(voided)) = (
+                self.walks.get(k), self.one_group_solves.get(k), self.tree_reads.get(k),
+                self.tree_read_bytes.get(k), self.voided.get(k),
+            ) else {
+                return write!(f, "incomplete counters for crate {}", self.names[k]);
+            };
+            if *walks == 0 && *solves == 0 && *reads == 0 {
                 continue;
             }
             if !first {
                 f.write_str("; ")?;
             }
             first = false;
-            let mb = self.tree_read_bytes[k] as f64 / 1e6;
-            write!(f, "{}: {} one-group ({} voided), {} walk(s), {} tree reads of {mb:.1} MB", self.names[k], self.one_group_solves[k], self.voided[k], self.walks[k], self.tree_reads[k])?;
+            // Convert each half exactly so only the sum rounds before scaling.
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = bytes.widen_to::<u64>().to_le_bytes();
+            let lo = u32::from_le_bytes([b0, b1, b2, b3]);
+            let hi = u32::from_le_bytes([b4, b5, b6, b7]);
+            let mb = (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) / 1e6;
+            write!(f, "{}: {solves} one-group ({voided} voided), {walks} walk(s), {reads} tree reads of {mb:.1} MB", self.names[k])?;
         }
         Ok(())
     }
@@ -352,7 +362,7 @@ impl Par for OnDemandPar<'_> {
 
     fn tree_record_read(&self, bytes: usize) {
         let (n, b) = self.tree_reads.get();
-        self.tree_reads.set((n + 1, b + bytes));
+        self.tree_reads.set((n.saturating_add(1), b.saturating_add(bytes)));
     }
 }
 
@@ -382,7 +392,8 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
         let sink: &'a Sink<'a> = bump.alloc_val(Sink { wants: RefCell::new(HashMap::new_in(alloc)), alloc });
         let roots = self.roots.borrow();
         let mut slots: GuardedVec<'a, Option<Dep<'a>>> = GuardedVec::with_capacity_in(self.crates.len(), alloc);
-        for i in 0..self.crates.len() {
+        // graph_of checked the crate count against MAX_GRAPH_CRATES.
+        for (krate, i) in (0u32..).zip(0..self.crates.len()) {
             slots.push(if i == k {
                 None
             } else if let Some(c) = roots[i] {
@@ -395,14 +406,18 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
                 scopes.extend(h.scopes.iter().map(|(&m, &s)| (m, s)));
                 let scopes: &'a HashMap<ItemKey, &'a ScopeBuilder<&'a str>, Alloc<'a>> = bump.alloc_val(scopes);
                 let root = crate::task::root_key(h.key);
-                let l = LazyDep { name: h.name, key: h.key, root, edition: h.edition, proc_key: h.proc_key, krate: i as u32, solves, modules: h.modules, scopes, wants: sink };
+                let l = LazyDep { name: h.name, key: h.key, root, edition: h.edition, proc_key: h.proc_key, krate, solves, modules: h.modules, scopes, wants: sink };
                 Some(Dep::Lazy(bump.alloc_val(l)))
             });
         }
         drop(roots);
         let built = Built { crates: &slots, by_prefix: &self.by_prefix, asked: None };
         let kept = crate::expansions::KeptExpansions::none(alloc);
-        let id = CrateId(k as u32);
+        let Ok(index) = u32::try_from(k) else {
+            let error = crate::graph::GraphError::TooMany { crates: self.crates.len() };
+            return (Err(NamesError::Graph(error)), GuardedVec::new_in(alloc), false);
+        };
+        let id = CrateId(index);
         let r = match self.crates.get(k) {
             Some(input) => resolve_one::<S, OnDemandPar<'_>>(&self.graph, input, id, k, &built, self.sources, par, self.prepares, &kept, bump),
             None => Err(NamesError::NotResolved { krate: "" }),
@@ -422,7 +437,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
             counts.walks[k] += again.get();
             let (n, b) = tree_reads.get();
             counts.tree_reads[k] += n;
-            counts.tree_read_bytes[k] += b;
+            counts.tree_read_bytes[k] = counts.tree_read_bytes[k].saturating_add(b);
             if !wants.is_empty() {
                 counts.voided[k] += 1;
             }
@@ -434,7 +449,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
     fn take_tree(&self, k: usize, h: &mut Held<'a>, tree: &'a [u8]) -> Result<(), NamesError<'a>> {
         let mut counts = self.counts.borrow_mut();
         counts.tree_reads[k] += 1;
-        counts.tree_read_bytes[k] += tree.len();
+        counts.tree_read_bytes[k] = counts.tree_read_bytes[k].saturating_add(tree.len());
         drop(counts);
         h.take_tree(tree, self.bump)
     }
@@ -542,16 +557,20 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
 fn demand_module(e: &DemandError<OneGroupRefusal<Refused<'_>>>) -> Option<ItemKey> {
     match e {
         DemandError::Depth { module, .. } | DemandError::Recorded { module } | DemandError::NotCovered { module } | DemandError::Recut { module } => Some(*module),
-        DemandError::Solver(OneGroupRefusal::Crate(Refused::Names(NamesError::Cells { error: super::switch::Unwritten::Member(r), .. }))) => r.module(),
-        _ => None,
+        DemandError::Solver(r) => r.member_refusal().and_then(|m| m.module()),
+        DemandError::Solves { .. } => None,
     }
 }
 
 /// The second item a demand's error names (a glob's source), if it names one.
 fn demand_source(e: &DemandError<OneGroupRefusal<Refused<'_>>>) -> Option<ItemKey> {
     match e {
-        DemandError::Solver(OneGroupRefusal::Crate(Refused::Names(NamesError::Cells { error: super::switch::Unwritten::Member(MemberRefusal::GlobSource { source, .. }), .. }))) => Some(*source),
-        _ => None,
+        DemandError::Solver(r) => {
+            let MemberRefusal::GlobSource { source, .. } = r.member_refusal()? else { return None };
+            Some(source)
+        }
+        DemandError::Depth { .. } | DemandError::Recorded { .. } | DemandError::NotCovered { .. }
+        | DemandError::Recut { .. } | DemandError::Solves { .. } => None,
     }
 }
 
@@ -584,9 +603,16 @@ pub fn names_on_demand<'a, S: SourceTexts<'a>>(crates: &[CrateInput<'a>], sysroo
         demanded.push(Demanded::new(DemandedOpts { alloc }));
         none.push(None);
     }
+    let mut is_root = GuardedVec::with_capacity_in(crates.len(), alloc);
+    is_root.resize(crates.len(), false);
+    for &root in roots {
+        if let Some(slot) = is_root.get_mut(root) {
+            *slot = true;
+        }
+    }
     let mut order: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
     for wave in graph.waves() {
-        order.extend(wave.iter().map(|id| id.index()).filter(|i| roots.contains(i)));
+        order.extend(wave.iter().map(|id| id.index()).filter(|&i| is_root[i]));
     }
     let cx = Ctx { crates, graph, sources, held, roots: RefCell::new(none), by_prefix, prepares: Prepares::new_in(bump), counts: RefCell::new(OnDemandCounts::new_in(names, alloc)), alloc, bump };
     let mut root_solves = 0usize;

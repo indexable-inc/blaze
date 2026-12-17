@@ -71,7 +71,8 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
             for &a in v.rows(own_rows)? {
                 // The argument's position among the associated type's own type and const
                 // parameters (a lifetime is not counted, as `Heads::assoc_generics` does not).
-                let index = (whole.len() - first_own) as u32;
+                let index = u32::try_from(whole.len() - first_own)
+                    .map_err(|_| Why::Unsupported("too many associated type arguments", r))?;
                 let want = |_: &mut PortableTys<'_>| self.gat_const_want(owner, name, index, r, shown);
                 let made = match lf::GenericArg::decode(a)? {
                     lf::GenericArg::Lifetime(_) => continue,
@@ -92,7 +93,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
                 whole.push(made);
             }
             let own = whole.len() - first_own;
-            if declared as usize != own {
+            if blaze_own::blaze_int::idx(declared) != own {
                 return Err(Why::Program(
                     format!("`{shown}`: an associated type bound is written with {own} type or const arguments on an associated type that declares {declared}").into_boxed_str(),
                     r,

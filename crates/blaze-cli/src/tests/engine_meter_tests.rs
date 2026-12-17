@@ -13,7 +13,7 @@
 //!
 //! A child of main.rs's tests, beside engine_check_tests.rs, whose helpers it uses.
 
-use super::*;
+use super::{Io, Limits, SimWorld, lang_shelf, stdout, write};
 use super::engine_check_tests::{engine_opts, opts};
 
 use blaze_meter::{Count, Meter};

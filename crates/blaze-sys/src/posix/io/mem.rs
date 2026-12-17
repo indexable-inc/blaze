@@ -17,7 +17,7 @@ use crate::Errno;
 
 /// replaces libc::mmap, libc::MAP_FAILED (the `Err`). Linux: [`crate::linux::mmap`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::mmap;
+pub use crate::linux::{mmap, mmap_anonymous};
 /// replaces libc::munmap. Linux: [`crate::linux::munmap`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::munmap;
@@ -54,7 +54,20 @@ pub use crate::linux::MapFlags;
 pub use crate::linux::Advice;
 
 #[cfg(target_os = "macos")]
-pub use on_macos::*;
+pub use on_macos::{
+    Advice, MapFlags, MapFlagsDomain, MsyncFlags, MsyncFlagsDomain, Prot, ProtDomain, madvise,
+    mmap, mmap_anonymous, mprotect, munmap,
+};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl MapFlags {
+    /// Keep placement and paging options, but always request private zero pages.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(crate) const fn private_anonymous(self) -> Self {
+        Self::from_bits(self.bits() & !Self::SHARED.bits()).with(Self::PRIVATE).with(Self::ANONYMOUS)
+    }
+}
 
 /// macOS's map calls, over libSystem, with the Linux layer's signatures.
 #[cfg(target_os = "macos")]
@@ -72,6 +85,7 @@ pub(in crate::posix::io) mod on_macos {
 
         use crate::posix::types::off_t;
 
+        // SAFETY: Darwin sys/mman.h uses pointer-sized size_t and signed 64-bit off_t.
         unsafe extern "C" {
             /// sys/mman.h: `void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)`.
             #[blaze::noalloc(trusted = "POSIX mmap C syscall")]
@@ -92,40 +106,56 @@ pub(in crate::posix::io) mod on_macos {
         }
     }
 
-    flag_set! {
-        /// What a mapping's pages may be used for (`PROT_*`, sys/mman.h); [`Prot::NONE`]
-        /// reserves. replaces libc::PROT_NONE.
-        Prot: u32 {
-            /// `PROT_READ`. replaces libc::PROT_READ.
-            READ = 1;
-            /// `PROT_WRITE`. replaces libc::PROT_WRITE.
-            WRITE = 2;
-            /// `PROT_EXEC`. replaces libc::PROT_EXEC.
-            EXEC = 4;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum ProtDomain {}
+
+    impl crate::flags::Domain for ProtDomain {
+        const NAME: &'static str = "Prot";
     }
 
-    flag_set! {
-        /// `mmap`'s flags (sys/mman.h, macOS's numbers).
-        MapFlags: u32 {
-            /// `MAP_SHARED`. replaces libc::MAP_SHARED.
-            SHARED = 0x0001;
-            /// `MAP_PRIVATE`. replaces libc::MAP_PRIVATE.
-            PRIVATE = 0x0002;
-            /// `MAP_FIXED`: at the address given, replacing what is mapped there. replaces
-            /// libc::MAP_FIXED.
-            FIXED = 0x0010;
-            /// `MAP_NORESERVE`. replaces libc::MAP_NORESERVE.
-            NO_RESERVE = 0x0040;
-            /// `MAP_NOCACHE`: pages of this mapping are not cached once unmapped.
-            /// replaces libc::MAP_NOCACHE.
-            NO_CACHE = 0x0400;
-            /// `MAP_JIT`: pages that may be made executable under the hardened runtime.
-            JIT = 0x0800;
-            /// `MAP_ANON` (`MAP_ANONYMOUS`): zero pages, of no file. replaces libc::MAP_ANON,
-            /// libc::MAP_ANONYMOUS.
-            ANONYMOUS = 0x1000;
-        }
+    /// What a mapping's pages may be used for (`PROT_*`, sys/mman.h); [`Prot::NONE`]
+    /// reserves. replaces libc::PROT_NONE.
+    pub type Prot = crate::flags::Flags<u32, ProtDomain>;
+
+    impl Prot {
+        /// `PROT_READ`. replaces libc::PROT_READ.
+        pub const READ: Self = Self::from_bits(1);
+        /// `PROT_WRITE`. replaces libc::PROT_WRITE.
+        pub const WRITE: Self = Self::from_bits(2);
+        /// `PROT_EXEC`. replaces libc::PROT_EXEC.
+        pub const EXEC: Self = Self::from_bits(4);
+    }
+
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum MapFlagsDomain {}
+
+    impl crate::flags::Domain for MapFlagsDomain {
+        const NAME: &'static str = "MapFlags";
+    }
+
+    /// `mmap`'s flags (sys/mman.h, macOS's numbers).
+    pub type MapFlags = crate::flags::Flags<u32, MapFlagsDomain>;
+
+    impl MapFlags {
+        /// `MAP_SHARED`. replaces libc::MAP_SHARED.
+        pub const SHARED: Self = Self::from_bits(0x0001);
+        /// `MAP_PRIVATE`. replaces libc::MAP_PRIVATE.
+        pub const PRIVATE: Self = Self::from_bits(0x0002);
+        /// `MAP_FIXED`: at the address given, replacing what is mapped there. replaces
+        /// libc::MAP_FIXED.
+        pub const FIXED: Self = Self::from_bits(0x0010);
+        /// `MAP_NORESERVE`. replaces libc::MAP_NORESERVE.
+        pub const NO_RESERVE: Self = Self::from_bits(0x0040);
+        /// `MAP_NOCACHE`: pages of this mapping are not cached once unmapped.
+        /// replaces libc::MAP_NOCACHE.
+        pub const NO_CACHE: Self = Self::from_bits(0x0400);
+        /// `MAP_JIT`: pages that may be made executable under the hardened runtime.
+        pub const JIT: Self = Self::from_bits(0x0800);
+        /// `MAP_ANON` (`MAP_ANONYMOUS`): zero pages, of no file. replaces libc::MAP_ANON,
+        /// libc::MAP_ANONYMOUS.
+        pub const ANONYMOUS: Self = Self::from_bits(0x1000);
     }
 
     /// What `madvise` tells the kernel about a range (sys/mman.h, macOS's numbers).
@@ -176,10 +206,28 @@ pub(in crate::posix::io) mod on_macos {
     /// `MAP_FAILED` (sys/mman.h): `(void *)-1`.
     const MAP_FAILED: usize = usize::MAX;
 
-    /// The address libSystem mapped, as a pointer; `None` for address 0.
+    /// Translate libSystem's failure sentinel and reject address zero.
+    ///
+    /// # Safety
+    /// Pass the fresh result of mmap for exactly `len` bytes before exposing it.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    unsafe fn mapped(at: *mut c_void, len: usize) -> Result<NonNull<u8>, Errno> {
+        if at.addr() == MAP_FAILED {
+            return Err(crate::posix::signal::errno());
+        }
+        if let Some(address) = non_null(at) {
+            return Ok(address);
+        }
+        // SAFETY: zero is a successful mapping distinct from MAP_FAILED. We still
+        // own its entire range and cannot transfer it to the caller as NonNull.
+        super::super::said(unsafe { sys_mem::munmap(at, len) })?;
+        Err(Errno::NoMem)
+    }
+
     #[blaze::noalloc]
     #[blaze::nopanic(trusted = "NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it")]
-    fn mapped(at: *mut c_void) -> Option<NonNull<u8>> {
+    fn non_null(at: *mut c_void) -> Option<NonNull<u8>> {
         NonNull::new(at.cast::<u8>())
     }
 
@@ -189,9 +237,9 @@ pub(in crate::posix::io) mod on_macos {
     ///
     /// # Safety
     ///
-    /// With [`MapFlags::FIXED`] the range `hint..hint + len` holds nothing the program still
-    /// uses. A shared mapping of a file is memory other processes can change under any
-    /// reference made to it.
+    /// With [`MapFlags::FIXED`] no one uses any page the mapping replaces, including
+    /// the last partial page. Prevent file changes or truncation that would invalidate
+    /// accesses or violate the aliasing guarantees of references into the mapping.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn mmap(
@@ -207,25 +255,49 @@ pub(in crate::posix::io) mod on_macos {
         let Ok(offset) = off_t::try_from(offset) else {
             return Err(Errno::Inval);
         };
-        // SAFETY: the call changes only the address space; the caller answers for what a fixed
-        // mapping replaces. The flag sets' bits are sys/mman.h's and fit an `int`.
-        let at = unsafe { sys_mem::mmap(hint, len, prot.bits() as c_int, flags.bits() as c_int, fd, offset) };
-        if at.addr() == MAP_FAILED {
-            return Err(crate::posix::signal::errno());
+        let prot = c_int::from_ne_bytes(prot.bits().to_ne_bytes());
+        let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
+        // SAFETY: the caller permits replacement of any fixed pages. The hint is
+        // an address only and mapped receives the fresh result with its exact length.
+        unsafe {
+            let at = sys_mem::mmap(hint, len, prot, flags, fd, offset);
+            mapped(at, len)
         }
-        // A successful mapping is never at address 0 (the zero page is reserved).
-        mapped(at).ok_or(Errno::NoMem)
+    }
+
+    /// Map private, anonymous zero pages. Keep the descriptor and offset literal
+    /// at the libSystem call so a code record can prove it accesses no file.
+    ///
+    /// # Safety
+    ///
+    /// With [`MapFlags::FIXED`], nothing still uses any page being replaced.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub unsafe fn mmap_anonymous(
+        hint: Option<NonNull<u8>>,
+        len: usize,
+        prot: Prot,
+        flags: MapFlags,
+    ) -> Result<NonNull<u8>, Errno> {
+        let hint = hint.map_or(core::ptr::null_mut(), |it| it.as_ptr().cast::<c_void>());
+        let flags = flags.private_anonymous();
+        let prot = c_int::from_ne_bytes(prot.bits().to_ne_bytes());
+        let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
+        // SAFETY: any fixed pages are unused by contract. Anonymous mappings
+        // take fd -1 and offset 0. The result and length go straight to mapped.
+        unsafe { mapped(sys_mem::mmap(hint, len, prot, flags, -1, 0), len) }
     }
 
     /// `munmap`: the pages of `at..at + len` unmapped. replaces libc::munmap.
     ///
     /// # Safety
     ///
-    /// Nothing uses the range after the call: no reference, no stack, no code.
+    /// No references, stack, code or concurrent accesses depend on any affected
+    /// page during or after the call, including pages only partially covered.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn munmap(at: NonNull<u8>, len: usize) -> Result<(), Errno> {
-        // SAFETY: the call changes only the address space; the caller answers for the range.
+        // SAFETY: the caller has retired all uses of the pages munmap removes.
         super::super::said(unsafe { sys_mem::munmap(at.as_ptr().cast(), len) }).map(|_| ())
     }
 
@@ -235,11 +307,11 @@ pub(in crate::posix::io) mod on_macos {
     /// # Safety
     ///
     /// For [`Advice::DontNeed`], [`Advice::Free`] and [`Advice::FreeReusable`], nothing still
-    /// needs the bytes of the range.
+    /// accesses the affected pages until they are reclaimed and reinitialized.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn madvise(at: NonNull<u8>, len: usize, advice: Advice) -> Result<(), Errno> {
-        // SAFETY: the call changes only the pages of the range; the caller answers for them.
+        // SAFETY: advice is a Darwin constant and discardable pages are idle by contract.
         super::super::said(unsafe { crate::macos::cold::madvise(at.as_ptr().cast(), len, advice.raw()) }).map(|_| ())
     }
 
@@ -248,48 +320,34 @@ pub(in crate::posix::io) mod on_macos {
     ///
     /// # Safety
     ///
-    /// No reference to the range allows a use `prot` takes away.
+    /// The new protection permits all live references, accesses and execution
+    /// on every affected page, including concurrent uses.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn mprotect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), Errno> {
-        // SAFETY: the call changes only the pages' protection; the caller answers for the range.
-        super::super::said(unsafe { sys_mem::mprotect(at.as_ptr().cast(), len, prot.bits() as c_int) }).map(|_| ())
+        let prot = c_int::from_ne_bytes(prot.bits().to_ne_bytes());
+        // SAFETY: the caller guarantees all uses remain valid under the new permissions.
+        super::super::said(unsafe { sys_mem::mprotect(at.as_ptr().cast(), len, prot) }).map(|_| ())
     }
 
-    flag_set! {
-        /// `msync`'s flags (sys/mman.h, macOS's numbers).
-        MsyncFlags: u32 {
-            /// `MS_ASYNC`: the write-back is begun, not waited for. replaces libc::MS_ASYNC.
-            ASYNC = 0x0001;
-            /// `MS_INVALIDATE`.
-            INVALIDATE = 0x0002;
-            /// `MS_SYNC`: the write-back is waited for.
-            SYNC = 0x0010;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum MsyncFlagsDomain {}
+
+    impl crate::flags::Domain for MsyncFlagsDomain {
+        const NAME: &'static str = "MsyncFlags";
     }
 
-    /// `msync`'s call, macOS: libSystem's.
-    ///
-    /// # Safety
-    ///
-    /// As [`super::msync`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub(super) unsafe fn msync_raw(at: *mut c_void, len: usize, flags: c_int) -> c_int {
-        // SAFETY: the caller's contract.
-        unsafe { sys_mem::msync(at, len, flags) }
-    }
+    /// `msync`'s flags (sys/mman.h, macOS's numbers).
+    pub type MsyncFlags = crate::flags::Flags<u32, MsyncFlagsDomain>;
 
-    /// `mincore`'s call, macOS: through the cold table (`char *vec`).
-    ///
-    /// # Safety
-    ///
-    /// As [`super::mincore`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub(super) unsafe fn mincore_raw(at: *mut c_void, len: usize, held: *mut u8) -> c_int {
-        // SAFETY: the caller's contract.
-        unsafe { crate::macos::cold::mincore(at.cast_const(), len, held.cast()) }
+    impl MsyncFlags {
+        /// `MS_ASYNC`: the write-back is begun, not waited for. replaces libc::MS_ASYNC.
+        pub const ASYNC: Self = Self::from_bits(0x0001);
+        /// `MS_INVALIDATE`.
+        pub const INVALIDATE: Self = Self::from_bits(0x0002);
+        /// `MS_SYNC`: the write-back is waited for.
+        pub const SYNC: Self = Self::from_bits(0x0010);
     }
 }
 
@@ -303,14 +361,15 @@ pub use crate::linux::fdctl::{MsyncFlags, mincore, msync};
 ///
 /// # Safety
 ///
-/// `at..at + len` is a mapping of this process, `at` page-aligned.
+/// `at..at + len` is a mapping of this process, `at` page-aligned. Any page
+/// invalidation requested by `flags` must preserve all live Rust references.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn msync(at: NonNull<u8>, len: usize, flags: MsyncFlags) -> Result<(), Errno> {
-    // SAFETY: the kernel reads the page tables of the range and writes back its pages; the
-    // caller answers for the range.
-    let result = unsafe { on_macos::msync_raw(at.as_ptr().cast::<c_void>(), len, flags.bits() as c_int) };
+    let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
+    // SAFETY: the caller supplies a page-aligned mapping and permits the specified invalidation.
+    let result = unsafe { on_macos::sys_mem::msync(at.as_ptr().cast::<c_void>(), len, flags) };
     super::said(result).map(|_| ())
 }
 
@@ -320,14 +379,31 @@ pub unsafe fn msync(at: NonNull<u8>, len: usize, flags: MsyncFlags) -> Result<()
 ///
 /// # Safety
 ///
-/// `held` has a byte for every page of the range: at least `len` divided by the page size,
-/// rounded up. The kernel writes that many bytes and does not check the slice's length.
+/// Supply a page-aligned address and one byte of `held` per page, including
+/// any partial last page. Invalid alignment or insufficient space returns `Errno::Inval`.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn mincore(at: NonNull<u8>, len: usize, held: &mut [u8]) -> Result<(), Errno> {
-    // SAFETY: the kernel reads the page tables of the range and writes one byte a page into
-    // `held`, which the caller sized; it keeps no pointer.
-    let result = unsafe { on_macos::mincore_raw(at.as_ptr().cast::<c_void>(), len, held.as_mut_ptr()) };
+    use crate::posix::thread::{_SC_PAGESIZE, sysconf};
+
+    // sysconf can return -1 without setting errno for an indeterminate limit.
+    crate::posix::signal::set_errno(Errno::from_raw(0));
+    let Ok(page) = usize::try_from(sysconf(_SC_PAGESIZE)) else {
+        return Err(crate::posix::signal::last_errno_or(Errno::Io));
+    };
+    if !page.is_power_of_two() {
+        return Err(Errno::Io);
+    }
+    let address = at.as_ptr().addr();
+    let mask = page.wrapping_sub(1);
+    let rounded = len.checked_add(mask).ok_or(Errno::Inval)? & !mask;
+    let pages = rounded.wrapping_shr(page.trailing_zeros());
+    if address & mask != 0 || address.checked_add(rounded).is_none() || held.len() < pages {
+        return Err(Errno::Inval);
+    }
+    // SAFETY: the kernel inspects page tables only. Alignment and capacity above
+    // ensure its one-byte-per-page output fits the exclusive slice for this call.
+    let result = unsafe { crate::macos::cold::mincore(at.as_ptr().cast_const().cast(), len, held.as_mut_ptr().cast()) };
     super::said(result).map(|_| ())
 }

@@ -15,7 +15,7 @@ pub const DEFAULT_CPU_POWER_MW: u32 = 12_000;
 pub const DEFAULT_GPU_POWER_MW: u32 = 28_000;
 
 /// Hardware cost parameters for one execution target (CPU or GPU).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct DeviceCostModel {
     /// Human-readable device name for diagnostics and telemetry.
     pub name: &'static str,
@@ -94,7 +94,7 @@ pub enum PlacementGoal {
 }
 
 /// Hardware cost parameters for a neural processing unit (e.g. Apple Neural Engine / ANE).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct NpuCostModel {
     /// Human-readable NPU name for diagnostics and telemetry.
     pub name: &'static str,
@@ -131,7 +131,7 @@ pub const APPLE_M4_ANE: NpuCostModel = NpuCostModel::APPLE_M4_ANE;
 
 /// Detailed 3-way placement decision across CPU, GPU, and NPU (ANE), including latency (ns),
 /// energy (nJ), and any typed NPU ineligibility reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct Placement3WayDecision {
     pub chosen: Placement,
     pub cpu_est_ns: u64,
@@ -144,7 +144,7 @@ pub struct Placement3WayDecision {
 }
 
 /// Detailed placement result with estimated wall-clock latencies and arithmetic intensity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct PlacementDecision {
     pub chosen: Placement,
     pub cpu_est_ns: u64,
@@ -193,7 +193,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.peak_gflops == 0 {
         u64::MAX / 4
     } else {
-        flops.div_ceil(u64::from(dev.peak_gflops))
+        crate::numeric::ceil_div_u64(flops, u64::from(dev.peak_gflops))
     };
 
     let mem_ns = if hbm_bytes == 0 {
@@ -201,7 +201,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.mem_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        hbm_bytes.div_ceil(u64::from(dev.mem_bw_gb_s))
+        crate::numeric::ceil_div_u64(hbm_bytes, u64::from(dev.mem_bw_gb_s))
     };
 
     let transfer_ns = if dev.unified_memory || io_bytes == 0 {
@@ -209,7 +209,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.transfer_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        io_bytes.div_ceil(u64::from(dev.transfer_bw_gb_s))
+        crate::numeric::ceil_div_u64(io_bytes, u64::from(dev.transfer_bw_gb_s))
     };
 
     let roofline_ns = compute_ns.max(mem_ns);
@@ -227,7 +227,7 @@ pub fn estimate_energy_nj(est_ns: u64, power_mw: u32) -> u64 {
         return 0;
     }
     let pj = u128::from(est_ns).saturating_mul(u128::from(power_mw));
-    let nj = pj.div_ceil(1_000);
+    let nj = crate::numeric::ceil_div_u128(pj, 1_000);
     if nj >= u128::from(u64::MAX) { u64::MAX } else { low_u64_from_u128(nj) }
 }
 
@@ -240,7 +240,7 @@ pub fn estimate_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostM
     } else if npu.peak_fp16_gflops == 0 {
         u64::MAX / 4
     } else {
-        flops.div_ceil(u64::from(npu.peak_fp16_gflops))
+        crate::numeric::ceil_div_u64(flops, u64::from(npu.peak_fp16_gflops))
     };
 
     let mem_ns = if hbm_bytes == 0 {
@@ -248,10 +248,10 @@ pub fn estimate_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostM
     } else if npu.mem_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        hbm_bytes.div_ceil(u64::from(npu.mem_bw_gb_s))
+        crate::numeric::ceil_div_u64(hbm_bytes, u64::from(npu.mem_bw_gb_s))
     };
 
-    let transfer_ns = if npu.unified_memory || io_bytes == 0 { 0 } else { io_bytes.div_ceil(32) };
+    let transfer_ns = if npu.unified_memory || io_bytes == 0 { 0 } else { crate::numeric::ceil_div_u64(io_bytes, 32) };
 
     let roofline_ns = compute_ns.max(mem_ns);
     npu.launch_overhead_ns.saturating_add(transfer_ns).saturating_add(roofline_ns)
@@ -289,30 +289,28 @@ pub fn choose_placement_3way(
 ) -> Placement3WayDecision {
     let mut host_caps = [HwKernelCap::Sme2Gemm; 4];
     let mut cap_len = 0usize;
-    if cpu.unified_memory
-        && cpu.peak_gflops >= 256
-        && let Some(slot) = host_caps.get_mut(cap_len)
-    {
-        *slot = HwKernelCap::Sme2Gemm;
-        cap_len += 1;
+    if cpu.unified_memory && cpu.peak_gflops >= 256 {
+        if let Some(slot) = host_caps.get_mut(cap_len) {
+            *slot = HwKernelCap::Sme2Gemm;
+            cap_len += 1;
+        }
     }
     if gpu.unified_memory && gpu.peak_gflops >= 10_000 {
         if let Some(slot) = host_caps.get_mut(cap_len) {
             *slot = HwKernelCap::Metal4CoopMatmul;
             cap_len += 1;
         }
-    } else if !gpu.unified_memory
-        && gpu.peak_gflops >= 20_000
-        && let Some(slot) = host_caps.get_mut(cap_len)
-    {
-        *slot = HwKernelCap::PtxTcgen05;
-        cap_len += 1;
+    } else if !gpu.unified_memory && gpu.peak_gflops >= 20_000 {
+        if let Some(slot) = host_caps.get_mut(cap_len) {
+            *slot = HwKernelCap::PtxTcgen05;
+            cap_len += 1;
+        }
     }
-    if npu.peak_fp16_gflops >= 10_000
-        && let Some(slot) = host_caps.get_mut(cap_len)
-    {
-        *slot = HwKernelCap::AneMil;
-        cap_len += 1;
+    if npu.peak_fp16_gflops >= 10_000 {
+        if let Some(slot) = host_caps.get_mut(cap_len) {
+            *slot = HwKernelCap::AneMil;
+            cap_len += 1;
+        }
     }
 
     let caps_slice = host_caps.get(..cap_len).unwrap_or(&[]);
@@ -347,7 +345,7 @@ pub fn choose_placement_3way_with_caps(
     let mut eff_npu = *npu;
     for &cap in available_caps {
         if let Some(m) = evaluate_single_hw_cap(graph, sparsity, cap, npu_eligibility.is_ok()) {
-            if matched_cap.is_none_or(|current| hw_cap_score(m, goal) < hw_cap_score(current, goal))
+            if matched_cap.map_or(true, |current| hw_cap_score(m, goal) < hw_cap_score(current, goal))
             {
                 matched_cap = Some(m);
             }
@@ -383,10 +381,10 @@ pub fn choose_placement_3way_with_caps(
             if gpu_est_ns < best.1 {
                 best = (Placement::Gpu, gpu_est_ns);
             }
-            if let Some(npu_ns) = npu_est_ns
-                && npu_ns < best.1
-            {
-                best = (Placement::Npu, npu_ns);
+            if let Some(npu_ns) = npu_est_ns {
+                if npu_ns < best.1 {
+                    best = (Placement::Npu, npu_ns);
+                }
             }
             best.0
         }
@@ -410,10 +408,10 @@ pub fn choose_placement_3way_with_caps(
             if (gpu_energy_nj, gpu_est_ns) < (best.1, best.2) {
                 best = (Placement::Gpu, gpu_energy_nj, gpu_est_ns);
             }
-            if let (Some(npu_nj), Some(npu_ns)) = (npu_energy_nj, npu_est_ns)
-                && (npu_nj, npu_ns) < (best.1, best.2)
-            {
-                best = (Placement::Npu, npu_nj, npu_ns);
+            if let (Some(npu_nj), Some(npu_ns)) = (npu_energy_nj, npu_est_ns) {
+                if (npu_nj, npu_ns) < (best.1, best.2) {
+                    best = (Placement::Npu, npu_nj, npu_ns);
+                }
             }
             best.0
         }
@@ -494,7 +492,7 @@ pub const PPM_ONE: u32 = 1_000_000;
 
 /// Galley two-level sparsity summary capturing scalar non-zero density, block occupancy density,
 /// and whether sparsity obeys hardware-exploitable structure (block-sparse / banded / 2:4).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct SparsityEstimate {
     /// Fraction of non-zero scalar elements in parts per million (`0..=1_000_000`).
     pub nnz_ratio_ppm: u32,
@@ -596,7 +594,7 @@ impl SparsityEstimate {
         let m = u32_to_u128(PPM_ONE);
         let p = if self.nnz_ratio_ppm > PPM_ONE { m } else { u32_to_u128(self.nnz_ratio_ppm) };
         let prod = u64_to_u128(domain_elems).saturating_mul(p);
-        let est = prod.div_ceil(m);
+        let est = crate::numeric::ceil_div_u128(prod, m);
         if est > u64_to_u128(domain_elems) { domain_elems } else { low_u64_from_u128(est) }
     }
 }
@@ -611,7 +609,7 @@ pub enum CoiterCombineMode {
 }
 
 /// Output of [`estimate_coiter_nnz`]: expected non-zero count and propagated [`SparsityEstimate`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct CoiterCardinality {
     pub est_nnz: u64,
     pub output_sparsity: SparsityEstimate,
@@ -697,7 +695,7 @@ pub enum HwKernelCap {
 }
 
 /// Declarative capability contract describing one [`HwKernelCap`]'s silicon roofline and shape rules.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct HwCapDescriptor {
     pub cap: HwKernelCap,
     pub name: &'static str,
@@ -789,7 +787,7 @@ impl HwKernelCap {
 }
 
 /// Matched Mosaic hardware capability with explicit estimated latency, energy, and speedup.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct HwCapMatch {
     pub cap: HwKernelCap,
     pub placement: Placement,

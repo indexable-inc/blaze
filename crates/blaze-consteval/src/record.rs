@@ -11,14 +11,14 @@ use blaze_build::{Instance, InstanceKey};
 pub use blaze_build::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Vec;
-use blaze_typeck::PTy;
+use blaze_typeck::{ItemKey, PTy};
 
 /// The key of a value's record: the item's code identity and its ground generic arguments,
 /// known from text before the evaluation runs (rule 65). Equal keys evaluate to equal bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordKey(pub ContentId);
 
-const DOMAIN: &str = "blaze-consteval value 1";
+const DOMAIN: &str = "blaze-consteval value 2";
 
 impl RecordKey {
     /// The key of the value of the instance `instance` (blaze-build's key of the item's code
@@ -54,6 +54,9 @@ pub struct ConstFn {
 pub struct ConstVtable {
     pub key: VtableKey,
     pub vtable: VtableRef,
+    /// The interned Dynamic type proved by the coercion, including its associated
+    /// type equalities and auto traits. The emitted table alone loses those facts.
+    pub object: PTy,
 }
 
 /// What a `TypeId`'s 128 bits stand for, for the `#[rustc_comptime]` reflection intrinsics
@@ -111,6 +114,10 @@ pub fn frt_hash(base: u128, variant: u32, field: u32) -> u128 {
 pub struct ConstRecord<A: Allocator> {
     pub key: RecordKey,
     pub data: DataRecord<A>,
+    /// Allocation-relative initialization bits in data.allocs order, low bit first.
+    pub init_masks: Vec<Vec<u64, A>, A>,
+    /// Sorted, unique mutable static targets of this record's relocations.
+    pub mut_statics: Vec<ItemKey, A>,
     pub reads: Vec<ContentId, A>,
     pub fns: Vec<ConstFn, A>,
     pub vtables: Vec<ConstVtable, A>,
@@ -118,14 +125,20 @@ pub struct ConstRecord<A: Allocator> {
 }
 
 impl<A: Allocator> ConstRecord<A> {
+    pub fn is_mut_static(&self, item: ItemKey) -> bool {
+        self.mut_statics.binary_search(&item).is_ok()
+    }
+
     /// The instance fn word `key` of this record names.
     pub fn fn_named(&self, key: InstanceKey) -> Option<ConstFn> {
-        self.fns.binary_search_by_key(&key, |f| f.key).ok().map(|at| self.fns[at])
+        let Ok(at) = self.fns.binary_search_by_key(&key, |f| f.key) else { return None };
+        self.fns.get(at).copied()
     }
 
     /// The vtable word `key` of this record names.
     pub fn vtable_named(&self, key: VtableKey) -> Option<ConstVtable> {
-        self.vtables.binary_search_by_key(&key, |v| v.key).ok().and_then(|at| self.vtables.get(at).copied())
+        let Ok(at) = self.vtables.binary_search_by_key(&key, |v| v.key) else { return None };
+        self.vtables.get(at).copied()
     }
 }
 

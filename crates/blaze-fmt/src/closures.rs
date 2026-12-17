@@ -1,12 +1,13 @@
 // Follows `src/tools/rustfmt/src/closures.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
+use crate::ast::ExprKind as E;
 use crate::ast::{self, Label};
 use crate::span::Span;
 use blaze_trace::debug;
 
 use crate::attr::get_attrs_from_stmt;
 use crate::config::StyleEdition;
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, ListTactic};
 use crate::expr::{block_contains_comment, is_simple_block, is_unsafe_block, rewrite_cond};
 use crate::items::{span_hi_for_param, span_lo_for_param};
 use crate::lists::{ListFormatting, Separator, definitive_tactic, itemize_list, write_list};
@@ -16,7 +17,8 @@ use crate::shape::Shape;
 use crate::source_map::SpanUtils;
 use crate::types::rewrite_bound_params;
 use crate::utils::{
-    NodeIdExt, format_coro, last_line_width, left_most_sub_expr, outer_attributes, stmt_expr,
+    NodeIdExt, first_line_width, format_coro, last_line_width, left_most_sub_expr, outer_attributes,
+    stmt_expr,
 };
 
 // This module is pretty messy because of the rules around closures and blocks:
@@ -67,10 +69,10 @@ pub(crate) fn rewrite_closure(
         }
 
         let result = match fn_decl.output {
-            ast::FnRetTy::Default(_) if !context.inside_macro() => {
+            ast::FnRetTy::Default(_) if fn_decl.effects.is_none() && !context.inside_macro() => {
                 try_rewrite_without_block(body, &prefix, context, shape, body_shape)
             }
-            _ => Err(RewriteError::Unknown),
+            ast::FnRetTy::Default(_) | ast::FnRetTy::Ty(_) => Err(RewriteError::Unknown),
         };
 
         result.or_else(|_| {
@@ -151,7 +153,14 @@ fn veto_block(e: &ast::Expr) -> bool {
         | ast::ExprKind::Index(..)
         | ast::ExprKind::Range(..)
         | ast::ExprKind::Try(..) => true,
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::MethodCall(..) | E::Tup(..) | E::Unary(..)
+        | E::Move(..) | E::Lit(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
+        | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+        | E::Use(..) | E::TryBlock(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+        | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+        | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Yield(..)
+        | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -217,7 +226,15 @@ fn rewrite_closure_expr(
             | ast::ExprKind::Unary(_, ref expr)
             | ast::ExprKind::Cast(ref expr, _) => allow_multi_line(expr),
 
-            _ => false,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::If(..)
+            | E::While(..) | E::ForLoop(..) | E::Closure(..) | E::Await(..) | E::Use(..)
+            | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
+            | E::Underscore | E::Path(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+            | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Repeat(..) | E::Paren(..)
+            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            | E::Dummy => false,
         }
     }
 
@@ -243,11 +260,6 @@ fn rewrite_closure_block(
     context: &RewriteContext<'_>,
     shape: Shape,
 ) -> RewriteResult {
-    debug_assert!(
-        matches!(block.kind, ast::ExprKind::Block(..)),
-        "expected a block expression"
-    );
-
     Ok(format!(
         "{} {}",
         prefix,
@@ -305,7 +317,19 @@ fn rewrite_closure_fn_decl(
     // 1 = |
     let param_offset = nested_shape.indent + 1;
     let param_shape = nested_shape.offset_left(1, span)?.visual_indent(0);
-    let ret_str = fn_decl.output.rewrite_result(context, param_shape)?;
+    let mut ret_str = fn_decl
+        .output
+        .rewrite_return_type(context, param_shape, fn_decl.effects.is_some())?;
+    if let Some(row) = &fn_decl.effects {
+        ret_str = crate::comment::combine_strs_with_missing_comments(
+            context,
+            &ret_str,
+            &row.indented(param_shape.indent, context),
+            crate::utils::mk_sp(fn_decl.output.span().hi(), row.span.lo()),
+            param_shape,
+            true,
+        )?;
+    }
 
     let param_items = itemize_list(
         context.snippet_provider,
@@ -321,7 +345,8 @@ fn rewrite_closure_fn_decl(
     );
     let item_vec = param_items.collect::<Vec<_>>();
     // 1 = space between parameters and return type.
-    let horizontal_budget = nested_shape.width.saturating_sub(ret_str.len() + 1);
+    let ret_width = first_line_width(&ret_str) + 1;
+    let horizontal_budget = nested_shape.width.saturating_sub(ret_width);
     let tactic = definitive_tactic(
         &item_vec,
         ListTactic::HorizontalVertical,
@@ -329,8 +354,10 @@ fn rewrite_closure_fn_decl(
         horizontal_budget,
     );
     let param_shape = match tactic {
-        DefinitiveListTactic::Horizontal => param_shape.sub_width(ret_str.len() + 1, span)?,
-        _ => param_shape,
+        DefinitiveListTactic::Horizontal => param_shape.sub_width(ret_width, span)?,
+        DefinitiveListTactic::Vertical
+        | DefinitiveListTactic::Mixed
+        | DefinitiveListTactic::SpecialMacro(_) => param_shape,
     };
 
     let fmt = ListFormatting::new(param_shape, context.config)
@@ -349,7 +376,7 @@ fn rewrite_closure_fn_decl(
         prefix.push_str(&ret_str);
     }
     // 1 = space between `|...|` and body.
-    let extra_offset = last_line_width(&prefix, context.config.tab_spaces()) + 1;
+    let extra_offset = last_line_width(&prefix, context.config.tab_spaces()).saturating_add(1);
 
     Ok((prefix, extra_offset))
 }
@@ -375,6 +402,10 @@ pub(crate) fn rewrite_last_closure(
             fn_decl_span: _,
             fn_arg_span: _,
         } = **closure;
+        // An effect row requires a block even when the return type is inferred.
+        if fn_decl.effects.is_some() {
+            return expr.rewrite_result(context, shape);
+        }
         let body = match body.kind {
             ast::ExprKind::Block(ref block, ref label)
                 if !is_unsafe_block(block)
@@ -382,9 +413,19 @@ pub(crate) fn rewrite_last_closure(
                     && is_simple_block(context, block, Some(&body.attrs))
                     && label.is_none() =>
             {
-                stmt_expr(&block.stmts[0]).unwrap_or(body)
+                block.stmts.first().and_then(stmt_expr).unwrap_or(body)
             }
-            _ => body,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+            | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+            | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+            | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+            | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+            | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+            | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            | E::Dummy => body,
         };
         let (prefix, extra_offset) = rewrite_closure_fn_decl(
             binder,
@@ -420,10 +461,10 @@ pub(crate) fn rewrite_last_closure(
                                 {
                                     single_line_body_str
                                 }
-                                _ => body_str,
+                                Ok(_) | Err(_) => body_str,
                             }
                         }
-                        _ => body_str,
+                        ast::FnRetTy::Default(_) | ast::FnRetTy::Ty(_) => body_str,
                     }
                 },
             );
@@ -464,13 +505,21 @@ fn is_block_closure_forced(context: &RewriteContext<'_>, expr: &ast::Expr) -> bo
 
 fn is_block_closure_forced_inner(expr: &ast::Expr, style_edition: StyleEdition) -> bool {
     match expr.kind {
-        ast::ExprKind::If(..) | ast::ExprKind::While(..) | ast::ExprKind::ForLoop { .. } => true,
+        ast::ExprKind::If(..) | ast::ExprKind::While(..) | ast::ExprKind::ForLoop(..) => true,
         ast::ExprKind::Loop(..) if style_edition >= StyleEdition::Edition2024 => true,
         ast::ExprKind::AddrOf(_, _, ref expr)
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Cast(ref expr, _) => is_block_closure_forced_inner(expr, style_edition),
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::Loop(..)
+        | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::Break(..) | E::Continue(..)
+        | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+        | E::Repeat(..) | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -489,8 +538,16 @@ fn expr_requires_semi_to_be_stmt(e: &ast::Expr) -> bool {
         | ast::ExprKind::Block(..)
         | ast::ExprKind::While(..)
         | ast::ExprKind::Loop(..)
-        | ast::ExprKind::ForLoop { .. }
+        | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::TryBlock(..) => false,
-        _ => true,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::Closure(..) | E::Gen(..) | E::Await(..) | E::Use(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+        | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+        | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => true,
     }
 }

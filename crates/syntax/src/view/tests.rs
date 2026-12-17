@@ -170,6 +170,11 @@ impl Fixture {
         Fixture::new(SOURCE)
     }
 
+    fn blaze(text: &str) -> Fixture {
+        let parse = SourceFile::parse_shared_with(text, Edition::CURRENT, crate::Extensions::ALL_BLAZE);
+        Fixture { parse }
+    }
+
     fn handle(&self) -> SyntaxNode {
         self.parse.syntax_node()
     }
@@ -217,6 +222,16 @@ fn some<T>(pairs: Vec<T>) -> Vec<T> {
     pairs
 }
 
+fn fixture_offset(text: &str, needle: &str) -> TextSize {
+    let Some(index) = text.find(needle) else {
+        panic!("fixture is missing {needle:?}");
+    };
+    let Ok(offset) = TextSize::try_from(index) else {
+        panic!("fixture offset {index} exceeds TextSize");
+    };
+    offset
+}
+
 // region: node_ext
 
 #[test]
@@ -225,16 +240,21 @@ fn an_untyped_parse_keeps_its_tree_and_casts_as_the_handle_does() {
     let errors = parse.errors();
     let handle = parse.syntax_node();
     let untyped = parse.into_untyped();
-    assert_eq!(
-        hn(&ast::SourceFile::cast(handle.clone()).unwrap()),
-        vn(&view::SourceFile::cast(untyped.root()).unwrap())
-    );
+    let Some(owned) = ast::SourceFile::cast(handle.clone()) else {
+        panic!("expected a source file handle");
+    };
+    let Some(borrowed) = view::SourceFile::cast(untyped.root()) else {
+        panic!("expected a source file view");
+    };
+    assert_eq!(hn(&owned), vn(&borrowed));
     assert_eq!(untyped.errors(), errors);
     let other = SourceFile::parse(SOURCE, Edition::CURRENT).into_untyped();
     assert!(other.cast::<ast::Fn>().is_none());
-    let file = untyped.cast::<ast::SourceFile>().expect("the root is a source file");
+    let Some(file) = untyped.cast::<ast::SourceFile>() else {
+        panic!("the root is a source file");
+    };
     assert_eq!(file.syntax_node(), handle);
-    assert_eq!(vn(&file.view()), hn(&ast::SourceFile::cast(handle).unwrap()));
+    assert_eq!(vn(&file.view()), hn(&owned));
 }
 
 #[test]
@@ -262,7 +282,7 @@ fn an_items_written_range_leaves_out_its_attributes_and_comments() {
     let text = "/// d\n#[a]\n// c\npub fn f() {}";
     let f = Fixture::new(text);
     let (_, item) = some(f.nodes::<ast::Fn, view::Fn<'_>>()).remove(0);
-    let start = TextSize::try_from(text.find("pub").unwrap()).unwrap();
+    let start = fixture_offset(text, "pub");
     let end = item.syntax().text_range().end();
     assert_eq!(view::written_range(item.syntax()), TextRange::new(start, end));
 
@@ -311,7 +331,7 @@ fn a_fns_signature_range_ends_before_its_body() {
     let f = Fixture::new(text);
     let fns = f.nodes::<ast::Fn, view::Fn<'_>>();
     assert_eq!(fns.len(), 2);
-    let at = |s: &str| TextSize::try_from(text.find(s).unwrap()).unwrap();
+    let at = |s: &str| fixture_offset(text, s);
     let ret_end = at(" /* c */");
     assert_eq!(view::signature_range(fns[0].1), TextRange::new(at("pub"), ret_end));
     assert_eq!(view::signature_range(fns[1].1), fns[1].1.syntax().text_range());
@@ -347,8 +367,10 @@ fn a_type_params_span_is_its_name_to_the_end_of_its_default() {
     let f = Fixture::new(text);
     let params = f.nodes::<ast::TypeParam, view::TypeParam<'_>>();
     assert_eq!(params.len(), 3);
-    let at = |s: &str| TextSize::try_from(text.find(s).unwrap()).unwrap();
-    let range = |from: &str, to: &str| TextRange::new(at(from), at(to) + TextSize::of(to));
+    let range = |from: &str, to: &str| {
+        let Ok(len) = TextSize::of(to) else { panic!("fixture marker exceeds TextSize") };
+        TextRange::new(fixture_offset(text, from), fixture_offset(text, to) + len)
+    };
     assert_eq!(view::type_param_span(params[0].1), Some(range("T: Copy", "u8")));
     assert_eq!(view::type_param_span(params[1].1), Some(range("U,", "U")));
     assert_eq!(view::type_param_span(params[2].1), Some(range("V =", "Vec<T>")));
@@ -423,7 +445,7 @@ fn name_likes() {
     for (h, v) in some(f.nodes::<ast::NameOrNameRef, view::NameOrNameRef<'_>>()) {
         assert_eq!(h.text(), v.text());
         assert_eq!(h.to_string(), v.to_string());
-        let tag = |name: bool| name as u8;
+        let tag = |name: bool| u8::from(name);
         assert_eq!(
             tag(matches!(h, ast::NameOrNameRef::Name(_))),
             tag(matches!(v, view::NameOrNameRef::Name(_)))
@@ -477,7 +499,10 @@ fn items() {
         assert_eq!(hn(&h.top_use_tree()), vn(&v.top_use_tree()));
     }
     for (h, v) in some(f.nodes::<ast::UseTreeList, view::UseTreeList<'_>>()) {
-        assert_eq!(hn(&h.parent_use_tree()), vn(&v.parent_use_tree()));
+        let (Ok(owned), Ok(borrowed)) = (h.parent_use_tree(), v.parent_use_tree()) else {
+            panic!("missing parent use tree");
+        };
+        assert_eq!(hn(&owned), vn(&borrowed));
         assert_eq!(h.has_inner_comment(), v.has_inner_comment());
         assert_eq!(hts(h.comma()), vts(v.comma()));
     }
@@ -589,7 +614,10 @@ fn metas_and_attrs() {
     assert!(flattened >= 3, "{flattened}");
     for (h, v) in some(f.nodes::<ast::DocComment, view::DocComment<'_>>()) {
         assert_eq!(h.kind(), v.kind());
-        assert_eq!(htk(&h.token()), vtk(&v.token()));
+        let (Ok(owned), Ok(borrowed)) = (h.token(), v.token()) else {
+            panic!("missing doc comment token");
+        };
+        assert_eq!(htk(&owned), vtk(&borrowed));
         assert_eq!(h.shape(), v.shape());
         assert_eq!(h.text_with_markers(), v.text_with_markers());
         assert_eq!(h.text(), v.text());
@@ -628,7 +656,10 @@ fn paths() {
         assert_eq!(hn(&h.top_path()), vn(&v.top_path()));
     }
     for (h, v) in some(f.nodes::<ast::PathSegment, view::PathSegment<'_>>()) {
-        assert_eq!(hn(&h.parent_path()), vn(&v.parent_path()));
+        let (Ok(owned), Ok(borrowed)) = (h.parent_path(), v.parent_path()) else {
+            panic!("missing parent path");
+        };
+        assert_eq!(hn(&owned), vn(&borrowed));
         assert_eq!(hto(h.crate_token()), vto(v.crate_token()));
         assert_eq!(hto(h.self_token()), vto(v.self_token()));
         assert_eq!(hto(h.self_type_token()), vto(v.self_type_token()));
@@ -709,15 +740,24 @@ fn structs_and_fields() {
     }
     for (h, v) in some(f.nodes::<ast::Variant, view::Variant<'_>>()) {
         assert_eq!(h_kind(h.kind()), v_kind(v.kind()));
-        assert_eq!(hn(&h.parent_enum()), vn(&v.parent_enum()));
+        let (Ok(owned), Ok(borrowed)) = (h.parent_enum(), v.parent_enum()) else {
+            panic!("missing parent enum");
+        };
+        assert_eq!(hn(&owned), vn(&borrowed));
     }
     for (h, v) in some(f.nodes::<ast::RecordExprField, view::RecordExprField<'_>>()) {
         assert_eq!(ho(h.field_name()), vo(v.field_name()));
-        assert_eq!(hn(&h.parent_record_lit()), vn(&v.parent_record_lit()));
+        let (Some(owned), Some(borrowed)) = (h.parent_record_lit(), v.parent_record_lit()) else {
+            panic!("missing parent record lit");
+        };
+        assert_eq!(hn(&owned), vn(&borrowed));
     }
     for (h, v) in some(f.nodes::<ast::RecordPatField, view::RecordPatField<'_>>()) {
         assert_eq!(ho(h.field_name()), vo(v.field_name()));
-        assert_eq!(hn(&h.parent_record_pat()), vn(&v.parent_record_pat()));
+        let (Ok(owned), Ok(borrowed)) = (h.parent_record_pat(), v.parent_record_pat()) else {
+            panic!("missing parent record pat");
+        };
+        assert_eq!(hn(&owned), vn(&borrowed));
     }
     for (h, v) in some(f.nodes::<ast::FieldExpr, view::FieldExpr<'_>>()) {
         assert_eq!(hto(h.index_token()), vto(v.index_token()));
@@ -802,7 +842,10 @@ fn patterns() {
         assert_eq!(ho(h.condition()), vo(v.condition()));
     }
     for (h, v) in some(f.nodes::<ast::MatchArm, view::MatchArm<'_>>()) {
-        assert_eq!(hn(&h.parent_match()), vn(&v.parent_match()));
+        let (Ok(owned), Ok(borrowed)) = (h.parent_match(), v.parent_match()) else {
+            panic!("missing parent match");
+        };
+        assert_eq!(hn(&owned), vn(&borrowed));
     }
 }
 
@@ -833,9 +876,125 @@ fn token_trees() {
 }
 
 #[test]
+fn effect_row_block_structure() {
+    for source in ["fn f() / {diverge, ..e} {}", "fn f() / {} {}", "fn f() ! {Alloc | E} {}"] {
+        let fixture = Fixture::blaze(source);
+        assert!(fixture.parse.errors().is_empty(), "{source}");
+        let root = fixture.view();
+        assert!(root.descendants().any(|node| node.kind() == SyntaxKind::EFFECT_ROW), "{source}");
+        crate::validation::validate_block_structure(root);
+    }
+}
+
+#[test]
+fn effect_rows() {
+    for (source, slash, braced) in [
+        ("fn f() / {diverge, ..e} {}", true, true),
+        ("fn f() / e {}", true, false),
+        ("fn f<T>() where T: Copy / e {}", true, false),
+        ("fn f() ! {Alloc | E} {}", false, true),
+        ("fn f() ! E {}", false, false),
+    ] {
+        let fixture = Fixture::blaze(source);
+        assert!(fixture.parse.errors().is_empty(), "{source}");
+        for (h, v) in some(fixture.nodes::<ast::Fn, view::Fn<'_>>()) {
+            let (Some(a), Some(b)) = (h.effect_row(), v.effect_row()) else {
+                panic!("missing function effect row");
+            };
+            assert_eq!(hn(&a), vn(&b));
+            assert_eq!((a.is_slash(), b.is_slash()), (slash, slash));
+            assert_eq!((a.is_braced(), b.is_braced()), (braced, braced));
+            assert_eq!(a.excl_token().is_some(), !slash);
+            assert_eq!(hto(a.excl_token()), vto(b.excl_token()));
+            assert_eq!(a.pipe_token().is_some(), braced && !slash);
+            assert_eq!(hto(a.pipe_token()), vto(b.pipe_token()));
+            assert_eq!(a.dotdot_token().is_some(), braced && slash);
+            assert_eq!(hto(a.dotdot_token()), vto(b.dotdot_token()));
+            assert_eq!(hto(a.r_curly_token()), vto(b.r_curly_token()));
+            assert_eq!(a.effects().count(), if braced { 2 } else { 1 });
+            assert_eq!(hs(a.effects()), vs(b.effects()));
+        }
+    }
+}
+
+#[test]
+fn callable_bound_effect_row_belongs_to_path_segment() {
+    let f = Fixture::blaze("fn f<T>() where T: Fn(u32) -> u32 / {diverge} {}");
+    assert!(f.parse.errors().is_empty());
+    let segments = f.nodes::<ast::PathSegment, view::PathSegment<'_>>();
+    let mut rows = Vec::new();
+    for (h, v) in segments {
+        assert_eq!(ho(h.effect_row()), vo(v.effect_row()));
+        if let Some(row) = v.effect_row() {
+            rows.push((v.name_ref().map(|name| name.text()), row.syntax().text()));
+        }
+    }
+    assert_eq!(rows, [(Some("Fn"), "/ {diverge}")]);
+}
+
+#[test]
+fn named_arguments_preserve_empty_slots() {
+    for (source, expected) in [
+        ("fn f() { foo(offset: 1, 2); }", vec![Some("1"), Some("2")]),
+        ("fn f() { foo(offset: 1, , 2); }", vec![Some("1"), None, Some("2")]),
+    ] {
+        let f = Fixture::blaze(source);
+        for (h, v) in some(f.nodes::<ast::ArgList, view::ArgList<'_>>()) {
+            assert_eq!(
+                h.args_maybe_empty().map(ho).collect::<Vec<_>>(),
+                v.args_maybe_empty().map(vo).collect::<Vec<_>>()
+            );
+            let args = v.args_maybe_empty().map(|arg| arg.map(|expr| expr.syntax().text()));
+            assert_eq!(args.collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
+fn named_argument_inside_record_has_no_parent_record() {
+    let f = Fixture::blaze("fn f() { let _ = S { x: foo(offset: 1) }; }");
+    assert!(f.parse.errors().is_empty());
+    let fields = f.nodes::<ast::RecordExprField, view::RecordExprField<'_>>();
+    assert_eq!(fields.len(), 2);
+    for ((h, v), (name, parent)) in fields.into_iter().zip([("x", Some("S")), ("offset", None)]) {
+        assert_eq!(v.name_ref().map(|n| n.syntax().text()), Some(name));
+        assert_eq!(ho(h.parent_record_lit()), vo(v.parent_record_lit()));
+        let record = v.parent_record_lit();
+        assert_eq!(record.is_some(), parent.is_some());
+        assert_eq!(record.and_then(|r| r.path()).map(|p| p.syntax().text()), parent);
+    }
+}
+
+#[test]
+fn mixed_call_arguments_preserve_order_and_positional_iteration() {
+    let f = Fixture::blaze("fn f() { foo(1, len: 2); }");
+    assert!(f.parse.errors().is_empty());
+    for (h, v) in some(f.nodes::<ast::ArgList, view::ArgList<'_>>()) {
+        assert!(h.has_named_args() && v.has_named_args());
+        assert_eq!(h.args().count(), 1);
+        assert_eq!(hs(h.args()), vs(v.args()));
+        assert_eq!(h.named_args().count(), 1);
+        assert_eq!(hs(h.named_args()), vs(v.named_args()));
+        assert_eq!(hs(h.call_args()), vs(v.call_args()));
+        assert_eq!(h.call_args().count(), 2);
+        let args = h.call_args().zip(v.call_args());
+        for ((a, b), (named, text)) in args.zip([(false, "1"), (true, "2")]) {
+            assert_eq!((a.is_named(), b.is_named()), (named, named));
+            assert_eq!(a.name().is_some(), named);
+            assert_eq!(ho(a.name()), vo(b.name()));
+            assert_eq!(ho(a.expr()), vo(b.expr()));
+            let Some(expr) = a.expr() else { panic!("missing argument expression") };
+            assert_eq!(expr.syntax().text(), text);
+        }
+    }
+}
+
+#[test]
 fn loops_and_args() {
     let f = Fixture::source();
     for (h, v) in some(f.nodes::<ast::ArgList, view::ArgList<'_>>()) {
+        assert!(!h.has_named_args() && !v.has_named_args());
+        assert_eq!(hs(h.args()), vs(v.call_args()));
         assert_eq!(
             h.args_maybe_empty().map(ho).collect::<Vec<_>>(),
             v.args_maybe_empty().map(vo).collect::<Vec<_>>()
@@ -859,6 +1018,74 @@ fn loops_and_args() {
 // endregion
 
 // region: expr_ext
+
+#[test]
+fn comptime_type_names_are_visible_on_handles_and_views() {
+    let f = Fixture::blaze(
+        "comptime fn Pair(comptime T: type, U: type) -> type { T } \
+         type Factory = comptime fn(type) -> type;",
+    );
+    assert!(f.parse.errors().is_empty());
+    let [(h, v)] = &f.nodes::<ast::Fn, view::Fn<'_>>()[..] else { panic!("expected one fn") };
+    assert!(h.comptime_token().is_some() && v.comptime_token().is_some());
+    let pointers = f.nodes::<ast::FnPtrType, view::FnPtrType<'_>>();
+    assert_eq!(pointers.len(), 1);
+    for (h, v) in pointers {
+        assert!(h.comptime_token().is_some() && v.comptime_token().is_some());
+    }
+    let params = f.nodes::<ast::Param, view::Param<'_>>();
+    assert_eq!(params.len(), 3);
+    for ((h, v), qualified) in params.into_iter().zip([true, false, false]) {
+        assert_eq!(h.comptime_token().is_some(), qualified);
+        assert_eq!(v.comptime_token().is_some(), qualified);
+    }
+    let types = f.nodes::<ast::PathType, view::PathType<'_>>();
+    assert_eq!(types.len(), 5);
+    for (h, v) in types {
+        let Some(owned) = h.path().and_then(|path| path.as_single_name_ref()) else {
+            panic!("expected a single name in the owned path");
+        };
+        let Some(borrowed) = v.path().and_then(|path| path.as_single_name_ref()) else {
+            panic!("expected a single name in the borrowed path");
+        };
+        assert_eq!(owned.text(), "type");
+        assert_eq!(borrowed.text(), owned.text());
+        assert_eq!(owned.token_kind(), SyntaxKind::IDENT);
+        assert_eq!(borrowed.token_kind(), owned.token_kind());
+    }
+}
+
+#[test]
+fn match_and_pipe_views() {
+    use ast::prec::ExprPrecedence::{Pipe, Postfix, Unambiguous};
+
+    let f = Fixture::new(
+        "fn f() { match x {} x.await?.match { _ => 0 }; \
+         x |> f(1) |> g(2, _) |> match { _ => 1 }; x |> obj.f(g(_)); }",
+    );
+    assert!(f.parse.errors().is_empty());
+    let forms = f.nodes::<ast::MatchExpr, view::MatchExpr<'_>>();
+    assert_eq!(forms.len(), 3);
+    for ((h, v), prec) in forms.into_iter().zip([Unambiguous, Postfix, Pipe]) {
+        assert_eq!(h.is_postfix(), v.is_postfix());
+        assert_eq!(hto(h.dot_token()), vto(v.dot_token()));
+        assert_eq!(hto(h.pipe_gt_token()), vto(v.pipe_gt_token()));
+        assert_eq!(ho(h.expr()), vo(v.expr()));
+        assert_eq!(ho(h.match_arm_list()), vo(v.match_arm_list()));
+        let (h, v) = (ast::Expr::MatchExpr(h), view::Expr::MatchExpr(v));
+        assert_eq!(h.is_block_like(), prec == Unambiguous);
+        assert_eq!(v.is_block_like(), h.is_block_like());
+        assert_eq!(h.precedence(), prec);
+        assert_eq!(v.precedence(), prec);
+    }
+    let pipes = f.nodes::<ast::BinExpr, view::BinExpr<'_>>();
+    // Descendants visit the outer pipe before its left-hand pipe.
+    assert_eq!(pipes.len(), 3);
+    for ((h, v), expected) in pipes.into_iter().zip([true, false, false]) {
+        assert_eq!(h.has_placeholder(), expected);
+        assert_eq!(v.has_placeholder(), expected);
+    }
+}
 
 #[test]
 fn expressions() {
@@ -934,10 +1161,33 @@ fn expressions() {
 #[test]
 fn literals() {
     let f = Fixture::source();
-    let mut kinds = [false; 9];
-    for (h, v) in some(f.nodes::<ast::Literal, view::Literal<'_>>()) {
-        assert_eq!(ht(&h.token()), vt(&v.token()));
-        let hk = match h.kind() {
+    // Legacy trees can still contain F_STRING independently of the source grammar.
+    let mut tree = crate::SyntaxTreeBuilder::default();
+    tree.start_node(SyntaxKind::SOURCE_FILE);
+    tree.start_node(SyntaxKind::LITERAL);
+    tree.token(SyntaxKind::F_STRING, r#"f"hello""#);
+    tree.finish_node();
+    tree.finish_node();
+    let Some(parse) = tree.finish().cast::<SourceFile>() else { panic!("source file root") };
+    let formatted = Fixture { parse };
+    let regex = Fixture::new(r#"fn f() { re"\d+"; }"#);
+    let errors = regex.parse.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        errors[0].to_string(),
+        r#"regex pattern literals (`re"..."`) are only valid in pattern position under a Blaze edition"#
+    );
+    let mut kinds = [false; 11];
+    let literals = [&f, &formatted, &regex]
+        .into_iter()
+        .flat_map(|fixture| fixture.nodes::<ast::Literal, view::Literal<'_>>());
+    for (h, v) in literals {
+        let Ok(token) = h.token() else { panic!("missing literal token") };
+        assert_eq!(ht(&token), vt(&v.token()));
+        let (Ok(owned), Ok(borrowed)) = (h.kind(), v.kind()) else {
+            panic!("invalid literal at {:?}", token.text_range());
+        };
+        let hk = match owned {
             ast::LiteralKind::String(t) => (0, Some(htk(&t))),
             ast::LiteralKind::ByteString(t) => (1, Some(htk(&t))),
             ast::LiteralKind::CString(t) => (2, Some(htk(&t))),
@@ -945,9 +1195,11 @@ fn literals() {
             ast::LiteralKind::FloatNumber(t) => (4, Some(htk(&t))),
             ast::LiteralKind::Char(t) => (5, Some(htk(&t))),
             ast::LiteralKind::Byte(t) => (6, Some(htk(&t))),
-            ast::LiteralKind::Bool(b) => (7 + b as usize, None),
+            ast::LiteralKind::Bool(b) => (7 + usize::from(b), None),
+            ast::LiteralKind::FString(t) => (9, Some(ht(&t))),
+            ast::LiteralKind::RegexString(t) => (10, Some(ht(&t))),
         };
-        let vk = match v.kind() {
+        let vk = match borrowed {
             view::LiteralKind::String(t) => (0, Some(vtk(&t))),
             view::LiteralKind::ByteString(t) => (1, Some(vtk(&t))),
             view::LiteralKind::CString(t) => (2, Some(vtk(&t))),
@@ -955,12 +1207,42 @@ fn literals() {
             view::LiteralKind::FloatNumber(t) => (4, Some(vtk(&t))),
             view::LiteralKind::Char(t) => (5, Some(vtk(&t))),
             view::LiteralKind::Byte(t) => (6, Some(vtk(&t))),
-            view::LiteralKind::Bool(b) => (7 + b as usize, None),
+            view::LiteralKind::Bool(b) => (7 + usize::from(b), None),
+            view::LiteralKind::FString(t) => (9, Some(vt(&t))),
+            view::LiteralKind::RegexString(t) => (10, Some(vt(&t))),
         };
         assert_eq!(hk, vk);
         kinds[vk.0] = true;
     }
     assert!(kinds.iter().all(|&it| it), "every literal kind: {kinds:?}");
+}
+
+#[test]
+fn literal_errors_point_into_the_original_utf8_contents() {
+    let cases: &[(&str, &[usize])] = &[
+        ("r\"a\rb\"", &[3]),
+        ("br\"é\"", &[3]),
+        ("br##\"é\"##", &[5]),
+        ("cr\"a\0b\"", &[4]),
+        (r#"b"é\u{1234}""#, &[2, 4]),
+        (r#"c"é\0""#, &[4]),
+    ];
+    let prefix = "fn f() { ";
+    for &(literal, expected) in cases {
+        let source = format!("{prefix}{literal}; }}");
+        let parse = SourceFile::parse(&source, Edition::CURRENT);
+        let mut offsets = Vec::new();
+        for error in parse.errors() {
+            let range = error.range();
+            let start = usize::from(range.start()) - prefix.len();
+            assert!(literal.is_char_boundary(start), "{literal:?} at {start}");
+            // Lexer errors cover the entire token. Validation pinpoints each error.
+            if range.is_empty() {
+                offsets.push(start);
+            }
+        }
+        assert_eq!(offsets.as_slice(), expected, "{literal:?}");
+    }
 }
 
 // endregion
@@ -1070,7 +1352,7 @@ fn numbers() {
         assert_eq!(h.value(), v.value(), "{}", v.text());
         assert_eq!(h.suffix(), v.suffix());
         assert_eq!(h.value_string(), v.value_string());
-        errors += v.value().is_err() as usize;
+        errors += usize::from(v.value().is_err());
     }
     // `340282366920938463463374607431768211456`, `0x`, `0b`, `0b102`, `0o9`.
     assert!(errors >= 4, "{errors}");
@@ -1129,6 +1411,57 @@ fn digits_value_is_from_str_radix() {
 // region: prec
 
 #[test]
+fn incomplete_inclusive_range_is_not_a_full_range() {
+    let f = Fixture::new("fn f() { xs[..]; xs[..=]; xs[..=1]; xs[1..]; }");
+    assert!(!f.parse.errors().is_empty());
+    let ranges = f.nodes::<ast::RangeExpr, view::RangeExpr<'_>>();
+    assert_eq!(ranges.len(), 4);
+    for ((h, v), full) in ranges.into_iter().zip([true, false, false, false]) {
+        assert_eq!(h.is_range_full(), full);
+        assert_eq!(v.is_range_full(), full);
+    }
+}
+
+#[test]
+fn postfix_match_preserves_jump_operands() {
+    let f = Fixture::new(
+        "fn f() { (return).match {}; (break).match {}; (yield).match {}; (continue).match {}; }",
+    );
+    assert!(f.parse.errors().is_empty());
+    let forms = f.nodes::<ast::MatchExpr, view::MatchExpr<'_>>();
+    assert_eq!(forms.len(), 4);
+    for ((h, v), needed) in forms.into_iter().zip([true, true, true, false]) {
+        let Some(ast::Expr::ParenExpr(hp)) = h.expr() else { panic!() };
+        let Some(view::Expr::ParenExpr(vp)) = v.expr() else { panic!() };
+        let (Some(owned), Some(borrowed)) = (hp.expr(), vp.expr()) else {
+            panic!("missing parenthesized expression");
+        };
+        assert_eq!(owned.needs_parens_in_place_of(h.syntax(), hp.syntax()), needed);
+        assert_eq!(borrowed.needs_parens_in_place_of(v.syntax(), vp.syntax()), needed);
+    }
+}
+
+#[test]
+fn postfix_methods_and_await_preserve_jump_operands() {
+    let f = Fixture::new(
+        "fn f() { (return).f(); (break).await; (yield).g(); (continue).await; (return)?; }",
+    );
+    assert!(f.parse.errors().is_empty());
+    let forms = f.nodes::<ast::ParenExpr, view::ParenExpr<'_>>();
+    assert_eq!(forms.len(), 5);
+    for ((h, v), needed) in forms.into_iter().zip([true, true, true, false, false]) {
+        let (Some(hp), Some(vp)) = (h.syntax().parent(), v.syntax().parent()) else {
+            panic!("missing parent of parenthesized expression");
+        };
+        let (Some(owned), Some(borrowed)) = (h.expr(), v.expr()) else {
+            panic!("missing parenthesized expression");
+        };
+        assert_eq!(owned.needs_parens_in_place_of(&hp, h.syntax()), needed);
+        assert_eq!(borrowed.needs_parens_in_place_of(vp, v.syntax()), needed);
+    }
+}
+
+#[test]
 fn precedence_and_parens() {
     let f = Fixture::source();
     let exprs = some(f.nodes::<ast::Expr, view::Expr<'_>>());
@@ -1151,7 +1484,7 @@ fn precedence_and_parens() {
         for (hp, hplace, vp, vplace) in &places {
             let answer = v.needs_parens_in_place_of(*vp, vplace.syntax());
             assert_eq!(h.needs_parens_in_place_of(hp, hplace.syntax()), answer);
-            parens += answer as usize;
+            parens += usize::from(answer);
         }
     }
     assert!(parens > 0);

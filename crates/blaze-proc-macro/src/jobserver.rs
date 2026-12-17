@@ -31,7 +31,7 @@ use core::num::NonZeroU32;
 #[cfg(unix)]
 use std::{
     fs::OpenOptions,
-    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
 };
 use std::{
     fs::File,
@@ -87,7 +87,14 @@ impl core::fmt::Display for JobserverError {
     }
 }
 
-impl core::error::Error for JobserverError {}
+impl core::error::Error for JobserverError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io { error, .. } => Some(error),
+            Self::NotFifo { .. } | Self::Ended { .. } | Self::Busy { .. } => None,
+        }
+    }
+}
 
 struct State {
     /// The command's descriptor: read and write, non-blocking. `None` once ended.
@@ -96,8 +103,7 @@ struct State {
     running: u32,
     /// Tokens written back by count over the command (a child kept them).
     restored: u64,
-    /// A give-back that failed in a drop (it cannot return its error): the next lend fails
-    /// naming it (rule 3).
+    /// A failed token reconciliation prevents reuse of a partially refilled fifo.
     broken: Option<std::string::String>,
 }
 
@@ -130,7 +136,7 @@ fn drain(mut file: &File, path: &str) -> Result<u64, JobserverError> {
         match file.read(&mut buf) {
             // A fifo blaze holds open for writing never ends; zero is the kernel's "nothing".
             Ok(0) => return Ok(found),
-            Ok(n) => found += n as u64,
+            Ok(n) => found += crate::wire_len(n),
             Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(found),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(io(path, "counting the tokens at rest")(error)),
@@ -142,10 +148,15 @@ fn drain(mut file: &File, path: &str) -> Result<u64, JobserverError> {
 /// bytes, and far more on macOS and Linux; a command has at most a few hundred workers).
 fn fill(mut file: &File, count: u32, path: &str) -> Result<(), JobserverError> {
     let buf = [TOKEN; 256];
-    let mut left = count as usize;
+    let mut left = usize::try_from(count).map_err(|error| {
+        io(path, "counting its tokens")(IoError::new(ErrorKind::InvalidInput, error))
+    })?;
     while left > 0 {
         let n = left.min(buf.len());
-        file.write_all(&buf[..n]).map_err(io(path, "writing its tokens"))?;
+        let tokens = buf.get(..n).ok_or_else(|| {
+            io(path, "writing its tokens")(IoError::new(ErrorKind::InvalidInput, "invalid token buffer length"))
+        })?;
+        file.write_all(tokens).map_err(io(path, "writing its tokens"))?;
         left -= n;
     }
     Ok(())
@@ -167,25 +178,37 @@ impl Jobserver {
         }
         #[cfg(unix)]
         {
-            std::fs::create_dir_all(&folder).map_err(io(&folder, "making the jobservers' folder"))?;
-            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).map_err(io(&folder, "making the jobservers' folder its owner's alone"))?;
+            use blaze_sys::posix::io::OpenFlags;
+            let flags = OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700)
+                .create(&folder).map_err(io(&folder, "making the jobservers' folder"))?;
+            let directory = OpenOptions::new().read(true)
+                .custom_flags(i32::from_ne_bytes((flags | OpenFlags::DIRECTORY).bits().to_ne_bytes()))
+                .open(&folder).map_err(io(&folder, "opening the jobservers' folder"))?;
+            directory.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(io(&folder, "making the jobservers' folder its owner's alone"))?;
             match std::fs::remove_file(&fifo) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(io(&fifo, "removing a dead command's fifo")(error)),
             }
-            let text = std::ffi::CString::new(fifo.as_bytes()).map_err(|_| JobserverError::NotFifo { path: fifo.clone() })?;
+            let text = std::ffi::CString::new(fifo.as_bytes()).map_err(|error| {
+                io(&fifo, "encoding the fifo path")(IoError::new(ErrorKind::InvalidInput, error))
+            })?;
             blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&text), 0o600)
                 .map_err(|errno| io(&fifo, "making the fifo")(std::io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
-            // The umask can only take bits away; set exactly 0600 all the same.
-            std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).map_err(io(&fifo, "making the fifo its owner's alone"))?;
             // Read and write: an open of a fifo for one side alone waits for the other.
-            let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
-            let file = OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
+            let file = OpenOptions::new().read(true).write(true)
+                .custom_flags(i32::from_ne_bytes((flags | OpenFlags::NONBLOCK).bits().to_ne_bytes()))
+                .open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
             let kind = file.metadata().map_err(io(&fifo, "looking at the opened fifo"))?;
             if !kind.file_type().is_fifo() {
                 return Err(JobserverError::NotFifo { path: fifo });
             }
+            // Change only the verified descriptor. A mask denying owner access
+            // fails at open instead of following a replacement path to repair it.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(io(&fifo, "making the fifo its owner's alone"))?;
             let tokens = opts.workers.get() - 1;
             fill(&file, tokens, &fifo)?;
             Ok(Jobserver {
@@ -241,7 +264,9 @@ impl Jobserver {
         if state.file.is_none() {
             return Err(JobserverError::Ended { path: self.fifo.clone(), why: "the command is over".to_owned() });
         }
-        state.running += 1;
+        state.running = state.running.checked_add(1).ok_or_else(|| {
+            io(&self.fifo, "lending the fifo")(IoError::new(ErrorKind::WouldBlock, "too many outstanding native runs"))
+        })?;
         Ok(Lent { server: self, ended: false })
     }
 
@@ -254,25 +279,51 @@ impl Jobserver {
             return Ok(Returned { kept: 0 });
         }
         let Some(file) = &state.file else { return Ok(Returned { kept: 0 }) };
-        let found = drain(file, &self.fifo)?;
+        let reconciliation = drain(file, &self.fifo).and_then(|found| {
+            fill(file, self.tokens, &self.fifo)?;
+            Ok(found)
+        });
+        let found = match reconciliation {
+            Ok(found) => found,
+            Err(error) => {
+                state.broken = Some(error.to_string());
+                return Err(error);
+            }
+        };
         // Every token blaze holds goes back: what was found, and what a child kept. More than
         // were made (a child that wrote what it never took) is cut back to the count.
-        fill(file, self.tokens, &self.fifo)?;
-        // Below `tokens` (a `u32`) when anything is missing, so the narrowing is exact.
-        let kept = if found >= u64::from(self.tokens) { 0 } else { self.tokens - found as u32 };
-        state.restored += u64::from(kept);
+        let kept = u32::try_from(u64::from(self.tokens).saturating_sub(found)).map_err(|error| {
+            io(&self.fifo, "counting missing tokens")(IoError::new(ErrorKind::InvalidData, error))
+        })?;
+        let Some(restored) = state.restored.checked_add(u64::from(kept)) else {
+            let why = "restored token count overflow".to_owned();
+            state.broken = Some(why.clone());
+            return Err(JobserverError::Ended { path: self.fifo.clone(), why });
+        };
+        state.restored = restored;
         Ok(Returned { kept })
     }
 
     /// The command is over: the descriptor closed, the fifo removed.
     pub fn end(&self) -> Result<(), JobserverError> {
-        let file = self.state()?.file.take();
-        drop(file);
-        match std::fs::remove_file(&self.fifo) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io(&self.fifo, "removing the fifo at the command's end")(error)),
+        let mut state = self.state()?;
+        if state.file.is_none() {
+            return Ok(());
         }
+        if state.running != 0 {
+            return Err(io(&self.fifo, "ending the jobserver with outstanding leases")(
+                IoError::new(ErrorKind::WouldBlock, "native runs are still using the fifo"),
+            ));
+        }
+        // Serialize removal with lend and other end calls. Only consume the descriptor
+        // after successful removal, so an I/O error leaves teardown retryable.
+        match std::fs::remove_file(&self.fifo) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(io(&self.fifo, "removing the fifo at the command's end")(error)),
+        }
+        drop(state.file.take());
+        Ok(())
     }
 }
 
@@ -316,6 +367,6 @@ impl Drop for Lent<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "jobserver_tests.rs"]
 mod tests;

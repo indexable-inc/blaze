@@ -352,14 +352,15 @@ where
 pub fn balanced_grain(len: usize, workers: NonZeroU32, min_grain: usize) -> usize {
     let w = usize::try_from(workers.get()).unwrap_or(1).max(1);
     let target_leaves = w.saturating_mul(4).min(512).max(1);
-    len.div_ceil(target_leaves).max(min_grain.max(1))
+    let grain = len / target_leaves + usize::from(len % target_leaves != 0);
+    grain.max(min_grain.max(1))
 }
 
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::*;
+    use super::{NonZeroU32, TaskError, for_each_mut, for_each_range};
 
     #[test]
     fn for_each_range_and_mut_cover_every_index_once() {
@@ -378,7 +379,7 @@ mod tests {
             .expect("for_each_range");
             assert_eq!(sum.load(Ordering::Relaxed), len * (len + 1) / 2);
 
-            let mut slots = blaze_own::Vec::with_capacity_in(len, heap.alloc());
+            let mut slots = blaze_run::guarded::GuardedVec::with_capacity_in(len, heap.alloc());
             slots.resize(len, 0usize);
             for_each_mut::<usize, TaskError, _>(&cx, w, slots.as_mut_slice(), grain, "par_split mut test", 64 << 10, |_wcx, base, slice| {
                 for (offset, slot) in slice.iter_mut().enumerate() {

@@ -78,26 +78,23 @@ use crate::{
 pub(crate) const PROBE_STEP: u32 = 4096;
 
 impl<A: Allocator> Pass<'_, '_, A> {
-    /// Where the `byval` copies' stretch starts from `sp`: after the staging words, at 16.
-    /// Final once the last instruction is lowered.
-    pub(super) fn byval_at(&self) -> u64 {
-        (u64::from(self.staging_at) + 8 * u64::from(self.staging)).next_multiple_of(16)
-    }
-
-    /// The frame's size: the cells, slots, staging words and `byval` copies, rounded to 16,
-    /// plus the room the rounding of `sp` to `most_align` takes. Final once the last
-    /// instruction is lowered; refused past 16 MiB.
-    pub(super) fn frame_bytes(&self, most_align: u64) -> Result<u32, EmitError> {
+    /// The frame size including alignment slack and the offset of the `byval`
+    /// copies. Both are final once the last instruction is lowered.
+    fn frame_bytes(&self, most_align: u64) -> Result<(u32, u32), EmitError> {
         let too_large = EmitError::TooLarge { what: "the frame (16 MiB)" };
-        let used = self.byval_at() + u64::from(self.byval_most);
-        if used >= FRAME_LIMIT {
-            return Err(too_large);
-        }
-        let frame = used.next_multiple_of(16) + (most_align - 16);
+        let staging_bytes = self.staging.checked_mul(8).ok_or(too_large)?;
+        let end = self.staging_at.checked_add(staging_bytes).ok_or(too_large)?;
+        let copies = super::byval_range(end, self.byval_most, super::MOST_BYVAL_ALIGN)?;
+        let slack = most_align.checked_sub(16).ok_or(too_large)?;
+        let frame = crate::scalar::align_u64(u64::from(copies.end), 16)
+            .and_then(|n| n.checked_add(slack)).ok_or(too_large)?;
         if frame >= FRAME_LIMIT {
             return Err(too_large);
         }
-        Ok(frame as u32)
+        let Ok(bytes) = u32::try_from(frame) else {
+            return Err(EmitError::TooLarge { what: "the aligned frame size in bytes (u32)" });
+        };
+        Ok((bytes, copies.start))
     }
 
     /// Writes the frame's adjustment at `frame_at` (the two words the prologue reserved after
@@ -106,16 +103,28 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// doc). Called once, first in `finish`, after the last instruction is lowered and before
     /// any literal word or data row is placed.
     pub(super) fn place_frame(&mut self, frame_at: u32, most_align: u64) -> Result<(), EmitError> {
-        let frame = self.frame_bytes(most_align)?;
-        // `frame < 16 MiB` and `most_align <= 4 KiB`: no sum below wraps.
-        let drop = u64::from(frame) + (most_align - 16);
-        if 16 + drop <= u64::from(PROBE_STEP) {
-            self.set(frame_at, enc::sub_imm(SP, SP, frame >> 12, true));
-            self.set(frame_at + 4, enc::sub_imm(SP, SP, frame & 0xfff, false));
+        let (frame, byval_at) = self.frame_bytes(most_align)?;
+        let second = frame_at.checked_add(4)
+            .ok_or(EmitError::TooLarge { what: "the second frame adjustment instruction's offset" })?;
+        self.patch_restores(frame)?;
+        for i in 0..self.byval_fixes.len() {
+            let &(at, rd, off) = self.byval_fixes.get(i)
+                .ok_or(EmitError::Record { why: "missing byval address fixup" })?;
+            let too_large = EmitError::TooLarge { what: "a `byval` address fixup" };
+            let to = byval_at.checked_add(off).filter(|&to| to <= frame).ok_or(too_large)?;
+            self.set(at, enc::add_imm(rd, SP, to >> 12, true))?;
+            self.set(at.checked_add(4).ok_or(too_large)?, enc::add_imm(rd, rd, to & 0xfff, false))?;
+        }
+        // Include the saved pair and up to most_align - 16 more bytes of rounding.
+        let drop = u64::from(frame).checked_add(most_align)
+            .ok_or(EmitError::TooLarge { what: "the stack probe distance" })?;
+        if drop <= u64::from(PROBE_STEP) {
+            self.set(frame_at, enc::sub_imm(SP, SP, frame >> 12, true))?;
+            self.set(second, enc::sub_imm(SP, SP, frame & 0xfff, false))?;
             return Ok(());
         }
         let too_far = EmitError::TooLarge { what: "the stack-probe tail past a `b`'s reach (128 MiB)" };
-        if self.code.len() % 4 != 0 {
+        if self.out.bytes.len() % 4 != 0 {
             return Err(EmitError::Record { why: "the instructions do not end on a whole word before the stack-probe tail" });
         }
         let tail = self.here();
@@ -137,11 +146,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
         if most_align > 16 {
             self.put(enc::str(Size::X, ZR, SP, 0));
         }
-        let resume = Field::Imm26.patch(enc::b(0), i64::from(frame_at + 8) - i64::from(self.here())).ok_or(too_far)?;
+        let resume = Field::Imm26.patch(enc::b(0), i64::from(frame_at) + 8 - i64::from(self.here())).ok_or(too_far)?;
         self.put(resume);
         let enter = Field::Imm26.patch(enc::b(0), i64::from(tail) - i64::from(frame_at)).ok_or(too_far)?;
-        self.set(frame_at, enter);
-        self.set(frame_at + 4, enc_probe::NOP);
+        self.set(frame_at, enter)?;
+        self.set(second, enc_probe::NOP)?;
         Ok(())
     }
 }

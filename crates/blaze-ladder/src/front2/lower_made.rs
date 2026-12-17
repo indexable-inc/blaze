@@ -60,7 +60,7 @@ pub enum Needed {
 fn need_of(store_need: impl Fn(LibKey) -> Want, e: &BodyError) -> Option<Result<(LibKey, Needed), BodyError>> {
     match e {
         BodyError::Convert { item, why: Some(Why::NeedConst(c, _)), .. } => Some(Ok((*item, Needed::Const(*c)))),
-        BodyError::Head { item, error: HeadError::Item(_, Why::NeedConst(c, _)) } => Some(Ok((*item, Needed::Const(*c)))),
+        BodyError::Head { item, error } => error.need_const().map(|c| Ok((*item, Needed::Const(c)))),
         BodyError::Generics { item, why: Why::NeedConst(c, _) } => Some(Ok((*item, Needed::Const(*c)))),
         BodyError::Generics { item, why: Why::Need(k) } if k == item => {
             let mut ks = Vec::with_capacity_in(1, Global);
@@ -68,7 +68,11 @@ fn need_of(store_need: impl Fn(LibKey) -> Want, e: &BodyError) -> Option<Result<
             Some(Err(BodyError::Head { item: *item, error: HeadError::Cycle(ks) }))
         }
         BodyError::Generics { item, why: Why::Need(k) } => Some(Ok((*item, Needed::Head(store_need(*k))))),
-        _ => None,
+        BodyError::NoText(_) | BodyError::Cfg(_) | BodyError::Generics { .. }
+        | BodyError::Record { .. } | BodyError::Lowered { .. } | BodyError::Calls { .. }
+        | BodyError::Convert { .. } | BodyError::Rounds { .. } | BodyError::Table { .. }
+        | BodyError::PatternName { .. } | BodyError::Traits { .. } | BodyError::NoHead(_)
+        | BodyError::NoBody(_) | BodyError::Const { .. } | BodyError::Made { .. } => None,
     }
 }
 
@@ -112,8 +116,7 @@ pub fn lower_made<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, prepared: 
                 }
                 Needed::Head(w) => match r.store.ensure(r.names, r.keys, w) {
                     Ok(()) => break,
-                    Err(HeadError::Item(_, Why::NeedConst(c, _))) => need = Needed::Const(c),
-                    Err(error) => return Err(BodyError::Head { item, error }),
+                    Err(error) => need = Needed::Const(error.need_const().ok_or_else(|| BodyError::Head { item, error })?),
                 },
             }
         }

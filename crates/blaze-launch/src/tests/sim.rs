@@ -98,6 +98,45 @@ const DEEPEST: usize = 6;
 const CONFIG: Config =
     Config { slots: SLOTS, area: 1 << 20, page: 256, gate_head: 16, gate_entry: 16, gate_align: 16 };
 
+#[test]
+fn gate_overflow_refuses_the_entire_edit() {
+    let binds = [super::bind(0, 16), super::bind(1, 16)];
+    for gate_entry in [u64::MAX, u64::MAX / 2] {
+        let mut launch = Launch::new(Config { gate_entry, ..CONFIG }, alloc()).expect("valid config");
+        let mut out = Vec::new_in(alloc());
+        launch.declare(CONFIG.slots, &mut out).expect("declared");
+        out.clear();
+        let before = super::seen(&launch);
+        assert_eq!(
+            launch.stage(&super::edit(1, &binds, true), &mut out),
+            Err(Error::Full { need: u64::MAX, room: CONFIG.area })
+        );
+        assert!(out.is_empty());
+        assert_eq!(super::seen(&launch), before);
+    }
+}
+
+#[test]
+fn page_counts_and_alignment_must_fit() {
+    for (limit, page) in [(u64::MAX, 1), (1u64 << 32, 1u64 << 32)] {
+        assert!(matches!(crate::area::Area::new(limit, page, alloc()), Err(Error::Config { .. })));
+    }
+    let config = Config { gate_align: CONFIG.page * 2, ..CONFIG };
+    assert!(matches!(Launch::new(config, alloc()), Err(Error::Config { .. })));
+    let (mut launch, mut out) = super::core();
+    let binds = [Bind { align: CONFIG.page * 2, ..super::bind(0, 16) }];
+    assert!(matches!(launch.stage(&super::edit(1, &binds, false), &mut out), Err(Error::Code { .. })));
+    assert!(out.is_empty());
+
+    let room = launch.room();
+    let binds = [super::bind(0, 1), super::bind(1, room - 1)];
+    assert_eq!(
+        launch.stage(&super::edit(2, &binds, false), &mut out),
+        Err(Error::Full { need: room + 15, room })
+    );
+    assert!(out.is_empty());
+}
+
 /// One step of the schedule. A step that does not apply where the machine is does nothing,
 /// so any list is a run.
 #[derive(Clone, Copy, Debug)]
@@ -252,7 +291,7 @@ impl Sim {
             freed: Vec::new(),
             handed: 0,
             versions: BTreeMap::new(),
-            history: vec![Vec::new(); SLOTS as usize],
+            history: vec![Vec::new(); crate::index(SLOTS)],
             next_version: 1,
         };
         sim.launch.declare(SLOTS, &mut sim.out).map_err(refused("declare"))?;
@@ -304,11 +343,11 @@ impl Sim {
                     .staged
                     .as_ref()
                     .ok_or_else(|| found(Kind::Word, String::from("a gate entry with no staged edit")))?;
-                let slot = staged.binds[entry as usize].slot;
+                let slot = staged.binds[crate::index(entry)].slot;
                 self.entries.insert((gate.at, entry), (slot, old, new));
             }
             Write::Slot { slot, to } => {
-                let index = slot.0 as usize;
+                let index = crate::index(slot.0);
                 match index == self.words.len() {
                     true => self.words.push(to),
                     false => self.words[index] = to,
@@ -354,7 +393,7 @@ impl Sim {
         let Some(&(slot, version)) = self.versions.get(&range.at) else {
             return Err(found(Kind::Word, format!("thread {thread} entered {range:?}, which no commit bound")));
         };
-        let next = self.history[slot.0 as usize]
+        let next = self.history[crate::index(slot.0)]
             .iter()
             .copied()
             .find(|it| *it > version)
@@ -389,7 +428,7 @@ impl Sim {
                 let Some(actor) = self.actors.get_mut(thread) else { return Ok(()) };
                 if actor.alive && actor.at == At::Running && actor.stack.len() < DEEPEST {
                     let slot = Slot(slot % SLOTS);
-                    actor.at = At::Loaded { slot, to: self.words[slot.0 as usize] };
+                    actor.at = At::Loaded { slot, to: self.words[crate::index(slot.0)] };
                 }
             }
             Op::Step(thread) => {
@@ -434,7 +473,7 @@ impl Sim {
                     At::Stub(slot) => {
                         // The resolver never jumps to an address it was handed: once the
                         // slot is bound it calls through the word again.
-                        let to = self.words[slot.0 as usize];
+                        let to = self.words[crate::index(slot.0)];
                         if to != Target::Stub {
                             actor.at = At::Loaded { slot, to };
                         }
@@ -463,7 +502,7 @@ impl Sim {
             Op::Spawn(thread) => {
                 let Some(actor) = self.actors.get(thread) else { return Ok(()) };
                 if actor.alive && actor.at == At::Running && self.actors.len() < MOST_THREADS {
-                    let id = Thread(self.actors.len() as u64);
+                    let id = Thread(crate::wide(self.actors.len()));
                     // The epoch is loaded and the birth announced before the thread runs.
                     self.births.push((id, self.epoch));
                     self.actors.push(Actor {
@@ -497,7 +536,7 @@ impl Sim {
                             len: 16 + 16 * ((u64::from(slot) + txn.0) % 3),
                             align: 16,
                             tier: Tier::Zero,
-                            code: CodeId([txn.0 as u8; 32]),
+                            code: CodeId([txn.0.to_le_bytes()[0]; 32]),
                         }
                     })
                     .collect();
@@ -509,7 +548,13 @@ impl Sim {
                     .iter()
                     .filter_map(|it| match it {
                         Write::Place { range, .. } => Some(*range),
-                        _ => None,
+                        Write::Gate { .. }
+                        | Write::GateEntry { .. }
+                        | Write::Slot { .. }
+                        | Write::Commit { .. }
+                        | Write::Epoch { .. }
+                        | Write::Forget { .. }
+                        | Write::Decommit { .. } => None,
                     })
                     .collect();
                 self.staged =
@@ -544,7 +589,7 @@ impl Sim {
                 let mut version = self.next_version;
                 for (bind, range) in staged.binds.iter().zip(&staged.ranges) {
                     self.versions.insert(range.at, (bind.slot, version));
-                    self.history[bind.slot.0 as usize].push(version);
+                    self.history[crate::index(bind.slot.0)].push(version);
                     if !staged.together {
                         version += 1;
                     }
@@ -596,10 +641,10 @@ impl Sim {
             if let Some(body) = actor.stack.iter().find(|it| self.freed.contains(it)) {
                 return Err(found(Kind::Freed, format!("thread {thread} has a frame in {body:?}, which was freed")));
             }
-            if let At::Gate { gate, .. } = actor.at
-                && self.freed.contains(&gate)
-            {
-                return Err(found(Kind::Freed, format!("thread {thread} is in the gate {gate:?}, freed")));
+            if let At::Gate { gate, .. } = actor.at {
+                if self.freed.contains(&gate) {
+                    return Err(found(Kind::Freed, format!("thread {thread} is in the gate {gate:?}, freed")));
+                }
             }
         }
         Ok(())
@@ -664,7 +709,7 @@ fn pick(tape: &Tape, max: usize, label: &'static str) -> usize {
 fn op(tape: &Tape) -> Op {
     let thread = pick(tape, MOST_THREADS - 1, "thread");
     match pick(tape, 15, "op") {
-        0..=2 => Op::Call(thread, pick(tape, SLOTS as usize - 1, "slot") as u32),
+        0..=2 => Op::Call(thread, u32::try_from(pick(tape, crate::index(SLOTS) - 1, "slot")).expect("bounded draw")),
         3 | 4 => Op::Step(thread),
         5 => Op::Return(thread),
         6 => Op::Safepoint(thread, pick(tape, 7, "whole stack") != 0),
@@ -673,8 +718,8 @@ fn op(tape: &Tape) -> Op {
             _ => Op::End(thread),
         },
         8 => Op::Edit {
-            first: pick(tape, SLOTS as usize - 1, "first slot") as u32,
-            count: pick(tape, 2, "count") as u32,
+            first: u32::try_from(pick(tape, crate::index(SLOTS) - 1, "first slot")).expect("bounded draw"),
+            count: u32::try_from(pick(tape, 2, "count")).expect("bounded draw"),
             together: tape.bool("together"),
         },
         9 => match pick(tape, 3, "abort or commit") {

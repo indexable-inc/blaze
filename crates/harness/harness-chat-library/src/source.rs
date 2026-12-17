@@ -9,11 +9,14 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{AllocFailure, Erased, String};
 use blaze_sys::Errno;
-use blaze_text::{Put, Show, Writes};
+use blaze_text::{Put, PutDisplay, Show, Writes};
+use bstd::safety::key_runs;
+use harness_proto::OwnedVec;
 use harness_proto::event::Event;
 
+use crate::Scratch;
 use crate::metadata::MetadataError;
 
 /// Which agent wrote a transcript, and so which record format it is in.
@@ -147,7 +150,7 @@ pub struct Source<A: Allocator> {
 /// A transcript read: its session, its events, and the text search indexes.
 pub struct Parsed<A: Allocator> {
     pub session: Session<A>,
-    pub events: Vec<Event<A>, A>,
+    pub events: OwnedVec<Event<A>, A>,
     pub text: String<A>,
 }
 
@@ -228,7 +231,7 @@ pub(crate) use harness_proto::log::MAGIC;
 
 /// `base/rest` in `alloc` (no second `/` when `base` ends with one).
 pub(crate) fn join_in<A: Allocator>(base: &str, rest: &str, alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(base.len() + 1 + rest.len(), alloc);
+    let mut out = String::with_capacity_in(base.len().saturating_add(1).saturating_add(rest.len()).min(4096), alloc);
     out.push_str(base);
     if !base.ends_with('/') {
         out.push('/');
@@ -246,7 +249,7 @@ pub(crate) fn file_name(path: &str) -> &str {
 pub(crate) fn parent(path: &str) -> Option<&str> {
     match path.trim_end_matches('/').rfind('/') {
         Some(0) => Some("/"),
-        Some(i) => Some(&path[..i]),
+        Some(i) => path.get(..i),
         None => None,
     }
 }
@@ -256,7 +259,7 @@ pub(crate) fn file_stem(path: &str) -> &str {
     let name = file_name(path);
     match name.rfind('.') {
         None | Some(0) => name,
-        Some(i) => &name[..i],
+        Some(i) => name.get(..i).unwrap_or(name),
     }
 }
 
@@ -302,6 +305,8 @@ pub struct SourceError<A: Allocator> {
 
 /// Why a source failed.
 pub enum SourceWhy<A: Allocator> {
+    /// Growing the discovered source list.
+    Catalogue(AllocFailure),
     /// Listing the directory.
     List(Os),
     /// Its kind, length or modification time.
@@ -310,7 +315,7 @@ pub enum SourceWhy<A: Allocator> {
     /// Reading at `line` (JSONL) or byte `at` (a harness log).
     Read { at: Place, os: Os },
     /// Its modification time is before 1970.
-    BeforeEpoch,
+    BeforeEpoch(std::time::SystemTimeError),
     /// Discovery went deeper than `most` directory levels.
     TooDeep { most: usize },
     /// Discovery found more than `most` transcripts.
@@ -326,7 +331,7 @@ pub enum SourceWhy<A: Allocator> {
     /// A session from outside Harness whose agent has no transcript format here.
     UnknownProvider { agent: String<A> },
     /// The records it holds.
-    Parse(ParseError<A>),
+    Parse { at: Place, why: ParseWhy<A> },
     /// The provider metadata [`read_session`] applies.
     Metadata(MetadataError<A>),
 }
@@ -353,11 +358,14 @@ impl<A: Allocator> Show for SourceError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let path = self.path.as_str();
         match &self.why {
+            SourceWhy::Catalogue(error) => _ = out.str("listing chat source ").str(path).str(": ").put_display(error),
             SourceWhy::List(os) => _ = out.str("chat discovery ").str(path).str(": ").show(os),
             SourceWhy::Stat(os) => _ = out.str("chat source ").str(path).str(": ").show(os),
             SourceWhy::Open(os) => _ = out.str("chat source ").str(path).str(": ").show(os),
             SourceWhy::Read { at, os } => _ = out.str("chat source ").str(path).show(at).str(": ").show(os),
-            SourceWhy::BeforeEpoch => _ = out.str("chat source ").str(path).str(": modification time before epoch"),
+            SourceWhy::BeforeEpoch(error) => {
+                _ = out.str("chat source ").str(path).str(": modification time before epoch by ").debug(&error.duration());
+            }
             SourceWhy::TooDeep { most } => {
                 _ = out.str("chat discovery ").str(path).str(" exceeds ").int(*most).str(" directory levels");
             }
@@ -388,7 +396,7 @@ impl<A: Allocator> Show for SourceError<A> {
             SourceWhy::UnknownProvider { agent } => {
                 _ = out.str("chat source ").str(path).str(": unknown provider ").debug(agent.as_str());
             }
-            SourceWhy::Parse(e) => _ = out.show(e),
+            SourceWhy::Parse { at, why } => why.show_at(path, *at, out),
             SourceWhy::Metadata(e) => _ = out.show(e),
         }
     }
@@ -408,7 +416,24 @@ impl<A: Allocator> core::fmt::Debug for SourceError<A> {
     }
 }
 
-impl<A: Allocator> core::error::Error for SourceError<A> {}
+impl<A: Allocator> From<ParseError<A>> for SourceError<A> {
+    fn from(ParseError { path, at, why }: ParseError<A>) -> Self {
+        // Preserve the parser's path even when growing the event list exhausted the grant.
+        Self { path, why: SourceWhy::Parse { at, why } }
+    }
+}
+
+impl<A: Allocator> core::error::Error for SourceError<A> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let SourceWhy::Catalogue(error) | SourceWhy::Parse { why: ParseWhy::Events(error), .. } = &self.why {
+            return Some(error);
+        }
+        if let SourceWhy::BeforeEpoch(error) = &self.why {
+            return Some(error);
+        }
+        None
+    }
+}
 
 fn fail<A: Allocator + Copy>(path: &str, why: SourceWhy<A>, alloc: A) -> SourceError<A> {
     SourceError { path: String::from_str_in(path, alloc), why }
@@ -416,7 +441,7 @@ fn fail<A: Allocator + Copy>(path: &str, why: SourceWhy<A>, alloc: A) -> SourceE
 
 /// `bytes` as text, each byte that is no UTF-8 as U+FFFD.
 pub(crate) fn lossy_in<A: Allocator>(bytes: &[u8], alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(bytes.len(), alloc);
+    let mut out = String::with_capacity_in(bytes.len().min(4096), alloc);
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
@@ -428,16 +453,17 @@ pub(crate) fn lossy_in<A: Allocator>(bytes: &[u8], alloc: A) -> String<A> {
 
 fn modified<A: Allocator + Copy>(m: &std::fs::Metadata, path: &str, alloc: A) -> Result<u64, SourceError<A>> {
     let t = m.modified().map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?;
-    let since = t.duration_since(std::time::UNIX_EPOCH).map_err(|_| fail(path, SourceWhy::BeforeEpoch, alloc))?;
-    Ok(since.as_millis().min(u128::from(u64::MAX)) as u64)
+    let since = t.duration_since(std::time::UNIX_EPOCH).map_err(|e| fail(path, SourceWhy::BeforeEpoch(e), alloc))?;
+    Ok(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Discover only transcript files. Symlinks are not traversed; credentials are never opened.
 ///
 /// # Errors
-/// A directory that cannot be listed (a missing root is none), a name that is not UTF-8, a tree past the limits.
-pub fn discover<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<Vec<Source<A>, A>, SourceError<A>> {
-    let mut out = Vec::new_in(alloc); // the worker's source catalogue, bounded by MAX_FILES
+/// A directory that cannot be listed (a missing root is none), a name that is not UTF-8,
+/// a tree past the limits, or a catalogue that cannot grow.
+pub fn discover<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<OwnedVec<Source<A>, A>, SourceError<A>> {
+    let mut out = OwnedVec::new_in(alloc); // the worker's source catalogue, bounded by MAX_FILES
     for (root, under, provider) in [
         (&roots.claude, "projects", Provider::Claude),
         (&roots.codex, "sessions", Provider::Codex),
@@ -448,8 +474,17 @@ pub fn discover<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<Vec<S
         let root = join_in(root, under, alloc);
         walk(&root, provider, 0, &mut out, alloc)?;
     }
-    out.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
-    out.dedup_by(|a, b| a.path == b.path);
+    out.as_mut_slice().sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+    // Overlapping roots can name the same transcript. Keep the first stamp in each run.
+    let mut kept = 0;
+    let mut read = 0;
+    while let Some(run) = out.get(read..).and_then(|rest| key_runs(rest, |s| s.path.as_str()).next()) {
+        let first = read;
+        read += run.len();
+        out.as_mut_slice().swap(kept, first);
+        kept += 1;
+    }
+    out.truncate(kept);
     Ok(out)
 }
 
@@ -458,8 +493,7 @@ fn object_number(name: &str) -> Option<u64> {
     name.strip_prefix('s')?.parse().ok()
 }
 
-fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: &mut Vec<Source<A>, A>, alloc: A) -> Result<(), SourceError<A>> {
-    use std::os::unix::ffi::OsStrExt;
+fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: &mut OwnedVec<Source<A>, A>, alloc: A) -> Result<(), SourceError<A>> {
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
         Err(e) if depth == 0 && Os::of(&e).not_found() => return Ok(()),
@@ -471,7 +505,7 @@ fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: 
     for entry in entries {
         let entry = entry.map_err(|e| fail(root, SourceWhy::List(Os::of(&e)), alloc))?;
         let name = entry.file_name();
-        let name_bytes = name.as_bytes();
+        let name_bytes = name.as_encoded_bytes();
         let ty = entry.file_type().map_err(|e| {
             let path = join_in(root, &lossy_in(name_bytes, alloc), alloc);
             fail(&path, SourceWhy::Stat(Os::of(&e)), alloc)
@@ -503,9 +537,52 @@ fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: 
         let meta = entry.metadata().map_err(|e| fail(&path, SourceWhy::Stat(Os::of(&e)), alloc))?;
         let harness_id = if provider == Provider::Harness { object_number(file_name(root)) } else { None };
         let modified_ms = modified(&meta, &path, alloc)?;
-        out.push(Source { path, provider, modified_ms, len: meta.len(), harness_id });
+        out.try_push(Source { path, provider, modified_ms, len: meta.len(), harness_id })
+            .map_err(|refused| SourceError { path: refused.value.path, why: SourceWhy::Catalogue(refused.why) })?;
     }
     Ok(())
+}
+
+/// Whether `path` contains a `..` parent-directory traversal component.
+pub(crate) fn has_parent_dir(path: &std::path::Path) -> bool {
+    path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Open a regular file without following a trailing symlink or blocking on a FIFO/device,
+/// and reject `..` traversal components.
+pub(crate) fn open_regular_nofollow(path: &std::path::Path) -> Result<(std::fs::File, std::fs::Metadata), Os> {
+    if has_parent_dir(path) {
+        return Err(Os::Errno(Errno::Inval));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use blaze_sys::posix::io::OpenFlags;
+        let flags = OpenFlags::NO_FOLLOW.with(OpenFlags::NONBLOCK).bits();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(i32::from_ne_bytes(flags.to_ne_bytes()))
+            .open(path)
+            .map_err(|e| Os::of(&e))?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let lmeta = std::fs::symlink_metadata(path).map_err(|e| Os::of(&e))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(Os::Errno(Errno::Loop));
+        }
+        if !lmeta.is_file() {
+            let err = if lmeta.is_dir() { Errno::IsDir } else { Errno::Inval };
+            return Err(Os::Errno(err));
+        }
+        std::fs::File::open(path).map_err(|e| Os::of(&e))?
+    };
+    let meta = file.metadata().map_err(|e| Os::of(&e))?;
+    if !meta.is_file() {
+        let err = if meta.is_dir() { Errno::IsDir } else { Errno::Inval };
+        return Err(Os::Errno(err));
+    }
+    Ok((file, meta))
 }
 
 /// Read a selected source without changing or locking the provider's log.
@@ -515,8 +592,8 @@ fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: 
 pub fn read<A: Allocator + Copy>(source: &Source<A>, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
     use std::io::{BufReader, Read};
     let path = source.path.as_str();
-    let file = std::fs::File::open(path).map_err(|e| fail(path, SourceWhy::Open(Os::of(&e)), alloc))?;
-    let len = file.metadata().map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?.len();
+    let (file, meta) = open_regular_nofollow(std::path::Path::new(path)).map_err(|os| fail(path, SourceWhy::Open(os), alloc))?;
+    let len = meta.len();
     if len > MAX_SOURCE {
         return Err(fail(path, SourceWhy::TooLarge { len, most: MAX_SOURCE }, alloc));
     }
@@ -530,7 +607,7 @@ pub fn read<A: Allocator + Copy>(source: &Source<A>, alloc: A) -> Result<Parsed<
 
 /// Appends to `line` up to and including the next `\n`, or to the end, reading at most `most` bytes more; how many it
 /// appended (0 at the end).
-fn read_line<A: Allocator>(reader: &mut impl std::io::BufRead, line: &mut Vec<u8, A>, most: u64) -> std::io::Result<u64> {
+fn read_line(reader: &mut impl std::io::BufRead, line: &mut Scratch<'_, u8>, most: u64) -> std::io::Result<u64> {
     let mut read = 0u64;
     loop {
         let buf = reader.fill_buf()?;
@@ -540,11 +617,12 @@ fn read_line<A: Allocator>(reader: &mut impl std::io::BufRead, line: &mut Vec<u8
         let room = usize::try_from(most - read).unwrap_or(usize::MAX);
         let (end, done) = match buf.iter().position(|b| *b == b'\n') {
             Some(i) if i < room => (i + 1, true),
-            _ => (buf.len().min(room), false),
+            Some(_) | None => (buf.len().min(room), false),
         };
-        line.extend_from_slice(&buf[..end]);
+        let part = buf.get(..end).ok_or(std::io::ErrorKind::InvalidData)?;
+        line.extend_from_slice(part);
         reader.consume(end);
-        read += end as u64;
+        read += u64::try_from(end).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if done || read >= most {
             return Ok(read);
         }
@@ -554,11 +632,12 @@ fn read_line<A: Allocator>(reader: &mut impl std::io::BufRead, line: &mut Vec<u8
 fn read_jsonl<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io::BufRead, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
     let path = source.path.as_str();
     let mut state = parser::State::new(source, alloc);
-    let mut line = Vec::new_in(alloc); // one reusable record buffer, bounded by MAX_RECORD
+    let erased = Erased::new(alloc);
+    let mut line = Scratch::new(erased.handle()); // one reusable record buffer, bounded by MAX_RECORD
     let mut total = 0u64;
     let mut n = 0usize;
     loop {
-        line.clear();
+        line.values.clear();
         let read = read_line(reader, &mut line, MAX_RECORD + 1)
             .map_err(|e| fail(path, SourceWhy::Read { at: Place::Line(n + 1), os: Os::of(&e) }, alloc))?;
         if read == 0 {
@@ -571,12 +650,12 @@ fn read_jsonl<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io
         if read > MAX_RECORD {
             return Err(fail(path, SourceWhy::RecordTooLarge { line: n + 1, read, most: MAX_RECORD }, alloc));
         }
-        if !state.json_line(&line, n).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))? {
+        if !state.json_line(line.as_slice(), n)? {
             break;
         }
         n += 1;
     }
-    state.finish().map_err(|e| fail(path, SourceWhy::Parse(e), alloc))
+    state.finish().map_err(SourceError::from)
 }
 
 fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io::Read, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
@@ -590,9 +669,11 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => magic = [0; MAGIC.len()],
         Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(0), os: Os::of(&e) }, alloc)),
     }
-    state.harness_header(&magic).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
-    let mut at = MAGIC.len() as u64;
-    let mut payload = Vec::new_in(alloc); // one CBOR frame, reused and bounded by frame::MAX_FRAME
+    state.harness_header(&magic)?;
+    let mut at = u64::try_from(MAGIC.len()).unwrap_or(u64::MAX);
+    let erased = Erased::new(alloc);
+    let mut payload = Scratch::new(erased.handle()); // one CBOR frame, reused and bounded by frame::MAX_FRAME
+    let mut chunk = [0u8; 64 << 10];
     loop {
         let mut head = [0u8; harness_proto::frame::HEAD];
         match reader.read_exact(&mut head) {
@@ -601,20 +682,40 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
         }
-        let len = state.harness_head(&head, at).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
-        if at + head.len() as u64 + len as u64 > MAX_SOURCE {
+        let (ty, len) = state.harness_head(&head, at)?;
+        let frame_len = u64::try_from(head.len().saturating_add(len)).unwrap_or(u64::MAX);
+        let next = at.saturating_add(frame_len);
+        if next > MAX_SOURCE {
             return Err(fail(path, SourceWhy::GrewPast { at: Place::Byte(at), most: MAX_SOURCE }, alloc));
         }
-        payload.resize(len, 0);
-        match reader.read_exact(&mut payload) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
+        // Read incrementally so a truncated frame header claiming MAX_FRAME cannot preallocate 64 MiB.
+        payload.values.clear();
+        let mut left = len;
+        while left > 0 {
+            let want = left.min(chunk.len());
+            let Some(dst) = chunk.get_mut(..want) else {
+                return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::Errno(Errno::Inval) }, alloc));
+            };
+            match reader.read(dst) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Some(got) = dst.get(..n) else {
+                        return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::Errno(Errno::Inval) }, alloc));
+                    };
+                    payload.extend_from_slice(got);
+                    left = left.saturating_sub(n);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
+            }
         }
-        state.harness_event(head[0], &payload, at).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
-        at += head.len() as u64 + len as u64;
+        if left > 0 {
+            break;
+        }
+        state.harness_event(ty, payload.as_slice(), at)?;
+        at = next;
     }
-    state.finish().map_err(|e| fail(path, SourceWhy::Parse(e), alloc))
+    state.finish().map_err(SourceError::from)
 }
 
 /// Read a chat the index found, with its provider's current metadata. `roots` are the places the index was refreshed
@@ -624,7 +725,17 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
 /// As [`read`], and the provider's metadata failing to read.
 pub fn read_session<A: Allocator + Copy>(session: &Session<A>, roots: &Roots<A>, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
     let path = session.path.as_str();
-    let m = std::fs::metadata(path).map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?;
+    if has_parent_dir(std::path::Path::new(path)) {
+        return Err(fail(path, SourceWhy::Open(Os::Errno(Errno::Inval)), alloc));
+    }
+    let m = std::fs::symlink_metadata(path).map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?;
+    if m.file_type().is_symlink() {
+        return Err(fail(path, SourceWhy::Open(Os::Errno(Errno::Loop)), alloc));
+    }
+    if !m.is_file() {
+        let err = if m.is_dir() { Errno::IsDir } else { Errno::Inval };
+        return Err(fail(path, SourceWhy::Open(Os::Errno(err)), alloc));
+    }
     let provider = match (session.harness_id, session.agent.as_str()) {
         (Some(_), _) => Provider::Harness,
         (None, "claude") => Provider::Claude,

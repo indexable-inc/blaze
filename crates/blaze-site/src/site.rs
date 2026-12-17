@@ -14,7 +14,9 @@ use core::f32::consts::PI;
 use core::fmt::Write as _;
 
 use blaze_ecs::{Entity, ReactiveGraph, Signal, World};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_ecs::guarded::{dismiss_in, guard_in};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String as OwnString, replace_linear};
 use blaze_ui::slug::SlugFontTable;
 use blaze_ui::slug_shader::{SiteInst, SiteUniform, site_kind};
 use blaze_ui::types::{Rect, Rgba};
@@ -26,7 +28,7 @@ const ZERO_U4: UVec4 = UVec4::splat(0);
 use crate::error::SiteError;
 use crate::layout::{
     CharRange, MAX_COL_WIDTH, PageLayout, Pic, PlacedGlyph, Shape, ShapeKind, TipLayout, Viewport,
-    block_item_range, char_at_point, char_index_at_point, copy_text, find_matches, layout_page,
+    block_item_range, char_at_point, char_index_at_point, copy_text, visit_matches, layout_page,
     layout_tip, word_range,
 };
 use crate::model::{
@@ -146,10 +148,11 @@ struct ActiveTip<A: Allocator + Copy> {
 }
 
 /// Complete pure-Blaze sans-IO front-page application.
-pub struct BlazeSite<A: Allocator + Copy + 'static> {
+#[blaze::linear]
+pub struct BlazeSite<'a, A: Allocator + Copy + 'static> {
     alloc: A,
-    pub world: World<A>,
-    pub reactive: ReactiveGraph<A>,
+    pub world: World<'a>,
+    pub reactive: ReactiveGraph<'a>,
     pub sig_dark: Signal<bool>,
     pub sig_zoom: Signal<f32>,
     pub sig_hover_link: Signal<Option<u32>>,
@@ -161,7 +164,7 @@ pub struct BlazeSite<A: Allocator + Copy + 'static> {
     pub handles: Option<SiteEcsHandles<A>>,
     pub table: SlugFontTable<A>,
     pub layout: PageLayout<A>,
-    pub insts: OwnVec<SiteInst, A>,
+    insts: Vec<SiteInst>,
     pub uniform: SiteUniform,
 
     /// Normalized atlas UV rect `[u0, v0, uw, vh]` for each of the 9 embedded SVGs.
@@ -223,7 +226,7 @@ pub struct BlazeSite<A: Allocator + Copy + 'static> {
 
     // Native WebGPU Cmd+F Find Bar state
     find_query: OwnString<A>,
-    find_matches: OwnVec<CharRange, A>,
+    find_matches: Vec<CharRange>,
     find_current: usize,
     find_hover_btn: u8, // 0 none, 1 prev, 2 next, 3 close
     zoom_pill_hover: bool,
@@ -237,31 +240,44 @@ pub struct BlazeSite<A: Allocator + Copy + 'static> {
     pub last_glyph_count: u32,
 }
 
-impl<A: Allocator + Copy + 'static> BlazeSite<A> {
-    pub fn new_in(alloc: A) -> Result<Self, SiteError> {
-        let mut reactive = ReactiveGraph::new_in(alloc);
-        let sig_dark = reactive.signal(true)?;
-        let sig_zoom = reactive.signal(1.0f32)?;
-        let sig_hover_link = reactive.signal::<Option<u32>>(None)?;
-        let sig_hover_part = reactive.signal::<Option<u32>>(None)?;
-        let sig_hover_button = reactive.signal(false)?;
-        let sig_find_open = reactive.signal(false)?;
+impl<'a, A: Allocator + Copy + 'static> DropWith<Alloc<'a>> for BlazeSite<'a, A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { reactive, world, find_matches, insts, alloc: storage, .. } = self;
+        let erased = Erased::new(storage);
+        insts.drop_with(erased.handle());
+        find_matches.drop_with(erased.handle());
+        reactive.drop_with(alloc);
+        world.drop_with(alloc);
+    }
+}
+
+impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
+    pub fn new_in(storage: A) -> Result<Self, SiteError>
+    using alloc: Alloc<'a> {
+        let mut reactive = guard_in(ReactiveGraph::new(), alloc);
+        let sig_dark = reactive.0.signal(true)?;
+        let sig_zoom = reactive.0.signal(1.0f32)?;
+        let sig_hover_link = reactive.0.signal::<Option<u32>>(None)?;
+        let sig_hover_part = reactive.0.signal::<Option<u32>>(None)?;
+        let sig_hover_button = reactive.0.signal(false)?;
+        let sig_find_open = reactive.0.signal(false)?;
 
         Ok(Self {
-            alloc,
-            world: World::new_in(alloc)?,
-            reactive,
+            alloc: storage,
+            world: World::new()?,
+            reactive: dismiss_in(reactive),
             sig_dark,
             sig_zoom,
             sig_hover_link,
             sig_hover_part,
             sig_hover_button,
             sig_find_open,
-            model: PageModel::empty_in(alloc),
+            model: PageModel::empty_in(storage),
             handles: None,
-            table: SlugFontTable::empty_in(alloc),
-            layout: PageLayout::empty_in(alloc),
-            insts: OwnVec::new_in(alloc),
+            table: SlugFontTable::empty_in(storage),
+            layout: PageLayout::empty_in(storage),
+            insts: Vec::new(),
             uniform: SiteUniform::default(),
             svg_uvs: [[0.0; 4]; ImageName::COUNT],
             vp_w: 1440.0,
@@ -310,13 +326,13 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
             last_click_x: 0.0,
             last_click_y: 0.0,
             click_count: 0,
-            find_query: OwnString::new_in(alloc),
-            find_matches: OwnVec::new_in(alloc),
+            find_query: OwnString::new_in(storage),
+            find_matches: Vec::new(),
             find_current: 0,
             find_hover_btn: 0,
             zoom_pill_hover: false,
-            pending_copy: OwnString::new_in(alloc),
-            pending_nav: OwnString::new_in(alloc),
+            pending_copy: OwnString::new_in(storage),
+            pending_nav: OwnString::new_in(storage),
             frame_count: 0,
             last_glyph_count: 0,
         })
@@ -331,14 +347,36 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     }
 
     /// Parse `page.<hash>.json` and mount its entities + `ChildOf` + `DontFragment` tags into ECS.
-    pub fn load_page_json(&mut self, bytes: &[u8]) -> Result<(), SiteError> {
+    pub fn load_page_json(&mut self, bytes: &[u8]) -> Result<(), SiteError>
+    using alloc: Alloc<'a> {
         let model = PageModel::parse_json(bytes, self.alloc)?;
-        self.world = World::new_in(self.alloc)?;
-        let handles = model.mount_into_ecs(&mut self.world, self.alloc)?;
+        // Keep the published handles paired with their world if mounting fails.
+        let mut world = guard_in(World::new()?, alloc);
+        let handles = model.mount_into_ecs(&mut world.0, self.alloc)?;
+        if self.find_open() {
+            world.0.add_tag_typed::<SiteFocused>(handles.find_bar)?;
+        }
+        self.set_hover_link(None)?;
+        self.set_hover_part(None)?;
+        self.set_hover_button(false)?;
+        blaze_own::replace_linear(&mut self.world, dismiss_in(world)).free();
         self.model = model;
         self.handles = Some(handles);
         self.model_loaded = true;
+        // Neither hit targets nor a pending press may cross page generations.
+        self.pending_nav.clear();
+        self.pending_copy.clear();
+        self.layout = PageLayout::empty_in(self.alloc);
         self.layout_dirty = true;
+        self.press_button = false;
+        self.dragging = false;
+        self.click_count = 0;
+        self.focus_link = None;
+        self.flash = None;
+        self.copied_range = None;
+        self.copied_label_until_ms = -10_000.0;
+        self.sel_copied_until_ms = -10_000.0;
+        self.cursor = CursorKind::Default;
         self.active_tip = None;
         self.selection = None;
         self.touch_selection = false;
@@ -349,10 +387,12 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         self.pinch_active = false;
         self.stop_touch_momentum();
         self.find_matches.clear();
+        self.find_current = 0;
         Ok(())
     }
 
-    pub fn set_dark(&mut self, dark: bool) -> Result<bool, SiteError> {
+    pub fn set_dark(&mut self, dark: bool) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         Ok(self.reactive.set(self.sig_dark, dark)?)
     }
 
@@ -371,20 +411,24 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     }
 
     /// Render a `1200×630` Open Graph RGBA8 image strictly from the live `blaze_ecs::World`
-    /// (`ecs_query!` + SwiftUI-style `blaze_ui::ViewScope` + `LayoutEngine` + Rust GPU `slug_site_fs`).
-    pub fn render_og_rgba(&mut self, rgba_out: &mut OwnVec<u8, A>) -> Result<crate::og::OgStats, SiteError> {
+    /// (`World::query` + SwiftUI-style `blaze_ui::ViewScope` + `LayoutEngine` + Rust GPU `slug_site_fs`).
+    pub fn render_og_rgba(
+        &mut self,
+    ) -> Result<(crate::og::OgStats, LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>)>), SiteError>
+    using alloc: Alloc<'a> {
+        let storage = self.alloc;
+        let mut rgba = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(Erased::new(storage).handle()));
         if !self.model_loaded {
-            rgba_out.clear();
-            return Ok(crate::og::OgStats::default());
+            return Ok((crate::og::OgStats::default(), rgba));
         }
         let dark = self.is_dark();
-        crate::og::render_og_card_rgba(
-            &mut self.world,
-            &self.table,
-            dark,
-            rgba_out,
-            self.alloc,
-        )
+        let stats = crate::og::render_og_card_rgba(&mut self.world, &self.table, dark, &mut rgba, storage)?;
+        Ok((stats, rgba))
+    }
+
+    /// GPU instances emitted by the most recent frame.
+    pub fn instances(&self) -> &[SiteInst] {
+        self.insts.as_slice()
     }
 
     pub fn theme(&self) -> SiteTheme {
@@ -488,15 +532,16 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         let z = self.zoom();
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll(z));
         let mp = self.max_pan(z);
-        if mp <= 0.0 {
-            self.pan_x = 0.0;
-        } else {
+        if mp > 0.0 {
             self.pan_x = self.pan_x.clamp(-mp, mp);
+        } else {
+            self.pan_x = 0.0;
         }
     }
 
     /// Cursor-anchored trackpad pinch-to-zoom (`factor > 1` zooms in, `< 1` zooms out).
-    pub fn on_pinch(&mut self, sx: f32, sy: f32, factor: f32) -> Result<bool, SiteError> {
+    pub fn on_pinch(&mut self, sx: f32, sy: f32, factor: f32) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         if !factor.is_finite() || factor <= 0.0 || !sx.is_finite() || !sy.is_finite() {
             return Ok(false);
         }
@@ -672,7 +717,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
 
     /// Update an active 2-finger pinch-to-zoom + pan gesture with focal scaling clamped to
     /// [`MIN_ZOOM`]..=[`MAX_ZOOM`].
-    pub fn on_touch_pinch_move(&mut self, ax: f32, ay: f32, bx: f32, by: f32) -> Result<bool, SiteError> {
+    pub fn on_touch_pinch_move(&mut self, ax: f32, ay: f32, bx: f32, by: f32) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         if !self.pinch_active || !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
             return Ok(false);
         }
@@ -703,7 +749,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     }
 
     /// Reset zoom to `100%` and re-center column cleanly.
-    pub fn reset_zoom(&mut self) -> Result<bool, SiteError> {
+    pub fn reset_zoom(&mut self) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         let changed = self.reactive.set(self.sig_zoom, 1.0)?;
         self.pan_x = 0.0;
         self.clamp_camera();
@@ -711,7 +758,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     }
 
     /// Zoom around viewport center (used for `Cmd+=` / `Cmd+-`).
-    pub fn zoom_center(&mut self, factor: f32) -> Result<bool, SiteError> {
+    pub fn zoom_center(&mut self, factor: f32) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         self.on_pinch(self.vp_w * 0.5, self.vp_h * 0.5, factor)
     }
 
@@ -743,7 +791,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.selection.is_some_and(|s| s.anchor != s.focus)
+        self.selection.map_or(false, |s| s.anchor != s.focus)
     }
 
     pub fn selection_range(&self) -> Option<CharRange> {
@@ -831,7 +879,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     // ECS DontFragment Tag Sync (Zero Archetype Migrations!)
     // -------------------------------------------------------------------------
 
-    fn sync_tag_hovered(&mut self, ent: Entity, active: bool) -> Result<(), SiteError> {
+    fn sync_tag_hovered(&mut self, ent: Entity, active: bool) -> Result<(), SiteError>
+    using alloc: Alloc<'a> {
         if active {
             self.world.add_tag_typed::<SiteHovered>(ent)?;
         } else {
@@ -840,14 +889,15 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         Ok(())
     }
 
-    fn set_hover_link(&mut self, next: Option<u32>) -> Result<bool, SiteError> {
+    fn set_hover_link(&mut self, next: Option<u32>) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         let prev = self.reactive.get(self.sig_hover_link).copied().unwrap_or(None);
         if prev == next {
             return Ok(false);
         }
         let _ = self.reactive.set(self.sig_hover_link, next)?;
-        let prev_ent = prev.and_then(|id| self.handles.as_ref()?.link_entities.get(usize::try_from(id).ok()?).copied());
-        let next_ent = next.and_then(|id| self.handles.as_ref()?.link_entities.get(usize::try_from(id).ok()?).copied());
+        let prev_ent = prev.and_then(|id| self.handles.as_ref()?.link_entities.get(blaze_int::idx(id)).copied());
+        let next_ent = next.and_then(|id| self.handles.as_ref()?.link_entities.get(blaze_int::idx(id)).copied());
         if let Some(e) = prev_ent {
             self.sync_tag_hovered(e, false)?;
         }
@@ -857,14 +907,15 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         Ok(true)
     }
 
-    fn set_hover_part(&mut self, next: Option<u32>) -> Result<bool, SiteError> {
+    fn set_hover_part(&mut self, next: Option<u32>) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         let prev = self.reactive.get(self.sig_hover_part).copied().unwrap_or(None);
         if prev == next {
             return Ok(false);
         }
         let _ = self.reactive.set(self.sig_hover_part, next)?;
-        let prev_ent = prev.and_then(|id| self.handles.as_ref()?.part_entities.get(usize::try_from(id).ok()?).copied());
-        let next_ent = next.and_then(|id| self.handles.as_ref()?.part_entities.get(usize::try_from(id).ok()?).copied());
+        let prev_ent = prev.and_then(|id| self.handles.as_ref()?.part_entities.get(blaze_int::idx(id)).copied());
+        let next_ent = next.and_then(|id| self.handles.as_ref()?.part_entities.get(blaze_int::idx(id)).copied());
         if let Some(e) = prev_ent {
             self.sync_tag_hovered(e, false)?;
         }
@@ -874,7 +925,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         Ok(true)
     }
 
-    fn set_hover_button(&mut self, next: bool) -> Result<bool, SiteError> {
+    fn set_hover_button(&mut self, next: bool) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         let prev = self.reactive.get(self.sig_hover_button).copied().unwrap_or(false);
         if prev == next {
             return Ok(false);
@@ -886,7 +938,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         Ok(true)
     }
 
-    fn set_find_open(&mut self, open: bool) -> Result<bool, SiteError> {
+    fn set_find_open(&mut self, open: bool) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         let changed = self.reactive.set(self.sig_find_open, open)?;
         if changed {
             if let Some(ent) = self.handles.as_ref().map(|h| h.find_bar) {
@@ -972,7 +1025,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         None
     }
 
-    pub fn on_pointer_move(&mut self, sx: f32, sy: f32, now_ms: f64) -> Result<(), SiteError> {
+    pub fn on_pointer_move(&mut self, sx: f32, sy: f32, now_ms: f64) -> Result<(), SiteError>
+    using alloc: Alloc<'a> {
         self.now_ms = now_ms;
         self.pointer_sx = sx;
         self.pointer_sy = sy;
@@ -1017,7 +1071,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
             return Ok(());
         }
 
-        let over_btn = self.layout.button.is_some_and(|r| point_in_rect(px, py, r));
+        let over_btn = self.layout.button.map_or(false, |r| point_in_rect(px, py, r));
         let _ = self.set_hover_button(over_btn)?;
         if over_btn {
             let _ = self.set_hover_link(None)?;
@@ -1031,7 +1085,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
             let _ = self.set_hover_link(None)?;
             let _ = self.set_hover_part(Some(pid))?;
             let mut key_buf = OwnString::new_in(self.alloc);
-            let _ = write!(&mut key_buf, "part:{pid}");
+            crate::html::try_write_fmt(&mut key_buf, format_args!("part:{pid}"))?;
             if self.model.find_tip(key_buf.as_str()).is_none() {
                 key_buf.clear();
                 if let Some(k) = self.command_part_tip_key(pid) {
@@ -1073,7 +1127,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         Ok(())
     }
 
-    pub fn on_pointer_down(&mut self, sx: f32, sy: f32, now_ms: f64) -> Result<(), SiteError> {
+    pub fn on_pointer_down(&mut self, sx: f32, sy: f32, now_ms: f64) -> Result<(), SiteError>
+    using alloc: Alloc<'a> {
         self.now_ms = now_ms;
         self.pointer_sx = sx;
         self.pointer_sy = sy;
@@ -1109,7 +1164,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         let (px, py) = self.screen_to_page(sx, sy);
 
         // Copy button press
-        if self.layout.button.is_some_and(|r| point_in_rect(px, py, r)) {
+        if self.layout.button.map_or(false, |r| point_in_rect(px, py, r)) {
             self.press_button = true;
             if let Some(ent) = self.handles.as_ref().map(|h| h.copy_button) {
                 self.world.add_tag_typed::<SitePressed>(ent)?;
@@ -1127,7 +1182,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                 if let Some(n) = &link.note {
                     note_id.try_push_str(n.as_str())?;
                 } else if !link.href.is_empty() {
-                    nav_href.try_push_str(link.href.as_str())?;
+                    nav_href.try_push_str(crate::href::safe_href(link.href.as_str()))?;
                 }
             }
             if !note_id.is_empty() {
@@ -1179,7 +1234,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         Ok(())
     }
 
-    pub fn on_pointer_up(&mut self, sx: f32, sy: f32, now_ms: f64) -> Result<(), SiteError> {
+    pub fn on_pointer_up(&mut self, sx: f32, sy: f32, now_ms: f64) -> Result<(), SiteError>
+    using alloc: Alloc<'a> {
         self.now_ms = now_ms;
         self.pointer_sx = sx;
         self.pointer_sy = sy;
@@ -1190,7 +1246,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
             if let Some(ent) = self.handles.as_ref().map(|h| h.copy_button) {
                 let _ = self.world.remove_tag_typed::<SitePressed>(ent)?;
             }
-            if self.layout.button.is_some_and(|r| point_in_rect(px, py, r)) {
+            if self.layout.button.map_or(false, |r| point_in_rect(px, py, r)) {
                 self.trigger_copy_command(now_ms)?;
             }
         }
@@ -1271,7 +1327,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
             return Ok(false);
         }
         let (px, py) = self.screen_to_page(sx, sy);
-        if self.layout.button.is_some_and(|r| point_in_rect(px, py, r)) {
+        if self.layout.button.map_or(false, |r| point_in_rect(px, py, r)) {
             return Ok(false);
         }
         if !self.point_near_text(px, py) {
@@ -1380,7 +1436,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
 
     /// Clean touch tap handler: handles floating Copy/Select All pill, double/triple-tap word/item
     /// selection, tap-outside dismissal, plus normal links, Copy button, footnotes, and HUD pills.
-    pub fn on_touch_tap(&mut self, sx: f32, sy: f32, now_ms: f64) -> Result<u32, SiteError> {
+    pub fn on_touch_tap(&mut self, sx: f32, sy: f32, now_ms: f64) -> Result<u32, SiteError>
+    using alloc: Alloc<'a> {
         self.now_ms = now_ms;
         self.pointer_sx = sx;
         self.pointer_sy = sy;
@@ -1457,7 +1514,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         }
 
         // 4. Copy command button / Links take priority on single tap
-        if self.layout.button.is_some_and(|r| point_in_rect(px, py, r)) || self.hit_link(px, py).is_some() {
+        if self.layout.button.map_or(false, |r| point_in_rect(px, py, r)) || self.hit_link(px, py).is_some() {
             self.click_count = 0;
             self.on_pointer_move(sx, sy, now_ms)?;
             self.on_pointer_down(sx, sy, now_ms)?;
@@ -1528,7 +1585,8 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     }
 
     /// Handle keyboard shortcuts and Find Bar navigation. Returns `true` if event was handled.
-    pub fn on_key_down(&mut self, code: u32, shift: bool, mod_key: bool, now_ms: f64) -> Result<bool, SiteError> {
+    pub fn on_key_down(&mut self, code: u32, shift: bool, mod_key: bool, now_ms: f64) -> Result<bool, SiteError>
+    using alloc: Alloc<'a> {
         self.now_ms = now_ms;
         self.ensure_layout()?;
 
@@ -1586,8 +1644,14 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                     return Ok(true);
                 }
                 key::BACKSPACE => {
-                    let _ = self.find_query.pop();
-                    self.recompute_find(true)?;
+                    let removed = self.find_query.pop();
+                    if let Err(error) = self.recompute_find(true) {
+                        // pop retains capacity for the same UTF-8 bytes.
+                        if let Some(ch) = removed {
+                            self.find_query.try_push(ch)?;
+                        }
+                        return Err(error);
+                    }
                     return Ok(true);
                 }
                 _ => {}
@@ -1613,13 +1677,28 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         }
         if self.find_query.len() < 64 {
             self.find_query.try_push(ch)?;
-            self.recompute_find(true)?;
+            if let Err(error) = self.recompute_find(true) {
+                let _ = self.find_query.pop();
+                return Err(error);
+            }
         }
         Ok(true)
     }
 
+    fn refresh_matches(&mut self) -> Result<(), SiteError> {
+        let storage = Erased::new(self.alloc);
+        let scratch = storage.handle();
+        let mut matches = guard_in(Vec::new(), scratch);
+        visit_matches(&self.layout, self.find_query.as_str(), self.alloc, |range| {
+            with alloc = scratch { matches.0.try_push(range) }.map_err(|r| SiteError::Alloc(r.why))
+        })?;
+        // Keep the old matches intact on failure.
+        replace_linear(&mut self.find_matches, dismiss_in(matches)).drop_with(scratch);
+        Ok(())
+    }
+
     fn recompute_find(&mut self, reveal: bool) -> Result<(), SiteError> {
-        self.find_matches = find_matches(&self.layout, self.find_query.as_str(), self.alloc)?;
+        self.refresh_matches()?;
         self.find_current = 0;
         if reveal && !self.find_matches.is_empty() {
             self.reveal_current_match();
@@ -1655,7 +1734,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     }
 
     fn command_part_tip_key(&self, pid: u32) -> Option<&str> {
-        let idx = usize::try_from(pid).ok()?;
+        let idx = blaze_int::idx(pid);
         for blk in self.model.blocks.as_slice() {
             if let Block::Command { parts, .. } = blk {
                 return parts.get(idx).map(|s| s.as_str());
@@ -1676,14 +1755,14 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         self.col_x0 = (self.vp_w - self.col_w) * 0.5;
         let win = Viewport { width: self.vp_w, height: self.vp_h };
         self.layout = layout_page(&self.model, self.col_w, &self.table, win, self.alloc)?;
-        self.layout_dirty = false;
         self.clamp_camera();
         if self.find_open() && !self.find_query.is_empty() {
-            self.find_matches = find_matches(&self.layout, self.find_query.as_str(), self.alloc)?;
+            self.refresh_matches()?;
             if self.find_current >= self.find_matches.len() {
                 self.find_current = 0;
             }
         }
+        self.layout_dirty = false;
         Ok(())
     }
 
@@ -1758,11 +1837,13 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         }
 
         // 2a. Find matches highlights (warm orange `--fire`, 0.55 current / 0.22 other)
+        let storage = Erased::new(self.alloc);
+        let scratch = storage.handle();
+        let mut rows = guard_in(Vec::<Row>::new(), scratch);
         if self.find_open() && !self.find_matches.is_empty() {
-            let mut row_buf: OwnVec<Row, A> = OwnVec::new_in(self.alloc);
             for mi in 0..self.find_matches.len() {
                 let Some(&m) = self.find_matches.get(mi) else { continue };
-                row_buf.clear();
+                rows.0.clear();
                 let hi = m.to.min(self.layout.chars.len());
                 for ci in m.from..hi {
                     let Some(c) = self.layout.chars.get(ci) else { continue };
@@ -1771,7 +1852,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                     let ty = gpu::math::round(p2d_y(c.top));
                     let by = gpu::math::round(p2d_y(c.bottom));
                     let mut merged = false;
-                    for r in row_buf.as_mut_slice() {
+                    for r in rows.0.as_mut_slice() {
                         if (r.top - ty).abs() < 2.0 {
                             r.left = r.left.min(lx);
                             r.right = r.right.max(rx);
@@ -1780,15 +1861,16 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                         }
                     }
                     if !merged {
-                        row_buf
-                            .try_push(Row { left: lx, top: ty, right: rx, bottom: by })
-                            .map_err(|e| SiteError::Alloc(e.why))?;
+                        with alloc = scratch {
+                            rows.0.try_push(Row { left: lx, top: ty, right: rx, bottom: by })
+                        }
+                        .map_err(|e| SiteError::Alloc(e.why))?;
                     }
                 }
                 let alpha = if mi == self.find_current { 0.55 } else { 0.22 };
                 let fill = color_vec(theme.fire, alpha);
                 let rad = 3.0 * page_scale;
-                for &r in row_buf.as_slice() {
+                for &r in rows.0.as_slice() {
                     self.push_inst(SiteInst {
                         rect: vec4(r.left - page_scale, r.top, r.right - r.left + 2.0 * page_scale, r.bottom - r.top),
                         a: vec4(rad, rad, rad, rad),
@@ -1802,42 +1884,47 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         }
 
         // 2b. Liquid selection rows + copy-pulse light sweep + concave fillets
-        let mut frags: OwnVec<Row, A> = OwnVec::new_in(self.alloc);
+        rows.0.clear();
         if let Some(sel) = self.selection {
             let lo = sel.anchor.min(sel.focus);
             let hi = sel.anchor.max(sel.focus).min(self.layout.chars.len());
             for ci in lo..hi {
                 let Some(c) = self.layout.chars.get(ci) else { continue };
-                frags
-                    .try_push(Row {
+                with alloc = scratch {
+                    rows.0.try_push(Row {
                         left: p2d_x(c.x0),
                         top: gpu::math::round(p2d_y(c.top)),
                         right: p2d_x(c.x1),
                         bottom: gpu::math::round(p2d_y(c.bottom)),
                     })
-                    .map_err(|e| SiteError::Alloc(e.why))?;
+                }
+                .map_err(|e| SiteError::Alloc(e.why))?;
             }
         }
-        let mut sel_rows = join_rows(frags.as_slice(), 10.0 * page_scale, 1.0, self.alloc)?;
+        let joined = with alloc = scratch { join_rows(rows.0.as_slice(), 10.0 * page_scale, 1.0) }?;
+        let mut sel_rows = guard_in(joined, scratch);
         let room = gpu::math::round(2.0 * page_scale);
-        for r in sel_rows.as_mut_slice() {
+        for r in sel_rows.0.as_mut_slice() {
             r.left -= room;
             r.right += room;
         }
         let ms_since_copy = f64_to_f32(now_ms - self.copied_at_ms);
-        let pulse = shape_of(sel_rows.as_slice(), ms_since_copy, false);
+        let pulse = shape_of(sel_rows.0.as_slice(), ms_since_copy, false);
         if pulse.live || (ms_since_copy >= 0.0 && ms_since_copy < PULSE_MS + 34.0) {
             wants_frame = true;
         }
         let sel_fill = color_vec(theme.selection, 1.0);
-        let (radii, fillets) = outline_rows(sel_rows.as_slice(), 4.0 * page_scale, self.alloc)?;
-        for (ri, &row) in sel_rows.as_slice().iter().enumerate() {
-            let rad = radii.get(ri).copied().unwrap_or([0.0; 4]);
+        let (radii, fillets) = with alloc = scratch { outline_rows(sel_rows.0.as_slice(), 4.0 * page_scale) }?;
+        let radii = guard_in(radii, scratch);
+        let fillets = guard_in(fillets, scratch);
+        for (ri, &row) in sel_rows.0.as_slice().iter().enumerate() {
+            let [tl, tr, br, bl] = radii.0.get(ri).copied().unwrap_or([0.0; 4]);
+            let corners = vec4(tl, tr, br, bl);
             let w = row.right - row.left;
             let h = row.bottom - row.top;
             self.push_inst(SiteInst {
                 rect: vec4(row.left, row.top, w, h),
-                a: vec4(rad[0], rad[1], rad[2], rad[3]),
+                a: corners,
                 color: sel_fill,
                 fx: vec4(site_kind::PLATE, 1.0, 0.0, 0.0),
                 band_tf: ZERO_V4,
@@ -1848,7 +1935,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                 let lit = gpu::math::sin(PI * pulse.phase).max(0.0) * SWEEP_ALPHA * enter;
                 self.push_inst(SiteInst {
                     rect: vec4(row.left, row.top, w, h),
-                    a: vec4(rad[0], rad[1], rad[2], rad[3]),
+                    a: corners,
                     color: vec4(1.0, 1.0, 1.0, lit),
                     fx: vec4(site_kind::LIGHT, 1.0, pulse.phase, 0.0),
                     band_tf: ZERO_V4,
@@ -1856,10 +1943,11 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                 })?;
             }
         }
-        for &f in fillets.as_slice() {
+        for &f in fillets.0.as_slice() {
+            let [tx, ty] = f.towards;
             self.push_inst(SiteInst {
                 rect: vec4(f.x, f.y, f.r, f.r),
-                a: vec4(f.towards[0], f.towards[1], 0.0, 0.0),
+                a: vec4(tx, ty, 0.0, 0.0),
                 color: sel_fill,
                 fx: vec4(site_kind::FILLET, 1.0, 0.0, 0.0),
                 band_tf: ZERO_V4,
@@ -1911,7 +1999,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         let active_copied = if pulse.live { self.copied_range } else { None };
         for idx in 0..self.layout.glyphs.len() {
             let Some(&g) = self.layout.glyphs.get(idx) else { continue };
-            if g.button.is_some_and(|b| b != btn_label) {
+            if g.button.map_or(false, |b| b != btn_label) {
                 continue;
             }
             let dy = p2d_y(g.y);
@@ -1924,7 +2012,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                     let cu = usize::try_from(ci).unwrap_or(usize::MAX);
                     cu >= cr.from && cu < cr.to
                 }
-                _ => false,
+                (None, None) | (None, Some(_)) | (Some(_), None) => false,
             };
             let scrambled_on_screen = self.emit_slug_glyph(
                 g, 0.0, 0.0, 1.0, page_scale, theme, hover_link, hover_button, is_copied, now_ms, &p2d_x, &p2d_y,
@@ -2048,11 +2136,12 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         } else {
             0.0
         };
+        let [red, green, blue, _] = theme.ink_1.0;
         let dark_flag = if theme.dark { 1.0 } else { 0.0 };
         self.uniform = SiteUniform {
             view_origin: vec4(vp_w_dev, vp_h_dev, 0.0, 0.0),
             pulse: vec4(pulse.cx, pulse.cy, pulse.scale, glow),
-            pulse_ink: vec4(theme.ink_1.0[0], theme.ink_1.0[1], theme.ink_1.0[2], dark_flag),
+            pulse_ink: vec4(red, green, blue, dark_flag),
             // `den` Slug tuning: [embolden_em, gamma_dark, gamma_light, embolden_max_px]
             slug: vec4(0.008, 0.88, 1.12, 0.22),
         };
@@ -2062,10 +2151,10 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
 
     #[inline]
     fn push_inst(&mut self, inst: SiteInst) -> Result<(), SiteError> {
-        self.insts.try_push(inst).map_err(|r| SiteError::Alloc(r.why))
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() { self.insts.try_push(inst) }.map_err(|r| SiteError::Alloc(r.why))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_shape(
         &mut self,
         s: Shape,
@@ -2136,7 +2225,6 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_pic(
         &mut self,
         p: Pic,
@@ -2148,8 +2236,10 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         p2d_x: &impl Fn(f32) -> f32,
         p2d_y: &impl Fn(f32) -> f32,
     ) -> Result<(), SiteError> {
-        let uv = self.svg_uvs.get(p.image.index()).copied().unwrap_or([0.0; 4]);
-        if uv[2] <= 0.0 || uv[3] <= 0.0 {
+        let Some(&[u, v, width, height]) = self.svg_uvs.get(p.image.index()) else {
+            return Ok(());
+        };
+        if width <= 0.0 || height <= 0.0 {
             return Ok(());
         }
         let is_mask = p.image.is_mask();
@@ -2165,7 +2255,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                 gpu::math::round(p.rect.w * scale).max(1.0),
                 gpu::math::round(p.rect.h * scale).max(1.0),
             ),
-            a: vec4(uv[0], uv[1], uv[2], uv[3]),
+            a: vec4(u, v, width, height),
             color: col,
             fx: vec4(site_kind::IMAGE, 0.0, if is_mask { 1.0 } else { 0.0 }, 0.0),
             band_tf: ZERO_V4,
@@ -2173,7 +2263,6 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_slug_glyph(
         &mut self,
         g: PlacedGlyph,
@@ -2205,16 +2294,18 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                     ^ tick.wrapping_mul(83_492_791);
                 h = (h ^ (h >> 15)).wrapping_mul(2_246_822_519);
 
-                let own_meta = self.table.glyphs.get(usize::try_from(g.glyph).unwrap_or(usize::MAX));
-                let own_w = own_meta.map_or(0.5, |m| m.bbox[2] - m.bbox[0]);
-                let own_mid = own_meta.map_or(0.25, |m| (m.bbox[0] + m.bbox[2]) * 0.5);
+                let own_meta = self.table.glyphs().get(usize::try_from(g.glyph).unwrap_or(usize::MAX));
+                let [left, _, right, _] = own_meta.map_or([0.0, 0.0, 0.5, 0.0], |m| m.bbox);
+                let own_w = right - left;
+                let own_mid = (left + right) * 0.5;
                 let tol = (0.12 * own_w).max(0.05);
 
                 // Count similar-width glyphs in pool without allocating
                 let mut like_count = 0usize;
                 for &cand in pool {
-                    if let Some(cm) = self.table.glyphs.get(usize::try_from(cand).unwrap_or(usize::MAX)) {
-                        if ((cm.bbox[2] - cm.bbox[0]) - own_w).abs() <= tol {
+                    if let Some(cm) = self.table.glyphs().get(usize::try_from(cand).unwrap_or(usize::MAX)) {
+                        let [left, _, right, _] = cm.bbox;
+                        if ((right - left) - own_w).abs() <= tol {
                             like_count += 1;
                         }
                     }
@@ -2223,8 +2314,9 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                     let target = usize::try_from(h).unwrap_or(0) % like_count;
                     let mut seen = 0usize;
                     for &cand in pool {
-                        if let Some(cm) = self.table.glyphs.get(usize::try_from(cand).unwrap_or(usize::MAX)) {
-                            if ((cm.bbox[2] - cm.bbox[0]) - own_w).abs() <= tol {
+                        if let Some(cm) = self.table.glyphs().get(usize::try_from(cand).unwrap_or(usize::MAX)) {
+                            let [left, _, right, _] = cm.bbox;
+                            if ((right - left) - own_w).abs() <= tol {
                                 if seen == target {
                                     drawn = cand;
                                     break;
@@ -2239,14 +2331,15 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                         drawn = cand;
                     }
                 }
-                if let Some(dm) = self.table.glyphs.get(usize::try_from(drawn).unwrap_or(usize::MAX)) {
-                    let d_mid = (dm.bbox[0] + dm.bbox[2]) * 0.5;
+                if let Some(dm) = self.table.glyphs().get(usize::try_from(drawn).unwrap_or(usize::MAX)) {
+                    let [left, _, right, _] = dm.bbox;
+                    let d_mid = (left + right) * 0.5;
                     shift = (own_mid - d_mid) * g.size;
                 }
             }
         }
 
-        let Some(meta) = self.table.glyphs.get(usize::try_from(drawn).unwrap_or(usize::MAX)).copied() else {
+        let Some(meta) = self.table.glyphs().get(usize::try_from(drawn).unwrap_or(usize::MAX)).copied() else {
             return Ok(is_scrambled);
         };
         if !meta.drawable {
@@ -2255,10 +2348,11 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
 
         let ppe = (g.size * scale).max(1.0);
         let pad_em = 1.0 / ppe;
-        let x0 = meta.bbox[0] - pad_em;
-        let y0 = meta.bbox[1] - pad_em;
-        let x1 = meta.bbox[2] + pad_em;
-        let y1 = meta.bbox[3] + pad_em;
+        let [left, bottom, right, top] = meta.bbox;
+        let x0 = left - pad_em;
+        let y0 = bottom - pad_em;
+        let x1 = right + pad_em;
+        let y1 = top + pad_em;
         let ox = p2d_x(g.x + shift + dx);
         let oy = gpu::math::round(p2d_y(g.y + dy));
 
@@ -2273,14 +2367,16 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         let eff_alpha = if is_scrambled { alpha * SCRAMBLE_ALPHA } else { alpha };
         let mine = if is_copied { 1.0 } else { 0.0 };
 
+        let [scale_x, scale_y, offset_x, offset_y] = meta.band_tf;
+        let [header, vertical, horizontal, reserved] = meta.gdata;
         self.last_glyph_count = self.last_glyph_count.saturating_add(1);
         self.push_inst(SiteInst {
             rect: vec4(ox + x0 * ppe, oy - y1 * ppe, (x1 - x0) * ppe, (y1 - y0) * ppe),
             a: vec4(x0, y1, x1 - x0, y0 - y1),
             color: color_vec(theme.color(ink_tok), eff_alpha),
             fx: vec4(site_kind::SLUG_GLYPH, mine, 0.0, mine),
-            band_tf: vec4(meta.band_tf[0], meta.band_tf[1], meta.band_tf[2], meta.band_tf[3]),
-            gdata: uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3]),
+            band_tf: vec4(scale_x, scale_y, offset_x, offset_y),
+            gdata: uvec4(header, vertical, horizontal, reserved),
         })?;
         Ok(is_scrambled)
     }
@@ -2324,27 +2420,30 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                 .lookup_glyph(&inst, ch)
                 .or_else(|| fallback_inst.as_ref().and_then(|fi| self.table.lookup_glyph(fi, ch)));
             if let Some(gid) = gid_opt {
-                if let Some(meta) = self.table.glyphs.get(usize::try_from(gid).unwrap_or(usize::MAX)).copied() {
+                if let Some(meta) = self.table.glyphs().get(usize::try_from(gid).unwrap_or(usize::MAX)).copied() {
+                    let [left, bottom, right, top] = meta.bbox;
                     if meta.drawable {
-                        let x0 = meta.bbox[0] - pad_em;
-                        let y0 = meta.bbox[1] - pad_em;
-                        let x1 = meta.bbox[2] + pad_em;
-                        let y1 = meta.bbox[3] + pad_em;
+                        let x0 = left - pad_em;
+                        let y0 = bottom - pad_em;
+                        let x1 = right + pad_em;
+                        let y1 = top + pad_em;
                         let ox = cx * dpr;
+                        let [scale_x, scale_y, offset_x, offset_y] = meta.band_tf;
+                        let [header, vertical, horizontal, reserved] = meta.gdata;
                         self.last_glyph_count = self.last_glyph_count.saturating_add(1);
                         self.push_inst(SiteInst {
                             rect: vec4(ox + x0 * ppe, oy - y1 * ppe, (x1 - x0) * ppe, (y1 - y0) * ppe),
                             a: vec4(x0, y1, x1 - x0, y0 - y1),
                             color,
                             fx: vec4(site_kind::SLUG_GLYPH, 0.0, 0.0, 0.0),
-                            band_tf: vec4(meta.band_tf[0], meta.band_tf[1], meta.band_tf[2], meta.band_tf[3]),
-                            gdata: uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3]),
+                            band_tf: vec4(scale_x, scale_y, offset_x, offset_y),
+                            gdata: uvec4(header, vertical, horizontal, reserved),
                         })?;
                     }
                     let adv = if family == 1 {
                         0.60
                     } else {
-                        (meta.bbox[2].max(0.32) + 0.075).clamp(0.26, 0.92)
+                        (right.max(0.32) + 0.075).clamp(0.26, 0.92)
                     };
                     cx += adv * size_css;
                     continue;
@@ -2460,12 +2559,13 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
 
         // Match count `"2 of 3"` or `"0 of 0"`
         if !q_copy.is_empty() {
-            let mut cnt = gpu::emit::StackWriter::<32>::new();
+            // Two 20-digit usize values and " of " on a 64-bit host.
+            let mut cnt = gpu::emit::StackWriter::<44>::new();
             let total = self.find_matches.len();
             if total == 0 {
-                let _ = write!(&mut cnt, "0/0");
+                write!(&mut cnt, "0/0")?;
             } else {
-                let _ = write!(&mut cnt, "{} of {}", self.find_current + 1, total);
+                write!(&mut cnt, "{} of {}", self.find_current + 1, total)?;
             }
             let cnt_x = g.prev_btn.x - 46.0;
             let _ = self.emit_ui_slug_text(
@@ -2551,7 +2651,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
 
         let pct = f32_to_u32_wrap(gpu::math::round(self.zoom() * 100.0));
         let mut label = gpu::emit::StackWriter::<24>::new();
-        let _ = write!(&mut label, "{}%  Reset", pct);
+        write!(&mut label, "{}%  Reset", pct)?;
         let _ = self.emit_ui_slug_text(
             label.as_str(),
             zr.x + 13.0,
@@ -2719,7 +2819,12 @@ fn hypot2(dx: f32, dy: f32) -> f32 {
 
 #[inline]
 fn dist_to_handle(sx: f32, sy: f32, hx: f32, knob_y: f32, stem_top: f32, stem_bot: f32) -> f32 {
-    let clamped_y = sy.clamp(stem_top.min(knob_y), stem_bot.max(knob_y));
+    let low = stem_top.min(knob_y);
+    let high = stem_bot.max(knob_y);
+    if low.is_nan() || high.is_nan() || low > high {
+        return f32::INFINITY;
+    }
+    let clamped_y = sy.clamp(low, high);
     hypot2(sx - hx, sy - clamped_y)
 }
 
@@ -2736,7 +2841,8 @@ fn ease_out(t: f32) -> f32 {
 
 #[inline]
 fn color_vec(c: Rgba, alpha_mul: f32) -> Vec4 {
-    vec4(c.0[0], c.0[1], c.0[2], c.0[3] * alpha_mul)
+    let [red, green, blue, alpha] = c.0;
+    vec4(red, green, blue, alpha * alpha_mul)
 }
 
 fn usize_to_f32(v: usize) -> f32 {

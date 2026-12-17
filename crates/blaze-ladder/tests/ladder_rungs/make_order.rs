@@ -35,6 +35,7 @@
 //! Prints: `make order: <case>: <n> instances, reversed/two makers/alone equal; walk checks <c>,
 //! alone checks <min>..<max>; warm: <counts>`
 
+use crate::test_assert::Must;
 use super::toolchain_store;
 
 use std::collections::HashMap;
@@ -109,7 +110,7 @@ fn builder(panic: blaze_build::Panic) -> Builder {
         settings: Settings::baseline(OverflowChecks::Off, panic),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -251,7 +252,7 @@ impl Program for StdWorld {
 
 fn std_world(text: &str) -> StdWorld {
     let files: &'static [(String, String)] = Vec::leak(vec![(ROOT.to_string(), text.to_string())]);
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user: &'static UserCrate<'static> =
         Box::leak(Box::new(UserCrate { name: "make_order", dir: DIR, root: ROOT, files, edition, panic: blaze_build::Panic::Unwind }));
     StdWorld { user, shelf: shelf_dir() }
@@ -270,7 +271,7 @@ const LANG_CRATES: [usize; 1] = [0];
 impl Program for Alone {
     fn reader(&self) -> NamesRecords<'static> {
         let a = alloc();
-        let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+        let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
         let log: &'static blaze_ladder::front2::source::Log<'static> = Box::leak(Box::new(blaze_ladder::front2::source::Log::new(self.crate_names, a)));
         let load: &'static Kept = Box::leak(Box::new(self.kept.clone()));
         let records: &'static Records<'static> = Box::leak(Box::new(Records::new(self.keys, load, log, frame, a)));
@@ -341,7 +342,7 @@ fn alone(files: &[(String, String)]) -> Alone {
     use blaze_scope::resolve::aligned;
     use blaze_scope::{items_record, names_record};
     let a = alloc();
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "make_order", dir: DIR, root: ROOT, files, edition, panic: blaze_build::Panic::Abort };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -402,14 +403,14 @@ fn walk(p: &dyn Program, ids: &dyn BodyIds, store: &mut MemoryStore<'static>) ->
 }
 
 /// A fresh maker over a fresh reader of `p`, for the program whose entry is `main`.
-fn fresh(p: &dyn Program) -> (Maker<'static>, NamesRecords<'static>) {
+fn fresh(p: &dyn Program) -> (Maker<'static, Grant>, NamesRecords<'static>) {
     let names = p.reader();
     let entry = fn_named(names.records, "main");
     (Maker::new(names, Some(entry), &builder(p.panic()), alloc()), names)
 }
 
 /// `m` made again by `maker`: its bytes, or the refusal's words.
-fn make_again(maker: &mut Maker<'static>, grant: &Grant, m: &Made) -> Result<Vec<u8>, String> {
+fn make_again(maker: &mut Maker<'static, Grant>, grant: &Grant, m: &Made) -> Result<Vec<u8>, String> {
     let mut entry = EntryBuffer::new(blaze_own::cap::Vec::new(), alloc());
     let made = match m.what {
         What::Fn => maker.make(grant, m.tabled, &m.name, &mut entry),
@@ -585,12 +586,12 @@ fn test_b() -> u32 {
     let prog = alone(&[(ROOT.to_string(), TWO_TESTS.to_string())]);
     let b = builder(prog.panic());
 
-    let walk_one_test = |maker: Maker<'static>, test_key: ItemKey| {
+    let walk_one_test = |maker: Maker<'static, Grant>, test_key: ItemKey| {
         let mut store = MemoryStore::new_in(alloc());
         let ids = EveryItemBut { left_out: None };
         let prod = producer();
         let mut rec = Recording { inner: maker, made: Default::default(), grant: None };
-        let (_, counts) = walk_records(test_key, &ids, &mut store, &b, &prod, &mut rec, alloc()).expect("walk direct test");
+        let (_, counts) = walk_records(test_key, &ids, &mut store, &b, &prod, &mut rec, alloc()).must("walk direct test");
         assert!(counts.made > 0 && counts.found == 0, "cold walk builds every reached instance: {counts}");
         (rec.inner, rec.made)
     };
@@ -642,7 +643,7 @@ fn test_b() -> u32 {
 
     // Control: a `ByRule` maker must report `MakerKind::ByRule` and refuse `set_direct_entry`.
     let names_rule = prog.reader();
-    let mut by_rule: Maker<'static> = Maker::of_start(names_rule, Some(key_a), MakerStart::ByRule, SecondCheck, &b, None, alloc());
+    let mut by_rule: Maker<'static, Grant> = Maker::of_start(names_rule, Some(key_a), MakerStart::ByRule, SecondCheck, &b, None, alloc());
     assert_eq!(by_rule.made_for(), MakerKind::ByRule(Some(key_a)));
     assert!(!by_rule.set_direct_entry(Some(key_b), MakerStart::Direct(lib_b)), "ByRule maker must refuse direct retarget");
 }

@@ -20,13 +20,12 @@
 //!   changed functions trigger forward postings lookup (`Postings`), and undone edits hit
 //!   previously filed `BZTR` passes via `Effect::Look`.
 
-use core::fmt::Write as _;
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{INDEX_KEYS_MOST, Lent, LentError, Namespace, ROOT_LIFE_NS};
 use blaze_code::datum::DatumView;
 use blaze_code::record::{Space, Symbol as CodeSymbol};
-use blaze_tier::record::read as read_record;
+use blaze_tier::record::{RecordView, RelocKind, read as read_record};
 use blaze_core::Driver;
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, Set};
 use blaze_ids::{ContentId, Hasher};
@@ -46,6 +45,7 @@ use blaze_scope::tests_record::{ShouldPanic, TestRow};
 use blaze_typeck::ItemKey;
 
 use crate::engine_listing_record::dedup_sorted_by_key;
+use bstd::int::Int as _;
 use crate::guarded::{Scratch, dedup_sorted};
 use crate::run_ids::RunIds;
 use crate::run_names::TestUnit;
@@ -55,7 +55,9 @@ use crate::test_drive::{DriveError, Filed};
 use crate::test_loop::SuiteId;
 use crate::test_run::{Answers, RunError};
 
-const SUITE_ID_DOMAIN: &str = "blaze test suite identity 2";
+// Older heads can contain untraced JIT passes or stale passes carried through fail-fast.
+// Neither can be identified reliably from the persisted row alone.
+const SUITE_ID_DOMAIN: &str = "blaze test suite identity 3";
 const CHECKOUT_HASH_DOMAIN: &str = "blaze test checkout hash 1";
 const SUITE_HEAD_PTR_DOMAIN: &str = "blaze test head pointer 1";
 const CHECKOUT_SUITE_ROOT_DOMAIN: &str = "blaze test checkout suite root 1";
@@ -64,7 +66,8 @@ const VERIFIED_PTR_DOMAIN: &str = "blaze test verified pointer 1";
 const VERIFIED_STATE_DOMAIN: &str = "blaze test verified state 1";
 const HEAD_KEY_DOMAIN: &str = "blaze test head record 1";
 const POSTINGS_KEY_DOMAIN: &str = "blaze test postings record 1";
-const RESULT_SLOT_DOMAIN: &str = "blaze test result slot 1";
+// Slots omit suite identity. Isolate untraced JIT passes from genuinely empty dependency sets.
+const RESULT_SLOT_DOMAIN: &str = "blaze test result slot 2";
 const TEST_ID_DOMAIN: &str = "blaze test: package target and test 4";
 const GRANTS_DIGEST_DOMAIN: &str = "blaze test grants digest 1";
 const ADDRESS_DOMAIN: &str = "blaze test address v2";
@@ -193,9 +196,7 @@ pub(crate) fn compute_unit_closure_digest(
     while let Some(at) = stack.pop() {
         with alloc = alloc { closure.push(at); }
         for dep in list.deps(at) {
-            if let Some(slot) = visited.get_mut(dep)
-                && !*slot
-            {
+            if let Some(slot) = visited.get_mut(dep).filter(|seen| !**seen) {
                 *slot = true;
                 with alloc = alloc { stack.push(dep); }
             }
@@ -318,7 +319,7 @@ pub(crate) fn compute_unit_closure_digest(
                 }
             }
         }
-        _ => {
+        (None, _) | (Some(_), None) => {
             suite_h.update(&[0]);
             suite_h.id(&standing_root);
         }
@@ -459,7 +460,7 @@ pub(crate) fn is_closed_verified_entry(
         return false;
     }
     let mut ok = true;
-    if entry.get(..8).is_some_and(|magic| magic == STATIC_ENTRY_MAGIC) {
+    if entry.get(..8).map_or(false, |magic| magic == STATIC_ENTRY_MAGIC) {
         if !name.is_empty()
             && (each_item(name, |item| {
                 if ok && !is_closed_item(item, ids) {
@@ -562,7 +563,7 @@ pub(crate) fn is_closed_verified_entry(
     if !decl_ok || !ok {
         return false;
     }
-    let drop_impl_kind = blaze_ladder::code_records::reads::ReadKind::DropImpl as u8;
+    use blaze_ladder::code_records::reads::ReadKind;
     for row in view.reads() {
         let Ok((question, _)) = row else {
             return false;
@@ -570,7 +571,7 @@ pub(crate) fn is_closed_verified_entry(
         // Read-list question layout (`code_reads.rs::question_head`): 1-byte kind + 8-byte extra + instance name.
         // `ReadKind::DropImpl` encodes sentinel head `ItemKey(0)` with the queried type in its
         // argument list (`code_reads.rs`); skip only that sentinel while checking every real item.
-        let is_drop_impl = question.first().copied() == Some(drop_impl_kind);
+        let is_drop_impl = question.first().copied().and_then(ReadKind::of) == Some(ReadKind::DropImpl);
         let Some(q_name) = question.get(9..) else {
             return false;
         };
@@ -798,6 +799,17 @@ pub(crate) fn grants_digest(wire: Option<&str>) -> [u8; 32] {
     h.finish().0
 }
 
+/// Both allowed `sysconf` queries are observable even when no read is traced. Bind their
+/// answers to the suite head and every result address, including across host changes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn execution_digest(grants: [u8; 32], page_size: core::ffi::c_long, online_cpus: core::ffi::c_long) -> [u8; 32] {
+    Hasher::new("blaze test execution inputs 1")
+        .part(&grants)
+        .part(&page_size.to_le_bytes())
+        .part(&online_cpus.to_le_bytes())
+        .finish().0
+}
+
 /// Pure sans-IO diff between the previous checked [`RunIds`] and the current checked [`RunIds`],
 /// returning the sorted, deduplicated set of workspace [`ItemKey`]s whose identity, verdict, or
 /// body-check proof changed (or was added/removed) for `O(edited_items)` [`TestCache::open_with`].
@@ -845,12 +857,12 @@ pub(crate) fn compute_changed_items<'a>(
                 } else if oracle.unchanged(c.check) {
                     true
                 } else {
-                    curr_ids.body_check(c.item).is_some_and(|curr| {
+                    curr_ids.body_check(c.item).map_or(false, |curr| {
                         if let Some(reads) = previous_reads {
                             reads.proof(p.check, crate::run_ids::Most::USUAL.reads)
                                 .is_ok_and(|prior| curr.reads == core::slice::from_ref(&prior.read))
                         } else {
-                            prev_ids.body_check(p.item).is_some_and(|prior| prior.reads == curr.reads)
+                            prev_ids.body_check(p.item).map_or(false, |prior| prior.reads == curr.reads)
                         }
                     })
                 };
@@ -1093,7 +1105,11 @@ pub(crate) fn test_id(
     }
     hash_builder(&mut h, builder);
     if unit.tests.harnessed() {
-        h.part(&[output as u8]);
+        h.part(&[match output {
+            crate::test_args::OutputMode::Quiet => 0,
+            crate::test_args::OutputMode::Show => 1,
+            crate::test_args::OutputMode::NoCapture => 2,
+        }]);
     } else {
         for arg in args {
             h.part(arg.as_bytes());
@@ -1185,6 +1201,24 @@ pub(crate) fn result_slot_key(address: Address, slot: Slot) -> CasKey {
     CasKey(h.finish())
 }
 
+/// Both the pre-run lookup and the post-run filing decision require a reusable pass.
+/// Only an absent slot is a miss. A pass rejected by `result::file` cannot attest a hit.
+fn read_pass<D: Driver>(lent: &Lent<D, StoreAlloc>, test: TestId, address: Address) -> Result<Option<result::Passed>, RunError> {
+    let slot = Slot::Pass;
+    let Some(record) = lent.get(&result_slot_key(address, slot))
+        .map_err(|why| RunError::ResultStore { test, slot, why })? else {
+        return Ok(None);
+    };
+    if record.tag != TestRun::TAG {
+        return Err(RunError::ResultMisfiled { test, slot });
+    }
+    match result::open(record.bytes) {
+        Ok(Verdict::Pass(pass)) if pass.kept.is_ok() => Ok(Some(pass)),
+        Ok(Verdict::Pass(_) | Verdict::Fail(_)) => Err(RunError::ResultMisfiled { test, slot }),
+        Err(why) => Err(RunError::ResultRecord { test, slot, why }),
+    }
+}
+
 const PASS_OUTPUT_HEADER: usize = 44;
 const PASS_OUTPUT_MAGIC: &[u8; 4] = b"BZTO";
 
@@ -1211,7 +1245,7 @@ fn decode_pass_output(bytes: &[u8]) -> Option<result::Captured<'_>> {
     let total = u64::from_le_bytes(header[4..12].try_into().ok()?);
     let digest = header[12..].try_into().ok()?;
     let tail = &bytes[PASS_OUTPUT_HEADER..];
-    (total != 0 && tail.len() as u64 == total.min(result::OUTPUT_CAP as u64))
+    (total != 0 && tail.len().widen_to::<u64>() == total.min(result::OUTPUT_CAP.widen_to::<u64>()))
         .then_some(result::Captured { digest, total, tail })
 }
 
@@ -1457,12 +1491,12 @@ pub(crate) fn format_purity_detail(detail: PurityDetail<'_>, alloc: Alloc<'stati
         match detail {
             PurityDetail::Symbol(name) => out.push_str(name),
             PurityDetail::WeakOutside(name) => {
-                let _ = write!(out, "weak extern `{name}`");
+                blaze_own::text::format_into(&mut out, format_args!("weak extern `{name}`"));
             }
             PurityDetail::UnnamedOutside => out.push_str("unnamed foreign symbol"),
             PurityDetail::Svc => out.push_str("aarch64 svc"),
             PurityDetail::Mrs(sysreg) => {
-                let _ = write!(out, "aarch64 mrs(0x{sysreg:08x})");
+                blaze_own::text::format_into(&mut out, format_args!("aarch64 mrs(0x{sysreg:08x})"));
             }
             PurityDetail::Malformed => out.push_str("malformed record"),
         }
@@ -1507,24 +1541,107 @@ impl StdPurityGrant {
         }
     }
 
-    fn permits_weak(self, symbol: &str) -> bool {
-        match self {
-            StdPurityGrant::StdLinuxTlsDtor => symbol == "__cxa_thread_atexit_impl",
-            StdPurityGrant::None | StdPurityGrant::StdEnvEnviron | StdPurityGrant::StdFdWrite => false,
-        }
+    // The x86 emitter records effects as weak targets without relocations or words.
+    // Classify them from the complete target table, independent of the host ISA.
+    fn check_weak<'a>(self, symbol: Option<&'a str>) -> Result<(), (NotKept, PurityDetail<'a>)> {
+        let Some(name) = symbol else {
+            return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
+        };
+        let why = match name {
+            "__blaze_x86_64_rdtsc" | "__blaze_x86_64_rdtscp" => NotKept::Clock,
+            "__blaze_x86_64_rdrand" | "__blaze_x86_64_rdseed" | "__blaze_x86_64_syscall"
+            | "__blaze_x86_64_xgetbv" | "__blaze_x86_64_impure_asm" => NotKept::Foreign,
+            "__cxa_thread_atexit_impl" if self == Self::StdLinuxTlsDtor => return Ok(()),
+            // The launcher and ELF/Mach-O linkers always synthesize a non-null
+            // image identity, including for std's weak TLS destructor reference.
+            "__dso_handle" => return Ok(()),
+            // Even allowlisted weak symbols expose host libc presence.
+            _ => NotKept::Untraced,
+        };
+        Err((why, PurityDetail::WeakOutside(name)))
     }
 }
 
-/// Whether `name` is the linker/launcher-synthesized DSO identity marker (`__dso_handle`), which
-/// Blaze's own launcher and ELF/Mach-O linkers unconditionally bind to a non-null immutable image
-/// identity address (`blaze-launch-rt/src/run_mode.rs`, `blaze-ladder/src/place.rs`,
-/// `blaze-native/src/synthetic.rs`). Unlike host-libc weak externs (e.g. `getrandom`,
-/// `__cxa_thread_atexit_impl`), its presence never depends on host libc version and it is never a
-/// source of nondeterminism (used by `std::sys::thread_local::destructors::linux_like::register`
-/// as `#[linkage = "extern_weak"] static __dso_handle`).
-#[inline]
-fn is_synthesized_dso_symbol(name: &str) -> bool {
-    name == "__dso_handle"
+mod a64;
+mod x86;
+
+/// The two host facts included in test identity. No other selector, including values
+/// forwarded by a generic libc wrapper, is covered by that identity.
+fn is_pure_sysconf_record(view: &RecordView<'_>, target: usize) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use blaze_sys::posix::thread::{_SC_NPROCESSORS_ONLN, _SC_PAGESIZE};
+        proves_calls(view, target, |[selector, ..]| {
+            matches!(selector.and_then(|n| i32::try_from(n).ok()), Some(_SC_PAGESIZE | _SC_NPROCESSORS_ONLN))
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (view, target);
+        false
+    }
+}
+
+fn is_pure_anon_mmap_record(view: &RecordView<'_>, target: usize) -> bool {
+    // fd is a C int (a write to W4/R8D zero-extends), offset is a full off_t.
+    cfg!(any(target_os = "macos", target_os = "linux"))
+        && proves_calls(view, target, |[_, fd, offset]| {
+            matches!(fd, Some(0xffff_ffff | u64::MAX)) && offset == Some(0)
+        })
+}
+
+/// Prove *every* use is a call with the required arguments. Record validation already
+/// checks relocation ordering, field bounds, non-overlap and outside-symbol addends.
+/// Reject address-taken local labels and mutable text slots before decoding instructions.
+fn proves_calls(view: &RecordView<'_>, target: usize, check: impl Fn([Option<u64>; 3]) -> bool) -> bool {
+    use blaze_code::record::{OWN_CODE, PositionPart};
+    let Ok(target) = u32::try_from(target) else { return false };
+    if (0..view.words()).any(|i| {
+        let word = view.word(i);
+        word.target == target || word.target == OWN_CODE
+    }) || (0..view.position_slots()).any(|i| view.position_slot(i).part == PositionPart::Code)
+        || (0..view.relocs()).any(|i| view.reloc(i).target == OWN_CODE)
+    {
+        return false;
+    }
+    // Each proof scans all local edges, including those after the call. Bound
+    // rescans even on a record with thousands of calls to one libc routine.
+    const MAX_PROOFS: usize = 16;
+    let mut proofs = 0;
+    let mut next = 0;
+    for i in 0..view.relocs() {
+        let r = view.reloc(i);
+        if r.target != target {
+            continue;
+        }
+        if r.in_relro {
+            return false;
+        }
+        if i < next {
+            continue;
+        }
+        let Ok(at) = usize::try_from(r.at) else { return false };
+        proofs += 1;
+        if proofs > MAX_PROOFS {
+            return false;
+        }
+        match r.kind {
+            RelocKind::Pc32 | RelocKind::GotPc32 if view.is_x86_64() => {
+                if x86::proves_call(view, at, r.kind == RelocKind::GotPc32, &check).is_none() {
+                    return false;
+                }
+            }
+            RelocKind::Branch26 | RelocKind::GotPage21 if !view.is_x86_64() => {
+                let Some(last) = a64::proves_call(view, i, &check) else {
+                    return false;
+                };
+                next = last + 1;
+            }
+            RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Abs64 | RelocKind::GotPageOff12
+            | RelocKind::Pc32 | RelocKind::GotPc32 | RelocKind::Branch26 | RelocKind::GotPage21 => return false,
+        };
+    }
+    proofs != 0
 }
 
 /// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure
@@ -1541,37 +1658,27 @@ pub(crate) fn check_record_purity_with_grant<'a>(
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
-            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
-            // test can branch on whether the weak address is null even for allowlisted names.
-            // Exceptions:
-            // - `__dso_handle` is unconditionally synthesized non-null by Blaze's own
-            //   launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
-            // - Explicitly permitted under a narrow audited `StdPurityGrant` (`grant.permits_weak`).
-            Space::WeakOutside => match view.name(target.symbol) {
-                Some(name) if is_synthesized_dso_symbol(name) || grant.permits_weak(name) => {}
-                Some(name) => return Err((NotKept::Untraced, PurityDetail::WeakOutside(name))),
-                None => return Err((NotKept::Untraced, PurityDetail::UnnamedOutside)),
-            },
+            Space::WeakOutside => grant.check_weak(view.name(target.symbol))?,
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
                     return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
                 };
                 if !grant.permits(name)
-                    && let Err(why) = classify_outside_symbol(name)
+                    && !(name == "sysconf" && is_pure_sysconf_record(&view, i))
+                    && !(name == "mmap" && is_pure_anon_mmap_record(&view, i))
                 {
-                    return Err((why, PurityDetail::Symbol(name)));
+                    classify_outside_symbol(name).map_err(|why| (why, PurityDetail::Symbol(name)))?;
                 }
             }
-            _ => {}
+            Space::Func | Space::Static | Space::Vtable | Space::Tls => {}
         }
     }
     // Check 4-byte-aligned AArch64 instruction words for raw `svc` syscalls or impure `mrs`
     // system-register reads. Trailing read-only literal data at the end of `view.code()` need not
     // be 4-byte-length-aligned, so `chunks_exact(4)` covers every executable instruction word.
-    if cfg!(target_arch = "aarch64") && !view.is_x86_64() {
-        let (chunks, _) = view.code().as_chunks::<4>();
-        for &chunk in chunks {
-            let inst = u32::from_le_bytes(chunk);
+    if !view.is_x86_64() {
+        for chunk in view.code().chunks_exact(4) {
+            let inst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             // `svc #imm`: bits [31:21] == 0b11010100000, bits [4:0] == 0b00001
             if (inst & 0xFFE0_001F) == 0xD400_0001 {
                 return Err((NotKept::Foreign, PurityDetail::Svc));
@@ -1616,19 +1723,7 @@ pub(crate) fn check_datum_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotK
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
-            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
-            // test can branch on whether the weak address is null even for allowlisted names.
-            // Exception: `__dso_handle` is unconditionally synthesized non-null by Blaze's own
-            // launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
-            Space::WeakOutside => {
-                if let Some(name) = view.name(target.symbol) {
-                    if is_synthesized_dso_symbol(name) {
-                        continue;
-                    }
-                    return Err((NotKept::Untraced, PurityDetail::WeakOutside(name)));
-                }
-                return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
-            }
+            Space::WeakOutside => StdPurityGrant::None.check_weak(view.name(target.symbol))?,
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
                     return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
@@ -1637,7 +1732,7 @@ pub(crate) fn check_datum_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotK
                     return Err((why, PurityDetail::Symbol(name)));
                 }
             }
-            _ => {}
+            Space::Func | Space::Static | Space::Vtable | Space::Tls => {}
         }
     }
     Ok(())
@@ -1844,6 +1939,7 @@ static PURE_OUTSIDE_SYMBOLS: &[&str] = &[
     "mach_continuous_time",
     "mach_error_string",
     "mach_timebase_info",
+    "madvise",
     "malloc",
     "malloc_good_size",
     "malloc_size",
@@ -1861,6 +1957,7 @@ static PURE_OUTSIDE_SYMBOLS: &[&str] = &[
     "memset_pattern8",
     "modf",
     "modff",
+    "munmap",
     "nearbyint",
     "nearbyintf",
     "nextafter",
@@ -2108,8 +2205,8 @@ struct SuiteSlot<'a, 'm> {
     id: ContentId,
     suite_cert: [u8; 32],
     closed_crates_digest: [u8; 32],
-    head_bytes: Option<&'m [u8]>,
-    postings_bytes: Option<&'m [u8]>,
+    /// Validated once over the store loan. A cold suite has no rows.
+    head: Head<'m>,
     /// Persisted postings key from the previously committed `SuiteState`, reused on head-only
     /// incremental commits when postings did not change.
     loaded_postings_key: Option<CasKey>,
@@ -2144,6 +2241,14 @@ struct SuiteSlot<'a, 'm> {
     extra_code_keys: Scratch<'a, CasKey>,
 }
 
+impl SuiteSlot<'_, '_> {
+    /// No cache read or write may be issued for an omitted suite.
+    fn active(slots: &mut [Option<Self>], suite: SuiteId) -> Result<&mut Self, DriveError> {
+        usize::try_from(suite.0).ok().and_then(|idx| slots.get_mut(idx))
+            .and_then(Option::as_mut).ok_or(DriveError::NoSuite { suite })
+    }
+}
+
 /// CAS-backed incremental cache for all suites in one `blaze test` invocation.
 pub(crate) struct TestCache<'a, 'm, D: Driver> {
     lent: &'m Lent<D, StoreAlloc>,
@@ -2152,7 +2257,8 @@ pub(crate) struct TestCache<'a, 'm, D: Driver> {
     tools_digest: [u8; 32],
     toolchain: Option<blaze_toolchain::ToolchainId>,
     toolchain_code_keys: Scratch<'a, CasKey>,
-    suites: Scratch<'a, SuiteSlot<'a, 'm>>,
+    /// Preserve the inventory's SuiteId numbering without opening filtered suites.
+    suites: Scratch<'a, Option<SuiteSlot<'a, 'm>>>,
     /// Sorted `(TestId, SuiteId)` mapping for resolving the owning suite when the shared
     /// inventory pool (`SuiteId(u32::MAX)`) calls `Answers::answer`.
     owners: Scratch<'a, (TestId, SuiteId)>,
@@ -2198,6 +2304,14 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         let mut rehashed_fns = 0usize;
 
         for spec in suite_specs {
+            let Some(digests) = spec.digests else {
+                with alloc = alloc {
+                    suites.push(None);
+                    heads.push(Head::EMPTY);
+                    postings_list.push(Postings::EMPTY);
+                }
+                continue;
+            };
             let unit = &spec.unit;
             let builder = &spec.builder;
             #[cfg(test)]
@@ -2211,10 +2325,9 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             let sid = suite_id(*unit, builder, effective_grants);
             let mut slot = SuiteSlot {
                 id: sid,
-                suite_cert: spec.digests.suite_cert,
-                closed_crates_digest: spec.digests.closed_crates_digest,
-                head_bytes: None,
-                postings_bytes: None,
+                suite_cert: digests.suite_cert,
+                closed_crates_digest: digests.closed_crates_digest,
+                head: Head::EMPTY,
                 loaded_postings_key: None,
                 loaded_root_keys: with alloc = alloc { Scratch::new() },
                 fns: with alloc = alloc { Scratch::new() },
@@ -2231,15 +2344,11 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 verified_to_save: None,
                 extra_code_keys: with alloc = alloc { Scratch::new() },
             };
-            let mut head = Head::EMPTY;
             let mut postings = Postings::EMPTY;
 
-            if let Some(loaded) = load_suite_state(lent, opts.checkout, sid, alloc).map_err(store_err)?
-                && let Ok(opened_head) = Head::open(loaded.head_bytes)
-                && let Ok(opened_postings) = Postings::open(loaded.postings_bytes)
-            {
-                slot.head_bytes = Some(loaded.head_bytes);
-                slot.postings_bytes = Some(loaded.postings_bytes);
+            if let Some(loaded) = load_suite_state(lent, opts.checkout, sid, alloc).map_err(store_err)? {
+                slot.head = loaded.head;
+                postings = loaded.postings;
                 slot.loaded_postings_key = Some(loaded.postings_key);
                 with alloc = alloc {
                     slot.loaded_root_keys.push(loaded.ptr_key);
@@ -2252,12 +2361,12 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
 
                 // Load persisted `ReadCatalog` and evaluate `Head::moved_reads` (even on `same_cert`,
                 // so fixture file or env var edits without `.rs` changes still invalidate accurately;
-                // zero work for pure suites whose `opened_head.reads()` is empty).
+                // zero work for pure suites whose `head.reads()` is empty).
                 slot.reads = loaded.reads;
                 for (at, entry) in slot.reads.iter().enumerate() {
                     slot.read_index.insert(entry.name.0, at);
                 }
-                for (rname, then) in opened_head.reads() {
+                for (rname, then) in slot.head.reads() {
                     let evaluated = slot.read_index.get(&rname.0).copied().and_then(|at| {
                         let entry = slot.reads.get_mut(at)?;
                         let now = opts.reads.eval(entry.kind, entry.target.as_str());
@@ -2273,7 +2382,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 // and check tools digest match -> every crate, file, and body in this suite's
                 // closure is identical (zero `instance_key` hashing and zero `BodyCheck` opens).
                 let same_cert = loaded.tools_digest == tools_digest
-                    && (loaded.cert == cert || loaded.suite_cert == spec.digests.suite_cert);
+                    && (loaded.cert == cert || loaded.suite_cert == digests.suite_cert);
                 // Fast path 2: on edits inside this suite's closure, skip re-hashing pure
                 // toolchain/dependency fns whose generic arguments touch no workspace crate
                 // whenever their crate facts stand.
@@ -2286,9 +2395,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 let ws_crates_ok = closed_ok
                     && workspace_crates_unchanged(loaded.workspace_crates.as_slice(), ids);
                 let mut csr_touched: Option<Scratch<'_, bool>> = None;
-                if ws_crates_ok
-                    && let Some(changed) = opts.changed_items.and_then(|items| items(loaded.cert))
-                {
+                if let Some(changed) = opts.changed_items.filter(|_| ws_crates_ok).and_then(|items| items(loaded.cert)) {
                     let mut touched: Scratch<'_, bool> = with alloc = alloc { Scratch::with_capacity(loaded.fns.len()) };
                     with alloc = alloc { touched.resize(loaded.fns.len(), false); }
                     #[cfg(test)]
@@ -2298,18 +2405,16 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                     if !skip_csr {
                         for &item in changed {
                             for &fn_idx in loaded.item_to_fns.lookup(item) {
-                                if let Ok(idx) = usize::try_from(fn_idx)
-                                    && let Some(flag) = touched.get_mut(idx)
-                                {
-                                    *flag = true;
+                                if let Ok(idx) = usize::try_from(fn_idx) {
+                                    if let Some(flag) = touched.get_mut(idx) {
+                                        *flag = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    for (idx, f) in loaded.fns.iter().enumerate() {
-                        if !f.closed && !f.indexed_in_csr
-                            && let Some(flag) = touched.get_mut(idx)
-                        {
+                    for (flag, f) in touched.iter_mut().zip(loaded.fns.iter()) {
+                        if !f.closed && !f.indexed_in_csr {
                             *flag = true;
                         }
                     }
@@ -2346,19 +2451,17 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                     }
                     slot.fn_index.insert(f.symbol.0, at);
                 }
-                head = opened_head;
-                postings = opened_postings;
             }
             with alloc = alloc {
-                suites.push(slot);
-                heads.push(head);
+                heads.push(slot.head);
+                suites.push(Some(slot));
                 postings_list.push(postings);
             }
         }
 
         moved.sort_unstable();
         dedup_sorted(&mut moved);
-        let toolchain = suite_specs.first().map(|s| s.builder.toolchain);
+        let toolchain = suite_specs.iter().find(|s| s.digests.is_some()).map(|s| s.builder.toolchain);
         Ok((
             TestCache {
                 lent,
@@ -2381,6 +2484,10 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         ))
     }
 
+    pub(crate) fn suite_cert(&self, suite: SuiteId) -> Option<[u8; 32]> {
+        Some(self.suites.get(usize::try_from(suite.0).ok()?)?.as_ref()?.suite_cert)
+    }
+
     /// Number of `FnEntry`s whose `instance_key` was recomputed during [`Self::open_with`].
     #[cfg(test)]
     pub(crate) fn rehashed_fns(&self) -> usize {
@@ -2397,11 +2504,10 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     }
 
     fn resolve_suite(&self, suite: SuiteId, test: TestId) -> SuiteId {
-        if suite.0 == u32::MAX
-            && let Ok(at) = self.owners.binary_search_by_key(&test, |&(id, _)| id)
-            && let Some(&(_, owner)) = self.owners.get(at)
-        {
-            return owner;
+        if suite.0 == u32::MAX {
+            if let Ok(at) = self.owners.binary_search_by_key(&test, |&(id, _)| id) {
+                return self.owners[at].1;
+            }
         }
         suite
     }
@@ -2419,7 +2525,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
         into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     ) -> Result<(usize, usize), DriveError> {
-        let slot = usize::try_from(suite.0).ok().and_then(|idx| self.suites.get_mut(idx)).ok_or_else(|| DriveError::NoSuite { suite })?;
+        let slot = SuiteSlot::active(&mut self.suites, suite)?;
         let read = read_verified(self.lent, slot.id, slot.suite_cert, slot.closed_crates_digest, into_closed, into_workspace)
             .map_err(|why| DriveError::CacheStore { what: "reading a suite's verified cache", why })?;
         let Some(VerifiedRead { ptr_key, state_key, loaded }) = read else { return Ok((0, 0)) };
@@ -2443,12 +2549,10 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         reached: impl Iterator<Item = CasKey>,
         toolchain_made: impl Iterator<Item = CasKey>,
     ) {
-        if let Ok(idx) = usize::try_from(suite.0)
-            && let Some(slot) = self.suites.get_mut(idx)
-        {
-            for key in reached {
-                with alloc = self.alloc { slot.extra_code_keys.push(key); }
-            }
+        let Ok(idx) = usize::try_from(suite.0) else { return };
+        let Some(Some(slot)) = self.suites.get_mut(idx) else { return };
+        for key in reached {
+            with alloc = self.alloc { slot.extra_code_keys.push(key); }
         }
         for key in toolchain_made {
             with alloc = self.alloc { self.toolchain_code_keys.push(key); }
@@ -2465,7 +2569,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         workspace_pairs: impl Iterator<Item = ([u8; 32], [u8; 32])>,
     ) {
         let Ok(idx) = usize::try_from(suite.0) else { return };
-        let Some(slot) = self.suites.get_mut(idx) else { return };
+        let Some(Some(slot)) = self.suites.get_mut(idx) else { return };
         let mut closed = with alloc = self.alloc { Scratch::new() };
         for pair in closed_pairs {
             if closed.len() >= MOST_VERIFIED_PERSISTED {
@@ -2489,7 +2593,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     /// [`Self::commit`] know every entered function's identity and `instance_name`.
     pub(crate) fn record_entered(&mut self, suite: SuiteId, entered: &[EnteredFn<'a>]) {
         let Ok(idx) = usize::try_from(suite.0) else { return };
-        let Some(slot) = self.suites.get_mut(idx) else { return };
+        let Some(Some(slot)) = self.suites.get_mut(idx) else { return };
         for e in entered {
             if let Some(&at) = slot.fn_index.get(&e.symbol.0) {
                 if let Some(entry) = slot.fns.get_mut(at) {
@@ -2523,7 +2627,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     /// [`Answers::answer`] and [`Self::commit`] can evaluate and persist them in `ReadCatalog`.
     pub(crate) fn record_reads(&mut self, suite: SuiteId, reads: &[RecordedRead<'_>]) {
         let Ok(idx) = usize::try_from(suite.0) else { return };
-        let Some(slot) = self.suites.get_mut(idx) else { return };
+        let Some(Some(slot)) = self.suites.get_mut(idx) else { return };
         for r in reads {
             if matches!(r.kind, ReadKind::FileBytes | ReadKind::FileStat | ReadKind::DirListing)
                 && !is_valid_checkout_rel_path(r.target.as_str())
@@ -2565,13 +2669,11 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     ) -> Result<Option<result::Passed>, DriveError> {
         let suite = self.resolve_suite(suite, test);
         let Ok(idx) = usize::try_from(suite.0) else { return Ok(None) };
-        let Some(slot) = self.suites.get(idx) else { return Ok(None) };
-        let Some(head_bytes) = slot.head_bytes else { return Ok(None) };
-        let Ok(head) = Head::open(head_bytes) else { return Ok(None) };
-        let Some(row) = head.row(test) else { return Ok(None) };
+        let Some(Some(slot)) = self.suites.get(idx) else { return Ok(None) };
+        let Some(row) = slot.head.row(test) else { return Ok(None) };
         let mut fn_pairs: Scratch<'_, (FnName, [u8; 32])> = with alloc = self.alloc { Scratch::new() };
         let mut read_pairs: Scratch<'_, (ReadName, ReadDigest)> = with alloc = self.alloc { Scratch::new() };
-        for ask in head.asks(row) {
+        for ask in slot.head.asks(row) {
             match ask {
                 Ask::Fn(name) => {
                     let Some(&at) = slot.fn_index.get(&name.0) else {
@@ -2605,16 +2707,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         };
         #[cfg(not(test))]
         let address = compute_address(test, &fn_pairs, &read_pairs);
-        let key = result_slot_key(address, Slot::Pass);
-        match self.lent.get(&key) {
-            Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
-                Ok(Verdict::Pass(pass)) => Ok(Some(pass)),
-                _ => Ok(None),
-            },
-            Ok(_) => Ok(None),
-            // A store that fails to read is the store's error by name, never "no pass here".
-            Err(why) => Err(DriveError::CacheStore { what: "reading a test's pass record", why: CacheError::Store(why) }),
-        }
+        read_pass(self.lent, test, address).map_err(DriveError::from)
     }
 
     pub(crate) fn put_pass_output(&self, bytes: &[u8]) -> Result<(), DriveError> {
@@ -2641,13 +2734,13 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     pub(crate) fn commit(mut self, ids: &RunIds<'_>) -> Result<(), DriveError> {
         let store_err = |e: LentError| DriveError::CacheStore { what: "writing test suite cache", why: CacheError::Store(e) };
         let root_err = |e: RootError| DriveError::CacheStore { what: "pinning test suite root", why: CacheError::Root(e) };
-        for slot in self.suites.iter_mut() {
+        for slot in self.suites.iter_mut().flatten() {
             let root_id = checkout_suite_root_id(self.checkout, slot.id);
             let mut verified_keys = slot.loaded_verified_keys;
             let mut verified_changed = false;
             let mut code_pins: Scratch<'_, CasKey> = with alloc = self.alloc { Scratch::new() };
             if let Some((mut closed_pairs, mut ws_pairs)) = slot.verified_to_save.take()
-                && (!closed_pairs.is_empty() || !ws_pairs.is_empty())
+                .filter(|(closed, ws)| !closed.is_empty() || !ws.is_empty())
             {
                 keep_held_pairs(self.lent, &mut closed_pairs).map_err(store_err)?;
                 keep_held_pairs(self.lent, &mut ws_pairs).map_err(store_err)?;
@@ -2862,12 +2955,12 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             }
             for key in live_results.iter() {
                 let record = self.lent.get(key).map_err(store_err)?;
-                if let Some(record) = record
-                    && record.tag == TestRun::TAG
-                    && let Ok(Verdict::Pass(pass)) = result::open(record.bytes)
-                    && let Some(digest) = pass.output
-                {
-                    with alloc = self.alloc { pinned.push(CasKey(ContentId(digest))); }
+                if let Some(record) = record.filter(|r| r.tag == TestRun::TAG) {
+                    if let Ok(Verdict::Pass(pass)) = result::open(record.bytes) {
+                        if let Some(digest) = pass.output {
+                            with alloc = self.alloc { pinned.push(CasKey(ContentId(digest))); }
+                        }
+                    }
                 }
             }
             if let Some((vptr_key, vstate_key)) = verified_keys {
@@ -2877,9 +2970,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             append_code_pins(&mut pinned, code_pins.as_slice());
             roots::keep_test_suite(self.lent, &root_id, pinned.as_slice()).map_err(root_err)?;
         }
-        if !self.toolchain_code_keys.is_empty()
-            && let Some(toolchain) = self.toolchain
-        {
+        if let Some(toolchain) = self.toolchain.filter(|_| !self.toolchain_code_keys.is_empty()) {
             let mut kept = 0;
             for at in 0..self.toolchain_code_keys.len() {
                 let key = self.toolchain_code_keys[at];
@@ -2913,14 +3004,12 @@ impl<D: Driver> Answers for TestCache<'_, '_, D> {
         digests: &mut Vec<(ReadName, ReadDigest)>,
     ) -> Result<(Address, AtAddress<'s>), RunError> using alloc: Alloc<'_> {
         let suite = self.resolve_suite(suite, test);
-        let Some(slot) = usize::try_from(suite.0).ok().and_then(|i| self.suites.get_mut(i)) else {
+        let Some(Some(slot)) = usize::try_from(suite.0).ok().and_then(|i| self.suites.get_mut(i)) else {
             return Ok((Address(ContentId::of(ADDRESS_DOMAIN, &test.0).0), AtAddress::EMPTY));
         };
         let mut fn_pairs: Scratch<'_, (FnName, [u8; 32])> = with alloc = self.alloc { Scratch::with_capacity(entered.len()) };
         for &name in entered {
-            if let Some(&at) = slot.fn_index.get(&name.0)
-                && let Some(key) = slot.fns.get(at).and_then(|f| f.now_key)
-            {
+            if let Some(key) = slot.fn_index.get(&name.0).and_then(|&at| slot.fns.get(at)).and_then(|f| f.now_key) {
                 with alloc = self.alloc { fn_pairs.push((name, key)); }
             }
         }
@@ -2965,16 +3054,7 @@ impl<D: Driver> Answers for TestCache<'_, '_, D> {
         // Only "no record under the slot's key" is no answer (the test runs). A store that fails
         // to read, a record that does not read, or one that is not this slot's verdict stops the
         // command by name: never read as absent, so a test is never silently run again over it.
-        let pass = match self.lent.get(&result_slot_key(address, Slot::Pass)) {
-            Ok(None) => None,
-            Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
-                Ok(Verdict::Pass(passed)) => Some(passed),
-                Ok(Verdict::Fail(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
-                Err(why) => return Err(RunError::ResultRecord { test, slot: Slot::Pass, why }),
-            },
-            Ok(Some(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
-            Err(why) => return Err(RunError::ResultStore { test, slot: Slot::Pass, why }),
-        };
+        let pass = read_pass(self.lent, test, address)?;
         let failure = match self.lent.get(&result_slot_key(address, Slot::Failure)) {
             Ok(None) => None,
             Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
@@ -2992,13 +3072,12 @@ impl<D: Driver> Answers for TestCache<'_, '_, D> {
 impl<D: Driver> Filed for TestCache<'_, '_, D> {
     fn file(&mut self, suite: SuiteId, test: TestId, address: Address, slot: Slot, bytes: &[u8]) -> Result<(), DriveError> {
         let suite = self.resolve_suite(suite, test);
+        let s = SuiteSlot::active(&mut self.suites, suite)?;
         let key = result_slot_key(address, slot);
         let store_err = |e: LentError| DriveError::CacheStore { what: "writing test result record", why: CacheError::Store(e) };
         self.lent.put(&key, Namespace::LOCAL, TestRun::TAG, bytes).map_err(store_err)?;
-        if let Some(s) = usize::try_from(suite.0).ok().and_then(|i| self.suites.get_mut(i)) {
-            with alloc = self.alloc { s.new_result_keys.push(key); }
-            s.dirty = true;
-        }
+        with alloc = self.alloc { s.new_result_keys.push(key); }
+        s.dirty = true;
         Ok(())
     }
 
@@ -3007,26 +3086,24 @@ impl<D: Driver> Filed for TestCache<'_, '_, D> {
     }
 
     fn head(&mut self, suite: SuiteId, bytes: &[u8]) -> Result<(), DriveError> {
+        let s = SuiteSlot::active(&mut self.suites, suite)?;
         let key = CasKey(ContentId::of(HEAD_KEY_DOMAIN, bytes));
         let store_err = |e: LentError| DriveError::CacheStore { what: "writing test head record", why: CacheError::Store(e) };
         self.lent.put(&key, Namespace::LOCAL, TestIndex::TAG, bytes).map_err(store_err)?;
-        if let Some(s) = usize::try_from(suite.0).ok().and_then(|i| self.suites.get_mut(i)) {
-            let mut copy = with alloc = self.alloc { Scratch::with_capacity(bytes.len()) };
-            with alloc = self.alloc { copy.extend_from_slice(bytes); }
-            s.new_head = Some((key, copy));
-            s.dirty = true;
-        }
+        let mut copy = with alloc = self.alloc { Scratch::with_capacity(bytes.len()) };
+        with alloc = self.alloc { copy.extend_from_slice(bytes); }
+        s.new_head = Some((key, copy));
+        s.dirty = true;
         Ok(())
     }
 
     fn postings(&mut self, suite: SuiteId, bytes: &[u8]) -> Result<(), DriveError> {
+        let s = SuiteSlot::active(&mut self.suites, suite)?;
         let key = CasKey(ContentId::of(POSTINGS_KEY_DOMAIN, bytes));
         let store_err = |e: LentError| DriveError::CacheStore { what: "writing test postings record", why: CacheError::Store(e) };
         self.lent.put(&key, Namespace::LOCAL, TestPostings::TAG, bytes).map_err(store_err)?;
-        if let Some(s) = usize::try_from(suite.0).ok().and_then(|i| self.suites.get_mut(i)) {
-            s.new_postings = Some(key);
-            s.dirty = true;
-        }
+        s.new_postings = Some(key);
+        s.dirty = true;
         Ok(())
     }
 }
@@ -3039,8 +3116,8 @@ struct LoadedState<'a, 'm> {
     tools_digest: [u8; 32],
     head_key: CasKey,
     postings_key: CasKey,
-    head_bytes: &'m [u8],
-    postings_bytes: &'m [u8],
+    head: Head<'m>,
+    postings: Postings<'m>,
     fns: Scratch<'a, FnEntry<'a>>,
     closed_crates: Scratch<'a, CrateFactRow>,
     workspace_crates: Scratch<'a, CrateFactRow>,
@@ -3114,9 +3191,8 @@ fn collect_workspace_crate_facts(
     crates_out: &mut Vec<CrateFactRow>,
 ) using alloc: Alloc<'_> {
     let mut record = |item: ItemKey| {
-        if matches!(ids.grain(item), Some(crate::run_ids::Grain::Workspace))
-            && let Some(read) = ids.crate_fact(item)
-        {
+        if matches!(ids.grain(item), Some(crate::run_ids::Grain::Workspace)) {
+            let Some(read) = ids.crate_fact(item) else { return };
             let b = item.0.to_be_bytes();
             let prefix = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
             with alloc = alloc { crates_out.push((prefix, read.fact, read.digest)); }
@@ -3496,7 +3572,7 @@ fn decode_suite_state<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<DecodedSuite
             return None;
         }
         let name = ReadName(read_32(bytes, at)?);
-        if prev_read.is_some_and(|prev| prev >= name) {
+        if prev_read.map_or(false, |prev| prev >= name) {
             return None;
         }
         prev_read = Some(name);
@@ -3533,7 +3609,7 @@ fn decode_suite_state<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<DecodedSuite
     let mut prev_item: Option<ItemKey> = None;
     for _ in 0..csr_item_count {
         let item = ItemKey(read_u128(bytes, at)?);
-        if prev_item.is_some_and(|prev| prev >= item) {
+        if prev_item.map_or(false, |prev| prev >= item) {
             return None;
         }
         prev_item = Some(item);
@@ -3719,12 +3795,13 @@ pub(crate) fn prior_suite_certificate<D: Driver>(
     current: [u8; 32],
     tools: [u8; 32],
 ) -> Result<Option<[u8; 32]>, LentError> {
+    let Some(digests) = spec.digests else { return Ok(None) };
     let suite = suite_id(spec.unit, &spec.builder, spec.grants_digest);
     let Some((_, bytes)) = suite_state_bytes(lent, &suite_head_ptr_key(checkout, suite))? else { return Ok(None) };
     if bytes.get(..4) != Some(&STATE_MAGIC)
         || bytes.get(4..8) != Some(STATE_VERSION.to_le_bytes().as_slice())
         || bytes.get(72..104) != Some(tools.as_slice())
-        || bytes.get(40..72) == Some(spec.digests.suite_cert.as_slice())
+        || bytes.get(40..72) == Some(digests.suite_cert.as_slice())
     {
         return Ok(None);
     }
@@ -3749,6 +3826,8 @@ fn load_suite_state<'a, 'm, D: Driver>(
     if postings_lend.tag != TestPostings::TAG {
         return Ok(None);
     }
+    let Ok(head) = Head::open(head_lend.bytes) else { return Ok(None) };
+    let Ok(postings) = Postings::open(postings_lend.bytes) else { return Ok(None) };
     Ok(Some(LoadedState {
         ptr_key,
         state_key,
@@ -3757,8 +3836,8 @@ fn load_suite_state<'a, 'm, D: Driver>(
         tools_digest: decoded.tools_digest,
         head_key: decoded.head_key,
         postings_key: decoded.postings_key,
-        head_bytes: head_lend.bytes,
-        postings_bytes: postings_lend.bytes,
+        head,
+        postings,
         fns: decoded.fns,
         closed_crates: decoded.closed_crates,
         workspace_crates: decoded.workspace_crates,
@@ -3770,7 +3849,25 @@ fn load_suite_state<'a, 'm, D: Driver>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Address, Alloc, Answers, Ask, AtAddress, BuildKeyHasher, Builder, CacheError, CasKey, CheckoutHash,
+        CodeKey, CodeSymbol, ContentId, Covariant, EMPTY_READ_SOURCE, EnteredFn, FN_FLAG_CLOSED,
+        FN_FLAG_INDEXED_IN_CSR, Filed, FixedState, FnEntry, FnName, Head, ItemKey, Last,
+        MOST_EXTRA_RESULT_KEYS, Map, MapOpts, Namespace, NotKept, OpenOpts, PURE_OUTSIDE_SYMBOLS,
+        PurityDetail, ReadDigest, ReadEntry, ReadKind, ReadSource, RecordedRead, RelocKind, RunError, RunIds,
+        STATE_MAGIC, Scratch, Set, ShouldPanic, Slot, StatKind, StdPurityGrant, String, SuiteDigests, SuiteId,
+        SuiteSlot, TestCache, TestCachePlant, TestId, TestIndex, TestRow, TestRun, TestUnit, VERIFIED_MAGIC,
+        VERIFIED_STATE_DOMAIN, Verdict, VerifiedCache, VerifiedDecode, VerifiedRead, build_item_to_fns_csr,
+        check_datum_purity, check_datum_purity_detail, check_record_purity, check_record_purity_detail,
+        check_record_purity_with_grant, checkout_suite_root_id, classify_outside_symbol, compute_address,
+        compute_changed_items, decode_suite_state, decode_verified_status, digest_dir_listing, digest_env_var,
+        digest_file_bytes, digest_file_stat, digest_workspace_bin, encode_pass_output, encode_suite_state,
+        encode_verified, execution_digest, format_purity_detail, grants_digest, instance_key,
+        load_suite_state, pass_output_key, prior_suite_certificate, prune_result_keys, read_pass, read_record,
+        read_verified, result, result_slot_key, roots, suite_head_name, suite_head_ptr_key, suite_id, test_id,
+        test_suite_digests, tools_digest, verified_ptr_key,
+    };
+    use blaze_keyed::kind::Kind as _;
 
     #[test]
     fn outside_symbol_classification_separates_pure_and_impure() {
@@ -3992,46 +4089,193 @@ mod tests {
         assert!(decode_suite_state(v3.as_slice(), alloc).is_none());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn libc_purity_requires_literal_arguments_at_every_call() {
+        use blaze_code::a64::{self as arm, Reg};
+        use blaze_code::record::Word;
+        use blaze_sys::posix::thread::{_SC_NPROCESSORS_ONLN, _SC_PAGESIZE};
+        use blaze_tier::record::{Emitted, Reloc, encoded, seal};
+        use RelocKind::{Abs64, Branch26, GotPage21, GotPageOff12};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let verify = |name: &str, code: &[u32], sites: &[(u32, RelocKind)], taken: bool, pure: bool| with alloc = alloc {
+            let mut rec = Emitted::new_in(alloc);
+            let target = rec.outside(name);
+            for inst in code {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            rec.relro.extend_from_slice(&[0; 8]);
+            for &(at, kind) in sites {
+                rec.relocs.push(Reloc { at, kind, target, in_relro: kind == Abs64, addend: 0 });
+            }
+            if taken {
+                rec.words.push(Word { at: 0, target, addend: 0 });
+            }
+            let sealed = seal(rec).expect("valid synthetic libc call");
+            let bytes = encoded(&sealed, alloc);
+            let expected = if pure { Ok(()) } else { Err((NotKept::Foreign, PurityDetail::Symbol(name))) };
+            assert_eq!(check_record_purity_with_grant(bytes.as_slice(), StdPurityGrant::None), expected, "{name} {code:x?}");
+        };
+        let x0 = Reg::new(0);
+        let x9 = Reg::new(9);
+        let bl = arm::BL.1;
+        let direct = [(4, Branch26)];
+        let got = [(8, GotPage21), (12, GotPageOff12)];
+        for selector in [_SC_PAGESIZE, _SC_NPROCESSORS_ONLN] {
+            let n = u16::try_from(selector).expect("small host selector");
+            verify("sysconf", &[arm::movz_w(x0, n, 0), bl], &direct, false, true);
+            // Via a register copy and the emitter's pinned ADRP/LDR/BLR sequence.
+            let mut code = [arm::movz(x9, n, 0), arm::mov(x0, x9), 0x9000_0010, 0xf940_0210, arm::BLR_X16];
+            verify("sysconf", &code, &got, false, true);
+            verify("sysconf", &code, &got[..1], false, false);
+            code[4] = arm::BR_X16;
+            verify("sysconf", &code, &got, false, false);
+            // Baseline pass.rs::constant and ld use the same SP-relative cell.
+            verify("sysconf", &[arm::movz(x9, n, 0), 0xf900_07e9, 0xf940_07e0, bl], &[(12, Branch26)], false, true);
+        }
+        let page = arm::movz(x0, u16::try_from(_SC_PAGESIZE).expect("page selector"), 0);
+        for setup in [arm::movz(x0, 0, 0), arm::movz_w(x0, 99, 0), arm::mov(x0, x9)] {
+            verify("sysconf", &[setup, bl], &direct, false, false);
+        }
+        verify("sysconf", &[page, bl], &[], false, false);
+        verify("sysconf", &[page, bl], &direct, true, false);
+        verify("sysconf", &[page, bl], &[(0, Abs64), (4, Branch26)], false, false);
+        verify("sysconf", &[page, bl, bl], &[(4, Branch26), (8, Branch26)], false, false);
+        // Forward and backward edges to the call bypass the selector assignment.
+        verify("sysconf", &[0xb400_0041, page, bl], &[(8, Branch26)], false, false);
+        verify("sysconf", &[page, bl, 0x17ff_ffff], &direct, false, false);
+        verify("sysconf", &[page, arm::BR_X16, bl], &[(8, Branch26)], false, false);
+        // A branch into another import's BLR lets the incoming x16 jump
+        // straight to sysconf, bypassing the selector assignment.
+        with alloc = alloc {
+            let mut rec = Emitted::new_in(alloc);
+            for inst in [0xb400_00a1, page, bl, 0x9000_0010, 0xf940_0210, arm::BLR_X16] {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let query = rec.outside("sysconf");
+            let other = rec.outside("malloc");
+            for (at, kind, target) in [(8, Branch26, query), (12, GotPage21, other), (16, GotPageOff12, other)] {
+                rec.relocs.push(Reloc { at, kind, target, in_relro: false, addend: 0 });
+            }
+            let bytes = encoded(&seal(rec).expect("valid mixed import record"), alloc);
+            assert_eq!(check_record_purity_detail(bytes.as_slice()), Err((NotKept::Foreign, PurityDetail::Symbol("sysconf"))));
+        }
+        // ORR SP, XZR, #0xffffffff changes the base of the apparent reload.
+        verify("sysconf", &[page, 0xf900_07e0, 0xb240_7fff, 0xf940_07e0, bl], &[(16, Branch26)], false, false);
+
+        let fd = Reg::new(4);
+        let offset = Reg::new(5);
+        let zero = arm::movz(offset, 0, 0);
+        for (value, pass) in [
+            (arm::movn_w(fd, 0, 0), true),
+            (arm::movn(fd, 0, 0), true),
+            (0xb240_7fe4, true),
+            (arm::movz(fd, 3, 0), false),
+            (arm::mov(fd, x9), false),
+        ] {
+            verify("mmap", &[value, zero, bl], &[(8, Branch26)], false, pass);
+        }
+        let anon = arm::movn_w(fd, 0, 0);
+        verify("mmap", &[anon, zero, bl], &[(8, Branch26)], true, false);
+        verify("mmap", &[anon, arm::movz(offset, 1, 2), bl], &[(8, Branch26)], false, false);
+        verify("mmap", &[anon, arm::mov(offset, x9), bl], &[(8, Branch26)], false, false);
+        for name in ["munmap", "madvise", "open", "getenv", "pcre2_compile_8"] {
+            verify(name, &[page, bl], &direct, false, matches!(name, "munmap" | "madvise"));
+        }
+        assert!(PURE_OUTSIDE_SYMBOLS.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
     #[test]
     fn check_record_purity_rejects_bad_bytes_and_aarch64_impure_instructions() {
         assert_eq!(check_record_purity(b"not a code record"), Err(NotKept::Untraced));
 
         let alloc = blaze_own::testing::heap().alloc();
-        let build_record = |code: &[u8], outside: Option<&str>| {
+        let build_record = |code: &[u8], outside: Option<&str>| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(code);
             if let Some(name) = outside {
                 let _ = rec.outside(name);
             }
             let sealed = blaze_tier::record::seal(rec).expect("seal synthetic bzcode10 record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            blaze_tier::record::encode(&sealed, &mut out);
-            out
+            blaze_tier::record::encoded(&sealed, alloc)
         };
 
         // Pure `ret` (0xd65f03c0) + 3 trailing rodata bytes (non-4-aligned total length).
         let pure_with_rodata = [0xc0, 0x03, 0x5f, 0xd6, b'a', b'b', b'c'];
-        assert_eq!(check_record_purity(&build_record(&pure_with_rodata, None)), Ok(()));
-        assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("blaze_poll_page"))), Ok(()));
-        assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("clock_gettime"))), Err(NotKept::Clock));
-        assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("open"))), Err(NotKept::Foreign));
+        assert_eq!(check_record_purity(build_record(&pure_with_rodata, None).as_slice()), Ok(()));
+        assert_eq!(check_record_purity(build_record(&pure_with_rodata, Some("blaze_poll_page")).as_slice()), Ok(()));
+        assert_eq!(check_record_purity(build_record(&pure_with_rodata, Some("clock_gettime")).as_slice()), Err(NotKept::Clock));
+        assert_eq!(check_record_purity(build_record(&pure_with_rodata, Some("open")).as_slice()), Err(NotKept::Foreign));
 
-        if cfg!(target_arch = "aarch64") {
-            // `mrs x11, tpidrro_el0` (macOS TLS) + `mrs x11, tpidr_el0` (Linux TLS) + `ret`
-            let mut tls_code = with alloc = alloc { Scratch::new() };
-            with alloc = alloc {
-                tls_code.extend_from_slice(&0xD53B_D06Bu32.to_le_bytes());
-                tls_code.extend_from_slice(&0xD53B_D04Bu32.to_le_bytes());
-                tls_code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        // `mrs x11, tpidrro_el0` (macOS TLS) + `mrs x11, tpidr_el0` (Linux TLS) + `ret`
+        let mut tls_code = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            tls_code.extend_from_slice(&0xD53B_D06Bu32.to_le_bytes());
+            tls_code.extend_from_slice(&0xD53B_D04Bu32.to_le_bytes());
+            tls_code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        }
+        assert_eq!(check_record_purity(build_record(tls_code.as_slice(), None).as_slice()), Ok(()));
+
+        // `mrs x0, cntvct_el0` -> Clock
+        assert_eq!(check_record_purity(build_record(&0xD53B_E040u32.to_le_bytes(), None).as_slice()), Err(NotKept::Clock));
+        // `mrs x0, rndr` -> Foreign
+        assert_eq!(check_record_purity(build_record(&0xD53B_2400u32.to_le_bytes(), None).as_slice()), Err(NotKept::Foreign));
+        // `svc #0x80` -> Foreign
+        assert_eq!(check_record_purity(build_record(&0xD400_1001u32.to_le_bytes(), None).as_slice()), Err(NotKept::Foreign));
+    }
+
+    #[test]
+    fn unreferenced_x86_effects_reject_every_std_grant() {
+        use blaze_code::datum::{Datum, Place};
+        use blaze_tier::record::{Emitted, encoded, seal_x86_64};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // Pure x86-64 code containing an aligned 4-byte immediate equal to AArch64 `svc #0x80`
+            // (`0xd400_1001`) must never trigger AArch64 instruction scanning.
+            let mut pure_x86 = Emitted::new_in(alloc);
+            pure_x86.code.extend_from_slice(&[0x90, 0x90, 0x90, 0xb8, 0x01, 0x10, 0x00, 0xd4, 0xc3]);
+            let pure_bytes = encoded(&seal_x86_64(pure_x86).expect("seal pure x86 leaf"), alloc);
+            assert!(read_record(pure_bytes.as_slice()).expect("read pure x86 leaf").is_x86_64());
+            assert_eq!(check_record_purity_with_grant(pure_bytes.as_slice(), StdPurityGrant::None), Ok(()));
+
+            for (name, why) in [
+                ("__blaze_x86_64_rdtsc", NotKept::Clock),
+                ("__blaze_x86_64_rdtscp", NotKept::Clock),
+                ("__blaze_x86_64_rdrand", NotKept::Foreign),
+                ("__blaze_x86_64_rdseed", NotKept::Foreign),
+                ("__blaze_x86_64_syscall", NotKept::Foreign),
+                ("__blaze_x86_64_xgetbv", NotKept::Foreign),
+                ("__blaze_x86_64_impure_asm", NotKept::Foreign),
+            ] {
+                let mut rec = Emitted::new_in(alloc);
+                rec.code.push(0xc3); // ret
+                let _ = rec.outside("memcpy");
+                let _ = rec.weak_outside(name);
+                let bytes = encoded(&seal_x86_64(rec).expect("seal x86 leaf"), alloc);
+                let view = read_record(bytes.as_slice()).expect("read x86 leaf");
+                assert!(view.is_x86_64());
+                assert_eq!((view.targets(), view.relocs(), view.words()), (2, 0, 0));
+                let expected = (why, PurityDetail::WeakOutside(name));
+                for grant in [
+                    StdPurityGrant::None,
+                    StdPurityGrant::StdEnvEnviron,
+                    StdPurityGrant::StdFdWrite,
+                    StdPurityGrant::StdLinuxTlsDtor,
+                ] {
+                    let error = check_record_purity_with_grant(bytes.as_slice(), grant).expect_err("impure x86 leaf");
+                    assert_eq!(error, expected, "{name} under {grant:?}");
+                    assert_eq!(format_purity_detail(error.1, alloc).as_str(), std::format!("weak extern `{name}`").as_str());
+                }
+
+                let mut datum = Datum::new_in(Place::ReadOnly, 8, alloc);
+                datum.bytes.extend_from_slice(&[0; 8]);
+                let _ = datum.weak_outside(name);
+                let mut data = Scratch::new();
+                datum.seal().expect("seal unreferenced weak target").encode(&mut (&mut *data, alloc));
+                assert_eq!(check_datum_purity_detail(&data), Err(expected));
             }
-            assert_eq!(check_record_purity(&build_record(tls_code.as_slice(), None)), Ok(()));
-
-            // `mrs x0, cntvct_el0` -> Clock
-            assert_eq!(check_record_purity(&build_record(&0xD53B_E040u32.to_le_bytes(), None)), Err(NotKept::Clock));
-            // `mrs x0, rndr` -> Foreign
-            assert_eq!(check_record_purity(&build_record(&0xD53B_2400u32.to_le_bytes(), None)), Err(NotKept::Foreign));
-            // `svc #0x80` -> Foreign
-            assert_eq!(check_record_purity(&build_record(&0xD400_1001u32.to_le_bytes(), None)), Err(NotKept::Foreign));
         }
     }
 
@@ -4039,23 +4283,19 @@ mod tests {
     fn check_record_purity_with_grant_allows_only_audited_std_symbols_and_names_foreign_offender() {
         let alloc = blaze_own::testing::heap().alloc();
         let ret = [0xc0, 0x03, 0x5f, 0xd6];
-        let build_record = |outside: &str| {
+        let build_record = |outside: &str| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&ret);
             let _ = rec.outside(outside);
             let sealed = blaze_tier::record::seal(rec).expect("seal bzcode10 record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            blaze_tier::record::encode(&sealed, &mut out);
-            out
+            blaze_tier::record::encoded(&sealed, alloc)
         };
-        let build_weak_record = |outside: &str| {
+        let build_weak_record = |outside: &str| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&ret);
             let _ = rec.weak_outside(outside);
             let sealed = blaze_tier::record::seal(rec).expect("seal weak bzcode10 record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            blaze_tier::record::encode(&sealed, &mut out);
-            out
+            blaze_tier::record::encoded(&sealed, alloc)
         };
 
         // 1. Pure memory/allocator/sync primitives are ALWAYS allowed without any grant.
@@ -4077,7 +4317,7 @@ mod tests {
         ] {
             let rec = build_record(sym);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::None),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::None),
                 Ok(()),
                 "pure runtime primitive `{sym}` must stay cacheable"
             );
@@ -4100,26 +4340,26 @@ mod tests {
         ] {
             let rec = build_record(sym);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::None),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::None),
                 Err((NotKept::Foreign, PurityDetail::Symbol(sym))),
                 "user/ungranted call to `{sym}` must be refused by exact symbol name"
             );
         }
         assert_eq!(
-            check_record_purity_detail(&build_record("clock_gettime")),
+            check_record_purity_detail(build_record("clock_gettime").as_slice()),
             Err((NotKept::Clock, PurityDetail::Symbol("clock_gettime"))),
         );
         assert_eq!(
-            check_record_purity_detail(&build_record("socket")),
+            check_record_purity_detail(build_record("socket").as_slice()),
             Err((NotKept::Network, PurityDetail::Symbol("socket"))),
         );
         assert_eq!(
-            check_record_purity_detail(&build_record("pthread_create")),
+            check_record_purity_detail(build_record("pthread_create").as_slice()),
             Err((NotKept::Threads, PurityDetail::Symbol("pthread_create"))),
         );
         let weak_rec = build_weak_record("getrandom");
         assert_eq!(
-            check_record_purity_detail(&weak_rec),
+            check_record_purity_detail(weak_rec.as_slice()),
             Err((NotKept::Untraced, PurityDetail::WeakOutside("getrandom"))),
         );
         assert_eq!(
@@ -4128,24 +4368,24 @@ mod tests {
         );
 
         // 3. `StdPurityGrant::StdEnvEnviron` permits ONLY `_NSGetEnviron`/`environ`, never `getenv`/`open`/`pcre2_compile_8`/`write`.
-        assert_eq!(check_record_purity_with_grant(&build_record("_NSGetEnviron"), StdPurityGrant::StdEnvEnviron), Ok(()));
-        assert_eq!(check_record_purity_with_grant(&build_record("environ"), StdPurityGrant::StdEnvEnviron), Ok(()));
+        assert_eq!(check_record_purity_with_grant(build_record("_NSGetEnviron").as_slice(), StdPurityGrant::StdEnvEnviron), Ok(()));
+        assert_eq!(check_record_purity_with_grant(build_record("environ").as_slice(), StdPurityGrant::StdEnvEnviron), Ok(()));
         for refused in ["getenv", "CCRandomGenerateBytes", "write", "open", "pcre2_compile_8"] {
             let rec = build_record(refused);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::StdEnvEnviron),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::StdEnvEnviron),
                 Err((NotKept::Foreign, PurityDetail::Symbol(refused))),
                 "StdEnvEnviron must never permit `{refused}`"
             );
         }
 
         // 4. `StdPurityGrant::StdFdWrite` permits ONLY `write`/`writev`, never `open`/`read`/`_NSGetEnviron`/`pcre2_compile_8`.
-        assert_eq!(check_record_purity_with_grant(&build_record("write"), StdPurityGrant::StdFdWrite), Ok(()));
-        assert_eq!(check_record_purity_with_grant(&build_record("writev"), StdPurityGrant::StdFdWrite), Ok(()));
+        assert_eq!(check_record_purity_with_grant(build_record("write").as_slice(), StdPurityGrant::StdFdWrite), Ok(()));
+        assert_eq!(check_record_purity_with_grant(build_record("writev").as_slice(), StdPurityGrant::StdFdWrite), Ok(()));
         for refused in ["open", "openat", "read", "_NSGetEnviron", "pcre2_compile_8"] {
             let rec = build_record(refused);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::StdFdWrite),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::StdFdWrite),
                 Err((NotKept::Foreign, PurityDetail::Symbol(refused))),
                 "StdFdWrite must never permit `{refused}`"
             );
@@ -4156,13 +4396,13 @@ mod tests {
         //    reject weak extern `__cxa_thread_atexit_impl`.
         let weak_tls_dtor = build_weak_record("__cxa_thread_atexit_impl");
         assert_eq!(
-            check_record_purity_with_grant(&weak_tls_dtor, StdPurityGrant::StdLinuxTlsDtor),
+            check_record_purity_with_grant(weak_tls_dtor.as_slice(), StdPurityGrant::StdLinuxTlsDtor),
             Ok(()),
             "StdLinuxTlsDtor must permit weak extern `__cxa_thread_atexit_impl`"
         );
         for other_grant in [StdPurityGrant::None, StdPurityGrant::StdEnvEnviron, StdPurityGrant::StdFdWrite] {
             assert_eq!(
-                check_record_purity_with_grant(&weak_tls_dtor, other_grant),
+                check_record_purity_with_grant(weak_tls_dtor.as_slice(), other_grant),
                 Err((NotKept::Untraced, PurityDetail::WeakOutside("__cxa_thread_atexit_impl"))),
                 "{other_grant:?} must still reject weak extern `__cxa_thread_atexit_impl`"
             );
@@ -4170,7 +4410,7 @@ mod tests {
         for refused_weak in ["getrandom", "memcpy", "blaze_poll_page", "__blaze_environ_walked"] {
             let rec = build_weak_record(refused_weak);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::StdLinuxTlsDtor),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::StdLinuxTlsDtor),
                 Err((NotKept::Untraced, PurityDetail::WeakOutside(refused_weak))),
                 "StdLinuxTlsDtor must never permit unrelated weak extern `{refused_weak}`"
             );
@@ -4178,7 +4418,7 @@ mod tests {
         for refused_strong in ["write", "environ", "open", "getenv", "pcre2_compile_8"] {
             let rec = build_record(refused_strong);
             assert_eq!(
-                check_record_purity_with_grant(&rec, StdPurityGrant::StdLinuxTlsDtor),
+                check_record_purity_with_grant(rec.as_slice(), StdPurityGrant::StdLinuxTlsDtor),
                 Err((NotKept::Foreign, PurityDetail::Symbol(refused_strong))),
                 "StdLinuxTlsDtor must never permit strong foreign symbol `{refused_strong}`"
             );
@@ -4247,6 +4487,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_an_absent_pass_slot_is_a_miss() {
+        use blaze_cas::plain::Settings;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_run::result::Passed;
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(FileName::new("store").expect("a store name"), &Settings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        let lent = bstd::test::expect_ok(open(Sim::new(42, Faults::default()), cfg, alloc));
+        let test = TestId([7; 32]);
+        let address = Address([1; 32]);
+        assert_eq!(bstd::test::expect_ok(read_pass(&lent, test, address)), None);
+        let bytes = bstd::test::expect_ok(Verdict::Pass(Passed::KEPT).encode(alloc));
+        let key = result_slot_key(address, Slot::Pass);
+        let _put = bstd::test::expect_ok(lent.put(&key, Namespace::LOCAL, TestRun::TAG, bytes.as_slice()));
+        assert_eq!(bstd::test::expect_ok(read_pass(&lent, test, address)), Some(Passed::KEPT));
+
+        let broken = Address([2; 32]);
+        let key = result_slot_key(broken, Slot::Pass);
+        let _put = bstd::test::expect_ok(lent.put(&key, Namespace::LOCAL, TestRun::TAG, b"bad"));
+        match read_pass(&lent, test, broken) {
+            Err(RunError::ResultRecord { test: id, slot: Slot::Pass, why: result::ResultError::Short { len: 3, .. } }) => assert_eq!(id, test),
+            other => panic!("expected a truncated pass record, got {other:?}"),
+        }
+
+        let unkept = Passed::canonical(Err(NotKept::Clock));
+        let rejected = bstd::test::expect_ok(Verdict::Pass(unkept).encode(alloc));
+        for (at, tag, payload) in [
+            (Address([3; 32]), TestIndex::TAG, bytes.as_slice()),
+            (Address([4; 32]), TestRun::TAG, rejected.as_slice()),
+        ] {
+            let key = result_slot_key(at, Slot::Pass);
+            let _put = bstd::test::expect_ok(lent.put(&key, Namespace::LOCAL, tag, payload));
+            match read_pass(&lent, test, at) {
+                Err(RunError::ResultMisfiled { test: id, slot: Slot::Pass }) => assert_eq!(id, test),
+                other => panic!("expected a misfiled pass, got {other:?}"),
+            }
+        }
+    }
+
     /// RULE 3 at the one verified-pairs reader (`read_verified`, behind `TestCache::load_verified`,
     /// `load_verified_by_id` and `VerifiedCache::load_split`): a pointer at a record that does
     /// not decode is refused (`CacheError::Corrupt`), never read as nothing verified. CONTROLS:
@@ -4302,7 +4584,7 @@ mod tests {
         assert_eq!(check_datum_purity(b"not a datum"), Err(NotKept::Untraced));
 
         let alloc = blaze_own::testing::heap().alloc();
-        let build_datum = |outside: Option<&str>| {
+        let build_datum = |outside: Option<&str>| with alloc = alloc {
             let mut d = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 8, alloc);
             d.bytes.extend_from_slice(&[0u8; 8]);
             if let Some(name) = outside {
@@ -4310,8 +4592,8 @@ mod tests {
                 d.words.push(blaze_code::record::Word { at: 0, target, addend: 0 });
             }
             let sealed = d.seal().expect("seal synthetic Datum");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            sealed.encode(&mut out);
+            let mut out = Scratch::new();
+            sealed.encode(&mut (&mut *out, alloc));
             out
         };
 
@@ -4326,7 +4608,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         // Pure `ret` (0xd65f03c0).
         let pure_code = 0xD65F_03C0u32.to_le_bytes();
-        let build_record = |name: &str, weak: bool| {
+        let build_record = |name: &str, weak: bool| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&pure_code);
             if weak {
@@ -4335,18 +4617,16 @@ mod tests {
                 let _ = rec.outside(name);
             }
             let sealed = blaze_tier::record::seal(rec).expect("seal synthetic bzcode10 record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            blaze_tier::record::encode(&sealed, &mut out);
-            out
+            blaze_tier::record::encoded(&sealed, alloc)
         };
-        let build_datum = |name: &str, weak: bool| {
+        let build_datum = |name: &str, weak: bool| with alloc = alloc {
             let mut d = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 8, alloc);
             d.bytes.extend_from_slice(&[0u8; 8]);
             let target = if weak { d.weak_outside(name) } else { d.outside(name) };
             d.words.push(blaze_code::record::Word { at: 0, target, addend: 0 });
             let sealed = d.seal().expect("seal synthetic Datum");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            sealed.encode(&mut out);
+            let mut out = Scratch::new();
+            sealed.encode(&mut (&mut *out, alloc));
             out
         };
 
@@ -4354,12 +4634,12 @@ mod tests {
         // but MUST be rejected as unkeyed (`NotKept::Untraced`) under `Space::WeakOutside`.
         for name in ["memcpy", "blaze_poll_page", "__cxa_thread_atexit_impl"] {
             assert_eq!(
-                check_record_purity(&build_record(name, false)),
+                check_record_purity(build_record(name, false).as_slice()),
                 Ok(()),
                 "control: strong allowlisted symbol {name} must stay cacheable in CodeRecord",
             );
             assert_eq!(
-                check_record_purity(&build_record(name, true)),
+                check_record_purity(build_record(name, true).as_slice()),
                 Err(NotKept::Untraced),
                 "weak allowlisted symbol {name} must be rejected as unkeyed in CodeRecord",
             );
@@ -4379,12 +4659,12 @@ mod tests {
         // across all Linux/macOS test runs (used via `extern_weak` in Linux `std` TLS destructors),
         // so both strong and weak references stay cacheable.
         assert_eq!(
-            check_record_purity(&build_record("__dso_handle", false)),
+            check_record_purity(build_record("__dso_handle", false).as_slice()),
             Ok(()),
             "strong __dso_handle must be cacheable in CodeRecord",
         );
         assert_eq!(
-            check_record_purity(&build_record("__dso_handle", true)),
+            check_record_purity(build_record("__dso_handle", true).as_slice()),
             Ok(()),
             "weak __dso_handle must be cacheable in CodeRecord",
         );
@@ -4477,7 +4757,7 @@ mod tests {
         use blaze_core::FileName;
         use blaze_core::sim::{Faults, Sim};
         use blaze_ladder::code_records::{CodeClass, CodeStore, entry_of};
-        use crate::code_store::HomeCodeStore;
+        use blaze_cli_store_ops::code_store::HomeCodeStore;
         use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
 
         let run_case = |pin_code: bool| -> (usize, usize, usize) {
@@ -4494,7 +4774,7 @@ mod tests {
             };
             let code_key = |tag: &'static str, n: u32| CodeKey(ContentId::of(tag, &n.to_le_bytes()));
             let payload = |n: u32| -> std::vec::Vec<u8> {
-                (0..1024).map(|i| ((n as usize).wrapping_mul(131).wrapping_add(i) & 0xff) as u8).collect()
+                (0..1024).map(|i| n.wrapping_mul(131).wrapping_add(i).to_le_bytes()[0]).collect()
             };
             let content_key = |bytes: &[u8]| CodeKey(ContentId::of("test gc code content", bytes));
 
@@ -4538,8 +4818,7 @@ mod tests {
                     id: suite_id,
                     suite_cert: [0x55; 32],
                     closed_crates_digest: [0x66; 32],
-                    head_bytes: None,
-                    postings_bytes: None,
+                    head: Head::EMPTY,
                     loaded_postings_key: None,
                     loaded_root_keys: with alloc = alloc { Scratch::new() },
                     fns: with alloc = alloc { Scratch::new() },
@@ -4563,7 +4842,7 @@ mod tests {
                 with alloc = alloc { closed_with_absent.push(([0xde; 32], [0xad; 32])); }
                 slot.verified_to_save = Some((closed_with_absent, ws_pairs));
                 let mut suites = with alloc = alloc { Scratch::new() };
-                with alloc = alloc { suites.push(slot); }
+                with alloc = alloc { suites.push(Some(slot)); }
                 let mut tc = TestCache {
                     lent: &lent,
                     checkout: CheckoutHash::DEFAULT,
@@ -4767,8 +5046,7 @@ mod tests {
                 id: suite,
                 suite_cert: [0x11; 32],
                 closed_crates_digest: [0x22; 32],
-                head_bytes: None,
-                postings_bytes: None,
+                head: Head::EMPTY,
                 loaded_postings_key: None,
                 loaded_root_keys: with alloc = alloc { Scratch::new() },
                 fns: with alloc = alloc { Scratch::new() },
@@ -4798,7 +5076,7 @@ mod tests {
                 });
             }
             let mut suites = with alloc = alloc { Scratch::new() };
-            with alloc = alloc { suites.push(slot); }
+            with alloc = alloc { suites.push(Some(slot)); }
             let mut cache = TestCache {
                 lent: &lent,
                 checkout,
@@ -4827,10 +5105,8 @@ mod tests {
         let lent2 = open_store(lent.into_store().into_driver(), 2);
         let Ok(Some(loaded_a)) = load_suite_state(&lent2, wt_a, suite, alloc) else { panic!("wt_a head missing") };
         let Ok(Some(loaded_b)) = load_suite_state(&lent2, wt_b, suite, alloc) else { panic!("wt_b head missing") };
-        let Ok(ha) = Head::open(loaded_a.head_bytes) else { panic!("open ha") };
-        let Ok(hb) = Head::open(loaded_b.head_bytes) else { panic!("open hb") };
-        assert_eq!(ha.row(test_id).map(|r| r.kept.micros), Some(123));
-        assert_eq!(hb.row(test_id).map(|r| r.kept.micros), Some(999_999));
+        assert_eq!(loaded_a.head.row(test_id).map(|r| r.kept.micros), Some(123));
+        assert_eq!(loaded_b.head.row(test_id).map(|r| r.kept.micros), Some(999_999));
         let Ok(Some(pass_lend)) = lent2.get(&slot_key) else { panic!("shared pass missing") };
         assert_eq!(pass_lend.bytes.len(), 16);
         assert_eq!(result::open(pass_lend.bytes), Ok(Verdict::Pass(Passed::KEPT)));
@@ -4891,7 +5167,7 @@ mod tests {
             expose_bins: false,
         };
         let digests = SuiteDigests { suite_cert: [0x11; 32], closed_crates_digest: [0x22; 32] };
-        let specs = [crate::test_drive::SuiteSpec { unit, builder, digests, grants_digest: grants_digest(None) }];
+        let specs = [crate::test_drive::SuiteSpec { unit, builder, digests: Some(digests), grants_digest: grants_digest(None) }];
         let cert = crate::start_list::Certificate::for_tests([0x11; 32]);
         let tools_digest = [0x33; 32];
         let checkout = CheckoutHash::of_path("/work/wt-reads");
@@ -5018,7 +5294,7 @@ mod tests {
         )
         .expect("open_with v2");
         assert_eq!(moved2.as_slice(), &[Ask::Read(r_file)], "only edited fixture file ask must move");
-        let mut affected = blaze_own::Vec::new_in(alloc);
+        let mut affected = blaze_run::guarded::GuardedVec::new_in(alloc);
         postings2[0].tests_of(Ask::Read(r_file), &mut affected);
         assert_eq!(affected.as_slice(), &[test_reader], "only reading test is affected by fixture edit");
         assert!(!bstd::test::expect_ok(cache2.look(SuiteId(0), test_reader)), "edited fixture misses BZTR cache");
@@ -5141,8 +5417,8 @@ mod tests {
         }
         struct CleanAns;
         impl Today for CleanAns {
-            fn out(&self, _name: Name) -> Option<ContentId> {
-                Some(ContentId([0x77; 32]))
+            fn out(&self, _name: Name) -> Result<Option<ContentId>, blaze_engine::last::LastError> {
+                Ok(Some(ContentId([0x77; 32])))
             }
             fn cell(&self, _name: Name, _cell: DriveCell) -> Option<ContentId> {
                 None
@@ -5242,13 +5518,13 @@ mod tests {
         let specs1 = [crate::test_drive::SuiteSpec {
             unit,
             builder,
-            digests: test_suite_digests(unit.key, &builder, &ids1, td),
+            digests: Some(test_suite_digests(unit.key, &builder, &ids1, td)),
             grants_digest: grants_digest(None),
         }];
         let specs2 = [crate::test_drive::SuiteSpec {
             unit,
             builder,
-            digests: test_suite_digests(unit.key, &builder, &ids2, td),
+            digests: Some(test_suite_digests(unit.key, &builder, &ids2, td)),
             grants_digest: grants_digest(None),
         }];
         let cert1 = crate::start_list::Certificate::for_tests([0xA1; 32]);
@@ -5423,7 +5699,9 @@ mod tests {
         }
         struct CleanAns;
         impl Today for CleanAns {
-            fn out(&self, _name: Name) -> Option<ContentId> { Some(ContentId([0x77; 32])) }
+            fn out(&self, _name: Name) -> Result<Option<ContentId>, blaze_engine::last::LastError> {
+                Ok(Some(ContentId([0x77; 32])))
+            }
             fn cell(&self, _name: Name, _cell: DriveCell) -> Option<ContentId> { None }
         }
         impl IdsAnswer for CleanAns {
@@ -5522,8 +5800,8 @@ mod tests {
             expose_bins: false,
         };
         let gd = grants_digest(None);
-        let specs1 = [crate::test_drive::SuiteSpec { unit, builder, digests: test_suite_digests(unit.key, &builder, &ids1, td), grants_digest: gd }];
-        let specs2 = [crate::test_drive::SuiteSpec { unit, builder, digests: test_suite_digests(unit.key, &builder, &ids2, td), grants_digest: gd }];
+        let specs1 = [crate::test_drive::SuiteSpec { unit, builder, digests: Some(test_suite_digests(unit.key, &builder, &ids1, td)), grants_digest: gd }];
+        let specs2 = [crate::test_drive::SuiteSpec { unit, builder, digests: Some(test_suite_digests(unit.key, &builder, &ids2, td)), grants_digest: gd }];
         let cert1 = crate::start_list::Certificate::for_tests([0xB1; 32]);
         let cert2 = crate::start_list::Certificate::for_tests([0xB2; 32]);
         let cert3 = crate::start_list::Certificate::for_tests([0xB3; 32]);
@@ -5662,7 +5940,7 @@ mod tests {
             expose_bins: true,
         };
         let digests = SuiteDigests { suite_cert: [0x41; 32], closed_crates_digest: [0x42; 32] };
-        let specs = [crate::test_drive::SuiteSpec { unit, builder, digests, grants_digest: grants_digest(None) }];
+        let specs = [crate::test_drive::SuiteSpec { unit, builder, digests: Some(digests), grants_digest: grants_digest(None) }];
         let cert = crate::start_list::Certificate::for_tests([0x41; 32]);
         let td = [0x43; 32];
         let checkout = CheckoutHash::of_path("/work/wt-bin");
@@ -5731,6 +6009,16 @@ mod tests {
         };
         assert_eq!(addr_rev, addr_v1);
         assert!(at_rev.pass.is_some(), "reverted WorkspaceBin must hit preserved v1 BZTR pass");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn execution_digest_covers_grants_and_both_host_queries() {
+        let grants = grants_digest(None);
+        let base = execution_digest(grants, 4096, 8);
+        assert_ne!(base, execution_digest(grants, 16384, 8));
+        assert_ne!(base, execution_digest(grants, 4096, 4));
+        assert_ne!(base, execution_digest(grants_digest(Some("net:tcp")), 4096, 8));
     }
 
     #[test]
@@ -5824,8 +6112,8 @@ mod tests {
         let lent1 = open_store(Sim::new(303, Faults::default()), 1, 1);
 
         let digests = SuiteDigests { suite_cert: [0x51; 32], closed_crates_digest: [0x52; 32] };
-        let specs_none = [crate::test_drive::SuiteSpec { unit, builder, digests, grants_digest: g_none }];
-        let specs_net = [crate::test_drive::SuiteSpec { unit, builder, digests, grants_digest: g_net }];
+        let specs_none = [crate::test_drive::SuiteSpec { unit, builder, digests: Some(digests), grants_digest: g_none }];
+        let specs_net = [crate::test_drive::SuiteSpec { unit, builder, digests: Some(digests), grants_digest: g_net }];
         let cert = crate::start_list::Certificate::for_tests([0x51; 32]);
         let td = [0x53; 32];
         let checkout = CheckoutHash::of_path("/work/wt-grants");

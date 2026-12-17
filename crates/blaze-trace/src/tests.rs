@@ -18,6 +18,22 @@ type Heap = blaze_own::SharedAlloc<'static>;
 type Kept = capture::Kept<Heap>;
 type Captured = capture::Captured<Heap>;
 
+#[track_caller]
+pub(crate) fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected error {error:?}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn some<T>(option: Option<T>) -> T {
+    match option {
+        Some(value) => value,
+        None => panic!("missing expected value"),
+    }
+}
+
 fn heap() -> Heap {
     blaze_own::testing::heap().shared()
 }
@@ -35,15 +51,14 @@ fn text(it: &str) -> Kept {
 /// Whether two kept values hold the same thing. `Kept`'s derived `PartialEq` asks its allocator
 /// to be `PartialEq` too, and `SharedAlloc` is not, so the tests compare the contents.
 fn same(a: &Kept, b: &Kept) -> bool {
-    match (a, b) {
-        (Kept::I64(a), Kept::I64(b)) => a == b,
-        (Kept::U64(a), Kept::U64(b)) => a == b,
-        (Kept::F64(a), Kept::F64(b)) => a.to_bits() == b.to_bits(),
-        (Kept::Bool(a), Kept::Bool(b)) => a == b,
-        (Kept::I128(a), Kept::I128(b)) => a == b,
-        (Kept::U128(a), Kept::U128(b)) => a == b,
-        (Kept::Text(a), Kept::Text(b)) => a.as_str() == b.as_str(),
-        _ => false,
+    match a {
+        Kept::I64(a) => matches!(b, Kept::I64(b) if a == b),
+        Kept::U64(a) => matches!(b, Kept::U64(b) if a == b),
+        Kept::F64(a) => matches!(b, Kept::F64(b) if a.to_bits() == b.to_bits()),
+        Kept::Bool(a) => matches!(b, Kept::Bool(b) if a == b),
+        Kept::I128(a) => matches!(b, Kept::I128(b) if a == b),
+        Kept::U128(a) => matches!(b, Kept::U128(b) if a == b),
+        Kept::Text(a) => matches!(b, Kept::Text(b) if a.as_str() == b.as_str()),
     }
 }
 
@@ -96,7 +111,7 @@ fn spans_nest_as_the_thread_entered_them() {
     let capture = capture();
     crate::with_thread_sink(capture, nest);
     let records = capture.records();
-    nested(&records).unwrap();
+    ok(nested(&records));
     let id = |name: &str| records.iter().find(|it| it.name == name).map(|it| it.id);
     let parent_of_event = |message: &str| {
         records
@@ -104,9 +119,9 @@ fn spans_nest_as_the_thread_entered_them() {
             .find(|it| it.event && it.field("message").and_then(|kept| kept.text()) == Some(message))
             .and_then(|it| it.parent)
     };
-    assert_eq!(records.iter().find(|it| it.name == "outer").unwrap().parent, None);
-    assert_eq!(records.iter().find(|it| it.name == "inner").unwrap().parent, id("outer"));
-    assert_eq!(records.iter().find(|it| it.name == "root").unwrap().parent, None, "parent: None");
+    assert_eq!(some(records.iter().find(|it| it.name == "outer")).parent, None);
+    assert_eq!(some(records.iter().find(|it| it.name == "inner")).parent, id("outer"));
+    assert_eq!(some(records.iter().find(|it| it.name == "root")).parent, None, "parent: None");
     assert_eq!(parent_of_event("in outer"), id("outer"));
     assert_eq!(parent_of_event("in inner"), id("inner"));
     assert_eq!(parent_of_event("after inner"), id("outer"), "left `inner` as its guard dropped");
@@ -119,6 +134,7 @@ struct NeverLeaves(Capture<Counter, Heap>);
 
 impl Sink for NeverLeaves {
     fn enabled(&self, meta: &'static Metadata<'static>) -> bool {
+        assert!(crate::enabled(meta).is_none(), "a filter must not re-enter itself");
         self.0.enabled(meta)
     }
 
@@ -194,7 +210,7 @@ fn every_field_is_given_as_written() {
         crate::warn!(target: "blaze", step = 2u64, "made {} of {krate}", 3);
         crate::debug!(?list);
     });
-    let span = capture.named("fields").unwrap();
+    let span = some(capture.named("fields"));
     assert_fields(
         &span.fields,
         &[
@@ -245,14 +261,12 @@ fn on_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> std::
 fn no_sink_evaluates_no_field() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     // Nothing in this test binary installs an entry sink.
-    on_thread(|| {
+    ok(on_thread(|| {
         assert!(crate::current().is_none());
         assert!(counted_sites(&COUNT), "no sink: no span");
         assert!(crate::with_thread_sink(&Off, || counted_sites(&COUNT)), "a sink that wants nothing: no span");
         assert_eq!(COUNT.load(Ordering::Relaxed), 0, "no field was evaluated");
-    })
-    .join()
-    .unwrap();
+    }).join());
 }
 
 /// The control of [`no_sink_evaluates_no_field`]: with a sink that wants the sites, each of
@@ -261,18 +275,17 @@ fn no_sink_evaluates_no_field() {
 fn the_oracle_catches_fields_evaluated_for_a_sink() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let capture = capture();
-    on_thread(move || {
+    ok(on_thread(move || {
         assert!(!crate::with_thread_sink(capture, || counted_sites(&COUNT)));
         assert_eq!(COUNT.load(Ordering::Relaxed), 4);
-    })
-    .join()
-    .unwrap();
+    }).join());
 }
 
 /// A level's name in any case or its number reads back; `TRACE` is compiled in exactly when
 /// debug assertions are on.
 #[test]
 fn levels_read_and_order_as_written() {
+    assert!(!Level::compiled(Level::NONE));
     assert_eq!("info".parse(), Ok(Level::INFO));
     assert_eq!("DEBUG".parse(), Ok(Level::DEBUG));
     assert_eq!("1".parse(), Ok(Level::ERROR));
@@ -280,6 +293,28 @@ fn levels_read_and_order_as_written() {
     assert!(Level::TRACE > Level::DEBUG && Level::WARN < Level::INFO && Level::ERROR < Level::WARN);
     assert_eq!(Level::compiled(Level::TRACE), cfg!(debug_assertions));
     assert!(Level::compiled(Level::DEBUG));
+}
+
+#[test]
+fn capture_filter_skips_parent_and_field_evaluation() {
+    let cap: &'static Capture<Counter, Heap> = blaze_own::Box::leak_static(blaze_own::Box::new_in(
+        Capture::at(Counter::new(), Level::WARN, heap()),
+        heap(),
+    ));
+    let count = AtomicU64::new(0);
+    crate::with_thread_sink(cap, || {
+        crate::info!(parent: Id::from_u64(evaluated(&count)), value = evaluated(&count));
+        let span = crate::warn_span!("kept");
+        let meta = some(span.metadata());
+        assert!(crate::enabled(meta).is_some());
+        {
+            let _guard = record::Callback::begin();
+            assert!(crate::enabled(meta).is_none());
+        }
+        assert!(crate::enabled(meta).is_some());
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert_eq!(cap.records().len(), 1);
 }
 
 /// The only target the rings record in these tests, so the sink tests beside them are not
@@ -304,11 +339,19 @@ fn edges_nest(entries: &[record::Entry]) -> Result<(), String> {
                 }
                 open.push((span, depth, tick));
             }
-            record::Entry::Exit { depth, tick, span, .. } => match open.pop() {
-                Some((inner, at, began)) if inner == span && at == depth && began < tick => {}
-                other => return Err(format!("span {span} left at depth {depth} where the innermost is {other:?}")),
-            },
-            _ => {}
+            record::Entry::Exit { depth, tick, span, .. } => {
+                let top = open.pop();
+                if !matches!(top, Some((inner, at, began)) if inner == span && at == depth && began < tick) {
+                    return Err(format!("span {span} left at depth {depth} where the innermost is {top:?}"));
+                }
+            }
+            record::Entry::Open { .. }
+            | record::Entry::Event { .. }
+            | record::Entry::Record { .. }
+            | record::Entry::Field { .. }
+            | record::Entry::Text { .. }
+            | record::Entry::Cpu { .. }
+            | record::Entry::Unknown { .. } => {}
         }
     }
     match open.is_empty() {
@@ -322,64 +365,52 @@ fn edges_nest(entries: &[record::Entry]) -> Result<(), String> {
 #[test]
 fn the_rings_hold_each_edge_and_field_as_written() {
     let rings: &'static record::Rings =
-        blaze_own::Box::leak_static(blaze_own::Box::new_in(record::Rings::new_in(8, 256, heap()).unwrap(), heap()));
-    crate::install_rings(crate::RingConfig {
+        blaze_own::Box::leak_static(blaze_own::Box::new_in(ok(record::Rings::new_in(8, 256, heap())), heap()));
+    ok(crate::install_rings(crate::RingConfig {
         rings,
         wants: |meta| meta.target() == RING_TARGET,
         clock: record::Clock::Sim(ring_clock),
         limits: crate::TraceLimits::SHIPPED,
-    })
-    .unwrap();
-    on_thread(move || {
-        let outer = crate::info_span!(target: RING_TARGET, "outer").entered();
+    }));
+    ok(on_thread(move || {
+        let outer = crate::info_span!(target: RING_TARGET, "outer");
+        let clone = outer.clone();
+        let outer = outer.entered();
+        assert_eq!(clone.id(), outer.id(), "cloning before first enter must preserve identity");
         {
             let _inner = crate::info_span!(target: RING_TARGET, "inner", n = 7u64, name = %"a text").entered();
         }
-        let first = outer.id().unwrap().into_u64();
+        let first = some(outer.id()).into_u64();
         drop(outer);
-        let (lane, from) = record::span_parts(first).unwrap();
+        let (lane, from) = some(record::span_parts(first));
         let mut entries = Vec::new();
-        rings
+        ok(rings
             .drain::<{ record::WORDS }>(crate::ring::Lane(lane), from, |got| match got {
-                // An enter naming span 0 opened its span: the span's id is the entry's own.
-                crate::ring::Got::Entry { n, words } => entries.push(match record::decode(words) {
-                    record::Entry::Enter { site, depth, tick, span: 0 } => {
-                        record::Entry::Enter { site, depth, tick, span: record::span_id(lane, n) }
-                    }
-                    other => other,
-                }),
+                crate::ring::Got::Entry { words, .. } => entries.push(record::decode(words)),
                 crate::ring::Got::Lost { from, count } => panic!("entries {from}..+{count} lost in a ring of 256"),
-            })
-            .unwrap();
-        edges_nest(&entries).unwrap();
-        let names: Vec<&str> = entries
-            .iter()
-            .filter_map(|it| match *it {
-                record::Entry::Enter { site, .. } => record::site(site).map(Metadata::name),
-                _ => None,
-            })
-            .collect();
+            }));
+        ok(edges_nest(&entries));
+        assert!(matches!(entries[0], record::Entry::Open { .. }));
+        assert!(matches!(entries[1], record::Entry::Enter { span, .. } if span == first));
+        let mut names = Vec::new();
+        let mut fields = Vec::new();
+        let mut text = Vec::new();
+        for entry in &entries {
+            match *entry {
+                record::Entry::Enter { site, .. } => names.push(some(record::site(site)).name()),
+                record::Entry::Field { value, .. } => fields.push(value),
+                record::Entry::Text { len, bytes } => text.extend_from_slice(&bytes[..usize::from(len)]),
+                record::Entry::Open { .. } | record::Entry::Exit { .. } => {}
+                record::Entry::Event { .. }
+                | record::Entry::Record { .. }
+                | record::Entry::Cpu { .. }
+                | record::Entry::Unknown { .. } => panic!("unexpected ring entry {entry:?}"),
+            }
+        }
         assert_eq!(names, ["outer", "inner"]);
-        let fields: Vec<record::Raw> = entries
-            .iter()
-            .filter_map(|it| match *it {
-                record::Entry::Field { value, .. } => Some(value),
-                _ => None,
-            })
-            .collect();
         assert_eq!(fields, [record::Raw::U64(7), record::Raw::Text { kept: 6, cut: 0 }]);
-        let text: Vec<u8> = entries
-            .iter()
-            .filter_map(|it| match *it {
-                record::Entry::Text { len, bytes } => Some(bytes[..usize::from(len)].to_vec()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
         assert_eq!(text, b"a text");
-    })
-    .join()
-    .unwrap();
+    }).join());
 }
 
 /// The control of [`edges_nest`]: entries whose spans are left in the wrong order, or never,
@@ -398,6 +429,43 @@ fn the_oracle_catches_edges_left_out_of_order() {
     assert!(edges_nest(&[crossed[0], Exit { site: 1, depth: 0, tick: 5, span: 10 }]).is_ok());
 }
 
+#[test]
+fn updates_follow_the_handle_across_threads() {
+    let cap = capture();
+    let span = crate::with_thread_sink(cap, || crate::info_span!("handoff", field = Empty));
+    let other = span.clone();
+    ok(on_thread(move || {
+        other.record("field", 1u64);
+    }).join());
+    assert!(some(cap.named("handoff")).end.is_none());
+    span.record("field", 2u64);
+    drop(span);
+    let kept = some(cap.named("handoff"));
+    assert_fields(&kept.fields, &[("field", Kept::U64(2))], "last writer wins");
+    assert!(kept.end.is_some());
+}
+
+#[test]
+fn recursive_formatting_is_bounded_and_reports_failure() {
+    struct Broken;
+    impl core::fmt::Debug for Broken {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            crate::info!("nested");
+            f.write_str("partial")?;
+            Err(core::fmt::Error)
+        }
+    }
+    let cap = capture();
+    crate::with_thread_sink(cap, || {
+        crate::info!(bad = ?Broken);
+        crate::info!("after");
+    });
+    let records = cap.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(some(records[0].field("bad")).text(), Some("partial<format error>"));
+    assert_eq!(some(records[1].field("message")).text(), Some("after"));
+}
+
 /// Multi-threaded lock-free capture test: 8 concurrent threads open, enter, record, clone,
 /// and close nested spans + events across multiple chunks (`> CHUNK_CAP`), verifying zero lost
 /// records, exact nesting, field updates, enter counts, and clean teardown.
@@ -410,30 +478,34 @@ fn per_thread_lock_free_buffers_merge_concurrent_threads_without_loss() {
     let cap: &'static Capture<Counter, blaze_own::SharedAlloc<'static>> =
         blaze_own::Box::leak_static(blaze_own::Box::new_in(Capture::new(Counter::new(), alloc), alloc));
 
-    let mut handles = blaze_own::Vec::with_capacity_in(THREADS, alloc);
+    use blaze_own::{DropWith, LinearGuard, cap::Vec as Handles};
+    let cx = alloc.local();
+    let storage = with alloc = cx { Handles::with_capacity(THREADS) };
+    let mut handles = LinearGuard::new(storage, |v: Handles<std::thread::JoinHandle<()>>| v.drop_with(cx));
     for tid in 0..THREADS {
-        handles.push(on_thread(move || {
+        let handle = on_thread(move || {
             crate::with_thread_sink(cap, || {
                 for iter in 0..ITERS {
                     let outer = crate::info_span!(
                         "worker_outer",
-                        tid = tid as u64,
-                        iter = iter as u64,
+                        tid = tid,
+                        iter = iter,
                         later = crate::field::Empty
                     );
                     let _g1 = outer.enter();
-                    outer.record("later", (tid * 1000 + iter) as u64);
+                    outer.record("later", tid * 1000 + iter);
                     {
-                        let inner = crate::info_span!("worker_inner", iter = iter as u64).entered();
+                        let inner = crate::info_span!("worker_inner", iter = iter).entered();
                         crate::info!("inside");
-                        let _cloned = inner.clone();
+                        let _cloned = inner.span.clone();
                     }
                 }
             });
-        }));
+        });
+        with alloc = cx { handles.push(handle) };
     }
-    for h in handles {
-        h.join().expect("trace worker");
+    while let Some(h) = handles.pop() {
+        ok(h.join());
     }
 
     let records = cap.records();

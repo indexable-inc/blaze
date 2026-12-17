@@ -134,6 +134,14 @@ fn site() -> CallSite {
     CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) }
 }
 
+fn token_place(start: usize, end: usize, token: usize) -> (u32, u32, u32) {
+    (
+        u32::try_from(start).expect("token start"),
+        u32::try_from(end).expect("token end"),
+        u32::try_from(token).expect("token index"),
+    )
+}
+
 /// `m!()` of `macro_rules! m { () => { b!{ (Hidden) } } }` defined in [`DEP_KEY`]: its
 /// expansion rendered as `expand_decls` renders it, its tokens sealed with the call's key, and
 /// the nested call's input as [`ExpansionTokens::input`] cuts it (with that key and the
@@ -155,7 +163,7 @@ fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, GuardedS
         &expansion.tokens,
         Some(USER_KEY),
         |at| expansion.hygiene(at).mark.map(|mark| mark.site.krate),
-        &mut |token, start, end, _| places.push((start as u32, end as u32, token as u32)),
+        &mut |token, start, end, _| places.push(token_place(start, end, token)),
         Some(&mut words),
         None,
         alloc,
@@ -291,7 +299,7 @@ fn nested_input_indexes_follow_the_rendered_negative_literal_and_dollar_punctuat
         &stream, Some(USER_KEY), |_| Some(DEP_KEY),
         &mut |at, start, end, krate| {
             assert!(krate.is_none());
-            places.push((start as u32, end as u32, at as u32));
+            places.push(token_place(start, end, at));
         },
         Some(&mut words), None, alloc,
     ).expect("the stream renders");
@@ -335,7 +343,7 @@ fn outline_tokens_matches_outline_across_all_editions_and_keywords() {
     let cases = [
         (
             "edition_keywords_and_raw_idents",
-            "#![allow(dead_code)]
+            "#![warn(dead_code)]
             /// outer doc
             #[cfg(all())]
             pub(crate) struct S<'a> { pub f: &'a u8, pub r#match: u32, pub r#union: u32, pub r#async: u32 }
@@ -482,8 +490,8 @@ fn outline_tokens_matches_outline_for_literals_and_macro_idioms() {
         check_recorded_oracle(&stream, edition, true, "strings_and_numbers");
     }
 
-    // C-strings: recorded in E2021+/E2024; `needs_lex` in E2015/E2018 (where `c"..."` splits).
-    let cstr_stream = lex(r##"pub const C1: &core::ffi::CStr = c"hello\x41"; pub const C2: &core::ffi::CStr = cr#"raw c"#;"##, Edition::E2021, heap())
+    // C-strings: recorded in E2021+/E2024; `needs_lex` in E2015/E2018 (where the prefix splits from the string).
+    let cstr_stream = lex("pub const C1: &core::ffi::CStr = c\"hello\\x41\"; pub const C2: &core::ffi::CStr = cr#\"raw c\"#;", Edition::E2021, heap())
         .expect("cstr lexes in E2021");
     for edition in ALL_EDITIONS {
         let expect_recorded = matches!(edition, Edition::E2021 | Edition::E2024);

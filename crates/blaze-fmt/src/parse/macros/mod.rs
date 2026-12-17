@@ -1,10 +1,10 @@
 // Follows `src/tools/rustfmt/src/parse/macros/mod.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use crate::ast;
-use crate::ast::token::{Delimiter, NonterminalKind, NtExprKind::*, NtPatKind::*, TokenKind};
+use crate::ast::token::{Delimiter, NonterminalKind, NtExprKind::Expr, NtPatKind::PatParam, TokenKind};
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{AllowConstBlockItems, ForceCollect, Parser, exp};
-use crate::span::symbol;
+use crate::parse::stream::{Exp, AllowConstBlockItems, ForceCollect, Parser};
+use crate::span::{BytePos, Pos, symbol};
 
 use crate::macros::MacroArg;
 use crate::rewrite::RewriteContext;
@@ -19,13 +19,20 @@ enum CfgMacro {
     Select,
 }
 
+fn cfg_parse_failure(name: &str, payload: Box<dyn core::any::Any + Send>) -> String {
+    let reason = payload.downcast_ref::<String>().map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload");
+    format!("failed to parse {name}: {reason}")
+}
+
 /// Collect module declarations in one cfg_if! or cfg_select! branch.
 fn parse_cfg_block(
     parser: &mut Parser<'_>,
     items: &mut Vec<ast::Item>,
     kind: CfgMacro,
 ) -> Result<(), &'static str> {
-    if !parser.eat(exp!(OpenBrace)) {
+    if !parser.eat(Exp::Tok(TokenKind::OpenBrace)) {
         return Err("Expected an opening brace");
     }
     let mode = match kind {
@@ -39,8 +46,7 @@ fn parse_cfg_block(
                     items.push(*item);
                 }
             }
-            Ok(None) if matches!(kind, CfgMacro::Select) => parser.bump(),
-            Ok(None) => continue,
+            Ok(None) => return Err("Expected an item before the closing brace"),
             Err(err) => {
                 err.cancel();
                 return Err(match kind {
@@ -54,44 +60,49 @@ fn parse_cfg_block(
             }
         }
     }
-    if !parser.eat(exp!(CloseBrace)) {
+    if !parser.eat(Exp::Tok(TokenKind::CloseBrace)) {
         return Err("Expected a closing brace");
     }
     Ok(())
 }
 
 fn parse_macro_arg(parser: &mut Parser<'_>) -> Option<MacroArg> {
-    macro_rules! parse_macro_arg {
-        ($nt_kind:expr, $method:ident($($arg:expr),*), $value:ident => $wrap:expr) => {
-            if Parser::nonterminal_may_begin_with($nt_kind, &parser.token)
-                || matches!(parser.token.kind, TokenKind::DocComment(..))
-            {
-                let mut trial = (*parser).clone();
-                match trial.$method($($arg),*) {
-                    Ok($value) => {
-                        *parser = trial;
-                        return Some($wrap);
-                    }
-                    Err(e) => e.cancel(),
-                }
+    fn attempt<'a, T>(
+        parser: &mut Parser<'a>,
+        kind: NonterminalKind,
+        parse: impl FnOnce(&mut Parser<'a>) -> crate::parse::stream::PResult<T>,
+    ) -> Option<T> {
+        if !Parser::nonterminal_may_begin_with(kind, &parser.token)
+            && !matches!(parser.token.kind, TokenKind::DocComment(..))
+        {
+            return None;
+        }
+        let mut trial = (*parser).clone();
+        match parse(&mut trial) {
+            Ok(value) => {
+                *parser = trial;
+                Some(value)
             }
-        };
+            Err(err) => {
+                err.cancel();
+                None
+            }
+        }
     }
 
-    parse_macro_arg!(NonterminalKind::Expr(Expr), parse_expr(), x => MacroArg::Expr(x));
-    parse_macro_arg!(NonterminalKind::Ty, parse_ty(), x => MacroArg::Ty(x));
-    parse_macro_arg!(
-        NonterminalKind::Pat(PatParam { inferred: false }),
-        parse_pat_no_top_alt(None, None),
-        x => MacroArg::Pat(Box::new(x))
-    );
-    parse_macro_arg!(
-        NonterminalKind::Item,
-        parse_item(ForceCollect::No, AllowConstBlockItems::Yes),
-        x => MacroArg::Item(x?)
-    );
-
-    None
+    if let Some(expr) = attempt(parser, NonterminalKind::Expr(Expr), Parser::parse_expr) {
+        return Some(MacroArg::Expr(expr));
+    }
+    if let Some(ty) = attempt(parser, NonterminalKind::Ty, Parser::parse_ty) {
+        return Some(MacroArg::Ty(ty));
+    }
+    let pat = NonterminalKind::Pat(PatParam { inferred: false });
+    if let Some(pat) = attempt(parser, pat, |p| p.parse_pat_no_top_alt(None, None)) {
+        return Some(MacroArg::Pat(Box::new(pat)));
+    }
+    attempt(parser, NonterminalKind::Item, |p| {
+        p.parse_item(ForceCollect::No, AllowConstBlockItems::Yes)
+    })?.map(MacroArg::Item)
 }
 
 pub(crate) struct ParsedMacroArgs {
@@ -104,10 +115,12 @@ fn check_keyword<'a, 'b: 'a>(parser: &'a mut Parser<'b>) -> Option<MacroArg> {
     if parser.token.is_reserved_ident()
         && parser.look_ahead(1, |t| *t == TokenKind::Eof || *t == TokenKind::Comma)
     {
-        let keyword = parser.token.ident().unwrap().0.name;
+        let (ident, ast::token::IdentKind::Normal) = parser.token.ident()? else {
+            return None;
+        };
         parser.bump();
         Some(MacroArg::Keyword(
-            symbol::Ident::with_dummy_span(keyword),
+            symbol::Ident::with_dummy_span(ident.name),
             parser.prev_token.span,
         ))
     } else {
@@ -130,31 +143,31 @@ pub(crate) fn parse_macro_args(
         loop {
             args.push(check_keyword(&mut parser).or_else(|| parse_macro_arg(&mut parser))?);
 
-            match parser.token.kind {
-                TokenKind::Eof => break,
-                TokenKind::Comma => (),
-                TokenKind::Semi => {
-                    // Try to parse `vec![expr; expr]`
-                    if !forced_bracket {
-                        return None;
-                    }
-                    parser.bump();
-                    if parser.token.kind == TokenKind::Eof {
-                        return None;
-                    }
-                    args.push(parse_macro_arg(&mut parser)?);
-                    parser.bump();
-                    if parser.token != TokenKind::Eof || args.len() != 2 {
-                        return None;
-                    }
-                    vec_with_semi = true;
-                    break;
-                }
-                _ if args.last().map_or(false, MacroArg::is_item) => continue,
-                _ => return None,
+            if parser.token.kind == TokenKind::Eof {
+                break;
             }
-
-            parser.bump();
+            if parser.eat(Exp::Tok(TokenKind::Semi)) {
+                if !forced_bracket || !matches!(args.as_slice(), [MacroArg::Expr(_)]) {
+                    return None;
+                }
+                let count = parser.parse_expr().map_err(|e| e.cancel()).ok()?;
+                if parser.token.kind != TokenKind::Eof {
+                    return None;
+                }
+                args.push(MacroArg::Expr(count));
+                vec_with_semi = true;
+                break;
+            }
+            if args.last().is_some_and(MacroArg::is_item) {
+                // The item visitor emits no separators.
+                if parser.token.kind == TokenKind::Comma {
+                    return None;
+                }
+                continue;
+            }
+            if !parser.eat(Exp::Tok(TokenKind::Comma)) {
+                return None;
+            }
 
             if parser.token == TokenKind::Eof {
                 trailing_comma = true;
@@ -163,6 +176,12 @@ pub(crate) fn parse_macro_args(
         }
     }
 
+    if vec_with_semi || args.iter().any(MacroArg::is_item) {
+        if !vec_with_semi && !args.iter().all(MacroArg::is_item) {
+            return None;
+        }
+        check_macro_trivia(context, tokens, vec_with_semi)?;
+    }
     Some(ParsedMacroArgs {
         vec_with_semi,
         trailing_comma,
@@ -170,10 +189,52 @@ pub(crate) fn parse_macro_args(
     })
 }
 
+/// These rewrites rebuild the invocation without copying its surrounding
+/// trivia. The token stream excludes comments, including at either edge.
+fn check_macro_trivia(
+    context: &RewriteContext<'_>,
+    tokens: &TokenStream,
+    check_body: bool,
+) -> Option<()> {
+    fn before_gap(text: &str) -> Option<&str> {
+        let before = text.trim_end();
+        // A line comment can end in a fake opener or bang.
+        if text.get(before.len()..)?.contains('\n') && before.rsplit('\n').next()?.contains("//") {
+            return None;
+        }
+        Some(before)
+    }
+    let first = tokens.get(0)?.span();
+    let last = tokens.get(tokens.len() - 1)?.span();
+    let file = context.psess.span_to_file_contents(first);
+    let src = file.src.as_ref()?;
+    let lo = BytePos(first.lo().0.checked_sub(file.start_pos.0)?).to_usize();
+    let hi = BytePos(last.hi().0.checked_sub(file.start_pos.0)?).to_usize();
+    let before = before_gap(src.get(..lo)?)?;
+    let after = src.get(hi..)?.trim_start();
+    if !before.ends_with(['(', '[', '{']) || !after.starts_with([')', ']', '}']) {
+        return None;
+    }
+    let bang = before_gap(before.get(..before.len() - 1)?)?;
+    let name = before_gap(bang.strip_suffix('!')?)?;
+    // The item visitor copies trivia between items and formats doc attributes.
+    if name.ends_with('/') || (check_body && crate::comment::contains_comment(src.get(lo..hi)?)) {
+        return None;
+    }
+    Some(())
+}
+
 pub(crate) fn parse_expr(
     context: &RewriteContext<'_>,
     tokens: &TokenStream,
 ) -> Option<Box<ast::Expr>> {
+    check_macro_trivia(context, tokens, true)?;
     let mut parser = Parser::new(context.psess, tokens);
-    parser.parse_expr().ok()
+    let expr = parser.parse_expr().map_err(|e| e.cancel()).ok()?;
+    // try!(expr,) is valid, but converting just a prefix would erase tokens.
+    parser.eat(Exp::Tok(TokenKind::Comma));
+    if parser.token.kind != TokenKind::Eof {
+        return None;
+    }
+    Some(expr)
 }

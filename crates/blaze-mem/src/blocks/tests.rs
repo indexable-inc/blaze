@@ -2,20 +2,28 @@ use std::cell::Cell;
 
 use blaze_sim::{Config, Tape};
 
-use super::*;
+#[cfg(target_os = "linux")]
+use core::ptr::NonNull;
+
+use super::{
+    AT_ONCE, Class, Fill, KEEP, Kept, LARGEST, MAX_ALIGN, MIN_SHIFT, MemError, Owned, SMALLEST,
+    STEPS, Slice, TRIM_FUEL, Tag, class_align, class_of, class_size, snapshot, take,
+};
+use crate::{ok, some};
 
 /// A class of its own, so what a test takes and gives is not shared with tests running at once.
 fn own_class(size: usize, space: usize) -> &'static Class {
-    Box::leak(Box::new(Class::new(size, space, None, Tag::Chunks).expect("a test's class")))
+    Box::leak(Box::new(ok(Class::new(size, space, None, Tag::Chunks))))
 }
 
 fn bytes_of(block: &Owned) -> &[u8] {
-    // SAFETY: the block is committed for its whole length and this test's alone while it lives.
+    // SAFETY: tests read committed blocks only after a full fill, a zeroed take, or
+    // a fresh carve or warm recycle in a private byte-only class. The borrow excludes fill.
     unsafe { std::slice::from_raw_parts(block.as_ptr().as_ptr(), block.len()) }
 }
 
-fn fill(block: &Owned, byte: u8) {
-    // SAFETY: as in `bytes_of`, and no shared borrow of it is live.
+fn fill(block: &mut Owned, byte: u8) {
+    // SAFETY: the full block is committed, and the exclusive borrow excludes readers.
     unsafe { block.as_ptr().write_bytes(byte, block.len()) };
 }
 
@@ -39,23 +47,22 @@ fn live_blocks(tape: &Tape) {
         let bytes = tape.int_in(0..=1usize << 16, "bytes");
         let align = 1usize << tape.int_in(0..=MAX_ALIGN.trailing_zeros(), "align shift");
         let zeroed = tape.bool("zeroed");
-        let block = take(bytes, align, if zeroed { Fill::Zeroed } else { Fill::Any }, Tag::Other)
-            .expect("a block");
+        let mut block = ok(take(bytes, align, if zeroed { Fill::Zeroed } else { Fill::Any }, Tag::Other));
         assert!(block.len() >= bytes && block.len() >= SMALLEST);
-        assert_eq!(block.as_ptr().as_ptr() as usize % align, 0, "aligned to {align}");
+        assert_eq!(block.as_ptr().as_ptr().addr() % align, 0, "aligned to {align}");
         if zeroed {
             assert!(bytes_of(&block).iter().all(|&byte| byte == 0), "a zeroed block of {bytes}");
         }
-        let start = block.as_ptr().as_ptr() as usize;
+        let start = block.as_ptr().as_ptr().addr();
         for (other, _, _) in &live {
-            let other_start = other.as_ptr().as_ptr() as usize;
+            let other_start = other.as_ptr().as_ptr().addr();
             assert!(
                 start + block.len() <= other_start || other_start + other.len() <= start,
                 "blocks overlap"
             );
         }
-        let byte = step as u8 | 1;
-        fill(&block, byte);
+        let byte = step.to_le_bytes()[0] | 1;
+        fill(&mut block, byte);
         live.push((block, bytes, byte));
         for (block, _, byte) in &live {
             assert!(bytes_of(block).iter().all(|it| it == byte), "a block lost its bytes");
@@ -71,12 +78,12 @@ fn a_recycled_block_comes_back_zeroed_when_asked() {
 }
 
 fn a_recycled_block(tape: &Tape) {
-    let index = tape.int_in(0..=(16 - MIN_SHIFT) as usize * STEPS, "class index");
+    let index = tape.int_in(0..=crate::index(16 - MIN_SHIFT) * STEPS, "class index");
     let class = own_class(class_size(index), 64 << 16);
     let count = tape.int_in(1..=32usize, "count");
-    let blocks: Vec<Owned> =
-        (0..count).map(|_| class.take(Fill::Any, Tag::Other).expect("a block")).collect();
-    for block in &blocks {
+    let mut blocks: Vec<Owned> =
+        (0..count).map(|_| ok(class.take(Fill::Any, Tag::Other))).collect();
+    for block in &mut blocks {
         assert!(bytes_of(block).iter().all(|&byte| byte == 0), "a carved block is zero");
         fill(block, 0xAB);
     }
@@ -84,11 +91,11 @@ fn a_recycled_block(tape: &Tape) {
     drop(blocks);
     for _ in 0..count {
         let zeroed = tape.bool("zeroed");
-        let block =
-            class.take(if zeroed { Fill::Zeroed } else { Fill::Any }, Tag::Other).expect("a block");
+        let mut block =
+            ok(class.take(if zeroed { Fill::Zeroed } else { Fill::Any }, Tag::Other));
         let want = if zeroed { 0 } else { 0xAB };
         assert!(bytes_of(&block).iter().all(|&byte| byte == want), "recycled, zeroed: {zeroed}");
-        fill(&block, 0xAB);
+        fill(&mut block, 0xAB);
     }
     assert_eq!(class.carved(), carved, "every take was a recycled block");
 }
@@ -96,8 +103,8 @@ fn a_recycled_block(tape: &Tape) {
 #[test]
 fn a_class_used_up_is_an_error_not_another_place() {
     let class = own_class(SMALLEST, 2 * SMALLEST);
-    let first = class.take(Fill::Any, Tag::Other).expect("the first block");
-    let second = class.take(Fill::Any, Tag::Other).expect("the second block");
+    let first = ok(class.take(Fill::Any, Tag::Other));
+    let second = ok(class.take(Fill::Any, Tag::Other));
     assert!(matches!(class.take(Fill::Any, Tag::Other), Err(MemError::Exhausted { .. })));
     drop(second);
     assert!(class.take(Fill::Any, Tag::Other).is_ok());
@@ -112,38 +119,37 @@ fn sizes_and_alignments_past_the_limits_are_errors() {
         Err(MemError::TooLarge { .. })
     ));
     assert!(matches!(take(64, 3, Fill::Any, Tag::Other), Err(MemError::TooLarge { .. })));
-    let size = |bytes, align| class_of(bytes, align, Tag::Other).map(class_size).ok();
-    assert_eq!(size(0, 1), Some(64));
-    assert_eq!(size(4096, 4096), Some(4096));
-    assert_eq!(size(8, 4096), Some(4096));
+    let size = |bytes, align| class_size(ok(class_of(bytes, align, Tag::Other)));
+    assert_eq!(size(0, 1), 64);
+    assert_eq!(size(4096, 4096), 4096);
+    assert_eq!(size(8, 4096), 4096);
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(size(65, 1), Some(80));
-        assert_eq!(size(129, 1), Some(160));
-        assert_eq!(size(1000, 8), Some(1024));
-        assert_eq!(size(1025, 8), Some(1280));
-        assert_eq!(size(3000, 8), Some(3072));
+        assert_eq!(size(65, 1), 80);
+        assert_eq!(size(129, 1), 160);
+        assert_eq!(size(1000, 8), 1024);
+        assert_eq!(size(1025, 8), 1280);
+        assert_eq!(size(3000, 8), 3072);
         // 5 KiB is aligned to 1 KiB only: a 4 KiB alignment takes 8 KiB.
-        assert_eq!(size(4097, 1024), Some(5120));
-        assert_eq!(size(4097, 4096), Some(8192));
-        assert_eq!(size(LARGEST - 1, 1), Some(LARGEST));
+        assert_eq!(size(4097, 1024), 5120);
+        assert_eq!(size(4097, 4096), 8192);
+        assert_eq!(size(LARGEST - 1, 1), LARGEST);
     }
     #[cfg(not(target_pointer_width = "64"))]
-    assert_eq!(size(65, 1), Some(128));
+    assert_eq!(size(65, 1), 128);
 }
 
 /// Taking and giving a warm class's blocks, and making and dropping slices in them, never
 /// calls the global allocator.
 #[test]
 fn warm_blocks_and_slices_allocate_nothing() {
-    drop(take(1000, 8, Fill::Zeroed, Tag::Other).expect("a block"));
-    drop(Slice::new_with(300, Tag::Other, |at| at as u32).expect("a slice"));
+    drop(ok(take(1000, 8, Fill::Zeroed, Tag::Other)));
+    drop(ok(Slice::new_with(300, Tag::Other, |at| ok(u32::try_from(at)))));
     blaze_alloc_count::assert_at_most(0, "warm blocks and slices", || {
         for round in 0..100 {
-            drop(take(1000, 8, Fill::Zeroed, Tag::Other).expect("a block"));
-            let slice =
-                Slice::new_with(300, Tag::Other, |at| (at + round) as u32).expect("a slice");
-            assert_eq!(slice[299], (299 + round) as u32);
+            drop(ok(take(1000, 8, Fill::Zeroed, Tag::Other)));
+            let slice = ok(Slice::new_with(300, Tag::Other, |at| ok(u32::try_from(at + round))));
+            assert_eq!(slice[299], ok(u32::try_from(299 + round)));
         }
     });
 }
@@ -160,7 +166,7 @@ fn a_slice_drops_each_value_once() {
     }
 
     let drops = Cell::new(0);
-    let slice = Slice::new_with(100, Tag::Other, |_| Counted(&drops)).expect("a slice");
+    let slice = ok(Slice::new_with(100, Tag::Other, |_| Counted(&drops)));
     assert_eq!(slice.len(), 100);
     drop(slice);
     assert_eq!(drops.get(), 100);
@@ -180,10 +186,10 @@ fn a_slice_drops_each_value_once() {
 fn a_slice_of_over_aligned_values_is_aligned() {
     #[repr(align(128))]
     struct Line(u8);
-    let slice = Slice::new_with(5, Tag::Other, |at| Line(at as u8)).expect("a slice");
-    assert_eq!(slice.as_ptr() as usize % 128, 0);
+    let slice = ok(Slice::new_with(5, Tag::Other, |at| Line(at.to_le_bytes()[0])));
+    assert_eq!(slice.as_ptr().addr() % 128, 0);
     assert_eq!(slice[4].0, 4);
-    let empty = Slice::new_with(0, Tag::Other, |at| Line(at as u8)).expect("an empty slice");
+    let empty = ok(Slice::new_with(0, Tag::Other, |at| Line(at.to_le_bytes()[0])));
     assert!(empty.is_empty());
 }
 
@@ -197,7 +203,7 @@ fn a_size_picks_the_smallest_class_aligned_as_asked() {
 fn a_size_picks(tape: &Tape) {
     let bytes = tape.int_in(0..=LARGEST, "bytes");
     let align = 1usize << tape.int_in(0..=MAX_ALIGN.trailing_zeros(), "align shift");
-    let index = class_of(bytes, align, Tag::Other).expect("a class");
+    let index = ok(class_of(bytes, align, Tag::Other));
     let wanted = bytes.max(align).max(SMALLEST);
     assert!(class_size(index) >= wanted, "class {index} holds {bytes}");
     assert!(class_align(index) >= align, "class {index} is aligned to {align}");
@@ -215,31 +221,29 @@ fn kept_values_keep_their_bytes_count_to_their_tag_and_skip_the_global_heap() {
     // `Store`: no other test of the crate counts to it, and the tests run at once.
     let kept = Kept(Tag::Store);
     let live = || crate::tag::snapshot().get(Tag::Store).live;
-    std::thread::spawn(move || {
+    ok(std::thread::spawn(move || {
         let before = live();
         let mut grown: Vec<u8, Kept> = Vec::new_in(kept);
         for at in 0..10_000u32 {
-            grown.push(at as u8);
+            grown.push(at.to_le_bytes()[0]);
         }
         assert!(
-            grown.iter().enumerate().all(|(at, &byte)| byte == at as u8),
+            grown.iter().enumerate().all(|(at, &byte)| byte == at.to_le_bytes()[0]),
             "kept across every grow"
         );
         assert!(live() >= before + 10_000, "the block's bytes, counted to the tag");
         grown.truncate(100);
         grown.shrink_to_fit();
         assert!(
-            grown.iter().enumerate().all(|(at, &byte)| byte == at as u8),
+            grown.iter().enumerate().all(|(at, &byte)| byte == at.to_le_bytes()[0]),
             "kept across the shrink"
         );
-        let zeroed =
-            kept.allocate_zeroed(std::alloc::Layout::from_size_align(3000, 8).unwrap()).unwrap();
-        // SAFETY: a block of at least 3000 bytes, just made.
+        let layout = ok(std::alloc::Layout::from_size_align(3000, 8));
+        let zeroed = ok(kept.allocate_zeroed(layout));
+        // SAFETY: allocate_zeroed initialized the full returned class, still owned here.
         assert!(unsafe { zeroed.as_ref() }.iter().all(|&byte| byte == 0));
         // SAFETY: the block of that layout, given back once.
-        unsafe {
-            kept.deallocate(zeroed.cast(), std::alloc::Layout::from_size_align(3000, 8).unwrap())
-        };
+        unsafe { kept.deallocate(zeroed.cast(), layout) };
         drop(grown);
         let empty: Vec<u64, Kept> = Vec::with_capacity_in(0, kept);
         drop(empty);
@@ -256,19 +260,18 @@ fn kept_values_keep_their_bytes_count_to_their_tag_and_skip_the_global_heap() {
     .join()
     .map(|before| {
         assert_eq!(live(), before, "every block freed, the thread's frees folded as it ended")
-    })
-    .expect("the thread ran");
+    }));
 }
 
 /// Which of the pages of `[at, at + len)` (whole pages) are resident, as the kernel says.
 #[cfg(target_os = "linux")]
 fn resident_pages(at: NonNull<u8>, len: usize) -> usize {
     let page = crate::os::page_size();
-    assert!(at.as_ptr() as usize % page == 0 && len % page == 0, "whole pages");
+    assert!(at.as_ptr().addr() % page == 0 && len % page == 0, "whole pages");
     let mut flags = vec![0u8; len / page];
     // SAFETY: the range is mapped (a committed part of a class's region) and `flags` has a
     // byte per page.
-    unsafe { blaze_sys::posix::io::mincore(at, len, &mut flags) }.expect("mincore");
+    ok(unsafe { blaze_sys::posix::io::mincore(at, len, &mut flags) });
     flags.iter().filter(|&&flag| flag & 1 != 0).count()
 }
 
@@ -278,8 +281,8 @@ fn resident_pages(at: NonNull<u8>, len: usize) -> usize {
 #[test]
 fn a_large_block_gives_its_pages_back_as_it_is_given() {
     let class = own_class(AT_ONCE, 4 * AT_ONCE);
-    let block = class.take(Fill::Any, Tag::Other).expect("a block");
-    fill(&block, 0x5A);
+    let mut block = ok(class.take(Fill::Any, Tag::Other));
+    fill(&mut block, 0x5A);
     let at = block.as_ptr();
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -289,12 +292,12 @@ fn a_large_block_gives_its_pages_back_as_it_is_given() {
     );
     drop(block);
     let counters = class.counters();
-    assert_eq!((counters.warm, counters.cold), (0, AT_ONCE as u64), "{counters:?}");
-    assert_eq!(counters.given_back, AT_ONCE as u64, "a page-aligned block gives every page back");
+    assert_eq!((counters.warm, counters.cold), (0, crate::tag::as_u64(AT_ONCE)), "{counters:?}");
+    assert_eq!(counters.given_back, crate::tag::as_u64(AT_ONCE), "a page-aligned block gives every page back");
     assert_eq!(counters.live(), 0);
     #[cfg(target_os = "linux")]
     assert_eq!(resident_pages(at, AT_ONCE), 0, "the kernel took its pages");
-    let again = class.take(Fill::Zeroed, Tag::Other).expect("the block again");
+    let again = ok(class.take(Fill::Zeroed, Tag::Other));
     assert_eq!(again.as_ptr(), at, "the cold block, not a new one");
     assert!(bytes_of(&again).iter().all(|&byte| byte == 0));
     assert_eq!(class.carved(), 1);
@@ -310,9 +313,9 @@ fn a_small_class_past_its_keep_gives_whole_pages_back() {
     let size = 96;
     let count = 3 * KEEP / size;
     let class = own_class(size, 2 * count * size);
-    let blocks: Vec<Owned> =
-        (0..count).map(|_| class.take(Fill::Any, Tag::Other).expect("a block")).collect();
-    for block in &blocks {
+    let mut blocks: Vec<Owned> =
+        (0..count).map(|_| ok(class.take(Fill::Any, Tag::Other))).collect();
+    for block in &mut blocks {
         fill(block, 0xC3);
     }
     let first = blocks[0].as_ptr();
@@ -324,59 +327,58 @@ fn a_small_class_past_its_keep_gives_whole_pages_back() {
     let kept = class.counters();
     assert_eq!(
         (kept.warm, kept.cold, kept.given_back, kept.trims),
-        ((below * size) as u64, 0, 0, 0),
+        (crate::tag::as_u64(below * size), 0, 0, 0),
         "{kept:?}"
     );
     drop(blocks);
     let trimmed = class.counters();
     assert!(trimmed.trims >= 1, "{trimmed:?}");
-    assert!(trimmed.warm <= KEEP as u64, "the class keeps at most its keep warm: {trimmed:?}");
+    assert!(trimmed.warm <= crate::tag::as_u64(KEEP), "the class keeps at most its keep warm: {trimmed:?}");
     assert_eq!(
         trimmed.warm + trimmed.cold,
-        (count * size) as u64,
+        crate::tag::as_u64(count * size),
         "every block is free: {trimmed:?}"
     );
-    let page = crate::os::page_size() as u64;
+    let page = crate::tag::as_u64(crate::os::page_size());
     assert_eq!(trimmed.given_back % page, 0, "whole pages");
     // A run's blocks go cold whole but only the pages it covers whole go back: at most two
     // pages short per run. Added, not subtracted from `cold`: with 16 KiB pages (macOS arm64)
     // the slack is 2 MiB a trim, more than `cold` holds.
-    let slack = 2 * page * (trimmed.trims * TRIM_FUEL as u64);
+    let slack = 2 * page * (trimmed.trims * ok(u64::try_from(TRIM_FUEL)));
     assert!(trimmed.given_back + slack >= trimmed.cold, "{trimmed:?}");
     #[cfg(target_os = "linux")]
     {
-        let len = count * size / page as usize * page as usize;
-        let resident = resident_pages(first, len) as u64 * page;
+        let page_bytes = ok(usize::try_from(page));
+        let len = count * size / page_bytes * page_bytes;
+        let resident = crate::tag::as_u64(resident_pages(first, len)) * page;
         assert!(
-            resident <= len as u64 - trimmed.given_back + 2 * page,
+            resident <= ok(u64::try_from(len)) - trimmed.given_back + 2 * page,
             "resident {resident} of {trimmed:?}"
         );
     }
     let _ = first;
-    let again: Vec<Owned> = (0..count)
+    let mut again: Vec<Owned> = (0..count)
         .map(|at| {
-            class
-                .take(if at % 2 == 0 { Fill::Zeroed } else { Fill::Any }, Tag::Other)
-                .expect("a block")
+            ok(class.take(if at % 2 == 0 { Fill::Zeroed } else { Fill::Any }, Tag::Other))
         })
         .collect();
-    assert_eq!(class.carved() as usize, count, "every take was a block given back");
+    assert_eq!(ok(usize::try_from(class.carved())), count, "every take was a block given back");
     let mut starts: Vec<usize> =
-        again.iter().map(|block| block.as_ptr().as_ptr() as usize).collect();
+        again.iter().map(|block| block.as_ptr().as_ptr().addr()).collect();
     starts.sort_unstable();
     starts.dedup();
     assert_eq!(starts.len(), count, "each block once");
-    for (at, block) in again.iter().enumerate() {
+    for (at, block) in again.iter_mut().enumerate() {
         if at % 2 == 0 {
             assert!(bytes_of(block).iter().all(|&byte| byte == 0), "zeroed when asked");
         }
-        fill(block, at as u8);
+        fill(block, at.to_le_bytes()[0]);
     }
     for (at, block) in again.iter().enumerate() {
-        assert!(bytes_of(block).iter().all(|&byte| byte == at as u8), "a block lost its bytes");
+        assert!(bytes_of(block).iter().all(|&byte| byte == at.to_le_bytes()[0]), "a block lost its bytes");
     }
     let taken = class.counters();
-    assert_eq!((taken.warm, taken.cold, taken.live()), (0, 0, (count * size) as u64), "{taken:?}");
+    assert_eq!((taken.warm, taken.cold, taken.live()), (0, 0, crate::tag::as_u64(count * size)), "{taken:?}");
 }
 
 /// Free blocks that cover no whole page stay warm, and a class whose warm blocks are all such
@@ -387,13 +389,13 @@ fn blocks_that_cover_no_whole_page_stay_warm_and_trim_rarely() {
     let count = 4 * KEEP / size;
     let class = own_class(size, 2 * count * size);
     let blocks: Vec<Owned> =
-        (0..count).map(|_| class.take(Fill::Any, Tag::Other).expect("a block")).collect();
+        (0..count).map(|_| ok(class.take(Fill::Any, Tag::Other))).collect();
     let (odd, even): (Vec<(usize, Owned)>, Vec<(usize, Owned)>) =
         blocks.into_iter().enumerate().partition(|(at, _)| at % 2 == 1);
     drop(odd);
     let counters = class.counters();
     assert_eq!((counters.cold, counters.given_back), (0, 0), "no page is free whole: {counters:?}");
-    assert_eq!(counters.warm, (count / 2 * size) as u64);
+    assert_eq!(counters.warm, crate::tag::as_u64(count / 2 * size));
     assert!((1..=2).contains(&counters.trims), "one trim per half keep of frees: {counters:?}");
     drop(even);
 }
@@ -416,12 +418,12 @@ fn threads_taking_and_giving_through_trims_keep_their_blocks() {
                     seed ^= seed << 17;
                     let grow = held.len() < 100 || (seed % 3 != 0 && held.len() < 2000);
                     if grow {
-                        let byte = (step as u8) ^ thread;
-                        let block = class.take(Fill::Any, Tag::Other).expect("a block");
-                        fill(&block, byte);
+                        let byte = (step.to_le_bytes()[0]) ^ thread;
+                        let mut block = ok(class.take(Fill::Any, Tag::Other));
+                        fill(&mut block, byte);
                         held.push((block, byte));
                     } else {
-                        let at = (seed >> 8) as usize % held.len();
+                        let at = crate::tests::low_word(seed >> 8) % held.len();
                         let (block, byte) = held.swap_remove(at);
                         assert!(
                             bytes_of(&block).iter().all(|&it| it == byte),
@@ -432,7 +434,7 @@ fn threads_taking_and_giving_through_trims_keep_their_blocks() {
                     if step % 50_000 == 0 {
                         // Give back nearly everything, so the class trims.
                         while held.len() > 10 {
-                            let (block, byte) = held.pop().expect("held");
+                            let (block, byte) = some(held.pop());
                             assert!(
                                 bytes_of(&block).iter().all(|&it| it == byte),
                                 "a block lost its bytes"
@@ -447,7 +449,7 @@ fn threads_taking_and_giving_through_trims_keep_their_blocks() {
         })
         .collect();
     for thread in threads {
-        thread.join().expect("a thread");
+        ok(thread.join());
     }
     let counters = class.counters();
     assert!(counters.trims > 0 && counters.given_back > 0, "the class trimmed: {counters:?}");
@@ -460,11 +462,11 @@ fn threads_taking_and_giving_through_trims_keep_their_blocks() {
 fn the_snapshot_counts_a_class_by_its_blocks() {
     // A size no other test of the crate takes, as the tests run at once.
     let bytes = 200_000;
-    let index = class_of(bytes, 8, Tag::Other).expect("a class");
-    std::thread::spawn(move || {
+    let index = ok(class_of(bytes, 8, Tag::Other));
+    ok(std::thread::spawn(move || {
         let blocks: Vec<Owned> =
-            (0..64).map(|_| take(bytes, 8, Fill::Any, Tag::Other).expect("a block")).collect();
-        let size = blocks[0].len() as u64;
+            (0..64).map(|_| ok(take(bytes, 8, Fill::Any, Tag::Other))).collect();
+        let size = crate::tag::as_u64(blocks[0].len());
         let held = snapshot().classes[index];
         assert_eq!(held.size, size);
         assert!(held.live() >= 64 * size, "{held:?}");
@@ -475,8 +477,7 @@ fn the_snapshot_counts_a_class_by_its_blocks() {
         let total = snapshot().total();
         assert!(total.carved >= freed.carved && total.size == 0, "{total:?}");
     })
-    .join()
-    .expect("the thread ran");
+    .join());
 }
 
 /// coord-102 (B5): a block a class handed out counted twice, to [`Tag::Chunks`] (its region's
@@ -489,15 +490,15 @@ fn the_snapshot_counts_a_class_by_its_blocks() {
 fn a_block_counts_to_its_owner_while_it_lives_and_to_the_free_tag_after_never_both() {
     let size = 4096;
     let (free, owner) = (Tag::Usercode, Tag::Profile);
-    let live = |tag: Tag| crate::tag::snapshot().get(tag).live as i64;
+    let live = |tag: Tag| ok(i64::try_from(crate::tag::snapshot().get(tag).live));
     let class: &'static Class =
-        Box::leak(Box::new(Class::new(size, 1 << 20, None, free).expect("a test's class")));
+        Box::leak(Box::new(ok(Class::new(size, 1 << 20, None, free))));
     // What the class committed for its blocks and their links, both counted to `free`.
-    let committed = || (class.region.committed() + class.links.committed()) as i64;
+    let committed = || ok(i64::try_from(class.region.committed() + class.links.committed()));
     let (free_at, owner_at, committed_at) = (live(free), live(owner), committed());
-    let owned = 8 * size as i64;
+    let owned = 8 * ok(i64::try_from(size));
     let taken: Vec<Owned> =
-        (0..8).map(|_| class.take(Fill::Any, owner).expect("a block")).collect();
+        (0..8).map(|_| ok(class.take(Fill::Any, owner))).collect();
     let made = committed() - committed_at;
     assert!(made >= owned, "the class committed {made} bytes for {owned} carved");
     assert_eq!(live(owner) - owner_at, owned, "the owner counts what it took");
@@ -514,7 +515,7 @@ fn a_block_counts_to_its_owner_while_it_lives_and_to_the_free_tag_after_never_bo
     );
     assert_eq!(live(free) - free_at, made, "the free tag counts every block given back");
     let again: Vec<Owned> =
-        (0..8).map(|_| class.take(Fill::Any, owner).expect("a block")).collect();
+        (0..8).map(|_| ok(class.take(Fill::Any, owner))).collect();
     assert_eq!(
         committed() - committed_at,
         made,

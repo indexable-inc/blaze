@@ -40,3 +40,10 @@ impl From<core::fmt::Error> for UiError {
         Self::ShaderFormat
     }
 }
+
+// UI counts and offsets must fit their 32-bit GPU fields.
+impl From<core::num::TryFromIntError> for UiError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::CapacityExceeded
+    }
+}

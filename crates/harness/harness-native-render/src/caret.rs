@@ -12,13 +12,10 @@ use crate::pack::PanelInst;
 /// The scene's caret look (prims.flecs).
 pub const LOOK: &str = "ui::caret";
 
-/// `ui.caret`'s look. The scene is compiled in, so one without it is a bug: this panics naming it.
+/// Without `ui.caret`, report the missing style and disable the caret.
 #[must_use]
 pub fn look(w: WorldRef<'_>) -> CaretLook {
-    w.try_lookup(LOOK)
-        .unwrap_or_else(|| panic!("the scene has no {LOOK} (prims.flecs)"))
-        .try_cloned::<&CaretLook>()
-        .unwrap_or_else(|| panic!("{LOOK} has no CaretLook"))
+    crate::paint::scene_component(w.try_lookup(LOOK), LOOK)
 }
 
 /// A caret's sweep, in its text node's own coordinates so that the node moving (the sidebar pushing the pane, the
@@ -42,7 +39,11 @@ impl Glide {
         let p = (now - self.start) / span;
         (p < 1.0).then(|| {
             let e = 1.0 - (1.0 - p.max(0.0)).powi(3);
-            core::array::from_fn(|i| from[i] + (to[i] - from[i]) * e)
+            let mut tail = from;
+            for (v, goal) in tail.iter_mut().zip(to) {
+                *v += (goal - *v) * e;
+            }
+            tail
         })
     }
 
@@ -53,10 +54,11 @@ impl Glide {
             return;
         }
         let tail = self.tail(now, span).or(self.to);
-        let centre = |b: [f32; 4]| (b[0] + b[2] * 0.5, b[1] + b[3] * 0.5);
+        let centre = |[x, y, w, h]: [f32; 4]| (x + w * 0.5, y + h * 0.5);
+        let [_, _, _, height] = rest;
         self.from = tail.filter(|t| {
             let ((ax, ay), (bx, by)) = (centre(*t), centre(rest));
-            (ax - bx).hypot(ay - by) > rest[3]
+            (ax - bx).hypot(ay - by) > height
         });
         self.to = Some(rest);
         self.start = now;
@@ -102,13 +104,15 @@ impl Carets {
         let (g, seen) = self.glides.entry(node).or_default();
         *seen = true;
         g.track(b.rest, now, span);
-        let at = |r: [f32; 4]| [b.at.0 + r[0], b.at.1 + r[1], r[2], r[3]];
+        let at = |[x, y, w, h]: [f32; 4]| [b.at.0 + x, b.at.1 + y, w, h];
         let to = at(b.rest);
         let from = g.from.filter(|_| sweeps && g.active(now, span)).map_or([0.0; 4], at);
         let mut bound = to;
-        if from[2] > 0.0 {
-            let (x0, y0) = (to[0].min(from[0]), to[1].min(from[1]));
-            let (x1, y1) = ((to[0] + to[2]).max(from[0] + from[2]), (to[1] + to[3]).max(from[1] + from[3]));
+        let [fx, fy, fw, fh] = from;
+        if fw > 0.0 {
+            let [x, y, w, h] = to;
+            let (x0, y0) = (x.min(fx), y.min(fy));
+            let (x1, y1) = ((x + w).max(fx + fw), (y + h).max(fy + fh));
             bound = [x0, y0, x1 - x0, y1 - y0];
         }
         PanelInst {
@@ -166,7 +170,7 @@ mod tests {
     /// Typing a character snaps (no sweep); a jump past the caret's height sweeps from where it was, eased into the
     /// new place, and is done after `glide`.
     #[test]
-    fn a_jump_sweeps_and_a_step_snaps() {
+    fn a_jump_sweeps_and_a_step_snaps() -> Result<(), &'static str> {
         let mut g = Glide::default();
         g.track([0.0, 0.0, 1.5, 16.0], 0.0, 0.2);
         assert_eq!(g.from, None);
@@ -175,8 +179,9 @@ mod tests {
         g.track([7.0, 40.0, 1.5, 16.0], 0.2, 0.2);
         assert_eq!(g.from, Some([7.0, 0.0, 1.5, 16.0]));
         assert!(g.active(0.3, 0.2));
-        let mid = g.tail(0.3, 0.2).unwrap();
+        let mid = g.tail(0.3, 0.2).ok_or("missing tail during jump")?;
         assert!(mid[1] > 20.0 && mid[1] < 40.0, "ease-out: past halfway at half the time ({mid:?})");
         assert!(!g.active(0.41, 0.2));
+        Ok(())
     }
 }

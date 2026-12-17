@@ -1,0 +1,77 @@
+{
+  "crate": "blaze-bpg2",
+  "status": "clean",
+  "lane": "H495",
+  "edition_2026_11_ready": true,
+  "wave": 3,
+  "last_pr": 4060,
+  "fixed": [
+    {
+      "lane": "H495",
+      "severity": "P2",
+      "summary": "Removed 11 test expect calls and three unwrap_err calls. Unexpected decode success now releases the profile before returning a test error.",
+      "mechanism": "Added tests for empty records, bad versions, maximum header counts, arithmetic overflow, truncated and oversized records, sealed duplicate branch and descending value keys, saturated coalescing, zero numerator and zero denominator decay.",
+      "files": ["crates/blaze-bpg2/src/lib.rs"]
+    },
+    {
+      "pr": 3900,
+      "lane": "H14",
+      "severity": "P1",
+      "summary": "Extract standalone #![no_std] blaze-bpg2 crate from blaze-emit for deterministic BPG2 profile wire format and query views",
+      "mechanism": "Moved BPG2 profile types, BLAKE3-sealed wire encoding/decoding, and branch/value query views out of blaze-emit/src/opt/bolt.rs into crates/blaze-bpg2/src/lib.rs.",
+      "files": [
+        "crates/blaze-bpg2/Cargo.toml",
+        "crates/blaze-bpg2/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3915,
+      "lane": "H67",
+      "severity": "P1",
+      "summary": "Fix empty-block terminator underflow, saturating header counts, noncanonical key coalescing, and fallible decode allocation in blaze-bpg2",
+      "mechanism": "Used checked block terminator lookup in block_branch_policy, checked u32/record_len conversions in encode_bytes, and enforced strictly increasing unique branch/value keys with fallible try_reserve_exact (Bpg2Error::NonCanonicalBranch, NonCanonicalValue, Allocation) in decode_bytes.",
+      "files": [
+        "crates/blaze-bpg2/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free corrupt-profile sweep in blaze-bpg2 (H178)",
+      "mechanism": "Removed encoding expect calls and added checked record lengths, counts, merge capacities, and fallible allocation handling (infallible APIs return empty results on failure) while keeping #![no_std] and #![forbid(unsafe_code)].",
+      "files": [
+        "crates/blaze-bpg2/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Bpg2Profile::encode_bytes still returns blaze_own::Vec<u8, Alloc> and signals allocation or length failure with an empty record.",
+      "files": [
+        "crates/blaze-bpg2/src/lib.rs"
+      ],
+      "blocked_by": "H495 verified crates/blaze-cli/src/pgo_store.rs:502-525 imports Vec from blaze_own and declares merge_bpg2_profiles returning Result<Vec<u8, Alloc<'a>>, PgoStoreError>. Line 524 returns Ok(merged.encode_bytes(alloc)) directly. The caller is outside H495 ownership, so crates/blaze-bpg2/src/lib.rs:712 retains pub fn encode_bytes<'a>(&self, alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>>."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Standalone #![no_std] BPG2 profile crate cleanly decoupled from blaze-emit and blaze-cli (#3900, #3915)."
+  },
+  "conclusions": [
+    "H495 static review only. Checked record length and digest precede allocation. Ratios and decay already use wide intermediates and coalescing saturates. Documented the existing denominator floor of one. No production behavior change, no remaining unwrap or expect calls, no builds or tests run.",
+    "H458 static audit only. Already on blaze-2026.11. Profile code and tests contain no casts, macro_rules!, allow attributes, std or bstd imports or unsafe code. The open encode_bytes API issue does not block this edition. No local builds, checks or tests ran.",
+    "blaze-bpg2 is extracted as a standalone #![no_std] crate shared by blaze-emit and blaze-cli (#3900).",
+    "BPG2 wire encode/decode validates exact checked lengths, BLAKE3 digests, strictly canonical unique keys, fallible reservations, and checked block terminator lookups with zero remaining P0/P1 findings (#3915).",
+    "Wave-3 H178 (#4060) eliminated remaining encoding expect paths and hardened corrupt-profile capacity/length/allocation checks in blaze-bpg2.",
+    "H227 static audit confirmed exact length and digest checks before decode reservations, checked sizing from existing tables, linear row walks, sort-based coalescing and binary-search layout queries.",
+    "H251 static audit matched blaze-blake3 hashing, blaze-code Symbol, blaze-lir body, block and builder APIs, and blaze-own vectors and guards against origin/main. No listed Stage-0 constructs or new issues found in record bounds, saturating merges or equal-hit tie breaking.",
+    "H299 safe-by-default source audit found no production violations. Checked record lengths bound row reads and fallible reservations. Iterative coalescing uses total key order. Production code has no panic sites, unchecked indexing, lossy casts, unordered output, finite-enum catchalls or listed Stage-0 traps. The no_std crate already forbids unsafe code. No source changes, compilation or tests.",
+    "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. No standalone as tokens occur in the source. No source changes, compilation or tests.",
+    "H344 static audit. Checked decoded row counts explicitly and reused the encoded buffer for corruption checks. Kept the public encode_bytes return type blaze_own::Vec<u8, Alloc> used by blaze-cli. No compilation or tests.",
+    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests.",
+    "H412 static review. Profile tables already use cap::Vec and guarded reservations. No reachable production panics found. Preserved empty-profile behavior on allocation failure for new_in (seven external calls in blaze-cli/src/pgo_store.rs, blaze-cfg-layout/src/layout.rs and blaze-emit/src/opt/{misel,x86_64}.rs) and merge_decayed (one in blaze-cli/src/pgo_store.rs:517). No source changes, builds or tests."
+  ]
+}

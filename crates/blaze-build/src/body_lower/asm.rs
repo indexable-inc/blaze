@@ -4,11 +4,10 @@ use blaze_typeck::typed_body::{
     AsmArch, BlockKind, Callee, ConstKind, Operand, PlaceId, Proj, Range, StmtKind, Unwind, Value, ref_kind,
 };
 use blaze_lir::func::{AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, RefKind, RefRec};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec, blaze_int::idx};
 use blaze_typeck::{AsmKind, AsmPiece, AsmReg, Def, Expr, ExprId, List, PNode, UnOp};
 
-use super::{Lower, ix, malformed};
-use crate::{BuildError, Instance};
+use super::{BuildError, Instance, Lower, ix, malformed};
 
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn inline_asm(
@@ -28,28 +27,28 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let pieces = self
             .body
             .asm_pieces
-            .get(pieces.range())
+            .get(super::list_range(pieces)?)
             .ok_or(malformed("AIR assembly template pieces"))?;
         let operands = self
             .body
             .asm_operands
-            .get(operands.range())
+            .get(super::list_range(operands)?)
             .ok_or(malformed("AIR assembly operands"))?;
         let clobbers = self
             .body
             .asm_clobbers
-            .get(clobbers.range())
+            .get(super::list_range(clobbers)?)
             .ok_or(malformed("AIR assembly clobber list"))?;
         let text = self.body.asm_text.as_bytes();
         let text_range = |first: u32, len: u32| {
-            let first = first as usize;
-            text.get(first..first + len as usize).ok_or(malformed("AIR assembly text range"))
+            let first = idx(first);
+            text.get(first..).and_then(|tail| tail.get(..idx(len))).ok_or(malformed("AIR assembly text range"))
         };
         let options = u32::from(options);
-        let mark = self.expr_scratch.operands.len();
-        let mut registers = Vec::new_in(self.backing);
-        let mut outputs = Vec::new_in(self.backing);
-        let mut template_operands = Vec::new_in(self.backing);
+        let mark = self.expr_scratch.0.operands.len();
+        let mut registers = super::scratch(Vec::new(), alloc);
+        let mut outputs = super::scratch(Vec::new(), alloc);
+        let mut template_operands = super::scratch(Vec::new(), alloc);
         for operand in operands {
             let index = ix(registers.len())?;
             let kind = match operand.kind {
@@ -70,7 +69,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             if kind.takes() && (!kind.gives() || operand.out_expr.is_some()) {
                 let value = self.operand(input)?;
                 let arg = self.freeze(value, input)?;
-                self.expr_scratch.operands.push(arg);
+                self.expr_scratch.0.operands.push(arg);
             }
             if kind.gives() {
                 let output = operand.out_expr.unwrap_or(input);
@@ -83,7 +82,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 if kind.takes() && operand.out_expr.is_none() {
                     let place = place.ok_or(malformed("an AIR inout operand without a place"))?;
                     let arg = self.freeze(Operand::Copy(place), input)?;
-                    self.expr_scratch.operands.push(arg);
+                    self.expr_scratch.0.operands.push(arg);
                 }
                 outputs.push(place);
             }
@@ -100,7 +99,9 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 reg_first,
                 reg_len: len,
                 aux,
-                kind: kind as u8,
+                kind: u8::try_from(AsmOperandKind::ALL.iter().position(|&row| row == kind)
+                    .ok_or(malformed("an AIR assembly operand kind"))?)
+                    .map_err(|_| malformed("an AIR assembly operand kind past u8"))?,
                 class,
                 pad: [0; 2],
             });
@@ -119,7 +120,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                     AsmPieceRec { kind: AsmPieceRec::TEXT, a: start, b: 1 }
                 }
                 AsmPiece::Operand { index, modifier } => {
-                    match *template_operands.get(index as usize)
+                    match *template_operands.get(idx(index))
                         .ok_or(malformed("an AIR assembly template operand index"))?
                     {
                         Ok(index) => AsmPieceRec {
@@ -162,7 +163,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         };
         let span = self.span(expr);
         let unwind = if options & AsmRec::MAY_UNWIND != 0 {
-            self.unwind(self.live.len(), span)?
+            self.unwind(self.work.0.live.len(), span)?
         } else {
             Unwind::Unreachable
         };
@@ -180,34 +181,36 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     /// Keep a projected output's address components at the time its operand is evaluated.
     fn asm_output_place(&mut self, place: PlaceId, expr: ExprId) -> Result<PlaceId, BuildError>
     using alloc: Alloc<'a> {
-        let row = self.air.0.places[place.index()];
+        let row = self.place_row(place)?;
         let (Some(parent), Some(projection)) = (row.parent, row.projection) else {
             return Ok(place);
         };
         if matches!(projection, Proj::DerefBox) {
-            let pointee = self.ground_types[row.ty.index()];
+            let pointee = self.ground_row(row.ty)?;
             let ptr = self.new_type(PNode::Ptr(blaze_typeck::Mutbl::Mut, pointee))?;
             let saved = self.temp(ptr, expr)?;
             self.assign(saved, Value::RawAddress { place, mutable: true }, self.span(expr))?;
             return self.project(saved, Proj::Deref, row.ty);
         }
         let snapshot = |this: &mut Self, source: PlaceId| {
-            let ty = this.air.0.places[source.index()].ty;
+            let ty = this.place_row(source)?.ty;
             let saved = this.temp(ty, expr)?;
             this.assign(saved, Value::Use(Operand::Copy(source)), this.span(expr))?;
             Ok::<_, BuildError>(saved)
         };
-        let parent = match projection {
-            Proj::Deref => snapshot(self, parent)?,
-            _ => self.asm_output_place(parent, expr)?,
+        let parent = if projection == Proj::Deref {
+            snapshot(self, parent)?
+        } else {
+            self.asm_output_place(parent, expr)?
         };
         let projection = match projection {
             Proj::Index(index) => {
                 let source = self.root_place(index)?;
                 let saved = snapshot(self, source)?;
-                Proj::Index(self.air.0.places[saved.index()].local)
+                Proj::Index(self.place_row(saved)?.local)
             }
-            other => other,
+            Proj::Field(_) | Proj::Fields(_) | Proj::Deref | Proj::DerefBox
+            | Proj::ConstIndex { .. } | Proj::Subslice { .. } | Proj::Downcast(_) => projection,
         };
         self.project(parent, projection, row.ty)
     }
@@ -228,7 +231,9 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             return Err(malformed("an AIR assembly symbol without a function or static"));
         };
         let reference = ix(self.air.0.lir.refs.len())?;
-        self.air.0.lir.refs.push(RefRec { kind: kind as u32, place });
+        let kind = ix(RefKind::ALL.iter().position(|&row| row == kind)
+            .ok_or(malformed("an AIR assembly reference kind"))?)?;
+        self.air.0.lir.refs.push(RefRec { kind, place });
         Ok(reference)
     }
 
@@ -240,15 +245,24 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let (width, signed) = self.int_shape(ty)?
             .ok_or_else(|| self.unsupported(expr, "a non-integer assembly const operand"))?;
         let owner = self.body.owner;
-        let literal = |id| self.adts.int_lit(owner, id).ok_or(BuildError::NoLiteralValue { expr: id });
-        let kind = match self.expr(expr)? {
-            Expr::Lit(_) => ConstKind::Scalar { bits: literal(expr)? },
-            Expr::Unary { op: UnOp::Neg, operand } if matches!(self.expr(operand)?, Expr::Lit(_)) => {
-                ConstKind::Scalar { bits: literal(operand)?.wrapping_neg() }
+        let literal = |id: ExprId| {
+            self.adts.int_lit(owner, self.body.source_expr(id))
+                .ok_or(BuildError::NoLiteralValue { expr: id })
+        };
+        let form = self.expr(expr)?;
+        let kind = if matches!(form, Expr::Lit(_)) {
+            ConstKind::Scalar { bits: literal(expr)? }
+        } else if let Expr::Unary { op: UnOp::Neg, operand } = form {
+            if !matches!(self.expr(operand)?, Expr::Lit(_)) {
+                return Err(self.unsupported(expr, "an assembly const operand without an evaluated constant"));
             }
-            Expr::ConstBlock { .. } => ConstKind::Anon(expr.0),
-            Expr::Path(_) => self.const_path_kind(expr)?,
-            _ => return Err(self.unsupported(expr, "an assembly const operand without an evaluated constant")),
+            ConstKind::Scalar { bits: literal(operand)?.wrapping_neg() }
+        } else if matches!(form, Expr::ConstBlock { .. }) {
+            ConstKind::Anon(self.body.source_expr(expr).0)
+        } else if matches!(form, Expr::Path(_)) {
+            self.const_path_kind(expr)?
+        } else {
+            return Err(self.unsupported(expr, "an assembly const operand without an evaluated constant"));
         };
         let Operand::Const(id) = self.constant(ty, kind)? else {
             return Err(malformed("an AIR assembly constant"));

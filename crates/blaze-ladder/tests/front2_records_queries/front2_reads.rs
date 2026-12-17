@@ -20,6 +20,7 @@
 //! `READS: f's signature changed: calls' answer for f's head <16 hex> -> <16 hex>; quiet's <n> facts unchanged`
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::project::{BodyRef, BodyVerdict, ProjectWorld};
@@ -79,17 +80,17 @@ fn rows_of(name: &str, verdict: &BodyVerdict<'_>) -> Vec<Read> {
 
 fn lists(param: &str) -> Lists {
     let text = PROGRAM.replace("x: X", &format!("x: {param}"));
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/reads/src/main.rs".to_string(), text.clone())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "reads", dir: "/reads/", root: "/reads/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: &text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(Alloc::global());
     let body = |name: &str| {

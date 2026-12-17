@@ -13,7 +13,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 pub use blaze_glob::{Pattern, PatternError, Refusal};
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 
 use crate::{
     cx::Cx,
@@ -115,10 +115,9 @@ pub fn glob_dir<P: Rights, A: Allocator + Copy>(
     dir: &Dir<P>,
     pattern: &Pattern<'_, A>,
     max_entries: usize,
-    alloc: A,
-) -> Result<Vec<Path, A>, GlobDirError> {
-    let mut matches: Vec<Path, A> = Vec::new_in(alloc);
-    let mut pending_dirs: Vec<Option<Path>, A> = Vec::new_in(alloc);
+) -> Result<cap::Vec<Path>, GlobDirError> using alloc: Alloc<'_> {
+    let mut matches = LinearGuard::new(cap::Vec::<Path>::new(), move |v| v.drop_with(alloc));
+    let mut pending_dirs = LinearGuard::new(cap::Vec::<Option<Path>>::new(), move |v| v.drop_with(alloc));
     pending_dirs.try_push(None).map_err(|r| GlobDirError::Alloc(r.why))?;
     let mut visited = 0usize;
 
@@ -132,32 +131,32 @@ pub fn glob_dir<P: Rights, A: Allocator + Copy>(
         };
 
         let count = entries.len();
-        let mut child_dirs: Vec<Path, A> = Vec::new_in(alloc);
+        let first_child = pending_dirs.len();
         for i in 0..count {
-            visited += 1;
-            if visited > max_entries {
-                return Err(GlobDirError::LimitExceeded { visited, max_entries });
+            if visited == max_entries {
+                return Err(GlobDirError::LimitExceeded { visited: visited.saturating_add(1), max_entries });
             }
+            visited += 1;
             let path = entries.path(i).map_err(GlobDirError::Path)?;
             let kind = entries.kind(i);
             if pattern.matches(path.as_str()) {
                 matches.try_push(path).map_err(|r| GlobDirError::Alloc(r.why))?;
                 if kind == EntryKind::Dir {
                     let sub_path = entries.path(i).map_err(GlobDirError::Path)?;
-                    child_dirs.try_push(sub_path).map_err(|r| GlobDirError::Alloc(r.why))?;
+                    pending_dirs.try_push(Some(sub_path)).map_err(|r| GlobDirError::Alloc(r.why))?;
                 }
             } else if kind == EntryKind::Dir {
-                child_dirs.try_push(path).map_err(|r| GlobDirError::Alloc(r.why))?;
+                pending_dirs.try_push(Some(path)).map_err(|r| GlobDirError::Alloc(r.why))?;
             }
         }
-        // Push subdirectories in reverse so lexicographically earlier folders pop first.
-        while let Some(sub) = child_dirs.pop() {
-            pending_dirs.try_push(Some(sub)).map_err(|r| GlobDirError::Alloc(r.why))?;
+        // Reverse just this folder's children so earlier paths pop first.
+        if let Some(children) = pending_dirs.as_mut_slice().get_mut(first_child..) {
+            children.reverse();
         }
     }
 
-    matches.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    Ok(matches)
+    matches.as_mut_slice().sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    Ok(LinearGuard::dismiss(matches))
 }
 
 #[cfg(test)]
@@ -197,7 +196,9 @@ mod tests {
             .expect("write");
 
         let pat = Pattern::new_in("**/*.rs", h.alloc()).expect("pat");
-        let found = glob_dir(&cx, &root, &pat, 1024, h.alloc()).expect("walk");
+        let alloc = h.alloc();
+        let found = with alloc = alloc { glob_dir(&cx, &root, &pat, 1024) }.expect("walk");
+        let found = LinearGuard::new(found, move |v| v.drop_with(alloc));
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].as_str(), "src/lib.rs");
         assert_eq!(found[1].as_str(), "src/sub/mod.rs");

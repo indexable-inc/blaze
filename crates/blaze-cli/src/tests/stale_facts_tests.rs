@@ -5,7 +5,10 @@
 //! the edit is undone. The right counts are `(0, 1, 0)`: the edit makes one error in the body
 //! of `src/b.rs`, the undo clears it.
 
-use super::*;
+use super::{
+    Checked, Io, Limits, MANIFEST, SHELF_CFG, SimWorld, View, check_opts, engine_check_tests, findings_since, fix,
+    graph, install_shelf, lang_shelf, stdout, write,
+};
 
 /// A body with no read of either module controls the grain of the edit.
 const TWO_FILES: &str = "mod a;\nmod b;\npub fn unrelated() {}\n";

@@ -24,6 +24,7 @@
 //! over 8 KiB, cheaper than sampling would be; sampling is where a trial is dear (FSST's
 //! table, in [`super::strs`]).
 
+use blaze_int::Int;
 use blaze_kit::Dict;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
@@ -93,9 +94,10 @@ fn choose(values: &[u64], policy: IntPolicy) -> Plan {
 
 /// Bytes the column of blocks of `values` takes under `policy` (each plan's size holds its
 /// directory entry).
-fn blocks_size(values: &[u64], policy: IntPolicy) -> usize {
-    let blocks: usize = values.chunks(BLOCK).map(|chunk| choose(chunk, policy).size(chunk.len())).sum();
-    5 + blocks + PAD
+/// Even two columns of u32::MAX rows fit u64, including both RLE streams.
+fn blocks_size(values: &[u64], policy: IntPolicy) -> u64 {
+    let blocks: u64 = values.chunks(BLOCK).map(|chunk| choose(chunk, policy).size(chunk.len()).widen_to::<u64>()).sum();
+    5 + blocks + PAD.widen_to::<u64>()
 }
 
 /// Appends the column of blocks of `values`; the blocks in each scheme.
@@ -106,19 +108,26 @@ fn write_blocks(
 ) -> Result<[usize; 5], EncError>
 using alloc: Alloc<'_> {
     let len = len32(values.len(), "an integer column")?;
-    let blocks = values.len().div_ceil(BLOCK);
+    let blocks = super::groups(values.len(), BLOCK);
     out.put(&[KIND_BLOCKS])?;
     out.put(&len.to_le_bytes())?;
     let dir = out.len();
-    out.zeros(ENTRY * blocks)?;
+    let _ = out.zeros(ENTRY * blocks)?;
     let bodies = out.len();
     let mut counts = [0usize; 5];
     for (b, chunk) in values.chunks(BLOCK).enumerate() {
         let plan = choose(chunk, policy);
         let start = len32(out.len() - bodies, "an integer column's bytes")?;
-        plan.write_body(chunk, out.zeros(plan.size(chunk.len()) - ENTRY)?);
-        plan.write_entry(start, &mut out[dir + ENTRY * b..dir + ENTRY * (b + 1)]);
-        counts[Scheme::ALL.iter().position(|&s| s == plan.scheme()).unwrap_or(0)] += 1;
+        plan.write_body(chunk, out.zeros(plan.size(chunk.len()) - ENTRY)?)?;
+        let at = dir + ENTRY * b;
+        let slot = out.get_mut(at..at + ENTRY).ok_or(EncError::Corrupt {
+            what: "a missing block directory entry", at,
+        })?;
+        plan.write_entry(start, slot);
+        let count = Scheme::ALL.iter().zip(counts.iter_mut())
+            .find_map(|(&s, count)| (s == plan.scheme()).then_some(count))
+            .ok_or(EncError::Corrupt { what: "an unlisted block scheme", at })?;
+        *count += 1;
     }
     out.put(&[0; PAD])?;
     Ok(counts)
@@ -132,7 +141,7 @@ fn dictionary<'a>(values: &[u64]) -> Result<(
 ), EncError> using alloc: Alloc<'a> {
     let mut dict = Dict::<u32, u64, Alloc<'a>>::new_in(alloc);
     for &v in values {
-        dict.try_push(v).map_err(|refused| EncError::Alloc(refused.why))?;
+        let _ = dict.try_push(v).map_err(|refused| EncError::Alloc(refused.why))?;
     }
     let mut distinct = super::scratch(dict.distinct())?;
     distinct.extend_from_slice(dict.values());
@@ -152,6 +161,7 @@ pub fn encode_ints(
     #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<IntChoice, EncError>
 using alloc: Alloc<'_> {
+    let len = len32(values.len(), "an integer column")?;
     let start = out.len();
     let dict = match policy.dict {
         DictUse::Never => None,
@@ -166,13 +176,13 @@ using alloc: Alloc<'_> {
         None => (false, write_blocks(values, policy, out)?),
         Some((distinct, codes)) => {
             out.put(&[KIND_DICT])?;
-            out.put(&len32(values.len(), "an integer column")?.to_le_bytes())?;
+            out.put(&len.to_le_bytes())?;
             let size_at = out.len();
             out.put(&[0; 4])?;
             let values_at = out.len();
-            write_blocks(&distinct, policy, out)?;
+            let _ = write_blocks(&distinct, policy, out)?;
             let size = len32(out.len() - values_at, "a dictionary's values")?;
-            patch32(out, size_at, size);
+            patch32(out, size_at, size)?;
             (true, write_blocks(&codes, policy, out)?)
         }
     };
@@ -181,15 +191,20 @@ using alloc: Alloc<'_> {
 
 /// Bytes [`encode_ints`] would write, planned without writing them.
 pub fn ints_size(values: &[u64], policy: IntPolicy, alloc: Alloc<'_>) -> Result<usize, EncError> {
+    let _ = len32(values.len(), "an integer column")?;
     let plain = blocks_size(values, policy);
-    match policy.dict {
-        DictUse::Never => Ok(plain),
+    let size = match policy.dict {
+        DictUse::Never => plain,
         DictUse::Try | DictUse::Always => {
             let (distinct, codes) = with alloc = alloc { dictionary(values) }?;
             let dict = 9 + blocks_size(&distinct, policy) + blocks_size(&codes, policy);
-            Ok(if policy.dict == DictUse::Always || dict < plain { dict } else { plain })
+            if policy.dict == DictUse::Always || dict < plain { dict } else { plain }
         }
-    }
+    };
+    let Ok(bytes) = usize::try_from(size) else {
+        return Err(EncError::AddressSpace { what: "an integer column's bytes", size });
+    };
+    Ok(bytes)
 }
 
 /// A column of blocks, checked by [`Blocks::open`].
@@ -206,12 +221,12 @@ impl<'a> Blocks<'a> {
     /// The column of blocks at the start of `bytes`, every block's entry checked; the bytes
     /// it takes. `at` is its place, for errors.
     fn open(bytes: &'a [u8], at: usize) -> Result<(Blocks<'a>, usize), EncError> {
-        let corrupt = |what, off: usize| EncError::Corrupt { what, at: at + off };
+        let corrupt = |what, off: usize| EncError::Corrupt { what, at: at.saturating_add(off) };
         if read8(bytes, 0, "a column's kind")? != KIND_BLOCKS {
             return Err(corrupt("not a column of blocks", 0));
         }
         let len = blaze_int::idx(read32(bytes, 1, "a column's length")?);
-        let blocks = len.div_ceil(BLOCK);
+        let blocks = super::groups(len, BLOCK);
         let data = 5 + ENTRY * blocks;
         let (Some(dir), Some(rest)) = (bytes.get(5..data), bytes.get(data..)) else {
             return Err(corrupt("a directory past the column's end", 5));
@@ -219,21 +234,23 @@ impl<'a> Blocks<'a> {
         let mut end = 0usize;
         for (b, raw) in dir.chunks_exact(ENTRY).enumerate() {
             let place = 5 + ENTRY * b;
-            let e = match raw.first_chunk::<ENTRY>() {
-                Some(raw) if raw[ENTRY - 1] == 0 => Entry::read(raw),
-                _ => return Err(corrupt("an entry whose last byte is not zero", place)),
-            };
+            let raw = super::array_at::<ENTRY>(raw, 0).ok_or(corrupt("a truncated directory entry", place))?;
+            if raw[ENTRY - 1] != 0 {
+                return Err(corrupt("an entry whose last byte is not zero", place));
+            }
+            let e = Entry::read(raw);
             if e.at != end {
                 return Err(corrupt("a block that does not start where the one before ends", place));
             }
             let n = (len - b * BLOCK).min(BLOCK);
-            end = e.at + block::check(&e, rest, n, at + place)?;
+            end = e.at + block::check(&e, rest, n, at.saturating_add(place))?;
         }
         let size = data + end + PAD;
-        match bytes.get(data + end..size) {
-            Some(pad) if pad.iter().all(|&byte| byte == 0) => Ok((Blocks { dir, bodies: &bytes[data..size], len }, size)),
-            _ => Err(corrupt("a column without its padding", data + end)),
+        let bodies = bytes.get(data..size).ok_or(corrupt("a column without its padding", data + end))?;
+        if bodies.iter().skip(end).any(|&byte| byte != 0) {
+            return Err(corrupt("a column without its padding", data + end));
         }
+        Ok((Blocks { dir, bodies, len }, size))
     }
 
     pub fn len(&self) -> usize {
@@ -242,43 +259,34 @@ impl<'a> Blocks<'a> {
 
     /// Block `b`'s entry, `b` below the blocks.
     #[inline(always)]
-    fn entry(&self, b: usize) -> Entry {
-        match self.dir.get(b * ENTRY..).and_then(<[u8]>::first_chunk::<ENTRY>) {
-            Some(raw) => Entry::read(raw),
-            None => out_of_range(b * BLOCK, self.len),
-        }
+    fn entry(&self, b: usize) -> Option<Entry> {
+        super::array_at::<ENTRY>(self.dir, b.checked_mul(ENTRY)?).map(Entry::read)
     }
 
     /// Value `i`, below `len`: block `i / BLOCK`'s entry, then, for `For` and `Linear`, one
-    /// load of the packed value.
-    #[inline]
+    /// load of the packed value. Returns zero outside the column, which is
+    /// also a valid value. Check `i < len()` to distinguish missing rows.
+    #[inline(always)]
     pub fn get(&self, i: usize) -> u64 {
         if i >= self.len {
-            out_of_range(i, self.len);
+            return 0;
         }
-        block::get(&self.entry(i / BLOCK), self.bodies, i % BLOCK)
+        self.entry(i / BLOCK).map_or(0, |e| block::get(&e, self.bodies, i % BLOCK))
     }
 
     /// The number of values in block `b`.
     pub fn block_len(&self, b: usize) -> usize {
-        self.len.saturating_sub(b * BLOCK).min(BLOCK)
+        self.len.saturating_sub(b.saturating_mul(BLOCK)).min(BLOCK)
     }
 
-    /// Fills `out` with block `b`'s values; how many. `out` holds at least [`BLOCK`].
+    /// Returns the number written, or zero for a missing block or a short buffer.
     pub fn decode_block(&self, b: usize, out: &mut [u64], vector: bool) -> usize {
         let n = self.block_len(b);
-        if n > 0 {
-            block::decode(&self.entry(b), self.bodies, &mut out[..n], vector);
-        }
+        let Some(dst) = out.get_mut(..n) else { return 0 };
+        let Some(entry) = self.entry(b) else { return 0 };
+        block::decode(&entry, self.bodies, dst, vector);
         n
     }
-}
-
-#[cold]
-#[inline(never)]
-#[track_caller]
-fn out_of_range(i: usize, len: usize) -> ! {
-    panic!("blaze_columns::enc: value {i} of a column of {len}")
 }
 
 /// An integer column, checked once by [`IntView::open`]: reads through it check nothing again.
@@ -300,13 +308,17 @@ impl<'a> IntView<'a> {
             KIND_DICT => {
                 let len = blaze_int::idx(read32(bytes, 1, "a column's length")?);
                 let values_size = blaze_int::idx(read32(bytes, 5, "a dictionary's values size")?);
-                let (values, size) = Blocks::open(&bytes[9.min(bytes.len())..], at + 9)?;
+                let values_at = at.saturating_add(9);
+                let rest = bytes.get(9..).ok_or(EncError::Corrupt { what: "missing dictionary values", at: values_at })?;
+                let (values, size) = Blocks::open(rest, values_at)?;
                 if size != values_size {
-                    return Err(EncError::Corrupt { what: "a dictionary's values of another size", at: at + 5 });
+                    return Err(EncError::Corrupt { what: "a dictionary's values of another size", at: at.saturating_add(5) });
                 }
-                let (codes, codes_size) = Blocks::open(&bytes[9 + size..], at + 9 + size)?;
+                let codes_at = values_at.saturating_add(size);
+                let encoded = rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: codes_at })?;
+                let (codes, codes_size) = Blocks::open(encoded, codes_at)?;
                 if codes.len != len || (values.len == 0 && len > 0) {
-                    return Err(EncError::Corrupt { what: "a dictionary's codes of another length", at: at + 1 });
+                    return Err(EncError::Corrupt { what: "a dictionary's codes of another length", at: at.saturating_add(1) });
                 }
                 Ok((IntView::Dict { values, codes }, 9 + size + codes_size))
             }
@@ -326,7 +338,9 @@ impl<'a> IntView<'a> {
     pub fn len(&self) -> usize {
         match self {
             IntView::Blocks(blocks) => blocks.len,
-            IntView::Dict { codes, .. } => codes.len,
+            // Public variants can pair independently opened blocks. Without
+            // any values, even a nonempty codes column has no readable rows.
+            IntView::Dict { values, codes } => if values.len == 0 { 0 } else { codes.len },
         }
     }
 
@@ -334,21 +348,43 @@ impl<'a> IntView<'a> {
         self.len() == 0
     }
 
-    /// Value `i`, below `len`.
-    #[inline]
+    /// Value `i`, or zero outside the column. Zero is also a valid value,
+    /// so check `i < len()` first to distinguish missing rows.
+    #[inline(always)]
     pub fn get(&self, i: usize) -> u64 {
         match self {
             IntView::Blocks(blocks) => blocks.get(i),
-            IntView::Dict { values, codes } => values.get(code_index(codes.get(i), values.len)),
+            IntView::Dict { values, codes } => {
+                if i >= codes.len { return 0; }
+                values.get(code_index(codes.get(i), values.len))
+            }
         }
     }
 
+    /// Adjacent string offsets usually share a directory entry. Columns opened
+    /// from other writers may use any scheme, including a dictionary.
+    #[inline(always)]
+    pub(super) fn offsets(&self, i: usize) -> (u64, u64) {
+        if i >= self.len().saturating_sub(1) {
+            return (0, 0);
+        }
+        if let IntView::Blocks(blocks) = self {
+            let j = i % BLOCK;
+            if j != BLOCK - 1 {
+                let Some(e) = blocks.entry(i / BLOCK) else { return (0, 0) };
+                return (block::get(&e, blocks.bodies, j), block::get(&e, blocks.bodies, j + 1));
+            }
+        }
+        let end = self.get(i + 1);
+        (self.get(i), end)
+    }
+
     pub fn blocks(&self) -> usize {
-        self.len().div_ceil(BLOCK)
+        super::groups(self.len(), BLOCK)
     }
 
     /// Fills `out` (at least [`BLOCK`] long) with block `b`'s values, unpacked by vector;
-    /// how many.
+    /// returns zero without writing for a missing block or a short buffer.
     pub fn decode_block(&self, b: usize, out: &mut [u64]) -> usize {
         self.decode_block_as(b, out, true)
     }
@@ -362,8 +398,11 @@ impl<'a> IntView<'a> {
         match self {
             IntView::Blocks(blocks) => blocks.decode_block(b, out, vector),
             IntView::Dict { values, codes } => {
+                if values.len == 0 {
+                    return 0;
+                }
                 let n = codes.decode_block(b, out, vector);
-                for v in &mut out[..n] {
+                for v in out.iter_mut().take(n) {
                     *v = values.get(code_index(*v, values.len));
                 }
                 n

@@ -67,13 +67,29 @@ impl PartBudget {
         }
     }
 
-    /// Relative allocation weight used when distributing an asset-level total budget.
+    /// Relative allocation weight. Standalone queries use the default weight of 1 for an
+    /// invalid override. Model admission and export instead reject invalid overrides.
     #[inline]
     pub fn weight(self) -> f32 {
         match self {
             PartBudget::Detailed { weight, .. } if weight.is_finite() && weight > 0.0 => weight,
-            _ => 1.0,
+            PartBudget::Auto | PartBudget::MaxTriangles(_) | PartBudget::Detailed { .. } => 1.0,
         }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), ModelError> {
+        if let PartBudget::Detailed { tolerance, min_feature, max_error, weight, .. } = self {
+            if !weight.is_finite() || weight <= 0.0 {
+                return Err(ModelError::Argument { function: "PartBudget", arg: "weight", accepted: "finite and positive" });
+            }
+            if tolerance.is_some_and(|t| !t.is_positive()) || min_feature.is_some_and(|m| !m.is_positive()) {
+                return Err(ModelError::Argument { function: "PartBudget", arg: "tolerance/min_feature", accepted: "positive lengths" });
+            }
+            if max_error.is_some_and(|e| e < Length::ZERO) {
+                return Err(ModelError::Argument { function: "PartBudget", arg: "max_error", accepted: "a nonnegative length" });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -89,7 +105,7 @@ pub struct Part<K: Ex = Bound> {
     pub name: Name,
     /// Material role index into `ExportOpts::materials` (defaults to `MaterialRole(0)`).
     pub material: MaterialRole,
-    /// Optional parent part in a scene/model hierarchy (defaults to `None` for a root node).
+    /// Optional exported parent. The placement stays absolute in the CAD assembly.
     pub parent: Option<PartId>,
     /// Per-part triangle budget and tessellation override (defaults to [`PartBudget::Auto`]).
     pub budget: PartBudget,
@@ -272,11 +288,13 @@ pub fn round_edges_planted<K: AtLeastInside, P: Planted<CadPlant>>(
     if o.step <= Length::ZERO {
         return Err(ModelError::Argument { function: "round_edges", arg: "step", accepted: "a length above zero" });
     }
+    // The grown surface is where the distance is `radius`: the band holds that and four steps.
+    let band = o.step.as_nm().checked_mul(4).and_then(|steps| o.radius.as_nm().checked_add(steps))
+        .map(Length::nm)
+        .ok_or(ModelError::Argument { function: "round_edges", arg: "radius + 4 * step", accepted: "a representable length" })?;
     let eroded = g.erode(s, OffsetOpts { by: o.radius, .. }).map_err(ModelError::Cad)?;
     let exact = g.redistance(eroded).map_err(ModelError::Cad)?;
-    // The grown surface is where the distance is `radius`: the band holds that and four steps.
-    let band = o.radius + o.step * 4.0;
-    solve_redistance(g, exact, RedistanceOpts { scratch: o.scratch, step: o.step, band, .. }).map_err(ModelError::Mesh)?;
+    solve_redistance(g, exact, RedistanceOpts { scratch: o.scratch, step: o.step, band, .. })?;
     let by = if plant.has(RoundPlant::GrowShort) { o.radius / 2.0 } else { o.radius };
     g.grow(exact, OffsetOpts { by, name: o.name }).map_err(ModelError::Cad)
 }
@@ -324,6 +342,20 @@ pub struct MeshPartOpts<'a, 's> {
     pub auto_grid: bool = true,
 }
 
+pub(crate) fn checked_grid(
+    bounds: &blaze_math::Aabb3,
+    tolerance: Length,
+    min_feature: Option<Length>,
+) -> Result<GridSizing, ModelError> {
+    if !tolerance.is_positive() {
+        return Err(ModelError::Argument { function: "auto_grid", arg: "tolerance", accepted: "a positive length" });
+    }
+    if min_feature.is_some_and(|m| !m.is_positive()) {
+        return Err(ModelError::Argument { function: "auto_grid", arg: "min_feature", accepted: "a positive length" });
+    }
+    Ok(auto_grid(bounds, tolerance, min_feature))
+}
+
 /// The part's mesh in its own frame (the placement goes on the glTF node), each piece read from
 /// `cache` when given and there: moving a part re-meshes nothing.
 pub fn mesh_part<'a, K: Ex, P: Planted<CadPlant>>(
@@ -334,7 +366,7 @@ pub fn mesh_part<'a, K: Ex, P: Planted<CadPlant>>(
 ) -> Result<Meshed<'a>, ModelError> {
     let t = part_tape(g, part, Detail::Full, o.scratch)?;
     let GridSizing { piece, feature } = if o.auto_grid {
-        let auto = auto_grid(&t.aabb(), o.tolerance, o.min_feature);
+        let auto = checked_grid(&t.aabb(), o.tolerance, o.min_feature)?;
         GridSizing { piece: o.piece.unwrap_or(auto.piece), feature: o.feature.unwrap_or(auto.feature) }
     } else {
         let def = MeshOpts { alloc: o.alloc, scratch: o.scratch, tolerance: o.tolerance, .. };
@@ -399,24 +431,56 @@ pub struct MassProperties {
 /// Mass properties of a verified mesh of uniform `density`, by exact polyhedral integrals over
 /// its triangles (blaze-cad-mesh's `mass_properties`): exact for the mesh, and within the
 /// mesher's stated bound of the solid's.
+///
+/// Out-of-range components saturate to their nearest finite endpoint and NaNs map
+/// to zero. Use [`checked_mass_properties`] to reject an unrepresentable result.
 pub fn mass_properties(mesh: &Verified<'_>, density: Density) -> MassProperties {
     mass_properties_planted(mesh, density, NoPlant)
 }
 
 /// [`mass_properties`] with a planted bug, for the tests' controls.
 pub fn mass_properties_planted(mesh: &Verified<'_>, density: Density, plant: impl Planted<MassPlant>) -> MassProperties {
+    bounded_mass_properties(mesh, density, plant).0
+}
+
+/// Fallible mass properties for imported geometry and caller-supplied densities.
+pub fn checked_mass_properties(mesh: &Verified<'_>, density: Density) -> Result<MassProperties, ModelError> {
+    let (properties, error) = bounded_mass_properties(mesh, density, NoPlant);
+    match error {
+        None => Ok(properties),
+        Some(cause) => Err(cause),
+    }
+}
+
+fn bounded_mass_properties(
+    mesh: &Verified<'_>,
+    density: Density,
+    plant: impl Planted<MassPlant>,
+) -> (MassProperties, Option<ModelError>) {
     let m = blaze_cad_mesh::mass_properties(mesh);
+    let mut error = None;
+    let bounded = |x: f64| if x.is_nan() { 0.0 } else { x.clamp(f64::MIN, f64::MAX) };
+    let mass = density.as_kg_per_m3() * m.volume.as_m3();
+    if !mass.is_finite() {
+        error = Some(ModelError::Argument { function: "mass_properties", arg: "density", accepted: "finite scaled mass" });
+    }
+    let centre = m.centroid.map(|x| match crate::region::checked_m(x) {
+        Ok(length) => length,
+        Err(_) => {
+            error.get_or_insert(ModelError::Argument { function: "mass_properties", arg: "mesh", accepted: "a representable centroid" });
+            Length::nm(crate::trunc_i64(blaze_math::round(x * 1e9)))
+        }
+    });
     let rho = if plant.has(MassPlant::InertiaUnscaled) { 1.0 } else { density.as_kg_per_m3() };
     let mut inertia = [[0.0f64; 3]; 3];
     for (row, unit) in inertia.iter_mut().zip(m.inertia.iter()) {
         for (x, u) in row.iter_mut().zip(unit.iter()) {
             *x = u * rho;
+            if !x.is_finite() {
+                error.get_or_insert(ModelError::Argument { function: "mass_properties", arg: "density", accepted: "finite scaled inertia" });
+                *x = bounded(*x);
+            }
         }
     }
-    MassProperties {
-        volume: m.volume,
-        mass: density * m.volume,
-        centre: [Length::m(m.centroid[0]), Length::m(m.centroid[1]), Length::m(m.centroid[2])],
-        inertia,
-    }
+    (MassProperties { volume: m.volume, mass: Mass::kg(bounded(mass)), centre, inertia }, error)
 }

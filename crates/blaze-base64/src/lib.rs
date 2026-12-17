@@ -31,9 +31,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::alloc::Allocator;
 use core::fmt;
 
@@ -50,6 +47,7 @@ pub use plant::Base64Plant;
 
 /// The value of a byte that is no symbol of an alphabet.
 const NOT_A_SYMBOL: u8 = 0xFF;
+const INITIAL_BYTES: usize = 4096;
 
 /// An alphabet of 64 symbols and the table back from a byte to its value.
 #[derive(Debug)]
@@ -59,21 +57,26 @@ pub struct Alphabet {
 }
 
 impl Alphabet {
-    /// The alphabet of `symbols`, in value order. Panics at compile time (the constants below
-    /// are built in a `const`) when a symbol repeats or is `=`.
-    #[expect(
-        blaze::as_cast,
-        reason = "a `const fn`, where `From` is not callable: a byte widened to an index, and an index below 64 narrowed to the byte of its value"
-    )]
+    /// The alphabet of `symbols`, in value order. Panics if a symbol is outside ASCII,
+    /// repeats, or is `=`. Constant alphabets are checked at compile time.
     pub const fn new(symbols: &[u8; 64]) -> Alphabet {
         let mut values = [NOT_A_SYMBOL; 256];
-        let mut i = 0;
-        while i < 64 {
-            let symbol = symbols[i];
-            assert!(symbol != b'=', "`=` is the padding, never a symbol");
-            assert!(values[symbol as usize] == NOT_A_SYMBOL, "a base64 symbol repeats");
-            values[symbol as usize] = i as u8;
+        let mut remaining: &[u8] = symbols;
+        let mut i = 0u8;
+        while let [symbol, rest @ ..] = remaining {
+            assert!(symbol.is_ascii(), "base64 symbols must be ASCII");
+            assert!(*symbol != b'=', "`=` is the padding, never a symbol");
+            // Zero-extend in const evaluation, where usize::from is unavailable.
+            let mut index = 0usize.to_le_bytes();
+            let [low, ..] = &mut index;
+            *low = *symbol;
+            let (_, tail) = values.split_at_mut(usize::from_le_bytes(index));
+            if let [slot, ..] = tail {
+                assert!(*slot == NOT_A_SYMBOL, "a base64 symbol repeats");
+                *slot = i;
+            }
             i += 1;
+            remaining = rest;
         }
         Alphabet { symbols: *symbols, values }
     }
@@ -81,7 +84,16 @@ impl Alphabet {
     /// The symbol for the value `v` (its low six bits).
     #[inline]
     fn symbol(&self, v: u8) -> u8 {
-        self.symbols[usize::from(v & 0x3F)]
+        self.symbols.get(usize::from(v & 0x3f)).copied().unwrap_or_default()
+    }
+
+    #[inline]
+    fn value(&self, byte: u8, at: usize) -> Result<u8, DecodeError> {
+        match self.values.get(usize::from(byte)).copied() {
+            Some(NOT_A_SYMBOL) if byte == b'=' => Err(DecodeError::Padding { at }),
+            Some(NOT_A_SYMBOL) | None => Err(DecodeError::NotASymbol { at, byte }),
+            Some(v) => Ok(v),
+        }
     }
 }
 
@@ -149,8 +161,8 @@ impl Forgiving {
         let mut end = buf.len();
         let mut pads = 0usize;
         let mut first_pad = end;
-        while let Some(at) = end.checked_sub(1) {
-            match buf[at] {
+        for (at, &byte) in buf.iter().enumerate().rev() {
+            match byte {
                 b if is_space(b) => {}
                 b'=' if pads == 2 => return Err(DecodeError::Padding { at }),
                 b'=' => {
@@ -161,18 +173,13 @@ impl Forgiving {
             }
             end = at;
         }
-        let values = &self.alphabet.values;
         let (mut acc, mut held, mut o, mut symbols) = (0u32, 0usize, 0usize, 0usize);
         for at in 0..end {
-            let byte = buf[at];
+            let byte = *buf.get(at).ok_or(DecodeError::Length { len: end })?;
             if is_space(byte) {
                 continue;
             }
-            let v = match values[usize::from(byte)] {
-                NOT_A_SYMBOL if byte == b'=' => return Err(DecodeError::Padding { at }),
-                NOT_A_SYMBOL => return Err(DecodeError::NotASymbol { at, byte }),
-                v => v,
-            };
+            let v = self.alphabet.value(byte, at)?;
             acc = (acc << 6) | u32::from(v);
             held += 1;
             symbols += 1;
@@ -180,9 +187,8 @@ impl Forgiving {
                 // Four symbols are 24 bits; the output index trails the input's, so this writes
                 // only bytes already read.
                 let [_, b0, b1, b2] = acc.to_be_bytes();
-                buf[o] = b0;
-                buf[o + 1] = b1;
-                buf[o + 2] = b2;
+                buf.get_mut(o..o + 3).ok_or(DecodeError::Length { len: symbols })?
+                    .copy_from_slice(&[b0, b1, b2]);
                 o += 3;
                 (acc, held) = (0, 0);
             }
@@ -192,17 +198,17 @@ impl Forgiving {
             // 12 bits: one byte, four bits dropped.
             2 => {
                 let [.., b0] = (acc >> 4).to_be_bytes();
-                buf[o] = b0;
+                *buf.get_mut(o).ok_or(DecodeError::Length { len: symbols })? = b0;
                 o += 1;
             }
             // 18 bits: two bytes, two bits dropped.
             3 => {
                 let [.., b0, b1] = (acc >> 2).to_be_bytes();
-                buf[o] = b0;
-                buf[o + 1] = b1;
+                buf.get_mut(o..o + 2).ok_or(DecodeError::Length { len: symbols })?
+                    .copy_from_slice(&[b0, b1]);
                 o += 2;
             }
-            _ => return Err(DecodeError::Length { len: symbols + pads }),
+            _ => return Err(DecodeError::Length { len: symbols }),
         }
         if pads > 0 && (symbols + pads) % 4 != 0 {
             return Err(DecodeError::Padding { at: first_pad });
@@ -280,10 +286,10 @@ impl Engine {
     pub const fn encoded_len(&self, len: usize) -> Option<usize> {
         let Some(full) = (len / 3).checked_mul(4) else { return None };
         let tail = match (len % 3, self.padding) {
-            (0, _) => 0,
+            (0, Padding::Padded | Padding::Unpadded) => 0,
             (_, Padding::Padded) => 4,
             (1, Padding::Unpadded) => 2,
-            _ => 3,
+            (_, Padding::Unpadded) => 3,
         };
         full.checked_add(tail)
     }
@@ -317,64 +323,65 @@ impl Engine {
         let Some(out) = out.get_mut(..need) else {
             return Err(OutputTooSmall { need, have: out.len() });
         };
+        let mut slots = out.iter_mut();
+        self.encode_quanta(input, plant, |bytes| {
+            for (&byte, slot) in bytes.iter().zip(slots.by_ref()) {
+                *slot = byte;
+            }
+        });
+        Ok(need)
+    }
+
+    /// Emit a whole quantum per call, with padding confined to the last quantum.
+    fn encode_quanta(
+        &self,
+        mut input: &[u8],
+        plant: impl Planted<Base64Plant>,
+        mut write: impl FnMut(&[u8]),
+    ) {
         let a = self.alphabet;
-        let mut chunks = input.chunks_exact(3);
-        let mut o = 0;
-        for chunk in chunks.by_ref() {
-            let (b0, b1, b2) = (chunk[0], chunk[1], chunk[2]);
-            let quad = &mut out[o..o + 4];
-            quad[0] = a.symbol(b0 >> 2);
-            quad[1] = a.symbol((b0 << 4) | (b1 >> 4));
-            quad[2] = a.symbol((b1 << 2) | (b2 >> 6));
-            quad[3] = a.symbol(b2);
-            o += 4;
+        while let &[b0, b1, b2, ref rest @ ..] = input {
+            write(&[
+                a.symbol(b0 >> 2),
+                a.symbol((b0 << 4) | (b1 >> 4)),
+                a.symbol((b1 << 2) | (b2 >> 6)),
+                a.symbol(b2),
+            ]);
+            input = rest;
         }
-        match *chunks.remainder() {
+        match *input {
             [] => {}
             [b0] => {
-                out[o] = a.symbol(b0 >> 2);
-                out[o + 1] = a.symbol(b0 << 4);
-                o += 2;
+                let (x, y) = (a.symbol(b0 >> 2), a.symbol(b0 << 4));
+                match self.padding {
+                    Padding::Padded => write(&[x, y, b'=', b'=']),
+                    Padding::Unpadded => write(&[x, y]),
+                }
             }
-            [b0, b1] => {
-                out[o] = a.symbol(b0 >> 2);
-                out[o + 1] = a.symbol((b0 << 4) | (b1 >> 4));
+            [b0, b1, ..] => {
                 let third = b1 << 2;
                 let third = if plant.has(Base64Plant::TailSetsBit) { third | 1 } else { third };
-                out[o + 2] = a.symbol(third);
-                o += 3;
+                let x = a.symbol(b0 >> 2);
+                let y = a.symbol((b0 << 4) | (b1 >> 4));
+                let z = a.symbol(third);
+                match self.padding {
+                    Padding::Padded => write(&[x, y, z, b'=']),
+                    Padding::Unpadded => write(&[x, y, z]),
+                }
             }
-            _ => unreachable!("`chunks_exact(3)` leaves fewer than three"),
         }
-        while o < need {
-            out[o] = b'=';
-            o += 1;
-        }
-        Ok(need)
     }
 
     /// Appends the encoding of `input` to `out`.
     pub fn encode_append<A: Allocator>(&self, input: &[u8], out: &mut String<A>) {
         if let Some(need) = self.encoded_len(input.len()) {
-            out.reserve(need);
+            out.reserve(need.min(INITIAL_BYTES));
         }
-        // 48 bytes are 64 symbols with no padding; the last piece is padded as a whole input.
-        let mut buf = [0u8; 64];
-        let mut pieces = input.chunks(48).peekable();
-        while let Some(piece) = pieces.next() {
-            let engine = match pieces.peek() {
-                Some(_) => Engine { padding: Padding::Unpadded, ..*self },
-                None => *self,
-            };
-            let n = match engine.encode_into(piece, &mut buf) {
-                Ok(n) => n,
-                Err(small) => unreachable!("64 symbols hold 48 bytes: {small}"),
-            };
-            match core::str::from_utf8(&buf[..n]) {
-                Ok(text) => out.push_str(text),
-                Err(error) => unreachable!("base64 symbols are ASCII: {error}"),
+        self.encode_quanta(input, NoPlant, |symbols| {
+            for &byte in symbols {
+                out.push(char::from(byte));
             }
-        }
+        });
     }
 
     /// Appends `input` encoded to `out`, bytes in the caller's allocator: [`Engine::encode_append`]
@@ -383,18 +390,7 @@ impl Engine {
         if let Some(need) = self.encoded_len(input.len()) {
             out.reserve(need);
         }
-        let mut buf = [0u8; 64];
-        let mut pieces = input.chunks(48).peekable();
-        while let Some(piece) = pieces.next() {
-            let engine = match pieces.peek() {
-                Some(_) => Engine { padding: Padding::Unpadded, ..*self },
-                None => *self,
-            };
-            match engine.encode_into(piece, &mut buf) {
-                Ok(n) => out.extend_from_slice(&buf[..n]),
-                Err(small) => unreachable!("64 symbols hold 48 bytes: {small}"),
-            }
-        }
+        self.encode_quanta(input, NoPlant, |symbols| out.extend_from_slice(symbols));
     }
 
     /// The encoding of `input`, in `alloc`.
@@ -409,26 +405,40 @@ impl Engine {
     pub fn decode_into(&self, input: &[u8], out: &mut [u8]) -> Result<usize, DecodeError> {
         let symbols = self.symbols_of(input)?;
         let need = self.decoded_len_most(symbols);
-        let Some(out) = out.get_mut(..need) else {
-            return Err(DecodeError::OutputTooSmall(OutputTooSmall { need, have: out.len() }));
-        };
-        let values = &self.alphabet.values;
+        let have = out.len();
+        if have < need {
+            return Err(DecodeError::OutputTooSmall(OutputTooSmall { need, have }));
+        }
+        let mut slots = out.iter_mut();
+        self.decode_symbols(input, symbols, |byte| {
+            let slot = slots.next().ok_or(DecodeError::OutputTooSmall(OutputTooSmall {
+                need: have + 1,
+                have,
+            }))?;
+            *slot = byte;
+            Ok(())
+        })
+    }
+
+    /// The same canonical checks apply when validating before allocation and when writing.
+    fn decode_symbols(
+        &self,
+        input: &[u8],
+        symbols: usize,
+        mut write: impl FnMut(u8) -> Result<(), DecodeError>,
+    ) -> Result<usize, DecodeError> {
         let value = |at: usize| -> Result<u8, DecodeError> {
-            let byte = input[at];
-            match values[usize::from(byte)] {
-                NOT_A_SYMBOL if byte == b'=' => Err(DecodeError::Padding { at }),
-                NOT_A_SYMBOL => Err(DecodeError::NotASymbol { at, byte }),
-                v => Ok(v),
-            }
+            let byte = *input.get(at).ok_or(DecodeError::Length { len: input.len() })?;
+            self.alphabet.value(byte, at)
         };
         let full = symbols / 4 * 4;
         let mut o = 0;
         let mut i = 0;
         while i < full {
             let (v0, v1, v2, v3) = (value(i)?, value(i + 1)?, value(i + 2)?, value(i + 3)?);
-            out[o] = (v0 << 2) | (v1 >> 4);
-            out[o + 1] = (v1 << 4) | (v2 >> 2);
-            out[o + 2] = (v2 << 6) | v3;
+            write((v0 << 2) | (v1 >> 4))?;
+            write((v1 << 4) | (v2 >> 2))?;
+            write((v2 << 6) | v3)?;
             i += 4;
             o += 3;
         }
@@ -439,7 +449,7 @@ impl Engine {
                 if v1 & 0x0F != 0 {
                     return Err(DecodeError::TrailingBits { at: i + 1 });
                 }
-                out[o] = (v0 << 2) | (v1 >> 4);
+                write((v0 << 2) | (v1 >> 4))?;
                 o += 1;
             }
             3 => {
@@ -447,22 +457,24 @@ impl Engine {
                 if v2 & 0x03 != 0 {
                     return Err(DecodeError::TrailingBits { at: i + 2 });
                 }
-                out[o] = (v0 << 2) | (v1 >> 4);
-                out[o + 1] = (v1 << 4) | (v2 >> 2);
+                write((v0 << 2) | (v1 >> 4))?;
+                write((v1 << 4) | (v2 >> 2))?;
                 o += 2;
             }
-            _ => unreachable!("`symbols_of` refuses a last quantum of one symbol"),
+            _ => return Err(DecodeError::Length { len: input.len() }),
         }
         Ok(o)
     }
 
-    /// The decoding of `input`, in `alloc`.
+    /// The decoding of `input`, in `alloc`. Invalid input allocates nothing.
     pub fn decode_in<A: Allocator>(&self, input: &[u8], alloc: A) -> Result<Vec<u8, A>, DecodeError> {
         let symbols = self.symbols_of(input)?;
-        let mut out = Vec::new_in(alloc);
-        out.resize(self.decoded_len_most(symbols), 0);
-        let n = self.decode_into(input, out.as_mut_slice())?;
-        out.truncate(n);
+        let need = self.decode_symbols(input, symbols, |_| Ok(()))?;
+        let mut out = Vec::with_capacity_in(need, alloc);
+        self.decode_symbols(input, symbols, |byte| {
+            out.push(byte);
+            Ok(())
+        })?;
         Ok(out)
     }
 

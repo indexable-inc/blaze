@@ -63,13 +63,15 @@ pub fn tag_prim(tag_ty: Ty) -> Result<Prim, NicheRefused> {
 /// "Niches", and [`Niche`]): the scalar at `tag_offset` whose valid values are
 /// `0..=valid_end`; the values after `valid_end` are what an enclosing enum may take.
 ///
-/// `n.tag_ty` is one [`tag_prim`] accepts: [`niche_of`] only makes such, and
-/// [`state_row_niche`] checks before it calls this. Another is a broken invariant of the
-/// caller, and it fails this one job naming the type.
+/// An unsupported tag offers no reusable values. Use [`state_row_niche`] for
+/// a diagnostic on untrusted input.
 pub fn row_niche(n: StateNiche) -> Niche {
     let prim = match tag_prim(n.tag_ty) {
         Ok(prim) => prim,
-        Err(refused) => panic!("{refused}: {:?}", n.tag_ty),
+        Err(_) => return Niche {
+            offset: u64::from(n.tag_offset),
+            scalar: Scalar::full(Prim::Int { bytes: 1, signed: false }),
+        },
     };
     Niche { offset: u64::from(n.tag_offset), scalar: Scalar { prim, valid: WrappingRange { start: 0, end: u128::from(n.valid_end) } } }
 }
@@ -77,7 +79,8 @@ pub fn row_niche(n: StateNiche) -> Niche {
 /// The layout row's niche of a state of shape `state` whose tag the world answered as `n`:
 /// `None` when the tag has no invalid value (every value of its width is a tag in use).
 /// Refused by name: an answer about another tag than the shape's, a tag type the pass does not
-/// make, a valid range past the tag's width, or a tag outside the state's bytes.
+/// make, a range missing mandatory states or exceeding the tag's width, or a tag
+/// outside the state's bytes.
 pub fn state_row_niche(n: StateNiche, state: StateShape) -> Result<Option<Niche>, NicheRefused> {
     if n.tag_offset != state.tag_offset || n.tag_ty != state.tag_ty {
         return Err(NicheRefused::OtherTag);
@@ -86,7 +89,9 @@ pub fn state_row_niche(n: StateNiche, state: StateShape) -> Result<Option<Niche>
     if u64::from(n.tag_offset) + prim.size() > u64::from(state.size) {
         return Err(NicheRefused::TagOutside);
     }
-    if u128::from(n.valid_end) > mask(prim.bits()) {
+    // Even a body with no suspension points can return or panic. Neither
+    // state may be reused as a discriminant by an enclosing enum.
+    if n.valid_end < FIRST_POINT - 1 || u128::from(n.valid_end) > mask(prim.bits()) {
         return Err(NicheRefused::RangePastWidth);
     }
     let niche = row_niche(n);
@@ -103,7 +108,7 @@ pub enum NicheRefused {
     TagType,
     /// The tag does not lie inside the state's bytes.
     TagOutside,
-    /// `valid_end` does not fit the tag's width.
+    /// The range omits mandatory states or exceeds the tag's width.
     RangePastWidth,
 }
 
@@ -114,7 +119,7 @@ impl NicheRefused {
             NicheRefused::OtherTag => "a coroutine's tag niche about another tag than its state's (ASYNC.md D-A7)",
             NicheRefused::TagType => "a coroutine's tag that is not i8, i16 or i32 (ASYNC.md D-A7)",
             NicheRefused::TagOutside => "a coroutine's tag outside its state's bytes (ASYNC.md D-A7)",
-            NicheRefused::RangePastWidth => "a coroutine's tag range past its tag's width (ASYNC.md D-A7)",
+            NicheRefused::RangePastWidth => "a coroutine's tag range missing mandatory states or past its tag's width (ASYNC.md D-A7)",
         }
     }
 }
@@ -123,4 +128,14 @@ impl fmt::Display for NicheRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.what())
     }
+}
+
+#[test]
+fn niche_includes_all_mandatory_states() {
+    let state = StateShape { size: 1, align: 0, tag_offset: 0, tag_ty: Ty::I8 };
+    let niche = |valid_end| state_row_niche(StateNiche { tag_offset: 0, tag_ty: Ty::I8, valid_end }, state);
+    assert!(matches!(niche(1), Err(NicheRefused::RangePastWidth)));
+    assert!(matches!(niche(2), Ok(Some(_))));
+    assert!(matches!(niche(255), Ok(None)));
+    assert!(matches!(niche(256), Err(NicheRefused::RangePastWidth)));
 }

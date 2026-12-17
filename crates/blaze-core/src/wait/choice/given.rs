@@ -9,7 +9,7 @@
 
 #[cfg(doc)]
 use super::SANDBOXED;
-use super::{MarkRefused, OsString, Waits, choose};
+use super::{MarkRefused, OsString, Waits, select};
 
 /// The driver the launcher's mark asks for: [`Waits::Direct`] where [`SANDBOXED`] is `1`,
 /// [`Waits::Ring`] where it is not set. Reads nothing but `value` and chooses nothing.
@@ -32,13 +32,9 @@ pub fn waits_of(value: Option<&str>) -> Result<Waits, MarkRefused> {
 ///
 /// As [`waits_of`]: a refused mark chooses nothing.
 ///
-/// # Panics
-///
-/// As [`choose`].
+/// Returns the active driver if another caller chose first.
 pub fn choose_from(value: Option<&str>) -> Result<Waits, MarkRefused> {
-    let waits = waits_of(value)?;
-    choose(waits);
-    Ok(waits)
+    waits_of(value).map(select)
 }
 
 #[cfg(test)]

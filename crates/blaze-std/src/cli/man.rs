@@ -8,7 +8,7 @@
 use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 use super::{
     CommandSpec, MAX_SUBCOMMAND_DEPTH, PossibleValue, TryStringWriter, has_long, has_short,
@@ -585,21 +585,23 @@ pub fn render_all_man_pages_in<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<ManPage<A>, A>, AllocFailure> {
     let mut pages = Vec::new_in(alloc);
-    let mut path: Vec<&str, A> = Vec::new_in(alloc);
-    let mut stack: Vec<(&CommandSpec<'_>, usize), A> = Vec::new_in(alloc);
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut path = LinearGuard::new(cap::Vec::<&str>::new(), move |v| v.drop_with(grant));
+    let mut stack = LinearGuard::new(cap::Vec::<(&CommandSpec<'_>, usize)>::new(), move |v| v.drop_with(grant));
 
-    path.try_push(root.name).map_err(|r| r.why)?;
+    with alloc = grant { path.try_push(root.name) }.map_err(|r| r.why)?;
     let root_filename = build_man_filename_in(path.as_slice(), opts.section, alloc)?;
     let root_content = render_man_in(root, path.as_slice(), opts, alloc)?;
     pages.try_push(ManPage { filename: root_filename, content: root_content }).map_err(|r| r.why)?;
-    stack.try_push((root, 0)).map_err(|r| r.why)?;
+    with alloc = grant { stack.try_push((root, 0)) }.map_err(|r| r.why)?;
 
     while let Some((cmd, next_idx)) = stack.pop() {
         if next_idx >= cmd.subcommands.len() {
             let _ = path.pop();
             continue;
         }
-        stack.try_push((cmd, next_idx + 1)).map_err(|r| r.why)?;
+        with alloc = grant { stack.try_push((cmd, next_idx + 1)) }.map_err(|r| r.why)?;
         let Some(sub) = cmd.subcommands.get(next_idx) else {
             continue;
         };
@@ -609,11 +611,11 @@ pub fn render_all_man_pages_in<A: Allocator + Copy>(
         if path.len() > MAX_SUBCOMMAND_DEPTH {
             continue;
         }
-        path.try_push(sub.name).map_err(|r| r.why)?;
+        with alloc = grant { path.try_push(sub.name) }.map_err(|r| r.why)?;
         let filename = build_man_filename_in(path.as_slice(), opts.section, alloc)?;
         let content = render_man_in(sub.spec, path.as_slice(), opts, alloc)?;
         pages.try_push(ManPage { filename, content }).map_err(|r| r.why)?;
-        stack.try_push((sub.spec, 0)).map_err(|r| r.why)?;
+        with alloc = grant { stack.try_push((sub.spec, 0)) }.map_err(|r| r.why)?;
     }
 
     Ok(pages)

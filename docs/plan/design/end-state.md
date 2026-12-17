@@ -683,11 +683,8 @@ of the worker (D171), and never re-measures what bstd measures.
   the CPU's counter, with no `dyn` call, allocation or lock; a `Sink` is the other reader. The
   process's profile ring is one of the statics C3 allows. The macros keep the call shape the
   crates wrote (`info_span!`, `warn!`, `field::Empty` then `record`), and a site nobody records
-  costs one relaxed load and a branch. The `tracing` crate is gone from blaze's code (left:
-  blaze-proc-macro's `runtime` feature, and blaze-trace's `examples/cost.rs` comparison); the
-  vendored crates that used it (quinn-proto, ra-ap-rustc_pattern_analysis) carry a
-  `0001-no-tracing` patch that tools/vendor/sync.py replays on each bump
-  (vendor/<crate>/PATCHES.md).
+  costs one relaxed load and a branch. The old `0001-no-tracing` patch and vendor sync script are gone. The QUIC core
+  now lives in `crates/blaze-quic`.
 - **The sampler is part of it** (the owner, 2026-11-20 19:31: "ideally ... have some kind of
   sampler or something that you can figure out hot spots ... by default"). Counters say how much
   a span used; only a sampler says WHERE in the code. The runtime owns one: a sampler thread
@@ -1335,8 +1332,8 @@ Rule 66 was reached again on the borrow lowering's call relation: after D156 was
 13:40) the old paths still took new paths ("closed call through the impl row", a `JoinedSuperset`
 step). An outside reviewer read the code and ruled: REBUILD, by finishing the switch that is
 half built. The contract crate (`crates/blaze-borrow` `inst.rs`, `relate.rs`), the seam
-(`blaze-flow-lower/src/one_call.rs` `CallRule`: `OldPaths`, `OneRule`; `type Production`) and the
-call-by-call oracle (`oracle.rs`) exist. Eleven relating paths are in production; each pairs two
+(`CallRule`, now in `crates/blaze-borrow/src/lower/one_call.rs` with `Production = OneRule`) and the
+call-by-call oracle (`oracle.rs`) exist. At the time of the verdict, eleven relating paths were in production. Each paired two
 DIFFERENT structures by counting (flow positions against column slots, an erased type against a
 column laid by a second walk, typeck rows by ordinal). `Slot::Joined` cannot be made exact
 without substituting the impl's value, which is the one rule.

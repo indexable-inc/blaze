@@ -9,9 +9,10 @@
 //! public values (the key, the message, the signature), so it needs no secret-independent
 //! timing, no zeroing of memory and no defence against a side channel: variable-time code
 //! (signed-digit windows, early exits, branches on the data) is sound, and that is what makes it
-//! small enough to own. Signing handles a secret and needs all of those; the writer of the cache
-//! is CI, which signs with its own tooling, so blaze never signs. Nor is there batch
-//! verification: a reader checks one head per namespace per command.
+//! small enough to own. Signing handles a secret and needs all of those protections.
+//! `blaze-security` implements signing separately in `signing::Ed25519SigningKey`.
+//! CI signs cache heads with its own tooling. This crate omits batch verification because
+//! a reader checks one head per namespace per command.
 //!
 //! # What is checked, in order
 //!
@@ -56,7 +57,7 @@
 //!
 //! The field is five 51-bit limbs with 128-bit products (`field.rs`); the double-scalar
 //! multiplication is Straus's method with width-5 signed digits for the key and width-8 ones for
-//! the base point, whose 64 odd multiples the compiler computes from its encoding (`point.rs`).
+//! the base point, whose 64 odd multiples the compiler computes from its coordinates (`point.rs`).
 //! Measured and set against its floor in `examples/cost.rs`.
 //!
 //! `no_std`, no allocation, no recursion, no unsafe code, two dependencies (blaze-int, and
@@ -71,7 +72,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 mod field;
 mod point;
@@ -87,6 +88,23 @@ use blaze_own::planted::{NoPlant, Planted, Plants};
 
 pub use point::Encoding;
 use point::Point;
+
+// Best-effort erasure of owned storage. Compiler copies and registers may remain.
+fn scrub<T: Copy>(buf: &mut [T], zero: T) {
+    buf.fill(zero);
+    core::hint::black_box(&*buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Best-effort clearing of these bytes using `black_box` and `compiler_fence`.
+pub fn scrub_bytes(buf: &mut [u8]) {
+    scrub(buf, 0);
+}
+
+/// Best-effort clearing of these words using `black_box` and `compiler_fence`.
+pub fn scrub_u64s(buf: &mut [u64]) {
+    scrub(buf, 0);
+}
 
 /// Which check refused a signature: every reason names the step of the crate's doc it failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,24 +198,26 @@ impl VerifyingKey {
         signature: &[u8; 64],
         plant: impl Planted<Plant>,
     ) -> Result<(), Refused> {
-        let (r_bytes, s_bytes) = signature.split_at(32);
-        let r_bytes: &[u8; 32] = r_bytes.try_into().expect("a signature's first half is 32 bytes");
-        let s_bytes: &[u8; 32] = s_bytes.try_into().expect("a signature's second half is 32 bytes");
-        if !scalar::is_canonical_planted(s_bytes, plant) && !plant.has(Plant::SRangeUnchecked) {
+        let mut r_bytes = [0u8; 32];
+        let mut s_bytes = [0u8; 32];
+        let (r, s) = signature.split_at(r_bytes.len());
+        r_bytes.copy_from_slice(r);
+        s_bytes.copy_from_slice(s);
+        if !scalar::is_canonical_planted(&s_bytes, plant) && !plant.has(Plant::SRangeUnchecked) {
             return Err(Refused::SNotBelowOrder);
         }
-        let r = decode_r(r_bytes, plant).map_err(Refused::REncoding)?;
+        let r = decode_r(&r_bytes, plant).map_err(Refused::REncoding)?;
         if r.is_small_order_planted(plant) {
             return Err(Refused::RSmallOrder);
         }
         let mut hasher = sha512::Sha512::new();
-        hasher.update(r_bytes);
+        hasher.update(&r_bytes);
         hasher.update(&self.bytes);
         for part in parts {
             hasher.update(part);
         }
         let k = scalar::reduce_wide(&hasher.finalize());
-        let s = scalar::from_bytes(s_bytes);
+        let s = scalar::from_bytes(&s_bytes);
         let r_check = point::double_scalar_mul_basepoint(&k, &self.minus_a, &s);
         if same_point(&r_check, &r, plant) { Ok(()) } else { Err(Refused::Mismatch) }
     }
@@ -230,15 +250,15 @@ pub(crate) fn same_point(computed: &Point, r: &Point, plant: impl Planted<Plant>
     if plant.has(Plant::CompareUnnormalised) {
         return computed.unnormalised() == r.unnormalised();
     }
-    !computed.z_is_zero() && computed.equals_planted(r, plant)
+    !computed.z_is_zero() & computed.equals_planted(r, plant)
 }
 
 /// A bug a control plants, to show the tests catch it (D165, rule 78): taken through the
 /// `Planted<Plant>` seam, which shipped code fills with [`NoPlant`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "shipped code passes NoPlant; only the controls make a plant"))]
 pub(crate) enum Plant {
     /// The code as it is.
+    #[cfg(test)]
     None,
     /// Step 4 skipped: S at or above L taken.
     SRangeUnchecked,
@@ -292,12 +312,13 @@ pub mod cost {
     /// bytes may be given) at the base point's.
     pub fn digits(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> ([i8; 256], [i8; 256]) {
         let mut hasher = crate::sha512::Sha512::new();
-        hasher.update(&signature[..32]);
+        let (r, s) = signature.split_at(32);
+        hasher.update(r);
         hasher.update(public_key);
         hasher.update(message);
         let k = scalar::reduce_wide(&hasher.finalize());
         let mut s_wide = [0u8; 64];
-        s_wide[..32].copy_from_slice(&signature[32..]);
+        s_wide.split_at_mut(32).0.copy_from_slice(s);
         let s = scalar::reduce_wide(&s_wide);
         (scalar::naf(&k, point::POINT_WIDTH), scalar::naf(&s, point::BASE_WIDTH))
     }

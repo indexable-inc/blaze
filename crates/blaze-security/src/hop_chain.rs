@@ -30,10 +30,10 @@ use core::fmt;
 use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, Vec};
 
-use crate::signing::Ed25519SigningKey;
+use crate::signing::{Ed25519SigningKey, ct_eq_32, ct_is_zero_32};
 use crate::tlog::{
     self, InclusionProof, SignedTreeHead, SignerSignature, ThresholdError, ThresholdPolicy,
-    ThresholdProof, TlogError, verify_release_in_log, verify_threshold,
+    ThresholdProof, TlogError, verify_release_in_log, verify_threshold_parts,
 };
 
 /// Magic prefix for canonical Blaze bootstrap hop chains (`BZHC01`).
@@ -60,7 +60,7 @@ pub const HOP_DIGEST_DOMAIN: &[u8] = b"blaze-bootstrap-hop-v1\0";
 pub const HOP_SIGN_DOMAIN: &[u8] = b"blaze-bootstrap-hop-sig-v1\0";
 
 /// One deterministic bootstrap hop linking a prior compiler seed to the next Blaze build fixpoint.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct BootstrapHop {
     /// `0` = genesis frozen `mblaze` DDC root; `k >= 1` = stepping-stone hop `k`.
     pub hop_index: u32,
@@ -79,6 +79,18 @@ pub struct BootstrapHop {
     pub version_tag: [u8; 32],
 }
 
+impl PartialEq for BootstrapHop {
+    fn eq(&self, other: &Self) -> bool {
+        (self.hop_index == other.hop_index)
+            & ct_eq_32(&self.prev_hop_hash, &other.prev_hop_hash)
+            & ct_eq_32(&self.compiler_hash, &other.compiler_hash)
+            & ct_eq_32(&self.source_tree_hash, &other.source_tree_hash)
+            & ct_eq_32(&self.output_seed_hash, &other.output_seed_hash)
+            & ct_eq_32(&self.stage2_eq_3_hash, &other.stage2_eq_3_hash)
+            & ct_eq_32(&self.version_tag, &other.version_tag)
+    }
+}
+
 impl BootstrapHop {
     /// Encodes a UTF-8 label (at most 32 bytes, containing no NUL bytes) into a canonical
     /// zero-padded `version_tag`.
@@ -88,23 +100,24 @@ impl BootstrapHop {
             return Err(HopChainCodecError::InvalidVersionTag);
         }
         let mut out = [0u8; 32];
-        out[..bytes.len()].copy_from_slice(bytes);
+        out.get_mut(..bytes.len())
+            .ok_or(HopChainCodecError::InvalidVersionTag)?
+            .copy_from_slice(bytes);
         Ok(out)
     }
 
     /// Validates that `tag` uses canonical trailing zero padding (no non-zero byte after the
     /// first `0x00`) and that the non-zero prefix is valid UTF-8.
     pub fn validate_version_tag(tag: &[u8; 32]) -> Result<&str, HopChainCodecError> {
-        let mut len = 0usize;
-        while len < tag.len() && tag[len] != 0 {
-            len += 1;
+        let len = tag.iter().position(|&b| b == 0).unwrap_or(tag.len());
+        if len > tag.len() {
+            return Err(HopChainCodecError::InvalidVersionTag);
         }
-        for &b in &tag[len..] {
-            if b != 0 {
-                return Err(HopChainCodecError::InvalidVersionTag);
-            }
+        let (label, padding) = tag.split_at(len);
+        if padding.iter().any(|&b| b != 0) {
+            return Err(HopChainCodecError::InvalidVersionTag);
         }
-        core::str::from_utf8(&tag[..len]).map_err(|_| HopChainCodecError::InvalidVersionTag)
+        core::str::from_utf8(label).map_err(HopChainCodecError::VersionTagUtf8)
     }
 
     /// Returns the validated UTF-8 version label with trailing NUL padding stripped.
@@ -116,40 +129,38 @@ impl BootstrapHop {
     #[must_use]
     pub fn canonical_body(&self) -> [u8; HOP_BODY_LEN] {
         let mut out = [0u8; HOP_BODY_LEN];
-        out[0..4].copy_from_slice(&self.hop_index.to_le_bytes());
-        // Bytes 4..8 are reserved zeros for 8-byte alignment of all 32-byte digests.
-        out[8..40].copy_from_slice(&self.prev_hop_hash);
-        out[40..72].copy_from_slice(&self.compiler_hash);
-        out[72..104].copy_from_slice(&self.source_tree_hash);
-        out[104..136].copy_from_slice(&self.output_seed_hash);
-        out[136..168].copy_from_slice(&self.stage2_eq_3_hash);
-        out[168..200].copy_from_slice(&self.version_tag);
+        // The index and reserved zeros occupy the first eight bytes.
+        let header = u64::from(self.hop_index).to_le_bytes();
+        let fields = [
+            &self.prev_hop_hash,
+            &self.compiler_hash,
+            &self.source_tree_hash,
+            &self.output_seed_hash,
+            &self.stage2_eq_3_hash,
+            &self.version_tag,
+        ];
+        let bytes = header.iter().chain(fields.iter().flat_map(|field| field.iter()));
+        for (slot, &byte) in out.iter_mut().zip(bytes) {
+            *slot = byte;
+        }
         out
     }
 
     /// Decodes a canonical 200-byte hop body, rejecting non-zero reserved bytes or non-canonical
     /// `version_tag` encoding.
     pub fn decode_body(bytes: &[u8; HOP_BODY_LEN]) -> Result<Self, HopChainCodecError> {
-        if bytes[4..8] != [0u8; 4] {
+        let mut cursor = crate::Cursor::new(bytes, HopChainCodecError::Truncated);
+        let hop_index = cursor.take_u32()?;
+        if cursor.take_u32()? != 0 {
             return Err(HopChainCodecError::NonZeroReserved);
         }
-        let version_tag: [u8; 32] =
-            bytes[168..200].try_into().map_err(|_| HopChainCodecError::Truncated)?;
+        let prev_hop_hash = cursor.take_exact::<32>()?;
+        let compiler_hash = cursor.take_exact::<32>()?;
+        let source_tree_hash = cursor.take_exact::<32>()?;
+        let output_seed_hash = cursor.take_exact::<32>()?;
+        let stage2_eq_3_hash = cursor.take_exact::<32>()?;
+        let version_tag = cursor.take_exact::<32>()?;
         let _label = Self::validate_version_tag(&version_tag)?;
-
-        let hop_index = u32::from_le_bytes(
-            bytes[0..4].try_into().map_err(|_| HopChainCodecError::Truncated)?,
-        );
-        let prev_hop_hash: [u8; 32] =
-            bytes[8..40].try_into().map_err(|_| HopChainCodecError::Truncated)?;
-        let compiler_hash: [u8; 32] =
-            bytes[40..72].try_into().map_err(|_| HopChainCodecError::Truncated)?;
-        let source_tree_hash: [u8; 32] =
-            bytes[72..104].try_into().map_err(|_| HopChainCodecError::Truncated)?;
-        let output_seed_hash: [u8; 32] =
-            bytes[104..136].try_into().map_err(|_| HopChainCodecError::Truncated)?;
-        let stage2_eq_3_hash: [u8; 32] =
-            bytes[136..168].try_into().map_err(|_| HopChainCodecError::Truncated)?;
 
         Ok(Self {
             hop_index,
@@ -265,7 +276,7 @@ pub enum HopChainError {
     /// Chain exceeded [`MAX_HOP_CHAIN_LEN`].
     ChainTooLong { len: usize, max: usize },
     /// Hop `version_tag` contained invalid UTF-8 or non-canonical zero padding.
-    InvalidVersionTag { hop_index: u32 },
+    InvalidVersionTag { hop_index: u32, cause: HopChainCodecError },
     /// Genesis hop (`hops[0]`) did not have `hop_index == 0`.
     InvalidGenesisIndex { actual: u32 },
     /// Genesis hop (`hop_index == 0`) did not have all-zero `prev_hop_hash`.
@@ -297,8 +308,8 @@ impl fmt::Display for HopChainError {
             HopChainError::ChainTooLong { len, max } => {
                 write!(f, "bootstrap hop chain length {len} exceeds maximum {max}")
             }
-            HopChainError::InvalidVersionTag { hop_index } => {
-                write!(f, "hop {hop_index} has invalid UTF-8 or non-canonical version_tag")
+            HopChainError::InvalidVersionTag { hop_index, cause } => {
+                write!(f, "hop {hop_index}: {cause}")
             }
             HopChainError::InvalidGenesisIndex { actual } => {
                 write!(f, "genesis bootstrap hop must have hop_index 0, got {actual}")
@@ -338,6 +349,20 @@ impl fmt::Display for HopChainError {
     }
 }
 
+impl core::error::Error for HopChainError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidVersionTag { cause, .. } => Some(cause),
+            Self::EmptyChain | Self::ChainTooLong { .. } | Self::InvalidGenesisIndex { .. }
+            | Self::NonZeroGenesisPrevHash { .. } | Self::ZeroNonGenesisPrevHash { .. }
+            | Self::GenesisCompilerMismatch { .. } | Self::NonConsecutiveHopIndex { .. }
+            | Self::BrokenPrevHopHash { .. } | Self::BrokenCompilerLink { .. }
+            | Self::TooManySignatures { .. } | Self::NotLatestHop { .. }
+            | Self::ThresholdFailed { .. } | Self::TlogFailed(..) => None,
+        }
+    }
+}
+
 /// Exact typed failure from canonical `BZHC01` hop-chain encoding or decoding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HopChainCodecError {
@@ -359,8 +384,14 @@ pub enum HopChainCodecError {
     Truncated,
     /// Extra unconsumed bytes remained after the final hop record.
     TrailingBytes { remaining: usize },
-    /// `version_tag` was not valid UTF-8 or had non-zero bytes after the first NUL byte.
+    /// The label was too long, contained NUL, or had noncanonical padding.
     InvalidVersionTag,
+    /// The unpadded version label was not UTF-8.
+    VersionTagUtf8(core::str::Utf8Error),
+    /// The hop count did not fit the wire header.
+    HopCountOverflow { count: usize, cause: core::num::TryFromIntError },
+    /// A signature count did not fit the per-hop header.
+    SignatureCountOverflow { hop_index: u32, count: usize, cause: core::num::TryFromIntError },
 }
 
 impl fmt::Display for HopChainCodecError {
@@ -391,21 +422,31 @@ impl fmt::Display for HopChainCodecError {
                 write!(f, "{remaining} trailing bytes after BZHC01 hop chain")
             }
             HopChainCodecError::InvalidVersionTag => {
-                f.write_str("invalid UTF-8 or non-canonical zero padding in version_tag")
+                f.write_str("invalid version_tag length or zero padding")
             }
+            Self::VersionTagUtf8(cause) => write!(f, "invalid version_tag UTF-8: {cause}"),
+            Self::HopCountOverflow { count, cause } => {
+                write!(f, "BZHC01 hop count {count} does not fit u32: {cause}")
+            }
+            Self::SignatureCountOverflow { hop_index, count, cause } => write!(
+                f, "BZHC01 hop {hop_index} signature count {count} does not fit u8: {cause}"
+            ),
         }
     }
 }
 
-const HOP_SIGN_MSG_LEN: usize = HOP_SIGN_DOMAIN.len() + HOP_BODY_LEN;
-
-#[must_use]
-fn hop_signing_message(hop: &BootstrapHop) -> [u8; HOP_SIGN_MSG_LEN] {
-    let body = hop.canonical_body();
-    let mut msg = [0u8; HOP_SIGN_MSG_LEN];
-    msg[..HOP_SIGN_DOMAIN.len()].copy_from_slice(HOP_SIGN_DOMAIN);
-    msg[HOP_SIGN_DOMAIN.len()..].copy_from_slice(&body);
-    msg
+impl core::error::Error for HopChainCodecError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::VersionTagUtf8(cause) => Some(cause),
+            Self::HopCountOverflow { cause, .. }
+            | Self::SignatureCountOverflow { cause, .. } => Some(cause),
+            Self::EmptyChain | Self::TooManyHops { .. } | Self::TooManySignatures { .. }
+            | Self::PayloadTooLarge { .. } | Self::InvalidMagic | Self::UnsupportedVersion { .. }
+            | Self::NonZeroReserved | Self::Truncated | Self::TrailingBytes { .. }
+            | Self::InvalidVersionTag => None,
+        }
+    }
 }
 
 /// Signs `hop` with every key in `signing_keys` over `HOP_SIGN_DOMAIN || canonical_body`.
@@ -417,25 +458,25 @@ pub fn sign_bootstrap_hop(
 using alloc: Alloc<'_>
 {
     let cap = alloc;
-    let msg = hop_signing_message(&hop);
+    let body = hop.canonical_body();
     let mut signatures = LinearGuard::new(Vec::<SignerSignature>::new(), |v| v.drop_with(cap));
     for key in signing_keys {
         signatures.push(SignerSignature {
             signer_pubkey: *key.public_key(),
-            signature: key.sign(&msg),
+            signature: key.sign_parts(&[HOP_SIGN_DOMAIN, &body]),
         });
     }
     SignedBootstrapHop { hop, signatures: LinearGuard::dismiss(signatures) }
 }
 
 /// Verifies a single [`SignedBootstrapHop`]'s canonical `version_tag` and M-of-N Ed25519 quorum
-/// against `policy` via [`crate::tlog::verify_threshold`].
+/// against `policy` via [`crate::tlog::verify_threshold_parts`].
 pub fn verify_signed_hop(
     signed: &SignedBootstrapHop,
     policy: &ThresholdPolicy,
 ) -> Result<ThresholdProof, HopChainError> {
-    if BootstrapHop::validate_version_tag(&signed.hop.version_tag).is_err() {
-        return Err(HopChainError::InvalidVersionTag { hop_index: signed.hop.hop_index });
+    if let Err(cause) = signed.hop.version_str() {
+        return Err(HopChainError::InvalidVersionTag { hop_index: signed.hop.hop_index, cause });
     }
     if signed.signatures.len() > MAX_HOP_SIGNATURES {
         return Err(HopChainError::TooManySignatures {
@@ -444,8 +485,8 @@ pub fn verify_signed_hop(
             max: MAX_HOP_SIGNATURES,
         });
     }
-    let msg = hop_signing_message(&signed.hop);
-    verify_threshold(policy, &msg, signed.signatures.as_slice())
+    let body = signed.hop.canonical_body();
+    verify_threshold_parts(policy, &[HOP_SIGN_DOMAIN, &body], signed.signatures.as_slice())
         .map_err(|error| HopChainError::ThresholdFailed { hop_index: signed.hop.hop_index, error })
 }
 
@@ -476,22 +517,22 @@ pub fn verify_hop_chain(
     let mut prev_digest = [0u8; 32];
     let mut prev_output_seed = [0u8; 32];
 
-    for (idx, signed) in hops.iter().enumerate() {
-        let expected_index = u32::try_from(idx).expect("chain length bounded by MAX_HOP_CHAIN_LEN");
+    // The chain length check above bounds every index to less than 4096.
+    for (expected_index, signed) in (0u32..).zip(hops) {
         let hop = &signed.hop;
 
-        if BootstrapHop::validate_version_tag(&hop.version_tag).is_err() {
-            return Err(HopChainError::InvalidVersionTag { hop_index: hop.hop_index });
+        if let Err(cause) = hop.version_str() {
+            return Err(HopChainError::InvalidVersionTag { hop_index: hop.hop_index, cause });
         }
 
-        if idx == 0 {
+        if expected_index == 0 {
             if hop.hop_index != 0 {
                 return Err(HopChainError::InvalidGenesisIndex { actual: hop.hop_index });
             }
-            if hop.prev_hop_hash != [0u8; 32] {
+            if !ct_is_zero_32(&hop.prev_hop_hash) {
                 return Err(HopChainError::NonZeroGenesisPrevHash { actual: hop.prev_hop_hash });
             }
-            if hop.compiler_hash != expected_genesis_mblaze {
+            if !ct_eq_32(&hop.compiler_hash, &expected_genesis_mblaze) {
                 return Err(HopChainError::GenesisCompilerMismatch {
                     expected: expected_genesis_mblaze,
                     actual: hop.compiler_hash,
@@ -504,17 +545,17 @@ pub fn verify_hop_chain(
                     actual: hop.hop_index,
                 });
             }
-            if hop.prev_hop_hash == [0u8; 32] {
+            if ct_is_zero_32(&hop.prev_hop_hash) {
                 return Err(HopChainError::ZeroNonGenesisPrevHash { hop_index: expected_index });
             }
-            if hop.prev_hop_hash != prev_digest {
+            if !ct_eq_32(&hop.prev_hop_hash, &prev_digest) {
                 return Err(HopChainError::BrokenPrevHopHash {
                     hop_index: expected_index,
                     expected: prev_digest,
                     actual: hop.prev_hop_hash,
                 });
             }
-            if hop.compiler_hash != prev_output_seed {
+            if !ct_eq_32(&hop.compiler_hash, &prev_output_seed) {
                 return Err(HopChainError::BrokenCompilerLink {
                     hop_index: expected_index,
                     expected: prev_output_seed,
@@ -552,16 +593,16 @@ pub fn verify_latest_hop_with_tlog(
     sth: &SignedTreeHead,
     inclusion: &InclusionProof,
 ) -> Result<[u8; 32], HopChainError> {
-    if BootstrapHop::validate_version_tag(&latest.hop.version_tag).is_err() {
-        return Err(HopChainError::InvalidVersionTag { hop_index: latest.hop.hop_index });
+    if let Err(cause) = latest.hop.version_str() {
+        return Err(HopChainError::InvalidVersionTag { hop_index: latest.hop.hop_index, cause });
     }
     if latest.hop.hop_index == 0 {
-        if latest.hop.prev_hop_hash != [0u8; 32] {
+        if !ct_is_zero_32(&latest.hop.prev_hop_hash) {
             return Err(HopChainError::NonZeroGenesisPrevHash {
                 actual: latest.hop.prev_hop_hash,
             });
         }
-    } else if latest.hop.prev_hop_hash == [0u8; 32] {
+    } else if ct_is_zero_32(&latest.hop.prev_hop_hash) {
         return Err(HopChainError::ZeroNonGenesisPrevHash { hop_index: latest.hop.hop_index });
     }
     let expected_tree_size = u64::from(latest.hop.hop_index) + 1;
@@ -639,14 +680,22 @@ using alloc: Alloc<'_>
     out.extend_from_slice(&HOP_CHAIN_MAGIC);
     out.push(HOP_CHAIN_WIRE_VERSION);
     out.push(0u8); // reserved flags
-    let count_u32 = u32::try_from(hops.len()).expect("hop count bounded by MAX_HOP_CHAIN_LEN");
+    let count_u32 = u32::try_from(hops.len()).map_err(|cause| HopChainCodecError::HopCountOverflow {
+        count: hops.len(),
+        cause,
+    })?;
     out.extend_from_slice(&count_u32.to_le_bytes());
 
     for signed in hops {
         let body = signed.hop.canonical_body();
         out.extend_from_slice(&body);
-        let sig_count_u8 =
-            u8::try_from(signed.signatures.len()).expect("sig count bounded by MAX_HOP_SIGNATURES");
+        let sig_count_u8 = u8::try_from(signed.signatures.len()).map_err(|cause| {
+            HopChainCodecError::SignatureCountOverflow {
+                hop_index: signed.hop.hop_index,
+                count: signed.signatures.len(),
+                cause,
+            }
+        })?;
         out.push(sig_count_u8);
         out.extend_from_slice(&[0u8; 3]);
         for sig in signed.signatures.as_slice() {
@@ -656,37 +705,6 @@ using alloc: Alloc<'_>
     }
 
     Ok(LinearGuard::dismiss(out))
-}
-
-struct HopCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> HopCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn take_exact<const N: usize>(&mut self) -> Result<[u8; N], HopChainCodecError> {
-        let end = self.pos.checked_add(N).ok_or(HopChainCodecError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(HopChainCodecError::Truncated)?;
-        self.pos = end;
-        slice.try_into().map_err(|_| HopChainCodecError::Truncated)
-    }
-
-    fn take_u8(&mut self) -> Result<u8, HopChainCodecError> {
-        let [b] = self.take_exact::<1>()?;
-        Ok(b)
-    }
-
-    fn take_u32(&mut self) -> Result<u32, HopChainCodecError> {
-        Ok(u32::from_le_bytes(self.take_exact::<4>()?))
-    }
 }
 
 /// Decodes and strictly validates a canonical `BZHC01` wire buffer into a [`BootstrapChain`].
@@ -705,7 +723,7 @@ using alloc: Alloc<'_>
         });
     }
 
-    let mut cur = HopCursor::new(bytes);
+    let mut cur = crate::Cursor::new(bytes, HopChainCodecError::Truncated);
     let magic = cur.take_exact::<6>()?;
     if magic != HOP_CHAIN_MAGIC {
         return Err(HopChainCodecError::InvalidMagic);
@@ -718,8 +736,7 @@ using alloc: Alloc<'_>
     if flags != 0 {
         return Err(HopChainCodecError::NonZeroReserved);
     }
-    let hop_count_u32 = cur.take_u32()?;
-    let hop_count = usize::try_from(hop_count_u32).expect("u32 fits usize");
+    let hop_count = bstd::int::idx(cur.take_u32()?);
     if hop_count == 0 {
         return Err(HopChainCodecError::EmptyChain);
     }
@@ -727,12 +744,8 @@ using alloc: Alloc<'_>
         return Err(HopChainCodecError::TooManyHops { count: hop_count, max: MAX_HOP_CHAIN_LEN });
     }
 
-    let min_remaining = hop_count
-        .checked_mul(HOP_BODY_LEN + HOP_SIG_HEADER_LEN)
+    let hop_count = cur.wire.checked_reserve_count(hop_count, HOP_BODY_LEN + HOP_SIG_HEADER_LEN)
         .ok_or(HopChainCodecError::Truncated)?;
-    if cur.remaining() < min_remaining {
-        return Err(HopChainCodecError::Truncated);
-    }
 
     let mut hops = LinearGuard::new(Vec::<SignedBootstrapHop>::new(), |v| {
         v.drop_with_alloc_elems(cap);
@@ -754,12 +767,8 @@ using alloc: Alloc<'_>
                 max: MAX_HOP_SIGNATURES,
             });
         }
-        let sig_bytes = sig_count
-            .checked_mul(HOP_SIG_ENTRY_LEN)
+        let sig_count = cur.wire.checked_reserve_count(sig_count, HOP_SIG_ENTRY_LEN)
             .ok_or(HopChainCodecError::Truncated)?;
-        if cur.remaining() < sig_bytes {
-            return Err(HopChainCodecError::Truncated);
-        }
 
         let mut signatures = LinearGuard::new(Vec::<SignerSignature>::new(), |v| v.drop_with(cap));
         for _ in 0..sig_count {
@@ -771,8 +780,8 @@ using alloc: Alloc<'_>
         hops.push(SignedBootstrapHop { hop, signatures: LinearGuard::dismiss(signatures) });
     }
 
-    if cur.remaining() != 0 {
-        return Err(HopChainCodecError::TrailingBytes { remaining: cur.remaining() });
+    if !cur.wire.is_empty() {
+        return Err(HopChainCodecError::TrailingBytes { remaining: cur.wire.remaining() });
     }
 
     Ok(BootstrapChain { hops: LinearGuard::dismiss(hops) })

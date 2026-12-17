@@ -27,7 +27,7 @@ pub enum Why {
     /// A stream whose level byte is not `1` to `9`.
     Level { byte: u8 },
     /// A stream whose level (its block size in units of 100,000 bytes) is past the most the
-    /// caller allows ([`crate::Limits::most_level`]): it would need `level * 400 KB`.
+    /// caller allows ([`crate::Limits::most_level`]): it can need up to `level * 400 KB`.
     LevelOver { level: u8, most: u8 },
     /// A 48-bit word that is neither a block's magic (0x314159265359) nor the stream's end
     /// (0x177245385090).
@@ -69,7 +69,7 @@ pub enum Why {
     OutputOver { most: u64 },
     /// The input ended inside a stream (or held no stream at all).
     Truncated,
-    /// A buffer could not be had: the block array of `level * 400 KB`, the selectors, the tables.
+    /// A buffer could not be had: the block array of up to `level * 400 KB`, the selectors, the tables.
     Alloc(AllocFailure),
     /// The inverse transform reached a position outside the block. Unreachable for any input
     /// (each link is made from a count the block's bytes add up to); kept so the walk has no
@@ -92,7 +92,7 @@ impl Show for Why {
             }
             Why::Level { byte } => _ = out.str("the level byte is 0x").hex_fixed(byte, 2).str(", not 1 to 9"),
             Why::LevelOver { level, most } => {
-                out.str("the stream's level is ").int(level).str(" (").int(u32::from(level) * 400).str(" KB of block), past the most allowed, ").int(most);
+                out.str("the stream's level is ").int(level).str(" (").int(u32::from(level) * 400).str(" KB maximum block storage), past the most allowed, ").int(most);
             }
             Why::BlockMagic { got } => {
                 out.str("0x").hex_fixed(got, 12).str(" is neither a block's magic (0x314159265359) nor the stream's end (0x177245385090)");

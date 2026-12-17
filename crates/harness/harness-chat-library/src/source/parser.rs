@@ -7,7 +7,8 @@ use core::alloc::Allocator;
 
 use blaze_data::Value;
 use blaze_json::{Limits, Duplicates, WriteError, WriteOptions};
-use blaze_own::{String, Vec};
+use blaze_own::{AllocFailure, String};
+use harness_proto::OwnedVec;
 use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
 use bstd::time::{DateTime, TimeError};
 use harness_proto::event::{Body, Event, Kind};
@@ -28,6 +29,8 @@ pub struct ParseError<A: Allocator> {
 
 /// Why a record is refused.
 pub enum ParseWhy<A: Allocator> {
+    /// The list of normalized events could not grow.
+    Events(AllocFailure),
     /// A snapshot past the in-memory limit (the streaming reader takes it).
     SnapshotTooLarge { len: u64, most: u64 },
     /// One JSONL record past the record limit.
@@ -38,8 +41,10 @@ pub enum ParseWhy<A: Allocator> {
     NotObject,
     /// A `timestamp` that is text but no RFC 3339 time.
     Timestamp(TimeError),
-    /// A `timestamp` that is neither milliseconds nor RFC 3339 text, or is before 1970.
+    /// A `timestamp` that is neither milliseconds nor RFC 3339 text.
     TimestampNotTime,
+    /// A valid RFC 3339 date outside the representable event timeline.
+    TimestampRange { millis: i128, error: core::num::TryFromIntError },
     /// A harness log without its `harness-chat/1` header.
     NoHeader,
     Frame(FrameError),
@@ -55,25 +60,35 @@ pub enum ParseWhy<A: Allocator> {
 
 impl<A: Allocator> Show for ParseError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("chat source ").str(&self.path);
-        match &self.why {
+        self.why.show_at(&self.path, self.at, out);
+    }
+}
+
+impl<A: Allocator> ParseWhy<A> {
+    pub(super) fn show_at<P: Put + ?Sized>(&self, path: &str, at: Place, out: &mut P) {
+        out.str("chat source ").str(path);
+        match self {
+            ParseWhy::Events(error) => _ = out.show(&at).str(": growing event list: ").put_display(error),
             ParseWhy::SnapshotTooLarge { most, .. } => {
                 _ = out.str(" exceeds the ").int(*most).str("-byte in-memory snapshot limit; use its streaming source reader");
             }
             ParseWhy::RecordTooLarge { len, most } => {
-                _ = out.show(&self.at).str(" exceeds the ").int(*most).str("-byte record limit (").int(*len).str(" bytes)");
+                _ = out.show(&at).str(" exceeds the ").int(*most).str("-byte record limit (").int(*len).str(" bytes)");
             }
-            ParseWhy::Json(e) => _ = out.show(&self.at).str(": ").put_display(e),
-            ParseWhy::NotObject => _ = out.show(&self.at).str(": record is not an object"),
-            ParseWhy::Timestamp(e) => _ = out.show(&self.at).str(": timestamp: ").put_display(e),
+            ParseWhy::Json(e) => _ = out.show(&at).str(": ").put_display(e),
+            ParseWhy::NotObject => _ = out.show(&at).str(": record is not an object"),
+            ParseWhy::Timestamp(e) => _ = out.show(&at).str(": timestamp: ").put_display(e),
             ParseWhy::TimestampNotTime => {
-                _ = out.show(&self.at).str(": timestamp is neither milliseconds since 1970 nor an RFC 3339 time after it");
+                _ = out.show(&at).str(": timestamp is neither milliseconds since 1970 nor an RFC 3339 time after it");
+            }
+            ParseWhy::TimestampRange { millis, error } => {
+                _ = out.show(&at).str(": timestamp in milliseconds ").int(*millis).str(": ").put_display(error);
             }
             ParseWhy::NoHeader => _ = out.str(" has no harness-chat/1 header"),
-            ParseWhy::Frame(e) => _ = out.show(&self.at).str(": ").show(e),
-            ParseWhy::NotEvent { ty } => _ = out.show(&self.at).str(": expected an event frame, got type ").int(*ty),
-            ParseWhy::Cbor(e) => _ = out.show(&self.at).str(": ").show(e),
-            ParseWhy::Unwritable(e) => _ = out.show(&self.at).str(": a tool call's input as JSON: ").put_display(e),
+            ParseWhy::Frame(e) => _ = out.show(&at).str(": ").show(e),
+            ParseWhy::NotEvent { ty } => _ = out.show(&at).str(": expected an event frame, got type ").int(*ty),
+            ParseWhy::Cbor(e) => _ = out.show(&at).str(": ").show(e),
+            ParseWhy::Unwritable(e) => _ = out.show(&at).str(": a tool call's input as JSON: ").put_display(e),
             ParseWhy::NoConversationId => _ = out.str(" contains no conversation id"),
         }
     }
@@ -93,7 +108,14 @@ impl<A: Allocator> core::fmt::Debug for ParseError<A> {
     }
 }
 
-impl<A: Allocator> core::error::Error for ParseError<A> {}
+impl<A: Allocator> core::error::Error for ParseError<A> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let ParseWhy::Events(error) = &self.why {
+            return Some(error);
+        }
+        None
+    }
+}
 
 /// Parse a snapshot. A torn final record is expected while another process appends; malformed complete records fail.
 ///
@@ -101,8 +123,9 @@ impl<A: Allocator> core::error::Error for ParseError<A> {}
 /// A snapshot past the in-memory limit, or a malformed complete record (named by line or byte).
 pub fn parse<A: Allocator + Copy>(source: &Source<A>, bytes: &[u8], alloc: A) -> Result<Parsed<A>, ParseError<A>> {
     let mut state = State::new(source, alloc);
-    if bytes.len() as u64 > MAX_SNAPSHOT {
-        return Err(state.fail(ParseWhy::SnapshotTooLarge { len: bytes.len() as u64, most: MAX_SNAPSHOT }));
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if len > MAX_SNAPSHOT {
+        return Err(state.fail(ParseWhy::SnapshotTooLarge { len, most: MAX_SNAPSHOT }));
     }
     match source.provider {
         Provider::Harness => state.harness(bytes)?,
@@ -131,18 +154,15 @@ fn set<A: Allocator>(dst: &mut String<A>, s: &str) {
 /// Whether a JSON error at the end of a line with no `\n` is the record being cut short (an append in flight): the
 /// text ended where more was wanted, or ended inside a UTF-8 character.
 fn torn(line: &[u8], e: &blaze_json::Error) -> bool {
-    match e.what {
-        blaze_json::What::End { .. } => true,
-        blaze_json::What::Utf8 => core::str::from_utf8(line).err().is_some_and(|u| u.error_len().is_none()),
-        _ => false,
-    }
+    matches!(e.what, blaze_json::What::End { .. })
+        || (matches!(e.what, blaze_json::What::Utf8) && core::str::from_utf8(line).err().is_some_and(|u| u.error_len().is_none()))
 }
 
 pub(super) struct State<'s, A: Allocator> {
     source: &'s Source<A>,
     alloc: A,
     session: Session<A>,
-    events: Vec<Event<A>, A>,
+    events: OwnedVec<Event<A>, A>,
     text: String<A>,
     title_priority: u8,
     subagent: String<A>,
@@ -168,7 +188,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 path: String::from_str_in(&source.path, alloc),
                 harness_id: source.harness_id,
             },
-            events: Vec::new_in(alloc),  // the selected source's normalized events
+            events: OwnedVec::new_in(alloc),  // the selected source's normalized events
             text: String::new_in(alloc), // the full searchable conversation, owned by this one source parse
             title_priority: 0,
             subagent: empty(),
@@ -180,6 +200,12 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         ParseError { path: String::from_str_in(&self.source.path, self.alloc), at: self.at, why }
     }
 
+    // The parse stops here. Move the path out so reporting exhaustion needs no allocation.
+    fn events_failed(&mut self, error: AllocFailure) -> ParseError<A> {
+        let path = core::mem::replace(&mut self.session.path, String::new_in(self.alloc));
+        ParseError { path, at: self.at, why: ParseWhy::Events(error) }
+    }
+
     fn s(&self, text: &str) -> String<A> {
         String::from_str_in(text, self.alloc)
     }
@@ -187,8 +213,9 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
     /// One complete line, or the final non-newline-terminated record at EOF. False means a torn final append.
     pub(super) fn json_line(&mut self, line: &[u8], n: usize) -> Result<bool, ParseError<A>> {
         self.at = Place::Line(n + 1);
-        if line.len() as u64 > MAX_RECORD {
-            return Err(self.fail(ParseWhy::RecordTooLarge { len: line.len() as u64, most: MAX_RECORD }));
+        let len = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        if len > MAX_RECORD {
+            return Err(self.fail(ParseWhy::RecordTooLarge { len, most: MAX_RECORD }));
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(true);
@@ -211,14 +238,23 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         if (priority > self.title_priority || (priority == self.title_priority && priority >= 3)) && !title.trim().is_empty() {
             let t = &mut self.session.title;
             t.clear();
+            // Bound the copy even when a single word spans the entire record.
+            let mut left = 200usize;
             for (i, word) in title.split_whitespace().take(24).enumerate() {
                 if i > 0 {
+                    if left <= 1 {
+                        break;
+                    }
                     t.push(' ');
+                    left = left.saturating_sub(1);
                 }
-                t.push_str(word);
-            }
-            if let Some((end, _)) = t.char_indices().nth(200) {
-                t.truncate(end);
+                for ch in word.chars().take(left) {
+                    t.push(ch);
+                    left = left.saturating_sub(1);
+                }
+                if left == 0 {
+                    break;
+                }
             }
             self.title_priority = priority;
         }
@@ -243,10 +279,11 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 }
                 self.text.push('\n');
             }
-            _ => {}
+            Body::Session { .. } | Body::Models { .. } | Body::Choice { .. } | Body::Context(_) | Body::Plan { .. }
+            | Body::Busy { .. } | Body::BlockStart { .. } | Body::Delta { .. } | Body::ToolStart { .. }
+            | Body::ToolDelta { .. } | Body::ToolDetail(_) => {}
         }
-        self.events.push(Event { ts, body });
-        Ok(())
+        self.events.try_push(Event { ts, body }).map_err(|refused| self.events_failed(refused.why))
     }
 
     /// A record's time: its `timestamp` (milliseconds, or RFC 3339 text), else the file's modification time.
@@ -260,7 +297,8 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         }
         let Some(text) = at.as_str() else { return Err(self.fail(ParseWhy::TimestampNotTime)) };
         let time = DateTime::parse_rfc3339(text).map_err(|e| self.fail(ParseWhy::Timestamp(e)))?;
-        u64::try_from(time.to_unix_nanos().div_euclid(1_000_000)).map_err(|_| self.fail(ParseWhy::TimestampNotTime))
+        let millis = time.to_unix_nanos().div_euclid(1_000_000);
+        u64::try_from(millis).map_err(|error| self.fail(ParseWhy::TimestampRange { millis, error }))
     }
 
     fn claude(&mut self, row: &Value<A>, n: usize) -> Result<(), ParseError<A>> {
@@ -305,7 +343,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 if let Some(said) = content.and_then(Value::as_str) {
                     if ty == "user" {
                         self.title(said, 1);
-                        self.push(ts, Body::User { text: self.s(said), images: Vec::new_in(self.alloc) })?;
+                        self.push(ts, Body::User { text: self.s(said), images: OwnedVec::new_in(self.alloc) })?;
                     } else {
                         self.push(ts, Body::Block { block: id, kind: Kind::Text, text: self.s(said) })?;
                     }
@@ -317,7 +355,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                                 if let Some(said) = text(b, "text") {
                                     if ty == "user" {
                                         self.title(said, 1);
-                                        self.push(ts, Body::User { text: self.s(said), images: Vec::new_in(self.alloc) })?;
+                                        self.push(ts, Body::User { text: self.s(said), images: OwnedVec::new_in(self.alloc) })?;
                                     } else {
                                         self.push(ts, Body::Block { block, kind: Kind::Text, text: self.s(said) })?;
                                     }
@@ -400,7 +438,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                         let said = content_text(p.get("content"), self.alloc);
                         if !said.is_empty() {
                             self.title(&said, 1);
-                            self.push(ts, Body::User { text: said, images: Vec::new_in(self.alloc) })?;
+                            self.push(ts, Body::User { text: said, images: OwnedVec::new_in(self.alloc) })?;
                         }
                     }
                     "message" if role == Some("assistant") => {
@@ -455,8 +493,12 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 "task_complete" => {
                     let last = self.s(text(p, "last_agent_message").unwrap_or(""));
                     self.end(ts, true, "end_turn", p.get("duration_ms").and_then(Value::as_u64), last)?;
+                    self.push(ts, Body::Busy { busy: false })?;
                 }
-                "turn_aborted" => self.end(ts, false, "interrupted", None, String::new_in(self.alloc))?,
+                "turn_aborted" => {
+                    self.end(ts, false, "interrupted", None, String::new_in(self.alloc))?;
+                    self.push(ts, Body::Busy { busy: false })?;
+                }
                 "thread_name_updated" => {
                     if let Some(title) = text(p, "name").or_else(|| text(p, "title")) {
                         self.title(title, 4);
@@ -477,11 +519,12 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
     fn harness(&mut self, bytes: &[u8]) -> Result<(), ParseError<A>> {
         self.harness_header(bytes.get(..MAGIC.len()).unwrap_or(&[]))?;
         let mut at = MAGIC.len();
-        while at < bytes.len() {
-            self.at = Place::Byte(at as u64);
-            let frame = harness_proto::frame::split(&bytes[at..]).map_err(|e| self.fail(ParseWhy::Frame(e)))?;
+        while let Some(rest) = bytes.get(at..).filter(|s| !s.is_empty()) {
+            let offset = u64::try_from(at).unwrap_or(u64::MAX);
+            self.at = Place::Byte(offset);
+            let frame = harness_proto::frame::split(rest).map_err(|e| self.fail(ParseWhy::Frame(e)))?;
             let Some((ty, payload, used)) = frame else { break };
-            self.harness_event(ty, payload, at as u64)?;
+            self.harness_event(ty, payload, offset)?;
             at += used;
         }
         Ok(())
@@ -496,11 +539,10 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         Ok(())
     }
 
-    /// A frame's header at byte `at`: its payload's length.
-    pub(super) fn harness_head(&mut self, head: &[u8; HEAD], at: u64) -> Result<usize, ParseError<A>> {
+    /// A frame's header at byte `at`: its type and payload length.
+    pub(super) fn harness_head(&mut self, head: &[u8; HEAD], at: u64) -> Result<(u8, usize), ParseError<A>> {
         self.at = Place::Byte(at);
-        let (_, len) = harness_proto::frame::check(head).map_err(|e| self.fail(ParseWhy::Frame(e)))?;
-        Ok(len)
+        harness_proto::frame::check(head).map_err(|e| self.fail(ParseWhy::Frame(e)))
     }
 
     pub(super) fn harness_event(&mut self, ty: u8, payload: &[u8], at: u64) -> Result<(), ParseError<A>> {
@@ -513,12 +555,10 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
             Body::Session { agent, model, session_id, effort } => {
                 set(&mut self.session.agent, agent);
                 set(&mut self.session.model, model);
-                if let Some(id) = session_id {
+                if let Some(id) = session_id.as_ref().filter(|id| !id.is_empty()) {
                     set(&mut self.session.chat_id, id);
                 }
-                if let Some(effort) = effort {
-                    set(&mut self.session.effort, effort);
-                }
+                set(&mut self.session.effort, effort.as_deref().unwrap_or(""));
             }
             Body::Choice { model, effort } => {
                 if let Some(model) = model {
@@ -529,7 +569,9 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 }
             }
             Body::User { text, .. } => self.title(text, 1),
-            _ => {}
+            Body::Models { .. } | Body::Context(_) | Body::Plan { .. } | Body::Busy { .. } | Body::BlockStart { .. }
+            | Body::Delta { .. } | Body::Block { .. } | Body::ToolStart { .. } | Body::ToolDelta { .. } | Body::ToolCall { .. }
+            | Body::ToolResult { .. } | Body::ToolDetail(_) | Body::Note { .. } | Body::Error { .. } | Body::TurnEnd { .. } => {}
         }
         self.push(event.ts, event.body)
     }
@@ -542,7 +584,12 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 self.session.chat_id = text_in(a, |o| o.byte(b's').int(id));
             } else {
                 let stem = file_stem(&self.source.path);
-                let id = if self.source.provider == Provider::Codex { stem.get(stem.len().saturating_sub(36)..).unwrap_or("") } else { stem };
+                let id = if self.source.provider == Provider::Codex {
+                    let start = stem.char_indices().rev().nth(35).map_or(0, |(i, _)| i);
+                    stem.get(start..).unwrap_or(stem)
+                } else {
+                    stem
+                };
                 if id.is_empty() {
                     return Err(self.fail(ParseWhy::NoConversationId));
                 }
@@ -573,26 +620,29 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 effort: (!s.effort.is_empty()).then(|| String::from_str_in(&s.effort, a)),
             };
             let ts = self.events.first().map_or(self.source.modified_ms, |e| e.ts);
-            self.events.insert_shift(0, Event { ts, body });
+            self.events.try_push_front(Event { ts, body }).map_err(|refused| self.events_failed(refused.why))?;
         }
         Ok(Parsed { session: self.session, events: self.events, text: self.text })
     }
 }
+
+/// Deepest nested content container walked (matches JSON's shipped depth limit).
+const MAX_CONTENT_DEPTH: usize = 128;
 
 /// The text of a message's content: a string; a list's items' texts, the empty ones left out, joined by newlines; a
 /// map's `text` (else its `content`); nothing for anything else.
 fn content_text<A: Allocator + Copy>(v: Option<&Value<A>>, alloc: A) -> String<A> {
     let mut out = String::new_in(alloc);
     if let Some(v) = v {
-        content_into(v, &mut out);
+        content_into(v, &mut out, MAX_CONTENT_DEPTH);
     }
     out
 }
 
-fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>) {
+fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>, left: usize) {
     match v {
         Value::Text(s) => out.push_str(s),
-        Value::List(items) => {
+        Value::List(items) if left > 0 => {
             let mut wrote = false;
             for item in items.iter() {
                 let mark = out.len();
@@ -600,7 +650,7 @@ fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>) {
                     out.push('\n');
                 }
                 let start = out.len();
-                content_into(item, out);
+                content_into(item, out, left - 1);
                 if out.len() == start {
                     out.truncate(mark);
                 } else {
@@ -608,11 +658,11 @@ fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>) {
                 }
             }
         }
-        Value::Map(m) => {
+        Value::Map(m) if left > 0 => {
             if let Some(inner) = m.get("text").or_else(|| m.get("content")) {
-                content_into(inner, out);
+                content_into(inner, out, left - 1);
             }
         }
-        _ => {}
+        Value::List(_) | Value::Map(_) | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {}
     }
 }

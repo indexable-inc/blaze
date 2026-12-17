@@ -167,7 +167,7 @@ impl<'w> ProjectAsk<'w> {
         let out = tc::normalize_projection(&world, trait_, name, args, ground, alloc);
         let pending_hit = {
             let mut used = store.provisional_used.borrow_mut();
-            let hit = used.get(used_before..).is_some_and(|slice| {
+            let hit = used.as_slice().get(used_before..).is_some_and(|slice| {
                 slice.iter().any(|&ck| {
                     store.provisional_impls.get(&ck).is_some_and(|p| {
                         p.head.trait_ == Some(trait_) && p.pending_assoc.iter().any(|&n| n == name)
@@ -187,7 +187,7 @@ impl<'w> ProjectAsk<'w> {
         // the projection itself, which `normalize_ground` would ask again until its round bound.
         let unground = match out {
             Ok(Some(t)) => unground_node(ground, t),
-            _ => None,
+            Ok(None) | Err(_) => None,
         };
         match out {
             Ok(Some(t)) if fills.is_empty() && gaps.is_empty() && unground.is_none() => Ok(t),
@@ -223,10 +223,10 @@ impl<'w> ProjectAsk<'w> {
 /// past the table is reported as `Error`.
 fn unground_node(ground: &PortableTys<'_>, t: PTy) -> Option<tc::PNode> {
     let view = ground.view();
-    // blaze-own's `Vec`: the type `each_child` fills.
-    let mut work: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(ground.alloc());
+    let mut work = crate::guarded::OwnedVec::new_in(ground.alloc());
+    // blaze-build each_child requires a stored-allocator output.
     let mut children: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(ground.alloc());
-    work.push(t);
+    work.push_in(t);
     while let Some(at) = work.pop() {
         let Ok(node) = view.node(at) else { return Some(tc::PNode::Error) };
         if matches!(node, tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Param(_) | tc::PNode::ConstParam(_) | tc::PNode::Infer | tc::PNode::Error) {
@@ -236,7 +236,7 @@ fn unground_node(ground: &PortableTys<'_>, t: PTy) -> Option<tc::PNode> {
         if blaze_build::instance::each_child(view, node, &mut children).is_err() {
             return Some(tc::PNode::Error);
         }
-        work.extend_from_slice(&children);
+        work.extend_from_slice_in(&children);
     }
     None
 }

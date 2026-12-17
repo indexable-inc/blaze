@@ -128,7 +128,7 @@ pub fn at_view(base: Name, view: UnitView) -> Name {
         UnitView::Base => base,
         UnitView::At(v) => {
             let mut h = Hasher::new(AT_VIEW_DOMAIN);
-            h.update(&[base.kind as u8]).id(&base.subject).id(&v.0);
+            h.update(&[base.kind.wire_byte()]).id(&base.subject).id(&v.0);
             Name { kind: base.kind, subject: h.finish() }
         }
     }
@@ -139,7 +139,9 @@ pub fn at_view(base: Name, view: UnitView) -> Name {
 pub trait ViewPlan {
     /// The strategy's name, as a profile or a refusal prints it.
     const NAME: &'static str;
-    /// The view of the holder at `at`.
+    /// The view of the holder at `at`. The CLI consumes a concrete view.
+    /// An out-of-range holder has no valid view, and assigning it the base
+    /// row would share another crate's answers.
     fn view_of(holders: &[ViewKey], at: usize) -> UnitView;
 }
 
@@ -150,11 +152,19 @@ impl ViewPlan for Full {
     const NAME: &'static str = "full";
 
     fn view_of(holders: &[ViewKey], at: usize) -> UnitView {
-        match at {
-            0 => UnitView::Base,
-            // `at < holders.len()` is the caller's promise (the trait's doc): an index past the
-            // holders is a planner bug, and the panic fails that job alone (rule 20).
-            _ => UnitView::At(holders[at]),
+        match holders.get(at) {
+            Some(_) if at == 0 => UnitView::Base,
+            Some(&holder) => UnitView::At(holder),
+            None => {
+                // No producer writes rows in this domain. Lookup will report a
+                // missing row, even for rank zero in an empty plan.
+                let mut h = Hasher::new("blaze-drive missing holder 1");
+                h.update(&crate::key::count_bytes(at));
+                for holder in holders {
+                    h.id(&holder.0);
+                }
+                UnitView::At(ViewKey(h.finish()))
+            }
         }
     }
 }

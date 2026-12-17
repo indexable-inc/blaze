@@ -12,6 +12,7 @@
 //! process whose thread runs on a stack with a guard and a canary under it
 //! (`the_guard_stops_a_320_kib_frame`).
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use std::alloc::Global;
 
 use blaze_lir::{
@@ -62,11 +63,11 @@ fn framed(slot: u32) -> Func<Global> {
     b.begin(entry);
     let _slot = b.slot(slot, 4, SlotKind::Temp);
     b.ret(&[]);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
 fn word(code: &[u8], at: u64) -> u32 {
-    let at = at as usize;
+    let at = must_ok(usize::try_from(at));
     u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]])
 }
 
@@ -95,7 +96,7 @@ fn walk(code: &[u8], entry: u64) -> Walk {
         let mut next = pc + 4;
         if w & 0xfc00_0000 == 0x1400_0000 {
             // `b`: a signed 26-bit word offset.
-            let to = pc.wrapping_add_signed(i64::from(((w << 6) as i32) >> 6) * 4);
+            let to = pc.wrapping_add_signed(i64::from((w << 6).cast_signed() >> 6) * 4);
             if to == FRAME_AT + 8 {
                 return Walk { touched, sp, looped };
             }
@@ -109,13 +110,13 @@ fn walk(code: &[u8], entry: u64) -> Walk {
         } else if w == 0xf900_03ff {
             touched.push(sp);
         } else if w & 0xffc0_03ff == 0xd140_0231 {
-            x17 = x17.checked_sub(u64::from((w >> 10) & 0xfff) << 12).expect("the tail's count never goes below zero");
+            x17 = must_some_msg(x17.checked_sub(u64::from((w >> 10) & 0xfff) << 12), "the tail's count never goes below zero");
         } else if w & 0xffc0_03ff == 0xf140_023f {
             hs = x17 >= u64::from((w >> 10) & 0xfff) << 12;
         } else if w & 0xff00_001f == 0x5400_0002 {
             // `b.hs`: a signed 19-bit word offset in 5..24.
             if hs {
-                next = pc.wrapping_add_signed(i64::from(((w << 8) as i32) >> 13) * 4);
+                next = pc.wrapping_add_signed(i64::from((w << 8).cast_signed() >> 13) * 4);
                 looped = true;
             }
         } else if w == 0xcb31_63ff {
@@ -137,15 +138,15 @@ fn walk(code: &[u8], entry: u64) -> Walk {
 #[test]
 fn a_1_mib_frame_touches_each_4096_bytes() {
     // 4080: frame 4080 (`ret` takes 0 cell bytes), 16 + 4080 = 4096, at the bound: no probe.
-    let code = emitted(framed(4080).view(), &[]).expect("emits");
+    let code = must_ok_msg(emitted(framed(4080).view(), &[]), "emits");
     let bytes = &code.bytes;
     assert_eq!(word(bytes, FRAME_AT), enc::sub_imm(SP, SP, 0, true), "a 4080-byte frame keeps its first `sub`");
     assert_eq!(word(bytes, FRAME_AT + 4), enc::sub_imm(SP, SP, 4080, false), "a 4080-byte frame keeps its second `sub`");
 
     let entry: u64 = 1 << 40;
     for slot in [4096u32, 8192, (1 << 20) - 16, 1 << 20] {
-        let frame = u64::from(slot).next_multiple_of(16);
-        let code = emitted(framed(slot).view(), &[]).expect("emits");
+        let frame = must_some_msg(crate::scalar::align_u64(u64::from(slot), 16), "a u32 slot fits a u64 frame");
+        let code = must_ok_msg(emitted(framed(slot).view(), &[]), "emits");
         let bytes = &code.bytes;
         let first = word(bytes, FRAME_AT);
         assert_eq!(first & 0xfc00_0000, 0x1400_0000, "a {frame}-byte frame's prologue word is a `b`: {first:#010x}");
@@ -159,61 +160,76 @@ fn a_1_mib_frame_touches_each_4096_bytes() {
             let gap = above - (below + 8);
             assert!(gap < STEP, "a {frame}-byte frame leaves {gap} bytes untouched between writes at {above:#x} and {below:#x}");
         }
-        let last = *walk.touched.last().expect("the `stp` wrote");
+        let last = *must_some_msg(walk.touched.last(), "the `stp` wrote");
         let rest = last - walk.sp;
         assert!(rest < STEP, "a {frame}-byte frame leaves {rest} bytes untouched under its last write");
-        assert!(walk.touched.len() as u64 >= frame / STEP, "a {frame}-byte frame touches each step");
+        assert!(must_ok(u64::try_from(walk.touched.len())) >= frame / STEP, "a {frame}-byte frame touches each step");
     }
     println!("a 1 MiB frame touches each 4096 bytes");
 }
 
 /// The child's switch: the canary file's path.
-#[cfg(all(target_arch = "aarch64", unix))]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 const PROBE_CHILD: &str = "BLAZE_EMIT_PROBE_CHILD";
 
 /// The cause, natively. A child process (this test binary again) maps, low to high, [canary
 /// 64 KiB, shared with a file the parent reads][guard 16 KiB, `PROT_NONE`][stack 256 KiB],
-/// starts a thread on the stack (`pthread_attr_setstack`) and calls an emitted function with a
+/// shrinking the stack to keep its top fixed if a larger guard page is needed. It starts a
+/// thread on the stack (`pthread_attr_setstack`) and calls an emitted function with a
 /// 320 KiB frame that stores 1 to its lowest slot. With probes, the walk down faults in the
 /// guard and the child dies by SIGSEGV or SIGBUS with the canary all zero; without them, the
 /// frame steps over the guard, the store lands in the canary and the child exits 0: the test
 /// fails both ways. Prints "the guard stops a 320 KiB frame: child killed by signal, canary
 /// untouched".
-#[cfg(all(target_arch = "aarch64", unix))]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn the_guard_stops_a_320_kib_frame() {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    if let Ok(path) = std::env::var(PROBE_CHILD) {
+    if let Some(path) = std::env::var_os(PROBE_CHILD) {
         native::child(&path);
         return;
     }
+    struct Canary(std::path::PathBuf);
+
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_file(&self.0) {
+                // A failed diagnostic must not cause another panic during unwinding.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "remove probe canary {:?}: {error}", self.0);
+            }
+        }
+    }
+
     let path = std::env::temp_dir().join(format!("blaze-emit-probe-canary-{}", std::process::id()));
-    std::fs::write(&path, vec![0u8; native::CANARY]).expect("the canary file is written");
-    let exe = std::env::current_exe().expect("the test binary's path");
-    let mut child = Command::new(&exe)
+    let file = must_ok_msg(std::fs::File::create_new(&path), "a fresh canary file");
+    let canary_file = Canary(path);
+    must_ok_msg(file.set_len(must_ok(u64::try_from(native::CANARY))), "zero-filled canary");
+    drop(file);
+    let exe = must_ok_msg(std::env::current_exe(), "the test binary's path");
+    let mut child = must_ok_msg(Command::new(&exe)
         .args(["--exact", "probe_tests::the_guard_stops_a_320_kib_frame", "--test-threads=1"])
-        .env(PROBE_CHILD, &path)
+        .env(PROBE_CHILD, &canary_file.0)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .expect("the child starts");
+        .spawn(), "the child starts");
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
-        if let Some(status) = child.try_wait().expect("the child is waited on") {
+        if let Some(status) = must_ok_msg(child.try_wait(), "the child is waited on") {
             break status;
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = std::fs::remove_file(&path);
+            must_ok_msg(child.kill(), "stop the overdue child");
+            must_ok_msg(child.wait(), "reap the overdue child");
             panic!("the probe child ran past its 60 s deadline");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let canary = std::fs::read(&path).expect("the canary file reads back");
-    std::fs::remove_file(&path).expect("the canary file is removed");
+    let canary = must_ok_msg(std::fs::read(&canary_file.0), "the canary file reads back");
+    drop(canary_file);
     let written = canary.iter().filter(|&&b| b != 0).count();
     assert_eq!(written, 0, "{written} bytes of the mapping under the guard were written (the frame stepped over it); the child ended {status:?}");
     assert!(
@@ -223,8 +239,9 @@ fn the_guard_stops_a_320_kib_frame() {
     println!("the guard stops a 320 KiB frame: child killed by signal, canary untouched");
 }
 
-#[cfg(all(target_arch = "aarch64", unix))]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 mod native {
+    use crate::test_support::{must_ok, must_ok_msg};
     use core::ffi::{c_int, c_void};
     use core::ptr;
     use std::alloc::Global;
@@ -237,8 +254,7 @@ mod native {
     pub(super) const CANARY: usize = 64 << 10;
     const GUARD: usize = 16 << 10;
     const STACK: usize = 256 << 10;
-    /// The frame's slot: 64 KiB past the stack, so with the few hundred bytes to some KiB the
-    /// thread's start used above, the unprobed store lands inside the canary.
+    /// The frame extends 48 KiB into the canary, leaving 16 KiB for thread startup.
     const SLOT: u32 = 320 << 10;
     /// The handler's own stack, which the faulting thread needs: its `sp` is in the guard.
     const ALT_STACK: usize = 64 << 10;
@@ -262,7 +278,7 @@ mod native {
     /// `pthread_attr_t`: 64 bytes on both hosts (macOS: `long __sig; char __opaque[56]`;
     /// glibc on aarch64: `__SIZEOF_PTHREAD_ATTR_T` 64), set up by `pthread_attr_init` only.
     #[repr(C, align(16))]
-    struct Attr([u8; 64]);
+    struct Attr(core::mem::MaybeUninit<[u8; 64]>);
 
     /// `stack_t`, whose field order differs between the hosts.
     #[cfg(target_os = "macos")]
@@ -280,23 +296,56 @@ mod native {
         size: usize,
     }
 
+    #[cfg(any(target_os = "macos", target_env = "musl"))]
+    type Thread = *mut c_void;
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    type Thread = usize;
+
+    // SAFETY: Darwin and Linux arm64 use 64-bit size_t and off_t. Thread and
+    // AltStack above account for the platform-specific pthread_t and stack_t.
     unsafe extern "C" {
+        fn getpagesize() -> c_int;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn pthread_attr_destroy(attr: *mut Attr) -> c_int;
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
         fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
         fn sigaltstack(new: *const AltStack, old: *mut AltStack) -> c_int;
         fn pthread_attr_init(attr: *mut Attr) -> c_int;
         fn pthread_attr_setstack(attr: *mut Attr, addr: *mut c_void, size: usize) -> c_int;
         fn pthread_create(
-            thread: *mut usize,
+            thread: *mut Thread,
             attr: *const Attr,
-            start: extern "C" fn(*mut c_void) -> *mut c_void,
+            start: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
             arg: *mut c_void,
         ) -> c_int;
-        fn pthread_join(thread: usize, out: *mut *mut c_void) -> c_int;
+        fn pthread_join(thread: Thread, out: *mut *mut c_void) -> c_int;
     }
 
-    fn failed(p: *mut c_void) -> bool {
-        p as usize == usize::MAX
+    struct Region {
+        base: *mut c_void,
+        len: usize,
+    }
+
+    impl Drop for Region {
+        fn drop(&mut self) {
+            // SAFETY: the child owns this reservation, including any MAP_FIXED
+            // replacement of its low pages. A started worker has already joined.
+            if unsafe { munmap(self.base, self.len) } != 0 {
+                std::process::abort();
+            }
+        }
+    }
+
+    struct InitializedAttr<'a>(&'a mut Attr);
+
+    impl Drop for InitializedAttr<'_> {
+        fn drop(&mut self) {
+            // SAFETY: constructed only on successful init. pthread_create never
+            // retains the initialized attributes, even on creation failure.
+            if unsafe { pthread_attr_destroy(&mut *self.0) } != 0 {
+                std::process::abort();
+            }
+        }
     }
 
     /// `f() = { *slot(320 KiB) = 1; 0 }`: the store at the slot's first byte, the frame's
@@ -311,58 +360,73 @@ mod native {
         })
     }
 
-    /// The thread's start: an alternate signal stack for this thread (the fault's handler
-    /// cannot run on a stack whose `sp` is in the guard), then the emitted function at `arg`.
-    extern "C" fn enter(arg: *mut c_void) -> *mut c_void {
-        // SAFETY: an anonymous private mapping of a fresh range: no address is named, no
-        // file, nothing else aliases it.
-        let alt = unsafe { mmap(ptr::null_mut(), ALT_STACK, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) };
-        assert!(!failed(alt), "the alternate signal stack maps");
-        let stack = AltStack { sp: alt, size: ALT_STACK, flags: 0 };
-        // SAFETY: `stack` names the mapping just made, readable and writable, and outlives the
-        // thread (it is never unmapped: the process ends right after).
+    struct Start {
+        alternate: *mut c_void,
+        run: extern "C" fn() -> u64,
+    }
+
+    /// # Safety
+    /// The argument must point to a live Start with exclusive use of its alternate stack.
+    unsafe extern "C" fn enter(arg: *mut c_void) -> *mut c_void {
+        // SAFETY: child passes a shared Start that remains live until pthread_join.
+        let start = unsafe { &*arg.cast::<Start>() };
+        let stack = AltStack { sp: start.alternate, size: ALT_STACK, flags: 0 };
+        // SAFETY: the alternate region is disjoint from the stack and remains mapped
+        // through thread exit, including signal handling with sp inside the guard.
         assert_eq!(unsafe { sigaltstack(&stack, ptr::null_mut()) }, 0, "the alternate signal stack is set");
-        // SAFETY: `arg` is the first byte of an emitted function of the C convention taking
-        // nothing and returning an `i64`, mapped executable by the caller's `Executable`,
-        // which outlives this thread (the caller joins it first).
-        let f = unsafe { core::mem::transmute::<*mut c_void, extern "C" fn() -> u64>(arg) };
-        f();
+        (start.run)();
         ptr::null_mut()
     }
 
     /// The child's work (see the test's doc). Returns only if the function returned: no fault.
-    pub(super) fn child(path: &str) {
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(path).expect("the canary file opens");
-        let total = CANARY + GUARD + STACK;
-        // SAFETY: an anonymous private mapping of a fresh range, as in `enter`.
+    pub(super) fn child(path: &std::ffi::OsStr) {
+        let file = must_ok_msg(std::fs::OpenOptions::new().read(true).write(true).open(path), "the canary file opens");
+        assert_eq!(must_ok_msg(file.metadata(), "canary size").len(), must_ok(u64::try_from(CANARY)));
+        // SAFETY: getpagesize takes no arguments and has no preconditions.
+        let page = unsafe { getpagesize() };
+        assert!(matches!(page, 4096 | 16384 | 65536), "unsupported page size {page}");
+        // A 64 KiB Linux page would round mprotect up into the bottom of the stack.
+        // Keep the stack top fixed so an unprobed store still falls in the canary.
+        let guard_len = GUARD.max(must_ok(usize::try_from(page)));
+        let stack_len = STACK + GUARD - guard_len;
+        let total = CANARY + GUARD + STACK + ALT_STACK;
+        let code = must_ok_msg(emitted(storing().view(), &[]), "emits");
+        let exec = run::place(&code, |_| unreachable!());
+        // SAFETY: anonymous private mapping of a fresh range, without a fixed address.
         let base = unsafe { mmap(ptr::null_mut(), total, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) };
-        assert!(!failed(base), "the region maps");
-        // SAFETY: `MAP_FIXED` replaces the first 64 KiB of the region just mapped, which
-        // nothing else uses; the file is 64 KiB long (the parent wrote it) and open for
-        // reading and writing.
+        assert_ne!(base.addr(), usize::MAX, "the region maps");
+        let _region = Region { base, len: total };
+        assert!(!base.is_null(), "the mapping must be non-null for pointer arithmetic");
+        // SAFETY: these offsets are inside the fresh mapping. Guard and stack start
+        // on page boundaries. The alternate stack needs only ABI alignment (16 bytes).
+        // Derive all three before MAP_FIXED replaces the disjoint low canary pages.
+        let (guard, stack, alternate) = unsafe {
+            (base.byte_add(CANARY), base.byte_add(CANARY + guard_len), base.byte_add(total - ALT_STACK))
+        };
+        // SAFETY: only the reserved low 64 KiB are replaced. The file covers that range.
         let canary = unsafe { mmap(base, CANARY, PROT_RW, MAP_SHARED | MAP_FIXED, file.as_raw_fd(), 0) };
         assert_eq!(canary, base, "the canary maps over the region's low end");
-        // SAFETY: `base + CANARY` is inside the region (and page-aligned: 64 KiB is a whole
-        // number of pages on both hosts); the guard's 16 KiB end inside it too.
-        let guard = unsafe { base.byte_add(CANARY) };
-        assert_eq!(unsafe { mprotect(guard, GUARD, PROT_NONE) }, 0, "the guard is made inaccessible");
-        let code = emitted(storing().view(), &[]).expect("emits");
-        let exec = run::place(&code, |_| unreachable!());
-        let mut attr = Attr([0; 64]);
-        // SAFETY: `attr` is 64 bytes, aligned, as both hosts' `pthread_attr_t`.
+        // SAFETY: the page-aligned guard ends at the stack base and is still unused.
+        assert_eq!(unsafe { mprotect(guard, guard_len, PROT_NONE) }, 0, "the guard is made inaccessible");
+        // Opaque pthread storage can contain uninitialized padding even after init.
+        let mut attr = Attr(core::mem::MaybeUninit::uninit());
+        // SAFETY: attr has sufficient storage and alignment on both hosts.
         assert_eq!(unsafe { pthread_attr_init(&mut attr) }, 0, "the thread's attributes start");
-        // SAFETY: the stack is the region's top 256 KiB, page-aligned and a whole number of
-        // pages, readable and writable, above the guard, and outlives the thread.
-        let stack = unsafe { base.byte_add(CANARY + GUARD) };
-        assert_eq!(unsafe { pthread_attr_setstack(&mut attr, stack, STACK) }, 0, "the thread's stack is set");
-        let mut thread = 0usize;
-        // SAFETY: `enter` is the C-convention start; its argument is `exec`'s code, which lives
-        // until after the join below; `thread` is pointer-sized on both hosts (`pthread_t`).
-        let made = unsafe { pthread_create(&mut thread, &attr, enter, exec.code_address() as *mut c_void) };
+        let attr = InitializedAttr(&mut attr);
+        // SAFETY: the writable stack starts on a page boundary and ends at the
+        // separate alternate stack, 16-byte aligned even with 64 KiB Linux pages.
+        // Both regions remain mapped through join.
+        assert_eq!(unsafe { pthread_attr_setstack(&mut *attr.0, stack, stack_len) }, 0, "the thread's stack is set");
+        // SAFETY: storing emits a C function () -> i64. Its mapping lives through join.
+        let start = Start { alternate, run: unsafe { exec.as_fn() } };
+        let mut thread = core::mem::MaybeUninit::<Thread>::uninit();
+        // SAFETY: the output is writable and enter receives a live, immutable Start.
+        let made = unsafe { pthread_create(thread.as_mut_ptr(), &*attr.0, enter, (&raw const start).cast_mut().cast()) };
         assert_eq!(made, 0, "the thread starts");
-        // SAFETY: `thread` was started above and is joined once.
-        assert_eq!(unsafe { pthread_join(thread, ptr::null_mut()) }, 0, "the thread is joined");
-        drop(exec);
-        drop(file);
+        // SAFETY: successful creation initialized thread. Never unwind past Start or
+        // unmap the code/stack if the thread might still be running.
+        if unsafe { pthread_join(thread.assume_init(), ptr::null_mut()) } != 0 {
+            std::process::abort();
+        }
     }
 }

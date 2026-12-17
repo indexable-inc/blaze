@@ -35,7 +35,7 @@ fn unwritten_is_unwind() {
 fn bad_values_are_refused_by_name() {
     match read("[profile.release]\npanic = \"Abort\"\n", BuiltinProfile::Release) {
         Err(error @ PanicError::Unknown { .. }) => {
-            let said = std::format!("{error}");
+            let said = alloc::format!("{error}");
             assert!(said.contains("Cargo.toml") && said.contains("profile.release.panic") && said.contains("\"Abort\""), "names file, profile, value: {said}");
         }
         other => panic!("`panic = \"Abort\"` (the value is case-sensitive) must be refused as Unknown: {other:?}"),

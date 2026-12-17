@@ -54,6 +54,7 @@ mod footprint {
     /// (the cause the footprint's gap over the live heap was traced to).
     const MAPPED: usize = 1 << 20;
 
+    // SAFETY: these signatures match macOS mmap and munmap (64-bit off_t).
     unsafe extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
         fn munmap(addr: *mut u8, len: usize) -> i32;
@@ -68,10 +69,15 @@ mod footprint {
         // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON (macOS values).
         // SAFETY: an anonymous mapping at no fixed address touches no memory of ours.
         let ptr = unsafe { mmap(core::ptr::null_mut(), len, 1 | 2, 2 | 0x1000, -1, 0) };
-        if ptr as isize == -1 {
+        if ptr.addr() == usize::MAX {
             return core::ptr::null_mut();
         }
-        big_in(ptr as usize, len);
+        if ptr.is_null() {
+            // SAFETY: address zero was mapped successfully, but GlobalAlloc reserves it for failure.
+            unsafe { munmap(ptr, len) };
+            return core::ptr::null_mut();
+        }
+        big_in(ptr.addr(), len);
         ptr
     }
 
@@ -108,7 +114,7 @@ mod footprint {
     }
 
     fn grew(by: usize) {
-        let live = LIVE.fetch_add(by, Relaxed) + by;
+        let live = LIVE.fetch_add(by, Relaxed).wrapping_add(by);
         PEAKS[PHASE.load(Relaxed)].fetch_max(live, Relaxed);
         if PEAK.fetch_max(live, Relaxed) < live {
             AT_PEAK[0].store(HELD.load(Relaxed), Relaxed);
@@ -127,7 +133,8 @@ mod footprint {
         (AT_PEAK[0].load(Relaxed), AT_PEAK[1].load(Relaxed), big)
     }
 
-    // SAFETY: every call is System's, passed through; only counters are added.
+    // SAFETY: the layout selects the same backend at allocation and release. Anonymous
+    // macOS pages are zeroed and aligned to at least 4096. Other layouts go to System.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             // SAFETY: the caller's contract, passed on.
@@ -150,7 +157,7 @@ mod footprint {
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             LIVE.fetch_sub(layout.size(), Relaxed);
             if mapped(layout) {
-                big_out(ptr as usize);
+                big_out(ptr.addr());
                 // SAFETY: mapped by `map` with this length, and freed once.
                 unsafe { munmap(ptr, layout.size()) };
                 return;
@@ -160,9 +167,11 @@ mod footprint {
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let new_layout = Layout::from_size_align(new_size, layout.align()).expect("the caller's contract");
+            let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+                return core::ptr::null_mut();
+            };
             if mapped(layout) || mapped(new_layout) {
-                // SAFETY: the caller's contract; the old block is copied out, then freed once.
+                // SAFETY: the fresh block is disjoint and the copy fits both blocks. Only free the old block on success.
                 unsafe {
                     let new = self.alloc(new_layout);
                     if !new.is_null() {
@@ -187,6 +196,7 @@ mod footprint {
     }
 
     pub fn phase(phase: usize) {
+        assert!(phase < PHASES.len());
         PHASE.store(phase, Relaxed);
     }
 
@@ -198,47 +208,8 @@ mod footprint {
         core::array::from_fn(|at| PEAKS[at].load(Relaxed))
     }
 
-    /// The process's lifetime peak `phys_footprint` (rule 50's measure; RSS also counts pages
-    /// the allocator freed and the kernel has not taken back): `ri_lifetime_max_phys_footprint`
-    /// of libproc's `proc_pid_rusage`, `rusage_info_v4`, the 29th 64-bit field after the
-    /// 16-byte uuid.
-    #[cfg(target_os = "macos")]
     pub fn max_footprint() -> u64 {
-        unsafe extern "C" {
-            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
-        }
-        // rusage_info_v4 is 296 bytes: room for 40 words.
-        let mut info = [0u64; 40];
-        // SAFETY: flavor 4 writes one rusage_info_v4, which the buffer outsizes.
-        let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) };
-        if ok != 0 {
-            panic!("proc_pid_rusage of this process: {}", std::io::Error::last_os_error());
-        }
-        info[2 + 28]
-    }
-
-    /// The process's lifetime peak resident set, in bytes: `getrusage(RUSAGE_SELF)`'s
-    /// `ru_maxrss`, which Linux counts in kibibytes (as `blaze_core::process` reads a child's).
-    #[cfg(target_os = "linux")]
-    pub fn max_footprint() -> u64 {
-        /// `struct rusage` on 64-bit Linux: two 16-byte `timeval`s, then fourteen `long`s,
-        /// `ru_maxrss` first.
-        #[repr(C)]
-        struct Rusage {
-            _times: [i64; 4],
-            maxrss: i64,
-            _rest: [i64; 13],
-        }
-        unsafe extern "C" {
-            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-        }
-        let mut usage = Rusage { _times: [0; 4], maxrss: 0, _rest: [0; 13] };
-        // SAFETY: `Rusage` has `struct rusage`'s layout; `RUSAGE_SELF` is 0. The call writes
-        // it and does not keep it.
-        if unsafe { getrusage(0, &mut usage) } != 0 {
-            panic!("getrusage of this process: {}", std::io::Error::last_os_error());
-        }
-        usage.maxrss as u64 * 1024
+        blaze_core::own_footprint().unwrap_or_else(|| super::fail("cannot measure process footprint")).1
     }
 }
 
@@ -250,7 +221,7 @@ fn main() {
     // `only=crates` or `only=git`: one kind of unit, for its own peak.
     let (lock_path, store, only) = match args.as_slice() {
         [_, lock_path, store] => (lock_path, store, None),
-        [_, lock_path, store, only] => (lock_path, store, only.strip_prefix("only=")),
+        [_, lock_path, store, only] if only.starts_with("only=") => (lock_path, store, only.strip_prefix("only=")),
         _ => {
             eprintln!("usage: fetch <Cargo.lock> <store folder> [only=crates|only=git]");
             std::process::exit(2);
@@ -259,9 +230,8 @@ fn main() {
     let started = Instant::now();
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here and handed down.
-    let frame = blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Other).expect("the entry's frame");
-    let erased = blaze_own::Erased::new(&frame);
-    let alloc = erased.handle();
+    let frame = blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Other).unwrap_or_else(|e| fail(&format!("reserving entry frame: {e}")));
+    let alloc = blaze_own::Alloc::of(&frame);
     let bytes = std::fs::read(lock_path).unwrap_or_else(|e| fail(&format!("reading {lock_path}: {e}")));
     let lock = Lock::read(&bytes, alloc).unwrap_or_else(|e| fail(&format!("{lock_path}: {e}")));
     let mut plan = plan::plan(&lock, alloc).unwrap_or_else(|e| fail(&shown(&e)));
@@ -273,12 +243,22 @@ fn main() {
     }
     let records = std::path::Path::new(store).join("records");
     std::fs::create_dir_all(&records).unwrap_or_else(|e| fail(&format!("making {}: {e}", records.display())));
-    // The reservations' scratch files (`<key>.part-<n>`): a crash's leftovers swept, never
-    // relied on.
+    // Only sweep scratch files left by an earlier use of this PID. Another
+    // fetch process may still be filling its mapping under the same key.
+    let pid = u64::from(std::process::id());
+    let put_suffix = format!(".put-{pid}");
     for entry in std::fs::read_dir(&records).unwrap_or_else(|e| fail(&format!("listing {}: {e}", records.display()))) {
         let entry = entry.unwrap_or_else(|e| fail(&format!("listing {}: {e}", records.display())));
-        if entry.file_name().to_string_lossy().contains(blaze_core::reserve::PART) {
-            std::fs::remove_file(entry.path()).unwrap_or_else(|e| fail(&format!("sweeping {}: {e}", entry.path().display())));
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let scratch_key = name.strip_suffix(put_suffix.as_str()).or_else(|| {
+            let (key, _) = name.rsplit_once(blaze_core::reserve::PART)?;
+            (blaze_core::reserve::part_tag(&name)? >> 32 == pid).then_some(key)
+        });
+        if let Some(key) = scratch_key {
+            if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                std::fs::remove_file(entry.path()).unwrap_or_else(|e| fail(&format!("sweeping {}: {e}", entry.path().display())));
+            }
         }
     }
     let mut disk = blaze_core::native(std::path::Path::new(store), 2)
@@ -360,7 +340,7 @@ fn main() {
     let seconds = started.elapsed().as_secs_f64();
     println!(
         "time: {seconds:.2} s ({:.1} MiB/s down); from {CRATES} and each git repository's https URL",
-        down as f64 / (1 << 20) as f64 / seconds
+        down as f64 / (1 << 20) as f64 / seconds.max(1e-9)
     );
     println!(
         "budget: bytes in flight at most {:.1} MiB of {:.0} MiB (requests' `most`s and records not yet stored)",
@@ -426,22 +406,37 @@ impl Drop for Held {
 
 impl FetchIo for Io<'_> {
     fn now(&self) -> u64 {
-        self.started.elapsed().as_nanos() as u64
+        u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
     fn lookup(&mut self, key: &ContentId) -> bool {
         footprint::phase(footprint::LOOKUP);
-        self.records.join(hex(&key.0)).is_file()
+        self.records.join(format!("{key:x}")).is_file()
     }
 
     fn put(&mut self, key: &ContentId, record: &[u8]) -> Result<(), StoreFailure> {
+        use std::io::Write as _;
+
         footprint::phase(footprint::PUT);
-        let path = self.records.join(hex(&key.0));
-        let temporary = self.records.join(format!("{}.part", hex(&key.0)));
+        let path = self.records.join(format!("{key:x}"));
+        let temporary = path.with_extension(format!("put-{}", std::process::id()));
+        let failed = |error: std::io::Error| {
+            eprintln!("fetch: storing {}: {error}", path.display());
+            if error.kind() == std::io::ErrorKind::StorageFull { StoreFailure::Full } else { StoreFailure::Io }
+        };
+        // A published record may already be mapped by a reader. Never let
+        // another writer open this inode, and close it before publishing.
+        let mut file = std::fs::File::create_new(&temporary).map_err(failed)?;
+        let result = file.write_all(record);
+        drop(file);
+        if let Err(error) = result.and_then(|()| std::fs::rename(&temporary, &path)) {
+            if let Err(cleanup) = std::fs::remove_file(&temporary) {
+                eprintln!("fetch: removing {}: {cleanup}", temporary.display());
+            }
+            return Err(failed(error));
+        }
         self.wrote += record.len() as u64;
-        std::fs::write(&temporary, record)
-            .and_then(|()| std::fs::rename(&temporary, &path))
-            .map_err(|e| if e.kind() == std::io::ErrorKind::StorageFull { StoreFailure::Full } else { StoreFailure::Io })
+        Ok(())
     }
 
     fn send(&mut self, ask: Ask, method: Method, url: &str, headers: &[(&str, &str)], body: &[u8], most: u64, deadline_ns: u64) {
@@ -478,7 +473,8 @@ impl FetchIo for Io<'_> {
                 if let Fetched::Answered { body, .. } = &fetched {
                     footprint::HELD.fetch_add(body.len(), std::sync::atomic::Ordering::Relaxed);
                 }
-                let ask = Ask { unit: (key >> 32) as u32, seq: key as u32 };
+                let [a, b, c, d, e, f, g, h] = key.to_be_bytes();
+                let ask = Ask { unit: u32::from_be_bytes([a, b, c, d]), seq: u32::from_be_bytes([e, f, g, h]) };
                 footprint::phase(match self.git.get(ask.unit as usize) {
                     Some(false) | None => footprint::CRATE,
                     // An advertisement is a few hundred bytes; a pack's answer is never under 64 KiB
@@ -519,14 +515,16 @@ impl FetchIo for Io<'_> {
         let body = self.kept.remove(&unit).unwrap_or_else(|| fail("a reservation with no answer kept"));
         // Freed at the end of this call.
         let _held = Held(body.len());
-        let name = FileName::new(&format!("records/{}", hex(&key.0))).expect("a name");
-        let (mut reserve, first) = Reserve::new(name, room, Tag(u64::from(unit)));
+        let name = FileName::new(&format!("records/{key:x}")).expect("a name");
+        let tag = Tag((u64::from(std::process::id()) << 32) | u64::from(unit));
+        let (mut reserve, first) = Reserve::new(name, room, tag);
         let mut done = ask(self.disk, first);
+        let mut written = 0;
         loop {
             match reserve.answer(done) {
                 Ok(Next::Write(mut mapping)) => match write(&body, Ok(mapping.bytes_mut())) {
                     Some(len) => {
-                        self.wrote += len;
+                        written = len;
                         let effect = reserve.finish(mapping, len).unwrap_or_else(|e| fail(&e.to_string()));
                         done = ask(self.disk, effect);
                     }
@@ -539,7 +537,10 @@ impl FetchIo for Io<'_> {
                     }
                 },
                 Ok(Next::Ask(effect)) => done = ask(self.disk, effect),
-                Ok(Next::Stored) => return Reserved::Kept,
+                Ok(Next::Stored) => {
+                    self.wrote += written;
+                    return Reserved::Kept;
+                }
                 Ok(Next::Abandoned) => return Reserved::Abandoned,
                 Err(error) => {
                     eprintln!("fetch: {error}");
@@ -566,10 +567,17 @@ fn failure(kind: &Kind<'_>) -> NetFailure {
     match kind {
         Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
         Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,
-        Kind::Io { .. } => NetFailure::Reset,
+        Kind::Io { step: Step::Send | Step::Head | Step::Body, .. } => NetFailure::Reset,
         Kind::NoAnswer { .. } | Kind::Stalled { .. } => NetFailure::Timeout,
         Kind::TooBig { said, .. } => NetFailure::TooBig { said: *said },
-        _ => NetFailure::Refused,
+        Kind::Url(_)
+        | Kind::Header(_)
+        | Kind::NotHttps
+        | Kind::Downgraded { .. }
+        | Kind::Redirects { .. }
+        | Kind::RedirectsNowhere { .. }
+        | Kind::Gzip(_)
+        | Kind::InUse => NetFailure::Refused,
     }
 }
 
@@ -586,10 +594,6 @@ fn ask(disk: &mut blaze_core::Native, effect: blaze_core::Effect) -> Done {
     blaze_core::run_until_idle(disk, &mut effects, |completion, _| got = Some(completion.done))
         .unwrap_or_else(|stalled| fail(&format!("the store's driver stalled: {stalled:?}")));
     got.unwrap_or_else(|| fail("the store's driver gave no completion"))
-}
-
-fn hex(bytes: &[u8; 32]) -> std::string::String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn fail(why: &str) -> ! {

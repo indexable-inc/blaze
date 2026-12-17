@@ -8,10 +8,9 @@
 //! crate of its own": every (body, holder) reads that unit's answer. The planted control is the
 //! rule before D191: the first holder checks alone and the others take its row.
 
-use std::collections::BTreeMap;
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
@@ -21,7 +20,8 @@ use crate::key::{Kind, Name};
 
 fn subject(tape: &Tape, label: &'static str) -> Result<ContentId, Broke> {
     let bytes = tape.bytes(32..=32, label);
-    <[u8; 32]>::try_from(bytes.as_slice()).map(ContentId).map_err(|_| Broke::Harness(String::from("32 bytes drawn")))
+    <[u8; 32]>::try_from(bytes.as_slice()).map(ContentId)
+        .map_err(|cause| Broke::Harness(format!("{label}: expected 32 bytes, drew {}: {cause}", bytes.len())))
 }
 
 /// Unit `unit` of the model: its own root, the package's name, not a test build.
@@ -154,6 +154,16 @@ fn full_plans_the_first_holder_as_base_and_each_other_at_its_own_view() {
     assert_eq!(Full::view_of(&holders, 2), UnitView::At(view(2)));
 }
 
+#[test]
+fn missing_holders_never_select_a_planned_row() {
+    let holders = [view(3), view(1)];
+    let missing = Full::view_of(&holders, holders.len());
+    assert_ne!(Full::view_of(&[], 0), UnitView::Base);
+    assert_ne!(missing, UnitView::Base);
+    assert_ne!(missing, UnitView::At(holders[1]));
+    assert_ne!(missing, Full::view_of(&holders, usize::MAX));
+}
+
 /// How the model plans rows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Plan {
@@ -181,9 +191,12 @@ fn draw(tape: &Tape) -> Result<Vec<Body>, Broke> {
             holders.push(tape.index(units, "only holder"));
         }
         // Rank is the crate list's order here; a model of the rank itself is the planner's.
-        let base = b as u64 * 10;
+        let base = crate::ok(u64::try_from(b)) * 10;
         // A body reads `test` under some holders: its answer there is its own.
-        let answers = holders.iter().map(|u| if tape.one_in(3, "differs") { base + 1 + *u as u64 } else { base }).collect();
+        let answers = holders
+            .iter()
+            .map(|u| if tape.one_in(3, "differs") { base + 1 + crate::ok(u64::try_from(*u)) } else { base })
+            .collect();
         bodies.push(Body { name: Name::new(Kind::BodyCheck, subject(tape, "body")?), holders, answers });
     }
     Ok(bodies)
@@ -219,7 +232,7 @@ fn table(rows: &Rows, body: &Body, unit: usize, how: Plan) -> Option<u64> {
     }
     match rows.get(&body.name) {
         Some((checked, answer)) if *checked == unit || how == Plan::FirstChecksAlone => Some(*answer),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 

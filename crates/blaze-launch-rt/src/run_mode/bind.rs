@@ -27,6 +27,10 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ffi::CStr;
 use core::fmt;
 
+use crate::wide;
+#[cfg(unix)]
+use crate::fn_address;
+
 use blaze_comptime_sys::child::{Binding, binding};
 use blaze_comptime_sys::{How, NAMES, Os, Unbound, find};
 
@@ -110,7 +114,7 @@ impl Bind for Dlsym {
         #[cfg(target_os = "windows")]
         {
             blaze_sys::windows::system::find_process_symbol(cname)
-                .and_then(|addr| u64::try_from(addr).ok())
+                .map(wide)
                 .ok_or(BindError::NotFound)
         }
     }
@@ -168,14 +172,17 @@ impl<B> LauncherOwn<B> {
 
 impl<B: Bind> Bind for LauncherOwn<B> {
     fn intercept(&mut self, name: &str) -> Option<u64> {
+        // SAFETY: each fn_address type argument coerces its entry to a thin function pointer.
         if let Some(addr) = match name {
-            "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
+            "__dso_handle" => Some(wide((&raw const crate::native_lib::GUEST_DSO_HANDLE).expose_provenance())),
             #[cfg(unix)]
-            "pthread_create" if !self.standalone => Some(crate::threads::create as *const () as u64),
+            "pthread_create" if !self.standalone => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _) -> _>(crate::threads::create) }),
             #[cfg(unix)]
-            "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),
+            "_Unwind_RaiseException" => {
+                Some(unsafe { fn_address::<unsafe extern "C-unwind" fn(_) -> _>(crate::observe::unwind_raise_exception) })
+            }
             #[cfg(target_os = "linux")]
-            "dl_iterate_phdr" => Some(crate::symbols::iterate as *const () as u64),
+            "dl_iterate_phdr" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(crate::symbols::iterate) }),
             #[cfg(unix)]
             "blaze_poll_page" => Some(crate::poll::poll_page_addr()),
             _ => None,
@@ -187,54 +194,58 @@ impl<B: Bind> Bind for LauncherOwn<B> {
         #[cfg(unix)]
         if self.remap_bins {
             use super::bin_remap;
-            let addr = |p: *const ()| u64::try_from(p.addr()).unwrap_or(0);
+            // SAFETY: each remap wrapper is explicitly coerced to a thin C function pointer.
             if let Some(target) = match name {
-                "execve" => Some(addr(bin_remap::remap_execve as *const ())),
-                "execv" => Some(addr(bin_remap::remap_execv as *const ())),
-                "execvp" => Some(addr(bin_remap::remap_execvp as *const ())),
+                "execve" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _) -> _>(bin_remap::remap_execve) }),
+                "execv" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_execv) }),
+                "execvp" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_execvp) }),
                 #[cfg(target_os = "linux")]
-                "execvpe" => Some(addr(bin_remap::remap_execvpe as *const ())),
+                "execvpe" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _) -> _>(bin_remap::remap_execvpe) }),
                 #[cfg(target_os = "macos")]
-                "execvP" => Some(addr(bin_remap::remap_execvP as *const ())),
-                "execl" => Some(addr(bin_remap::remap_execl as *const ())),
-                "execlp" => Some(addr(bin_remap::remap_execlp as *const ())),
-                "execle" => Some(addr(bin_remap::remap_execle as *const ())),
-                "posix_spawn" => Some(addr(bin_remap::remap_posix_spawn as *const ())),
-                "posix_spawnp" => Some(addr(bin_remap::remap_posix_spawnp as *const ())),
+                "execvP" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _) -> _>(bin_remap::remap_execv_p) }),
+                "execl" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, ...) -> _>(bin_remap::remap_execl) }),
+                "execlp" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, ...) -> _>(bin_remap::remap_execlp) }),
+                "execle" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, ...) -> _>(bin_remap::remap_execle) }),
+                "posix_spawn" => {
+                    Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _, _, _) -> _>(bin_remap::remap_posix_spawn) })
+                }
+                "posix_spawnp" => {
+                    Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _, _, _) -> _>(bin_remap::remap_posix_spawnp) })
+                }
                 "posix_spawn_file_actions_addopen" => {
-                    Some(addr(bin_remap::remap_posix_spawn_file_actions_addopen as *const ()))
+                    Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _, _) -> _>(bin_remap::remap_posix_spawn_file_actions_addopen) })
                 }
                 #[cfg(target_os = "macos")]
                 "posix_spawn_file_actions_addchdir_np" => {
-                    Some(addr(bin_remap::remap_posix_spawn_file_actions_addchdir_np as *const ()))
+                    Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_posix_spawn_file_actions_addchdir_np) })
                 }
-                "chdir" => Some(addr(bin_remap::remap_chdir as *const ())),
-                "opendir" => Some(addr(bin_remap::remap_opendir as *const ())),
-                "system" => Some(addr(bin_remap::remap_system as *const ())),
-                "popen" => Some(addr(bin_remap::remap_popen as *const ())),
-                "stat" => Some(addr(bin_remap::remap_stat as *const ())),
-                "lstat" => Some(addr(bin_remap::remap_lstat as *const ())),
-                "fstatat" => Some(addr(bin_remap::remap_fstatat as *const ())),
+                "chdir" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(bin_remap::remap_chdir) }),
+                "opendir" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(bin_remap::remap_opendir) }),
+                "system" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(bin_remap::remap_system) }),
+                "popen" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_popen) }),
+                "stat" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_stat) }),
+                "lstat" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_lstat) }),
+                "fstatat" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _) -> _>(bin_remap::remap_fstatat) }),
                 #[cfg(target_os = "linux")]
-                "stat64" => Some(addr(bin_remap::remap_stat64 as *const ())),
+                "stat64" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_stat64) }),
                 #[cfg(target_os = "linux")]
-                "lstat64" => Some(addr(bin_remap::remap_lstat64 as *const ())),
+                "lstat64" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_lstat64) }),
                 #[cfg(target_os = "linux")]
-                "fstatat64" => Some(addr(bin_remap::remap_fstatat64 as *const ())),
+                "fstatat64" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _) -> _>(bin_remap::remap_fstatat64) }),
                 #[cfg(target_os = "linux")]
-                "statx" => Some(addr(bin_remap::remap_statx as *const ())),
-                "access" => Some(addr(bin_remap::remap_access as *const ())),
-                "faccessat" => Some(addr(bin_remap::remap_faccessat as *const ())),
-                "realpath" => Some(addr(bin_remap::remap_realpath as *const ())),
-                "readlink" => Some(addr(bin_remap::remap_readlink as *const ())),
-                "readlinkat" => Some(addr(bin_remap::remap_readlinkat as *const ())),
-                "fopen" => Some(addr(bin_remap::remap_fopen as *const ())),
-                "open" => Some(addr(bin_remap::remap_open as *const ())),
-                "openat" => Some(addr(bin_remap::remap_openat as *const ())),
+                "statx" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _, _) -> _>(bin_remap::remap_statx) }),
+                "access" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_access) }),
+                "faccessat" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _) -> _>(bin_remap::remap_faccessat) }),
+                "realpath" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_realpath) }),
+                "readlink" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _) -> _>(bin_remap::remap_readlink) }),
+                "readlinkat" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _) -> _>(bin_remap::remap_readlinkat) }),
+                "fopen" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(bin_remap::remap_fopen) }),
+                "open" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, ...) -> _>(bin_remap::remap_open) }),
+                "openat" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, ...) -> _>(bin_remap::remap_openat) }),
                 #[cfg(target_os = "linux")]
-                "open64" => Some(addr(bin_remap::remap_open as *const ())),
+                "open64" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, ...) -> _>(bin_remap::remap_open) }),
                 #[cfg(target_os = "linux")]
-                "openat64" => Some(addr(bin_remap::remap_openat as *const ())),
+                "openat64" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, ...) -> _>(bin_remap::remap_openat) }),
                 _ => None,
             } {
                 return Some(target);
@@ -276,19 +287,20 @@ impl<B: Bind> Bind for ObservedBind<B> {
         if let Some(addr) = self.inner.intercept(name) {
             return Some(addr);
         }
+        // SAFETY: each tracing wrapper is explicitly coerced to a thin C function pointer.
         match name {
-            "malloc" => Some(traced_malloc as *const () as u64),
-            "calloc" => Some(traced_calloc as *const () as u64),
-            "realloc" => Some(traced_realloc as *const () as u64),
-            "posix_memalign" => Some(traced_posix_memalign as *const () as u64),
-            "free" => Some(traced_free as *const () as u64),
-            "read" => Some(traced_read as *const () as u64),
-            "write" => Some(traced_write as *const () as u64),
-            "close" => Some(traced_close as *const () as u64),
-            "connect" => Some(traced_connect as *const () as u64),
-            "getenv" => Some(traced_getenv as *const () as u64),
-            "pthread_mutex_lock" => Some(traced_mutex_lock as *const () as u64),
-            "pthread_mutex_unlock" => Some(traced_mutex_unlock as *const () as u64),
+            "malloc" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(traced_malloc) }),
+            "calloc" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(traced_calloc) }),
+            "realloc" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _) -> _>(traced_realloc) }),
+            "posix_memalign" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _) -> _>(traced_posix_memalign) }),
+            "free" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(traced_free) }),
+            "read" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _) -> _>(traced_read) }),
+            "write" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _) -> _>(traced_write) }),
+            "close" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(traced_close) }),
+            "connect" => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _) -> _>(traced_connect) }),
+            "getenv" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(traced_getenv) }),
+            "pthread_mutex_lock" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(traced_mutex_lock) }),
+            "pthread_mutex_unlock" => Some(unsafe { fn_address::<unsafe extern "C" fn(_) -> _>(traced_mutex_unlock) }),
             _ => None,
         }
     }
@@ -321,7 +333,7 @@ fn caller_return_addr() -> u64 {
 #[cfg(unix)]
 extern "C" fn traced_malloc(size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: standard C-library `malloc`.
+    // SAFETY: libc accepts every size, including zero. We only record the returned address.
     let ptr = unsafe { crate::libc_interpose::malloc(size) };
     if guard.is_some() && crate::telemetry::should_sample_alloc(size) {
         let frames = caller_frames();
@@ -329,8 +341,8 @@ extern "C" fn traced_malloc(size: usize) -> *mut c_void {
             current_thread_id(),
             AllocOp::Malloc,
             now_ns(),
-            ptr as usize as u64,
-            size as u64,
+            wide(ptr.addr()),
+            wide(size),
             frames,
         ));
     }
@@ -340,7 +352,7 @@ extern "C" fn traced_malloc(size: usize) -> *mut c_void {
 #[cfg(unix)]
 extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: standard C-library `calloc`.
+    // SAFETY: libc receives both factors intact and handles product overflow itself.
     let ptr = unsafe { crate::libc_interpose::calloc(count, size) };
     let total = count.saturating_mul(size);
     if guard.is_some() && crate::telemetry::should_sample_alloc(total) {
@@ -349,8 +361,8 @@ extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
             current_thread_id(),
             AllocOp::Calloc,
             now_ns(),
-            ptr as usize as u64,
-            total as u64,
+            wide(ptr.addr()),
+            wide(total),
             frames,
         ));
     }
@@ -358,6 +370,7 @@ extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
 }
 
 #[cfg(unix)]
+// SAFETY: Caller gives null or sole ownership of a live libc allocation for resizing.
 unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
     // SAFETY: forwarded from caller with C-library `realloc` contract.
@@ -368,8 +381,8 @@ unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_voi
             current_thread_id(),
             AllocOp::Realloc,
             now_ns(),
-            out as usize as u64,
-            size as u64,
+            wide(out.addr()),
+            wide(size),
             frames,
         ));
     }
@@ -377,6 +390,7 @@ unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_voi
 }
 
 #[cfg(unix)]
+// SAFETY: Caller provides an aligned, exclusively writable pointer slot through return.
 unsafe extern "C" fn traced_posix_memalign(
     memptr: *mut *mut c_void,
     alignment: usize,
@@ -393,8 +407,8 @@ unsafe extern "C" fn traced_posix_memalign(
             current_thread_id(),
             AllocOp::PosixMemalign,
             now_ns(),
-            ptr as usize as u64,
-            size as u64,
+            wide(ptr.addr()),
+            wide(size),
             frames,
         ));
     }
@@ -402,6 +416,7 @@ unsafe extern "C" fn traced_posix_memalign(
 }
 
 #[cfg(unix)]
+// SAFETY: Caller transfers a live libc allocation exactly once or passes null.
 unsafe extern "C" fn traced_free(ptr: *mut c_void) {
     let guard = crate::telemetry::try_enter_alloc_hook();
     if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && !ptr.is_null() {
@@ -410,7 +425,7 @@ unsafe extern "C" fn traced_free(ptr: *mut c_void) {
             current_thread_id(),
             AllocOp::Free,
             now_ns(),
-            ptr as usize as u64,
+            wide(ptr.addr()),
             0,
             frames,
         ));
@@ -420,6 +435,7 @@ unsafe extern "C" fn traced_free(ptr: *mut c_void) {
 }
 
 #[cfg(unix)]
+// SAFETY: Caller permits reads on fd and exclusive writes to buf for count bytes.
 unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -431,14 +447,15 @@ unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> i
         IoOp::Read,
         end,
         end.saturating_sub(start),
-        fd as i64 as u64,
-        ret as i64 as u64,
+        i64::from(fd).cast_unsigned(),
+        wide(ret.cast_unsigned()),
         lr,
     ));
     ret
 }
 
 #[cfg(unix)]
+// SAFETY: Caller permits writes on fd and keeps count bytes readable at buf during the call.
 unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -> isize {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -450,18 +467,19 @@ unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -
         IoOp::Write,
         end,
         end.saturating_sub(start),
-        fd as i64 as u64,
-        ret as i64 as u64,
+        i64::from(fd).cast_unsigned(),
+        wide(ret.cast_unsigned()),
         lr,
     ));
     ret
 }
 
 #[cfg(unix)]
-extern "C" fn traced_close(fd: c_int) -> c_int {
+// SAFETY: Caller owns fd and must retire its users before closing it.
+unsafe extern "C" fn traced_close(fd: c_int) -> c_int {
     let lr = caller_return_addr();
     let start = now_ns();
-    // SAFETY: standard POSIX `close`.
+    // SAFETY: the caller transfers fd and we close it once, without retrying on error.
     let ret = unsafe { crate::libc_interpose::close(fd) };
     let end = now_ns();
     emit_lossy(Event::io(
@@ -469,14 +487,15 @@ extern "C" fn traced_close(fd: c_int) -> c_int {
         IoOp::Close,
         end,
         end.saturating_sub(start),
-        fd as i64 as u64,
-        ret as i64 as u64,
+        i64::from(fd).cast_unsigned(),
+        i64::from(ret).cast_unsigned(),
         lr,
     ));
     ret
 }
 
 #[cfg(unix)]
+// SAFETY: Caller supplies a live socket and a readable socket address of len bytes.
 unsafe extern "C" fn traced_connect(
     fd: c_int,
     addr: *const blaze_sys::posix::net::sockaddr,
@@ -492,14 +511,15 @@ unsafe extern "C" fn traced_connect(
         IoOp::Connect,
         end,
         end.saturating_sub(start),
-        fd as i64 as u64,
-        ret as i64 as u64,
+        i64::from(fd).cast_unsigned(),
+        i64::from(ret).cast_unsigned(),
         lr,
     ));
     ret
 }
 
 #[cfg(unix)]
+// SAFETY: Caller keeps name NUL-terminated and excludes concurrent environment mutation.
 unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -511,8 +531,8 @@ unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
         IoOp::Getenv,
         end,
         end.saturating_sub(start),
-        name as usize as u64,
-        ret as usize as u64,
+        wide(name.addr()),
+        wide(ret.addr()),
         lr,
     ));
     ret
@@ -522,6 +542,7 @@ unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
 /// threads report WHO held the lock and WHERE they acquired it (YourKit/Tracy lock attribution).
 #[cfg(unix)]
 struct LockSlot {
+    sequence: core::sync::atomic::AtomicU64,
     mutex: core::sync::atomic::AtomicU64,
     holder_tid: core::sync::atomic::AtomicU32,
     holder_pc: core::sync::atomic::AtomicU64,
@@ -531,10 +552,27 @@ struct LockSlot {
 impl LockSlot {
     const fn empty() -> Self {
         Self {
+            sequence: core::sync::atomic::AtomicU64::new(0),
             mutex: core::sync::atomic::AtomicU64::new(0),
             holder_tid: core::sync::atomic::AtomicU32::new(0),
             holder_pc: core::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    // Colliding mutexes have independent owners. Only one may replace the
+    // tuple at a time. Lose a sample on contention, never wait inside a hook.
+    fn replace(&self, seq: u64, mutex: u64, tid: u32, pc: u64) {
+        use core::sync::atomic::{Ordering, fence};
+        if seq & 1 != 0 || self.sequence.compare_exchange(
+            seq, seq.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed,
+        ).is_err() {
+            return;
+        }
+        fence(Ordering::Release);
+        self.mutex.store(mutex, Ordering::Relaxed);
+        self.holder_tid.store(tid, Ordering::Relaxed);
+        self.holder_pc.store(pc, Ordering::Relaxed);
+        self.sequence.store(seq.wrapping_add(2), Ordering::Release);
     }
 }
 
@@ -546,16 +584,25 @@ static LOCK_HOLDERS: [LockSlot; LOCK_SLOTS] = [const { LockSlot::empty() }; LOCK
 #[cfg(unix)]
 #[inline]
 fn lock_slot_idx(mutex_addr: u64) -> usize {
-    ((mutex_addr.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 54) as usize & (LOCK_SLOTS - 1)
+    // Only the top ten bits of the product enter the table index.
+    let hash = mutex_addr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54;
+    blaze_own::blaze_int::Cast::<u64, usize>::truncate(hash) & (LOCK_SLOTS - 1)
 }
 
 #[cfg(unix)]
 #[inline]
 fn read_lock_holder(mutex_addr: u64) -> (u32, u64) {
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{Ordering, fence};
     let slot = &LOCK_HOLDERS[lock_slot_idx(mutex_addr)];
-    if slot.mutex.load(Ordering::Acquire) == mutex_addr {
-        (slot.holder_tid.load(Ordering::Acquire), slot.holder_pc.load(Ordering::Relaxed))
+    let seq = slot.sequence.load(Ordering::Acquire);
+    if seq & 1 != 0 || slot.mutex.load(Ordering::Relaxed) != mutex_addr {
+        return (0, 0);
+    }
+    let holder = (slot.holder_tid.load(Ordering::Relaxed), slot.holder_pc.load(Ordering::Relaxed));
+    // Seeing any replacement field orders its odd claim before the recheck.
+    fence(Ordering::Acquire);
+    if slot.sequence.load(Ordering::Relaxed) == seq {
+        holder
     } else {
         (0, 0)
     }
@@ -564,11 +611,8 @@ fn read_lock_holder(mutex_addr: u64) -> (u32, u64) {
 #[cfg(unix)]
 #[inline]
 fn set_lock_holder(mutex_addr: u64, tid: u32, pc: u64) {
-    use core::sync::atomic::Ordering;
     let slot = &LOCK_HOLDERS[lock_slot_idx(mutex_addr)];
-    slot.holder_pc.store(pc, Ordering::Relaxed);
-    slot.holder_tid.store(tid, Ordering::Release);
-    slot.mutex.store(mutex_addr, Ordering::Release);
+    slot.replace(slot.sequence.load(core::sync::atomic::Ordering::Relaxed), mutex_addr, tid, pc);
 }
 
 #[cfg(unix)]
@@ -576,17 +620,19 @@ fn set_lock_holder(mutex_addr: u64, tid: u32, pc: u64) {
 fn clear_lock_holder(mutex_addr: u64, tid: u32) {
     use core::sync::atomic::Ordering;
     let slot = &LOCK_HOLDERS[lock_slot_idx(mutex_addr)];
-    if slot.mutex.load(Ordering::Acquire) == mutex_addr && slot.holder_tid.load(Ordering::Acquire) == tid {
-        slot.holder_tid.store(0, Ordering::Release);
-        slot.mutex.store(0, Ordering::Release);
+    let seq = slot.sequence.load(Ordering::Acquire);
+    if slot.mutex.load(Ordering::Relaxed) == mutex_addr && slot.holder_tid.load(Ordering::Relaxed) == tid {
+        // Conditional on the exact generation we inspected, even for a reused address.
+        slot.replace(seq, 0, 0, 0);
     }
 }
 
 #[cfg(unix)]
+// SAFETY: Caller keeps the initialized mutex live and obeys its type's locking rules.
 unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let lr = caller_return_addr();
     let tid = current_thread_id();
-    let addr = mutex as usize as u64;
+    let addr = wide(mutex.addr());
     let (prev_holder_tid, prev_holder_pc) = read_lock_holder(addr);
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `pthread_mutex_lock` contract.
@@ -608,8 +654,9 @@ unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pth
 }
 
 #[cfg(unix)]
+// SAFETY: Caller owns the initialized mutex and keeps it live through release.
 unsafe extern "C" fn traced_mutex_unlock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
-    let addr = mutex as usize as u64;
+    let addr = wide(mutex.addr());
     clear_lock_holder(addr, current_thread_id());
     // SAFETY: forwarded from caller with POSIX `pthread_mutex_unlock` contract.
     unsafe { blaze_sys::posix::thread::pthread_mutex_unlock(mutex) }
@@ -668,15 +715,14 @@ impl Table {
     pub fn bind(os: Os) -> Result<Table, TableError> {
         let mut table = Table { os, data: [("", 0); MOST_DATA_ROWS], count: 0 };
         for row in NAMES.iter().filter(|row| row.how == How::Data && row.on.has(os)) {
-            if table.count == MOST_DATA_ROWS {
-                return Err(TableError::TooManyData { os, most: MOST_DATA_ROWS });
-            }
+            let dest = table.data.get_mut(table.count)
+                .ok_or(TableError::TooManyData { os, most: MOST_DATA_ROWS })?;
             let at = match binding(row.c, os) {
                 Ok(Binding::Here(at)) => at,
                 Ok(Binding::Own) => return Err(TableError::DataUnbound { name: row.c, why: Unbound::NotInTable }),
                 Err(refused) => return Err(TableError::DataUnbound { name: row.c, why: refused.why }),
             };
-            table.data[table.count] = (row.c, at);
+            *dest = (row.c, at);
             table.count += 1;
         }
         Ok(table)
@@ -707,14 +753,14 @@ impl Bind for Table {
 
     fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
         // A data row: the address `bind` took on the layer's thread; the cell is not touched.
-        if let Some(&(_, at)) = self.data[..self.count].iter().find(|(row, _)| *row == name) {
-            return Ok(at as u64);
+        if let Some(&(_, at)) = self.data.iter().take(self.count).find(|(row, _)| *row == name) {
+            return Ok(wide(at));
         }
         if matches!(find(name, self.os), Ok(row) if row.how == How::Data) {
             return Err(BindError::DataUnbound);
         }
         match binding(name, self.os) {
-            Ok(Binding::Here(at)) => Ok(at as u64),
+            Ok(Binding::Here(at)) => Ok(wide(at)),
             // A row the table admits as the process's own (memory, strings, unwinding).
             Ok(Binding::Own) => Dlsym.address(name, cname),
             Err(refused) => Err(match refused.why {
@@ -760,7 +806,9 @@ mod test_read_bind_tests {
             );
         }
         // Core launcher intercepts and unintercepted libc symbols stay intact.
-        assert_eq!(test_bind.intercept("pthread_create"), Some(crate::threads::create as *const () as u64));
+        let create: unsafe extern "C" fn(_, _, _, _) -> _ = crate::threads::create;
+        // SAFETY: the signature above coerces the entry to a thin C function pointer.
+        assert_eq!(test_bind.intercept("pthread_create"), Some(unsafe { crate::fn_address(create) }));
         assert_eq!(test_bind.intercept("memcpy"), None);
 
         // When layered under `ObservedBind`, test-mode `getenv` wins over telemetry `traced_getenv`.

@@ -14,6 +14,7 @@
 //! [`PANEL_EVERY`] seconds and once more for the last.
 use super::*;
 use control::{arm, handler, inert, labelled};
+pub(super) use harness_native_render::drawing::hex_colour as parse_hex;
 use harness_native_ui_look_api::{Rgba, Scheme};
 use harness_native_ui_motion_api::MatchedGeometry;
 use harness_native_ui_text_api::{Vector, VectorFit};
@@ -64,17 +65,10 @@ struct Swatch {
     fill: Fill,
 }
 
-/// `s` as a colour when it is `#rrggbb` (either case): sRGB, 0 to 1.
-pub(super) fn parse_hex(s: &str) -> Option<[f32; 3]> {
-    let h = s.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    let at = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|v| f32::from(v) / 255.0);
-    Some([at(0)?, at(2)?, at(4)?])
-}
-
 /// Colour `c` (sRGB, 0 to 1) as `#rrggbb`.
-fn hex(c: [f32; 3]) -> String {
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", b(c[0]), b(c[1]), b(c[2]))
+fn hex([r, g, b]: [f32; 3]) -> String {
+    let byte = |v: f32| crate::app::whole((v.clamp(0.0, 1.0) * 255.0).round());
+    format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
 }
 
 /// Whether `v`'s words are drawn dark (the nearest `Scheme` above it says; the chat's pane and the gallery set one).
@@ -113,8 +107,8 @@ fn swatches(world: WorldRef<'_>, node: &Value, dark: bool) -> Vec<Swatch> {
 }
 
 fn swatch(world: WorldRef<'_>, s: &str, dark: bool) -> Option<Swatch> {
-    if let Some(c) = parse_hex(s) {
-        let c = Rgba { r: c[0], g: c[1], b: c[2], a: 1.0 };
+    if let Some([r, g, b]) = parse_hex(s) {
+        let c = Rgba { r, g, b, a: 1.0 };
         return Some(Swatch { hex: hex([c.r, c.g, c.b]), fill: Fill { dark: c, light: c } });
     }
     let fill = media::fill_of(world, &format!("hn.GenTone.{s}"))?;
@@ -147,9 +141,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         }
         // The panel's last colour, sent once the rate allows.
         let now = b.now;
-        if let Some(p) = c.panel.as_mut().filter(|p| p.node == id)
-            && p.sent.as_deref() != Some(p.latest.as_str())
-        {
+        if let Some(p) = c.panel.as_mut().filter(|p| p.node == id && p.sent.as_deref() != Some(p.latest.as_str())) {
             if now - p.last >= PANEL_EVERY {
                 if let Some(h) = &p.change {
                     live.pending.push((p.cell.clone(), h.clone(), Value::Text(crate::proto::text(&p.latest, a))));
@@ -169,8 +161,10 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let ring = MatchedGeometry { id: format!("hn.gen.color.{id}").as_str().into(), jump: 0.0 };
     let action = |value: &str, well: bool| {
         let mut act = blaze_data::value!(in a; {"k": "color", "cell": b.cell, "node": id, "change": change, "value": value});
-        if well && let Some(m) = act.as_map_mut() {
-            m.insert(crate::proto::text("well", a), Value::Bool(true));
+        if well {
+            if let Some(m) = act.as_map_mut() {
+                m.insert(crate::proto::text("well", a), Value::Bool(true));
+            }
         }
         format!("ui:{}", crate::proto::compact(&act, a))
     };
@@ -195,7 +189,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         view::for_each_of(sw, parts.iter().map(|(k, p)| (*k, *p, *k)), |part, k, _| match k {
             "dot" => media::filled(part, s.map(|s| s.fill)),
             "custom" => {
-                let c = custom.as_deref().and_then(parse_hex).map(|c| Rgba { r: c[0], g: c[1], b: c[2], a: 1.0 });
+                let c = custom.as_deref().and_then(parse_hex).map(|[r, g, b]| Rgba { r, g, b, a: 1.0 });
                 media::filled(part, c.map(|c| Fill { dark: c, light: c }));
             }
             "wheel" => wedges(part, wheel),
@@ -212,9 +206,9 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
 /// The well's wheel: a wedge of each of `wheel`'s hues, from twelve o'clock round, each a little past its turn so no
 /// seam shows between them.
 fn wedges(v: View<'_>, wheel: Option<EntityView<'_>>) {
-    let turn = core::f32::consts::TAU / WEDGES as f32;
+    let turn = core::f32::consts::TAU / crate::app::count(WEDGES);
     view::for_each_of(v, (0..WEDGES).map(|i| (format!("w{i}"), "hn.GenShape", i)), |w, i, _| {
-        let a0 = -core::f32::consts::FRAC_PI_2 + turn * i as f32;
+        let a0 = -core::f32::consts::FRAC_PI_2 + turn * crate::app::count(i);
         let a1 = a0 + turn * 1.08;
         let d = format!("M0 0L{} {}A1 1 0 0 1 {} {}Z", a0.cos(), a0.sin(), a1.cos(), a1.sin());
         let want = Vector { d: d.as_str().into(), view_x: -1.0, view_y: -1.0, view_w: 2.0, view_h: 2.0, fit: VectorFit::Meet, ..Vector::default() };
@@ -272,7 +266,7 @@ impl App {
     pub(crate) fn genui_color_panel(&mut self, rgb: [f64; 3]) {
         let w = self.world.world_ref();
         let now = w.try_get::<&harness_native_api::Clock>(|c| c.time).unwrap_or(0.0);
-        let at = hex(rgb.map(|c| c as f32));
+        let at = hex(rgb.map(crate::app::scalar));
         let mut out = None;
         {
             let mut live = self.genui.borrow_mut();

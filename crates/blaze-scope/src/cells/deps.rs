@@ -58,13 +58,13 @@ pub(crate) struct BuiltDeps<'q, 'r, 'a> {
     /// Whether to record dependency reads for the crate's read list.
     pub(crate) asks: bool,
     /// The glob walk's scratch, kept across every name read here (taken out for one
-    /// [`crate::resolve::Built::lookup_in`] and put back): made once in `alloc`.
+    /// [`crate::resolve::Built::lookup_tracked_in`] and put back): made once in `alloc`.
     pub(crate) through: core::cell::Cell<Option<blaze_surface::ThroughScratch<'q>>>,
 }
 
 impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
     fn has_module(&self, module: ItemKey) -> bool {
-        self.built.of(module).is_some_and(|d| d.scope(module).is_some())
+        self.built.of(module).map_or(false, |d| d.scope(module).is_some())
     }
 
     fn crate_root(&self, krate: CrateItemKey) -> Option<ItemKey> {
@@ -78,7 +78,7 @@ impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
     }
 
     fn has_enum(&self, key: ItemKey) -> bool {
-        self.built.of(key).is_some_and(|d| d.enum_of(key).is_some())
+        self.built.of(key).map_or(false, |d| d.enum_of(key).is_some())
     }
     fn name_in(&self, module: ItemKey, ns: Namespace, name: &'a str) -> DepAnswer {
         let mut scratch = self.through.take().unwrap_or_else(|| blaze_surface::ThroughScratch::new_in(self.alloc));
@@ -90,18 +90,16 @@ impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
         // glob-walked or absent lookups so unrelated `pub use` edits in a dependency never widen
         // explicit imports to structural module reads).
         #[cfg(test)]
-        let noted = !forgets(found);
+        let noted = !found.map_or(false, forgets);
         #[cfg(not(test))]
         let noted = true;
         if noted && self.asks {
-            match tracked {
-                crate::resolve::DepLookup::Direct(b) => self.built.ask(|| crate::asked::Question::direct_name(module, ns, name, b)),
-                crate::resolve::DepLookup::Walked(found) => self.built.ask(|| crate::asked::Question::lookup(module, ns, name, found, self.alloc)),
-            }
+            self.built.ask(|| tracked.question(module, ns, name));
         }
         match found {
-            None => DepAnswer::NotFound,
-            Some(b) => match b.state {
+            Err(_) => DepAnswer::Unknown,
+            Ok(None) => DepAnswer::NotFound,
+            Ok(Some(b)) => match b.state {
                 BindingState::Determined => DepAnswer::Found(b.def, b.vis),
                 BindingState::Ambiguous(_) => DepAnswer::Ambiguous(b.def, b.vis),
             },
@@ -118,7 +116,7 @@ fn forgets(found: Option<crate::Binding>) -> bool {
         (Plant::ForgetFound, Some(_)) => true,
         (Plant::ForgetFailed, None) => true,
         (Plant::ForgetGlobs, Some(b)) => b.origin == crate::Origin::Glob,
-        _ => false,
+        (Plant::None, _) | (Plant::ForgetFound | Plant::ForgetGlobs, None) | (Plant::ForgetFailed, Some(_)) => false,
     }
 }
 

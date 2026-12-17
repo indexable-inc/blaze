@@ -11,7 +11,7 @@ use core::fmt;
 
 use blaze_ids::{ContentId, crc32c};
 use blaze_int::{Int, Narrowed};
-use blaze_own::{Alloc, BTreeSet, Heap4, Vec};
+use blaze_own::{Alloc, AllocFailure, BTreeSet, DropWith, Heap4, Vec, cap, replace_linear};
 
 /// A BLAKE3 digest.
 pub type Digest = [u8; 32];
@@ -60,21 +60,19 @@ impl CodedSymbol {
         })
     }
 
-    fn from_wire(bytes: &[u8]) -> Self {
-        let mut key_sum = [0; 32];
-        key_sum.copy_from_slice(&bytes[8..40]);
+    fn from_wire(bytes: &[u8; SYMBOL_BYTES]) -> Self {
+        let [count, a, b, c, d, hash]: &[[u8; 8]; 6] = blaze_own::pod::cast_ref(bytes);
         Self {
-            count: i64::from_le_bytes(word(&bytes[..8])),
-            key_sum,
-            hash_sum: u64::from_le_bytes(word(&bytes[40..48])),
+            count: i64::from_le_bytes(*count),
+            key_sum: *blaze_own::pod::cast_ref(&[*a, *b, *c, *d]),
+            hash_sum: u64::from_le_bytes(*hash),
         }
     }
 }
 
-fn word<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut out = [0; N];
-    out.copy_from_slice(bytes);
-    out
+fn word(bytes: &Digest) -> u64 {
+    let [first, ..]: &[[u8; 8]; 4] = blaze_own::pod::cast_ref(bytes);
+    u64::from_le_bytes(*first)
 }
 
 /// An independently domain-separated 64-bit purity check.
@@ -82,7 +80,7 @@ pub fn hash_key(key: &Digest) -> u64 {
     if *key == [0; 32] {
         return 0;
     }
-    u64::from_le_bytes(word(&ContentId::of("blaze rateless IBLT purity 1", key).0[..8]))
+    word(&ContentId::of("blaze rateless IBLT purity 1", key).0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,18 +91,22 @@ pub enum Error {
     Corrupt,
     /// The input ended before all cells cleared.
     Incomplete,
-    /// The index, frame size, or allocator could not hold more data.
+    /// The index or frame size could not hold more data.
     Capacity,
+    Allocation(AllocFailure),
+    Narrow(Narrowed),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Frame => "invalid rateless IBLT batch",
-            Self::Corrupt => "inconsistent rateless IBLT symbols",
-            Self::Incomplete => "rateless IBLT stream ended before reconciliation",
-            Self::Capacity => "rateless IBLT capacity exceeded",
-        })
+        match self {
+            Self::Frame => f.write_str("invalid rateless IBLT batch"),
+            Self::Corrupt => f.write_str("inconsistent rateless IBLT symbols"),
+            Self::Incomplete => f.write_str("rateless IBLT stream ended before reconciliation"),
+            Self::Narrow(cause) => fmt::Display::fmt(cause, f),
+            Self::Allocation(cause) => fmt::Display::fmt(cause, f),
+            Self::Capacity => f.write_str("rateless IBLT capacity exceeded"),
+        }
     }
 }
 
@@ -123,8 +125,8 @@ pub fn batch_len(symbols: usize) -> Result<usize, Error> {
 /// Append an LE frame directly to the caller's buffer.
 pub fn encode_batch(symbols: &[CodedSymbol], out: &mut Vec<u8, Alloc<'_>>) -> Result<(), Error> {
     let len = batch_len(symbols.len())?;
-    let count = u32::try_from(symbols.len()).map_err(|_| Error::Frame)?;
-    out.try_reserve(len).map_err(|_| Error::Capacity)?;
+    let count = symbols.len().narrow::<u32>().map_err(Error::Narrow)?;
+    out.try_reserve(len).map_err(Error::Allocation)?;
     let start = out.len();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -134,7 +136,7 @@ pub fn encode_batch(symbols: &[CodedSymbol], out: &mut Vec<u8, Alloc<'_>>) -> Re
         out.extend_from_slice(&symbol.key_sum);
         out.extend_from_slice(&symbol.hash_sum.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&out[start..]);
+    let crc = crc32c::crc32c(out.get(start..).ok_or(Error::Frame)?);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(())
 }
@@ -147,23 +149,26 @@ pub struct Batch<'a> {
 
 impl<'a> Batch<'a> {
     pub fn decode(bytes: &'a [u8], max_symbols: usize) -> Result<Self, Error> {
-        let header = bytes.get(..HEADER_BYTES).ok_or(Error::Frame)?;
-        if &header[..4] != MAGIC || u32::from_le_bytes(word(&header[4..8])) != VERSION {
+        let header = crate::prefix::<HEADER_BYTES>(bytes).ok_or(Error::Frame)?;
+        let [magic, version, count]: &[[u8; 4]; 3] = blaze_own::pod::cast_ref(header);
+        if magic != MAGIC || u32::from_le_bytes(*version) != VERSION {
             return Err(Error::Frame);
         }
-        let count = usize::try_from(u32::from_le_bytes(word(&header[8..12]))).map_err(|_| Error::Frame)?;
+        let count = blaze_int::idx(u32::from_le_bytes(*count));
         if count > max_symbols || batch_len(count)? != bytes.len() {
             return Err(Error::Frame);
         }
         let end = bytes.len() - CHECKSUM_BYTES;
-        if crc32c::crc32c(&bytes[..end]) != u32::from_le_bytes(word(&bytes[end..])) {
+        let (frame, checksum) = bytes.split_at(end);
+        let checksum = crate::prefix::<CHECKSUM_BYTES>(checksum).ok_or(Error::Frame)?;
+        if crc32c::crc32c(frame) != u32::from_le_bytes(*checksum) {
             return Err(Error::Frame);
         }
-        Ok(Self { body: &bytes[HEADER_BYTES..end] })
+        Ok(Self { body: frame.get(HEADER_BYTES..).ok_or(Error::Frame)? })
     }
 
     pub fn symbols(&self) -> impl ExactSizeIterator<Item = CodedSymbol> + '_ {
-        self.body.chunks_exact(SYMBOL_BYTES).map(CodedSymbol::from_wire)
+        crate::byte_rows::<SYMBOL_BYTES>(self.body).0.iter().map(CodedSymbol::from_wire)
     }
 }
 
@@ -177,7 +182,7 @@ pub struct RandomMapping {
 impl RandomMapping {
     pub fn new(key: &Digest) -> Self {
         let seed = ContentId::of("blaze rateless IBLT mapping 1", key);
-        Self { prng: u64::from_le_bytes(word(&seed.0[..8])) | 1, last_idx: 0 }
+        Self { prng: word(&seed.0) | 1, last_idx: 0 }
     }
 
     pub fn index(&self) -> u64 {
@@ -188,10 +193,20 @@ impl RandomMapping {
     pub fn advance(&mut self) -> Option<u64> {
         let r = self.prng.wrapping_mul(0xda942042e4dd58b5);
         self.prng = r;
-        let s = ((u128::from(r) + 1) << 62).isqrt();
+        let radicand = (u128::from(r) + 1) << 62;
+        // Integer Newton steps descend from above to the floor root. The
+        // radicand is in [2^62, 2^126], so the seed is at most 2^64.
+        let mut s = 1u128 << crate::ceil_ratio_u32(u128::BITS - radicand.leading_zeros(), 2);
+        loop {
+            let next = (s + radicand / s) / 2;
+            if next >= s {
+                break;
+            }
+            s = next;
+        }
         let last = u128::from(self.last_idx);
         let numerator = (2 * last + 3) * ((1u128 << 63) - s);
-        let diff = numerator.div_ceil(2 * s).max(1);
+        let diff = crate::ceil_ratio_u128(numerator, 2 * s).max(1);
         let next = match (last + diff).narrow::<u64>() {
             Ok(next) => Some(next),
             Err(Narrowed { .. }) => None,
@@ -204,25 +219,39 @@ impl RandomMapping {
 /// A queue of items keyed by their next visit. The signed contribution of the
 /// entire queue is supplied by its caller.
 struct Schedule<'a> {
-    items: Vec<CodedSymbol, Alloc<'a>>,
-    mapping: Vec<RandomMapping, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    items: cap::Vec<CodedSymbol>,
+    mapping: cap::Vec<RandomMapping>,
     next: Heap4<(u64, usize), Alloc<'a>>,
+}
+
+impl Drop for Schedule<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.items, cap::Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.mapping, cap::Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> Schedule<'a> {
     fn new(capacity: usize, alloc: Alloc<'a>) -> Result<Self, Error> {
-        Ok(Self {
-            items: Vec::try_with_capacity_in(capacity, alloc).map_err(|_| Error::Capacity)?,
-            mapping: Vec::try_with_capacity_in(capacity, alloc).map_err(|_| Error::Capacity)?,
-            next: Heap4::try_with_capacity_in(capacity, alloc).map_err(|_| Error::Capacity)?,
-        })
+        let mut schedule = Self {
+            alloc,
+            items: cap::Vec::new(),
+            mapping: cap::Vec::new(),
+            next: Heap4::try_with_capacity_in(capacity, alloc).map_err(Error::Allocation)?,
+        };
+        with (alloc = alloc) {
+            schedule.items.try_reserve_exact(capacity).map_err(Error::Allocation)?;
+            schedule.mapping.try_reserve_exact(capacity).map_err(Error::Allocation)?;
+        }
+        Ok(schedule)
     }
 
     fn add(&mut self, symbol: CodedSymbol, mapping: RandomMapping) -> Result<(), Error> {
         let item = self.items.len();
-        self.items.try_push(symbol).map_err(|_| Error::Capacity)?;
-        self.mapping.try_push(mapping).map_err(|_| Error::Capacity)?;
-        self.next.try_push((mapping.index(), item)).map_err(|_| Error::Capacity)
+        with (alloc = self.alloc) { self.items.try_push(symbol) }.map_err(|error| Error::Allocation(error.why))?;
+        with (alloc = self.alloc) { self.mapping.try_push(mapping) }.map_err(|error| Error::Allocation(error.why))?;
+        self.next.try_push((mapping.index(), item)).map_err(|error| Error::Allocation(error.why))
     }
 
     fn apply(&mut self, index: u64, mut cell: CodedSymbol, subtract: bool) -> Result<CodedSymbol, Error> {
@@ -230,8 +259,8 @@ impl<'a> Schedule<'a> {
             if next != index {
                 break;
             }
-            cell = cell.combine(self.items[item], subtract)?;
-            if let Some(next) = self.mapping[item].advance() {
+            cell = cell.combine(*self.items.get(item).ok_or(Error::Corrupt)?, subtract)?;
+            if let Some(next) = self.mapping.get_mut(item).ok_or(Error::Corrupt)?.advance() {
                 self.next.push_pop((next, item));
             } else {
                 self.next.pop().ok_or(Error::Corrupt)?;
@@ -249,15 +278,16 @@ pub struct Encoder<'a> {
 
 impl<'a> Encoder<'a> {
     pub fn new(keys: &[Digest], alloc: Alloc<'a>) -> Result<Self, Error> {
-        let mut sorted = Vec::try_with_capacity_in(keys.len(), alloc).map_err(|_| Error::Capacity)?;
-        sorted.extend_from_slice(keys);
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut schedule = Schedule::new(sorted.len(), alloc)?;
-        for key in sorted {
-            schedule.add(CodedSymbol { count: 1, key_sum: key, hash_sum: hash_key(&key) }, RandomMapping::new(&key))?;
+        with alloc = alloc {
+            let mut sorted = cap::Vec::try_from_slice(keys).map_err(Error::Allocation)?;
+            sorted.sort_unstable();
+            sorted.dedup();
+            let mut schedule = Schedule::new(sorted.len(), alloc)?;
+            for &key in sorted.iter() {
+                schedule.add(CodedSymbol { count: 1, key_sum: key, hash_sum: hash_key(&key) }, RandomMapping::new(&key))?;
+            }
+            Ok(Self { schedule, index: 0 })
         }
-        Ok(Self { schedule, index: 0 })
     }
 
     pub fn next_symbol(&mut self) -> Result<CodedSymbol, Error> {
@@ -291,11 +321,18 @@ pub struct Difference<'a> {
 pub struct Decoder<'a> {
     local: Schedule<'a>,
     remote: Schedule<'a>,
-    cells: Vec<CodedSymbol, Alloc<'a>>,
-    work: Vec<usize, Alloc<'a>>,
+    cells: cap::Vec<CodedSymbol>,
+    work: cap::Vec<usize>,
     peeled: BTreeSet<Digest, Alloc<'a>>,
     nonzero: usize,
     error: Option<Error>,
+}
+
+impl Drop for Decoder<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.cells, cap::Vec::new()).drop_with(self.local.alloc);
+        replace_linear(&mut self.work, cap::Vec::new()).drop_with(self.local.alloc);
+    }
 }
 
 impl<'a> Decoder<'a> {
@@ -303,8 +340,8 @@ impl<'a> Decoder<'a> {
         Ok(Self {
             local: Schedule::new(0, alloc)?,
             remote: Schedule::new(0, alloc)?,
-            cells: Vec::new_in(alloc),
-            work: Vec::new_in(alloc),
+            cells: cap::Vec::new(),
+            work: cap::Vec::new(),
             peeled: BTreeSet::new_in(alloc),
             nonzero: 0,
             error: None,
@@ -324,20 +361,20 @@ impl<'a> Decoder<'a> {
 
     fn accept(&mut self, difference: CodedSymbol) -> Result<(), Error> {
         let index = self.cells.len();
-        let wire_index = u64::try_from(index).map_err(|_| Error::Capacity)?;
+        let wire_index = index.widen_to::<u64>();
         let cell = self.local.apply(wire_index, difference, true)?;
         let cell = self.remote.apply(wire_index, cell, true)?;
         if self.is_complete() && !cell.is_zero() {
             return Err(Error::Corrupt);
         }
-        self.cells.try_push(CodedSymbol::default()).map_err(|_| Error::Capacity)?;
+        with (alloc = self.local.alloc) { self.cells.try_push(CodedSymbol::default()) }.map_err(|error| Error::Allocation(error.why))?;
         self.replace(index, cell)?;
         while let Some(index) = self.work.pop() {
-            let pure = self.cells[index];
+            let pure = *self.cells.get(index).ok_or(Error::Corrupt)?;
             // Previous peels may already have cleared this candidate.
             if pure.pure() {
                 self.peel(index, pure)?;
-                if self.cells[0].is_zero() && self.nonzero != 0 {
+                if self.cells.first().ok_or(Error::Corrupt)?.is_zero() && self.nonzero != 0 {
                     return Err(Error::Corrupt);
                 }
             }
@@ -346,30 +383,31 @@ impl<'a> Decoder<'a> {
     }
 
     fn replace(&mut self, index: usize, after: CodedSymbol) -> Result<(), Error> {
-        if !self.cells[index].is_zero() {
+        let cell = self.cells.get_mut(index).ok_or(Error::Corrupt)?;
+        if !cell.is_zero() {
             self.nonzero -= 1;
         }
         if !after.is_zero() {
             self.nonzero += 1;
             if after.pure() {
-                self.work.try_push(index).map_err(|_| Error::Capacity)?;
+                with (alloc = self.local.alloc) { self.work.try_push(index) }.map_err(|error| Error::Allocation(error.why))?;
             }
         }
-        self.cells[index] = after;
+        *cell = after;
         Ok(())
     }
 
     fn peel(&mut self, index: usize, pure: CodedSymbol) -> Result<(), Error> {
-        if !self.peeled.try_insert(pure.key_sum).map_err(|_| Error::Capacity)? {
+        if !self.peeled.try_insert(pure.key_sum).map_err(|error| Error::Allocation(error.why))? {
             return Err(Error::Corrupt);
         }
         let mut mapping = RandomMapping::new(&pure.key_sum);
         let mut found = false;
-        let end = u64::try_from(self.cells.len()).map_err(|_| Error::Capacity)?;
+        let end = self.cells.len().widen_to::<u64>();
         while mapping.index() < end {
-            let visit = usize::try_from(mapping.index()).map_err(|_| Error::Capacity)?;
+            let visit = mapping.index().narrow::<usize>().map_err(Error::Narrow)?;
             found |= visit == index;
-            let residual = self.cells[visit].combine(pure, true)?;
+            let residual = self.cells.get(visit).ok_or(Error::Corrupt)?.combine(pure, true)?;
             self.replace(visit, residual)?;
             if mapping.advance().is_none() {
                 break;
@@ -408,8 +446,8 @@ impl<'a> Decoder<'a> {
 }
 
 fn sorted_digests<'a>(schedule: &Schedule<'a>) -> Result<Vec<Digest, Alloc<'a>>, Error> {
-    let mut out = Vec::try_with_capacity_in(schedule.items.len(), *schedule.items.allocator()).map_err(|_| Error::Capacity)?;
-    for symbol in &schedule.items {
+    let mut out = Vec::try_with_capacity_in(schedule.items.len(), schedule.alloc).map_err(Error::Allocation)?;
+    for symbol in schedule.items.iter() {
         out.push(symbol.key_sum);
     }
     out.sort_unstable();

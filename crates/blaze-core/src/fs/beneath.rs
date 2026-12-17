@@ -5,11 +5,12 @@
 
 use core::{alloc::Allocator, mem::MaybeUninit};
 use std::{
-    fs::{self, File},
+    fs::File,
     io,
     path::Path,
 };
 
+#[cfg(unix)]
 use blaze_own::Share as _;
 
 #[cfg(unix)]
@@ -22,9 +23,8 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, 
 
 use crate::{FileName, threads::inline::LentRead};
 
-/// Maximum `EINTR` retries on one kernel call (bounded-progress invariant).
 #[cfg(unix)]
-const INTERRUPTS_MOST: u32 = 64;
+use crate::raw::INTERRUPTS_MOST;
 
 /// A cached kernel directory descriptor (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) for a driver's
 /// root directory. Kept once per [`crate::threads::inline::Inline`] so confined opens start
@@ -51,10 +51,7 @@ impl RootDir {
 
     #[cfg(unix)]
     pub(crate) fn as_fd(&self) -> Option<BorrowedFd<'_>> {
-        self.fd.as_ref().map(|f| {
-            use std::os::fd::AsFd as _;
-            f.as_fd()
-        })
+        self.fd.as_ref().map(|f| f.as_fd())
     }
 }
 
@@ -380,9 +377,16 @@ fn openat_one(dir_fd: RawFd, component: &str, flags: sys_io::OpenFlags) -> io::R
     })
 }
 
+// A joined path can follow a reparse point. Confined operations require
+// handle-relative traversal, including for directory enumeration and removal.
 #[cfg(not(unix))]
-pub(crate) fn open_beneath_readonly(_root_dir: &RootDir, root: &Path, rel: &FileName) -> io::Result<File> {
-    File::open(root.join(rel.as_str()))
+fn confinement_unavailable() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "handle-relative filesystem confinement unavailable on this platform")
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_beneath_readonly(_root_dir: &RootDir, _root: &Path, _rel: &FileName) -> io::Result<File> {
+    Err(confinement_unavailable())
 }
 
 /// Positional read directly into an uninitialized slice (zero `memset(0)` on Unix via `pread`).
@@ -391,13 +395,15 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
     if into.is_empty() {
         return Ok(0);
     }
-    let count = into.len().min(i32::MAX as usize);
+    let count = into.len().min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
     off_t::try_from(at)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
     let mut interrupted = 0;
     loop {
-        match sys_io::pread_uninit(Fd::new(file.as_raw_fd()), &mut into[..count], at) {
-            Ok(n) => return Ok(n),
+        let dst = into.get_mut(..count).ok_or_else(|| io::Error::other("short pread buffer"))?;
+        match sys_io::pread_uninit(Fd::new(file.as_raw_fd()), dst, at) {
+            Ok(n) if n <= count => return Ok(n),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "pread exceeded destination")),
             Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
                 interrupted += 1;
             }
@@ -411,6 +417,7 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
     for b in into.iter_mut() {
         b.write(0);
     }
+    // SAFETY: every byte was initialized above and the slice keeps the exclusive borrow.
     #[expect(unsafe_code, reason = "all elements were initialized to 0 immediately above")]
     let slice = unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast::<u8>(), into.len()) };
     super::read_at(file, slice, at)
@@ -418,7 +425,7 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
 
 /// Reads an already-opened regular `file` directly into `into`'s uninitialized spare capacity:
 /// `fstat` for length, `try_reserve(len + 1)` (NO zero-fill!), `pread` directly into spare
-/// capacity, and `set_len` once the full `stated` bytes land. On `NoRoom`, `Moved`, or `Err`,
+/// capacity, and `set_len` once EOF confirms the full `stated` bytes. On `NoRoom`, `Moved`, or `Err`,
 /// `into.len()` stays untouched.
 pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut blaze_own::Vec<u8, A>) -> io::Result<LentRead> {
     let meta = file.metadata()?;
@@ -426,34 +433,25 @@ pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut blaze_own
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     let stated = meta.len();
-    let Some(asked) = usize::try_from(stated).ok().and_then(|n| n.checked_add(1)) else {
+    let Some(asked) = super::whole_read_len(stated) else {
         return Ok(LentRead::NoRoom { len: stated });
     };
     if into.try_reserve(asked).is_err() {
         return Ok(LentRead::NoRoom { len: stated });
     }
     let start = into.len();
-    let spare = &mut into.spare_capacity_mut()[..asked];
-    let mut filled = 0usize;
-    while filled < spare.len() {
-        let n = read_at_uninit(file, &mut spare[filled..], filled as u64)?;
-        if n == 0 {
-            break;
+    let outcome = super::read_stated(stated, into.spare_capacity_mut(), |dst, at| {
+        read_at_uninit(file, dst, at)
+    })?;
+    if matches!(outcome, LentRead::Read { .. }) {
+        // SAFETY: try_reserve guaranteed start + asked fits. Read proves pread
+        // initialized exactly the first asked - 1 spare bytes before EOF.
+        #[expect(unsafe_code, reason = "publish only the initialized payload, excluding the probe")]
+        unsafe {
+            into.set_len(start + (asked - 1));
         }
-        filled += n;
-        if filled as u64 >= stated && filled < spare.len() {
-            break;
-        }
     }
-    let read = filled as u64;
-    if read != stated {
-        return Ok(LentRead::Moved { stated, read });
-    }
-    #[expect(unsafe_code, reason = "pread initialized exactly `filled == stated` bytes at `start..start + filled` within reserved capacity")]
-    unsafe {
-        into.set_len(start + filled);
-    }
-    Ok(LentRead::Read { len: stated })
+    Ok(outcome)
 }
 
 /// [`crate::Effect::ReadAll`] straight into `into`'s uninitialized spare capacity (zero
@@ -494,29 +492,19 @@ pub(crate) fn read_confined_into_vec<A: Allocator>(
         return Ok(LentRead::Read { len: 0 });
     }
     if into.try_reserve(len).is_err() {
-        return Ok(LentRead::NoRoom { len: u64::try_from(len).unwrap_or(u64::MAX) });
+        return Ok(LentRead::NoRoom { len: crate::wide_len(len) });
     }
     let start = into.len();
     let Some(spare) = into.spare_capacity_mut().get_mut(..len) else {
-        return Ok(LentRead::NoRoom { len: u64::try_from(len).unwrap_or(u64::MAX) });
+        return Ok(LentRead::NoRoom { len: crate::wide_len(len) });
     };
-    let mut filled = 0usize;
-    while filled < len {
-        let Some(dst) = spare.get_mut(filled..) else { break };
-        let Some(pos) = at.checked_add(u64::try_from(filled).unwrap_or(u64::MAX)) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"));
-        };
-        let n = read_at_uninit(&file, dst, pos)?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
+    let filled = super::read_spare_at(&file, spare, at)?;
+    // SAFETY: each read initialized its returned prefix of the remaining reserved bytes.
     #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes at `start..start + filled` within reserved capacity")]
     unsafe {
         into.set_len(start + filled);
     }
-    Ok(LentRead::Read { len: u64::try_from(filled).unwrap_or(u64::MAX) })
+    Ok(LentRead::Read { len: crate::wide_len(filled) })
 }
 
 /// Opens directory `rel` strictly beneath `root_dir` without following any symbolic link in any
@@ -594,17 +582,14 @@ fn for_each_entry(
             if bytes == b"." || bytes == b".." {
                 continue;
             }
-            if bytes.len() >= cbuf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "directory entry name exceeds NAME_MAX",
-                ));
-            }
-            cbuf[..bytes.len()].copy_from_slice(bytes);
-            cbuf[bytes.len()] = 0;
-            let cname = core::ffi::CStr::from_bytes_with_nul(&cbuf[..=bytes.len()]).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "directory entry name contains NUL")
+            let name = cbuf.get_mut(..=bytes.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "directory entry name exceeds NAME_MAX")
             })?;
+            let (nul, payload) = name.split_last_mut().ok_or_else(|| io::Error::other("missing NUL slot"))?;
+            payload.copy_from_slice(bytes);
+            *nul = 0;
+            let cname = core::ffi::CStr::from_bytes_with_nul(name)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             visit(borrowed, cname)?;
         }
         if !any {
@@ -634,22 +619,18 @@ fn for_each_entry(
         d_type: u8,
         d_name: [c_char; 1024],
     }
-    const _: () = {
-        assert!(core::mem::offset_of!(MacDirent, d_name) == 21);
-        assert!(size_of::<MacDirent>() == 1048);
+    const _: () = assert!(size_of::<MacDirent>() == 1048);
+    let layout = MaybeUninit::<MacDirent>::uninit();
+    let base = layout.as_ptr();
+    #[expect(unsafe_code, reason = "checking the Darwin dirent layout without reading it")]
+    // SAFETY: both pointers are in the same allocation. No field is read or referenced.
+    let offset = unsafe {
+        core::ptr::addr_of!((*base).d_name).cast::<u8>().offset_from(base.cast::<u8>())
     };
-
-    let raw_fd = dir_fd.into_raw_fd();
-    #[expect(unsafe_code, reason = "fdopendir takes ownership of the freshly opened directory fd")]
-    // SAFETY: `raw_fd` is a valid open directory descriptor transferred to `fdopendir`.
-    let dir_ptr = unsafe { cold::fdopendir(raw_fd) };
-    if dir_ptr.is_null() {
-        let err = io::Error::last_os_error();
-        #[expect(unsafe_code, reason = "fdopendir failed so raw_fd is still owned by us and must be closed")]
-        // SAFETY: `fdopendir` failed, so `raw_fd` was not consumed and remains solely owned here.
-        drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
-        return Err(err);
+    if offset != 21 {
+        return Err(io::Error::other("unexpected Darwin dirent name offset"));
     }
+
     struct DirGuard(*mut c_void);
     impl Drop for DirGuard {
         fn drop(&mut self) {
@@ -660,10 +641,23 @@ fn for_each_entry(
             }
         }
     }
-    let guard = DirGuard(dir_ptr);
+    let guard = crate::raw::retry_io(|| {
+        #[expect(unsafe_code, reason = "fdopendir takes ownership only on success")]
+        // SAFETY: the directory is open and exclusively owned throughout each failed attempt.
+        let dir = unsafe { cold::fdopendir(dir_fd.as_raw_fd()) };
+        if dir.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(DirGuard(dir))
+    })?;
+    // The stream now owns the descriptor. Only closedir may close it.
+    let _ = dir_fd.into_raw_fd();
     #[expect(unsafe_code, reason = "dirfd borrows the valid DIR* held by guard")]
     // SAFETY: `guard.0` is a live `DIR *` for the duration of this scope.
     let borrowed_raw = unsafe { cold::dirfd(guard.0) };
+    if borrowed_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
     #[expect(unsafe_code, reason = "borrowed_raw is the valid fd owned by guard for the loop duration")]
     // SAFETY: `borrowed_raw` stays open until `guard` drops at the end of this function.
     let borrowed = unsafe { BorrowedFd::borrow_raw(borrowed_raw) };
@@ -690,7 +684,7 @@ fn for_each_entry(
         #[expect(unsafe_code, reason = "ent is non-null from readdir; d_name is NUL-terminated C string")]
         // SAFETY: `ent` is a valid non-null Darwin `struct dirent *` live until the next `readdir`
         // call, and `d_name` is guaranteed NUL-terminated within its 1024-byte array.
-        let cname = unsafe { core::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let cname = unsafe { core::ffi::CStr::from_ptr((&raw const (*ent).d_name).cast()) };
         let bytes = cname.to_bytes();
         if bytes == b"." || bytes == b".." {
             continue;
@@ -754,17 +748,23 @@ pub(crate) fn sweep_parts_confined(
     rel: Option<&FileName>,
     mut should_remove: impl FnMut(&str, u64) -> bool,
 ) -> io::Result<u32> {
-    let dir_fd = match rel {
-        Some(rel) => match open_beneath_dir(root_dir, root, rel) {
-            Ok(fd) => fd,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(err),
+    let opened = match rel {
+        Some(rel) => open_beneath_dir(root_dir, root, rel),
+        // Reopen the pinned directory with its own cursor. A duplicate would
+        // share an offset, and resolving the original path can change roots.
+        None => match root_dir.as_fd() {
+            Some(fd) => openat_one(
+                fd.as_raw_fd(),
+                ".",
+                sys_io::OpenFlags::READ | sys_io::OpenFlags::DIRECTORY | sys_io::OpenFlags::CLOSE_ON_EXEC,
+            ),
+            None => open_dir_fd(root),
         },
-        None => match open_dir_fd(root) {
-            Ok(fd) => fd,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(err),
-        },
+    };
+    let dir_fd = match opened {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
     };
     let mut removed = 0u32;
     for_each_entry(dir_fd, |borrowed, cname| {
@@ -796,50 +796,46 @@ pub(crate) fn sweep_parts_confined(
     Ok(removed)
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 pub(crate) fn entries_confined(
     _root_dir: &RootDir,
-    root: &Path,
-    rel: &FileName,
-    name: &crate::DirName,
+    _root: &Path,
+    _rel: &FileName,
+    _name: &crate::DirName,
 ) -> io::Result<crate::Listing> {
-    crate::iocp::entries(&root.join(rel.as_str()), name)
+    Err(confinement_unavailable())
 }
 
 #[cfg(not(unix))]
 pub(crate) fn sweep_parts_confined(
     _root_dir: &RootDir,
-    root: &Path,
-    rel: Option<&FileName>,
-    mut should_remove: impl FnMut(&str, u64) -> bool,
+    _root: &Path,
+    _rel: Option<&FileName>,
+    _should_remove: impl FnMut(&str, u64) -> bool,
 ) -> io::Result<u32> {
-    let dir = match rel {
-        Some(rel) => root.join(rel.as_str()),
-        None => root.to_path_buf(),
-    };
-    let read = match fs::read_dir(&dir) {
-        Ok(read) => read,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
-    let mut removed = 0u32;
-    for entry in read {
-        let entry = entry?;
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { continue };
-        let Some(tag) = crate::reserve::part_tag(name) else { continue };
-        if !should_remove(name, tag) {
-            continue;
-        }
-        if entry.file_type()?.is_file() {
-            match fs::remove_file(entry.path()) {
-                Ok(()) => removed = removed.saturating_add(1),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
-    }
-    Ok(removed)
+    Err(confinement_unavailable())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn confined_operations_refuse_unprotected_path_lookup() {
+    use crate::{ok, some};
+
+    let root = crate::temp::TempDir::for_test("blaze-beneath-refusal-");
+    let pinned = RootDir::open(root.path());
+    let rel = some(FileName::new("sub"));
+    let name = crate::DirName::Named(rel.clone());
+    ok(std::fs::create_dir(root.join("sub")));
+    let scratch = root.join("sub/key.part-7");
+    ok(std::fs::write(&scratch, b"keep"));
+    let file = some(FileName::new("sub/key.part-7"));
+    let read = open_beneath_readonly(&pinned, root.path(), &file);
+    let list = entries_confined(&pinned, root.path(), &rel, &name);
+    let sweep = sweep_parts_confined(&pinned, root.path(), Some(&rel), |_, _| true);
+    assert!(matches!(read, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+    assert!(matches!(list, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+    assert!(matches!(sweep, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+    assert!(ok(scratch.try_exists()));
 }
 
 #[cfg(all(test, unix))]
@@ -847,7 +843,7 @@ mod tests {
     use std::io;
 
     use crate::FileName;
-
+    use crate::{ok, some};
     use super::{BeneathRoute, Openat2Fact, WalkWhy, beneath_route, choose_route, refused};
 
     /// The route is decided from the stated fact of `openat2`, never from a failed open:
@@ -870,21 +866,41 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         assert_eq!(choose_route(Openat2Fact::NotThisOs), BeneathRoute::Walk { why: WalkWhy::NotLinux });
-        let first = beneath_route().expect("the system's facts");
-        assert_eq!(beneath_route().expect("the system's facts"), first);
+        let first = ok(beneath_route());
+        assert_eq!(ok(beneath_route()), first);
     }
 
     /// The chosen route's refusal is the error, naming the file and the route and keeping the
     /// kernel's kind (a `NotFound` stays one: the readers make it `LentRead::NotFound`).
     #[test]
     fn a_refused_open_names_the_file_and_the_route() {
-        let rel = FileName::new("dir/missing").expect("a file name");
-        let route = beneath_route().expect("the system's facts");
+        let rel = some(FileName::new("dir/missing"));
+        let route = ok(beneath_route());
         let error = refused(route, &rel, io::Error::from(io::ErrorKind::NotFound));
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         let said = error.to_string();
         assert!(said.contains("dir/missing"), "{said}");
         assert!(said.contains(route.name()), "{said}");
+    }
+
+    #[test]
+    fn root_sweeps_keep_the_pinned_directory_and_start_at_the_first_entry() {
+        let parent = crate::temp::TempDir::for_test("blaze-beneath-sweep-");
+        let root = parent.join("root");
+        let moved = parent.join("moved");
+        ok(std::fs::create_dir(&root));
+        let pinned = super::RootDir::open(&root);
+        ok(std::fs::rename(&root, &moved));
+        ok(std::fs::create_dir(&root));
+        let scratch = "key.part-7";
+        ok(std::fs::write(root.join(scratch), b"replacement"));
+        for _ in 0..2 {
+            ok(std::fs::write(moved.join(scratch), b"original"));
+            let removed = ok(super::sweep_parts_confined(&pinned, &root, None, |_, tag| tag == 7));
+            assert_eq!(removed, 1);
+            assert!(!ok(moved.join(scratch).try_exists()));
+            assert!(ok(root.join(scratch).try_exists()));
+        }
     }
 
     /// `entries_confined` (using `getattrlistbulk` on macOS, `getdents64` + `fstatat` on Linux)
@@ -897,28 +913,27 @@ mod tests {
 
         let root = crate::temp::TempDir::for_test("blaze-beneath-entries-");
         let sub = root.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join("alpha.txt"), b"hello world").unwrap();
-        std::fs::write(sub.join("empty"), b"").unwrap();
-        std::fs::write(sub.join("exec.sh"), b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(sub.join("exec.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir(sub.join("nested")).unwrap();
-        std::fs::write(sub.join("nested/inner"), b"x").unwrap();
-        std::os::unix::fs::symlink("alpha.txt", sub.join("link")).unwrap();
-        std::os::unix::fs::symlink("does-not-exist", sub.join("dangling")).unwrap();
+        ok(std::fs::create_dir_all(&sub));
+        ok(std::fs::write(sub.join("alpha.txt"), b"hello world"));
+        ok(std::fs::write(sub.join("empty"), b""));
+        ok(std::fs::write(sub.join("exec.sh"), b"#!/bin/sh\n"));
+        ok(std::fs::set_permissions(sub.join("exec.sh"), std::fs::Permissions::from_mode(0o755)));
+        ok(std::fs::create_dir(sub.join("nested")));
+        ok(std::fs::write(sub.join("nested/inner"), b"x"));
+        ok(std::os::unix::fs::symlink("alpha.txt", sub.join("link")));
+        ok(std::os::unix::fs::symlink("does-not-exist", sub.join("dangling")));
 
         let root_dir = super::RootDir::open(root.path());
-        let rel = FileName::new("sub").unwrap();
+        let rel = some(FileName::new("sub"));
         let dir_name = DirName::Named(rel.clone());
-        let listing = super::entries_confined(&root_dir, root.path(), &rel, &dir_name).unwrap();
+        let listing = ok(super::entries_confined(&root_dir, root.path(), &rel, &dir_name));
 
-        let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
-        let mut expected: Vec<(FileName, Stamp)> = std::fs::read_dir(&sub)
-            .unwrap()
+        let ns = crate::fs::stamp_ns;
+        let mut expected: Vec<(FileName, Stamp)> = ok(std::fs::read_dir(&sub))
             .map(|e| {
-                let e = e.unwrap();
-                let meta = std::fs::symlink_metadata(e.path()).unwrap();
-                let file = FileName::new(&format!("sub/{}", e.file_name().to_str().unwrap())).unwrap();
+                let e = ok(e);
+                let meta = ok(std::fs::symlink_metadata(e.path()));
+                let file = some(FileName::new(&format!("sub/{}", some(e.file_name().to_str()))));
                 let stamp = Stamp {
                     ino: meta.ino(),
                     size: meta.size(),
@@ -939,9 +954,9 @@ mod tests {
         }
         assert!(listing.find(".").is_none());
         assert!(listing.find("..").is_none());
-        assert!(listing.stamp(listing.find("alpha.txt").unwrap()).is_file());
-        assert!(listing.stamp(listing.find("nested").unwrap()).is_dir());
-        assert!(listing.stamp(listing.find("link").unwrap()).is_link());
-        assert!(listing.stamp(listing.find("dangling").unwrap()).is_link());
+        assert!(listing.stamp(some(listing.find("alpha.txt"))).is_file());
+        assert!(listing.stamp(some(listing.find("nested"))).is_dir());
+        assert!(listing.stamp(some(listing.find("link"))).is_link());
+        assert!(listing.stamp(some(listing.find("dangling"))).is_link());
     }
 }

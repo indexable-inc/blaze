@@ -1,85 +1,112 @@
 //! Page & artifact orchestrator over `blaze-ecs` (`SiteWorld`).
 
+#![expect(blaze::std_use, reason = "truncate_utf8 is a pure string operation from Blaze's std::safety")]
+
 mod docs;
 mod guide;
 mod home;
 
-use core::fmt::Write as _;
-
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::text::format_into;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_sha256::Sha256;
+use std::safety::truncate_utf8;
 
 use crate::css;
 use crate::html::{HtmlDoc, write_xml_escaped};
 use crate::schema::{PageRoute, Served, Title};
 use crate::world::SiteWorld;
-use crate::{BuildInputs, GeneratedFile, SiteGenError};
+use crate::{BuildInputs, GeneratedFile, RenderBuffer, SiteGenError};
 
 /// Format the first `hex_len` lowercase hex characters of a SHA-256 digest.
-pub(crate) fn sha256_hex_prefix<'a>(bytes: &[u8], hex_len: usize, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+pub(crate) fn sha256_hex_prefix<'a>(bytes: &[u8], hex_len: usize, alloc: Alloc<'a>) -> RenderBuffer<'a> {
     let digest = blaze_sha256::digest(bytes);
-    let pairs = (hex_len / 2).min(digest.len());
-    let mut out = OwnString::with_capacity_in(pairs * 2, alloc);
-    for &b in &digest[..pairs] {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    let len = hex_len.min(64);
+    let mut out = RenderBuffer::new_in(len, alloc);
+    for &b in digest.iter().take(len / 2 + len % 2) {
+        for digit in [b >> 4, b & 0x0f] {
+            if out.text.len() == len {
+                break;
+            }
+            out.push(char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }));
+        }
     }
     out
 }
 
 fn push_text_file<'a>(
-    files: &mut OwnVec<GeneratedFile<'a>, Alloc<'a>>,
-    rel_path: &str,
-    content: OwnString<Alloc<'a>>,
+    files: &mut Vec<GeneratedFile>,
+    rel_path: &'static str,
+    content: RenderBuffer<'a>,
     is_gen_meta: bool,
     alloc: Alloc<'a>,
-) {
-    let mut bytes = OwnVec::with_capacity_in(content.len(), alloc);
-    bytes.extend_from_slice(content.as_bytes());
-    files.push(GeneratedFile {
-        rel_path: OwnString::from_str_in(rel_path, alloc),
-        bytes,
-        is_gen_meta,
-    });
+) -> Result<(), SiteGenError> {
+    let file = GeneratedFile { rel_path, bytes: content.into_bytes()?, is_gen_meta };
+    let pushed = with alloc = alloc { files.try_push(file) };
+    if let Err(refused) = pushed {
+        refused.value.drop_with(alloc);
+        return Err(SiteGenError::Alloc(refused.why));
+    }
+    Ok(())
 }
 
 /// Render every HTML page, typed CSS stylesheet, JSON search index, sitemap, and `.gen/` metadata.
+/// Release the result with `files.drop_with_alloc_elems(alloc)`.
 pub fn render_all<'a>(
     sw: &SiteWorld<'a>,
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
-) -> Result<OwnVec<GeneratedFile<'a>, Alloc<'a>>, SiteGenError> {
-    let served = sw
+) -> Result<Vec<GeneratedFile>, SiteGenError> {
+    let mut served = sw
         .world
         .get::<Served>(sw.site_root)?
         .copied()
         .unwrap_or(Served { origin: "https://ix.dev", base: "/blaze" });
+    // Canonical, Open Graph and sitemap URLs concatenate these components.
+    // Require an absolute web origin and a local mount path before joining.
+    if !served.origin.is_empty() {
+        let Some((scheme, host)) = served.origin.split_once("://") else {
+            return Err(SiteGenError::InvalidData { what: "site origin" });
+        };
+        let host = host.trim_end_matches('/');
+        if crate::href::safe_href(served.origin) != served.origin
+            || !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || host.is_empty() || host.contains(['/', '?', '#', '@', ' '])
+        {
+            return Err(SiteGenError::InvalidData { what: "site origin" });
+        }
+        served.origin = served.origin.trim_end_matches('/');
+    }
+    served.base = crate::html::mount_path(served.base)
+        .ok_or(SiteGenError::InvalidData { what: "site base" })?;
 
-    let mut files: OwnVec<GeneratedFile<'a>, Alloc<'a>> = OwnVec::with_capacity_in(24, alloc);
+    let storage = with alloc = alloc { Vec::try_with_capacity(24) }?;
+    let mut files = LinearGuard::new(storage, move |v: Vec<GeneratedFile>| {
+        v.drop_with_alloc_elems(alloc)
+    });
 
     // 1. Generate all 4 typed CSS stylesheets (zero hand-written .css files!)
-    let site_css = css::emit_site_css(alloc);
-    let home_css = css::emit_home_css(alloc);
-    let explore_css = css::emit_explore_css(alloc);
-    let graph_css = css::emit_graph_css(alloc);
+    let site_css = css::emit_site_css(alloc)?;
+    let home_css = css::emit_home_css(alloc)?;
+    let explore_css = css::emit_explore_css(alloc)?;
+    let graph_css = css::emit_graph_css(alloc)?;
 
     // Compute deterministic build assets hash over generated CSS + WASM + JS shim
     let mut assets_hasher = Sha256::new();
-    assets_hasher.update(site_css.as_bytes());
-    assets_hasher.update(home_css.as_bytes());
+    assets_hasher.update(site_css.as_str()?.as_bytes());
+    assets_hasher.update(home_css.as_str()?.as_bytes());
     assets_hasher.update(inputs.shim_js_bytes);
     assets_hasher.update(inputs.wasm_bytes);
     let assets_digest = assets_hasher.finish();
     let assets_hex = sha256_hex_prefix(&assets_digest, 16, alloc);
 
-    push_text_file(&mut files, "site.css", site_css, false, alloc);
-    push_text_file(&mut files, "blaze-home.css", home_css, false, alloc);
-    push_text_file(&mut files, "explore/explore.css", explore_css, false, alloc);
-    push_text_file(&mut files, "graph/graph.css", graph_css, false, alloc);
+    push_text_file(&mut files, "site.css", site_css, false, alloc)?;
+    push_text_file(&mut files, "blaze-home.css", home_css, false, alloc)?;
+    push_text_file(&mut files, "explore/explore.css", explore_css, false, alloc)?;
+    push_text_file(&mut files, "graph/graph.css", graph_css, false, alloc)?;
 
     // 2. Render all pages from `blaze-ecs` entities + accumulate search index entries
-    let mut search_json = OwnString::with_capacity_in(16 * 1024, alloc);
+    let mut search_json = RenderBuffer::new_in(16 * 1024, alloc);
     search_json.push('[');
     let mut search_count = 0usize;
 
@@ -89,6 +116,12 @@ pub fn render_all<'a>(
             .get::<PageRoute>(page_ent)?
             .copied()
             .ok_or(SiteGenError::MissingEntity { path: "PageRoute" })?;
+        if !route.url.starts_with('/') || crate::html::mount_path(route.url).is_none() {
+            return Err(SiteGenError::InvalidData { what: "page route" });
+        }
+        if !crate::html::site_file(route.file) {
+            return Err(SiteGenError::InvalidData { what: "page output file" });
+        }
         let title = sw
             .world
             .get::<Title>(page_ent)?
@@ -101,7 +134,7 @@ pub fn render_all<'a>(
         } else if page_ent == sw.page_charter {
             home::render_charter(sw, served, alloc)?
         } else {
-            docs::render_doc_page(sw, page_ent, served, assets_hex.as_str(), alloc)?
+            docs::render_doc_page(sw, page_ent, served, assets_hex.as_str()?, alloc)?
         };
 
         if route.url != "/404" {
@@ -111,24 +144,24 @@ pub fn render_all<'a>(
                 served.base,
                 route.url,
                 title,
-                html.as_str(),
+                html.as_str()?,
                 alloc,
-            );
+            )?;
         }
 
-        push_text_file(&mut files, route.file, html, false, alloc);
+        push_text_file(&mut files, route.file, html, false, alloc)?;
     }
     search_json.push(']');
-    push_text_file(&mut files, "search.json", search_json, false, alloc);
+    push_text_file(&mut files, "search.json", search_json, false, alloc)?;
 
     // 3. Render standalone WebGPU pages (replaces hand-written explore.html, graph.html, v0.2/index.html)
-    push_text_file(&mut files, "explore.html", render_explore_html(served, alloc), false, alloc);
-    push_text_file(&mut files, "graph.html", render_graph_html(served, alloc), false, alloc);
-    push_text_file(&mut files, "v0.2/index.html", render_v02_html(served, alloc), false, alloc);
+    push_text_file(&mut files, "explore.html", render_explore_html(served, alloc)?, false, alloc)?;
+    push_text_file(&mut files, "graph.html", render_graph_html(served, alloc)?, false, alloc)?;
+    push_text_file(&mut files, "v0.2/index.html", render_v02_html(served, alloc)?, false, alloc)?;
 
     // 4. Emit sitemap.xml
     if !served.origin.is_empty() {
-        let mut sm = OwnString::with_capacity_in(2048, alloc);
+        let mut sm = RenderBuffer::new_in(2048, alloc);
         sm.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
         for page_ent in sw.all_pages() {
             if let Some(route) = sw.world.get::<PageRoute>(page_ent)? {
@@ -143,36 +176,41 @@ pub fn render_all<'a>(
             }
         }
         sm.push_str("</urlset>\n");
-        push_text_file(&mut files, "sitemap.xml", sm, false, alloc);
+        push_text_file(&mut files, "sitemap.xml", sm, false, alloc)?;
     }
 
     // 5. Emit `.gen/site.json` and `.gen/build.json`
-    let mut site_json = OwnString::with_capacity_in(128, alloc);
-    let _ = write!(
-        site_json,
-        "{{\n\t\"origin\": \"{}\",\n\t\"base\": \"{}\"\n}}\n",
-        served.origin, served.base
-    );
-    push_text_file(&mut files, "site.json", site_json, true, alloc);
+    let mut site_json = RenderBuffer::new_in(128, alloc);
+    site_json.push_str("{\n\t\"origin\": ");
+    push_json_str(&mut site_json, served.origin);
+    site_json.push_str(",\n\t\"base\": ");
+    push_json_str(&mut site_json, served.base);
+    site_json.push_str("\n}\n");
+    push_text_file(&mut files, "site.json", site_json, true, alloc)?;
 
-    let mut build_json = OwnString::with_capacity_in(64, alloc);
-    let _ = write!(build_json, "{{\"assets\":\"{}\"}}\n", assets_hex.as_str());
-    push_text_file(&mut files, "build.json", build_json, true, alloc);
+    let mut build_json = RenderBuffer::new_in(64, alloc);
+    format_into(&mut build_json, format_args!("{{\"assets\":\"{}\"}}\n", assets_hex.as_str()?));
+    push_text_file(&mut files, "build.json", build_json, true, alloc)?;
 
-    Ok(files)
+    Ok(LinearGuard::dismiss(files))
 }
 
-fn push_json_str<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
+fn push_json_str<'a>(out: &mut RenderBuffer<'a>, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                format_into(out, format_args!("\\u{:04x}", u32::from(c)));
             }
             c => out.push(c),
         }
@@ -181,12 +219,11 @@ fn push_json_str<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
 }
 
 /// Strip HTML tags and collapse whitespace into a concise plain-text snippet for `search.json`.
-fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut OwnString<Alloc<'a>>) {
+fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut RenderBuffer<'a>) {
     let mut in_tag = false;
     let mut prev_space = true;
-    let mut written = 0usize;
     for ch in html.chars() {
-        if written >= max_bytes {
+        if out.text.len() >= max_bytes {
             break;
         }
         match ch {
@@ -195,7 +232,6 @@ fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut OwnString<Allo
                 in_tag = false;
                 if !prev_space {
                     out.push(' ');
-                    written += 1;
                     prev_space = true;
                 }
             }
@@ -203,13 +239,11 @@ fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut OwnString<Allo
             c if c.is_whitespace() => {
                 if !prev_space {
                     out.push(' ');
-                    written += 1;
                     prev_space = true;
                 }
             }
             c => {
                 out.push(c);
-                written += c.len_utf8();
                 prev_space = false;
             }
         }
@@ -217,37 +251,41 @@ fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut OwnString<Allo
 }
 
 fn append_search_entries<'a>(
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     count: &mut usize,
     base: &str,
     url: &str,
     title: &str,
     html: &str,
     alloc: Alloc<'a>,
-) {
+) -> Result<(), SiteGenError> {
     if *count > 0 {
         out.push(',');
     }
     *count += 1;
     out.push_str("{\"u\":");
-    let mut full_url = OwnString::with_capacity_in(base.len() + url.len(), alloc);
+    let capacity = base.len().saturating_add(url.len()).min(crate::MAX_INITIAL_BYTES);
+    let mut full_url = RenderBuffer::new_in(capacity, alloc);
     full_url.push_str(base);
     full_url.push_str(url);
-    push_json_str(out, full_url.as_str());
+    push_json_str(out, crate::href::safe_href(full_url.as_str()?));
     out.push_str(",\"t\":");
     push_json_str(out, title);
     out.push_str(",\"h\":\"\",\"x\":");
     let body = html
-        .find("<main")
-        .and_then(|start| html[start..].find('>').map(|gt| &html[start + gt + 1..]))
+        .split_once("<main")
+        .and_then(|(_, main)| main.split_once('>'))
+        .map(|(_, body)| body)
         .unwrap_or(html);
-    let mut snippet = OwnString::with_capacity_in(512, alloc);
-    strip_html_snippet(body, 600, &mut snippet);
-    push_json_str(out, snippet.as_str());
+    const MAX_SNIPPET_BYTES: usize = 600;
+    let mut snippet = RenderBuffer::new_in(MAX_SNIPPET_BYTES + 3, alloc);
+    strip_html_snippet(body, MAX_SNIPPET_BYTES, &mut snippet);
+    push_json_str(out, truncate_utf8(snippet.as_str()?, MAX_SNIPPET_BYTES));
     out.push('}');
+    Ok(())
 }
 
-fn render_explore_html<'a>(served: Served, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+fn render_explore_html<'a>(served: Served, alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, SiteGenError> {
     let mut d = HtmlDoc::new_in(1024, alloc);
     d.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -256,10 +294,10 @@ fn render_explore_html<'a>(served: Served, alloc: Alloc<'a>) -> OwnString<Alloc<
         .raw("</head>\n<body>\n<canvas id=\"gpu\"></canvas>\n")
         .script_module_shim(served, "/blaze_shim.js", "/blaze_site.wasm")
         .raw("</body>\n</html>\n");
-    d.finish()
+    Ok(d.finish()?)
 }
 
-fn render_graph_html<'a>(served: Served, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+fn render_graph_html<'a>(served: Served, alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, SiteGenError> {
     let mut d = HtmlDoc::new_in(2048, alloc);
     d.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -277,10 +315,10 @@ fn render_graph_html<'a>(served: Served, alloc: Alloc<'a>) -> OwnString<Alloc<'a
         .raw("<button id=\"fit\" type=\"button\">Fit <kbd>F</kbd></button></aside>\n")
         .raw("<aside id=\"details\" hidden></aside>\n<div id=\"message\" hidden></div>\n")
         .raw("</body>\n</html>\n");
-    d.finish()
+    Ok(d.finish()?)
 }
 
-fn render_v02_html<'a>(served: Served, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+fn render_v02_html<'a>(served: Served, alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, SiteGenError> {
     let mut d = HtmlDoc::new_in(2048, alloc);
     d.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -292,5 +330,5 @@ fn render_v02_html<'a>(served: Served, alloc: Alloc<'a>) -> OwnString<Alloc<'a>>
         .raw("<header class=\"bar\"><a class=\"logo lnk\" href=\"../\">Blaze v0.2</a><span class=\"hud\" id=\"step-num\">1 / 7</span></header>\n")
         .raw("<section class=\"score\"><h1 class=\"title\">Blaze v0.2</h1><p class=\"hero-sub\">A faster compiler for Rust.</p></section>\n")
         .raw("</main>\n</body>\n</html>\n");
-    d.finish()
+    Ok(d.finish()?)
 }

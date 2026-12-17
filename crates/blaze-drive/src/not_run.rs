@@ -9,7 +9,7 @@
 //! The caller names each cause by its item and maps each waited task to its crate (blaze-cli,
 //! main.rs's failure printing); this file only groups, sans IO.
 
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 use crate::key::Name;
 use crate::task::{TaskFailure, Why};
@@ -38,17 +38,17 @@ impl<'a> DropWith<Alloc<'a>> for NotRun {
     }
 }
 
-/// The failures cannot be grouped: a chain of `Waited` that comes back to itself. A drive
-/// never makes one (a task waits only on a need that settled before it); it is refused by
-/// name, never broken at a guess (rule 3).
+/// Grouping requires storage and an acyclic chain of waits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NotRunError {
     Cycle { at: Name },
+    Alloc(AllocFailure),
 }
 
 impl core::fmt::Display for NotRunError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            NotRunError::Alloc(error) => write!(f, "grouping waited tasks: {error}"),
             NotRunError::Cycle { at } => {
                 write!(f, "the failed tasks wait on each other in a ring through {at}: no cause can be named (not_run.rs, rule 3)")
             }
@@ -63,19 +63,22 @@ impl core::fmt::Display for NotRunError {
 pub fn by_cause(failures: &[TaskFailure], alloc: Alloc<'_>) -> Result<Vec<NotRun>, NotRunError> {
     let sorted = with alloc = alloc { waited_pairs(failures) }?;
     let pairs = LinearGuard::new(sorted, |v: Vec<(Cause, Name)>| v.drop_with(alloc));
-    let same_cause = |a: &(Cause, Name), b: &(Cause, Name)| a.0 == b.0;
-    let mut result = LinearGuard::new(
-        with alloc = alloc { Vec::with_capacity(pairs.chunk_by(same_cause).count()) },
-        |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc),
-    );
-    for group in pairs.chunk_by(same_cause) {
-        let mut waited = with alloc = alloc { Vec::with_capacity(group.len()) };
-        for (_, name) in group {
-            if waited.last() != Some(name) {
-                with alloc = alloc { waited.push(*name); }
+    let mut result = LinearGuard::new(Vec::new(), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
+    for &(cause, name) in pairs.iter() {
+        if let Some(group) = result.last_mut().filter(|group| group.cause == cause) {
+            if group.waited.last() != Some(&name) {
+                with alloc = alloc { group.waited.try_push(name) }.map_err(|error| NotRunError::Alloc(error.why))?;
             }
+            continue;
         }
-        with alloc = alloc { result.push(NotRun { cause: group[0].0, waited }); }
+        // Reserve before creating the list so insertion cannot allocate while it is unowned.
+        with alloc = alloc { result.try_reserve(1) }.map_err(NotRunError::Alloc)?;
+        let waited = with alloc = alloc { Vec::try_from_slice(&[name]) }.map_err(NotRunError::Alloc)?;
+        let pushed = with alloc = alloc { result.try_push(NotRun { cause, waited }) };
+        if let Err(refused) = pushed {
+            refused.value.drop_with(alloc);
+            return Err(NotRunError::Alloc(refused.why));
+        }
     }
     Ok(LinearGuard::dismiss(result))
 }
@@ -88,62 +91,66 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
         Done(Cause),
     }
 
-    // (name, what it waited on), sorted by name: `None` for a failure of its own.
-    let mut on = LinearGuard::new(Vec::with_capacity(failures.len()), |v: Vec<(Name, Option<Name>)>| v.drop_with(alloc));
+    // Keep traversal state with its edge. The sorted edge array stays fixed
+    // throughout the walk, so the path can hold direct references to its cells.
+    type Edge = (Name, Option<Name>, core::cell::Cell<State>);
+    let mut on = LinearGuard::new(Vec::new(), |v: Vec<Edge>| v.drop_with(alloc));
     for failure in failures {
         let waited = match failure.why {
             Why::Waited { on } => Some(on),
             Why::NotBuilt | Why::Panicked { .. } | Why::Refused { .. } | Why::Changed => None,
         };
-        on.push((failure.name, waited));
+        on.try_push((failure.name, waited, core::cell::Cell::new(State::Unvisited))).map_err(|error| NotRunError::Alloc(error.why))?;
     }
-    on.sort_unstable_by_key(|(name, _)| *name);
-    let mut state = LinearGuard::new(Vec::from_elem(State::Unvisited, on.len()), |v: Vec<State>| v.drop_with(alloc));
-    let mut path = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.drop_with(alloc));
-    // (cause, waited task), one a waited failure.
-    let waited_count = on.iter().filter(|(_, w)| w.is_some()).count();
-    let mut pairs = LinearGuard::new(Vec::with_capacity(waited_count), |v: Vec<(Cause, Name)>| v.drop_with(alloc));
-    for i in 0..on.len() {
-        let (name, first) = on[i];
-        let Some(mut next) = first else {
-            state[i] = State::Done(Cause::Failed(name));
+    // Prefer a failure of its own, then the least waited-on name.
+    on.sort_unstable_by_key(|edge| (edge.0, edge.1));
+    // Resolve every outgoing edge before publishing a task's preferred cause.
+    // Following only the first edge hides rings through a later wait.
+    type Frame<'a> = (&'a Edge, &'a [Edge], Option<Cause>);
+    let mut path = LinearGuard::new(Vec::new(), |v: Vec<Frame<'_>>| v.drop_with(alloc));
+    let mut pairs = LinearGuard::new(Vec::new(), |v: Vec<(Cause, Name)>| v.drop_with(alloc));
+    let edges = |name: Name| {
+        let start = on.partition_point(|edge| edge.0 < name);
+        let tail = on.get(start..)?;
+        let first = tail.first().filter(|edge| edge.0 == name)?;
+        Some((first, tail))
+    };
+    for (name, _, _) in on.iter() {
+        let Some((root, pending)) = edges(*name) else { continue };
+        if matches!(root.2.get(), State::Done(_)) {
             continue;
-        };
-        let cause = match state[i] {
-            State::Done(cause) => cause,
-            State::Visiting => return Err(NotRunError::Cycle { at: name }),
-            State::Unvisited => {
-                path.clear();
-                path.push(i);
-                state[i] = State::Visiting;
-                let resolved = loop {
-                    match on.binary_search_by_key(&next, |(name, _)| *name) {
-                        Err(_) => break Cause::Dropped(next),
-                        Ok(j) => match state[j] {
-                            State::Done(cause) => break cause,
-                            State::Visiting => return Err(NotRunError::Cycle { at: name }),
-                            State::Unvisited => match on[j].1 {
-                                None => {
-                                    let cause = Cause::Failed(on[j].0);
-                                    state[j] = State::Done(cause);
-                                    break cause;
-                                }
-                                Some(after) => {
-                                    state[j] = State::Visiting;
-                                    path.push(j);
-                                    next = after;
-                                }
-                            },
-                        },
-                    }
-                };
-                for &idx in path.iter() {
-                    state[idx] = State::Done(resolved);
+        }
+        root.2.set(State::Visiting);
+        path.try_push((root, pending, None)).map_err(|error| NotRunError::Alloc(error.why))?;
+        while let Some((task, remaining, preferred)) = path.pop() {
+            let Some((edge, rest)) = remaining.split_first().filter(|(edge, _)| edge.0 == task.0) else {
+                if let Some(cause) = preferred {
+                    task.2.set(State::Done(cause));
                 }
-                resolved
-            }
-        };
-        pairs.push((cause, name));
+                continue;
+            };
+            let cause = match edge.1 {
+                None => Cause::Failed(task.0),
+                Some(next) => {
+                    let cause = match edges(next) {
+                        None => Cause::Dropped(next),
+                        Some((child, outgoing)) => match child.2.get() {
+                            State::Done(cause) => cause,
+                            State::Visiting => return Err(NotRunError::Cycle { at: next }),
+                            State::Unvisited => {
+                                child.2.set(State::Visiting);
+                                path.try_push((task, remaining, preferred)).map_err(|error| NotRunError::Alloc(error.why))?;
+                                path.try_push((child, outgoing, None)).map_err(|error| NotRunError::Alloc(error.why))?;
+                                continue;
+                            }
+                        },
+                    };
+                    pairs.try_push((cause, task.0)).map_err(|error| NotRunError::Alloc(error.why))?;
+                    cause
+                }
+            };
+            path.try_push((task, rest, preferred.or(Some(cause)))).map_err(|error| NotRunError::Alloc(error.why))?;
+        }
     }
     pairs.sort_unstable();
     Ok(LinearGuard::dismiss(pairs))

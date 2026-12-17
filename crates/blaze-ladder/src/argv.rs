@@ -14,50 +14,79 @@
 //! `argv[0]` is the program's name: the package's, as the run parent names the child
 //! (blaze-cli own_process.rs `arg0: package`), then the words after `blaze run --`.
 //!
-//! The C form is made once, in the allocator the caller hands in (D102), and lives as long as
-//! the [`Argv`]: a [`CArgs`] taken from it points into it.
+//! Sequential calls reuse the C buffers. Overlapping calls get independent writable copies.
 
+use core::cell::{RefCell, RefMut};
 use core::fmt;
+use core::ops::Deref;
 use core::ptr::NonNull;
 
 use blaze_own::{Alloc, AllocFailure};
 use blaze_own::cap::Vec;
 
-use crate::guarded::{Covariant, guard};
+use crate::guarded::Covariant;
 
 /// The program's command line: its name, then its arguments, and the same as C's `argc` and
 /// `argv`.
 ///
 /// # Invariants
 ///
-/// 1. `text` holds `name` and each of `rest`, in order, each followed by one NUL byte, and none
+/// 1. On entry to C, `text` holds `name` and each of `rest`, each followed by one NUL byte, and none
 ///    holds a NUL of its own ([`Argv::new_in`] refuses one).
-/// 2. `pointers` holds `1 + rest.len()` pointers, the `i`th to the first byte of argument `i`
+/// 2. On entry, `pointers` holds `1 + rest.len()` pointers, the `i`th to the first byte of argument `i`
 ///    in `text`, then one null pointer: C's `argv` with `argv[argc] == NULL` (C17 5.1.2.2.1:
 ///    "argv[argc] shall be a null pointer").
-/// 3. Neither vector grows after `new_in` returns, so the pointers stay where they point until
-///    the `Argv` is dropped (moving the `Argv` moves no heap bytes).
+/// 3. The guard prevents either buffer from being reused while C has access.
 /// 4. `1 + rest.len() <= i32::MAX`: `argc` is a C `int`.
 pub struct Argv<'a> {
     name: &'a str,
     rest: &'a [&'a str],
     /// `1 + rest.len()`, checked to fit (invariant 4).
     argc: i32,
-    /// Held, never read again: the bytes `pointers` point into (invariants 1 and 3).
-    _text: Covariant<'a, Vec<u8>>,
+    alloc: Alloc<'a>,
+    buffers: RefCell<Buffers<'a>>,
+}
+
+struct Buffers<'a> {
+    text: Covariant<'a, Vec<u8>>,
     pointers: Covariant<'a, Vec<*const u8>>,
 }
 
 /// C's `argc` and `argv` of an [`Argv`]: two machine words, as an entry is called with them.
 ///
-/// The pointers are valid only while the `Argv` they came from lives: the caller of
-/// [`Argv::c`] keeps it alive across every call that is given these (place.rs `Entry::Main`).
+/// Keep the originating [`CArgsGuard`] alive across every use of the raw pointers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CArgs {
     /// The count of arguments, the program's name included: never negative.
     pub argc: i32,
     /// `argc + 1` pointers, each to a NUL-ended string, the last null.
     pub argv: NonNull<*const u8>,
+}
+
+/// Exclusive access to the writable C buffers for one invocation.
+pub struct CArgsGuard<'a> {
+    args: CArgs,
+    _storage: CStorage<'a>,
+}
+
+enum CStorage<'a> {
+    // Mapping the borrow to the pointer vector keeps the entire RefCell locked.
+    Reused(RefMut<'a, Vec<*const u8>>),
+    Independent(Buffers<'a>),
+}
+
+impl Deref for CArgsGuard<'_> {
+    type Target = CArgs;
+
+    fn deref(&self) -> &CArgs {
+        &self.args
+    }
+}
+
+impl fmt::Debug for CArgsGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.args, f)
+    }
 }
 
 /// Why a command line cannot be given to a program.
@@ -102,23 +131,11 @@ impl<'a> Argv<'a> {
             }))?;
             index += 1;
         }
-        // Exactly sized, so neither vector reallocates after this (invariant 3).
+        // Reserve both buffers up front so sequential invocations never grow them.
         with alloc = alloc {
-            let mut text = Covariant::new(Vec::try_with_capacity(bytes).map_err(ArgvError::Alloc)?, alloc);
-            let mut starts = guard(Vec::try_with_capacity(count).map_err(ArgvError::Alloc)?, alloc);
-            for arg in core::iter::once(name).chain(rest.iter().copied()) {
-                starts.0.push(text.len());
-                text.extend_from_slice(arg.as_bytes());
-                text.push(0u8);
-            }
-            let mut pointers = Covariant::new(Vec::try_with_capacity(count + 1).map_err(ArgvError::Alloc)?, alloc);
-            // C permits writes to its argument strings. Rust reads the borrowed originals.
-            let base = text.as_mut_ptr();
-            for &start in starts.0.iter() {
-                pointers.push(base.wrapping_add(start).cast_const());
-            }
-            pointers.push(core::ptr::null());
-            Ok(Argv { name, rest, argc, _text: text, pointers })
+            let text = Covariant::new(Vec::try_with_capacity(bytes).map_err(ArgvError::Alloc)?, alloc);
+            let pointers = Covariant::new(Vec::try_with_capacity(count + 1).map_err(ArgvError::Alloc)?, alloc);
+            Ok(Argv { name, rest, argc, alloc, buffers: RefCell::new(Buffers { text, pointers }) })
         }
     }
 
@@ -145,29 +162,65 @@ impl<'a> Argv<'a> {
         core::iter::once(self.name).chain(self.rest.iter().copied())
     }
 
-    /// C's `argc` and `argv`: valid while `self` lives (invariant 3); the program may write
-    /// through them, as C allows.
-    pub fn c(&mut self) -> CArgs {
-        // Not empty (invariant 2: at least the name's pointer and the null), so the slice's
-        // address is the first pointer's; from `&mut`, as the program may write the array too.
-        let argv = NonNull::from(self.pointers.as_mut_slice()).cast::<*const u8>();
-        CArgs { argc: self.argc, argv }
+    /// Restore the arguments after possible C writes. A reentrant invocation owns
+    /// its buffers until its guard drops, even if the first invocation ends sooner.
+    pub fn c(&self) -> CArgsGuard<'_> {
+        let mut storage = match self.buffers.try_borrow_mut() {
+            Ok(mut buffers) => {
+                self.refill(&mut buffers);
+                CStorage::Reused(RefMut::map(buffers, |b| &mut *b.pointers))
+            }
+            Err(_) => {
+                let mut buffers = Buffers {
+                    text: Covariant::new(Vec::new(), self.alloc),
+                    pointers: Covariant::new(Vec::new(), self.alloc),
+                };
+                self.refill(&mut buffers);
+                CStorage::Independent(buffers)
+            }
+        };
+        let pointers = match &mut storage {
+            CStorage::Reused(pointers) => pointers.as_mut_slice(),
+            CStorage::Independent(buffers) => buffers.pointers.as_mut_slice(),
+        };
+        let argv = NonNull::from(pointers).cast::<*const u8>();
+        let args = CArgs { argc: self.argc, argv };
+        CArgsGuard { args, _storage: storage }
+    }
+
+    fn refill(&self, buffers: &mut Buffers<'_>) {
+        let Buffers { text, pointers } = buffers;
+        with alloc = self.alloc {
+            text.clear();
+            pointers.clear();
+            for arg in self.strings() {
+                text.extend_from_slice(arg.as_bytes());
+                text.push(0u8);
+            }
+            let base = text.as_mut_ptr();
+            let mut start = 0;
+            for arg in self.strings() {
+                pointers.push(base.wrapping_add(start).cast_const());
+                start += arg.len() + 1;
+            }
+            pointers.push(core::ptr::null());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Argv, ArgvError};
 
     /// The C form holds the strings the hosted form gives, each ended by a NUL, the array ended
     /// by a null: C17 5.1.2.2.1 ("argv[argc] shall be a null pointer").
     #[test]
     fn the_c_form_holds_the_same_strings_and_ends_in_null() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let rest = ["one", "", "three"];
-        let mut argv = Argv::new_in("ladder", &rest, erased.handle()).unwrap_or_else(|e| panic!("ARGV: {e}"));
+        let argv = Argv::new_in("ladder", &rest, erased.handle()).unwrap_or_else(|e| panic!("ARGV: {e}"));
         let c = argv.c();
         assert_eq!(c.argc, 4);
         let expected = ["ladder", "one", "", "three"];
@@ -184,6 +237,18 @@ mod tests {
             let s = unsafe { core::ffi::CStr::from_ptr(p.cast()) };
             assert_eq!(s.to_str().unwrap_or_else(|e| panic!("ARGV: {e}")), expected[i]);
         }
+        // SAFETY: the guard exclusively holds the writable name and pointer array.
+        unsafe {
+            (*c.argv.as_ptr()).cast_mut().write(b'X');
+            c.argv.as_ptr().write(core::ptr::null());
+        }
+        drop(c);
+        let restored = argv.c();
+        // SAFETY: the new guard restores the name and its pointer (invariants 1 and 2).
+        let name = unsafe { *restored.argv.as_ptr() };
+        assert!(!name.is_null());
+        // SAFETY: the program name is nonempty and the guard remains live.
+        assert_eq!(unsafe { *name }, b'l');
         println!("ARGV: argc 4, the C strings equal the hosted ones, argv[4] null");
     }
 
@@ -191,7 +256,7 @@ mod tests {
     #[test]
     fn a_nul_in_an_argument_is_refused_by_index() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let rest = ["fine", "cut\0short"];
         match Argv::new_in("ladder", &rest, erased.handle()) {

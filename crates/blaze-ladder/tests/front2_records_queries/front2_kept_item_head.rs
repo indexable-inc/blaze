@@ -17,6 +17,7 @@
 //! `Default` (core/src/default.rs `#[rustc_builtin_macro(Default, attributes(default))]`).
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_id::{ContentId, CrateItemKey};
@@ -162,7 +163,7 @@ fn names() -> &'static Names<'static> {
         input("core", "/core/lib.rs", &[]),
         input("dep", "/dep/lib.rs", &[("core", CORE_AT)]),
     ];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).must("crate index"))), ..Sysroot::default() };
     let names = resolve_crates(&crates, sysroot, &Texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
 }
@@ -175,7 +176,7 @@ fn names() -> &'static Names<'static> {
 #[test]
 fn a_kept_item_with_a_doc_comment_in_a_dependency_reads_its_head() {
     let names = names();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame")));
     let segments = ["go"];
     let written = Written { kind: PathKind::Plain, segments: &segments[..] };
     let found = blaze_scope::names::path(names, names.root(APP_AT), Namespace::Values, written, a()).unwrap_or_else(|e| panic!("`app::go`: {e:?}"));

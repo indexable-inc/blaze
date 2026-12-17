@@ -224,15 +224,16 @@ fn find_param_ty<'n, S: NamesSource<'n>>(
                                 (callee, parent + arg_idx)
                             }
                             tc::Def::Adt(adt) | tc::Def::Ctor { adt, .. } => (adt, arg_idx),
-                            _ => return None,
+                            tc::Def::Const(..) | tc::Def::Static(..) | tc::Def::Trait(..) | tc::Def::TyParam(..) | tc::Def::Prim(..) | tc::Def::SelfTy
+                            | tc::Def::Alias(..) => return None,
                         }
                     } else if seg_ix + 2 == segs.len() {
                         match def {
                             tc::Def::Ctor { adt, .. } => (adt, arg_idx),
                             tc::Def::Fn(callee) => {
                                 let container = r.store.fns.get(&callee)?.container?;
-                                if let Some(imp) = r.store.impls.get(&container)
-                                    && let Some(PNode::Adt(adt, _)) = r.store.tys.view().get(imp.self_ty).copied()
+                                if let Some(PNode::Adt(adt, _)) = r.store.impls.get(&container)
+                                    .and_then(|imp| r.store.tys.view().get(imp.self_ty).copied())
                                 {
                                     (adt, arg_idx)
                                 } else if r.keys.library_in(r.names, container).is_some_and(|lib| r.store.maps.traits.contains_key(&lib)) {
@@ -241,7 +242,8 @@ fn find_param_ty<'n, S: NamesSource<'n>>(
                                     return None;
                                 }
                             }
-                            _ => return None,
+                            tc::Def::Const(..) | tc::Def::Static(..) | tc::Def::Adt(..) | tc::Def::Trait(..) | tc::Def::TyParam(..) | tc::Def::Prim(..)
+                            | tc::Def::SelfTy | tc::Def::Alias(..) => return None,
                         }
                     } else {
                         return None;
@@ -251,7 +253,15 @@ fn find_param_ty<'n, S: NamesSource<'n>>(
                     return Some((r.store.tys.view().get(*ty_pty).copied()?, Some(bp.scope)));
                 }
             }
-            _ => {}
+            tc::Expr::Missing | tc::Expr::Lit(..) | tc::Expr::Local(..) | tc::Expr::Paren(..) | tc::Expr::Block { .. }
+            | tc::Expr::If { .. } | tc::Expr::Let { .. } | tc::Expr::Match { .. } | tc::Expr::Loop { .. } | tc::Expr::Break { .. }
+            | tc::Expr::Continue { .. } | tc::Expr::Return { .. } | tc::Expr::Become { .. } | tc::Expr::Call { .. } | tc::Expr::Field { .. }
+            | tc::Expr::TupleField { .. } | tc::Expr::Unary { .. } | tc::Expr::Binary { .. } | tc::Expr::Assign { .. }
+            | tc::Expr::AssignOp { .. } | tc::Expr::Ref { .. } | tc::Expr::Cast { .. } | tc::Expr::Tuple { .. } | tc::Expr::Array { .. }
+            | tc::Expr::Repeat { .. } | tc::Expr::Record { .. } | tc::Expr::Index { .. } | tc::Expr::Closure { .. } | tc::Expr::FormatArgs { .. }
+            | tc::Expr::Await(..) | tc::Expr::Do(..) | tc::Expr::Defer(..) | tc::Expr::AsyncBlock { .. } | tc::Expr::Underscore
+            | tc::Expr::OffsetOf { .. } | tc::Expr::RawRef { .. } | tc::Expr::OutRef { .. } | tc::Expr::ConstBlock { .. }
+            | tc::Expr::Asm { .. } => {}
         }
     }
     None
@@ -266,10 +276,10 @@ fn find_body_range(view: &blaze_zir::body::ZirBodyView<'_>, want: blaze_surface:
     for i in 0..view.types.len() {
         let Ok(idx) = u32::try_from(i) else { break };
         let t = blaze_zir::body::form::TypeId(idx);
-        if let Ok(at) = view.type_range(t)
-            && view.site(at).ok() == Some(want)
-        {
-            return Some(at);
+        if let Ok(at) = view.type_range(t) {
+            if view.site(at).ok() == Some(want) {
+                return Some(at);
+            }
         }
     }
     None

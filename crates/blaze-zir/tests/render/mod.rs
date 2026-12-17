@@ -43,22 +43,27 @@ pub fn rerender(
     let mut end = 0;
     let mut pushed = Ok(());
     lexed.each_input_token(edition, &mut Joiner::new(), |word, bytes, _| {
+        if pushed.is_err() {
+            return;
+        }
         if bytes.start != end {
             out.push('\n');
         }
         end = bytes.end;
-        let start = u32::try_from(out.len()).expect("a text an outline takes");
+        let start = out.len();
         out.push_str(&text[bytes]);
-        let stop = u32::try_from(out.len()).expect("a text an outline takes");
+        let (Ok(start), Ok(stop)) = (u32::try_from(start), u32::try_from(out.len())) else {
+            pushed = Err(TokensRefused::TextTooLong { len: out.len() });
+            return;
+        };
         written.push((word & !JOINT, start, stop));
-        if pushed.is_ok() {
-            pushed = columns.push(word, start, stop);
-        }
+        pushed = columns.push(word, start, stop);
     });
+    pushed?;
     if end != text.len() {
         out.push('\n');
     }
-    pushed
+    Ok(())
 }
 
 /// Whether the lexer makes of `text` exactly the tokens `written` ([`rerender`]'s): the same
@@ -68,7 +73,11 @@ pub fn lexes_back(text: &str, edition: Edition, written: &[(u32, u32, u32)]) -> 
     let lexed = LexedStr::new(edition, text);
     let (mut at, mut same) = (0, true);
     lexed.each_input_token(edition, &mut Joiner::new(), |word, bytes, _| {
-        let token = (word & !JOINT, bytes.start as u32, bytes.end as u32);
+        let (Ok(start), Ok(stop)) = (u32::try_from(bytes.start), u32::try_from(bytes.end)) else {
+            same = false;
+            return;
+        };
+        let token = (word & !JOINT, start, stop);
         same &= written.get(at) == Some(&token);
         at += 1;
     });

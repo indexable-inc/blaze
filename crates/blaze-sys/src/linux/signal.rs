@@ -49,6 +49,7 @@
 //! sigaction`, `SA_RESTORER`), include/uapi/asm-generic/signal-defs.h, include/uapi/linux/
 //! signal.h (`SS_DISABLE`), include/uapi/asm-generic/signal.h (`stack_t`), kernel/signal.c.
 
+use core::mem::{align_of, size_of};
 use core::ffi::{c_int, c_uint, c_void};
 
 use super::{nr, raw, wait::SigSet};
@@ -155,6 +156,8 @@ const _: () = {
 /// replaces glibc's __restore_rt (the restorer glibc's sigaction supplies)
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
+// SAFETY: installed only as the kernel's return trampoline. No prologue
+// changes rsp before rt_sigreturn consumes the handler's signal frame.
 pub(crate) unsafe extern "C" fn restore_rt() {
     core::arch::naked_asm!("mov rax, {number}", "syscall", number = const nr::RT_SIGRETURN);
 }
@@ -168,6 +171,8 @@ pub(crate) unsafe extern "C" fn restore_rt() {
 /// replaces the vDSO's __kernel_rt_sigreturn (aarch64's default restorer)
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
+// SAFETY: installed only as the kernel's return trampoline. No prologue
+// changes sp before rt_sigreturn consumes the handler's signal frame.
 pub(crate) unsafe extern "C" fn restore_rt() {
     core::arch::naked_asm!("mov x8, #{number}", "svc #0", number = const nr::RT_SIGRETURN);
 }
@@ -182,7 +187,7 @@ pub fn get_action(signal: u32) -> Result<SigAction, Errno> {
     // SAFETY: no new action (null); `old` is a live kernel `sigaction` the kernel writes and
     // keeps no pointer to; the set's size is the kernel's own.
     raw::check(unsafe {
-        raw::syscall4(nr::RT_SIGACTION, signal as usize, 0, core::ptr::from_mut(&mut old) as usize, size_of::<SigSet>())
+        raw::syscall4(nr::RT_SIGACTION, raw::unsigned(signal), 0, core::ptr::addr_of_mut!(old).expose_provenance(), size_of::<SigSet>())
     })?;
     Ok(old)
 }
@@ -200,6 +205,7 @@ pub fn get_action(signal: u32) -> Result<SigAction, Errno> {
 /// replaces libc::sigaction (a write)
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller guarantees handler lifetime, ABI and signal safety.
 pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, Errno> {
     let mut new = *action;
     new.sa_flags |= SA_RESTORER;
@@ -211,9 +217,9 @@ pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, E
     raw::check(unsafe {
         raw::syscall4(
             nr::RT_SIGACTION,
-            signal as usize,
-            core::ptr::from_ref(&new) as usize,
-            core::ptr::from_mut(&mut old) as usize,
+            raw::unsigned(signal),
+            core::ptr::addr_of!(new).expose_provenance(),
+            core::ptr::addr_of_mut!(old).expose_provenance(),
             size_of::<SigSet>(),
         )
     })?;
@@ -228,7 +234,7 @@ pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, E
 pub fn alt_stack() -> Result<Stack, Errno> {
     let mut current = Stack::DISABLED;
     // SAFETY: no new stack (null); `current` is a live `stack_t` the kernel writes.
-    raw::check(unsafe { raw::syscall2(nr::SIGALTSTACK, 0, core::ptr::from_mut(&mut current) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::SIGALTSTACK, 0, core::ptr::addr_of_mut!(current).expose_provenance()) })?;
     Ok(current)
 }
 
@@ -243,12 +249,14 @@ pub fn alt_stack() -> Result<Stack, Errno> {
 /// replaces libc::sigaltstack (a write)
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: unless disabled, the caller reserves exclusive writable storage
+// for the whole time the kernel may use the alternate stack.
 pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
     let mut before = Stack::DISABLED;
     // SAFETY: `stack` and `before` are live `stack_t`s, read and written and not kept; the
     // memory `stack` names is the caller's.
     raw::check(unsafe {
-        raw::syscall2(nr::SIGALTSTACK, core::ptr::from_ref(stack) as usize, core::ptr::from_mut(&mut before) as usize)
+        raw::syscall2(nr::SIGALTSTACK, core::ptr::from_ref(stack).expose_provenance(), core::ptr::addr_of_mut!(before).expose_provenance())
     })?;
     Ok(before)
 }
@@ -261,7 +269,7 @@ pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
 #[blaze::nopanic]
 pub fn tgkill(tgid: i32, tid: i32, signal: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::TGKILL, tgid as isize as usize, tid as isize as usize, signal as usize) })
+    raw::check(unsafe { raw::syscall3(nr::TGKILL, raw::signed(tgid), raw::signed(tid), raw::unsigned(signal)) })
         .map(|_| ())
 }
 
@@ -305,13 +313,18 @@ const SIGABRT: u32 = 6;
 #[blaze::nopanic]
 pub fn abort() -> ! {
     let abrt = SigSet::EMPTY.with(SIGABRT);
-    let me = |signal| tgkill(super::getpid(), super::sample::gettid(), signal);
-    // Each step's error is dropped on purpose: `abort` cannot return one, and the next step is
-    // the stronger form (the doc's list); `exit_group` below ends the process whatever failed.
-    _ = super::rt_sigprocmask(super::MaskHow::Unblock, abrt);
-    _ = me(SIGABRT);
-    _ = super::rt_sigaction(SIGABRT, super::Disposition::Default);
-    _ = super::rt_sigprocmask(super::MaskHow::Unblock, abrt);
-    _ = me(SIGABRT);
+    let raise_abrt = || {
+        if let Err(_errno) = super::rt_sigprocmask(super::MaskHow::Unblock, abrt) {
+            // A filter can deny this even when the signal is already unblocked.
+        }
+        if let Err(_errno) = tgkill(super::getpid(), super::sample::gettid(), SIGABRT) {
+            // A failed send needs the same escalation as a returning handler.
+        }
+    };
+    raise_abrt();
+    if let Err(_errno) = super::rt_sigaction(SIGABRT, super::Disposition::Default) {
+        // The default action may already be in force. Still attempt delivery.
+    }
+    raise_abrt();
     super::exit_group(127)
 }

@@ -31,19 +31,21 @@
 //! `main`; `PROC_PIDLISTFDS` lists the descriptors to close; a std program loads no system
 //! framework; a child's own process group is killed whole.
 
+#![forbid(unsafe_code)]
+
 #[cfg(not(unix))]
 fn main() -> Result<(), &'static str> {
     Err("fork_smoke requires the Unix test zygote")
 }
 
 #[cfg(unix)]
-use std::process::ExitCode;
+use std::{os::unix::fs::DirBuilderExt, process::ExitCode, time::Duration};
 #[cfg(unix)]
 use blaze_launch_rt::zygote::{self, Asked, Monotonic, Suite, Waits};
 #[cfg(unix)]
 use blaze_own::{Alloc, cap};
 #[cfg(unix)]
-use blaze_run::{Nanos, TestId, child::Spec, postings::FnName, zygote::How};
+use blaze_run::{Nanos, TestId, child::Spec, postings::FnName, zygote::{How, Said}};
 
 #[cfg(unix)]
 struct Smoke {
@@ -60,7 +62,7 @@ impl Suite for Smoke {
         match row {
             0 => {}
             1 => std::process::abort(),
-            _ => std::thread::sleep(std::time::Duration::from_secs(5)),
+            _ => std::thread::sleep(Duration::from_secs(5)),
         }
     }
 
@@ -85,39 +87,58 @@ impl Waits for Quiet {
 fn main() -> ExitCode {
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here and handed down.
-    let frame = blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Other).expect("the entry's frame");
-    let erased = blaze_own::Erased::new(&frame);
-    let alloc = erased.handle();
+    let frame = match blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Other) {
+        Ok(frame) => frame,
+        Err(error) => {
+            eprintln!("fork_smoke: reserving the entry frame: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let alloc = Alloc::of(&frame);
     let pid = std::process::id();
     // Canonical: `/tmp` is a link to `/private/tmp` on macOS.
     let base = if cfg!(target_os = "macos") { "/private/tmp" } else { "/tmp" };
-    let suite = Smoke { temps: [0, 1, 2].map(|row| format!("{base}/blaze-fork-smoke-{pid}-{row}")) };
-    let asked = [0u32, 1, 2].map(|row| Asked {
-        row,
-        test: TestId([row as u8; 32]),
+    // Claim a private parent before cleanup can touch a path from an earlier run.
+    let root = format!("{base}/blaze-fork-smoke-{pid}");
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&root) {
+        eprintln!("fork_smoke: creating {root}: {error}");
+        return ExitCode::FAILURE;
+    }
+    let rows = [0u8, 1, 2];
+    let suite = Smoke { temps: rows.map(|row| format!("{root}/{row}")) };
+    let asked = rows.map(|row| Asked {
+        row: u32::from(row),
+        test: TestId([row; 32]),
         budget: Nanos(1_000_000_000),
     });
     let mut expected = 0;
     let mut sink = |finished: &blaze_run::zygote::Finished<'_>| {
         let (line, fits) = match (finished.row, finished.how) {
-            (0, How::Reported(blaze_run::zygote::Said::Returned)) => ("passed".to_owned(), true),
+            (0, How::Reported(Said::Returned)) => ("passed".to_owned(), true),
             (1, How::Signal { number }) => (format!("signal {number}"), number == blaze_sys::posix::signal::SIGABRT),
             (2, How::TimedOut { after }) => (
-                format!("timed out after {:.1} s ({} return addresses)", after.0 as f64 / 1e9, finished.stacks.len()),
+                format!("timed out after {:.1} s ({} return addresses)",
+                    Duration::from_nanos(after.0).as_secs_f64(), finished.stacks.len()),
                 after.0 >= 1_000_000_000,
             ),
-            (_, how) => (format!("unexpected: {how:?}"), false),
+            (_, How::Reported(Said::Returned | Said::Panicked { .. } | Said::Refused { .. })
+                | How::Signal { .. } | How::TimedOut { .. } | How::NoReport { .. }) => {
+                (format!("unexpected: {:?}", finished.how), false)
+            }
         };
         println!("row {}: {line}", finished.row);
         expected += usize::from(fits);
     };
     let result = zygote::run(&suite, &asked, 3, &Monotonic, &mut Quiet, alloc, &mut sink);
-    for temp in &suite.temps {
-        // The children's folders; a row that never made its folder has none to remove.
-        let _ = std::fs::remove_dir_all(temp);
+    let cleanup = std::fs::remove_dir_all(&root);
+    if let Err(error) = &cleanup {
+        eprintln!("fork_smoke: removing {root}: {error}");
     }
     if let Err(error) = result {
         eprintln!("fork_smoke: {error}");
+        return ExitCode::FAILURE;
+    }
+    if cleanup.is_err() {
         return ExitCode::FAILURE;
     }
     match expected {

@@ -34,6 +34,10 @@
 //! [`LiveAtDrop::Refused`]: in a debug build (every test) a block still live at its drop panics
 //! naming the count, and [`PhaseRow::live_at_end`] counts them in every build.
 //!
+//! A bare capability vector carries no allocator lifetime. Keep the guard with the
+//! returned bytes, as in `blaze_drive::record::Encoded`. The reset diagnostic counts
+//! requested layout bytes. The record test below checks that count before and after drop.
+//!
 //! A stop or a panic drops the phase's memory too: it is a local of the loop's iteration, so an
 //! early return (`?`, the board's stop, engine_status.rs) or an unwind (rule 20) drops it, and its
 //! [`Drop`] counts the drop on the request ([`RequestMem::counts`]).
@@ -130,7 +134,7 @@ pub(crate) struct RequestMem {
     /// kernel via `Root::reset`) at each phase's end so hundreds of sequential phases reuse one
     /// virtual reservation instead of issuing `mmap` + `munmap` per phase. `RequestMem::phase`
     /// runs sequentially on the coordinator thread, so a `RefCell` avoids constructing a lock.
-    phase_spare: core::cell::RefCell<Option<Root>>,
+    phase_spare: core::cell::RefCell<Option<std::sync::Arc<Root>>>,
     /// Phases made, phases dropped (ended or not), and the bytes their drops gave back.
     made: AtomicU32,
     dropped: AtomicU32,
@@ -170,10 +174,10 @@ impl RequestMem {
         let reused = self.phase_spare.try_borrow_mut().ok().and_then(|mut slot| slot.take());
         let root = match reused {
             Some(root) => root,
-            None => Root::new(RootOpts { reserve: PHASE_RESERVE, tag: PHASE_TAG, live_at_drop: LiveAtDrop::Refused }).map_err(|error| PhaseMemError::Phase { stage, error })?,
+            None => std::sync::Arc::new(Root::new(RootOpts { reserve: PHASE_RESERVE, tag: PHASE_TAG, live_at_drop: LiveAtDrop::Refused }).map_err(|error| PhaseMemError::Phase { stage, error })?),
         };
         self.made.fetch_add(1, Ordering::AcqRel);
-        Ok(PhaseMem { request: self, stage, root: Some(root), heap_at_start: heap_now() })
+        Ok(PhaseMem { request: self, stage, root, heap_at_start: heap_now() })
     }
 
     /// Its phases' arenas made and dropped so far, and what their drops gave back.
@@ -205,15 +209,15 @@ const CHUNK_TRIM_THRESHOLD: u64 = 16 << 20;
 pub(crate) struct PhaseMem<'r> {
     request: &'r RequestMem,
     stage: Stage,
-    /// Always `Some` until `Drop` takes it to reset and return to `request.phase_spare`.
-    root: Option<Root>,
+    /// The only owner until Drop passes the reset reservation to the spare slot.
+    root: std::sync::Arc<Root>,
     /// The process heap as the phase began ([`heap_now`]).
     heap_at_start: u64,
 }
 
 impl PhaseMem<'_> {
     fn root(&self) -> &Root {
-        self.root.as_ref().unwrap_or(&self.request.root)
+        &self.root
     }
 
     /// The phase's handle that may cross threads: for what must live to the phase's END (results
@@ -264,17 +268,49 @@ impl Drop for PhaseMem<'_> {
     /// Ended, stopped or unwound: counted on the request; the root is reset (every committed page
     /// returned to the kernel) and returned to the request's single spare slot for reuse.
     fn drop(&mut self) {
-        if let Some(mut root) = self.root.take() {
+        if let Some(root) = std::sync::Arc::get_mut(&mut self.root) {
             let committed = u64::try_from(root.reset()).unwrap_or(u64::MAX);
             self.request.dropped.fetch_add(1, Ordering::AcqRel);
             self.request.returned.fetch_add(committed, Ordering::AcqRel);
-            if let Ok(mut slot) = self.request.phase_spare.try_borrow_mut()
-                && slot.is_none()
-            {
-                *slot = Some(root);
+            if let Ok(mut slot) = self.request.phase_spare.try_borrow_mut() {
+                if slot.is_none() {
+                    *slot = Some(std::sync::Arc::clone(&self.root));
+                }
             }
         }
     }
+}
+
+#[test]
+fn drive_record_buffers_return_to_the_query_root_before_phase_end() -> Result<(), PhaseMemError> {
+    use blaze_drive::{Locate, Name, Part, record};
+    use blaze_ids::ContentId;
+
+    let request = RequestMem::new()?;
+    let phase = request.phase(Stage::Units)?;
+    let alloc = phase.alloc();
+    let name = Name::units();
+    let member = Name::manifest(b"Cargo.toml");
+    let source = ContentId([1; 32]);
+    let out = ContentId([2; 32]);
+    let parts = [Part { name: member, locate: Locate::Source(source), place: 0 }];
+    let listed = record::Listed { parts: &parts, paths: &[], findings: &[] };
+    let reads = [(member, source)];
+    // Both a single listed member (130 + 70) and a single read (130 + 65)
+    // round up to the reported 208 bytes. Each temporary ends at its call.
+    let check = |bytes: &[u8]| {
+        assert_eq!(bytes.len(), 208);
+        let used = phase.root().used();
+        assert_eq!((used.live_blocks, used.live_bytes), (1, 208));
+    };
+    check(&record::write_listed_head(name, source, out, &[], &listed, 0, alloc));
+    check(&record::write_plain_head(name, source, out, &reads, 0, alloc));
+    check(&record::write_listed(name, source, out, &[], &listed, &[], alloc));
+    check(&record::write_plain(name, source, out, &reads, &[], alloc));
+    let used = phase.root().used();
+    assert_eq!((used.live_blocks, used.live_bytes), (0, 0));
+    assert_eq!(phase.end().live_at_end, 0);
+    Ok(())
 }
 
 /// Bytes as a signed count, saturated.
@@ -406,13 +442,17 @@ pub(crate) fn with_planted_leak<R>(stage: Stage, bytes: usize, run: impl FnOnce(
 /// the command was handed, written (so counted and resident). `None` when none is planted, or
 /// the heap refused them (the test then sees no leak and fails naming it).
 #[cfg(test)]
-pub(crate) fn planted_leak(stage: Stage, heap: &'static blaze_own::Heap) -> Option<blaze_own::Vec<u8, Alloc<'static>>> {
+pub(crate) fn planted_leak(stage: Stage, heap: &'static blaze_own::Heap) -> Option<crate::guarded::Scratch<'static, u8>> {
     let (planted, bytes) = LEAK.with(core::cell::Cell::get)?;
     if planted != stage {
         return None;
     }
-    let mut kept = blaze_own::Vec::new_in(heap.alloc());
-    kept.try_reserve_exact(bytes).ok()?;
-    kept.resize(bytes, 1u8);
-    Some(kept)
+    with alloc = heap.alloc() {
+        let mut kept = crate::guarded::Scratch::new();
+        if kept.try_reserve_exact(bytes).is_err() {
+            return None;
+        }
+        kept.resize(bytes, 1u8);
+        Some(kept)
+    }
 }

@@ -80,7 +80,10 @@ pub enum Recipe {
 /// A flecs opaque type's `serialize` (`ecs_meta_serialize_t`: the serializer, then the value), always [`serialize`]`::<T>`.
 pub type Serialize = unsafe extern "C" fn(ser: *const c_void, src: *const c_void) -> c_int;
 
-/// How an opaque type reads. Each accessor takes a pointer to a live value of the type.
+/// How an opaque type reads. Each accessor takes an aligned non-null pointer
+/// to a live, shared value of its exact source type, including for ZSTs.
+/// Pointers into that value expire with the borrow. Keep it immutable through
+/// all output callbacks and traversal of any returned elements.
 #[derive(Debug)]
 pub enum Form {
     /// Words, handed to `out` (flecs's `string`).
@@ -112,6 +115,8 @@ pub type SerializeRecipe = unsafe fn(ser: *const c_void, recipe: &'static Recipe
 static SERIALIZER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Make `f` the serializer [`serialize`] hands every opaque value to.
+/// The host must finish registration before dispatch and keep the defining
+/// image mapped while any dispatch can use this callback.
 pub fn set_serializer(f: SerializeRecipe) {
     SERIALIZER.store(f as *mut (), Ordering::Release);
 }
@@ -119,15 +124,21 @@ pub fn set_serializer(f: SerializeRecipe) {
 /// The flecs `serialize` of opaque type `T`: flecs calls it with no context, so each type has its own, which names its recipe.
 ///
 /// # Safety
-/// `ser` is a live flecs serializer and `src` a live value of `T`.
+/// `ser` is an exclusive live flecs serializer and `src` a shared live `T`
+/// matching its recipe for the entire call. The caller must control registration
+/// and ensure the installed function accepts these arguments and stays loaded.
+/// The non-unwinding C ABI aborts if the callback panics in this no_std crate.
 pub unsafe extern "C" fn serialize<T: Layout>(ser: *const c_void, src: *const c_void) -> c_int {
     let f = SERIALIZER.load(Ordering::Acquire);
-    if f.is_null() {
+    if f.is_null() || ser.is_null() || src.is_null() || !src.cast::<T>().is_aligned() {
         return -1;
     }
-    // SAFETY: only `set_serializer` stores here, a `SerializeRecipe`.
+    // SAFETY: every non-null value is a SerializeRecipe cast directly to a
+    // pointer by set_serializer. The atomic preserves its provenance and the
+    // caller pins its image. The transmute requires equal pointer sizes.
     let f: SerializeRecipe = unsafe { core::mem::transmute::<*mut (), SerializeRecipe>(f) };
-    // SAFETY: the caller's contract.
+    // SAFETY: the caller guarantees registration, matching live T and recipe,
+    // and exclusive access to the serializer through callback completion.
     unsafe { f(ser, T::RECIPE, src) }
 }
 
@@ -192,11 +203,50 @@ const fn feed(mut h: Wyhash, r: &Recipe) -> Wyhash {
     }
 }
 
+/// Evidence that T's recipe can be used for typed reflection. Invariance
+/// prevents substituting a different type by subtyping a function pointer.
+#[doc(hidden)]
+pub struct Proof<T>(core::marker::PhantomData<fn(T) -> T>);
+
+impl<T: Layout> Proof<T> {
+    /// # Safety
+    /// T::RECIPE must describe T exactly. All exposed fields must be in bounds,
+    /// aligned, initialized and recursively proven. Scalar writes through a
+    /// mutable borrow must preserve validity and type invariants. Str must
+    /// denote the consuming runtime's owned string type, never a raw pointer.
+    /// Nonempty enum storage must consist solely of its native integer tag.
+    /// Opaque readers must accept a
+    /// shared T and return only valid views for the duration of that borrow.
+    /// This never licenses reading padding or overwriting opaque storage.
+    pub unsafe fn new() -> Self {
+        Self(core::marker::PhantomData)
+    }
+
+    /// Carry one externally proven type through nested container recipes.
+    pub fn prove<U: Layout>(&self) -> Option<Proof<U>> {
+        if core::any::TypeId::of::<T>() == core::any::TypeId::of::<U>() {
+            // Both types are static and identical, so this proof covers U.
+            Some(Proof(core::marker::PhantomData))
+        } else {
+            U::proof_with(self)
+        }
+    }
+}
+
 /// A type that may appear as a component or a component field. Implemented for the scalars, arrays, and by
 /// [`component!`](crate::component) / [`layout_enum!`](crate::layout_enum) for user types. Never implement by hand for a type
 /// whose layout you did not check: the recipe is what the hash covers.
 pub trait Layout: 'static {
     const RECIPE: &'static Recipe;
+    /// A safe manual implementation supplies metadata only by default.
+    #[doc(hidden)]
+    fn proof() -> Option<Proof<Self>> where Self: Sized {
+        None
+    }
+    #[doc(hidden)]
+    fn proof_with<S: Layout>(_special: &Proof<S>) -> Option<Proof<Self>> where Self: Sized {
+        Self::proof()
+    }
     const HASH: u64 = Self::RECIPE.hash();
     /// Migration chain (oldest first, ending at this type); empty for a type declared without `chain:`. Carried here, not on `Component`, so an
     /// api crate's `ApiType` (which only knows `Layout`) hands it to the module manifest.
@@ -206,6 +256,9 @@ pub trait Layout: 'static {
 macro_rules! prim {
     ($($t:ty => $k:ident),*) => { $(
         impl Layout for $t {
+            fn proof() -> Option<Proof<Self>> {
+                Some(Proof(core::marker::PhantomData))
+            }
             const RECIPE: &'static Recipe = &Recipe::Prim { name: stringify!($t), kind: Prim::$k, size: size_of::<$t>(), align: align_of::<$t>() };
         }
     )* };
@@ -213,6 +266,10 @@ macro_rules! prim {
 prim!(bool => Bool, u8 => U8, u16 => U16, u32 => U32, u64 => U64, i8 => I8, i16 => I16, i32 => I32, i64 => I64, f32 => F32, f64 => F64);
 
 impl<T: Layout, const N: usize> Layout for [T; N] {
+    fn proof_with<S: Layout>(special: &Proof<S>) -> Option<Proof<Self>> {
+        special.prove::<T>()?;
+        Some(Proof(core::marker::PhantomData))
+    }
     const RECIPE: &'static Recipe = &Recipe::Array { len: N, elem: T::RECIPE, size: size_of::<Self>(), align: align_of::<Self>() };
 }
 
@@ -220,19 +277,19 @@ impl<T: Layout, const N: usize> Layout for [T; N] {
 pub const fn raw_name(s: &'static str) -> &'static str {
     let b = s.as_bytes();
     if b.len() > 2 && b[0] == b'r' && b[1] == b'#' {
-        // SAFETY: dropping an ASCII two-byte prefix of a valid UTF-8 string leaves valid UTF-8.
-        unsafe { ::core::str::from_utf8_unchecked(b.split_at(2).1) }
+        s.split_at(2).1
     } else {
         s
     }
 }
 
 /// Sum of the sizes of a struct's fields: equal to the struct size iff there is no implicit padding.
+/// Overflow saturates to `usize::MAX`, larger than any valid Rust struct.
 pub const fn fields_size(fields: &[Field]) -> usize {
-    let mut s = 0;
+    let mut s = 0usize;
     let mut i = 0;
     while i < fields.len() {
-        s += fields[i].ty.size();
+        s = s.saturating_add(fields[i].ty.size());
         i += 1;
     }
     s
@@ -244,7 +301,12 @@ pub const fn fields_size(fields: &[Field]) -> usize {
 pub struct Entity(pub u64);
 
 impl Layout for Entity {
-    const RECIPE: &'static Recipe = &Recipe::Enum { kind: EnumKind::Entity, consts: &[], tag: <u64 as Layout>::RECIPE, size: 8, align: 8 };
+    fn proof() -> Option<Proof<Self>> {
+        Some(Proof(core::marker::PhantomData))
+    }
+    const RECIPE: &'static Recipe = &Recipe::Enum {
+        kind: EnumKind::Entity, consts: &[], tag: <u64 as Layout>::RECIPE, size: size_of::<Self>(), align: align_of::<Self>(),
+    };
 }
 
 // den: the types den-native's host-owned components hold. Each is an opaque type (reflection reads it and never writes it)
@@ -252,18 +314,34 @@ impl Layout for Entity {
 // holding it, and the hash is the one these types had before they were reflected.
 
 impl Layout for usize {
+    fn proof() -> Option<Proof<Self>> {
+        Some(Proof(core::marker::PhantomData))
+    }
     const RECIPE: &'static Recipe = &Recipe::Prim {
         name: "usize",
-        kind: if size_of::<usize>() == 8 { Prim::U64 } else { Prim::U32 },
+        kind: match size_of::<usize>() {
+            2 => Prim::U16,
+            4 => Prim::U32,
+            8 => Prim::U64,
+            _ => panic!("unsupported usize width"),
+        },
         size: size_of::<usize>(),
         align: align_of::<usize>(),
     };
 }
 
 impl Layout for isize {
+    fn proof() -> Option<Proof<Self>> {
+        Some(Proof(core::marker::PhantomData))
+    }
     const RECIPE: &'static Recipe = &Recipe::Prim {
         name: "isize",
-        kind: if size_of::<isize>() == 8 { Prim::I64 } else { Prim::I32 },
+        kind: match size_of::<isize>() {
+            2 => Prim::I16,
+            4 => Prim::I32,
+            8 => Prim::I64,
+            _ => panic!("unsupported isize width"),
+        },
         size: size_of::<isize>(),
         align: align_of::<isize>(),
     };
@@ -271,6 +349,9 @@ impl Layout for isize {
 
 /// Read as a one-character string: a script writing an arbitrary `u32` could make an invalid `char`, so it is never written.
 impl Layout for char {
+    fn proof() -> Option<Proof<Self>> {
+        Some(Proof(core::marker::PhantomData))
+    }
     const RECIPE: &'static Recipe = &Recipe::Opaque {
         shape: &Recipe::Prim { name: "char", kind: Prim::Ptr, size: 4, align: 4 },
         form: Form::Text { get: char_text },
@@ -279,13 +360,16 @@ impl Layout for char {
 }
 
 unsafe fn char_text(src: *const u8, out: &mut dyn FnMut(&str) -> c_int) -> c_int {
-    // SAFETY: the caller's contract: a live `char`.
+    // SAFETY: Form supplies an aligned initialized char, copied before output.
     let c = unsafe { *src.cast::<char>() };
     out(c.encode_utf8(&mut [0; 4]))
 }
 
 /// Heap data on the process allocator, which every image shares; only the host registers a component holding it.
 impl Layout for alloc::string::String {
+    fn proof() -> Option<Proof<Self>> {
+        Some(Proof(core::marker::PhantomData))
+    }
     const RECIPE: &'static Recipe = &Recipe::Opaque {
         shape: &Recipe::Prim {
             name: "String",
@@ -299,11 +383,15 @@ impl Layout for alloc::string::String {
 }
 
 unsafe fn string_text(src: *const u8, out: &mut dyn FnMut(&str) -> c_int) -> c_int {
-    // SAFETY: the caller's contract: a live `String`.
+    // SAFETY: Form keeps the aligned String shared through the output call.
     out(unsafe { &*src.cast::<alloc::string::String>() })
 }
 
 impl<T: Layout> Layout for alloc::vec::Vec<T> {
+    fn proof_with<S: Layout>(special: &Proof<S>) -> Option<Proof<Self>> {
+        special.prove::<T>()?;
+        Some(Proof(core::marker::PhantomData))
+    }
     const RECIPE: &'static Recipe = &Recipe::Opaque {
         shape: &Recipe::Struct {
             fields: &[Field { name: "Vec", offset: 0, ty: &Recipe::Array { len: 0, elem: T::RECIPE, size: 0, align: 1 } }],
@@ -316,12 +404,18 @@ impl<T: Layout> Layout for alloc::vec::Vec<T> {
 }
 
 unsafe fn vec_items<T>(src: *const u8) -> (*const u8, usize) {
-    // SAFETY: the caller's contract: a live `Vec<T>`.
+    // SAFETY: Form keeps the aligned Vec<T> shared through element traversal.
+    // as_ptr preserves its provenance and alignment even for empty or ZST runs.
     let v = unsafe { &*src.cast::<alloc::vec::Vec<T>>() };
     (v.as_ptr().cast(), v.len())
 }
 
 impl<A: Layout, B: Layout> Layout for (A, B) {
+    fn proof_with<S: Layout>(special: &Proof<S>) -> Option<Proof<Self>> {
+        special.prove::<A>()?;
+        special.prove::<B>()?;
+        Some(Proof(core::marker::PhantomData))
+    }
     const RECIPE: &'static Recipe = &Recipe::Struct {
         fields: &[
             Field { name: "0", offset: core::mem::offset_of!(Self, 0), ty: A::RECIPE },
@@ -333,6 +427,10 @@ impl<A: Layout, B: Layout> Layout for (A, B) {
 }
 
 impl<T: Layout> Layout for Option<T> {
+    fn proof_with<S: Layout>(special: &Proof<S>) -> Option<Proof<Self>> {
+        special.prove::<T>()?;
+        Some(Proof(core::marker::PhantomData))
+    }
     const RECIPE: &'static Recipe = &Recipe::Opaque {
         shape: &Recipe::Struct {
             fields: &[Field { name: "Option", offset: 0, ty: &Recipe::Array { len: 0, elem: T::RECIPE, size: 0, align: 1 } }],
@@ -345,6 +443,7 @@ impl<T: Layout> Layout for Option<T> {
 }
 
 unsafe fn option_value<T>(src: *const u8) -> *const u8 {
-    // SAFETY: the caller's contract: a live `Option<T>`.
+    // SAFETY: Form keeps the aligned Option<T> shared while a Some payload
+    // is borrowed. as_ref handles the discriminant and niche layout.
     unsafe { &*src.cast::<Option<T>>() }.as_ref().map_or(core::ptr::null(), |v| core::ptr::from_ref(v).cast())
 }

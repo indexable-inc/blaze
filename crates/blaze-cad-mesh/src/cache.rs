@@ -21,10 +21,11 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure};
 
+use crate::{item, slot};
 use crate::ids::{VertexPair, VertexId};
-use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
+use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::vecs::{V, adjacency, at, filled, len32, push};
 
 #[blaze::args]
@@ -67,32 +68,36 @@ pub(crate) fn tipsify<'s>(view: &MeshView<'_>, k: u32, s: Alloc<'s>) -> Result<V
     let n = view.vertex_count();
     let adj = adjacency(tris, n, s)?;
     let mut live = filled(at(n), 0u32, s)?;
-    for v in 0..n {
-        live[at(v)] = len32(adj.of(v).len());
+    for (v, count) in (0..n).zip(live.as_mut_slice().iter_mut()) {
+        *count = len32(adj.of(v).len());
     }
     let mut stamp = filled(at(n), 0u64, s)?;
     let mut emitted = filled(tris.len(), false, s)?;
-    let mut dead_end: V<'_, u32> = Vec::try_with_capacity_in(tris.len() * 3, s)?;
-    let mut touched: V<'_, u32> = Vec::new_in(s);
-    let mut order: V<'s, u32> = Vec::try_with_capacity_in(tris.len(), s)?;
+    let mut dead_end: V<'_, u32> = V::try_with_capacity_in(adj.tris.len(), s)?;
+    let mut touched: V<'_, u32> = V::new_in(s);
+    let mut order: V<'s, u32> = V::try_with_capacity_in(tris.len(), s)?;
     let k64 = u64::from(k);
     let mut time = k64 + 1;
     let mut cursor = 0u32;
-    let mut fan = if n == 0 { NONE } else { 0 };
-    while fan != NONE {
+    let mut fan = 0;
+    // Each fan exhausts one vertex. Only vertices with live triangles can be chosen next.
+    for _ in 0..n {
         touched.clear();
         for &t in adj.of(fan) {
-            if emitted[at(t)] {
+            let seen = slot(emitted.as_mut_slice(), at(t))?;
+            if *seen {
                 continue;
             }
-            emitted[at(t)] = true;
+            *seen = true;
             push(&mut order, t)?;
-            for &v in &tris[at(t)] {
+            for v in item(tris, at(t))? {
                 push(&mut dead_end, v)?;
                 push(&mut touched, v)?;
-                live[at(v)] -= 1;
-                if time - stamp[at(v)] > k64 {
-                    stamp[at(v)] = time;
+                // This corner was counted once by adjacency and is emitted once.
+                *slot(live.as_mut_slice(), at(v))? -= 1;
+                let last = slot(stamp.as_mut_slice(), at(v))?;
+                if time - *last > k64 {
+                    *last = time;
                     time += 1;
                 }
             }
@@ -100,12 +105,13 @@ pub(crate) fn tipsify<'s>(view: &MeshView<'_>, k: u32, s: Alloc<'s>) -> Result<V
         // The next fanning vertex among those just touched.
         let mut best = NONE;
         let mut best_priority = 0u64;
-        for &v in touched.iter() {
-            if live[at(v)] == 0 {
+        for &v in touched.as_slice().iter() {
+            let remaining = item(live.as_slice(), at(v))?;
+            if remaining == 0 {
                 continue;
             }
-            let age = time - stamp[at(v)];
-            let priority = if age + 2 * u64::from(live[at(v)]) <= k64 { age } else { 0 };
+            let age = time - item(stamp.as_slice(), at(v))?;
+            let priority = if age + 2 * u64::from(remaining) <= k64 { age } else { 0 };
             if best == NONE || priority > best_priority {
                 best = v;
                 best_priority = priority;
@@ -113,19 +119,22 @@ pub(crate) fn tipsify<'s>(view: &MeshView<'_>, k: u32, s: Alloc<'s>) -> Result<V
         }
         if best == NONE {
             while let Some(v) = dead_end.pop() {
-                if live[at(v)] > 0 {
+                if item(live.as_slice(), at(v))? > 0 {
                     best = v;
                     break;
                 }
             }
         }
         if best == NONE {
-            while cursor < n && live[at(cursor)] == 0 {
+            while cursor < n && item(live.as_slice(), at(cursor))? == 0 {
                 cursor += 1;
             }
             if cursor < n {
                 best = cursor;
             }
+        }
+        if best == NONE {
+            break;
         }
         fan = best;
     }
@@ -138,14 +147,14 @@ pub fn optimize_vertex_cache<'a>(view: &MeshView<'_>, opts: CacheOpts<'a, '_>) -
         return Err(CacheError::ZeroCache);
     }
     let order = tipsify(view, opts.cache_size, opts.scratch)?;
-    let mut out: MeshVecs<'a> = crate::mesh::vecs_of(view, opts.alloc)?;
-    out.triangles.clear();
-    out.parts.clear();
-    out.roles.clear();
-    for &t in order.iter() {
-        push(&mut out.triangles, view.triangles()[at(t)])?;
-        push(&mut out.parts, view.parts()[at(t)])?;
-        push(&mut out.roles, view.roles()[at(t)])?;
+    let mut out: MeshVecs<'a> = MeshVecs::copy_from(view.columns(), opts.alloc)?;
+    out.data.triangles.clear();
+    out.data.parts.clear();
+    out.data.roles.clear();
+    for &t in order.as_slice().iter() {
+        crate::vecs::append(out.alloc, &mut out.data.triangles, item(view.triangles(), at(t))?)?;
+        crate::vecs::append(out.alloc, &mut out.data.parts, item(view.parts(), at(t))?)?;
+        crate::vecs::append(out.alloc, &mut out.data.roles, item(view.roles(), at(t))?)?;
     }
     built(out).map_err(CacheError::Built)
 }
@@ -155,27 +164,30 @@ pub fn optimize_vertex_fetch<'a>(view: &MeshView<'_>, opts: FetchOpts<'a, '_>) -
     let s = opts.scratch;
     let n = view.vertex_count();
     let mut new_index = filled(at(n), NONE, s)?;
-    let mut old_of: V<'_, u32> = Vec::try_with_capacity_in(at(n), s)?;
+    let mut old_of: V<'_, u32> = V::try_with_capacity_in(at(n), s)?;
     // Append unreferenced vertices in their original order after first-use order.
     for v in view.triangles().iter().flatten().copied().chain(0..n) {
-        if new_index[at(v)] == NONE {
-            new_index[at(v)] = len32(old_of.len());
+        let index = slot(new_index.as_mut_slice(), at(v))?;
+        if *index == NONE {
+            *index = len32(old_of.len());
             push(&mut old_of, v)?;
         }
     }
-    let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
-    for &v in old_of.iter() {
+    let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
+    for &v in old_of.as_slice().iter() {
         out.copy_vertex(view, VertexId(v))?;
     }
     for tri in view.triangles() {
-        push(&mut out.triangles, [new_index[at(tri[0])], new_index[at(tri[1])], new_index[at(tri[2])]])?;
+        crate::vecs::append(out.alloc, &mut out.data.triangles, crate::vecs::rows3(new_index.as_slice(), *tri)?)?;
     }
-    crate::vecs::extend(&mut out.parts, view.parts())?;
-    crate::vecs::extend(&mut out.roles, view.roles())?;
+    with alloc = out.alloc { out.data.parts.try_extend_from_slice(view.parts()) }?;
+    with alloc = out.alloc { out.data.roles.try_extend_from_slice(view.roles()) }?;
     for edge in view.creases() {
-        push(&mut out.creases, VertexPair::new(VertexId(new_index[edge.lo().index()]), VertexId(new_index[edge.hi().index()])))?;
+        let lo = VertexId(item(new_index.as_slice(), edge.lo().index())?);
+        let hi = VertexId(item(new_index.as_slice(), edge.hi().index())?);
+        crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(lo, hi))?;
     }
-    out.creases.sort_unstable();
+    out.data.creases.sort_unstable();
     built(out).map_err(CacheError::Built)
 }
 
@@ -185,20 +197,21 @@ pub fn acmr(view: &MeshView<'_>, opts: AcmrOpts<'_>) -> Result<f64, CacheError> 
     if opts.cache_size == 0 {
         return Err(CacheError::ZeroCache);
     }
-    let k = u64::from(opts.cache_size);
+    let k = opts.cache_size;
     // `stamp[v]` is the miss count when `v` last missed, plus one (zero: never cached).
-    let mut stamp = filled(at(view.vertex_count()), 0u64, opts.scratch)?;
-    let mut misses = 0u64;
+    // MeshView bounds the total corner count (and hence misses) by u32::MAX.
+    let mut stamp = filled(at(view.vertex_count()), 0u32, opts.scratch)?;
+    let mut misses = 0u32;
     for tri in view.triangles() {
         for &v in tri {
-            let s = stamp[at(v)];
+            let s = slot(stamp.as_mut_slice(), at(v))?;
             // In the cache: among the last `k` misses, `s > misses - k`.
-            if s == 0 || misses - s >= k {
+            if *s == 0 || misses - *s >= k {
                 misses += 1;
-                stamp[at(v)] = misses;
+                *s = misses;
             }
         }
     }
     let t = view.triangle_count();
-    Ok(if t == 0 { 0.0 } else { misses as f64 / f64::from(t) })
+    Ok(if t == 0 { 0.0 } else { f64::from(misses) / f64::from(t) })
 }

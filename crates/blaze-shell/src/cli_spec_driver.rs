@@ -5,12 +5,11 @@
 use core::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use blaze_cli_spec::codec::{decode_cache_in, encode_cache_in};
@@ -20,7 +19,9 @@ use blaze_cli_spec::man_parser::{
 };
 use blaze_cli_spec::manual::manual_spec_in;
 use blaze_cli_spec::{CliSpec, SpecSource, is_unsafe_to_exec_help};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith};
+use crate::prompt::read_text_limited;
+use crate::{CaptureLimit, capture_command};
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
@@ -39,14 +40,11 @@ struct CacheKey {
 struct EncodedRecord {
     bin_mtime: u128,
     bin_len: u64,
-    rev: u64,
     encoded: Arc<str>,
 }
 
 struct LocalDecoded {
-    bin_mtime: u128,
-    bin_len: u64,
-    rev: u64,
+    encoded: Arc<str>,
     spec: Rc<CliSpec<'static>>,
 }
 
@@ -57,16 +55,32 @@ type ManSummaryKey = (String, Option<String>);
 static MAN_SUMMARY_CACHE: OnceLock<Mutex<HashMap<ManSummaryKey, Option<String>>>> = OnceLock::new();
 static MAN_SUMMARY_IN_FLIGHT: OnceLock<Mutex<HashSet<ManSummaryKey>>> = OnceLock::new();
 
+// Move the reservation into the closure so a failed spawn releases it too.
+struct InFlightGuard<K: Eq + core::hash::Hash + 'static> {
+    set: &'static Mutex<HashSet<K>>,
+    key: K,
+}
+
+impl<K: Eq + core::hash::Hash + 'static> Drop for InFlightGuard<K> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.key);
+    }
+}
+
 const MAX_CONCURRENT_MAN_SUMMARY_PROBES: usize = 3;
 const MAX_CACHED_MAN_SUMMARIES: usize = 512;
 const MAN_SUMMARY_TIMEOUT: Duration = Duration::from_secs(2);
-/// Read at most 64 KiB from `man` stdout so large pages (e.g. `git-log` ~156 KiB) never fill the
-/// OS pipe buffer and deadlock while still capturing far past the leading `NAME` section.
+/// Keep the first 64 KiB of the page for its leading `NAME` section while draining the rest.
 const MAN_SUMMARY_MAX_BYTES: usize = 64 * 1024;
+const MAX_SPEC_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 fn probe_names<'a>(cmd: &'a str, subcmd: Option<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
     let base = Path::new(cmd).file_name().and_then(|s| s.to_str()).unwrap_or(cmd);
-    if base.is_empty() || base.contains('/') || base.starts_with('.') || base.len() > 64 {
+    // Both the full-spec and summary probes may pass this name to man.
+    // A topic must be a single command name, never a command-line option.
+    if base.is_empty() || base.starts_with('.') || base.starts_with('-') || base.len() > 64
+        || !base.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+    {
         return None;
     }
     let sub = subcmd.filter(|s| {
@@ -104,17 +118,16 @@ pub fn lookup_nonblocking(
     let (bin_mtime, bin_len) = resolved.as_deref().and_then(file_stamp).unwrap_or((0, 0));
 
     let shared = SHARED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let shared_hit = shared.lock().ok().and_then(|g| {
-        g.get(&key)
+    let matching = |records: &HashMap<CacheKey, EncodedRecord>| {
+        records.get(&key)
             .filter(|e| e.bin_mtime == bin_mtime && e.bin_len == bin_len)
-            .map(|e| (e.rev, Arc::clone(&e.encoded)))
-    });
-
-    if let Some((rev, encoded)) = shared_hit {
+            .map(|e| Arc::clone(&e.encoded))
+    };
+    let decode = |encoded: Arc<str>| {
         if let Some(hit) = LOCAL_CACHE.with(|c| {
             c.borrow()
                 .get(&key)
-                .filter(|e| e.bin_mtime == bin_mtime && e.bin_len == bin_len && e.rev == rev)
+                .filter(|e| Arc::ptr_eq(&e.encoded, &encoded))
                 .map(|e| Rc::clone(&e.spec))
         }) {
             return if hit.is_empty() { None } else { Some(hit) };
@@ -125,20 +138,22 @@ pub fn lookup_nonblocking(
         let rc = Rc::new(decoded);
         LOCAL_CACHE.with(|c| {
             let mut m = c.borrow_mut();
-            if m.len() > 128 {
+            if m.len() >= 128 {
                 m.clear();
             }
             m.insert(
-                key,
+                key.clone(),
                 LocalDecoded {
-                    bin_mtime,
-                    bin_len,
-                    rev,
+                    encoded,
                     spec: Rc::clone(&rc),
                 },
             );
         });
-        return if rc.is_empty() { None } else { Some(rc) };
+        if rc.is_empty() { None } else { Some(rc) }
+    };
+    let shared_hit = matching(&shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    if let Some(encoded) = shared_hit {
+        return decode(encoded);
     }
 
     // 1. Assemble instant zero-subprocess base spec: manual + disk cache + fish completion.
@@ -150,47 +165,24 @@ pub fn lookup_nonblocking(
     if let Some(disk_spec) = load_disk_cache(home, base_cmd, clean_sub, bin_mtime, bin_len, alloc) {
         base.merge_from(&disk_spec, alloc);
         already_probed = true;
-    } else if clean_sub.is_none()
-        && let Some(fish) = load_fish_file(base_cmd, home, alloc)
-    {
-        base.merge_from(&fish, alloc);
+    } else if clean_sub.is_none() {
+        if let Some(fish) = load_fish_file(base_cmd, home, alloc) {
+            base.merge_from(&fish, alloc);
+        }
     }
 
     let encoded: Arc<str> = encode_cache_in(&base, bin_mtime, bin_len, alloc).as_str().into();
-    let cur_rev = REVISION.load(Ordering::Relaxed);
-    if let Ok(mut guard) = shared.lock() {
-        if guard.len() > 256 {
-            guard.clear();
-        }
-        guard.insert(
-            key.clone(),
-            EncodedRecord {
-                bin_mtime,
-                bin_len,
-                rev: cur_rev,
-                encoded,
-            },
-        );
-    }
     let rc = Rc::new(base);
-    LOCAL_CACHE.with(|c| {
-        let mut m = c.borrow_mut();
-        if m.len() > 128 {
-            m.clear();
-        }
-        m.insert(
-            key.clone(),
-            LocalDecoded {
-                bin_mtime,
-                bin_len,
-                rev: cur_rev,
-                spec: Rc::clone(&rc),
-            },
-        );
-    });
+    // A concurrent lookup can finish while we read disk. Serialize publication with
+    // the worker so the provisional entry cannot overwrite a completed probe.
+    let mut records = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hit) = matching(&records) {
+        drop(records);
+        return decode(hit);
+    }
 
     // 2. If not yet dynamically probed and binary exists on `$PATH`, spawn bounded background probe.
-    if !already_probed && let Some(bin_path) = resolved {
+    if let Some(bin_path) = resolved.filter(|_| !already_probed) {
         let inflight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let should_spawn = inflight
             .lock()
@@ -208,8 +200,8 @@ pub fn lookup_nonblocking(
             let cmd_owned = base_cmd.to_owned();
             let sub_owned = clean_sub.map(str::to_owned);
             let home_owned = home.map(str::to_owned);
-            let key_bg = key;
-            let _ = std::thread::Builder::new()
+            let guard = InFlightGuard { set: inflight, key: key.clone() };
+            if let Err(error) = std::thread::Builder::new()
                 .name(format!("cli-spec-{cmd_owned}"))
                 .spawn(move || {
                     let alloc = Alloc::global();
@@ -228,40 +220,50 @@ pub fn lookup_nonblocking(
                     }
                     let mut merged = manual_spec_in(&cmd_owned, sub_owned.as_deref(), alloc)
                         .unwrap_or_else(|| CliSpec::empty_in(&cmd_owned, SpecSource::Help, alloc));
-                    if sub_owned.is_none()
-                        && let Some(fish) =
-                            load_fish_file(&cmd_owned, home_owned.as_deref(), alloc)
-                    {
-                        merged.merge_from(&fish, alloc);
+                    if sub_owned.is_none() {
+                        if let Some(fish) = load_fish_file(&cmd_owned, home_owned.as_deref(), alloc) {
+                            merged.merge_from(&fish, alloc);
+                        }
                     }
                     if let Some(pspec) = probed {
                         merged.merge_from(&pspec, alloc);
                     }
                     let encoded: Arc<str> =
                         encode_cache_in(&merged, bin_mtime, bin_len, alloc).as_str().into();
-                    let next_rev = REVISION.fetch_add(1, Ordering::Release) + 1;
-                    if let Some(c) = SHARED_CACHE.get()
-                        && let Ok(mut g) = c.lock()
-                    {
+                    if let Ok(mut g) = shared.lock() {
                         g.insert(
-                            key_bg.clone(),
+                            guard.key.clone(),
                             EncodedRecord {
                                 bin_mtime,
                                 bin_len,
-                                rev: next_rev,
                                 encoded,
                             },
                         );
+                        REVISION.fetch_add(1, Ordering::Release);
                     }
-                    if let Some(f) = IN_FLIGHT.get()
-                        && let Ok(mut s) = f.lock()
-                    {
-                        s.remove(&key_bg);
-                    }
-                });
+                })
+            {
+                eprintln!("blaze-shell: starting CLI spec probe for {base_cmd} failed: {error}");
+                return if rc.is_empty() { None } else { Some(rc) };
+            }
+        } else {
+            // Leave the key eligible for retry when a slot becomes available.
+            return if rc.is_empty() { None } else { Some(rc) };
         }
     }
 
+    if records.len() >= 256 {
+        records.clear();
+    }
+    records.insert(key.clone(), EncodedRecord { bin_mtime, bin_len, encoded: Arc::clone(&encoded) });
+    drop(records);
+    LOCAL_CACHE.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= 128 {
+            m.clear();
+        }
+        m.insert(key, LocalDecoded { encoded, spec: Rc::clone(&rc) });
+    });
     if rc.is_empty() { None } else { Some(rc) }
 }
 
@@ -274,21 +276,13 @@ pub fn lookup_nonblocking(
 ///   parses stdout via [`parse_man_summary_in`], caches the result, and bumps [`spec_revision`].
 pub fn lookup_man_summary_nonblocking(cmd: &str, subcmd: Option<&str>) -> Option<String> {
     let (base_cmd, clean_sub) = probe_names(cmd, subcmd)?;
-    if base_cmd.starts_with('-')
-        || !base_cmd
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '+')
-    {
-        return None;
-    }
-
     let key: ManSummaryKey = (base_cmd.to_owned(), clean_sub.map(str::to_owned));
 
     let cache = MAN_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(&key)
-    {
-        return cached.clone();
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
     }
 
     let in_flight = MAN_SUMMARY_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
@@ -305,27 +299,12 @@ pub fn lookup_man_summary_nonblocking(cmd: &str, subcmd: Option<&str>) -> Option
         .unwrap_or(false);
 
     if should_spawn {
-        let key_bg = key;
-        let thread_name = format!("man-summary-{}", key_bg.0);
+        let thread_name = format!("man-summary-{}", key.0);
+        let guard = InFlightGuard { set: in_flight, key };
         let spawned = std::thread::Builder::new().name(thread_name).spawn(move || {
-            struct InFlightGuard {
-                key: ManSummaryKey,
-            }
-            impl Drop for InFlightGuard {
-                fn drop(&mut self) {
-                    if let Some(set) = MAN_SUMMARY_IN_FLIGHT.get()
-                        && let Ok(mut guard) = set.lock()
-                    {
-                        guard.remove(&self.key);
-                    }
-                }
-            }
-            let guard = InFlightGuard { key: key_bg };
-
             let (summary, base_summary) =
                 probe_man_summary(&guard.key.0, guard.key.1.as_deref(), MAN_SUMMARY_TIMEOUT);
 
-            let cache = MAN_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
             if let Ok(mut map) = cache.lock() {
                 if map.len() >= MAX_CACHED_MAN_SUMMARIES {
                     map.clear();
@@ -339,11 +318,8 @@ pub fn lookup_man_summary_nonblocking(cmd: &str, subcmd: Option<&str>) -> Option
             REVISION.fetch_add(1, Ordering::Release);
         });
 
-        if spawned.is_err()
-            && let Some(set) = MAN_SUMMARY_IN_FLIGHT.get()
-            && let Ok(mut guard) = set.lock()
-        {
-            guard.remove(&(base_cmd.to_owned(), clean_sub.map(str::to_owned)));
+        if let Err(error) = spawned {
+            eprintln!("blaze-shell: starting man summary probe for {base_cmd} failed: {error}");
         }
     }
 
@@ -361,38 +337,32 @@ fn probe_man_summary(
 ) -> (Option<String>, Option<Option<String>>) {
     let alloc = Alloc::global();
     let deadline = Instant::now() + timeout;
+    let summary = |topic: &str| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let text = run_man_stdout(topic, remaining)?;
+        let parsed = parse_man_summary_in(&text, alloc)?;
+        let trimmed = parsed.as_str().trim().to_owned();
+        parsed.drop_with(alloc);
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    };
 
     if let Some(sub) = subcmd {
         let sub_topic = format!("{cmd}-{sub}");
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if let Some(text) = run_man_stdout(&sub_topic, remaining)
-            && let Some(parsed) = parse_man_summary_in(&text, alloc)
-        {
-            let trimmed = parsed.as_str().trim();
-            if !trimmed.is_empty() {
-                return (Some(trimmed.to_owned()), None);
-            }
+        if let Some(text) = summary(&sub_topic) {
+            return (Some(text), None);
         }
 
         // Reuse cached base-command summary if already available before spawning another `man`.
-        if let Some(cache) = MAN_SUMMARY_CACHE.get()
-            && let Ok(map) = cache.lock()
-            && let Some(cached_base) = map.get(&(cmd.to_owned(), None))
-        {
-            return (cached_base.clone(), None);
+        if let Some(cache) = MAN_SUMMARY_CACHE.get() {
+            if let Ok(map) = cache.lock() {
+                if let Some(cached_base) = map.get(&(cmd.to_owned(), None)) {
+                    return (cached_base.clone(), None);
+                }
+            }
         }
     }
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let base_summary = run_man_stdout(cmd, remaining).and_then(|text| {
-        let parsed = parse_man_summary_in(&text, alloc)?;
-        let trimmed = parsed.as_str().trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    });
+    let base_summary = summary(cmd);
 
     if subcmd.is_some() {
         (base_summary.clone(), Some(base_summary))
@@ -405,7 +375,6 @@ fn probe_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
         .env("PAGER", "cat")
@@ -421,63 +390,11 @@ fn run_man_stdout(topic: &str, timeout: Duration) -> Option<String> {
         return None;
     }
 
-    let mut child = probe_command(Path::new("/usr/bin/man"))
-        .arg(topic)
-        .stderr(Stdio::null())
-        .env("MANWIDTH", "100")
-        .spawn()
-        .ok()?;
-
-    let stdout = child.stdout.take()?;
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
-    let reader_spawned = std::thread::Builder::new()
-        .name("man-stdout-read".to_owned())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.take(MAN_SUMMARY_MAX_BYTES as u64).read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
-    if reader_spawned.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-
-    match rx.recv_timeout(timeout) {
-        Ok(buf) => {
-            if buf.len() >= MAN_SUMMARY_MAX_BYTES {
-                // Early cap reached on a large man page: terminate and reap cleanly.
-                let _ = child.kill();
-                let _ = child.wait();
-            } else {
-                // Stdout hit EOF; reap with a short bounded grace period so we never hang.
-                let reap_start = Instant::now();
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) if reap_start.elapsed() < Duration::from_millis(50) => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        _ => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
-                    }
-                }
-            }
-            if buf.is_empty() {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&buf).into_owned();
-            if text.trim().is_empty() { None } else { Some(text) }
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
-        }
-    }
+    let mut command = probe_command(Path::new("/usr/bin/man"));
+    command.arg(topic).env("MANWIDTH", "100");
+    let output = capture_command(command, timeout, CaptureLimit::Prefix(MAN_SUMMARY_MAX_BYTES)).ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if text.trim().is_empty() { None } else { Some(text) }
 }
 
 fn load_fish_file<'a>(cmd: &str, home: Option<&str>, alloc: Alloc<'a>) -> Option<CliSpec<'a>> {
@@ -494,7 +411,7 @@ fn load_fish_file<'a>(cmd: &str, home: Option<&str>, alloc: Alloc<'a>) -> Option
     }
     let filename = format!("{cmd}.fish");
     for dir in dirs {
-        if let Ok(src) = fs::read_to_string(dir.join(&filename)) {
+        if let Ok(src) = read_text_limited(dir.join(&filename), MAX_SPEC_FILE_BYTES) {
             let spec = parse_fish_completions_in(cmd, &src, alloc);
             if !spec.is_empty() {
                 return Some(spec);
@@ -545,48 +462,20 @@ fn probe_binary_spec<'a>(
 }
 
 fn run_bounded(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = probe_command(program)
-        .args(args)
-        .stderr(Stdio::piped())
-        .env("COLUMNS", "120")
-        .env("CLAUDE_CODE_SIMPLE", "1")
-        .spawn()
-        .ok()?;
-
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().ok()?;
-                let mut combined = String::new();
-                if !out.stdout.is_empty() {
-                    combined.push_str(&String::from_utf8_lossy(&out.stdout));
-                }
-                if !out.stderr.is_empty() {
-                    if !combined.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&String::from_utf8_lossy(&out.stderr));
-                }
-                if combined.len() > 256 * 1024 {
-                    combined.truncate(256 * 1024);
-                }
-                return if combined.trim().is_empty() { None } else { Some(combined) };
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                return None;
-            }
+    const LIMIT: usize = 256 * 1024;
+    let mut command = probe_command(program);
+    command.args(args).env("COLUMNS", "120").env("CLAUDE_CODE_SIMPLE", "1");
+    // Keep enough lookahead to decode a scalar crossing the byte limit.
+    let out = capture_command(command, timeout, CaptureLimit::Prefix(LIMIT + 3)).ok()?;
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
         }
+        combined.push_str(&String::from_utf8_lossy(&out.stderr));
     }
+    combined.truncate(crate::editor::clamp_char_boundary(&combined, LIMIT));
+    if combined.trim().is_empty() { None } else { Some(combined) }
 }
 
 fn resolve_executable(cmd: &str, path_env: &str) -> Option<PathBuf> {
@@ -595,9 +484,10 @@ fn resolve_executable(cmd: &str, path_env: &str) -> Option<PathBuf> {
             continue;
         }
         let cand = Path::new(dir).join(cmd);
-        if let Ok(meta) = fs::metadata(&cand)
-            && meta.is_file()
-        {
+        if let Ok(meta) = fs::metadata(&cand) {
+            if !meta.is_file() {
+                continue;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -623,12 +513,9 @@ fn file_stamp(p: &Path) -> Option<(u128, u64)> {
 }
 
 fn cache_file_path(home: Option<&str>, cmd: &str, subcmd: Option<&str>) -> Option<PathBuf> {
-    let base = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        PathBuf::from(xdg).join("blaze-shell/cli-specs")
-    } else {
-        PathBuf::from(home?).join(".cache/blaze-shell/cli-specs")
+    let base = match std::env::var("XDG_CACHE_HOME") {
+        Ok(xdg) if !xdg.trim().is_empty() => PathBuf::from(xdg).join("blaze-shell/cli-specs"),
+        Ok(_) | Err(_) => PathBuf::from(home?).join(".cache/blaze-shell/cli-specs"),
     };
     let name = match subcmd {
         Some(s) => format!("{cmd}__{s}.spec"),
@@ -646,7 +533,7 @@ fn load_disk_cache<'a>(
     alloc: Alloc<'a>,
 ) -> Option<CliSpec<'a>> {
     let path = cache_file_path(home, cmd, subcmd)?;
-    let raw = fs::read_to_string(&path).ok()?;
+    let raw = read_text_limited(&path, MAX_SPEC_FILE_BYTES).ok()?;
     decode_cache_in(cmd, &raw, bin_mtime, bin_len, alloc)
 }
 
@@ -662,16 +549,35 @@ fn save_disk_cache(
     let Some(path) = cache_file_path(home, cmd, subcmd) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let encoded = encode_cache_in(spec, bin_mtime, bin_len, alloc);
-    let _ = fs::write(&path, encoded.as_str());
+    if let Err(e) = crate::config::replace_cache(&path, encoded.as_str().as_bytes()) {
+        eprintln!("blaze-shell: cannot write {}: {e}", path.display());
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Duration, Path, lookup_man_summary_nonblocking, probe_names, run_bounded};
+    #[cfg(target_os = "macos")]
+    use super::{Instant, spec_revision};
+
+    #[test]
+    fn help_drains_both_streams_and_keeps_a_utf8_prefix() {
+        let script = "printf '%262143s界' x; printf '%1048576s' y >&2";
+        let Some(output) = run_bounded(Path::new("/bin/sh"), &["-c", script], Duration::from_secs(3)) else {
+            panic!("help probe must drain before waiting");
+        };
+        assert_eq!(output.len(), 262143);
+        assert!(output.ends_with('x'));
+    }
+
+    #[test]
+    fn both_probe_paths_reject_option_like_or_malformed_topics() {
+        for cmd in ["-rf", "/bin/--help", "bad cmd", "x\0y"] {
+            assert!(probe_names(cmd, None).is_none());
+        }
+        assert_eq!(probe_names("/usr/bin/c++", Some("build")), Some(("c++", Some("build"))));
+    }
 
     #[test]
     fn lookup_man_summary_rejects_invalid_command_names() {

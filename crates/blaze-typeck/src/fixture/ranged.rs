@@ -11,7 +11,7 @@
 //! type at [`ANCHOR_AT`] + its path's index, a method call's name at [`METHOD_NAME_AT`] + the
 //! call's id. Each is one byte long, so no two pieces of text overlap.
 
-use super::Bb;
+use super::{Bb, ordinal};
 use crate::body::{Anchor, BodyPath, Expr, Segment};
 use crate::ids::{ExprId, List, Name, PathIdx, Range, ScopeId};
 use crate::portable::PTy;
@@ -45,20 +45,20 @@ const fn one(at: u32) -> Range {
 impl Bb {
     /// `args` as a turbofish list, each with its range.
     fn ranged_types(&mut self, args: &[PTy]) -> (List, Option<Range>) {
-        let start = self.type_lists.len() as u32;
+        let start = ordinal(self.type_lists.len());
         self.type_list_ranges.resize(self.type_lists.len(), Range::default());
         for &t in args {
-            let at = TYPE_ARG_AT + self.type_lists.len() as u32;
+            let at = TYPE_ARG_AT + ordinal(self.type_lists.len());
             self.type_lists.push(t);
             self.type_list_ranges.push(one(at));
         }
         let first = if args.is_empty() { None } else { Some(one(TYPE_ARG_AT + start)) };
-        (List { start, len: args.len() as u32 }, first)
+        (List { start, len: ordinal(args.len()) }, first)
     }
 
     /// One segment, with its range.
     fn ranged_segment(&mut self, name: &str, generic_args: List, has_args: bool) -> Range {
-        let ix = self.segments.len() as u32;
+        let ix = ordinal(self.segments.len());
         self.segment_ranges.resize(self.segments.len(), Range::default());
         self.segments.push(Segment { name: Name::of(name), generic_args, has_args });
         let r = one(SEGMENT_AT + ix);
@@ -69,9 +69,9 @@ impl Bb {
     /// `name::<args..>`, one segment, its arguments and its name ranged.
     pub fn path_args_ranged(&mut self, name: &str, args: &[PTy]) -> Ranged {
         let (generic_args, first_arg) = self.ranged_types(args);
-        let start = self.segments.len() as u32;
+        let start = ordinal(self.segments.len());
         let name = self.ranged_segment(name, generic_args, true);
-        let at = self.paths.len() as u32;
+        let at = ordinal(self.paths.len());
         self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         let expr = self.e(Expr::Path(PathIdx(at)));
         Ranged { expr, name, first_arg, anchor: None }
@@ -79,13 +79,13 @@ impl Bb {
 
     /// `segments[0]::segments[1]..`, each segment ranged; `name` is the last one's.
     pub fn path_ranged(&mut self, segments: &[&str]) -> Ranged {
-        let start = self.segments.len() as u32;
+        let start = ordinal(self.segments.len());
         let mut name = Range::default();
         for s in segments {
             name = self.ranged_segment(s, List::EMPTY, false);
         }
-        let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
+        let at = ordinal(self.paths.len());
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: ordinal(segments.len()) }, lang: None, anchor: None, inferred_enum: false });
         let expr = self.e(Expr::Path(PathIdx(at)));
         Ranged { expr, name, first_arg: None, anchor: None }
     }
@@ -93,19 +93,19 @@ impl Bb {
     /// `<ty as tr>::segments[0]..`, `tr` a trait's name in scope; the anchor type and every
     /// segment ranged.
     pub fn qpath_as_ranged(&mut self, ty: PTy, tr: &str, segments: &[&str]) -> Ranged {
-        let tstart = self.segments.len() as u32;
+        let tstart = ordinal(self.segments.len());
         self.ranged_segment(tr, List::EMPTY, false);
-        let tpath = self.paths.len() as u32;
+        let tpath = ordinal(self.paths.len());
         self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start: tstart, len: 1 }, lang: None, anchor: None, inferred_enum: false });
-        let start = self.segments.len() as u32;
+        let start = ordinal(self.segments.len());
         let mut name = Range::default();
         for s in segments {
             name = self.ranged_segment(s, List::EMPTY, false);
         }
-        let at = self.paths.len() as u32;
+        let at = ordinal(self.paths.len());
         let ty_range = one(ANCHOR_AT + at);
         let anchor = Some(Anchor { ty, trait_: Some(PathIdx(tpath)), ty_range });
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor, inferred_enum: false });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: ordinal(segments.len()) }, lang: None, anchor, inferred_enum: false });
         let expr = self.e(Expr::Path(PathIdx(at)));
         Ranged { expr, name, first_arg: None, anchor: Some(ty_range) }
     }

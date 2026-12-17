@@ -1,4 +1,4 @@
-//! The atomics the lock-free stacks, pools and counters use: `core`'s, or under
+//! The atomics the stacks, pools and counters use: `core`'s, or under
 //! `cfg(blaze_check)` the model checker's (docs/plan/design/model-checker.md "The switch");
 //! and the cells made once below every parking lock ([`Once`], blaze-own's spinning
 //! `OnceCell` over this crate's [`OsYield`]).
@@ -10,6 +10,47 @@ pub(crate) use core::sync::atomic;
 pub(crate) use blaze_check::sync::atomic;
 
 use blaze_own::spin::{OnceCell, OnceCellError, OnceCellOpts, SPIN_ROUNDS, Stuck, Yield};
+
+/// Roll back a pending allocator operation on error or unwind. Stage 0 lacks
+/// core's DropGuard. Our tokens are Copy, so disarming never needs unsafe moves.
+#[must_use]
+pub(crate) struct DropGuard<T: Copy, F: FnOnce(T)> {
+    token: T,
+    rollback: Option<F>,
+}
+
+impl<T: Copy, F: FnOnce(T)> DropGuard<T, F> {
+    pub(crate) fn new(token: T, rollback: F) -> Self {
+        Self { token, rollback: Some(rollback) }
+    }
+
+    pub(crate) fn dismiss(mut self) -> T {
+        self.rollback = None;
+        self.token
+    }
+}
+
+impl<T: Copy, F: FnOnce(T)> core::ops::Deref for DropGuard<T, F> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.token
+    }
+}
+
+impl<T: Copy, F: FnOnce(T)> core::ops::DerefMut for DropGuard<T, F> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.token
+    }
+}
+
+impl<T: Copy, F: FnOnce(T)> Drop for DropGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some(rollback) = self.rollback.take() {
+            rollback(self.token);
+        }
+    }
+}
 
 /// How a spinning wait of this crate gives its thread up: blaze-sys's `sched_yield` on Unix
 /// (rule 75: the system call is blaze-sys's, named here once), the model checker's schedule
@@ -26,7 +67,9 @@ impl Yield for OsYield {
         // A refused yield (a seccomp filter) leaves the thread running: the wait spins on, and
         // its bound still ends it.
         #[cfg(all(not(blaze_check), any(target_os = "linux", target_os = "macos")))]
-        let _ = blaze_sys::posix::proc::sched_yield();
+        if blaze_sys::posix::proc::sched_yield().is_err() {
+            core::hint::spin_loop();
+        }
         // Elsewhere nothing to ask: the wait's own spins are the whole back-off.
     }
 }
@@ -39,6 +82,14 @@ pub(crate) type Once<T> = OnceCell<T, OsYield>;
 /// a constant.
 pub(crate) const fn once<T>(name: &'static str) -> Once<T> {
     OnceCell::new(OnceCellOpts { name, yielder: OsYield, rounds: SPIN_ROUNDS })
+}
+
+/// Install the first value and return the winner. Only a stuck waiter can fail.
+pub(crate) fn set_once<T>(cell: &Once<T>, value: T) -> &T {
+    match once_value(cell.get_or_try_init(|| Ok::<T, core::convert::Infallible>(value))) {
+        Ok(stored) => stored,
+        Err(never) => match never {},
+    }
 }
 
 /// The value or the maker's own error, from what [`OnceCell::get_or_try_init`] gave (named
@@ -56,8 +107,8 @@ pub(crate) fn once_value<T, E>(got: Result<T, OnceCellError<E>>) -> Result<T, E>
 
 /// Ends the process now, no destructor run: for the few states no job's failure can contain (a
 /// count past its bound, which is wrong for every owner; a free list that would hand one range to
-/// two owners). blaze-sys's `abort` on Unix; Windows' `TerminateProcess` of this process; a trap
-/// on wasm.
+/// two owners). Use blaze-sys on Linux, macOS and Windows, a trap on wasm and the
+/// standard library's abort on other targets.
 #[cold]
 #[inline(never)]
 pub(crate) fn abort() -> ! {
@@ -67,11 +118,8 @@ pub(crate) fn abort() -> ! {
     }
     #[cfg(windows)]
     {
-        use blaze_sys::windows::threading::{GetCurrentProcess, TerminateProcess};
-        // SAFETY: ends this process (the pseudo-handle `GetCurrentProcess` names it); nothing
-        // runs after.
-        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 3) };
-        unreachable!("TerminateProcess of the calling process returned")
+        // Even a failed TerminateProcess must not unwind past a refcount overflow.
+        blaze_sys::windows::threading::abort()
     }
     #[cfg(all(not(any(target_os = "linux", target_os = "macos", windows)), target_arch = "wasm64"))]
     {
@@ -80,6 +128,16 @@ pub(crate) fn abort() -> ! {
     #[cfg(all(not(any(target_os = "linux", target_os = "macos", windows)), target_arch = "wasm32"))]
     {
         core::arch::wasm32::unreachable()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        target_arch = "wasm32",
+        target_arch = "wasm64",
+    )))]
+    {
+        std::process::abort()
     }
 }
 

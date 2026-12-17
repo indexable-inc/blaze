@@ -11,6 +11,7 @@ use crate::big::Big;
 use crate::float::{Float, fields};
 use crate::int::{Decimal, u64_into, u128_into};
 use crate::put::Put;
+use crate::Writes;
 
 const POW10_U128: [u128; 18] = {
     let mut out = [1u128; 18];
@@ -42,12 +43,12 @@ pub(crate) fn fixed<F: Float, P: Put + ?Sized>(x: F, places: usize, out: &mut P)
     // |x| = m * 2^e.
     let (m, e) = match exponent {
         0 => (mantissa, -1074i32),
-        _ => (mantissa | (1u64 << 52), exponent.cast_signed() - 1075),
+        _ => (mantissa | (1u64 << 52), i32::from_ne_bytes(exponent.to_ne_bytes()) - 1075),
     };
     if places <= 17 {
         if e >= 0 && e <= 74 {
             let mut d = Decimal::at_end();
-            u128_into(u128::from(m) << e.cast_unsigned(), &mut d);
+            u128_into(u128::from(m) << u32::from_ne_bytes(e.to_ne_bytes()), &mut d);
             out.put_str(d.as_str());
             return zeros_after_point(places, out);
         }
@@ -72,9 +73,7 @@ pub(crate) fn fixed<F: Float, P: Put + ?Sized>(x: F, places: usize, out: &mut P)
 fn zeros_after_point<P: Put + ?Sized>(places: usize, out: &mut P) {
     if places > 0 {
         out.put_byte(b'.');
-        for _ in 0..places {
-            out.put_byte(b'0');
-        }
+        out.repeat('0', places);
     }
 }
 
@@ -97,7 +96,7 @@ fn scaled_out<P: Put + ?Sized>(scaled: u128, places: usize, out: &mut P) {
 /// The exact path, in [`Big`]: any `places`, any exponent.
 fn exact<P: Put + ?Sized>(m: u64, e: i32, places: usize, out: &mut P) {
     if e >= 0 {
-        integer_out(Big::from_u64_shl(m, e.cast_unsigned()), out);
+        integer_out(Big::from_u64_shl(m, u32::from_ne_bytes(e.to_ne_bytes())), out);
         return zeros_after_point(places, out);
     }
     let k = e.unsigned_abs();
@@ -146,9 +145,7 @@ fn exact<P: Put + ?Sized>(m: u64, e: i32, places: usize, out: &mut P) {
         let mut text = Ascii::<MOST_FRACTION>::at_start();
         text.back_all(&digits[..wanted]);
         out.put_str(text.as_str());
-        for _ in wanted..places {
-            out.put_byte(b'0');
-        }
+        out.repeat('0', places - wanted);
     }
 }
 
@@ -174,4 +171,21 @@ fn integer_out<P: Put + ?Sized>(mut n: Big, out: &mut P) {
         }
     }
     out.put_str(text.as_str());
+}
+
+#[test]
+fn count_fixed_precision_without_replaying_padding() {
+    use crate::Count;
+
+    // Exercise both an exact integer and a fraction with trailing zeros.
+    for (value, prefix) in [(1e20_f64, 22usize), (-0.5, 3)] {
+        let mut count = Count::new();
+        count.float_fixed(value, usize::MAX - 32);
+        let total = (usize::MAX - 32) + prefix;
+        assert_eq!(count, Count { bytes: total, chars: total });
+
+        let mut saturated = Count::new();
+        saturated.float_fixed(value, usize::MAX);
+        assert_eq!(saturated, Count { bytes: usize::MAX, chars: usize::MAX });
+    }
 }

@@ -37,12 +37,13 @@ use core::fmt;
 
 use blaze_own::Alloc;
 
-use crate::guarded::GuardedVec;
-use crate::ids::{ArgKind, Region, Ty};
-use crate::region_ty::{LexicalRegionId, MAX_WALK_DEPTH, MAX_WALK_STEPS};
-use crate::tys::{PredKind, TyKind, Tys};
+use blaze_own::cap::Vec;
+use crate::ids::{Region, Ty, ix};
+use crate::memo::Memo;
+use crate::region_ty::{LexicalRegionId, MAX_WALK_DEPTH, MAX_WALK_STEPS, WalkLimit, walk_regions};
+use crate::tys::Tys;
 
-/// Maximum ancestor chain length walked in [`RegionLattice`] (Rule 18 bounded progress).
+/// Maximum ancestor chain length accepted during registration in [`RegionLattice`] (Rule 18 bounded progress).
 pub const MAX_LATTICE_DEPTH: usize = 64;
 
 /// Unique identifier for a loaded module / dylib / plugin / JIT `CodeRecord` scope (`'module`).
@@ -341,29 +342,21 @@ impl fmt::Display for RegionEscapeDiagnostic {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ActorParentEntry {
-    actor: ActorScopeId,
-    parent_module: Option<ModuleScopeId>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LexicalParentEntry {
-    id: LexicalRegionId,
-    parent: ParentRegion,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SelfOwnerParentEntry {
-    struct_id: u32,
-    owner_field: u16,
-    parent: ParentRegion,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LocalParentEntry {
-    id: u32,
-    parent: ParentRegion,
+impl ParentRegion {
+    // Disjoint tag and payload fields, including both components of self owners.
+    fn key(self) -> u64 {
+        let payload = match self {
+            Self::Program => 0,
+            Self::Module(id) => u64::from(id.0),
+            Self::Actor(id) => u64::from(id.0),
+            Self::Lexical(id) => u64::from(id.0),
+            Self::SelfOwner { struct_id, owner_field } => {
+                u64::from(struct_id) << 16 | u64::from(owner_field)
+            }
+            Self::Local(id) => u64::from(id),
+        };
+        u64::from(self.tier_rank()) << 48 | payload
+    }
 }
 
 /// Unified partial-order lattice over [`RegionTier`] backed by an explicit caller allocator.
@@ -372,34 +365,62 @@ struct LocalParentEntry {
 /// borrows, answering [`RegionLattice::outlives`], [`RegionLattice::join`], [`RegionLattice::meet`],
 /// and [`RegionLattice::check_outlives`] iteratively with zero recursion and zero ambient heap.
 pub struct RegionLattice<'a> {
-    actors: GuardedVec<'a, ActorParentEntry>,
-    lexical: GuardedVec<'a, LexicalParentEntry>,
-    self_owners: GuardedVec<'a, SelfOwnerParentEntry>,
-    locals: GuardedVec<'a, LocalParentEntry>,
+    rows: Memo<'a>,
+    parents: Vec<ParentRegion>,
+    alloc: Alloc<'a>,
+}
+
+impl Drop for RegionLattice<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc { self.parents.clear_and_free(); }
+    }
 }
 
 impl<'a> RegionLattice<'a> {
-    /// Creates an empty [`RegionLattice`] rooted at [`RegionTier::Program`].
+    /// Creates an empty lattice rooted at Program.
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Self {
-            actors: GuardedVec::new_in(alloc),
-            lexical: GuardedVec::new_in(alloc),
-            self_owners: GuardedVec::new_in(alloc),
-            locals: GuardedVec::new_in(alloc),
+        Self { rows: Memo::new_in(alloc), parents: Vec::new(), alloc }
+    }
+
+    fn lookup(&self, child: ParentRegion) -> Option<ParentRegion> {
+        self.rows.get(child.key()).map(|row| self.parents[ix(row)])
+    }
+
+    fn set_parent(&mut self, child: ParentRegion, parent: ParentRegion) {
+        match self.rows.get(child.key()) {
+            Some(row) => self.parents[ix(row)] = parent,
+            None => {
+                let Ok(row) = u32::try_from(self.parents.len()) else { panic!("region parent table exhausted") };
+                with alloc = self.alloc { self.parents.push(parent); }
+                self.rows.insert(child.key(), row);
+            }
         }
+    }
+
+    // A negative cycle check requires reaching the root. An exhausted walk
+    // proves nothing and must leave the previous link intact.
+    fn register(&mut self, child: RegionTier, parent: ParentRegion) -> Result<(), RegionLatticeError> {
+        let mut cursor = self.resolve_parent(parent);
+        for _ in 0..MAX_LATTICE_DEPTH {
+            if cursor.same_identity(child) {
+                return Err(RegionLatticeError::ParentCycle { region: child });
+            }
+            match self.parent_of(cursor) {
+                Some(next) => cursor = next,
+                None => {
+                    self.set_parent(child.as_parent(), parent);
+                    return Ok(());
+                }
+            }
+        }
+        Err(RegionLatticeError::DepthLimitExceeded { max_depth: MAX_LATTICE_DEPTH })
     }
 
     /// Registers an actor scope, optionally enclosed by a loaded module `parent_module`.
     ///
     /// If `actor` was already registered, its parent link is updated in place.
     pub fn register_actor(&mut self, actor: ActorScopeId, parent_module: Option<ModuleScopeId>) {
-        for entry in self.actors.as_mut_slice() {
-            if entry.actor == actor {
-                entry.parent_module = parent_module;
-                return;
-            }
-        }
-        self.actors.push(ActorParentEntry { actor, parent_module });
+        self.set_parent(ParentRegion::Actor(actor), parent_module.map_or(ParentRegion::Program, ParentRegion::Module));
     }
 
     /// Registers a lexical `region` scope under `parent`.
@@ -415,19 +436,7 @@ impl<'a> RegionLattice<'a> {
         if parent_rank > child_rank {
             return Err(RegionLatticeError::InvalidParentOrder { child_rank, parent_rank });
         }
-        let child_tier = RegionTier::LexicalRegion { id, parent };
-        let parent_tier = self.resolve_parent(parent);
-        if self.outlives(child_tier, parent_tier) {
-            return Err(RegionLatticeError::ParentCycle { region: child_tier });
-        }
-        for entry in self.lexical.as_mut_slice() {
-            if entry.id == id {
-                entry.parent = parent;
-                return Ok(());
-            }
-        }
-        self.lexical.push(LexicalParentEntry { id, parent });
-        Ok(())
+        self.register(RegionTier::LexicalRegion { id, parent }, parent)
     }
 
     /// Registers a self-referential struct's `'self` owner region under its enclosing `parent`.
@@ -445,14 +454,7 @@ impl<'a> RegionLattice<'a> {
         if parent_rank >= child_rank {
             return Err(RegionLatticeError::InvalidParentOrder { child_rank, parent_rank });
         }
-        for entry in self.self_owners.as_mut_slice() {
-            if entry.struct_id == struct_id && entry.owner_field == owner_field {
-                entry.parent = parent;
-                return Ok(());
-            }
-        }
-        self.self_owners.push(SelfOwnerParentEntry { struct_id, owner_field, parent });
-        Ok(())
+        self.register(RegionTier::SelfOwner { struct_id, owner_field }, parent)
     }
 
     /// Registers a local stack borrow `'a` under `parent`, checking acyclicity.
@@ -461,96 +463,39 @@ impl<'a> RegionLattice<'a> {
         id: u32,
         parent: ParentRegion,
     ) -> Result<(), RegionLatticeError> {
-        let child_tier = RegionTier::Local { id, parent };
-        let parent_tier = self.resolve_parent(parent);
-        if self.outlives(child_tier, parent_tier) {
-            return Err(RegionLatticeError::ParentCycle { region: child_tier });
-        }
-        for entry in self.locals.as_mut_slice() {
-            if entry.id == id {
-                entry.parent = parent;
-                return Ok(());
-            }
-        }
-        self.locals.push(LocalParentEntry { id, parent });
-        Ok(())
+        self.register(RegionTier::Local { id, parent }, parent)
     }
 
-    /// Resolves a [`ParentRegion`] handle into its canonical [`RegionTier`] using registered links.
+    /// Resolves a parent handle using the registered parent links.
     pub fn resolve_parent(&self, parent: ParentRegion) -> RegionTier {
         match parent {
             ParentRegion::Program => RegionTier::Program,
             ParentRegion::Module(m) => RegionTier::Module(m),
             ParentRegion::Actor(a) => RegionTier::Actor(a),
-            ParentRegion::Lexical(id) => {
-                let p = self
-                    .lexical
-                    .as_slice()
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map_or(ParentRegion::Program, |e| e.parent);
-                RegionTier::LexicalRegion { id, parent: p }
-            }
-            ParentRegion::SelfOwner { struct_id, owner_field } => {
-                RegionTier::SelfOwner { struct_id, owner_field }
-            }
-            ParentRegion::Local(id) => {
-                let p = self
-                    .locals
-                    .as_slice()
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map_or(ParentRegion::Program, |e| e.parent);
-                RegionTier::Local { id, parent: p }
-            }
+            ParentRegion::SelfOwner { struct_id, owner_field } => RegionTier::SelfOwner { struct_id, owner_field },
+            ParentRegion::Lexical(id) => RegionTier::LexicalRegion {
+                id, parent: self.lookup(parent).unwrap_or(ParentRegion::Program),
+            },
+            ParentRegion::Local(id) => RegionTier::Local {
+                id, parent: self.lookup(parent).unwrap_or(ParentRegion::Program),
+            },
         }
     }
 
-    /// Returns the immediate parent tier of `region`, or `None` for the top root [`RegionTier::Program`].
+    /// Returns the immediate parent, or None only for Program.
     pub fn parent_of(&self, region: RegionTier) -> Option<RegionTier> {
-        match region {
-            RegionTier::Program => None,
-            RegionTier::Module(_) => Some(RegionTier::Program),
-            RegionTier::Actor(actor) => {
-                let parent_mod = self
-                    .actors
-                    .as_slice()
-                    .iter()
-                    .find(|e| e.actor == actor)
-                    .and_then(|e| e.parent_module);
-                match parent_mod {
-                    Some(m) => Some(RegionTier::Module(m)),
-                    None => Some(RegionTier::Program),
-                }
-            }
-            RegionTier::LexicalRegion { id, parent } => {
-                let resolved_parent = self
-                    .lexical
-                    .as_slice()
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map_or(parent, |e| e.parent);
-                Some(self.resolve_parent(resolved_parent))
-            }
-            RegionTier::SelfOwner { struct_id, owner_field } => {
-                let resolved_parent = self
-                    .self_owners
-                    .as_slice()
-                    .iter()
-                    .find(|e| e.struct_id == struct_id && e.owner_field == owner_field)
-                    .map_or(ParentRegion::Program, |e| e.parent);
-                Some(self.resolve_parent(resolved_parent))
-            }
-            RegionTier::Local { id, parent } => {
-                let resolved_parent = self
-                    .locals
-                    .as_slice()
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map_or(parent, |e| e.parent);
-                Some(self.resolve_parent(resolved_parent))
-            }
-        }
+        let default = match region {
+            RegionTier::Program => return None,
+            RegionTier::Local { parent, .. } | RegionTier::LexicalRegion { parent, .. } => parent,
+            RegionTier::Module(_) | RegionTier::Actor(_) | RegionTier::SelfOwner { .. } => ParentRegion::Program,
+        };
+        Some(self.resolve_parent(self.lookup(region.as_parent()).unwrap_or(default)))
+    }
+
+    // Reparenting a subtree can deepen its descendants. Every registered edge
+    // is acyclic by construction, so walk the complete path even in that case.
+    fn ancestors(&self, region: RegionTier) -> impl Iterator<Item = RegionTier> + '_ {
+        core::iter::successors(Some(self.canonicalize(region)), move |&node| self.parent_of(node))
     }
 
     /// Exact partial order (`a: b`, i.e., `a` outlives `b`).
@@ -574,89 +519,44 @@ impl<'a> RegionLattice<'a> {
         if a.tier_rank() > b.tier_rank() {
             return false;
         }
-        let mut cursor = self.parent_of(b);
-        for _ in 0..MAX_LATTICE_DEPTH {
-            let Some(cur) = cursor else {
-                return false;
-            };
-            if cur.same_identity(a) {
-                return true;
-            }
-            if cur.tier_rank() < a.tier_rank() {
-                return false;
-            }
-            cursor = self.parent_of(cur);
-        }
-        false
+        self.ancestors(b).any(|node| node.same_identity(a))
     }
 
-    /// Returns the canonical [`RegionTier`] for `region`, replacing any stale embedded `parent`
-    /// on `LexicalRegion`/`Local` with its registered parent in `self` (when registered).
+    /// Replaces stale parent hints with the registered link when available.
     pub fn canonicalize(&self, region: RegionTier) -> RegionTier {
         match region {
-            RegionTier::LexicalRegion { id, parent } => {
-                let p = self
-                    .lexical
-                    .as_slice()
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map_or(parent, |e| e.parent);
-                RegionTier::LexicalRegion { id, parent: p }
-            }
-            RegionTier::Local { id, parent } => {
-                let p = self
-                    .locals
-                    .as_slice()
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map_or(parent, |e| e.parent);
-                RegionTier::Local { id, parent: p }
-            }
-            RegionTier::Program
-            | RegionTier::Module(_)
-            | RegionTier::Actor(_)
+            RegionTier::LexicalRegion { id, parent } => RegionTier::LexicalRegion {
+                id, parent: self.lookup(region.as_parent()).unwrap_or(parent),
+            },
+            RegionTier::Local { id, parent } => RegionTier::Local {
+                id, parent: self.lookup(region.as_parent()).unwrap_or(parent),
+            },
+            RegionTier::Program | RegionTier::Module(_) | RegionTier::Actor(_)
             | RegionTier::SelfOwner { .. } => region,
         }
     }
 
-    /// Least upper bound (`join` / lowest common ancestor): the shortest region that outlives
-    /// both `a` and `b`. Always exists because [`RegionTier::Program`] is the unique top element.
+    /// Least upper bound. Align depths, then walk both paths in lockstep.
     pub fn join(&self, a: RegionTier, b: RegionTier) -> RegionTier {
-        let a = self.canonicalize(a);
-        let b = self.canonicalize(b);
+        // An unregistered endpoint may carry a parent hint that is absent
+        // when reached by ID from the other path. Compare identities before
+        // aligning depths, since those paths can disagree above the endpoint.
         if self.outlives(a, b) {
-            return a;
+            return self.canonicalize(a);
         }
         if self.outlives(b, a) {
-            return b;
+            return self.canonicalize(b);
         }
-        let mut chain_a: [Option<RegionTier>; MAX_LATTICE_DEPTH] = [None; MAX_LATTICE_DEPTH];
-        let mut len_a: usize = 0;
-        let mut cur_a = Some(a);
-        while let Some(node) = cur_a {
-            if len_a >= MAX_LATTICE_DEPTH {
-                break;
+        let a_len = self.ancestors(a).count();
+        let b_len = self.ancestors(b).count();
+        let left = self.ancestors(a).skip(a_len.saturating_sub(b_len));
+        let right = self.ancestors(b).skip(b_len.saturating_sub(a_len));
+        for (x, y) in left.zip(right) {
+            if x.same_identity(y) {
+                return x;
             }
-            chain_a[len_a] = Some(node);
-            len_a += 1;
-            cur_a = self.parent_of(node);
         }
-
-        let mut cur_b = Some(b);
-        for _ in 0..MAX_LATTICE_DEPTH {
-            let Some(node_b) = cur_b else {
-                break;
-            };
-            for slot in &chain_a[..len_a] {
-                if let Some(node_a) = *slot
-                    && node_a.same_identity(node_b)
-                {
-                    return self.canonicalize(node_a);
-                }
-            }
-            cur_b = self.parent_of(node_b);
-        }
-        RegionTier::Program
+        unreachable!("every region path ends at Program")
     }
 
     /// Greatest lower bound (`meet`): the longest region outlived by both `a` and `b`, or `None`
@@ -727,33 +627,27 @@ impl<'a> RegionLattice<'a> {
             }
             RegionTier::Program => {
                 // `outlives(Program, _)` is always `true`, so this arm cannot be reached.
-                RegionEscapeDiagnostic::LocalBorrowEscape { local_id: 0, target }
+                unreachable!("Program outlives every target")
             }
         })
     }
 
     /// Walks up from `region` to find its enclosing [`ModuleScopeId`], if any.
     pub fn enclosing_module(&self, region: RegionTier) -> Option<ModuleScopeId> {
-        let mut cur = Some(region);
-        for _ in 0..MAX_LATTICE_DEPTH {
-            let node = cur?;
+        for node in self.ancestors(region) {
             if let RegionTier::Module(m) = node {
                 return Some(m);
             }
-            cur = self.parent_of(node);
         }
         None
     }
 
     /// Walks up from `region` to find its enclosing [`ActorScopeId`], if any.
     pub fn enclosing_actor(&self, region: RegionTier) -> Option<ActorScopeId> {
-        let mut cur = Some(region);
-        for _ in 0..MAX_LATTICE_DEPTH {
-            let node = cur?;
+        for node in self.ancestors(region) {
             if let RegionTier::Actor(a) = node {
                 return Some(a);
             }
-            cur = self.parent_of(node);
         }
         None
     }
@@ -804,30 +698,19 @@ impl OwnedCheck {
         lattice: &RegionLattice<'_>,
         regions: &[RegionTier],
     ) -> OwnershipClass {
-        if regions.is_empty() {
-            return OwnershipClass::Owned;
-        }
-        let mut shortest_scoped: Option<RegionTier> = None;
-        let mut disjoint_peer: Option<RegionTier> = None;
-        for &r in regions {
-            if matches!(r, RegionTier::Program) {
-                continue;
-            }
-            match shortest_scoped {
-                None => shortest_scoped = Some(r),
-                Some(prev) => match lattice.meet(prev, r) {
-                    Some(tighter) => shortest_scoped = Some(tighter),
-                    None => {
-                        if disjoint_peer.is_none() {
-                            disjoint_peer = Some(r);
-                        }
-                    }
-                },
-            }
-        }
-        match shortest_scoped {
-            None => OwnershipClass::ProgramBorrowed,
-            Some(shortest) => OwnershipClass::ScopedBorrowed { shortest, disjoint_peer },
+        regions.iter().fold(OwnershipClass::Owned, |class, &r| Self::include(lattice, class, r))
+    }
+
+    fn include(lattice: &RegionLattice<'_>, class: OwnershipClass, r: RegionTier) -> OwnershipClass {
+        use OwnershipClass::{Owned, ProgramBorrowed, ScopedBorrowed};
+        match class {
+            Owned | ProgramBorrowed if r == RegionTier::Program => ProgramBorrowed,
+            Owned | ProgramBorrowed => ScopedBorrowed { shortest: r, disjoint_peer: None },
+            ScopedBorrowed { .. } if r == RegionTier::Program => class,
+            ScopedBorrowed { shortest, disjoint_peer } => match lattice.meet(shortest, r) {
+                Some(tighter) => ScopedBorrowed { shortest: tighter, disjoint_peer },
+                None => ScopedBorrowed { shortest, disjoint_peer: disjoint_peer.or(Some(r)) },
+            },
         }
     }
 
@@ -853,7 +736,7 @@ impl OwnedCheck {
             OwnershipClass::Owned | OwnershipClass::ProgramBorrowed => true,
             OwnershipClass::ScopedBorrowed { shortest, disjoint_peer } => match disjoint_peer {
                 None => lattice.outlives(shortest, target),
-                Some(peer) => lattice.outlives(shortest, target) && lattice.outlives(peer, target),
+                Some(_) => false,
             },
         }
     }
@@ -872,111 +755,15 @@ impl OwnedCheck {
         mut resolve_region: impl FnMut(Region) -> RegionTier,
         alloc: Alloc<'_>,
     ) -> Result<OwnershipClass, RegionLatticeError> {
-        let mut stack: GuardedVec<'_, (Ty, usize)> = GuardedVec::with_capacity_in(16, alloc);
-        let mut regions: GuardedVec<'_, RegionTier> = GuardedVec::with_capacity_in(8, alloc);
-        stack.push((root, 0));
-        let mut steps: usize = 0;
-
-        while let Some((ty, depth)) = stack.pop() {
-            if depth > MAX_WALK_DEPTH {
-                return Err(RegionLatticeError::DepthLimitExceeded { max_depth: MAX_WALK_DEPTH });
-            }
-            steps += 1;
-            if steps > MAX_WALK_STEPS {
-                return Err(RegionLatticeError::StepLimitExceeded { max_steps: MAX_WALK_STEPS });
-            }
-            let next = depth + 1;
-            match tys.ty_kind(ty) {
-                TyKind::Bool
-                | TyKind::Char
-                | TyKind::Int(_)
-                | TyKind::Uint(_)
-                | TyKind::Float(_)
-                | TyKind::SubByteInt(_)
-                | TyKind::SmallFloat(_)
-                | TyKind::Str
-                | TyKind::Never
-                | TyKind::Foreign(_)
-                | TyKind::Param(_)
-                | TyKind::Bound(_, _)
-                | TyKind::Canonical(_)
-                | TyKind::Placeholder(_, _)
-                | TyKind::TyVar(_)
-                | TyKind::IntVar(_)
-                | TyKind::FloatVar(_)
-                | TyKind::Error
-                | TyKind::NotAType => {}
-                TyKind::Ref(region, inner, _) | TyKind::OutRef(region, inner) => {
-                    regions.push(resolve_region(region));
-                    stack.push((inner, next));
-                }
-                TyKind::Dynamic(preds, region) => {
-                    regions.push(resolve_region(region));
-                    for &pred_arg in tys.list(preds).iter().rev() {
-                        if let Some(pred_ty) = pred_arg.ty()
-                            && let Some(pred) = tys.as_pred(pred_ty)
-                        {
-                            match tys.pred_kind(pred) {
-                                PredKind::ExTrait(_, args) | PredKind::ExProjection(_, args) => {
-                                    for &arg in tys.list(args).iter().rev() {
-                                        match arg.kind() {
-                                            ArgKind::Region(r) => regions.push(resolve_region(r)),
-                                            ArgKind::Ty(child) => stack.push((child, next)),
-                                            ArgKind::Const(_) => {}
-                                        }
-                                    }
-                                }
-                                PredKind::Trait(_, _)
-                                | PredKind::NotTrait(_, _)
-                                | PredKind::Projection(_, _)
-                                | PredKind::RegionOutlives(_, _)
-                                | PredKind::TypeOutlives(_, _)
-                                | PredKind::WellFormed(_)
-                                | PredKind::ConstHasType(_, _)
-                                | PredKind::ConstEvaluatable(_)
-                                | PredKind::Subtype(_, _)
-                                | PredKind::Coerce(_, _)
-                                | PredKind::AliasEq(_, _)
-                                | PredKind::AliasSub(_, _)
-                                | PredKind::DynCompatible(_)
-                                | PredKind::NormalizesTo(_, _)
-                                | PredKind::ConstEquate(_, _)
-                                | PredKind::Ambiguous
-                                | PredKind::ExAuto(_)
-                                | PredKind::NotAPred => {}
-                            }
-                        }
-                    }
-                }
-                TyKind::Array(inner, _)
-                | TyKind::Slice(inner)
-                | TyKind::Pat(inner, _)
-                | TyKind::RawPtr(inner, _) => {
-                    stack.push((inner, next));
-                }
-                TyKind::Adt(_, args)
-                | TyKind::FnDef(_, args)
-                | TyKind::FnPtr(args, _)
-                | TyKind::Closure(_, args)
-                | TyKind::CoroutineClosure(_, args)
-                | TyKind::Coroutine(_, args)
-                | TyKind::CoroutineWitness(_, args)
-                | TyKind::Tuple(args)
-                | TyKind::Record(_, args)
-                | TyKind::Union(args)
-                | TyKind::Alias { args, .. } => {
-                    for &arg in tys.list(args).iter().rev() {
-                        match arg.kind() {
-                            ArgKind::Region(r) => regions.push(resolve_region(r)),
-                            ArgKind::Ty(child) => stack.push((child, next)),
-                            ArgKind::Const(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(Self::classify_regions(lattice, regions.as_slice()))
+        let mut class = OwnershipClass::Owned;
+        walk_regions(tys, root, alloc, |region| {
+            class = Self::include(lattice, class, resolve_region(region));
+            false
+        }).map_err(|error| match error {
+            WalkLimit::Depth => RegionLatticeError::DepthLimitExceeded { max_depth: MAX_WALK_DEPTH },
+            WalkLimit::Steps => RegionLatticeError::StepLimitExceeded { max_steps: MAX_WALK_STEPS },
+        })?;
+        Ok(class)
     }
 }
 
@@ -1161,6 +948,73 @@ mod tests {
     use crate::cx::TyCx;
     use crate::ids::{Mutability, Region, Ty, UintTy};
     use crate::region_ty::LexicalRegionId;
+
+    #[test]
+    fn join_preserves_a_forward_referenced_ancestor_with_a_parent_hint() {
+        let h = heap();
+        let mut lattice = RegionLattice::new_in(h.alloc());
+        let parent = RegionTier::Local { id: 1, parent: ParentRegion::Module(ModuleScopeId(3)) };
+        assert_eq!(lattice.register_local(2, parent.as_parent()), Ok(()));
+        let child = lattice.resolve_parent(ParentRegion::Local(2));
+        assert_eq!(lattice.join(parent, child), parent);
+        assert_eq!(lattice.join(child, parent), parent);
+    }
+
+    #[test]
+    fn deep_reparenting_cannot_hide_a_cycle_or_common_ancestor() {
+        let h = heap();
+        let mut lattice = RegionLattice::new_in(h.alloc());
+        // Forward references become a long chain when their parents arrive.
+        for i in 0..70 {
+            assert_eq!(lattice.register_local(i, ParentRegion::Local(i + 1)), Ok(()));
+        }
+        assert!(matches!(
+            lattice.register_local(70, ParentRegion::Local(0)),
+            Err(RegionLatticeError::DepthLimitExceeded { .. })
+        ));
+        let module = RegionTier::Module(ModuleScopeId(3));
+        assert_eq!(lattice.register_local(70, module.as_parent()), Ok(()));
+        let leaf = lattice.resolve_parent(ParentRegion::Local(0));
+        let ancestor = lattice.resolve_parent(ParentRegion::Local(69));
+        assert!(lattice.outlives(ancestor, leaf));
+        assert_eq!(lattice.enclosing_module(leaf), Some(ModuleScopeId(3)));
+        assert_eq!(lattice.register_local(71, ancestor.as_parent()), Ok(()));
+        assert_eq!(lattice.join(leaf, lattice.resolve_parent(ParentRegion::Local(71))), ancestor);
+        assert!(matches!(lattice.register_local(69, ParentRegion::Local(68)),
+            Err(RegionLatticeError::ParentCycle { .. })));
+    }
+
+    #[test]
+    fn disjoint_borrows_stay_rejected_after_reparenting() {
+        let h = heap();
+        let mut lattice = RegionLattice::new_in(h.alloc());
+        let actor = ActorScopeId(9);
+        let module = ModuleScopeId(4);
+        lattice.register_actor(actor, None);
+        let class = OwnedCheck::classify_regions(&lattice, &[RegionTier::Module(module), RegionTier::Actor(actor)]);
+        lattice.register_actor(actor, Some(module));
+        assert!(!OwnedCheck::satisfies_outlives(&lattice, class, RegionTier::Actor(actor)));
+    }
+
+    #[test]
+    fn ownership_sees_hidden_const_regions_and_bounds_fanout() {
+        let h = heap();
+        let mut cx = TyCx::new_in(h.alloc());
+        let lattice = RegionLattice::new_in(h.alloc());
+        let args = cx.tys.mk_list(&[Region::STATIC.arg()]);
+        let def = cx.tys.def(blaze_id::ItemKey(blaze_id::ContentId([1; 32])));
+        let len = cx.tys.const_unevaluated(def, args);
+        let array = cx.tys.array(Ty::BOOL, len);
+        assert_eq!(
+            OwnedCheck::classify_ty(&cx.tys, &lattice, array, |_| RegionTier::Program, h.alloc()),
+            Ok(OwnershipClass::ProgramBorrowed)
+        );
+        let wide = cx.tys.tuple_of(&[Ty::BOOL; super::MAX_WALK_STEPS + 1]);
+        assert!(matches!(
+            OwnedCheck::classify_ty(&cx.tys, &lattice, wide, |_| RegionTier::Program, h.alloc()),
+            Err(RegionLatticeError::StepLimitExceeded { .. })
+        ));
+    }
 
     #[test]
     fn full_hierarchy_transitivity_and_meet_join() {

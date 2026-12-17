@@ -181,23 +181,23 @@ fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-#[blaze::pure(trusted = "split_at_checked returns sub-slices without mutating state")]
+#[blaze::pure(trusted = "slice get returns sub-slices without mutating state")]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 fn strip_byte_prefix<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    let (head, tail) = bytes.split_at_checked(prefix.len())?;
-    (head == prefix).then_some(tail)
+    let head = bytes.get(..prefix.len())?;
+    (head == prefix).then_some(bytes.get(prefix.len()..)?)
 }
 
-#[blaze::pure(trusted = "split_at_checked returns sub-slices without mutating state")]
+#[blaze::pure(trusted = "slice get returns sub-slices without mutating state")]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 fn strip_byte_suffix<'a>(bytes: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
     let cut = bytes.len().checked_sub(suffix.len())?;
-    let (init, tail) = bytes.split_at_checked(cut)?;
-    (tail == suffix).then_some(init)
+    let tail = bytes.get(cut..)?;
+    (tail == suffix).then_some(bytes.get(..cut)?)
 }
 
 impl AsRef<OsStr> for OsStr {
@@ -368,10 +368,7 @@ impl HostPath {
             let empty: &[u8] = &[];
             let (rest, part) = match rfind_byte(bytes, b'/') {
                 None => (empty, bytes),
-                Some(at) => match (bytes.get(..at), at.checked_add(1).and_then(|start| bytes.get(start..))) {
-                    (Some(rest), Some(part)) => (rest, part),
-                    _ => return None,
-                },
+                Some(at) => (bytes.get(..at)?, bytes.get(at.checked_add(1)?..)?),
             };
             if part == b"." {
                 bytes = rest;

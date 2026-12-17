@@ -97,6 +97,8 @@ use core::fmt;
 
 use blaze_own::planted::Plants;
 
+use crate::safety::IntNarrowExt;
+
 pub mod advise;
 mod brief;
 mod chain;
@@ -354,7 +356,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         let level = opts.level;
         let slots = if level.keeps(Level::Spans) { OPENS } else { 0 };
         let mut opens = blaze_own::Vec::try_with_capacity_in(slots, alloc)
-            .map_err(|_| TelemetryError::Reserve { what: "the open table", bytes: slots * size_of::<Option<Opened>>() })?;
+            .map_err(|_| TelemetryError::Reserve { what: "the open table", bytes: slots.saturating_mul(size_of::<Option<Opened>>()) })?;
         for _ in 0..slots {
             opens.push(None);
         }
@@ -391,7 +393,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// The open in `slot`, taken out of the table when it is of the kind asked (a span, or a
     /// task); otherwise left as it is.
     fn take_open(&mut self, slot: Slot, span: bool) -> Option<Opened> {
-        let held = self.opens.get_mut(slot.0 as usize)?;
+        let held = self.opens.get_mut(crate::int::idx(slot.0))?;
         let kind_asked = match held {
             Some(Opened::Span { .. }) => span,
             Some(Opened::Task { .. }) => !span,
@@ -401,10 +403,11 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     }
 
     /// A free slot of the open table, or `None` (counted) when it is full or not kept.
-    fn free_slot(&mut self) -> Option<usize> {
-        let free = self.opens.iter().position(Option::is_none);
+    fn free_slot(&mut self) -> Option<(usize, Slot)> {
+        let free = self.opens.iter().position(Option::is_none)
+            .and_then(|index| index.try_u32().map(|id| (index, Slot(id))));
         if free.is_none() {
-            self.unrecorded += 1;
+            self.unrecorded = self.unrecorded.saturating_add(1);
         }
         free
     }
@@ -417,13 +420,13 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
             return None;
         }
         self.seen(wall_ns);
-        let free = self.free_slot()?;
+        let (free, slot) = self.free_slot()?;
         let open = self.open(parent, name, wall_ns, at);
         let path = open.path;
-        self.open_seq += 1;
+        self.open_seq = self.open_seq.saturating_add(1);
         let seq = self.open_seq;
         self.opens[free] = Some(Opened::Span { seq, open, nested: Brief::ZERO });
-        Some((Slot(free as u32), path))
+        Some((slot, path))
     }
 
     /// The span of `slot` closed at `wall_ns`, `now` its snapshot: its row takes one close,
@@ -435,14 +438,14 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// has no way to return an error.
     pub fn span_close(&mut self, slot: Slot, wall_ns: u64, now: Brief) {
         let Some(Opened::Span { open, nested, .. }) = self.take_open(slot, true) else {
-            self.unrecorded += 1;
+            self.unrecorded = self.unrecorded.saturating_add(1);
             return;
         };
         let mut at = open.at;
         at.plus(&nested);
         // The open is this cell's (it came from its own table): `close` cannot refuse it.
         if self.close(Open { at, ..open }, wall_ns, now, blaze_own::planted::NoPlant).is_err() {
-            self.unrecorded += 1;
+            self.unrecorded = self.unrecorded.saturating_add(1);
         }
     }
 
@@ -451,19 +454,23 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// table and becomes the worker's current task (its waits' records name it).
     pub fn task_open(&mut self, name: &'static str, path: &SpanPath, wall_ns: u64, at: Brief) -> Begun {
         self.seen(wall_ns);
-        self.serial += 1;
-        self.depth += 1;
-        let task = (u64::from(self.worker) << 40) | self.serial;
-        let slot = if self.level.keeps(Level::Spans) {
-            self.free_slot().map(|free| {
-                self.open_seq += 1;
+        self.serial = self.serial.saturating_add(1);
+        self.depth = self.depth.saturating_add(1);
+        // An unrepresentable task must not alias another worker's chain record.
+        let slot = if !self.level.keeps(Level::Spans) {
+            None
+        } else if self.serial >= (1u64 << 40) || self.worker >= (1u32 << 24) {
+            self.unrecorded = self.unrecorded.saturating_add(1);
+            None
+        } else {
+            let task = (u64::from(self.worker) << 40) | self.serial;
+            self.free_slot().map(|(free, slot)| {
+                self.open_seq = self.open_seq.saturating_add(1);
                 let seq = self.open_seq;
                 let below = self.current.replace(Current { task, waited: 0 });
                 self.opens[free] = Some(Opened::Task { seq, task, name, start: wall_ns, at, path: *path, nested: Brief::ZERO, below });
-                Slot(free as u32)
+                slot
             })
-        } else {
-            None
         };
         Begun { name, start: wall_ns, slot }
     }
@@ -489,7 +496,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
             return;
         };
         let Some(Opened::Task { seq, task, name, start, at, path, nested, below }) = self.take_open(slot, false) else {
-            self.unrecorded += 1;
+            self.unrecorded = self.unrecorded.saturating_add(1);
             self.pool.task_ended(begun.name, wall, failed);
             return;
         };
@@ -505,10 +512,11 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         // tasks and underflowed `u64` counters to `~18.4e18`).
         for opened in self.opens.iter_mut().flatten() {
             match opened {
-                Opened::Span { seq: open_seq, nested, .. } | Opened::Task { seq: open_seq, nested, .. } if *open_seq < seq => {
-                    nested.plus(&own);
+                Opened::Span { seq: open_seq, nested, .. } | Opened::Task { seq: open_seq, nested, .. } => {
+                    if *open_seq < seq {
+                        nested.plus(&own);
+                    }
                 }
-                _ => {}
             }
         }
         self.task_ended(TaskRec { task, name, start, end: wall_ns, own_ns: wall.saturating_sub(waited) }, failed);
@@ -556,7 +564,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// snapshot ([`Cell::snapshot`]): the token its close hands back.
     #[inline]
     pub fn open(&mut self, parent: &SpanPath, name: &'static str, wall_ns: u64, at: Brief) -> Open {
-        self.opened += 1;
+        self.opened = self.opened.saturating_add(1);
         let path = match self.level {
             Level::Totals => SpanPath::ROOT,
             Level::Spans | Level::Detail => parent.child(name),
@@ -579,7 +587,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         if plant.has(TelemetryPlant::SpanLeftOpen) {
             return Ok(());
         }
-        self.closed += 1;
+        self.closed = self.closed.saturating_add(1);
         if self.level.keeps(Level::Spans) {
             self.spans.close(&open.path, wall_ns.saturating_sub(open.wall_ns), now.since(&open.at));
         }
@@ -601,7 +609,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         };
         tally.waited(rec.on, id, ns);
         if let Some(current) = self.current.as_mut() {
-            current.waited = current.waited.wrapping_add(ns);
+            current.waited = current.waited.saturating_add(ns);
         }
         if self.level.keeps(Level::Spans) {
             self.waits.record(rec.on, ns);
@@ -637,7 +645,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
 
     /// Spans opened and not closed.
     pub fn open_spans(&self) -> u64 {
-        self.opened.wrapping_sub(self.closed)
+        self.opened.saturating_sub(self.closed)
     }
 
     pub(crate) fn parts(&self) -> (&Spans<A>, &Waits<A>, &Effects<A>, &Pool, &Chain<A>, &Sites<A>) {

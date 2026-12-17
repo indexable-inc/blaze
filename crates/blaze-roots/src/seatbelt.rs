@@ -165,8 +165,14 @@ mod tests {
             SbplRule { path: "/usr/bin/true", subtree: false, access: SbplAccess::Exec },
             SbplRule { path: "/tmp/out", subtree: true, access: SbplAccess::Write },
         ];
-        let buf = render_sbpl(plain.into_iter(), alloc).expect("plain profile renders");
-        let text = core::str::from_utf8(&buf[..buf.len() - 1]).expect("valid utf8");
+        let buf = match render_sbpl(plain.into_iter(), alloc) {
+            Ok(buf) => buf,
+            Err(err) => panic!("plain profile renders: {err:?}"),
+        };
+        let text = match core::str::from_utf8(&buf[..buf.len() - 1]) {
+            Ok(text) => text,
+            Err(err) => panic!("valid utf8: {err:?}"),
+        };
         assert!(!text.contains("/private/var/tmp"), "plain profile must not mention /private/var/tmp:\n{text}");
         assert!(!text.contains("sh-thd"), "plain profile must not mention sh-thd:\n{text}");
 
@@ -175,8 +181,14 @@ mod tests {
             SbplRule { path: "/bin/bash", subtree: false, access: SbplAccess::Exec },
             SbplRule { path: "/tmp/out", subtree: true, access: SbplAccess::Write },
         ];
-        let buf = render_sbpl(with_bash.into_iter(), alloc).expect("bash profile renders");
-        let text = core::str::from_utf8(&buf[..buf.len() - 1]).expect("valid utf8");
+        let buf = match render_sbpl(with_bash.into_iter(), alloc) {
+            Ok(buf) => buf,
+            Err(err) => panic!("bash profile renders: {err:?}"),
+        };
+        let text = match core::str::from_utf8(&buf[..buf.len() - 1]) {
+            Ok(text) => text,
+            Err(err) => panic!("valid utf8: {err:?}"),
+        };
         assert!(text.contains("(allow file-write-data (literal \"/private/var/tmp\"))"), "missing W_OK rule:\n{text}");
         assert!(text.contains("sh-thd(\\.|-)[^/]+$"), "missing narrow sh-thd regex:\n{text}");
         assert!(!text.contains("(subpath \"/private/var/tmp\")"), "must never open global /private/var/tmp:\n{text}");
@@ -184,8 +196,14 @@ mod tests {
 
         // 3. With /bin/sh Exec (macOS /bin/sh delegates to bash 3.2): same narrow rule.
         let with_sh = [SbplRule { path: "/bin/sh", subtree: false, access: SbplAccess::Exec }];
-        let buf = render_sbpl(with_sh.into_iter(), alloc).expect("sh profile renders");
-        let text = core::str::from_utf8(&buf[..buf.len() - 1]).expect("valid utf8");
+        let buf = match render_sbpl(with_sh.into_iter(), alloc) {
+            Ok(buf) => buf,
+            Err(err) => panic!("sh profile renders: {err:?}"),
+        };
+        let text = match core::str::from_utf8(&buf[..buf.len() - 1]) {
+            Ok(text) => text,
+            Err(err) => panic!("valid utf8: {err:?}"),
+        };
         assert!(text.contains("sh-thd(\\.|-)[^/]+$"), "missing narrow sh-thd regex for /bin/sh:\n{text}");
     }
 }

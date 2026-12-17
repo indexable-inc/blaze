@@ -32,7 +32,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let arg_ids = self.body.expr_list(args)?;
         let use_list = self.body.fmt_use_list(uses)?;
         if f.state == 0 {
-            if use_list.iter().any(|u| u.arg as usize >= arg_ids.len()) {
+            if use_list.iter().any(|u| crate::u32_to_usize(u.arg) >= arg_ids.len()) {
                 return Err(CheckError::Malformed(Malformed::List {
                     column: "fmt_uses",
                     start: uses.start,
@@ -41,14 +41,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 .into());
             }
         } else {
-            let i = f.a - 1;
-            let t = self.ret;
-            self.fmt_uses_of(arg_ids[i as usize], i, t, uses)?;
+            let malformed = CheckError::Malformed(Malformed::Expr(e));
+            let i = f.a.checked_sub(1).ok_or(malformed)?;
+            let &arg = arg_ids.get(crate::u32_to_usize(i)).ok_or(malformed)?;
+            self.fmt_uses_of(arg, i, self.ret, uses)?;
         }
-        if (f.a as usize) < arg_ids.len() {
-            let i = f.a;
-            f.a += 1;
-            let arg = arg_ids[i as usize];
+        if let Some(&arg) = arg_ids.get(crate::u32_to_usize(f.a)) {
+            f.a = f.a.checked_add(1).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
             self.resume(f, 1)?;
             self.push_expr(arg, Expectation::None, Then::Nothing)?;
             return Ok(Flow::Wait);
@@ -117,14 +116,17 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let prev_place = self.place;
         self.place = Cause::Expr(arg);
+        let mut limit = false;
         let found: Result<Option<()>, Stop> = self.commit_if(|m| {
-            let (steps, _limit) = m.autoderef(t, false)?;
+            let (steps, reached_limit) = m.autoderef(t, false)?;
+            limit = reached_limit;
             for (idx, step) in steps.iter().enumerate() {
                 if m.commit_if(|m| Ok::<_, Stop>(m.unify(step.ty, usize_)?.then_some(())))?.is_some() {
                     if has_value && idx > 0 {
                         let borrowed = m.mk(TyView::Ref(Mutbl::Not, t))?;
                         m.adjust.push((arg, AdjustKind::Borrow { mutbl: Mutbl::Not, two_phase: false, raw: false }, borrowed));
-                        m.adjust.push((arg, AdjustKind::Deref { overloaded: None }, steps[0].ty));
+                        let first = steps.first().ok_or(CheckError::Malformed(Malformed::Expr(arg)))?;
+                        m.adjust.push((arg, AdjustKind::Deref { overloaded: None }, first.ty));
                     }
                     m.adjust_autoderef(arg, &steps, idx);
                     m.adjust.push((arg, AdjustKind::Borrow { mutbl: Mutbl::Not, two_phase: false, raw: false }, ref_usize));
@@ -137,7 +139,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if found?.is_some() {
             return Ok(t);
         }
-        self.diag(DiagCode::Mismatch, At::Expr(arg), About::types(usize_, t));
+        let code = if limit { DiagCode::RecursionLimit } else { DiagCode::Mismatch };
+        self.diag(code, At::Expr(arg), About::types(usize_, t));
         let borrowed = self.mk(TyView::Ref(Mutbl::Not, t))?;
         self.adjust.push((arg, AdjustKind::Borrow { mutbl: Mutbl::Not, two_phase: false, raw: false }, borrowed));
         Ok(t)
@@ -146,6 +149,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// `operand.await`.
     pub(crate) fn expr_await(&mut self, f: Frame, e: ExprId, operand: ExprId) -> Result<Flow, Stop> {
         if f.state == 0 {
+            self.deny_edition_async(At::Expr(e));
             self.resume(f, 1)?;
             self.push_expr(operand, Expectation::None, Then::Nothing)?;
             return Ok(Flow::Wait);

@@ -33,7 +33,7 @@ pub fn load_genui(app: &App, strip: f32) -> Result<u64, String> {
     root.entity().set(SafeAreaInset { l: 0.0, r: 0.0, t: strip, b: 0.0 });
     let root_id = root.id();
     w.system_named::<&Node>("GalleryOnly").without(Offscreen::id()).each_entity(move |e, _| {
-        if *e.id() != root_id && !e.parent().is_some_and(|p| p.has(Node::id())) {
+        if e.id().0 != root_id && !e.parent().is_some_and(|p| p.has(Node::id())) {
             e.add(Offscreen::id());
         }
     });
@@ -103,10 +103,10 @@ pub fn load(app: &App, strip: f32, prims: bool) -> Result<(), String> {
     let root = w.try_lookup(root).ok_or_else(|| format!("the gallery scene has no {root}"))?;
     root.set(SafeAreaInset { l: 0.0, r: 0.0, t: strip, b: 0.0 });
     root.set(GalleryStep::default());
-    let root_id = *root.id();
+    let root_id = root.id().0;
     // Only the gallery draws: every other root (the window, the title bar, a palette) is out of the frame.
     w.system_named::<&Node>("GalleryOnly").without(Offscreen::id()).each_entity(move |e, _| {
-        if *e.id() != root_id && !e.parent().is_some_and(|p| p.has(Node::id())) {
+        if e.id().0 != root_id && !e.parent().is_some_and(|p| p.has(Node::id())) {
             e.add(Offscreen::id());
         }
     });
@@ -157,11 +157,12 @@ fn table_rows(w: WorldRef<'_>) {
     let data = Table {
         cols: vec![col("#", Align::End), col("title", Align::Auto), col("url", Align::Auto), col("resolved", Align::Auto), col("score", Align::Auto)],
         rows: (0..1_000u32)
-            .map(|i| {
+            .zip(sites.into_iter().cycle())
+            .map(|(i, site)| {
                 vec![
                     Cell::new(Kind::Dim, i.to_string()),
                     Cell::new(Kind::Text, format!("Result {i}: a title long enough to be cut at the column's edge")),
-                    Cell::new(Kind::Url, sites[i as usize % sites.len()]),
+                    Cell::new(Kind::Url, site),
                     Cell::new(Kind::Bool, if i % 3 == 0 { "false" } else { "true" }),
                     Cell::new(Kind::Number, format!("{:.1}", f64::from((i * 37) % 100) / 10.0)),
                 ]

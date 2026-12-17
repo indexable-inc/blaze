@@ -2,9 +2,8 @@
 //! ignore patterns (git's `t3070-wildmatch.sh` rows that are about one path), every refusal,
 //! and the matcher against a naive recursive reference as a property.
 
-use std::{string::String as StdString, vec::Vec as StdVec};
-
-use blaze_sim::{Config, check};
+use blaze_own::{DropWith, Erased, FixedString, LinearGuard, cap};
+use blaze_sim::{Config, Root, check};
 
 use super::*;
 
@@ -128,10 +127,48 @@ fn posix_classes_and_characters() {
 }
 
 #[test]
+fn hyphen_before_named_class_is_literal() {
+    let class = pat("[é-[:digit:]]");
+    for ch in ["é", "-", "7"] {
+        assert!(class.matches(ch), "{ch}");
+    }
+    assert!(!class.matches("i"));
+    assert!(!pat("[!é-[:digit:]]").matches("7"));
+    assert!(pat(r"[é\-[:digit:]]").matches("-"));
+    assert!(pat("[A-[:x]").matches("B"));
+    assert_eq!(PathPattern::new("[é-[:oops:]]"), Err(PathPatternError::UnknownClass { at: 4 }));
+    assert_eq!(PathPattern::new("[é-[:digit2:]]"), Err(PathPatternError::UnknownClass { at: 4 }));
+    assert_eq!(PathPattern::new("[é-[:λ:]]"), Err(PathPatternError::UnknownClass { at: 4 }));
+}
+
+#[test]
+fn segment_boundaries_are_lexical() {
+    for (pattern, path, want) in [
+        ("a/b", "/a/b", false),
+        ("a/b", "a/b/", false),
+        ("a/b", "a//b", false),
+        ("a//b", "a//b", true),
+        ("a/b", "a/./b", false),
+        ("a/**/b", "a/../.hidden/b", true),
+        ("**/b", r"a\b", false),
+        (r"a\\b", r"a\b", true),
+        ("a?b", "a\0b", true),
+        ("[z-a]", "z", false),
+        ("[!z-a]", "z", true),
+        ("*?[α-ω]", "🦀éβ", true),
+        ("{a,{b,c}}", "b", false),
+    ] {
+        assert_eq!(pat(pattern).matches(path), want, "{pattern:?} on {path:?}");
+    }
+}
+
+#[test]
 fn refusals_name_their_offset() {
     assert_eq!(PathPattern::new(""), Err(PathPatternError::Empty));
     assert_eq!(PathPattern::new("a[bc"), Err(PathPatternError::UnclosedClass { at: 1 }));
     assert_eq!(PathPattern::new("[!]"), Err(PathPatternError::UnclosedClass { at: 0 }));
+    assert_eq!(PathPattern::new("[]"), Err(PathPatternError::UnclosedClass { at: 0 }));
+    assert_eq!(PathPattern::new("é[a-"), Err(PathPatternError::UnclosedClass { at: 2 }));
     assert_eq!(PathPattern::new("[[:alpha:]"), Err(PathPatternError::UnclosedClass { at: 0 }));
     assert_eq!(PathPattern::new("x[[:word:]]"), Err(PathPatternError::UnknownClass { at: 2 }));
     assert_eq!(PathPattern::new("a\\"), Err(PathPatternError::TrailingEscape { at: 1 }));
@@ -144,21 +181,30 @@ fn refusals_name_their_offset() {
 
 /// A naive recursive matcher over the same language, the spec the iterative one is held to.
 mod reference {
+    use core::str::Split;
+
     pub fn matches(pattern: &str, path: &str) -> bool {
-        let pattern: Vec<&str> = pattern.split('/').collect();
-        let path: Vec<&str> = if path.is_empty() { Vec::new() } else { path.split('/').collect() };
-        segments(&pattern, &path)
+        let mut names = path.split('/');
+        if path.is_empty() {
+            let _empty = names.next();
+        }
+        segments(pattern.split('/'), names)
     }
 
-    use std::vec::Vec;
-
-    fn segments(pattern: &[&str], path: &[&str]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some((&"**", [])) => !path.is_empty(),
-            Some((&"**", rest)) => (0..=path.len()).any(|skip| segments(rest, &path[skip..])),
-            Some((first, rest)) => match path.split_first() {
-                Some((name, tail)) => segment(first.as_bytes(), name.as_bytes()) && segments(rest, tail),
+    fn segments(mut pattern: Split<'_, char>, mut path: Split<'_, char>) -> bool {
+        match pattern.next() {
+            None => path.next().is_none(),
+            Some("**") if pattern.clone().next().is_none() => path.next().is_some(),
+            Some("**") => loop {
+                if segments(pattern.clone(), path.clone()) {
+                    break true;
+                }
+                if path.next().is_none() {
+                    break false;
+                }
+            },
+            Some(first) => match path.next() {
+                Some(name) => segment(first.as_bytes(), name.as_bytes()) && segments(pattern, path),
                 None => false,
             },
         }
@@ -179,23 +225,26 @@ mod reference {
 #[test]
 fn property_matches_the_recursive_reference() {
     check(Config::DEFAULT, |tape| {
-        let draw = |label: &'static str, wild: bool| -> StdString {
+        let draw = |label: &'static str, wild: bool| -> FixedString<11> {
             let count: usize = tape.int_in(1..=4, label);
-            let mut segments: StdVec<StdString> = StdVec::new();
+            let mut text = FixedString::new();
             for _ in 0..count {
                 let choice: u8 = tape.int_in(0..=if wild { 6 } else { 2 }, label);
                 let segment = match choice {
-                    0 => StdString::from("a"),
-                    1 => StdString::from("b"),
-                    2 => StdString::from("ab"),
-                    3 => StdString::from("*"),
-                    4 => StdString::from("**"),
-                    5 => StdString::from("a*"),
-                    _ => StdString::from("?b"),
+                    0 => "a",
+                    1 => "b",
+                    2 => "ab",
+                    3 => "*",
+                    4 => "**",
+                    5 => "a*",
+                    _ => "?b",
                 };
-                segments.push(segment);
+                if !text.is_empty() {
+                    text.try_push('/').unwrap();
+                }
+                text.try_push_str(segment).unwrap();
             }
-            segments.join("/")
+            text
         };
         let pattern = draw("pattern", true);
         let path = draw("path", false);
@@ -205,4 +254,28 @@ fn property_matches_the_recursive_reference() {
             "{pattern} on {path}"
         );
     });
+}
+
+#[test]
+fn long_anchored_suffixes_and_disjoint_star_runs() {
+    let storage = Erased::new(Root::default());
+    let a = storage.handle();
+    let mut pattern = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    let mut longer = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    with alloc = a {
+        pattern.push_str("**/");
+        for _ in 0..16_384 {
+            pattern.push_str("a/");
+            longer.push_str("a/a/");
+        }
+        pattern.push('b');
+        longer.push('c');
+    };
+    assert!(pat(&pattern).matches(pattern.strip_prefix("**/").unwrap()));
+    assert!(!pat(&pattern).matches(&longer));
+    assert!(pat("**/**/x").matches("x"));
+    assert!(!pat("a/**/x").matches("x"));
+    assert!(pat("α*β**γ*δ").matches("αβγδ"));
+    assert!(!pat("a*aa*a").matches("aaa"));
+    assert!(pat(r"x\*y*").matches("x*y"));
 }

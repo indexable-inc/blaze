@@ -66,7 +66,10 @@
 //! PLAIN_DICTIONARY). Anything else (another codec or encoding, a nested group, a null list
 //! element) is a
 //! [`ParquetError`] naming the column and what it is, never a guess. Every length read is held
-//! to the bytes it lies in.
+//! to the bytes it lies in. Data and dictionary page counts must fit Parquet's signed 32-bit
+//! fields. Pages and decoded column buffers are each limited to 1 GiB. Pages with levels or
+//! non-PLAIN encodings expand to at most 2^24 entries. The writer cuts pages at row
+//! boundaries and rejects a single list that exceeds the level limit.
 //!
 //! # Merges ([`Concat`])
 //!
@@ -80,9 +83,6 @@
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
-
-#[cfg(test)]
-extern crate alloc;
 
 use core::fmt;
 

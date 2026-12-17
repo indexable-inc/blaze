@@ -53,7 +53,7 @@
 //! filer that wants one list per set of reads sorts them.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -76,4 +76,4 @@ pub use chain::{
     keep_answer, lookup, walk,
 };
 pub use keys::{AnswerKey, Digest, Slot, list_key};
-pub use list::{LAYOUT, ListError, ListRef, Reads, empty_list, write_list, write_list_with};
+pub use list::{LAYOUT, ListError, ListRef, Reads, WriteError, empty_list, write_list, write_list_with};

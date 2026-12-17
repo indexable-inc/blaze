@@ -25,23 +25,27 @@ impl Packer {
         if area <= 0.0 {
             return 0.0;
         }
-        ((f64::from(self.y) * f64::from(self.width) + f64::from(self.x) * f64::from(self.shelf_h))
-            / area) as f32
+        let used = f64::from(self.y) * f64::from(self.width) + f64::from(self.x) * f64::from(self.shelf_h);
+        crate::numeric::to_f32(used / area)
     }
 
     /// Top-left of a free `w` by `h` rectangle, or None when the atlas is full.
     pub fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        let (pw, ph) = (w + 2 * PAD, h + 2 * PAD);
+        let (pw, ph) = (w.checked_add(2 * PAD)?, h.checked_add(2 * PAD)?);
         if pw > self.width || ph > self.height {
             return None;
         }
-        if self.x + pw > self.width {
-            self.y += self.shelf_h;
+        // Check the candidate shelf before advancing the pen. A failed large
+        // glyph must leave the rest of the current shelf available.
+        let wrap = pw > self.width - self.x;
+        let y = if wrap { self.y + self.shelf_h } else { self.y };
+        if ph > self.height - y {
+            return None;
+        }
+        if wrap {
+            self.y = y;
             self.x = 0;
             self.shelf_h = 0;
-        }
-        if self.y + ph > self.height {
-            return None;
         }
         let at = (self.x + PAD, self.y + PAD);
         self.x += pw;

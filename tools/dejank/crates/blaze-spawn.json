@@ -1,0 +1,192 @@
+{
+  "crate": "blaze-spawn",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 4181,
+  "fixed": [
+    {
+      "pr": 3920,
+      "lane": "H39",
+      "severity": "P0",
+      "summary": "Harden descriptor leaks, child reaping/signal reporting, ELF64/VM/WHPX bounds, statx/clone3 ABI, and el1_stub page-descriptor validation",
+      "mechanism": "Hardened FD close-on-exec and leak cleanup, child reaping/wait-status/signal reporting, scheduler and futex/timer deadlines, ELF64 segment/alignment/overlap/stack preflighting, VM memory/symlink/rename bounds, WHPX 4 KiB boot-page and RAM bounds, statx/clone3 ABI handling, and el1_stub page-descriptor validation while preserving edition = blaze-2026.11.",
+      "files": [
+        "crates/blaze-spawn/src/el1_stub.rs",
+        "crates/blaze-spawn/src/elf64.rs",
+        "crates/blaze-spawn/src/hv_windows_whpx.rs",
+        "crates/blaze-spawn/src/linux_abi.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_sentry_tests.rs",
+        "crates/blaze-spawn/src/linux_vm.rs",
+        "crates/blaze-spawn/src/sentry.rs",
+        "crates/blaze-spawn/src/sentry_tests.rs",
+        "crates/blaze-spawn/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3966,
+      "lane": "H86",
+      "severity": "P1",
+      "summary": "Fix simulated Linux AF_UNIX duplex socketpairs, blocking waits, CLONE_FILES sharing, open-description epoll/EPOLLET fairness, and signal mask/resume delivery",
+      "mechanism": "Replaced one-way pipe backing for AF_UNIX socketpair with true duplex buffers, blocking wait/wakeup queues, half/full shutdown POLLRDHUP/POLLHUP readiness, MSG_PEEK and unnamed addrlen handling, SIGPIPE delivery with MSG_NOSIGNAL suppression, local sendmsg/recvmsg scatter/gather, separated local socket identity from external socket quota, implemented CLONE_FILES shared FD tables with exec detachment, bound epoll interests to FileDescId with EPOLLET transitions and round-robin cursor, honored temporary sigmasks in ppoll/epoll_pwait[2], and delivered pending unblocked signals on rt_sigprocmask/rt_sigreturn/thread resume.",
+      "files": [
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_sentry_tests.rs",
+        "crates/blaze-spawn/src/linux_vm.rs"
+      ]
+    },
+    {
+      "pr": 3987,
+      "lane": "H134",
+      "severity": "P2",
+      "summary": "Enforce crate-root #![forbid(unsafe_code)] and 48-bit aligned TTBR0_EL1 check in el1_stub",
+      "mechanism": "Verified zero unsafe sites across crates/blaze-spawn/src, added crate-root #![forbid(unsafe_code)] in lib.rs, and asserted ttbr0_el1 & !PAGE_GPA_MASK == 0 in El1BootRegisters::for_el0_entry.",
+      "files": [
+        "crates/blaze-spawn/src/el1_stub.rs",
+        "crates/blaze-spawn/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P1",
+      "summary": "Reject unsupported guest setup, bound guest memory and wire records, and preserve descriptor and child state across errors.",
+      "mechanism": "Validate machine settings, WHPX mappings and boot permissions, ELF load ranges, stack layout and page arithmetic. Stage file mappings and sparse remap growth before committing changes. Check guest buffers, clone arguments and RPC frame lengths before access or allocation. Separate close-on-exec flags from shared file descriptions, clean up failed descriptor installations, and preserve wait status through reaping. Preflight wire widths and reject malformed request and answer fields.",
+      "files": [
+        "crates/blaze-spawn/src/answer.rs",
+        "crates/blaze-spawn/src/el1_stub.rs",
+        "crates/blaze-spawn/src/elf64.rs",
+        "crates/blaze-spawn/src/guarded.rs",
+        "crates/blaze-spawn/src/hv_windows_whpx.rs",
+        "crates/blaze-spawn/src/lib.rs",
+        "crates/blaze-spawn/src/linux_abi.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_sentry_tests.rs",
+        "crates/blaze-spawn/src/linux_vm.rs",
+        "crates/blaze-spawn/src/request.rs",
+        "crates/blaze-spawn/src/sentry.rs",
+        "crates/blaze-spawn/src/sentry_tests.rs",
+        "crates/blaze-spawn/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H264",
+      "severity": "P1",
+      "summary": "Exclude host RAM views during WHPX execution and replace ten Stage-0 calls.",
+      "mechanism": "Require exclusive driver borrows for ram and run, removing the Cell flag and callback checks. Use quotient and remainder for stat blocks and descriptor sets, the last included byte for nonempty page ranges and map_or for optional thread and deadline checks.",
+      "files": [
+        "crates/blaze-spawn/src/hv_windows_whpx.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_vm.rs"
+      ]
+    },
+    {
+      "lane": "H320",
+      "severity": "P1",
+      "summary": "Bound initial GuardedVec reservations and remove Stage-0-incompatible Linux ABI checks.",
+      "mechanism": "Cap initial reservations at 1 MiB by element size and preserve public slice indexing semantics. Remove 56 offset_of! checks while retaining compile-time size and alignment assertions.",
+      "files": [
+        "crates/blaze-spawn/src/guarded.rs",
+        "crates/blaze-spawn/src/linux_abi.rs"
+      ]
+    },
+    {
+      "lane": "H348",
+      "severity": "P1",
+      "summary": "Make the cleanup callback type and Linux constant conversion explicit.",
+      "mechanism": "Coerce the release callback through its higher-ranked function type and encode the constant boolean without a cast. Existing cap::Vec and GuardedVec storage already supplies teardown.",
+      "files": [
+        "crates/blaze-spawn/src/guarded.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs"
+      ]
+    },
+    {
+      "lane": "H380",
+      "severity": "P1",
+      "summary": "Audit sentry return values and public errors.",
+      "mechanism": "Production let _ bindings discard clock trap replies, wake counts, collection removals or a mutable reference. None discards a Result. The sentry and guest loader retain their public error types.",
+      "files": []
+    },
+    {
+      "lane": "H406",
+      "severity": "P1",
+      "summary": "Remove exposed allocator-backed register boxes, queues, sparse page maps and unchecked GuardedVec indexing. Report guest allocation failures and roll back partial records.",
+      "mechanism": "Use inline registers for SentryEffect Resume, PageFaultResolved and SwitchThread. Guard cap::VecDeque for stdin, PipeState.buf and VirtualSocketState.rx_buf and cap::BTreeMap for GuestAddressSpace.pages and directory merging. Make frame allocation, COW splits, push_stdin, CowVfs::list_dir and encode_linux_dirent64 fallible. Remove Index and IndexMut. GuardedVec capacity constructors, from_elem, resize, insert_shift and remove_shift report failures. Expose fallible GuardedVec and GuardedString copy and growth methods. Return allocation errors from ReadLog::canonical_entries, ReadLog::digest and DeterministicSentry::collect_written. SpawnRequest::encode and GuestRpcMsg::encode restore the destination prefix on failure. Request, answer and guest RPC decoding return Malformed::Allocation and guard nested owners.",
+      "files": [
+        "crates/blaze-spawn/src/answer.rs",
+        "crates/blaze-spawn/src/elf64.rs",
+        "crates/blaze-spawn/src/guarded.rs",
+        "crates/blaze-spawn/src/hv_windows_whpx.rs",
+        "crates/blaze-spawn/src/lib.rs",
+        "crates/blaze-spawn/src/linux_abi.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_sentry_tests.rs",
+        "crates/blaze-spawn/src/linux_vm.rs",
+        "crates/blaze-spawn/src/request.rs",
+        "crates/blaze-spawn/src/sentry.rs",
+        "crates/blaze-spawn/src/sentry_tests.rs",
+        "crates/blaze-spawn/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H445",
+      "severity": "P1",
+      "summary": "Remove the private ByteQueue and ResidentPages Deref implementations and production indexing. Handle allocation and conversion failures at the guest, ELF, digest and wire boundaries.",
+      "mechanism": "Use explicit deque iteration and sparse map views. Access fixed ABI fields with const bounds and register patterns. Explicitly release removed descriptor records and return allocation causes in TreeError::NoRoom and ElfError::Allocation. Guest execve reports ENOMEM for allocation failures during both ELF probing and image construction. ElfError no longer derives Hash because AllocFailure does not implement it.",
+      "files": [
+        "crates/blaze-spawn/src/digest.rs",
+        "crates/blaze-spawn/src/elf64.rs",
+        "crates/blaze-spawn/src/guarded.rs",
+        "crates/blaze-spawn/src/hv_windows_whpx.rs",
+        "crates/blaze-spawn/src/lib.rs",
+        "crates/blaze-spawn/src/linux_abi.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_vm.rs",
+        "crates/blaze-spawn/src/sentry.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "H406 leaves SpawnAnswer::encode infallible when its output vector cannot grow.",
+      "files": [
+        "crates/blaze-spawn/src/answer.rs",
+        "crates/blaze-spawn/src/lib.rs"
+      ],
+      "blocked_by": "blaze-proc-macro calls encode in crates/blaze-proc-macro/src/spawn_records.rs:87 and crates/blaze-proc-macro/src/spawn_route_tests.rs:440."
+    },
+    {
+      "severity": "P2",
+      "summary": "H406 leaves SpawnRequest::new allocating fixed environment fields and diagnostic strings infallibly. Allocation refusal needs a new RequestError variant.",
+      "files": [
+        "crates/blaze-spawn/src/request.rs"
+      ],
+      "blocked_by": "blaze-build-script exhaustively matches RequestError in crates/blaze-build-script/src/c_request.rs:216-222 and calls new at :307. blaze-proc-macro calls new in crates/blaze-proc-macro/src/spawn_route.rs:868 and crates/blaze-proc-macro/src/spawn_route_tests.rs:418."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The no_std crate keeps guest execution, memory and wire validation alongside the sentry and hypervisor adapters. H218 used static review only."
+  },
+  "conclusions": [
+    "ELF64, VM, WHPX, el1_stub, and lifecycle bounds were hardened in H39 (#3920).",
+    "AF_UNIX socketpair duplex/blocking/signal/scatter-gather semantics, CLONE_FILES, epoll open-description identity + EPOLLET + fairness, and temporary sigmask / pending signal delivery were fixed in H86 (#3966).",
+    "H134 (#3987) added crate-root #![forbid(unsafe_code)] and validated 48-bit page alignment for TTBR0_EL1.",
+    "H218 preserves #![no_std] and edition blaze-2026.11. WHPX refuses to boot without an executable entry mapping and a writable stack mapping.",
+    "The sentry requires a proxy acknowledgement for NetOp::Close when the last external socket reference disappears, including during exec and exit. Interrupted waits report EINTR.",
+    "The infallible encoder emits the invalid layout marker bzspbad1 and a fingerprint for oversized fields. Decoders reject that record.",
+    "H218 validation was limited to static inspection and ledger checks. Compilation, runtime tests and hypervisor execution remain unverified.",
+    "H264 static review against origin/main found no signature mismatches with blaze-own, blaze-ids, blaze-sim or Windows blaze-sys. Replaced seven div_ceil and three is_none_or calls. No requested Stage-0 constructs remain. No builds or tests ran.",
+    "H264 WHPX (#4086 P1) in crates/blaze-spawn/src/hv_windows_whpx.rs: map_guest_region reads self.vm.ram().len() at 159, ram returns self.vm.ram() at 202 and run checks the EL1 stub via self.vm.ram() at 255. The check ends before create_vcpu(0) at 262. The two ram_mut calls are in new at 122 and ram_mut at 197.",
+    "WhpxGuestMemoryVm::ram(&self) -> &[u8] and create_vcpu(&self, u32) remain unchanged in blaze-sys. All three driver callers now have &mut self and can accept exclusive VM receivers. No workspace callers of WhpxLinuxDriver needed migration. The underlying blaze-sys P1 remains open for direct VM users.",
+    "H289 static audit. Verified local BZRP LE u16 v1, tags 1..7, status 1/2, LE u32 ring framing, 1 MiB cap and exact reads. Checked ELF64 LE ET_DYN 3, AArch64 183, 64/56-byte headers and 64 KiB alignment against export. The resolver and C99 emitter handle repeat_n. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
+    "H320 static review of all 13 production files found bounded guest indexing and no other issues under the six rules. External callers can still panic by passing invalid indices to GuardedVec Index or IndexMut. No builds or tests ran.",
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Make the cleanup callback type and Linux constant conversion explicit. No compilation, lint execution or tests ran.",
+    "H406 repository-wide source review found no external users of the changed sentry, VM, guarded container or request encoding signatures. SpawnAnswer::decode keeps its signature for blaze-proc-macro in crates/blaze-proc-macro/src/spawn_records.rs:68. SpawnAnswer::new moves invalid paths into errors without allocating. Internal guarded push, extension and copy routines, Clone implementations, VM seeding and private scheduler maps still use infallible allocation. Private frame shares use ARc for ordinary release on removal. No compiler or tests ran.",
+    "H406 supersedes H320's indexing note. GuardedVec has no Index or IndexMut, and the initial-stack test reads a slice. Mapping changes now stage fallible VMA splits and label copies before publication and advance mmap_cursor only after insertion. A refused cross-page write preserves guest bytes. Frames acquired before refusal can remain resident or private, with lazy_allocs and cow_splits reflecting that work.",
+    "H445 static review. The manifest already selects blaze-2026.11. No remaining edition blockers identified in src or the package. No build script or separate tests directory. Checked H406 changes across unit tests, Windows WHPX, Linux simulation, guard teardown and allocator scopes. The blaze-build-script and blaze-proc-macro callers retain compatible request construction, keying, answer encoding and decoding. Neither consumes the newly typed tree or ELF errors. The two H406 open entries concern infallible allocation in unchanged interfaces, not broken callers. No compiler, lint or test execution."
+  ],
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": []
+}

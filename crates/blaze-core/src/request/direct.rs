@@ -15,14 +15,14 @@
 use core::fmt;
 use core::ops::{BitAnd, BitOr};
 
-use blaze_machine::{Batch, BatchReady, Chain, ChainOutcome, Handler, Perform};
+use blaze_machine::{Batch, BatchReady, Chain, Handler, Perform, Request};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Brand, FixedVec, Share, Vec};
+use blaze_own::{Alloc, Brand, DropWith, FixedVec, LinearGuard, Share, cap::Vec, replace_linear};
 
-use super::{OpenFileEntry, OsError, OsErrorKind, Path, PathBuf, fmt_into, resolve_path};
+use super::{FileOps, OpenFileEntry, OsError, OsErrorKind, Path, PathBuf, fmt_into, resolve_path};
 
 use crate::handle::{
-    Dir, DirKind, ExitKind, File, FileKind, FixedFileSlot, Flushed, HandleError, HandleTable,
+    Dir, DirKind, ExitKind, File, FileId, FileKind, FixedFileSlot, Flushed, HandleError, HandleTable,
     HandleTableOpts, LeakedHandles, ReadOnly, ReadWrite, TaskId, Unflushed,
 };
 use crate::request::{
@@ -288,7 +288,7 @@ pub fn plan_read_into_with<P: Planted<SqePlanPlant>>(
         Some(idx) if !plant.has(SqePlanPlant::SkipFixedBufOpcode) => {
             (SqeOpcode::ReadFixed, Some(idx))
         }
-        _ => (SqeOpcode::Read, None),
+        Some(_) | None => (SqeOpcode::Read, None),
     };
     let flags =
         if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
@@ -320,7 +320,7 @@ pub fn plan_write_from_with<P: Planted<SqePlanPlant>>(
         Some(idx) if !plant.has(SqePlanPlant::SkipFixedBufOpcode) => {
             (SqeOpcode::WriteFixed, Some(idx))
         }
-        _ => (SqeOpcode::Write, None),
+        Some(_) | None => (SqeOpcode::Write, None),
     };
     let flags =
         if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
@@ -522,19 +522,19 @@ pub trait DirectFsBackend {
     fn stat(&mut self, path: &FileName) -> Result<Option<Meta>, FsError>;
 }
 
-struct MemFile<'a> {
+struct MemFile {
     path: FileName,
     ino: u64,
-    live_bytes: Vec<u8, Alloc<'a>>,
-    flushed_bytes: Vec<u8, Alloc<'a>>,
+    live_bytes: Vec<u8>,
+    flushed_bytes: Vec<u8>,
     modified_ns: u64,
     changed_ns: u64,
 }
 
-struct DurableFile<'a> {
+struct DurableFile {
     path: FileName,
     ino: u64,
-    bytes: Vec<u8, Alloc<'a>>,
+    bytes: Vec<u8>,
     modified_ns: u64,
     changed_ns: u64,
 }
@@ -547,10 +547,30 @@ struct DurableFile<'a> {
 /// - [`InMemoryDirectFs::crash`] drops every unsynced name and every unflushed byte.
 pub struct InMemoryDirectFs<'a> {
     alloc: Alloc<'a>,
-    live: Vec<MemFile<'a>, Alloc<'a>>,
-    durable: Vec<DurableFile<'a>, Alloc<'a>>,
+    live: Vec<MemFile>,
+    durable: Vec<DurableFile>,
     next_ino: u64,
     tick: u64,
+}
+
+impl DropWith<Alloc<'_>> for MemFile {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.live_bytes.drop_with(alloc);
+        self.flushed_bytes.drop_with(alloc);
+    }
+}
+
+impl DropWith<Alloc<'_>> for DurableFile {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.bytes.drop_with(alloc);
+    }
+}
+
+impl Drop for InMemoryDirectFs<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.live, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.durable, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
 }
 
 impl<'a> InMemoryDirectFs<'a> {
@@ -558,8 +578,8 @@ impl<'a> InMemoryDirectFs<'a> {
     pub fn new(alloc: Alloc<'a>) -> Self {
         Self {
             alloc,
-            live: Vec::new_in(alloc),
-            durable: Vec::new_in(alloc),
+            live: Vec::new(),
+            durable: Vec::new(),
             next_ino: 1,
             tick: 1,
         }
@@ -568,16 +588,24 @@ impl<'a> InMemoryDirectFs<'a> {
     /// Simulates a sudden power loss: discards all volatile state and restores only flushed bytes
     /// whose names were made durable via [`DirectFsBackend::sync_dir`].
     pub fn crash(&mut self) {
-        self.live.clear();
-        for entry in self.durable.as_slice() {
-            self.live.push(MemFile {
-                path: entry.path.share(),
-                ino: entry.ino,
-                live_bytes: Vec::from_slice_in(entry.bytes.as_slice(), self.alloc),
-                flushed_bytes: Vec::from_slice_in(entry.bytes.as_slice(), self.alloc),
-                modified_ns: entry.modified_ns,
-                changed_ns: entry.changed_ns,
-            });
+        while let Some(old) = self.live.pop() {
+            old.drop_with(self.alloc);
+        }
+        let teardown = self.alloc;
+        with alloc = self.alloc {
+            self.live.reserve(self.durable.len());
+            for entry in self.durable.as_slice() {
+                // Protect the first copy if allocating the second one unwinds.
+                let live = LinearGuard::new(Vec::from_slice(entry.bytes.as_slice()), |v| v.drop_with(teardown));
+                self.live.push(MemFile {
+                    path: entry.path.share(),
+                    ino: entry.ino,
+                    flushed_bytes: Vec::from_slice(entry.bytes.as_slice()),
+                    live_bytes: LinearGuard::dismiss(live),
+                    modified_ns: entry.modified_ns,
+                    changed_ns: entry.changed_ns,
+                });
+            }
         }
     }
 
@@ -593,14 +621,17 @@ impl<'a> InMemoryDirectFs<'a> {
 
     fn next_tick(&mut self) -> u64 {
         let t = self.tick;
-        self.tick += 1;
+        self.tick = self.tick.saturating_add(1);
         t
     }
 
-    fn next_ino(&mut self) -> u64 {
+    fn next_ino(&mut self) -> Result<u64, FsError> {
         let ino = self.next_ino;
-        self.next_ino += 1;
-        ino
+        self.next_ino = ino.checked_add(1).ok_or_else(|| FsError::Io {
+            path: None,
+            message: "in-memory inode numbers exhausted".into(),
+        })?;
+        Ok(ino)
     }
 
     fn find_live(&self, path: &FileName) -> Option<usize> {
@@ -620,7 +651,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         if let Some(idx) = self.find_live(path) {
             if truncate {
                 let tick = self.next_tick();
-                if let Some(entry) = self.live.get_mut(idx) {
+                if let Some(entry) = self.live.get_mut_at(idx) {
                     entry.live_bytes.clear();
                     entry.modified_ns = tick;
                 }
@@ -630,16 +661,18 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         if !create {
             return Err(FsError::NotFound { path: path.share() });
         }
-        let ino = self.next_ino();
+        let ino = self.next_ino()?;
         let tick = self.next_tick();
-        self.live.push(MemFile {
-            path: path.share(),
-            ino,
-            live_bytes: Vec::new_in(self.alloc),
-            flushed_bytes: Vec::new_in(self.alloc),
-            modified_ns: tick,
-            changed_ns: tick,
-        });
+        with alloc = self.alloc {
+            self.live.push(MemFile {
+                path: path.share(),
+                ino,
+                live_bytes: Vec::new(),
+                flushed_bytes: Vec::new(),
+                modified_ns: tick,
+                changed_ns: tick,
+            });
+        }
         Ok(())
     }
 
@@ -652,6 +685,12 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
     }
 
     fn read_at(&mut self, path: &FileName, at: u64, dst: &mut [u8]) -> Result<usize, FsError> {
+        if !crate::valid_positional_span(at, dst.len()) {
+            return Err(FsError::Io {
+                path: Some(path.share()),
+                message: "read offset overflow".into(),
+            });
+        }
         let Some(entry) = self.live.as_slice().iter().find(|e| &e.path == path) else {
             return Err(FsError::NotFound { path: path.share() });
         };
@@ -669,9 +708,18 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
     }
 
     fn write_at(&mut self, path: &FileName, at: u64, src: &[u8]) -> Result<(), FsError> {
+        if !crate::valid_positional_span(at, src.len()) {
+            return Err(FsError::Io {
+                path: Some(path.share()),
+                message: "write offset overflow".into(),
+            });
+        }
         let Some(idx) = self.find_live(path) else {
             return Err(FsError::NotFound { path: path.share() });
         };
+        if src.is_empty() {
+            return Ok(());
+        }
         let start = usize::try_from(at).map_err(|_| FsError::Io {
             path: Some(path.share()),
             message: "write offset overflow".into(),
@@ -681,11 +729,16 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
             message: "write end overflow".into(),
         })?;
         let tick = self.next_tick();
-        let Some(entry) = self.live.get_mut(idx) else {
+        let Some(entry) = self.live.get_mut_at(idx) else {
             return Err(FsError::NotFound { path: path.share() });
         };
         if end > entry.live_bytes.len() {
-            entry.live_bytes.resize(end, 0);
+            with alloc = self.alloc {
+                entry.live_bytes.try_resize(end, 0).map_err(|error| FsError::Io {
+                    path: Some(path.share()),
+                    message: fmt_into(format_args!("growing in-memory file to {end} bytes: {error}")),
+                })?;
+            }
         }
         if let Some(dst_slice) = entry.live_bytes.as_mut_slice().get_mut(start..end) {
             dst_slice.copy_from_slice(src);
@@ -698,17 +751,20 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         let Some(idx) = self.find_live(path) else {
             return Err(FsError::NotFound { path: path.share() });
         };
-        let Some(entry) = self.live.get_mut(idx) else {
+        let Some(entry) = self.live.get_mut_at(idx) else {
             return Err(FsError::NotFound { path: path.share() });
         };
         let ino = entry.ino;
         let modified_ns = entry.modified_ns;
-        let snapshot = Vec::from_slice_in(entry.live_bytes.as_slice(), self.alloc);
-        entry.flushed_bytes = snapshot;
+        with alloc = self.alloc {
+            let snapshot = Vec::from_slice(entry.live_bytes.as_slice());
+            replace_linear(&mut entry.flushed_bytes, snapshot).drop_with(self.alloc);
+        }
         // If this inode's directory entry is already durable, flushing updates its on-disk bytes.
         for dur in self.durable.as_mut_slice() {
             if dur.ino == ino {
-                dur.bytes = Vec::from_slice_in(entry.flushed_bytes.as_slice(), self.alloc);
+                let bytes = with alloc = self.alloc { Vec::from_slice(entry.flushed_bytes.as_slice()) };
+                replace_linear(&mut dur.bytes, bytes).drop_with(self.alloc);
                 dur.modified_ns = modified_ns;
             }
         }
@@ -719,25 +775,27 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         let Some(from_idx) = self.find_live(from) else {
             return Err(FsError::NotFound { path: from.share() });
         };
-        if from == to {
-            let tick = self.next_tick();
-            if let Some(entry) = self.live.get_mut(from_idx) {
-                entry.changed_ns = tick;
-            }
-            return Ok(());
-        }
+        let replaced = if from == to { None } else { self.find_live(to) };
         let tick = self.next_tick();
-        if let Some(to_idx) = self.find_live(to) {
-            let mut entry = self.live.remove_swap(from_idx);
-            let actual_to = if to_idx == self.live.len() { from_idx } else { to_idx };
+        let Some(entry) = self.live.get_mut_at(from_idx) else {
+            return Err(FsError::NotFound { path: from.share() });
+        };
+        if from != to {
             entry.path = to.share();
-            entry.changed_ns = tick;
-            if let Some(slot) = self.live.get_mut(actual_to) {
-                *slot = entry;
-            }
-        } else if let Some(entry) = self.live.get_mut(from_idx) {
-            entry.path = to.share();
-            entry.changed_ns = tick;
+        }
+        entry.changed_ns = tick;
+        if let Some(to_idx) = replaced {
+            let source = self.live.remove_swap(from_idx);
+            // A target in the old last slot moved to the source slot.
+            let target_idx = if to_idx == self.live.len() { from_idx } else { to_idx };
+            let Some(target) = self.live.get_mut_at(target_idx) else {
+                source.drop_with(self.alloc);
+                return Err(FsError::Io {
+                    path: Some(to.share()),
+                    message: "lost in-memory rename target".into(),
+                });
+            };
+            replace_linear(target, source).drop_with(self.alloc);
         }
         Ok(())
     }
@@ -746,20 +804,24 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         let mut i = 0;
         while i < self.durable.len() {
             if self.durable.get(i).is_some_and(|d| Self::path_in_dir(&d.path, dir)) {
-                let _ = self.durable.remove_swap(i);
+                self.durable.remove_swap(i).drop_with(self.alloc);
             } else {
                 i += 1;
             }
         }
         for entry in self.live.as_slice() {
             if Self::path_in_dir(&entry.path, dir) {
-                self.durable.push(DurableFile {
-                    path: entry.path.share(),
-                    ino: entry.ino,
-                    bytes: Vec::from_slice_in(entry.flushed_bytes.as_slice(), self.alloc),
-                    modified_ns: entry.modified_ns,
-                    changed_ns: entry.changed_ns,
-                });
+                with alloc = self.alloc {
+                    // Take the slot before transferring an owned byte buffer.
+                    self.durable.reserve(1);
+                    self.durable.push(DurableFile {
+                        path: entry.path.share(),
+                        ino: entry.ino,
+                        bytes: Vec::from_slice(entry.flushed_bytes.as_slice()),
+                        modified_ns: entry.modified_ns,
+                        changed_ns: entry.changed_ns,
+                    });
+                }
             }
         }
         Ok(())
@@ -845,13 +907,12 @@ impl NativeDirectFs {
     }
 
     fn map_io_err(path: &FileName, error: OsError) -> FsError {
-        match error.kind() {
-            OsErrorKind::NotFound => FsError::NotFound { path: path.share() },
-            OsErrorKind::StorageFull => FsError::NoSpace { path: path.share() },
-            _ => FsError::Io {
-                path: Some(path.share()),
-                message: fmt_into(format_args!("{error}")),
-            },
+        if error.kind() == OsErrorKind::NotFound {
+            FsError::NotFound { path: path.share() }
+        } else if error.kind() == OsErrorKind::StorageFull {
+            FsError::NoSpace { path: path.share() }
+        } else {
+            FsError::Io { path: Some(path.share()), message: fmt_into(format_args!("{error}")) }
         }
     }
 
@@ -871,15 +932,9 @@ impl DirectFsBackend for NativeDirectFs {
     fn open_write(&mut self, path: &FileName, create: bool, truncate: bool) -> Result<(), FsError> {
         crate::threads::at(&self.root, path, |p| match (create, truncate) {
             (true, true) => crate::fs::truncate(p, 0),
-            (true, false) => match crate::fs::open_positional(p, true, crate::Cache::Kept) {
-                Ok(_) => Ok(()),
-                Err(err) if err.kind() == OsErrorKind::NotFound => crate::fs::truncate(p, 0),
-                Err(err) => Err(err),
-            },
-            (false, true) => {
-                let file = crate::fs::open_positional(p, true, crate::Cache::Kept)?;
-                file.set_len(0)
-            }
+            // A competing creator's data must survive a non-truncating open.
+            (true, false) => crate::fs::append(p, &[]),
+            (false, true) => crate::fs::truncate_existing(p, 0),
             (false, false) => crate::fs::open_positional(p, true, crate::Cache::Kept).map(|_| ()),
         })
         .map_err(|e| Self::map_io_err(path, e))
@@ -917,13 +972,8 @@ impl DirectFsBackend for NativeDirectFs {
 
     #[inline(never)]
     fn flush(&mut self, path: &FileName) -> Result<(), FsError> {
-        crate::threads::at(&self.root, path, |p| {
-            if crate::fs::stat(p, true)?.is_none() {
-                return Err(OsError::from(OsErrorKind::NotFound));
-            }
-            crate::fs::sync(p)
-        })
-        .map_err(|e| Self::map_io_err(path, e))
+        crate::threads::at(&self.root, path, crate::fs::sync_existing)
+            .map_err(|e| Self::map_io_err(path, e))
     }
 
     #[inline(never)]
@@ -933,9 +983,12 @@ impl DirectFsBackend for NativeDirectFs {
                 crate::fs::rename_unsynced(from_path, to_path)
             })
         })
-        .map_err(|e| match e.kind() {
-            OsErrorKind::NotFound => FsError::NotFound { path: from.share() },
-            _ => Self::map_io_err(to, e),
+        .map_err(|e| {
+            if e.kind() == OsErrorKind::NotFound {
+                FsError::NotFound { path: from.share() }
+            } else {
+                Self::map_io_err(to, e)
+            }
         })
     }
 
@@ -1042,6 +1095,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = resolve_path(&base, &path);
+        self.files.check_capacity().map_err(DirectFsHandlerError::TableFull)?;
         if let Err(e) = self.backend.open_write(&full_path, create, truncate) {
             return Ok(Err(e));
         }
@@ -1085,23 +1139,77 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         };
         let pre_sized = !buf.is_empty();
         let want = if pre_sized { buf.len() } else { buf.capacity() };
+        let want = want.min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
         if !pre_sized {
-            buf.bytes.resize(want, 0);
+            buf.resize_zero(want);
         }
-        match self.backend.read_at(&path, at.0, buf.as_mut_slice()) {
+        let result = match buf.as_mut_slice().get_mut(..want) {
+            Some(dst) => self.backend.read_at(&path, at.0, dst),
+            None => Err(FsError::Io {
+                path: Some(path.share()),
+                message: "read exceeds DMA buffer".into(),
+            }),
+        };
+        let error = match result {
             Ok(n) => {
-                if !pre_sized {
-                    buf.bytes.truncate(n);
+                if let Some(filled) = ByteLen::completed(n, want) {
+                    if !pre_sized {
+                        buf.bytes.truncate(n);
+                    }
+                    return Ok(Ok(FilledBuf { buf, filled }));
                 }
-                Ok(Ok(FilledBuf { buf, filled: ByteLen(u32::try_from(n).unwrap_or(u32::MAX)) }))
-            }
-            Err(error) => {
-                if !pre_sized {
-                    buf.bytes.clear();
+                FsError::Io {
+                    path: Some(path),
+                    message: fmt_into(format_args!("read returned {n} bytes for {want} requested")),
                 }
-                Ok(Err(BufError { buf, error }))
             }
+            Err(error) => error,
+        };
+        if !pre_sized {
+            buf.bytes.clear();
         }
+        Ok(Err(BufError { buf, error }))
+    }
+
+    #[inline(never)]
+    fn exec_stat(
+        &mut self,
+        req: Stat<'io>,
+    ) -> Result<Result<Option<Meta>, FsError>, DirectFsHandlerError> {
+        let Stat { dir, path } = req;
+        let base = match self.dirs.get(dir.id()) {
+            Ok(d) => d.share(),
+            Err(e) => return Ok(Err(FsError::StaleHandle(e))),
+        };
+        let full_path = resolve_path(&base, &path);
+        Ok(self.backend.stat(&full_path))
+    }
+
+    #[inline(never)]
+    fn exec_batch_stat<const CAP: usize>(
+        &mut self,
+        batch: Batch<Stat<'io>, CAP>,
+    ) -> Result<
+        blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>,
+        DirectFsHandlerError,
+    > {
+        let mut ready: blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> =
+            blaze_machine::FixedVec::new();
+        let items = super::handler::indexed_stats(batch).map_err(DirectFsHandlerError::TableFull)?;
+        for (index, req) in items {
+            let answer = self.exec_stat(req)?;
+            ready.push(BatchReady { index, answer })
+                .map_err(super::handler::batch_full).map_err(DirectFsHandlerError::TableFull)?;
+        }
+        Ok(ready)
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> FileOps<'io> for DirectFsHandler<'io, 'b, B> {
+    type Failure = DirectFsHandlerError;
+
+    fn remove_file(&mut self, file: FileId<'io>) -> Result<(), HandleError> {
+        self.files.remove(file, self.task).map(|_| ())
     }
 
     #[inline(never)]
@@ -1177,40 +1285,227 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         };
         Ok(self.backend.sync_dir(&dir_name))
     }
+}
 
-    #[inline(never)]
-    fn exec_stat(
+// Keep these impls concrete. Other crates implement Handler for their own
+// requests on this handler, including blaze-world's StoredFileFetchReq.
+impl<'io, 'b, B: DirectFsBackend> Handler<OpenWrite<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        req: Stat<'io>,
-    ) -> Result<Result<Option<Meta>, FsError>, DirectFsHandlerError> {
-        let Stat { dir, path } = req;
-        let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.share(),
-            Err(e) => return Ok(Err(FsError::StaleHandle(e))),
-        };
-        let full_path = resolve_path(&base, &path);
-        Ok(self.backend.stat(&full_path))
-    }
-
-    fs_chain_methods!('io, DirectFsHandlerError);
-
-    #[inline(never)]
-    fn exec_batch_stat<const CAP: usize>(
-        &mut self,
-        batch: Batch<Stat<'io>, CAP>,
-    ) -> Result<
-        blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>,
-        DirectFsHandlerError,
-    > {
-        let mut ready: blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> =
-            blaze_machine::FixedVec::new();
-        for (idx, req) in batch.into_items().into_iter().enumerate() {
-            let index = u16::try_from(idx).unwrap_or(u16::MAX);
-            let answer = self.exec_stat(req)?;
-            let _ = ready.push(BatchReady { index, answer });
-        }
-        Ok(ready)
+        #[blaze::consumes] request: OpenWrite<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<OpenWrite<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_open_write(request)?;
+        Ok(deliver(Perform::Answered(answer)))
     }
 }
 
-impl_fs_handlers!(DirectFsHandler, 'b, B: DirectFsBackend, DirectFsHandlerError);
+impl<'io, 'b, B: DirectFsBackend> Handler<OpenRead<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: OpenRead<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<OpenRead<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_open_read(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Close<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Close<'io>) -> Result<(), Self::Error> {
+        self.remove_file(req.into_file()).map_err(Self::Error::TableFull)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Close<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Close<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_close(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'b, B: DirectFsBackend> Handler<ReadInto<'io, 'a>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: ReadInto<'io, 'a>) -> Result<(), Self::Error> {
+        req.into_parts().2.release();
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: ReadInto<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<ReadInto<'io, 'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_read_into(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'b, B: DirectFsBackend> Handler<WriteFrom<'io, 'a>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: WriteFrom<'io, 'a>) -> Result<(), Self::Error> {
+        let WriteFrom { buf, .. } = req;
+        buf.release();
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: WriteFrom<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<WriteFrom<'io, 'a> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_write_from(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Flush<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Flush<'io>) -> Result<(), Self::Error> {
+        let Flush { file } = req;
+        self.discard(file.close())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Flush<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Flush<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_flush(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<RenameFlushed<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: RenameFlushed<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<RenameFlushed<'io> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_rename_flushed(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<SyncDir<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: SyncDir<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<SyncDir<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Stat<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Stat<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Stat<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_stat(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'b, B: DirectFsBackend> Handler<Chain<WriteFrom<'io, 'a>, Flush<'io>>>
+    for DirectFsHandler<'io, 'b, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Chain<WriteFrom<'io, 'a>, Flush<'io>>) -> Result<(), Self::Error> {
+        let (WriteFrom { file: _, at: _, buf }, flush) = req.split();
+        buf.release();
+        self.discard(flush)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<WriteFrom<'io, 'a>, Flush<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<WriteFrom<'io, 'a>, Flush<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_write_flush(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Chain<Flush<'io>, SyncDir<'io>>>
+    for DirectFsHandler<'io, 'b, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Chain<Flush<'io>, SyncDir<'io>>) -> Result<(), Self::Error> {
+        let (flush, sync) = req.split();
+        let _ = sync.into_dir();
+        self.discard(flush)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<Flush<'io>, SyncDir<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<Flush<'io>, SyncDir<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_flush_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Chain<RenameFlushed<'io>, SyncDir<'io>>>
+    for DirectFsHandler<'io, 'b, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<RenameFlushed<'io>, SyncDir<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<RenameFlushed<'io>, SyncDir<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_rename_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
+    for DirectFsHandler<'io, 'b, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Batch<Stat<'io>, CAP>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Batch<Stat<'io>, CAP> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_batch_stat(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}

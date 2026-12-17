@@ -21,7 +21,8 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
-use blaze_own::{BTreeMap, DefaultIn, String, Vec};
+use blaze_own::{BTreeMap, DefaultIn, String};
+use crate::OwnedVec;
 
 use crate::event::ModelChoice;
 use crate::peek::{GhChecks, GhItem, GhRef, PageMeta};
@@ -70,7 +71,7 @@ pub enum Request<A: Allocator> {
     Last,
     Spawn {
         kind: String<A>,
-        args: Vec<String<A>, A>,
+        args: OwnedVec<String<A>, A>,
         parent: Option<u64>,
         cwd: Option<String<A>>,
         prompt: Option<String<A>>,
@@ -94,7 +95,7 @@ pub enum Request<A: Allocator> {
     /// Type into a session. `submit` (default true) presses Enter afterwards; text goes in as a bracketed paste so
     /// multi-line messages arrive as one input. `raw` writes bytes verbatim. A chat session takes it as a message, with
     /// `images` (absolute paths of PNG or JPEG files: the agent gets each as an image; left out when empty).
-    Send { id: u64, text: String<A>, raw: bool, submit: Option<bool>, images: Vec<String<A>, A> },
+    Send { id: u64, text: String<A>, raw: bool, submit: Option<bool>, images: OwnedVec<String<A>, A> },
     /// Switch chat session `id`'s model (an id from its `models` event, else from the list its agent kind last gave,
     /// [`Reply::Sessions`]'s `models`) and/or reasoning effort (one that model takes) for its turns from here on. The
     /// daemon checks both against that list, records the choice in the chat's log (a `choice` event, so a resume keeps
@@ -144,7 +145,7 @@ pub enum Request<A: Allocator> {
     /// batched GitHub query for all of them, as `gh` is signed in. Answered from a short-lived cache unless `fresh` (the
     /// chat was just focused). At most [`crate::peek::REFS_MAX`] refs; each comes back as a [`crate::peek::GhItem`],
     /// with an error naming it when it could not be read.
-    GithubStatus { refs: Vec<GhRef<A>, A>, fresh: bool },
+    GithubStatus { refs: OwnedVec<GhRef<A>, A>, fresh: bool },
     /// A pull request's head commit's checks one by one (`pr`, a pull request's ref): each one's state, the step in
     /// progress of one that runs, when it started and ended, and its page, at most [`crate::peek::CHECKS_MAX`]. The app
     /// asks while the pull request's hover card shows and a check is unfinished; answered from a cache of a few seconds.
@@ -212,7 +213,7 @@ pub enum Reply<A: Allocator> {
     /// `list`. `models`: by agent kind (`claude`, `codex`), the models that kind last listed to this daemon (kept across
     /// its restarts), what a chat whose own log has no `models` event picks from; a kind that never listed is absent
     /// (and the key left out when none did).
-    Sessions { sessions: Vec<SessionInfo<A>, A>, models: BTreeMap<String<A>, Vec<ModelChoice<A>, A>, A> },
+    Sessions { sessions: OwnedVec<SessionInfo<A>, A>, models: BTreeMap<String<A>, OwnedVec<ModelChoice<A>, A>, A> },
     /// `info`.
     Daemon { pid: u32, sock: String<A> },
     /// `last`: the session last attached to, if it still runs.
@@ -229,7 +230,7 @@ pub enum Reply<A: Allocator> {
     /// app looks up (crate::browser).
     Browser { pid: u32, sock: String<A>, service: String<A> },
     /// `github_status`: one item a ref asked, in its order.
-    Github { items: Vec<GhItem<A>, A> },
+    Github { items: OwnedVec<GhItem<A>, A> },
     /// `github_checks`.
     GithubChecks { checks: GhChecks<A> },
     /// `page_peek`.
@@ -267,7 +268,7 @@ pub struct SessionInfo<A: Allocator> {
     /// A chat's first user line, a terminal's title.
     pub title: String<A>,
     pub cwd: Option<String<A>>,
-    pub argv: Vec<String<A>, A>,
+    pub argv: OwnedVec<String<A>, A>,
     pub created_ms: Option<u64>,
     pub ended_ms: Option<u64>,
     pub exit: Option<i64>,
@@ -303,7 +304,7 @@ impl<A: Allocator + Clone> DefaultIn<A> for SessionInfo<A> {
             parent: None,
             title: String::new_in(alloc.clone()),
             cwd: None,
-            argv: Vec::new_in(alloc.clone()),
+            argv: OwnedVec::new_in(alloc.clone()),
             created_ms: None,
             ended_ms: None,
             exit: None,
@@ -324,7 +325,7 @@ impl<A: Allocator + Clone> DefaultIn<A> for SessionInfo<A> {
 impl<A: Allocator + Clone> Up<A> {
     /// A request as the message that carries it, encoded.
     #[must_use]
-    pub fn req(r: Request<A>, alloc: A) -> Vec<u8, A> {
+    pub fn req(r: Request<A>, alloc: A) -> crate::frame::Bytes<A> {
         crate::cbor::encode(&Self::Req(r), alloc)
     }
 }
@@ -398,7 +399,7 @@ impl<A: Allocator> Request<A> {
                     .field("text", text)
                     .field("raw", raw)
                     .field("submit", submit)
-                    .list_unless_empty("images", images);
+                    .list_unless_empty("images", images.as_slice());
             }
             Self::SetModel { id, model, effort } => {
                 o.tag("op", "set_model").field("id", id).field("model", model).field("effort", effort);
@@ -582,6 +583,13 @@ const REQUEST: &[&str] = &[
     "github_status", "github_checks", "page_peek",
 ];
 const RUN_REQ: &[&str] = &["run", "run_status", "runs", "run_read", "run_kill", "run_wait", "run_stdin"];
+const ALL_REQUESTS: [&str; REQUEST.len() + RUN_REQ.len()] = {
+    let mut names = [""; REQUEST.len() + RUN_REQ.len()];
+    let (requests, runs) = names.split_at_mut(REQUEST.len());
+    requests.copy_from_slice(REQUEST);
+    runs.copy_from_slice(RUN_REQ);
+    names
+};
 const REPLY: &[&str] = &[
     "ok", "spawned", "sessions", "daemon", "last", "screen", "attached", "watching", "listening", "browser", "github",
     "github_checks", "page", "aside", "record",
@@ -684,13 +692,7 @@ impl<A: Allocator + Clone> Request<A> {
             "github_checks" => record(c, |f| Ok(Self::GithubChecks { pr: f.take("pr")? }))?,
             "page_peek" => record(c, |f| Ok(Self::PagePeek { url: f.take("url")? }))?,
             op if RUN_REQ.contains(&op) => Self::Runs(RunReq::from_value(c)?),
-            _ => {
-                // Neither a request's op nor a run's: the refusal lists both.
-                let mut known = Vec::with_capacity_in(REQUEST.len() + RUN_REQ.len(), a.clone());
-                known.extend_from_slice(REQUEST);
-                known.extend_from_slice(RUN_REQ);
-                return Err(unknown_tag(c, "op", &known));
-            }
+            _ => return Err(unknown_tag(c, "op", &ALL_REQUESTS)),
         })
     }
 }
@@ -712,7 +714,7 @@ impl<A: Allocator + Clone> FromValue<A> for RunReq<A> {
                     cwd: f.take_opt("cwd")?,
                     env: match f.cursor_opt("env")? {
                         Some(env) if !env.is_null() => read_text_map(&env)?,
-                        _ => BTreeMap::new_in(a.clone()),
+                        Some(_) | None => BTreeMap::new_in(a.clone()),
                     },
                     clear_env: or_default(f, "clear_env", a)?,
                     session: f.take_opt("session")?,
@@ -736,7 +738,8 @@ impl<A: Allocator + Clone> FromValue<A> for RunReq<A> {
                     stage: f.take_opt("stage")?,
                     stream: match f.take_opt("stream")? {
                         Some(s) => s,
-                        None => wire::text(DEFAULT_STREAM, a.clone()),
+                        None => wire::try_text(DEFAULT_STREAM, a.clone())
+                            .map_err(|_e| wire::alloc_error(a.clone(), "run_read stream"))?,
                     },
                     offset: or_default(f, "offset", a)?,
                     max_bytes: f.take_opt("max_bytes")?,
@@ -762,11 +765,14 @@ impl<A: Allocator + Clone> Reply<A> {
             "spawned" => record(c, |f| Ok(Self::Spawned { id: f.take("id")? }))?,
             "sessions" => record(c, |f| {
                 let mut models = BTreeMap::new_in(a.clone());
-                if let Some(m) = f.cursor_opt("models")?
-                    && !m.is_null()
-                {
+                if let Some(m) = f.cursor_opt("models")?.filter(|m| !m.is_null()) {
                     m.entries(|kind, list| {
-                        models.insert(wire::text(kind, a.clone()), list.get()?);
+                        let key = wire::try_text(kind, a.clone())
+                            .map_err(|_e| wire::alloc_error(a.clone(), "session model kind"))?;
+                        let value = list.get()?;
+                        models
+                            .try_insert(key, value)
+                            .map_err(|_refused| wire::alloc_error(a.clone(), "session model entry"))?;
                         Ok::<(), ShapeError<A>>(())
                     })?;
                 }
@@ -844,8 +850,89 @@ fn read_text_map<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<BTreeMap
     let a = c.alloc().clone();
     let mut out = BTreeMap::new_in(a.clone());
     c.entries(|k, v| {
-        out.insert(wire::text(k, a.clone()), v.get()?);
+        let key = wire::try_text(k, a.clone()).map_err(|_e| wire::alloc_error(a.clone(), "environment key"))?;
+        let val = wire::try_text(v.text()?, a.clone()).map_err(|_e| wire::alloc_error(a.clone(), "environment value"))?;
+        out.try_insert(key, val).map_err(|_refused| wire::alloc_error(a.clone(), "environment entry"))?;
         Ok::<(), ShapeError<A>>(())
     })?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cbor::{decode, encode};
+    use blaze_own::testing::{Counting, FailAt, TestHeap};
+
+    #[test]
+    fn open_record_entries_cannot_smuggle_envelope_tags() -> Result<(), crate::cbor::Error<TestHeap>> {
+        let h = TestHeap;
+        let mut smuggled = Map::new_in(h);
+        smuggled.insert(wire::text("t", h), Value::Text(wire::text("hello", h)));
+        smuggled.insert(wire::text("op", h), Value::Text(wire::text("shutdown", h)));
+        smuggled.insert(wire::text("reply", h), Value::Text(wire::text("ok", h)));
+        smuggled.insert(wire::text("id", h), Value::Text(wire::text("t1", h)));
+
+        let repl = Up::Req(Request::ReplTask { task: smuggled.clone() });
+        let decoded_repl: Up<TestHeap> = decode(encode(&repl, h).as_slice(), h)?;
+        assert!(matches!(
+            decoded_repl,
+            Up::Req(Request::ReplTask { ref task })
+                if task.get("id").and_then(Value::as_str) == Some("t1")
+                    && task.get("t").is_none()
+                    && task.get("op").is_none()
+        ));
+
+        let spawn = Up::Req(Request::SpawnObject { opts: smuggled.clone() });
+        let decoded_spawn: Up<TestHeap> = decode(encode(&spawn, h).as_slice(), h)?;
+        assert!(matches!(
+            decoded_spawn,
+            Up::Req(Request::SpawnObject { ref opts })
+                if opts.get("id").and_then(Value::as_str) == Some("t1")
+                    && opts.get("t").is_none()
+                    && opts.get("op").is_none()
+        ));
+
+        let record = Down::Reply(Reply::Record(smuggled));
+        let decoded_record: Down<TestHeap> = decode(encode(&record, h).as_slice(), h)?;
+        assert!(matches!(
+            decoded_record,
+            Down::Reply(Reply::Record(ref rec))
+                if rec.get("id").and_then(Value::as_str) == Some("t1")
+                    && rec.get("t").is_none()
+                    && rec.get("reply").is_none()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn map_decode_returns_error_on_allocation_failure() {
+        let counting = Counting::new(TestHeap);
+        let failing = FailAt::never(&counting);
+        let env_val = blaze_data::value!(in &failing; {"A": "1", "B": "2"});
+        // Single-shot failures: key allocation, value allocation, and BTreeMap node allocation without panicking or leaking.
+        for offset in 0..3 {
+            let start = failing.seen();
+            failing.fail_at(start + offset);
+            let res = read_text_map(&Cursor::root(&env_val, &failing));
+            assert!(res.is_err());
+        }
+        failing.fail_at(usize::MAX);
+        let ok = read_text_map(&Cursor::root(&env_val, &failing));
+        assert!(ok.is_ok());
+        drop(ok);
+        drop(env_val);
+        counting.assert_empty();
+
+        // Persistent exhaustion: every allocation after the budget fails, so error construction must not allocate.
+        let pool = blaze_own::Inline::<4096>::new();
+        let persistent_env = blaze_data::value!(in &pool; {"A": "1", "B": "2"});
+        for budget in 0usize..=2 {
+            let exhausted = blaze_own::Inline::<4096>::new();
+            let _fill = blaze_own::Vec::<u8, _>::with_capacity_in(4096 - budget, &exhausted);
+            assert_eq!(exhausted.remaining(), budget);
+            let res = read_text_map(&Cursor::root(&persistent_env, &exhausted));
+            assert!(matches!(res, Err(ref err) if matches!(err.shape, blaze_data::Shape::Invalid { .. })));
+        }
+    }
 }

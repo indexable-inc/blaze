@@ -27,8 +27,8 @@ use core::alloc::Allocator;
 
 use blaze_lir::{IntCond, Op, Scalar, Ty, Value, View, func::NONE};
 
-use super::{EmitError, Pass, unsupported};
-use crate::enc::{self, Cond, Reg, Size, X0, X1, X2, X9, X10, X11};
+use super::{BitOp, EmitError, FloatWidth, OverflowOp, Pass, WideAlu, WideOp, WideSat, WideShift, unsupported};
+use crate::enc::{self, Cond, Reg, X0, X1, X2, X9, X10, X11};
 
 /// Whether `ty` is a wide pair (lib.rs, "Pairs"): `{i128, iN}` with N at most 64, the result
 /// of a 128-bit overflow operation.
@@ -38,7 +38,7 @@ pub(super) fn is_wide_pair(view: View<'_>, ty: Ty) -> bool {
     }
     let members = view.members(ty);
     let narrow = |t: Ty| t.is_scalar() && matches!(t.elem(), Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64);
-    members.len() == 2 && Ty(members[0]) == Ty::I128 && narrow(Ty(members[1]))
+    matches!(members, &[first, second] if Ty(first) == Ty::I128 && narrow(Ty(second)))
 }
 
 const X3: Reg = 3;
@@ -66,62 +66,62 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.st_sp(hi, off + 8);
     }
 
-    pub(super) fn wide(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    pub(super) fn wide(&mut self, inst: usize, kind: WideOp) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
         let view = self.view;
         let mut o = view.operands(inst);
-        match op {
-            Op::Iconst => {
-                let v = i64::from(o.imm() as i32);
-                self.mov_imm(X0, v as u64);
-                self.mov_imm(X1, (v >> 63) as u64);
+        match kind {
+            WideOp::Iconst => {
+                let v = i64::from(o.imm().cast_signed());
+                self.mov_imm(X0, v.cast_unsigned());
+                self.mov_imm(X1, (v >> 63).cast_unsigned());
                 self.st2(X0, X1, inst);
             }
-            Op::IconstWide => {
-                let w = o.constant();
-                if w.len() != 4 {
+            WideOp::IconstWide => {
+                let &[a, b, c, d] = o.constant() else {
                     return Err(unsupported(inst, op, "a 128-bit constant of other than four words"));
-                }
-                self.mov_imm(X0, u64::from(w[0]) | (u64::from(w[1]) << 32));
-                self.mov_imm(X1, u64::from(w[2]) | (u64::from(w[3]) << 32));
+                };
+                self.mov_imm(X0, u64::from(a) | (u64::from(b) << 32));
+                self.mov_imm(X1, u64::from(c) | (u64::from(d) << 32));
                 self.st2(X0, X1, inst);
             }
-            Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor => {
+            WideOp::Alu(alu) => {
                 let (a, b) = (o.value(), o.value());
                 self.ld2(X0, X1, a);
                 self.ld2(X2, X3, b);
-                match op {
-                    Op::Add => {
+                match alu {
+                    WideAlu::Add => {
                         self.put(enc::adds(X0, X0, X2));
                         self.put(enc::adc(X1, X1, X3));
                     }
-                    Op::Sub => {
+                    WideAlu::Sub => {
                         self.put(enc::subs(X0, X0, X2));
                         self.put(enc::sbc(X1, X1, X3));
                     }
                     // (a1·2⁶⁴ + a0)(b1·2⁶⁴ + b0) mod 2¹²⁸ = a0·b0 + (umulh(a0, b0) + a0·b1 + a1·b0)·2⁶⁴.
-                    Op::Mul => {
+                    WideAlu::Mul => {
                         self.put(enc::umulh(X4, X0, X2));
                         self.put(enc::madd(X4, X0, X3, X4));
                         self.put(enc::madd(X4, X1, X2, X4));
                         self.put(enc::mul(X0, X0, X2));
                         self.put(enc::mov(X1, X4));
                     }
-                    Op::And => {
+                    WideAlu::And => {
                         self.put(enc::and(X0, X0, X2));
                         self.put(enc::and(X1, X1, X3));
                     }
-                    Op::Or => {
+                    WideAlu::Or => {
                         self.put(enc::orr(X0, X0, X2));
                         self.put(enc::orr(X1, X1, X3));
                     }
-                    _ => {
+                    WideAlu::Xor => {
                         self.put(enc::eor(X0, X0, X2));
                         self.put(enc::eor(X1, X1, X3));
                     }
                 }
                 self.st2(X0, X1, inst);
             }
-            Op::Neg | Op::Not => {
+            WideOp::Neg | WideOp::Not => {
                 let a = o.value();
                 self.ld2(X0, X1, a);
                 if op == Op::Neg {
@@ -133,7 +133,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.st2(X0, X1, inst);
             }
-            Op::Shl | Op::Lshr | Op::Ashr => {
+            WideOp::Shift(shift) => {
                 let (a, b) = (o.value(), o.value());
                 self.ld2(X0, X1, a);
                 // The amount's low 7 bits (an amount of 128 or more is the walk's to check).
@@ -145,8 +145,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::and_imm(X2, X2, 1, 0, 6));
                 self.put(enc::mvn(X3, X2)); // 63 - n, mod 64
                 self.put(enc::cmp_imm(X2, 64));
-                match op {
-                    Op::Shl => {
+                match shift {
+                    WideShift::Shl => {
                         self.put(enc::lslv(X4, X0, X2)); // lo << n
                         self.put(enc::lslv(X5, X1, X2)); // hi << n
                         self.put(enc::lsr_imm(X6, X0, 1));
@@ -155,7 +155,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         self.put(enc::csel(X1, X4, X5, Cond::Hs));
                         self.put(enc::csel(X0, enc::ZR, X4, Cond::Hs));
                     }
-                    _ => {
+                    WideShift::Lshr | WideShift::Ashr => {
                         let arith = op == Op::Ashr;
                         self.put(enc::lsrv(X4, X0, X2)); // lo >> n
                         self.put(if arith { enc::asrv(X5, X1, X2) } else { enc::lsrv(X5, X1, X2) }); // hi >> n
@@ -174,7 +174,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.st2(X0, X1, inst);
             }
-            Op::Icmp => {
+            WideOp::Icmp => {
                 let cond = o.int_cond();
                 let (a, b) = (o.value(), o.value());
                 self.ld2(X0, X1, a);
@@ -185,35 +185,25 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         self.put(enc::eor(X1, X1, X3));
                         self.put(enc::orr(X0, X0, X1));
                         self.put(enc::cmp_imm(X0, 0));
-                        if cond == IntCond::Eq { Cond::Eq } else { Cond::Ne }
+                        super::cond_of(cond)
                     }
                     // `a - b` over both words: C and N, V are the 128-bit comparison's.
                     IntCond::Ult | IntCond::Uge | IntCond::Slt | IntCond::Sge => {
                         self.put(enc::cmp(X0, X2));
                         self.put(enc::sbcs(enc::ZR, X1, X3));
-                        match cond {
-                            IntCond::Ult => Cond::Lo,
-                            IntCond::Uge => Cond::Hs,
-                            IntCond::Slt => Cond::Lt,
-                            _ => Cond::Ge,
-                        }
+                        super::cond_of(cond)
                     }
                     // `a > b` is `b < a`.
-                    _ => {
+                    IntCond::Ugt | IntCond::Ule | IntCond::Sgt | IntCond::Sle => {
                         self.put(enc::cmp(X2, X0));
                         self.put(enc::sbcs(enc::ZR, X3, X1));
-                        match cond {
-                            IntCond::Ugt => Cond::Lo,
-                            IntCond::Ule => Cond::Hs,
-                            IntCond::Sgt => Cond::Lt,
-                            _ => Cond::Ge,
-                        }
+                        super::cond_of(cond.swap())
                     }
                 };
                 self.put(enc::cset(X9, c));
                 self.st(X9, inst);
             }
-            Op::Zext | Op::Sext | Op::Freeze => {
+            WideOp::Zext | WideOp::Sext | WideOp::Freeze => {
                 let a = o.value();
                 if Self::is_wide(view.ty(a)) {
                     if op != Op::Freeze {
@@ -232,28 +222,37 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.st2(X0, X1, inst);
             }
-            Op::Trunc => {
+            WideOp::Trunc => {
                 let a = o.value();
                 let width = self.result_width(inst, op)?;
                 self.ld_sp(X9, self.cell_of(a.index()));
                 self.narrow(X9, width);
                 self.st(X9, inst);
             }
-            Op::Load => {
+            WideOp::Load | WideOp::Store => {
+                // Both i128 and f128 occupy one quad cell. A volatile access must
+                // touch the target exactly once, including at unaligned offsets.
+                let load = op == Op::Load;
+                if !load {
+                    self.v_out(0, o.value(), FloatWidth::Quad);
+                }
                 let (ptr, off) = (o.value(), o.offset());
                 self.ld(X2, ptr);
-                self.mem(true, Size::X, X0, X2, off);
-                self.mem(true, Size::X, X1, X2, off + 8);
-                self.st2(X0, X1, inst);
+                let imm = if off >= 0 && off % 16 == 0 && off / 16 < 4096 {
+                    off.cast_unsigned() / 16
+                } else {
+                    self.mov_imm(X3, i64::from(off).cast_unsigned());
+                    self.put(enc::add(X2, X2, X3));
+                    0
+                };
+                if load {
+                    self.put(enc::ldr_q(0, X2, imm));
+                    self.v_in(0, inst, FloatWidth::Quad);
+                } else {
+                    self.put(enc::str_q(0, X2, imm));
+                }
             }
-            Op::Store => {
-                let (value, ptr, off) = (o.value(), o.value(), o.offset());
-                self.ld2(X0, X1, value);
-                self.ld(X2, ptr);
-                self.mem(false, Size::X, X0, X2, off);
-                self.mem(false, Size::X, X1, X2, off + 8);
-            }
-            Op::Select => {
+            WideOp::Select => {
                 let (cond, a, b) = (o.value(), o.value(), o.value());
                 self.ld(X9, cond);
                 self.ld2(X0, X1, a);
@@ -264,24 +263,24 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st2(X0, X1, inst);
             }
             // The runtime's routines (pass/runtime.rs), after the zero and overflow checks.
-            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => return self.wide_div(inst, op),
+            WideOp::Div(div) => return self.wide_div(inst, div),
             // The flags of the two-word add or subtract pick the bound: `hs` (a carry) for an
             // unsigned add, `lo` (a borrow) for an unsigned subtract, `vs` for a signed one,
             // whose bound has `a`'s sign (a signed sum or difference overflows only toward the
             // side `a` is on: with `m` all ones when `a < 0`, `MAX`'s words are `!m`, `!m ^ 2⁶³`
             // when `a ≥ 0` and `MIN`'s are `0`, `2⁶³` when not, which `!m`, `!m ^ 2⁶³` are too).
             // Nothing between the `adcs`/`sbcs` and the `csel`s sets the flags.
-            Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
+            WideOp::Sat(sat) => {
                 let (a, b) = (o.value(), o.value());
                 self.ld2(X0, X1, a);
                 self.ld2(X2, X3, b);
-                let (lo, hi, cond) = match op {
-                    Op::UaddSat => {
+                let (lo, hi, cond) = match sat {
+                    WideSat::Uadd => {
                         self.put(enc::movn(X4, 0, 0));
                         (X4, X4, Cond::Hs)
                     }
-                    Op::UsubSat => (enc::ZR, enc::ZR, Cond::Lo),
-                    _ => {
+                    WideSat::Usub => (enc::ZR, enc::ZR, Cond::Lo),
+                    WideSat::Sadd | WideSat::Ssub => {
                         self.put(enc::asr_imm(X5, X1, 63));
                         self.put(enc::mvn(X6, X5));
                         self.mov_imm(X7, 1 << 63);
@@ -289,21 +288,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         (X6, X7, Cond::Vs)
                     }
                 };
-                match op {
-                    Op::UaddSat | Op::SaddSat => {
-                        self.put(enc::adds(X0, X0, X2));
-                        self.put(enc::adcs(X1, X1, X3));
-                    }
-                    _ => {
-                        self.put(enc::subs(X0, X0, X2));
-                        self.put(enc::sbcs(X1, X1, X3));
-                    }
+                if matches!(op, Op::UaddSat | Op::SaddSat) {
+                    self.put(enc::adds(X0, X0, X2));
+                    self.put(enc::adcs(X1, X1, X3));
+                } else {
+                    self.put(enc::subs(X0, X0, X2));
+                    self.put(enc::sbcs(X1, X1, X3));
                 }
                 self.put(enc::csel(X0, lo, X0, cond));
                 self.put(enc::csel(X1, hi, X1, cond));
                 self.st2(X0, X1, inst);
             }
-            _ => return Err(unsupported(inst, op, "this `i128` operation (a rotate, a min or max, a high multiply)")),
         }
         Ok(())
     }
@@ -312,28 +307,26 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// two words' (the high word's count when it is not all zeros for `clz`, else 64 plus the
     /// low's; `ctz` the other way round; `popcnt` the sum), stored as the result's type is (an
     /// `i128`'s high word 0); the reversals swap the words and reverse each.
-    pub(super) fn wide_bits(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    pub(super) fn wide_bits(&mut self, inst: usize, kind: BitOp) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
         let a = self.view.operands(inst).value();
         self.ld2(X0, X1, a);
-        match op {
-            Op::Bswap | Op::Bitrev => {
-                let each = |rd, rn| match op {
-                    Op::Bswap => enc::rev(rd, rn),
-                    _ => enc::rbit(rd, rn),
-                };
+        match kind {
+            BitOp::Bswap | BitOp::Bitrev => {
+                let each = |rd, rn| if op == Op::Bswap { enc::rev(rd, rn) } else { enc::rbit(rd, rn) };
                 self.put(each(X2, X1));
                 self.put(each(X1, X0));
                 self.st2(X2, X1, inst);
                 return Ok(());
             }
-            Op::Clz => {
+            BitOp::Clz => {
                 self.put(enc::clz(X2, X1));
                 self.put(enc::clz(X3, X0));
                 self.put(enc::add_imm(X3, X3, 64, false));
                 self.put(enc::cmp_imm(X1, 0));
                 self.put(enc::csel(X0, X2, X3, Cond::Ne));
             }
-            Op::Ctz => {
+            BitOp::Ctz => {
                 self.put(enc::rbit(X2, X0));
                 self.put(enc::clz(X2, X2));
                 self.put(enc::rbit(X3, X1));
@@ -342,7 +335,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::cmp_imm(X0, 0));
                 self.put(enc::csel(X0, X2, X3, Cond::Ne));
             }
-            Op::Popcnt => {
+            BitOp::Popcnt => {
                 for (word, count) in [(X0, X2), (X1, X3)] {
                     self.put(enc::fmov_to_d(0, word));
                     self.put(enc::cnt_8b(0, 0));
@@ -351,9 +344,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.put(enc::add(X0, X2, X3));
             }
-            _ => return Err(unsupported(inst, op, "an `i128` bit operation that is not a count or a reversal")),
         }
-        let result = self.view.ty(Value(inst as u32));
+        let result = self.view.ty(super::inst_value(inst)?);
         match Self::is_wide(result) {
             true => self.st2(X0, enc::ZR, inst),
             // At most 128: it fits any integer result of 8 bits or more.
@@ -370,8 +362,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// A 128-bit overflow operation: the wrapped result in its cell, the flag (0 or 1) in its
     /// third word.
-    pub(super) fn wide_overflow(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
-        let side = self.wide_pair_at[inst];
+    pub(super) fn wide_overflow(&mut self, inst: usize, kind: OverflowOp) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
+        let side = self.wide_pair_at.get(inst).copied().unwrap_or(NONE);
         if side == NONE {
             return Err(unsupported(inst, op, "a 128-bit overflow operation whose result is not `{i128, i1}`"));
         }
@@ -382,19 +375,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         self.ld2(X0, X1, a);
         self.ld2(X2, X3, b);
-        match op {
-            Op::UaddOverflow | Op::SaddOverflow => {
+        match kind {
+            OverflowOp::Uadd | OverflowOp::Sadd => {
                 self.put(enc::adds(X0, X0, X2));
                 self.put(enc::adcs(X1, X1, X3));
                 self.put(enc::cset(X9, if op == Op::UaddOverflow { Cond::Hs } else { Cond::Vs }));
             }
-            Op::UsubOverflow | Op::SsubOverflow => {
+            OverflowOp::Usub | OverflowOp::Ssub => {
                 self.put(enc::subs(X0, X0, X2));
                 self.put(enc::sbcs(X1, X1, X3));
                 self.put(enc::cset(X9, if op == Op::UsubOverflow { Cond::Lo } else { Cond::Vs }));
             }
-            Op::UmulOverflow => self.umul_wide(),
-            Op::SmulOverflow => {
+            OverflowOp::Umul => self.umul_wide(),
+            OverflowOp::Smul => {
                 // x7: all ones when the product is negative. Each operand becomes its
                 // magnitude (`(v ^ m) - m`; `MIN`'s is 2¹²⁷, which fits unsigned).
                 self.put(enc::asr_imm(X7, X1, 63));
@@ -415,7 +408,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::and(X10, X10, X11));
                 self.put(enc::orr(X9, X9, X10));
             }
-            _ => return Err(unsupported(inst, op, "an `i128` operation that is not an overflow operation")),
         }
         self.st2(X0, X1, inst);
         self.st_sp(X9, side);
@@ -465,14 +457,16 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `project` of a wide pair: member 0 the `i128` in its cell, member 1 the narrow integer
     /// in its third word.
     pub(super) fn wide_project(&mut self, inst: usize, pair: Value, k: u32) -> Result<(), EmitError> {
-        let result = self.view.ty(Value(inst as u32));
+        let result = self.view.ty(super::inst_value(inst)?);
         match k {
             0 if Self::is_wide(result) => {
                 self.ld2(X0, X1, pair);
                 self.st2(X0, X1, inst);
             }
             1 if self.width(result).is_some() => {
-                self.ld_sp(X9, self.wide_pair_at[pair.index()]);
+                let side = self.wide_pair_at.get(pair.index()).copied().filter(|&off| off != NONE)
+                    .ok_or(unsupported(inst, Op::Project, "missing wide pair storage"))?;
+                self.ld_sp(X9, side);
                 self.st(X9, inst);
             }
             _ => {

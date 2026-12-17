@@ -3,49 +3,131 @@
 
 use crate::Span;
 use crate::engine::K;
-use crate::wave1::Tokens;
+use crate::wave1::{CheckSpec, Tokens, check_spec};
 use super::Anchor;
 
-syntax_checks! {
-    ElseFormatting => "clippy::suspicious_else_formatting" @ Anchor::Word("else"),
-    UnaryFormatting => "clippy::suspicious_unary_op_formatting" @ Anchor::Punct(b'!'),
-    MissingElse => "clippy::possible_missing_else" @ Anchor::Word("if"),
-    MultiAssignments => "clippy::multi_assignments" @ Anchor::Punct(b'='),
-    EmptyLoop => "clippy::empty_loop" @ Anchor::Word("loop"),
-    EmptyEnum => "clippy::empty_enums" @ Anchor::Word("enum"),
-    EmptyStruct => "clippy::empty_structs_with_brackets" @ Anchor::Word("struct"),
-    WhileFloat => "clippy::while_float" @ Anchor::Word("while"),
-    UnusedRounding => "clippy::unused_rounding" @ Anchor::Float,
-    StringAsBytes => "clippy::string_lit_as_bytes" @ Anchor::Lit,
-    NeedlessAsBytes => "clippy::needless_as_bytes" @ Anchor::Lit,
-    SlicedStringAsBytes => "clippy::sliced_string_as_bytes" @ Anchor::Lit,
-    BytesCount => "clippy::bytes_count_to_len" @ Anchor::Lit,
-    BytesNth => "clippy::bytes_nth" @ Anchor::Lit,
-    NeedlessCharacterIteration => "clippy::needless_character_iteration" @ Anchor::Lit,
-    StringCharsAny => "clippy::string_lit_chars_any" @ Anchor::Lit,
-    NoEffectReplace => "clippy::no_effect_replace" @ Anchor::Lit,
-    CollapsibleReplace => "clippy::collapsible_str_replace" @ Anchor::Lit,
-    IgnoreCaseCmp => "clippy::manual_ignore_case_cmp" @ Anchor::Lit,
-    DigitAsciiRadix => "clippy::is_digit_ascii_radix" @ Anchor::Lit,
-    ToDigitIsSome => "clippy::to_digit_is_some" @ Anchor::Lit,
-    LetUnit => "clippy::let_unit_value" @ Anchor::Word("let"),
-    UnusedUnit => "clippy::unused_unit" @ Anchor::Word("fn"),
-    ForUnbounded => "clippy::for_unbounded_range" @ Anchor::Word("for"),
-    SingleElementLoop => "clippy::single_element_loop" @ Anchor::Word("for"),
-    ManualStrRepeat => "clippy::manual_str_repeat" @ Anchor::Word("std"),
-    BoxCollection => "clippy::box_collection" @ Anchor::Word("std"),
-    CastNanToInt => "clippy::cast_nan_to_int" @ Anchor::Word("std"),
-    IneffectiveOpenOptions => "clippy::ineffective_open_options" @ Anchor::Word("std"),
-    SuspiciousOpenOptions => "clippy::suspicious_open_options" @ Anchor::Word("std"),
-    JoinAbsolutePaths => "clippy::join_absolute_paths" @ Anchor::Word("std"),
-    PathBufPushOverwrite => "clippy::path_buf_push_overwrite" @ Anchor::Word("std"),
-    ManualClear => "clippy::manual_clear" @ Anchor::Word("std"),
-    DoubleEndedIteratorLast => "clippy::double_ended_iterator_last" @ Anchor::Lit,
-    ByRefPeekablePeek => "clippy::by_ref_peekable_peek" @ Anchor::Lit,
-    MissingTransmuteAnnotations => "clippy::missing_transmute_annotations" @ Anchor::Word("std"),
-    RepeatVecWithCapacity => "clippy::repeat_vec_with_capacity" @ Anchor::Word("std"),
-    RcCloneInVecInit => "clippy::rc_clone_in_vec_init" @ Anchor::Word("std"),
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Check {
+    ElseFormatting,
+    UnaryFormatting,
+    MissingElse,
+    MultiAssignments,
+    EmptyLoop,
+    EmptyEnum,
+    EmptyStruct,
+    WhileFloat,
+    UnusedRounding,
+    StringAsBytes,
+    NeedlessAsBytes,
+    SlicedStringAsBytes,
+    BytesCount,
+    BytesNth,
+    NeedlessCharacterIteration,
+    StringCharsAny,
+    NoEffectReplace,
+    CollapsibleReplace,
+    IgnoreCaseCmp,
+    DigitAsciiRadix,
+    ToDigitIsSome,
+    LetUnit,
+    UnusedUnit,
+    ForUnbounded,
+    SingleElementLoop,
+    ManualStrRepeat,
+    BoxCollection,
+    CastNanToInt,
+    IneffectiveOpenOptions,
+    SuspiciousOpenOptions,
+    JoinAbsolutePaths,
+    PathBufPushOverwrite,
+    ManualClear,
+    DoubleEndedIteratorLast,
+    ByRefPeekablePeek,
+    MissingTransmuteAnnotations,
+    RepeatVecWithCapacity,
+    RcCloneInVecInit,
 }
+
+const SPECS: [CheckSpec<Check>; 38] = [
+    check_spec(Check::ElseFormatting, "clippy::suspicious_else_formatting", Anchor::Word("else")),
+    check_spec(
+        Check::UnaryFormatting,
+        "clippy::suspicious_unary_op_formatting",
+        Anchor::Punct(b'!'),
+    ),
+    check_spec(Check::MissingElse, "clippy::possible_missing_else", Anchor::Word("if")),
+    check_spec(Check::MultiAssignments, "clippy::multi_assignments", Anchor::Punct(b'=')),
+    check_spec(Check::EmptyLoop, "clippy::empty_loop", Anchor::Word("loop")),
+    check_spec(Check::EmptyEnum, "clippy::empty_enums", Anchor::Word("enum")),
+    check_spec(Check::EmptyStruct, "clippy::empty_structs_with_brackets", Anchor::Word("struct")),
+    check_spec(Check::WhileFloat, "clippy::while_float", Anchor::Word("while")),
+    check_spec(Check::UnusedRounding, "clippy::unused_rounding", Anchor::Float),
+    check_spec(Check::StringAsBytes, "clippy::string_lit_as_bytes", Anchor::Lit),
+    check_spec(Check::NeedlessAsBytes, "clippy::needless_as_bytes", Anchor::Lit),
+    check_spec(Check::SlicedStringAsBytes, "clippy::sliced_string_as_bytes", Anchor::Lit),
+    check_spec(Check::BytesCount, "clippy::bytes_count_to_len", Anchor::Lit),
+    check_spec(Check::BytesNth, "clippy::bytes_nth", Anchor::Lit),
+    check_spec(
+        Check::NeedlessCharacterIteration,
+        "clippy::needless_character_iteration",
+        Anchor::Lit,
+    ),
+    check_spec(Check::StringCharsAny, "clippy::string_lit_chars_any", Anchor::Lit),
+    check_spec(Check::NoEffectReplace, "clippy::no_effect_replace", Anchor::Lit),
+    check_spec(Check::CollapsibleReplace, "clippy::collapsible_str_replace", Anchor::Lit),
+    check_spec(Check::IgnoreCaseCmp, "clippy::manual_ignore_case_cmp", Anchor::Lit),
+    check_spec(Check::DigitAsciiRadix, "clippy::is_digit_ascii_radix", Anchor::Lit),
+    check_spec(Check::ToDigitIsSome, "clippy::to_digit_is_some", Anchor::Lit),
+    check_spec(Check::LetUnit, "clippy::let_unit_value", Anchor::Word("let")),
+    check_spec(Check::UnusedUnit, "clippy::unused_unit", Anchor::Word("fn")),
+    check_spec(Check::ForUnbounded, "clippy::for_unbounded_range", Anchor::Word("for")),
+    check_spec(Check::SingleElementLoop, "clippy::single_element_loop", Anchor::Word("for")),
+    check_spec(Check::ManualStrRepeat, "clippy::manual_str_repeat", Anchor::Word("std")),
+    check_spec(Check::BoxCollection, "clippy::box_collection", Anchor::Word("std")),
+    check_spec(Check::CastNanToInt, "clippy::cast_nan_to_int", Anchor::Word("std")),
+    check_spec(
+        Check::IneffectiveOpenOptions,
+        "clippy::ineffective_open_options",
+        Anchor::Word("std"),
+    ),
+    check_spec(
+        Check::SuspiciousOpenOptions,
+        "clippy::suspicious_open_options",
+        Anchor::Word("std"),
+    ),
+    check_spec(Check::JoinAbsolutePaths, "clippy::join_absolute_paths", Anchor::Word("std")),
+    check_spec(Check::PathBufPushOverwrite, "clippy::path_buf_push_overwrite", Anchor::Word("std")),
+    check_spec(Check::ManualClear, "clippy::manual_clear", Anchor::Word("std")),
+    check_spec(Check::DoubleEndedIteratorLast, "clippy::double_ended_iterator_last", Anchor::Lit),
+    check_spec(Check::ByRefPeekablePeek, "clippy::by_ref_peekable_peek", Anchor::Lit),
+    check_spec(
+        Check::MissingTransmuteAnnotations,
+        "clippy::missing_transmute_annotations",
+        Anchor::Word("std"),
+    ),
+    check_spec(
+        Check::RepeatVecWithCapacity,
+        "clippy::repeat_vec_with_capacity",
+        Anchor::Word("std"),
+    ),
+    check_spec(Check::RcCloneInVecInit, "clippy::rc_clone_in_vec_init", Anchor::Word("std")),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SPECS.len() {
+        let tag = core::intrinsics::discriminant_value(&SPECS[i].check);
+        assert!(crate::sequences::byte_index(tag) == i);
+        i += 1;
+    }
+};
+
+const CHECK_LIST: [Check; SPECS.len()] = crate::wave1::spec_checks(&SPECS);
+const ID_LIST: [blaze_lint_defs::LintId; SPECS.len()] = crate::wave1::spec_ids(&SPECS);
+pub(super) const CHECKS: &[Check] = &CHECK_LIST;
+pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
+pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
 pub(super) fn check(
     check: Check,
@@ -116,7 +198,10 @@ pub(super) fn check(
         }
         StringAsBytes => {
             let end = method0(v, i, "as_bytes")?;
-            if !short_ascii_string(v, i) || v.prev(i) == "match" {
+            if !short_ascii_string(v, i) || v.prev(i) == "match"
+                || v.match_operator(end + 2) == Some(end + 1)
+                || v.match_operator(end + 3) == Some(end + 1)
+            {
                 return None;
             }
             end
@@ -253,7 +338,7 @@ pub(super) fn check(
             }
             let args = v.close(i + 2)?;
             if !v.pair(args + 1, "-", ">") || !v.is(args + 3, "(") || v.close(args + 3)? != args + 4
-                || !matches!(v.at(args + 5), "{" | "where" | ";")
+                || !matches!(v.at(args + 5), "{" | "where" | "using" | ";")
             {
                 return None;
             }
@@ -289,8 +374,10 @@ pub(super) fn check(
         ManualStrRepeat => manual_str_repeat(v, i)?,
         BoxCollection => box_collection(v, i)?,
         CastNanToInt => cast_nan_to_int(v, i)?,
-        IneffectiveOpenOptions | SuspiciousOpenOptions => open_options(v, i, check)?,
-        JoinAbsolutePaths | PathBufPushOverwrite => absolute_path_argument(v, i, check)?,
+        IneffectiveOpenOptions => open_options(v, i, "append")?,
+        SuspiciousOpenOptions => open_options(v, i, "create")?,
+        JoinAbsolutePaths => absolute_path_argument(v, i, "Path", "new", "join")?,
+        PathBufPushOverwrite => absolute_path_argument(v, i, "PathBuf", "from", "push")?,
         ManualClear => manual_clear(v, i)?,
         DoubleEndedIteratorLast => {
             let iter = string_iterator(v, i)?;
@@ -310,8 +397,8 @@ pub(super) fn check(
 }
 
 fn gap<'t>(v: Tokens<'t>, left: usize, right: usize) -> Option<&'t str> {
-    let start = v.toks.get(left)?.end as usize;
-    let end = v.toks.get(right)?.start as usize;
+    let start = crate::index(v.toks.get(left)?.end);
+    let end = crate::index(v.toks.get(right)?.start);
     // Formatting only uses short trivia. Long gaps and comments cannot trigger the rules.
     if end.checked_sub(start)? > 64 {
         return None;
@@ -327,8 +414,7 @@ fn else_formatting(v: Tokens<'_>, i: usize) -> Option<usize> {
     let before = gap(v, i.checked_sub(1)?, i)?;
     let (_, after_line) = gap(v, i, i + 1)?.split_once('\n')?;
     if v.is(i + 1, "{") && !after_line.contains('\n')
-        && let Some((_, before_line)) = before.split_once('\n')
-        && !before_line.contains('\n')
+        && before.split_once('\n').is_some_and(|(_, before_line)| !before_line.contains('\n'))
     {
         return None;
     }
@@ -529,7 +615,7 @@ fn constructor(v: Tokens<'_>, at: usize, method: &str) -> Option<usize> {
     v.close(at + 4)
 }
 
-fn open_options(v: Tokens<'_>, i: usize, check: Check) -> Option<usize> {
+fn open_options(v: Tokens<'_>, i: usize, other: &str) -> Option<usize> {
     let ty = std_item(v, i, "fs", "OpenOptions")?;
     let new = constructor(v, ty, "new")?;
     if new != ty + 5 {
@@ -539,28 +625,20 @@ fn open_options(v: Tokens<'_>, i: usize, check: Check) -> Option<usize> {
         let end = method1(v, receiver, name)?;
         v.is(end - 1, "true").then_some(end)
     };
-    let (a, b) = match check {
-        Check::IneffectiveOpenOptions => ("write", "append"),
-        Check::SuspiciousOpenOptions => ("write", "create"),
-        _ => return None,
-    };
-    let options = option(new, a).and_then(|first| option(first, b))
-        .or_else(|| option(new, b).and_then(|first| option(first, a)))?;
+    let options = option(new, "write").and_then(|first| option(first, other))
+        .or_else(|| option(new, other).and_then(|first| option(first, "write")))?;
     method1(v, options, "open")
 }
 
-fn absolute_path_argument(v: Tokens<'_>, i: usize, check: Check) -> Option<usize> {
-    let (ty, constructor_name, method) = match check {
-        Check::JoinAbsolutePaths => ("Path", "new", "join"),
-        Check::PathBufPushOverwrite => ("PathBuf", "from", "push"),
-        _ => return None,
-    };
+fn absolute_path_argument(
+    v: Tokens<'_>, i: usize, ty: &str, constructor_name: &str, method: &str,
+) -> Option<usize> {
     let path = std_item(v, i, "path", ty)?;
     let receiver = constructor(v, path, constructor_name)?;
     if receiver != path + 6 || !string(v, receiver - 1) {
         return None;
     }
-    let target = if matches!(check, Check::PathBufPushOverwrite) {
+    let target = if method == "push" {
         local_receiver(v, i - 2, receiver).unwrap_or(receiver)
     } else {
         receiver
@@ -623,13 +701,13 @@ fn repeated_allocation(v: Tokens<'_>, i: usize, check: Check) -> Option<usize> {
         return None;
     }
     let allocation = open + 3;
-    let (ty, method) = match check {
-        Check::RepeatVecWithCapacity => (std_item(v, allocation, "vec", "Vec")?, "with_capacity"),
-        Check::RcCloneInVecInit => (
+    let (ty, method) = if matches!(check, Check::RepeatVecWithCapacity) {
+        (std_item(v, allocation, "vec", "Vec")?, "with_capacity")
+    } else {
+        (
             std_item(v, allocation, "rc", "Rc").or_else(|| std_item(v, allocation, "sync", "Arc"))?,
             "new",
-        ),
-        _ => return None,
+        )
     };
     let separator = constructor(v, ty, method)? + 1;
     let count = v.at(separator + 1);

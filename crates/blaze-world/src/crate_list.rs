@@ -38,12 +38,13 @@
 //! proc_macro, bstd as row indices or `NONE`, trees `t`, corrected files `c`, modules `m`, runs
 //! `u`, producers `q`, macros `p`), `n` rows of [`ROW`] bytes, `d` dependency entries of [`DEP`]
 //! bytes, `t` trees of [`TREE`] bytes, `c` corrected files of [`CORRECTED`] bytes, the by-key
-//! table (`n` rows, 4 bytes each), `m` modules of [`MODULE`] bytes, `u` runs of [`RUN`] bytes,
+//! table (`n` rows, 4 bytes each), `m` modules of [`MODULE`] bytes, the module index when
+//! `m > 0` (`n` entries of 4 bytes, module ordinal or [`NONE`]), `u` runs of [`RUN`] bytes,
 //! `q` producers and `p` macros of [`SUBJECT`] bytes, then the string heap.
 
 use blaze_build_script::guarded::GuardedVec;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap::Vec};
 use blaze_scope::crate_env::{BinNames, EnvFacts, SeenRoot};
 use blaze_scope::resolve::SourceTexts;
 use blaze_unit_graph::PackageMetaVars;
@@ -65,7 +66,8 @@ const MAGIC: &[u8; 4] = b"BZCL";
 /// bstd]`, 20 bytes, `HEADER_LEN = 64`); a version-8 list is refused by name and made again.
 /// 10: the [`ENV_GIT`] flag (a git dependency sees `/repo/<dir>`, D230), its dir in the
 /// member's dir slot; a version-9 list is refused by name and made again.
-pub const VERSION: u16 = 10;
+/// 11: the module index permits constant-time lookup and proves one module per row.
+pub const VERSION: u16 = 11;
 /// magic 4, version 2, pad 2, `n` 4, `d` 4, heap 4, sysroot 20, `t` 4, `c` 4, `m` 4, `u` 4,
 /// `q` 4, `p` 4.
 pub const HEADER_LEN: usize = 64;
@@ -243,9 +245,7 @@ impl<'b> RunRow<'b> {
 }
 
 fn subject_of(b: &[u8]) -> [u8; 32] {
-    let mut s = [0; 32];
-    s.copy_from_slice(&b[..32]);
-    s
+    field(b, 0)
 }
 
 /// What a reader of a crate graph asks: the world made fresh, or the list read in place. The
@@ -257,6 +257,8 @@ pub trait CrateGraph<'n> {
     fn side(&self, at: usize) -> Side;
     fn proc_macro(&self, at: usize) -> bool;
     fn toolchain(&self, at: usize) -> bool;
+    /// The workspace member's package name, or `None` for crates outside the checkout.
+    fn member_package(&self, at: usize) -> Option<&'n str>;
     fn refused(&self, at: usize) -> bool;
     /// The crates `at` depends on, by index, in its own order.
     fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_;
@@ -269,25 +271,29 @@ impl<'w> CrateGraph<'w> for World<'w> {
         self.crates.len()
     }
     fn name(&self, at: usize) -> &'w str {
-        self.crates[at].input.name
+        self.crates.get(at).map_or("", |c| c.input.name)
     }
     fn side(&self, at: usize) -> Side {
-        self.crates[at].side
+        self.crates.get(at).map_or(Side::Target, |c| c.side)
     }
     fn proc_macro(&self, at: usize) -> bool {
-        self.crates[at].proc_macro
+        self.crates.get(at).map_or(false, |c| c.proc_macro)
     }
     fn toolchain(&self, at: usize) -> bool {
-        matches!(self.crates[at].origin, Origin::Toolchain(_))
+        self.crates.get(at).map_or(false, |c| matches!(c.origin, Origin::Toolchain(_)))
+    }
+    fn member_package(&self, at: usize) -> Option<&'w str> {
+        let krate = self.crates.get(at)?;
+        krate.member.then_some(krate.package)
     }
     fn refused(&self, at: usize) -> bool {
         self.refusal(at).is_some()
     }
     fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
-        self.crates[at].input.deps.iter().map(|(_, dep)| *dep)
+        self.crates.get(at).into_iter().flat_map(|c| c.input.deps.iter().map(|(_, dep)| *dep))
     }
     fn sysroot(&self) -> [Option<usize>; 5] {
-        self.sysroot.all().map(|id| id.map(|id| id.0 as usize))
+        self.sysroot.all().map(|id| id.map(|id| crate::index(id.0)))
     }
 }
 
@@ -336,7 +342,7 @@ pub fn encode<'a>(world: &World<'_>, script_of: &dyn Fn(usize) -> Option<[u8; 33
 
 /// Whether crate `at` of `world` has `test` among its cfg, with no value ([`TEST`]).
 pub fn cfg_test(world: &World<'_>, at: usize) -> bool {
-    world.crates[at].input.cfg.iter().any(|(atom, value)| *atom == "test" && value.is_none())
+    world.crates.get(at).map_or(false, |c| c.input.cfg.iter().any(|(atom, value)| *atom == "test" && value.is_none()))
 }
 
 /// The list of `world`, its rows in the world's order, and the planners' facts `facts` (module
@@ -346,40 +352,87 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
     with alloc = alloc { encode_tables(world, facts) }
 }
 
+// The tables share one teardown capability, including across callbacks into ListFacts.
+struct Tables<'a, 's> {
+    alloc: Alloc<'a>,
+    order: Vec<usize>,
+    heap: Vec<u8>,
+    rows: Vec<u8>,
+    deps: Vec<u8>,
+    trees: Vec<u8>,
+    corrected: Vec<u8>,
+    by_key: Vec<u8>,
+    found: Vec<(usize, Module<'s>)>,
+    modules: Vec<u8>,
+    module_index: Vec<u32>,
+    runs: Vec<u8>,
+    producers: Vec<u8>,
+    macros: Vec<u8>,
+}
+
+impl Drop for Tables<'_, '_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        let _macros = crate::Scoped::take(&mut self.macros, alloc);
+        let _producers = crate::Scoped::take(&mut self.producers, alloc);
+        let _runs = crate::Scoped::take(&mut self.runs, alloc);
+        let _module_index = crate::Scoped::take(&mut self.module_index, alloc);
+        let _modules = crate::Scoped::take(&mut self.modules, alloc);
+        let _found = crate::Scoped::take(&mut self.found, alloc);
+        let _by_key = crate::Scoped::take(&mut self.by_key, alloc);
+        let _corrected = crate::Scoped::take(&mut self.corrected, alloc);
+        let _trees = crate::Scoped::take(&mut self.trees, alloc);
+        let _deps = crate::Scoped::take(&mut self.deps, alloc);
+        let _rows = crate::Scoped::take(&mut self.rows, alloc);
+        let _heap = crate::Scoped::take(&mut self.heap, alloc);
+        let _order = crate::Scoped::take(&mut self.order, alloc);
+    }
+}
+
 fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<GuardedVec<'a, u8>, ListError> using alloc: Alloc<'a> {
     let crates = &world.crates;
     let n = crates.len();
     u32_of(n, "row count")?;
     // Row `r` is the world's crate `r`; the by-key table lists the rows sorted by key.
-    let mut order: GuardedVec<'_, usize> = GuardedVec::with_capacity(n);
+    let mut tables = Tables {
+        alloc, order: Vec::with_capacity(n), heap: Vec::new(), rows: Vec::new(), deps: Vec::new(),
+        trees: Vec::new(), corrected: Vec::new(), by_key: Vec::new(), found: Vec::new(),
+        modules: Vec::new(), module_index: Vec::new(), runs: Vec::new(), producers: Vec::new(), macros: Vec::new(),
+    };
+    let Tables {
+        order, heap, rows, deps, trees, corrected, by_key, found, modules, module_index, runs, producers, macros, ..
+    } = &mut tables;
     order.extend_from_iter(0..n);
-    order.sort_unstable_by_key(|at| crates[*at].input.key.0.0);
-    if let Some(pair) = order.windows(2).find(|pair| crates[pair[0]].input.key == crates[pair[1]].input.key) {
-        return Err(ListError::SameKey { first: pair[0].min(pair[1]), second: pair[0].max(pair[1]) });
+    let key = |&at: &usize| crates.get(at).map(|c| c.input.key.0.0);
+    order.sort_unstable_by_key(key);
+    for (&a, &b) in order.iter().zip(order.iter().skip(1)) {
+        if key(&a) == key(&b) {
+            return Err(ListError::SameKey { first: a.min(b), second: a.max(b) });
+        }
     }
-    let mut row_of: GuardedVec<'_, u32> = GuardedVec::with_capacity(n);
-    row_of.extend_from_iter((0..n).map(|at| at as u32));
-    let mut heap: GuardedVec<'_, u8> = GuardedVec::new();
-    let mut rows: GuardedVec<'_, u8> = GuardedVec::with_capacity(n * ROW);
-    let mut deps: GuardedVec<'_, u8> = GuardedVec::new();
+    // Rows are in world order. A present reference must always name a real row,
+    // including a sysroot reference (NONE is reserved for an absent crate).
+    let row_of = |at: usize, what: &'static str| {
+        if at < n { u32_of(at, "crate row") } else { Err(ListError::Form { what, at }) }
+    };
+    let table_bytes = |count: usize, width: usize| {
+        count.checked_mul(width).filter(|&n| isize::try_from(n).is_ok()).ok_or(ListError::TooLarge { what: "table size" })
+    };
+    rows.reserve_exact(table_bytes(n, ROW)?);
     let mut d = 0usize;
-    for at in 0..n {
-        let c = &crates[at];
+    for (at, c) in crates.iter().enumerate() {
         rows.extend_from_slice(&c.input.key.0.0);
-        rows.extend_from_slice(&text(c.input.name, &mut heap)?);
-        rows.extend_from_slice(&text(c.input.root, &mut heap)?);
-        rows.extend_from_slice(&text(c.input.shown_from, &mut heap)?);
+        rows.extend_from_slice(&text(c.input.name, heap)?);
+        rows.extend_from_slice(&text(c.input.root, heap)?);
+        rows.extend_from_slice(&text(c.input.shown_from, heap)?);
         rows.extend_from_slice(&u32_of(d, "dependency count")?.to_le_bytes());
         rows.extend_from_slice(&u32_of(c.input.deps.len(), "dependency count")?.to_le_bytes());
         for (name, dep) in c.input.deps.iter() {
-            deps.extend_from_slice(&text(name, &mut heap)?);
-            deps.extend_from_slice(&row_of[*dep].to_le_bytes());
+            deps.extend_from_slice(&text(name, heap)?);
+            deps.extend_from_slice(&row_of(*dep, "a dependency names no crate")?.to_le_bytes());
             d += 1;
         }
-        rows.push(match c.side {
-            Side::Target => 0,
-            Side::Macro => 1,
-        });
+        rows.push(side_byte(c.side));
         let mut flags = 0;
         if c.proc_macro {
             flags |= PROC_MACRO;
@@ -401,14 +454,14 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         }
         rows.push(flags);
         match facts.script(at) {
-            Some(name) => {
+            Some([kind, subject @ ..]) => {
                 // A kind byte of 0 would read as "no script": the name's kind is never 0 here.
-                if name[0] == 0 {
+                if kind == 0 {
                     return Err(ListError::Form { what: "a script part's kind byte is 0", at: rows.len() });
                 }
-                rows.push(name[0]);
+                rows.push(kind);
                 rows.push(0);
-                rows.extend_from_slice(&name[1..]);
+                rows.extend_from_slice(&subject);
             }
             None => {
                 rows.extend_from_slice(&[0; 34]);
@@ -418,17 +471,17 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         // script's record: that is read by each reader as its own input).
         let env = world.texts.crate_env(at).ok_or(ListError::NoEnv { at })?.facts();
         let mut env_flags = 0;
-        rows.extend_from_slice(&text(env.crate_name, &mut heap)?);
+        rows.extend_from_slice(&text(env.crate_name, heap)?);
         let (package, version) = (c.package, c.version);
         if env.package.is_some() {
             env_flags |= ENV_PACKAGE;
         }
-        rows.extend_from_slice(&text(package, &mut heap)?);
-        rows.extend_from_slice(&text(version, &mut heap)?);
+        rows.extend_from_slice(&text(package, heap)?);
+        rows.extend_from_slice(&text(version, heap)?);
         if env.bin.is_some() {
             env_flags |= ENV_BIN;
         }
-        rows.extend_from_slice(&text(env.bin.unwrap_or(""), &mut heap)?);
+        rows.extend_from_slice(&text(env.bin.unwrap_or(""), heap)?);
         let dir = match env.seen {
             SeenRoot::Package => "",
             SeenRoot::Git { dir } => {
@@ -440,7 +493,7 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
                 dir
             }
         };
-        rows.extend_from_slice(&text(dir, &mut heap)?);
+        rows.extend_from_slice(&text(dir, heap)?);
         if env.build_script {
             env_flags |= ENV_BUILD_SCRIPT;
         }
@@ -452,16 +505,16 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         }
         rows.extend_from_slice(&[env_flags, 0, 0, 0]);
         for value in env.meta.unwrap_or_default().values() {
-            rows.extend_from_slice(&text(value, &mut heap)?);
+            rows.extend_from_slice(&text(value, heap)?);
         }
-        rows.extend_from_slice(&text(env.bin_exes.joined(), &mut heap)?);
+        rows.extend_from_slice(&text(env.bin_exes.joined(), heap)?);
     }
     // The trees past the checkout, in the world's order (tree `k` is pack `k - 1`).
     let (packs, origins) = (world.texts.packs(), world.texts.origins());
     if packs.len() != origins.len() {
         return Err(ListError::Origins { packs: packs.len(), origins: origins.len() });
     }
-    let mut trees: GuardedVec<'_, u8> = GuardedVec::with_capacity(packs.len() * TREE);
+    trees.reserve_exact(table_bytes(packs.len(), TREE)?);
     for (pack, origin) in packs.iter().zip(origins.iter()) {
         let (kind, name) = match origin {
             PackOrigin::Shelf { digest } => (SHELF, *digest),
@@ -472,18 +525,17 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         trees.extend_from_slice(&pack.tree().0);
     }
     let corrected_files = world.texts.corrected();
-    let mut corrected: GuardedVec<'_, u8> = GuardedVec::with_capacity(corrected_files.len() * CORRECTED);
+    corrected.reserve_exact(table_bytes(corrected_files.len(), CORRECTED)?);
     for (tree, path, text_of) in corrected_files.iter() {
         corrected.extend_from_slice(&tree.to_le_bytes());
-        corrected.extend_from_slice(&text(path, &mut heap)?);
-        corrected.extend_from_slice(&text(text_of, &mut heap)?);
+        corrected.extend_from_slice(&text(path, heap)?);
+        corrected.extend_from_slice(&text(text_of, heap)?);
     }
-    let mut by_key: GuardedVec<'_, u8> = GuardedVec::with_capacity(n * 4);
+    by_key.reserve_exact(table_bytes(n, 4)?);
     for at in order.iter() {
-        by_key.extend_from_slice(&(*at as u32).to_le_bytes());
+        by_key.extend_from_slice(&u32_of(*at, "by-key row")?.to_le_bytes());
     }
     // The modules, by (subject, row): a module two crates' packages share is two entries.
-    let mut found: GuardedVec<'_, (usize, Module<'_>)> = GuardedVec::new();
     for at in 0..n {
         if let Some(module) = facts.module(at) {
             if module.ran_as == 0 {
@@ -493,22 +545,24 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         }
     }
     found.sort_unstable_by(|a, b| (a.1.subject, a.0).cmp(&(b.1.subject, b.0)));
-    let mut modules: GuardedVec<'_, u8> = GuardedVec::with_capacity(found.len() * MODULE);
-    for (at, module) in found.iter() {
-        modules.extend_from_slice(&(*at as u32).to_le_bytes());
+    modules.reserve_exact(table_bytes(found.len(), MODULE)?);
+    if !found.is_empty() {
+        module_index.extend_from_iter((0..n).map(|_| NONE));
+    }
+    for (e, (at, module)) in found.iter().enumerate() {
+        *module_index.get_mut(*at).ok_or(ListError::Form { what: "a module names no row", at: *at })? = u32_of(e, "module index")?;
+        modules.extend_from_slice(&u32_of(*at, "module row")?.to_le_bytes());
         modules.extend_from_slice(&[module.ran_as, 0, 0, 0]);
         modules.extend_from_slice(&module.subject);
-        modules.extend_from_slice(&text(module.root, &mut heap)?);
+        modules.extend_from_slice(&text(module.root, heap)?);
     }
-    let mut runs: GuardedVec<'_, u8> = GuardedVec::new();
-    let mut producers: GuardedVec<'_, u8> = GuardedVec::new();
     let mut last: Option<[u8; 32]> = None;
     let mut bad: Result<(), ListError> = Ok(());
     facts.runs(&mut |run| {
         if bad.is_err() {
             return;
         }
-        if last.is_some_and(|last| last >= run.subject) {
+        if last.map_or(false, |last| last >= run.subject) {
             bad = Err(ListError::Form { what: "the runs are not strictly by subject", at: runs.len() });
             return;
         }
@@ -517,8 +571,8 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
             runs.extend_from_slice(&run.subject);
             runs.extend_from_slice(&run.unit.to_le_bytes());
             runs.extend_from_slice(&[side_byte(run.side), 0, 0, 0]);
-            runs.extend_from_slice(&text(run.name, &mut heap)?);
-            runs.extend_from_slice(&text(run.version, &mut heap)?);
+            runs.extend_from_slice(&text(run.name, heap)?);
+            runs.extend_from_slice(&text(run.version, heap)?);
             runs.extend_from_slice(&u32_of(producers.len() / SUBJECT, "producer count")?.to_le_bytes());
             runs.extend_from_slice(&u32_of(run.producers.len(), "producer count")?.to_le_bytes());
             for producer in run.producers.iter() {
@@ -529,19 +583,23 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         bad = one;
     });
     bad?;
-    let mut macros: GuardedVec<'_, u8> = GuardedVec::new();
     let mut last: Option<[u8; 32]> = None;
     let mut unsorted = false;
     facts.macros(&mut |subject| {
-        unsorted |= last.is_some_and(|last| last >= subject);
+        unsorted |= last.map_or(false, |last| last >= subject);
         last = Some(subject);
         macros.extend_from_slice(&subject);
     });
     if unsorted {
         return Err(ListError::Form { what: "the macros are not strictly by subject", at: 0 });
     }
-    let tables = by_key.len() + modules.len() + runs.len() + producers.len() + macros.len();
-    let mut out = GuardedVec::with_capacity(HEADER_LEN + rows.len() + deps.len() + trees.len() + corrected.len() + tables + heap.len());
+    let sizes = [
+        rows.len(), deps.len(), trees.len(), corrected.len(), by_key.len(), modules.len(),
+        table_bytes(module_index.len(), 4)?, runs.len(), producers.len(), macros.len(), heap.len(),
+    ];
+    let total = sizes.into_iter().try_fold(HEADER_LEN, usize::checked_add)
+        .filter(|&n| isize::try_from(n).is_ok()).ok_or(ListError::TooLarge { what: "record size" })?;
+    let mut out = GuardedVec::with_capacity(total);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&[0, 0]);
@@ -549,7 +607,14 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
     out.extend_from_slice(&u32_of(d, "dependency count")?.to_le_bytes());
     out.extend_from_slice(&u32_of(heap.len(), "string heap")?.to_le_bytes());
     for id in world.sysroot.all() {
-        out.extend_from_slice(&id.map_or(NONE, |id| row_of.get(id.0 as usize).copied().unwrap_or(NONE)).to_le_bytes());
+        let row = match id {
+            Some(id) => {
+                let at = usize::try_from(id.0).map_err(|_| ListError::TooLarge { what: "sysroot row" })?;
+                row_of(at, "a sysroot entry names no crate")?
+            }
+            None => NONE,
+        };
+        out.extend_from_slice(&row.to_le_bytes());
     }
     out.extend_from_slice(&u32_of(packs.len(), "tree count")?.to_le_bytes());
     out.extend_from_slice(&u32_of(corrected_files.len(), "corrected file count")?.to_le_bytes());
@@ -557,20 +622,23 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
     out.extend_from_slice(&u32_of(runs.len() / RUN, "run count")?.to_le_bytes());
     out.extend_from_slice(&u32_of(producers.len() / SUBJECT, "producer count")?.to_le_bytes());
     out.extend_from_slice(&u32_of(macros.len() / SUBJECT, "macro count")?.to_le_bytes());
-    out.extend_from_slice(&rows);
-    out.extend_from_slice(&deps);
-    out.extend_from_slice(&trees);
-    out.extend_from_slice(&corrected);
-    out.extend_from_slice(&by_key);
-    out.extend_from_slice(&modules);
-    out.extend_from_slice(&runs);
-    out.extend_from_slice(&producers);
-    out.extend_from_slice(&macros);
-    out.extend_from_slice(&heap);
+    out.extend_from_slice(rows);
+    out.extend_from_slice(deps);
+    out.extend_from_slice(trees);
+    out.extend_from_slice(corrected);
+    out.extend_from_slice(by_key);
+    out.extend_from_slice(modules);
+    for e in module_index.iter() {
+        out.extend_from_slice(&e.to_le_bytes());
+    }
+    out.extend_from_slice(runs);
+    out.extend_from_slice(producers);
+    out.extend_from_slice(macros);
+    out.extend_from_slice(heap);
     Ok(out)
 }
 
-fn side_byte(side: Side) -> u8 {
+pub(super) fn side_byte(side: Side) -> u8 {
     match side {
         Side::Target => 0,
         Side::Macro => 1,
@@ -590,14 +658,13 @@ pub struct TreeRow {
 }
 
 /// `s` into `heap`: its (offset, length), each a `u32`.
-fn text(s: &str, heap: &mut GuardedVec<'_, u8>) -> Result<[u8; 8], ListError> {
+fn text(s: &str, heap: &mut Vec<u8>) -> Result<[u8; 8], ListError> using alloc: Alloc<'_> {
     let off = u32_of(heap.len(), "string heap")?;
     let len = u32_of(s.len(), "string length")?;
+    let end = off.checked_add(len).ok_or(ListError::TooLarge { what: "string heap" })?;
+    isize::try_from(end).map_err(|_| ListError::TooLarge { what: "string heap" })?;
     heap.extend_from_slice(s.as_bytes());
-    let mut b = [0; 8];
-    b[..4].copy_from_slice(&off.to_le_bytes());
-    b[4..].copy_from_slice(&len.to_le_bytes());
-    Ok(b)
+    Ok((u64::from(off) | (u64::from(len) << 32)).to_le_bytes())
 }
 
 /// A list read in place: every range checked once, at [`CrateList::open`].
@@ -609,6 +676,7 @@ pub struct CrateList<'b> {
     corrected: &'b [u8],
     by_key: &'b [u8],
     modules: &'b [u8],
+    module_index: &'b [u8],
     runs: &'b [u8],
     producers: &'b [u8],
     macros: &'b [u8],
@@ -627,10 +695,15 @@ fn partition(len: usize, before: impl Fn(usize) -> bool) -> usize {
     lo
 }
 
+// The header and each table have a validated width. An out-of-range public
+// row lookup has no fields and reads like a zero row.
+fn field<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    let Some(bytes) = bytes.get(at..).and_then(|tail| tail.get(..N)) else { return [0; N] };
+    bytes.try_into().unwrap_or([0; N])
+}
+
 fn le32(b: &[u8], at: usize) -> u32 {
-    let mut w = [0; 4];
-    w.copy_from_slice(&b[at..at + 4]);
-    u32::from_le_bytes(w)
+    u32::from_le_bytes(field(b, at))
 }
 
 impl<'b> CrateList<'b> {
@@ -640,25 +713,25 @@ impl<'b> CrateList<'b> {
     /// strictly by subject and the modules by (subject, row).
     pub fn open(bytes: &'b [u8]) -> Result<CrateList<'b>, ListError> {
         let form = |what: &'static str, at: usize| ListError::Form { what, at };
-        if bytes.len() < 6 || &bytes[..4] != MAGIC {
+        let Some([lo, hi, ..]) = bytes.strip_prefix(MAGIC) else {
             return Err(form("no magic", 0));
-        }
-        let found = u16::from_le_bytes([bytes[4], bytes[5]]);
+        };
+        let found = u16::from_le_bytes([*lo, *hi]);
         if found != VERSION {
             return Err(ListError::Version { found });
         }
         if bytes.len() < HEADER_LEN {
             return Err(form("shorter than its header", 0));
         }
-        let n = le32(bytes, 8) as usize;
-        let d = le32(bytes, 12) as usize;
-        let h = le32(bytes, 16) as usize;
-        let t = le32(bytes, 40) as usize;
-        let c = le32(bytes, 44) as usize;
-        let m = le32(bytes, 48) as usize;
-        let u = le32(bytes, 52) as usize;
-        let q = le32(bytes, 56) as usize;
-        let p = le32(bytes, 60) as usize;
+        let n = crate::index(le32(bytes, 8));
+        let d = crate::index(le32(bytes, 12));
+        let h = crate::index(le32(bytes, 16));
+        let t = crate::index(le32(bytes, 40));
+        let c = crate::index(le32(bytes, 44));
+        let m = crate::index(le32(bytes, 48));
+        let u = crate::index(le32(bytes, 52));
+        let q = crate::index(le32(bytes, 56));
+        let p = crate::index(le32(bytes, 60));
         let after = |start: usize, count: usize, size: usize, at: usize| {
             count.checked_mul(size).and_then(|len| start.checked_add(len)).ok_or(form("a table's length overflows", at))
         };
@@ -668,50 +741,62 @@ impl<'b> CrateList<'b> {
         let corrected_end = after(trees_end, c, CORRECTED, 44)?;
         let by_key_end = after(corrected_end, n, 4, 8)?;
         let modules_end = after(by_key_end, m, MODULE, 48)?;
-        let runs_end = after(modules_end, u, RUN, 52)?;
+        let index_end = after(modules_end, if m == 0 { 0 } else { n }, 4, 48)?;
+        let runs_end = after(index_end, u, RUN, 52)?;
         let producers_end = after(runs_end, q, SUBJECT, 56)?;
         let macros_end = after(producers_end, p, SUBJECT, 60)?;
         if macros_end.checked_add(h) != Some(bytes.len()) {
             return Err(form("the lengths do not add up to the bytes", 16));
         }
-        let heap = core::str::from_utf8(&bytes[macros_end..]).map_err(|_| form("the string heap is not UTF-8", macros_end))?;
+        let table = |start: usize, end: usize| bytes.get(start..end).ok_or(form("truncated table", start));
+        let heap = core::str::from_utf8(table(macros_end, bytes.len())?).map_err(|cause| {
+            // valid_up_to is bounded by the tail length.
+            form("the string heap is not UTF-8", macros_end + cause.valid_up_to())
+        })?;
         let mut sysroot = [NONE; 5];
         for (i, s) in sysroot.iter_mut().enumerate() {
             *s = le32(bytes, 20 + 4 * i);
-            if *s != NONE && *s as usize >= n {
+            if *s != NONE && crate::index(*s) >= n {
                 return Err(form("a sysroot row past the rows", 20 + 4 * i));
             }
         }
         let list = CrateList {
-            rows: &bytes[HEADER_LEN..rows_end],
-            deps: &bytes[rows_end..deps_end],
-            trees: &bytes[deps_end..trees_end],
-            corrected: &bytes[trees_end..corrected_end],
-            by_key: &bytes[corrected_end..by_key_end],
-            modules: &bytes[by_key_end..modules_end],
-            runs: &bytes[modules_end..runs_end],
-            producers: &bytes[runs_end..producers_end],
-            macros: &bytes[producers_end..macros_end],
+            rows: table(HEADER_LEN, rows_end)?,
+            deps: table(rows_end, deps_end)?,
+            trees: table(deps_end, trees_end)?,
+            corrected: table(trees_end, corrected_end)?,
+            by_key: table(corrected_end, by_key_end)?,
+            modules: table(by_key_end, modules_end)?,
+            module_index: table(modules_end, index_end)?,
+            runs: table(index_end, runs_end)?,
+            producers: table(runs_end, producers_end)?,
+            macros: table(producers_end, macros_end)?,
             heap,
             n,
             sysroot,
         };
         let text_ok = |b: &[u8], at: usize| {
-            let (off, len) = (le32(b, at) as usize, le32(b, at + 4) as usize);
-            off.checked_add(len).is_some_and(|end| end <= heap.len() && heap.is_char_boundary(off) && heap.is_char_boundary(end))
+            let (off, len) = (crate::index(le32(b, at)), crate::index(le32(b, at + 4)));
+            off.checked_add(len).and_then(|end| heap.get(off..end)).is_some()
         };
-        for r in 0..n {
-            let row = list.row(r);
+        // Each edge belongs to exactly one row. Checking ranges separately would
+        // permit one long edge list to be replayed by every row.
+        let mut dep_end = 0;
+        for (r, row) in list.rows.chunks_exact(ROW).enumerate() {
             for at in [32, 40, 48] {
                 if !text_ok(row, at) {
                     return Err(form("a row's string is outside the heap", HEADER_LEN + r * ROW + at));
                 }
             }
-            let (start, count) = (le32(row, 56) as usize, le32(row, 60) as usize);
-            if start.checked_add(count).is_none_or(|end| end > d) {
-                return Err(form("a row's dependencies are outside the table", HEADER_LEN + r * ROW + 56));
+            let (start, count) = (crate::index(le32(row, 56)), crate::index(le32(row, 60)));
+            if start != dep_end || count > d - dep_end {
+                return Err(form("dependencies do not partition the table", HEADER_LEN + r * ROW + 56));
             }
-            if row[64] > 1 {
+            dep_end += count;
+            if row.get(66) == Some(&0) && field::<32>(row, 68) != [0; 32] {
+                return Err(form("a script subject has no kind", HEADER_LEN + r * ROW + 66));
+            }
+            if !matches!(row.get(64), Some(0 | 1)) {
                 return Err(form("a side that is neither target nor macro", HEADER_LEN + r * ROW + 64));
             }
             for at in [ENV_AT, ENV_AT + 8, ENV_AT + 16, ENV_AT + 24, ENV_AT + 32].into_iter().chain((0..8).map(|i| META_AT + 8 * i)).chain([BIN_EXES_AT]) {
@@ -723,81 +808,104 @@ impl<'b> CrateList<'b> {
             if BinNames::new(list.text(row, BIN_EXES_AT)).is_none() {
                 return Err(form("a row's package binaries are not sorted names, each once", HEADER_LEN + r * ROW + BIN_EXES_AT));
             }
-            if row[ENV_AT + 40] & !ENV_FLAGS != 0 || row[ENV_AT + 41..ENV_AT + 44] != [0, 0, 0] {
+            let [env, a, b, c] = field::<4>(row, ENV_AT + 40);
+            if env & !ENV_FLAGS != 0 || [a, b, c] != [0, 0, 0] {
                 return Err(form("a row's environment flags name no fact", HEADER_LEN + r * ROW + ENV_AT + 40));
             }
             // The member's dir is checked here once, so the facts read later need no check.
-            if row[ENV_AT + 40] & ENV_MEMBER != 0 && SeenRoot::member(list.text(row, ENV_AT + 32)).is_err() {
+            if env & ENV_MEMBER != 0 && SeenRoot::member(list.text(row, ENV_AT + 32)).is_err() {
                 return Err(form("a row's member dir is not a plain path under the workspace", HEADER_LEN + r * ROW + ENV_AT + 32));
             }
             // A git package's dir likewise; a row is a member's or a git package's, never both.
-            if row[ENV_AT + 40] & ENV_GIT != 0 {
-                if row[ENV_AT + 40] & ENV_MEMBER != 0 {
+            if env & ENV_GIT != 0 {
+                if env & ENV_MEMBER != 0 {
                     return Err(form("a row's environment is both a member's and a git package's", HEADER_LEN + r * ROW + ENV_AT + 40));
                 }
                 if SeenRoot::git(list.text(row, ENV_AT + 32)).is_err() {
                     return Err(form("a row's git package dir is not a plain path under its repository", HEADER_LEN + r * ROW + ENV_AT + 32));
                 }
             }
-            if row[FLAGS_AT] & !FLAGS != 0 {
+            if row.get(FLAGS_AT).map_or(true, |flags| *flags & !FLAGS != 0) {
                 return Err(form("a row's flags name no fact", HEADER_LEN + r * ROW + FLAGS_AT));
             }
         }
+        if dep_end != d {
+            return Err(form("unclaimed dependencies", 12));
+        }
         // The by-key table: every entry a row, strictly by key, so each row once (n entries).
         for e in 0..n {
-            let r = le32(list.by_key, e * 4) as usize;
+            let r = crate::index(le32(list.by_key, e * 4));
             if r >= n {
                 return Err(form("the by-key table names no row", corrected_end + e * 4));
             }
-            if e > 0 && list.row(le32(list.by_key, (e - 1) * 4) as usize)[..32] >= list.row(r)[..32] {
+            if e > 0 && list.key(crate::index(le32(list.by_key, (e - 1) * 4))).0.0 >= list.key(r).0.0 {
                 return Err(form("the by-key table is not strictly by key", corrected_end + e * 4));
             }
         }
-        for e in 0..m {
-            let module = &list.modules[e * MODULE..(e + 1) * MODULE];
-            if le32(module, 0) as usize >= n || module[4] == 0 || module[5..8] != [0, 0, 0] || !text_ok(module, 40) {
+        let mut previous = None;
+        for (e, module) in list.modules.chunks_exact(MODULE).enumerate() {
+            let row = usize::try_from(le32(module, 0)).map_err(|_| form("invalid module row", by_key_end + e * MODULE))?;
+            let [placement, a, b, c] = field::<4>(module, 4);
+            if row >= n || placement == 0 || [a, b, c] != [0, 0, 0] || !text_ok(module, 40) {
                 return Err(form("a module names no row, no placement or no string", by_key_end + e * MODULE));
             }
-            if e > 0 {
-                let before = &list.modules[(e - 1) * MODULE..e * MODULE];
-                if (&before[8..40], le32(before, 0)) >= (&module[8..40], le32(module, 0)) {
-                    return Err(form("the modules are not strictly by subject and row", by_key_end + e * MODULE));
+            let slot = row * 4;
+            if usize::try_from(le32(list.module_index, slot)) != Ok(e) {
+                return Err(form("a module has no unique row", modules_end + slot));
+            }
+            let key = (field::<SUBJECT>(module, 8), row);
+            if previous.replace(key).map_or(false, |prior| prior >= key) {
+                return Err(form("the modules are not strictly by subject and row", by_key_end + e * MODULE));
+            }
+        }
+        for (r, slot) in list.module_index.chunks_exact(4).enumerate() {
+            let e = le32(slot, 0);
+            if e != NONE {
+                let index = usize::try_from(e).map_err(|_| form("invalid module index", modules_end + r * 4))?;
+                if index >= m || usize::try_from(le32(list.modules, index * MODULE)) != Ok(r) {
+                    return Err(form("a row names another module", modules_end + r * 4));
                 }
             }
         }
-        for e in 0..u {
-            let run = &list.runs[e * RUN..(e + 1) * RUN];
-            let (start, count) = (le32(run, 56) as usize, le32(run, 60) as usize);
-            if run[36] > 1 || run[37..40] != [0, 0, 0] || !text_ok(run, 40) || !text_ok(run, 48) || start.checked_add(count).is_none_or(|end| end > q) {
-                return Err(form("a run names no side, no string or producers outside the table", modules_end + e * RUN));
+        let mut producer_end = 0;
+        let mut previous = None;
+        for (e, run) in list.runs.chunks_exact(RUN).enumerate() {
+            let (start, count) = (crate::index(le32(run, 56)), crate::index(le32(run, 60)));
+            let [side, a, b, c] = field::<4>(run, 36);
+            if side > 1 || [a, b, c] != [0, 0, 0] || !text_ok(run, 40) || !text_ok(run, 48) || start != producer_end || count > q - producer_end {
+                return Err(form("a run names no side, no string or producers outside the table", index_end + e * RUN));
             }
-            if e > 0 && list.runs[(e - 1) * RUN..(e - 1) * RUN + 32] >= run[..32] {
-                return Err(form("the runs are not strictly by subject", modules_end + e * RUN));
+            producer_end += count;
+            let subject = subject_of(run);
+            if previous.replace(subject).map_or(false, |prior| prior >= subject) {
+                return Err(form("the runs are not strictly by subject", index_end + e * RUN));
             }
         }
-        for e in 1..p {
-            if list.macros[(e - 1) * SUBJECT..e * SUBJECT] >= list.macros[e * SUBJECT..(e + 1) * SUBJECT] {
+        if producer_end != q {
+            return Err(form("unclaimed producers", 56));
+        }
+        let mut previous = None;
+        for (e, subject) in list.macros.chunks_exact(SUBJECT).enumerate() {
+            if previous.replace(subject).map_or(false, |prior| prior >= subject) {
                 return Err(form("the macros are not strictly by subject", producers_end + e * SUBJECT));
             }
         }
-        for e in 0..d {
-            let dep = &list.deps[e * DEP..(e + 1) * DEP];
-            if !text_ok(dep, 0) || le32(dep, 8) as usize >= n {
+        for (e, dep) in list.deps.chunks_exact(DEP).enumerate() {
+            if !text_ok(dep, 0) || crate::index(le32(dep, 8)) >= n {
                 return Err(form("a dependency names no row or no string", rows_end + e * DEP));
             }
         }
-        for k in 0..t {
-            let tree = &list.trees[k * TREE..(k + 1) * TREE];
-            if !matches!(tree[0], SHELF | SOURCE) || tree[2..4] != [0, 0] {
+        for (k, tree) in list.trees.chunks_exact(TREE).enumerate() {
+            let [origin, kind, a, b] = field::<4>(tree, 0);
+            if !matches!(origin, SHELF | SOURCE) || [a, b] != [0, 0] {
                 return Err(form("a tree's kind is neither shelf nor source", deps_end + k * TREE));
             }
-            if pack_kind_of(tree[1]).is_none() {
+            if pack_kind_of(kind).is_none() {
                 return Err(form("a tree's pack kind is none of crate, git or tree", deps_end + k * TREE + 1));
             }
         }
-        for e in 0..c {
-            let file = &list.corrected[e * CORRECTED..(e + 1) * CORRECTED];
-            let tree = le32(file, 0) as usize;
+        for (e, file) in list.corrected.chunks_exact(CORRECTED).enumerate() {
+            let tree = crate::index(le32(file, 0));
             if tree == 0 || tree > t {
                 return Err(form("a corrected file names no tree of the table", trees_end + e * CORRECTED));
             }
@@ -817,17 +925,16 @@ impl<'b> CrateList<'b> {
     /// past the table.
     pub fn tree(&self, k: usize) -> Option<TreeRow> {
         let at = k.checked_sub(1)?.checked_mul(TREE)?;
-        let row = self.trees.get(at..at + TREE)?;
-        let mut name = [0; 32];
-        name.copy_from_slice(&row[4..36]);
-        let mut files = [0; 32];
-        files.copy_from_slice(&row[36..68]);
-        let origin = match row[0] {
+        let row = self.trees.get(at..at.checked_add(TREE)?)?;
+        let name = field(row, 4);
+        let files = field(row, 36);
+        let origin = match *row.first()? {
             SHELF => PackOrigin::Shelf { digest: name },
-            _ => PackOrigin::Source { key: ContentId(name) },
+            SOURCE => PackOrigin::Source { key: ContentId(name) },
+            _ => return None,
         };
         // Checked once at [`CrateList::open`]: every row's kind byte is one `pack_kind_of` reads.
-        let kind = pack_kind_of(row[1])?;
+        let kind = pack_kind_of(*row.get(1)?)?;
         Some(TreeRow { origin, kind, files })
     }
 
@@ -838,12 +945,19 @@ impl<'b> CrateList<'b> {
     }
 
     fn row(&self, r: usize) -> &'b [u8] {
-        &self.rows[r * ROW..(r + 1) * ROW]
+        if r >= self.n {
+            return &[];
+        }
+        self.rows.get(r * ROW..(r + 1) * ROW).unwrap_or_default()
+    }
+
+    fn flags(&self, r: usize) -> u8 {
+        self.row(r).get(FLAGS_AT).copied().unwrap_or_default()
     }
 
     fn text(&self, b: &[u8], at: usize) -> &'b str {
-        let (off, len) = (le32(b, at) as usize, le32(b, at + 4) as usize);
-        &self.heap[off..off + len]
+        let (off, len) = (crate::index(le32(b, at)), crate::index(le32(b, at + 4)));
+        off.checked_add(len).and_then(|end| self.heap.get(off..end)).unwrap_or_default()
     }
 
     /// The row of the crate `key`: a search of the by-key table in the bytes, nothing allocated.
@@ -851,8 +965,8 @@ impl<'b> CrateList<'b> {
         let (mut lo, mut hi) = (0, self.n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let r = le32(self.by_key, mid * 4) as usize;
-            match self.row(r)[..32].cmp(&key.0.0[..]) {
+            let r = crate::index(le32(self.by_key, mid * 4));
+            match self.key(r).0.0.cmp(&key.0.0) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Some(r),
@@ -863,11 +977,11 @@ impl<'b> CrateList<'b> {
 
     /// Its cfg holds `test` with no value ([`TEST`]).
     pub fn test(&self, r: usize) -> bool {
-        self.row(r)[FLAGS_AT] & TEST != 0
+        self.flags(r) & TEST != 0
     }
     /// Its records may hold nothing of a project ([`PUBLIC`]).
     pub fn public(&self, r: usize) -> bool {
-        self.row(r)[FLAGS_AT] & PUBLIC != 0
+        self.flags(r) & PUBLIC != 0
     }
     /// Its package's name as the world holds it (`Crate::package`; `""` for none).
     pub fn package(&self, r: usize) -> &'b str {
@@ -875,8 +989,13 @@ impl<'b> CrateList<'b> {
     }
 
     fn module_at(&self, e: usize) -> ModuleRow<'b> {
-        let module = &self.modules[e * MODULE..(e + 1) * MODULE];
-        ModuleRow { row: le32(module, 0) as usize, ran_as: module[4], subject: subject_of(&module[8..40]), root: self.text(module, 40) }
+        let module = self.modules.chunks_exact(MODULE).nth(e).unwrap_or_default();
+        ModuleRow {
+            row: crate::index(le32(module, 0)),
+            ran_as: module.get(4).copied().unwrap_or_default(),
+            subject: field(module, 8),
+            root: self.text(module, 40),
+        }
     }
     /// Every build-script module, by (subject, row).
     pub fn modules(&self) -> impl Iterator<Item = ModuleRow<'b>> + '_ {
@@ -884,25 +1003,32 @@ impl<'b> CrateList<'b> {
     }
     /// The module row `r`'s package's build script is looked up by.
     pub fn module_of(&self, r: usize) -> Option<ModuleRow<'b>> {
-        self.modules().find(|module| module.row == r)
+        if self.module_index.is_empty() || r >= self.n {
+            return None;
+        }
+        let e = le32(self.module_index, r * 4);
+        match usize::try_from(e) {
+            Ok(index) if e != NONE => Some(self.module_at(index)),
+            Ok(_) | Err(_) => None,
+        }
     }
     /// The first module (by row) whose subject is `subject`.
     pub fn module(&self, subject: [u8; 32]) -> Option<ModuleRow<'b>> {
         let m = self.modules.len() / MODULE;
-        let at = partition(m, |e| self.modules[e * MODULE + 8..e * MODULE + 40] < subject[..]);
+        let at = partition(m, |e| field::<SUBJECT>(self.modules, e * MODULE + 8) < subject);
         (at < m).then(|| self.module_at(at)).filter(|module| module.subject == subject)
     }
 
     fn run_at(&self, e: usize) -> RunRow<'b> {
-        let run = &self.runs[e * RUN..(e + 1) * RUN];
-        let (start, count) = (le32(run, 56) as usize, le32(run, 60) as usize);
+        let run = self.runs.chunks_exact(RUN).nth(e).unwrap_or_default();
+        let (start, count) = (crate::index(le32(run, 56)), crate::index(le32(run, 60)));
         RunRow {
             subject: subject_of(run),
             unit: le32(run, 32),
-            side: if run[36] == 1 { Side::Macro } else { Side::Target },
+            side: if run.get(36) == Some(&1) { Side::Macro } else { Side::Target },
             name: self.text(run, 40),
             version: self.text(run, 48),
-            producers: &self.producers[start * SUBJECT..(start + count) * SUBJECT],
+            producers: self.producers.get(start * SUBJECT..(start + count) * SUBJECT).unwrap_or_default(),
         }
     }
     /// Every build-script run the crates read, by subject.
@@ -912,7 +1038,7 @@ impl<'b> CrateList<'b> {
     /// The run `subject`.
     pub fn run(&self, subject: [u8; 32]) -> Option<RunRow<'b>> {
         let u = self.runs.len() / RUN;
-        let at = partition(u, |e| self.runs[e * RUN..e * RUN + 32] < subject[..]);
+        let at = partition(u, |e| field::<SUBJECT>(self.runs, e * RUN) < subject);
         (at < u).then(|| self.run_at(at)).filter(|run| run.subject == subject)
     }
     /// Every proc-macro crate's module subject, in order.
@@ -921,9 +1047,7 @@ impl<'b> CrateList<'b> {
     }
 
     pub fn key(&self, r: usize) -> CrateItemKey {
-        let mut k = [0; 32];
-        k.copy_from_slice(&self.row(r)[..32]);
-        CrateItemKey(ContentId(k))
+        CrateItemKey(ContentId(subject_of(self.row(r))))
     }
     pub fn root(&self, r: usize) -> &'b str {
         self.text(self.row(r), 40)
@@ -936,26 +1060,26 @@ impl<'b> CrateList<'b> {
     }
     /// Its root is in the checkout (tree 0): a workspace member's crate.
     pub fn member(&self, r: usize) -> bool {
-        self.row(r)[FLAGS_AT] & MEMBER != 0
+        self.flags(r) & MEMBER != 0
     }
     /// Each dependency: the name it calls it, and its row.
     pub fn deps_named(&self, r: usize) -> impl Iterator<Item = (&'b str, usize)> + '_ {
         let row = self.row(r);
-        let (start, count) = (le32(row, 56) as usize, le32(row, 60) as usize);
-        (start..start + count).map(move |e| {
-            let dep = &self.deps[e * DEP..(e + 1) * DEP];
-            (self.text(dep, 0), le32(dep, 8) as usize)
+        let (start, count) = (crate::index(le32(row, 56)), crate::index(le32(row, 60)));
+        self.deps.chunks_exact(DEP).skip(start).take(count).map(move |dep| {
+            (self.text(dep, 0), crate::index(le32(dep, 8)))
         })
     }
     /// The name of its `Script` part (kind byte, subject), when it has one.
     pub fn script(&self, r: usize) -> Option<[u8; 33]> {
         let row = self.row(r);
-        if row[66] == 0 {
+        let kind = *row.get(66)?;
+        if kind == 0 {
             return None;
         }
-        let mut name = [0; 33];
-        name[0] = row[66];
-        name[1..].copy_from_slice(&row[68..100]);
+        // The padding byte just before the subject becomes the kind byte.
+        let mut name = field::<33>(row, 67);
+        *name.first_mut()? = kind;
         Some(name)
     }
     /// The facts of its environment as the world made it (blaze-scope `CrateEnv::facts`), its
@@ -964,7 +1088,7 @@ impl<'b> CrateList<'b> {
     /// reader with the crate's `Script` input passes its outputs in the facts it hands `of`.
     pub fn env_facts(&self, r: usize) -> EnvFacts<'b> {
         let row = self.row(r);
-        let flags = row[ENV_AT + 40];
+        let flags = row.get(ENV_AT + 40).copied().unwrap_or_default();
         EnvFacts {
             crate_name: self.text(row, ENV_AT),
             package: (flags & ENV_PACKAGE != 0).then(|| (self.text(row, ENV_AT + 8), self.text(row, ENV_AT + 16))),
@@ -1010,22 +1134,25 @@ impl<'b> CrateGraph<'b> for CrateList<'b> {
         self.text(self.row(at), 32)
     }
     fn side(&self, at: usize) -> Side {
-        if self.row(at)[64] == 1 { Side::Macro } else { Side::Target }
+        if self.row(at).get(64) == Some(&1) { Side::Macro } else { Side::Target }
     }
     fn proc_macro(&self, at: usize) -> bool {
-        self.row(at)[FLAGS_AT] & PROC_MACRO != 0
+        self.flags(at) & PROC_MACRO != 0
     }
     fn toolchain(&self, at: usize) -> bool {
-        self.row(at)[FLAGS_AT] & TOOLCHAIN != 0
+        self.flags(at) & TOOLCHAIN != 0
+    }
+    fn member_package(&self, at: usize) -> Option<&'b str> {
+        self.member(at).then(|| self.package(at))
     }
     fn refused(&self, at: usize) -> bool {
-        self.row(at)[FLAGS_AT] & REFUSED != 0
+        self.flags(at) & REFUSED != 0
     }
     fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
         self.deps_named(at).map(|(_, row)| row)
     }
     fn sysroot(&self) -> [Option<usize>; 5] {
-        self.sysroot.map(|r| (r != NONE).then_some(r as usize))
+        self.sysroot.map(|r| (r != NONE).then_some(crate::index(r)))
     }
 }
 
@@ -1034,16 +1161,16 @@ impl<'b> CrateGraph<'b> for CrateList<'b> {
 /// shown_from, side, proc_macro, toolchain, member, refused, the environment's facts, sysroot, each dependency's name and
 /// key, each tree's origin and files, and each corrected file.
 pub fn differences(world: &World<'_>, list: &CrateList<'_>) -> usize {
-    let mut count = 0;
-    each_difference(world, list, Packs::Compared, &mut |_| count += 1);
+    let mut count = 0usize;
+    each_difference(world, list, Packs::Compared, &mut |_| count = count.saturating_add(1));
     count
 }
 
 /// As [`differences`], skipping the pack/origin table comparison for worlds constructed lazily
 /// via [`crate::world_from_list`] whose packs are opened on demand rather than eagerly mapped.
 pub fn differences_without_packs(world: &World<'_>, list: &CrateList<'_>) -> usize {
-    let mut count = 0;
-    each_difference(world, list, Packs::Skipped, &mut |_| count += 1);
+    let mut count = 0usize;
+    each_difference(world, list, Packs::Skipped, &mut |_| count = count.saturating_add(1));
     count
 }
 
@@ -1078,7 +1205,7 @@ impl core::fmt::Display for Shown<'_> {
             Shown::At(at) => write!(f, "{at}"),
             Shown::Count(count) => write!(f, "{count} entries"),
             Shown::Id(id) => {
-                for byte in &id[..8] {
+                for byte in id.iter().take(8) {
                     write!(f, "{byte:02x}")?;
                 }
                 Ok(())
@@ -1190,14 +1317,20 @@ pub fn each_difference<'a>(world: &'a World<'_>, list: &CrateList<'a>, packs: Pa
         }
         // The facts are many: the crate name shown (the world's `None` when it made no
         // environment for the crate); `same_facts` holds the whole comparison.
-        if !world.texts.crate_env(at).is_some_and(|env| same_facts(&env.facts(), &list.env_facts(r))) {
+        if !world.texts.crate_env(at).map_or(false, |env| same_facts(&env.facts(), &list.env_facts(r))) {
             differ(here, Fact::EnvFacts, Shown::Text(list.env_facts(r).crate_name), world.texts.crate_env(at).map_or(Shown::None, |_| Shown::Text(c.input.name)));
         }
         let mut deps = list.deps_named(r);
         for (name, dep) in c.input.deps.iter() {
             match deps.next() {
-                Some((n, row)) if n == *name && list.key(row) == world.crates[*dep].input.key => {}
-                Some((n, row)) if n == *name => differ(here, Fact::DepKey, Shown::Id(list.key(row).0.0), Shown::Id(world.crates[*dep].input.key.0.0)),
+                Some((n, row)) if n == *name => {
+                    let key = list.key(row);
+                    match world.crates.get(*dep) {
+                        Some(c) if c.input.key == key => {}
+                        Some(c) => differ(here, Fact::DepKey, Shown::Id(key.0.0), Shown::Id(c.input.key.0.0)),
+                        None => differ(here, Fact::DepKey, Shown::Id(key.0.0), Shown::At(*dep)),
+                    }
+                }
                 Some((n, _)) => differ(here, Fact::DepName, Shown::Text(n), Shown::Text(*name)),
                 None => differ(here, Fact::Dep, Shown::None, Shown::Text(*name)),
             }
@@ -1207,12 +1340,11 @@ pub fn each_difference<'a>(world: &'a World<'_>, list: &CrateList<'a>, packs: Pa
         }
     }
     let rows = list.sysroot();
-    for (i, id) in CrateGraph::sysroot(world).iter().enumerate() {
-        let want = id.map(|at| world.crates[at].input.key);
-        let listed = rows[i].map(|r| list.key(r));
+    for (row, id) in rows.into_iter().zip(CrateGraph::sysroot(world)) {
+        let listed = row.map_or(Shown::None, |r| Shown::Id(list.key(r).0.0));
+        let want = id.map_or(Shown::None, |at| world.crates.get(at).map_or(Shown::At(at), |c| Shown::Id(c.input.key.0.0)));
         if want != listed {
-            let shown = |key: Option<CrateItemKey>| key.map_or(Shown::None, |key| Shown::Id(key.0.0));
-            differ(None, Fact::Sysroot, shown(listed), shown(want));
+            differ(None, Fact::Sysroot, listed, want);
         }
     }
     if packs == Packs::Compared {
@@ -1236,5 +1368,91 @@ pub fn each_difference<'a>(world: &'a World<'_>, list: &CrateList<'a>, packs: Pa
     }
     for (_, path, _) in corrected {
         differ(None, Fact::Corrected, Shown::Text(path), Shown::None);
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::{CrateList, DEP, HEADER_LEN, ListError, MAGIC, MODULE, NONE, ROW, RUN, SUBJECT, TREE, VERSION, encode};
+    use crate::must_some;
+
+    #[test]
+    fn invalid_world_references_are_neither_absent_nor_indexed() {
+        let mut world = crate::list::tests::made(true);
+        let alloc = blaze_own::testing::heap().alloc();
+        world.sysroot.core = None;
+        assert!(encode(&world, &|_| None, alloc).is_ok());
+        world.sysroot.core = Some(blaze_scope::graph::CrateId(NONE));
+        assert!(matches!(encode(&world, &|_| None, alloc), Err(ListError::Form { .. })));
+        world.sysroot.core = None;
+        world.crates[0].input.deps = &[("missing", usize::MAX)];
+        assert!(matches!(encode(&world, &|_| None, alloc), Err(ListError::Form { .. })));
+    }
+
+    #[test]
+    fn module_index_is_the_inverse_even_when_subjects_reverse_row_order() {
+        const KEYS: usize = HEADER_LEN + 3 * ROW;
+        const MODS: usize = KEYS + 12;
+        const INDEX: usize = MODS + 2 * MODULE;
+        let mut bytes = [0u8; INDEX + 12];
+        bytes[..4].copy_from_slice(MAGIC);
+        bytes[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        bytes[20..40].fill(0xff);
+        bytes[8] = 3;
+        bytes[48] = 2;
+        bytes[KEYS + 4] = 1;
+        bytes[KEYS + 8] = 2;
+        bytes[HEADER_LEN + ROW] = 1;
+        bytes[HEADER_LEN + 2 * ROW] = 2;
+        bytes[MODS] = 2;
+        bytes[MODS + 4] = 1;
+        bytes[MODS + MODULE + 4] = 1;
+        bytes[MODS + MODULE + 8] = 1;
+        bytes[INDEX] = 1;
+        bytes[INDEX + 4..INDEX + 8].fill(0xff);
+        let Ok(list) = CrateList::open(&bytes) else { panic!("rows 2, 0 in subject order") };
+        assert_eq!(list.module_of(2), list.module([0; 32]));
+        let second = must_some(list.module_of(0));
+        assert_eq!(second.subject[0], 1);
+        assert_eq!(list.module_of(1), None);
+        assert_eq!(list.module_of(usize::MAX), None);
+        for (at, value) in [(INDEX, 0), (INDEX + 4, 0), (MODS, 0)] {
+            let mut bad = bytes;
+            bad[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            assert!(matches!(CrateList::open(&bad), Err(ListError::Form { .. })));
+        }
+    }
+
+    #[test]
+    fn edges_and_producers_each_belong_to_one_owner() {
+        const KEYS: usize = HEADER_LEN + 2 * ROW + 2 * DEP;
+        const RUNS: usize = KEYS + 8;
+        let mut bytes = [0u8; RUNS + 2 * RUN + 2 * SUBJECT];
+        bytes[..4].copy_from_slice(MAGIC);
+        bytes[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        bytes[20..40].fill(0xff);
+        for at in [8, 12, 52, 56] {
+            bytes[at] = 2;
+        }
+        bytes[KEYS + 4] = 1;
+        for (at, stride) in [(HEADER_LEN, ROW), (RUNS, RUN)] {
+            bytes[at + 60] = 1;
+            bytes[at + stride] = 1;
+            bytes[at + stride + 56] = 1;
+            bytes[at + stride + 60] = 1;
+        }
+        let Ok(list) = CrateList::open(&bytes) else { panic!("two rows and runs with one edge each") };
+        assert!(list.tree(usize::MAX / TREE + 1).is_none());
+        for second in [HEADER_LEN + ROW, RUNS + RUN] {
+            for offset in [56, 60] {
+                let mut bad = bytes;
+                bad[second + offset] = 0;
+                assert!(matches!(CrateList::open(&bad), Err(ListError::Form { .. })));
+            }
+        }
+        bytes[HEADER_LEN + 68] = 1;
+        assert!(matches!(CrateList::open(&bytes), Err(ListError::Form { .. })));
+        bytes[HEADER_LEN + 66] = 1;
+        assert!(CrateList::open(&bytes).is_ok());
     }
 }

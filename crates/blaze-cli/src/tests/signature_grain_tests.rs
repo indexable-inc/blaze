@@ -14,7 +14,7 @@
 //! `u16`, numeric widening is an `as` cast only): `f(1u8)` against `fn f(_x: u16)` is one type
 //! error at the call.
 
-use super::*;
+use super::{Checked, Io, Limits, MANIFEST, SimWorld, check, write};
 
 /// Bodies a macro wrote at module level, checked by the call's own `BodyCheck` (lane I).
 #[path = "expansion_bodies_tests.rs"]

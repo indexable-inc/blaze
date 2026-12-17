@@ -10,7 +10,13 @@
 //! panicking"`: a future whose poll unwound is in a state of its own, which a later poll
 //! panics on and its drop leaves alone (its cleanup already dropped what was live).
 
-use super::*;
+use crate::tests::must_ok_msg;
+use super::{
+    Block, BlockKind, Broke, BuildError, Builder, CELLS, CX, Config, Conv, CoroutineError,
+    Event, Fault, Flags, Full, Func, Gen, Made, MemAttrs, Op, PENDING, POISONED, PREFIX,
+    Param, Plant, READY, RefId, RefKind, STATE, Shape, SlotKind, Split, Stop, Tape, TestHeap,
+    Ty, Val, Variadic, World, agree, check, control, own_sig, run, split, split_error,
+};
 
 use crate::coroutine::{Panics, RESUMED_TRAP, split_planted_with, split_with};
 
@@ -83,8 +89,8 @@ fn unwinding_body(t: &Tape) -> Result<Made, BuildError> {
     for s in 0..g.slots.len() {
         for cell in 0..CELLS {
             let slot = g.b.slot_addr(g.slots[s]);
-            let value = g.b.iconst(Ty::I64, 10 * s as u128 + u128::from(cell) + 1);
-            g.store(value, slot, 8 * cell as i32);
+            let value = g.b.iconst(Ty::I64, 10 * u128::from(crate::size64(s)) + u128::from(cell) + 1);
+            g.store(value, slot, 8 * must_ok_msg(i32::try_from(cell), "test cell"));
         }
     }
     let first = g.b.slot_addr(g.slots[0]);
@@ -113,18 +119,16 @@ fn unwinding_body(t: &Tape) -> Result<Made, BuildError> {
     let Gen { b, temps, .. } = g;
     let func = b.finish_checked()?;
     // Blocks are numbered in the order they were begun: the unresumed block is the last.
-    let unresumed = Block(func.block_starts.len() as u32 - 1);
-    Ok(Made { func, shape: Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed }, temps })
+    let unresumed = Block(must_ok_msg(u32::try_from(func.block_starts.len()), "LIR block count") - 1);
+    Ok(Made { func, shape: Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed }, temps })
 }
 
 fn unwinding_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let made = unwinding_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = made.func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted_with(view, made.shape, Panics::NONE, plant, TestHeap).map_err(|e| match e {
-        CoroutineError::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
-        _ => Broke::Harness(format!("the pass refused: {e}\n{}", print(view))),
-    })?;
+    let split = split_planted_with(view, made.shape, Panics::NONE, plant, TestHeap)
+        .map_err(|e| split_error(e, view))?;
     agree(view, made.shape, &split, upvars)
 }
 
@@ -150,7 +154,7 @@ fn control_no_poison_on_unwind() {
 fn poll_once(world: &mut World, split: &Split<TestHeap>, cx: u64) -> Result<Stop, Fault> {
     let poll = split.poll.view();
     let mut frame = world.frame(poll);
-    frame.values[STATE] = Some(Val::Ptr { region: 0, at: 0 });
+    frame.values[crate::index(STATE)] = Some(Val::Ptr { region: 0, at: 0 });
     frame.values[CX] = Some(Val::Int(cx));
     let stop = run(world, poll, &mut frame, Block(0))?;
     world.end(&frame);
@@ -159,10 +163,12 @@ fn poll_once(world: &mut World, split: &Split<TestHeap>, cx: u64) -> Result<Stop
 
 fn tag_of(world: &mut World, split: &Split<TestHeap>) -> u64 {
     let layout = &split.layout;
-    match world.load(Val::Ptr { region: 0, at: 0 }, layout.tag_offset as i32, layout.tag_ty) {
-        Ok(Val::Int(tag)) => tag,
-        other => panic!("the tag reads as {other:?}"),
-    }
+    let offset = must_ok_msg(i32::try_from(layout.tag_offset), "tag offset");
+    let loaded = world.load(Val::Ptr { region: 0, at: 0 }, offset, layout.tag_ty);
+    let Ok(Val::Int(tag)) = loaded else {
+        panic!("the tag reads as {loaded:?}");
+    };
+    tag
 }
 
 /// The hand-written body of the test below: two named slots holding 10 and 20, a suspend,
@@ -213,10 +219,10 @@ fn unwinding_by_hand() -> (Func<TestHeap>, Shape, Panics) {
     b.trap(RESUMED_AFTER_COMPLETION);
     b.begin(panicked);
     b.trap(RESUMED_AFTER_PANICKING);
-    let func = b.finish_checked().expect("the body is LIR");
+    let func = must_ok_msg(b.finish_checked(), "the body is LIR");
     // Begun in the order created: entry 0, resume 1, normal 2, pad 3, cancel 4, unresumed 5,
     // returned 6, panicked 7.
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(5) };
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(5) };
     (func, shape, Panics { returned: Some(Block(6)), panicked: Some(Block(7)) })
 }
 
@@ -232,19 +238,24 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
     let (func, shape, panics) = unwinding_by_hand();
     let view = func.view();
     let run_to_unwind = |split: &Split<TestHeap>| -> (World, u64) {
-        let mut world = World::new(split.layout.size as usize, [5, 9]);
+        let mut world = World::new(crate::index(split.layout.size), [5, 9]);
         let layout = &split.layout;
-        world.store(Val::Int(0), layout.tag_ty, Val::Ptr { region: 0, at: 0 }, layout.tag_offset as i32).expect("the tag is stored");
-        match poll_once(&mut world, split, 1).expect("poll 1 runs") {
+        must_ok_msg(
+            world.store(Val::Int(0), layout.tag_ty, Val::Ptr { region: 0, at: 0 }, must_ok_msg(i32::try_from(layout.tag_offset), "tag offset")),
+            "the tag is stored",
+        );
+        match must_ok_msg(poll_once(&mut world, split, 1), "poll 1 runs") {
             Stop::Returned(values) => world.trace.push(Event::Out(values)),
-            _ => panic!("poll 1 does not return Pending"),
+            Stop::Suspended { .. } | Stop::Cancelled | Stop::Trapped(_) | Stop::Unwound => {
+                panic!("poll 1 does not return Pending");
+            }
         }
         assert!(matches!(poll_once(&mut world, split, 2), Ok(Stop::Unwound)), "poll 2 does not unwind");
         assert_eq!(world.trace, [Event::Out(vec![PENDING, PENDING]), Event::Observe(1), Event::Observe(20), Event::Observe(10)]);
         let tag = tag_of(&mut world, split);
         (world, tag)
     };
-    let split = split_with(view, shape, panics, TestHeap).expect("the body splits");
+    let split = must_ok_msg(split_with(view, shape, panics, TestHeap), "the body splits");
     let (mut world, tag) = run_to_unwind(&split);
     assert_eq!(tag, PANICKED_TAG, "after an unwind the tag must be PANICKED (2), found {tag}");
     assert!(matches!(poll_once(&mut world, &split, 3), Ok(Stop::Trapped(RESUMED_AFTER_PANICKING))), "poll 3 does not take the panicked block");
@@ -252,15 +263,18 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
     let glue = split.drop.view();
     let mut frame = world.frame(glue);
     frame.values[0] = Some(Val::Ptr { region: 0, at: 0 });
-    let stop = run(&mut world, glue, &mut frame, Block(0)).expect("the drop runs");
+    let stop = must_ok_msg(run(&mut world, glue, &mut frame, Block(0)), "the drop runs");
     assert!(matches!(stop, Stop::Returned(ref values) if values.is_empty()), "the drop does not return");
     assert_eq!(world.trace.len(), 4, "the drop of a `Panicked` state observed something: {:?}", world.trace);
     // With no blocks passed, the finished state traps as before.
-    let bare = split_with(view, shape, Panics::NONE, TestHeap).expect("the body splits");
+    let bare = must_ok_msg(split_with(view, shape, Panics::NONE, TestHeap), "the body splits");
     let (mut world, _) = run_to_unwind(&bare);
     assert!(matches!(poll_once(&mut world, &bare, 3), Ok(Stop::Trapped(RESUMED_TRAP))), "poll 3 does not trap");
     // The planted bug: the tag still names point 0.
-    let planted = split_planted_with(view, shape, panics, Plant::NoPoisonOnUnwind, TestHeap).expect("the body splits");
+    let planted = must_ok_msg(
+        split_planted_with(view, shape, panics, Plant::NoPoisonOnUnwind, TestHeap),
+        "the body splits",
+    );
     let (_, tag) = run_to_unwind(&planted);
     assert_eq!(tag, 3, "the planted split stored the tag anyway");
     // And the body agrees with its split on every schedule.
@@ -296,10 +310,11 @@ fn a_suspension_in_a_cleanup_path_is_refused() {
     b.cancelled();
     b.begin(unresumed);
     b.cancelled();
-    let func = b.finish_checked().expect("the body is LIR");
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(5) };
-    match split(func.view(), shape, TestHeap) {
-        Err(CoroutineError::Refused { op: Op::Suspend, why, .. }) => assert_eq!(why, "a suspension in a cleanup path"),
-        other => panic!("{other:?}"),
-    }
+    let func = must_ok_msg(b.finish_checked(), "the body is LIR");
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(5) };
+    let result = split(func.view(), shape, TestHeap);
+    let Err(CoroutineError::Refused { op: Op::Suspend, why, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(why, "a suspension in a cleanup path");
 }

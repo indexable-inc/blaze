@@ -15,6 +15,7 @@
 //! timer reads), `pacib`, `tst`/`csel`/`eor`/`cmp` (cmov's), scalar `fmadd`/`frintn`/`fsqrt`/
 //! `fcvt`, CRC32, and NEON `cmeq`/`and`/`shrn` (constant_time_eq's).
 
+use blaze_own::Int;
 use crate::enc::{self, Cond, Field, Fp1, Ftype, Pstate, Reg, Size, SysReg, ZR};
 
 /// The most operands one statement has here (`fmadd` and post-index `ldp`/`stp` have four).
@@ -94,23 +95,23 @@ impl<'t> Ops<'t> {
             b',' => !in_address,
             _ => false,
         }) {
-            if ops.n == ARGS_MOST {
+            let (Some(slot), Some(spelling)) = (ops.args.get_mut(ops.n), ops.texts.get_mut(ops.n)) else {
                 return Err(("a statement of more than five operands", rest));
-            }
+            };
             let text = super::trim(piece);
-            ops.args[ops.n] = arg(text);
-            ops.texts[ops.n] = text;
+            *slot = arg(text);
+            *spelling = text;
             ops.n += 1;
         }
         Ok(ops)
     }
 
     fn args(&self) -> &[Arg] {
-        &self.args[..self.n]
+        self.args.get(..self.n).unwrap_or(&[])
     }
 
     fn text(&self, at: usize) -> &'t [u8] {
-        self.texts[at]
+        self.texts.get(at).copied().unwrap_or(self.mnemonic)
     }
 }
 
@@ -208,14 +209,16 @@ pub(super) enum Instruction<'t> {
 /// The instruction of a statement, retaining the target token until its offset is known.
 pub(super) fn assemble(text: &[u8]) -> Result<Instruction<'_>, (&'static str, &[u8])> {
     let end = text.iter().position(|it| it.is_ascii_whitespace()).unwrap_or(text.len());
-    let mnemonic = &text[..end];
+    let Some((mnemonic, rest)) = text.split_at_checked(end) else {
+        return Err(("invalid mnemonic boundary", text));
+    };
     if mnemonic.first() == Some(&b'.') {
         return Err(("an assembler directive (the baseline tier's assembler takes instructions only)", mnemonic));
     }
     if let Some(colon) = mnemonic.iter().position(|&it| it == b':') {
-        return Err(("a label other than a decimal local label", &mnemonic[..=colon]));
+        return Err(("a label other than a decimal local label", mnemonic.get(..=colon).unwrap_or(mnemonic)));
     }
-    let ops = Ops::parse(mnemonic, super::trim(&text[end..]))?;
+    let ops = Ops::parse(mnemonic, super::trim(rest))?;
     let row_name = if mnemonic.get(..2).is_some_and(|s| s.eq_ignore_ascii_case(b"b.")) { b"b.cond" } else { mnemonic };
     let (mut known, mut bad) = (false, None);
     for row in ROWS {
@@ -232,7 +235,7 @@ pub(super) fn assemble(text: &[u8]) -> Result<Instruction<'_>, (&'static str, &[
                     Some((b'b' | b'f', digits)) if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => {
                         return Ok(Instruction::Branch { word, field, target: token });
                     }
-                    _ => return Err(("expected a decimal local label followed by `b` or `f`", token)),
+                    Some(_) | None => return Err(("expected a decimal local label followed by `b` or `f`", token)),
                 }
             }
             Fit::No => {}
@@ -242,7 +245,7 @@ pub(super) fn assemble(text: &[u8]) -> Result<Instruction<'_>, (&'static str, &[
         }
     }
     match (known, bad) {
-        (false, _) => Err(("a mnemonic the baseline tier's assembler has no row for", mnemonic)),
+        (false, Some(_) | None) => Err(("a mnemonic the baseline tier's assembler has no row for", mnemonic)),
         (true, Some(bad)) => Err(bad),
         (true, None) => Err(("operands no form of the mnemonic in the assembler's table takes", text)),
     }
@@ -254,10 +257,10 @@ pub(super) fn assemble(text: &[u8]) -> Result<Instruction<'_>, (&'static str, &[
 fn arg(t: &[u8]) -> Arg {
     if let Some(rest) = t.strip_prefix(b"$sym") {
         if !rest.is_empty() && rest.iter().all(u8::is_ascii_digit) {
-            if let Ok(s) = core::str::from_utf8(rest)
-                && let Ok(n) = s.parse::<u32>()
-            {
-                return Arg::Sym(n);
+            if let Ok(s) = core::str::from_utf8(rest) {
+                if let Ok(n) = s.parse::<u32>() {
+                    return Arg::Sym(n);
+                }
             }
         }
         return Arg::Other;
@@ -282,10 +285,12 @@ fn arg(t: &[u8]) -> Arg {
                 v
             }
         };
-        return match base {
-            Some(Arg::Gpr { reg, wide: true, sp }) if reg != ZR || sp => Arg::Addr { base: reg, off, pre },
-            _ => Arg::Other,
-        };
+        if let Some(Arg::Gpr { reg, wide: true, sp }) = base {
+            if reg != ZR || sp {
+                return Arg::Addr { base: reg, off, pre };
+            }
+        }
+        return Arg::Other;
     }
     if let Some(rest) = t.strip_prefix(b"#") {
         return number(super::trim(rest)).map_or(Arg::Other, Arg::Imm);
@@ -297,10 +302,11 @@ fn arg(t: &[u8]) -> Arg {
         return gpr;
     }
     if let Some(dot) = t.iter().position(|&b| b == b'.') {
-        return match (reg_number(&t[..dot]), arrangement(&t[dot + 1..])) {
-            (Some((b'v', reg)), Some(arr)) => Arg::Vec { reg, arr },
-            _ => Arg::Other,
+        let Some((prefix, [b'.', suffix @ ..])) = t.split_at_checked(dot) else { return Arg::Other };
+        let (Some((b'v', reg)), Some(arr)) = (reg_number(prefix), arrangement(suffix)) else {
+            return Arg::Other;
         };
+        return Arg::Vec { reg, arr };
     }
     if let Some((letter, reg)) = reg_number(t) {
         let width = match letter {
@@ -431,7 +437,7 @@ const SYSREGS: &[(&str, (SysReg, bool))] = &[
     ("nzcv", (sys(3, 3, 4, 2, 0), true)),
     ("fpcr", (sys(3, 3, 4, 4, 0), true)),
     ("fpsr", (sys(3, 3, 4, 4, 1), true)),
-    ("dit", (sys(3, 3, 4, 2, 5), true)),
+    ("dit", (SysReg::DIT, true)),
     ("ssbs", (sys(3, 3, 4, 2, 6), true)),
     ("tco", (sys(3, 3, 4, 2, 7), true)),
     ("tpidr_el0", (sys(3, 3, 13, 0, 2), true)),
@@ -463,7 +469,7 @@ const SYSREGS: &[(&str, (SysReg, bool))] = &[
 
 /// The PSTATE fields `msr #imm` writes from EL0 (C5.2), each taking 0 or 1.
 const PSTATES: &[(&str, Pstate)] =
-    &[("dit", Pstate { op1: 3, op2: 2 }), ("ssbs", Pstate { op1: 3, op2: 1 }), ("tco", Pstate { op1: 3, op2: 4 })];
+    &[("dit", Pstate::DIT), ("ssbs", Pstate { op1: 3, op2: 1 }), ("tco", Pstate { op1: 3, op2: 4 })];
 
 /// A system register by name, or by the generic `s<op0>_<op1>_c<n>_c<m>_<op2>` (both readable
 /// and writable, as LLVM takes it), and whether `msr` writes it.
@@ -476,10 +482,8 @@ fn sysreg(t: &[u8]) -> Result<(SysReg, bool), &'static str> {
 
 fn generic_sysreg(t: &[u8]) -> Option<SysReg> {
     fn after(t: &[u8], letter: u8) -> Option<&[u8]> {
-        match t.split_first() {
-            Some((&c, rest)) if c.to_ascii_lowercase() == letter => Some(rest),
-            _ => None,
-        }
+        let (&c, rest) = t.split_first()?;
+        (c.to_ascii_lowercase() == letter).then_some(rest)
     }
     fn small(t: &[u8], most: u32) -> Option<u32> {
         let v = match t {
@@ -500,34 +504,36 @@ fn generic_sysreg(t: &[u8]) -> Option<SysReg> {
 
 /// A barrier option's immediate, 0..=15.
 fn crm(v: i128) -> Option<u32> {
-    (0..=15).contains(&v).then_some(v as u32)
+    (0..=15).contains(&v).then_some(v.truncate_to::<u32>())
 }
 
 /// Immediate `v` as the bits of a `wide` (64) or 32-bit operand: a negative one in two's
 /// complement; `None` past the width.
 fn imm_bits(v: i128, wide: bool) -> Option<u64> {
     match wide {
-        true => (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&v).then_some(v as u64),
-        false => (i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(&v).then_some(v as u64 & 0xffff_ffff),
+        true => (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&v).then_some(v.truncate_to::<u64>()),
+        false => (i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(&v).then_some(v.truncate_to::<u64>() & 0xffff_ffff),
     }
 }
 
 // The rows' encoders: each takes its shape or answers `No`.
 
-fn branch(ops: &Ops<'_>) -> Fit {
-    match *ops.args() {
-        [Arg::Sym(sym)] => Fit::SymCall { sym, link: false },
-        [_] => Fit::Branch { word: enc::b(0), field: Field::Imm26, target: 0 },
-        _ => Fit::No,
+fn branch_target(ops: &Ops<'_>, link: bool) -> Fit {
+    let [target] = *ops.args() else { return Fit::No };
+    match target {
+        Arg::Sym(sym) => Fit::SymCall { sym, link },
+        Arg::Gpr { .. } | Arg::Addr { .. } | Arg::Fp { .. } | Arg::Vec { .. } | Arg::Imm(_) | Arg::Name | Arg::Other => {
+            Fit::Branch { word: if link { enc::bl(0) } else { enc::b(0) }, field: Field::Imm26, target: 0 }
+        }
     }
 }
 
+fn branch(ops: &Ops<'_>) -> Fit {
+    branch_target(ops, false)
+}
+
 fn bl_call(ops: &Ops<'_>) -> Fit {
-    match *ops.args() {
-        [Arg::Sym(sym)] => Fit::SymCall { sym, link: true },
-        [_] => Fit::Branch { word: enc::bl(0), field: Field::Imm26, target: 0 },
-        _ => Fit::No,
-    }
+    branch_target(ops, true)
 }
 
 fn blr_reg(ops: &Ops<'_>) -> Fit {
@@ -560,16 +566,10 @@ fn arithmetic_reg(ops: &Ops<'_>, encode: fn(Reg, Reg, Reg) -> u32) -> Fit {
 
 fn mov_imm(ops: &Ops<'_>) -> Fit {
     let [Arg::Gpr { reg: rd, wide, sp: false }, Arg::Imm(v)] = *ops.args() else { return Fit::No };
-    if (0..=0xffff).contains(&v)
-        && let Ok(imm) = u32::try_from(v)
-    {
-        Fit::Word(enc::sf(wide, enc::movz(rd, imm, 0)))
-    } else if (-0x10000..=-1).contains(&v)
-        && let Ok(inv) = u32::try_from(!v)
-    {
-        Fit::Word(enc::sf(wide, enc::movn(rd, inv & 0xffff, 0)))
-    } else {
-        Fit::Bad { why: "a `mov` immediate outside -65536..=65535", at: 1 }
+    match v {
+        0..=65535 => Fit::Word(enc::sf(wide, enc::movz(rd, v.truncate_to::<u32>(), 0))),
+        -65536..=-1 => Fit::Word(enc::sf(wide, enc::movn(rd, (!v).truncate_to::<u32>(), 0))),
+        _ => Fit::Bad { why: "a `mov` immediate outside -65536..=65535", at: 1 },
     }
 }
 
@@ -579,7 +579,7 @@ fn pair_imm7(off: i128, scale: i128) -> Option<i32> {
         return None;
     }
     let scaled = off / scale;
-    if (-64..=63).contains(&scaled) { i32::try_from(scaled).ok() } else { None }
+    if (-64..=63).contains(&scaled) { Some(scaled.truncate_to::<i32>()) } else { None }
 }
 
 fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
@@ -594,14 +594,47 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
         [a, b, Arg::Addr { base, off: 0, pre: false }, Arg::Imm(off)] => (a, b, Mode::Post(base, off, 3)),
         _ => return Fit::No,
     };
-    match (a, b) {
-        (Arg::Gpr { reg: r1, wide: true, sp: false }, Arg::Gpr { reg: r2, wide: true, sp: false }) => {
+    // LDP cannot load both values into one destination. Only GPRs can
+    // alias the writeback register, and base 31 means SP, never ZR.
+    if load {
+        if let (Arg::Gpr { reg: r1, .. }, Arg::Gpr { reg: r2, .. })
+            | (Arg::Fp { reg: r1, .. }, Arg::Fp { reg: r2, .. }) = (a, b)
+        {
+            if r1 == r2 {
+                return Fit::Bad { why: "pair load has overlapping destinations", at: 1 };
+            }
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PairKind { X, W, Q, D, S }
+    fn pair_reg(arg: Arg) -> Option<(PairKind, Reg)> {
+        match arg {
+            Arg::Gpr { reg, wide, sp: false } => Some((if wide { PairKind::X } else { PairKind::W }, reg)),
+            Arg::Fp { reg, width: FpWidth::Q } => Some((PairKind::Q, reg)),
+            Arg::Fp { reg, width: FpWidth::D } => Some((PairKind::D, reg)),
+            Arg::Fp { reg, width: FpWidth::S } => Some((PairKind::S, reg)),
+            Arg::Fp { width: FpWidth::B | FpWidth::H, .. } | Arg::Gpr { sp: true, .. }
+            | Arg::Addr { .. } | Arg::Vec { .. } | Arg::Imm(_) | Arg::Sym(_) | Arg::Name | Arg::Other => None,
+        }
+    }
+    let (Some((kind, r1)), Some((other, r2))) = (pair_reg(a), pair_reg(b)) else { return Fit::No };
+    if kind != other {
+        return Fit::No;
+    }
+    match kind {
+        PairKind::X => {
+            if let Mode::Pre(base, ..) | Mode::Post(base, ..) = mode {
+                if base != enc::SP && (base == r1 || base == r2) {
+                    return Fit::Bad { why: "pair writeback overlaps a data register", at: 2 };
+                }
+            }
             let (base, off, at) = match mode {
                 Mode::Off(b, o, at) | Mode::Pre(b, o, at) | Mode::Post(b, o, at) => (b, o, at),
             };
-            let Some(off) = pair_imm7(off, 8).and_then(|_| i32::try_from(off).ok()) else {
+            let Some(units) = pair_imm7(off, 8) else {
                 return Fit::Bad { why: "an `x` pair offset outside -512..=504 or not 8-aligned", at };
             };
+            let off = units * 8;
             Fit::Word(match (load, mode) {
                 (false, Mode::Off(..)) => enc::stp_off(r1, r2, base, off),
                 (true, Mode::Off(..)) => enc::ldp_off(r1, r2, base, off),
@@ -611,14 +644,15 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
                 (true, Mode::Post(..)) => enc::ldp_post(r1, r2, base, off),
             })
         }
-        (Arg::Gpr { reg: r1, wide: false, sp: false }, Arg::Gpr { reg: r2, wide: false, sp: false }) => {
+        PairKind::W => {
             let Mode::Off(base, off, at) = mode else { return Fit::No };
-            let Some(off) = pair_imm7(off, 4).and_then(|_| i32::try_from(off).ok()) else {
+            let Some(units) = pair_imm7(off, 4) else {
                 return Fit::Bad { why: "a `w` pair offset outside -256..=252 or not 4-aligned", at };
             };
+            let off = units * 4;
             Fit::Word(if load { enc::ldp_w_off(r1, r2, base, off) } else { enc::stp_w_off(r1, r2, base, off) })
         }
-        (Arg::Fp { reg: r1, width: FpWidth::Q }, Arg::Fp { reg: r2, width: FpWidth::Q }) => {
+        PairKind::Q => {
             let (base, off, at) = match mode {
                 Mode::Off(b, o, at) | Mode::Pre(b, o, at) | Mode::Post(b, o, at) => (b, o, at),
             };
@@ -634,13 +668,14 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
                 (true, Mode::Post(..)) => enc::ldp_q_post(r1, r2, base, imm7),
             })
         }
-        (Arg::Fp { reg: r1, width: FpWidth::D }, Arg::Fp { reg: r2, width: FpWidth::D }) => {
+        PairKind::D => {
             let (base, off, at) = match mode {
                 Mode::Off(b, o, at) | Mode::Pre(b, o, at) | Mode::Post(b, o, at) => (b, o, at),
             };
-            let Some(off) = pair_imm7(off, 8).and_then(|_| i32::try_from(off).ok()) else {
+            let Some(units) = pair_imm7(off, 8) else {
                 return Fit::Bad { why: "a `d` pair offset outside -512..=504 or not 8-aligned", at };
             };
+            let off = units * 8;
             Fit::Word(match (load, mode) {
                 (false, Mode::Off(..)) => enc::stp_d_off(r1, r2, base, off),
                 (true, Mode::Off(..)) => enc::ldp_d_off(r1, r2, base, off),
@@ -650,14 +685,14 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
                 (true, Mode::Post(..)) => enc::ldp_post_d(r1, r2, base, off),
             })
         }
-        (Arg::Fp { reg: r1, width: FpWidth::S }, Arg::Fp { reg: r2, width: FpWidth::S }) => {
+        PairKind::S => {
             let Mode::Off(base, off, at) = mode else { return Fit::No };
-            let Some(off) = pair_imm7(off, 4).and_then(|_| i32::try_from(off).ok()) else {
+            let Some(units) = pair_imm7(off, 4) else {
                 return Fit::Bad { why: "an `s` pair offset outside -256..=252 or not 4-aligned", at };
             };
+            let off = units * 4;
             Fit::Word(if load { enc::ldp_s_off(r1, r2, base, off) } else { enc::stp_s_off(r1, r2, base, off) })
         }
-        _ => Fit::No,
     }
 }
 
@@ -665,31 +700,30 @@ fn single_mem(ops: &Ops<'_>, load: bool) -> Fit {
     match *ops.args() {
         [Arg::Gpr { reg, wide, sp: false }, Arg::Addr { base, off, pre: false }] => {
             let (size, scale) = if wide { (Size::X, 8i128) } else { (Size::W, 4i128) };
-            if off >= 0 && off % scale == 0 && (off / scale) < 4096
-                && let Ok(imm12) = u32::try_from(off / scale)
-            {
+            if off >= 0 && off % scale == 0 && (off / scale) < 4096 {
+                let imm12 = (off / scale).truncate_to::<u32>();
                 Fit::Word(if load { enc::ldr(size, reg, base, imm12) } else { enc::str(size, reg, base, imm12) })
-            } else if (-256..=255).contains(&off)
-                && let Ok(off) = i32::try_from(off)
-            {
+            } else if (-256..=255).contains(&off) {
+                let off = off.truncate_to::<i32>();
                 Fit::Word(if load { enc::ldur(size, reg, base, off) } else { enc::stur(size, reg, base, off) })
             } else {
                 Fit::Bad { why: "a `ldr`/`str` offset out of unsigned scaled / unscaled range", at: 1 }
             }
         }
         [Arg::Gpr { reg, wide: true, sp: false }, Arg::Addr { base, off: 0, pre: false }, Arg::Imm(off)] => {
-            if (-256..=255).contains(&off)
-                && let Ok(off) = i32::try_from(off)
-            {
+            if base != enc::SP && base == reg {
+                return Fit::Bad { why: "post-index writeback overlaps the data register", at: 1 };
+            }
+            if (-256..=255).contains(&off) {
+                let off = off.truncate_to::<i32>();
                 Fit::Word(if load { enc::ldr_post(reg, base, off) } else { enc::str_post(reg, base, off) })
             } else {
                 Fit::Bad { why: "a post-index `ldr`/`str` offset outside -256..=255", at: 2 }
             }
         }
         [Arg::Fp { reg, width: FpWidth::Q }, Arg::Addr { base, off, pre: false }] => {
-            if off >= 0 && off % 16 == 0 && (off / 16) < 4096
-                && let Ok(imm12) = u32::try_from(off / 16)
-            {
+            if off >= 0 && off % 16 == 0 && (off / 16) < 4096 {
+                let imm12 = (off / 16).truncate_to::<u32>();
                 Fit::Word(if load { enc::ldr_q(reg, base, imm12) } else { enc::str_q(reg, base, imm12) })
             } else {
                 Fit::Bad { why: "a `ldr`/`str q` offset out of unsigned 16-aligned range", at: 1 }
@@ -697,9 +731,8 @@ fn single_mem(ops: &Ops<'_>, load: bool) -> Fit {
         }
         [Arg::Fp { reg, width: w @ (FpWidth::D | FpWidth::S) }, Arg::Addr { base, off, pre: false }] => {
             let (size, scale) = if w == FpWidth::D { (Size::X, 8i128) } else { (Size::W, 4i128) };
-            if off >= 0 && off % scale == 0 && (off / scale) < 4096
-                && let Ok(imm12) = u32::try_from(off / scale)
-            {
+            if off >= 0 && off % scale == 0 && (off / scale) < 4096 {
+                let imm12 = (off / scale).truncate_to::<u32>();
                 let word = if load { enc::ldr(size, reg, base, imm12) } else { enc::str(size, reg, base, imm12) };
                 Fit::Word(enc::fp_access(word))
             } else {
@@ -712,7 +745,7 @@ fn single_mem(ops: &Ops<'_>, load: bool) -> Fit {
 
 fn branch_cond(ops: &Ops<'_>) -> Fit {
     let [_] = ops.args() else { return Fit::No };
-    let suffix = &ops.mnemonic[2..];
+    let Some(suffix) = ops.mnemonic.get(2..) else { return Fit::No };
     let cond = named(CONDS, suffix).or_else(|| named(&[("al", Cond::Al), ("nv", Cond::Nv)], suffix));
     match cond {
         Some(cond) => Fit::Branch { word: enc::b_cond(cond, 0), field: Field::Imm19, target: 0 },
@@ -732,7 +765,7 @@ fn test_branch(ops: &Ops<'_>, nonzero: bool) -> Fit {
     if !(0..width).contains(&bit) {
         return Fit::Bad { why: "a tested bit outside the register width", at: 1 };
     }
-    Fit::Branch { word: enc::test_branch(nonzero, reg, bit as u32), field: Field::Imm14, target: 2 }
+    Fit::Branch { word: enc::test_branch(nonzero, reg, bit.truncate_to::<u32>()), field: Field::Imm14, target: 2 }
 }
 
 fn arithmetic_imm(ops: &Ops<'_>, encode: fn(Reg, Reg, u32, bool) -> u32) -> Fit {
@@ -745,7 +778,7 @@ fn arithmetic_imm(ops: &Ops<'_>, encode: fn(Reg, Reg, u32, bool) -> u32) -> Fit 
     if !(0..=4095).contains(&imm) {
         return Fit::Bad { why: "an unshifted arithmetic immediate outside 0..=4095", at: 2 };
     }
-    Fit::Word(enc::sf(wide, encode(rd, rn, imm as u32, false)))
+    Fit::Word(enc::sf(wide, encode(rd, rn, imm.truncate_to::<u32>(), false)))
 }
 
 fn load_exclusive(ops: &Ops<'_>, acquire: bool) -> Fit {
@@ -799,10 +832,8 @@ fn nop(ops: &Ops<'_>) -> Fit {
 
 fn trap_imm(ops: &Ops<'_>, encode: fn(u32) -> u32, why: &'static str) -> Fit {
     let [Arg::Imm(v)] = *ops.args() else { return Fit::No };
-    if (0..=0xffff).contains(&v)
-        && let Ok(imm) = u32::try_from(v)
-    {
-        Fit::Word(encode(imm))
+    if (0..=0xffff).contains(&v) {
+        Fit::Word(encode(v.truncate_to::<u32>()))
     } else {
         Fit::Bad { why, at: 0 }
     }
@@ -894,7 +925,7 @@ fn msr_reg(ops: &Ops<'_>) -> Fit {
 fn msr_imm(ops: &Ops<'_>) -> Fit {
     let [Arg::Name, Arg::Imm(v)] = *ops.args() else { return Fit::No };
     match (named(PSTATES, ops.text(0)), v) {
-        (Some(field), 0..=1) => Fit::Word(enc::msr_imm(field, v as u32)),
+        (Some(field), 0..=1) => Fit::Word(enc::msr_imm(field, v.truncate_to::<u32>())),
         (Some(_), _) => Fit::Bad { why: "a PSTATE field's immediate outside 0..=1", at: 1 },
         (None, _) => Fit::Bad { why: "a PSTATE field outside the assembler's table (`dit`, `ssbs`, `tco`)", at: 0 },
     }
@@ -943,7 +974,7 @@ fn tst_imm(ops: &Ops<'_>) -> Fit {
     let [Arg::Gpr { reg: rn, wide, sp: false }, Arg::Imm(v)] = *ops.args() else { return Fit::No };
     let size = if wide { 64 } else { 32 };
     match imm_bits(v, wide).and_then(|bits| enc::logical_imm(bits, size)) {
-        Some(nrs) => Fit::Word(enc::sf(wide, enc::ands_imm(ZR, rn, nrs as u32))),
+        Some(nrs) => Fit::Word(enc::sf(wide, enc::ands_imm(ZR, rn, nrs.truncate_to::<u32>()))),
         None => Fit::Bad { why: "an immediate no logical immediate encodes (a repeated, rotated run of ones)", at: 1 },
     }
 }
@@ -1001,8 +1032,8 @@ fn cmp_imm(ops: &Ops<'_>) -> Fit {
         return Fit::Bad { why: "the zero register in `cmp`'s immediate form (31 is `sp` there)", at: 0 };
     }
     match v {
-        0..=4095 => Fit::Word(enc::sf(wide, enc::cmp_imm(rn, v as u32))),
-        -4095..=-1 => Fit::Word(enc::sf(wide, enc::cmn_imm(rn, (-v) as u32))),
+        0..=4095 => Fit::Word(enc::sf(wide, enc::cmp_imm(rn, v.truncate_to::<u32>()))),
+        -4095..=-1 => Fit::Word(enc::sf(wide, enc::cmn_imm(rn, (-v).truncate_to::<u32>()))),
         _ => Fit::Bad { why: "a `cmp` immediate outside -4095..=4095 (the `lsl #12` form is not in the table)", at: 1 },
     }
 }
@@ -1047,12 +1078,16 @@ fn fsqrt(ops: &Ops<'_>) -> Fit {
 
 fn fcvt(ops: &Ops<'_>) -> Fit {
     let [Arg::Fp { reg: rd, width: to }, Arg::Fp { reg: rn, width: from }] = *ops.args() else { return Fit::No };
-    match (to.ftype(), from.ftype()) {
-        _ if to == from => Fit::Bad { why: "an `fcvt` between two registers of one width", at: 1 },
-        (Some(to), Some(from)) => Fit::Word(enc::fcvt_between(from, to, rd, rn)),
-        (None, _) => Fit::Bad { why: "a floating-point width outside `h`, `s`, `d`", at: 0 },
-        (_, None) => Fit::Bad { why: "a floating-point width outside `h`, `s`, `d`", at: 1 },
+    if to == from {
+        return Fit::Bad { why: "an `fcvt` between two registers of one width", at: 1 };
     }
+    let Some(to) = to.ftype() else {
+        return Fit::Bad { why: "a floating-point width outside `h`, `s`, `d`", at: 0 };
+    };
+    let Some(from) = from.ftype() else {
+        return Fit::Bad { why: "a floating-point width outside `h`, `s`, `d`", at: 1 };
+    };
+    Fit::Word(enc::fcvt_between(from, to, rd, rn))
 }
 
 /// `crc32{c}{b,h,w}` takes three `w` registers, `crc32{c}x` a `w`, a `w` and an `x`.
@@ -1138,7 +1173,7 @@ fn shrn(ops: &Ops<'_>) -> Fit {
     }
     let esize = 8u32 << to.size;
     match (1..=i128::from(esize)).contains(&shift) {
-        true => Fit::Word(enc::shrn(esize, shift as u32, rd, rn)),
+        true => Fit::Word(enc::shrn(esize, shift.truncate_to::<u32>(), rd, rn)),
         false => Fit::Bad { why: "a `shrn` shift outside 1 to the destination element's bits", at: 2 },
     }
 }

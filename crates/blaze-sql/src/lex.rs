@@ -11,7 +11,7 @@
 use core::ops::Range;
 
 use crate::ast::Span;
-use crate::parse::{SyntaxError, SyntaxErrorKind};
+use crate::parse::{MAX_TOKENS, SyntaxError, SyntaxErrorKind};
 
 /// The bytes of a two-byte operator or comment opener: `||`, `<=`, `<>`, `>=`, `!=`, `--`,
 /// `/*`.
@@ -234,12 +234,34 @@ pub(crate) struct Token<'s> {
 pub(crate) struct Lexer<'s> {
     text: &'s str,
     at: usize,
+    // A copied cursor spends its own budget, so lookahead never double counts.
+    tokens: usize,
     grammar: Grammar,
+}
+
+/// The parser bounds the text at `TEXT_MOST`. Check the offsets here too so a
+/// lexer used directly cannot wrap a token or diagnostic into earlier text.
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn span<'s>(range: Range<usize>) -> Result<Span, SyntaxError<'s>> {
+    let too_long = |_| SyntaxError {
+        kind: SyntaxErrorKind::TextTooLong { bytes: range.end.max(range.start) },
+        span: Span { start: 0, end: 0 },
+    };
+    Ok(Span {
+        start: u32::try_from(range.start).map_err(too_long)?,
+        end: u32::try_from(range.end).map_err(too_long)?,
+    })
 }
 
 /// A refusal of the bytes `range`.
 fn error(kind: SyntaxErrorKind<'_>, range: Range<usize>) -> SyntaxError<'_> {
-    SyntaxError { kind, span: Span::of(range) }
+    match span(range) {
+        Ok(span) => SyntaxError { kind, span },
+        Err(error) => error,
+    }
 }
 
 fn is_name_start(byte: u8) -> bool {
@@ -264,7 +286,7 @@ impl<'s> Lexer<'s> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn new(text: &'s str) -> Lexer<'s> {
-        Lexer { text, at: 0, grammar: Grammar::Subset }
+        Lexer { text, at: 0, tokens: 0, grammar: Grammar::Subset }
     }
 
     /// A lexer for the query grammar.
@@ -273,7 +295,7 @@ impl<'s> Lexer<'s> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn for_queries(text: &'s str) -> Lexer<'s> {
-        Lexer { text, at: 0, grammar: Grammar::Query }
+        Lexer { text, at: 0, tokens: 0, grammar: Grammar::Query }
     }
 
     #[blaze::pure]
@@ -293,22 +315,21 @@ impl<'s> Lexer<'s> {
         }
         // Every turn takes at least the two bytes of an opener, so the text bounds the loop.
         loop {
-            match (self.byte(at), self.byte(at + 1)) {
-                (Some(b'-'), Some(b'-')) => {
-                    at = self.find(at, b'\n').unwrap_or(self.text.len());
-                }
-                (Some(b'/'), Some(b'*')) => {
-                    let Some(close) = self.text.get(at + PAIR..).and_then(|rest| rest.find("*/"))
-                    else {
-                        let len = self.text.len();
-                        return Err(error(
-                            SyntaxErrorKind::UnterminatedComment(self.slice(at..len)),
-                            at..len,
-                        ));
-                    };
-                    at += PAIR + close + PAIR;
-                }
-                _ => return Ok(at),
+            let opener = (self.byte(at), self.byte(at + 1));
+            if opener == (Some(b'-'), Some(b'-')) {
+                at = self.find(at, b'\n').unwrap_or(self.text.len());
+            } else if opener == (Some(b'/'), Some(b'*')) {
+                let Some(close) = self.text.get(at + PAIR..).and_then(|rest| rest.find("*/"))
+                else {
+                    let len = self.text.len();
+                    return Err(error(
+                        SyntaxErrorKind::UnterminatedComment(self.slice(at..len)),
+                        at..len,
+                    ));
+                };
+                at += PAIR + close + PAIR;
+            } else {
+                return Ok(at);
             }
             at = self.scan(at, is_space);
         }
@@ -342,11 +363,16 @@ impl<'s> Lexer<'s> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn next_token(&mut self) -> Result<Token<'s>, SyntaxError<'s>> {
+        // Reject SQL terminators before a quoted token or comment can hide them.
+        // This checks source text only, never the values of bound parameters.
+        if let Some(at) = (self.at == 0).then(|| self.find(0, 0)).flatten() {
+            return Err(error(SyntaxErrorKind::UnexpectedByte(0), at..at + 1));
+        }
         let start = self.space(self.at)?;
         let query = self.grammar == Grammar::Query;
         let Some(first) = self.byte(start) else {
             self.at = start;
-            return Ok(Token { tok: Tok::End, span: Span::of(start..start) });
+            return Ok(Token { tok: Tok::End, span: span(start..start)? });
         };
         let second = self.byte(start + 1);
         let one = |punct: Punct| -> Result<(Tok<'s>, usize), SyntaxError<'s>> {
@@ -417,10 +443,20 @@ impl<'s> Lexer<'s> {
                     .filter(|keyword| !(query && NOT_RESERVED_IN_QUERIES.contains(keyword)));
                 Ok((reserved.map_or(Tok::Ident(word), Tok::Keyword), end))
             }
-            byte => Err(error(SyntaxErrorKind::UnexpectedByte(byte), start..start + 1)),
+            byte => {
+                let mut end = start + 1;
+                while !self.text.is_char_boundary(end) {
+                    end += 1;
+                }
+                Err(error(SyntaxErrorKind::UnexpectedByte(byte), start..end))
+            }
         }?;
+        if self.tokens >= MAX_TOKENS {
+            return Err(error(SyntaxErrorKind::TooManyTokens, start..end));
+        }
+        self.tokens += 1;
         self.at = end;
-        Ok(Token { tok, span: Span::of(start..end) })
+        Ok(Token { tok, span: span(start..end)? })
     }
 
     /// `$name`; `$1` and a bare `$` are refused.
@@ -441,7 +477,7 @@ impl<'s> Lexer<'s> {
                     start..end,
                 ))
             }
-            _ => Err(error(SyntaxErrorKind::NamelessParameter, start..start + 1)),
+            Some(_) | None => Err(error(SyntaxErrorKind::NamelessParameter, start..start + 1)),
         }
     }
 

@@ -22,16 +22,21 @@ impl Name {
     /// A positional field's name, written as a decimal index.
     pub const fn of_index(mut index: u32) -> Name {
         let mut bytes = [0; 10];
-        let mut at = bytes.len();
-        loop {
-            at -= 1;
-            bytes[at] = b'0' + (index % 10) as u8;
+        let mut slots: &mut [u8] = &mut bytes;
+        while let Some((slot, rest)) = slots.split_last_mut() {
+            let [digit, ..] = (index % 10).to_le_bytes();
+            *slot = b'0' + digit;
             index /= 10;
             if index == 0 {
                 break;
             }
+            slots = rest;
         }
-        let (_, digits) = bytes.split_at(at);
+        // Padding is NUL, distinct from the ASCII digit zero.
+        let mut digits: &[u8] = &bytes;
+        while let Some((&0, rest)) = digits.split_first() {
+            digits = rest;
+        }
         Self::of_bytes(digits)
     }
 
@@ -40,12 +45,31 @@ impl Name {
     }
 }
 
+/// Widen a column index in const contexts, where TryFrom is unavailable.
+#[inline]
+pub(super) const fn u32_to_usize(value: u32) -> usize {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes(value.to_le_bytes())
+    }
+    #[cfg(target_pointer_width = "16")]
+    {
+        let [a, b, _, _] = value.to_le_bytes();
+        usize::from_le_bytes([a, b])
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExprId(pub u32);
 
 impl ExprId {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -54,7 +78,7 @@ pub struct PatId(pub u32);
 
 impl PatId {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -63,7 +87,7 @@ pub struct StmtId(pub u32);
 
 impl StmtId {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -72,7 +96,7 @@ pub struct PathIdx(pub u32);
 
 impl PathIdx {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -81,7 +105,7 @@ pub struct ScopeId(pub u32);
 
 impl ScopeId {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -98,7 +122,8 @@ impl List {
 
     /// The range as `usize`s.
     pub const fn range(self) -> core::ops::Range<usize> {
-        self.start as usize..(self.start + self.len) as usize
+        let start = u32_to_usize(self.start);
+        start..start.saturating_add(u32_to_usize(self.len))
     }
 }
 
@@ -204,14 +229,17 @@ impl IntTy {
             Self::I32 => 3,
             Self::I64 => 4,
             Self::I128 => 5,
-            Self::Bits(w) => 128 + w.get(),
+            // Use the reserved invalid code for noncanonical public Bits values.
+            Self::Bits(w) => {
+                if Self::is_arbitrary_width(w.get()) { 128 | w.get() } else { 128 }
+            }
         }
     }
 
     /// Canonical `u32` code (matching [`Self::code_u8`]).
     #[inline]
     pub const fn code(self) -> u32 {
-        self.code_u8() as u32
+        u32::from_le_bytes([self.code_u8(), 0, 0, 0])
     }
 
     /// Decodes a code produced by [`Self::code`] or [`Self::code_u8`].
@@ -224,7 +252,10 @@ impl IntTy {
             3 => Some(Self::I32),
             4 => Some(Self::I64),
             5 => Some(Self::I128),
-            129..=255 => Self::bits((code - 128) as u8),
+            129..=255 => {
+                let [byte, ..] = code.to_le_bytes();
+                Self::bits(byte & 0x7f)
+            }
             _ => None,
         }
     }
@@ -233,8 +264,10 @@ impl IntTy {
     #[inline]
     pub const fn max_value_u128(self, ptr_bits: u8) -> u128 {
         let w = self.bit_width(ptr_bits);
-        if w >= 128 {
-            i128::MAX as u128
+        if w == 0 {
+            0
+        } else if w >= 128 {
+            u128::MAX >> 1
         } else {
             (1u128 << (w - 1)) - 1
         }
@@ -336,14 +369,14 @@ impl UintTy {
             Self::U32 => 3,
             Self::U64 => 4,
             Self::U128 => 5,
-            Self::Bits(w) => 128 + w.get(),
+            Self::Bits(w) => IntTy::Bits(w).code_u8(),
         }
     }
 
     /// Canonical `u32` code (matching [`Self::code_u8`]).
     #[inline]
     pub const fn code(self) -> u32 {
-        self.code_u8() as u32
+        u32::from_le_bytes([self.code_u8(), 0, 0, 0])
     }
 
     /// Decodes a code produced by [`Self::code`] or [`Self::code_u8`].
@@ -356,7 +389,10 @@ impl UintTy {
             3 => Some(Self::U32),
             4 => Some(Self::U64),
             5 => Some(Self::U128),
-            129..=255 => Self::bits((code - 128) as u8),
+            129..=255 => {
+                let [byte, ..] = code.to_le_bytes();
+                Self::bits(byte & 0x7f)
+            }
             _ => None,
         }
     }
@@ -560,28 +596,25 @@ pub enum Lit {
     Float(Option<FloatTy>),
 }
 
-const INTS: [IntTy; 6] = [IntTy::Isize, IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128];
-const UINTS: [UintTy; 6] =
-    [UintTy::Usize, UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128];
-const FLOATS: [FloatTy; 4] = [FloatTy::F16, FloatTy::F32, FloatTy::F64, FloatTy::F128];
-
 fn int_code(s: Option<IntSuffix>) -> u32 {
     match s {
         None => 0,
-        Some(IntSuffix::Int(IntTy::Bits(w))) => 128 + u32::from(w.get()),
-        Some(IntSuffix::Uint(UintTy::Bits(w))) => 256 + u32::from(w.get()),
-        Some(IntSuffix::Int(t)) => 1 + INTS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
-        Some(IntSuffix::Uint(t)) => 7 + UINTS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
+        Some(IntSuffix::Int(t)) => {
+            if t.is_arbitrary() { t.code() } else { 1 + t.code() }
+        }
+        Some(IntSuffix::Uint(t)) => {
+            if t.is_arbitrary() { 128 + t.code() } else { 7 + t.code() }
+        }
     }
 }
 
 fn int_of(code: u32) -> Option<Option<IntSuffix>> {
     match code {
         0 => Some(None),
-        1..=6 => Some(Some(IntSuffix::Int(INTS[(code - 1) as usize]))),
-        7..=12 => Some(Some(IntSuffix::Uint(UINTS[(code - 7) as usize]))),
-        129..=255 => IntTy::bits((code - 128) as u8).map(|t| Some(IntSuffix::Int(t))),
-        257..=383 => UintTy::bits((code - 256) as u8).map(|t| Some(IntSuffix::Uint(t))),
+        1..=6 => Some(Some(IntSuffix::Int(IntTy::of_code(code - 1)?))),
+        7..=12 => Some(Some(IntSuffix::Uint(UintTy::of_code(code - 7)?))),
+        129..=255 => Some(Some(IntSuffix::Int(IntTy::of_code(code)?))),
+        257..=383 => Some(Some(IntSuffix::Uint(UintTy::of_code(code - 128)?))),
         _ => None,
     }
 }
@@ -589,27 +622,42 @@ fn int_of(code: u32) -> Option<Option<IntSuffix>> {
 fn float_code(s: Option<FloatTy>) -> u32 {
     match s {
         None => 0,
-        Some(t) => 1 + FLOATS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
+        Some(FloatTy::F16) => 1,
+        Some(FloatTy::F32) => 2,
+        Some(FloatTy::F64) => 3,
+        Some(FloatTy::F128) => 4,
     }
 }
 
 fn float_of(code: u32) -> Option<Option<FloatTy>> {
     match code {
         0 => Some(None),
-        1..=4 => Some(Some(FLOATS[(code - 1) as usize])),
+        1 => Some(Some(FloatTy::F16)),
+        2 => Some(Some(FloatTy::F32)),
+        3 => Some(Some(FloatTy::F64)),
+        4 => Some(Some(FloatTy::F128)),
         _ => None,
     }
+}
+
+/// Store both halves of a wide value in adjacent node fields.
+fn words(value: u64) -> (u32, u32) {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
 }
 
 impl Lit {
     /// The literal in `flags`' low byte and two fields.
     pub(crate) fn encode(self) -> (u16, u32, u32) {
         match self {
-            Lit::Bool(b) => (0, b as u32, 0),
+            Lit::Bool(b) => (0, u32::from(b), 0),
             Lit::Char => (1, 0, 0),
             Lit::Byte => (2, 0, 0),
             Lit::Str => (3, 0, 0),
-            Lit::ByteStr(len) => (4, len as u32, (len >> 32) as u32),
+            Lit::ByteStr(len) => {
+                let (lo, hi) = words(len);
+                (4, lo, hi)
+            }
             Lit::CStr => (5, 0, 0),
             Lit::Int(s) => (6, int_code(s), 0),
             Lit::Float(s) => (7, float_code(s), 0),
@@ -712,13 +760,33 @@ impl LangItem {
         }
     }
 
+    const fn code(self) -> u16 {
+        match self {
+            Self::IntoIterIntoIter => 1,
+            Self::IteratorNext => 2,
+            Self::OptionSome => 3,
+            Self::OptionNone => 4,
+            Self::TryTraitBranch => 5,
+            Self::TryTraitFromResidual => 6,
+            Self::ControlFlowContinue => 7,
+            Self::ControlFlowBreak => 8,
+            Self::Range => 9,
+            Self::RangeFrom => 10,
+            Self::RangeTo => 11,
+            Self::RangeFull => 12,
+            Self::RangeInclusiveNew => 13,
+            Self::RangeToInclusive => 14,
+            Self::TryTraitFromOutput => 15,
+        }
+    }
+
     /// Its bit in a body's set of lang items read.
     pub const fn bit(self) -> u64 {
-        1 << (self as u8)
+        1 << self.code()
     }
 
     pub(crate) fn of(code: u16) -> Option<LangItem> {
-        LangItem::ALL.iter().copied().find(|l| *l as u16 == code)
+        LangItem::ALL.iter().copied().find(|l| l.code() == code)
     }
 }
 
@@ -771,13 +839,22 @@ pub struct Segment {
     pub trait_: Option<TypeId>,
 }
 
+// Table order defines the wire tags independently of enum declaration order.
+// Reserve u16::MAX for missing entries so decode rejects an incomplete table.
+fn wire_tag<T: PartialEq>(table: &[T], value: T) -> u16 {
+    match table.iter().position(|entry| *entry == value) {
+        Some(index) => u16::try_from(index).unwrap_or(u16::MAX),
+        None => u16::MAX,
+    }
+}
+
 impl Segment {
     pub(crate) fn encode(self) -> Node {
-        let kind = SEG_KINDS.iter().position(|k| *k == self.kind).map_or(0, |i| i as u16);
+        let kind = wire_tag(&SEG_KINDS, self.kind);
         let flags = kind
-            | (self.has_args as u16) << 4
-            | (self.parenthesized as u16) << 5
-            | (self.return_notation as u16) << 6;
+            | u16::from(self.has_args) << 4
+            | u16::from(self.parenthesized) << 5
+            | u16::from(self.return_notation) << 6;
         Node {
             a: opt(self.name.map(|n| n.0)),
             b: self.args.start,
@@ -794,7 +871,7 @@ impl Segment {
         if n.tag != ROW_SEGMENT {
             return Err(bad("segments", n.tag));
         }
-        let kind = *SEG_KINDS.get((n.flags & 0xf) as usize).ok_or(bad("segments", n.tag))?;
+        let kind = *SEG_KINDS.get(usize::from(n.flags & 0xf)).ok_or(bad("segments", n.tag))?;
         Ok(Segment {
             kind,
             name: unopt(n.a).map(NameIdx),
@@ -822,7 +899,7 @@ pub struct PathRef {
 
 impl PathRef {
     pub(crate) fn encode(self) -> Node {
-        let lang = self.lang.map_or(0, |l| l as u16);
+        let lang = self.lang.map_or(0, LangItem::code);
         Node {
             a: self.segments.start,
             b: self.segments.len,
@@ -831,7 +908,7 @@ impl PathRef {
             e: NONE,
             f: NONE,
             tag: 0,
-            flags: lang | (self.absolute as u16) << 8,
+            flags: lang | u16::from(self.absolute) << 8,
         }
     }
 
@@ -955,11 +1032,11 @@ pub struct BoundMods {
 
 impl BoundMods {
     fn bits(self) -> u16 {
-        (self.maybe as u16)
-            | (self.negative as u16) << 1
-            | (self.konst as u16) << 2
-            | (self.maybe_const as u16) << 3
-            | (self.asyncness as u16) << 4
+        u16::from(self.maybe)
+            | u16::from(self.negative) << 1
+            | u16::from(self.konst) << 2
+            | u16::from(self.maybe_const) << 3
+            | u16::from(self.asyncness) << 4
     }
 
     fn of(bits: u16) -> BoundMods {
@@ -1051,7 +1128,7 @@ impl GenericParam {
     }
 
     pub fn decode(n: Node) -> Result<GenericParam, BadRow> {
-        if n.tag != ROW_GENERIC_PARAM {
+        if n.tag != ROW_GENERIC_PARAM || n.a == NONE {
             return Err(bad("generic params", n.tag));
         }
         Ok(match n.flags {
@@ -1062,7 +1139,7 @@ impl GenericParam {
                 default: unopt(n.d).map(TypeId),
                 attrs: list(n.e, n.f),
             },
-            2 => GenericParam::Const {
+            2 if n.b != NONE => GenericParam::Const {
                 name: NameIdx(n.a),
                 ty: TypeId(n.b),
                 default: unopt(n.d).map(ConstIdx),
@@ -1168,7 +1245,7 @@ pub enum TypeRef {
     Slice(TypeId),
     /// `params` rows of [`Param`]; `abi` the ABI string's range, `None` with no `extern`
     /// or with `extern` alone (then `extern_` is set and the ABI is `"C"`).
-    /// `pure` is set for `pure fn(...)`; `effects` points to a [`ROW_EFFECT_ROW`] row for `! {..}` / `! E`.
+    /// `pure` is set for `pure fn(...)`. The optional `effects` row records `/` or `!` syntax.
     FnPtr {
         params: List,
         ret: Option<TypeId>,
@@ -1342,6 +1419,16 @@ impl TypeRef {
 // ---------------------------------------------------------------------------------------------
 // Bodies: expressions
 
+/// Runtime or verification-only function. The discriminants are the signature wire codes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum FnMode {
+    #[default]
+    Exec = 0,
+    Proof = 1,
+    Spec = 2,
+}
+
 /// The kind of a block that is not a coroutine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
@@ -1352,6 +1439,10 @@ pub enum BlockKind {
     Const,
     /// `try { }`: `?` inside breaks to it.
     Try,
+    /// `ghost { }`, checked as a specification.
+    Ghost,
+    /// `proof { }`, checked as a proof.
+    Proof,
 }
 
 /// What a `match` was written as: rustc's `hir::MatchSource`.
@@ -1360,6 +1451,7 @@ pub enum MatchSource {
     Normal,
     ForLoop,
     Try,
+    Elvis,
 }
 
 /// What a `loop` was written as: rustc's `hir::LoopSource`.
@@ -1543,7 +1635,7 @@ pub enum Expr {
     Asm {
         row: RowIdx,
     },
-    /// `offset_of!(T, a.b)`: the field names in `ids`.
+    /// Byte offset of a field path such as `a.b` in `ty`, with field names in `ids`.
     OffsetOf {
         ty: TypeId,
         fields: List,
@@ -1601,11 +1693,11 @@ const BIN_OPS: [BinOp; 18] = [
 const UN_OPS: [UnOp; 3] = [UnOp::Neg, UnOp::Not, UnOp::Deref];
 
 fn bin_code(op: BinOp) -> u16 {
-    BIN_OPS.iter().position(|o| *o == op).map_or(0, |i| i as u16)
+    wire_tag(&BIN_OPS, op)
 }
 
 fn bin_of(code: u16) -> Option<BinOp> {
-    BIN_OPS.get(code as usize).copied()
+    BIN_OPS.get(usize::from(code)).copied()
 }
 
 const fn block_code(k: BlockKind) -> u16 {
@@ -1614,6 +1706,8 @@ const fn block_code(k: BlockKind) -> u16 {
         BlockKind::Unsafe => 1,
         BlockKind::Const => 2,
         BlockKind::Try => 3,
+        BlockKind::Ghost => 4,
+        BlockKind::Proof => 5,
     }
 }
 
@@ -1622,6 +1716,7 @@ const fn match_code(s: MatchSource) -> u16 {
         MatchSource::Normal => 0,
         MatchSource::ForLoop => 1,
         MatchSource::Try => 2,
+        MatchSource::Elvis => 3,
     }
 }
 
@@ -1666,7 +1761,14 @@ impl Expr {
                     LoopSource::ForIndices { pat, col_root } => (pat.0, col_root.0),
                     LoopSource::Loop | LoopSource::While | LoopSource::ForLoop => (0, 0),
                 };
-                Node { a: body.0, b, c, ..n(9).with(loop_code(source) | ((cost as u16) << 2)) }
+                let cost: u16 = match cost {
+                    LoopCost::Normal => 0,
+                    LoopCost::Bounded => 1,
+                    LoopCost::Amortized => 2,
+                    LoopCost::Reset => 3,
+                    LoopCost::Invalid => 4,
+                };
+                Node { a: body.0, b, c, ..n(9).with(loop_code(source) | (cost << 2)) }
             }
             E::Break { value, target } => {
                 Node { a: opt(value.map(|e| e.0)), b: opt(target.map(|e| e.0)), ..n(10) }
@@ -1680,14 +1782,14 @@ impl Expr {
             E::Field { base, name } => Node { a: base.0, b: name.0, ..n(17) },
             E::TupleField { base, index } => Node { a: base.0, b: index, ..n(18) },
             E::Unary { op, operand } => {
-                let code = UN_OPS.iter().position(|o| *o == op).map_or(0, |i| i as u16);
+                let code = wire_tag(&UN_OPS, op);
                 Node { a: operand.0, ..n(19).with(code) }
             }
             E::Binary { op, lhs, rhs } => Node { a: lhs.0, b: rhs.0, ..n(20).with(bin_code(op)) },
             E::Assign { lhs, rhs } => Node { a: lhs.0, b: rhs.0, ..n(21) },
             E::AssignOp { op, lhs, rhs } => Node { a: lhs.0, b: rhs.0, ..n(22).with(bin_code(op)) },
             E::Ref { mutbl, raw, operand } => {
-                Node { a: operand.0, ..n(23).with(mut_bit(mutbl) | (raw as u16) << 1) }
+                Node { a: operand.0, ..n(23).with(mut_bit(mutbl) | u16::from(raw) << 1) }
             }
             E::Cast { operand, ty } => Node { a: operand.0, b: ty.0, ..n(24) },
             E::Tuple { elems } => Node { a: elems.start, b: elems.len, ..n(25) },
@@ -1762,19 +1864,24 @@ impl Expr {
                         1 => BlockKind::Unsafe,
                         2 => BlockKind::Const,
                         3 => BlockKind::Try,
+                        4 => BlockKind::Ghost,
+                        5 => BlockKind::Proof,
                         _ => return Err(err),
                     },
                 }
             }
             6 => E::If { cond: ExprId(n.a), then: ExprId(n.b), else_: opt_expr(n.c) },
             7 => E::Let { pat: PatId(n.a), init: ExprId(n.b) },
-            8 => E::Match {
+            // An empty match has a real scrutinee and a zero-length arm list.
+            // Absent fields must not decode as IDs or a huge range of rows.
+            8 if n.a != NONE && n.b != NONE && n.c != NONE && n.b.checked_add(n.c).is_some() => E::Match {
                 scrutinee: ExprId(n.a),
                 arms: list(n.b, n.c),
                 source: match n.flags {
                     0 => MatchSource::Normal,
                     1 => MatchSource::ForLoop,
                     2 => MatchSource::Try,
+                    3 => MatchSource::Elvis,
                     _ => return Err(err),
                 },
             },
@@ -1810,7 +1917,7 @@ impl Expr {
             16 => E::MethodCall { row: RowIdx(n.a), scope: ScopeId(n.b) },
             17 => E::Field { base: ExprId(n.a), name: NameIdx(n.b) },
             18 => E::TupleField { base: ExprId(n.a), index: n.b },
-            19 => E::Unary { op: *UN_OPS.get(n.flags as usize).ok_or(err)?, operand: ExprId(n.a) },
+            19 => E::Unary { op: *UN_OPS.get(usize::from(n.flags)).ok_or(err)?, operand: ExprId(n.a) },
             20 => E::Binary { op: bin_of(n.flags).ok_or(err)?, lhs: ExprId(n.a), rhs: ExprId(n.b) },
             21 => E::Assign { lhs: ExprId(n.a), rhs: ExprId(n.b) },
             22 => {
@@ -1976,7 +2083,7 @@ fn ann_bits(ann: BindAnn) -> u16 {
         Some(Mutbl::Not) => 1,
         Some(Mutbl::Mut) => 2,
     };
-    by_ref | (ann.mutable as u16) << 2
+    by_ref | u16::from(ann.mutable) << 2
 }
 
 fn ann_of(bits: u16) -> BindAnn {
@@ -2020,7 +2127,7 @@ impl Pat {
                 Node { a: path.0, b: elems.start, c: elems.len, d: opt(rest), ..n(9) }
             }
             P::Struct { path, fields, rest } => {
-                Node { a: path.0, b: fields.start, c: fields.len, ..n(10).with(rest as u16) }
+                Node { a: path.0, b: fields.start, c: fields.len, ..n(10).with(u16::from(rest)) }
             }
             P::Or { alts } => Node { a: alts.start, b: alts.len, ..n(11) },
             P::Slice { elems, rest } => {
@@ -2029,7 +2136,7 @@ impl Pat {
             P::Range { lo, hi, inclusive } => Node {
                 a: opt(lo.map(|p| p.0)),
                 b: opt(hi.map(|p| p.0)),
-                ..n(13).with(inclusive as u16)
+                ..n(13).with(u16::from(inclusive))
             },
             P::Rest => n(14),
             P::MacroCall { row } => Node { a: row.0, ..n(15) },
@@ -2093,7 +2200,7 @@ impl Pat {
                 P::InferredVariant { name: NameIdx(n.a), kind }
             }
             18 => {
-                let hashes = u8::try_from(n.flags).map_err(|_| err)?;
+                let Ok(hashes) = u8::try_from(n.flags) else { return Err(err) };
                 P::Regex { pattern: NameIdx(n.a), hashes }
             }
             _ => return Err(err),
@@ -2133,7 +2240,7 @@ impl Stmt {
                 d: opt(else_.map(|e| e.0)),
                 ..Node::of(0)
             },
-            Stmt::Expr { expr, semi } => Node { a: expr.0, ..Node::of(1).with(semi as u16) },
+            Stmt::Expr { expr, semi } => Node { a: expr.0, ..Node::of(1).with(u16::from(semi)) },
             Stmt::Item { row } => Node { a: row.0, ..Node::of(2) },
         }
     }
@@ -2188,13 +2295,14 @@ pub(crate) const ROW_REFINEMENT_PRED: u16 = 30;
 pub(crate) const ROW_MACHINE_ITEM: u16 = 31;
 pub(crate) const ROW_MACHINE_STATE: u16 = 32;
 pub(crate) const ROW_MACHINE_TRANSITION: u16 = 33;
+pub(crate) const ROW_CALL_ARG_LABEL: u16 = 34;
 
-macro_rules! check_tag {
-    ($n:expr, $tag:expr, $column:expr) => {
-        if $n.tag != $tag {
-            return Err(bad($column, $n.tag));
-        }
-    };
+#[inline]
+fn check_tag(n: Node, tag: u16, column: &'static str) -> Result<(), BadRow> {
+    if n.tag != tag {
+        return Err(bad(column, n.tag));
+    }
+    Ok(())
 }
 
 /// A match arm.
@@ -2211,8 +2319,36 @@ impl Arm {
     }
 
     pub fn decode(n: Node) -> Result<Arm, BadRow> {
-        check_tag!(n, ROW_ARM, "arms");
+        check_tag(n, ROW_ARM, "arms")?;
+        if n.a == NONE || n.c == NONE {
+            return Err(bad("arms", n.tag));
+        }
         Ok(Arm { pat: PatId(n.a), guard: opt_expr(n.b), body: ExprId(n.c) })
+    }
+}
+
+#[cfg(test)]
+mod match_rows {
+    use super::{Arm, Expr, ExprId, List, MatchSource, NONE, Node, PatId};
+
+    #[test]
+    fn empty_match_requires_scrutinee_and_valid_arm_range() {
+        let expr = Expr::Match { scrutinee: ExprId(0), arms: List::EMPTY, source: MatchSource::Normal };
+        let row = expr.encode();
+        assert_eq!(Expr::decode(row), Ok(expr));
+        assert!(Expr::decode(Node { a: NONE, ..row }).is_err());
+        assert!(Expr::decode(Node { b: NONE, ..row }).is_err());
+        assert!(Expr::decode(Node { c: NONE, ..row }).is_err());
+        assert!(Expr::decode(Node { b: u32::MAX - 1, c: 2, ..row }).is_err());
+    }
+
+    #[test]
+    fn only_the_guard_is_optional_in_an_arm() {
+        let arm = Arm { pat: PatId(0), guard: None, body: ExprId(1) };
+        let row = arm.encode();
+        assert_eq!(Arm::decode(row), Ok(arm));
+        assert!(Arm::decode(Node { a: NONE, ..row }).is_err());
+        assert!(Arm::decode(Node { c: NONE, ..row }).is_err());
     }
 }
 
@@ -2229,12 +2365,12 @@ impl FieldInit {
         Node {
             a: self.name.0,
             b: self.expr.0,
-            ..Node::of(ROW_FIELD_INIT).with(self.shorthand as u16)
+            ..Node::of(ROW_FIELD_INIT).with(u16::from(self.shorthand))
         }
     }
 
     pub fn decode(n: Node) -> Result<FieldInit, BadRow> {
-        check_tag!(n, ROW_FIELD_INIT, "field inits");
+        check_tag(n, ROW_FIELD_INIT, "field inits")?;
         Ok(FieldInit { name: NameIdx(n.a), expr: ExprId(n.b), shorthand: n.flags & 1 != 0 })
     }
 }
@@ -2252,13 +2388,31 @@ impl FieldPat {
         Node {
             a: self.name.0,
             b: self.pat.0,
-            ..Node::of(ROW_FIELD_PAT).with(self.shorthand as u16)
+            ..Node::of(ROW_FIELD_PAT).with(u16::from(self.shorthand))
         }
     }
 
     pub fn decode(n: Node) -> Result<FieldPat, BadRow> {
-        check_tag!(n, ROW_FIELD_PAT, "field pats");
+        check_tag(n, ROW_FIELD_PAT, "field pats")?;
         Ok(FieldPat { name: NameIdx(n.a), pat: PatId(n.b), shorthand: n.flags & 1 != 0 })
+    }
+}
+
+/// A named argument's zero-based position among all arguments, excluding the receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallArgLabel {
+    pub arg_index: u32,
+    pub name: NameIdx,
+}
+
+impl CallArgLabel {
+    pub(crate) fn encode(self) -> Node {
+        Node { a: self.arg_index, b: self.name.0, ..Node::of(ROW_CALL_ARG_LABEL) }
+    }
+
+    pub fn decode(n: Node) -> Result<CallArgLabel, BadRow> {
+        check_tag(n, ROW_CALL_ARG_LABEL, "call argument labels")?;
+        Ok(CallArgLabel { arg_index: n.a, name: NameIdx(n.b) })
     }
 }
 
@@ -2282,12 +2436,12 @@ impl MethodCall {
             d: self.generic_args.len,
             e: self.args.start,
             f: self.args.len,
-            ..Node::of(ROW_METHOD).with(self.has_args as u16)
+            ..Node::of(ROW_METHOD).with(u16::from(self.has_args))
         }
     }
 
     pub fn decode(n: Node) -> Result<MethodCall, BadRow> {
-        check_tag!(n, ROW_METHOD, "method calls");
+        check_tag(n, ROW_METHOD, "method calls")?;
         Ok(MethodCall {
             receiver: ExprId(n.a),
             name: NameIdx(n.b),
@@ -2331,6 +2485,8 @@ pub struct Closure {
     pub konst: bool,
     /// `static || ..` (an immovable coroutine)
     pub immovable: bool,
+    /// Explicit [`EffectRowRef`] on the closure.
+    pub effects: Option<RowIdx>,
 }
 
 impl Closure {
@@ -2347,20 +2503,21 @@ impl Closure {
         };
         let flags = kind
             | source << 2
-            | (self.capture_by_value as u16) << 4
-            | (self.konst as u16) << 5
-            | (self.immovable as u16) << 6;
+            | u16::from(self.capture_by_value) << 4
+            | u16::from(self.konst) << 5
+            | u16::from(self.immovable) << 6;
         Node {
             a: self.params.start,
             b: self.params.len,
             c: opt(self.ret.map(|t| t.0)),
             d: self.body.0,
+            e: opt(self.effects.map(|r| r.0)),
             ..Node::of(ROW_CLOSURE).with(flags)
         }
     }
 
     pub fn decode(n: Node) -> Result<Closure, BadRow> {
-        check_tag!(n, ROW_CLOSURE, "closures");
+        check_tag(n, ROW_CLOSURE, "closures")?;
         Ok(Closure {
             params: list(n.a, n.b),
             ret: unopt(n.c).map(TypeId),
@@ -2379,6 +2536,7 @@ impl Closure {
             capture_by_value: n.flags & (1 << 4) != 0,
             konst: n.flags & (1 << 5) != 0,
             immovable: n.flags & (1 << 6) != 0,
+            effects: unopt(n.e).map(RowIdx),
         })
     }
 }
@@ -2444,10 +2602,6 @@ pub struct Param {
 
 impl Param {
     pub(crate) fn encode(self) -> Node {
-        debug_assert!(
-            !(self.is_using && self.view.is_some()),
-            "a param cannot be both `using` and a `&self.{{...}}` view"
-        );
         let kind = match self.self_kind {
             SelfKind::No => 0,
             SelfKind::Value => 1,
@@ -2455,6 +2609,8 @@ impl Param {
             SelfKind::Ref(Mutbl::Mut) => 3,
             SelfKind::Typed => 4,
         };
+        // In recovered syntax both may be present. The using flag determines
+        // how decode interprets field f, so it also determines what we write.
         let extra = if self.is_using {
             opt(self.using_name.map(|n| n.0))
         } else {
@@ -2477,8 +2633,9 @@ impl Param {
     }
 
     pub fn decode(n: Node) -> Result<Param, BadRow> {
-        check_tag!(n, ROW_PARAM, "params");
+        check_tag(n, ROW_PARAM, "params")?;
         let is_using = n.flags & (1 << 5) != 0;
+        let Ok(flags) = u8::try_from(n.flags >> 7) else { return Err(bad("params", n.tag)) };
         Ok(Param {
             pat: unopt(n.a).map(PatId),
             ty: unopt(n.b).map(TypeId),
@@ -2497,7 +2654,7 @@ impl Param {
             using_name: if is_using { unopt(n.f).map(NameIdx) } else { None },
             using_mut: n.flags & (1 << 6) != 0,
             view: if is_using { None } else { unopt(n.f).map(RowIdx) },
-            flags: ParamFlags(u8::try_from((n.flags >> 7) & 0xff).unwrap_or(0)),
+            flags: ParamFlags(flags),
         })
     }
 }
@@ -2531,7 +2688,7 @@ impl ViewField {
     }
 
     pub fn decode(n: Node) -> Result<ViewField, BadRow> {
-        check_tag!(n, ROW_VIEW_FIELD, "view fields");
+        check_tag(n, ROW_VIEW_FIELD, "view fields")?;
         let kind = match n.flags & 0x3 {
             0 => ViewFieldKind::Default,
             1 => ViewFieldKind::Mut,
@@ -2561,7 +2718,7 @@ impl ViewClause {
     }
 
     pub fn decode(n: Node) -> Result<ViewClause, BadRow> {
-        check_tag!(n, ROW_VIEW, "view clauses");
+        check_tag(n, ROW_VIEW, "view clauses")?;
         Ok(ViewClause { fields: list(n.a, n.b), exclude: n.flags & 1 != 0 })
     }
 }
@@ -2592,7 +2749,7 @@ impl EffectEntry {
     }
 
     pub fn decode(n: Node) -> Result<EffectEntry, BadRow> {
-        check_tag!(n, ROW_EFFECT_ENTRY, "effect entries");
+        check_tag(n, ROW_EFFECT_ENTRY, "effect entries")?;
         let kind = match n.flags & 0x3 {
             0 => EffectEntryKind::Concrete,
             1 => EffectEntryKind::RowVar,
@@ -2602,13 +2759,15 @@ impl EffectEntry {
     }
 }
 
-/// A lowered effect row `! {Alloc, Fs, Net, Panic}`, `! {}`, `! E`, or `! {Alloc | E}` (`ROW_EFFECT_ROW`).
+/// A lowered effect row such as `/ {panic, ..e}`, `/ {}`, `/ e`, or `! {Alloc, Fs}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectRowRef {
     /// Rows of [`EffectEntry`] in source order.
     pub entries: List,
-    /// True when written as a bare row variable (`! E`) rather than a braced set (`! {..}`).
+    /// True for a bare row variable such as `/ e`.
     pub is_var: bool,
+    /// True for `/`, false for legacy `!`.
+    pub is_slash: bool,
 }
 
 impl EffectRowRef {
@@ -2616,13 +2775,17 @@ impl EffectRowRef {
         Node {
             a: self.entries.start,
             b: self.entries.len,
-            ..Node::of(ROW_EFFECT_ROW).with(u16::from(self.is_var))
+            ..Node::of(ROW_EFFECT_ROW).with(u16::from(self.is_var) | u16::from(self.is_slash) << 1)
         }
     }
 
     pub fn decode(n: Node) -> Result<EffectRowRef, BadRow> {
-        check_tag!(n, ROW_EFFECT_ROW, "effect rows");
-        Ok(EffectRowRef { entries: list(n.a, n.b), is_var: n.flags & 1 != 0 })
+        check_tag(n, ROW_EFFECT_ROW, "effect rows")?;
+        Ok(EffectRowRef {
+            entries: list(n.a, n.b),
+            is_var: n.flags & 1 != 0,
+            is_slash: n.flags & 2 != 0,
+        })
     }
 }
 
@@ -2640,7 +2803,7 @@ impl RefinementPred {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<RefinementPred, BadRow> {
-        check_tag!(n, ROW_REFINEMENT_PRED, "refinement predicates");
+        check_tag(n, ROW_REFINEMENT_PRED, "refinement predicates")?;
         Ok(RefinementPred { pred: BodyRange::new(Range::new(n.a, n.b), lens) })
     }
 }
@@ -2673,7 +2836,10 @@ impl MachineTransition {
     }
 
     pub fn decode(n: Node) -> Result<MachineTransition, BadRow> {
-        check_tag!(n, ROW_MACHINE_TRANSITION, "machine transitions");
+        check_tag(n, ROW_MACHINE_TRANSITION, "machine transitions")?;
+        if n.flags & !3 != 0 || n.a == NONE || n.b == NONE {
+            return Err(bad("machine transitions", n.tag));
+        }
         Ok(MachineTransition {
             event: NameIdx(n.a),
             target: NameIdx(n.b),
@@ -2710,7 +2876,10 @@ impl MachineState {
     }
 
     pub fn decode(n: Node) -> Result<MachineState, BadRow> {
-        check_tag!(n, ROW_MACHINE_STATE, "machine states");
+        check_tag(n, ROW_MACHINE_STATE, "machine states")?;
+        if n.flags & !1 != 0 || n.a == NONE {
+            return Err(bad("machine states", n.tag));
+        }
         Ok(MachineState {
             name: NameIdx(n.a),
             transitions: list(n.b, n.c),
@@ -2745,7 +2914,10 @@ impl MachineItem {
     }
 
     pub fn decode(n: Node) -> Result<MachineItem, BadRow> {
-        check_tag!(n, ROW_MACHINE_ITEM, "machine items");
+        check_tag(n, ROW_MACHINE_ITEM, "machine items")?;
+        if n.flags != 0 {
+            return Err(bad("machine items", n.tag));
+        }
         Ok(MachineItem {
             name: unopt(n.a).map(NameIdx),
             states: list(n.b, n.c),
@@ -2775,12 +2947,12 @@ impl FormatArgs {
             d: self.pieces.len,
             e: self.args.start,
             f: self.args.len,
-            ..Node::of(ROW_FORMAT).with(self.newline as u16)
+            ..Node::of(ROW_FORMAT).with(u16::from(self.newline))
         }
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<FormatArgs, BadRow> {
-        check_tag!(n, ROW_FORMAT, "format args");
+        check_tag(n, ROW_FORMAT, "format args")?;
         Ok(FormatArgs {
             template: BodyRange::new(Range::new(n.a, n.b), lens),
             pieces: list(n.c, n.d),
@@ -2816,11 +2988,12 @@ impl FmtPiece {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<FmtPiece, BadRow> {
-        check_tag!(n, ROW_FMT_PIECE, "format pieces");
+        check_tag(n, ROW_FMT_PIECE, "format pieces")?;
         let r = BodyRange::new(Range::new(n.a, n.b), lens);
         Ok(match n.flags {
             0 => FmtPiece::Text(r),
-            _ => FmtPiece::Arg { arg: n.c, spec: r },
+            1 => FmtPiece::Arg { arg: n.c, spec: r },
+            _ => return Err(bad("format pieces", n.tag)),
         })
     }
 }
@@ -2839,12 +3012,12 @@ impl FmtArg {
         Node {
             a: opt(self.name.map(|n| n.0)),
             b: self.expr.0,
-            ..Node::of(ROW_FMT_ARG).with(self.captured as u16)
+            ..Node::of(ROW_FMT_ARG).with(u16::from(self.captured))
         }
     }
 
     pub fn decode(n: Node) -> Result<FmtArg, BadRow> {
-        check_tag!(n, ROW_FMT_ARG, "format arguments");
+        check_tag(n, ROW_FMT_ARG, "format arguments")?;
         Ok(FmtArg { name: unopt(n.a).map(NameIdx), expr: ExprId(n.b), captured: n.flags & 1 != 0 })
     }
 }
@@ -2881,7 +3054,7 @@ impl MacroCall {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<MacroCall, BadRow> {
-        check_tag!(n, ROW_MACRO, "macro calls");
+        check_tag(n, ROW_MACRO, "macro calls")?;
         Ok(MacroCall {
             path: PathIdx(n.a),
             input: BodyRange::new(Range::new(n.b, n.c), lens),
@@ -2927,8 +3100,9 @@ impl LocalItem {
         if n.tag != ROW_LOCAL_ITEM && n.tag != ROW_ASSOC {
             return Err(bad("local items", n.tag));
         }
+        let Ok(syntax) = u16::try_from(n.e) else { return Err(bad("local items", n.tag)) };
         Ok(LocalItem {
-            syntax: u16::try_from(n.e).map_err(|_| bad("local items", n.tag))?,
+            syntax,
             name: unopt(n.a).map(NameIdx),
             range: BodyRange::new(Range::new(n.b, n.c), lens),
             scope: unopt(n.d).map(ScopeId),
@@ -2973,12 +3147,15 @@ impl Attr {
             b: self.path.raw().end,
             c: self.args.raw().start,
             d: self.args.raw().end,
-            ..Node::of(ROW_ATTR).with(meta | (self.inner as u16) << 2)
+            ..Node::of(ROW_ATTR).with(meta | u16::from(self.inner) << 2)
         }
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<Attr, BadRow> {
-        check_tag!(n, ROW_ATTR, "attrs");
+        check_tag(n, ROW_ATTR, "attrs")?;
+        if n.flags & !7 != 0 {
+            return Err(bad("attrs", n.tag));
+        }
         Ok(Attr {
             path: BodyRange::new(Range::new(n.a, n.b), lens),
             args: BodyRange::new(Range::new(n.c, n.d), lens),
@@ -3026,7 +3203,7 @@ impl Vis {
             2 => Vis::Crate,
             3 => Vis::SelfMod,
             4 => Vis::Super,
-            5 => Vis::In(PathIdx(path)),
+            5 if path != NONE => Vis::In(PathIdx(path)),
             _ => Vis::Private,
         }
     }
@@ -3064,10 +3241,15 @@ impl Field {
     }
 
     pub fn decode(n: Node) -> Result<Field, BadRow> {
-        check_tag!(n, ROW_FIELD, "fields");
+        check_tag(n, ROW_FIELD, "fields")?;
+        let code = n.flags & 7;
+        // Only pub(in path) carries a path in the persisted field row.
+        if n.flags & !15 != 0 || code > 5 || (code == 5) != (n.e != NONE) {
+            return Err(bad("fields", n.tag));
+        }
         Ok(Field {
             name: unopt(n.a).map(NameIdx),
-            vis: Vis::decode(n.flags & 7, n.e),
+            vis: Vis::decode(code, n.e),
             ty: TypeId(n.b),
             attrs: list(n.c, n.d),
             default: unopt(n.f).map(ConstIdx),
@@ -3130,7 +3312,10 @@ impl Variant {
     }
 
     pub fn decode(n: Node) -> Result<Variant, BadRow> {
-        check_tag!(n, ROW_VARIANT, "variants");
+        check_tag(n, ROW_VARIANT, "variants")?;
+        if n.flags > shape_code(Shape::Unit) {
+            return Err(bad("variants", n.tag));
+        }
         Ok(Variant {
             name: NameIdx(n.a),
             shape: shape_of(n.flags),
@@ -3266,13 +3451,13 @@ pub enum DiagKind {
     /// patterns"; rustc: "match bindings cannot shadow statics").
     PatternShadows,
     /// An `asm!` breaking a rule of the Reference's inline-assembly chapter, named by
-    /// [`AsmRule`] (`asm.rs`). Encoded with the tag `DIAG_KINDS.len()` and the rule's code in
-    /// `c`.
+    /// [`AsmRule`] (`asm.rs`). Encoded with tag 10 and the rule's code in `c`.
     Asm(AsmRule),
     /// `#[cfg(version("..."))]` used without `#![feature(cfg_version)]` (E0658, RFC 2523).
-    /// Encoded at tag `DIAG_KINDS.len() + 1` so existing tags `0..=DIAG_KINDS.len()` keep their
-    /// persisted meaning.
+    /// Encoded at tag 11 so existing tags keep their persisted meaning.
     UnstableCfgVersion,
+    /// A runtime capability (`alloc`, `fs`, or `net`) in an intrinsic `/` effect row.
+    CapabilityInEffectRow,
 }
 
 /// A diagnostic, at a range of the record (its position: [`crate::body::ZirBodyView::site`]).
@@ -3282,38 +3467,42 @@ pub struct Diag {
     pub range: BodyRange,
 }
 
-const DIAG_KINDS: [DiagKind; 10] = [
-    DiagKind::Syntax,
-    DiagKind::BreakOutsideLoop,
-    DiagKind::UndeclaredLabel,
-    DiagKind::ContinueToBlock,
-    DiagKind::AwaitOutsideAsync,
-    DiagKind::YieldOutsideCoroutine,
-    DiagKind::InclusiveRangeNoEnd,
-    DiagKind::FormatArgMissing,
-    DiagKind::FruInDestructuringAssignment,
-    DiagKind::PatternShadows,
-];
-
 impl Diag {
     pub(crate) fn encode(self) -> Node {
         let (code, rule) = match self.kind {
-            DiagKind::Asm(rule) => (DIAG_KINDS.len() as u16, rule.code()),
-            DiagKind::UnstableCfgVersion => {
-                (u16::try_from(DIAG_KINDS.len().saturating_add(1)).unwrap_or(u16::MAX), NONE)
-            }
-            kind => (DIAG_KINDS.iter().position(|k| *k == kind).map_or(0, |i| i as u16), NONE),
+            DiagKind::Syntax => (0, NONE),
+            DiagKind::BreakOutsideLoop => (1, NONE),
+            DiagKind::UndeclaredLabel => (2, NONE),
+            DiagKind::ContinueToBlock => (3, NONE),
+            DiagKind::AwaitOutsideAsync => (4, NONE),
+            DiagKind::YieldOutsideCoroutine => (5, NONE),
+            DiagKind::InclusiveRangeNoEnd => (6, NONE),
+            DiagKind::FormatArgMissing => (7, NONE),
+            DiagKind::FruInDestructuringAssignment => (8, NONE),
+            DiagKind::PatternShadows => (9, NONE),
+            DiagKind::Asm(rule) => (10, rule.code()),
+            DiagKind::UnstableCfgVersion => (11, NONE),
+            DiagKind::CapabilityInEffectRow => (12, NONE),
         };
         Node { a: self.range.raw().start, b: self.range.raw().end, c: rule, ..Node::of(code) }
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<Diag, BadRow> {
-        let kind = if n.tag as usize == DIAG_KINDS.len() {
-            DiagKind::Asm(AsmRule::of_code(n.c).ok_or(bad("diags", n.tag))?)
-        } else if usize::from(n.tag) == DIAG_KINDS.len() + 1 {
-            DiagKind::UnstableCfgVersion
-        } else {
-            *DIAG_KINDS.get(n.tag as usize).ok_or(bad("diags", n.tag))?
+        let kind = match n.tag {
+            0 => DiagKind::Syntax,
+            1 => DiagKind::BreakOutsideLoop,
+            2 => DiagKind::UndeclaredLabel,
+            3 => DiagKind::ContinueToBlock,
+            4 => DiagKind::AwaitOutsideAsync,
+            5 => DiagKind::YieldOutsideCoroutine,
+            6 => DiagKind::InclusiveRangeNoEnd,
+            7 => DiagKind::FormatArgMissing,
+            8 => DiagKind::FruInDestructuringAssignment,
+            9 => DiagKind::PatternShadows,
+            10 => DiagKind::Asm(AsmRule::of_code(n.c).ok_or(bad("diags", n.tag))?),
+            11 => DiagKind::UnstableCfgVersion,
+            12 => DiagKind::CapabilityInEffectRow,
+            _ => return Err(bad("diags", n.tag)),
         };
         Ok(Diag { kind, range: BodyRange::new(Range::new(n.a, n.b), lens) })
     }
@@ -3330,13 +3519,9 @@ pub struct CfgRead {
 
 impl CfgRead {
     pub(crate) fn encode(self) -> Node {
-        Node {
-            a: self.name as u32,
-            b: (self.name >> 32) as u32,
-            c: self.value as u32,
-            d: (self.value >> 32) as u32,
-            ..Node::of(0).with(self.answer as u16)
-        }
+        let (a, b) = words(self.name);
+        let (c, d) = words(self.value);
+        Node { a, b, c, d, ..Node::of(0).with(u16::from(self.answer)) }
     }
 
     pub(crate) fn decode(n: Node) -> CfgRead {

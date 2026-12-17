@@ -83,6 +83,11 @@ use blaze_script::{
     utc_now,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
+
 const SCRIPT: &str = "scripts/src/bin/kb.rs";
 const KB_DIR: &str = "agents/kb";
 const WORKSPACE_CRATE_SENTINEL: &str = "workspace";
@@ -329,18 +334,14 @@ fn validate_commit_hex(commit: &str, field: &str) -> Result<(), InputError> {
 }
 
 fn is_iso_date(date: &str) -> bool {
-    let bytes = date.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    let [a, b, c, d, b'-', m1, m2, b'-', d1, d2] = date.as_bytes() else {
+        return false;
+    };
+    if ![a, b, c, d, m1, m2, d1, d2].iter().all(|digit| digit.is_ascii_digit()) {
         return false;
     }
-    if !bytes[0..4].iter().all(u8::is_ascii_digit)
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || !bytes[8..10].iter().all(u8::is_ascii_digit)
-    {
-        return false;
-    }
-    let month = (bytes[5] - b'0') * 10 + (bytes[6] - b'0');
-    let day = (bytes[8] - b'0') * 10 + (bytes[9] - b'0');
+    let month = (*m1 - b'0') * 10 + (*m2 - b'0');
+    let day = (*d1 - b'0') * 10 + (*d2 - b'0');
     (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
@@ -373,6 +374,9 @@ fn normalize_rel_path(raw: &str) -> Result<String, String> {
     cleaned = cleaned.trim_end_matches('/');
     if cleaned.is_empty() {
         return Err(format!("path {raw:?} resolves to root itself"));
+    }
+    if matches!(cleaned.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]) {
+        return Err(format!("path {raw:?} must not have a drive prefix"));
     }
     for seg in cleaned.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
@@ -512,12 +516,9 @@ fn toml_strs(value: Option<&TomlValue>) -> Vec<&str> {
 fn load_workspace_crates_from(ws_dir: &Path, names: &mut BTreeSet<String>) -> Result<(), String> {
     let ws_manifest = ws_dir.join("Cargo.toml");
     let top = read_toml_file(&ws_manifest)?;
-    let ws = match top.get("workspace") {
-        Some(TomlValue::Map(ws)) if !ws.is_empty() => ws,
-        _ => return Err(format!("{} has no [workspace]", ws_manifest.display())),
-    };
-    if let Some(pkg) = top.get("package").and_then(TomlValue::as_map)
-        && let Some(name) = pkg.get("name").and_then(TomlValue::as_str)
+    let ws = top.get("workspace").and_then(TomlValue::as_map).filter(|ws| !ws.is_empty())
+        .ok_or_else(|| format!("{} has no [workspace]", ws_manifest.display()))?;
+    if let Some(name) = top.get("package").and_then(TomlValue::as_map).and_then(|pkg| pkg.get("name")).and_then(TomlValue::as_str)
     {
         names.insert(name.to_owned());
     }
@@ -533,8 +534,7 @@ fn load_workspace_crates_from(ws_dir: &Path, names: &mut BTreeSet<String>) -> Re
                 continue;
             }
             let doc = read_toml_file(&manifest)?;
-            if let Some(pkg) = doc.get("package").and_then(TomlValue::as_map)
-                && let Some(name) = pkg.get("name").and_then(TomlValue::as_str)
+            if let Some(name) = doc.get("package").and_then(TomlValue::as_map).and_then(|pkg| pkg.get("name")).and_then(TomlValue::as_str)
             {
                 names.insert(name.to_owned());
             }
@@ -867,7 +867,7 @@ impl Input for QueryArgs {
         if table_names.is_empty() {
             return Err(InputError(format!("{} must name at least one table", f.at("tables"))));
         }
-        let mut tables = Vec::with_capacity(table_names.len());
+        let mut tables = Vec::with_capacity(ALL_TABLES.len());
         for name in &table_names {
             let Some(kind) = TableKind::from_name(name) else {
                 return Err(InputError(format!("unknown table {name:?}")));
@@ -885,7 +885,7 @@ impl Input for QueryArgs {
             )));
         }
         let budget_tokens = usize::try_from(budget_raw)
-            .map_err(|_| InputError(format!("{} out of range: {budget_raw}", f.at("budget_tokens"))))?;
+            .map_err(|e| InputError(format!("{} out of range: {budget_raw}: {e}", f.at("budget_tokens"))))?;
         let limit_raw = f.int("limit", Some(DEFAULT_QUERY_LIMIT))?;
         if !(1..=MAX_QUERY_LIMIT).contains(&limit_raw) {
             return Err(InputError(format!(
@@ -894,7 +894,7 @@ impl Input for QueryArgs {
             )));
         }
         let limit = usize::try_from(limit_raw)
-            .map_err(|_| InputError(format!("{} out of range: {limit_raw}", f.at("limit"))))?;
+            .map_err(|e| InputError(format!("{} out of range: {limit_raw}: {e}", f.at("limit"))))?;
         let format_str = f.one_of("format", &QUERY_FORMATS, Some("tab"))?;
         let format = match format_str.as_str() {
             "tab" => QueryFormat::Tab,
@@ -959,12 +959,12 @@ impl Input for RefreshArgs {
             validate_id(single, &f.at("id"))?;
         }
         let ids_raw = f.strs("ids")?;
-        let mut ids = Vec::with_capacity(ids_raw.len());
+        let mut ids = Vec::new();
         let mut seen = BTreeSet::new();
-        for (idx, item) in ids_raw.iter().enumerate() {
-            validate_id(item, &format!("{}[{idx}]", f.at("ids")))?;
+        for (idx, item) in ids_raw.into_iter().enumerate() {
+            validate_id(&item, &format!("{}[{idx}]", f.at("ids")))?;
             if seen.insert(item.clone()) {
-                ids.push(item.clone());
+                ids.push(item);
             }
         }
         if id.is_some() && !ids.is_empty() {
@@ -1120,7 +1120,7 @@ fn dead_end_to_value(entry: &DeadEndEntry) -> Value {
 }
 
 fn baseline_to_value(entry: &BaselineEntry) -> Result<Value, String> {
-    let mut breakdown = Vec::with_capacity(entry.breakdown.len());
+    let mut breakdown = Vec::new();
     for item in &entry.breakdown {
         let mut item_fields = BTreeMap::new();
         item_fields.insert("component", json::text(&item.component));
@@ -1173,6 +1173,20 @@ enum DiskHash {
     Hash(String),
 }
 
+fn resolve_anchor(root: &Path, relative: &str) -> Result<Option<PathBuf>, String> {
+    let base = std::fs::canonicalize(root)
+        .map_err(|e| format!("resolving KB root '{}': {e}", root.display()))?;
+    let path = base.join(relative);
+    match std::fs::canonicalize(&path) {
+        Ok(full) if full.starts_with(&base) => Ok(Some(full)),
+        Ok(full) => Err(format!(
+            "anchor '{relative}' resolves to '{}' outside '{}'", full.display(), base.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("resolving anchor '{}': {e}", path.display())),
+    }
+}
+
 fn read_disk_hash_cached(
     root: &Path,
     rel_path: &str,
@@ -1181,13 +1195,18 @@ fn read_disk_hash_cached(
     if let Some(hit) = cache.get(rel_path) {
         return hit.clone();
     }
-    let full = root.join(rel_path);
+    let Some(full) = resolve_anchor(root, rel_path).unwrap_or_else(|e| fail(SCRIPT, &e)) else {
+        cache.insert(rel_path.to_owned(), DiskHash::Missing);
+        return DiskHash::Missing;
+    };
     let state = match std::fs::metadata(&full) {
         Ok(meta) if meta.is_file() => match std::fs::read(&full) {
             Ok(bytes) => DiskHash::Hash(sha256_hex(&bytes)),
-            Err(_) => DiskHash::Missing,
+            Err(e) => fail(SCRIPT, &format!("reading {}: {e}", full.display())),
         },
-        _ => DiskHash::Missing,
+        Ok(_) => DiskHash::Missing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskHash::Missing,
+        Err(e) => fail(SCRIPT, &format!("inspecting {}: {e}", full.display())),
     };
     cache.insert(rel_path.to_owned(), state.clone());
     state
@@ -1200,7 +1219,9 @@ fn compute_path_hashes(
     let mut hashes = BTreeMap::new();
     for rel in paths {
         let norm = normalize_rel_path(rel)?;
-        let full = root.join(&norm);
+        let full = resolve_anchor(root, &norm)?.ok_or_else(|| {
+            format!("anchored path '{norm}' does not exist under '{}'", root.display())
+        })?;
         let meta = std::fs::metadata(&full).map_err(|e| {
             format!(
                 "anchored path '{norm}' does not exist under '{}': {e}",
@@ -1275,20 +1296,7 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("invalid target path: {}", path.display()))?;
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp, content.as_bytes()) {
-        if std::fs::remove_file(&tmp).is_err() {}
-        return Err(format!("failed to write {}: {err}", tmp.display()));
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        if std::fs::remove_file(&tmp).is_err() {}
-        return Err(format!("failed to replace {}: {err}", path.display()));
-    }
-    Ok(())
+    atomic::write(path, content.as_bytes()).map_err(|err| format!("writing {}: {err}", path.display()))
 }
 
 struct LoadedTable<T> {
@@ -1303,10 +1311,10 @@ fn load_jsonl_table<T>(
     parse_entry: impl Fn(&Value) -> Result<T, InputError>,
     id_of: impl Fn(&T) -> &str,
 ) -> LoadedTable<T> {
-    if !path.exists() {
-        return LoadedTable { entries: Vec::new(), errors: Vec::new(), existed: false };
-    }
     let text = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LoadedTable { entries: Vec::new(), errors: Vec::new(), existed: false };
+        }
         Ok(t) => t,
         Err(err) => {
             return LoadedTable {
@@ -1351,8 +1359,7 @@ fn load_jsonl_table<T>(
         } else {
             seen_ids.insert(id.clone(), line_no);
         }
-        if let Some(ref prev) = prev_id
-            && id.as_str() < prev.as_str()
+        if let Some(prev) = prev_id.as_ref().filter(|prev| id.as_str() < prev.as_str())
         {
             errors.push(format!(
                 "{table_name}:{line_no}: unsorted id {id:?} appears after {prev:?}"
@@ -1417,7 +1424,7 @@ fn save_dead_ends(root: &Path, entries: &mut [DeadEndEntry]) -> Result<(), Strin
 
 fn save_baselines(root: &Path, entries: &mut [BaselineEntry]) -> Result<(), String> {
     entries.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut values = Vec::with_capacity(entries.len());
+    let mut values = Vec::new();
     for entry in entries.iter() {
         values.push(baseline_to_value(entry)?);
     }
@@ -1438,10 +1445,7 @@ fn normalize_query_path(raw: &str) -> String {
 }
 
 fn is_path_prefix(prefix: &str, full: &str) -> bool {
-    if prefix.is_empty() || full.len() <= prefix.len() {
-        return false;
-    }
-    full.starts_with(prefix) && full.as_bytes()[prefix.len()] == b'/'
+    !prefix.is_empty() && full.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalize_crate_key(raw: &str) -> String {
@@ -1465,30 +1469,26 @@ fn symbol_matches(query_sym_lower: &str, entry_sym: &str) -> bool {
 }
 
 fn push_camel_tokens(chunk: &str, out: &mut Vec<String>) {
-    let bytes = chunk.as_bytes();
-    let mut parts: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    for i in 1..bytes.len() {
-        let prev = bytes[i - 1];
-        let curr = bytes[i];
-        let next = bytes.get(i + 1).copied();
+    let mut chars = chunk.chars().peekable();
+    let Some(mut prev) = chars.next() else { return };
+    let mut part = String::new();
+    part.push(prev.to_ascii_lowercase());
+    let before = out.len();
+    while let Some(curr) = chars.next() {
         let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
             || (prev.is_ascii_digit() && curr.is_ascii_uppercase())
             || (prev.is_ascii_uppercase()
                 && curr.is_ascii_uppercase()
-                && next.is_some_and(|n| n.is_ascii_lowercase()));
+                && chars.peek().is_some_and(|n| n.is_ascii_lowercase()));
         if boundary {
-            parts.push(&chunk[start..i]);
-            start = i;
+            out.push(std::mem::take(&mut part));
         }
+        part.push(curr.to_ascii_lowercase());
+        prev = curr;
     }
-    parts.push(&chunk[start..]);
-    if parts.len() > 1 {
-        for part in &parts {
-            out.push(part.to_ascii_lowercase());
-        }
-        out.push(chunk.to_ascii_lowercase());
-    } else {
+    let split = out.len() != before;
+    out.push(part);
+    if split {
         out.push(chunk.to_ascii_lowercase());
     }
 }
@@ -1573,58 +1573,68 @@ fn entry_searchable_text(entry: &TableEntry) -> String {
 }
 
 struct Bm25Doc {
-    tf: BTreeMap<String, usize>,
-    len: usize,
+    tf: BTreeMap<String, f64>,
+    len: f64,
 }
 
 struct Bm25Corpus {
     docs: Vec<Bm25Doc>,
-    df: BTreeMap<String, usize>,
+    df: BTreeMap<String, f64>,
+    doc_count: f64,
     avgdl: f64,
 }
 
 impl Bm25Corpus {
-    fn build(entries: &[TableEntry]) -> Bm25Corpus {
-        let mut docs = Vec::with_capacity(entries.len());
-        let mut df: BTreeMap<String, usize> = BTreeMap::new();
-        let mut total_len = 0usize;
+    fn build(entries: &[TableEntry]) -> Result<Bm25Corpus, String> {
+        // Both frequency counts are bounded by the corpus totals. Stop before
+        // adding a unit would lose precision in the scoring representation.
+        const MAX_EXACT_COUNT: f64 = 9_007_199_254_740_992.0;
+        let mut docs = Vec::new();
+        let mut df = BTreeMap::new();
+        let mut doc_count = 0.0f64;
+        let mut total_len = 0.0f64;
         for entry in entries {
+            if doc_count == MAX_EXACT_COUNT {
+                return Err("BM25 document count exceeds exact range".to_owned());
+            }
+            doc_count += 1.0;
             let text = entry_searchable_text(entry);
-            let toks = tokenize_identifiers(&text);
-            let len = toks.len();
-            total_len += len;
-            let mut tf: BTreeMap<String, usize> = BTreeMap::new();
-            for tok in toks {
-                *tf.entry(tok).or_insert(0) += 1;
+            let mut len = 0.0;
+            let mut tf = BTreeMap::new();
+            for tok in tokenize_identifiers(&text) {
+                if total_len == MAX_EXACT_COUNT {
+                    return Err("BM25 token count exceeds exact range".to_owned());
+                }
+                total_len += 1.0;
+                len += 1.0;
+                *tf.entry(tok).or_insert(0.0) += 1.0;
             }
             for term in tf.keys() {
-                *df.entry(term.clone()).or_insert(0) += 1;
+                *df.entry(term.clone()).or_insert(0.0) += 1.0;
             }
             docs.push(Bm25Doc { tf, len });
         }
         let avgdl = if docs.is_empty() {
             1.0
         } else {
-            (total_len as f64 / docs.len() as f64).max(1.0)
+            (total_len / doc_count).max(1.0)
         };
-        Bm25Corpus { docs, df, avgdl }
+        Ok(Bm25Corpus { docs, df, doc_count, avgdl })
     }
 
-    fn score(&self, doc_idx: usize, query_terms: &[String]) -> f64 {
+    fn score(&self, doc: &Bm25Doc, query_terms: &[String]) -> f64 {
         if query_terms.is_empty() || self.docs.is_empty() {
             return 0.0;
         }
-        let doc = &self.docs[doc_idx];
-        let n = self.docs.len() as f64;
-        let dl = doc.len as f64;
+        let n = self.doc_count;
+        let dl = doc.len;
         let mut sum = 0.0f64;
         for term in query_terms {
-            let Some(&tf_raw) = doc.tf.get(term) else {
+            let Some(&tf) = doc.tf.get(term) else {
                 continue;
             };
-            let df_raw = self.df.get(term).copied().unwrap_or(0) as f64;
+            let df_raw = self.df.get(term).copied().unwrap_or(0.0);
             let idf = ((n - df_raw + 0.5) / (df_raw + 0.5) + 1.0).ln();
-            let tf = tf_raw as f64;
             let num = tf * (BM25_K1 + 1.0);
             let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / self.avgdl));
             sum += idf * (num / denom);
@@ -1671,7 +1681,7 @@ fn score_symbol_list(query_symbols: &[String], entry_symbols: &[String]) -> f64 
 
 fn score_entry(
     entry: &TableEntry,
-    doc_idx: usize,
+    doc: &Bm25Doc,
     corpus: &Bm25Corpus,
     query_paths: &[String],
     query_crates: &[String],
@@ -1700,7 +1710,7 @@ fn score_entry(
         }
     }
     if !query_tokens.is_empty() {
-        score += corpus.score(doc_idx, query_tokens);
+        score += corpus.score(doc, query_tokens);
     }
     score
 }
@@ -1723,7 +1733,7 @@ struct QueryResult {
 }
 
 fn approx_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
+    text.len() / 4 + usize::from(text.len() % 4 != 0)
 }
 
 fn sanitize_tsv_cell(s: &str) -> String {
@@ -1969,15 +1979,15 @@ fn run_query(args: &QueryArgs) -> Result<QueryResult, String> {
         || !query_symbols.is_empty()
         || !query_tokens.is_empty();
 
-    let corpus = Bm25Corpus::build(&candidates);
+    let corpus = Bm25Corpus::build(&candidates)?;
     let mut hash_cache: BTreeMap<String, DiskHash> = BTreeMap::new();
     let mut filtered_hits: Vec<QueryHit> = Vec::new();
 
-    for (idx, entry) in candidates.into_iter().enumerate() {
+    for (entry, doc) in candidates.into_iter().zip(&corpus.docs) {
         let base_score = if has_filters {
             score_entry(
                 &entry,
-                idx,
+                doc,
                 &corpus,
                 &query_paths,
                 &query_crates,
@@ -2028,8 +2038,9 @@ fn run_query(args: &QueryArgs) -> Result<QueryResult, String> {
     let mut truncated_by_budget = false;
     for hit in filtered_hits {
         let tok = estimate_hit_tokens(&hit, args.format);
-        if kept.is_empty() || used_tokens + tok <= args.budget_tokens {
-            used_tokens += tok;
+        let next = used_tokens.checked_add(tok).ok_or("query token count overflow")?;
+        if kept.is_empty() || next <= args.budget_tokens {
+            used_tokens = next;
             kept.push(hit);
         } else {
             truncated_by_budget = true;
@@ -2121,6 +2132,8 @@ fn render_query_json(result: &QueryResult) -> Result<String, String> {
 
 fn run_add(args: &AddArgs) -> Result<String, String> {
     let root = Path::new(&args.root);
+    std::fs::create_dir_all(root).map_err(|e| format!("creating {}: {e}", root.display()))?;
+    let _guard = lock::directory(root).map_err(|e| format!("locking {}: {e}", root.display()))?;
     let ws_crates = if root.join("Cargo.toml").is_file() {
         Some(load_workspace_crates(root)?)
     } else {
@@ -2213,13 +2226,13 @@ fn upsert_by_id<T>(
     id_of: impl Fn(&T) -> &str,
 ) -> Result<&'static str, String> {
     let target_id = id_of(&item).to_owned();
-    if let Some(pos) = entries.iter().position(|e| id_of(e) == target_id) {
+    if let Some(existing) = entries.iter_mut().find(|e| id_of(e) == target_id) {
         if !overwrite {
             return Err(format!(
                 "duplicate id {target_id:?} already exists in {table_name}.jsonl (pass \"overwrite\": true to replace)"
             ));
         }
-        entries[pos] = item;
+        *existing = item;
         Ok("updated")
     } else {
         entries.push(item);
@@ -2252,6 +2265,7 @@ fn resolve_refresh_date(explicit: Option<&str>) -> String {
 
 fn run_refresh(args: &RefreshArgs) -> Result<String, String> {
     let root = Path::new(&args.root);
+    let _guard = lock::directory(root).map_err(|e| format!("locking {}: {e}", root.display()))?;
     let target_ids: Vec<String> = match &args.id {
         Some(single) => vec![single.clone()],
         None => args.ids.clone(),
@@ -2291,17 +2305,17 @@ fn run_refresh(args: &RefreshArgs) -> Result<String, String> {
                 "facts/{target}: refresh produced empty path_hashes for non-host entry"
             ));
         }
-        total_hashes += refreshed_hashes.len();
+        total_hashes = total_hashes.checked_add(refreshed_hashes.len())
+            .ok_or("refresh path hash count overflow")?;
         entry.path_hashes = refreshed_hashes;
         entry.verified_commit = verified_commit.clone();
         entry.verified_date = verified_date.clone();
     }
 
     save_facts(root, &mut entries)?;
-    if target_ids.len() == 1 {
+    if let [target] = target_ids.as_slice() {
         Ok(format!(
-            "kb: refreshed facts/{} (path_hashes: {total_hashes}, verified: {verified_commit} {verified_date})\n",
-            target_ids[0]
+            "kb: refreshed facts/{target} (path_hashes: {total_hashes}, verified: {verified_commit} {verified_date})\n"
         ))
     } else {
         Ok(format!(
@@ -2318,7 +2332,7 @@ struct CheckReport {
     facts_bytes: u64,
     dead_ends_count: usize,
     baselines_count: usize,
-    stale_facts_count: usize,
+    stale_facts_count: u64,
     errors: Vec<String>,
     stale_warnings: Vec<String>,
 }
@@ -2329,7 +2343,7 @@ impl CheckReport {
             return false;
         }
         match args.effective_max_stale() {
-            Some(max_stale) => (self.stale_facts_count as u64) <= max_stale,
+            Some(max_stale) => self.stale_facts_count <= max_stale,
             None => true,
         }
     }
@@ -2351,8 +2365,7 @@ impl CheckReport {
         for warn in &self.stale_warnings {
             push_fmt_line(&mut out, format_args!("  stale: {warn}"));
         }
-        if let Some(max_stale) = args.effective_max_stale()
-            && (self.stale_facts_count as u64) > max_stale
+        if let Some(max_stale) = args.effective_max_stale().filter(|&max| self.stale_facts_count > max)
         {
             push_fmt_line(
                 &mut out,
@@ -2385,19 +2398,25 @@ fn run_check(args: &CheckArgs) -> CheckReport {
     }
 
     let facts_path = TableKind::Facts.path_under(root);
-    let facts_bytes = std::fs::metadata(&facts_path).map(|m| m.len()).unwrap_or(0);
+    let mut errors = Vec::new();
+    let facts_bytes = match std::fs::metadata(&facts_path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            errors.push(format!("inspecting '{}': {e}", facts_path.display()));
+            0
+        }
+    };
 
     let facts = load_facts(root);
     let dead_ends = load_dead_ends(root);
     let baselines = load_baselines(root);
 
-    let mut errors = Vec::new();
     errors.extend(facts.errors);
     errors.extend(dead_ends.errors);
     errors.extend(baselines.errors);
 
-    if let Some(max_bytes) = args.max_facts_bytes
-        && facts_bytes > max_bytes
+    if let Some(max_bytes) = args.max_facts_bytes.filter(|&max| facts_bytes > max)
     {
         errors.push(format!(
             "facts.jsonl is {facts_bytes} bytes, exceeding max_facts_bytes={max_bytes}"
@@ -2418,7 +2437,7 @@ fn run_check(args: &CheckArgs) -> CheckReport {
 
     let mut hash_cache = BTreeMap::new();
     let mut stale_warnings = Vec::new();
-    let mut stale_facts_count = 0usize;
+    let mut stale_facts_count = 0u64;
     for fact in &facts.entries {
         errors.extend(validate_fact_constraints(fact, ws_crates.as_ref()));
         let tags = fact_staleness_tags(root, fact, &mut hash_cache);
@@ -2486,6 +2505,7 @@ impl PruneReport {
 
 fn run_prune(args: &PruneArgs) -> Result<PruneReport, String> {
     let root = Path::new(&args.root);
+    let _guard = lock::directory(root).map_err(|e| format!("locking {}: {e}", root.display()))?;
     let loaded = load_facts_lenient(root);
     if !loaded.existed {
         return Err(format!(
@@ -2507,7 +2527,7 @@ fn run_prune(args: &PruneArgs) -> Result<PruneReport, String> {
 
     let before_count = loaded.entries.len();
     let mut hash_cache = BTreeMap::new();
-    let mut kept = Vec::with_capacity(before_count);
+    let mut kept = Vec::new();
     let mut dropped = Vec::new();
     let mut dropped_migrated = 0usize;
     let mut dropped_missing = 0usize;
@@ -2553,7 +2573,8 @@ fn run_prune(args: &PruneArgs) -> Result<PruneReport, String> {
             let removed = before_crates - fact.crates.len();
             if removed > 0 {
                 crates_cleaned_entries += 1;
-                crates_removed_count += removed;
+                crates_removed_count = crates_removed_count.checked_add(removed)
+                    .ok_or("prune removed crate count overflow")?;
             }
         }
         kept.push(fact);
@@ -2593,7 +2614,7 @@ fn write_stdout(text: &str) {
 fn write_stderr(text: &str) {
     use std::io::Write as _;
     let mut err = std::io::stderr().lock();
-    if err.write_all(text.as_bytes()).and_then(|()| err.flush()).is_err() {}
+    if err.write_all(text.as_bytes()).and_then(|()| err.flush()).is_err() { exit(1); }
 }
 
 // ---------------------------------------------------------------------------
@@ -2601,10 +2622,8 @@ fn write_stderr(text: &str) {
 // ---------------------------------------------------------------------------
 
 fn selftest_write(path: &Path, content: &str) {
-    if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
-    {
-        fail(SCRIPT, &format!("selftest create_dir_all {}: {err}", parent.display()));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap_or_else(|err| fail(SCRIPT, &format!("selftest create_dir_all {}: {err}", parent.display())));
     }
     if let Err(err) = std::fs::write(path, content.as_bytes()) {
         fail(SCRIPT, &format!("selftest write {}: {err}", path.display()));
@@ -2889,15 +2908,17 @@ fn selftest() {
     let facts_raw = std::fs::read_to_string(TableKind::Facts.path_under(root))
         .unwrap_or_else(|e| fail(SCRIPT, &format!("read facts.jsonl: {e}")));
     let fact_lines: Vec<&str> = facts_raw.lines().collect();
-    expect(SCRIPT, fact_lines.len() == 3, "facts.jsonl has 3 lines");
+    let [first, second, third] = fact_lines.as_slice() else {
+        fail(SCRIPT, "selftest expected three lines in facts.jsonl");
+    };
     expect(
         SCRIPT,
-        fact_lines[0].contains("\"id\":\"a-cli-entry\"")
-            && fact_lines[1].contains("\"id\":\"h-macos-apfs\"")
-            && fact_lines[2].contains("\"id\":\"z-lir-valfixup\""),
+        first.contains("\"id\":\"a-cli-entry\"")
+            && second.contains("\"id\":\"h-macos-apfs\"")
+            && third.contains("\"id\":\"z-lir-valfixup\""),
         "facts.jsonl is canonically sorted by id",
     );
-    expect(SCRIPT, fact_lines[0].starts_with("{\"crates\":"), "facts.jsonl writes sorted keys");
+    expect(SCRIPT, first.starts_with("{\"crates\":"), "facts.jsonl writes sorted keys");
 
     // Duplicate ID refused by default, overwrite works.
     expect(SCRIPT, run_add(&add_a).is_err(), "duplicate id refused when overwrite=false");
@@ -3087,8 +3108,7 @@ fn selftest() {
     let de_res = run_query(&q_de).unwrap_or_else(|e| fail(SCRIPT, &format!("query de: {e}")));
     expect(
         SCRIPT,
-        de_res.hits.len() == 1
-            && de_res.hits[0].stale.iter().any(|t| t.contains("[REVIEW: anchored file changed]")),
+        matches!(de_res.hits.as_slice(), [hit] if hit.stale.iter().any(|t| t.contains("[REVIEW: anchored file changed]"))),
         &format!("dead_end must surface [REVIEW: anchored file changed], got {:?}", de_res.hits),
     );
 
@@ -3134,7 +3154,7 @@ fn selftest() {
         .unwrap_or_else(|e| fail(SCRIPT, &format!("query stale on: {e}")));
     expect(
         SCRIPT,
-        res_stale_on.hits.len() == 1 && (res_stale_on.hits[0].score - 25.0).abs() < 0.01,
+        matches!(res_stale_on.hits.as_slice(), [hit] if (hit.score - 25.0).abs() < 0.01),
         &format!("stale fact score must be penalized x0.25 (25.0), got {:?}", res_stale_on.hits),
     );
 
@@ -3486,8 +3506,9 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }

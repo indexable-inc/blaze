@@ -8,11 +8,19 @@
 //! Note that these tokens, unlike the tokens we feed into the parser, do
 //! include info about comments and whitespace.
 
-#[allow(unsafe_code)]
+// Match the x86 and arm module gates in classify.rs. Scalar builds have no unsafe code.
+#[cfg_attr(
+    any(
+        all(target_arch = "x86_64", any(test, target_feature = "sse2")),
+        all(target_arch = "aarch64", any(test, target_feature = "neon"))
+    ),
+    expect(unsafe_code, reason = "feature-gated SIMD calls and unaligned loads of full chunks")
+)]
 mod classify;
 #[cfg(test)]
 mod differential;
 mod members;
+mod opaque;
 mod scan;
 
 /// The outline lexer's planted bugs, for the tests' controls.
@@ -32,7 +40,6 @@ use crate::unescape::{
 use crate::{
     Edition, Message,
     SyntaxKind::{self, *},
-    T,
 };
 
 /// The tokens of a text, the last an `EOF` of no length.
@@ -59,7 +66,7 @@ pub struct LexedStr<'a> {
     /// With [`LexedStr::new_hashed`], the [`blaze_phf::name_hash`] of each token
     /// [`LexedStr::has_name_hash`] is true of, in order: the worker's `u64` scratch.
     names: Option<Lent<Vec<u64>>>,
-    long: Vec<(u32, u32)>,
+    long: Vec<(usize, usize)>,
     error: Vec<LexError>,
 }
 
@@ -72,13 +79,29 @@ const KIND_BITS: u32 = 10;
 const KIND_MASK: u32 = (1 << KIND_BITS) - 1;
 const LONG: u32 = (1 << (32 - KIND_BITS)) - 1;
 const CHECKPOINT: usize = 16;
-const _: () = assert!((SyntaxKind::__LAST as u32) <= KIND_MASK, "a kind fits in KIND_BITS");
+const _: () = assert!(SyntaxKind::__LAST.bits() <= KIND_MASK, "a kind fits in KIND_BITS");
+
+/// Source lengths are checked before lexing. The low word encodes either
+/// a checkpoint or an inline token length.
+#[inline]
+fn offset(value: usize) -> u32 {
+    #[cfg(target_pointer_width = "16")]
+    {
+        let [a, b] = value.to_le_bytes();
+        u32::from_le_bytes([a, b, 0, 0])
+    }
+    #[cfg(not(target_pointer_width = "16"))]
+    {
+        let [a, b, c, d, ..] = value.to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
+    }
+}
 
 /// The messages are mostly fixed text: only an unterminated literal's, an unknown prefix's and
 /// a bad raw name's are formatted, so a valid token allocates nothing.
 struct LexError {
     msg: Message,
-    token: u32,
+    token: usize,
 }
 
 impl<'a> LexedStr<'a> {
@@ -156,7 +179,15 @@ impl<'a> LexedStr<'a> {
         const { assert!(FAST || !OUTLINE, "an outline lex reads the byte classes") };
         #[cfg(feature = "trace")]
         let _p = blaze_trace::info_span!(target: "blaze", "LexedStr::new").entered();
-        assert!(text.len() <= u32::MAX as usize, "a text of 4 GiB or more");
+        if !source_len_fits(text.len()) {
+            // The source end cannot fit in rustc_lexer offsets or checkpoints.
+            // Preserve the full text in one long error token without preallocating columns.
+            let mut conv = Converter::new(edition, "");
+            conv.res.text = text;
+            conv.error("Source exceeds the 32-bit lexer offset limit");
+            conv.push(ERROR, text.len());
+            return conv.finalize_with_eof();
+        }
         let mut conv = Converter::new(edition, text);
         if HASH {
             let mut names = scratch::lend_u64s();
@@ -164,16 +195,12 @@ impl<'a> LexedStr<'a> {
             names.reserve(text.len() / 9);
             conv.res.names = Some(names);
         }
-        if let Ok(script) = crate::frontmatter::ScriptSource::parse(text) {
-            if let Some(shebang) = script.shebang_span() {
-                conv.push(SHEBANG, shebang.end - shebang.start);
-            }
-            if script.frontmatter().is_some() {
-                conv.push(FRONTMATTER, script.content_span().start - conv.offset);
-            }
-        } else if let Some(shebang_len) = rustc_lexer::strip_shebang(text) {
-            // Leave error reporting to `rustc_lexer`
-            conv.push(SHEBANG, shebang_len);
+        let (shebang_end, content_start) = script_prefix(text);
+        if shebang_end != 0 {
+            conv.push(SHEBANG, shebang_end);
+        }
+        if content_start > shebang_end {
+            conv.push(FRONTMATTER, content_start - shebang_end);
         }
 
         if FAST {
@@ -188,34 +215,23 @@ impl<'a> LexedStr<'a> {
     }
 
     pub fn single_token(edition: Edition, text: &'a str) -> Option<(SyntaxKind, Option<String>)> {
-        if text.is_empty() {
+        if text.is_empty() || !source_len_fits(text.len()) || legacy_c_prefix(edition, text).is_some() {
             return None;
         }
 
         let mut conv = Converter::new(edition, text);
-        if conv.try_lex_regex_string() || conv.try_lex_f_string() {
-            return match conv.res.tokens.len() {
-                1 if conv.offset == text.len() => Some((
-                    conv.res.raw_kind(0),
-                    conv.res.error.pop().map(|it| it.msg.into_owned()),
-                )),
-                _ => None,
-            };
+        if !conv.try_lex_opaque() {
+            let token = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No).next()?;
+            if crate::wide(token.len) != text.len() {
+                return None;
+            }
+            conv.extend_token(&token.kind, text);
         }
-
-        let token = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No).next()?;
-        if token.len as usize != text.len() {
+        // Splitting a raw lifetime or guarded prefix leaves text.
+        if conv.res.tokens.len() != 1 || conv.offset != text.len() {
             return None;
         }
-
-        conv.extend_token(&token.kind, text);
-        match conv.res.tokens.len() {
-            // An edition's split (`c"x"`, `'r#a` before 2021, `#"x"` before 2024) leaves text.
-            1 if conv.offset == text.len() => {
-                Some((conv.res.raw_kind(0), conv.res.error.pop().map(|it| it.msg.into_owned())))
-            }
-            _ => None,
-        }
+        Some((conv.res.raw_kind(0), conv.res.error.pop().map(|it| it.msg.into_owned())))
     }
 
     pub fn as_str(&self) -> &str {
@@ -231,43 +247,43 @@ impl<'a> LexedStr<'a> {
     }
 
     pub fn kind(&self, i: usize) -> SyntaxKind {
-        assert!(i < self.len());
-        self.raw_kind(i)
+        if i < self.len() { self.raw_kind(i) } else { EOF }
     }
 
     pub fn text(&self, i: usize) -> &str {
-        self.range_text(i..i + 1)
+        self.range_text(i..i.saturating_add(1))
     }
 
     pub fn range_text(&self, r: ops::Range<usize>) -> &str {
-        assert!(r.start < r.end && r.end <= self.len());
+        if r.start >= r.end || r.end > self.len() {
+            return "";
+        }
         let lo = self.text_start(r.start);
         let hi = lo + (r.start..r.end).map(|i| self.raw_len(i)).sum::<usize>();
-        &self.text[lo..hi]
+        self.text.get(lo..hi).unwrap_or("")
     }
 
     // Naming is hard.
     pub fn text_range(&self, i: usize) -> ops::Range<usize> {
-        assert!(i < self.len());
         let lo = self.text_start(i);
-        lo..lo + self.raw_len(i)
+        lo..lo + self.text_len(i)
     }
     pub fn text_start(&self, i: usize) -> usize {
-        assert!(i <= self.len());
+        if i >= self.len() {
+            return self.text.len();
+        }
         let checkpoint = i / CHECKPOINT;
         let from = checkpoint * CHECKPOINT;
-        self.checkpoints[checkpoint] as usize + (from..i).map(|i| self.raw_len(i)).sum::<usize>()
+        crate::wide(self.checkpoints[checkpoint]) + (from..i).map(|i| self.raw_len(i)).sum::<usize>()
     }
     pub fn text_len(&self, i: usize) -> usize {
-        assert!(i < self.len());
-        self.raw_len(i)
+        if i < self.len() { self.raw_len(i) } else { 0 }
     }
 
     /// The length of token `i`, for walks that keep their own offset.
     #[inline]
     pub(crate) fn token_len(&self, i: usize) -> usize {
-        debug_assert!(i < self.len());
-        self.raw_len(i)
+        self.text_len(i)
     }
 
     /// Each token's kind and length, but the closing `EOF`, in order: one pass over the
@@ -276,61 +292,99 @@ impl<'a> LexedStr<'a> {
     pub(crate) fn kinds_and_lens(&self) -> impl Iterator<Item = (SyntaxKind, usize)> + '_ {
         self.tokens[..self.len()].iter().enumerate().map(|(i, &word)| {
             let len = word >> KIND_BITS;
-            let len = if len < LONG { len as usize } else { self.raw_len(i) };
-            (SyntaxKind::from((word & KIND_MASK) as u16), len)
+            let len = if len < LONG { crate::wide(len) } else { self.raw_len(i) };
+            (SyntaxKind::from(crate::low_u16(word & KIND_MASK)), len)
         })
     }
 
     #[inline]
     fn raw_kind(&self, i: usize) -> SyntaxKind {
-        SyntaxKind::from((self.tokens[i] & KIND_MASK) as u16)
+        SyntaxKind::from(crate::low_u16(self.tokens[i] & KIND_MASK))
     }
 
     #[inline]
     fn raw_len(&self, i: usize) -> usize {
         let len = self.tokens[i] >> KIND_BITS;
         if len < LONG {
-            return len as usize;
+            return crate::wide(len);
         }
-        let at = self
-            .long
-            .binary_search_by_key(&(i as u32), |&(token, _)| token)
-            .expect("a long token's length is in the side table");
-        self.long[at].1 as usize
+        // Both packers append the side entry whenever they emit LONG. A missing
+        // entry is an internal representation error, independent of token spelling.
+        let Ok(at) = self.long.binary_search_by_key(&i, |&(token, _)| token) else {
+            panic!("a long token's length is in the side table");
+        };
+        self.long[at].1
     }
 
     pub fn error(&self, i: usize) -> Option<&str> {
-        assert!(i < self.len());
-        let err = self.error.binary_search_by_key(&(i as u32), |i| i.token).ok()?;
-        Some(&*self.error[err].msg)
+        let Ok(err) = self.error.binary_search_by_key(&i, |i| i.token) else {
+            return None;
+        };
+        Some(&*self.error.get(err)?.msg)
     }
 
     pub fn errors(&self) -> impl Iterator<Item = (usize, &str)> + '_ {
-        self.error.iter().map(|it| (it.token as usize, &*it.msg))
+        self.error.iter().map(|it| (it.token, &*it.msg))
     }
 
     fn push(&mut self, kind: SyntaxKind, start: usize, len: usize) {
-        if let Some(names) = self.names.as_deref_mut()
-            && LexedStr::has_name_hash(kind)
-        {
+        if let Some(names) = self.names.as_deref_mut().filter(|_| LexedStr::has_name_hash(kind)) {
             // An identifier `scan::simple` did not lex: raw, non-ASCII, or split by an edition.
             let text = &self.text[start..start + len];
             let name = text.strip_prefix("r#").unwrap_or(text);
             names.push(blaze_phf::name_hash(name.as_bytes()));
         }
         let at = self.tokens.len();
-        if at.is_multiple_of(CHECKPOINT) {
-            self.checkpoints.push(start as u32);
+        if at % CHECKPOINT == 0 {
+            // lex_with bounds the source. An oversized error has only checkpoint zero.
+            self.checkpoints.push(offset(start));
         }
-        let kind = kind as u16 as u32;
-        match u32::try_from(len) {
-            Ok(len) if len < LONG => self.tokens.push(kind | (len << KIND_BITS)),
-            _ => {
-                self.tokens.push(kind | (LONG << KIND_BITS));
-                self.long.push((at as u32, len as u32));
-            }
+        let kind = kind.bits();
+        if len < crate::wide(LONG) {
+            self.tokens.push(kind | (offset(len) << KIND_BITS));
+        } else {
+            self.tokens.push(kind | (LONG << KIND_BITS));
+            self.long.push((at, len));
         }
     }
+}
+
+fn source_len_fits(len: usize) -> bool {
+    len <= crate::wide(u32::MAX)
+}
+
+/// The full lexer and the structural scan start Rust tokens at the same offset.
+/// On an invalid fence only the shebang is opaque, leaving the fence for recovery.
+pub(crate) fn script_prefix(text: &str) -> (usize, usize) {
+    match crate::frontmatter::ScriptSource::parse_prefix(text) {
+        Ok(script) => (script.shebang_span().map_or(0, |s| s.end), script.content_span().start),
+        Err(()) => {
+            let end = rustc_lexer::strip_shebang(text).unwrap_or(0);
+            (end, end)
+        }
+    }
+}
+
+/// Before 2021 only the identifier belongs to this token. Looking for a raw terminator
+/// before splitting would rescan the remaining file at every unterminated prefix.
+fn legacy_c_prefix(edition: Edition, text: &str) -> Option<usize> {
+    if edition.at_least_2021() {
+        return None;
+    }
+    if text.starts_with("c\"") {
+        Some(1)
+    } else if text.starts_with("cr\"") || text.starts_with("cr#") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn opaque_literal(edition: Edition, text: &str) -> Option<opaque::Literal> {
+    if !edition.at_least_2024() {
+        return None;
+    }
+    opaque::scan(text.as_bytes())
 }
 
 struct Converter<'a> {
@@ -393,7 +447,7 @@ impl<'a> Converter<'a> {
                         .then(|| scan::body_len(text, self.offset, classes));
                     match body {
                         Some(Some(len)) => self.push(LAZY_BODY, len),
-                        _ => self.push(T!['{'], 1),
+                        Some(None) | None => self.push(L_CURLY, 1),
                     }
                     continue;
                 }
@@ -416,189 +470,44 @@ impl<'a> Converter<'a> {
                     continue;
                 }
             }
-            if self.try_lex_regex_string() || self.try_lex_f_string() {
+            let rest = &text[self.offset..];
+            if let Some(len) = legacy_c_prefix(self.edition, rest) {
+                self.push(IDENT, len);
                 continue;
             }
-            let rest = &text[self.offset..];
-            let token = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No)
-                .next()
-                .expect("a token where text is left");
-            self.extend_token(&token.kind, &rest[..token.len as usize]);
-        }
-    }
-
-    /// Lexes a raw-by-default regex pattern literal (`re"..."` or `re#"..."#`) at `self.offset`
-    /// under Edition 2024+ (where `re"` is otherwise a reserved RFC 3101 prefix error).
-    ///
-    /// Plain `r"..."` raw strings, `re` identifiers, and editions before 2024 are untouched.
-    fn try_lex_regex_string(&mut self) -> bool {
-        if !self.edition.at_least_2024() {
-            return false;
-        }
-        let bytes = self.res.text.as_bytes();
-        let start = self.offset;
-        if bytes.get(start..start + 2) != Some(b"re") {
-            return false;
-        }
-        let mut p = start + 2;
-        while bytes.get(p) == Some(&b'#') {
-            p += 1;
-        }
-        if bytes.get(p) != Some(&b'"') {
-            return false;
-        }
-        let n_hashes = p - (start + 2);
-        let mut scan = p + 1;
-        while let Some(rel) = crate::line_break::find_byte(&bytes[scan..], b'"') {
-            scan += rel;
-            let close_end = scan + 1 + n_hashes;
-            if close_end <= bytes.len()
-                && bytes[scan + 1..close_end].iter().all(|&b| b == b'#')
-            {
-                let len = close_end - start;
-                if n_hashes > 255 {
-                    self.error("Invalid raw string literal");
-                } else if self.bare_cr(len) {
-                    self.error(err_to_msg(
-                        &EscapeError::BareCarriageReturnInRawString,
-                        Mode::RawStr,
-                    ));
-                }
-                self.push(REGEX_STRING, len);
-                return true;
+            if self.try_lex_opaque() {
+                continue;
             }
-            scan += 1;
-        }
-        let len = bytes.len() - start;
-        if n_hashes > 255 {
-            self.error("Invalid raw string literal");
-        } else {
-            self.error("Missing trailing `\"` symbol to terminate the regex string literal");
-        }
-        self.push(REGEX_STRING, len);
-        true
-    }
-
-    /// Lexes an expression-interpolated string literal (`f"..."`) at `self.offset` under Edition
-    /// 2021+ (where `f"` is otherwise an RFC 3101 reserved prefix error).
-    ///
-    /// Supports `{{`/`}}` literal brace escapes, standard string escapes (`\"`, `\\`, `\n`,
-    /// `\u{...}`), and nested `{ ... }` expressions (including nested quotes, char literals, and
-    /// `{ ... }` blocks inside interpolations). Plain `"..."` strings and `f` identifiers are
-    /// completely untouched.
-    fn try_lex_f_string(&mut self) -> bool {
-        if !self.edition.at_least_2021() {
-            return false;
-        }
-        let bytes = self.res.text.as_bytes();
-        let start = self.offset;
-        if bytes.get(start..start + 2) != Some(b"f\"") {
-            return false;
-        }
-        let mut scan = start + 2;
-        let mut brace_depth = 0usize;
-        while scan < bytes.len() {
-            let b = bytes[scan];
-            if brace_depth == 0 {
-                match b {
-                    b'\\' => {
-                        if bytes.get(scan + 1..scan + 3) == Some(b"u{") {
-                            // Keep `\u{...}` unicode escapes intact inside literal text.
-                            scan += 3;
-                            while scan < bytes.len() && bytes[scan] != b'}' && bytes[scan] != b'"' {
-                                scan += 1;
-                            }
-                            if bytes.get(scan) == Some(&b'}') {
-                                scan += 1;
-                            }
-                        } else {
-                            scan += if scan + 1 < bytes.len() { 2 } else { 1 };
-                        }
-                    }
-                    b'"' => {
-                        let len = scan + 1 - start;
-                        if self.bare_cr(len) {
-                            self.error(err_to_msg(
-                                &EscapeError::BareCarriageReturn,
-                                Mode::Str,
-                            ));
-                        }
-                        self.push(F_STRING, len);
-                        return true;
-                    }
-                    b'{' if bytes.get(scan + 1) == Some(&b'{') => {
-                        scan += 2;
-                    }
-                    b'}' if bytes.get(scan + 1) == Some(&b'}') => {
-                        scan += 2;
-                    }
-                    b'{' => {
-                        brace_depth = 1;
-                        scan += 1;
-                    }
-                    _ => {
-                        scan += 1;
-                    }
+            let token = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No).next();
+            match token {
+                Some(token) if token.len > 0 && rest.is_char_boundary(crate::wide(token.len)) => {
+                    self.extend_token(&token.kind, &rest[..crate::wide(token.len)]);
                 }
-            } else {
-                match b {
-                    b'"' => {
-                        // Nested string literal inside `{ ... }`: skip to its matching quote.
-                        scan += 1;
-                        while scan < bytes.len() {
-                            if bytes[scan] == b'\\' {
-                                scan += if scan + 1 < bytes.len() { 2 } else { 1 };
-                            } else if bytes[scan] == b'"' {
-                                scan += 1;
-                                break;
-                            } else {
-                                scan += 1;
-                            }
-                        }
-                    }
-                    b'\'' => {
-                        // Skip char literals like `'}'` or `'"'` or `'\''` without mistaking
-                        // lifetimes like `'a` for char literals.
-                        if bytes.get(scan + 1) == Some(&b'\\') {
-                            scan += 2;
-                            while scan < bytes.len() && bytes[scan] != b'\'' {
-                                if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-                                    scan += 2;
-                                } else {
-                                    scan += 1;
-                                }
-                            }
-                            if scan < bytes.len() {
-                                scan += 1;
-                            }
-                        } else if let Some(&ch) = bytes.get(scan + 1) {
-                            let ch_len = if ch < 0x80 { 1 } else { ch.leading_ones() as usize };
-                            if bytes.get(scan + 1 + ch_len) == Some(&b'\'') {
-                                scan += 2 + ch_len;
-                            } else {
-                                scan += 1;
-                            }
-                        } else {
-                            scan += 1;
-                        }
-                    }
-                    b'{' => {
-                        brace_depth += 1;
-                        scan += 1;
-                    }
-                    b'}' => {
-                        brace_depth -= 1;
-                        scan += 1;
-                    }
-                    _ => {
-                        scan += 1;
-                    }
+                Some(_) | None => {
+                    self.error("Lexer did not advance to a valid character boundary");
+                    self.push(ERROR, rest.len());
                 }
             }
         }
-        let len = bytes.len() - start;
-        self.error("Missing trailing `\"` symbol to terminate the interpolated string literal");
-        self.push(F_STRING, len);
+    }
+
+    fn try_lex_opaque(&mut self) -> bool {
+        use opaque::Error;
+
+        let Some(literal) = opaque_literal(self.edition, &self.res.text[self.offset..]) else {
+            return false;
+        };
+        match literal.error {
+            Some(Error::Unterminated) => {
+                self.error("Missing trailing `\"` symbol to terminate the regex string literal");
+            }
+            Some(Error::TooManyHashes) => self.error("Invalid raw string literal"),
+            None if self.bare_cr(literal.len) => {
+                self.error(err_to_msg(&EscapeError::BareCarriageReturnInRawString, Mode::RawStr));
+            }
+            None => {}
+        }
+        self.push(REGEX_STRING, literal.len);
         true
     }
 
@@ -616,7 +525,7 @@ impl<'a> Converter<'a> {
     fn error(&mut self, msg: impl Into<Message>) {
         let msg = msg.into();
         if !msg.is_empty() {
-            self.res.error.push(LexError { msg, token: self.res.tokens.len() as u32 });
+            self.res.error.push(LexError { msg, token: self.res.tokens.len() });
         }
     }
 
@@ -662,7 +571,8 @@ impl<'a> Converter<'a> {
                 // the language does; rustc_lexer's flags would call the CR an infostring
                 // (crate::line_break).
                 rustc_lexer::TokenKind::Frontmatter { .. } => {
-                    unreachable!("rustc_lexer lexes the parser's text with frontmatter not allowed")
+                    self.error("Unexpected frontmatter after the script prefix");
+                    ERROR
                 }
 
                 rustc_lexer::TokenKind::Whitespace => WHITESPACE,
@@ -705,24 +615,13 @@ impl<'a> Converter<'a> {
                     POUND
                 }
 
-                // Before 2021 `c"…"` is the identifier `c` and then the string, `cr#"…"#` the
-                // identifier `cr` and then `#"…"#`.
-                rustc_lexer::TokenKind::Literal {
-                    kind: rustc_lexer::LiteralKind::CStr { .. },
-                    ..
-                } if !self.edition.at_least_2021() => {
-                    token_text = &token_text[..1];
-                    IDENT
-                }
-                rustc_lexer::TokenKind::Literal {
-                    kind: rustc_lexer::LiteralKind::RawCStr { .. },
-                    ..
-                } if !self.edition.at_least_2021() => {
-                    token_text = &token_text[..2];
-                    IDENT
-                }
-                rustc_lexer::TokenKind::Literal { kind, .. } => {
-                    self.extend_literal(token_text.len(), kind);
+                rustc_lexer::TokenKind::Literal { kind, suffix_start } => {
+                    let Some(literal) = token_text.get(..crate::wide(*suffix_start)) else {
+                        self.error("Invalid literal suffix boundary");
+                        self.push(ERROR, token_text.len());
+                        return;
+                    };
+                    self.extend_literal(token_text.len(), kind, literal);
                     return;
                 }
 
@@ -757,33 +656,33 @@ impl<'a> Converter<'a> {
                     LIFETIME_IDENT
                 }
 
-                rustc_lexer::TokenKind::Semi => T![;],
-                rustc_lexer::TokenKind::Comma => T![,],
-                rustc_lexer::TokenKind::Dot => T![.],
-                rustc_lexer::TokenKind::OpenParen => T!['('],
-                rustc_lexer::TokenKind::CloseParen => T![')'],
-                rustc_lexer::TokenKind::OpenBrace => T!['{'],
-                rustc_lexer::TokenKind::CloseBrace => T!['}'],
-                rustc_lexer::TokenKind::OpenBracket => T!['['],
-                rustc_lexer::TokenKind::CloseBracket => T![']'],
-                rustc_lexer::TokenKind::At => T![@],
-                rustc_lexer::TokenKind::Pound => T![#],
-                rustc_lexer::TokenKind::Tilde => T![~],
-                rustc_lexer::TokenKind::Question => T![?],
-                rustc_lexer::TokenKind::Colon => T![:],
-                rustc_lexer::TokenKind::Dollar => T![$],
-                rustc_lexer::TokenKind::Eq => T![=],
-                rustc_lexer::TokenKind::Bang => T![!],
-                rustc_lexer::TokenKind::Lt => T![<],
-                rustc_lexer::TokenKind::Gt => T![>],
-                rustc_lexer::TokenKind::Minus => T![-],
-                rustc_lexer::TokenKind::And => T![&],
-                rustc_lexer::TokenKind::Or => T![|],
-                rustc_lexer::TokenKind::Plus => T![+],
-                rustc_lexer::TokenKind::Star => T![*],
-                rustc_lexer::TokenKind::Slash => T![/],
-                rustc_lexer::TokenKind::Caret => T![^],
-                rustc_lexer::TokenKind::Percent => T![%],
+                rustc_lexer::TokenKind::Semi => SEMICOLON,
+                rustc_lexer::TokenKind::Comma => COMMA,
+                rustc_lexer::TokenKind::Dot => DOT,
+                rustc_lexer::TokenKind::OpenParen => L_PAREN,
+                rustc_lexer::TokenKind::CloseParen => R_PAREN,
+                rustc_lexer::TokenKind::OpenBrace => L_CURLY,
+                rustc_lexer::TokenKind::CloseBrace => R_CURLY,
+                rustc_lexer::TokenKind::OpenBracket => L_BRACK,
+                rustc_lexer::TokenKind::CloseBracket => R_BRACK,
+                rustc_lexer::TokenKind::At => AT,
+                rustc_lexer::TokenKind::Pound => POUND,
+                rustc_lexer::TokenKind::Tilde => TILDE,
+                rustc_lexer::TokenKind::Question => QUESTION,
+                rustc_lexer::TokenKind::Colon => COLON,
+                rustc_lexer::TokenKind::Dollar => DOLLAR,
+                rustc_lexer::TokenKind::Eq => EQ,
+                rustc_lexer::TokenKind::Bang => BANG,
+                rustc_lexer::TokenKind::Lt => L_ANGLE,
+                rustc_lexer::TokenKind::Gt => R_ANGLE,
+                rustc_lexer::TokenKind::Minus => MINUS,
+                rustc_lexer::TokenKind::And => AMP,
+                rustc_lexer::TokenKind::Or => PIPE,
+                rustc_lexer::TokenKind::Plus => PLUS,
+                rustc_lexer::TokenKind::Star => STAR,
+                rustc_lexer::TokenKind::Slash => SLASH,
+                rustc_lexer::TokenKind::Caret => CARET,
+                rustc_lexer::TokenKind::Percent => PERCENT,
                 rustc_lexer::TokenKind::Unknown => ERROR,
                 rustc_lexer::TokenKind::UnknownPrefix if token_text == "builtin" => IDENT,
                 // The prefix is the identifier it spells, keyword or not, in every edition.
@@ -801,112 +700,139 @@ impl<'a> Converter<'a> {
         self.push(syntax_kind, token_text.len());
     }
 
-    /// A raw string's errors: an invalid opening, or a bare CR in it (its CR LFs are line
-    /// breaks, crate::line_break). The quotes and `#`s hold no CR, so the whole token is read.
-    fn raw_errors(&mut self, n_hashes: Option<u8>, len: usize) {
-        if n_hashes.is_none() {
+    /// The suffix may itself be Unicode, so validate only the delimited contents.
+    fn raw_errors(&mut self, n_hashes: Option<u8>, literal: &str, mode: Mode) {
+        let Some(hashes) = n_hashes else {
             self.error("Invalid raw string literal");
-        } else if self.bare_cr(len) {
-            self.error(err_to_msg(&EscapeError::BareCarriageReturnInRawString, Mode::RawStr));
+            return;
+        };
+        if mode == Mode::RawStr {
+            if self.bare_cr(literal.len()) {
+                self.error(err_to_msg(&EscapeError::BareCarriageReturnInRawString, mode));
+            }
+            return;
         }
+        let delimiter = 1 + usize::from(hashes);
+        let end = literal.len().saturating_sub(delimiter);
+        let Some(content) = literal.get(2 + delimiter..end) else {
+            self.error("Invalid raw string literal");
+            return;
+        };
+        crate::unescape::check_for_errors(content, mode, |_, error| {
+            self.error(err_to_msg(&error, mode));
+        });
     }
 
-    fn extend_literal(&mut self, len: usize, kind: &rustc_lexer::LiteralKind) {
-        let source: &'a str = self.res.text;
+    fn extend_literal(&mut self, len: usize, kind: &rustc_lexer::LiteralKind, literal: &str) {
+        let contents = |terminated: bool, start: usize| {
+            if terminated { literal.get(start..literal.len().saturating_sub(1)) } else { None }
+        };
         let no_end_quote = |this: &mut Self, c: char, kind: &str| {
             // alloc: the error path (an unterminated literal).
             this.error(format!("Missing trailing `{c}` symbol to terminate the {kind} literal"));
         };
 
         let syntax_kind = match *kind {
-            rustc_lexer::LiteralKind::Int { empty_int, base: _ } => {
-                if empty_int {
-                    self.error("Missing digits after the integer base prefix");
-                }
+            rustc_lexer::LiteralKind::Int { empty_int: true, .. } => {
+                self.error("Missing digits after the integer base prefix");
                 INT_NUMBER
             }
-            rustc_lexer::LiteralKind::Float { empty_exponent, base: _ } => {
-                if empty_exponent {
-                    self.error("Missing digits after the exponent symbol");
-                }
+            // A nondecimal float can have both an empty exponent and an
+            // unsupported base. Let the cooker report both in that case.
+            rustc_lexer::LiteralKind::Float {
+                base: rustc_lexer::Base::Decimal,
+                empty_exponent: true,
+            } => {
+                self.error("Missing digits after the exponent symbol");
                 FLOAT_NUMBER
             }
-            rustc_lexer::LiteralKind::Char { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '\'', "character");
+            rustc_lexer::LiteralKind::Int { .. } | rustc_lexer::LiteralKind::Float { .. } => {
+                // Tokenization accepts decimal digits even in binary and octal literals.
+                // Use the cooker's radix and float diagnostics, excluding the suffix.
+                let source = self.res.text;
+                let rest = &source[self.offset..];
+                let (Ok(bytes), Ok(suffix)) = (u32::try_from(len), u32::try_from(literal.len())) else {
+                    self.error("Literal exceeds the 32-bit lexer offset limit");
+                    self.push(ERROR, len);
+                    return;
+                };
+                if let Err(error) = crate::cook::cook_lexer_literal(
+                    rest, bytes, suffix, *kind, |error| self.error(error.message),
+                ) {
+                    self.error(error.message);
+                }
+                if matches!(kind, rustc_lexer::LiteralKind::Int { .. }) {
+                    INT_NUMBER
                 } else {
-                    let text = &source[self.offset + 1..][..len - 1];
-                    let text = &text[..text.rfind('\'').unwrap()];
+                    FLOAT_NUMBER
+                }
+            }
+            rustc_lexer::LiteralKind::Char { terminated } => {
+                if let Some(text) = contents(terminated, 1) {
                     if let Err(e) = unescape_char(text) {
                         self.error(err_to_msg(&e, Mode::Char));
                     }
+                } else {
+                    no_end_quote(self, '\'', "character");
                 }
                 CHAR
             }
             rustc_lexer::LiteralKind::Byte { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '\'', "byte");
-                } else {
-                    let text = &source[self.offset + 2..][..len - 2];
-                    let text = &text[..text.rfind('\'').unwrap()];
+                if let Some(text) = contents(terminated, 2) {
                     if let Err(e) = unescape_byte(text) {
                         self.error(err_to_msg(&e, Mode::Byte));
                     }
+                } else {
+                    no_end_quote(self, '\'', "byte");
                 }
                 BYTE
             }
             rustc_lexer::LiteralKind::Str { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '"', "string");
-                } else {
-                    let text = &source[self.offset + 1..][..len - 1];
-                    let text = &text[..text.rfind('"').unwrap()];
+                if let Some(text) = contents(terminated, 1) {
                     unescape_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::Str));
                         }
                     });
+                } else {
+                    no_end_quote(self, '"', "string");
                 }
                 STRING
             }
             rustc_lexer::LiteralKind::ByteStr { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '"', "byte string");
-                } else {
-                    let text = &source[self.offset + 2..][..len - 2];
-                    let text = &text[..text.rfind('"').unwrap()];
+                if let Some(text) = contents(terminated, 2) {
                     unescape_byte_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::ByteStr));
                         }
                     });
+                } else {
+                    no_end_quote(self, '"', "byte string");
                 }
                 BYTE_STRING
             }
             rustc_lexer::LiteralKind::CStr { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '"', "C string")
-                } else {
-                    let text = &source[self.offset + 2..][..len - 2];
-                    let text = &text[..text.rfind('"').unwrap()];
+                if let Some(text) = contents(terminated, 2) {
                     unescape_c_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::CStr));
                         }
                     });
+                } else {
+                    no_end_quote(self, '"', "C string")
                 }
                 C_STRING
             }
             rustc_lexer::LiteralKind::RawStr { n_hashes } => {
-                self.raw_errors(n_hashes, len);
+                self.raw_errors(n_hashes, literal, Mode::RawStr);
                 STRING
             }
             rustc_lexer::LiteralKind::RawByteStr { n_hashes } => {
-                self.raw_errors(n_hashes, len);
+                self.raw_errors(n_hashes, literal, Mode::RawByteStr);
                 BYTE_STRING
             }
             rustc_lexer::LiteralKind::RawCStr { n_hashes } => {
-                self.raw_errors(n_hashes, len);
+                self.raw_errors(n_hashes, literal, Mode::RawCStr);
                 C_STRING
             }
         };
@@ -978,12 +904,135 @@ fn err_to_msg(error: &EscapeError, mode: Mode) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn empty_exponent_does_not_hide_an_unsupported_float_base() {
+        for (literal, base) in [("0b1e+", "binary"), ("0o7e-f32", "octal"), ("0x1.0e", "hexadecimal")] {
+            let unsupported = format!("{base} float literal is not supported");
+            for lexed in [
+                LexedStr::new(Edition::CURRENT, literal),
+                LexedStr::new_outline(Edition::CURRENT, literal),
+            ] {
+                assert_eq!(lexed.kind(0), FLOAT_NUMBER);
+                assert_eq!(lexed.text(0), literal);
+                assert_eq!(
+                    lexed.errors().collect::<Vec<_>>(),
+                    [(0, "expected at least one digit in exponent"), (0, unsupported.as_str())],
+                    "{literal}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_fences_at_the_hash_limit_keep_partial_closes_in_the_token() {
+        for (prefix, kind) in [("r", STRING), ("br", BYTE_STRING), ("cr", C_STRING)] {
+            for count in [255, 256] {
+                let fence = "#".repeat(count);
+                let partial = format!("{prefix}{fence}\"body\"{}", "#".repeat(count - 1));
+                let closed = format!("{partial}more\"{fence}");
+                for (literal, invalid) in [(partial.as_str(), true), (closed.as_str(), count > 255)] {
+                    let lexed = LexedStr::new(Edition::CURRENT, literal);
+                    assert_eq!(lexed.len(), 1);
+                    assert_eq!(lexed.kind(0), kind);
+                    assert_eq!(lexed.text(0), literal);
+                    assert_eq!(lexed.error(0), invalid.then_some("Invalid raw string literal"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_and_numeric_errors_survive_fast_and_outline_lexing() {
+        for (literal, kind, message) in [
+            ("br#\"é\"#u8", BYTE_STRING, "non-ASCII character in raw byte string literal"),
+            ("cr##\"a\0b\"##", C_STRING, "null character in C string literal"),
+            ("0b10_2u8", INT_NUMBER, "invalid digit for a base 2 literal"),
+            ("0o78usize", INT_NUMBER, "invalid digit for a base 8 literal"),
+            ("0x1.0f32", FLOAT_NUMBER, "hexadecimal float literal is not supported"),
+            ("0o7e1", FLOAT_NUMBER, "octal float literal is not supported"),
+            ("0b1.0", FLOAT_NUMBER, "binary float literal is not supported"),
+        ] {
+            let edition = Edition::CURRENT;
+            assert_eq!(
+                LexedStr::single_token(edition, literal),
+                Some((kind, Some(message.to_owned()))),
+            );
+            let source = format!("fn a() {{ {literal}; }} fn b() {{}}");
+            for lexed in [LexedStr::new(edition, &source), LexedStr::new_outline(edition, &source)] {
+                let Some((index, error)) = lexed.errors().next() else {
+                    panic!("expected an invalid literal in {source}");
+                };
+                assert_eq!(error, message, "{source}");
+                assert_eq!(lexed.text(index), literal);
+                assert_eq!(lexed.kind(index), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn suffixes_and_line_continuation_warnings_do_not_invalidate_literals() {
+        for literal in [
+            "br#\"a\"#名", "cr\"é\"名", "0b1_0u8", "0o7u32", "0x1e1usize",
+            "\"a\\\n\nb\"", "b\"a\\\r\n\r\nb\"", "c\"a\\\n\u{a0}b\"",
+        ] {
+            let lexed = LexedStr::new(Edition::CURRENT, literal);
+            assert_eq!(lexed.len(), 1, "{literal}");
+            assert_eq!(lexed.error(0), None, "{literal}");
+            assert_eq!(LexedStr::single_token(Edition::CURRENT, literal), Some((lexed.kind(0), None)));
+        }
+    }
+
+    #[test]
+    fn f_prefix_is_an_identifier_before_an_ordinary_string() {
+        let text = r#"f"hello {名}""#;
+        for edition in [
+            Edition::Edition2015, Edition::Edition2018, Edition::Edition2021, Edition::Edition2024,
+        ] {
+            assert_eq!(LexedStr::single_token(edition, text), None);
+            for lexed in [LexedStr::new(edition, text), LexedStr::new_outline(edition, text)] {
+                assert_eq!(lexed.len(), 2);
+                assert_eq!(lexed.kind(0), IDENT);
+                assert_eq!(lexed.text(0), "f");
+                assert_eq!(lexed.error(0).is_some(), edition.at_least_2021());
+                assert_eq!(lexed.kind(1), STRING);
+                assert_eq!(lexed.text(1), r#""hello {名}""#);
+            }
+        }
+    }
+
+    #[test]
+    fn regex_literals_end_before_the_next_item_from_2024() {
+        for literal in [r#"re"[}]\d""#, r##"re#"["}]"#"##] {
+            assert_eq!(LexedStr::single_token(Edition::Edition2021, literal), None);
+            assert_eq!(
+                LexedStr::single_token(Edition::Edition2024, literal),
+                Some((REGEX_STRING, None)),
+            );
+            let source = format!("{literal} fn next() {{}}");
+            let lexed = LexedStr::new(Edition::Edition2024, &source);
+            assert_eq!(lexed.kind(0), REGEX_STRING, "{source}");
+            assert_eq!(lexed.text(0), literal, "{source}");
+            assert_eq!(lexed.error(0), None, "{source}");
+            assert_eq!(lexed.kind(2), FN_KW, "{source}");
+            assert_eq!(lexed.text(4), "next", "{source}");
+        }
+    }
+
+    #[test]
+    fn source_length_uses_byte_offsets() {
+        let max = crate::wide(u32::MAX);
+        assert!(source_len_fits(max));
+        if let Some(oversized) = max.checked_add(1) {
+            assert!(!source_len_fits(oversized));
+        }
+    }
+
     /// Every start, range and text found by arithmetic is the one found by walking the tokens,
     /// across checkpoints and for tokens longer than a packed length holds.
     #[test]
     fn packed_tokens_answer_as_a_walk() {
-        let long_string = format!("\"{}\"", "x".repeat(LONG as usize + 7));
-        let long_comment = format!("/*{}*/", "y".repeat(LONG as usize * 2));
+        let long_string = format!("\"{}\"", "x".repeat(crate::wide(LONG) + 7));
+        let long_comment = format!("/*{}*/", "y".repeat(crate::wide(LONG) * 2));
         let mut text = String::new();
         for i in 0..200 {
             text.push_str(&format!("fn f{i}(a: u32) -> u32 {{ a + {i} }} // {i}\n"));
@@ -1103,6 +1152,19 @@ mod tests {
                 );
                 assert_eq!(LexedStr::single_token(edition, "c\"x\""), None, "{edition:?}");
             }
+        }
+    }
+
+    #[test]
+    fn old_editions_split_raw_c_prefix_without_searching_for_a_terminator() {
+        let text = "cr#\"x\" ".repeat(1024);
+        for edition in [Edition::Edition2015, Edition::Edition2018] {
+            assert_eq!(legacy_c_prefix(edition, "cr#"), Some(2));
+            assert_eq!(LexedStr::single_token(edition, &text), None);
+            let lexed = LexedStr::new(edition, &text);
+            assert_eq!(lexed.len(), 4 * 1024);
+            assert_eq!(lexed.text(lexed.len() - 2), "\"x\"");
+            assert_eq!(lexed.errors().next(), None);
         }
     }
 
@@ -1229,13 +1291,13 @@ mod tests {
                         );
                     } else {
                         if was_joint {
-                            expected.was_joint();
+                            assert_eq!(expected.was_joint(), Ok(()));
                         }
                         expected.push(kind, edition);
                         if kind != FLOAT_NUMBER {
                             was_joint = true;
                         } else if !text.ends_with('.') {
-                            expected.was_joint();
+                            assert_eq!(expected.was_joint(), Ok(()));
                         } else {
                             was_joint = false;
                         }
@@ -1271,7 +1333,10 @@ mod tests {
                 let mut joiner = crate::Joiner::new();
                 lexed.each_input_token(edition, &mut joiner, |word, bytes, joins| {
                     if joins {
-                        *words.last_mut().expect("a token joins one given before it") |= crate::JOINT;
+                        let Some(previous) = words.last_mut() else {
+                            panic!("a token joins one given before it");
+                        };
+                        *previous |= crate::JOINT;
                     }
                     words.push(word);
                     ranges.push(bytes);

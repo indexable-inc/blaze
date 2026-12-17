@@ -1,15 +1,14 @@
 //! The query grammar: statements of [`crate::query`], parsed by
 //! the subset's [`Parser`] with its lexer in [`Grammar::Query`]. Expressions are the subset's,
 //! through the same precedence climbing; the forms only this grammar has (subqueries, `exists`,
-//! `filter`, `over`, `::`, `@table`, `is [not] distinct from`) come in through
+//! `filter`, `over`, `::`, `@table`) come in through
 //! [`Parser::query_operand`], which [`Parser::operand`] hands every operand to in this grammar.
 //!
 //! The words of this grammar that the subset does not reserve (`with`, `union`, `over`,
 //! `qualify`, `asof`, ..) are names to the lexer and words here, by text; [`CONTEXTUAL`] keeps
 //! them from being taken as an implicit alias.
 //!
-//! Nesting: a query inside a query opens a level of [`Parser::enter`], as an expression does, so
-//! the one bound on recursion covers both.
+//! Nested queries and expressions draw on the same recursion budget through [`Parser::enter`].
 
 #![blaze::sans_io]
 
@@ -18,9 +17,10 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use super::{
-    ADD, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError, SyntaxErrorKind, TEXT_MOST, cover, error,
+    ADD, MAX_DEPTH, MAX_STATEMENTS, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError,
+    SyntaxErrorKind, TEXT_MOST, cover, error,
 };
-use crate::ast::{CallArgs, CompareOp, ExprKind, Name, ResultColumn, Span, UnaryOp};
+use crate::ast::{CallArgs, ExprKind, Name, ResultColumn, Span, UnaryOp};
 use crate::lex::{Keyword, Lexer, Punct, Tok};
 use crate::query::{
     Aggregate, Analytic, Bound, Constraint, Core, Cte, Frame, FrameUnits, FromItem, GroupBy, Join,
@@ -73,6 +73,9 @@ pub fn parse_script<'s, A: Allocator + Copy>(
         if parser.at_end() {
             return Ok(statements);
         }
+        if statements.len() >= MAX_STATEMENTS {
+            return Err(error(SyntaxErrorKind::TooManyStatements, parser.tok.span));
+        }
         statements.push(parser.query_statement()?);
         if parser.eat_punct(Punct::Semicolon)?.is_none() && !parser.at_end() {
             return Err(parser.expected("`;` after the statement"));
@@ -104,7 +107,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         }
         let mut lex = Lexer::for_queries(text);
         let tok = lex.next_token()?;
-        Ok(Parser { text, lex, tok, alloc, depth: 0 })
+        Ok(Parser { text, lex, tok, alloc, depth: 0, boxed_depth: 0, clause_height: 0 })
     }
 
     // Words.
@@ -129,7 +132,15 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         match self.tok.tok {
             Tok::Quoted(_) => true,
             Tok::Ident(word) => !CONTEXTUAL.iter().any(|it| it.eq_ignore_ascii_case(word)),
-            _ => false,
+            Tok::Keyword(_)
+            | Tok::Param(_)
+            | Tok::Integer(_)
+            | Tok::Real(_)
+            | Tok::Text(_)
+            | Tok::Blob(_)
+            | Tok::Punct(_)
+            | Tok::At(_)
+            | Tok::End => false,
         }
     }
 
@@ -178,9 +189,9 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// `[with ..] body [order by ..] [limit ..] [offset ..]`.
     fn query(&mut self) -> Parsed<'s, Query<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
-        self.enter()?;
+        let outer = self.enter(2)?;
         let start = self.tok.span;
         let with = if self.eat_word("with")?.is_some() {
             let recursive = self.eat_word("recursive")?.is_some();
@@ -219,15 +230,28 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         };
         let limit = self.clause(Keyword::Limit)?;
         let offset = self.clause(Keyword::Offset)?;
-        self.leave();
+        self.depth = outer;
         Ok(Query { with, body, order_by, limit, offset, span: self.since(start) })
+    }
+
+    /// A join or set operation wraps both children. Parsing loops over these nodes,
+    /// but dropping the boxes recurses. Each loop isolates its subtree and merges
+    /// the maximum back into the parent so nested queries share the same bound.
+    fn wrap_children(&mut self, span: Span) -> Parsed<'s, ()> {
+        if self.boxed_depth >= MAX_DEPTH {
+            return Err(error(SyntaxErrorKind::NestedTooDeeply, span));
+        }
+        self.boxed_depth += 1;
+        Ok(())
     }
 
     /// Terms joined by `union`, `except` and `intersect`, left to right.
     fn set_expr(&mut self) -> Parsed<'s, SetExpr<'s, A>> {
+        let outer = core::mem::take(&mut self.boxed_depth);
         let mut left = self.set_term()?;
         // Every turn takes an operator and a term, so the text bounds the loop.
         loop {
+            let span = self.tok.span;
             let op = if self.eat_word("union")?.is_some() {
                 SetOp::Union
             } else if self.eat_word("except")?.is_some() {
@@ -235,6 +259,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             } else if self.eat_word("intersect")?.is_some() {
                 SetOp::Intersect
             } else {
+                self.boxed_depth = outer.max(self.boxed_depth);
                 return Ok(left);
             };
             let all = self.eat_word("all")?.is_some();
@@ -246,6 +271,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                 false
             };
             let right = self.set_term()?;
+            self.wrap_children(span)?;
             left = SetExpr::SetOp {
                 op,
                 all,
@@ -343,6 +369,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// A `from` item and the joins after it, left to right.
     fn join_tree(&mut self) -> Parsed<'s, FromItem<'s, A>> {
+        let outer = core::mem::take(&mut self.boxed_depth);
         let mut left = self.from_primary()?;
         // Every turn takes a join, so the text bounds the loop.
         loop {
@@ -376,6 +403,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                     JoinKind::Asof
                 }
             } else {
+                self.boxed_depth = outer.max(self.boxed_depth);
                 return Ok(left);
             };
             let right = self.from_primary()?;
@@ -397,6 +425,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             } else {
                 return Err(self.expected("`on` or `using` and the join's condition"));
             };
+            self.wrap_children(span)?;
             let join = Join { kind, left, right, constraint, span };
             left = FromItem::Join(Box::new_in(join, self.alloc));
         }
@@ -461,6 +490,15 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     // Expressions.
 
+    /// Expressions reached through query clauses still lie below the enclosing
+    /// analytic node. Isolate them from sibling clauses when computing its height.
+    fn expression_query(&mut self) -> Parsed<'s, (Query<'s, A>, u32)> {
+        let outer = core::mem::take(&mut self.clause_height);
+        let query = self.query()?;
+        let below = core::mem::replace(&mut self.clause_height, outer);
+        Ok((query, below))
+    }
+
     fn analytic(
         &self,
         analytic: Analytic<'s, A>,
@@ -473,7 +511,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// An operand in the query grammar: the subset's, the forms only this grammar has, and
     /// any number of `::type` after a primary.
     pub(super) fn query_operand(&mut self, min: u8) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let start = self.tok.span;
         if self.at_keyword(Keyword::Not) && min <= NOT {
@@ -488,9 +526,9 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         }
         let mut primary = if self.query_ahead()? {
             self.bump()?;
-            let query = self.query()?;
+            let (query, below) = self.expression_query()?;
             let close = self.expect_punct(Punct::RParen, "`)` to close the subquery")?;
-            self.analytic(Analytic::Subquery(query), cover(start, close), 0)?
+            self.analytic(Analytic::Subquery(query), cover(start, close), below)?
         } else if self.at_punct(Punct::LParen) {
             self.bump()?;
             let mut inner = self.expr_at(OR)?;
@@ -503,9 +541,9 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                 return Err(self.expected("`(` and a query after `exists`"));
             }
             self.bump()?;
-            let query = self.query()?;
+            let (query, below) = self.expression_query()?;
             let close = self.expect_punct(Punct::RParen, "`)` to close the `exists` query")?;
-            self.analytic(Analytic::Exists(query), cover(start, close), 0)?
+            self.analytic(Analytic::Exists(query), cover(start, close), below)?
         } else if self.at_keyword(Keyword::Case) {
             self.case()?
         } else if self.at_keyword(Keyword::Cast) {
@@ -566,7 +604,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// A call's arguments after its `(`, then an inner `order by`, `filter (where ..)` and
     /// `over (..)`. Without any of the three it is the subset's [`ExprKind::Call`].
     fn query_call(&mut self, function: Name<'s>) -> Parsed<'s, Node<'s, A>> {
-        let mut below = 0;
+        let outer = core::mem::take(&mut self.clause_height);
         let args = if self.eat_punct(Punct::Star)?.is_some() {
             CallArgs::Star
         } else {
@@ -574,9 +612,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             let mut args = Vec::new_in(self.alloc);
             if distinct || !self.at_punct(Punct::RParen) {
                 loop {
-                    let arg = self.expr_at(OR)?;
-                    below = below.max(arg.height);
-                    args.push(*arg.expr);
+                    args.push(self.top()?);
                     if self.eat_punct(Punct::Comma)?.is_none() {
                         break;
                     }
@@ -613,6 +649,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             None
         };
         let span = cover(function.span, close);
+        let below = core::mem::replace(&mut self.clause_height, outer);
         if order_by.is_empty() && filter.is_none() && over.is_none() {
             return self.node(ExprKind::Call { function, args }, span, below);
         }
@@ -675,25 +712,12 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             self.expect_word("row", "`row` after `current`")?;
             return Ok(Bound::CurrentRow);
         }
-        let offset = *self.expr_at(ADD)?.expr;
+        let offset = self.clause_expr(ADD)?;
         if self.eat_word("preceding")?.is_some() {
             return Ok(Bound::Preceding(offset));
         }
         self.expect_word("following", "`preceding` or `following` after a frame offset")?;
         Ok(Bound::Following(offset))
-    }
-
-    /// `left is [not] distinct from right`, from `distinct`; `not_` says whether `not` came
-    /// before it. `is not distinct from` is the subset's `is`, `is distinct from` its `is not`.
-    pub(super) fn distinct_from(
-        &mut self,
-        left: Node<'s, A>,
-        not_: bool,
-    ) -> Parsed<'s, Node<'s, A>> {
-        self.expect_keyword(Keyword::Distinct, "`distinct`")?;
-        self.expect_keyword(Keyword::From, "`from` after `is distinct`")?;
-        let right = self.expr_at(ADD)?;
-        self.compare(if not_ { CompareOp::Is } else { CompareOp::IsNot }, left, right)
     }
 
     /// `left [not] in (query)`, from the `(`.
@@ -703,10 +727,10 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         negated: bool,
     ) -> Parsed<'s, Node<'s, A>> {
         self.bump()?;
-        let query = self.query()?;
+        let (query, below) = self.expression_query()?;
         let close = self.expect_punct(Punct::RParen, "`)` to close the `in` query")?;
         let span = cover(left.expr.span, close);
-        let height = left.height;
+        let height = left.height.max(below);
         let analytic = Analytic::InQuery { operand: *left.expr, query, negated };
         self.analytic(analytic, span, height)
     }

@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// State directory: $HARNESS_HOME or ~/.harness.
+/// State directory: $HARNESS_HOME or ~/.harness. If even the user's account
+/// has no home, fail filesystem operations instead of writing into the cwd.
 pub fn home() -> PathBuf {
     std::env::var_os("HARNESS_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME is unset")).join(".harness"))
+        .unwrap_or_else(|| std::env::home_dir().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("/dev/null")).join(".harness"))
 }
 pub fn sock() -> PathBuf { home().join("harnessd.sock") }
 pub fn log() -> PathBuf { home().join("daemon.log") }

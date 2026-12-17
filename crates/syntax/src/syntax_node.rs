@@ -28,6 +28,12 @@ impl Language for RustLanguage {
 
 pub type SyntaxNode = syntax_tree::SyntaxNode<RustLanguage>;
 pub type SyntaxToken = syntax_tree::SyntaxToken<RustLanguage>;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<SyntaxNode>() == 16);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<SyntaxToken>() == 16);
+
 pub type SyntaxElement = syntax_tree::SyntaxElement<RustLanguage>;
 pub type SyntaxNodeChildren = syntax_tree::SyntaxNodeChildren<RustLanguage>;
 pub type SyntaxElementChildren = syntax_tree::SyntaxElementChildren<RustLanguage>;
@@ -82,9 +88,10 @@ impl SyntaxTreeBuilder {
         mut self,
         edition: parser::Edition,
         extensions: parser::Extensions,
+        verification: parser::VerificationEnabled,
     ) -> (FlatTree, Vec<SyntaxError>) {
         if self.lazy {
-            let data = crate::parsing::lazy_data(edition, extensions);
+            let data = crate::parsing::lazy_data(edition, extensions, verification);
             self.inner.expand_with(crate::parsing::expand_lazy, data);
         }
         (self.inner.finish(), self.errors)
@@ -100,13 +107,12 @@ impl SyntaxTreeBuilder {
     }
 
     fn finish_as<T>(self) -> Parse<T> {
-        let (tree, errors) = self.finish_raw(parser::Edition::CURRENT, parser::Extensions::NONE);
+        let (tree, errors) = self.finish_raw(
+            parser::Edition::CURRENT,
+            parser::Extensions::NONE,
+            parser::VerificationEnabled::Disabled,
+        );
         let tree = Tree(Arc::new(tree)); // alloc: the tree's one shared box, once per parse
-        // Disable block validation, see https://github.com/rust-lang/rust-analyzer/pull/10357
-        #[allow(clippy::overly_complex_bool_expr)]
-        if cfg!(debug_assertions) && false {
-            crate::validation::validate_block_structure(crate::view::Node::root(tree.flat()));
-        }
         Parse::new(tree, errors)
     }
 

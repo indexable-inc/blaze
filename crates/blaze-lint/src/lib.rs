@@ -42,14 +42,12 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+#![expect(internal_features, reason = "read repr integer tags with the safe discriminant_value intrinsic")]
+#![feature(core_intrinsics)]
 #![feature(allocator_api, variant_count, register_tool, custom_inner_attributes)]
 // `#![blaze::spelling_table = ".."]` on rules/path_by_spelling.rs: the module rules' file marks.
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
-
-// The tests' own collections and `format!` are Rust's `alloc`.
-#[cfg(test)]
-extern crate alloc;
 
 mod allowed;
 mod autofix;
@@ -57,17 +55,44 @@ pub mod complexity_lint;
 pub mod dup;
 mod engine;
 mod fix;
+mod large_result;
 mod linear_in_loop;
 mod loop_tokens;
 mod marks;
 mod message;
 pub mod pgo;
 mod redundant_auto_derive;
-mod rules;
+// Compose both token streams at the crate boundary so source and ZIR use
+// the same walk, candidate filtering and scratch buffers.
+#[path = "."]
+mod dispatch {
+    pub(crate) mod rules;
+}
+mod rules {
+    pub use crate::dispatch::rules::{FileMarks, TEMPLATE_BASE, kind_of};
+    pub(crate) use crate::dispatch::rules::{
+        BOUND_ROOT, HOST_GLUE, INHERITED_LOCAL_TRUST, Kind, MODULES, Module, SPELLING_TABLE, Sink,
+        View, WIRE_CODEC_IMPL, WrapperLocals, ad_hoc_const_or_safe_prefix, alloc_in_loop, by_template,
+        capability_shadowed, clone_in_loop, collect_then_iter, compile_in_loop, core_assert_eq,
+        decl_ident, discarded_error, edition_token, edition_unit, find_fn_parts, find_loop_body_open,
+        fmt_idiom, fn_has_gpu_attr,
+        freestanding_bound, func_scan, host_target_fact, incomplete_key_hash_destructure,
+        indexed_slice_loop, inherited_safety, item_terminator, lossy_io_in_digest, lossy_map_err,
+        macro_input_end, module, nested_item_end, no_expect_many_args, parallel_buckets, parallel_maps,
+        path_by_spelling, path_end, pointer_chasing_collection, prefer_bstd_battery,
+        prefer_expect_over_allow, query_option, scope_track, shared_lock, show, silent_store_error_drop,
+        string_dispatch, swallowed_error_cause, thread_bound_cache, unchecked_slice_copy_cast,
+        zip_truncating,
+    };
+    #[cfg(test)]
+    pub(crate) use crate::dispatch::rules::tests;
+    pub(crate) use crate::large_result::{Stream, record_cost};
+}
 pub mod scan;
 mod sequences;
 mod units;
 mod variants;
+
 mod wave1;
 mod wave2;
 
@@ -93,7 +118,7 @@ pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
 pub use marks::{CrateMarks, LevelSet, LintLevels, MarksKey, OwnHeads, RootMarks};
 pub use message::show_message;
-pub use rules::prefer_bstd_battery::{module_battery_bound, module_battery_bound_zir, top_level_battery_bound};
+pub use rules::prefer_bstd_battery::{ModuleBindings, module_bindings, module_bindings_zir, top_level_battery_bound};
 pub use rules::{FileMarks, TEMPLATE_BASE, kind_of};
 pub use units::{ChildHoles, HOLE_MARK, HOLE_MARK_LEN, OwnUnit, UnitLinted, UnitPlan, Units, holes_in, own_place, own_text, real_place, real_range};
 pub use variants::{Geometry, Variants, VariantsView};
@@ -112,20 +137,20 @@ impl Span {
         Span { start, end }
     }
 
-    /// The text of `self` in `text`, which it is a range of.
+    /// The selected text, empty for reversed, out-of-bounds or non-UTF-8 boundaries.
     #[inline]
     pub fn of<'t>(self, text: &'t str) -> &'t str {
-        &text[self.start as usize..self.end as usize]
+        text.get(index(self.start)..index(self.end)).unwrap_or("")
     }
 
     #[inline]
     pub const fn len(self) -> u32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     #[inline]
     pub const fn is_empty(self) -> bool {
-        self.start == self.end
+        self.start >= self.end
     }
 }
 
@@ -136,20 +161,42 @@ pub struct Run {
     pub to: u32,
 }
 
+// Zero-extend little-endian fields in const contexts without const trait conversions.
+#[inline]
+const fn zero_extend<const N: usize, const M: usize>(bytes: [u8; N]) -> [u8; M] {
+    const { assert!(N <= M) };
+    let mut out = [0; M];
+    out.split_at_mut(N).0.copy_from_slice(&bytes);
+    out
+}
+
+// Source offsets fit every supported target's pointer width. Keep the
+// reverse operation explicit for the low word of a wire-format length.
+#[inline]
+const fn index(offset: u32) -> usize {
+    usize::from_le_bytes(zero_extend(offset.to_le_bytes()))
+}
+
+#[inline]
+const fn low_u32(value: usize) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
 impl Run {
     #[inline]
     pub const fn len(self) -> usize {
-        (self.to - self.from) as usize
+        index(self.to.saturating_sub(self.from))
     }
 
     #[inline]
     pub const fn is_empty(self) -> bool {
-        self.from == self.to
+        self.from >= self.to
     }
 
     #[inline]
     fn range(self) -> core::ops::Range<usize> {
-        self.from as usize..self.to as usize
+        index(self.from)..index(self.to)
     }
 }
 
@@ -275,7 +322,7 @@ pub enum Rule {
     /// The lint `blaze::proc_macro_derive`.
     ProcMacroDef = 33,
     /// Double heap indirection via `Arc<Vec<...>>` or `Arc<String>` in type syntax where
-    /// `blaze_own::ThinArc` / `blaze_own::ThinStr` gives a single 8-byte thin pointer and a single
+    /// `bstd::cap::ThinArcSlice` / `bstd::cap::ThinStr` gives a single thin pointer and a single
     /// allocation. The lint `blaze::double_indirection_arc`.
     DoubleIndirectionArc = 34,
     /// Raw `"sandbox-exec"` or `"/usr/bin/sandbox-exec"` process spawn outside
@@ -322,8 +369,7 @@ pub enum Rule {
     /// The lint `blaze::unused_mut`.
     UnusedMut = 44,
     /// Calling `.leak()` / `Box::leak` / `Vec::leak` outside process-root initialization: bump
-    /// arenas should use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()` (backed
-    /// by `BumpAlloc`), and intentional long-lived arena allocations should use
+    /// arenas should use `DropWith<Alloc<'_>>` or `frame.alloc_str()`, and long-lived arena allocations can use
     /// `blaze_own::ArenaBase`/`Ref32` or `const`.
     /// The lint `blaze::heap_leak`.
     HeapLeak = 45,
@@ -406,8 +452,8 @@ pub enum Rule {
     /// `blaze::string_dispatch`, rules/string_dispatch.rs.
     StringDispatch = 64,
     /// Non-test struct or `fn` parameter list holding/taking `>= 3` map/set fields/params
-    /// (`ByHash`, `HashMap`, `BTreeMap`, `UnmanagedMap`, `FrameMap`, `HashSet`, `UnmanagedSet`,
-    /// `FrameSet`) sharing the exact same normalized key type: `blaze::parallel_same_key_maps`,
+    /// (`Map`, `Set`, `BTreeMap`, `HashMap`, `HashSet`) sharing the exact same normalized key type:
+    /// `blaze::parallel_same_key_maps`,
     /// rules/parallel_maps.rs.
     ParallelSameKeyMaps = 65,
     /// Non-test struct holding `>= 3` vector fields (`Vec`, `SVec`) with the exact same
@@ -461,7 +507,7 @@ pub enum Rule {
     /// Temporary `.collect()` immediately followed by `.into_iter()` / `.iter()` / `.iter_mut()`:
     /// `blaze::collect_then_iter`, rules/collect_then_iter.rs.
     CollectThenIter = 78,
-    /// Third-party crates.io imports and qualified paths covered by audited first-party `bstd::*`
+    /// Third-party crates.io imports and qualified paths covered by audited first-party `bstd`
     /// batteries (`blaze_lint_defs::batteries`): `blaze::prefer_bstd_battery`,
     /// rules/prefer_bstd_battery.rs.
     PreferBstdBattery = 79,
@@ -519,7 +565,7 @@ pub enum Rule {
     /// `blaze::manual_any_all_find`, rules/manual_any_all_find.rs.
     ManualAnyAllFind = 92,
     /// Imperative map/filter-push loops (`let mut out = Vec::new(); for x in xs { ... out.push(...); }`)
-    /// where `.iter().filter(...).map(...).collect_in(...)` belongs:
+    /// where `out.extend_from_iter(iter.filter_map(...))` under `using alloc: Alloc<'_>` belongs:
     /// `blaze::manual_map_filter_push`, rules/manual_map_filter_push.rs.
     ManualMapFilterPush = 93,
     /// Imperative scalar/monoid accumulator loops (excluding floats handled by `sequential_float_accum`)
@@ -542,9 +588,8 @@ pub enum Rule {
     /// first-party code (deny-by-default): `blaze::prefer_expect_over_allow`,
     /// rules/prefer_expect_over_allow.rs.
     PreferExpectOverAllow = 98,
-    /// Wildcard arms in IR matches: `blaze::wildcard_in_ir_match`,
-    /// rules/wildcard_in_ir_match.rs.
-    WildcardInIrMatch = 99,
+    /// Catch-all arms in matches on enums that can be exhaustively named, checked by typeck.
+    WildcardEnumMatch = 99,
     /// Error conversions that discard the cause: `blaze::swallowed_error_cause`,
     /// rules/swallowed_error_cause.rs.
     SwallowedErrorCause = 100,
@@ -581,9 +626,72 @@ pub enum Rule {
     SilentStoreErrorDrop = 113,
     /// Rest pattern hides fields from a cache-key digest.
     IncompleteKeyHashDestructure = 114,
-    /// A discarded underscore-prefixed `map_err` binding. When both rules run,
-    /// `SwallowedErrorCause` retains its existing bare-parameter diagnostics.
-    LossyMapErr = 115,
+    /// The existing function-like procedural macro lint, distinct from derive.
+    ProcMacroFnLike = 115,
+    /// An eager error constructor passed to `Option::ok_or`.
+    EagerOkOrConstruct = 116,
+    /// A large payload, multiple inline errors, or an inline cause of unknown size.
+    LargeResultErr = 117,
+    /// A budget check breaks out of a search that then reports success.
+    FailOpenBudgetBreak = 118,
+    /// A fallible operation can bypass restoration of a boolean field.
+    BoolStateAcrossTry = 119,
+    /// A digest computation can silently omit directory entries.
+    LossyIoInDigest = 120,
+    /// A loop performs a linear search via UFCS or a visible helper.
+    NestedLinearScan = 121,
+    /// Alignment rounding can overflow before the low bits are cleared.
+    UncheckedAlignRound = 122,
+    /// A caller constructs a brand outside the generative scope.
+    BrandedAllocNew = 123,
+    /// Reinterpreting bytes as a slice needs more than a Copy bound.
+    UncheckedSliceCopyCast = 124,
+    /// Removing a symbol prefix without checking the object format.
+    UncheckedSymbolUnderscoreStrip = 125,
+    /// A transmute gives borrowed storage a static lifetime.
+    TransmuteLifetimeExtend = 126,
+    /// A sort comparator assumes partial comparisons always succeed.
+    UncheckedNanPartialCmpSort = 127,
+    /// Unbounded allocation from a decoded count.
+    UnboundedWithCapacity = 128,
+    /// Calls unavailable in the Stage-0 standard library.
+    Stage0UnsupportedStd = 129,
+    /// Code generation depends on hash table iteration order.
+    UnorderedMapIterInCodegen = 130,
+    /// Calls to `unwrap`, `expect`, `unwrap_err` or `expect_err` in Blaze editions, including tests.
+    UnwrapExpectInProd = 131,
+    /// A production index or slice without a bounds proof in a Blaze edition.
+    UncheckedIndexInProd = 132,
+    /// An unsafe block or declaration without an explicit opt-in in a Blaze edition.
+    ForbidUnsafeByDefault = 133,
+    /// Declarative or procedural macro definition in a Blaze edition that denies macros.
+    NoMacrosInBlazeEdition = 134,
+    /// Discarded wildcard or unused underscore binding in a production error conversion.
+    LossyMapErr = 135,
+    /// A wildcard binding discards a fallible operation in production.
+    IgnoredFallibleResult = 136,
+    /// A standalone, syntactically non-unit value in Blaze production code.
+    UnusedNonUnitReturn = 137,
+    /// A legacy blaze-own container referenced outside its defining crate in a Blaze edition.
+    LegacyVecInBlazeEdition = 138,
+    /// A wildcard import hides which names enter scope.
+    GlobImport = 139,
+    /// An effect attribute or bang clause predating slash effect rows.
+    LegacyEffectAttr = 140,
+    /// Inferred variants, Elvis expressions and prefixed format strings.
+    ReversedSyntaxSugar = 141,
+    /// Positional arguments for adjacent parameters of the same type.
+    AmbiguousPositionalArgs = 142,
+    /// Potentially overflowing arithmetic on size and offset values in production.
+    UncheckedIntArith = 143,
+    /// A manual guard or allocator-carrying container wrapper.
+    LegacyContainerWrapper = 144,
+    /// Rust async syntax in a Blaze edition.
+    AsyncAwaitInEdition = 145,
+    /// A law declaration or a specification function using legacy proof syntax.
+    LegacyProofSyntax = 146,
+    /// A constructor or type name encoding compile-time evaluation or safety.
+    AdHocConstOrSafePrefix = 147,
 }
 
 impl Rule {
@@ -605,7 +713,7 @@ impl Rule {
     ];
 
     pub const fn is_blaze_edition_gate(self) -> bool {
-        self.bit() & RuleSet::BLAZE_EDITION_MASK != 0
+        RuleSet::BLAZE_EDITION_MASK.contains(self)
     }
 
     /// How many rules there are: the largest id.
@@ -614,16 +722,16 @@ impl Rule {
     /// Every rule, by id: the built-in rules and the module rules (rules.rs `MODULES`), each at
     /// `id - 1` (the module rules hold 49..57; the built-in rules added after them go on at 58).
     pub const ALL: [Rule; Rule::COUNT] = {
-        assert!(Rule::COUNT < u128::BITS as usize, "rule ids must fit in RuleSet, with bit zero reserved");
+        assert!(Rule::COUNT < RuleMask::BITS, "rule ids must fit in RuleSet, with bit zero reserved");
         let mut all = [Rule::Casts; Rule::COUNT];
         let mut filled = [false; Rule::COUNT];
         let mut b = 0;
         // Bounded: one turn per built-in rule.
         while b < Rule::BUILT_IN.len() {
             let r = Rule::BUILT_IN[b];
-            assert!(!filled[r as usize - 1], "a built-in rule's id is taken once");
-            all[r as usize - 1] = r;
-            filled[r as usize - 1] = true;
+            assert!(!filled[r.index() - 1], "a built-in rule's id is taken once");
+            all[r.index() - 1] = r;
+            filled[r.index() - 1] = true;
             b += 1;
         }
         let mut m = 0;
@@ -631,9 +739,10 @@ impl Rule {
         // a compile error.
         while m < rules::MODULES.len() {
             let r = rules::MODULES[m].rule;
-            assert!(!filled[r as usize - 1], "a module rule's id is taken once");
-            all[r as usize - 1] = r;
-            filled[r as usize - 1] = true;
+            assert!(!filled[r.index() - 1], "a module rule's id is taken once");
+            assert!(rules::MODULES[m].template.rule().id() == r.id(), "module template routes to its own rule");
+            all[r.index() - 1] = r;
+            filled[r.index() - 1] = true;
             m += 1;
         }
         assert!(
@@ -643,14 +752,15 @@ impl Rule {
         let mut check = 0;
         // Bounded: one turn per rule. `Levels` and `Cost` index by `id - 1`.
         while check < Rule::COUNT {
-            assert!(filled[check] && all[check] as usize == check + 1, "Rule::ALL is in id order without a gap");
+            assert!(filled[check] && all[check].index() == check + 1, "Rule::ALL is in id order without a gap");
+            assert!(!all[check].name().is_empty(), "every rule has a name");
             check += 1;
         }
         all
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 60] = [
+    const BUILT_IN: [Rule; 63] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -708,9 +818,12 @@ impl Rule {
         Rule::ZeroableInvariant,
         Rule::ConstantTime,
         Rule::UnprovenUnsafe,
+        Rule::WildcardEnumMatch,
         Rule::InterleavedBumpVecPush,
         Rule::QuadraticLoopOp,
         Rule::MaxComplexityAttr,
+        Rule::EagerOkOrConstruct,
+        Rule::LargeResultErr,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -730,142 +843,145 @@ impl Rule {
 
     #[inline]
     pub const fn id(self) -> u16 {
-        self as u16
+        core::intrinsics::discriminant_value(&self)
+    }
+
+    /// The one-based rule id widened for indexing masks and tables.
+    const fn index(self) -> usize {
+        usize::from_le_bytes(zero_extend(self.id().to_le_bytes()))
     }
 
     pub const fn name(self) -> &'static str {
-        if let Some(module) = rules::module(self) {
-            return module.name;
-        }
-        match self {
-            Rule::Casts => "casts",
-            Rule::Clones => "clones",
-            Rule::Allocs => "allocs",
-            Rule::Untyped => "untyped",
-            Rule::Recursion => "recursion",
-            Rule::Stops => "stops",
-            Rule::Ambient => "ambient",
-            Rule::UnsafeComment => "unsafe-comment",
-            Rule::FormatMacro => "format-macro",
-            Rule::Renamed => "renamed",
-            Rule::AmbientHeap => "ambient-heap",
-            Rule::NoAsync => "no-async",
-            Rule::AmbientRead => "ambient-read",
-            Rule::LeftUndone => "left-undone",
-            Rule::UnboundedWait => "unbounded-wait",
-            Rule::AmbientHasher => "ambient-hasher",
-            Rule::VariantCount => "variant-count",
-            Rule::ArgsInline => "args-inline",
-            Rule::UnsafeOpInUnsafeFn => "unsafe-op-in-unsafe-fn",
-            Rule::ProcessStatic => "process-static",
-            Rule::SansIoCore => "sans-io-core",
-            Rule::LockWithoutReason => "lock-without-reason",
-            Rule::WorkspaceUnsafe => "workspace-unsafe",
-            Rule::SeqCstUnexplained => "seqcst-unexplained",
-            Rule::RawSync => "raw-sync",
-            Rule::BlockingOnPool => "blocking-on-pool",
-            Rule::Transmute => "transmute",
-            Rule::BoolParam => "bool-param",
-            Rule::SwappableParameters => "swappable-parameters",
-            Rule::PrimitiveMeaning => "primitive-meaning",
-            Rule::AnonTupleReturn => "anon-tuple-return",
-            Rule::HandWrittenDerivable => "hand-written-derivable",
-            Rule::ProcMacroDef => "proc-macro-def",
-            Rule::DoubleIndirectionArc => "double-indirection-arc",
-            Rule::RawSandboxExec => "raw-sandbox-exec",
-            Rule::MutRef => "mut-ref",
-            Rule::MagicSliceLen => "magic-slice-len",
-            Rule::BoolAsInt => "bool-as-int",
-            Rule::ManualSliceIdioms => "manual-slice-idioms",
-            Rule::TestAmbientLeak => "test-ambient-leak",
-            Rule::MutForUniqBorrow => "mut-for-uniq-borrow",
-            Rule::IoRef => "io-ref",
-            Rule::UnusedImport => "unused-import",
-            Rule::UnusedMut => "unused-mut",
-            Rule::HeapLeak => "heap-leak",
-            Rule::ParallelVecs => "parallel-vecs",
-            Rule::CostContract => "cost-contract",
-            Rule::CapabilityInSansIo => "capability-in-sans-io",
-            Rule::LocalBorrowAcrossDo => "local-borrow-across-do",
-            Rule::SuspendInSansIo => "suspend-in-sans-io",
-            Rule::LinearInLoop => "linear-in-loop",
-            Rule::CoarseKeyInItemQuery => "coarse-key-in-item-query",
-            Rule::UnsafeDisallowed => "unsafe-disallowed",
-            Rule::PodInvariant => "pod-invariant",
-            Rule::ZeroableInvariant => "zeroable-invariant",
-            Rule::ConstantTime => "constant-time",
-            Rule::UnprovenUnsafe => "unproven-unsafe",
-            Rule::InterleavedBumpVecPush => "interleaved-bump-vec-push",
-            Rule::QuadraticLoopOp => "quadratic-loop-op",
-            Rule::MaxComplexityAttr => "max-complexity-attr",
-            // A module rule is answered above from its row.
-            _ => "",
-        }
+        self.metadata().0
     }
 
-    /// The tool lint a crate names this rule by in an attribute (`#![deny(blaze::std_use)]`),
-    /// without its `blaze::`: one rule per lint, so a level a crate sets lands on one rule. The
-    /// lints are blaze-lint-defs' (`lints.rs`); a rule no lint names has none.
+    /// Attribute spelling without the `blaze::` prefix, when the rule has one.
     pub const fn lint(self) -> Option<&'static str> {
-        if let Some(module) = rules::module(self) {
-            return Some(module.lint);
-        }
+        self.metadata().1
+    }
+
+    /// Keep the name, attribute, cache version and test exemptions together.
+    /// A new rule must choose all four or identify itself as a module rule.
+    const fn metadata(self) -> (&'static str, Option<&'static str>, u16, TestBits) {
         match self {
-            Rule::Casts => Some("as_cast"),
-            Rule::Untyped => Some("untyped_error"),
-            Rule::Ambient => Some("std_use"),
-            Rule::AmbientHeap => Some("implicit_allocator"),
-            Rule::NoAsync => Some("async_fn"),
-            Rule::UnboundedWait => Some("unbounded_wait"),
-            Rule::AmbientHasher => Some("default_hasher"),
-            Rule::ProcessStatic => Some("process_static"),
-            Rule::SansIoCore => Some("sans_io_core"),
-            Rule::LockWithoutReason => Some("lock_without_reason"),
-            Rule::WorkspaceUnsafe => Some("workspace_unsafe"),
-            Rule::SeqCstUnexplained => Some("seqcst_unexplained"),
-            Rule::RawSync => Some("raw_sync"),
-            Rule::BlockingOnPool => Some("blocking_on_pool"),
-            Rule::Transmute => Some("transmute"),
-            Rule::BoolParam => Some("bool_param"),
-            Rule::SwappableParameters => Some("swappable_parameters"),
-            Rule::PrimitiveMeaning => Some("primitive_meaning"),
-            Rule::AnonTupleReturn => Some("anon_tuple_return"),
-            Rule::HandWrittenDerivable => Some("hand_written_derivable"),
-            Rule::ProcMacroDef => Some("proc_macro_derive"),
-            Rule::DoubleIndirectionArc => Some("double_indirection_arc"),
-            Rule::RawSandboxExec => Some("raw_sandbox_exec"),
-            Rule::MutRef => Some("mut_ref"),
-            Rule::MagicSliceLen => Some("magic_slice_len"),
-            Rule::BoolAsInt => Some("bool_as_int"),
-            Rule::ManualSliceIdioms => Some("manual_slice_idioms"),
-            Rule::TestAmbientLeak => Some("test_ambient_leak"),
-            Rule::MutForUniqBorrow => Some("mut_for_uniq_borrow"),
-            Rule::IoRef => Some("io_ref"),
-            Rule::UnusedImport => Some("unused_import"),
-            Rule::UnusedMut => Some("unused_mut"),
-            Rule::HeapLeak => Some("heap_leak"),
-            Rule::ParallelVecs => Some("parallel_vecs"),
-            Rule::CostContract => Some("cost_contract"),
-            Rule::CapabilityInSansIo => Some("capability_in_sans_io"),
-            Rule::LocalBorrowAcrossDo => Some("local_borrow_across_do"),
-            Rule::SuspendInSansIo => Some("suspend_in_sans_io"),
-            Rule::LinearInLoop => Some("linear_in_loop"),
-            Rule::CoarseKeyInItemQuery => Some("coarse_key_in_item_query"),
-            Rule::UnsafeDisallowed => Some("unsafe_disallowed"),
-            Rule::PodInvariant => Some("pod_invariant"),
-            Rule::ZeroableInvariant => Some("zeroable_invariant"),
-            Rule::ConstantTime => Some("constant_time"),
-            Rule::UnprovenUnsafe => Some("unproven_unsafe"),
-            Rule::InterleavedBumpVecPush => Some("interleaved_bump_vec_push"),
-            Rule::QuadraticLoopOp => Some("quadratic_loop_op"),
-            Rule::MaxComplexityAttr => Some("max_complexity_attr"),
-            _ => None,
+            Rule::Casts => ("casts", Some("as_cast"), 1, TestBits::ANY),
+            Rule::Clones => ("clones", None, 3, TestBits::ANY),
+            Rule::Allocs => ("allocs", None, 3, TestBits::CFG),
+            Rule::Untyped => ("untyped", Some("untyped_error"), 3, TestBits::ANY),
+            Rule::Recursion => ("recursion", None, 3, TestBits::ANY),
+            Rule::Stops => ("stops", None, 2, TestBits::ANY),
+            Rule::Ambient => ("ambient", Some("std_use"), 1, TestBits::ANY),
+            Rule::UnsafeComment => ("unsafe-comment", None, 1, TestBits::NONE),
+            Rule::FormatMacro => ("format-macro", None, 1, TestBits::ANY),
+            Rule::Renamed => ("renamed", None, 4, TestBits::ANY),
+            Rule::AmbientHeap => ("ambient-heap", Some("implicit_allocator"), 4, TestBits::ANY),
+            Rule::NoAsync => ("no-async", Some("async_fn"), 2, TestBits::ANY),
+            Rule::AmbientRead => ("ambient-read", None, 2, TestBits::ANY),
+            Rule::LeftUndone => ("left-undone", None, 1, TestBits::ANY),
+            Rule::UnboundedWait => ("unbounded-wait", Some("unbounded_wait"), 1, TestBits::ANY),
+            Rule::AmbientHasher => ("ambient-hasher", Some("default_hasher"), 3, TestBits::ANY),
+            Rule::VariantCount => ("variant-count", None, 3, TestBits::NONE),
+            Rule::ArgsInline => ("args-inline", None, 1, TestBits::ANY),
+            Rule::UnsafeOpInUnsafeFn => ("unsafe-op-in-unsafe-fn", None, 1, TestBits::ANY),
+            Rule::ProcessStatic => ("process-static", Some("process_static"), 1, TestBits::ANY),
+            Rule::SansIoCore => ("sans-io-core", Some("sans_io_core"), 1, TestBits::ANY),
+            Rule::LockWithoutReason => ("lock-without-reason", Some("lock_without_reason"), 2, TestBits::ANY),
+            Rule::WorkspaceUnsafe => ("workspace-unsafe", Some("workspace_unsafe"), 1, TestBits::ANY),
+            Rule::SeqCstUnexplained => ("seqcst-unexplained", Some("seqcst_unexplained"), 1, TestBits::ANY),
+            Rule::RawSync => ("raw-sync", Some("raw_sync"), 2, TestBits::ANY),
+            Rule::BlockingOnPool => ("blocking-on-pool", Some("blocking_on_pool"), 2, TestBits::ANY),
+            Rule::Transmute => ("transmute", Some("transmute"), 1, TestBits::ANY),
+            Rule::BoolParam => ("bool-param", Some("bool_param"), 3, TestBits::ANY),
+            Rule::SwappableParameters => ("swappable-parameters", Some("swappable_parameters"), 3, TestBits::ANY),
+            Rule::PrimitiveMeaning => ("primitive-meaning", Some("primitive_meaning"), 3, TestBits::ANY),
+            Rule::AnonTupleReturn => ("anon-tuple-return", Some("anon_tuple_return"), 3, TestBits::ANY),
+            Rule::HandWrittenDerivable => ("hand-written-derivable", Some("hand_written_derivable"), 1, TestBits::ANY),
+            Rule::ProcMacroDef => ("proc-macro-def", Some("proc_macro_derive"), 1, TestBits::ANY),
+            Rule::DoubleIndirectionArc => ("double-indirection-arc", Some("double_indirection_arc"), 1, TestBits::ANY),
+            Rule::RawSandboxExec => ("raw-sandbox-exec", Some("raw_sandbox_exec"), 1, TestBits::ANY),
+            Rule::MutRef => ("mut-ref", Some("mut_ref"), 1, TestBits::NONE),
+            Rule::MagicSliceLen => ("magic-slice-len", Some("magic_slice_len"), 1, TestBits::ANY),
+            Rule::BoolAsInt => ("bool-as-int", Some("bool_as_int"), 2, TestBits::ANY),
+            Rule::ManualSliceIdioms => ("manual-slice-idioms", Some("manual_slice_idioms"), 3, TestBits::ANY),
+            Rule::TestAmbientLeak => ("test-ambient-leak", Some("test_ambient_leak"), 1, TestBits::NONE),
+            Rule::MutForUniqBorrow => ("mut-for-uniq-borrow", Some("mut_for_uniq_borrow"), 1, TestBits::NONE),
+            Rule::IoRef => ("io-ref", Some("io_ref"), 1, TestBits::ANY),
+            Rule::UnusedImport => ("unused-import", Some("unused_import"), 3, TestBits::NONE),
+            Rule::UnusedMut => ("unused-mut", Some("unused_mut"), 4, TestBits::NONE),
+            Rule::HeapLeak => ("heap-leak", Some("heap_leak"), 3, TestBits::ANY),
+            Rule::ParallelVecs => ("parallel-vecs", Some("parallel_vecs"), 3, TestBits::ANY),
+            Rule::CostContract => ("cost-contract", Some("cost_contract"), 1, TestBits::ANY),
+            Rule::CapabilityInSansIo => ("capability-in-sans-io", Some("capability_in_sans_io"), 1, TestBits::ANY),
+            Rule::LocalBorrowAcrossDo => ("local-borrow-across-do", Some("local_borrow_across_do"), 1, TestBits::ANY),
+            Rule::SuspendInSansIo => ("suspend-in-sans-io", Some("suspend_in_sans_io"), 1, TestBits::ANY),
+            Rule::LinearInLoop => ("linear-in-loop", Some("linear_in_loop"), 5, TestBits::ANY),
+            Rule::CoarseKeyInItemQuery => ("coarse-key-in-item-query", Some("coarse_key_in_item_query"), 1, TestBits::ANY),
+            Rule::UnsafeDisallowed => ("unsafe-disallowed", Some("unsafe_disallowed"), 1, TestBits::NONE),
+            Rule::PodInvariant => ("pod-invariant", Some("pod_invariant"), 1, TestBits::ANY),
+            Rule::ZeroableInvariant => ("zeroable-invariant", Some("zeroable_invariant"), 1, TestBits::ANY),
+            Rule::ConstantTime => ("constant-time", Some("constant_time"), 2, TestBits::ANY),
+            Rule::UnprovenUnsafe => ("unproven-unsafe", Some("unproven_unsafe"), 4, TestBits::ANY),
+            Rule::WildcardEnumMatch => ("wildcard-enum-match", Some("wildcard_enum_match"), 3, TestBits::NONE),
+            Rule::InterleavedBumpVecPush => ("interleaved-bump-vec-push", Some("interleaved_bump_vec_push"), 6, TestBits::ANY),
+            Rule::QuadraticLoopOp => ("quadratic-loop-op", Some("quadratic_loop_op"), 6, TestBits::ANY),
+            Rule::MaxComplexityAttr => ("max-complexity-attr", Some("max_complexity_attr"), 7, TestBits::ANY),
+            Rule::EagerOkOrConstruct => ("eager-ok-or-construct", Some("eager_ok_or_construct"), 2, TestBits::ANY),
+            Rule::LargeResultErr => ("large-result-err", Some("large_result_err"), 2, TestBits::ANY),
+            Rule::DiscardedError | Rule::PathBySpelling | Rule::HostTargetFact | Rule::CapabilityShadowed
+            | Rule::CoreAssertEq | Rule::QueryOption | Rule::ThreadBoundCache | Rule::FreestandingBound
+            | Rule::RawKeyBytes | Rule::FmtIdiom | Rule::StringDispatch | Rule::ParallelSameKeyMaps
+            | Rule::ParallelBuckets | Rule::NoExpectTooManyArgs | Rule::SharedLock | Rule::AllocInLoop
+            | Rule::PointerChasingCollection | Rule::CloneInLoop | Rule::IndexedSliceLoop | Rule::ZipTruncating
+            | Rule::CompileInLoop | Rule::CollectThenIter | Rule::PreferBstdBattery | Rule::SequentialFloatAccum
+            | Rule::AssertInsteadOfRefinement | Rule::RawThreadMath | Rule::BranchDivergentInnerLoop
+            | Rule::DynDispatchInHotLoop | Rule::AosHotTraversal | Rule::VerifiedByConstruction | Rule::ManualWireCodec
+            | Rule::ManualStateMachine | Rule::ManualCapThreading | Rule::NonLinearTransfer | Rule::ManualAnyAllFind
+            | Rule::ManualMapFilterPush | Rule::ManualFoldReduce | Rule::TempVecBetweenLoops
+            | Rule::ImpureCombinatorCapture | Rule::ManualOptionResultCombinator | Rule::PreferExpectOverAllow
+            | Rule::SwallowedErrorCause | Rule::BlazeEditionForget | Rule::BlazeEditionProcMacro
+            | Rule::BlazeEditionMacroRules | Rule::BlazeEditionDerefImpl | Rule::BlazeEditionManualFuture
+            | Rule::BlazeEditionAsCast | Rule::DuplicateContainer | Rule::ChainedStrMatch | Rule::RedundantAutoDerive
+            | Rule::SilentStoreErrorDrop | Rule::IncompleteKeyHashDestructure | Rule::LossyMapErr
+            | Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::LossyIoInDigest | Rule::NestedLinearScan
+            | Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
+            | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend | Rule::UncheckedNanPartialCmpSort
+            | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen
+            | Rule::UnwrapExpectInProd | Rule::UncheckedIndexInProd | Rule::ForbidUnsafeByDefault
+            | Rule::ProcMacroFnLike | Rule::NoMacrosInBlazeEdition | Rule::IgnoredFallibleResult
+            | Rule::UnusedNonUnitReturn | Rule::LegacyVecInBlazeEdition
+            | Rule::GlobImport | Rule::LegacyEffectAttr | Rule::ReversedSyntaxSugar
+            | Rule::AmbiguousPositionalArgs | Rule::UncheckedIntArith | Rule::LegacyContainerWrapper
+            | Rule::AsyncAwaitInEdition | Rule::LegacyProofSyntax | Rule::AdHocConstOrSafePrefix => {
+                let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
+                (module.name, Some(module.lint), module.version, module.exempt)
+            }
         }
     }
 
     /// The rule the tool lint `name` is ([`Rule::lint`]'s spelling, without `blaze::`), if any.
     pub fn from_lint(name: &str) -> Option<Rule> {
-        Rule::ALL.into_iter().find(|rule| rule.lint() == Some(name))
+        // Resolve module metadata once, including for lookups of every member of a group.
+        const NAMES: [Option<&str>; Rule::COUNT] = {
+            let mut names = [None; Rule::COUNT];
+            let mut at = 0;
+            while at < Rule::COUNT {
+                names[at] = Rule::ALL[at].lint();
+                at += 1;
+            }
+            names
+        };
+        NAMES.iter().position(|&lint| lint == Some(name)).map(|at| Rule::ALL[at])
+    }
+
+    /// Project a qualified Blaze lint, alias or group onto this pass's rule ids.
+    fn lint_bits(name: &str) -> RuleMask {
+        let mut bits = RuleMask::EMPTY;
+        for lint in blaze_lint_defs::Store::default().lints_named(Some(blaze_lint_defs::BLAZE_TOOL), name) {
+            if let Some(rule) = lint.name.strip_prefix("blaze::").and_then(Rule::from_lint) {
+                bits = bits.union(rule.bit());
+            }
+        }
+        bits
     }
 
     /// Whether the rule is typed: decided by the body check from types (its findings are the
@@ -884,6 +1000,7 @@ impl Rule {
                 | Rule::CoarseKeyInItemQuery
                 | Rule::PodInvariant
                 | Rule::ZeroableInvariant
+                | Rule::WildcardEnumMatch
         )
     }
 
@@ -895,23 +1012,13 @@ impl Rule {
     /// The rule's version: raised whenever what it finds changes, so a record of the old one is
     /// not read as the new one's (the version joins [`RuleSet::id`]).
     pub const fn version(self) -> u16 {
-        if let Some(module) = rules::module(self) {
-            return module.version;
-        }
-        match self {
-            Rule::AmbientHeap | Rule::AmbientHasher | Rule::UnusedMut | Rule::UnusedImport | Rule::HeapLeak => 2,
-            Rule::Allocs | Rule::Renamed | Rule::ParallelVecs => 2,
-            // Collection classification affects every consumer of the complexity loop frames.
-            Rule::LinearInLoop | Rule::QuadraticLoopOp | Rule::InterleavedBumpVecPush => 3,
-            Rule::MaxComplexityAttr => 4,
-            _ => 1,
-        }
+        self.metadata().2
     }
 
-    /// The rule's bit in a [`RuleSet`] and in `LintLevels`' masks: room for 127 rules.
+    /// The rule's bit in a [`RuleSet`] and in `LintLevels`' masks. Bit zero is reserved.
     #[inline]
-    const fn bit(self) -> u128 {
-        1u128 << (self as u16)
+    pub const fn bit(self) -> RuleMask {
+        RuleMask::bit(self.id().to_le_bytes()[0])
     }
 
     /// The test code a site in exempts it from this rule: allocs.rs reads only `#[cfg(test)]`
@@ -920,14 +1027,7 @@ impl Rule {
     /// anywhere.
     #[inline]
     pub const fn exempt(self) -> TestBits {
-        if let Some(module) = rules::module(self) {
-            return module.exempt;
-        }
-        match self {
-            Rule::Allocs => TestBits::CFG,
-            Rule::UnsafeComment | Rule::UnsafeDisallowed | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut => TestBits::NONE,
-            _ => TestBits::ANY,
-        }
+        self.metadata().3
     }
 }
 
@@ -993,8 +1093,7 @@ pub enum Template {
     /// The process's heap reached for (`Alloc::global(`, `Heap::process(`); argument: the row of
     /// the sequence table, whose words say what to take instead.
     HeapReach = 90,
-    /// A std constructor that allocates with no allocator named (`Vec::new(`); argument: the
-    /// row. Whether the type is std's is not known from text (a user type may be named `Vec`).
+    /// A possibly global constructor (`Vec::new(`) without a known capability binding.
     HeapConstructor = 91,
     /// An allocating macro (`vec!`, `format!`); argument: the row.
     HeapMacro = 92,
@@ -1161,6 +1260,8 @@ pub enum Template {
     MaxComplexityCall = 473,
     /// Malformed `#[blaze::max_complexity(...)]` attribute payload.
     MaxComplexityMalformed = 474,
+    EagerOkOrConstruct = 475,
+    LargeResultErr = 476,
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
     DiscardedError = 1049,
@@ -1204,7 +1305,6 @@ pub enum Template {
     ImpureCombinatorCapture = 1096,
     ManualOptionResultCombinator = 1097,
     PreferExpectOverAllow = 1098,
-    WildcardInIrMatch = 1099,
     SwallowedErrorCause = 1100,
     BlazeEditionForget = 1101,
     BlazeEditionProcMacro = 1102,
@@ -1219,181 +1319,190 @@ pub enum Template {
     SilentStoreErrorDrop = 1113,
     /// The `..` that omits fields from a cache-key input pattern.
     IncompleteKeyHashDestructure = 1114,
-    /// The unused parameter of a lossy error conversion.
-    LossyMapErr = 1115,
+    ProcMacroFnLike = 1115,
+    FailOpenBudgetBreak = 1118,
+    BoolStateAcrossTry = 1119,
+    LossyIoInDigest = 1120,
+    NestedLinearScan = 1121,
+    UncheckedAlignRound = 1122,
+    BrandedAllocNew = 1123,
+    UncheckedSliceCopyCast = 1124,
+    UncheckedSymbolUnderscoreStrip = 1125,
+    TransmuteLifetimeExtend = 1126,
+    UncheckedNanPartialCmpSort = 1127,
+    UnboundedWithCapacity = 1128,
+    Stage0UnsupportedStd = 1129,
+    UnorderedMapIterInCodegen = 1130,
+    UnwrapExpectInProd = 1131,
+    UncheckedIndexInProd = 1132,
+    ForbidUnsafeByDefault = 1133,
+    NoMacrosInBlazeEdition = 1134,
+    LossyMapErr = 1135,
+    IgnoredFallibleResult = 1136,
+    UnusedNonUnitReturn = 1137,
+    LegacyVecInBlazeEdition = 1138,
+    GlobImport = 1139,
+    LegacyEffectAttr = 1140,
+    ReversedSyntaxSugar = 1141,
+    AmbiguousPositionalArgs = 1142,
+    UncheckedIntArith = 1143,
+    LegacyContainerWrapper = 1144,
+    AsyncAwaitInEdition = 1145,
+    LegacyProofSyntax = 1146,
+    AdHocConstOrSafePrefix = 1147,
 }
 
 impl Template {
+    /// The stable diagnostic tag encoded in finding records.
+    pub const fn id(self) -> u16 {
+        core::intrinsics::discriminant_value(&self)
+    }
+
     pub const fn rule(self) -> Rule {
-        match self as u16 {
-            1 => Rule::Casts,
-            2..=5 => Rule::Clones,
-            10..=13 => Rule::Allocs,
-            20..=24 => Rule::Untyped,
-            30 => Rule::Recursion,
-            40..=46 => Rule::Stops,
-            50..=52 => Rule::Ambient,
-            60 => Rule::UnsafeComment,
-            70 => Rule::FormatMacro,
-            80..=81 => Rule::Renamed,
-            90..=93 => Rule::AmbientHeap,
-            100..=101 => Rule::NoAsync,
-            110..=114 => Rule::AmbientRead,
-            120..=123 => Rule::LeftUndone,
-            130..=131 => Rule::UnboundedWait,
-            140..=141 => Rule::AmbientHasher,
-            150..=151 => Rule::VariantCount,
-            160..=162 => Rule::ProcessStatic,
-            170..=173 => Rule::SansIoCore,
-            180..=181 => Rule::LockWithoutReason,
-            190 => Rule::WorkspaceUnsafe,
-            200 => Rule::SeqCstUnexplained,
-            210 => Rule::RawSync,
-            220 => Rule::BlockingOnPool,
-            230 => Rule::Transmute,
-            240 => Rule::BoolParam,
-            250 => Rule::SwappableParameters,
-            260 => Rule::PrimitiveMeaning,
-            270 => Rule::AnonTupleReturn,
-            280 => Rule::HandWrittenDerivable,
-            290 => Rule::ProcMacroDef,
-            300 => Rule::DoubleIndirectionArc,
-            310 => Rule::RawSandboxExec,
-            320..=321 => Rule::MutRef,
-            330..=334 => Rule::MagicSliceLen,
-            340 => Rule::BoolAsInt,
-            350..=352 => Rule::ManualSliceIdioms,
-            360..=361 => Rule::TestAmbientLeak,
-            370 => Rule::MutForUniqBorrow,
-            380 => Rule::IoRef,
-            390 => Rule::UnusedImport,
-            400 => Rule::UnusedMut,
-            410 => Rule::HeapLeak,
-            420 => Rule::ParallelVecs,
-            430..=431 => Rule::LinearInLoop,
-            440 => Rule::UnsafeDisallowed,
-            450 => Rule::ConstantTime,
-            460 => Rule::UnprovenUnsafe,
-            470 => Rule::InterleavedBumpVecPush,
-            471 => Rule::QuadraticLoopOp,
-            472..=474 => Rule::MaxComplexityAttr,
-            _ => match rules::by_template(self) {
-                Some(module) => module.rule,
-                None => Rule::VariantCount,
-            },
-        }
+        self.metadata().0
     }
 
     /// The kind's name, as the scripts name their kinds (`blaze-findings/1`'s `kind`).
     pub const fn kind(self) -> &'static str {
+        self.metadata().1
+    }
+
+    /// Stable wire numbers do not decide which lint level or exemption a finding uses.
+    const fn metadata(self) -> (Rule, &'static str) {
         match self {
-            Template::CastToInt => "cast",
-            Template::CloneHandle => "handle",
-            Template::CloneErrorPath => "error-path",
-            Template::CloneDeep => "deep",
-            Template::CloneUnknown => "unknown",
-            Template::AllocGlobal => "global",
-            Template::AllocSignature => "signature",
-            Template::AllocComment => "comment",
-            Template::AllocExpect => "expect",
-            Template::UntypedString => "string",
-            Template::UntypedStr => "str",
-            Template::UntypedBoxed => "boxed",
-            Template::UntypedAnyhow => "anyhow",
-            Template::UntypedAlias => "alias",
-            Template::Recursion => "recursion",
-            Template::StopUnwrap => "unwrap",
-            Template::StopExpect => "expect",
-            Template::StopPanic => "panic",
-            Template::StopUnreachable => "unreachable",
-            Template::StopTodo => "todo",
-            Template::StopUnimplemented => "unimplemented",
-            Template::StopIndex => "index",
-            Template::AmbientStd => "std",
-            Template::AmbientAlloc => "alloc",
-            Template::AmbientCollection => "vec_box",
-            Template::UnsafeNoComment => "no-safety-comment",
-            Template::FormatMacro => "format",
-            Template::RenamedFixed => "fixed",
-            Template::RenamedReport => "for-a-person",
-            Template::HeapReach => "reach",
-            Template::HeapConstructor => "constructor",
-            Template::HeapMacro => "macro",
-            Template::HeapMethod => "method",
-            Template::Async => "async",
-            Template::Await => "await",
-            Template::ReadClock => "clock",
-            Template::ReadEnv => "env",
-            Template::ReadRandom => "random",
-            Template::ReadHashSeed => "hash-seed",
-            Template::ReadProcess => "process",
-            Template::UndoneTodo => "todo",
-            Template::UndoneUnimplemented => "unimplemented",
-            Template::UndoneDbg => "dbg",
-            Template::UndoneUnreachable => "unreachable-no-message",
-            Template::WaitCall => "call",
-            Template::WaitLoop => "loop",
-            Template::HasherStd => "std-table",
-            Template::HasherDefault => "default-hasher",
-            Template::VariantCount => "count",
-            Template::VariantCountMany => "count-many",
-            Template::StaticThreadLocal => "thread-local",
-            Template::StaticMut => "static-mut",
-            Template::StaticState => "static-state",
-            Template::SansIoPath => "io",
-            Template::SansIoBlocking => "blocking",
-            Template::SansIoClock => "clock",
-            Template::SansIoPrint => "print",
-            Template::LockNoReason => "no-reason",
-            Template::LockBadReason => "bad-reason",
-            Template::WorkspaceUnsafe => "workspace-unsafe",
-            Template::SeqCstUnexplained => "seqcst-unexplained",
-            Template::RawSync => "raw-sync",
-            Template::BlockingOnPool => "blocking-on-pool",
-            Template::Transmute => "transmute",
-            Template::BoolParam => "bool-param",
-            Template::SwappableParameters => "swappable-parameters",
-            Template::PrimitiveMeaning => "primitive-meaning",
-            Template::AnonTupleReturn => "anon-tuple-return",
-            Template::HandWrittenDiscriminant => "hand-written-discriminant",
-            Template::ProcMacroDef => "proc-macro-def",
-            Template::DoubleIndirectionArc => "double-indirection-arc",
-            Template::RawSandboxExec => "raw-sandbox-exec",
-            Template::MutRef => "mut-ref",
-            Template::RefMut => "ref-mut",
-            Template::MagicSlicePrefix => "magic-slice-prefix",
-            Template::MagicSlicePrefixMismatch => "magic-slice-prefix-mismatch",
-            Template::MagicSliceAdvance => "magic-slice-advance",
-            Template::MagicSliceBytes => "magic-slice-bytes",
-            Template::MagicSliceRange => "magic-slice-range",
-            Template::BoolAsInt => "bool-as-int",
-            Template::LenZeroCheck => "len-zero-check",
-            Template::IndexLoop => "index-loop",
-            Template::ManualFindSplit => "manual-find-split",
-            Template::TestGlobalAlloc => "test-global-alloc",
-            Template::TestExternStd => "test-extern-std",
-            Template::MutForUniqBorrow => "mut-for-uniq-borrow",
-            Template::IoRef => "io-ref",
-            Template::UnusedImport => "unused-import",
-            Template::UnusedMut => "unused-mut",
-            Template::HeapLeak => "heap-leak",
-            Template::ParallelVecs => "parallel-vecs",
-            Template::LinearShiftInLoop => "linear-shift-in-loop",
-            Template::LinearScanInLoop => "linear-scan-in-loop",
-            Template::UnsafeDisallowed => "unsafe-disallowed",
-            Template::ConstantTimeDiv => "constant-time-div",
-            Template::UnprovenUnsafe => "unproven-unsafe",
-            Template::InterleavedBumpVecPush => "interleaved-bump-vec-push",
-            Template::QuadraticLoopOp => "quadratic-loop-op",
-            Template::MaxComplexityDepth => "max-complexity-loop-depth",
-            Template::MaxComplexityCall => "max-complexity-callee",
-            Template::MaxComplexityMalformed => "max-complexity-malformed",
-            // A module rule's template: its rule's name (its kinds are its findings' first
-            // argument, `kind_of`).
-            module => match rules::by_template(module) {
-                Some(module) => module.name,
-                None => "?",
-            },
+            Template::CastToInt => (Rule::Casts, "cast"),
+            Template::CloneHandle => (Rule::Clones, "handle"),
+            Template::CloneErrorPath => (Rule::Clones, "error-path"),
+            Template::CloneDeep => (Rule::Clones, "deep"),
+            Template::CloneUnknown => (Rule::Clones, "unknown"),
+            Template::AllocGlobal => (Rule::Allocs, "global"),
+            Template::AllocSignature => (Rule::Allocs, "signature"),
+            Template::AllocComment => (Rule::Allocs, "comment"),
+            Template::AllocExpect => (Rule::Allocs, "expect"),
+            Template::UntypedString => (Rule::Untyped, "string"),
+            Template::UntypedStr => (Rule::Untyped, "str"),
+            Template::UntypedBoxed => (Rule::Untyped, "boxed"),
+            Template::UntypedAnyhow => (Rule::Untyped, "anyhow"),
+            Template::UntypedAlias => (Rule::Untyped, "alias"),
+            Template::Recursion => (Rule::Recursion, "recursion"),
+            Template::StopUnwrap => (Rule::Stops, "unwrap"),
+            Template::StopExpect => (Rule::Stops, "expect"),
+            Template::StopPanic => (Rule::Stops, "panic"),
+            Template::StopUnreachable => (Rule::Stops, "unreachable"),
+            Template::StopTodo => (Rule::Stops, "todo"),
+            Template::StopUnimplemented => (Rule::Stops, "unimplemented"),
+            Template::StopIndex => (Rule::Stops, "index"),
+            Template::AmbientStd => (Rule::Ambient, "std"),
+            Template::AmbientAlloc => (Rule::Ambient, "alloc"),
+            Template::AmbientCollection => (Rule::Ambient, "vec_box"),
+            Template::UnsafeNoComment => (Rule::UnsafeComment, "no-safety-comment"),
+            Template::FormatMacro => (Rule::FormatMacro, "format"),
+            Template::RenamedFixed => (Rule::Renamed, "fixed"),
+            Template::RenamedReport => (Rule::Renamed, "for-a-person"),
+            Template::HeapReach => (Rule::AmbientHeap, "reach"),
+            Template::HeapConstructor => (Rule::AmbientHeap, "constructor"),
+            Template::HeapMacro => (Rule::AmbientHeap, "macro"),
+            Template::HeapMethod => (Rule::AmbientHeap, "method"),
+            Template::Async => (Rule::NoAsync, "async"),
+            Template::Await => (Rule::NoAsync, "await"),
+            Template::ReadClock => (Rule::AmbientRead, "clock"),
+            Template::ReadEnv => (Rule::AmbientRead, "env"),
+            Template::ReadRandom => (Rule::AmbientRead, "random"),
+            Template::ReadHashSeed => (Rule::AmbientRead, "hash-seed"),
+            Template::ReadProcess => (Rule::AmbientRead, "process"),
+            Template::UndoneTodo => (Rule::LeftUndone, "todo"),
+            Template::UndoneUnimplemented => (Rule::LeftUndone, "unimplemented"),
+            Template::UndoneDbg => (Rule::LeftUndone, "dbg"),
+            Template::UndoneUnreachable => (Rule::LeftUndone, "unreachable-no-message"),
+            Template::WaitCall => (Rule::UnboundedWait, "call"),
+            Template::WaitLoop => (Rule::UnboundedWait, "loop"),
+            Template::HasherStd => (Rule::AmbientHasher, "std-table"),
+            Template::HasherDefault => (Rule::AmbientHasher, "default-hasher"),
+            Template::VariantCount => (Rule::VariantCount, "count"),
+            Template::VariantCountMany => (Rule::VariantCount, "count-many"),
+            Template::StaticThreadLocal => (Rule::ProcessStatic, "thread-local"),
+            Template::StaticMut => (Rule::ProcessStatic, "static-mut"),
+            Template::StaticState => (Rule::ProcessStatic, "static-state"),
+            Template::SansIoPath => (Rule::SansIoCore, "io"),
+            Template::SansIoBlocking => (Rule::SansIoCore, "blocking"),
+            Template::SansIoClock => (Rule::SansIoCore, "clock"),
+            Template::SansIoPrint => (Rule::SansIoCore, "print"),
+            Template::LockNoReason => (Rule::LockWithoutReason, "no-reason"),
+            Template::LockBadReason => (Rule::LockWithoutReason, "bad-reason"),
+            Template::WorkspaceUnsafe => (Rule::WorkspaceUnsafe, "workspace-unsafe"),
+            Template::SeqCstUnexplained => (Rule::SeqCstUnexplained, "seqcst-unexplained"),
+            Template::RawSync => (Rule::RawSync, "raw-sync"),
+            Template::BlockingOnPool => (Rule::BlockingOnPool, "blocking-on-pool"),
+            Template::Transmute => (Rule::Transmute, "transmute"),
+            Template::BoolParam => (Rule::BoolParam, "bool-param"),
+            Template::SwappableParameters => (Rule::SwappableParameters, "swappable-parameters"),
+            Template::PrimitiveMeaning => (Rule::PrimitiveMeaning, "primitive-meaning"),
+            Template::AnonTupleReturn => (Rule::AnonTupleReturn, "anon-tuple-return"),
+            Template::HandWrittenDiscriminant => (Rule::HandWrittenDerivable, "hand-written-discriminant"),
+            Template::ProcMacroDef => (Rule::ProcMacroDef, "proc-macro-def"),
+            Template::DoubleIndirectionArc => (Rule::DoubleIndirectionArc, "double-indirection-arc"),
+            Template::RawSandboxExec => (Rule::RawSandboxExec, "raw-sandbox-exec"),
+            Template::MutRef => (Rule::MutRef, "mut-ref"),
+            Template::RefMut => (Rule::MutRef, "ref-mut"),
+            Template::MagicSlicePrefix => (Rule::MagicSliceLen, "magic-slice-prefix"),
+            Template::MagicSlicePrefixMismatch => (Rule::MagicSliceLen, "magic-slice-prefix-mismatch"),
+            Template::MagicSliceAdvance => (Rule::MagicSliceLen, "magic-slice-advance"),
+            Template::MagicSliceBytes => (Rule::MagicSliceLen, "magic-slice-bytes"),
+            Template::MagicSliceRange => (Rule::MagicSliceLen, "magic-slice-range"),
+            Template::BoolAsInt => (Rule::BoolAsInt, "bool-as-int"),
+            Template::LenZeroCheck => (Rule::ManualSliceIdioms, "len-zero-check"),
+            Template::IndexLoop => (Rule::ManualSliceIdioms, "index-loop"),
+            Template::ManualFindSplit => (Rule::ManualSliceIdioms, "manual-find-split"),
+            Template::TestGlobalAlloc => (Rule::TestAmbientLeak, "test-global-alloc"),
+            Template::TestExternStd => (Rule::TestAmbientLeak, "test-extern-std"),
+            Template::MutForUniqBorrow => (Rule::MutForUniqBorrow, "mut-for-uniq-borrow"),
+            Template::IoRef => (Rule::IoRef, "io-ref"),
+            Template::UnusedImport => (Rule::UnusedImport, "unused-import"),
+            Template::UnusedMut => (Rule::UnusedMut, "unused-mut"),
+            Template::HeapLeak => (Rule::HeapLeak, "heap-leak"),
+            Template::ParallelVecs => (Rule::ParallelVecs, "parallel-vecs"),
+            Template::LinearShiftInLoop => (Rule::LinearInLoop, "linear-shift-in-loop"),
+            Template::LinearScanInLoop => (Rule::LinearInLoop, "linear-scan-in-loop"),
+            Template::UnsafeDisallowed => (Rule::UnsafeDisallowed, "unsafe-disallowed"),
+            Template::ConstantTimeDiv => (Rule::ConstantTime, "constant-time-div"),
+            Template::UnprovenUnsafe => (Rule::UnprovenUnsafe, "unproven-unsafe"),
+            Template::InterleavedBumpVecPush => (Rule::InterleavedBumpVecPush, "interleaved-bump-vec-push"),
+            Template::QuadraticLoopOp => (Rule::QuadraticLoopOp, "quadratic-loop-op"),
+            Template::MaxComplexityDepth => (Rule::MaxComplexityAttr, "max-complexity-loop-depth"),
+            Template::MaxComplexityCall => (Rule::MaxComplexityAttr, "max-complexity-callee"),
+            Template::MaxComplexityMalformed => (Rule::MaxComplexityAttr, "max-complexity-malformed"),
+            Template::EagerOkOrConstruct => (Rule::EagerOkOrConstruct, "eager-ok-or-construct"),
+            Template::LargeResultErr => (Rule::LargeResultErr, "large-result-err"),
+            Template::DiscardedError | Template::PathBySpelling | Template::HostTargetFact | Template::CapabilityShadowed
+            | Template::CoreAssertEq | Template::QueryOption | Template::ThreadBoundCache | Template::FreestandingBound
+            | Template::RawKeyBytes | Template::FmtIdiom | Template::StringDispatch | Template::ParallelSameKeyMaps
+            | Template::ParallelBuckets | Template::NoExpectTooManyArgs | Template::SharedLock | Template::AllocInLoop
+            | Template::PointerChasingCollection | Template::CloneInLoop | Template::IndexedSliceLoop | Template::ZipTruncating
+            | Template::CompileInLoop | Template::CollectThenIter | Template::PreferBstdBattery | Template::SequentialFloatAccum
+            | Template::AssertInsteadOfRefinement | Template::RawThreadMath | Template::BranchDivergentInnerLoop
+            | Template::DynDispatchInHotLoop | Template::AosHotTraversal | Template::VerifiedByConstruction
+            | Template::ManualWireCodec | Template::ManualStateMachine | Template::ManualCapThreading
+            | Template::NonLinearTransfer | Template::ManualAnyAllFind | Template::ManualMapFilterPush
+            | Template::ManualFoldReduce | Template::TempVecBetweenLoops | Template::ImpureCombinatorCapture
+            | Template::ManualOptionResultCombinator | Template::PreferExpectOverAllow | Template::SwallowedErrorCause
+            | Template::BlazeEditionForget | Template::BlazeEditionProcMacro | Template::BlazeEditionMacroRules
+            | Template::BlazeEditionDerefImpl | Template::BlazeEditionManualFuture | Template::BlazeEditionAsCast
+            | Template::DuplicateContainer | Template::ChainedStrMatch | Template::RedundantAutoDerive
+            | Template::SilentStoreErrorDrop | Template::IncompleteKeyHashDestructure | Template::LossyMapErr
+            | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
+            | Template::NestedLinearScan
+            | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
+            | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
+            | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
+            | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault
+            | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult
+            | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition
+            | Template::GlobImport | Template::LegacyEffectAttr | Template::ReversedSyntaxSugar
+            | Template::AmbiguousPositionalArgs | Template::UncheckedIntArith | Template::LegacyContainerWrapper
+            | Template::AsyncAwaitInEdition | Template::LegacyProofSyntax | Template::AdHocConstOrSafePrefix => {
+                let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
+                (module.rule, module.name)
+            }
         }
     }
 }
@@ -1454,7 +1563,8 @@ impl<'a, T> LintOutput<'a, T> {
         fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
             value.drop_with(alloc);
         }
-        Self(LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))))
+        let release: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+        Self(LinearGuard::new((value, alloc), release))
     }
 
     fn columns_mut(#[blaze::consumes] &mut self) -> &mut T {
@@ -1516,16 +1626,17 @@ impl<'a> Findings<'a> {
         columns.text.clear();
     }
 
+    /// As with text runs, invalid column ranges select no entries.
     pub fn args_of(&self, finding: &Finding) -> &[Arg] {
-        &self.args[finding.args.range()]
+        self.args.get(finding.args.range()).unwrap_or(&[])
     }
 
     pub fn fixes_of(&self, finding: &Finding) -> &[Fix] {
-        &self.fixes[finding.fixes.range()]
+        self.fixes.get(finding.fixes.range()).unwrap_or(&[])
     }
 
     pub fn edits_of(&self, fix: &Fix) -> &[Edit] {
-        &self.edits[fix.edits.range()]
+        self.edits.get(fix.edits.range()).unwrap_or(&[])
     }
 
     /// The replacement text of `edit`.
@@ -1539,7 +1650,7 @@ impl<'a> Findings<'a> {
         // variants.rs's names, copied from the file's text at token bounds).
         match self.text.get(run.range()).map(core::str::from_utf8) {
             Some(Ok(text)) => text,
-            _ => unreachable_text(),
+            Some(Err(_)) | None => unreachable_text(),
         }
     }
 }
@@ -1692,8 +1803,8 @@ pub struct Scope {
     /// The IO module names the file makes its own ([`OwnHeads`]): a bare head of one (`io::x`)
     /// is the crate's module there, which `sans-io-core` does not report.
     pub own_heads: OwnHeads,
-    /// The rows of [`ALLOWED_STATICS`] of the file's crate, a bit each ([`statics_of_path`]):
-    /// the statics `process-static` does not report there.
+    /// Bits 0..7 select [`ALLOWED_STATICS`], bits 7..14 carry inherited symbol context and lint exemptions,
+    /// and bit 14 identifies the implementation of branded allocation.
     pub statics: u16,
     /// An ancestor item carries `#[blaze::lock_exception(..)]` (D179): the locks the item
     /// constructs have their reason, which `lock-without-reason` reads.
@@ -1723,10 +1834,16 @@ pub struct Scope {
     /// what `unproven-unsafe` reads.
     pub unsafe_proven: bool,
     /// Battery crate names shadowed in enclosing scope by a local `mod <name>` or `use`/`extern
-    /// crate` declaration ([`module_battery_bound`], [`top_level_battery_bound`]): one bit per
+    /// crate` declaration ([`module_bindings`], [`top_level_battery_bound`]): one bit per
     /// index in `blaze_lint_defs::batteries::BATTERY_REPLACEMENTS`. What `prefer-bstd-battery`
     /// reads so item-grain passes never false-positive on `use bstd::url; fn f() { url::... }`.
     pub battery_bound: u128,
+    /// Constructor names bound to capability collections in the current lexical scope.
+    pub(crate) cap_types: u16,
+    /// The enclosing file or module imports a digest API.
+    pub(crate) has_digest_context: bool,
+    /// Enclosing impl parameters A..=Z with Copy but no byte-validity proof.
+    pub(crate) impl_copy_params: u32,
     pub context: Context,
 }
 
@@ -1736,8 +1853,8 @@ pub struct Scope {
 pub struct ScopeKey(pub [u8; ScopeKey::BYTES]);
 
 impl ScopeKey {
-    /// 16 bytes for the packed base flags/context/marks, plus 16 bytes for `battery_bound`.
-    pub const BYTES: usize = 32;
+    /// Packed base (16 bytes), `battery_bound` (16 bytes), then the upper two bytes of file marks.
+    pub const BYTES: usize = 34;
 
     /// The canonical little-endian bytes of this scope key.
     #[inline]
@@ -1745,7 +1862,7 @@ impl ScopeKey {
         self.0
     }
 
-    /// The low 128 bits (all scope facts other than `battery_bound`).
+    /// The packed base, including the low 16 bits of the file marks.
     #[inline]
     pub const fn base_bits(self) -> u128 {
         let mut lo = [0u8; 16];
@@ -1758,7 +1875,7 @@ impl ScopeKey {
         u128::from_le_bytes(lo)
     }
 
-    /// The high 128 bits (`Scope::battery_bound`).
+    /// Bytes 16..32 (`Scope::battery_bound`).
     #[inline]
     pub const fn battery_bound(self) -> u128 {
         let mut hi = [0u8; 16];
@@ -1795,6 +1912,9 @@ impl Scope {
             constant_time: false,
             unsafe_proven: false,
             battery_bound: 0,
+            cap_types: 0,
+            has_digest_context: false,
+            impl_copy_params: 0,
             context: Context {
                 clone_above: Walk::NONE,
                 clone_after: None,
@@ -1864,7 +1984,7 @@ impl Scope {
     }
 
     /// The same scope with `battery_bound`: battery crate names shadowed by enclosing local
-    /// `mod <name>` or `use`/`extern crate` declarations ([`module_battery_bound`],
+    /// `mod <name>` or `use`/`extern crate` declarations ([`module_bindings`],
     /// [`top_level_battery_bound`]).
     pub const fn with_battery_bound(self, battery_bound: u128) -> Scope {
         Scope { battery_bound, ..self }
@@ -1872,68 +1992,79 @@ impl Scope {
 
     /// Everything in the scope as canonical bytes ([`ScopeKey`]), for the record's key: two
     /// scopes with one key are equal. Bytes `0..16` hold the packed flags/context/marks (`u128`
-    /// little-endian); bytes `16..32` hold `battery_bound` (`u128` little-endian).
+    /// little-endian), bytes `16..32` hold `battery_bound` and bytes `32..34` hold the high marks.
     pub const fn key(&self) -> ScopeKey {
+        const fn byte(value: u8) -> u128 {
+            u128::from_le_bytes(zero_extend([value]))
+        }
+        const fn flag(value: bool) -> u128 {
+            if value { 1 } else { 0 }
+        }
+
         let c = &self.context;
         let clone_above = if c.clone_above.dist == 0 {
-            0u64
+            0u128
         } else {
-            let d = if c.clone_above.dist > 8 { 8 } else { c.clone_above.dist } as u64;
-            let m = c.clone_above.mark as u64;
+            let d = byte(if c.clone_above.dist > 8 { 8 } else { c.clone_above.dist });
+            let m = byte(core::intrinsics::discriminant_value(&c.clone_above.mark));
             let m = if m > 4 { 4 } else { m };
             1 + (d - 1) * 5 + m
         };
         let clone_after = match c.clone_after {
-            None => 0u64,
+            None => 0u128,
             Some(mark) => {
-                let m = mark as u64;
+                let m = byte(core::intrinsics::discriminant_value(&mark));
                 1 + if m > 4 { 4 } else { m }
             }
         };
         // 41 * 6 = 246 < 256 (fits in 8 bits: bits 9..17).
         let clone_bits = clone_above * 6 + clone_after;
         let safety_above = if c.safety_above.dist == 0 {
-            0u64
+            0u128
         } else {
-            let d = if c.safety_above.dist > 8 { 8 } else { c.safety_above.dist } as u64;
-            let hit = matches!(c.safety_above.mark, Mark::Safety) as u64;
+            let d = byte(if c.safety_above.dist > 8 { 8 } else { c.safety_above.dist });
+            let hit = flag(matches!(c.safety_above.mark, Mark::Safety));
             1 + (d - 1) * 2 + hit
         };
         // 17 * 2 = 34 < 64 (fits in 6 bits: bits 17..23).
-        let safety_bits = safety_above * 2 + (c.safety_after as u64);
+        let safety_bits = safety_above * 2 + flag(c.safety_after);
         let seqcst_above = if c.seqcst_above.dist == 0 {
-            0u64
+            0u128
         } else {
-            let d = if c.seqcst_above.dist > 8 { 8 } else { c.seqcst_above.dist } as u64;
-            let hit = matches!(c.seqcst_above.mark, Mark::SeqCst) as u64;
+            let d = byte(if c.seqcst_above.dist > 8 { 8 } else { c.seqcst_above.dist });
+            let hit = flag(matches!(c.seqcst_above.mark, Mark::SeqCst));
             1 + (d - 1) * 2 + hit
         };
         // 17 * 2 = 34 < 64 (6 bits: low 4 in bits 23..27, high 2 in bits 62..64).
-        let seqcst_bits = seqcst_above * 2 + (c.seqcst_after as u64);
-        let low = (self.test.0 as u64)
-            | (self.block as u64) << 2
-            | (self.assoc as u64) << 5
-            | (self.in_module as u64) << 6
-            | (self.bin_root as u64) << 7
-            | (self.build_script as u64) << 8
+        let seqcst_bits = seqcst_above * 2 + flag(c.seqcst_after);
+        let low = byte(self.test.0)
+            | byte(core::intrinsics::discriminant_value(&self.block)) << 2
+            | flag(self.assoc) << 5
+            | flag(self.in_module) << 6
+            | flag(self.bin_root) << 7
+            | flag(self.build_script) << 8
             | clone_bits << 9
             | safety_bits << 17
             | (seqcst_bits & 0xF) << 23
-            | (c.recursion_above as u64) << 27
-            | (self.sans_io as u64) << 35
-            | ((self.own_heads.0 & 0x7F) as u64) << 36
-            | (self.constant_time as u64) << 43
-            | ((self.statics & 0x7FFF) as u64) << 44
-            | (self.in_hermetic as u64) << 59
-            | (self.lock_reason as u64) << 60
-            | (self.trust_unsafe as u64) << 61
+            | byte(c.recursion_above) << 27
+            | flag(self.sans_io) << 35
+            | byte(self.own_heads.0 & 0x7F) << 36
+            | flag(self.constant_time) << 43
+            | u128::from_le_bytes(zero_extend((self.statics & 0x7FFF).to_le_bytes())) << 44
+            | flag(self.in_hermetic) << 59
+            | flag(self.lock_reason) << 60
+            | flag(self.trust_unsafe) << 61
             | (seqcst_bits >> 4) << 62;
-        let base = (low as u128)
-            | (self.marks.0 as u128) << 64
-            | (self.query as u128) << 80
-            | (self.in_fmt_impl as u128) << 81
-            | (self.unsafe_proven as u128) << 82
-            | (self.blaze_edition as u128) << 83;
+        let [m0, m1, m2, m3] = self.marks.0.to_le_bytes();
+        let base = low
+            | u128::from_le_bytes(zero_extend([m0, m1])) << 64
+            | flag(self.query) << 80
+            | flag(self.in_fmt_impl) << 81
+            | flag(self.unsafe_proven) << 82
+            | flag(self.blaze_edition) << 83
+            | u128::from_le_bytes(zero_extend(self.cap_types.to_le_bytes())) << 84
+            | flag(self.has_digest_context) << 100
+            | u128::from_le_bytes(zero_extend((self.impl_copy_params & 0x03FF_FFFF).to_le_bytes())) << 101;
         let lo = base.to_le_bytes();
         let hi = self.battery_bound.to_le_bytes();
         let mut out = [0u8; ScopeKey::BYTES];
@@ -1944,6 +2075,8 @@ impl Scope {
             out[16 + i] = hi[i];
             i += 1;
         }
+        out[32] = m2;
+        out[33] = m3;
         ScopeKey(out)
     }
 }
@@ -1964,11 +2097,11 @@ pub enum Input {
 pub enum Owner {
     /// `blaze_own::cap::Vec`.
     Vec = 0,
-    /// `blaze_own::VecDeque`, `ADeque`.
+    /// `blaze_own::VecDeque`.
     Deque = 1,
     /// `blaze_own::FixedVec`.
     Fixed = 2,
-    /// `blaze_own::Soa`, `blaze_own::FrameSoa`.
+    /// `blaze_own::Soa`, `blaze_own::cap::Soa`.
     Soa = 3,
 }
 
@@ -2010,39 +2143,141 @@ pub const RENAMES: [Rename; 15] = [
 /// unknown type is reported for a person (its `Vec` row), not fixed.
 const ONLY_OWN: [&str; 2] = ["insert_many", "try_insert_many"];
 
+/// A bit per stable rule id. The registry checks the id range before narrowing to u8.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RuleMask([u64; 4]);
+
+impl RuleMask {
+    const EMPTY: Self = Self([0; 4]);
+    const BITS: usize = 256;
+
+    #[inline]
+    const fn bit(id: u8) -> Self {
+        let mut mask = Self::EMPTY;
+        mask.0[usize::from_le_bytes(zero_extend([id / 64]))] = 1u64 << (id % 64);
+        mask
+    }
+
+    #[inline]
+    const fn contains(self, rule: Rule) -> bool {
+        let id = rule.index();
+        self.0[id / 64] & (1u64 << (id % 64)) != 0
+    }
+
+    const fn union(mut self, other: Self) -> Self {
+        let mut i = 0;
+        while i < self.0.len() {
+            self.0[i] |= other.0[i];
+            i += 1;
+        }
+        self
+    }
+
+    const fn intersect(mut self, other: Self) -> Self {
+        let mut i = 0;
+        while i < self.0.len() {
+            self.0[i] &= other.0[i];
+            i += 1;
+        }
+        self
+    }
+
+    const fn without(mut self, other: Self) -> Self {
+        let mut i = 0;
+        while i < self.0.len() {
+            self.0[i] &= !other.0[i];
+            i += 1;
+        }
+        self
+    }
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.0[0] | self.0[1] | self.0[2] | self.0[3] == 0
+    }
+
+    fn pop_first(&mut self) -> Option<u8> {
+        for (index, word) in self.0.iter_mut().enumerate() {
+            if *word != 0 {
+                let id = index * 64 + crate::index(word.trailing_zeros());
+                *word &= *word - 1;
+                return Some(id.to_le_bytes()[0]);
+            }
+        }
+        None
+    }
+}
+
 /// Which rules run, with their tables: what [`RuleSet::id`] digests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleSet {
-    enabled: u128,
+    enabled: RuleMask,
     renames: &'static [Rename],
 }
 
 impl RuleSet {
-    pub(crate) const BLAZE_EDITION_MASK: u128 = RuleSet::only(&Rule::BLAZE_EDITION).enabled;
+    pub(crate) const BLAZE_EDITION_MASK: RuleMask = RuleSet::only(&Rule::BLAZE_EDITION).enabled;
+    /// Blaze-only safety defaults whose levels can be overridden by attributes.
+    pub(crate) const SAFETY_MASK: RuleMask = RuleSet::only(&[
+        Rule::BlazeEditionAsCast,
+        Rule::UnwrapExpectInProd,
+        Rule::UncheckedIndexInProd,
+        Rule::ForbidUnsafeByDefault,
+        Rule::NoMacrosInBlazeEdition,
+        Rule::UnusedNonUnitReturn,
+        Rule::LegacyVecInBlazeEdition,
+        Rule::GlobImport,
+        Rule::LegacyEffectAttr,
+        Rule::ReversedSyntaxSugar,
+        Rule::AmbiguousPositionalArgs,
+        Rule::UncheckedIntArith,
+        Rule::LegacyContainerWrapper,
+        Rule::AsyncAwaitInEdition,
+        Rule::LegacyProofSyntax,
+        Rule::AdHocConstOrSafePrefix,
+    ]).enabled;
+    /// Defaults enabled even at the Rust step for safe Blaze packages.
+    /// Error handling rules can also run in Rust packages at Edition and Strict.
+    pub(crate) const DEFAULT_DENY_MASK: RuleMask = Self::SAFETY_MASK
+        .union(Rule::PreferExpectOverAllow.bit())
+        .union(Rule::LossyMapErr.bit())
+        .union(Rule::IgnoredFallibleResult.bit());
+
+    /// Rules and levels must agree even if the macro and general safety defaults diverge.
+    const EDITION_DEFAULTS: RuleMask = {
+        let macros = Rule::NoMacrosInBlazeEdition.bit();
+        let safety = if edition::BlazeEdition::LATEST.is_blaze_safe_by_default() {
+            Self::DEFAULT_DENY_MASK.without(macros)
+        } else {
+            RuleMask::EMPTY
+        };
+        if edition::BlazeEdition::LATEST.denies_macros() { safety.union(macros) } else { safety }
+    };
+
     /// Every rule that applies exclusively on Blaze editions (`.bl` / `blaze-2026.11` /
     /// `blaze-2027`, complete no-op on Rust 2015–2024): the mandatory unsuppressible gates in
-    /// [`Self::BLAZE_EDITION_MASK`], [`Rule::BlazeEditionAsCast`], and
+    /// [`Self::BLAZE_EDITION_MASK`], [`Self::SAFETY_MASK`], and
     /// [`Rule::RedundantAutoDerive`].
-    pub(crate) const BLAZE_EDITION_ONLY_MASK: u128 =
-        Self::BLAZE_EDITION_MASK | Rule::BlazeEditionAsCast.bit() | Rule::RedundantAutoDerive.bit();
+    pub(crate) const BLAZE_EDITION_ONLY_MASK: RuleMask =
+        Self::BLAZE_EDITION_MASK.union(Self::SAFETY_MASK).union(Rule::RedundantAutoDerive.bit());
     /// Bitmask of [`Rule::COMPLEXITY_DENY`].
-    pub(crate) const COMPLEXITY_DENY_MASK: u128 = RuleSet::only(&Rule::COMPLEXITY_DENY).enabled;
+    pub(crate) const COMPLEXITY_DENY_MASK: RuleMask = RuleSet::only(&Rule::COMPLEXITY_DENY).enabled;
 
     /// Every rule, with [`RENAMES`].
-    pub const ALL: RuleSet = RuleSet { enabled: u128::MAX, renames: &RENAMES };
+    pub const ALL: RuleSet = RuleSet::only(&Rule::ALL);
 
     /// No rule runs: a driver makes no lint task for it.
     pub const fn is_empty(&self) -> bool {
-        self.enabled == 0
+        self.enabled.is_empty()
     }
 
     /// Only `rules`.
     pub const fn only(rules: &[Rule]) -> RuleSet {
-        let mut enabled = 0;
+        let mut enabled = RuleMask::EMPTY;
         let mut at = 0;
         // Bounded: one turn per rule given.
         while at < rules.len() {
-            enabled |= rules[at].bit();
+            enabled = enabled.union(rules[at].bit());
             at += 1;
         }
         RuleSet { enabled, renames: &RENAMES }
@@ -2050,37 +2285,55 @@ impl RuleSet {
 
     /// `self` and `rule`: how a workspace adds a rule its step does not run.
     pub const fn with(self, rule: Rule) -> RuleSet {
-        RuleSet { enabled: self.enabled | rule.bit(), renames: self.renames }
+        RuleSet { enabled: self.enabled.union(rule.bit()), renames: self.renames }
     }
 
     /// `self` with all deny-by-default complexity & bump-arena leak rules enabled
     /// ([`Rule::COMPLEXITY_DENY`]).
     pub const fn with_complexity_deny(self) -> RuleSet {
-        RuleSet { enabled: self.enabled | Self::COMPLEXITY_DENY_MASK, renames: self.renames }
+        RuleSet { enabled: self.enabled.union(Self::COMPLEXITY_DENY_MASK), renames: self.renames }
     }
 
     /// The same set with its Blaze edition gates made consistent with the active edition.
     pub(crate) const fn with_edition(self, blaze_edition: bool) -> RuleSet {
         let enabled = if blaze_edition {
-            self.enabled | Self::BLAZE_EDITION_MASK
+            self.enabled.union(Self::BLAZE_EDITION_MASK).union(Self::EDITION_DEFAULTS)
         } else {
-            self.enabled & !Self::BLAZE_EDITION_ONLY_MASK
+            self.enabled.without(Self::BLAZE_EDITION_ONLY_MASK)
         };
         RuleSet { enabled, ..self }
     }
 
     #[inline]
     pub const fn runs(&self, rule: Rule) -> bool {
-        self.enabled & rule.bit() != 0
+        self.enabled.contains(rule)
+    }
+
+    /// Only an active definition policy can take over from the legacy macro checks.
+    pub(crate) const fn macro_policy(&self, blaze_edition: bool) -> bool {
+        blaze_edition && edition::BlazeEdition::LATEST.denies_macros()
+            && self.runs(Rule::NoMacrosInBlazeEdition)
+    }
+
+    /// Whether direct use items must supply name bindings to sibling lint units.
+    pub const fn reads_module_bindings(&self) -> bool {
+        self.runs(Rule::PreferBstdBattery)
+            || self.runs(Rule::LossyIoInDigest)
+            || self.runs(Rule::AmbientHeap)
+            || self.runs(Rule::AmbientRead)
+            || self.runs(Rule::AmbientHasher)
+            || self.runs(Rule::Allocs)
+            || self.runs(Rule::AllocInLoop)
+            || self.runs(Rule::Clones)
     }
 
     #[inline]
-    pub(crate) const fn runs_any(&self, mask: u128) -> bool {
-        (self.enabled & mask) != 0
+    pub(crate) const fn runs_any(&self, mask: RuleMask) -> bool {
+        !self.enabled.intersect(mask).is_empty()
     }
 
     #[inline]
-    pub(crate) const fn enabled_bits(&self) -> u128 {
+    pub(crate) const fn enabled_bits(&self) -> RuleMask {
         self.enabled
     }
 
@@ -2095,8 +2348,9 @@ impl RuleSet {
     /// with another count keys every record apart, so an older record is a miss, never read with
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 1");
-        hasher.update(&(Rule::COUNT as u32).to_le_bytes());
+        // Shared token and suppression semantics affect partial rule sets too.
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 28");
+        hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
                 hasher.update(&rule.id().to_le_bytes());
@@ -2104,9 +2358,9 @@ impl RuleSet {
             }
         }
         for rename in self.renames {
-            hasher.update(&[rename.owner as u8]);
+            hasher.update(&[core::intrinsics::discriminant_value(&rename.owner)]);
             for part in [rename.old, rename.new, rename.suffix] {
-                hasher.update(&(part.len() as u32).to_le_bytes());
+                hasher.update(&low_u32(part.len()).to_le_bytes());
                 hasher.update(part.as_bytes());
             }
         }
@@ -2133,11 +2387,11 @@ impl Levels {
     pub const ADVICE: Levels = Levels([Level::Advice; Rule::COUNT]);
 
     pub const fn of(&self, rule: Rule) -> Level {
-        self.0[rule as usize - 1]
+        self.0[rule.index() - 1]
     }
 
     pub const fn with(mut self, rule: Rule, level: Level) -> Levels {
-        self.0[rule as usize - 1] = level;
+        self.0[rule.index() - 1] = level;
         self
     }
 }
@@ -2191,7 +2445,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 46] = [
+    pub const EDITION: [Rule; 76] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2228,9 +2482,11 @@ impl Step {
         Rule::ManualCapThreading,
         Rule::NonLinearTransfer,
         Rule::PreferExpectOverAllow,
-        Rule::WildcardInIrMatch,
         Rule::SwallowedErrorCause,
         Rule::LossyMapErr,
+        Rule::IgnoredFallibleResult,
+        Rule::EagerOkOrConstruct,
+        Rule::LargeResultErr,
         Rule::SilentStoreErrorDrop,
         Rule::IncompleteKeyHashDestructure,
         Rule::BlazeEditionAsCast,
@@ -2238,6 +2494,34 @@ impl Step {
         Rule::QuadraticLoopOp,
         Rule::MaxComplexityAttr,
         Rule::RedundantAutoDerive,
+        Rule::FailOpenBudgetBreak,
+        Rule::BoolStateAcrossTry,
+        Rule::LossyIoInDigest,
+        Rule::NestedLinearScan,
+        Rule::UncheckedAlignRound,
+        Rule::BrandedAllocNew,
+        Rule::UncheckedSliceCopyCast,
+        Rule::UncheckedSymbolUnderscoreStrip,
+        Rule::TransmuteLifetimeExtend,
+        Rule::UncheckedNanPartialCmpSort,
+        Rule::UnboundedWithCapacity,
+        Rule::Stage0UnsupportedStd,
+        Rule::UnorderedMapIterInCodegen,
+        Rule::UnwrapExpectInProd,
+        Rule::UncheckedIndexInProd,
+        Rule::ForbidUnsafeByDefault,
+        Rule::NoMacrosInBlazeEdition,
+        Rule::UnusedNonUnitReturn,
+        Rule::LegacyVecInBlazeEdition,
+        Rule::GlobImport,
+        Rule::LegacyEffectAttr,
+        Rule::ReversedSyntaxSugar,
+        Rule::AmbiguousPositionalArgs,
+        Rule::UncheckedIntArith,
+        Rule::LegacyContainerWrapper,
+        Rule::AsyncAwaitInEdition,
+        Rule::LegacyProofSyntax,
+        Rule::AdHocConstOrSafePrefix,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2290,9 +2574,10 @@ impl Step {
                 .with(Rule::ImpureCombinatorCapture)
                 .with(Rule::ManualOptionResultCombinator)
                 .with(Rule::PreferExpectOverAllow)
-                .with(Rule::WildcardInIrMatch)
                 .with(Rule::SwallowedErrorCause)
                 .with(Rule::LossyMapErr)
+                .with(Rule::EagerOkOrConstruct)
+                .with(Rule::LargeResultErr)
                 .with(Rule::SilentStoreErrorDrop)
                 .with(Rule::IncompleteKeyHashDestructure)
                 .with(Rule::BlazeEditionAsCast)
@@ -2300,12 +2585,41 @@ impl Step {
                 .with(Rule::InterleavedBumpVecPush)
                 .with(Rule::QuadraticLoopOp)
                 .with(Rule::MaxComplexityAttr)
-                .with(Rule::RedundantAutoDerive),
+                .with(Rule::RedundantAutoDerive)
+                .with(Rule::FailOpenBudgetBreak)
+                .with(Rule::BoolStateAcrossTry)
+                .with(Rule::LossyIoInDigest)
+                .with(Rule::NestedLinearScan)
+                .with(Rule::UncheckedAlignRound)
+                .with(Rule::BrandedAllocNew)
+                .with(Rule::UncheckedSliceCopyCast)
+                .with(Rule::UncheckedSymbolUnderscoreStrip)
+                .with(Rule::TransmuteLifetimeExtend)
+                .with(Rule::UncheckedNanPartialCmpSort)
+                .with(Rule::UnboundedWithCapacity)
+                .with(Rule::Stage0UnsupportedStd)
+                .with(Rule::UnorderedMapIterInCodegen)
+                .with(Rule::UnwrapExpectInProd)
+                .with(Rule::UncheckedIndexInProd)
+                .with(Rule::ForbidUnsafeByDefault)
+                .with(Rule::NoMacrosInBlazeEdition)
+                .with(Rule::IgnoredFallibleResult)
+                .with(Rule::UnusedNonUnitReturn)
+                .with(Rule::LegacyVecInBlazeEdition)
+                .with(Rule::GlobImport)
+                .with(Rule::LegacyEffectAttr)
+                .with(Rule::ReversedSyntaxSugar)
+                .with(Rule::AmbiguousPositionalArgs)
+                .with(Rule::UncheckedIntArith)
+                .with(Rule::LegacyContainerWrapper)
+                .with(Rule::AsyncAwaitInEdition)
+                .with(Rule::LegacyProofSyntax)
+                .with(Rule::AdHocConstOrSafePrefix),
         }
     }
 
-    /// The levels this step prints its findings at: advice for every token rule (one a step
-    /// does not run makes no finding). A typed rule ([`Rule::typed`]) files its findings at
+    /// Token rules default to advice unless overridden below. A token rule a step does
+    /// not run makes no finding. A typed rule ([`Rule::typed`]) files its findings at
     /// every step, so its level is what turns it on: `args-inline` is off below
     /// [`Step::Edition`] (a blaze-edition API rule), advice there, an error in [`Step::Strict`];
     /// `unsafe-op-in-unsafe-fn` is Rust's own warning, advice at every step (the levels start
@@ -2316,8 +2630,43 @@ impl Step {
             Step::Edition => Level::Advice,
             Step::Strict => Level::Error,
         };
+        let edition_error = match self {
+            Step::Rust | Step::Suggest => Level::Off,
+            Step::Edition | Step::Strict => Level::Error,
+        };
         Levels::ADVICE
             .with(Rule::ArgsInline, args_inline)
+            .with(Rule::WildcardEnumMatch, edition_error)
+            .with(Rule::FailOpenBudgetBreak, edition_error)
+            .with(Rule::BoolStateAcrossTry, edition_error)
+            .with(Rule::LossyIoInDigest, edition_error)
+            .with(Rule::NestedLinearScan, edition_error)
+            .with(Rule::UncheckedAlignRound, edition_error)
+            .with(Rule::BrandedAllocNew, edition_error)
+            .with(Rule::UncheckedSliceCopyCast, edition_error)
+            .with(Rule::UncheckedSymbolUnderscoreStrip, edition_error)
+            .with(Rule::TransmuteLifetimeExtend, edition_error)
+            .with(Rule::UncheckedNanPartialCmpSort, edition_error)
+            .with(Rule::UnboundedWithCapacity, edition_error)
+            .with(Rule::Stage0UnsupportedStd, edition_error)
+            .with(Rule::UnorderedMapIterInCodegen, edition_error)
+            .with(Rule::UnwrapExpectInProd, edition_error)
+            .with(Rule::UncheckedIndexInProd, edition_error)
+            .with(Rule::ForbidUnsafeByDefault, edition_error)
+            .with(Rule::NoMacrosInBlazeEdition, edition_error)
+            .with(Rule::LossyMapErr, edition_error)
+            .with(Rule::IgnoredFallibleResult, edition_error)
+            .with(Rule::UnusedNonUnitReturn, edition_error)
+            .with(Rule::LegacyVecInBlazeEdition, edition_error)
+            .with(Rule::GlobImport, edition_error)
+            .with(Rule::LegacyEffectAttr, edition_error)
+            .with(Rule::ReversedSyntaxSugar, edition_error)
+            .with(Rule::AmbiguousPositionalArgs, edition_error)
+            .with(Rule::UncheckedIntArith, edition_error)
+            .with(Rule::LegacyContainerWrapper, edition_error)
+            .with(Rule::AsyncAwaitInEdition, edition_error)
+            .with(Rule::LegacyProofSyntax, edition_error)
+            .with(Rule::AdHocConstOrSafePrefix, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)
@@ -2332,7 +2681,6 @@ impl Step {
             .with(Rule::ManualCapThreading, Level::Error)
             .with(Rule::NonLinearTransfer, Level::Error)
             .with(Rule::PreferExpectOverAllow, Level::Error)
-            .with(Rule::WildcardInIrMatch, Level::Error)
             .with(Rule::SwallowedErrorCause, Level::Error)
             .with(Rule::IncompleteKeyHashDestructure, Level::Error)
             .with(Rule::BlazeEditionAsCast, Level::Error)
@@ -2367,13 +2715,13 @@ impl Cost {
     /// The sites tried for `rule`.
     #[inline]
     pub const fn of(&self, rule: Rule) -> u32 {
-        self.0[rule as usize - 1]
+        self.0[rule.index() - 1]
     }
 
     /// One more site tried for `rule`.
     #[inline]
     pub(crate) fn add(&mut self, rule: Rule) {
-        let at = rule as usize - 1;
+        let at = rule.index() - 1;
         self.0[at] = self.0[at].saturating_add(1);
     }
 
@@ -2409,7 +2757,7 @@ pub enum LintError {
     /// A hole is out of order, overlaps the one before, ends past the text, or splits a
     /// character.
     BadHole { index: usize, hole: Span },
-    /// A ZIR item's range is absent or escapes its source, or a plan has no matching ZIR unit.
+    /// A ZIR unit has invalid source bytes or ranges, or a plan has no matching ZIR unit.
     BadZirUnit { unit: usize },
     /// A column would hold more entries than a `u32` counts.
     TooMany,
@@ -2422,7 +2770,10 @@ pub enum LintError {
 
 #[inline]
 fn count(n: usize) -> Result<u32, LintError> {
-    u32::try_from(n).map_err(|_| LintError::TooMany)
+    if n > index(u32::MAX) {
+        return Err(LintError::TooMany);
+    }
+    Ok(low_u32(n))
 }
 
 /// Lints one item that is its whole file (a test's text, a one-item file): [`lint_in`] with the
@@ -2605,7 +2956,7 @@ pub fn unused_imports_for_range<'a>(
     };
     linted.cost.add_all(&done.cost);
     let map_span = |s: Span| -> Option<Span> {
-        if s.start < base || s.end > end {
+        if s.start < base || s.end < s.start || s.end > end {
             return None;
         }
         Some(Span::new(s.start - base, s.end - base))

@@ -136,7 +136,7 @@ fn finish(w: &World, bb: &Bb, owner: ItemKey, root: ExprId, x: PatId, srcs: Vec<
         diags: c.diags.iter().map(|d| (d.code, d.at.start)).collect(),
         adj: srcs.iter().map(|&e| adjusts(&w.fx, &c, e)).collect(),
         srcs,
-        x: show(&w.fx, c.types.view(), c.local_ty[x.0 as usize]),
+        x: show(&w.fx, c.types.view(), c.local_ty[x.ix()]),
     }
 }
 
@@ -206,6 +206,66 @@ fn main_of(w: &World) -> ItemKey {
 
 fn feat_of(w: &World) -> ItemKey {
     w.feat
+}
+
+/// The item's output can unify even with the async closure's future. Only
+/// a synchronous closure may reify to the common pointer.
+#[test]
+fn closure_join_requires_a_synchronous_closure() {
+    let mut fx = Fx::new();
+    let output = fx.param(0);
+    fx.func("make", 1, &[], output, Vec::new());
+    let unit = fx.unit();
+    let owner = fx.func("main", 0, &[], unit, Vec::new());
+    fx.finish();
+    for is_async in [false, true] {
+        let mut b = Bb::new();
+        let body = b.bool();
+        let closure = if is_async { b.async_closure(&[], body) } else { b.closure(&[], body) };
+        let item = b.path(&["make"]);
+        let array = b.array(&[closure, item]);
+        let stmt = b.semi(array);
+        let root = b.block(&[stmt], None);
+        let c = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
+        if is_async {
+            assert!(c.diags.iter().any(|d| d.code == DiagCode::IncompatibleArms), "{:?}", c.diags);
+            assert_eq!(adjusts(&fx, &c, closure), "");
+        } else {
+            assert!(c.diags.is_empty(), "{:?}", c.diags);
+            assert!(adjusts(&fx, &c, closure).contains("ClosureFnPointer"));
+        }
+    }
+}
+
+#[test]
+fn repeated_capturing_closure_keeps_its_identity() {
+    let mut fx = Fx::new();
+    let copy = fx.tr("Copy", 1, Vec::new(), &[]);
+    fx.lang(crate::ids::LangItem::Copy, copy);
+    let byte = fx.ty(PNode::Uint(UintTy::U8));
+    fx.imp("impl Copy for u8", 0, byte, Some((copy, &[])), &[], Vec::new());
+    let unit = fx.unit();
+    let owner = fx.func("main", 0, &[byte], unit, Vec::new());
+    fx.finish();
+    let mut b = Bb::new();
+    let x = b.param("x");
+    let body = b.local(x);
+    let closure = b.closure(&[], body);
+    let f = b.bind("f");
+    let bind = b.let_(f, None, closure);
+    let mut sources = Vec::new();
+    for _ in 0..200 {
+        sources.push(b.local(f));
+    }
+    let array = b.array(&sources);
+    let stmt = b.semi(array);
+    let root = b.block(&[bind, stmt], None);
+    let c = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
+    assert!(c.diags.is_empty(), "{:?}", c.diags);
+    for src in sources {
+        assert_eq!(c.expr_ty[src.ix()], c.expr_ty[closure.ix()]);
+        assert_eq!(adjusts(&fx, &c, src), "");
+    }
 }
 
 /// Case 1: `let x: fn(u8) -> u8 = tf;`, `match .. { tf, f }` and `{ f, tf }` in `main` are each

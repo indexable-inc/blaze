@@ -1,6 +1,6 @@
 //! Sans-IO command-line argument parser for `blaze-bootstrap`.
 
-use blaze_own::{Alloc, DropWith, cap::Box};
+use blaze_own::{ABox, Alloc};
 use crate::guarded::{Buffer, Text};
 use blaze_typeck::ItemKey;
 
@@ -9,25 +9,40 @@ use crate::error::{BootstrapError, fmt_msg};
 /// Usage text printed for `--help` / `-h`.
 pub const USAGE: &str = "\
 usage: blaze-bootstrap build [OPTIONS]
+       blaze-bootstrap run [OPTIONS] [-- [ARGS...]]
 
 Offline Stage-1 bootstrap compiler over Blaze's severed core compiler crates.
-Zero network, zero CAS store, zero JIT, zero daemon, zero sockets.
+build compiles and links an executable offline.
+run JIT-compiles functions on first use and forwards arguments after -- to the binary.
 
 OPTIONS:
   --manifest-path <Cargo.toml>   Path to workspace or package Cargo.toml (default: Cargo.toml)
-  -p, --package <package>        Package to build
-  --bin <name>                   Binary target name to compile and link
+  -p, --package <package>        Package to build or run
+  --bin <name>                   Binary target name
   --target <triple>              Target triple (aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu)
+                                 run requires the host triple (default)
+  --cache-dir <dir>              Reuse compiled functions (defaults to BLAZE_BOOTSTRAP_CACHE if set)
+  --sysroot <path>               Offline toolchain shelf directory (default: $HOME/.blaze/toolchain)
+  -h, --help                     Print this help text
+
+RUN ONLY:
+  --opt                          Optimize on first call (default: fast JIT)
+
+BUILD ONLY:
   -o, --out <output-binary>      Explicit output executable path
   --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
-  --sysroot <path>               Offline toolchain shelf directory (default: $HOME/.blaze/toolchain)
   --print-closure                Print resolved crate graph in topological order and exit
+                                 For offline build scripts, save Cargo stdout at the listed
+                                 build-script path under --out-dir and generated files in
+                                 the adjacent out/ directory. Use macro-build-script for WASI.
+                                 After a fresh capture, save the reported 64 hex digits in
+                                 the adjacent digest file. Refresh all three on input changes.
+                                 Run uses target/blaze-bootstrap.
   --check-item <selector,...>    Check functions or evaluate free constants by key without linking
                                  Separate crate::function names or 32-digit hex keys with commas
   --check-changes <manifest>     Type-check bodies touched by workspace-relative changes
                                  Tab-separated path, new start (1-based), new count per row
                                  Count 0 means deletion after start (0 before the first line)
-  -h, --help                     Print this help text
 ";
 
 /// Parsed top-level CLI action.
@@ -35,39 +50,44 @@ OPTIONS:
 pub enum CliAction<'a> {
     Help,
     Build(BuildCommand<'a>),
+    Run(RunCommand<'a>),
 }
 
-/// Keep the large argument record off the action's stack frame. Taking the box
-/// releases its allocation and all nested argument guards exactly once.
-pub struct BuildCommand<'a>(Option<Box<BuildArgs<'a>>>, Alloc<'a>);
+pub type BuildCommand<'a> = Command<'a, BuildArgs<'a>>;
+pub type RunCommand<'a> = Command<'a, RunArgs<'a>>;
 
-impl Drop for BuildCommand<'_> {
-    fn drop(&mut self) {
-        blaze_own::take_option(&mut self.0).drop_with(self.1);
-    }
+/// Shared workspace options and guest arguments, excluding the binary name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RunArgs<'a> {
+    pub build: BuildArgs<'a>,
+    pub opt: bool,
+    pub args: Buffer<'a, Text<'a>>,
 }
 
-impl<'a> core::ops::Deref for BuildCommand<'a> {
-    type Target = BuildArgs<'a>;
+/// The allocator-owning box keeps the record live until the command drops.
+pub struct Command<'a, T>(ABox<'a, T>);
+
+impl<T> core::ops::Deref for Command<'_, T> {
+    type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_deref().expect("command is live until drop")
+        &self.0
     }
 }
 
-impl core::fmt::Debug for BuildCommand<'_> {
+impl<T: core::fmt::Debug> core::fmt::Debug for Command<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Debug::fmt(&**self, f)
     }
 }
 
-impl PartialEq for BuildCommand<'_> {
+impl<T: PartialEq> PartialEq for Command<'_, T> {
     fn eq(&self, other: &Self) -> bool {
         **self == **other
     }
 }
 
-impl Eq for BuildCommand<'_> {}
+impl<T: Eq> Eq for Command<'_, T> {}
 
 /// Validate probe syntax before opening a workspace or the toolchain shelf.
 #[derive(Debug, PartialEq, Eq)]
@@ -104,8 +124,12 @@ pub fn parse_changes<'a>(
         if start.starts_with('+') || count.starts_with('+') {
             return Err(invalid("start and count must be unsigned decimal integers"));
         }
-        let start = start.parse::<u32>().map_err(|_| invalid("expected a decimal u32 start"))?;
-        let count = count.parse::<u32>().map_err(|_| invalid("expected a decimal u32 count"))?;
+        let start = start.parse::<u32>().map_err(|why| BootstrapError::Cli(fmt_msg(
+            format_args!("--check-changes {manifest}:{line}: invalid decimal u32 start {start}: {why:?}"), alloc,
+        )))?;
+        let count = count.parse::<u32>().map_err(|why| BootstrapError::Cli(fmt_msg(
+            format_args!("--check-changes {manifest}:{line}: invalid decimal u32 count {count}: {why:?}"), alloc,
+        )))?;
         if count != 0 && start == 0 {
             return Err(invalid("start is one-based except for deletions"));
         }
@@ -136,6 +160,7 @@ pub struct BuildArgs<'a> {
     pub target: Option<Text<'a>>,
     pub out: Option<Text<'a>>,
     pub out_dir: Option<Text<'a>>,
+    pub cache_dir: Option<Text<'a>>,
     pub sysroot: Option<Text<'a>>,
     pub print_closure: bool,
     pub check_items: Option<Buffer<'a, CheckItem<'a>>>,
@@ -151,6 +176,7 @@ impl<'a> BuildArgs<'a> {
             target: None,
             out: None,
             out_dir: None,
+            cache_dir: None,
             sysroot: None,
             print_closure: false,
             check_items: None,
@@ -167,6 +193,17 @@ impl<'a> BuildArgs<'a> {
             selectors.push(CheckItem::parse(selector)?);
         }
         self.check_items = Some(selectors);
+        Ok(())
+    }
+
+    fn set_cache_dir(&mut self, path: Text<'a>) -> Result<(), BootstrapError<'a>> using alloc: Alloc<'a> {
+        if self.cache_dir.is_some() {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!("duplicate --cache-dir"), alloc)));
+        }
+        if path.as_str().trim().is_empty() || path.as_str().starts_with('-') {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!("--cache-dir requires a directory"), alloc)));
+        }
+        self.cache_dir = Some(path);
         Ok(())
     }
 
@@ -196,7 +233,9 @@ impl<'a> CheckItem<'a> {
                 name: Text::from_str_in(name, alloc),
             })
         } else {
-            let bytes = blaze_hex::decode_array::<16>(selector.as_bytes()).map_err(|_| malformed())?;
+            let bytes = blaze_hex::decode_array::<16>(selector.as_bytes()).map_err(|why| BootstrapError::Cli(fmt_msg(
+                format_args!("--check-item expects 32 hex digits or crate::function, got `{selector}`: {why:?}"), alloc,
+            )))?;
             Ok(CheckItem::Key(ItemKey(u128::from_be_bytes(bytes))))
         }
     }
@@ -210,35 +249,52 @@ pub fn parse_args<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<CliAction<'a>, 
 fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> using alloc: Alloc<'a> {
     let Some((&first, rest)) = args.split_first() else {
         return Err(BootstrapError::Cli(fmt_msg(
-            format_args!("expected subcommand `build` (pass --help for usage)"),
+            format_args!("expected subcommand `build` or `run` (pass --help for usage)"),
             alloc,
         )));
     };
     if first == "-h" || first == "--help" || first == "help" {
         return Ok(CliAction::Help);
     }
-    if first != "build" {
+    let run = first == "run";
+    if !run && first != "build" {
         return Err(BootstrapError::Cli(fmt_msg(
-            format_args!("unknown subcommand `{first}`; expected `build`"),
+            format_args!("unknown subcommand `{first}`; expected `build` or `run`"),
             alloc,
         )));
     }
 
+    // Split before parsing so a missing option value cannot consume the separator.
+    let mut guest: &[&str] = &[];
+    let mut rest = rest;
+    if run {
+        if let Some(index) = rest.iter().position(|arg| *arg == "--") {
+            let (Some(options), Some(args)) = (rest.get(..index), rest.get(index + 1..)) else {
+                return Err(BootstrapError::Cli(fmt_msg(format_args!("invalid run argument boundary"), alloc)));
+            };
+            guest = args;
+            rest = options;
+        }
+    }
     let mut parsed = BuildArgs::empty();
+    let mut opt = false;
     let mut i = 0usize;
-    while i < rest.len() {
-        let arg = rest[i];
+    while let Some(&arg) = rest.get(i) {
         match arg {
             "-h" | "--help" => return Ok(CliAction::Help),
-            "--print-closure" => {
+            "--opt" if run => {
+                opt = true;
+                i += 1;
+            }
+            "--print-closure" if !run => {
                 parsed.print_closure = true;
                 i += 1;
             }
-            "--check-item" => {
+            "--check-item" if !run => {
                 let val = take_value(rest, &mut i, arg)?;
                 parsed.set_check_item(val)?;
             }
-            "--check-changes" => {
+            "--check-changes" if !run => {
                 let val = take_value(rest, &mut i, arg)?;
                 parsed.set_check_changes(val)?;
             }
@@ -258,13 +314,17 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
                 let val = take_value(rest, &mut i, "--target")?;
                 parsed.target = Some(val);
             }
-            "-o" | "--out" => {
+            "-o" | "--out" if !run => {
                 let val = take_value(rest, &mut i, arg)?;
                 parsed.out = Some(val);
             }
-            "--out-dir" => {
+            "--out-dir" if !run => {
                 let val = take_value(rest, &mut i, "--out-dir")?;
                 parsed.out_dir = Some(val);
+            }
+            "--cache-dir" => {
+                let val = take_value(rest, &mut i, arg)?;
+                parsed.set_cache_dir(val)?;
             }
             "--sysroot" => {
                 let val = take_value(rest, &mut i, "--sysroot")?;
@@ -274,18 +334,19 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
                 if let Some((flag, val)) = other.split_once('=') {
                     let s = Text::from_str_in(val, alloc);
                     match flag {
-                        "--check-item" => parsed.set_check_item(s)?,
-                        "--check-changes" => parsed.set_check_changes(s)?,
+                        "--check-item" if !run => parsed.set_check_item(s)?,
+                        "--check-changes" if !run => parsed.set_check_changes(s)?,
                         "--manifest-path" => parsed.manifest_path = Some(s),
                         "--package" => parsed.package = Some(s),
                         "--bin" => parsed.bin = Some(s),
                         "--target" => parsed.target = Some(s),
-                        "--out" => parsed.out = Some(s),
-                        "--out-dir" => parsed.out_dir = Some(s),
+                        "--out" if !run => parsed.out = Some(s),
+                        "--out-dir" if !run => parsed.out_dir = Some(s),
+                        "--cache-dir" => parsed.set_cache_dir(s)?,
                         "--sysroot" => parsed.sysroot = Some(s),
-                        _ => {
+                        unknown => {
                             return Err(BootstrapError::Cli(fmt_msg(
-                                format_args!("unknown flag `{other}`"),
+                                format_args!("unknown flag `{unknown}={val}`"),
                                 alloc,
                             )));
                         }
@@ -301,6 +362,14 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
         }
     }
 
+    if run {
+        let mut args = Buffer::with_capacity_in(guest.len(), alloc);
+        for &arg in guest {
+            args.push(Text::from_str_in(arg, alloc));
+        }
+        let command = ABox::new_in(RunArgs { build: parsed, opt, args }, alloc);
+        return Ok(CliAction::Run(Command(command)));
+    }
     if parsed.check_changes.is_some()
         && (parsed.check_items.is_some() || parsed.print_closure || parsed.out.is_some())
     {
@@ -315,8 +384,7 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
             alloc,
         )));
     }
-    let args = Box::new(parsed);
-    Ok(CliAction::Build(BuildCommand(Some(args), alloc)))
+    Ok(CliAction::Build(Command(ABox::new_in(parsed, alloc))))
 }
 
 fn take_value<'a>(
@@ -340,6 +408,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opt_only_selects_optimized_jit_before_the_run_separator() {
+        use blaze_own::testing::{Counting, TestHeap};
+
+        let blocks = Counting::new(TestHeap);
+        let erased = blaze_own::Erased::new(&blocks);
+        let alloc = erased.handle();
+        let CliAction::Run(command) = parse_args(&["run", "--opt"], alloc).unwrap()
+            else { panic!("expected optimized run") };
+        assert!(command.opt);
+        drop(command);
+        blocks.assert_empty();
+
+        let CliAction::Run(command) = parse_args(&["run", "--", "--opt"], alloc).unwrap()
+            else { panic!("expected fast run") };
+        assert!(!command.opt);
+        assert_eq!(command.args[0].as_str(), "--opt");
+        drop(command);
+        blocks.assert_empty();
+
+        assert!(matches!(parse_args(&["build", "-p", "demo", "--opt"], alloc),
+            Err(BootstrapError::Cli(_))));
+        blocks.assert_empty();
+    }
+
+    #[test]
+    fn run_forwards_guest_arguments_verbatim_and_releases_storage() {
+        use blaze_own::testing::{Counting, TestHeap};
+
+        let blocks = Counting::new(TestHeap);
+        let erased = blaze_own::Erased::new(&blocks);
+        let alloc = erased.handle();
+        let CliAction::Run(command) = parse_args(&[
+            "run", "-p", "mypkg", "--bin", "mybin", "--cache-dir", "/tmp/c",
+            "--", "arg1", "--flag", "arg2", "--help", "--", "", "a b",
+        ], alloc).unwrap() else { panic!("expected run arguments") };
+        assert_eq!(command.build.package.as_deref(), Some("mypkg"));
+        assert_eq!(command.build.bin.as_deref(), Some("mybin"));
+        assert_eq!(command.build.cache_dir.as_deref(), Some("/tmp/c"));
+        let expected = ["arg1", "--flag", "arg2", "--help", "--", "", "a b"];
+        assert!(command.args.iter().map(Text::as_str).eq(expected));
+        drop(command);
+        blocks.assert_empty();
+
+        for flag in ["-h", "--help"] {
+            assert_eq!(parse_args(&["run", "-p", "demo", flag], alloc).unwrap(), CliAction::Help);
+            blocks.assert_empty();
+        }
+        let invalid: &[&[&str]] = &[
+            &["run", "--flag", "--", "arg1"],
+            &["run", "--unknown=value"],
+            &["run", "arg1"],
+            &["run", "-p", "--", "guest"],
+            &["run", "--out-dir=dir"],
+            &["run", "-o", "bin"],
+            &["run", "--print-closure"],
+            &["run", "--check-item", "a::f"],
+            &["run", "--check-changes=changes.tsv"],
+            &["run", "--cache-dir=a", "--cache-dir=b"],
+            &["build", "--", "arg1"],
+        ];
+        for args in invalid {
+            assert!(matches!(parse_args(args, alloc), Err(BootstrapError::Cli(_))), "{args:?}");
+            blocks.assert_empty();
+        }
+    }
+
+    #[test]
+    fn run_defaults_to_empty_arguments_and_accepts_shared_options() {
+        let arena = blaze_own::HeapArena::new();
+        let CliAction::Run(defaults) = parse_args(&["run"], arena.alloc()).unwrap()
+            else { panic!("expected run defaults") };
+        assert_eq!(defaults.build, BuildArgs::empty());
+        assert!(defaults.args.is_empty());
+        let CliAction::Run(command) = parse_args(&[
+            "run", "--manifest-path", "demo/Cargo.toml", "--sysroot=/offline", "--package=pkg",
+            "--target", "aarch64-apple-darwin", "--",
+        ], arena.alloc()).unwrap() else { panic!("expected run arguments") };
+        assert_eq!(command.build.manifest_path.as_deref(), Some("demo/Cargo.toml"));
+        assert_eq!(command.build.sysroot.as_deref(), Some("/offline"));
+        assert_eq!(command.build.package.as_deref(), Some("pkg"));
+        assert_eq!(command.build.target.as_deref(), Some("aarch64-apple-darwin"));
+        assert!(command.args.is_empty());
+    }
+
+    #[test]
     fn command_storage_is_released_on_success_help_and_mid_parse_failure() {
         use blaze_own::testing::{Counting, TestHeap};
 
@@ -360,6 +513,40 @@ mod tests {
         assert!(matches!(&error, BootstrapError::Cli(_)));
         drop(error);
         blocks.assert_empty();
+    }
+
+    #[test]
+    fn cache_dir_accepts_both_forms_and_releases_storage_on_every_path() {
+        use blaze_own::testing::{Counting, TestHeap};
+
+        let blocks = Counting::new(TestHeap);
+        let erased = blaze_own::Erased::new(&blocks);
+        let alloc = erased.handle();
+        let valid: &[&[&str]] = &[
+            &["build", "--cache-dir", "fn cache"],
+            &["build", "--cache-dir=fn cache"],
+        ];
+        for args in valid {
+            let CliAction::Build(parsed) = parse_args(args, alloc).unwrap() else {
+                panic!("expected build arguments")
+            };
+            assert_eq!(parsed.cache_dir.as_deref(), Some("fn cache"));
+            drop(parsed);
+            blocks.assert_empty();
+        }
+        let invalid: &[&[&str]] = &[
+            &["build", "--cache-dir"],
+            &["build", "--cache-dir="],
+            &["build", "--cache-dir", " \t"],
+            &["build", "--cache-dir", "--print-closure"],
+            &["build", "--cache-dir=-bad"],
+            &["build", "--cache-dir", "first", "--cache-dir=second"],
+            &["build", "--cache-dir=first", "--cache-dir", "second"],
+        ];
+        for args in invalid {
+            assert!(matches!(parse_args(args, alloc), Err(BootstrapError::Cli(_))), "{args:?}");
+            blocks.assert_empty();
+        }
     }
 
     #[test]
@@ -429,6 +616,13 @@ mod tests {
         let Err(BootstrapError::Cli(msg)) = parse_changes("changes.tsv", "a.rs\t1\t1\nbad", arena.alloc())
             else { panic!("expected a malformed second row") };
         assert!(msg.as_str().contains("changes.tsv:2:"));
+        let Err(BootstrapError::Cli(msg)) = parse_changes("changes.tsv", "a.rs\t1\tx", arena.alloc())
+            else { panic!("expected a malformed count") };
+        assert!(msg.as_str().contains("changes.tsv:1: invalid decimal u32 count x:"));
+        let Err(BootstrapError::Cli(msg)) = parse_args(&["build", "--check-item", "abcd"], arena.alloc())
+            else { panic!("expected a short hex key") };
+        assert!(msg.as_str().contains("abcd"));
+        assert!(msg.as_str().contains("Length"));
     }
 
     #[test]

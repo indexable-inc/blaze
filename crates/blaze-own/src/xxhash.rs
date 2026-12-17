@@ -1,12 +1,8 @@
-//! High-throughput, zero-bounds-check 64-bit xxHash (`XXH64`) kernels backing `blaze-zstd`
+//! 64-bit xxHash (`XXH64`) kernels backing `blaze-zstd`
 //! (RFC 8878 content checksums) and `bstd::digest`.
 //!
-//! Reads four 64-bit lanes per 32-byte stripe directly via unaligned little-endian pointer loads
-//! (`core::ptr::read_unaligned`) into four independent register accumulators, eliminating per-stripe
-//! slice splits, bounds checks, and out-of-line helpers while remaining 100% bit-exact with the
-//! canonical XXH64 specification.
-
-use core::ptr;
+//! Each 32-byte stripe holds four little-endian lanes. Grouping bytes into arrays
+//! keeps the four accumulators independent and accepts any input alignment.
 
 use crate::Int;
 
@@ -39,20 +35,6 @@ const fn avalanche(mut h: u64) -> u64 {
     h
 }
 
-#[inline(always)]
-unsafe fn read_u64_le_at(p: *const u8, offset: usize) -> u64 {
-    // SAFETY: Caller guarantees `p..p + offset + 8` lies within a single readable slice.
-    let q = unsafe { p.add(offset) };
-    // SAFETY: Caller guarantees `q..q + 8` is readable.
-    u64::from_le(unsafe { ptr::read_unaligned(q.cast::<u64>()) })
-}
-
-#[inline(always)]
-unsafe fn read_u32_le(p: *const u8) -> u32 {
-    // SAFETY: Caller guarantees `p..p + 4` is readable.
-    u32::from_le(unsafe { ptr::read_unaligned(p.cast::<u32>()) })
-}
-
 /// Process every complete 32-byte stripe in `data` into the four XXH64 streaming accumulators `v`
 /// (`[v1, v2, v3, v4]`), returning the number of bytes consumed (`(data.len() / 32) * 32`).
 ///
@@ -60,39 +42,15 @@ unsafe fn read_u32_le(p: *const u8) -> u32 {
 /// tail buffer.
 #[inline]
 pub fn xxhash64_stripes(v: &mut [u64; 4], data: &[u8]) -> usize {
-    let consumed = data.len() & !31usize;
-    if consumed == 0 {
-        return 0;
+    let mut stripes = data.chunks_exact(32);
+    for stripe in &mut stripes {
+        for (acc, lane) in v.iter_mut().zip(stripe.chunks_exact(8)) {
+            let mut word = [0; 8];
+            word.copy_from_slice(lane);
+            *acc = round(*acc, u64::from_le_bytes(word));
+        }
     }
-
-    let mut p = data.as_ptr();
-    // SAFETY: `consumed <= data.len()`, so `p.add(consumed)` stays within or one-past-the-end of
-    // `data`'s allocation.
-    let limit = unsafe { p.add(consumed) };
-    let [mut v1, mut v2, mut v3, mut v4] = *v;
-
-    while p < limit {
-        // SAFETY: `p < limit` and `(limit - p)` is a positive multiple of 32, so `p..p + 32` lies
-        // strictly within `data[..consumed]`.
-        let l0 = unsafe { read_u64_le_at(p, 0) };
-        // SAFETY: `p..p + 32` lies strictly within `data[..consumed]`.
-        let l1 = unsafe { read_u64_le_at(p, 8) };
-        // SAFETY: `p..p + 32` lies strictly within `data[..consumed]`.
-        let l2 = unsafe { read_u64_le_at(p, 16) };
-        // SAFETY: `p..p + 32` lies strictly within `data[..consumed]`.
-        let l3 = unsafe { read_u64_le_at(p, 24) };
-
-        v1 = round(v1, l0);
-        v2 = round(v2, l1);
-        v3 = round(v3, l2);
-        v4 = round(v4, l3);
-
-        // SAFETY: `p < limit` and `(limit - p)` is a positive multiple of 32, so `p.add(32) <= limit`.
-        p = unsafe { p.add(32) };
-    }
-
-    *v = [v1, v2, v3, v4];
-    consumed
+    data.len() - stripes.remainder().len()
 }
 
 /// Compute the canonical one-shot 64-bit xxHash (`XXH64`) of `data` with `seed`.
@@ -100,71 +58,10 @@ pub fn xxhash64_stripes(v: &mut [u64; 4], data: &[u8]) -> usize {
 #[must_use]
 pub fn xxhash64_slice(data: &[u8], seed: u64) -> u64 {
     let len = data.len();
-    let (mut h, consumed) = if len >= 32 {
-        let mut v = [
-            seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2),
-            seed.wrapping_add(PRIME64_2),
-            seed,
-            seed.wrapping_sub(PRIME64_1),
-        ];
-        let consumed = xxhash64_stripes(&mut v, data);
-        let [v1, v2, v3, v4] = v;
-        let acc = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-        let acc = merge_round(acc, v1);
-        let acc = merge_round(acc, v2);
-        let acc = merge_round(acc, v3);
-        (merge_round(acc, v4), consumed)
-    } else {
-        (seed.wrapping_add(PRIME64_5), 0)
-    };
-
-    h = h.wrapping_add(len.widen_to::<u64>());
-
-    let mut rem = len - consumed;
-    // SAFETY: `consumed <= len`, so `data.as_ptr().add(consumed)` stays within or one-past-the-end
-    // of `data`'s allocation.
-    let mut p = unsafe { data.as_ptr().add(consumed) };
-
-    while rem >= 8 {
-        // SAFETY: `rem >= 8` guarantees `p..p + 8` lies within `data`.
-        let k1 = round(0, unsafe { read_u64_le_at(p, 0) });
-        h = (h ^ k1)
-            .rotate_left(27)
-            .wrapping_mul(PRIME64_1)
-            .wrapping_add(PRIME64_4);
-        // SAFETY: `rem >= 8` guarantees `p.add(8)` is at most one-past-the-end of `data`.
-        p = unsafe { p.add(8) };
-        rem -= 8;
-    }
-
-    if rem >= 4 {
-        // SAFETY: `rem >= 4` guarantees `p..p + 4` lies within `data`.
-        let k1 = u64::from(unsafe { read_u32_le(p) }).wrapping_mul(PRIME64_1);
-        h = (h ^ k1)
-            .rotate_left(23)
-            .wrapping_mul(PRIME64_2)
-            .wrapping_add(PRIME64_3);
-        // SAFETY: `rem >= 4` guarantees `p.add(4)` is at most one-past-the-end of `data`.
-        p = unsafe { p.add(4) };
-        rem -= 4;
-    }
-
-    while rem > 0 {
-        // SAFETY: `rem > 0` guarantees `p` points to a readable byte within `data`.
-        let byte = unsafe { *p };
-        h = (h ^ u64::from(byte).wrapping_mul(PRIME64_5))
-            .rotate_left(11)
-            .wrapping_mul(PRIME64_1);
-        // SAFETY: `rem > 0` guarantees `p.add(1)` is at most one-past-the-end of `data`.
-        p = unsafe { p.add(1) };
-        rem -= 1;
-    }
-
-    avalanche(h)
+    let mut state = Xxh64::new(seed);
+    state.total_len = len.widen_to::<u64>();
+    let consumed = xxhash64_stripes(&mut state.v, data);
+    state.finish_with_tail(data.get(consumed..).unwrap_or(&[]))
 }
 
 /// Streaming 64-bit xxHash (`XXH64`), used by RFC 8878 Zstandard content checksums and
@@ -210,15 +107,13 @@ impl Xxh64 {
                 self.buf_len += bytes.len();
                 return self;
             }
-            if let Some((head, tail)) = bytes.split_at_checked(need) {
-                if let Some(dst) = self.buf.get_mut(self.buf_len..32) {
-                    dst.copy_from_slice(head);
-                }
-                let stripe = self.buf;
-                let _ = xxhash64_stripes(&mut self.v, &stripe);
-                self.buf_len = 0;
-                bytes = tail;
+            let (head, tail) = bytes.split_at(need);
+            if let Some(dst) = self.buf.get_mut(self.buf_len..) {
+                dst.copy_from_slice(head);
             }
+            let _ = xxhash64_stripes(&mut self.v, &self.buf);
+            self.buf_len = 0;
+            bytes = tail;
         }
 
         let consumed = xxhash64_stripes(&mut self.v, bytes);
@@ -235,6 +130,11 @@ impl Xxh64 {
     /// Finalize and return the 64-bit `XXH64` hash without consuming the hasher state.
     #[must_use]
     pub fn finish(&self) -> u64 {
+        self.finish_with_tail(self.buf.get(..self.buf_len).unwrap_or(&[]))
+    }
+
+    #[inline]
+    fn finish_with_tail(&self, tail: &[u8]) -> u64 {
         let [v1, v2, v3, v4] = self.v;
         let mut h = if self.total_len >= 32 {
             let acc = v1
@@ -251,25 +151,26 @@ impl Xxh64 {
         };
         h = h.wrapping_add(self.total_len);
 
-        let mut rem = self.buf.get(..self.buf_len).unwrap_or(&[]);
-        while let Some((head, tail)) = rem.split_at_checked(8) {
-            if let Ok(arr) = <[u8; 8]>::try_from(head) {
-                let k1 = round(0, u64::from_le_bytes(arr));
-                h = (h ^ k1)
-                    .rotate_left(27)
-                    .wrapping_mul(PRIME64_1)
-                    .wrapping_add(PRIME64_4);
-            }
-            rem = tail;
+        let mut lanes = tail.chunks_exact(8);
+        for lane in &mut lanes {
+            let mut word = [0; 8];
+            word.copy_from_slice(lane);
+            let k1 = round(0, u64::from_le_bytes(word));
+            h = (h ^ k1)
+                .rotate_left(27)
+                .wrapping_mul(PRIME64_1)
+                .wrapping_add(PRIME64_4);
         }
-        if let Some((head, tail)) = rem.split_at_checked(4) {
-            if let Ok(arr) = <[u8; 4]>::try_from(head) {
-                h = (h ^ u64::from(u32::from_le_bytes(arr)).wrapping_mul(PRIME64_1))
-                    .rotate_left(23)
-                    .wrapping_mul(PRIME64_2)
-                    .wrapping_add(PRIME64_3);
-            }
-            rem = tail;
+        let mut rem = lanes.remainder();
+        if rem.len() >= 4 {
+            let (head, rest) = rem.split_at(4);
+            let mut word = [0u8; 4];
+            word.copy_from_slice(head);
+            h = (h ^ u64::from(u32::from_le_bytes(word)).wrapping_mul(PRIME64_1))
+                .rotate_left(23)
+                .wrapping_mul(PRIME64_2)
+                .wrapping_add(PRIME64_3);
+            rem = rest;
         }
         for &b in rem {
             h = (h ^ u64::from(b).wrapping_mul(PRIME64_5))
@@ -342,6 +243,19 @@ mod tests {
         assert_eq!(xxhash64_slice(&pat[..64], PRIME64_1), 0xEA2D_5E8A_98BE_C153);
         assert_eq!(xxhash64_slice(&pat, 0), 0x9959_4F48_2804_3D35);
         assert_eq!(xxhash64_slice(&pat, PRIME64_1), 0xD79C_60B9_4F81_CBF0);
+    }
+
+    #[test]
+    fn xxhash64_stripes_leave_every_partial_stripe_unconsumed() {
+        let mut raw = [0u8; 64];
+        fill_pattern(&mut raw);
+        let mut expected = [1, 2, 3, 4];
+        assert_eq!(xxhash64_stripes(&mut expected, &raw[1..33]), 32);
+        for tail_len in 0..32 {
+            let mut v = [1, 2, 3, 4];
+            assert_eq!(xxhash64_stripes(&mut v, &raw[1..33 + tail_len]), 32);
+            assert_eq!(v, expected);
+        }
     }
 
     #[test]

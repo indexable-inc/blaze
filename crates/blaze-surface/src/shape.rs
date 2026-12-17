@@ -147,7 +147,7 @@ const EXACT: u8 = 128;
 fn bit_width(bits: u8) -> Result<NonZeroU8, ShapeError> {
     match NonZeroU8::new(bits) {
         Some(width) if bits < EXACT && !matches!(bits, 8 | 16 | 32 | 64) => Ok(width),
-        _ => Err(ShapeError::Bytes { what: "invalid or noncanonical integer bit count" }),
+        Some(_) | None => Err(ShapeError::Bytes { what: "invalid or noncanonical integer bit count" }),
     }
 }
 
@@ -215,16 +215,44 @@ impl SelfShape {
             }
             Shape::Bool => SelfShape::plain(BOOL, 0, 0),
             Shape::Char => SelfShape::plain(CHAR, 0, 0),
-            Shape::Int(width) => SelfShape::plain(INT, width as u8, 0),
-            Shape::Uint(width) => SelfShape::plain(UINT, width as u8, 0),
+            Shape::Int(width) => {
+                let code = match width {
+                    IntWidth::Isize => 0,
+                    IntWidth::I8 => 1,
+                    IntWidth::I16 => 2,
+                    IntWidth::I32 => 3,
+                    IntWidth::I64 => 4,
+                    IntWidth::I128 => 5,
+                };
+                SelfShape::plain(INT, code, 0)
+            }
+            Shape::Uint(width) => {
+                let code = match width {
+                    UintWidth::Usize => 0,
+                    UintWidth::U8 => 1,
+                    UintWidth::U16 => 2,
+                    UintWidth::U32 => 3,
+                    UintWidth::U64 => 4,
+                    UintWidth::U128 => 5,
+                };
+                SelfShape::plain(UINT, code, 0)
+            }
             Shape::IntBits(w) => SelfShape::plain(INT, EXACT + bit_width(w.get())?.get(), 0),
             Shape::UintBits(w) => SelfShape::plain(UINT, EXACT + bit_width(w.get())?.get(), 0),
-            Shape::Float(width) => SelfShape::plain(FLOAT, width as u8, 0),
+            Shape::Float(width) => {
+                let code = match width {
+                    FloatWidth::F16 => 0,
+                    FloatWidth::F32 => 1,
+                    FloatWidth::F64 => 2,
+                    FloatWidth::F128 => 3,
+                };
+                SelfShape::plain(FLOAT, code, 0)
+            }
             Shape::Str => SelfShape::plain(STR, 0, 0),
             Shape::Array => SelfShape::plain(ARRAY, 0, 0),
             Shape::Slice => SelfShape::plain(SLICE, 0, 0),
-            Shape::Ref(mutability) => SelfShape::plain(REF, mutability as u8, 0),
-            Shape::Ptr(mutability) => SelfShape::plain(PTR, mutability as u8, 0),
+            Shape::Ref(mutability) => SelfShape::plain(REF, u8::from(mutability == Mutability::Mut), 0),
+            Shape::Ptr(mutability) => SelfShape::plain(PTR, u8::from(mutability == Mutability::Mut), 0),
             Shape::Never => SelfShape::plain(NEVER, 0, 0),
             Shape::Tuple(arity) => SelfShape::plain(TUPLE, 0, arity),
             Shape::FnPtr(arity) => SelfShape::plain(FN_PTR, 0, arity),
@@ -387,7 +415,7 @@ fn integer_shapes_have_one_encoding_per_width_and_sign() {
                 0..=5 => Some(Shape::Uint([Usize, U8, U16, U32, U64, U128][usize::from(code)])),
                 6..=128 | 136 | 144 | 160 | 192 => None,
                 _ => {
-                    let width = NonZeroU8::new(code - 128).expect("code above 128");
+                    let Some(width) = NonZeroU8::new(code - 128) else { panic!("code above 128") };
                     Some(if tag == 3 { Shape::IntBits(width) } else { Shape::UintBits(width) })
                 }
             };
@@ -400,7 +428,7 @@ fn integer_shapes_have_one_encoding_per_width_and_sign() {
         }
     }
     for bits in 1..=u8::MAX {
-        let width = NonZeroU8::new(bits).expect("positive bit count");
+        let Some(width) = NonZeroU8::new(bits) else { panic!("positive bit count") };
         let invalid = matches!(bits, 8 | 16 | 32 | 64 | 128..=255);
         assert_eq!(SelfShape::new(Shape::IntBits(width)).is_err(), invalid);
         assert_eq!(SelfShape::new(Shape::UintBits(width)).is_err(), invalid);

@@ -14,6 +14,7 @@ use crate::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
+    tests::model_ok,
     thread,
 };
 
@@ -36,14 +37,14 @@ fn lost_update() {
     let other = {
         let n = n.clone();
         thread::spawn(move || {
-            let v = *n.lock().unwrap();
-            *n.lock().unwrap() = v + 1;
+            let v = *model_ok(n.lock());
+            *model_ok(n.lock()) = v + 1;
         })
     };
-    let v = *n.lock().unwrap();
-    *n.lock().unwrap() = v + 1;
-    other.join().unwrap();
-    assert_eq!(*n.lock().unwrap(), 2, "a lost update");
+    let v = *model_ok(n.lock());
+    *model_ok(n.lock()) = v + 1;
+    model_ok(other.join());
+    assert_eq!(*model_ok(n.lock()), 2, "a lost update");
 }
 
 /// (a)'s claim as a value: bound 0 finds nothing, bound 1 finds the lost update, and the
@@ -72,7 +73,7 @@ fn lost_update_found(plant: Plant) -> Result<(Searched, Searched, Searched), Str
     match &again.found {
         Some(again_found)
             if again_found.what == found.what && again_found.schedule == found.schedule => {}
-        _ => return Err(format!("replaying `{}` did not fail the same way: {again}", found.schedule)),
+        Some(_) | None => return Err(format!("replaying `{}` did not fail the same way: {again}", found.schedule)),
     }
     Ok((none, one, again))
 }
@@ -87,7 +88,7 @@ fn a_lost_update_needs_one_preemption_and_replays_from_its_line() {
     let (none, one, again) = lost_update_found(Plant::None).unwrap_or_else(|why| panic!("{why}"));
     println!("{none}");
     println!("{one}");
-    let found = one.found.as_ref().expect("bound 1 found it");
+    let Some(found) = one.found.as_ref() else { panic!("bound 1 missed the lost update") };
     println!("{}", found.schedule);
     println!("{again}");
     assert!(found.schedule.starts_with("blaze-check schedule v1 "), "{}", found.schedule);
@@ -124,25 +125,25 @@ fn depth_three() {
     let a = {
         let (x, s) = (x.clone(), s.clone());
         thread::spawn(move || {
-            *x.lock().unwrap() = 1;
-            let seen = *s.lock().unwrap();
+            *model_ok(x.lock()) = 1;
+            let seen = *model_ok(s.lock());
             assert_ne!(seen, 1, "an ordering bug of depth 3");
         })
     };
     let b = thread::spawn(move || {
-        let read = *x.lock().unwrap();
+        let read = *model_ok(x.lock());
         if read == 1 {
-            *s.lock().unwrap() = 1;
+            *model_ok(s.lock()) = 1;
         }
-        *s.lock().unwrap() = 2;
+        *model_ok(s.lock()) = 2;
     });
     let c = thread::spawn(move || {
         z.fetch_add(1, Relaxed);
         z.fetch_add(1, Relaxed);
     });
-    a.join().unwrap();
-    b.join().unwrap();
-    c.join().unwrap();
+    model_ok(a.join());
+    model_ok(b.join());
+    model_ok(c.join());
 }
 
 /// (b) Prints (counts to verify):
@@ -157,7 +158,7 @@ fn priority_schedules_find_a_depth_three_bug() {
         .search(Strategy::Priority { depth: 3, runs: chance, seed: 7 }, depth_three)
         .unwrap_or_else(|refused| panic!("{refused}"));
     println!("{deep}");
-    let budget = deep.priority.expect("a priority search has a budget");
+    let Some(budget) = deep.priority else { panic!("missing priority search budget") };
     assert_eq!(budget.runs, priority_runs(budget.threads, budget.steps, 3, 2));
     let found = deep.found.as_ref().unwrap_or_else(|| panic!("depth 3 missed it: {deep}"));
     assert!(found.what.contains("an ordering bug of depth 3"), "{}", found.what);
@@ -181,15 +182,21 @@ fn priority_runs_follow_the_bound() {
     // 4 threads, 10 steps, depth 3: 400 * 2 * 2.302585093 = 1842.07 -> 1843.
     assert_eq!(priority_runs(4, 10, 3, 2), 1843);
     assert_eq!(priority_runs(8, u32::MAX, 9, 9), u64::MAX);
+    assert_eq!(priority_runs(2, 1, u32::MAX, 2), 10);
+    assert_eq!(priority_runs(2, 2, u32::MAX, 2), u64::MAX);
 }
 
 /// A schedule line of another version or form is refused by name. Prints nothing.
 #[test]
 fn a_schedule_line_of_another_version_is_refused() {
     let builder = builder();
-    let refused = builder.replay_line("blaze-check schedule v2 0011", || ()).unwrap_err();
+    let Err(refused) = builder.replay_line("blaze-check schedule v2 0011", || ()) else {
+        panic!("accepted an invalid schedule line");
+    };
     assert_eq!(refused, Refused::ScheduleVersion { found: "v2".to_owned() });
-    let refused = builder.replay_line("CHECK_REPLAY=0011", || ()).unwrap_err();
+    let Err(refused) = builder.replay_line("CHECK_REPLAY=0011", || ()) else {
+        panic!("accepted an invalid schedule line");
+    };
     assert!(matches!(refused, Refused::NotAScheduleLine { .. }), "{refused}");
 }
 
@@ -215,7 +222,7 @@ fn dpor_explores_what_check_explores() {
                 .collect();
             n.fetch_add(1, Relaxed);
             for other in others {
-                other.join().unwrap();
+                model_ok(other.join());
             }
             assert_eq!(n.load(Relaxed), 3);
         }
@@ -230,8 +237,6 @@ fn dpor_explores_what_check_explores() {
     assert!(searched.found.is_none(), "{searched}");
     assert_eq!(searched.executions, by_search.get());
     assert_eq!(by_check.get(), by_search.get(), "{searched}");
-    // The pin: `RMWS_EXECUTIONS` is the count `Builder::check` ran when this file was written.
-    // 0 until a run sets it: this assertion's message names the count to put here.
     assert_eq!(
         by_check.get(),
         RMWS_EXECUTIONS,
@@ -245,3 +250,255 @@ fn dpor_explores_what_check_explores() {
 /// The executions `Builder::check` runs of `rmws_never_lose_an_update`'s model at
 /// `max_preemptions = Some(3)`: to be set from the first run's failure message.
 const RMWS_EXECUTIONS: u64 = 26;
+
+#[test]
+fn a_blocked_main_can_hand_off_to_either_child_without_preemption() {
+    fn race() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let first = {
+            let n = n.clone();
+            thread::spawn(move || assert_eq!(n.fetch_add(1, Relaxed), 0, "second child won"))
+        };
+        let second = thread::spawn(move || {
+            n.fetch_add(1, Relaxed);
+        });
+        model_ok(first.join());
+        model_ok(second.join());
+    }
+    let mut builder = builder();
+    builder.max_preemptions = Some(0);
+    for strategy in [Strategy::Dpor, Strategy::Preemption { bound: 0 }] {
+        let run = model_ok(builder.search(strategy, race));
+        let Some(found) = run.found else { panic!("missed the second child winning") };
+        assert!(found.what.contains("second child won"), "{}", found.what);
+    }
+}
+
+#[test]
+fn replay_cannot_raise_the_branch_budget() {
+    use crate::path::Path;
+
+    assert!(Path::replay("{30}!", 1).is_ok());
+    assert!(Path::replay("{30}a!", 1).is_err());
+    let mut builder = builder();
+    builder.max_branches = 0;
+    assert!(matches!(
+        builder.replay_line("blaze-check schedule v1 .", || ()),
+        Err(Refused::BadSchedule { .. })
+    ));
+}
+
+#[test]
+fn replay_requires_a_recorded_branch_limit() {
+    use crate::path::{Path, Stuck};
+
+    let mut path = model_ok(Path::replay("a", 1));
+    assert!(matches!(path.branch_load(2), Ok(0)));
+    assert!(matches!(path.branch_spurious(), Err(Stuck::BadReplay(1, _))));
+
+    let mut builder = builder();
+    for limit in [0, 1] {
+        builder.max_branches = limit;
+        let Some(found) = model_ok(builder.search(Strategy::Dpor, thread::yield_now)).found else {
+            panic!("expected a finding");
+        };
+        let Some(truncated) = found.schedule.strip_suffix('!') else { panic!("missing branch limit") };
+        assert!(matches!(
+            builder.replay_line(truncated, thread::yield_now),
+            Err(Refused::BadSchedule { .. })
+        ));
+        // A recording carries its own bound, even with a larger local budget.
+        builder.max_branches = 10;
+        let Some(again) = model_ok(builder.replay_line(&found.schedule, thread::yield_now)).found else {
+            panic!("expected a finding");
+        };
+        assert_eq!(again.what, found.what);
+        assert_eq!(again.schedule, found.schedule);
+    }
+    // The terminal branch of an empty model consumes '.', leaving '!' unused.
+    assert!(matches!(
+        builder.replay_line("blaze-check schedule v1 .!", || ()),
+        Err(Refused::BadSchedule { .. })
+    ));
+}
+
+#[test]
+fn replay_requires_exactly_the_recorded_branches() {
+    let builder = builder();
+    for trail in ["{27", "..", "1", "a", "@"] {
+        let line = format!("blaze-check schedule v1 {trail}");
+        assert!(matches!(builder.replay_line(&line, || ()), Err(Refused::BadSchedule { .. })));
+    }
+    let panic_first = || -> () { panic!("before any switch") };
+    let Some(found) = model_ok(builder.search(Strategy::Dpor, panic_first)).found else {
+        panic!("expected a finding");
+    };
+    let Some(again) = model_ok(builder.replay_line(&found.schedule, panic_first)).found else {
+        panic!("expected a finding");
+    };
+    assert_eq!(found.what, again.what);
+}
+
+#[test]
+fn a_one_step_priority_drop_always_changes_the_winner() {
+    use crate::path::{Mark, Mode, Path};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Active;
+    marks[1] = Mark::Skip;
+    let mut path = Path::new(Mode::Explore, None, 1);
+    path.random(7, 1, 1);
+    let first = path.branch_thread(marks).unwrap_or_else(|_| panic!("one step"));
+    path.random(7, 2, 1);
+    let dropped = path.branch_thread(marks).unwrap_or_else(|_| panic!("one step"));
+    assert_ne!(first, dropped);
+}
+
+#[test]
+fn unbounded_dpor_can_switch_more_than_255_times() {
+    use crate::path::{Mark, Mode, Path};
+
+    let mut path = Path::new(Mode::Explore, None, 300);
+    for end in 0..=256 {
+        for step in 0..=end {
+            let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+            marks[step % 2] = Mark::Active;
+            marks[1 - step % 2] = Mark::Skip;
+            let chosen = path.branch_thread(marks).unwrap_or_else(|_| panic!("branch {step}"));
+            let switched = if step != end { 1 } else { 0 };
+            assert_eq!(chosen, Some((step + switched) % 2));
+        }
+        path.backtrack(end, 1 - end % 2);
+        assert!(path.step());
+    }
+}
+
+#[test]
+fn bounded_search_reports_branch_exhaustion_before_the_terminal_switch() {
+    let mut builder = builder();
+    let strategy = Strategy::Preemption { bound: 0 };
+    builder.max_branches = 1;
+    let exhausted = model_ok(builder.search(strategy, thread::yield_now));
+    let Some(found) = exhausted.found else { panic!("missing branch exhaustion") };
+    assert!(found.schedule.ends_with('!'));
+    builder.max_branches = 2;
+    let complete = model_ok(builder.search(strategy, thread::yield_now));
+    assert!(complete.found.is_none());
+    assert_eq!(complete.executions, 1);
+}
+
+#[test]
+fn bounded_search_explores_every_yielder_when_none_is_ready() {
+    use crate::path::{Mark, Path, schedules::Bounded};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Yield;
+    marks[1] = Mark::Yield;
+    let mut search = Bounded::new(0, Plant::None);
+    let mut first = model_ok(Path::prefix("", 1));
+    assert!(matches!(first.branch_thread(marks), Ok(Some(0))));
+    model_ok(search.absorb(&first));
+    assert!(search.next());
+    let mut second = model_ok(Path::prefix(search.trail(), 1));
+    assert!(matches!(second.branch_thread(marks), Ok(Some(1))));
+    model_ok(search.absorb(&second));
+    assert!(!search.next());
+}
+
+#[test]
+fn bounded_search_rejects_new_alternatives_on_a_replayed_prefix() {
+    use crate::path::{Mark, Path, schedules::Bounded};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Active;
+    let mut search = Bounded::new(1, Plant::None);
+    let mut first = model_ok(Path::prefix("", 2));
+    assert!(matches!(first.branch_thread(marks), Ok(Some(0))));
+    assert!(matches!(first.branch_load(2), Ok(0)));
+    model_ok(search.absorb(&first));
+    assert!(search.next());
+    for (other, stores) in [(Mark::Skip, 2), (Mark::Disabled, 3)] {
+        marks[1] = other;
+        let mut replay = model_ok(Path::prefix(search.trail(), 2));
+        assert!(matches!(replay.branch_thread(marks), Ok(Some(0))));
+        assert!(matches!(replay.branch_load(stores), Ok(1)));
+        assert!(search.absorb(&replay).is_err());
+    }
+}
+
+#[test]
+fn dpor_rejects_a_disappearing_alternative_on_a_replayed_prefix() {
+    use crate::path::{Mark, Mode, Path, Stuck};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Active;
+    marks[1] = Mark::Skip;
+    let mut path = Path::new(Mode::Explore, None, 2);
+    assert!(path.branch_thread(marks).is_ok());
+    assert!(path.branch_spurious().is_ok());
+    assert!(path.step());
+    marks[1] = Mark::Disabled;
+    assert!(matches!(path.branch_thread(marks), Err(Stuck::Nondeterministic(0, _))));
+}
+
+#[test]
+fn replay_cannot_run_a_yielding_thread_ahead_of_a_runnable_one() {
+    use crate::path::{Mark, Path, Stuck};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Yield;
+    marks[1] = Mark::Active;
+    let mut path = model_ok(Path::replay("0", 1));
+    assert!(matches!(path.branch_thread(marks), Err(Stuck::BadReplay(0, _))));
+}
+
+#[test]
+fn backtracking_a_yielder_explores_the_threads_that_can_unblock_it() {
+    use crate::path::{Mark, Mode, Path};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Active;
+    marks[1] = Mark::Yield;
+    marks[2] = Mark::Skip;
+    let mut path = Path::new(Mode::Explore, Some(1), 1);
+    assert!(matches!(path.branch_thread(marks), Ok(Some(0))));
+    path.backtrack(0, 1);
+    assert!(path.step());
+    assert!(matches!(path.branch_thread(marks), Ok(Some(2))));
+}
+
+#[test]
+fn dpor_rejects_a_change_between_yielded_and_ready_alternatives() {
+    use crate::path::{Mark, Mode, Path, Stuck};
+
+    for (before, after) in [(Mark::Yield, Mark::Skip), (Mark::Skip, Mark::Yield)] {
+        let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+        marks[0] = Mark::Active;
+        marks[1] = before;
+        let mut path = Path::new(Mode::Explore, None, 2);
+        assert!(matches!(path.branch_thread(marks), Ok(Some(0))));
+        assert!(path.branch_spurious().is_ok());
+        assert!(path.step());
+        marks[1] = after;
+        assert!(matches!(path.branch_thread(marks), Err(Stuck::Nondeterministic(0, _))));
+    }
+}
+
+#[test]
+fn priority_drops_keep_demoting_past_the_thread_count() {
+    use crate::path::{Mark, Mode, Path};
+
+    let mut marks = [Mark::Disabled; crate::MAX_THREADS];
+    marks[0] = Mark::Active;
+    marks[1] = Mark::Skip;
+    let mut path = Path::new(Mode::Explore, None, 12);
+    // Sample enough drops to cover all twelve steps with this seed. With two ready
+    // threads every drop must reverse the order, even after both have been demoted.
+    path.random(7, 512, 12);
+    let mut previous = None;
+    for step in 1..=12 {
+        let winner = path.branch_thread(marks).unwrap_or_else(|_| panic!("step {step}"));
+        assert_ne!(winner, previous, "the priority drop at step {step} did not switch");
+        previous = winner;
+    }
+}

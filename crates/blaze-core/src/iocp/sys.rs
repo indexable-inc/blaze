@@ -16,6 +16,7 @@ use std::{
 };
 
 use blaze_mem::{MemError, Region, Tag as MemTag};
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Bool, Handle, WinError,
     foundation::{ERROR_IO_PENDING, GetLastError},
@@ -56,17 +57,17 @@ const _: () = assert!(usize::BITS == 64);
 /// output.
 pub(super) const BUFFER: usize = 64 << 10;
 
-const BACKSLASH: u16 = b'\\' as u16;
-const SLASH: u16 = b'/' as u16;
-const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+pub(super) const BACKSLASH: u16 = u16::from_le_bytes([b'\\', 0]);
+const SLASH: u16 = u16::from_le_bytes([b'/', 0]);
+const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, u16::from_le_bytes([b'?', 0]), BACKSLASH];
 const VERBATIM_UNC: [u16; 8] = [
     BACKSLASH,
     BACKSLASH,
-    b'?' as u16,
+    u16::from_le_bytes([b'?', 0]),
     BACKSLASH,
-    b'U' as u16,
-    b'N' as u16,
-    b'C' as u16,
+    u16::from_le_bytes([b'U', 0]),
+    u16::from_le_bytes([b'N', 0]),
+    u16::from_le_bytes([b'C', 0]),
     BACKSLASH,
 ];
 
@@ -106,16 +107,17 @@ impl<const N: usize> WideName<N> {
 
     pub(super) fn number(&mut self, mut n: u64) -> &mut WideName<N> {
         let mut digits = [0u16; 20];
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' as u16 + (n % 10) as u16;
+        let mut count = 0;
+        for digit in &mut digits {
+            let [decimal, ..] = (n % 10).to_le_bytes();
+            *digit = u16::from(b'0' + decimal);
+            count += 1;
             n /= 10;
             if n == 0 {
                 break;
             }
         }
-        for &unit in &digits[at..] {
+        for &unit in digits.iter().take(count).rev() {
             self.push(unit);
         }
         self
@@ -123,9 +125,22 @@ impl<const N: usize> WideName<N> {
 
     fn push(&mut self, unit: u16) {
         // The last unit stays the NUL.
-        assert!(self.len + 1 < N, "a name past the {N} units made for it");
-        self.units[self.len] = unit;
-        self.len += 1;
+        if self.len < N.saturating_sub(1) {
+            if let Some(slot) = self.units.get_mut(self.len) {
+                *slot = unit;
+                self.len += 1;
+                return;
+            }
+        }
+        // Reserve N as the sticky overflow state, including a zero-sized buffer.
+        self.len = N;
+    }
+
+    pub(super) fn validate(&self) -> io::Result<()> {
+        if self.len >= N {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "pipe name too long"));
+        }
+        Ok(())
     }
 
     /// The name and its NUL.
@@ -207,7 +222,7 @@ impl Paths {
         let bytes = text.as_bytes();
         // A name std reads as having a prefix or root of its own (which `join` puts in place of
         // the root's), or refuses, or a root that is not Unicode: made as std makes it.
-        if !self.unicode || text.contains('\0') || bytes[0] == b'\\' || bytes.get(1) == Some(&b':')
+        if !self.unicode || text.contains('\0') || text.starts_with('\\') || bytes.get(1) == Some(&b':')
         {
             // alloc: a name Windows reads as rooted, or one that fails.
             let wide = path(&self.root.join(text))?;
@@ -227,12 +242,12 @@ impl Paths {
         }
         self.joined.push(0);
         full_path(&self.joined, &mut self.full)?;
-        let full = &self.full[..];
+        let full = self.full.as_slice();
         let rest = if full.starts_with(&VERBATIM) {
             full
-        } else if full.starts_with(&[BACKSLASH, BACKSLASH]) {
+        } else if let Some(rest) = full.strip_prefix(&[BACKSLASH, BACKSLASH]) {
             self.out.extend_from_slice(&VERBATIM_UNC);
-            &full[2..]
+            rest
         } else {
             self.out.extend_from_slice(&VERBATIM);
             full
@@ -247,23 +262,23 @@ impl Paths {
 /// `std::path::absolute` asks of it.
 fn full_path(wide: &[u16], into: &mut Vec<u16>) -> io::Result<()> {
     loop {
-        let room = into.capacity().max(260);
-        into.resize(room, 0);
+        let room = u32::try_from(into.capacity().max(260)).map_err(io::Error::other)?;
+        into.resize(room.to_usize(), 0);
         // SAFETY: a NUL-terminated path, a buffer of the length given, and no part asked for.
         let len = unsafe {
-            GetFullPathNameW(wide.as_ptr(), room as u32, into.as_mut_ptr(), core::ptr::null_mut())
+            GetFullPathNameW(wide.as_ptr(), room, into.as_mut_ptr(), core::ptr::null_mut())
         };
-        let len = len as usize;
+        let len = len.to_usize();
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
-        if len < room {
+        if len < room.to_usize() {
             into.truncate(len);
             return Ok(());
         }
         // Too short: `len` is the room it needs, its NUL too.
         // alloc: grown once to the longest path.
-        into.reserve(len - into.len() + 1);
+        into.try_reserve(len - into.len() + 1).map_err(io::Error::other)?;
     }
 }
 
@@ -277,7 +292,9 @@ pub(super) fn open_shared(
     disposition: u32,
     flags: u32,
 ) -> io::Result<OwnedHandle> {
-    assert_eq!(wide.last(), Some(&0));
+    if wide.last() != Some(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path missing its NUL terminator"));
+    }
     // SAFETY: a NUL-terminated path; no security attributes or template. The returned
     // handle is newly owned, or an invalid handle with the last error still set.
     owned(unsafe {
@@ -312,12 +329,12 @@ pub(super) fn volume_info(handle: &OwnedHandle) -> io::Result<(String, u32)> {
             core::ptr::null_mut(),
             &mut flags,
             name.as_mut_ptr(),
-            name.len() as u32,
+            u32::try_from(name.len()).map_err(io::Error::other)?,
         )
     })?;
-    let len = name.iter().position(|&it| it == 0).unwrap_or(name.len());
+    let name = name.split(|&it| it == 0).next().unwrap_or_default();
     // alloc: once per watch or clone.
-    Ok((String::from_utf16_lossy(&name[..len]), flags))
+    Ok((String::from_utf16_lossy(name), flags))
 }
 
 /// The handle a call returned, or the error it set where it returned none.
@@ -414,8 +431,11 @@ impl Head {
         // SAFETY: all zeros is an `OVERLAPPED` of no offset and no event: integers, a union of
         // integers and a null handle.
         let mut fresh: OVERLAPPED = unsafe { core::mem::zeroed() };
-        fresh.Anonymous.Anonymous =
-            OVERLAPPED_0_0 { Offset: at as u32, OffsetHigh: (at >> 32) as u32 };
+        let [a, b, c, d, e, f, g, h] = at.to_le_bytes();
+        fresh.Anonymous.Anonymous = OVERLAPPED_0_0 {
+            Offset: u32::from_le_bytes([a, b, c, d]),
+            OffsetHigh: u32::from_le_bytes([e, f, g, h]),
+        };
         // SAFETY: `overlapped` is the first field of this head's `repr(C)` slot, aligned and
         // live while `self` is; no step of the request is in flight (every caller starts one
         // at once after this), so neither the kernel nor another thread reads or writes it.
@@ -431,10 +451,13 @@ impl Head {
         // SAFETY: the step's packet was dequeued, or its call returned having ended it on a
         // handle that skips the port, so the kernel writes the slot no more.
         let overlapped = unsafe { &*self.overlapped() };
-        let status = overlapped.Internal as i32;
+        // NTSTATUS occupies the low 32 bits, including its sign bit.
+        let [a, b, c, d, ..] = overlapped.Internal.to_le_bytes();
+        let status = i32::from_le_bytes([a, b, c, d]);
         match status < 0 {
             true => Err(WinError::from_ntstatus(status).code()),
-            false => Ok(overlapped.InternalHigh as u32),
+            false => u32::try_from(overlapped.InternalHigh)
+                .map_err(|_| blaze_sys::windows::foundation::ERROR_INVALID_PARAMETER),
         }
     }
 
@@ -445,7 +468,11 @@ impl Head {
     /// `overlapped` is a [`Head::overlapped`], in memory that is still mapped: a request's
     /// entry, which the slab keeps mapped for the driver's life, or a test's own head.
     pub(super) unsafe fn id_of(overlapped: *const OVERLAPPED) -> u64 {
-        let id = overlapped.cast::<u8>().wrapping_add(core::mem::offset_of!(Slot, id)).cast::<u64>();
+        let slot = core::mem::MaybeUninit::<Slot>::uninit();
+        let base = slot.as_ptr();
+        // SAFETY: project a field of allocated storage without reading it.
+        let offset = unsafe { core::ptr::addr_of!((*base).id).addr() - base.addr() };
+        let id = overlapped.cast::<u8>().wrapping_add(offset).cast::<u64>();
         // SAFETY: as the caller says, `overlapped` starts a live `repr(C)` `Slot`, so `id` is
         // its aligned `u64` field. The id is written as the request is made, never by the
         // kernel, which writes only the `OVERLAPPED`; a foreign pointer would read anything.
@@ -479,10 +506,10 @@ impl Buffer {
 impl Buffers {
     pub(super) fn new(max: u32) -> Result<Buffers, MemError> {
         Ok(Buffers {
-            region: Region::reserve(max as usize * BUFFER, MemTag::Io)?,
+            region: Region::reserve(max.to_usize() * BUFFER, MemTag::Io)?,
             made: 0,
-            // alloc: setup, the free list's room for every buffer.
-            free: Vec::with_capacity(max as usize),
+            // alloc: setup, room for the standard pool, growing for larger pools.
+            free: Vec::with_capacity(max.min(super::BUFFERS).to_usize()),
         })
     }
 
@@ -491,17 +518,16 @@ impl Buffers {
             Some(index) => index,
             None => {
                 let index = self.made;
-                self.region.ensure((index as usize + 1) * BUFFER).map_err(io::Error::other)?;
+                self.region.ensure((index.to_usize() + 1) * BUFFER).map_err(io::Error::other)?;
                 self.made += 1;
                 index
             }
         };
-        Ok(Buffer { index, at: self.region.at(index as usize * BUFFER) })
+        Ok(Buffer { index, at: self.region.at(index.to_usize() * BUFFER) })
     }
 
     /// `buffer` given back, once nothing reads into it.
     pub(super) fn give(&mut self, buffer: Buffer) {
-        debug_assert!(self.free.len() < self.free.capacity());
         self.free.push(buffer.index);
     }
 }
@@ -575,7 +601,7 @@ pub(super) fn post(port: Handle, key: usize, bytes: u32, carried: usize) -> io::
     }
     // SAFETY: an open port; the call only queues `carried`, handed back as a number and never
     // read through for any key but `KEY_IO`, refused above.
-    check(unsafe { PostQueuedCompletionStatus(port, bytes, key, carried as *const OVERLAPPED) })
+    check(unsafe { PostQueuedCompletionStatus(port, bytes, key, core::ptr::without_provenance(carried)) })
 }
 
 /// A [`KEY_IO`] packet handing back `head`, as the kernel's completion of a request would.
@@ -594,17 +620,19 @@ pub(super) unsafe fn post_head(port: Handle, head: *mut OVERLAPPED) -> io::Resul
 mod tests {
     use core::time::Duration;
 
-    use super::*;
+    use super::{Deadline, KEY_IO, KEY_WAKE, OVERLAPPED_ENTRY, OsStr, Port, WideName, io, wide};
     use crate::wait::Clock as _;
 
     /// A name made on the stack is what `format!` and [`wide`] make of the same parts, and
     /// allocates nothing.
     #[test]
-    fn a_wide_name_is_the_formatted_one() {
+    fn a_wide_name_is_the_formatted_one() -> io::Result<()> {
         let mut rng = crate::sim::Rng::new(7);
         for _ in 0..1000 {
-            let (pid, n, count) =
-                (rng.next_u64() as u32, rng.next_u64() >> rng.below(64), rng.below(1000));
+            let [a, b, c, d, ..] = rng.next_u64().to_le_bytes();
+            let pid = u32::from_le_bytes([a, b, c, d]);
+            let n = rng.next_u64() >> rng.below(64);
+            let count = rng.below(1000);
             let (name, used) = blaze_alloc_count::measure(|| {
                 let mut name = WideName::<128>::new();
                 name.text(r"\\.\pipe\blaze-")
@@ -617,33 +645,35 @@ mod tests {
             });
             assert_eq!(used.allocations, 0);
             let wanted =
-                wide(OsStr::new(&format!(r"\\.\pipe\blaze-{pid}-{n}-out-{count}"))).unwrap();
+                wide(OsStr::new(&format!(r"\\.\pipe\blaze-{pid}-{n}-out-{count}")))?;
             // SAFETY: the name's units, NUL-terminated within its room.
             let made = unsafe { core::slice::from_raw_parts(name.as_ptr(), wanted.len()) };
             assert_eq!(made, &wanted[..]);
         }
+        Ok(())
     }
 
     /// Safe `post` refuses the one key whose packet the driver reads through, and posts the
     /// others as numbers, which come back as they were sent.
     #[test]
-    fn a_posted_packet_never_carries_an_overlapped() {
-        let port = Port::new().unwrap();
+    fn a_posted_packet_never_carries_an_overlapped() -> io::Result<()> {
+        let port = Port::new()?;
         let refused = port.post(KEY_IO, 0, 0x1000).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
-        port.post(KEY_WAKE, 3, 7).unwrap();
+        port.post(KEY_WAKE, 3, 7)?;
         // SAFETY: all zeros is an `OVERLAPPED_ENTRY` of no packet: integers and a null pointer.
         let mut entries = [unsafe { core::mem::zeroed::<OVERLAPPED_ENTRY>() }; 2];
         let clock = crate::wait::Monotonic::new();
         let soon = Some(Deadline::after(clock.now(), Duration::from_millis(100)));
-        assert_eq!(port.take(&mut entries, soon, &clock).unwrap(), 1);
+        assert_eq!(port.take(&mut entries, soon, &clock)?, 1);
         assert_eq!(entries[0].lpCompletionKey, KEY_WAKE);
         assert_eq!(entries[0].lpOverlapped as usize, 7);
         assert_eq!(entries[0].dwNumberOfBytesTransferred, 3);
         assert_eq!(
-            port.take(&mut entries, Some(Deadline::PASSED), &clock).unwrap(),
+            port.take(&mut entries, Some(Deadline::PASSED), &clock)?,
             0,
             "the refused packet was posted"
         );
+        Ok(())
     }
 }

@@ -10,18 +10,16 @@
 //! bytes), sorted by (kind, module, namespace, name, answer), no repeats. Its bytes are a
 //! function of the questions asked, never of the order a worker asked them in.
 //!
-//! An answer's digest (version 2) is canonical: [`ANSWER`]'s hasher fed the answer's fields in
+//! An answer's digest (since version 2) is canonical: [`ANSWER`]'s hasher fed the answer's fields in
 //! declaration order, a tag byte first for every choice (the question's kind, each enum's
 //! variant, `Option`'s none or some), each string length-prefixed, each key its 32 bytes, and a
 //! crate's `reaches` as a sorted set. Never the answer's `Debug` text (version 1): how a type
 //! prints is no stable form, and the text cost a buffer per question.
 
-use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
-
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump};
 use blaze_surface::{Binding, BindingState, Def, DefKind, Edition, Namespace, Visibility};
@@ -30,14 +28,15 @@ use crate::crate_scope::Dep;
 use crate::guarded::{GuardedVec, dedup_sorted, guard};
 use crate::scope_record::Reaches;
 use crate::read::{NameAnswer, Read};
-use crate::resolve::Built;
-use crate::sync_shim::ReadLock;
+use crate::resolve::{Built, DepFailure};
+use crate::sync_shim::{Lock, ReadLock};
 use crate::task::{Held, Lack, MacroBody, MacroSrc, Own, Records, answer};
 
 const MAGIC: [u8; 4] = *b"BZRL";
-/// 2: answers digested canonically ([`ANSWER`]), no longer from `Debug` text; a version 1
-/// record is refused as [`ReadListError::NotThisRecord`] and its solve is redone.
-const VERSION: u32 = 2;
+/// 3: an incomplete walk cannot replay as a miss, even on the unchanged-exports fast path.
+const VERSION: u32 = 3;
+/// Tag and namespace with padding, name length, module key and answer digest.
+const QUESTION_BYTES: usize = 4 + 4 + 32 + 32;
 /// The domain every answer digest is hashed in; its context key is derived once.
 static ANSWER: Domain = Domain::new("blaze-scope question answer 2");
 
@@ -63,6 +62,19 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn byte(self) -> u8 {
+        match self {
+            Kind::Name => 0,
+            Kind::Globs => 1,
+            Kind::TextualEntry => 2,
+            Kind::TextualOut => 3,
+            Kind::Macro => 4,
+            Kind::Lookup => 5,
+            Kind::Shadow => 6,
+            Kind::Crate => 7,
+        }
+    }
+
     const ALL: [Kind; 8] = [Kind::Name, Kind::Globs, Kind::TextualEntry, Kind::TextualOut, Kind::Macro, Kind::Lookup, Kind::Shadow, Kind::Crate];
 }
 
@@ -93,7 +105,7 @@ impl<'a> Question<'a> {
         Question { kind: Kind::Name, module, ns: ns.byte(), name, answer: name_digest(&NameAnswer::from(Some(binding))) }
     }
 
-    pub(crate) fn lookup(module: ItemKey, ns: Namespace, name: &'a str, found: Option<Binding>, _alloc: Alloc<'_>) -> Question<'a> {
+    pub(crate) fn lookup(module: ItemKey, ns: Namespace, name: &'a str, found: Result<Option<Binding>, DepFailure>) -> Question<'a> {
         Question { kind: Kind::Lookup, module, ns: ns.byte(), name, answer: lookup_digest(found) }
     }
 
@@ -128,29 +140,18 @@ pub(crate) mod plant {
     }
 }
 
-/// One question in [`Asked`]'s list, in the solve's arena.
-struct AskedNode<'a> {
-    question: Question<'a>,
-    next: *mut AskedNode<'a>,
-}
-
-/// The questions one solve asks, from every worker of its fill: a push-only list with no lock.
-/// A worker writes its node in the arena, then publishes it with one compare-exchange on the
-/// head; nothing is ever removed while workers push, so the head can only grow (no ABA). The
-/// order of the list is the order of the exchanges, which is a worker's: the record boundary
-/// ([`encode`]) sorts and dedups it, so the bytes are a function of the questions alone.
-/// Keep the arena's auto traits. Only the solver's parallel capability permits worker use.
+/// Workers append completed questions directly to the vector the solve will take.
+/// Only `ask_macro` takes both locks, always macros first. The record boundary
+/// ([`encode`]) sorts and deduplicates questions independently of worker order.
 pub(crate) struct Asked<'a> {
-    head: AtomicPtr<AskedNode<'a>>,
-    alloc: Bump<'a>,
+    questions: Lock<GuardedVec<'a, Question<'a>>>,
     macros: ReadLock<HashMap<ItemKey, ContentId, Alloc<'a>>>,
 }
 
 impl<'a> Asked<'a> {
     pub(crate) fn new_in(alloc: Bump<'a>) -> Asked<'a> {
         Asked {
-            head: AtomicPtr::new(ptr::null_mut()),
-            alloc,
+            questions: Lock::new("names.asked.questions", GuardedVec::new_in(alloc.alloc())),
             macros: ReadLock::new("names.asked.macros", HashMap::new_in(alloc.alloc())),
         }
     }
@@ -169,30 +170,12 @@ impl<'a> Asked<'a> {
     }
 
     pub(crate) fn push(&self, question: Question<'a>) {
-        let node: *mut AskedNode<'a> = self.alloc.alloc_val(AskedNode { question, next: ptr::null_mut() });
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            // SAFETY: `node` is this worker's alone until the exchange below publishes it.
-            unsafe { (*node).next = head };
-            match self.head.compare_exchange_weak(head, node, Ordering::Release, Ordering::Acquire) {
-                Ok(_) => return,
-                Err(now) => head = now,
-            }
-        }
+        self.questions.lock().push(question);
     }
 
     /// Every question pushed, in no particular order ([`encode`] sorts them).
     pub(crate) fn take(self) -> GuardedVec<'a, Question<'a>> {
-        let mut out = GuardedVec::new_in(self.alloc.alloc());
-        let mut at = self.head.into_inner();
-        while !at.is_null() {
-            // SAFETY: every non-null pointer in the list is a published node of the arena `'a`,
-            // written before its `Release` publish; `self` is owned here, so no push races.
-            let node = unsafe { &*at };
-            out.push(node.question);
-            at = node.next;
-        }
-        out
+        self.questions.into_inner()
     }
 }
 
@@ -204,7 +187,7 @@ impl<'a> Asked<'a> {
 /// A hasher in [`ANSWER`] with the question's kind byte fed.
 fn answer_hasher(kind: Kind) -> Hasher {
     let mut h = Hasher::of(&ANSWER);
-    h.update(&[kind as u8]);
+    h.update(&[kind.byte()]);
     h
 }
 
@@ -255,19 +238,33 @@ pub(crate) fn name_digest(answer: &NameAnswer) -> ContentId {
     h.finish()
 }
 
-/// The digest of a [`Kind::Lookup`] answer: none, or every field of the binding found.
-pub(crate) fn lookup_digest(found: Option<Binding>) -> ContentId {
+/// A completed miss, every field of the binding found, or why the walk stopped.
+pub(crate) fn lookup_digest(found: Result<Option<Binding>, DepFailure>) -> ContentId {
     let mut h = answer_hasher(Kind::Lookup);
     match found {
-        None => {
+        Ok(None) => {
             h.update(&[0]);
         }
-        Some(Binding { def, vis, origin, expansion, state }) => {
+        Ok(Some(Binding { def, vis, origin, expansion, state })) => {
             h.update(&[1]);
             feed_def(&mut h, def);
             feed_vis(&mut h, vis);
             h.update(&[origin.byte()]).update(&expansion.to_le_bytes());
             feed_state(&mut h, state);
+        }
+        Err(DepFailure::NotRead(module)) => {
+            h.update(&[2]).id(&module.0);
+        }
+        Err(DepFailure::Refused { module, call, why }) => {
+            let reason = match why {
+                blaze_surface::RefusedWhy::BuildScriptOutputs => 0,
+                blaze_surface::RefusedWhy::UnknownEnv => 1,
+                blaze_surface::RefusedWhy::Expansion => 2,
+            };
+            h.update(&[3, reason]).id(&module.0).id(&call.0);
+        }
+        Err(DepFailure::Unbounded) => {
+            h.update(&[4]);
         }
     }
     h.finish()
@@ -336,7 +333,12 @@ pub(crate) fn facts_digest(facts: CrateFacts<'_>, alloc: Alloc<'_>) -> ContentId
         Some(k) => h.update(&[1]).id(&k.0),
     };
     let feed = |h: &mut Hasher, keys: Reaches<'_>| {
-        h.update(&count(keys.len()).to_le_bytes());
+        // Preserve the record digest for all encodable counts. A larger in-memory
+        // set has an eight-byte prefix, distinct modulo the 32-byte key width.
+        match u32::try_from(keys.len()) {
+            Ok(n) => h.update(&n.to_le_bytes()),
+            Err(_) => h.update(&keys.len().to_le_bytes()),
+        };
         for k in keys.iter() {
             h.id(&k.0);
         }
@@ -369,6 +371,7 @@ fn crate_digest(dep: Dep<'_>, alloc: Alloc<'_>) -> ContentId {
 
 /// Encodes a read-list record containing only `handed` dependency exports digests (no granular
 /// questions), used when a crate's validity depends strictly on its exact dependency exports.
+/// Returns no bytes if the record cannot fit. Even a valid empty list has a header.
 pub fn encode_handed<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], alloc: Alloc<'b>) -> GuardedVec<'b, u8> {
     encode(here, handed, &[], alloc)
 }
@@ -390,19 +393,25 @@ fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked
     asked.0.sort_unstable();
     dedup_sorted(&mut asked.0);
     let asked = asked.0.as_slice();
-    let mut out = GuardedVec::with_capacity_in(48 + handed.len() * 64 + asked.len() * 80, alloc);
+    // Refuse the whole record before writing a header. A truncated question list
+    // could otherwise be accepted by the unchanged-exports fast path.
+    let Some((n_handed, n_asked, size)) = record_size(handed.len(), asked.len(), asked.iter().map(|q| q.name.len())) else {
+        return GuardedVec::new_in(alloc);
+    };
+    let mut out = GuardedVec::with_capacity_in(size, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&here.0.0);
-    out.extend_from_slice(&count(handed.len()).to_le_bytes());
+    out.extend_from_slice(&n_handed.to_le_bytes());
     for (key, digest) in handed.iter() {
         out.extend_from_slice(&key.0.0);
         out.extend_from_slice(&digest.0);
     }
-    out.extend_from_slice(&count(asked.len()).to_le_bytes());
+    out.extend_from_slice(&n_asked.to_le_bytes());
     for q in asked.iter() {
-        out.extend_from_slice(&[q.kind as u8, q.ns, 0, 0]);
-        out.extend_from_slice(&count(q.name.len()).to_le_bytes());
+        out.extend_from_slice(&[q.kind.byte(), q.ns, 0, 0]);
+        let Ok(len) = u32::try_from(q.name.len()) else { return GuardedVec::new_in(alloc) };
+        out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&q.module.0.0);
         out.extend_from_slice(&q.answer.0);
         out.extend_from_slice(q.name.as_bytes());
@@ -410,8 +419,16 @@ fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked
     out
 }
 
-fn count(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or_else(|_| panic!("a read list of {n} entries is past u32 (rule 18: the cap)"))
+fn record_size(handed: usize, asked: usize, names: impl Iterator<Item = usize>) -> Option<(u32, u32, usize)> {
+    let (Ok(n_handed), Ok(n_asked)) = (u32::try_from(handed), u32::try_from(asked)) else { return None };
+    let mut size = 48usize.checked_add(handed.checked_mul(64)?)?.checked_add(asked.checked_mul(QUESTION_BYTES)?)?;
+    for len in names {
+        if u32::try_from(len).is_err() {
+            return None;
+        }
+        size = size.checked_add(len)?;
+    }
+    isize::try_from(size).is_ok().then_some((n_handed, n_asked, size))
 }
 
 /// Why a read list record was not read.
@@ -423,7 +440,7 @@ pub enum ReadListError {
     Short(&'static str),
     /// A byte that is no question kind or namespace, at this offset.
     BadByte { at: usize, what: &'static str },
-    /// A name that is not UTF-8, at this offset.
+    /// The first invalid UTF-8 sequence in a name starts at byte `at`.
     NotUtf8 { at: usize },
     /// A question of another crate's finished record had no answer: the `kind` of question about
     /// `module`, and why ([`Lack`]: a handed crate's module never waits, so a `Wait` here is a
@@ -461,7 +478,7 @@ impl<'s> Bytes<'s> {
 
     fn u32(&mut self, what: &'static str) -> Result<usize, ReadListError> {
         let b = self.take(4, what)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        Ok(idx(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
     }
 
     fn id(&mut self, what: &'static str) -> Result<ContentId, ReadListError> {
@@ -476,7 +493,11 @@ impl<'s> Bytes<'s> {
 /// more; each question of a crate whose digest moved is answered again from its record.
 pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Option<Now<'a>>>, alloc: Alloc<'a>) -> Result<Option<Stale<'a>>, ReadListError> {
     let mut r = Bytes { bytes, at: 0 };
-    if r.take(4, "the magic")? != MAGIC || r.u32("the version")? != VERSION as usize {
+    if r.take(4, "the magic")? != MAGIC {
+        return Err(ReadListError::NotThisRecord);
+    }
+    let version = r.u32("the version")?;
+    if version != 2 && version != idx(VERSION) {
         return Err(ReadListError::NotThisRecord);
     }
     let here = CrateItemKey(r.id("the crate's key")?);
@@ -502,24 +523,29 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
             moved.push(key.prefix());
         }
     }
-    if moved.is_empty() {
+    let n = r.u32("the question count")?;
+    if n > (bytes.len() - r.at) / QUESTION_BYTES {
+        return Err(ReadListError::Short("the questions"));
+    }
+    // Version 2 has the same layout but used the miss tag for a failed Lookup.
+    // Replay those questions once even if every handed digest stayed the same.
+    if moved.is_empty() && version == idx(VERSION) {
         return Ok(None);
     }
     let built = Built { crates: &slots, by_prefix: &by_prefix, asked: None };
     let check = Check { built: &built, alloc };
-    let n = r.u32("the question count")?;
     for _ in 0..n {
         let at = r.at;
         let head = r.take(4, "a question's kind")?;
-        let kind = *Kind::ALL.get(head[0] as usize).ok_or(ReadListError::BadByte { at, what: "a byte that is no question kind" })?;
+        let kind = *Kind::ALL.get(usize::from(head[0])).ok_or(ReadListError::BadByte { at, what: "a byte that is no question kind" })?;
         let ns_at = at + 1;
         let ns_byte = head[1];
         let len = r.u32("a question's name length")?;
         let module = ItemKey(r.id("a question's module")?);
         let was = r.id("a question's answer")?;
         let at = r.at;
-        let name = core::str::from_utf8(r.take(len, "a question's name")?).map_err(|_| ReadListError::NotUtf8 { at })?;
-        let prefix = module.0.0[..8].try_into().unwrap_or([0; 8]);
+        let name = core::str::from_utf8(r.take(len, "a question's name")?).map_err(|error| ReadListError::NotUtf8 { at: at + error.valid_up_to() })?;
+        let prefix = module.crate_prefix();
         // Only a crate whose exports moved can answer otherwise; a lookup walks globs into any.
         if kind != Kind::Lookup && !moved.contains(&prefix) {
             continue;
@@ -535,7 +561,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
                 1 => Some(Question::macro_effect(module, built.of(module).and_then(|d| d.macro_effect(module))).answer),
                 _ => return Err(ReadListError::BadByte { at: ns_at, what: "unknown macro question" }),
             },
-            Kind::Lookup => Some(Question::lookup(module, ns()?, name, built.lookup(module, ns()?, name, alloc), alloc).answer),
+            Kind::Lookup => Some(lookup_digest(built.lookup(module, ns()?, name, alloc))),
             Kind::Shadow => Some(Question::shadow(module, ns()?, name, crate::crate_scope::dep_may_shadow(&built, module, ns()?, name)).answer),
             Kind::Crate => built.of(module).map(|d| crate_digest(d, alloc)),
         };
@@ -741,12 +767,21 @@ mod dep_read_tests {
 
     #[test]
     fn replay_rejects_overflowing_ranges_and_impossible_counts() {
+        assert_eq!(record_size(1, 1, core::iter::once(5)), Some((1, 1, 189)));
+        assert!(record_size(usize::MAX, 0, core::iter::empty()).is_none());
+        assert!(record_size(0, usize::MAX, core::iter::empty()).is_none());
+        assert!(record_size(0, 1, core::iter::once(usize::MAX)).is_none());
         let mut cursor = Bytes { bytes: &[0], at: 1 };
         assert!(matches!(cursor.take(usize::MAX, "name"), Err(ReadListError::Short("name"))));
         assert_eq!(cursor.at, 1);
 
         let heap = blaze_own::testing::heap();
         let mut read = encode_handed(CrateItemKey(key(1, 0).0), &[], heap.alloc());
+        read[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            check(&read, &|_| panic!("no handed crates"), heap.alloc()),
+            Err(ReadListError::Short("the questions"))
+        ));
         read[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             check(&read, &|_| panic!("invalid count reached dependency lookup"), heap.alloc()),

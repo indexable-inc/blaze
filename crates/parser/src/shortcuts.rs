@@ -106,20 +106,18 @@ impl Joiner {
     /// last byte is `.`.
     #[inline]
     pub fn token(&mut self, kind: SyntaxKind, ends_in_dot: impl FnOnce() -> bool) -> Joins {
-        match kind {
-            SyntaxKind::IDENT => Joins { before: false, own: false },
-            // Tag the token as joint if it is float with a fractional part
-            // we use this jointness to inform the parser about what token split
-            // event to emit when we encounter a float literal in a field access
-            SyntaxKind::FLOAT_NUMBER => {
-                let before = self.was_joint;
-                let own = !ends_in_dot();
-                if !own {
-                    self.was_joint = false;
-                }
-                Joins { before, own }
+        if kind == SyntaxKind::IDENT {
+            Joins { before: false, own: false }
+        } else if kind == SyntaxKind::FLOAT_NUMBER {
+            // A float's own mark selects the parser's split event in a field access.
+            let before = self.was_joint;
+            let own = !ends_in_dot();
+            if !own {
+                self.was_joint = false;
             }
-            _ => Joins { before: core::mem::replace(&mut self.was_joint, true), own: false },
+            Joins { before, own }
+        } else {
+            Joins { before: mem::replace(&mut self.was_joint, true), own: false }
         }
     }
 }
@@ -148,10 +146,7 @@ impl LexedStr<'_> {
     /// read: the other tokens cost their word alone.
     fn push_input(&self, res: &mut crate::Input, joiner: &mut Joiner, edition: Edition) {
         self.each_input_token(edition, joiner, |word, _, joins| {
-            if joins {
-                res.was_joint();
-            }
-            res.push_word(word);
+            res.push_word(word, joins);
         });
     }
 
@@ -187,29 +182,32 @@ impl LexedStr<'_> {
                 // in one token ([`LexedStr::new_outline`]) is a `{` to the parser, its
                 // contextual kind saying it is the whole body (`Parser::lazy_body`): every
                 // question the grammar asks of the token there is answered as of the `{`.
-                let (kind, contextual) = match kind {
-                    SyntaxKind::IDENT => {
-                        let contextual = SyntaxKind::from_contextual_keyword_in(
-                            text.as_bytes(),
-                            start,
-                            end - start,
-                            edition,
-                        );
-                        (kind, contextual.unwrap_or(SyntaxKind::IDENT))
-                    }
-                    SyntaxKind::LAZY_BODY => (SyntaxKind::L_CURLY, SyntaxKind::LAZY_BODY),
-                    SyntaxKind::REGEX_STRING => (SyntaxKind::STRING, SyntaxKind::REGEX_STRING),
-                    SyntaxKind::F_STRING => (SyntaxKind::STRING, SyntaxKind::F_STRING),
-                    _ => (kind, SyntaxKind::EOF),
+                let (kind, contextual) = if kind == SyntaxKind::IDENT {
+                    let contextual = SyntaxKind::from_contextual_keyword_in(
+                        text.as_bytes(),
+                        start,
+                        len,
+                        edition,
+                    );
+                    (kind, contextual.unwrap_or(SyntaxKind::IDENT))
+                } else if kind == SyntaxKind::LAZY_BODY {
+                    (SyntaxKind::L_CURLY, kind)
+                } else if kind == SyntaxKind::REGEX_STRING {
+                    (SyntaxKind::STRING, kind)
+                } else {
+                    (kind, SyntaxKind::EOF)
                 };
                 // A float is never empty, and a UTF-8 continuation byte is never `.`.
-                let joins = joiner.token(kind, || text.as_bytes()[end - 1] == b'.');
+                let joins = joiner.token(kind, || {
+                    text.as_bytes().get(start..end).and_then(|s| s.last()) == Some(&b'.')
+                });
                 token(joins.marked(crate::word(kind, contextual, edition)), start..end, joins.before);
             }
         }
     }
 
-    /// NB: only valid to call with Output from Reparser/TopLevelEntry.
+    /// Use full output from Reparser/TopLevelEntry. A lazy body is emitted as an error
+    /// token and makes the result false. Use `intersperse_trivia_outline` for outlines.
     ///
     /// The sink is generic, not `dyn`: it runs once per token and node, and inlined it is the
     /// tree builder's push.
@@ -218,12 +216,15 @@ impl LexedStr<'_> {
         output: &crate::Output,
         sink: &mut F,
     ) -> bool {
-        self.intersperse_trivia_outline(output, &mut |step| match step {
+        let mut full = true;
+        let complete = self.intersperse_trivia_outline(output, &mut |step| match step {
             OutlineStrStep::Step(step) => sink(step),
-            OutlineStrStep::Lazy { kind, .. } => {
-                panic!("a lazy {kind:?} in a full parse: build an outline with `intersperse_trivia_outline`")
+            OutlineStrStep::Lazy { text, .. } => {
+                full = false;
+                sink(StrStep::Token { kind: ERROR, text });
             }
-        })
+        });
+        complete && full
     }
 
     /// As [`LexedStr::intersperse_trivia`], for the output of an outline
@@ -280,15 +281,18 @@ impl<F: FnMut(OutlineStrStep<'_>) + ?Sized> TreeSink for StrStepAdapter<'_, '_, 
 
     #[inline(always)]
     fn token(&mut self, kind: SyntaxKind, offset: usize, len: usize) {
-        (self.sink)(OutlineStrStep::Step(StrStep::Token {
-            kind,
-            text: &self.text[offset..offset + len],
-        }));
+        match self.text.get(offset..offset.saturating_add(len)) {
+            Some(text) => (self.sink)(OutlineStrStep::Step(StrStep::Token { kind, text })),
+            None => self.error(Message::Borrowed("invalid token span"), offset),
+        }
     }
 
     #[inline(always)]
     fn lazy(&mut self, kind: SyntaxKind, offset: usize, len: usize) {
-        (self.sink)(OutlineStrStep::Lazy { kind, text: &self.text[offset..offset + len] });
+        match self.text.get(offset..offset.saturating_add(len)) {
+            Some(text) => (self.sink)(OutlineStrStep::Lazy { kind, text }),
+            None => self.error(Message::Borrowed("invalid lazy body span"), offset),
+        }
     }
 
     #[inline(always)]
@@ -305,6 +309,9 @@ pub(crate) struct TriviaDrive<'a, 'b, S: TreeSink> {
     /// Where token `pos` starts.
     offset: usize,
     state: State,
+    /// A caller can pair parser output with a shorter lexing. Keep closing the tree
+    /// after reporting the mismatch, but never report successful consumption.
+    mismatch: bool,
     sink: &'b mut S,
 }
 
@@ -317,7 +324,7 @@ enum State {
 impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
     #[inline]
     pub(crate) fn new(lexed: &'a LexedStr<'a>, sink: &'b mut S) -> Self {
-        Self { lexed, pos: 0, offset: 0, state: State::PendingEnter, sink }
+        Self { lexed, pos: 0, offset: 0, state: State::PendingEnter, mismatch: false, sink }
     }
 
     #[inline]
@@ -327,10 +334,34 @@ impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
                 self.eat_trivias();
                 self.sink.finish_node();
             }
-            State::PendingEnter | State::Normal => unreachable!(),
+            State::PendingEnter | State::Normal => return false,
         }
         // is_eof?
-        self.pos == self.lexed.len()
+        !self.mismatch && self.pos == self.lexed.len()
+    }
+
+    fn mismatch(&mut self, msg: &'static str) {
+        if !self.mismatch {
+            self.sink.error(Message::Borrowed(msg), self.offset);
+            self.mismatch = true;
+        }
+    }
+
+    #[inline]
+    fn before_token(&mut self) -> bool {
+        match self.state {
+            State::PendingEnter => {
+                self.mismatch("parser token before root node");
+                return false;
+            }
+            State::PendingExit => {
+                self.sink.finish_node();
+                self.state = State::Normal;
+            }
+            State::Normal => (),
+        }
+        self.eat_trivias();
+        true
     }
 
     #[inline]
@@ -354,7 +385,7 @@ impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
     fn eat_n_trivias(&mut self, n: usize) {
         for _ in 0..n {
             let kind = self.lexed.kind(self.pos);
-            assert!(kind.is_trivia());
+            debug_assert!(kind.is_trivia());
             self.do_token(kind, 1);
         }
     }
@@ -362,6 +393,12 @@ impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
     #[inline(always)]
     fn do_token(&mut self, kind: SyntaxKind, n_tokens: usize) {
         let lexed = self.lexed;
+        if n_tokens > lexed.len() - self.pos {
+            self.mismatch("parser output exceeds lexed input");
+            return;
+        }
+        // Token lengths partition the source, so the sum and resulting byte offset
+        // are bounded by its length once the token range is in bounds.
         let len = if n_tokens == 1 {
             lexed.token_len(self.pos)
         } else {
@@ -375,13 +412,23 @@ impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
 
     fn do_float_split(&mut self, has_pseudo_dot: bool) {
         let lexed = self.lexed;
+        // The parser delegated the first exit to this split and, for a fraction,
+        // deferred the second exit until the next step, even on malformed input.
+        self.state = if has_pseudo_dot { State::Normal } else { State::PendingExit };
+        if self.pos == lexed.len() {
+            self.mismatch("parser output exceeds lexed input");
+            self.sink.finish_node();
+            return;
+        }
         let len = lexed.token_len(self.pos);
         let start = self.offset;
-        let text = &lexed.as_str()[start..start + len];
-
-        match text.split_once('.') {
+        let halves = lexed
+            .as_str()
+            .get(start..start + len)
+            .and_then(|text| text.split_once('.'))
+            .filter(|(left, right)| !left.is_empty() && right.is_empty() == has_pseudo_dot);
+        match halves {
             Some((left, right)) => {
-                assert!(!left.is_empty());
                 self.sink.start_node(SyntaxKind::NAME_REF);
                 self.sink.token(SyntaxKind::INT_NUMBER, start, left.len());
                 self.sink.finish_node();
@@ -391,22 +438,14 @@ impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
 
                 self.sink.token(SyntaxKind::DOT, start + left.len(), 1);
 
-                if has_pseudo_dot {
-                    assert!(right.is_empty(), "{left}.{right}");
-                    self.state = State::Normal;
-                } else {
-                    assert!(!right.is_empty(), "{left}.{right}");
+                if !has_pseudo_dot {
                     self.sink.start_node(SyntaxKind::NAME_REF);
                     self.sink.token(SyntaxKind::INT_NUMBER, start + left.len() + 1, right.len());
                     self.sink.finish_node();
-
-                    // the parser creates an unbalanced start node, we are required to close it here
-                    self.state = State::PendingExit;
                 }
             }
             None => {
-                // illegal float literal which doesn't have dot in form (like 1e0)
-                // we should emit an error node here
+                // No dot (e.g. 1e0), or the halves disagree with the parser's split.
                 self.sink.error(Message::Borrowed("illegal float literal"), start);
                 self.sink.start_node(SyntaxKind::ERROR);
                 self.sink.token(SyntaxKind::FLOAT_NUMBER, start, len);
@@ -414,8 +453,6 @@ impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
 
                 // move up
                 self.sink.finish_node();
-
-                self.state = if has_pseudo_dot { State::Normal } else { State::PendingExit };
             }
         }
 
@@ -427,23 +464,17 @@ impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
 impl<S: TreeSink> EventDrive for TriviaDrive<'_, '_, S> {
     #[inline]
     fn token(&mut self, kind: SyntaxKind, n_tokens: u8) {
-        match mem::replace(&mut self.state, State::Normal) {
-            State::PendingEnter => unreachable!(),
-            State::PendingExit => self.sink.finish_node(),
-            State::Normal => (),
+        if !self.before_token() {
+            return;
         }
-        self.eat_trivias();
-        self.do_token(kind, n_tokens as usize);
+        self.do_token(kind, usize::from(n_tokens));
     }
 
     #[inline]
     fn float_split_hack(&mut self, has_pseudo_dot: bool) {
-        match mem::replace(&mut self.state, State::Normal) {
-            State::PendingEnter => unreachable!(),
-            State::PendingExit => self.sink.finish_node(),
-            State::Normal => (),
+        if !self.before_token() {
+            return;
         }
-        self.eat_trivias();
         self.do_float_split(has_pseudo_dot);
     }
 
@@ -494,14 +525,13 @@ impl<S: TreeSink> EventDrive for TriviaDrive<'_, '_, S> {
         }
         let leading_trivias = self.pos..self.pos + n_trivias;
         let end = self.offset + trivia_bytes;
-        let n_attached_trivias = n_attached_trivias(
-            kind,
-            leading_trivias.rev().scan(end, |end, it| {
+        let n_attached_trivias =
+            n_attached_trivias(leading_trivias.rev().scan(end, |end, it| {
                 let len = lexed.token_len(it);
-                *end -= len;
-                Some((lexed.kind(it), &lexed.as_str()[*end..*end + len]))
-            }),
-        );
+                let stop = *end;
+                *end = stop.checked_sub(len)?;
+                Some((lexed.kind(it), lexed.as_str().get(*end..stop)?))
+            }));
         self.eat_n_trivias(n_trivias - n_attached_trivias);
         self.sink.start_node(kind);
         self.eat_n_trivias(n_attached_trivias);
@@ -510,7 +540,10 @@ impl<S: TreeSink> EventDrive for TriviaDrive<'_, '_, S> {
     #[inline]
     fn leave_node(&mut self) {
         match mem::replace(&mut self.state, State::PendingExit) {
-            State::PendingEnter => unreachable!(),
+            State::PendingEnter => {
+                self.state = State::PendingEnter;
+                self.mismatch("parser exit before root node");
+            }
             State::PendingExit => self.sink.finish_node(),
             State::Normal => (),
         }
@@ -527,20 +560,21 @@ impl<S: TreeSink> EventDrive for TriviaDrive<'_, '_, S> {
     /// where the next step puts them, as after any node.
     #[inline]
     fn lazy(&mut self, kind: SyntaxKind, n_tokens: u32) {
-        match mem::replace(&mut self.state, State::Normal) {
-            State::PendingEnter => unreachable!("a lazy node is never the root"),
-            State::PendingExit => self.sink.finish_node(),
-            State::Normal => (),
+        if !self.before_token() {
+            return;
         }
-        self.eat_trivias();
         let start = self.offset;
         let mut left = n_tokens;
-        while left > 0 {
+        while left > 0 && self.pos < self.lexed.len() {
             if !self.lexed.kind(self.pos).is_trivia() {
                 left -= 1;
             }
             self.offset += self.lexed.token_len(self.pos);
             self.pos += 1;
+        }
+        if left > 0 {
+            self.mismatch("parser output exceeds lexed input");
+            return;
         }
         self.sink.lazy(kind, start, self.offset - start);
     }
@@ -571,47 +605,42 @@ fn can_attach_trivias(kind: SyntaxKind) -> bool {
     )
 }
 
-fn n_attached_trivias<'a>(
-    kind: SyntaxKind,
-    trivias: impl Iterator<Item = (SyntaxKind, &'a str)>,
-) -> usize {
-    if !can_attach_trivias(kind) {
-        return 0;
-    }
-    let mut res = 0;
-    let mut trivias = trivias.enumerate().peekable();
+/// Whether whitespace separates a comment from an item by two adjacent line breaks.
+/// Both LF and CRLF end in LF. The second break may have its own CR.
+pub fn has_blank_line(text: &str) -> bool {
+    text.contains("\n\n") || text.contains("\n\r\n")
+}
 
-    while let Some((i, (kind, text))) = trivias.next() {
-        match kind {
-            WHITESPACE if text.contains("\n\n") => {
-                // we check whether the next token is a doc-comment
-                // and skip the whitespace in this case
-                if let Some((COMMENT, peek_text)) = trivias.peek().map(|(_, pair)| pair)
-                    && is_outer(peek_text)
-                {
-                    continue;
-                }
-                break;
-            }
-            COMMENT => {
-                if is_inner(text) {
-                    break;
-                }
-                res = i + 1;
-            }
-            _ => (),
+fn n_attached_trivias<'a>(trivias: impl Iterator<Item = (SyntaxKind, &'a str)>) -> usize {
+    let mut res = 0;
+    // Doc comments have their own non-trivia kinds. Even `/**/` here is plain.
+    for (i, (kind, text)) in trivias.enumerate() {
+        if kind == WHITESPACE && has_blank_line(text) {
+            break;
+        } else if kind == COMMENT {
+            res = i + 1;
         }
     }
     res
 }
 
-fn is_outer(text: &str) -> bool {
-    if text.starts_with("////") || text.starts_with("/***") {
-        return false;
+#[test]
+fn plain_comments_attach_until_a_blank_line_in_either_line_ending() {
+    for comment in ["// plain", "/**/"] {
+        for gap in ["\n", "\r\n", "\n\n", "\r\n\n", "\n\r\n", "\r\n\r\n"] {
+            let text = format!("{comment}{gap}fn f() {{}}");
+            let lexed = LexedStr::new(Edition::CURRENT, &text);
+            let output = crate::TopEntryPoint::SourceFile.parse(&lexed.to_input(Edition::CURRENT));
+            let mut entered_fn = false;
+            let mut attached = None;
+            assert!(lexed.intersperse_trivia(&output, &mut |step| match step {
+                StrStep::Enter { kind: FN } => entered_fn = true,
+                StrStep::Token { kind: COMMENT, .. } => attached = Some(entered_fn),
+                StrStep::Enter { .. } | StrStep::Token { .. } | StrStep::Exit => {}
+                StrStep::Error { msg, .. } => panic!("{msg}"),
+            }));
+            assert!(entered_fn);
+            assert_eq!(attached, Some(matches!(gap, "\n" | "\r\n")), "{text:?}");
+        }
     }
-    text.starts_with("///") || text.starts_with("/**")
-}
-
-fn is_inner(text: &str) -> bool {
-    text.starts_with("//!") || text.starts_with("/*!")
 }

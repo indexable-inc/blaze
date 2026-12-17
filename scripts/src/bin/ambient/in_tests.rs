@@ -7,7 +7,11 @@
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "tests-write"}'
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "tests-report"}'
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, KINDS, Kind, Moves, Path, SCRIPT, TEST_DIRS, TempDir, TreeError, Walked, at_base, atomic, base_list,
+    count, crate_of, expect, fail, failed, fmt, ident_len, one_message, path_head, ratchet, read_text, shown, tally,
+    test_path, trailing_word, tree_files, universal_newlines, walk,
+};
 
 /// What ambient.rs's `DOC` says of the tests' count, appended to it in the usage error.
 pub(super) const TESTS_DOC: &str = r#"
@@ -110,17 +114,24 @@ pub(super) const HASHES: [&str; 2] = ["HashMap", "HashSet"];
 
 impl Effect {
     const fn column(self) -> usize {
-        FIRST_EFFECT + self as usize
+        FIRST_EFFECT + match self {
+            Self::Fs => 0,
+            Self::Clock => 1,
+            Self::Threads => 2,
+            Self::Env => 3,
+            Self::Random => 4,
+            Self::StdHash => 5,
+        }
     }
 }
 
 /// The effect the word at bytes `at..end` of `text` names, read from the path around it.
 pub(super) fn effect_of(text: &str, at: usize, end: usize) -> Option<Effect> {
-    let word = &text[at..end];
-    let prev = text[..at].trim_end().strip_suffix("::").map(trailing_word).filter(|it| !it.is_empty());
-    let next = text[end..].trim_start().strip_prefix("::").map(|rest| {
+    let word = text.get(at..end)?;
+    let prev = text.get(..at)?.trim_end().strip_suffix("::").map(trailing_word).filter(|it| !it.is_empty());
+    let next = text.get(end..)?.trim_start().strip_prefix("::").and_then(|rest| {
         let rest = rest.trim_start();
-        &rest[..ident_len(rest.as_bytes())]
+        rest.get(..ident_len(rest.as_bytes()))
     });
     // The word leads a path: `rand::thread_rng`, `use tempfile::TempDir`.
     let leads = path_head(text, at).is_none() && next.is_some();
@@ -175,13 +186,13 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
     let mut counted: BTreeSet<usize> = BTreeSet::new();
     let mut beside: BTreeSet<usize> = BTreeSet::new();
     let mut todo: Vec<usize> = Vec::new();
-    for (at, (parts, _)) in walked.scanned.iter().enumerate() {
-        if !walked.skipped.contains(&parts.join("/")) || fixture(&krates[at]) {
+    for (at, ((parts, _), krate)) in walked.scanned.iter().zip(&krates).enumerate() {
+        if !walked.skipped.contains(&parts.join("/")) || fixture(krate) {
             continue;
         }
         // The directories between the crate's and the file.
-        let depth = 1 + krates[at].split('/').count();
-        let inner: &[String] = parts.get(depth..parts.len().saturating_sub(1)).unwrap_or(&[][..]);
+        let depth = 1 + krate.split('/').count();
+        let inner: &[String] = parts.get(depth..parts.len().saturating_sub(1)).unwrap_or(&[]);
         let target = match inner {
             [dir] => TEST_DIRS.contains(&dir.as_str()),
             [dir, _] => TEST_DIRS.contains(&dir.as_str()) && parts.last().is_some_and(|it| it == "main.rs"),
@@ -196,9 +207,12 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
     }
     // Bounded: a file enters `counted` once, and only a file that entered is taken again.
     while let Some(at) = todo.pop() {
-        let (parts, found) = &walked.scanned[at];
+        let (parts, found) = walked.scanned.get(at).ok_or_else(|| TreeError::ScanWorker { why: format!("invalid test file index {at}") })?;
         let next: Vec<String> = if beside.contains(&at) {
-            let dir = parts[..parts.len() - 1].join("/");
+            let Some((_, dirs)) = parts.split_last() else {
+                return Err(TreeError::Unreadable { path: parts.join("/"), why: "empty test target path".to_owned() });
+            };
+            let dir = dirs.join("/");
             found
                 .mods
                 .iter()
@@ -212,13 +226,14 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
         };
         for file in next {
             let Some(&child) = index.get(&file) else { continue };
-            if !fixture(&krates[child]) && counted.insert(child) {
+            let krate = krates.get(child).ok_or_else(|| TreeError::ScanWorker { why: format!("missing crate for {file}") })?;
+            if !fixture(krate) && counted.insert(child) {
                 todo.push(child);
             }
         }
     }
     let mut out: BTreeMap<String, Vec<TestSite>> = BTreeMap::new();
-    for (at, (parts, found)) in walked.scanned.iter().enumerate() {
+    for (at, ((parts, found), krate)) in walked.scanned.iter().zip(krates).enumerate() {
         let path = parts.join("/");
         let whole = counted.contains(&at);
         // A fixture, or a file under `tests` that no target declares.
@@ -238,16 +253,25 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
             continue;
         }
         sites.sort();
-        out.entry(krates[at].clone()).or_default().extend(sites);
+        out.entry(krate).or_default().extend(sites);
     }
     Ok(out)
+}
+
+impl TestSite {
+    fn count_in(&self, row: &mut TestRow) {
+        let slot = row.get_mut(self.column).unwrap_or_else(|| {
+            fail(SCRIPT, &format!("{}:{}: invalid test column {}", self.path, self.line, self.column))
+        });
+        *slot += 1;
+    }
 }
 
 /// The counts of `sites`, by column.
 fn tally_tests(sites: &[TestSite]) -> TestRow {
     let mut row = [0; WIDTH];
     for it in sites {
-        row[it.column] += 1;
+        it.count_in(&mut row);
     }
     row
 }
@@ -385,23 +409,22 @@ fn tests_problems(
     let mut out = Verdict::default();
     let crates: BTreeSet<&String> = counts.keys().chain(list.rows.keys()).collect();
     for krate in crates {
-        let sites = counts.get(krate).map_or(&[][..], Vec::as_slice);
+        let sites = counts.get(krate).map(Vec::as_slice).unwrap_or_default();
         let now = tally_tests(sites);
         let held = list.rows.get(krate).copied().unwrap_or([0; WIDTH]);
         let reason = list.exceptions.get(krate);
         let (mut over, mut excused, mut under) = (Vec::new(), Vec::new(), Vec::new());
-        for column in 0..WIDTH {
-            let (n, h) = (now[column], held[column]);
+        for (column, ((name, n), h)) in COLUMNS.iter().zip(now).zip(held).enumerate() {
             if n > h && reason.is_some() && column >= FIRST_EFFECT {
-                excused.push(format!("`{}` {n} over {h}", COLUMNS[column]));
+                excused.push(format!("`{}` {n} over {h}", name));
             } else if n > h {
-                over.push(column);
+                over.push((column, format!("`{name}` {n} over {h}")));
             } else if n < h {
-                under.push(format!("`{}` {n} under {h}", COLUMNS[column]));
+                under.push(format!("`{}` {n} under {h}", name));
             }
         }
         if !over.is_empty() {
-            let of_over: Vec<&TestSite> = sites.iter().filter(|it| over.contains(&it.column)).collect();
+            let of_over: Vec<&TestSite> = sites.iter().filter(|it| over.iter().any(|(column, _)| *column == it.column)).collect();
             let fresh: Vec<&TestSite> = match added {
                 Some(added) => of_over
                     .iter()
@@ -414,7 +437,7 @@ fn tests_problems(
             let mut at: Vec<String> = from.iter().map(|it| format!("{}:{}", it.path, it.line)).collect();
             at.dedup();
             at.truncate(3);
-            let columns: Vec<String> = over.iter().map(|c| format!("`{}` {} over {}", COLUMNS[*c], now[*c], held[*c])).collect();
+            let columns: Vec<String> = over.into_iter().map(|(_, message)| message).collect();
             let shown = if list.rows.contains_key(krate) { "its row" } else { "0, as a crate with no row is held" };
             out.wrong.push(format!(
                 "`{krate}`'s tests are over {shown} in {TESTS_LIST}: {} (first {which}: {}): {TESTS_RULE}",
@@ -437,8 +460,8 @@ fn tests_problems(
         for krate in &crates {
             let n = list.rows.get(krate).copied().unwrap_or([0; WIDTH]);
             let was = base.get(krate).copied().unwrap_or([0; WIDTH]);
-            for column in 0..WIDTH {
-                out.wrong.extend(moves.rise(TESTS_LIST, krate, column, Some(COLUMNS[column]), n[column], was[column], TESTS_RULE));
+            for (column, ((&name, now), then)) in COLUMNS.iter().zip(n).zip(was).enumerate() {
+                out.wrong.extend(moves.rise(TESTS_LIST, krate, column, Some(name), now, then, TESTS_RULE));
             }
         }
         out.wrong.extend(moves.grown(TESTS_LIST, &COLUMNS, TESTS_RULE));
@@ -450,22 +473,14 @@ fn tests_problems(
 fn test_files(counts: &BTreeMap<String, Vec<TestSite>>) -> ratchet::FileCounts<WIDTH> {
     let mut out: ratchet::FileCounts<WIDTH> = BTreeMap::new();
     for it in counts.values().flatten() {
-        out.entry(it.path.clone()).or_insert([0; WIDTH])[it.column] += 1;
+        it.count_in(out.entry(it.path.clone()).or_insert([0; WIDTH]));
     }
     out
 }
 
 /// The base's tests' rows, or `None` when it has no tests' list.
 fn base_tests_rows(root: &Path, base: &str) -> Option<BTreeMap<String, TestRow>> {
-    let dir = root.to_string_lossy();
-    let listed = git(root, &["-C", dir.as_ref(), "ls-tree", "--name-only", base, "--", TESTS_LIST])
-        .unwrap_or_else(|why| fail(SCRIPT, &format!("{base}: git could not list its tree: {why}")));
-    if listed.trim().is_empty() {
-        return None;
-    }
-    let spec = format!("{base}:{TESTS_LIST}");
-    let text = git(root, &["-C", dir.as_ref(), "show", spec.as_str()])
-        .unwrap_or_else(|why| fail(SCRIPT, &format!("{base}: git could not show {TESTS_LIST}: {why}")));
+    let text = base_list::read(root, base, TESTS_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))?;
     let list = parse_tests_list(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("{base}'s {e}")));
     Some(list.rows)
 }
@@ -477,16 +492,16 @@ fn manifest_deps(text: &str) -> Option<(String, Vec<String>)> {
     let mut name = None;
     let mut deps: Vec<String> = Vec::new();
     let mut section = String::new();
-    // The section is a dependency's own table (`[dependencies.x]`): its index in `deps`.
-    let mut table: Option<usize> = None;
+    // A dependency's own table (`[dependencies.x]`) always names the last entry.
+    let mut dependency_table = false;
     for line in text.split('\n') {
         let line = line.trim();
         if line.starts_with('[') {
             section = line.trim_start_matches('[').split(']').next().unwrap_or("").trim().to_owned();
-            table = None;
+            dependency_table = false;
             if let Some(Some(dep)) = dependency_section(&section) {
                 deps.push(dep.to_owned());
-                table = Some(deps.len() - 1);
+                dependency_table = true;
             }
             continue;
         }
@@ -496,9 +511,9 @@ fn manifest_deps(text: &str) -> Option<(String, Vec<String>)> {
             name = Some(value.trim().trim_matches('"').to_owned());
             continue;
         }
-        if let Some(at) = table {
+        if dependency_table {
             if key == "package" {
-                deps[at] = value.trim().trim_matches('"').to_owned();
+                *deps.last_mut()? = value.trim().trim_matches('"').to_owned();
             }
             continue;
         }
@@ -516,11 +531,10 @@ fn manifest_deps(text: &str) -> Option<(String, Vec<String>)> {
 fn dependency_section(section: &str) -> Option<Option<&str>> {
     let rest = match section.strip_prefix("target.") {
         Some(rest) => {
-            let after = match rest.chars().next() {
-                Some(quote @ ('\'' | '"')) => rest[1..].find(quote).map(|end| &rest[end + 2..])?,
-                _ => rest.find('.').map(|end| &rest[end..])?,
-            };
-            after.strip_prefix('.')?
+            match rest.chars().next() {
+                Some(quote @ ('\'' | '"')) => rest.strip_prefix(quote)?.split_once(quote)?.1.strip_prefix('.')?,
+                Some(_) | None => rest.split_once('.')?.1,
+            }
         }
         None => section,
     };
@@ -533,8 +547,7 @@ fn dependency_section(section: &str) -> Option<Option<&str>> {
 
 /// The package an inline dependency's `package = ".."` names, if it renames one.
 fn renamed(value: &str) -> Option<&str> {
-    let at = value.find("package")?;
-    let rest = value[at + "package".len()..].trim_start().strip_prefix('=')?.trim_start();
+    let rest = value.split_once("package")?.1.trim_start().strip_prefix('=')?.trim_start();
     rest.strip_prefix('"')?.split('"').next()
 }
 
@@ -551,7 +564,8 @@ fn rebuilt_path(root: &Path) -> Result<BTreeSet<String>, TreeError> {
         let Some((name, names)) = manifest_deps(&universal_newlines(String::from_utf8_lossy(&text).into_owned())) else {
             continue;
         };
-        let krate = parts[1..parts.len() - 1].join("/");
+        let [_, dirs @ .., _] = parts.as_slice() else { return Err(TreeError::NoRoot { manifest }) };
+        let krate = dirs.join("/");
         by_name.insert(name, krate.clone());
         deps.insert(krate, names);
     }
@@ -575,26 +589,31 @@ fn rebuilt_path(root: &Path) -> Result<BTreeSet<String>, TreeError> {
     Ok(reached)
 }
 
+fn first_snapshot(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    atomic::publish_with(path, false, |file| file.write_all(text.as_bytes()))
+}
+
 /// Runs `tests-check`, `tests-write` or `tests-report` on the tree at `root`.
 pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     let counts = count_tests(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let path = root.join(TESTS_LIST);
     match command {
         "tests-write" => {
-            if path.exists() {
+            let exceptions: BTreeMap<String, String> =
+                FIRST_EXCEPTIONS.iter().map(|(krate, reason)| ((*krate).to_owned(), (*reason).to_owned())).collect();
+            if let Err(e) = first_snapshot(&path, &render_tests(&counts, &exceptions)) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    fail(SCRIPT, &format!("publishing {TESTS_LIST}: {e}"));
+                }
                 fail(
                     SCRIPT,
                     &format!(
                         "{TESTS_LIST} exists: `tests-write` makes the FIRST snapshot only (D72); after it a row is lowered by \
                          hand as its crate's tests move to bstd, and `tests-check` holds it (delete the file to take the first \
-                         snapshot again)"
+                         snapshot again): {e}"
                     ),
-                );
-            }
-            let exceptions: BTreeMap<String, String> =
-                FIRST_EXCEPTIONS.iter().map(|(krate, reason)| ((*krate).to_owned(), (*reason).to_owned())).collect();
-            if let Err(e) = std::fs::write(&path, render_tests(&counts, &exceptions)) {
-                fail(SCRIPT, &format!("{TESTS_LIST} is not written: {e}"));
+                )
             }
             println!("{SCRIPT}: wrote {TESTS_LIST}: {}", totals_line(&counts));
         }
@@ -729,7 +748,7 @@ pub(super) fn selftest() {
     list.rows.insert("a".to_owned(), [3, 0, 0, 1, 0, 1, 1, 0, 0, 1]);
     let said = tests_problems(&counts, &list, None, None, &Moves::none());
     expect(
-        said.wrong.len() == 1 && said.wrong[0].contains("`fs` 1 over 0") && said.wrong[0].contains("crates/a/src/lib.rs:6"),
+        one_message(&said.wrong, &["`fs` 1 over 0", "crates/a/src/lib.rs:6"]),
         &format!("an `fs` over its row: {:?}", said.wrong),
     );
     list.exceptions.insert("a".to_owned(), "its subject is the machine".to_owned());
@@ -742,7 +761,7 @@ pub(super) fn selftest() {
     let sites = |path: &str, n: usize| -> Vec<TestSite> { (1..=n).map(|line| TestSite { path: path.to_owned(), line, column: fs }).collect() };
     let fs_row = |n: usize| -> TestRow {
         let mut it = [0; WIDTH];
-        it[fs] = n;
+        *it.get_mut(fs).unwrap_or_else(|| fail(SCRIPT, "invalid fs column")) = n;
         it
     };
     let base = BTreeMap::from([("x".to_owned(), fs_row(2))]);
@@ -762,7 +781,21 @@ pub(super) fn selftest() {
     );
     let said = check(BTreeMap::from([("y".to_owned(), sites(to, 2)), ("z".to_owned(), sites("crates/z/tests/n.rs", 1))]));
     expect(said.iter().any(|it| it.contains("the row `z`'s `fs` is 1 and was 0 at the base")), &format!("a new test file in a new crate: {said:?}"));
-    let back = parse_tests_list(&render_tests(&counts, &list.exceptions)).unwrap_or_else(|e| failed(&e));
+    let path = tmp.path().join("snapshot.txt");
+    let text = render_tests(&counts, &list.exceptions);
+    // Let another publisher win between the metadata lookup and the hard link.
+    let second = atomic::publish_with(&path, false, |file| {
+        use std::io::Write;
+        file.write_all(b"replacement")?;
+        first_snapshot(&path, &text)
+    });
+    expect(
+        matches!(&second, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        &format!("a second snapshot is refused: {second:?}"),
+    );
+    let saved = std::fs::read_to_string(&path).unwrap_or_else(|e| failed(&e));
+    expect(saved == text, "the first snapshot stays intact");
+    let back = parse_tests_list(&saved).unwrap_or_else(|e| failed(&e));
     expect(
         back.rows.get("a") == row.as_ref() && back.exceptions == list.exceptions,
         &format!("the list reads back as written: {back:?}"),
@@ -780,7 +813,7 @@ pub(super) fn selftest() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     /// D72's count of test code: prints `ambient tests selftest: ok` (see [`selftest`]).
     #[test]

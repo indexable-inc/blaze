@@ -55,7 +55,7 @@ body on the flow form, and `crates/blaze-lir/src/coroutine.rs`, the split of one
    state (its arguments become the upvars, the tag `Unresumed`) and returns it; nothing runs.
 2. **The suspension in the flow form** (crates/blaze-flow, `StmtKind::Suspend { resume, cancel }`):
    where to go on when polled again, and where to go when the state is dropped while parked there.
-   An async block's body is its own flow (crates/blaze-flow-lower/src/coroutine.rs `lower_async`):
+   An async block's body is its own flow (`crates/blaze-borrow/src/lower/coroutine.rs` `lower_async`):
    its upvars are its arguments, `.await` is the Reference's loop, and each cancel path is the
    drops a `return` there makes. So async bodies are move- and borrow-checked like any body.
 3. **Which locals are saved** (crates/blaze-flow/src/suspend.rs `saved`). A local is saved when, at
@@ -65,7 +65,7 @@ body on the flow form, and `crates/blaze-lir/src/coroutine.rs`, the split of one
    polled. That is the promise `Pin<&mut State>` carries, and why the checker never makes the
    future `Unpin`. Every other local stays an ordinary local of `poll`, new at each poll. `cx` is
    one of those: it is "the current task context" of each poll and is never saved. The saved
-   locals' types are the exact interior (blaze-flow-lower coroutine.rs `interior`), known per body
+   locals' types are the exact interior (blaze-borrow `lower/coroutine.rs` `interior`), known per body
    before any instance.
 4. **The split** (crates/blaze-lir/src/coroutine.rs `split`, decision D73): the builder builds the
    body as an ordinary LIR function, each await ending a block in `suspend point, resume, cancel`,
@@ -81,7 +81,7 @@ body on the flow form, and `crates/blaze-lir/src/coroutine.rs`, the split of one
 ## Decisions (where the Reference is silent)
 
 - D1. `.await` is desugared once, AFTER the check, in the adapter. The lowering keeps `Expr::Await`
-  as one node (blaze-lower desugar.rs: "its poll loop is a state machine's, made where code is")
+  as one node (`crates/blaze-zir/src/body/desugar.rs`, "its poll loop is a state machine's, made where code is")
   and the checker already types it by rule (rules/async_fmt.rs `expr_await`: the `IntoFuture`
   goal, the callee row for `into_future`, the held future in `awaited`). A desugar in the lowering
   would need a `yield` and a context the surface language cannot name, and would spread one
@@ -109,7 +109,7 @@ body on the flow form, and `crates/blaze-lir/src/coroutine.rs`, the split of one
   may share bytes when their storage is never live at once. It needs `StorageLive` beside
   `StorageDead` at statement grain and the conflict matrix; blaze-flow's `saved` is its first
   input.
-- D9. blaze-flow's `saved` is also the checker's exact interior (blaze-flow-lower coroutine.rs
+- D9. blaze-flow's `saved` is also the checker's exact interior (blaze-borrow `lower/coroutine.rs`
   `interior`): the types of the locals saved at some point, in place of the superset.
 
 ## Proof by simulation (blaze-lir coroutine_tests.rs; blaze-flow suspend_tests.rs)
@@ -127,14 +127,13 @@ caught by a control: `SlotLeftOut`, `NoReloadOnCancel`, `TagAfterReturn`, `Resum
 The saved set (crates/blaze-flow/src/suspend_tests.rs): a local used after the suspension is
 saved, one dead before it is not, one used only on the cancel path is saved, and a borrowed local
 is saved even when unused after; the last has a planted control (`SavedPlant::NoBorrows`). The
-exact interior (crates/blaze-flow-lower/src/coroutine_tests.rs) has its control
+exact interior (`crates/blaze-borrow/src/lower/tests/coroutine_tests.rs`) has its control
 `InteriorPlant::EveryLocal`.
 
 ## From a checked body and back
 
-In: the walk blaze-flow-lower does (one mid-level form per body, D61; built as
-crates/blaze-flow-lower/src/coroutine.rs `lower_async`, a second output of blaze-flow-lower itself,
-so there is one walk from the typed body to statements), with three additions:
+`lower_async` in `crates/blaze-borrow/src/lower/coroutine.rs` shares the walk from a typed
+body to statements (one mid-level form per body, D61). It makes three additions.
 `Expr::Await` becomes the Reference's loop (a local for the future, `Poll`, a switch, `Suspend`),
 each `Suspend` gets a cancel path made by the routine that makes a `return`'s exit, and a binding
 whose initialisation depends on the path gets a flag local (blaze-flow moves.rs `drop_kind` says

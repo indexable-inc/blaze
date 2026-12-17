@@ -62,14 +62,14 @@ fn cstr(b: &[u8], at: usize) -> &[u8] {
 
 /// Section `name`'s (offset, size, addr, type).
 fn section<'o>(obj: &'o [u8], name: &[u8]) -> (&'o [u8], u64, u32) {
-    let shoff = u64_at(obj, 0x28) as usize;
-    let count = u16_at(obj, 0x3c) as usize;
-    let names = shoff + 64 * u16_at(obj, 0x3e) as usize;
-    let names_at = u64_at(obj, names + 24) as usize;
+    let shoff = usize::from_ne_bytes(u64_at(obj, 0x28).to_ne_bytes());
+    let count = usize::from(u16_at(obj, 0x3c));
+    let names = shoff + 64 * usize::from(u16_at(obj, 0x3e));
+    let names_at = usize::from_ne_bytes(u64_at(obj, names + 24).to_ne_bytes());
     for i in 0..count {
         let header = shoff + 64 * i;
-        if cstr(obj, names_at + u32_at(obj, header) as usize) == name {
-            let (offset, size) = (u64_at(obj, header + 24) as usize, u64_at(obj, header + 32) as usize);
+        if cstr(obj, names_at + blaze_own::blaze_int::idx(u32_at(obj, header))) == name {
+            let (offset, size) = (usize::from_ne_bytes(u64_at(obj, header + 24).to_ne_bytes()), usize::from_ne_bytes(u64_at(obj, header + 32).to_ne_bytes()));
             let kind = u32_at(obj, header + 4);
             let bytes = if kind == 8 { &obj[0..0] } else { &obj[offset..offset + size] };
             return (bytes, u64_at(obj, header + 16), kind);
@@ -84,16 +84,16 @@ type Read<'o> = (u64, &'o [u8], i64, u64);
 
 /// Runs the line program of the unit at `unit`, appending its rows; gives the next unit's offset.
 fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut cap::Vec<Read<'o>>) -> usize using alloc: Alloc<'_> {
-    let end = unit + 4 + u32_at(line, unit) as usize;
+    let end = unit + 4 + blaze_own::blaze_int::idx(u32_at(line, unit));
     assert_eq!(u16_at(line, unit + 4), 4, "DWARF 4");
-    let program = unit + 10 + u32_at(line, unit + 6) as usize;
+    let program = unit + 10 + blaze_own::blaze_int::idx(u32_at(line, unit + 6));
     let mut at = unit + 10 + 6 + 12;
     assert_eq!(line[at], 0, "no include directories");
     at += 1;
     let mut files = guard(cap::Vec::new(), alloc);
     while line[at] != 0 {
         let name = cstr(line, at);
-        files.push(name);
+        files.get_mut().0.push(name);
         at += name.len() + 1;
         for _ in 0..3 {
             blaze_leb128::read_u64(line, &mut at).unwrap();
@@ -107,7 +107,7 @@ fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut cap::Vec<Read<'o>>) -> us
         at += 1;
         match op {
             0 => {
-                let len = blaze_leb128::read_u64(line, &mut at).unwrap() as usize;
+                let len = usize::from_ne_bytes(blaze_leb128::read_u64(line, &mut at).unwrap().to_ne_bytes());
                 match line[at] {
                     2 => address = u64_at(line, at + 1),
                     1 => out.push((address, b"", 0, 0)),
@@ -115,7 +115,7 @@ fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut cap::Vec<Read<'o>>) -> us
                 }
                 at += len;
             }
-            1 => out.push((address, files[file as usize - 1], row, column)),
+            1 => out.push((address, files.as_slice()[usize::from_ne_bytes(file.to_ne_bytes()) - 1], row, column)),
             2 => address += blaze_leb128::read_u64(line, &mut at).unwrap(),
             3 => row += blaze_leb128::read_i64(line, &mut at).unwrap(),
             4 => file = blaze_leb128::read_u64(line, &mut at).unwrap(),
@@ -144,24 +144,25 @@ fn the_object_names_symbols_and_lines() {
             Code { at: 0x1100, len: 8, instance: A, name: b"beta", positions: &second, frames: &[] },
         ];
         let obj = guard(object(&batch, Arch::Arm64, &Texts).expect("the object"), alloc);
+        let obj = obj.as_slice();
         assert_eq!(&obj[..4], b"\x7fELF");
-        assert_eq!((obj[4], obj[5], u16_at(&obj, 16), u16_at(&obj, 18)), (2, 1, 2, 183), "ELF64 little-endian ET_EXEC for AArch64");
+        assert_eq!((obj[4], obj[5], u16_at(obj, 16), u16_at(obj, 18)), (2, 1, 2, 183), "ELF64 little-endian ET_EXEC for AArch64");
 
-        let (_, text_at, text_kind) = section(&obj, b".text");
+        let (_, text_at, text_kind) = section(obj, b".text");
         assert_eq!((text_at, text_kind), (0x1000, 8), "a NOBITS .text at the batch's first address");
-        let (symtab, _, _) = section(&obj, b".symtab");
-        let (strtab, _, _) = section(&obj, b".strtab");
+        let (symtab, _, _) = section(obj, b".symtab");
+        let (strtab, _, _) = section(obj, b".strtab");
         assert_eq!(symtab.len(), 3 * 24, "the null symbol and one a function");
         for (i, (name, at, len)) in [(&b"alpha"[..], 0x1000u64, 32u64), (&b"beta"[..], 0x1100, 8)].into_iter().enumerate() {
             let sym = &symtab[24 * (i + 1)..];
-            assert_eq!(cstr(strtab, u32_at(sym, 0) as usize), name);
+            assert_eq!(cstr(strtab, blaze_own::blaze_int::idx(u32_at(sym, 0))), name);
             assert_eq!((sym[4], u16_at(sym, 6), u64_at(sym, 8), u64_at(sym, 16)), (0x12, 1, at, len));
         }
 
-        let (line, _, _) = section(&obj, b".debug_line");
+        let (line, _, _) = section(obj, b".debug_line");
         let mut rows = guard(cap::Vec::new(), alloc);
-        let next = run_unit(line, 0, &mut rows);
-        run_unit(line, next, &mut rows);
+        let next = run_unit(line, 0, &mut rows.get_mut().0);
+        run_unit(line, next, &mut rows.get_mut().0);
         let want: [Read<'_>; 6] = [
             (0x1000, b"src/a.rs", 10, 1),
             (0x1008, b"src/b.rs", 12, 1),
@@ -171,11 +172,11 @@ fn the_object_names_symbols_and_lines() {
             (0x1108, b"", 0, 0),
         ];
         assert_eq!(rows.as_slice(), &want[..]);
-        let (info, _, _) = section(&obj, b".debug_info");
+        let (info, _, _) = section(obj, b".debug_info");
         assert_eq!(cstr(info, 4 + 2 + 4 + 1 + 1), b"alpha", "the first unit is alpha's");
 
         let again = guard(object(&batch, Arch::Arm64, &Texts).expect("again"), alloc);
-        assert_eq!(obj.as_slice(), again.as_slice(), "deterministic");
+        assert_eq!(obj, again.as_slice(), "deterministic");
 
         let unknown = [Code { at: 0x1000, len: 4, instance: UNKNOWN, name: b"gamma", positions: &second, frames: &[] }];
         assert_eq!(
@@ -203,26 +204,26 @@ fn an_inline_chain_names_spliced_bodies() {
     ];
     let positions = [Position { at: 0, frame: OUTERMOST, span_lo: 0, span_hi: 5 }, Position { at: 8, frame: 1, span_lo: 50, span_hi: 60 }];
     let code = Code { at: 0x4000, len: 16, instance: A, name: b"alpha", positions: &positions, frames: &frames };
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut out = guard(cap::Vec::new(), alloc);
-        chain(&code, 9, &mut out).expect("the chain");
+        chain(&code, 9, &mut out.get_mut().0).expect("the chain");
         let want = [
             Located { instance: C, span_lo: 50, span_hi: 60, inlined: true },
             Located { instance: B, span_lo: 40, span_hi: 44, inlined: true },
             Located { instance: A, span_lo: 12, span_hi: 15, inlined: false },
         ];
         assert_eq!(out.as_slice(), &want[..]);
-        out.clear();
-        chain(&code, 3, &mut out).expect("the outer body");
+        out.get_mut().0.clear();
+        chain(&code, 3, &mut out.get_mut().0).expect("the outer body");
         assert_eq!(out.as_slice(), &[Located { instance: A, span_lo: 0, span_hi: 5, inlined: false }][..]);
 
         let cycle = [InlineFrame { parent: 0, instance: B, call_lo: 1, call_hi: 2 }];
         let looped = Code { frames: &cycle, positions: &[Position { at: 0, frame: 0, span_lo: 0, span_hi: 1 }], ..code };
-        out.clear();
-        assert_eq!(chain(&looped, 0, &mut out), Err(JitError::ParentAfterChild { at: 0x4000, frame: 0, parent: 0 }));
+        out.get_mut().0.clear();
+        assert_eq!(chain(&looped, 0, &mut out.get_mut().0), Err(JitError::ParentAfterChild { at: 0x4000, frame: 0, parent: 0 }));
         let late = Code { positions: &[Position { at: 4, frame: OUTERMOST, span_lo: 0, span_hi: 1 }], ..code };
-        assert_eq!(chain(&late, 2, &mut out), Err(JitError::NoPosition { at: 0x4000, offset: 2 }));
+        assert_eq!(chain(&late, 2, &mut out.get_mut().0), Err(JitError::NoPosition { at: 0x4000, offset: 2 }));
     }
     println!("jit_debug: an inline chain names spliced bodies");
 }
@@ -233,16 +234,20 @@ fn an_inline_chain_names_spliced_bodies() {
 /// held. Prints "jit_debug: the descriptor lists what is registered".
 #[test]
 fn the_descriptor_lists_what_is_registered() {
-    with alloc = Alloc::global() {
+    // A process-owned object stays in place. An object from another allocator
+    // is copied before its original storage is released.
+    with alloc = crate::PROCESS_ALLOC.handle() {
         let jit = Jit::claim().expect("the claim");
         assert!(matches!(Jit::claim(), Err(Taken)));
         let one = cap::Vec::from_slice(b"one object");
         let one_at = one.as_ptr();
-        let first = jit.register(one);
+        let first = jit.register(one).expect("register one");
         assert_eq!(descriptor_now(), (one_at, 10, super::JIT_REGISTER_FN));
-        let two = cap::Vec::from_slice(b"two");
-        let two_at = two.as_ptr();
-        let second = jit.register(two);
+        let second = with alloc = blaze_own::testing::heap().alloc() {
+            jit.register(cap::Vec::from_slice(b"two")).expect("register two")
+        };
+        assert_eq!(second._object.as_slice(), b"two");
+        let two_at = second._object.as_slice().as_ptr();
         assert_eq!(descriptor_now(), (two_at, 3, super::JIT_REGISTER_FN));
         drop(second);
         assert_eq!(descriptor_now(), (one_at, 10, super::JIT_NOACTION));

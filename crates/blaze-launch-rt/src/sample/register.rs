@@ -32,19 +32,18 @@ pub trait Register: Sync {
 }
 
 #[cfg(target_os = "macos")]
-impl<A: core::alloc::Allocator + Sync> Register for Native<A> {
+impl Register for Native<'_> {
     fn enter(&self, index: u32) -> Result<Ticket, SampleError> {
         self.register_current(index)
     }
 
     fn leave(&self, ticket: Ticket) -> Result<(), SampleError> {
-        self.end(ticket);
-        Ok(())
+        self.try_end(ticket)
     }
 }
 
 #[cfg(target_os = "linux")]
-impl<A: core::alloc::Allocator + Clone + Sync + 'static> Register for Native<A> {
+impl Register for Native {
     fn enter(&self, index: u32) -> Result<Ticket, SampleError> {
         self.register_current(index)
     }
@@ -98,24 +97,29 @@ impl Refusal {
             SampleError::Kernel { code, thread, .. } => Refusal::Kernel { code, thread: thread & LOW_24 },
             SampleError::Full { capacity } => Refusal::Full { capacity: capacity & LOW_24 },
             SampleError::NotStarted => Refusal::NotStarted,
-            _ => Refusal::Other,
+            SampleError::Zero { .. }
+            | SampleError::Alloc { .. }
+            | SampleError::WrongTable
+            | SampleError::SignalTaken { .. }
+            | SampleError::AlreadyStarted => Refusal::Other,
         }
     }
 
     /// Kind in bits 56..64, a 24-bit number in 32..56, a 32-bit code in 0..32; never 0.
-    const fn word(self) -> u64 {
+    fn word(self) -> u64 {
         match self {
-            Refusal::Kernel { code, thread } => KIND_KERNEL << 56 | ((thread & LOW_24) as u64) << 32 | code as u32 as u64,
-            Refusal::Full { capacity } => KIND_FULL << 56 | ((capacity & LOW_24) as u64) << 32,
+            Refusal::Kernel { code, thread } => KIND_KERNEL << 56 | u64::from(thread & LOW_24) << 32 | u64::from(code.cast_unsigned()),
+            Refusal::Full { capacity } => KIND_FULL << 56 | u64::from(capacity & LOW_24) << 32,
             Refusal::NotStarted => KIND_NOT_STARTED << 56,
             Refusal::Other => KIND_OTHER << 56,
         }
     }
 
     const fn from_word(word: u64) -> Option<Refusal> {
-        let number = ((word >> 32) as u32) & LOW_24;
+        let [a, b, c, d, e, f, g, _] = word.to_le_bytes();
+        let number = u32::from_le_bytes([e, f, g, 0]);
         match word >> 56 {
-            KIND_KERNEL => Some(Refusal::Kernel { code: word as u32 as i32, thread: number }),
+            KIND_KERNEL => Some(Refusal::Kernel { code: i32::from_le_bytes([a, b, c, d]), thread: number }),
             KIND_FULL => Some(Refusal::Full { capacity: number }),
             KIND_NOT_STARTED => Some(Refusal::NotStarted),
             KIND_OTHER => Some(Refusal::Other),
@@ -152,7 +156,8 @@ pub fn install(table: &'static Installed) -> Result<(), AlreadyInstalled> {
 
 fn table() -> Option<&'static dyn Register> {
     let at = TABLE.load(Ordering::Acquire);
-    // SAFETY: a non-null pointer was stored by `install` from a `&'static Installed`.
+    // SAFETY: acquire observes install's release of an aligned &'static Installed.
+    // It is never replaced or freed, and Register: Sync permits shared access.
     (!at.is_null()).then(|| unsafe { (*at).0 })
 }
 
@@ -186,16 +191,19 @@ pub fn enter(thread: u64) -> Option<Entered> {
 /// Registers the main thread for the life of the process: its registration is never given back
 /// (the main thread ends with the process).
 pub fn enter_main(thread: u64) {
-    if let Some(entered) = enter(thread) {
-        core::mem::forget(entered);
-    }
+    // Tickets carry no destructor. Only an explicit leave returns the slot.
+    let _registration = enter(thread);
 }
 
 /// The calling thread ends: its registration is given back.
 pub fn leave(entered: Entered) {
     // An `Entered` exists only once a table was installed, and it never goes.
     let Some(table) = table() else { return };
-    if let Err(error) = table.leave(entered.ticket) {
+    record_leave(table.leave(entered.ticket));
+}
+
+pub(super) fn record_leave(result: Result<(), SampleError>) {
+    if let Err(error) = result {
         UNLEFT.fetch_add(1, Ordering::Relaxed);
         refused(error);
     }

@@ -27,13 +27,13 @@ fn check(source: &str, cases: &[(&str, &[&str])]) {
     let alloc = blaze_own::testing::heap().alloc();
     let tc = Toolchain::none(alloc);
     let new = NewFront { package: "private_inherent", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    let texts = ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).expect("fixture texts");
+    let texts = crate::must_ok(ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind), "fixture texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("fixture crates");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crates");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
-    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("front2");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &files, alloc), "front2");
     let bodies = world.bodies(alloc);
     for &(name, expected) in cases {
         let body = bodies.iter().find_map(|&(body, _)| match body {

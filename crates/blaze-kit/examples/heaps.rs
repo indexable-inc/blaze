@@ -4,9 +4,9 @@
 //!
 //!     cargo run --release -p blaze-kit --example heaps
 
+#![forbid(unsafe_code)]
 #![expect(clippy::print_stdout, reason = "an example prints its measurements")]
 
-#[expect(dead_code, reason = "the examples share the helper, each using part of it")]
 mod bench;
 
 use std::{
@@ -15,15 +15,16 @@ use std::{
     collections::{BinaryHeap, HashSet},
 };
 
+use blaze_int::Int;
 use blaze_kit::{Heap4, TimerWheel};
 
 fn main() {
     for size in [1_000usize, 100_000, 10_000_000] {
         let mut mix = bench::Mix(5);
         let values: Vec<u64> = (0..size).map(|_| mix.next()).collect();
-        let ops = u64::try_from(size).unwrap_or(1) * 2;
+        let ops = size.widen_to::<u64>() * 2;
         let four = bench::ns_per_op(ops, || {
-            let mut heap: Heap4<u64, _> = Heap4::try_with_capacity_in(size, System).unwrap_or_else(|e| panic!("{e}"));
+            let mut heap: Heap4<u64, _> = Heap4::with_capacity_in(size, System);
             values.iter().for_each(|&v| heap.push(v));
             let mut last = 0;
             while let Some(v) = heap.pop() {
@@ -44,8 +45,8 @@ fn main() {
         bench::row(size, &[("Heap4", four), ("BinaryHeap<Reverse>", std)]);
 
         let timers = size.min(1_000_000);
-        let deadlines: Vec<u64> = (0..timers).map(|_| 1 + mix.below(1 << 20)).collect();
-        let ops = u64::try_from(timers).unwrap_or(1);
+        let deadlines: Vec<u64> = (0..timers).map(|_| 1 + u64::from(mix.below(1 << 20))).collect();
+        let ops = timers.widen_to::<u64>();
         let wheel = bench::ns_per_op(ops, || {
             let mut wheel: TimerWheel<u32, _> = TimerWheel::new_in(0, System);
             let handles: Vec<_> = deadlines.iter().map(|&d| wheel.insert(d, 0)).collect();

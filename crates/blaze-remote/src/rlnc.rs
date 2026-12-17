@@ -10,7 +10,8 @@
 use core::fmt;
 
 use blaze_ids::b3;
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 
 const SYSTEMATIC_HEADER: usize = 3;
 const SEEDED_HEADER: usize = 17;
@@ -116,15 +117,16 @@ enum Coefficients<'a> {
 }
 
 impl Coefficients<'_> {
-    fn expand(self, out: &mut [u8]) {
+    fn expand(self, out: &mut [u8]) -> Result<(), Error> {
         match self {
             Self::Systematic(index) => {
                 out.fill(0);
-                out[usize::from(index)] = 1;
+                *out.get_mut(usize::from(index)).ok_or(Error::Shape)? = 1;
             }
             Self::Seeded(sequence) => sequence.expand(out),
             Self::Dense(row) => out.copy_from_slice(row),
         }
+        Ok(())
     }
 
     fn wire_len(self) -> usize {
@@ -154,29 +156,32 @@ impl<'a> Packet<'a> {
         if out.len() != self.wire_len() {
             return Err(Error::Wire);
         }
-        let (header, payload) = out.split_at_mut(self.coefficients.wire_len());
+        let len = self.coefficients.wire_len();
+        let header = out.get_mut(..len).ok_or(Error::Wire)?;
+        let (tag, fields) = header.split_first_mut().ok_or(Error::Wire)?;
         match self.coefficients {
             Coefficients::Systematic(index) => {
-                header[0] = 0;
-                header[1..].copy_from_slice(&index.to_le_bytes());
+                *tag = 0;
+                fields.copy_from_slice(&index.to_le_bytes());
             }
             Coefficients::Seeded(sequence) => {
-                header[0] = 1;
-                header[1..9].copy_from_slice(&sequence.seed.to_le_bytes());
-                header[9..].copy_from_slice(&sequence.packet_id.to_le_bytes());
+                *tag = 1;
+                fields.get_mut(..8).ok_or(Error::Wire)?.copy_from_slice(&sequence.seed.to_le_bytes());
+                fields.get_mut(8..).ok_or(Error::Wire)?.copy_from_slice(&sequence.packet_id.to_le_bytes());
             }
             Coefficients::Dense(row) => {
-                header[0] = 2;
-                header[1..].copy_from_slice(row);
+                *tag = 2;
+                fields.copy_from_slice(row);
             }
         }
-        payload.copy_from_slice(self.payload);
+        out.get_mut(len..).ok_or(Error::Wire)?.copy_from_slice(self.payload);
         Ok(())
     }
 
     pub fn decode(shape: Shape, bytes: &'a [u8]) -> Result<Self, Error> {
         let header_len = bytes.len().checked_sub(shape.width).ok_or(Error::Wire)?;
-        let (header, payload) = bytes.split_at(header_len);
+        let header = bytes.get(..header_len).ok_or(Error::Wire)?;
+        let payload = bytes.get(header_len..).ok_or(Error::Wire)?;
         let coefficients = match header {
             [0, lo, hi] => {
                 let index = u16::from_le_bytes([*lo, *hi]);
@@ -186,12 +191,11 @@ impl<'a> Packet<'a> {
                 Coefficients::Systematic(index)
             }
             [1, seed @ ..] if seed.len() == SEEDED_HEADER - 1 => {
-                let (seed, packet_id) = seed.split_at(8);
                 let sequence = Sequence {
-                    seed: u64::from_le_bytes(seed.try_into().map_err(|_| Error::Wire)?),
-                    packet_id: u64::from_le_bytes(packet_id.try_into().map_err(|_| Error::Wire)?),
+                    seed: crate::wire::u64_at(seed, 0).ok_or(Error::Wire)?,
+                    packet_id: crate::wire::u64_at(seed, 8).ok_or(Error::Wire)?,
                 };
-                if sequence.packet_id < shape.sources as u64 {
+                if sequence.packet_id < crate::wide(shape.sources) {
                     return Err(Error::Wire);
                 }
                 Coefficients::Seeded(sequence)
@@ -218,21 +222,25 @@ impl<'a> Encoder<'a> {
     }
 
     pub fn systematic(&self, index: u16) -> Result<Packet<'a>, Error> {
-        let offset = usize::from(index) * self.shape.width;
-        if usize::from(index) >= self.shape.sources {
-            return Err(Error::Shape);
-        }
-        Ok(Packet {
-            shape: self.shape,
+        self.systematics().nth(usize::from(index)).ok_or(Error::Shape)
+    }
+
+    pub(crate) fn systematics(&self) -> impl Iterator<Item = Packet<'a>> + '_ {
+        let shape = self.shape;
+        // Encoder::new checked exactly shape.sources chunks, at most u16::MAX.
+        (0..u16::MAX).zip(self.sources.chunks_exact(shape.width)).map(move |(index, payload)| Packet {
+            shape,
             coefficients: Coefficients::Systematic(index),
-            payload: &self.sources[offset..offset + self.shape.width],
+            payload,
         })
     }
 
     /// Scratch is needed only for repairs. The first K IDs borrow the original bytes.
     pub fn packet<'b>(&'b self, sequence: Sequence, scratch: PacketBuffer<'b>) -> Result<Packet<'b>, Error> {
-        if sequence.packet_id < self.shape.sources as u64 {
-            return self.systematic(sequence.packet_id as u16);
+        if let Ok(index) = u16::try_from(sequence.packet_id) {
+            if usize::from(index) < self.shape.sources {
+                return self.systematic(index);
+            }
         }
         let PacketBuffer { row, payload } = scratch;
         if row.len() != self.shape.sources || payload.len() != self.shape.width {
@@ -269,7 +277,7 @@ pub fn recode<'a, 'p>(
             return Err(Error::Shape);
         }
         match packet.coefficients {
-            Coefficients::Systematic(index) => row[usize::from(index)] ^= weight,
+            Coefficients::Systematic(index) => *row.get_mut(usize::from(index)).ok_or(Error::Shape)? ^= weight,
             Coefficients::Dense(source) => multiply_add(row, source, weight),
             Coefficients::Seeded(sequence) => {
                 sequence.expand(expanded);
@@ -298,29 +306,51 @@ pub struct Decoder<'a> {
     shape: Shape,
     rank: usize,
     mixed: bool,
-    rows: Vec<u8, Alloc<'a>>,
-    data: Vec<u8, Alloc<'a>>,
-    scratch: Vec<u8, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    rows: Vec<u8>,
+    data: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
-fn zeroed(len: usize, alloc: Alloc<'_>) -> Result<Vec<u8, Alloc<'_>>, Error> {
-    let mut out = Vec::try_with_capacity_in(len, alloc).map_err(|_| Error::Capacity)?;
-    out.resize(len, 0);
-    Ok(out)
+impl Drop for Decoder<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.scratch, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.data, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.rows, Vec::new()).drop_with(self.alloc);
+    }
+}
+
+fn zeroed(len: usize) -> Result<Vec<u8>, Error> using alloc: Alloc<'_> {
+    Vec::try_from_elem(0, len).map_err(|cause| match cause {
+        AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Error::Capacity,
+    })
 }
 
 impl<'a> Decoder<'a> {
+    /// Refuse generations requiring more than 64 MiB of decoder working memory.
+    /// Enforce the combined budget before zeroing even the first matrix.
     pub fn new(shape: Shape, alloc: Alloc<'a>) -> Result<Self, Error> {
         let rows = shape.sources.checked_mul(shape.sources).ok_or(Error::Capacity)?;
         let data = shape.sources.checked_mul(shape.width).ok_or(Error::Capacity)?;
-        Ok(Self {
-            shape,
-            rank: 0,
-            mixed: false,
-            rows: zeroed(rows, alloc)?,
-            data: zeroed(data, alloc)?,
-            scratch: zeroed(shape.sources + shape.width, alloc)?,
-        })
+        let scratch = shape.sources.checked_add(shape.width).ok_or(Error::Capacity)?;
+        let bytes = rows.checked_add(data).and_then(|n| n.checked_add(scratch)).ok_or(Error::Capacity)?;
+        if bytes > 64 * 1024 * 1024 {
+            return Err(Error::Capacity);
+        }
+        with alloc = alloc {
+            let rows = LinearGuard::new(zeroed(rows)?, |v| v.drop_with(alloc));
+            let data = LinearGuard::new(zeroed(data)?, |v| v.drop_with(alloc));
+            let scratch = zeroed(scratch)?;
+            Ok(Self {
+                shape,
+                rank: 0,
+                mixed: false,
+                alloc,
+                rows: LinearGuard::dismiss(rows),
+                data: LinearGuard::dismiss(data),
+                scratch,
+            })
+        }
     }
 
     pub fn rank(&self) -> usize {
@@ -336,36 +366,44 @@ impl<'a> Decoder<'a> {
             return Err(Error::Shape);
         }
         let Shape { sources, width } = self.shape;
-        if !self.mixed && let Coefficients::Systematic(index) = packet.coefficients {
+        if let (false, Coefficients::Systematic(index)) = (self.mixed, packet.coefficients) {
             let pivot = usize::from(index);
             let diagonal = pivot * sources + pivot;
-            let data = &mut self.data[pivot * width..][..width];
-            if self.rows[diagonal] != 0 {
+            let data = self.data.chunks_exact_mut(width).nth(pivot).ok_or(Error::Shape)?;
+            let entry = self.rows.as_mut_slice().get_mut(diagonal).ok_or(Error::Shape)?;
+            if *entry != 0 {
                 return if data == packet.payload { Ok(Progress::Dependent) } else { Err(Error::Inconsistent) };
             }
-            self.rows[diagonal] = 1;
+            *entry = 1;
             data.copy_from_slice(packet.payload);
-            return Ok(self.advance());
+            return self.advance();
         }
 
-        let (row, payload) = self.scratch.split_at_mut(sources);
-        packet.coefficients.expand(row);
+        // Keep both work buffers in one allocation. A larger-first layout
+        // yields exactly two disjoint chunks, even for unequal widths.
+        let mut chunks = self.scratch.chunks_mut(sources.max(width));
+        let first = chunks.next().ok_or(Error::Shape)?;
+        let second = chunks.next().ok_or(Error::Shape)?;
+        let (row, payload) = if sources >= width { (first, second) } else { (second, first) };
+        packet.coefficients.expand(row)?;
         payload.copy_from_slice(packet.payload);
         for (pivot, (stored, data)) in self.rows.chunks_exact_mut(sources).zip(self.data.chunks_exact_mut(width)).enumerate() {
-            let factor = row[pivot];
+            let tail = row.get_mut(pivot..).ok_or(Error::Shape)?;
+            let factor = *tail.first().ok_or(Error::Shape)?;
             if factor == 0 {
                 continue;
             }
-            if stored[pivot] != 0 {
-                multiply_add(&mut row[pivot..], &stored[pivot..], factor);
+            let stored = stored.get_mut(pivot..).ok_or(Error::Shape)?;
+            if *stored.first().ok_or(Error::Shape)? != 0 {
+                multiply_add(tail, stored, factor);
                 multiply_add(payload, data, factor);
                 continue;
             }
-            let reciprocal = inverse(factor).expect("nonzero pivot");
-            multiply_add(&mut stored[pivot..], &row[pivot..], reciprocal);
+            let reciprocal = inverse(factor).ok_or(Error::Inconsistent)?;
+            multiply_add(stored, tail, reciprocal);
             multiply_add(data, payload, reciprocal);
             self.mixed = true;
-            return Ok(self.advance());
+            return self.advance();
         }
         if payload.iter().any(|&byte| byte != 0) {
             return Err(Error::Inconsistent);
@@ -373,25 +411,23 @@ impl<'a> Decoder<'a> {
         Ok(Progress::Dependent)
     }
 
-    fn advance(&mut self) -> Progress {
+    fn advance(&mut self) -> Result<Progress, Error> {
         self.rank += 1;
         let Shape { sources, width } = self.shape;
         if self.rank < sources {
-            return Progress::Independent;
+            return Ok(Progress::Independent);
         }
         if self.mixed {
-            for pivot in (0..sources).rev() {
-                let (_, tail) = self.rows.split_at_mut(pivot * sources);
-                let row = &mut tail[..sources];
-                let (_, tail_data) = self.data.split_at_mut(pivot * width);
-                let (data, later) = tail_data.split_at_mut(width);
-                for (factor, source) in row[pivot + 1..].iter_mut().zip(later.chunks_exact(width)) {
+            for (pivot, row) in self.rows.chunks_exact_mut(sources).enumerate().rev() {
+                let mut later = self.data.chunks_exact_mut(width);
+                let data = later.nth(pivot).ok_or(Error::Shape)?;
+                for (factor, source) in row.iter_mut().skip(pivot + 1).zip(later) {
                     multiply_add(data, source, *factor);
                     *factor = 0;
                 }
             }
         }
-        Progress::Complete
+        Ok(Progress::Complete)
     }
 }
 
@@ -423,7 +459,7 @@ mod tests {
                 product ^= 0x11d << (bit - 8);
             }
         }
-        product as u8
+        u8::try_from(product).expect("reduced GF(256) polynomial")
     }
 
     #[test]
@@ -457,13 +493,13 @@ mod tests {
         let encoder = Encoder::new(shape, &original).unwrap();
         let mut decoder = Decoder::new(shape, alloc()).unwrap();
 
-        for (arrived, index) in [3, 0, 2, 1].into_iter().enumerate() {
-            let packet = encoder.packet(Sequence { seed: 42, packet_id: index }, PacketBuffer {
+        for (arrived, index) in [3u16, 0, 2, 1].into_iter().enumerate() {
+            let packet = encoder.packet(Sequence { seed: 42, packet_id: u64::from(index) }, PacketBuffer {
                 row: &mut [], payload: &mut [],
             }).unwrap();
-            let offset = index as usize * shape.width;
+            let offset = usize::from(index) * shape.width;
             assert_eq!(packet.payload.as_ptr(), original[offset..].as_ptr());
-            assert_eq!(packet.coefficients, Coefficients::Systematic(index as u16));
+            assert_eq!(packet.coefficients, Coefficients::Systematic(index));
             assert_eq!(decoder.push(packet).unwrap(), if arrived == 3 { Progress::Complete } else { Progress::Independent });
             assert_eq!(decoder.rank(), arrived + 1);
             assert_eq!(decoder.push(packet).unwrap(), Progress::Dependent);
@@ -477,7 +513,7 @@ mod tests {
     fn rlnc_recovers_every_byte_under_thirty_percent_loss() {
         const WIDTH: usize = 71;
         for k in [1, 2, 4, 9, 16, 33, 64] {
-            let shape = Shape::new(k, WIDTH as u16).unwrap();
+            let shape = Shape::new(k, u16::try_from(WIDTH).expect("small packet width")).unwrap();
             for seed in 0..24 {
                 let mut original = [0; 64 * WIDTH];
                 let original = &mut original[..usize::from(k) * WIDTH];
@@ -489,7 +525,8 @@ mod tests {
 
                 // Every ten sends lose exactly three, with the positions varying by trial
                 // and window. Keep a fixed surplus so the trial also detects stalled rank.
-                let budget = (u64::from(k) + 8).div_ceil(7) * 10;
+                let needed = u64::from(k) + 8;
+                let budget = (needed / 7 + u64::from(needed % 7 != 0)) * 10;
                 let mut received = 0;
                 let mut complete = false;
                 for id in 0..budget {
@@ -532,7 +569,7 @@ mod tests {
         for (peer, (encoder, (row, payload))) in peers.iter().zip(rows.iter_mut().zip(&mut payloads)).enumerate() {
             let rank = decoder.rank();
             for id in 6..22 {
-                let repair = encoder.packet(Sequence { seed: 13 + peer as u64, packet_id: id }, PacketBuffer {
+                let repair = encoder.packet(Sequence { seed: 13 + crate::wide(peer), packet_id: id }, PacketBuffer {
                     row, payload,
                 }).unwrap();
                 let systematic = encoder.systematic(3).unwrap();
@@ -570,6 +607,12 @@ mod tests {
         }
         assert_eq!(decoder.rank(), 6);
         assert_eq!(decoder.recovered(), Some(original.as_slice()));
+    }
+
+    #[test]
+    fn decoder_bounds_the_entire_generation_before_allocating() {
+        let shape = Shape::new(u16::MAX, u16::MAX).unwrap();
+        assert!(matches!(Decoder::new(shape, alloc()), Err(Error::Capacity)));
     }
 
     #[test]
@@ -617,28 +660,28 @@ mod tests {
     #[test]
     fn rlnc_bundle_frame_repairs_a_middle_packet_and_checks_the_tail() {
         use blaze_cas::iblt::{Batch, Encoder as IbltEncoder, batch_len, encode_batch};
-        use blaze_own::Vec;
+        use blaze_own::{DropWith, LinearGuard, Vec, cap};
 
         use crate::bundle_sketch::{decode_frame, encode_frame, frame_len};
 
         let alloc = alloc();
         let mut iblt = IbltEncoder::new(&[[42; 32]], alloc).unwrap();
         let symbols = 256;
-        let mut source = Vec::new_in(alloc);
+        let mut source = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for _ in 0..symbols {
-            source.push(iblt.next_symbol().unwrap());
+            with alloc = alloc { source.push(iblt.next_symbol().unwrap()) };
         }
         let mut batch = Vec::new_in(alloc);
         encode_batch(&source, &mut batch).unwrap();
         assert_eq!(batch.len(), batch_len(symbols).unwrap());
-        let mut encoded = Vec::new_in(alloc);
-        encode_frame(&batch, &mut encoded).unwrap();
+        let mut encoded = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+        encode_frame(&batch, |chunk| with alloc = alloc { encoded.try_extend_from_slice(chunk) }).unwrap();
         assert_eq!(encoded.len(), frame_len(symbols).unwrap());
         // This frame spans multiple generations. Damage an interior packet of the first.
         let damaged = encoded.len() / 4;
         encoded[damaged] ^= 1;
         let repaired = decode_frame(&encoded, symbols, alloc).unwrap();
-        assert_eq!(repaired, batch);
+        assert_eq!(repaired.as_slice(), batch.as_slice());
         assert!(Batch::decode(&repaired, symbols).unwrap().symbols().eq(source.iter().copied()));
         assert!(decode_frame(&encoded[..encoded.len() - 1], symbols, alloc).is_err());
     }

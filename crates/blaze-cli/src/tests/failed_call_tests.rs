@@ -12,7 +12,7 @@
 //!
 //! A child of main.rs's tests: its helpers are theirs.
 
-use super::*;
+use super::{Io, Limits, SimWorld, check, stdout, write};
 
 /// The call's words, as names/failed_call.rs writes them.
 const CALL: &str = "the call of `make`";

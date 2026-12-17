@@ -16,6 +16,10 @@
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
 #[path = "perfladder/profile.rs"]
 mod profile;
 #[path = "perfladder/stats.rs"]
@@ -38,7 +42,7 @@ use blaze_script::{
     TempDir,
     child::{self, Ended},
     json::{self, Value},
-    read_text_lossy, repo_root, which,
+    read_text_lossy, repo_root_from, which,
 };
 
 use self::{
@@ -61,6 +65,8 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_AB_MAX_PAIRS: usize = 12;
 const DEFAULT_AB_MIN_PAIRS: usize = 3;
 const DEFAULT_AB_SEED: u64 = 42;
+// Both Walsh averages and Theil–Sen slopes need triangular f64 arrays (~256 MiB).
+const MAX_QUADRATIC_SAMPLES: usize = 8192;
 
 const HELP: &str = r#"Usage: blaze run -q -p scripts --bin perfladder -- <command>
 
@@ -147,7 +153,18 @@ impl WorkSpace {
             Some(dir) => {
                 fs::create_dir_all(dir)
                     .map_err(|err| format!("create work dir {}: {err}", dir.display()))?;
-                Ok(Self { _temp: None, root: dir.to_path_buf() })
+                let root = fs::canonicalize(dir)
+                    .map_err(|err| format!("resolve work dir {}: {err}", dir.display()))?;
+                // Never delete or reuse a previous invocation's projects, stores, or logs.
+                for attempt in 0..1024 {
+                    let run = root.join(format!("perfladder-{}-{attempt}", std::process::id()));
+                    match fs::create_dir(&run) {
+                        Ok(()) => return Ok(Self { _temp: None, root: run }),
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(err) => return Err(format!("create {}: {err}", run.display())),
+                    }
+                }
+                Err(format!("no free run directory under {}", root.display()))
             }
             None => {
                 let temp = TempDir::new("perfladder-")
@@ -175,12 +192,11 @@ impl Runner {
     fn new(work_root: &Path, timeout_secs: u64) -> Result<Self, String> {
         let home_dir = env::var_os(blaze_paths::env_vars::HOME)
             .ok_or_else(|| format!("{} is not set in environment", blaze_paths::env_vars::HOME))?;
-        let path_env = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-        let logical_cores = thread::available_parallelism()
-            .ok()
-            .and_then(|n| u32::try_from(n.get()).ok())
-            .unwrap_or(1)
-            .max(1);
+        let path_env = env::var_os("PATH").ok_or_else(|| "PATH is not set".to_owned())?;
+        let available = thread::available_parallelism()
+            .map_err(|err| format!("query available parallelism: {err}"))?;
+        let logical_cores = u32::try_from(available.get())
+            .map_err(|err| format!("invalid logical core count: {err}"))?;
         let logs_dir = work_root.join("logs");
         fs::create_dir_all(&logs_dir)
             .map_err(|err| format!("create {}: {err}", logs_dir.display()))?;
@@ -215,7 +231,16 @@ impl Runner {
     ) -> Result<ProfileSummary, String> {
         fs::create_dir_all(blaze_home)
             .map_err(|err| format!("create {}: {err}", blaze_home.display()))?;
-        let mut argv = vec![blaze_bin.display().to_string(), mode.subcommand().to_owned()];
+        // The child changes directory. Resolve relative paths here, preserving bare PATH names.
+        let program = if blaze_bin.is_relative() && blaze_bin.components().count() > 1 {
+            env::current_dir().map_err(|err| format!("resolve current directory: {err}"))?
+                .join(blaze_bin)
+        } else {
+            blaze_bin.to_path_buf()
+        };
+        let program = program.into_os_string().into_string()
+            .map_err(|path| format!("non-UTF-8 executable path: {path:?}"))?;
+        let mut argv = vec![program, mode.subcommand().to_owned()];
         if let Some(pkg) = package {
             argv.push("-p".to_owned());
             argv.push(pkg.to_owned());
@@ -249,12 +274,16 @@ impl Runner {
         }
 
         let profile_path = project_dir.join(blaze_paths::checkout::PROFILE);
-        let profile_text = fs::read_to_string(&profile_path).unwrap_or_default();
+        let profile_text = match fs::read_to_string(&profile_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(format!("read {}: {err}", profile_path.display())),
+        };
         let effective_cores = workers.map_or(self.logical_cores, |w| w.min(self.logical_cores).max(1));
         Ok(parse_profile_summary(
             &profile_text,
-            (measured.wall_ns as f64) / 1_000_000.0,
-            (measured.cpu_ns as f64) / 1_000_000.0,
+            stats::u64_to_f64(measured.wall_ns) / 1_000_000.0,
+            stats::u64_to_f64(measured.cpu_ns) / 1_000_000.0,
             measured.rss_bytes,
             effective_cores,
         ))
@@ -269,14 +298,10 @@ impl Runner {
         mode: BuildMode,
         workers: Option<u32>,
         tag: &str,
-        edit_gen: u64,
+        edit_gen: usize,
     ) -> Result<ProfileSummary, String> {
         let proj_dir = run_root.join(format!("proj-{tag}"));
         let store_dir = run_root.join(format!("home-{tag}"));
-        if store_dir.exists() {
-            fs::remove_dir_all(&store_dir)
-                .map_err(|err| format!("clean {}: {err}", store_dir.display()))?;
-        }
         materialize_workspace(&proj_dir, ws)?;
 
         if ws.requires_seed_warmup {
@@ -307,12 +332,13 @@ impl Runner {
 }
 
 fn tail_file(path: &Path, max_lines: usize) -> String {
-    let Ok(text) = read_text_lossy(path) else {
-        return String::new();
+    let text = match read_text_lossy(path) {
+        Ok(text) => text,
+        Err(err) => return format!("read {}: {err}", path.display()),
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+    let mut lines: Vec<&str> = text.lines().rev().take(max_lines).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 fn output(text: &str) -> Result<(), String> {
@@ -335,26 +361,64 @@ fn resolve_blaze_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
     })
 }
 
-fn resolve_revision_id(explicit: Option<&str>) -> String {
-    if let Some(rev) = explicit {
-        return rev.to_owned();
-    }
-    format!("local-{}", now_epoch_s())
+fn kpi_row(
+    opts: &CommonOpts,
+    crate_name: String,
+    profile: &ProfileSummary,
+    cores: u32,
+    stressor: Option<Stressor>,
+    wall_ms: f64,
+) -> Result<KpiRow, String> {
+    let ts_epoch_s = now_epoch_s()?;
+    let incremental = stressor == Some(Stressor::IncStore);
+    Ok(KpiRow {
+        revision_id: opts.revision_id.clone().unwrap_or_else(|| format!("local-{ts_epoch_s}")),
+        crate_name,
+        cold_ms: if incremental { 0.0 } else { wall_ms },
+        warm_ms: 0.0,
+        inc_ms: if incremental { wall_ms } else { 0.0 },
+        rss_mb: profile.rss_mb,
+        binary_bytes: 0,
+        fsyncs: profile.fsyncs,
+        inlines: profile.inlines,
+        parallelism: profile.avg_cores,
+        brier_score: 0.0,
+        cores,
+        cpu_load_milli: 0,
+        warm_vs_cold: (if incremental { "warm" } else { "cold" }).to_owned(),
+        thermal: "nominal".to_owned(),
+        ts_epoch_s,
+    })
 }
 
-fn resolve_kpi_path(explicit: Option<&Path>) -> PathBuf {
-    match explicit {
-        Some(p) => p.to_path_buf(),
-        None => repo_root().join(DEFAULT_KPIS_REL),
+fn record_kpi(opts: &CommonOpts, row: KpiRow) -> Result<(), String> {
+    if let Some(path) = &opts.kpi_file {
+        return record_kpis_to_file(path, &[row]);
+    }
+    let cwd = env::current_dir()
+        .map_err(|err| format!("resolve current directory for KPI ledger: {err}; pass --kpi-file"))?;
+    let root = repo_root_from(&cwd).ok_or_else(|| {
+        format!("no checkout found from {}; pass --kpi-file <path>", cwd.display())
+    })?;
+    record_kpis_to_file(&root.join(DEFAULT_KPIS_REL), &[row])
+}
+
+// String writes only fail when a formatter returns an error. Reject partial output.
+fn check_format(result: std::fmt::Result) {
+    if let Err(error) = result {
+        blaze_script::fail("perfladder", &format!("formatting output failed: {error}"));
     }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match entry(&args) {
+    let args = env::args_os().skip(1)
+        .map(|arg| arg.into_string().map_err(|bad| format!("argument is not UTF-8: {bad:?}")))
+        .collect::<Result<Vec<_>, _>>();
+    match args.and_then(|args| entry(&args)) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
+            // A broken stderr leaves no diagnostic channel. Preserve the failure exit.
             drop(writeln!(io::stderr().lock(), "perfladder: {error}"));
             ExitCode::FAILURE
         }
@@ -387,6 +451,9 @@ fn json_dispatch(raw: &str) -> Result<bool, String> {
         .get("command")
         .and_then(Value::as_str)
         .ok_or_else(|| "JSON input missing string `command` field".to_owned())?;
+    if cmd.trim_start().starts_with('{') {
+        return Err("JSON command must be a subcommand name".to_owned());
+    }
     let mut synthesized: Vec<String> = vec![cmd.to_owned()];
     if let Some(map) = value.as_map() {
         for (key, v) in map.iter() {
@@ -394,7 +461,15 @@ fn json_dispatch(raw: &str) -> Result<bool, String> {
                 continue;
             }
             let flag = format!("--{}", key.replace('_', "-"));
-            if let Some(flag_on) = v.as_bool() {
+            if v.is_null() {
+                continue;
+            }
+            // Match CLI arity before flattening. A string on a switch would
+            // otherwise become an independent argument, and a bare value
+            // flag could consume the next field's name.
+            if matches!(flag.as_str(), "--json" | "--record-kpi" | "--fail-superlinear") {
+                let flag_on = v.as_bool()
+                    .ok_or_else(|| format!("JSON field `{key}` requires a boolean"))?;
                 if flag_on {
                     synthesized.push(flag);
                 }
@@ -405,19 +480,22 @@ fn json_dispatch(raw: &str) -> Result<bool, String> {
                 synthesized.push(flag);
                 synthesized.push(n.to_string());
             } else if let Some(list) = v.as_list() {
-                let mut joined = Vec::with_capacity(list.len());
-                for item in list.iter() {
+                let mut joined = String::new();
+                for (index, item) in list.iter().enumerate() {
+                    if index != 0 {
+                        joined.push(',');
+                    }
                     if let Some(n) = item.as_u64() {
-                        joined.push(n.to_string());
+                        joined.push_str(&n.to_string());
                     } else if let Some(s) = item.as_str() {
-                        joined.push(s.to_owned());
+                        joined.push_str(s);
                     } else {
                         return Err(format!("unsupported list element in JSON field `{key}`"));
                     }
                 }
                 synthesized.push(flag);
-                synthesized.push(joined.join(","));
-            } else if !v.is_null() {
+                synthesized.push(joined);
+            } else {
                 return Err(format!("unsupported JSON value type for field `{key}`"));
             }
         }
@@ -445,7 +523,7 @@ fn parse_common_flag<'a>(
         }
         "--workers" => {
             let raw = next_flag(iter, arg)?;
-            let parsed: u32 = raw.parse().map_err(|_| format!("invalid --workers {raw:?}"))?;
+            let parsed: u32 = raw.parse().map_err(|err| format!("invalid --workers {raw:?}: {err}"))?;
             if parsed == 0 {
                 return Err("--workers must be >= 1".to_owned());
             }
@@ -454,9 +532,12 @@ fn parse_common_flag<'a>(
         }
         "--timeout" => {
             let raw = next_flag(iter, arg)?;
-            let parsed: u64 = raw.parse().map_err(|_| format!("invalid --timeout {raw:?}"))?;
+            let parsed: u64 = raw.parse().map_err(|err| format!("invalid --timeout {raw:?}: {err}"))?;
             if parsed == 0 {
                 return Err("--timeout must be >= 1 second".to_owned());
+            }
+            if Instant::now().checked_add(Duration::from_secs(parsed)).is_none() {
+                return Err(format!("--timeout {parsed} exceeds clock range"));
             }
             opts.timeout_secs = parsed;
             Ok(true)
@@ -494,7 +575,7 @@ fn parse_csv_usize(raw: &str, flag: &str) -> Result<Vec<usize>, String> {
         }
         let val: usize = trimmed
             .parse()
-            .map_err(|_| format!("invalid integer {trimmed:?} in {flag}"))?;
+            .map_err(|err| format!("invalid integer {trimmed:?} in {flag}: {err}"))?;
         if val == 0 {
             return Err(format!("{flag} values must be >= 1"));
         }
@@ -515,7 +596,7 @@ fn parse_csv_u32(raw: &str, flag: &str) -> Result<Vec<u32>, String> {
         }
         let val: u32 = trimmed
             .parse()
-            .map_err(|_| format!("invalid integer {trimmed:?} in {flag}"))?;
+            .map_err(|err| format!("invalid integer {trimmed:?} in {flag}: {err}"))?;
         if val == 0 {
             return Err(format!("{flag} values must be >= 1"));
         }
@@ -663,36 +744,18 @@ fn ladder_command(rest: &[String]) -> Result<bool, String> {
     let total_wall_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     if opts.record_kpi {
-        let rev = resolve_revision_id(opts.revision_id.as_deref());
-        let ts = now_epoch_s();
-        let warm_ms = rungs
-            .iter()
-            .find(|r| r.label == "warm_noop")
-            .map_or(0.0, |r| r.profile.wall_ms);
-        let inc_ms = rungs
-            .iter()
-            .find(|r| r.label == "warm_1line_edit")
-            .map_or(0.0, |r| r.profile.wall_ms);
-        let hello = rungs.iter().find(|r| r.label == "hello_world");
-        let kpi_row = KpiRow {
-            revision_id: rev,
-            crate_name: "perfladder_hello_world".to_owned(),
-            cold_ms: hello.map_or(0.0, |r| r.profile.wall_ms),
-            warm_ms,
-            inc_ms,
-            rss_mb: hello.map_or(0.0, |r| r.profile.rss_mb),
-            binary_bytes: 0,
-            fsyncs: hello.map_or(0, |r| r.profile.fsyncs),
-            inlines: hello.map_or(0, |r| r.profile.inlines),
-            parallelism: hello.map_or(0.0, |r| r.profile.avg_cores),
-            brier_score: 0.0,
-            cores: opts.workers.unwrap_or(runner.logical_cores),
-            cpu_load_milli: 0,
-            warm_vs_cold: "cold".to_owned(),
-            thermal: "nominal".to_owned(),
-            ts_epoch_s: ts,
+        let profile = |label: &str| {
+            rungs.iter().find(|r| r.label == label).map(|r| &r.profile)
+                .ok_or_else(|| format!("missing ladder rung {label}"))
         };
-        record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[kpi_row])?;
+        let hello = profile("hello_world")?;
+        let mut row = kpi_row(
+            &opts, "perfladder_hello_world".to_owned(), hello,
+            opts.workers.unwrap_or(runner.logical_cores), None, hello.wall_ms,
+        )?;
+        row.warm_ms = profile("warm_noop")?.wall_ms;
+        row.inc_ms = profile("warm_1line_edit")?.wall_ms;
+        record_kpi(&opts, row)?;
     }
 
     if opts.as_json {
@@ -731,7 +794,7 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
             }
             "--repeats" => {
                 let raw = next_flag(&mut args, arg)?;
-                repeats = raw.parse().map_err(|_| format!("invalid --repeats {raw:?}"))?;
+                repeats = raw.parse().map_err(|err| format!("invalid --repeats {raw:?}: {err}"))?;
                 if repeats == 0 {
                     return Err("--repeats must be >= 1".to_owned());
                 }
@@ -750,6 +813,12 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
     if sizes.iter().any(|&n| n <= 1) {
         return Err("scale requires all --sizes values to be >= 2".to_owned());
     }
+    for &n in &sizes {
+        stressor.validate_size(n)?;
+    }
+    let sample_count = sizes.len().checked_mul(repeats)
+        .filter(|&count| count <= MAX_QUADRATIC_SAMPLES)
+        .ok_or_else(|| format!("scale supports at most {MAX_QUADRATIC_SAMPLES} samples"))?;
     let mut distinct_sizes = sizes.clone();
     distinct_sizes.sort_unstable();
     distinct_sizes.dedup();
@@ -764,13 +833,13 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
     let ws = WorkSpace::open(opts.work_dir.as_deref())?;
     let runner = Runner::new(ws.path(), opts.timeout_secs)?;
 
-    let mut measurements: Vec<(usize, ProfileSummary)> = Vec::with_capacity(sizes.len() * repeats);
-    let mut points: Vec<ScalingPoint> = Vec::with_capacity(sizes.len() * repeats);
+    let mut measurements: Vec<(usize, ProfileSummary)> = Vec::with_capacity(sample_count);
+    let mut points: Vec<ScalingPoint> = Vec::with_capacity(sample_count);
 
-    for &n in &sizes {
+    for (index, &n) in sizes.iter().enumerate() {
         let spec = generate_stressor(stressor, n);
         for rep in 0..repeats {
-            let tag = format!("scale-{}-{n}-r{rep}", stressor.as_str());
+            let tag = format!("scale-{index}-{}-{n}-r{rep}", stressor.as_str());
             let prof = runner.measure_stressor(
                 &blaze_bin,
                 &spec,
@@ -778,41 +847,23 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
                 opts.mode,
                 opts.workers,
                 &tag,
-                (rep as u64) + 2,
+                rep + 2,
             )?;
-            points.push(ScalingPoint { n: n as f64, wall_ms: prof.wall_ms.max(0.001) });
+            points.push(ScalingPoint { n: stats::count_f64(n), wall_ms: prof.wall_ms.max(0.001) });
             measurements.push((n, prof));
         }
     }
 
     let report = fit_scaling(&points)?;
 
-    if opts.record_kpi
-        && let Some((last_n, last_prof)) = measurements.last()
-    {
-            let row = KpiRow {
-                revision_id: resolve_revision_id(opts.revision_id.as_deref()),
-                crate_name: format!("scale_{}_{last_n}", stressor.as_str()),
-                cold_ms: if stressor == Stressor::IncStore { 0.0 } else { last_prof.wall_ms },
-                warm_ms: 0.0,
-                inc_ms: if stressor == Stressor::IncStore { last_prof.wall_ms } else { 0.0 },
-                rss_mb: last_prof.rss_mb,
-                binary_bytes: 0,
-                fsyncs: last_prof.fsyncs,
-                inlines: last_prof.inlines,
-                parallelism: last_prof.avg_cores,
-                brier_score: 0.0,
-                cores: opts.workers.unwrap_or(runner.logical_cores),
-                cpu_load_milli: 0,
-                warm_vs_cold: if stressor == Stressor::IncStore {
-                    "warm".to_owned()
-                } else {
-                    "cold".to_owned()
-                },
-                thermal: "nominal".to_owned(),
-                ts_epoch_s: now_epoch_s(),
-            };
-            record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[row])?;
+    if opts.record_kpi {
+        if let Some((last_n, last_prof)) = measurements.last() {
+            let row = kpi_row(
+                &opts, format!("scale_{}_{last_n}", stressor.as_str()), last_prof,
+                opts.workers.unwrap_or(runner.logical_cores), Some(stressor), last_prof.wall_ms,
+            )?;
+            record_kpi(&opts, row)?;
+        }
     }
 
     if opts.as_json {
@@ -852,7 +903,7 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
             }
             "--size" => {
                 let raw = next_flag(&mut args, arg)?;
-                let parsed: usize = raw.parse().map_err(|_| format!("invalid --size {raw:?}"))?;
+                let parsed: usize = raw.parse().map_err(|err| format!("invalid --size {raw:?}: {err}"))?;
                 if parsed == 0 {
                     return Err("--size must be >= 1".to_owned());
                 }
@@ -872,6 +923,7 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
     let stressor = stressor
         .ok_or_else(|| "amdahl requires --stressor <breadth|cfg-borrow|dag|inc-store>".to_owned())?;
     let size = size.unwrap_or_else(|| stressor.default_single_size());
+    stressor.validate_size(size)?;
     let mut distinct_cores = cores.clone();
     distinct_cores.sort_unstable();
     distinct_cores.dedup();
@@ -886,8 +938,8 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
     let runner = Runner::new(ws.path(), opts.timeout_secs)?;
     let spec = generate_stressor(stressor, size);
 
-    let mut measurements: Vec<(u32, ProfileSummary)> = Vec::with_capacity(cores.len());
-    let mut points: Vec<CorePoint> = Vec::with_capacity(cores.len());
+    let mut measurements: Vec<(u32, ProfileSummary)> = Vec::new();
+    let mut points: Vec<CorePoint> = Vec::new();
     for (idx, &p) in cores.iter().enumerate() {
         let tag = format!("amdahl-{}-{size}-p{p}-{idx}", stressor.as_str());
         let prof = runner.measure_stressor(
@@ -897,7 +949,7 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
             opts.mode,
             Some(p),
             &tag,
-            (idx as u64) + 2,
+            idx + 2,
         )?;
         points.push(CorePoint { cores: p, wall_ms: prof.wall_ms.max(0.001) });
         measurements.push((p, prof));
@@ -905,28 +957,15 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
 
     let report = fit_amdahl(&points)?;
 
-    if opts.record_kpi
-        && let Some((max_p, max_prof)) = measurements.iter().max_by_key(|(c, _)| *c)
-    {
-            let row = KpiRow {
-                revision_id: resolve_revision_id(opts.revision_id.as_deref()),
-                crate_name: format!("amdahl_{}_{size}", stressor.as_str()),
-                cold_ms: max_prof.wall_ms,
-                warm_ms: 0.0,
-                inc_ms: 0.0,
-                rss_mb: max_prof.rss_mb,
-                binary_bytes: 0,
-                fsyncs: max_prof.fsyncs,
-                inlines: max_prof.inlines,
-                parallelism: report.effective_parallelism,
-                brier_score: 0.0,
-                cores: *max_p,
-                cpu_load_milli: 0,
-                warm_vs_cold: "cold".to_owned(),
-                thermal: "nominal".to_owned(),
-                ts_epoch_s: now_epoch_s(),
-            };
-            record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[row])?;
+    if opts.record_kpi {
+        if let Some((max_p, max_prof)) = measurements.iter().max_by_key(|(c, _)| *c) {
+            let mut row = kpi_row(
+                &opts, format!("amdahl_{}_{size}", stressor.as_str()), max_prof,
+                *max_p, Some(stressor), max_prof.wall_ms,
+            )?;
+            row.parallelism = report.effective_parallelism;
+            record_kpi(&opts, row)?;
+        }
     }
 
     if opts.as_json {
@@ -969,7 +1008,7 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
             "--stressor" => stressor = Some(Stressor::parse(next_flag(&mut args, arg)?)?),
             "--size" => {
                 let raw = next_flag(&mut args, arg)?;
-                let parsed: usize = raw.parse().map_err(|_| format!("invalid --size {raw:?}"))?;
+                let parsed: usize = raw.parse().map_err(|err| format!("invalid --size {raw:?}: {err}"))?;
                 if parsed == 0 {
                     return Err("--size must be >= 1".to_owned());
                 }
@@ -977,21 +1016,21 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
             }
             "--max-pairs" => {
                 let raw = next_flag(&mut args, arg)?;
-                max_pairs = raw.parse().map_err(|_| format!("invalid --max-pairs {raw:?}"))?;
-                if max_pairs == 0 {
-                    return Err("--max-pairs must be >= 1".to_owned());
+                max_pairs = raw.parse().map_err(|err| format!("invalid --max-pairs {raw:?}: {err}"))?;
+                if max_pairs == 0 || max_pairs > MAX_QUADRATIC_SAMPLES {
+                    return Err(format!("--max-pairs must be in 1..={MAX_QUADRATIC_SAMPLES}"));
                 }
             }
             "--min-pairs" => {
                 let raw = next_flag(&mut args, arg)?;
-                min_pairs = raw.parse().map_err(|_| format!("invalid --min-pairs {raw:?}"))?;
+                min_pairs = raw.parse().map_err(|err| format!("invalid --min-pairs {raw:?}: {err}"))?;
                 if min_pairs == 0 {
                     return Err("--min-pairs must be >= 1".to_owned());
                 }
             }
             "--seed" => {
                 let raw = next_flag(&mut args, arg)?;
-                seed = raw.parse().map_err(|_| format!("invalid --seed {raw:?}"))?;
+                seed = raw.parse().map_err(|err| format!("invalid --seed {raw:?}: {err}"))?;
             }
             other => {
                 if !parse_common_flag(other, &mut args, &mut opts)? {
@@ -1006,6 +1045,7 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
     let stressor = stressor
         .ok_or_else(|| "ab requires --stressor <breadth|cfg-borrow|dag|inc-store>".to_owned())?;
     let size = size.unwrap_or_else(|| stressor.default_single_size());
+    stressor.validate_size(size)?;
     let min_pairs = min_pairs.min(max_pairs);
 
     let ws = WorkSpace::open(opts.work_dir.as_deref())?;
@@ -1018,7 +1058,7 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
     let mut last_cand_prof: Option<ProfileSummary> = None;
 
     for (idx, &order_ab) in schedule.iter().enumerate() {
-        let edit_gen = (idx as u64) + 2;
+        let edit_gen = idx + 2;
         let (a_prof, b_prof) = if order_ab {
             let a = runner.measure_stressor(
                 &baseline,
@@ -1081,29 +1121,15 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
     let cand_label = candidate.display().to_string();
 
     if opts.record_kpi {
-        let row = KpiRow {
-            revision_id: resolve_revision_id(opts.revision_id.as_deref()),
-            crate_name: format!("ab_{}_{size}", stressor.as_str()),
-            cold_ms: report.candidate.p50,
-            warm_ms: 0.0,
-            inc_ms: 0.0,
-            rss_mb: last_cand_prof.as_ref().map_or(0.0, |p| p.rss_mb),
-            binary_bytes: 0,
-            fsyncs: last_cand_prof.as_ref().map_or(0, |p| p.fsyncs),
-            inlines: last_cand_prof.as_ref().map_or(0, |p| p.inlines),
-            parallelism: last_cand_prof.as_ref().map_or(0.0, |p| p.avg_cores),
-            brier_score: 0.0,
-            cores: opts.workers.unwrap_or(runner.logical_cores),
-            cpu_load_milli: 0,
-            warm_vs_cold: "cold".to_owned(),
-            thermal: if report.baseline.bimodal_or_noisy || report.candidate.bimodal_or_noisy {
-                "noisy".to_owned()
-            } else {
-                "nominal".to_owned()
-            },
-            ts_epoch_s: now_epoch_s(),
-        };
-        record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[row])?;
+        let profile = last_cand_prof.as_ref().ok_or("missing candidate profile")?;
+        let mut row = kpi_row(
+            &opts, format!("ab_{}_{size}", stressor.as_str()), profile,
+            opts.workers.unwrap_or(runner.logical_cores), Some(stressor), report.candidate.p50,
+        )?;
+        if report.baseline.bimodal_or_noisy || report.candidate.bimodal_or_noisy {
+            row.thermal = "noisy".to_owned();
+        }
+        record_kpi(&opts, row)?;
     }
 
     if opts.as_json {
@@ -1228,27 +1254,34 @@ meter        accounted of the process's totals: user 2400ms · most resident 256
 # Committed repo KPI baseline ledger (`tools/orc/kpis.tab`).\n\
 [[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];\n\
   [r20261209-01 hello_world 21000.0 140.0 135.0 110.0 3479552 17 1432 5.6 0.03 16 125 warm nominal 1796790800]]\n";
-        let appended = append_kpi_tab_text(
-            seed_tab,
-            &[KpiRow {
-                revision_id: "r20261209-02".to_owned(),
-                crate_name: "perfladder_hello_world".to_owned(),
-                cold_ms: 950.0,
-                warm_ms: 42.0,
-                inc_ms: 68.0,
-                rss_mb: 88.5,
-                binary_bytes: 0,
-                fsyncs: 4,
-                inlines: 120,
-                parallelism: 6.2,
-                brier_score: 0.02,
-                cores: 16,
-                cpu_load_milli: 100,
-                warm_vs_cold: "cold".to_owned(),
-                thermal: "nominal".to_owned(),
-                ts_epoch_s: 1_796_800_000,
-            }],
-        );
+        let rows = [KpiRow {
+            revision_id: "r20261209-02".to_owned(),
+            crate_name: "perfladder_hello_world".to_owned(),
+            cold_ms: 950.0,
+            warm_ms: 42.0,
+            inc_ms: 68.0,
+            rss_mb: 88.5,
+            binary_bytes: 0,
+            fsyncs: 4,
+            inlines: 120,
+            parallelism: 6.2,
+            brier_score: 0.02,
+            cores: 16,
+            cpu_load_milli: 100,
+            warm_vs_cold: "cold".to_owned(),
+            thermal: "nominal".to_owned(),
+            ts_epoch_s: 1_796_800_000,
+        }];
+        let reordered = seed_tab.replace("cold_ms warm_ms", "warm_ms cold_ms");
+        let short = seed_tab.replace(" nominal 1796790800", " nominal");
+        let quoted = seed_tab.replace("r20261209-01", r#""revision ] \"example\"""#);
+        let appended = match append_kpi_tab_text(seed_tab, &rows) {
+            Ok(text) => text,
+            Err(detail) => {
+                cases.push(SelftestCase { name: "kpi_tab_append_roundtrip", passed: false, detail });
+                return cases;
+            }
+        };
         let row_lines: Vec<&str> = appended
             .lines()
             .filter(|l| l.trim_start().starts_with('[') && !l.trim_start().starts_with("[["))
@@ -1257,6 +1290,10 @@ meter        accounted of the process's totals: user 2400ms · most resident 256
             .last()
             .map_or(0, |l| l.trim().trim_matches(|c| c == '[' || c == ']').split_whitespace().count());
         let pass = row_lines.len() == 2
+            && append_kpi_tab_text(&reordered, &rows).is_err()
+            && append_kpi_tab_text(&short, &rows).is_err()
+            && append_kpi_tab_text(&quoted, &rows).is_ok()
+            && append_kpi_tab_text(seed_tab.trim_end().trim_end_matches(']'), &rows).is_err()
             && last_cols == 16
             && appended.trim_end().ends_with("]]")
             && appended.contains("r20261209-01")
@@ -1273,7 +1310,7 @@ meter        accounted of the process's totals: user 2400ms · most resident 256
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::all_selftest_cases;
 
     #[test]
     fn selftest_controls_all_pass() {

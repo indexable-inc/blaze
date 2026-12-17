@@ -28,7 +28,7 @@ use blaze_surface::{
 pub use crate::parser_edition;
 pub use crate::{
     Bodies, GenericsError, HeaderError, ImplHeader, body_paths, declared_lifetimes,
-    detect_blaze_extensions, impl_delegate_expr, impl_header, impl_may_dangle_params, nested,
+    detect_blaze_extensions, detect_verification_enabled, impl_delegate_expr, impl_header, impl_may_dangle_params, nested,
     place_bytes, syntax_kind,
     token_place,
 };
@@ -44,6 +44,9 @@ pub(crate) use walk::rows::project;
 
 pub use crate::{ITEM_DOMAIN, NAMES_DOMAIN, SIGNATURE_DOMAIN, SURFACE_DOMAIN};
 
+// Bound eager reservations only. Larger outlines grow as rows arrive.
+pub(super) const INITIAL_ROWS: usize = 1024;
+
 /// The outline of `text`, a source file of `edition`, in `alloc`: every item it declares at any
 /// module-level nesting, in source order, and the syntax errors of the parse. It always
 /// returns: what did not parse is in [`Outline::errors`], and an item-level stretch the parser
@@ -52,10 +55,7 @@ pub use crate::{ITEM_DOMAIN, NAMES_DOMAIN, SIGNATURE_DOMAIN, SURFACE_DOMAIN};
 /// The parse is Rust's syntax, with none of blaze's syntax extensions on
 /// (`parser::Extensions::NONE`).
 ///
-/// # Panics
-///
-/// When `text` is longer than `u32::MAX` bytes: every range is a `u32` pair, as the lexer's
-/// offsets are.
+/// Files larger than `u32::MAX` bytes cannot be represented by lexer offsets.
 ///
 /// A `fn` body is read only as far as it may hold an item or a macro call ([`Bodies::Skipped`]):
 /// the syntax errors are those outside the bodies it leaves unread.
@@ -66,7 +66,7 @@ pub fn outline<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a
 /// [`outline`], each entry's text fed to its digests as `F` says: [`ByTokens`] is [`outline`];
 /// [`ByBytes`], every entry by its bytes, is the control that puts trivia back in the keys.
 pub fn outline_fed_by<'a, F: Feed>(text: &str, edition: Edition) -> Outline<'a> using alloc: Alloc<'a> {
-    source_outline::<SideBySide, F>(text, edition, Bodies::Skipped, Extensions::NONE)
+    source_outline::<SideBySide, F>(text, edition, Bodies::Skipped, Extensions::NONE, detect_verification_enabled(text))
 }
 
 pub use walk::OutlineScratch;
@@ -76,7 +76,7 @@ pub use walk::OutlineScratch;
 /// allocator and hands it to every outline it makes.
 impl OutlineScratch<'_> {
     /// The outline of `text`, a source file of `edition`, in `alloc` (see [`outline`] for what
-    /// it holds, and its panic).
+    /// it holds).
     pub fn outline<'a>(&mut self, text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
         self.outline_with(text, edition, Bodies::Skipped, alloc)
     }
@@ -93,6 +93,7 @@ impl OutlineScratch<'_> {
             parser_edition(edition),
             Bodies::Skipped,
             Extensions::NONE,
+            detect_verification_enabled(text),
             self,
         );
         self.out.copy_in(alloc)
@@ -144,11 +145,24 @@ impl OutlineScratch<'_> {
         bodies: Bodies,
         extensions: Extensions,
     ) -> Outline<'a> using alloc: Alloc<'a> {
+        self.outline_with_syntax(text, edition, bodies, extensions, detect_verification_enabled(text))
+    }
+
+    /// Parse a slice using its parent file's syntax even when the slice omits the attributes.
+    pub fn outline_with_syntax<'a>(
+        &mut self,
+        text: &str,
+        edition: Edition,
+        bodies: Bodies,
+        extensions: Extensions,
+        verification: parser::VerificationEnabled,
+    ) -> Outline<'a> using alloc: Alloc<'a> {
         walk::rows::outline::<SideBySide, ByTokens>(
             text,
             parser_edition(edition),
             bodies,
             extensions,
+            verification,
             self,
         );
         self.out.copy_in(alloc)
@@ -162,8 +176,8 @@ impl OutlineScratch<'_> {
         edition: Edition,
         bodies: Bodies,
     ) -> Outline<'a> using alloc: Alloc<'a> {
-        let extensions = detect_blaze_extensions(text);
-        self.outline_with_extensions(text, edition, bodies, extensions)
+        let (extensions, verification) = crate::syntax_settings(text);
+        self.outline_with_syntax(text, edition, bodies, extensions, verification)
     }
 
     /// [`OutlineScratch::outline_with`], its digests hashed by `C` ([`outline_hashed_by`]).
@@ -178,6 +192,7 @@ impl OutlineScratch<'_> {
             parser_edition(edition),
             bodies,
             Extensions::NONE,
+            detect_verification_enabled(text),
             self,
         );
         self.out.copy_in(alloc)
@@ -245,7 +260,21 @@ pub fn outline_with_extensions<'a>(
     extensions: Extensions,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    with alloc = alloc { source_outline::<SideBySide, ByTokens>(text, edition, bodies, extensions) }
+    outline_with_syntax(text, edition, bodies, extensions, detect_verification_enabled(text), alloc)
+}
+
+/// For fragments inheriting their parent file's syntax, including the verification gate.
+pub fn outline_with_syntax<'a>(
+    text: &str,
+    edition: Edition,
+    bodies: Bodies,
+    extensions: Extensions,
+    verification: parser::VerificationEnabled,
+    alloc: Alloc<'a>,
+) -> Outline<'a> {
+    with alloc = alloc {
+        source_outline::<SideBySide, ByTokens>(text, edition, bodies, extensions, verification)
+    }
 }
 
 /// [`outline_with_extensions`] using the blaze syntax extensions declared in `text`'s leading
@@ -267,7 +296,8 @@ pub fn outline_with_defaults<'a>(
     defaults: Extensions,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    outline_with_extensions(text, edition, bodies, defaults.with(detect_blaze_extensions(text)), alloc)
+    let (extensions, verification) = crate::syntax_settings(text);
+    outline_with_syntax(text, edition, bodies, defaults.with(extensions), verification, alloc)
 }
 
 /// [`outline_with`], its digests hashed by `C`: the seam [`SideBySide`] and its twin
@@ -277,7 +307,7 @@ pub fn outline_hashed_by<'a, C: Compress>(
     edition: Edition,
     bodies: Bodies,
 ) -> Outline<'a> using alloc: Alloc<'a> {
-    source_outline::<C, ByTokens>(text, edition, bodies, Extensions::NONE)
+    source_outline::<C, ByTokens>(text, edition, bodies, Extensions::NONE, detect_verification_enabled(text))
 }
 
 fn source_outline<'a, C: Compress, F: Feed>(
@@ -285,9 +315,10 @@ fn source_outline<'a, C: Compress, F: Feed>(
     edition: Edition,
     bodies: Bodies,
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
 ) -> Outline<'a> using alloc: Alloc<'a> {
     let mut scratch = OutlineScratch::new_in(alloc);
-    walk::rows::outline::<C, F>(text, parser_edition(edition), bodies, extensions, &mut scratch);
+    walk::rows::outline::<C, F>(text, parser_edition(edition), bodies, extensions, verification, &mut scratch);
     scratch.into_outline()
 }
 
@@ -295,8 +326,9 @@ pub use digest::{ByBytes, ByTokens, Feed};
 
 pub use crate::{
     Compress, OneByOne, PART_DOMAIN, Part, Resplit, SideBySide, Speculated, chunk_starts,
-    common_prefix, common_suffix, join, part_digest, part_digests, resplit, speculate,
-    split_top_level, split_top_level_par,
+    SkipOptions, common_prefix, common_suffix, join, join_with, part_digest, part_digests, resplit,
+    resplit_with, skip_options, speculate, speculate_with, split_top_level, split_top_level_par,
+    split_top_level_par_with, split_top_level_with,
 };
 
 /// What [`outline`] gives: plain data in the allocator `'a` names, the working form of a file's
@@ -327,6 +359,7 @@ pub struct Outline<'a> {
     flags: ItemFlags,
     /// The blaze syntax extensions active when this outline was parsed.
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
 }
 
 impl Outline<'_> {
@@ -371,12 +404,18 @@ impl Outline<'_> {
             own_flags: self.own_flags,
             flags: self.flags,
             extensions: self.extensions,
+            verification: self.verification,
         }
     }
 
     /// The blaze syntax extensions active when this outline was parsed.
     pub fn extensions(&self) -> Extensions {
         self.extensions
+    }
+
+    /// The parse-wide gate used for every item and deferred body in this file.
+    pub fn verification(&self) -> parser::VerificationEnabled {
+        self.verification
     }
 
     /// Every flag the file's tokens set, its own and its entries' ([`ItemFlags`]).
@@ -437,6 +476,7 @@ impl Outline<'_> {
         crate::names_digest::surface_digest(
             self.file_names,
             self.extensions,
+            self.verification,
             &self.items,
             &self.names,
         )
@@ -446,17 +486,17 @@ impl Outline<'_> {
     /// observe of it without its types (`crate::names_digest`, which lists what the solver reads
     /// and what of it is digested).
     pub fn names_digest(&self, at: ItemIndex) -> ContentId {
-        self.names[at.at()]
+        self.names.get(at.at()).copied().unwrap_or(ContentId([0; 32]))
     }
 
-    /// The entry at `at`.
+    /// The entry at `at`, or an error item if the index is outside this outline.
     pub fn item(&self, at: ItemIndex) -> &Item {
-        &self.items[at.at()]
+        self.items.get(at.at()).unwrap_or(&walk::PLACEHOLDER)
     }
 
     /// The compressed topology of the outline, indexed in the order of its items.
     pub fn topology(&self) -> BpTreeView<'_> {
-        self.topology.as_ref().expect("a finished outline has topology").view()
+        self.topology.as_ref().map_or_else(BpTreeView::empty, BpTree::view)
     }
 
     /// The enclosing item, if any.
@@ -494,10 +534,7 @@ impl Outline<'_> {
         let topology = self.topology();
         let next = match parent {
             None => (!topology.is_empty()).then_some(0),
-            Some(parent) => {
-                assert!(parent.0 < topology.len(), "the parent is an item of the outline");
-                topology.first_child(parent.0)
-            }
+            Some(parent) => topology.first_child(parent.0),
         };
         Children { items: &self.items, topology, next }
     }
@@ -513,7 +550,7 @@ impl Outline<'_> {
     }
 
     fn span(&self, span: AttrSpan) -> &[Attr] {
-        &self.attrs[span.to_usize()]
+        self.attrs.get(span.to_usize()).unwrap_or_default()
     }
 
     /// The syntax errors: the parser's, in the order it found them, then the lexer's.
@@ -523,8 +560,10 @@ impl Outline<'_> {
 
     /// What `error`, one of [`Outline::errors`], says.
     pub fn message(&self, error: &SyntaxError) -> &str {
-        let bytes = &self.messages[error.message.to_usize()];
-        core::str::from_utf8(bytes).expect("a message is copied whole from a `&str`")
+        let Some(bytes) = self.messages.get(error.message.to_usize()) else {
+            return "invalid diagnostic range";
+        };
+        core::str::from_utf8(bytes).unwrap_or("invalid diagnostic encoding")
     }
 }
 
@@ -541,23 +580,24 @@ impl<'o> Iterator for Children<'o> {
     fn next(&mut self) -> Option<Self::Item> {
         let index = ItemIndex(self.next?);
         self.next = self.topology.next_sibling(index.0);
-        Some((index, &self.items[index.at()]))
+        Some((index, self.items.get(index.at())?))
     }
 }
 
 impl PartialEq for Outline<'_> {
     fn eq(&self, other: &Outline<'_>) -> bool {
-        self.items[..] == other.items[..]
-            && self.attrs[..] == other.attrs[..]
+        self.items.as_slice() == other.items.as_slice()
+            && self.attrs.as_slice() == other.attrs.as_slice()
             && self.file_attrs == other.file_attrs
-            && self.errors[..] == other.errors[..]
-            && self.messages[..] == other.messages[..]
-            && self.keys[..] == other.keys[..]
-            && self.names[..] == other.names[..]
+            && self.errors.as_slice() == other.errors.as_slice()
+            && self.messages.as_slice() == other.messages.as_slice()
+            && self.keys.as_slice() == other.keys.as_slice()
+            && self.names.as_slice() == other.names.as_slice()
             && self.file_names == other.file_names
             && self.own_flags == other.own_flags
             && self.flags == other.flags
             && self.extensions == other.extensions
+            && self.verification == other.verification
     }
 }
 
@@ -566,10 +606,10 @@ impl Eq for Outline<'_> {}
 impl fmt::Debug for Outline<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Outline")
-            .field("items", &&self.items[..])
-            .field("attrs", &&self.attrs[..])
+            .field("items", &self.items.as_slice())
+            .field("attrs", &self.attrs.as_slice())
             .field("file_attrs", &self.file_attrs)
-            .field("errors", &&self.errors[..])
+            .field("errors", &self.errors.as_slice())
             .finish_non_exhaustive()
     }
 }
@@ -578,10 +618,13 @@ impl fmt::Debug for Outline<'_> {
 mod extensions_tests {
     use blaze_surface::ItemKind;
 
-    use super::*;
+    use super::{
+        Assembled, Bodies, Edition, Extensions, ItemIndex, OutlineScratch, chain_at,
+        detect_blaze_extensions, guard, outline, parser_edition,
+    };
 
     #[test]
-    fn zir_projection_recovers_and_preserves_exact_rows() {
+    fn zir_projection_recovers_and_preserves_exact_rows() -> Result<(), crate::ParseError> {
         let text = concat!(
             "#![no_std]\n",
             "mod outer {\n",
@@ -595,7 +638,7 @@ mod extensions_tests {
         let exact = outline(text, Edition::E2024, alloc);
         assert!(!exact.errors().is_empty());
         let file = guard(
-            crate::outline(text, parser_edition(Edition::E2024), alloc).expect("recoverable syntax"),
+            with alloc = alloc { crate::outline(text, parser_edition(Edition::E2024)) }?,
             alloc,
         );
         let zir = file.view().outline();
@@ -605,7 +648,9 @@ mod extensions_tests {
         for item in exact.items() {
             assert!(zir.attrs(item).eq(exact.attrs(item).iter().copied()));
         }
-        for at in (0..exact.len()).map(|at| ItemIndex(at as u32)) {
+        let count = exact.topology().len();
+        assert_eq!(usize::try_from(count), Ok(exact.len()));
+        for at in (0..count).map(ItemIndex) {
             assert_eq!(zir.names_digest(at), Some(exact.names_digest(at)));
             assert_eq!(zir.view().item_chain(at), Some(chain_at(&exact, at, text)));
         }
@@ -614,31 +659,32 @@ mod extensions_tests {
             assert_eq!(zir.message(error), Some(exact.message(error)));
         }
         assert!(zir.surface_items().any(|entry| entry.name == "sibling"));
+        Ok(())
     }
 
     #[test]
-    fn bp_tree_outline_children() {
+    fn bp_tree_outline_children() -> Result<(), core::num::TryFromIntError> {
         let alloc = blaze_own::testing::heap().alloc();
         let first = "mod m { struct S { x: u32 } fn f() {} } fn repeated() {}";
         let second = "enum E { A, B(u32) } fn repeated() {}";
         let left = outline(first, Edition::E2024, alloc);
         let right = outline(second, Edition::E2024, alloc);
-        let parts = [(0, &left), (first.len() as u32, &right)];
+        let parts = [(0, &left), (u32::try_from(first.len())?, &right)];
         let placed = with alloc = alloc { Assembled::new(parts.into_iter()) };
         for (index, item) in placed.items().enumerate() {
-            assert_eq!(placed.item(ItemIndex(index as u32)), item);
+            assert_eq!(placed.item(ItemIndex(u32::try_from(index)?)), item);
         }
         let assembled = with alloc = alloc { placed.to_outline() };
         let copied = assembled.copy_in(alloc);
         for outline in [&left, &right, &assembled, &copied] {
             let topology = outline.topology();
-            assert_eq!(topology.len() as usize, outline.items().len());
+            assert_eq!(usize::try_from(topology.len())?, outline.items().len());
             for (index, item) in outline.items().iter().enumerate() {
-                let index = ItemIndex(index as u32);
+                let index = ItemIndex(u32::try_from(index)?);
                 assert_eq!(outline.parent(index), item.parent);
                 assert_eq!(outline.subtree_size(index), item.end.0 - index.0);
                 let ancestors = core::iter::successors(Some(index), |&id| outline.item(id).parent);
-                assert_eq!(outline.depth(index) as usize, ancestors.clone().count() - 1);
+                assert_eq!(usize::try_from(outline.depth(index))?, ancestors.clone().count() - 1);
                 for other in (0..topology.len()).map(ItemIndex) {
                     let expected = ancestors.clone().find(|&ancestor| {
                         ancestor.0 <= other.0 && other.0 < outline.item(ancestor).end.0
@@ -649,12 +695,10 @@ mod extensions_tests {
             for parent in
                 core::iter::once(None).chain((0..topology.len()).map(|id| Some(ItemIndex(id))))
             {
-                let expected = outline
-                    .items()
-                    .iter()
-                    .enumerate()
+                let expected = (0..topology.len())
+                    .zip(outline.items())
                     .filter(|(_, item)| item.parent == parent)
-                    .map(|(index, _)| ItemIndex(index as u32));
+                    .map(|(index, _)| ItemIndex(index));
                 assert!(outline.children(parent).map(|(index, _)| index).eq(expected.clone()));
                 let mut expected = expected.peekable();
                 if let Some(parent) = parent {
@@ -665,6 +709,7 @@ mod extensions_tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]

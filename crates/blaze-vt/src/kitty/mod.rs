@@ -6,7 +6,7 @@ pub mod command;
 pub mod exec;
 pub mod glyph;
 pub mod image;
-mod num;
+pub(crate) mod num;
 pub mod storage;
 pub mod unicode;
 
@@ -42,14 +42,6 @@ impl<'a> Payload<'a> {
     }
 }
 
-impl core::ops::Deref for Payload<'_> {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
 impl core::fmt::Debug for Payload<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Payload")
@@ -75,35 +67,41 @@ impl Wire {
         Wire { buf: [0; Wire::CAP], len: 0 }
     }
 
-    /// Append bytes. Every reply is built from bounded parts, so overflow is a bug.
+    /// Oversized replies stay invalid (empty), even after later appends.
     pub fn put(&mut self, bytes: &[u8]) {
-        let end = self.len + bytes.len();
-        assert!(end <= Wire::CAP, "reply longer than Wire::CAP");
-        self.buf[self.len..end].copy_from_slice(bytes);
+        let end = self.len.saturating_add(bytes.len());
+        let Some(dst) = self.buf.get_mut(self.len..end) else {
+            self.len = Wire::CAP + 1;
+            return;
+        };
+        dst.copy_from_slice(bytes);
         self.len = end;
     }
 
     /// Append `n` in decimal.
     pub fn put_decimal(&mut self, mut n: u64) {
         let mut digits = [0u8; 20];
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
+        let mut start = digits.len();
+        for (at, digit) in digits.iter_mut().enumerate().rev() {
+            let [units, ..] = (n % 10).to_le_bytes();
+            *digit = b'0' + units;
+            start = at;
             n /= 10;
             if n == 0 {
                 break;
             }
         }
-        self.put(&digits[at..]);
+        if let Some(encoded) = digits.get(start..) {
+            self.put(encoded);
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
+        self.buf.get(..self.len).unwrap_or_default()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.as_bytes().is_empty()
     }
 }
 
@@ -117,4 +115,16 @@ impl core::fmt::Debug for Wire {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Wire(\"{}\")", self.as_bytes().escape_ascii())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_reply_never_emits_a_partial_frame() {
+    let mut wire = Wire::new();
+    wire.put(&[b'x'; Wire::CAP]);
+    assert_eq!(wire.as_bytes().len(), Wire::CAP);
+    wire.put(b"!");
+    assert!(wire.is_empty());
+    wire.put(b"tail");
+    assert!(wire.as_bytes().is_empty());
 }

@@ -183,11 +183,11 @@ fn cfg_aliases_pattern_preserves_dollar_crate_and_block_modules() {
     let names_bytes = aligned(&names_record::encode(blaze_own::testing::arena(), app).expect("encode names_record"), bump);
     let nrec = NamesRecord::open(names_record::Verified::check(names_bytes).expect("verify names_record"));
     let has_exp_block = app.done.keys().any(|&m| {
-        app.path_of(m).is_some_and(|p| p.contains(crate::expanded_blocks::EXPANSION_BLOCK))
+        app.anonymous(m) && app.path_of(m).map_or(false, |p| p.contains(crate::expanded_blocks::EXPANSION_BLOCK))
     });
     assert!(has_exp_block, "app must create expansion block modules (__blaze_block_x...)");
     for &m in app.done.keys() {
-        if app.path_of(m).is_some_and(|p| p.contains(crate::expanded_blocks::EXPANSION_BLOCK)) {
+        if app.anonymous(m) && app.path_of(m).map_or(false, |p| p.contains(crate::expanded_blocks::EXPANSION_BLOCK)) {
             assert!(nrec.scope(m).is_some(), "expansion block module {m:?} must be present in names_record");
         }
     }
@@ -206,7 +206,7 @@ fn cfg_aliases_pattern_preserves_dollar_crate_and_block_modules() {
         let round_src = irec
             .macro_src(matcher_key, &|what| match what {
                 items_record::TextOf::Expansion { call } => app.expansions.get(&call).and_then(|e| e.made.map(|m| m.text)),
-                items_record::TextOf::File { index, .. } => app.files.get(usize::try_from(index).ok()?).map(|f| f.text),
+                items_record::TextOf::File { index, .. } => app.files.get(usize::try_from(index).expect("fixture file index")).map(|f| f.text),
             })
             .expect("macro_src")
             .expect("matcher macro_src present");
@@ -257,14 +257,7 @@ fn exported_generated_macro_preserves_dollar_crate_across_records_and_reaches() 
         .item_at(names.root(2), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Reexported"] }, g)
         .unwrap_or_else(|e| panic!("consumer::Reexported must resolve: {e:?}"));
     assert_eq!(reexported.krate, 2);
-    let consumer_roots: Vec<_> = names
-        .krate(2)
-        .expansions
-        .values()
-        .filter_map(|e| e.made.as_ref())
-        .filter_map(|made| crate::crate_roots::column_in(&made.origins).ok())
-        .flat_map(|col| (0..col.len()).filter_map(move |i| col.row(i).mark.map(|m| m.site.krate)))
-        .collect();
+    let consumer_roots = super::expansion_roots(names.krate(2));
     assert!(consumer_roots.contains(&dep_a_key), "consumer expansion of mid::from_dep_a! must attribute $crate to dep_a: {consumer_roots:?}");
 }
 
@@ -396,14 +389,7 @@ mid::m!();
         .unwrap_or_else(|e| panic!("consumer::FromA must exist: {e:?}"));
     assert_eq!(from_a.krate, 2);
 
-    let consumer_roots: Vec<_> = names
-        .krate(2)
-        .expansions
-        .values()
-        .filter_map(|e| e.made.as_ref())
-        .filter_map(|made| crate::crate_roots::column_in(&made.origins).ok())
-        .flat_map(|col| (0..col.len()).filter_map(move |i| col.row(i).mark.map(|m| m.site.krate)))
-        .collect();
+    let consumer_roots = super::expansion_roots(names.krate(2));
     assert!(consumer_roots.contains(&dep_a_key), "consumer expansion must attribute `$crate::TypeA` to dep_a: {consumer_roots:?}");
     assert!(consumer_roots.contains(&mid_key), "consumer expansion must attribute `local_inner_macros` `helper!()` to mid: {consumer_roots:?}");
 }

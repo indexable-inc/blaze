@@ -9,7 +9,7 @@
 //! what was short or unknown, never a panic on bad bytes.
 //!
 //! ```text
-//! "BZHD" | version u32 | kind u8 | terms: count u32, then each node | the kind's fields
+//! "BZHD" | version u32 | kind u8 | term count u32 | fn prefix (fn only) | nodes | kind's fields
 //! ```
 //!
 //! Canonical (rule 25): the same head gives the same bytes on any machine and in any order of
@@ -49,7 +49,8 @@ use blaze_build::layout::{IntRepr, ReprAttrs};
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, ItemKey as LibKey};
 use blaze_zir::body::form as lf;
-use blaze_own::{Alloc, Vec, cap::{Box as CapBox, Vec as CapVec}};
+use crate::guarded::OwnedVec;
+use blaze_own::{Alloc, cap::{Box as CapBox, Vec as CapVec}};
 use blaze_surface::RecordBytes;
 use blaze_typeck as tc;
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver, Unread};
@@ -240,7 +241,22 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `immovable`, and `PClause::RowLacks` is encoded with tag 6.
 /// 60: `ItemRow` widens to 5 bytes for 10-bit `EffectSet` (`fs`, `net`), and `ReprAttrs` carries
 /// `soa` (`#[repr(soa)]`) and `wire_version: Option<u16>` (`#[repr(wire(vN))]`).
-pub const VERSION: u32 = 60;
+/// 61: each ADT variant carries its explicit `#[cold]` marker after the constructor kind.
+/// 62: `AdtRow` carries the declaration's `#[non_exhaustive]` flag after `soa`.
+/// 63: function qualifiers encode the declaration mode in bits 14–15.
+/// 64: each variant carries its own `#[non_exhaustive]` flag after the cold marker.
+/// 65: each function input carries its optional canonical parameter name.
+/// 66: function-pointer parameters retain their explicit effect bounds by input slot.
+/// 67: a type alias retains the explicit effect bound of its resolved function pointer.
+/// 68: a parameter alias retains its default pointer bound for omitted arguments.
+/// 69: qualifier bit 13 identifies every constant initializer, including associated
+/// constants and statics. Ghost declarations use the erased Spec mode. The existing
+/// using parameter names supply the CTFE capability summary after decoding.
+/// 70: a function's key and using parameters precede the type nodes so BZHV can
+/// verify capabilities without interning types. Open rows retain their fixed effects.
+/// 71: the function prefix also carries the declared effect row, so BZHV can
+/// verify legacy packed capabilities alongside explicit using parameters.
+pub const VERSION: u32 = 71;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -248,6 +264,8 @@ const REGIONS_DOMAIN: &str = "blaze.head-record.regions.v1";
 /// The most terms one head holds, and the deepest one term's walk goes: past either, refused.
 const MOST_TERMS: u32 = 1 << 20;
 const MOST_STACK: usize = 1 << 16;
+// Bound speculative allocation until the decoder has actually read the entries.
+const INITIAL_ROWS: usize = 1024;
 
 const K_FN: u8 = 1;
 const K_ADT: u8 = 2;
@@ -317,14 +335,14 @@ impl OpaqueOrigin {
         let alias = super::tait::of_alias(self.index);
         let container = checker_of(self.want.key());
         if self.owner.0 >> 64 != container.0 >> 64 || opaque_key(self.owner, self.ordinal()) != key {
-            return Err(E::InvalidOpaqueOrigin { key, origin: self });
+            return Err(E::InvalidOpaqueOrigin { key, origin: Box::new(self) });
         }
         match self.want {
             Want::Head(_) if alias && self.owner == container => Ok(1),
             Want::Fn(_) if !alias && self.owner == container => Ok(4),
             Want::Members(_) if !alias => Ok(5),
             Want::MemberFn(_, member) if !alias && self.owner == member => Ok(6),
-            _ => Err(E::InvalidOpaqueOrigin { key, origin: self }),
+            Want::Head(_) | Want::Fn(_) | Want::Members(_) | Want::MemberFn(..) | Want::Adt(_) | Want::Impl(_) => Err(E::InvalidOpaqueOrigin { key, origin: Box::new(self) }),
         }
     }
 }
@@ -358,25 +376,25 @@ pub enum HeadRecordError {
     /// The current item does not match the fn's recorded text extent and digest.
     Text { key: ItemKey, want_len: u32, got_len: usize },
     /// The store has no such head made.
-    NotMade { at: HeadAt },
+    NotMade { at: Box<HeadAt> },
     /// The caller supplied a term without the route to its defining row.
     MissingOpaqueOrigin { key: ItemKey },
     /// The stored owner has no defining cell in this snapshot.
-    OpaqueOwner { key: ItemKey, owner: ItemKey, error: super::fill::FillError },
+    OpaqueOwner { key: ItemKey, cause: Box<(ItemKey, super::fill::FillError)> },
     /// The term's key, checker owner, tagged ordinal or defining want disagree.
-    InvalidOpaqueOrigin { key: ItemKey, origin: OpaqueOrigin },
+    InvalidOpaqueOrigin { key: ItemKey, origin: Box<OpaqueOrigin> },
     /// A definition row does not have the key derived from its owner and ordinal.
-    InvalidOpaqueRow { key: ItemKey, owner: ItemKey, index: u32 },
+    InvalidOpaqueRow { key: ItemKey, row: Box<(ItemKey, u32)> },
     /// Two references name different definitions for the same opaque key.
-    ConflictingOpaqueOrigin { key: ItemKey, first: OpaqueOrigin, second: OpaqueOrigin },
+    ConflictingOpaqueOrigin { key: ItemKey, origins: Box<(OpaqueOrigin, OpaqueOrigin)> },
     /// The defining head lacks the row or its predicates.
-    MissingOpaqueRow { key: ItemKey, origin: OpaqueOrigin },
+    MissingOpaqueRow { key: ItemKey, origin: Box<OpaqueOrigin> },
     /// The type table refused a term (its cap).
-    Table(tc::CheckError),
+    Table(Box<tc::CheckError>),
     /// A column of the head's regions does not lie over its type (a slot short or long, a
     /// nominal node whose count the record does not hold), or its parameters refused an index:
     /// `what` the part, `error` the one home's reason (blaze-typeck regions.rs).
-    Regions { what: &'static str, error: RegionError },
+    Regions { what: &'static str, error: Box<RegionError> },
 }
 
 impl core::fmt::Display for HeadRecordError {
@@ -398,10 +416,19 @@ impl core::fmt::Display for HeadRecordError {
             }
             HeadRecordError::NotMade { at } => write!(f, "head record: the store has no head made for {at:?}"),
             HeadRecordError::MissingOpaqueOrigin { key } => write!(f, "head record: no defining head for opaque type {:#034x}", key.0),
-            HeadRecordError::OpaqueOwner { key, owner, error } => write!(f, "head record: opaque type {:#034x} has owner {owner:?}: {error}", key.0),
+            HeadRecordError::OpaqueOwner { key, cause } => {
+                let (owner, error) = cause.as_ref();
+                write!(f, "head record: opaque type {:#034x} has owner {owner:?}: {error}", key.0)
+            }
             HeadRecordError::InvalidOpaqueOrigin { key, origin } => write!(f, "head record: opaque type {:#034x} disagrees with {origin:?}", key.0),
-            HeadRecordError::InvalidOpaqueRow { key, owner, index } => write!(f, "head record: opaque row {:#034x} disagrees with owner {owner:?} and tagged ordinal {index}", key.0),
-            HeadRecordError::ConflictingOpaqueOrigin { key, first, second } => write!(f, "head record: opaque type {:#034x} has conflicting origins {first:?} and {second:?}", key.0),
+            HeadRecordError::InvalidOpaqueRow { key, row } => {
+                let (owner, index) = row.as_ref();
+                write!(f, "head record: opaque row {:#034x} disagrees with owner {owner:?} and tagged ordinal {index}", key.0)
+            }
+            HeadRecordError::ConflictingOpaqueOrigin { key, origins } => {
+                let (first, second) = origins.as_ref();
+                write!(f, "head record: opaque type {:#034x} has conflicting origins {first:?} and {second:?}", key.0)
+            }
             HeadRecordError::MissingOpaqueRow { key, origin } => write!(f, "head record: {:?} lacks the promised row for opaque type #{} ({:#034x}) of {:?}", origin.want, origin.ordinal(), key.0, origin.owner),
             HeadRecordError::Table(e) => write!(f, "head record: the type table refused a term: {e:?}"),
             HeadRecordError::Regions { what, error } => write!(f, "head record: {what}: {error} (D148)"),
@@ -411,9 +438,26 @@ impl core::fmt::Display for HeadRecordError {
 
 type E = HeadRecordError;
 
+const _: () = assert!(core::mem::size_of::<HeadRecordError>() <= 48);
+const _: () = assert!(core::mem::size_of::<Result<DecodedHead<'static>, HeadRecordError>>() <= 64);
+
+impl HeadRecordError {
+    #[cold]
+    #[inline(never)]
+    fn table(error: tc::CheckError) -> Self {
+        Self::Table(Box::new(error))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn regions(what: &'static str, error: RegionError) -> Self {
+        Self::Regions { what, error: Box::new(error) }
+    }
+}
+
 fn check_opaque_row(key: ItemKey, owner: ItemKey, index: u32) -> Result<(), E> {
     if opaque_key(owner, index & !super::tait::ALIAS_OPAQUE) != key {
-        return Err(E::InvalidOpaqueRow { key, owner, index });
+        return Err(E::InvalidOpaqueRow { key, row: Box::new((owner, index)) });
     }
     Ok(())
 }
@@ -496,7 +540,7 @@ pub enum HeadRef<'h, 'n> {
     },
     /// A type alias whose head was made; `slots` its type laid over its own lifetimes
     /// (`Maps::alias_slots`), `None` where its head laid none.
-    Alias { key: LibKey, generics: u32, ty: PTy, defaults: &'h [Option<PTy>], const_params: &'h [(u32, PTy)], slots: Option<&'h AliasRegions> },
+    Alias { key: LibKey, generics: u32, ty: PTy, defaults: &'h [Option<PTy>], const_params: &'h [(u32, PTy)], slots: Option<&'h AliasRegions>, bound: Option<blaze_effects::EffectSet> },
     /// A type alias whose head was refused: its why's text as the store keeps it
     /// (`Maps::alias_gaps`), as bytes (UTF-8, checked where it is filed: heads.rs `file_heads`).
     AliasRefused { key: LibKey, why: &'h [u8] },
@@ -544,7 +588,7 @@ pub struct AssocSide {
     /// Its outlives where clauses (`Maps::assoc_where`).
     pub where_: Option<AssocWhere>,
     /// Its own const parameters (`Maps::assoc_consts`).
-    pub consts: Option<Vec<(u32, PTy), Mem>>,
+    pub consts: Option<OwnedVec<'static, (u32, PTy)>>,
     /// Its item bounds (form 11: `type A: B;` and the implied `Sized`, `Self` the alias), filed
     /// by the trait's members under the associated type's own key (`Store::preds`); none until
     /// the members are made.
@@ -571,7 +615,7 @@ impl AssocSides<'_, '_> {
                 store.maps.assoc_consts.get(&(trait_, name)).map(|c| &c[..]),
             ),
             AssocSides::Rows(rows) => match rows.iter().find(|r| r.name == name) {
-                Some(r) => (r.generics, r.where_, r.consts.as_deref()),
+                Some(r) => (r.generics, r.where_, r.consts.as_deref().map(CapVec::as_slice)),
                 None => (None, None, None),
             },
         }
@@ -616,7 +660,9 @@ impl<'n> HeadRef<'_, 'n> {
     pub fn text(&self) -> Option<&'n str> {
         match self {
             HeadRef::Fn { head, .. } => Some(head.text),
-            _ => None,
+            HeadRef::FnRefused { .. } | HeadRef::Adt { .. } | HeadRef::Ctor { .. } | HeadRef::Trait { .. }
+            | HeadRef::Impl { .. } | HeadRef::Alias { .. } | HeadRef::AliasRefused { .. } | HeadRef::TraitAlias { .. }
+            | HeadRef::Opaque { .. } => None,
         }
     }
 }
@@ -660,13 +706,13 @@ const _: () = assert!(size_of::<Option<HeadPreds>>() <= 16);
 
 /// One head, decoded: the store's own head types, so it is usable where a lowered one is.
 pub enum Head<'n> {
-    Fn { key: ItemKey, head: FnHead<'n>, preds: Option<HeadPreds>, static_: Option<tc::Mutbl>, regions: Option<FiledRegions>, misses: Vec<HeadMiss, Mem> },
+    Fn { key: ItemKey, head: FnHead<'n>, preds: Option<HeadPreds>, static_: Option<tc::Mutbl>, regions: Option<FiledRegions>, misses: OwnedVec<'static, HeadMiss> },
     Adt {
         key: LibKey,
         row: AdtRow,
-        defaults: Vec<Option<PTy>, Mem>,
-        const_params: Vec<(u32, PTy), Mem>,
-        field_defaults: Vec<Option<ItemKey>, Mem>,
+        defaults: OwnedVec<'static, Option<PTy>>,
+        const_params: OwnedVec<'static, (u32, PTy)>,
+        field_defaults: OwnedVec<'static, Option<ItemKey>>,
         preds: Option<HeadPreds>,
         life: Option<Result<AdtLife, LifeRefusal>>,
         fieldless: Option<u32>,
@@ -677,11 +723,11 @@ pub enum Head<'n> {
         key: LibKey,
         head: TraitHead,
         extra: Option<TraitExtra>,
-        supers: Vec<(LibKey, List), Mem>,
+        supers: OwnedVec<'static, (LibKey, List)>,
         super_lifetimes: Option<SuperLifetimes>,
-        const_params: Vec<(u32, PTy), Mem>,
+        const_params: OwnedVec<'static, (u32, PTy)>,
         preds: Option<HeadPreds>,
-        assoc_side: Vec<AssocSide, Mem>,
+        assoc_side: OwnedVec<'static, AssocSide>,
         life: Option<Result<ContainerLife, LifeRefusal>>,
         regions: Option<FiledRegions>,
     },
@@ -693,11 +739,11 @@ pub enum Head<'n> {
         life: Option<Result<ContainerLife, LifeRefusal>>,
         regions: Option<FiledRegions>,
     },
-    Alias { key: LibKey, generics: u32, ty: PTy, defaults: Vec<Option<PTy>, Mem>, const_params: Vec<(u32, PTy), Mem>, slots: Option<AliasRegions> },
+    Alias { key: LibKey, generics: u32, ty: PTy, defaults: OwnedVec<'static, Option<PTy>>, const_params: OwnedVec<'static, (u32, PTy)>, slots: Option<AliasRegions>, bound: Option<blaze_effects::EffectSet> },
     /// Its why's text ([`HeadRef::AliasRefused`]).
-    AliasRefused { key: LibKey, why: Vec<u8, Mem> },
+    AliasRefused { key: LibKey, why: OwnedVec<'static, u8> },
     /// Its why's text ([`HeadRef::FnRefused`]).
-    FnRefused { key: ItemKey, why: Vec<u8, Mem> },
+    FnRefused { key: ItemKey, why: OwnedVec<'static, u8> },
     TraitAlias { key: LibKey, head: TraitAliasHead },
     Opaque { key: ItemKey, fn_: ItemKey, index: u32, preds: Option<HeadPreds>, regions: Option<FiledRegions> },
 }
@@ -736,13 +782,14 @@ impl<'n> Head<'n> {
             Head::Impl { key, head, preds, frame, life, regions } => {
                 HeadRef::Impl { key: *key, head, preds: preds.as_deref(), frame: frame.as_ref(), life: life_ref(life), regions: regions.as_ref() }
             }
-            Head::Alias { key, generics, ty, defaults, const_params, slots } => HeadRef::Alias {
+            Head::Alias { key, generics, ty, defaults, const_params, slots, bound } => HeadRef::Alias {
                 key: *key,
                 generics: *generics,
                 ty: *ty,
                 defaults: &defaults[..],
                 const_params: &const_params[..],
                 slots: slots.as_ref(),
+                bound: *bound,
             },
             Head::AliasRefused { key, why } => HeadRef::AliasRefused { key: *key, why: &why[..] },
             Head::FnRefused { key, why } => HeadRef::FnRefused { key: *key, why: GapWhy::Text(&why[..]) },
@@ -785,7 +832,7 @@ pub enum GapWhy<'h> {
 impl GapWhy<'_> {
     /// Its text, written directly into `out` with zero `Global` allocation (a `Why` by its
     /// `Debug`, a record's as held).
-    fn write_into(self, out: &mut RecordBytes<'_>) {
+    fn write_into(self, out: &mut RecordBytes<'_>) -> core::fmt::Result {
         struct BytesWrite<'a, 'b>(&'a mut RecordBytes<'b>);
         impl core::fmt::Write for BytesWrite<'_, '_> {
             fn write_str(&mut self, s: &str) -> core::fmt::Result {
@@ -794,10 +841,11 @@ impl GapWhy<'_> {
             }
         }
         match self {
-            GapWhy::Text(text) => out.extend_from_slice(text),
-            GapWhy::Made(why) => {
-                let _ = core::fmt::Write::write_fmt(&mut BytesWrite(out), format_args!("{why:?}"));
+            GapWhy::Text(text) => {
+                out.extend_from_slice(text);
+                Ok(())
             }
+            GapWhy::Made(why) => core::fmt::Write::write_fmt(&mut BytesWrite(out), format_args!("{why:?}")),
         }
     }
 
@@ -821,15 +869,15 @@ impl GapWhy<'_> {
         }
         let matches_text = |why: &super::types::Why, text: &[u8]| -> bool {
             let mut m = TextMatch { rest: text, matched: true };
-            let _ = core::fmt::Write::write_fmt(&mut m, format_args!("{why:?}"));
-            m.matched && m.rest.is_empty()
+            core::fmt::Write::write_fmt(&mut m, format_args!("{why:?}")).is_ok()
+                && m.matched && m.rest.is_empty()
         };
         match (self, other) {
             (GapWhy::Text(a), GapWhy::Text(b)) => a == b,
             (GapWhy::Made(a), GapWhy::Made(b)) => blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
                 let mut buf = blaze_own::String::new_in(frame);
-                let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("{a:?}"));
-                matches_text(b, buf.as_bytes())
+                core::fmt::Write::write_fmt(&mut buf, format_args!("{a:?}")).is_ok()
+                    && matches_text(b, buf.as_bytes())
             }),
             (GapWhy::Made(why), GapWhy::Text(text)) | (GapWhy::Text(text), GapWhy::Made(why)) => matches_text(why, text),
         }
@@ -842,33 +890,33 @@ fn life_ref<T>(l: &Option<Result<T, LifeRefusal>>) -> Option<Result<&T, LifeRefu
 }
 
 /// Every head the store has made, by where it is filed, sorted (no map order leaves here).
-pub fn heads_in<'a>(store: &Store<'_>, alloc: Alloc<'a>) -> Vec<HeadAt, Alloc<'a>> {
-    let mut out = Vec::new_in(alloc);
+pub fn heads_in<'a>(store: &Store<'_>, alloc: Alloc<'a>) -> OwnedVec<'a, HeadAt> {
+    let mut out = OwnedVec::new_in(alloc);
     for &k in store.fns.keys() {
-        out.push(HeadAt::Fn(k));
+        out.push_in(HeadAt::Fn(k));
     }
     for &k in store.maps.generics.keys() {
         if store.adts.contains_key(&checker_of(k)) {
-            out.push(HeadAt::Adt(k));
+            out.push_in(HeadAt::Adt(k));
         }
     }
     for &k in store.ctors.keys() {
-        out.push(HeadAt::Ctor(k));
+        out.push_in(HeadAt::Ctor(k));
     }
     for &k in store.maps.traits.keys() {
-        out.push(HeadAt::Trait(k));
+        out.push_in(HeadAt::Trait(k));
     }
     for &k in store.impls.keys() {
-        out.push(HeadAt::Impl(k));
+        out.push_in(HeadAt::Impl(k));
     }
     for &k in store.maps.aliases.keys() {
-        out.push(HeadAt::Alias(k));
+        out.push_in(HeadAt::Alias(k));
     }
     for &k in store.maps.trait_aliases.keys() {
-        out.push(HeadAt::TraitAlias(k));
+        out.push_in(HeadAt::TraitAlias(k));
     }
     for &k in store.opaques.keys() {
-        out.push(HeadAt::Opaque(k));
+        out.push_in(HeadAt::Opaque(k));
     }
     out.sort_unstable();
     out
@@ -878,16 +926,16 @@ pub fn heads_in<'a>(store: &Store<'_>, alloc: Alloc<'a>) -> Vec<HeadAt, Alloc<'a
 /// filed for it (lifetimes.rs `Store::make_lives`; `None` when never made) and the regions its
 /// lowering filed (`Store::regions`, form 22; `None` when none were filed).
 pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h, 'n>, HeadRecordError> {
-    let none = E::NotMade { at };
+    let none = || E::NotMade { at: Box::new(at) };
     let regions = store.regions.made(regions_key(at));
     let lives = store.lives_of(at);
     let adt_life = match lives {
         Some(LifeOf::Adt(l)) => Some(l),
-        _ => None,
+        None | Some(LifeOf::Container(_) | LifeOf::Fn(_)) => None,
     };
     let container_life = match lives {
         Some(LifeOf::Container(l)) => Some(l),
-        _ => None,
+        None | Some(LifeOf::Adt(_) | LifeOf::Fn(_)) => None,
     };
     Ok(match at {
         HeadAt::Fn(k) => {
@@ -895,17 +943,17 @@ pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h
             if let (None, Some(why)) = (store.fns.get(&k), store.fn_gaps.get(&k)) {
                 return Ok(HeadRef::FnRefused { key: k, why: GapWhy::Made(why) });
             }
-            let head = store.fns.get(&k).ok_or(none)?;
+            let head = store.fns.get(&k).ok_or_else(none)?;
             let misses = store.type_misses.get(&k).map_or(&[][..], |m| &m[..]);
             HeadRef::Fn { key: k, head, preds: store.preds.get(&k), static_: store.statics.get(&k).copied(), regions, misses }
         }
         HeadAt::Adt(lib) => {
             let ck = checker_of(lib);
-            let row = store.adts.get(&ck).ok_or(none)?;
+            let row = store.adts.get(&ck).ok_or_else(none)?;
             let defaults = store.maps.generics.get(&lib).map_or(&[][..], |(_, d)| &d[..]);
             let const_params = store.maps.const_params.get(&lib).map_or(&[][..], |c| &c[..]);
             // Made with the row (`Store::adt`): a row without it is not this store's own.
-            let field_defaults = store.field_defaults.get(&ck).ok_or(E::NotMade { at })?;
+            let field_defaults = store.field_defaults.get(&ck).ok_or_else(none)?;
             let fieldless = store.maps.fieldless_enums.get(&ck).copied();
             HeadRef::Adt {
                 key: lib,
@@ -919,10 +967,10 @@ pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h
                 regions,
             }
         }
-        HeadAt::Ctor(k) => HeadRef::Ctor { key: k, sig: store.ctors.get(&k).ok_or(none)?, regions },
+        HeadAt::Ctor(k) => HeadRef::Ctor { key: k, sig: store.ctors.get(&k).ok_or_else(none)?, regions },
         HeadAt::Trait(lib) => {
             let ck = checker_of(lib);
-            let head = store.maps.traits.get(&lib).ok_or(none)?;
+            let head = store.maps.traits.get(&lib).ok_or_else(none)?;
             let supers = store.maps.supers.get(&lib).map_or(&[][..], |s| &s[..]);
             let const_params = store.maps.const_params.get(&lib).map_or(&[][..], |c| &c[..]);
             let assoc_side = AssocSides::Store { store, trait_: lib };
@@ -947,25 +995,29 @@ pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h
         }
         HeadAt::Impl(k) => HeadRef::Impl {
             key: k,
-            head: store.impls.get(&k).ok_or(none)?,
+            head: store.impls.get(&k).ok_or_else(none)?,
             preds: store.preds.get(&k),
             frame: store.member_frame(k),
             life: container_life,
             regions,
         },
         HeadAt::Alias(lib) => {
-            let Some((generics, ty)) = *store.maps.aliases.get(&lib).ok_or(none)? else {
+            let Some((generics, ty)) = *store.maps.aliases.get(&lib).ok_or_else(none)? else {
                 // Refused: the store keeps its why's text beside it (`Store::step`, `AliasGap`).
-                let gap = store.maps.alias_gaps.get(&lib).ok_or(E::NotMade { at })?;
+                let gap = store.maps.alias_gaps.get(&lib).ok_or_else(none)?;
                 return Ok(HeadRef::AliasRefused { key: lib, why: gap.text.as_bytes() });
             };
             let defaults = store.maps.alias_defaults.get(&lib).map_or(&[][..], |d| &d[..]);
             let const_params = store.maps.const_params.get(&lib).map_or(&[][..], |c| &c[..]);
-            HeadRef::Alias { key: lib, generics, ty, defaults, const_params, slots: store.maps.alias_slots.get(&lib) }
+            HeadRef::Alias {
+                key: lib, generics, ty, defaults, const_params,
+                slots: store.maps.alias_slots.get(&lib),
+                bound: store.maps.alias_effects.get(&lib).copied(),
+            }
         }
-        HeadAt::TraitAlias(lib) => HeadRef::TraitAlias { key: lib, head: store.maps.trait_aliases.get(&lib).ok_or(none)? },
+        HeadAt::TraitAlias(lib) => HeadRef::TraitAlias { key: lib, head: store.maps.trait_aliases.get(&lib).ok_or_else(none)? },
         HeadAt::Opaque(k) => {
-            let &(fn_, index) = store.opaques.get(&k).ok_or(none)?;
+            let &(fn_, index) = store.opaques.get(&k).ok_or_else(none)?;
             HeadRef::Opaque { key: k, fn_, index, preds: store.preds.get(&k), regions }
         }
     })
@@ -975,17 +1027,11 @@ pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h
 pub fn copy_adt_life(l: &AdtLife, alloc: Mem) -> AdtLife {
     AdtLife {
         lifetimes: l.lifetimes,
-        variances: copy(&l.variances, alloc),
-        bounds: copy(&l.bounds, alloc),
-        fields: copy(&l.fields, alloc),
-        field_ends: copy(&l.field_ends, alloc),
+        variances: OwnedVec::from_slice_in(&l.variances, alloc),
+        bounds: OwnedVec::from_slice_in(&l.bounds, alloc),
+        fields: OwnedVec::from_slice_in(&l.fields, alloc),
+        field_ends: OwnedVec::from_slice_in(&l.field_ends, alloc),
     }
-}
-
-fn copy<T: Copy>(from: &[T], alloc: Mem) -> Vec<T, Mem> {
-    let mut v = Vec::with_capacity_in(from.len(), alloc);
-    v.extend_from_slice(from);
-    v
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -998,7 +1044,11 @@ fn self_same(a: SelfTy, b: SelfTy, l: &impl Fn(List, List) -> bool) -> bool {
         (SelfTy::Trait(x), SelfTy::Trait(y)) => x == y,
         (SelfTy::Ty(x, None), SelfTy::Ty(y, None)) => x == y,
         (SelfTy::Ty(x, Some((t1, a1))), SelfTy::Ty(y, Some((t2, a2)))) => x == y && t1 == t2 && l(a1, a2),
-        _ => false,
+        (SelfTy::None, SelfTy::Trait(_) | SelfTy::Ty(..))
+        | (SelfTy::Trait(_), SelfTy::None | SelfTy::Ty(..))
+        | (SelfTy::Ty(..), SelfTy::None | SelfTy::Trait(_))
+        | (SelfTy::Ty(_, None), SelfTy::Ty(_, Some(_)))
+        | (SelfTy::Ty(_, Some(_)), SelfTy::Ty(_, None)) => false,
     }
 }
 
@@ -1025,7 +1075,8 @@ pub fn encode_with_origins<'b>(
 /// out holds what the head MEANS (its terms, keys, names, counts and flags) and nothing of how
 /// it is spelled. A fn's text is its whole item, spacing, comments and body included: it is in
 /// the record only so [`decode`] can check the text it is handed (the body is lowered from
-/// it), and a reader of the head never reads it. Its own body's record is keyed by that text.
+/// it). Callers depend on the parameter names, encoded separately without source offsets.
+/// The function's own body record is keyed by the complete text.
 /// (Before: a reformat of `fn f( _x : u8 )` moved every reader of `f`, blaze-cli test
 /// `a_signature_edit_makes_its_head_and_its_readers_only`, 2026-11-17.) Never decoded.
 ///
@@ -1081,6 +1132,11 @@ enum Text {
     InProcess,
 }
 
+/// Read a record prefix and the remaining bytes only when the prefix is complete.
+fn split_bytes(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
+    (len <= bytes.len()).then(|| bytes.split_at(len))
+}
+
 /// A prefix ends immediately before the body delimiter recorded by the parser. A static's
 /// text digest includes the equals sign to distinguish it from a function prefix.
 fn fn_record_text(text: &str, prefix: Option<u32>) -> Option<&[u8]> {
@@ -1088,11 +1144,11 @@ fn fn_record_text(text: &str, prefix: Option<u32>) -> Option<&[u8]> {
     match prefix {
         None => Some(bytes),
         Some(end) => {
-            let (signature, body) = bytes.split_at_checked(end as usize)?;
+            let (signature, body) = split_bytes(bytes, usize::try_from(end).ok()?)?;
             match body.first() {
                 Some(b'{') => Some(signature),
                 Some(b'=') => bytes.get(..signature.len() + 1),
-                _ => None,
+                None | Some(_) => None,
             }
         }
     }
@@ -1157,10 +1213,10 @@ fn hash_body_with_edits(h: &mut blaze_ids::Hasher, body: &[u8], zeros: &[(usize,
             (None, None) => break,
         };
         let (is_zero, (s, e)) = next;
-        if s > pos
-            && let Some(slice) = body.get(pos..s)
-        {
-            h.update(slice);
+        if s > pos {
+            if let Some(slice) = body.get(pos..s) {
+                h.update(slice);
+            }
         }
         if is_zero {
             let mut rem = e.saturating_sub(s);
@@ -1174,10 +1230,10 @@ fn hash_body_with_edits(h: &mut blaze_ids::Hasher, body: &[u8], zeros: &[(usize,
         }
         pos = e;
     }
-    if let Some(tail) = body.get(pos..)
-        && !tail.is_empty()
-    {
-        h.update(tail);
+    if let Some(tail) = body.get(pos..) {
+        if !tail.is_empty() {
+            h.update(tail);
+        }
     }
 }
 
@@ -1195,17 +1251,9 @@ pub fn encode_with_digests_into<'b>(
         regions_fit_head(head, r.regions(), tys)?;
     }
     let meta = encode_into_scratch(head, tys, Text::Kept, Parts::WithRegions, origin, scratch)?;
-    let header_end = [
-        MAGIC[0],
-        MAGIC[1],
-        MAGIC[2],
-        MAGIC[3],
-        VERSION.to_le_bytes()[0],
-        VERSION.to_le_bytes()[1],
-        VERSION.to_le_bytes()[2],
-        VERSION.to_le_bytes()[3],
-        meta.kind,
-    ];
+    let [m0, m1, m2, m3] = MAGIC;
+    let [v0, v1, v2, v3] = VERSION.to_le_bytes();
+    let header_end = [m0, m1, m2, m3, v0, v1, v2, v3, meta.kind];
     let count_le = meta.count.to_le_bytes();
     out.reserve(header_end.len() + count_le.len() + scratch.terms.len() + scratch.body.len());
     out.extend_from_slice(&header_end);
@@ -1325,7 +1373,16 @@ fn encode_into_scratch<'b>(
     let mut trait_had_laid_assoc = false;
     let kind = match head {
         HeadRef::Fn { key, head, preds, static_, regions: _, misses } => {
-            o.key(key);
+            o.tkey(key);
+            o.terms.extend_from_slice(&head.effects.to_bytes());
+            o.t32(u32::try_from(head.using_params.len()).map_err(|_| E::TooBig {
+                what: "a fn's `using` capability parameters",
+            })?);
+            for up in &head.using_params {
+                o.terms.extend_from_slice(&up.name.0.to_le_bytes());
+                o.t8(mutbl_tag(up.mutbl));
+                o.t32(up.param_index);
+            }
             if head.text_inline {
                 let text = head.text.as_bytes();
                 let len = u32::try_from(text.len()).map_err(|_| E::TooBig { what: "a synthetic fn's text" })?;
@@ -1336,8 +1393,10 @@ fn encode_into_scratch<'b>(
                 match slot {
                     Text::Kept => {
                         let text = fn_record_text(head.text, head.text_prefix).ok_or(E::Shape { what: "a text prefix must end at the function body or static initializer" })?;
-                        let len = u32::try_from(head.text_prefix.map_or(text.len(), |end| end as usize))
-                            .map_err(|_| E::TooBig { what: "a fn's text" })?;
+                        let len = match head.text_prefix {
+                            Some(end) => end,
+                            None => u32::try_from(text.len()).map_err(|_| E::TooBig { what: "a fn's text" })?,
+                        };
                         let z_start = o.body.len();
                         o.byte(u8::from(head.text_prefix.is_some()));
                         o.u32(len);
@@ -1371,6 +1430,15 @@ fn encode_into_scratch<'b>(
             o.flag(head.self_param);
             o.byte(head.header.bits());
             o.tys_of(&head.inputs, "a fn's inputs")?;
+            if head.input_names.len() != head.inputs.len() {
+                return Err(E::Shape { what: "a fn's input name count" });
+            }
+            for &name in &head.input_names {
+                o.opt(name, |o, name| {
+                    o.name(name);
+                    Ok(())
+                })?;
+            }
             o.ty(head.output)?;
             o.flag(head.has_body);
             o.flag(head.c_variadic);
@@ -1384,13 +1452,21 @@ fn encode_into_scratch<'b>(
                 o.name(feat);
             }
             o.body.extend_from_slice(&head.cost.bits().to_le_bytes());
-            o.body.extend_from_slice(&head.effects.to_bytes());
+            o.opt(head.open_effect_base, |o, base| {
+                o.body.extend_from_slice(&base.bits().to_le_bytes());
+                Ok(())
+            })?;
             o.body.extend_from_slice(&head.linear_type_params.to_le_bytes());
             o.body.extend_from_slice(&head.consumes_params.to_le_bytes());
             o.count(head.param_views.len(), "a fn's parameter views")?;
             for &(idx, view) in &head.param_views {
                 o.body.extend_from_slice(&idx.to_le_bytes());
                 o.body.extend_from_slice(&view.to_bytes());
+            }
+            o.count(head.fn_ptr_effects.len(), "a fn's pointer effect bounds")?;
+            for &(idx, bound) in &head.fn_ptr_effects {
+                o.u32(idx);
+                o.body.extend_from_slice(&bound.bits().to_le_bytes());
             }
             o.count(head.effect_type_params.len(), "a fn's type-parameter effect bounds")?;
             for &(idx, row) in &head.effect_type_params {
@@ -1400,12 +1476,6 @@ fn encode_into_scratch<'b>(
             o.count(head.legacy_const_generics.len(), "a fn's legacy const generic positions")?;
             for &k in &head.legacy_const_generics {
                 o.u32(k);
-            }
-            o.count(head.using_params.len(), "a fn's `using` capability parameters")?;
-            for up in &head.using_params {
-                o.name(up.name);
-                o.byte(mutbl_tag(up.mutbl));
-                o.u32(up.param_index);
             }
             o.flag(head.explicit_empty_using);
             o.count(head.return_regions.len(), "a fn's return region annotations")?;
@@ -1443,6 +1513,7 @@ fn encode_into_scratch<'b>(
             K_FN
         }
         HeadRef::Adt { key, row, defaults, const_params, field_defaults, preds, life, fieldless, regions: _ } => {
+            row.validate_variant_keys(checker_of(key), alloc).map_err(|what| E::Shape { what })?;
             o.lib(key);
             o.byte(match row.kind {
                 tc::AdtKind::Struct => 0,
@@ -1451,7 +1522,7 @@ fn encode_into_scratch<'b>(
             });
             o.u32(row.generics);
             o.count(row.variants.len(), "an ADT's variants")?;
-            for v in &row.variants {
+            for (v, &marked) in row.variants.iter().zip(row.variant_non_exhaustive.iter()) {
                 o.key(v.key);
                 o.name(v.name);
                 o.byte(match v.ctor {
@@ -1459,6 +1530,8 @@ fn encode_into_scratch<'b>(
                     tc::CtorKind::Tuple => 1,
                     tc::CtorKind::Unit => 2,
                 });
+                o.flag(v.is_cold);
+                o.flag(marked);
                 o.u32(v.fields.start);
                 o.u32(v.fields.len);
             }
@@ -1471,7 +1544,7 @@ fn encode_into_scratch<'b>(
             for &vis in &row.field_vis {
                 o.byte(vis.byte());
             }
-            o.repr(row.repr);
+            o.repr(crate::front_words::check_repr(row.repr).map_err(|what| E::Shape { what })?);
             o.opt(row.valid.start, |o, s| {
                 o.body.extend_from_slice(&s.to_le_bytes());
                 Ok(())
@@ -1490,6 +1563,7 @@ fn encode_into_scratch<'b>(
             o.flag(row.immovable);
             o.flag(row.reflect);
             o.flag(row.soa);
+            o.flag(row.non_exhaustive);
             o.byte(row.linear.byte());
             o.coherence_marks(row.marks);
             o.flag(row.always_sized);
@@ -1698,7 +1772,7 @@ fn encode_into_scratch<'b>(
             o.container_life(life, slot)?;
             K_IMPL
         }
-        HeadRef::Alias { key, generics, ty, defaults, const_params, slots } => {
+        HeadRef::Alias { key, generics, ty, defaults, const_params, slots, bound } => {
             o.lib(key);
             o.u32(generics);
             o.ty(ty)?;
@@ -1726,6 +1800,10 @@ fn encode_into_scratch<'b>(
                 }
                 Ok(())
             })?;
+            o.opt(bound, |o, set| {
+                o.body.extend_from_slice(&set.bits().to_le_bytes());
+                Ok(())
+            })?;
             K_ALIAS
         }
         HeadRef::AliasRefused { key, why } => {
@@ -1737,7 +1815,7 @@ fn encode_into_scratch<'b>(
         HeadRef::FnRefused { key, why } => {
             o.key(key);
             let mut text = RecordBytes::new_in(alloc);
-            why.write_into(&mut text);
+            why.write_into(&mut text).map_err(|_| E::Shape { what: "formatting a refused fn's why" })?;
             o.count(text.len(), "a refused fn's why")?;
             o.body.extend_from_slice(&text);
             K_FN_REFUSED
@@ -1836,13 +1914,14 @@ impl Out<'_, '_, '_, '_> {
                 self.flag(false);
                 continue;
             }
-            let end = taken.checked_add(len as usize).ok_or(E::TooBig { what: "an ADT's field regions" })?;
-            if start as usize != taken || end > regions.list.len() {
+            let end = usize::try_from(len).ok().and_then(|n| taken.checked_add(n)).ok_or(E::TooBig { what: "an ADT's field regions" })?;
+            if usize::try_from(start) != Ok(taken) {
                 return Err(E::Shape { what: "an ADT's field region ranges are not contiguous" });
             }
             self.flag(true);
             self.u32(len);
-            for &region in &regions.list[taken..end] {
+            let slots = regions.list.as_slice().get(taken..end).ok_or(E::Shape { what: "an ADT's field regions run past the list" })?;
+            for &region in slots {
                 match region {
                     FieldRegion::Static => self.byte(0),
                     FieldRegion::Lifetime(i) => {
@@ -2257,13 +2336,13 @@ impl Out<'_, '_, '_, '_> {
         self.u32(count);
         let mut late = 0u32;
         for i in 0..count {
-            if p.is_late(i).map_err(|error| E::Regions { what: "a head's lifetime parameters", error })? {
+            if p.is_late(i).map_err(|error| E::regions("a head's lifetime parameters", error))? {
                 late += 1;
             }
         }
         self.u32(late);
         for i in 0..count {
-            if p.is_late(i).map_err(|error| E::Regions { what: "a head's lifetime parameters", error })? {
+            if p.is_late(i).map_err(|error| E::regions("a head's lifetime parameters", error))? {
                 self.u32(i);
             }
         }
@@ -2452,8 +2531,7 @@ impl Out<'_, '_, '_, '_> {
         if self.stack.len() + self.kids.len() > MOST_STACK {
             return Err(E::TooBig { what: "a term's walk" });
         }
-        for i in (0..self.kids.len()).rev() {
-            let k = self.kids[i];
+        for &k in self.kids.iter().rev() {
             if !self.seen.contains_key(&k) {
                 self.stack.push((k, false));
             }
@@ -2655,7 +2733,15 @@ fn uint_tag(u: UintTy) -> u8 {
     u.code_u8()
 }
 
-fn float_tag(f: FloatTy) -> u8 {
+pub(crate) const fn fn_mode_byte(mode: tc::FnMode) -> u8 {
+    match mode {
+        tc::FnMode::Exec => 0,
+        tc::FnMode::Proof => 1,
+        tc::FnMode::Spec => 2,
+    }
+}
+
+pub(crate) fn float_tag(f: FloatTy) -> u8 {
     match f {
         FloatTy::F16 => 0,
         FloatTy::F32 => 1,
@@ -2664,7 +2750,7 @@ fn float_tag(f: FloatTy) -> u8 {
     }
 }
 
-fn mutbl_tag(m: tc::Mutbl) -> u8 {
+pub(crate) fn mutbl_tag(m: tc::Mutbl) -> u8 {
     match m {
         tc::Mutbl::Not => 0,
         tc::Mutbl::Mut => 1,
@@ -2774,7 +2860,7 @@ impl<'n> DecodedHead<'n> {
     pub fn encode<'b>(&self, tys: PTys<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, HeadRecordError> {
         encode_with_origins(self.as_ref(), tys, alloc, &|key| {
             let at = self.origins.0.binary_search_by_key(&key, |&(k, _)| k).map_err(|_| E::MissingOpaqueOrigin { key })?;
-            Ok(self.origins.0[at].1)
+            self.origins.0.get(at).map(|entry| entry.1).ok_or(E::MissingOpaqueOrigin { key })
         })
     }
 }
@@ -2793,6 +2879,7 @@ enum SmallPTys<'s, const N: usize> {
 }
 
 impl<'s, const N: usize> SmallPTys<'s, N> {
+    #[inline(always)]
     fn new() -> Self {
         Self::Inline { len: 0, buf: [PTy(0); N] }
     }
@@ -2878,6 +2965,7 @@ fn decode_retaining_body<'n, 's>(
     let mut r = In {
         bytes,
         at: 0,
+        err: None,
         tys,
         locals: SmallPTys::new(),
         scratch: SmallPTys::new(),
@@ -2885,31 +2973,10 @@ fn decode_retaining_body<'n, 's>(
         alloc,
         scratch_alloc,
     };
-    if r.take(4, "the magic")? != MAGIC.as_slice() {
-        return Err(E::NotThisRecord);
+    match r.read_head(text, keep_text, verify_text) {
+        Some(head) => Ok(DecodedHead { head, origins: r.origins }),
+        None => Err(r.take_err()),
     }
-    let found = r.u32("the version")?;
-    if found != VERSION {
-        return Err(E::Version { found });
-    }
-    let kind = r.u8("the head's kind")?;
-    let terms = r.count("the term table")?;
-    // Each term starts with at least a 1-byte tag, so `bytes.len()` safely bounds capacity.
-    r.locals.reserve(terms.min(bytes.len()), scratch_alloc);
-    for _ in 0..terms {
-        r.node()?;
-    }
-    let mut head = r.decode_head_kind(kind, text, keep_text, verify_text)?;
-    // Form 22: the regions section, every column laid again over its type here, once.
-    if let Some(filed) = r.opt("a head's regions section", |r| r.regions_section())? {
-        regions_fit_head((*head).as_ref(), filed.regions(), tys.view())?;
-        head.set_regions(filed)?;
-    }
-    if r.at != bytes.len() {
-        return Err(E::Trailing { at: r.at });
-    }
-    r.dedup_origins()?;
-    Ok(DecodedHead { head, origins: r.origins })
 }
 
 fn decode_retaining_with<'n>(
@@ -2927,7 +2994,7 @@ fn decode_retaining_with<'n>(
         .get(9..13)
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map(|b| usize::try_from(u32::from_le_bytes(b)).unwrap_or(usize::MAX))
-        .is_none_or(|terms| terms <= INLINE_DECODE_TERMS);
+        .map_or(true, |terms| terms <= INLINE_DECODE_TERMS);
     if small_terms {
         decode_retaining_body(bytes, text, tys, alloc, alloc, keep_text, verify_text)
     } else {
@@ -2938,10 +3005,70 @@ fn decode_retaining_with<'n>(
     }
 }
 
+struct HeadPrefix {
+    kind: u8,
+    terms: usize,
+    function: Option<(ItemKey, blaze_effects::ItemRow)>,
+    nodes_at: usize,
+}
+
+/// Both readers consume the same prefix. The extended view folds the
+/// parameters in place, without a type interner or the function's source text.
+fn read_prefix(bytes: &[u8], mut visit: impl FnMut(tc::UsingParam)) -> Result<HeadPrefix, E> {
+    let (magic, rest) = split_array::<4>(bytes).ok_or(E::Short { what: "the magic", at: 0 })?;
+    if magic != MAGIC {
+        return Err(E::NotThisRecord);
+    }
+    let (version, rest) = split_array(rest).ok_or(E::Short { what: "the version", at: 4 })?;
+    let found = u32::from_le_bytes(version);
+    if found != VERSION {
+        return Err(E::Version { found });
+    }
+    let ([kind], rest) = split_array::<1>(rest).ok_or(E::Short { what: "the head's kind", at: 8 })?;
+    let short_terms = || E::Short { what: "the term table", at: 9 };
+    let (terms, rest) = split_array(rest).ok_or_else(short_terms)?;
+    let terms = u32::from_le_bytes(terms);
+    if terms > MOST_TERMS {
+        return Err(E::TooBig { what: "a head's terms" });
+    }
+    let terms = usize::try_from(terms).map_err(|_| E::TooBig { what: "a head's terms" })?;
+    if terms > rest.len() {
+        return Err(short_terms());
+    }
+    if kind != K_FN {
+        return Ok(HeadPrefix { kind, terms, function: None, nodes_at: bytes.len() - rest.len() });
+    }
+    let what = "a fn's key, effect row and using parameters";
+    let short = || E::Short { what, at: 13 };
+    let (key, rest) = split_array(rest).ok_or_else(short)?;
+    let (row, rest) = split_array(rest).ok_or_else(short)?;
+    let effects = blaze_effects::ItemRow::from_bytes(row).ok_or(E::Shape { what: "a fn's declared effect row" })?;
+    let (count, mut rest) = split_array(rest).ok_or_else(short)?;
+    let count = usize::try_from(u32::from_le_bytes(count)).map_err(|_| E::TooBig { what })?;
+    if count > rest.len() / 13 {
+        return Err(short());
+    }
+    for _ in 0..count {
+        let (name, after_name) = split_array(rest).ok_or_else(short)?;
+        let ([byte], after_mutbl) = split_array::<1>(after_name).ok_or_else(short)?;
+        let mutbl = mutbl_of(byte).ok_or(E::Byte { what: "a using parameter's mutability", byte })?;
+        let (index, tail) = split_array(after_mutbl).ok_or_else(short)?;
+        visit(tc::UsingParam { name: Name(u64::from_le_bytes(name)), mutbl, param_index: u32::from_le_bytes(index) });
+        rest = tail;
+    }
+    if terms >= rest.len() {
+        return Err(short_terms());
+    }
+    let function = Some((ItemKey(u128::from_le_bytes(key)), effects));
+    Ok(HeadPrefix { kind, terms, function, nodes_at: bytes.len() - rest.len() })
+}
+
 /// The reader: the bytes, where it is, and the record's terms as interned so far.
 struct In<'r, 't, 'a, 's> {
     bytes: &'r [u8],
     at: usize,
+    // Every failed read stores its diagnostic here before propagating None.
+    err: Option<E>,
     tys: &'t PortableTys<'a>,
     /// The record's term `i` is `locals[i]` in `tys` (stack-inline for <= 64 terms, spilling to
     /// `scratch_alloc` for larger records).
@@ -2953,6 +3080,79 @@ struct In<'r, 't, 'a, 's> {
 }
 
 impl<'r> In<'r, '_, '_, '_> {
+    #[cold]
+    #[inline(never)]
+    fn take_err(&mut self) -> E {
+        self.err.take().unwrap_or(E::Shape { what: "failed head read without a diagnostic" })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail<T>(&mut self, error: E) -> Option<T> {
+        if self.err.is_none() {
+            self.err = Some(error);
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_short<T>(&mut self, what: &'static str, at: usize) -> Option<T> {
+        self.fail(E::Short { what, at })
+    }
+
+    #[inline(always)]
+    fn accept<T>(&mut self, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    #[inline(always)]
+    fn tagged<T>(&mut self, field: &'static str, kind: &'static str, decode: impl FnOnce(u8) -> Option<T>) -> Option<T> {
+        let byte = self.u8(field)?;
+        decode(byte).or_else(|| self.fail_byte(kind, byte))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_byte<T>(&mut self, what: &'static str, byte: u8) -> Option<T> {
+        self.fail(E::Byte { what, byte })
+    }
+
+    fn read_head<'n>(
+        &mut self,
+        text: Option<&'n str>,
+        keep_text: Option<&mut dyn FnMut(&str) -> &'n str>,
+        verify_text: Option<&mut dyn FnMut(ItemKey, u32, Option<u32>, [u8; 32], &'n str) -> bool>,
+    ) -> Option<blaze_own::Box<Head<'n>, Mem>> {
+        let mut params = OwnedVec::new_in(self.alloc);
+        let HeadPrefix { kind, terms, function, nodes_at } = self.accept(read_prefix(self.bytes, |param| {
+            params.push_in(param);
+        }))?;
+        self.at = nodes_at;
+        self.locals.reserve(terms, self.scratch_alloc);
+        for _ in 0..terms {
+            self.node()?;
+        }
+        let mut head = match function {
+            Some((key, effects)) => self.fn_head(key, effects, params, text, keep_text, verify_text)?,
+            None => self.decode_head_kind(kind)?,
+        };
+        // Form 22: the regions section, every column laid again over its type here, once.
+        if let Some(filed) = self.opt("a head's regions section", |r| r.regions_section())? {
+            self.accept(regions_fit_head((*head).as_ref(), filed.regions(), self.tys.view()))?;
+            self.accept(head.set_regions(filed))?;
+        }
+        if self.at != self.bytes.len() {
+            return self.fail(E::Trailing { at: self.at });
+        }
+        self.dedup_origins()?;
+        Some(head)
+    }
+
+    #[inline(always)]
     fn box_head<'n>(&self, head: Head<'n>) -> blaze_own::Box<Head<'n>, Mem> {
         blaze_own::Box::new_in(head, self.alloc)
     }
@@ -2961,12 +3161,8 @@ impl<'r> In<'r, '_, '_, '_> {
     fn decode_head_kind<'n>(
         &mut self,
         kind: u8,
-        text: Option<&'n str>,
-        keep_text: Option<&mut dyn FnMut(&str) -> &'n str>,
-        verify_text: Option<&mut dyn FnMut(ItemKey, u32, Option<u32>, [u8; 32], &'n str) -> bool>,
-    ) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    ) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         match kind {
-            K_FN => self.fn_head(text, keep_text, verify_text),
             K_ADT => self.adt(),
             K_CTOR => self.ctor(),
             K_TRAIT => self.trait_(),
@@ -2976,36 +3172,38 @@ impl<'r> In<'r, '_, '_, '_> {
             K_FN_REFUSED => self.fn_refused(),
             K_TRAIT_ALIAS => self.trait_alias(),
             K_OPAQUE => self.opaque(),
-            byte => Err(E::Byte { what: "the head's kind", byte }),
+            byte => self.fail_byte("the head's kind", byte),
         }
     }
 
     #[inline(never)]
-    fn dedup_origins(&mut self) -> Result<(), E> {
+    fn dedup_origins(&mut self) -> Option<()> {
         self.origins.0.sort_unstable_by_key(|&(key, _)| key);
         for pair in self.origins.0.windows(2) {
-            let (key, first) = pair[0];
-            let (next, second) = pair[1];
+            let [(key, first), (next, second)] = pair else {
+                return self.fail(E::Shape { what: "incomplete opaque origin pair" });
+            };
             if key == next && first != second {
-                return Err(E::ConflictingOpaqueOrigin { key, first, second });
+                let error = E::ConflictingOpaqueOrigin { key: *key, origins: Box::new((*first, *second)) };
+                return self.fail(error);
             }
         }
         dedup_sorted(&mut self.origins.0);
-        Ok(())
+        Some(())
     }
 
     #[inline(never)]
-    fn ctor<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn ctor<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.key("a constructor's key")?;
         let adt = self.key("a constructor's ADT")?;
         let generics = self.u32("a constructor's generics")?;
         let inputs = self.own("a constructor's inputs", |r| r.ty("a constructor's input"))?;
         let output = self.ty("a constructor's output")?;
-        Ok(self.box_head(Head::Ctor { key, sig: CtorSig { adt, generics, inputs, output }, regions: None }))
+        Some(self.box_head(Head::Ctor { key, sig: CtorSig { adt, generics, inputs, output }, regions: None }))
     }
 
     #[inline(never)]
-    fn alias<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn alias<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.lib("an alias's key")?;
         let generics = self.u32("an alias's generics")?;
         let ty = self.ty("an alias's type")?;
@@ -3015,192 +3213,232 @@ impl<'r> In<'r, '_, '_, '_> {
             let lifetimes = r.u32("an alias's lifetime count")?;
             let slots = r.own("an alias's region slots", |r| match r.u8("an alias's region slot")? {
                 0 => match r.u32("an alias's lifetime index")? {
-                    i if i < lifetimes => Ok(AliasSlot::Lifetime(i)),
-                    _ => Err(E::Shape { what: "an alias's region slot names a lifetime past its count" }),
+                    i if i < lifetimes => Some(AliasSlot::Lifetime(i)),
+                    _invalid => r.fail(E::Shape { what: "an alias's region slot names a lifetime past its count" }),
                 },
-                1 => Ok(AliasSlot::Static),
-                2 => Ok(AliasSlot::Late { binder: r.u32("an alias's bound lifetime's binder")?, var: r.u32("an alias's bound lifetime's variable")? }),
-                3 => Ok(AliasSlot::ObjectDefault),
-                _ => Err(E::Shape { what: "an alias's region slot of no known kind" }),
+                1 => Some(AliasSlot::Static),
+                2 => Some(AliasSlot::Late { binder: r.u32("an alias's bound lifetime's binder")?, var: r.u32("an alias's bound lifetime's variable")? }),
+                3 => Some(AliasSlot::ObjectDefault),
+                _invalid => r.fail(E::Shape { what: "an alias's region slot of no known kind" }),
             })?;
-            Ok(AliasRegions { lifetimes, slots })
+            Some(AliasRegions { lifetimes, slots })
         })?;
-        Ok(self.box_head(Head::Alias { key, generics, ty, defaults, const_params, slots }))
+        let bound = self.opt("an alias's pointer effect bound", |r| {
+            let pointer = if let Ok(PNode::Param(i)) = r.tys.view().node(ty) {
+                let Ok(slot) = usize::try_from(i) else {
+                    return r.fail(E::TooBig { what: "an alias parameter index" });
+                };
+                let Some(&Some(default)) = defaults.as_slice().get(slot).filter(|_| i < generics) else {
+                    return r.fail(E::Shape { what: "an alias effect bound without a parameter default" });
+                };
+                default
+            } else {
+                ty
+            };
+            if !matches!(r.tys.view().node(pointer), Ok(PNode::FnPtr(..))) {
+                return r.fail(E::Shape { what: "an effect bound on a non-pointer alias" });
+            }
+            r.effect_bound("a function-pointer effect bound")
+        })?;
+        Some(self.box_head(Head::Alias { key, generics, ty, defaults, const_params, slots, bound }))
+    }
+
+    fn effect_bound(&mut self, what: &'static str) -> Option<blaze_effects::EffectSet> {
+        let bits = u16::from_le_bytes(self.array(what)?);
+        let bound = blaze_effects::EffectSet::from_bits(bits);
+        if bound.bits() != bits || !bound.device_violations().is_pure() {
+            return self.fail(E::Shape { what });
+        }
+        Some(bound)
     }
 
     #[inline(never)]
-    fn alias_refused<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn alias_refused<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.lib("a refused alias's key")?;
         let n = self.count("a refused alias's why")?;
         let text = self.take(n, "a refused alias's why")?;
-        let mut why = Vec::with_capacity_in(n, self.alloc);
-        why.extend_from_slice(text);
-        Ok(self.box_head(Head::AliasRefused { key, why }))
+        let mut why = OwnedVec::with_capacity_in(text.len(), self.alloc);
+        why.extend_from_slice_in(text);
+        Some(self.box_head(Head::AliasRefused { key, why }))
     }
 
     #[inline(never)]
-    fn fn_refused<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn fn_refused<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.key("a refused fn's key")?;
         let n = self.count("a refused fn's why")?;
         let text = self.take(n, "a refused fn's why")?;
-        let mut why = Vec::with_capacity_in(n, self.alloc);
-        why.extend_from_slice(text);
-        Ok(self.box_head(Head::FnRefused { key, why }))
+        let mut why = OwnedVec::with_capacity_in(text.len(), self.alloc);
+        why.extend_from_slice_in(text);
+        Some(self.box_head(Head::FnRefused { key, why }))
     }
 
     #[inline(never)]
-    fn trait_alias<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn trait_alias<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.lib("a trait alias's key")?;
         let generics = self.u32("a trait alias's generics")?;
         let clauses = self.own("a trait alias's clauses", |r| r.clause())?;
-        let traits = self.own("a trait alias's traits", |r| Ok((r.lib("a trait alias's trait")?, r.list("a trait alias's trait arguments")?)))?;
+        let traits = self.own("a trait alias's traits", |r| Some((r.lib("a trait alias's trait")?, r.list("a trait alias's trait arguments")?)))?;
         let super_lifetimes = self.super_lifetimes()?;
-        Ok(self.box_head(Head::TraitAlias { key, head: TraitAliasHead { generics, clauses, traits, super_lifetimes } }))
+        Some(self.box_head(Head::TraitAlias { key, head: TraitAliasHead { generics, clauses, traits, super_lifetimes } }))
     }
 
     #[inline(never)]
-    fn opaque<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn opaque<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.key("an opaque type's key")?;
         let fn_ = self.key("an opaque type's fn")?;
         let index = self.u32("an opaque type's index")?;
-        check_opaque_row(key, fn_, index)?;
+        self.accept(check_opaque_row(key, fn_, index))?;
         let preds = self.opt("an opaque type's bounds", |r| r.preds())?;
-        Ok(self.box_head(Head::Opaque { key, fn_, index, preds, regions: None }))
+        Some(self.box_head(Head::Opaque { key, fn_, index, preds, regions: None }))
     }
 
-    fn take(&mut self, n: usize, what: &'static str) -> Result<&'r [u8], E> {
-        let bytes: &'r [u8] = self.bytes;
-        let short = E::Short { what, at: self.at };
-        let end = self.at.checked_add(n).ok_or(E::Short { what, at: self.at })?;
-        let got = bytes.get(self.at..end).ok_or(short)?;
+    #[inline(always)]
+    fn take(&mut self, n: usize, what: &'static str) -> Option<&'r [u8]> {
+        let at = self.at;
+        let Some(end) = at.checked_add(n) else { return self.fail_short(what, at) };
+        let Some(bytes) = self.bytes.get(at..end) else { return self.fail_short(what, at) };
         self.at = end;
-        Ok(got)
+        Some(bytes)
     }
-    fn array<const N: usize>(&mut self, what: &'static str) -> Result<[u8; N], E> {
-        let mut a = [0u8; N];
-        a.copy_from_slice(self.take(N, what)?);
-        Ok(a)
+    #[inline(always)]
+    fn array<const N: usize>(&mut self, what: &'static str) -> Option<[u8; N]> {
+        let mut array = [0; N];
+        array.copy_from_slice(self.take(N, what)?);
+        Some(array)
     }
     /// A text written by [`Out::text`]: its length, then its bytes, UTF-8.
-    fn text(&mut self, what: &'static str) -> Result<&'r str, E> {
+    #[inline(always)]
+    fn text(&mut self, what: &'static str) -> Option<&'r str> {
         let n = self.count(what)?;
         let bytes = self.take(n, what)?;
-        core::str::from_utf8(bytes).map_err(|_| E::Shape { what })
+        core::str::from_utf8(bytes).ok().or_else(|| self.fail(E::Shape { what }))
     }
-    fn unstable(&mut self, what_feature: &'static str, what_implied_by: &'static str) -> Result<super::heads::Unstable, E> {
+    fn unstable(&mut self, what_feature: &'static str, what_implied_by: &'static str) -> Option<super::heads::Unstable> {
         let feature = self.text(what_feature)?.into();
-        let implied_by = self.opt(what_implied_by, |r| Ok(r.text(what_implied_by)?.into()))?;
-        Ok(super::heads::Unstable { feature, implied_by })
+        let implied_by = self.opt(what_implied_by, |r| Some(r.text(what_implied_by)?.into()))?;
+        Some(super::heads::Unstable { feature, implied_by })
     }
-    fn u8(&mut self, what: &'static str) -> Result<u8, E> {
-        Ok(self.array::<1>(what)?[0])
+    #[inline(always)]
+    fn u8(&mut self, what: &'static str) -> Option<u8> {
+        let [byte] = self.array::<1>(what)?;
+        Some(byte)
     }
-    fn u32(&mut self, what: &'static str) -> Result<u32, E> {
-        Ok(u32::from_le_bytes(self.array(what)?))
+    #[inline(always)]
+    fn u32(&mut self, what: &'static str) -> Option<u32> {
+        Some(u32::from_le_bytes(self.array(what)?))
     }
-    fn u64(&mut self, what: &'static str) -> Result<u64, E> {
-        Ok(u64::from_le_bytes(self.array(what)?))
+    #[inline(always)]
+    fn u64(&mut self, what: &'static str) -> Option<u64> {
+        Some(u64::from_le_bytes(self.array(what)?))
     }
-    fn u128(&mut self, what: &'static str) -> Result<u128, E> {
-        Ok(u128::from_le_bytes(self.array(what)?))
+    #[inline(always)]
+    fn u128(&mut self, what: &'static str) -> Option<u128> {
+        Some(u128::from_le_bytes(self.array(what)?))
     }
-    fn flag(&mut self, what: &'static str) -> Result<bool, E> {
+    #[inline(always)]
+    fn flag(&mut self, what: &'static str) -> Option<bool> {
         match self.u8(what)? {
-            0 => Ok(false),
-            1 => Ok(true),
-            byte => Err(E::Byte { what, byte }),
+            0 => Some(false),
+            1 => Some(true),
+            byte => self.fail_byte(what, byte),
         }
     }
-    fn lib(&mut self, what: &'static str) -> Result<LibKey, E> {
-        Ok(LibKey(ContentId(self.array(what)?)))
+    #[inline(always)]
+    fn lib(&mut self, what: &'static str) -> Option<LibKey> {
+        Some(LibKey(ContentId(self.array(what)?)))
     }
-    fn key(&mut self, what: &'static str) -> Result<ItemKey, E> {
-        Ok(ItemKey(self.u128(what)?))
+    #[inline(always)]
+    fn key(&mut self, what: &'static str) -> Option<ItemKey> {
+        Some(ItemKey(self.u128(what)?))
     }
-    fn name(&mut self, what: &'static str) -> Result<Name, E> {
-        Ok(Name(self.u64(what)?))
+    #[inline(always)]
+    fn name(&mut self, what: &'static str) -> Option<Name> {
+        Some(Name(self.u64(what)?))
     }
-    fn coherence_marks(&mut self) -> Result<CoherenceMarks, E> {
+    fn coherence_marks(&mut self) -> Option<CoherenceMarks> {
         let byte = self.u8("coherence marks")?;
         if byte & !3 != 0 {
-            return Err(E::Byte { what: "coherence marks", byte });
+            return self.fail_byte("coherence marks", byte);
         }
-        Ok(CoherenceMarks { fundamental: byte & 1 != 0, incoherent: byte & 2 != 0 })
+        Some(CoherenceMarks { fundamental: byte & 1 != 0, incoherent: byte & 2 != 0 })
     }
-    fn field_region(&mut self, lifetimes: u32, generics: u32) -> Result<blaze_typeck::borrow_air::FieldRegion, E> {
+    fn field_region(&mut self, lifetimes: u32, generics: u32) -> Option<blaze_typeck::borrow_air::FieldRegion> {
         use blaze_typeck::borrow_air::FieldRegion;
 
-        Ok(match self.u8("a field region's kind")? {
+        Some(match self.u8("a field region's kind")? {
             0 => FieldRegion::Static,
             1 => {
                 let i = self.u32("a field's lifetime parameter")?;
                 if i >= lifetimes {
-                    return Err(E::Shape { what: "a field's lifetime parameter exceeds the ADT's arity" });
+                    return self.fail(E::Shape { what: "a field's lifetime parameter exceeds the ADT's arity" });
                 }
                 FieldRegion::Lifetime(i)
             }
             2 => {
                 let i = self.u32("a field's type parameter")?;
                 if i >= generics {
-                    return Err(E::Shape { what: "a field's type parameter exceeds the ADT's arity" });
+                    return self.fail(E::Shape { what: "a field's type parameter exceeds the ADT's arity" });
                 }
                 FieldRegion::Arg(i)
             }
             3 => FieldRegion::Bound(self.u32("a field's bound region")?),
-            byte => return Err(E::Byte { what: "a field region's kind", byte }),
+            byte => return self.fail_byte("a field region's kind", byte),
         })
     }
     /// A count, refused when the bytes left cannot hold that many entries of one byte each.
-    fn count(&mut self, what: &'static str) -> Result<usize, E> {
+    #[inline(always)]
+    fn count(&mut self, what: &'static str) -> Option<usize> {
         let at = self.at;
-        let n = usize::try_from(self.u32(what)?).map_err(|_| E::TooBig { what })?;
+        let n = usize::try_from(self.u32(what)?).ok().or_else(|| self.fail(E::TooBig { what }))?;
         if n > self.bytes.len().saturating_sub(self.at) {
-            return Err(E::Short { what, at });
+            return self.fail_short(what, at);
         }
-        Ok(n)
+        Some(n)
     }
-    fn opt<T>(&mut self, what: &'static str, one: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<Option<T>, E> {
-        if self.flag(what)? { Ok(Some(one(self)?)) } else { Ok(None) }
+    #[inline(always)]
+    fn opt<T>(&mut self, what: &'static str, one: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        if self.flag(what)? { Some(Some(one(self)?)) } else { Some(None) }
     }
     /// `n` entries into a list in the reader's allocator.
-    fn own<T>(&mut self, what: &'static str, mut one: impl FnMut(&mut Self) -> Result<T, E>) -> Result<Vec<T, Mem>, E> {
+    fn own<T>(&mut self, what: &'static str, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<OwnedVec<'static, T>> {
         let n = self.count(what)?;
-        let mut v = Vec::with_capacity_in(n, self.alloc);
+        let mut v = OwnedVec::with_capacity_in(n.min(INITIAL_ROWS), self.alloc);
         for _ in 0..n {
             let x = one(self)?;
-            v.push(x);
+            v.push_in(x);
         }
-        Ok(v)
+        Some(v)
     }
     /// A term reference: an index into the record's terms read so far.
-    fn ty(&mut self, what: &'static str) -> Result<PTy, E> {
+    #[inline(always)]
+    fn ty(&mut self, what: &'static str) -> Option<PTy> {
         let i = self.u32(what)?;
-        let node = u32::try_from(self.locals.len()).map_err(|_| E::TooBig { what })?;
-        let at = usize::try_from(i).map_err(|_| E::TooBig { what })?;
-        self.locals.get(at).copied().ok_or(E::Order { what, node, child: i })
+        let node = u32::try_from(self.locals.len()).ok().or_else(|| self.fail(E::TooBig { what }))?;
+        let at = usize::try_from(i).ok().or_else(|| self.fail(E::TooBig { what }))?;
+        self.locals.get(at).copied().or_else(|| self.fail(E::Order { what, node, child: i }))
     }
-    fn tys_into_scratch(&mut self, what: &'static str) -> Result<(), E> {
+    fn tys_into_scratch(&mut self, what: &'static str) -> Option<()> {
         let n = self.count(what)?;
         self.scratch.clear();
         for _ in 0..n {
             let t = self.ty(what)?;
             self.scratch.push(t, self.scratch_alloc);
         }
-        Ok(())
+        Some(())
     }
     /// A list, interned into the table.
-    fn list(&mut self, what: &'static str) -> Result<List, E> {
+    fn list(&mut self, what: &'static str) -> Option<List> {
         self.tys_into_scratch(what)?;
-        self.tys.intern_list_shared(self.scratch.as_slice()).map_err(E::Table)
+        self.accept(self.tys.intern_list_shared(self.scratch.as_slice()).map_err(E::table))
     }
-    fn intern(&mut self, n: PNode) -> Result<(), E> {
-        let t = self.tys.intern_shared(n).map_err(E::Table)?;
+    fn intern(&mut self, n: PNode) -> Option<()> {
+        let t = self.accept(self.tys.intern_shared(n).map_err(E::table))?;
         self.locals.push(t, self.scratch_alloc);
-        Ok(())
+        Some(())
     }
 
     /// One term of the record's table, interned, its children by earlier indices only.
-    fn node(&mut self) -> Result<(), E> {
+    fn node(&mut self) -> Option<()> {
         let tag = self.u8("a term's tag")?;
         if tag == T_DYNAMIC {
             return self.node_dynamic();
@@ -3213,67 +3451,67 @@ impl<'r> In<'r, '_, '_, '_> {
             T_TUPLE | T_REF | T_OUT_REF | T_PTR | T_ARRAY | T_SLICE | T_PAT | T_ADT | T_FNDEF | T_FNPTR => self.node_compound(tag)?,
             T_ALIAS | T_OPAQUE | T_CONST_VALUE | T_EX_TRAIT | T_EX_PROJ | T_EX_AUTO | T_FOREIGN => self.node_item(tag)?,
             T_RECORD | T_UNION => self.node_structural(tag)?,
-            byte => return Err(E::Byte { what: "a term's tag", byte }),
+            byte => return self.fail_byte("a term's tag", byte),
         };
         self.intern(n)
     }
 
     #[inline(never)]
-    fn node_dynamic(&mut self) -> Result<(), E> {
+    fn node_dynamic(&mut self) -> Option<()> {
         // Through the table's own constructor, which keeps the one canonical form.
         self.tys_into_scratch("a trait object's predicates")?;
-        let t = self.tys.dynamic_shared(self.scratch.as_slice()).map_err(E::Table)?;
+        let t = self.accept(self.tys.dynamic_shared(self.scratch.as_slice()).map_err(E::table))?;
         self.locals.push(t, self.scratch_alloc);
-        Ok(())
+        Some(())
     }
 
     #[inline(never)]
-    fn node_record_defaults(&mut self) -> Result<(), E> {
+    fn node_record_defaults(&mut self) -> Option<()> {
         let s = blaze_typeck::RecordSchema(self.u64("a record's schema")?);
         let dtag = self.u64("a record's defaults tag")?;
         let n = self.u32("a record's field name count")?;
         self.record_field_names(s, n)?;
         let l = self.list("a record's fields")?;
-        let t = self.tys.intern_record_with_defaults_shared(s, l, dtag).map_err(E::Table)?;
+        let t = self.accept(self.tys.intern_record_with_defaults_shared(s, l, dtag).map_err(E::table))?;
         self.locals.push(t, self.scratch_alloc);
-        Ok(())
+        Some(())
     }
 
     #[inline(never)]
-    fn node_scalar(&mut self, tag: u8) -> Result<PNode, E> {
-        Ok(match tag {
+    fn node_scalar(&mut self, tag: u8) -> Option<PNode> {
+        Some(match tag {
             T_BOOL => PNode::Bool,
             T_CHAR => PNode::Char,
-            T_INT => PNode::Int(int_of(self.u8("an integer type")?)?),
-            T_UINT => PNode::Uint(uint_of(self.u8("an unsigned integer type")?)?),
+            T_INT => PNode::Int(self.tagged("an integer type", "an integer type", int_of)?),
+            T_UINT => PNode::Uint(self.tagged("an unsigned integer type", "an unsigned integer type", uint_of)?),
             T_FLOAT => PNode::Float(match self.u8("a float type")? {
                 0 => FloatTy::F16,
                 1 => FloatTy::F32,
                 2 => FloatTy::F64,
                 3 => FloatTy::F128,
-                byte => return Err(E::Byte { what: "a float type", byte }),
+                byte => return self.fail_byte("a float type", byte),
             }),
             T_STR => PNode::Str,
             T_NEVER => PNode::Never,
             T_ERROR => PNode::Error,
             T_PARAM => PNode::Param(self.u32("a parameter's index")?),
             T_CONST_PARAM => PNode::ConstParam(self.u32("a const parameter's index")?),
-            byte => return Err(E::Byte { what: "a term's tag", byte }),
+            byte => return self.fail_byte("a term's tag", byte),
         })
     }
 
     #[inline(never)]
-    fn node_compound(&mut self, tag: u8) -> Result<PNode, E> {
+    fn node_compound(&mut self, tag: u8) -> Option<PNode> {
         const W: &str = "a term";
-        Ok(match tag {
+        Some(match tag {
             T_TUPLE => PNode::Tuple(self.list("a tuple's elements")?),
             T_REF => {
-                let m = mutbl_of(self.u8("a reference's mutability")?)?;
+                let m = self.tagged("a reference's mutability", "a mutability", mutbl_of)?;
                 PNode::Ref(m, self.ty(W)?)
             }
             T_OUT_REF => PNode::OutRef(self.ty(W)?),
             T_PTR => {
-                let m = mutbl_of(self.u8("a pointer's mutability")?)?;
+                let m = self.tagged("a pointer's mutability", "a mutability", mutbl_of)?;
                 PNode::Ptr(m, self.ty(W)?)
             }
             T_ARRAY => {
@@ -3294,17 +3532,17 @@ impl<'r> In<'r, '_, '_, '_> {
                 PNode::FnDef(k, self.list("a fn item's arguments")?)
             }
             T_FNPTR => {
-                let h = header_of(self.u8("a fn pointer's header")?)?;
+                let h = self.tagged("a fn pointer's header", "a fn header", tc::FnPtrHeader::from_bits)?;
                 let l = self.list("a fn pointer's inputs and output")?;
                 PNode::FnPtr(l, h)
             }
-            byte => return Err(E::Byte { what: "a term's tag", byte }),
+            byte => return self.fail_byte("a term's tag", byte),
         })
     }
 
     #[inline(never)]
-    fn node_item(&mut self, tag: u8) -> Result<PNode, E> {
-        Ok(match tag {
+    fn node_item(&mut self, tag: u8) -> Option<PNode> {
+        Some(match tag {
             T_ALIAS => {
                 let trait_ = self.key("a projection's trait")?;
                 let name = self.name("a projection's name")?;
@@ -3321,10 +3559,10 @@ impl<'r> In<'r, '_, '_, '_> {
                     4 => Want::Fn(lib),
                     5 => Want::Members(lib),
                     6 => Want::MemberFn(lib, owner),
-                    byte => return Err(E::Byte { what: "an opaque type's defining head kind", byte }),
+                    byte => return self.fail_byte("an opaque type's defining head kind", byte),
                 };
                 let origin = OpaqueOrigin { want, owner, index };
-                origin.check(k)?;
+                self.accept(origin.check(k))?;
                 with alloc = self.alloc {
                     self.origins.0.push((k, origin));
                 }
@@ -3346,13 +3584,13 @@ impl<'r> In<'r, '_, '_, '_> {
             }
             T_EX_AUTO => PNode::ExAuto(self.key("a trait object's auto trait")?),
             T_FOREIGN => PNode::Foreign(self.key("an extern type")?),
-            byte => return Err(E::Byte { what: "a term's tag", byte }),
+            byte => return self.fail_byte("a term's tag", byte),
         })
     }
 
     #[inline(never)]
-    fn node_structural(&mut self, tag: u8) -> Result<PNode, E> {
-        Ok(match tag {
+    fn node_structural(&mut self, tag: u8) -> Option<PNode> {
+        Some(match tag {
             T_RECORD => {
                 let s = blaze_typeck::RecordSchema(self.u64("a record's schema")?);
                 let n = self.u32("a record's field name count")?;
@@ -3360,63 +3598,63 @@ impl<'r> In<'r, '_, '_, '_> {
                 PNode::Record(s, self.list("a record's fields")?)
             }
             T_UNION => PNode::Union(self.list("a union's members")?),
-            byte => return Err(E::Byte { what: "a term's tag", byte }),
+            byte => return self.fail_byte("a term's tag", byte),
         })
     }
 
-    fn record_field_names(&mut self, schema: blaze_typeck::RecordSchema, n: u32) -> Result<(), E> {
+    fn record_field_names(&mut self, schema: blaze_typeck::RecordSchema, n: u32) -> Option<()> {
         let alloc = self.scratch_alloc;
         with alloc = alloc {
-            let capacity = usize::try_from(n).unwrap_or(0).min(self.bytes.len());
+            let capacity = self.accept(usize::try_from(n).map_err(|_| E::TooBig { what: "a record's field names" }))?.min(INITIAL_ROWS);
             let mut names = guard(CapVec::with_capacity(capacity), alloc);
             for _ in 0..n {
                 names.0.push(self.name("a record's field name")?);
             }
             if n > 0 || schema == blaze_typeck::RecordSchema::EMPTY {
-                self.tys.register_record_schema_shared(schema, names.0.as_slice()).map_err(E::Table)?;
+                self.accept(self.tys.register_record_schema_shared(schema, names.0.as_slice()).map_err(E::table))?;
             }
         }
-        Ok(())
+        Some(())
     }
 
-    fn named_tys_own(&mut self, what: &'static str) -> Result<Vec<(Name, PTy), Mem>, E> {
-        self.own(what, |r| Ok((r.name(what)?, r.ty(what)?)))
+    fn named_tys_own(&mut self, what: &'static str) -> Option<OwnedVec<'static, (Name, PTy)>> {
+        self.own(what, |r| Some((r.name(what)?, r.ty(what)?)))
     }
-    fn named_keys_own(&mut self, what: &'static str) -> Result<Vec<(Name, ItemKey), Mem>, E> {
-        self.own(what, |r| Ok((r.name(what)?, r.key(what)?)))
+    fn named_keys_own(&mut self, what: &'static str) -> Option<OwnedVec<'static, (Name, ItemKey)>> {
+        self.own(what, |r| Some((r.name(what)?, r.key(what)?)))
     }
-    fn defaults(&mut self) -> Result<Vec<Option<PTy>, Mem>, E> {
+    fn defaults(&mut self) -> Option<OwnedVec<'static, Option<PTy>>> {
         self.own("parameter defaults", |r| r.opt("a parameter default", |r| r.ty("a parameter default")))
     }
-    fn const_params_own(&mut self) -> Result<Vec<(u32, PTy), Mem>, E> {
-        self.own("const parameters", |r| Ok((r.u32("a const parameter")?, r.ty("a const parameter's type")?)))
+    fn const_params_own(&mut self) -> Option<OwnedVec<'static, (u32, PTy)>> {
+        self.own("const parameters", |r| Some((r.u32("a const parameter")?, r.ty("a const parameter's type")?)))
     }
-    fn self_ty(&mut self) -> Result<SelfTy, E> {
+    fn self_ty(&mut self) -> Option<SelfTy> {
         match self.u8("a fn's `Self`")? {
-            0 => Ok(SelfTy::None),
-            1 => Ok(SelfTy::Trait(self.lib("a fn's `Self` trait")?)),
+            0 => Some(SelfTy::None),
+            1 => Some(SelfTy::Trait(self.lib("a fn's `Self` trait")?)),
             2 => {
                 let t = self.ty("a fn's `Self` type")?;
-                let tr = self.opt("`Self`'s trait", |r| Ok((r.lib("`Self`'s trait")?, r.list("`Self`'s trait arguments")?)))?;
-                Ok(SelfTy::Ty(t, tr))
+                let tr = self.opt("`Self`'s trait", |r| Some((r.lib("`Self`'s trait")?, r.list("`Self`'s trait arguments")?)))?;
+                Some(SelfTy::Ty(t, tr))
             }
-            byte => Err(E::Byte { what: "a fn's `Self`", byte }),
+            byte => self.fail_byte("a fn's `Self`", byte),
         }
     }
     /// `Out::scope`'s fields, into the reader's allocator (`FnHead`, `MemberFrame`).
-    fn scope_own(&mut self) -> Result<(Vec<(Name, u32), Mem>, Vec<(u32, PTy), Mem>, Vec<ParamBound, Mem>, SelfTy), E> {
-        let params = self.own("a fn's parameters in scope", |r| Ok((r.name("a parameter's name")?, r.u32("a parameter's index")?)))?;
-        let consts = self.own("const parameters", |r| Ok((r.u32("a const parameter")?, r.ty("a const parameter's type")?)))?;
+    fn scope_own(&mut self) -> Option<(OwnedVec<'static, (Name, u32)>, OwnedVec<'static, (u32, PTy)>, OwnedVec<'static, ParamBound>, SelfTy)> {
+        let params = self.own("a fn's parameters in scope", |r| Some((r.name("a parameter's name")?, r.u32("a parameter's index")?)))?;
+        let consts = self.own("const parameters", |r| Some((r.u32("a const parameter")?, r.ty("a const parameter's type")?)))?;
         let bounds = self.own("a fn's parameter bounds", |r| {
             let param = r.u32("a bound's parameter")?;
             let trait_ = r.lib("a bound's trait")?;
-            Ok(ParamBound { param, trait_, args: r.list("a parameter bound's arguments")? })
+            Some(ParamBound { param, trait_, args: r.list("a parameter bound's arguments")? })
         })?;
         let self_ = self.self_ty()?;
-        Ok((params, consts, bounds, self_))
+        Some((params, consts, bounds, self_))
     }
-    fn clause(&mut self) -> Result<PClause, E> {
-        Ok(match self.u8("a clause's tag")? {
+    fn clause(&mut self) -> Option<PClause> {
+        Some(match self.u8("a clause's tag")? {
             0 => {
                 let trait_ = self.key("a trait clause's trait")?;
                 PClause::Trait { trait_, args: self.list("a trait clause's arguments")? }
@@ -3449,44 +3687,44 @@ impl<'r> In<'r, '_, '_, '_> {
                 let field = self.name("a row-lacks clause's field")?;
                 PClause::RowLacks { row, field }
             }
-            byte => return Err(E::Byte { what: "a clause's tag", byte }),
+            byte => return self.fail_byte("a clause's tag", byte),
         })
     }
     /// A head's clauses, boxed where they are made ([`HeadPreds`]): what `opt` and the head's
     /// constructor move is the box.
-    fn preds(&mut self) -> Result<HeadPreds, E> {
+    fn preds(&mut self) -> Option<HeadPreds> {
         let clauses = self.own("where-clauses", |r| r.clause())?;
-        let conds = self.own("`where const` conditions", |r| Ok(lf::ConstIdx(r.u32("a `where const` condition")?)))?;
-        Ok(blaze_own::Box::new_in(Preds::decoded(clauses, conds, self.alloc), self.alloc))
+        let conds = self.own("`where const` conditions", |r| Some(lf::ConstIdx(r.u32("a `where const` condition")?)))?;
+        Some(blaze_own::Box::new_in(Preds::decoded(clauses, conds, self.alloc), self.alloc))
     }
-    fn region(&mut self) -> Result<Region, E> {
+    fn region(&mut self) -> Option<Region> {
         let tag = self.u8("a region's tag")?;
         let n = self.u32("a region's index")?;
-        Ok(match tag {
+        Some(match tag {
             0 => Region::Static,
             1 => Region::Named(n),
             2 => Region::Anon(n),
             3 => Region::Hidden(n),
-            byte => return Err(E::Byte { what: "a region's tag", byte }),
+            byte => return self.fail_byte("a region's tag", byte),
         })
     }
     /// [`Out::life`] read back.
-    fn life<T>(&mut self, what: &'static str, one: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<Option<Result<T, LifeRefusal>>, E> {
-        Ok(match self.u8(what)? {
+    fn life<T>(&mut self, what: &'static str, one: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<Result<T, LifeRefusal>>> {
+        Some(match self.u8(what)? {
             0 => None,
             1 => Some(Ok(one(self)?)),
             2 => Some(Err(self.refusal()?)),
-            byte => return Err(E::Byte { what, byte }),
+            byte => return self.fail_byte(what, byte),
         })
     }
     /// [`Out::refusal`] read back.
-    fn refusal(&mut self) -> Result<LifeRefusal, E> {
+    fn refusal(&mut self) -> Option<LifeRefusal> {
         use LifeRefusal as R;
         let tag = self.u8("a lifetime refusal's rule")?;
         let a = self.u32("a lifetime refusal's first field")?;
         let b = self.u32("a lifetime refusal's second field")?;
         let at = blaze_surface::Range::new(a, b);
-        Ok(match tag {
+        Some(match tag {
             0 => R::NoHead,
             1 => R::Text,
             2 => R::Form,
@@ -3507,18 +3745,18 @@ impl<'r> In<'r, '_, '_, '_> {
             17 => R::ElidedInField { at },
             18 => R::ObjectDefault { at },
             19 => R::SelfRegions { at },
-            byte => return Err(E::Byte { what: "a lifetime refusal's rule", byte }),
+            byte => return self.fail_byte("a lifetime refusal's rule", byte),
         })
     }
     /// A trait's or an impl's lifetime part (form 10).
-    fn container_life(&mut self) -> Result<Option<Result<ContainerLife, LifeRefusal>>, E> {
+    fn container_life(&mut self) -> Option<Option<Result<ContainerLife, LifeRefusal>>> {
         self.life("a container's lifetime part", |r| {
             let lifetimes = r.u32("a container's lifetimes")?;
             let elided = r.u32("a container's elided lifetimes")?;
             let self_regions = r.own("a container's self regions", |r| r.region())?;
-            let bounds = r.own("a container's lifetime bounds", |r| Ok((r.region()?, r.region()?)))?;
-            let names = r.own("a container's lifetime names", |r| Ok((r.u64("a lifetime's name")?, r.u32("a lifetime's index")?)))?;
-            Ok(ContainerLife { lifetimes, elided, self_regions, bounds, names })
+            let bounds = r.own("a container's lifetime bounds", |r| Some((r.region()?, r.region()?)))?;
+            let names = r.own("a container's lifetime names", |r| Some((r.u64("a lifetime's name")?, r.u32("a lifetime's index")?)))?;
+            Some(ContainerLife { lifetimes, elided, self_regions, bounds, names })
         })
     }
 
@@ -3527,39 +3765,25 @@ impl<'r> In<'r, '_, '_, '_> {
     /// short or long is [`HeadRecordError::Regions`]), each `Param` inside the head's count,
     /// clauses by `nth` and fields by (variant, field) strictly ascending ([`check_parts`]).
     #[inline(never)]
-    fn regions_arity(&mut self) -> Result<ArityTable, E> {
-        let adts = self.arity_rows("a head's region arity: ADTs", |r| Ok((r.key("an ADT's key")?, r.u32("an ADT's lifetime count")?)))?;
-        let opaques = self.arity_rows("a head's region arity: opaque types", |r| Ok((r.key("an opaque type's key")?, r.u32("an opaque type's captures")?)))?;
-        let aliases = self.arity_rows("a head's region arity: projections", |r| {
-            Ok((r.key("a projection's trait")?, r.name("a projection's name")?, r.u32("a projection's lifetime count")?))
+    fn regions_arity(&mut self) -> Option<ArityTable> {
+        let adts = self.own("a head's region arity: ADTs", |r| Some((r.key("an ADT's key")?, r.u32("an ADT's lifetime count")?)))?;
+        let opaques = self.own("a head's region arity: opaque types", |r| Some((r.key("an opaque type's key")?, r.u32("an opaque type's captures")?)))?;
+        let aliases = self.own("a head's region arity: projections", |r| {
+            Some((r.key("a projection's trait")?, r.name("a projection's name")?, r.u32("a projection's lifetime count")?))
         })?;
-        let traits = self.arity_rows("a head's region arity: traits", |r| Ok((r.key("a trait's key")?, r.u32("a trait's lifetime count")?)))?;
-        if !adts.windows(2).all(|w| w[0].0 < w[1].0)
-            || !opaques.windows(2).all(|w| w[0].0 < w[1].0)
-            || !aliases.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1))
-            || !traits.windows(2).all(|w| w[0].0 < w[1].0)
+        let traits = self.own("a head's region arity: traits", |r| Some((r.key("a trait's key")?, r.u32("a trait's lifetime count")?)))?;
+        if !adts.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0))
+            || !opaques.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0))
+            || !aliases.windows(2).all(|w| matches!(w, [a, b] if (a.0, a.1) < (b.0, b.1)))
+            || !traits.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0))
         {
-            return Err(E::Shape { what: "a head's region arity table is not in strict key order" });
+            return self.fail(E::Shape { what: "a head's region arity table is not in strict key order" });
         }
-        Ok(ArityTable { adts, opaques, aliases, traits })
-    }
-
-    fn arity_rows<T>(&mut self, what: &'static str, mut one: impl FnMut(&mut Self) -> Result<T, E>)
-        -> Result<Covariant<'static, CapVec<T>>, E>
-    {
-        let n = self.count(what)?;
-        let alloc = self.alloc;
-        with alloc = alloc {
-            let mut rows = Covariant::new(CapVec::with_capacity(n), alloc);
-            for _ in 0..n {
-                rows.push(one(self)?);
-            }
-            Ok(rows)
-        }
+        Some(ArityTable { adts, opaques, aliases, traits })
     }
 
     #[inline(never)]
-    fn regions_clauses(&mut self, arity: &ArityTable, regions: &mut HeadRegions<Mem>) -> Result<(), E> {
+    fn regions_clauses(&mut self, arity: &ArityTable, regions: &mut HeadRegions<Mem>) -> Option<()> {
         regions.sig = self.opt("a head's signature column", |r| r.rcol(arity, "a head's signature column"))?;
         regions.written_output = self.opt("a head's written output column", |r| r.rcol(arity, "a head's written output column"))?;
         let clauses = self.count("a head's clause columns")?;
@@ -3574,15 +3798,15 @@ impl<'r> In<'r, '_, '_, '_> {
             let c = match self.u8("an outlives clause's form")? {
                 0 => ROutlives::Type { clause: self.u32("a type outlives clause's clause")?, region: self.rregion()? },
                 1 => ROutlives::Region { long: self.rregion()?, short: self.rregion()? },
-                byte => return Err(E::Byte { what: "an outlives clause's form", byte }),
+                byte => return self.fail_byte("an outlives clause's form", byte),
             };
             regions.outlives.push(c);
         }
-        Ok(())
+        Some(())
     }
 
     #[inline(never)]
-    fn regions_members(&mut self, arity: &ArityTable, regions: &mut HeadRegions<Mem>) -> Result<(), E> {
+    fn regions_members(&mut self, arity: &ArityTable, regions: &mut HeadRegions<Mem>) -> Option<()> {
         let fields = self.count("a head's field columns")?;
         for _ in 0..fields {
             let variant = self.u32("a field column's variant")?;
@@ -3593,7 +3817,7 @@ impl<'r> In<'r, '_, '_, '_> {
         regions.impl_header = self.opt("an impl's header columns", |r| {
             let self_ = r.rcol(arity, "an impl's self type column")?;
             let trait_ = r.opt("an impl's trait reference column", |r| r.rcol(arity, "an impl's trait reference column"))?;
-            Ok((self_, trait_))
+            Some((self_, trait_))
         })?;
         let assocs = self.count("an impl's associated type columns")?;
         for _ in 0..assocs {
@@ -3602,21 +3826,21 @@ impl<'r> In<'r, '_, '_, '_> {
             regions.impl_assoc.push((name, col));
         }
         regions.opaque_captures = self.opt("an opaque type's captures", |r| r.u32("an opaque type's captures"))?;
-        Ok(())
+        Some(())
     }
 
     #[inline(never)]
-    fn regions_section(&mut self) -> Result<FiledRegions, E> {
+    fn regions_section(&mut self) -> Option<FiledRegions> {
         let arity = self.regions_arity()?;
         let params = self.rparams()?;
         let mut regions = HeadRegions::new_in(params, self.alloc);
         self.regions_clauses(&arity, &mut regions)?;
         self.regions_members(&arity, &mut regions)?;
-        check_parts(&regions)?;
-        Ok(FiledRegions::of(regions, arity, self.alloc))
+        self.accept(check_parts(&regions))?;
+        Some(FiledRegions::of(regions, arity, self.alloc))
     }
     /// [`Out::rparams`] read back: late indices strictly ascending and inside the count.
-    fn rparams(&mut self) -> Result<LifetimeParams<Mem>, E> {
+    fn rparams(&mut self) -> Option<LifetimeParams<Mem>> {
         let what = "a head's lifetime parameters";
         let count = self.u32("a head's lifetime parameter count")?;
         let mut params = LifetimeParams::new_in(count, self.alloc);
@@ -3625,21 +3849,21 @@ impl<'r> In<'r, '_, '_, '_> {
         for _ in 0..late {
             let i = self.u32("a late-bound lifetime")?;
             if last.is_some_and(|l| l >= i) {
-                return Err(E::Shape { what: "a head's late-bound lifetimes are not in strict order" });
+                return self.fail(E::Shape { what: "a head's late-bound lifetimes are not in strict order" });
             }
             last = Some(i);
-            params.set_late(i).map_err(|error| E::Regions { what, error })?;
+            self.accept(params.set_late(i).map_err(|error| E::regions(what, error)))?;
         }
         let pairs = self.count("a head's lifetime outlives pairs")?;
         for _ in 0..pairs {
             let long = self.rregion()?;
             let short = self.rregion()?;
-            params.add_outlives(long, short).map_err(|error| E::Regions { what, error })?;
+            self.accept(params.add_outlives(long, short).map_err(|error| E::regions(what, error)))?;
         }
-        Ok(params)
+        Some(params)
     }
     /// [`Out::rcol`] read back and laid over its type with the record's own counts.
-    fn rcol(&mut self, arity: &ArityTable, what: &'static str) -> Result<RegionCol<Mem>, E> {
+    fn rcol(&mut self, arity: &ArityTable, what: &'static str) -> Option<RegionCol<Mem>> {
         let ty = self.ty(what)?;
         let n = self.count(what)?;
         let mut inline = [RRegion::Static; 16];
@@ -3647,81 +3871,69 @@ impl<'r> In<'r, '_, '_, '_> {
             for slot in slice.iter_mut() {
                 *slot = self.rregion()?;
             }
-            RegionCol::lay(self.tys.view(), ty, arity, slice, self.alloc).map_err(|error| E::Regions { what, error })
+            self.accept(RegionCol::lay(&self.tys.view(), ty, arity, slice, self.alloc).map_err(|error| E::regions(what, error)))
         } else {
             let alloc = self.alloc;
             with alloc = alloc {
-                let mut slots = guard(CapVec::with_capacity(n), alloc);
+                let mut slots = guard(CapVec::with_capacity(n.min(INITIAL_ROWS)), alloc);
                 for _ in 0..n {
                     slots.0.push(self.rregion()?);
                 }
-                RegionCol::lay(self.tys.view(), ty, arity, slots.0.as_slice(), alloc).map_err(|error| E::Regions { what, error })
+                self.accept(RegionCol::lay(&self.tys.view(), ty, arity, slots.0.as_slice(), alloc).map_err(|error| E::regions(what, error)))
             }
         }
     }
-    fn rregion(&mut self) -> Result<RRegion, E> {
-        Ok(match self.u8("a region's form")? {
+    fn rregion(&mut self) -> Option<RRegion> {
+        Some(match self.u8("a region's form")? {
             0 => RRegion::Static,
             1 => RRegion::Param(self.u32("a region's parameter")?),
             2 => RRegion::Late { binder: self.u32("a late region's binder")?, var: self.u32("a late region's variable")? },
-            byte => return Err(E::Byte { what: "a region's form", byte }),
+            byte => return self.fail_byte("a region's form", byte),
         })
     }
 
     #[inline(never)]
     fn fn_head<'n>(
         &mut self,
+        key: ItemKey,
+        effects: blaze_effects::ItemRow,
+        using_params: OwnedVec<'static, tc::UsingParam>,
         text: Option<&'n str>,
         keep_text: Option<&mut dyn FnMut(&str) -> &'n str>,
         verify_text: Option<&mut dyn FnMut(ItemKey, u32, Option<u32>, [u8; 32], &'n str) -> bool>,
-    ) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
-        let (key, head) = self.fn_head_core(text, keep_text, verify_text)?;
-        let preds = self.opt("a fn's where-clauses", |r| r.preds())?;
-        let static_ = self.opt("a static's mutability", |r| mutbl_of(r.u8("a static's mutability")?))?;
-        let misses = self.fn_head_misses(head.text.len())?;
-        Ok(self.box_head(Head::Fn { key, head, preds, static_, regions: None, misses }))
-    }
-
-    #[inline(never)]
-    fn fn_head_core<'n>(
-        &mut self,
-        text: Option<&'n str>,
-        keep_text: Option<&mut dyn FnMut(&str) -> &'n str>,
-        verify_text: Option<&mut dyn FnMut(ItemKey, u32, Option<u32>, [u8; 32], &'n str) -> bool>,
-    ) -> Result<(ItemKey, FnHead<'n>), E> {
-        let key = self.key("a fn's key")?;
+    ) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let mode = self.u8("a fn text's mode")?;
         let (text, text_prefix, text_inline) = match mode {
             0 | 1 => {
                 let prefix = mode == 1;
                 let want_len = self.u32("a fn text's length")?;
                 let want: [u8; 32] = self.array("a fn text's digest")?;
-                let text = text.ok_or(E::NoText)?;
+                let text = text.or_else(|| self.fail(E::NoText))?;
                 let text_prefix = prefix.then_some(want_len);
                 let ok = match verify_text {
                     Some(check) => check(key, want_len, text_prefix, want, text),
                     None => verify_fn_text(text, want_len, text_prefix, want),
                 };
                 if !ok {
-                    return Err(E::Text { key, want_len, got_len: text.len() });
+                    return self.fail(E::Text { key, want_len, got_len: text.len() });
                 }
                 (text, text_prefix, false)
             }
             2 => {
                 let len = usize::try_from(self.u32("a synthetic fn text's length")?)
-                    .map_err(|_| E::Shape { what: "a synthetic fn's text length overflows usize" })?;
+                    .ok().or_else(|| self.fail(E::Shape { what: "a synthetic fn's text length overflows usize" }))?;
                 let raw = self.take(len, "a synthetic fn's text")?;
-                let s = core::str::from_utf8(raw).map_err(|_| E::Shape { what: "a synthetic fn's text is not UTF-8" })?;
+                let s = core::str::from_utf8(raw).ok().or_else(|| self.fail(E::Shape { what: "a synthetic fn's text is not UTF-8" }))?;
                 let kept = match keep_text {
                     Some(keep) => keep(s),
                     None => match text {
                         Some(given) if given == s => given,
-                        _ => return Err(E::NoText),
+                        None | Some(_) => return self.fail(E::NoText),
                     },
                 };
                 (kept, None, true)
             }
-            byte => return Err(E::Byte { what: "a fn text's mode", byte }),
+            byte => return self.fail_byte("a fn text's mode", byte),
         };
         let lib = self.lib("a fn's library key")?;
         let container = self.opt("a fn's container", |r| r.key("a fn's container"))?;
@@ -3729,13 +3941,17 @@ impl<'r> In<'r, '_, '_, '_> {
         let own = self.u32("a fn's own generics")?;
         let declared = self.u32("a fn's declared generics")?;
         let self_param = self.flag("a fn's `self` parameter")?;
-        let header = header_of(self.u8("a fn's header")?)?;
+        let header = self.tagged("a fn's header", "a fn header", tc::FnPtrHeader::from_bits)?;
         let inputs = self.own("a fn's inputs", |r| r.ty("a fn's input"))?;
+        let mut input_names = OwnedVec::with_capacity_in(inputs.len(), self.alloc);
+        for _ in &inputs {
+            input_names.push_in(self.opt("a fn's input name", |r| r.name("an input name"))?);
+        }
         let output = self.ty("a fn's output")?;
         let has_body = self.flag("a fn's body flag")?;
         let c_variadic = self.flag("a fn's C-variadic flag")?;
         let bits = u16::from_le_bytes(self.array("a fn's qualifiers")?);
-        let qualifiers = super::heads::FnQualifiers::from_bits(bits).ok_or(E::Shape { what: "a fn's qualifiers" })?;
+        let qualifiers = super::heads::FnQualifiers::from_bits(bits).or_else(|| self.fail(E::Shape { what: "a fn's qualifiers" }))?;
         let const_unstable = self.opt("a fn's `rustc_const_unstable`", |r| {
             r.unstable("a fn's `rustc_const_unstable` feature", "a fn's `rustc_const_unstable` `implied_by`")
         })?;
@@ -3743,111 +3959,122 @@ impl<'r> In<'r, '_, '_, '_> {
             r.name("a `rustc_allow_const_fn_unstable` feature name")
         })?;
         let cost_bits = u16::from_le_bytes(self.array("a fn's cost contract")?);
-        let cost = tc::CostContract::from_bits(cost_bits).ok_or(E::Shape { what: "a fn's cost contract" })?;
-        let effects = blaze_effects::ItemRow::from_bytes(self.array("a fn's declared effect row")?)
-            .ok_or(E::Shape { what: "a fn's declared effect row" })?;
+        let cost = tc::CostContract::from_bits(cost_bits).or_else(|| self.fail(E::Shape { what: "a fn's cost contract" }))?;
+        let open_effect_base = self.opt("an open effect row", |r| r.effect_bound("an open effect row's base"))?;
         let linear_type_params = u64::from_le_bytes(self.array("a fn's linear type parameters")?);
         let consumes_params = u64::from_le_bytes(self.array("a fn's consumed parameters")?);
         let param_views = self.own("a fn's parameter views", |r| {
             let idx = u16::from_le_bytes(r.array("a parameter view's index")?);
             let view = tc::FieldView::from_bytes(r.array("a parameter view's field masks")?);
-            Ok((idx, view))
+            Some((idx, view))
+        })?;
+        let mut previous = None;
+        let fn_ptr_effects = self.own("a fn's pointer effect bounds", |r| {
+            let idx = r.u32("a function-pointer input slot")?;
+            let Ok(slot) = usize::try_from(idx) else {
+                return r.fail(E::TooBig { what: "a function-pointer input slot" });
+            };
+            if previous.is_some_and(|prev| prev >= idx)
+                || !inputs.as_slice().get(slot).is_some_and(|&ty| matches!(r.tys.view().node(ty), Ok(PNode::FnPtr(..))))
+            {
+                return r.fail(E::Shape { what: "a function-pointer input slot" });
+            }
+            previous = Some(idx);
+            Some((idx, r.effect_bound("a function-pointer effect bound")?))
         })?;
         let effect_type_params = self.own("a fn's type-parameter effect bounds", |r| {
             let idx = r.u32("an effect-bounded type parameter's index")?;
             let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
-                .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
-            Ok((idx, row))
+                .or_else(|| r.fail(E::Shape { what: "a type parameter's declared effect row" }))?;
+            Some((idx, row))
         })?;
         let legacy_const_generics = self.own("a fn's legacy const generic positions", |r| r.u32("a legacy const generic position"))?;
-        let using_params = self.own("a fn's `using` capability parameters", |r| {
-            let name = r.name("a `using` parameter's name")?;
-            let mutbl = mutbl_of(r.u8("a `using` parameter's mutability")?)?;
-            let param_index = r.u32("a `using` parameter's index")?;
-            Ok(tc::UsingParam { name, mutbl, param_index })
-        })?;
         let explicit_empty_using = self.flag("a fn's explicit empty `using {}` flag")?;
         let return_regions = self.own("a fn's return region annotations", |r| r.name("a return region name"))?;
         let param_regions = self.own("a fn's parameter region annotations", |r| {
             let idx = r.u32("a parameter region's index")?;
             let reg = r.name("a parameter region's name")?;
-            Ok((idx, reg))
+            Some((idx, reg))
         })?;
         let module = self.lib("a fn's module")?;
         let (params, consts, bounds, self_) = self.scope_own()?;
         let self_assoc = self.named_tys_own("a fn's `Self` associated types")?;
-        Ok((
-            key,
-            FnHead {
-                lib,
-                text,
-                text_prefix,
-                text_inline,
-                container,
-                parent,
-                own,
-                declared,
-                self_param,
-                header,
-                c_variadic,
-                qualifiers,
-                const_unstable,
-                allow_const_fn_unstable,
-                cost,
-                effects,
-                linear_type_params,
-                consumes_params,
-                param_views,
-                effect_type_params,
-                legacy_const_generics,
-                inputs,
-                output,
-                using_params,
-                explicit_empty_using,
-                return_regions,
-                param_regions,
-                has_body,
-                module,
-                params,
-                consts,
-                bounds,
-                self_,
-                self_assoc,
-            },
-        ))
+        let preds = self.opt("a fn's where-clauses", |r| r.preds())?;
+        let static_ = self.opt("a static's mutability", |r| r.tagged("a static's mutability", "a mutability", mutbl_of))?;
+        let misses = self.fn_head_misses(text.len())?;
+        let head = FnHead {
+            lib,
+            text,
+            text_prefix,
+            text_inline,
+            container,
+            parent,
+            own,
+            declared,
+            self_param,
+            header,
+            c_variadic,
+            qualifiers,
+            const_unstable,
+            allow_const_fn_unstable,
+            cost,
+            effects,
+            open_effect_base,
+            linear_type_params,
+            consumes_params,
+            param_views,
+            fn_ptr_effects,
+            effect_type_params,
+            legacy_const_generics,
+            inputs,
+            input_names,
+            output,
+            using_params,
+            explicit_empty_using,
+            return_regions,
+            param_regions,
+            has_body,
+            module,
+            params,
+            consts,
+            bounds,
+            self_,
+            self_assoc,
+        };
+        Some(self.box_head(Head::Fn { key, head, preds, static_, regions: None, misses }))
     }
 
     #[inline(never)]
-    fn fn_head_misses(&mut self, text_len: usize) -> Result<Vec<HeadMiss, Mem>, E> {
+    fn fn_head_misses(&mut self, text_len: usize) -> Option<OwnedVec<'static, HeadMiss>> {
         self.own("a fn's signature misses", |r| {
             let at = blaze_surface::Range::new(r.u32("a signature miss's start")?, r.u32("a signature miss's end")?);
             if at.start > at.end || usize::try_from(at.end).map_or(true, |end| end > text_len) {
-                return Err(E::Shape { what: "a signature miss's range is not within the fn's text" });
+                return r.fail(E::Shape { what: "a signature miss's range is not within the fn's text" });
             }
             let n = r.count("a signature miss's words")?;
-            let words = core::str::from_utf8(r.take(n, "a signature miss's words")?).map_err(|_| E::Shape { what: "a signature miss's words are not UTF-8" })?;
+            let words = core::str::from_utf8(r.take(n, "a signature miss's words")?).ok().or_else(|| r.fail(E::Shape { what: "a signature miss's words are not UTF-8" }))?;
             let words = words.into();
             let of = match r.u8("a signature miss's kind")? {
                 0 => MissOf::Type,
                 1 => MissOf::Trait,
                 2 => MissOf::ViewField,
-                _ => return Err(E::Shape { what: "a signature miss of no known kind" }),
+                _invalid => return r.fail(E::Shape { what: "a signature miss of no known kind" }),
             };
-            Ok(HeadMiss { at, words, of })
+            Some(HeadMiss { at, words, of })
         })
     }
 
     #[inline(never)]
-    fn adt<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn adt<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.lib("an ADT's key")?;
         let kind = match self.u8("an ADT's kind")? {
             0 => tc::AdtKind::Struct,
             1 => tc::AdtKind::Enum,
             2 => tc::AdtKind::Union,
-            byte => return Err(E::Byte { what: "an ADT's kind", byte }),
+            byte => return self.fail_byte("an ADT's kind", byte),
         };
         let generics = self.u32("an ADT's generics")?;
-        // Both lists' types are the row's (inferred from it below), never named here.
+        let mut variant_non_exhaustive = OwnedVec::new_in(self.alloc);
         let variants = self.own("an ADT's variants", |r| {
             let key = r.key("a variant's key")?;
             let name = r.name("a variant's name")?;
@@ -3855,16 +4082,22 @@ impl<'r> In<'r, '_, '_, '_> {
                 0 => tc::CtorKind::Braces,
                 1 => tc::CtorKind::Tuple,
                 2 => tc::CtorKind::Unit,
-                byte => return Err(E::Byte { what: "a variant's constructor kind", byte }),
+                byte => return r.fail_byte("a variant's constructor kind", byte),
             };
+            let is_cold = r.flag("a variant's cold marker")?;
+            let marked = r.flag("a variant's non-exhaustive marker")?;
+            if marked && kind != tc::AdtKind::Enum {
+                return r.fail(E::Shape { what: "a non-enum has a non-exhaustive variant" });
+            }
+            variant_non_exhaustive.push_in(marked);
             let start = r.u32("a variant's first field")?;
             let len = r.u32("a variant's field count")?;
-            Ok(tc::Variant { key, name, ctor, fields: List { start, len } })
+            Some(tc::Variant { key, name, ctor, is_cold, fields: List { start, len } })
         })?;
-        let fields = self.own("an ADT's fields", |r| Ok(tc::Field { name: r.name("a field's name")?, ty: r.ty("a field's type")? }))?;
+        let fields = self.own("an ADT's fields", |r| Some(tc::Field { name: r.name("a field's name")?, ty: r.ty("a field's type")? }))?;
         let field_vis = self.own("an ADT's field visibilities", |r| {
             let byte = r.u8("an ADT's field visibility")?;
-            MemberVis::of_byte(byte).ok_or(E::Byte { what: "an ADT's field visibility", byte })
+            MemberVis::of_byte(byte).or_else(|| r.fail_byte("an ADT's field visibility", byte))
         })?;
         let repr = self.repr()?;
         let valid = blaze_build::layout::ValidRange {
@@ -3881,8 +4114,9 @@ impl<'r> In<'r, '_, '_, '_> {
         let immovable = self.flag("an ADT's `#[blaze::immovable]` mark")?;
         let reflect = self.flag("an ADT's `#[blaze::reflect]` mark")?;
         let soa = self.flag("an ADT's `#[blaze::soa]` mark")?;
+        let non_exhaustive = self.flag("an ADT's `#[non_exhaustive]` mark")?;
         let linear_byte = self.u8("an ADT's linearity marks")?;
-        let linear = super::heads::LinearMarks::from_byte(linear_byte).ok_or(E::Byte { what: "an ADT's linearity marks", byte: linear_byte })?;
+        let linear = super::heads::LinearMarks::from_byte(linear_byte).or_else(|| self.fail(E::Byte { what: "an ADT's linearity marks", byte: linear_byte }))?;
         let marks = self.coherence_marks()?;
         let always_sized = self.flag("an ADT's syntactic always-sized flag")?;
         let lifetimes = self.u32("an ADT's declared lifetime arity")?;
@@ -3892,9 +4126,11 @@ impl<'r> In<'r, '_, '_, '_> {
             for _ in &fields {
                 if self.flag("a field's region row is present")? {
                     let len = self.count("a field's region count")?;
-                    let end = field_region_list.len().checked_add(len).ok_or(E::TooBig { what: "an ADT's field regions" })?;
-                    u32::try_from(end).map_err(|_| E::TooBig { what: "an ADT's field regions" })?;
-                    field_region_at.push((field_region_list.len() as u32, len as u32));
+                    let too_big = || E::TooBig { what: "an ADT's field regions" };
+                    let start = self.accept(u32::try_from(field_region_list.len()).map_err(|_| too_big()))?;
+                    let count = self.accept(u32::try_from(len).map_err(|_| too_big()))?;
+                    start.checked_add(count).or_else(|| self.fail(too_big()))?;
+                    field_region_at.push((start, count));
                     for _ in 0..len {
                         field_region_list.push(self.field_region(lifetimes, generics)?);
                     }
@@ -3904,7 +4140,7 @@ impl<'r> In<'r, '_, '_, '_> {
             }
             (field_region_at, field_region_list)
         };
-        let discrs = self.own("an enum's discriminants", |r| Ok(i128::from_le_bytes(r.array("a discriminant")?)))?;
+        let discrs = self.own("an enum's discriminants", |r| Some(i128::from_le_bytes(r.array("a discriminant")?)))?;
         let defaults = self.defaults()?;
         let const_params = self.const_params_own()?;
         let field_defaults = self.own("an ADT's field defaults", |r| r.opt("a field default", |r| r.key("a field default's key")))?;
@@ -3915,52 +4151,48 @@ impl<'r> In<'r, '_, '_, '_> {
                     0 => Variance::Co,
                     1 => Variance::Contra,
                     2 => Variance::In,
-                    byte => return Err(E::Byte { what: "a variance", byte }),
+                    byte => return r.fail_byte("a variance", byte),
                 };
-                Ok(LifeVariance { variance, computed: r.flag("a variance's computed flag")? })
+                Some(LifeVariance { variance, computed: r.flag("a variance's computed flag")? })
             })?;
-            let bounds = r.own("an ADT's lifetime bounds", |r| Ok((r.region()?, r.region()?)))?;
+            let bounds = r.own("an ADT's lifetime bounds", |r| Some((r.region()?, r.region()?)))?;
             let fields = r.own("an ADT's field regions", |r| r.region())?;
             let field_ends = r.own("an ADT's field region ends", |r| r.u32("a field region end"))?;
-            Ok(AdtLife { lifetimes, variances, bounds, fields, field_ends })
+            Some(AdtLife { lifetimes, variances, bounds, fields, field_ends })
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, linear, marks, always_sized, lifetimes, field_regions };
+        let field_index = AdtRow::index_fields(&fields, self.alloc);
+        let row = AdtRow { kind, generics, variants, variant_non_exhaustive, fields, field_index, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks, always_sized, lifetimes, field_regions };
+        self.accept(row.validate_variant_keys(checker_of(key), self.scratch_alloc).map_err(|what| E::Shape { what }))?;
         if row.field_vis.len() != row.fields.len() {
-            return Err(E::Shape { what: "an ADT's field visibilities are not one per field" });
-        }
-        for v in &row.variants {
-            let end = v.fields.start.checked_add(v.fields.len);
-            if end.and_then(|e| usize::try_from(e).ok()).is_none_or(|e| e > row.fields.len()) {
-                return Err(E::Shape { what: "a variant's fields run past the ADT's" });
-            }
+            return self.fail(E::Shape { what: "an ADT's field visibilities are not one per field" });
         }
         if !field_defaults.is_empty() && field_defaults.len() != row.fields.len() {
-            return Err(E::Shape { what: "an ADT's field defaults are not one per field" });
+            return self.fail(E::Shape { what: "an ADT's field defaults are not one per field" });
         }
-        Ok(self.box_head(Head::Adt { key, row, defaults, const_params, field_defaults, preds, life, fieldless, regions: None }))
+        Some(self.box_head(Head::Adt { key, row, defaults, const_params, field_defaults, preds, life, fieldless, regions: None }))
     }
 
-    fn repr(&mut self) -> Result<ReprAttrs, E> {
+    fn repr(&mut self) -> Option<ReprAttrs> {
         let bits = self.u8("an ADT's repr flags")?;
         if bits & !0x1f != 0 {
-            return Err(E::Byte { what: "an ADT's repr flags", byte: bits });
+            return self.fail(E::Byte { what: "an ADT's repr flags", byte: bits });
         }
         let int = match self.u8("an ADT's integer repr")? {
             0 => None,
-            1 => Some(IntRepr::Signed(int_of(self.u8("an integer repr")?)?)),
-            2 => Some(IntRepr::Unsigned(uint_of(self.u8("an integer repr")?)?)),
-            byte => return Err(E::Byte { what: "an ADT's integer repr", byte }),
+            1 => Some(IntRepr::Signed(self.tagged("an integer repr", "an integer type", int_of)?)),
+            2 => Some(IntRepr::Unsigned(self.tagged("an integer repr", "an unsigned integer type", uint_of)?)),
+            byte => return self.fail_byte("an ADT's integer repr", byte),
         };
         let packed = self.opt("an ADT's `packed`", |r| r.u8("an ADT's `packed`"))?;
         let align = self.opt("an ADT's `align`", |r| r.u8("an ADT's `align`"))?;
         let wire_version = self.opt("an ADT's `wire` version", |r| {
             let lo = r.u8("an ADT's `wire` version lo")?;
             let hi = r.u8("an ADT's `wire` version hi")?;
-            Ok(u16::from_le_bytes([lo, hi]))
+            Some(u16::from_le_bytes([lo, hi]))
         })?;
-        Ok(ReprAttrs {
+        let repr = ReprAttrs {
             c: bits & 1 != 0,
             int,
             transparent: bits & 2 != 0,
@@ -3970,10 +4202,11 @@ impl<'r> In<'r, '_, '_, '_> {
             hide_niche: bits & 8 != 0,
             soa: bits & 16 != 0,
             wire_version,
-        })
+        };
+        self.accept(crate::front_words::check_repr(repr).map_err(|what| E::Shape { what }))
     }
 
-    fn member(&mut self) -> Result<MemberFacts, E> {
+    fn member(&mut self) -> Option<MemberFacts> {
         let name = self.name("a member's name")?;
         let shape = match self.u8("a member's shape")? {
             0 => MemberShape::Const,
@@ -3989,12 +4222,12 @@ impl<'r> In<'r, '_, '_, '_> {
                     6 => Receiver::Arc,
                     7 => Receiver::PinOfPointer,
                     8 => Receiver::Other,
-                    byte => return Err(E::Byte { what: "a member fn's receiver", byte }),
+                    byte => return self.fail_byte("a member fn's receiver", byte),
                 };
                 let own_non_lifetime_params = self.u32("a member fn's parameters")?;
                 let bits = self.u8("a member fn's flags")?;
                 if bits & !0x0f != 0 {
-                    return Err(E::Byte { what: "a member fn's flags", byte: bits });
+                    return self.fail(E::Byte { what: "a member fn's flags", byte: bits });
                 }
                 MemberShape::Fn(FnFacts {
                     receiver,
@@ -4008,39 +4241,39 @@ impl<'r> In<'r, '_, '_, '_> {
             3 => MemberShape::Unread(match self.u8("a member's unread form")? {
                 0 => Unread::TypedReceiver,
                 1 => Unread::SignatureType,
-                byte => return Err(E::Byte { what: "a member's unread form", byte }),
+                byte => return self.fail_byte("a member's unread form", byte),
             }),
-            byte => return Err(E::Byte { what: "a member's shape", byte }),
+            byte => return self.fail_byte("a member's shape", byte),
         };
-        Ok(MemberFacts { name, shape })
+        Some(MemberFacts { name, shape })
     }
 
-    fn super_lifetime(&mut self) -> Result<SuperLifetime, E> {
+    fn super_lifetime(&mut self) -> Option<SuperLifetime> {
         match self.u8("a supertrait lifetime argument's kind")? {
-            0 => Ok(SuperLifetime::Static),
-            1 => Ok(SuperLifetime::Param(self.u32("a supertrait lifetime parameter")?)),
-            2 => Ok(SuperLifetime::Other),
-            byte => Err(E::Byte { what: "a supertrait lifetime argument's kind", byte }),
+            0 => Some(SuperLifetime::Static),
+            1 => Some(SuperLifetime::Param(self.u32("a supertrait lifetime parameter")?)),
+            2 => Some(SuperLifetime::Other),
+            byte => self.fail_byte("a supertrait lifetime argument's kind", byte),
         }
     }
-    fn super_lifetimes(&mut self) -> Result<SuperLifetimes, E> {
+    fn super_lifetimes(&mut self) -> Option<SuperLifetimes> {
         let edges = self.own("a trait's supertrait lifetime edges", |r| {
             let k = r.lib("a supertrait's key")?;
             let start = r.u32("a supertrait's lifetime args start")?;
             let end = r.u32("a supertrait's lifetime args end")?;
-            Ok((k, start, end))
+            Some((k, start, end))
         })?;
         let args = self.own("a trait's supertrait lifetime arguments", |r| r.super_lifetime())?;
         let alias_outlives = self.own("a trait's alias outlives lifetimes", |r| r.super_lifetime())?;
         for &(_, start, end) in edges.iter() {
             if start > end || usize::try_from(end).map_or(true, |e| e > args.len()) {
-                return Err(E::Shape { what: "a supertrait's lifetime argument range is past its arguments" });
+                return self.fail(E::Shape { what: "a supertrait's lifetime argument range is past its arguments" });
             }
         }
-        Ok(SuperLifetimes { edges, args, alias_outlives })
+        Some(SuperLifetimes { edges, args, alias_outlives })
     }
     #[inline(never)]
-    fn trait_<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn trait_<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.lib("a trait's key")?;
         let generics = self.u32("a trait's generics")?;
         let defaults = self.own("parameter defaults", |r| r.opt("a parameter default", |r| r.ty("a parameter default")))?;
@@ -4051,8 +4284,8 @@ impl<'r> In<'r, '_, '_, '_> {
         let effect_type_params = self.own("a trait's type-parameter effect bounds", |r| {
             let idx = r.u32("an effect-bounded type parameter's index")?;
             let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
-                .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
-            Ok((idx, row))
+                .or_else(|| r.fail(E::Shape { what: "a type parameter's declared effect row" }))?;
+            Some((idx, row))
         })?;
         let marks = self.coherence_marks()?;
         let all_self_defaults = self.flag("a trait's parameters all default to Self")?;
@@ -4060,7 +4293,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let self_outlives_params = self.own("a trait's `Self` outlives lifetime parameters", |r| r.u32("a trait's `Self` outlives lifetime parameter"))?;
         let head = TraitHead { generics, defaults, assoc, fns, flags, linear_type_params, effect_type_params, members, marks, all_self_defaults, self_outlives_params };
         if head.all_self_defaults != super::heads::all_self_defaults(&head.defaults, self.tys.view()) {
-            return Err(E::Shape { what: "a trait's Self-default flag disagrees with its parameter defaults" });
+            return self.fail(E::Shape { what: "a trait's Self-default flag disagrees with its parameter defaults" });
         }
         let extra = self.opt("a trait's members part", |r| {
             let supertraits = r.own("a trait's supertrait clauses", |r| r.clause())?;
@@ -4068,37 +4301,37 @@ impl<'r> In<'r, '_, '_, '_> {
                 let name = r.name("an associated type's name")?;
                 let item = r.key("an associated type's key")?;
                 let default = r.opt("an associated type's default", |r| r.ty("an associated type's default"))?;
-                Ok(tc::AssocTyDef { name, item, default })
+                Some(tc::AssocTyDef { name, item, default })
             })?;
             let consts = r.named_keys_own("a trait's associated constants")?;
-            Ok(TraitExtra { supertraits, assoc, consts })
+            Some(TraitExtra { supertraits, assoc, consts })
         })?;
-        let supers = self.own("a trait's supertraits", |r| Ok((r.lib("a supertrait")?, r.list("a supertrait's arguments")?)))?;
+        let supers = self.own("a trait's supertraits", |r| Some((r.lib("a supertrait")?, r.list("a supertrait's arguments")?)))?;
         let super_lifetimes = self.opt("a trait's supertrait lifetimes", |r| r.super_lifetimes())?;
         let const_params = self.const_params_own()?;
         let preds = self.opt("a trait's where-clauses", |r| r.preds())?;
-        let mut assoc_side = Vec::with_capacity_in(head.assoc.len(), self.alloc);
+        let mut assoc_side = OwnedVec::with_capacity_in(head.assoc.len(), self.alloc);
         for &name in &head.assoc {
             let generics = self.opt("an associated type's parameter count", |r| r.u32("an associated type's parameter count"))?;
             let where_ = self.opt("an associated type's outlives clauses", |r| {
                 let n = r.count("an associated type's outlives clauses")?;
                 let mut clauses = [Outlives { subject: Outlived::SelfTy, lifetime: Name(0) }; super::gat::MOST_OUTLIVES];
-                let Some(kept) = clauses.get_mut(..n) else { return Err(E::Shape { what: "more outlives clauses than an associated type keeps" }) };
+                let Some(kept) = clauses.get_mut(..n) else { return r.fail(E::Shape { what: "more outlives clauses than an associated type keeps" }) };
                 for c in kept.iter_mut() {
                     let subject = match r.u8("an outlives clause's subject")? {
                         0 => Outlived::SelfTy,
                         1 => Outlived::Type(r.name("an outlives clause's type")?),
                         2 => Outlived::Lifetime(r.name("an outlives clause's lifetime")?),
-                        byte => return Err(E::Byte { what: "an outlives clause's subject", byte }),
+                        byte => return r.fail_byte("an outlives clause's subject", byte),
                     };
                     *c = Outlives { subject, lifetime: r.name("an outlives clause's bound")? };
                 }
-                Ok(AssocWhere::of(&clauses[..n]))
+                Some(AssocWhere::of(kept))
             })?;
             let consts = self.opt("an associated type's const parameters", |r| r.const_params_own())?;
             let bounds = self.opt("an associated type's item bounds", |r| r.preds())?;
             if bounds.is_some() && !extra.as_ref().is_some_and(|x| x.assoc.iter().any(|a| a.name == name)) {
-                return Err(E::Shape { what: "an associated type's item bounds with no row in the trait's members part" });
+                return self.fail(E::Shape { what: "an associated type's item bounds with no row in the trait's members part" });
             }
             let regions = match self.u8("an associated type's regions")? {
                 0 => AssocRegions::None,
@@ -4106,23 +4339,23 @@ impl<'r> In<'r, '_, '_, '_> {
                 2 => {
                     let byte = self.u8("an associated type's unlaid kind")?;
                     let detail = self.array::<{ Unlaid::DETAIL }>("an associated type's unlaid detail")?;
-                    let u = Unlaid::of_bytes(byte, detail).ok_or(E::Byte { what: "an associated type's unlaid kind", byte })?;
+                    let u = Unlaid::of_bytes(byte, detail).or_else(|| self.fail_byte("an associated type's unlaid kind", byte))?;
                     AssocRegions::Unlaid(u)
                 }
                 3 => AssocRegions::HeadRefused,
-                byte => return Err(E::Byte { what: "an associated type's regions", byte }),
+                byte => return self.fail_byte("an associated type's regions", byte),
             };
             if !matches!(regions, AssocRegions::None) && !extra.as_ref().is_some_and(|x| x.assoc.iter().any(|a| a.name == name)) {
-                return Err(E::Shape { what: "an associated type's regions with no row in the trait's members part" });
+                return self.fail(E::Shape { what: "an associated type's regions with no row in the trait's members part" });
             }
-            assoc_side.push(AssocSide { name, generics, where_, consts, bounds, regions });
+            assoc_side.push_in(AssocSide { name, generics, where_, consts, bounds, regions });
         }
         let life = self.container_life()?;
-        Ok(self.box_head(Head::Trait { key, head, extra, supers, super_lifetimes, const_params, preds, assoc_side, life, regions: None }))
+        Some(self.box_head(Head::Trait { key, head, extra, supers, super_lifetimes, const_params, preds, assoc_side, life, regions: None }))
     }
 
     #[inline(never)]
-    fn impl_<'n>(&mut self) -> Result<blaze_own::Box<Head<'n>, Mem>, E> {
+    fn impl_<'n>(&mut self) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let key = self.key("an impl's key")?;
         let generics = self.u32("an impl's generics")?;
         let self_ty = self.ty("an impl's self type")?;
@@ -4136,36 +4369,36 @@ impl<'r> In<'r, '_, '_, '_> {
         }
         let trait_args = match trait_ {
             None if n == 0 => tc::ArgsAfterSelf::NONE,
-            None => return Err(E::Shape { what: "an inherent impl with trait arguments" }),
+            None => return self.fail(E::Shape { what: "an inherent impl with trait arguments" }),
             Some(_) => {
                 // The trait reference's whole list, `Self` first, split as the lowering does.
-                let with_self = self.tys.intern_list_shared(self.scratch.as_slice()).map_err(E::Table)?;
+                let with_self = self.accept(self.tys.intern_list_shared(self.scratch.as_slice()).map_err(E::table))?;
                 tc::ArgsAfterSelf::split(self.tys.view(), with_self, self_ty)
-                    .map_err(|_| E::Shape { what: "an impl's trait arguments do not follow its self type" })?
+                    .ok().or_else(|| self.fail(E::Shape { what: "an impl's trait arguments do not follow its self type" }))?
             }
         };
         let assoc = self.named_tys_own("an impl's associated types")?;
         let fns = self.named_keys_own("an impl's fns")?;
         let fn_self = self.own("an impl's fn `self` flags", |r| match r.u8("an impl's fn `self` flag")? {
-            0 => Ok(false),
-            1 => Ok(true),
-            byte => Err(E::Byte { what: "an impl's fn `self` flag", byte }),
+            0 => Some(false),
+            1 => Some(true),
+            byte => r.fail_byte("an impl's fn `self` flag", byte),
         })?;
         let fn_vis = self.own("an impl's fn visibilities", |r| {
             let byte = r.u8("an impl's fn visibility")?;
-            MemberVis::of_byte(byte).ok_or(E::Byte { what: "an impl's fn visibility", byte })
+            MemberVis::of_byte(byte).or_else(|| r.fail_byte("an impl's fn visibility", byte))
         })?;
         let unstable = self.own("an impl's unstable members", |r| {
             let name = r.name("an unstable member's name")?;
             let u = r.unstable("an unstable member's feature", "an unstable member's `implied_by`")?;
-            Ok((name, u))
+            Some((name, u))
         })?;
         let consts = self.named_keys_own("an impl's constants")?;
         let polarity = match self.u8("an impl's polarity")? {
             0 => tc::ImplPolarity::Positive,
             1 => tc::ImplPolarity::Negative,
             2 => tc::ImplPolarity::Reservation,
-            byte => return Err(E::Byte { what: "an impl's polarity", byte }),
+            byte => return self.fail_byte("an impl's polarity", byte),
         };
         let preds = self.opt("an impl's where-clauses", |r| r.preds())?;
         let frame = self.opt("an impl's members' frame", |r| {
@@ -4179,43 +4412,41 @@ impl<'r> In<'r, '_, '_, '_> {
             let effect_type_params = r.own("a frame's type-parameter effect bounds", |r| {
                 let idx = r.u32("an effect-bounded type parameter's index")?;
                 let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
-                    .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
-                Ok((idx, row))
+                    .or_else(|| r.fail(E::Shape { what: "a type parameter's declared effect row" }))?;
+                Some((idx, row))
             })?;
             let (params, consts, bounds, self_) = r.scope_own()?;
-            Ok(MemberFrame { module, generics, is_const, const_unstable, linear_type_params, effect_type_params, params, consts, bounds, self_ })
+            Some(MemberFrame { module, generics, is_const, const_unstable, linear_type_params, effect_type_params, params, consts, bounds, self_ })
         })?;
         let head = ImplHead { generics, self_ty, trait_, trait_args, assoc, fns, fn_self, fn_vis, unstable, consts, polarity };
         if head.fn_self.len() != head.fns.len() {
-            return Err(E::Shape { what: "an impl's fn `self` flags are not one per fn" });
+            return self.fail(E::Shape { what: "an impl's fn `self` flags are not one per fn" });
         }
         if head.fn_vis.len() != head.fns.len() {
-            return Err(E::Shape { what: "an impl's fn visibilities are not one per fn" });
+            return self.fail(E::Shape { what: "an impl's fn visibilities are not one per fn" });
         }
         let life = self.container_life()?;
-        Ok(self.box_head(Head::Impl { key, head, preds, frame, life, regions: None }))
+        Some(self.box_head(Head::Impl { key, head, preds, frame, life, regions: None }))
     }
 }
 
-fn int_of(b: u8) -> Result<IntTy, E> {
-    IntTy::of_code(u32::from(b)).ok_or(E::Byte { what: "an integer type", byte: b })
+#[inline(always)]
+fn int_of(b: u8) -> Option<IntTy> {
+    IntTy::of_code(u32::from(b))
 }
 
-fn uint_of(b: u8) -> Result<UintTy, E> {
-    UintTy::of_code(u32::from(b)).ok_or(E::Byte { what: "an unsigned integer type", byte: b })
+#[inline(always)]
+fn uint_of(b: u8) -> Option<UintTy> {
+    UintTy::of_code(u32::from(b))
 }
 
-fn mutbl_of(b: u8) -> Result<tc::Mutbl, E> {
+#[inline(always)]
+fn mutbl_of(b: u8) -> Option<tc::Mutbl> {
     match b {
-        0 => Ok(tc::Mutbl::Not),
-        1 => Ok(tc::Mutbl::Mut),
-        byte => Err(E::Byte { what: "a mutability", byte }),
+        0 => Some(tc::Mutbl::Not),
+        1 => Some(tc::Mutbl::Mut),
+        2..=255 => None,
     }
-}
-
-/// The inverse of `FnPtrHeader::bits` (its one home, blaze-solve term.rs).
-fn header_of(b: u8) -> Result<tc::FnPtrHeader, E> {
-    tc::FnPtrHeader::from_bits(b).ok_or(E::Byte { what: "a fn header", byte: b })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4227,12 +4458,12 @@ fn header_of(b: u8) -> Result<tc::FnPtrHeader, E> {
 /// text is compared by its bytes. Across two tables, compare the encodings instead (they are
 /// canonical).
 pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'static str> {
-    macro_rules! need {
-        ($c:expr, $what:literal) => {
-            if !$c {
-                return Some($what);
-            }
-        };
+    same_parts(a, b, tys).err()
+}
+
+fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(), &'static str> {
+    fn require(cond: bool, what: &'static str) -> Result<(), &'static str> {
+        if cond { Ok(()) } else { Err(what) }
     }
     let l = |x: List, y: List| matches!((tys.list(x), tys.list(y)), (Ok(p), Ok(q)) if p == q);
     let clauses = |x: &[PClause], y: &[PClause]| {
@@ -4251,91 +4482,98 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     PClause::ForFields { container: c2, trait_: t2, args: a2 },
                 ) => c1 == c2 && t1 == t2 && l(a1, a2),
                 (PClause::RowLacks { row: r1, field: f1 }, PClause::RowLacks { row: r2, field: f2 }) => r1 == r2 && f1 == f2,
-                _ => false,
+                (PClause::Trait { .. } | PClause::Projection { .. } | PClause::Const { .. }
+                | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                | PClause::ForFields { .. } | PClause::RowLacks { .. }, _) => false,
             })
     };
     let preds = |x: Option<&Preds>, y: Option<&Preds>| match (x, y) {
         (None, None) => true,
         (Some(p), Some(q)) => clauses(&p.clauses, &q.clauses) && p.conds.iter().map(|c| c.0).eq(q.conds.iter().map(|c| c.0)),
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     };
     let lib_lists = |x: &[(LibKey, List)], y: &[(LibKey, List)]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.0 == q.0 && l(p.1, q.1));
     match (a, b) {
         (HeadRef::Fn { key: k1, head: h1, preds: p1, static_: s1, regions: g1, misses: m1 }, HeadRef::Fn { key: k2, head: h2, preds: p2, static_: s2, regions: g2, misses: m2 }) => {
-            need!(regions_same(g1, g2), "a fn's regions");
-            need!(m1 == m2, "a fn's signature misses");
-            need!(k1 == k2, "a fn's key");
-            need!(h1.lib == h2.lib, "a fn's library key");
-            need!(h1.text == h2.text, "a fn's text");
-            need!(h1.text_inline == h2.text_inline, "a fn's inline-text flag");
-            need!(h1.container == h2.container, "a fn's container");
-            need!((h1.parent, h1.own, h1.declared) == (h2.parent, h2.own, h2.declared), "a fn's generic counts");
-            need!(h1.self_param == h2.self_param, "a fn's `self` parameter");
-            need!(h1.header == h2.header, "a fn's header");
-            need!(h1.inputs[..] == h2.inputs[..], "a fn's inputs");
-            need!(h1.output == h2.output, "a fn's output");
-            need!(h1.has_body == h2.has_body, "a fn's body flag");
-            need!(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag");
-            need!(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding");
-            need!(h1.const_unstable == h2.const_unstable, "a fn's `rustc_const_unstable` attribute");
-            need!(h1.allow_const_fn_unstable[..] == h2.allow_const_fn_unstable[..], "a fn's `rustc_allow_const_fn_unstable` features");
-            need!(h1.cost == h2.cost, "a fn's cost contract");
-            need!(h1.effects == h2.effects, "a fn's declared effect row");
-            need!(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters");
-            need!(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters");
-            need!(h1.param_views[..] == h2.param_views[..], "a fn's parameter views");
-            need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds");
-            need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
-            need!(h1.using_params[..] == h2.using_params[..], "a fn's `using` capability parameters");
-            need!(h1.explicit_empty_using == h2.explicit_empty_using, "a fn's explicit empty `using {}` flag");
-            need!(h1.return_regions[..] == h2.return_regions[..], "a fn's return region annotations");
-            need!(h1.param_regions[..] == h2.param_regions[..], "a fn's parameter region annotations");
-            need!(h1.module == h2.module, "a fn's module");
-            need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
-            need!(h1.consts[..] == h2.consts[..], "a fn's const parameters");
-            need!(
+            require(regions_same(g1, g2), "a fn's regions")?;
+            require(m1 == m2, "a fn's signature misses")?;
+            require(k1 == k2, "a fn's key")?;
+            require(h1.lib == h2.lib, "a fn's library key")?;
+            require(h1.text == h2.text, "a fn's text")?;
+            require(h1.text_inline == h2.text_inline, "a fn's inline-text flag")?;
+            require(h1.container == h2.container, "a fn's container")?;
+            require((h1.parent, h1.own, h1.declared) == (h2.parent, h2.own, h2.declared), "a fn's generic counts")?;
+            require(h1.self_param == h2.self_param, "a fn's `self` parameter")?;
+            require(h1.header == h2.header, "a fn's header")?;
+            require(h1.inputs[..] == h2.inputs[..], "a fn's inputs")?;
+            require(h1.input_names.as_slice() == h2.input_names.as_slice(), "a fn's input names")?;
+            require(h1.output == h2.output, "a fn's output")?;
+            require(h1.has_body == h2.has_body, "a fn's body flag")?;
+            require(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag")?;
+            require(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding")?;
+            require(h1.const_unstable == h2.const_unstable, "a fn's `rustc_const_unstable` attribute")?;
+            require(h1.allow_const_fn_unstable[..] == h2.allow_const_fn_unstable[..], "a fn's `rustc_allow_const_fn_unstable` features")?;
+            require(h1.cost == h2.cost, "a fn's cost contract")?;
+            require(h1.effects == h2.effects, "a fn's declared effect row")?;
+            require(h1.open_effect_base == h2.open_effect_base, "a fn's open effect row")?;
+            require(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters")?;
+            require(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters")?;
+            require(h1.param_views[..] == h2.param_views[..], "a fn's parameter views")?;
+            require(h1.fn_ptr_effects.as_slice() == h2.fn_ptr_effects.as_slice(), "a fn's pointer effect bounds")?;
+            require(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds")?;
+            require(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions")?;
+            require(h1.using_params[..] == h2.using_params[..], "a fn's `using` capability parameters")?;
+            require(h1.explicit_empty_using == h2.explicit_empty_using, "a fn's explicit empty `using {}` flag")?;
+            require(h1.return_regions[..] == h2.return_regions[..], "a fn's return region annotations")?;
+            require(h1.param_regions[..] == h2.param_regions[..], "a fn's parameter region annotations")?;
+            require(h1.module == h2.module, "a fn's module")?;
+            require(h1.params[..] == h2.params[..], "a fn's parameters in scope")?;
+            require(h1.consts[..] == h2.consts[..], "a fn's const parameters")?;
+            require(
                 h1.bounds.len() == h2.bounds.len()
                     && h1.bounds.iter().zip(&h2.bounds).all(|(x, y)| x.param == y.param && x.trait_ == y.trait_ && l(x.args, y.args)),
                 "a fn's parameter bounds"
-            );
-            need!(self_same(h1.self_, h2.self_, &l), "a fn's `Self`");
-            need!(h1.self_assoc[..] == h2.self_assoc[..], "a fn's `Self` associated types");
-            need!(preds(p1, p2), "a fn's where-clauses");
-            need!(s1 == s2, "a static's mutability");
-            None
+            )?;
+            require(self_same(h1.self_, h2.self_, &l), "a fn's `Self`")?;
+            require(h1.self_assoc[..] == h2.self_assoc[..], "a fn's `Self` associated types")?;
+            require(preds(p1, p2), "a fn's where-clauses")?;
+            require(s1 == s2, "a static's mutability")?;
+            Ok(())
         }
         (
             HeadRef::Adt { key: k1, row: r1, defaults: d1, const_params: c1, field_defaults: f1, preds: p1, life: l1, fieldless: e1, regions: g1 },
             HeadRef::Adt { key: k2, row: r2, defaults: d2, const_params: c2, field_defaults: f2, preds: p2, life: l2, fieldless: e2, regions: g2 },
         ) => {
-            need!(regions_same(g1, g2), "an ADT's regions");
-            need!(e1 == e2, "a fieldless enum's variant count");
-            need!(f1 == f2, "an ADT's field defaults");
-            need!(k1 == k2, "an ADT's key");
-            need!(r1.kind == r2.kind && r1.generics == r2.generics, "an ADT's kind or generics");
-            need!(r1.variants[..] == r2.variants[..], "an ADT's variants");
-            need!(r1.fields[..] == r2.fields[..], "an ADT's fields");
-            need!(r1.field_vis[..] == r2.field_vis[..], "an ADT's field visibilities");
-            need!(r1.repr == r2.repr && r1.valid == r2.valid, "an ADT's repr");
-            need!(r1.args == r2.args, "an ADT's `#[blaze::args]` mark");
-            need!(r1.capability == r2.capability, "an ADT's `#[blaze::capability]` mark");
-            need!(r1.handle == r2.handle, "an ADT's `#[blaze::handle]` mark");
-            need!(r1.sans_io == r2.sans_io, "an ADT's `#![blaze::sans_io]` scope mark");
-            need!(r1.coarse_key == r2.coarse_key, "an ADT's `#[blaze::coarse_key]` mark");
-            need!(r1.pod == r2.pod, "an ADT's `#[blaze::pod]` mark");
-            need!(r1.zeroable == r2.zeroable, "an ADT's `#[blaze::zeroable]` mark");
-            need!(r1.immovable == r2.immovable, "an ADT's `#[blaze::immovable]` mark");
-            need!(r1.reflect == r2.reflect, "an ADT's `#[blaze::reflect]` mark");
-            need!(r1.soa == r2.soa, "an ADT's `#[blaze::soa]` mark");
-            need!(r1.linear == r2.linear, "an ADT's linearity marks");
-            need!(r1.marks == r2.marks, "an ADT's coherence marks");
-            need!(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity");
-            need!(r1.field_regions.at[..] == r2.field_regions.at[..] && r1.field_regions.list[..] == r2.field_regions.list[..], "an ADT's field region positions");
-            need!(r1.discrs[..] == r2.discrs[..], "an enum's discriminants");
-            need!(d1 == d2, "an ADT's parameter defaults");
-            need!(c1 == c2, "an ADT's const parameters");
-            need!(preds(p1, p2), "an ADT's where-clauses");
-            need!(
+            require(regions_same(g1, g2), "an ADT's regions")?;
+            require(e1 == e2, "a fieldless enum's variant count")?;
+            require(f1 == f2, "an ADT's field defaults")?;
+            require(k1 == k2, "an ADT's key")?;
+            require(r1.kind == r2.kind && r1.generics == r2.generics, "an ADT's kind or generics")?;
+            require(r1.variants[..] == r2.variants[..], "an ADT's variants")?;
+            require(r1.variant_non_exhaustive[..] == r2.variant_non_exhaustive[..], "an ADT's variant non-exhaustive markers")?;
+            require(r1.fields[..] == r2.fields[..], "an ADT's fields")?;
+            require(r1.field_vis[..] == r2.field_vis[..], "an ADT's field visibilities")?;
+            require(r1.repr == r2.repr && r1.valid == r2.valid, "an ADT's repr")?;
+            require(r1.args == r2.args, "an ADT's `#[blaze::args]` mark")?;
+            require(r1.capability == r2.capability, "an ADT's `#[blaze::capability]` mark")?;
+            require(r1.handle == r2.handle, "an ADT's `#[blaze::handle]` mark")?;
+            require(r1.sans_io == r2.sans_io, "an ADT's `#![blaze::sans_io]` scope mark")?;
+            require(r1.coarse_key == r2.coarse_key, "an ADT's `#[blaze::coarse_key]` mark")?;
+            require(r1.pod == r2.pod, "an ADT's `#[blaze::pod]` mark")?;
+            require(r1.zeroable == r2.zeroable, "an ADT's `#[blaze::zeroable]` mark")?;
+            require(r1.immovable == r2.immovable, "an ADT's `#[blaze::immovable]` mark")?;
+            require(r1.reflect == r2.reflect, "an ADT's `#[blaze::reflect]` mark")?;
+            require(r1.soa == r2.soa, "an ADT's `#[blaze::soa]` mark")?;
+            require(r1.non_exhaustive == r2.non_exhaustive, "an ADT's `#[non_exhaustive]` mark")?;
+            require(r1.linear == r2.linear, "an ADT's linearity marks")?;
+            require(r1.marks == r2.marks, "an ADT's coherence marks")?;
+            require(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity")?;
+            require(r1.field_regions.at[..] == r2.field_regions.at[..] && r1.field_regions.list[..] == r2.field_regions.list[..], "an ADT's field region positions")?;
+            require(r1.discrs[..] == r2.discrs[..], "an enum's discriminants")?;
+            require(d1 == d2, "an ADT's parameter defaults")?;
+            require(c1 == c2, "an ADT's const parameters")?;
+            require(preds(p1, p2), "an ADT's where-clauses")?;
+            require(
                 life_same(l1, l2, |x, y| {
                     x.lifetimes == y.lifetimes
                         && x.variances[..] == y.variances[..]
@@ -4344,68 +4582,68 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                         && x.field_ends[..] == y.field_ends[..]
                 }),
                 "an ADT's lifetime part"
-            );
-            None
+            )?;
+            Ok(())
         }
         (HeadRef::Ctor { key: k1, sig: s1, regions: g1 }, HeadRef::Ctor { key: k2, sig: s2, regions: g2 }) => {
-            need!(regions_same(g1, g2), "a constructor's regions");
-            need!(k1 == k2 && s1.adt == s2.adt && s1.generics == s2.generics, "a constructor's keys or generics");
-            need!(s1.inputs[..] == s2.inputs[..] && s1.output == s2.output, "a constructor's signature");
-            None
+            require(regions_same(g1, g2), "a constructor's regions")?;
+            require(k1 == k2 && s1.adt == s2.adt && s1.generics == s2.generics, "a constructor's keys or generics")?;
+            require(s1.inputs[..] == s2.inputs[..] && s1.output == s2.output, "a constructor's signature")?;
+            Ok(())
         }
         (
             HeadRef::Trait { key: k1, head: h1, extra: x1, supers: u1, super_lifetimes: sl1, const_params: c1, preds: p1, assoc_side: s1, life: l1, regions: g1 },
             HeadRef::Trait { key: k2, head: h2, extra: x2, supers: u2, super_lifetimes: sl2, const_params: c2, preds: p2, assoc_side: s2, life: l2, regions: g2 },
         ) => {
-            need!(regions_same(g1, g2), "a trait's regions");
-            need!(life_same(l1, l2, container_same), "a trait's lifetime part");
-            need!(h1.assoc.iter().all(|&n| s1.of(n) == s2.of(n)), "a trait's associated types' side rows");
+            require(regions_same(g1, g2), "a trait's regions")?;
+            require(life_same(l1, l2, container_same), "a trait's lifetime part")?;
+            require(h1.assoc.iter().all(|&n| s1.of(n) == s2.of(n)), "a trait's associated types' side rows")?;
             let item_of = |x: Option<&TraitExtra>, n: Name| x.and_then(|x| x.assoc.iter().find(|a| a.name == n)).map(|a| a.item);
-            need!(
+            require(
                 h1.assoc.iter().all(|&n| preds(s1.bounds(n, item_of(x1, n)), s2.bounds(n, item_of(x2, n)))),
                 "a trait's associated types' item bounds"
-            );
-            need!(
+            )?;
+            require(
                 h1.assoc.iter().all(|&n| match (s1.regions(n, item_of(x1, n)), s2.regions(n, item_of(x2, n))) {
                     (AssocRegionsRef::None, AssocRegionsRef::None) | (AssocRegionsRef::HeadRefused, AssocRegionsRef::HeadRefused) => true,
                     (AssocRegionsRef::Laid(a), AssocRegionsRef::Laid(b)) => regions_same(Some(a), Some(b)),
                     (AssocRegionsRef::Unlaid(a), AssocRegionsRef::Unlaid(b)) => a == b,
-                    _ => false,
+                    (AssocRegionsRef::None | AssocRegionsRef::HeadRefused | AssocRegionsRef::Laid(_) | AssocRegionsRef::Unlaid(_), _) => false,
                 }),
                 "a trait's associated types' regions"
-            );
-            need!(k1 == k2 && h1.generics == h2.generics, "a trait's key or generics");
-            need!(h1.defaults[..] == h2.defaults[..], "a trait's parameter defaults");
-            need!(h1.assoc[..] == h2.assoc[..], "a trait's associated types");
-            need!(h1.fns[..] == h2.fns[..], "a trait's fns");
-            need!(h1.flags == h2.flags, "a trait's flags");
-            need!(h1.linear_type_params == h2.linear_type_params, "a trait's linear type parameters");
-            need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a trait's type-parameter effect bounds");
-            need!(h1.marks == h2.marks, "a trait's coherence marks");
-            need!(h1.all_self_defaults == h2.all_self_defaults, "a trait's parameters all default to Self");
-            need!(h1.members[..] == h2.members[..], "a trait's member facts");
-            need!(h1.self_outlives_params[..] == h2.self_outlives_params[..], "a trait's `Self` outlives lifetime parameters");
-            need!(
+            )?;
+            require(k1 == k2 && h1.generics == h2.generics, "a trait's key or generics")?;
+            require(h1.defaults[..] == h2.defaults[..], "a trait's parameter defaults")?;
+            require(h1.assoc[..] == h2.assoc[..], "a trait's associated types")?;
+            require(h1.fns[..] == h2.fns[..], "a trait's fns")?;
+            require(h1.flags == h2.flags, "a trait's flags")?;
+            require(h1.linear_type_params == h2.linear_type_params, "a trait's linear type parameters")?;
+            require(h1.effect_type_params[..] == h2.effect_type_params[..], "a trait's type-parameter effect bounds")?;
+            require(h1.marks == h2.marks, "a trait's coherence marks")?;
+            require(h1.all_self_defaults == h2.all_self_defaults, "a trait's parameters all default to Self")?;
+            require(h1.members[..] == h2.members[..], "a trait's member facts")?;
+            require(h1.self_outlives_params[..] == h2.self_outlives_params[..], "a trait's `Self` outlives lifetime parameters")?;
+            require(
                 match (x1, x2) {
                     (None, None) => true,
                     (Some(x), Some(y)) => clauses(&x.supertraits, &y.supertraits) && x.assoc[..] == y.assoc[..] && x.consts[..] == y.consts[..],
-                    _ => false,
+                    (Some(_), None) | (None, Some(_)) => false,
                 },
                 "a trait's members part"
-            );
-            need!(lib_lists(u1, u2), "a trait's supertraits");
-            need!(sl1 == sl2, "a trait's supertrait lifetimes");
-            need!(c1 == c2, "a trait's const parameters");
-            need!(preds(p1, p2), "a trait's where-clauses");
-            None
+            )?;
+            require(lib_lists(u1, u2), "a trait's supertraits")?;
+            require(sl1 == sl2, "a trait's supertrait lifetimes")?;
+            require(c1 == c2, "a trait's const parameters")?;
+            require(preds(p1, p2), "a trait's where-clauses")?;
+            Ok(())
         }
         (
             HeadRef::Impl { key: k1, head: h1, preds: p1, frame: m1, life: l1, regions: g1 },
             HeadRef::Impl { key: k2, head: h2, preds: p2, frame: m2, life: l2, regions: g2 },
         ) => {
-            need!(regions_same(g1, g2), "an impl's regions");
-            need!(life_same(l1, l2, container_same), "an impl's lifetime part");
-            need!(
+            require(regions_same(g1, g2), "an impl's regions")?;
+            require(life_same(l1, l2, container_same), "an impl's lifetime part")?;
+            require(
                 match (m1, m2) {
                     (None, None) => true,
                     (Some(x), Some(y)) => {
@@ -4421,53 +4659,56 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                             && x.bounds.iter().zip(&y.bounds).all(|(a, b)| a.param == b.param && a.trait_ == b.trait_ && l(a.args, b.args))
                             && self_same(x.self_, y.self_, &l)
                     }
-                    _ => false,
+                    (Some(_), None) | (None, Some(_)) => false,
                 },
                 "an impl's members' frame"
-            );
-            need!(k1 == k2 && h1.generics == h2.generics, "an impl's key or generics");
-            need!(h1.self_ty == h2.self_ty, "an impl's self type");
-            need!(h1.trait_ == h2.trait_ && l(h1.trait_args.list(), h2.trait_args.list()), "an impl's trait");
-            need!(h1.assoc[..] == h2.assoc[..], "an impl's associated types");
-            need!(h1.fns[..] == h2.fns[..] && h1.fn_self[..] == h2.fn_self[..] && h1.fn_vis[..] == h2.fn_vis[..] && h1.unstable[..] == h2.unstable[..] && h1.consts[..] == h2.consts[..], "an impl's members");
-            need!(h1.polarity == h2.polarity, "an impl's polarity");
-            need!(preds(p1, p2), "an impl's where-clauses");
-            None
+            )?;
+            require(k1 == k2 && h1.generics == h2.generics, "an impl's key or generics")?;
+            require(h1.self_ty == h2.self_ty, "an impl's self type")?;
+            require(h1.trait_ == h2.trait_ && l(h1.trait_args.list(), h2.trait_args.list()), "an impl's trait")?;
+            require(h1.assoc[..] == h2.assoc[..], "an impl's associated types")?;
+            require(h1.fns[..] == h2.fns[..] && h1.fn_self[..] == h2.fn_self[..] && h1.fn_vis[..] == h2.fn_vis[..] && h1.unstable[..] == h2.unstable[..] && h1.consts[..] == h2.consts[..], "an impl's members")?;
+            require(h1.polarity == h2.polarity, "an impl's polarity")?;
+            require(preds(p1, p2), "an impl's where-clauses")?;
+            Ok(())
         }
         (
-            HeadRef::Alias { key: k1, generics: g1, ty: t1, defaults: d1, const_params: c1, slots: s1 },
-            HeadRef::Alias { key: k2, generics: g2, ty: t2, defaults: d2, const_params: c2, slots: s2 },
+            HeadRef::Alias { key: k1, generics: g1, ty: t1, defaults: d1, const_params: c1, slots: s1, bound: b1 },
+            HeadRef::Alias { key: k2, generics: g2, ty: t2, defaults: d2, const_params: c2, slots: s2, bound: b2 },
         ) => {
-            need!(k1 == k2 && g1 == g2 && t1 == t2, "an alias's head");
-            need!(d1 == d2 && c1 == c2, "an alias's defaults or const parameters");
-            need!(s1 == s2, "an alias's laid regions");
-            None
+            require(k1 == k2 && g1 == g2 && t1 == t2, "an alias's head")?;
+            require(d1 == d2 && c1 == c2, "an alias's defaults or const parameters")?;
+            require(s1 == s2, "an alias's laid regions")?;
+            require(b1 == b2, "an alias's pointer effect bound")?;
+            Ok(())
         }
         (HeadRef::TraitAlias { key: k1, head: h1 }, HeadRef::TraitAlias { key: k2, head: h2 }) => {
-            need!(k1 == k2 && h1.generics == h2.generics, "a trait alias's key or generics");
-            need!(clauses(&h1.clauses, &h2.clauses), "a trait alias's clauses");
-            need!(lib_lists(&h1.traits, &h2.traits), "a trait alias's traits");
-            need!(h1.super_lifetimes == h2.super_lifetimes, "a trait alias's supertrait lifetimes");
-            None
+            require(k1 == k2 && h1.generics == h2.generics, "a trait alias's key or generics")?;
+            require(clauses(&h1.clauses, &h2.clauses), "a trait alias's clauses")?;
+            require(lib_lists(&h1.traits, &h2.traits), "a trait alias's traits")?;
+            require(h1.super_lifetimes == h2.super_lifetimes, "a trait alias's supertrait lifetimes")?;
+            Ok(())
         }
         (
             HeadRef::Opaque { key: k1, fn_: f1, index: i1, preds: p1, regions: g1 },
             HeadRef::Opaque { key: k2, fn_: f2, index: i2, preds: p2, regions: g2 },
         ) => {
-            need!(regions_same(g1, g2), "an opaque type's regions");
-            need!(k1 == k2 && f1 == f2 && i1 == i2, "an opaque type's keys");
-            need!(preds(p1, p2), "an opaque type's bounds");
-            None
+            require(regions_same(g1, g2), "an opaque type's regions")?;
+            require(k1 == k2 && f1 == f2 && i1 == i2, "an opaque type's keys")?;
+            require(preds(p1, p2), "an opaque type's bounds")?;
+            Ok(())
         }
         (HeadRef::AliasRefused { key: k1, why: w1 }, HeadRef::AliasRefused { key: k2, why: w2 }) => {
-            need!(k1 == k2 && w1 == w2, "a refused alias's key and why");
-            None
+            require(k1 == k2 && w1 == w2, "a refused alias's key and why")?;
+            Ok(())
         }
         (HeadRef::FnRefused { key: k1, why: w1 }, HeadRef::FnRefused { key: k2, why: w2 }) => {
-            need!(k1 == k2 && w1.same(w2), "a refused fn's key and why");
-            None
+            require(k1 == k2 && w1.same(w2), "a refused fn's key and why")?;
+            Ok(())
         }
-        _ => Some("the head's kind"),
+        (HeadRef::Fn { .. } | HeadRef::FnRefused { .. } | HeadRef::Adt { .. } | HeadRef::Ctor { .. } | HeadRef::Trait { .. }
+            | HeadRef::Impl { .. } | HeadRef::Alias { .. } | HeadRef::AliasRefused { .. } | HeadRef::TraitAlias { .. }
+            | HeadRef::Opaque { .. }, _) => Err("the head's kind"),
     }
 }
 
@@ -4478,7 +4719,7 @@ fn life_same<T>(a: Option<Result<&T, LifeRefusal>>, b: Option<Result<&T, LifeRef
         (None, None) => true,
         (Some(Ok(x)), Some(Ok(y))) => eq(x, y),
         (Some(Err(x)), Some(Err(y))) => x == y,
-        _ => false,
+        (Some(_), None) | (None, Some(_)) | (Some(Ok(_)), Some(Err(_))) | (Some(Err(_)), Some(Ok(_))) => false,
     }
 }
 
@@ -4492,7 +4733,7 @@ fn regions_same(a: Option<&FiledRegions>, b: Option<&FiledRegions>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => x.parts.arity == y.parts.arity && x.regions().same(y.regions()),
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 
@@ -4551,13 +4792,18 @@ impl FiledRegions {
                         PNode::Opaque(k, _) => note(&mut arity.opaques, k, own),
                         PNode::Alias { trait_, name, .. } | PNode::ExProj { trait_, name, .. } => note_alias(&mut arity.aliases, trait_, name, own),
                         PNode::ExTrait(k, _) => note(&mut arity.traits, k, own),
-                        _ => false,
+                        PNode::Bool | PNode::Char | PNode::Never | PNode::Str | PNode::Int(_) | PNode::Uint(_)
+                        | PNode::Float(_) | PNode::Ref(..) | PNode::Ptr(..) | PNode::OutRef(_) | PNode::Slice(_)
+                        | PNode::Tuple(_) | PNode::Union(_) | PNode::Dynamic(_) | PNode::FnDef(..) | PNode::ExAuto(_)
+                        | PNode::Foreign(_) | PNode::Closure { .. } | PNode::Coroutine { .. } | PNode::Param(_)
+                        | PNode::ConstParam(_) | PNode::Array(..) | PNode::Pat(..) | PNode::Record(..)
+                        | PNode::FnPtr(..) | PNode::Future(..) | PNode::ConstValue { .. } | PNode::Infer | PNode::Error => false,
                     }
                 };
                 Ok(())
             })
             .map(|_| ())
-            .map_err(|error| E::Regions { what, error })
+            .map_err(|error| E::regions(what, error))
         })?;
         if clash {
             return Err(E::Shape { what: "one item given two region counts under one head's columns" });
@@ -4606,7 +4852,7 @@ impl blaze_typeck::region_facts::HeadRegionRead for FiledRegions {
 /// `(k, n)` into the key-sorted `v`; whether `k` was there with another count.
 fn note(v: &mut CapVec<(ItemKey, u32)>, k: ItemKey, n: u32) -> bool using alloc: Alloc<'_> {
     match v.binary_search_by(|e| e.0.cmp(&k)) {
-        Ok(i) => v[i].1 != n,
+        Ok(i) => v.get(i).map_or(true, |entry| entry.1 != n),
         Err(i) => {
             v.insert_shift(i, (k, n));
             false
@@ -4616,7 +4862,7 @@ fn note(v: &mut CapVec<(ItemKey, u32)>, k: ItemKey, n: u32) -> bool using alloc:
 
 fn note_alias(v: &mut CapVec<(ItemKey, Name, u32)>, trait_: ItemKey, name: Name, n: u32) -> bool using alloc: Alloc<'_> {
     match v.binary_search_by(|e| (e.0, e.1).cmp(&(trait_, name))) {
-        Ok(i) => v[i].2 != n,
+        Ok(i) => v.get(i).map_or(true, |entry| entry.2 != n),
         Err(i) => {
             v.insert_shift(i, (trait_, name, n));
             false
@@ -4647,25 +4893,25 @@ impl PartialEq for ArityTable {
 impl Arity for ArityTable {
     fn trait_lifetimes(&self, trait_: ItemKey) -> Count {
         match self.traits.binary_search_by(|e| e.0.cmp(&trait_)) {
-            Ok(i) => Count::Known(self.traits[i].1),
+            Ok(i) => self.traits.as_slice().get(i).map_or(Count::NotKnown, |row| Count::Known(row.1)),
             Err(_) => Count::NotKnown,
         }
     }
     fn adt_lifetimes(&self, adt: ItemKey) -> Count {
         match self.adts.binary_search_by(|e| e.0.cmp(&adt)) {
-            Ok(i) => Count::Known(self.adts[i].1),
+            Ok(i) => self.adts.as_slice().get(i).map_or(Count::NotKnown, |row| Count::Known(row.1)),
             Err(_) => Count::NotKnown,
         }
     }
     fn opaque_captures(&self, opaque: ItemKey) -> Count {
         match self.opaques.binary_search_by(|e| e.0.cmp(&opaque)) {
-            Ok(i) => Count::Known(self.opaques[i].1),
+            Ok(i) => self.opaques.as_slice().get(i).map_or(Count::NotKnown, |row| Count::Known(row.1)),
             Err(_) => Count::NotKnown,
         }
     }
     fn alias_lifetimes(&self, trait_: ItemKey, name: Name) -> Count {
         match self.aliases.binary_search_by(|e| (e.0, e.1).cmp(&(trait_, name))) {
-            Ok(i) => Count::Known(self.aliases[i].2),
+            Ok(i) => self.aliases.as_slice().get(i).map_or(Count::NotKnown, |row| Count::Known(row.2)),
             Err(_) => Count::NotKnown,
         }
     }
@@ -4703,8 +4949,8 @@ fn each_col(r: &HeadRegions<Mem>, f: &mut dyn FnMut(&RegionCol<Mem>, &'static st
 fn check_parts(r: &HeadRegions<Mem>) -> Result<(), E> {
     let count = r.params.count();
     let inside = |what: &'static str, x: RRegion| match x {
-        RRegion::Param(index) if index >= count => Err(E::Regions { what, error: RegionError::LifetimePast { index, count } }),
-        _ => Ok(()),
+        RRegion::Param(index) if index >= count => Err(E::regions(what, RegionError::LifetimePast { index, count })),
+        RRegion::Static | RRegion::Param(_) | RRegion::Late { .. } => Ok(()),
     };
     each_col(r, &mut |col, what| col.as_slice().iter().try_for_each(|&s| inside(what, s)))?;
     for &c in r.outlives.iter() {
@@ -4716,14 +4962,14 @@ fn check_parts(r: &HeadRegions<Mem>) -> Result<(), E> {
             }
         }
     }
-    if !r.clauses.windows(2).all(|w| w[0].nth < w[1].nth) {
+    if !r.clauses.windows(2).all(|w| matches!(w, [a, b] if a.nth < b.nth)) {
         return Err(E::Shape { what: "a head's clause columns are not in strict clause order" });
     }
-    if !r.fields.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)) {
+    if !r.fields.windows(2).all(|w| matches!(w, [a, b] if (a.0, a.1) < (b.0, b.1))) {
         return Err(E::Shape { what: "a head's field columns are not in strict (variant, field) order" });
     }
     // Strict name order: each name once, and the bytes one order for one set (rule 25).
-    if !r.impl_assoc.windows(2).all(|w| w[0].0 < w[1].0) {
+    if !r.impl_assoc.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0)) {
         return Err(E::Shape { what: "an impl's associated type columns are not in strict name order" });
     }
     Ok(())
@@ -4736,10 +4982,8 @@ fn check_parts(r: &HeadRegions<Mem>) -> Result<(), E> {
 fn regions_fit_head(head: HeadRef<'_, '_>, r: &HeadRegions<Mem>, tys: PTys<'_>) -> Result<(), E> {
     let sig_over = |inputs: &[PTy], output: PTy, what: &'static str| -> Result<(), E> {
         let Some(sig) = r.sig.as_ref() else { return Ok(()) };
-        let fits = match tys.node(sig.ty()) {
-            Ok(PNode::FnPtr(l, _)) => tys.list(l).is_ok_and(|io| io.len() == inputs.len() + 1 && io[..inputs.len()] == *inputs && io[inputs.len()] == output),
-            _ => false,
-        };
+        let Ok(PNode::FnPtr(l, _)) = tys.node(sig.ty()) else { return Err(E::Shape { what }) };
+        let fits = tys.list(l).is_ok_and(|io| io.split_last() == Some((&output, inputs)));
         if fits { Ok(()) } else { Err(E::Shape { what }) }
     };
     match head {
@@ -4747,12 +4991,11 @@ fn regions_fit_head(head: HeadRef<'_, '_>, r: &HeadRegions<Mem>, tys: PTys<'_>) 
         HeadRef::Ctor { sig, .. } => sig_over(&sig.inputs[..], sig.output, "a constructor's signature column is not laid over `FnPtr(inputs.., output)`"),
         HeadRef::Adt { row, .. } => {
             for (variant, field, col) in r.fields.iter() {
-                let ty = row
-                    .variants
-                    .get(*variant as usize)
+                let ty = usize::try_from(*variant).ok()
+                    .and_then(|i| row.variants.as_slice().get(i))
                     .filter(|v| *field < v.fields.len)
                     .and_then(|v| v.fields.start.checked_add(*field))
-                    .and_then(|at| row.fields.get(at as usize))
+                    .and_then(|at| row.fields.as_slice().get(usize::try_from(at).ok()?))
                     .map(|f| f.ty);
                 if ty != Some(col.ty()) {
                     return Err(E::Shape { what: "a field's column is not laid over that field's type" });
@@ -4761,10 +5004,10 @@ fn regions_fit_head(head: HeadRef<'_, '_>, r: &HeadRegions<Mem>, tys: PTys<'_>) 
             Ok(())
         }
         HeadRef::Impl { head, .. } => {
-            if let Some((s, _)) = &r.impl_header
-                && s.ty() != head.self_ty
-            {
-                return Err(E::Shape { what: "an impl's self type column is not laid over its self type" });
+            if let Some((s, _)) = &r.impl_header {
+                if s.ty() != head.self_ty {
+                    return Err(E::Shape { what: "an impl's self type column is not laid over its self type" });
+                }
             }
             // Each associated type's column over that member's value (`ImplHead::assoc`).
             for (name, col) in r.impl_assoc.iter() {
@@ -4790,8 +5033,12 @@ pub fn regions_key(at: HeadAt) -> ItemKey {
 /// files, so a reader names the cause while the head is rebuilt.
 pub fn form_of(e: &HeadRecordError) -> Option<u32> {
     match *e {
-        HeadRecordError::Version { found } => Some(found),
-        _ => None,
+        E::Version { found } => Some(found),
+        E::NotThisRecord | E::Short { .. } | E::Byte { .. } | E::Order { .. } | E::Trailing { .. }
+        | E::TooBig { .. } | E::Unencoded { .. } | E::Outside { .. } | E::Shape { .. } | E::NoText
+        | E::Text { .. } | E::NotMade { .. } | E::MissingOpaqueOrigin { .. } | E::OpaqueOwner { .. }
+        | E::InvalidOpaqueOrigin { .. } | E::InvalidOpaqueRow { .. } | E::ConflictingOpaqueOrigin { .. }
+        | E::MissingOpaqueRow { .. } | E::Table(_) | E::Regions { .. } => None,
     }
 }
 
@@ -4918,10 +5165,11 @@ impl Unlaid {
         match self {
             Unlaid::NotLaid { why, part } => {
                 let (tag, n) = part.bytes();
-                let n = n.to_le_bytes();
-                [why.byte(), tag, n[0], n[1], n[2], n[3]]
+                let [a, b, c, d] = n.to_le_bytes();
+                [why.byte(), tag, a, b, c, d]
             }
-            _ => [0; Unlaid::DETAIL],
+            Unlaid::Form | Unlaid::Columns | Unlaid::NotMade | Unlaid::Disagree | Unlaid::Counts
+            | Unlaid::NoContainer | Unlaid::Undeclared | Unlaid::LifetimeArgs | Unlaid::ObjectDefault | Unlaid::NoType => [0; Unlaid::DETAIL],
         }
     }
 
@@ -4931,11 +5179,15 @@ impl Unlaid {
         let kind = Unlaid::ALL.into_iter().find(|u| u.byte() == b)?;
         match kind {
             Unlaid::NotLaid { .. } => {
-                let why = NotLaidWhy::of_byte(detail[0])?;
-                let part = SigPart::of_bytes(detail[1], u32::from_le_bytes([detail[2], detail[3], detail[4], detail[5]]))?;
+                let [cause, tag, a, b, c, d] = detail;
+                let why = NotLaidWhy::of_byte(cause)?;
+                let part = SigPart::of_bytes(tag, u32::from_le_bytes([a, b, c, d]))?;
                 Some(Unlaid::NotLaid { why, part })
             }
-            other => (detail == [0; Unlaid::DETAIL]).then_some(other),
+            Unlaid::Form | Unlaid::Columns | Unlaid::NotMade | Unlaid::Disagree | Unlaid::Counts
+            | Unlaid::NoContainer | Unlaid::Undeclared | Unlaid::LifetimeArgs | Unlaid::ObjectDefault | Unlaid::NoType => {
+                (detail == [0; Unlaid::DETAIL]).then_some(kind)
+            }
         }
     }
 
@@ -4965,20 +5217,22 @@ impl RegionTable {
     }
 
     /// Files `item`'s regions; a refusal or old form filed before is taken back (it is made now).
-    pub fn file(&self, item: ItemKey, regions: FiledRegions) {
+    pub fn file(&self, item: ItemKey, regions: FiledRegions) -> Result<(), super::rows::RowsError> {
+        self.made.insert(item, regions)?;
         self.refused.remove(&item);
         self.forms.remove(&item);
         self.unlaid.remove(&item);
-        self.made.insert(item, regions);
+        Ok(())
     }
 
     /// Files that `item`'s head is filed whole and its regions are refused, of kind `kind`, for
     /// `what` (its name, or a restore's own detail): a reader is told so by name
     /// ([`UnreadWhy::Refused`]), never the head's error.
-    pub fn file_unlaid(&self, item: ItemKey, kind: Unlaid, what: &'static str) {
+    pub fn file_unlaid(&self, item: ItemKey, kind: Unlaid, what: &'static str) -> Result<(), super::rows::RowsError> {
+        self.unlaid.insert(item, (kind, what))?;
         self.made.remove(&item);
         self.refused.remove(&item);
-        self.unlaid.insert(item, (kind, what));
+        Ok(())
     }
 
     /// The kind of `item`'s regions refusal, when its head was filed whole without them.
@@ -4987,10 +5241,11 @@ impl RegionTable {
     }
 
     /// Files that `item`'s head was refused (its error is the head's own, reported there).
-    pub fn file_refused(&self, item: ItemKey) {
+    pub fn file_refused(&self, item: ItemKey) -> Result<(), super::rows::RowsError> {
+        self.refused.insert(item, ())?;
         self.made.remove(&item);
         self.unlaid.remove(&item);
-        self.refused.insert(item, ());
+        Ok(())
     }
 
     /// Whether `item`'s head was filed as refused.
@@ -4999,8 +5254,9 @@ impl RegionTable {
     }
 
     /// Files that `item`'s record was of form `found`: reported and rebuilt, never migrated.
-    pub fn file_form(&self, item: ItemKey, found: u32) {
-        self.forms.insert(item, found);
+    pub fn file_form(&self, item: ItemKey, found: u32) -> Result<(), super::rows::RowsError> {
+        self.forms.insert(item, found)?;
+        Ok(())
     }
 
     /// `item`'s regions, when made.
@@ -5023,53 +5279,57 @@ impl RegionTable {
     }
 
     /// The reader over this table; `alloc` holds the clause views it hands out.
-    pub fn reader<A: core::alloc::Allocator + Copy>(&self, alloc: A) -> RegionReader<'_, A> {
+    pub fn reader<'a>(&self, alloc: Alloc<'a>) -> RegionReader<'_, 'a> {
         RegionReader { table: self, views: Rows::new_in(alloc), alloc }
     }
 }
 
 /// [`RegionFacts`] over a [`RegionTable`]: what the flow lowering's `Facts` hands its readers
 /// (pieces L3, L4, L5). Each item's clause views are made once, when first asked, and kept.
-pub struct RegionReader<'s, A: core::alloc::Allocator + Copy = Mem> {
+pub struct RegionReader<'s, 'a> {
     table: &'s RegionTable,
-    views: Rows<ItemKey, Vec<ClauseView<'s>, A>, A>,
-    alloc: A,
+    views: Rows<ItemKey, OwnedVec<'a, ClauseView<'s>>, Alloc<'a>>,
+    alloc: Alloc<'a>,
 }
 
-impl<'s, A: core::alloc::Allocator + Copy> RegionReader<'s, A> {
+impl<'s> RegionReader<'s, '_> {
     fn made(&self, item: ItemKey) -> Result<&'s FiledRegions, RegionsUnread> {
         let table: &'s RegionTable = self.table;
         table.made(item).ok_or_else(|| table.unread(item))
     }
 }
 
-impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
+impl RegionFacts for RegionReader<'_, '_> {
     fn sig(&self, item: ItemKey) -> Result<SigRegions<'_>, RegionsUnread> {
         self.made(item)?.regions().sig_view().ok_or(RegionsUnread { item, why: UnreadWhy::NoHead })
     }
 
     fn clauses(&self, item: ItemKey) -> Result<&[ClauseView<'_>], RegionsUnread> {
         if let Some(v) = self.views.get(&item) {
-            return Ok(&v[..]);
+            return Ok(v.as_slice());
         }
         let r = self.made(item)?;
-        let outlives = &r.regions().outlives[..];
-        let mut v = Vec::with_capacity_in(r.regions().clauses.len(), self.alloc);
+        let outlives = r.regions().outlives.as_slice();
+        let mut v = OwnedVec::with_capacity_in(r.regions().clauses.len(), self.alloc);
         for c in r.regions().clauses.iter() {
-            v.push(ClauseView::of_in(c, outlives));
+            v.push_in(ClauseView::of_in(c, outlives));
         }
-        self.views.insert(item, v);
-        self.views.get(&item).map(|v| &v[..]).ok_or(RegionsUnread { item, why: UnreadWhy::NoHead })
+        self.views.insert(item, v).map_err(|error| RegionsUnread { item, why: UnreadWhy::Refused { what: match error {
+            super::rows::RowsError::Full { .. } => "region clause view table full",
+            super::rows::RowsError::ReentrantInsert => "reentrant region clause insertion",
+        } } })?;
+        self.views.get(&item).map(|v| v.as_slice()).ok_or(RegionsUnread { item, why: UnreadWhy::NoHead })
     }
 
     fn outlives(&self, item: ItemKey) -> Result<&[ROutlives], RegionsUnread> {
-        Ok(&self.made(item)?.regions().outlives[..])
+        Ok(self.made(item)?.regions().outlives.as_slice())
     }
 
     fn field(&self, adt: ItemKey, variant: u32, field: u32) -> Result<ColView<'_>, RegionsUnread> {
         let r = self.made(adt)?;
         let at = r.regions().fields.binary_search_by(|e| (e.0, e.1).cmp(&(variant, field))).map_err(|_| RegionsUnread { item: adt, why: UnreadWhy::NoHead })?;
-        Ok(ColView::of(&r.regions().fields[at].2))
+        let entry = r.regions().fields.get(at).ok_or(RegionsUnread { item: adt, why: UnreadWhy::NoHead })?;
+        Ok(ColView::of(&entry.2))
     }
 
     fn impl_header(&self, impl_: ItemKey) -> Result<(ColView<'_>, Option<ColView<'_>>), RegionsUnread> {
@@ -5090,7 +5350,8 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
         let r = self.made(impl_)?;
         // Strict name order (`check_parts`): one search.
         let at = r.regions().impl_assoc.binary_search_by(|e| e.0.cmp(&name)).map_err(|_| RegionsUnread { item: impl_, why: UnreadWhy::NoHead })?;
-        Ok(ColView::of(&r.regions().impl_assoc[at].1))
+        let entry = r.regions().impl_assoc.get(at).ok_or(RegionsUnread { item: impl_, why: UnreadWhy::NoHead })?;
+        Ok(ColView::of(&entry.1))
     }
 }
 
@@ -5100,7 +5361,12 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
 pub const EXTENDED_HEAD_MAGIC: [u8; 4] = *b"BZHV";
 
 /// Current version of the `BZHV` extended head envelope.
-pub const EXTENDED_HEAD_VERSION: u32 = 3;
+/// Version 4 uses byte 25 of each 36-byte variant row for the cold marker.
+/// Version 5 stores the function mode in byte 7 of the fixed-width function facts.
+/// Version 6 uses byte 26 of each variant row for its non-exhaustive marker.
+/// Version 7 stores the CTFE capability summary in bytes 24–25 of each function row.
+/// Version 8 includes packed legacy capabilities in the same summary.
+pub const EXTENDED_HEAD_VERSION: u32 = 8;
 
 /// Sentinel stored in [`FnRowFacts::c_variadic`] and [`FnRowFacts::intrinsic`] when absent.
 pub const FN_ROW_NONE: u32 = u32::MAX;
@@ -5125,6 +5391,14 @@ pub enum DefOrigin<'m> {
         index: u32,
         flags: u8,
     },
+}
+
+/// A fixed-width wire field and the bytes following it.
+fn split_array<const N: usize>(bytes: &[u8]) -> Option<([u8; N], &[u8])> {
+    let (field, rest) = split_bytes(bytes, N)?;
+    let mut value = [0u8; N];
+    value.copy_from_slice(field);
+    Some((value, rest))
 }
 
 impl<'m> DefOrigin<'m> {
@@ -5158,23 +5432,23 @@ impl<'m> DefOrigin<'m> {
 
     /// Decodes a [`DefOrigin<'m>`] zero-copy from the front of `bytes`, returning `(origin, rest)`.
     pub fn decode(bytes: &'m [u8]) -> Result<(DefOrigin<'m>, &'m [u8]), HeadRecordError> {
-        let (&tag, rest) = bytes.split_first().ok_or(E::Short { what: "DefOrigin tag", at: 0 })?;
+        let (&tag, rest) = bytes.split_first().ok_or_else(|| E::Short { what: "DefOrigin tag", at: 0 })?;
         match tag {
             0 => {
-                let (lib_b, tail) = rest.split_at_checked(32).ok_or(E::Short { what: "DefOrigin::Item key", at: 1 })?;
+                let (lib_b, tail) = split_bytes(rest, 32).ok_or_else(|| E::Short { what: "DefOrigin::Item key", at: 1 })?;
                 let mut id = [0u8; 32];
                 id.copy_from_slice(lib_b);
                 Ok((DefOrigin::Item(LibKey(ContentId(id))), tail))
             }
             1 => {
-                let (cont_b, r1) = rest.split_at_checked(32).ok_or(E::Short { what: "DefOrigin::Member container", at: 1 })?;
-                let (&kind_b, r2) = r1.split_first().ok_or(E::Short { what: "DefOrigin::Member kind", at: 33 })?;
+                let (cont_b, r1) = split_bytes(rest, 32).ok_or_else(|| E::Short { what: "DefOrigin::Member container", at: 1 })?;
+                let (&kind_b, r2) = r1.split_first().ok_or_else(|| E::Short { what: "DefOrigin::Member kind", at: 33 })?;
                 let kind = member_kind_of_byte(kind_b)?;
-                let (len_b, r3) = r2.split_at_checked(4).ok_or(E::Short { what: "DefOrigin::Member name len", at: 34 })?;
-                let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
+                let (len_b, r3) = split_array(r2).ok_or_else(|| E::Short { what: "DefOrigin::Member name len", at: 34 })?;
+                let len = usize::try_from(u32::from_le_bytes(len_b))
                     .map_err(|_| E::TooBig { what: "DefOrigin::Member name len" })?;
-                let (name, r4) = r3.split_at_checked(len).ok_or(E::Short { what: "DefOrigin::Member name", at: 38 })?;
-                let (src_b, tail) = r4.split_at_checked(32).ok_or(E::Short { what: "DefOrigin::Member source_member", at: 38 + len })?;
+                let (name, r4) = split_bytes(r3, len).ok_or_else(|| E::Short { what: "DefOrigin::Member name", at: 38 })?;
+                let (src_b, tail) = split_bytes(r4, 32).ok_or_else(|| E::Short { what: "DefOrigin::Member source_member", at: 38 + len })?;
                 let mut cont = [0u8; 32];
                 cont.copy_from_slice(cont_b);
                 let mut src = [0u8; 32];
@@ -5190,12 +5464,12 @@ impl<'m> DefOrigin<'m> {
                 ))
             }
             2 => {
-                let (def_b, r1) = rest.split_at_checked(16).ok_or(E::Short { what: "DefOrigin::Opaque definer", at: 1 })?;
-                let (idx_b, r2) = r1.split_at_checked(4).ok_or(E::Short { what: "DefOrigin::Opaque index", at: 17 })?;
-                let (&flags, tail) = r2.split_first().ok_or(E::Short { what: "DefOrigin::Opaque flags", at: 21 })?;
+                let (def_b, r1) = split_bytes(rest, 16).ok_or_else(|| E::Short { what: "DefOrigin::Opaque definer", at: 1 })?;
+                let (idx_b, r2) = split_array(r1).ok_or_else(|| E::Short { what: "DefOrigin::Opaque index", at: 17 })?;
+                let (&flags, tail) = r2.split_first().ok_or_else(|| E::Short { what: "DefOrigin::Opaque flags", at: 21 })?;
                 let mut def = [0u8; 16];
                 def.copy_from_slice(def_b);
-                let index = u32::from_le_bytes([idx_b[0], idx_b[1], idx_b[2], idx_b[3]]);
+                let index = u32::from_le_bytes(idx_b);
                 Ok((DefOrigin::Opaque { definer: ItemKey(u128::from_le_bytes(def)), index, flags }, tail))
             }
             byte => Err(E::Byte { what: "DefOrigin tag", byte }),
@@ -5203,7 +5477,7 @@ impl<'m> DefOrigin<'m> {
     }
 }
 
-fn member_kind_byte(kind: super::keys::MemberKind) -> u8 {
+pub(super) fn member_kind_byte(kind: super::keys::MemberKind) -> u8 {
     use super::keys::MemberKind;
     match kind {
         MemberKind::Fn => 0,
@@ -5285,8 +5559,8 @@ pub struct FnRowFacts {
     pub alloc_shim: u8,
     /// Intrinsic category (`0=none`, `1=Table`, `2=Target`).
     pub intrinsic_kind: u8,
-    /// Reserved padding byte (must be 0).
-    pub _pad0: u8,
+    /// Declaration mode, including for readers that never decode the embedded head.
+    pub fn_mode: tc::FnMode,
     /// Raw `blaze_lir::func::FnAttrs` bitmask.
     pub fn_attrs: u32,
     /// Declared parameter count for C-variadic foreign fns ([`FN_ROW_NONE`] when not variadic).
@@ -5295,8 +5569,8 @@ pub struct FnRowFacts {
     pub intrinsic: u32,
     /// Trait/impl owner ordinal for `Trait` / `Impl` kinds (`0` otherwise).
     pub owner_index: u32,
-    /// Reserved words (must be `[0, 0]` in v1; keeps exact 32-byte POD size).
-    pub reserved: [u32; 2],
+    using_caps: u16,
+    reserved: [u8; 6],
 }
 
 const _: () = assert!(core::mem::size_of::<FnRowFacts>() == 32);
@@ -5312,12 +5586,13 @@ impl FnRowFacts {
             is_std_internal: 0,
             alloc_shim: 0,
             intrinsic_kind: 0,
-            _pad0: 0,
+            fn_mode: tc::FnMode::Exec,
             fn_attrs: 0,
             c_variadic: FN_ROW_NONE,
             intrinsic: FN_ROW_NONE,
             owner_index: 0,
-            reserved: [0, 0],
+            using_caps: 0,
+            reserved: [0; 6],
         }
     }
 
@@ -5350,18 +5625,23 @@ impl FnRowFacts {
             is_std_internal: u8::from(head.qualifiers.internal_symbol()),
             alloc_shim: 0,
             intrinsic_kind: 0,
-            _pad0: 0,
+            fn_mode: head.qualifiers.fn_mode(),
             fn_attrs,
             c_variadic,
             intrinsic: FN_ROW_NONE,
             owner_index: 0,
-            reserved: [0, 0],
+            using_caps: head.front_function().fn_using_caps().bits(),
+            reserved: [0; 6],
         }
     }
 
     #[inline]
     pub const fn row_kind(self) -> Option<FnRowKind> {
         FnRowKind::from_byte(self.kind)
+    }
+
+    pub const fn fn_using_caps(self) -> blaze_air::const_eval_seam::ConstUsingCaps {
+        blaze_air::const_eval_seam::ConstUsingCaps::from_bits(self.using_caps)
     }
 
     #[inline]
@@ -5400,12 +5680,11 @@ impl FnRowFacts {
 
     /// Canonical 32-byte little-endian encoding (zero uninitialized padding).
     pub const fn to_le_bytes(self) -> [u8; 32] {
-        let fa = self.fn_attrs.to_le_bytes();
-        let cv = self.c_variadic.to_le_bytes();
-        let iv = self.intrinsic.to_le_bytes();
-        let oi = self.owner_index.to_le_bytes();
-        let r0 = self.reserved[0].to_le_bytes();
-        let r1 = self.reserved[1].to_le_bytes();
+        let [fa_0, fa_1, fa_2, fa_3] = self.fn_attrs.to_le_bytes();
+        let [cv_0, cv_1, cv_2, cv_3] = self.c_variadic.to_le_bytes();
+        let [iv_0, iv_1, iv_2, iv_3] = self.intrinsic.to_le_bytes();
+        let [oi_0, oi_1, oi_2, oi_3] = self.owner_index.to_le_bytes();
+        let [cap_lo, cap_hi] = self.using_caps.to_le_bytes();
         [
             self.kind,
             self.abi,
@@ -5414,58 +5693,67 @@ impl FnRowFacts {
             self.is_std_internal,
             self.alloc_shim,
             self.intrinsic_kind,
-            0,
-            fa[0], fa[1], fa[2], fa[3],
-            cv[0], cv[1], cv[2], cv[3],
-            iv[0], iv[1], iv[2], iv[3],
-            oi[0], oi[1], oi[2], oi[3],
-            r0[0], r0[1], r0[2], r0[3],
-            r1[0], r1[1], r1[2], r1[3],
+            fn_mode_byte(self.fn_mode),
+            fa_0, fa_1, fa_2, fa_3,
+            cv_0, cv_1, cv_2, cv_3,
+            iv_0, iv_1, iv_2, iv_3,
+            oi_0, oi_1, oi_2, oi_3,
+            cap_lo, cap_hi, 0, 0, 0, 0, 0, 0,
         ]
     }
 
     /// Strictly verifies and decodes a 32-byte little-endian [`FnRowFacts`].
     pub fn from_le_bytes(b: [u8; 32]) -> Result<FnRowFacts, HeadRecordError> {
-        if FnRowKind::from_byte(b[0]).is_none() {
-            return Err(E::Byte { what: "FnRowFacts::kind", byte: b[0] });
+        let [
+            kind, abi, nounwind, track_caller, is_std_internal, alloc_shim, intrinsic_kind, mode,
+            fa_0, fa_1, fa_2, fa_3,
+            cv_0, cv_1, cv_2, cv_3,
+            iv_0, iv_1, iv_2, iv_3,
+            oi_0, oi_1, oi_2, oi_3,
+            cap_lo, cap_hi, reserved @ ..,
+        ] = b;
+        if FnRowKind::from_byte(kind).is_none() {
+            return Err(E::Byte { what: "FnRowFacts::kind", byte: kind });
         }
-        if b[1] != u8::MAX && blaze_build::Abi::from_byte(b[1]).is_none() {
-            return Err(E::Byte { what: "FnRowFacts::abi", byte: b[1] });
+        if abi != u8::MAX && blaze_build::Abi::from_byte(abi).is_none() {
+            return Err(E::Byte { what: "FnRowFacts::abi", byte: abi });
         }
-        if b[2] > 2 {
-            return Err(E::Byte { what: "FnRowFacts::nounwind", byte: b[2] });
+        if nounwind > 2 {
+            return Err(E::Byte { what: "FnRowFacts::nounwind", byte: nounwind });
         }
-        if b[3] > 1 {
-            return Err(E::Byte { what: "FnRowFacts::track_caller", byte: b[3] });
+        if track_caller > 1 {
+            return Err(E::Byte { what: "FnRowFacts::track_caller", byte: track_caller });
         }
-        if b[4] > 1 {
-            return Err(E::Byte { what: "FnRowFacts::is_std_internal", byte: b[4] });
+        if is_std_internal > 1 {
+            return Err(E::Byte { what: "FnRowFacts::is_std_internal", byte: is_std_internal });
         }
-        if b[6] > 2 {
-            return Err(E::Byte { what: "FnRowFacts::intrinsic_kind", byte: b[6] });
+        if intrinsic_kind > 2 {
+            return Err(E::Byte { what: "FnRowFacts::intrinsic_kind", byte: intrinsic_kind });
         }
-        if b[7] != 0 {
-            return Err(E::Byte { what: "FnRowFacts::_pad0", byte: b[7] });
-        }
-        let r0 = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
-        let r1 = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
-        if r0 != 0 || r1 != 0 {
-            return Err(E::Shape { what: "FnRowFacts reserved words must be zero" });
+        let fn_mode = match mode {
+            0 => tc::FnMode::Exec,
+            1 => tc::FnMode::Proof,
+            2 => tc::FnMode::Spec,
+            byte => return Err(E::Byte { what: "FnRowFacts::fn_mode", byte }),
+        };
+        if reserved != [0; 6] {
+            return Err(E::Shape { what: "FnRowFacts reserved bytes must be zero" });
         }
         Ok(FnRowFacts {
-            kind: b[0],
-            abi: b[1],
-            nounwind: b[2],
-            track_caller: b[3],
-            is_std_internal: b[4],
-            alloc_shim: b[5],
-            intrinsic_kind: b[6],
-            _pad0: 0,
-            fn_attrs: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-            c_variadic: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-            intrinsic: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
-            owner_index: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
-            reserved: [0, 0],
+            kind,
+            abi,
+            nounwind,
+            track_caller,
+            is_std_internal,
+            alloc_shim,
+            intrinsic_kind,
+            fn_mode,
+            fn_attrs: u32::from_le_bytes([fa_0, fa_1, fa_2, fa_3]),
+            c_variadic: u32::from_le_bytes([cv_0, cv_1, cv_2, cv_3]),
+            intrinsic: u32::from_le_bytes([iv_0, iv_1, iv_2, iv_3]),
+            owner_index: u32::from_le_bytes([oi_0, oi_1, oi_2, oi_3]),
+            using_caps: u16::from_le_bytes([cap_lo, cap_hi]),
+            reserved,
         })
     }
 }
@@ -5488,11 +5776,12 @@ impl<'m> ObjectTraitView<'m> {
     /// Reads direct supertrait `index` (`0..super_count()`).
     pub fn super_at(&self, index: usize) -> Option<blaze_build::vtable::ObjectSuper> {
         let off = index.checked_mul(24)?;
-        let row = self.supers_raw.get(off..off + 24)?;
-        let mut k = [0u8; 16];
-        k.copy_from_slice(&row[..16]);
-        let start = u32::from_le_bytes([row[16], row[17], row[18], row[19]]);
-        let len = u32::from_le_bytes([row[20], row[21], row[22], row[23]]);
+        let row = self.supers_raw.get(off..off.checked_add(24)?)?;
+        let (k, rest) = split_array(row)?;
+        let (start, rest) = split_array(rest)?;
+        let (len, _) = split_array(rest)?;
+        let start = u32::from_le_bytes(start);
+        let len = u32::from_le_bytes(len);
         Some(blaze_build::vtable::ObjectSuper {
             trait_: ItemKey(u128::from_le_bytes(k)),
             args: List { start, len },
@@ -5509,10 +5798,9 @@ impl<'m> ObjectTraitView<'m> {
     pub fn method_at(&self, index: usize) -> Option<blaze_build::vtable::ObjectMethod> {
         use blaze_build::vtable::{MethodDispatch, ObjectMethod};
         let off = index.checked_mul(20)?;
-        let row = self.methods_raw.get(off..off + 20)?;
-        let mut k = [0u8; 16];
-        k.copy_from_slice(&row[..16]);
-        let dispatch = match row[16] {
+        let row = self.methods_raw.get(off..off.checked_add(20)?)?;
+        let (k, rest) = split_array(row)?;
+        let dispatch = match *rest.first()? {
             0 => MethodDispatch::None,
             1 => MethodDispatch::Direct,
             2 => MethodDispatch::ByValueShim,
@@ -5542,24 +5830,33 @@ impl<'m> AdtHeadView<'m> {
         self.variants_raw.len() / 36
     }
 
+    pub fn variant_non_exhaustive(&self, index: usize) -> Option<bool> {
+        let at = index.checked_mul(36)?.checked_add(26)?;
+        Some(*self.variants_raw.get(at)? != 0)
+    }
+
     pub fn variant_at(&self, index: usize) -> Option<tc::Variant> {
         let off = index.checked_mul(36)?;
-        let row = self.variants_raw.get(off..off + 36)?;
-        let mut k = [0u8; 16];
-        k.copy_from_slice(&row[..16]);
-        let name = u64::from_le_bytes([row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23]]);
-        let ctor = match row[24] {
+        let row = self.variants_raw.get(off..off.checked_add(36)?)?;
+        let (k, rest) = split_array(row)?;
+        let (name, rest) = split_array(rest)?;
+        let name = u64::from_le_bytes(name);
+        let ([ctor, cold, _, _], rest) = split_array::<4>(rest)?;
+        let ctor = match ctor {
             0 => tc::CtorKind::Braces,
             1 => tc::CtorKind::Tuple,
             2 => tc::CtorKind::Unit,
             _ => return None,
         };
-        let start = u32::from_le_bytes([row[28], row[29], row[30], row[31]]);
-        let len = u32::from_le_bytes([row[32], row[33], row[34], row[35]]);
+        let (start, rest) = split_array(rest)?;
+        let (len, _) = split_array(rest)?;
+        let start = u32::from_le_bytes(start);
+        let len = u32::from_le_bytes(len);
         Some(tc::Variant {
             key: ItemKey(u128::from_le_bytes(k)),
             name: Name(name),
             ctor,
+            is_cold: cold != 0,
             fields: List { start, len },
         })
     }
@@ -5571,9 +5868,11 @@ impl<'m> AdtHeadView<'m> {
 
     pub fn field_at(&self, index: usize) -> Option<tc::Field> {
         let off = index.checked_mul(12)?;
-        let row = self.fields_raw.get(off..off + 12)?;
-        let name = u64::from_le_bytes([row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
-        let ty = u32::from_le_bytes([row[8], row[9], row[10], row[11]]);
+        let row = self.fields_raw.get(off..off.checked_add(12)?)?;
+        let (name, rest) = split_array(row)?;
+        let (ty, _) = split_array(rest)?;
+        let name = u64::from_le_bytes(name);
+        let ty = u32::from_le_bytes(ty);
         Some(tc::Field { name: Name(name), ty: PTy(ty) })
     }
 
@@ -5581,7 +5880,7 @@ impl<'m> AdtHeadView<'m> {
     pub fn discriminant(&self, variant: u32) -> Option<i128> {
         let idx = usize::try_from(variant).ok()?;
         let off = idx.checked_mul(16)?;
-        let row = self.discrs_raw.get(off..off + 16)?;
+        let row = self.discrs_raw.get(off..off.checked_add(16)?)?;
         let mut arr = [0u8; 16];
         arr.copy_from_slice(row);
         Some(i128::from_le_bytes(arr))
@@ -5596,7 +5895,7 @@ impl<'m> AdtHeadView<'m> {
     /// Decodes local type node `index` (`0..ty_node_count()`).
     pub fn ty_node_at(&self, index: usize) -> Option<PNode> {
         let off = index.checked_mul(HEAD_TY_BYTES)?;
-        read_head_ty(self.ty_nodes_raw.get(off..off + HEAD_TY_BYTES)?.try_into().ok()?)
+        read_head_ty(self.ty_nodes_raw.get(off..off.checked_add(HEAD_TY_BYTES)?)?.try_into().ok()?)
     }
 
     /// Number of embedded `u32` list words in this ADT's local portable type table.
@@ -5608,8 +5907,8 @@ impl<'m> AdtHeadView<'m> {
     /// Reads local type list entry `index` (`0..ty_list_count()`).
     pub fn ty_list_at(&self, index: usize) -> Option<PTy> {
         let off = index.checked_mul(4)?;
-        let row = self.ty_lists_raw.get(off..off + 4)?;
-        Some(PTy(u32::from_le_bytes([row[0], row[1], row[2], row[3]])))
+        let (row, _) = split_array(self.ty_lists_raw.get(off..)?)?;
+        Some(PTy(u32::from_le_bytes(row)))
     }
 }
 
@@ -5658,6 +5957,7 @@ pub struct AdtHeadInput<'a> {
     pub repr: ReprAttrs,
     pub valid: blaze_build::layout::ValidRange,
     pub variants: &'a [tc::Variant],
+    pub variant_non_exhaustive: &'a [bool],
     pub fields: &'a [tc::Field],
     pub discrs: &'a [i128],
     pub tys: PTys<'a>,
@@ -5666,7 +5966,7 @@ pub struct AdtHeadInput<'a> {
 /// Zero-copy verified view over an mmap'd head record (`BZHD` or extended `BZHV` with
 /// [`DefOrigin`], 32-byte [`FnRowFacts`], [`ObjectTraitView`], and [`AdtHeadView`]).
 ///
-/// `Copy`, `Send + Sync`, zero heap allocations on open.
+/// `Copy`, `Send + Sync`. Large ADTs use temporary scratch for key validation.
 #[derive(Clone, Copy, Debug)]
 pub struct HeadView<'m> {
     bytes: &'m [u8],
@@ -5682,37 +5982,38 @@ pub struct HeadView<'m> {
 }
 
 impl<'m> HeadView<'m> {
-    /// Opens an extended zero-copy `BZHV` head record in place with zero heap allocations
+    /// Opens an extended zero-copy `BZHV` head record in place
     /// (Rule 24: legacy `BZHD` fallback deleted; all `HeadView` records use `BZHV`).
     #[inline]
     pub fn open(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
         HeadView::open_extended(bytes)
     }
 
-    /// Opens and strictly verifies an extended `BZHV` record in place with zero heap
-    /// allocations.
+    /// Opens and strictly verifies an extended `BZHV` record in place.
     pub fn open_extended(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
-        let (hdr, mut rest) = bytes.split_at_checked(28).ok_or(E::Short { what: "BZHV header", at: 0 })?;
-        if &hdr[..4] != EXTENDED_HEAD_MAGIC.as_slice() {
+        let short = || E::Short { what: "BZHV header", at: 0 };
+        let (hdr, mut rest) = split_bytes(bytes, 28).ok_or_else(short)?;
+        let (magic, hdr) = split_bytes(hdr, 4).ok_or_else(short)?;
+        if magic != EXTENDED_HEAD_MAGIC.as_slice() {
             return Err(E::NotThisRecord);
         }
-        let found = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let (version, hdr) = split_array(hdr).ok_or_else(short)?;
+        let found = u32::from_le_bytes(version);
         if found != EXTENDED_HEAD_VERSION {
             return Err(E::Version { found });
         }
-        let mut key_b = [0u8; 16];
-        key_b.copy_from_slice(&hdr[8..24]);
+        let (key_b, trailer) = split_array(hdr).ok_or_else(short)?;
         let key = ItemKey(u128::from_le_bytes(key_b));
-        let kind = head_view_kind_of_bzhd(hdr[24])?;
-        let flags = hdr[25];
-        if hdr[26] != 0 || hdr[27] != 0 {
+        let &[kind, flags, r0, r1] = trailer else { return Err(short()) };
+        let kind = head_view_kind_of_bzhd(kind)?;
+        if r0 != 0 || r1 != 0 {
             return Err(E::Shape { what: "BZHV header reserved bytes must be zero" });
         }
         let (origin, after_origin) = DefOrigin::decode(rest)?;
         rest = after_origin;
 
         let fn_facts = if flags & 0x01 != 0 {
-            let (fb, tail) = rest.split_at_checked(32).ok_or(E::Short { what: "BZHV FnRowFacts", at: bytes.len() - rest.len() })?;
+            let (fb, tail) = split_bytes(rest, 32).ok_or_else(|| E::Short { what: "BZHV FnRowFacts", at: bytes.len() - rest.len() })?;
             let mut arr = [0u8; 32];
             arr.copy_from_slice(fb);
             rest = tail;
@@ -5746,22 +6047,38 @@ impl<'m> HeadView<'m> {
         };
 
         let adt = if flags & 0x10 != 0 {
-            let (a, tail) = decode_adt_head_view(rest)?;
+            let (a, tail) = decode_adt_head_view(rest, key)?;
             rest = tail;
             Some(a)
         } else {
             None
         };
 
-        let (bzhd_len_b, after_len) = rest.split_at_checked(4).ok_or(E::Short { what: "BZHV raw_bzhd len", at: bytes.len() - rest.len() })?;
-        let bzhd_len = usize::try_from(u32::from_le_bytes([bzhd_len_b[0], bzhd_len_b[1], bzhd_len_b[2], bzhd_len_b[3]]))
+        let (bzhd_len_b, after_len) = split_array(rest).ok_or_else(|| E::Short { what: "BZHV raw_bzhd len", at: bytes.len() - rest.len() })?;
+        let bzhd_len = usize::try_from(u32::from_le_bytes(bzhd_len_b))
             .map_err(|_| E::TooBig { what: "BZHV raw_bzhd len" })?;
-        let (raw_bzhd, trailing) = after_len.split_at_checked(bzhd_len).ok_or(E::Short { what: "BZHV raw_bzhd", at: bytes.len() - after_len.len() })?;
+        let (raw_bzhd, trailing) = split_bytes(after_len, bzhd_len).ok_or_else(|| E::Short { what: "BZHV raw_bzhd", at: bytes.len() - after_len.len() })?;
         if !trailing.is_empty() {
             return Err(E::Trailing { at: bytes.len() - trailing.len() });
         }
         if flags & !0x1f != 0 {
             return Err(E::Byte { what: "BZHV flags", byte: flags });
+        }
+        if let Some(facts) = fn_facts {
+            if kind != HeadViewKind::Fn {
+                return Err(E::Shape { what: "BZHV function facts on a non-function head" });
+            }
+            let mut caps = blaze_air::const_eval_seam::ConstUsingCaps::EMPTY;
+            let prefix = read_prefix(raw_bzhd, |param| {
+                caps = caps.union(blaze_driver::world_hooks::capability(param.name));
+            })?;
+            let (fn_key, effects) = prefix.function.ok_or(E::Shape {
+                what: "BZHV function facts require a BZHD function",
+            })?;
+            caps = caps.union(blaze_driver::world_hooks::declared_caps(effects));
+            if fn_key != key || facts.using_caps != caps.bits() {
+                return Err(E::Shape { what: "BZHV function key or using capabilities disagree with BZHD" });
+            }
         }
         Ok(HeadView {
             bytes,
@@ -5886,7 +6203,7 @@ pub fn encode_extended_head<'a>(input: &ExtendedHeadInput<'_>, alloc: Alloc<'a>)
         }
     }
     if let Some(adt) = input.adt {
-        encode_adt_head_input(&mut out, &adt)?;
+        encode_adt_head_input(&mut out, input.key, &adt)?;
     }
     let bzhd_len = u32::try_from(input.raw_bzhd.len()).map_err(|_| E::TooBig { what: "BZHV raw_bzhd" })?;
     out.extend_from_slice(&bzhd_len.to_le_bytes());
@@ -5933,34 +6250,38 @@ fn write_utf8_slice(out: &mut RecordBytes<'_>, s: &str, what: &'static str) -> R
 }
 
 fn read_utf8_slice<'m>(bytes: &'m [u8], what: &'static str) -> Result<(&'m str, &'m [u8]), HeadRecordError> {
-    let (len_b, rest) = bytes.split_at_checked(4).ok_or(E::Short { what, at: 0 })?;
-    let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
+    let (len_b, rest) = split_array(bytes).ok_or_else(|| E::Short { what, at: 0 })?;
+    let len = usize::try_from(u32::from_le_bytes(len_b))
         .map_err(|_| E::TooBig { what })?;
-    let (slice, tail) = rest.split_at_checked(len).ok_or(E::Short { what, at: 4 })?;
+    let (slice, tail) = split_bytes(rest, len).ok_or_else(|| E::Short { what, at: 4 })?;
     let s = core::str::from_utf8(slice).map_err(|_| E::Shape { what })?;
     Ok((s, tail))
 }
 
 fn decode_object_trait_view<'m>(bytes: &'m [u8]) -> Result<(ObjectTraitView<'m>, &'m [u8]), HeadRecordError> {
-    let (hdr, rest) = bytes.split_at_checked(40).ok_or(E::Short { what: "ObjectTraitView header", at: 0 })?;
-    let mut shape = [0u8; 32];
-    shape.copy_from_slice(&hdr[..32]);
-    let sc = usize::try_from(u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]])).map_err(|_| E::TooBig { what: "ObjectTrait supers" })?;
-    let mc = usize::try_from(u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]])).map_err(|_| E::TooBig { what: "ObjectTrait methods" })?;
+    let short = || E::Short { what: "ObjectTraitView header", at: 0 };
+    let (shape, rest) = split_array(bytes).ok_or_else(short)?;
+    let (sc, rest) = split_array(rest).ok_or_else(short)?;
+    let (mc, rest) = split_array(rest).ok_or_else(short)?;
+    let sc = usize::try_from(u32::from_le_bytes(sc)).map_err(|_| E::TooBig { what: "ObjectTrait supers" })?;
+    let mc = usize::try_from(u32::from_le_bytes(mc)).map_err(|_| E::TooBig { what: "ObjectTrait methods" })?;
     let sbytes = sc.checked_mul(24).ok_or(E::TooBig { what: "ObjectTrait supers bytes" })?;
     let mbytes = mc.checked_mul(20).ok_or(E::TooBig { what: "ObjectTrait methods bytes" })?;
-    let (supers_raw, r1) = rest.split_at_checked(sbytes).ok_or(E::Short { what: "ObjectTrait supers", at: 40 })?;
-    let (methods_raw, tail) = r1.split_at_checked(mbytes).ok_or(E::Short { what: "ObjectTrait methods", at: 40 + sbytes })?;
-    for i in 0..mc {
-        let row = &methods_raw[i * 20..(i + 1) * 20];
-        if row[16] > 2 || row[17] != 0 || row[18] != 0 || row[19] != 0 {
-            return Err(E::Byte { what: "ObjectMethod dispatch/padding", byte: row[16] });
+    let (supers_raw, r1) = split_bytes(rest, sbytes).ok_or_else(|| E::Short { what: "ObjectTrait supers", at: 40 })?;
+    let (methods_raw, tail) = split_bytes(r1, mbytes).ok_or_else(|| E::Short { what: "ObjectTrait methods", at: 40 + sbytes })?;
+    for row in methods_raw.chunks_exact(20) {
+        let &[.., dispatch, a, b, c] = row else { return Err(E::Short { what: "ObjectMethod", at: 40 + sbytes }) };
+        if dispatch > 2 || a != 0 || b != 0 || c != 0 {
+            return Err(E::Byte { what: "ObjectMethod dispatch/padding", byte: dispatch });
         }
     }
     Ok((ObjectTraitView { shape: ContentId(shape), supers_raw, methods_raw }, tail))
 }
 
-fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> Result<(), HeadRecordError> {
+fn encode_adt_head_input(out: &mut RecordBytes<'_>, owner: ItemKey, adt: &AdtHeadInput<'_>) -> Result<(), HeadRecordError> {
+    crate::front_words::check_repr(adt.repr).map_err(|what| E::Shape { what })?;
+    AdtRow::validate_variants(owner, adt.kind, adt.variants, adt.variant_non_exhaustive, adt.fields.len(), *out.allocator())
+        .map_err(|what| E::Shape { what })?;
     out.push(match adt.kind {
         tc::AdtKind::Struct => 0,
         tc::AdtKind::Enum => 1,
@@ -6011,7 +6332,7 @@ fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> R
     out.extend_from_slice(&dc.to_le_bytes());
     out.extend_from_slice(&nc.to_le_bytes());
     out.extend_from_slice(&lc.to_le_bytes());
-    for v in adt.variants {
+    for (v, &marked) in adt.variants.iter().zip(adt.variant_non_exhaustive.iter()) {
         out.extend_from_slice(&v.key.0.to_le_bytes());
         out.extend_from_slice(&v.name.0.to_le_bytes());
         let c = match v.ctor {
@@ -6019,7 +6340,7 @@ fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> R
             tc::CtorKind::Tuple => 1u8,
             tc::CtorKind::Unit => 2u8,
         };
-        out.extend_from_slice(&[c, 0, 0, 0]);
+        out.extend_from_slice(&[c, u8::from(v.is_cold), u8::from(marked), 0]);
         out.extend_from_slice(&v.fields.start.to_le_bytes());
         out.extend_from_slice(&v.fields.len.to_le_bytes());
     }
@@ -6050,9 +6371,12 @@ fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
     use blaze_typeck::typed_body::{AirTy, ConstBitsId, ItemId, PortableTy as T, Range, encode_ty};
 
     let mut row = [0; HEAD_TY_BYTES];
-    let (words, extra) = row.split_at_mut(20);
-    let item = |extra: &mut [u8], key: ItemKey| {
-        extra[..16].copy_from_slice(&key.0.to_le_bytes());
+    let [tag, _, _, _, payload @ ..] = &mut row;
+    let mut identity = [0; 16];
+    let mut member = [0; 8];
+    let extra = &mut identity;
+    let item = |extra: &mut [u8; 16], key: ItemKey| {
+        *extra = key.0.to_le_bytes();
         ItemId(0)
     };
     let range = |l: List| Range { start: l.start, end: l.start.wrapping_add(l.len) };
@@ -6104,30 +6428,31 @@ fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
         PNode::FnPtr(l, h) => T::FnPtr { sig: range(l), header: h.bits() },
         PNode::Future(e, a, b) => T::Future { ordinal: e.0, env: AirTy(a.0), output: AirTy(b.0) },
         PNode::Alias { trait_, name, args } => {
-            extra[16..].copy_from_slice(&name.0.to_le_bytes());
+            member = name.0.to_le_bytes();
             T::Alias { item: item(extra, trait_), member: ItemId(0), args: range(args) }
         },
         PNode::ExProj { trait_, name, args, term } => {
-            extra[16..].copy_from_slice(&name.0.to_le_bytes());
+            member = name.0.to_le_bytes();
             T::ExProjection { item: item(extra, trait_), args: range(args), term: AirTy(term.0) }
         },
         PNode::ConstValue { ty, bits } => {
-            extra[..16].copy_from_slice(&bits.to_le_bytes());
+            *extra = bits.to_le_bytes();
             T::ConstValue { ty: AirTy(ty.0), bits: ConstBitsId(0) }
         },
         PNode::Infer => {
-            words[0] = HEAD_TY_INFER;
+            *tag = HEAD_TY_INFER;
             return row;
         }
         PNode::Error => {
-            words[0] = HEAD_TY_ERROR;
+            *tag = HEAD_TY_ERROR;
             return row;
         }
     };
     let wire = encode_ty(ty);
-    words[0] = wire.tag;
-    for (bytes, word) in words[4..].chunks_exact_mut(4).zip(wire.w) {
-        bytes.copy_from_slice(&word.to_le_bytes());
+    *tag = wire.tag;
+    let words = wire.w.into_iter().flat_map(u32::to_le_bytes);
+    for (dst, byte) in payload.iter_mut().zip(words.chain(identity).chain(member)) {
+        *dst = byte;
     }
     row
 }
@@ -6135,14 +6460,14 @@ fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
 fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
     use blaze_typeck::typed_body::{PortableTy as T, Range, TyWords, decode_ty};
 
-    let key = ItemKey(u128::from_le_bytes(row[20..36].try_into().ok()?));
-    let name = Name(u64::from_le_bytes(row[36..44].try_into().ok()?));
+    let key = ItemKey(u128::from_le_bytes(row.get(20..36)?.try_into().ok()?));
+    let name = Name(u64::from_le_bytes(row.get(36..44)?.try_into().ok()?));
     let list = |r: Range| List { start: r.start, len: r.end.wrapping_sub(r.start) };
     let mut words = [0; 4];
-    for (word, bytes) in words.iter_mut().zip(row[4..20].chunks_exact(4)) {
+    for (word, bytes) in words.iter_mut().zip(row.get(4..20)?.chunks_exact(4)) {
         *word = u32::from_le_bytes(bytes.try_into().ok()?);
     }
-    let ty = match row[0] {
+    let ty = match *row.first()? {
         HEAD_TY_INFER => PNode::Infer,
         HEAD_TY_ERROR => PNode::Error,
         tag => match decode_ty(TyWords::new(tag, words))? {
@@ -6201,41 +6526,49 @@ fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
     (write_head_ty(ty) == *row).then_some(ty)
 }
 
-fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8]), HeadRecordError> {
-    let (hdr, rest) = bytes.split_at_checked(68).ok_or(E::Short { what: "AdtHeadView header", at: 0 })?;
-    let kind = match hdr[0] {
+fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadView<'m>, &'m [u8]), HeadRecordError> {
+    let short = || E::Short { what: "AdtHeadView header", at: 0 };
+    let (hdr, rest) = split_bytes(bytes, 68).ok_or_else(short)?;
+    let &[kind, repr_bits, int_tag, int_byte, packed_tag, pack, align_tag, alignment,
+        g0, g1, g2, g3, vflags, reserved, wlo, whi, ..] = hdr else {
+        return Err(short());
+    };
+    let kind = match kind {
         0 => tc::AdtKind::Struct,
         1 => tc::AdtKind::Enum,
         2 => tc::AdtKind::Union,
         byte => return Err(E::Byte { what: "AdtHeadView kind", byte }),
     };
-    let repr_bits = hdr[1];
     if repr_bits & !0x3f != 0 {
         return Err(E::Byte { what: "AdtHeadView repr_bits", byte: repr_bits });
     }
-    let int = match hdr[2] {
+    for (tag, payload) in [(int_tag, int_byte), (packed_tag, pack), (align_tag, alignment)] {
+        if tag == 0 && payload != 0 {
+            return Err(E::Shape { what: "an absent AdtHeadView repr option has a nonzero payload" });
+        }
+    }
+    let int = match int_tag {
         0 => None,
-        1 => Some(IntRepr::Signed(int_of(hdr[3])?)),
-        2 => Some(IntRepr::Unsigned(uint_of(hdr[3])?)),
+        1 => Some(IntRepr::Signed(int_of(int_byte).ok_or_else(|| E::Byte { what: "an integer type", byte: int_byte })?)),
+        2 => Some(IntRepr::Unsigned(uint_of(int_byte).ok_or_else(|| E::Byte { what: "an unsigned integer type", byte: int_byte })?)),
         byte => return Err(E::Byte { what: "AdtHeadView repr int tag", byte }),
     };
-    let packed = match hdr[4] {
+    let packed = match packed_tag {
         0 => None,
-        1 => Some(hdr[5]),
+        1 => Some(pack),
         byte => return Err(E::Byte { what: "AdtHeadView repr packed tag", byte }),
     };
-    let align = match hdr[6] {
+    let align = match align_tag {
         0 => None,
-        1 => Some(hdr[7]),
+        1 => Some(alignment),
         byte => return Err(E::Byte { what: "AdtHeadView repr align tag", byte }),
     };
-    let generics = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    let vflags = hdr[12];
+    let generics = u32::from_le_bytes([g0, g1, g2, g3]);
     let has_wire = repr_bits & 32 != 0;
-    if vflags & !0x03 != 0 || hdr[13] != 0 || (!has_wire && (hdr[14] != 0 || hdr[15] != 0)) {
+    if vflags & !0x03 != 0 || reserved != 0 || (!has_wire && (wlo != 0 || whi != 0)) {
         return Err(E::Byte { what: "AdtHeadView valid flags", byte: vflags });
     }
-    let wire_version = has_wire.then_some(u16::from_le_bytes([hdr[14], hdr[15]]));
+    let wire_version = has_wire.then_some(u16::from_le_bytes([wlo, whi]));
     let repr = ReprAttrs {
         c: repr_bits & 1 != 0,
         int,
@@ -6247,34 +6580,91 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
         soa: repr_bits & 16 != 0,
         wire_version,
     };
-    let mut vs = [0u8; 16];
-    vs.copy_from_slice(&hdr[16..32]);
-    let mut ve = [0u8; 16];
-    ve.copy_from_slice(&hdr[32..48]);
+    let repr = crate::front_words::check_repr(repr).map_err(|what| E::Shape { what })?;
+    let vs: [u8; 16] = hdr.get(16..32).ok_or_else(short)?.try_into().map_err(|_| short())?;
+    let ve: [u8; 16] = hdr.get(32..48).ok_or_else(short)?.try_into().map_err(|_| short())?;
+    if (vflags & 1 == 0 && vs != [0; 16]) || (vflags & 2 == 0 && ve != [0; 16]) {
+        return Err(E::Shape { what: "an absent AdtHeadView valid range bound has a nonzero payload" });
+    }
     let valid = blaze_build::layout::ValidRange {
         start: (vflags & 1 != 0).then_some(u128::from_le_bytes(vs)),
         end: (vflags & 2 != 0).then_some(u128::from_le_bytes(ve)),
     };
-    let vc = usize::try_from(u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]])).map_err(|_| E::TooBig { what: "AdtHeadView variants" })?;
-    let fc = usize::try_from(u32::from_le_bytes([hdr[52], hdr[53], hdr[54], hdr[55]])).map_err(|_| E::TooBig { what: "AdtHeadView fields" })?;
-    let dc = usize::try_from(u32::from_le_bytes([hdr[56], hdr[57], hdr[58], hdr[59]])).map_err(|_| E::TooBig { what: "AdtHeadView discrs" })?;
-    let nc = usize::try_from(u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]])).map_err(|_| E::TooBig { what: "AdtHeadView ty nodes" })?;
-    let lc = usize::try_from(u32::from_le_bytes([hdr[64], hdr[65], hdr[66], hdr[67]])).map_err(|_| E::TooBig { what: "AdtHeadView ty lists" })?;
+    let count = |range: core::ops::Range<usize>| {
+        let word = hdr.get(range).ok_or_else(short)?.try_into().map_err(|_| short())?;
+        Ok::<u32, HeadRecordError>(u32::from_le_bytes(word))
+    };
+    let vc = usize::try_from(count(48..52)?).map_err(|_| E::TooBig { what: "AdtHeadView variants" })?;
+    let field_count = count(52..56)?;
+    let fc = usize::try_from(field_count).map_err(|_| E::TooBig { what: "AdtHeadView fields" })?;
+    let dc = usize::try_from(count(56..60)?).map_err(|_| E::TooBig { what: "AdtHeadView discrs" })?;
+    let nc = usize::try_from(count(60..64)?).map_err(|_| E::TooBig { what: "AdtHeadView ty nodes" })?;
+    let lc = usize::try_from(count(64..68)?).map_err(|_| E::TooBig { what: "AdtHeadView ty lists" })?;
     let vbytes = vc.checked_mul(36).ok_or(E::TooBig { what: "AdtHeadView variants bytes" })?;
     let fbytes = fc.checked_mul(12).ok_or(E::TooBig { what: "AdtHeadView fields bytes" })?;
     let dbytes = dc.checked_mul(16).ok_or(E::TooBig { what: "AdtHeadView discrs bytes" })?;
     let nbytes = nc.checked_mul(HEAD_TY_BYTES).ok_or(E::TooBig { what: "AdtHeadView ty nodes bytes" })?;
     let lbytes = lc.checked_mul(4).ok_or(E::TooBig { what: "AdtHeadView ty lists bytes" })?;
-    let (variants_raw, r1) = rest.split_at_checked(vbytes).ok_or(E::Short { what: "AdtHeadView variants", at: 68 })?;
-    let (fields_raw, r2) = r1.split_at_checked(fbytes).ok_or(E::Short { what: "AdtHeadView fields", at: 68 + vbytes })?;
-    let (discrs_raw, r3) = r2.split_at_checked(dbytes).ok_or(E::Short { what: "AdtHeadView discrs", at: 68 + vbytes + fbytes })?;
-    let (ty_nodes_raw, r4) = r3.split_at_checked(nbytes).ok_or(E::Short { what: "AdtHeadView ty nodes", at: 68 + vbytes + fbytes + dbytes })?;
-    let (ty_lists_raw, tail) = r4.split_at_checked(lbytes).ok_or(E::Short { what: "AdtHeadView ty lists", at: 68 + vbytes + fbytes + dbytes + nbytes })?;
-    for i in 0..vc {
-        let row = &variants_raw[i * 36..(i + 1) * 36];
-        if row[24] > 2 || row[25] != 0 || row[26] != 0 || row[27] != 0 {
-            return Err(E::Byte { what: "AdtHeadView variant ctor/padding", byte: row[24] });
+    let (variants_raw, r1) = split_bytes(rest, vbytes).ok_or_else(|| E::Short { what: "AdtHeadView variants", at: 68 })?;
+    let (fields_raw, r2) = split_bytes(r1, fbytes).ok_or_else(|| E::Short { what: "AdtHeadView fields", at: 68 + vbytes })?;
+    let (discrs_raw, r3) = split_bytes(r2, dbytes).ok_or_else(|| E::Short { what: "AdtHeadView discrs", at: 68 + vbytes + fbytes })?;
+    let (ty_nodes_raw, r4) = split_bytes(r3, nbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty nodes", at: 68 + vbytes + fbytes + dbytes })?;
+    let (ty_lists_raw, tail) = split_bytes(r4, lbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty lists", at: 68 + vbytes + fbytes + dbytes + nbytes })?;
+    let variant_key = |row: &[u8]| -> Result<[u8; 16], E> {
+        let bad = || E::Shape { what: "an incomplete AdtHeadView variant key" };
+        row.get(..16).ok_or_else(bad)?.try_into().map_err(|_| bad())
+    };
+    for row in variants_raw.chunks_exact(36) {
+        let key = variant_key(row)?;
+        if key == [0; 16] || key == owner.0.to_le_bytes() {
+            return Err(E::Shape { what: "an AdtHeadView variant key is zero or equals its owner" });
         }
+        let Some(&[ctor, cold, marked, padding, s0, s1, s2, s3, l0, l1, l2, l3]) = row.get(24..) else {
+            return Err(E::Shape { what: "an incomplete AdtHeadView variant" });
+        };
+        let start = u32::from_le_bytes([s0, s1, s2, s3]);
+        let len = u32::from_le_bytes([l0, l1, l2, l3]);
+        if start.checked_add(len).map_or(true, |end| end > field_count) {
+            return Err(E::Shape { what: "a variant's fields run past the ADT's" });
+        }
+        if cold > 1 {
+            return Err(E::Byte { what: "AdtHeadView variant cold marker", byte: cold });
+        }
+        if marked > 1 || (marked != 0 && kind != tc::AdtKind::Enum) {
+            return Err(E::Byte { what: "AdtHeadView variant non-exhaustive marker", byte: marked });
+        }
+        if ctor > 2 || padding != 0 {
+            return Err(E::Byte { what: "AdtHeadView variant ctor/padding", byte: ctor });
+        }
+        if kind == tc::AdtKind::Union && ctor == 1 {
+            return Err(E::Shape { what: "a union cannot have a tuple constructor" });
+        }
+    }
+    // Sort full keys in scratch so even a shared prefix costs O(n log n).
+    // The mapped rows stay in declaration order.
+    const INLINE_KEYS: usize = 16;
+    let duplicate = |keys: &mut [[u8; 16]]| -> Result<bool, E> {
+        for (key, row) in keys.iter_mut().zip(variants_raw.chunks_exact(36)) {
+            *key = variant_key(row)?;
+        }
+        keys.sort_unstable();
+        Ok(keys.windows(2).any(|pair| matches!(pair, [a, b] if a == b)))
+    };
+    let mut inline = [[0; 16]; INLINE_KEYS];
+    let has_duplicate = if let Some(keys) = inline.get_mut(..vc) {
+        duplicate(keys)?
+    } else {
+        blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
+            let rows = variants_raw.chunks_exact(36).len();
+            let alloc = blaze_own::Erased::new(frame);
+            let alloc = alloc.handle();
+            let mut keys = with alloc = alloc { guard(CapVec::try_with_capacity(rows).map_err(|_| E::TooBig { what: "AdtHeadView variant keys" })?, alloc) };
+            with alloc = alloc { keys.0.resize(rows, [0u8; 16]); }
+            duplicate(&mut keys.0)
+        })?
+    };
+    if has_duplicate {
+        return Err(E::Shape { what: "duplicate AdtHeadView variant key" });
     }
     Ok((
         AdtHeadView {
@@ -6299,7 +6689,17 @@ mod region_tests {
     //! the regions digest and not the erased one; an old form, a refused head and no head are
     //! each named by the reader.
 
-    use super::*;
+    use super::{
+        AdtHeadInput, AdtRow, Arity, AssocSides, CapVec, ClauseRegions, CoherenceMarks, ContentId,
+        Count, Covariant, CtorSig, DefOrigin, E, EncodeScratch, ExtendedHeadInput, FiledRegions,
+        FnHead, FnRowFacts, Head, HeadRecordError, HeadRef, HeadRegions, HeadView, HeadViewKind,
+        ItemKey, LibKey, LifetimeParams, List, Mem, Name, NotLaidWhy, OwnedVec, PNode, PTy,
+        PortableTys, ROutlives, RRegion, RecordBytes, RegionCol, RegionError, RegionFacts,
+        RegionTable, RegionsUnread, ReprAttrs, SelfTy, SigPart, SuperLifetime, SuperLifetimes,
+        TraitHead, UintTy, Unlaid, UnreadWhy, VERSION, checker_of, decode, decode_adt_head_view,
+        encode, encode_adt_head_input, encode_extended_head, encode_with_digests_into, form_of,
+        missing_origin, reader_digest, regions_digest, same, tc,
+    };
     use blaze_typeck::{Abi, FnPtrHeader, Mutbl, Safety};
 
     const RUST: FnPtrHeader = FnPtrHeader { abi: Abi::Rust, safety: Safety::Safe, c_variadic: false };
@@ -6326,7 +6726,7 @@ mod region_tests {
                 assert_ne!(w.name(), u.name(), "ORACLE: {w:?} and {u:?} share a name");
             }
         }
-        assert_eq!(Unlaid::of_bytes(Unlaid::ALL.len() as u8, [0; Unlaid::DETAIL]), None, "CONTROL: a byte past the kinds read as one");
+        assert_eq!(Unlaid::of_bytes(crate::must_ok(u8::try_from(Unlaid::ALL.len()), "unlaid tag count"), [0; Unlaid::DETAIL]), None, "CONTROL: a byte past the kinds read as one");
     }
 
     /// `NotLaid` carries its cause and its signature part through its detail bytes, every cause
@@ -6345,7 +6745,7 @@ mod region_tests {
                 let u = Unlaid::NotLaid { why, part };
                 assert_eq!(Unlaid::of_bytes(u.byte(), u.detail()), Some(u), "ORACLE: {u:?} does not read back from its bytes");
                 let mut class = std::string::String::new();
-                u.class(&mut class).unwrap();
+                crate::must_ok(u.class(&mut class), "class");
                 assert!(class.starts_with("NotLaid/") && class.len() < 100 && !class.contains("] "), "ORACLE: {u:?}'s class {class:?}");
                 assert!(class.contains(why.name()) && class.ends_with(part.name()), "ORACLE: {u:?}'s class {class:?} does not name its cause and part");
                 classes.push(class);
@@ -6357,7 +6757,7 @@ mod region_tests {
         assert_eq!(classes.len(), NotLaidWhy::ALL.len() * 4, "ORACLE: two causes or parts share a class");
         let good = Unlaid::NotLaid { why: NotLaidWhy::ProjectionBoundElsewhere, part: SigPart::Output }.detail();
         let mut bad = good;
-        bad[0] = NotLaidWhy::ALL.len() as u8;
+        bad[0] = crate::must_ok(u8::try_from(NotLaidWhy::ALL.len()), "reason count");
         assert_eq!(Unlaid::of_bytes(0, bad), None, "CONTROL: a cause byte past the causes read as one");
         let mut bad = good;
         bad[1] = 4;
@@ -6395,17 +6795,17 @@ mod region_tests {
     }
 
     fn tys() -> Tys {
-        let tys = super::super::rows::stable_tys(a()).expect("a stable table");
-        let u = tys.intern_shared(PNode::Uint(UintTy::U8)).unwrap();
-        let r = tys.intern_shared(PNode::Ref(Mutbl::Not, u)).unwrap();
-        let s = tys.intern_shared(PNode::Adt(S, List::EMPTY)).unwrap();
-        let io = tys.intern_list_shared(&[r, s]).unwrap();
-        let f = tys.intern_shared(PNode::FnPtr(io, RUST)).unwrap();
+        let tys = crate::must_ok(super::super::rows::stable_tys(a()), "a stable table");
+        let u = crate::must_ok(tys.intern_shared(PNode::Uint(UintTy::U8)), "intern shared type");
+        let r = crate::must_ok(tys.intern_shared(PNode::Ref(Mutbl::Not, u)), "intern shared type");
+        let s = crate::must_ok(tys.intern_shared(PNode::Adt(S, List::EMPTY)), "intern shared type");
+        let io = crate::must_ok(tys.intern_list_shared(&[r, s]), "intern shared type list");
+        let f = crate::must_ok(tys.intern_shared(PNode::FnPtr(io, RUST)), "intern shared type");
         Tys { tys, r, s, f }
     }
 
     fn lay(t: &Tys, ty: PTy, slots: &[RRegion]) -> RegionCol<Mem> {
-        RegionCol::lay(t.tys.view(), ty, &Toy, slots, a()).unwrap_or_else(|e| panic!("lay: {e}"))
+        RegionCol::lay(&t.tys.view(), ty, &Toy, slots, a()).unwrap_or_else(|e| panic!("lay: {e}"))
     }
 
     /// A head with every part: two parameters (`'b` late, `'a: 'static`), the signature, a
@@ -6415,8 +6815,8 @@ mod region_tests {
     fn every_part(t: &Tys, out: RRegion) -> FiledRegions {
         let (p0, p1) = (RRegion::Param(0), RRegion::Param(1));
         let mut params = LifetimeParams::new_in(2, a());
-        params.set_late(1).unwrap();
-        params.add_outlives(p0, RRegion::Static).unwrap();
+        crate::must_ok(params.set_late(1), "set late");
+        crate::must_ok(params.add_outlives(p0, RRegion::Static), "add outlives");
         let mut r = HeadRegions::new_in(params, a());
         r.sig = Some(lay(t, t.f, &[p0, out]));
         r.written_output = Some(lay(t, t.s, &[p1]));
@@ -6434,8 +6834,8 @@ mod region_tests {
     }
 
     fn ctor(t: &Tys) -> CtorSig {
-        let mut inputs = Vec::with_capacity_in(1, a());
-        inputs.push(t.r);
+        let mut inputs = OwnedVec::with_capacity_in(1, a());
+        inputs.push_in(t.r);
         CtorSig { adt: S, generics: 0, inputs, output: t.s }
     }
 
@@ -6471,7 +6871,26 @@ mod region_tests {
     }
 
     fn tys_empty() -> PortableTys<'static> {
-        super::super::rows::stable_tys(a()).expect("a stable table")
+        crate::must_ok(super::super::rows::stable_tys(a()), "a stable table")
+    }
+
+    #[test]
+    fn truncated_head_preserves_the_first_failed_field() {
+        let t = tys();
+        let bytes = record(&t, &ctor(&t), None);
+        for (end, field, offset) in [
+            (3, "the magic", 0),
+            (7, "the version", 4),
+            (8, "the head's kind", 8),
+            (12, "the term table", 9),
+            (13, "the term table", 9),
+        ] {
+            assert!(matches!(decode(&bytes[..end], None, &tys_empty(), a()),
+                Err(E::Short { what, at }) if what == field && at == offset));
+        }
+        for end in 0..bytes.len() {
+            assert!(decode(&bytes[..end], None, &tys_empty(), a()).is_err(), "opened prefix of length {end}");
+        }
     }
 
     /// Every part read back is the part written, through the reader too.
@@ -6488,10 +6907,10 @@ mod region_tests {
         assert!(back.parts.arity == filed.parts.arity);
 
         let table = RegionTable::new_in(a());
-        table.file(CTOR, back);
+        crate::must_ok(table.file(CTOR, back), "file constructor regions");
         let read = table.reader(a());
         let (p0, p1) = (RRegion::Param(0), RRegion::Param(1));
-        let s = read.sig(CTOR).expect("the signature");
+        let s = crate::must_ok(read.sig(CTOR), "the signature");
         assert_eq!(s.params.count(), 2);
         assert_eq!(s.params.is_late(1), Ok(true));
         assert_eq!(s.params.is_late(0), Ok(false));
@@ -6500,22 +6919,22 @@ mod region_tests {
         assert_eq!(s.col.child(0), Some(&[p0][..]));
         assert_eq!(s.col.child(1), Some(&[p0][..]));
         assert_eq!(s.written_output.map(|c| c.ty()), Some(t.s));
-        let clauses = read.clauses(CTOR).expect("the clauses");
+        let clauses = crate::must_ok(read.clauses(CTOR), "the clauses");
         assert_eq!(clauses.len(), 2);
         assert_eq!((clauses[0].nth, clauses[0].binders), (0, 1));
         assert_eq!(clauses[0].col.as_slice(), [RRegion::Late { binder: 0, var: 0 }]);
         assert_eq!((clauses[1].nth, clauses[1].col.ty()), (2, t.s));
         // Asked again: the same views, kept.
-        assert_eq!(read.clauses(CTOR).expect("again").len(), 2);
-        assert_eq!(read.outlives(CTOR).expect("outlives"), [ROutlives::Type { clause: 0, region: RRegion::Static }, ROutlives::Region { long: p0, short: p1 }]);
-        assert_eq!(read.field(CTOR, 0, 0).expect("the field").as_slice(), [p0]);
+        assert_eq!(crate::must_ok(read.clauses(CTOR), "again").len(), 2);
+        assert_eq!(crate::must_ok(read.outlives(CTOR), "outlives"), [ROutlives::Type { clause: 0, region: RRegion::Static }, ROutlives::Region { long: p0, short: p1 }]);
+        assert_eq!(crate::must_ok(read.field(CTOR, 0, 0), "the field").as_slice(), [p0]);
         assert_eq!(read.field(CTOR, 0, 1).map(|_| ()), Err(RegionsUnread { item: CTOR, why: UnreadWhy::NoHead }));
-        let (self_, trait_) = read.impl_header(CTOR).expect("the impl header");
+        let (self_, trait_) = crate::must_ok(read.impl_header(CTOR), "the impl header");
         assert_eq!((self_.ty(), self_.as_slice()), (t.s, &[p0][..]));
         assert_eq!(trait_.map(|c| c.ty()), Some(t.r));
-        let a_ = read.impl_assoc(CTOR, ASSOC_A).expect("the first associated type");
+        let a_ = crate::must_ok(read.impl_assoc(CTOR, ASSOC_A), "the first associated type");
         assert_eq!((a_.ty(), a_.as_slice()), (t.r, &[p0][..]));
-        let b_ = read.impl_assoc(CTOR, ASSOC_B).expect("the second associated type");
+        let b_ = crate::must_ok(read.impl_assoc(CTOR, ASSOC_B), "the second associated type");
         assert_eq!((b_.ty(), b_.as_slice()), (t.s, &[RRegion::Static][..]));
         // CONTROL: a name not filed is `NoHead`, never another name's column.
         assert_eq!(read.impl_assoc(CTOR, Name(3)).map(|_| ()), Err(RegionsUnread { item: CTOR, why: UnreadWhy::NoHead }));
@@ -6535,7 +6954,7 @@ mod region_tests {
         // clauses (4), outlives (4), fields (4), impl header (1), associated types (4),
         // captures (1).
         let mut params = LifetimeParams::new_in(1, a());
-        params.add_outlives(p0, RRegion::Static).unwrap();
+        crate::must_ok(params.add_outlives(p0, RRegion::Static), "add outlives");
         let mut r = HeadRegions::new_in(params, a());
         r.sig = Some(lay(&t, t.f, &[p0, p0]));
         let filed = FiledRegions::new(r, &Toy, t.tys.view(), a()).unwrap_or_else(|e| panic!("filed: {e}"));
@@ -6553,7 +6972,7 @@ mod region_tests {
         short.extend_from_slice(&bytes[count_at + 4..slots_end - one_slot]);
         short.extend_from_slice(&bytes[slots_end..]);
         match decode(&short, None, &tys_empty(), a()) {
-            Err(HeadRecordError::Regions { what, error: RegionError::Length { want: 2, got: 1, .. } }) => assert_eq!(what, "a head's signature column"),
+            Err(HeadRecordError::Regions { what, error }) if matches!(*error, RegionError::Length { want: 2, got: 1, .. }) => assert_eq!(what, "a head's signature column"),
             Err(e) => panic!("a short column refused for another reason: {e}"),
             Ok(_) => panic!("a column one slot short was opened"),
         }
@@ -6562,7 +6981,7 @@ mod region_tests {
         let last_param = slots_end - 4;
         past[last_param..slots_end].copy_from_slice(&1u32.to_le_bytes());
         assert!(
-            matches!(decode(&past, None, &tys_empty(), a()), Err(HeadRecordError::Regions { error: RegionError::LifetimePast { index: 1, count: 1 }, .. })),
+            matches!(decode(&past, None, &tys_empty(), a()), Err(HeadRecordError::Regions { error, .. }) if matches!(*error, RegionError::LifetimePast { index: 1, count: 1 })),
             "a `Param` past the head's count was opened"
         );
     }
@@ -6584,10 +7003,10 @@ mod region_tests {
         assert_eq!(regions(hx), regions(hx), "one head, two digests");
 
         // CONTROL: an erased edit, `fn(&u8) -> &u8` in place of `fn(&u8) -> S`, moves both.
-        let io = t.tys.intern_list_shared(&[t.r, t.r]).unwrap();
-        let f2 = t.tys.intern_shared(PNode::FnPtr(io, RUST)).unwrap();
-        let mut sig2_inputs = Vec::with_capacity_in(1, a());
-        sig2_inputs.push(t.r);
+        let io = crate::must_ok(t.tys.intern_list_shared(&[t.r, t.r]), "intern shared type list");
+        let f2 = crate::must_ok(t.tys.intern_shared(PNode::FnPtr(io, RUST)), "intern shared type");
+        let mut sig2_inputs = OwnedVec::with_capacity_in(1, a());
+        sig2_inputs.push_in(t.r);
         let sig2 = CtorSig { adt: S, generics: 0, inputs: sig2_inputs, output: t.r };
         let mut r2 = HeadRegions::new_in(LifetimeParams::new_in(2, a()), a());
         r2.sig = Some(lay(&t, f2, &[RRegion::Param(0), RRegion::Param(0)]));
@@ -6612,14 +7031,14 @@ mod region_tests {
         };
         assert_eq!(form_of(&e), Some(VERSION - 1));
         let table = RegionTable::new_in(a());
-        table.file_form(CTOR, VERSION - 1);
-        table.file_refused(ItemKey(0xbad));
+        crate::must_ok(table.file_form(CTOR, VERSION - 1), "file form");
+        crate::must_ok(table.file_refused(ItemKey(0xbad)), "file refused");
         let read = table.reader(a());
         assert_eq!(read.sig(CTOR).map(|_| ()), Err(RegionsUnread { item: CTOR, why: UnreadWhy::RecordForm { found: VERSION - 1 } }));
         assert_eq!(read.clauses(ItemKey(0xbad)).map(|_| ()), Err(RegionsUnread { item: ItemKey(0xbad), why: UnreadWhy::HeadRefused }));
         assert_eq!(read.lifetime_params(ItemKey(0x404)).map(|_| ()), Err(RegionsUnread { item: ItemKey(0x404), why: UnreadWhy::NoHead }));
         // CONTROL: rebuilt and filed, the same item reads.
-        table.file(CTOR, filed);
+        crate::must_ok(table.file(CTOR, filed), "file constructor regions");
         assert!(table.reader(a()).sig(CTOR).is_ok(), "CONTROL: a rebuilt head's regions do not read");
     }
 
@@ -6656,40 +7075,238 @@ mod region_tests {
         );
         assert!(matches!(filed([ASSOC_A, ASSOC_A], 1), Err(HeadRecordError::Shape { .. })), "one associated type name filed twice");
         assert!(
-            matches!(filed([ASSOC_A, ASSOC_B], 0), Err(HeadRecordError::Regions { what: "an impl's associated type column", error: RegionError::LifetimePast { index: 0, count: 0 } })),
+            matches!(filed([ASSOC_A, ASSOC_B], 0), Err(HeadRecordError::Regions { what: "an impl's associated type column", error }) if matches!(*error, RegionError::LifetimePast { index: 0, count: 0 })),
             "an associated type column naming a `Param` past the impl's count was filed"
         );
         let control = filed([ASSOC_A, ASSOC_B], 1);
         assert!(control.is_ok(), "CONTROL: columns in name order were refused: {:?}", control.err().map(|e| std::format!("{e}")));
     }
 
-    /// A head record written with the previous layout version (`50`, as well as legacy `49`/`34`) is
-    /// rejected cleanly.
+    /// The previous layout lacks the variant's `#[non_exhaustive]` flag.
     #[test]
-    fn previous_version_50_is_rejected() {
+    fn previous_head_layouts_are_rejected() {
         let t = tys();
         let sig = ctor(&t);
         let filed = every_part(&t, RRegion::Param(0));
         let mut old = record(&t, &sig, Some(&filed));
-        old[4..8].copy_from_slice(&50u32.to_le_bytes());
-        let err50 = decode(&old, None, &tys_empty(), a()).err().expect("version 50 must be rejected");
-        assert_eq!(form_of(&err50), Some(50));
-        old[4..8].copy_from_slice(&49u32.to_le_bytes());
-        let err = decode(&old, None, &tys_empty(), a()).err().expect("version 49 must be rejected");
-        assert_eq!(form_of(&err), Some(49));
-        old[4..8].copy_from_slice(&34u32.to_le_bytes());
-        let err34 = decode(&old, None, &tys_empty(), a()).err().expect("version 34 must be rejected");
-        assert_eq!(form_of(&err34), Some(34));
+        for version in [VERSION - 1, 62, 61, 50, 49, 34] {
+            old[4..8].copy_from_slice(&version.to_le_bytes());
+            let err = crate::must_err(decode(&old, None, &tys_empty(), a()).map(|_| ()), "old version must be rejected");
+            assert_eq!(form_of(&err), Some(version));
+        }
+    }
+
+    fn unit_variants() -> [tc::Variant; 2] {
+        let cold = tc::Variant {
+            key: ItemKey(71),
+            name: Name::of("Slow"),
+            ctor: tc::CtorKind::Unit,
+            is_cold: true,
+            fields: List { start: 0, len: 0 },
+        };
+        // Distinct keys can share their low bits.
+        let hot = tc::Variant { key: ItemKey(71 + 2048), name: Name::of("Fast"), is_cold: false, ..cold };
+        [cold, hot]
+    }
+
+    #[test]
+    fn adt_records_reject_invalid_variant_keys_and_spans() {
+        let key = LibKey(ContentId([0x33; 32]));
+        let [cold, hot] = unit_variants();
+        let mut variants = OwnedVec::new_in(a());
+        variants.extend_from_slice_in(&[cold, hot]);
+        let mut variant_non_exhaustive = OwnedVec::new_in(a());
+        variant_non_exhaustive.extend_from_slice_in(&[false, true]);
+        let mut discrs = OwnedVec::new_in(a());
+        discrs.extend_from_slice_in(&[0, 1]);
+        let mut row = AdtRow {
+            kind: tc::AdtKind::Enum, generics: 0, marks: CoherenceMarks::default(),
+            always_sized: true, lifetimes: 0,
+            field_regions: super::super::borrows::FieldRegions::new(
+                Covariant::new(CapVec::new(), a()), Covariant::new(CapVec::new(), a()), a(),
+            ),
+            variants, variant_non_exhaustive, fields: OwnedVec::new_in(a()),
+            field_index: AdtRow::index_fields(&[], a()), field_vis: OwnedVec::new_in(a()),
+            repr: ReprAttrs::RUST, valid: blaze_build::layout::ValidRange::default(), discrs,
+            args: false, capability: false, handle: false, sans_io: false, coarse_key: false,
+            pod: false, zeroable: false, immovable: false, reflect: false, soa: false,
+            non_exhaustive: false, linear: super::super::heads::LinearMarks::default(),
+        };
+        let tys = tys_empty();
+        let write = |row: &AdtRow| encode(HeadRef::Adt {
+            key, row, defaults: &[], const_params: &[], field_defaults: &[],
+            preds: None, life: None, fieldless: Some(2), regions: None,
+        }, tys.view(), a());
+        let mut bytes = crate::must_ok(write(&row), "write");
+        assert!(decode(&bytes, None, &tys_empty(), a()).is_ok());
+        let at = crate::must_some(bytes.windows(16).position(|k| k == hot.key.0.to_le_bytes()), "offset of hot variant key");
+        let rejected = |row: &AdtRow| {
+            assert!(matches!(write(row), Err(E::Shape { .. })));
+            let mut out = RecordBytes::new_in(a());
+            let input = AdtHeadInput {
+                kind: row.kind, generics: row.generics, repr: row.repr, valid: row.valid,
+                variants: &row.variants, variant_non_exhaustive: &row.variant_non_exhaustive,
+                fields: &row.fields, discrs: &row.discrs, tys: tys.view(),
+            };
+            assert!(matches!(encode_adt_head_input(&mut out, checker_of(key), &input), Err(E::Shape { .. })));
+            assert!(out.is_empty());
+        };
+        for invalid in [cold.key, checker_of(key), ItemKey(0)] {
+            row.variants[1].key = invalid;
+            rejected(&row);
+            bytes[at..at + 16].copy_from_slice(&invalid.0.to_le_bytes());
+            assert!(matches!(decode(&bytes, None, &tys_empty(), a()), Err(E::Shape { .. })));
+        }
+        row.variants[1] = hot;
+        for (start, len) in [(0, 1), (1, 0), (u32::MAX, 1)] {
+            row.variants[1].fields = List { start, len };
+            rejected(&row);
+        }
+    }
+
+    #[test]
+    fn extended_adt_preserves_and_validates_variant_markers() {
+        let [cold, hot] = unit_variants();
+        let mut bytes = RecordBytes::new_in(a());
+        crate::must_ok(encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
+            kind: tc::AdtKind::Enum,
+            generics: 0,
+            repr: ReprAttrs::RUST,
+            valid: blaze_build::layout::ValidRange::default(),
+            variants: &[cold, hot],
+            variant_non_exhaustive: &[false, true],
+            fields: &[],
+            discrs: &[0, 1],
+            tys: tys_empty().view(),
+        }), "encode adt head input");
+        let (view, rest) = crate::must_ok(decode_adt_head_view(&bytes, S), "decode adt head view");
+        assert!(rest.is_empty());
+        assert_eq!(view.variant_at(0), Some(cold));
+        assert_eq!(view.variant_at(1), Some(hot));
+        assert_eq!(view.variant_non_exhaustive(0), Some(false));
+        assert_eq!(view.variant_non_exhaustive(1), Some(true));
+        assert_eq!(view.variant_non_exhaustive(2), None);
+        for offset in [3, 5, 7, 16, 31, 32, 47] {
+            bytes[offset] = 1;
+            assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+            bytes[offset] = 0;
+        }
+        for (start, len) in [(0u32, 1u32), (1, 0), (u32::MAX, 1)] {
+            bytes[68 + 28..68 + 32].copy_from_slice(&start.to_le_bytes());
+            bytes[68 + 32..68 + 36].copy_from_slice(&len.to_le_bytes());
+            assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+        }
+        bytes[68 + 28..68 + 36].fill(0);
+        for offset in [68 + 25, 68 + 26] {
+            let saved = bytes[offset];
+            bytes[offset] = 2;
+            assert!(matches!(decode_adt_head_view(&bytes, S), Err(HeadRecordError::Byte { byte: 2, .. })));
+            bytes[offset] = saved;
+        }
+        let second = 68 + 36;
+        for invalid in [cold.key, S, ItemKey(0)] {
+            bytes[second..second + 16].copy_from_slice(&invalid.0.to_le_bytes());
+            assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+        }
+    }
+
+    #[test]
+    fn extended_adt_checks_full_keys_beyond_inline_scratch() {
+        let [cold, _hot] = unit_variants();
+        let mut variants = [cold; 64];
+        for (i, variant) in (0u128..).zip(variants.iter_mut()) {
+            variant.key = ItemKey(cold.key.0 + (i << 112));
+        }
+        let mut bytes = RecordBytes::new_in(a());
+        crate::must_ok(encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
+            kind: tc::AdtKind::Enum, generics: 0, repr: ReprAttrs::RUST,
+            valid: blaze_build::layout::ValidRange::default(),
+            variants: &variants, variant_non_exhaustive: &[false; 64],
+            fields: &[], discrs: &[], tys: tys_empty().view(),
+        }), "encode adt head input");
+        let (view, _) = crate::must_ok(decode_adt_head_view(&bytes, S), "decode adt head view");
+        assert_eq!(view.variant_at(63), Some(variants[63]));
+        bytes[0] = 2;
+        bytes[68 + 24] = 1;
+        assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+        bytes[0] = 1;
+        bytes[68 + 24] = 2;
+        let last = 68 + 63 * 36;
+        bytes[last..last + 16].copy_from_slice(&cold.key.0.to_le_bytes());
+        assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+    }
+
+    #[test]
+    fn extended_adt_rejects_out_of_range_repr_facts() {
+        let mut bytes = RecordBytes::new_in(a());
+        crate::must_ok(encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
+            kind: tc::AdtKind::Struct,
+            generics: 0,
+            repr: ReprAttrs { align: Some(29), wire_version: Some(1), ..ReprAttrs::RUST },
+            valid: blaze_build::layout::ValidRange::default(),
+            variants: &[],
+            variant_non_exhaustive: &[],
+            fields: &[],
+            discrs: &[],
+            tys: tys_empty().view(),
+        }), "encode adt head input");
+        let (view, _) = crate::must_ok(decode_adt_head_view(&bytes, S), "decode adt head view");
+        assert_eq!(view.repr.align, Some(29));
+        assert_eq!(view.repr.wire_version, Some(1));
+        bytes[7] = 30;
+        assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+        bytes[7] = 29;
+        bytes[14] = 0;
+        assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+    }
+
+    #[test]
+    fn pointer_alias_bounds_round_trip_and_change_the_reader_digest() {
+        use blaze_effects::EffectSet;
+        let t = tys();
+        let [unbound, pure, diverging] = [None, Some(EffectSet::PURE), Some(EffectSet::DIVERGE)].map(|bound| {
+            let head = HeadRef::Alias {
+                key: LibKey(ContentId([0x34; 32])),
+                generics: 0,
+                ty: t.f,
+                defaults: &[],
+                const_params: &[],
+                slots: None,
+                bound,
+            };
+            let bytes = crate::must_ok(encode(head, t.tys.view(), a()), "encode pointer alias");
+            let back = crate::must_ok(decode(&bytes, None, &t.tys, a()), "decode pointer alias");
+            assert_eq!(same(head, back.as_ref(), t.tys.view()), None);
+            crate::must_ok(reader_digest(head, t.tys.view(), a()), "digest pointer alias")
+        });
+        assert_ne!(unbound, pure);
+        assert_ne!(unbound, diverging);
+        assert_ne!(pure, diverging);
+        let param = crate::must_ok(t.tys.intern_shared(PNode::Param(0)), "intern alias parameter");
+        let head = HeadRef::Alias {
+            key: LibKey(ContentId([0x35; 32])),
+            generics: 1,
+            ty: param,
+            defaults: &[Some(t.f)],
+            const_params: &[],
+            slots: None,
+            bound: Some(EffectSet::PURE),
+        };
+        let bytes = crate::must_ok(encode(head, t.tys.view(), a()), "encode default pointer bound");
+        let back = crate::must_ok(decode(&bytes, None, &t.tys, a()), "decode default pointer bound");
+        assert_eq!(same(head, back.as_ref(), t.tys.view()), None);
     }
 
     /// Extended `BZHV` head records expose `FnHead::{effects, linear_type_params, consumes_params,
-    /// effect_type_params}` through their embedded `BZHD` v50 payload with exact round-trip fidelity.
+    /// fn_ptr_effects, effect_type_params}` through their embedded `BZHD` payload.
     #[test]
     fn bzhv_extended_head_exposes_fn_effects_and_param_marks() {
+        use blaze_air::const_eval_seam::ConstUsingCaps;
+
         let t = tys();
-        let mut effect_type_params = Vec::new_in(a());
-        effect_type_params.push((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
-        let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F) {}";
+        let mut effect_type_params = OwnedVec::new_in(a());
+        effect_type_params.push_in((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
+        let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F, a: fn(&u8) -> S / {}, b: fn(&u8) -> S / {diverge}) using fs: S {}";
         let fn_key = ItemKey(0xfeed_face);
         let lib_key = LibKey(ContentId([0x33; 32]));
         let head = FnHead {
@@ -6704,56 +7321,73 @@ mod region_tests {
             self_param: false,
             header: RUST,
             c_variadic: false,
-            qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            qualifiers: crate::must_some(super::super::heads::FnQualifiers::from_bits(0), "empty function qualifiers"),
             const_unstable: None,
-            allow_const_fn_unstable: Vec::new_in(a()),
+            allow_const_fn_unstable: OwnedVec::new_in(a()),
             cost: tc::CostContract::NONE,
-            effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE)),
+            effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::NET)),
+            open_effect_base: Some(blaze_effects::EffectSet::DIVERGE),
             linear_type_params: 0b01,
             consumes_params: 0b01,
-            param_views: Vec::new_in(a()),
+            param_views: OwnedVec::new_in(a()),
+            fn_ptr_effects: OwnedVec::from_slice_in(&[
+                (2, blaze_effects::EffectSet::PURE),
+                (3, blaze_effects::EffectSet::DIVERGE),
+            ], a()),
             effect_type_params,
-            legacy_const_generics: Vec::new_in(a()),
-            inputs: Vec::new_in(a()),
+            legacy_const_generics: OwnedVec::new_in(a()),
+            inputs: OwnedVec::from_slice_in(&[t.r, t.s, t.f, t.f, t.s], a()),
+            input_names: OwnedVec::from_slice_in(&[None, None, Some(Name::of("a")), Some(Name::of("b")), Some(Name::of("fs"))], a()),
             output: t.s,
-            using_params: Vec::new_in(a()),
+            using_params: OwnedVec::from_slice_in(&[
+                tc::UsingParam { name: Name::of("fs"), mutbl: tc::Mutbl::Not, param_index: 4 },
+            ], a()),
             explicit_empty_using: false,
-            return_regions: Vec::new_in(a()),
-            param_regions: Vec::new_in(a()),
+            return_regions: OwnedVec::new_in(a()),
+            param_regions: OwnedVec::new_in(a()),
             has_body: true,
             module: lib_key,
-            params: Vec::new_in(a()),
-            consts: Vec::new_in(a()),
-            bounds: Vec::new_in(a()),
+            params: OwnedVec::new_in(a()),
+            consts: OwnedVec::new_in(a()),
+            bounds: OwnedVec::new_in(a()),
             self_: SelfTy::None,
-            self_assoc: Vec::new_in(a()),
+            self_assoc: OwnedVec::new_in(a()),
         };
         let href = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
         let bzhd = encode(href, t.tys.view(), a()).unwrap_or_else(|e| panic!("encode fn head: {e}"));
-        let ext = encode_extended_head(
-            &ExtendedHeadInput {
-                key: fn_key,
-                kind: HeadViewKind::Fn,
-                origin: DefOrigin::Item(lib_key),
-                fn_facts: Some(FnRowFacts::from_fn_head(&head, false, false)),
-                export_symbol: None,
-                link_symbol: None,
-                object_trait: None,
-                adt: None,
-                raw_bzhd: bzhd.as_slice(),
-            },
-            a(),
-        )
-        .unwrap_or_else(|e| panic!("encode BZHV: {e}"));
+        let mut facts = FnRowFacts::from_fn_head(&head, false, false);
+        let input = ExtendedHeadInput {
+            key: fn_key,
+            kind: HeadViewKind::Fn,
+            origin: DefOrigin::Item(lib_key),
+            fn_facts: Some(facts),
+            export_symbol: None,
+            link_symbol: None,
+            object_trait: None,
+            adt: None,
+            raw_bzhd: bzhd.as_slice(),
+        };
+        let ext = crate::must_ok(encode_extended_head(&input, a()), "encode BZHV");
         let view = HeadView::open_extended(ext.as_slice()).unwrap_or_else(|e| panic!("open BZHV: {e}"));
         let decoded = decode(view.raw_bzhd(), Some(text), &tys_empty(), a()).unwrap_or_else(|e| panic!("decode raw_bzhd: {e}"));
         let Head::Fn { head: back, .. } = &decoded else {
             panic!("expected Head::Fn");
         };
+        let caps = crate::must_some(view.fn_facts(), "extended function facts").fn_using_caps();
+        assert_eq!(caps, ConstUsingCaps::FS.union(ConstUsingCaps::NET));
+        assert_eq!(back.front_function().fn_using_caps(), caps);
         assert_eq!(back.effects, head.effects);
+        assert_eq!(back.open_effect_base, head.open_effect_base);
         assert_eq!(back.linear_type_params, 0b01);
         assert_eq!(back.consumes_params, 0b01);
+        assert_eq!(back.fn_ptr_effects.as_slice(), head.fn_ptr_effects.as_slice());
         assert_eq!(back.effect_type_params.as_slice(), head.effect_type_params.as_slice());
+
+        // Keeping the using parameter alone would erase the legacy network requirement.
+        facts.using_caps = ConstUsingCaps::FS.bits();
+        let forged = ExtendedHeadInput { fn_facts: Some(facts), ..input };
+        let bytes = crate::must_ok(encode_extended_head(&forged, a()), "encode contradictory BZHV");
+        assert!(matches!(HeadView::open_extended(bytes.as_slice()), Err(E::Shape { .. })));
     }
 
     /// Single-pass [`encode_with_digests_into`] reusing one [`EncodeScratch`] produces bytes,
@@ -6792,28 +7426,28 @@ mod region_tests {
     fn trait_self_outlives_and_super_lifetimes_move_only_regions_digest() {
         let t = tys();
         let make_head = |param: u32| {
-            let mut self_outlives_params = Vec::new_in(a());
-            self_outlives_params.push(param);
+            let mut self_outlives_params = OwnedVec::new_in(a());
+            self_outlives_params.push_in(param);
             TraitHead {
                 generics: 1,
                 all_self_defaults: true,
                 marks: CoherenceMarks::default(),
-                defaults: Vec::new_in(a()),
-                assoc: Vec::new_in(a()),
-                fns: Vec::new_in(a()),
+                defaults: OwnedVec::new_in(a()),
+                assoc: OwnedVec::new_in(a()),
+                fns: OwnedVec::new_in(a()),
                 flags: tc::TraitFlags(tc::TraitFlags::LIFETIME_PARAMS),
                 linear_type_params: 0,
-                effect_type_params: Vec::new_in(a()),
-                members: Vec::new_in(a()),
+                effect_type_params: OwnedVec::new_in(a()),
+                members: OwnedVec::new_in(a()),
                 self_outlives_params,
             }
         };
         let make_sl = |param: u32| {
-            let mut edges = Vec::new_in(a());
-            edges.push((LibKey(ContentId([0x22; 32])), 0, 1));
-            let mut args = Vec::new_in(a());
-            args.push(SuperLifetime::Param(param));
-            SuperLifetimes { edges, args, alias_outlives: Vec::new_in(a()) }
+            let mut edges = OwnedVec::new_in(a());
+            edges.push_in((LibKey(ContentId([0x22; 32])), 0, 1));
+            let mut args = OwnedVec::new_in(a());
+            args.push_in(SuperLifetime::Param(param));
+            SuperLifetimes { edges, args, alias_outlives: OwnedVec::new_in(a()) }
         };
         let key = LibKey(ContentId([0x11; 32]));
         let h0 = make_head(0);
@@ -6858,8 +7492,8 @@ mod region_tests {
         }
     }
 
-    /// G6 + G3: `FnHead` persists multiple `return_regions` and multiple `param_regions` per
-    /// parameter through `BZHD` v55, and `LinearMarks::bump_alloc()` round-trips cleanly.
+    /// Parameter names and region annotations survive record replay. The name affects
+    /// callers, but moving it by adding whitespace does not.
     #[test]
     fn fn_head_multi_region_return_and_param_round_trip() {
         let t = tys();
@@ -6868,13 +7502,13 @@ mod region_tests {
         let lib_key = LibKey(ContentId([0x66; 32]));
         let r1 = Name(0x1111);
         let r2 = Name(0x2222);
-        let mut return_regions = Vec::new_in(a());
-        return_regions.push(r1);
-        return_regions.push(r2);
-        let mut param_regions = Vec::new_in(a());
-        param_regions.push((0u32, r1));
-        param_regions.push((0u32, r2));
-        let head = FnHead {
+        let mut return_regions = OwnedVec::new_in(a());
+        return_regions.push_in(r1);
+        return_regions.push_in(r2);
+        let mut param_regions = OwnedVec::new_in(a());
+        param_regions.push_in((0u32, r1));
+        param_regions.push_in((0u32, r2));
+        let mut head = FnHead {
             lib: lib_key,
             text,
             text_prefix: None,
@@ -6886,29 +7520,32 @@ mod region_tests {
             self_param: false,
             header: RUST,
             c_variadic: false,
-            qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            qualifiers: crate::must_some(super::super::heads::FnQualifiers::from_bits(0), "empty function qualifiers"),
             const_unstable: None,
-            allow_const_fn_unstable: Vec::new_in(a()),
+            allow_const_fn_unstable: OwnedVec::new_in(a()),
             cost: tc::CostContract::NONE,
             effects: blaze_effects::ItemRow::Unmarked,
+            open_effect_base: None,
             linear_type_params: 0,
             consumes_params: 0,
-            param_views: Vec::new_in(a()),
-            effect_type_params: Vec::new_in(a()),
-            legacy_const_generics: Vec::new_in(a()),
-            inputs: Vec::new_in(a()),
+            param_views: OwnedVec::new_in(a()),
+            fn_ptr_effects: OwnedVec::new_in(a()),
+            effect_type_params: OwnedVec::new_in(a()),
+            legacy_const_generics: OwnedVec::new_in(a()),
+            inputs: OwnedVec::from_slice_in(&[t.r], a()),
+            input_names: OwnedVec::from_slice_in(&[Some(Name::of("p"))], a()),
             output: t.s,
-            using_params: Vec::new_in(a()),
+            using_params: OwnedVec::new_in(a()),
             explicit_empty_using: false,
             return_regions,
             param_regions,
             has_body: true,
             module: lib_key,
-            params: Vec::new_in(a()),
-            consts: Vec::new_in(a()),
-            bounds: Vec::new_in(a()),
+            params: OwnedVec::new_in(a()),
+            consts: OwnedVec::new_in(a()),
+            bounds: OwnedVec::new_in(a()),
             self_: SelfTy::None,
-            self_assoc: Vec::new_in(a()),
+            self_assoc: OwnedVec::new_in(a()),
         };
         let href = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
         let bytes = encode(href, t.tys.view(), a()).unwrap_or_else(|e| panic!("encode multi-region fn head: {e}"));
@@ -6918,12 +7555,25 @@ mod region_tests {
             panic!("expected Head::Fn");
         };
         assert_eq!(back.return_regions.as_slice(), &[r1, r2]);
+        assert_eq!(back.input_names.as_slice(), &[Some(Name::of("p"))]);
         assert_eq!(back.param_regions.as_slice(), &[(0, r1), (0, r2)]);
+
+        head.text_inline = false;
+        let digest = |head: &FnHead<'_>| {
+            let item = HeadRef::Fn { key: fn_key, head, preds: None, static_: None, regions: None, misses: &[] };
+            crate::must_ok(reader_digest(item, t.tys.view(), a()), "parameter name digest")
+        };
+        let original = digest(&head);
+        head.text = "fn pair( p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
+        assert_eq!(digest(&head), original);
+        head.text = "fn pair( q: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { q }";
+        head.input_names = OwnedVec::from_slice_in(&[Some(Name::of("q"))], a());
+        assert_ne!(digest(&head), original);
 
         // Also verify `LinearMarks` bit 3 (`#[blaze::bump_alloc]`) survives byte encoding.
         let mut lm = super::super::heads::LinearMarks::default();
         assert!(!lm.bump_alloc());
-        let bumped = super::super::heads::LinearMarks::from_byte(1 << 3).expect("bump_alloc bit valid");
+        let bumped = crate::must_some(super::super::heads::LinearMarks::from_byte(1 << 3), "bump_alloc bit valid");
         assert!(bumped.bump_alloc());
         assert!(!bumped.linear());
         lm = bumped;

@@ -2,21 +2,29 @@
 //! structure of every dataflow here.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
 use core::alloc::Allocator;
 
+use crate::ScratchVec;
 use crate::flow::{Block, Flow};
 
 /// Maximum dense table size in `u64` words before [`BlockBits`] switches to sparse row storage
 /// (`524_288 * 8 B = 4 MiB` per table).
 pub(crate) const DENSE_WORD_LIMIT: usize = 524_288;
 
-/// Slice descriptor into a sparse [`BlockBits`] slab (`12 B` per block).
+/// Number of u64 words for a row, without rounding the bit count past usize::MAX.
+#[inline]
+#[blaze::pure]
+pub(crate) const fn words_for(bits: usize) -> usize {
+    bits / 64 + if bits % 64 != 0 { 1 } else { 0 }
+}
+
+/// Slice descriptor into a sparse [`BlockBits`] slab. The slab spans all rows,
+/// so even a table with 32-bit row and column counts can need wider offsets.
 #[derive(Clone, Copy, Default)]
 struct RowSpan {
-    start: u32,
-    len: u32,
-    cap: u32,
+    start: usize,
+    len: usize,
+    cap: usize,
 }
 
 #[inline]
@@ -33,7 +41,7 @@ fn word_mask(cols: usize, words: usize, w: usize) -> u64 {
     }
 }
 
-/// Block-grained rows of bits (`flow.blocks.len()` rows of `cols` bits each, `cols.div_ceil(64)`
+/// Block-grained rows of bits (`flow.blocks.len()` rows of `cols` bits each, `words_for(cols)`
 /// words a row).
 ///
 /// Row count is derived exclusively from [`Flow::blocks`] (or zero via [`Self::empty_in`]), and
@@ -45,15 +53,18 @@ fn word_mask(cols: usize, words: usize, w: usize) -> u64 {
 /// (`O(rows + active_words)` memory) so large generated functions never overflow `BODY_SCRATCH`.
 /// When `inverted` is true (`new_ones_in`), stored sparse bits represent cleared (`0`) bits, so an
 /// all-ones transfer matrix starts with zero slab entries.
+/// Out-of-range blocks and columns read as absent. Mutations with an invalid
+/// block or incompatible row width leave their destination unchanged.
 pub struct BlockBits<A: Allocator> {
+    rows: usize,
     cols: usize,
     words: usize,
     sparse: bool,
     inverted: bool,
-    data: Vec<u64, A>,
-    spans: Vec<RowSpan, A>,
-    sparse_idx: Vec<u32, A>,
-    sparse_val: Vec<u64, A>,
+    data: ScratchVec<u64, A>,
+    spans: ScratchVec<RowSpan, A>,
+    sparse_idx: ScratchVec<usize, A>,
+    sparse_val: ScratchVec<u64, A>,
 }
 
 impl<A: Allocator + Copy> BlockBits<A> {
@@ -79,30 +90,31 @@ impl<A: Allocator + Copy> BlockBits<A> {
     }
 
     fn new_with_mode(rows: usize, cols: usize, ones: bool, force_sparse: bool, alloc: A) -> BlockBits<A> {
-        let words = cols.div_ceil(64);
+        let words = words_for(cols);
         let sparse = if rows == 0 || words == 0 {
             false
         } else if force_sparse {
             true
         } else {
-            rows.checked_mul(words).is_none_or(|tw| tw > DENSE_WORD_LIMIT)
+            rows.checked_mul(words).map_or(true, |tw| tw > DENSE_WORD_LIMIT)
         };
         if sparse {
-            let mut spans = Vec::with_capacity_in(rows, alloc);
+            let mut spans = ScratchVec::with_capacity_in(rows, alloc);
             spans.resize(rows, RowSpan::default());
             BlockBits {
+                rows,
                 cols,
                 words,
                 sparse: true,
                 inverted: ones,
-                data: Vec::new_in(alloc),
+                data: ScratchVec::new_in(alloc),
                 spans,
-                sparse_idx: Vec::new_in(alloc),
-                sparse_val: Vec::new_in(alloc),
+                sparse_idx: ScratchVec::new_in(alloc),
+                sparse_val: ScratchVec::new_in(alloc),
             }
         } else {
             let total = rows * words;
-            let mut data = Vec::with_capacity_in(total, alloc);
+            let mut data = ScratchVec::with_capacity_in(total, alloc);
             if ones && words > 0 {
                 data.resize(total, u64::MAX);
                 let tail = word_mask(cols, words, words - 1);
@@ -115,14 +127,15 @@ impl<A: Allocator + Copy> BlockBits<A> {
                 data.resize(total, 0);
             }
             BlockBits {
+                rows,
                 cols,
                 words,
                 sparse: false,
                 inverted: false,
                 data,
-                spans: Vec::new_in(alloc),
-                sparse_idx: Vec::new_in(alloc),
-                sparse_val: Vec::new_in(alloc),
+                spans: ScratchVec::new_in(alloc),
+                sparse_idx: ScratchVec::new_in(alloc),
+                sparse_val: ScratchVec::new_in(alloc),
             }
         }
     }
@@ -130,14 +143,15 @@ impl<A: Allocator + Copy> BlockBits<A> {
     #[inline]
     pub fn empty_in(alloc: A) -> BlockBits<A> {
         BlockBits {
+            rows: 0,
             cols: 0,
             words: 0,
             sparse: false,
             inverted: false,
-            data: Vec::new_in(alloc),
-            spans: Vec::new_in(alloc),
-            sparse_idx: Vec::new_in(alloc),
-            sparse_val: Vec::new_in(alloc),
+            data: ScratchVec::new_in(alloc),
+            spans: ScratchVec::new_in(alloc),
+            sparse_idx: ScratchVec::new_in(alloc),
+            sparse_val: ScratchVec::new_in(alloc),
         }
     }
 }
@@ -179,19 +193,19 @@ impl<A: Allocator> BlockBits<A> {
 
     /// Borrowed sparse `(word_indices, stored_words)` slices; caller must ensure `self.is_sparse()`.
     #[inline]
-    pub(crate) fn sparse_row(&self, b: Block) -> (&[u32], &[u64]) {
+    pub(crate) fn sparse_row(&self, b: Block) -> (&[usize], &[u64]) {
         debug_assert!(self.sparse);
         let span = self.spans[b.index()];
-        let s = span.start as usize;
-        let e = s + span.len as usize;
+        let s = span.start;
+        let e = s + span.len;
         (&self.sparse_idx[s..e], &self.sparse_val[s..e])
     }
 
     #[inline]
-    fn sparse_word(&self, r: usize, w: u32) -> u64 {
+    fn sparse_word(&self, r: usize, w: usize) -> u64 {
         let span = self.spans[r];
-        let s = span.start as usize;
-        let e = s + span.len as usize;
+        let s = span.start;
+        let e = s + span.len;
         match self.sparse_idx[s..e].binary_search(&w) {
             Ok(pos) => self.sparse_val[s + pos],
             Err(_) => 0,
@@ -203,7 +217,7 @@ impl<A: Allocator> BlockBits<A> {
         if !self.sparse {
             self.data[b.index() * self.words + w]
         } else {
-            let stored = self.sparse_word(b.index(), w as u32);
+            let stored = self.sparse_word(b.index(), w);
             if self.inverted { (!stored) & self.mask(w) } else { stored }
         }
     }
@@ -214,39 +228,41 @@ impl<A: Allocator> BlockBits<A> {
         let span = self.spans[r];
         if new_len == 0 {
             self.spans[r].len = 0;
-            return span.start as usize;
+            return span.start;
         }
-        if new_len <= span.cap as usize {
-            self.spans[r].len = new_len as u32;
-            return span.start as usize;
+        if new_len <= span.cap {
+            self.spans[r].len = new_len;
+            return span.start;
         }
-        let end = span.start as usize + span.cap as usize;
+        let end = span.start + span.cap;
         if span.cap > 0 && end == self.sparse_idx.len() {
-            let new_total = span.start as usize + new_len;
+            let new_total = span.start + new_len;
             self.sparse_idx.resize(new_total, 0);
             self.sparse_val.resize(new_total, 0);
-            self.spans[r].len = new_len as u32;
-            self.spans[r].cap = new_len as u32;
-            return span.start as usize;
+            self.spans[r].len = new_len;
+            self.spans[r].cap = new_len;
+            return span.start;
         }
+        // A sorted row has at most ceil(cols / 64) words. Even rounding up to
+        // a power of two fits usize, as does adding a Vec<u64> slab length.
         let new_cap = if span.cap == 0 { new_len } else { new_len.next_power_of_two() };
         let start = self.sparse_idx.len();
         self.sparse_idx.resize(start + new_cap, 0);
         self.sparse_val.resize(start + new_cap, 0);
         self.spans[r] = RowSpan {
-            start: start as u32,
-            len: new_len as u32,
-            cap: new_cap as u32,
+            start,
+            len: new_len,
+            cap: new_cap,
         };
         start
     }
 
     fn set_stored_bit(&mut self, r: usize, c: usize) -> bool {
-        let w = (c / 64) as u32;
+        let w = c / 64;
         let bit = 1u64 << (c % 64);
         let span = self.spans[r];
-        let old_start = span.start as usize;
-        let old_len = span.len as usize;
+        let old_start = span.start;
+        let old_len = span.len;
         match self.sparse_idx[old_start..old_start + old_len].binary_search(&w) {
             Ok(pos) => {
                 let slot = &mut self.sparse_val[old_start + pos];
@@ -279,11 +295,11 @@ impl<A: Allocator> BlockBits<A> {
     }
 
     fn clear_stored_bit(&mut self, r: usize, c: usize) -> bool {
-        let w = (c / 64) as u32;
+        let w = c / 64;
         let bit = 1u64 << (c % 64);
         let span = self.spans[r];
-        let start = span.start as usize;
-        let len = span.len as usize;
+        let start = span.start;
+        let len = span.len;
         let Ok(pos) = self.sparse_idx[start..start + len].binary_search(&w) else {
             return false;
         };
@@ -295,20 +311,20 @@ impl<A: Allocator> BlockBits<A> {
         if *slot == 0 {
             self.sparse_idx.copy_within(start + pos + 1..start + len, start + pos);
             self.sparse_val.copy_within(start + pos + 1..start + len, start + pos);
-            self.spans[r].len = (len - 1) as u32;
+            self.spans[r].len = len - 1;
         }
         true
     }
 
     /// Merges sorted non-zero `(src_idx, src_val)` into stored row `r` by bitwise OR.
     /// Returns whether any stored bit flipped `0 -> 1`.
-    fn union_stored_slice(&mut self, r: usize, src_idx: &[u32], src_val: &[u64]) -> bool {
+    fn union_stored_slice(&mut self, r: usize, src_idx: &[usize], src_val: &[u64]) -> bool {
         if src_idx.is_empty() {
             return false;
         }
         let span = self.spans[r];
-        let old_start = span.start as usize;
-        let old_len = span.len as usize;
+        let old_start = span.start;
+        let old_len = span.len;
         // Pass 1: detect growth and compute merged length without allocating.
         let (mut i, mut j, mut new_len, mut grew) = (0usize, 0usize, 0usize, false);
         while i < old_len && j < src_idx.len() {
@@ -416,10 +432,10 @@ impl<A: Allocator> BlockBits<A> {
 
     /// Intersects stored row `r` in-place with sorted non-zero `(src_idx, src_val)`.
     /// Returns whether any stored bit flipped `1 -> 0`.
-    fn intersect_stored_slice(&mut self, r: usize, src_idx: &[u32], src_val: &[u64]) -> bool {
+    fn intersect_stored_slice(&mut self, r: usize, src_idx: &[usize], src_val: &[u64]) -> bool {
         let span = self.spans[r];
-        let start = span.start as usize;
-        let len = span.len as usize;
+        let start = span.start;
+        let len = span.len;
         if len == 0 {
             return false;
         }
@@ -440,19 +456,19 @@ impl<A: Allocator> BlockBits<A> {
                 out += 1;
             }
         }
-        self.spans[r].len = out as u32;
+        self.spans[r].len = out;
         shrank
     }
 
     #[inline]
     pub fn get(&self, b: Block, c: usize) -> bool {
-        if c >= self.cols {
+        if b.index() >= self.rows || c >= self.cols {
             return false;
         }
         if !self.sparse {
-            self.data.get(b.index() * self.words + c / 64).is_some_and(|w| (w >> (c % 64)) & 1 == 1)
+            self.data.get(b.index() * self.words + c / 64).map_or(false, |w| (w >> (c % 64)) & 1 == 1)
         } else {
-            let w = self.sparse_word(b.index(), (c / 64) as u32);
+            let w = self.sparse_word(b.index(), c / 64);
             let stored = ((w >> (c % 64)) & 1) == 1;
             stored ^ self.inverted
         }
@@ -461,7 +477,7 @@ impl<A: Allocator> BlockBits<A> {
     /// Sets the bit; says whether it was clear.
     #[inline]
     pub fn set(&mut self, b: Block, c: usize) -> bool {
-        if c >= self.cols {
+        if b.index() >= self.rows || c >= self.cols {
             return false;
         }
         if !self.sparse {
@@ -480,7 +496,7 @@ impl<A: Allocator> BlockBits<A> {
 
     #[inline]
     pub fn clear(&mut self, b: Block, c: usize) {
-        if c >= self.cols {
+        if b.index() >= self.rows || c >= self.cols {
             return;
         }
         if !self.sparse {
@@ -497,7 +513,7 @@ impl<A: Allocator> BlockBits<A> {
     /// Whether row `b` has at least one `1` bit.
     #[inline]
     pub fn row_is_nonempty(&self, b: Block) -> bool {
-        if self.words == 0 {
+        if b.index() >= self.rows || self.words == 0 {
             return false;
         }
         if !self.sparse {
@@ -506,10 +522,10 @@ impl<A: Allocator> BlockBits<A> {
             self.spans[b.index()].len > 0
         } else {
             let span = self.spans[b.index()];
-            if (span.len as usize) < self.words {
+            if span.len < self.words {
                 return true;
             }
-            let s = span.start as usize;
+            let s = span.start;
             for w in 0..self.words {
                 if self.sparse_val[s + w] != self.mask(w) {
                     return true;
@@ -522,16 +538,19 @@ impl<A: Allocator> BlockBits<A> {
     /// Copies row `b` into a caller-provided buffer of length `self.words()`.
     #[inline]
     pub fn copy_row_into(&self, b: Block, dst: &mut [u64]) {
+        if b.index() >= self.rows || dst.len() != self.words {
+            return;
+        }
         if !self.sparse {
             dst.copy_from_slice(self.dense_row_slice(b));
         } else {
             let span = self.spans[b.index()];
-            let s = span.start as usize;
-            let e = s + span.len as usize;
+            let s = span.start;
+            let e = s + span.len;
             if !self.inverted {
                 dst.fill(0);
                 for k in s..e {
-                    dst[self.sparse_idx[k] as usize] = self.sparse_val[k];
+                    dst[self.sparse_idx[k]] = self.sparse_val[k];
                 }
             } else {
                 dst.fill(u64::MAX);
@@ -539,7 +558,7 @@ impl<A: Allocator> BlockBits<A> {
                     dst[self.words - 1] = self.mask(self.words - 1);
                 }
                 for k in s..e {
-                    dst[self.sparse_idx[k] as usize] &= !self.sparse_val[k];
+                    dst[self.sparse_idx[k]] &= !self.sparse_val[k];
                 }
             }
         }
@@ -548,15 +567,18 @@ impl<A: Allocator> BlockBits<A> {
     /// `dst |= row(b)`; says whether `dst` grew.
     #[inline]
     pub fn or_row_into(&self, b: Block, dst: &mut [u64]) -> bool {
+        if b.index() >= self.rows || dst.len() != self.words {
+            return false;
+        }
         if !self.sparse {
             union_into(dst, self.dense_row_slice(b))
         } else if !self.inverted {
             let span = self.spans[b.index()];
-            let s = span.start as usize;
-            let e = s + span.len as usize;
+            let s = span.start;
+            let e = s + span.len;
             let mut grew = false;
             for k in s..e {
-                let d = &mut dst[self.sparse_idx[k] as usize];
+                let d = &mut dst[self.sparse_idx[k]];
                 let was = *d;
                 *d |= self.sparse_val[k];
                 grew |= *d != was;
@@ -577,6 +599,9 @@ impl<A: Allocator> BlockBits<A> {
 
     /// Overwrites row `b` with `src` (length `self.words()`).
     pub fn write_row_from(&mut self, b: Block, src: &[u64]) {
+        if b.index() >= self.rows || src.len() != self.words {
+            return;
+        }
         if !self.sparse {
             self.dense_row_slice_mut(b).copy_from_slice(src);
             return;
@@ -593,7 +618,7 @@ impl<A: Allocator> BlockBits<A> {
         for (w, &val) in src.iter().enumerate() {
             let st = if self.inverted { (!val) & self.mask(w) } else { val & self.mask(w) };
             if st != 0 {
-                self.sparse_idx[out] = w as u32;
+                self.sparse_idx[out] = w;
                 self.sparse_val[out] = st;
                 out += 1;
             }
@@ -601,7 +626,7 @@ impl<A: Allocator> BlockBits<A> {
     }
 
     /// Overwrites non-inverted sparse row `b` from sorted non-zero `(src_idx, src_val)`.
-    pub(crate) fn write_sparse_row(&mut self, b: Block, src_idx: &[u32], src_val: &[u64]) {
+    pub(crate) fn write_sparse_row(&mut self, b: Block, src_idx: &[usize], src_val: &[u64]) {
         debug_assert!(self.sparse && !self.inverted);
         let start = self.alloc_sparse_slot(b.index(), src_idx.len());
         self.sparse_idx[start..start + src_idx.len()].copy_from_slice(src_idx);
@@ -610,20 +635,23 @@ impl<A: Allocator> BlockBits<A> {
 
     /// `row(b) |= (src_idx, src_val)` on a non-inverted sparse [`BlockBits`].
     #[inline]
-    pub(crate) fn union_sparse_slice(&mut self, b: Block, src_idx: &[u32], src_val: &[u64]) -> bool {
+    pub(crate) fn union_sparse_slice(&mut self, b: Block, src_idx: &[usize], src_val: &[u64]) -> bool {
         debug_assert!(self.sparse && !self.inverted);
         self.union_stored_slice(b.index(), src_idx, src_val)
     }
 
     /// `row(b) &= (src_idx, src_val)` on a non-inverted sparse [`BlockBits`].
     #[inline]
-    pub(crate) fn intersect_sparse_slice(&mut self, b: Block, src_idx: &[u32], src_val: &[u64]) -> bool {
+    pub(crate) fn intersect_sparse_slice(&mut self, b: Block, src_idx: &[usize], src_val: &[u64]) -> bool {
         debug_assert!(self.sparse && !self.inverted);
         self.intersect_stored_slice(b.index(), src_idx, src_val)
     }
 
     /// `row(b) |= src` (dense slice of length `self.words()`); says whether `row(b)` grew.
     pub fn union_row_from(&mut self, b: Block, src: &[u64]) -> bool {
+        if b.index() >= self.rows || src.len() != self.words {
+            return false;
+        }
         if !self.sparse {
             return union_into(self.dense_row_slice_mut(b), src);
         }
@@ -631,34 +659,33 @@ impl<A: Allocator> BlockBits<A> {
         if self.inverted {
             // Logical OR shrinks the complement: `stored &= !src`.
             let span = self.spans[r];
-            let start = span.start as usize;
-            let len = span.len as usize;
+            let start = span.start;
+            let len = span.len;
             let (mut out, mut grew) = (0usize, false);
             for i in 0..len {
-                let w = self.sparse_idx[start + i] as usize;
+                let w = self.sparse_idx[start + i];
                 let was = self.sparse_val[start + i];
                 let next = was & !src[w];
                 if next != was {
                     grew = true;
                 }
                 if next != 0 {
-                    self.sparse_idx[start + out] = w as u32;
+                    self.sparse_idx[start + out] = w;
                     self.sparse_val[start + out] = next;
                     out += 1;
                 }
             }
-            self.spans[r].len = out as u32;
+            self.spans[r].len = out;
             return grew;
         }
         // Non-inverted sparse: check growth + count merged length, then update.
         let span = self.spans[r];
-        let old_start = span.start as usize;
-        let old_len = span.len as usize;
+        let old_start = span.start;
+        let old_len = span.len;
         let (mut i, mut new_len, mut grew) = (0usize, 0usize, false);
         for (w, &sv) in src.iter().enumerate() {
             let sv = sv & self.mask(w);
-            let wu = w as u32;
-            let in_old = i < old_len && self.sparse_idx[old_start + i] == wu;
+            let in_old = i < old_len && self.sparse_idx[old_start + i] == w;
             if in_old {
                 let d = self.sparse_val[old_start + i];
                 if (d | sv) != d {
@@ -676,7 +703,7 @@ impl<A: Allocator> BlockBits<A> {
         }
         if new_len == old_len {
             for k in 0..old_len {
-                let w = self.sparse_idx[old_start + k] as usize;
+                let w = self.sparse_idx[old_start + k];
                 self.sparse_val[old_start + k] |= src[w] & self.mask(w);
             }
             return true;
@@ -686,16 +713,15 @@ impl<A: Allocator> BlockBits<A> {
             let (mut i, mut out) = (old_len, new_len);
             for w in (0..self.words).rev() {
                 let sv = src[w] & self.mask(w);
-                let wu = w as u32;
-                let in_old = i > 0 && self.sparse_idx[old_start + i - 1] == wu;
+                let in_old = i > 0 && self.sparse_idx[old_start + i - 1] == w;
                 if in_old {
                     out -= 1;
-                    self.sparse_idx[old_start + out] = wu;
+                    self.sparse_idx[old_start + out] = w;
                     self.sparse_val[old_start + out] = self.sparse_val[old_start + i - 1] | sv;
                     i -= 1;
                 } else if sv != 0 {
                     out -= 1;
-                    self.sparse_idx[old_start + out] = wu;
+                    self.sparse_idx[old_start + out] = w;
                     self.sparse_val[old_start + out] = sv;
                 }
             }
@@ -703,15 +729,14 @@ impl<A: Allocator> BlockBits<A> {
             let (mut i, mut out) = (0usize, new_start);
             for (w, &sv) in src.iter().enumerate() {
                 let sv = sv & self.mask(w);
-                let wu = w as u32;
-                let in_old = i < old_len && self.sparse_idx[old_start + i] == wu;
+                let in_old = i < old_len && self.sparse_idx[old_start + i] == w;
                 if in_old {
-                    self.sparse_idx[out] = wu;
+                    self.sparse_idx[out] = w;
                     self.sparse_val[out] = self.sparse_val[old_start + i] | sv;
                     i += 1;
                     out += 1;
                 } else if sv != 0 {
-                    self.sparse_idx[out] = wu;
+                    self.sparse_idx[out] = w;
                     self.sparse_val[out] = sv;
                     out += 1;
                 }
@@ -722,40 +747,42 @@ impl<A: Allocator> BlockBits<A> {
 
     /// `row(b) &= src` (dense slice of length `self.words()`); says whether `row(b)` shrank.
     pub fn intersect_row_from(&mut self, b: Block, src: &[u64]) -> bool {
+        if b.index() >= self.rows || src.len() != self.words {
+            return false;
+        }
         if !self.sparse {
             return intersect_into(self.dense_row_slice_mut(b), src);
         }
         let r = b.index();
         if !self.inverted {
             let span = self.spans[r];
-            let start = span.start as usize;
-            let len = span.len as usize;
+            let start = span.start;
+            let len = span.len;
             let (mut out, mut shrank) = (0usize, false);
             for i in 0..len {
-                let w = self.sparse_idx[start + i] as usize;
+                let w = self.sparse_idx[start + i];
                 let was = self.sparse_val[start + i];
                 let next = was & src[w];
                 if next != was {
                     shrank = true;
                 }
                 if next != 0 {
-                    self.sparse_idx[start + out] = w as u32;
+                    self.sparse_idx[start + out] = w;
                     self.sparse_val[start + out] = next;
                     out += 1;
                 }
             }
-            self.spans[r].len = out as u32;
+            self.spans[r].len = out;
             return shrank;
         }
         // Inverted sparse: logical AND grows the complement: `stored |= (!src & mask)`.
         let span = self.spans[r];
-        let old_start = span.start as usize;
-        let old_len = span.len as usize;
+        let old_start = span.start;
+        let old_len = span.len;
         let (mut i, mut new_len, mut shrank) = (0usize, 0usize, false);
         for (w, &sv) in src.iter().enumerate() {
             let inv_s = (!sv) & self.mask(w);
-            let wu = w as u32;
-            let in_old = i < old_len && self.sparse_idx[old_start + i] == wu;
+            let in_old = i < old_len && self.sparse_idx[old_start + i] == w;
             if in_old {
                 let d = self.sparse_val[old_start + i];
                 if (d | inv_s) != d {
@@ -773,7 +800,7 @@ impl<A: Allocator> BlockBits<A> {
         }
         if new_len == old_len {
             for k in 0..old_len {
-                let w = self.sparse_idx[old_start + k] as usize;
+                let w = self.sparse_idx[old_start + k];
                 self.sparse_val[old_start + k] |= (!src[w]) & self.mask(w);
             }
             return true;
@@ -783,16 +810,15 @@ impl<A: Allocator> BlockBits<A> {
             let (mut i, mut out) = (old_len, new_len);
             for w in (0..self.words).rev() {
                 let inv_s = (!src[w]) & self.mask(w);
-                let wu = w as u32;
-                let in_old = i > 0 && self.sparse_idx[old_start + i - 1] == wu;
+                let in_old = i > 0 && self.sparse_idx[old_start + i - 1] == w;
                 if in_old {
                     out -= 1;
-                    self.sparse_idx[old_start + out] = wu;
+                    self.sparse_idx[old_start + out] = w;
                     self.sparse_val[old_start + out] = self.sparse_val[old_start + i - 1] | inv_s;
                     i -= 1;
                 } else if inv_s != 0 {
                     out -= 1;
-                    self.sparse_idx[old_start + out] = wu;
+                    self.sparse_idx[old_start + out] = w;
                     self.sparse_val[old_start + out] = inv_s;
                 }
             }
@@ -800,15 +826,14 @@ impl<A: Allocator> BlockBits<A> {
             let (mut i, mut out) = (0usize, new_start);
             for (w, &sv) in src.iter().enumerate() {
                 let inv_s = (!sv) & self.mask(w);
-                let wu = w as u32;
-                let in_old = i < old_len && self.sparse_idx[old_start + i] == wu;
+                let in_old = i < old_len && self.sparse_idx[old_start + i] == w;
                 if in_old {
-                    self.sparse_idx[out] = wu;
+                    self.sparse_idx[out] = w;
                     self.sparse_val[out] = self.sparse_val[old_start + i] | inv_s;
                     i += 1;
                     out += 1;
                 } else if inv_s != 0 {
-                    self.sparse_idx[out] = wu;
+                    self.sparse_idx[out] = w;
                     self.sparse_val[out] = inv_s;
                     out += 1;
                 }
@@ -819,7 +844,7 @@ impl<A: Allocator> BlockBits<A> {
 
     /// Row `dst` |= row `src` within `self`; says whether `dst` grew.
     pub fn union_rows(&mut self, dst: Block, src: Block) -> bool {
-        if dst == src {
+        if dst == src || dst.index() >= self.rows || src.index() >= self.rows {
             return false;
         }
         if !self.sparse {
@@ -847,7 +872,7 @@ impl<A: Allocator> BlockBits<A> {
                 let mut diff = next ^ dv;
                 let base = w * 64;
                 while diff != 0 {
-                    let bit = diff.trailing_zeros() as usize;
+                    let bit = crate::wide(diff.trailing_zeros());
                     diff &= diff - 1;
                     self.set(dst, base + bit);
                 }
@@ -858,6 +883,9 @@ impl<A: Allocator> BlockBits<A> {
 
     /// `self[dst] |= other[src]`; says whether `self[dst]` grew.
     pub fn union_from_other(&mut self, dst: Block, other: &BlockBits<A>, src: Block) -> bool {
+        if dst.index() >= self.rows || src.index() >= other.rows || self.cols != other.cols {
+            return false;
+        }
         if !self.sparse && !other.sparse {
             return union_into(self.dense_row_slice_mut(dst), other.dense_row_slice(src));
         }
@@ -875,7 +903,7 @@ impl<A: Allocator> BlockBits<A> {
                 let mut bits = diff;
                 let base = w * 64;
                 while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
+                    let bit = crate::wide(bits.trailing_zeros());
                     bits &= bits - 1;
                     self.set(dst, base + bit);
                 }
@@ -921,11 +949,11 @@ impl<A: Allocator> BlockBits<A> {
             let b_inv = b.inverted;
             let r = dst.index();
             let span = self.spans[r];
-            let old_start = span.start as usize;
-            let old_len = span.len as usize;
+            let old_start = span.start;
+            let old_len = span.len;
 
             // Helper: compute next `(word_idx, masked_val)` from `a[ab] & b[bb]`.
-            let next_masked = |ia: &mut usize, ib: &mut usize| -> Option<(u32, u64)> {
+            let next_masked = |ia: &mut usize, ib: &mut usize| -> Option<(usize, u64)> {
                 while *ia < ai.len() {
                     let wa = ai[*ia];
                     let va = av[*ia];
@@ -987,7 +1015,7 @@ impl<A: Allocator> BlockBits<A> {
             let new_start = self.alloc_sparse_slot(r, new_len);
             if new_start == old_start {
                 // Reverse masked iterator for in-place backwards merge.
-                let prev_masked = |ia: &mut usize, ib: &mut usize| -> Option<(u32, u64)> {
+                let prev_masked = |ia: &mut usize, ib: &mut usize| -> Option<(usize, u64)> {
                     while *ia > 0 {
                         *ia -= 1;
                         let wa = ai[*ia];
@@ -1077,7 +1105,7 @@ impl<A: Allocator> BlockBits<A> {
                 let mut bits = diff;
                 let base = w * 64;
                 while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
+                    let bit = crate::wide(bits.trailing_zeros());
                     bits &= bits - 1;
                     self.set(dst, base + bit);
                 }
@@ -1117,7 +1145,7 @@ impl<A: Allocator> BlockBits<A> {
                 let b_stored = if ib < bi.len() && bi[ib] == wa { bv[ib] } else { 0 };
                 let v = if other.inverted { av[ia] & !b_stored } else { av[ia] & b_stored };
                 if v != 0 {
-                    f(wa as usize, v);
+                    f(wa, v);
                 }
             }
             return;
@@ -1161,7 +1189,7 @@ impl<A: Allocator> BlockBits<A> {
                 let b_stored = if ib < bi.len() && bi[ib] == wa { bv[ib] } else { 0 };
                 let v = if other.inverted { av[ia] & b_stored } else { av[ia] & !b_stored };
                 if v != 0 {
-                    f(wa as usize, v);
+                    f(wa, v);
                 }
             }
             return;
@@ -1180,15 +1208,14 @@ impl<A: Allocator> BlockBits<A> {
 #[cfg(test)]
 pub struct Bits<A: Allocator> {
     words: usize,
-    data: Vec<u64, A>,
+    data: ScratchVec<u64, A>,
 }
 
 #[cfg(test)]
 impl<A: Allocator> Bits<A> {
     pub fn new_in(rows: usize, cols: usize, alloc: A) -> Bits<A> {
-        let words = cols.div_ceil(64);
-        let mut data = Vec::with_capacity_in(rows * words, alloc);
-        data.resize(rows * words, 0);
+        let words = words_for(cols);
+        let data = ScratchVec::from_elem_in(0, rows * words, alloc);
         Bits { words, data }
     }
 
@@ -1261,7 +1288,7 @@ pub fn intersect_into(dst: &mut [u64], src: &[u64]) -> bool {
 }
 
 pub fn test(row: &[u64], c: usize) -> bool {
-    row.get(c / 64).is_some_and(|w| (w >> (c % 64)) & 1 == 1)
+    row.get(c / 64).map_or(false, |w| (w >> (c % 64)) & 1 == 1)
 }
 
 pub fn put(row: &mut [u64], c: usize, on: bool) {
@@ -1277,33 +1304,38 @@ pub fn put(row: &mut [u64], c: usize, on: bool) {
 /// Bounded, duplicate-free priority worklist over dense ranks `0..len`, popping the smallest
 /// queued rank in `O(log_64 len)` word operations.
 pub(crate) struct BitWorklist<A: Allocator> {
-    levels: Vec<usize, A>,
-    bits: Vec<u64, A>,
+    len: usize,
+    levels: ScratchVec<usize, A>,
+    bits: ScratchVec<u64, A>,
 }
 
 impl<A: Allocator + Copy> BitWorklist<A> {
     pub(crate) fn new_in(len: usize, alloc: A) -> Self {
-        let mut levels = Vec::new_in(alloc);
-        let mut bits = Vec::new_in(alloc);
+        let mut levels = ScratchVec::new_in(alloc);
+        let mut bits = ScratchVec::new_in(alloc);
         if len == 0 {
-            return Self { levels, bits };
+            return Self { len, levels, bits };
         }
         let mut count = len;
         loop {
             let start = bits.len();
             levels.push(start);
-            let words = count.div_ceil(64);
+            let words = words_for(count);
             bits.resize(start + words, 0u64);
             if words == 1 {
                 break;
             }
             count = words;
         }
-        Self { levels, bits }
+        Self { len, levels, bits }
     }
 
     #[inline]
     pub(crate) fn push(&mut self, mut index: usize) {
+        // Otherwise an invalid rank can write past its level into summary words.
+        if index >= self.len {
+            return;
+        }
         for &start in &self.levels {
             let Some(word) = self.bits.get_mut(start + index / 64) else {
                 break;
@@ -1328,7 +1360,8 @@ impl<A: Allocator + Copy> BitWorklist<A> {
             if word == 0 {
                 return None;
             }
-            let tz = usize::try_from(word.trailing_zeros()).ok()?;
+            // Nonzero u64 words have at most 63 trailing zeros.
+            let tz = crate::wide(word.trailing_zeros());
             index = index * 64 + tz;
         }
         let rank = index;
@@ -1367,7 +1400,7 @@ mod tests {
         b.goto(bb1, Span::default());
         b.start(bb1);
         b.ret(Span::default());
-        let flow = b.finish().expect("well-formed flow");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
 
         for sparse in [false, true] {
             let mut bits = if sparse {
@@ -1432,10 +1465,13 @@ mod tests {
         const N_BLOCKS: usize = 4_000;
         const N_COLS: usize = 10_000;
         let mut b = FlowBuilder::new_in(1, 0, alloc);
-        let mut bbs = blaze_own::Vec::with_capacity_in(N_BLOCKS, alloc);
-        for _ in 0..N_BLOCKS {
-            bbs.push(b.block());
-        }
+        let bbs = with alloc = blaze_own::Alloc::of(&arena) {
+            let mut blocks = crate::guarded(blaze_own::cap::Vec::with_capacity(N_BLOCKS));
+            for _ in 0..N_BLOCKS {
+                blocks.push(b.block());
+            }
+            blocks
+        };
         for i in 0..N_BLOCKS {
             b.start(bbs[i]);
             if i + 1 < N_BLOCKS {
@@ -1444,7 +1480,7 @@ mod tests {
                 b.ret(Span::default());
             }
         }
-        let flow = b.finish().expect("well-formed flow");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
 
         let before = arena.used();
         let mut bits = BlockBits::new_in(&flow, N_COLS, alloc);

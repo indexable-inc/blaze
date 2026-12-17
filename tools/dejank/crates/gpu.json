@@ -1,0 +1,271 @@
+{
+  "crate": "gpu",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Flat Deref is used by crates/harness/harness-native-shaders/src/tests.rs:100–101 and harness_tests.rs:479. HostTexture2d Deref is used by crates/blaze-site/src/og.rs:528 and crates/blaze-ui/src/tests.rs:760,765. HostTlas Deref is used by crates/gpu/examples/poc_2040_renderer.rs:3209,3231.",
+    "Exported entries! and its function pointer cast serve crates/harness/harness-native-shaders/src/lib.rs:15 and tools/bfind/crates/bfind-gpu/src/lib.rs:42. vec.rs ops!, int_bit_ops!, vector! and float_vector! generate nine vector APIs. Shader attributes and Pod/Varyings derives depend on gpu-macros.",
+    "Unsafe RawOut, texture and TLAS operations, Send/Sync implementations and shader tests remain. Public Rust 2024 derives include Field and Triangle. entry.rs uses std::thread::scope only in a concurrency test."
+  ],
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4098,
+  "fixed": [
+    {
+      "lane": "H556",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove 16 guard constructions and 22 test vector allocations.",
+      "mechanism": "Use fixed GEMM and reduction fixtures and compare parameter kinds directly. Release graph and evaluation scratch before propagating errors. Keep guards around complex exits and nested candidate cleanup.",
+      "files": [
+        "crates/gpu/src/emit_lir.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/tests.rs",
+        "crates/gpu/examples/silicon_bench.rs"
+      ],
+      "verification": "Static source review only. No builds or tests ran."
+    },
+    {
+      "pr": 3923,
+      "lane": "H38",
+      "severity": "P0",
+      "summary": "Prevent wrapped dispatch indices and shader declarations that disagree with host resources.",
+      "mechanism": "Validate grid axes, volumes and CPU lane coordinates before dispatch, reserve swizzled stage storage, check resource strides and reject conflicting WGSL declarations and missing varying locations.",
+      "files": [
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/cpu.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/emit_lir.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/tests.rs",
+        "crates/gpu/src/worklist.rs"
+      ]
+    },
+    {
+      "pr": 3953,
+      "lane": "H89",
+      "severity": "P1",
+      "summary": "Reject incompatible host and shader buffer layouts.",
+      "mechanism": "Check nonzero u32 resource sizes and recursively validate nested field alignment, array stride and record size for MSL and WGSL. Enforce WGSL uniform aggregate alignment, spacing and array stride. Derive Pod for vectors, matrices and five example Metal records. Replace renderer let-chains with nested checks for Stage-0.",
+      "files": [
+        "crates/gpu/examples/poc_2040_renderer.rs",
+        "crates/gpu/examples/silicon_bench.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/mat.rs",
+        "crates/gpu/src/vec.rs"
+      ]
+    },
+    {
+      "pr": 3988,
+      "lane": "H120",
+      "severity": "P1",
+      "summary": "Close Pod field-coverage gaps, reduce unsafe host access and align shader barriers and arithmetic.",
+      "mechanism": "Distinguish parenthesized tuple field types from restricted visibility. Require an exhaustive field pattern alongside actual Pod projections and the size sum, including zero-sized fields. Use Cell for RawOut storage and checked UTF-8 for StackWriter. Reject extra dispatch dimensions that overlap output slots. Document safety invariants and fix colliding fixture indices. Share barrier emission between shaders and derivatives, preserve signed zero and special literals, and preserve vector zero signs and primal dot products. Reject invalid unified root fields. Remove lint suppressions and let-chains, return linear roots directly in Slug, and add regressions.",
+      "files": [
+        "crates/gpu-macros/src/lib.rs",
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/ray.rs",
+        "crates/gpu/src/slug.rs",
+        "crates/gpu/src/tests.rs",
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4047,
+      "lane": "H185",
+      "severity": "P1",
+      "summary": "Prevent panics and wrapped indices from malformed GPU inputs and oversized shader graphs.",
+      "mechanism": "Check dispatch dimensions, output partitions, typed indices, binding tables, texture mip spans, layout arithmetic and schedule capacities. Validate tensor ranges, share bounded tree reductions and traverse attention buffers by row. Define integer vector overflow, shift and division behavior and decode floating-point indices exactly. Bound shader IR and automatic differentiation walks, validate symbolic operands and AIR arity, and reject invalid Slug glyph ranges. Migrate tests to the fallible interfaces.",
+      "files": [
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/cpu.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/emit_lir.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/intrinsic.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/math.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/ray.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/slug.rs",
+        "crates/gpu/src/spmd.rs",
+        "crates/gpu/src/tests.rs",
+        "crates/gpu/src/vec.rs",
+        "crates/gpu/src/worklist.rs"
+      ]
+    },
+    {
+      "pr": 4070,
+      "lane": "H213",
+      "severity": "P1",
+      "summary": "Reject invalid workgroups, overlapping partitions and oversized staged allocations. Correct host numeric edge cases.",
+      "mechanism": "Check entry geometry and shared declarations during emission. Bound layout walks and differentiation loops. Validate tile coverage, bank geometry and aligned shared and tensor memory totals. Exclude extra grid dimensions from chunk and tile ownership. Guard tensor splits for Stage-0. Correct integer and fused arithmetic, large-angle reduction, nonfinite raster and texture inputs, powers and infinite attention scores.",
+      "files": [
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/cpu.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/intrinsic.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/math.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/worklist.rs"
+      ]
+    },
+    {
+      "pr": 4098,
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Correct per-axis tile coverage, workgroup geometry, invalid ray hits and differentiation behavior.",
+      "mechanism": "Remove 22 Stage-0 divisibility calls including the worklist test. Validate both tile axes, group blocked CPU rows by lane and block, and limit workgroup X to 256 while preserving thread count. Reject invalid ray intervals, nonfinite hits and procedural commits outside the candidate. Share shader builtin names, preserve bitcasts and short-circuit Boolean evaluations.",
+      "files": [
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/ray.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H321",
+      "severity": "P1",
+      "summary": "Check GPU indexing and numeric conversions across host execution, shader metadata and differentiation.",
+      "mechanism": "Use checked slices, array patterns and bounded iteration for rasterization, FFT, worklists, layouts, schedules, tensor evaluation and differentiation. Propagate capacity and range errors. Check dispatch offsets and preserve shader conversion semantics with saturation, bit reinterpretation and ties-to-even rounding.",
+      "files": [
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/cpu.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_lir.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/fft.rs",
+        "crates/gpu/src/intrinsic.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/mat.rs",
+        "crates/gpu/src/math.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/vec.rs",
+        "crates/gpu/src/worklist.rs"
+      ]
+    },
+    {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "Remove the private value! table and check worklist spawn outcomes in the cap and wave-limit tests.",
+      "mechanism": "Declare scalar Value and Varying implementations directly and derive the nine vector mappings from the existing vector declarations. Compare rejected child counts with dropped_on_cap and assert successful spawns below capacity.",
+      "files": [
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/vec.rs",
+        "crates/gpu/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H496",
+      "severity": "P2",
+      "summary": "Remove 492 unwrap, expect and unwrap_err calls from GPU tests.",
+      "mechanism": "Propagate failures through Result-returning tests and helpers. Check expected outcomes directly with assertions and pattern matching.",
+      "files": [
+        "crates/gpu/src/abi.rs",
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/cpu.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/tests.rs",
+        "crates/gpu/src/worklist.rs"
+      ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace 18 glob imports, 58 expect calls and 425 numeric casts across GPU sources and examples.",
+      "mechanism": "Use explicit imports, checked conversions and shared host math. All 25 wildcard arms match open domains. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/gpu/examples/genesis_120hz.rs",
+        "crates/gpu/examples/poc_2040_renderer.rs",
+        "crates/gpu/examples/rt_120hz_live.rs",
+        "crates/gpu/examples/sea_of_blaze.rs",
+        "crates/gpu/examples/silicon_bench.rs",
+        "crates/gpu/examples/storm_vessel/quarters.rs",
+        "crates/gpu/examples/storm_vessel/shipyard.rs",
+        "crates/gpu/examples/storm_vessel_120hz.rs",
+        "crates/gpu/examples/support/numeric.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/lib.rs",
+        "crates/gpu/src/math.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/slug.rs",
+        "crates/gpu/src/spmd.rs",
+        "crates/gpu/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H546",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Shrink symbolic differentiation scopes, reverse tapes, ray queries and launch proofs.",
+      "mechanism": "Use the scope entry type for basis seeds and derive gradient types from vector widths. Borrow function parameters in slot order, derive differentiability, pack hoist bits and narrow bounded tape links and counters. Share one traversal cursor, derive the ray limit from the committed hit and read thread counts from the validated grid. Pin 64-bit host sizes and show explicit prelude imports.",
+      "files": [
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/lib.rs",
+        "crates/gpu/src/ray.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Keep host binding descriptions, CPU execution and shader entry interfaces in the public GPU crate. H375 Host index conversions stay private to gpu. Flat Deref is used by crates/harness/harness-native-shaders/src/tests.rs:100–101 and harness_tests.rs:479. HostTexture2d Deref is used by crates/blaze-site/src/og.rs:528 and crates/blaze-ui/src/tests.rs:760,765. HostTlas Deref is used by crates/gpu/examples/poc_2040_renderer.rs:3209,3231. Exported entries! and its function pointer cast serve crates/harness/harness-native-shaders/src/lib.rs:15 and tools/bfind/crates/bfind-gpu/src/lib.rs:42. vec.rs ops!, int_bit_ops!, vector! and float_vector! generate nine vector APIs. Shader attributes and Pod/Varyings derives depend on gpu-macros. Unsafe RawOut, texture and TLAS operations, Send/Sync implementations and shader tests remain. Public Rust 2024 derives include Field and Triangle. entry.rs uses std::thread::scope only in a concurrency test. H464 edition readiness is false by static inspection."
+  },
+  "conclusions": [
+    "H496 static review. All 492 calls in crates/gpu/src were test-only (258 expect, 230 unwrap and 4 unwrap_err). Production code and public APIs are unchanged. No compilation or tests ran.",
+    "H464 static review. Removed Linear and HostTexture2dWrite Deref, ported the write texture tests, replaced numeric casts and moved test Global to alloc. Reviewed #4296 Value/Varying mappings and worklist callers with no signature or teardown issue found. edition_2026_11_ready = false.",
+    "H89 source audit — The public Pod trait comes from blaze-silicon. Typed host uploads and readback must satisfy that same contract.",
+    "H120 source audit — Packed host Vec3 and Mat3 occupy 12 and 36 bytes. Portable shader buffers require 16-byte triple strides and 48-byte three-column matrices. The common checker refuses incompatible records and WGSL uniform arrays without 16-byte stride. Metal barriers include device and threadgroup memory. WGSL emits both workgroupBarrier and storageBarrier.",
+    "gpu-macros accepts concrete repr(C) or repr(transparent) Pod structs and rejects packed layouts, generics, enums and unions. Every field must implement the blaze-silicon Pod trait. The size sum excludes interior and trailing padding.",
+    "Across the four source trees, 22 unsafe blocks, 7 unsafe impls and 4 unsafe functions were reviewed. All 17 remaining blocks and 7 impls have SAFETY comments in gpu. Both remaining unsafe functions document caller obligations. The Pod impl generated by gpu-macros has a separate proof at the token emitter. Host writable texture stores already serialize access. Builds, Miri and regression tests were not run.",
+    "Device callers of Out must use one consistent partition and dimensions per output across all lanes of a launch. Bounds checks alone cannot guarantee disjoint writes across mixed partitions.",
+    "target-features now rejects incompatible architecture tables for recognized triples and architecture aliases before resolving explicit SIMD levels or CPU models with no features. The source review found no additional bitset or transitive closure defect. NVPTX closure and architecture mismatches have regression cases.",
+    "H185 source audit — Standalone host derivatives model a uniform quad. Use cpu::QuadCtx for varying lane values. Production code was reviewed by source inspection only. No builds or tests ran.",
+    "H213 source audit — Shader layout checks preserve the packed host ABI. Generic emitters check per-function byte arithmetic. Scheduling checks target memory limits. Regression tests were added but no builds or tests ran.",
+    "H237 source audit — Checked blaze-gpu-emit, blaze-hw-probe, blaze-lir, blaze-own, blaze-silicon, gpu-macros and dev dependency blaze-sim. No direct source calls to declared dependencies blaze-cad-field or blaze-units were found. Binding and layout generation showed no unordered hash iteration. The X-only staging path rejects multi-axis workgroups. No compilation or tests ran.",
+    "H265 after #4098. Replaced 12 unsigned div_ceil calls in compute, layout, emit, scheduling and mugraph. Preserved zero-axis handling and checked or saturating products. Qualified one size_of call. All 11 addr calls use blaze_silicon RootPtr and return GpuAddr. AIR lowering now propagates shared tile allocation errors and rejects missing region lists, loop inputs, functions or names before releasing the module. No signature drift found in GPU AIR, hardware profiles, silicon ABI, LIR, allocation, macros or simulation. Static source review against origin/main only. No compilation or tests ran.",
+    "H298 static review. No hash-backed iteration found in shader emission, binding layout, scheduling or CPU evaluation. No mismatch found with GPU AIR, LIR, silicon or hardware schedules. No listed Stage-0 trap found. No compilation or tests ran.",
+    "H321 after H298 (#4152). Audited production sources against all six rules. Remaining integer casts widen on supported hosts or follow explicit bounds checks. Shader source strings are separate from Rust indexing. No unbounded capacity requests, unordered output iteration, partial comparison unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No compilation or tests ran.",
+    "H375 static review. Removed 117 production casts, two vector macros and 52 lossy error mappings. The entries macro still needs the function address cast. Existing cap containers and allocator signatures are unchanged. No compilation or tests.",
+    "H419 source review. MuGraph uses cap::Vec and CompiledGpuKernel uses cap::String. No public stored-allocator or runtime panic API requiring an external caller port found. The private value! macro had one invocation. Public trait constants and signatures are unchanged. Retained vector operator generation and the exported entries! syntax. No allow attributes or discarded Result bindings found. No compilation or tests.",
+    "H546 static review only. Calculated 64-bit host sizes in bytes: VarDiff 32 → 8, ScopeEntry 168 → 72, DiffScope 10768 → 4616, DiffTarget 56 → 24, TapeBlock 4 → 2, TapeStmt 18 → 10, PrimalTape 59128 → 52472, RayQuery 136 → 120, LaunchProof 48 → 40. DiffArena remains 45848. No targeted data or format macros found. Public signatures, GPU ABI and persisted layouts are unchanged. No builds or tests ran."
+  ]
+}

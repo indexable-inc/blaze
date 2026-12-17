@@ -7,6 +7,8 @@
 //! dcb91ea8accc77e6d6e632af7cdc1a99a9f3ae78cf648da595c7d064db32f624). No digest here was
 //! written by hand.
 
+use blaze_int::Int;
+
 const VECTORS: &str = include_str!("test_vectors.json");
 
 /// One case of the file: an input length and each mode's extended output.
@@ -19,7 +21,7 @@ struct Case {
 
 fn hex(text: &str) -> Vec<u8> {
     let mut out = vec![0; text.len() / 2];
-    blaze_hex::decode_into(text.as_bytes(), &mut out).unwrap_or_else(|why| panic!("{text:?} is not hex: {why:?}"));
+    blaze_hex::decode_into(text.as_bytes(), &mut out).expect("the official output vector is hexadecimal");
     out
 }
 
@@ -62,7 +64,7 @@ fn parse() -> (String, String, Vec<Case>) {
 
 /// The input of a case: `0, 1, ..., 250` repeated.
 fn input(len: usize) -> Vec<u8> {
-    (0..len).map(|at| (at % 251) as u8).collect()
+    (0..len).map(|at| (at % 251).to_le_bytes()[0]).collect()
 }
 
 /// Feeds `hasher` `input` in pieces of `piece` bytes.
@@ -126,7 +128,7 @@ fn every_official_vector() {
                     _ => blaze_blake3::Hasher::new_derive_key(&context),
                 };
                 let hasher = fed(hasher, &input, piece);
-                assert_eq!(hasher.count(), len as u64, "{mode}, {len} B in pieces of {piece}");
+                assert_eq!(hasher.count(), len.widen_to::<u64>(), "{mode}, {len} B in pieces of {piece}");
                 assert_eq!(hasher.finalize(), short, "{mode}, {len} B in pieces of {piece}");
                 assert_eq!(&extended(&hasher, 131), want, "{mode}, {len} B in pieces of {piece}");
             }
@@ -140,9 +142,9 @@ fn extended_output_from_any_position() {
     let (_, _, cases) = parse();
     for case in cases.iter().filter(sized) {
         let hasher = fed(blaze_blake3::Hasher::new(), &input(case.input_len), case.input_len);
-        for start in [0, 1, 31, 32, 63, 64, 65, 100, 130] {
+        for start in [0usize, 1, 31, 32, 63, 64, 65, 100, 130] {
             let mut reader = hasher.finalize_xof();
-            reader.set_position(start as u64);
+            reader.set_position(start.widen_to::<u64>());
             let mut out = vec![0; 131 - start];
             reader.fill(&mut out);
             assert_eq!(out, case.hash[start..], "{} B from {start}", case.input_len);
@@ -251,7 +253,8 @@ fn rootless_many(_: &[u8; 32], inputs: &[&[u8]], out: &mut [[u8; 32]]) {
         if input.len() <= blaze_blake3::BLOCK_LEN {
             let flags = blaze_blake3::CHUNK_START | blaze_blake3::CHUNK_END;
             let words = blaze_blake3::lanes::padded_words(input);
-            let state = blaze_blake3::compress(&blaze_blake3::IV, &words, 0, input.len() as u32, flags);
+            let len = input.len().narrow_or_stop::<u32>();
+            let state = blaze_blake3::compress(&blaze_blake3::IV, &words, 0, len, flags);
             for (bytes, word) in out.chunks_exact_mut(4).zip(&state[..8]) {
                 bytes.copy_from_slice(&word.to_le_bytes());
             }

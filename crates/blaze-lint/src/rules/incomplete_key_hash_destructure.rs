@@ -3,9 +3,10 @@
 //! including its parameters and excluding nested items, from the existing token view.
 
 use super::raw_key_bytes::{CONTENT_ID, HASHER};
-use super::scope_track::path_start;
+use super::scope_track::{path_start, piped_path};
 use super::{Kind, Module, Sink, View, find_fn_parts, nested_item_end};
 use crate::engine::K;
+use crate::loop_tokens::terminal_target;
 use crate::sequences::word;
 use crate::{Rule, Template, TestBits};
 
@@ -14,7 +15,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::IncompleteKeyHashDestructure,
     name: "incomplete-key-hash-destructure",
     lint: "incomplete_key_hash_destructure",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "rest",
@@ -38,30 +39,34 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
             let tok = v.tok(here)?;
             // The enclosing type's name was already visited. Do not mistake fields inside
             // parameter patterns (or names in function pointer types) for parameters.
-            if here < params_end && let Some(close) = v.closing(here) {
-                at = close + 1;
-                continue;
+            if here < params_end {
+                if let Some(close) = v.closing(here) {
+                    at = close + 1;
+                    continue;
+                }
             }
             if !matches!(tok.k, K::Ident | K::Raw) || tok.in_attr() {
                 continue;
             }
             // An unexpanded local macro is a definition, not part of this function's work.
-            if here > body && v.is_ident(here, "macro_rules") && v.punct(here + 1, b'!')
-                && let Some(last) = v.closing(here + 3)
-            {
-                at = last + 1;
-                continue;
-            }
-            if here > body && let Some(last) = nested_item_end(v, here) {
-                at = last + 1;
-                continue;
+            if here > body {
+                if v.is_ident(here, "macro_rules") && v.punct(here + 1, b'!') {
+                    if let Some(last) = v.closing(here + 3) {
+                        at = last + 1;
+                        continue;
+                    }
+                }
+                if let Some(last) = nested_item_end(v, here) {
+                    at = last + 1;
+                    continue;
+                }
             }
             return Some(here);
         }
         None
     });
     let mut rests = words.clone().filter_map(|at| rest(v, at)).peekable();
-    if rests.peek().is_some() && hashes(v, words, params, params_end, body) {
+    if rests.peek().is_some() && hashes(v, words, params, params_end, body, end) {
         for dot in rests {
             sink.report(v.span(dot, dot + 1), 0);
         }
@@ -96,33 +101,43 @@ fn rest(v: &View<'_, '_>, at: usize) -> Option<usize> {
 
 /// Unlike raw-key-bytes, a ContentId merely read as data is insufficient. For Source, also
 /// recognize a supplied builder by its type and a call to a unit-graph hashing method on it.
-fn hashes(v: &View<'_, '_>, words: impl Iterator<Item = usize>, params: usize, params_end: usize, body: usize) -> bool {
+fn hashes(
+    v: &View<'_, '_>, words: impl Iterator<Item = usize>, params: usize, params_end: usize, body: usize, end: usize,
+) -> bool {
     let mut saw_source = false;
+    // Only the heuristic receiver lookup needs backward walks. Share the
+    // budget across unrelated `other.finish()` calls in this function.
+    let mut remaining = end.saturating_sub(params).saturating_mul(32);
     for at in words {
         let Some(tok) = v.tok(at) else { continue };
         // Receiver spelling can itself be a known type word.
-        if saw_source && at > body && !tok.after_dot() && !tok.after_colons() && v.punct(at + 1, b'.')
-            && source_method(v, at + 2) && v.punct(at + 3, b'(')
-            && source_receiver(v, at, params, params_end, body)
+        if saw_source && at > body && !tok.after_dot() && !tok.after_colons()
+            && ((v.punct(at + 1, b'.') && source_method(v, at + 2) && v.punct(at + 3, b'('))
+                || (v.pair(at + 1, b'|', b'>') && source_method(v, at + 3)
+                    && terminal_target(v, at + 3) && v.direct_pipe_input(at)))
+            && source_receiver(v, at, params, params_end, body, &mut remaining)
         {
             return true;
         }
+        // A piped path can also name a module prefix or invoke a macro.
+        let associated_call = || v.colons(at + 1) && v.path_ident(at + 3).is_some()
+            && (v.punct(at + 4, b'(') || (terminal_target(v, at + 3) && piped_path(v, at)));
         match tok.word() {
             HASHER => {
-                if (v.colons(at + 1) && v.punct(at + 4, b'(')) || typed_binding(v, at, params_end).is_some() {
+                if associated_call() || typed_binding(v, at, params_end).is_some() {
                     return true;
                 }
             }
             CONTENT_ID => {
                 let start = path_start(v, at);
                 if (at > params_end && at < body && start == params_end + 3 && v.pair(params_end + 1, b'-', b'>'))
-                    || (v.colons(at + 1) && v.is_ident(at + 3, "of") && v.punct(at + 4, b'('))
+                    || (v.is_ident(at + 3, "of") && associated_call())
                 {
                     return true;
                 }
             }
             SOURCE => {
-                if v.colons(at + 1) && v.punct(at + 4, b'(') && (v.is_ident(at + 3, "new") || source_method(v, at + 3)) {
+                if (v.is_ident(at + 3, "new") || source_method(v, at + 3)) && associated_call() {
                     return true;
                 }
                 saw_source |= typed_binding(v, at, params_end).is_some();
@@ -135,20 +150,24 @@ fn hashes(v: &View<'_, '_>, words: impl Iterator<Item = usize>, params: usize, p
 
 /// Resolve only actual method receivers. A later parameter cannot displace an earlier one,
 /// and a completed inner block cannot supply a binding to the enclosing scope.
-fn source_receiver(v: &View<'_, '_>, at: usize, params: usize, params_end: usize, body: usize) -> bool {
+fn source_receiver(
+    v: &View<'_, '_>, at: usize, params: usize, params_end: usize, body: usize, remaining: &mut usize,
+) -> bool {
     let Some(name) = v.path_ident(at) else { return false };
     let mut cur = at;
     let mut before_statement = false;
     // Bounded: each step consumes a token or skips a complete delimiter group.
-    while cur > params + 1 {
+    while cur > params + 1 && *remaining > 0 {
+        *remaining -= 1;
         cur -= 1;
-        if cur == body {
-            cur = params_end;
-        } else if let Some(open) = v.opening(cur) {
+        if let Some(open) = v.opening(cur) {
+            if cur == params_end {
+                continue;
+            }
             cur = open;
         } else if v.punct(cur, b';') {
             before_statement = true;
-        } else if cur < params_end || before_statement {
+        } else if cur < body || before_statement {
             if v.is_ident(cur, "Source") && typed_binding(v, cur, params_end) == Some(name) {
                 return true;
             }
@@ -177,7 +196,7 @@ fn typed_binding<'u>(v: &View<'u, '_>, at: usize, params_end: usize) -> Option<&
         if v.is_ident(before, "mut") {
             before = before.checked_sub(1)?;
         }
-        if !v.is_ident(before, "let") {
+        if !matches!(v.ident(before), Some("let" | "using")) {
             return None;
         }
     }
@@ -200,6 +219,9 @@ mod tests {
         assert_eq!(Rule::from_lint("incomplete_key_hash_destructure"), Some(R));
         assert_eq!(Template::IncompleteKeyHashDestructure.rule(), R);
         for text in [
+            "fn f() { x.match { BuildKey { a, .. } => a |> ContentId::of } }",
+            "fn f() using s: &Source { let Key { .. } = x; s |> finish; }",
+            "fn f() using h: &mut Hasher { let Key { .. } = x; }",
             "fn f() { let UnitGraphInputs { a, .. } = inputs; let s = Source::new(); }",
             "fn f() { let crate::foo::BuildInputs { a, .. } = inputs; let mut s = Source::new(); }",
             "fn f() { let r#BuildKey { .. } = inputs; let mut h: &mut ids::Hasher = h; }",
@@ -240,6 +262,12 @@ mod tests {
             "fn f(k: ContentId) { let Key { .. } = x; }",
             "fn f() { use blaze_ids::Hasher; let Key { .. } = x; }",
             "fn f(s: &Source) { let Key { .. } = x; other.finish(); }",
+            "fn f() using s: &Source { let Key { .. } = x; other |> finish; }",
+            "fn f(s: &Source) { let Key { .. } = x; other == s |> finish; }",
+            "fn f(s: &Source) { let Key { .. } = x; s |> finish::other; }",
+            "fn f() { let Key { .. } = x; x |> ContentId::of!(arg); }",
+            "fn f() { let Key { .. } = x; x |> Hasher::helpers::other; }",
+            "fn f() { let Key { .. } = x; let f = ContentId::of; }",
             "fn f(s: &Source) { let Key { .. } = x; other.s.finish(); }",
             "fn f(s: &Source) { let Key { .. } = x; let s = other; s.finish(); }",
             "fn f() { let Key { .. } = x; { let s: &Source = src; } s.finish(); }",

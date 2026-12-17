@@ -25,22 +25,23 @@ unsafe impl GlobalAlloc for Planted {
         if layout.size() == PLANTED_SIZE && PLANT.load(Ordering::Relaxed) {
             blaze_meter::heap_allocated(1);
         }
-        // SAFETY: the caller's contract, passed on.
+        // SAFETY: GlobalAlloc requires a nonzero layout, forwarded unchanged to Counted.
         unsafe { blaze_mem::counted::Counted.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: as above.
+        // SAFETY: all live blocks come from Counted and the caller supplies the original layout.
         unsafe { blaze_mem::counted::Counted.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: as above.
+        // SAFETY: the caller supplies a nonzero layout and Counted zeroes the block on success.
         unsafe { blaze_mem::counted::Counted.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: as above.
+        // SAFETY: Counted owns the live block. The caller supplies its exact layout and a
+        // nonzero new size that fits with the same alignment.
         unsafe { blaze_mem::counted::Counted.realloc(ptr, layout, new_size) }
     }
 }
@@ -52,31 +53,40 @@ static HEAP: Planted = Planted;
 /// freed; nothing else allocates between the two snapshots (the snapshots allocate nothing).
 const SIZES: [usize; 4] = [8, PLANTED_SIZE, 4096, 1 << 20];
 
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(value: Result<T, E>) -> T {
+    match value {
+        Ok(value) => value,
+        Err(err) => panic!("{err:?}"),
+    }
+}
+
 fn sequence() -> Used {
     let before = Meter::now();
     let mut held = [core::ptr::null_mut::<u8>(); SIZES.len()];
     for (at, size) in SIZES.iter().enumerate() {
-        let layout = Layout::from_size_align(*size, 8).unwrap();
+        let layout = ok(Layout::from_size_align(*size, 8));
         // SAFETY: a non-zero size; freed below with the same layout.
         held[at] = unsafe { std::alloc::alloc(layout) };
         assert!(!held[at].is_null());
     }
     // SAFETY: `held[0]` is 8 bytes of this layout; grown to 64.
-    held[0] = unsafe { std::alloc::realloc(held[0], Layout::from_size_align(8, 8).unwrap(), 64) };
+    held[0] = unsafe { std::alloc::realloc(held[0], ok(Layout::from_size_align(8, 8)), 64) };
     assert!(!held[0].is_null());
     for (at, size) in SIZES.iter().enumerate() {
         let size = if at == 0 { 64 } else { *size };
         // SAFETY: allocated above with this layout.
-        unsafe { std::alloc::dealloc(held[at], Layout::from_size_align(size, 8).unwrap()) };
+        unsafe { std::alloc::dealloc(held[at], ok(Layout::from_size_align(size, 8))) };
     }
-    Meter::now().since(&before).expect("one thread's pair")
+    ok(Meter::now().since(&before))
 }
 
 /// What the sequence must count: four allocations and the realloc's new block (five), the
 /// realloc's old block and the four frees (five frees), the bytes of each.
 fn exact(used: &Used) -> Result<(), String> {
-    let allocated: u64 = SIZES.iter().map(|it| *it as u64).sum::<u64>() + 64;
-    let freed: u64 = 8 + 64 + SIZES[1..].iter().map(|it| *it as u64).sum::<u64>();
+    let sizes = SIZES.map(|size| ok(u64::try_from(size)));
+    let allocated = sizes.iter().sum::<u64>() + 64;
+    let freed = 8 + 64 + sizes[1..].iter().sum::<u64>();
     let got = (used.allocations().map_err(|overflow| format!("{overflow}"))?, used.count(Count::HeapBytes), used.count(Count::HeapFrees), used.count(Count::HeapFreedBytes));
     let want = (5, allocated, 5, freed);
     match got == want {
@@ -88,7 +98,7 @@ fn exact(used: &Used) -> Result<(), String> {
 #[test]
 fn the_allocation_counter_is_exact_and_its_off_by_one_is_seen() {
     let used = sequence();
-    exact(&used).unwrap();
+    ok(exact(&used));
     assert_eq!(used.largest_under(), Some(2 << 20), "1 MiB is in [2^20, 2^21)");
     // CONTROL (rule 23): the plant counts one allocation more; the same check refuses it.
     PLANT.store(true, Ordering::Relaxed);
@@ -106,21 +116,23 @@ fn two_threads_allocations_do_not_bleed() {
     let run = |size: usize, times: usize| {
         let start = &start;
         move || {
-            let layout = Layout::from_size_align(size, 8).unwrap();
+            let layout = ok(Layout::from_size_align(size, 8));
             start.wait();
             let before = Meter::now();
             for _ in 0..times {
-                // SAFETY: a non-zero size, freed at once with the same layout; `black_box` prevents
-                // LLVM from eliding the dead alloc/dealloc pair under `opt-level = 2`.
-                unsafe { std::alloc::dealloc(core::hint::black_box(std::alloc::alloc(layout)), layout) }
+                // SAFETY: the two callers request nonzero sizes (24 and 4000 bytes).
+                let ptr = core::hint::black_box(unsafe { std::alloc::alloc(layout) });
+                assert!(!ptr.is_null());
+                // SAFETY: this live block came from the global allocator with this exact layout.
+                unsafe { std::alloc::dealloc(ptr, layout) };
             }
-            Meter::now().since(&before).expect("one thread's pair")
+            ok(Meter::now().since(&before))
         }
     };
     let (a, b) = std::thread::scope(|scope| {
         let a = scope.spawn(run(24, 1000));
         let b = scope.spawn(run(4000, 300));
-        (a.join().unwrap(), b.join().unwrap())
+        (ok(a.join()), ok(b.join()))
     });
     assert_eq!((a.allocations(), a.count(Count::HeapBytes), a.count(Count::HeapFrees)), (Ok(1000), 24_000, 1000));
     assert_eq!((b.allocations(), b.count(Count::HeapBytes), b.count(Count::HeapFrees)), (Ok(300), 1_200_000, 300));

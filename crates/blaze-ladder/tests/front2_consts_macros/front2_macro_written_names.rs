@@ -2,6 +2,7 @@
 //! expansion records, including the token origins returned by the attribute runner.
 
 
+use crate::test_assert::Must;
 use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, TokenOrigin, TokenStream, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::Front2;
@@ -105,7 +106,7 @@ impl<'s, 't: 's> SourceTexts<'s> for Files<'t> {
                 if i == 0 || word == field || matches!(word, "Layout" | "u8") {
                     let from = (0..count).find(|&j| call.input.text_at(j) == word).ok_or(refused)?;
                     tokens.push_from(call.input, from).map_err(|_| refused)?;
-                    origins.push(TokenOrigin::Input(from as u32));
+                    origins.push(TokenOrigin::Input(u32::try_from(from).must("TokenOrigin::Input index")));
                 } else {
                     tokens.push_from(&layout, i).map_err(|_| refused)?;
                     origins.push(TokenOrigin::Made(Transparency::Transparent));
@@ -124,7 +125,7 @@ impl<'s, 't: 's> SourceTexts<'s> for Files<'t> {
         } else if call.kind == ProcKind::Attr && matches!(def.proc_name(), Some("again" | "test_case")) {
             for i in 0..count {
                 tokens.push_from(call.input, i).map_err(|_| refused)?;
-                origins.push(TokenOrigin::Input(i as u32));
+                origins.push(TokenOrigin::Input(u32::try_from(i).must("TokenOrigin::Input index")));
             }
             if def.proc_name() == Some("test_case") {
                 // test-case re-emits the original async helper and puts its generated
@@ -155,10 +156,10 @@ struct Held<'a> {
 
 impl<'a> Held<'a> {
     fn expansion(&self, key: ItemKey) -> Option<(expansion_records::Entry<'a>, ExpansionRecord<'a>)> {
-        let directory = Directory::open(&self.expansions.directory).expect("open the expansion directory");
-        let entry = directory.entry(key).expect("read the expansion entry")?;
-        let row = self.expansions.records.iter().find(|r| r.key == entry.record).expect("stored expansion bytes");
-        let record = ExpansionRecord::open_in(&row.bytes, self.bump).expect("open the expansion record");
+        let directory = Directory::open(&self.expansions.directory).must("open the expansion directory");
+        let entry = directory.entry(key).must("read the expansion entry")?;
+        let row = self.expansions.records.iter().find(|r| r.key == entry.record).must("stored expansion bytes");
+        let record = ExpansionRecord::open_in(&row.bytes, self.bump).must("open the expansion record");
         Some((entry, record))
     }
 }
@@ -175,7 +176,7 @@ impl<'a> Load<'a> for Kept<'a> {
     /// loader reads it (blaze-cli front_load.rs `StoreLoad::expansion_read`).
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'a>> {
         let (entry, record) = self.0.get(krate)?.expansion(call)?;
-        Some(LoadedExpansion { text: entry.text(&record).expect("text extent"), origins: Some((entry.call_part, record.column)) })
+        Some(LoadedExpansion { text: entry.text(&record).must("text extent"), origins: Some((entry.call_part, record.column)) })
     }
 }
 
@@ -185,10 +186,10 @@ fn keep<'a>(names: &Names<'_>, frame: &'a Frame, alloc: Alloc<'a>) -> Kept<'a> {
     Kept(names.crates().iter().map(|c| {
         let [file] = c.files.as_slice() else { panic!("expected one file in {}", c.name) };
         Held {
-            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("encode names"), blaze_own::testing::bump()),
-            items: aligned(&items_record::encode_with(c, names, alloc).expect("encode items"), blaze_own::testing::bump()),
+            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).must("encode names"), blaze_own::testing::bump()),
+            items: aligned(&items_record::encode_with(c, names, alloc).must("encode items"), blaze_own::testing::bump()),
             file: frame.alloc_str(file.text),
-            expansions: frame.alloc(expansion_records::write(c, alloc).expect("encode expansions")),
+            expansions: frame.alloc(expansion_records::write(c, alloc).must("encode expansions")),
             bump,
         }
     }).collect())
@@ -219,11 +220,11 @@ fn check_recording_captures(body: &Body<'_>) {
         (2, &["before", "after", "owner_before", "owner_after"][..]),
         (0, &["pooled_before", "pooled_after"][..]),
     ] {
-        let args = formats.next().expect("the recording step formats both credit balances");
+        let args = formats.next().must("the recording step formats both credit balances");
         assert_eq!(args.len(), positional + captures.len());
         for (expr, &word) in args[positional..].iter().zip(captures) {
-            let Expr::Local(pat) = lowered.exprs[expr.0 as usize] else { panic!("{{{word}}} lost its local binding") };
-            let Pat::Bind { name, .. } = lowered.pats[pat.0 as usize] else { panic!("{{{word}}} must refer to a let binding") };
+            let Expr::Local(pat) = lowered.exprs[usize::try_from(expr.0).must("expr.0 fits usize")] else { panic!("{{{word}}} lost its local binding") };
+            let Pat::Bind { name, .. } = lowered.pats[usize::try_from(pat.0).must("pat.0 fits usize")] else { panic!("{{{word}}} must refer to a let binding") };
             assert_eq!(name, Name::of(word), "{{{word}}} selects its own binding");
         }
     }
@@ -238,17 +239,17 @@ fn check<'n, S: NamesSource<'n>>(front: &mut Front2<'n, S>, cases: &[Case], sour
     for case in cases {
         let name = case.name;
         let origin = if case.emitted { " (re-emitted)" } else { "" };
-        let root = front.names.root_module(0).expect("the consumer root");
-        let key = front.resolver.path(root, false, &[name], Ns::Value).expect("the fixture function").key;
-        let place = front.names.place_of(key).expect("the fixture function's place");
+        let root = front.names.root_module(0).must("the consumer root");
+        let key = front.resolver.path(root, false, &[name], Ns::Value).must("the fixture function").key;
+        let place = front.names.place_of(key).must("the fixture function's place");
         assert_eq!(matches!(place.at, At::Expansion(_)), case.emitted, "{source} {name}: body origin");
-        store.ensure(front.names, &mut front.keys, Want::Fn(key)).expect("the fixture function's head");
+        store.ensure(front.names, &mut front.keys, Want::Fn(key)).must("the fixture function's head");
         let body = lower_fn(front.names, prepared, &mut front.keys, &mut store, key).unwrap_or_else(|e| panic!("{source} {name}: {e}"));
         if name == "record_gas" {
             check_recording_captures(&body);
         }
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("body spelling");
+        let spell = Spelling::of(&view).must("body spelling");
         let scope = body.scope(&spell);
         let mut buckets = None;
         let mut check = Check { names: front.names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
@@ -291,20 +292,20 @@ fn both(files: Files<'_>, feature: bool, cases: &[Case]) {
     };
     let alloc = blaze_own::testing::heap().alloc();
     let inputs = [input(0), input(1), input(2)];
-    let records_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("records frame");
+    let records_frame = Frame::new(blaze_mem::tag::Tag::Infer).must("records frame");
     let records_memory = blaze_own::Erased::new(&records_frame);
     let records_alloc = records_memory.handle();
     let kept = {
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("solved body frame");
-        let names = resolve_crates(&inputs, Sysroot::default(), &files, &Serial, blaze_own::testing::bump()).expect("solve the fixture");
-        let mut front = Front2::new(&names, &frame, &[], alloc).expect("front end over solved names");
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("solved body frame");
+        let names = resolve_crates(&inputs, Sysroot::default(), &files, &Serial, blaze_own::testing::bump()).must("solve the fixture");
+        let mut front = Front2::new(&names, &frame, &[], alloc).must("front end over solved names");
         check(&mut front, cases, "names", &host);
         keep(&names, &records_frame, records_alloc)
     };
     let keys = records_frame.alloc(inputs.map(|c| c.key));
     let log = records_frame.alloc(Log::new(&["app", "dep", "macros"], records_alloc));
     let records = &*records_frame.alloc(Records::new(keys, &kept, log, &records_frame, records_alloc));
-    let mut front = Front2::from_records(records, &records_frame, &[0, 1], blaze_own::testing::heap().alloc()).expect("front end over records");
+    let mut front = Front2::from_records(records, &records_frame, &[0, 1], blaze_own::testing::heap().alloc()).must("front end over records");
     check(&mut front, cases, "records", &host);
     assert!(records.errors().is_empty(), "{:?}", records.errors());
 }

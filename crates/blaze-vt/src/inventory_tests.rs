@@ -292,7 +292,7 @@ fn csi_el_mode_4_and_beyond_are_invalid() {
 fn csi_el_clears_pending_wrap() {
     for mode in [b'0', b'1', b'2'] {
         let t = fed(5, 3, &[b'A', b'B', b'C', b'D', b'E', 0x1b, b'[', mode, b'K']);
-        assert!(!t.screen().cursor.pending_wrap, "EL {}", mode as char);
+        assert!(!t.screen().cursor.pending_wrap, "EL {}", char::from(mode));
     }
 }
 

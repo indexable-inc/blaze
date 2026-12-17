@@ -28,7 +28,7 @@ struct Stack {
 impl Stack {
     fn index(at: u64) -> Option<usize> {
         let off = at.checked_sub(LOW)?;
-        (off % 8 == 0 && (off / 8) < WORDS as u64).then_some((off / 8) as usize)
+        (off % 8 == 0 && (off / 8) < crate::wide(WORDS)).then_some(usize::try_from(off / 8).ok()?)
     }
 }
 
@@ -50,7 +50,7 @@ struct One<'b> {
 impl PlacedRecords for One<'_> {
     fn holding(&self, pc: u64) -> Option<(u64, blaze_tier::record::RecordView<'_>)> {
         let view = read(self.bytes).expect("the sealed record reads");
-        (pc >= BASE && pc < BASE + view.code().len() as u64).then_some((BASE, view))
+        (pc >= BASE && pc < BASE + crate::wide(view.code().len())).then_some((BASE, view))
     }
     fn variant(&self, base: u64, header: u32) -> Option<u64> {
         (base == BASE && header == 0).then_some(VARIANT)
@@ -65,10 +65,10 @@ impl PlacedRecords for One<'_> {
 fn place_of(i: u32) -> Place {
     match i % 4 {
         0 if i == 0 => Place::Reg(Reg(19)),
-        0 => Place::Reg(Reg(9 + (i / 4) as u8)),
+        0 => Place::Reg(Reg(9 + u8::try_from(i / 4).expect("at most twelve rows"))),
         1 => Place::Cell { sp_offset: 16 * i },
         2 => Place::Slot { sp_offset: 16 * i },
-        _ => Place::Reg(Reg(32 + 16 + (i / 4) as u8)),
+        _ => Place::Reg(Reg(32 + 16 + u8::try_from(i / 4).expect("at most twelve rows"))),
     }
 }
 
@@ -79,7 +79,7 @@ fn record(rows: u32) -> RecordBytes<'static> {
     let mut e = Emitted::new_in(alloc);
     with alloc = alloc {
         e.code.extend_from_slice(&[0u8; 24]);
-        e.frame = 16;
+        e.frame = 256;
         e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
         for i in 0..rows {
             e.live.push(Live { value: 3 * i, place: place_of(i) });
@@ -97,7 +97,7 @@ fn record(rows: u32) -> RecordBytes<'static> {
 fn a_poll_fault_resumes_in_the_variant_with_the_loop_map() {
     for rows in 0..=12u32 {
         let bytes = record(rows);
-        let records = One { bytes: &bytes };
+        let records = One { bytes: bytes.as_slice() };
         let mut stack = Stack { words: [0; WORDS] };
         // The fast frame: the caller's sp is LOW + 2048; its frame record at fp = sp - 16;
         // the pair x19:x20 below it in the one frame form (`stp x20, x19`: x20 at fp - 16, x19
@@ -112,29 +112,29 @@ fn a_poll_fault_resumes_in_the_variant_with_the_loop_map() {
         let mut regs = ThreadRegs { sp, pc: BASE + 12, ..ThreadRegs::default() };
         regs.x[29] = fp;
         regs.x[30] = 0xDEAD;
-        let mut expected = std::vec::Vec::new();
+        let mut expected = [0u64; 12];
         for i in 0..rows {
             let word = 0x1000 + u64::from(i);
             match place_of(i) {
-                Place::Reg(r) if r.0 < 32 => regs.x[r.hw() as usize] = word,
-                Place::Reg(r) => regs.d[r.hw() as usize] = word,
+                Place::Reg(r) if r.0 < 32 => regs.x[usize::from(r.hw())] = word,
+                Place::Reg(r) => regs.d[usize::from(r.hw())] = word,
                 Place::Cell { sp_offset } => stack.write(sp + u64::from(sp_offset), word).expect("in the stack"),
                 Place::Slot { .. } => {}
             }
-            expected.push(match place_of(i) {
+            expected[blaze_own::blaze_int::idx(i)] = match place_of(i) {
                 Place::Slot { sp_offset } => sp + u64::from(sp_offset),
-                _ => word,
-            });
+                Place::Reg(_) | Place::Cell { .. } => word,
+            };
         }
         let resume = on_poll_fault(regs.pc, &mut regs, &records).expect("the poll's fault resumes");
         apply(&resume, &mut regs, &mut stack).expect("the moves apply");
         assert_eq!((regs.pc, regs.x[30], regs.x[29]), (VARIANT, STUB, fp), "rows {rows}");
         assert_eq!(regs.sp % 16, 0, "rows {rows}");
         assert!(regs.sp <= sp, "the variant's frame is above the fast frame");
-        for (i, &word) in expected.iter().enumerate() {
+        for (i, &word) in expected.iter().take(blaze_own::blaze_int::idx(rows)).enumerate() {
             let got = match i < ARG_REGS {
                 true => regs.x[i],
-                false => stack.read(regs.sp + 8 * (i - ARG_REGS) as u64).expect("in the stack"),
+                false => stack.read(regs.sp + 8 * crate::wide(i - ARG_REGS)).expect("in the stack"),
             };
             assert_eq!(got, word, "rows {rows}: word {i}");
         }
@@ -153,8 +153,9 @@ fn a_poll_fault_resumes_in_the_variant_with_the_loop_map() {
 #[test]
 fn a_fault_off_a_polls_load_is_refused() {
     let bytes = record(2);
-    let records = One { bytes: &bytes };
+    let records = One { bytes: bytes.as_slice() };
     let mut regs = ThreadRegs { sp: LOW + 1024, pc: BASE + 8, ..ThreadRegs::default() };
+    regs.x[29] = regs.sp + 256;
     let before = regs;
     assert_eq!(on_poll_fault(BASE + 8, &mut regs, &records), Err(PollError::NotAPoll { offset: 8 }));
     assert_eq!(on_poll_fault(BASE + 64, &mut regs, &records), Err(PollError::NotPlaced { pc: BASE + 64 }));

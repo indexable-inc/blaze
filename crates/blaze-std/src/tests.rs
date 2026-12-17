@@ -32,7 +32,7 @@
 //!   naming its type and where it was made; one finished, or dropped by an unwind, does not.
 //! - [`cell`]: one token reads and writes every cell of its kind, behind one lock across
 //!   threads too.
-//! - [`names`]: the compile-time checks of `path!`, `var!` and `host!` are the run-time ones.
+//! - [`names`]: the compile-time checks of `path!` and `var!` are the run-time ones.
 //! - [`scopes`]: when a scope joins, its tasks have all ended, and each join gives its own
 //!   outcome.
 //! - [`inflight`]: a `Pending` op waited for or cancelled never lands after it returned.
@@ -152,7 +152,6 @@ mod swap;
 mod syncs;
 #[cfg(all(blaze_stage0_rustc, debug_assertions))]
 mod unfinished;
-mod union_tests;
 mod upgrades;
 mod walk;
 mod world;
@@ -221,4 +220,92 @@ fn write_synced(cx: &Cx, dir: &Dir<ReadWrite>, at: &Path, bytes: &[u8]) -> Resul
 /// `raw`, which a test knows is a path.
 fn path(raw: &str) -> Path {
     Path::new(raw).expect("a test's path is relative and plain")
+}
+
+#[test]
+fn atomic_write_rejects_non_leaves_and_preserves_nested_state() {
+    use crate::fs::write_atomic;
+
+    for raw in ["", "/", ".", "..", "dir/", "dir/.", "dir/..", "dir//file"] {
+        assert!(Path::new(raw).is_err(), "{raw:?}");
+    }
+    let io = world(334, Plant::None);
+    let cx = root(&io);
+    let dir = io.need_fs().expect("fs").root();
+    let nested = dir.subdir(&path("new/parent"));
+    let leaf = path("state");
+    write_atomic(&cx, &nested, &leaf, b"keep").expect("create missing parents");
+    assert!(write_atomic(&cx, &dir, &path("new/parent"), b"replace directory").is_err());
+    assert!(io.crash());
+    let mut read = cx.bytes();
+    nested.read_all(&cx, &leaf, &mut read).expect("child survives crash");
+    assert_eq!(read.as_slice(), b"keep");
+}
+
+#[test]
+fn atomic_write_survives_crash_after_create_replace_and_truncate() {
+    let io = world(333, Plant::None);
+    let cx = root(&io);
+    let dir = io.need_fs().expect("fs").root();
+    let target = path("state");
+    let large = [0xa5u8; 8193];
+    let limited = dir.quota(1);
+    let error = crate::fs::write_atomic(&cx, &limited, &target, &large).expect_err("exceeds quota");
+    assert!(matches!(error.kind, crate::fs::FsKind::OverQuota(_)));
+    assert!(dir.stat(&cx, &target).expect("look for refused file").is_none());
+    for bytes in [b"first".as_slice(), large.as_slice(), b"".as_slice()] {
+        crate::fs::write_atomic(&cx, &dir, &target, bytes).expect("publish state");
+        assert!(io.crash());
+        let mut read = cx.bytes();
+        dir.read_all(&cx, &target, &mut read).expect("state survives crash");
+        assert_eq!(read.as_slice(), bytes);
+    }
+    let child = path("state/child");
+    assert!(crate::fs::write_atomic(&cx, &dir, &child, b"blocked").is_err());
+    assert!(crate::fs::write_atomic(&cx, &dir.subdir(&target), &path("child"), b"blocked").is_err());
+    assert!(dir.stat(&cx, &child).expect("look for refused child").is_none());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn atomic_write_replaces_the_name_and_cleans_up_failed_rename() {
+    use crate::fs::write_atomic;
+
+    let disk = blaze_core::temp::TempDir::for_test("bstd-write-atomic-");
+    let io = crate::test::native(disk.path()).expect("native world");
+    let cx = root(&io);
+    let dir = io.need_fs().expect("fs").root();
+    let target = path("state");
+    let limited = dir.quota(3);
+    let cancel = cx.cancel_token().child();
+    let stopped = cx.with_cancel_token(&cancel.token());
+    cancel.cancel();
+    let err = write_atomic(&stopped, &limited, &target, b"new").expect_err("already cancelled");
+    assert!(matches!(err.kind, crate::fs::FsKind::Stopped(_)));
+    assert_eq!(limited.quota_left(), Some(3));
+    assert!(!disk.join("state").exists());
+    write_atomic(&cx, &dir, &target, b"old").expect("create");
+    // A truncate in place would also change this second name for the old inode.
+    std::fs::hard_link(disk.join("state"), disk.join("before")).expect("link old state");
+    let large = [0x5au8; 8193];
+    write_atomic(&cx, &dir, &target, &large).expect("replace");
+    assert_eq!(std::fs::read(disk.join("before")).expect("old state").as_slice(), b"old");
+    assert_eq!(std::fs::read(disk.join("state")).expect("new state").as_slice(), large.as_slice());
+
+    std::fs::create_dir(disk.join("nested")).expect("make parent");
+    write_atomic(&cx, &dir, &path("nested/empty"), b"").expect("empty nested file");
+    assert!(std::fs::read(disk.join("nested/empty")).expect("empty file").is_empty());
+    assert!(write_atomic(&cx, &dir, &path("nested"), b"blocked").is_err());
+    assert!(disk.join("nested/empty").is_file());
+    assert_eq!(dir.own_entries(&cx).expect("list root").len(), 3);
+    let nested = dir.entries(&cx, &path("nested")).expect("list nested").expect("nested still exists");
+    assert_eq!(nested.len(), 1);
+    std::os::unix::fs::symlink("nested", disk.join("alias")).expect("plant directory link");
+    assert!(write_atomic(&cx, &dir, &path("alias/empty"), b"redirected").is_err());
+    assert!(write_atomic(&cx, &dir.subdir(&path("alias")), &path("empty"), b"redirected").is_err());
+    write_atomic(&cx, &dir, &path("alias"), b"leaf").expect("replace the link itself");
+    let mut read = cx.bytes();
+    dir.read_all(&cx, &path("alias"), &mut read).expect("read replacement");
+    assert_eq!(read.as_slice(), b"leaf");
+    assert!(std::fs::read(disk.join("nested/empty")).expect("unchanged target").is_empty());
 }

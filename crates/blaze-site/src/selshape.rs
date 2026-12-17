@@ -2,9 +2,9 @@
 //! (`site/client/lib/selshape.ts`: `join_rows`, `outline` per-corner radii + inner-corner fillets,
 //! 300ms copy-pulse grow + staggered light sweep).
 
-use core::alloc::Allocator;
-
-use blaze_own::Vec as OwnVec;
+use blaze_ecs::guarded::{dismiss_in, guard_in};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
 use crate::error::SiteError;
 
@@ -54,25 +54,31 @@ pub fn pulse_scale(phase: f32) -> f32 {
 }
 
 /// Merge fragments on one visual line, then join neighboring lines within `max_gap` seamlessly.
-pub fn join_rows<A: Allocator + Copy>(
+/// Release the result with the same allocator.
+pub fn join_rows(
     fragments: &[Row],
     max_gap: f32,
     snap: f32,
-    alloc: A,
-) -> Result<OwnVec<Row, A>, SiteError> {
-    let mut sorted = OwnVec::try_with_capacity_in(fragments.len(), alloc)?;
-    for &f in fragments {
-        sorted.try_push(f).map_err(|r| SiteError::Alloc(r.why))?;
-    }
+) -> Result<Vec<Row>, SiteError> using alloc: Alloc<'_> {
+    let mut sorted = guard_in(Vec::try_from_slice(fragments)?, alloc);
     // Insertion sort by (top, left) — fragments are nearly sorted already.
-    let s = sorted.as_mut_slice();
+    fn norm_f32(v: f32) -> f32 {
+        if v == 0.0 { 0.0 } else { v }
+    }
+    let s = sorted.0.as_mut_slice();
     let mut i = 1usize;
     while i < s.len() {
         let mut j = i;
         while j > 0 {
-            let (Some(&prev), Some(&cur)) = (s.get(j - 1), s.get(j)) else { break };
-            if prev.top > cur.top || (prev.top == cur.top && prev.left > cur.left) {
-                s.swap(j - 1, j);
+            let Some([prev, cur]) = s.get_mut(j - 1..=j) else {
+                return Err(SiteError::InvalidModel);
+            };
+            if norm_f32(prev.top)
+                .total_cmp(&norm_f32(cur.top))
+                .then_with(|| norm_f32(prev.left).total_cmp(&norm_f32(cur.left)))
+                .is_gt()
+            {
+                core::mem::swap(prev, cur);
                 j -= 1;
             } else {
                 break;
@@ -81,9 +87,11 @@ pub fn join_rows<A: Allocator + Copy>(
         i += 1;
     }
 
-    let mut lines: OwnVec<Row, A> = OwnVec::new_in(alloc);
-    for &f in sorted.as_slice() {
-        let merged = if let Some(last) = lines.last_mut() {
+    // Compact in place. The write index never passes the current fragment.
+    let mut n = 0;
+    for i in 0..s.len() {
+        let f = *s.get(i).ok_or(SiteError::InvalidModel)?;
+        let merged = if let Some(last) = s.get_mut(..n).and_then(|rows| rows.last_mut()) {
             let f_mid = (f.top + f.bottom) * 0.5;
             let l_mid = (last.top + last.bottom) * 0.5;
             if (f_mid - l_mid).abs() < (last.bottom - last.top) * 0.5 {
@@ -99,27 +107,26 @@ pub fn join_rows<A: Allocator + Copy>(
             false
         };
         if !merged {
-            lines.try_push(f).map_err(|r| SiteError::Alloc(r.why))?;
+            *s.get_mut(n).ok_or(SiteError::InvalidModel)? = f;
+            n += 1;
         }
     }
 
-    let n = lines.len();
+    sorted.0.truncate(n);
+    let lines = sorted.0.as_mut_slice();
     for idx in 1..n {
-        let a_bot = lines.get(idx - 1).map_or(0.0, |r| r.bottom);
-        let b_top = lines.get(idx).map_or(0.0, |r| r.top);
-        if b_top - a_bot > max_gap {
+        let Some([a, b]) = lines.get_mut(idx - 1..=idx) else {
+            return Err(SiteError::InvalidModel);
+        };
+        if b.top - a.bottom > max_gap {
             continue;
         }
-        let raw_mid = (a_bot + b_top) * 0.5;
+        let raw_mid = (a.bottom + b.top) * 0.5;
         let mid = if snap > 0.0 { gpu::math::round(raw_mid * snap) / snap } else { raw_mid };
-        if let Some(a) = lines.get_mut(idx - 1) {
-            a.bottom = mid;
-        }
-        if let Some(b) = lines.get_mut(idx) {
-            b.top = mid;
-        }
+        a.bottom = mid;
+        b.top = mid;
     }
-    Ok(lines)
+    Ok(dismiss_in(sorted))
 }
 
 #[inline]
@@ -128,101 +135,73 @@ fn touches(a: Row, b: Row) -> bool {
 }
 
 /// Compute per-corner radii `[tl, tr, br, bl]` for each row AND concave inner-corner fillets.
-pub fn outline_rows<A: Allocator + Copy>(
+/// Release both results with the same allocator.
+pub fn outline_rows(
     rows: &[Row],
     radius: f32,
-    alloc: A,
-) -> Result<(OwnVec<[f32; 4], A>, OwnVec<Fillet, A>), SiteError> {
-    let n = rows.len();
-    let mut base = OwnVec::try_with_capacity_in(n, alloc)?;
-    let mut radii = OwnVec::try_with_capacity_in(n, alloc)?;
-    for &r in rows {
-        let b = radius.min((r.bottom - r.top) * 0.25);
-        base.try_push(b).map_err(|e| SiteError::Alloc(e.why))?;
-        radii.try_push([b, b, b, b]).map_err(|e| SiteError::Alloc(e.why))?;
-    }
-    let mut fillets = OwnVec::new_in(alloc);
-
-    if n >= 2 {
-        for i in 0..(n - 1) {
-            let Some(&a) = rows.get(i) else { continue };
-            let Some(&b) = rows.get(i + 1) else { continue };
-            if !touches(a, b) {
-                continue;
-            }
+) -> Result<(Vec<[f32; 4]>, Vec<Fillet>), SiteError> using alloc: Alloc<'_> {
+    let mut radii = guard_in(
+        Vec::<[f32; 4]>::try_with_capacity(rows.len().min(crate::MAX_INITIAL_CAPACITY))?,
+        alloc,
+    );
+    let mut fillets = guard_in(Vec::new(), alloc);
+    let mut previous: Option<Row> = None;
+    for &b in rows {
+        let bb = radius.min((b.bottom - b.top) * 0.25);
+        let mut top_left = bb;
+        let mut top_right = bb;
+        if let Some(a) = previous.filter(|&a| touches(a, b)) {
+            // Only the previous row's top corners have been adjusted so far.
+            let [_, _, bottom_right, bottom_left] =
+                radii.0.last_mut().ok_or(SiteError::InvalidModel)?;
+            let ba = *bottom_left;
             let y = a.bottom;
-            let ba = base.get(i).copied().unwrap_or(0.0);
-            let bb = base.get(i + 1).copied().unwrap_or(0.0);
 
-            // Left junction: a's bottom-left (3) against b's top-left (0)
             let dl = b.left - a.left;
             if dl.abs() <= 0.5 {
-                if let Some(ra) = radii.get_mut(i) {
-                    ra[3] = 0.0;
-                }
-                if let Some(rb) = radii.get_mut(i + 1) {
-                    rb[0] = 0.0;
-                }
+                *bottom_left = 0.0;
+                top_left = 0.0;
             } else if dl > 0.0 {
                 let r = bb.min(dl * 0.5);
-                if let Some(ra) = radii.get_mut(i) {
-                    ra[3] = ba.min(dl * 0.5);
-                }
-                if let Some(rb) = radii.get_mut(i + 1) {
-                    rb[0] = 0.0;
-                }
-                fillets
+                *bottom_left = ba.min(dl * 0.5);
+                top_left = 0.0;
+                fillets.0
                     .try_push(Fillet { x: b.left - r, y, r, towards: [-1.0, 1.0] })
                     .map_err(|e| SiteError::Alloc(e.why))?;
             } else {
                 let r = ba.min((-dl) * 0.5);
-                if let Some(rb) = radii.get_mut(i + 1) {
-                    rb[0] = bb.min((-dl) * 0.5);
-                }
-                if let Some(ra) = radii.get_mut(i) {
-                    ra[3] = 0.0;
-                }
-                fillets
+                top_left = bb.min((-dl) * 0.5);
+                *bottom_left = 0.0;
+                fillets.0
                     .try_push(Fillet { x: a.left - r, y: y - r, r, towards: [-1.0, -1.0] })
                     .map_err(|e| SiteError::Alloc(e.why))?;
             }
 
-            // Right junction: a's bottom-right (2) against b's top-right (1)
             let dr = a.right - b.right;
             if dr.abs() <= 0.5 {
-                if let Some(ra) = radii.get_mut(i) {
-                    ra[2] = 0.0;
-                }
-                if let Some(rb) = radii.get_mut(i + 1) {
-                    rb[1] = 0.0;
-                }
+                *bottom_right = 0.0;
+                top_right = 0.0;
             } else if dr > 0.0 {
                 let r = bb.min(dr * 0.5);
-                if let Some(ra) = radii.get_mut(i) {
-                    ra[2] = ba.min(dr * 0.5);
-                }
-                if let Some(rb) = radii.get_mut(i + 1) {
-                    rb[1] = 0.0;
-                }
-                fillets
+                *bottom_right = ba.min(dr * 0.5);
+                top_right = 0.0;
+                fillets.0
                     .try_push(Fillet { x: b.right, y, r, towards: [1.0, 1.0] })
                     .map_err(|e| SiteError::Alloc(e.why))?;
             } else {
                 let r = ba.min((-dr) * 0.5);
-                if let Some(rb) = radii.get_mut(i + 1) {
-                    rb[1] = bb.min((-dr) * 0.5);
-                }
-                if let Some(ra) = radii.get_mut(i) {
-                    ra[2] = 0.0;
-                }
-                fillets
+                top_right = bb.min((-dr) * 0.5);
+                *bottom_right = 0.0;
+                fillets.0
                     .try_push(Fillet { x: a.right, y: y - r, r, towards: [1.0, -1.0] })
                     .map_err(|e| SiteError::Alloc(e.why))?;
             }
         }
+        radii.0.try_push([top_left, top_right, bb, bb]).map_err(|e| SiteError::Alloc(e.why))?;
+        previous = Some(b);
     }
 
-    Ok((radii, fillets))
+    Ok((dismiss_in(radii), dismiss_in(fillets)))
 }
 
 /// Evaluate copy-pulse animation state `ms` milliseconds after copy.

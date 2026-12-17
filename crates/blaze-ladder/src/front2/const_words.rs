@@ -124,19 +124,19 @@ pub(super) fn words_with_macro(edition: Edition, text: &str) -> impl Iterator<It
                 after_macro_bang = true;
             }
             let in_macro = macro_depth > 0;
-            match kind {
-                // The second of two joint `:` (a third starts over).
-                SyntaxKind::COLON if !in_macro => member = prev == Some(SyntaxKind::COLON) && !after_member,
+            // The second of two joint `:` (a third starts over).
+            if kind == SyntaxKind::COLON && !in_macro {
+                member = prev == Some(SyntaxKind::COLON) && !after_member;
+            } else if kind == SyntaxKind::DOT && !in_macro {
                 // A `.` joint to a `.` is a range (`..`, `..=`), after which a head starts.
-                SyntaxKind::DOT if !in_macro => member = prev != Some(SyntaxKind::DOT),
-                SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER => return text.get(range).map(|w| (Word::Number(w), in_macro)),
-                k if k == SyntaxKind::IDENT || k == SyntaxKind::UNDERSCORE || k.is_any_identifier() => {
-                    prev_ident = k == SyntaxKind::IDENT;
-                    let Some(w) = text.get(range) else { continue };
-                    let w = w.strip_prefix("r#").unwrap_or(w);
-                    return Some((if after_member && !in_macro { Word::Tail(w) } else { Word::Head(w) }, in_macro));
-                }
-                _ => {}
+                member = prev != Some(SyntaxKind::DOT);
+            } else if matches!(kind, SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER) {
+                return text.get(range).map(|w| (Word::Number(w), in_macro));
+            } else if kind == SyntaxKind::IDENT || kind == SyntaxKind::UNDERSCORE || kind.is_any_identifier() {
+                prev_ident = kind == SyntaxKind::IDENT;
+                let Some(w) = text.get(range) else { continue };
+                let w = w.strip_prefix("r#").unwrap_or(w);
+                return Some((if after_member && !in_macro { Word::Tail(w) } else { Word::Head(w) }, in_macro));
             }
         }
         None

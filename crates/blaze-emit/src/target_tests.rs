@@ -6,10 +6,9 @@
 //!
 //! `isb_and_hint_encode_and_run` prints "isb #15 encodes as 0xd5033fdf" and "hint #1 encodes
 //! as 0xd503203f". Without pass/target.rs the emitter returns `EmitError::Unsupported` "a target
-//! intrinsic" and every test here fails.
+//! intrinsic" for these operations.
 
-#![cfg(target_arch = "aarch64")]
-
+use crate::test_support::must_ok_msg;
 use std::alloc::Global;
 
 use blaze_lir::{
@@ -18,10 +17,7 @@ use blaze_lir::{
     func::{BlockKind, Conv, Func},
 };
 
-use crate::{
-    EmitError, Isa, Os,
-    tests::{emitted_for, run},
-};
+use crate::{Arch, Code, EmitError, Isa, Os, emit, tests::emitted_for};
 
 /// `f(x) = { <name>(imm); x }`.
 fn calling(name: &str, imm: u128) -> Func<Global> {
@@ -36,17 +32,33 @@ fn calling(name: &str, imm: u128) -> Func<Global> {
     let imm = b.iconst(Ty::I32, imm);
     b.target_intrinsic(id, &[imm]);
     b.ret(&[x]);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
+#[cfg(target_arch = "aarch64")]
 fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
     bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
 }
 
-const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs };
+const ISA: Isa = Isa { arch: Arch::Arm64, lse: true, os: Os::MacOs };
 
 #[test]
+fn public_emit_refuses_non_arm64_targets() {
+    let func = crate::tests::one(&[Ty::I64], Ty::I64, |_, args| args[0]);
+    for arch in [Arch::X86_64, Arch::Nvptx64, Arch::Amdgpu] {
+        let verified = must_ok_msg(blaze_lir::verify(func.view()), "valid identity function");
+        let mut code = Code::new_in(Global);
+        let result = emit(verified, &[], Isa { arch, ..ISA }, &mut code);
+        assert!(matches!(result, Err(EmitError::Record { .. })), "{arch:?}: {result:?}");
+        assert!(code.bytes.is_empty());
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
 fn isb_and_hint_encode_and_run() {
+    use crate::tests::run;
+
     for (name, imm, want, text) in [
         ("llvm.aarch64.isb", 15u128, 0xd503_3fdfu32, "isb #15"),
         ("llvm.aarch64.hint", 1, 0xd503_203f, "hint #1"),
@@ -54,7 +66,7 @@ fn isb_and_hint_encode_and_run() {
         ("llvm.aarch64.dsb", 15, 0xd503_3f9f, "dsb #15"),
     ] {
         let func = calling(name, imm);
-        let code = emitted_for(func.view(), &[], ISA).expect("a target intrinsic emits");
+        let code = must_ok_msg(emitted_for(func.view(), &[], ISA), "a target intrinsic emits");
         assert_eq!(words(&code.bytes).filter(|&w| w == want).count(), 1, "{text}: one word {want:#010x}");
         // The instruction runs here and changes no register the function returns.
         let exec = run::place(&code, |_| unreachable!());
@@ -80,5 +92,5 @@ fn an_unknown_name_or_a_wide_immediate_is_refused() {
     assert_eq!(refused(&calling("llvm.aarch64.isb", 16)), past);
     assert_eq!(refused(&calling("llvm.aarch64.hint", 128)), past);
     // The field's edge is accepted.
-    emitted_for(calling("llvm.aarch64.hint", 127).view(), &[], ISA).expect("hint #127 emits");
+    must_ok_msg(emitted_for(calling("llvm.aarch64.hint", 127).view(), &[], ISA), "hint #127 emits");
 }

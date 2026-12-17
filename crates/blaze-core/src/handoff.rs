@@ -6,7 +6,11 @@
 //! threads).
 //! Safe code: what they promise is the memory ordering the unsafe code beside them relies on.
 
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(any(test, target_os = "linux"))]
+use crate::sync::atomic::AtomicUsize;
+#[cfg(any(test, windows, target_os = "macos", not(blaze_check)))]
+use crate::sync::atomic::AtomicBool;
+use crate::sync::atomic::Ordering;
 #[cfg(not(blaze_check))]
 use crate::{
     atomic::AtomicU32,
@@ -18,11 +22,7 @@ use crate::{
 /// release and an acquire on one counter (a release sequence of read-modify-writes), so the
 /// last finisher sees every write any claimer made to its chunk before finishing it. A claim
 /// and a finish are one read-modify-write each, on two words.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "the io_uring driver's alone"))]
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(blaze::unwired, reason = "wired on Linux; kept elsewhere for its model-checked tests")
-)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) struct Claims {
     chunks: usize,
     /// The next chunk to claim.
@@ -31,11 +31,7 @@ pub(crate) struct Claims {
     finished: AtomicUsize,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "the io_uring driver's alone"))]
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(blaze::unwired, reason = "wired on Linux; kept elsewhere for its model-checked tests")
-)]
+#[cfg(any(test, target_os = "linux"))]
 impl Claims {
     pub(crate) fn new(chunks: usize) -> Claims {
         Claims { chunks, next: AtomicUsize::new(0), finished: AtomicUsize::new(0) }
@@ -68,10 +64,7 @@ impl Claims {
 /// and each acquires what the one before released. A sender ordered after the driver's drain
 /// finds the flag clear and wakes the driver; one ordered before it is acquired by the drain,
 /// so its hand-back happens before the driver reads the channel.
-#[cfg_attr(
-    not(any(windows, target_os = "macos")),
-    allow(dead_code, reason = "the IOCP and kqueue drivers' alone")
-)]
+#[cfg(any(test, windows, target_os = "macos", not(blaze_check)))]
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
     expect(blaze::unwired, reason = "wired on Windows and macOS; kept elsewhere for its model-checked tests")
@@ -80,10 +73,7 @@ pub(crate) struct Wake {
     woken: AtomicBool,
 }
 
-#[cfg_attr(
-    not(any(windows, target_os = "macos")),
-    allow(dead_code, reason = "the IOCP and kqueue drivers' alone")
-)]
+#[cfg(any(test, windows, target_os = "macos", not(blaze_check)))]
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
     expect(blaze::unwired, reason = "wired on Windows and macOS; kept elsewhere for its model-checked tests")
@@ -104,6 +94,7 @@ impl Wake {
     }
 }
 
+#[cfg(any(test, windows, target_os = "macos", not(blaze_check)))]
 impl Default for Wake {
     fn default() -> Wake {
         Wake::new()

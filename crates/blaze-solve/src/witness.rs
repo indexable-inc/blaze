@@ -14,7 +14,10 @@
 //! set, not of the order they were assembled in (impls declared in another order give the
 //! same choice).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::{SmallVec, Vec};
+use blaze_own::{Alloc, DropWith, LenIdx};
+
+use crate::guarded::{Guarded, guard};
 
 use crate::assembly::{BuiltinSource, Cand, Rule, Source};
 use crate::error::{Limit, SolveError};
@@ -90,13 +93,13 @@ impl Emit for NoDerivation {
 
 /// The choices of every framed goal answered `Yes`, by the solver's input id.
 pub struct Derivations<'a> {
-    rows: Vec<Option<Choice>, Alloc<'a>>,
+    rows: Guarded<'a, Vec<Option<Choice>>>,
     recorded: u64,
 }
 
 impl<'a> Derivations<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Derivations<'a> {
-        Derivations { rows: Vec::new_in(alloc), recorded: 0 }
+        Derivations { rows: guard(Vec::new(), alloc), recorded: 0 }
     }
 
     /// Choices recorded so far (each merge that chose, replacements counted).
@@ -109,20 +112,20 @@ impl Emit for Derivations<'_> {
     const ON: bool = true;
 
     fn record(&mut self, input: u32, c: Choice) -> Result<(), SolveError> {
-        let i = input as usize;
+        let i = crate::index(input);
         if i >= MAX_CHOICES {
             return Err(SolveError::Limit(Limit::Table));
         }
-        if self.rows.len() <= i {
-            self.rows.resize(i + 1, None);
+        if self.rows.0.len() <= i {
+            with alloc = self.rows.1 { self.rows.0.resize(i + 1, None) };
         }
-        self.rows[i] = Some(c);
-        self.recorded += 1;
+        *self.rows.0.get_mut(i).ok_or(SolveError::Limit(Limit::Table))? = Some(c);
+        self.recorded = self.recorded.saturating_add(1);
         Ok(())
     }
 
     fn choice(&self, input: u32) -> Option<Choice> {
-        self.rows.get(input as usize).copied().flatten()
+        self.rows.0.get(crate::index(input)).copied().flatten()
     }
 }
 
@@ -132,7 +135,7 @@ pub fn least(cands: impl Iterator<Item = Choice>) -> Option<Choice> {
     for c in cands {
         best = match best {
             Some(b) if key(&b) <= key(&c) => Some(b),
-            _ => Some(c),
+            Some(_) | None => Some(c),
         };
     }
     best
@@ -177,8 +180,8 @@ impl TraceAsk {
         }
         let kinds = kinds_of(tys, args);
         match self.self_kind {
-            Some(k) if kinds[0] != Some(k) => None,
-            _ => Some(kinds),
+            Some(k) if kinds.first().copied().flatten() != Some(k) => None,
+            Some(_) | None => Some(kinds),
         }
     }
 }
@@ -186,11 +189,8 @@ impl TraceAsk {
 /// The first [`TRACED_ARGS`] terms of `args`, each one level and resolved.
 pub fn kinds_of<T: Tys>(tys: &T, args: List) -> [Option<TyKind>; TRACED_ARGS] {
     let mut out = [None; TRACED_ARGS];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let i = i as u32;
-        if i < args.len {
-            *slot = Some(tys.kind(tys.shallow_resolve(tys.list_get(args, i))));
-        }
+    for (i, slot) in (0..args.len).zip(out.iter_mut()) {
+        *slot = Some(tys.kind(tys.shallow_resolve(tys.list_get(args, i))));
     }
     out
 }
@@ -275,17 +275,44 @@ pub struct TracedRoot {
 /// The rows of one trace (see the section's comment).
 pub struct Trace<'a> {
     ask: TraceAsk,
-    goals: Vec<TracedGoal, Alloc<'a>>,
-    cands: Vec<TracedCand, Alloc<'a>>,
-    merges: Vec<TracedMerge, Alloc<'a>>,
-    roots: Vec<TracedRoot, Alloc<'a>>,
+    columns: Guarded<'a, TraceColumns>,
     dropped: u64,
+}
+
+#[blaze::linear]
+struct TraceColumns {
+    goals: SmallVec<TracedGoal>,
+    cands: SmallVec<TracedCand>,
+    merges: SmallVec<TracedMerge>,
+    roots: SmallVec<TracedRoot>,
+}
+
+const _: () = assert!(crate::index(MAX_TRACED_GOALS) <= u16::MAX_USIZE);
+const _: () = assert!(crate::index(MAX_TRACED_GOALS * MAX_TRACED_CANDS) <= u16::MAX_USIZE);
+const _: () = assert!(MAX_TRACED_ROWS <= u16::MAX_USIZE);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TraceColumns>() == 48);
+
+impl<'a> DropWith<Alloc<'a>> for TraceColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.goals.drop_with(alloc);
+        self.cands.drop_with(alloc);
+        self.merges.drop_with(alloc);
+        self.roots.drop_with(alloc);
+    }
 }
 
 impl<'a> Trace<'a> {
     pub fn new_in(ask: TraceAsk, alloc: Alloc<'a>) -> Trace<'a> {
         let ask = TraceAsk { goals: ask.goals.min(MAX_TRACED_GOALS), cands: ask.cands.min(MAX_TRACED_CANDS), ..ask };
-        Trace { ask, goals: Vec::new_in(alloc), cands: Vec::new_in(alloc), merges: Vec::new_in(alloc), roots: Vec::new_in(alloc), dropped: 0 }
+        let columns = TraceColumns {
+            goals: SmallVec::new(),
+            cands: SmallVec::new(),
+            merges: SmallVec::new(),
+            roots: SmallVec::new(),
+        };
+        Trace { ask, columns: guard(columns, alloc), dropped: 0 }
     }
 
     pub fn ask(&self) -> TraceAsk {
@@ -293,19 +320,19 @@ impl<'a> Trace<'a> {
     }
 
     pub fn goals(&self) -> &[TracedGoal] {
-        &self.goals
+        &self.columns.0.goals
     }
 
     pub fn cands(&self) -> &[TracedCand] {
-        &self.cands
+        &self.columns.0.cands
     }
 
     pub fn merges(&self) -> &[TracedMerge] {
-        &self.merges
+        &self.columns.0.merges
     }
 
     pub fn roots(&self) -> &[TracedRoot] {
-        &self.roots
+        &self.columns.0.roots
     }
 
     /// Rows not kept: goals past `ask.goals`, merges and roots past [`MAX_TRACED_ROWS`]
@@ -316,33 +343,33 @@ impl<'a> Trace<'a> {
 
     /// The row of `input`, when the trace follows it.
     pub fn goal(&self, input: u32) -> Option<&TracedGoal> {
-        self.goals.iter().find(|g| g.input == input)
+        self.columns.0.goals.iter().find(|g| g.input == input)
     }
 
     /// A frame for `input` (a goal of `trait_` with these argument kinds) starts: followed if it
     /// is followed already or the trace has room for one more goal.
     pub(crate) fn admit(&mut self, input: u32, trait_: Def, args: [Option<TyKind>; TRACED_ARGS]) {
-        if let Some(g) = self.goals.iter_mut().find(|g| g.input == input) {
-            g.frames += 1;
+        if let Some(g) = self.columns.0.goals.iter_mut().find(|g| g.input == input) {
+            g.frames = g.frames.saturating_add(1);
             return;
         }
-        if self.goals.len() as u32 >= self.ask.goals {
-            self.dropped += 1;
+        if self.columns.0.goals.len() >= crate::index(self.ask.goals) {
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
-        self.goals.push(TracedGoal { input, trait_, args, frames: 1, cands: 0, cands_dropped: 0 });
+        with alloc = self.columns.1 { self.columns.0.goals.push(TracedGoal { input, trait_, args, frames: 1, cands: 0, cands_dropped: 0 }) };
     }
 
     /// Candidate `choice` of a frame for `input` met `fate` (nothing when `input` is not followed).
     pub(crate) fn cand(&mut self, input: u32, choice: Choice, fate: Fate) {
         let most = self.ask.cands;
-        let Some(g) = self.goals.iter_mut().find(|g| g.input == input) else { return };
+        let Some(g) = self.columns.0.goals.iter_mut().find(|g| g.input == input) else { return };
         if g.cands >= most {
-            g.cands_dropped += 1;
+            g.cands_dropped = g.cands_dropped.saturating_add(1);
             return;
         }
         g.cands += 1;
-        self.cands.push(TracedCand { input, choice, fate });
+        with alloc = self.columns.1 { self.columns.0.cands.push(TracedCand { input, choice, fate }) };
     }
 
     /// A frame for `input` merged (nothing when `input` is not followed).
@@ -350,18 +377,18 @@ impl<'a> Trace<'a> {
         if self.goal(input).is_none() {
             return;
         }
-        if self.merges.len() >= MAX_TRACED_ROWS {
-            self.dropped += 1;
+        if self.columns.0.merges.len() >= MAX_TRACED_ROWS {
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
-        self.merges.push(TracedMerge { input, kept, verdict });
+        with alloc = self.columns.1 { self.columns.0.merges.push(TracedMerge { input, kept, verdict }) };
     }
 
     pub(crate) fn root(&mut self, row: TracedRoot) {
-        if self.roots.len() >= MAX_TRACED_ROWS {
-            self.dropped += 1;
+        if self.columns.0.roots.len() >= MAX_TRACED_ROWS {
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
-        self.roots.push(row);
+        with alloc = self.columns.1 { self.columns.0.roots.push(row) };
     }
 }

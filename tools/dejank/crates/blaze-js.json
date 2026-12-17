@@ -1,0 +1,97 @@
+{
+  "crate": "blaze-js",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Keep character escape errors and distinguish integer overflow from invalid syntax in literal diagnostics.",
+      "files": [
+        "crates/blaze-js/src/emit_js.rs",
+        "crates/blaze-js/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P0",
+      "summary": "Close JS codegen injection in macro fragments, format interpolation, and literal emission",
+      "mechanism": "Parsed macro arguments with Blaze's lexer/parser, validated captures, rejected raw asm!/unsupported fragments and silently discarded format args, surfaced lexer errors, and decoded/escaped all JS string/template/identifier literals consistently.",
+      "files": [
+        "crates/blaze-js/src/cst.rs",
+        "crates/blaze-js/src/emit_js.rs",
+        "crates/blaze-js/src/tests.rs",
+        "crates/blaze-js/src/types.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Enforce hard recursion ceiling, preserve branch/loop/match-guard evaluation semantics, harden __proto__ keys, and reject unsupported syntax",
+      "mechanism": "Enforced the default 128-depth stack ceiling, fixed hoisted-expression branch/loop order and match-guard binding scope and nested OR-patterns, emitted computed keys for __proto__, added typed rejections for unsupported patterns/operators, and removed Stage-0 wildcards/let-chains.",
+      "files": [
+        "crates/blaze-js/src/analysis.rs",
+        "crates/blaze-js/src/emit_js.rs",
+        "crates/blaze-js/src/lib.rs",
+        "crates/blaze-js/src/safety.rs",
+        "crates/blaze-js/src/types.rs"
+      ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P2",
+      "summary": "Bound the initial reservation for decoding string literals",
+      "mechanism": "Reserve at most 4096 bytes up front and grow the decoded string as needed.",
+      "files": [
+        "crates/blaze-js/src/emit_js.rs",
+        "crates/blaze-js/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate unchecked CST indexing, cap input-sized reserves, and make SyntaxKind match exhaustive",
+      "mechanism": "Replaced unchecked indexing and uncapped reservations in cst.rs and emit_js.rs, and enumerated all finite SyntaxKind variants explicitly in emit_expr without wildcard catch-alls.",
+      "files": [
+        "crates/blaze-js/src/cst.rs",
+        "crates/blaze-js/src/emit_js.rs",
+        "crates/blaze-js/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Temporary emission buffers can exceed final output byte budget prior to rejection",
+      "files": [
+        "crates/blaze-js/src/emit_js.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "Macro and literal lowering module inside emit_js.rs"
+    ],
+    "notes": "Appropriate ES2024/DTS backend crate boundary; internal module extraction of emit_js.rs can be done in a separate maintenance pass."
+  },
+  "conclusions": [
+    "H442 PR #4274 added JsEmitError::Allocation. No workspace callers outside this crate were found. The pointer cast in the rejection test is parser input.",
+    "H111 source review. Strings and templates escape angle-open, control and line-separator characters. Numeric emission normalizes Rust separators and leading zeros, rejects invalid float suffixes, nonfinite floats and inexact integer Number literals and emits explicit 128-bit integers as BigInt. No URL rendering sink.",
+    "Deterministic declaration ordering and indexed symbol lookup verified clean (#3894).",
+    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, zero as casts, and Stage-0 compatibility (#3894).",
+    "H202 static review only. Syntax tree and emission depth remain capped at 128. Added a regression assertion for a lower limit of 2. The initial reservation cap does not bound total temporary output storage.",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production as casts or stored-allocator vectors. CST, analysis and emission already use cap::Vec with scoped guards and DropWith. Function records, environment bindings and argument strings receive element-wise cleanup.",
+    "H382 static review only. No source changes, compilation or tests. Writes integer and hexadecimal methods return a mutable writer reference. The analysis map insertions return Option. Neither discards a Result.",
+    "H405 static only. No external JsEmitError users found. CST, analysis and JS/TypeScript emission now propagate allocation failures and free rejected nested values. Digest input streams directly to BLAKE3. Request lookup and float validation avoid is_some_and and is_ok_and for Stage-0. Added an allocation refusal test, unrun. Parser-internal allocation is outside this crate."
+  ]
+}

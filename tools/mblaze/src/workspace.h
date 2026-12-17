@@ -52,6 +52,7 @@ void mb_ws_error_clear(MbWsError *err);
 typedef struct MbTargetCfg {
     const char *target_os;            /* e.g. "macos", "linux", "windows" */
     const char *target_arch;          /* e.g. "aarch64", "x86_64" */
+    const char *target_vendor;        /* e.g. "apple", "pc", "unknown" */
     const char *target_family;        /* e.g. "unix", "windows" */
     const char *target_pointer_width; /* e.g. "64", "32" */
     const char *target_endian;        /* e.g. "little", "big" */
@@ -68,6 +69,9 @@ typedef struct MbTargetCfg {
 
 /* Return an explicit host MbTargetCfg inferred from compile-time macros. */
 MbTargetCfg mb_target_cfg_host(void);
+
+/* Stage-0 scalar CAS widths. Macro tokens need not be NUL-terminated. */
+bool mb_target_has_atomic(const MbTargetCfg *cfg, const char *width, size_t len);
 
 /*
  * Evaluate a Rust #[cfg(...)] boolean predicate expression against `cfg`.
@@ -280,6 +284,7 @@ bool mb_ws_select_subgraph(
  * Cross-Crate Public Interface Table (.mbi format, O(1) lookup)
  * ========================================================================= */
 
+/* Shared with export_graph.h. Append kinds to preserve .mbi sort order. */
 typedef enum MbSymKind {
     MB_SYM_STRUCT = 0,
     MB_SYM_ENUM,
@@ -289,7 +294,10 @@ typedef enum MbSymKind {
     MB_SYM_TRAIT,
     MB_SYM_TYPE_ALIAS,
     MB_SYM_REEXPORT,
-    MB_SYM_MACRO
+    MB_SYM_MACRO,
+    MB_SYM_UNION,
+    MB_SYM_MOD,
+    MB_SYM_VARIANT
 } MbSymKind;
 
 typedef struct MbExportSym {

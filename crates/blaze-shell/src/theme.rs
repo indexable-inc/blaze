@@ -12,7 +12,12 @@ use blaze_vt::color::{Colors, DEFAULT_PALETTE, DynamicPalette, DynamicRgb, Rgb a
 /// Convert 8-bit RGB + alpha (`0.0..=1.0`) into `[f32; 4]`.
 #[inline]
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
+    // At 2^23 adjacent floats differ by one. Insert the byte directly
+    // into the significand so palette definitions remain const.
+    const fn channel(byte: u8) -> f32 {
+        (f32::from_le_bytes([byte, 0, 0, 0x4b]) - 8_388_608.0) / 255.0
+    }
+    [channel(r), channel(g), channel(b), a]
 }
 
 /// Opaque 8-bit RGB color.
@@ -24,7 +29,8 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> [f32; 4] {
 /// `c` with its alpha replaced by `a`.
 #[inline]
 pub const fn with_alpha(c: [f32; 4], a: f32) -> [f32; 4] {
-    [c[0], c[1], c[2], a]
+    let [r, g, b, _] = c;
+    [r, g, b, a]
 }
 
 /// Opaque `[f32; 4]` of a terminal [`VtRgb`].
@@ -52,15 +58,22 @@ pub const CURSOR: [f32; 4] = vt(TERM_CURSOR);
 /// Text under a block caret: Ghostty `cursor-text` `#1e1e1e`.
 pub const CURSOR_TEXT: [f32; 4] = vt(TERM_BG);
 
+const ANSI_RED: VtRgb = vrgb(0xf3, 0x8b, 0xa8);
+const ANSI_GREEN: VtRgb = vrgb(0xa6, 0xe3, 0xa1);
+const ANSI_YELLOW: VtRgb = vrgb(0xf9, 0xe2, 0xaf);
+const ANSI_BLUE: VtRgb = vrgb(0x89, 0xb4, 0xfa);
+const ANSI_MAGENTA: VtRgb = vrgb(0xcb, 0xa6, 0xf7);
+const ANSI_CYAN: VtRgb = vrgb(0x94, 0xe2, 0xd5);
+
 /// Ghostty `palette = 0..15`.
 pub const ANSI_16: [VtRgb; 16] = [
     vrgb(0x00, 0x00, 0x00),
-    vrgb(0xf3, 0x8b, 0xa8),
-    vrgb(0xa6, 0xe3, 0xa1),
-    vrgb(0xf9, 0xe2, 0xaf),
-    vrgb(0x89, 0xb4, 0xfa),
-    vrgb(0xcb, 0xa6, 0xf7),
-    vrgb(0x94, 0xe2, 0xd5),
+    ANSI_RED,
+    ANSI_GREEN,
+    ANSI_YELLOW,
+    ANSI_BLUE,
+    ANSI_MAGENTA,
+    ANSI_CYAN,
     vrgb(0xe0, 0xd8, 0xc0),
     vrgb(0x58, 0x5b, 0x70),
     vrgb(0xf3, 0x8b, 0xa8),
@@ -77,7 +90,9 @@ pub const ANSI_16: [VtRgb; 16] = [
 /// terminal, before any OSC can override them.
 pub fn apply_terminal_colors(colors: &mut Colors) {
     let mut palette = DEFAULT_PALETTE;
-    palette[..16].copy_from_slice(&ANSI_16);
+    for (slot, color) in palette.iter_mut().zip(ANSI_16) {
+        *slot = color;
+    }
     colors.palette = DynamicPalette::new(palette);
     colors.background = DynamicRgb::new(TERM_BG);
     colors.foreground = DynamicRgb::new(TERM_FG);
@@ -90,7 +105,10 @@ pub fn apply_terminal_colors(colors: &mut Colors) {
 
 /// Canvas: Ghostty `background` `#1e1e1e`.
 pub const BG_CANVAS: [f32; 4] = vt(TERM_BG);
-pub const BG_CANVAS_RGB: [f32; 3] = [BG_CANVAS[0], BG_CANVAS[1], BG_CANVAS[2]];
+pub const BG_CANVAS_RGB: [f32; 3] = {
+    let [r, g, b, _] = BG_CANVAS;
+    [r, g, b]
+};
 
 /// Seamless top bar (the canvas, `#1e1e1e`).
 pub const BG_TOPBAR: [f32; 4] = BG_CANVAS;
@@ -138,9 +156,9 @@ pub const INK_4: [f32; 4] = rgb(0x5a, 0x5a, 0x5a);
 pub const FIRE: [f32; 4] = rgb(0xe0, 0x46, 0x1a);
 pub const FIRE_FAINT: [f32; 4] = rgba(0xe0, 0x46, 0x1a, 0.14);
 /// Ghostty green (`palette = 2`): `#a6e3a1`.
-pub const OK: [f32; 4] = vt(ANSI_16[2]);
+pub const OK: [f32; 4] = vt(ANSI_GREEN);
 /// Ghostty red (`palette = 1`): `#f38ba8`.
-pub const DANGER: [f32; 4] = vt(ANSI_16[1]);
+pub const DANGER: [f32; 4] = vt(ANSI_RED);
 pub const DANGER_FAINT: [f32; 4] = rgba(0xf3, 0x8b, 0xa8, 0.06);
 
 /// `--series-1`: `#d95926` (Rust / crate icon)
@@ -152,31 +170,31 @@ pub const SERIES_AQUA: [f32; 4] = rgb(0x19, 0x9e, 0x70);
 
 // Starship prompt accents, from the Ghostty palette over the `#1e1e1e` canvas.
 /// Directory: Ghostty cyan (`palette = 6`) `#94e2d5`.
-pub const PROMPT_DIR: [f32; 4] = vt(ANSI_16[6]);
+pub const PROMPT_DIR: [f32; 4] = vt(ANSI_CYAN);
 /// Git branch: Ghostty magenta (`palette = 5`) `#cba6f7`.
-pub const PROMPT_BRANCH: [f32; 4] = vt(ANSI_16[5]);
+pub const PROMPT_BRANCH: [f32; 4] = vt(ANSI_MAGENTA);
 /// Git status `[?!+⇡]`: Ghostty red (`palette = 1`) `#f38ba8`.
-pub const PROMPT_STATUS: [f32; 4] = vt(ANSI_16[1]);
+pub const PROMPT_STATUS: [f32; 4] = vt(ANSI_RED);
 /// `❯` after a success: Ghostty green (`palette = 2`) `#a6e3a1`.
-pub const PROMPT_OK: [f32; 4] = vt(ANSI_16[2]);
+pub const PROMPT_OK: [f32; 4] = vt(ANSI_GREEN);
 /// Sparkle / indicator: Ghostty blue (`palette = 4`) `#89b4fa`.
-pub const PROMPT_SPARK: [f32; 4] = vt(ANSI_16[4]);
+pub const PROMPT_SPARK: [f32; 4] = vt(ANSI_BLUE);
 /// Fish-style inline ghost autosuggestion text.
 pub const GHOST_INK: [f32; 4] = rgb(0x5a, 0x5a, 0x5a);
 /// Completion & history matched-character highlight: Ghostty blue `#89b4fa`.
-pub const MATCH_HIGHLIGHT: [f32; 4] = vt(ANSI_16[4]);
+pub const MATCH_HIGHLIGHT: [f32; 4] = vt(ANSI_BLUE);
 /// IntelliJ New UI dark-blue selected completion row fill.
 pub const COMPLETION_SEL_BG: [f32; 4] = rgb(0x27, 0x3b, 0x5c);
 
 // Semantic command-position syntax colors (distinct builtin vs external binary vs abbreviation).
 /// Builtin / `blaze-sh` native command (`ls`, `open`, `where`, `sort-by`): Ghostty blue `#89b4fa`.
-pub const CMD_BUILTIN: [f32; 4] = vt(ANSI_16[4]);
+pub const CMD_BUILTIN: [f32; 4] = vt(ANSI_BLUE);
 /// External `$PATH` binary (`fd`, `rg`, `claude`, `git`, `vim`): Ghostty yellow `#f9e2af`.
-pub const CMD_EXTERNAL: [f32; 4] = vt(ANSI_16[3]);
+pub const CMD_EXTERNAL: [f32; 4] = vt(ANSI_YELLOW);
 /// Command-position abbreviation (`cl`, `gs`, `ll`, `bc`): Ghostty magenta `#cba6f7`.
-pub const CMD_ABBREV: [f32; 4] = vt(ANSI_16[5]);
+pub const CMD_ABBREV: [f32; 4] = vt(ANSI_MAGENTA);
 /// Unresolved/unknown command token: Ghostty red `#f38ba8`.
-pub const CMD_UNKNOWN: [f32; 4] = vt(ANSI_16[1]);
+pub const CMD_UNKNOWN: [f32; 4] = vt(ANSI_RED);
 
 /// IntelliJ New UI Dark inspired syntax highlighting:
 /// builtins in sky-blue, external `$PATH` commands in warm gold, abbreviations in lavender,
@@ -227,12 +245,10 @@ pub fn is_right_aligned(val: &Value<'_>) -> bool {
 
 fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     let t = t.clamp(0.0, 1.0);
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-        a[3] + (b[3] - a[3]) * t,
-    ]
+    let [ar, ag, ab, aa] = a;
+    let [br, bg, bb, ba] = b;
+    let mix = |x: f32, y: f32| x + (y - x) * t;
+    [mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba)]
 }
 
 /// Smooth $\log_2$-scale thermal recency heatmap color for timestamps (`modified` / `ColDisplay::HumanTime`):

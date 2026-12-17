@@ -17,8 +17,8 @@
 //! of one name each namespace's row is the import that binds it there (`Cells::row_import`).
 
 use blaze_id::ItemKey;
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
-use blaze_surface::{BuildError, DECLARED_VIS, ImportsBuilder, LinksBuilder, ScopeBuilder, Table, TextualDef};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc, blaze_int::idx};
+use blaze_surface::{BuildError, ImportsBuilder, LinksBuilder, ScopeBuilder, Table, TextualDef};
 
 use super::{Cells, FragId, ItemId, ModId, NAMESPACES, Outcome, ns_at};
 use crate::cell_key::{cell_key, textual_cut_key};
@@ -48,8 +48,9 @@ fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<N>) -> Option<G
         return None;
     }
     // Each name's places in the sequence, in order.
-    let mut places: ABTreeMap<'o, [u8; 16], GuardedVec<'o, usize>> = ABTreeMap::new_in(alloc);
-    for (i, t) in scope.textual.iter().enumerate() {
+    let mut places: ABTreeMap<'o, [u8; 16], GuardedVec<'o, u32>> = ABTreeMap::new_in(alloc);
+    // tables checks the textual length before assigning positions.
+    for (i, t) in (0..u32::MAX).zip(scope.textual.iter()) {
         places.entry(cell_key(Namespace::Macros, t.name.as_ref()).0).or_insert_with(|| GuardedVec::new_in(alloc)).push(i);
     }
     let def_of = |t: &TextualDef<N>| Def { key: t.def, kind: DefKind::Macro(t.shapes) };
@@ -57,21 +58,29 @@ fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<N>) -> Option<G
     for (&cell, at) in places.iter() {
         // Never empty: an entry is made with its first place.
         let (first, last) = (at[0], at[at.len() - 1]);
-        let t = &scope.textual[last];
-        b.textual(cell, t.name.as_ref(), def_of(t), t.expansion, last as u32, first as u32);
+        let t = &scope.textual[idx(last)];
+        b.textual(cell, t.name.as_ref(), def_of(t), t.expansion, last, first);
     }
     for m in scope.marks.iter() {
         b.mark(m.child, m.len);
-        let len = m.len as usize;
+    }
+    // Only a redefinition can require a cut row. Between consecutive definitions at j and
+    // k, exactly the marks with j < len <= k see j. Visit only those marks for each pair;
+    // LinksBuilder sorts the resulting rows by cell independently of visitation order.
+    if places.len() < scope.textual.len() && !scope.marks.is_empty() {
+        let mut marks: GuardedVec<'o, (u32, ItemKey)> = GuardedVec::with_capacity_in(scope.marks.len(), alloc);
+        marks.extend(scope.marks.iter().map(|m| (m.len, m.child)));
+        marks.sort_unstable_by_key(|m| m.0);
         for at in places.values() {
-            // Seen before the line: the places below `len`; a cut only where some are not.
-            let seen = at.partition_point(|&i| i < len);
-            if seen == 0 || seen == at.len() {
-                continue;
+            for pair in at.windows(2) {
+                let j = pair[0];
+                let start = marks.partition_point(|m| m.0 <= j);
+                let end = marks.partition_point(|m| m.0 <= pair[1]);
+                let t = &scope.textual[idx(j)];
+                for &(_, child) in &marks[start..end] {
+                    b.textual(textual_cut_key(child, t.name.as_ref()).0, t.name.as_ref(), def_of(t), t.expansion, j, at[0]);
+                }
             }
-            let j = at[seen - 1];
-            let t = &scope.textual[j];
-            b.textual(textual_cut_key(m.child, t.name.as_ref()).0, t.name.as_ref(), def_of(t), t.expansion, j as u32, at[0] as u32);
         }
     }
     Some(guard(b, alloc))
@@ -87,7 +96,7 @@ pub struct TablesError {
 impl<'a, N: crate::Name> Cells<'a, N> {
     /// The namespaces a named import's written path can bind in.
     pub(super) fn import_namespaces(&self, j: ItemId) -> &'static [Namespace] {
-        let it = &self.items[j as usize];
+        let it = &self.items[idx(j)];
         if it.types_only {
             &[Namespace::Types]
         } else if it.of_enum {
@@ -109,14 +118,14 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// der_derive::ValueOrd;`: the derive answered absent; tempo, 21 Nov 05:33).
     fn row_import(&self, ids: &[ItemId], ns: Namespace) -> Option<ItemId> {
         let can = || ids.iter().copied().filter(move |&j| self.import_namespaces(j).contains(&ns));
-        let binds = |j: ItemId| match &self.items[j as usize].outcome {
+        let binds = |j: ItemId| match &self.items[idx(j)].outcome {
             Some(Outcome::Named(b)) => Some(b[ns_at(ns)].is_some()),
-            _ => None,
+            Some(Outcome::Glob(_) | Outcome::Failed(_) | Outcome::Outside | Outcome::Called(_) | Outcome::Inert) | None => None,
         };
         can().find(|&j| binds(j) == Some(true)).or_else(|| can().find(|&j| binds(j).is_none())).or_else(|| can().next())
     }
 
-    /// The path kind a row holds for import `j`: as written, except in a block's module, where a
+    /// The path kind a row holds for import `j`: as written, except in or below a block, where a
     /// written `self` or `super` passes over the blocks around it ([`Cells::up`]) and the row
     /// holds its steps up the module's own chain, which the lookup (links.rs `walk`) takes as
     /// they stand. The Reference, `paths.qualifiers.mod-self` ("`self` resolves the path relative
@@ -126,26 +135,27 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// it the lookup took `super` from a block as the body's module (h2's `use
     /// super::stream::ContentLength;` in `fn send_request`, tokio's `use super::block::Read;`,
     /// alloy's derive-written `const _: () = { use super::*; .. }`: absent; tempo, 21 Nov).
-    fn table_kind(&self, j: ItemId) -> PathKind {
-        let it = &self.items[j as usize];
+    fn table_kind(&self, j: ItemId) -> Result<PathKind, BuildError> {
+        let it = &self.items[idx(j)];
         let n = match it.kind {
             PathKind::SelfMod => 0,
             PathKind::Super(n) => n,
-            kind => return kind,
+            PathKind::Plain | PathKind::Crate | PathKind::Abs | PathKind::DollarCrate(_) => return Ok(it.kind),
         };
-        if !self.anonymous(it.module) || self.lexical_glob(j) {
-            return it.kind;
+        if self.lexical_glob(j) {
+            return Ok(it.kind);
         }
-        let chain = &self.modules[it.module as usize].chain;
-        // Past the root: a step count past the chain, which the lookup answers as nowhere.
-        let past = PathKind::Super(u8::try_from(chain.len()).unwrap_or(u8::MAX));
-        let Some(to) = self.up(it.module, n) else { return past };
-        let to = self.modules[to as usize].key;
-        match chain.iter().position(|&k| k == to) {
-            Some(0) => PathKind::SelfMod,
-            Some(steps) => u8::try_from(steps).map_or(past, PathKind::Super),
-            // `up` walks parents, each on the chain: never.
-            None => past,
+        // An ancestor's chain is a suffix. A walk past the root must still land outside
+        // the chain after encoding, even when there are more than 255 physical levels.
+        let depth = self.modules[idx(it.module)].depth;
+        let steps = match self.up(it.module, n) {
+            Some(to) => depth.checked_sub(self.modules[idx(to)].depth).ok_or(BuildError::Disagrees { table: "links", what: "invalid ancestor depth" })?,
+            None => depth,
+        };
+        match u8::try_from(steps) {
+            Ok(0) => Ok(PathKind::SelfMod),
+            Ok(steps) => Ok(PathKind::Super(steps)),
+            Err(_) => Err(BuildError::Disagrees { table: "links", what: "physical module depth does not fit a super path" }),
         }
     }
 
@@ -160,14 +170,18 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         alloc: Alloc<'o>,
         visit: &mut dyn FnMut(Tables<'_, 'o>) -> Result<(), BuildError>,
     ) -> Result<(), TablesError> {
-        let ix = self.write_index(self.alloc);
+        let ix = self.write_index(self.alloc).map_err(|module| TablesError {
+            module, error: BuildError::TooLarge { table: "textual cut" },
+        })?;
         let mut anon: GuardedVec<'o, GuardedVec<'o, ItemId>> = GuardedVec::with_capacity_in(self.modules.len(), alloc);
         for _ in 0..self.modules.len() {
             anon.push(GuardedVec::new_in(alloc));
         }
         for (j, it) in self.items.iter().enumerate() {
             if it.call.is_none() && !it.glob && it.binds.is_none() {
-                anon[it.module as usize].push(j as ItemId);
+                anon[idx(it.module)].push(ItemId::try_from(j).map_err(|_| TablesError {
+                    module: self.modules[idx(it.module)].key, error: BuildError::TooLarge { table: "anonymous import" },
+                })?);
             }
         }
         let mut ordered: GuardedVec<'o, (ItemKey, ModId)> = GuardedVec::with_capacity_in(self.by_key.len(), alloc);
@@ -176,21 +190,24 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         ordered.sort_unstable_by_key(|&(key, _)| key);
         for &(key, m) in ordered.iter() {
-            let md = &self.modules[m as usize];
+            let md = &self.modules[idx(m)];
             if md.foreign || md.unread || md.text == FragId::MAX {
                 continue;
             }
             let scope = with alloc = alloc { self.scope(&ix, key) };
-            let mut tables = with alloc = alloc { self.module_tables(m, &anon[m as usize]) }
+            let mut tables = with alloc = alloc { self.module_tables(m, &anon[idx(m)]) }
                 .map_err(|error| TablesError { module: key, error })?;
-            tables.textual = scope.as_ref().and_then(|(s, _)| with alloc = alloc { textual_table(&s.0) });
+            if let Some((s, _)) = scope.as_ref() {
+                u32::try_from(s.0.textual.len()).map_err(|_| TablesError { module: key, error: BuildError::TooLarge { table: "textual" } })?;
+                tables.textual = with alloc = alloc { textual_table(&s.0) };
+            }
             visit(tables).map_err(|error| TablesError { module: key, error })?;
         }
         Ok(())
     }
 
     fn module_tables<'s, 'o>(&'s self, m: ModId, anon: &[ItemId]) -> Result<Tables<'s, 'o>, BuildError> using alloc: Alloc<'o> {
-        let md = &self.modules[m as usize];
+        let md = &self.modules[idx(m)];
         let mut outline = LinksBuilder::new(md.key, Table::Outline);
         let mut made = if md.calls.is_empty() { None } else { Some(LinksBuilder::new(md.key, Table::Made)) };
         let mut imports = ImportsBuilder::new_in(md.key, alloc);
@@ -198,7 +215,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // The cells given a row, in either table: one binding a cell.
         let mut taken: ABTreeSet<'o, [u8; 16]> = ABTreeSet::new_in(alloc);
         for (&(ns, ref name), &(def, vis, origin, frag)) in md.explicit.iter() {
-            let written_name: N = *name;
             let name: &'s str = name.as_ref();
             let cell = cell_key(ns, name).0;
             taken.insert(cell);
@@ -212,14 +228,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
             let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-            // A `pub(in path)` read through the cells (it left the module chain) is written as its
-            // path; its decided value is the `Imports` row of the cell (rule 21).
-            if let Some(vp) = self.vis_paths.get(&(m, ns, written_name)) {
-                table.def_written_vis(cell, ns, name, def, vp.kind, vp.segments.iter().map(|s| s.as_ref()), origin, depth);
-                imports.resolved(cell, ns, def, vis, DECLARED_VIS);
-            } else {
-                table.def(cell, ns, name, def, vis, origin, depth);
-            }
+            table.def(cell, ns, name, def, vis, origin, depth);
             if ns == Namespace::Types && def.kind == DefKind::Trait {
                 imports.trait_in_scope(def.key);
             }
@@ -228,21 +237,20 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut resolved: ABTreeSet<'o, [u8; 16]> = ABTreeSet::new_in(alloc);
         for (bound, ids) in md.named.iter() {
             let name: &'s str = bound.as_ref();
-            for &j in ids.iter() {
-                let it = &self.items[j as usize];
-                let depth = self.depth_u16(it.at);
-                for &ns in self.import_namespaces(j) {
-                    // Each namespace's row is its own import's ([`Cells::row_import`]).
-                    if self.row_import(ids, ns) != Some(j) {
-                        continue;
-                    }
-                    let cell = cell_key(ns, name).0;
-                    if !taken.insert(cell) {
-                        continue;
-                    }
-                    let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-                    table.path(cell, ns, name, self.table_kind(j), it.segments.iter().map(|s| s.as_ref()), it.vis, Origin::Import, depth);
+            // Select the row once per namespace, even if many imports bind this spelling.
+            for ns in NAMESPACES {
+                let Some(j) = self.row_import(ids, ns) else { continue };
+                let cell = cell_key(ns, name).0;
+                if !taken.insert(cell) {
+                    continue;
                 }
+                let it = &self.items[idx(j)];
+                let depth = self.depth_u16(it.at);
+                let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
+                table.path(cell, ns, name, self.table_kind(j)?, it.segments.iter().map(|s| s.as_ref()), it.vis, Origin::Import, depth);
+            }
+            for &j in ids.iter() {
+                let it = &self.items[idx(j)];
                 match it.outcome {
                     Some(Outcome::Named(b)) => {
                         for ns in NAMESPACES {
@@ -264,18 +272,18 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         for &j in md.glob_items.iter() {
-            let it = &self.items[j as usize];
+            let it = &self.items[idx(j)];
             let depth = self.depth_u16(it.at);
             let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-            table.glob_path(self.table_kind(j), it.segments.iter().map(|s| s.as_ref()), it.vis, depth);
+            table.glob_path(self.table_kind(j)?, it.segments.iter().map(|s| s.as_ref()), it.vis, depth);
             match (md.edges.get(&it.index), it.outcome) {
-                (Some(&(source, _)), _) => imports.glob_source(self.modules[source as usize].key),
+                (Some(&(source, _)), _) => imports.glob_source(self.modules[idx(source)].key),
                 (None, Some(Outcome::Failed(why))) => imports.finding(it.index, it.seg, why),
-                (None, _) => imports.undecided(),
+                (None, None | Some(Outcome::Named(_) | Outcome::Glob(_) | Outcome::Outside | Outcome::Called(_) | Outcome::Inert)) => imports.undecided(),
             }
         }
         for &j in anon.iter() {
-            let it = &self.items[j as usize];
+            let it = &self.items[idx(j)];
             match it.outcome {
                 Some(Outcome::Named(b)) => {
                     if let Some((def, _)) = b[ns_at(Namespace::Types)].filter(|(def, _)| def.kind == DefKind::Trait) {

@@ -187,6 +187,19 @@ pub const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
     }
 }
 
+/// Hashes a concrete function item or closure and its signature at compile time.
+/// Host builds lack compiler body facts and cannot supply this identity.
+pub const fn blaze_fn_code_hash<F>() -> [u8; 32] {
+    #[cfg(blaze)]
+    {
+        const { extended::blaze_fn_code_hash::<F>() }
+    }
+    #[cfg(not(blaze))]
+    {
+        panic!("blaze_fn_code_hash requires Blaze compiler body facts")
+    }
+}
+
 /// Compiler-backed intrinsic wrapper returning the deterministic 32-byte code identity of
 /// concrete function item or closure type `F` (refuses `fn` pointers at compile time).
 pub const fn blaze_code_id<F: ?Sized>() -> [u8; 32] {
@@ -334,6 +347,13 @@ pub const fn type_schema_hash<T: 'static>() -> [u8; 32] {
     blaze_type_schema_hash::<T>()
 }
 
+/// Hashes the transitive implementation, signature and capture types of `F`.
+/// Function pointers have no statically determined implementation. Captured values
+/// are runtime inputs and must be included separately in a memoization key.
+pub const fn fn_code_hash<F>() -> [u8; 32] {
+    blaze_fn_code_hash::<F>()
+}
+
 /// Returns the deterministic 128-bit structural schema fingerprint of persistable type `T`,
 /// derived from the low 16 bytes of [`type_schema_hash::<T>()`].
 ///
@@ -412,9 +432,7 @@ const fn next_separated_byte(
         return None;
     };
     if is_ascii_upper(b) {
-        if let Some(p) = prev
-            && !emitted_sep
-        {
+        if let (Some(p), false) = (prev, emitted_sep) {
             let next = match tail.first() {
                 Some(&n) => n,
                 None => 0,
@@ -464,7 +482,7 @@ const fn separated_eq(a: &str, b: &str, sep: u8, upper: bool) -> bool {
                 b_prev = npb;
                 b_sep = nbs;
             }
-            _ => return false,
+            (Some(_), None) | (None, Some(_)) => return false,
         }
     }
 }

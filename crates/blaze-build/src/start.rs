@@ -112,3 +112,9 @@ pub fn c_main_shim<A: Allocator + Clone>(b: &mut Builder<A, Full>, lang_start: R
         None => Ok(()),
     }
 }
+
+mod native;
+pub use native::{
+    CapabilityParam, EntryBinding, EntryReturn, ExitScalar, HostCapability, HostEntry, ParamPassing,
+    build, build_resolved,
+};

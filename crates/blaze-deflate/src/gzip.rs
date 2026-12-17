@@ -16,6 +16,7 @@ use blaze_own::{
 };
 
 use crate::{
+    byte_count,
     checksum::Crc32,
     deflate::{Deflate, DeflateError, Level},
     error::{Error, Format, Why},
@@ -42,6 +43,7 @@ enum Head {
     Body,
     /// The trailer checked: the member is read.
     Done,
+    Failed(Error),
 }
 
 /// A streaming gzip reader of one member. `P` is the plant seam (D165): shipped code names
@@ -49,7 +51,8 @@ enum Head {
 pub struct PlantedGzipDecoder<A: Allocator, P> {
     inflate: PlantedInflate<A, P>,
     head: Head,
-    fixed: [u8; 10],
+    id1: u8,
+    flags: u8,
     /// The header's bytes so far, and their CRC-32 (whose low half is the header CRC).
     header_len: u64,
     header_crc: Crc32,
@@ -63,20 +66,21 @@ pub struct PlantedGzipDecoder<A: Allocator, P> {
 /// The gzip reader as it ships: [`PlantedGzipDecoder`] with no plant.
 pub type GzipDecoder<A> = PlantedGzipDecoder<A, NoPlant>;
 
-impl<A: Allocator + Clone> PlantedGzipDecoder<A, NoPlant> {
+impl<A: Allocator> PlantedGzipDecoder<A, NoPlant> {
     pub fn new_in(limits: Limits, alloc: A) -> GzipDecoder<A> {
         PlantedGzipDecoder::new_planted(limits, alloc, NoPlant)
     }
 }
 
-impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
+impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
     /// [`GzipDecoder::new_in`] with its plant seam: `plant` is a control's [`DeflatePlant`], given
     /// to the inflater inside too.
     pub fn new_planted(limits: Limits, alloc: A, plant: P) -> PlantedGzipDecoder<A, P> {
         PlantedGzipDecoder {
             inflate: PlantedInflate::new_planted(limits, alloc, plant),
             head: Head::Fixed { have: 0 },
-            fixed: [0; 10],
+            id1: 0,
+            flags: 0,
             header_len: 0,
             header_crc: Crc32::new(),
             most_header: limits.most_header,
@@ -86,21 +90,14 @@ impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
             plant,
         }
     }
-}
-
-impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
-    fn flags(&self) -> u8 {
-        self.fixed[3]
-    }
 
     /// Whether a header byte is still to come.
     fn in_header(&self) -> bool {
-        !matches!(self.head, Head::Body | Head::Done)
+        !matches!(self.head, Head::Body | Head::Done | Head::Failed(_))
     }
 
     /// The state after the part of the header `from` ends.
     fn next_part(&self, from: Head) -> Head {
-        let flags = self.flags();
         let order = [
             (FEXTRA, Head::ExtraLen { have: 0, len: 0 }),
             (FNAME, Head::Name),
@@ -113,9 +110,10 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
             Head::Name => 2,
             Head::Comment => 3,
             Head::Crc { .. } | Head::Body | Head::Done => 4,
+            Head::Failed(error) => return Head::Failed(error),
         };
-        for &(flag, part) in &order[rank..] {
-            if flags & flag != 0 {
+        for &(flag, part) in order.iter().skip(rank) {
+            if self.flags & flag != 0 {
                 return part;
             }
         }
@@ -134,13 +132,20 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
         }
         self.head = match self.head {
             Head::Fixed { have } => {
-                self.fixed[usize::from(have)] = byte;
                 match have {
-                    1 if (self.fixed[0], byte) != (0x1f, 0x8b) => {
-                        return Err(Why::GzipMagic { id1: self.fixed[0], id2: byte });
+                    0 => {
+                        self.id1 = byte;
+                        Head::Fixed { have: 1 }
+                    }
+                    1 if (self.id1, byte) != (0x1f, 0x8b) => {
+                        return Err(Why::GzipMagic { id1: self.id1, id2: byte });
                     }
                     2 if byte != 8 => return Err(Why::GzipMethod(byte)),
                     3 if byte & RESERVED != 0 => return Err(Why::GzipFlags(byte)),
+                    3 => {
+                        self.flags = byte;
+                        Head::Fixed { have: 4 }
+                    }
                     9 => self.next_part(Head::Fixed { have }),
                     _ => Head::Fixed { have: have + 1 },
                 }
@@ -162,7 +167,8 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
             Head::Crc { have: 0, .. } => Head::Crc { have: 1, crc: u16::from(byte) },
             Head::Crc { crc, .. } => {
                 let stored = crc | u16::from(byte) << 8;
-                let computed = (self.header_crc.finish() & 0xffff) as u16;
+                let [lo, hi, ..] = self.header_crc.finish().to_le_bytes();
+                let computed = u16::from_le_bytes([lo, hi]);
                 if stored != computed {
                     return Err(Why::GzipHeaderCrc { stored, computed });
                 }
@@ -170,55 +176,70 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
             }
             Head::Body => Head::Body,
             Head::Done => Head::Done,
+            Head::Failed(error) => return Err(error.why),
         };
         Ok(())
     }
 
     /// Takes what it can of `input`, appending the output to `out`; see [`crate::Inflate::feed`].
     pub fn feed<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<Fed, Error> {
+        if let Head::Failed(error) = self.head {
+            return Err(error);
+        }
+        self.advance(input, out).map_err(|error| {
+            self.head = Head::Failed(error);
+            error
+        })
+    }
+
+    fn advance<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<Fed, Error> {
         let mut at = 0;
-        while self.in_header() && at < input.len() {
-            let byte = input[at];
-            self.header_byte(byte).map_err(|why| Error::new(Format::Gzip, self.taken + at as u64, why))?;
+        while self.in_header() {
+            let Some(&byte) = input.get(at) else { break };
+            self.header_byte(byte).map_err(|why| Error::new(Format::Gzip, self.taken + byte_count(at), why))?;
             at += 1;
         }
         if self.in_header() {
-            self.taken += at as u64;
+            self.taken += byte_count(at);
             return Ok(Fed { consumed: at, done: false });
         }
         if !self.inflate.is_done() {
             let before = out.len();
-            let fed = self.inflate.feed(&input[at..], out).map_err(|e| e.framed(Format::Gzip, self.header_len))?;
-            self.crc.update(&out[before..]);
+            let rest = input.get(at..).ok_or_else(|| Error::new(Format::Gzip, self.taken, Why::Truncated))?;
+            let fed = self.inflate.feed(rest, out).map_err(|e| e.framed(Format::Gzip, self.header_len))?;
+            let appended = out.as_slice().get(before..)
+                .ok_or_else(|| Error::new(Format::Gzip, self.taken, Why::Truncated))?;
+            self.crc.update(appended);
             at += fed.consumed;
             if fed.done {
-                self.trailer.from_tail(self.inflate.tail());
+                self.trailer.from_tail(self.inflate.tail()).map_err(|why| Error::new(Format::Gzip, self.taken, why))?;
             }
         }
         if self.inflate.is_done() && self.head != Head::Done {
-            at += self.trailer.take(&input[at..]);
-            if self.trailer.is_whole() {
-                self.check_trailer()?;
-                self.head = Head::Done;
-            }
+            let rest = input.get(at..).ok_or_else(|| Error::new(Format::Gzip, self.taken, Why::Truncated))?;
+            at += self.trailer.take(rest);
         }
-        self.taken += at as u64;
+        self.taken = self.taken.saturating_add(byte_count(at));
+        if self.head != Head::Done && self.trailer.is_whole() {
+            self.check_trailer()?;
+            self.head = Head::Done;
+        }
         Ok(Fed { consumed: at, done: self.head == Head::Done })
     }
 
     fn check_trailer(&self) -> Result<(), Error> {
-        let t = self.trailer.bytes;
-        let fault = |why| Error::new(Format::Gzip, self.header_len + self.inflate.taken(), why);
-        let stored = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+        let [a, b, c, d, e, f, g, h] = self.trailer.bytes;
+        let stored = u32::from_le_bytes([a, b, c, d]);
         let computed = self.crc.finish();
         if stored != computed && !self.plant.has(DeflatePlant::GzipCrcUnchecked) {
-            return Err(fault(Why::Crc32 { stored, computed }));
+            return Err(Error::new(Format::Gzip, self.stream_len() - 8, Why::Crc32 { stored, computed }));
         }
-        let stored = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
+        let stored = u32::from_le_bytes([e, f, g, h]);
         // ISIZE is the size mod 2^32: the truncation is the format's.
-        let computed = self.inflate.written() as u32;
+        let [a, b, c, d, ..] = self.inflate.written().to_le_bytes();
+        let computed = u32::from_le_bytes([a, b, c, d]);
         if stored != computed {
-            return Err(fault(Why::Size { stored, computed }));
+            return Err(Error::new(Format::Gzip, self.stream_len() - 4, Why::Size { stored, computed }));
         }
         Ok(())
     }
@@ -227,18 +248,22 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
     pub fn finish(&self) -> Result<(), Error> {
         match self.head {
             Head::Done => Ok(()),
-            _ => Err(Error::new(Format::Gzip, self.taken, Why::Truncated)),
+            Head::Failed(error) => Err(error),
+            Head::Fixed { .. } | Head::ExtraLen { .. } | Head::Extra { .. } | Head::Name
+            | Head::Comment | Head::Crc { .. } | Head::Body => {
+                Err(Error::new(Format::Gzip, self.taken, Why::Truncated))
+            }
         }
     }
 
     /// Bytes taken that lie past the member's end.
     pub fn over(&self) -> &[u8] {
-        &self.trailer.over[..self.trailer.over_len]
+        self.trailer.over.as_slice()
     }
 
     /// Bytes of the input the member itself took.
     pub fn stream_len(&self) -> u64 {
-        self.taken - self.trailer.over_len as u64
+        self.taken - byte_count(self.trailer.over.len())
     }
 
     pub fn written(&self) -> u64 {
@@ -252,18 +277,24 @@ pub struct GzipEncoder<A: Allocator> {
     deflate: Deflate<A>,
     level: Level,
     crc: Crc32,
-    size: u64,
+    size: u32,
     head: Begun,
 }
 
-impl<A: Allocator + Clone> GzipEncoder<A> {
+impl<A: Allocator> GzipEncoder<A> {
     pub fn new_in(level: Level, alloc: A) -> GzipEncoder<A> {
         GzipEncoder { deflate: Deflate::new_in(level, alloc), level, crc: Crc32::new(), size: 0, head: Begun::No }
     }
-}
 
-impl<A: Allocator> GzipEncoder<A> {
-    fn start<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+    pub fn write<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+        self.process(input, out, false)
+    }
+
+    pub fn finish<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+        self.process(&[], out, true)
+    }
+
+    pub(crate) fn process<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), DeflateError> {
         if self.head == Begun::No {
             let xfl = match self.level {
                 Level::Fast => 4,
@@ -272,23 +303,17 @@ impl<A: Allocator> GzipEncoder<A> {
             out.try_extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 0xff]).map_err(DeflateError::Alloc)?;
             self.head = Begun::Written;
         }
-        Ok(())
-    }
-
-    pub fn write<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
-        self.start(out)?;
+        self.deflate.process(input, out, last)?;
         self.crc.update(input);
-        self.size += input.len() as u64;
-        self.deflate.write(input, out)
-    }
-
-    pub fn finish<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
-        self.start(out)?;
-        self.deflate.finish(out)?;
-        let mut trailer = [0u8; 8];
-        trailer[..4].copy_from_slice(&self.crc.finish().to_le_bytes());
-        // ISIZE is the size mod 2^32: the truncation is the format's.
-        trailer[4..].copy_from_slice(&(self.size as u32).to_le_bytes());
+        // RFC 1952 ISIZE counts bytes modulo 2^32.
+        let [a, b, c, d, ..] = byte_count(input.len()).to_le_bytes();
+        self.size = self.size.wrapping_add(u32::from_le_bytes([a, b, c, d]));
+        if !last {
+            return Ok(());
+        }
+        let [a, b, c, d] = self.crc.finish().to_le_bytes();
+        let [e, f, g, h] = self.size.to_le_bytes();
+        let trailer = [a, b, c, d, e, f, g, h];
         out.try_extend_from_slice(&trailer).map_err(DeflateError::Alloc)
     }
 }

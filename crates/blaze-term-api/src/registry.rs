@@ -1,19 +1,33 @@
 //! Sans-IO [`TermRegistry`] state machine for PUA symbols and entity metadata.
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 
 use crate::{
     ApiError, EntityId, EntityKind, EntityMeta, MAX_ENTITIES, MAX_SYMBOLS, PUA_END, PUA_START,
     ServerMeta, SymbolRecord, SymbolSource, format_u64_pair, formatted, is_valid_symbol_name, protocol,
 };
 
-const PUA_SPAN: usize = (PUA_END - PUA_START + 1) as usize;
-const PUA_BITMAP_WORDS: usize = PUA_SPAN.div_ceil(64);
+// Keep the bitmap length derived from the public u32 bounds in const context.
+#[cfg(target_pointer_width = "16")]
+const PUA_SPAN: usize = {
+    let [a, b, c, d] = (PUA_END - PUA_START + 1).to_le_bytes();
+    assert!(c == 0 && d == 0, "PUA span exceeds 16-bit usize");
+    usize::from_le_bytes([a, b])
+};
+#[cfg(target_pointer_width = "32")]
+const PUA_SPAN: usize = usize::from_le_bytes((PUA_END - PUA_START + 1).to_le_bytes());
+#[cfg(target_pointer_width = "64")]
+const PUA_SPAN: usize = {
+    let [a, b, c, d] = (PUA_END - PUA_START + 1).to_le_bytes();
+    usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+};
+const PUA_BITMAP_WORDS: usize = PUA_SPAN / 64 + if PUA_SPAN % 64 == 0 { 0 } else { 1 };
 
 /// Pure sans-IO registry of custom PUA symbols and entity metadata bindings.
 pub struct TermRegistry<'a> {
     revision: u64,
+    record_bytes: usize,
     records: LinearGuard<RegistryRecords<'a>, for<'b> fn(RegistryRecords<'b>)>,
 }
 
@@ -35,21 +49,23 @@ impl core::fmt::Debug for TermRegistry<'_> {
     }
 }
 
-impl Clone for TermRegistry<'_> {
-    fn clone(&self) -> Self {
+impl TermRegistry<'_> {
+    /// Deep-copy all records with the registry's allocator.
+    pub fn try_clone(&self) -> Result<Self, AllocFailure> {
         let mut copy = Self::new_in(self.records.alloc);
         copy.revision = self.revision;
+        copy.record_bytes = self.record_bytes;
         with alloc = self.records.alloc {
-            copy.records.symbols.reserve(self.records.symbols.len());
-            copy.records.entities.reserve(self.records.entities.len());
+            copy.records.symbols.try_reserve_exact(self.records.symbols.len())?;
+            copy.records.entities.try_reserve_exact(self.records.entities.len())?;
             for symbol in self.records.symbols.iter() {
-                copy.records.symbols.push(symbol.clone_in());
+                copy.records.symbols.push(symbol.try_clone_in()?);
             }
             for entity in self.records.entities.iter() {
-                copy.records.entities.push(entity.clone_in());
+                copy.records.entities.push(entity.try_clone_in()?);
             }
         }
-        copy
+        Ok(copy)
     }
 }
 
@@ -66,7 +82,7 @@ impl Eq for TermRegistry<'_> {}
 impl<'a> TermRegistry<'a> {
     /// Create an empty registry backed by `alloc`.
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Self::from_validated_parts(alloc, 0, Vec::new(), Vec::new())
+        Self::from_parts(alloc, 0, Vec::new(), Vec::new())
     }
 
     /// Allocator backing this registry's stored records.
@@ -107,7 +123,7 @@ impl<'a> TermRegistry<'a> {
     /// Zero-allocation lookup for a `File` entity identified by `(dev, ino)`.
     pub fn entity_file(&self, dev: u64, ino: u64) -> Option<&EntityMeta> {
         let mut buf = [0u8; 48];
-        let key = format_u64_pair(dev, ino, &mut buf);
+        let key = format_u64_pair(dev, ino, &mut buf)?;
         self.entity(EntityKind::File, key)
     }
 
@@ -130,7 +146,8 @@ impl<'a> TermRegistry<'a> {
         validate_symbol_source(&source)?;
 
         let width_cells = width_cells.clamp(1, 2);
-        let existing_idx = self.records.symbols.iter().position(|s| s.name.as_str() == name);
+        let existing = self.records.symbols.iter().enumerate().find(|(_, s)| s.name.as_str() == name);
+        let existing_idx = existing.map(|(i, _)| i);
 
         if existing_idx.is_none() && self.records.symbols.len() >= MAX_SYMBOLS {
             return Err(ApiError::CapacityExceeded { kind: "symbols", max: MAX_SYMBOLS });
@@ -143,17 +160,18 @@ impl<'a> TermRegistry<'a> {
                 }
                 if let Some((owner_idx, owner)) =
                     self.records.symbols.iter().enumerate().find(|(_, s)| s.codepoint == cp)
-                    && Some(owner_idx) != existing_idx
                 {
-                    return Err(ApiError::CodepointInUse {
-                        codepoint: cp,
-                        owner: String::from_str(owner.name.as_str()),
-                    });
+                    if Some(owner_idx) != existing_idx {
+                        return Err(ApiError::CodepointInUse {
+                            codepoint: cp,
+                            owner: String::try_from_str(owner.name.as_str()).map_err(ApiError::Allocation)?,
+                        });
+                    }
                 }
                 cp
             }
-            None => match existing_idx {
-                Some(idx) => self.records.symbols[idx].codepoint,
+            None => match existing {
+                Some((_, symbol)) => symbol.codepoint,
                 None => self.lowest_unused_codepoint().ok_or_else(|| ApiError::CapacityExceeded {
                     kind: "pua_codepoints",
                     max: PUA_SPAN,
@@ -161,42 +179,63 @@ impl<'a> TermRegistry<'a> {
             },
         };
 
-        self.revision = self.revision.saturating_add(1);
-        let record_rev = self.revision;
-        let source = if alloc.same(self.records.alloc) {
+        let record_rev = self.next_revision()?;
+        let storage = self.records.alloc;
+        let name = with alloc = storage { String::try_from_str(name) }.map_err(ApiError::Allocation)?;
+        let name = LinearGuard::new(name, |s| s.drop_with(storage));
+        let source = if alloc.same(storage) {
             LinearGuard::dismiss(source)
         } else {
-            with alloc = self.records.alloc { source.clone_in() }
+            with alloc = storage { source.try_clone_in() }.map_err(ApiError::Allocation)?
         };
         let record = SymbolRecord {
-            name: with alloc = self.records.alloc { String::from_str(name) },
+            name: LinearGuard::dismiss(name),
             codepoint,
             width_cells,
             source,
             revision: record_rev,
         };
 
-        let idx = match existing_idx {
+        let record = LinearGuard::new(record, |r| r.drop_with(storage));
+        let old = existing.map_or(0, |(_, s)| protocol::symbol_bytes(s));
+        let bytes = self.record_bytes.checked_sub(old).ok_or_else(|| ApiError::InvalidField {
+            field: "symbols", reason: String::from_str("inconsistent symbol byte count"),
+        })?.saturating_add(protocol::symbol_bytes(&record));
+        let count = self.symbols().len().saturating_add(usize::from(existing_idx.is_none()));
+        validate_snapshot_size(record_rev, bytes, count, self.entities().len())?;
+        let missing = || ApiError::InvalidField {
+            field: "symbols", reason: String::from_str("missing symbol slot"),
+        };
+        let symbols = &mut self.records.symbols;
+        let result = match existing_idx {
             Some(idx) => {
-                replace_linear(&mut self.records.symbols[idx], record).drop_with(self.records.alloc);
-                idx
+                let slot = symbols.get_mut_at(idx).ok_or_else(missing)?;
+                replace_linear(slot, LinearGuard::dismiss(record)).drop_with(storage);
+                &*slot
             }
             None => {
-                let idx = self.records.symbols.len();
-                with alloc = self.records.alloc { self.records.symbols.push(record) }
-                idx
+                with alloc = storage { symbols.try_reserve(1) }.map_err(ApiError::Allocation)?;
+                with alloc = storage { symbols.push(LinearGuard::dismiss(record)) }
+                symbols.last().ok_or_else(missing)?
             }
         };
-        Ok(&self.records.symbols[idx])
+        self.record_bytes = bytes;
+        self.revision = record_rev;
+        Ok(result)
     }
 
     /// Remove a registered symbol by name. Returns `true` if it existed.
     pub fn unregister_symbol(&mut self, name: &str) -> bool {
-        let Some(idx) = self.records.symbols.iter().position(|s| s.name.as_str() == name) else {
+        let Some((idx, record)) = self.records.symbols.iter().enumerate().find(|(_, s)| s.name.as_str() == name) else {
             return false;
         };
-        self.records.symbols.remove_shift(idx).drop_with(self.records.alloc);
-        self.revision = self.revision.saturating_add(1);
+        let Some(revision) = self.revision.checked_add(1) else { return false };
+        let old = with alloc = self.records.alloc { protocol::symbol_bytes(record) };
+        let Some(bytes) = self.record_bytes.checked_sub(old) else { return false };
+        let removed = self.records.symbols.remove_shift(idx);
+        removed.drop_with(self.records.alloc);
+        self.record_bytes = bytes;
+        self.revision = revision;
         true
     }
 
@@ -214,47 +253,69 @@ impl<'a> TermRegistry<'a> {
             });
         }
 
-        let existing_idx = self.records.entities
+        let existing = self.records.entities
             .iter()
-            .position(|e| e.id.kind == meta.id.kind && e.id.id.as_str() == meta.id.id.as_str());
+            .enumerate()
+            .find(|(_, e)| e.id.kind == meta.id.kind && e.id.id.as_str() == meta.id.id.as_str());
+        let existing_idx = existing.map(|(i, _)| i);
 
         if existing_idx.is_none() && self.records.entities.len() >= MAX_ENTITIES {
             return Err(ApiError::CapacityExceeded { kind: "entities", max: MAX_ENTITIES });
         }
 
-        self.revision = self.revision.saturating_add(1);
-        let mut stored = if alloc.same(self.records.alloc) {
+        let revision = self.next_revision()?;
+        let storage = self.records.alloc;
+        let stored = if alloc.same(storage) {
             LinearGuard::dismiss(meta)
         } else {
-            with alloc = self.records.alloc { meta.clone_in() }
+            with alloc = storage { meta.try_clone_in() }.map_err(ApiError::Allocation)?
         };
-        with alloc = self.records.alloc { normalize_attrs(&mut stored.attrs) }
-        stored.revision = self.revision;
-
-        let idx = match existing_idx {
+        let mut stored = LinearGuard::new(stored, |m| m.drop_with(storage));
+        with alloc = storage { normalize_attrs(&mut stored.attrs) }.map_err(ApiError::Allocation)?;
+        stored.revision = revision;
+        let old = existing.map_or(0, |(_, e)| protocol::entity_bytes(e));
+        let bytes = self.record_bytes.checked_sub(old).ok_or_else(|| ApiError::InvalidField {
+            field: "entities", reason: String::from_str("inconsistent entity byte count"),
+        })?.saturating_add(protocol::entity_bytes(&stored));
+        let count = self.entities().len().saturating_add(usize::from(existing_idx.is_none()));
+        validate_snapshot_size(revision, bytes, self.symbols().len(), count)?;
+        let missing = || ApiError::InvalidField {
+            field: "entities", reason: String::from_str("missing entity slot"),
+        };
+        let entities = &mut self.records.entities;
+        let result = match existing_idx {
             Some(idx) => {
-                replace_linear(&mut self.records.entities[idx], stored).drop_with(self.records.alloc);
-                idx
+                let slot = entities.get_mut_at(idx).ok_or_else(missing)?;
+                replace_linear(slot, LinearGuard::dismiss(stored)).drop_with(storage);
+                &*slot
             }
             None => {
-                let idx = self.records.entities.len();
-                with alloc = self.records.alloc { self.records.entities.push(stored) }
-                idx
+                with alloc = storage { entities.try_reserve(1) }.map_err(ApiError::Allocation)?;
+                with alloc = storage { entities.push(LinearGuard::dismiss(stored)) }
+                entities.last().ok_or_else(missing)?
             }
         };
-        Ok(&self.records.entities[idx])
+        self.record_bytes = bytes;
+        self.revision = revision;
+        Ok(result)
     }
 
     /// Remove a bound entity by `(kind, id)`. Returns `true` if it existed.
     pub fn unbind_entity(&mut self, kind: EntityKind, id: &str) -> bool {
-        let Some(idx) = self.records.entities
+        let Some((idx, record)) = self.records.entities
             .iter()
-            .position(|e| e.id.kind == kind && e.id.id.as_str() == id)
+            .enumerate()
+            .find(|(_, e)| e.id.kind == kind && e.id.id.as_str() == id)
         else {
             return false;
         };
-        self.records.entities.remove_shift(idx).drop_with(self.records.alloc);
-        self.revision = self.revision.saturating_add(1);
+        let Some(revision) = self.revision.checked_add(1) else { return false };
+        let old = with alloc = self.records.alloc { protocol::entity_bytes(record) };
+        let Some(bytes) = self.record_bytes.checked_sub(old) else { return false };
+        let removed = self.records.entities.remove_shift(idx);
+        removed.drop_with(self.records.alloc);
+        self.record_bytes = bytes;
+        self.revision = revision;
         true
     }
 
@@ -288,8 +349,36 @@ impl<'a> TermRegistry<'a> {
         with alloc = alloc { protocol::decode_snapshot(raw) }
     }
 
+    fn next_revision(&self) -> Result<u64, ApiError> using alloc: Alloc<'_> {
+        self.revision.checked_add(1).ok_or_else(|| ApiError::InvalidField {
+            field: "revision",
+            reason: String::from_str("registry revision exhausted"),
+        })
+    }
+
     /// Internal constructor used by `decode_snapshot` to preserve exact revisions after validation.
     pub(crate) fn from_validated_parts(
+        alloc: Alloc<'a>,
+        revision: u64,
+        #[blaze::consumes] symbols: Vec<SymbolRecord>,
+        #[blaze::consumes] entities: Vec<EntityMeta>,
+    ) -> Result<Self, ApiError> {
+        let mut reg = Self::from_parts(alloc, revision, symbols, entities);
+        with alloc = alloc {
+            let mut bytes = 0usize;
+            for record in reg.symbols() {
+                bytes = bytes.saturating_add(protocol::symbol_bytes(record));
+            }
+            for record in reg.entities() {
+                bytes = bytes.saturating_add(protocol::entity_bytes(record));
+            }
+            validate_snapshot_size(revision, bytes, reg.symbols().len(), reg.entities().len())?;
+            reg.record_bytes = bytes;
+        }
+        Ok(reg)
+    }
+
+    fn from_parts(
         alloc: Alloc<'a>,
         revision: u64,
         #[blaze::consumes] symbols: Vec<SymbolRecord>,
@@ -301,7 +390,7 @@ impl<'a> TermRegistry<'a> {
         }
         let release: for<'b> fn(RegistryRecords<'b>) = release;
         let records = LinearGuard::new(RegistryRecords { alloc, symbols, entities }, release);
-        Self { revision, records }
+        Self { revision, records, record_bytes: 0 }
     }
 
     fn lowest_unused_codepoint(&self) -> Option<u32> {
@@ -310,16 +399,16 @@ impl<'a> TermRegistry<'a> {
             if let Some(offset) = sym.codepoint.checked_sub(PUA_START) {
                 let idx = usize::try_from(offset).ok()?;
                 if idx < PUA_SPAN {
-                    used[idx / 64] |= 1u64 << (idx % 64);
+                    *used.get_mut(idx / 64)? |= 1u64 << (idx % 64);
                 }
             }
         }
         for (word_idx, &word) in used.iter().enumerate() {
             if word != u64::MAX {
                 let bit = word.trailing_ones();
-                let offset = word_idx * 64 + usize::try_from(bit).ok()?;
+                let offset = word_idx.checked_mul(64)?.checked_add(usize::try_from(bit).ok()?)?;
                 if offset < PUA_SPAN {
-                    return u32::try_from(offset).ok().map(|o| PUA_START + o);
+                    return PUA_START.checked_add(u32::try_from(offset).ok()?);
                 }
             }
         }
@@ -327,22 +416,55 @@ impl<'a> TermRegistry<'a> {
     }
 }
 
-/// Sort only indices. Visit equal keys newest first so the last value wins.
-pub(crate) fn normalize_attrs(attrs: &mut Vec<(String, String)>) using alloc: Alloc<'_> {
-    if attrs.windows(2).all(|w| w[0].0 < w[1].0) {
-        return;
+// Each live record reserves one future deletion. Removing a record always
+// frees more space than the possible extra decimal digit of the revision.
+fn validate_snapshot_size(
+    revision: u64,
+    bytes: usize,
+    symbols: usize,
+    entities: usize,
+) -> Result<(), ApiError> using alloc: Alloc<'_> {
+    let live = symbols.checked_add(entities).and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| ApiError::InvalidField {
+            field: "revision",
+            reason: String::from_str("live record count exceeds revision range"),
+        })?;
+    if revision.checked_add(live).is_none() {
+        return Err(ApiError::InvalidField {
+            field: "revision",
+            reason: String::from_str("insufficient revisions to remove all records"),
+        });
     }
-    let mut order = Vec::with_capacity(attrs.len());
-    order.extend_from_iter(0..attrs.len());
-    order.sort_unstable_by(|&a, &b| attrs[a].0.cmp(&attrs[b].0).then_with(|| b.cmp(&a)));
-    let mut input = replace_linear(attrs, Vec::with_capacity(order.len()));
-    for &i in order.iter() {
-        if attrs.last().is_none_or(|last| last.0 != input[i].0) {
-            attrs.push(replace_linear(&mut input[i], (String::new(), String::new())));
+    let commas = symbols.saturating_sub(1).saturating_add(entities.saturating_sub(1));
+    let len = bytes.saturating_add(commas).saturating_add(protocol::snapshot_envelope(revision));
+    if len > crate::MAX_MESSAGE_BYTES {
+        return Err(ApiError::TooLarge { len, max: crate::MAX_MESSAGE_BYTES });
+    }
+    Ok(())
+}
+
+/// Sort references. Visit equal keys newest first so the last value wins.
+fn normalize_attrs(attrs: &mut Vec<(String, String)>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    if attrs.iter().zip(attrs.iter().skip(1)).all(|(a, b)| a.0 < b.0) {
+        return Ok(());
+    }
+    // Reserve before moving pairs, then drop the references before their backing buffer.
+    let output = LinearGuard::new(Vec::try_with_capacity(attrs.len())?, |v| v.drop_with_alloc_elems(alloc));
+    let order = Vec::try_with_capacity(attrs.len())?;
+    let mut input = LinearGuard::new(replace_linear(attrs, LinearGuard::dismiss(output)), |v| {
+        v.drop_with_alloc_elems(alloc)
+    });
+    let mut order = LinearGuard::new(order, |v| v.drop_with(alloc));
+    for entry in input.iter_mut().enumerate() {
+        order.push(entry);
+    }
+    order.sort_unstable_by(|(i, a), (j, b)| a.0.cmp(&b.0).then_with(|| j.cmp(i)));
+    for (_, pair) in order.iter_mut() {
+        if attrs.last().map_or(true, |last| last.0 != pair.0) {
+            attrs.push(replace_linear(*pair, (String::new(), String::new())));
         }
     }
-    input.drop_with_alloc_elems(alloc);
-    order.free();
+    Ok(())
 }
 
 pub(crate) fn validate_symbol_source(
@@ -391,12 +513,6 @@ pub(crate) fn validate_standard_base64(
     field: &'static str,
 ) -> Result<(), ApiError> using alloc: Alloc<'_> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Err(ApiError::InvalidBase64 {
-            field,
-            reason: String::from_str("base64 payload must not be empty"),
-        });
-    }
     if bytes.len() % 4 != 0 {
         return Err(ApiError::InvalidBase64 {
             field,
@@ -404,26 +520,31 @@ pub(crate) fn validate_standard_base64(
         });
     }
 
-    let prefix_len = bytes.len() - 4;
+    let [prefix @ .., a, b, c, d] = bytes else {
+        return Err(ApiError::InvalidBase64 {
+            field,
+            reason: String::from_str("base64 payload must not be empty"),
+        });
+    };
+    let tail = [*a, *b, *c, *d];
     let mut scratch = [0u8; 48];
     let mut offset = 0usize;
-    while offset < prefix_len {
-        let end = (offset + 64).min(prefix_len);
-        if let Err(err) = blaze_base64::STANDARD_NO_PAD.decode_into(&bytes[offset..end], &mut scratch)
+    for chunk in prefix.chunks(64) {
+        if let Err(err) = blaze_base64::STANDARD_NO_PAD.decode_into(chunk, &mut scratch)
         {
             return Err(ApiError::InvalidBase64 {
                 field,
                 reason: formatted(format_args!("{err} (chunk offset {offset})")),
             });
         }
-        offset = end;
+        offset = offset.saturating_add(chunk.len());
     }
 
     let mut tail_scratch = [0u8; 3];
-    if let Err(err) = blaze_base64::STANDARD.decode_into(&bytes[prefix_len..], &mut tail_scratch) {
+    if let Err(err) = blaze_base64::STANDARD.decode_into(&tail, &mut tail_scratch) {
         return Err(ApiError::InvalidBase64 {
             field,
-            reason: formatted(format_args!("{err} (at tail offset {prefix_len})")),
+            reason: formatted(format_args!("{err} (at tail offset {offset})")),
         });
     }
     Ok(())
@@ -436,43 +557,28 @@ pub(crate) fn resolve_entity_id(
     dev: Option<u64>,
     ino: Option<u64>,
 ) -> Result<EntityId, ApiError> using alloc: Alloc<'_> {
-    match (id, dev, ino) {
-        (Some(raw_id), Some(d), Some(i)) if kind == EntityKind::File => {
-            if raw_id.is_empty() {
+    if dev.is_some() || ino.is_some() {
+        if let (EntityKind::File, Some(d), Some(i)) = (kind, dev, ino) {
+            let mut buf = [0; 48];
+            let expected = format_u64_pair(d, i, &mut buf).ok_or_else(|| ApiError::InvalidField {
+                field: "id", reason: String::from_str("cannot format dev:ino"),
+            })?;
+            if id.map_or(false, |raw| raw != expected) {
                 return Err(ApiError::InvalidField {
                     field: "id",
-                    reason: String::from_str("entity id must not be empty"),
+                    reason: String::from_str("provided id does not match dev:ino"),
                 });
             }
-            let expected = EntityId::file(d, i);
-            if expected.id.as_str() != raw_id {
-                expected.drop_with(alloc);
-                return Err(ApiError::InvalidField {
-                    field: "id",
-                    reason: String::from_str("provided `id` does not match `dev:ino`"),
-                });
-            }
-            Ok(expected)
+            return Ok(EntityId { kind, id: String::try_from_str(expected).map_err(ApiError::Allocation)? });
         }
-        (Some(raw_id), _, _) => {
-            if raw_id.is_empty() {
-                return Err(ApiError::InvalidField {
-                    field: "id",
-                    reason: String::from_str("entity id must not be empty"),
-                });
-            }
-            Ok(EntityId::new(kind, raw_id))
-        }
-        (None, Some(d), Some(i)) if kind == EntityKind::File => Ok(EntityId::file(d, i)),
-        (None, Some(_), None) | (None, None, Some(_)) if kind == EntityKind::File => {
-            Err(ApiError::InvalidField {
-                field: "dev",
-                reason: String::from_str("file entity requires both `dev` and `ino`"),
-            })
-        }
-        _ => Err(ApiError::InvalidField {
-            field: "id",
-            reason: String::from_str("missing `id` (or `dev` + `ino` for `file` entities)"),
-        }),
+        return Err(ApiError::InvalidField {
+            field: "dev",
+            reason: String::from_str("dev and ino must occur together on file entities"),
+        });
     }
+    let raw = id.filter(|s| !s.is_empty()).ok_or_else(|| ApiError::InvalidField {
+        field: "id",
+        reason: String::from_str("missing or empty id"),
+    })?;
+    Ok(EntityId { kind, id: String::try_from_str(raw).map_err(ApiError::Allocation)? })
 }

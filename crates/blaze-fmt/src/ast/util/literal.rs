@@ -2,13 +2,13 @@
 
 //! Code related to parsing literals.
 
-use core::fmt::Write as _;
 use core::{ascii, fmt, str};
 
 use crate::ast::ByteSymbol;
 use crate::span::{Span, Symbol, kw};
 use syntax::unescape::{
-    MixedUnit, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char, unescape_str,
+    EscapeError, MixedUnit, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char,
+    unescape_str,
 };
 use blaze_trace::debug;
 
@@ -34,11 +34,11 @@ pub fn escape_string_symbol(symbol: Symbol) -> Symbol {
     };
 
     // At this point we know that we need to escape something in `suffix`
+    // Every byte preceding the first escape is printable ASCII.
     let (prefix, suffix) = s.split_at(position);
 
-    // We set the capacity to the original size + 1, because the resulting string will be at least
-    // one character larger than the original, because of escaping.
-    let mut escaped = String::with_capacity(s.len() + 1);
+    // Bound the initial reservation even for large literals.
+    let mut escaped = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
     escaped.push_str(prefix);
 
     // Don't use escape_default() here, because using it is slower than escaping manually.
@@ -51,7 +51,7 @@ pub fn escape_string_symbol(symbol: Symbol) -> Symbol {
             '\'' => escaped.push_str("\\'"),
             '\"' => escaped.push_str("\\\""),
             '\x20'..='\x7e' => escaped.push(c),
-            c => write!(escaped, "\\u{{{:x}}}", c as u32).unwrap(),
+            c => escaped.extend(c.escape_unicode()),
         }
     }
     Symbol::intern(&escaped)
@@ -71,11 +71,13 @@ pub fn escape_byte_str_symbol(bytes: &[u8]) -> Symbol {
 
 #[derive(Debug)]
 pub enum LitError {
+    InvalidBool(Symbol),
+    InvalidEscape(EscapeError),
     InvalidSuffix(Symbol),
     InvalidIntSuffix(Symbol),
     InvalidFloatSuffix(Symbol),
     NonDecimalFloat(u32), // u32 is the base
-    IntTooLarge(u32),     // u32 is the base
+    InvalidInteger { base: u32, source: core::num::ParseIntError },
 }
 
 impl LitKind {
@@ -86,29 +88,35 @@ impl LitKind {
             symbol,
             suffix,
         } = lit;
-        if let Some(suffix) = suffix
-            && !kind.may_have_suffix()
-        {
-            return Err(LitError::InvalidSuffix(suffix));
+        if !kind.may_have_suffix() {
+            if let Some(suffix) = suffix {
+                return Err(LitError::InvalidSuffix(suffix));
+            }
         }
 
-        // For byte/char/string literals, chars and escapes have already been
-        // checked in the lexer (in `cook_lexer_literal`). So we can assume all
-        // chars and escapes are valid here.
+        // Token literals can also be constructed directly, without lexer validation.
+        let mut validity = Ok(());
+        let mut report = |err: EscapeError| {
+            if err.is_fatal() && validity.is_ok() {
+                validity = Err(LitError::InvalidEscape(err));
+            }
+        };
         Ok(match kind {
             token::Bool => {
-                assert!(symbol.is_bool_lit());
+                if !symbol.is_bool_lit() {
+                    return Err(LitError::InvalidBool(symbol));
+                }
                 LitKind::Bool(symbol == kw::True)
             }
             token::Byte => {
                 return unescape_byte(symbol.as_str())
                     .map(LitKind::Byte)
-                    .map_err(|_| panic!("failed to unescape byte literal"));
+                    .map_err(LitError::InvalidEscape);
             }
             token::Char => {
                 return unescape_char(symbol.as_str())
                     .map(LitKind::Char)
-                    .map_err(|_| panic!("failed to unescape char literal"));
+                    .map_err(LitError::InvalidEscape);
             }
 
             // There are some valid suffixes for integer and float literals,
@@ -124,8 +132,8 @@ impl LitKind {
                 let s = symbol.as_str();
                 // Vanilla strings are so common we optimize for the common case where no chars
                 // requiring special behaviour are present.
-                let symbol = if s.contains('\\') {
-                    let mut buf = String::with_capacity(s.len());
+                let symbol = if s.contains(['\\', '\r', '"']) {
+                    let mut buf = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
                     // Force-inlining here is aggressive but the closure is
                     // called on every char in the string, so it can be hot in
                     // programs with many long strings containing escapes.
@@ -134,11 +142,10 @@ impl LitKind {
                         #[inline(always)]
                         |_, res| match res {
                             Ok(c) => buf.push(c),
-                            Err(err) => {
-                                assert!(!err.is_fatal(), "failed to unescape string literal")
-                            }
+                            Err(err) => report(err),
                         },
                     );
+                    validity?;
                     Symbol::intern(&buf)
                 } else {
                     symbol
@@ -151,32 +158,33 @@ impl LitKind {
             }
             token::ByteStr => {
                 let s = symbol.as_str();
-                let mut buf = Vec::with_capacity(s.len());
+                let mut buf = Vec::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
                 unescape_byte_str(s, |_, res| match res {
                     Ok(b) => buf.push(b),
-                    Err(err) => {
-                        assert!(!err.is_fatal(), "failed to unescape string literal")
-                    }
+                    Err(err) => report(err),
                 });
+                validity?;
                 LitKind::ByteStr(ByteSymbol::intern(&buf), StrStyle::Cooked)
             }
             token::ByteStrRaw(n) => {
                 // Raw byte strings have no escapes so no work is needed here.
-                let buf = symbol.as_str().to_owned().into_bytes();
-                LitKind::ByteStr(ByteSymbol::intern(&buf), StrStyle::Raw(n))
+                let bytes = symbol.as_str().as_bytes();
+                if !bytes.is_ascii() {
+                    return Err(LitError::InvalidEscape(EscapeError::NonAsciiCharInByte));
+                }
+                LitKind::ByteStr(ByteSymbol::intern(bytes), StrStyle::Raw(n))
             }
             token::CStr => {
                 let s = symbol.as_str();
-                let mut buf = Vec::with_capacity(s.len());
+                let mut buf = Vec::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
                 unescape_c_str(s, |_span, res| match res {
                     Ok(MixedUnit::Char(c)) => {
                         buf.extend_from_slice(c.get().encode_utf8(&mut [0; 4]).as_bytes())
                     }
                     Ok(MixedUnit::HighByte(b)) => buf.push(b.get()),
-                    Err(err) => {
-                        assert!(!err.is_fatal(), "failed to unescape C string literal")
-                    }
+                    Err(err) => report(err),
                 });
+                validity?;
                 buf.push(0);
                 LitKind::CStr(ByteSymbol::intern(&buf), StrStyle::Cooked)
             }
@@ -184,6 +192,9 @@ impl LitKind {
                 // Raw strings have no escapes so we can convert the symbol
                 // directly to a `Arc<u8>` after appending the terminating NUL
                 // char.
+                if symbol.as_str().contains('\0') {
+                    return Err(LitError::InvalidEscape(EscapeError::NulInCStr));
+                }
                 let mut buf = symbol.as_str().to_owned().into_bytes();
                 buf.push(0);
                 LitKind::CStr(ByteSymbol::intern(&buf), StrStyle::Raw(n))
@@ -206,18 +217,26 @@ impl fmt::Display for LitKind {
             LitKind::ByteStr(ref byte_sym, StrStyle::Cooked) => {
                 write!(f, "b\"{}\"", escape_byte_str_symbol(byte_sym.as_byte_str()))?
             }
-            LitKind::ByteStr(ref byte_sym, StrStyle::Raw(n)) => {
-                // Unwrap because raw byte string literals can only contain ASCII.
-                let symbol = str::from_utf8(byte_sym.as_byte_str()).unwrap();
-                token::write_raw_string(f, "b", n, symbol)?;
+            LitKind::ByteStr(ref bytes, StrStyle::Raw(n)) => {
+                let content = bytes.as_byte_str();
+                if let Ok(text) = str::from_utf8(content) {
+                    if text.is_ascii() {
+                        return token::write_raw_string(f, "b", n, text);
+                    }
+                }
+                write!(f, "b\"{}\"", escape_byte_str_symbol(content))?;
             }
-            LitKind::CStr(ref bytes, StrStyle::Cooked) => {
-                write!(f, "c\"{}\"", escape_byte_str_symbol(bytes.as_byte_str()))?
-            }
-            LitKind::CStr(ref bytes, StrStyle::Raw(n)) => {
-                // This can only be valid UTF-8.
-                let symbol = str::from_utf8(bytes.as_byte_str()).unwrap();
-                token::write_raw_string(f, "c", n, symbol)?;
+            LitKind::CStr(ref bytes, style) => {
+                // Public AST constructors can also supply just the payload. Never
+                // print the implicit terminator or return a non-writer fmt::Error.
+                let bytes = bytes.as_byte_str();
+                let content = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+                if let StrStyle::Raw(n) = style {
+                    if let Ok(text) = str::from_utf8(content) {
+                        return token::write_raw_string(f, "c", n, text);
+                    }
+                }
+                write!(f, "c\"{}\"", escape_byte_str_symbol(content))?;
             }
             LitKind::Int(n, ty) => {
                 write!(f, "{n}")?;
@@ -325,11 +344,14 @@ fn integer_lit(symbol: Symbol, suffix: Option<Symbol>) -> Result<LitKind, LitErr
     let symbol = strip_underscores(symbol);
     let s = symbol.as_str();
 
-    let base = match s.as_bytes() {
-        [b'0', b'x', ..] => 16,
-        [b'0', b'o', ..] => 8,
-        [b'0', b'b', ..] => 2,
-        _ => 10,
+    let (base, digits) = if let Some(digits) = s.strip_prefix("0x") {
+        (16, digits)
+    } else if let Some(digits) = s.strip_prefix("0o") {
+        (8, digits)
+    } else if let Some(digits) = s.strip_prefix("0b") {
+        (2, digits)
+    } else {
+        (10, s)
     };
 
     let ty = match suffix {
@@ -344,8 +366,7 @@ fn integer_lit(symbol: Symbol, suffix: Option<Symbol>) -> Result<LitKind, LitErr
         None => ast::LitIntType::Unsuffixed,
     };
 
-    let s = &s[if base != 10 { 2 } else { 0 }..];
-    u128::from_str_radix(s, base)
+    u128::from_str_radix(digits, base)
         .map(|i| LitKind::Int(i.into(), ty))
-        .map_err(|_| LitError::IntTooLarge(base))
+        .map_err(|source| LitError::InvalidInteger { base, source })
 }

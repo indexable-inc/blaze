@@ -15,11 +15,11 @@
 //! message to it: a `Bind` must name a statement it parsed whose description was the one
 //! expected.
 
-use std::format;
-use std::string::{String, ToString};
-use std::vec::Vec;
-
 use alloc::alloc::Global;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use blaze_int::Int;
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sim::{Broke, Tape};
 
@@ -45,12 +45,8 @@ const ROUNDS_MOST: usize = 10_000;
 const STATEMENTS_MOST: usize = 6;
 const EXECUTIONS_MOST: usize = 3;
 
-macro_rules! oracle {
-    ($($arg:tt)*) => { return Err(Broke::Oracle(format!($($arg)*))) };
-}
-
-macro_rules! harness {
-    ($($arg:tt)*) => { return Err(Broke::Harness(format!($($arg)*))) };
+fn oracle<T>(message: String) -> Result<T, Broke> {
+    Err(Broke::Oracle(message))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -83,20 +79,6 @@ enum Describe {
     WrongReturns,
     /// An `ErrorResponse` in place of `ParseComplete`: the statement is not parsed.
     Error,
-}
-
-impl Describe {
-    /// The error a prepare described so fails with.
-    fn mismatch(self) -> Option<&'static str> {
-        Some(match self {
-            Describe::WrongParam(_) => "ParamType",
-            Describe::WrongColumnType(_) => "ColumnType",
-            Describe::WrongName(_) => "ColumnName",
-            Describe::WrongCount => "ColumnCount",
-            Describe::WrongReturns => "Returns",
-            Describe::Right | Describe::Error => return None,
-        })
-    }
 }
 
 /// How the server's answer to one round reaches the client.
@@ -290,11 +272,11 @@ fn other_oid(oid: u32) -> u32 {
 }
 
 fn statement_id(k: usize) -> StatementId {
-    StatementId(k as u64)
+    StatementId(k.widen_to::<u64>())
 }
 
 fn query_id(k: usize, j: usize) -> QueryId {
-    QueryId((k * 16 + j) as u64)
+    QueryId((k * 16 + j).widen_to::<u64>())
 }
 
 /// A round of the plan: a statement's prepare, or its `j`th query.
@@ -360,8 +342,8 @@ fn statement_of(name: &[u8]) -> Result<usize, String> {
         .strip_prefix(b"blaze_")
         .ok_or_else(|| format!("a statement named {:?}", String::from_utf8_lossy(name)))?;
     let text =
-        core::str::from_utf8(digits).map_err(|_| "a statement name not UTF-8".to_string())?;
-    text.parse().map_err(|_| format!("a statement named blaze_{text}"))
+        core::str::from_utf8(digits).map_err(|e| format!("a statement name not UTF-8: {e}"))?;
+    text.parse().map_err(|e| format!("a statement named blaze_{text}: {e}"))
 }
 
 impl<'p> Peer<'p> {
@@ -407,20 +389,20 @@ impl<'p> Peer<'p> {
 
     fn on_message(&mut self, tag: u8, body: &[u8]) -> Result<(), Broke> {
         let bad =
-            |why: String| Broke::Oracle(format!("the client's {:?} message: {why}", tag as char));
+            |why: String| Broke::Oracle(format!("the client's {:?} message: {why}", char::from(tag)));
         let mut reader = Body(body);
         match (&self.stage, tag) {
             (PeerStage::Startup, 0) => {
                 let protocol = reader.i32().map_err(bad)?;
                 if protocol != 3 << 16 {
-                    oracle!("the startup message asks for protocol {protocol:#x}");
+                    return oracle(format!("the startup message asks for protocol {protocol:#x}"));
                 }
                 let want: &[u8] = b"user\0app\0database\0db\0client_encoding\0UTF8\0\0";
                 if reader.0 != want {
-                    oracle!(
+                    return oracle(format!(
                         "the startup message's parameters are {:?}",
                         String::from_utf8_lossy(reader.0)
-                    );
+                    ));
                 }
                 match self.plan.auth {
                     AuthPlan::Trust => {
@@ -447,7 +429,7 @@ impl<'p> Peer<'p> {
                 let password = reader.cstr().map_err(bad)?;
                 reader.end().map_err(bad)?;
                 if password != PASSWORD.as_bytes() {
-                    oracle!("the client sent the password {:?}", String::from_utf8_lossy(password));
+                    return oracle("the client sent the wrong password".to_string());
                 }
                 authentication(&mut self.out, 0, &[]);
                 startup_done(&mut self.out);
@@ -456,13 +438,16 @@ impl<'p> Peer<'p> {
             (PeerStage::SaslInitial, b'p') => {
                 let mechanism = reader.cstr().map_err(bad)?;
                 if mechanism != b"SCRAM-SHA-256" {
-                    oracle!("the client chose {:?}", String::from_utf8_lossy(mechanism));
+                    return oracle(format!(
+                        "the client chose {:?}",
+                        String::from_utf8_lossy(mechanism)
+                    ));
                 }
                 let len = reader.i32().map_err(bad)?;
                 let first = reader.take(usize::try_from(len).unwrap_or(usize::MAX)).map_err(bad)?;
                 reader.end().map_err(bad)?;
                 let AuthPlan::Scram { iterations, .. } = self.plan.auth else {
-                    harness!("SASL without a SCRAM plan");
+                    return Err(Broke::Harness("SASL without a SCRAM plan".to_string()));
                 };
                 let server =
                     ScramServer::new(first, b"a salt of the server's", iterations).map_err(bad)?;
@@ -477,7 +462,18 @@ impl<'p> Peer<'p> {
                 self.stage = PeerStage::Ready;
             }
             (PeerStage::Ready, _) => self.on_round(tag, reader).map_err(bad)?,
-            _ => oracle!("the client sent {:?} where the server did not expect it", tag as char),
+            (
+                PeerStage::Startup
+                | PeerStage::Password
+                | PeerStage::SaslInitial
+                | PeerStage::SaslResponse(_),
+                _,
+            ) => {
+                return oracle(format!(
+                    "the client sent {:?} where the server did not expect it",
+                    char::from(tag)
+                ));
+            }
         }
         Ok(())
     }
@@ -575,7 +571,7 @@ impl<'p> Peer<'p> {
                     other => return Err(format!("a Sync of a round not sent whole ({other:?})")),
                 }
             }
-            (reading, _) => return Err(format!("{:?} while reading {reading:?}", tag as char)),
+            (reading, _) => return Err(format!("{:?} while reading {reading:?}", char::from(tag))),
         }
         Ok(())
     }
@@ -595,12 +591,15 @@ impl<'p> Peer<'p> {
             report(out, b'E', "ERROR", "42P01", "relation does not exist");
         } else {
             message(out, b'1', &[]);
-            let mut oids: Vec<u32> = planned.params.iter().map(|param| param.oid()).collect();
-            if let Describe::WrongParam(at) = planned.describe
-                && let Some(oid) = oids.get_mut(at)
-            {
-                *oid = other_oid(*oid);
-            }
+            let oids: Vec<u32> = planned
+                .params
+                .iter()
+                .enumerate()
+                .map(|(at, param)| {
+                    let oid = param.oid();
+                    if planned.describe == Describe::WrongParam(at) { other_oid(oid) } else { oid }
+                })
+                .collect();
             parameter_description(out, &oids);
             match &planned.columns {
                 Some(columns) => {
@@ -620,7 +619,10 @@ impl<'p> Peer<'p> {
                             }
                         }
                         Describe::WrongCount => described.push(("extra".to_string(), codec::INT8)),
-                        _ => {}
+                        Describe::Right
+                        | Describe::WrongParam(_)
+                        | Describe::WrongReturns
+                        | Describe::Error => {}
                     }
                     let described: Vec<(&str, u32)> =
                         described.iter().map(|(n, o)| (n.as_str(), *o)).collect();
@@ -654,7 +656,7 @@ impl<'p> Peer<'p> {
         message(out, b'2', &[]);
         let rows: &[Vec<Owned>] = match execution.answer {
             Answer::ErrorAt(at) => execution.rows.get(..at).unwrap_or(&execution.rows),
-            _ => &execution.rows,
+            Answer::Rows | Answer::CommitFails => &execution.rows,
         };
         for row in rows {
             data_row(out, row);
@@ -701,9 +703,14 @@ fn check_bind(reader: &mut Body<'_>, params: &[ParamType], values: &[Value]) -> 
     }
     for (index, (param, value)) in params.iter().zip(values).enumerate() {
         let len = reader.i32()?;
-        let body = if len < 0 { None } else { Some(reader.take(len as usize)?) };
+        let body = if len == -1 {
+            None
+        } else {
+            let len = usize::try_from(len).map_err(|_| format!("invalid bind length {len}"))?;
+            Some(reader.take(len)?)
+        };
         let decoded = match (*param, value, body) {
-            (_, Value::Of(Owned::Null), None) => continue,
+            (ParamType::Scalar(_) | ParamType::Array(_), Value::Of(Owned::Null), None) => continue,
             (ParamType::Scalar(storage), Value::Of(want), Some(body)) => {
                 codec::decode(storage, Some(body)).map(|got| Owned::of(got) == *want)
             }
@@ -716,7 +723,11 @@ fn check_bind(reader: &mut Body<'_>, params: &[ParamType], values: &[Value]) -> 
                         && got.iter().zip(items).all(|(got, want)| got.as_ref() == Some(want))
                 })
             }
-            _ => Ok(false),
+            (ParamType::Scalar(_), Value::Array(_), Some(_))
+            | (ParamType::Array(_), Value::Of(_), Some(_))
+            | (ParamType::Scalar(_) | ParamType::Array(_), Value::Of(_) | Value::Array(_), None) => {
+                Ok(false)
+            }
         };
         if decoded != Ok(true) {
             return Err(format!("parameter {index} is not {value:?}: {decoded:?}"));
@@ -767,18 +778,23 @@ fn planned_end(plan: &Plan, round: RoundOf) -> Option<(End, usize)> {
     match round {
         RoundOf::Prepare(k) => {
             let planned = plan.statements.get(k)?;
-            Some(match (planned.describe, planned.describe.mismatch()) {
-                (_, Some(name)) => (End::Mismatch(name), 0),
-                (Describe::Error, None) => (End::Server("42P01".to_string()), 0),
-                _ => (End::Prepared, 0),
-            })
+            let end = match planned.describe {
+                Describe::Right => End::Prepared,
+                Describe::Error => End::Server("42P01".to_string()),
+                Describe::WrongParam(_) => End::Mismatch("ParamType"),
+                Describe::WrongColumnType(_) => End::Mismatch("ColumnType"),
+                Describe::WrongName(_) => End::Mismatch("ColumnName"),
+                Describe::WrongCount => End::Mismatch("ColumnCount"),
+                Describe::WrongReturns => End::Mismatch("Returns"),
+            };
+            Some((end, 0))
         }
         RoundOf::Query(k, j) => {
             let planned = plan.statements.get(k)?;
             let execution = planned.executions.get(j)?;
             let all = execution.rows.len();
             let changed = match planned.columns {
-                Some(_) => all as u64,
+                Some(_) => all.widen_to::<u64>(),
                 None => u64::from(execution.count),
             };
             Some(match execution.answer {
@@ -857,24 +873,26 @@ impl<'p> Run<'p> {
     fn issued(&mut self, round: RoundOf) -> Result<&mut Issued, Broke> {
         match self.seen.issued.iter_mut().find(|it| it.round == round) {
             Some(issued) => Ok(issued),
-            None => oracle!("an event of {round:?}, which was not asked"),
+            None => oracle(format!("an event of {round:?}, which was not asked")),
         }
     }
 
     fn end(&mut self, round: RoundOf, end: End) -> Result<(), Broke> {
         let issued = self.issued(round)?;
         if let Some(first) = &issued.end {
-            oracle!("{round:?} ended twice: {first:?}, then {end:?}");
+            return oracle(format!("{round:?} ended twice: {first:?}, then {end:?}"));
         }
         issued.end = Some(end);
         Ok(())
     }
 
     fn query_round(&self, id: QueryId) -> Result<RoundOf, Broke> {
-        let k = (id.0 / 16) as usize;
-        let j = (id.0 % 16) as usize;
+        let Ok(index) = usize::try_from(id.0) else {
+            return oracle(format!("an event of {id}, which was not asked"));
+        };
+        let (k, j) = (index / 16, index % 16);
         if k >= self.plan.statements.len() {
-            oracle!("an event of {id}, which was not asked");
+            return oracle(format!("an event of {id}, which was not asked"));
         }
         Ok(RoundOf::Query(k, j))
     }
@@ -887,7 +905,7 @@ impl<'p> Run<'p> {
             let closed = self.seen.closed.clone();
             let Some(event) = self.connection.next_event() else { break };
             if let Some((why, _)) = &closed {
-                oracle!("{event:?} after the close ({why})");
+                return oracle(format!("{event:?} after the close ({why})"));
             }
             // What the event says, owned, so the connection's borrow ends here.
             enum Said {
@@ -909,7 +927,11 @@ impl<'p> Run<'p> {
                     for value in columns.iter() {
                         match value {
                             Ok(value) => values.push(Owned::of(value)),
-                            Err(error) => oracle!("a value of {id}'s row does not decode: {error}"),
+                            Err(error) => {
+                                return oracle(format!(
+                                    "a value of {id}'s row does not decode: {error}"
+                                ));
+                            }
                         }
                     }
                     Said::Row(id, values)
@@ -921,10 +943,16 @@ impl<'p> Run<'p> {
                     let allowed = match why {
                         Fatal::Deadline { .. } | Fatal::PeerClosed { .. } => true,
                         Fatal::StartupDeadline { .. } => !ready,
-                        _ => false,
+                        Fatal::Protocol(_)
+                        | Fatal::Auth(_)
+                        | Fatal::Server(_)
+                        | Fatal::Nul { .. }
+                        | Fatal::StartupTooLong { .. }
+                        | Fatal::NotDrained { .. }
+                        | Fatal::SentTooMuch { .. } => false,
                     };
                     if !allowed {
-                        oracle!("the connection closed with an honest server: {why}");
+                        return oracle(format!("the connection closed with an honest server: {why}"));
                     }
                     Said::Close(why.to_string())
                 }
@@ -932,14 +960,16 @@ impl<'p> Run<'p> {
             match said {
                 Said::Ready => {
                     if ready {
-                        oracle!("Ready twice");
+                        return oracle("Ready twice".to_string());
                     }
                     self.seen.ready = true;
                 }
                 Said::Prepared(statement, end) => {
-                    let k = statement.0 as usize;
+                    let Ok(k) = usize::try_from(statement.0) else {
+                        return oracle(format!("an invalid statement id {statement}"));
+                    };
                     let Some(asked) = self.asked.get_mut(k) else {
-                        oracle!("an outcome of {statement}, which was not prepared");
+                        return oracle(format!("an outcome of {statement}, which was not prepared"));
                     };
                     asked.outcome = Some(end == End::Prepared);
                     self.end(RoundOf::Prepare(k), end)?;
@@ -948,7 +978,7 @@ impl<'p> Run<'p> {
                     let round = self.query_round(id)?;
                     let issued = self.issued(round)?;
                     if issued.end.is_some() {
-                        oracle!("a row of {id} after it ended");
+                        return oracle(format!("a row of {id} after it ended"));
                     }
                     issued.rows.push(row);
                 }
@@ -963,7 +993,7 @@ impl<'p> Run<'p> {
         if self.seen.closed.is_some()
             && (self.connection.next_send().is_some() || self.connection.next_deadline().is_some())
         {
-            oracle!("the connection still sends or waits after its close");
+            return oracle("the connection still sends or waits after its close".to_string());
         }
         Ok(())
     }
@@ -972,12 +1002,12 @@ impl<'p> Run<'p> {
     fn deadlines_kept(&self) -> Result<(), Broke> {
         for issued in &self.seen.issued {
             if issued.end.is_none() && issued.deadline <= self.now {
-                oracle!(
+                return oracle(format!(
                     "{:?} outlived its deadline {} (now {})",
                     issued.round,
                     issued.deadline,
                     self.now
-                );
+                ));
             }
         }
         Ok(())
@@ -1050,7 +1080,7 @@ impl<'p> Run<'p> {
                 Some(ok) if planned.close && (!ok || asked.queries == planned.executions.len()) => {
                     asks.push(Ask::Close(k));
                 }
-                _ => {}
+                None | Some(_) => {}
             }
         }
         asks
@@ -1088,7 +1118,11 @@ impl<'p> Run<'p> {
                         rows: Vec::new(),
                         end: None,
                     }),
-                    Err(refused) => oracle!("the prepare of statement {k} was refused: {refused}"),
+                    Err(refused) => {
+                        return oracle(format!(
+                            "the prepare of statement {k} was refused: {refused}"
+                        ));
+                    }
                 }
             }
             Ask::Query(k) => {
@@ -1125,7 +1159,11 @@ impl<'p> Run<'p> {
                             end: None,
                         });
                     }
-                    Err(refused) => oracle!("{id} on a prepared statement was refused: {refused}"),
+                    Err(refused) => {
+                        return oracle(format!(
+                            "{id} on a prepared statement was refused: {refused}"
+                        ));
+                    }
                 }
             }
             Ask::Probe(k) => {
@@ -1133,7 +1171,7 @@ impl<'p> Run<'p> {
                 let asked = self.asked[k];
                 let want = match asked.outcome {
                     None => Refused::StatementPreparing { statement },
-                    _ => Refused::StatementFailed { statement },
+                    Some(_) => Refused::StatementFailed { statement },
                 };
                 if asked.outcome.is_none() {
                     self.asked[k].probed_preparing = true;
@@ -1142,16 +1180,16 @@ impl<'p> Run<'p> {
                 }
                 let got = self.connection.query(QueryId(u64::MAX), statement, &[], self.now + 1);
                 if got != Err(want) {
-                    oracle!(
+                    return oracle(format!(
                         "a query on statement {k} ({:?}) gave {got:?}, not {want:?}",
                         asked.outcome
-                    );
+                    ));
                 }
             }
             Ask::Close(k) => {
                 self.asked[k].closed = true;
                 if let Err(refused) = self.connection.close_statement(statement_id(k)) {
-                    oracle!("the close of statement {k} was refused: {refused}");
+                    return oracle(format!("the close of statement {k} was refused: {refused}"));
                 }
             }
         }
@@ -1180,7 +1218,7 @@ fn run(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
         password: PASSWORD,
         startup_deadline: plan.startup_deadline,
     };
-    let nonce: [u8; 18] = core::array::from_fn(|at| (at as u8).wrapping_mul(37));
+    let nonce: [u8; 18] = core::array::from_fn(|at| u8::try_from(at).unwrap().wrapping_mul(37));
     let mut connection = Connection::new(config, nonce, Global);
     if let Some(plant) = plant {
         connection.plant(plant);
@@ -1222,7 +1260,9 @@ fn run(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
     loop {
         rounds += 1;
         if rounds > ROUNDS_MOST {
-            harness!("the exchange did not settle in {ROUNDS_MOST} rounds");
+            return Err(Broke::Harness(format!(
+                "the exchange did not settle in {ROUNDS_MOST} rounds"
+            )));
         }
         let asked = match run.asks().first() {
             Some(&ask) => {
@@ -1251,7 +1291,7 @@ fn check_ends(run: &Run<'_>) -> Result<(), Broke> {
     for issued in &seen.issued {
         let round = issued.round;
         let Some(end) = &issued.end else {
-            oracle!("{round:?} never ended");
+            return oracle(format!("{round:?} never ended"));
         };
         let own = planned_rows(run.plan, round);
         let whole = run.peer.end_of(round).is_some_and(|at| at <= read);
@@ -1260,27 +1300,30 @@ fn check_ends(run: &Run<'_>) -> Result<(), Broke> {
             (true, Some((want, rows))) => {
                 let rows = (*rows).min(own.len());
                 if end != want || issued.rows[..] != own[..rows] {
-                    oracle!(
+                    return oracle(format!(
                         "{round:?} was answered whole: it ended {end:?} with {} rows {:?}, and the plan \
                          says {want:?} with its first {rows} rows",
                         issued.rows.len(),
                         issued.rows
-                    );
+                    ));
                 }
             }
-            _ => {
+            (false, Some(_)) | (_, None) => {
                 // Not answered whole: it failed, by the close, its deadline or its own answer's
                 // failure, with only a prefix of its own rows.
                 let own_failure = expected.as_ref().is_some_and(|(want, _)| {
                     want == end && !matches!(want, End::Done(_) | End::Prepared)
                 });
                 if !(matches!(end, End::Deadline | End::Closed) || own_failure) {
-                    oracle!("{round:?} was not answered whole and ended {end:?}");
+                    return oracle(format!("{round:?} was not answered whole and ended {end:?}"));
                 }
                 let prefix =
                     issued.rows.len() <= own.len() && issued.rows[..] == own[..issued.rows.len()];
                 if !prefix {
-                    oracle!("{round:?} got rows {:?}, not a prefix of its own", issued.rows);
+                    return oracle(format!(
+                        "{round:?} got rows {:?}, not a prefix of its own",
+                        issued.rows
+                    ));
                 }
             }
         }

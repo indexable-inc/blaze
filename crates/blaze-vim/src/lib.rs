@@ -17,9 +17,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod buffer;
 pub mod engine;
 pub mod objects;

@@ -48,7 +48,7 @@ use crate::graph::Sysroot;
 use crate::resolve::{CrateNames, NamesNote};
 use crate::task::{LowerNoteKind, Serial};
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 fn solve_one(text: &'static str) -> &'static CrateNames<'static> {
     let g = super::SyncFrame::leaked();

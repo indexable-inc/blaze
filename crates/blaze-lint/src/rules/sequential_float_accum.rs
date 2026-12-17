@@ -15,7 +15,7 @@
 use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::engine::K;
-use crate::rules::func_scan::{parse_let_binding_name, skip_let_type_to_eq};
+use crate::rules::func_scan::{is_for_loop_start, parse_let_binding_name, skip_let_type_to_eq};
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -25,14 +25,13 @@ pub(crate) const RULE: Module = Module {
     template: Template::SequentialFloatAccum,
     name: "sequential-float-accum",
     lint: "sequential_float_accum",
-    version: 2,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "sequential-float-accum",
         message: "sequential float accumulation serializes IEEE-754 left-to-right addition and \
-                  blocks SIMD/GPU tree reductions: use `gpu::worklist::reduce_tree` or \
-                  `bstd::par::reduce` with an explicit `NumericContract` \
-                  (`with numeric(reassociate)`; `#[allow(blaze::sequential_float_accum)]` to silence)",
+                  blocks SIMD/GPU tree reductions. Only if reassociation is permitted, consider \
+                  `gpu::worklist::reduce_tree` or `bstd::par::reduce` with a fixed grain.",
     }],
 };
 
@@ -42,6 +41,9 @@ const SEQUENTIAL_FLOAT_ACCUM: u8 = 0;
 const MAX_ACCS: usize = 32;
 /// Maximum tracked nested item (`fn`/`impl`/`trait`/`mod`) brace depths.
 const MAX_FN_DEPTH: usize = 32;
+/// Each identifier updates all live reductions. Bound the number of
+/// simultaneous analyses, retaining the outer loops on deeper input.
+const MAX_LOOP_DEPTH: usize = 64;
 /// Maximum deduplicated `+=` hit token indices tracked per unit.
 const MAX_REPORTED: usize = 64;
 
@@ -141,7 +143,7 @@ impl<'u> Stream<'u> {
     }
 
     fn start_loop(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize) {
-        if self.accs_len == 0 {
+        if self.accs_len == 0 || self.loops.len() >= MAX_LOOP_DEPTH {
             return;
         }
         let Some(open) = find_loop_body_open(view, i + 1) else { return };
@@ -170,8 +172,8 @@ impl<'u> Stream<'u> {
         while self.loops.last().is_some_and(|entry| i >= entry.close) {
             let Some(entry) = self.loops.pop() else { break };
             for reduction in &entry.reductions[..entry.len] {
-                if !reduction.invalid && let Some(hit) = reduction.hit
-                    && !self.reported.contains(hit)
+                let Some(hit) = reduction.hit.filter(|_| !reduction.invalid) else { continue };
+                if !self.reported.contains(hit)
                     && !is_locally_allowed(view, hit, "sequential_float_accum")
                 {
                     self.reported.push(hit);
@@ -183,7 +185,7 @@ impl<'u> Stream<'u> {
             return;
         }
         let Some(tok) = view.tok(i) else { return };
-        if tok.after_dot() || tok.after_colons() {
+        if tok.in_comptime() || tok.after_dot() || tok.after_colons() {
             return;
         }
         let nested = nested_item_end(view, i);
@@ -246,8 +248,8 @@ impl<'u> Stream<'u> {
             }
             K::P(b'{') => {
                 if self.pending_item && self.item_group == 0 {
-                    // Skip `const { ... }` inside `where const { ... }`.
-                    if i > 0 && view.is_ident(i - 1, "const") {
+                    // Signature clauses are not the function body.
+                    if i > 0 && matches!(view.ident(i - 1), Some("const" | "using")) {
                         self.block_depth += 1;
                     } else {
                         self.pending_item = false;
@@ -290,7 +292,7 @@ impl<'u> Stream<'u> {
                     self.pending_item = true;
                     self.item_group = 0;
                 }
-                "let" => {
+                "let" if !tok.in_comptime() => {
                     if let Some(name) = parse_let_binding_name(view, i) {
                         // A nested binding hides the outer accumulator only until
                         // the end of this block. A same-block rebinding replaces it.
@@ -316,16 +318,11 @@ impl<'u> Stream<'u> {
                         }
                     }
                 }
-                "for" if !tok.in_impl_hdr()
-                    && !view.punct(i + 1, b'<')
-                    && !view.is_ident(i + 1, "const") =>
-                {
-                    self.start_loop(view, sink, i);
-                }
-                "while" => self.start_loop(view, sink, i),
+                "for" if is_for_loop_start(view, i) => self.start_loop(view, sink, i),
+                "while" if !tok.in_comptime() => self.start_loop(view, sink, i),
                 _ => {}
             },
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 }
@@ -371,6 +368,30 @@ mod tests {
     }
 
     #[test]
+    fn comptime_reductions_do_not_mask_runtime_ones() {
+        let text = "fn f() { let mut x = 0.0; comptime { for n in ns { x += n; } }
+            for n in ns { x += n; } }";
+        assert_eq!(found(R, text, FILE), [("sequential-float-accum", "x +=")]);
+    }
+
+    #[test]
+    fn repeated_nested_loops_keep_the_outer_reduction_and_dyn_binding() {
+        use core::fmt::Write;
+        let mut text = blaze_own::FixedString::<16384>::new();
+        assert!(text.write_str("fn run(fs: &[&dyn Fn(u32)]) { let mut x = 0.0; ").is_ok());
+        for _ in 0..512 {
+            assert!(text.write_str("for f in fs { ").is_ok());
+        }
+        assert!(text.write_str("x += 1.0; n |> f;").is_ok());
+        for _ in 0..512 {
+            assert!(text.write_str("}").is_ok());
+        }
+        assert!(text.write_str("}").is_ok());
+        assert_eq!(found(R, text.as_str(), FILE), [("sequential-float-accum", "x +=")]);
+        assert_eq!(found(Rule::DynDispatchInHotLoop, text.as_str(), FILE), [("dyn-in-loop", "f")]);
+    }
+
+    #[test]
     fn flags_sequential_float_accumulators() {
         assert_eq!(
             found(R, "fn f() { let mut x = 0.0; { let mut x = 0; for n in ns { x+=n; } } for y in ys { x += y; } }", FILE),
@@ -406,7 +427,7 @@ mod tests {
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("IEEE-754"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("reduce_tree"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("NumericContract"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("reassociation is permitted"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -431,6 +452,8 @@ mod tests {
                 "fn outer(xs: &[f32]) { let mut acc = 0.0; fn inner(xs: &[u32]) { let mut acc = 0; for &x in xs { acc += x; } } inner(&[]); }",
                 // Comptime `for const` is unrolled.
                 "fn unroll() { let mut acc = 0.0; for const f in fields_of::<T>() { acc += 1.0; } }",
+                "fn unroll(x: T) { let mut acc = 0.0; inline for (name, value) in x { acc += value; } }",
+                "fn unroll() { let mut acc = 0.0; comptime for f in FIELDS { acc += 1.0; } }",
                 // Local allows on fn, let, loop, statement, and inner attr.
                 "#[allow(blaze::sequential_float_accum)]\nfn sum(xs: &[f32]) -> f32 { let mut acc = 0.0; for &x in xs { acc += x; } acc }",
                 "fn sum(xs: &[f32]) -> f32 { #[allow(blaze::sequential_float_accum)] let mut acc = 0.0; for &x in xs { acc += x; } acc }",

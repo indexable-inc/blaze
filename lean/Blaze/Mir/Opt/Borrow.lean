@@ -119,7 +119,11 @@ theorem indexAt_ptr {B : FnId → Local → Prop} {ids : List (Nat × FnId)} {p 
 theorem indexBy_ptr {B : FnId → Local → Prop} {ids : List (Nat × FnId)} {p : Pointer}
     (hp : PtrOk B ids p) (arr : Value) :
     ∀ (i : Value) (q : Pointer), indexBy p arr i = Outcome.ok q → PtrOk B ids q
-  | Value.int _ i, q, h => indexAt_ptr hp i.val.toNat arr q h
+  | Value.int ty i, q, h => by
+    cases ty <;>
+      first
+      | exact undefined_ne_ok h
+      | exact indexAt_ptr hp i.val.toNat arr q h
   | Value.unit, _, h => undefined_ne_ok h
   | Value.bool _, _, h => undefined_ne_ok h
   | Value.adt _ _, _, h => undefined_ne_ok h

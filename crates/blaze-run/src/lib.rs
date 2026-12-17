@@ -75,11 +75,33 @@ mod offer_tests;
 #[cfg(test)]
 mod serve_loop_tests;
 
+#[cfg(test)]
+mod test_support {
+    #[track_caller]
+    pub(super) fn must_ok<#[blaze::linear] T, E: core::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
+        match res {
+            Ok(value) => value,
+            Err(error) => panic!("{msg}: {error:?}"),
+        }
+    }
+
+    #[track_caller]
+    pub(super) fn must_some<#[blaze::linear] T>(res: Option<T>, msg: &str) -> T {
+        match res {
+            Some(value) => value,
+            None => panic!("{msg}"),
+        }
+    }
+}
+
 use core::fmt;
 
 use blaze_hex::Hex;
 
 use crate::guarded::GuardedVec;
+
+// Slot IDs and wire counts widen to usize. Slice lengths fit in u64.
+const _: () = assert!(usize::BITS >= 32 && usize::BITS <= 64);
 
 /// A function's slot: its index in the program's table of words, fixed for the run. Becomes
 /// `blaze_launch::Slot`.
@@ -88,7 +110,7 @@ pub struct SlotId(pub u32);
 
 impl SlotId {
     pub const fn index(self) -> usize {
-        self.0 as usize
+        blaze_own::blaze_int::idx(self.0)
     }
 }
 
@@ -255,9 +277,9 @@ pub enum Why {
 
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "function {} in slot {} has no code: ", Hex(&self.function.0[..8]), self.slot.0)?;
+        write!(f, "function {} in slot {} has no code: ", Hex(self.function.0.get(..8).ok_or(fmt::Error)?), self.slot.0)?;
         match self.why {
-            Why::Refused(findings) => write!(f, "refused; findings {}", Hex(&findings.0[..8])),
+            Why::Refused(findings) => write!(f, "refused; findings {}", Hex(findings.0.get(..8).ok_or(fmt::Error)?)),
             Why::Panicked => write!(f, "its compile panicked (rule 20: this function alone fails)"),
             Why::NotBuilt { what } => write!(f, "not built yet: {what}"),
             Why::Overran { bound } => {
@@ -266,7 +288,7 @@ impl fmt::Display for CompileError {
             Why::Unresolved { symbol } => write!(
                 f,
                 "its record calls symbol {}, which names no function of the program (rule 21: the record and the manifest disagree)",
-                Hex(&symbol.0[..8])
+                Hex(symbol.0.get(..8).ok_or(fmt::Error)?)
             ),
         }
     }

@@ -18,19 +18,10 @@
  *     `mblaze_std_shim.h` in any order
  */
 
-#if !defined(_WIN32)
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE 1
-#endif
-#endif
-
+#include "mblaze_sys_state.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "mblaze_sys_state.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -71,6 +62,8 @@ const char *mb_sys_err_str(MbSysErr err);
 size_t mb_sys_page_size(void);
 #endif
 void *mb_sys_vm_reserve(size_t bytes, MbSysErr *err_out);
+/* Operate on page-aligned ranges inside the reservation. The final partial
+ * page is included. Release takes the original base and reservation size. */
 bool mb_sys_vm_commit(void *ptr, size_t bytes, MbSysErr *err_out);
 bool mb_sys_vm_decommit(void *ptr, size_t bytes, MbSysErr *err_out);
 bool mb_sys_vm_protect_none(void *ptr, size_t bytes, MbSysErr *err_out);

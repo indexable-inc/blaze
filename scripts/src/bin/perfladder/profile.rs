@@ -1,20 +1,22 @@
 //! `.blaze/profile.txt` parser, `tools/orc/kpis.tab` ledger writer, and `blaze-tab` formatters.
 //!
-//! Zero `unsafe`, zero panics. Parsing and formatting are pure transforms; only
+//! Zero `unsafe`, zero panics. Only
 //! [`record_kpis_to_file`] performs atomic file I/O.
 
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
+    io::Read as _,
     path::Path,
-    process,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use blaze_own::Int;
 use blaze_script::json::{self, Value};
 
-use super::stats::{AbReport, AmdahlReport, ScalingReport, SelftestCase, finite_or};
+use super::check_format;
+use super::stats::{AbReport, AmdahlReport, ScalingReport, SelftestCase, finite_or, u64_to_f64};
 
 pub(super) const DEFAULT_KPIS_REL: &str = "tools/orc/kpis.tab";
 
@@ -86,7 +88,7 @@ pub(super) fn parse_profile_summary(
     logical_cores: u32,
 ) -> ProfileSummary {
     let mut phases: BTreeMap<String, f64> = BTreeMap::new();
-    let mut rss_mb = (measured_rss_bytes as f64) / (1024.0 * 1024.0);
+    let mut rss_mb = u64_to_f64(measured_rss_bytes) / (1024.0 * 1024.0);
     let mut bodies_max_single_ms = 0.0_f64;
     let mut bodies_lpt_tail_ratio = 0.0_f64;
     let mut fsyncs = 0_u64;
@@ -111,18 +113,13 @@ pub(super) fn parse_profile_summary(
                 {
                     continue;
                 }
-                if let Some((name_part, num_part)) = s.rsplit_once(' ')
-                    && let Ok(ns) = num_part.trim().parse::<u64>()
-                    && ns > 0
-                {
-                    let name = name_part.trim().replace(' ', "_");
-                    if !name.is_empty() {
-                        let ms = (ns as f64) / 1_000_000.0;
-                        let slot = phases.entry(name).or_insert(0.0);
-                        if ms > *slot {
-                            *slot = ms;
-                        }
-                    }
+                let Some((name, ns)) = s.rsplit_once(' ') else { continue };
+                let Ok(ns) = ns.trim().parse::<u64>() else { continue };
+                let name = name.trim().replace(' ', "_");
+                if ns > 0 && !name.is_empty() {
+                    let ms = u64_to_f64(ns) / 1_000_000.0;
+                    let slot = phases.entry(name).or_insert(0.0);
+                    *slot = slot.max(ms);
                 }
             }
         }
@@ -135,24 +132,18 @@ pub(super) fn parse_profile_summary(
         {
             for token in line.split_whitespace() {
                 let clean = token.trim_matches(|c: char| matches!(c, '(' | ')' | ','));
-                if let Some((k, v)) = clean.split_once('=') {
-                    if let Some(ms_str) = v.strip_suffix("ms")
-                        && let Ok(ms) = ms_str.parse::<f64>()
-                        && ms > 0.0
-                    {
-                        let slot = phases.entry(k.to_owned()).or_insert(0.0);
-                        if ms > *slot {
-                            *slot = ms;
-                        }
-                    } else if let Some(base) = k.strip_suffix("_ms")
-                        && let Ok(ms) = v.parse::<f64>()
-                        && ms > 0.0
-                    {
-                        let slot = phases.entry(base.to_owned()).or_insert(0.0);
-                        if ms > *slot {
-                            *slot = ms;
-                        }
-                    }
+                let Some((k, v)) = clean.split_once('=') else { continue };
+                let (name, raw) = if let Some(raw) = v.strip_suffix("ms") {
+                    (k, raw)
+                } else if let Some(base) = k.strip_suffix("_ms") {
+                    (base, v)
+                } else {
+                    continue;
+                };
+                let Ok(ms) = raw.parse::<f64>() else { continue };
+                if ms.is_finite() && ms > 0.0 && !name.is_empty() {
+                    let slot = phases.entry(name.to_owned()).or_insert(0.0);
+                    *slot = slot.max(ms);
                 }
             }
         }
@@ -174,21 +165,22 @@ pub(super) fn parse_profile_summary(
         if let Some(v) = parse_kv_u64(line, "inlines").or_else(|| parse_kv_u64(line, "inline_count")) {
             inlines = inlines.max(v);
         }
-        if let Some((_, after)) = line.split_once("most resident ")
-            && let Some(mb) = parse_size_to_mb(after.trim())
+        if let Some(mb) = line.split_once("most resident ")
+            .and_then(|(_, after)| parse_size_to_mb(after))
         {
             rss_mb = rss_mb.max(mb);
         }
     }
 
-    let phase_sum: f64 = phases.values().sum();
-    let wall_ms = if measured_wall_ms > 0.0 { measured_wall_ms } else { phase_sum };
-    let cpu_ms = measured_cpu_ms.max(0.0);
+    let phase_sum = phases.values().fold(0.0_f64, |sum, &ms| (sum + ms).min(f64::MAX));
+    let wall_ms = if measured_wall_ms.is_finite() && measured_wall_ms > 0.0 {
+        measured_wall_ms
+    } else {
+        phase_sum
+    };
+    let cpu_ms = finite_or(measured_cpu_ms, 0.0).max(0.0);
     let cores_cap = f64::from(logical_cores.max(1));
-    let avg_cores = if let Some(v) = parsed_avg_cores
-        && v.is_finite()
-        && v >= 0.0
-    {
+    let avg_cores = if let Some(v) = parsed_avg_cores.filter(|&v| v >= 0.0) {
         v.min(cores_cap)
     } else if wall_ms > 1e-6 && cpu_ms > 0.0 {
         (cpu_ms / wall_ms).clamp(0.0, cores_cap)
@@ -202,7 +194,7 @@ pub(super) fn parse_profile_summary(
         .map(|(name, ms)| PhaseShare {
             name,
             wall_ms: ms,
-            share_pct: ((ms / denom) * 100.0).clamp(0.0, 100.0),
+            share_pct: (ms.min(denom) / denom) * 100.0,
         })
         .collect();
     phase_shares.sort_by(|a, b| b.wall_ms.total_cmp(&a.wall_ms).then_with(|| a.name.cmp(&b.name)));
@@ -242,12 +234,13 @@ pub(super) fn parse_profile_summary(
 fn parse_kv_f64(line: &str, key: &str) -> Option<f64> {
     for token in line.split_whitespace() {
         let clean = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
-        if let Some((k, v)) = clean.split_once('=')
-            && k == key
-            && let Ok(parsed) = v.trim_end_matches("ms").parse::<f64>()
-            && parsed.is_finite()
-        {
-            return Some(parsed);
+        let Some((k, v)) = clean.split_once('=') else { continue };
+        if k == key {
+            if let Ok(parsed) = v.trim_end_matches("ms").parse::<f64>() {
+                if parsed.is_finite() {
+                    return Some(parsed);
+                }
+            }
         }
     }
     None
@@ -256,11 +249,11 @@ fn parse_kv_f64(line: &str, key: &str) -> Option<f64> {
 fn parse_kv_u64(line: &str, key: &str) -> Option<u64> {
     for token in line.split_whitespace() {
         let clean = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
-        if let Some((k, v)) = clean.split_once('=')
-            && k == key
-            && let Ok(parsed) = v.parse::<u64>()
-        {
-            return Some(parsed);
+        let Some((k, v)) = clean.split_once('=') else { continue };
+        if k == key {
+            if let Ok(parsed) = v.parse::<u64>() {
+                return Some(parsed);
+            }
         }
     }
     None
@@ -280,7 +273,7 @@ fn parse_size_to_mb(raw: &str) -> Option<f64> {
         "B" => num / (1024.0 * 1024.0),
         _ => return None,
     };
-    Some(mb)
+    mb.is_finite().then_some(mb)
 }
 
 // ---------------------------------------------------------------------------
@@ -327,87 +320,200 @@ pub(super) struct KpiRow {
     pub(super) ts_epoch_s: u64,
 }
 
-pub(super) fn now_epoch_s() -> u64 {
+pub(super) fn now_epoch_s() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map(|d| d.as_secs())
+        .map_err(|err| format!("KPI clock before Unix epoch: {err}"))
 }
 
-pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> String {
+// blaze_repl::runs::parse_kpis_table derives the extra stratum column at read time.
+const KPI_HEADER: &str = "[[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];";
+
+// Match blaze_tab::Limits::SHIPPED and the canonical subset emitted by this writer.
+// Quoted text and decimal numbers share JSON syntax, including Unicode escapes.
+const MAX_KPI_BYTES: usize = 256 << 20;
+
+fn validate_kpi_rows(rows: &str) -> Result<(), String> {
+    let space = |ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r');
+    let mut body = rows.trim_start_matches(space);
+    let mut row = 0_usize;
+    while !body.is_empty() {
+        row += 1;
+        body = body.strip_prefix('[').ok_or("expected KPI row")?.trim_start_matches(space);
+        for column in 0..16 {
+            if column > 0 {
+                let next = body.trim_start_matches(space);
+                if next.len() == body.len() {
+                    return Err("missing KPI field separator".to_owned());
+                }
+                body = next;
+            }
+            let start = body;
+            if let Some(quoted) = body.strip_prefix('"') {
+                let mut chars = quoted.chars();
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => {
+                            chars.next().ok_or("incomplete KPI escape")?;
+                        }
+                        Some(_) => {}
+                        None => return Err("unterminated KPI string".to_owned()),
+                    }
+                }
+                body = chars.as_str();
+            } else {
+                let rest = body.trim_start_matches(|c: char| {
+                    !c.is_whitespace() && !matches!(c, '[' | ']' | '"' | ';' | '#')
+                });
+                if rest.is_empty() {
+                    return Err("incomplete KPI row".to_owned());
+                }
+                if rest.len() == body.len() {
+                    return Err("missing KPI field".to_owned());
+                }
+                body = rest;
+            }
+            let field = start.get(..start.len().saturating_sub(body.len()))
+                .ok_or("invalid KPI field boundary")?;
+            let text = matches!(column, 0 | 1 | 13 | 14);
+            if !(text && is_valid_bare_tab_ident(field)) {
+                let location = || format!("KPI row {row}, column {}", column + 1);
+                if !text && field.len() > 100 {
+                    return Err(format!("{}: number exceeds 100 bytes", location()));
+                }
+                let value = json::parse(field).map_err(|err| format!("{}: {err}", location()))?;
+                let valid = if text {
+                    value.as_str().is_some()
+                } else if matches!(column, 2..=5 | 9 | 10) {
+                    value.as_f64().is_some_and(f64::is_finite)
+                } else if matches!(column, 11 | 12) {
+                    value.as_u64().is_some_and(|n| n <= u64::from(u32::MAX))
+                } else {
+                    value.as_i64().is_some_and(|n| n >= 0)
+                };
+                if !valid {
+                    return Err(format!("{}: wrong field type or range", location()));
+                }
+            }
+        }
+        let rest = body.trim_start_matches(space).strip_prefix(']').ok_or("expected end of KPI row")?;
+        body = rest.trim_start_matches(space);
+        if !body.is_empty() && rest.len() == body.len() {
+            return Err("missing KPI row separator".to_owned());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> Result<String, String> {
     if rows.is_empty() {
-        return existing.to_owned();
+        return Ok(existing.to_owned());
     }
     let mut formatted = String::new();
     for r in rows {
-        drop(write!(
+        if ![r.cold_ms, r.warm_ms, r.inc_ms, r.rss_mb, r.parallelism, r.brier_score]
+            .iter().all(|x| x.is_finite())
+            || [r.binary_bytes, r.fsyncs, r.inlines, r.ts_epoch_s]
+                .iter().any(|&x| i64::try_from(x).is_err())
+        {
+            return Err(format!("invalid KPI measurement for {}", r.crate_name));
+        }
+        write!(
             formatted,
             "\n  [{} {} {:.2} {:.2} {:.2} {:.2} {} {} {} {:.2} {:.4} {} {} {} {} {}]",
             tab_atom(&r.revision_id),
             tab_atom(&r.crate_name),
-            finite_or(r.cold_ms, 0.0),
-            finite_or(r.warm_ms, 0.0),
-            finite_or(r.inc_ms, 0.0),
-            finite_or(r.rss_mb, 0.0),
+            r.cold_ms,
+            r.warm_ms,
+            r.inc_ms,
+            r.rss_mb,
             r.binary_bytes,
             r.fsyncs,
             r.inlines,
-            finite_or(r.parallelism, 0.0),
-            finite_or(r.brier_score, 0.0),
+            r.parallelism,
+            r.brier_score,
             r.cores,
             r.cpu_load_milli,
             tab_atom(&r.warm_vs_cold),
             tab_atom(&r.thermal),
             r.ts_epoch_s,
-        ));
+        )
+        .map_err(|err| format!("format KPI row for {}: {err}", r.crate_name))?;
     }
 
-    let trimmed = existing.trim_end();
-    if let Some(prefix) = trimmed.strip_suffix("]]") {
-        let mut out = String::with_capacity(prefix.len() + formatted.len() + 4);
-        out.push_str(prefix);
-        out.push(']');
-        out.push_str(&formatted);
-        out.push_str("]\n");
-        out
-    } else if !trimmed.is_empty() && trimmed.contains("[[revision_id") {
-        let mut out = String::with_capacity(trimmed.len() + formatted.len() + 4);
-        out.push_str(trimmed.trim_end_matches(']'));
-        out.push_str(&formatted);
-        out.push_str("]\n");
-        out
+    let space = |ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r');
+    let trimmed = existing.trim_end_matches(space);
+    let mut out = if trimmed.is_empty() {
+        format!("# Committed repo KPI baseline ledger (`tools/orc/kpis.tab`).\n{KPI_HEADER}")
     } else {
-        let mut out = String::from(
-            "# Committed repo KPI baseline ledger (`tools/orc/kpis.tab`).\n\
-             [[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];",
-        );
-        out.push_str(&formatted);
-        out.push_str("]\n");
-        out
+        let prefix = trimmed.strip_suffix(']').ok_or("missing closing KPI table bracket")?;
+        let mut table = prefix.trim_start_matches(space);
+        while table.starts_with('#') {
+            table = table.split_once('\n').ok_or("missing KPI header")?.1.trim_start_matches(space);
+        }
+        let body = table.strip_prefix(KPI_HEADER).ok_or("unexpected KPI column schema")?;
+        validate_kpi_rows(body)?;
+        prefix.trim_end_matches(space).to_owned()
+    };
+    validate_kpi_rows(&formatted)?;
+    if out.len().saturating_add(formatted.len()).saturating_add(2) > MAX_KPI_BYTES {
+        return Err(format!("KPI table exceeds {MAX_KPI_BYTES} bytes"));
     }
+    out.push_str(&formatted);
+    out.push_str("]\n");
+    Ok(out)
 }
 
 pub(super) fn record_kpis_to_file(path: &Path, rows: &[KpiRow]) -> Result<(), String> {
     if rows.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("create {}: {err}", parent.display()))?;
-    }
-    let existing = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    let _guard = super::lock::directory(parent)
+        .map_err(|err| format!("lock {}: {err}", parent.display()))?;
+    let existing = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let max_bytes = MAX_KPI_BYTES.widen_to::<u64>();
+            if !meta.is_file() || meta.len() > max_bytes {
+                return Err(format!("{}: expected a regular KPI file of at most {MAX_KPI_BYTES} bytes", path.display()));
+            }
+            #[cfg(unix)]
+            let file = super::lock::open_read(path);
+            #[cfg(not(unix))]
+            let file = fs::File::open(path);
+            let file = file.map_err(|err| format!("open {}: {err}", path.display()))?;
+            let opened = file.metadata()
+                .map_err(|err| format!("inspect opened {}: {err}", path.display()))?;
+            if !opened.is_file() || opened.len() != meta.len() {
+                return Err(format!("{}: KPI file type or size changed during open", path.display()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+                    return Err(format!("{}: KPI file replaced during open", path.display()));
+                }
+            }
+            let mut text = String::new();
+            file.take(max_bytes + 1).read_to_string(&mut text)
+                .map_err(|err| format!("read {}: {err}", path.display()))?;
+            if text.len() > MAX_KPI_BYTES || text.len().widen_to::<u64>() != meta.len() {
+                return Err(format!("{}: KPI file size changed while reading", path.display()));
+            }
+            if text.trim().is_empty() {
+                return Err(format!("{}: existing KPI file has no header", path.display()));
+            }
+            text
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("read {}: {err}", path.display())),
     };
-    let next = append_kpi_tab_text(&existing, rows);
-    let tmp = path.with_extension(format!("tab.tmp.{}", process::id()));
-    fs::write(&tmp, next.as_bytes()).map_err(|err| format!("write {}: {err}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|err| {
-        drop(fs::remove_file(&tmp));
-        format!("rename {} -> {}: {err}", tmp.display(), path.display())
-    })
+    let next = append_kpi_tab_text(&existing, rows)
+        .map_err(|err| format!("append {}: {err}", path.display()))?;
+    super::atomic::write(path, next.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +551,7 @@ pub(super) fn tab_quoted(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            c if c < ' ' => check_format(write!(out, "\\u{:04x}", u32::from(c))),
             _ => out.push(ch),
         }
     }
@@ -463,7 +570,7 @@ pub(super) fn format_ladder_tab(total_wall_ms: f64, rungs: &[RungResult]) -> Str
     );
     for r in rungs {
         let p = &r.profile;
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {} {} {:.1} {:.2} {:.1} {:.1} {:.2} {} {} {}]",
             tab_atom(&r.rung),
@@ -504,11 +611,13 @@ pub(super) fn format_scaling_tab(
         tab_quoted(alert),
     );
     if let Some(warn) = &report.residual_warning {
-        drop(writeln!(out, "warning: {}", tab_quoted(warn)));
+        out.push_str("warning: ");
+        out.push_str(&tab_quoted(warn));
+        out.push('\n');
     }
     out.push_str("samples: [[n wall_ms avg_cores rss_mb max_single_ms lpt_tail top_phase];");
     for (n, prof) in measurements {
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {:.1} {:.2} {:.1} {:.1} {:.2} {}]",
             n,
@@ -523,7 +632,7 @@ pub(super) fn format_scaling_tab(
     out.push_str("]\n");
     out.push_str("models: [[class k r2 aicc bic extrap_100k_ms];");
     for m in &report.candidates {
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {} {:.4} {:.2} {:.2} {:.1}]",
             tab_quoted(m.class.label()),
@@ -568,7 +677,7 @@ pub(super) fn format_amdahl_tab(
         .max(1e-6);
     for (workers, prof) in measurements {
         let speedup = t1_obs / prof.wall_ms.max(1e-6);
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {:.1} {:.2} {:.2} {:.1} {}]",
             workers,
@@ -608,7 +717,7 @@ pub(super) fn format_ab_tab(
         ("baseline", baseline_label, &report.baseline),
         ("candidate", candidate_label, &report.candidate),
     ] {
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {} {} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {}]",
             arm,
@@ -636,7 +745,7 @@ pub(super) fn format_selftest_tab(cases: &[SelftestCase]) -> String {
         passed == cases.len(),
     );
     for c in cases {
-        drop(write!(out, "\n  [{} {} {}]", tab_atom(c.name), c.passed, tab_quoted(&c.detail)));
+        check_format(write!(out, "\n  [{} {} {}]", tab_atom(c.name), c.passed, tab_quoted(&c.detail)));
     }
     out.push_str("]\n");
     out

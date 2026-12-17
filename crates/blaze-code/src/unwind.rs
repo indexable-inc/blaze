@@ -217,6 +217,10 @@ impl Row {
 /// offset it is about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnwindError {
+    /// The raw section ends in the middle of a 16-byte row.
+    PartialRow { bytes: usize },
+    /// The described prologue does not fit, or the code ends mid-instruction.
+    CodeShape { code: u32, prologue: u32 },
     /// The frame word names a form this reader does not know.
     FrameForm { word: u32, form: u32 },
     /// The frame word sets a bit its form does not use.
@@ -242,6 +246,8 @@ impl fmt::Display for UnwindError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rule = "(blaze-code unwind.rs, \"The frame word\", \"A pad\")";
         match *self {
+            UnwindError::PartialRow { bytes } => write!(f, "a {bytes}-byte unwind section ends in a partial 16-byte row {rule}"),
+            UnwindError::CodeShape { code, prologue } => write!(f, "{code} bytes of code do not form whole instructions covering a {prologue}-byte prologue {rule}"),
             UnwindError::FrameForm { word, form } => write!(f, "a code record's frame word {word:#x} names form {form}, which is not arm64's frame record (1) {rule}"),
             UnwindError::FrameBits { word } => write!(f, "a code record's frame word {word:#x} sets bits its form does not use {rule}"),
             UnwindError::PadsWithoutFrame { pads } => write!(f, "a code record has {pads} landing pads and no frame description {rule}"),
@@ -278,8 +284,9 @@ enum RowsIn<'b> {
 }
 
 fn raw_pad(bytes: &[u8], i: usize) -> Pad {
-    let at = i * 16;
-    let w = |off: usize| u32::from_le_bytes([bytes[at + off], bytes[at + off + 1], bytes[at + off + 2], bytes[at + off + 3]]);
+    assert!(i < bytes.len() / 16, "unwind row index out of bounds");
+    let row = &bytes[i * 16..][..16];
+    let w = |off: usize| u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
     Pad { start: w(0), len: w(4), landing: w(8), action: w(12) }
 }
 
@@ -291,6 +298,9 @@ pub fn from_raw_rows<'b>(
     code_len: u32,
     is_x86_64: bool,
 ) -> Result<Unwind<'b>, UnwindError> {
+    if bytes.len() % 16 != 0 {
+        return Err(UnwindError::PartialRow { bytes: bytes.len() });
+    }
     let count = bytes.len() / 16;
     check(frame, count, code_len, is_x86_64, |i| raw_pad(bytes, i))?;
     Ok(Unwind { frame, is_x86_64, rows: RowsIn::Raw { bytes, count, code_len } })
@@ -321,7 +331,15 @@ fn check(frame: Option<Frame>, pads: usize, code: u32, is_x86_64: bool, pad: imp
             }
         };
     };
+    // In-memory frames bypass of_word. SysV describes GPR pushes only.
+    let word = frame.word()?;
+    if is_x86_64 && frame.d_pairs != 0 {
+        return Err(UnwindError::FrameBits { word });
+    }
     let prologue = if is_x86_64 { frame.x64_prologue() } else { frame.prologue() };
+    if code < prologue || (!is_x86_64 && code % INST != 0) {
+        return Err(UnwindError::CodeShape { code, prologue });
+    }
     let mut end = 0u64;
     for i in 0..pads {
         let pad = pad(i);
@@ -394,5 +412,58 @@ impl<'b> Unwind<'b> {
     /// language-specific data area.
     pub fn lands(&self) -> bool {
         (0..self.rows()).any(|i| self.row(i).action != Action::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_partial_rows_even_after_a_valid_row() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 8;
+        bytes[4] = 4;
+        for len in 1..32 {
+            let result = from_raw_rows(Some(Frame::PLAIN), &bytes[..len], 12, false);
+            if len == 16 {
+                assert_eq!(result.unwrap().rows(), 1);
+            } else {
+                assert_eq!(result.err(), Some(UnwindError::PartialRow { bytes: len }));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unwind row index out of bounds")]
+    fn raw_index_cannot_wrap_to_first_row() {
+        let mut bytes = [0u8; 16];
+        bytes[0] = 8;
+        bytes[4] = 4;
+        let unwind = from_raw_rows(Some(Frame::PLAIN), &bytes, 12, false).unwrap();
+        unwind.row(usize::MAX / 16 + 1);
+    }
+
+    #[test]
+    fn constructors_validate_frame_masks_for_target() {
+        for frame in [Frame { x_pairs: 32, d_pairs: 0 }, Frame { x_pairs: 0, d_pairs: 16 }] {
+            assert!(matches!(of_rows(Some(frame), &[], 64), Err(UnwindError::FrameBits { .. })));
+            assert!(matches!(from_raw_rows(Some(frame), &[], 64, false), Err(UnwindError::FrameBits { .. })));
+        }
+        let saved_d = Some(Frame { x_pairs: 0, d_pairs: 1 });
+        assert!(of_rows(saved_d, &[], 12).is_ok());
+        assert!(matches!(of_rows_x86_64(saved_d, &[], 12), Err(UnwindError::FrameBits { .. })));
+        assert!(matches!(from_raw_rows(saved_d, &[], 12, true), Err(UnwindError::FrameBits { .. })));
+    }
+
+    #[test]
+    fn complete_prologue_and_landing_must_fit() {
+        let frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
+        assert_eq!(of_rows(frame, &[], 8).err(), Some(UnwindError::CodeShape { code: 8, prologue: 12 }));
+        assert_eq!(of_rows_x86_64(frame, &[], 4).err(), Some(UnwindError::CodeShape { code: 4, prologue: 5 }));
+        assert!(of_rows_x86_64(frame, &[], 5).is_ok());
+        let rows = [Row { start: 12, len: 4, landing: 16, action: Action::Cleanup }];
+        assert_eq!(of_rows(frame, &rows, 19).err(), Some(UnwindError::CodeShape { code: 19, prologue: 12 }));
+        assert!(of_rows(frame, &rows, 20).is_ok());
     }
 }

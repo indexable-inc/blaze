@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use harness_native_api::HoverAmt;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Tooltip};
-use harness_native_ui_layout_api::{AlignmentGuide, Flex, Intrinsic, Justify, ScrollState, Size, SizeKind, Sizing};
+use harness_native_ui_layout_api::{AlignmentGuide, Flex, Intrinsic, Justify, ScrollState, Size, SizeKind, Sizing, count_f32};
 use harness_native_ui_look_api::TextStyle;
 use harness_native_ui_text_api::TextRange;
 use harness_native_ui_node_api::Laid;
@@ -80,7 +80,7 @@ impl Cell {
             Kind::Url => Cow::Borrowed(host(&self.text)),
             Kind::Bool => Cow::Borrowed(if self.text == "true" { "\u{2713}" } else { "\u{2013}" }),
             // One line in its row: a value of several shows its first (`OneLine` never breaks).
-            _ => {
+            Kind::Text | Kind::Markdown | Kind::Code | Kind::Number | Kind::Dim => {
                 let first = harness_native_ui_text_api::first_line(&self.text);
                 match first.as_str() {
                     Some(line) => Cow::Borrowed(line),
@@ -100,7 +100,7 @@ impl Cell {
     fn markdown(&self) -> String {
         match self.kind {
             Kind::Markdown => self.text.clone(),
-            _ => self.text.replace('|', "\\|").replace('\n', " "),
+            Kind::Text | Kind::Code | Kind::Number | Kind::Bool | Kind::Url | Kind::Dim => self.text.replace('|', "\\|").replace('\n', " "),
         }
     }
 }
@@ -152,7 +152,7 @@ impl Table {
     /// Where column `c`'s cells sit, `Auto` resolved from what they hold.
     #[must_use]
     pub fn align(&self, c: usize) -> Align {
-        match self.cols[c].align {
+        match self.cols.get(c).map_or(Align::Start, |col| col.align) {
             Align::Auto => {
                 let kinds = || {
                     self.rows.iter().filter_map(|r| r.get(c)).filter(|x| !(x.text.is_empty() || (x.kind == Kind::Dim && x.text == "null")))
@@ -167,14 +167,14 @@ impl Table {
                     Align::Start
                 }
             }
-            a => a,
+            a @ (Align::Start | Align::Center | Align::End) => a,
         }
     }
 
     fn head_markdown(&self) -> String {
         let names: Vec<String> = self.cols.iter().map(|c| c.name.replace('|', "\\|")).collect();
-        let rule: Vec<&str> = (0..self.cols.len())
-            .map(|c| match self.cols[c].align {
+        let rule: Vec<&str> = self.cols.iter()
+            .map(|col| match col.align {
                 Align::Start => ":--",
                 Align::Center => ":-:",
                 Align::End => "--:",
@@ -227,23 +227,27 @@ pub struct Opts<'s> {
 /// when it is blank or not there.
 #[must_use]
 pub fn find(text: &str, query: &str) -> Option<(u32, u32)> {
-    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect(); // alloc: one query's few chars
-    if q.iter().all(|c| c.is_whitespace()) {
+    if query.trim().is_empty() {
         return None;
     }
-    // Each char of `text` lowered (a char may lower to several), with where it starts in UTF-16 units.
-    let mut low: Vec<(char, u32)> = Vec::new(); // alloc: one cell's chars
-    let mut at = 0u32;
+    let q: String = query.chars().flat_map(char::to_lowercase).collect();
+    let low: String = text.chars().flat_map(char::to_lowercase).collect();
+    let start = low.find(q.as_str())?;
+    let end = start + q.len();
+    // A match may touch just part of an expanded lowercase scalar. Mark the whole original scalar.
+    let (mut byte, mut units, mut from) = (0, 0u32, 0u32);
     for ch in text.chars() {
-        for l in ch.to_lowercase() {
-            low.push((l, at));
+        if byte <= start {
+            from = units;
         }
-        at += ch.len_utf16() as u32;
+        let Ok(len) = u32::try_from(ch.len_utf16()) else { return None };
+        units = units.checked_add(len)?;
+        byte += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if byte >= end {
+            return Some((from, units));
+        }
     }
-    let end_of = |k: usize| low.get(k).map_or(at, |&(_, u)| u);
-    (0..=low.len().checked_sub(q.len())?)
-        .find(|&k| low[k..k + q.len()].iter().map(|&(c, _)| c).eq(q.iter().copied()))
-        .map(|k| (low[k].1, end_of(k + q.len())))
+    None
 }
 
 /// A column at most this many ems wide hugs its widest cell, never cut.
@@ -303,14 +307,13 @@ impl Width {
 /// zero; the shares sum to `room` unless every column fits whole.
 #[must_use]
 pub fn allot(needs: &[f32], room: f32) -> Vec<f32> {
-    let mut order: Vec<usize> = (0..needs.len()).collect(); // alloc: one table's few columns
-    order.sort_by(|&a, &b| needs[a].total_cmp(&needs[b]).then(a.cmp(&b)));
-    let mut out = vec![0.0; needs.len()]; // alloc: one table's few columns
+    let mut out = needs.to_vec(); // alloc: one table's few columns
+    let mut order: Vec<_> = out.iter_mut().collect(); // alloc: one table's few columns
+    order.sort_by(|a, b| a.total_cmp(b));
     let mut left = room.max(0.0);
-    for (k, &c) in order.iter().enumerate() {
-        let give = needs[c].min(left / (order.len() - k) as f32);
-        out[c] = give;
-        left -= give;
+    for (k, width) in order.into_iter().enumerate() {
+        *width = (*width).min(left / count_f32(needs.len() - k));
+        left -= *width;
     }
     out
 }
@@ -355,28 +358,29 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     let head_pf = format!("{look}Head");
     let head_style = style_of(w, &head_pf, "text");
     // Each kind's style, once.
-    let kinds = [Kind::Text, Kind::Markdown, Kind::Code, Kind::Number, Kind::Bool, Kind::Url, Kind::Dim];
-    let styles: Vec<(Kind, String, TextStyle)> = kinds
-        .iter()
-        .map(|&k| {
-            let pf = cell_prefab(look, k);
-            let st = style_of(w, &pf, "text");
-            (k, pf, st)
-        })
-        .collect();
-    let of = |k: Kind| styles.iter().find(|s| s.0 == k).expect("every kind has a style");
-    let em = of(Kind::Text).2.size.max(1.0);
+    let [text, markdown, code, number, mark, url, dim] = [Kind::Text, Kind::Markdown, Kind::Code, Kind::Number, Kind::Bool, Kind::Url, Kind::Dim]
+        .map(|k| style_of(w, &cell_prefab(look, k), "text"));
+    let of = |k: Kind| match k {
+        Kind::Text => &text,
+        Kind::Markdown => &markdown,
+        Kind::Code => &code,
+        Kind::Number => &number,
+        Kind::Bool => &mark,
+        Kind::Url => &url,
+        Kind::Dim => &dim,
+    };
+    let em = text.size.max(1.0);
     let gap = head_row.entity().try_cloned::<&Flex>().map_or(0.0, |f| f.gap);
     let pad = head_row.entity().try_cloned::<&harness_native_ui_layout_api::Padding>().map_or(0.0, |p| p.l + p.r);
     // What shows across: the sideways scroll's width as last laid (none before the first layout).
     let view_w = scroll.entity().try_cloned::<&Laid>().map_or(0.0, |l| l.w);
-    let measured: Vec<(f32, f32)> = (0..n)
-        .map(|c| {
-            let head = if data.head { measure(&data.cols[c].name, &head_style, false) } else { 0.0 };
+    let measured: Vec<(f32, f32)> = data.cols.iter().enumerate()
+        .map(|(c, col)| {
+            let head = if data.head { measure(&col.name, &head_style, false) } else { 0.0 };
             let widest = (0..shown.min(MEASURED_ROWS))
                 .map(|r| {
                     let cell = data.cell(r, c);
-                    measure(&cell.shown(), &of(cell.kind).2, cell.kind == Kind::Markdown)
+                    measure(&cell.shown(), of(cell.kind), cell.kind == Kind::Markdown)
                 })
                 .fold(0.0, f32::max);
             (head, widest)
@@ -384,23 +388,24 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         .collect();
     // The long columns split what the short ones and the gaps leave of what shows across.
     let needs: Vec<f32> = measured.iter().map(|&(h, x)| Width::need(h, x, em)).collect();
-    let long: Vec<usize> = (0..n).filter(|&c| !Width::short(needs[c], em)).collect();
-    let short_w: f32 = (0..n).filter(|c| !long.contains(c)).map(|c| needs[c]).sum();
-    let left = view_w - pad - gap * n.saturating_sub(1) as f32 - short_w;
-    let shares = allot(&long.iter().map(|&c| needs[c]).collect::<Vec<_>>(), left);
-    let widths: Vec<Width> = (0..n)
-        .map(|c| {
-            let share = long.iter().position(|&l| l == c).map_or(0.0, |k| shares[k]);
-            Width::of(measured[c].0, measured[c].1, em, share)
+    let long: Vec<f32> = needs.iter().copied().filter(|&need| !Width::short(need, em)).collect();
+    let short_w: f32 = needs.iter().copied().filter(|&need| Width::short(need, em)).sum();
+    let gaps = gap * count_f32(n.saturating_sub(1));
+    let left = view_w - pad - gaps - short_w;
+    let mut shares = allot(&long, left).into_iter();
+    let widths: Vec<Width> = measured.into_iter().zip(&needs)
+        .map(|((head, widest), &need)| {
+            let share = if Width::short(need, em) { 0.0 } else { shares.next().unwrap_or(0.0) };
+            Width::of(head, widest, em, share)
         })
         .collect();
     // Stacked: every row a record, nothing cut (the module's doc). The grid's parts are then empty and no height.
     let stack = t.part("stack");
-    let whole = needs.iter().sum::<f32>() + gap * n.saturating_sub(1) as f32 + pad;
+    let whole = needs.iter().sum::<f32>() + gaps + pad;
     let stacked = stack.is_some() && stacks(n, shown, whole, view_w);
     set_size(scroll, Size { w: Sizing::GROW, h: if stacked { Sizing::fixed(0.0) } else { Sizing::FIT } });
     let key_style = style_of(w, &format!("{look}Field"), "key");
-    let key_w = (0..n).map(|c| measure(&data.cols[c].name, &key_style, false)).fold(0.0, f32::max).min(14.0 * em);
+    let key_w = data.cols.iter().map(|col| measure(&col.name, &key_style, false)).fold(0.0, f32::max).min(14.0 * em);
     let (field, field_md) = (format!("{look}Field"), format!("{look}FieldMd"));
     if let Some(stack) = stack {
         let rows = (0..if stacked { shown } else { 0 }).flat_map(|r| {
@@ -416,7 +421,7 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
                 Some(p) => p.get(r).cloned().unwrap_or_default(),
                 None => String::new(),
             };
-            if v.entity().try_cloned::<&Action>().is_none_or(|x| x.name.as_str() != act) {
+            if v.entity().try_cloned::<&Action>().map_or(true, |x| x.name.as_str() != act) {
                 v.set(Action { name: act.as_str().into() });
             }
             if let Some(x) = v.part("title") {
@@ -424,13 +429,13 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
                 x.text(if cell.text.is_empty() { "\u{2014}" } else { &cell.text });
             }
             let Some(fields) = v.part("fields") else { return };
-            let each = (1..n).map(|c| {
+            let each = data.cols.iter().enumerate().skip(1).map(|(c, col)| {
                 let pf = if data.cell(r, c).kind == Kind::Markdown { field_md.as_str() } else { field.as_str() };
-                (format!("f{c}"), pf, c)
+                (format!("f{c}"), pf, (c, col))
             });
-            for_each_of(fields, each, |f, c, _| {
+            for_each_of(fields, each, |f, (c, col), _| {
                 if let Some(k) = f.part("key") {
-                    k.text(&data.cols[c].name);
+                    k.text(&col.name);
                     set_size(k, Size { w: Sizing::fixed(key_w), h: Sizing::FIT });
                 }
                 if let Some(x) = f.part("value") {
@@ -449,14 +454,15 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         })
         .collect();
     // As wide as the room, never narrower than every column's floor: past that the table scrolls sideways.
-    let least = widths.iter().map(|w| w.floor).sum::<f32>() + gap * n.saturating_sub(1) as f32 + pad;
+    let least = widths.iter().map(|w| w.floor).sum::<f32>() + gaps + pad;
     set_size(inner, Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: least, max: 0.0 }, h: Sizing::FIT });
     let scroll_x = keep_scroll(scroll, inner);
     let shape = |v: View<'_>, c: usize| {
-        set_size(v, widths[c].size());
+        let Some((&width, &align)) = widths.get(c).zip(aligns.get(c)) else { return };
+        set_size(v, width.size());
         let mut f = v.entity().try_cloned::<&Flex>().unwrap_or_default();
-        if f.justify != aligns[c] {
-            f.justify = aligns[c];
+        if f.justify != align {
+            f.justify = align;
             v.entity().set(f);
         }
     };
@@ -468,10 +474,11 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         set_size(head_row, Size { w: Sizing::GROW, h: Sizing::fixed(0.0) });
         set_size(rule, Size { w: Sizing::GROW, h: Sizing::fixed(0.0) });
     }
-    let heads = (0..if data.head && !stacked { n } else { 0 }).map(|c| (format!("c{c}"), head_pf.as_str(), c));
-    for_each_of(head_row, heads, |v, c, _| {
+    let heads = data.cols.iter().enumerate().take(if data.head && !stacked { n } else { 0 })
+        .map(|(c, col)| (format!("c{c}"), head_pf.as_str(), (c, col)));
+    for_each_of(head_row, heads, |v, (c, col), _| {
         if let Some(x) = v.part("text") {
-            x.text(&data.cols[c].name);
+            x.text(&col.name);
         }
         shape(v, c);
     });
@@ -485,7 +492,7 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
             Some(p) => p.get(r).cloned().unwrap_or_default(),
             None => opts.action.map(|a| format!("{a}:{r}")).unwrap_or_default(),
         };
-        if row.entity().try_cloned::<&Action>().is_none_or(|x| x.name.as_str() != act) {
+        if row.entity().try_cloned::<&Action>().map_or(true, |x| x.name.as_str() != act) {
             row.set(Action { name: act.as_str().into() });
         }
         let cells = (0..n).map(|c| (format!("c{c}"), prefab_of(look, data.cell(r, c)), c));
@@ -512,47 +519,47 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
             shape(v, c);
             if let Some(a) = cell.action() {
                 v.action(&a);
+            } else if v.entity().has(Action::id()) {
+                // A recycled cell must not open the previous row’s link.
+                v.action("");
             }
             // The whole value on hover: a url's, else the words when the column cuts them.
             let cut = text.is_some_and(|x| {
                 let e = x.entity();
                 match (e.try_cloned::<&Intrinsic>(), e.try_cloned::<&Laid>()) {
                     (Some(i), Some(l)) => l.w > 0.0 && i.w > l.w + 0.5,
-                    _ => false,
+                    (None, None) | (None, Some(_)) | (Some(_), None) => false,
                 }
             });
             // A value of several lines shows only its first ([`Cell::shown`]): cut too.
-            let tip = match cell.kind {
-                Kind::Url => Some(cell.text.clone()),
-                _ if cut || shown != cell.text.as_str() => Some(cell.text.clone()),
-                _ => None,
-            };
+            let tip = (cell.kind == Kind::Url || cut || shown != cell.text.as_str()).then(|| cell.text.clone());
             let had = v.entity().try_cloned::<&Tooltip>();
             match tip {
-                Some(s) if had.as_ref().is_none_or(|h| h.text.as_str() != s) => {
+                Some(s) if had.as_ref().map_or(true, |h| h.text.as_str() != s) => {
                     v.set(Tooltip { text: s.as_str().into() });
                 }
                 None if had.is_some() => {
                     v.entity().remove(Tooltip::id());
                 }
-                _ => {}
+                Some(_) | None => {}
             }
         });
     };
     let first = open.map_or(shown, |o| o + 1);
-    lazy_for_each(body, "ui.TableRow", first as u32, |i| format!("r{i}"), |row, i, fresh| fill_row(row, i as usize, fresh));
-    lazy_for_each(rest, "ui.TableRow", (shown - first) as u32, |i| format!("r{}", first + i as usize), |row, i, fresh| {
-        fill_row(row, first + i as usize, fresh);
-    });
+    for (parent, offset, count) in [(body, 0, first), (rest, first, shown - first)] {
+        let row_index = |i: u32| offset.saturating_add(usize::try_from(i).unwrap_or(usize::MAX));
+        lazy_for_each(parent, "ui.TableRow", u32::try_from(count).unwrap_or(u32::MAX), |i| format!("r{}", row_index(i)), |row, i, fresh| {
+            fill_row(row, row_index(i), fresh);
+        });
+    }
     // The open row as a record below it: each field's name, then its value whole, wrapped.
-    let fields: Vec<(String, &str, (usize, usize))> = open
+    let fields = open
         .into_iter()
-        .flat_map(|o| (0..n).map(move |c| (o, c)))
-        .map(|(o, c)| {
+        .flat_map(|o| data.cols.iter().enumerate().map(move |(c, col)| (o, c, col)))
+        .map(|(o, c, col)| {
             let pf = if data.cell(o, c).kind == Kind::Markdown { field_md.as_str() } else { field.as_str() };
-            (format!("f{c}"), pf, (o, c))
-        })
-        .collect();
+            (format!("f{c}"), pf, (o, c, col))
+        });
     // As wide as what shows across, not the rows' whole width, and held in view as they scroll sideways under it: its words
     // wrap where they can be read.
     let open_w = if view_w > 0.0 { Sizing::fixed(view_w) } else { Sizing::GROW };
@@ -561,9 +568,9 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     if open_node.entity().try_cloned::<&AlignmentGuide>().unwrap_or_default() != pin {
         open_node.set(pin);
     }
-    for_each_of(open_node, fields, |v, (o, c), _| {
+    for_each_of(open_node, fields, |v, (o, c, col), _| {
         if let Some(k) = v.part("key") {
-            k.text(&data.cols[c].name);
+            k.text(&col.name);
             set_size(k, Size { w: Sizing::fixed(key_w), h: Sizing::FIT });
         }
         if let Some(x) = v.part("value") {
@@ -604,7 +611,7 @@ pub fn row_under(e: EntityView<'_>) -> Option<(EntityView<'_>, usize)> {
     let row = core::iter::successors(Some(e), |n| n.parent()).take(6).find(|n| {
         n.parent().is_some_and(|p| matches!(p.name().as_str(), "body" | "rest") && p.parent().is_some_and(|i| i.name() == "inner"))
     })?;
-    let r = row.name().strip_prefix('r')?.parse().ok()?;
+    let Ok(r) = row.name().strip_prefix('r')?.parse::<usize>() else { return None };
     Some((table_of(row)?, r))
 }
 
@@ -667,7 +674,7 @@ pub fn results(list: View<'_>, items: &[Result], item: &str) {
             t.text(if r.title.is_empty() { &r.url } else { &r.title });
             let open = if r.url.starts_with("https://") || r.url.starts_with("http://") { format!("open:{}", r.url) } else { String::new() };
             t.action(&open);
-            if t.entity().try_cloned::<&Tooltip>().is_none_or(|x| x.text.as_str() != r.url) {
+            if t.entity().try_cloned::<&Tooltip>().map_or(true, |x| x.text.as_str() != r.url) {
                 t.set(Tooltip { text: r.url.as_str().into() });
             }
         }

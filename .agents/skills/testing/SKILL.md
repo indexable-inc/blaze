@@ -5,6 +5,8 @@ description: "How blaze tests and formally verifies its own code, the one home f
 
 # Testing blaze
 
+Under `edition = "blaze-2026.11"` and later, **both production and test code ban `.unwrap()` and `.expect()`** — use `?` in `Result`-returning tests, `let Ok(x) = ... else { ... }`, `assert_eq!`, or typed index iterators, and never replace `i as u32` with `u32::try_from(i).unwrap()`.
+
 ## Fast standalone checks while a package is being checked
 
 If `blaze test path.rs` reports a passing test but exits 125 with `is not a directory`
@@ -46,47 +48,38 @@ also gets a DST (`dst-not-review`) that crashes it at every point and checks the
 
 ## dst-not-review (rule 43)
 
-Code that is concurrent (atomics, locks, lock-free rings, two threads or processes sharing state),
-durable (anything written to disk that must survive), crash-recovering, billing or data-deleting is
-proven by a deterministic simulation test (DST): one test on blaze's own engine (`blaze_sim::check`
-/ `blaze_sim::simulate`) that draws an operation sequence, hostile tiny limits, the fault classes to
-turn on, crash points and schedules from one tape, runs the code as a sans-IO core in the simulation
-(`blaze_core::sim::Sim` for blaze-core's effects; `blaze-check` where two threads' atomics must
-interleave), and checks an oracle that states the invariant ("every row recorded appears exactly
-once after any crash"), with planted-bug controls (`plants!`, `controls`) the oracle must catch and
-a failing tape that replays. **Hostile-scale / tiny-cap mandate:** Every DST for bounded storage,
-segments, WALs, rings, caches, or batchers MUST parameterize its caps and limits down to tiny
-boundary-crossing values (e.g. `64 B–4 KiB` byte caps or `1–4` slots via `blaze_sim::{SimLimits,
-Limits}` and `Tape::tiny_cap` / `Tape::tiny_cap_or_shipped`) paired with typed reach points
-(`points!`, `Config::must_reach_points`) so EVERY run triggers rollovers, multi-segment splits,
-evictions, and compactions — never test a production cap such as 4 GiB only with 4 GiB.
-**Missing-artifact & torn-state fault injection mandate:** Every durable store DST MUST inject
-missing/evicted old files, segments, or indexes, torn unsynced tail writes, stale manifest roots,
-reordered syncs, and mid-GC/compaction crash + restart recovery cycles
-(`blaze_sim::storage::{StorageFaultSwarm, StorageFault, StorageFaultPoint}` and/or
-`blaze_core::sim::Sim::{delete, rot, crash, every_cut}`), with planted-bug controls proving the
-oracle catches every missing safeguard. A code review is not evidence that such code is right: it
-finds candidates, and each one it finds becomes a case the DST must catch before the fix lands. A
-Lean proof or a model check is evidence on top of the DST, never in place of it. A change to such
-code without a DST that covers it is unfinished, whoever reviewed or proved it. The same simulation
-is the default for any behaviour over time (an edit after a build, a restart, a crash, two requests
-at once, a file replaced under a watcher, a cache hit after a key change, a retry, a timeout): write
-the test against the sans-IO core driven by `blaze_core::sim::Sim` (virtual clock, a simulated
-filesystem and network that can be slow, fail, tear or reorder, crashes at any step), not against a
-spawned blaze process, real files, real sleeps or real threads. Such a test is declarative (the
-steps and what must hold after each), runs under many seeds, and prints the seed and the step on
-failure so it replays exactly. For incremental behaviour the shape is the revision test: a small
-project and a sequence of source revisions with state kept between them, asserting after each what
-was redone, what was reused, and that the result equals a clean build of that revision byte for
-byte. Reach for a real process only for what a kernel alone can show (the order file events really
-arrive in, executing a built program, signals, code signing, a real socket), keep those tests few,
-and say in each which fact needed the real thing. Code that cannot run under the simulation (it
-starts threads, opens sockets, reads the clock, spawns a process or touches the filesystem directly)
-breaks `sans-io-cores`: cut the seam as part of the change, or record exactly what blocks it and
-where, and never paper over it with a slower, flakier end-to-end test. A bug found by hand or in
-production gets a simulated reproduction before its fix, minimized to the smallest revision sequence
-or transcript that shows it. Prefer a property over examples, a reference model over assertions
-about internals, and comparison with a clean build over expected output typed by hand.
+Require a deterministic simulation test (DST) for concurrent, durable, crash-recovering, billing
+and data-deleting code. Review findings and production bugs need a minimal failing replay before
+the fix. Lean proofs and model checks supplement the DST. Use simulation by default for behaviour
+over time, including retries, timeouts, cache changes and restarts.
+
+Drive the real sans-IO core with `blaze_sim::check` or `blaze_sim::simulate`. Draw operations,
+limits, faults, crash points and schedules from one tape. Use `blaze_core::sim::Sim` for effects
+and `blaze-check` for atomic interleavings. Check a property against an independent reference
+model after each step and restart. Require typed reach points (`Point`, `Config::must_reach_points`)
+and planted-bug controls (`Plant`, `controls`) for each safeguard. Run many seeds and print the
+failing seed, step and replay tape.
+
+- **Safety Packs 1–4.** Draw truncated and overflowing `CheckedLeb128` inputs. Exercise
+  `WireSlice::checked_reserve_count` with zero widths, overflow and one byte short.
+  Cross `Depth<MAX>` at the boundary. Inject interruptions for `eintr_retry`, count
+  `ScopeGuard` cleanups and model `bstd::fs::write_atomic` failing after rename.
+- **Bounded walks and proofs.** Force depth and step exhaustion separately, one step short of a
+  decisive result. Assert a typed `Limit` and no cached conclusion for the unfinished goal. Retry
+  with sufficient fuel against the same cache and compare with a fresh run. Plant a spurious
+  `false` or `Ok(())` first as a return value, then as a memo entry. Require both plants to fail.
+- **Irreversible transitions.** Inject errors and crashes on both sides of each owner-enforced
+  state transition and during every fallible follow-up. Check the pager or owner's legal next
+  operations on error, retry and recovery. A committed write, consumed lease or completed transfer
+  stays final. Plant a stale pre-transition state and verify the oracle detects rollback or replay.
+- **Storage.** Apply the tiny caps and storage faults below. Exercise recovery at every cut
+  (`Sim::{delete, rot, crash, every_cut}`).
+- **Incremental work.** Keep state across a minimal sequence of revisions. Assert what ran and
+  what was reused at each revision, and compare bytes with a clean build.
+
+Extract any direct IO into a driver in the same change or record the precise blocker and location.
+Reserve real processes for kernel-only facts such as event delivery, signals, execution, signing
+or socket behaviour. Name the fact in each such test.
 
 ## invariants-are-stated (rule 53)
 
@@ -158,15 +151,23 @@ inner loop (lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner 
 than routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild,
 or remote CI). **Attach explicit Bayesian `at <t>` survival checkpoints:** every `> 2 min` run
 declares concrete `probe every ...` + `stop_when:` + `at <t>` checkpoints to verify live
-spans/progress or abort and pivot early. (3) **Geometric Bug Posterior (`E[bugs_left] >= 2`) & `<
-30s` Inner Oracles (`canary_ladder`, `smith`, `perfladder`):** After fixing any bug in a `> 5m`
-outer loop (cost `T_out`), assume posterior `E[bugs_left] >= 2` (never `0` / "last bug"). With `K =
-E[bugs_left] >= 2`, re-entering the slow outer loop directly costs `(K + 1) * T_out`, whereas
-running/expanding `< 30s` inner oracles (`blaze test -p blaze-ladder --test canary_ladder`, `smith`,
-`perfladder`, or a targeted unit/DST repro) costs `T_oracle + K*t_in + T_out << (K+1)*T_out`. Always
-run 5-Whys to find the failure class and run/expand the `< 30s` inner oracles covering the remaining
-surface BEFORE re-entering the slow outer loop. (4) **Parallel / Capped-Core Side-Check Rule, `🚨`
->50% Speedup Alerts & Empirical Calibration:** Run any capped-core falsifier or disjoint task `a`
+spans/progress or abort and pivot early.
+
+(3) **Batch verification before slow rebuilds.** After any failure in a `> 5m` loop, assume
+`E[bugs_left] >= 2`. Never pay for a Stage-2/3 AOT rebuild, full suite or release per bug.
+Use 5-Whys to identify the class. Extend `< 30s` checks across sibling cases
+(`blaze test -p blaze-ladder --test canary_ladder`, `smith`, `perfladder`, targeted unit/DST).
+Before AOT, run tiny fixtures, `blaze-bootstrap run` (lazy JIT) or
+`blaze build --compile-all --on-failure=keep-going` to expose all independent failures in one
+pass. Fix the batch, rerun cheap checks including previously blocked cases, then verify the
+green batch in the slow loop.
+
+For every root cause, check which repo-wide guard can prevent recurrence. Prefer a type, then
+a `blaze-lint` rule for invalid code, a `blaze-sim` oracle with a planted bug for behaviour, or
+a `dups jank` check for a repeated structural motif. Extend or add the check before writing
+prose. Show it rejects the faulty case and accepts the fix.
+
+(4) **Parallel checks and calibration.** Run any capped-core falsifier or disjoint task `a`
 (isolated temp worktree, seam audit, or next-wave staging) in parallel with a slow build whenever
 `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) * C_contention`); NEVER skip on a
 binary "0 CPU" taboo or vague conflict risk — skip/defer ONLY with an `.orc` witness of a concrete
@@ -197,30 +198,19 @@ grinding.
 
 ## failing-e2e-first (rule 102)
 
-**No Unit-Tested Islands & Red-to-Green Vertical E2E Gate (all domains — compiler passes, runtime
-subsystems, transports, CLI, UI):** Building isolated passes, drivers, handlers, or endpoints whose
-crate-local unit tests pass while the live production seam stays unwired (or routing a demo through
-a legacy macro/path to get green output) is a **false completion**. Enforce four structural
-invariants across every domain — (1) language/compiler passes (`parser -> body-build/typeck -> lower
--> IR -> backend`), (2) runtime subsystems, transports, caching/incremental/remote-CAS/protocol
-handlers, and (3) `bstd`/CLI/UI/GPU drivers and apps: (a) **Live non-test caller required
-(`blaze::test_only`):** every new production pass, driver, or handler MUST have a live non-test
-caller wired into its real production entry point — never leave production code reachable only from
-`#[cfg(test)]` (enforce via `blaze::test_only`); (b) **Never silently discard decision/session
-values (`#[blaze::linear]` / `#[must_use]`):** decision structs, session guards, handles, and plan
-outputs returned by cores or builders must be linear/must-use and actually consumed by the caller —
-never dropped unread or replaced with no-op placeholders; (c) **Zero hardcoded stub callbacks
-(`no-fallback`):** never ship production wiring backed by stub closures or placeholder probes (such
-as always-`NotFound` lookups, empty fetchers, or constant-`false` gates) that make tests compile
-while bypassing real behavior; (d) **Trace live callers & write a failing E2E acceptance test
-FIRST:** before writing implementation code or fanning out parallel lanes on any user-facing or
-cross-layer feature/fix, grep/inspect from the real production entry point down to the backend to
-verify every middle seam, write one minimal failing E2E acceptance test exercising the exact
-capability through the real production entry point with zero legacy/macro shortcuts, and observe it
-failing on the missing seam before implementing. Crate-local unit tests are inner-loop diagnostics,
-not completion — a task is NEVER done (and you NEVER stop after a partial "Wave 1" PR) until the E2E
-test passes end-to-end through the real new path and any replaced legacy path is deleted
-(`whole-ports`).
+Before implementation or fan-out, trace the production caller through every layer. Write
+a minimal acceptance test through that entry point and observe failure at the missing seam.
+Require a live non-test caller (`blaze::test_only`), consumed decisions and guards
+(`#[blaze::linear]` / `#[must_use]`) and real callbacks. Finish when the test passes
+through the new path and the replaced path is gone. Unit tests alone cannot prove wiring.
+
+For `edition = "blaze-2026.11"` and later, test rejection of `macro_rules!` and procedural
+macros. Exercise struct and enum synthesis with `#[blaze::reflect]`, `inline for` and
+`comptime fn Partial(comptime T: Type) -> Type`. Keep Rust 2015–2024 compatibility
+fixtures for sandboxed crates.io proc macros. For [pipes and postfix match](../../../docs/plan/design/edition.md#pipes-and-postfix-match),
+separate parser and formatting tests from execution. Check argument order for
+`x |> f(a)` and `x |> f(a, _)` and single scrutinee evaluation for `x |> match { ... }`
+and `x.match { ... }`.
 
 ## codex-for-big-refactors (rule 104)
 
@@ -279,7 +269,8 @@ Write few tests, each where it pays:
   test that runs in seconds, named for the property it breaks. That one is always allowed.
 - **Parsers of hostile bytes**: fuzzing (`crates/blaze-fuzz`).
 
-Keep suites small and focused on stable contracts (no bloat or brittle tests of internal shape), while starting every cross-layer feature or fix with one failing end-to-end acceptance test (`failing-e2e-first`) that proves the real path is wired end-to-end. Always apply **fail-fast by cost order** and iterate in the **tightest loop first** (`sharpen-your-tools`, `codex-for-big-refactors`): run cheaper falsifiers first (µs/ms graph/hash/schema -> ms syntax/sigs -> fast `gpt-6.3-astra -c model_reasoning_effort=low` pre-test diff review to catch obvious bugs, missing edge cases, or compile errors before burning build/test time -> s unit/DST/check -> min full build/release), never hide a cheap check behind an expensive stage, prove the exact seam with a `#![no_std]` fixture, single-crate test, or filtered unit/DST/E2E check in ms–s, and only escalate to full `std`, full-workspace, or standalone AOT runs *after* the tight loop is green.
+Test stable contracts. Start cross-layer changes with `failing-e2e-first` and follow the
+cost order in `sharpen-your-tools`.
 
 ## Property tests and simulations: `blaze-sim`
 
@@ -325,7 +316,7 @@ mid-GC crashes:
   `1..=4` slots) via `SimLimits::draw_hostile(tape)` / `tape.tiny_cap(min, max, label)` /
   `tape.tiny_cap_or_shipped(shipped, min, hostile_max, label)` so every seed triggers rollovers,
   multi-segment splits, evictions, and compactions while still exercising `SHIPPED` on a slice of
-  seeds. Pair every cap with a typed reach point (`points!`, `Config::must_reach_points`) so a
+  seeds. Pair every cap with a typed reach point (`Point`, `Config::must_reach_points`) so a
   run that never crossed the boundary fails by name (`Verdict::Unreached`).
 - **Missing-artifact & torn-state fault injection (`blaze_sim::storage`):**
   Every durable-store DST draws a swarm via `StorageFaultSwarm::draw(tape)` and injects faults
@@ -335,7 +326,7 @@ mid-GC crashes:
   512 B sector-truncated unsynced tail), `StaleManifestRoot` (lagging/reverted manifest root),
   `ReorderedSync` (later sync durable ahead of an earlier unsynced write), and `CrashMidGc`
   (power loss mid-GC/compaction + crash-recovery reopen). Require `<StorageFaultPoint as Point>::IDS`
-  in `Config::must_reach_points` and add planted-bug controls (`plants!`, `controls`) proving the
+  in `Config::must_reach_points` and add planted-bug controls (`Plant`, `controls`) proving the
   oracle catches each missing safeguard. Worked example: `crates/blaze-sim/src/tests/storage.rs`.
 
 ### What exists today: `blaze_core::sim::Sim`
@@ -436,41 +427,21 @@ disk).
 A DST is fast enough for the merge gate at its default case count, and runs long with
 `BLAZE_SIM_SEEDS`.
 
-### Worked example: the profile's history (deleted 2026-11-27)
+### Faults and oracles for durable state
 
-The profile crate (deleted on 2026-11-27 with the rest of the profile, end-state.md D178) kept a
-history on disk: `manifest.json`, rewritten to a hidden name and renamed over the last under
-`manifest.lock`, was the one commit point of a flush, a merge and a retire; and the flight
-recorder's postmortem rings were mmapped, so a crashed daemon's last events survived. The code is
-gone; the lesson stands. On 2026-11-04 a code review of this code, which
-had landed with tests, found eight bug classes. None of its tests could have caught them, and
-each maps to a DST capability that does:
+Draw writes, flushes, merges, retirements, pins, reads and restarts. Plant each applicable
+failure and require a counterexample.
 
-| Bug class the review found | What catches it |
+| Fault or schedule | Required observation |
 |---|---|
-| No fsync of the new manifest (and its directory) before the rename: after a crash the name points at a torn or empty file | Crash points plus a rename that is durable before the data it names (the three-layer disk of sim.md; today's `Sim` keeps a completed whole-file write whole, so write it through appends and syncs to see it there) |
-| A crash between the commit and its consumption (files listed, ring cursor not yet advanced) double-counts rows on restart | A crash point at every effect and the exactly-once oracle (today's `Sim::crash`) |
-| A flush that fails part way (one table written, the next not) leaves a manifest naming half a flush | Swarm fault classes: `fail_one_in`, `fail_syncs`, short writes, ENOSPC (`fill`) |
-| A DEBUG hold (data kept for a reader) is lost on a crash, and the data is deleted under it | Crash and restart with the oracle "nothing a live hold names is deleted" |
-| Recovery runs on the writer's open but not on a read: a reader after a crash sees what a crash left | Draw a reader as its own actor after each crash, with the oracle on what it reads; several processes on one disk (sim.md) |
-| Version skew on retired names: an older daemon reads the newer naming of retired files as live, or deletes them | Version skew, two builds' cores on one directory (today, both codecs in one test on one `Sim`) |
-| A lost `flushed` update when a ring moves between two atomics: a writer's store lands between the mover's load and its store | A switch point at every atomic operation (`blaze-check`), plus what a crash keeps of a mapped ring (not modelled yet) |
-| Recovery holds `manifest.lock` while it walks the directory, so a daemon that starts during it blocks | Multi-process restart on the virtual clock with a bounded-progress oracle: the second daemon's first answer arrives within its bound (`hold_lists`/`slow_writes` today; a second process once the disk holds several) |
-
-From 2026-11-04 the writer was a sans-IO core (`history/files.rs`, marked
-`#![blaze::sans_io]`; `manifest.rs`, `retire.rs`, `compact.rs` and `merge.rs` too) driven by
-`history/drive.rs`, and its DST was `history/files/tests.rs`: it drew flushes, build ends
-(merges), crashes at a completion count and reopens (recovery), with swarm faults
-(`fail_one_in`, `fill` for ENOSPC, `fail_syncs`, a held `manifest.lock`), and its oracle was that
-after any crash and reopen the rows in listed files plus the rows recovered equal the rows
-recorded, each once, no listed file is missing or torn, and the history always opens. Its
-planted bugs (`files::Plant`) were the first two rows of the table: no sync before a rename, and
-a flush's consumption marked after its commit.
-
-The full DST for such a writer draws records, flushes, merges, retires, pins, reads and restarts, crashes at any
-point, and checks: every row recorded and flushed appears exactly once; no file a live pin's
-generation lists is deleted; a reader opened after any crash sees only listed files; a restart
-reaches its first answer within its bound. Each row of the table is a planted bug it must catch.
+| Crash after publishing a name before its data or directory is durable | Every listed file exists and is intact. Use appends and syncs to expose tears under `Sim`, which keeps completed whole-file writes intact. |
+| Crash between commit and advancing a consumption cursor | Committed and recovered rows together account for each recorded row exactly once. |
+| Partial batch via `fail_one_in`, `fail_syncs`, short writes or ENOSPC (`fill`) | No partial batch becomes visible. |
+| Restart while a reader holds a pin | Every file the live pin protects survives deletion. |
+| Open a reader before any writer recovers | The reader sees only the recovered manifest's files. |
+| Run old and new codecs on one simulated disk | Neither version revives retired files or deletes live ones. |
+| Switch at each atomic operation during a ring move (`blaze-check`) | No concurrent update is lost. Model mapped-ring crash persistence separately. |
+| Stall recovery under a lock (`hold_lists`, `slow_writes`) | A second actor's first answer meets its virtual-clock bound. |
 
 ## Waits under the sandbox's filter
 

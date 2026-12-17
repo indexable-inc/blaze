@@ -1,10 +1,11 @@
 use super::*;
+use bstd::test::{expect_err, expect_ok};
 use blaze_own::DefaultIn;
-use blaze_own::testing::TestHeap;
+use blaze_own::testing::{TestHeap, heap};
 use blaze_sim::{Config, Tape};
 use blaze_text::Shown;
 
-use crate::source::{Provider, SourceWhy};
+use crate::source::Provider;
 
 const H: TestHeap = TestHeap;
 
@@ -13,12 +14,25 @@ fn s(text: &str) -> String<TestHeap> {
 }
 
 fn memory() -> Index<TestHeap> {
-    Index::from_connection(Connection::open_in_memory().unwrap(), s("<simulated chat index>"), H).unwrap()
+    expect_ok(Index::from_connection(expect_ok(Connection::open_in_memory()), s("<simulated chat index>"), H))
+}
+
+#[test]
+fn refused_search_page_needs_no_allocation_to_report() {
+    let grant = blaze_own::testing::FailAt::never(H);
+    let path = String::from_str_in("<simulated chat index>", &grant);
+    let index = expect_ok(Index::from_connection(expect_ok(Connection::open_in_memory()), path, &grant));
+    let next = grant.seen();
+    grant.fail_at(next);
+    let error = expect_err(index.search("", 1));
+    assert!(matches!(error.why, IndexWhy::Allocation { error: AllocFailure::Refused { .. }, .. }));
+    assert_eq!(grant.seen(), next + 1);
+    assert!(expect_ok(index.search("", 1)).is_empty());
 }
 
 fn document(n: u64, title: &str, text: &str, updated: u64) -> (Source<TestHeap>, Parsed<TestHeap>) {
     let path = || text_in(H, |o| o.str("/sim/claude-").int(n).str(".jsonl"));
-    let source = Source { path: path(), provider: Provider::Claude, modified_ms: updated, len: text.len() as u64, harness_id: None };
+    let source = Source { path: path(), provider: Provider::Claude, modified_ms: updated, len: expect_ok(u64::try_from(text.len())), harness_id: None };
     let session = Session {
         key: text_in(H, |o| o.str("claude:chat-").int(n)),
         agent: s("claude"),
@@ -31,22 +45,24 @@ fn document(n: u64, title: &str, text: &str, updated: u64) -> (Source<TestHeap>,
         path: path(),
         harness_id: None,
     };
-    (source, Parsed { session, events: Vec::new_in(H), text: s(text) })
+    (source, Parsed { session, events: OwnedVec::new_in(H), text: s(text) })
 }
 
 /// The source number `n` of `/sim/claude-<n>.jsonl`.
 fn number(source: &Source<TestHeap>) -> u64 {
-    crate::source::file_stem(&source.path).strip_prefix("claude-").unwrap().parse().unwrap()
+    let stem = crate::source::file_stem(&source.path);
+    let digits = expect_ok(stem.strip_prefix("claude-").ok_or(stem));
+    expect_ok(digits.parse())
 }
 
 fn put(index: &mut Index<TestHeap>, n: u64, title: &str, text: &str, updated: u64) {
     let (source, parsed) = document(n, title, text, updated);
-    index.replace(&source, &parsed, false).unwrap();
+    expect_ok(index.replace(&source, &parsed, false));
 }
 
-fn keys(index: &Index<TestHeap>, query: &str) -> Vec<String<TestHeap>, TestHeap> {
-    let mut out = Vec::new_in(H);
-    for hit in index.search(query, 100).unwrap().iter() {
+fn keys(index: &Index<TestHeap>, query: &str) -> Scratch<'static, String<TestHeap>> {
+    let mut out = Scratch::new(heap().alloc());
+    for hit in expect_ok(index.search(query, 100)).iter() {
         out.push(s(&hit.session.key));
     }
     out
@@ -58,26 +74,27 @@ fn are(got: &[String<TestHeap>], want: &[&str]) -> bool {
 }
 
 #[test]
-fn exact_identity_and_titles_beat_title_tokens_and_body_bm25() {
+fn exact_identity_and_titles_beat_title_tokens_and_body_bm25() -> Result<(), IndexError<TestHeap>> {
     let mut index = memory();
     put(&mut index, 1, "cache", "A short description", 1);
     put(&mut index, 2, "cache cleanup", "A short description", 2);
     put(&mut index, 3, "Investigate the cache", "A short description", 3);
     put(&mut index, 4, "Ordinary conversation", "cache cache cache cache cache", 4);
-    assert!(are(&keys(&index, "cache"), &["claude:chat-1", "claude:chat-2", "claude:chat-3", "claude:chat-4"]));
+    assert!(are(keys(&index, "cache").as_slice(), &["claude:chat-1", "claude:chat-2", "claude:chat-3", "claude:chat-4"]));
     put(&mut index, 5, "Mentions an identity", "chat-1 chat-1 chat-1", 5);
-    assert!(keys(&index, "chat-1")[0].as_str() == "claude:chat-1");
-    assert!(are(&keys(&index, "cache cleanup"), &["claude:chat-2"]));
-    assert!(keys(&index, "nevermentioned").is_empty());
-    assert!(keys(&index, "")[0].as_str() == "claude:chat-5");
-    assert!(index.search("cache", 0).unwrap().is_empty());
+    assert!(keys(&index, "chat-1").as_slice().first().is_some_and(|key| key.as_str() == "claude:chat-1"));
+    assert!(are(keys(&index, "cache cleanup").as_slice(), &["claude:chat-2"]));
+    assert!(keys(&index, "nevermentioned").as_slice().is_empty());
+    assert!(keys(&index, "").as_slice().first().is_some_and(|key| key.as_str() == "claude:chat-5"));
+    assert!(index.search("cache", 0)?.is_empty());
     let markdown = "## Rendered excerpt\n\nKeep **cache** entries and `code` intact.\n\n- Preserve paragraphs\n- Preserve lists";
     put(&mut index, 6, "Preview formatting", markdown, 6);
     for query in ["", "chat-6", "rendered"] {
-        let hits = index.search(query, 100).unwrap();
-        let hit = hits.iter().find(|h| h.session.chat_id.as_str() == "chat-6").unwrap();
-        assert!(hit.snippet.as_str() == markdown, "all query stages preserve the excerpt's Markdown structure");
+        let hits = index.search(query, 100)?;
+        let hit = hits.iter().find(|h| h.session.chat_id.as_str() == "chat-6");
+        assert!(hit.is_some_and(|h| h.snippet.as_str() == markdown), "all query stages preserve the excerpt's Markdown structure");
     }
+    Ok(())
 }
 
 #[test]
@@ -85,7 +102,7 @@ fn typed_fts_and_like_punctuation_are_text_not_operators() {
     let mut index = memory();
     put(&mut index, 1, "literal_%", "quoted words", 1);
     put(&mut index, 2, "literal wildcard", "other content", 2);
-    assert!(keys(&index, "literal_%")[0].as_str() == "claude:chat-1");
+    assert!(keys(&index, "literal_%").as_slice().first().is_some_and(|key| key.as_str() == "claude:chat-1"));
     for q in ["\"", "*", "a:b", "cache OR other", "NOT", "(", "\"word\"*", "_\\%", "界面"] {
         assert!(index.search(q, 20).is_ok(), "typed input {q:?} is never parsed as an FTS expression");
     }
@@ -95,11 +112,11 @@ fn typed_fts_and_like_punctuation_are_text_not_operators() {
         }
         o
     });
-    assert!(matches!(index.search(&long, 1).err().unwrap().why, IndexWhy::QueryTooLong { most: MAX_QUERY_CHARS }));
+    assert!(matches!(expect_err(index.search(&long, 1)).why, IndexWhy::QueryTooLong { most: MAX_QUERY_CHARS }));
 }
 
 #[test]
-fn provider_renames_patch_search_without_reparsing_unchanged_transcripts() {
+fn provider_renames_patch_search_without_reparsing_unchanged_transcripts() -> Result<(), IndexError<TestHeap>> {
     let mut index = memory();
     put(&mut index, 1, "Original title", "conversation body", 1);
     let mut metadata: Metadata<TestHeap> = HashMap::new_in(H);
@@ -108,15 +125,19 @@ fn provider_renames_patch_search_without_reparsing_unchanged_transcripts() {
     renamed.effort.push_str("max");
     renamed.updated_ms = 3;
     metadata.insert(s("claude:chat-1"), renamed);
-    index.patch_metadata(&metadata).unwrap();
-    assert!(keys(&index, "Original").is_empty());
-    let result = index.search("Renamed", 1).unwrap();
-    assert!(result[0].session.effort.as_str() == "max");
-    assert!(result[0].session.updated_ms == 3);
-    let mut sources = Vec::new_in(H);
-    sources.push(document(1, "Original title", "conversation body", 1).0);
-    index.refresh_sources(sources, |_| panic!("metadata changes must not reread unchanged transcript bytes"), |_, _, _| {}).unwrap();
-    assert!(are(&keys(&index, "Renamed"), &["claude:chat-1"]));
+    index.patch_metadata(&metadata)?;
+    assert!(keys(&index, "Original").as_slice().is_empty());
+    let result = index.search("Renamed", 1)?;
+    assert!(result.first().is_some_and(|hit| hit.session.effort.as_str() == "max" && hit.session.updated_ms == 3));
+    let original = || document(1, "Original title", "conversation body", 1);
+    let mut reread = false;
+    let changed = index.refresh_sources(&mut [original().0], |_| {
+        reread = true;
+        Ok(original().1)
+    }, |_, _, _| {})?;
+    assert!(!reread && changed == 0, "metadata changes must not reread unchanged transcript bytes");
+    assert!(are(keys(&index, "Renamed").as_slice(), &["claude:chat-1"]));
+    Ok(())
 }
 
 /// What an oracle saw that the invariant forbids: the source and what it did.
@@ -131,15 +152,19 @@ impl Show for Broken {
     }
 }
 
+impl core::fmt::Display for Broken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
 /// The invariant: one unreadable source is reported and loses its old searchable contents, while other source
 /// updates commit and remain searchable. The schedule chooses which source fails; all IO is injected.
 #[test]
 fn a_failed_source_does_not_hide_other_chats_or_serve_stale_text() {
     blaze_sim::check(Config::cases(16), |tape| {
         let fail: u64 = tape.int_in(0..=2u64, "the failing source");
-        if let Err(broken) = failed_source(fail, Plant::None) {
-            panic!("{}", Shown(&broken));
-        }
+        failed_source(fail, Plant::None).map_err(blaze_sim::Broken::Oracle)
     });
 }
 
@@ -153,34 +178,30 @@ fn failed_source(fail: u64, plant: Plant) -> Result<(), Broken> {
     for n in 0..3 {
         put(&mut index, n, &title("oldtitle", n), &title("stale", n), 1);
     }
-    let mut sources = Vec::new_in(H);
+    let mut sources = Scratch::new(heap().alloc());
     for n in 0..3 {
         sources.push(document(n, &title("newtitle", n), &title("fresh", n), 2).0);
     }
-    let error = index
-        .refresh_sources(
-            sources,
-            |source| {
-                let n = number(source);
-                if n == fail {
-                    Err(SourceError { path: s(&source.path), why: SourceWhy::TooLarge { len: 2, most: 1 } })
-                } else {
-                    Ok(document(n, &title("newtitle", n), &title("fresh", n), 2).1)
-                }
-            },
-            |_, _, _| {},
-        )
-        .err()
-        .unwrap();
+    let error = expect_err(index.refresh_sources(
+        sources.as_mut_slice(),
+        |source| {
+            let n = number(source);
+            if n == fail {
+                Err(SourceError { path: s(&source.path), why: SourceWhy::TooLarge { len: 2, most: 1 } })
+            } else {
+                Ok(document(n, &title("newtitle", n), &title("fresh", n), 2).1)
+            }
+        },
+        |_, _, _| {},
+    ));
     assert!(matches!(error.why, IndexWhy::SourcesFailed { count: 1 }));
-    assert!(index.diagnostics().len() == 1);
     let failed = text_in(H, |o| o.str("/sim/claude-").int(fail).str(".jsonl"));
-    assert!(index.diagnostics()[0].path == failed);
+    assert!(matches!(index.diagnostics(), [diagnostic] if diagnostic.path == failed));
     for n in 0..3 {
-        if !keys(&index, &title("stale", n)).is_empty() {
+        if !keys(&index, &title("stale", n)).as_slice().is_empty() {
             return Err(Broken { source: n, what: "kept its stale text" });
         }
-        if keys(&index, &title("fresh", n)).len() != usize::from(n != fail) {
+        if keys(&index, &title("fresh", n)).as_slice().len() != usize::from(n != fail) {
             return Err(Broken { source: n, what: "hid a successful source or served a failed one" });
         }
     }
@@ -193,7 +214,7 @@ fn the_oracle_catches_a_failed_source_answered_from_stale_text() {
 }
 
 #[test]
-fn harness_owns_a_conversation_when_an_external_copy_is_also_indexed() {
+fn harness_owns_a_conversation_when_an_external_copy_is_also_indexed() -> Result<(), IndexError<TestHeap>> {
     let mut index = memory();
     put(&mut index, 1, "External title", "same topic", 90);
     let (mut source, mut parsed) = document(1, "Harness title", "same topic", 80);
@@ -203,36 +224,33 @@ fn harness_owns_a_conversation_when_an_external_copy_is_also_indexed() {
     parsed.session.path = s("/sim/objects/s7/chat");
     parsed.session.key = s("harness:s7");
     parsed.session.harness_id = Some(7);
-    index.replace(&source, &parsed, false).unwrap();
-    assert!(are(&keys(&index, "chat-1"), &["harness:s7"]));
-    assert!(are(&keys(&index, "same topic"), &["harness:s7"]));
-    assert!(index.search("", 20).unwrap()[0].session.harness_id == Some(7));
-    let mut sources = Vec::new_in(H);
-    sources.push(document(1, "External title", "same topic", 90).0);
-    index
-        .refresh_sources(
-            sources,
-            |s| {
-                assert!(s.provider == Provider::Claude);
-                panic!("the unchanged external source must not be reparsed")
-            },
-            |_, _, _| {},
-        )
-        .unwrap();
-    assert!(are(&keys(&index, "chat-1"), &["claude:chat-1"]), "removing the Harness source reveals the external copy");
+    index.replace(&source, &parsed, false)?;
+    assert!(are(keys(&index, "chat-1").as_slice(), &["harness:s7"]));
+    assert!(are(keys(&index, "same topic").as_slice(), &["harness:s7"]));
+    assert!(index.search("", 20)?.first().is_some_and(|hit| hit.session.harness_id == Some(7)));
+    let external = || document(1, "External title", "same topic", 90);
+    let mut reread = false;
+    let changed = index.refresh_sources(&mut [external().0], |source| {
+        assert!(source.provider == Provider::Claude);
+        reread = true;
+        Ok(external().1)
+    }, |_, _, _| {})?;
+    assert!(!reread && changed == 0, "the unchanged external source must not be reparsed");
+    assert!(are(keys(&index, "chat-1").as_slice(), &["claude:chat-1"]), "removing the Harness source reveals the external copy");
+    Ok(())
 }
 
-fn snapshot(index: &mut Index<TestHeap>) -> Vec<u8, TestHeap> {
-    let image = index.db.serialize(rusqlite::MAIN_DB).unwrap();
-    let mut out = Vec::new_in(H);
+fn snapshot(index: &mut Index<TestHeap>) -> Scratch<'static, u8> {
+    let image = expect_ok(index.db.serialize(rusqlite::MAIN_DB));
+    let mut out = Scratch::new(heap().alloc());
     out.extend_from_slice(&image);
     out
 }
 
 fn restore(bytes: &[u8]) -> Index<TestHeap> {
-    let mut db = Connection::open_in_memory().unwrap();
-    db.deserialize_read_exact(rusqlite::MAIN_DB, bytes, bytes.len(), false).unwrap();
-    Index::from_connection(db, s("<restored simulated chat index>"), H).unwrap()
+    let mut db = expect_ok(Connection::open_in_memory());
+    expect_ok(db.deserialize_read_exact(rusqlite::MAIN_DB, bytes, bytes.len(), false));
+    expect_ok(Index::from_connection(db, s("<restored simulated chat index>"), H))
 }
 
 /// The invariant: a committed source replacement is visible exactly once, a failed transaction changes nothing,
@@ -241,11 +259,7 @@ fn restore(bytes: &[u8]) -> Index<TestHeap> {
 /// this simulation tests our replacement/deletion decisions without filesystem, sleeps or an OS process.
 #[test]
 fn incremental_refresh_and_reopen_equal_a_fresh_index() {
-    blaze_sim::check(Config::cases(32), |tape| {
-        if let Err(broken) = simulate(tape, false) {
-            panic!("{}", Shown(&broken));
-        }
-    });
+    blaze_sim::check(Config::cases(32), |tape| simulate(tape, false).map_err(blaze_sim::Broken::Oracle));
 }
 
 /// One chat the source snapshot holds: its title, text and update time.
@@ -263,49 +277,47 @@ fn simulate(tape: &Tape, keep_removed_source: bool) -> Result<(), Broken> {
         // The schedule is the tape's, independent of wall time, SQL rowids and hash iteration order: which of seven
         // chats changes, and whether it is removed (one revision in five) rather than written.
         let n = tape.below(7, "which chat");
-        let slot = usize::try_from(n).unwrap();
+        let slot = expect_ok(expected.get_mut(expect_ok(usize::try_from(n))).ok_or(n));
         if tape.one_in(5, "the chat is removed") {
-            expected[slot] = None;
+            *slot = None;
         } else {
             let text = text_in(H, |o| o.str("needle").int(n).str(" revision ").int(revision));
-            expected[slot] = Some(Expected { title: title("topic ", n), text, updated: revision });
+            *slot = Some(Expected { title: title("topic ", n), text, updated: revision });
         }
-        let mut sources = Vec::new_in(H);
+        let mut sources = Scratch::new(heap().alloc());
         for (n, e) in expected.iter().enumerate() {
             if let Some(e) = e {
-                sources.push(document(n as u64, &e.title, &e.text, e.updated).0);
+                sources.push(document(expect_ok(u64::try_from(n)), &e.title, &e.text, e.updated).0);
             }
         }
         index.plant = if keep_removed_source { Plant::KeepRemoved } else { Plant::None };
-        index
-            .refresh_sources(
-                sources,
-                |s| {
-                    let n = number(s);
-                    let e = expected[usize::try_from(n).unwrap()].as_ref().unwrap();
-                    Ok(document(n, &e.title, &e.text, e.updated).1)
-                },
-                |_, _, _| {},
-            )
-            .unwrap();
+        let _changed = expect_ok(index.refresh_sources(
+            sources.as_mut_slice(),
+            |s| {
+                let n = number(s);
+                let e = expect_ok(expected.get(expect_ok(usize::try_from(n))).and_then(Option::as_ref).ok_or(n));
+                Ok(document(n, &e.title, &e.text, e.updated).1)
+            },
+            |_, _, _| {},
+        ));
         // Inject a failed write after FTS and metadata changed but before commit. Drop must roll back both.
         let before = keys(&index, "");
         let (s, p) = document(99, "uncommitted", "notvisible", revision);
-        assert!(matches!(index.replace(&s, &p, true).err().unwrap().why, IndexWhy::Injected { .. }));
-        assert!(keys(&index, "") == before);
-        assert!(keys(&index, "notvisible").is_empty());
+        assert!(matches!(expect_err(index.replace(&s, &p, true)).why, IndexWhy::Injected { .. }));
+        assert!(keys(&index, "").as_slice() == before.as_slice());
+        assert!(keys(&index, "notvisible").as_slice().is_empty());
         let bytes = snapshot(&mut index);
-        index = restore(&bytes);
+        index = restore(bytes.as_slice());
         let mut fresh = memory();
         for (n, e) in expected.iter().enumerate() {
             if let Some(e) = e {
-                let (s, p) = document(n as u64, &e.title, &e.text, e.updated);
-                fresh.replace(&s, &p, false).unwrap();
+                let (s, p) = document(expect_ok(u64::try_from(n)), &e.title, &e.text, e.updated);
+                expect_ok(fresh.replace(&s, &p, false));
             }
         }
         for query in ["", "topic", "needle0", "needle1", "chat-1"] {
-            let actual = index.search(query, 100).unwrap();
-            let reference = fresh.search(query, 100).unwrap();
+            let actual = expect_ok(index.search(query, 100));
+            let reference = expect_ok(fresh.search(query, 100));
             let same = actual.len() == reference.len() && actual.iter().zip(reference.iter()).all(|(a, r)| a.session == r.session);
             if !same {
                 return Err(Broken { source: revision, what: "the index disagrees with a fresh index of the source snapshot" });
@@ -322,18 +334,44 @@ fn the_oracle_catches_a_removed_source_kept_in_the_index() {
 
 #[test]
 fn another_schema_and_corrupt_metadata_are_refused_by_name() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("PRAGMA user_version=9; PRAGMA application_id=1212369969;").unwrap();
-    let error = match Index::from_connection(db, s("old-chat-index.sqlite"), H) {
-        Ok(_) => panic!("another schema must be refused"),
-        Err(e) => e,
-    };
+    let db = expect_ok(Connection::open_in_memory());
+    expect_ok(db.execute_batch("PRAGMA user_version=9; PRAGMA application_id=1212369969;"));
+    let error = expect_err(Index::from_connection(db, s("old-chat-index.sqlite"), H));
     assert!(error.index.as_str() == "old-chat-index.sqlite");
     assert!(matches!(error.why, IndexWhy::Schema { app: APP_ID, version: 9 }));
     let mut index = memory();
     put(&mut index, 1, "title", "body", 1);
-    index.db.execute("UPDATE documents SET session=?1", [b"not cbor".as_slice()]).unwrap();
-    let error = index.search("", 20).err().unwrap();
+    assert_eq!(expect_ok(index.db.execute("UPDATE documents SET session=?1", [b"not cbor".as_slice()])), 1);
+    let error = expect_err(index.search("", 20));
     assert!(error.index.as_str() == "<simulated chat index>");
     assert!(matches!(error.why, IndexWhy::Record { .. }));
+}
+
+#[test]
+fn open_refuses_symlink_and_parent_traversal() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(std::env::temp_dir().join(format!("harness-chat-lib-idx-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    expect_ok(std::fs::create_dir_all(&dir.0));
+    #[cfg(unix)]
+    {
+        let target = dir.0.join("target.sqlite");
+        let link = dir.0.join("link.sqlite");
+        expect_ok(std::fs::write(&target, b"placeholder"));
+        expect_ok(std::os::unix::fs::symlink(&target, &link));
+
+        let link_str = expect_ok(link.to_str().ok_or("non-utf8 path"));
+        let err = expect_err(Index::open(link_str, H));
+        assert!(matches!(err.why, IndexWhy::Stat(Os::Errno(Errno::Loop))));
+    }
+
+    let dir_str = expect_ok(dir.0.to_str().ok_or("non-utf8 path"));
+    let traversal = text_in(H, |o| o.str(dir_str).str("/sub/../chat.sqlite"));
+    let err = expect_err(Index::open(traversal.as_str(), H));
+    assert!(matches!(err.why, IndexWhy::Stat(Os::Errno(Errno::Inval))));
 }

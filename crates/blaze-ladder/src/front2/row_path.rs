@@ -99,9 +99,9 @@ impl RowPath {
                 match declared {
                     Some(name) if !name.is_empty() => segments.push(String::from(name)),
                     // An impl declared in a body binds no name: its header as written.
-                    _ if local.kind == LocalKind::Impl => segments.push(local_impl_segment(local.text).ok_or_else(|| refuse_at(at, "an impl declared in a body whose text has no `impl` header"))?),
+                    Some(_) | None if local.kind == LocalKind::Impl => segments.push(local_impl_segment(local.text).ok_or_else(|| refuse_at(at, "an impl declared in a body whose text has no `impl` header"))?),
                     // A nameless item declared in a body (`const _`): its kind, `{const}`.
-                    _ => segments.push(format!("{{{}}}", local_kind_word(local.kind))),
+                    Some(_) | None => segments.push(format!("{{{}}}", local_kind_word(local.kind))),
                 }
                 at = local.enclosing;
                 continue;
@@ -123,7 +123,7 @@ impl RowPath {
             if let Some((enum_, index)) = names.variant_of(lib) {
                 let name = names
                     .variants(enum_)
-                    .and_then(|vs| vs.get(index as usize))
+                    .and_then(|vs| vs.get(blaze_own::blaze_int::idx(index)))
                     .map(|v| v.name)
                     .ok_or_else(|| refuse_at(at, "a variant whose enum's variant list the names source does not give at its index"))?;
                 segments.push(String::from(name));
@@ -172,7 +172,7 @@ impl RowPath {
     /// The item's own identifier as its declaration writes it: the data a foreign fn's symbol
     /// and an intrinsic's table name are read from.
     pub fn ident(&self) -> &str {
-        &self.text[self.own..]
+        self.text.get(self.own..).unwrap_or_default()
     }
 
     pub fn into_text(self) -> Box<str> {
@@ -186,11 +186,11 @@ impl RowPath {
 fn local_impl_segment(text: &str) -> Option<String> {
     let head = text.split('{').next()?;
     let at = head.match_indices("impl").map(|(i, _)| i).find(|&i| {
-        let before = head[..i].chars().next_back();
-        let after = head[i + 4..].chars().next();
-        before.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) && after.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        let before = head.get(..i).and_then(|s| s.chars().next_back());
+        let after = head.get(i + 4..).and_then(|s| s.chars().next());
+        before.map_or(true, |c| !(c.is_alphanumeric() || c == '_')) && after.map_or(true, |c| !(c.is_alphanumeric() || c == '_'))
     })?;
-    Some(impl_shown(&head[at..]))
+    head.get(at..).map(impl_shown)
 }
 
 /// The word a nameless body-local item's segment is written with (`{const}`), as blaze-surface
@@ -264,7 +264,7 @@ pub fn fill_error_shown<'n, S: NamesSource<'n>>(names: S, keys: &Keys, e: &FillE
         ),
         FillError::LocalWithoutHead { lib: l, form } => format!(
             "the item {} is {form}: no head is made from its key, so no signature, predicates or record is asked of it (front2 by_origin kind_of_local)",
-            lib(*l)
+            lib(**l)
         ),
     }
 }

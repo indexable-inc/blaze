@@ -71,8 +71,9 @@ use std::{
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::{Slab, Tag as MemTag};
-use crate::chan::{Receiver, Sender};
+use crate::chan::{Receiver, Sender, TrySendError};
 use std::alloc::Global;
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Handle, Socket,
     foundation::{
@@ -98,6 +99,7 @@ use crate::{
     descriptors::Descriptors,
     handoff::Wake,
     journal::barrier::{At, Barrier, Decision},
+    journal::word,
     wait::{self, Clock as _, Deadline, Monotonic},
     wheel::{self, Wheel},
 };
@@ -180,7 +182,7 @@ enum Op {
     Frames {
         warm: WarmId,
         pipe: OwnedHandle,
-        frame: Vec<u8>,
+        frame: warm::Frame,
         put: usize,
     },
     /// The warm launcher's answers, read into `buffer`: one read always in flight while it runs.
@@ -247,12 +249,31 @@ impl Request {
     /// success (`Port::associate_skipping`): no packet comes, and the caller ends it now.
     fn ask(&mut self) -> io::Result<bool> {
         let Request { head, op, .. } = self;
+        let write_pipe = |pipe: &OwnedHandle, bytes: &[u8], put: usize| -> io::Result<()> {
+            let rest = bytes.get(put..)
+                .ok_or_else(|| io::Error::other("invalid write position"))?;
+            let overlapped = head.reset(0);
+            // SAFETY: both call sites use the request's own pipe and storage. Neither
+            // the input nor a queued frame is replaced before the write completes.
+            sys::pending(unsafe {
+                WriteFile(
+                    handle_of(pipe),
+                    rest.as_ptr(),
+                    len(rest.len()),
+                    core::ptr::null_mut(),
+                    overlapped,
+                )
+            })
+        };
         let pending = match op {
             Op::Read { raw, bytes, at, want, .. } => {
                 let filled = bytes.len();
-                let rest = (*want - filled).min(bytes.capacity() - filled);
+                let rest = want.checked_sub(filled)
+                    .ok_or_else(|| io::Error::other("read exceeded its requested length"))?
+                    .min(bytes.capacity() - filled);
                 let into = bytes.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-                let overlapped = head.reset(*at + filled as u64);
+                let overlapped = head.reset(at.checked_add(crate::wide_len(filled))
+                    .ok_or_else(|| io::Error::other("read offset overflow"))?);
                 // SAFETY: an open overlapped handle (the file's, open while the request is on
                 // it), the `Vec`'s spare room of at least `rest` bytes, which the kernel only
                 // writes, and an `OVERLAPPED`, both in the request's entry, which is kept until
@@ -263,9 +284,15 @@ impl Request {
                 });
             }
             Op::Write { raw, bytes, at, put, .. } => {
-                let rest = &bytes[*put..];
+                let rest = bytes.get(*put..)
+                    .ok_or_else(|| io::Error::other("invalid write position"))?;
                 // All ones: at the end of the file, wherever that is when it is written.
-                let overlapped = head.reset(at.map_or(u64::MAX, |at| at + *put as u64));
+                let offset = match at {
+                    Some(start) => start.checked_add(crate::wide_len(*put))
+                        .ok_or_else(|| io::Error::other("write offset overflow"))?,
+                    None => u64::MAX,
+                };
+                let overlapped = head.reset(offset);
                 // SAFETY: as for a read; the bytes are only read.
                 return sys::started(unsafe {
                     WriteFile(
@@ -289,26 +316,14 @@ impl Request {
                     ReadFile(
                         handle_of(pipe),
                         buffer.ptr(),
-                        BUFFER as u32,
+                        len(BUFFER),
                         core::ptr::null_mut(),
                         overlapped,
                     )
                 })
             }
-            Op::Input { pipe, bytes, put, .. } | Op::Frames { pipe, frame: bytes, put, .. } => {
-                let rest = &bytes[*put..];
-                let overlapped = head.reset(0);
-                // SAFETY: as for a write.
-                sys::pending(unsafe {
-                    WriteFile(
-                        handle_of(pipe),
-                        rest.as_ptr(),
-                        len(rest.len()),
-                        core::ptr::null_mut(),
-                        overlapped,
-                    )
-                })
-            }
+            Op::Input { pipe, bytes, put, .. } => write_pipe(pipe, bytes, *put),
+            Op::Frames { pipe, frame, put, .. } => write_pipe(pipe, frame.bytes(), *put),
             // SAFETY: as above, the `Accepting` with its address buffer.
             Op::Accept(accepting) => unsafe { accepting.accept(head.reset(0)) },
             Op::Recv { socket, bytes, most, flags, .. } => {
@@ -321,9 +336,11 @@ impl Request {
             }
             // SAFETY: as for a receive; the bytes are the op's, unwritten until it ends.
             Op::Send { socket, bytes, put, .. } => unsafe {
-                net::send(*socket, &bytes[*put..], head.reset(0))
+                let rest = bytes.get(*put..)
+                    .ok_or_else(|| io::Error::other("invalid send position"))?;
+                net::send(*socket, rest, head.reset(0))
             },
-            Op::Connect { .. } => unreachable!("a connect is asked for once, as it is made"),
+            Op::Connect { .. } => Err(io::Error::other("a connect cannot be issued twice")),
         };
         pending.map(|()| false)
     }
@@ -339,7 +356,7 @@ impl Request {
 
 /// A length as a call takes one: a step moves at most this much, and the next asks for the rest.
 fn len(bytes: usize) -> u32 {
-    bytes.min(u32::MAX as usize) as u32
+    u32::try_from(bytes).unwrap_or(u32::MAX)
 }
 
 /// What the end of a request's step comes to.
@@ -395,7 +412,7 @@ fn unname(files: &mut Slab<Cached>, id: FileId) {
 
 /// What the driver's threads send back.
 enum Back {
-    Done(Completion),
+    Done { completion: Completion, changed: [Option<FileName>; 2] },
     /// A Unix socket's connect, made with a blocking call (see `net`).
     Connected {
         tag: Tag,
@@ -418,7 +435,7 @@ enum Back {
 
 /// What the driver's threads are given.
 enum Work {
-    File(Effect),
+    File { effect: Effect, changed: [Option<FileName>; 2] },
     Connect {
         tag: Tag,
         at: Address,
@@ -483,9 +500,6 @@ struct Spawned {
     /// has ended once its answer comes.
     process: Option<OwnedHandle>,
     job: OwnedHandle,
-    /// What the thread pool's wait reads as the process ends: in this entry, which stays where
-    /// it is until `waiting` is dropped (`end_wait`).
-    waiter: process::Waiter,
     waiting: Option<process::Waiting>,
     out: Vec<u8>,
     err: Vec<u8>,
@@ -508,9 +522,6 @@ struct Spawned {
 struct Warm {
     process: OwnedHandle,
     pid: u32,
-    /// What the thread pool's wait reads as the launcher ends, posting [`KEY_WARM`]: in this
-    /// entry, which stays where it is until `waiting` is dropped (`Iocp::end_warm`, `Drop`).
-    waiter: process::Waiter,
     waiting: Option<process::Waiting>,
     /// Its control pipe between frames; the writing request's while one is in flight.
     control: Option<OwnedHandle>,
@@ -563,7 +574,7 @@ pub struct Iocp {
     /// The last run handed.
     run: u64,
     /// Frames not yet written to the launcher, in the order of their spawns.
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<warm::Frame>,
     /// The runs a launcher's end fails, gathered as it ends.
     failing: Vec<SpawnId>,
     dirs: RunDirs,
@@ -647,6 +658,8 @@ impl Iocp {
             .collect::<io::Result<Vec<_>>>()?;
         let mem = io::Error::other;
         let dirs = RunDirs::new(&root)?;
+        let requests = Slab::new(REQUESTS, MemTag::Io).map_err(mem)?;
+        let buffers = Buffers::new(BUFFERS).map_err(mem)?;
         Ok(Iocp {
             start: Instant::now(),
             paths: sys::Paths::new(&root),
@@ -675,9 +688,7 @@ impl Iocp {
             readers: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: Some(CACHED) }),
             // alloc: as above.
             appenders: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: Some(CACHED) }),
-            requests: ManuallyDrop::new(Slab::new(REQUESTS, MemTag::Io).map_err(mem)?),
             stale: 0,
-            buffers: ManuallyDrop::new(Buffers::new(BUFFERS).map_err(mem)?),
             scratch: watch::Scratch::default(),
             // alloc: setup.
             ready: Vec::with_capacity(READY),
@@ -696,6 +707,10 @@ impl Iocp {
             thread_allocations,
             #[cfg(test)]
             packets: 0,
+            // Only a live driver can lend these to the kernel. Keep ordinary ownership
+            // through every fallible initializer above.
+            requests: ManuallyDrop::new(requests),
+            buffers: ManuallyDrop::new(buffers),
         })
     }
 
@@ -719,10 +734,8 @@ impl Iocp {
     /// Where the TCP listen `listen` listens, for one asked of port 0.
     pub fn local_addr(&self, listen: Tag) -> Option<core::net::SocketAddr> {
         let id = self.listens.get(&listen)?;
-        match &self.requests.get(*id)?.op {
-            Op::Accept(accepting) => accepting.listener.local_addr(),
-            _ => None,
-        }
+        let Op::Accept(accepting) = &self.requests.get(*id)?.op else { return None };
+        accepting.listener.local_addr()
     }
 
     /// Packets the port handed back that named a request already ended, dropped.
@@ -735,19 +748,20 @@ impl Iocp {
         self.requests.insert_with(|id| Request { tag, head: Head::new(id.to_bits()), op })
     }
 
-    /// The request `id` asked for its next step, kept until its completion; or, ended or
-    /// refused at once, ended now. A file's request that ends at once posts no packet: its next
-    /// step, if any, is asked for from here, at most a few deep (a step moves all it can).
-    fn put(&mut self, id: Id) {
-        let Some(request) = self.requests.get_mut(id) else { return };
-        match request.ask() {
-            Ok(false) => {}
-            Ok(true) => {
-                let result =
-                    request.head.result().map_err(|code| io::Error::from_raw_os_error(code as i32));
-                self.ended(id, result);
-            }
-            Err(error) => self.ended(id, Err(error)),
+    /// Issue successive steps until one posts a packet or the work ends. A reset socket
+    /// may refuse its entire queue synchronously, so keep that queue off the call stack.
+    fn put(&mut self, mut id: Id) {
+        loop {
+            let Some(request) = self.requests.get_mut(id) else { return };
+            let result = match request.ask() {
+                Ok(false) => return,
+                Ok(true) => request.head.result().map_err(|code| {
+                    io::Error::from_raw_os_error(i32::from_ne_bytes(code.to_ne_bytes()))
+                }),
+                Err(error) => Err(error),
+            };
+            let Some(next) = self.ended(id, result) else { return };
+            id = next;
         }
     }
 
@@ -766,11 +780,28 @@ impl Iocp {
 
     /// `work` onto the threads' queue, which has room: at most [`WORK`] are there.
     fn send_work(&mut self, work: Work) {
-        let queue = self.work.as_ref().expect("the driver is running");
-        if queue.try_send(work).is_err() {
-            panic!("the driver's threads have stopped, or their queue is past its room");
+        let (work, why) = match &self.work {
+            Some(queue) => match queue.try_send(work) {
+                Ok(()) => {
+                    self.at_threads += 1;
+                    return;
+                }
+                Err(TrySendError::Full(work)) => (work, "the driver's work queue is full"),
+                Err(TrySendError::Disconnected(work)) => (work, "the driver's threads stopped"),
+            },
+            None => (work, "the driver's work queue is closed"),
+        };
+        match work {
+            Work::File { effect, .. } => self.fail(effect.tag(), why),
+            Work::Connect { tag, at } => self.connected(tag, &at, Err(io::Error::other(why))),
+            Work::Open { tag, .. } | Work::Took { tag, .. } => {
+                self.unjournal(tag, why);
+                self.fail(tag, why);
+            }
+            Work::Mark { journal, flush, .. } => {
+                self.marked(journal, flush, Err(io::Error::other(why)))
+            }
         }
-        self.at_threads += 1;
     }
 
     /// The handles of `file` let go, so the next request opens the file now there: it is
@@ -809,10 +840,11 @@ impl Iocp {
     fn cached(&mut self, file: &FileName, access: files::Access) -> io::Result<(FileId, Handle)> {
         let names = match access {
             files::Access::Append => &self.appenders,
-            _ => &self.readers,
+            files::Access::Read => &self.readers,
+            files::Access::WriteAt => return Err(io::Error::other("positional writes use uncached handles")),
         };
         if let Some(&id) = names.get(file) {
-            let cached = self.files.get_mut(id).expect("a handle kept by its name is open");
+            let cached = self.files.get_mut(id).ok_or_else(|| io::Error::other("stale cached file handle"))?;
             cached.users += 1;
             return Ok((id, handle_of(&cached.handle)));
         }
@@ -820,7 +852,8 @@ impl Iocp {
         self.port.associate_skipping(handle_of(&handle))?;
         let names = match access {
             files::Access::Append => &mut self.appenders,
-            _ => &mut self.readers,
+            files::Access::Read => &mut self.readers,
+            files::Access::WriteAt => return Err(io::Error::other("positional writes use uncached handles")),
         };
         if names.len() >= CACHED {
             for (_, id) in names.drain() {
@@ -850,6 +883,13 @@ impl Iocp {
                 Ok(())
             }
             Effect::WriteAt { file, at, bytes, tag } => {
+                // Only Append may use the all-ones OVERLAPPED offset.
+                if !crate::valid_positional_span(at, bytes.len()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "write exceeds i64 offsets",
+                    ));
+                }
                 let handle = self.open(&file, files::Access::WriteAt)?;
                 if bytes.is_empty() {
                     self.ready.push(Completion { tag, done: Done::Written });
@@ -898,43 +938,25 @@ impl Iocp {
             | Effect::Clone { .. }
             | Effect::CopyData { .. }
             | Effect::Link { .. }
-            | Effect::Remove { .. }) => {
-                match &effect {
-                    Effect::Write { file, .. }
-                    | Effect::WriteUnsynced { file, .. }
-                    | Effect::Remove { file, .. } => self.forget(file),
-                    Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => {
-                        self.forget(from);
-                        self.forget(to);
-                    }
-                    Effect::Swap { a, b, .. } => {
-                        self.forget(a);
-                        self.forget(b);
-                    }
-                    Effect::Clone { to, .. }
-                    | Effect::CopyData { to, .. }
-                    | Effect::Link { to, .. } => self.forget(to),
-                    _ => {}
-                }
-                self.to_threads(Work::File(effect));
-                Ok(())
-            }
+            | Effect::Remove { .. }
             // A read into memory of the asker's, or a write from it, on a file thread
             // (`threads::run`), `FILE_FLAG_NO_BUFFERING` where it bypasses the cache; an idle
             // one fails there, as Windows has no IO class per read.
-            effect @ (Effect::ReadAll { .. }
+            | Effect::ReadAll { .. }
             | Effect::ReadInto { .. }
             | Effect::ReadMany { .. }
             | Effect::WriteFrom { .. }
             | Effect::WriteMany { .. }
             | Effect::ReadLink { .. }
             | Effect::Sync { .. }
+            | Effect::SyncExisting { .. }
             | Effect::Barrier { .. }
             | Effect::WriteBack { .. }
             | Effect::Prewarm { .. }
             | Effect::ReadAdvise { .. }
             | Effect::SyncDir { .. }
             | Effect::Truncate { .. }
+            | Effect::TruncateExisting { .. }
             | Effect::Allocate { .. }
             | Effect::Discard { .. }
             | Effect::Stat { .. }
@@ -951,7 +973,11 @@ impl Iocp {
             | Effect::RemoveDir { .. }
             | Effect::Ancestors { .. }
             | Effect::Above { .. }) => {
-                self.to_threads(Work::File(effect));
+                let changed = crate::threads::changes(&effect);
+                for name in changed.iter().flatten() {
+                    self.forget(name);
+                }
+                self.to_threads(Work::File { effect, changed });
                 Ok(())
             }
             Effect::Now { tag } => {
@@ -1071,7 +1097,9 @@ impl Iocp {
                     connection.recvs.push_back((tag, most, into));
                     return Ok(());
                 }
-                self.recv(id, tag, most, into);
+                if let Some(request) = self.recv(id, tag, most, into) {
+                    self.put(request);
+                }
                 Ok(())
             }
             Effect::Send { conn, bytes, tag } => {
@@ -1087,7 +1115,9 @@ impl Iocp {
                     connection.sends.push_back((tag, bytes));
                     return Ok(());
                 }
-                self.send(id, tag, bytes);
+                if let Some(request) = self.send(id, tag, bytes) {
+                    self.put(request);
+                }
                 Ok(())
             }
             Effect::Hangup { conn, tag } => self.hangup(conn, tag),
@@ -1099,7 +1129,7 @@ impl Iocp {
                  (CreateMemoryResourceNotification is not waited on)",
             )),
             Effect::Kill { .. } | Effect::Unwatch { .. } | Effect::Unlisten { .. } => {
-                unreachable!("taken where they are submitted")
+                Err(io::Error::other("control effect passed to IOCP start"))
             }
         }
     }
@@ -1109,6 +1139,9 @@ impl Iocp {
     /// overlapped form, and a handle kept by its name would read a file replaced by another
     /// process's rename as it was.
     fn read(&mut self, file: &FileName, at: u64, len: usize, tag: Tag) -> io::Result<()> {
+        if !crate::valid_positional_span(at, len) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "read exceeds i64 offsets"));
+        }
         let (id, raw) = self.cached(file, files::Access::Read)?;
         if len == 0 {
             release(&mut self.files, id);
@@ -1116,7 +1149,11 @@ impl Iocp {
             return Ok(());
         }
         // alloc: the bytes read, `Done::Read`'s payload, which the kernel writes in place.
-        let bytes = Vec::with_capacity(len);
+        let mut bytes = Vec::new();
+        if let Err(error) = bytes.try_reserve_exact(len) {
+            release(&mut self.files, id);
+            return Err(io::Error::other(error));
+        }
         let request = self.request(tag, Op::Read { file: id, raw, bytes, at, want: len });
         self.put(request);
         Ok(())
@@ -1139,7 +1176,9 @@ impl Iocp {
         // With a warm launcher every sandboxed spawn is handed to it, never confined here.
         let started = match (&self.warm, &command.sandbox) {
             (Some(_), Sandbox::On { .. }) => self.hand_spawn(command, tag, buffers),
-            _ => self.start_spawn(command, tag, buffers),
+            (None, Sandbox::On { .. }) | (Some(_), Sandbox::Off) | (None, Sandbox::Off) => {
+                self.start_spawn(command, tag, buffers)
+            }
         };
         if started.is_err() {
             self.buffers.give(stdout_buffer);
@@ -1156,12 +1195,10 @@ impl Iocp {
         job: OwnedHandle,
         finish: process::Finish,
     ) -> SpawnId {
-        let port = &self.port;
-        self.spawns.insert_with(|id| Spawned {
+        self.spawns.insert(Spawned {
             tag,
             process,
             job,
-            waiter: process::Waiter::new(port, KEY_EXIT, id.to_bits()),
             waiting: None,
             // alloc: none until output comes, `Exit`'s payload.
             out: Vec::new(),
@@ -1199,20 +1236,20 @@ impl Iocp {
         // The input the request writing it owns, as the kernel reads it until its completion.
         let input = core::mem::take(&mut finish.command.stdin);
         let spawn = self.spawned(tag, Some(process), job, finish);
-        let spawned = self.spawns.get_mut(spawn).expect("just made");
-        let followed = process::follow(&spawned.job, &self.port, spawn.to_bits() as usize)
+        let spawned = self.spawns.get_mut(spawn)
+            .ok_or_else(|| io::Error::other("missing new spawn"))?;
+        let followed = process::follow(&spawned.job, &self.port, spawn.to_bits())
             .and_then(|()| {
-                let process = spawned.process.as_ref().expect("a started process");
-                // SAFETY: the waiter is in the spawn's entry of the slab, which never moves while it
-                // is there; `waiting` is dropped before the spawn leaves it (`end_wait`).
-                unsafe { process::Waiting::new(process, &spawned.waiter) }
+                let process = spawned.process.as_ref()
+                    .ok_or_else(|| io::Error::other("missing started process"))?;
+                process::Waiting::new(process, &self.port, KEY_EXIT, spawn.to_bits())
             });
         let resumed = followed.and_then(|waiting| {
             spawned.waiting = Some(waiting);
             process::resume(thread, &spawned.job)
         });
         if let Err(error) = resumed {
-            let mut spawned = self.end_wait(spawn).expect("just made");
+            let Some(mut spawned) = self.end_wait(spawn) else { return Err(error) };
             abandon(spawned.process.as_ref(), &spawned.job, &mut spawned.finish, &mut self.dirs);
             return Err(error);
         }
@@ -1234,7 +1271,9 @@ impl Iocp {
         for (at, (pipe, buffer)) in pipes.into_iter().zip(buffers).enumerate() {
             let request = self.request(tag, Op::Output { spawn, err: at == 1, pipe, buffer });
             if let Some(spawned) = self.spawns.get_mut(spawn) {
-                spawned.reads[at] = Some(request);
+                let [stdout, stderr] = &mut spawned.reads;
+                let slot = if at == 1 { stderr } else { stdout };
+                *slot = Some(request);
             }
             self.put(request);
         }
@@ -1259,7 +1298,7 @@ impl Iocp {
         let launcher = match self.launcher() {
             Ok(launcher) => launcher,
             Err(error) => {
-                let warm = self.warm.as_ref().expect("handed only with a warm launcher");
+                let Some(warm) = self.warm.as_ref() else { return Err(error) };
                 return Err(io::Error::new(
                     error.kind(),
                     // alloc: an error path.
@@ -1271,10 +1310,11 @@ impl Iocp {
                 ));
             }
         };
-        let confine = self.confine.as_ref().expect("a warm launcher is a confine's");
-        let program = &self.warm.as_ref().expect("handed only with a warm launcher").program;
-        let process = &self.warms.get(launcher).expect("started above").process;
-        self.run += 1;
+        let confine = self.confine.as_ref().ok_or_else(|| io::Error::other("missing launcher confinement"))?;
+        let program = &self.warm.as_ref()
+            .ok_or_else(|| io::Error::other("missing warm launcher configuration"))?.program;
+        let process = &self.warms.get(launcher).ok_or_else(|| io::Error::other("missing started launcher"))?.process;
+        self.run = self.run.checked_add(1).ok_or_else(|| io::Error::other("run IDs exhausted"))?;
         let handing = warm::hand(&mut self.dirs, command, confine, process, program, self.run)?;
         let warm::Handing { job, stdin, stdout, stderr, frame, remote, mut finish } = handing;
         let port = &self.port;
@@ -1289,10 +1329,10 @@ impl Iocp {
         }
         let input = core::mem::take(&mut finish.command.stdin);
         let spawn = self.spawned(tag, None, job, finish);
-        let spawned = self.spawns.get(spawn).expect("just made");
-        if let Err(error) = process::follow(&spawned.job, &self.port, spawn.to_bits() as usize) {
+        let spawned = self.spawns.get(spawn).ok_or_else(|| io::Error::other("missing new spawn"))?;
+        if let Err(error) = process::follow(&spawned.job, &self.port, spawn.to_bits()) {
             drop(remote);
-            let mut spawned = self.spawns.remove(spawn).expect("just made");
+            let Some(mut spawned) = self.spawns.remove(spawn) else { return Err(error) };
             abandon(None, &spawned.job, &mut spawned.finish, &mut self.dirs);
             return Err(error);
         }
@@ -1323,17 +1363,15 @@ impl Iocp {
                 None => self.warm_now = None,
             }
         }
-        let confined = self.warm.as_ref().expect("asked only with a warm launcher");
+        let confined = self.warm.as_ref().ok_or_else(|| io::Error::other("missing warm launcher configuration"))?;
         let warm::Launched { process, pid, control, answers } =
             warm::launch(confined, process::serial())?;
         self.port.associate(handle_of(&control))?;
         self.port.associate(handle_of(&answers))?;
         let buffer = self.buffers.take()?;
-        let port = &self.port;
-        let id = self.warms.insert_with(|id| Warm {
+        let id = self.warms.insert(Warm {
             process,
             pid,
-            waiter: process::Waiter::new(port, KEY_WARM, id.to_bits()),
             waiting: None,
             control: Some(control),
             writing: None,
@@ -1342,10 +1380,11 @@ impl Iocp {
             exited: false,
             unanswered: None,
         });
-        let warm = self.warms.get_mut(id).expect("just made");
-        // SAFETY: the waiter is in the launcher's entry of the slab, which never moves while it
-        // is there; `waiting` is dropped before the entry leaves it (`end_warm`, `Drop`).
-        match unsafe { process::Waiting::new(&warm.process, &warm.waiter) } {
+        let Some(warm) = self.warms.get_mut(id) else {
+            self.buffers.give(buffer);
+            return Err(io::Error::other("missing new launcher"));
+        };
+        match process::Waiting::new(&warm.process, &self.port, KEY_WARM, id.to_bits()) {
             Ok(waiting) => warm.waiting = Some(waiting),
             Err(error) => {
                 // Its input closes with it: it exits.
@@ -1355,7 +1394,12 @@ impl Iocp {
             }
         }
         let request = self.request(LAUNCHER, Op::Answers { warm: id, pipe: answers, buffer });
-        self.warms.get_mut(id).expect("just made").answers = Some(request);
+        let Some(warm) = self.warms.get_mut(id) else {
+            self.requests.remove(request);
+            self.buffers.give(buffer);
+            return Err(io::Error::other("launcher disappeared before reading answers"));
+        };
+        warm.answers = Some(request);
         self.warm_now = Some(id);
         self.put(request);
         match self.warms.get(id).and_then(|it| it.unanswered.as_ref()) {
@@ -1372,13 +1416,20 @@ impl Iocp {
     /// The next frame queued written to the launcher `id`, where none is being written.
     fn write_frames(&mut self, id: WarmId) {
         let Some(warm) = self.warms.get_mut(id) else { return };
-        if warm.writing.is_some() || warm.unanswered.is_some() || self.frames.is_empty() {
+        if warm.writing.is_some() || warm.unanswered.is_some() {
             return;
         }
         let Some(pipe) = warm.control.take() else { return };
-        let frame = self.frames.pop_front().expect("looked at above");
+        let Some(frame) = self.frames.pop_front() else {
+            warm.control = Some(pipe);
+            return;
+        };
         let request = self.request(LAUNCHER, Op::Frames { warm: id, pipe, frame, put: 0 });
-        self.warms.get_mut(id).expect("looked up above").writing = Some(request);
+        let Some(warm) = self.warms.get_mut(id) else {
+            self.requests.remove(request);
+            return;
+        };
+        warm.writing = Some(request);
         self.put(request);
     }
 
@@ -1425,7 +1476,7 @@ impl Iocp {
     fn end_warm(&mut self, id: WarmId, fault: Option<io::Error>) {
         let Some(warm) = self.warms.get_mut(id) else { return };
         drop(warm.waiting.take());
-        let warm = self.warms.remove(id).expect("looked up above");
+        let Some(warm) = self.warms.remove(id) else { return };
         if self.warm_now == Some(id) {
             self.warm_now = None;
         }
@@ -1452,7 +1503,7 @@ impl Iocp {
                 None => "(it was let go)".to_owned(), // alloc: as above.
             },
         };
-        let program = &self.warm.as_ref().expect("a launcher is the warm launcher's").program;
+        let program = self.warm.as_ref().map_or(Path::new("<unknown>"), |it| it.program.as_path());
         // alloc: as above.
         let why = format!(
             "the sandbox's warm launcher {} (process {}) ended {how} before the run did",
@@ -1462,6 +1513,7 @@ impl Iocp {
         drop(warm);
         let mut failing = core::mem::take(&mut self.failing);
         failing.extend(self.runs.drain().map(|(_, spawn)| spawn));
+        failing.sort_unstable_by_key(|spawn| spawn.to_bits());
         for &spawn in &failing {
             let Some(spawned) = self.spawns.get_mut(spawn) else { continue };
             // The launcher may hold the job open: what of it runs is ended, not left to the close.
@@ -1482,8 +1534,7 @@ impl Iocp {
         self.failing = failing;
     }
 
-    /// The spawn `id` taken out of the slab, its wait unregistered first, so the thread pool
-    /// reads its waiter no more.
+    /// Unregister the process wait before releasing the spawn's slot.
     fn end_wait(&mut self, id: SpawnId) -> Option<Spawned> {
         drop(self.spawns.get_mut(id)?.waiting.take());
         self.spawns.remove(id)
@@ -1493,9 +1544,9 @@ impl Iocp {
     fn finish_spawn(&mut self, id: SpawnId) {
         match self.spawns.get(id) {
             Some(it) if it.exited && it.outputs == 0 => {}
-            _ => return,
+            Some(_) | None => return,
         }
-        let spawned = self.end_wait(id).expect("looked up above");
+        let Some(spawned) = self.end_wait(id) else { return };
         // What it did not read of its input is not written.
         if let Some(request) = spawned.input.and_then(|request| self.requests.get(request)) {
             request.cancel();
@@ -1555,8 +1606,12 @@ impl Iocp {
             net::Connecting::new(&self.root, &at).map_err(|error| context(&at, error))?;
         let id = self.request(tag, Op::Connect { connecting, at });
         let port = &self.port;
-        let Request { head, op, .. } = self.requests.get_mut(id).expect("just made");
-        let Op::Connect { connecting, at } = op else { unreachable!("just made") };
+        let Some(Request { head, op: Op::Connect { connecting, at }, .. }) =
+            self.requests.get_mut(id)
+        else {
+            self.requests.remove(id);
+            return Err(io::Error::other("missing new connect request"));
+        };
         let associate = |socket: &OwnedSocket| port.associate(net::raw(socket).as_handle());
         // SAFETY: the head of the request just made, and the `Connecting` in its entry, kept in
         // place until the connect's completion is taken; on an error none comes, and the request
@@ -1585,64 +1640,73 @@ impl Iocp {
         let id = ConnId::from_bits(conn.0);
         match self.conns.get_mut(id) {
             Some(connection) if !connection.hung_up => Ok((id, connection)),
-            _ => Err(no_connection(conn)),
+            Some(_) | None => Err(no_connection(conn)),
         }
     }
 
     /// A receive of up to `most` bytes (at most [`RECV_MOST`]) on `id`, which has none in
     /// flight, appended to `into`.
-    fn recv(&mut self, id: ConnId, tag: Tag, most: usize, mut into: Vec<u8>) {
-        let connection = self.conns.get_mut(id).expect("the caller's connection");
-        connection.receiving = true;
+    fn recv(&mut self, id: ConnId, tag: Tag, most: usize, mut into: Vec<u8>) -> Option<Id> {
+        let Some(connection) = self.conns.get_mut(id) else {
+            let done = Done::unread(into, no_connection(Conn(id.to_bits())));
+            self.ready.push(Completion { tag, done });
+            return None;
+        };
         let socket = net::raw(&connection.socket);
         let most = most.min(RECV_MOST);
         // alloc: none once `into` has room for `most` more, as a buffer handed back has.
-        into.reserve(most);
+        if let Err(error) = into.try_reserve(most) {
+            self.ready.push(Completion { tag, done: Done::unread(into, error) });
+            return None;
+        }
+        connection.receiving = true;
         let op = Op::Recv { conn: id, socket, bytes: into, most, flags: UnsafeCell::new(0) };
-        let request = self.request(tag, op);
-        self.put(request);
+        Some(self.request(tag, op))
     }
 
     /// A send of `bytes` on `id`, which has none in flight; a send of none is sent at once.
-    fn send(&mut self, id: ConnId, tag: Tag, bytes: Vec<u8>) {
+    fn send(&mut self, id: ConnId, tag: Tag, bytes: Vec<u8>) -> Option<Id> {
         if bytes.is_empty() {
             self.ready.push(Completion { tag, done: Done::Sent(bytes) });
-            return;
+            return None;
         }
-        let connection = self.conns.get_mut(id).expect("the caller's connection");
+        let Some(connection) = self.conns.get_mut(id) else {
+            let done = Done::unsent(bytes, no_connection(Conn(id.to_bits())));
+            self.ready.push(Completion { tag, done });
+            return None;
+        };
         connection.sending = true;
         let socket = net::raw(&connection.socket);
-        let request = self.request(tag, Op::Send { conn: id, socket, bytes, put: 0 });
-        self.put(request);
+        Some(self.request(tag, Op::Send { conn: id, socket, bytes, put: 0 }))
     }
 
     /// The next receive asked of `id` asked for, now none is in flight; or, hung up, closed.
-    fn serve_recvs(&mut self, id: ConnId) {
+    fn serve_recvs(&mut self, id: ConnId) -> Option<Id> {
         loop {
-            let Some(connection) = self.conns.get_mut(id) else { return };
+            let connection = self.conns.get_mut(id)?;
             if connection.hung_up {
-                return self.close_if_idle(id);
+                self.close_if_idle(id);
+                return None;
             }
-            if connection.receiving {
-                return;
+            let (tag, most, into) = connection.recvs.pop_front()?;
+            if let Some(request) = self.recv(id, tag, most, into) {
+                return Some(request);
             }
-            let Some((tag, most, into)) = connection.recvs.pop_front() else { return };
-            self.recv(id, tag, most, into);
         }
     }
 
     /// As [`Iocp::serve_recvs`], of sends.
-    fn serve_sends(&mut self, id: ConnId) {
+    fn serve_sends(&mut self, id: ConnId) -> Option<Id> {
         loop {
-            let Some(connection) = self.conns.get_mut(id) else { return };
+            let connection = self.conns.get_mut(id)?;
             if connection.hung_up {
-                return self.close_if_idle(id);
+                self.close_if_idle(id);
+                return None;
             }
-            if connection.sending {
-                return;
+            let (tag, bytes) = connection.sends.pop_front()?;
+            if let Some(request) = self.send(id, tag, bytes) {
+                return Some(request);
             }
-            let Some((tag, bytes)) = connection.sends.pop_front() else { return };
-            self.send(id, tag, bytes);
         }
     }
 
@@ -1677,11 +1741,11 @@ impl Iocp {
         Ok(())
     }
 
-    /// What a request's step came to: its next step asked for, in place, or its end.
-    fn ended(&mut self, id: Id, result: io::Result<u32>) {
-        let Some(request) = self.requests.get_mut(id) else { return };
+    /// Finish one step and return the next request to issue, if any.
+    fn ended(&mut self, id: Id, result: io::Result<u32>) -> Option<Id> {
+        let request = self.requests.get_mut(id)?;
         if matches!(request.op, Op::Connect { .. } | Op::Journal(_)) {
-            let request = self.requests.remove(id).expect("looked up above");
+            let request = self.requests.remove(id)?;
             let tag = request.tag;
             match request.op {
                 Op::Connect { connecting, at } => {
@@ -1689,24 +1753,28 @@ impl Iocp {
                     self.connected(tag, &at, made);
                 }
                 Op::Journal(journal) => self.journal_read(tag, journal, result),
-                _ => unreachable!("matched above"),
+                Op::Read { .. } | Op::Write { .. } | Op::Watch(_) | Op::Output { .. }
+                | Op::Input { .. } | Op::Frames { .. } | Op::Answers { .. }
+                | Op::Accept(_) | Op::Recv { .. } | Op::Send { .. } => self.fail(tag, "unexpected IOCP completion type"),
             }
-            return;
+            return None;
         }
         let tag = request.tag;
-        let code = result.as_ref().err().and_then(io::Error::raw_os_error).map(|it| it as u32);
+        let result = result.map(|got| got.to_usize());
+        let code = result.as_ref().err().and_then(io::Error::raw_os_error)
+            .map(|it| u32::from_ne_bytes(it.to_ne_bytes()));
         let after = 'step: {
             match &mut request.op {
                 Op::Read { bytes, want, .. } => {
                     let got = match result {
-                        Ok(got) => got as usize,
+                        Ok(got) => got,
                         Err(_) if code == Some(ERROR_HANDLE_EOF) => 0,
                         Err(error) => {
                             self.ready.push(failed(tag, error));
                             break 'step After::Over(Then::Nothing);
                         }
                     };
-                    let filled = bytes.len() + got.min(*want - bytes.len());
+                    let filled = bytes.len() + got.min(want.saturating_sub(bytes.len()));
                     // SAFETY: the read's completion was taken, or its call ended it at once
                     // (`Request::ask`): the kernel wrote `got` bytes from
                     // the start of the spare room it was given (at most `want` less what was
@@ -1725,7 +1793,7 @@ impl Iocp {
                             Done::Failed(IoError("the file took no more bytes".into()))
                         }
                         Ok(got) => {
-                            *put += got as usize;
+                            *put += got;
                             if *put < bytes.len() {
                                 break 'step After::Again;
                             }
@@ -1747,7 +1815,7 @@ impl Iocp {
                             // A buffer of nothing while stopping is the cancel, not a loss.
                             if !(stopping && got == 0) {
                                 let changed =
-                                    watching.take(got as usize, &mut self.paths, &mut self.scratch);
+                                    watching.take(got, &mut self.paths, &mut self.scratch);
                                 self.ready.push(Completion { tag, done: changed });
                             }
                             if !stopping {
@@ -1782,7 +1850,7 @@ impl Iocp {
                             // SAFETY: the read's completion was taken, so the kernel writes the
                             // buffer no more; it wrote `got` bytes of it.
                             let read = unsafe {
-                                core::slice::from_raw_parts(buffer.ptr(), (got as usize).min(BUFFER))
+                                core::slice::from_raw_parts(buffer.ptr(), got.min(BUFFER))
                             };
                             let into = if *err { &mut spawned.err } else { &mut spawned.out };
                             // alloc: the process's output, `Exit`'s payload, grown as it comes.
@@ -1805,7 +1873,7 @@ impl Iocp {
                     };
                     match result {
                         Ok(got) => {
-                            *put += got as usize;
+                            *put += got;
                             if got > 0 && *put < bytes.len() {
                                 break 'step After::Again;
                             }
@@ -1834,8 +1902,8 @@ impl Iocp {
                     }
                     match result {
                         Ok(got) if got > 0 => {
-                            *put += got as usize;
-                            if *put < frame.len() {
+                            *put += got;
+                            if *put < frame.bytes().len() {
                                 break 'step After::Again;
                             }
                             match self.frames.pop_front() {
@@ -1872,7 +1940,7 @@ impl Iocp {
                         Ok(got) => After::Answers {
                             warm,
                             buffer: *buffer,
-                            got: (got as usize).min(BUFFER),
+                            got: got.min(BUFFER),
                         },
                         // End of file (`ERROR_BROKEN_PIPE`) or an error: no more answers come.
                         Err(error) => After::Over(Then::Unanswered(warm, error)),
@@ -1913,7 +1981,7 @@ impl Iocp {
                             if matches!(
                                 code,
                                 Some(ERROR_NETNAME_DELETED | ERROR_CONNECTION_ABORTED)
-                            ) || code == Some(WSAECONNRESET as u32) => {}
+                            ) || code == Some(u32::from_ne_bytes(WSAECONNRESET.to_ne_bytes())) => {}
                         Err(error) => {
                             self.listens.remove(&tag);
                             self.ready
@@ -1923,7 +1991,10 @@ impl Iocp {
                     }
                     After::Again
                 }
-                Op::Connect { .. } | Op::Journal(_) => unreachable!("ended above"),
+                Op::Connect { .. } | Op::Journal(_) => {
+                    self.ready.push(failed(tag, "unexpected IOCP completion type"));
+                    After::Over(Then::Nothing)
+                },
                 Op::Recv { conn, bytes, most, .. } => {
                     let done = match result {
                         Ok(got) => {
@@ -1931,7 +2002,7 @@ impl Iocp {
                             // bytes, at most `most`, from the start of the room it was given,
                             // `most` bytes of the spare room after the `Vec`'s length (reserved
                             // by `Iocp::recv`), and writes them no more.
-                            unsafe { bytes.set_len(bytes.len() + (got as usize).min(*most)) };
+                            unsafe { bytes.set_len(bytes.len() + got.min(*most)) };
                             Done::Read(core::mem::take(bytes))
                         }
                         // Hung up, here or by the peer: no more bytes.
@@ -1943,7 +2014,7 @@ impl Iocp {
                                         | ERROR_NETNAME_DELETED
                                         | ERROR_CONNECTION_ABORTED
                                 )
-                            ) || code == Some(WSAECONNRESET as u32) =>
+                            ) || code == Some(u32::from_ne_bytes(WSAECONNRESET.to_ne_bytes())) =>
                         {
                             Done::Read(core::mem::take(bytes))
                         }
@@ -1961,7 +2032,7 @@ impl Iocp {
                     let open = self.conns.get(conn).is_some_and(|it| !it.hung_up);
                     let done = match result {
                         Ok(got) => {
-                            *put += got as usize;
+                            *put += got;
                             if got > 0 && *put < bytes.len() && open {
                                 break 'step After::Again;
                             }
@@ -1991,14 +2062,14 @@ impl Iocp {
             }
         };
         let then = match after {
-            After::Again => return self.put(id),
+            After::Again => return Some(id),
             After::Answers { warm, buffer, got } => {
                 // SAFETY: the read's completion was taken, so the kernel writes the buffer no
                 // more until the read is asked for again, after the bytes are taken; it wrote
                 // `got` of them. The buffer is the request's, which stays in the slab.
                 let read = unsafe { core::slice::from_raw_parts(buffer.ptr(), got) };
                 match self.answered(warm, read) {
-                    Ok(()) => return self.put(id),
+                    Ok(()) => return Some(id),
                     Err(fault) => Then::Unwarm(warm, fault),
                 }
             }
@@ -2010,11 +2081,12 @@ impl Iocp {
         match then {
             Then::Nothing => {}
             Then::Spawn(spawn) => self.finish_spawn(spawn),
-            Then::Recv(conn) => self.serve_recvs(conn),
-            Then::Send(conn) => self.serve_sends(conn),
+            Then::Recv(conn) => return self.serve_recvs(conn),
+            Then::Send(conn) => return self.serve_sends(conn),
             Then::Unwarm(warm, fault) => self.end_warm(warm, Some(fault)),
             Then::Unanswered(warm, why) => self.unanswered(warm, why),
         }
+        None
     }
 
     /// What an ended request held of the driver's given back.
@@ -2038,7 +2110,8 @@ impl Iocp {
                     }
                 }
             }
-            _ => {}
+            Op::Journal(_) | Op::Input { .. } | Op::Accept(_) | Op::Connect { .. }
+            | Op::Recv { .. } | Op::Send { .. } => {}
         }
     }
 
@@ -2059,34 +2132,37 @@ impl Iocp {
 
     /// Takes what the port has, waiting until `until` (forever for `None`) for the first,
     /// and acts on it.
-    fn wait(&mut self, until: Option<Deadline>) {
+    fn wait(&mut self, until: Option<Deadline>) -> io::Result<()> {
         let clock = Monotonic::since(self.start);
-        let got = match self.port.take(&mut self.entries, until, &clock) {
-            Ok(got) => got,
-            Err(error) => panic!("waiting on the completion port: {error}"),
-        };
+        let got = self.port.take(&mut self.entries, until, &clock)?;
         for at in 0..got {
-            let entry = self.entries[at];
+            let entry = self.entries.get(at).copied()
+                .ok_or_else(|| io::Error::other("invalid IOCP entry count"))?;
             match entry.lpCompletionKey {
                 KEY_IO => {
                     let Some(id) = self.owner(&entry) else {
-                        self.stale += 1;
+                        self.stale = self.stale.saturating_add(1);
                         continue;
                     };
                     #[cfg(test)]
                     {
                         self.packets += 1;
                     }
-                    let request = self.requests.get(id).expect("the packet's owner");
+                    let Some(request) = self.requests.get(id) else {
+                        self.stale = self.stale.saturating_add(1);
+                        continue;
+                    };
                     let result = request
                         .head
                         .result()
-                        .map_err(|code| io::Error::from_raw_os_error(code as i32));
-                    self.ended(id, result);
+                        .map_err(|code| io::Error::from_raw_os_error(i32::from_ne_bytes(code.to_ne_bytes())));
+                    if let Some(next) = self.ended(id, result) {
+                        self.put(next);
+                    }
                 }
                 KEY_WAKE => {}
                 KEY_EXIT => {
-                    let id = SpawnId::from_bits(entry.lpOverlapped as usize as u64);
+                    let id = SpawnId::from_bits(crate::wide_len(entry.lpOverlapped.addr()));
                     let Some(spawned) = self.spawns.get_mut(id) else { continue };
                     spawned.exited = true;
                     self.finish_spawn(id);
@@ -2094,7 +2170,7 @@ impl Iocp {
                 // The warm launcher's process ended; one let go since is a stale handle. What it
                 // answered before is read to the end of its answers, which ends it then.
                 KEY_WARM => {
-                    let id = WarmId::from_bits(entry.lpOverlapped as usize as u64);
+                    let id = WarmId::from_bits(crate::wide_len(entry.lpOverlapped.addr()));
                     let Some(warm) = self.warms.get_mut(id) else { continue };
                     warm.exited = true;
                     if warm.unanswered.is_some() {
@@ -2102,7 +2178,7 @@ impl Iocp {
                     }
                 }
                 key if key >= KEY_JOB => {
-                    let Some(spawned) = self.spawns.get(SpawnId::from_bits(key as u64)) else {
+                    let Some(spawned) = self.spawns.get(SpawnId::from_bits(crate::wide_len(key))) else {
                         continue;
                     };
                     // Past its memory: the commit the job is refused is the backstop, and the
@@ -2114,6 +2190,7 @@ impl Iocp {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Every timer due fired, in the order they were due, and what the threads sent taken.
@@ -2128,7 +2205,14 @@ impl Iocp {
         while let Ok(back) = self.back.try_recv() {
             self.at_threads -= 1;
             match back {
-                Back::Done(completion) => self.ready.push(completion),
+                Back::Done { completion, changed } => {
+                    // A read or append can reopen the old file between submission and
+                    // replacement. Unname it before exposing the change to the caller.
+                    for name in changed.iter().flatten() {
+                        self.forget(name);
+                    }
+                    self.ready.push(completion);
+                }
                 Back::Connected { tag, at, made } => {
                     let made = made.and_then(|socket| {
                         self.port.associate(net::raw(&socket).as_handle())?;
@@ -2154,9 +2238,7 @@ impl Iocp {
         let Some(journaling) = self.journals.get_mut(&tag) else { return };
         let stopping = journaling.stopping;
         let mut opened = None;
-        if let Some(journal) = &journal
-            && journaling.querier.is_none()
-        {
+        if let (Some(journal), None) = (&journal, &journaling.querier) {
             let querier = journal.querier();
             journaling.querier = Some(Arc::clone(&querier));
             // alloc: once per watch, as it opens.
@@ -2180,14 +2262,17 @@ impl Iocp {
                 self.to_threads(Work::Mark { journal: tag, flush, querier: Arc::clone(&querier) });
             }
         }
-        let journaling = self.journals.get_mut(&tag).expect("looked up above");
+        let Some(journaling) = self.journals.get_mut(&tag) else { return };
         if let Some(read) = taken.read {
             journaling.barrier.read(read.told, read.stalled);
         }
         let hurry = journaling.barrier.hurried();
         self.decide(tag);
-        let mut journal =
-            journal.expect("a journal handed back without an end is handed back with it");
+        let Some(mut journal) = journal else {
+            let why = "journal worker returned neither a journal nor an end";
+            self.unjournal(tag, why);
+            return self.fail(tag, why);
+        };
         journal.set_hurry(hurry);
         let request = self.request(tag, Op::Journal(journal));
         if let Some(journaling) = self.journals.get_mut(&tag) {
@@ -2210,7 +2295,8 @@ impl Iocp {
             self.ready.push(Completion { tag, done: Done::Unwatched });
             return;
         }
-        let code = result.as_ref().err().and_then(io::Error::raw_os_error).map(|it| it as u32);
+        let code = result.as_ref().err().and_then(io::Error::raw_os_error)
+            .map(|it| u32::from_ne_bytes(it.to_ne_bytes()));
         if hurried && code == Some(ERROR_OPERATION_ABORTED) {
             journal.set_hurry(true);
             let request = self.request(tag, Op::Journal(journal));
@@ -2267,14 +2353,13 @@ impl Iocp {
                 Decision::Hurry => hurry = true,
             }
         }
-        if hurry
-            && !journaling.hurrying
-            && !journaling.stopping
-            && let Some(request) = journaling.request.and_then(|id| self.requests.get(id))
-            && matches!(&request.op, Op::Journal(journal) if journal.waits())
-        {
-            request.cancel();
-            journaling.hurrying = true;
+        if hurry && !journaling.hurrying && !journaling.stopping {
+            if let Some(request) = journaling.request.and_then(|id| self.requests.get(id)) {
+                if matches!(&request.op, Op::Journal(journal) if journal.waits()) {
+                    request.cancel();
+                    journaling.hurrying = true;
+                }
+            }
         }
     }
 
@@ -2325,11 +2410,11 @@ impl Drop for Iocp {
             }
             let Ok(got) = self.port.take(&mut self.entries, Some(deadline), &clock) else { break };
             for at in 0..got {
-                let entry = self.entries[at];
-                if entry.lpCompletionKey == KEY_IO
-                    && let Some(id) = self.owner(&entry)
-                {
-                    drop(self.requests.remove(id));
+                let Some(&entry) = self.entries.get(at) else { break };
+                if entry.lpCompletionKey == KEY_IO {
+                    if let Some(id) = self.owner(&entry) {
+                        drop(self.requests.remove(id));
+                    }
                 }
             }
         }
@@ -2384,10 +2469,10 @@ impl Driver for Iocp {
                     {
                         // A handed run's program may not have started: its job takes no process
                         // from here, so it never can. Either way its answer ends it.
-                        if spawned.process.is_none()
-                            && let Err(error) = process::seal(&spawned.job)
-                        {
-                            spawned.failed.get_or_insert(error);
+                        if spawned.process.is_none() {
+                            if let Err(error) = process::seal(&spawned.job) {
+                                spawned.failed.get_or_insert(error);
+                            }
                         }
                         process::terminate(&spawned.job, process::KILLED);
                     }
@@ -2395,14 +2480,14 @@ impl Driver for Iocp {
                 // The end of the watch or listen, in flight since it was asked for, comes with
                 // its request's completion: after every change it heard. A journal on the
                 // threads ends as they hand it back.
-                Effect::Unwatch { tag } if self.journals.contains_key(&tag) => {
-                    let journaling = self.journals.get_mut(&tag).expect("looked up above");
-                    journaling.stopping = true;
-                    if let Some(request) = journaling.request.and_then(|id| self.requests.get(id)) {
-                        request.cancel();
-                    }
-                }
                 Effect::Unwatch { tag } => {
+                    if let Some(journaling) = self.journals.get_mut(&tag) {
+                        journaling.stopping = true;
+                        if let Some(request) = journaling.request.and_then(|id| self.requests.get(id)) {
+                            request.cancel();
+                        }
+                        continue;
+                    }
                     match self.watches.get(&tag).and_then(|id| self.requests.get_mut(*id)) {
                         Some(request) => {
                             if let Op::Watch(watching) = &mut request.op {
@@ -2453,14 +2538,22 @@ impl Driver for Iocp {
                 .timers
                 .next_deadline()
                 .map_or(until, |due| until.min(Deadline::at(Duration::from_nanos(due))));
-            self.wait(wait.finite());
+            if let Err(error) = self.wait(wait.finite()) {
+                // Poll has no error channel. The kernel still owns pending buffers,
+                // so report the fault and leave them in flight for the next poll.
+                use std::io::Write as _;
+                let _ = writeln!(io::stderr(), "waiting on the completion port: {error}");
+                self.gather(out);
+                break;
+            }
             self.gather(out);
             if out.len() > before || until.passed(clock.now()) {
                 break;
             }
         }
-        let ended = out[before..]
+        let ended = out
             .iter()
+            .skip(before)
             .filter(|it| {
                 !matches!(
                     it.done,
@@ -2468,7 +2561,7 @@ impl Driver for Iocp {
                 )
             })
             .count();
-        self.in_flight -= ended;
+        self.in_flight = self.in_flight.saturating_sub(ended);
         out.len() - before
     }
 
@@ -2541,7 +2634,7 @@ fn work_on(
     };
     while let Ok(work) = queue.recv() {
         let sent = match work {
-            Work::File(effect) => {
+            Work::File { effect, changed } => {
                 let tag = effect.tag();
                 #[cfg(test)]
                 let (done, used) =
@@ -2552,7 +2645,10 @@ fn work_on(
                 let done = file(root, descriptors, effect, &mut kept);
                 // alloc: an error path.
                 let done = done.unwrap_or_else(|error| Done::Failed(IoError(error.to_string())));
-                back.send(Back::Done(Completion { tag, done }))
+                for name in changed.iter().flatten() {
+                    descriptors.forget(name);
+                }
+                back.send(Back::Done { completion: Completion { tag, done }, changed })
             }
             Work::Connect { tag, at } => {
                 let made = net::connect_blocking(root, &at);
@@ -2604,17 +2700,6 @@ fn joined<'a>(into: &'a mut PathBuf, root: &Path, file: &FileName) -> &'a Path {
 
 /// A file effect that blocks, as Windows does it.
 fn file(root: &Path, descriptors: &Descriptors, effect: Effect, kept: &mut Kept) -> io::Result<Done> {
-    // The names this effect changes, whose kept descriptors close once it is done, so the next
-    // read opens the file there then (`threads::run` does the same for what it runs).
-    let changed = crate::threads::changes(&effect);
-    let done = file_kept(root, descriptors, effect, kept);
-    for name in changed.iter().flatten() {
-        descriptors.forget(name);
-    }
-    done
-}
-
-fn file_kept(root: &Path, descriptors: &Descriptors, effect: Effect, kept: &mut Kept) -> io::Result<Done> {
     let Kept { at, to, paths } = kept;
     match effect {
         Effect::ReadAll { file, .. } => match paths.of(&file).and_then(files::read_whole) {
@@ -2688,19 +2773,28 @@ fn no_connection(conn: Conn) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::{
+        alloc::Global,
         collections::BTreeMap,
         ffi::OsString,
         io::{Read as _, Write as _},
-        os::windows::io::{FromRawHandle as _, RawHandle},
+        os::windows::io::{FromRawHandle as _, OwnedHandle, OwnedSocket, RawHandle},
+        path::{Path, PathBuf},
         process::Stdio,
+        sync::Arc,
+        time::{Duration, Instant},
     };
 
+    use blaze_hash::{FixedState, Map, MapOpts};
+    use blaze_mem::{Slab, Tag as MemTag};
     use blaze_sys::windows::threading::AssignProcessToJobObject;
 
-    use super::*;
+    use super::{
+        Head, Iocp, KEY_WARM, WORK, adopt, files, handle_of, net, process, release, stamps, sys,
+    };
     use crate::{
-        Answer, Confined, Exit, Handed, Journaled, Lost, Names, Sandbox, Stamp, Traced,
-        run_until_idle, threads::Threads,
+        Address, Answer, Command, Completion, Confine, Confined, Conn, Cursor, Done, Driver, Effect,
+        Exit, FileName, Handed, Journaled, Lost, Names, Sandbox, Stamp, Tag, Traced, run_until_idle,
+        ok, some, threads::Threads, wait::Deadline,
     };
 
     use super::Iocp as NativeDriver;
@@ -2714,7 +2808,7 @@ mod tests {
     }
 
     fn system() -> PathBuf {
-        PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is set")).join("System32")
+        PathBuf::from(some(std::env::var_os("SystemRoot"))).join("System32")
     }
 
     /// `program` of System32 with `args`; its environment is only `SystemRoot`, which much of
@@ -2723,7 +2817,7 @@ mod tests {
         Box::new(Command {
             program: system().join(program),
             args: args.iter().map(|it| OsString::from(*it)).collect(),
-            env: vec![("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap())],
+            env: vec![("SystemRoot".into(), some(std::env::var_os("SystemRoot")))],
             dir: crate::temp::base(),
             stdin: stdin.to_vec(),
             sandbox: Sandbox::Off,
@@ -2734,7 +2828,7 @@ mod tests {
     #[test]
     fn processes_end_with_their_output_code_and_kill() {
         let root = dir("spawn");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         // More than a pipe holds each way, read back while it is written.
         let big: Vec<u8> =
             (0..40_000).flat_map(|n| format!("line {n:05}\r\n").into_bytes()).collect();
@@ -2792,7 +2886,7 @@ mod tests {
             (Some(7), &b""[..], &b"err\r\n"[..])
         );
         let three = exit(&seen[&3]);
-        assert_eq!((three.code, three.signal), (Some(process::KILLED as i32), None));
+        assert_eq!((three.code, three.signal), (Some(i32::from_ne_bytes(process::KILLED.to_ne_bytes())), None));
         assert!(
             matches!(&seen[&4], Done::Failed(why) if why.0.contains("Confine")),
             "{:?}",
@@ -2807,7 +2901,7 @@ mod tests {
         assert!(six.stdout == big, "{} bytes back of {}", six.stdout.len(), big.len());
         assert!(!seen.contains_key(&99));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Starts the program after a launcher that leaves a record in the scratch directory.
@@ -2820,20 +2914,28 @@ mod tests {
                 line.push(' ');
                 line.push_str(&arg.to_string_lossy());
             }
-            Ok(Confined {
-                program: system().join("cmd.exe"),
-                args: vec!["/d".into(), "/c".into(), line.into()],
-                env: command.env.clone(),
-                dir: scratch.to_owned(),
-            })
+            Confined::try_new(
+                system().join("cmd.exe"),
+                ["/d".into(), "/c".into(), line.into()],
+                command.env.iter().cloned(),
+                scratch.to_owned(),
+            )
         }
 
         fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
+            fn trimmed(mut bytes: &[u8]) -> &[u8] {
+                while let Some((byte, rest)) = bytes.split_first() {
+                    if !byte.is_ascii_whitespace() { break; }
+                    bytes = rest;
+                }
+                while let Some((byte, rest)) = bytes.split_last() {
+                    if !byte.is_ascii_whitespace() { break; }
+                    bytes = rest;
+                }
+                bytes
+            }
             match std::fs::read(scratch.join("record")) {
-                Ok(record) if record.trim_ascii() == b"read" => Ok(Traced {
-                    files: vec![(PathBuf::from(r"C:\Windows\win.ini"), None)],
-                    ..Traced::default()
-                }),
+                Ok(record) if trimmed(&record) == b"read" => Traced::try_new([(PathBuf::from(r"C:\Windows\win.ini"), None)], [], [], []),
                 other => Err(crate::ConfineError::NoRecord {
                     code: other.err().and_then(|error| error.raw_os_error()).map(crate::OsCode),
                 }),
@@ -2844,7 +2946,7 @@ mod tests {
     #[test]
     fn a_sandboxed_process_runs_as_its_confine_says_and_its_trace_comes_back() {
         let root = dir("confine");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Recording));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Recording));
         let mut traced = command("cmd.exe", &["/d", "/c", "echo hi"], b"");
         traced.sandbox = Sandbox::On {
             read: Vec::new(),
@@ -2856,15 +2958,12 @@ mod tests {
         let seen = run(&mut driver, vec![Effect::Spawn { command: traced, tag: Tag(1) }]);
         let exit = exit(&seen[&1]);
         assert_eq!((exit.code, exit.stdout.as_slice()), (Some(0), &b"hi\r\n"[..]));
-        let wanted = Traced {
-            files: vec![(PathBuf::from(r"C:\Windows\win.ini"), None)],
-            ..Traced::default()
-        };
+        let wanted = ok(Traced::try_new([(PathBuf::from(r"C:\Windows\win.ini"), None)], [], [], []));
         assert_eq!(exit.traced, Some(wanted));
-        let left = std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count();
+        let left = ok(std::fs::read_dir(root.join(".blaze-spawn"))).count();
         assert_eq!(left, 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The variable that makes this test binary [`Tiny`]'s warm launcher.
@@ -2895,18 +2994,25 @@ mod tests {
         }
 
         fn warm(&self) -> Option<Confined> {
-            Some(Confined {
-                program: std::env::current_exe().unwrap(),
-                args: Vec::new(),
-                env: vec![
+            Some(ok(Confined::try_new(
+                ok(std::env::current_exe()),
+                [],
+                [
                     (TINY.into(), "1".into()),
-                    ("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap()),
+                    ("SystemRoot".into(), some(std::env::var_os("SystemRoot"))),
                 ],
-                dir: crate::temp::base(),
-            })
+                crate::temp::base(),
+            )))
         }
 
-        fn hand(&self, command: &Command, _: &Path, handed: &Handed) -> Result<Vec<u8>, crate::ConfineError> {
+        fn hand(
+            &self,
+            command: &Command,
+            _: &Path,
+            handed: &Handed,
+            frame: &mut blaze_own::cap::Vec<u8>,
+            alloc: blaze_own::Alloc<'_>,
+        ) -> Result<(), crate::ConfineError> {
             let arg = |at: usize| {
                 command
                     .args
@@ -2915,14 +3021,19 @@ mod tests {
                     .and_then(|it| it.parse::<i64>().ok())
                     .unwrap_or(0)
             };
-            let mut frame = Vec::with_capacity(TINY_FRAME);
-            frame.extend_from_slice(&((TINY_FRAME - 4) as u32).to_le_bytes());
-            for field in [handed.run, handed.stdin, handed.stdout, handed.stderr, handed.job] {
-                frame.extend_from_slice(&field.to_le_bytes());
+            with alloc = alloc {
+                frame.try_reserve_exact(TINY_FRAME).map_err(crate::ConfineError::Allocation)?;
+                let mut append = |bytes: &[u8]| {
+                    frame.try_extend_from_slice(bytes).map_err(crate::ConfineError::Allocation)
+                };
+                append(&ok(u32::try_from(TINY_FRAME - 4)).to_le_bytes())?;
+                for field in [handed.run, handed.stdin, handed.stdout, handed.stderr, handed.job] {
+                    append(&field.to_le_bytes())?;
+                }
+                append(&arg(0).to_le_bytes()[..4])?;
+                append(&arg(1).to_le_bytes()[..4])?;
             }
-            frame.extend_from_slice(&(arg(0) as i32).to_le_bytes());
-            frame.extend_from_slice(&(arg(1) as u32).to_le_bytes());
-            Ok(frame)
+            Ok(())
         }
     }
 
@@ -2940,17 +3051,17 @@ mod tests {
             if input.read_exact(&mut frame).is_err() {
                 std::process::exit(0);
             }
-            let word = |at: usize| u64::from_le_bytes(frame[at..at + 8].try_into().unwrap());
+            let word = |at: usize| u64::from_le_bytes(ok(frame[at..at + 8].try_into()));
             let (run, handles) = (word(4), [word(12), word(20), word(28), word(36)]);
-            let code = i32::from_le_bytes(frame[44..48].try_into().unwrap());
-            let wait = u32::from_le_bytes(frame[48..52].try_into().unwrap());
+            let code = i32::from_le_bytes(ok(frame[44..48].try_into()));
+            let wait = u32::from_le_bytes(ok(frame[48..52].try_into()));
             if code == LEAVE {
                 std::process::exit(3);
             }
             // SAFETY: the driver duplicated each into this process for this run alone, and named
             // it in this frame only, so each is adopted once.
             let [stdin, stdout, stderr, job] = handles.map(|it| {
-                (it != 0).then(|| unsafe { OwnedHandle::from_raw_handle(it as usize as RawHandle) })
+                (it != 0).then(|| unsafe { OwnedHandle::from_raw_handle(it as RawHandle) })
             });
             std::thread::spawn(move || {
                 drop((stdin, stderr));
@@ -2959,7 +3070,7 @@ mod tests {
                 let code = match code {
                     HOLD => {
                         drop(stdout);
-                        hold(job.as_ref().expect("a run's job"))
+                        hold(some(job.as_ref()))
                     }
                     code => {
                         if let Some(out) = stdout {
@@ -3033,13 +3144,13 @@ mod tests {
 
     /// The run's number, which [`tiny_launcher`] writes to its standard output.
     fn ran(exit: &Exit) -> u64 {
-        u64::from_le_bytes(exit.stdout.as_slice().try_into().expect("the run's number, 8 bytes"))
+        u64::from_le_bytes(ok(exit.stdout.as_slice().try_into()))
     }
 
     #[test]
     fn runs_handed_to_the_warm_launcher_end_with_their_own_codes_and_outputs() {
         let root = dir("warm");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Tiny));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Tiny));
         let mut effects = vec![
             Effect::Spawn { command: tiny(7, 400, b""), tag: Tag(1) },
             Effect::Spawn { command: tiny(9, 0, b"some input"), tag: Tag(2) },
@@ -3049,16 +3160,16 @@ mod tests {
             },
         ];
         let (mut order, mut seen) = (Vec::new(), BTreeMap::new());
-        run_until_idle(&mut driver, &mut effects, |done, _| {
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| {
             order.push(done.tag.0);
             seen.insert(done.tag.0, done.done);
-        }).expect("the effects end");
+        }));
         let (one, two) = (exit(&seen[&1]), exit(&seen[&2]));
         assert_eq!((one.code, two.code), (Some(7), Some(9)), "{seen:?}");
         assert_ne!(ran(one), ran(two));
         assert!(one.stderr.is_empty() && two.stderr.is_empty(), "{seen:?}");
         // Answered out of order: the second first.
-        let at = |tag: u64| order.iter().position(|it| *it == tag).unwrap();
+        let at = |tag: u64| some(order.iter().position(|it| *it == tag));
         assert!(at(2) < at(1), "{order:?}");
         // A spawn with its sandbox off is started as ever.
         let three = exit(&seen[&3]);
@@ -3066,15 +3177,15 @@ mod tests {
         // One launcher took both, and nothing of theirs is left.
         assert_eq!(driver.warms.len(), 1);
         assert!(driver.runs.is_empty() && driver.frames.is_empty());
-        assert_eq!(std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count(), 0);
+        assert_eq!(ok(std::fs::read_dir(root.join(".blaze-spawn"))).count(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_killed_handed_run_ends_and_the_launcher_takes_the_next() {
         let root = dir("warm-kill");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Tiny));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Tiny));
         let mut out = Vec::new();
         driver.submit(&mut vec![Effect::Spawn { command: tiny(HOLD, 0, b""), tag: Tag(1) }]);
         // Long enough, mostly, for the launcher to start its program in the run's job.
@@ -3088,26 +3199,26 @@ mod tests {
         // Ended as it ran (the kill's code), or refused its start (the launcher's could-not).
         let could_not = crate::exit::Exit::CouldNot.code();
         assert!(
-            [Some(process::KILLED as i32), Some(could_not)].contains(&killed.code),
+            [Some(i32::from_ne_bytes(process::KILLED.to_ne_bytes())), Some(could_not)].contains(&killed.code),
             "{killed:?}"
         );
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(4, 0, b""), tag: Tag(2) }]);
         assert_eq!(exit(&seen[&2]).code, Some(4));
         assert_eq!(driver.warms.len(), 1);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_launcher_that_ends_fails_its_runs_naming_it_and_the_next_run_starts_another() {
         let root = dir("warm-end");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Tiny));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Tiny));
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(0, 0, b""), tag: Tag(1) }]);
         assert_eq!(exit(&seen[&1]).code, Some(0));
-        let first = driver.warm_now.expect("a launcher runs");
+        let first = some(driver.warm_now);
         let seen =
             run(&mut driver, vec![Effect::Spawn { command: tiny(LEAVE, 0, b""), tag: Tag(2) }]);
-        let program = std::env::current_exe().unwrap().display().to_string();
+        let program = ok(std::env::current_exe()).display().to_string();
         match &seen[&2] {
             Done::Failed(why) => {
                 assert!(why.0.starts_with("tiny-run: the sandbox's warm launcher "), "{why:?}");
@@ -3118,10 +3229,10 @@ mod tests {
         }
         assert!(driver.warm_now.is_none() && !driver.warms.contains(first));
         // The end of the launcher let go, posted late: a stale handle, dropped.
-        driver.port.post(KEY_WARM, 0, first.to_bits() as usize).unwrap();
+        ok(driver.port.post(KEY_WARM, 0, ok(usize::try_from(first.to_bits()))));
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(5, 0, b""), tag: Tag(3) }]);
         assert_eq!(exit(&seen[&3]).code, Some(5));
-        let second = driver.warm_now.expect("another launcher");
+        let second = some(driver.warm_now);
         assert_ne!(second, first);
         // An answer for a run not in flight is the launcher's fault: it ends, failing the run.
         let seen =
@@ -3134,17 +3245,17 @@ mod tests {
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(6, 0, b""), tag: Tag(5) }]);
         assert_eq!(exit(&seen[&5]).code, Some(6));
         assert!(driver.runs.is_empty());
-        assert_eq!(std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count(), 0);
+        assert_eq!(ok(std::fs::read_dir(root.join(".blaze-spawn"))).count(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
-    /// A warm handed run: on the polling thread it allocates the frame `Tiny::hand` returns,
+    /// A warm handed run: on the polling thread it allocates the frame `Tiny::hand` fills,
     /// the `Exit` its completion boxes and its output's bytes, and nothing of the driver's.
     #[test]
     fn a_warm_handed_run_allocates_only_its_frame_exit_and_output() {
         let root = dir("budget-warm");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Tiny));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Tiny));
         let mut effects = Vec::with_capacity(4);
         let mut out = Vec::with_capacity(16);
         for round in 0..6 {
@@ -3168,12 +3279,12 @@ mod tests {
             }
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Listens, connects, sends each way, hangs up each end and stops listening.
     fn round_trip(root: &Path, at: Address) {
-        let mut driver = Iocp::new(root, 1).unwrap();
+        let mut driver = ok(Iocp::new(root, 1));
         let effects = vec![
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
             Effect::Connect { at, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -3184,7 +3295,7 @@ mod tests {
     #[test]
     fn a_unix_socket_someone_listens_on_is_refused() {
         let root = dir("taken");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         let mut out = Vec::new();
         driver.submit(&mut vec![Effect::Listen { at: Address::Unix(name("s")), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
         driver.poll(&mut out, Deadline::PASSED);
@@ -3199,17 +3310,17 @@ mod tests {
         assert!(matches!(&seen[&2], Done::Failed(why) if why.0.contains("listens")), "{seen:?}");
         assert_eq!(seen[&1], Done::Unlistened);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_tcp_round_trip() {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = free.local_addr().unwrap();
+        let free = ok(std::net::TcpListener::bind("127.0.0.1:0"));
+        let at = ok(free.local_addr());
         drop(free);
         let root = dir("tcp");
         round_trip(&root, Address::Tcp(at));
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The file effects, one after another, end as on the threads driver (a mode Windows keeps
@@ -3218,7 +3329,7 @@ mod tests {
     fn files_end_as_on_threads() {
         let file = name("vfs/journal");
         let (ours, theirs) = (dir("files"), dir("files-threads"));
-        let mut iocp = Iocp::new(&ours, 2).unwrap();
+        let mut iocp = ok(Iocp::new(&ours, 2));
         let ran = file_script(&mut iocp, &file);
         let threads = file_script(&mut Threads::new(&theirs, 2), &file);
         // Shared blocks on ReFS; elsewhere an error naming the file system.
@@ -3245,20 +3356,20 @@ mod tests {
             ],
         );
         assert_eq!(seen[&1], Done::Moded);
-        assert!(std::fs::metadata(ours.join("vfs/moved")).unwrap().permissions().readonly());
+        assert!(ok(std::fs::metadata(ours.join("vfs/moved"))).permissions().readonly());
         let seen = run(&mut iocp, vec![Effect::Mode { file: moved, mode: 0o755, tag: Tag(3) }]);
         assert_eq!(seen[&3], Done::Moded);
-        assert!(!std::fs::metadata(ours.join("vfs/moved")).unwrap().permissions().readonly());
+        assert!(!ok(std::fs::metadata(ours.join("vfs/moved"))).permissions().readonly());
         drop(iocp);
         for it in [ours, theirs] {
-            std::fs::remove_dir_all(it).unwrap();
+            ok(std::fs::remove_dir_all(it));
         }
     }
 
     #[test]
     fn a_watch_hears_a_file_written_under_it_and_nothing_outside_then_ends() {
         let root = dir("watch");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         run(
             &mut driver,
             vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }],
@@ -3273,7 +3384,7 @@ mod tests {
         while !ended && Instant::now() < deadline {
             if !asked_end {
                 n += 1;
-                std::fs::write(root.join("outside"), b"not watched").unwrap();
+                ok(std::fs::write(root.join("outside"), b"not watched"));
                 driver.submit(&mut vec![Effect::Write {
                     file: name("src/deep/lib.rs"),
                     bytes: b"fn f() {}".to_vec(),
@@ -3301,7 +3412,7 @@ mod tests {
         assert!(heard.iter().all(|it| it.is_under(&name("src"))), "{heard:?}");
         run(&mut driver, Vec::new());
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The batches of a journal of `dir` from `since` until `enough` says so of them (or 20
@@ -3352,8 +3463,8 @@ mod tests {
     fn a_journal_from_its_cursor_hears_what_changed_while_it_was_unwatched() {
         let root = dir("journal");
         let src = root.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        ok(std::fs::create_dir_all(&src));
+        let mut driver = ok(Iocp::new(&root, 2));
         let first = journal(&mut driver, "src", Cursor::None, |it| !it.is_empty());
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(
@@ -3362,17 +3473,17 @@ mod tests {
         );
         let saved = first[0].cursor;
         let (volume, id, at) = usn(saved);
-        std::fs::write(src.join("a.rs"), b"fn a() {}").unwrap();
-        std::fs::rename(src.join("a.rs"), src.join("b.rs")).unwrap();
-        std::fs::write(src.join("gone.rs"), b"").unwrap();
-        std::fs::remove_file(src.join("gone.rs")).unwrap();
-        std::fs::write(root.join("outside.rs"), b"not watched").unwrap();
+        ok(std::fs::write(src.join("a.rs"), b"fn a() {}"));
+        ok(std::fs::rename(src.join("a.rs"), src.join("b.rs")));
+        ok(std::fs::write(src.join("gone.rs"), b""));
+        ok(std::fs::remove_file(src.join("gone.rs")));
+        ok(std::fs::write(root.join("outside.rs"), b"not watched"));
         // A directory made, filled and renamed: its file is named where it is now.
-        std::fs::create_dir(src.join("new")).unwrap();
-        std::fs::write(src.join("new/f.rs"), b"fn f() {}").unwrap();
-        std::fs::rename(src.join("new"), src.join("moved")).unwrap();
+        ok(std::fs::create_dir(src.join("new")));
+        ok(std::fs::write(src.join("new/f.rs"), b"fn f() {}"));
+        ok(std::fs::rename(src.join("new"), src.join("moved")));
         let batches = journal(&mut driver, "src", saved, |it| it.iter().any(|it| it.caught_up));
-        let caught = batches.iter().position(|it| it.caught_up).expect("caught up");
+        let caught = some(batches.iter().position(|it| it.caught_up));
         assert!(batches[..caught].iter().all(|it| !it.caught_up));
         let files: Vec<&str> =
             batches.iter().flat_map(|it| &it.files).map(FileName::as_str).collect();
@@ -3386,20 +3497,20 @@ mod tests {
         let whole: Vec<_> = batches.iter().filter_map(|it| it.whole).collect();
         assert!(whole.contains(&Lost::Unnamed), "{whole:?}");
         assert!(lost.iter().all(|(_, why)| *why == Lost::Unnamed) && whole.iter().all(|why| *why == Lost::Unnamed), "{lost:?} {whole:?}");
-        let (volume_now, id_now, next) = usn(batches.last().unwrap().cursor);
+        let (volume_now, id_now, next) = usn(some(batches.last()).cursor);
         assert_eq!((volume_now, id_now), (volume, id));
         assert!(next > at);
         let cursors: Vec<i64> = batches.iter().map(|it| usn(it.cursor).2).collect();
         assert!(cursors.windows(2).all(|it| it[0] <= it[1]), "{cursors:?}");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_cursor_of_another_journal_is_a_reset() {
         let root = dir("journal-reset");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Iocp::new(&root, 1));
         let first = journal(&mut driver, "src", Cursor::None, |it| !it.is_empty());
         let (volume, id, next) = usn(first[0].cursor);
         for since in [
@@ -3414,21 +3525,20 @@ mod tests {
             assert_eq!((volume_now, id_now), (volume, id));
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn stamps_of_a_file_a_directory_a_missing_name_and_links() {
         let root = dir("stamps");
-        std::fs::create_dir_all(root.join("a/d")).unwrap();
-        std::fs::write(root.join("a/f"), b"hello").unwrap();
+        ok(std::fs::create_dir_all(root.join("a/d")));
+        ok(std::fs::write(root.join("a/f"), b"hello"));
         // A junction needs no privilege; a symbolic link needs developer mode or elevation.
-        let made = std::process::Command::new(system().join("cmd.exe"))
+        let made = ok(std::process::Command::new(system().join("cmd.exe"))
             .args(["/d", "/c", "mklink", "/J"])
             .arg(root.join("a").join("j"))
             .arg(root.join("a").join("d"))
-            .output()
-            .unwrap();
+            .output());
         assert!(made.status.success(), "{made:?}");
         let symlink =
             std::os::windows::fs::symlink_file(root.join("a").join("f"), root.join("a").join("s"))
@@ -3437,7 +3547,7 @@ mod tests {
         for it in ["a/f", "a/d", "a/missing", "a/missing/deeper", "a/j", "a/s"] {
             assert!(names.push_str(it));
         }
-        let stamps = stamps(&root, &names).unwrap();
+        let stamps = ok(stamps(&root, &names));
         let (file, dir_, missing, deeper, junction, link) =
             (stamps[0], stamps[1], stamps[2], stamps[3], stamps[4], stamps[5]);
         assert!(
@@ -3455,7 +3565,7 @@ mod tests {
             true => assert!(link.is_link() && link.ino != file.ino, "{link:?}"),
             false => assert_eq!(link, Stamp::GONE),
         }
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        let mut driver = ok(Iocp::new(&root, 2));
         let seen = run(
             &mut driver,
             vec![
@@ -3469,23 +3579,23 @@ mod tests {
         // The listing's stamps are the ones a handle of each gives.
         let mut wanted = crate::ListingBuilder::new(name("a"));
         for (leaf, stamp) in [("d", dir_), ("f", file), ("j", junction)] {
-            wanted.push(leaf.as_bytes(), stamp).unwrap();
+            ok(wanted.push(leaf.as_bytes(), stamp));
         }
         if symlink {
-            wanted.push(b"s", link).unwrap();
+            ok(wanted.push(b"s", link));
         }
-        assert_eq!(seen[&2], Done::Entries(Box::new(wanted.finish().unwrap())));
+        assert_eq!(seen[&2], Done::Entries(Box::new(ok(wanted.finish()))));
         assert!(
             matches!(seen[&3], Done::Failed(_)) && matches!(seen[&4], Done::Failed(_)),
             "{seen:?}"
         );
         // A write moves the file's stamp and no other.
-        std::fs::write(root.join("a/f"), b"hello, again").unwrap();
-        let again = super::stamps(&root, &names).unwrap();
+        ok(std::fs::write(root.join("a/f"), b"hello, again"));
+        let again = ok(super::stamps(&root, &names));
         assert!(again[0].moved(&file) && again[0].ino == file.ino && again[0].size == 12);
         assert_eq!(&again[1..5], &stamps[1..5]);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A flush of nothing watched, or of a `ReadDirectoryChangesW` watch, which has no
@@ -3493,8 +3603,8 @@ mod tests {
     #[test]
     fn a_flush_with_no_journal_fails_naming_why() {
         let root = dir("flush");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Iocp::new(&root, 1));
         let seen = run(&mut driver, vec![Effect::Flush { watch: Tag(7), tag: Tag(8) }]);
         assert!(
             matches!(&seen[&8], Done::Failed(why) if why.0.contains("nothing is watched")),
@@ -3504,15 +3614,15 @@ mod tests {
         let mut effects =
             vec![Effect::Flush { watch: Tag(7), tag: Tag(9) }, Effect::Unwatch { tag: Tag(7) }];
         let (mut refused, mut ended) = (false, false);
-        run_until_idle(&mut driver, &mut effects, |it, _| match (it.tag.0, it.done) {
+        ok(run_until_idle(&mut driver, &mut effects, |it, _| match (it.tag.0, it.done) {
             (9, Done::Failed(why)) => refused = why.0.contains("no barrier"),
             (7, Done::Changed { .. }) => {}
             (7, Done::Unwatched) => ended = true,
             other => panic!("{other:?}"),
-        }).expect("the effects end");
+        }));
         assert!(refused && ended);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A flush of a journal's watch is told after the batch that names every file written
@@ -3523,8 +3633,8 @@ mod tests {
     fn a_journals_flush_follows_the_changes_before_it_and_writes_nothing() {
         let root = dir("journal-flush");
         let src = root.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        ok(std::fs::create_dir_all(&src));
+        let mut driver = ok(Iocp::new(&root, 2));
         let mut out = Vec::new();
         let mut until = |driver: &mut Iocp, flush: Tag, heard: &mut Vec<FileName>| {
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -3555,8 +3665,8 @@ mod tests {
         until(&mut driver, Tag(8), &mut heard);
         for round in 0..20u64 {
             let file = format!("src/deep/edit-{round}.rs");
-            std::fs::create_dir_all(src.join("deep")).unwrap();
-            std::fs::write(root.join(&file), b"edited").unwrap();
+            ok(std::fs::create_dir_all(src.join("deep")));
+            ok(std::fs::write(root.join(&file), b"edited"));
             heard.clear();
             let flush = Tag(100 + round);
             driver.submit(&mut vec![Effect::Flush { watch: Tag(7), tag: flush }]);
@@ -3568,16 +3678,16 @@ mod tests {
             until(&mut driver, quiet, &mut heard);
         }
         let mut names: Vec<_> =
-            std::fs::read_dir(&src).unwrap().map(|it| it.unwrap().file_name()).collect();
+            ok(std::fs::read_dir(&src)).map(|it| ok(it).file_name()).collect();
         names.sort();
         assert_eq!(names, ["deep"], "a flush writes nothing into the watched directory");
         let mut effects = vec![Effect::Unwatch { tag: Tag(7) }];
-        run_until_idle(&mut driver, &mut effects, |it, _| {
+        ok(run_until_idle(&mut driver, &mut effects, |it, _| {
             assert!(matches!(it.done, Done::Journaled(_) | Done::Unwatched), "{it:?}");
-        }).expect("the effects end");
+        }));
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The slab of requests answers as the map of serial ids it replaces, over random makes,
@@ -3592,7 +3702,7 @@ mod tests {
         type Of = blaze_mem::Handle<Model>;
         for seed in 0..64 {
             let mut rng = crate::sim::Rng::new(seed);
-            let mut slab: Slab<Model> = Slab::new(1 << 12, MemTag::Io).unwrap();
+            let mut slab: Slab<Model> = ok(Slab::new(1 << 12, MemTag::Io));
             let mut map: Map<u64, Tag, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             let mut next = 0u64;
             let (mut live, mut ended): (Vec<(u64, Of)>, Vec<(u64, Of)>) = (Vec::new(), Vec::new());
@@ -3607,13 +3717,13 @@ mod tests {
                         next += 1;
                     }
                     2 if !live.is_empty() => {
-                        let (id, handle) = live.swap_remove(rng.below(live.len() as u64) as usize);
+                        let (id, handle) = live.swap_remove(rng.index(live.len()));
                         assert_eq!(slab.remove(handle).map(|it| it.tag), map.remove(&id));
                         ended.push((id, handle));
                     }
                     _ if !live.is_empty() => {
-                        let (id, handle) = live[rng.below(live.len() as u64) as usize];
-                        let model = slab.get(handle).expect("a live request");
+                        let (id, handle) = live[rng.index(live.len())];
+                        let model = some(slab.get(handle));
                         assert_eq!(Some(&model.tag), map.get(&id));
                         // SAFETY: the head of a model in the slab, which is alive.
                         let bits = unsafe { Head::id_of(model.head.overlapped()) };
@@ -3622,7 +3732,7 @@ mod tests {
                     _ => {}
                 }
                 if !ended.is_empty() {
-                    let (id, handle) = ended[rng.below(ended.len() as u64) as usize];
+                    let (id, handle) = ended[rng.index(ended.len())];
                     assert!(slab.get(handle).is_none() && !slab.contains(handle));
                     assert!(!map.contains_key(&id));
                 }
@@ -3636,8 +3746,8 @@ mod tests {
     #[test]
     fn a_packet_of_a_request_ended_and_its_slot_reused_is_stale() {
         let root = dir("stale");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Iocp::new(&root, 1));
         driver.submit(&mut vec![Effect::Watch { dir: name("src"), tag: Tag(1) }]);
         let ended = driver.watches[&Tag(1)];
         let seen = run(&mut driver, vec![Effect::Unwatch { tag: Tag(1) }]);
@@ -3652,7 +3762,7 @@ mod tests {
         let late = Head::new(ended.to_bits());
         // SAFETY: `late` lives on this frame until after the loop below has taken the packet
         // (or the test has failed), and does not move.
-        unsafe { sys::post_head(driver.port.raw(), late.overlapped()) }.unwrap();
+        ok(unsafe { sys::post_head(driver.port.raw(), late.overlapped()) });
         let mut out = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while driver.stale() == 0 && Instant::now() < deadline {
@@ -3666,7 +3776,7 @@ mod tests {
         assert_eq!(driver.stale(), 1);
         drop(driver);
         drop(late);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Polls until `out` holds `n` completions.
@@ -3683,8 +3793,8 @@ mod tests {
     #[test]
     fn a_warm_sync_stat_and_read_allocate_only_the_read() {
         let root = dir("budget-files");
-        std::fs::write(root.join("f"), b"hello").unwrap();
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        ok(std::fs::write(root.join("f"), b"hello"));
+        let mut driver = ok(Iocp::new(&root, 2));
         let file = name("f");
         let mut effects = Vec::with_capacity(8);
         let mut out = Vec::with_capacity(64);
@@ -3701,7 +3811,7 @@ mod tests {
                 until(&mut driver, &mut out, 3);
             });
             assert!(out.iter().all(|it| !matches!(it.done, Done::Failed(_))), "{out:?}");
-            let read = out.iter().find(|it| it.tag == Tag(3)).unwrap();
+            let read = some(out.iter().find(|it| it.tag == Tag(3)));
             assert_eq!(read.done, Done::Read(b"hello".to_vec()));
             if round > 0 {
                 assert!(
@@ -3712,11 +3822,102 @@ mod tests {
             }
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn synchronous_send_failures_drain_the_queue_in_order() {
+        let root = dir("refused-sends");
+        let mut driver = ok(Iocp::new(&root, 1));
+        // A listening socket deterministically refuses sends without posting packets.
+        let listener = ok(std::net::TcpListener::bind("127.0.0.1:0"));
+        let socket: OwnedSocket = listener.into();
+        ok(driver.port.associate(net::raw(&socket).as_handle()));
+        let conn = adopt(&mut driver.conns, socket);
+        let (id, connection) = ok(driver.connection(conn));
+        const COUNT: usize = 4096;
+        for n in 0..COUNT {
+            connection.sends.push_back((Tag(ok(u64::try_from(n))), vec![1]));
+        }
+        let first = some(driver.serve_sends(id));
+        driver.put(first);
+        assert!(driver.requests.is_empty());
+        assert_eq!(driver.ready.len(), COUNT);
+        for (n, completion) in driver.ready.iter().enumerate() {
+            assert_eq!(completion.tag, Tag(ok(u64::try_from(n))));
+            assert!(matches!(completion.done, Done::Broken { .. }));
+        }
+    }
+
+    #[test]
+    fn positional_writes_cannot_select_overlapped_append() {
+        let root = dir("positional");
+        ok(std::fs::write(root.join("file"), b"before"));
+        let mut driver = ok(Iocp::new(&root, 1));
+        let seen = run(
+            &mut driver,
+            vec![
+                Effect::WriteAt {
+                    file: name("file"),
+                    at: u64::MAX,
+                    bytes: vec![1],
+                    tag: Tag(1),
+                },
+                Effect::Read { file: name("file"), at: i64::MAX.unsigned_abs(), len: 1, tag: Tag(2) },
+            ],
+        );
+        assert!(matches!(&seen[&1], Done::Failed(_)));
+        assert!(matches!(&seen[&2], Done::Failed(_)));
+        assert!(!driver.readers.contains_key(&name("file")));
+        assert_eq!(ok(std::fs::read(root.join("file"))).as_slice(), b"before");
+        drop(driver);
+        ok(std::fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn a_rename_forgets_handles_reopened_while_it_was_queued() {
+        let root = dir("rename-overlap");
+        ok(std::fs::write(root.join("old"), b"before"));
+        let mut driver = ok(Iocp::new(&root, 1));
+        let old = name("old");
+        // Hold the rename in the backlog until both caches have reopened its source.
+        driver.at_threads = WORK;
+        driver.submit(&mut vec![Effect::RenameUnsynced {
+            from: old.clone(),
+            to: name("moved"),
+            tag: Tag(1),
+        }]);
+        driver.at_threads = 0;
+        let (read, _) = ok(driver.cached(&old, files::Access::Read));
+        let (append, _) = ok(driver.cached(&old, files::Access::Append));
+        release(&mut driver.files, append);
+
+        let mut out = Vec::new();
+        until(&mut driver, &mut out, 1);
+        assert_eq!(out[0].done, Done::Renamed);
+        assert!(!driver.readers.contains_key(&old));
+        assert!(!driver.appenders.contains_key(&old));
+        // The old read is still live until its last user releases it.
+        assert!(driver.files.contains(read));
+        release(&mut driver.files, read);
+        assert!(!driver.files.contains(read));
+        let seen = run(&mut driver, vec![Effect::Append {
+            file: old,
+            bytes: b"after".to_vec(),
+            tag: Tag(2),
+        }]);
+        assert_eq!(seen[&2], Done::Appended);
+        assert_eq!(ok(std::fs::read(root.join("old"))).as_slice(), b"after");
+        assert_eq!(ok(std::fs::read(root.join("moved"))).as_slice(), b"before");
     }
 
     fn patterned(size: usize, salt: u8) -> Vec<u8> {
-        (0..size).map(|n| (n as u8).wrapping_mul(31) ^ (n >> 8) as u8 ^ salt).collect()
+        (0..size)
+            .map(|n| {
+                let [lo, hi, ..] = n.to_le_bytes();
+                lo.wrapping_mul(31) ^ hi ^ salt
+            })
+            .collect()
     }
 
     /// Whole reads, which run on the driver's threads, each opening the file it reads: every
@@ -3727,16 +3928,16 @@ mod tests {
         let root = dir("whole");
         let sizes = [0, 1, 4096, (64 << 10) + 3];
         for (n, &size) in sizes.iter().enumerate() {
-            std::fs::write(root.join(format!("f{n}")), patterned(size, 0)).unwrap();
+            ok(std::fs::write(root.join(format!("f{n}")), patterned(size, 0)));
         }
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        let mut driver = ok(Iocp::new(&root, 2));
         let mut asked: Vec<_> = (0..sizes.len())
-            .map(|n| Effect::ReadAll { file: name(&format!("f{n}")), tag: Tag(n as u64) })
+            .map(|n| Effect::ReadAll { file: name(&format!("f{n}")), tag: Tag(ok(u64::try_from(n))) })
             .collect();
         asked.push(Effect::ReadAll { file: name("missing"), tag: Tag(99) });
         let seen = run(&mut driver, asked);
         for (n, &size) in sizes.iter().enumerate() {
-            assert_eq!(seen[&(n as u64)], Done::Read(patterned(size, 0)), "{size} bytes");
+            assert_eq!(seen[&ok(u64::try_from(n))], Done::Read(patterned(size, 0)), "{size} bytes");
         }
         assert_eq!(seen[&99], Done::Read(Vec::new()));
         let last = name(&format!("f{}", sizes.len() - 1));
@@ -3744,12 +3945,12 @@ mod tests {
             run(&mut driver, vec![Effect::Read { file: last.clone(), at: 1, len: 2, tag: Tag(1) }]);
         assert_eq!(seen[&1], Done::Read(patterned(3, 0)[1..].to_vec()));
         assert!(driver.readers.contains_key(&last), "a read at an offset keeps its handle by name");
-        std::fs::write(root.join("new"), patterned(5000, 7)).unwrap();
-        std::fs::rename(root.join("new"), root.join(last.as_str())).unwrap();
+        ok(std::fs::write(root.join("new"), patterned(5000, 7)));
+        ok(std::fs::rename(root.join("new"), root.join(last.as_str())));
         let seen = run(&mut driver, vec![Effect::ReadAll { file: last, tag: Tag(2) }]);
         assert_eq!(seen[&2], Done::Read(patterned(5000, 7)));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A warm batch of whole reads: the driver's threads allocate at most each one's bytes,
@@ -3759,17 +3960,17 @@ mod tests {
         let root = dir("budget-whole");
         const FILES: usize = 64;
         for n in 0..FILES {
-            std::fs::write(root.join(format!("f{n}")), patterned(20 << 10, n as u8)).unwrap();
+            ok(std::fs::write(root.join(format!("f{n}")), patterned(20 << 10, ok(u8::try_from(n)))));
         }
         let files: Vec<_> = (0..FILES).map(|n| name(&format!("f{n}"))).collect();
-        let mut driver = Iocp::new(&root, 4).unwrap();
+        let mut driver = ok(Iocp::new(&root, 4));
         let mut effects = Vec::with_capacity(FILES);
         let mut out = Vec::with_capacity(FILES);
         for round in 0..4 {
             let mut asked: Vec<_> = files
                 .iter()
                 .enumerate()
-                .map(|(n, file)| Effect::ReadAll { file: file.clone(), tag: Tag(n as u64) })
+                .map(|(n, file)| Effect::ReadAll { file: file.clone(), tag: Tag(ok(u64::try_from(n))) })
                 .collect();
             out.clear();
             let before = driver.thread_allocations.load(core::sync::atomic::Ordering::Relaxed);
@@ -3781,18 +3982,18 @@ mod tests {
             let threads =
                 driver.thread_allocations.load(core::sync::atomic::Ordering::Relaxed) - before;
             for done in &out {
-                assert_eq!(done.done, Done::Read(patterned(20 << 10, done.tag.0 as u8)));
+                assert_eq!(done.done, Done::Read(patterned(20 << 10, ok(u8::try_from(done.tag.0)))));
             }
             if round > 0 {
                 assert_eq!(used.allocations, 0, "the polling thread, for {FILES} whole reads");
                 assert!(
-                    threads <= FILES as u64,
+                    threads <= ok(u64::try_from(FILES)),
                     "the threads made {threads} allocations for {FILES} whole reads"
                 );
             }
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Reads at offsets of a file whose handle is kept, which the cache holds: their calls end
@@ -3801,8 +4002,8 @@ mod tests {
     fn cached_reads_that_end_at_once_post_no_packet() {
         let root = dir("skip");
         let whole = patterned(4096, 3);
-        std::fs::write(root.join("f"), &whole).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::write(root.join("f"), &whole));
+        let mut driver = ok(Iocp::new(&root, 1));
         let file = name("f");
         const READS: u64 = 64;
         let asked = (0..READS)
@@ -3811,7 +4012,7 @@ mod tests {
         let packets = driver.packets;
         let seen = run(&mut driver, asked);
         for n in 0..READS {
-            let at = (n * 61) as usize;
+            let at = ok(usize::try_from(n * 61));
             assert_eq!(seen[&n], Done::Read(whole[at..at + 16].to_vec()), "read {n}");
         }
         let posted = driver.packets - packets;
@@ -3822,13 +4023,13 @@ mod tests {
         );
         assert_eq!(at_end[&0], Done::Read(whole[4090..].to_vec()));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_warm_timer_allocates_nothing() {
         let root = dir("budget-timer");
-        let mut driver = Iocp::new(root.path(), 1).unwrap();
+        let mut driver = ok(Iocp::new(root.path(), 1));
         let mut effects = Vec::with_capacity(4);
         let mut out = Vec::with_capacity(16);
         for round in 0..4 {
@@ -3849,9 +4050,12 @@ mod tests {
     /// and the names in it.
     fn changes(out: &[Completion]) -> u64 {
         out.iter()
-            .map(|it| match &it.done {
-                Done::Changed { files, .. } => u64::from(files.capacity() > 0) + files.len() as u64,
-                _ => 0,
+            .map(|it| {
+                if let Done::Changed { files, .. } = &it.done {
+                    u64::from(files.capacity() > 0) + ok(u64::try_from(files.len()))
+                } else {
+                    0
+                }
             })
             .sum()
     }
@@ -3861,8 +4065,8 @@ mod tests {
     #[test]
     fn a_warm_watch_allocates_only_its_changes() {
         let root = dir("budget-watch");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Iocp::new(&root, 1));
         let mut effects = Vec::with_capacity(4);
         let mut out = Vec::with_capacity(64);
         let wanted = name("src/f.rs");
@@ -3875,7 +4079,7 @@ mod tests {
                 driver.submit(&mut effects);
                 driver.poll(&mut out, Deadline::PASSED);
             });
-            std::fs::write(root.join("src/f.rs"), round.to_ne_bytes()).unwrap();
+            ok(std::fs::write(root.join("src/f.rs"), round.to_ne_bytes()));
             let mut used = added.allocations;
             let deadline = Instant::now() + Duration::from_secs(10);
             let heard = |out: &[Completion]| {
@@ -3912,7 +4116,7 @@ mod tests {
             }
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A warm send and receive on a connection, each handed the buffer the last gave back,
@@ -3920,14 +4124,14 @@ mod tests {
     #[test]
     fn a_warm_connection_sends_and_receives_into_buffers_handed_back() {
         let root = dir("budget-conn");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         let mut out = Vec::with_capacity(16);
         driver.submit(&mut vec![Effect::Listen {
-            at: Address::Tcp("127.0.0.1:0".parse().unwrap()),
+            at: Address::Tcp(ok("127.0.0.1:0".parse())),
             options: crate::sockopt::Tcp::DEFAULT,
             tag: Tag(1),
         }]);
-        let at = driver.local_addr(Tag(1)).unwrap();
+        let at = some(driver.local_addr(Tag(1)));
         driver.submit(&mut vec![Effect::Connect { at: Address::Tcp(at), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) }]);
         until(&mut driver, &mut out, 2);
         let (mut server, mut client) = (None, None);
@@ -3938,7 +4142,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let (server, client) = (server.unwrap(), client.unwrap());
+        let (server, client) = (some(server), some(client));
         let mut effects = Vec::with_capacity(4);
         let (mut sending, mut receiving) = (Vec::new(), Vec::new());
         for round in 0..4 {
@@ -3987,6 +4191,6 @@ mod tests {
         );
         assert!(driver.conns.is_empty(), "a hung-up connection is closed once nothing is on it");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 }

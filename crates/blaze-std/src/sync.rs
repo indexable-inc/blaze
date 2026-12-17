@@ -14,6 +14,8 @@
 //! | cache a pure function's value per key, shared by threads, never waiting | [`Memo`] (its compute [`Immutable`]) |
 //! | hand values from one task to another | [`Chan`] (bounded only) |
 //! | count, flag, publish once, number events | [`Counter`], [`Flag`], [`PublishOnce`], [`Seq`] |
+//! | publish a replaceable scalar | [`PublishedUsize`], [`PublishedU64`], [`PublishedBool`] |
+//! | count statistics without wrapping | [`MonotonicCounter`] |
 //! | hold two locks | [`RankedLock`], in rank order ([`ranks`]) |
 //!
 //! And the pieces under them, each the one structure its rule names:
@@ -67,6 +69,7 @@ mod once_tests;
 // A value one owner fills once while readers read it in place or wait through their `Cx`
 // (D179's PUBLISHED).
 mod published;
+mod publication;
 // A value per key computed by a pure function outside every lock, the first publish kept,
 // read lock-free in place (D179's CLAIMED, each value PUBLISHED; shared-memo.md).
 #[expect(unsafe_code, reason = "`Memo`'s published entry and table pointers and its `Send`/`Sync`/`Immutable` impls, with their SAFETY")]
@@ -82,6 +85,7 @@ pub use home::{LocalLazy, LocalLock, LocalOnce};
 pub use ranks::{Order, Rank, RankedGuard, RankedLock, Unranked};
 pub use once::{Once, OnceError};
 pub use published::{Published, PublishedError, Publisher};
+pub use publication::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};
 pub use sharded_flight::{ClaimResult, FlightGuard, ShardedFlight};
 pub use swap::Swap;
 
@@ -292,10 +296,10 @@ pub(crate) fn wait_ready<T, R>(
             if let Some(got) = ready(&mut held) {
                 return Ok(got);
             }
-            if let Some(deadline) = deadline
-                && deadline.passed(io.now())
-            {
-                return Err(Stopped::Deadline { span: cx.name(), at: deadline.get() });
+            if let Some(deadline) = deadline {
+                if deadline.passed(io.now()) {
+                    return Err(Stopped::Deadline { span: cx.name(), at: deadline.get() });
+                }
             }
         }
     })

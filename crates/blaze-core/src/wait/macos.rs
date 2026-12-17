@@ -82,7 +82,8 @@ static TIMEBASE: AtomicU64 = AtomicU64::new(0);
 fn timebase() -> io::Result<(u32, u32)> {
     let known = TIMEBASE.load(Ordering::Relaxed);
     if known != 0 {
-        return Ok(((known >> 32) as u32, known as u32));
+        let [a, b, c, d, e, f, g, h] = known.to_be_bytes();
+        return Ok((u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h])));
     }
     let mut base = Timebase::default();
     // SAFETY: a struct for the kernel to write.
@@ -121,7 +122,11 @@ pub(crate) fn process_age() -> io::Result<Duration> {
     // sys/resource.h: ri_proc_start_abstime is word 8 following the UUID in rusage_info_v4.
     const START_ABSTIME: usize = 8;
     // SAFETY: filled by the call that returned 0.
-    let began = unsafe { info.assume_init() }.words[START_ABSTIME];
+    let began = unsafe { info.assume_init() }
+        .words
+        .get(START_ABSTIME)
+        .copied()
+        .ok_or_else(|| io::Error::other("proc_pid_rusage: missing process start time"))?;
     let (numer, denom) = timebase()?;
     // SAFETY: a read of Mach's clock.
     let now = unsafe { mach_absolute_time() };
@@ -137,7 +142,9 @@ pub(crate) fn process_age() -> io::Result<Duration> {
 /// clock's end where that is past it.
 fn mach_after(left: Duration) -> io::Result<u64> {
     let (numer, denom) = timebase()?;
-    let ticks = left.as_nanos().saturating_mul(u128::from(denom)).div_ceil(u128::from(numer));
+    let scaled = left.as_nanos().saturating_mul(u128::from(denom));
+    let unit = u128::from(numer);
+    let ticks = scaled / unit + u128::from(scaled % unit != 0);
     // SAFETY: a read of Mach's clock.
     let now = unsafe { mach_absolute_time() };
     Ok(now.saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX)))
@@ -230,7 +237,7 @@ fn address_once(word: &AtomicU32, expected: u32, left: Option<Duration>) -> io::
         // is never a bad address): waited for again.
         Some(code) if code == i32::from(Errno::NoMem.raw()) || code == i32::from(Errno::Fault.raw()) => Ok(Once::Spurious),
         // alloc: an error.
-        _ => Err(io::Error::new(
+        Some(_) | None => Err(io::Error::new(
             error.kind(),
             format!("os_sync_wait_on_address_with_deadline: {error}"),
         )),
@@ -283,7 +290,7 @@ pub(crate) fn wait_shared(
             // The header's transient returns under low memory: waited for again.
             Some(code) if code == i32::from(Errno::NoMem.raw()) || code == i32::from(Errno::Fault.raw()) => Ok(Once::Spurious),
             // alloc: an error.
-            _ => Err(io::Error::new(
+            Some(_) | None => Err(io::Error::new(
                 error.kind(),
                 format!("os_sync_wait_on_address_with_deadline, shared: {error}"),
             )),
@@ -309,7 +316,7 @@ pub(crate) fn wake_shared(word: &AtomicU64) {
 /// # Safety
 ///
 /// `changes` points at `nchanges` `kevent`s to read and `events` at room for `room` to write,
-/// both valid until this returns.
+/// both aligned, mutually disjoint and valid until this returns. The output is exclusively borrowed.
 pub(crate) unsafe fn kevent(
     what: &'static str,
     kq: RawFd,
@@ -322,8 +329,9 @@ pub(crate) unsafe fn kevent(
 ) -> Result<Waited<usize>, WaitError> {
     let too_many =
         || WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "too many kevents"));
-    let mut nchanges = c_int::try_from(nchanges).map_err(|_| too_many())? as usize;
-    let room = c_int::try_from(room).map_err(|_| too_many())? as usize;
+    c_int::try_from(nchanges).map_err(|_| too_many())?;
+    c_int::try_from(room).map_err(|_| too_many())?;
+    let mut nchanges = nchanges;
     until(what, clock, deadline, |left| {
         // SAFETY: the caller's changes and room, valid for the counts given.
         let got = unsafe { kevent_once(kq, changes, nchanges, events, room, left.map(Timespec::from_duration)) };
@@ -393,6 +401,7 @@ pub fn sleep_until(
 
 #[cfg(test)]
 mod tests {
+    use crate::ok;
     use blaze_sys::{Errno, posix::thread::{RTLD_DEFAULT, symbol}};
     use std::{
         sync::{Arc, atomic::Ordering},
@@ -424,8 +433,8 @@ mod tests {
     /// this run, and a second look is no younger than the first.
     #[test]
     fn the_process_began_a_moment_ago() {
-        let first = super::process_age().expect("the process's start");
-        let second = super::process_age().expect("the process's start");
+        let first = ok(super::process_age());
+        let second = ok(super::process_age());
         assert!(first > Duration::ZERO && first < Duration::from_secs(3600), "{first:?}");
         assert!(second >= first, "{second:?} then {first:?}");
     }
@@ -488,9 +497,7 @@ mod tests {
         let word = AtomicU32::new(parking::PARKED);
         let wait = Duration::from_millis(30);
         let deadline = Deadline::after(clock.now(), wait);
-        let waited = Addresses
-            .wait("a test's wait nobody wakes", &word, parking::PARKED, Some(deadline), &clock)
-            .unwrap();
+        let waited = ok(Addresses.wait("a test's wait nobody wakes", &word, parking::PARKED, Some(deadline), &clock));
         assert_eq!(waited, Waited::Deadline);
         let took = clock.now();
         assert!(took >= wait, "the wait ended after {took:?}, before its deadline of {wait:?}");
@@ -504,9 +511,7 @@ mod tests {
         let clock = Monotonic::new();
         let word = AtomicU32::new(parking::NOTIFIED);
         let deadline = Deadline::after(clock.now(), Duration::from_secs(60));
-        let waited = Addresses
-            .wait("a test's wait on a moved word", &word, parking::PARKED, Some(deadline), &clock)
-            .unwrap();
+        let waited = ok(Addresses.wait("a test's wait on a moved word", &word, parking::PARKED, Some(deadline), &clock));
         assert_eq!(waited, Waited::Ready(()));
         assert!(clock.now() < Duration::from_secs(20), "it waited for its deadline");
     }
@@ -521,9 +526,7 @@ mod tests {
         Addresses.wake(&word);
         let wait = Duration::from_millis(20);
         let deadline = Deadline::after(clock.now(), wait);
-        let waited = Addresses
-            .wait("a test's wait after a wake", &word, parking::PARKED, Some(deadline), &clock)
-            .unwrap();
+        let waited = ok(Addresses.wait("a test's wait after a wake", &word, parking::PARKED, Some(deadline), &clock));
         assert_eq!(waited, Waited::Deadline, "a wake before the wait was kept by the kernel");
     }
 
@@ -539,9 +542,7 @@ mod tests {
                     let clock = Monotonic::new();
                     let deadline =
                         limited.then(|| Deadline::after(clock.now(), Duration::from_secs(120)));
-                    let waited = Addresses
-                        .wait("a test's wait for a wake", &word, parking::PARKED, deadline, &clock)
-                        .unwrap();
+                    let waited = ok(Addresses.wait("a test's wait for a wake", &word, parking::PARKED, deadline, &clock));
                     (waited, clock.now())
                 }
             });
@@ -554,10 +555,10 @@ mod tests {
                     break;
                 }
                 let next = Deadline::after(clock.now(), Duration::from_millis(1));
-                sleep_until("a test's pause between wakes", next, &clock).unwrap();
+                ok(sleep_until("a test's pause between wakes", next, &clock));
             }
             assert!(woke, "no wake found the thread waiting on the word (limited: {limited})");
-            let (waited, took) = waiter.join().unwrap();
+            let (waited, took) = ok(waiter.join());
             assert_eq!(waited, Waited::Ready(()));
             assert!(took < Duration::from_secs(100), "woken only after {took:?}");
             assert_eq!(word.load(Ordering::Relaxed), parking::PARKED);
@@ -574,30 +575,30 @@ mod tests {
             move || {
                 let clock = Monotonic::new();
                 let deadline = Deadline::after(clock.now(), Duration::from_secs(120));
-                let waited = parker.park("a test's park", Some(deadline), &clock).unwrap();
+                let waited = ok(parker.park("a test's park", Some(deadline), &clock));
                 (waited, clock.now())
             }
         });
         let clock = Monotonic::new();
         // Long enough that the thread is most often blocked by now; right either way.
         let pause = Deadline::after(clock.now(), Duration::from_millis(50));
-        sleep_until("a test's pause before its unpark", pause, &clock).unwrap();
+        ok(sleep_until("a test's pause before its unpark", pause, &clock));
         parker.unpark();
-        let (waited, took) = parked.join().unwrap();
+        let (waited, took) = ok(parked.join());
         assert_eq!(waited, Waited::Ready(()));
         assert!(took < Duration::from_secs(100), "unparked only after {took:?}");
 
         parker.unpark();
         let deadline = Deadline::after(clock.now(), Duration::from_secs(120));
         let began = clock.now();
-        let waited = parker.park("a test's park on a token", Some(deadline), &clock).unwrap();
+        let waited = ok(parker.park("a test's park on a token", Some(deadline), &clock));
         assert_eq!(waited, Waited::Ready(()));
         assert!(clock.now() - began < Duration::from_secs(100), "the token was not taken at once");
 
         let wait = Duration::from_millis(20);
         let began = clock.now();
         let deadline = Deadline::after(began, wait);
-        let waited = parker.park("a test's park nobody unparks", Some(deadline), &clock).unwrap();
+        let waited = ok(parker.park("a test's park nobody unparks", Some(deadline), &clock));
         assert_eq!(waited, Waited::Deadline);
         assert!(clock.now() - began >= wait, "the park ended before its deadline");
     }

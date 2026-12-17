@@ -13,20 +13,21 @@
 //! Sans-IO, on bstd: a transcript holds everything in the allocator it was made with ([`Transcript::new_in`]); the free
 //! functions that make text take theirs.
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
-
-#[cfg(test)]
-extern crate std;
 
 pub mod group;
 
 use core::alloc::{Allocator, AllocatorClone};
 
 use blaze_data::Value;
-use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, String, Vec};
-use blaze_text::{Put, Show, Writes, text_in};
+use blaze_own::{AllocFailure, Arc, BTreeMap, CloneIn, DefaultIn, String, VecDeque};
+use harness_proto::OwnedVec;
+use blaze_text::{Put, Show, Writes};
+#[cfg(test)]
+use blaze_text::text_in;
 use harness_proto::cbor;
 use harness_proto::event::{self as ev, Body, Event, Kind};
 use harness_proto::frame::{self, FrameError};
@@ -35,7 +36,7 @@ use harness_proto::frame::{self, FrameError};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item<A: Allocator> {
     /// What the person sent: their words and the pictures with them (absolute paths).
-    User { text: String<A>, images: Vec<String<A>, A> },
+    User { text: String<A>, images: OwnedVec<String<A>, A> },
     /// The agent's words (markdown), streaming until `done`.
     Text { block: String<A>, text: String<A>, done: bool },
     /// The agent's reasoning, streaming until `done`.
@@ -68,7 +69,7 @@ pub struct Detail<A: Allocator> {
     pub status: String<A>,
     pub ms: Option<u64>,
     pub code: String<A>,
-    pub effects: Vec<Effect<A>, A>,
+    pub effects: OwnedVec<Effect<A>, A>,
     /// Steps past the kernel's cap, not kept.
     pub dropped: u64,
     pub value: Arc<Value<A>, A>,
@@ -138,7 +139,7 @@ impl<A: Allocator + Copy> DefaultIn<A> for Detail<A> {
             status: String::new_in(alloc),
             ms: None,
             code: String::new_in(alloc),
-            effects: Vec::new_in(alloc),
+            effects: OwnedVec::new_in(alloc),
             dropped: 0,
             value: Arc::try_new_in(Value::Null, alloc).map_err(|r| r.why)?,
             ui: Arc::try_new_in(Value::Null, alloc).map_err(|r| r.why)?,
@@ -167,7 +168,7 @@ impl<A: Allocator + Copy> DefaultIn<A> for Effect<A> {
 impl<A: Allocator + Copy> Detail<A> {
     /// The event's detail copied into `alloc`, its values shared from here on.
     fn of<B: Allocator>(d: &ev::Detail<B>, alloc: A) -> Self {
-        let mut effects = Vec::with_capacity_in(d.effects.len(), alloc);
+        let mut effects = OwnedVec::with_capacity_in(d.effects.len().min(256), alloc);
         effects.extend(d.effects.iter().map(|e| Effect {
             kind: e.kind.clone_in(alloc),
             doing: e.doing.clone_in(alloc),
@@ -195,7 +196,7 @@ impl<A: Allocator + Copy> Detail<A> {
 
 /// A session's transcript and what the status line shows, all of it in one allocator.
 pub struct Transcript<A: Allocator> {
-    pub items: Vec<Item<A>, A>,
+    pub items: OwnedVec<Item<A>, A>,
     /// A turn is in flight.
     pub busy: bool,
     /// When the turn in flight began, and when its newest item (a block, a call, a message) began (ms since the epoch,
@@ -210,7 +211,7 @@ pub struct Transcript<A: Allocator> {
     /// log never said (a chat recorded before `session` events carried it).
     pub session_id: String<A>,
     /// The models the agent offers (its latest `models` event); empty when it never listed them.
-    pub models: Vec<ev::ModelChoice<A>, A>,
+    pub models: OwnedVec<ev::ModelChoice<A>, A>,
     /// The person's latest choice of model (a [`ev::ModelChoice::id`]) and of effort (`choice` events); empty when they
     /// never chose. What a resume starts the agent with.
     pub chosen_model: String<A>,
@@ -221,7 +222,7 @@ pub struct Transcript<A: Allocator> {
     /// How much of the person's plan is used, window by window, as the agent last said in this chat (its latest `plan`
     /// event), and when it said it (the event's stamp, ms since the epoch): the account's, so the app shows the latest of
     /// any chat of the same agent kind. Empty before it said.
-    pub plan: Vec<ev::PlanWindow<A>, A>,
+    pub plan: OwnedVec<ev::PlanWindow<A>, A>,
     pub plan_at: u64,
     /// What the conversation has cost so far (the sum of its turns' `cost_usd`); None while no turn said.
     pub cost_usd: Option<f64>,
@@ -236,13 +237,11 @@ pub struct Transcript<A: Allocator> {
     /// The person's messages sent while a turn was in flight that the agent has not taken yet (their items' indices,
     /// oldest first): Claude takes what waits with its next tool result, or as its turn ends; Codex one a turn, as the
     /// turn before it ends (the daemon's adapter queues them).
-    pub queued: Vec<usize, A>,
+    pub queued: VecDeque<usize, A>,
     /// The item each block id is, for its deltas and its final form.
     at: BTreeMap<String<A>, usize, A>,
     /// Bytes of a frame not finished yet.
-    buf: Vec<u8, A>,
-    /// What every field above lives in.
-    alloc: A,
+    buf: frame::Bytes<A>,
 }
 
 /// Two transcripts are equal when they hold the same conversation: the redraw counter, a part frame not finished yet and
@@ -311,8 +310,8 @@ fn set<A: Allocator>(to: &mut String<A>, text: &str) {
 #[must_use]
 pub struct Fed<A: Allocator> {
     /// Each event frame that is not an event (why, as harness-proto's decoder says), in order; each was skipped.
-    pub skipped: Vec<cbor::Error<A>, A>,
-    /// The header that was refused, when one was: the rest of the bytes it came with were dropped.
+    pub skipped: OwnedVec<cbor::Error<A>, A>,
+    /// A refused header or allocation. The remaining bytes in this feed were dropped.
     pub dropped: Option<FrameError>,
 }
 
@@ -340,7 +339,7 @@ impl<A: Allocator + Copy> Transcript<A> {
     #[must_use]
     pub fn new_in(alloc: A) -> Self {
         Self {
-            items: Vec::new_in(alloc),
+            items: OwnedVec::new_in(alloc),
             busy: false,
             turn_since: None,
             step_since: None,
@@ -348,34 +347,35 @@ impl<A: Allocator + Copy> Transcript<A> {
             model: String::new_in(alloc),
             effort: String::new_in(alloc),
             session_id: String::new_in(alloc),
-            models: Vec::new_in(alloc),
+            models: OwnedVec::new_in(alloc),
             chosen_model: String::new_in(alloc),
             chosen_effort: String::new_in(alloc),
             context: None,
-            plan: Vec::new_in(alloc),
+            plan: OwnedVec::new_in(alloc),
             plan_at: 0,
             cost_usd: None,
             title: String::new_in(alloc),
             rev: 0,
             details: BTreeMap::new_in(alloc),
             started: BTreeMap::new_in(alloc),
-            queued: Vec::new_in(alloc),
+            queued: VecDeque::new_in(alloc),
             at: BTreeMap::new_in(alloc),
-            buf: Vec::new_in(alloc),
-            alloc,
+            buf: frame::Bytes::new_in(alloc),
         }
     }
 
     /// What it holds its state in.
     #[must_use]
     pub fn allocator(&self) -> A {
-        self.alloc
+        *self.buf.allocator()
     }
 
     /// Whether item `n` is a message of the person's the agent has not taken yet ([`Transcript::queued`]).
     #[must_use]
     pub fn is_queued(&self, n: usize) -> bool {
-        self.queued.contains(&n)
+        // Indices are appended in item order and consumed from the front.
+        let (first, second) = self.queued.as_slices();
+        first.binary_search(&n).is_ok() || second.binary_search(&n).is_ok()
     }
 
     /// The name of tool call `block`, once its call came.
@@ -383,7 +383,7 @@ impl<A: Allocator + Copy> Transcript<A> {
     pub fn tool_name(&self, block: &str) -> Option<&str> {
         match self.items.get(*self.at.get(block)?)? {
             Item::Tool { name, .. } => Some(name.as_str()),
-            _ => None,
+            Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
         }
     }
 
@@ -403,37 +403,64 @@ impl<A: Allocator + Copy> Transcript<A> {
 
     /// Bytes of a chat attach stream: its whole event frames are applied, a part frame waits for the rest. A frame that
     /// is not an event (a schema bug, never a torn write: the socket carries whole frames) is skipped, and a header this
-    /// schema refuses drops the rest of the bytes it came with; both come back in the [`Fed`] for the driver to say.
-    pub fn feed(&mut self, bytes: &[u8]) -> Fed<A> {
-        let mut fed = Fed { skipped: Vec::new_in(self.alloc), dropped: None };
-        self.buf.extend_from_slice(bytes);
-        let mut start = 0;
-        loop {
-            match frame::split(&self.buf[start..]) {
-                Ok(Some((t, payload, took))) => {
-                    if t == frame::T_EVENT {
-                        match cbor::decode::<Event<A>, A>(payload, self.alloc) {
-                            Ok(e) => self.apply(&e),
-                            Err(e) => fed.skipped.push(e),
-                        }
-                    }
-                    start += took;
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    fed.dropped = Some(e);
-                    start = self.buf.len();
+    /// schema refuses or a frame buffer that cannot grow drops the remaining bytes. [`Fed`] reports both.
+    pub fn feed(&mut self, mut bytes: &[u8]) -> Fed<A> {
+        let mut fed = Fed { skipped: OwnedVec::new_in(self.allocator()), dropped: None };
+        while !bytes.is_empty() {
+            // Validate the header before copying payload bytes. An attach may replay many frames in one slice.
+            if self.buf.len() < frame::HEAD {
+                let take = (frame::HEAD - self.buf.len()).min(bytes.len());
+                let (Some(part), Some(rest)) = (bytes.get(..take), bytes.get(take..)) else { break };
+                if let Err(error) = self.buf.try_extend_from_slice(part) {
+                    fed.dropped = Some(FrameError::Allocation(error));
+                    self.buf.clear();
                     break;
                 }
+                bytes = rest;
             }
+            let Some(prefix) = self.buf.as_slice().get(..frame::HEAD) else { break };
+            let Ok(header) = <&[u8; frame::HEAD]>::try_from(prefix) else { break };
+            let (t, len) = match frame::check(header) {
+                Ok(head) => head,
+                Err(e) => {
+                    fed.dropped = Some(e);
+                    self.buf.clear();
+                    break;
+                }
+            };
+            let needed = frame::HEAD + len - self.buf.len();
+            let take = needed.min(bytes.len());
+            let (Some(part), Some(rest)) = (bytes.get(..take), bytes.get(take..)) else { break };
+            if let Err(error) = self.buf.try_extend_from_slice(part) {
+                fed.dropped = Some(FrameError::Allocation(error));
+                self.buf.clear();
+                break;
+            }
+            bytes = rest;
+            if take < needed {
+                break;
+            }
+            if t == frame::T_EVENT {
+                let Some(payload) = self.buf.as_slice().get(frame::HEAD..) else { break };
+                match cbor::decode::<Event<A>, A>(payload, self.allocator()) {
+                    Ok(e) => self.apply(&e),
+                    Err(e) => {
+                        if let Err(refused) = fed.skipped.try_push(e) {
+                            fed.dropped = Some(FrameError::Allocation(refused.why));
+                            self.buf.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+            self.buf.clear();
         }
-        drop(self.buf.drain(..start));
         fed
     }
 
     fn push(&mut self, block: &str, item: Item<A>) {
         if !block.is_empty() {
-            self.at.insert(String::from_str_in(block, self.alloc), self.items.len());
+            self.at.insert(String::from_str_in(block, self.allocator()), self.items.len());
         }
         self.items.push(item);
     }
@@ -445,7 +472,7 @@ impl<A: Allocator + Copy> Transcript<A> {
 
     /// When tool call `block` began, unless it was said already.
     fn start(&mut self, block: &str, ts: u64) {
-        let alloc = self.alloc;
+        let alloc = self.allocator();
         _ = self.started.get_or_insert_with(block, |b| (String::from_str_in(b, alloc), ts));
     }
 
@@ -460,7 +487,7 @@ impl<A: Allocator + Copy> Transcript<A> {
     }
 
     fn apply_body(&mut self, e: &Event<A>) {
-        let a = self.alloc;
+        let a = self.allocator();
         match &e.body {
             Body::Session { agent, model, session_id, effort } => {
                 set(&mut self.agent, agent);
@@ -500,7 +527,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                 }
                 // Sent while a turn runs, it waits until the agent takes it.
                 if self.busy {
-                    self.queued.push(self.items.len());
+                    self.queued.push_back(self.items.len());
                 }
                 self.push("", Item::User { text: text.clone_in(a), images: images.clone_in(a) });
             }
@@ -529,8 +556,8 @@ impl<A: Allocator + Copy> Transcript<A> {
                     Kind::Thinking => Item::Thinking { block: block.clone_in(a), text: text.clone_in(a), done: true },
                     Kind::Text => Item::Text { block: block.clone_in(a), text: text.clone_in(a), done: true },
                 };
-                match self.at.get(block.as_str()).copied() {
-                    Some(i) => self.items[i] = item,
+                match self.get(block) {
+                    Some(slot) => *slot = item,
                     None => self.push(block, item),
                 }
             }
@@ -561,7 +588,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                         partial.clear();
                         *done = true;
                     }
-                    _ => self.push(
+                    None | Some(Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }) => self.push(
                         block,
                         Item::Tool {
                             block: block.clone_in(a),
@@ -578,7 +605,9 @@ impl<A: Allocator + Copy> Transcript<A> {
                 let r = ToolResult { text: text.clone_in(a), error: *error };
                 match self.get(block) {
                     Some(Item::Tool { result, .. }) => *result = Some(r),
-                    _ => self.push("", Item::Note { text: r.text }),
+                    None | Some(Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }) => {
+                        self.push("", Item::Note { text: r.text });
+                    }
                 }
                 // Claude hands what the person sent meanwhile to the model with a tool's result.
                 if self.agent == "claude" {
@@ -591,26 +620,29 @@ impl<A: Allocator + Copy> Transcript<A> {
             Body::Note { text } => self.push("", Item::Note { text: text.clone_in(a) }),
             Body::Error { text } => self.push("", Item::Error { text: text.clone_in(a) }),
             Body::TurnEnd { ok, stop, duration_ms, cost_usd, .. } => {
+                let cost_usd = cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
                 if let Some(c) = cost_usd {
-                    self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+                    let sum = self.cost_usd.unwrap_or(0.0) + c;
+                    if sum.is_finite() {
+                        self.cost_usd = Some(sum);
+                    }
                 }
                 // A turn's partials that never came whole (the agent died mid-block) stop streaming.
-                for it in self.items.iter_mut() {
+                // Earlier turns already closed their partials. Late whole blocks arrive done.
+                for it in self.items.iter_mut().rev() {
                     match it {
                         Item::Text { done, .. } | Item::Thinking { done, .. } | Item::Tool { done, .. } => *done = true,
-                        _ => {}
+                        Item::TurnEnd { .. } => break,
+                        Item::User { .. } | Item::Note { .. } | Item::Error { .. } => {}
                     }
                 }
                 self.push(
                     "",
-                    Item::TurnEnd { ok: *ok, stop: stop.clone_in(a), duration_ms: *duration_ms, cost_usd: *cost_usd },
+                    Item::TurnEnd { ok: *ok, stop: stop.clone_in(a), duration_ms: *duration_ms, cost_usd },
                 );
                 // What waited is taken now: all of it by Claude, the next one by Codex (one a turn).
                 if self.agent == "codex" {
-                    if !self.queued.is_empty() {
-                        self.queued.as_mut_slice().rotate_left(1);
-                        self.queued.pop();
-                    }
+                    self.queued.pop_front();
                 } else {
                     self.queued.clear();
                 }
@@ -622,22 +654,31 @@ impl<A: Allocator + Copy> Transcript<A> {
 /// The keys a tool call's main argument is under, the one a person reads first first.
 const MAIN_KEYS: [&str; 9] = ["command", "code", "file_path", "path", "pattern", "query", "url", "prompt", "description"];
 
-/// A tool call's main argument, as one line in `alloc`: what a person reads first (a command, a path, the code's first
-/// line); else the first text in the input (in its map's order), else empty.
+/// Format the tool's command, path or query directly into the caller's output.
+/// If none is present, use the first text value in map order.
 #[must_use]
-pub fn main_arg<A: Allocator, B: Allocator>(input: &Value<B>, alloc: A) -> String<A> {
+pub fn main_arg<B: Allocator>(input: &Value<B>) -> impl core::fmt::Display + '_ {
     let first = MAIN_KEYS
         .iter()
         .find_map(|k| input.get(k).and_then(Value::as_str))
         .or_else(|| input.as_map().and_then(|o| o.iter().find_map(|(_, v)| v.as_str())))
         .unwrap_or("");
-    text_in(alloc, |out| out.join(first.split_whitespace(), " "))
+    core::fmt::from_fn(move |out| {
+        for (index, word) in first.split_whitespace().enumerate() {
+            if index != 0 {
+                out.write_str(" ")?;
+            }
+            out.write_str(word)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
+    use bstd::test::expect_ok;
 
     fn s(text: &str) -> String<TestHeap> {
         String::from_str_in(text, TestHeap)
@@ -645,8 +686,8 @@ mod tests {
 
     /// One event from its JSON line (the NDJSON shape the reducer read before schema 1, which `from_json` reads).
     fn event(line: &str) -> Event<TestHeap> {
-        let v = blaze_json::read_in(line.as_bytes(), blaze_json::Limits::SHIPPED, TestHeap).unwrap();
-        Event::from_json(&v, TestHeap).unwrap()
+        let v = expect_ok(blaze_json::read_in(line.as_bytes(), blaze_json::Limits::SHIPPED, TestHeap));
+        expect_ok(Event::from_json(&v, TestHeap).ok_or("invalid event fixture"))
     }
 
     /// A title is the first line with words, its spaces folded, cut between words with an ellipsis and never mid-word
@@ -669,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn partials_grow_and_the_final_replaces_them() {
+    fn partials_grow_and_the_final_replaces_them() -> Result<(), &'static str> {
         let lines = [
             r#"{"ev":"user","text":"hi"}"#,
             r#"{"ev":"busy","busy":true}"#,
@@ -684,32 +725,61 @@ mod tests {
             r#"{"ev":"turn_end","ok":true,"stop":"end_turn","duration_ms":1200,"cost_usd":0.01}"#,
             r#"{"ev":"busy","busy":false}"#,
         ];
-        let mut all = Vec::new_in(TestHeap);
+        let mut all = frame::Bytes::new_in(TestHeap);
         for l in lines {
-            all.extend_from_slice(&event(l).frame(TestHeap));
+            all.extend_from_slice(expect_ok(event(l).frame(TestHeap)).as_slice());
         }
         // Fed in two pieces cut mid-frame.
         let mut t = Transcript::new_in(TestHeap);
-        let (a, b) = all.split_at(57);
+        let (a, b) = all.as_slice().split_at_checked(57).ok_or("fixture shorter than the split")?;
         assert!(t.feed(a).is_clean());
         assert!(t.feed(b).is_clean());
         assert_eq!(t.items.len(), 4);
-        assert!(t.items[1] == Item::Text { block: s("m:0"), text: s("Hello!"), done: true });
-        assert!(matches!(&t.items[2], Item::Tool { result: Some(r), done: true, .. } if r.text == "2"));
+        assert!(t.items.get(1) == Some(&Item::Text { block: s("m:0"), text: s("Hello!"), done: true }));
+        assert!(matches!(t.items.get(2), Some(Item::Tool { result: Some(r), done: true, .. }) if r.text == "2"));
         assert!(!t.busy);
-        assert_eq!(t.details["t1"].effects[0].done, "Read a");
-        assert_eq!(main_arg(&blaze_data::value!(in TestHeap; {"code": "1 +\n 1"}), TestHeap), "1 + 1");
+        assert_eq!(t.details.get("t1").and_then(|d| d.effects.first()).map(|e| e.done.as_str()), Some("Read a"));
+        use blaze_text::PutDisplay;
+        let input = blaze_data::value!(in TestHeap; {"code": "1 +\n 1"});
+        assert_eq!(text_in(TestHeap, |out| out.put_display(&main_arg(&input))), "1 + 1");
+        Ok(())
+    }
+
+    #[test]
+    fn attach_discards_partial_buffer_on_allocation_failure() {
+        let bytes = expect_ok(frame::frame(frame::T_DATA, &[1; 1024], TestHeap));
+        for fail_at in [0, 1] {
+            let failing = blaze_own::testing::FailAt::at(TestHeap, fail_at);
+            let mut transcript = Transcript::new_in(&failing);
+            let fed = transcript.feed(bytes.as_slice());
+            assert!(matches!(fed.dropped, Some(FrameError::Allocation(AllocFailure::Refused { .. }))));
+            assert!(transcript.buf.is_empty());
+            assert!(transcript.feed(bytes.as_slice()).is_clean());
+        }
+    }
+
+    #[test]
+    fn attach_handles_split_headers_and_empty_frames() {
+        let mut bytes = expect_ok(frame::frame(frame::T_DATA, &[], TestHeap));
+        bytes.extend_from_slice(expect_ok(event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap)).as_slice());
+        for cut in 0..=bytes.len() {
+            let mut t = Transcript::new_in(TestHeap);
+            let (prefix, rest) = bytes.as_slice().split_at(cut);
+            assert!(t.feed(prefix).is_clean());
+            assert!(t.feed(rest).is_clean());
+            assert_eq!(t.items.len(), 1);
+            assert!(t.buf.is_empty());
+        }
     }
 
     /// A frame that is not an event is skipped and said, and the frames after it still apply; a header of the JSON
     /// protocol drops the rest.
     #[test]
     fn a_bad_frame_is_reported_not_printed() {
-        let mut bytes = Vec::new_in(TestHeap);
-        bytes.extend_from_slice(&frame::frame(frame::T_EVENT, &[0xff], TestHeap));
-        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap));
+        let mut bytes = expect_ok(frame::frame(frame::T_EVENT, &[0xff], TestHeap));
+        bytes.extend_from_slice(expect_ok(event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap)).as_slice());
         let mut t = Transcript::new_in(TestHeap);
-        let fed = t.feed(&bytes);
+        let fed = t.feed(bytes.as_slice());
         assert!(fed.skipped.len() == 1 && fed.dropped.is_none());
         assert_eq!(t.items.len(), 1, "the event after the bad frame stands");
         let fed = t.feed(&[1, 0, 0, 0, 0]);
@@ -741,15 +811,45 @@ mod tests {
         ];
         let result = r#"{"ev":"tool_result","block":"t1","text":"ok","error":false}"#;
         let t = fed(&[&start]);
-        assert!(t.queued == [2] && t.turn_since == Some(11) && t.started["t1"] == 20);
+        assert!(t.queued.iter().copied().eq([2]) && t.turn_since == Some(11) && t.started["t1"] == 20);
         assert!(t.is_queued(2) && !t.is_queued(0));
         let t = fed(&[&start, &[result]]);
         assert!(t.queued.is_empty(), "claude takes it with the tool's result");
         let mut codex = start;
         codex[0] = r#"{"ev":"session","agent":"codex","model":"m"}"#;
         let t = fed(&[&codex, &[result]]);
-        assert!(t.queued == [2], "codex takes it only as the turn ends");
+        assert!(t.queued.iter().copied().eq([2]), "codex takes it only as the turn ends");
+        let t = fed(&[&codex, &[r#"{"ev":"user","text":"one more","ts":32}"#, r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#]]);
+        assert!(t.queued.iter().copied().eq([3]) && t.is_queued(3) && !t.is_queued(2));
         let t = fed(&[&codex, &[r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#, r#"{"ev":"busy","busy":false}"#]]);
         assert!(t.queued.is_empty() && t.turn_since.is_none());
+    }
+
+    #[test]
+    fn non_finite_and_negative_turn_costs_do_not_poison_total() {
+        let mut t = Transcript::new_in(TestHeap);
+        let turn_end = |cost_usd| Event {
+            ts: 1,
+            body: Body::TurnEnd {
+                ok: true,
+                stop: s("end_turn"),
+                duration_ms: None,
+                cost_usd,
+                usage: Value::Null,
+                text: String::new_in(TestHeap),
+            },
+        };
+        t.apply(&turn_end(Some(0.25)));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            t.apply(&turn_end(Some(bad)));
+        }
+        assert_eq!(t.cost_usd, Some(0.25));
+        t.apply(&turn_end(Some(0.75)));
+        assert_eq!(t.cost_usd, Some(1.0));
+        assert!(t == t);
+        let mut overflow = Transcript::new_in(TestHeap);
+        overflow.apply(&turn_end(Some(f64::MAX)));
+        overflow.apply(&turn_end(Some(f64::MAX)));
+        assert_eq!(overflow.cost_usd, Some(f64::MAX));
     }
 }

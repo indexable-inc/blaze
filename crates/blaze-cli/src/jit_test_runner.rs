@@ -25,6 +25,9 @@ use core::fmt;
 #[cfg(test)]
 use core::panic::AssertUnwindSafe;
 
+#[cfg(test)]
+use blaze_launch::wire::run::PanicPayload;
+use blaze_launch::wire::run::TestCompletion;
 use blaze_launch_rt::exec::{InProcessExecOutcome, execute_verified_sfi_unit};
 use blaze_ladder::{Covariant, format_covariant};
 use blaze_own::Alloc;
@@ -104,8 +107,7 @@ pub(crate) enum IsolatedReason {
     NoCaptureRequested,
     /// User explicitly forced process mode via `BLAZE_TEST_PROCESSES`.
     ExplicitProcessMode,
-    /// Compiled `CodeRecord` has dynamic multi-slot relocations requiring `blaze-launcher`'s
-    /// slot-table `RunMode` runtime instead of a self-contained SFI entry.
+    /// The launcher must retrace a prior refusal or supply a missing runtime dependency.
     RequiresLauncherRuntime,
 }
 
@@ -131,7 +133,6 @@ pub(crate) struct TestIsolationInput<'a> {
     pub prior_not_kept: Option<NotKept>,
     pub nocapture: bool,
     pub explicit_process_mode: bool,
-    pub sfi_self_contained_ready: bool,
 }
 
 #[cfg(test)]
@@ -148,13 +149,15 @@ impl<'a> TestIsolationInput<'a> {
             prior_not_kept: None,
             nocapture: false,
             explicit_process_mode: false,
-            sfi_self_contained_ready: true,
         }
     }
 }
 
-/// Deterministically classifies a test row's isolation route before execution.
-pub(crate) fn classify_test_isolation(input: &TestIsolationInput<'_>) -> IsolationRoute {
+/// Probe the compiled record only after ruling out unconditional process isolation.
+pub(crate) fn classify_test_isolation(
+    input: &TestIsolationInput<'_>,
+    sfi_self_contained_ready: impl FnOnce() -> bool,
+) -> IsolationRoute {
     if input.explicit_isolated_attr || input.path.contains(ISOLATED_PROCESS_MARKER) {
         return IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitIsolatedAttr);
     }
@@ -191,7 +194,7 @@ pub(crate) fn classify_test_isolation(input: &TestIsolationInput<'_>) -> Isolati
     if input.explicit_process_mode {
         return IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitProcessMode);
     }
-    if !input.sfi_self_contained_ready {
+    if input.prior_not_kept.is_some() || !sfi_self_contained_ready() {
         return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
     }
     IsolationRoute::InProcessJitSfi
@@ -245,6 +248,9 @@ fn classify_sfi_error(error: SfiVerifyError) -> SfiTrapKind {
         | SfiVerifyError::UnknownInstruction { index, word }
         | SfiVerifyError::ForbiddenIndirectTransfer { index, word }
         | SfiVerifyError::UnverifiedHostcallTrampoline { index, word }
+        | SfiVerifyError::HostcallSlotOutOfBounds { index, word, .. }
+        | SfiVerifyError::InvalidSpUpdate { index, word }
+        | SfiVerifyError::FrameTooLarge { index, word }
         | SfiVerifyError::PinnedAbiRegModified { index, word, .. }
         | SfiVerifyError::BranchOutOfBounds { index, word, .. }
         | SfiVerifyError::BranchIntoGuardInterior { index, word, .. }
@@ -256,6 +262,7 @@ fn classify_sfi_error(error: SfiVerifyError) -> SfiTrapKind {
             SfiTrapKind::ForbiddenInstruction { word_index: 0, word }
         }
         SfiVerifyError::DisallowedMemoryBase { index, word }
+        | SfiVerifyError::StackAccessOutOfBounds { index, word }
         | SfiVerifyError::UnprotectedTenantMemory { index, word, .. }
         | SfiVerifyError::InvalidUxtwExtension { index, word, .. } => {
             SfiTrapKind::UnmaskedMemoryAccess { word_index: index, word }
@@ -301,13 +308,13 @@ pub(crate) fn verify_sfi_test_record<'a>(
         return Err(SfiTrapKind::UnsupportedHostEntry);
     }
     let raw = view.code();
-    if raw.is_empty() || !raw.len().is_multiple_of(4) {
+    if raw.is_empty() || raw.len() % 4 != 0 {
         return Err(SfiTrapKind::MalformedRecord);
     }
     let mut words = with alloc = alloc { Scratch::with_capacity(raw.len() / 4) };
-    let (chunks, _) = raw.as_chunks::<4>();
-    for &chunk in chunks {
-        with alloc = alloc { words.push(u32::from_le_bytes(chunk)); }
+    for chunk in raw.chunks_exact(4) {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        with alloc = alloc { words.push(word); }
     }
     verify_aarch64_blob(words.as_slice(), SfiVerifyPolicy::Basic).map_err(classify_sfi_error)?;
     Ok(VerifiedSfiWords { words })
@@ -318,26 +325,62 @@ pub(crate) fn verify_sfi_test_record<'a>(
 pub(crate) enum TestExecOutcome<'a> {
     /// Test returned normally.
     Returned,
-    /// Test unwound via panic; payload text is preserved cleanly for `#[should_panic(expected = ...)]`.
-    Panicked { payload: Covariant<'a, String> },
+    /// Only a string payload can satisfy an expected message, even an empty one.
+    Panicked { payload: Option<Covariant<'a, String>>, truncated: bool },
+    /// The process exited without reporting the entry's return or panic.
+    PrematureExit { code: i32 },
     /// Test exceeded its per-test bounded watchdog deadline (or SFI fuel budget).
     TimedOut { elapsed: Nanos, budget: Nanos },
     /// Test triggered an SFI verifier or sandbox trap; isolated to this test only.
     SfiTrap { kind: SfiTrapKind, detail: Covariant<'a, String> },
 }
 
-/// Evaluates Rust's `#[should_panic]` / `#[should_panic(expected = "...")]` rules against a test
-/// execution outcome. Timeouts and SFI traps ALWAYS fail even on `#[should_panic]` tests.
-pub(crate) fn judge_should_panic(should_panic: ShouldPanic<'_>, outcome: &TestExecOutcome<'_>) -> bool {
-    match (should_panic, outcome) {
-        (ShouldPanic::No, TestExecOutcome::Returned) => true,
-        (ShouldPanic::No, _) => false,
-        (ShouldPanic::Yes, TestExecOutcome::Panicked { .. }) => true,
-        (ShouldPanic::Yes, _) => false,
-        (ShouldPanic::WithMessage(expected), TestExecOutcome::Panicked { payload }) => {
-            payload.as_str().contains(expected)
+impl<'a> TestExecOutcome<'a> {
+    pub(crate) fn from_completion(completion: TestCompletion<'_>, alloc: Alloc<'a>) -> Self {
+        match completion {
+            TestCompletion::NormalReturn => Self::Returned,
+            TestCompletion::Panicked(None) => Self::Panicked { payload: None, truncated: false },
+            TestCompletion::Panicked(Some(payload)) => Self::Panicked {
+                payload: Some(with alloc = alloc {
+                    Covariant::new(String::from_str(payload.message()), alloc)
+                }),
+                truncated: payload.truncated(),
+            },
         }
-        (ShouldPanic::WithMessage(_), _) => false,
+    }
+
+    /// Both execution routes feed the same report and payload into the test loop.
+    pub(crate) fn into_report(self, alloc: Alloc<'a>) -> (How, Covariant<'a, String>) {
+        let empty = || Covariant::new(String::new(), alloc);
+        match self {
+            Self::Returned => (How::Reported(Said::Returned), empty()),
+            Self::Panicked { payload, .. } => {
+                (How::Reported(Said::Panicked { at: None }), payload.unwrap_or_else(empty))
+            }
+            Self::PrematureExit { code } => (How::NoReport { code, torn: 0 }, empty()),
+            Self::TimedOut { elapsed, .. } => (How::TimedOut { after: elapsed }, empty()),
+            Self::SfiTrap { detail, .. } => {
+                (How::Reported(Said::Refused { refusal: Refusal::Call }), detail)
+            }
+        }
+    }
+}
+
+/// Evaluates Rust's `#[should_panic]` / `#[should_panic(expected = "...")]` rules against a test
+/// execution outcome. A truncated message can prove a match only within its retained prefix.
+pub(crate) fn judge_should_panic(should_panic: ShouldPanic<'_>, outcome: &TestExecOutcome<'_>) -> bool {
+    match outcome {
+        TestExecOutcome::Returned => matches!(should_panic, ShouldPanic::No),
+        TestExecOutcome::Panicked { payload, .. } => match should_panic {
+            ShouldPanic::No => false,
+            ShouldPanic::Yes => true,
+            ShouldPanic::WithMessage(expected) => {
+                payload.as_ref().map_or(false, |text| text.as_str().contains(expected))
+            }
+        },
+        TestExecOutcome::PrematureExit { .. }
+        | TestExecOutcome::TimedOut { .. }
+        | TestExecOutcome::SfiTrap { .. } => false,
     }
 }
 
@@ -356,21 +399,12 @@ pub(crate) fn run_in_process_caught<'a, F>(f: F, alloc: Alloc<'a>) -> TestExecOu
 where
     F: FnOnce(),
 {
-    match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        Ok(()) => TestExecOutcome::Returned,
-        Err(payload) => {
-            let text = if let Some(s) = payload.downcast_ref::<&str>() {
-                *s
-            } else if let Some(s) = payload.downcast_ref::<std::string::String>() {
-                s.as_str()
-            } else {
-                "panicked with non-string payload"
-            };
-            TestExecOutcome::Panicked {
-                payload: with alloc = alloc { Covariant::new(String::from_str(text), alloc) },
-            }
-        }
-    }
+    let result = std::panic::catch_unwind(AssertUnwindSafe(f));
+    let completion = match &result {
+        Ok(()) => TestCompletion::NormalReturn,
+        Err(payload) => TestCompletion::Panicked(PanicPayload::from_any(payload.as_ref())),
+    };
+    TestExecOutcome::from_completion(completion, alloc)
 }
 
 /// Executes a compiled JIT `CodeRecord` zero-fork in-process through Lean-4 `blaze-sfi-verify`
@@ -394,13 +428,11 @@ pub(crate) fn execute_sfi_code_record<'a>(
     };
     let fuel = fuel_budget_for_deadline(budget);
     match execute_verified_sfi_unit(proof, fuel) {
-        InProcessExecOutcome::Returned { .. } => TestExecOutcome::Returned,
+        InProcessExecOutcome::Returned { .. } => {
+            TestExecOutcome::from_completion(TestCompletion::NormalReturn, alloc)
+        }
         InProcessExecOutcome::Unwound => {
-            TestExecOutcome::Panicked {
-                payload: with alloc = alloc {
-                    Covariant::new(String::from_str("in-process SFI test panicked"), alloc)
-                },
-            }
+            TestExecOutcome::from_completion(TestCompletion::Panicked(None), alloc)
         }
         InProcessExecOutcome::FuelExhausted | InProcessExecOutcome::WorkLimitExceeded => {
             TestExecOutcome::TimedOut { elapsed: budget, budget }
@@ -462,7 +494,7 @@ impl<'a, 's> JitPoolCore<'a, 's> {
         let cap = width.max(1);
         Self {
             width: cap,
-            active: with alloc = alloc { Scratch::with_capacity(cap) },
+            active: with alloc = alloc { Scratch::with_capacity(cap.min(1024)) },
             completed: Covariant::new(Vec::new(), alloc),
             stats: TestExecutionStats::default(),
             alloc,
@@ -585,6 +617,24 @@ struct LocalEnded<'a> {
     text: Covariant<'a, String>,
 }
 
+impl LocalEnded<'_> {
+    /// SFI verifies execution but supplies no entered-function trace for reuse.
+    fn child_end(&self) -> ChildEnd<'_> {
+        ChildEnd {
+            row: self.row,
+            test: self.test,
+            micros: self.micros,
+            how: self.how,
+            keep: Err(NotKept::Untraced),
+            not_kept_detail: None,
+            text: self.text.as_str(),
+            entered: &[],
+            reads: &[],
+            output: Captured::NONE,
+        }
+    }
+}
+
 /// Callback seam supplying an optional self-contained SFI `CodeRecord` slice for a test row.
 pub(crate) trait RowSfiProbe {
     /// Returns the isolation classification for flat row `row`.
@@ -641,18 +691,7 @@ impl<'a, 'p, Z: Zygotes, P: RowSfiProbe> HybridJitZygotes<'a, 'p, Z, P> {
     fn flush_completed_into_batch(&mut self) {
         for done in self.pool.drain_completed().into_items() {
             let micros = done.elapsed.0 / 1_000;
-            let (how, text) = match done.outcome {
-                TestExecOutcome::Returned => (How::Reported(Said::Returned), Covariant::new(String::new(), self.alloc)),
-                TestExecOutcome::Panicked { payload } => {
-                    (How::Reported(Said::Panicked { at: None }), payload)
-                }
-                TestExecOutcome::TimedOut { elapsed, .. } => {
-                    (How::TimedOut { after: elapsed }, Covariant::new(String::new(), self.alloc))
-                }
-                TestExecOutcome::SfiTrap { detail, .. } => {
-                    (How::Reported(Said::Refused { refusal: Refusal::Call }), detail)
-                }
-            };
+            let (how, text) = done.outcome.into_report(self.alloc);
             with alloc = self.alloc {
                 self.local_batch.push(LocalEnded { row: done.row, test: done.test, micros, how, text });
             }
@@ -720,18 +759,7 @@ impl<Z: Zygotes, P: RowSfiProbe> Zygotes for HybridJitZygotes<'_, '_, Z, P> {
             return self.inner.heard(at);
         }
         let local = self.local_batch.get(at - inner_len)?;
-        Some(Heard::Ended(ChildEnd {
-            row: local.row,
-            test: local.test,
-            micros: local.micros,
-            how: local.how,
-            keep: Ok(()),
-            not_kept_detail: None,
-            text: local.text.as_str(),
-            entered: &[],
-            reads: &[],
-            output: Captured::NONE,
-        }))
+        Some(Heard::Ended(local.child_end()))
     }
 
     fn clear(&mut self) {
@@ -769,58 +797,137 @@ mod tests {
     };
     use crate::test_args::TestSelectionMode;
 
-    use super::*;
+    use super::{
+        Covariant, How, IsolatedReason, IsolationRoute, JitPoolCore, JitTaskSpec, LocalEnded, Nanos,
+        NotKept, PanicPayload, Said, SfiTrapKind, ShouldPanic, String, TestCompletion, TestExecOutcome,
+        TestId, TestIsolationInput, classify_test_isolation, judge_should_panic, run_in_process_caught,
+        verify_sfi_aarch64_words,
+    };
 
     fn test_id(n: u32) -> TestId {
         TestId(Hasher::new("jit test runner id").part(&n.to_le_bytes()).finish().0)
     }
 
     #[test]
+    fn untraced_local_returns_cannot_be_filed_as_passes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let local = LocalEnded {
+            row: 0,
+            test: test_id(0),
+            micros: 1,
+            how: How::Reported(Said::Returned),
+            text: Covariant::new(String::new(), alloc),
+        };
+        let end = local.child_end();
+        assert!(end.entered.is_empty());
+        assert_eq!(end.keep, Err(NotKept::Untraced));
+    }
+
+    #[test]
     fn isolation_classifier_routes_unsafe_and_isolated_tests_out_of_process() {
+        fn unexpected_probe() -> bool {
+            panic!("an isolated test must not probe compiled records")
+        }
+
         let pure = TestIsolationInput::pure_default("math::add_works");
-        assert_eq!(classify_test_isolation(&pure), IsolationRoute::InProcessJitSfi);
+        assert_eq!(classify_test_isolation(&pure, || true), IsolationRoute::InProcessJitSfi);
+        assert_eq!(
+            classify_test_isolation(&pure, || false),
+            IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime)
+        );
 
         let isolated_attr = TestIsolationInput { explicit_isolated_attr: true, ..pure };
         assert_eq!(
-            classify_test_isolation(&isolated_attr),
+            classify_test_isolation(&isolated_attr, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitIsolatedAttr)
         );
 
         let isolated_path = TestIsolationInput::pure_default("env::isolated_process::mutates_var");
         assert_eq!(
-            classify_test_isolation(&isolated_path),
+            classify_test_isolation(&isolated_path, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitIsolatedAttr)
         );
 
         let kind_proc = TestIsolationInput::pure_default("procs::seatbelt::kind_process");
         assert_eq!(
-            classify_test_isolation(&kind_proc),
+            classify_test_isolation(&kind_proc, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ProcessKindTest)
         );
 
         let env_mut = TestIsolationInput { mutates_env_or_cwd: true, ..pure };
         assert_eq!(
-            classify_test_isolation(&env_mut),
+            classify_test_isolation(&env_mut, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::MutatesProcessState)
         );
 
         let subproc = TestIsolationInput { spawns_subprocess: true, ..pure };
         assert_eq!(
-            classify_test_isolation(&subproc),
+            classify_test_isolation(&subproc, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::MutatesProcessState)
         );
 
         let prior_write = TestIsolationInput { prior_not_kept: Some(NotKept::WroteOutside), ..pure };
         assert_eq!(
-            classify_test_isolation(&prior_write),
+            classify_test_isolation(&prior_write, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::MutatesProcessState)
         );
 
         let expose_bins = TestIsolationInput { expose_bins: true, ..pure };
         assert_eq!(
-            classify_test_isolation(&expose_bins),
+            classify_test_isolation(&expose_bins, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ExposesWorkspaceBins)
         );
+
+        let untraced = TestIsolationInput { prior_not_kept: Some(NotKept::Untraced), ..pure };
+        assert_eq!(
+            classify_test_isolation(&untraced, unexpected_probe),
+            IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime)
+        );
+        let forced = TestIsolationInput { explicit_process_mode: true, ..pure };
+        assert_eq!(
+            classify_test_isolation(&forced, unexpected_probe),
+            IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitProcessMode)
+        );
+    }
+
+    #[test]
+    fn exit_zero_without_return_never_satisfies_a_test() {
+        let outcome = TestExecOutcome::PrematureExit { code: 0 };
+        for expectation in [ShouldPanic::No, ShouldPanic::Yes, ShouldPanic::WithMessage("")] {
+            assert!(!judge_should_panic(expectation, &outcome));
+        }
+        let (how, text) = outcome.into_report(blaze_own::testing::heap().alloc());
+        assert_eq!(how, How::NoReport { code: 0, torn: 0 });
+        assert!(text.as_str().is_empty());
+    }
+
+    #[test]
+    fn non_string_panic_has_no_matchable_message() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let outcome = run_in_process_caught(|| std::panic::panic_any(42u32), alloc);
+        assert_eq!(outcome, TestExecOutcome::from_completion(TestCompletion::Panicked(None), alloc));
+        assert!(judge_should_panic(ShouldPanic::Yes, &outcome));
+        assert!(!judge_should_panic(ShouldPanic::WithMessage(""), &outcome));
+        let (how, text) = outcome.into_report(alloc);
+        assert_eq!(how, How::Reported(Said::Panicked { at: None }));
+        assert!(text.as_str().is_empty());
+    }
+
+    #[test]
+    fn completion_preserves_only_the_proven_panic_prefix() {
+        let alloc = blaze_own::testing::heap().alloc();
+        assert_eq!(
+            TestExecOutcome::from_completion(TestCompletion::NormalReturn, alloc),
+            TestExecOutcome::Returned,
+        );
+        let mut text = "a".repeat(blaze_launch::wire::run::PANIC_PAYLOAD_MAX);
+        text.push_str("omitted");
+        let completion = TestCompletion::Panicked(Some(PanicPayload::new(&text)));
+        let outcome = TestExecOutcome::from_completion(completion, alloc);
+        assert!(matches!(&outcome, TestExecOutcome::Panicked { truncated: true, .. }));
+        assert!(judge_should_panic(ShouldPanic::WithMessage("aaa"), &outcome));
+        assert!(!judge_should_panic(ShouldPanic::WithMessage("omitted"), &outcome));
+        assert_eq!(outcome, run_in_process_caught(|| std::panic::panic_any(text), alloc));
     }
 
     #[test]
@@ -864,10 +971,10 @@ mod tests {
 
         let mut builder = TestConeBuilder::new(alloc);
         for i in 0..NUM_TESTS {
-            let item = ItemKey(i as u128 + 1);
+            let item = ItemKey(bstd::int::Cast::<usize, u128>::widen(i) + 1);
             let mid = ItemKey(MID_BASE + u128::from(u32::try_from(i / 2).unwrap_or(0)));
-            let leaf = ItemKey(LEAF_BASE + (i / 2) as u128);
-            let digest = ItemDigest(Hasher::new("jit dst item").part(&(i as u64).to_le_bytes()).finish().0);
+            let leaf = ItemKey(LEAF_BASE + bstd::int::Cast::<usize, u128>::widen(i / 2));
+            let digest = ItemDigest(Hasher::new("jit dst item").part(&(bstd::int::Cast::<usize, u64>::widen(i)).to_le_bytes()).finish().0);
             builder.add_item(item, digest);
             builder.add_item(mid, digest);
             builder.add_item(leaf, digest);
@@ -886,7 +993,7 @@ mod tests {
 
         // Edit 1 leaf (reaches exactly 2 tests out of 200 via 2 hops) plus draw a fault batch on sibling tests.
         let edited_leaf = tape.below(100, "edited_leaf_idx");
-        let changed = [ItemKey(LEAF_BASE + edited_leaf as u128)];
+        let changed = [ItemKey(LEAF_BASE + u128::from(edited_leaf))];
         let plan = compute_affected_tests(
             &map,
             cfg,
@@ -897,7 +1004,7 @@ mod tests {
             alloc,
         );
 
-        let width = tape.int_in(2..=8, "pool_width") as usize;
+        let width = tape.int_in(2usize..=8, "pool_width");
         let mut pool = JitPoolCore::new(width, alloc);
         pool.add_skipped_unaffected(plan.tests_skipped_unaffected);
 
@@ -937,7 +1044,7 @@ mod tests {
             while !pool.has_capacity() {
                 pool.poll_watchdogs(Nanos(now.0 + budget.0 + 1));
             }
-            let start = Nanos(now.0 + (idx as u64) * 1_000);
+            let start = Nanos(now.0 + (bstd::int::Cast::<usize, u64>::widen(idx)) * 1_000);
             let spec = JitTaskSpec { row, test: test_id(row), route, should_panic, budget };
             if !pool.submit(spec, start) {
                 return Err(Broke::Oracle(std::string::String::from("pool submit failed with free capacity")));

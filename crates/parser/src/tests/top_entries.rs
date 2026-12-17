@@ -1,21 +1,18 @@
-use test_utils::expect;
+use test_utils::expect_text;
 
 use crate::TopEntryPoint;
 
 #[test]
 fn source_file() {
-    check(
-        TopEntryPoint::SourceFile,
-        "",
-        &expect![[r#"
+    expect_text(
+        r#"
         SOURCE_FILE
-    "#]],
+    "#,
+        &parse_text(TopEntryPoint::SourceFile, ""),
     );
 
-    check(
-        TopEntryPoint::SourceFile,
-        "struct S;",
-        &expect![[r#"
+    expect_text(
+        r#"
         SOURCE_FILE
           STRUCT
             STRUCT_KW "struct"
@@ -23,13 +20,12 @@ fn source_file() {
             NAME
               IDENT "S"
             SEMICOLON ";"
-    "#]],
+    "#,
+        &parse_text(TopEntryPoint::SourceFile, "struct S;"),
     );
 
-    check(
-        TopEntryPoint::SourceFile,
-        "@error@",
-        &expect![[r#"
+    expect_text(
+        r#"
             SOURCE_FILE
               ERROR
                 AT "@"
@@ -43,33 +39,30 @@ fn source_file() {
             error 0: expected an item
             error 6: expected an item
             error 6: expected an item
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::SourceFile, "@error@"),
     );
 }
 
 #[test]
 fn macro_stmt() {
-    check(
-        TopEntryPoint::MacroStmts,
-        "",
-        &expect![[r#"
+    expect_text(
+        r#"
             MACRO_STMTS
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::MacroStmts, ""),
     );
-    check(
-        TopEntryPoint::MacroStmts,
-        "#!/usr/bin/rust",
-        &expect![[r##"
+    expect_text(
+        r##"
             MACRO_STMTS
               ERROR
                 SHEBANG "#!/usr/bin/rust"
             error 0: expected expression, item or let statement
-        "##]],
+        "##,
+        &parse_text(TopEntryPoint::MacroStmts, "#!/usr/bin/rust"),
     );
-    check(
-        TopEntryPoint::MacroStmts,
-        "let x = 1 2 struct S;",
-        &expect![[r#"
+    expect_text(
+        r#"
             MACRO_STMTS
               LET_STMT
                 LET_KW "let"
@@ -93,33 +86,30 @@ fn macro_stmt() {
                 NAME
                   IDENT "S"
                 SEMICOLON ";"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::MacroStmts, "let x = 1 2 struct S;"),
     );
 }
 
 #[test]
 fn macro_items() {
-    check(
-        TopEntryPoint::MacroItems,
-        "",
-        &expect![[r#"
+    expect_text(
+        r#"
             MACRO_ITEMS
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::MacroItems, ""),
     );
-    check(
-        TopEntryPoint::MacroItems,
-        "#!/usr/bin/rust",
-        &expect![[r##"
+    expect_text(
+        r##"
             MACRO_ITEMS
               ERROR
                 SHEBANG "#!/usr/bin/rust"
             error 0: expected an item
-        "##]],
+        "##,
+        &parse_text(TopEntryPoint::MacroItems, "#!/usr/bin/rust"),
     );
-    check(
-        TopEntryPoint::MacroItems,
-        "struct S; foo!{}",
-        &expect![[r#"
+    expect_text(
+        r#"
             MACRO_ITEMS
               STRUCT
                 STRUCT_KW "struct"
@@ -137,24 +127,22 @@ fn macro_items() {
                 TOKEN_TREE
                   L_CURLY "{"
                   R_CURLY "}"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::MacroItems, "struct S; foo!{}"),
     );
 }
 
 #[test]
 fn macro_pattern() {
-    check(
-        TopEntryPoint::Pattern,
-        "",
-        &expect![[r#"
+    expect_text(
+        r#"
             ERROR
             error 0: expected pattern
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Pattern, ""),
     );
-    check(
-        TopEntryPoint::Pattern,
-        "Some(_)",
-        &expect![[r#"
+    expect_text(
+        r#"
             TUPLE_STRUCT_PAT
               PATH
                 PATH_SEGMENT
@@ -164,13 +152,12 @@ fn macro_pattern() {
               WILDCARD_PAT
                 UNDERSCORE "_"
               R_PAREN ")"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Pattern, "Some(_)"),
     );
 
-    check(
-        TopEntryPoint::Pattern,
-        "None leftover tokens",
-        &expect![[r#"
+    expect_text(
+        r#"
             ERROR
               IDENT_PAT
                 NAME
@@ -179,25 +166,23 @@ fn macro_pattern() {
               IDENT "leftover"
               WHITESPACE " "
               IDENT "tokens"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Pattern, "None leftover tokens"),
     );
 
-    check(
-        TopEntryPoint::Pattern,
-        "@err",
-        &expect![[r#"
+    expect_text(
+        r#"
             ERROR
               ERROR
                 AT "@"
               IDENT "err"
             error 0: expected pattern
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Pattern, "@err"),
     );
 
-    check(
-        TopEntryPoint::Pattern,
-        "| 42 | 43",
-        &expect![[r#"
+    expect_text(
+        r#"
             OR_PAT
               PIPE "|"
               WHITESPACE " "
@@ -210,38 +195,35 @@ fn macro_pattern() {
               LITERAL_PAT
                 LITERAL
                   INT_NUMBER "43"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Pattern, "| 42 | 43"),
     );
 
-    check(
-        TopEntryPoint::Pattern,
-        "| 42",
-        &expect![[r#"
+    expect_text(
+        r#"
             OR_PAT
               PIPE "|"
               WHITESPACE " "
               LITERAL_PAT
                 LITERAL
                   INT_NUMBER "42"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Pattern, "| 42"),
     );
 }
 
 #[test]
 fn type_() {
-    check(
-        TopEntryPoint::Type,
-        "",
-        &expect![[r#"
+    expect_text(
+        r#"
             ERROR
             error 0: expected type
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Type, ""),
     );
 
-    check(
-        TopEntryPoint::Type,
-        "Option<!>",
-        &expect![[r#"
+    expect_text(
+        r#"
             PATH_TYPE
               PATH
                 PATH_SEGMENT
@@ -253,12 +235,11 @@ fn type_() {
                       NEVER_TYPE
                         BANG "!"
                     R_ANGLE ">"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Type, "Option<!>"),
     );
-    check(
-        TopEntryPoint::Type,
-        "() () ()",
-        &expect![[r#"
+    expect_text(
+        r#"
             ERROR
               TUPLE_TYPE
                 L_PAREN "("
@@ -269,36 +250,75 @@ fn type_() {
               WHITESPACE " "
               L_PAREN "("
               R_PAREN ")"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Type, "() () ()"),
     );
-    check(
-        TopEntryPoint::Type,
-        "$$$",
-        &expect![[r#"
+    expect_text(
+        r#"
             ERROR
               ERROR
                 DOLLAR "$"
               DOLLAR "$"
               DOLLAR "$"
             error 0: expected type
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Type, "$$$"),
+    );
+    expect_text(
+        r##"
+            ERROR
+              BUILTIN_KW "builtin"
+              WHITESPACE " "
+              POUND "#"
+            error 9: expected `pattern_type`
+        "##,
+        &parse_text(TopEntryPoint::Type, "builtin #"),
+    );
+    expect_text(
+        r##"
+            ERROR
+              ERROR
+                BUILTIN_KW "builtin"
+                WHITESPACE " "
+                POUND "#"
+              WHITESPACE " "
+              IDENT "foo"
+            error 9: expected `pattern_type`
+        "##,
+        &parse_text(TopEntryPoint::Type, "builtin # foo"),
+    );
+    expect_text(
+        r#"
+            ERROR
+              UNSAFE_KW "unsafe"
+            error 6: expected `fn`
+        "#,
+        &parse_text(TopEntryPoint::Type, "unsafe"),
+    );
+    expect_text(
+        r#"
+            ERROR
+              ABI
+                EXTERN_KW "extern"
+                WHITESPACE " "
+                STRING "\"C\""
+            error 10: expected `fn`
+        "#,
+        &parse_text(TopEntryPoint::Type, "extern \"C\""),
     );
 }
 
 #[test]
 fn expr() {
-    check(
-        TopEntryPoint::Expr,
-        "",
-        &expect![[r#"
+    expect_text(
+        r#"
             ERROR
             error 0: expected expression
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Expr, ""),
     );
-    check(
-        TopEntryPoint::Expr,
-        "2 + 2 == 5",
-        &expect![[r#"
+    expect_text(
+        r#"
         BIN_EXPR
           BIN_EXPR
             LITERAL
@@ -313,12 +333,11 @@ fn expr() {
           WHITESPACE " "
           LITERAL
             INT_NUMBER "5"
-    "#]],
+    "#,
+        &parse_text(TopEntryPoint::Expr, "2 + 2 == 5"),
     );
-    check(
-        TopEntryPoint::Expr,
-        "let _ = 0;",
-        &expect![[r#"
+    expect_text(
+        r#"
             ERROR
               LET_EXPR
                 LET_KW "let"
@@ -331,8 +350,27 @@ fn expr() {
                 LITERAL
                   INT_NUMBER "0"
               SEMICOLON ";"
-        "#]],
+        "#,
+        &parse_text(TopEntryPoint::Expr, "let _ = 0;"),
     );
+}
+
+#[test]
+fn split_tuple_fields_form_one_deep_postfix_chain() {
+    use crate::{Edition, LexedStr, Step, SyntaxKind};
+
+    let splits = 16_384;
+    let text = format!("x.{}0", "0. ".repeat(splits));
+    let lexed = LexedStr::new(Edition::CURRENT, &text);
+    let output = TopEntryPoint::Expr.parse(&lexed.to_input(Edition::CURRENT));
+    let mut steps = output.iter();
+    for _ in 0..=splits {
+        assert_eq!(steps.next(), Some(Step::Enter { kind: SyntaxKind::FIELD_EXPR }));
+    }
+    assert_eq!(steps.next(), Some(Step::Enter { kind: SyntaxKind::PATH_EXPR }));
+    let trailing = steps.filter(|s| matches!(s, Step::FloatSplit { ends_in_dot: true }));
+    assert_eq!(trailing.count(), splits);
+    assert!(!output.iter().any(|s| matches!(s, Step::Error { .. })));
 }
 
 /// The grammar allocates a fixed number of buffers per parse, none per token or node, so this
@@ -354,8 +392,6 @@ fn a_parse_allocates_its_buffers_not_per_token() {
     }
 }
 
-#[track_caller]
-fn check(entry: TopEntryPoint, input: &str, expect: &test_utils::Expect) {
-    let (parsed, _errors) = super::parse(entry, input, crate::Edition::CURRENT);
-    expect.assert_eq(&parsed)
+fn parse_text(entry: TopEntryPoint, input: &str) -> String {
+    super::parse(entry, input, crate::Edition::CURRENT).0
 }

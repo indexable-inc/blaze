@@ -31,7 +31,7 @@ pub struct CommandToken<'a> {
     pub start: usize,
     /// Exclusive end byte offset in `source`.
     pub end: usize,
-    /// Exact token text (`&source[start..end]`).
+    /// Exact token text from the source byte range `start..end`.
     pub text: String,
     /// Classified semantic role of the token.
     pub role: TokenRole,
@@ -43,6 +43,9 @@ pub struct CommandToken<'a> {
     pub for_flag: Option<String>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CommandToken<'static>>() == 128);
+
 /// One structured detail row inside a [`TokenExplanation`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
@@ -50,6 +53,9 @@ pub struct ExplainLine {
     pub tag: String,
     pub text: String,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ExplainLine>() == 48);
 
 /// Structured explanation for a single [`CommandToken`].
 pub struct TokenExplanation<'a> {
@@ -60,6 +66,9 @@ pub struct TokenExplanation<'a> {
     pub details: Vec<ExplainLine>,
     pub source_note: String,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TokenExplanation<'static>>() == 120);
 
 // Tokens and explanations escape to the shell, whose hover paths can return
 // early. Keep one allocator per independent result for ordinary Drop.
@@ -156,6 +165,9 @@ struct RawSpan {
     kind: RawKind,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RawSpan>() == 24);
+
 /// Scan `source` into [`CommandToken`]s preserving exact UTF-8 byte spans `(start, end)`.
 ///
 /// Respects single quotes (`'...'`), double quotes (`"..."` with `\"` escapes), and backslash
@@ -168,7 +180,7 @@ pub fn tokenize_command_spans<'a>(source: &str, alloc: Alloc<'a>) -> Vec<Command
 
 fn tokenize<'a>(source: &str) -> Vec<CommandToken<'a>> using alloc: Alloc<'a> {
     let raw_spans = LinearGuard::new(scan_raw_spans(source), move |v| v.drop_with(alloc));
-    let mut out = Vec::with_capacity(raw_spans.len());
+    let mut out = Vec::new();
 
     let mut stage_has_cmd = false;
     let mut in_wrapper = false;
@@ -182,7 +194,9 @@ fn tokenize<'a>(source: &str) -> Vec<CommandToken<'a>> using alloc: Alloc<'a> {
     let mut prev_was_redir = false;
 
     for span in raw_spans.iter() {
-        let raw = &source[span.start..span.end];
+        let Some(raw) = source.get(span.start..span.end) else {
+            break;
+        };
         let mut emit = |role, base: &str, sub: Option<&str>, flag: Option<&str>| {
             out.push(CommandToken {
                 alloc,
@@ -323,15 +337,13 @@ fn tokenize<'a>(source: &str) -> Vec<CommandToken<'a>> using alloc: Alloc<'a> {
 
 fn scan_raw_spans(source: &str) -> Vec<RawSpan> using alloc: Alloc<'_> {
     let mut spans = Vec::new();
-    let len = source.len();
     let mut i = 0usize;
 
-    while i < len {
-        let rest = &source[i..];
+    while let Some(rest) = source.get(i..) {
         let Some(ch) = rest.chars().next() else {
             break;
         };
-        if ch.is_whitespace() {
+        if ch.is_whitespace() && !matches!(ch, '\n' | '\r') {
             i += ch.len_utf8();
             continue;
         }
@@ -350,8 +362,7 @@ fn scan_raw_spans(source: &str) -> Vec<RawSpan> using alloc: Alloc<'_> {
         let mut quote: Option<char> = None;
         let mut escape = false;
 
-        while i < len {
-            let tail = &source[i..];
+        while let Some(tail) = source.get(i..) {
             let Some(c) = tail.chars().next() else {
                 break;
             };
@@ -401,11 +412,19 @@ fn match_boundary_operator_or_redir(rest: &str) -> Option<(usize, RawKind)> {
     if rest.starts_with("&&") || rest.starts_with("||") {
         return Some((2, RawKind::Operator));
     }
-    if rest.starts_with('|') || rest.starts_with(';') {
+    if rest.starts_with(['|', ';', '\n', '\r']) || (rest.starts_with('&') && !rest.starts_with("&>")) {
         return Some((1, RawKind::Operator));
     }
-    if rest.starts_with("2>&1") {
-        return Some((4, RawKind::Redir));
+    // A descriptor duplication operator owns its ampersand. Keep its target
+    // separate except for the complete 2>&1 spelling explained below.
+    let op = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    if op.starts_with(">&") || op.starts_with("<&") {
+        if let Some(tail) = rest.strip_prefix("2>&1") {
+            if tail.is_empty() || tail.starts_with(char::is_whitespace) || is_midword_delimiter(tail) {
+                return Some((4, RawKind::Redir));
+            }
+        }
+        return Some((rest.len() - op.len() + 2, RawKind::Redir));
     }
     if rest.starts_with("2>>") || rest.starts_with("&>>") {
         return Some((3, RawKind::Redir));
@@ -428,40 +447,30 @@ fn is_midword_delimiter(tail: &str) -> bool {
         || tail.starts_with(';')
         || tail.starts_with('>')
         || tail.starts_with('<')
-        || tail.starts_with("&&")
-        || tail.starts_with("&>")
+        || tail.starts_with('&')
 }
 
 fn extract_cmd_base(raw: &str) -> &str {
     let unquoted = strip_outer_quotes(raw);
     let no_caret = unquoted.strip_prefix('^').unwrap_or(unquoted);
-    let base = match no_caret.rfind('/') {
-        Some(idx) if idx + 1 < no_caret.len() => &no_caret[idx + 1..],
-        _ => no_caret,
+    let base = match no_caret.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => name,
+        Some(_) | None => no_caret,
     };
     base.strip_prefix('^').unwrap_or(base)
 }
 
-fn strip_outer_quotes(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
+/// Remove one pair of matched shell quotes, preserving an empty argument.
+pub fn strip_outer_quotes(s: &str) -> &str {
+    s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
+        .unwrap_or(s)
 }
 
 fn is_env_assignment(raw: &str) -> bool {
-    let Some(eq) = raw.find('=') else {
+    let Some((name, _)) = raw.split_once('=') else {
         return false;
     };
-    if eq == 0 {
-        return false;
-    }
-    let name = &raw[..eq];
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -579,6 +588,7 @@ fn explain_operator_in<'a>(tok: &CommandToken<'_>) -> TokenExplanation<'a> using
         "&&" => "Run the next command only if the previous command exits with status 0",
         "||" => "Run the next command only if the previous command exits with a non-zero status",
         ";" => "Run the next command sequentially regardless of the previous exit status",
+        "&" => "Run the preceding command in the background",
         _ => "Shell command separator",
     };
     TokenExplanation {
@@ -662,12 +672,9 @@ fn explain_command_in<'a>(
         tok.text.as_str()
     };
 
-    let mut details = Vec::new();
-
+    let spec = spec.filter(|sp| !sp.is_empty());
     if let Some(bs) = builtin_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(sp) = spec.filter(|sp| !sp.is_empty()) {
-            push_spec_count_detail(&mut details, sp);
-        }
+        let details = spec_count_details(spec)?;
         return Some(TokenExplanation {
             alloc,
             badge: "BUILTIN",
@@ -679,9 +686,7 @@ fn explain_command_in<'a>(
     }
 
     if let Some(ms) = man_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(sp) = spec.filter(|sp| !sp.is_empty()) {
-            push_spec_count_detail(&mut details, sp);
-        }
+        let details = spec_count_details(spec)?;
         let mut note = String::from_str("man ");
         note.push_str(cmd);
         return Some(TokenExplanation {
@@ -695,10 +700,8 @@ fn explain_command_in<'a>(
     }
 
     if let Some(curated) = curated_command_summary(cmd) {
-        if let Some(sp) = spec.filter(|sp| !sp.is_empty()) {
-            push_spec_count_detail(&mut details, sp);
-        }
-        let source_note = match spec.filter(|sp| !sp.is_empty()) {
+        let details = spec_count_details(spec)?;
+        let source_note = match spec {
             Some(sp) => spec_source_note(sp, tok),
             None => String::from_str("curated spec"),
         };
@@ -712,53 +715,43 @@ fn explain_command_in<'a>(
         });
     }
 
-    if let Some(sp) = spec.filter(|sp| !sp.is_empty()) {
-        let mut summary = FixedString::<96>::new();
-        match (sp.flags.len(), sp.subcommands.len()) {
-            (f, 0) => {
-                write!(summary, "Command with {f} flags").expect("at most two usize counts and fixed text");
-            }
-            (0, s) => {
-                write!(summary, "Command with {s} subcommands").expect("at most two usize counts and fixed text");
-            }
-            (f, s) => {
-                write!(summary, "Command with {f} flags and {s} subcommands").expect("at most two usize counts and fixed text");
-            }
-        }
-        return Some(TokenExplanation {
-            alloc,
-            badge: "COMMAND",
-            title: String::from_str(cmd),
-            summary: String::from_str(summary.as_str()),
-            details,
-            source_note: spec_source_note(sp, tok),
-        });
+    let sp = spec?;
+    let mut summary = FixedString::<96>::new();
+    let result = match (sp.flags.len(), sp.subcommands.len()) {
+        (f, 0) => write!(summary, "Command with {f} flags"),
+        (0, s) => write!(summary, "Command with {s} subcommands"),
+        (f, s) => write!(summary, "Command with {f} flags and {s} subcommands"),
+    };
+    if result.is_err() {
+        return None;
     }
-
-    details.drop_with_alloc_elems(alloc);
-    None
+    Some(TokenExplanation {
+        alloc,
+        badge: "COMMAND",
+        title: String::from_str(cmd),
+        summary: String::from_str(summary.as_str()),
+        details: Vec::new(),
+        source_note: spec_source_note(sp, tok),
+    })
 }
 
-fn push_spec_count_detail<'a>(
-    details: &mut Vec<ExplainLine>,
-    sp: &CliSpec<'_>,
-) using alloc: Alloc<'a> {
+fn spec_count_details(spec: Option<&CliSpec<'_>>) -> Option<Vec<ExplainLine>> using alloc: Alloc<'_> {
+    let Some(sp) = spec else { return Some(Vec::new()) };
     let mut text = FixedString::<96>::new();
-    match (sp.flags.len(), sp.subcommands.len()) {
-        (f, 0) => {
-            write!(text, "{f} flags available").expect("at most two usize counts and fixed text");
-        }
-        (0, s) => {
-            write!(text, "{s} subcommands available").expect("at most two usize counts and fixed text");
-        }
-        (f, s) => {
-            write!(text, "{f} flags, {s} subcommands available").expect("at most two usize counts and fixed text");
-        }
+    let result = match (sp.flags.len(), sp.subcommands.len()) {
+        (f, 0) => write!(text, "{f} flags available"),
+        (0, s) => write!(text, "{s} subcommands available"),
+        (f, s) => write!(text, "{f} flags, {s} subcommands available"),
+    };
+    if result.is_err() {
+        return None;
     }
+    let mut details = Vec::new();
     details.push(ExplainLine {
         tag: String::from_str("spec"),
         text: String::from_str(text.as_str()),
     });
+    Some(details)
 }
 
 fn explain_subcommand_in<'a>(
@@ -875,8 +868,6 @@ fn explain_flag_in<'a>(
         let mut details = Vec::new();
         let mut matched_count = 0usize;
         let mut total_count = 0usize;
-        let mut short_buf = [0u8; 5];
-        short_buf[0] = b'-';
 
         // Index once for the whole group. Reverse insertion keeps the first
         // matching declaration, just like the single-flag lookup.
@@ -886,13 +877,13 @@ fn explain_flag_in<'a>(
                 aliases.insert(alias, flag);
             }
         }
-        for ch in flag_part[1..].chars() {
+        for ch in flag_part.chars().skip(1) {
             total_count += 1;
-            let ch_len = ch.encode_utf8(&mut short_buf[1..]).len();
-            let short_str = core::str::from_utf8(&short_buf[..1 + ch_len]).unwrap_or("");
-            if let Some(&f) = aliases.get(short_str) {
+            let mut tag = String::from_str("-");
+            tag.push(ch);
+            let desc = if let Some(&f) = aliases.get(tag.as_str()) {
                 matched_count += 1;
-                let desc = if !f.description.as_str().is_empty() {
+                if !f.description.as_str().is_empty() {
                     f.description.as_str()
                 } else if let Some(l) = f.long.as_ref() {
                     l.as_str()
@@ -900,24 +891,23 @@ fn explain_flag_in<'a>(
                     h.as_str()
                 } else {
                     "Option flag"
-                };
-                details.push(ExplainLine {
-                    tag: String::from_str(short_str),
-                    text: String::from_str(desc),
-                });
+                }
             } else {
-                details.push(ExplainLine {
-                    tag: String::from_str(short_str),
-                    text: String::from_str("unrecognized flag"),
-                });
-            }
+                "unrecognized flag"
+            };
+            details.push(ExplainLine {
+                tag,
+                text: String::from_str(desc),
+            });
         }
 
         aliases.free();
         if matched_count > 0 {
             let mut summary = FixedString::<96>::new();
-            write!(summary, "Combined short flags ({total_count} options)")
-                .expect("one usize count and fixed text");
+            if write!(summary, "Combined short flags ({total_count} options)").is_err() {
+                details.drop_with_alloc_elems(alloc);
+                return None;
+            }
             return Some(TokenExplanation {
                 alloc,
                 badge: "FLAG",
@@ -1067,7 +1057,7 @@ fn explain_flag_value_in<'a>(
 
     let source_note = match (spec, matched) {
         (Some(sp), Some(_)) => spec_source_note(sp, tok),
-        (None, _) | (Some(_), None) => String::from_str("command syntax"),
+        (None, None) | (None, Some(_)) | (Some(_), None) => String::from_str("command syntax"),
     };
 
     Some(TokenExplanation {
@@ -1081,8 +1071,8 @@ fn explain_flag_value_in<'a>(
 }
 
 fn split_flag_eq(raw: &str) -> (&str, Option<&str>) {
-    if let Some(eq) = raw.find('=').filter(|&eq| eq >= 2) {
-        return (&raw[..eq], Some(&raw[eq + 1..]));
+    if let Some((name, value)) = raw.split_once('=').filter(|(name, _)| name.len() >= 2) {
+        return (name, Some(value));
     }
     (raw, None)
 }
@@ -1228,10 +1218,12 @@ fn curated_subcommand_summary(cmd: &str, sub: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Erased, Inline};
+    use blaze_own::cap::String;
+    use blaze_own::{Alloc, DropWith, Erased, Inline};
 
-    use super::*;
-    use crate::SubcommandSpec;
+    use super::{TokenRole, explain_token_in, tokenize_command_spans};
+    use crate::test_support::must_some;
+    use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
 
     fn make_flag(
         long: Option<&str>,
@@ -1300,16 +1292,15 @@ mod tests {
         }
 
         // Subcommand explanation from man_summary
-        let sub_exp = explain_token_in(&toks[1], None, Some("Show commit logs"), None, alloc)
-            .expect("subcommand explanation");
+        let sub_exp =
+            must_some(explain_token_in(&toks[1], None, Some("Show commit logs"), None, alloc));
         assert_eq!(sub_exp.badge, "SUBCOMMAND");
         assert_eq!(sub_exp.title.as_str(), "git log");
         assert_eq!(sub_exp.summary.as_str(), "Show commit logs");
         assert_eq!(sub_exp.source_note.as_str(), "man git-log");
 
         // FlagValue explanation for `4` after `-n`
-        let val_exp = explain_token_in(&toks[3], Some(&spec), None, None, alloc)
-            .expect("flag value explanation");
+        let val_exp = must_some(explain_token_in(&toks[3], Some(&spec), None, None, alloc));
         assert_eq!(val_exp.badge, "VALUE");
         assert_eq!(val_exp.title.as_str(), "4");
         assert_eq!(val_exp.summary.as_str(), "Argument for -n <number>");
@@ -1322,8 +1313,7 @@ mod tests {
         assert_eq!(val_exp.source_note.as_str(), "man git-log");
 
         // Flag explanation for `--stat`
-        let flag_exp = explain_token_in(&toks[4], Some(&spec), None, None, alloc)
-            .expect("stat flag explanation");
+        let flag_exp = must_some(explain_token_in(&toks[4], Some(&spec), None, None, alloc));
         assert_eq!(flag_exp.badge, "FLAG");
         assert_eq!(flag_exp.title.as_str(), "--stat");
         assert_eq!(flag_exp.summary.as_str(), "Generate a diffstat");
@@ -1362,8 +1352,7 @@ mod tests {
             ));
         }
 
-        let exp = explain_token_in(&toks[1], Some(&spec), None, None, alloc)
-            .expect("combined flag explanation");
+        let exp = must_some(explain_token_in(&toks[1], Some(&spec), None, None, alloc));
         assert_eq!(exp.badge, "FLAG");
         assert_eq!(exp.title.as_str(), "-rf");
         assert_eq!(exp.details.len(), 2);
@@ -1415,8 +1404,7 @@ mod tests {
             ));
         }
 
-        let depth_exp = explain_token_in(&toks[2], Some(&spec), None, None, alloc)
-            .expect("--depth=1 explanation");
+        let depth_exp = must_some(explain_token_in(&toks[2], Some(&spec), None, None, alloc));
         assert_eq!(depth_exp.badge, "FLAG");
         assert_eq!(depth_exp.title.as_str(), "--depth=1");
         assert!(depth_exp.summary.as_str().contains("shallow clone"));
@@ -1424,8 +1412,7 @@ mod tests {
         assert_eq!(depth_exp.source_note.as_str(), "git clone --help");
 
         // `upstream` has role Arg, but `spec` says `--origin` takes `<name>` -> explained as VALUE!
-        let origin_val_exp = explain_token_in(&toks[4], Some(&spec), None, None, alloc)
-            .expect("spec-driven arg value");
+        let origin_val_exp = must_some(explain_token_in(&toks[4], Some(&spec), None, None, alloc));
         assert_eq!(origin_val_exp.badge, "VALUE");
         assert_eq!(origin_val_exp.summary.as_str(), "Argument for --origin <name>");
         assert_eq!(origin_val_exp.details[0].tag.as_str(), "--origin");
@@ -1455,19 +1442,18 @@ mod tests {
         assert_eq!(toks[5].role, TokenRole::Flag);
         assert_eq!(toks[5].cmd_base.as_str(), "sort-by");
 
-        let pipe_exp = explain_token_in(&toks[2], None, None, None, alloc).expect("pipe");
+        let pipe_exp = must_some(explain_token_in(&toks[2], None, None, None, alloc));
         assert_eq!(pipe_exp.badge, "PIPE");
         assert_eq!(pipe_exp.title.as_str(), "|");
         assert_eq!(pipe_exp.source_note.as_str(), "shell syntax");
 
-        let builtin_exp = explain_token_in(
+        let builtin_exp = must_some(explain_token_in(
             &toks[3],
             None,
             None,
             Some("Sort structured table rows by column"),
             alloc,
-        )
-        .expect("builtin");
+        ));
         assert_eq!(builtin_exp.badge, "BUILTIN");
         assert_eq!(builtin_exp.title.as_str(), "sort-by");
         assert_eq!(builtin_exp.source_note.as_str(), "blaze-sh builtin");
@@ -1496,15 +1482,25 @@ mod tests {
         assert_eq!(ctoks[10].role, TokenRole::Command); // echo
         assert_eq!(ctoks[11].role, TokenRole::Variable); // $HOME
 
-        let redir_exp = explain_token_in(&ctoks[8], None, None, None, alloc).expect("redir");
+        let redir_exp = must_some(explain_token_in(&ctoks[8], None, None, None, alloc));
         assert_eq!(redir_exp.badge, "REDIR");
         assert!(redir_exp.summary.as_str().contains("stderr"));
 
-        let var_exp = explain_token_in(&ctoks[11], None, None, None, alloc).expect("var");
+        let var_exp = must_some(explain_token_in(&ctoks[11], None, None, None, alloc));
         assert_eq!(var_exp.badge, "VAR");
         assert!(var_exp.summary.as_str().contains("home directory"));
         ctoks.drop_with(alloc);
         toks.drop_with(alloc);
+
+        let fds = tokenize_command_spans("echo >&2 3<&0 2>&10 'a&b' & git", alloc);
+        assert_eq!(fds[1].text.as_str(), ">&");
+        assert_eq!(fds[3].text.as_str(), "3<&");
+        assert_eq!(fds[5].text.as_str(), "2>&");
+        assert_eq!(fds[6].text.as_str(), "10");
+        assert_eq!(fds[7].cmd_base.as_str(), "echo");
+        assert_eq!(fds[8].role, TokenRole::Operator);
+        assert_eq!(fds[9].role, TokenRole::Command);
+        fds.drop_with(alloc);
     }
 
     #[test]
@@ -1521,7 +1517,7 @@ mod tests {
                 description: String::from_str("Execute all unit and integration tests"),
             });
         }
-        let sub_exp = explain_token_in(&toks[1], Some(&spec), None, None, alloc).expect("sub");
+        let sub_exp = must_some(explain_token_in(&toks[1], Some(&spec), None, None, alloc));
         assert_eq!(sub_exp.badge, "SUBCOMMAND");
         assert_eq!(sub_exp.title.as_str(), "cargo test");
         assert_eq!(
@@ -1542,7 +1538,7 @@ mod tests {
             ));
         }
         let cmd_exp =
-            explain_token_in(&custom_toks[0], Some(&custom_spec), None, None, alloc).expect("cmd");
+            must_some(explain_token_in(&custom_toks[0], Some(&custom_spec), None, None, alloc));
         assert_eq!(cmd_exp.badge, "COMMAND");
         assert_eq!(cmd_exp.summary.as_str(), "Command with 1 flags");
         assert_eq!(cmd_exp.source_note.as_str(), "fish completions");
@@ -1590,46 +1586,41 @@ mod tests {
         assert_eq!(wtoks[4].cmd_base.as_str(), "ls");
 
         // Command precedence: builtin > man_summary > curated
-        let e_builtin = explain_token_in(
+        let e_builtin = must_some(explain_token_in(
             &wtoks[3],
             None,
             Some("man ls summary"),
             Some("builtin ls summary"),
             alloc,
-        )
-        .expect("builtin priority");
+        ));
         assert_eq!(e_builtin.badge, "BUILTIN");
         assert_eq!(e_builtin.summary.as_str(), "builtin ls summary");
         assert_eq!(e_builtin.source_note.as_str(), "blaze-sh builtin");
 
         let e_man =
-            explain_token_in(&wtoks[3], None, Some("man ls summary"), None, alloc).expect("man");
+            must_some(explain_token_in(&wtoks[3], None, Some("man ls summary"), None, alloc));
         assert_eq!(e_man.badge, "COMMAND");
         assert_eq!(e_man.summary.as_str(), "man ls summary");
         assert_eq!(e_man.source_note.as_str(), "man ls");
 
-        let e_curated = explain_token_in(&wtoks[3], None, None, None, alloc).expect("curated");
+        let e_curated = must_some(explain_token_in(&wtoks[3], None, None, None, alloc));
         assert_eq!(e_curated.badge, "COMMAND");
         assert_eq!(e_curated.summary.as_str(), "List directory contents");
 
         // `||`, `;`, `>`, `$in` explanations
-        assert!(explain_token_in(&toks[4], None, None, None, alloc)
-            .expect("or")
+        assert!(must_some(explain_token_in(&toks[4], None, None, None, alloc))
             .summary
             .as_str()
             .contains("non-zero"));
-        assert!(explain_token_in(&toks[7], None, None, None, alloc)
-            .expect("semi")
+        assert!(must_some(explain_token_in(&toks[7], None, None, None, alloc))
             .summary
             .as_str()
             .contains("sequentially"));
-        assert!(explain_token_in(&toks[2], None, None, None, alloc)
-            .expect("gt")
+        assert!(must_some(explain_token_in(&toks[2], None, None, None, alloc))
             .summary
             .as_str()
             .contains("stdout"));
-        assert!(explain_token_in(&toks[6], None, None, None, alloc)
-            .expect("in")
+        assert!(must_some(explain_token_in(&toks[6], None, None, None, alloc))
             .summary
             .as_str()
             .contains("pipeline"));

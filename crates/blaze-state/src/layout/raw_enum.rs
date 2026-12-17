@@ -1,6 +1,5 @@
-//! Zero-stored-allocator `RawEnumLayout` (`using alloc: Alloc<'_>`), kept in its own submodule
-//! gated by `#[cfg(not(blaze_stage0_rustc))]` so one-time Stage-0 `rustc` bootstrap never parses
-//! Blaze's `using` clause syntax.
+//! Keep `RawEnumLayout` in a separate module so the Stage-0 compiler can skip Blaze's
+//! `using alloc: Alloc<'_>` syntax.
 
 #![blaze::sans_io]
 
@@ -10,7 +9,7 @@ use blaze_own::{Alloc, Arena, Bump, DropWith, TextHead};
 
 use super::{
     HotReloadRefused, MAX_LAYOUT_VARIANTS, ReflectedFieldInfo, TYPE_LAYOUT_DOMAIN, TypeLayoutId,
-    usize_to_u64, validate_reflected_fields,
+    usize_to_u64, validate_layout_fields,
 };
 
 /// Input descriptor for one variant passed to [`RawEnumLayout::try_new`]. Zero stored allocator.
@@ -71,6 +70,18 @@ impl RawEnumLayout {
         if specs.len() > MAX_LAYOUT_VARIANTS {
             return Err(HotReloadRefused::bound_exceeded("enum variants", MAX_LAYOUT_VARIANTS));
         }
+        // A zero-width tag is implicit only for a single variant with tag zero.
+        let (min_tag, max_signed, max_unsigned) = match discriminant_size {
+            0 if specs.len() == 1 => (0, 0, 0),
+            1 => (i64::from(i8::MIN), i64::from(i8::MAX), i64::from(u8::MAX)),
+            2 => (i64::from(i16::MIN), i64::from(i16::MAX), i64::from(u16::MAX)),
+            4 => (i64::from(i32::MIN), i64::from(i32::MAX), i64::from(u32::MAX)),
+            8 | 16 => (i64::MIN, i64::MAX, i64::MAX),
+            _ => return Err(crate::StateError::invalid_phase("invalid raw enum tag width").into()),
+        };
+        let Some(first) = specs.first() else {
+            return Err(crate::StateError::invalid_phase("raw enum has no variants").into());
+        };
         let Some(disc_end) = discriminant_offset.checked_add(discriminant_size) else {
             return Err(HotReloadRefused::LayoutSizeOverflow {
                 type_name: TextHead::of(name),
@@ -84,8 +95,64 @@ impl RawEnumLayout {
                 struct_size: size,
             });
         }
+        // A tag that loses high bits can select the wrong payload on reload. Negative tags
+        // require a signed representation for every variant of this enum.
+        let max_tag = if specs.iter().any(|v| v.discriminant < 0) {
+            max_signed
+        } else {
+            max_unsigned
+        };
+        // Sort scratch references, retaining declaration order in the hash.
+        let mut scratch = [first; MAX_LAYOUT_VARIANTS];
+        let order = scratch.get_mut(..specs.len()).ok_or_else(|| {
+            HotReloadRefused::bound_exceeded("enum variants", MAX_LAYOUT_VARIANTS)
+        })?;
+        for (slot, spec) in order.iter_mut().zip(specs) {
+            *slot = spec;
+        }
+        order.sort_unstable_by_key(|v| v.name);
+        for (left, right) in order.iter().zip(order.iter().skip(1)) {
+            let variant = left.name;
+            if variant == right.name {
+                return Err(HotReloadRefused::DuplicateFieldName {
+                    type_name: TextHead::of(name),
+                    field_name: TextHead::of(variant),
+                });
+            }
+        }
+        order.sort_unstable_by_key(|v| v.discriminant);
+        for (left, right) in order.iter().zip(order.iter().skip(1)) {
+            if left.discriminant == right.discriminant {
+                return Err(crate::StateError::invalid_phase("duplicate raw enum tag").into());
+            }
+        }
         for v in specs {
-            validate_reflected_fields(v.name, size, align, v.fields)?;
+            if !(min_tag..=max_tag).contains(&v.discriminant) {
+                return Err(crate::StateError::invalid_phase("invalid raw enum tag value").into());
+            }
+            if v.payload_offset > size {
+                return Err(HotReloadRefused::FieldOutOfBounds {
+                    type_name: TextHead::of(name),
+                    field_name: TextHead::of(v.name),
+                    end: v.payload_offset,
+                    struct_size: size,
+                });
+            }
+            validate_layout_fields(v.name, size, align, v.fields, |f| {
+                (f.name, f.offset, f.size, f.align)
+            })?;
+            for field in v.fields {
+                // Reflected offsets are absolute. Validation above proved the sum fits.
+                if field.size > 0 && discriminant_size > 0 && field.offset < disc_end
+                    && discriminant_offset < field.offset + field.size
+                {
+                    return Err(HotReloadRefused::OverlappingFields {
+                        type_name: TextHead::of(v.name),
+                        field_a: TextHead::of("<discriminant>"),
+                        field_b: TextHead::of(field.name),
+                    });
+                }
+            }
         }
         let mut h = Hasher::new(TYPE_LAYOUT_DOMAIN);
         h.part(b"raw_enum")
@@ -178,14 +245,16 @@ impl RawEnumLayout {
 
     /// Borrow the name of `variant`.
     #[inline]
-    pub fn variant_name(&self, variant: &RawVariantLayout) -> &str {
-        self.variant_names.as_str().get(variant.name_start..variant.name_end).unwrap_or("")
+    pub fn variant_name(&self, variant: &RawVariantLayout) -> Result<&str, HotReloadRefused> {
+        self.variant_names.as_str().get(variant.name_start..variant.name_end)
+            .ok_or_else(|| HotReloadRefused::bound_exceeded("invalid variant name range", self.variant_names.len()))
     }
 
     /// Borrow the payload fields of `variant`.
     #[inline]
-    pub fn variant_fields(&self, variant: &RawVariantLayout) -> &[ReflectedFieldInfo] {
-        self.variant_fields.as_slice().get(variant.fields_start..variant.fields_end).unwrap_or(&[])
+    pub fn variant_fields(&self, variant: &RawVariantLayout) -> Result<&[ReflectedFieldInfo], HotReloadRefused> {
+        self.variant_fields.as_slice().get(variant.fields_start..variant.fields_end)
+            .ok_or_else(|| HotReloadRefused::bound_exceeded("invalid variant fields range", self.variant_fields.len()))
     }
 
     /// Free all backing buffers via the active `using alloc: Alloc<'_>` capability.

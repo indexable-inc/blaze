@@ -96,9 +96,8 @@
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// A core: tables and hashers over memory their caller hands in. The one read of the operating
-// system, `SipKey::random`'s `getentropy` (and `LazyKey::get` through it), is allowed at its
-// site until its callers (intern) take a key from bstd's `Io::sip_key` (batch P4-random).
+// Tables and hashers use caller-supplied memory. Only `SipKey::random`, also used by
+// `LazyKey::get`, draws entropy from the operating system.
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
@@ -107,13 +106,6 @@
     reason = "the table's own memory (`raw`: control words, slots initialized exactly where tagged live, one allocation in the table's allocator; `frame_map`: the same layout in an arena, never freed), a `PlainKey`'s bytes read as `u8`s (`plain`: the trait's contract says none is padding) and libc's `getentropy` for `SipKey::random`; each block names the invariant it relies on"
 )]
 #![cfg_attr(test, feature(hashmap_internals))]
-#![cfg_attr(
-    test,
-    allow(
-        internal_features,
-        reason = "std's SipHasher13, the reference `sip`'s tests check against"
-    )
-)]
 
 // Tests compare against std's tables and hashers and use its processes and clocks; the crate
 // itself sees `core` only.
@@ -122,11 +114,64 @@
 extern crate std;
 
 use core::hash::BuildHasher;
+use guard::DropGuard;
+
+#[inline]
+fn word64(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_ne_bytes(value.to_ne_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    { u64::from(u32::from_ne_bytes(value.to_ne_bytes())) }
+}
+
+// Stage-0 lacks core::mem::DropGuard. Keep the payload private so only dismissal
+// or destruction can move it out, including when a table operation unwinds.
+mod guard {
+    use core::{mem::ManuallyDrop, ops::{Deref, DerefMut}};
+
+    pub(super) struct DropGuard<T, F: FnOnce(T)> {
+        inner: ManuallyDrop<(T, F)>,
+    }
+
+    impl<T, F: FnOnce(T)> DropGuard<T, F> {
+        pub(super) fn new(value: T, cleanup: F) -> Self {
+            Self { inner: ManuallyDrop::new((value, cleanup)) }
+        }
+
+        pub(super) fn dismiss(this: Self) -> T {
+            let mut guard = ManuallyDrop::new(this);
+            // SAFETY: the guard was consumed and its destructor disabled before
+            // taking the pair. The unused closure drops normally, even on unwind.
+            unsafe { ManuallyDrop::take(&mut guard.inner) }.0
+        }
+    }
+
+    impl<T, F: FnOnce(T)> Deref for DropGuard<T, F> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            &self.inner.0
+        }
+    }
+
+    impl<T, F: FnOnce(T)> DerefMut for DropGuard<T, F> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.inner.0
+        }
+    }
+
+    impl<T, F: FnOnce(T)> Drop for DropGuard<T, F> {
+        fn drop(&mut self) {
+            // SAFETY: only an undismissed guard reaches Drop. Its pair is live
+            // and ManuallyDrop will not drop it again if cleanup unwinds.
+            let (value, cleanup) = unsafe { ManuallyDrop::take(&mut self.inner) };
+            cleanup(value);
+        }
+    }
+}
 
 pub mod adaptive;
-#[macro_use]
 mod blake3;
-#[macro_use]
 pub mod cap;
 mod digest;
 pub mod fnv;
@@ -156,7 +201,7 @@ mod tests;
 pub use blake3::{Blake3, Blake3Hasher};
 pub use digest::{DigestKey, DigestState, digest_word, fold_part};
 pub use fnv::{Fnv1a32, Fnv1a64, fnv1a_32, fnv1a_64};
-pub use frame_map::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};
+pub use frame_map::FrameMap;
 pub use unmanaged_map::UnmanagedMap;
 pub use key::{BuildKeyHasher, ByHash, ByHashSet, KeyHasher};
 pub use sip::{LazyKey, SipHasher, SipKey};

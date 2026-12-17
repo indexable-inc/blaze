@@ -66,11 +66,13 @@ const PR_GET_AUXV: usize = 0x4155_5856;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn prctl_get_auxv(into: &mut [u8]) -> Result<usize, crate::Errno> {
-    // SAFETY: `into` is a live, writable buffer of `into.len()` bytes, the length passed; the
+    let dst = if into.is_empty() { 0 } else { into.as_mut_ptr().expose_provenance() };
+    // SAFETY: null with zero length queries the size. Otherwise `into` is writable for the
+    // supplied length and lives through this call. In either case the
     // kernel copies at most that many and keeps no pointer. The fourth and fifth arguments are
     // 0, as `PR_GET_AUXV` requires.
     super::raw::check(unsafe {
-        super::raw::syscall5(super::nr::PRCTL, PR_GET_AUXV, into.as_mut_ptr() as usize, into.len(), 0, 0)
+        super::raw::syscall5(super::nr::PRCTL, PR_GET_AUXV, dst, into.len(), 0, 0)
     })
 }
 
@@ -135,16 +137,17 @@ impl Auxv {
     ///
     /// # Safety
     ///
-    /// `vector` is aligned to 8 and readable for pairs to its `AT_NULL` pair (or for
-    /// `CAP + 1` pairs, whichever comes first), unchanged while this runs.
+    /// `vector` points into one 8-byte aligned allocation of initialized words through
+    /// the `AT_NULL` pair or `CAP + 1` pairs, whichever comes first. These words remain
+    /// readable and unchanged while this runs.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn from_vector(vector: *const u64) -> Result<Auxv, AuxvError> {
         let mut table = Auxv { pairs: [(0, 0); CAP], len: 0 };
         for pair in 0..=CAP {
-            // SAFETY: the caller's contract: the pairs up to the end are readable and aligned;
-            // the loop stops at the end, and at `CAP + 1` pairs at most.
             let base = pair.wrapping_mul(2);
+            // SAFETY: both aligned words are in the caller's initialized prefix since no
+            // earlier pair terminated the vector and pair is at most CAP.
             let (key, value) = unsafe { (vector.add(base).read(), vector.add(base.wrapping_add(1)).read()) };
             if key == AT_NULL {
                 return Ok(table);
@@ -190,7 +193,11 @@ impl Auxv {
 /// libc's. Dev-only: deleted with the `libc` dev-dependency.
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::test_support::ok;
+    use super::{
+        AT_CLKTCK, AT_HWCAP, AT_HWCAP2, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHNUM, AT_RANDOM,
+        AT_SYSINFO_EHDR, Auxv, AuxvError, CAP,
+    };
 
     #[test]
     fn the_constants_are_libcs() {
@@ -207,13 +214,13 @@ mod tests {
             libc::AT_SYSINFO_EHDR,
         ];
         for (ours, libcs) in ours.into_iter().zip(libcs) {
-            assert_eq!(ours, libcs as u64);
+            assert_eq!(ours, u64::from(libcs));
         }
     }
 
     #[test]
     fn the_proc_files_vector_is_getauxvals() {
-        let table = Auxv::from_bytes(&std::fs::read("/proc/self/auxv").unwrap()).unwrap();
+        let table = ok(Auxv::from_bytes(&ok(std::fs::read("/proc/self/auxv"))));
         // glibc on x86-64 answers `AT_HWCAP` with its own `dl_hwcap` (`HWCAP_X86_64`), not the
         // kernel's word, so that key is not compared there.
         let keys: &[u64] = if cfg!(target_arch = "x86_64") {
@@ -223,7 +230,7 @@ mod tests {
         };
         for &key in keys {
             // SAFETY: `getauxval` takes a number and reads the C library's saved vector.
-            let libcs = unsafe { libc::getauxval(key as libc::c_ulong) } as u64;
+            let libcs = unsafe { libc::getauxval(key) };
             // `getauxval` says 0 for a key the vector lacks.
             assert_eq!(table.get(key).unwrap_or(0), libcs, "key {key}");
         }
@@ -242,21 +249,21 @@ mod tests {
         let mut torn = bytes_of(&[(AT_PAGESZ, 4096)]);
         torn.extend_from_slice(&[0; 8]);
         assert_eq!(Auxv::from_bytes(&torn), Err(AuxvError::Malformed));
-        let full: std::vec::Vec<(u64, u64)> = (0..CAP as u64).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
-        assert_eq!(Auxv::from_bytes(&bytes_of(&full)).unwrap().pairs().len(), CAP);
-        let over: std::vec::Vec<(u64, u64)> = (0..=CAP as u64).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
+        let full: std::vec::Vec<(u64, u64)> = (0..super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
+        assert_eq!(ok(Auxv::from_bytes(&bytes_of(&full))).pairs().len(), CAP);
+        let over: std::vec::Vec<(u64, u64)> = (0..=super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
         assert_eq!(Auxv::from_bytes(&bytes_of(&over)), Err(AuxvError::TooLong));
         // Bytes past the end are not read.
         let mut tail = bytes_of(&[(AT_PAGESZ, 4096), (AT_NULL, 0)]);
         tail.extend_from_slice(&[0xff; 5]);
-        assert_eq!(Auxv::from_bytes(&tail).unwrap().get(AT_PAGESZ), Some(4096));
+        assert_eq!(ok(Auxv::from_bytes(&tail)).get(AT_PAGESZ), Some(4096));
     }
 
     #[test]
     fn the_memory_form_reads_to_the_end() {
         let words = [AT_PAGESZ, 4096, AT_CLKTCK, 100, AT_NULL, 0, 0xdead, 0xbeef];
         // SAFETY: `words` is aligned, readable and has its end at its third pair.
-        let table = unsafe { Auxv::from_vector(words.as_ptr()) }.unwrap();
+        let table = ok(unsafe { Auxv::from_vector(words.as_ptr()) });
         assert_eq!(table.pairs(), &[(AT_PAGESZ, 4096), (AT_CLKTCK, 100)]);
         let words = [AT_PAGESZ; 2 * (CAP + 1)];
         // SAFETY: `words` is aligned and readable for `CAP + 1` pairs.

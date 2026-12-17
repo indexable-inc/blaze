@@ -16,12 +16,19 @@ use crate::keys::{self, UnknownKey};
 /// The size of an extension's action popup view, in points (Chrome's popups are at most 800 by 600 and size to their
 /// content; an off-screen view has one size, so it opens at this and the app floats it).
 pub const ACTION_POPUP_SIZE: [u32; 2] = [400, 600];
+/// Maximum combined UTF-8 bytes in a single key event's `chars` and `unmod` fields.
+const MAX_KEY_BYTES: usize = 4096;
+/// Maximum UTF-8 bytes in a single IME composition or commit text.
+const MAX_IME_BYTES: usize = 64 * 1024;
 
 /// What an app request was refused for, naming the view, the url or the extension.
 pub enum LinkError {
     Host(HostError),
     NotRunning,
     Key { view: u64, error: UnknownKey },
+    KeyTooLong { view: u64, bytes: usize },
+    InvalidUrl { view: u64 },
+    InvalidIme { view: u64 },
     NoFrame { view: u64, url: Text },
     CloseNone { view: u64 },
     /// manage.rs's words (its error borrows the request's url).
@@ -46,6 +53,16 @@ impl Show for LinkError {
             Self::Host(e) => out.show(e),
             Self::NotRunning => out.str("the host is not running"),
             Self::Key { view, error } => out.str("view ").int(*view).str(": ").show(error),
+            Self::KeyTooLong { view, bytes } => out
+                .str("view ")
+                .int(*view)
+                .str(": key event text of ")
+                .int(*bytes)
+                .str(" bytes exceeds the ")
+                .int(MAX_KEY_BYTES)
+                .str("-byte limit"),
+            Self::InvalidUrl { view } => out.str("view ").int(*view).str(": navigation URL is oversized or contains a NUL byte"),
+            Self::InvalidIme { view } => out.str("view ").int(*view).str(": IME text or UTF-16 selection/replacement range is invalid"),
             Self::NoFrame { view, url } => out.str("view ").int(*view).str(" has no main frame to load ").str(url).str(" in"),
             Self::CloseNone { view } => out.str("the app closed view ").int(*view).str(", which does not exist"),
             Self::Manage { shown } => out.str(shown),
@@ -70,36 +87,35 @@ impl Show for LinkError {
     }
 }
 
-/// The Mach source's handler.
+/// The Mach source's handler (called from libdispatch's `extern "C"` callback; contain panics here).
 pub fn on_msg(m: Result<Msg<&[u8]>, Error>) {
-    let m = match m {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("harness-browser: the Mach service's receive port failed: {}", blaze_text::Shown(&e));
-            return;
-        }
-    };
-    let Some(alloc) = host::alloc() else { return };
-    let up = match cbor::decode::<AppUp<Al>, Al>(m.body, alloc) {
-        Ok(u) => u,
-        Err(e) => {
-            let error = blaze_text::text_in(alloc, |out| out.str("the app sent a Mach message that is no AppUp: ").show(&e));
+    crate::callback((), || {
+        let m = match m {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("harness-browser: the Mach service's receive port failed: {}", blaze_text::Shown(&e));
+                return;
+            }
+        };
+        let Some(alloc) = host::alloc() else { return };
+        let up = match cbor::decode::<AppUp<Al>, Al>(m.body, alloc) {
+            Ok(u) => u,
+            Err(e) => {
+                let error = blaze_text::text_in(alloc, |out| out.str("the app sent a Mach message that is no AppUp: ").show(&e));
+                return host::tell_app(AppDown::Error { req: None, error });
+            }
+        };
+        if !m.ports.is_empty() && !matches!(up, AppUp::Hello { .. }) {
+            let error = blaze_text::text_in(alloc, |out| {
+                out.str("the app sent ").int(m.ports.len()).str(" port(s) with ").str(kind(&up)).str("; only hello carries a port")
+            });
             return host::tell_app(AppDown::Error { req: None, error });
         }
-    };
-    if let AppUp::Hello { schema } = up {
-        return hello(schema, m, alloc);
-    }
-    if !m.ports.is_empty() {
-        let error = blaze_text::text_in(alloc, |out| {
-            out.str("the app sent ").int(m.ports.len()).str(" port(s) with ").str(kind(&up)).str("; only hello carries a port")
-        });
-        return host::tell_app(AppDown::Error { req: None, error });
-    }
-    let req = request_of(&up);
-    if let Err(e) = handle(up, alloc) {
-        host::tell_app(AppDown::Error { req, error: blaze_text::text_in(alloc, |out| out.show(&e)) });
-    }
+        let req = request_of(&up);
+        if let Err(e) = handle(up, m, alloc) {
+            host::tell_app(AppDown::Error { req, error: blaze_text::text_in(alloc, |out| out.show(&e)) });
+        }
+    });
 }
 
 fn hello(schema: u32, m: Msg<&[u8]>, alloc: Al) {
@@ -113,11 +129,12 @@ fn hello(schema: u32, m: Msg<&[u8]>, alloc: Al) {
             out.str("the app speaks harness schema ").int(schema).str("; this browser host speaks schema ").int(SCHEMA).str(": update the older side")
         });
         eprintln!("harness-browser: {}", error.as_str());
-        // The app is told why on its own port; a failed send leaves only the log line above.
-        let _ = port.send(&cbor::encode(&AppDown::Error { req: None, error }, alloc), &[], alloc.local());
+        if let Err(why) = port.send(cbor::encode(&AppDown::Error { req: None, error }, alloc).as_slice(), &[], alloc.local()) {
+            eprintln!("harness-browser: reporting schema mismatch: {}", blaze_text::Shown(&why));
+        }
         return;
     }
-    for bh in host::app_hello(port).into_iter().flatten() {
+    for bh in host::app_hello(port).iter().flatten() {
         bh.set_windowless_frame_rate(host::FPS_IDLE);
     }
 }
@@ -145,13 +162,24 @@ fn kind(up: &AppUp<Al>) -> &'static str {
 fn request_of(up: &AppUp<Al>) -> Option<u64> {
     match up {
         AppUp::Open { req, .. } | AppUp::Extensions { req } | AppUp::Action { req, .. } => Some(*req),
-        _ => None,
+        AppUp::Hello { .. }
+        | AppUp::Watch { .. }
+        | AppUp::Resize { .. }
+        | AppUp::Pointer { .. }
+        | AppUp::Key { .. }
+        | AppUp::Ime { .. }
+        | AppUp::Focus { .. }
+        | AppUp::Latched { .. }
+        | AppUp::Nav { .. }
+        | AppUp::Post { .. }
+        | AppUp::Close { .. }
+        | AppUp::Manage { .. } => None,
     }
 }
 
-fn handle(up: AppUp<Al>, alloc: Al) -> Result<(), LinkError> {
+fn handle(up: AppUp<Al>, m: Msg<&[u8]>, alloc: Al) -> Result<(), LinkError> {
     match up {
-        AppUp::Hello { .. } => unreachable!("on_msg handles hello"),
+        AppUp::Hello { schema } => hello(schema, m, alloc),
         AppUp::Watch { view, on } => {
             let bh = host::watch(view, on)?;
             bh.set_windowless_frame_rate(if on { host::FPS_WATCHED } else { host::FPS_IDLE });
@@ -169,6 +197,7 @@ fn handle(up: AppUp<Al>, alloc: Al) -> Result<(), LinkError> {
         }
         AppUp::Pointer { view, ev } => pointer(&host::host_of(view)?, view, &ev)?,
         AppUp::Key { view, ev } => {
+            validate_key_bytes(view, ev.chars.len(), ev.unmod.len())?;
             let bh = host::host_of(view)?;
             for f in keys::events(&ev).map_err(|error| LinkError::Key { view, error })? {
                 let type_ = match f.kind {
@@ -190,7 +219,10 @@ fn handle(up: AppUp<Al>, alloc: Al) -> Result<(), LinkError> {
                 bh.send_key_event(Some(&e));
             }
         }
-        AppUp::Ime { view, ev } => ime(&host::host_of(view)?, ev),
+        AppUp::Ime { view, ev } => {
+            validate_ime(view, &ev)?;
+            ime(&host::host_of(view)?, ev);
+        }
         AppUp::Focus { view, on } => host::host_of(view)?.set_focus(i32::from(on)),
         AppUp::Latched { view, generation, slot } => host::latched(view, generation, slot)?,
         AppUp::Nav { view, go } => {
@@ -201,6 +233,7 @@ fn handle(up: AppUp<Al>, alloc: Al) -> Result<(), LinkError> {
                 Nav::Reload => b.reload(),
                 Nav::Stop => b.stop_load(),
                 Nav::Go { url } => {
+                    validate_nav_url(view, url.as_str())?;
                     let Some(f) = b.main_frame() else { return Err(LinkError::NoFrame { view, url }) };
                     f.load_url(Some(&CefString::from(url.as_str())));
                 }
@@ -268,7 +301,8 @@ fn handle(up: AppUp<Al>, alloc: Al) -> Result<(), LinkError> {
 }
 
 fn pointer(bh: &BrowserHost, view: u64, ev: &Pointer) -> Result<(), LinkError> {
-    let me = MouseEvent { x: ev.x.round() as i32, y: ev.y.round() as i32, modifiers: ev.mods };
+    let point = |v: f32| host::cef_coordinate(f64::from(v.round()));
+    let me = MouseEvent { x: point(ev.x), y: point(ev.y), modifiers: ev.mods };
     let button = || match ev.button {
         0 => Ok(MouseButtonType::LEFT),
         1 => Ok(MouseButtonType::MIDDLE),
@@ -281,7 +315,7 @@ fn pointer(bh: &BrowserHost, view: u64, ev: &Pointer) -> Result<(), LinkError> {
         PointerKind::Down => bh.send_mouse_click_event(Some(&me), button()?, 0, i32::from(ev.clicks.max(1))),
         PointerKind::Up => bh.send_mouse_click_event(Some(&me), button()?, 1, i32::from(ev.clicks.max(1))),
         // CEF's wheel deltas are positive up and left; the app's are positive as the page scrolls (down, right).
-        PointerKind::Wheel => bh.send_mouse_wheel_event(Some(&me), -(ev.dx.round() as i32), -(ev.dy.round() as i32)),
+        PointerKind::Wheel => bh.send_mouse_wheel_event(Some(&me), point(ev.dx).saturating_neg(), point(ev.dy).saturating_neg()),
     }
     Ok(())
 }
@@ -293,10 +327,59 @@ fn range(r: Option<[u32; 2]>) -> Range {
     r.map_or(NO_RANGE, |[from, to]| Range { from, to })
 }
 
+fn validate_key_bytes(view: u64, chars_len: usize, unmod_len: usize) -> Result<(), LinkError> {
+    let bytes = chars_len.saturating_add(unmod_len);
+    if bytes > MAX_KEY_BYTES {
+        return Err(LinkError::KeyTooLong { view, bytes });
+    }
+    Ok(())
+}
+
+fn validate_nav_url(view: u64, url: &str) -> Result<(), LinkError> {
+    if url.len() > host::MAX_OPEN_BYTES || url.contains('\0') {
+        return Err(LinkError::InvalidUrl { view });
+    }
+    Ok(())
+}
+
+fn validate_ime<A: core::alloc::Allocator>(view: u64, ev: &Ime<A>) -> Result<(), LinkError> {
+    match ev {
+        Ime::Set { text, sel: [from, to], replace } => {
+            if text.len() > MAX_IME_BYTES || text.as_str().contains('\0') {
+                return Err(LinkError::InvalidIme { view });
+            }
+            let Ok(utf16_len) = u32::try_from(text.as_str().encode_utf16().count()) else {
+                return Err(LinkError::InvalidIme { view });
+            };
+            if *from > *to || *to > utf16_len {
+                return Err(LinkError::InvalidIme { view });
+            }
+            if let Some([rf, rt]) = replace {
+                if *rf > *rt {
+                    return Err(LinkError::InvalidIme { view });
+                }
+            }
+            Ok(())
+        }
+        Ime::Commit { text, replace } => {
+            if text.len() > MAX_IME_BYTES || text.as_str().contains('\0') {
+                return Err(LinkError::InvalidIme { view });
+            }
+            if let Some([rf, rt]) = replace {
+                if *rf > *rt {
+                    return Err(LinkError::InvalidIme { view });
+                }
+            }
+            Ok(())
+        }
+        Ime::Finish | Ime::Cancel => Ok(()),
+    }
+}
+
 fn ime(bh: &BrowserHost, ev: Ime<Al>) {
     match ev {
-        Ime::Set { text, sel, replace } => {
-            let len = text.as_str().encode_utf16().count() as u32;
+        Ime::Set { text, sel: [from, to], replace } => {
+            let len = u32::try_from(text.as_str().encode_utf16().count()).unwrap_or(u32::MAX);
             let underline = CompositionUnderline {
                 range: Range { from: 0, to: len },
                 color: 0xFF00_0000,
@@ -305,10 +388,45 @@ fn ime(bh: &BrowserHost, ev: Ime<Al>) {
                 style: CompositionUnderlineStyle::SOLID,
                 ..Default::default()
             };
-            bh.ime_set_composition(Some(&CefString::from(text.as_str())), Some(&[underline]), Some(&range(replace)), Some(&Range { from: sel[0], to: sel[1] }));
+            bh.ime_set_composition(Some(&CefString::from(text.as_str())), Some(&[underline]), Some(&range(replace)), Some(&Range { from, to }));
         }
         Ime::Commit { text, replace } => bh.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&range(replace)), 0),
         Ime::Finish => bh.ime_finish_composing_text(0),
         Ime::Cancel => bh.ime_cancel_composition(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn validates_key_length_nav_url_and_ime_ranges() {
+        assert!(validate_key_bytes(1, 2048, 2048).is_ok());
+        assert!(matches!(validate_key_bytes(1, 4096, 1), Err(LinkError::KeyTooLong { view: 1, bytes: 4097 })));
+
+        assert!(validate_nav_url(2, "https://example.com").is_ok());
+        assert!(matches!(validate_nav_url(2, "https://example.com/\0"), Err(LinkError::InvalidUrl { view: 2 })));
+
+        // "😀" is 2 UTF-16 code units.
+        let ok_ime = Ime::Set { text: blaze_own::String::from_str_in("😀", TestHeap), sel: [0, 2], replace: Some([1, 3]) };
+        assert!(validate_ime(3, &ok_ime).is_ok());
+
+        // Selection end beyond UTF-16 length.
+        let past_end = Ime::Set { text: blaze_own::String::from_str_in("😀", TestHeap), sel: [0, 3], replace: None };
+        assert!(matches!(validate_ime(3, &past_end), Err(LinkError::InvalidIme { view: 3 })));
+
+        // Inverted selection range.
+        let inverted_sel = Ime::Set { text: blaze_own::String::from_str_in("abc", TestHeap), sel: [2, 1], replace: None };
+        assert!(matches!(validate_ime(3, &inverted_sel), Err(LinkError::InvalidIme { view: 3 })));
+
+        // Inverted replacement range.
+        let inverted_rep = Ime::Commit { text: blaze_own::String::from_str_in("abc", TestHeap), replace: Some([4, 2]) };
+        assert!(matches!(validate_ime(3, &inverted_rep), Err(LinkError::InvalidIme { view: 3 })));
+
+        // NUL byte in IME text.
+        let nul_ime = Ime::Commit { text: blaze_own::String::from_str_in("a\0b", TestHeap), replace: None };
+        assert!(matches!(validate_ime(3, &nul_ime), Err(LinkError::InvalidIme { view: 3 })));
     }
 }

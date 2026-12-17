@@ -1,7 +1,7 @@
 #![blaze::sans_io]
 
 use blaze_own::cap::String;
-use blaze_own::testing::{Counting, TestHeap};
+use blaze_own::testing::{Counting, TestHeap, every_failure};
 use blaze_own::{Alloc, Erased};
 use blaze_text::Writes;
 
@@ -28,12 +28,37 @@ fn expect_error(src: &str, opts: JsCompileOpts, message: &str) -> JsEmitError us
 }
 
 #[test]
+fn refuse_each_worker_allocation_without_leaks() {
+    let events = every_failure(&TestHeap, |failing| -> Result<(), JsEmitError> {
+        let erased = Erased::new(failing);
+        with alloc = erased.handle() {
+            match compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER) {
+                Ok(output) => {
+                    let _output = scoped(output);
+                    Ok(())
+                }
+                Err(err) => {
+                    assert!(matches!(err, JsEmitError::Allocation(_)));
+                    Err(err)
+                }
+            }
+        }
+    }).expect("every refused allocation must surface without leaking");
+    assert!(events > 0);
+}
+
+#[test]
 fn release_partial_output_on_limit_errors() {
     run_leak_checked(|cx| with alloc = cx {
         let mut opts = JsCompileOpts::CLOUDFLARE_WORKER;
         opts.limits.max_nodes = 3;
         let err = expect_error(R2_CAS_WORKER_SRC, opts, "node limit");
         assert!(matches!(err, JsEmitError::NodeLimitExceeded { .. }));
+
+        opts.limits = JsCompileLimits::DEFAULT;
+        opts.limits.max_depth = 2;
+        let err = expect_error(R2_CAS_WORKER_SRC, opts, "syntax tree depth limit");
+        assert!(matches!(err, JsEmitError::DepthExceeded { depth: 2, limit: 2 }));
 
         opts.limits = JsCompileLimits::DEFAULT;
         opts.limits.max_output_bytes = 8;
@@ -366,6 +391,39 @@ pub fn split_tag(s: &str) -> bool {
 }
 
 #[test]
+fn integer_literals_preserve_exact_values_and_declared_bigints() {
+    let src = r#"
+pub fn mask() -> u32 { 0x__ff32 }
+pub fn count() -> u32 { 0001__2_ }
+pub fn exact() -> u64 { 9_007_199_254_740_992u64 }
+pub fn wide() -> u128 { 9_007_199_254_740_993u128 }
+pub fn fraction() -> f64 { 00_0.2_5f64 }
+"#;
+    run_leak_checked(|cx| with alloc = cx {
+        let opts = JsCompileOpts::ES2024_MODULE;
+        let out = scoped(compile_source_to_js(src, opts).expect("exact literals"));
+        let js = out.js.as_str();
+        assert!(js.contains("return 0xff32;"));
+        assert!(js.contains("return 12;"));
+        assert!(js.contains("return 9007199254740992;"));
+        assert!(js.contains("return 9007199254740993n;"));
+        assert!(js.contains("return 0.25;"));
+        let err = expect_error(
+            "pub fn bad() -> f64 { 1.25unknown }",
+            opts,
+            "an unknown suffix cannot be emitted as JavaScript",
+        );
+        assert!(matches!(err, JsEmitError::UnsupportedSyntax { .. } | JsEmitError::ParseError { .. }));
+        let err = expect_error(
+            "pub fn rounded() -> u64 { 9_007_199_254_740_993u64 }",
+            opts,
+            "a Number literal must preserve all significant bits",
+        );
+        assert!(matches!(err, JsEmitError::UnsupportedSyntax { .. }));
+    });
+}
+
+#[test]
 fn async_cycles_and_compact_declarations() {
     let src = r#"
 pub type Names = CompactVec<CompactString>;
@@ -428,7 +486,7 @@ fn deterministic_double_emit_identical_bytes_and_digest() {
                 .expect("first emit succeeds"),
         );
         let mut hex = scoped(String::new());
-        let _ = TextSink(&mut hex, cx).show(&out1.digest);
+        TextSink::write(&mut hex, cx, |sink| { let _ = sink.show(&out1.digest); }).expect("render");
         assert_eq!(hex.len(), 64);
         assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
         (out1.js.len(), out1.dts.len(), out1.digest)
@@ -495,6 +553,13 @@ fn fail_closed_safety_gate_refuses_unsafe_raw_ptrs_asm_unions_and_extern() {
         );
         assert!(matches!(err, JsEmitError::InlineAsmNotAllowedInJs { .. }));
 
+        let err = expect_error(
+            r#"pub fn bad() { core::arch:: /* comment */ r#asm!("nop"); }"#,
+            JsCompileOpts::ES2024_MODULE,
+            "qualified raw asm must be refused even with path comments",
+        );
+        assert!(matches!(err, JsEmitError::InlineAsmNotAllowedInJs { .. }));
+
         // 5. untagged C union
         let err = expect_error(
             "pub union Raw { a: u32, b: f32 }",
@@ -536,7 +601,7 @@ fn fail_closed_safety_gate_refuses_unsafe_raw_ptrs_asm_unions_and_extern() {
 
         // 9. Show formatting works without core::fmt.
         let mut msg = scoped(String::new());
-        let _ = TextSink(&mut msg, cx).show(&err);
+        TextSink::write(&mut msg, cx, |sink| { let _ = sink.show(&err); }).expect("render");
         assert!(msg.as_str().contains("source length"));
     });
 }

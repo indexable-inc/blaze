@@ -25,6 +25,7 @@ use super::components::Components;
 use super::filter::{Candidates, candidates};
 use super::points::Points;
 use super::{BorrowFinding, Facts, conflicts, for_each_access, kills};
+use crate::ScratchVec;
 use crate::bits;
 use crate::flow::{Bound, Flow, Loan, Local, Origin, Point};
 use crate::record::Plant;
@@ -50,18 +51,17 @@ impl Meter {
 
     #[inline]
     pub(super) fn charge(&mut self, count: usize) -> Result<(), Exhausted> {
-        self.left = self.left.checked_sub(count as u64).ok_or(Exhausted)?;
+        self.left = self.left.checked_sub(crate::count64(count)).ok_or(Exhausted)?;
         Ok(())
     }
 
     pub(super) fn sort(&mut self, count: usize) -> Result<(), Exhausted> {
-        self.charge(count.saturating_mul(count.checked_ilog2().unwrap_or(0) as usize + 1))
+        self.charge(count.saturating_mul(crate::wide(count.checked_ilog2().unwrap_or(0)) + 1))
     }
 }
 
 /// Telemetry from the Polonius Alpha lazy unified-graph traversal.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct LazyTraversalStats {
     /// Number of unique `(origin, point)` states visited across all on-demand loan traversals.
     pub(super) visited_states: u64,
@@ -87,9 +87,9 @@ struct SliceRange {
 /// Linear join of sorted unique edge slices. A merge scratch is shared by all CFG edges.
 /// Preserves the destination buffer on an unchanged join, important on loop backedges.
 fn join_edges<A: Allocator>(
-    dst: &mut Vec<Edge, A>,
+    dst: &mut ScratchVec<Edge, A>,
     src: &[Edge],
-    scratch: &mut Vec<Edge, A>,
+    scratch: &mut ScratchVec<Edge, A>,
     meter: &mut Meter,
 ) -> Result<bool, Exhausted> {
     if src.is_empty() {
@@ -134,19 +134,19 @@ fn join_edges<A: Allocator>(
 /// last predecessor has already contributed when popped in RPO; recycle buffers so straight-line
 /// chains reuse one allocation and share immutable `edge_pool` slices.
 struct EdgeInputs<A: Allocator> {
-    slot: Vec<Option<NonZeroUsize>, A>,
-    rows: Vec<Vec<Edge, A>, A>,
-    pool_range: Vec<Option<SliceRange>, A>,
-    free: Vec<usize, A>,
+    slot: ScratchVec<Option<NonZeroUsize>, A>,
+    rows: ScratchVec<ScratchVec<Edge, A>, A>,
+    pool_range: ScratchVec<Option<SliceRange>, A>,
+    free: ScratchVec<usize, A>,
 }
 
 impl<A: Allocator + Copy> EdgeInputs<A> {
     fn new(points: usize, alloc: A) -> Self {
         Self {
-            slot: Vec::from_elem_in(None, points, alloc),
-            rows: Vec::new_in(alloc),
-            pool_range: Vec::new_in(alloc),
-            free: Vec::new_in(alloc),
+            slot: ScratchVec::from_elem_in(None, points, alloc),
+            rows: ScratchVec::new_in(alloc),
+            pool_range: ScratchVec::new_in(alloc),
+            free: ScratchVec::new_in(alloc),
         }
     }
 
@@ -155,7 +155,7 @@ impl<A: Allocator + Copy> EdgeInputs<A> {
             let index = self.free.pop().unwrap_or_else(|| {
                 let i = self.rows.len();
                 let alloc = *self.rows.allocator();
-                self.rows.push(Vec::new_in(alloc));
+                self.rows.push(ScratchVec::new_in(alloc));
                 self.pool_range.push(None);
                 i
             });
@@ -164,7 +164,7 @@ impl<A: Allocator + Copy> EdgeInputs<A> {
         slot.get() - 1
     }
 
-    fn at_mut(&mut self, p: usize) -> &mut Vec<Edge, A> {
+    fn at_mut(&mut self, p: usize) -> &mut ScratchVec<Edge, A> {
         let idx = self.alloc_slot(p);
         &mut self.rows[idx]
     }
@@ -176,7 +176,7 @@ fn deliver_edges<A: Allocator + Copy>(
     edges: &[Edge],
     pool_range: Option<SliceRange>,
     inputs: &mut EdgeInputs<A>,
-    merge: &mut Vec<Edge, A>,
+    merge: &mut ScratchVec<Edge, A>,
     in_degree: &[u8],
     has_seed: &[bool],
     closed_input: &mut [bool],
@@ -206,25 +206,24 @@ fn deliver_edges<A: Allocator + Copy>(
 /// slices ONLY for points that actually carry active subset edges, plus earliest unproven
 /// placeholder outlives findings.
 struct LocalizedSubsets<A: Allocator> {
-    edge_pool: Vec<Edge, A>,
-    point_edges: Vec<SliceRange, A>,
+    edge_pool: ScratchVec<Edge, A>,
+    point_edges: ScratchVec<SliceRange, A>,
     first_unproven: BTreeMap<Edge, Point, A>,
 }
 
 impl<A: Allocator + Copy> LocalizedSubsets<A> {
     #[inline]
-    fn edges_at(&self, point: usize) -> &[Edge] {
-        match self.point_edges.get(point) {
-            Some(r) if r.start < r.end => match self.edge_pool.get(r.start..r.end) {
-                Some(slice) => slice,
-                None => &[],
-            },
-            _ => &[],
+    fn edges_at(&self, point: usize) -> Result<&[Edge], Exhausted> {
+        // No seed means the solver elided the entire point table.
+        if self.point_edges.is_empty() {
+            return Ok(&[]);
         }
+        let r = self.point_edges.get(point).ok_or(Exhausted)?;
+        self.edge_pool.get(r.start..r.end).ok_or(Exhausted)
     }
 
     fn record_pool_slice(
-        edge_pool: &mut Vec<Edge, A>,
+        edge_pool: &mut ScratchVec<Edge, A>,
         edges: &[Edge],
         meter: &mut Meter,
     ) -> Result<SliceRange, Exhausted> {
@@ -239,8 +238,8 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
     /// exact reachability in both forward and reversed directions.
     fn record_condensed_graph(
         graph: &Components<A>,
-        canon: &mut Vec<Edge, A>,
-        edge_pool: &mut Vec<Edge, A>,
+        canon: &mut ScratchVec<Edge, A>,
+        edge_pool: &mut ScratchVec<Edge, A>,
         meter: &mut Meter,
     ) -> Result<SliceRange, Exhausted> {
         canon.clear();
@@ -287,14 +286,14 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
         }
         if !has_subset_seed {
             return Ok(Self {
-                edge_pool: Vec::new_in(alloc),
-                point_edges: Vec::new_in(alloc),
+                edge_pool: ScratchVec::new_in(alloc),
+                point_edges: ScratchVec::new_in(alloc),
                 first_unproven: BTreeMap::new_in(alloc),
             });
         }
 
-        let points = flow.stmts.len() * 2;
-        let mut in_degree = Vec::from_elem_in(0u8, points, alloc);
+        let points = flow.stmts.len().checked_mul(2).ok_or(Exhausted)?;
+        let mut in_degree = ScratchVec::from_elem_in(0u8, points, alloc);
         for p in 0..points {
             for &q in cfg.successors(p) {
                 in_degree[q] = in_degree[q].saturating_add(1).min(2);
@@ -302,8 +301,8 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
         }
 
         let mut inputs = EdgeInputs::new(points, alloc);
-        let mut has_seed = Vec::from_elem_in(false, points, alloc);
-        let mut closed_input = Vec::from_elem_in(false, points, alloc);
+        let mut has_seed = ScratchVec::from_elem_in(false, points, alloc);
+        let mut closed_input = ScratchVec::from_elem_in(false, points, alloc);
         for &(s, a, b) in &flow.subsets {
             if a != b && keep.origins[a.index()] && keep.origins[b.index()] {
                 let mid = Point::mid(s).index();
@@ -321,29 +320,29 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
         let mut known = Components::new(alloc);
         if check_placeholders && plant != Plant::KnownIgnored && !flow.known.is_empty() {
             known.build(&flow.known, meter)?;
-            let targets = Vec::from_iter_in(
+            let targets = ScratchVec::from_iter_in(
                 flow.placeholder
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, &p)| p.then_some(Origin(i as u32))),
+                    .filter_map(|(i, &p)| p.then_some(Origin(crate::low32(i)))),
                 alloc,
             );
             known.index_targets(&targets, meter)?;
         }
 
         let mut graph = Components::new(alloc);
-        let mut placeholders = Vec::new_in(alloc);
+        let mut placeholders = ScratchVec::new_in(alloc);
         let mut first_unproven = BTreeMap::new_in(alloc);
-        let mut edge_pool = Vec::new_in(alloc);
+        let mut edge_pool = ScratchVec::new_in(alloc);
         let mut point_edges = if has_kept_loans {
-            Vec::from_elem_in(SliceRange::default(), points, alloc)
+            ScratchVec::from_elem_in(SliceRange::default(), points, alloc)
         } else {
-            Vec::new_in(alloc)
+            ScratchVec::new_in(alloc)
         };
-        let mut source = Vec::new_in(alloc);
-        let mut sent = Vec::new_in(alloc);
-        let mut merge = Vec::new_in(alloc);
-        let mut canon = Vec::new_in(alloc);
+        let mut source = ScratchVec::new_in(alloc);
+        let mut sent = ScratchVec::new_in(alloc);
+        let mut merge = ScratchVec::new_in(alloc);
+        let mut canon = ScratchVec::new_in(alloc);
 
         while let Some(p) = cfg.pop() {
             meter.charge(1)?;
@@ -353,7 +352,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
             let slot = id.get() - 1;
             mem::swap(&mut inputs.rows[slot], &mut source);
             let mut source_range = inputs.pool_range[slot].take();
-            let pt = Point(p as u32);
+            let pt = Point(crate::low32(p));
             let revisit = cfg.can_revisit(p);
 
             if closed_input[p] {
@@ -399,7 +398,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
                         let Some(&q) = cfg.successors(p).get(edge) else {
                             break;
                         };
-                        let qp = Point(q as u32);
+                        let qp = Point(crate::low32(q));
                         meter.charge(source.len())?;
                         let all_edges_live = source
                             .iter()
@@ -478,7 +477,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
                     let Some(&q) = cfg.successors(p).get(edge) else {
                         break;
                     };
-                    let qp = Point(q as u32);
+                    let qp = Point(crate::low32(q));
                     sent.clear();
                     if is_start {
                         graph.project(|_| true, &mut sent, meter)?;
@@ -528,15 +527,21 @@ fn hash_state(key: u64) -> usize {
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
-    x as usize
+    let [a, b, c, d, e, f, g, h] = x.to_le_bytes();
+    #[cfg(target_pointer_width = "64")]
+    { usize::from_le_bytes([a, b, c, d, e, f, g, h]) }
+    #[cfg(target_pointer_width = "32")]
+    { let _ = (e, f, g, h); usize::from_le_bytes([a, b, c, d]) }
+    #[cfg(target_pointer_width = "16")]
+    { let _ = (c, d, e, f, g, h); usize::from_le_bytes([a, b]) }
 }
 
 /// Sparse open-addressed visited set of `(Origin, Point)` states for Polonius Alpha lazy
 /// unified-graph traversal. Allocates strictly `O(|visited|)` (never `O(P * O)`) and resets
 /// between loans in `O(|visited_this_loan|)`.
 struct VisitedStates<A: Allocator> {
-    slots: Vec<u64, A>,
-    touched: Vec<usize, A>,
+    slots: ScratchVec<u64, A>,
+    touched: ScratchVec<usize, A>,
     len: usize,
     mask: usize,
 }
@@ -544,8 +549,8 @@ struct VisitedStates<A: Allocator> {
 impl<A: Allocator + Copy> VisitedStates<A> {
     fn new(alloc: A) -> Self {
         Self {
-            slots: Vec::new_in(alloc),
-            touched: Vec::new_in(alloc),
+            slots: ScratchVec::new_in(alloc),
+            touched: ScratchVec::new_in(alloc),
             len: 0,
             mask: 0,
         }
@@ -567,10 +572,14 @@ impl<A: Allocator + Copy> VisitedStates<A> {
     }
 
     fn grow(&mut self, meter: &mut Meter) -> Result<(), Exhausted> {
-        let new_cap = if self.slots.is_empty() { 64 } else { self.slots.len() * 2 };
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len().checked_mul(2).ok_or(Exhausted)?
+        };
         meter.charge(1 + self.len)?;
         let alloc = *self.slots.allocator();
-        let mut new_slots = Vec::from_elem_in(EMPTY_STATE, new_cap, alloc);
+        let mut new_slots = ScratchVec::from_elem_in(EMPTY_STATE, new_cap, alloc);
         let new_mask = new_cap - 1;
         self.touched.clear();
         for &k in &self.slots {
@@ -590,7 +599,8 @@ impl<A: Allocator + Copy> VisitedStates<A> {
     }
 
     fn insert(&mut self, p: Point, o: Origin, meter: &mut Meter) -> Result<bool, Exhausted> {
-        if self.slots.is_empty() || (self.len + 1) * 4 >= self.slots.len() * 3 {
+        let capacity = self.slots.len();
+        if self.len + 1 >= capacity - capacity / 4 {
             self.grow(meter)?;
         }
         let key = pack_state(p, o);
@@ -642,13 +652,13 @@ fn lazy_traverse_loans<A: Allocator + Copy>(
     alloc: A,
     meter: &mut Meter,
     stats: &mut LazyTraversalStats,
-) -> Result<(BTreeSet<(Point, Loan), A>, Vec<u64, A>), Exhausted> {
-    let words = flow.loans.len().div_ceil(64);
-    let mut returned = Vec::from_elem_in(0u64, words, alloc);
+) -> Result<(BTreeSet<(Point, Loan), A>, ScratchVec<u64, A>), Exhausted> {
+    let words = crate::bits::words_for(flow.loans.len());
+    let mut returned = ScratchVec::from_elem_in(0u64, words, alloc);
     let mut invalid = BTreeSet::new_in(alloc);
 
     meter.charge(flow.local_origins.len())?;
-    let mut return_origin = Vec::from_elem_in(false, flow.origins as usize, alloc);
+    let mut return_origin = ScratchVec::from_elem_in(false, crate::wide(flow.origins), alloc);
     for &(local, origin) in &flow.local_origins {
         if local == Local(0) {
             return_origin[origin.index()] = true;
@@ -656,8 +666,8 @@ fn lazy_traverse_loans<A: Allocator + Copy>(
     }
 
     let mut visited = VisitedStates::new(alloc);
-    let mut stack: Vec<(Point, Origin), A> = Vec::new_in(alloc);
-    let mut checked_stmt_epoch = Vec::from_elem_in(0u32, flow.stmts.len(), alloc);
+    let mut stack: ScratchVec<(Point, Origin), A> = ScratchVec::new_in(alloc);
+    let mut checked_stmt_epoch = ScratchVec::from_elem_in(0u32, flow.stmts.len(), alloc);
     let reversed = plant == Plant::TierTwoReversed;
     let mut loan_epoch = 0u32;
 
@@ -665,7 +675,7 @@ fn lazy_traverse_loans<A: Allocator + Copy>(
         if !keep.loans[l_idx] {
             continue;
         }
-        let loan = Loan(l_idx as u32);
+        let loan = Loan(crate::low32(l_idx));
         let loan_local = flow.place(row.place).local;
         if keep.places.row(loan_local.index()).is_empty() {
             continue;
@@ -718,7 +728,7 @@ fn lazy_traverse_loans<A: Allocator + Copy>(
             // 2. Intra-point localized outlives transitions at `p` (unfiltered by liveness so
             //    dead intermediate bridges and opaque/escaping return targets at `Mid(s)` are
             //    never dropped).
-            let edges = localized.edges_at(p.index());
+            let edges = localized.edges_at(p.index())?;
             if !edges.is_empty() {
                 if !reversed {
                     let start = edges.partition_point(|&(from, _)| from < o);
@@ -761,7 +771,7 @@ fn lazy_traverse_loans<A: Allocator + Copy>(
                 let succs = cfg.successors(p.index());
                 meter.charge(succs.len())?;
                 for &q in succs {
-                    let qp = Point(q as u32);
+                    let qp = Point(crate::low32(q));
                     if is_origin_live_at(
                         flow,
                         facts,
@@ -803,8 +813,8 @@ pub(super) fn solve_with_stats<A: Allocator + Copy, N>(
 ) -> Result<(Vec<BorrowFinding, A>, LazyTraversalStats), Bound<N>> {
     run(flow, facts, plant, alloc, meter).map_err(|Exhausted| Bound::TierTwo {
         function,
-        points: 2 * flow.stmts.len(),
-        origins: flow.origins as usize,
+        points: flow.stmts.len().saturating_mul(2),
+        origins: crate::wide(flow.origins),
         loans: flow.loans.len(),
         budget: meter.limit,
     })
@@ -825,7 +835,7 @@ fn run<A: Allocator + Copy>(
     }
 
     let has_kept_loans = keep.loans.iter().any(|&k| k);
-    let mut cfg = Points::new(flow, meter, alloc)?;
+    let mut cfg = Points::new(flow, facts, meter, alloc)?;
     let localized = LocalizedSubsets::build(
         flow,
         facts,

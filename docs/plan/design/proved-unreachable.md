@@ -196,23 +196,17 @@ function, the type the expression must have (inference's type at the site) and, 
 what in scope has that type: "`todo!()` in `open`: needs `Result<Dir, FsError>`; in scope:
 `cached`". The prover never discharges a `todo!()`: it is unfinished, not dead.
 
-- **The gate decides, not the profile.** Every local build, dev and `--release`, warns
-  (`blaze::todo` is a `blaze::general` lint; the profile is not an input of it). The gate
-  denies it on the command line: `blaze check --deny blaze::todo`. `--allow`, `--warn`,
+- **Proposed gate policy.** Local builds warn in both dev and `--release` profiles.
+  The gate would run `blaze check --deny blaze::todo`. `--allow`, `--warn`,
   `--deny` and `--forbid LINT` are `check`'s lint levels: each workspace member gets them after the
   workspace's tables, the ratchet's baselines and its own `[lints]`, and they are part of the
   load's key (the schema and producer versions of the asked invocation and the plan are
-  bumped). blaze's own workspace denies `general` in its `lints-ratchet`, read on every run,
-  so the table names `todo = "warn"` to keep a hole a warning locally.
-  Where the level is passed today: the `lint-baselines` job of `.github/workflows/blaze.yaml`,
-  the one step that checks with the blaze built from the tree (that job is not yet among the
-  gate's required ones). The `workspace-check` steps and `release.yaml` run the released
-  blaze (`.github/blaze-version`), which has neither the option nor the lint: each carries a
-  comment saying what to add once a release has them, and nothing in the release workflow
-  denies `blaze::todo` yet. A lint flag in `RUSTFLAGS` still comes after the command line's
-  (`blaze-lower`'s `lint_flags`), so `-A blaze::todo` there would undo the gate's level:
-  not fixed.
-  Test code (`#[test]`, `#[cfg(test)]`) is allowed.
+  bumped). The policy allows test code (`#[test]`, `#[cfg(test)]`).
+
+  Today the workspace sets `todo = "warn"`. The sole job in `.github/workflows/blaze.yaml`,
+  `ci`, uses a prebuilt blaze. When the change requires workspace tests, it runs the gate
+  (`tools/gate.txt`), the AOT canary and `blaze test` in parallel. Neither that workflow
+  nor `.github/workflows/release.yaml` passes `--deny blaze::todo`.
 - **At run time** a reached `todo!()` fails only its job with a typed error naming the site
   (rule `panics-fail-one-job`): the panic payload is `blaze_core::Todo { file, line, function }`,
   which the job's catch turns into its `JobError::Todo`. Spec only: the job plumbing is not

@@ -55,7 +55,8 @@ pub(crate) fn parse_uuid(source: &'static str, text: &[u8]) -> Result<Boot, NoBo
         let Some(digit) = blaze_hex::nibble(c) else {
             return Err(refuse("not a hex digit"));
         };
-        bytes[nibbles / 2] |= digit << if nibbles % 2 == 0 { 4 } else { 0 };
+        let byte = bytes.get_mut(nibbles / 2).ok_or_else(|| refuse("too many UUID digits"))?;
+        *byte |= digit << if nibbles % 2 == 0 { 4 } else { 0 };
         nibbles += 1;
     }
     Ok(Boot(bytes))
@@ -77,7 +78,11 @@ pub fn system() -> Result<Boot, NoBoot> {
         Ok(None) => return Err(refused(Errno::NoEnt)),
         Err(errno) => return Err(refused(errno)),
     };
-    parse_uuid(SOURCE, &buf[..len.min(buf.len())])
+    let text = buf.get(..len).ok_or_else(|| NoBoot {
+        source: SOURCE,
+        why: format!("sysctl returned {len} bytes for a {}-byte buffer", buf.len()),
+    })?;
+    parse_uuid(SOURCE, text)
 }
 
 /// The running machine's boot, read once by a native driver or bundle launcher.
@@ -98,11 +103,13 @@ pub fn system() -> Result<Boot, NoBoot> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::parse_uuid;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::{Boot, system};
 
     #[test]
     fn a_uuid_parses_to_its_bytes_and_a_wrong_one_is_refused() {
-        let boot = parse_uuid("t", b"AA058D85-A3F5-4db4-9602-226DC4C0E13F\n").expect("a UUID");
+        let boot = crate::ok(parse_uuid("t", b"AA058D85-A3F5-4db4-9602-226DC4C0E13F\n"));
         assert_eq!(boot.0[..4], [0xAA, 0x05, 0x8D, 0x85]);
         assert_eq!(boot.0[15], 0x3F);
         assert!(parse_uuid("t", b"AA058D85A3F54DB49602226DC4C0E13F").is_err());
@@ -113,8 +120,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_hosts_boot_reads_the_same_twice() {
-        let first = system().expect("this host has a boot id");
-        assert_eq!(system().expect("again"), first);
+        let first = crate::ok(system());
+        assert_eq!(crate::ok(system()), first);
         assert_ne!(first, Boot([0; 16]));
     }
 }

@@ -570,11 +570,14 @@ fn find_closing_bracket(bytes: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Find matching closing `)` for a link/image destination starting right after `(`, allowing
+/// Find matching closing `)` for a link/image destination starting at `(`, allowing
 /// balanced nested parentheses and backslash escapes.
-fn find_closing_paren(bytes: &[u8], from: usize) -> Option<usize> {
+fn find_closing_paren(bytes: &[u8], open: usize) -> Option<usize> {
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
     let mut depth = 0usize;
-    let mut i = from;
+    let mut i = open + 1;
     while let Some(&b) = bytes.get(i) {
         if b == b'\\' {
             i = i.saturating_add(2);
@@ -671,13 +674,8 @@ fn parse_inlines<'a, A: Allocator>(
         let first = bytes.get(i).copied().unwrap_or(0);
 
         // Backslash escape of ASCII punctuation.
-        if first == b'\\'
-            && let Some(&next_b) = bytes.get(i + 1)
-            && next_b.is_ascii_punctuation()
-        {
-            if i > plain_start
-                && let Some(plain) = text.get(plain_start..i)
-            {
+        if first == b'\\' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_punctuation()) {
+            if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                 push_inline(out, Inline::Text(plain), limits)?;
             }
             if let Some(ch_slice) = text.get(i + 1..i + 2) {
@@ -692,9 +690,7 @@ fn parse_inlines<'a, A: Allocator>(
         if first == b'`' && !no_backtick {
             let ticks = bytes.get(i..).unwrap_or(&[]).iter().take_while(|&&b| b == b'`').count();
             if let Some(close) = find_exact_backticks(bytes, i + ticks, ticks) {
-                if i > plain_start
-                    && let Some(plain) = text.get(plain_start..i)
-                {
+                if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                     push_inline(out, Inline::Text(plain), limits)?;
                 }
                 let raw = text.get(i + ticks..close).unwrap_or("");
@@ -722,12 +718,8 @@ fn parse_inlines<'a, A: Allocator>(
         // Image: ![alt](url)
         if first == b'!' && bytes.get(i + 1) == Some(&b'[') && !no_rbracket {
             if let Some(rb) = find_closing_bracket(bytes, i + 2) {
-                if bytes.get(rb + 1) == Some(&b'(')
-                    && let Some(rp) = find_closing_paren(bytes, rb + 2)
-                {
-                    if i > plain_start
-                        && let Some(plain) = text.get(plain_start..i)
-                    {
+                if let Some(rp) = find_closing_paren(bytes, rb + 1) {
+                    if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                         push_inline(out, Inline::Text(plain), limits)?;
                     }
                     let alt = text.get(i + 2..rb).unwrap_or("");
@@ -745,12 +737,8 @@ fn parse_inlines<'a, A: Allocator>(
         // Link: [text](url)
         if first == b'[' && !no_rbracket {
             if let Some(rb) = find_closing_bracket(bytes, i + 1) {
-                if bytes.get(rb + 1) == Some(&b'(')
-                    && let Some(rp) = find_closing_paren(bytes, rb + 2)
-                {
-                    if i > plain_start
-                        && let Some(plain) = text.get(plain_start..i)
-                    {
+                if let Some(rp) = find_closing_paren(bytes, rb + 1) {
+                    if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                         push_inline(out, Inline::Text(plain), limits)?;
                     }
                     let link_text = text.get(i + 1..rb).unwrap_or("");
@@ -773,9 +761,7 @@ fn parse_inlines<'a, A: Allocator>(
                 first != b'_' || i == 0 || !bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric());
             if prev_ok {
                 if let Some(close) = find_double_delim(bytes, i + 2, first) {
-                    if i > plain_start
-                        && let Some(plain) = text.get(plain_start..i)
-                    {
+                    if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                         push_inline(out, Inline::Text(plain), limits)?;
                     }
                     let inner = text.get(i + 2..close).unwrap_or("");
@@ -795,9 +781,7 @@ fn parse_inlines<'a, A: Allocator>(
         // Strikethrough: ~~text~~
         if first == b'~' && bytes.get(i + 1) == Some(&b'~') && !no_double_tilde {
             if let Some(close) = find_double_delim(bytes, i + 2, b'~') {
-                if i > plain_start
-                    && let Some(plain) = text.get(plain_start..i)
-                {
+                if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                     push_inline(out, Inline::Text(plain), limits)?;
                 }
                 let inner = text.get(i + 2..close).unwrap_or("");
@@ -817,9 +801,7 @@ fn parse_inlines<'a, A: Allocator>(
                 first != b'_' || i == 0 || !bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric());
             if prev_ok {
                 if let Some(close) = find_single_delim(bytes, i + 1, first) {
-                    if i > plain_start
-                        && let Some(plain) = text.get(plain_start..i)
-                    {
+                    if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                         push_inline(out, Inline::Text(plain), limits)?;
                     }
                     let inner = text.get(i + 1..close).unwrap_or("");
@@ -841,9 +823,7 @@ fn parse_inlines<'a, A: Allocator>(
         i += step;
     }
 
-    if i > plain_start
-        && let Some(plain) = text.get(plain_start..i)
-    {
+    if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
         push_inline(out, Inline::Text(plain), limits)?;
     }
 
@@ -987,15 +967,13 @@ pub fn parse_in<'a, A: Allocator + Copy>(
                 if is_thematic_break(peeked.text) {
                     break;
                 }
-                if let Some((next_kind, item_text)) = parse_list_marker(peeked.text)
-                    && kind.same_list(next_kind)
-                {
-                    let _consumed = cursor.next_line();
-                    let r = parse_inlines(item_text, &mut inlines, limits)?;
-                    items.try_push(r).map_err(|r| MarkdownError::Alloc(r.why))?;
-                } else {
+                let Some((next_kind, item_text)) = parse_list_marker(peeked.text) else { break };
+                if !kind.same_list(next_kind) {
                     break;
                 }
+                let _consumed = cursor.next_line();
+                let r = parse_inlines(item_text, &mut inlines, limits)?;
+                items.try_push(r).map_err(|r| MarkdownError::Alloc(r.why))?;
             }
             push_block(&mut blocks, Block::List { ordered, start, items }, limits)?;
             continue;
@@ -1052,10 +1030,10 @@ pub fn to_html_in<A: Allocator + Copy>(
     let doc = parse_in(input, limits, alloc)?;
     let mut out = String::try_with_capacity_in(input.len(), alloc)?;
     let mut writer = TryStringWriter { out: &mut out, err: None };
-    if doc.render_html_into(&mut writer).is_err()
-        && let Some(why) = writer.err
-    {
-        return Err(MarkdownError::Alloc(why));
+    if doc.render_html_into(&mut writer).is_err() {
+        if let Some(why) = writer.err {
+            return Err(MarkdownError::Alloc(why));
+        }
     }
     Ok(out)
 }

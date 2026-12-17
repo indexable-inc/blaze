@@ -9,11 +9,31 @@
 //! `host_tools::tool_env`, and `the_script_env_has_nm_from_the_table` fails; drop `bin/llvm-nm`
 //! from `toolchain::SHELF_MEMBERS` and `the_shelf_holds_llvm_nm` and the table's parse fail.
 
+use crate::tests::Required;
 use crate::host_tools::{HostToolError, Place, granted, host_tools, path_folders, tool_env};
 use crate::toolchain::{SHELF_MEMBERS, clang_major, shelf_missing};
 use blaze_pins::CLANG_JSON as PIN;
 
 const MAC: &str = "aarch64-apple-darwin";
+
+#[test]
+fn machine_grants_require_absolute_paths_below_root_on_every_target() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (path, reads, runs, field) in [
+        ("/bin/../nm", "", "", "path"),
+        ("/bin/nm", "/", "", "reads"),
+        ("/bin/nm", "/lib relative", "", "reads"),
+        ("/bin/nm", "", "/bin/sh /bin/../bash", "runs"),
+    ] {
+        let table = std::format!(
+            r#"{{"host_tools":{{"other":{{"nm":{{"path":"{path}","reads":"{reads}","runs":"{runs}","needed_by":"pkg","runs_out_dir":"no"}},"names":"nm"}},"host":{{"names":""}}}}}}"#
+        );
+        let error = HostToolError::Malformed { target: "other", tool: "nm", field };
+        assert_eq!(host_tools(&table, "other", alloc).err(), Some(error));
+        assert_eq!(crate::host_tools::missing_for_target(&table, "host", "pkg", alloc), Err(error));
+    }
+}
+
 fn test_shelf() -> std::string::String {
     std::format!("/h/{}/clang/5d3179db", blaze_paths::home::TOOLCHAIN)
 }
@@ -24,7 +44,7 @@ fn test_shelf() -> std::string::String {
 fn the_shelf_holds_llvm_nm() {
     assert!(SHELF_MEMBERS.contains(&"bin/llvm-nm"), "{SHELF_MEMBERS:?}");
     assert!(SHELF_MEMBERS.contains(&"bin/llvm-ar"), "{SHELF_MEMBERS:?}");
-    let major = clang_major(PIN).expect("the pin's version");
+    let major = clang_major(PIN).required("the pin's version");
     let versioned = std::format!("bin/clang-{major}");
     assert!(SHELF_MEMBERS.iter().any(|m| *m == versioned.as_str()), "{versioned} in {SHELF_MEMBERS:?}");
     let mut sorted = SHELF_MEMBERS;
@@ -51,8 +71,8 @@ fn the_nm_row_is_the_shelf_llvm_nm() {
     let alloc = blaze_own::testing::heap().alloc();
     let shelf = test_shelf();
     let want_nm = std::format!("{shelf}/bin/llvm-nm");
-    let mac = host_tools(PIN, MAC, alloc).expect("the macOS row");
-    let nm = *mac.iter().find(|t| t.name == "nm").expect("nm's row");
+    let mac = host_tools(PIN, MAC, alloc).required("the macOS row");
+    let nm = *mac.iter().find(|t| t.name == "nm").required("nm's row");
     assert_eq!((nm.place, nm.path, nm.env), (Place::Shelf, "bin/llvm-nm", Some("NM")));
     assert!(!nm.runs_out_dir);
     assert_eq!(nm.needed_by, "tikv-jemalloc-sys");
@@ -65,7 +85,7 @@ fn the_nm_row_is_the_shelf_llvm_nm() {
         }
     }
     // Machine rows are named by `PATH`, as before, and keep their real paths.
-    let sh = *mac.iter().find(|t| t.name == "sh").expect("sh's row");
+    let sh = *mac.iter().find(|t| t.name == "sh").required("sh's row");
     assert_eq!((sh.place, sh.env), (Place::Machine, None));
     assert_eq!(sh.program_in(&shelf, alloc).as_str(), "/bin/sh");
     println!("nm row: {} as NM for {}", program.as_str(), nm.needed_by);
@@ -79,7 +99,7 @@ fn the_script_env_has_nm_from_the_table() {
     let alloc = blaze_own::testing::heap().alloc();
     let shelf = test_shelf();
     let want_nm = std::format!("{shelf}/bin/llvm-nm");
-    let mac = host_tools(PIN, MAC, alloc).expect("the macOS row");
+    let mac = host_tools(PIN, MAC, alloc).required("the macOS row");
     let jemalloc = granted(&mac, "tikv-jemalloc-sys", alloc);
     let env = tool_env(&jemalloc, &shelf, alloc);
     let pairs: std::vec::Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -109,6 +129,19 @@ fn a_shelf_row_is_refused_unless_whole() {
         text
     };
     let refused = |field: &'static str| Some(HostToolError::Malformed { target: "t", tool: "nm", field });
+    for (fields, field) in [
+        (r#""path": null, "shelf": "llvm-nm", "env": "NM""#, "path"),
+        (r#""path": "/bin/nm", "shelf": 1"#, "shelf"),
+        (r#""nested": {"path": "/bin/nm"}"#, "path"),
+    ] {
+        let invalid = row(fields);
+        assert_eq!(host_tools(invalid.as_str(), "t", alloc).err(), refused(field));
+    }
+    let duplicate = row(r#""path": "/bin/nm", "env": "NM", "env": "NM""#);
+    assert!(matches!(
+        host_tools(duplicate.as_str(), "t", alloc).err(),
+        Some(HostToolError::Invalid { target: "t", tool: "nm", field: "env", source: crate::toolchain::PinWhy::Duplicate { .. } })
+    ));
     let no_row = row(r#""shelf": "nm", "env": "NM""#);
     assert_eq!(host_tools(no_row.as_str(), "t", alloc).err(), refused("shelf"));
     let no_env = row(r#""shelf": "llvm-nm""#);
@@ -118,7 +151,7 @@ fn a_shelf_row_is_refused_unless_whole() {
     let lower = row(r#""shelf": "llvm-nm", "env": "nm""#);
     assert_eq!(host_tools(lower.as_str(), "t", alloc).err(), refused("env"));
     let whole = row(r#""shelf": "llvm-nm", "env": "NM""#);
-    let tools = host_tools(whole.as_str(), "t", alloc).expect("a whole row");
+    let tools = host_tools(whole.as_str(), "t", alloc).required("a whole row");
     assert_eq!((tools[0].place, tools[0].path), (Place::Shelf, "bin/llvm-nm"));
     let mut twice = blaze_own::String::new_in(alloc);
     twice.push_str(PINS);

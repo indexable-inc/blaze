@@ -18,6 +18,8 @@ use crate::real::{Real, SIGN};
 pub(crate) const TOINT: f64 = 6_755_399_441_055_744.0;
 const TOINT_BITS: u64 = 0x4338_0000_0000_0000;
 const ALL: u64 = u64::MAX;
+// Arithmetic NaN signs and payloads may differ across machines and lane widths.
+const QUIET_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 
 #[inline]
 fn not<R: Real>(b: R::Bits) -> R::Bits {
@@ -66,7 +68,9 @@ pub fn trunc<R: Real>(x: R) -> R {
     let shift = R::select_bits(small | big, R::bits(0), R::bits_sub(R::bits(1075), e));
     let low = R::bits_sub(R::bits_shl_each(R::bits(1), shift), R::bits(1));
     let kept = b & not::<R>(low);
-    R::from_bits(R::select_bits(small, b & R::bits(SIGN), kept))
+    // floor, ceil and round also return this lane unchanged on unordered input.
+    let t = R::from_bits(R::select_bits(small, b & R::bits(SIGN), kept));
+    R::select(x.is_nan(), R::splat(QUIET_NAN), t)
 }
 
 /// The greatest integer not above `x` (exact).
@@ -96,7 +100,8 @@ pub fn round<R: Real>(x: R) -> R {
 pub fn round_ties_even<R: Real>(x: R) -> R {
     let two52 = R::splat(4_503_599_627_370_496.0);
     let a = x.abs();
-    R::select(a.lt(two52), ((a + two52) - two52).copysign(x), x)
+    let v = R::select(a.lt(two52), ((a + two52) - two52).copysign(x), x);
+    R::select(x.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 /// `|x|`.
@@ -114,13 +119,15 @@ pub fn copysign<R: Real>(x: R, sign: R) -> R {
 /// The exactly rounded square root.
 #[inline]
 pub fn sqrt<R: Real>(x: R) -> R {
-    x.sqrt()
+    let v = x.sqrt();
+    R::select(v.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 /// `x * a + b` rounded once: the fused form, only where a caller asks for it by this name.
 #[inline]
 pub fn mul_add<R: Real>(x: R, a: R, b: R) -> R {
-    x.fma(a, b)
+    let v = x.fma(a, b);
+    R::select(v.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 // ---- sin, cos, tan: the reduction by pi/2, then fdlibm's __sin, __cos --------------------------
@@ -227,34 +234,22 @@ pub(crate) fn rem_pio2<R: Real>(x: R) -> (R::Bits, R, R) {
     (R::select_bits(large, int_bits(nl), n), R::select(large, yl0, y0), R::select(large, yl1, y1))
 }
 
-/// 2^k for an integer `k` in -1022..=1023, exactly.
-#[inline]
-fn pow2i(k: i32) -> f64 {
-    f64::from_bits(((k + 1023) as u64) << 52)
-}
-
 /// `p << by` on a 256-bit number (four words, least significant first), `by < 256`.
 fn shl256(p: [u64; 4], by: u32) -> [u64; 4] {
-    let (words, bits) = ((by / 64) as usize, by % 64);
+    let (words, bits) = (usize::try_from(by / 64).unwrap_or(4), by % 64);
     let mut out = [0u64; 4];
-    for i in words..4 {
-        let lo = p[i - words];
-        let below = if bits == 0 || i - words == 0 { 0 } else { p[i - words - 1] >> (64 - bits) };
-        out[i] = (lo << bits) | below;
+    let mut below = 0;
+    for (dst, lo) in out.iter_mut().skip(words).zip(p) {
+        *dst = (lo << bits) | below;
+        below = if bits == 0 { 0 } else { lo >> (64 - bits) };
     }
     out
 }
 
-/// `p >> by` on a 256-bit number (four words, least significant first), `by < 256`.
-fn shr256(p: [u64; 4], by: u32) -> [u64; 4] {
-    let (words, bits) = ((by / 64) as usize, by % 64);
-    let mut out = [0u64; 4];
-    for i in 0..4 - words {
-        let hi = p[i + words];
-        let above = if bits == 0 || i + words + 1 >= 4 { 0 } else { p[i + words + 1] << (64 - bits) };
-        out[i] = (hi >> bits) | above;
-    }
-    out
+/// Exact high and low 32-bit digits in base 2^32.
+fn digits(x: u64) -> (f64, f64) {
+    let [a, b, c, d, e, f, g, h] = x.to_le_bytes();
+    (f64::from(u32::from_le_bytes([e, f, g, h])), f64::from(u32::from_le_bytes([a, b, c, d])))
 }
 
 /// The Payne-Hanek reduction of one finite `x` with `|x| >=` [`TRIG_MEDIUM_BELOW`] (see the
@@ -268,32 +263,35 @@ pub(crate) fn rem_pio2_large(x: f64) -> (f64, f64, f64) {
     let b = ax.to_bits();
     // `|x| = m 2^s`: a normal number here (|x| >= 2^20), so the hidden bit is set.
     let m = (b & 0x000f_ffff_ffff_ffff) | (1 << 52);
-    let s = ((b >> 52) as i32) - 1075;
+    let [.., lo, hi] = b.to_le_bytes();
+    let exponent = u16::from_le_bytes([lo, hi]) >> 4; // s + 1075
     // The window's first bit has weight 2^-jlo; bits of larger weight only add multiples of 8.
-    let jlo = if s - 2 > 1 { s - 2 } else { 1 };
-    let start = (jlo - 1) as usize; // 0-based from the table's first bit
-    let (wi, sh) = (start / 64, (start % 64) as u32);
+    let start = exponent.saturating_sub(1078); // jlo - 1 = max(0, s - 3)
+    let (wi, sh) = (usize::from(start / 64), start % 64);
+    // The table is a finite binary fraction with zero bits beyond its last word.
+    let limb = |k: usize| TWO_OVER_PI.get(wi + k).copied().unwrap_or(0);
     let word = |k: usize| -> u64 {
-        let hi = TWO_OVER_PI[wi + k] << sh;
-        let lo = if sh == 0 { 0 } else { TWO_OVER_PI[wi + k + 1] >> (64 - sh) };
+        let hi = limb(k) << sh;
+        let lo = if sh == 0 { 0 } else { limb(k + 1) >> (64 - sh) };
         hi | lo
     };
     // The 192-bit window, least significant word first.
-    let win = [word(2), word(1), word(0)];
-    let mut p = [0u64; 4];
-    let mut carry: u128 = 0;
-    for k in 0..3 {
-        let t = u128::from(m) * u128::from(win[k]) + carry;
-        p[k] = t as u64;
-        carry = t >> 64;
-    }
-    p[3] = carry as u64;
+    let mut carry = 0u64;
+    let [p0, p1, p2] = [word(2), word(1), word(0)].map(|w| {
+        let t = u128::from(m) * u128::from(w) + u128::from(carry);
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = t.to_le_bytes();
+        carry = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
+        u64::from_le_bytes([a, b, c, d, e, f, g, h])
+    });
     // `x 2/pi = p 2^-q (mod 8)`: `q` in 189..=224.
-    let q = ((jlo - 1) + 192 - s) as u32;
-    let mut n = shr256(p, q)[0] & 7;
+    let q = 189 + u32::from(1078u16.saturating_sub(exponent));
+    let top = (u128::from(carry) << 64) | u128::from(p2);
+    let [low, ..] = (top >> (q - 128)).to_le_bytes();
+    let mut n = low & 7;
     // The fraction as a 256-bit fixed point `g / 2^256`, rounded to nearest: `[-1/2, 1/2]`.
-    let mut g = shl256(p, 256 - q);
-    let neg = g[3] >> 63 == 1;
+    let mut g = shl256([p0, p1, p2, carry], 256 - q);
+    let [.., high] = g;
+    let neg = high >> 63 == 1;
     if neg {
         // `g := 2^256 - g`, the fraction's magnitude below the next integer.
         let mut c = 1u64;
@@ -304,29 +302,29 @@ pub(crate) fn rem_pio2_large(x: f64) -> (f64, f64, f64) {
         }
         n = (n + 1) & 7;
     }
-    let lz = if g[3] != 0 {
-        g[3].leading_zeros()
-    } else if g[2] != 0 {
-        64 + g[2].leading_zeros()
-    } else if g[1] != 0 {
-        128 + g[1].leading_zeros()
-    } else if g[0] != 0 {
-        192 + g[0].leading_zeros()
-    } else {
+    let mut lz = 0;
+    for w in g.iter().rev() {
+        lz += w.leading_zeros();
+        if *w != 0 {
+            break;
+        }
+    }
+    if lz == 256 {
         // Never for a double (2/pi is irrational and the window's error is far below its least
         // fraction); an exact zero is still the right answer for a zero fraction.
-        return (n as f64, 0.0, 0.0);
-    };
-    let h = shl256(g, lz);
-    let (a, bl) = (h[3], h[2]);
-    // `a 2^64 + bl` to a double-double: `a` rounded, and the rounding's remainder (|rem| <= 2^10)
-    // joined to `bl` exactly in an i128 before its own rounding.
-    let a_hi = a as f64;
-    let rem = i128::from(a) - (a_hi as i128);
-    let rest = ((rem << 64) + i128::from(bl)) as f64;
-    let lz = lz as i32;
-    let f_hi = a_hi * pow2i(-64 - lz);
-    let f_lo = rest * pow2i(-128 - lz);
+        return (f64::from(n), 0.0, 0.0);
+    }
+    let [.., bl, a] = shl256(g, lz);
+    // Round a once, then append bl to its exact remainder. |rem| <= 2^10, so
+    // rem * 2^32 + b1 is exact and only the final addition of b0 rounds.
+    const BASE: f64 = 4_294_967_296.0;
+    let (a1, a0) = digits(a);
+    let (b1, b0) = digits(bl);
+    let (a_hi, rem) = two_sum(a1 * BASE, a0);
+    let rest = (rem * BASE + b1) * BASE + b0;
+    let lz = f64::from(lz);
+    let f_hi = a_hi * pow2(-64.0 - lz);
+    let f_lo = rest * pow2(-128.0 - lz);
     // `(f_hi + f_lo) * pi/2`: the high product exactly by fused multiply-add.
     let ph = f_hi * PIO2_HI;
     let pe = f_hi.fma(PIO2_HI, -ph);
@@ -340,7 +338,7 @@ pub(crate) fn rem_pio2_large(x: f64) -> (f64, f64, f64) {
         (y0, y1) = (-y0, -y1);
         n = n.wrapping_neg() & 7;
     }
-    (n as f64, y0, y1)
+    (f64::from(n), y0, y1)
 }
 
 /// sin on `[-pi/4, pi/4]` of `x + y` (`|y| < ulp(x)/2`): a degree-13 odd minimax polynomial.
@@ -385,7 +383,7 @@ pub fn sin_cos<R: Real>(x: R) -> (R, R) {
     let sin = by_quadrant(n, s, c, -s, -c);
     let cos = by_quadrant(n, c, -s, -c, s);
     let finite = x.abs().lt(R::splat(f64::INFINITY));
-    let nan = x - x;
+    let nan = R::splat(QUIET_NAN);
     (R::select(finite, sin, nan), R::select(finite, cos, nan))
 }
 
@@ -406,7 +404,7 @@ pub fn cos<R: Real>(x: R) -> R {
 #[inline]
 pub fn tan<R: Real>(x: R) -> R {
     let (s, c) = sin_cos(x);
-    s / c
+    R::select(s.is_nan(), s, s / c)
 }
 
 // ---- atan, atan2: fdlibm's s_atan.c, e_atan2.c -------------------------------------------------
@@ -444,24 +442,28 @@ pub fn atan<R: Real>(x: R) -> R {
     let in0 = a.lt(R::splat(0.6875));
     let in1 = a.lt(R::splat(1.1875));
     let in2 = a.lt(R::splat(2.4375));
-    let pick = |v: [R; 4]| R::select(in0, v[0], R::select(in1, v[1], R::select(in2, v[2], v[3])));
+    let pick = |[a, b, c, d]: [R; 4]| R::select(in0, a, R::select(in1, b, R::select(in2, c, d)));
     let tiny = a.lt(R::splat(0.4375));
     let t = R::select(tiny, x, pick([t0, t1, t2, t3]));
-    let hi = pick([R::splat(ATANHI[0]), R::splat(ATANHI[1]), R::splat(ATANHI[2]), R::splat(ATANHI[3])]);
-    let lo = pick([R::splat(ATANLO[0]), R::splat(ATANLO[1]), R::splat(ATANLO[2]), R::splat(ATANLO[3])]);
+    let highs = ATANHI.map(R::splat);
+    let lows = ATANLO.map(R::splat);
+    let hi = pick(highs);
+    let lo = pick(lows);
     let z = t * t;
     let w = z * z;
-    let c = |i: usize| R::splat(AT[i]);
-    let s1 = z * (c(0) + w * (c(2) + w * (c(4) + w * (c(6) + w * (c(8) + w * c(10))))));
-    let s2 = w * (c(1) + w * (c(3) + w * (c(5) + w * (c(7) + w * c(9)))));
+    let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10] = AT.map(R::splat);
+    let s1 = z * (c0 + w * (c2 + w * (c4 + w * (c6 + w * (c8 + w * c10)))));
+    let s2 = w * (c1 + w * (c3 + w * (c5 + w * (c7 + w * c9))));
     let near0 = t - t * (s1 + s2);
     let far = (hi - ((t * (s1 + s2) - lo) - t)).copysign(x);
     let huge = R::splat(7.378_697_629_483_820_646_4e19).le(a); // 2^66
     let r = R::select(tiny, near0, far);
-    let r = R::select(huge, (R::splat(ATANHI[3]) + R::splat(ATANLO[3])).copysign(x), r);
+    let [.., half_pi_hi] = highs;
+    let [.., half_pi_lo] = lows;
+    let r = R::select(huge, (half_pi_hi + half_pi_lo).copysign(x), r);
     // `x = -0`: `t - t * 0` is `-0 - -0 = +0`; musl returns `x` itself below 2^-27.
     let r = R::select(x.eq(R::splat(0.0)), x, r);
-    R::select(x.is_nan(), x, r)
+    R::select(x.is_nan(), R::splat(QUIET_NAN), r)
 }
 
 const PI: f64 = 3.141_592_653_589_793_116_0e+00;
@@ -504,7 +506,7 @@ pub fn atan2<R: Real>(y: R, x: R) -> R {
     let r = R::select(ay.eq(zero), y_zero, r);
     // x == 1: atan(y) exactly as fdlibm.
     let r = R::select(x.eq(R::splat(1.0)), atan(y), r);
-    R::select(x.is_nan() | y.is_nan(), x + y, r)
+    R::select(x.is_nan() | y.is_nan(), R::splat(QUIET_NAN), r)
 }
 
 // ---- asin, acos: fdlibm's e_asin.c, e_acos.c ---------------------------------------------------
@@ -527,10 +529,10 @@ const QS: [f64; 4] =
 /// fdlibm's rational approximation of `(asin(sqrt z) - sqrt z) / z^(3/2)`.
 #[inline]
 fn asin_r<R: Real>(z: R) -> R {
-    let p = |i: usize| R::splat(PS[i]);
-    let q = |i: usize| R::splat(QS[i]);
-    let num = z * (p(0) + z * (p(1) + z * (p(2) + z * (p(3) + z * (p(4) + z * p(5))))));
-    let den = R::splat(1.0) + z * (q(0) + z * (q(1) + z * (q(2) + z * q(3))));
+    let [p0, p1, p2, p3, p4, p5] = PS.map(R::splat);
+    let [q0, q1, q2, q3] = QS.map(R::splat);
+    let num = z * (p0 + z * (p1 + z * (p2 + z * (p3 + z * (p4 + z * p5)))));
+    let den = R::splat(1.0) + z * (q0 + z * (q1 + z * (q2 + z * q3)));
     num / den
 }
 
@@ -558,7 +560,7 @@ pub fn asin<R: Real>(x: R) -> R {
     let v = R::select(a.lt(R::splat(0.5)), near, far);
     let v = R::select(a.eq(R::splat(1.0)), x * R::splat(PIO2_HI), v);
     let out = R::splat(1.0).lt(a) | x.is_nan();
-    R::select(out, (x - x) / (x - x), v)
+    R::select(out, R::splat(QUIET_NAN), v)
 }
 
 /// `acos x` on `[-1, 1]`, the same approximation as [`asin`] by fdlibm's three ranges. Under 1
@@ -582,7 +584,7 @@ pub fn acos<R: Real>(x: R) -> R {
     let v = R::select(x.eq(one), R::splat(0.0), v);
     let v = R::select(x.eq(-one), R::splat(2.0 * PIO2_HI), v);
     let out = one.lt(a) | x.is_nan();
-    R::select(out, (x - x) / (x - x), v)
+    R::select(out, R::splat(QUIET_NAN), v)
 }
 
 // ---- exp, exp2: fdlibm's e_exp.c ---------------------------------------------------------------
@@ -596,7 +598,9 @@ const P3: f64 = 6.613_756_321_437_934_361_17e-05;
 const P4: f64 = -1.653_390_220_546_525_153_90e-06;
 const P5: f64 = 4.138_136_797_057_238_460_39e-08;
 const EXP_OVER: f64 = 7.097_827_128_933_839_730_96e+02;
-const EXP_UNDER: f64 = -7.451_332_191_019_411_084_2e+02;
+// Nearest f64 to -1075 ln 2. At equality the product's low part can
+// still put it on either side of the tie between zero and the first subnormal.
+const EXP_UNDER: f64 = -745.133_219_101_941_2;
 /// ln 2 rounded to f64, and what rounding left off.
 pub(crate) const LN2: f64 = 6.931_471_805_599_453_094_17e-01;
 pub(crate) const LN2_TAIL: f64 = 2.319_046_813_846_299_558_42e-17;
@@ -616,13 +620,20 @@ fn exp_kernel<R: Real>(hi: R, lo: R, k: R) -> R {
 /// exact), then [`exp_kernel`]. Under 1 ulp; `inf` above 709.78, `0` below -745.13.
 #[inline]
 pub fn exp<R: Real>(x: R) -> R {
+    exp_with_tail(x, R::splat(0.0))
+}
+
+/// Apply the low part of a two-sum during reduction, before scaling can
+/// round the result to zero or infinity.
+#[inline]
+fn exp_with_tail<R: Real>(x: R, tail: R) -> R {
     let k = round_even_small(R::select(x.abs().lt(R::splat(1000.0)), x, R::splat(0.0)) * R::splat(INVLN2));
     let hi = x - k * R::splat(LN2_HI);
-    let lo = k * R::splat(LN2_LO);
+    let lo = k * R::splat(LN2_LO) - tail;
     let r = exp_kernel(hi, lo, k);
     let r = R::select(R::splat(EXP_OVER).lt(x), R::splat(f64::INFINITY), r);
     let r = R::select(x.lt(R::splat(EXP_UNDER)), R::splat(0.0), r);
-    R::select(x.is_nan(), x, r)
+    R::select(x.is_nan(), R::splat(QUIET_NAN), r)
 }
 
 /// `2^x`: `x = k + r` exactly (`|r| <= 1/2`), `r ln2` as a sum of two by a fused multiply-add
@@ -639,7 +650,7 @@ pub fn exp2<R: Real>(x: R) -> R {
     let v = exp_kernel(hi, -tail, k);
     let v = R::select(R::splat(1024.0).le(x), R::splat(f64::INFINITY), v);
     let v = R::select(x.lt(R::splat(-1075.0)), R::splat(0.0), v);
-    R::select(x.is_nan(), x, v)
+    R::select(x.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 // ---- ln, log2: fdlibm's e_log.c, musl's log2.c ------------------------------------------------
@@ -675,9 +686,9 @@ fn log_parts<R: Real>(x: R) -> (R, R, R, R, R) {
     let s = f / (R::splat(2.0) + f);
     let z = s * s;
     let w = z * z;
-    let l = |i: usize| R::splat(LG[i]);
-    let t1 = w * (l(1) + w * (l(3) + w * l(5)));
-    let t2 = z * (l(0) + w * (l(2) + w * (l(4) + w * l(6))));
+    let [l0, l1, l2, l3, l4, l5, l6] = LG.map(R::splat);
+    let t1 = w * (l1 + w * (l3 + w * l5));
+    let t2 = z * (l0 + w * (l2 + w * (l4 + w * l6)));
     (k, f, s, hfsq, t2 + t1)
 }
 
@@ -688,7 +699,7 @@ fn log_special<R: Real>(x: R, v: R) -> R {
     let zero = R::splat(0.0);
     let v = R::select(x.eq(zero), R::splat(f64::NEG_INFINITY), v);
     let v = R::select(x.eq(R::splat(f64::INFINITY)), x, v);
-    R::select(x.lt(zero) | x.is_nan(), (x - x) / zero, v)
+    R::select(x.lt(zero) | x.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 /// `ln x`: [`log_parts`], then `k ln2` in two parts added last. Under 1 ulp.
@@ -733,7 +744,7 @@ fn ln_dd<R: Real>(x: R) -> (R, R) {
 
 /// `x^y` as `e^(y ln|x|)`: the logarithm as a double-double ([`ln_dd`]), the product `y ln|x|`
 /// as a double-double (an error-free product by fused multiply-add, plus `y` times the
-/// logarithm's low part), and the low part applied as `e^h (1 + l)`. The error budget: exp's 1
+/// logarithm's low part), and the low part retained during exponential reduction. The error budget: exp's 1
 /// ulp plus `|y ln x|` times the logarithm's 2^-56, so about `1 + |y ln x| / 8` ulp; the stated
 /// bound is `1 + |y ln x|` ulp (a prototype of this method measured 33 ulp at `|y ln x| = 279`;
 /// the one before it, with a plain logarithm, broke `2 + |y ln x|`). fdlibm's own pow (under 1
@@ -755,9 +766,10 @@ pub fn pow<R: Real>(x: R, y: R) -> R {
     let lo0 = R::select(near, y.fma(lh, -h0) + y * ll, zero);
     let h = h0 + lo0;
     let lo = R::select(near, (h0 - h) + lo0, zero);
-    let e = exp(h);
-    let finite = zero.lt(e) & e.lt(inf);
-    let core = R::select(finite, e.fma(lo, e), e);
+    let core = exp_with_tail(h, lo);
+    // Avoid the log/exp round trip at the overflow and subnormal boundaries.
+    // The sign and exceptional bases are handled below.
+    let core = R::select(y.eq(one), ax, R::select(y.eq(R::splat(2.0)), ax * ax, core));
     // Integer and odd exponents.
     let integral = floor(y).eq(y);
     let half = y * R::splat(0.5);
@@ -774,8 +786,7 @@ pub fn pow<R: Real>(x: R, y: R) -> R {
     let v = R::select(ay.eq(inf), at_yinf, mag);
     // A negative finite base to a non-integer finite power.
     let bad = x.lt(zero) & !integral & ax.lt(inf) & ay.lt(inf);
-    let v = R::select(bad, (x - x) / zero, v);
-    let v = R::select(x.is_nan() | y.is_nan(), x + y, v);
+    let v = R::select(bad | x.is_nan() | y.is_nan(), R::splat(QUIET_NAN), v);
     R::select(y.eq(zero) | x.eq(one), one, v)
 }
 
@@ -820,7 +831,7 @@ pub fn hypot<R: Real>(x: R, y: R) -> R {
     let hc = R::select(h.eq(R::splat(0.0)), h, h + res / (R::splat(2.0) * h));
     let v = hc * unsc;
     let inf = R::splat(f64::INFINITY);
-    let v = R::select(x.is_nan() | y.is_nan(), x + y, v);
+    let v = R::select(x.is_nan() | y.is_nan(), R::splat(QUIET_NAN), v);
     R::select(ax.eq(inf) | ay.eq(inf), inf, v)
 }
 
@@ -830,7 +841,7 @@ const CP: [f64; 5] = [1.875_951_824_271_770_096_43, -1.884_979_795_433_771_698_7
 
 /// `cbrt x`: an exponent-divided-by-three first guess (Kahan's bit trick), a polynomial step to
 /// 23 bits, rounded to 21 bits, then one Newton step in full precision (musl's s_cbrt.c, from
-/// FreeBSD). Under 0.667 ulp. Exact on `+-0`, `+-inf`, NaN.
+/// FreeBSD). Under 0.667 ulp. Preserves signed zeros and infinities, quiets NaNs.
 #[inline]
 pub fn cbrt<R: Real>(x: R) -> R {
     let b = x.to_bits();
@@ -843,9 +854,9 @@ pub fn cbrt<R: Real>(x: R) -> R {
     let third = R::bits_shr(R::bits_mul(h, R::bits(0xaaaa_aaab)), 33);
     let guess = R::bits_add(third, R::select_bits(sub, R::bits(B2), R::bits(B1)));
     let mut t = R::from_bits(sign | R::bits_shl(guess, 32));
-    let c = |i: usize| R::splat(CP[i]);
+    let [c0, c1, c2, c3, c4] = CP.map(R::splat);
     let r = (t * t) * (t / x);
-    t = t * ((c(0) + r * (c(1) + r * c(2))) + ((r * r * r) * (c(3) + r * c(4))));
+    t = t * ((c0 + r * (c1 + r * c2)) + ((r * r * r) * (c3 + r * c4)));
     let tb = R::bits_add(t.to_bits(), R::bits(0x8000_0000)) & R::bits(0xffff_ffff_c000_0000);
     t = R::from_bits(tb);
     let s = t * t;
@@ -853,6 +864,6 @@ pub fn cbrt<R: Real>(x: R) -> R {
     let w = t + t;
     let r = (r - t) / (w + r);
     let t = t + t * r;
-    let special = x.eq(R::splat(0.0)) | !x.abs().lt(R::splat(f64::INFINITY));
-    R::select(special, x + x, t)
+    let special = x.eq(R::splat(0.0)) | x.abs().eq(R::splat(f64::INFINITY));
+    R::select(x.is_nan(), R::splat(QUIET_NAN), R::select(special, x, t))
 }

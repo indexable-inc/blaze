@@ -174,8 +174,10 @@ impl Uuid {
     #[must_use]
     pub fn from_blake3(domain: &str, data: &[u8]) -> Self {
         let mut hasher = crate::digest::Blake3::new();
+        hasher.update(b"blaze-uuid-v2\0");
+        hasher.update(&u64::try_from(domain.len()).unwrap_or(u64::MAX).to_le_bytes());
         hasher.update(domain.as_bytes());
-        hasher.update(&[0u8]);
+        hasher.update(&u64::try_from(data.len()).unwrap_or(u64::MAX).to_le_bytes());
         hasher.update(data);
         let digest = hasher.finalize();
         let mut b = [0u8; 16];
@@ -382,6 +384,11 @@ mod tests {
     use blaze_sim::{Broke, Config};
 
     use super::*;
+
+    #[test]
+    fn blake3_distinguishes_embedded_nuls() {
+        assert_ne!(Uuid::from_blake3("a\0b", b"c"), Uuid::from_blake3("a", b"b\0c"));
+    }
 
     #[test]
     fn uuid_v4_v7_v8_and_parsing() {

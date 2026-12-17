@@ -17,7 +17,7 @@ use super::{Path, PathBuf};
 pub fn base_in(tmpdir: Option<&Path>, platform: &Path) -> PathBuf {
     match tmpdir {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
-        _ => platform.to_path_buf(),
+        Some(_) | None => platform.to_path_buf(),
     }
 }
 
@@ -25,29 +25,21 @@ pub fn base_in(tmpdir: Option<&Path>, platform: &Path) -> PathBuf {
 /// of `_CS_DARWIN_USER_TEMP_DIR`, under `/var/folders`), on Android `/data/local/tmp`, else
 /// `/tmp`.
 ///
-/// # Panics
-///
-/// On macOS, when `confstr` refuses (std answers `/tmp` there, a directory shared with every
-/// user; blaze names the refusal instead, rule no-fallback), or answers a path that is not
-/// UTF-8 (the system's are `/var/folders/<two>/<id>/T/`, ASCII).
+/// If macOS cannot name a private directory, return a path containing a NUL so every
+/// filesystem operation fails with InvalidInput, without entering a shared directory.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "confstr into a stack buffer it is told the length of, then errno read")]
+#[expect(unsafe_code, reason = "confstr into a stack buffer it is told the length of")]
 pub fn platform() -> PathBuf {
     use blaze_sys::posix::thread::{_CS_DARWIN_USER_TEMP_DIR, confstr};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
     // PATH_MAX on macOS: the longest path `confstr` can answer.
-    let mut buffer = [0 as core::ffi::c_char; 1024];
-    // SAFETY: the buffer is writable for the given byte count, including the terminating NUL.
-    let needed = unsafe { confstr(_CS_DARWIN_USER_TEMP_DIR, buffer.as_mut_ptr(), buffer.len()) };
-    if needed == 0 || needed > buffer.len() {
-        let errno = blaze_sys::posix::signal::errno().raw();
-        panic!("blaze_core::temp::platform: confstr(_CS_DARWIN_USER_TEMP_DIR) refused or needs {needed} bytes (errno {errno})");
-    }
-    // `needed` counts the NUL; the bytes before it are the path. `c_char` is one byte whose
-    // bits are the path's byte (`as` reinterprets `i8` as `u8`).
-    let bytes: [u8; 1024] = buffer.map(|byte| byte as u8);
-    match core::str::from_utf8(&bytes[..needed - 1]) {
-        Ok(text) => PathBuf::from(text),
-        Err(error) => panic!("blaze_core::temp::platform: confstr(_CS_DARWIN_USER_TEMP_DIR) answered a path that is not UTF-8: {error}"),
+    let mut buffer = [0u8; 1024];
+    // SAFETY: c_char has byte alignment and the buffer is writable for the given byte count.
+    let needed = unsafe { confstr(_CS_DARWIN_USER_TEMP_DIR, buffer.as_mut_ptr().cast(), buffer.len()) };
+    match buffer.get(..needed) {
+        Some([path @ .., 0]) if !path.is_empty() => PathBuf::from(OsStr::from_bytes(path)),
+        Some(_) | None => PathBuf::from("/\0confstr(_CS_DARWIN_USER_TEMP_DIR) failed"),
     }
 }
 

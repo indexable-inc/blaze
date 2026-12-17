@@ -111,6 +111,11 @@ impl Spec {
 
     fn parse(v: &Value) -> Option<Self> {
         let text = |k: &str| at(v, k).as_str().map(str::to_owned);
+        let min = at(v, "min").as_f64().unwrap_or(f64::NEG_INFINITY);
+        let max = at(v, "max").as_f64().unwrap_or(f64::INFINITY);
+        if min.is_nan() || max.is_nan() || min > max {
+            return None;
+        }
         Some(Spec {
             cell: text("cell")?,
             node: at(v, "node").as_u64()?,
@@ -118,8 +123,8 @@ impl Spec {
             change: text("change"),
             submit: text("submit"),
             recommendation: text("recommendation"),
-            min: at(v, "min").as_f64().unwrap_or(f64::NEG_INFINITY),
-            max: at(v, "max").as_f64().unwrap_or(f64::INFINITY),
+            min,
+            max,
             step: at(v, "step").as_f64().unwrap_or(0.0),
         })
     }
@@ -141,30 +146,28 @@ pub(super) fn send(cell: &str, handler: &str, value: Value, a: crate::proto::H) 
     format!("ui:{}", crate::proto::compact(&v, a))
 }
 
+fn event_list(cell: &str, events: &[(String, Value)], a: crate::proto::H) -> Value {
+    let mut list = blaze_own::Vec::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
+    for (handler, value) in events {
+        list.push(blaze_data::value!(in a; [cell, handler, value]));
+    }
+    Value::List(list)
+}
+
 /// The Action of a press that sends each of `events` (handler, value) to `cell`, in order: one event as [`send`] has it,
 /// more as a list of them (an Accordion's close-then-open, a Menu's pick-then-close).
 pub(super) fn sends(cell: &str, events: &[(String, Value)], a: crate::proto::H) -> String {
     match events {
         [(h, v)] => send(cell, h, v.clone(), a),
-        _ => {
-            let mut list = crate::proto::List::with_capacity_in(events.len(), a);
-            for (h, v) in events {
-                list.push(blaze_data::value!(in a; [cell, h, v]));
-            }
-            format!("ui:{}", crate::proto::compact(&Value::List(list), a))
-        }
+        _ => format!("ui:{}", crate::proto::compact(&event_list(cell, events, a), a)),
     }
 }
 
 /// The Action of a press that does more than send `events` (handler, value) to `cell`: opens `open` first (an `open:`
 /// target, src/open.rs; Option shows it in the Finder), and shuts the context menu `shut` here.
 pub(super) fn then(cell: &str, events: &[(String, Value)], open: Option<&str>, shut: Option<u64>, a: crate::proto::H) -> String {
-    let mut send = crate::proto::List::with_capacity_in(events.len(), a);
-    for (h, v) in events {
-        send.push(blaze_data::value!(in a; [cell, h, v]));
-    }
     let mut o = crate::proto::Map::new_in(a);
-    o.insert(crate::proto::text("send", a), Value::List(send));
+    o.insert(crate::proto::text("send", a), event_list(cell, events, a));
     if let Some(t) = open {
         o.insert(crate::proto::text("open", a), Value::Text(crate::proto::text(t, a)));
     }
@@ -383,14 +386,16 @@ pub(super) fn check(node: &Value) -> Option<String> {
     }
     let number = |name: &str| match at(p, name) {
         Value::Null => Ok(None),
-        v @ (Value::Int(_) | Value::Float(_)) => Ok(v.as_f64()),
-        _ => Err(bad(name, "a number")),
+        Value::Int(_) | Value::Float(_) => self::number(node, name).map(Some).ok_or_else(|| bad(name, "a finite number")),
+        Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => Err(bad(name, "a number")),
     };
     match kind {
         "Button" => match at(p, "tone") {
             Value::Null => None,
             Value::Text(t) if matches!(t.as_str(), "" | "accent" | "error" | "success" | "warning" | "muted") => None,
-            _ => bad("tone", "accent, error, success, warning or muted"),
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                bad("tone", "accent, error, success, warning or muted")
+            }
         },
         "Toggle" | "Checkbox" => {
             let key = if kind == "Toggle" { "value" } else { "checked" };
@@ -398,18 +403,18 @@ pub(super) fn check(node: &Value) -> Option<String> {
         }
         "Slider" | "NumberField" => {
             let mut got = [None; 4];
-            for (i, name) in ["value", "min", "max", "step"].into_iter().enumerate() {
+            for (slot, name) in got.iter_mut().zip(["value", "min", "max", "step"]) {
                 match number(name) {
-                    Ok(v) => got[i] = v,
+                    Ok(v) => *slot = v,
                     Err(e) => return e,
                 }
             }
             let [_, min, max, step] = got;
             let (min, max) = if kind == "Slider" { (min.or(Some(0.0)), max.or(Some(100.0))) } else { (min, max) };
-            if let (Some(lo), Some(hi)) = (min, max)
-                && !(lo < hi)
-            {
-                return Some(format!("<{kind}> min {lo} is not below max {hi}"));
+            if let (Some(lo), Some(hi)) = (min, max) {
+                if !(lo < hi) {
+                    return Some(format!("<{kind}> min {lo} is not below max {hi}"));
+                }
             }
             step.is_some_and(|s| s <= 0.0).then(|| bad("step", "a number above 0")).flatten()
         }
@@ -439,7 +444,7 @@ pub(super) fn prefab(kind: &str, node: &Value) -> Option<&'static str> {
             Some("success") => "hn.GenButtonSuccess",
             Some("warning") => "hn.GenButtonWarning",
             Some("muted") => "hn.GenButtonMuted",
-            _ => return None,
+            Some(_) | None => return None,
         },
         "Toggle" if *at(p, "value") == true => "hn.GenToggleOn",
         "Checkbox" if *at(p, "checked") == true => "hn.GenCheckboxOn",
@@ -499,9 +504,9 @@ pub(super) fn number(node: &Value, name: &str) -> Option<f64> {
 }
 
 /// Decimal places that show `x` (up to 6).
-fn places(x: f64) -> usize {
+fn places(x: f64) -> u8 {
     (0..=6).find(|&d| {
-        let s = x * 10f64.powi(d as i32);
+        let s = x * 10f64.powi(i32::from(d));
         (s - s.round()).abs() < 1e-7 * s.abs().max(1.0)
     })
     .unwrap_or(6)
@@ -513,21 +518,21 @@ fn snap(x: f64, min: f64, max: f64, step: f64) -> f64 {
     let base = if min.is_finite() { min } else { 0.0 };
     let v = if step > 0.0 { base + ((x - base) / step).round() * step } else { x };
     let v = v.clamp(min, max);
-    let p = 10f64.powi(places(step).max(places(base)) as i32);
+    let p = 10f64.powi(i32::from(places(step).max(places(base))));
     (v * p).round() / p
 }
 
 /// `x` bounded and rounded to `step`'s places (a stepper's sign moves the value by a step from where it is, off the grid
 /// or not).
 fn bounded(x: f64, min: f64, max: f64, step: f64) -> f64 {
-    let p = 10f64.powi(places(step).max(places(x).min(6)) as i32);
+    let p = 10f64.powi(i32::from(places(step).max(places(x))));
     ((x.clamp(min, max)) * p).round() / p
 }
 
 /// A number as the kernel reads it back: an integer when it is one.
 fn num_value(v: f64) -> Value {
     if v.fract() == 0.0 && v.abs() < 9.0e15 {
-        Value::Int(blaze_data::Int::from_i64(v as i64))
+        Value::Int(blaze_data::Int::from_i64(crate::app::signed(v)))
     } else if v.is_finite() {
         Value::Float(v)
     } else {
@@ -537,12 +542,13 @@ fn num_value(v: f64) -> Value {
 
 /// A number as shown: with its step's places, or its own when it has more.
 fn fmt_num(v: f64, step: f64) -> String {
-    format!("{v:.*}", places(step).max(places(v)))
+    format!("{v:.*}", usize::from(places(step).max(places(v))))
 }
 
 /// A slider's step when it names none: two places below its range's (100 wide steps by 1, 1 wide by 0.01).
 fn slider_step(min: f64, max: f64) -> f64 {
-    10f64.powi(((max - min).log10().floor() as i32) - 2)
+    let exponent = (max - min).log10().floor().clamp(-321.0, 308.0);
+    10f64.powi(i32::try_from(crate::app::signed(exponent)).unwrap_or(0) - 2)
 }
 
 // ---- Drawing ----
@@ -634,10 +640,10 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
             // Its onClick hears its `value` (null when it has none).
             let h = handler(node, "onClick");
             let mut events: Vec<(String, Value)> = h.iter().map(|h| (h.clone(), prop(node, "value").clone())).collect();
-            if let Within::Trigger(t) = within
-                && prop(node, "disabled") != &Value::Bool(true)
-            {
-                events.extend(t.iter().cloned());
+            if let Within::Trigger(t) = within {
+                if prop(node, "disabled") != &Value::Bool(true) {
+                    events.extend(t.iter().cloned());
+                }
             }
             arm(v, (!events.is_empty()).then(|| sends(cell, &events, a)).as_deref());
             inert(v, events.is_empty());
@@ -651,7 +657,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
             gap(v, if kind == "Toggle" { "hn.GenToggle" } else { "hn.GenCheckbox" }, &label);
             // Beside others in a row, the longer label gives up room first (wrapping), as SwiftUI gives the least
             // flexible view its size first: a short label never truncates for a long neighbour's sake.
-            let rank = LayoutPriority { value: -(label.chars().count() as f32) };
+            let rank = LayoutPriority { value: -crate::app::count(label.chars().count()) };
             if v.entity().try_cloned::<&LayoutPriority>() != Some(rank) {
                 v.set(rank);
             }
@@ -691,7 +697,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
                     t.text(sign);
                 }
                 // At a bound its sign has nowhere to go: faded, and it takes no press.
-                let moves = value.is_none_or(|v| to != v);
+                let moves = value.map_or(true, |v| to != v);
                 arm(s, h.as_deref().filter(|_| moves).map(|h| send(cell, h, num_value(to), a)).as_deref());
                 inert(s, h.is_some() && !moves);
             }
@@ -709,7 +715,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
             let Some(bx) = labelled(v, &label, body, None) else { return };
             if area {
                 // Room for `lines` lines (3 when it says none) before it grows with its words.
-                let lines = number(node, "lines").unwrap_or(3.0).min(40.0) as f32;
+                let lines = crate::app::scalar(number(node, "lines").unwrap_or(3.0).min(40.0));
                 let base = view::prefab(v.entity().world(), body).and_then(|p| p.try_cloned::<&Size>()).unwrap_or_default();
                 let pad = view::prefab(v.entity().world(), body).and_then(|p| p.try_cloned::<&Padding>()).unwrap_or_default();
                 let line = bx.part("text").and_then(|t| t.entity().try_cloned::<&TextStyle>()).map_or(19.0, |s| s.line);
@@ -744,7 +750,7 @@ fn slider(v: View<'_>, node: &Value, label: &str, b: &mut Budget<'_, '_>) {
     }
     inert(v, spec.change.is_none());
     let Some(body) = labelled(v, label, "hn.GenSliderBody", None) else { return };
-    let frac = ((value - min) / (max - min)).clamp(0.0, 1.0) as f32;
+    let frac = crate::app::scalar(((value - min) / (max - min)).clamp(0.0, 1.0));
     if let Some(rail) = body.part("rail") {
         // A Grow of 0 counts as 1: the empty side keeps a sliver of weight instead.
         for (part, w) in [("fill", frac), ("rest", 1.0 - frac)] {
@@ -785,7 +791,8 @@ pub(super) fn split(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b:
         }
     }
     let down = v.entity().try_cloned::<&Flex>().is_some_and(|f| f.axis == harness_native_ui_layout_api::FlexAxis::Column);
-    for (part, share) in [("a", ratio as f32), ("b", 1.0 - ratio as f32)] {
+    let ratio = crate::app::scalar(ratio);
+    for (part, share) in [("a", ratio), ("b", 1.0 - ratio)] {
         let Some(p) = v.part(part) else { continue };
         let mut s = p.entity().try_cloned::<&Size>().unwrap_or_default();
         let axis = if down { &mut s.h } else { &mut s.w };
@@ -899,21 +906,23 @@ fn field(bx: View<'_>, edged: View<'_>, spec: &Spec, value: String, placeholder:
                     l.w - pad.l - pad.r
                 });
                 let style = t.entity().try_cloned::<&TextStyle>().unwrap_or_default();
-                let at = (*b.measure)(&shown[..byte_of(&shown, caret as usize)], &style, false);
+                let end = byte_of(&shown, usize::try_from(caret).unwrap_or(usize::MAX));
+                let at = (*b.measure)(shown.get(..end).unwrap_or(&shown), &style, false);
                 let len = (*b.measure)(&shown, &style, false);
                 let x = if room > 0.0 { keep_in_view(from.x, at, room, len) } else { 0.0 };
                 scroll_quietly(e, ScrollState { x, y: 0.0 });
             }
-            _ if e.has(ScrollState::id()) => _ = e.remove(ScrollState::id()),
-            _ => {}
+            (None, _) | (Some(_), None) => {
+                if e.has(ScrollState::id()) {
+                    _ = e.remove(ScrollState::id());
+                }
+            }
         }
     }
     let world = bx.entity().world();
     let rest = view::prefab(world, prefab).and_then(|p| p.try_cloned::<&Edge>());
     let want = if edit.is_some() { edge_of(world, "hn.GenCheckboxOn", "box") } else { rest };
-    if let Some(e) = want
-        && edged.entity().try_cloned::<&Edge>() != Some(e)
-    {
+    if let Some(e) = want.filter(|e| edged.entity().try_cloned::<&Edge>() != Some(*e)) {
         edged.set(e);
     }
     let takes = spec.change.is_some() || spec.submit.is_some();
@@ -983,7 +992,7 @@ fn text_node<'w>(w: WorldRef<'w>, spec: &Spec) -> Option<View<'w>> {
     let body = View::of(e).part("body")?;
     match spec.k {
         Kind::Number => body.part("box")?.part("text"),
-        _ => body.part("text"),
+        Kind::Input | Kind::Question | Kind::Area | Kind::Slider | Kind::Select | Kind::Split | Kind::Toast | Kind::Scrub => body.part("text"),
     }
 }
 
@@ -997,18 +1006,18 @@ impl App {
     pub(in crate::app) fn genui_action(&mut self, payload: &str) {
         let parsed = crate::proto::parse_json(payload, self.shared);
         match parsed.as_ref() {
-            Ok(Value::List(a)) if a.len() == 3 && a[0].as_str().is_some() => {
-                let (Some(cell), Some(handler)) = (a[0].as_str(), a[1].as_str()) else {
+            Ok(Value::List(a)) if a.len() == 3 && a.as_slice().first().and_then(Value::as_str).is_some() => {
+                let [Value::Text(cell), Value::Text(handler), value] = a.as_slice() else {
                     eprintln!("harness-native: genui: a press's event names no cell and handler: {payload}");
                     return;
                 };
-                self.link.ui_event(cell, handler, a[2].clone());
+                self.link.ui_event(cell.as_str(), handler.as_str(), value.clone());
                 self.genui.borrow_mut().open = None;
             }
             // Events sent in order (an Accordion's close-then-open, a Menu's pick-then-close): each [cell, handler,
             // value], checked all before any is sent.
             Ok(Value::List(all)) if !all.is_empty() && all.iter().all(|e| e.as_list().is_some()) => {
-                let mut out = Vec::with_capacity(all.len());
+                let mut out = Vec::with_capacity(all.len().min(MAX_ELEMENTS));
                 for e in all.iter() {
                     match e.as_list() {
                         Some([cell, handler, value]) if cell.as_str().is_some() && handler.as_str().is_some() => out.push(Out {
@@ -1016,7 +1025,7 @@ impl App {
                             handler: handler.as_str().unwrap_or("").to_owned(),
                             value: value.clone(),
                         }),
-                        _ => {
+                        None | Some(_) => {
                             eprintln!("harness-native: genui: a press's events hold one that is not [cell, handler, value]: {payload}");
                             return;
                         }
@@ -1045,7 +1054,7 @@ impl App {
                             handler: handler.as_str().unwrap_or("").to_owned(),
                             value: value.clone(),
                         }),
-                        _ => {
+                        None | Some(_) => {
                             eprintln!("harness-native: genui: a press's events hold one that is not [cell, handler, value]: {payload}");
                             return;
                         }
@@ -1085,9 +1094,7 @@ impl App {
                             k.at = v;
                         }
                         // A video seeks to where it was let go.
-                        if spec.k == Kind::Scrub
-                            && let Some(v) = at
-                        {
+                        if let Some(v) = at.filter(|_| spec.k == Kind::Scrub) {
                             live.surf.scrubbed(spec.node, v);
                         }
                         drop(live);
@@ -1098,7 +1105,9 @@ impl App {
                     Kind::Input | Kind::Question | Kind::Area | Kind::Number => self.field_press(spec),
                 }
             }
-            _ => eprintln!("harness-native: genui: a press's action is not an event: {payload}"),
+            Err(_) | Ok(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_)) => {
+                eprintln!("harness-native: genui: a press's action is not an event: {payload}")
+            }
         }
         self.poke();
     }
@@ -1109,7 +1118,7 @@ impl App {
         match spec.k {
             Kind::Split => {}
             Kind::Scrub => return self.scrub_at(spec),
-            _ => return self.slider_at(spec),
+            Kind::Input | Kind::Question | Kind::Area | Kind::Number | Kind::Slider | Kind::Select | Kind::Toast => return self.slider_at(spec),
         }
         let e = self.world.world_ref().entity_from_id(spec.node);
         if !e.is_alive() {
@@ -1171,10 +1180,7 @@ impl App {
         let unit = Unit::of_clicks(clicks);
         let at = self.field_index(&spec);
         let now = self.time;
-        if let Some(f) = self.genui.borrow_mut().field.as_mut().filter(|f| f.spec.node == spec.node)
-            && f.draft.marked.is_none()
-            && let Some(i) = at
-        {
+        if let (Some(f), Some(i)) = (self.genui.borrow_mut().field.as_mut().filter(|f| f.spec.node == spec.node && f.draft.marked.is_none()), at) {
             f.drag = Some((unit, f.draft.press(i, unit)));
             f.since = now;
         }
@@ -1189,9 +1195,7 @@ impl App {
         let Some((spec, (unit, span))) = held else { return false };
         let at = self.field_index(&spec);
         let now = self.time;
-        if let Some(f) = self.genui.borrow_mut().field.as_mut()
-            && let Some(i) = at
-        {
+        if let (Some(f), Some(i)) = (self.genui.borrow_mut().field.as_mut(), at) {
             f.draft.drag_to(i, unit, span);
             f.since = now;
         }
@@ -1251,7 +1255,7 @@ impl App {
         let a = self.shared;
         let focused = app.target(Focused::id(), 0).and_then(|e| Spec::of(e, a)).filter(|s| s.k.typed());
         let pressed = app.target(Pressed::id(), 0).and_then(|e| Spec::of(e, a)).filter(|s| s.k.drags());
-        let hovered = app.target(Hovered::id(), 0).map(|e| *e.id());
+        let hovered = app.target(Hovered::id(), 0).map(|e| e.id().0);
         let (now, down, went_down) = (self.time, self.pointer.down, self.pointer.went_down);
         let at = pressed.as_ref().filter(|_| down).and_then(|s| self.drag_at(s));
         let mut out = Vec::new();
@@ -1259,21 +1263,23 @@ impl App {
         {
             let mut live = self.genui.borrow_mut();
             live.now = now;
-            live.blink = self.focused && self.look.themes[usize::from(self.dark)].blink;
+            let [light, dark] = &self.look.themes;
+            live.blink = self.focused && if self.dark { dark.blink } else { light.blink };
             // Focus went elsewhere: the field lets go of the keys and sends its words. Not while a press is new (this
             // frame's input pass moves focus to what it pressed, after this step): a field pressed took the keys at the
             // press (`genui_pointer_down`), before focus reaches it.
             let settled = !went_down;
-            if settled && let Some(f) = live.field.take_if(|f| focused.as_ref().is_none_or(|s| s.node != f.spec.node)) {
-                out.extend(retire_field(&mut live, f, a));
-            }
-            if settled
-                && live.field.is_none()
-                && let Some(s) = &focused
-            {
-                drop(live);
-                self.genui_begin(s);
-                live = self.genui.borrow_mut();
+            if settled {
+                if live.field.as_ref().is_some_and(|f| focused.as_ref().map_or(true, |s| s.node != f.spec.node)) {
+                    if let Some(f) = live.field.take() {
+                        out.extend(retire_field(&mut live, f, a));
+                    }
+                }
+                if let Some(s) = focused.as_ref().filter(|_| live.field.is_none()) {
+                    drop(live);
+                    self.genui_begin(s);
+                    live = self.genui.borrow_mut();
+                }
             }
             if let Some(f) = live.field.as_mut().filter(|f| f.spec.k != Kind::Number) {
                 if f.draft.text != f.sent && now - f.last >= TYPE_EVERY {
@@ -1297,19 +1303,18 @@ impl App {
                     }
                     busy = true;
                 }
-                _ if !down => {
-                    if let Some(s) = live.slide.take().filter(|s| s.sent != Some(s.value)) {
-                        out.extend(Out::new(&s.spec, s.spec.change.as_ref(), num_value(s.value)));
+                (None, _) | (Some(_), None) => {
+                    if !down {
+                        if let Some(s) = live.slide.take().filter(|s| s.sent != Some(s.value)) {
+                            out.extend(Out::new(&s.spec, s.spec.change.as_ref(), num_value(s.value)));
+                        }
                     }
                 }
-                _ => {}
             }
             // A press off an open select (and off its list) closes it.
-            if went_down
-                && let Some(sel) = live.open
-            {
+            if let Some(sel) = live.open.filter(|_| went_down) {
                 let inside = hovered.is_some_and(|h| {
-                    core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(8).any(|n| *n.id() == sel)
+                    core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(8).any(|n| n.id().0 == sel)
                 });
                 if !inside {
                     live.open = None;
@@ -1320,7 +1325,7 @@ impl App {
             prune(w, &mut live);
             if went_down {
                 let inside = |el: u64| {
-                    hovered.is_some_and(|h| core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(64).any(|n| *n.id() == el))
+                    hovered.is_some_and(|h| core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(64).any(|n| n.id().0 == el))
                 };
                 let off: Vec<u64> = live.floats.iter().filter(|(el, f)| !f.modal && !inside(**el)).map(|(el, _)| *el).collect();
                 for el in off {
@@ -1349,7 +1354,7 @@ impl App {
         let out = {
             let mut live = self.genui.borrow_mut();
             prune(w, &mut live);
-            let found = core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| live.regions.get(&*n.id()).map(|r| (n, r.clone())));
+            let found = core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| live.regions.get(&n.id().0).map(|r| (n, r.clone())));
             let Some((region, r)) = found else { return false };
             let at = region.try_cloned::<&Laid>().unwrap_or_default();
             live.context.insert(r.menu, [x - at.x, y - at.y]);
@@ -1410,7 +1415,7 @@ impl App {
         let Some(h) = w.entity_named(APP).target(Hovered::id(), 0) else { return false };
         let (down, across) = (view::prefab(w, "hn.GenScroll"), view::prefab(w, "hn.GenScrollAcross"));
         let question = view::prefab(w, "hn.GenQuestionOptions");
-        let is = |e: EntityView<'_>, p: Option<EntityView<'_>>| p.is_some_and(|p| e.owns((flecs::IsA::ID, *p.id())));
+        let is = |e: EntityView<'_>, p: Option<EntityView<'_>>| p.is_some_and(|p| e.owns((flecs::IsA::ID, p.id().0)));
         for e in core::iter::successors(Some(h), |n| n.parent()).take(64) {
             let sideways = is(e, across);
             if !sideways && !is(e, down) && !is(e, question) {
@@ -1637,9 +1642,9 @@ mod tests {
     /// The native dispatch core is driven synchronously: editing, a Send press before the debounce, losing focus,
     /// an older onChange echo and an explicit recommendation. Its output oracle uses the editor's words, never props.
     #[test]
-    fn question_submit_flushes_live_words_across_focus_and_old_echoes() {
+    fn question_submit_flushes_live_words_across_focus_and_old_echoes() -> Result<(), String> {
         let a = super::super::wire::test_al();
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         let row = View::root(w, "hn.ChatUi");
         let mut ui = blaze_data::value!(in a; {"type":"Question", "props": {
@@ -1648,11 +1653,10 @@ mod tests {
             "onChoose":"choose", "onChange":"change", "onSubmit":"submit"
         }, "children":[]});
         let live = core::cell::RefCell::new(Live::default());
-        let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
-        fill(row, &ui, "test.question", Some(&live), false, &mut measure);
-        let question = row.part("body").unwrap().part("g0").unwrap();
-        let response = question.part("response").unwrap();
-        let spec = Spec::of(response.part("body").unwrap().entity(), a).expect("the shared editor action");
+        fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
+        let question = row.part("body").ok_or("missing body")?.part("g0").ok_or("missing g0")?;
+        let response = question.part("response").ok_or("missing response")?;
+        let spec = Spec::of(response.part("body").ok_or("missing body")?.entity(), a).ok_or("the shared editor action")?;
         let decode = |events: Vec<Out>| events.into_iter().map(|e| (e.handler, e.value)).collect::<Vec<_>>();
         let mut draft = Draft { text: "old".to_owned(), caret: 3, anchor: 3, ..Draft::default() };
         draft.insert(" + current 🐉");
@@ -1669,18 +1673,18 @@ mod tests {
         // words; neither the original tree nor an intermediate debounced echo may overwrite them.
         let blur = {
             let mut live = live.borrow_mut();
-            let field = live.field.take().unwrap();
+            let field = live.field.take().ok_or("missing live field")?;
             retire_field(&mut live, field, a)
         };
         assert_eq!(decode(blur.into_iter().collect()), vec![("change".to_owned(), text_val(&expected))]);
         for value in ["old", "intermediate"] {
-            blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; value), a).unwrap();
-            fill(row, &ui, "test.question", Some(&live), false, &mut measure);
+            blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; value), a).map_err(|e| e.to_string())?;
+            fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
             assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle, "old echo {value:?}");
-            assert_eq!(text_node(w, &spec).unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str(), expected);
+            assert_eq!(text_node(w, &spec).ok_or("missing text node")?.entity().try_cloned::<&Text>().ok_or("missing Text")?.s.as_str(), expected);
         }
-        blaze_data::pointer::set(&mut ui, "/props/value", text_val(&expected), a).unwrap();
-        fill(row, &ui, "test.question", Some(&live), false, &mut measure);
+        blaze_data::pointer::set(&mut ui, "/props/value", text_val(&expected), a).map_err(|e| e.to_string())?;
+        fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
         assert!(!live.borrow().pending_text.contains_key(&spec.node), "the latest echo releases the retained binding");
         assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle);
         let mut no_recommendation = spec.clone();
@@ -1691,48 +1695,49 @@ mod tests {
             ("submit".to_owned(), text_val("Staging")),
         ], "an explicit confirmation may use the recommendation");
         assert!(live.borrow().pending.is_empty(), "drawing a recommendation never auto-answers");
-        blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; ""), a).unwrap();
-        ui.get_mut("props").and_then(Value::as_map_mut).unwrap().remove("recommended");
-        fill(row, &ui, "test.question", Some(&live), false, &mut measure);
-        assert!(question.part("actions").unwrap().part("submit").unwrap().entity().try_cloned::<&Action>().is_none(), "empty answer has a disabled primary action");
+        blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; ""), a).map_err(|e| e.to_string())?;
+        ui.get_mut("props").and_then(Value::as_map_mut).ok_or("missing props")?.remove("recommended");
+        fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
+        assert!(question.part("actions").ok_or("missing actions")?.part("submit").ok_or("missing submit")?.entity().try_cloned::<&Action>().is_none(), "empty answer has a disabled primary action");
+        Ok(())
     }
 
 
     /// The same pending-value owner serves ordinary Input/TextArea and Question. A rapid blur/refocus cannot revive
     /// the old kernel value; numeric fields retain their existing parse/bound/canonicalize behavior.
     #[test]
-    fn typed_fields_keep_pending_words_until_the_latest_echo() {
+    fn typed_fields_keep_pending_words_until_the_latest_echo() -> Result<(), String> {
         let a = super::super::wire::test_al();
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         let row = View::root(w, "hn.ChatUi");
         let live = core::cell::RefCell::new(Live::default());
-        let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
         for kind in ["Input", "TextArea"] {
             let mut ui = blaze_data::value!(in a; {"type":kind, "props":{"value":"old", "onChange":"change"}, "children":[]});
-            fill(row, &ui, "test.field", Some(&live), false, &mut measure);
-            let input = row.part("body").unwrap().part("g0").unwrap();
-            let spec = Spec::of(input.part("body").unwrap().entity(), a).unwrap();
+            fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
+            let input = row.part("body").ok_or("missing body")?.part("g0").ok_or("missing g0")?;
+            let spec = Spec::of(input.part("body").ok_or("missing body")?.entity(), a).ok_or("missing input spec")?;
             let mut editing = Field::begin(spec.clone(), "old".to_owned(), 1.0);
             editing.draft.insert(" + unsent");
             let expected = editing.draft.text.clone();
-            let out = retire_field(&mut live.borrow_mut(), editing, a).unwrap();
+            let out = retire_field(&mut live.borrow_mut(), editing, a).ok_or("missing field output")?;
             assert_eq!(out.value, Value::Text(crate::proto::text(&expected, a)));
-            fill(row, &ui, "test.field", Some(&live), false, &mut measure);
-            let shown = text_node(w, &spec).unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str().to_owned();
+            fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
+            let shown = text_node(w, &spec).ok_or("missing text node")?.entity().try_cloned::<&Text>().ok_or("missing Text")?.s.as_str().to_owned();
             let refocused = Field::begin(spec.clone(), shown, 2.0);
             assert_eq!(refocused.draft.text, expected, "{kind} refocus before echo");
             assert!(commit(&refocused, a).is_none(), "blur already flushed these words");
-            blaze_data::pointer::set(&mut ui, "/props/value", Value::Text(crate::proto::text(&expected, a)), a).unwrap();
-            fill(row, &ui, "test.field", Some(&live), false, &mut measure);
+            blaze_data::pointer::set(&mut ui, "/props/value", Value::Text(crate::proto::text(&expected, a)), a).map_err(|e| e.to_string())?;
+            fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
             assert!(!live.borrow().pending_text.contains_key(&spec.node), "{kind} echo releases its pending binding");
         }
         let numeric = Spec { cell: "test.number".to_owned(), node: 123, k: Kind::Number, change: Some("number".to_owned()),
             submit: None, recommendation: None, min: 0.0, max: 3.0, step: 1.0 };
         let mut editing = Field::begin(numeric, "1".to_owned(), 3.0);
         editing.draft.text = "100".to_owned();
-        assert_eq!(retire_field(&mut live.borrow_mut(), editing, a).unwrap().value, blaze_data::value!(in a; 3));
+        assert_eq!(retire_field(&mut live.borrow_mut(), editing, a).ok_or("missing field output")?.value, blaze_data::value!(in a; 3));
         assert!(!live.borrow().pending_text.contains_key(&123), "a number commits its bounded value rather than retaining unparsed text");
+        Ok(())
     }
 
 }

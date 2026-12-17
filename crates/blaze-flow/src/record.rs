@@ -6,12 +6,14 @@ use core::alloc::Allocator;
 
 use crate::cert::{FlowCertError, FlowSafetyProof, certify_flow};
 use crate::flow::{Bound, Flow};
-use crate::loans::{BorrowFinding, LoanParts, TierOne, facts_with_inits, loan_parts, tier_one, tier_two};
+use crate::loans::{
+    BorrowFinding, LoanParts, TierOne, facts_with_inits, loan_parts_validated,
+    tier_one_with_squaring_steps, tier_two_validated,
+};
 use crate::moves::{MoveFinding, check_moves_planted, check_moves_with_inits, inits};
 
 /// Maximum word count of the dense TCB safety witness (`~2 MiB`) audited inline by [`check`].
-/// Covers every real Rust function body while keeping 20k-stmt synthetic bump-budget stress tests
-/// bounded; callers with a larger frame can invoke [`crate::cert::certify_flow`] directly.
+/// Callers with a larger frame can invoke [`crate::cert::certify_flow`] directly.
 const TCB_MAX_WITNESS_WORDS: usize = 262_144;
 
 fn within_tcb_witness_budget<A: Allocator>(flow: &Flow<A>) -> bool {
@@ -19,6 +21,8 @@ fn within_tcb_witness_budget<A: Allocator>(flow: &Flow<A>) -> bool {
     if n == 0 || flow.blocks.is_empty() {
         return false;
     }
+    // The verifier recomputes out call targets from the CFG. The inline budget
+    // excludes explicit out loans even though direct certification supports them.
     if flow.loans.iter().any(|l| l.kind == crate::flow::BorrowKind::Out) {
         return false;
     }
@@ -26,16 +30,16 @@ fn within_tcb_witness_budget<A: Allocator>(flow: &Flow<A>) -> bool {
     let Ok(num_origins) = usize::try_from(flow.origins) else { return false };
     let num_places = flow.places.len();
     let num_loans = flow.loans.len();
-    let lw_loc = num_locals.div_ceil(64);
-    let lw_plc = num_places.div_ceil(64);
-    let lw_loan = num_loans.div_ceil(64);
+    let lw_loc = crate::bits::words_for(num_locals);
+    let lw_plc = crate::bits::words_for(num_places);
+    let lw_loan = crate::bits::words_for(num_loans);
     let Some(base) = n.checked_mul(lw_plc.saturating_add(lw_loc.saturating_mul(2)).saturating_add(lw_loan.saturating_mul(2))) else {
         return false;
     };
     let Some(ol) = n.checked_mul(num_origins).and_then(|x| x.checked_mul(lw_loan)) else {
         return false;
     };
-    base.checked_add(ol).is_some_and(|total| total <= TCB_MAX_WITNESS_WORDS)
+    base.checked_add(ol).map_or(false, |total| total <= TCB_MAX_WITNESS_WORDS)
 }
 
 /// A planted bug for the simulations' controls; `None` everywhere but in a control.
@@ -58,14 +62,13 @@ pub enum Plant {
     OperandsAtEntry,
 }
 
-/// The proof that a body passed the move and borrow checks (and independent TCB certificate
-/// verification for every non-empty body within the dense witness bound): only [`check`] makes
-/// one, and the code builder takes it (rule 74).
+/// Proof that a body passed the move and borrow checks. [`check`] also verifies
+/// a TCB certificate for bodies eligible under the inline witness budget.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Checked {
     /// Which tier accepted: 1 or 2.
     tier: u8,
-    /// Proof minted by the independent zero-search TCB verifier (`cert::verify_safety_witness`).
+    /// Proof minted by the linear or dense TCB verifier.
     tcb_proof: Option<FlowSafetyProof>,
 }
 
@@ -117,6 +120,7 @@ pub fn check_planted<A: Allocator + Copy>(
     // full dataflow/Polonius/witness structures (100% sound per Rule 4; any violation or
     // non-trivial CFG falls through to full `moves` + `tier_one`/`tier_two` + `certify_flow`).
     if plant == Plant::None {
+        flow.validate()?;
         if let Some(tcb_proof) = crate::cert::try_certify_linear_flow(flow) {
             return Ok(Record {
                 moves: Vec::new_in(alloc),
@@ -139,11 +143,12 @@ pub fn check_planted<A: Allocator + Copy>(
         let facts = facts_with_inits(flow, st, plant, alloc)?;
         (moves, facts)
     };
-    let (borrows, tier) = match tier_one(flow, &facts, plant, alloc)? {
+    // Inits already validated these same immutable tables for both branches.
+    let (borrows, tier) = match tier_one_with_squaring_steps(flow, &facts, plant, alloc, &mut 0)? {
         TierOne::Accepted => (Vec::new_in(alloc), 1),
-        TierOne::Refused => (tier_two(flow, &facts, plant, alloc)?, 2),
+        TierOne::Refused => (tier_two_validated(flow, &facts, plant, alloc)?, 2),
     };
-    let loan_parts = loan_parts(flow, &facts, &borrows, alloc);
+    let loan_parts = loan_parts_validated(flow, &facts, &borrows, alloc);
     let mut cert_error = None;
     let proof = if moves.is_empty() && borrows.is_empty() {
         if plant == Plant::None && within_tcb_witness_budget(flow) {

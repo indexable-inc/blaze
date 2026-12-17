@@ -1,8 +1,8 @@
 //! Phased Flecs 4.2 system pipeline and deterministic conflict-free parallel batch scheduler
 //! (zero `<A: Allocator>`, 100% `using alloc: Alloc<'_>` + `#[blaze::linear]`).
 
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Arena, Bump, DropWith};
+use blaze_own::cap::{self, BTreeMap};
+use blaze_own::{Alloc, DropWith};
 
 use super::error::EcsError;
 use super::fetch::QueryFetch;
@@ -61,8 +61,8 @@ pub type SystemFn = for<'w> fn(&mut World<'w>, Alloc<'w>) -> Result<(), EcsError
 pub struct SystemDesc {
     pub name: &'static str,
     pub phase: Phase,
-    pub reads: CapVec<Id>,
-    pub writes: CapVec<Id>,
+    pub reads: cap::Vec<Id>,
+    pub writes: cap::Vec<Id>,
     pub step: SystemFn,
 }
 
@@ -70,7 +70,7 @@ impl SystemDesc {
     /// Construct a new system descriptor with zero allocations.
     #[inline]
     pub const fn new(name: &'static str, phase: Phase, step: SystemFn) -> Self {
-        Self { name, phase, reads: CapVec::new(), writes: CapVec::new(), step }
+        Self { name, phase, reads: cap::Vec::new(), writes: cap::Vec::new(), step }
     }
 
     /// Declare that this system reads `id`.
@@ -116,13 +116,26 @@ impl SystemDesc {
             && !other_w.iter().any(|w| self_r.contains(w))
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free all backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] SystemDesc { reads, writes });
+impl<C: crate::guarded::Release> DropWith<C> for SystemDesc {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { reads, writes, .. } = self;
+        cx.buffer(reads);
+        cx.buffer(writes);
+    }
+}
 
 /// One conflict-free batch of system indices (slice range into [`Batches::systems`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct Batch {
     pub start: usize,
     pub end: usize,
@@ -143,7 +156,7 @@ impl Batch {
 }
 
 /// Scheduled batches for a single [`Phase`] (slice range into [`Batches::batches`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct PhaseSchedule {
     pub phase: Phase,
     pub batch_start: usize,
@@ -162,9 +175,9 @@ impl PhaseSchedule {
 /// buffers (`phases`, `batches`, `systems`) with zero stored allocator bytes.
 #[blaze::linear]
 pub struct Batches {
-    pub phases: CapVec<PhaseSchedule>,
-    pub batches: CapVec<Batch>,
-    pub systems: CapVec<usize>,
+    pub phases: cap::Vec<PhaseSchedule>,
+    pub batches: cap::Vec<Batch>,
+    pub systems: cap::Vec<usize>,
 }
 
 impl Batches {
@@ -180,7 +193,12 @@ impl Batches {
         self.systems.as_slice().get(batch.start..batch.end).unwrap_or(&[])
     }
 
-    free_with_alloc!('_, "Free all backing buffers via the active `using alloc: Alloc<'_>` capability.");
+    /// Free all backing buffers via the active `using alloc: Alloc<'_>` capability.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 
     /// Consume without deallocating (for O(1) bulk-reclaimed bump arenas).
     #[inline]
@@ -193,20 +211,29 @@ impl Batches {
     }
 }
 
-drop_fields!(['a] Batches { phases, batches, systems });
+impl<C: crate::guarded::Release> DropWith<C> for Batches {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { phases, batches, systems, .. } = self;
+        cx.buffer(phases);
+        cx.buffer(batches);
+        cx.buffer(systems);
+    }
+}
 
 /// Phased Flecs 4.2 system pipeline with deterministic conflict-free batch partitioning.
 /// Zero stored allocator bytes.
 #[blaze::linear]
 pub struct Pipeline {
-    systems: CapVec<SystemDesc>,
+    systems: cap::Vec<SystemDesc>,
 }
 
 impl Pipeline {
     /// Create an empty pipeline with zero allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { systems: CapVec::new() }
+        Self { systems: cap::Vec::new() }
     }
 
     /// Number of registered systems.
@@ -258,10 +285,10 @@ impl Pipeline {
     /// Partition every [`Phase`] into deterministic, order-preserving, pairwise conflict-free
     /// parallel batches via `using alloc: Alloc<'_>`.
     pub fn batches(&self) -> Result<Batches, EcsError> using alloc: Alloc<'_> {
-        let mut phases = guard(CapVec::<PhaseSchedule>::new(), alloc);
-        let mut batches = guard(CapVec::<Batch>::new(), alloc);
-        let mut systems = guard(CapVec::<usize>::new(), alloc);
-        let mut assigned = guard(CapVec::<(usize, usize)>::new(), alloc);
+        let mut phases = guard(cap::Vec::<PhaseSchedule>::new(), alloc);
+        let mut batches = guard(cap::Vec::<Batch>::new(), alloc);
+        let mut systems = guard(cap::Vec::<usize>::new(), alloc);
+        let mut assigned = guard(cap::Vec::<(usize, usize)>::new(), alloc);
 
         self.build_batches_into(&mut phases.0, &mut batches.0, &mut systems.0, &mut assigned.0)?;
         Ok(Batches {
@@ -273,46 +300,62 @@ impl Pipeline {
 
     fn build_batches_into(
         &self,
-        phases: &mut CapVec<PhaseSchedule>,
-        batches: &mut CapVec<Batch>,
-        systems: &mut CapVec<usize>,
-        assigned: &mut CapVec<(usize, usize)>,
+        phases: &mut cap::Vec<PhaseSchedule>,
+        batches: &mut cap::Vec<Batch>,
+        systems: &mut cap::Vec<usize>,
+        assigned: &mut cap::Vec<(usize, usize)>,
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
         for phase in Phase::ALL {
             assigned.clear();
-            let mut batch_count = 0usize;
+            // Each ID tracks the first batch after its latest writer and
+            // after any access. Readers only wait for writers.
+            let mut barriers = guard(BTreeMap::<Id, (usize, usize)>::new(), alloc);
             for (sys_idx, sys) in self.systems.as_slice().iter().enumerate() {
                 if sys.phase != phase {
                     continue;
                 }
-                let mut earliest_allowed = 0usize;
-                for &(other_idx, other_batch) in assigned.as_slice() {
-                    if let Some(other) = self.systems.as_slice().get(other_idx)
-                        && !sys.access_disjoint(other)
-                        && other_batch + 1 > earliest_allowed
-                    {
-                        earliest_allowed = other_batch + 1;
+                let mut batch = 0usize;
+                for id in sys.reads.as_slice() {
+                    if let Some(&(after_write, _)) = barriers.0.get(id) {
+                        batch = batch.max(after_write);
                     }
                 }
-                if earliest_allowed >= batch_count {
-                    batch_count = earliest_allowed + 1;
+                for id in sys.writes.as_slice() {
+                    if let Some(&(_, after_access)) = barriers.0.get(id) {
+                        batch = batch.max(after_access);
+                    }
                 }
-                assigned.try_push((sys_idx, earliest_allowed)).map_err(|r| EcsError::Alloc(r.why))?;
+                // At most one new batch per registered system.
+                let next = batch + 1;
+                for &id in sys.reads.as_slice() {
+                    if let Some((_, after_access)) = barriers.0.get_mut(&id) {
+                        *after_access = (*after_access).max(next);
+                    } else {
+                        barriers.0.try_insert(id, (0, next)).map_err(|r| EcsError::Alloc(r.why))?;
+                    }
+                }
+                for &id in sys.writes.as_slice() {
+                    barriers.0.try_insert(id, (next, next)).map_err(|r| EcsError::Alloc(r.why))?;
+                }
+                assigned.try_push((batch, sys_idx)).map_err(|r| EcsError::Alloc(r.why))?;
             }
-            if batch_count > 0 {
+            if !assigned.is_empty() {
+                assigned.as_mut_slice().sort_unstable();
                 let batch_start = batches.len();
-                for b_idx in 0..batch_count {
-                    let sys_start = systems.len();
-                    for &(sys_idx, assigned_batch) in assigned.as_slice() {
-                        if assigned_batch == b_idx {
-                            systems.try_push(sys_idx).map_err(|r| EcsError::Alloc(r.why))?;
-                        }
+                let mut current = 0;
+                let mut start = systems.len();
+                for &(batch, sys_idx) in assigned.as_slice() {
+                    if batch != current {
+                        batches.try_push(Batch { start, end: systems.len() })
+                            .map_err(|r| EcsError::Alloc(r.why))?;
+                        current = batch;
+                        start = systems.len();
                     }
-                    batches
-                        .try_push(Batch { start: sys_start, end: systems.len() })
-                        .map_err(|r| EcsError::Alloc(r.why))?;
+                    systems.try_push(sys_idx).map_err(|r| EcsError::Alloc(r.why))?;
                 }
+                batches.try_push(Batch { start, end: systems.len() })
+                    .map_err(|r| EcsError::Alloc(r.why))?;
                 phases
                     .try_push(PhaseSchedule { phase, batch_start, batch_end: batches.len() })
                     .map_err(|r| EcsError::Alloc(r.why))?;
@@ -337,7 +380,19 @@ impl Pipeline {
         Ok(())
     }
 
-    free_with_alloc!('_, "Free all registered system descriptors via `using alloc: Alloc<'_>`.");
+    /// Free all registered system descriptors via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] Pipeline { systems: elements });
+impl<C: crate::guarded::Release> DropWith<C> for Pipeline {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { systems, .. } = self;
+        cx.elements(systems);
+    }
+}

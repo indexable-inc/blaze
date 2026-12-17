@@ -1,0 +1,152 @@
+{
+  "crate": "blaze-audit",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4193,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Harden SemVer precedence, checked version bounds, symlink-safe tree hashing, CT digest comparison, and advisory dedup",
+      "mechanism": "Switched admits/fix to SemVer 2.0.0 cmp_precedence (closing +build escape), enforced fail-closed Op::Less pre-release bounds and checked u64 arithmetic in bounds(), hardened tree::digest against multi-hop symlinks/.git/marker/UTF-8/NUL traversal, made yanked version parsing fail-closed, added constant-time ct_eq_digest, made PinRefused/LockSource matches exhaustive, and detected duplicate advisory IDs across active and withdrawn records.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/audit.rs",
+        "crates/blaze-audit/src/batteries.rs",
+        "crates/blaze-audit/src/fetch.rs",
+        "crates/blaze-audit/src/lib.rs",
+        "crates/blaze-audit/src/pins.rs",
+        "crates/blaze-audit/src/source.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs",
+        "crates/blaze-audit/src/version.rs",
+        "crates/blaze-audit/src/yanked.rs"
+      ]
+    },
+    {
+      "pr": 3975,
+      "lane": "H107",
+      "severity": "P1",
+      "summary": "Unify 40/64-hex Git commit & URL validation with blaze-manifest, validate advisory fetches before emitting effects, and eliminate finite-enum wildcards",
+      "mechanism": "Delegated pins::is_commit to blaze_manifest::lock::is_git_commit and URL checks to is_git_url across pins.rs, source.rs, and fetch.rs; validated advisory URL/rev and prevented repeated Fetch::start() before emitting Effect::Fetch, verified fetched commits match full requested OIDs, made Fetch::step state/event matching exhaustive without wildcards, and used UTF-8-safe formatting for pin summaries.",
+      "files": [
+        "crates/blaze-audit/src/fetch.rs",
+        "crates/blaze-audit/src/lib.rs",
+        "crates/blaze-audit/src/pins.rs",
+        "crates/blaze-audit/src/source.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
+    },
+    {
+      "pr": 4058,
+      "lane": "H177",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics on malformed advisories, dangling lock dependency IDs, extreme dates, and symlink paths",
+      "mechanism": "Checked advisory fence boundaries and counts in advisory.rs, reported dangling lock dependency IDs instead of panicking during graph traversal in audit.rs, removed narrowing casts and year overflow in date.rs, used direct TOML string encoding and checked collection access in pins.rs/policy.rs, and hardened symlink path/index validation in tree.rs while preserving valid colon filenames with regression tests in tests.rs.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/audit.rs",
+        "crates/blaze-audit/src/date.rs",
+        "crates/blaze-audit/src/pins.rs",
+        "crates/blaze-audit/src/policy.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
+    },
+    {
+      "pr": 4088,
+      "lane": "H226",
+      "severity": "P1",
+      "summary": "Bound tree paths and link resolution, validate registry names and recheck advisory pins at consumption",
+      "mechanism": "Count active link expansions separately from completed links and retain the 40-hop cap. Limit tree paths and link targets to 4096 bytes, resolved depth to 256 components and listing names to 128 MiB total. Bound database inputs, preserve sibling checkout paths, reuse blaze-fetch index name validation before driver callbacks and verify the supplied database digest against the current pins. Added regression cases for cycles, repeated links, path limits and stale database inputs.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/audit.rs",
+        "crates/blaze-audit/src/policy.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H358",
+      "severity": "P2",
+      "summary": "Remove three discarded conversion errors and 27 ignored formatting results across audit output and fixtures.",
+      "mechanism": "Decode ASCII date pairs directly and retain the rejected date text. Saturate file lengths into the existing TooBig refusal before hashing. Propagate report writer errors, append pin fields and test dependencies directly, and cover valid and malformed fixed-width dates.",
+      "files": [
+        "crates/blaze-audit/src/batteries.rs",
+        "crates/blaze-audit/src/date.rs",
+        "crates/blaze-audit/src/pins.rs",
+        "crates/blaze-audit/src/report.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H398",
+      "severity": "P2",
+      "summary": "Migrate production vectors and traversal queues to allocator capabilities.",
+      "mechanism": "Use guarded cap vectors in tree, source, database and policy readers. Make both reports and their nested findings linear with explicit teardown. Reuse the registry byte buffer, reachability mask and queue across visits. Propagate failures in pin updates, policy lists and advisory storage. Iterate borrowed vector slices explicitly. Adapt unit callers and exercise refused allocations.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/audit.rs",
+        "crates/blaze-audit/src/batteries.rs",
+        "crates/blaze-audit/src/lib.rs",
+        "crates/blaze-audit/src/pins.rs",
+        "crates/blaze-audit/src/policy.rs",
+        "crates/blaze-audit/src/report.rs",
+        "crates/blaze-audit/src/source.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H440",
+      "severity": "P2",
+      "summary": "Remove the audit tests’ Rust std dependency.",
+      "mechanism": "Use core::slice and explicit alloc imports. Keep alloc::alloc::Global for the concrete semver types consumed by version and yanked.",
+      "files": [
+        "crates/blaze-audit/src/lib.rs",
+        "crates/blaze-audit/src/tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H494",
+      "severity": "P2",
+      "summary": "Reject impossible version ranges and ambiguous or incomplete advisories.",
+      "mechanism": "Check range intersections with strict and prerelease bounds, advance exclusive fix endpoints with checked carry, reject duplicate paths, NULs, empty headings and withdrawals before publication. Read function entries directly. Test malformed TOML, index JSON, dates, IDs, overflow, metadata, duplicate IDs and large tables.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/version.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean #![no_std] (outside tests) #![forbid(unsafe_code)] dependency-audit, advisory, yanked-check, and tree-pinning crate over blaze-fetch::Digest; clean after H46 (#3912), H78 (#3936), H107 (#3975), and H177 (#4058)."
+  },
+  "conclusions": [
+    "SemVer 2.0.0 precedence, pre-release Op::Less bounds, symlink-safe tree hashing, fail-closed yanked parsing, exhaustive pin/source enums, and duplicate-advisory detection are hardened by construction (#3912).",
+    "Cross-crate digest and Git OID seams verified (#3936, #3975): lib.rs consumes blaze_fetch::Digest with ct_eq_digest, and pins/source/fetch share blaze_manifest::lock::{is_git_commit, is_git_oid, is_git_url} for consistent 40-hex SHA-1 and 64-hex SHA-256 handling.",
+    "Preserves #![forbid(unsafe_code)] and #![no_std] outside tests (#3936, #3975).",
+    "Wave-4 panic-free untrusted-input sweep (#4058, H177) closed remaining advisory/date/pin/policy/tree/graph-traversal panic and overflow paths with zero open P0/P1 issues.",
+    "H226 static review only. This sans-IO crate receives bytes and digests. Filesystem traversal, no-follow opens, root containment, cache placement and using the same snapshot across verification and parsing remain driver obligations. No compilation or runtime tests were run.",
+    "H253 static review only. Checked fetch digests and tree listings, lock packages and Git helpers, semver, TOML, data, JSON, TAB, allocator, battery registry, hex and simulation APIs. Ordered graph traversal, pin and yanked checks, advisory refusals, tree diagnostics and report ties independently of input order. Replaced three is_multiple_of and three is_none_or calls and saturated calendar arithmetic at 9999-12-31. No compilation or runtime tests were run.",
+    "H291 static Stage-0 review. Scanned all 14 source files including advisory, date, source, tree and test paths. No additional Stage-0 replacements after the H253 divisibility and optional-value changes (#4125). No C string literal was present. No compilation or tests ran.",
+    "H329 static six-rule review after #4162. Replaced five unreachable paths with explicit serialization diagnostics or a conservative empty semver interval. Removed registry indexing and input-sized reservations without changing report order. No remaining direct production panic sites found. No builds or tests ran.",
+    "H341 static review. Advisory, battery and report text lists now share one builder that collects directly into the allocator-owning Vec required by blaze_data::Value::List. No temporary cap::Vec is needed. Production already had zero as casts. No compilation or tests ran.",
+    "H358 static review of 14 source files after #4193. Zero allow attributes, discarded map_err causes, ignored formatting results, macro_rules definitions or legacy vector names. No production as casts, unwrap/expect calls or unchecked indexing found. Public signatures unchanged. No external tests directory. No compilation or tests ran.",
+    "H398 static review. Workspace searches found no external blaze-audit callers or integration tests. Public parsers, pin updates, source checks and audits now take allocation capabilities where needed. The index callback fills a caller-owned buffer. Ordinary vectors remain in test fixtures. No direct bootstrap compilation reference was found. No builds or tests ran.",
+    "H440 static review. Library and tests use no_std. No Rust std references, unsafe code, numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found. Battery tests already import their alloc types and macros.",
+    "H494 static review. The advisory index remains sorted by package and ID. Existing blaze_own::String constructors serve data values, TOML output and a checksum fixture. No builds or tests ran."
+  ]
+}

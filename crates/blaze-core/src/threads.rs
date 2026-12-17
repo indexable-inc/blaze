@@ -70,11 +70,11 @@ pub mod inline;
 pub mod lanes;
 /// How the kqueue driver's file threads open the file of an effect a kept descriptor serves.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "mmap of a kept descriptor, under Effect::Map's contract")]
+#[expect(unsafe_code, reason = "mmap of a kept descriptor, under Effect::Map's contract")]
 pub mod opening;
 /// A thread's QoS class on macOS, and the guard that holds a stretch of work at one.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "pthread_get_qos_class_np and pthread_set_qos_class_self_np of the calling thread")]
+#[expect(unsafe_code, reason = "pthread_get_qos_class_np and pthread_set_qos_class_self_np of the calling thread")]
 pub mod qos;
 
 pub(crate) mod tagged {
@@ -106,7 +106,15 @@ pub(crate) mod tagged {
             // alloc: none, address space reserved.
             let slab = match Slab::new(MOST, MemTag::Io) {
                 Ok(it) => it,
-                Err(error) => panic!("{error}"),
+                Err(error) => {
+                    // This infallible table has the same allocation contract as its Map.
+                    // Keep the OS cause even when the requested layout itself overflowed.
+                    use std::{alloc::{Layout, handle_alloc_error}, io::Write as _};
+                    let _ = writeln!(std::io::stderr(), "reserving driver tags: {error}");
+                    let count = usize::try_from(MOST).unwrap_or(usize::MAX);
+                    let layout = Layout::array::<Entry<T>>(count).unwrap_or_else(|_| Layout::new::<Entry<T>>());
+                    handle_alloc_error(layout)
+                }
             };
             // alloc: once per driver, the room of the tags in flight at once.
             let by_tag = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: Some(reserve) });
@@ -162,7 +170,7 @@ pub(crate) mod tagged {
             self.slab.iter().map(|(id, it)| (id, it.tag, &it.value))
         }
 
-        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        #[cfg(target_os = "macos")]
         pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (Id<T>, Tag, &mut T)> {
             self.slab.iter_mut().map(|(id, it)| (id, it.tag, &mut it.value))
         }
@@ -210,7 +218,7 @@ pub(crate) mod tagged {
                             "seed {seed} step {step}"
                         ),
                         _ if !ids.is_empty() => {
-                            let id = ids[rng.below(ids.len() as u64) as usize];
+                            let id = ids[rng.index(ids.len())];
                             let live = tagged.by_id(id).map(|(tag, &value)| (tag, value));
                             if let Some((tag, value)) = live {
                                 assert_eq!(
@@ -253,8 +261,9 @@ pub(crate) mod tagged {
     }
 }
 
-#[cfg_attr(not(unix), allow(unused_imports))]
-use tagged::{Id, Tagged};
+#[cfg(unix)]
+use tagged::Id;
+use tagged::Tagged;
 
 fn lock<T>(mutex: &Lock<T>) -> LockGuard<'_, T> {
     mutex.lock()
@@ -346,6 +355,9 @@ enum Told {
     /// What the watch `watch` heard, or its end.
     #[cfg(target_os = "linux")]
     Watch { watch: Id<Watching>, completion: Completion },
+    /// A successful flush depends on delivery of the preceding watch batches.
+    #[cfg(target_os = "linux")]
+    Flushed { watch: Id<Watching>, tag: Tag },
     /// How the watch `watch` started: in place, or failed. Told before anything it hears.
     #[cfg(target_os = "linux")]
     Started { watch: Id<Watching>, started: io::Result<()> },
@@ -403,7 +415,7 @@ impl Shared {
     /// Runs `f`, which makes what a completion carries: counted apart in the
     /// allocation-budget tests.
     #[inline]
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(unix)]
     fn payload<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(test)]
         {
@@ -427,7 +439,7 @@ pub struct Threads {
     ready: Vec<Completion>,
     /// How many of `ready` end an effect in flight.
     ready_ends: usize,
-    workers: Vec<JoinHandle<()>>,
+    workers: io::Result<Vec<JoinHandle<()>>>,
     /// By ticks since `start`.
     timers: Wheel<Tag>,
     watches: Tagged<Watching>,
@@ -462,7 +474,7 @@ pub struct Threads {
     listens: Tagged<Listening>,
     /// Each connection's [`crate::Conn`] is its handle's bits.
     #[cfg(unix)]
-    conns: Slab<Connection>,
+    conns: Result<Slab<Connection>, blaze_mem::MemError>,
     /// The file locks of [`Effect::Lock`], each taken as it is asked for.
     locks: crate::locks::Locks,
     /// The datagrams, the standard streams, the clock and randomness ([`crate::host`]).
@@ -502,21 +514,11 @@ impl Threads {
         });
         // alloc: once per driver, shared with each spawn's errand.
         let spawn_dirs: Arc<Path> = Arc::from(shared.root.as_path());
-        let workers = (0..threads.max(1))
-            .map(|n| {
-                let shared = Arc::clone(&shared); // clone: once per worker, the state it shares.
-                std::thread::Builder::new()
-                    // alloc: once per worker, its name.
-                    .name(format!("blaze-io-{n}"))
-                    .spawn(move || work_on(&shared))
-                    .expect("starting an IO thread")
-            })
-            // alloc: once per driver.
-            .collect();
         // clone: a count of the state the host's threads tell through; alloc: once per driver.
         #[cfg(unix)]
         let host = crate::host::Host::new(Arc::new(HostSink(Arc::clone(&shared))));
-        Threads {
+        // Construct the queue owner before starting workers.
+        let mut driver = Threads {
             start: Instant::now(),
             boot: crate::boot::system(),
             shared,
@@ -525,7 +527,7 @@ impl Threads {
             // alloc: once per driver.
             ready: Vec::with_capacity(RESERVE),
             ready_ends: 0,
-            workers,
+            workers: Ok(Vec::new()),
             timers: Wheel::new(),
             watches: Tagged::new(RESERVE),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -551,12 +553,31 @@ impl Threads {
             listens: Tagged::new(RESERVE),
             #[cfg(unix)]
             // alloc: none, address space reserved.
-            conns: match Slab::new(CONNECTIONS, MemTag::Io) {
-                Ok(it) => it,
-                Err(error) => panic!("{error}"),
-            },
+            conns: Slab::new(CONNECTIONS, MemTag::Io),
             in_flight: 0,
+        };
+        // Grow only as workers start. On failure, release any workers already
+        // waiting and report the cause on file requests through the driver.
+        let Ok(workers) = &mut driver.workers else { return driver };
+        for n in 0..threads.max(1) {
+            let worker = Arc::clone(&driver.shared); // clone: once per worker
+            match std::thread::Builder::new()
+                // alloc: once per worker, its name.
+                .name(format!("blaze-io-{n}"))
+                .spawn(move || work_on(&worker))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(error) => {
+                    driver.shared.files.close();
+                    for worker in workers.drain(..) {
+                        _ = worker.join();
+                    }
+                    driver.workers = Err(error);
+                    break;
+                }
+            }
         }
+        driver
     }
 
     /// How many files the threads opened for reads into memory, and closed.
@@ -634,27 +655,39 @@ impl Threads {
         match told {
             Told::Done(completion) => self.end(completion),
             #[cfg(target_os = "macos")]
-            Told::Heard(completion) => match completion.done {
-                Done::Flushed => self.end(completion),
-                // A watch's batches are all taken in before it is stopped (`retire`).
-                _ => self.ready.push(completion),
-            },
+            Told::Heard(completion) => {
+                if matches!(completion.done, Done::Flushed) {
+                    self.end(completion);
+                } else {
+                    // A watch's batches are all taken in before it is stopped (`retire`).
+                    self.ready.push(completion);
+                }
+            }
             #[cfg(target_os = "linux")]
             Told::Started { watch, started } => self.started(watch, started),
+            #[cfg(target_os = "linux")]
+            Told::Flushed { watch, tag } => {
+                let done = if self.watches.by_id(watch).is_some() {
+                    Done::Flushed
+                } else {
+                    // The replaced watch's batches were discarded too.
+                    Done::Failed(IoError("the watch was replaced before the flush".into()))
+                };
+                self.end(Completion { tag, done });
+            }
             #[cfg(target_os = "linux")]
             Told::Watch { watch, completion } => {
                 // A watch replaced by another of its tag tells nothing more.
                 if self.watches.by_id(watch).is_none() {
                     return;
                 }
-                match completion.done {
-                    Done::Changed { .. } | Done::Journaled(_) => self.ready.push(completion),
-                    _ => {
-                        if let Some((_, watching)) = self.watches.remove_id(watch) {
-                            self.keep(watching.control);
-                        }
-                        self.end(completion);
+                if matches!(completion.done, Done::Changed { .. } | Done::Journaled(_)) {
+                    self.ready.push(completion);
+                } else {
+                    if let Some((_, watching)) = self.watches.remove_id(watch) {
+                        self.keep(watching.control);
                     }
+                    self.end(completion);
                 }
             }
             #[cfg(unix)]
@@ -664,15 +697,26 @@ impl Threads {
             }
             #[cfg(unix)]
             Told::Connected { tag, socket } => {
-                let conn = self.connection(socket);
-                self.end(Completion { tag, done: Done::Connected { conn } });
+                let done = match self.connection(socket) {
+                    Ok(conn) => Done::Connected { conn },
+                    Err(error) => Done::Failed(error),
+                };
+                self.end(Completion { tag, done });
             }
             #[cfg(unix)]
             Told::Accepted { listen, tag, socket } => {
                 // Of a listen replaced by another of its tag: closed as it is dropped.
                 if self.listens.by_id(listen).is_some() {
-                    let conn = self.connection(socket);
-                    self.ready.push(Completion { tag, done: Done::Accepted { conn } });
+                    match self.connection(socket) {
+                        Ok(conn) => self.ready.push(Completion { tag, done: Done::Accepted { conn } }),
+                        Err(error) => {
+                            // Failure ends the listen. Ignore its later worker completion.
+                            if let Some((_, listening)) = self.listens.remove_id(listen) {
+                                listening.stop();
+                                self.end(Completion { tag, done: Done::Failed(error) });
+                            }
+                        }
+                    }
                 }
             }
             #[cfg(unix)]
@@ -685,16 +729,19 @@ impl Threads {
     }
 
     #[cfg(unix)]
-    fn connection(&mut self, socket: crate::net::Socket) -> crate::Conn {
+    fn connection(&mut self, socket: crate::net::Socket) -> Result<crate::Conn, IoError> {
         // alloc: once per connection, shared with the errands that read and write it.
         let socket = Arc::new(socket);
-        crate::Conn(self.conns.insert(Connection { socket }).to_bits())
+        let conns = self.conns.as_mut().map_err(|error| IoError(error.to_string()))?;
+        let id = conns.try_insert(Connection { socket }).map_err(|error| IoError(error.to_string()))?;
+        Ok(crate::Conn(id.to_bits()))
     }
 
     #[cfg(unix)]
     fn socket(&self, conn: crate::Conn) -> Option<Arc<crate::net::Socket>> {
         // clone: the connection's socket, for the errand that reads or writes it.
-        self.conns.get(blaze_mem::Handle::from_bits(conn.0)).map(|it| Arc::clone(&it.socket))
+        let Ok(conns) = &self.conns else { return None };
+        conns.get(blaze_mem::Handle::from_bits(conn.0)).map(|it| Arc::clone(&it.socket))
     }
 
     #[cfg(unix)]
@@ -723,6 +770,34 @@ impl Threads {
         since: Option<crate::Cursor>,
         tag: Tag,
     ) -> io::Result<()> {
+        let starts = self.starting.len();
+        if let Some(old) = self.watches.remove(tag) {
+            old.control.stop();
+            self.in_flight -= 1;
+            // Even a failed start is ignored once its generation is replaced.
+            // Take its pending flushes now, under the same lock as the worker.
+            old.control.unanswered(|flush| {
+                let done = Done::Failed(IoError("the watch was replaced before the flush".into()));
+                self.end(Completion { tag: flush, done });
+            });
+            self.starting.retain(|it| it.tag != tag);
+        }
+        let replaced_start = self.starting.len() != starts;
+        let result = self.start_watch(dir, since, tag);
+        if replaced_start {
+            // Check looks against the new watch set, even if setup failed.
+            self.release_held();
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_watch(
+        &mut self,
+        dir: crate::DirName,
+        since: Option<crate::Cursor>,
+        tag: Tag,
+    ) -> io::Result<()> {
         // The inotify walk names each folder under a named one; bstd asks no journal on Linux
         // (it keeps none), so the root is refused by name ([`crate::journal::root_not_journaled`]'s rule).
         let crate::DirName::Named(dir) = dir else {
@@ -731,12 +806,6 @@ impl Threads {
                 "a journal of the driver's root: the threads driver journals named directories only on Linux",
             ));
         };
-        if let Some(old) = self.watches.remove(tag) {
-            old.control.stop();
-            self.in_flight -= 1;
-            // Its errand's word of its start names a watch no longer kept, and is dropped.
-            self.starting.retain(|it| it.tag != tag);
-        }
         let control = match self.spare.pop() {
             Some(control) => control,
             None => linux::Control::new()?,
@@ -812,6 +881,11 @@ impl Threads {
                 self.end(Completion { tag, done: Done::Failed(why) });
             }
         }
+        self.release_held();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_held(&mut self) {
         if self.held.is_empty() {
             return;
         }
@@ -843,7 +917,8 @@ impl Threads {
             None => crate::fsevents::Watch::new(Sink(Arc::clone(&self.shared)), &self.shared.root)?,
         };
         let (id, _) = self.watches.insert(tag, Watching(watch));
-        let (_, Watching(watch)) = self.watches.by_id_mut(id).expect("inserted above");
+        let (_, Watching(watch)) = self.watches.by_id_mut(id)
+            .ok_or_else(|| io::Error::other("new watch missing from driver"))?;
         let mut first = None;
         let started = match since {
             None => watch.start(&self.shared.root, dir, tag),
@@ -861,7 +936,7 @@ impl Threads {
                 Ok(())
             }
             Err(error) => {
-                let (_, Watching(watch)) = self.watches.remove_id(id).expect("inserted above");
+                let Some((_, Watching(watch))) = self.watches.remove_id(id) else { return Err(error) };
                 if self.spare.len() < SPARE {
                     self.spare.push(watch);
                 }
@@ -893,7 +968,7 @@ impl Threads {
             true => self.end(Completion { tag, done: Done::Unwatched }),
             false => self.in_flight -= 1,
         }
-        let Watching(watch) = self.watches.remove(tag).expect("looked up above");
+        let Some(Watching(watch)) = self.watches.remove(tag) else { return };
         if self.spare.len() < SPARE {
             self.spare.push(watch);
         }
@@ -975,12 +1050,11 @@ impl Threads {
 
     #[cfg(unix)]
     fn listen(&mut self, at: &crate::Address, options: &crate::sockopt::Tcp, tag: Tag) -> io::Result<()> {
-        use std::os::fd::{AsRawFd as _, OwnedFd};
+        use std::os::fd::AsFd as _;
         let listener = crate::net::listen(&self.shared.root, at, options)?;
-        let (read_end, write_end) = std::io::pipe()?;
-        let (read_end, write_end) = (OwnedFd::from(read_end), OwnedFd::from(write_end));
-        crate::net::set_cloexec(read_end.as_raw_fd())?;
-        crate::net::set_cloexec(write_end.as_raw_fd())?;
+        let (read_end, write_end) = crate::raw::pipe()?;
+        // Repeated unlisten requests must never block the driver on a full stop pipe.
+        crate::raw::set_nonblocking(write_end.as_fd())?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr();
         let (listen, old) = self.listens.insert(tag, Listening { stop: write_end, local });
@@ -996,6 +1070,10 @@ impl Threads {
 
 impl Drop for Threads {
     fn drop(&mut self) {
+        // Processing a late Started while stopping watches must not resubmit
+        // looks into the closed file queue. Their caller has gone away.
+        #[cfg(target_os = "linux")]
+        self.held.clear();
         self.shared.files.close();
         #[cfg(target_os = "linux")]
         for (_, _, watching) in self.watches.iter() {
@@ -1017,7 +1095,7 @@ impl Drop for Threads {
             for (_, _, life) in self.spawns.iter() {
                 life.kill();
             }
-            for (_, connection) in self.conns.iter() {
+            for (_, connection) in self.conns.iter().flat_map(|conns| conns.iter()) {
                 _ = connection.socket.shutdown();
             }
             // What a watch or a listen holds (a socket's file, a watched tree) is let go of
@@ -1032,8 +1110,10 @@ impl Drop for Threads {
             self.shared.errand.notify_all();
         }
         self.shared.done.close();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        if let Ok(workers) = &mut self.workers {
+            for worker in workers.drain(..) {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -1110,6 +1190,8 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
         Effect::Write { file, .. }
         | Effect::WriteUnsynced { file, .. }
         | Effect::Truncate { file, .. }
+        | Effect::TruncateExisting { file, .. }
+        | Effect::SyncExisting { file, .. }
         | Effect::Allocate { file, .. }
         | Effect::Remove { file, .. }
         | Effect::Prewarm { file, .. } => [Some(file.share()), None],
@@ -1121,182 +1203,12 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
         Effect::Clone { to, .. } | Effect::CopyData { to, .. } | Effect::Link { to, .. } => {
             [Some(to.share()), None]
         }
-        _ => [None, None],
-    }
-}
-
-/// The most parts of one run read by one `preadv`: 1 KiB of `iovec`s on the stack, far below
-/// `IOV_MAX` (1024 on Linux and macOS). A longer run is more calls of this many.
-pub(crate) const RUN_MOST: usize = 64;
-
-/// The parts of an [`Effect::ReadMany`] read through `kept`'s descriptors, each part's `got`
-/// set: a run of parts of one file, each at where the last ended, is one `preadv` on Unix. A
-/// part fails alone: its span refused, its file missing, or the call of its run failed.
-fn read_many(root: &Path, kept: &Descriptors, parts: &mut [crate::ReadPart], cache: crate::Cache) {
-    let mut first = 0;
-    while first < parts.len() {
-        let mut end = first + 1;
-        let mut next = parts[first].at + u64::from(parts[first].into.len);
-        while end < parts.len()
-            && end - first < RUN_MOST
-            && parts[end].file == parts[first].file
-            && parts[end].at == next
-        {
-            next += u64::from(parts[end].into.len);
-            end += 1;
-        }
-        read_run(root, kept, &mut parts[first..end], cache);
-        first = end;
-    }
-}
-
-/// One run of parts of one file, adjacent in it, read: its spans resolved (one refused fails
-/// alone and splits the run), its file's kept descriptor taken once, and each stretch of
-/// resolved spans read by one call.
-fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache: crate::Cache) {
-    use crate::{Got, ReadPart};
-    let file = run[0].file.share(); // clone: a refcount
-    let opened = match kept.file(root, &file, cache) {
-        Ok(opened) => opened,
-        Err(error) => {
-            for part in run.iter_mut() {
-                part.got = Got::Failed(part_error(part, &error));
-            }
-            return;
-        }
-    };
-    let mut resolved = [None; RUN_MOST];
-    for (slot, part) in resolved.iter_mut().zip(run.iter_mut()) {
-        match crate::spans::resolve(&part.into, &part.file, part.at, cache, "a batched read into memory of") {
-            Ok(span) => *slot = Some(span),
-            Err(why) => part.got = Got::Failed(why),
-        }
-    }
-    // Each stretch of parts whose spans resolved, read by one call.
-    let mut first = 0;
-    while first < run.len() {
-        if resolved[first].is_none() {
-            first += 1;
-            continue;
-        }
-        let mut end = first;
-        let mut spans = [None; RUN_MOST];
-        while end < run.len() && let Some(span) = resolved[end] {
-            spans[end - first] = Some(span);
-            end += 1;
-        }
-        let stretch: &mut [ReadPart] = &mut run[first..end];
-        let read = read_stretch(&opened, stretch, &spans[..end - first], cache);
-        match read {
-            Ok(mut left) => {
-                for part in stretch.iter_mut() {
-                    let got = left.min(part.into.len as usize);
-                    part.got = Got::Read(u32::try_from(got).expect("at most a span's u32 length"));
-                    left -= got;
-                }
-            }
-            Err(error) => {
-                for part in stretch.iter_mut() {
-                    part.got = Got::Failed(part_error(part, &error));
-                }
-            }
-        }
-        first = end;
-    }
-}
-
-/// The parts of a stretch read into their spans, adjacent in the file from its first part's
-/// offset: one `preadv` on Unix (more where it is cut short before the end); how many bytes in
-/// all, fewer only at the file's end.
-#[cfg(unix)]
-fn read_stretch(
-    opened: &std::fs::File,
-    stretch: &[crate::ReadPart],
-    spans: &[Option<crate::spans::Resolved>],
-    cache: crate::Cache,
-) -> io::Result<usize> {
-    let spans = spans.iter().map(|span| span.expect("a stretch is of resolved spans"));
-    crate::spans::read_run(opened, stretch[0].at, spans, cache)
-}
-
-/// Windows and WASI have no `preadv` blaze calls: each part is one read of the kept descriptor.
-#[cfg(not(unix))]
-fn read_stretch(
-    opened: &std::fs::File,
-    stretch: &[crate::ReadPart],
-    spans: &[Option<crate::spans::Resolved>],
-    cache: crate::Cache,
-) -> io::Result<usize> {
-    let mut read = 0;
-    for (part, span) in stretch.iter().zip(spans) {
-        let span = span.expect("a stretch is of resolved spans");
-        let got = span.with_mut(|bytes| fs::read_into(opened, bytes, part.at, cache))?;
-        read += got;
-        if got < span.len() {
-            break;
-        }
-    }
-    Ok(read)
-}
-
-/// `error` of `part`, naming its file and offset.
-fn part_error(part: &crate::ReadPart, error: &io::Error) -> IoError {
-    // alloc: an error path.
-    IoError(format!("{} at {} ({} bytes): {error}", part.file, part.at, part.into.len))
-}
-
-fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done> {
-    match effect {
         Effect::ReadAll { .. }
         | Effect::ReadLink { .. }
         | Effect::Read { .. }
         | Effect::ReadInto { .. }
-        | Effect::ReadMany { .. } => run_kept_read(root, kept, effect),
-
-        Effect::WriteFrom { .. }
-        | Effect::Append { .. }
-        | Effect::Sync { .. }
-        | Effect::SyncDir { .. }
-        | Effect::Barrier { .. }
-        | Effect::WriteBack { .. }
-        | Effect::Truncate { .. }
-        | Effect::Allocate { .. }
-        | Effect::Discard { .. }
-        | Effect::Write { .. }
-        | Effect::WriteUnsynced { .. }
-        | Effect::WriteAt { .. }
-        | Effect::WriteMany { .. } => run_kept_write(root, effect),
-
-        Effect::Rename { .. }
-        | Effect::RenameUnsynced { .. }
-        | Effect::Swap { .. }
-        | Effect::Mode { .. }
-        | Effect::Seal { .. }
-        | Effect::Private { .. }
-        | Effect::Times { .. }
-        | Effect::Clone { .. }
-        | Effect::CopyData { .. }
-        | Effect::Prewarm { .. }
-        | Effect::ReadAdvise { .. }
-        | Effect::Link { .. }
-        | Effect::Stat { .. }
-        | Effect::Lstat { .. } => run_kept_meta(root, effect),
-
-        Effect::Stamp { .. }
-        | Effect::Entries { .. }
-        | Effect::List { .. }
-        | Effect::Remove { .. }
-        | Effect::MakeDir { .. }
-        | Effect::RemoveDir { .. }
-        | Effect::Ancestors { .. }
-        | Effect::Above { .. }
-        | Effect::Map { .. }
-        | Effect::MapWrite { .. } => run_kept_dir_map(root, effect),
-
-        Effect::Lock { .. } | Effect::Unlock { .. } => {
-            Err(io::Error::other("file locks are kept by the driver, which takes each as it is asked for"))
-        }
-        Effect::Timer { .. }
+        | Effect::ReadMany { .. }
+        | Effect::Timer { .. }
         | Effect::Watch { .. }
         | Effect::Journal { .. }
         | Effect::Unwatch { .. }
@@ -1319,15 +1231,181 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::WriteOut { .. }
         | Effect::Now { .. }
         | Effect::Random { .. }
-        | Effect::Roots { .. } => Err(io::Error::other(
-            "timers, watches, processes, sockets, the standard streams, the clock and \
-             randomness are kept by the driver",
-        )),
+        | Effect::Roots { .. }
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. }
+        | Effect::WriteFrom { .. }
+        | Effect::Append { .. }
+        | Effect::Sync { .. }
+        | Effect::SyncDir { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. }
+        | Effect::Discard { .. }
+        | Effect::WriteAt { .. }
+        | Effect::WriteMany { .. }
+        | Effect::Mode { .. }
+        | Effect::Seal { .. }
+        | Effect::Private { .. }
+        | Effect::Times { .. }
+        | Effect::ReadAdvise { .. }
+        | Effect::Stat { .. }
+        | Effect::Lstat { .. }
+        | Effect::Stamp { .. }
+        | Effect::Entries { .. }
+        | Effect::List { .. }
+        | Effect::MakeDir { .. }
+        | Effect::Ancestors { .. }
+        | Effect::Above { .. }
+        | Effect::Map { .. }
+        | Effect::MapWrite { .. } => [None, None],
     }
 }
 
-#[inline(never)]
-fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done> {
+/// The most parts of one run read by one `preadv`: 1 KiB of `iovec`s on the stack, far below
+/// `IOV_MAX` (1024 on Linux and macOS). A longer run is more calls of this many.
+pub(crate) const RUN_MOST: usize = 64;
+
+fn require_valid_span(valid: bool) -> io::Result<()> {
+    if valid {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "file span exceeds i64::MAX"))
+    }
+}
+
+fn valid_part(part: &crate::ReadPart) -> bool {
+    usize::try_from(part.into.len).is_ok_and(|len| crate::valid_positional_span(part.at, len))
+}
+
+/// The parts of an [`Effect::ReadMany`] read through `kept`'s descriptors, each part's `got`
+/// set: a run of parts of one file, each at where the last ended, is one `preadv` on Unix. A
+/// part fails alone: its span refused, its file missing, or the call of its run failed.
+fn read_many(root: &Path, kept: &Descriptors, parts: &mut [crate::ReadPart], cache: crate::Cache) {
+    let mut rest = parts;
+    while let Some((part, tail)) = rest.split_first() {
+        if let Err(error) = require_valid_span(valid_part(part)) {
+            let Some((part, tail)) = rest.split_first_mut() else { break };
+            part.got = crate::Got::Failed(part_error(part, &error));
+            rest = tail;
+            continue;
+        }
+        let mut count = 1;
+        let mut next = part.at + u64::from(part.into.len);
+        for other in tail.iter().take(RUN_MOST - 1) {
+            if other.file != part.file || other.at != next || !valid_part(other) {
+                break;
+            }
+            next += u64::from(other.into.len);
+            count += 1;
+        }
+        let (run, remaining) = rest.split_at_mut(count);
+        read_run(root, kept, run, cache);
+        rest = remaining;
+    }
+}
+
+/// One run of parts of one file, adjacent in it, read: its spans resolved (one refused fails
+/// alone and splits the run), its file's kept descriptor taken once, and each stretch of
+/// resolved spans read by one call.
+fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache: crate::Cache) {
+    use crate::{Got, ReadPart};
+    let Some(first) = run.first() else { return };
+    let file = first.file.share(); // clone: a refcount
+    let opened = match kept.file(root, &file, cache) {
+        Ok(opened) => opened,
+        Err(error) => {
+            for part in run.iter_mut() {
+                part.got = Got::Failed(part_error(part, &error));
+            }
+            return;
+        }
+    };
+    let mut resolved = [None; RUN_MOST];
+    for (slot, part) in resolved.iter_mut().zip(run.iter_mut()) {
+        match crate::spans::resolve(&part.into, &part.file, part.at, cache, "a batched read into memory of") {
+            Ok(span) => *slot = Some(span),
+            Err(why) => part.got = Got::Failed(why),
+        }
+    }
+    // Each stretch of parts whose spans resolved, read by one call.
+    let mut rest: &mut [ReadPart] = run;
+    let mut entries = resolved.iter().take(rest.len()).peekable();
+    while let Some(entry) = entries.next() {
+        let Some(head) = *entry else {
+            let Some((_, tail)) = rest.split_first_mut() else { break };
+            rest = tail;
+            continue;
+        };
+        let mut spans = [head; RUN_MOST];
+        let mut count = 1;
+        for slot in spans.iter_mut().skip(1) {
+            let Some(Some(span)) = entries.peek().copied() else { break };
+            *slot = *span;
+            let _ = entries.next();
+            count += 1;
+        }
+        // The iterator covers exactly one entry per remaining part.
+        let (stretch, remaining) = rest.split_at_mut(count);
+        let (spans, _) = spans.split_at(count);
+        let read = read_stretch(&opened, stretch, spans, cache);
+        match read {
+            Ok(mut left) => {
+                for (part, span) in stretch.iter_mut().zip(spans) {
+                    let got = u32::try_from(left).unwrap_or(u32::MAX).min(part.into.len);
+                    part.got = Got::Read(got);
+                    left = left.saturating_sub(span.len());
+                }
+            }
+            Err(error) => {
+                for part in stretch.iter_mut() {
+                    part.got = Got::Failed(part_error(part, &error));
+                }
+            }
+        }
+        rest = remaining;
+    }
+}
+
+/// The parts of a stretch read into their spans, adjacent in the file from its first part's
+/// offset: one `preadv` on Unix (more where it is cut short before the end); how many bytes in
+/// all, fewer only at the file's end.
+#[cfg(unix)]
+fn read_stretch(
+    opened: &std::fs::File,
+    stretch: &[crate::ReadPart],
+    spans: &[crate::spans::Resolved],
+    cache: crate::Cache,
+) -> io::Result<usize> {
+    let Some(first) = stretch.first() else { return Ok(0) };
+    crate::spans::read_run(opened, first.at, spans.iter().copied(), cache)
+}
+
+/// Windows and WASI have no `preadv` blaze calls: each part is one read of the kept descriptor.
+#[cfg(not(unix))]
+fn read_stretch(
+    opened: &std::fs::File,
+    stretch: &[crate::ReadPart],
+    spans: &[crate::spans::Resolved],
+    cache: crate::Cache,
+) -> io::Result<usize> {
+    let mut read = 0usize;
+    for (part, &span) in stretch.iter().zip(spans) {
+        let got = span.with_mut(|bytes| fs::read_into(opened, bytes, part.at, cache))?;
+        read = read.checked_add(got).ok_or_else(|| io::Error::other("batched read length overflow"))?;
+        if got < span.len() {
+            break;
+        }
+    }
+    Ok(read)
+}
+
+/// `error` of `part`, naming its file and offset.
+fn part_error(part: &crate::ReadPart, error: &io::Error) -> IoError {
+    // alloc: an error path.
+    IoError(format!("{} at {} ({} bytes): {error}", part.file, part.at, part.into.len))
+}
+
+fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done> {
     match effect {
         Effect::ReadAll { file, .. } => match at(root, &file, |path| std::fs::read(path)) {
             Ok(bytes) => Ok(Done::Read(bytes)),
@@ -1337,6 +1415,7 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
         },
         Effect::ReadLink { file, .. } => read_link(root, &file),
         Effect::Read { file, at: from, len, .. } => {
+            require_valid_span(crate::valid_positional_span(from, len))?;
             Ok(Done::Read(at(root, &file, |path| fs::read(path, from, len))?))
         }
         Effect::ReadInto { file, at: from, into, cache, priority, .. } => {
@@ -1349,7 +1428,8 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
                 span.with_mut(|bytes| fs::read_into(&opened, bytes, from, cache))
             })
             .map_err(|error| named(&file, &error))?;
-            Ok(Done::ReadInto { len: u32::try_from(read).expect("at most a span's u32 length") })
+            let len = u32::try_from(read).map_err(io::Error::other)?;
+            Ok(Done::ReadInto { len })
         }
         Effect::ReadMany { mut parts, cache, priority, .. } => {
             at_priority(priority, || {
@@ -1358,13 +1438,6 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
             })?;
             Ok(Done::ReadMany(parts))
         }
-        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_read")),
-    }
-}
-
-#[inline(never)]
-fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
-    match effect {
         Effect::WriteFrom { file, at: offset, from, cache, .. } => {
             let span = crate::spans::resolve(&from, &file, offset, cache, "a write from memory to")
                 // alloc: an error path.
@@ -1384,6 +1457,10 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             fs::sync(path)?;
             Ok(Done::Synced)
         }),
+        Effect::SyncExisting { file, .. } => at(root, &file, |path| {
+            fs::sync_existing(path)?;
+            Ok(Done::Synced)
+        }),
         Effect::SyncDir { dir, .. } => at_dir(root, &dir, |path| {
             fs::sync_dir(path)?;
             Ok(Done::Synced)
@@ -1399,6 +1476,10 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
         }),
         Effect::Truncate { file, len, .. } => at(root, &file, |path| {
             fs::truncate(path, len)?;
+            Ok(Done::Truncated)
+        }),
+        Effect::TruncateExisting { file, len, .. } => at(root, &file, |path| {
+            fs::truncate_existing(path, len)?;
             Ok(Done::Truncated)
         }),
         Effect::Allocate { file, len, .. } => at(root, &file, |path| {
@@ -1422,21 +1503,16 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             Ok(Done::Written)
         }),
         Effect::WriteAt { file, at: offset, bytes, .. } => at(root, &file, |path| {
+            require_valid_span(crate::valid_positional_span(offset, bytes.len()))?;
             fs::write_at(path, offset, &bytes)?;
             Ok(Done::Written)
         }),
         Effect::WriteMany { file, at: offset, chunks, .. } => at(root, &file, |path| {
+            require_valid_span(crate::valid_write_many(offset, &chunks))?;
             let bytes = fs::write_many(path, offset, &chunks)?;
             Ok(Done::WrittenMany { bytes })
         })
         .map_err(|error| named(&file, &error)),
-        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_write")),
-    }
-}
-
-#[inline(never)]
-fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
-    match effect {
         Effect::Rename { from, to, .. } => at(root, &from, |from| {
             at(root, &to, |to| fs::rename(from, to))?;
             Ok(Done::Renamed)
@@ -1490,13 +1566,6 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::Lstat { file, .. } => {
             Ok(Done::Stat(at(root, &file, |path| fs::stat(path, false))?))
         }
-        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_meta")),
-    }
-}
-
-#[inline(never)]
-fn run_kept_dir_map(root: &Path, effect: Effect) -> io::Result<Done> {
-    match effect {
         #[cfg(unix)]
         Effect::Stamp { files, .. } => {
             crate::journal::stamp_rows(&files)?;
@@ -1536,7 +1605,40 @@ fn run_kept_dir_map(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::MapWrite { file, len, .. } => Ok(Done::MappedWrite(
             at(root, &file, |path| fs::map_write(path, len)).map_err(|error| named(&file, &error))?,
         )),
-        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_dir_map")),
+        #[cfg(not(any(unix, windows)))]
+        Effect::Stamp { .. } | Effect::Entries { .. } => {
+            Err(io::Error::other("stamps and entries require Unix or Windows"))
+        }
+        Effect::Lock { .. } | Effect::Unlock { .. } => {
+            Err(io::Error::other("file locks are kept by the driver, which takes each as it is asked for"))
+        }
+        Effect::Timer { .. }
+        | Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Flush { .. }
+        | Effect::Spawn { .. }
+        | Effect::Kill { .. }
+        | Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. }
+        | Effect::Pressure { .. }
+        | Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. } => Err(io::Error::other(
+            "timers, watches, processes, sockets, the standard streams, the clock and \
+             randomness are kept by the driver",
+        )),
     }
 }
 
@@ -1850,8 +1952,9 @@ impl Errand {
     }
 
     /// Runs the errand to its end: what it ends with, `None` when there is nothing to tell.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn run(self, shared: &Shared, room: &mut Room) -> Option<Told> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = room;
         let failed = |tag: Tag, error: io::Error| {
             // alloc: an error path.
             Told::Done(Completion { tag, done: Done::Failed(IoError(error.to_string())) })
@@ -1962,7 +2065,8 @@ fn accept_until_stopped(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return failed(error),
         }
-        if fds[1].found() != PollEvents::NONE {
+        let [_, stopping] = &fds;
+        if stopping.found() != PollEvents::NONE {
             return Some(Done::Unlistened);
         }
         match listener.accept() {
@@ -2009,6 +2113,61 @@ impl Threads {
     pub(crate) fn is_held(&self, tag: Tag) -> bool {
         self.held.iter().any(|it| it.tag() == tag)
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn failed_watch_replacement_releases_looks_and_ends_each_flush_once() {
+    let root = crate::temp::TempDir::for_test("threads-replaced-watch-");
+    let mut driver = Threads::new(root.path(), 1);
+    let (open, gate) = crate::chan::unbounded();
+    driver.gate_walks(gate);
+    let name = || crate::some(crate::FileName::new("missing"));
+    driver.submit(&mut vec![
+        Effect::Watch { dir: name(), tag: Tag(1) },
+        Effect::Stat { file: name(), tag: Tag(2) },
+        Effect::Flush { watch: Tag(1), tag: Tag(3) },
+    ]);
+    let watch = crate::some(driver.watches.id(Tag(1)));
+    assert!(driver.is_held(Tag(2)));
+    // The unsupported root fails synchronously, like failing to allocate
+    // the replacement's control. No later start can release the stat.
+    driver.submit(&mut vec![Effect::Journal {
+        dir: crate::DirName::Root,
+        since: crate::Cursor::None,
+        tag: Tag(1),
+    }]);
+    assert!(!driver.is_held(Tag(2)));
+    assert_eq!(driver.in_flight(), 3);
+    // A delayed failure from the removed generation owns no more flushes.
+    driver.started(watch, Err(io::Error::other("old walk failed")));
+    drop(open);
+    let mut seen = Vec::new();
+    crate::ok(crate::run_until_idle(&mut driver, &mut Vec::new(), |completion, _| {
+        if completion.tag == Tag(2) {
+            assert!(matches!(completion.done, Done::Stat(None)));
+        } else {
+            assert!(matches!(completion.done, Done::Failed(_)));
+        }
+        seen.push(completion.tag.0);
+    }));
+    seen.sort_unstable();
+    assert_eq!(seen, [1, 2, 3]);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn dropping_a_starting_watch_does_not_resubmit_held_looks() {
+    let root = crate::temp::TempDir::for_test("threads-drop-watch-");
+    let mut driver = Threads::new(root.path(), 1);
+    let name = || crate::some(crate::FileName::new("missing"));
+    driver.submit(&mut vec![
+        Effect::Watch { dir: name(), tag: Tag(1) },
+        Effect::Stat { file: name(), tag: Tag(2) },
+    ]);
+    // No poll has taken the start, even if the worker has already finished.
+    assert!(driver.is_held(Tag(2)));
+    drop(driver);
 }
 
 /// A watch whose errand has not yet told how it started ([`Threads::starting`]).
@@ -2156,7 +2315,7 @@ mod linux {
             true => crate::journal::live(dir, done),
             false => done,
         };
-        let end = read_until_stopped(shared, room, &mut tree, &control, &tell, &heard);
+        let end = read_until_stopped(shared, room, &mut tree, &control, watch, &tell, &heard);
         let mut state = lock(&control.state);
         state.open = false;
         state.spare = Some(tree.end());
@@ -2177,6 +2336,7 @@ mod linux {
         room: &mut Room,
         tree: &mut crate::watch::Tree,
         control: &Control,
+        watch: Id<Watching>,
         tell: &impl Fn(Done) -> bool,
         heard: &impl Fn(Done) -> Done,
     ) -> Option<Done> {
@@ -2193,7 +2353,8 @@ mod linux {
                 // alloc: an error path.
                 Err(error) => return Some(Done::Failed(IoError(error.to_string()))),
             }
-            if fds[2].found() != PollEvents::NONE {
+            let [events, stopping, waking] = &fds;
+            if waking.found() != PollEvents::NONE {
                 reset(control.wake.as_fd());
                 // Drained, not taken: both lists keep their room, so a flush allocates nothing.
                 room.taken.extend(lock(&control.state).flushes.drain(..));
@@ -2209,25 +2370,31 @@ mod linux {
                     return None;
                 }
                 for flush in room.taken.drain(..) {
-                    let done = match &drained {
-                        Ok(()) => Done::Flushed,
+                    let told = match &drained {
+                        Ok(()) => Told::Flushed { watch, tag: flush },
                         // alloc: an error path.
-                        Err(error) => Done::Failed(IoError(format!("flushing the watch: {error}"))),
+                        Err(error) => {
+                            let done = Done::Failed(IoError(format!("flushing the watch: {error}")));
+                            Told::Done(Completion { tag: flush, done })
+                        }
                     };
-                    if shared.done.push(Told::Done(Completion { tag: flush, done })).is_err() {
+                    if shared.done.push(told).is_err() {
                         return None;
                     }
                 }
                 continue;
             }
-            if fds[1].found() != PollEvents::NONE {
+            if stopping.found() != PollEvents::NONE {
                 return Some(Done::Unwatched);
             }
-            if fds[0].found() != PollEvents::NONE {
+            if events.found() != PollEvents::NONE {
                 let buffer = &mut room.buffer;
                 // A failed read is looked at again by the next poll, as one that read nothing.
                 if let Ok(n @ 1..) = tree.read(buffer) {
-                    let done = shared.payload(|| heard(tree.take(&buffer[..n])));
+                    let Some(bytes) = buffer.get(..n) else {
+                        return Some(Done::Failed(IoError("watch read exceeded its buffer".into())));
+                    };
+                    let done = shared.payload(|| heard(tree.take(bytes)));
                     if !tell(done) {
                         return None;
                     }
@@ -2303,8 +2470,11 @@ impl Driver for Threads {
             }
             match effect {
                 Effect::Timer { after, tag } => {
-                    self.in_flight += 1;
-                    self.timers.insert(now.saturating_add(wheel::ticks(after)), tag);
+                    match self.timers.try_insert(now.saturating_add(wheel::ticks(after)), tag) {
+                        Ok(_) => self.in_flight += 1,
+                        // alloc: an error path.
+                        Err(error) => self.tell(tag, Done::Failed(IoError(error.to_string()))),
+                    }
                 }
                 Effect::Watch { dir, tag } => {
                     if let Err(error) = self.watch(crate::DirName::Named(dir), None, tag) {
@@ -2413,7 +2583,15 @@ impl Driver for Threads {
                 },
                 #[cfg(unix)]
                 Effect::Hangup { conn, tag } => {
-                    let done = match self.conns.remove(blaze_mem::Handle::from_bits(conn.0)) {
+                    let connection = match &mut self.conns {
+                        Ok(conns) => conns.remove(blaze_mem::Handle::from_bits(conn.0)),
+                        Err(error) => {
+                            let done = Done::Failed(IoError(error.to_string()));
+                            self.tell(tag, done);
+                            continue;
+                        }
+                    };
+                    let done = match connection {
                         // A receive in flight on it ends with nothing.
                         Some(connection) => match connection.socket.shutdown() {
                             Ok(()) => Done::HungUp,
@@ -2464,11 +2642,25 @@ impl Driver for Threads {
                     self.tell(effect.tag(), Done::Failed(IoError(UNIX_ONLY.into())))
                 }
                 effect => {
-                    self.in_flight += 1;
-                    if self.shared.files.push(effect).is_err() {
-                        unreachable!(
-                            "the IO threads' queue is closed only as the driver is dropped"
-                        );
+                    if let Err(effect) = self.shared.files.push(effect) {
+                        // alloc: the worker startup error, once per refused file request.
+                        let why = match &self.workers {
+                            Err(error) => format!("starting an IO thread: {error}"),
+                            Ok(_) => "the IO threads' queue is closed".to_owned(),
+                        };
+                        let tag = effect.tag();
+                        let done = if let Effect::ReadMany { mut parts, .. } = effect {
+                            let error = io::Error::other(why);
+                            for part in &mut parts {
+                                part.got = crate::Got::Failed(part_error(part, &error));
+                            }
+                            Done::ReadMany(parts)
+                        } else {
+                            Done::Failed(IoError(why))
+                        };
+                        self.tell(tag, done);
+                    } else {
+                        self.in_flight += 1;
                     }
                 }
             }

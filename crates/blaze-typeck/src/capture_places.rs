@@ -19,7 +19,7 @@
 //! - A `move` closure (and an `async move` block) captures every place by value, stopped at its
 //!   first deref; a by-value capture of any closure stops at its first deref.
 //! - A by-value capture of a non-`Copy` place stops at the first ADT with a destructor on its path
-//!   (`restrict_precision_for_drop_types`): the whole value moves, so its `Drop` runs once.
+//!   (`restrict_precision_for_drop_types`): the whole value moves, so its `Drop` or `DropWith` runs once.
 //! - A place captured with one of its ancestors merges into the ancestor, in the stronger mode; a
 //!   `&mut` deref cut off a mutable borrow leaves a unique immutable borrow
 //!   (`truncate_place_to_len_and_update_capture_kind`).
@@ -46,12 +46,16 @@
 //! guess: the owner's caller (rules/closure.rs `analyze_closures`) then keeps the whole-binding
 //! proof and its gaps.
 
+use blaze_own::blaze_int::idx;
 use core::cmp::Ordering;
 use core::fmt;
 use core::mem::DropGuard;
 
-use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_hash::cap::{Map, Set};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
+use crate::error::table_alloc;
+use crate::zir::Guarded;
 
 use crate::asm::AsmKind;
 use crate::body::{BinOp, Expr, Pat, Stmt, UnOp};
@@ -59,9 +63,9 @@ use crate::columns::{AdjustKind, CaptureKind};
 use crate::diag::At;
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{Edition, ExprId, ItemKey, LangItem, Mutbl, PatId};
-use crate::machine::{Lower, Machine, RECURSION_LIMIT};
+use crate::machine::{Lower, MAX_BODY_NODES, Machine, RECURSION_LIMIT};
 use crate::ty::{Cause, ClosureKind, FulfillErrorKind, Goal, Obligation, Ty, TyFlags, TyList, TyView, TypeCtx};
-use crate::world::{Adt, AdtKind, Def, TypeAttrs, World};
+use crate::world::{Adt, AdtKind, Def, Field, TypeAttrs, World};
 
 /// How a place is captured, weakest first: a merge of two uses takes the stronger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,7 +107,7 @@ impl PlaceMode {
 
 /// One projection of a place. A slice pattern's elements and rest are `Index`: both stop the
 /// place there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ProjKind {
     Deref,
     Field { variant: u32, field: u32 },
@@ -199,7 +203,7 @@ impl fmt::Display for CaptureGap {
     }
 }
 
-/// Why one binding's captured places were widened to the whole binding ([`Machine::widen`]):
+/// Why one binding's captured places were widened to the whole binding ([`Machine::merge_and_widen`]):
 /// a precise place blaze-build does not lower (walk/moves/env_places.rs), captured whole
 /// instead, as before RFC 2229. A typed decision, logged per owner and binding
 /// ([`CapturePlaces::widened`]), never a refusal: the closure's kind, its environment, the
@@ -264,72 +268,109 @@ enum Task {
     Fru { expr: ExprId, base: ExprId },
 }
 
-/// A captured place being merged, with its mode and intrusive per-root singly-linked list edge.
+/// One capture before and after prefix merging.
 #[derive(Clone, Copy, Debug)]
 struct Cap {
     place: PlaceRef,
     mode: PlaceMode,
-    next: u32,
-    alive: bool,
 }
 
 
 /// The analysis's indices and scratch, made once per body, and every owner's finished places.
+#[blaze::linear]
 pub(crate) struct CapturePlaces<'a> {
     /// `(expression, adjustment row)`, sorted: an expression's rows in order.
-    adjust_ix: Vec<(ExprId, u32), Alloc<'a>>,
+    adjust_ix: Vec<(ExprId, u32)>,
     /// `(field expression, variant, field index)`, sorted by expression.
-    field_ix: Vec<(ExprId, u32, u32), Alloc<'a>>,
+    field_ix: Vec<(ExprId, u32, u32)>,
     /// Each pattern's resolution, sorted.
-    pat_defs: Vec<(PatId, Def), Alloc<'a>>,
+    pat_defs: Vec<(PatId, Def)>,
     /// Struct updates' taken fields, sorted by expression, each in declaration order.
-    fru_ix: Vec<(ExprId, u32, Ty), Alloc<'a>>,
+    fru_ix: Vec<(ExprId, u32, Ty)>,
     /// Calls with a selected `Fn*` method, sorted.
-    calls: Vec<ExprId, Alloc<'a>>,
-    copy_cache: Map<Ty, Copyness, FixedState, Alloc<'a>>,
+    calls: Vec<ExprId>,
+    copy_cache: Map<Ty, Copyness>,
     owned_box: Option<ItemKey>,
     copy_trait: Option<ItemKey>,
     drop_trait: Option<ItemKey>,
+    drop_with_trait: Option<ItemKey>,
+    destructors: Map<ItemKey, bool>,
     bound: crate::rules::closure::PatEpochSet<'a>,
     mentioned: crate::rules::closure::PatEpochSet<'a>,
-    sweep: Vec<(ExprId, bool), Alloc<'a>>,
-    exprs: Vec<ExprId, Alloc<'a>>,
-    pats: Vec<PatId, Alloc<'a>>,
-    tasks: Vec<Task, Alloc<'a>>,
-    needs: Vec<Mutbl, Alloc<'a>>,
-    chain: Vec<ExprId, Alloc<'a>>,
-    pat_stack: Vec<(PatId, PlaceRef, u32), Alloc<'a>>,
-    arena: Vec<Proj, Alloc<'a>>,
+    sweep: Vec<(ExprId, bool)>,
+    exprs: Vec<ExprId>,
+    pats: Vec<PatId>,
+    tasks: Vec<Task>,
+    needs: Vec<Mutbl>,
+    chain: Vec<ExprId>,
+    pat_stack: Vec<(PatId, PlaceRef, u32)>,
+    arena: Vec<Proj>,
     /// The scrutinee expression currently being matched by [`Machine::walk_pat`], if any.
     pat_ctx: Option<ExprId>,
-    uses: Vec<(PlaceRef, PlaceMode, Option<ExprId>), Alloc<'a>>,
+    uses: Vec<(PlaceRef, PlaceMode, Option<ExprId>)>,
     /// The owner's places a pattern is matched against.
-    scrutinees: Vec<PlaceRef, Alloc<'a>>,
+    scrutinees: Vec<PlaceRef>,
     /// The owner's places a pattern binding moves out (not a plain `let x = place;`).
-    pat_moves: Vec<PlaceRef, Alloc<'a>>,
+    pat_moves: Vec<PlaceRef>,
     /// The owner's places a pattern binding borrows by `ref`/`ref mut` (could escape the match).
-    pat_ref_borrows: Vec<PlaceRef, Alloc<'a>>,
-    caps: Vec<Cap, Alloc<'a>>,
-    roots: Vec<PatId, Alloc<'a>>,
-    /// Generation-stamped `PatId -> index in roots` (`O(1)` root lookup & `O(1)` per-owner reset).
-    root_slot_epoch: Vec<u32, Alloc<'a>>,
-    root_slot: Vec<u32, Alloc<'a>>,
+    pat_ref_borrows: Vec<PlaceRef>,
+    caps: Vec<Cap>,
+    /// Generation-stamped `PatId -> first use` for root order.
+    root_slot_epoch: Vec<u32>,
+    root_slot: Vec<u32>,
     root_gen: u32,
-    /// Per-root intrusive singly-linked bucket heads and tails into `caps` (`u32::MAX` = empty).
-    root_head: Vec<u32, Alloc<'a>>,
-    root_tail: Vec<u32, Alloc<'a>>,
     /// Every widening of the body's owners, in the order made: owner, binding, why.
-    widened: Vec<(ExprId, PatId, CaptureWiden), Alloc<'a>>,
-    done_arena: Vec<Proj, Alloc<'a>>,
-    done_places: Vec<CapturedPlace, Alloc<'a>>,
+    widened: Vec<(ExprId, PatId, CaptureWiden)>,
+    done_arena: Vec<Proj>,
+    done_places: Vec<CapturedPlace>,
     /// Each analysed owner's result, keyed by owner for `O(1)` lookup and insert.
-    done: Map<ExprId, Result<Precise, CaptureGap>, FixedState, Alloc<'a>>,
+    done: Map<ExprId, Result<Precise, CaptureGap>>,
+}
+
+impl DropWith<Alloc<'_>> for CapturePlaces<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.copy_cache.drop_with(alloc);
+        self.destructors.drop_with(alloc);
+        self.done.drop_with(alloc);
+        self.adjust_ix.drop_with(alloc);
+        self.field_ix.drop_with(alloc);
+        self.pat_defs.drop_with(alloc);
+        self.fru_ix.drop_with(alloc);
+        self.calls.drop_with(alloc);
+        self.sweep.drop_with(alloc);
+        self.exprs.drop_with(alloc);
+        self.pats.drop_with(alloc);
+        self.tasks.drop_with(alloc);
+        self.needs.drop_with(alloc);
+        self.chain.drop_with(alloc);
+        self.pat_stack.drop_with(alloc);
+        self.arena.drop_with(alloc);
+        self.uses.drop_with(alloc);
+        self.scrutinees.drop_with(alloc);
+        self.pat_moves.drop_with(alloc);
+        self.pat_ref_borrows.drop_with(alloc);
+        self.caps.drop_with(alloc);
+        self.root_slot_epoch.drop_with(alloc);
+        self.root_slot.drop_with(alloc);
+        self.widened.drop_with(alloc);
+        self.done_arena.drop_with(alloc);
+        self.done_places.drop_with(alloc);
+    }
+}
+
+fn append<T: Copy>(out: &mut Vec<T>, value: T, alloc: Alloc<'_>) -> Result<(), CheckError> {
+    with alloc = alloc { out.try_push(value) }.map_err(|r| table_alloc(r.why))
+}
+
+fn projections(arena: &[Proj], start: u32, len: u32) -> Option<&[Proj]> {
+    arena.get(idx(start)..)?.get(..idx(len))
 }
 
 impl<'a> CapturePlaces<'a> {
     /// The places of a finished owner, in capture order.
     pub(crate) fn places(&self, p: Precise) -> &[CapturedPlace] {
-        &self.done_places[p.first as usize..p.end as usize]
+        // Only finish constructs Precise, and done_places is append-only.
+        self.done_places.get(idx(p.first)..idx(p.end)).unwrap_or(&[])
     }
 
     /// Every binding an owner of the body captures whole although its uses name places below
@@ -359,71 +400,69 @@ impl<'a> CapturePlaces<'a> {
         self.pat_defs.get(i).filter(|r| r.0 == p).map(|r| r.1)
     }
 
-    fn proj(&self, place: PlaceRef, i: u32) -> Proj {
-        self.arena[(place.start + i) as usize]
+    fn proj(&self, place: PlaceRef, i: u32) -> Result<Proj, CheckError> {
+        projections(&self.arena, place.start, place.len)
+            .and_then(|run| run.get(idx(i))).copied()
+            .ok_or(CheckError::Malformed(Malformed::Pat(place.base)))
     }
 
     /// The type before projection `i` (the base's for 0).
-    fn ty_before(&self, place: PlaceRef, i: u32) -> Ty {
-        if i == 0 { place.base_ty } else { self.proj(place, i - 1).ty }
+    fn ty_before(&self, place: PlaceRef, i: u32) -> Result<Ty, CheckError> {
+        if i == 0 { Ok(place.base_ty) } else { Ok(self.proj(place, i - 1)?.ty) }
     }
 
-    fn place_ty(&self, place: PlaceRef) -> Ty {
+    fn place_ty(&self, place: PlaceRef) -> Result<Ty, CheckError> {
         self.ty_before(place, place.len)
     }
 
     /// `place` with one more projection. The run is copied when another place was made after
     /// it, so every place stays one contiguous run.
-    fn extend(&mut self, place: PlaceRef, kind: ProjKind, ty: Ty, limit: usize) -> Result<PlaceRef, Halt> {
-        if self.arena.len() + place.len as usize + 1 > limit {
+    fn extend(&mut self, place: PlaceRef, kind: ProjKind, ty: Ty, limit: usize, alloc: Alloc<'_>) -> Result<PlaceRef, Halt> {
+        if self.arena.len().saturating_add(idx(place.len)) >= limit {
             return Err(CheckError::Limit(Limit::Steps).into());
         }
-        let start = if (place.start + place.len) as usize == self.arena.len() {
+        let start = if place.start.checked_add(place.len) == Some(crate::table_index(self.arena.len())?) {
             place.start
         } else {
-            let start = self.arena.len() as u32;
+            let start = crate::table_index(self.arena.len())?;
             for i in 0..place.len {
-                let p = self.proj(place, i);
-                self.arena.push(p);
+                let p = self.proj(place, i)?;
+                append(&mut self.arena, p, alloc)?;
             }
             start
         };
-        self.arena.push(Proj { kind, ty });
-        Ok(PlaceRef { base: place.base, base_ty: place.base_ty, start, len: place.len + 1 })
+        append(&mut self.arena, Proj { kind, ty }, alloc)?;
+        Ok(PlaceRef { base: place.base, base_ty: place.base_ty, start, len: place.len.checked_add(1).ok_or(CheckError::Limit(Limit::Steps))? })
     }
 
-    fn first(&self, place: PlaceRef, kind: ProjKind) -> Option<u32> {
-        (0..place.len).find(|&i| self.proj(place, i).kind == kind)
-    }
-
-    /// How `a` relates to `b`: `Some(Ordering::Less)` an ancestor, `Equal` the same place,
-    /// `Greater` a descendant, `None` divergent.
-    fn relation(&self, a: PlaceRef, b: PlaceRef) -> Option<Ordering> {
-        if a.base != b.base {
-            return None;
-        }
-        let n = a.len.min(b.len);
-        if (0..n).any(|i| self.proj(a, i).kind != self.proj(b, i).kind) {
-            return None;
-        }
-        Some(a.len.cmp(&b.len))
-    }
-
-    /// The finished places' order within one root: by field indices (upvar.rs's sort).
-    fn field_order(&self, a: CapturedPlace, b: CapturedPlace) -> Ordering {
-        let fields = |c: CapturedPlace| {
-            self.done_arena[c.start as usize..(c.start + c.len) as usize].iter().filter_map(|p| match p.kind {
-                ProjKind::Field { field, .. } => Some(field),
-                ProjKind::Deref | ProjKind::Index => None,
-            })
-        };
-        for (x, y) in fields(a).zip(fields(b)) {
-            if x != y {
-                return x.cmp(&y);
+    fn first(&self, place: PlaceRef, kind: ProjKind) -> Result<Option<u32>, CheckError> {
+        for i in 0..place.len {
+            if self.proj(place, i)?.kind == kind {
+                return Ok(Some(i));
             }
         }
-        Ordering::Equal
+        Ok(None)
     }
+}
+
+/// Lexicographic order puts each ancestor immediately before all descendants.
+/// Types do not distinguish two projections of the same place.
+fn place_order(arena: &[Proj], a: PlaceRef, b: PlaceRef) -> Ordering {
+    let kinds = |p: PlaceRef| {
+        projections(arena, p.start, p.len).into_iter().flatten().map(|proj| proj.kind)
+    };
+    a.base.cmp(&b.base).then_with(|| kinds(a).cmp(kinds(b)))
+}
+
+/// The contiguous subtree at `prefix` in a place-ordered column.
+fn subtree<'s, T>(arena: &[Proj], rows: &'s [T], prefix: PlaceRef, place: impl Fn(&T) -> PlaceRef) -> &'s [T] {
+    let start = rows.partition_point(|r| place_order(arena, place(r), prefix) == Ordering::Less);
+    let tail = rows.get(start..).unwrap_or(&[]);
+    let n = tail.partition_point(|r| {
+        let p = place(r);
+        p.len >= prefix.len && place_order(arena, PlaceRef { len: prefix.len, ..p }, prefix) == Ordering::Equal
+    });
+    tail.get(..n).unwrap_or(&[])
 }
 
 /// rules/pat.rs `peeled_mode`: the default binding mode after peeling a reference (0 move,
@@ -440,83 +479,86 @@ fn peeled_mode(mode: u32, m: Mutbl) -> u32 {
 /// field `n - (len - i)` past the rest.
 fn sub_index(i: usize, len: usize, rest: Option<u32>, n: usize) -> Option<usize> {
     match rest {
-        Some(r) if i >= r as usize => n.checked_sub(len - i),
-        _ => Some(i),
+        Some(r) if i >= idx(r) => n.checked_sub(len.checked_sub(i)?),
+        Some(_) | None => Some(i),
     }
 }
 
 impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// The indices the analysis reads, once per body, after selection.
-    pub(crate) fn capture_places_new(&mut self) -> Result<CapturePlaces<'a>, Stop> {
+    pub(crate) fn capture_places_new(&mut self) -> Result<Guarded<'a, CapturePlaces<'a>>, Stop> {
         let alloc = self.alloc;
+        self.call_using_args.sort_unstable_by_key(|&(call, ordinal, ..)| (call, ordinal));
+        let owned_box = self.lang(LangItem::OwnedBox)?;
+        let copy_trait = self.lang(LangItem::Copy)?;
+        let drop_trait = self.lang(LangItem::Drop)?;
+        let drop_with_trait = self.lang(LangItem::DropWith)?;
         let rows = self.adjust.column::<0>();
-        let mut adjust_ix = Vec::with_capacity_in(rows.len(), alloc);
-        for (row, &e) in rows.iter().enumerate() {
-            adjust_ix.push((e, row as u32));
+        if [rows.len(), self.fields.len(), self.fru_fields.len(), self.callees.len()]
+            .into_iter().any(|n| n > MAX_BODY_NODES)
+        {
+            return Err(CheckError::Limit(Limit::Table).into());
         }
-        adjust_ix.sort_unstable();
-        let mut field_ix = Vec::with_capacity_in(self.fields.len(), alloc);
-        field_ix.extend_from_slice(&self.fields);
-        field_ix.sort_unstable_by_key(|r| r.0);
-        let mut pat_defs = Vec::new_in(alloc);
-        for &(at, def) in self.defs.iter() {
-            if let At::Pat(p) = at {
-                pat_defs.push((p, def));
-            }
-        }
-        pat_defs.sort_unstable_by_key(|r| r.0);
-        let mut fru_ix = Vec::with_capacity_in(self.fru_fields.len(), alloc);
-        fru_ix.extend_from_slice(&self.fru_fields);
-        // Within one struct update, by field index: declaration order.
-        fru_ix.sort_unstable_by_key(|r| (r.0, r.1));
-        let mut calls = Vec::with_capacity_in(self.callees.len(), alloc);
-        calls.extend(self.callees.iter().map(|r| r.0));
-        calls.sort_unstable();
-        Ok(CapturePlaces {
-            adjust_ix,
-            field_ix,
-            pat_defs,
-            fru_ix,
-            calls,
-            copy_cache: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            owned_box: self.lang(LangItem::OwnedBox)?,
-            copy_trait: self.lang(LangItem::Copy)?,
-            drop_trait: self.lang(LangItem::Drop)?,
+        let mut owner = Guarded::new(CapturePlaces {
+            adjust_ix: Vec::new(),
+            field_ix: Vec::new(),
+            pat_defs: Vec::new(),
+            fru_ix: Vec::new(),
+            calls: Vec::new(),
+            copy_cache: Map::new(),
+            owned_box,
+            copy_trait,
+            drop_trait,
+            drop_with_trait,
+            destructors: Map::new(),
             bound: crate::rules::closure::PatEpochSet::new_in(self.body.pats.len(), alloc),
             mentioned: crate::rules::closure::PatEpochSet::new_in(self.body.pats.len(), alloc),
-            sweep: Vec::new_in(alloc),
-            exprs: Vec::new_in(alloc),
-            pats: Vec::new_in(alloc),
-            tasks: Vec::new_in(alloc),
-            needs: Vec::new_in(alloc),
-            chain: Vec::new_in(alloc),
-            pat_stack: Vec::new_in(alloc),
-            arena: Vec::new_in(alloc),
+            sweep: Vec::new(),
+            exprs: Vec::new(),
+            pats: Vec::new(),
+            tasks: Vec::new(),
+            needs: Vec::new(),
+            chain: Vec::new(),
+            pat_stack: Vec::new(),
+            arena: Vec::new(),
             pat_ctx: None,
-            uses: Vec::new_in(alloc),
-            scrutinees: Vec::new_in(alloc),
-            pat_moves: Vec::new_in(alloc),
-            pat_ref_borrows: Vec::new_in(alloc),
-            caps: Vec::new_in(alloc),
-            roots: Vec::new_in(alloc),
-            root_slot_epoch: {
-                let mut v = Vec::with_capacity_in(self.body.pats.len(), alloc);
-                v.resize(self.body.pats.len(), 0u32);
-                v
-            },
-            root_slot: {
-                let mut v = Vec::with_capacity_in(self.body.pats.len(), alloc);
-                v.resize(self.body.pats.len(), 0u32);
-                v
-            },
+            uses: Vec::new(),
+            scrutinees: Vec::new(),
+            pat_moves: Vec::new(),
+            pat_ref_borrows: Vec::new(),
+            caps: Vec::new(),
+            root_slot_epoch: Vec::new(),
+            root_slot: Vec::new(),
             root_gen: 1,
-            root_head: Vec::new_in(alloc),
-            root_tail: Vec::new_in(alloc),
-            widened: Vec::new_in(alloc),
-            done_arena: Vec::new_in(alloc),
-            done_places: Vec::new_in(alloc),
-            done: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-        })
+            widened: Vec::new(),
+            done_arena: Vec::new(),
+            done_places: Vec::new(),
+            done: Map::new(),
+        }, alloc);
+        let cp = owner.value_mut();
+        with alloc = alloc {
+            cp.adjust_ix.try_reserve_exact(rows.len()).map_err(table_alloc)?;
+            for (row, &e) in rows.iter().enumerate() {
+                append(&mut cp.adjust_ix, (e, crate::table_index(row)?), alloc)?;
+            }
+            cp.adjust_ix.sort_unstable();
+            cp.field_ix.try_extend_from_slice(&self.fields).map_err(table_alloc)?;
+            cp.field_ix.sort_unstable_by_key(|r| r.0);
+            for &(at, def) in self.defs.iter() {
+                if let At::Pat(p) = at {
+                    append(&mut cp.pat_defs, (p, def), alloc)?;
+                }
+            }
+            cp.pat_defs.sort_unstable_by_key(|r| r.0);
+            cp.fru_ix.try_extend_from_slice(&self.fru_fields).map_err(table_alloc)?;
+            // Within one struct update, by field index in declaration order.
+            cp.fru_ix.sort_unstable_by_key(|r| (r.0, r.1));
+            cp.calls.try_extend_from_iter(self.callees.iter().map(|r| r.0)).map_err(table_alloc)?;
+            cp.calls.sort_unstable();
+            cp.root_slot_epoch.try_resize(self.body.pats.len(), 0).map_err(table_alloc)?;
+            cp.root_slot.try_resize(self.body.pats.len(), 0).map_err(table_alloc)?;
+        }
+        Ok(owner)
     }
 
     /// The captured places of `owner` (a closure or `async` block whose nested owners were
@@ -533,7 +575,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Err(Halt::Gap(g)) => Err(g),
             Err(Halt::Stop(s)) => return Err(s),
         };
-        let _ = cp.done.insert(owner, got);
+        let _ = with alloc = self.alloc { cp.done.try_insert(owner, got) }.map_err(|r| table_alloc(r.why))?;
         Ok(got)
     }
 
@@ -545,10 +587,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// counts it when that row moves it. Answers whether every row is exactly one whole-binding
     /// place in the row's mode.
     #[blaze::max_complexity(O(N log N))]
-    pub(crate) fn rows_from_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, first: usize, p: Precise) -> bool {
+    pub(crate) fn rows_from_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, first: usize, p: Precise) -> Result<bool, CheckError> {
         let places = cp.places(p);
-        let mut strongest: Map<PatId, CaptureKind, FixedState, Alloc<'a>> =
-            Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: Some(places.len()) });
+        let alloc = self.alloc;
+        let mut strongest = LinearGuard::new(Map::<PatId, CaptureKind>::new(), |m| m.drop_with(alloc));
+        with alloc = alloc { strongest.try_reserve(places.len()) }.map_err(table_alloc)?;
         let mut whole = true;
         for c in places {
             if c.len != 0 {
@@ -562,33 +605,33 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     }
                 }
                 None => {
-                    let _ = strongest.insert(c.base, row_mode);
+                    let _ = with alloc = alloc { strongest.try_insert(c.base, row_mode) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }
         let existing = self.captures.len().saturating_sub(first);
-        let mut seen: Set<PatId, FixedState, Alloc<'a>> = Set::new(SetOpts {
-            hasher: FixedState,
-            alloc: self.alloc,
-            capacity: Some(existing.saturating_add(strongest.len())),
-        });
-        for r in first..self.captures.len() {
-            let pat = self.captures[r].1;
-            let _ = seen.insert(pat);
+        let mut seen = LinearGuard::new(Set::<PatId>::new(), |s| s.drop_with(alloc));
+        with alloc = alloc { seen.try_reserve(existing.saturating_add(strongest.len()).min(MAX_BODY_NODES)) }
+            .map_err(table_alloc)?;
+        let rows = self.captures.get_mut(first..).ok_or(CheckError::Limit(Limit::Table))?;
+        for (_, pat, kind) in rows {
+            let pat = *pat;
+            let _ = with alloc = alloc { seen.try_insert(pat) }.map_err(|r| table_alloc(r.why))?;
             match strongest.get(&pat).copied() {
-                Some(mode) => self.captures[r].2 = mode,
+                Some(mode) => *kind = mode,
                 None => whole = false,
             }
         }
-        self.captures.reserve(strongest.len());
         for c in places {
-            if seen.insert(c.base) {
+            let fresh = with alloc = alloc { seen.try_insert(c.base) }.map_err(|r| table_alloc(r.why))?;
+            if fresh {
                 let mode = strongest.get(&c.base).copied().unwrap_or_else(|| c.mode.row());
-                self.captures.push((owner, c.base, mode));
+                self.captures.try_push((owner, c.base, mode)).map_err(|r| table_alloc(r.why))?;
             }
         }
-        self.captures[first..].sort_unstable_by_key(|r| r.1);
-        whole
+        let rows = self.captures.get_mut(first..).ok_or(CheckError::Limit(Limit::Table))?;
+        rows.sort_unstable_by_key(|r| r.1);
+        Ok(whole)
     }
 
     /// The environment's witness tuple: the places' stored types in capture order (the
@@ -601,17 +644,22 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// only on such an extra is the layout's, not the Reference's (owed with the layout).
     pub(crate) fn places_tuple(&mut self, cp: &CapturePlaces<'a>, first: usize, p: Precise) -> Result<Ty, Stop> {
         let places = cp.places(p);
-        let mut tys: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(places.len(), self.alloc);
-        tys.extend(places.iter().map(|c| c.stored));
-        for r in first..self.captures.len() {
-            let (_, base, kind) = self.captures[r];
+        let mut tys = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { tys.try_reserve_exact(places.len()) }.map_err(table_alloc)?;
+        let alloc = self.alloc;
+        let mut whole_moves = LinearGuard::new(Set::<PatId>::new(), |s| s.drop_with(alloc));
+        for c in places {
+            append(&mut tys, c.stored, self.alloc)?;
+            if c.len == 0 && c.mode == PlaceMode::ByValue {
+                let _ = with alloc = alloc { whole_moves.try_insert(c.base) }.map_err(|r| table_alloc(r.why))?;
+            }
+        }
+        for &(_, base, kind) in self.captures.get(first..).ok_or(CheckError::Limit(Limit::Table))? {
             if kind != CaptureKind::ByValue {
                 continue;
             }
-            let mut of = places.iter().filter(|c| c.base == base);
-            let exact = matches!((of.next(), of.next()), (Some(c), None) if c.len == 0 && c.mode == PlaceMode::ByValue);
-            if !exact {
-                tys.push(self.local_ty[base.ix()]);
+            if !whole_moves.contains(&base) {
+                append(&mut tys, *self.local_ty.get(base.ix()).ok_or(CheckError::Malformed(Malformed::Pat(base)))?, self.alloc)?;
             }
         }
         let list = self.mk_list(&tys)?;
@@ -622,29 +670,30 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// (`capture_place_rows`, `capture_proj_rows`; written back as `Checked::capture_places` and
     /// `Checked::capture_projs`): one row per place in capture order, the environment's field
     /// order (the Reference, "Closure types": one field per captured place).
-    pub(crate) fn file_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, p: Precise) {
+    pub(crate) fn file_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, p: Precise) -> Result<(), CheckError> {
         for c in cp.places(p) {
-            let start = self.capture_proj_rows.len() as u32;
-            for i in 0..c.len {
-                let pr = cp.done_arena[(c.start + i) as usize];
+            // finish checks the destination offset and copies each run into
+            // the append-only arena in the same order that it is filed here.
+            for pr in projections(&cp.done_arena, c.start, c.len).into_iter().flatten() {
                 let (k, v, f) = match pr.kind {
                     ProjKind::Deref => (0u8, 0, 0),
                     ProjKind::Field { variant, field } => (1u8, variant, field),
                     ProjKind::Index => (2u8, 0, 0),
                 };
-                self.capture_proj_rows.push((k, v, f, pr.ty));
+                self.capture_proj_rows.try_push((k, v, f, pr.ty)).map_err(|r| table_alloc(r.why))?;
             }
-            self.capture_place_rows.push((owner, c.base, start, c.len, c.mode.row(), c.stored));
+            self.capture_place_rows.try_push((owner, c.base, c.start, c.len, c.mode.row(), c.stored)).map_err(|r| table_alloc(r.why))?;
         }
+        Ok(())
     }
 
     fn places_of(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, async_fn_root: bool) -> Result<Precise, Halt> {
-        let body = match self.body.expr(owner)? {
-            Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } => body,
-            _ => return Err(CheckError::Malformed(Malformed::Expr(owner)).into()),
+        let (Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. }) = self.body.expr(owner)? else {
+            return Err(CheckError::Malformed(Malformed::Expr(owner)).into());
         };
         let is_move = self.captures_by_move(owner)?;
-        let suspends = self.mark_owner_bound(cp, owner)?;
+        let whole = self.body.expr_edition(owner) < Edition::E2021;
+        let suspends = self.mark_owner_bound(cp, owner, whole)?;
         cp.arena.clear();
         cp.pat_ctx = None;
         cp.uses.clear();
@@ -652,9 +701,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         cp.pat_moves.clear();
         cp.pat_ref_borrows.clear();
         cp.caps.clear();
-        cp.roots.clear();
-        cp.root_head.clear();
-        cp.root_tail.clear();
         if cp.root_gen == u32::MAX {
             cp.root_slot_epoch.fill(0);
             cp.root_gen = 1;
@@ -666,34 +712,35 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if async_fn_root {
             // An async fn's lowering moves each argument into the root block, in order.
             for &p in self.body.params {
-                let base_ty = self.ty.resolve(self.local_ty[p.ix()])?;
-                let place = PlaceRef { base: p, base_ty, start: cp.arena.len() as u32, len: 0 };
-                self.merge(cp, place, PlaceMode::ByValue);
+                let base_ty = self.ty.resolve(*self.local_ty.get(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))?)?;
+                let place = PlaceRef { base: p, base_ty, start: crate::table_index(cp.arena.len())?, len: 0 };
+                self.merge(cp, place, PlaceMode::ByValue)?;
             }
         } else {
             // `consume_body`: the parameters are the owner's own; its value is consumed.
-            cp.tasks.push(Task::Consume(body));
+            append(&mut cp.tasks, Task::Consume(body), self.alloc)?;
             self.run_tasks(cp)?;
             kind = self.settle_uses(cp, is_move)?;
-            if self.body.expr_edition(owner) < Edition::E2021 {
+            if whole {
                 self.whole_bindings(cp, owner, is_move)?;
             }
-            self.widen(cp, owner)?;
         }
+        self.merge_and_widen(cp, owner)?;
         self.finish(cp, kind, suspends)
     }
 
-    /// Marks every binding under `owner` (its parameters and nested owners' included) as its
-    /// own; answers whether `owner`'s own body awaits (not a nested owner's).
-    fn mark_owner_bound(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId) -> Result<bool, Halt> {
+    /// Only the pre-2021 whole-binding pass walks nested bodies. Precise capture
+    /// replays each child's free places, so revisiting its locals here would cost
+    /// quadratic work for deeply nested owners.
+    fn mark_owner_bound(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, whole: bool) -> Result<bool, Halt> {
         cp.bound.clear();
         cp.sweep.clear();
-        cp.sweep.push((owner, false));
+        append(&mut cp.sweep, (owner, false), self.alloc)?;
         let mut suspends = false;
         let mut steps = 0usize;
         while let Some((e, nested)) = cp.sweep.pop() {
             steps += 1;
-            if steps > self.body.exprs.len() + 1 {
+            if steps > self.body.exprs.len() + 1 || cp.sweep.len() > (self.body.exprs.len() + 1).saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             let node = self.body.expr(e)?;
@@ -701,12 +748,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 suspends = true;
             }
             let inner = nested || (e != owner && matches!(node, Expr::AsyncBlock { .. } | Expr::Closure { .. } | Expr::ConstBlock { .. }));
+            if inner && !whole {
+                continue;
+            }
             cp.exprs.clear();
             cp.pats.clear();
             self.expr_children(e, &mut cp.exprs, &mut cp.pats)?;
             self.mark_bound(&mut cp.pats, &mut cp.bound)?;
             for &c in cp.exprs.iter().rev() {
-                cp.sweep.push((c, inner));
+                append(&mut cp.sweep, (c, inner), self.alloc)?;
             }
         }
         Ok(suspends)
@@ -718,28 +768,29 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn whole_bindings(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, is_move: bool) -> Result<(), Halt> {
         cp.mentioned.clear();
         cp.sweep.clear();
-        cp.sweep.push((owner, false));
+        append(&mut cp.sweep, (owner, false), self.alloc)?;
         let mode = if is_move { PlaceMode::ByValue } else { PlaceMode::ImmBorrow };
         let mut steps = 0usize;
         while let Some((e, _)) = cp.sweep.pop() {
             steps += 1;
-            if steps > self.body.exprs.len() + 1 {
+            if steps > self.body.exprs.len() + 1 || cp.sweep.len() > (self.body.exprs.len() + 1).saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            if let Expr::Local(p) = self.body.expr(e)?
-                && !cp.bound.contains_or_oob(p)
-                && !cp.mentioned.contains(p)
-            {
-                cp.mentioned.insert(p);
-                let base_ty = self.ty.resolve(self.local_ty[p.ix()])?;
-                let place = PlaceRef { base: p, base_ty, start: cp.arena.len() as u32, len: 0 };
-                self.merge(cp, place, mode);
+            if let Expr::Local(p) = self.body.expr(e)? {
+                if !cp.bound.contains(p) && !cp.mentioned.contains(p) {
+                    if !cp.mentioned.insert_checked(p) {
+                        return Err(CheckError::Malformed(Malformed::Pat(p)).into());
+                    }
+                    let base_ty = self.ty.resolve(*self.local_ty.get(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))?)?;
+                    let place = PlaceRef { base: p, base_ty, start: crate::table_index(cp.arena.len())?, len: 0 };
+                    self.merge(cp, place, mode)?;
+                }
             }
             cp.exprs.clear();
             cp.pats.clear();
             self.expr_children(e, &mut cp.exprs, &mut cp.pats)?;
             for &c in cp.exprs.iter().rev() {
-                cp.sweep.push((c, false));
+                append(&mut cp.sweep, (c, false), self.alloc)?;
             }
         }
         Ok(())
@@ -749,11 +800,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// expression chain, so a chain of `d` adjusted links costs `d * d`; the cap allows that for
     /// any chain a body holds and stops a runaway.
     fn arena_cap(&self) -> usize {
-        self.walk_limit().saturating_mul(64).max(1 << 20)
+        self.walk_limit().saturating_mul(64).max(1 << 20).min(idx(u32::MAX))
     }
 
     fn walk_limit(&self) -> usize {
-        8 * (self.body.exprs.len() + self.body.pats.len() + self.body.stmts.len()) + 64
+        self.body.exprs.len().saturating_add(self.body.pats.len()).saturating_add(self.body.stmts.len())
+            .saturating_mul(8).saturating_add(64)
     }
 
     fn run_tasks(&mut self, cp: &mut CapturePlaces<'a>) -> Result<(), Halt> {
@@ -761,7 +813,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let mut steps = 0usize;
         while let Some(task) = cp.tasks.pop() {
             steps += 1;
-            if steps > limit || cp.tasks.len() > limit {
+            if steps > limit || cp.tasks.len() > limit.saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             match task {
@@ -774,14 +826,14 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 Task::Borrow(e, mode) => {
                     let place = self.cat(cp, e, true)?;
                     if let Some(place) = place {
-                        self.borrow(cp, place, mode);
+                        self.borrow(cp, place, mode)?;
                     }
                     let need = if mode >= PlaceMode::UniqueImmBorrow { Mutbl::Mut } else { Mutbl::Not };
                     self.walk(cp, e, need)?;
                 }
                 Task::Pat { pat, init, guard, plain_let } => {
                     if let Some(place) = self.cat(cp, init, true)? {
-                        cp.scrutinees.push(place);
+                        append(&mut cp.scrutinees, place, self.alloc)?;
                         cp.pat_ctx = Some(init);
                         let res = self.walk_pat(cp, pat, place, guard, plain_let);
                         cp.pat_ctx = None;
@@ -797,81 +849,92 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// `walk_expr`: the adjustments' uses, then the sub-expressions as tasks (pushed last
     /// first, so they run in source order).
     fn walk(&mut self, cp: &mut CapturePlaces<'a>, e: ExprId, need: Mutbl) -> Result<(), Halt> {
-        self.walk_adjustment(cp, e, need)?;
+        if self.body.verification_block(e) {
+            return Ok(());
+        }
+        let need = self.walk_adjustment(cp, e, need)?;
         let b = self.body;
         match b.expr(e)? {
             Expr::Missing => return Err(gap(At::Expr(e), CaptureGapKind::Missing)),
             Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Continue { .. } | Expr::Underscore | Expr::OffsetOf { .. } => {}
             // An inline constant sees no local of the body.
             Expr::ConstBlock { .. } => {}
-            Expr::Paren(i) => cp.tasks.push(Task::Walk(i, need)),
-            Expr::Field { base, .. } | Expr::TupleField { base, .. } => cp.tasks.push(Task::Walk(base, need)),
-            Expr::Unary { op: UnOp::Deref, operand } => cp.tasks.push(Task::Walk(operand, need)),
-            Expr::Unary { operand, .. } | Expr::Cast { operand, .. } | Expr::Await(operand) | Expr::Do(operand) | Expr::Defer(operand) | Expr::Loop { body: operand } => {
-                cp.tasks.push(Task::Consume(operand));
+            Expr::Paren(i) => append(&mut cp.tasks, Task::Walk(i, need), self.alloc)?,
+            Expr::Field { base, .. } | Expr::TupleField { base, .. } => append(&mut cp.tasks, Task::Walk(base, need), self.alloc)?,
+            Expr::Unary { op: UnOp::Deref, operand } => {
+                // Writing through a raw pointer only reads the pointer, including
+                // when the pointer is itself obtained by overloaded indexing.
+                let &operand_ty = self.expr_ty.get(operand.ix()).ok_or(CheckError::Malformed(Malformed::Expr(operand)))?;
+                let ty = self.try_structurally_resolve(operand_ty)?;
+                let operand_need = if matches!(self.view(ty), TyView::Ptr(..)) { Mutbl::Not } else { need };
+                append(&mut cp.tasks, Task::Walk(operand, operand_need), self.alloc)?;
             }
-            Expr::Repeat { elem, .. } => cp.tasks.push(Task::Consume(elem)),
-            Expr::Break { value, .. } | Expr::Return { value } => cp.tasks.extend(value.map(Task::Consume)),
-            Expr::Become { value } => cp.tasks.push(Task::Consume(value)),
+            Expr::Unary { operand, .. } | Expr::Cast { operand, .. } | Expr::Await(operand) | Expr::Do(operand) | Expr::Defer(operand) | Expr::Loop { body: operand } => {
+                append(&mut cp.tasks, Task::Consume(operand), self.alloc)?;
+            }
+            Expr::Repeat { elem, .. } => append(&mut cp.tasks, Task::Consume(elem), self.alloc)?,
+            Expr::Break { value, .. } | Expr::Return { value } => with alloc = self.alloc { cp.tasks.try_extend_from_iter(value.map(Task::Consume)) }.map_err(table_alloc)?,
+            Expr::Become { value } => append(&mut cp.tasks, Task::Consume(value), self.alloc)?,
             // A comparison takes its operands by reference (rustc's autoref of `PartialEq` and
             // `PartialOrd`, present when the closure is analysed); the others by value.
             Expr::Binary { op, lhs, rhs } => {
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
-                    cp.tasks.push(Task::Borrow(rhs, PlaceMode::ImmBorrow));
-                    cp.tasks.push(Task::Borrow(lhs, PlaceMode::ImmBorrow));
+                    append(&mut cp.tasks, Task::Borrow(rhs, PlaceMode::ImmBorrow), self.alloc)?;
+                    append(&mut cp.tasks, Task::Borrow(lhs, PlaceMode::ImmBorrow), self.alloc)?;
                 } else {
-                    cp.tasks.push(Task::Consume(rhs));
-                    cp.tasks.push(Task::Consume(lhs));
+                    append(&mut cp.tasks, Task::Consume(rhs), self.alloc)?;
+                    append(&mut cp.tasks, Task::Consume(lhs), self.alloc)?;
                 }
             }
-            Expr::Assign { lhs, rhs } => match b.expr(lhs)? {
+            Expr::Assign { lhs, rhs } => {
                 // `_ = rhs` is `let _ = rhs;`: the right side is walked, not consumed.
-                Expr::Underscore => cp.tasks.push(Task::Walk(rhs, Mutbl::Not)),
-                Expr::Tuple { .. } | Expr::Array { .. } | Expr::Struct { .. } | Expr::Call { .. } => {
+                let dest = b.expr(lhs)?;
+                if matches!(dest, Expr::Underscore) {
+                    append(&mut cp.tasks, Task::Walk(rhs, Mutbl::Not), self.alloc)?;
+                } else if matches!(dest, Expr::Tuple { .. } | Expr::Array { .. } | Expr::Struct { .. } | Expr::Record { .. } | Expr::Call { .. }) {
                     return Err(gap(At::Expr(e), CaptureGapKind::DestructuringAssign));
-                }
-                _ => {
-                    cp.tasks.push(Task::Consume(rhs));
-                    cp.tasks.push(Task::Borrow(lhs, PlaceMode::MutBorrow));
+                } else {
+                    append(&mut cp.tasks, Task::Consume(rhs), self.alloc)?;
+                    append(&mut cp.tasks, Task::Borrow(lhs, PlaceMode::MutBorrow), self.alloc)?;
                 }
             },
             // Builtin: the place is mutated; overloaded: borrowed `&mut` by the operator's autoref.
             Expr::AssignOp { lhs, rhs, .. } => {
-                cp.tasks.push(Task::Consume(rhs));
-                cp.tasks.push(Task::Borrow(lhs, PlaceMode::MutBorrow));
+                append(&mut cp.tasks, Task::Consume(rhs), self.alloc)?;
+                append(&mut cp.tasks, Task::Borrow(lhs, PlaceMode::MutBorrow), self.alloc)?;
             }
-            Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => cp.tasks.push(Task::Borrow(operand, PlaceMode::of(mutbl))),
-            Expr::OutRef { operand } => cp.tasks.push(Task::Borrow(operand, PlaceMode::MutBorrow)),
+            Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => append(&mut cp.tasks, Task::Borrow(operand, PlaceMode::of(mutbl)), self.alloc)?,
+            Expr::OutRef { operand } => append(&mut cp.tasks, Task::Borrow(operand, PlaceMode::MutBorrow), self.alloc)?,
             Expr::Tuple { elems } | Expr::Array { elems } => {
                 for &x in b.expr_list(elems)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(x));
+                    append(&mut cp.tasks, Task::Consume(x), self.alloc)?;
                 }
             }
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                 if let Some(base) = base.expr() {
-                    cp.tasks.push(Task::Walk(base, Mutbl::Not));
-                    cp.tasks.push(Task::Fru { expr: e, base });
+                    append(&mut cp.tasks, Task::Walk(base, Mutbl::Not), self.alloc)?;
+                    append(&mut cp.tasks, Task::Fru { expr: e, base }, self.alloc)?;
                 }
                 for fi in b.field_init_list(fields)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(fi.expr));
+                    append(&mut cp.tasks, Task::Consume(fi.expr), self.alloc)?;
                 }
             }
             Expr::Index { base, index } => {
-                cp.tasks.push(Task::Consume(index));
+                append(&mut cp.tasks, Task::Consume(index), self.alloc)?;
                 if self.place_index_is_builtin(cp, base, index)? {
-                    cp.tasks.push(Task::Walk(base, need));
+                    append(&mut cp.tasks, Task::Walk(base, need), self.alloc)?;
                 } else {
                     // `Index::index(&base, i)`: the base is borrowed, mutably where the place is
                     // used mutably (`IndexMut`).
-                    cp.tasks.push(Task::Borrow(base, PlaceMode::of(need)));
+                    append(&mut cp.tasks, Task::Borrow(base, PlaceMode::of(need)), self.alloc)?;
                 }
             }
             Expr::Call { callee, args } => {
                 self.capture_using_args_places(cp, e)?;
                 for &x in b.expr_list(args)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(x));
+                    append(&mut cp.tasks, Task::Consume(x), self.alloc)?;
                 }
-                let t = self.ty.resolve(self.expr_ty[callee.ix()])?;
+                let t = self.ty.resolve(*self.expr_ty.get(callee.ix()).ok_or(CheckError::Malformed(Malformed::Expr(callee)))?)?;
                 let task = if cp.calls.binary_search(&e).is_ok() || matches!(self.view(t), TyView::FnDef(..) | TyView::FnPtr(..)) {
                     // A selected `Fn*` call's autoref is the callee's adjustment row.
                     Task::Consume(callee)
@@ -883,64 +946,73 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         None => return Err(gap(At::Expr(e), CaptureGapKind::CallMode)),
                     }
                 };
-                cp.tasks.push(task);
+                append(&mut cp.tasks, task, self.alloc)?;
             }
             Expr::MethodCall { receiver, args, .. } => {
                 self.capture_using_args_places(cp, e)?;
                 for &x in b.expr_list(args)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(x));
+                    append(&mut cp.tasks, Task::Consume(x), self.alloc)?;
                 }
-                cp.tasks.push(Task::Consume(receiver));
+                append(&mut cp.tasks, Task::Consume(receiver), self.alloc)?;
             }
             Expr::Block { stmts, tail, .. } => {
-                cp.tasks.extend(tail.map(Task::Consume));
+                with alloc = self.alloc { cp.tasks.try_extend_from_iter(tail.map(Task::Consume)) }.map_err(table_alloc)?;
                 for &s in b.stmt_list(stmts)?.iter().rev() {
+                    if b.ghost_let(s) {
+                        continue;
+                    }
                     match b.stmt(s)? {
                         // `walk_local`: the initializer is walked, its place matched, then the
                         // `else` block.
                         Stmt::Let { pat, init: Some(init), else_, .. } => {
-                            cp.tasks.extend(else_.map(Task::Consume));
-                            cp.tasks.push(Task::Pat { pat, init, guard: false, plain_let: true });
-                            cp.tasks.push(Task::Walk(init, Mutbl::Not));
+                            with alloc = self.alloc { cp.tasks.try_extend_from_iter(else_.map(Task::Consume)) }.map_err(table_alloc)?;
+                            append(&mut cp.tasks, Task::Pat { pat, init, guard: false, plain_let: true }, self.alloc)?;
+                            let need = if self.binds_ref_mut(pat, &mut cp.pats)? { Mutbl::Mut } else { Mutbl::Not };
+                            append(&mut cp.tasks, Task::Walk(init, need), self.alloc)?;
                         }
                         Stmt::Let { init: None, .. } | Stmt::Item => {}
-                        Stmt::Expr { expr, .. } => cp.tasks.push(Task::Consume(expr)),
+                        Stmt::Expr { expr, .. } => append(&mut cp.tasks, Task::Consume(expr), self.alloc)?,
                     }
                 }
             }
             Expr::If { cond, then, else_ } => {
-                cp.tasks.extend(else_.map(Task::Consume));
-                cp.tasks.push(Task::Consume(then));
-                cp.tasks.push(Task::Consume(cond));
+                with alloc = self.alloc { cp.tasks.try_extend_from_iter(else_.map(Task::Consume)) }.map_err(table_alloc)?;
+                append(&mut cp.tasks, Task::Consume(then), self.alloc)?;
+                append(&mut cp.tasks, Task::Consume(cond), self.alloc)?;
             }
             Expr::Let { pat, init } => {
-                cp.tasks.push(Task::Pat { pat, init, guard: false, plain_let: false });
-                cp.tasks.push(Task::Walk(init, Mutbl::Not));
+                append(&mut cp.tasks, Task::Pat { pat, init, guard: false, plain_let: false }, self.alloc)?;
+                let need = if self.binds_ref_mut(pat, &mut cp.pats)? { Mutbl::Mut } else { Mutbl::Not };
+                append(&mut cp.tasks, Task::Walk(init, need), self.alloc)?;
             }
             Expr::Match { scrutinee, arms } => {
+                let mut need = Mutbl::Not;
                 for arm in b.arm_list(arms)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(arm.body));
-                    cp.tasks.extend(arm.guard.map(Task::Consume));
-                    cp.tasks.push(Task::Pat { pat: arm.pat, init: scrutinee, guard: arm.guard.is_some(), plain_let: false });
+                    if need == Mutbl::Not && self.binds_ref_mut(arm.pat, &mut cp.pats)? {
+                        need = Mutbl::Mut;
+                    }
+                    append(&mut cp.tasks, Task::Consume(arm.body), self.alloc)?;
+                    with alloc = self.alloc { cp.tasks.try_extend_from_iter(arm.guard.map(Task::Consume)) }.map_err(table_alloc)?;
+                    append(&mut cp.tasks, Task::Pat { pat: arm.pat, init: scrutinee, guard: arm.guard.is_some(), plain_let: false }, self.alloc)?;
                 }
-                cp.tasks.push(Task::Walk(scrutinee, Mutbl::Not));
+                append(&mut cp.tasks, Task::Walk(scrutinee, need), self.alloc)?;
             }
             // `format_args!` takes each argument by shared reference.
             Expr::FormatArgs { args, .. } => {
                 for &x in b.expr_list(args)?.iter().rev() {
-                    cp.tasks.push(Task::Borrow(x, PlaceMode::ImmBorrow));
+                    append(&mut cp.tasks, Task::Borrow(x, PlaceMode::ImmBorrow), self.alloc)?;
                 }
             }
             Expr::Asm { operands, .. } => {
                 for o in b.asm_operand_list(operands)?.iter().rev() {
                     match (o.kind, o.out_expr) {
-                        (AsmKind::In | AsmKind::Label, _) => cp.tasks.push(Task::Consume(o.expr)),
+                        (AsmKind::In | AsmKind::Label, _) => append(&mut cp.tasks, Task::Consume(o.expr), self.alloc)?,
                         (AsmKind::InOut | AsmKind::InLateOut, Some(out)) => {
-                            cp.tasks.push(Task::Borrow(out, PlaceMode::MutBorrow));
-                            cp.tasks.push(Task::Consume(o.expr));
+                            append(&mut cp.tasks, Task::Borrow(out, PlaceMode::MutBorrow), self.alloc)?;
+                            append(&mut cp.tasks, Task::Consume(o.expr), self.alloc)?;
                         }
                         (AsmKind::Out | AsmKind::LateOut | AsmKind::InOut | AsmKind::InLateOut, _) => {
-                            cp.tasks.push(Task::Borrow(o.expr, PlaceMode::MutBorrow));
+                            append(&mut cp.tasks, Task::Borrow(o.expr, PlaceMode::MutBorrow), self.alloc)?;
                         }
                         (AsmKind::Sym | AsmKind::Const, _) => {}
                     }
@@ -954,33 +1026,33 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// Records RFC 2229 capture places for outer `using` capability bindings implicitly threaded
     /// into call or method-call expression `call`.
     fn capture_using_args_places(&mut self, cp: &mut CapturePlaces<'a>, call: ExprId) -> Result<(), Halt> {
-        let n = self.call_using_args.len();
-        for i in 0..n {
-            let (c, _, binding, pass, _) = self.call_using_args[i];
+        let first = self.call_using_args.partition_point(|row| row.0 < call);
+        for i in first..self.call_using_args.len() {
+            let (c, _, binding, pass, _) = *self.call_using_args.get(i).ok_or(CheckError::Malformed(Malformed::Expr(call)))?;
             if c != call {
-                continue;
+                break;
             }
             if matches!(pass, crate::columns::UsingPassMode::CanonicalDefault { .. }) {
                 continue;
             }
-            if cp.bound.contains_or_oob(binding) {
+            if cp.bound.contains(binding) {
                 continue;
             }
-            let base_ty = self.ty.resolve(self.local_ty[binding.ix()])?;
-            let place = PlaceRef { base: binding, base_ty, start: cp.arena.len() as u32, len: 0 };
+            let base_ty = self.ty.resolve(*self.local_ty.get(binding.ix()).ok_or(CheckError::Malformed(Malformed::Pat(binding)))?)?;
+            let place = PlaceRef { base: binding, base_ty, start: crate::table_index(cp.arena.len())?, len: 0 };
             match pass {
                 crate::columns::UsingPassMode::CopyLocal => {
                     self.consume_or_copy(cp, Some(place), At::Expr(call))?;
                 }
                 crate::columns::UsingPassMode::Borrow { mutbl: Mutbl::Mut }
                 | crate::columns::UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => {
-                    self.borrow(cp, place, PlaceMode::MutBorrow);
+                    self.borrow(cp, place, PlaceMode::MutBorrow)?;
                 }
                 crate::columns::UsingPassMode::Borrow { mutbl: Mutbl::Not }
                 | crate::columns::UsingPassMode::Reborrow { mutbl: Mutbl::Not }
                 | crate::columns::UsingPassMode::Convert { .. }
                 | crate::columns::UsingPassMode::Unsize { .. } => {
-                    self.borrow(cp, place, PlaceMode::ImmBorrow);
+                    self.borrow(cp, place, PlaceMode::ImmBorrow)?;
                 }
                 crate::columns::UsingPassMode::CanonicalDefault { .. } => {}
             }
@@ -998,25 +1070,35 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         };
         let limit = self.arena_cap();
         for i in p.first..p.end {
-            let c = cp.done_places[i as usize];
+            let c = *cp.done_places.get(idx(i)).ok_or(CheckError::Malformed(Malformed::Expr(child)))?;
+            // A finished child passed merge's root-slot bounds check.
             if cp.bound.contains_or_oob(c.base) {
                 continue;
             }
-            if cp.arena.len() + c.len as usize > limit {
+            if cp.arena.len().saturating_add(idx(c.len)) > limit {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            let start = cp.arena.len() as u32;
-            for j in 0..c.len {
-                let proj = cp.done_arena[(c.start + j) as usize];
-                cp.arena.push(proj);
-            }
+            let start = crate::table_index(cp.arena.len())?;
+            let run = projections(&cp.done_arena, c.start, c.len)
+                .ok_or(CheckError::Malformed(Malformed::Expr(child)))?;
+            with alloc = self.alloc { cp.arena.try_extend_from_slice(run) }.map_err(table_alloc)?;
             let place = PlaceRef { base: c.base, base_ty: c.base_ty, start, len: c.len };
             match c.mode {
                 PlaceMode::ByValue => self.consume_or_copy(cp, Some(place), At::Expr(child))?,
-                mode => self.borrow(cp, place, mode),
+                mode @ (PlaceMode::ImmBorrow | PlaceMode::UniqueImmBorrow | PlaceMode::MutBorrow) => {
+                    self.borrow(cp, place, mode)?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn capture_adjustment(&self, cp: &CapturePlaces<'a>, e: ExprId, r: usize) -> Result<(AdjustKind, Ty), CheckError> {
+        let bad = CheckError::Malformed(Malformed::Expr(e));
+        let &(_, row) = cp.adjust_ix.get(r).ok_or(bad)?;
+        let kind = *self.adjust.column::<1>().get(idx(row)).ok_or(bad)?;
+        let target = *self.adjust.column::<2>().get(idx(row)).ok_or(bad)?;
+        Ok((kind, target))
     }
 
     /// Whether `base[index]` is the builtin index of an array or slice by `usize` (rules/
@@ -1024,11 +1106,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn place_index_is_builtin(&mut self, cp: &CapturePlaces<'a>, base: ExprId, index: ExprId) -> Result<bool, Stop> {
         let rows = cp.rows(base);
         let t = match rows.end.checked_sub(1).filter(|&last| last >= rows.start) {
-            Some(last) => self.adjust.column::<2>()[cp.adjust_ix[last].1 as usize],
-            None => self.expr_ty[base.ix()],
+            Some(last) => self.capture_adjustment(cp, base, last)?.1,
+            None => *self.expr_ty.get(base.ix()).ok_or(CheckError::Malformed(Malformed::Expr(base)))?,
         };
         let t = self.ty.resolve(t)?;
-        let i = self.ty.resolve(self.expr_ty[index.ix()])?;
+        let i = self.ty.resolve(*self.expr_ty.get(index.ix()).ok_or(CheckError::Malformed(Malformed::Expr(index)))?)?;
         Ok(matches!(self.view(t), TyView::Array(..) | TyView::Slice(_))
             && matches!(self.view(i), TyView::Uint(crate::ids::UintTy::Usize)))
     }
@@ -1038,59 +1120,56 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn cat(&mut self, cp: &mut CapturePlaces<'a>, e: ExprId, adjusted: bool) -> Result<Option<PlaceRef>, Halt> {
         cp.chain.clear();
         let mut x = e;
-        let leaf = loop {
+        let p = loop {
             if cp.chain.len() > self.body.exprs.len() {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            cp.chain.push(x);
-            match self.body.expr(x)? {
-                Expr::Paren(i) => x = i,
-                Expr::Field { base, .. } | Expr::TupleField { base, .. } | Expr::Index { base, .. } => x = base,
-                Expr::Unary { op: UnOp::Deref, operand } => x = operand,
-                Expr::Local(p) => break Some(p),
-                _ => break None,
+            append(&mut cp.chain, x, self.alloc)?;
+            let node = self.body.expr(x)?;
+            if let Expr::Local(p) = node {
+                break p;
             }
+            let (Expr::Paren(base) | Expr::Field { base, .. } | Expr::TupleField { base, .. }
+                | Expr::Index { base, .. } | Expr::Unary { op: UnOp::Deref, operand: base }) = node else {
+                return Ok(None);
+            };
+            x = base;
         };
-        let Some(p) = leaf else { return Ok(None) };
-        if cp.bound.contains_or_oob(p) {
+        if cp.bound.contains(p) {
             return Ok(None);
         }
         let limit = self.arena_cap();
-        let base_ty = self.ty.resolve(self.local_ty[p.ix()])?;
-        let mut place = PlaceRef { base: p, base_ty, start: cp.arena.len() as u32, len: 0 };
+        let base_ty = self.ty.resolve(*self.local_ty.get(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))?)?;
+        let mut place = PlaceRef { base: p, base_ty, start: crate::table_index(cp.arena.len())?, len: 0 };
         let n = cp.chain.len();
         for k in (0..n).rev() {
-            let x = cp.chain[k];
+            let x = *cp.chain.get(k).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
             if k + 1 < n {
-                let child = cp.chain[k + 1];
-                match self.body.expr(x)? {
-                    Expr::Paren(_) => {}
-                    Expr::Field { .. } | Expr::TupleField { .. } => {
-                        let Some((variant, field)) = cp.field(x) else {
-                            return Err(gap(At::Expr(x), CaptureGapKind::FieldRow));
-                        };
-                        let ty = self.ty.resolve(self.expr_ty[x.ix()])?;
-                        place = cp.extend(place, ProjKind::Field { variant, field }, ty, limit)?;
+                let child = *cp.chain.get(k + 1).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
+                let node = self.body.expr(x)?;
+                if matches!(node, Expr::Field { .. } | Expr::TupleField { .. }) {
+                    let Some((variant, field)) = cp.field(x) else {
+                        return Err(gap(At::Expr(x), CaptureGapKind::FieldRow));
+                    };
+                    let ty = self.ty.resolve(*self.expr_ty.get(x.ix()).ok_or(CheckError::Malformed(Malformed::Expr(x)))?)?;
+                    place = cp.extend(place, ProjKind::Field { variant, field }, ty, limit, self.alloc)?;
+                } else if matches!(node, Expr::Unary { op: UnOp::Deref, .. }) {
+                    // An overloaded `*` is already applied as the operand's last row.
+                    let rows = cp.rows(child);
+                    let overloaded = rows.end > rows.start
+                        && matches!(self.capture_adjustment(cp, child, rows.end - 1)?.0, AdjustKind::Deref { overloaded: Some(_) });
+                    if !overloaded {
+                        let ty = self.ty.resolve(*self.expr_ty.get(x.ix()).ok_or(CheckError::Malformed(Malformed::Expr(x)))?)?;
+                        place = cp.extend(place, ProjKind::Deref, ty, limit, self.alloc)?;
                     }
-                    Expr::Unary { .. } => {
-                        // An overloaded `*` is its operand's last row (rules/op.rs), applied
-                        // with the operand's rows below.
-                        let rows = cp.rows(child);
-                        let overloaded = rows.end > rows.start
-                            && matches!(self.adjust.column::<1>()[cp.adjust_ix[rows.end - 1].1 as usize], AdjustKind::Deref { overloaded: Some(_) });
-                        if !overloaded {
-                            let ty = self.ty.resolve(self.expr_ty[x.ix()])?;
-                            place = cp.extend(place, ProjKind::Deref, ty, limit)?;
-                        }
+                } else if let Expr::Index { index, .. } = node {
+                    if !self.place_index_is_builtin(cp, child, index)? {
+                        return Ok(None);
                     }
-                    Expr::Index { index, .. } => {
-                        if !self.place_index_is_builtin(cp, child, index)? {
-                            return Ok(None);
-                        }
-                        let ty = self.ty.resolve(self.expr_ty[x.ix()])?;
-                        place = cp.extend(place, ProjKind::Index, ty, limit)?;
-                    }
-                    _ => return Err(CheckError::Malformed(Malformed::Expr(x)).into()),
+                    let ty = self.ty.resolve(*self.expr_ty.get(x.ix()).ok_or(CheckError::Malformed(Malformed::Expr(x)))?)?;
+                    place = cp.extend(place, ProjKind::Index, ty, limit, self.alloc)?;
+                } else if !matches!(node, Expr::Paren(_)) {
+                    return Err(CheckError::Malformed(Malformed::Expr(x)).into());
                 }
             }
             if k > 0 || adjusted {
@@ -1107,24 +1186,26 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// rvalue (a borrow, an overloaded deref, a coercion).
     fn apply_rows(&mut self, cp: &mut CapturePlaces<'a>, x: ExprId, place: PlaceRef, limit: usize) -> Result<Option<PlaceRef>, Halt> {
         let mut place = place;
-        let mut before = self.ty.resolve(self.expr_ty[x.ix()])?;
+        let mut before = self.ty.resolve(*self.expr_ty.get(x.ix()).ok_or(CheckError::Malformed(Malformed::Expr(x)))?)?;
         for r in cp.rows(x) {
-            let row = cp.adjust_ix[r].1 as usize;
-            let kind = self.adjust.column::<1>()[row];
-            let target = self.ty.resolve(self.adjust.column::<2>()[row])?;
+            let (kind, target) = self.capture_adjustment(cp, x, r)?;
+            let target = self.ty.resolve(target)?;
             match kind {
                 AdjustKind::Deref { overloaded } => match (self.view(before), self.view(target), overloaded) {
                     // The slice step of an array (rules/field.rs): the same place, unsized.
                     (TyView::Array(..), TyView::Slice(_), None) => {}
-                    (TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..), _, None) => place = cp.extend(place, ProjKind::Deref, target, limit)?,
+                    (TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..), _, None) => place = cp.extend(place, ProjKind::Deref, target, limit, self.alloc)?,
                     // `Box`'s deref is builtin (the place `*b`), whatever the row says.
                     (TyView::Adt(k, _), _, Some(_)) if Some(k) == cp.owned_box => {
-                        place = cp.extend(place, ProjKind::Deref, target, limit)?;
+                        place = cp.extend(place, ProjKind::Deref, target, limit, self.alloc)?;
                     }
                     (_, _, Some(_)) => return Ok(None),
                     (_, _, None) => return Err(CheckError::Malformed(Malformed::Expr(x)).into()),
                 },
-                _ => return Ok(None),
+                AdjustKind::Borrow { .. } | AdjustKind::NeverToAny | AdjustKind::ReifyFnPointer
+                | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer | AdjustKind::MutToConstPointer
+                | AdjustKind::Unsize | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
+                | AdjustKind::RecordProject | AdjustKind::UniformityWiden => return Ok(None),
             }
             before = target;
         }
@@ -1134,29 +1215,42 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// `walk_adjustment`: the uses `e`'s adjustment rows make of its place. `need` is how the
     /// adjusted value's place is used; read backwards, a borrow row sets it for the rows before,
     /// a deref passes it on (rustc's `convert_place_derefs_to_mutable`), any other row clears it.
-    fn walk_adjustment(&mut self, cp: &mut CapturePlaces<'a>, e: ExprId, need: Mutbl) -> Result<(), Halt> {
+    /// Return the need on the unadjusted place so a method autoref reaches
+    /// overloaded projections on the receiver's base, not just this expression.
+    fn walk_adjustment(&mut self, cp: &mut CapturePlaces<'a>, e: ExprId, need: Mutbl) -> Result<Mutbl, Halt> {
         let rows = cp.rows(e);
-        if rows.is_empty() {
-            return Ok(());
+        // Pure built-in derefs have no implicit uses. Re-categorizing every
+        // prefix of a field chain here would duplicate the leaf's entire walk.
+        let mut all_builtin = true;
+        for r in rows.clone() {
+            if !matches!(self.capture_adjustment(cp, e, r)?.0, AdjustKind::Deref { overloaded: None }) {
+                all_builtin = false;
+                break;
+            }
+        }
+        if all_builtin {
+            return Ok(need);
         }
         cp.needs.clear();
         let mut cur = need;
         for r in rows.clone().rev() {
-            cp.needs.push(cur);
-            cur = match self.adjust.column::<1>()[cp.adjust_ix[r].1 as usize] {
+            append(&mut cp.needs, cur, self.alloc)?;
+            cur = match self.capture_adjustment(cp, e, r)?.0 {
                 AdjustKind::Borrow { mutbl, .. } => mutbl,
                 AdjustKind::Deref { .. } => cur,
-                _ => Mutbl::Not,
+                AdjustKind::NeverToAny | AdjustKind::ReifyFnPointer | AdjustKind::ClosureFnPointer
+                | AdjustKind::UnsafeFnPointer | AdjustKind::MutToConstPointer | AdjustKind::Unsize
+                | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden | AdjustKind::RecordProject
+                | AdjustKind::UniformityWiden => Mutbl::Not,
             };
         }
         cp.needs.reverse();
         let limit = self.arena_cap();
         let mut place = self.cat(cp, e, false)?;
-        let mut before = self.ty.resolve(self.expr_ty[e.ix()])?;
+        let mut before = self.ty.resolve(*self.expr_ty.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))?)?;
         for (i, r) in rows.enumerate() {
-            let row = cp.adjust_ix[r].1 as usize;
-            let kind = self.adjust.column::<1>()[row];
-            let target = self.ty.resolve(self.adjust.column::<2>()[row])?;
+            let (kind, target) = self.capture_adjustment(cp, e, r)?;
+            let target = self.ty.resolve(target)?;
             match kind {
                 AdjustKind::NeverToAny
                 | AdjustKind::ReifyFnPointer
@@ -1181,35 +1275,35 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     };
                     match (builtin, place) {
                         (None, _) | (_, None) => {}
-                        (Some(true), Some(p)) => place = Some(cp.extend(p, ProjKind::Deref, target, limit)?),
+                        (Some(true), Some(p)) => place = Some(cp.extend(p, ProjKind::Deref, target, limit, self.alloc)?),
                         (Some(false), Some(p)) => {
                             // `Deref::deref(&place)` (or `deref_mut` where the result is used
                             // mutably): an autoref of the place.
-                            let m = overloaded.unwrap_or(Mutbl::Not).max(cp.needs[i]);
-                            self.borrow(cp, p, PlaceMode::of(m));
+                            let m = overloaded.unwrap_or(Mutbl::Not).max(*cp.needs.get(i).ok_or(CheckError::Malformed(Malformed::Expr(e)))?);
+                            self.borrow(cp, p, PlaceMode::of(m))?;
                             place = None;
                         }
                     }
                 }
                 AdjustKind::Borrow { mutbl, .. } => {
                     if let Some(p) = place {
-                        self.borrow(cp, p, PlaceMode::of(mutbl));
+                        self.borrow(cp, p, PlaceMode::of(mutbl))?;
                     }
                     place = None;
                 }
             }
             before = target;
         }
-        Ok(())
+        Ok(cur)
     }
 
     /// `consume_or_copy`: a `Copy` place is read (a shared borrow), any other moved.
     fn consume_or_copy(&mut self, cp: &mut CapturePlaces<'a>, place: Option<PlaceRef>, at: At) -> Result<(), Halt> {
         let Some(place) = place else { return Ok(()) };
-        let t = cp.place_ty(place);
+        let t = cp.place_ty(place)?;
         match self.copy_of(cp, t)? {
-            Copyness::Copy => self.borrow(cp, place, PlaceMode::ImmBorrow),
-            Copyness::NotCopy => cp.uses.push((place, PlaceMode::ByValue, cp.pat_ctx)),
+            Copyness::Copy => self.borrow(cp, place, PlaceMode::ImmBorrow)?,
+            Copyness::NotCopy => append(&mut cp.uses, (place, PlaceMode::ByValue, cp.pat_ctx), self.alloc)?,
             Copyness::Undecided => return Err(gap(at, CaptureGapKind::CopyUndecided)),
         }
         Ok(())
@@ -1217,15 +1311,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     /// A borrow of `place`; through a raw pointer only a shared one (upvar.rs `borrow`: "Raw
     /// pointers don't inherit mutability").
-    fn borrow(&mut self, cp: &mut CapturePlaces<'a>, place: PlaceRef, mode: PlaceMode) {
+    fn borrow(&mut self, cp: &mut CapturePlaces<'a>, place: PlaceRef, mode: PlaceMode) -> Result<(), Halt> {
         let mut mode = mode;
         for i in 0..place.len {
-            if cp.proj(place, i).kind == ProjKind::Deref && matches!(self.view(cp.ty_before(place, i)), TyView::Ptr(..)) {
+            if cp.proj(place, i)?.kind == ProjKind::Deref && matches!(self.view(cp.ty_before(place, i)?), TyView::Ptr(..)) {
                 mode = PlaceMode::ImmBorrow;
                 break;
             }
         }
-        cp.uses.push((place, mode, cp.pat_ctx));
+        append(&mut cp.uses, (place, mode, cp.pat_ctx), self.alloc)?;
+        Ok(())
     }
 
     /// Whether `t` is `Copy`: decided once per type. No `Copy` lang item: nothing is (as
@@ -1257,7 +1352,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
         };
-        let _ = cp.copy_cache.insert(t, answer);
+        let _ = with alloc = self.alloc { cp.copy_cache.try_insert(t, answer) }.map_err(|r| table_alloc(r.why))?;
         Ok(answer)
     }
 
@@ -1291,9 +1386,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let end = cp.fru_ix.partition_point(|r| r.0 <= expr);
         let limit = self.arena_cap();
         for i in start..end {
-            let (_, field, ty) = cp.fru_ix[i];
+            let (_, field, ty) = *cp.fru_ix.get(i).ok_or(CheckError::Malformed(Malformed::Expr(expr)))?;
             let ty = self.ty.resolve(ty)?;
-            let p = cp.extend(place, ProjKind::Field { variant: 0, field }, ty, limit)?;
+            let p = cp.extend(place, ProjKind::Field { variant: 0, field }, ty, limit, self.alloc)?;
             self.consume_or_copy(cp, Some(p), At::Expr(base))?;
         }
         Ok(())
@@ -1311,24 +1406,25 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     /// The ADT, variant and arguments a tuple-struct or struct pattern `p` matches at type `t`.
-    fn pat_variant(&mut self, cp: &CapturePlaces<'a>, p: PatId, t: Ty) -> Result<(Adt<'w>, u32, TyList), Halt> {
+    fn pat_variant(&mut self, cp: &CapturePlaces<'a>, p: PatId, t: Ty) -> Result<(Adt<'w>, u32, &'w [Field], TyList), Halt> {
         let TyView::Adt(k, args) = self.view(t) else { return Err(gap(At::Pat(p), CaptureGapKind::PatternType)) };
         let Some(adt) = self.reads.adt(k)? else { return Err(gap(At::Pat(p), CaptureGapKind::PatternType)) };
         let variant = match cp.pat_def(p) {
             Some(Def::Ctor { variant, .. }) => variant,
             Some(Def::Adt(_)) => 0,
             Some(Def::SelfTy | Def::Alias(_)) if adt.variants.len() == 1 => 0,
-            _ => return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution)),
+            Some(Def::SelfTy | Def::Alias(_) | Def::Fn(_) | Def::Const(_) | Def::Static(..)
+                | Def::Trait(_) | Def::TyParam(_) | Def::Prim(_)) | None =>
+                return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution)),
         };
-        if variant as usize >= adt.variants.len() {
+        let Some(v) = adt.variants.get(idx(variant)) else {
             return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution));
-        }
-        Ok((adt, variant, args))
+        };
+        Ok((adt, variant, adt.checked_fields(v)?, args))
     }
 
-    /// Field `field` of `variant`'s type at `args`.
-    fn variant_field_ty(&mut self, adt: Adt<'w>, variant: u32, field: usize, args: TyList, sub: PatId) -> Result<Ty, Halt> {
-        let fields = adt.fields.get(adt.variants[variant as usize].fields.range()).unwrap_or(&[]);
+    /// Field `field` of the selected variant at `args`.
+    fn variant_field_ty(&mut self, adt: Adt<'w>, fields: &[Field], field: usize, args: TyList, sub: PatId) -> Result<Ty, Halt> {
         let Some(f) = fields.get(field).copied() else { return Err(gap(At::Pat(sub), CaptureGapKind::PatternType)) };
         let t = self.lower(adt.types, f.ty, Lower::NormalizedArgs(args), Cause::Pat(sub))?;
         Ok(self.ty.resolve(t)?)
@@ -1341,16 +1437,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn walk_pat(&mut self, cp: &mut CapturePlaces<'a>, pat: PatId, place: PlaceRef, guard: bool, plain_let: bool) -> Result<(), Halt> {
         let limit = self.arena_cap();
         cp.pat_stack.clear();
-        cp.pat_stack.push((pat, place, 0));
+        append(&mut cp.pat_stack, (pat, place, 0), self.alloc)?;
         let mut steps = 0usize;
         while let Some((p, mut place, mut mode)) = cp.pat_stack.pop() {
             steps += 1;
-            if steps > self.body.pats.len() + 1 {
+            if steps > self.body.pats.len() + 1 || cp.pat_stack.len() > (self.body.pats.len() + 1).saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             let node = self.body.pat(p)?;
-            let target = self.ty.resolve(self.pat_ty[p.ix()])?;
-            let mut t = cp.place_ty(place);
+            let target = self.ty.resolve(*self.pat_ty.get(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))?)?;
+            let mut t = cp.place_ty(place)?;
             let mut peels = 0u32;
             while t != target {
                 peels += 1;
@@ -1359,7 +1455,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     return Err(gap(At::Pat(p), CaptureGapKind::PatternType));
                 }
                 let inner = self.ty.resolve(inner)?;
-                place = cp.extend(place, ProjKind::Deref, inner, limit)?;
+                place = cp.extend(place, ProjKind::Deref, inner, limit, self.alloc)?;
                 mode = peeled_mode(mode, m);
                 t = inner;
             }
@@ -1369,7 +1465,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 Pat::Bind { ann, sub, .. } => {
                     // A guard's bindings are shared borrows of the scrutinee first (MIR's).
                     if guard {
-                        self.borrow(cp, place, PlaceMode::ImmBorrow);
+                        self.borrow(cp, place, PlaceMode::ImmBorrow)?;
                     }
                     let by_ref = match ann.by_ref {
                         Some(m) => Some(m),
@@ -1377,83 +1473,79 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         None => match mode {
                             1 => Some(Mutbl::Not),
                             2 => Some(Mutbl::Mut),
-                            _ => None,
+                            0 => None,
+                            3..=u32::MAX => return Err(gap(At::Pat(p), CaptureGapKind::PatternType)),
                         },
                     };
                     match by_ref {
                         Some(m) => {
-                            cp.pat_ref_borrows.push(place);
-                            self.borrow(cp, place, PlaceMode::of(m));
+                            append(&mut cp.pat_ref_borrows, place, self.alloc)?;
+                            self.borrow(cp, place, PlaceMode::of(m))?;
                         }
                         None => {
                             let before = cp.uses.len();
                             self.consume_or_copy(cp, Some(place), At::Pat(p))?;
                             let moved = cp.uses.len() > before && cp.uses.last().is_some_and(|u| u.1 == PlaceMode::ByValue);
                             if moved && !(plain_let && p == pat && sub.is_none()) {
-                                cp.pat_moves.push(place);
+                                append(&mut cp.pat_moves, place, self.alloc)?;
                             }
                         }
                     }
                     if let Some(s) = sub {
-                        cp.pat_stack.push((s, place, mode));
+                        append(&mut cp.pat_stack, (s, place, mode), self.alloc)?;
                     }
                 }
                 Pat::Ref { inner, .. } => {
                     let TyView::Ref(_, it) = self.view(t) else { return Err(gap(At::Pat(p), CaptureGapKind::PatternType)) };
                     let it = self.ty.resolve(it)?;
-                    let sub = cp.extend(place, ProjKind::Deref, it, limit)?;
-                    cp.pat_stack.push((inner, sub, 0));
+                    let sub = cp.extend(place, ProjKind::Deref, it, limit, self.alloc)?;
+                    append(&mut cp.pat_stack, (inner, sub, 0), self.alloc)?;
                 }
                 Pat::Tuple { elems, rest } => {
                     let TyView::Tuple(l) = self.view(t) else { return Err(gap(At::Pat(p), CaptureGapKind::PatternType)) };
-                    let n = self.ty.list_len(l) as usize;
+                    let n = idx(self.ty.list_len(l));
                     let pats = self.body.pat_list(elems)?;
                     for (i, &c) in pats.iter().enumerate().rev() {
                         let Some(at) = sub_index(i, pats.len(), rest, n).filter(|&at| at < n) else {
                             return Err(gap(At::Pat(c), CaptureGapKind::PatternType));
                         };
-                        let ty = self.ty.resolve(self.ty.list_get(l, at as u32))?;
-                        let sub = cp.extend(place, ProjKind::Field { variant: 0, field: at as u32 }, ty, limit)?;
-                        cp.pat_stack.push((c, sub, mode));
+                        let field = crate::table_index(at)?;
+                        let ty = self.ty.resolve(self.ty.list_get(l, field))?;
+                        let sub = cp.extend(place, ProjKind::Field { variant: 0, field }, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (c, sub, mode), self.alloc)?;
                     }
                 }
                 Pat::TupleStruct { elems, rest, .. } => {
                     if self.multivariant(t, At::Pat(p))? {
-                        self.borrow(cp, place, PlaceMode::ImmBorrow);
+                        self.borrow(cp, place, PlaceMode::ImmBorrow)?;
                     }
-                    let (adt, variant, args) = self.pat_variant(cp, p, t)?;
-                    let n = adt.variants[variant as usize].fields.range().len();
+                    let (adt, variant, declared, args) = self.pat_variant(cp, p, t)?;
+                    let n = declared.len();
                     let pats = self.body.pat_list(elems)?;
                     for (i, &c) in pats.iter().enumerate().rev() {
                         let Some(at) = sub_index(i, pats.len(), rest, n).filter(|&at| at < n) else {
                             return Err(gap(At::Pat(c), CaptureGapKind::PatternType));
                         };
-                        let ty = self.variant_field_ty(adt, variant, at, args, c)?;
-                        let sub = cp.extend(place, ProjKind::Field { variant, field: at as u32 }, ty, limit)?;
-                        cp.pat_stack.push((c, sub, mode));
+                        let ty = self.variant_field_ty(adt, declared, at, args, c)?;
+                        let sub = cp.extend(place, ProjKind::Field { variant, field: crate::table_index(at)? }, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (c, sub, mode), self.alloc)?;
                     }
                 }
                 Pat::Struct { fields, .. } => {
                     if self.multivariant(t, At::Pat(p))? {
-                        self.borrow(cp, place, PlaceMode::ImmBorrow);
+                        self.borrow(cp, place, PlaceMode::ImmBorrow)?;
                     }
-                    let (adt, variant, args) = self.pat_variant(cp, p, t)?;
-                    let adt_key = match self.view(t) {
-                        TyView::Adt(k, _) => Some(k),
-                        _ => None,
+                    let (adt, variant, declared, args) = self.pat_variant(cp, p, t)?;
+                    let TyView::Adt(k, _) = self.view(t) else {
+                        return Err(gap(At::Pat(p), CaptureGapKind::PatternType));
                     };
-                    let declared = adt.fields.get(adt.variants[variant as usize].fields.range()).unwrap_or(&[]);
                     for fp in self.body.field_pat_list(fields)?.iter().rev() {
-                        let at = match adt_key {
-                            Some(k) => self.find_adt_field(k, variant, declared, fp.name).map(|i| i as usize),
-                            None => declared.iter().position(|d| d.name == fp.name),
-                        };
-                        let Some(at) = at else {
+                        let Some(field) = self.find_adt_field(k, variant, declared, fp.name) else {
                             return Err(gap(At::Pat(fp.pat), CaptureGapKind::PatternField));
                         };
-                        let ty = self.variant_field_ty(adt, variant, at, args, fp.pat)?;
-                        let sub = cp.extend(place, ProjKind::Field { variant, field: at as u32 }, ty, limit)?;
-                        cp.pat_stack.push((fp.pat, sub, mode));
+                        let ty = self.variant_field_ty(adt, declared, idx(field), args, fp.pat)?;
+                        let sub = cp.extend(place, ProjKind::Field { variant, field }, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (fp.pat, sub, mode), self.alloc)?;
                     }
                 }
                 Pat::Record { fields, .. } => {
@@ -1466,40 +1558,45 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                             return Err(gap(At::Pat(fp.pat), CaptureGapKind::PatternField));
                         };
                         let ty = self.ty.resolve(self.ty.list_get(field_tys, at))?;
-                        let sub = cp.extend(place, ProjKind::Field { variant: 0, field: at }, ty, limit)?;
-                        cp.pat_stack.push((fp.pat, sub, mode));
+                        let sub = cp.extend(place, ProjKind::Field { variant: 0, field: at }, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (fp.pat, sub, mode), self.alloc)?;
                     }
                 }
                 Pat::Or { alts } => {
                     for &a in self.body.pat_list(alts)?.iter().rev() {
-                        cp.pat_stack.push((a, place, mode));
+                        append(&mut cp.pat_stack, (a, place, mode), self.alloc)?;
                     }
                 }
                 Pat::Slice { elems, rest } => {
                     let pats = self.body.pat_list(elems)?;
-                    let (elem, array) = match self.view(t) {
-                        TyView::Array(e, _) => (e, true),
-                        TyView::Slice(e) => (e, false),
-                        _ => return Err(gap(At::Pat(p), CaptureGapKind::PatternType)),
+                    let view = self.view(t);
+                    let (TyView::Array(elem, _) | TyView::Slice(elem)) = view else {
+                        return Err(gap(At::Pat(p), CaptureGapKind::PatternType));
                     };
+                    let array = matches!(view, TyView::Array(..));
                     // `[..]` and an array's length need no read.
                     if !(array || (pats.len() == 1 && rest == Some(0))) {
-                        self.borrow(cp, place, PlaceMode::ImmBorrow);
+                        self.borrow(cp, place, PlaceMode::ImmBorrow)?;
                     }
                     let elem = self.ty.resolve(elem)?;
                     for (i, &c) in pats.iter().enumerate().rev() {
-                        let ty = if rest == Some(i as u32) { self.ty.resolve(self.pat_ty[c.ix()])? } else { elem };
-                        let sub = cp.extend(place, ProjKind::Index, ty, limit)?;
-                        cp.pat_stack.push((c, sub, mode));
+                        let ty = if rest == Some(crate::table_index(i)?) {
+                            let &ty = self.pat_ty.get(c.ix()).ok_or(CheckError::Malformed(Malformed::Pat(c)))?;
+                            self.ty.resolve(ty)?
+                        } else {
+                            elem
+                        };
+                        let sub = cp.extend(place, ProjKind::Index, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (c, sub, mode), self.alloc)?;
                     }
                 }
                 // A literal, range, or regex is compared with the place: a read.
-                Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } | Pat::Regex { .. } => self.borrow(cp, place, PlaceMode::ImmBorrow),
+                Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } | Pat::Regex { .. } => self.borrow(cp, place, PlaceMode::ImmBorrow)?,
                 Pat::Path(_) => match cp.pat_def(p) {
-                    Some(Def::Const(_)) => self.borrow(cp, place, PlaceMode::ImmBorrow),
+                    Some(Def::Const(_)) => self.borrow(cp, place, PlaceMode::ImmBorrow)?,
                     Some(_) => {
                         if self.multivariant(t, At::Pat(p))? {
-                            self.borrow(cp, place, PlaceMode::ImmBorrow);
+                            self.borrow(cp, place, PlaceMode::ImmBorrow)?;
                         }
                     }
                     None => return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution)),
@@ -1509,53 +1606,62 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(())
     }
 
-    /// Whether `t` is a raw pointer or a union: a place stops there.
+    /// Stop at raw pointers and unions. A missing ADT cannot prove disjoint fields.
     fn raw_or_union(&mut self, t: Ty) -> Result<bool, Stop> {
-        Ok(match self.view(t) {
-            TyView::Ptr(..) => true,
-            TyView::Adt(k, _) => self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Union),
-            _ => false,
-        })
+        if let TyView::Adt(k, _) = self.view(t) {
+            return Ok(self.reads.adt(k)?.map_or(true, |a| a.kind == AdtKind::Union));
+        }
+        Ok(matches!(self.view(t), TyView::Ptr(..)))
     }
 
     /// The first projection of `place` that is a field of a `repr(packed)` struct or union
     /// (`TypeAttrs::PACKED`, from the type's repr), if any: the length to truncate a borrow to.
     fn packed_field(&mut self, cp: &CapturePlaces<'a>, place: PlaceRef) -> Result<Option<u32>, Stop> {
         for i in 0..place.len {
-            if !matches!(cp.proj(place, i).kind, ProjKind::Field { .. }) {
+            if !matches!(cp.proj(place, i)?.kind, ProjKind::Field { .. }) {
                 continue;
             }
-            if let TyView::Adt(k, _) = self.view(cp.ty_before(place, i))
-                && self.reads.attrs(k)?.0 & TypeAttrs::PACKED != 0
-            {
-                return Ok(Some(i));
+            if let TyView::Adt(k, _) = self.view(cp.ty_before(place, i)?) {
+                if self.reads.attrs(k)?.0 & TypeAttrs::PACKED != 0 {
+                    return Ok(Some(i));
+                }
             }
         }
         Ok(None)
     }
 
-    /// Whether `t` is an ADT with a destructor (a `Drop` impl: one applies to every instance).
-    fn has_dtor(&mut self, cp: &CapturePlaces<'a>, t: Ty) -> Result<bool, Stop> {
-        let (TyView::Adt(..), Some(drop)) = (self.view(t), cp.drop_trait) else { return Ok(false) };
-        let args = self.mk_list(&[t])?;
-        self.ty.may_hold(Goal::Trait { trait_: drop, args }, &mut self.reads)
+    /// A `DropWith<C>` receiver must stay intact even before the elaborator selects C.
+    fn has_dtor(&mut self, cp: &mut CapturePlaces<'a>, t: Ty) -> Result<bool, Stop> {
+        let TyView::Adt(k, _) = self.view(t) else { return Ok(false) };
+        if let Some(&answer) = cp.destructors.get(&k) {
+            return Ok(answer);
+        }
+        let mut answer = false;
+        for tr in [cp.drop_trait, cp.drop_with_trait].into_iter().flatten() {
+            if crate::rules::has_capture_destructor(&mut self.reads, k, tr)? {
+                answer = true;
+                break;
+            }
+        }
+        let _ = with alloc = self.alloc { cp.destructors.try_insert(k, answer) }.map_err(|r| table_alloc(r.why))?;
+        Ok(answer)
     }
 
     /// `truncate_place_to_len_and_update_capture_kind`.
-    fn truncate(&mut self, cp: &CapturePlaces<'a>, place: PlaceRef, mode: PlaceMode, len: u32) -> (PlaceRef, PlaceMode) {
+    fn truncate(&mut self, cp: &CapturePlaces<'a>, place: PlaceRef, mode: PlaceMode, len: u32) -> Result<(PlaceRef, PlaceMode), CheckError> {
         if len >= place.len {
-            return (place, mode);
+            return Ok((place, mode));
         }
         let mut mode = mode;
         if mode == PlaceMode::MutBorrow {
             for i in len..place.len {
-                if cp.proj(place, i).kind == ProjKind::Deref && matches!(self.view(cp.ty_before(place, i)), TyView::Ref(Mutbl::Mut, _)) {
+                if cp.proj(place, i)?.kind == ProjKind::Deref && matches!(self.view(cp.ty_before(place, i)?), TyView::Ref(Mutbl::Mut, _)) {
                     mode = PlaceMode::UniqueImmBorrow;
                     break;
                 }
             }
         }
-        (PlaceRef { len, ..place }, mode)
+        Ok((PlaceRef { len, ..place }, mode))
     }
 
     /// `process_collected_capture_information`: each use's place cut by the rules, the kind
@@ -1563,273 +1669,187 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn settle_uses(&mut self, cp: &mut CapturePlaces<'a>, is_move: bool) -> Result<ClosureKind, Halt> {
         let mut kind = ClosureKind::Fn;
         for u in 0..cp.uses.len() {
-            let (mut place, mut mode, _) = cp.uses[u];
+            let (mut place, mut mode, _) = *cp.uses.get(u).ok_or(CheckError::Limit(Limit::Table))?;
             // `restrict_repr_packed_field_ref_capture`, which rustc applies in `borrow` and
             // `fake_read` before anything else (a `Copy` read is a borrow too): a reference into
             // a `repr(packed)` struct may be unaligned, so a BORROW of a field (any alignment)
             // captures the struct; a by-value use keeps the field. Before the raw-pointer rule
             // here as there: `borrow` already made such a use `ImmBorrow`, which truncation
             // keeps.
-            if mode != PlaceMode::ByValue
-                && let Some(i) = self.packed_field(cp, place)?
-            {
-                (place, mode) = self.truncate(cp, place, mode, i);
+            if mode != PlaceMode::ByValue {
+                if let Some(i) = self.packed_field(cp, place)? {
+                    (place, mode) = self.truncate(cp, place, mode, i)?;
+                }
             }
             // `restrict_precision_for_unsafe`.
-            if self.raw_or_union(place.base_ty)? {
-                (place, mode) = self.truncate(cp, place, mode, 0);
-            } else {
-                for i in 0..place.len {
-                    if self.raw_or_union(cp.proj(place, i).ty)? {
-                        (place, mode) = self.truncate(cp, place, mode, i + 1);
-                        break;
-                    }
+            for i in 0..place.len {
+                if self.raw_or_union(cp.ty_before(place, i)?)? {
+                    (place, mode) = self.truncate(cp, place, mode, i)?;
+                    break;
                 }
             }
             // `restrict_capture_precision`: an index captures the whole indexed place.
-            if let Some(i) = cp.first(place, ProjKind::Index) {
-                (place, mode) = self.truncate(cp, place, mode, i);
+            if let Some(i) = cp.first(place, ProjKind::Index)? {
+                (place, mode) = self.truncate(cp, place, mode, i)?;
             }
             // `truncate_capture_for_optimization`: through a shared reference, the reference.
-            if let Some(i) = (0..place.len).rev().find(|&i| cp.proj(place, i).kind == ProjKind::Deref)
-                && matches!(self.view(cp.ty_before(place, i)), TyView::Ref(Mutbl::Not, _))
-            {
-                (place, mode) = self.truncate(cp, place, PlaceMode::ImmBorrow, i + 1);
+            for i in (0..place.len).rev() {
+                if cp.proj(place, i)?.kind != ProjKind::Deref {
+                    continue;
+                }
+                if matches!(self.view(cp.ty_before(place, i)?), TyView::Ref(Mutbl::Not, _)) {
+                    (place, mode) = self.truncate(cp, place, PlaceMode::ImmBorrow, i + 1)?;
+                }
+                break;
             }
             kind = kind.max(mode.kind());
-            if is_move {
-                if let Some(i) = cp.first(place, ProjKind::Deref) {
-                    (place, mode) = self.truncate(cp, place, mode, i);
+            if is_move || mode == PlaceMode::ByValue {
+                if let Some(i) = cp.first(place, ProjKind::Deref)? {
+                    place.len = i;
                 }
                 mode = PlaceMode::ByValue;
-            } else if mode == PlaceMode::ByValue
-                && let Some(i) = cp.first(place, ProjKind::Deref)
-            {
-                (place, mode) = self.truncate(cp, place, mode, i);
             }
             // `restrict_precision_for_drop_types`.
             if mode == PlaceMode::ByValue && place.len > 0 {
-                let t = cp.place_ty(place);
+                let t = cp.place_ty(place)?;
                 match self.copy_of(cp, t)? {
                     Copyness::Copy => {}
                     Copyness::Undecided => return Err(gap(At::Pat(place.base), CaptureGapKind::CopyUndecided)),
                     Copyness::NotCopy => {
                         for i in 0..place.len {
-                            if self.has_dtor(cp, cp.ty_before(place, i))? {
-                                (place, mode) = self.truncate(cp, place, mode, i);
+                            let before = cp.ty_before(place, i)?;
+                            if self.has_dtor(cp, before)? {
+                                (place, mode) = self.truncate(cp, place, mode, i)?;
                                 break;
                             }
                         }
                     }
                 }
             }
-            self.merge(cp, place, mode);
+            self.merge(cp, place, mode)?;
         }
         Ok(kind)
     }
 
-    /// `compute_min_captures` for one place: a captured descendant merges into it, or it merges
-    /// into a captured ancestor or the same place, each in the stronger mode; else it is added.
-    /// Uses `O(1)` generation-stamped `PatId -> root_slot` lookup and intrusive per-root linked
-    /// buckets (`root_head`/`root_tail`/`Cap::next`), turning `O(K^2)` capture merging into `O(K)`.
-    fn merge(&mut self, cp: &mut CapturePlaces<'a>, place: PlaceRef, mode: PlaceMode) {
+    /// Record source order before sorting: the first use fixes a binding's drop order.
+    fn merge(&mut self, cp: &mut CapturePlaces<'a>, place: PlaceRef, mode: PlaceMode) -> Result<(), Halt> {
         let pix = place.base.ix();
-        let existing_root = if pix < cp.root_slot_epoch.len() && cp.root_slot_epoch[pix] == cp.root_gen {
-            Some(cp.root_slot[pix] as usize)
-        } else {
-            None
-        };
-        let Some(r) = existing_root else {
-            let r = cp.roots.len() as u32;
-            if pix < cp.root_slot_epoch.len() {
-                cp.root_slot_epoch[pix] = cp.root_gen;
-                cp.root_slot[pix] = r;
-            }
-            let ci = cp.caps.len() as u32;
-            cp.roots.push(place.base);
-            cp.caps.push(Cap { place, mode, next: u32::MAX, alive: true });
-            cp.root_head.push(ci);
-            cp.root_tail.push(ci);
-            return;
-        };
-        let mut place = place;
-        let mut mode = mode;
-        let mut descendant = false;
-        // Unlink dead descendants immediately during the walk so they never linger on future scans.
-        let mut prev: u32 = u32::MAX;
-        let mut cur = cp.root_head[r];
-        while cur != u32::MAX {
-            let i = cur as usize;
-            let c = cp.caps[i];
-            let next = c.next;
-            if !c.alive || cp.relation(place, c.place) == Some(Ordering::Less) {
-                if c.alive {
-                    let (_, cut) = self.truncate(cp, c.place, c.mode, place.len);
-                    mode = mode.max(cut);
-                    cp.caps[i].alive = false;
-                    descendant = true;
-                }
-                if prev == u32::MAX {
-                    cp.root_head[r] = next;
-                } else {
-                    cp.caps[prev as usize].next = next;
-                }
-                if next == u32::MAX {
-                    cp.root_tail[r] = prev;
-                }
-            } else {
-                prev = cur;
-            }
-            cur = next;
+        let bad = CheckError::Malformed(Malformed::Pat(place.base));
+        let epoch = cp.root_slot_epoch.get_mut(pix).ok_or(bad)?;
+        if *epoch != cp.root_gen {
+            *epoch = cp.root_gen;
+            *cp.root_slot.get_mut(pix).ok_or(bad)? = crate::table_index(cp.caps.len())?;
         }
-        if !descendant {
-            let mut cur = cp.root_head[r];
-            while cur != u32::MAX {
-                let i = cur as usize;
-                let c = cp.caps[i];
-                cur = c.next;
-                if !c.alive {
-                    continue;
-                }
-                match cp.relation(place, c.place) {
-                    Some(Ordering::Equal) => {
-                        cp.caps[i].mode = c.mode.max(mode);
-                        return;
-                    }
-                    Some(Ordering::Greater) => {
-                        (place, mode) = self.truncate(cp, place, mode, c.place.len);
-                        cp.caps[i].mode = c.mode.max(mode);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let ci = cp.caps.len() as u32;
-        cp.caps.push(Cap { place, mode, next: u32::MAX, alive: true });
-        let tail = cp.root_tail[r];
-        if tail == u32::MAX {
-            cp.root_head[r] = ci;
-            cp.root_tail[r] = ci;
-        } else {
-            cp.caps[tail as usize].next = ci;
-            cp.root_tail[r] = ci;
-        }
-    }
-
-    /// Captures WHOLE each binding of `owner` one of whose merged places blaze-build does not
-    /// lower ([`CaptureWiden`], the first reason found): its places become the binding itself,
-    /// in the strongest mode any of them is captured by once cut to the binding (`truncate`:
-    /// a `&mut` place through a `&mut` is a unique borrow of the reference), as the
-    /// whole-binding rule captures it; logged in `cp.widened`. Before `finish`, so the parent's
-    /// replay (`replay_child`), the kind, the environment and the witness all read the widened
-    /// capture.
-    fn widen(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId) -> Result<(), Halt> {
-        for r in 0..cp.roots.len() {
-            let root = cp.roots[r];
-            let mut why = None;
-            let mut cur = cp.root_head[r];
-            while cur != u32::MAX {
-                let cap = cp.caps[cur as usize];
-                cur = cap.next;
-                if cap.alive && cap.place.len > 0 {
-                    why = self.widen_reason(cp, cap)?;
-                    if why.is_some() {
-                        break;
-                    }
-                }
-            }
-            let Some(why) = why else { continue };
-            let mut whole: Option<Cap> = None;
-            let mut cur = cp.root_head[r];
-            while cur != u32::MAX {
-                let i = cur as usize;
-                let cap = cp.caps[i];
-                cur = cap.next;
-                if !cap.alive {
-                    continue;
-                }
-                let (place, mode) = self.truncate(cp, cap.place, cap.mode, 0);
-                whole = Some(match whole {
-                    Some(w) => Cap { place: w.place, mode: w.mode.max(mode), next: u32::MAX, alive: true },
-                    None => Cap { place, mode, next: u32::MAX, alive: true },
-                });
-                cp.caps[i].alive = false;
-            }
-            if let Some(w) = whole {
-                let ci = cp.caps.len() as u32;
-                cp.caps.push(w);
-                cp.root_head[r] = ci;
-                cp.root_tail[r] = ci;
-                cp.widened.push((owner, root, why));
-            }
-        }
+        append(&mut cp.caps, Cap { place, mode }, self.alloc)?;
         Ok(())
     }
 
-    /// Why captured place `cap` (below its binding) is not lowered, if it is not: a projection
-    /// blaze-build does not walk (an enum variant's field), a move below it, a pattern moving it
-    /// out, or a pattern or struct update over a place above it (not the reference whose shared
-    /// target it is: env_fields.rs `cover`'s `RefOf`).
+    /// Sort once by first use of the binding, then by projection. Within a binding all
+    /// descendants follow their ancestor, so only the last retained place can overlap
+    /// the next one. This also gives declaration order without insertion sorting.
+    fn merge_and_widen(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId) -> Result<(), Halt> {
+        let slots = &cp.root_slot;
+        let arena = &cp.arena;
+        cp.caps.sort_unstable_by(|a, b| {
+            slots.get(a.place.base.ix()).cmp(&slots.get(b.place.base.ix()))
+                .then_with(|| place_order(arena, a.place, b.place))
+        });
+        cp.uses.sort_unstable_by(|a, b| place_order(arena, a.0, b.0));
+        cp.scrutinees.sort_unstable_by(|a, b| place_order(arena, *a, *b));
+        cp.pat_moves.sort_unstable_by(|a, b| place_order(arena, *a, *b));
+        cp.pat_ref_borrows.sort_unstable_by(|a, b| place_order(arena, *a, *b));
+
+        let mut written = 0usize;
+        let mut read = 0usize;
+        let bad = CheckError::Malformed(Malformed::Expr(owner));
+        while let Some(root) = cp.caps.get(read).map(|c| c.place.base) {
+            let first = written;
+            while let Some(cap) = cp.caps.get(read).copied().filter(|c| c.place.base == root) {
+                read += 1;
+                if written > first {
+                    let prev = *cp.caps.get(written - 1).ok_or(bad)?;
+                    let n = prev.place.len;
+                    if n <= cap.place.len && place_order(&cp.arena, prev.place, PlaceRef { len: n, ..cap.place }) == Ordering::Equal {
+                        let (_, mode) = self.truncate(cp, cap.place, cap.mode, n)?;
+                        cp.caps.get_mut(written - 1).ok_or(bad)?.mode = prev.mode.max(mode);
+                        continue;
+                    }
+                }
+                *cp.caps.get_mut(written).ok_or(bad)? = cap;
+                written += 1;
+            }
+            // If lowering cannot represent a projection, fold this root to the binding
+            // before replay, environment layout and the auto-trait witness see it.
+            for i in first..written {
+                let cap = *cp.caps.get(i).ok_or(bad)?;
+                if cap.place.len == 0 {
+                    break;
+                }
+                if let Some(why) = self.widen_reason(cp, cap)? {
+                    let mut mode = PlaceMode::ImmBorrow;
+                    for c in cp.caps.get(first..written).ok_or(bad)? {
+                        mode = mode.max(self.truncate(cp, c.place, c.mode, 0)?.1);
+                    }
+                    *cp.caps.get_mut(first).ok_or(bad)? = Cap { place: PlaceRef { len: 0, ..cap.place }, mode };
+                    written = first + 1;
+                    append(&mut cp.widened, (owner, root, why), self.alloc)?;
+                    break;
+                }
+            }
+        }
+        cp.caps.truncate(written);
+        Ok(())
+    }
+
+    /// The lowering restrictions still applying to a minimal captured place. All
+    /// uses and binding moves/borrows lie at or below their capture: settling,
+    /// merging and widening only ever truncate. Scrutinees can also be ancestors.
     fn widen_reason(&mut self, cp: &CapturePlaces<'a>, cap: Cap) -> Result<Option<CaptureWiden>, Halt> {
+        let mut ancestors = subtree(&cp.arena, &cp.scrutinees, PlaceRef { len: 0, ..cap.place }, |s| *s);
         for i in 0..cap.place.len {
-            let p = cp.proj(cap.place, i);
-            let before = cp.ty_before(cap.place, i);
-            match p.kind {
-                ProjKind::Field { .. } => {
-                    if let TyView::Adt(k, _) = self.view(before)
-                        && self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Enum)
-                    {
+            let p = cp.proj(cap.place, i)?;
+            let before = cp.ty_before(cap.place, i)?;
+            if matches!(p.kind, ProjKind::Field { .. }) {
+                if let TyView::Adt(k, _) = self.view(before) {
+                    if self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Enum) {
                         return Ok(Some(CaptureWiden::EnumField));
                     }
                 }
-                ProjKind::Deref | ProjKind::Index => {}
             }
+            // Narrow the sorted scrutinees one projection at a time. An exact
+            // prefix comes first, before all of its extensions.
+            if ancestors.first().is_some_and(|s| s.len == i) {
+                let ref_of = cap.place.len == i + 1
+                    && cap.mode == PlaceMode::ImmBorrow
+                    && p.kind == ProjKind::Deref
+                    && matches!(self.view(before), TyView::Ref(Mutbl::Not, _));
+                if !ref_of {
+                    return Ok(Some(CaptureWiden::Above));
+                }
+            }
+            let kind = |s: &PlaceRef| projections(&cp.arena, s.start, s.len)
+                .and_then(|run| run.get(idx(i))).map(|proj| proj.kind);
+            let lo = ancestors.partition_point(|s| kind(s) < Some(p.kind));
+            let bad = CheckError::Malformed(Malformed::Pat(cap.place.base));
+            let tail = ancestors.get(lo..).ok_or(bad)?;
+            ancestors = tail.get(..tail.partition_point(|s| kind(s) == Some(p.kind))).ok_or(bad)?;
         }
         if cap.mode == PlaceMode::ByValue {
-            // If every use of `cap.place` in this owner comes from one pattern match/let whose
-            // scrutinee is `cap.place` itself with no `ref`/`ref mut` bindings that could escape,
-            // `blaze-build` lowers that scrutinee by moving `cap.place` once into `Owner::Temp`
-            // (`Task::Eval` -> `env_moved`), so no widening to the whole binding is needed.
-            let mut single_init: Option<ExprId> = None;
-            let mut only_one_move_match = true;
-            for &(u, _, ctx) in cp.uses.iter() {
-                if cp.relation(cap.place, u).is_none() {
-                    continue;
-                }
-                match (ctx, single_init) {
-                    (Some(init), None) => single_init = Some(init),
-                    (Some(init), Some(prev)) if init == prev => {}
-                    _ => {
-                        only_one_move_match = false;
-                        break;
-                    }
-                }
-            }
-            let single_move_match = only_one_move_match
-                && single_init.is_some()
-                && cp.scrutinees.iter().all(|&s| cp.relation(cap.place, s).is_none_or(|o| o == Ordering::Equal))
-                && cp.pat_ref_borrows.iter().all(|&r| cp.relation(cap.place, r).is_none());
+            // A single non-escaping match can move its scrutinee into a temporary
+            // exactly once. Multiple matches or a separate use cannot.
+            let uses = subtree(&cp.arena, &cp.uses, cap.place, |u| u.0);
+            let single_move_match = uses.first().and_then(|u| u.2).is_some_and(|init| {
+                uses.iter().all(|u| u.2 == Some(init))
+                    && ancestors.iter().all(|s| s.len == cap.place.len)
+                    && subtree(&cp.arena, &cp.pat_ref_borrows, cap.place, |r| *r).is_empty()
+            });
             if !single_move_match {
-                if cp.uses.iter().any(|&(u, m, _)| m == PlaceMode::ByValue && cp.relation(cap.place, u) == Some(Ordering::Less)) {
+                if uses.iter().any(|&(u, m, _)| m == PlaceMode::ByValue && u.len > cap.place.len) {
                     return Ok(Some(CaptureWiden::MoveBelow));
                 }
-                if cp.pat_moves.iter().any(|&m| matches!(cp.relation(cap.place, m), Some(Ordering::Less | Ordering::Equal))) {
+                if !subtree(&cp.arena, &cp.pat_moves, cap.place, |m| *m).is_empty() {
                     return Ok(Some(CaptureWiden::PatternMove));
                 }
-            }
-        }
-        for &s in cp.scrutinees.iter() {
-            if cp.relation(s, cap.place) != Some(Ordering::Less) {
-                continue;
-            }
-            let last = cap.place.len - 1;
-            let ref_of = cap.place.len == s.len + 1
-                && cap.mode == PlaceMode::ImmBorrow
-                && cp.proj(cap.place, last).kind == ProjKind::Deref
-                && matches!(self.view(cp.ty_before(cap.place, last)), TyView::Ref(Mutbl::Not, _));
-            if !ref_of {
-                return Ok(Some(CaptureWiden::Above));
             }
         }
         Ok(None)
@@ -1837,46 +1857,35 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     /// The merged places, filed in capture order with their stored types.
     fn finish(&mut self, cp: &mut CapturePlaces<'a>, kind: ClosureKind, suspends: bool) -> Result<Precise, Halt> {
-        let first = cp.done_places.len();
-        for r in 0..cp.roots.len() {
-            let root = cp.roots[r];
-            let from = cp.done_places.len();
-            let mut cur = cp.root_head[r];
-            while cur != u32::MAX {
-                let cap = cp.caps[cur as usize];
-                cur = cap.next;
-                if !cap.alive {
-                    continue;
-                }
-                let t = cp.place_ty(cap.place);
-                let stored = match cap.mode {
-                    PlaceMode::ByValue => t,
-                    PlaceMode::ImmBorrow => self.mk(TyView::Ref(Mutbl::Not, t))?,
-                    PlaceMode::UniqueImmBorrow | PlaceMode::MutBorrow => self.mk(TyView::Ref(Mutbl::Mut, t))?,
-                };
-                let start = cp.done_arena.len() as u32;
-                for j in 0..cap.place.len {
-                    let proj = cp.proj(cap.place, j);
-                    cp.done_arena.push(proj);
-                }
-                cp.done_places.push(CapturedPlace {
-                    base: root,
-                    base_ty: cap.place.base_ty,
-                    start,
-                    len: cap.place.len,
-                    mode: cap.mode,
-                    stored,
-                });
-            }
-            // A stable insertion sort by field indices: declaration order within the root.
-            for i in from + 1..cp.done_places.len() {
-                let mut j = i;
-                while j > from && cp.field_order(cp.done_places[j - 1], cp.done_places[j]) == Ordering::Greater {
-                    cp.done_places.swap(j - 1, j);
-                    j -= 1;
-                }
-            }
+        if cp.done_arena.len() != self.capture_proj_rows.len() {
+            return Err(CheckError::Limit(Limit::Table).into());
         }
-        Ok(Precise { first: first as u32, end: cp.done_places.len() as u32, kind, suspends })
+        if cp.caps.len() > MAX_BODY_NODES {
+            return Err(CheckError::Limit(Limit::Table).into());
+        }
+        let first = crate::table_index(cp.done_places.len())?;
+        for cap in cp.caps.iter() {
+            let t = cp.place_ty(cap.place)?;
+            let stored = match cap.mode {
+                PlaceMode::ByValue => t,
+                PlaceMode::ImmBorrow => self.mk(TyView::Ref(Mutbl::Not, t))?,
+                PlaceMode::UniqueImmBorrow | PlaceMode::MutBorrow => self.mk(TyView::Ref(Mutbl::Mut, t))?,
+            };
+            let start = crate::table_index(cp.done_arena.len())?;
+            start.checked_add(cap.place.len).ok_or(CheckError::Limit(Limit::Table))?;
+            for j in 0..cap.place.len {
+                let proj = cp.proj(cap.place, j)?;
+                append(&mut cp.done_arena, proj, self.alloc)?;
+            }
+            append(&mut cp.done_places, CapturedPlace {
+                base: cap.place.base,
+                base_ty: cap.place.base_ty,
+                start,
+                len: cap.place.len,
+                mode: cap.mode,
+                stored,
+            }, self.alloc)?;
+        }
+        Ok(Precise { first, end: crate::table_index(cp.done_places.len())?, kind, suspends })
     }
 }

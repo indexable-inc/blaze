@@ -58,7 +58,10 @@ pub fn cook_lexer_literal<'s>(
     kind: LiteralKind,
     mut report: impl FnMut(CookError),
 ) -> Result<(LitKind, &'s str), CookError> {
+    let invalid = || CookError::new(0..0, "invalid literal token bounds");
+    let token = rest.get(..usize::try_from(token_len).map_err(|_| invalid())?).ok_or_else(invalid)?;
     let end = suffix_start;
+    let literal = token.get(..usize::try_from(end).map_err(|_| invalid())?).ok_or_else(invalid)?;
     let unterminated = |terminated: bool, message: &'static str| match terminated {
         true => Ok(()),
         false => Err(CookError::new(0..end, message)),
@@ -67,45 +70,45 @@ pub fn cook_lexer_literal<'s>(
     Ok(match kind {
         LiteralKind::Char { terminated } => {
             unterminated(terminated, "unterminated character literal")?;
-            cook_quoted(rest, LitKind::Char, Mode::Char, end, 1, 1, report)
+            cook_quoted(literal, LitKind::Char, Mode::Char, 1, 1, report)?
         }
         LiteralKind::Byte { terminated } => {
             unterminated(terminated, "unterminated byte constant")?;
-            cook_quoted(rest, LitKind::Byte, Mode::Byte, end, 2, 1, report)
+            cook_quoted(literal, LitKind::Byte, Mode::Byte, 2, 1, report)?
         }
         LiteralKind::Str { terminated } => {
             unterminated(terminated, "unterminated double quote string")?;
-            cook_quoted(rest, LitKind::Str, Mode::Str, end, 1, 1, report)
+            cook_quoted(literal, LitKind::Str, Mode::Str, 1, 1, report)?
         }
         LiteralKind::ByteStr { terminated } => {
             unterminated(terminated, "unterminated double quote byte string")?;
-            cook_quoted(rest, LitKind::ByteStr, Mode::ByteStr, end, 2, 1, report)
+            cook_quoted(literal, LitKind::ByteStr, Mode::ByteStr, 2, 1, report)?
         }
         LiteralKind::CStr { terminated } => {
             unterminated(terminated, "unterminated C string")?;
-            cook_quoted(rest, LitKind::CStr, Mode::CStr, end, 2, 1, report)
+            cook_quoted(literal, LitKind::CStr, Mode::CStr, 2, 1, report)?
         }
         LiteralKind::RawStr { n_hashes } => match n_hashes {
             Some(n) => {
-                let n32 = u32::from(n);
-                cook_quoted(rest, LitKind::StrRaw(n), Mode::RawStr, end, 2 + n32, 1 + n32, report)
+                let hashes = usize::from(n);
+                cook_quoted(literal, LitKind::StrRaw(n), Mode::RawStr, 2 + hashes, 1 + hashes, report)?
             }
-            None => return Err(raw_str_error(rest, token_len, 1)),
+            None => return Err(raw_str_error(token, token_len, 1)),
         },
         LiteralKind::RawByteStr { n_hashes } => match n_hashes {
             Some(n) => {
-                let n32 = u32::from(n);
+                let hashes = usize::from(n);
                 let kind = LitKind::ByteStrRaw(n);
-                cook_quoted(rest, kind, Mode::RawByteStr, end, 3 + n32, 1 + n32, report)
+                cook_quoted(literal, kind, Mode::RawByteStr, 3 + hashes, 1 + hashes, report)?
             }
-            None => return Err(raw_str_error(rest, token_len, 2)),
+            None => return Err(raw_str_error(token, token_len, 2)),
         },
         LiteralKind::RawCStr { n_hashes } => match n_hashes {
             Some(n) => {
-                let n32 = u32::from(n);
-                cook_quoted(rest, LitKind::CStrRaw(n), Mode::RawCStr, end, 3 + n32, 1 + n32, report)
+                let hashes = usize::from(n);
+                cook_quoted(literal, LitKind::CStrRaw(n), Mode::RawCStr, 3 + hashes, 1 + hashes, report)?
             }
-            None => return Err(raw_str_error(rest, token_len, 2)),
+            None => return Err(raw_str_error(token, token_len, 2)),
         },
         LiteralKind::Int { base, empty_int } => {
             let mut kind = LitKind::Integer;
@@ -113,18 +116,20 @@ pub fn cook_lexer_literal<'s>(
                 report(CookError::new(0..end, "no valid digits found for number"));
                 kind = LitKind::Err;
             } else if matches!(base, Base::Binary | Base::Octal) {
-                let radix = base as u32;
-                for (idx, c) in rest[2..end as usize].char_indices() {
+                let radix = if base == Base::Binary { 2 } else { 8 };
+                let digits = literal.get(2..).ok_or_else(invalid)?;
+                for (idx, c) in digits.char_indices() {
                     if c != '_' && c.to_digit(radix).is_none() {
-                        let lo = 2 + idx as u32;
+                        let lo = u32::try_from(2 + idx).map_err(|_| invalid())?;
+                        let hi = u32::try_from(2 + idx + c.len_utf8()).map_err(|_| invalid())?;
                         // alloc: error path
                         let message = format!("invalid digit for a base {radix} literal");
-                        report(CookError::new(lo..lo + c.len_utf8() as u32, message));
+                        report(CookError::new(lo..hi, message));
                         kind = LitKind::Err;
                     }
                 }
             }
-            (kind, &rest[..end as usize])
+            (kind, literal)
         }
         LiteralKind::Float { base, empty_exponent } => {
             let mut kind = LitKind::Float;
@@ -143,7 +148,7 @@ pub fn cook_lexer_literal<'s>(
                 report(CookError::new(0..end, format!("{base} float literal is not supported")));
                 kind = LitKind::Err;
             }
-            (kind, &rest[..end as usize])
+            (kind, literal)
         }
     })
 }
@@ -151,29 +156,35 @@ pub fn cook_lexer_literal<'s>(
 /// `cook_quoted`: the literal's contents between `prefix_len` and `postfix_len` bytes of
 /// quotes checked for escape errors.
 fn cook_quoted<'s>(
-    rest: &'s str,
+    literal: &'s str,
     mut kind: LitKind,
     mode: Mode,
-    end: u32,
-    prefix_len: u32,
-    postfix_len: u32,
+    prefix_len: usize,
+    postfix_len: usize,
     report: &mut impl FnMut(CookError),
-) -> (LitKind, &'s str) {
-    let content = &rest[prefix_len as usize..(end - postfix_len) as usize];
+) -> Result<(LitKind, &'s str), CookError> {
+    let invalid = || CookError::new(0..0, "invalid quoted literal bounds");
+    let end = literal.len().checked_sub(postfix_len).ok_or_else(invalid)?;
+    let content = literal.get(prefix_len..end).ok_or_else(invalid)?;
     check_for_errors(content, mode, |range, err| {
         // clone: a range, two words
         if let Some(message) = escape_message(content, mode, range.clone(), &err) {
-            debug_assert!(err.is_fatal());
-            let range = prefix_len + range.start as u32..prefix_len + range.end as u32;
-            report(CookError::new(range, message));
+            let lo = u32::try_from(prefix_len + range.start);
+            let hi = u32::try_from(prefix_len + range.end);
+            match (lo, hi) {
+                (Ok(lo), Ok(hi)) => report(CookError::new(lo..hi, message)),
+                (Err(_), _) | (_, Err(_)) => report(invalid()),
+            }
             kind = LitKind::Err;
         }
     });
     // An error keeps the quotes in the symbol, as rustc's does.
-    match kind {
-        LitKind::Err => (kind, &rest[..end as usize]),
-        _ => (kind, content),
-    }
+    Ok(match kind {
+        LitKind::Err => (kind, literal),
+        LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float | LitKind::Str
+        | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_) | LitKind::CStr
+        | LitKind::CStrRaw(_) => (kind, content),
+    })
 }
 
 /// `report_raw_str_error`, always fatal: why the raw string at the start of `rest` (after a
@@ -194,7 +205,7 @@ fn raw_str_error(rest: &str, token_len: u32, prefix_len: u32) -> CookError {
             "too many `#` symbols: raw strings may be delimited by up to 255 `#` symbols, but found {found}"
         )
         .into(),
-        Ok(()) => panic!("no error found for supposedly invalid raw string literal"),
+        Ok(()) => "inconsistent raw string delimiter metadata".into(),
     };
     CookError::new(0..token_len, message)
 }
@@ -213,8 +224,11 @@ pub fn doc_comment_errors(content: &str, block: bool, mut report: impl FnMut(Coo
     while let Some(rel) = find_byte(&bytes[at..], b'\r') {
         let idx = at + rel;
         if is_bare_cr(&bytes[idx..]) {
-            let idx = idx as u32;
-            report(CookError::new(idx..idx + 1, message));
+            let Ok(end) = u32::try_from(idx + 1) else {
+                report(CookError::new(0..0, "doc comment exceeds u32 byte offsets"));
+                return;
+            };
+            report(CookError::new(end - 1..end, message));
         }
         at = idx + 1;
     }
@@ -236,9 +250,7 @@ pub fn escape_message(
     range: Range<usize>,
     error: &EscapeError,
 ) -> Option<String> {
-    let last_char = || {
-        lit[range.start..range.end].chars().next_back().expect("an escape error covers a character")
-    };
+    let last_char = || lit.get(range.clone())?.chars().next_back();
     // The message, and the character it ends with between backquotes.
     let (head, shown): (&str, Option<char>) = match error {
         EscapeError::LoneSurrogateUnicodeEscape | EscapeError::OutOfRangeUnicodeEscape => {
@@ -246,8 +258,9 @@ pub fn escape_message(
         }
         EscapeError::MoreThanOneChar => ("character literal may only contain one codepoint", None),
         EscapeError::EscapeOnlyChar => match mode {
-            Mode::Byte => ("byte constant must be escaped: ", Some(last_char())),
-            _ => ("character constant must be escaped: ", Some(last_char())),
+            Mode::Byte => ("byte constant must be escaped: ", last_char()),
+            Mode::Char | Mode::Str | Mode::RawStr | Mode::ByteStr | Mode::RawByteStr
+            | Mode::CStr | Mode::RawCStr => ("character constant must be escaped: ", last_char()),
         },
         EscapeError::BareCarriageReturn => match mode.in_double_quotes() {
             true => ("bare CR not allowed in string, use `\\r` instead", None),
@@ -255,21 +268,24 @@ pub fn escape_message(
         },
         EscapeError::BareCarriageReturnInRawString => ("bare CR not allowed in raw string", None),
         EscapeError::InvalidEscape => match mode {
-            Mode::Byte | Mode::ByteStr => ("unknown byte escape: ", Some(last_char())),
-            _ => ("unknown character escape: ", Some(last_char())),
+            Mode::Byte | Mode::ByteStr => ("unknown byte escape: ", last_char()),
+            Mode::Char | Mode::Str | Mode::RawStr | Mode::RawByteStr | Mode::CStr
+            | Mode::RawCStr => ("unknown character escape: ", last_char()),
         },
         EscapeError::TooShortHexEscape => ("numeric character escape is too short", None),
         EscapeError::InvalidCharInHexEscape => {
-            ("invalid character in numeric character escape: ", Some(last_char()))
+            ("invalid character in numeric character escape: ", last_char())
         }
         EscapeError::InvalidCharInUnicodeEscape => {
-            ("invalid character in unicode escape: ", Some(last_char()))
+            ("invalid character in unicode escape: ", last_char())
         }
         EscapeError::NonAsciiCharInByte => match mode {
             Mode::Byte => ("non-ASCII character in byte literal", None),
             Mode::ByteStr => ("non-ASCII character in byte string literal", None),
             Mode::RawByteStr => ("non-ASCII character in raw byte string literal", None),
-            _ => panic!("non-is_byte literal paired with NonAsciiCharInByte"),
+            Mode::Char | Mode::Str | Mode::RawStr | Mode::CStr | Mode::RawCStr => {
+                ("non-ASCII character in byte escape", None)
+            }
         },
         EscapeError::OutOfRangeHexEscape => ("out of range hex escape", None),
         EscapeError::LeadingUnderscoreUnicodeEscape => {

@@ -1,21 +1,14 @@
 //! Entities: [`Entity`] (generational `u64` id) and [`EntityView`] (a lightweight borrowed view in a world).
+use crate::checked::record_error;
 use crate::engine::{ResolvedId, WorldCore};
 use crate::script::{Prop, SetPropsError};
 use crate::{Access, ComponentId, Get, IntoId, WorldRef};
 use blaze_ecs::Entity as EcsEntity;
-use core::marker::PhantomData;
-use core::ptr::NonNull;
+use core::cell::RefCell;
 
 /// A generational entity id (bit-identical to `blaze_ecs::Entity::raw()`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Entity(pub u64);
-
-impl core::ops::Deref for Entity {
-    type Target = u64;
-    fn deref(&self) -> &u64 {
-        &self.0
-    }
-}
 
 impl From<u64> for Entity {
     fn from(id: u64) -> Self {
@@ -56,9 +49,8 @@ impl IntoId for Entity {
 /// A borrowed entity handle in a world (`Copy`; valid for `'a`).
 #[derive(Clone, Copy)]
 pub struct EntityView<'a> {
-    pub(crate) core: NonNull<WorldCore>,
+    pub(crate) core: &'a RefCell<WorldCore>,
     pub(crate) id: EcsEntity,
-    pub(crate) _world: PhantomData<&'a WorldCore>,
 }
 
 impl core::fmt::Debug for EntityView<'_> {
@@ -90,8 +82,8 @@ impl IntoId for EntityView<'_> {
 }
 
 impl<'a> EntityView<'a> {
-    pub(crate) fn new(core: NonNull<WorldCore>, id: EcsEntity) -> Self {
-        Self { core, id, _world: PhantomData }
+    pub(crate) fn new(core: &'a RefCell<WorldCore>, id: EcsEntity) -> Self {
+        Self { core, id }
     }
 
     #[must_use]
@@ -101,35 +93,38 @@ impl<'a> EntityView<'a> {
 
     #[must_use]
     pub fn world(self) -> WorldRef<'a> {
-        WorldRef::from_non_null(self.core)
+        WorldRef::from_cell(self.core)
     }
 
     /// Alive in its world (`0` never is).
     #[must_use]
     pub fn is_alive(self) -> bool {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }.is_alive(self.id)
+        self.core.borrow().is_alive(self.id)
     }
 
-    fn writable(self, what: &str) {
-        assert!(self.is_alive(), "{what} on entity {} that is not alive", self.id.raw());
+    fn writable(self, what: &str) -> bool {
+        if self.is_alive() {
+            return true;
+        }
+        record_error(-1, &format!("{what} on entity {} that is not alive", self.id.raw()));
+        false
     }
 
     /// Set component `v` (added if missing) on this entity.
     pub fn set<T: ComponentId>(self, v: T) -> Self {
-        self.writable("set");
+        if !self.writable("set") {
+            return self;
+        }
         WorldCore::set_component(self.core, self.id, v);
         self
     }
 
     /// Set a data-bearing pair `(T, target)` with value `v` on this entity.
     pub fn set_pair<T: ComponentId>(self, target: impl IntoId, v: T) -> Self {
-        self.writable("set_pair");
-        let target_ent = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
-            target.into_id(core_mut).as_entity()
-        };
+        if !self.writable("set_pair") {
+            return self;
+        }
+        let target_ent = target.into_id(&mut self.core.borrow_mut()).as_entity();
         if let Some(t) = target_ent {
             WorldCore::set_component_pair(self.core, self.id, t, v);
         }
@@ -138,12 +133,10 @@ impl<'a> EntityView<'a> {
 
     /// Add a tag, component (default value), or pair.
     pub fn add(self, id: impl IntoId) -> Self {
-        self.writable("add");
-        let resolved = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
-            id.into_id(core_mut)
-        };
+        if !self.writable("add") {
+            return self;
+        }
+        let resolved = id.into_id(&mut self.core.borrow_mut());
         WorldCore::add_id(self.core, self.id, resolved);
         self
     }
@@ -155,12 +148,10 @@ impl<'a> EntityView<'a> {
 
     /// Remove a tag, component, or pair.
     pub fn remove(self, id: impl IntoId) -> Self {
-        self.writable("remove");
-        let resolved = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
-            id.into_id(core_mut)
-        };
+        if !self.writable("remove") {
+            return self;
+        }
+        let resolved = id.into_id(&mut self.core.borrow_mut());
         WorldCore::remove_id(self.core, self.id, resolved);
         self
     }
@@ -171,10 +162,8 @@ impl<'a> EntityView<'a> {
         if !self.is_alive() {
             return false;
         }
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        let resolved = id.into_id(core_mut);
-        core_mut.has_id(self.id, resolved)
+        let resolved = id.into_id(&mut self.core.borrow_mut());
+        self.core.borrow().has_id(self.id, resolved)
     }
 
     /// Whether this entity directly owns `id` (not inherited from a prefab).
@@ -183,22 +172,25 @@ impl<'a> EntityView<'a> {
         if !self.is_alive() {
             return false;
         }
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        let resolved = id.into_id(core_mut);
-        core_mut.owns_id(self.id, resolved)
+        let resolved = id.into_id(&mut self.core.borrow_mut());
+        self.core.borrow().owns_id(self.id, resolved)
     }
 
     /// Whether this entity is a registered native reactive template.
     #[must_use]
     pub fn is_template(self) -> bool {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }.is_template(self.id)
+        self.core.borrow().is_template(self.id)
     }
 
     /// Apply props of native `template` on this entity (instantiating on first call, updating on later calls).
     pub fn set_props<'p>(self, template: Entity, props: &'p [(&'p str, Prop<'p>)]) -> Result<(), SetPropsError<'p>> {
-        self.writable("set_props");
+        if !self.writable("set_props") {
+            return Err(SetPropsError::Refused {
+                props,
+                refused: if props.len() >= 64 { u64::MAX } else { (1u64 << props.len()) - 1 },
+                more: props.len() > 64,
+            });
+        }
         WorldCore::set_props(self.core, self.id, EcsEntity::from_raw(template.0), props)
     }
 
@@ -206,12 +198,21 @@ impl<'a> EntityView<'a> {
     /// always adds `OrderedChildren`.
     #[must_use]
     pub fn child(self, name: &str) -> EntityView<'a> {
-        self.writable("child");
+        if !self.writable("child") {
+            return self;
+        }
+        if name.as_bytes().contains(&0) {
+            record_error(-1, "child name contains NUL");
+            return EntityView::new(self.core, EcsEntity::NULL);
+        }
         let is_prefab = self.has(crate::flecs::Prefab::ID);
         if let Some(existing) = self.lookup_child(name) {
             return existing;
         }
         let e = self.world().entity();
+        if e.id.is_null() {
+            return e;
+        }
         e.child_of(self);
         e.set_name(name);
         e.add(crate::flecs::OrderedChildren::ID);
@@ -225,9 +226,14 @@ impl<'a> EntityView<'a> {
     /// always adds `OrderedChildren`.
     #[must_use]
     pub fn anon_child(self) -> EntityView<'a> {
-        self.writable("anon_child");
+        if !self.writable("anon_child") {
+            return self;
+        }
         let is_prefab = self.has(crate::flecs::Prefab::ID);
         let e = self.world().entity();
+        if e.id.is_null() {
+            return e;
+        }
         e.child_of(self);
         e.add(crate::flecs::OrderedChildren::ID);
         if is_prefab {
@@ -236,23 +242,13 @@ impl<'a> EntityView<'a> {
         e
     }
 
-    pub(crate) fn ptr<Q: Access>(self) -> Option<*mut Q::C> {
-        if !self.is_alive() {
-            return None;
-        }
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        Q::ptr(core_mut, self.id)
-    }
-
     /// A clone of component `Q` (`&T`), if the entity has it.
     #[must_use]
     pub fn try_cloned<Q: Access>(self) -> Option<Q::C>
     where
         Q::C: Clone,
     {
-        // SAFETY: `ptr` returns a live value of the component, read before any structural world change.
-        self.ptr::<Q>().map(|p| unsafe { (*p).clone() })
+        self.try_get::<Q>(|value| (*value).clone())
     }
 
     /// A clone of data-bearing pair `(T, target)`, if the entity has it (owned or inherited).
@@ -261,10 +257,19 @@ impl<'a> EntityView<'a> {
         if !self.is_alive() || size_of::<T>() == 0 {
             return None;
         }
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        let target_ent = target.into_id(core_mut).as_entity()?;
-        core_mut.get_component_pair::<T>(self.id, target_ent)
+        let target_ent = target.into_id(&mut self.core.borrow_mut()).as_entity()?;
+        let scope = crate::query::DeferScope::enter(self.core)?;
+        let ptr = {
+            let mut world = self.core.borrow_mut();
+            let ptr = core::ptr::from_ref(world.get_component_pair::<T>(self.id, target_ent)?);
+            world.active_borrows.push((core::any::TypeId::of::<T>(), false));
+            ptr
+        };
+        // SAFETY: ECS defers pair replacement and despawn. The reservation
+        // also delays direct pair-data removal and excludes Explorer writes.
+        let result = unsafe { (&*ptr).clone() };
+        scope.finish();
+        Some(result)
     }
 
     /// Iterate direct children in deterministic order (snapshotted so `f` may mutate the world).
@@ -272,8 +277,7 @@ impl<'a> EntityView<'a> {
         if !self.is_alive() {
             return;
         }
-        // SAFETY: `self.core` is live for `'a`.
-        let children = unsafe { self.core.as_ref() }.children_of(self.id);
+        let children = self.core.borrow().children_of(self.id);
         for c in children {
             f(EntityView::new(self.core, c));
         }
@@ -281,44 +285,37 @@ impl<'a> EntityView<'a> {
 
     /// Attach `(ChildOf, parent)`.
     pub fn child_of(self, parent: impl IntoId) -> Self {
-        self.writable("child_of");
-        let p = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
-            parent.into_id(core_mut).as_entity()
+        if !self.writable("child_of") {
+            return self;
+        }
+        let p = parent.into_id(&mut self.core.borrow_mut()).as_entity();
+        let Some(p) = p.filter(|&p| self.core.borrow().is_alive(p)) else {
+            record_error(-1, "child_of requires a live parent");
+            return self;
         };
-        let p = p.expect("child_of a parent that is not alive");
-        assert!(
-            unsafe { self.core.as_ref() }.is_alive(p),
-            "child_of a parent that is not alive"
-        );
-        let child_of = unsafe { self.core.as_ref() }.ecs().child_of();
+        let child_of = self.core.borrow().ecs().child_of();
         WorldCore::add_id(self.core, self.id, ResolvedId::Pair(child_of, p));
         self
     }
 
     /// Inherit from `prefab` (`(IsA, prefab)`), instantiating its `Copy` components, pairs, and named parts.
     pub fn is_a(self, prefab: impl IntoId) -> Self {
-        self.writable("is_a");
-        let p = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
-            prefab.into_id(core_mut).as_entity()
+        if !self.writable("is_a") {
+            return self;
+        }
+        let p = prefab.into_id(&mut self.core.borrow_mut()).as_entity();
+        let Some(p) = p.filter(|&p| self.core.borrow().is_alive(p)) else {
+            record_error(-1, "is_a requires a live prefab");
+            return self;
         };
-        let p = p.expect("is_a a prefab that is not alive");
-        assert!(
-            unsafe { self.core.as_ref() }.is_alive(p),
-            "is_a a prefab that is not alive"
-        );
-        let is_a = unsafe { self.core.as_ref() }.ecs().is_a();
+        let is_a = self.core.borrow().ecs().is_a();
         WorldCore::add_id(self.core, self.id, ResolvedId::Pair(is_a, p));
         self
     }
 
     #[must_use]
     pub fn parent(self) -> Option<EntityView<'a>> {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }
+        self.core.borrow()
             .parent_of(self.id)
             .map(|p| EntityView::new(self.core, p))
     }
@@ -326,15 +323,14 @@ impl<'a> EntityView<'a> {
     /// The `index`th target of relationship `rel` on this entity.
     #[must_use]
     pub fn target(self, rel: impl IntoId, index: i32) -> Option<EntityView<'a>> {
-        if !self.is_alive() || index < 0 {
+        let Ok(index) = usize::try_from(index) else { return None };
+        if !self.is_alive() {
             return None;
         }
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        let rel_ent = rel.into_id(core_mut).as_entity()?;
-        let targets = core_mut.targets_of(self.id, rel_ent);
+        let rel_ent = rel.into_id(&mut self.core.borrow_mut()).as_entity()?;
+        let targets = self.core.borrow().targets_of(self.id, rel_ent);
         targets
-            .get(index as usize)
+            .get(index)
             .copied()
             .map(|t| EntityView::new(self.core, t))
     }
@@ -344,14 +340,8 @@ impl<'a> EntityView<'a> {
         if !self.is_alive() {
             return;
         }
-        let targets = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
-            match rel.into_id(core_mut).as_entity() {
-                Some(r) => core_mut.targets_of(self.id, r),
-                None => return,
-            }
-        };
+        let Some(r) = rel.into_id(&mut self.core.borrow_mut()).as_entity() else { return };
+        let targets = self.core.borrow().targets_of(self.id, r);
         for t in targets {
             f(EntityView::new(self.core, t));
         }
@@ -360,8 +350,7 @@ impl<'a> EntityView<'a> {
     /// Local entity name, empty when unnamed.
     #[must_use]
     pub fn name(self) -> String {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }.entity_name(self.id)
+        self.core.borrow().entity_name(self.id)
     }
 
     /// Full dotted entity path from root (`a.b.c` or `#id`).
@@ -372,32 +361,45 @@ impl<'a> EntityView<'a> {
 
     /// Write full dotted path into `out`.
     pub fn path_into<P: blaze_text::Put + ?Sized>(self, out: &mut P) {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }.entity_path_into(self.id, out);
+        // Snapshot the path while the world is borrowed. A caller's
+        // Put implementation can rename or delete entities while writing.
+        let core = self.core.borrow();
+        let alloc = core.alloc;
+        let path = with alloc = alloc {
+            blaze_text::frame_text_in(|out| {
+                core.entity_path_into(self.id, out);
+                out
+            })
+        };
+        let path = blaze_own::LinearGuard::new(path, |s| blaze_own::DropWith::drop_with(s, alloc));
+        drop(core);
+        out.put_str(path.as_str());
     }
 
     /// Set the local name of this entity (scoped to its parent).
     pub fn set_name(self, name: &str) -> Self {
-        self.writable("set_name");
-        assert!(!name.as_bytes().contains(&0), "an entity name without NUL");
-        // SAFETY: single-threaded world access.
-        unsafe { &mut *self.core.as_ptr() }.set_entity_name(self.id, name);
+        if !self.writable("set_name") {
+            return self;
+        }
+        if name.as_bytes().contains(&0) {
+            record_error(-1, "entity name contains NUL");
+            return self;
+        }
+        self.core.borrow_mut().set_entity_name(self.id, name);
         self
     }
 
     /// Direct child named `name`, if present and alive.
     #[must_use]
     pub fn lookup_child(self, name: &str) -> Option<EntityView<'a>> {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }
+        self.core.borrow()
             .lookup_child(self.id, name)
             .map(|c| EntityView::new(self.core, c))
     }
 
     /// Reorder children of an `OrderedChildren` parent.
     pub fn set_child_order(self, order: &[u64]) -> bool {
-        // SAFETY: single-threaded world access.
-        unsafe { &mut *self.core.as_ptr() }.set_child_order(self.id, order)
+        self.core.borrow_mut().set_child_order(self.id, order)
     }
 
     /// Delete this entity and its descendants.
@@ -408,15 +410,17 @@ impl<'a> EntityView<'a> {
 
 impl<R> Get<R> for EntityView<'_> {
     fn try_get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> Option<R> {
-        let p = self.ptr::<Q>()?;
-        let _defer = (size_of::<Q::C>() > 0).then(|| crate::query::DeferScope::enter(self.core));
-        // SAFETY: deferral prevents structural table moves while component borrow lives.
-        Some(f(unsafe { Q::out(p) }))
+        if !self.is_alive() {
+            return None;
+        }
+        crate::query::with_row::<Q, R>(self.core, self.id, f)
     }
 
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R {
         let id = self.id.raw();
-        self.try_get::<Q>(f)
-            .unwrap_or_else(|| panic!("entity {id} does not have {}", core::any::type_name::<Q::C>()))
+        match self.try_get::<Q>(f) {
+            Some(result) => result,
+            None => crate::engine::fatal_error(&format!("entity {id} cannot borrow {}", core::any::type_name::<Q::C>())),
+        }
     }
 }

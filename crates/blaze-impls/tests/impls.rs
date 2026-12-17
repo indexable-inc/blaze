@@ -37,6 +37,7 @@ use blaze_impls::{
     Mutability, NoImplsOfView, RecordKind, SelfShape, Shape, build_crate_graph, build_impl_index,
     build_lang_items, candidates, inherent_candidates, lang_item,
 };
+use blaze_own::{DropWith, LinearGuard};
 use blaze_sim::{Broke, Config, Tape};
 
 const TRAITS: usize = 3;
@@ -274,6 +275,16 @@ fn index_of(graph: &CrateGraphView<'_>, key: CrateItemKey) -> Result<CrateIndex,
     graph.index_of(key).ok_or_else(|| harness(format!("the crate {key:x} is not in its graph")))
 }
 
+/// Release the index's bucket and refusal vectors even when an oracle returns early.
+fn test_index(
+    krate: CrateItemKey,
+    rows: &[ImplRow],
+) -> Result<LinearGuard<CrateImpls<'static>, impl FnOnce(CrateImpls<'static>)>, ImplIndexError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let index = build_impl_index(krate, rows, alloc)?;
+    Ok(LinearGuard::new(index, move |index| index.drop_with(alloc)))
+}
+
 /// A crate's records as the store holds them.
 struct Records {
     no_impls_of: Aligned,
@@ -317,7 +328,7 @@ impl Store {
     fn of(world: &World) -> Result<Store, Broke> {
         let mut store = Store::default();
         for (krate, rows) in world.keys.iter().zip(&world.impls) {
-            let built = build_impl_index(*krate, rows, blaze_own::testing::heap().alloc()).map_err(harness)?;
+            let built = test_index(*krate, rows).map_err(harness)?;
             store.crates.insert(*krate, Records::of(&built));
         }
         Ok(store)
@@ -469,7 +480,7 @@ fn draw_lookup(world: &World, tape: &Tape) -> Lookup {
         world.members(from).iter().flat_map(|&at| &world.impls[at]).filter_map(|row| row.trait_).collect();
     let trait_ = match tape.pick(&filed, "filed trait") {
         Some(&trait_) if tape.coin("filed") => trait_,
-        _ => world.trait_of(trait_crate, tape.index(TRAITS, "goal trait")),
+        Some(_) | None => world.trait_of(trait_crate, tape.index(TRAITS, "goal trait")),
     };
     Lookup { from, trait_, goal: world.draw_goal_shape(tape) }
 }
@@ -593,7 +604,7 @@ fn an_inherent_const_impl_is_filed_and_a_refused_impl_fails_alone() {
     let twice = row(2, Some(item(krate, KIND_TRAIT, 0)), ImplFlags::NONE);
     let plain = row(3, Some(item(krate, KIND_TRAIT, 1)), ImplFlags::CONST);
     let rows = [twice, const_inherent, unsafe_inherent, plain, twice];
-    let built = build_impl_index(krate, &rows, blaze_own::testing::heap().alloc())
+    let built = test_index(krate, &rows)
         .unwrap_or_else(|error| panic!("one refused impl refused the crate's index: {error}"));
     let mut refused: Vec<ImplIndexError> = built.refused.iter().copied().collect();
     refused.sort_by_key(|it| format!("{it:?}"));
@@ -619,7 +630,7 @@ fn an_inherent_const_impl_is_filed_and_a_refused_impl_fails_alone() {
     assert_eq!(filed.len(), 2, "{filed:?}");
     // The same rows in another order write the same index and the same findings.
     let reversed: Vec<ImplRow> = rows.iter().rev().copied().collect();
-    let again = build_impl_index(krate, &reversed, blaze_own::testing::heap().alloc()).expect("as above");
+    let again = test_index(krate, &reversed).expect("as above");
     assert_eq!(again.directory, built.directory);
     assert_eq!(again.refused[..], built.refused[..]);
 }
@@ -655,7 +666,7 @@ fn unread_rows_are_filed_and_read_flags_that_clash_are_refused() {
     let param = row(10, None, SelfShape::BLANKET, ImplFlags::NONE);
     let mut rows = vec![blind, unread_at, self_unread, no_type, param];
     rows.extend(refused);
-    let built = build_impl_index(krate, &rows, blaze_own::testing::heap().alloc())
+    let built = test_index(krate, &rows)
         .unwrap_or_else(|error| panic!("refused rows refused the crate's index: {error}"));
     let mut expected: Vec<ImplIndexError> =
         refused.iter().map(|it| ImplIndexError::ReadFlags { impl_: it.impl_, flags: it.flags }).collect();
@@ -700,10 +711,10 @@ fn adding_an_impl_changes_its_one_bucket_and_the_directory() {
         let key = world.keys[krate];
         let rows = &world.impls[krate];
         let added = world.draw_impl(tape, krate, rows.len());
-        let before = build_impl_index(key, rows, blaze_own::testing::heap().alloc()).map_err(harness)?;
+        let before = test_index(key, rows).map_err(harness)?;
         let mut more = rows.clone();
         more.push(added);
-        let after = build_impl_index(key, &more, blaze_own::testing::heap().alloc()).map_err(harness)?;
+        let after = test_index(key, &more).map_err(harness)?;
         let changed = BucketKey::of(&added);
         let mut old = bucket_ids(&before);
         let mut new = bucket_ids(&after);
@@ -730,8 +741,8 @@ fn bytes_are_the_same_under_any_order() {
         for (krate, rows) in world.keys.iter().zip(&world.impls) {
             let mut shuffled = rows.clone();
             tape.shuffle(&mut shuffled, "rows");
-            let first = build_impl_index(*krate, rows, blaze_own::testing::heap().alloc()).map_err(harness)?;
-            let second = build_impl_index(*krate, &shuffled, blaze_own::testing::heap().alloc()).map_err(harness)?;
+            let first = test_index(*krate, rows).map_err(harness)?;
+            let second = test_index(*krate, &shuffled).map_err(harness)?;
             let same = first.directory == second.directory
                 && first.no_impls_of == second.no_impls_of
                 && first.buckets.len() == second.buckets.len()
@@ -763,17 +774,17 @@ enum Filter {
 fn no_impls_of_never_says_none(tape: &Tape, filter: Filter) -> Result<(), Broke> {
     let world = draw_world(tape);
     for (krate, rows) in world.keys.iter().zip(&world.impls) {
-        let built = build_impl_index(*krate, rows, blaze_own::testing::heap().alloc()).map_err(harness)?;
-        let filter_bytes = match (filter, tape.pick(rows, "dropped bucket")) {
+        let built = test_index(*krate, rows).map_err(harness)?;
+        let bytes = match (filter, tape.pick(rows, "dropped bucket")) {
             (Filter::DropsABucket, Some(dropped)) => {
                 let dropped = BucketKey::of(dropped);
                 let kept: Vec<ImplRow> =
                     rows.iter().copied().filter(|row| BucketKey::of(row) != dropped).collect();
-                build_impl_index(*krate, &kept, blaze_own::testing::heap().alloc()).map_err(harness)?.no_impls_of
+                let reduced = test_index(*krate, &kept).map_err(harness)?;
+                Aligned::copy_from(&reduced.no_impls_of)
             }
-            _ => built.no_impls_of.clone(),
+            (Filter::AsBuilt, _) | (Filter::DropsABucket, None) => Aligned::copy_from(&built.no_impls_of),
         };
-        let bytes = Aligned::copy_from(&filter_bytes);
         let view = NoImplsOfView::read(&bytes).map_err(harness)?;
         for row in rows {
             if let Some(trait_) = row.trait_ {
@@ -828,7 +839,7 @@ struct Sysroot {
     keys: [CrateItemKey; 4],
 }
 
-fn lang(text: &str) -> LangName {
+fn lang(text: &str) -> LangName<'_> {
     match LangName::new(text) {
         Ok(name) => name,
         Err(error) => panic!("the test's lang item name `{text}` is refused: {error}"),

@@ -36,6 +36,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use blaze_engine::{Buffer, Pool, Stage, Task};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{SharedAlloc, Vec};
+use bstd::int::Int as _;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::mem::{Frame, TASK_FRAME};
@@ -73,7 +74,8 @@ impl Schedule for Static {
 
     fn plan<A: Allocator>(len: usize, _workers: usize, buffers: usize, starts: &mut Vec<usize, A>) {
         starts.clear();
-        let per = len.div_ceil(buffers.max(1)).max(1);
+        let parts = buffers.max(1);
+        let per = (len / parts + usize::from(len % parts != 0)).max(1);
         let mut at = 0;
         while at < len {
             starts.push(at);
@@ -102,7 +104,8 @@ impl Schedule for Guided {
         let mut at = 0;
         while at < len {
             starts.push(at);
-            at += (len - at).div_ceil(parts).max(1);
+            let left = len - at;
+            at += left / parts + usize::from(left % parts != 0);
         }
         starts.push(len);
     }
@@ -275,7 +278,8 @@ impl Balance {
         self.workers = self.workers.max(phase.workers);
         self.wall_ns = self.wall_ns.saturating_add(phase.wall_ns);
         self.busy_ns = self.busy_ns.saturating_add(phase.busy_ns);
-        self.floor_ns = self.floor_ns.saturating_add(phase.busy_ns.div_ceil(workers).max(phase.longest_ns));
+        let per_worker = phase.busy_ns / workers + u64::from(phase.busy_ns % workers != 0);
+        self.floor_ns = self.floor_ns.saturating_add(per_worker.max(phase.longest_ns));
         self.idle_ns = self.idle_ns.saturating_add(workers.saturating_mul(phase.wall_ns).saturating_sub(phase.busy_ns));
         self.tail_ns = self.tail_ns.saturating_add(phase.wall_ns.saturating_sub(phase.first_out_ns));
         self.longest_ns = self.longest_ns.max(phase.longest_ns);
@@ -389,12 +393,6 @@ impl<'c, S: Schedule> Workers<'c, S> {
         self.used_all
     }
 
-    /// How well the phases so far kept the workers busy.
-    #[allow(dead_code, reason = "the profile's pool line (engine_check.rs `checking`, the coordinator's switch)")]
-    pub(crate) fn balance(&self) -> Balance {
-        self.balance
-    }
-
     /// The profile's pool line, for the phases so far.
     pub(crate) fn balance_line(&self, into: &mut impl fmt::Write) -> fmt::Result {
         self.balance.line(S::NAME, into)
@@ -483,7 +481,7 @@ impl<'a, S: Schedule> Pool<'a> for Workers<'_, S> {
                     let mut stopped = false;
                     for task in &tasks[range] {
                         // Not run once a stop is asked: the driver stops before the merge.
-                        let Some(running) = board.start(Stage::Outlines, || Label::debug(&task.planned.name), cx.frame().used() as u64, board.now(&clock)) else {
+                        let Some(running) = board.start(Stage::Outlines, || Label::debug(&task.planned.name), cx.frame().used().widen_to::<u64>(), board.now(&clock)) else {
                             stopped = true;
                             break;
                         };
@@ -522,7 +520,14 @@ impl<'a, S: Schedule> Pool<'a> for Workers<'_, S> {
         // Each chunk's piece, and each task's time and use where it ran.
         let mut pieces = Vec::new_in(frame);
         pieces.resize(claims.chunks(), Piece::UNCLAIMED);
-        let mut phase = PhaseBalance { tasks: tasks.len() as u64, chunks: claims.chunks() as u64, workers: claimers.min(workers) as u64, wall_ns: wall, first_out_ns: wall, ..PhaseBalance::default() };
+        let mut phase = PhaseBalance {
+            tasks: tasks.len().widen_to::<u64>(),
+            chunks: claims.chunks().widen_to::<u64>(),
+            workers: claimers.min(workers).widen_to::<u64>(),
+            wall_ns: wall,
+            first_out_ns: wall,
+            ..PhaseBalance::default()
+        };
         for (claimer, log) in self.logs.iter().enumerate().take(claimers) {
             let mut at = 0;
             for &(chunk, piece) in log.pieces.iter() {

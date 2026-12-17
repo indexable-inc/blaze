@@ -44,7 +44,7 @@ pub(crate) const FD_CLOEXEC: c_int = 1;
 #[blaze::nopanic]
 fn fcntl_number(fd: Fd, command: c_int, value: usize) -> Result<usize, Errno> {
     // SAFETY: every command this file passes takes a number or nothing, and no memory.
-    raw::check(unsafe { raw::syscall3(nr::FCNTL, arg(fd), command as usize, value) })
+    raw::check(unsafe { raw::syscall3(nr::FCNTL, arg(fd), raw::signed(command), value) })
 }
 
 /// `fcntl(F_GETFL)`: the descriptor's status flags and access mode. replaces libc::fcntl with
@@ -52,7 +52,8 @@ fn fcntl_number(fd: Fd, command: c_int, value: usize) -> Result<usize, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
-    fcntl_number(fd, F_GETFL, 0).map(|flags| OpenFlags::from_bits(flags as u32))
+    let flags = fcntl_number(fd, F_GETFL, 0)?;
+    u32::try_from(flags).map(OpenFlags::from_bits).map_err(raw::overflow)
 }
 
 /// `fcntl(F_SETFL)`: the descriptor's status flags set to `flags` (only `O_APPEND`,
@@ -61,7 +62,7 @@ pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_status_flags(fd: Fd, flags: OpenFlags) -> Result<(), Errno> {
-    fcntl_number(fd, F_SETFL, flags.bits() as usize).map(|_| ())
+    fcntl_number(fd, F_SETFL, raw::unsigned(flags.bits())).map(|_| ())
 }
 
 /// `fcntl(F_GETFL)` then `fcntl(F_SETFL)` with `O_NONBLOCK` added (`on`) or taken away, the
@@ -87,7 +88,7 @@ pub fn set_nonblocking(fd: Fd, on: bool) -> Result<(), Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn close_on_exec(fd: Fd) -> Result<bool, Errno> {
-    fcntl_number(fd, F_GETFD, 0).map(|flags| flags & FD_CLOEXEC as usize != 0)
+    fcntl_number(fd, F_GETFD, 0).map(|flags| flags & raw::signed(FD_CLOEXEC) != 0)
 }
 
 /// `fcntl(F_SETFD, FD_CLOEXEC)` (`on`) or `fcntl(F_SETFD, 0)`: whether the descriptor closes
@@ -95,7 +96,7 @@ pub fn close_on_exec(fd: Fd) -> Result<bool, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_close_on_exec(fd: Fd, on: bool) -> Result<(), Errno> {
-    fcntl_number(fd, F_SETFD, if on { FD_CLOEXEC as usize } else { 0 }).map(|_| ())
+    fcntl_number(fd, F_SETFD, if on { raw::signed(FD_CLOEXEC) } else { 0 }).map(|_| ())
 }
 
 /// `fcntl(F_DUPFD_CLOEXEC, lowest)` (`close_on_exec`) or `fcntl(F_DUPFD, lowest)`: a second
@@ -110,21 +111,29 @@ pub fn dup_at_least(fd: Fd, lowest: c_int, close_on_exec: bool) -> Result<OwnedF
     };
     let command = if close_on_exec { F_DUPFD_CLOEXEC } else { F_DUPFD };
     // SAFETY: both commands take a number and no memory.
-    owned(unsafe { raw::syscall3(nr::FCNTL, arg(fd), command as usize, lowest) })
+    owned(unsafe { raw::syscall3(nr::FCNTL, arg(fd), raw::signed(command), lowest) })
 }
 
-flag_set! {
-    /// A memfd's seals (linux/fcntl.h `F_SEAL_*`): what may no longer be done to it.
-    Seals: u32 {
-        /// `F_SEAL_SEAL`: no more seals. replaces libc::F_SEAL_SEAL.
-        SEAL = 0x0001;
-        /// `F_SEAL_SHRINK`. replaces libc::F_SEAL_SHRINK.
-        SHRINK = 0x0002;
-        /// `F_SEAL_GROW`. replaces libc::F_SEAL_GROW.
-        GROW = 0x0004;
-        /// `F_SEAL_WRITE`. replaces libc::F_SEAL_WRITE.
-        WRITE = 0x0008;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SealsDomain {}
+
+impl crate::flags::Domain for SealsDomain {
+    const NAME: &'static str = "Seals";
+}
+
+/// A memfd's seals (linux/fcntl.h `F_SEAL_*`): what may no longer be done to it.
+pub type Seals = crate::flags::Flags<u32, SealsDomain>;
+
+impl Seals {
+    /// `F_SEAL_SEAL`: no more seals. replaces libc::F_SEAL_SEAL.
+    pub const SEAL: Self = Self::from_bits(0x0001);
+    /// `F_SEAL_SHRINK`. replaces libc::F_SEAL_SHRINK.
+    pub const SHRINK: Self = Self::from_bits(0x0002);
+    /// `F_SEAL_GROW`. replaces libc::F_SEAL_GROW.
+    pub const GROW: Self = Self::from_bits(0x0004);
+    /// `F_SEAL_WRITE`. replaces libc::F_SEAL_WRITE.
+    pub const WRITE: Self = Self::from_bits(0x0008);
 }
 
 /// `fcntl(F_ADD_SEALS)`: `seals` added to a memfd made with [`MemfdFlags::ALLOW_SEALING`];
@@ -132,7 +141,7 @@ flag_set! {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn add_seals(fd: Fd, seals: Seals) -> Result<(), Errno> {
-    fcntl_number(fd, F_ADD_SEALS, seals.bits() as usize).map(|_| ())
+    fcntl_number(fd, F_ADD_SEALS, raw::unsigned(seals.bits())).map(|_| ())
 }
 
 // ---- dup ----
@@ -153,9 +162,10 @@ pub fn dup(fd: Fd) -> Result<OwnedFd, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn dup3(from: Fd, to: Fd, close_on_exec: bool) -> Result<Fd, Errno> {
-    let flags = if close_on_exec { OpenFlags::CLOSE_ON_EXEC.bits() as usize } else { 0 };
+    let flags = if close_on_exec { raw::unsigned(OpenFlags::CLOSE_ON_EXEC.bits()) } else { 0 };
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::DUP3, arg(from), arg(to), flags) }).map(|to| Fd::new(to as i32))
+    let result = raw::check(unsafe { raw::syscall3(nr::DUP3, arg(from), arg(to), flags) })?;
+    i32::try_from(result).map(Fd::new).map_err(raw::overflow)
 }
 
 /// `dup2`: the number `to` made a descriptor of `from`'s open file, closing what `to` was
@@ -186,16 +196,27 @@ pub const FIONBIO: c_ulong = 0x5421;
 ///
 /// # Safety
 ///
-/// `arg` is what `request` reads or writes, live for the call (or null for a request that
-/// takes nothing).
+/// The descriptor must name the intended device throughout dispatch. Supply its
+/// exact scalar or pointer argument, including nested buffers, and uphold all
+/// alignment, initialization, aliasing and lifetime rules through completion
+/// (including any access retained beyond return). Own any newly returned fd.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg_ptr: *mut c_void) -> Result<c_int, Errno> {
-    // SAFETY: the caller's contract; the request is passed whole, as the kernel's `unsigned
-    // int cmd` reads its low 32 bits.
-    let result = raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), request as usize, arg_ptr as usize) })?;
-    // An ioctl's value is the kernel's `long` result of an `int` handler.
-    Ok(result as c_int)
+    // Linux dispatches on an unsigned int. Never silently select another request.
+    let request = u32::try_from(request).map_err(raw::invalid)?;
+    // SAFETY: the command fits cmd exactly. The caller guarantees its device,
+    // argument layout and buffer lifetimes, including asynchronous use.
+    let result = raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            raw::unsigned(request),
+            arg_ptr.expose_provenance(),
+        )
+    })?;
+    // Drivers return signed long, while this interface returns int.
+    c_int::try_from(isize::from_ne_bytes(result.to_ne_bytes())).map_err(raw::overflow)
 }
 
 /// `ioctl(FIONBIO)`: the descriptor's non-blocking mode set (`on`) or cleared in one call (a
@@ -205,7 +226,14 @@ pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg_ptr: *mut c_void) -> Result<c_
 pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
     let mut on = c_int::from(on);
     // SAFETY: `FIONBIO` reads one `int`, a live local, and keeps no pointer to it.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), FIONBIO as usize, (&raw mut on) as usize) }).map(|_| ())
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            raw::word(FIONBIO),
+            core::ptr::addr_of_mut!(on).expose_provenance(),
+        )
+    }).map(|_| ())
 }
 
 // ---- preadv ----
@@ -224,11 +252,20 @@ pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Err
     if i64::try_from(at).is_err() {
         return Err(Errno::Inval);
     }
-    let (low, high) = (at as usize, (at >> 32) as usize);
+    let (low, high) = (raw::word(at), raw::word(at >> 32));
     // SAFETY: `into` is `into.len()` live `struct iovec`s (`IoSliceMut` is laid out as one),
     // each over live memory of its length the kernel writes at most that many bytes of;
     // nothing is kept after the call.
-    raw::check(unsafe { raw::syscall5(nr::PREADV, arg(fd), into.as_mut_ptr() as usize, into.len(), low, high) })
+    raw::check(unsafe {
+        raw::syscall5(
+            nr::PREADV,
+            arg(fd),
+            into.as_mut_ptr().expose_provenance(),
+            into.len(),
+            low,
+            high,
+        )
+    })
 }
 
 /// `pwritev`: up to the slices' total written at offset `at`, in order; it may write fewer
@@ -242,24 +279,41 @@ pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
     if i64::try_from(at).is_err() {
         return Err(Errno::Inval);
     }
-    let (low, high) = (at as usize, (at >> 32) as usize);
+    let (low, high) = (raw::word(at), raw::word(at >> 32));
     // SAFETY: `from` is `from.len()` live `struct iovec`s (`IoSlice` is laid out as one),
     // each over live memory of its length the kernel only reads; nothing is kept after the call.
-    raw::check(unsafe { raw::syscall5(nr::PWRITEV, arg(fd), from.as_ptr() as usize, from.len(), low, high) })
+    raw::check(unsafe {
+        raw::syscall5(
+            nr::PWRITEV,
+            arg(fd),
+            from.as_ptr().expose_provenance(),
+            from.len(),
+            low,
+            high,
+        )
+    })
 }
 
 // ---- fallocate ----
 
-flag_set! {
-    /// `fallocate`'s mode (linux/falloc.h).
-    FallocateFlags: u32 {
-        /// `FALLOC_FL_KEEP_SIZE`: the file's length does not change. replaces
-        /// libc::FALLOC_FL_KEEP_SIZE.
-        KEEP_SIZE = 0x01;
-        /// `FALLOC_FL_PUNCH_HOLE`: the range's blocks freed, reading as zeros after; with
-        /// `KEEP_SIZE` only. replaces libc::FALLOC_FL_PUNCH_HOLE.
-        PUNCH_HOLE = 0x02;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FallocateFlagsDomain {}
+
+impl crate::flags::Domain for FallocateFlagsDomain {
+    const NAME: &'static str = "FallocateFlags";
+}
+
+/// `fallocate`'s mode (linux/falloc.h).
+pub type FallocateFlags = crate::flags::Flags<u32, FallocateFlagsDomain>;
+
+impl FallocateFlags {
+    /// `FALLOC_FL_KEEP_SIZE`: the file's length does not change. replaces
+    /// libc::FALLOC_FL_KEEP_SIZE.
+    pub const KEEP_SIZE: Self = Self::from_bits(0x01);
+    /// `FALLOC_FL_PUNCH_HOLE`: the range's blocks freed, reading as zeros after; with
+    /// `KEEP_SIZE` only. replaces libc::FALLOC_FL_PUNCH_HOLE.
+    pub const PUNCH_HOLE: Self = Self::from_bits(0x02);
 }
 
 /// `fallocate`: the blocks of `at..at + len` of `fd` allocated, or (with
@@ -273,25 +327,41 @@ pub fn fallocate(fd: Fd, flags: FallocateFlags, at: u64, len: u64) -> Result<(),
     }
     // SAFETY: the call takes numbers and no memory; a 64-bit `loff_t` is one register on both
     // architectures.
-    raw::check(unsafe { raw::syscall4(nr::FALLOCATE, arg(fd), flags.bits() as usize, at as usize, len as usize) })
+    raw::check(unsafe {
+        raw::syscall4(
+            nr::FALLOCATE,
+            arg(fd),
+            raw::unsigned(flags.bits()),
+            raw::word(at),
+            raw::word(len),
+        )
+    })
         .map(|_| ())
 }
 
 // ---- memfd ----
 
-flag_set! {
-    /// `memfd_create`'s flags (linux/memfd.h).
-    MemfdFlags: u32 {
-        /// `MFD_CLOEXEC`. replaces libc::MFD_CLOEXEC.
-        CLOSE_ON_EXEC = 0x0001;
-        /// `MFD_ALLOW_SEALING`. replaces libc::MFD_ALLOW_SEALING.
-        ALLOW_SEALING = 0x0002;
-        /// `MFD_NOEXEC_SEAL` (Linux 6.3): non-executable memfd with `F_SEAL_EXEC`.
-        NOEXEC_SEAL = 0x0008;
-        /// `MFD_EXEC` (Linux 6.3): explicitly request an executable memfd even under
-        /// `vm.memfd_noexec = 1`.
-        EXEC = 0x0010;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MemfdFlagsDomain {}
+
+impl crate::flags::Domain for MemfdFlagsDomain {
+    const NAME: &'static str = "MemfdFlags";
+}
+
+/// `memfd_create`'s flags (linux/memfd.h).
+pub type MemfdFlags = crate::flags::Flags<u32, MemfdFlagsDomain>;
+
+impl MemfdFlags {
+    /// `MFD_CLOEXEC`. replaces libc::MFD_CLOEXEC.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0x0001);
+    /// `MFD_ALLOW_SEALING`. replaces libc::MFD_ALLOW_SEALING.
+    pub const ALLOW_SEALING: Self = Self::from_bits(0x0002);
+    /// `MFD_NOEXEC_SEAL` (Linux 6.3): non-executable memfd with `F_SEAL_EXEC`.
+    pub const NOEXEC_SEAL: Self = Self::from_bits(0x0008);
+    /// `MFD_EXEC` (Linux 6.3): explicitly request an executable memfd even under
+    /// `vm.memfd_noexec = 1`.
+    pub const EXEC: Self = Self::from_bits(0x0010);
 }
 
 /// Whether this Linux kernel and PID namespace accept [`MemfdFlags::EXEC`] (Linux 6.3+,
@@ -315,7 +385,7 @@ pub enum MemfdExec {
 #[blaze::nopanic]
 pub fn probe_memfd_exec() -> Result<MemfdExec, Errno> {
     let flags = MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::EXEC);
-    match memfd_create(Path::new(c"blaze-memfd-exec-probe"), flags) {
+    match memfd_create(Path::new(const { crate::cstr_from_nul(b"blaze-memfd-exec-probe\0") }), flags) {
         Ok(_fd) => Ok(MemfdExec::Supported),
         Err(Errno::Inval) => Ok(MemfdExec::LegacyKernel),
         Err(errno @ (Errno::Perm | Errno::Acces)) => Ok(MemfdExec::Denied(errno)),
@@ -329,21 +399,29 @@ pub fn probe_memfd_exec() -> Result<MemfdExec, Errno> {
 #[blaze::nopanic]
 pub fn memfd_create(name: Path<'_>, flags: MemfdFlags) -> Result<OwnedFd, Errno> {
     // SAFETY: `name` is a live NUL-terminated string the kernel reads and does not keep.
-    owned(unsafe { raw::syscall2(nr::MEMFD_CREATE, name.as_ptr() as usize, flags.bits() as usize) })
+    owned(unsafe { raw::syscall2(nr::MEMFD_CREATE, name.as_ptr().expose_provenance(), raw::unsigned(flags.bits())) })
 }
 
 // ---- mincore, msync ----
 
-flag_set! {
-    /// `msync`'s flags (asm-generic/mman-common.h).
-    MsyncFlags: u32 {
-        /// `MS_ASYNC`: the write-back is begun, not waited for. replaces libc::MS_ASYNC.
-        ASYNC = 1;
-        /// `MS_INVALIDATE`. replaces libc::MS_INVALIDATE.
-        INVALIDATE = 2;
-        /// `MS_SYNC`: the write-back is waited for. replaces libc::MS_SYNC.
-        SYNC = 4;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MsyncFlagsDomain {}
+
+impl crate::flags::Domain for MsyncFlagsDomain {
+    const NAME: &'static str = "MsyncFlags";
+}
+
+/// `msync`'s flags (asm-generic/mman-common.h).
+pub type MsyncFlags = crate::flags::Flags<u32, MsyncFlagsDomain>;
+
+impl MsyncFlags {
+    /// `MS_ASYNC`: the write-back is begun, not waited for. replaces libc::MS_ASYNC.
+    pub const ASYNC: Self = Self::from_bits(1);
+    /// `MS_INVALIDATE`. replaces libc::MS_INVALIDATE.
+    pub const INVALIDATE: Self = Self::from_bits(2);
+    /// `MS_SYNC`: the write-back is waited for. replaces libc::MS_SYNC.
+    pub const SYNC: Self = Self::from_bits(4);
 }
 
 /// `msync`: the dirty pages of the shared file mapping `at..at + len` written back to the
@@ -359,7 +437,14 @@ flag_set! {
 pub unsafe fn msync(at: NonNull<u8>, len: usize, flags: MsyncFlags) -> Result<(), Errno> {
     // SAFETY: the kernel reads the page tables of the range and writes back its pages; the
     // caller answers for the range.
-    raw::check(unsafe { raw::syscall3(nr::MSYNC, at.as_ptr() as usize, len, flags.bits() as usize) }).map(|_| ())
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::MSYNC,
+            at.as_ptr().expose_provenance(),
+            len,
+            raw::unsigned(flags.bits()),
+        )
+    }).map(|_| ())
 }
 
 /// `mincore`: which pages of `at..at + len` are resident, one byte a page into `held` (bit 0
@@ -375,5 +460,12 @@ pub unsafe fn msync(at: NonNull<u8>, len: usize, flags: MsyncFlags) -> Result<()
 pub unsafe fn mincore(at: NonNull<u8>, len: usize, held: &mut [u8]) -> Result<(), Errno> {
     // SAFETY: the kernel reads the page tables of the range and writes one byte a page into
     // `held`, which the caller sized; it keeps no pointer.
-    raw::check(unsafe { raw::syscall3(nr::MINCORE, at.as_ptr() as usize, len, held.as_mut_ptr() as usize) }).map(|_| ())
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::MINCORE,
+            at.as_ptr().expose_provenance(),
+            len,
+            held.as_mut_ptr().expose_provenance(),
+        )
+    }).map(|_| ())
 }

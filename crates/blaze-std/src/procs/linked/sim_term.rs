@@ -87,9 +87,10 @@ impl<'s> TermChild<'s> {
         if into.is_empty() {
             return Ok(Message::Closed);
         }
-        let want = match into.first_chunk::<PREFIX>() {
-            Some(prefix) => PREFIX + u32::from_be_bytes(*prefix) as usize,
-            None => PREFIX,
+        let want = if let [a, b, c, d, ..] = into {
+            PREFIX.saturating_add(crate::int::idx(u32::from_be_bytes([*a, *b, *c, *d])))
+        } else {
+            PREFIX
         };
         Err(RunError { step: RunStep::Recv, proc: Some(self.id), fault: RunFault::Channel(ChannelError::Torn { have: into.len(), want }) })
     }
@@ -165,7 +166,7 @@ impl RunChild for &mut TermChild<'_> {
     }
 
     fn terminate(&mut self) -> Result<(), RunError> {
-        self.terminations += 1;
+        self.terminations = self.terminations.saturating_add(1);
         let now = self.inner.now();
         if self.terminated_at.is_none() {
             self.terminated_at = Some(now);

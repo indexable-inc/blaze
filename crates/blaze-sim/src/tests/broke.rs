@@ -27,6 +27,14 @@ fn broke_writes_its_parts_as_format_did() {
     assert_eq!(broke!(oracle: "len ", len, " against ", model), Broke::Oracle(format!("len {len} against {model}")));
     assert_eq!(broke!(harness: "the pair ", Dbg(&pair), " named two"), Broke::Harness(format!("the pair {pair:?} named two")));
     assert_eq!(broke!(oracle: "plain words"), Broke::Oracle(String::from("plain words")));
+    assert_eq!(
+        Broke::oracle_parts(&[&|out| out.put_str("len "), &|out| len.show(out)]),
+        Broke::oracle("len 3")
+    );
+    assert_eq!(
+        Broke::harness_parts(&[&|out| out.put_str("bad model")]),
+        Broke::Harness(String::from("bad model"))
+    );
     assert_ne!(broke!(oracle: "len ", len, " against "), Broke::Oracle(format!("len {len} against {model}")));
 }
 

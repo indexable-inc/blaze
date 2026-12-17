@@ -2,10 +2,10 @@
 
 use core::fmt::Write as _;
 
-use blaze_expand::{Delim, Raw, SyntaxExtents, TokenKind, TokenStream, decode_str_literal};
+use blaze_expand::{Delim, GuardedVec, Raw, SyntaxExtents, TokenKind, TokenStream, decode_str_literal};
 
 use crate::comptime_patch::{
-    Declined, find_top_level, is_any_ident, is_ident, is_punct, parse_attrs, parse_visibility,
+    Declined, find_top_level, is_any_ident, is_ident, is_pair, is_punct, parse_attrs, parse_visibility,
     quote_str, render_tokens,
 };
 
@@ -32,15 +32,15 @@ impl Tracing {
 }
 
 #[derive(Default)]
-struct Instrument {
-    skip: Option<Vec<String>>,
+struct Instrument<'a> {
+    skip: Option<GuardedVec<'a, String>>,
     skip_all: bool,
     level: Option<String>,
     name: Option<String>,
     target: Option<String>,
     err: Option<char>,
     ret: Option<char>,
-    fields: Option<Vec<Field>>,
+    fields: Option<GuardedVec<'a, Field>>,
 }
 
 struct Field {
@@ -95,7 +95,7 @@ fn format_mode(stream: &TokenStream<'_>, at: &mut usize, end: usize, default: ch
     }
     let close = paren(stream, *at, end)?;
     if close != *at + 2
-        || !matches!(stream.tokens()[*at + 1].kind, TokenKind::Ident { raw: Raw::No, .. })
+        || !matches!(stream.tokens().get(*at + 1).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. }))
     {
         return Err(Declined::Attribute);
     }
@@ -120,12 +120,12 @@ fn field_mode(stream: &TokenStream<'_>, at: &mut usize) -> Option<char> {
     Some(mode)
 }
 
-fn parse_fields(
-    stream: &TokenStream<'_>, mut at: usize, end: usize, path: &str,
-) -> Result<Vec<Field>, Declined> {
+fn parse_fields<'a>(
+    stream: &TokenStream<'a>, mut at: usize, end: usize, path: &str,
+) -> Result<GuardedVec<'a, Field>, Declined> {
     let alloc = stream.allocator();
     let syntax = SyntaxExtents::new(stream, alloc);
-    let mut fields = Vec::<Field>::new();
+    let mut fields = with alloc = alloc { GuardedVec::<Field>::empty() };
     while at < end {
         let shorthand = field_mode(stream, &mut at);
         let start = at;
@@ -146,7 +146,7 @@ fn parse_fields(
             }
             at += 1;
             let mode = field_mode(stream, &mut at);
-            let value_end = syntax.expression_end(at, alloc).map_err(|_| Declined::Attribute)?;
+            let value_end = syntax.expression_end(at, alloc).map_err(Declined::Expression)?;
             if at >= value_end || value_end > end {
                 return Err(Declined::Attribute);
             }
@@ -170,13 +170,13 @@ fn parse_fields(
     Ok(fields)
 }
 
-fn parse_args(args: Option<&TokenStream<'_>>, path: &str) -> Result<Instrument, Declined> {
+fn parse_args<'a>(args: Option<&TokenStream<'a>>, path: &str) -> Result<Instrument<'a>, Declined> {
     let mut options = Instrument::default();
     let Some(stream) = args else { return Ok(options) };
     let end = stream.len();
     let mut at = 0;
     while at < end {
-        if !matches!(stream.tokens()[at].kind, TokenKind::Ident { raw: Raw::No, .. }) {
+        if !matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. })) {
             return Err(Declined::Attribute);
         }
         let key = stream.text_at(at);
@@ -184,7 +184,7 @@ fn parse_args(args: Option<&TokenStream<'_>>, path: &str) -> Result<Instrument, 
         match key {
             "skip" if options.skip.is_none() && !options.skip_all => {
                 let close = paren(stream, at, end)?;
-                let mut skip = Vec::new();
+                let mut skip = with alloc = stream.allocator() { GuardedVec::empty() };
                 at += 1;
                 while at < close {
                     if !is_any_ident(stream, at) {
@@ -245,13 +245,13 @@ fn records_value(stream: &TokenStream<'_>, mut at: usize, end: usize, patch: u32
         at = find_top_level(stream, at + 1, end, &['>']).saturating_add(1);
     }
     while at < end {
-        if is_punct(stream, at, ':') && is_punct(stream, at + 1, ':') {
+        if is_pair(stream, at, ':', ':') {
             at += 2;
         }
         if at >= end || !is_any_ident(stream, at) {
             return false;
         }
-        name = if matches!(stream.tokens()[at].kind, TokenKind::Ident { raw: Raw::No, .. }) {
+        name = if matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. })) {
             stream.text_at(at)
         } else {
             ""
@@ -263,7 +263,7 @@ fn records_value(stream: &TokenStream<'_>, mut at: usize, end: usize, patch: u32
         if at == end {
             break;
         }
-        if !is_punct(stream, at, ':') || !is_punct(stream, at + 1, ':') {
+        if !is_pair(stream, at, ':', ':') {
             return false;
         }
     }
@@ -277,10 +277,10 @@ fn records_value(stream: &TokenStream<'_>, mut at: usize, end: usize, patch: u32
     ) || patch >= 28 && matches!(name, "u128" | "i128" | "NonZeroU128" | "NonZeroI128")
 }
 
-fn parameter_fields(
-    stream: &TokenStream<'_>, mut at: usize, end: usize, skip_all: bool, patch: u32,
-) -> Result<Vec<Field>, Declined> {
-    let mut fields = Vec::new();
+fn parameter_fields<'a>(
+    stream: &TokenStream<'a>, mut at: usize, end: usize, skip_all: bool, patch: u32,
+) -> Result<GuardedVec<'a, Field>, Declined> {
+    let mut fields = with alloc = stream.allocator() { GuardedVec::empty() };
     while at < end {
         let next = find_top_level(stream, at, end, &[',']);
         let mut name = at;
@@ -334,7 +334,7 @@ pub(super) fn passive_function_attr(path: &str) -> bool {
 // Keep the declared output's coercion sites inside the new closure or async block.
 fn return_edge(stream: &TokenStream<'_>, params_end: usize, body: usize) -> String {
     let start = params_end + 1;
-    let ty = if is_punct(stream, start, '-') && is_punct(stream, start + 1, '>') {
+    let ty = if is_pair(stream, start, '-', '>') {
         let end = (start + 2..body).find(|&at| is_ident(stream, at, "where")).unwrap_or(body);
         if is_punct(stream, start + 2, '!') || (start + 2..end).any(|at| is_ident(stream, at, "impl")) {
             return String::new();
@@ -349,6 +349,10 @@ fn return_edge(stream: &TokenStream<'_>, params_end: usize, body: usize) -> Stri
 pub(crate) fn plan_instrument(
     stream: &TokenStream<'_>, args: Option<&TokenStream<'_>>, version: Option<&str>,
 ) -> Result<String, Declined> {
+    super::check_attribute_spans(stream)?;
+    if let Some(args) = args {
+        super::check_attribute_spans(args)?;
+    }
     let tracing = Tracing::for_version(version);
     let path = tracing.path;
     let options = parse_args(args, path)?;
@@ -374,14 +378,14 @@ pub(crate) fn plan_instrument(
         at += 1;
     }
     let params = paren(stream, at, end).map_err(|_| Declined::Shape)?;
-    let mut fields = parameter_fields(stream, at + 1, params, options.skip_all, tracing.patch)?;
+    let fields = parameter_fields(stream, at + 1, params, options.skip_all, tracing.patch)?;
     let body = (params + 1..end).find(|&at| {
-        matches!(stream.tokens()[at].kind, TokenKind::Open(Delim::Brace))
+        matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Open(Delim::Brace)))
             && stream.close_of(at) == Some(end - 1)
     }).ok_or(Declined::Shape)?;
     let output = params + 1;
     if output != body && !is_ident(stream, output, "where")
-        && (!is_punct(stream, output, '-') || !is_punct(stream, output + 1, '>')
+        && (!is_pair(stream, output, '-', '>')
             || output + 2 >= body || is_ident(stream, output + 2, "where"))
     {
         return Err(Declined::Shape);
@@ -400,20 +404,19 @@ pub(crate) fn plan_instrument(
     ];
     if reserved.iter().any(|name| {
         (0..end).any(|at| is_ident(stream, at, name))
-            || args.is_some_and(|args| (0..args.len()).any(|at| is_ident(args, at, name)))
+            || args.map_or(false, |args| (0..args.len()).any(|at| is_ident(args, at, name)))
     }) {
         return Err(Declined::HygieneSensitive);
     }
-    let skip = options.skip.unwrap_or_default();
+    let skip = options.skip.as_deref().unwrap_or_default();
     if skip.iter().any(|name| !fields.iter().any(|field| field.name == *name)) {
         return Err(Declined::Attribute);
     }
-    let custom = options.fields.unwrap_or_default();
-    fields.retain(|field| {
+    let custom = options.fields.as_deref().unwrap_or_default();
+    let visible = fields.iter().filter(|field| {
         !options.skip_all && !skip.contains(&field.name)
             && !custom.iter().any(|custom| custom.name == field.name)
     });
-    fields.extend(custom);
     let default_level = format!("{path}::Level::INFO");
     let level = options.level.as_deref().unwrap_or(&default_level);
     let target = options.target.as_deref().unwrap_or("module_path!()");
@@ -427,7 +430,7 @@ pub(crate) fn plan_instrument(
         let _ = write!(out, "let __tracing_attr_span; let __tracing_attr_guard; if {enabled} {{ ");
     }
     let _ = write!(out, "__tracing_attr_span = {path}::span!(target: {target}, {level}, {name}");
-    for field in fields {
+    for field in visible.chain(custom) {
         let _ = write!(out, ", {} = {}", field.name, field.value);
     }
     out.push_str(");");

@@ -11,7 +11,7 @@
 //! | `f32`, `f64` | its bits, all flipped when negative, else the sign bit set | `total_cmp`'s: `-NaN < -inf < .. < -0.0 < +0.0 < .. < +inf < +NaN` |
 //! | `NonZero<_>` of the above | the integer's image | the integer's |
 //! | `[K; N]`, `(A, ..)` up to four | the images end to end, the first most significant | lexicographic, as derived `Ord` is |
-//! | an id over a `u32` | [`radix_key!`] | the id's own |
+//! | an id over a `u32` | the wrapped `u32` | the id's own |
 //!
 //! # Why a marker trait, not reflection or plain data
 //!
@@ -20,8 +20,8 @@
 //! Reflection (`core::mem::type_info`) sees fields, not whether `Ord` is derived or written
 //! by hand, so it cannot tell that struct from one whose order is all its fields; and it
 //! panics the pinned compiler on tuples. The property is the type's promise, so it is a
-//! trait: implemented here for the types whose order is known, and by a type's own crate,
-//! with [`radix_key!`], where the author knows it.
+//! trait: implemented here for the types whose order is known, and by a type's own crate
+//! with an `unsafe impl RadixKey` that upholds the same contract.
 //!
 //! The trait is a `#[rustc_specialization_trait]`, as blaze-hash's `PlainKey` is, so the
 //! generic front doors ([`sort_stable_in`](crate::sort_stable_in),
@@ -31,6 +31,8 @@
 
 use core::cmp::Ordering;
 use core::num::NonZero;
+
+use blaze_own::Int;
 
 use crate::plant::{self, Plant};
 
@@ -45,14 +47,32 @@ use crate::plant::{self, Plant};
 /// The order a sort here gives is the images' order. For a type that is `Ord` it is `Ord`'s;
 /// for `f32` and `f64`, which are not, it is `total_cmp`'s.
 ///
+/// A wrapper can delegate to its only field when that field determines identity and order.
+/// Implementing the specialization trait requires `#![feature(min_specialization)]`.
+///
+/// ```ignore
+/// use blaze_sort::RadixKey;
+///
+/// #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// struct FileId(u32);
+///
+/// // SAFETY: both equality and ordering are derived from the wrapped integer.
+/// unsafe impl RadixKey for FileId {
+///     const BYTES: usize = <u32 as RadixKey>::BYTES;
+///     fn image(&self) -> u128 {
+///         self.0.image()
+///     }
+/// }
+/// ```
+///
 /// # Safety
 ///
 /// An implementor promises, for every value of the type:
 ///
-/// - the image is a pure function of the value: two calls on one value, or on two copies of
-///   it, give one image. The sorts count each key's digits in one pass and place it by them in
-///   another, writing without a bounds check, so an image that changed between the two would
-///   write outside the slice;
+/// - the image is a pure function of the value. Every successful call to `image` or `byte`
+///   must reflect the same image, even after a move, a copy to a different address or a
+///   panic. The sorts count digits in one pass and scatter by them in another. A changed
+///   digit could cause an out-of-bounds write or leave a slot uninitialized;
 /// - two values have one image exactly when they are the same value, nothing about them told
 ///   apart by any code (so a stable and an unstable sort give the same bytes);
 /// - where the type is `Ord`, `a.cmp(b)` is the images' order (so the front doors may sort an
@@ -66,10 +86,15 @@ pub unsafe trait RadixKey: Copy {
     /// The image's low 128 bits; the whole image when `BYTES <= 16`.
     fn image(&self) -> u128;
 
-    /// Byte `at` of the image, 0 the least significant; `at < BYTES`.
+    /// Byte `at` of the image, 0 the least significant. The built-in keys
+    /// zero-extend the image for `at >= BYTES`.
     #[inline(always)]
     fn byte(&self, at: usize) -> u8 {
-        (self.image() >> (8 * at)) as u8
+        if at < Self::BYTES && at < 16 {
+            self.image().to_le_bytes().get(at).copied().unwrap_or(0)
+        } else {
+            0
+        }
     }
 
     /// The order of the two whole images.
@@ -79,40 +104,136 @@ pub unsafe trait RadixKey: Copy {
     }
 }
 
-macro_rules! unsigned {
-    ($($t:ty),*) => {$(
-        // SAFETY: an unsigned integer is its own image: pure, one-to-one and in its order.
-        unsafe impl RadixKey for $t {
-            const BYTES: usize = size_of::<$t>();
-            #[inline(always)]
-            fn image(&self) -> u128 {
-                *self as u128
-            }
-        }
-    )*};
+// SAFETY: zero-extension preserves the entire unsigned value and its order.
+unsafe impl RadixKey for u8 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        u128::from(*self)
+    }
 }
 
-unsigned!(u8, u16, u32, u64, u128, usize);
+// SAFETY: zero-extension preserves the entire unsigned value and its order.
+unsafe impl RadixKey for u16 {
+    const BYTES: usize = size_of::<Self>();
 
-macro_rules! signed {
-    ($($t:ty => $u:ty),*) => {$(
-        // SAFETY: flipping the sign bit maps `MIN..=MAX` onto `0..=<$u>::MAX` in order, one to
-        // one: two's complement with the sign bit flipped is offset binary.
-        unsafe impl RadixKey for $t {
-            const BYTES: usize = size_of::<$t>();
-            #[inline(always)]
-            fn image(&self) -> u128 {
-                let bits = self.cast_unsigned();
-                if plant::on(Plant::SignNotFlipped) {
-                    return bits as u128;
-                }
-                (bits ^ (1 << (<$u>::BITS - 1))) as u128
-            }
-        }
-    )*};
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        u128::from(*self)
+    }
 }
 
-signed!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, i128 => u128, isize => usize);
+// SAFETY: zero-extension preserves the entire unsigned value and its order.
+unsafe impl RadixKey for u32 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        u128::from(*self)
+    }
+}
+
+// SAFETY: zero-extension preserves the entire unsigned value and its order.
+unsafe impl RadixKey for u64 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        u128::from(*self)
+    }
+}
+
+// SAFETY: zero-extension preserves the entire unsigned value and its order.
+unsafe impl RadixKey for u128 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        *self
+    }
+}
+
+// SAFETY: zero-extension preserves the entire unsigned value and its order.
+unsafe impl RadixKey for usize {
+    const BYTES: usize = size_of::<usize>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.widen_to::<u128>()
+    }
+}
+
+#[inline(always)]
+fn signed_image(bits: u128, width: u32) -> u128 {
+    if plant::on(Plant::SignNotFlipped) { bits } else { bits ^ (1 << (width - 1)) }
+}
+
+// SAFETY: flipping the sign bit maps two’s complement to ordered offset binary.
+unsafe impl RadixKey for i8 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let bits = u8::from_ne_bytes(self.to_ne_bytes());
+        signed_image(bits.image(), Self::BITS)
+    }
+}
+
+// SAFETY: flipping the sign bit maps two’s complement to ordered offset binary.
+unsafe impl RadixKey for i16 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let bits = u16::from_ne_bytes(self.to_ne_bytes());
+        signed_image(bits.image(), Self::BITS)
+    }
+}
+
+// SAFETY: flipping the sign bit maps two’s complement to ordered offset binary.
+unsafe impl RadixKey for i32 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let bits = u32::from_ne_bytes(self.to_ne_bytes());
+        signed_image(bits.image(), Self::BITS)
+    }
+}
+
+// SAFETY: flipping the sign bit maps two’s complement to ordered offset binary.
+unsafe impl RadixKey for i64 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let bits = u64::from_ne_bytes(self.to_ne_bytes());
+        signed_image(bits.image(), Self::BITS)
+    }
+}
+
+// SAFETY: flipping the sign bit maps two’s complement to ordered offset binary.
+unsafe impl RadixKey for i128 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let bits = u128::from_ne_bytes(self.to_ne_bytes());
+        signed_image(bits.image(), Self::BITS)
+    }
+}
+
+// SAFETY: flipping the sign bit maps two’s complement to ordered offset binary.
+unsafe impl RadixKey for isize {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let bits = usize::from_ne_bytes(self.to_ne_bytes());
+        signed_image(bits.image(), Self::BITS)
+    }
+}
 
 // SAFETY: `false` is 0 and `true` is 1, in `bool`'s order.
 unsafe impl RadixKey for bool {
@@ -132,49 +253,160 @@ unsafe impl RadixKey for char {
     }
 }
 
-macro_rules! float {
-    ($($t:ty => $u:ty),*) => {$(
-        // SAFETY: `total_cmp`'s own mapping: a negative float's bits all flipped, a positive
-        // one's sign bit set. Negatives then run from `-NaN` up to `-0.0` below every
-        // positive, from `+0.0` up to `+NaN`; each bit pattern is its own image, so one to one
-        // (the two zeros and every NaN payload differ, as they do under `total_cmp`).
-        unsafe impl RadixKey for $t {
-            const BYTES: usize = size_of::<$t>();
-            #[inline(always)]
-            fn image(&self) -> u128 {
-                let mut bits = self.to_bits();
-                if plant::on(Plant::ZerosMerged) && *self == 0.0 {
-                    bits = 0;
-                }
-                // All ones when the sign is set, else zero; or the sign bit.
-                let flip = (bits.cast_signed() >> (<$u>::BITS - 1)).cast_unsigned() | (1 << (<$u>::BITS - 1));
-                (bits ^ flip) as u128
-            }
-        }
-    )*};
+// SAFETY: this bijection preserves total_cmp, including signed zeros and NaN payloads.
+unsafe impl RadixKey for f32 {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let bits = if plant::on(Plant::ZerosMerged) && *self == 0.0 { 0 } else { self.to_bits() };
+        let sign = bits >> 31;
+        u128::from(bits ^ (sign.wrapping_neg() | (1 << 31)))
+    }
 }
 
-float!(f32 => u32, f64 => u64);
+// SAFETY: this bijection preserves total_cmp, including signed zeros and NaN payloads.
+unsafe impl RadixKey for f64 {
+    const BYTES: usize = size_of::<Self>();
 
-macro_rules! nonzero {
-    ($($t:ty),*) => {$(
-        // SAFETY: a `NonZero` is its integer, ordered as it is: the integer's image.
-        unsafe impl RadixKey for NonZero<$t> {
-            const BYTES: usize = size_of::<$t>();
-            #[inline(always)]
-            fn image(&self) -> u128 {
-                self.get().image()
-            }
-        }
-    )*};
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let bits = if plant::on(Plant::ZerosMerged) && *self == 0.0 { 0 } else { self.to_bits() };
+        let sign = bits >> 63;
+        u128::from(bits ^ (sign.wrapping_neg() | (1 << 63)))
+    }
 }
 
-nonzero!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<u8> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<u16> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<u32> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<u64> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<u128> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<usize> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<i8> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<i16> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<i32> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<i64> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<i128> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
+
+// SAFETY: the underlying integer has the same order and identity.
+unsafe impl RadixKey for NonZero<isize> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.get().image()
+    }
+}
 
 /// `high`'s image above `low_bytes` bytes of `low`'s: the low 128 bits of the two end to end.
 #[inline(always)]
 fn join(high: u128, low_bytes: usize, low: u128) -> u128 {
-    high.unbounded_shl((8 * low_bytes) as u32) | low
+    if low_bytes >= 16 { low } else { (high << (8 * low_bytes)) | low }
+}
+
+#[cfg(test)]
+#[test]
+fn a_wide_suffix_displaces_every_high_bit() {
+    assert_eq!(join(1, 1usize << 29, 2), 2);
 }
 
 // SAFETY: the images end to end, each element's of `T::BYTES`, the first most significant:
@@ -186,6 +418,9 @@ unsafe impl<T: RadixKey, const N: usize> RadixKey for [T; N] {
 
     #[inline(always)]
     fn image(&self) -> u128 {
+        if T::BYTES == 0 {
+            return 0;
+        }
         let mut image = 0u128;
         for item in self {
             image = join(image, T::BYTES, item.image());
@@ -195,11 +430,19 @@ unsafe impl<T: RadixKey, const N: usize> RadixKey for [T; N] {
 
     #[inline(always)]
     fn byte(&self, at: usize) -> u8 {
-        self[N - 1 - at / T::BYTES].byte(at % T::BYTES)
+        // An empty array or a zero-width element has no image bytes.
+        if T::BYTES == 0 || at >= Self::BYTES {
+            return 0;
+        }
+        // With a nonzero width, at < N * T::BYTES implies at / T::BYTES < N.
+        self.get(N - 1 - at / T::BYTES).map_or(0, |item| item.byte(at % T::BYTES))
     }
 
     #[inline]
     fn cmp_image(&self, other: &Self) -> Ordering {
+        if size_of::<T>() == 0 {
+            return Ordering::Equal;
+        }
         for (a, b) in self.iter().zip(other) {
             match a.cmp_image(b) {
                 Ordering::Equal => {}
@@ -210,81 +453,130 @@ unsafe impl<T: RadixKey, const N: usize> RadixKey for [T; N] {
     }
 }
 
-/// `RadixKey` for a tuple: the parts' images end to end, the first most significant.
-macro_rules! tuple {
-    ($($name:ident . $at:tt),+) => {
-        // SAFETY: as the array's: the parts' images end to end at fixed widths, in the
-        // lexicographic order derived `Ord` gives a tuple.
-        unsafe impl<$($name: RadixKey),+> RadixKey for ($($name,)+) {
-            const BYTES: usize = 0 $(+ $name::BYTES)+;
+// SAFETY: fixed-width concatenation preserves identity and lexicographic order.
+unsafe impl<A: RadixKey> RadixKey for (A,) {
+    const BYTES: usize = A::BYTES;
 
-            #[inline(always)]
-            fn image(&self) -> u128 {
-                let mut image = 0u128;
-                $(image = join(image, $name::BYTES, self.$at.image());)+
-                image
-            }
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.0.image()
+    }
 
-            #[inline(always)]
-            fn byte(&self, at: usize) -> u8 {
-                // The parts from the last (least significant) to the first.
-                let mut at = at;
-                tuple!(@byte self, at, [] $($name . $at),+)
-            }
-
-            #[inline]
-            fn cmp_image(&self, other: &Self) -> Ordering {
-                Ordering::Equal $(.then_with(|| self.$at.cmp_image(&other.$at)))+
-            }
+    #[inline(always)]
+    fn byte(&self, at: usize) -> u8 {
+        if at < A::BYTES {
+            return self.0.byte(at);
         }
-    };
-    // Reverse the parts, then read the byte from the last part first.
-    (@byte $self:ident, $at_var:ident, [$($rev:ident . $rat:tt),*] $name:ident . $at:tt $(, $rest:ident . $rrest:tt)*) => {
-        tuple!(@byte $self, $at_var, [$name . $at $(, $rev . $rat)*] $($rest . $rrest),*)
-    };
-    (@byte $self:ident, $at_var:ident, [$($rev:ident . $rat:tt),*]) => {{
-        $(
-            if $at_var < $rev::BYTES {
-                return $self.$rat.byte($at_var);
-            }
-            $at_var -= $rev::BYTES;
-        )*
-        let _ = $at_var;
-        unreachable!("blaze_sort: a tuple key's byte past its width")
-    }};
+        0
+    }
+
+    #[inline]
+    fn cmp_image(&self, other: &Self) -> Ordering {
+        self.0.cmp_image(&other.0)
+    }
 }
 
-tuple!(A.0);
-tuple!(A.0, B.1);
-tuple!(A.0, B.1, C.2);
-tuple!(A.0, B.1, C.2, D.3);
+// SAFETY: fixed-width concatenation preserves identity and lexicographic order.
+unsafe impl<A: RadixKey, B: RadixKey> RadixKey for (A, B) {
+    const BYTES: usize = A::BYTES + B::BYTES;
 
-/// `RadixKey` for a type that is one integer key in order: a typed id over a `u32`, an index,
-/// a timestamp. The `unsafe` is written at the call, as the promise is the caller's: the
-/// expression is a pure function of the value, one-to-one, and the type's `Ord` (if any) is
-/// the order of what it gives.
-///
-/// ```ignore
-/// #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-/// struct FileId(u32);
-/// blaze_sort::radix_key!(unsafe FileId => u32, |id| id.0);
-/// ```
-///
-/// The crate that writes it turns on `#![feature(min_specialization)]`, as an impl of any
-/// `#[rustc_specialization_trait]` asks.
-#[macro_export]
-macro_rules! radix_key {
-    (unsafe $ty:ty => $inner:ty, |$value:ident| $image:expr) => {
-        // SAFETY: the caller's promise, written `unsafe` at the macro: `$image` is pure and
-        // one-to-one, and `$ty`'s order is `$inner`'s order of it.
-        unsafe impl $crate::RadixKey for $ty {
-            const BYTES: usize = <$inner as $crate::RadixKey>::BYTES;
-            #[inline(always)]
-            fn image(&self) -> u128 {
-                let $value: &$ty = self;
-                let inner: $inner = $image;
-                <$inner as $crate::RadixKey>::image(&inner)
-            }
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let image = self.0.image();
+        join(image, B::BYTES, self.1.image())
+    }
+
+    #[inline(always)]
+    fn byte(&self, at: usize) -> u8 {
+        if at < B::BYTES {
+            return self.1.byte(at);
         }
-    };
+        let at = at - B::BYTES;
+        if at < A::BYTES {
+            return self.0.byte(at);
+        }
+        0
+    }
+
+    #[inline]
+    fn cmp_image(&self, other: &Self) -> Ordering {
+        self.0.cmp_image(&other.0)
+            .then_with(|| self.1.cmp_image(&other.1))
+    }
+}
+
+// SAFETY: fixed-width concatenation preserves identity and lexicographic order.
+unsafe impl<A: RadixKey, B: RadixKey, C: RadixKey> RadixKey for (A, B, C) {
+    const BYTES: usize = A::BYTES + B::BYTES + C::BYTES;
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let image = self.0.image();
+        let image = join(image, B::BYTES, self.1.image());
+        join(image, C::BYTES, self.2.image())
+    }
+
+    #[inline(always)]
+    fn byte(&self, at: usize) -> u8 {
+        if at < C::BYTES {
+            return self.2.byte(at);
+        }
+        let at = at - C::BYTES;
+        if at < B::BYTES {
+            return self.1.byte(at);
+        }
+        let at = at - B::BYTES;
+        if at < A::BYTES {
+            return self.0.byte(at);
+        }
+        0
+    }
+
+    #[inline]
+    fn cmp_image(&self, other: &Self) -> Ordering {
+        self.0.cmp_image(&other.0)
+            .then_with(|| self.1.cmp_image(&other.1))
+            .then_with(|| self.2.cmp_image(&other.2))
+    }
+}
+
+// SAFETY: fixed-width concatenation preserves identity and lexicographic order.
+unsafe impl<A: RadixKey, B: RadixKey, C: RadixKey, D: RadixKey> RadixKey for (A, B, C, D) {
+    const BYTES: usize = A::BYTES + B::BYTES + C::BYTES + D::BYTES;
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        let image = self.0.image();
+        let image = join(image, B::BYTES, self.1.image());
+        let image = join(image, C::BYTES, self.2.image());
+        join(image, D::BYTES, self.3.image())
+    }
+
+    #[inline(always)]
+    fn byte(&self, at: usize) -> u8 {
+        if at < D::BYTES {
+            return self.3.byte(at);
+        }
+        let at = at - D::BYTES;
+        if at < C::BYTES {
+            return self.2.byte(at);
+        }
+        let at = at - C::BYTES;
+        if at < B::BYTES {
+            return self.1.byte(at);
+        }
+        let at = at - B::BYTES;
+        if at < A::BYTES {
+            return self.0.byte(at);
+        }
+        0
+    }
+
+    #[inline]
+    fn cmp_image(&self, other: &Self) -> Ordering {
+        self.0.cmp_image(&other.0)
+            .then_with(|| self.1.cmp_image(&other.1))
+            .then_with(|| self.2.cmp_image(&other.2))
+            .then_with(|| self.3.cmp_image(&other.3))
+    }
 }

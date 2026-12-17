@@ -50,7 +50,17 @@ impl<'n> FailedCall<'n> {
                 NamesNote::Expand { call: c, at, note: ExpandNote::Failed { path, implicit, failed } } if c == call => {
                     Some(FailedCall { name, call, module, path, implicit, at, failed })
                 }
-                _ => None,
+                NamesNote::Lower(_) | NamesNote::Root(_) | NamesNote::PreludeImportOutsideRoot { .. }
+                | NamesNote::DeclsRecord { .. } | NamesNote::Made { .. } | NamesNote::ExternDropped { .. }
+                | NamesNote::Expand {
+                    note: ExpandNote::Failed { .. } | ExpandNote::UnknownCall | ExpandNote::ItemAttrs { .. }
+                        | ExpandNote::AttrNotFound { .. } | ExpandNote::NoDefinition { .. } | ExpandNote::Lex { .. }
+                        | ExpandNote::BuiltinUnknown { .. } | ExpandNote::BuiltinOtherCalled { .. }
+                        | ExpandNote::Eager { .. } | ExpandNote::Expand { .. } | ExpandNote::Diagnostic { .. }
+                        | ExpandNote::NotItems { .. } | ExpandNote::ForeignDollarCrate { .. } | ExpandNote::RootsLost { .. }
+                        | ExpandNote::NestedInput { .. } | ExpandNote::ProcModule { .. },
+                    ..
+                } => None,
             })
         })
     }

@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 
 use blaze_data::{Build, Value};
 
-use crate::{Duplicates, Error, Limits, Reader, What, read::Event};
+use crate::{Duplicates, Error, Expected, Limits, Reader, What, read::Event};
 
 /// `bytes` as one JSON value in `alloc`: maps keep the text's key order (and so its sorted view
 /// too); a duplicate key is refused at the second one unless the limits say
@@ -38,8 +38,5 @@ pub fn read_in<A: Allocator + Clone>(bytes: &[u8], limits: Limits, alloc: A) -> 
             }
         }
     }
-    match build.finish() {
-        Some(value) => Ok(value),
-        None => unreachable!("the reader ends only after a whole value"),
-    }
+    build.finish().ok_or(Error { at: bytes.len(), what: What::End { expected: Expected::Value } })
 }

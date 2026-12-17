@@ -44,7 +44,8 @@
 
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, String};
+use crate::guarded::OwnedVec;
 use blaze_typeck as tc;
 use blaze_typeck::{PNode, Shape};
 
@@ -65,7 +66,8 @@ pub const MOST_SEGS: usize = 8;
 
 /// The most leaves answered inside one another (an impl header that itself needs a leaf):
 /// past this the innermost is `ConstFail::QPathDepth` (rule 18).
-pub const MOST_NESTED: usize = 16;
+const NESTING_LIMIT: u32 = 16;
+pub const MOST_NESTED: usize = blaze_own::blaze_int::idx(NESTING_LIMIT);
 
 /// One `<T as Trait>::NAME` in an expression's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +102,7 @@ fn word(b: u8) -> bool {
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && b[i].is_ascii_whitespace() {
+    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
         i += 1;
     }
     i
@@ -113,7 +115,7 @@ fn char_end(text: &str, i: usize) -> Option<usize> {
     let bytes = rest.as_bytes();
     if first == '\\' {
         let mut j = 2;
-        while j < bytes.len() && bytes[j] != b'\'' {
+        while bytes.get(j).is_some_and(|&b| b != b'\'') {
             j += 1;
         }
         return if j < bytes.len() { Some(i + 1 + j + 1) } else { None };
@@ -128,11 +130,11 @@ fn close_angle(text: &str, open: usize) -> Option<usize> {
     let b = text.as_bytes();
     let mut depth = 0u32;
     let mut i = open;
-    while i < b.len() {
-        match b[i] {
-            b'<' => depth += 1,
+    while let Some(&byte) = b.get(i) {
+        match byte {
+            b'<' => depth = depth.checked_add(1)?,
             // `->` and `=>` close nothing.
-            b'>' if i > 0 && (b[i - 1] == b'-' || b[i - 1] == b'=') => {}
+            b'>' if i > 0 && matches!(b.get(i - 1), Some(b'-' | b'=')) => {}
             b'>' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -186,11 +188,11 @@ fn leaf_at(text: &str, open: usize, close: usize) -> Option<Leaf<'_>> {
     }
     i = skip_ws(b, i + 2);
     let start = i;
-    while i < b.len() && word(b[i]) {
+    while b.get(i).copied().is_some_and(word) {
         i += 1;
     }
     let name = text.get(start..i)?;
-    if name.is_empty() || b[start].is_ascii_digit() {
+    if name.is_empty() || b.get(start)?.is_ascii_digit() {
         return None;
     }
     if matches!(b.get(skip_ws(b, i)), Some(b':' | b'(' | b'!' | b'{')) {
@@ -213,7 +215,7 @@ impl<'t> Iterator for Leaves<'t> {
         let b = text.as_bytes();
         while self.at < b.len() {
             let i = self.at;
-            let c = b[i];
+            let c = *b.get(i)?;
             if c.is_ascii_whitespace() {
                 self.at = i + 1;
                 continue;
@@ -223,7 +225,7 @@ impl<'t> Iterator for Leaves<'t> {
             self.after_colons = false;
             if word(c) {
                 let mut j = i;
-                while j < b.len() && word(b[j]) {
+                while b.get(j).copied().is_some_and(word) {
                     j += 1;
                 }
                 // `word` splits only at ASCII bytes, so both ends are char boundaries.
@@ -236,8 +238,8 @@ impl<'t> Iterator for Leaves<'t> {
             match c {
                 b'"' => {
                     let mut j = i + 1;
-                    while j < b.len() && b[j] != b'"' {
-                        j += if b[j] == b'\\' { 2 } else { 1 };
+                    while b.get(j).is_some_and(|&c| c != b'"') {
+                        j += if b.get(j) == Some(&b'\\') { 2 } else { 1 };
                     }
                     if j >= b.len() {
                         self.at = b.len();
@@ -281,7 +283,7 @@ impl<'t> Iterator for Leaves<'t> {
                 // A comparison or a shift: `<`, `<=`, `<<`, `<<=`.
                 b'<' if was_operand => {
                     let mut j = i + 1;
-                    while j < b.len() && (b[j] == b'<' || b[j] == b'=') {
+                    while matches!(b.get(j), Some(b'<' | b'=')) {
                         j += 1;
                     }
                     self.at = j;
@@ -330,7 +332,7 @@ fn segments<'t>(text: &'t str, out: &mut [&'t str; MOST_SEGS]) -> Option<(bool, 
         if !ident || n == MOST_SEGS {
             return None;
         }
-        out[n] = s;
+        *out.get_mut(n)? = s;
         n += 1;
     }
     Some((abs, n))
@@ -356,7 +358,12 @@ pub fn ground_self(tys: tc::PTys<'_>, env: &Env<'_>) -> Option<QSelf> {
     match node {
         PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) => prim_name(node).map(|p| QSelf::Prim(p, node)),
         PNode::Adt(k, args) if args.len == 0 => Some(QSelf::SelfAdt(k)),
-        _ => None,
+        PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+        | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..)
+        | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+        | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+        | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+        | PNode::Foreign(..) => None,
     }
 }
 
@@ -370,8 +377,6 @@ pub struct QAsk {
     pub name: String<Alloc<'static>>,
 }
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 /// The need key of `<self_ as trait_>::name`: a function of the three and nothing else (no
 /// module, no position: every head that writes the leaf shares one value). Its first 16 bytes
 /// are a member key under the TRAIT's checker key (the form of an anonymous constant's key,
@@ -384,15 +389,17 @@ pub fn need_key(trait_: LibKey, self_: QSelf, name: &str, scratch: Alloc<'_>) ->
         QSelf::Prim(written, _) => member.push_str(written),
         QSelf::Adt(k) => {
             for &byte in k.0.0.iter() {
-                member.push(char::from(HEX[usize::from(byte >> 4)]));
-                member.push(char::from(HEX[usize::from(byte & 15)]));
+                for digit in blaze_hex::byte(byte) {
+                    member.push(char::from(digit));
+                }
             }
         }
         QSelf::SelfAdt(k) => {
             member.push_str("self:");
             for &byte in k.0.to_be_bytes().iter() {
-                member.push(char::from(HEX[usize::from(byte >> 4)]));
-                member.push(char::from(HEX[usize::from(byte & 15)]));
+                for digit in blaze_hex::byte(byte) {
+                    member.push(char::from(digit));
+                }
             }
         }
     }
@@ -401,24 +408,25 @@ pub fn need_key(trait_: LibKey, self_: QSelf, name: &str, scratch: Alloc<'_>) ->
     let first = anon_const_key(checker_of(trait_), member.as_str()).0.to_be_bytes();
     let rest = ContentId::of("blaze-ladder front2 qualified constant need 1", &first);
     let mut bytes = [0u8; 32];
-    bytes[..16].copy_from_slice(&first);
-    bytes[16..].copy_from_slice(&rest.0[..16]);
+    for (dst, src) in bytes.iter_mut().zip(first.iter().chain(rest.0.iter())) {
+        *dst = *src;
+    }
     blaze_id::ItemKey(ContentId(bytes))
 }
 
 /// The asked leaves and what was learned of them, kept with the heads (`Maps::qpaths`).
 pub struct Table {
     /// Every leaf asked, in asking order; one is asked once.
-    asked: Vec<QAsk, Alloc<'static>>,
+    asked: OwnedVec<'static, QAsk>,
     /// The type of each answered leaf's value (its bits are in `Maps::const_bits`).
-    tys: Vec<(LibKey, PNode), Alloc<'static>>,
+    tys: OwnedVec<'static, (LibKey, PNode)>,
     /// The leaves being answered now, outermost first.
     running: [Option<LibKey>; MOST_NESTED],
 }
 
 impl Table {
     pub fn new_in(alloc: Alloc<'static>) -> Table {
-        Table { asked: Vec::new_in(alloc), tys: Vec::new_in(alloc), running: [None; MOST_NESTED] }
+        Table { asked: OwnedVec::new_in(alloc), tys: OwnedVec::new_in(alloc), running: [None; MOST_NESTED] }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -434,7 +442,7 @@ impl Table {
     /// Keeps `ask` for [`eval_asked`]; one asked twice is kept once.
     pub fn ask(&mut self, ask: QAsk) {
         if !self.asked.as_slice().iter().any(|a| a.need == ask.need) {
-            self.asked.push(ask);
+            self.asked.push_in(ask);
         }
     }
 
@@ -498,17 +506,17 @@ pub enum Stop<'h> {
 fn push_dec(out: &mut String<Alloc<'_>>, mut v: u128) {
     let mut digits = [0u8; 39];
     let mut n = 0;
-    loop {
-        digits[n] = b'0' + (v % 10) as u8;
+    for slot in &mut digits {
+        let [digit, ..] = (v % 10).to_le_bytes();
+        *slot = b'0' + digit;
         n += 1;
         v /= 10;
         if v == 0 {
             break;
         }
     }
-    while n > 0 {
-        n -= 1;
-        out.push(char::from(digits[n]));
+    for &digit in digits.iter().take(n).rev() {
+        out.push(char::from(digit));
     }
 }
 
@@ -526,10 +534,11 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
             let mut started = false;
             while shift > 0 {
                 shift -= 4;
-                let nibble = ((bits >> shift) & 15) as usize;
+                let [low, ..] = (bits >> shift).to_le_bytes();
+                let nibble = low & 15;
                 if nibble != 0 || started || shift == 0 {
                     started = true;
-                    out.push(char::from(HEX[nibble]));
+                    out.push(char::from(blaze_hex::digit(nibble)));
                 }
             }
             out.push_str("}'");
@@ -548,7 +557,8 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
                 tc::IntTy::I128 => 128,
                 tc::IntTy::Bits(b) => u32::from(b.get()),
             };
-            let value = if width == 128 { bits as i128 } else { ((bits << (128 - width)) as i128) >> (128 - width) };
+            let shift = 128 - width;
+            let value = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
             if value < 0 {
                 // -(|v| - 1) - 1: `|v| - 1` is at most the type's maximum.
                 out.push_str("(-");
@@ -558,18 +568,23 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
                 out.push_str(prim);
                 out.push(')');
             } else {
-                push_dec(out, value as u128);
+                push_dec(out, value.unsigned_abs());
                 out.push_str(prim);
             }
         }
-        _ => return false,
+        PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+        | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..)
+        | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+        | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+        | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+        | PNode::Foreign(..) => return false,
     }
     true
 }
 
 /// The ground `Self` a resolved type path names, if it is one a leaf is answered for.
 fn self_of<H: Heads + ?Sized>(heads: &H, found: Target, segs: usize) -> Option<QSelf> {
-    if found.consumed as usize != segs {
+    if usize::try_from(found.consumed).ok()? != segs {
         return None;
     }
     match found.kind {
@@ -580,9 +595,10 @@ fn self_of<H: Heads + ?Sized>(heads: &H, found: Target, segs: usize) -> Option<Q
         Kind::Struct | Kind::Enum | Kind::Union => match heads.adt_generics(found.key) {
             // `<Wrap as Tr>::N` with `Wrap<T>`: not a ground type as written.
             Some((n, _)) if n != 0 => None,
-            _ => Some(QSelf::Adt(found.key)),
+            Some(_) | None => Some(QSelf::Adt(found.key)),
         },
-        _ => None,
+        Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::Trait | Kind::TraitAlias | Kind::TypeAlias | Kind::Variant { .. }
+        | Kind::Macro | Kind::WideInt { .. } | Kind::Other(..) => None,
     }
 }
 
@@ -619,8 +635,9 @@ pub fn substitute_mapped<'a, 'h, H: Heads + ?Sized>(
         any = true;
         let mut tsegs = [""; MOST_SEGS];
         let Some((tabs, tn)) = segments(leaf.trait_, &mut tsegs) else { return Ok(None) };
-        let Ok(tr) = resolve(tabs, &tsegs[..tn]) else { return Ok(None) };
-        if tr.kind != Kind::Trait || tr.consumed as usize != tn {
+        let Some(trait_path) = tsegs.get(..tn) else { return Ok(None) };
+        let Ok(tr) = resolve(tabs, trait_path) else { return Ok(None) };
+        if tr.kind != Kind::Trait || usize::try_from(tr.consumed).ok() != Some(tn) {
             return Ok(None);
         }
         let self_ = if leaf.self_ty == "Self" {
@@ -629,7 +646,8 @@ pub fn substitute_mapped<'a, 'h, H: Heads + ?Sized>(
         } else {
             let mut ssegs = [""; MOST_SEGS];
             let Some((sabs, sn)) = segments(leaf.self_ty, &mut ssegs) else { return Ok(None) };
-            let Ok(st) = resolve(sabs, &ssegs[..sn]) else { return Ok(None) };
+            let Some(self_path) = ssegs.get(..sn) else { return Ok(None) };
+            let Ok(st) = resolve(sabs, self_path) else { return Ok(None) };
             let Some(s) = self_of(heads, st, sn) else { return Ok(None) };
             s
         };
@@ -643,16 +661,16 @@ pub fn substitute_mapped<'a, 'h, H: Heads + ?Sized>(
                 return Ok(None);
             }
             let sub_end = out.len();
-            if let Some(edits) = edits.as_deref_mut()
-                && let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
+            if let Some(edits) = edits.as_deref_mut() {
+                if let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
                     u32::try_from(sub_start),
                     u32::try_from(sub_end),
                     u32::try_from(leaf.start),
                     u32::try_from(leaf.end),
-                )
-            {
-                with alloc = edits.get().1 {
-                    edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+                ) {
+                    with alloc = edits.get().1 {
+                        edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+                    }
                 }
             }
             copied = leaf.end;
@@ -711,16 +729,16 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
             }
             Err(ConstFail::QPathCycle { need: checker_of(need) })
         } else if !r.store.maps.qpaths.borrow_mut().enter(need) {
-            Err(ConstFail::QPathDepth { need: checker_of(need), most: MOST_NESTED as u32 })
+            Err(ConstFail::QPathDepth { need: checker_of(need), most: NESTING_LIMIT })
         } else {
             let active_before = r.store.active_consts_len();
             r.store.push_active_const(need);
             let out = eval_one(r, need, trait_, self_, name.as_str());
             r.store.truncate_active_consts(active_before);
-            if r.store.clear_provisional_for(need)
-                && let Some(b) = r.buckets.as_ref()
-            {
-                b.clear_provisional();
+            if r.store.clear_provisional_for(need) {
+                if let Some(b) = r.buckets.as_ref() {
+                    b.clear_provisional();
+                }
             }
             r.store.maps.qpaths.borrow_mut().leave(need);
             out
@@ -732,7 +750,7 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         match out {
             Ok((bits, ty)) => {
                 r.store.maps.file_bits(need, bits);
-                r.store.maps.qpaths.borrow_mut().tys.push((need, ty));
+                r.store.maps.qpaths.borrow_mut().tys.push_in((need, ty));
             }
             Err(e) if e.infra_head_error().is_some() => {
                 return Some(Err(e));
@@ -770,7 +788,12 @@ fn prepare_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: Lib
                 PNode::Char => Shape::Char,
                 PNode::Int(t) => Shape::Int(t),
                 PNode::Uint(t) => Shape::Uint(t),
-                _ => return Err(ConstFail::QPathType { constant: declared }),
+                PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+                | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..)
+                | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                | PNode::ExAuto(..) | PNode::Foreign(..) => return Err(ConstFail::QPathType { constant: declared }),
             };
             (shape, node)
         }
@@ -811,7 +834,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
     let out = if r.store.maps.qpaths.borrow().is_running(c) {
         Err(ConstFail::QPathCycle { need: checker_of(c) })
     } else if !r.store.maps.qpaths.borrow_mut().enter(c) {
-        Err(ConstFail::QPathDepth { need: checker_of(c), most: MOST_NESTED as u32 })
+        Err(ConstFail::QPathDepth { need: checker_of(c), most: NESTING_LIMIT })
     } else {
         let prepared_leaf = prepare_one(r, c, trait_, self_, name.as_str());
         let eval_res = match prepared_leaf {
@@ -823,12 +846,10 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
             Err(e) => Err(e),
         };
         r.store.maps.qpaths.borrow_mut().leave(c);
-        if let Err(e) = &eval_res
-            && (super::const_open::needed_first(e).is_some() || e.infra_head_error().is_some())
-        {
-            return Some(Err(eval_res.unwrap_err()));
+        match eval_res {
+            Err(e) if super::const_open::needed_first(&e).is_some() || e.infra_head_error().is_some() => return Some(Err(e)),
+            other => other,
         }
-        eval_res
     };
     if r.store.maps.anon_failed.contains_key(&c) {
         return Some(Ok(()));
@@ -836,7 +857,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
     match out {
         Ok((bits, ty)) => {
             r.store.maps.file_bits(c, bits);
-            r.store.maps.qpaths.borrow_mut().tys.push((c, ty));
+            r.store.maps.qpaths.borrow_mut().tys.push_in((c, ty));
         }
         Err(e) => {
             use core::fmt::Write as _;

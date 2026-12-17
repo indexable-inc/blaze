@@ -14,6 +14,7 @@
 //! The helpers below are tests/d106_records.rs's (fixture, reader, builder, the every-item
 //! stand-in), copied: a test file is its own crate and that file is shared by many lanes.
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -87,7 +88,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OVERFLOW, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -161,7 +162,7 @@ struct Fixture {
 fn fixture(text: &str) -> Fixture {
     let files = [(String::from(ROOT), String::from(text))];
     let a = alloc();
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -183,7 +184,7 @@ fn fixture(text: &str) -> Fixture {
 /// A FRESH reader of `f`'s records, as one `blaze run` process makes it.
 fn reader(f: &Fixture) -> NamesRecords<'static> {
     let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
@@ -292,12 +293,82 @@ fn an_unnamed_intrinsic_with_no_body_is_refused_naming_it_and_its_place() {
     }
 }
 
-/// C23 `roundevenf` / `roundeven` (and `rintf`/`rint`/`nearbyintf`/`nearbyint`) declared in an
-/// `extern "C"` block (as core's `round_ties_even` fallback body does) lower in place to LIR
-/// `Op::Nearest` without linking a C symbol (macOS libSystem lacks `roundevenf`/`roundeven`).
+/// Spelling and signature do not authorize a hardware rewrite. Inspect the emitted
+/// imports before linking so the test is independent of the host's libm and rounding mode.
 #[test]
-fn extern_c_roundeven_lowers_to_nearest_without_libm_symbol() {
-    let text = "#![feature(no_core, lang_items)]
+fn extern_c_rounding_calls_keep_their_exact_symbols() {
+    use blaze_code::record::{Space, Symbol};
+    use blaze_ladder::code_records::{EntryView, entry_of};
+
+    let f = fixture(r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+#[lang = "sized"] trait Sized {}
+#[lang = "copy"] trait Copy {}
+impl Copy for f32 {}
+impl Copy for f64 {}
+
+unsafe extern "C" {
+    fn roundevenf(x: f32) -> f32;
+    fn roundeven(x: f64) -> f64;
+    #[link_name = "_roundeven"] fn prefixed(x: f64) -> f64;
+    fn rintf(x: f32) -> f32;
+    fn rint(x: f64) -> f64;
+    fn nearbyintf(x: f32) -> f32;
+    fn nearbyint(x: f64) -> f64;
+    #[link_name = "llvm.roundeven.f64"] fn c_llvm(x: f64) -> f64;
+}
+
+fn call_roundevenf(x: f32) -> f32 { unsafe { roundevenf(x) } }
+fn call_roundeven(x: f64) -> f64 { unsafe { roundeven(x) } }
+fn call_prefixed(x: f64) -> f64 { unsafe { prefixed(x) } }
+fn call_rintf(x: f32) -> f32 { unsafe { rintf(x) } }
+fn call_rint(x: f64) -> f64 { unsafe { rint(x) } }
+fn call_nearbyintf(x: f32) -> f32 { unsafe { nearbyintf(x) } }
+fn call_nearbyint(x: f64) -> f64 { unsafe { nearbyint(x) } }
+fn call_c_llvm(x: f64) -> f64 { unsafe { c_llvm(x) } }
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn main() -> i32 {
+    let a = call_nearbyintf(call_rintf(call_roundevenf(2.5f32))) as i32;
+    let b = call_c_llvm(call_nearbyint(call_rint(call_prefixed(call_roundeven(3.5f64))))) as i32;
+    a + b
+}
+"#);
+    let main = fn_named(&f, "main");
+    let mut store = MemoryStore::new_in(alloc());
+    let mut maker = Maker::new(reader(&f), Some(main), &builder(), alloc());
+    let (walk, _) = walk_records(main, &EveryItem, &mut store, &builder(), &producer(), &mut maker, alloc())
+        .unwrap_or_else(|e| panic!("walk refused C rounding calls: {e}"));
+    for (wrapper, name) in [
+        ("call_roundevenf", "roundevenf"),
+        ("call_roundeven", "roundeven"),
+        ("call_prefixed", "_roundeven"),
+        ("call_rintf", "rintf"),
+        ("call_rint", "rint"),
+        ("call_nearbyintf", "nearbyintf"),
+        ("call_nearbyint", "nearbyint"),
+        ("call_c_llvm", "llvm.roundeven.f64"),
+    ] {
+        let item = fn_named(&f, wrapper);
+        let row = (0..walk.len()).find(|&i| walk.tabled(i) == item).unwrap_or_else(|| panic!("walk missed {wrapper}"));
+        let key = walk.key(row).unwrap_or_else(|| panic!("missing key for {wrapper}"));
+        let bytes = entry_of(&store, key).must("store read").unwrap_or_else(|| panic!("missing record for {wrapper}"));
+        let entry = EntryView::read(bytes).must("wrapper entry");
+        let mut imports = (0..entry.record.targets()).map(|i| entry.record.target(i)).filter(|t| t.space.is_outside());
+        let target = imports.next().unwrap_or_else(|| panic!("{wrapper} must import {name}"));
+        assert_eq!(target.space, Space::Outside, "unexpected weak import in {wrapper}");
+        assert_eq!(target.symbol, Symbol::of_name(name), "{wrapper} must import {name}");
+        assert_eq!(entry.record.name(target.symbol), Some(name), "wrong import spelling in {wrapper}");
+        assert!(imports.next().is_none(), "unexpected additional strong or weak import in {wrapper}");
+    }
+}
+
+/// The LLVM intrinsic ABI and matching signatures admit the verified target
+/// intrinsics. These calls can execute without a native roundeven symbol.
+#[test]
+fn llvm_roundeven_intrinsics_round_ties_to_even() {
+    let text = "#![feature(no_core, lang_items, link_llvm_intrinsics)]
 #![no_core]
 #![no_main]
 
@@ -309,22 +380,23 @@ trait Copy {}
 impl Copy for f32 {}
 impl Copy for f64 {}
 
-unsafe extern \"C\" {
+unsafe extern \"llvm-intrinsic\" {
+    #[link_name = \"llvm.roundeven.f32\"]
     fn roundevenf(x: f32) -> f32;
+    #[link_name = \"llvm.roundeven.f64\"]
     fn roundeven(x: f64) -> f64;
 }
 
 #[unsafe(no_mangle)]
 pub extern \"C-unwind\" fn main() -> i32 {
-    let a = unsafe { roundevenf(2.5f32) } as i32; // ties to even -> 2
-    let b = unsafe { roundevenf(3.5f32) } as i32; // ties to even -> 4
-    let c = unsafe { roundeven(2.5f64) } as i32;  // ties to even -> 2
-    let d = unsafe { roundeven(3.5f64) } as i32;  // ties to even -> 4
-    a + b + c + d
+    let a = unsafe { roundevenf(2.5f32) };
+    let b = unsafe { roundevenf(3.5f32) };
+    let c = unsafe { roundeven(2.5f64) };
+    let d = unsafe { roundeven(3.5f64) };
+    if a == 2.0f32 && b == 4.0f32 && c == 2.0f64 && d == 4.0f64 { 7 } else { 1 }
 }
 ";
-    let counts = walk_text(text).unwrap_or_else(|e| panic!("walk refused extern \"C\" roundeven: {e}"));
-    let status = run_whole(text).unwrap_or_else(|e| panic!("run_whole refused extern \"C\" roundeven: {e}"));
-    assert_eq!(status, 12, "roundeven(2.5) + roundeven(3.5) for f32 and f64 = 2 + 4 + 2 + 4 = 12");
-    println!("d106 extern C roundeven: walk {counts}; run status {status}");
+    walk_text(text).unwrap_or_else(|e| panic!("walk refused LLVM roundeven: {e}"));
+    let status = run_whole(text).unwrap_or_else(|e| panic!("run_whole refused LLVM roundeven: {e}"));
+    assert_eq!(status, 7, "roundeven(2.5) and roundeven(3.5) must give 2 and 4 for each width");
 }

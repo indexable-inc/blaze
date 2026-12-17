@@ -61,7 +61,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub fn of(code: u32) -> Reason {
+    pub const fn of(code: u32) -> Reason {
         match code {
             ABORT => Reason::Abort,
             NO_MEMORY => Reason::NoMemory,
@@ -79,7 +79,7 @@ impl Reason {
     }
 
     /// The code itself.
-    pub fn code(self) -> u32 {
+    pub const fn code(self) -> u32 {
         match self {
             Reason::Abort => ABORT,
             Reason::NoMemory => NO_MEMORY,
@@ -96,8 +96,26 @@ impl Reason {
         }
     }
 
+    /// The symbolic name of the trap code, or `OTHER` for an unnamed code.
+    pub const fn symbol_name(self) -> &'static str {
+        match self {
+            Self::Abort => "ABORT",
+            Self::NoMemory => "NO_MEMORY",
+            Self::SetFailed => "SET_FAILED",
+            Self::BadRow => "BAD_ROW",
+            Self::KeyCreateFailed => "KEY_CREATE_FAILED",
+            Self::AsyncResumed => "ASYNC_RESUMED",
+            Self::NoState => "NO_STATE",
+            Self::OutOfFuel => "OUT_OF_FUEL",
+            Self::DivZero => "DIV_ZERO",
+            Self::DivOverflow => "DIV_OVERFLOW",
+            Self::Unreachable => "UNREACHABLE",
+            Self::Other(_) => "OTHER",
+        }
+    }
+
     /// What it says in a report.
-    pub fn says(self) -> &'static str {
+    pub const fn says(self) -> &'static str {
         match self {
             Reason::Abort => "an abort (`core::intrinsics::abort`: a panic with no unwinder, a `#[panic_handler]` that aborts, or Rust std's `process::abort`)",
             Reason::NoMemory => "a thread's thread-local table could not be allocated",
@@ -116,12 +134,16 @@ impl Reason {
 }
 
 /// The immediate of `brk #imm16`, when `word` is one.
-pub fn brk(word: u32) -> Option<u32> {
-    (word & 0xffe0_001f == 0xd420_0000).then_some((word >> 5) & 0xffff)
+pub const fn brk(word: u32) -> Option<u32> {
+    if word & 0xffe0_001f == 0xd420_0000 {
+        Some((word >> 5) & 0xffff)
+    } else {
+        None
+    }
 }
 
 /// Whether `word` is `blr xN`.
-pub fn is_blr(word: u32) -> bool {
+pub const fn is_blr(word: u32) -> bool {
     word & 0xffff_fc1f == 0xd63f_0000
 }
 
@@ -150,13 +172,26 @@ mod tests {
     /// as itself and an unnamed one as `Other`.
     #[test]
     fn trap_codes_read_back_from_their_instructions() {
-        for code in [ABORT, NO_MEMORY, SET_FAILED, BAD_ROW, KEY_CREATE_FAILED, ASYNC_RESUMED, NO_STATE, OUT_OF_FUEL, DIV_ZERO, DIV_OVERFLOW, UNREACHABLE, 7] {
+        for (code, reason, name) in [
+            (ABORT, Reason::Abort, "ABORT"),
+            (NO_MEMORY, Reason::NoMemory, "NO_MEMORY"),
+            (SET_FAILED, Reason::SetFailed, "SET_FAILED"),
+            (BAD_ROW, Reason::BadRow, "BAD_ROW"),
+            (KEY_CREATE_FAILED, Reason::KeyCreateFailed, "KEY_CREATE_FAILED"),
+            (ASYNC_RESUMED, Reason::AsyncResumed, "ASYNC_RESUMED"),
+            (NO_STATE, Reason::NoState, "NO_STATE"),
+            (OUT_OF_FUEL, Reason::OutOfFuel, "OUT_OF_FUEL"),
+            (DIV_ZERO, Reason::DivZero, "DIV_ZERO"),
+            (DIV_OVERFLOW, Reason::DivOverflow, "DIV_OVERFLOW"),
+            (UNREACHABLE, Reason::Unreachable, "UNREACHABLE"),
+            (7, Reason::Other(7), "OTHER"),
+        ] {
             let word = 0xd420_0000 | (code << 5);
             assert_eq!(brk(word), Some(code), "brk #{code:#x}");
+            assert_eq!(Reason::of(code), reason);
             assert_eq!(Reason::of(code).code(), code);
+            assert_eq!(reason.symbol_name(), name);
         }
-        assert_eq!(Reason::of(7), Reason::Other(7));
-        assert_eq!(Reason::of(UNREACHABLE), Reason::Unreachable);
         // `ret` and `nop` are no traps.
         assert_eq!(brk(0xd65f_03c0), None);
         assert_eq!(brk(0xd503_201f), None);

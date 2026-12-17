@@ -4,11 +4,8 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 use harness_native_flecs::prelude::*;
-use harness_native_ui_layout_api::{Padding, Size};
+use harness_native_ui_layout_api::{Padding, Size, count_f32, floor_usize};
 use harness_native_ui_look_api::Fill;
 use harness_native_ui_spring_api::{Spring, Tune};
 
@@ -351,28 +348,29 @@ impl Paced {
     /// `n` units shown, at rest (what was there before it began to grow).
     #[must_use]
     pub fn at(n: usize) -> Self {
-        Self { shown: n as f32 }
+        Self { shown: count_f32(n) }
     }
 
     /// One frame `dt` seconds long in which `have` units have come: how many show now. A text that shrank shows what it
     /// has; one caught up stays caught up.
     pub fn step(&mut self, have: usize, pace: Pace, dt: f32) -> usize {
-        let have_f = have as f32;
+        let have_f = count_f32(have);
         if have_f <= self.shown {
             self.shown = have_f;
             return have;
         }
         let behind = have_f - self.shown;
-        let even = (behind / pace.lag.max(1e-3)).clamp(pace.min, pace.max.max(pace.min));
+        let minimum = pace.min.max(0.0);
+        let even = (behind / pace.lag.max(1e-3)).clamp(minimum, pace.max.max(minimum));
         let rate = even.max(behind / pace.most.max(1e-3));
         self.shown = (self.shown + rate * dt.max(0.0)).min(have_f);
-        self.shown as usize
+        floor_usize(self.shown).min(have)
     }
 
     /// Whether it shows all of `have`.
     #[must_use]
     pub fn caught_up(&self, have: usize) -> bool {
-        self.shown >= have as f32
+        self.shown >= count_f32(have)
     }
 }
 
@@ -485,7 +483,7 @@ mod tests {
         assert!(p.caught_up(600) && p.step(600, pace, 1.0 / 60.0) == 600);
         // More than `max` a second can show in `most`: it goes faster than `max` (backlog over `most`) until it is not.
         let mut big = Paced::at(0);
-        assert!(big.step(10_000, pace, 1.0 / 60.0) > (pace.max / 60.0) as usize);
+        assert!(big.step(10_000, pace, 1.0 / 60.0) > floor_usize(pace.max / 60.0));
         let frames = (0..600).take_while(|_| big.step(10_000, pace, 1.0 / 60.0) < 10_000).count();
         assert!(frames < 420, "{frames}");
     }

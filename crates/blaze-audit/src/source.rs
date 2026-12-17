@@ -9,8 +9,8 @@
 //! | a path inside the workspace    | the workspace itself: what is being built     |
 //! | a path outside the workspace   | nothing: refused unless `allow-unpinned-paths` |
 //!
-//! A git commit id alone is no pin: SHA-1 collides, and a repository that is moved or
-//! rewritten can serve another tree under an id. So a git package is accepted only with its
+//! A git commit id alone does not verify the bytes of the checkout. For both SHA-1 and
+//! SHA-256 repositories, a git package is accepted only with its
 //! tree's digest recorded ([`require_git`], which the build's load calls before it asks for
 //! the checkout), and the tree that was fetched must be that digest ([`verify_git`], which
 //! the git fetcher calls before the checkout is used). [`check`] is the same rule over a
@@ -19,13 +19,13 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, string::String, string::ToString, vec::Vec};
-use alloc::alloc::Global;
+use alloc::{borrow::ToOwned, string::String, string::ToString};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use core::fmt;
 
 use blaze_fetch::{Algo, Digest};
 
-use blaze_manifest::lock::{Checksum, Lock, LockSource as Source};
+use blaze_manifest::lock::{Checksum, Lock, LockPackage, LockSource as Source};
 use crate::pins::{SourcePins, is_commit};
 use crate::policy::Settings;
 use crate::{UNPINNED_PATH, WEAK_SOURCE_PIN};
@@ -55,7 +55,11 @@ impl PinRefused {
     pub fn rule(&self) -> &'static str {
         match self {
             PinRefused::OutsidePath { .. } => UNPINNED_PATH,
-            _ => WEAK_SOURCE_PIN,
+            PinRefused::Missing { .. }
+            | PinRefused::Mismatch { .. }
+            | PinRefused::Tree { .. }
+            | PinRefused::NoCommit { .. }
+            | PinRefused::NoChecksum { .. } => WEAK_SOURCE_PIN,
         }
     }
 
@@ -79,7 +83,7 @@ impl fmt::Display for PinRefused {
             PinRefused::Missing { package, url, commit } => write!(
                 f,
                 "`{package}` comes from git `{url}` at {commit}, which `blaze.lock` does not pin: a commit id \
-                 (SHA-1) is no pin (rule `{rule}`); run `{PIN_COMMAND}` to record its tree's BLAKE3, and review \
+                 alone is no pin (rule `{rule}`); run `{PIN_COMMAND}` to record its tree's BLAKE3, and review \
                  the diff of `blaze.lock`"
             ),
             PinRefused::Mismatch { package, url, commit, recorded, found } => write!(
@@ -112,26 +116,36 @@ impl fmt::Display for PinRefused {
     }
 }
 
+// Public package and pin fields can also be supplied without going through either lock reader.
+fn validate_git(package: &str, url: &str, commit: &str) -> Result<(), PinRefused> {
+    if !is_commit(commit) {
+        return Err(PinRefused::NoCommit { package: package.to_owned(), url: url.to_owned(), commit: commit.to_owned() });
+    }
+    if !blaze_manifest::lock::is_git_url(url) {
+        return Err(PinRefused::Tree {
+            package: package.to_owned(),
+            url: url.to_owned(),
+            commit: commit.to_owned(),
+            why: "invalid git repository URL".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// The digest `blaze.lock` pins `url` at `commit` by, or why `package` is refused: the check
 /// the load makes before it asks for a git package's checkout.
 pub fn require_git<'a>(pins: &'a SourcePins, package: &str, url: &str, commit: &str) -> Result<&'a Digest, PinRefused> {
-    let named = || (package.to_owned(), url.to_owned(), commit.to_owned());
-    if !is_commit(commit) {
-        let (package, url, commit) = named();
-        return Err(PinRefused::NoCommit { package, url, commit });
-    }
+    validate_git(package, url, commit)?;
     match pins.git(url, commit) {
         Some(pin) => Ok(&pin.tree),
-        None => {
-            let (package, url, commit) = named();
-            Err(PinRefused::Missing { package, url, commit })
-        }
+        None => Err(PinRefused::Missing { package: package.to_owned(), url: url.to_owned(), commit: commit.to_owned() }),
     }
 }
 
 /// Whether the tree fetched, `found` (in the recorded digest's algorithm), is the one pinned.
 pub fn verify_git(recorded: &Digest, found: &Digest, package: &str, url: &str, commit: &str) -> Result<(), PinRefused> {
-    if recorded == found {
+    validate_git(package, url, commit)?;
+    if crate::ct_eq_digest(recorded, found) {
         return Ok(());
     }
     Err(PinRefused::Mismatch {
@@ -167,6 +181,21 @@ pub enum Pinned {
     AllowedPath { package: String, path: String },
 }
 
+/// Lock indices follow the input file. Use package identity to order graph edges and driver calls.
+pub(crate) fn package_order<'a>(a: &LockPackage<'a>, b: &LockPackage<'a>) -> core::cmp::Ordering {
+    a.name.as_str().cmp(b.name.as_str())
+        .then_with(|| a.version.cmp(&b.version))
+        .then_with(|| a.source_text.as_str().cmp(b.source_text.as_str()))
+}
+
+pub(crate) fn ordered_packages<'s, 'a>(lock: &'s Lock<'a>) -> Vec<(usize, &'s LockPackage<'a>)>
+using alloc: Alloc<'_> {
+    let mut packages = crate::scratch(alloc);
+    packages.extend_from_iter(lock.packages.iter().enumerate());
+    packages.sort_by(|(_, a), (_, b)| package_order(a, b));
+    LinearGuard::dismiss(packages)
+}
+
 /// Every source of `lock` and every outside path dependency, checked: the refusals, and the
 /// git trees and paths it passed, each sorted.
 pub fn check(
@@ -175,16 +204,27 @@ pub fn check(
     pins: &SourcePins,
     settings: &Settings,
     trees: &mut dyn Trees,
-) -> (Vec<PinRefused, Global>, Vec<Pinned, Global>) {
-    let mut refused = Vec::new_in(Global);
-    let mut passed = Vec::new_in(Global);
-    for package in lock.packages.iter() {
+) -> (Vec<PinRefused>, Vec<Pinned>) using alloc: Alloc<'_> {
+    let packages = LinearGuard::new(ordered_packages(lock), |v: Vec<_>| v.drop_with(alloc));
+    check_packages(&packages, outside, pins, settings, trees)
+}
+
+pub(crate) fn check_packages(
+    packages: &[(usize, &LockPackage<'_>)],
+    outside: &[OutsidePath],
+    pins: &SourcePins,
+    settings: &Settings,
+    trees: &mut dyn Trees,
+) -> (Vec<PinRefused>, Vec<Pinned>) using alloc: Alloc<'_> {
+    let mut refused = crate::scratch(alloc);
+    let mut passed = crate::scratch(alloc);
+    for &(_, package) in packages {
         let name = package.name.as_str();
         match &package.source {
             Source::Path => {}
             Source::Registry { .. } => {
                 let strong = match &package.checksum {
-                    Checksum::Sha256(it) => it.len() == 64 && it.bytes().all(|b| b.is_ascii_hexdigit()),
+                    Checksum::Sha256(it) => blaze_hex::decode_lower_array::<32>(it.as_bytes()).is_ok(),
                     Checksum::Absent => false,
                 };
                 if !strong {
@@ -236,8 +276,8 @@ pub fn check(
         }
     }
     refused.sort_by(|a, b| (a.package(), a.to_string()).cmp(&(b.package(), b.to_string())));
-    refused.dedup();
+    refused.dedup_with(drop);
     passed.sort();
-    passed.dedup();
-    (refused, passed)
+    passed.dedup_with(drop);
+    (LinearGuard::dismiss(refused), LinearGuard::dismiss(passed))
 }

@@ -18,6 +18,7 @@ use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::Action;
 use harness_native_ui_layout_api::{Align, Flex, FlexAxis, Justify, Padding, Size, SizeKind, Sizing};
 use harness_native_ui_look_api::{Edge, Fill, Shape, TextStyle};
+use harness_native_ui_node_api::{narrow_f32, trunc_i64};
 use harness_native_ui_text_api::{Drawing, Icon, Mark, Text};
 
 /// Build all 8 core UI scenes in exact load order after the host's tokens:
@@ -44,35 +45,45 @@ pub fn build_examples(world: &World) {
     examples::build(world.world_ref());
 }
 
+/// The last scene token that was absent or had an incompatible type.
+/// Its scalar becomes zero or its fill transparent so the host can still render the scene.
+#[derive(Component, Clone, Default)]
+pub struct MissingToken {
+    pub name: ScriptString,
+}
+
+fn missing_token<T: Default>(w: WorldRef<'_>, name: &str) -> T {
+    w.set(MissingToken { name: ScriptString::from(name) });
+    T::default()
+}
+
 #[inline]
 pub(crate) fn var_f32(w: WorldRef<'_>, name: &str) -> f32 {
     if let Some(v) = w.try_var::<f32>(name) {
         v
     } else if let Some(v) = w.try_var::<f64>(name) {
-        v as f32
+        narrow_f32(v)
     } else if let Some(v) = w.try_var::<i32>(name) {
-        v as f32
+        narrow_f32(f64::from(v))
     } else {
-        w.var::<f32>(name)
+        missing_token(w, name)
     }
 }
 
 #[inline]
 pub(crate) fn var_i32(w: WorldRef<'_>, name: &str) -> i32 {
     if let Some(v) = w.try_var::<i32>(name) {
-        v
-    } else if let Some(v) = w.try_var::<f32>(name) {
-        v as i32
-    } else if let Some(v) = w.try_var::<f64>(name) {
-        v as i32
-    } else {
-        w.var::<i32>(name)
+        return v;
     }
+    let Some(v) = w.try_var::<f32>(name).map(f64::from).or_else(|| w.try_var::<f64>(name)) else {
+        return missing_token(w, name);
+    };
+    i32::try_from(trunc_i64(v)).unwrap_or(if v.is_sign_negative() { i32::MIN } else { i32::MAX })
 }
 
 #[inline]
 pub(crate) fn fill(w: WorldRef<'_>, name: &str) -> Fill {
-    w.var::<Fill>(name)
+    w.try_var::<Fill>(name).unwrap_or_else(|| missing_token(w, name))
 }
 
 #[inline]

@@ -13,6 +13,7 @@
 //! Waiting on descriptors has no slot: blaze uses no epoll (`epoll_pwait2`, 5.11; `epoll_pwait`,
 //! 2.6.19); the ring waits on descriptors (`IORING_OP_POLL_ADD`).
 
+use core::mem::size_of;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -105,33 +106,6 @@ impl core::fmt::Display for Refused {
 
 impl core::error::Error for Refused {}
 
-// Slots with one probed form and one unconditional form use the same fact for
-// selection and availability. Slots with extra conditions choose explicitly.
-macro_rules! two_forms {
-    ($(#[$doc:meta])* $slot:ident, $preferred:ident, $base:ident, $fact:ident) => {
-        /// Every form.
-        pub const ALL: [$slot; 2] = [$slot::$preferred, $slot::$base];
-
-        /// The best form here.
-        $(#[$doc])*
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub fn choose(facts: &KernelFacts) -> Result<$slot, Refused> {
-            Ok(if facts.$fact() { $slot::$preferred } else { $slot::$base })
-        }
-
-        /// Whether this kernel has the form.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub fn available(self, facts: &KernelFacts) -> bool {
-            match self {
-                $slot::$preferred => facts.$fact(),
-                $slot::$base => true,
-            }
-        }
-    };
-}
-
 // ---------------------------------------------------------------------------------------------
 // Wait on several words.
 
@@ -181,9 +155,25 @@ pub enum WaitMany {
 }
 
 impl WaitMany {
-    two_forms! {
-        /// replaces a single `futex_wait_bitset` where several words are watched (no caller today)
-        WaitMany, Waitv, WakeWord, futex_waitv
+    /// Every form.
+    pub const ALL: [Self; 2] = [Self::Waitv, Self::WakeWord];
+
+    /// The best form here.
+    /// replaces a single `futex_wait_bitset` where several words are watched (no caller today)
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn choose(facts: &KernelFacts) -> Result<Self, Refused> {
+        Ok(if Self::Waitv.available(facts) { Self::Waitv } else { Self::WakeWord })
+    }
+
+    /// Whether this kernel has the form.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn available(self, facts: &KernelFacts) -> bool {
+        match self {
+            Self::Waitv => facts.futex_waitv(),
+            Self::WakeWord => true,
+        }
     }
 
     /// Sleeps while every word holds its expected value, until `at` (absolute
@@ -203,20 +193,20 @@ impl WaitMany {
                 while let (Some(each), Some(to)) = (words.get(at_index), waiters.get_mut(at_index)) {
                     *to = FutexWaitv {
                         val: u64::from(each.expected),
-                        uaddr: each.word.as_ptr() as u64,
+                        uaddr: raw::wide(each.word.as_ptr().expose_provenance()),
                         flags: FUTEX2_U32_PRIVATE,
                         reserved: 0,
                     };
                     at_index = at_index.wrapping_add(1);
                 }
-                let timeout = at.as_ref().map_or(0, |it| core::ptr::from_ref(it) as usize);
+                let timeout = at.as_ref().map_or(0, |it| core::ptr::from_ref(it).expose_provenance());
                 // SAFETY: `waiters` is live, its first `words.len()` entries each name a live
                 // `u32` of this process the kernel only reads; the timespec (null for none) is
                 // a live local; the kernel keeps no pointer after the call.
                 raw::check(unsafe {
                     raw::syscall5(
                         nr::FUTEX_WAITV,
-                        waiters.as_ptr() as usize,
+                        waiters.as_ptr().expose_provenance(),
                         words.len(),
                         0,
                         timeout,
@@ -270,31 +260,47 @@ pub enum CloseRange {
     ProcWalk,
 }
 
-/// `/proc/self/fd`.
-const PROC_SELF_FD: &core::ffi::CStr = c"/proc/self/fd";
-
 impl CloseRange {
-    two_forms! {
-        /// replaces libc::syscall(libc::SYS_close_range, 4, u32::MAX, 0) in blaze-launch-rt zygote.rs as the one choice
-        CloseRange, Call, ProcWalk, close_range
+    /// Every form.
+    pub const ALL: [Self; 2] = [Self::Call, Self::ProcWalk];
+
+    /// The best form here.
+    /// replaces libc::syscall(libc::SYS_close_range, 4, u32::MAX, 0) in blaze-launch-rt zygote.rs as the one choice
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn choose(facts: &KernelFacts) -> Result<Self, Refused> {
+        Ok(if Self::Call.available(facts) { Self::Call } else { Self::ProcWalk })
+    }
+
+    /// Whether this kernel has the form.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn available(self, facts: &KernelFacts) -> bool {
+        match self {
+            Self::Call => facts.close_range(),
+            Self::ProcWalk => true,
+        }
     }
 
     /// Closes every open descriptor numbered `first` or more. A descriptor whose close
     /// reports an error is closed all the same (as `close_range` does). `buffer` is the walk's
     /// room for directory entries (unused by [`CloseRange::Call`]).
+    /// Use in a child with a private descriptor table, with no owners that will later
+    /// use or drop the closed descriptors, and no concurrent opens or closes.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn close_from(self, first: u32, buffer: &mut [u8]) -> Result<(), Errno> {
         match self {
             CloseRange::Call => {
-                // SAFETY: the call takes numbers and no memory; the caller owns every
-                // descriptor from `first` up and gives them all away.
-                raw::check(unsafe { raw::syscall3(nr::CLOSE_RANGE, first as usize, u32::MAX as usize, 0) })
+                // SAFETY: both bounds and the flags are scalars. The kernel accesses no
+                // user memory. This operation invalidates all handles in the range.
+                raw::check(unsafe { raw::syscall3(nr::CLOSE_RANGE, raw::unsigned(first), raw::unsigned(u32::MAX), 0) })
                     .map(|_| ())
             }
             CloseRange::ProcWalk => {
                 let flags = OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
-                let dir = openat(super::CWD, Path::new(PROC_SELF_FD), flags, 0)?;
+                let path = Path::new(const { crate::cstr_from_nul(b"/proc/self/fd\0") });
+                let dir = openat(super::CWD, path, flags, 0)?;
                 let own = dir.fd().raw();
                 loop {
                     let mut any = false;
@@ -302,9 +308,9 @@ impl CloseRange {
                         any = true;
                         let Some(number) = descriptor_number(entry.name) else { continue };
                         if number >= i64::from(first) && number != i64::from(own) {
-                            // SAFETY: the call takes a number; the caller gave away every
-                            // descriptor from `first` up, and the walk's own is skipped.
-                            _ = unsafe { raw::syscall1(nr::CLOSE, number as usize) };
+                            // SAFETY: close takes only an int, checked by descriptor_number.
+                            // Skip our owned directory and never retry a possibly reused fd.
+                            _ = unsafe { raw::syscall1(nr::CLOSE, usize::from_ne_bytes(number.to_ne_bytes())) };
                         }
                     }
                     if !any {
@@ -406,7 +412,7 @@ impl StartProcess {
             StartProcess::Clone3 => {
                 let args = CloneArgs {
                     flags: CloneFlags::PIDFD.bits(),
-                    pidfd: core::ptr::from_mut(&mut pidfd) as u64,
+                    pidfd: raw::wide(core::ptr::addr_of_mut!(pidfd).expose_provenance()),
                     exit_signal: SIGCHLD,
                     ..CloneArgs::default()
                 };
@@ -425,16 +431,16 @@ impl StartProcess {
                 let result = unsafe {
                     raw::syscall5(
                         nr::CLONE,
-                        CLONE_PIDFD | SIGCHLD as usize,
+                        CLONE_PIDFD | raw::word(SIGCHLD),
                         0,
-                        core::ptr::from_mut(&mut pidfd) as usize,
+                        core::ptr::addr_of_mut!(pidfd).expose_provenance(),
                         0,
                         0,
                     )
                 };
                 match raw::check(result)? {
                     0 => return Ok(Started::Child),
-                    pid => pid as i32,
+                    pid => i32::try_from(pid).map_err(raw::overflow)?,
                 }
             }
         };
@@ -460,7 +466,8 @@ impl StartProcess {
         entry: super::vfork::ChildEntry<T>,
         arg: &mut T,
     ) -> Result<super::vfork::Launched, super::vfork::StartFailed> {
-        // SAFETY: the caller keeps start_on_stack's contract.
+        // SAFETY: forward the exclusive stack and argument unchanged. The caller guarantees
+        // sufficient stack and an entry obeying the shared-memory child restrictions.
         unsafe { super::vfork::start_on_stack(self, stack, entry, arg) }
     }
 }
@@ -501,7 +508,10 @@ pub struct FileStat {
 const fn decode_dev(dev: u64) -> (u32, u32) {
     let major = ((dev & 0xfff00) >> 8) | ((dev >> 32) & 0xffff_f000);
     let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
-    (major as u32, minor as u32)
+    // Both masks above bound each component to its low 32 bits.
+    let [a, b, c, d, ..] = major.to_le_bytes();
+    let [e, f, g, h, ..] = minor.to_le_bytes();
+    (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
 }
 
 /// The status of a file under a directory.
@@ -514,7 +524,25 @@ pub enum FileFacts {
 }
 
 impl FileFacts {
-    two_forms!(FileFacts, Statx, Fstatat, statx);
+    /// Every form.
+    pub const ALL: [Self; 2] = [Self::Statx, Self::Fstatat];
+
+    /// The best form here.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn choose(facts: &KernelFacts) -> Result<Self, Refused> {
+        Ok(if Self::Statx.available(facts) { Self::Statx } else { Self::Fstatat })
+    }
+
+    /// Whether this kernel has the form.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn available(self, facts: &KernelFacts) -> bool {
+        match self {
+            Self::Statx => facts.statx(),
+            Self::Fstatat => true,
+        }
+    }
 
     /// The status of `path` under `dir` (`flags` as `fstatat`'s: [`AtFlags::NO_FOLLOW`],
     /// [`AtFlags::EMPTY_PATH`]).
@@ -541,18 +569,17 @@ impl FileFacts {
             FileFacts::Fstatat => {
                 let it = fstatat(dir, path, flags)?;
                 Ok(FileStat {
-                    // The mode's bits fit 16 (`S_IFMT` and the permissions).
-                    mode: it.st_mode as u16,
+                    mode: u16::try_from(it.st_mode).map_err(raw::overflow)?,
                     ino: it.st_ino,
                     dev: decode_dev(it.st_dev),
                     rdev: decode_dev(it.st_rdev),
                     nlink: u64::from(it.st_nlink),
                     uid: it.st_uid,
                     gid: it.st_gid,
-                    size: it.st_size as u64,
-                    blocks: it.st_blocks as u64,
-                    mtime: (it.st_mtime, it.st_mtime_nsec as u32),
-                    ctime: (it.st_ctime, it.st_ctime_nsec as u32),
+                    size: u64::try_from(it.st_size).map_err(raw::overflow)?,
+                    blocks: u64::try_from(it.st_blocks).map_err(raw::overflow)?,
+                    mtime: (it.st_mtime, u32::try_from(it.st_mtime_nsec).map_err(raw::overflow)?),
+                    ctime: (it.st_ctime, u32::try_from(it.st_ctime_nsec).map_err(raw::overflow)?),
                 })
             }
         }
@@ -580,7 +607,25 @@ pub enum OpenBeneath {
 }
 
 impl OpenBeneath {
-    two_forms!(OpenBeneath, Openat2, Walk, openat2);
+    /// Every form.
+    pub const ALL: [Self; 2] = [Self::Openat2, Self::Walk];
+
+    /// The best form here.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn choose(facts: &KernelFacts) -> Result<Self, Refused> {
+        Ok(if Self::Openat2.available(facts) { Self::Openat2 } else { Self::Walk })
+    }
+
+    /// Whether this kernel has the form.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn available(self, facts: &KernelFacts) -> bool {
+        match self {
+            Self::Openat2 => facts.openat2(),
+            Self::Walk => true,
+        }
+    }
 
     /// Opens `path` (its bytes, no NUL) beneath `dir` with `flags` and `mode` (for a
     /// create), close-on-exec. `buffer` holds the path with its NUL (as [`Path::in_buffer`]).
@@ -635,10 +680,8 @@ fn next_beneath_component<'a>(path: &'a [u8], cursor: &mut usize) -> Option<&'a 
             end = end.saturating_add(1);
         }
         *cursor = if end < path.len() { end.saturating_add(1) } else { path.len() };
-        if let Some(part) = path.get(start..end)
-            && !part.is_empty()
-            && part != b"."
-        {
+        let part = path.get(start..end)?;
+        if !part.is_empty() && part != b"." {
             return Some(part);
         }
     }
@@ -675,7 +718,7 @@ fn walk_beneath(dir: Fd, path: &[u8], flags: OpenFlags, mode: u32) -> Result<Own
     }
     // Every component was `.`: the directory itself.
     let at = held.as_ref().map_or(dir, OwnedFd::fd);
-    openat(at, Path::new(c"."), flags, mode)
+    openat(at, Path::new(const { crate::cstr_from_nul(b".\0") }), flags, mode)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -692,7 +735,25 @@ pub enum Signal {
 }
 
 impl Signal {
-    two_forms!(Signal, Pidfd, KillByPid, pidfd_send_signal);
+    /// Every form.
+    pub const ALL: [Self; 2] = [Self::Pidfd, Self::KillByPid];
+
+    /// The best form here.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn choose(facts: &KernelFacts) -> Result<Self, Refused> {
+        Ok(if Self::Pidfd.available(facts) { Self::Pidfd } else { Self::KillByPid })
+    }
+
+    /// Whether this kernel has the form.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn available(self, facts: &KernelFacts) -> bool {
+        match self {
+            Self::Pidfd => facts.pidfd_send_signal(),
+            Self::KillByPid => true,
+        }
+    }
 
     /// Sends `signal` (0 asks only whether the child is there) to the child `pid` whose
     /// pidfd is `pidfd`. [`Errno::Srch`] where it has ended.
@@ -745,7 +806,8 @@ impl CopyRange {
     /// One step: up to `len` bytes from `from` at `from_at` to `to` at `to_at` (neither
     /// descriptor's position moves); how many were copied, 0 at `from`'s end. The caller
     /// loops. `buffer` is the buffered form's room (unused by the other); an empty one is
-    /// [`Errno::Inval`] there.
+    /// [`Errno::Inval`] there. Keep destination status flags stable across the call.
+    /// An append-only destination cannot implement an explicit output offset.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn step(self, from: Fd, from_at: u64, to: Fd, to_at: u64, len: u64, buffer: &mut [u8]) -> Result<usize, Errno> {
@@ -757,17 +819,22 @@ impl CopyRange {
                 if room.is_empty() && len > 0 {
                     return Err(Errno::Inval);
                 }
-                let read = pread(from, room, from_at)?;
-                let bytes = room.get(..read).unwrap_or(&[]);
-                let mut done = 0usize;
-                while let Some(left) = bytes.get(done..).filter(|left| !left.is_empty()) {
-                    let wrote = pwrite(to, left, to_at.wrapping_add(done as u64))?;
-                    if wrote == 0 {
-                        return Err(Errno::NoSpc);
-                    }
-                    done = done.wrapping_add(wrote);
+                // Unlike copy_file_range, Linux pwrite silently appends on O_APPEND.
+                if super::fdctl::status_flags(to)?.contains(OpenFlags::APPEND) {
+                    return Err(Errno::BadF);
                 }
-                Ok(read)
+                let read = pread(from, room, from_at)?;
+                if read == 0 {
+                    return Ok(0);
+                }
+                let bytes = room.get(..read).ok_or(Errno::Overflow)?;
+                // Return a short write immediately. A second write could fail
+                // (including EINTR) and hide the prefix already copied.
+                match pwrite(to, bytes, to_at)? {
+                    0 => Err(Errno::NoSpc),
+                    wrote if wrote <= read => Ok(wrote),
+                    _ => Err(Errno::Overflow),
+                }
             }
         }
     }
@@ -856,9 +923,25 @@ pub enum ResidentPages {
 }
 
 impl ResidentPages {
-    two_forms! {
-        /// replaces the libc::mincore map-and-ask of blaze-core fs.rs as the one choice
-        ResidentPages, Cachestat, Mincore, cachestat
+    /// Every form.
+    pub const ALL: [Self; 2] = [Self::Cachestat, Self::Mincore];
+
+    /// The best form here.
+    /// replaces the libc::mincore map-and-ask of blaze-core fs.rs as the one choice
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn choose(facts: &KernelFacts) -> Result<Self, Refused> {
+        Ok(if Self::Cachestat.available(facts) { Self::Cachestat } else { Self::Mincore })
+    }
+
+    /// Whether this kernel has the form.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn available(self, facts: &KernelFacts) -> bool {
+        match self {
+            Self::Cachestat => facts.cachestat(),
+            Self::Mincore => true,
+        }
     }
 
     /// The resident pages of `file` from byte `at` (a multiple of `page`) for `len` bytes
@@ -867,12 +950,12 @@ impl ResidentPages {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn count(self, file: Fd, at: u64, len: NonZeroUsize, page: NonZeroUsize, held: &mut [u8]) -> Result<u64, Errno> {
-        if at.checked_rem(page.get() as u64) != Some(0) {
+        if at.checked_rem(raw::wide(page.get())) != Some(0) {
             return Err(Errno::Inval);
         }
         match self {
             ResidentPages::Cachestat => {
-                let range = CachestatRange { off: at, len: len.get() as u64 };
+                let range = CachestatRange { off: at, len: raw::wide(len.get()) };
                 let mut answer = Cachestat::default();
                 // SAFETY: `range` is live and read; `answer` is live and written whole; the
                 // kernel keeps neither.
@@ -880,8 +963,8 @@ impl ResidentPages {
                     raw::syscall4(
                         nr::CACHESTAT,
                         arg(file),
-                        core::ptr::from_ref(&range) as usize,
-                        core::ptr::from_mut(&mut answer) as usize,
+                        core::ptr::addr_of!(range).expose_provenance(),
+                        core::ptr::addr_of_mut!(answer).expose_provenance(),
                         0,
                     )
                 })?;
@@ -889,18 +972,51 @@ impl ResidentPages {
             }
             ResidentPages::Mincore => {
                 let p = page.get();
-                let pages = len
-                    .get()
-                    .checked_div(p)
-                    .unwrap_or(0)
-                    .saturating_add(usize::from(len.get().checked_rem(p).unwrap_or(0) != 0));
+                // Linux x86-64 uses 4 KiB base pages. AArch64 also supports 16 and 64 KiB.
+                // This safe API cannot trust even a plausible caller-supplied page size.
+                const MIN_PAGE: usize = 4096;
+                if len.get() > usize::from_ne_bytes(isize::MAX.to_ne_bytes())
+                    || (p != MIN_PAGE && !(cfg!(target_arch = "aarch64") && (p == 16384 || p == 65536)))
+                {
+                    return Err(Errno::Inval);
+                }
+                let pages = len.get().checked_sub(1)
+                    .and_then(|last| last.checked_div(p))
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(Errno::Overflow)?;
                 let held = held.get_mut(..pages).ok_or(Errno::Inval)?;
                 // SAFETY: a new shared read-only mapping of `file`; nothing else is replaced
                 // (no hint), and it is only read by the kernel's `mincore` before the unmap.
                 let mapped = unsafe { mmap(None, len.get(), Prot::READ, MapFlags::SHARED, Some(file), at) }?;
-                // SAFETY: `mapped` is the start of the `len`-byte mapping just made, page
-                // aligned; `held` has a byte for each of its pages.
-                let asked = unsafe { mincore(mapped, len.get(), held) };
+                let asked = if p == MIN_PAGE {
+                    // A larger actual page leaves the unused suffix untouched.
+                    #[cfg(target_arch = "aarch64")]
+                    held.fill(0);
+                    // SAFETY: each page needs one byte and is at least MIN_PAGE bytes.
+                    unsafe { mincore(mapped, len.get(), held) }
+                } else {
+                    // Query in 1 MiB chunks, a multiple of every base page size. Always
+                    // provide space for the smallest pages even if the caller lies.
+                    let mut offset = 0usize;
+                    let mut result = Ok(());
+                    let per_chunk = if p == 16384 { 64 } else { 16 };
+                    for out in held.chunks_mut(per_chunk) {
+                        let mut scratch = [0u8; (1 << 20) / MIN_PAGE];
+                        let bytes = len.get().wrapping_sub(offset).min(1 << 20);
+                        // SAFETY: offset is a page-aligned chunk start inside this mapping,
+                        // below its checked isize bound. The last chunk can only be shorter.
+                        // The kernel writes at most ceil(1 MiB / MIN_PAGE) result bytes.
+                        result = unsafe { mincore(mapped.add(offset), bytes, &mut scratch) };
+                        if result.is_err() {
+                            break;
+                        }
+                        for (dst, src) in out.iter_mut().zip(scratch.iter()) {
+                            *dst = *src;
+                        }
+                        offset = offset.wrapping_add(bytes);
+                    }
+                    result
+                };
                 // SAFETY: the mapping made above, unmapped once; nothing points into it.
                 let gone = unsafe { munmap(mapped, len.get()) };
                 asked?;
@@ -955,7 +1071,7 @@ impl Seal {
     #[blaze::nopanic]
     pub unsafe fn seal(self, at: NonNull<u8>, len: usize) -> Result<(), Errno> {
         // SAFETY: the kernel changes only the mappings' flags; the caller answers for them.
-        raw::check(unsafe { raw::syscall3(nr::MSEAL, at.as_ptr() as usize, len, 0) }).map(|_| ())
+        raw::check(unsafe { raw::syscall3(nr::MSEAL, at.as_ptr().expose_provenance(), len, 0) }).map(|_| ())
     }
 }
 
@@ -979,7 +1095,7 @@ impl AtomicWrite {
     pub fn choose(bounds: Option<(u32, u32)>) -> Result<AtomicWrite, Refused> {
         match bounds {
             Some((min, max)) if min > 0 && min <= max => Ok(AtomicWrite { min, max }),
-            _ => Err(Refused { slot: Slot::AtomicWrite, fact: Fact::AtomicWrite }),
+            Some(_) | None => Err(Refused { slot: Slot::AtomicWrite, fact: Fact::AtomicWrite }),
         }
     }
 
@@ -1004,9 +1120,9 @@ impl AtomicWrite {
     pub fn write(&self, fd: Fd, bytes: &[u8], at: u64) -> Result<usize, Errno> {
         let len = bytes.len();
         if !len.is_power_of_two()
-            || len < self.min as usize
-            || len > self.max as usize
-            || at & (len.wrapping_sub(1) as u64) != 0
+            || len < raw::unsigned(self.min)
+            || len > raw::unsigned(self.max)
+            || at & raw::wide(len.wrapping_sub(1)) != 0
         {
             return Err(Errno::Inval);
         }

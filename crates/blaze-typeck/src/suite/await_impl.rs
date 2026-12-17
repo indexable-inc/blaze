@@ -121,10 +121,8 @@ fn callee_at(c: &Checked<'_>, e: ExprId) -> Option<(ItemKey, usize)> {
 /// The ADT the `.await` at `e` holds (`Checked::awaited_of`), if it is one.
 fn held_adt(c: &Checked<'_>, e: ExprId) -> Option<ItemKey> {
     let t = c.awaited_of(e)?;
-    match c.types.view().node(t).expect("a held type in the body's table") {
-        PNode::Adt(k, _) => Some(k),
-        _ => None,
-    }
+    let PNode::Adt(k, _) = c.types.view().node(t).expect("a held type in the body's table") else { return None };
+    Some(k)
 }
 
 fn codes(c: &Checked<'_>) -> Vec<(DiagCode, u32, Option<Name>)> {

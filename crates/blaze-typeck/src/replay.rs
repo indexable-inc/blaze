@@ -15,7 +15,8 @@
 //! `Path` question whose path the body no longer writes at that scope names no segments to ask
 //! with. Both are [`Replay::Unaskable`]: the body is checked again.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::Alloc;
 
 use crate::body::BodyView;
 use crate::error::{CheckError, Stop};
@@ -39,12 +40,13 @@ pub enum Replay {
 /// `Err` only for a malformed body or world, as a check would refuse it.
 pub fn replay<'a, W: World>(world: &W, body: &BodyView<'_>, kept: &ReadList<'_>, alloc: Alloc<'a>) -> Result<Replay, CheckError> {
     let mut reads = Reads::new_in(world, alloc);
-    let mut names: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
+    let mut names = crate::scratch_vec::<Name>(alloc);
     let questions = kept.rows.column::<0>();
     let digests = kept.rows.column::<1>();
     for (&q, &was) in questions.iter().zip(digests.iter()) {
         let holes = reads.hole_count();
-        match ask(&mut reads, body, q, &mut names) {
+        let answer = with alloc = alloc { ask(&mut reads, body, q, &mut names) };
+        match answer {
             Ok(Asked::Answered) => {}
             Ok(Asked::Unaskable) => return Ok(Replay::Unaskable(q)),
             Err(Stop::Need(need)) => return Ok(Replay::Missing(need)),
@@ -69,7 +71,7 @@ enum Asked {
 }
 
 /// Puts `q` to the world through the recorder, as the check did: the recorder files its digest.
-fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Question, names: &mut Vec<Name, Alloc<'a>>) -> Result<Asked, Stop> {
+fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Question, names: &mut Vec<Name>) -> Result<Asked, Stop> using alloc: Alloc<'_> {
     match q {
         Question::FnSig(item) => {
             reads.fn_sig(item)?;
@@ -106,7 +108,7 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
             }
             names.clear();
             for segment in body.segment_list(written.segments)? {
-                names.push(segment.name);
+                names.try_push(segment.name).map_err(|r| crate::error::table_alloc(r.why))?;
             }
             // Asked again for its read (and its digest): the answer itself is not used here.
             let _answer = reads.resolve_path(scope, path, names)?;
@@ -162,6 +164,9 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
         }
         Question::ConstCall(callee) => {
             reads.const_call(body.owner, callee)?;
+        }
+        Question::SameCrate(item) => {
+            reads.same_crate(body.owner, item)?;
         }
     }
     Ok(Asked::Answered)
@@ -240,6 +245,14 @@ mod tests {
             fmt_uses: &[],
             coroutine: None,
             super_lets: &[],
+            fn_mode: blaze_zir::FnMode::Exec,
+            source_exprs: &[],
+            source_pats: &[],
+            ghost_lets: &[],
+            ghost_blocks: &[],
+            proof_blocks: &[],
+            decreases: &[],
+            recommends: &[],
             asm_pieces: &[],
             asm_operands: &[],
             asm_clobbers: &[],
@@ -247,6 +260,7 @@ mod tests {
             call_arg_ints: &[],
             legacy_args: &[],
             unsafe_blocks: &[],
+            synthetic_matches: &[],
             expr_editions: &[],
             pat_editions: &[],
             record_expr_schemas: &[],
@@ -279,6 +293,67 @@ mod tests {
             Ok(r) => r,
             Err(e) => panic!("the replay failed: {e}"),
         }
+    }
+
+    #[test]
+    fn signature_projections_replay_together_in_any_read_order() {
+        use blaze_ty::effect_ty::{EffectRow, EffectSet, EffectVar};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = crate::fixture::Fx::new();
+        let unit = fx.unit();
+        let item = fx.func("map", 0, &[unit, unit], unit, std::vec::Vec::new());
+        fx.finish();
+        let question = Question::FnSig(item);
+        let body = body(&world());
+        let names = [Some(Name::of("offset")), None];
+        let row = EffectRow::poly(EffectSet::STATE, EffectVar(1));
+        fx.set_param_names(item, &names);
+        fx.set_effect_row(item, row);
+
+        let mut reads = crate::world::Reads::new_in(&fx, alloc);
+        assert_eq!(reads.fn_param_names(item), Ok(Some(names.as_slice())));
+        assert!(matches!(reads.fn_sig(item), Ok(Some(_))));
+        assert_eq!(reads.fn_effect_row(item), Ok(Some(row)));
+        let (kept, _) = reads.finish(alloc);
+        assert_eq!(kept.rows.len(), 1);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Holds));
+
+        fx.set_param_names(item, &[None, Some(Name::of("offset"))]);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Moved(question)));
+        fx.set_param_names(item, &names);
+        for changed in [
+            EffectRow::poly(EffectSet::STATE, EffectVar(2)),
+            EffectRow::poly(EffectSet::BLOCK, EffectVar(1)),
+            EffectRow::concrete(EffectSet::STATE),
+        ] {
+            fx.set_effect_row(item, changed);
+            assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Moved(question)));
+        }
+        fx.set_effect_row(item, row);
+        let mut reads = crate::world::Reads::new_in(&fx, alloc);
+        assert_eq!(reads.fn_effect_row(item), Ok(Some(row)));
+        let (effects_first, _) = reads.finish(alloc);
+        assert_eq!(effects_first.hash_of(&question), kept.hash_of(&question));
+        fx.withhold(question);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Missing(question)));
+    }
+
+    #[test]
+    fn replay_tracks_crate_ownership() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = crate::fixture::Fx::new();
+        let body = body(&world());
+        let item = struct_key(0);
+        let question = Question::SameCrate(item);
+        let mut reads = crate::world::Reads::new_in(&fx, alloc);
+        assert_eq!(reads.same_crate(body.owner, item), Ok(true));
+        let (kept, _) = reads.finish(alloc);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Holds));
+        fx.set_foreign(item);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Moved(question)));
+        fx.withhold(question);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Missing(question)));
     }
 
     /// A kept check stands exactly while every answer it read stands: over the world it was

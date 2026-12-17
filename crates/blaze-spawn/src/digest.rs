@@ -51,7 +51,7 @@ pub enum TreeError {
     /// A path longer than `u32::MAX` bytes (`at`).
     PathTooLong { at: usize },
     /// The scratch allocator had no room.
-    NoRoom,
+    NoRoom(blaze_own::AllocFailure),
 }
 
 /// A tree's digest, the coarse proof covering every file under it: for each file in path
@@ -71,10 +71,10 @@ where
             return Err(TreeError::Unsorted { at });
         }
         prev = Some(path);
-        let len = u32::try_from(path.len()).map_err(|_| TreeError::PathTooLong { at })?;
-        scratch.try_extend_from_slice(&len.to_le_bytes()).map_err(|_| TreeError::NoRoom)?;
-        scratch.try_extend_from_slice(path).map_err(|_| TreeError::NoRoom)?;
-        scratch.try_extend_from_slice(&file_digest(bytes).0).map_err(|_| TreeError::NoRoom)?;
+        let Ok(len) = u32::try_from(path.len()) else { return Err(TreeError::PathTooLong { at }) };
+        scratch.try_extend_from_slice(&len.to_le_bytes()).map_err(TreeError::NoRoom)?;
+        scratch.try_extend_from_slice(path).map_err(TreeError::NoRoom)?;
+        scratch.try_extend_from_slice(&file_digest(bytes).0).map_err(TreeError::NoRoom)?;
     }
     Ok(ContentId::of(TREE_DOMAIN, scratch.as_slice()))
 }

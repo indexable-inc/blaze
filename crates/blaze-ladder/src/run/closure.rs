@@ -87,9 +87,9 @@ impl<'a, J> AffinityScheduler<'a, J> {
     /// the same home worker so warm owner caches are reused).
     #[inline]
     pub fn home_of(&self, tabled: ItemKey) -> usize {
-        let b = tabled.0.to_le_bytes();
-        let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = tabled.0.to_le_bytes();
+        let lo = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+        let hi = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
         let mixed = (lo ^ hi).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
         let workers = u64::try_from(self.active_workers).unwrap_or(1).max(1);
         usize::try_from(mixed % workers).unwrap_or(0)
@@ -124,41 +124,43 @@ impl<'a, J> AffinityScheduler<'a, J> {
     /// `home` has capacity or an idle/underloaded peer can immediately steal work.
     pub fn enqueue(&mut self, tabled: ItemKey, job: J) -> Option<(usize, J)> {
         let home = self.home_of(tabled);
-        if self.worker_in_flight[home] == 0 {
-            self.worker_in_flight[home] = 1;
+        let load = self.worker_in_flight.as_mut_slice().get_mut(home)?;
+        if *load == 0 {
+            *load = 1;
             self.in_flight += 1;
             return Some((home, job));
         }
         // Never queue a second job behind a busy worker (which may be compiling a giant function)
         // while any peer is completely idle.
-        if self.allow_steal
-            && let Some(idle) = self.least_loaded_below(1)
-        {
-            self.worker_in_flight[idle] = 1;
-            self.in_flight += 1;
-            self.steals = self.steals.saturating_add(1);
-            return Some((idle, job));
+        if self.allow_steal {
+            if let Some(idle) = self.least_loaded_below(1) {
+                *self.worker_in_flight.as_mut_slice().get_mut(idle)? = 1;
+                self.in_flight += 1;
+                self.steals = self.steals.saturating_add(1);
+                return Some((idle, job));
+            }
         }
         let target_cap = if self.allow_steal && self.least_loaded_below(self.steal_low_water).is_some() {
             self.steal_low_water
         } else {
             self.per_worker_cap
         };
-        if self.worker_in_flight[home] < target_cap {
-            self.worker_in_flight[home] += 1;
+        let load = self.worker_in_flight.as_mut_slice().get_mut(home)?;
+        if *load < target_cap {
+            *load += 1;
             self.in_flight += 1;
             return Some((home, job));
         }
         let alloc = self.worker_queues.get().1;
-        with alloc = alloc {
-            self.worker_queues[home].push_back((tabled, job));
-        }
+        let queue = self.worker_queues.as_mut_slice().get_mut(home)?;
+        with alloc = alloc { queue.push_back((tabled, job)); }
         self.queued += 1;
-        if self.allow_steal
-            && let Some(thief) = self.least_loaded_below(self.steal_low_water)
-            && let Some(stolen) = self.next_dispatch_for(thief)
-        {
-            return Some((thief, stolen));
+        if self.allow_steal {
+            if let Some(thief) = self.least_loaded_below(self.steal_low_water) {
+                if let Some(stolen) = self.next_dispatch_for(thief) {
+                    return Some((thief, stolen));
+                }
+            }
         }
         None
     }
@@ -172,22 +174,24 @@ impl<'a, J> AffinityScheduler<'a, J> {
     }
 
     /// Pops the next job to dispatch to `worker`: own deque LIFO first, then FIFO front-steal from
-    /// the deepest non-empty peer queue when `worker_in_flight[worker] < steal_low_water`.
+    /// the deepest non-empty peer queue when the worker's load is below `steal_low_water`.
     pub fn next_dispatch_for(&mut self, worker: usize) -> Option<J> {
-        if worker >= self.active_workers || self.worker_in_flight[worker] >= self.per_worker_cap {
+        let load = self.worker_in_flight.as_mut_slice().get_mut(worker)?;
+        if *load >= self.per_worker_cap {
             return None;
         }
-        if let Some((_, job)) = self.worker_queues[worker].pop_back() {
+        if let Some((_, job)) = self.worker_queues.as_mut_slice().get_mut(worker)?.pop_back() {
             self.queued -= 1;
-            self.worker_in_flight[worker] += 1;
+            *load += 1;
             self.in_flight += 1;
             return Some(job);
         }
-        if self.allow_steal && self.worker_in_flight[worker] < self.steal_low_water && self.queued > 0 {
+        if self.allow_steal && *load < self.steal_low_water && self.queued > 0 {
             let victim = self.deepest_queue()?;
-            let (_, job) = self.worker_queues[victim].pop_front()?;
+            let load = self.worker_in_flight.as_mut_slice().get_mut(worker)?;
+            let (_, job) = self.worker_queues.as_mut_slice().get_mut(victim)?.pop_front()?;
             self.queued -= 1;
-            self.worker_in_flight[worker] += 1;
+            *load += 1;
             self.in_flight += 1;
             self.steals = self.steals.saturating_add(1);
             return Some(job);
@@ -201,27 +205,22 @@ impl<'a, J> AffinityScheduler<'a, J> {
         if self.queued == 0 {
             return None;
         }
-        if self.allow_steal
-            && let Some(starved) = self.least_loaded_below(self.steal_low_water)
-            && let Some(job) = self.next_dispatch_for(starved)
-        {
-            return Some((starved, job));
-        }
-        for w in 0..self.active_workers {
-            if !self.worker_queues[w].is_empty()
-                && self.worker_in_flight[w] < self.per_worker_cap
-                && let Some(job) = self.next_dispatch_for(w)
-            {
-                return Some((w, job));
+        if self.allow_steal {
+            if let Some(starved) = self.least_loaded_below(self.steal_low_water) {
+                if let Some(job) = self.next_dispatch_for(starved) {
+                    return Some((starved, job));
+                }
             }
         }
-        None
+        let worker = self.worker_queues.iter().zip(self.worker_in_flight.iter())
+            .position(|(queue, &load)| !queue.is_empty() && load < self.per_worker_cap)?;
+        self.next_dispatch_for(worker).map(|job| (worker, job))
     }
 
     fn least_loaded_below(&self, limit: usize) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (w, &load) in self.worker_in_flight.iter().enumerate() {
-            if load < limit && best.is_none_or(|(_, best_load)| load < best_load) {
+            if load < limit && best.map_or(true, |(_, best_load)| load < best_load) {
                 best = Some((w, load));
                 if load == 0 {
                     break;
@@ -235,7 +234,7 @@ impl<'a, J> AffinityScheduler<'a, J> {
         let mut best: Option<(usize, usize)> = None;
         for (w, q) in self.worker_queues.iter().enumerate() {
             let len = q.len();
-            if len > 0 && best.is_none_or(|(_, best_len)| len > best_len) {
+            if len > 0 && best.map_or(true, |(_, best_len)| len > best_len) {
                 best = Some((w, len));
             }
         }
@@ -402,15 +401,16 @@ impl<K> SharedTyping<K> {
         FRun: FnOnce(&mut C, ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError>,
         FTyped: FnOnce(&mut C, ItemKey, Result<Checked<'static>, TypedGap>) -> Result<Option<(usize, Checked<'static>)>, RunError>,
     {
-        if !is_local(key)
-            && let Some(bytes) = self.shared.get_typed_bytes(key)
-            && let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc)
-        {
-            let made = use_typed(ctx, key, Ok(checked))?;
-            if made.is_some() {
-                self.counts.read += 1;
+        if !is_local(key) {
+            if let Some(bytes) = self.shared.get_typed_bytes(key) {
+                if let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc) {
+                    let made = use_typed(ctx, key, Ok(checked))?;
+                    if made.is_some() {
+                        self.counts.read += 1;
+                    }
+                    return Ok(made);
+                }
             }
-            return Ok(made);
         }
         match self.kept.source(key) {
             Ok(BodySource::Run(kind)) => {
@@ -435,12 +435,15 @@ impl<K> SharedTyping<K> {
                 };
                 let made = run_check(ctx, key)?;
                 if let Some((_, ref checked)) = made {
-                    self.counts.checked[kind.index()] += 1;
+                    let count = self.counts.checked.get_mut(kind.index()).ok_or(RunError::OneBody {
+                        key, why: "checked body kind outside the typing counters",
+                    })?;
+                    *count += 1;
                     let mut should_persist = true;
-                    if shareable
-                        && let Ok(encoded) = blaze_typeck::checked_record::encode(checked, self.alloc)
-                    {
-                        should_persist = self.shared.put_typed_bytes(key, encoded.as_slice());
+                    if shareable {
+                        if let Ok(encoded) = blaze_typeck::checked_record::encode(checked, self.alloc) {
+                            should_persist = self.shared.put_typed_bytes(key, encoded.as_slice());
+                        }
                     }
                     if should_persist {
                         self.kept.keep_checked(key, kind, checked);
@@ -449,10 +452,10 @@ impl<K> SharedTyping<K> {
                 Ok(made)
             }
             Ok(BodySource::Read(checked)) => {
-                if !is_local(key)
-                    && let Ok(encoded) = blaze_typeck::checked_record::encode(&checked, self.alloc)
-                {
-                    let _ = self.shared.put_typed_bytes(key, encoded.as_slice());
+                if !is_local(key) {
+                    if let Ok(encoded) = blaze_typeck::checked_record::encode(&checked, self.alloc) {
+                        let _ = self.shared.put_typed_bytes(key, encoded.as_slice());
+                    }
                 }
                 let made = use_typed(ctx, key, Ok(checked))?;
                 if made.is_some() {
@@ -504,7 +507,11 @@ impl KeptBodies for AlwaysCheck {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AffinityScheduler, Alloc, AlwaysCheck, BodySource, Checked, EpochReset, ItemKey,
+        KeptBodies, RunChecked, RunError, SharedLazyFront, SharedTyping, TypedGap, WorkerEpochBudget,
+        is_local,
+    };
     use blaze_own::testing::heap;
 
     #[test]
@@ -563,7 +570,7 @@ mod tests {
 
         // Another worker drops below steal_low_water (2 -> 1) -> steals FIFO (60, the oldest)
         // from `home_a` (the deepest queue).
-        let peer = idle_expected().next().unwrap();
+        let peer = crate::must_some(idle_expected().next(), "idle peer");
         sched.on_complete(peer);
         assert_eq!(sched.next_dispatch_for(peer), Some(60));
         assert_eq!(sched.queued(), 1);
@@ -730,21 +737,25 @@ mod tests {
                     let thread_alloc = blaze_own::testing::heap().alloc();
                     let mut typing = SharedTyping::new(CountingDepKept { keeps }, &s, thread_alloc);
                     b.wait();
-                    let out = typing
-                        .check_one_with(
+                    let out = crate::must_ok(
+                        typing.check_one_with(
                             dep_key,
                             |_k| {
                                 checks.fetch_add(1, Ordering::SeqCst);
                                 std::thread::sleep(Duration::from_millis(8));
                                 Ok(Some((1, empty_checked(thread_alloc))))
                             },
-                            |_k, got| Ok(Some((1, got.expect("typed bytes decoded")))),
-                        )
-                        .expect("check_one_with succeeds");
+                            |_k, got| Ok(Some((1, crate::must_ok(got, "typed bytes decoded")))),
+                        ),
+                        "check_one_with succeeds",
+                    );
                     assert!(out.is_some());
-                    reads.fetch_add(typing.counts().read as usize, Ordering::SeqCst);
+                    reads.fetch_add(crate::must_ok(usize::try_from(typing.counts().read), "one read per thread"), Ordering::SeqCst);
                     checked.fetch_add(
-                        typing.counts().checked[RunChecked::Dependency.index()] as usize,
+                        crate::must_ok(
+                            usize::try_from(typing.counts().checked[RunChecked::Dependency.index()]),
+                            "one check per thread",
+                        ),
                         Ordering::SeqCst,
                     );
                 });
@@ -770,7 +781,7 @@ mod tests {
 
         // A sibling thread immediately claims and succeeds without waiting for lease expiry.
         let s2 = Arc::clone(&shared);
-        let recovered = std::thread::spawn(move || {
+        let recovery = std::thread::spawn(move || {
             let thread_alloc = blaze_own::testing::heap().alloc();
             let mut typing = SharedTyping::new(AlwaysCheck, &s2, thread_alloc);
             typing
@@ -781,8 +792,8 @@ mod tests {
                 )
                 .is_ok()
         })
-        .join()
-        .expect("recovery thread");
+        .join();
+        let recovered = crate::must_ok(recovery, "recovery thread");
         assert!(recovered, "RAII TypedClaimGuard must abandon claim on error");
 
         // 3. `BodySource::Read` caches canonical encoded bytes in `SharedLazyFront` so sibling
@@ -801,24 +812,26 @@ mod tests {
         }
 
         let mut worker1 = SharedTyping::new(CountingReadKept { calls: &source_calls, alloc }, &shared, alloc);
-        let r1 = worker1
-            .check_one_with(
+        let r1 = crate::must_ok(
+            worker1.check_one_with(
                 read_key,
                 |_k| panic!("BodySource::Read must not run check_one"),
-                |_k, got| Ok(Some((3, got.expect("read checked")))),
-            )
-            .expect("worker1 read");
+                |_k, got| Ok(Some((3, crate::must_ok(got, "read checked")))),
+            ),
+            "worker1 read",
+        );
         assert!(r1.is_some());
         assert_eq!(source_calls.load(Ordering::SeqCst), 1);
 
         let mut worker2 = SharedTyping::new(CountingReadKept { calls: &source_calls, alloc }, &shared, alloc);
-        let r2 = worker2
-            .check_one_with(
+        let r2 = crate::must_ok(
+            worker2.check_one_with(
                 read_key,
                 |_k| panic!("cached BodySource::Read must not run check_one"),
-                |_k, got| Ok(Some((3, got.expect("shared cached checked")))),
-            )
-            .expect("worker2 shared hit");
+                |_k, got| Ok(Some((3, crate::must_ok(got, "shared cached checked")))),
+            ),
+            "worker2 shared hit",
+        );
         assert!(r2.is_some());
         assert_eq!(
             source_calls.load(Ordering::SeqCst),

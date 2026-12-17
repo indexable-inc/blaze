@@ -201,7 +201,9 @@ fn checked(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> Checked<'static> {
 /// The type of the record whose node is `Adt(adt, ..)` (each fixture has one instance).
 fn adt_ty(c: &Checked<'_>, adt: ItemKey) -> Option<PTy> {
     let view = c.types.view();
-    view.nodes().position(|n| matches!(*n, PNode::Adt(k, _) if k == adt)).map(|i| PTy(i as u32))
+    view.nodes()
+        .position(|n| matches!(*n, PNode::Adt(k, _) if k == adt))
+        .map(|i| PTy(crate::must_ok(u32::try_from(i), "type index fits u32")))
 }
 
 /// `fn owner() { spawn(async { inner }); }`: the fixture, its record, the block, the facts.
@@ -248,12 +250,99 @@ fn lowered(k: &Case) -> LoweredAsync<Alloc<'static>> {
 /// The interior's elements, under `plant`.
 fn interior_of(k: &Case, plant: InteriorPlant) -> vec::Vec<PTy> {
     let l = lowered(k);
-    let mut out = k.c.types.fork_in(blaze_own::testing::heap().alloc()).expect("fork");
-    let t = interior_planted(&l, &k.c, k.block, &mut out, plant, blaze_own::testing::heap().alloc()).expect("interior");
+    let mut out = crate::must_ok(k.c.types.fork_in(blaze_own::testing::heap().alloc()), "fork");
+    let t = crate::must_ok(interior_planted(&l, &k.c, k.block, &mut out, plant, blaze_own::testing::heap().alloc()), "interior");
     match out.view().node(t) {
-        Ok(PNode::Tuple(list)) => out.view().list(list).expect("list").to_vec(),
+        Ok(PNode::Tuple(list)) => crate::must_ok(out.view().list(list), "list").to_vec(),
         other => panic!("the interior is a tuple, got {other:?}"),
     }
+}
+
+#[test]
+fn uninitialized_super_let_ends_before_the_next_statement() {
+    use blaze_flow::flow::StmtKind;
+    use crate::lower::identity::Identity;
+
+    let k = case(|b| {
+        let x = b.bind("x");
+        let ty = b.ty(PNode::Uint(UintTy::U8));
+        let decl = b.let_uninit(x, Some(ty));
+        assert_eq!(decl, blaze_typeck::StmtId(0));
+        let inner = b.block(&[decl], None);
+        let stmt = b.semi(inner);
+        let ready = b.path(&["ready"]);
+        let call = b.call(ready, &[]);
+        let wait = b.await_(call);
+        let next = b.semi(wait);
+        b.block(&[stmt, next], None)
+    });
+    let mut view = k.b.view(k.it.owner, k.block);
+    view.super_lets = &[blaze_typeck::StmtId(0)];
+    let with = WithRegions { base: &k.facts, regions: &k.regions };
+    let l = crate::must_ok(lower_async_checked(&view, &k.c, k.block, &with, alloc()), "super let");
+    let end = crate::must_some(l.flow.stmts.iter().position(|row| {
+        matches!(row.kind, StmtKind::StorageDead(local) if matches!(l.identity[local.index()], Identity::Binding(_)))
+    }), "binding storage ends");
+    let suspend = crate::must_some(l.flow.stmts.iter().position(|row| matches!(row.kind, StmtKind::Suspend { .. })), "await");
+    assert!(end < suspend);
+}
+
+#[test]
+fn cancellation_shares_one_block_per_binding_delta() {
+    use blaze_flow::flow::StmtKind;
+    use crate::lower::identity::Identity;
+
+    let k = case(|b| {
+        let mut stmts = vec::Vec::new();
+        for pair in [["a", "b"], ["c", "d"]] {
+            for name in pair {
+                let value = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+                let pat = b.bind(name);
+                stmts.push(b.let_(pat, None, value));
+            }
+            let ready = b.path(&["ready"]);
+            let call = b.call(ready, &[]);
+            let wait = b.await_(call);
+            stmts.push(b.semi(wait));
+        }
+        b.block(&stmts, None)
+    });
+    let l = lowered(&k);
+    let mut bindings = vec::Vec::new();
+    let mut paths = vec::Vec::new();
+    for row in l.flow.stmts.iter() {
+        if let StmtKind::StorageLive(local) = row.kind {
+            if matches!(l.identity[local.index()], Identity::Binding(_)) {
+                bindings.push(local);
+            }
+        }
+        if let StmtKind::Suspend { cancel, .. } = row.kind {
+            let mut path = vec::Vec::new();
+            let mut block = cancel;
+            let mut remaining = l.flow.blocks.len();
+            loop {
+                remaining = crate::must_some(remaining.checked_sub(1), "acyclic cancellation path");
+                let ops = l.flow.blocks[block.index()];
+                for stmt in &l.flow.stmts[crate::index32(ops.start)..crate::index32(ops.end)] {
+                    if let StmtKind::StorageDead(local) = stmt.kind {
+                        if matches!(l.identity[local.index()], Identity::Binding(_)) {
+                            path.push((block, local));
+                        }
+                    }
+                }
+                let Some(next) = l.flow.nth_block_succ(block, 0) else { break };
+                block = next;
+            }
+            paths.push(path);
+        }
+    }
+    assert_eq!(bindings.len(), 4);
+    assert_eq!(paths.len(), 2);
+    let first = paths[0][0].0;
+    let second = paths[1][0].0;
+    assert_ne!(first, second);
+    assert_eq!(paths[0], vec![(first, bindings[1]), (first, bindings[0])]);
+    assert_eq!(paths[1], vec![(second, bindings[3]), (second, bindings[2]), (first, bindings[1]), (first, bindings[0])]);
 }
 
 /// `let x = 1u8; let r = &x; ready().await; read(r)`.
@@ -318,7 +407,7 @@ fn live_across(b: &mut Bb) -> ExprId {
 fn a_borrow_held_across_an_await_is_accepted() {
     let k = case(borrow_across);
     let l = lowered(&k);
-    let rec = check(&l.flow, blaze_own::testing::heap().alloc()).expect("bounded");
+    let rec = crate::must_ok(check(&l.flow, blaze_own::testing::heap().alloc()), "bounded");
     let mut found: vec::Vec<String> = vec::Vec::new();
     for m in rec.moves.iter() {
         found.push(format!("move {:?} at {:?}", m.kind, m.at));
@@ -335,7 +424,7 @@ fn a_borrow_held_across_an_await_is_accepted() {
 fn rc_not_in(interior: &[PTy], rc: Option<PTy>) -> Result<(), String> {
     match rc {
         Some(rc) if interior.contains(&rc) => Err(String::from("Rc<i32> must not be in the interior: it was moved before the await")),
-        _ => Ok(()),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -353,7 +442,7 @@ fn a_moved_local_is_not_in_the_interior() {
     assert!(rc.is_some(), "the record names Rc<i32>");
     let got = interior_of(&k, InteriorPlant::None);
     assert_eq!(rc_not_in(&got, rc), Ok(()));
-    assert_eq!(got, vec![adt_ty(&k.c, k.it.ready).expect("Ready")], "the interior is the awaited future alone");
+    assert_eq!(got, vec![crate::must_some(adt_ty(&k.c, k.it.ready), "Ready")], "the interior is the awaited future alone");
     std::println!("interior without the moved Rc: ok");
     let planted = interior_of(&k, InteriorPlant::EveryLocal);
     match rc_not_in(&planted, rc) {
@@ -372,8 +461,8 @@ fn a_moved_local_is_not_in_the_interior() {
 #[test]
 fn a_local_live_across_the_await_is_in_the_interior() {
     let k = case(live_across);
-    let rc = adt_ty(&k.c, k.it.rc).expect("the record names Rc<i32>");
-    let ready = adt_ty(&k.c, k.it.ready).expect("Ready");
+    let rc = crate::must_some(adt_ty(&k.c, k.it.rc), "the record names Rc<i32>");
+    let ready = crate::must_some(adt_ty(&k.c, k.it.ready), "Ready");
     let got = interior_of(&k, InteriorPlant::None);
     let mut want = vec![rc, ready];
     want.sort_unstable();
@@ -408,7 +497,9 @@ fn a_region_refusal_leaves_the_witness() {
     };
     let laid = case(borrow_across);
     let production = lowered(&laid);
-    assert_eq!(witness_differs(&production, w.lowered_for_oracle(), alloc()), None);
+    witness_differs(&production, w.lowered_for_oracle(), alloc(), |d| {
+        panic!("the witness despite RegionsUnread differs from production's lowering: {d}");
+    });
     assert_eq!(w.point_of().len(), 1, "one `.await`, one suspension");
     std::println!("witness despite RegionsUnread: equal to production's");
 
@@ -419,10 +510,9 @@ fn a_region_refusal_leaves_the_witness() {
     if let blaze_flow::flow::StmtKind::StorageDead(l) = planted.flow.stmts[at].kind {
         planted.flow.stmts[at].kind = blaze_flow::flow::StmtKind::StorageLive(l);
     }
-    assert!(
-        witness_differs(&planted, w.lowered_for_oracle(), alloc()).is_some(),
-        "CONTROL: a lowering with one StorageDead changed must differ from the witness"
-    );
+    let mut detected = false;
+    witness_differs(&planted, w.lowered_for_oracle(), alloc(), |_| detected = true);
+    assert!(detected, "CONTROL: a lowering with one StorageDead changed must differ from the witness");
 }
 
 /// The whole path of an auto trait on an async block's future (async plan P13).
@@ -436,4 +526,4 @@ mod state_recipe;
 
 /// The value of an `.await` of an `async fn`'s call, by its written return type (await_call.rs
 /// `awaited_shadow`).
-mod await_value;
+pub(super) mod await_value;

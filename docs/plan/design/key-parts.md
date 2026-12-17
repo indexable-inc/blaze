@@ -99,7 +99,7 @@ reflection; until then, impls are written by hand.
    - That is the same argument 28ea1c9b2e made, except that the producer is derived from source,
      not from the binary.
    - `term` is generic over `TermOut`, so `front2/program.rs`'s `Hasher` call keeps its bytes.
-2. **Next, per crate, the largest first by tools/ratchets/raw-key-bytes.txt:** blaze-cli,
+2. **Next, per crate, largest first in the former raw-key-bytes ratchet:** blaze-cli,
    blaze-ladder, blaze-scope, blaze-engine, blaze-remote.
    - Each port either bumps its domain or proves its bytes are identical (a golden test of the
      old bytes).

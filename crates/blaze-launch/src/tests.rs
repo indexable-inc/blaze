@@ -43,7 +43,7 @@ pub(crate) fn deterministic(bytes: &[u8]) -> Result<(), blaze_cbor::Error> {
 }
 
 fn bind(slot: u32, len: u64) -> Bind {
-    Bind { slot: Slot(slot), len, align: 16, tier: Tier::Zero, code: CodeId([slot as u8; 32]) }
+    Bind { slot: Slot(slot), len, align: 16, tier: Tier::Zero, code: CodeId([slot.to_le_bytes()[0]; 32]) }
 }
 
 fn edit(txn: u64, binds: &[Bind], together: bool) -> Edit<'_> {
@@ -70,6 +70,32 @@ fn core() -> (Launch, Vec<Write, Alloc<'static>>) {
 fn seen(launch: &Launch) -> (u64, u64, Option<Txn>, usize, [Target; 4]) {
     let targets = [0, 1, 2, 3].map(|slot| launch.target(Slot(slot)).expect("declared"));
     (launch.epoch(), launch.room(), launch.staged(), launch.waiting(), targets)
+}
+
+#[test]
+fn a_refused_retirement_keeps_the_edit_staged_and_unpublished() {
+    // The replacement needs a body list, a waiter list and a batch slot.
+    for refusal in 0..3 {
+        let failing = blaze_own::testing::FailAt::never(alloc());
+        let mut launch = crate::Launch::new(CONFIG, &failing).expect("valid configuration");
+        let mut out = Vec::new();
+        launch.declare(1, &mut out).expect("declare");
+        launch.thread_began(Thread(1), 0).expect("register");
+        launch.stage(&edit(1, &[bind(0, 16)], false), &mut out).expect("first stage");
+        launch.commit(Txn(1), &mut out).expect("first commit");
+        let old = launch.target(Slot(0)).expect("bound");
+        launch.stage(&edit(2, &[bind(0, 16)], false), &mut out).expect("second stage");
+        out.clear();
+        failing.fail_at(failing.seen() + refusal);
+        assert!(matches!(launch.commit(Txn(2), &mut out), Err(Error::Config { .. })));
+        assert!(out.is_empty());
+        assert_eq!(launch.staged(), Some(Txn(2)));
+        assert_eq!(launch.epoch(), 1);
+        assert_eq!(launch.target(Slot(0)), Ok(old));
+        assert_eq!(launch.waiting(), 0);
+        assert_eq!(launch.commit(Txn(2), &mut out).expect("retry").epoch, 2);
+        assert_eq!(launch.waiting(), 1);
+    }
 }
 
 #[test]
@@ -150,6 +176,41 @@ fn an_edit_that_switches_together_goes_through_its_gate_and_the_epoch_comes_last
     assert_eq!((at_end.slot, at_end.range, at_end.bound), (Slot(0), a, true));
     let at_start = launch.placed(Frame { at: 32, kind: FrameKind::Pc }).expect("a body");
     assert_eq!(at_start.slot, Slot(1));
+}
+
+#[test]
+fn a_gate_holds_its_new_target_across_later_edits() {
+    let (mut launch, mut out) = core();
+    let thread = Thread(7);
+    launch.thread_began(thread, 0).unwrap();
+    let binds = [bind(0, CONFIG.page), bind(1, 16)];
+    launch.stage(&edit(1, &binds, true), &mut out).unwrap();
+    let Write::GateEntry { gate, new, entry: 0, .. } = out[3] else {
+        panic!("expected the first gate entry");
+    };
+    launch.commit(Txn(1), &mut out).unwrap();
+    rebind(&mut launch, 2);
+    out.clear();
+
+    // The thread loaded the gate before commit and has yet to jump to its new target.
+    let in_gate = Frame { at: gate.at + CONFIG.gate_head, kind: FrameKind::Pc };
+    launch.report(thread, 2, &[in_gate], true).unwrap();
+    assert_eq!(launch.collect(&mut out), 0);
+    assert!(out.is_empty());
+
+    let in_body = Frame { at: new.at, kind: FrameKind::Pc };
+    launch.report(thread, 2, &[in_body], true).unwrap();
+    assert_eq!(launch.collect(&mut out), 1);
+    assert_eq!(out[..], [Write::Forget { range: gate }]);
+    out.clear();
+
+    // An older walk can arrive after the gate was collected, while the body is live.
+    launch.report(thread, 2, &[in_gate], true).unwrap();
+    assert_eq!(launch.collect(&mut out), 0);
+    assert!(out.is_empty());
+    launch.report(thread, 2, &[], true).unwrap();
+    assert_eq!(launch.collect(&mut out), 1);
+    assert_eq!(out[..], [Write::Forget { range: new }, Write::Decommit { range: new }]);
 }
 
 #[test]

@@ -10,6 +10,9 @@
  * Supports POSIX (macOS/Linux) and Windows (#if MBLAZE_OS_WINDOWS).
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* RTLD_DEFAULT and MAP_ANONYMOUS */
+#endif
 #include "mblaze_std_shim.h"
 
 #include <limits.h>
@@ -20,6 +23,16 @@
 
 #if MBLAZE_OS_POSIX
 #include <dirent.h>
+#endif
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h>
+#include <errno.h>
+#include <sys/mman.h>
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
 #endif
 
 /* Only hosts linking with -pthread opt in. Even independent arenas share
@@ -39,27 +52,26 @@
 static MbStdRuntimeState mb_std_state;
 #endif
 
+/* The host reads this after an OS call returns. Concurrent cache I/O must
+ * preserve each caller's error even across intervening calls on other threads. */
+#if defined(_MSC_VER)
+static __declspec(thread) MbOsErr mb_std_os_err;
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+static _Thread_local MbOsErr mb_std_os_err;
+#elif defined(__GNUC__) || defined(__clang__)
+static __thread MbOsErr mb_std_os_err;
+#else
+#define mb_std_os_err mb_std_state.last_os_err
+#endif
+
 static bool mb_is_pow2(size_t n) {
-    return n != 0u && (n & (n - 1u)) == 0u;
+    return mb_is_pow2_usize(n);
 }
 
 static size_t mb_std_align_up(size_t n, size_t align, bool *ok_out) {
-    size_t mask;
-    if (!mb_is_pow2(align)) {
-        *ok_out = false;
-        return 0u;
-    }
-    if (n == 0u) {
-        *ok_out = true;
-        return 0u;
-    }
-    mask = align - 1u;
-    if (n > SIZE_MAX - mask) {
-        *ok_out = false;
-        return 0u;
-    }
-    *ok_out = true;
-    return (n + mask) & ~mask;
+    size_t result = 0u;
+    *ok_out = mb_align_up_checked(n, align, &result);
+    return result;
 }
 
 static void mb_copy_bytes(void *dst, const void *src, size_t n) {
@@ -107,7 +119,7 @@ void mb_std_panic(const char *msg, const char *file, uint32_t line) {
 }
 
 MbOsErr mb_std_last_os_err(void) {
-    return mb_std_state.last_os_err;
+    return mb_std_os_err;
 }
 
 /* -------------------------------------------------------------------------
@@ -119,9 +131,6 @@ void *mb_alloc_aligned(size_t size, size_t align) {
     size_t extra;
     size_t total;
     void *raw;
-    uintptr_t base;
-    uintptr_t mask;
-    uintptr_t aligned_addr;
     uint8_t *aligned_ptr;
 
     if (!mb_is_pow2(align) || align > (SIZE_MAX >> 1u)) {
@@ -134,7 +143,7 @@ void *mb_alloc_aligned(size_t size, size_t align) {
 
     eff_align = (align < sizeof(void *)) ? sizeof(void *) : align;
     extra = sizeof(void *) + (eff_align - 1u);
-    if (size > SIZE_MAX - extra) {
+    if (extra > (size_t)PTRDIFF_MAX || size > (size_t)PTRDIFF_MAX - extra) {
         return NULL;
     }
     total = size + extra;
@@ -144,10 +153,8 @@ void *mb_alloc_aligned(size_t size, size_t align) {
         return NULL;
     }
 
-    base = (uintptr_t)raw + (uintptr_t)sizeof(void *);
-    mask = (uintptr_t)(eff_align - 1u);
-    aligned_addr = (base + mask) & ~mask;
-    aligned_ptr = (uint8_t *)aligned_addr;
+    aligned_ptr = (uint8_t *)raw + sizeof(void *);
+    aligned_ptr += mb_align_offset(aligned_ptr, eff_align);
 
     memcpy(aligned_ptr - sizeof(void *), &raw, sizeof(void *));
 
@@ -256,7 +263,8 @@ uint8_t *mb_global_resize(uint8_t *ptr, MbLayout old_layout, MbLayout new_layout
     if (next == NULL) {
         return NULL;
     }
-    copy_len = old_layout.size < new_layout.size ? old_layout.size : new_layout.size;
+    copy_len = (ptr == NULL) ? 0u :
+        (old_layout.size < new_layout.size ? old_layout.size : new_layout.size);
     if (copy_len != 0u) {
         memcpy(next, ptr, copy_len);
     }
@@ -276,7 +284,7 @@ MbBumpAlloc mb_bump_with_capacity(size_t cap) {
     a.base = NULL;
     a.cap = 0u;
     a.used = 0u;
-    if (cap == 0u) {
+    if (cap == 0u || cap > (size_t)PTRDIFF_MAX) {
         return a;
     }
     /* Allocate via malloc so mblaze_rt.h MbBumpAlloc__free remains compatible. */
@@ -288,9 +296,7 @@ MbBumpAlloc mb_bump_with_capacity(size_t cap) {
 }
 
 void *mb_bump_alloc_aligned(MbBumpAlloc *self, size_t size, size_t align) {
-    uintptr_t cur_addr;
-    uintptr_t mask;
-    uintptr_t aligned_addr;
+    size_t padding;
     size_t aligned_off;
 
     if (self == NULL || !mb_is_pow2(align) || align > (SIZE_MAX >> 1u)) {
@@ -303,14 +309,12 @@ void *mb_bump_alloc_aligned(MbBumpAlloc *self, size_t size, size_t align) {
         return NULL;
     }
 
-    cur_addr = (uintptr_t)(self->base + self->used);
-    mask = (uintptr_t)(align - 1u);
-    if (cur_addr > UINTPTR_MAX - mask) {
+    padding = mb_align_offset(self->base + self->used, align);
+    if (padding > self->cap - self->used) {
         return NULL;
     }
-    aligned_addr = (cur_addr + mask) & ~mask;
-    aligned_off = (size_t)(aligned_addr - (uintptr_t)self->base);
-    if (aligned_off > self->cap || size > self->cap - aligned_off) {
+    aligned_off = self->used + padding;
+    if (size > self->cap - aligned_off) {
         return NULL;
     }
 
@@ -431,7 +435,8 @@ static bool mb_vec_grow_to(MbVec *vec, size_t target_cap) {
     size_t new_bytes;
     uint8_t *new_ptr;
 
-    if (vec == NULL || !mb_is_pow2(vec->elem_align)) {
+    if (vec == NULL || !mb_is_pow2(vec->elem_align) ||
+        vec->elem_size % vec->elem_align != 0u) {
         return false;
     }
     if (vec->elem_size == 0u) {
@@ -442,7 +447,7 @@ static bool mb_vec_grow_to(MbVec *vec, size_t target_cap) {
     if (target_cap <= vec->cap) {
         return true;
     }
-    if (target_cap > SIZE_MAX / vec->elem_size) {
+    if (target_cap > (size_t)PTRDIFF_MAX / vec->elem_size) {
         return false;
     }
     old_bytes = vec->cap * vec->elem_size;
@@ -490,7 +495,7 @@ bool mb_vec_reserve(MbVec *vec, size_t additional) {
     /* Deterministic geometric growth: min 4, doubling with overflow guard. */
     new_cap = (vec->cap == 0u) ? 4u : vec->cap;
     while (new_cap < required) {
-        if (new_cap > SIZE_MAX / 2u) {
+        if (new_cap > (size_t)PTRDIFF_MAX / vec->elem_size / 2u) {
             new_cap = required;
             break;
         }
@@ -518,62 +523,7 @@ bool mb_vec_reserve_exact(MbVec *vec, size_t additional) {
 }
 
 bool mb_vec_push(MbVec *vec, const void *elem) {
-    if (vec == NULL) {
-        return false;
-    }
-    if (vec->elem_size == 0u) {
-        if (vec->len == SIZE_MAX) {
-            return false;
-        }
-        if (vec->ptr == NULL) {
-            vec->ptr = (uint8_t *)(uintptr_t)vec->elem_align;
-            vec->cap = SIZE_MAX;
-        }
-        vec->len += 1u;
-        return true;
-    }
-    if (elem == NULL) {
-        return false;
-    }
-    if (vec->len == vec->cap) {
-        /* Allocate new buffer and copy elem BEFORE freeing old buffer (self-push safe). */
-        size_t new_cap;
-        size_t old_bytes;
-        size_t new_bytes;
-        uint8_t *new_ptr;
-
-        if (vec->len == SIZE_MAX) {
-            return false;
-        }
-        if (vec->cap == 0u) {
-            new_cap = 4u;
-        } else if (vec->cap <= SIZE_MAX / 2u) {
-            new_cap = vec->cap * 2u;
-        } else {
-            new_cap = vec->len + 1u;
-        }
-        if (new_cap > SIZE_MAX / vec->elem_size) {
-            return false;
-        }
-        old_bytes = vec->cap * vec->elem_size;
-        new_bytes = new_cap * vec->elem_size;
-        new_ptr = (uint8_t *)mb_alloc_aligned(new_bytes, vec->elem_align);
-        if (new_ptr == NULL) {
-            return false;
-        }
-        mb_copy_bytes(new_ptr, vec->ptr, vec->len * vec->elem_size);
-        memcpy(new_ptr + vec->len * vec->elem_size, elem, vec->elem_size);
-        if (vec->ptr != NULL && old_bytes > 0u) {
-            mb_dealloc_aligned(vec->ptr, old_bytes, vec->elem_align);
-        }
-        vec->ptr = new_ptr;
-        vec->cap = new_cap;
-        vec->len += 1u;
-        return true;
-    }
-    memcpy(vec->ptr + vec->len * vec->elem_size, elem, vec->elem_size);
-    vec->len += 1u;
-    return true;
+    return mb_vec_extend_from_slice(vec, elem, 1u);
 }
 
 bool mb_vec_pop(MbVec *vec, void *out_elem) {
@@ -582,7 +532,42 @@ bool mb_vec_pop(MbVec *vec, void *out_elem) {
     }
     vec->len -= 1u;
     if (out_elem != NULL && vec->elem_size > 0u) {
-        memcpy(out_elem, vec->ptr + vec->len * vec->elem_size, vec->elem_size);
+        memmove(out_elem, vec->ptr + vec->len * vec->elem_size, vec->elem_size);
+    }
+    return true;
+}
+
+/* Save a byte offset before reserve invalidates an input borrowed from
+ * the same allocation. Never compare unrelated pointers relationally. */
+static size_t mb_std_input_offset(const void *base, size_t bytes, const void *src) {
+    if (base != NULL && src != NULL && (uintptr_t)src >= (uintptr_t)base) {
+        uintptr_t delta = (uintptr_t)src - (uintptr_t)base;
+        if (delta < bytes) {
+            return (size_t)delta;
+        }
+    }
+    return SIZE_MAX;
+}
+
+static bool mb_vec_reserve_input(MbVec *vec, size_t additional, const void **src, size_t count) {
+    size_t bytes;
+    size_t offset;
+    if (vec->elem_size == 0u) {
+        return mb_vec_reserve(vec, additional);
+    }
+    if (vec->cap > SIZE_MAX / vec->elem_size || vec->len > vec->cap) {
+        return false;
+    }
+    bytes = vec->cap * vec->elem_size;
+    offset = mb_std_input_offset(vec->ptr, bytes, *src);
+    if (offset != SIZE_MAX && count > (bytes - offset) / vec->elem_size) {
+        return false;
+    }
+    if (!mb_vec_reserve(vec, additional)) {
+        return false;
+    }
+    if (offset != SIZE_MAX) {
+        *src = vec->ptr + offset;
     }
     return true;
 }
@@ -596,7 +581,7 @@ bool mb_vec_resize(MbVec *vec, size_t new_len, const void *fill_elem) {
         vec->len = new_len;
         return true;
     }
-    if (!mb_vec_reserve(vec, new_len - vec->len)) {
+    if (!mb_vec_reserve_input(vec, new_len - vec->len, &fill_elem, 1u)) {
         return false;
     }
     if (vec->elem_size > 0u) {
@@ -604,8 +589,10 @@ bool mb_vec_resize(MbVec *vec, size_t new_len, const void *fill_elem) {
             mb_zero_bytes(vec->ptr + vec->len * vec->elem_size,
                           (new_len - vec->len) * vec->elem_size);
         } else {
-            for (i = vec->len; i < new_len; ++i) {
-                memcpy(vec->ptr + i * vec->elem_size, fill_elem, vec->elem_size);
+            uint8_t *first = vec->ptr + vec->len * vec->elem_size;
+            memmove(first, fill_elem, vec->elem_size);
+            for (i = vec->len + 1u; i < new_len; ++i) {
+                memcpy(vec->ptr + i * vec->elem_size, first, vec->elem_size);
             }
         }
     }
@@ -623,11 +610,11 @@ bool mb_vec_extend_from_slice(MbVec *vec, const void *src, size_t count) {
     if (vec->elem_size > 0u && src == NULL) {
         return false;
     }
-    if (!mb_vec_reserve(vec, count)) {
+    if (!mb_vec_reserve_input(vec, count, &src, count)) {
         return false;
     }
     if (vec->elem_size > 0u) {
-        memcpy(vec->ptr + vec->len * vec->elem_size, src, count * vec->elem_size);
+        memmove(vec->ptr + vec->len * vec->elem_size, src, count * vec->elem_size);
     }
     vec->len += count;
     return true;
@@ -652,7 +639,7 @@ bool mb_vec_swap_remove(MbVec *vec, size_t idx, void *out_elem) {
     }
     last = vec->len - 1u;
     if (out_elem != NULL && vec->elem_size > 0u) {
-        memcpy(out_elem, vec->ptr + idx * vec->elem_size, vec->elem_size);
+        memmove(out_elem, vec->ptr + idx * vec->elem_size, vec->elem_size);
     }
     if (idx != last && vec->elem_size > 0u) {
         memcpy(vec->ptr + idx * vec->elem_size,
@@ -669,7 +656,7 @@ bool mb_vec_remove(MbVec *vec, size_t idx, void *out_elem) {
         return false;
     }
     if (out_elem != NULL && vec->elem_size > 0u) {
-        memcpy(out_elem, vec->ptr + idx * vec->elem_size, vec->elem_size);
+        memmove(out_elem, vec->ptr + idx * vec->elem_size, vec->elem_size);
     }
     tail_count = vec->len - idx - 1u;
     if (tail_count > 0u && vec->elem_size > 0u) {
@@ -683,24 +670,42 @@ bool mb_vec_remove(MbVec *vec, size_t idx, void *out_elem) {
 
 bool mb_vec_insert(MbVec *vec, size_t idx, const void *elem) {
     size_t tail_count;
+    void *saved = NULL;
     if (vec == NULL || idx > vec->len) {
         return false;
     }
-    if (vec->elem_size > 0u && elem == NULL) {
+    if (idx == vec->len || vec->elem_size == 0u) {
+        return mb_vec_push(vec, elem);
+    }
+    if (elem == NULL || vec->cap > SIZE_MAX / vec->elem_size || vec->len > vec->cap) {
         return false;
     }
+    /* Shifting the tail may overwrite an aliased source even without growth. */
+    {
+        size_t bytes = vec->cap * vec->elem_size;
+        size_t offset = mb_std_input_offset(vec->ptr, bytes, elem);
+        if (offset != SIZE_MAX) {
+            if (vec->elem_size > bytes - offset) {
+                return false;
+            }
+            saved = malloc(vec->elem_size);
+            if (saved == NULL) {
+                return false;
+            }
+            memcpy(saved, elem, vec->elem_size);
+            elem = saved;
+        }
+    }
     if (!mb_vec_reserve(vec, 1u)) {
+        free(saved);
         return false;
     }
     tail_count = vec->len - idx;
-    if (tail_count > 0u && vec->elem_size > 0u) {
-        mb_move_bytes(vec->ptr + (idx + 1u) * vec->elem_size,
-                      vec->ptr + idx * vec->elem_size,
-                      tail_count * vec->elem_size);
-    }
-    if (vec->elem_size > 0u) {
-        memcpy(vec->ptr + idx * vec->elem_size, elem, vec->elem_size);
-    }
+    mb_move_bytes(vec->ptr + (idx + 1u) * vec->elem_size,
+                  vec->ptr + idx * vec->elem_size,
+                  tail_count * vec->elem_size);
+    memcpy(vec->ptr + idx * vec->elem_size, elem, vec->elem_size);
+    free(saved);
     vec->len += 1u;
     return true;
 }
@@ -795,115 +800,11 @@ void mb_vec_free(MbVec *vec) {
  * ------------------------------------------------------------------------- */
 
 bool mb_utf8_is_valid(const uint8_t *bytes, size_t len) {
-    size_t i = 0u;
-    if (len == 0u) {
-        return true;
-    }
-    if (bytes == NULL) {
-        return false;
-    }
-    while (i < len) {
-        uint8_t b0 = bytes[i];
-        if (b0 <= 0x7Fu) {
-            i += 1u;
-        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            if (i + 1u >= len) {
-                return false;
-            }
-            if ((bytes[i + 1u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 2u;
-        } else if (b0 == 0xE0u) {
-            if (i + 2u >= len) {
-                return false;
-            }
-            if (bytes[i + 1u] < 0xA0u || bytes[i + 1u] > 0xBFu ||
-                (bytes[i + 2u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 3u;
-        } else if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
-            if (i + 2u >= len) {
-                return false;
-            }
-            if ((bytes[i + 1u] & 0xC0u) != 0x80u || (bytes[i + 2u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 3u;
-        } else if (b0 == 0xEDu) {
-            if (i + 2u >= len) {
-                return false;
-            }
-            if (bytes[i + 1u] < 0x80u || bytes[i + 1u] > 0x9Fu ||
-                (bytes[i + 2u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 3u;
-        } else if (b0 == 0xF0u) {
-            if (i + 3u >= len) {
-                return false;
-            }
-            if (bytes[i + 1u] < 0x90u || bytes[i + 1u] > 0xBFu ||
-                (bytes[i + 2u] & 0xC0u) != 0x80u ||
-                (bytes[i + 3u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 4u;
-        } else if (b0 >= 0xF1u && b0 <= 0xF3u) {
-            if (i + 3u >= len) {
-                return false;
-            }
-            if ((bytes[i + 1u] & 0xC0u) != 0x80u ||
-                (bytes[i + 2u] & 0xC0u) != 0x80u ||
-                (bytes[i + 3u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 4u;
-        } else if (b0 == 0xF4u) {
-            if (i + 3u >= len) {
-                return false;
-            }
-            if (bytes[i + 1u] < 0x80u || bytes[i + 1u] > 0x8Fu ||
-                (bytes[i + 2u] & 0xC0u) != 0x80u ||
-                (bytes[i + 3u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 4u;
-        } else {
-            return false;
-        }
-    }
-    return true;
+    return mb_utf8_validate(bytes, len);
 }
 
 size_t mb_utf8_encode_char(uint32_t codepoint, uint8_t out_buf[4]) {
-    if (out_buf == NULL) {
-        return 0u;
-    }
-    if (codepoint > 0x10FFFFu || (codepoint >= 0xD800u && codepoint <= 0xDFFFu)) {
-        return 0u;
-    }
-    if (codepoint <= 0x7Fu) {
-        out_buf[0] = (uint8_t)codepoint;
-        return 1u;
-    }
-    if (codepoint <= 0x7FFu) {
-        out_buf[0] = (uint8_t)(0xC0u | (codepoint >> 6u));
-        out_buf[1] = (uint8_t)(0x80u | (codepoint & 0x3Fu));
-        return 2u;
-    }
-    if (codepoint <= 0xFFFFu) {
-        out_buf[0] = (uint8_t)(0xE0u | (codepoint >> 12u));
-        out_buf[1] = (uint8_t)(0x80u | ((codepoint >> 6u) & 0x3Fu));
-        out_buf[2] = (uint8_t)(0x80u | (codepoint & 0x3Fu));
-        return 3u;
-    }
-    out_buf[0] = (uint8_t)(0xF0u | (codepoint >> 18u));
-    out_buf[1] = (uint8_t)(0x80u | ((codepoint >> 12u) & 0x3Fu));
-    out_buf[2] = (uint8_t)(0x80u | ((codepoint >> 6u) & 0x3Fu));
-    out_buf[3] = (uint8_t)(0x80u | (codepoint & 0x3Fu));
-    return 4u;
+    return mb_char_encode_utf8(codepoint, out_buf);
 }
 
 MbString mb_string_new(void) {
@@ -916,8 +817,6 @@ MbString mb_string_new(void) {
 
 static bool mb_string_grow_to(MbString *str, size_t new_cap) {
     char *new_ptr;
-    size_t old_alloc;
-    size_t new_alloc;
 
     if (str == NULL) {
         return false;
@@ -925,12 +824,11 @@ static bool mb_string_grow_to(MbString *str, size_t new_cap) {
     if (new_cap <= str->cap) {
         return true;
     }
-    if (new_cap > SIZE_MAX - 1u) {
+    if (new_cap >= (size_t)PTRDIFF_MAX) {
         return false;
     }
-    old_alloc = (str->ptr != NULL) ? (str->cap + 1u) : 0u;
-    new_alloc = new_cap + 1u;
-    new_ptr = (char *)mb_realloc_aligned(str->ptr, old_alloc, 1u, new_alloc);
+    /* Match the malloc/free ownership used by generated code and MbString__append. */
+    new_ptr = (char *)realloc(str->ptr, new_cap + 1u);
     if (new_ptr == NULL) {
         return false;
     }
@@ -967,7 +865,7 @@ bool mb_string_reserve(MbString *str, size_t additional) {
     }
     new_cap = (str->cap == 0u) ? 16u : str->cap;
     while (new_cap < required) {
-        if (new_cap > SIZE_MAX / 2u) {
+        if (new_cap > (size_t)PTRDIFF_MAX / 2u) {
             new_cap = required;
             break;
         }
@@ -982,7 +880,7 @@ bool mb_string_from_utf8(const uint8_t *bytes, size_t len, MbString *out) {
         return false;
     }
     *out = mb_string_new();
-    if (!mb_utf8_is_valid(bytes, len)) {
+    if (len >= (size_t)PTRDIFF_MAX || !mb_utf8_is_valid(bytes, len)) {
         return false;
     }
     s = mb_string_with_capacity(len);
@@ -1024,19 +922,27 @@ MbString mb_string_clone(const MbString *str) {
 }
 
 bool mb_string_push_str(MbString *str, const char *slice, size_t len) {
+    size_t offset;
     if (str == NULL) {
         return false;
     }
     if (len == 0u) {
         return true;
     }
-    if (slice == NULL) {
+    if (slice == NULL || str->cap >= (size_t)PTRDIFF_MAX) {
+        return false;
+    }
+    offset = mb_std_input_offset(str->ptr, str->cap + 1u, slice);
+    if (offset != SIZE_MAX && len > str->cap + 1u - offset) {
         return false;
     }
     if (!mb_string_reserve(str, len)) {
         return false;
     }
-    memcpy(str->ptr + str->len, slice, len);
+    if (offset != SIZE_MAX) {
+        slice = str->ptr + offset;
+    }
+    memmove(str->ptr + str->len, slice, len);
     str->len += len;
     str->ptr[str->len] = '\0';
     return true;
@@ -1059,38 +965,39 @@ bool mb_string_push_char(MbString *str, uint32_t codepoint) {
 }
 
 bool mb_string_push_fmt(MbString *str, const char *fmt, ...) {
-    va_list ap1;
-    va_list ap2;
+    va_list ap;
+    char local[256];
+    char *buf;
     int needed;
-    size_t add_len;
+    int written;
+    bool ok;
 
     if (str == NULL || fmt == NULL) {
         return false;
     }
 
-    va_start(ap1, fmt);
-    va_copy(ap2, ap1);
-    needed = vsnprintf(NULL, 0u, fmt, ap1);
-    va_end(ap1);
-
-    if (needed < 0) {
-        va_end(ap2);
+    /* Both fmt and its arguments may point into str. Finish formatting
+     * before reserving or modifying any of the destination bytes. */
+    va_start(ap, fmt);
+    needed = vsnprintf(local, sizeof(local), fmt, ap);
+    va_end(ap);
+    if (needed < 0 || str->len >= (size_t)PTRDIFF_MAX ||
+        (size_t)needed >= (size_t)PTRDIFF_MAX - str->len) {
         return false;
     }
-    add_len = (size_t)needed;
-    if (add_len == 0u) {
-        va_end(ap2);
-        return true;
+    if ((size_t)needed < sizeof(local)) {
+        return mb_string_push_str(str, local, (size_t)needed);
     }
-    if (!mb_string_reserve(str, add_len)) {
-        va_end(ap2);
+    buf = (char *)malloc((size_t)needed + 1u);
+    if (buf == NULL) {
         return false;
     }
-    (void)vsnprintf(str->ptr + str->len, add_len + 1u, fmt, ap2);
-    va_end(ap2);
-    str->len += add_len;
-    str->ptr[str->len] = '\0';
-    return true;
+    va_start(ap, fmt);
+    written = vsnprintf(buf, (size_t)needed + 1u, fmt, ap);
+    va_end(ap);
+    ok = written == needed && mb_string_push_str(str, buf, (size_t)needed);
+    free(buf);
+    return ok;
 }
 
 void mb_string_clear(MbString *str) {
@@ -1158,9 +1065,7 @@ void mb_string_free(MbString *str) {
     if (str == NULL) {
         return;
     }
-    if (str->ptr != NULL) {
-        mb_dealloc_aligned(str->ptr, str->cap + 1u, 1u);
-    }
+    free(str->ptr);
     str->ptr = NULL;
     str->len = 0u;
     str->cap = 0u;
@@ -1225,6 +1130,8 @@ MbArc mb_arc_clone(const MbArc *arc) {
     }
     prev = mb_atomic_usize_fetch_add(&arc->inner->strong, 1u, MB_ORD_RELAXED);
     if (prev >= (SIZE_MAX >> 1u)) {
+        /* A panic hook may exit via longjmp without ever returning a clone. */
+        (void)mb_atomic_usize_fetch_sub(&arc->inner->strong, 1u, MB_ORD_RELAXED);
         mb_std_panic("MbArc reference count overflow", __FILE__, (uint32_t)__LINE__);
     }
     out.inner = arc->inner;
@@ -1316,27 +1223,31 @@ MbRefCell mb_refcell_new(const void *init_val, size_t size, size_t align, MbDrop
 MbRefCell mb_refcell_from_storage(void *storage_ptr, size_t size, size_t align) {
     MbRefCell c;
     c.borrow_state = 0;
-    c.value_ptr = storage_ptr;
-    c.value_size = size;
     c.value_align = (align == 0u) ? 1u : align;
+    if (!mb_is_pow2(c.value_align) ||
+        ((uintptr_t)storage_ptr & (uintptr_t)(c.value_align - 1u)) != 0u) {
+        storage_ptr = NULL;
+    }
+    c.value_ptr = storage_ptr;
+    c.value_size = (storage_ptr == NULL) ? 0u : size;
     c.owns_value = false;
     c.drop_fn = NULL;
     return c;
 }
 
 bool mb_refcell_try_borrow(MbRefCell *cell, MbRef *out_ref) {
-    if (out_ref != NULL) {
-        out_ref->cell = NULL;
-        out_ref->ptr = NULL;
+    if (out_ref == NULL) {
+        return false;
     }
-    if (cell == NULL || cell->borrow_state < 0 || cell->borrow_state == PTRDIFF_MAX) {
+    out_ref->cell = NULL;
+    out_ref->ptr = NULL;
+    if (cell == NULL || cell->value_ptr == NULL ||
+        cell->borrow_state < 0 || cell->borrow_state == PTRDIFF_MAX) {
         return false;
     }
     cell->borrow_state += 1;
-    if (out_ref != NULL) {
-        out_ref->cell = cell;
-        out_ref->ptr = cell->value_ptr;
-    }
+    out_ref->cell = cell;
+    out_ref->ptr = cell->value_ptr;
     return true;
 }
 
@@ -1363,18 +1274,17 @@ void mb_ref_drop(MbRef *ref_guard) {
 }
 
 bool mb_refcell_try_borrow_mut(MbRefCell *cell, MbRefMut *out_ref_mut) {
-    if (out_ref_mut != NULL) {
-        out_ref_mut->cell = NULL;
-        out_ref_mut->ptr = NULL;
+    if (out_ref_mut == NULL) {
+        return false;
     }
-    if (cell == NULL || cell->borrow_state != 0) {
+    out_ref_mut->cell = NULL;
+    out_ref_mut->ptr = NULL;
+    if (cell == NULL || cell->value_ptr == NULL || cell->borrow_state != 0) {
         return false;
     }
     cell->borrow_state = -1;
-    if (out_ref_mut != NULL) {
-        out_ref_mut->cell = cell;
-        out_ref_mut->ptr = cell->value_ptr;
-    }
+    out_ref_mut->cell = cell;
+    out_ref_mut->ptr = cell->value_ptr;
     return true;
 }
 
@@ -1610,13 +1520,13 @@ static bool mb_hashmap_eq_key(const MbHashMap *map, const void *a, const void *b
 static size_t mb_hashmap_key_stride(const MbHashMap *map) {
     bool ok = false;
     size_t s = mb_std_align_up(map->key_size, map->key_align, &ok);
-    return ok ? s : map->key_size;
+    return ok ? s : SIZE_MAX;
 }
 
 static size_t mb_hashmap_val_stride(const MbHashMap *map) {
     bool ok = false;
     size_t s = mb_std_align_up(map->val_size, map->val_align, &ok);
-    return ok ? s : map->val_size;
+    return ok ? s : SIZE_MAX;
 }
 
 MbHashMap mb_hashmap_with_seed(size_t key_size,
@@ -1665,103 +1575,65 @@ MbHashMap mb_hashmap_new(size_t key_size,
                                 ctx);
 }
 
-static bool mb_hashmap_insert_fresh(MbHashMap *map,
+static void mb_hashmap_insert_fresh(MbHashMap *map,
                                     uint64_t hash,
                                     const void *key,
                                     const void *val) {
     size_t mask = map->cap - 1u;
     size_t kstride = mb_hashmap_key_stride(map);
     size_t vstride = mb_hashmap_val_stride(map);
-    uint8_t kcur_stack[256];
-    uint8_t vcur_stack[256];
-    uint8_t kswap_stack[256];
-    uint8_t vswap_stack[256];
-    uint8_t *kcur = kcur_stack;
-    uint8_t *vcur = vcur_stack;
-    uint8_t *kswap = kswap_stack;
-    uint8_t *vswap = vswap_stack;
-    bool kcur_heap = false;
-    bool vcur_heap = false;
-    bool kswap_heap = false;
-    bool vswap_heap = false;
-    uint64_t cur_hash = hash;
-    size_t idx = (size_t)(hash & (uint64_t)mask);
-    size_t cur_psl = 0u;
+    size_t idx = (size_t)hash & mask;
+    size_t hole = idx;
+    size_t scratch;
+    size_t psl = 0u;
 
-    if (map->key_size > sizeof(kcur_stack)) {
-        kcur = (uint8_t *)mb_alloc_aligned(map->key_size, map->key_align);
-        kswap = (uint8_t *)mb_alloc_aligned(map->key_size, map->key_align);
-        if (kcur == NULL || kswap == NULL) {
-            if (kcur != NULL) { mb_dealloc_aligned(kcur, map->key_size, map->key_align); }
-            if (kswap != NULL) { mb_dealloc_aligned(kswap, map->key_size, map->key_align); }
-            return false;
-        }
-        kcur_heap = true;
-        kswap_heap = true;
+    /* Stage the input in its cluster's first free slot before moving any
+     * borrowed key or value. At <= 75% load a second slot is always available
+     * for swaps. Both slots have the requested alignment and no declared type. */
+    while (map->states[hole] != 0u) {
+        hole = (hole + 1u) & mask;
     }
-    if (map->val_size > sizeof(vcur_stack)) {
-        vcur = (uint8_t *)mb_alloc_aligned(map->val_size, map->val_align);
-        vswap = (uint8_t *)mb_alloc_aligned(map->val_size, map->val_align);
-        if (vcur == NULL || vswap == NULL) {
-            if (kcur_heap) { mb_dealloc_aligned(kcur, map->key_size, map->key_align); }
-            if (kswap_heap) { mb_dealloc_aligned(kswap, map->key_size, map->key_align); }
-            if (vcur != NULL) { mb_dealloc_aligned(vcur, map->val_size, map->val_align); }
-            if (vswap != NULL) { mb_dealloc_aligned(vswap, map->val_size, map->val_align); }
-            return false;
-        }
-        vcur_heap = true;
-        vswap_heap = true;
+    if (kstride > 0u) {
+        memcpy(map->keys + hole * kstride, key, map->key_size);
     }
-
-    mb_copy_bytes(kcur, key, map->key_size);
-    if (map->val_size > 0u) {
+    if (vstride > 0u) {
         if (val != NULL) {
-            memcpy(vcur, val, map->val_size);
+            memcpy(map->vals + hole * vstride, val, map->val_size);
         } else {
-            memset(vcur, 0, map->val_size);
+            memset(map->vals + hole * vstride, 0, map->val_size);
         }
     }
 
-    for (;;) {
-        if (map->states[idx] == 0u) {
-            map->states[idx] = 1u;
-            map->hashes[idx] = cur_hash;
-            if (map->key_size > 0u) {
-                memcpy(map->keys + idx * kstride, kcur, map->key_size);
+    scratch = (hole + 1u) & mask;
+    while (idx != hole) {
+        size_t existing_psl = (idx - (size_t)map->hashes[idx]) & mask;
+        if (existing_psl < psl) {
+            uint64_t displaced = map->hashes[idx];
+            while (map->states[scratch] != 0u) {
+                scratch = (scratch + 1u) & mask;
             }
-            if (map->val_size > 0u) {
-                memcpy(map->vals + idx * vstride, vcur, map->val_size);
+            map->hashes[idx] = hash;
+            hash = displaced;
+            if (kstride > 0u) {
+                mb_swap_bytes(map->keys + idx * kstride, map->keys + hole * kstride,
+                              map->keys + scratch * kstride, map->key_size);
             }
-            map->len += 1u;
-            break;
-        } else {
-            size_t existing_home = (size_t)(map->hashes[idx] & (uint64_t)mask);
-            size_t existing_psl = (idx - existing_home) & mask;
-            if (existing_psl < cur_psl) {
-                uint64_t tmp_hash = map->hashes[idx];
-                map->hashes[idx] = cur_hash;
-                cur_hash = tmp_hash;
-                if (map->key_size > 0u) {
-                    mb_swap_bytes(map->keys + idx * kstride, kcur, kswap, map->key_size);
-                }
-                if (map->val_size > 0u) {
-                    mb_swap_bytes(map->vals + idx * vstride, vcur, vswap, map->val_size);
-                }
-                cur_psl = existing_psl;
+            if (vstride > 0u) {
+                mb_swap_bytes(map->vals + idx * vstride, map->vals + hole * vstride,
+                              map->vals + scratch * vstride, map->val_size);
             }
-            idx = (idx + 1u) & mask;
-            cur_psl += 1u;
+            psl = existing_psl;
         }
+        idx = (idx + 1u) & mask;
+        psl += 1u;
     }
-
-    if (kcur_heap) { mb_dealloc_aligned(kcur, map->key_size, map->key_align); }
-    if (kswap_heap) { mb_dealloc_aligned(kswap, map->key_size, map->key_align); }
-    if (vcur_heap) { mb_dealloc_aligned(vcur, map->val_size, map->val_align); }
-    if (vswap_heap) { mb_dealloc_aligned(vswap, map->val_size, map->val_align); }
-    return true;
+    map->hashes[hole] = hash;
+    map->states[hole] = 1u;
+    map->len += 1u;
 }
 
-static bool mb_hashmap_rehash(MbHashMap *map, size_t new_cap) {
+static bool mb_hashmap_rehash(MbHashMap *map, size_t new_cap,
+                              const uint64_t *pending_hash, const void *key, const void *val) {
     MbHashMap next;
     size_t kstride;
     size_t vstride;
@@ -1811,14 +1683,12 @@ static bool mb_hashmap_rehash(MbHashMap *map, size_t new_cap) {
         if (map->states[i] != 0u) {
             const void *kptr = (kstride > 0u) ? (const void *)(map->keys + i * kstride) : NULL;
             const void *vptr = (vstride > 0u) ? (const void *)(map->vals + i * vstride) : NULL;
-            if (!mb_hashmap_insert_fresh(&next, map->hashes[i], kptr, vptr)) {
-                mb_dealloc_aligned(next.states, new_cap, 1u);
-                mb_dealloc_aligned(next.hashes, new_cap * sizeof(uint64_t), sizeof(uint64_t));
-                if (next.keys != NULL) { mb_dealloc_aligned(next.keys, new_cap * kstride, map->key_align); }
-                if (next.vals != NULL) { mb_dealloc_aligned(next.vals, new_cap * vstride, map->val_align); }
-                return false;
-            }
+            mb_hashmap_insert_fresh(&next, map->hashes[i], kptr, vptr);
         }
+    }
+    /* key or val may point into the old table. */
+    if (pending_hash != NULL) {
+        mb_hashmap_insert_fresh(&next, *pending_hash, key, val);
     }
 
     if (map->cap > 0u) {
@@ -1905,7 +1775,28 @@ bool mb_hashmap_reserve(MbHashMap *map, size_t additional) {
         }
         new_cap *= 2u;
     }
-    return mb_hashmap_rehash(map, new_cap);
+    return mb_hashmap_rehash(map, new_cap, NULL, NULL, NULL);
+}
+
+static bool mb_map_replace_value(void *slot, const void *val, void *old, size_t size) {
+    uint8_t local[256];
+    void *heap = NULL;
+    if (old != NULL) {
+        uintptr_t a = (uintptr_t)val;
+        uintptr_t b = (uintptr_t)old;
+        if (val != NULL && (a < b ? b - a : a - b) < size) {
+            if (size > sizeof(local)) {
+                heap = malloc(size);
+                if (heap == NULL) return false;
+            }
+            val = memcpy(heap != NULL ? heap : local, val, size);
+        }
+        memmove(old, slot, size);
+    }
+    if (val != NULL) memmove(slot, val, size);
+    else memset(slot, 0, size);
+    free(heap);
+    return true;
 }
 
 bool mb_hashmap_insert(MbHashMap *map,
@@ -1924,18 +1815,15 @@ bool mb_hashmap_insert(MbHashMap *map,
         return false;
     }
 
+    if (map->cap == 0u && !mb_hashmap_reserve(map, 1u)) {
+        return false;
+    }
     hash = mb_hashmap_hash_key(map, key);
     if (mb_hashmap_find_slot(map, key, hash, &slot)) {
         vstride = mb_hashmap_val_stride(map);
-        if (map->val_size > 0u) {
-            if (out_old_val != NULL) {
-                memcpy(out_old_val, map->vals + slot * vstride, map->val_size);
-            }
-            if (val != NULL) {
-                memcpy(map->vals + slot * vstride, val, map->val_size);
-            } else {
-                memset(map->vals + slot * vstride, 0, map->val_size);
-            }
+        if (map->val_size > 0u &&
+            !mb_map_replace_value(map->vals + slot * vstride, val, out_old_val, map->val_size)) {
+            return false;
         }
         if (out_replaced != NULL) {
             *out_replaced = true;
@@ -1943,23 +1831,20 @@ bool mb_hashmap_insert(MbHashMap *map,
         return true;
     }
 
-    if (map->cap == 0u || map->len >= (map->cap / 4u) * 3u) {
-        size_t next_cap = (map->cap == 0u) ? 16u : (map->cap * 2u);
+    if (map->len >= (map->cap / 4u) * 3u) {
         if (map->cap > SIZE_MAX / 2u) {
             return false;
         }
-        if (!mb_hashmap_rehash(map, next_cap)) {
-            return false;
-        }
+        return mb_hashmap_rehash(map, map->cap * 2u, &hash, key, val);
     }
-
-    return mb_hashmap_insert_fresh(map, hash, key, val);
+    mb_hashmap_insert_fresh(map, hash, key, val);
+    return true;
 }
 
 void *mb_hashmap_get(const MbHashMap *map, const void *key) {
     uint64_t hash;
     size_t slot = 0u;
-    if (map == NULL || (map->key_size > 0u && key == NULL)) {
+    if (map == NULL || map->len == 0u || (map->key_size > 0u && key == NULL)) {
         return NULL;
     }
     hash = mb_hashmap_hash_key(map, key);
@@ -1985,7 +1870,7 @@ bool mb_hashmap_remove(MbHashMap *map, const void *key, void *out_val) {
     size_t vstride;
     size_t next;
 
-    if (map == NULL || (map->key_size > 0u && key == NULL)) {
+    if (map == NULL || map->len == 0u || (map->key_size > 0u && key == NULL)) {
         return false;
     }
     hash = mb_hashmap_hash_key(map, key);
@@ -1998,7 +1883,7 @@ bool mb_hashmap_remove(MbHashMap *map, const void *key, void *out_val) {
     vstride = mb_hashmap_val_stride(map);
 
     if (out_val != NULL && map->val_size > 0u) {
-        memcpy(out_val, map->vals + idx * vstride, map->val_size);
+        memmove(out_val, map->vals + idx * vstride, map->val_size);
     }
 
     /* Backward-shift deletion preserves Robin-Hood invariant with zero tombstones. */
@@ -2115,13 +2000,13 @@ bool mb_hashmap_iter_next(MbHashMapIter *it, const void **out_key, void **out_va
 static size_t mb_btree_key_stride(const MbBTreeMap *map) {
     bool ok = false;
     size_t s = mb_std_align_up(map->key_size, map->key_align, &ok);
-    return ok ? s : map->key_size;
+    return ok ? s : SIZE_MAX;
 }
 
 static size_t mb_btree_val_stride(const MbBTreeMap *map) {
     bool ok = false;
     size_t s = mb_std_align_up(map->val_size, map->val_align, &ok);
-    return ok ? s : map->val_size;
+    return ok ? s : SIZE_MAX;
 }
 
 static int mb_btree_cmp(const MbBTreeMap *map, const void *a, const void *b) {
@@ -2135,11 +2020,11 @@ static int mb_btree_cmp(const MbBTreeMap *map, const void *a, const void *b) {
 }
 
 static uint8_t *mb_btree_key_at(const MbBTreeMap *map, const MbBTreeNode *node, size_t idx) {
-    return node->keys + idx * mb_btree_key_stride(map);
+    return node->keys != NULL ? node->keys + idx * mb_btree_key_stride(map) : NULL;
 }
 
 static uint8_t *mb_btree_val_at(const MbBTreeMap *map, const MbBTreeNode *node, size_t idx) {
-    return node->vals + idx * mb_btree_val_stride(map);
+    return node->vals != NULL ? node->vals + idx * mb_btree_val_stride(map) : NULL;
 }
 
 static MbBTreeNode *mb_btree_node_new(const MbBTreeMap *map, bool is_leaf) {
@@ -2147,6 +2032,9 @@ static MbBTreeNode *mb_btree_node_new(const MbBTreeMap *map, bool is_leaf) {
     size_t kstride = mb_btree_key_stride(map);
     size_t vstride = mb_btree_val_stride(map);
 
+    if (kstride > SIZE_MAX / MB_BTREE_MAX_KEYS || vstride > SIZE_MAX / MB_BTREE_MAX_KEYS) {
+        return NULL;
+    }
     node = (MbBTreeNode *)mb_alloc_zeroed(sizeof(MbBTreeNode), sizeof(void *));
     if (node == NULL) {
         return NULL;
@@ -2240,7 +2128,26 @@ static size_t mb_btree_search_node(const MbBTreeMap *map,
     return lo;
 }
 
-static bool mb_btree_split_child(const MbBTreeMap *map, MbBTreeNode *parent, size_t child_idx) {
+/* Keep borrowed iterator inputs pointing at their original bytes across
+ * a slot move. Compare integer addresses because the input can be external. */
+static const void *mb_btree_relocate(const MbBTreeMap *map, const void *input,
+                                     const MbBTreeNode *from, size_t start,
+                                     const MbBTreeNode *to, size_t dest) {
+    size_t ks = mb_btree_key_stride(map);
+    size_t vs = mb_btree_val_stride(map);
+    uintptr_t k = (uintptr_t)input - (uintptr_t)from->keys;
+    uintptr_t v = (uintptr_t)input - (uintptr_t)from->vals;
+    if (k >= start * ks && k < from->num_keys * ks) {
+        return to->keys + dest * ks + (k - start * ks);
+    }
+    if (v >= start * vs && v < from->num_keys * vs) {
+        return to->vals + dest * vs + (v - start * vs);
+    }
+    return input;
+}
+
+static bool mb_btree_split_child(const MbBTreeMap *map, MbBTreeNode *parent, size_t child_idx,
+                                 const void **key, const void **val) {
     MbBTreeNode *full = parent->children[child_idx];
     MbBTreeNode *right = mb_btree_node_new(map, full->is_leaf);
     size_t kstride = mb_btree_key_stride(map);
@@ -2251,6 +2158,12 @@ static bool mb_btree_split_child(const MbBTreeMap *map, MbBTreeNode *parent, siz
         return false;
     }
 
+    /* Move references to the upper half first, leaving just the median
+     * to follow into the parent. */
+    *key = mb_btree_relocate(map, *key, full, MB_BTREE_B, right, 0u);
+    *val = mb_btree_relocate(map, *val, full, MB_BTREE_B, right, 0u);
+    *key = mb_btree_relocate(map, *key, full, MB_BTREE_MIN_KEYS, parent, child_idx);
+    *val = mb_btree_relocate(map, *val, full, MB_BTREE_MIN_KEYS, parent, child_idx);
     right->num_keys = MB_BTREE_MIN_KEYS;
     for (j = 0u; j < MB_BTREE_MIN_KEYS; ++j) {
         if (map->key_size > 0u) {
@@ -2314,6 +2227,10 @@ static bool mb_btree_insert_nonfull(const MbBTreeMap *map,
     bool found = false;
     size_t idx = mb_btree_search_node(map, node, key, &found);
 
+    if (node->is_leaf || node->children[idx]->num_keys == MB_BTREE_MAX_KEYS) {
+        key = mb_btree_relocate(map, key, node, idx, node, idx + 1u);
+        val = mb_btree_relocate(map, val, node, idx, node, idx + 1u);
+    }
     if (node->is_leaf) {
         size_t move_count = node->num_keys - idx;
         if (move_count > 0u) {
@@ -2329,11 +2246,11 @@ static bool mb_btree_insert_nonfull(const MbBTreeMap *map,
             }
         }
         if (map->key_size > 0u) {
-            memcpy(node->keys + idx * kstride, key, map->key_size);
+            memmove(node->keys + idx * kstride, key, map->key_size);
         }
         if (map->val_size > 0u) {
             if (val != NULL) {
-                memcpy(node->vals + idx * vstride, val, map->val_size);
+                memmove(node->vals + idx * vstride, val, map->val_size);
             } else {
                 memset(node->vals + idx * vstride, 0, map->val_size);
             }
@@ -2343,7 +2260,7 @@ static bool mb_btree_insert_nonfull(const MbBTreeMap *map,
     }
 
     if (node->children[idx]->num_keys == MB_BTREE_MAX_KEYS) {
-        if (!mb_btree_split_child(map, node, idx)) {
+        if (!mb_btree_split_child(map, node, idx, &key, &val)) {
             return false;
         }
         if (mb_btree_cmp(map, key, mb_btree_key_at(map, node, idx)) > 0) {
@@ -2527,7 +2444,7 @@ static bool mb_btree_delete_node(const MbBTreeMap *map,
         if (node->is_leaf) {
             size_t tail = node->num_keys - idx - 1u;
             if (out_val != NULL && map->val_size > 0u) {
-                memcpy(out_val, node->vals + idx * vstride, map->val_size);
+                memmove(out_val, node->vals + idx * vstride, map->val_size);
             }
             if (tail > 0u) {
                 if (kstride > 0u) {
@@ -2547,69 +2464,24 @@ static bool mb_btree_delete_node(const MbBTreeMap *map,
 
         /* Internal node hit: save removed value once before replacing with pred/succ. */
         if (out_val != NULL && map->val_size > 0u) {
-            memcpy(out_val, node->vals + idx * vstride, map->val_size);
+            memmove(out_val, node->vals + idx * vstride, map->val_size);
         }
 
-        if (node->children[idx]->num_keys >= MB_BTREE_B) {
-            MbBTreeNode *cur = node->children[idx];
-            uint8_t kbuf_stack[256];
-            uint8_t *kbuf = kbuf_stack;
-            bool kbuf_heap = false;
-            size_t pred_idx;
-
+        if (node->children[idx]->num_keys >= MB_BTREE_B ||
+            node->children[idx + 1u]->num_keys >= MB_BTREE_B) {
+            bool pred = node->children[idx]->num_keys >= MB_BTREE_B;
+            MbBTreeNode *child = node->children[pred ? idx : idx + 1u];
+            MbBTreeNode *cur = child;
+            uint8_t *replacement = mb_btree_key_at(map, node, idx);
+            size_t src;
             while (!cur->is_leaf) {
-                cur = cur->children[cur->num_keys];
+                cur = cur->children[pred ? cur->num_keys : 0u];
             }
-            pred_idx = cur->num_keys - 1u;
-            if (map->key_size > sizeof(kbuf_stack)) {
-                kbuf = (uint8_t *)mb_alloc_aligned(map->key_size, map->key_align);
-                if (kbuf == NULL) {
-                    mb_std_panic("OOM during MbBTreeMap predecessor delete", __FILE__, (uint32_t)__LINE__);
-                }
-                kbuf_heap = true;
-            }
-            mb_copy_bytes(kbuf, cur->keys + pred_idx * kstride, map->key_size);
-            if (map->key_size > 0u) {
-                memcpy(node->keys + idx * kstride, kbuf, map->key_size);
-            }
-            if (map->val_size > 0u) {
-                memcpy(node->vals + idx * vstride, cur->vals + pred_idx * vstride, map->val_size);
-            }
-            (void)mb_btree_delete_node(map, node->children[idx], kbuf, NULL);
-            if (kbuf_heap) {
-                mb_dealloc_aligned(kbuf, map->key_size, map->key_align);
-            }
-            return true;
-        }
-
-        if (node->children[idx + 1u]->num_keys >= MB_BTREE_B) {
-            MbBTreeNode *cur = node->children[idx + 1u];
-            uint8_t kbuf_stack[256];
-            uint8_t *kbuf = kbuf_stack;
-            bool kbuf_heap = false;
-
-            while (!cur->is_leaf) {
-                cur = cur->children[0];
-            }
-            if (map->key_size > sizeof(kbuf_stack)) {
-                kbuf = (uint8_t *)mb_alloc_aligned(map->key_size, map->key_align);
-                if (kbuf == NULL) {
-                    mb_std_panic("OOM during MbBTreeMap successor delete", __FILE__, (uint32_t)__LINE__);
-                }
-                kbuf_heap = true;
-            }
-            mb_copy_bytes(kbuf, cur->keys, map->key_size);
-            if (map->key_size > 0u) {
-                memcpy(node->keys + idx * kstride, kbuf, map->key_size);
-            }
-            if (map->val_size > 0u) {
-                memcpy(node->vals + idx * vstride, cur->vals, map->val_size);
-            }
-            (void)mb_btree_delete_node(map, node->children[idx + 1u], kbuf, NULL);
-            if (kbuf_heap) {
-                mb_dealloc_aligned(kbuf, map->key_size, map->key_align);
-            }
-            return true;
+            src = pred ? cur->num_keys - 1u : 0u;
+            mb_copy_bytes(replacement, mb_btree_key_at(map, cur, src), map->key_size);
+            mb_copy_bytes(mb_btree_val_at(map, node, idx), mb_btree_val_at(map, cur, src), map->val_size);
+            /* Descendant rotations cannot move this aligned parent slot. */
+            return mb_btree_delete_node(map, child, replacement, NULL);
         }
 
         /* Both children have MB_BTREE_MIN_KEYS: merge and delete recursively. */
@@ -2628,12 +2500,10 @@ static bool mb_btree_delete_node(const MbBTreeMap *map,
         } else if (idx < node->num_keys && node->children[idx + 1u]->num_keys >= MB_BTREE_B) {
             mb_btree_borrow_from_next(map, node, idx);
         } else {
-            if (idx < node->num_keys) {
-                mb_btree_merge_children(map, node, idx);
-            } else {
-                mb_btree_merge_children(map, node, idx - 1u);
+            if (idx == node->num_keys) {
                 idx -= 1u;
             }
+            mb_btree_merge_children(map, node, idx);
         }
     }
     return mb_btree_delete_node(map, node->children[idx], key, out_val);
@@ -2702,15 +2572,9 @@ bool mb_btreemap_insert(MbBTreeMap *map,
 
     existing = mb_btreemap_get(map, key);
     if (existing != NULL) {
-        if (map->val_size > 0u) {
-            if (out_old_val != NULL) {
-                memcpy(out_old_val, existing, map->val_size);
-            }
-            if (val != NULL) {
-                memcpy(existing, val, map->val_size);
-            } else {
-                memset(existing, 0, map->val_size);
-            }
+        if (map->val_size > 0u &&
+            !mb_map_replace_value(existing, val, out_old_val, map->val_size)) {
+            return false;
         }
         if (out_replaced != NULL) {
             *out_replaced = true;
@@ -2745,7 +2609,7 @@ bool mb_btreemap_insert(MbBTreeMap *map,
             return false;
         }
         new_root->children[0] = map->root;
-        if (!mb_btree_split_child(map, new_root, 0u)) {
+        if (!mb_btree_split_child(map, new_root, 0u, &key, &val)) {
             mb_btree_node_free_shallow(map, new_root);
             return false;
         }
@@ -2760,11 +2624,24 @@ bool mb_btreemap_insert(MbBTreeMap *map,
 }
 
 bool mb_btreemap_remove(MbBTreeMap *map, const void *key, void *out_val) {
+    uint8_t local[256u + 255u];
+    void *heap = NULL;
     bool removed;
     if (map == NULL || map->root == NULL || (map->key_size > 0u && key == NULL)) {
         return false;
     }
+    /* Borrowed keys and values can move during descent. Preserve comparator alignment. */
+    if (map->key_size > 0u) {
+        if (map->key_size <= 256u && map->key_align <= 256u) {
+            key = memcpy(local + mb_align_offset(local, map->key_align), key, map->key_size);
+        } else {
+            heap = mb_alloc_aligned(map->key_size, map->key_align);
+            if (heap == NULL) return false;
+            key = memcpy(heap, key, map->key_size);
+        }
+    }
     removed = mb_btree_delete_node(map, map->root, key, out_val);
+    if (heap != NULL) mb_dealloc_aligned(heap, map->key_size, map->key_align);
     /* Always shrink an emptied root (even if a top-down merge happened on a miss). */
     if (map->root->num_keys == 0u) {
         MbBTreeNode *old_root = map->root;
@@ -2902,6 +2779,9 @@ void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(
     }
 #if MB_STD_PARALLEL
     pthread_attr_t attr;
+    if (count - 1u > SIZE_MAX / sizeof(MbStdWorker)) {
+        mb_std_panic("worker allocation overflow", __FILE__, __LINE__);
+    }
     MbStdWorker *workers = calloc(count - 1u, sizeof(*workers));
     if (workers == NULL) mb_std_panic("worker allocation failed", __FILE__, __LINE__);
     mb_std_check_thread(pthread_attr_init(&attr), "pthread_attr_init");
@@ -2925,6 +2805,152 @@ void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(
 #endif
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+uint8_t *mb_std_jit_map(size_t len, bool code) {
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    int prot = PROT_READ | PROT_WRITE;
+    void *p;
+    if (len == 0u || len > (size_t)PTRDIFF_MAX) {
+        errno = EINVAL;
+        return NULL;
+    }
+#if defined(__APPLE__)
+    if (code) {
+        flags |= MAP_JIT;
+        prot |= PROT_EXEC;
+    }
+#else
+    (void)code;
+#endif
+    do {
+        p = mmap(NULL, len, prot, flags, -1, (off_t)0);
+    } while (p == MAP_FAILED && errno == EINTR);
+    if (p == MAP_FAILED) return NULL;
+    /* The guest reserves zero for failure and stores base + len. */
+    if (p == NULL || len > UINTPTR_MAX - (uintptr_t)p) {
+        if (mb_std_jit_unmap((uint8_t *)p, len) == 0) errno = ENOMEM;
+        return NULL;
+    }
+    return (uint8_t *)p;
+}
+
+int32_t mb_std_jit_unmap(uint8_t *p, size_t len) {
+    int rc;
+    do {
+        rc = munmap(p, len);
+    } while (rc != 0 && errno == EINTR);
+    return rc;
+}
+
+void mb_std_jit_begin(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(0);
+#endif
+}
+
+int32_t mb_std_jit_publish(uint8_t *p, size_t len) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(1);
+#endif
+    if (len == 0u) return 0;
+    if (p == NULL || len > (size_t)PTRDIFF_MAX || len > UINTPTR_MAX - (uintptr_t)p) {
+        errno = EINVAL;
+        return -1;
+    }
+#if defined(__APPLE__) && defined(__aarch64__)
+    sys_icache_invalidate(p, len);
+    return 0;
+#elif defined(__APPLE__)
+    return 0;
+#else
+    int rc;
+#if defined(__aarch64__)
+    __builtin___clear_cache((char *)p, (char *)p + len);
+#endif
+    do {
+        rc = mprotect(p, len, PROT_READ | PROT_EXEC);
+    } while (rc != 0 && errno == EINTR);
+    return rc;
+#endif
+}
+
+uint8_t *mb_std_dlsym(const uint8_t *name) {
+    if (name == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return (uint8_t *)dlsym(RTLD_DEFAULT, (const char *)name);
+}
+
+/* The generated C prelude's Mutex stores only its payload. Serialize the
+ * single host resolver even when invoked from guest-created threads. */
+#if MB_STD_PARALLEL
+static pthread_mutex_t mb_std_jit_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+void mb_std_jit_lock(void) {
+#if MB_STD_PARALLEL
+    mb_std_check_thread(pthread_mutex_lock(&mb_std_jit_mutex), "pthread_mutex_lock");
+#else
+    mb_std_panic("JIT requires -DMBLAZE_PTHREADS -pthread and hardware atomics", __FILE__, __LINE__);
+#endif
+}
+
+void mb_std_jit_unlock(void) {
+#if MB_STD_PARALLEL
+    mb_std_check_thread(pthread_mutex_unlock(&mb_std_jit_mutex), "pthread_mutex_unlock");
+#else
+    mb_std_panic("JIT requires -DMBLAZE_PTHREADS -pthread and hardware atomics", __FILE__, __LINE__);
+#endif
+}
+
+int32_t mb_std_jit_key(size_t *key, size_t ender) {
+#if MB_STD_PARALLEL
+    pthread_key_t native;
+    void (*destructor)(void *) = NULL;
+    int rc;
+    if (key == NULL) return EINVAL;
+    if (sizeof(native) > sizeof(*key)) return ENOTSUP;
+    if (ender != 0u) {
+        /* The host JIT passes the native callback representation in a usize. */
+        if (sizeof(destructor) != sizeof(ender)) return ENOTSUP;
+        memcpy(&destructor, &ender, sizeof(destructor));
+    }
+    rc = pthread_key_create(&native, destructor);
+    if (rc == 0) *key = (size_t)native;
+    return rc;
+#else
+    (void)key;
+    (void)ender;
+    return ENOTSUP;
+#endif
+}
+
+int32_t mb_std_jit_delete(size_t key) {
+#if MB_STD_PARALLEL
+    if ((size_t)(pthread_key_t)key != key) return EINVAL;
+    return pthread_key_delete((pthread_key_t)key);
+#else
+    (void)key;
+    return ENOTSUP;
+#endif
+}
+
+#if defined(__linux__)
+size_t mb_std_jit_page_size(void) {
+    long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? (size_t)n : 0;
+}
+
+/* A single executable TLS slot for the thread's guest storage pointer.
+ * Its signed offset is represented modulo the native address width. */
+size_t mb_std_jit_root(void) {
+    static __thread void *root;
+    return (uintptr_t)&root - (uintptr_t)__builtin_thread_pointer();
+}
+#endif
+#endif
+
 void mb_std_init_args(int argc, const char *const *argv) {
     mb_os_args_init(argc, argv);
 }
@@ -2944,16 +2970,16 @@ bool mb_std_fs_read_to_vec(const char *path, uint8_t **out_buf, size_t *out_len)
     if (out_buf != NULL) { *out_buf = NULL; }
     if (out_len != NULL) { *out_len = 0u; }
     if (path == NULL || out_buf == NULL || out_len == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_INVALID;
+        mb_std_os_err = MB_OS_ERR_INVALID;
         return false;
     }
 
     buf = mb_os_buf_empty();
     if (!mb_os_read_file(path, &buf, &err)) {
-        mb_std_state.last_os_err = err;
+        mb_std_os_err = err;
         return false;
     }
-    mb_std_state.last_os_err = MB_OS_OK;
+    mb_std_os_err = MB_OS_OK;
     *out_buf = buf.data;
     *out_len = buf.len;
     return true;
@@ -2968,40 +2994,43 @@ void mb_std_fs_free_buf(uint8_t *buf) {
 bool mb_std_fs_write_all(const char *path, const void *data, size_t len) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_write_file(path, data, len, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_fs_create_dir_all(const char *path) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_mkdir_all(path, 0755u, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_fs_exists(const char *path) {
-    return mb_os_exists(path);
+    MbOsStat st;
+    return mb_os_stat(path, &st, &mb_std_os_err) && st.exists;
 }
 
 bool mb_std_fs_is_dir(const char *path) {
-    return mb_os_is_dir(path);
+    MbOsStat st;
+    return mb_os_stat(path, &st, &mb_std_os_err) && st.kind == MB_OS_FILE_DIR;
 }
 
 bool mb_std_fs_is_file(const char *path) {
-    return mb_os_is_file(path);
+    MbOsStat st;
+    return mb_os_stat(path, &st, &mb_std_os_err) && st.kind == MB_OS_FILE_REGULAR;
 }
 
 bool mb_std_fs_remove_file(const char *path) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_remove_file(path, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_fs_remove_dir(const char *path) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_rmdir(path, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
@@ -3010,15 +3039,16 @@ static bool mb_dir_entries_push(MbDirEntries *list, const char *name, bool is_di
     char *copy;
 
     if (list->len == list->cap) {
-        size_t new_cap = (list->cap == 0u) ? 16u : (list->cap * 2u);
+        size_t new_cap;
         MbDirEntry *grown;
-        if (list->cap > SIZE_MAX / 2u || new_cap > SIZE_MAX / sizeof(MbDirEntry)) {
-            mb_std_state.last_os_err = MB_OS_ERR_NO_MEM;
+        if (list->cap > SIZE_MAX / sizeof(MbDirEntry) / 2u) {
+            mb_std_os_err = MB_OS_ERR_NO_MEM;
             return false;
         }
+        new_cap = (list->cap == 0u) ? 16u : (list->cap * 2u);
         grown = (MbDirEntry *)realloc(list->entries, new_cap * sizeof(MbDirEntry));
         if (grown == NULL) {
-            mb_std_state.last_os_err = MB_OS_ERR_NO_MEM;
+            mb_std_os_err = MB_OS_ERR_NO_MEM;
             return false;
         }
         list->entries = grown;
@@ -3028,7 +3058,7 @@ static bool mb_dir_entries_push(MbDirEntries *list, const char *name, bool is_di
     name_len = strlen(name);
     copy = (char *)malloc(name_len + 1u);
     if (copy == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_NO_MEM;
+        mb_std_os_err = MB_OS_ERR_NO_MEM;
         return false;
     }
     memcpy(copy, name, name_len + 1u);
@@ -3060,6 +3090,41 @@ void mb_std_dir_entries_free(MbDirEntries *entries) {
     entries->cap = 0u;
 }
 
+#if MBLAZE_OS_POSIX
+/* Listing needs only names. Deletion requires a proven kind for every
+ * entry. The caller owns the stream and even a partially filled list. */
+static bool mb_std_collect_entries(DIR *dir, MbDirEntries *list, bool strict) {
+    for (;;) {
+        struct dirent *de;
+        struct stat st;
+        int rc;
+        do {
+            errno = 0;
+            de = readdir(dir);
+        } while (de == NULL && errno == EINTR);
+        if (de == NULL) {
+            mb_std_os_err = mb_os_errno_to_err(errno);
+            return mb_std_os_err == MB_OS_OK;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        do {
+            rc = fstatat(dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
+            if (strict) {
+                mb_std_os_err = mb_os_errno_to_err(errno);
+                return false;
+            }
+            if (errno == ENOENT) continue;
+        }
+        /* is_dir is true only for a confirmed directory. */
+        if (!mb_dir_entries_push(list, de->d_name, rc == 0 && S_ISDIR(st.st_mode))) {
+            return false;
+        }
+    }
+}
+#endif
+
 bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
     MbDirEntries list;
     list.entries = NULL;
@@ -3070,71 +3135,62 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
         *out_entries = list;
     }
     if (path == NULL || path[0] == '\0' || out_entries == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_INVALID;
+        mb_std_os_err = MB_OS_ERR_INVALID;
         return false;
     }
 
 #if MBLAZE_OS_POSIX
     {
         DIR *dir;
-        struct dirent *de;
-
-        errno = 0;
-        dir = opendir(path);
+        do {
+            dir = opendir(path);
+        } while (dir == NULL && errno == EINTR);
         if (dir == NULL) {
-            mb_std_state.last_os_err = mb_os_errno_to_err(errno);
+            mb_std_os_err = mb_os_errno_to_err(errno);
             return false;
         }
 
-        for (;;) {
-            MbString child_path;
-            bool is_d;
-
-            errno = 0;
-            de = readdir(dir);
-            if (de == NULL) {
-                if (errno != 0) {
-                    mb_std_state.last_os_err = mb_os_errno_to_err(errno);
-                    (void)closedir(dir);
-                    mb_std_dir_entries_free(&list);
-                    return false;
-                }
-                break;
-            }
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-                continue;
-            }
-            child_path = mb_std_path_join(path, de->d_name);
-            is_d = mb_os_is_dir(mb_string_as_cstr(&child_path));
-            mb_string_free(&child_path);
-
-            if (!mb_dir_entries_push(&list, de->d_name, is_d)) {
-                (void)closedir(dir);
-                mb_std_dir_entries_free(&list);
-                return false;
-            }
+        if (!mb_std_collect_entries(dir, &list, false)) {
+            (void)closedir(dir);
+            mb_std_dir_entries_free(&list);
+            return false;
         }
-        (void)closedir(dir);
+        if (closedir(dir) != 0) {
+            mb_std_os_err = mb_os_errno_to_err(errno);
+            mb_std_dir_entries_free(&list);
+            return false;
+        }
     }
 #elif MBLAZE_OS_WINDOWS
     {
         MbString pattern = mb_std_path_join(path, "*");
         WIN32_FIND_DATAA fd;
+        if (pattern.ptr == NULL) return false;
         HANDLE h = FindFirstFileA(mb_string_as_cstr(&pattern), &fd);
+        DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
         mb_string_free(&pattern);
         if (h == INVALID_HANDLE_VALUE) {
-            DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND) {
-                mb_std_state.last_os_err = MB_OS_OK;
+                DWORD attrs = GetFileAttributesA(path);
+                if (attrs == INVALID_FILE_ATTRIBUTES) {
+                    mb_std_os_err = mb_os_winerr_to_err(GetLastError());
+                    return false;
+                }
+                if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+                    mb_std_os_err = MB_OS_ERR_NOT_DIR;
+                    return false;
+                }
+                mb_std_os_err = MB_OS_OK;
                 *out_entries = list;
                 return true;
             }
-            mb_std_state.last_os_err = mb_os_winerr_to_err(err);
+            mb_std_os_err = mb_os_winerr_to_err(err);
             return false;
         }
         do {
             if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0) {
-                bool is_d = (fd.dwFileAttributes & (DWORD)FILE_ATTRIBUTE_DIRECTORY) != (DWORD)0;
+                bool is_d = (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
+                             FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
                 if (!mb_dir_entries_push(&list, fd.cFileName, is_d)) {
                     (void)FindClose(h);
                     mb_std_dir_entries_free(&list);
@@ -3142,10 +3198,20 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
                 }
             }
         } while (FindNextFileA(h, &fd) != 0);
-        (void)FindClose(h);
+        err = GetLastError();
+        if (!FindClose(h) && err == ERROR_NO_MORE_FILES) {
+            mb_std_os_err = mb_os_winerr_to_err(GetLastError());
+            mb_std_dir_entries_free(&list);
+            return false;
+        }
+        if (err != ERROR_NO_MORE_FILES) {
+            mb_std_dir_entries_free(&list);
+            mb_std_os_err = mb_os_winerr_to_err(err);
+            return false;
+        }
     }
 #else
-    mb_std_state.last_os_err = MB_OS_ERR_UNSUPPORTED;
+    mb_std_os_err = MB_OS_ERR_UNSUPPORTED;
     return false;
 #endif
 
@@ -3153,45 +3219,235 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
     if (list.len > 1u) {
         qsort(list.entries, list.len, sizeof(MbDirEntry), mb_dir_entry_cmp);
     }
-    mb_std_state.last_os_err = MB_OS_OK;
+    mb_std_os_err = MB_OS_OK;
     *out_entries = list;
     return true;
 }
 
-bool mb_std_fs_remove_dir_all(const char *path) {
+#if MBLAZE_OS_POSIX
+/* Only the current directory and its immediate neighbour are open during
+ * each step. Keep names and identities on the heap, not the C stack. */
+typedef struct MbRemoveFrame {
+    struct MbRemoveFrame *parent;
+    const char *name; /* Owned by the parent's entries, or by the caller. */
+    struct stat identity;
+    MbDirEntries entries;
+    size_t next;
+} MbRemoveFrame;
+
+static bool mb_std_remove_step(DIR **current, const char *name, struct stat *identity) {
+    int base = *current == NULL ? AT_FDCWD : dirfd(*current);
+    int fd;
+    DIR *next;
+    do {
+        fd = openat(base, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        mb_std_os_err = mb_os_errno_to_err(errno);
+        return false;
+    }
+    if (fstat(fd, identity) != 0 || (next = fdopendir(fd)) == NULL) {
+        mb_std_os_err = mb_os_errno_to_err(errno);
+        (void)close(fd);
+        return false;
+    }
+    if (*current != NULL && closedir(*current) != 0) {
+        mb_std_os_err = mb_os_errno_to_err(errno);
+        *current = NULL;
+        (void)closedir(next);
+        return false;
+    }
+    *current = next;
+    return true;
+}
+
+static bool mb_std_remove_tree(const char *name) {
+    MbRemoveFrame *frame = NULL;
+    DIR *dir = NULL;
+    for (;;) {
+        if (name != NULL) {
+            MbRemoveFrame *child = (MbRemoveFrame *)malloc(sizeof(*child));
+            if (child == NULL) {
+                mb_std_os_err = MB_OS_ERR_NO_MEM;
+                break;
+            }
+            child->parent = frame;
+            child->name = name;
+            child->entries = (MbDirEntries){NULL, 0u, 0u};
+            child->next = 0u;
+            frame = child;
+            if (!mb_std_remove_step(&dir, name, &frame->identity) ||
+                !mb_std_collect_entries(dir, &frame->entries, true)) break;
+            name = NULL;
+        }
+        if (frame->next < frame->entries.len) {
+            const MbDirEntry *entry = &frame->entries.entries[frame->next++];
+            if (entry->is_dir) {
+                name = entry->name;
+            } else if (unlinkat(dirfd(dir), entry->name, 0) != 0) {
+                mb_std_os_err = mb_os_errno_to_err(errno);
+                break;
+            }
+        } else {
+            MbRemoveFrame *parent = frame->parent;
+            struct stat st;
+            int base = AT_FDCWD;
+            /* Never resume in a different parent after a concurrent move. */
+            if (parent != NULL) {
+                if (!mb_std_remove_step(&dir, "..", &st)) break;
+                if (st.st_dev != parent->identity.st_dev || st.st_ino != parent->identity.st_ino) {
+                    mb_std_os_err = MB_OS_ERR_IO;
+                    break;
+                }
+                base = dirfd(dir);
+            } else {
+                int rc = closedir(dir);
+                dir = NULL;
+                if (rc != 0) {
+                    mb_std_os_err = mb_os_errno_to_err(errno);
+                    break;
+                }
+            }
+            if (fstatat(base, frame->name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                mb_std_os_err = mb_os_errno_to_err(errno);
+                break;
+            }
+            if (st.st_dev != frame->identity.st_dev || st.st_ino != frame->identity.st_ino) {
+                mb_std_os_err = MB_OS_ERR_IO;
+                break;
+            }
+            if (unlinkat(base, frame->name, AT_REMOVEDIR) != 0) {
+                mb_std_os_err = mb_os_errno_to_err(errno);
+                break;
+            }
+            mb_std_dir_entries_free(&frame->entries);
+            free(frame);
+            frame = parent;
+            if (frame == NULL) {
+                mb_std_os_err = MB_OS_OK;
+                return true;
+            }
+        }
+    }
+    if (dir != NULL) (void)closedir(dir);
+    while (frame != NULL) {
+        MbRemoveFrame *parent = frame->parent;
+        mb_std_dir_entries_free(&frame->entries);
+        free(frame);
+        frame = parent;
+    }
+    return false;
+}
+#elif MBLAZE_OS_WINDOWS
+static bool mb_std_remove_windows(const char *path, bool require_directory) {
     MbDirEntries entries;
     size_t i;
-
-    if (path == NULL || path[0] == '\0') {
-        mb_std_state.last_os_err = MB_OS_ERR_INVALID;
+    BY_HANDLE_FILE_INFORMATION info;
+    /* Deny rename while walking the directory and inspect the entry itself. */
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        mb_std_os_err = mb_os_winerr_to_err(GetLastError());
         return false;
     }
-    if (!mb_std_fs_exists(path)) {
-        mb_std_state.last_os_err = MB_OS_ERR_NOT_FOUND;
+    if (!GetFileInformationByHandle(h, &info)) {
+        mb_std_os_err = mb_os_winerr_to_err(GetLastError());
+        (void)CloseHandle(h);
         return false;
     }
-    if (!mb_std_fs_is_dir(path)) {
-        return mb_std_fs_remove_file(path);
-    }
-    if (!mb_std_fs_read_dir(path, &entries)) {
+    if (require_directory && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        mb_std_os_err = MB_OS_ERR_NOT_DIR;
+        (void)CloseHandle(h);
         return false;
     }
-    for (i = 0u; i < entries.len; ++i) {
-        MbString child = mb_std_path_join(path, entries.entries[i].name);
-        bool ok;
-        if (entries.entries[i].is_dir) {
-            ok = mb_std_fs_remove_dir_all(mb_string_as_cstr(&child));
-        } else {
-            ok = mb_std_fs_remove_file(mb_string_as_cstr(&child));
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+        == FILE_ATTRIBUTE_DIRECTORY) {
+        if (!mb_std_fs_read_dir(path, &entries)) {
+            (void)CloseHandle(h);
+            return false;
         }
-        mb_string_free(&child);
-        if (!ok) {
-            mb_std_dir_entries_free(&entries);
+        for (i = 0u; i < entries.len; ++i) {
+            MbString child = mb_std_path_join(path, entries.entries[i].name);
+            bool ok = child.ptr != NULL && mb_std_remove_windows(child.ptr, false);
+            mb_string_free(&child);
+            if (!ok) {
+                mb_std_dir_entries_free(&entries);
+                (void)CloseHandle(h);
+                return false;
+            }
+        }
+        mb_std_dir_entries_free(&entries);
+    }
+    if (!CloseHandle(h)) {
+        mb_std_os_err = mb_os_winerr_to_err(GetLastError());
+        return false;
+    }
+    return (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u
+        ? mb_std_fs_remove_dir(path) : mb_std_fs_remove_file(path);
+}
+#endif
+
+bool mb_std_fs_remove_dir_all(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        mb_std_os_err = MB_OS_ERR_INVALID;
+        return false;
+    }
+#if MBLAZE_OS_POSIX || MBLAZE_OS_WINDOWS
+    size_t len = strlen(path);
+    size_t end = len;
+    size_t start;
+    MbString trimmed = mb_string_new();
+    bool ok;
+    /* A trailing slash forces POSIX lstat to follow a final symlink. */
+    while (end != 0u && (path[end - 1u] == '/' ||
+           (MBLAZE_OS_WINDOWS && path[end - 1u] == '\\'))) --end;
+    start = end;
+    while (start != 0u && path[start - 1u] != '/' &&
+           !(MBLAZE_OS_WINDOWS && path[start - 1u] == '\\')) --start;
+#if MBLAZE_OS_WINDOWS
+    if (start == 0u && end >= 2u && path[1] == ':') start = 2u;
+    /* Reject drive roots, UNC shares and device roots before enumeration. */
+    if (end >= 2u && mb_std_path_is_sep(path[0]) && mb_std_path_is_sep(path[1])) {
+        size_t server = 2u;
+        if (end >= 8u && strncmp(path, "\\\\?\\UNC\\", 8u) == 0) server = 8u;
+        while (server < end && !mb_std_path_is_sep(path[server])) ++server;
+        if (server == end || start <= server + 1u) {
+            mb_std_os_err = MB_OS_ERR_INVALID;
             return false;
         }
     }
-    mb_std_dir_entries_free(&entries);
-    return mb_std_fs_remove_dir(path);
+#endif
+    if (end == start || (MBLAZE_OS_WINDOWS && path[end - 1u] == ':') ||
+        (end - start == 1u && path[start] == '.') ||
+        (end - start == 2u && path[start] == '.' && path[start + 1u] == '.')) {
+        mb_std_os_err = MB_OS_ERR_INVALID;
+        return false;
+    }
+    if (end != len) {
+        if (!mb_string_push_str(&trimmed, path, end)) {
+            mb_std_os_err = MB_OS_ERR_NO_MEM;
+            return false;
+        }
+        path = trimmed.ptr;
+    }
+#if MBLAZE_OS_POSIX
+    MbOsStat st;
+    ok = mb_os_lstat(path, &st, &mb_std_os_err);
+    if (ok && end != len && st.kind != MB_OS_FILE_DIR && st.kind != MB_OS_FILE_SYMLINK) {
+        mb_std_os_err = MB_OS_ERR_NOT_DIR;
+        ok = false;
+    }
+    if (ok) ok = st.kind == MB_OS_FILE_DIR ? mb_std_remove_tree(path) : mb_std_fs_remove_file(path);
+#else
+    ok = mb_std_remove_windows(path, end != len);
+#endif
+    mb_string_free(&trimmed);
+    return ok;
+#else
+    mb_std_os_err = MB_OS_ERR_UNSUPPORTED;
+    return false;
+#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -3230,13 +3486,15 @@ MbString mb_std_path_join(const char *base, const char *child) {
     char sep = '/';
     bool has_fwd = false;
     bool has_back = false;
+    bool add_sep;
     size_t i;
 
-    if (child_len == 0u) {
-        return mb_string_from_cstr(base != NULL ? base : "");
-    }
-    if (base_len == 0u || mb_path_is_absolute(child, child_len)) {
-        return mb_string_from_cstr(child);
+    if (child_len == 0u || base_len == 0u || mb_path_is_absolute(child, child_len)) {
+        out = mb_string_from_cstr(child_len == 0u ? base : child);
+        if ((base_len != 0u || child_len != 0u) && out.ptr == NULL) {
+            mb_std_os_err = MB_OS_ERR_NO_MEM;
+        }
+        return out;
     }
 
     for (i = 0u; i < base_len; ++i) {
@@ -3247,12 +3505,22 @@ MbString mb_std_path_join(const char *base, const char *child) {
         sep = '\\';
     }
 
-    out = mb_string_with_capacity(base_len + child_len + 1u);
-    (void)mb_string_push_str(&out, base, base_len);
-    if (!mb_std_path_is_sep(base[base_len - 1u])) {
-        (void)mb_string_push_str(&out, &sep, 1u);
+    add_sep = !mb_std_path_is_sep(base[base_len - 1u]) &&
+              !(MBLAZE_OS_WINDOWS && base_len == 2u && mb_path_has_drive_prefix(base, base_len));
+    if (child_len >= SIZE_MAX - base_len ||
+        (add_sep && child_len == SIZE_MAX - base_len - 1u)) {
+        mb_std_os_err = MB_OS_ERR_RANGE;
+        return mb_string_new();
     }
-    (void)mb_string_push_str(&out, child, child_len);
+    out = mb_string_with_capacity(base_len + child_len + (add_sep ? 1u : 0u));
+    if (out.ptr == NULL) {
+        mb_std_os_err = MB_OS_ERR_NO_MEM;
+        return out;
+    }
+    memcpy(out.ptr, base, base_len);
+    if (add_sep) out.ptr[base_len++] = sep;
+    memcpy(out.ptr + base_len, child, child_len + 1u);
+    out.len = base_len + child_len;
     return out;
 }
 
@@ -3275,9 +3543,34 @@ bool mb_std_path_parent(const char *path, MbString *out_parent) {
     }
 
     if (mb_path_has_drive_prefix(path, len)) {
-        root_len = (len >= 3u && mb_std_path_is_sep(path[2])) ? 3u : 2u;
+        /* Recognize absolute Windows paths on all hosts, but C:foo is
+         * a single ordinary component on POSIX. */
+        if (len >= 3u && mb_std_path_is_sep(path[2])) root_len = 3u;
+#if MBLAZE_OS_WINDOWS
+        else root_len = 2u;
+#endif
     } else if (mb_std_path_is_sep(path[0])) {
         root_len = 1u;
+#if MBLAZE_OS_WINDOWS
+        if (len >= 3u && mb_std_path_is_sep(path[1])) {
+            size_t server = 2u;
+            if ((path[2] == '?' || path[2] == '.') && len >= 4u && mb_std_path_is_sep(path[3])) {
+                server = len >= 8u && (path[4] == 'U' || path[4] == 'u') &&
+                         (path[5] == 'N' || path[5] == 'n') &&
+                         (path[6] == 'C' || path[6] == 'c') && mb_std_path_is_sep(path[7])
+                         ? 8u : len;
+            }
+            if (server < len && !mb_std_path_is_sep(path[server])) {
+                size_t pos = server;
+                while (pos < len && !mb_std_path_is_sep(path[pos])) ++pos;
+                while (pos < len && mb_std_path_is_sep(path[pos])) ++pos;
+                if (pos < len) {
+                    while (pos < len && !mb_std_path_is_sep(path[pos])) ++pos;
+                    root_len = pos;
+                }
+            }
+        }
+#endif
     }
 
     /* Strip trailing separators without eating past root_len. */
@@ -3347,6 +3640,8 @@ bool mb_std_path_file_name(const char *path, MbString *out_name) {
     while (start > 0u && !mb_std_path_is_sep(path[start - 1u])) {
         start -= 1u;
     }
+    if (start == 0u && (MBLAZE_OS_WINDOWS || end == 2u) &&
+        mb_path_has_drive_prefix(path, end)) start = 2u;
     name = path + start;
     name_len = end - start;
 
@@ -3357,10 +3652,6 @@ bool mb_std_path_file_name(const char *path, MbString *out_name) {
         (name_len == 2u && name[0] == '.' && name[1] == '.')) {
         return false;
     }
-    if (start == 0u && mb_path_has_drive_prefix(name, name_len) && name_len == 2u) {
-        return false;
-    }
-
     return mb_string_push_str(out_name, name, name_len);
 }
 
@@ -3409,23 +3700,33 @@ bool mb_std_path_extension(const char *path, MbString *out_ext) {
 bool mb_std_stdout_write(const void *data, size_t len) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_write_stdout(data, len, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_stderr_write(const void *data, size_t len) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_write_stderr(data, len, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
+static bool mb_std_flush(FILE *stream) {
+    errno = 0;
+    if (fflush(stream) != 0) {
+        mb_std_os_err = errno != 0 ? mb_os_errno_to_err(errno) : MB_OS_ERR_IO;
+        return false;
+    }
+    mb_std_os_err = MB_OS_OK;
+    return true;
+}
+
 bool mb_std_stdout_flush(void) {
-    return fflush(stdout) == 0;
+    return mb_std_flush(stdout);
 }
 
 bool mb_std_stderr_flush(void) {
-    return fflush(stderr) == 0;
+    return mb_std_flush(stderr);
 }
 
 bool mb_std_env_var(const char *name, MbString *out_val) {
@@ -3434,29 +3735,33 @@ bool mb_std_env_var(const char *name, MbString *out_val) {
         *out_val = mb_string_new();
     }
     if (name == NULL || name[0] == '\0' || out_val == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_INVALID;
+        mb_std_os_err = MB_OS_ERR_INVALID;
         return false;
     }
     v = mb_os_getenv(name);
     if (v == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_NOT_FOUND;
+        mb_std_os_err = MB_OS_ERR_NOT_FOUND;
         return false;
     }
-    mb_std_state.last_os_err = MB_OS_OK;
-    return mb_string_push_cstr(out_val, v);
+    if (!mb_string_push_cstr(out_val, v)) {
+        mb_std_os_err = MB_OS_ERR_NO_MEM;
+        return false;
+    }
+    mb_std_os_err = MB_OS_OK;
+    return true;
 }
 
 bool mb_std_env_set_var(const char *name, const char *value) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_setenv(name, value, true, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_env_remove_var(const char *name) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_unsetenv(name, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 

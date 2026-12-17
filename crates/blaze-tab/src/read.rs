@@ -1,40 +1,40 @@
 //! Zero-recursion iterative parser for `blaze-tab`.
 //!
 //! Reads UTF-8 bytes into a [`blaze_data::Value`] using [`blaze_data::Build`] and an explicit
-//! allocator-backed stack of open containers (`Vec<Frame, Alloc<'a>>`). No function recurses,
+//! allocator-backed stack of open containers (`cap::Vec<Frame>`). No function recurses,
 //! no unchecked index or stop macro is used, and every error reports byte offset, `line:col`,
 //! and structural path.
 
-use core::fmt::Write as _;
+use core::ops::Range;
 
-use blaze_data::{Build, Int, Step, Value, write_step};
-use blaze_own::{Alloc, BTreeSet, String, Vec};
+use blaze_data::{Build, Int, Step, Value};
+use blaze_own::{Alloc, DropWith, Int as _, String, Vec, cap, replace_linear};
 
 use crate::{
-    Duplicates, Expected, Limits, ReadError, What, is_bare_key_cont, is_bare_start, is_bare_value_cont,
+    Duplicates, Expected, Limits, ReadError, What, append_path_step, is_bare_key_cont, is_bare_start, is_bare_value_cont,
     is_reserved_word, line_col,
 };
 
 /// Open container frame on the parser's explicit stack.
-enum Frame<'a> {
-    List {
-        next_index: usize,
-        need_sep: bool,
-    },
-    Map {
-        active_key: Option<String<Alloc<'a>>>,
-        need_sep: bool,
-    },
+enum Frame {
+    List { next_index: u32 },
+    Map { need_sep: bool },
+    MapValue { key: Range<usize> },
+    // The innermost table owns the tail of headers. Its first column also
+    // records the offset to restore in names, even for an empty column name.
     Table {
-        cols: Vec<String<Alloc<'a>>, Alloc<'a>>,
-        row_index: usize,
-        need_sep: bool,
+        first_col: usize,
+        row_index: u32,
     },
-    TableRow {
-        col_index: usize,
-        need_sep: bool,
-    },
+    TableRow { col_index: u16 },
 }
+
+const _: () = assert!(Limits::MOST_VALUES <= 0xffff_ffff);
+const _: () = assert!(Limits::MOST_ROWS <= 0xffff_ffff);
+const _: () = assert!(Limits::MOST_COLUMNS <= 0xffff);
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Frame>() == 24);
 
 /// Result of checking separator / closing delimiter inside a container.
 enum SepResult {
@@ -45,11 +45,29 @@ enum SepResult {
 struct Parser<'t, 'a> {
     text: &'t str,
     at: usize,
-    limits: Limits,
-    alloc: Alloc<'a>,
-    frames: Vec<Frame<'a>, Alloc<'a>>,
+    most_depth: usize,
+    most_number_len: usize,
+    frames: cap::Vec<Frame>,
+    // Map keys and table headers nest in parse order. Each boundary is the
+    // length of a complete UTF-8 string, so popping a frame can reuse the tail.
+    names: cap::String,
+    headers: cap::Vec<Range<usize>>,
     build: Build<Alloc<'a>, Alloc<'a>>,
-    done: bool,
+    copied_key_bytes: usize,
+    values_left: usize,
+    duplicates: Duplicates,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Parser<'static, 'static>>() == 240);
+
+impl Drop for Parser<'_, '_> {
+    fn drop(&mut self) {
+        let alloc = *self.build.alloc();
+        replace_linear(&mut self.names, cap::String::new()).drop_with(alloc);
+        replace_linear(&mut self.headers, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.frames, cap::Vec::new()).drop_with(alloc);
+    }
 }
 
 /// Parses `bytes` as one `blaze-tab` [`Value`] in `alloc` under `limits`.
@@ -79,11 +97,15 @@ pub fn read<'a>(bytes: &[u8], limits: Limits, alloc: Alloc<'a>) -> Result<Value<
     let parser = Parser {
         text,
         at: 0,
-        limits,
-        alloc,
-        frames: Vec::new_in(alloc),
+        most_depth: limits.most_depth,
+        most_number_len: limits.most_number_len,
+        frames: cap::Vec::new(),
+        names: cap::String::new(),
+        headers: cap::Vec::new(),
         build: Build::new_in(alloc, alloc),
-        done: false,
+        copied_key_bytes: 0,
+        values_left: Limits::MOST_VALUES,
+        duplicates: limits.duplicates,
     };
 
     parser.parse_document()
@@ -103,32 +125,25 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     fn current_path(&self, extra_key: Option<&str>) -> String<Alloc<'a>> {
-        let mut out = String::new_in(self.alloc);
-        let mut before = false;
+        let mut out = String::new_in(*self.build.alloc());
         let len = self.frames.len();
         let mut i = 0;
         while i < len {
             match self.frames.get(i) {
-                Some(Frame::List { next_index, .. }) => {
-                    if let Ok(next_before) = write_step(&mut out, Step::Index(*next_index), before) {
-                        before = next_before;
+                Some(Frame::List { next_index }) => {
+                    append_path_step(&mut out, Step::Index(next_index.widen_to::<usize>()));
+                }
+                Some(Frame::MapValue { key }) => {
+                    if let Some(name) = self.names.as_str().get(key.clone()) {
+                        append_path_step(&mut out, Step::Key(name));
                     }
                 }
-                Some(Frame::Map { active_key: Some(key), .. }) => {
-                    if let Ok(next_before) = write_step(&mut out, Step::Key(key.as_str()), before) {
-                        before = next_before;
-                    }
-                }
-                Some(Frame::Map { active_key: None, .. }) => {}
-                Some(Frame::Table { cols, row_index, .. }) => {
-                    if let Some(Frame::TableRow { col_index, .. }) = self.frames.get(i + 1) {
-                        if let Ok(next_before) = write_step(&mut out, Step::Index(*row_index), before) {
-                            before = next_before;
-                        }
-                        if let Some(col_name) = cols.get(*col_index)
-                            && let Ok(next_before) = write_step(&mut out, Step::Key(col_name.as_str()), before)
-                        {
-                            before = next_before;
+                Some(Frame::Map { .. }) => {}
+                Some(Frame::Table { first_col, row_index }) => {
+                    append_path_step(&mut out, Step::Index(row_index.widen_to::<usize>()));
+                    if let Some(Frame::TableRow { col_index }) = self.frames.get(i + 1) {
+                        if let Some(col_name) = self.column_name(*first_col, usize::from(*col_index)) {
+                            append_path_step(&mut out, Step::Key(col_name));
                         }
                         i += 1;
                     }
@@ -137,10 +152,8 @@ impl<'t, 'a> Parser<'t, 'a> {
             }
             i += 1;
         }
-        if let Some(key) = extra_key
-            && write_step(&mut out, Step::Key(key), before).is_err()
-        {
-            return out;
+        if let Some(key) = extra_key {
+            append_path_step(&mut out, Step::Key(key));
         }
         out
     }
@@ -165,12 +178,16 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn skip_ws_and_comments_from(&self, mut pos: usize) -> usize {
         let bytes = self.bytes();
         loop {
-            while let Some(b' ' | b'\t' | b'\n' | b'\r') = bytes.get(pos).copied() {
+            while is_layout(bytes, pos) {
                 pos += 1;
             }
             if bytes.get(pos) == Some(&b'#') {
                 pos += 1;
                 while let Some(&b) = bytes.get(pos) {
+                    if b.is_ascii_control() && !is_layout(bytes, pos) {
+                        // Leave the offending byte for the enclosing grammar to diagnose.
+                        return pos;
+                    }
                     pos += 1;
                     if b == b'\n' {
                         break;
@@ -214,21 +231,17 @@ impl<'t, 'a> Parser<'t, 'a> {
 
     /// Updates the enclosing frame after a complete value (scalar or closed container) was produced.
     fn finish_value(&mut self) {
-        match self.frames.last_mut() {
-            None => self.done = true,
-            Some(Frame::List { next_index, need_sep }) => {
-                *next_index += 1;
-                *need_sep = true;
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        match frame {
+            Frame::List { next_index } => *next_index += 1,
+            Frame::MapValue { key } => {
+                self.names.truncate(key.start);
+                *frame = Frame::Map { need_sep: true };
             }
-            Some(Frame::Map { active_key, need_sep }) => {
-                *active_key = None;
-                *need_sep = true;
-            }
-            Some(Frame::TableRow { col_index, need_sep }) => {
-                *col_index += 1;
-                *need_sep = true;
-            }
-            Some(Frame::Table { .. }) => {}
+            Frame::TableRow { col_index } => *col_index += 1,
+            Frame::Map { .. } | Frame::Table { .. } => {}
         }
     }
 
@@ -236,18 +249,16 @@ impl<'t, 'a> Parser<'t, 'a> {
         self.skip_ws_and_comments();
         self.parse_value(Expected::Value)?;
 
-        while !self.done {
+        loop {
             match self.frames.last() {
-                None => {
-                    self.done = true;
-                }
-                Some(Frame::List { need_sep, .. }) => {
-                    let need_sep = *need_sep;
+                None => break,
+                Some(Frame::List { next_index }) => {
+                    let need_sep = *next_index != 0;
                     match self.container_sep(b']', need_sep, Expected::SeparatorOrEndList)? {
                         SepResult::Close => {
                             self.at += 1;
                             self.build.end();
-                            let _ = self.frames.pop();
+                            drop(self.frames.pop());
                             self.finish_value();
                         }
                         SepResult::Continue => {
@@ -259,13 +270,14 @@ impl<'t, 'a> Parser<'t, 'a> {
                         }
                     }
                 }
-                Some(Frame::Map { need_sep, .. }) => {
+                Some(Frame::MapValue { .. }) => return Err(self.unexpected(self.at, Expected::Value)),
+                Some(Frame::Map { need_sep }) => {
                     let need_sep = *need_sep;
                     match self.container_sep(b'}', need_sep, Expected::SeparatorOrEndMap)? {
                         SepResult::Close => {
                             self.at += 1;
                             self.build.end();
-                            let _ = self.frames.pop();
+                            drop(self.frames.pop());
                             self.finish_value();
                         }
                         SepResult::Continue => {
@@ -280,54 +292,60 @@ impl<'t, 'a> Parser<'t, 'a> {
                                 return Err(self.unexpected(self.at, Expected::Colon));
                             }
                             self.at += 1;
-                            match self.limits.duplicates {
+                            let start = self.names.len();
+                            with alloc = *self.build.alloc() { self.names.push_str(key.as_str()) };
+                            if let Some(frame) = self.frames.last_mut() {
+                                *frame = Frame::MapValue { key: start..self.names.len() };
+                            }
+                            match self.duplicates {
                                 Duplicates::Refuse => {
-                                    let key_copy = String::from_str_in(key.as_str(), self.alloc);
-                                    if self.build.key(key_copy).is_err() {
-                                        return Err(self.err_with_key(key_at, key.as_str(), What::DuplicateKey));
+                                    if self.build.key(key).is_err() {
+                                        return Err(self.err(key_at, What::DuplicateKey));
                                     }
                                 }
-                                Duplicates::LastWins => {
-                                    let key_copy = String::from_str_in(key.as_str(), self.alloc);
-                                    self.build.key_last_wins(key_copy);
-                                }
-                            }
-                            if let Some(Frame::Map { active_key, .. }) = self.frames.last_mut() {
-                                *active_key = Some(key);
+                                Duplicates::LastWins => self.build.key_last_wins(key),
                             }
                             self.skip_ws_and_comments();
                             self.parse_value(Expected::Value)?;
                         }
                     }
                 }
-                Some(Frame::Table { cols, need_sep, .. }) => {
-                    let need_sep = *need_sep;
-                    let col_count = cols.len();
-                    match self.container_sep(b']', need_sep, Expected::SeparatorOrEndTable)? {
+                Some(Frame::Table { first_col, row_index }) => {
+                    let start = *first_col;
+                    let row = row_index.widen_to::<usize>();
+                    match self.container_sep(b']', row != 0, Expected::SeparatorOrEndTable)? {
                         SepResult::Close => {
+                            let Some(first) = self.headers.get(start) else {
+                                return Err(self.err(self.at, What::EmptyTableHeader));
+                            };
+                            self.names.truncate(first.start);
+                            self.headers.truncate(start);
                             self.at += 1;
                             self.build.end();
-                            let _ = self.frames.pop();
+                            drop(self.frames.pop());
                             self.finish_value();
                         }
                         SepResult::Continue => {
                             if self.peek() != Some(b'[') {
                                 return Err(self.unexpected(self.at, Expected::RowOrEndTable));
                             }
-                            if self.frames.len() >= self.limits.most_depth {
-                                return Err(self.err(self.at, What::TooDeep { most: self.limits.most_depth }));
+                            if self.frames.len() >= self.most_depth {
+                                return Err(self.err(self.at, What::TooDeep { most: self.most_depth }));
                             }
+                            // The preceding row passed this same bound before it was opened.
+                            let _ = Limits::table_cells(row + 1, self.headers.len() - start)
+                                .map_err(|what| self.err(self.at, what))?;
+                            self.charge_value()?;
                             self.at += 1;
-                            self.build.start_map(col_count);
-                            self.frames.push(Frame::TableRow { col_index: 0, need_sep: false });
+                            self.build.start_map(0);
+                            with alloc = *self.build.alloc() { self.frames.push(Frame::TableRow { col_index: 0 }) };
                         }
                     }
                 }
-                Some(Frame::TableRow { col_index, need_sep }) => {
-                    let col_index = *col_index;
-                    let need_sep = *need_sep;
-                    let (row_index, col_count) = self.enclosing_table_info();
-                    match self.container_sep(b']', need_sep, Expected::SeparatorOrEndRow)? {
+                Some(Frame::TableRow { col_index }) => {
+                    let col_index = usize::from(*col_index);
+                    let (row_index, col_count) = self.enclosing_table_info()?;
+                    match self.container_sep(b']', col_index != 0, Expected::SeparatorOrEndRow)? {
                         SepResult::Close => {
                             if col_index < col_count {
                                 return Err(self.err(
@@ -337,10 +355,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                             }
                             self.at += 1;
                             self.build.end();
-                            let _ = self.frames.pop();
-                            if let Some(Frame::Table { row_index, need_sep, .. }) = self.frames.last_mut() {
+                            drop(self.frames.pop());
+                            if let Some(Frame::Table { row_index, .. }) = self.frames.last_mut() {
                                 *row_index += 1;
-                                *need_sep = true;
                             }
                         }
                         SepResult::Continue => {
@@ -351,14 +368,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                                 ));
                             }
                             if self.try_consume_absent() {
-                                if let Some(Frame::TableRow { col_index, need_sep }) = self.frames.last_mut() {
-                                    *col_index += 1;
-                                    *need_sep = true;
-                                }
+                                self.finish_value();
                             } else {
-                                if let Some(col_name) = self.enclosing_table_col(col_index) {
-                                    self.build.key_last_wins(col_name);
-                                }
+                                let key = self.copy_table_col(col_index)?;
+                                self.build.key_last_wins(key);
                                 self.parse_value(Expected::CellOrEndRow)?;
                             }
                         }
@@ -374,8 +387,8 @@ impl<'t, 'a> Parser<'t, 'a> {
 
         let at = self.at;
         let bytes = self.bytes();
-        let alloc = self.alloc;
-        match self.build.finish() {
+        let alloc = *self.build.alloc();
+        match core::mem::replace(&mut self.build, Build::new_in(alloc, alloc)).finish() {
             Some(value) => Ok(value),
             None => {
                 let (line, col) = line_col(bytes, at);
@@ -384,22 +397,37 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
     }
 
-    fn enclosing_table_info(&self) -> (usize, usize) {
+    fn enclosing_table_info(&self) -> Result<(usize, usize), ReadError<Alloc<'a>>> {
         let idx = self.frames.len().saturating_sub(2);
-        match self.frames.get(idx) {
-            Some(Frame::Table { cols, row_index, .. }) => (*row_index, cols.len()),
-            _ => (0, 0),
-        }
+        let Some(Frame::Table { first_col, row_index }) = self.frames.get(idx) else {
+            return Err(self.unexpected(self.at, Expected::RowOrEndTable));
+        };
+        Ok((row_index.widen_to::<usize>(), self.headers.len() - *first_col))
     }
 
-    fn enclosing_table_col(&self, col_index: usize) -> Option<String<Alloc<'a>>> {
+    fn column_name(&self, first_col: usize, index: usize) -> Option<&str> {
+        let range = self.headers.get(first_col..)?.get(index)?;
+        self.names.as_str().get(range.clone())
+    }
+
+    // A single long header can otherwise be duplicated once per tiny cell.
+    // Charge only present cells, across all tables, before allocating the key.
+    fn copy_table_col(&mut self, index: usize) -> Result<String<Alloc<'a>>, ReadError<Alloc<'a>>> {
         let idx = self.frames.len().saturating_sub(2);
-        match self.frames.get(idx) {
-            Some(Frame::Table { cols, .. }) => {
-                cols.get(col_index).map(|s| String::from_str_in(s.as_str(), self.alloc))
-            }
-            _ => None,
+        let Some(Frame::Table { first_col, .. }) = self.frames.get(idx) else {
+            return Err(self.unexpected(self.at, Expected::RowOrEndTable));
+        };
+        let Some(key) = self.column_name(*first_col, index) else {
+            return Err(self.unexpected(self.at, Expected::ColumnName));
+        };
+        let most = Limits::copied_key_budget(self.text.len());
+        let len = self.copied_key_bytes.saturating_add(key.len());
+        if len > most {
+            return Err(self.err(self.at, What::TooLarge { len, most }));
         }
+        let owned = String::from_str_in(key, *self.build.alloc());
+        self.copied_key_bytes = len;
+        Ok(owned)
     }
 
     /// Returns `true` and advances past `_` if the cursor stands at the exact absent sentinel `_`.
@@ -415,31 +443,44 @@ impl<'t, 'a> Parser<'t, 'a> {
         true
     }
 
+    // Each ordinary value and each implicit table-row map consumes a slot.
+    // Never reserve rows or fields from a claimed dimension.
+    fn charge_value(&mut self) -> Result<(), ReadError<Alloc<'a>>> {
+        self.values_left = self.values_left.checked_sub(1).ok_or_else(|| {
+            self.err(self.at, What::TooMany { kind: "values", most: Limits::MOST_VALUES })
+        })?;
+        Ok(())
+    }
+
     /// Parses one value at the cursor: either pushes a scalar to `build` and calls `finish_value`,
     /// or opens a container (`List`, `Map`, or `Table`) onto `frames`.
     fn parse_value(&mut self, expected: Expected) -> Result<(), ReadError<Alloc<'a>>> {
+        self.charge_value()?;
         let at = self.at;
         match self.peek() {
             Some(b'{') => {
-                if self.frames.len() >= self.limits.most_depth {
-                    return Err(self.err(at, What::TooDeep { most: self.limits.most_depth }));
+                if self.frames.len() >= self.most_depth {
+                    return Err(self.err(at, What::TooDeep { most: self.most_depth }));
                 }
                 self.at += 1;
                 self.build.start_map(0);
-                self.frames.push(Frame::Map { active_key: None, need_sep: false });
+                with alloc = *self.build.alloc() { self.frames.push(Frame::Map { need_sep: false }) };
                 Ok(())
             }
             Some(b'[') => {
+                if self.frames.len() >= self.most_depth {
+                    return Err(self.err(at, What::TooDeep { most: self.most_depth }));
+                }
                 let inner_pos = self.skip_ws_and_comments_from(at + 1);
-                if self.peek_at(inner_pos) == Some(b'[') && self.is_table_header_at(inner_pos) {
-                    self.open_table(at, inner_pos)
-                } else {
-                    if self.frames.len() >= self.limits.most_depth {
-                        return Err(self.err(at, What::TooDeep { most: self.limits.most_depth }));
+                if let Some(len) = self.table_header_len(inner_pos) {
+                    if len > Limits::MOST_HEADER_BYTES {
+                        return Err(self.err(inner_pos, What::TooLarge { len, most: Limits::MOST_HEADER_BYTES }));
                     }
+                    with alloc = *self.build.alloc() { self.open_table(inner_pos) }
+                } else {
                     self.at += 1;
                     self.build.start_list(0);
-                    self.frames.push(Frame::List { next_index: 0, need_sep: false });
+                    with alloc = *self.build.alloc() { self.frames.push(Frame::List { next_index: 0 }) };
                     Ok(())
                 }
             }
@@ -450,8 +491,8 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Ok(())
             }
             Some(b'0') if self.bytes().get(at..at + 3) == Some(b"0x[") => {
-                let bytes = self.parse_hex_bytes()?;
-                self.build.value(Value::Bytes(bytes));
+                let value = self.parse_hex_bytes()?;
+                self.build.value(value);
                 self.finish_value();
                 Ok(())
             }
@@ -459,6 +500,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                 if self.bytes().get(at..at + 4) == Some(b"-inf")
                     && !self.peek_at(at + 4).is_some_and(is_bare_value_cont)
                 {
+                    if self.most_number_len < 4 {
+                        return Err(self.err(at, What::NumberTooLong { most: self.most_number_len }));
+                    }
                     self.at += 4;
                     self.build.value(Value::Float(f64::NEG_INFINITY));
                     self.finish_value();
@@ -477,7 +521,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Ok(())
             }
             Some(b) if is_bare_start(b) => {
-                let word = self.scan_bare_value();
+                let word = self.scan_bare_value()?;
+                if matches!(word, "inf" | "nan") && word.len() > self.most_number_len {
+                    return Err(self.err(at, What::NumberTooLong { most: self.most_number_len }));
+                }
                 match word {
                     "null" => self.build.value(Value::Null),
                     "true" => self.build.value(Value::Bool(true)),
@@ -485,55 +532,49 @@ impl<'t, 'a> Parser<'t, 'a> {
                     "inf" => self.build.value(Value::Float(f64::INFINITY)),
                     "nan" => self.build.value(Value::Float(f64::NAN)),
                     "_" => return Err(self.err(at, What::AbsentOutsideTable)),
-                    text => self.build.value(Value::Text(String::from_str_in(text, self.alloc))),
+                    text => self.build.value(Value::Text(String::from_str_in(text, *self.build.alloc()))),
                 }
                 self.finish_value();
                 Ok(())
             }
-            _ => Err(self.unexpected(at, expected)),
+            Some(_) | None => Err(self.unexpected(at, expected)),
         }
     }
 
     /// Bounded lookahead: checks whether the `[` at `inner_lbracket` is a flat list of column
     /// names followed by `];`. Every byte of the document is visited at most once across all
     /// calls because any nested `[` stops immediately on byte 1.
-    fn is_table_header_at(&self, inner_lbracket: usize) -> bool {
+    fn table_header_len(&self, inner_lbracket: usize) -> Option<usize> {
         let bytes = self.bytes();
+        if bytes.get(inner_lbracket) != Some(&b'[') {
+            return None;
+        }
         let mut pos = inner_lbracket + 1;
         let mut need_sep = false;
         loop {
             let before = pos;
             pos = self.skip_ws_and_comments_from(pos);
-            if bytes.get(pos) == Some(&b']') {
-                let after = self.skip_ws_and_comments_from(pos + 1);
-                return bytes.get(after) == Some(&b';');
-            }
-            if need_sep {
+            if need_sep && bytes.get(pos) != Some(&b']') {
                 let had_ws = pos > before;
                 if bytes.get(pos) == Some(&b',') {
                     pos = self.skip_ws_and_comments_from(pos + 1);
-                    if bytes.get(pos) == Some(&b']') {
-                        let after = self.skip_ws_and_comments_from(pos + 1);
-                        return bytes.get(after) == Some(&b';');
-                    }
                 } else if !had_ws {
-                    return false;
+                    return None;
                 }
             }
             match bytes.get(pos).copied() {
-                Some(b'"') => {
-                    let Some(next_pos) = self.skip_quoted_lookahead(pos) else {
-                        return false;
-                    };
-                    pos = next_pos;
+                Some(b']') => {
+                    let after = self.skip_ws_and_comments_from(pos + 1);
+                    return (bytes.get(after) == Some(&b';')).then_some(pos - inner_lbracket - 1);
                 }
+                Some(b'"') => pos = self.skip_quoted_lookahead(pos)?,
                 Some(b) if is_bare_start(b) => {
                     pos += 1;
                     while bytes.get(pos).copied().is_some_and(is_bare_key_cont) {
                         pos += 1;
                     }
                 }
-                _ => return false,
+                Some(_) | None => return None,
             }
             need_sep = true;
         }
@@ -571,35 +612,36 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
     }
 
-    fn open_table(&mut self, outer_at: usize, inner_lbracket: usize) -> Result<(), ReadError<Alloc<'a>>> {
-        if self.frames.len() >= self.limits.most_depth {
-            return Err(self.err(outer_at, What::TooDeep { most: self.limits.most_depth }));
-        }
+    fn open_table(&mut self, inner_lbracket: usize) -> Result<(), ReadError<Alloc<'a>>> using alloc: Alloc<'a> {
         self.at = inner_lbracket + 1;
-        let mut cols = Vec::new_in(self.alloc);
-        let mut seen = BTreeSet::new_in(self.alloc);
-        let mut need_sep = false;
+        let mut seen = cap::BTreeSet::new();
+        let start = self.headers.len();
 
         loop {
-            match self.container_sep(b']', need_sep, Expected::SeparatorOrEndHeader)? {
+            match self.container_sep(b']', !seen.is_empty(), Expected::SeparatorOrEndHeader)? {
                 SepResult::Close => {
                     self.at += 1;
                     break;
                 }
                 SepResult::Continue => {
                     let col_at = self.at;
-                    let col = self.parse_key(Expected::ColumnName)?;
-                    let col_check = String::from_str_in(col.as_str(), self.alloc);
-                    if !seen.insert(col_check) {
-                        return Err(self.err_with_key(col_at, col.as_str(), What::DuplicateColumn));
+                    if seen.len() >= Limits::MOST_COLUMNS {
+                        return Err(self.err(col_at, What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS }));
                     }
-                    cols.push(col);
-                    need_sep = true;
+                    let col = self.parse_key(Expected::ColumnName)?;
+                    let offset = self.names.len();
+                    self.names.push_str(col.as_str());
+                    let inserted = seen.insert(col);
+                    if !inserted {
+                        let name = self.names.as_str().get(offset..).ok_or_else(|| self.err(col_at, What::Utf8))?;
+                        return Err(self.err_with_key(col_at, name, What::DuplicateColumn));
+                    }
+                    self.headers.push(offset..self.names.len());
                 }
             }
         }
 
-        if cols.is_empty() {
+        if seen.is_empty() {
             return Err(self.err(inner_lbracket, What::EmptyTableHeader));
         }
 
@@ -610,7 +652,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         self.at += 1;
 
         self.build.start_list(0);
-        self.frames.push(Frame::Table { cols, row_index: 0, need_sep: false });
+        self.frames.push(Frame::Table { first_col: start, row_index: 0 });
         Ok(())
     }
 
@@ -623,32 +665,33 @@ impl<'t, 'a> Parser<'t, 'a> {
                 while self.peek_at(end).is_some_and(is_bare_key_cont) {
                     end += 1;
                 }
-                let word = self.text.get(at..end).unwrap_or("");
+                let word = self.text.get(at..end).ok_or_else(|| self.err(at, What::Utf8))?;
                 if is_reserved_word(word) {
                     return Err(self.err(at, What::ReservedKey));
                 }
                 self.at = end;
-                Ok(String::from_str_in(word, self.alloc))
+                Ok(String::from_str_in(word, *self.build.alloc()))
             }
-            _ => Err(self.unexpected(at, expected)),
+            Some(_) | None => Err(self.unexpected(at, expected)),
         }
     }
 
-    fn scan_bare_value(&mut self) -> &'t str {
+    fn scan_bare_value(&mut self) -> Result<&'t str, ReadError<Alloc<'a>>> {
         let start = self.at;
         let mut end = start + 1;
         while self.peek_at(end).is_some_and(is_bare_value_cont) {
             end += 1;
         }
         self.at = end;
-        self.text.get(start..end).unwrap_or("")
+        self.text.get(start..end).ok_or_else(|| self.err(start, What::Utf8))
     }
 
     /// Parses `0x[...]` hex byte literal; optional spaces, tabs, newlines, and `_` allowed inside.
-    fn parse_hex_bytes(&mut self) -> Result<Vec<u8, Alloc<'a>>, ReadError<Alloc<'a>>> {
+    fn parse_hex_bytes(&mut self) -> Result<Value<Alloc<'a>>, ReadError<Alloc<'a>>> {
         let start = self.at;
         self.at += 3; // consume `0x[`
-        let mut out = Vec::new_in(self.alloc);
+        // Decode directly into the owned Value::Bytes payload.
+        let mut out = Vec::new_in(*self.build.alloc());
         let mut high: Option<u8> = None;
 
         loop {
@@ -659,9 +702,12 @@ impl<'t, 'a> Parser<'t, 'a> {
                         return Err(self.err(start, What::OddHexBytes));
                     }
                     self.at += 1;
-                    return Ok(out);
+                    return Ok(Value::Bytes(out));
                 }
-                Some(b' ' | b'\t' | b'\n' | b'\r' | b'_') => {
+                Some(b'_') => {
+                    self.at += 1;
+                }
+                Some(_) if is_layout(self.bytes(), self.at) => {
                     self.at += 1;
                 }
                 Some(b) => match blaze_hex::nibble(b) {
@@ -690,27 +736,23 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn parse_basic_string(&mut self) -> Result<String<Alloc<'a>>, ReadError<Alloc<'a>>> {
         let bytes = self.bytes();
         let mut i = self.at + 1;
-        let mut out = String::new_in(self.alloc);
+        let mut out = String::new_in(*self.build.alloc());
         let mut run = i;
 
         loop {
             match bytes.get(i).copied() {
                 None => return Err(self.err(i, What::End { expected: Expected::Quote })),
                 Some(b'"') => {
-                    if let Some(chunk) = self.text.get(run..i) {
-                        out.push_str(chunk);
-                    }
+                    out.push_str(self.text.get(run..i).ok_or_else(|| self.err(run, What::Utf8))?);
                     self.at = i + 1;
                     return Ok(out);
                 }
                 Some(b'\\') => {
-                    if let Some(chunk) = self.text.get(run..i) {
-                        out.push_str(chunk);
-                    }
+                    out.push_str(self.text.get(run..i).ok_or_else(|| self.err(run, What::Utf8))?);
                     i = self.parse_escape(i, &mut out, Expected::Quote)?;
                     run = i;
                 }
-                Some(byte) if byte < 0x20 => return Err(self.err(i, What::Control { byte })),
+                Some(byte) if byte.is_ascii_control() => return Err(self.err(i, What::Control { byte })),
                 Some(_) => i += 1,
             }
         }
@@ -726,16 +768,14 @@ impl<'t, 'a> Parser<'t, 'a> {
             i += 1;
         }
 
-        let mut out = String::new_in(self.alloc);
+        let mut out = String::new_in(*self.build.alloc());
         let mut run = i;
 
         loop {
             match bytes.get(i).copied() {
                 None => return Err(self.err(i, What::End { expected: Expected::TripleQuote })),
                 Some(b'"') if bytes.get(i..i + 3) == Some(b"\"\"\"") => {
-                    if let Some(chunk) = self.text.get(run..i) {
-                        out.push_str(chunk);
-                    }
+                    out.push_str(self.text.get(run..i).ok_or_else(|| self.err(run, What::Utf8))?);
                     // Count total consecutive quotes: 3 closes; 4 or 5 put 1 or 2 quotes in content.
                     let mut quotes = 3usize;
                     while bytes.get(i + quotes) == Some(&b'"') && quotes < 5 {
@@ -749,13 +789,11 @@ impl<'t, 'a> Parser<'t, 'a> {
                     return Ok(out);
                 }
                 Some(b'\\') => {
-                    if let Some(chunk) = self.text.get(run..i) {
-                        out.push_str(chunk);
-                    }
+                    out.push_str(self.text.get(run..i).ok_or_else(|| self.err(run, What::Utf8))?);
                     i = self.parse_escape(i, &mut out, Expected::TripleQuote)?;
                     run = i;
                 }
-                Some(byte) if byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t') => {
+                Some(byte) if byte.is_ascii_control() && !is_layout(bytes, i) => {
                     return Err(self.err(i, What::Control { byte }));
                 }
                 Some(_) => i += 1,
@@ -810,16 +848,19 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Ok(i + 2)
             }
             // Line-continuation escape: `\` followed by optional spaces/tabs then newline skips leading ws.
-            Some(b'\n') => {
-                let mut next = i + 2;
-                while matches!(bytes.get(next), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            Some(first @ (b' ' | b'\t' | b'\n' | b'\r')) => {
+                let mut next = i + 1;
+                while matches!(bytes.get(next), Some(b' ' | b'\t')) {
                     next += 1;
                 }
-                Ok(next)
-            }
-            Some(b'\r') if bytes.get(i + 2) == Some(&b'\n') => {
-                let mut next = i + 3;
-                while matches!(bytes.get(next), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                if bytes.get(next) == Some(&b'\r') {
+                    next += 1;
+                }
+                if bytes.get(next) != Some(&b'\n') {
+                    return Err(self.err(i + 1, What::BadEscape { found: char::from(first) }));
+                }
+                next += 1;
+                while is_layout(bytes, next) {
                     next += 1;
                 }
                 Ok(next)
@@ -832,7 +873,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 }
             }
             Some(_) => {
-                let found = self.text.get(i + 1..).and_then(|s| s.chars().next()).unwrap_or('\u{FFFD}');
+                let found = self.text.get(i + 1..).and_then(|s| s.chars().next()).ok_or_else(|| self.err(i + 1, What::Utf8))?;
                 Err(self.err(i + 1, What::BadEscape { found }))
             }
         }
@@ -878,14 +919,13 @@ impl<'t, 'a> Parser<'t, 'a> {
         out: &mut String<Alloc<'a>>,
     ) -> Result<usize, ReadError<Alloc<'a>>> {
         let bytes = self.bytes();
-        let Some(unit) = hex4(bytes, backslash_at + 2) else {
-            return Err(self.unexpected(backslash_at + 2, Expected::HexDigit));
-        };
+        let unit = hex4(bytes, backslash_at + 2).map_err(|at| self.unexpected(at, Expected::HexDigit))?;
         match unit {
             0xD800..=0xDBFF => {
                 let low = match bytes.get(backslash_at + 6..backslash_at + 8) {
-                    Some(b"\\u") => hex4(bytes, backslash_at + 8),
-                    _ => None,
+                    Some(b"\\u") => Some(hex4(bytes, backslash_at + 8)
+                        .map_err(|at| self.unexpected(at, Expected::HexDigit))?),
+                    Some(_) | None => None,
                 };
                 match low {
                     Some(lo @ 0xDC00..=0xDFFF) => {
@@ -896,7 +936,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                         out.push(ch);
                         Ok(backslash_at + 12)
                     }
-                    _ => Err(self.err(backslash_at, What::LoneSurrogate)),
+                    Some(_) | None => Err(self.err(backslash_at, What::LoneSurrogate)),
                 }
             }
             0xDC00..=0xDFFF => Err(self.err(backslash_at, What::LoneSurrogate)),
@@ -920,6 +960,9 @@ impl<'t, 'a> Parser<'t, 'a> {
         let mut i = start + 1;
         let mut has_underscore = false;
         while let Some(&b) = bytes.get(i) {
+            if i - self.at >= self.most_number_len && (b.is_ascii_digit() || b == b'_') {
+                return Err(self.err(self.at, What::NumberTooLong { most: self.most_number_len }));
+            }
             if b.is_ascii_digit() {
                 i += 1;
             } else if b == b'_' {
@@ -971,24 +1014,25 @@ impl<'t, 'a> Parser<'t, 'a> {
             i = exp_end;
         }
 
-        if i - start > self.limits.most_number_len {
-            return Err(self.err(start, What::NumberTooLong { most: self.limits.most_number_len }));
+        if i - start > self.most_number_len {
+            return Err(self.err(start, What::NumberTooLong { most: self.most_number_len }));
         }
         self.at = i;
 
         if is_float {
+            let raw = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
             let parsed = if has_underscore {
-                let mut clean = String::with_capacity_in(i - start, self.alloc);
-                if let Some(raw) = self.text.get(start..i) {
+                with alloc = *self.build.alloc() {
+                    let mut clean = cap::String::with_capacity(raw.len().min(4096));
                     for ch in raw.chars() {
                         if ch != '_' {
-                            let _ = clean.write_char(ch);
+                            clean.push(ch);
                         }
                     }
+                    clean.as_str().parse::<f64>()
                 }
-                clean.as_str().parse::<f64>()
             } else {
-                self.text.get(start..i).unwrap_or("").parse::<f64>()
+                raw.parse::<f64>()
             };
             return match parsed {
                 Ok(f) if f.is_finite() => Ok(Value::Float(f)),
@@ -997,17 +1041,16 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
 
         let mut magnitude: u64 = 0;
-        if let Some(int_bytes) = bytes.get(int_start..int_end) {
-            for &b in int_bytes {
-                if b == b'_' {
-                    continue;
-                }
-                let digit = u64::from(b - b'0');
-                magnitude = match magnitude.checked_mul(10).and_then(|m| m.checked_add(digit)) {
-                    Some(m) => m,
-                    None => return Err(self.err(start, What::IntegerOutOfRange)),
-                };
+        let int_bytes = bytes.get(int_start..int_end).ok_or_else(|| self.unexpected(int_start, Expected::Digit))?;
+        for &b in int_bytes {
+            if b == b'_' {
+                continue;
             }
+            let digit = u64::from(b - b'0');
+            magnitude = match magnitude.checked_mul(10).and_then(|m| m.checked_add(digit)) {
+                Some(m) => m,
+                None => return Err(self.err(start, What::IntegerOutOfRange)),
+            };
         }
 
         match negative {
@@ -1020,12 +1063,20 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 }
 
-fn hex4(bytes: &[u8], at: usize) -> Option<u32> {
-    let digits = bytes.get(at..at + 4)?;
+// A lone CR cannot silently extend a comment or a continuation over another line.
+fn is_layout(bytes: &[u8], at: usize) -> bool {
+    match bytes.get(at) {
+        Some(b' ' | b'\t' | b'\n') => true,
+        Some(b'\r') => bytes.get(at + 1) == Some(&b'\n'),
+        Some(_) | None => false,
+    }
+}
+
+fn hex4(bytes: &[u8], at: usize) -> Result<u32, usize> {
     let mut value: u32 = 0;
-    for &d in digits {
-        let nibble = blaze_hex::nibble(d)?;
+    for pos in at..at + 4 {
+        let nibble = bytes.get(pos).copied().and_then(blaze_hex::nibble).ok_or(pos)?;
         value = (value << 4) | u32::from(nibble);
     }
-    Some(value)
+    Ok(value)
 }

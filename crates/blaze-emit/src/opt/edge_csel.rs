@@ -1,8 +1,11 @@
 //! Post-allocation AArch64 edge-move hoisting and diamond lowering.
 
-use blaze_own::{Alloc, Vec};
+use blaze_lir::cfg::CfgAnalysis;
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, cap::BrandedVec};
 use blaze_tier::CallClobbers;
 
+use crate::ScratchVecGuard;
+use crate::scalar::{at, set_at, vec_filled};
 use super::mfunc::{
     MBlock, MCond, MFunc, MInstFlags, MNoteKind, MOp, MReg, NO_NOTE, NO_VFLAG, PReg,
     a64_abi,
@@ -17,7 +20,7 @@ pub struct EdgeCselStats {
 }
 
 const CALLEE_SAVED: u64 = a64_abi::CALLEE_SAVED_WITH_SP_MASK;
-const CALL_ARGS: u64 = a64_abi::CALL_ARG_PHYS_MASK;
+const CALL_ARGS: u64 = a64_abi::ALL_CALL_ARG_PHYS_MASK;
 const CALL_CLOBBERS: u64 = CallClobbers::C_ABI_ARM64.clobbered.0;
 
 fn preg_mask(reg: PReg) -> u64 {
@@ -25,7 +28,7 @@ fn preg_mask(reg: PReg) -> u64 {
         PReg::Gpr(n @ 0..=30) => 1 << n,
         PReg::Sp => 1 << 31,
         PReg::V(n @ 0..=31) => 1 << (32 + n),
-        _ => 0,
+        PReg::Gpr(31..) | PReg::V(32..) | PReg::Xzr | PReg::Nzcv => 0,
     }
 }
 
@@ -36,10 +39,6 @@ fn reg_mask(reg: MReg) -> u64 {
 pub(super) fn retarget(mut op: MOp, to: MBlock) -> MOp {
     let _ = op.retarget_branch(to);
     op
-}
-
-pub(super) fn copy_inst(src: &MFunc<'_>, dst: &mut MFunc<'_>, i: usize) {
-    let _ = dst.copy_inst_from(src, i);
 }
 
 fn flags(func: &MFunc<'_>, i: usize) -> MInstFlags {
@@ -57,8 +56,8 @@ fn movable(func: &MFunc<'_>, i: usize) -> bool {
 
 fn call_clobbers(func: &MFunc<'_>, i: usize) -> u64 {
     let mut head = func.note_idx.get(i).copied().unwrap_or(NO_NOTE);
-    for _ in 0..func.notes.len() {
-        let Some(note) = func.notes.get(to_idx(head)) else { break };
+    for _ in 0..func.notes().len() {
+        let Some(note) = func.notes().get(to_idx(head)) else { break };
         if let MNoteKind::CallClobbers { mask } = note.kind {
             return mask | (1 << 30);
         }
@@ -67,54 +66,61 @@ fn call_clobbers(func: &MFunc<'_>, i: usize) -> u64 {
     CALL_CLOBBERS
 }
 
-fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<(u64, u64), Alloc<'a>> {
+fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> ScratchVecGuard<'a, (u64, u64)> {
     let n_blocks = func.block_insts.len();
-    let mut gen_kill = Vec::with_capacity_in(n_blocks, alloc);
-    let mut live = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        gen_kill.push((0, 0));
-        live.push((0, 0));
-    }
-    for &block in &func.block_order {
-        let mut incoming = 0;
-        let mut kill = 0;
-        for i in func.block_inst_range(block).rev() {
-            let Some(op) = func.ops.get(i) else { continue };
-            let (mut uses, mut defs) = explicit_phys_masks(op, &func.copy_pairs);
-            match op {
-                MOp::Ret => uses |= CALLEE_SAVED | u64::from(func.ret_live_gprs) | (0xffu64 << 32),
-                MOp::Bl | MOp::Blr { .. } => {
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut gen_kill = LinearGuard::new(BrandedVec::from_elem_in(cx, (0u64, 0u64), n_blocks), |v| v.free(cx));
+        let mut worklist = LinearGuard::new(BrandedVec::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut in_queue = LinearGuard::new(BrandedVec::from_elem_in(cx, false, n_blocks), |v| v.free(cx));
+        let mut live = with alloc = alloc { vec_filled(n_blocks, (0u64, 0u64)) };
+        for &block in func.block_order.as_slice() {
+            let mut incoming = 0;
+            let mut kill = 0;
+            for i in func.block_inst_range(block).rev() {
+                let Some(op) = func.ops.get(i) else { continue };
+                let (mut uses, mut defs) = explicit_phys_masks(op, &func.copy_pairs);
+                if matches!(op, MOp::Ret) {
+                    uses |= CALLEE_SAVED | u64::from(func.ret_live_gprs) | (0xffu64 << 32);
+                } else if matches!(op, MOp::Bl | MOp::Blr { .. }) {
                     uses |= CALL_ARGS | preg_mask(PReg::Sp);
                     defs |= call_clobbers(func, i);
+                } else if matches!(op, MOp::BExt | MOp::Br { .. }) {
+                    uses |= CALL_ARGS | CALLEE_SAVED;
                 }
-                MOp::BExt | MOp::Br { .. } => uses |= CALL_ARGS | CALLEE_SAVED,
-                _ => {}
+                incoming = uses | (incoming & !defs);
+                kill |= defs;
             }
-            incoming = uses | (incoming & !defs);
-            kill |= defs;
-        }
-        if let Some(slot) = gen_kill.get_mut(to_idx(block.0)) {
-            *slot = (incoming, kill);
-        }
-    }
-    loop {
-        let mut changed = false;
-        for &block in func.block_order.iter().rev() {
-            let out = func.block_succs(block).iter().fold(0, |mask, succ| {
-                mask | live.get(to_idx(succ.0)).map_or(u64::MAX, |&(ins, _)| ins)
-            });
             let id = to_idx(block.0);
-            let Some(&(incoming, kill)) = gen_kill.get(id) else { continue };
-            if let Some(slot) = live.get_mut(id) {
-                let ins = incoming | (out & !kill);
-                changed |= slot.0 != ins;
-                *slot = (ins, out);
+            if let Some(slot) = gen_kill.get_mut(id) {
+                *slot = (incoming, kill);
+                worklist.push(cx, block);
+                set_at(&mut in_queue, id, true);
             }
         }
-        if !changed {
-            return live;
+        // Pop in reverse layout order initially. Only live-in propagates across an edge.
+        while let Some(block) = worklist.pop() {
+            let id = to_idx(block.0);
+            set_at(&mut in_queue, id, false);
+            let out = func.block_succs(block).iter().fold(0, |mask, succ| {
+                mask | live.as_slice().get(to_idx(succ.0)).map_or(u64::MAX, |&(ins, _)| ins)
+            });
+            let (incoming, kill): (u64, u64) = at(&gen_kill, id, (u64::MAX, 0));
+            let ins = incoming | (out & !kill);
+            let prev_in: u64 = at(live.as_slice(), id, (u64::MAX, 0)).0;
+            set_at(live.as_mut_slice(), id, (ins, out));
+            if ins != prev_in {
+                for &pred in func.block_preds(block) {
+                    if let Some(queued) = in_queue.get_mut(to_idx(pred.0)) {
+                        if !*queued {
+                            *queued = true;
+                            worklist.push(cx, pred);
+                        }
+                    }
+                }
+            }
         }
-    }
+        live
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,16 +166,18 @@ fn edge(func: &MFunc<'_>, pred: MBlock, block: MBlock, max: usize) -> Option<Edg
         if !movable(func, i) {
             return None;
         }
-        let (dst, value, wide) = match *func.ops.get(i)? {
-            MOp::Mov { dst, src, wide } if src.as_phys()?.gpr_or_zr_enc().is_some() => {
-                (dst, Value::Reg(src), wide)
-            }
-            MOp::MovImm { dst, imm, wide } => {
-                (dst, Value::Imm(if wide { imm } else { imm & 0xffff_ffff }), wide)
-            }
-            MOp::Nop => continue,
-            MOp::B { target } if target == join && i + 1 == range.end => break,
-            _ => return None,
+        let op = *func.ops.get(i)?;
+        let (dst, value, wide) = if let MOp::Mov { dst, src, wide } = op {
+            src.as_phys()?.gpr_or_zr_enc()?;
+            (dst, Value::Reg(src), wide)
+        } else if let MOp::MovImm { dst, imm, wide } = op {
+            (dst, Value::Imm(if wide { imm } else { imm & 0xffff_ffff }), wide)
+        } else if matches!(op, MOp::Nop) {
+            continue;
+        } else if matches!(op, MOp::B { target } if target == join && i + 1 == range.end) {
+            break;
+        } else {
+            return None;
         };
         if !matches!(dst, MReg::P(PReg::Gpr(0..=30))) || count == max {
             return None;
@@ -192,15 +200,14 @@ struct Branch {
 fn branch(func: &MFunc<'_>, block: MBlock, next: Option<MBlock>) -> Option<Branch> {
     let range = func.block_inst_range(block);
     let mut inst = range.end.checked_sub(1)?;
-    let (other, has_b) = match *func.ops.get(inst)? {
-        MOp::B { target } => {
-            if !movable(func, inst) {
-                return None;
-            }
-            inst = inst.checked_sub(1)?;
-            (target, true)
+    let (other, has_b) = if let MOp::B { target } = *func.ops.get(inst)? {
+        if !movable(func, inst) {
+            return None;
         }
-        _ => (next?, false),
+        inst = inst.checked_sub(1)?;
+        (target, true)
+    } else {
+        (next?, false)
     };
     if inst < range.start || !movable(func, inst) {
         return None;
@@ -232,11 +239,12 @@ impl Replacement {
 }
 
 fn hoist(func: &MFunc<'_>, br: &Branch, live: &[(u64, u64)]) -> Option<Replacement> {
-    let tested = match br.op {
-        MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. } | MOp::Tbz { rt, .. } | MOp::Tbnz { rt, .. } => {
-            reg_mask(rt)
-        }
-        _ => 0,
+    let tested = if let MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. }
+        | MOp::Tbz { rt, .. } | MOp::Tbnz { rt, .. } = br.op
+    {
+        reg_mask(rt)
+    } else {
+        0
     };
     for (removed, opposite) in [(br.taken, br.other), (br.other, br.taken)] {
         let Some(edge) = edge(func, br.block, removed, 4) else { continue };
@@ -261,9 +269,10 @@ fn select(dst: MReg, lhs: Value, rhs: Value, cond: MCond, wide: bool) -> Option<
         return Some(MOp::Csel { dst, rn, rm, cond, wide });
     }
     let (rn, imm, cond) = match (lhs, rhs) {
-        (a, Value::Imm(imm)) if reg(a).is_some() => (reg(a)?, imm, cond),
+        (Value::Reg(rn), Value::Imm(imm)) => (rn, imm, cond),
+        (Value::Imm(0), Value::Imm(imm)) => (MReg::XZR, imm, cond),
         (Value::Imm(imm), b) => (reg(b)?, imm, cond.invert()),
-        _ => return None,
+        (Value::Reg(_), Value::Reg(_)) => return None,
     };
     let rm = MReg::XZR;
     match imm {
@@ -307,16 +316,17 @@ fn diamond(func: &MFunc<'_>, br: &Branch) -> Option<Replacement> {
     }
     let t = edge(func, br.block, br.taken, 3);
     let f = edge(func, br.block, br.other, 3);
-    let (a, b, removed) = match (t, f) {
-        (Some(t), _) if t.join == br.other => (t, None, [Some(br.taken), None]),
-        (_, Some(f)) if f.join == br.taken => {
-            cond = cond.invert();
-            (f, None, [Some(br.other), None])
+    let (a, b, removed) = if t.as_ref().is_some_and(|edge| edge.join == br.other) {
+        (t?, None, [Some(br.taken), None])
+    } else if f.as_ref().is_some_and(|edge| edge.join == br.taken) {
+        cond = cond.invert();
+        (f?, None, [Some(br.other), None])
+    } else {
+        let (t, f) = (t?, f?);
+        if t.join != f.join || t.moves().count() != f.moves().count() {
+            return None;
         }
-        (Some(t), Some(f)) if t.join == f.join && t.moves().count() == f.moves().count() => {
-            (t, Some(f), [Some(br.taken), Some(br.other)])
-        }
-        _ => return None,
+        (t, Some(f), [Some(br.taken), Some(br.other)])
     };
     if sequential_dependency(&a) || b.as_ref().is_some_and(sequential_dependency) {
         return None;
@@ -345,14 +355,12 @@ fn diamond(func: &MFunc<'_>, br: &Branch) -> Option<Replacement> {
     Some(Replacement::Select { ops, join: a.join, removed })
 }
 
-fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, alloc: Alloc<'a>) {
+fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, alloc: Alloc<'a>) -> Option<()> {
     let mut out = MFunc::with_rebuild_capacity(func, false, 8, 0, alloc);
-    for &align in &func.block_align16 {
+    for &align in func.block_align16.as_slice() {
         out.new_block(align);
     }
-    out.notes.extend_from_slice(&func.notes);
-    out.vreg_class.extend_from_slice(&func.vreg_class);
-    out.copy_pairs.extend_from_slice(&func.copy_pairs);
+    out.copy_metadata_from(func);
     let next = func
         .block_order
         .iter()
@@ -360,7 +368,7 @@ fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, all
         .skip(1)
         .copied()
         .find(|&block| !replacement.removes(block));
-    for &block in &func.block_order {
+    for &block in func.block_order.as_slice() {
         if replacement.removes(block) {
             continue;
         }
@@ -368,51 +376,56 @@ fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, all
         let range = func.block_inst_range(block);
         if block == br.block {
             for i in range.start..br.inst {
-                copy_inst(func, &mut out, i);
+                out.copy_inst_from(func, i)?;
             }
             let use_flag = func.vflag_use.get(br.inst).copied().unwrap_or(NO_VFLAG);
             match replacement {
                 Replacement::Hoist { edge, taken, other, .. } => {
                     for mov in edge.moves() {
-                        copy_inst(func, &mut out, mov.inst);
+                        out.copy_inst_from(func, mov.inst)?;
                     }
                     if taken != other {
-                        let inst = out.push_inst(retarget(br.op, *taken), flags(func, br.inst));
+                        let inst = out.try_push_inst(retarget(br.op, *taken), flags(func, br.inst))?;
                         out.set_vflag_use(inst, use_flag);
                     }
                     if Some(*other) != next || (taken != other && br.has_b) {
-                        out.push_inst(MOp::B { target: *other }, MInstFlags::TERMINATOR);
+                        out.try_push_inst(MOp::B { target: *other }, MInstFlags::TERMINATOR)?;
                     }
                 }
                 Replacement::Select { ops, join, .. } => {
                     for &op in ops.iter().flatten() {
-                        let inst = out.push_inst(op, MInstFlags::NONE);
+                        let inst = out.try_push_inst(op, MInstFlags::NONE)?;
                         out.set_vflag_use(inst, use_flag);
                     }
                     if Some(*join) != next {
-                        out.push_inst(MOp::B { target: *join }, MInstFlags::TERMINATOR);
+                        out.try_push_inst(MOp::B { target: *join }, MInstFlags::TERMINATOR)?;
                     }
                 }
             }
         } else {
             for i in range {
-                copy_inst(func, &mut out, i);
+                out.copy_inst_from(func, i)?;
             }
         }
         out.end_block(block);
     }
     out.rebuild_cfg(alloc);
     *func = out;
+    Some(())
 }
 
-// Opaque branches, returns and exception instructions have implicit control-flow or
-// register effects. PC-relative instructions also cannot follow a layout rewrite.
+// Layout rewrites and shrink wrapping also need to guard implicit register
+// effects of system instructions, including SP and LR in PACIASP.
 pub(super) const fn raw_cfg_or_layout_dependent(word: u32) -> bool {
-    (word & 0x1c00_0000) == 0x1400_0000
+    (word >> 24) == 0xd5 || raw_control_or_pc_relative(word)
+}
+
+// The branch/exception/system encoding group includes D5 system words such
+// as DMB and CLREX. Local passes can pin these at the instruction itself.
+pub(super) const fn raw_control_or_pc_relative(word: u32) -> bool {
+    ((word & 0x1c00_0000) == 0x1400_0000 && (word >> 24) != 0xd5)
         || (word & 0x1f00_0000) == 0x1000_0000
         || (word & 0x3b00_0000) == 0x1800_0000
-        || (word & 0xfe00_0000) == 0xd600_0000
-        || (word & 0xff00_0000) == 0xd400_0000
 }
 
 pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> EdgeCselStats {
@@ -420,31 +433,67 @@ pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) ->
     if func.is_ssa
         || func.ops.is_empty()
         || func.block_order.len() < 2
-        || func.notes.iter().any(|note| {
+        || func.notes().iter().any(|note| {
             matches!(note.kind, MNoteKind::JumpTableAnchor { .. } | MNoteKind::Unwind { .. })
         })
-        || func.ops.iter().enumerate().any(|(i, op)| match *op {
-            MOp::Br { .. } => !flags(func, i).contains(MInstFlags::CALL),
-            MOp::RawWord { word, .. } => {
+        || func.ops.iter().enumerate().any(|(i, op)| {
+            if let MOp::RawWord { word, .. } = *op {
                 raw_cfg_or_layout_dependent(word) || flags(func, i).contains(MInstFlags::CALL)
+            } else {
+                matches!(op, MOp::Br { .. }) && !flags(func, i).contains(MInstFlags::CALL)
             }
-            _ => false,
         })
     {
         return stats;
     }
     func.rebuild_cfg(alloc);
+    // Rewrites only contract single-predecessor move blocks. Paths between
+    // surviving blocks retain their dominance relationships and block IDs.
+    let mut dominators = None;
+    let Some(&entry) = func.block_order.first() else { return stats };
+    let mut is_backedge = |func: &MFunc<'_>, block: MBlock, join: MBlock| {
+        if join == entry || join == block {
+            return true;
+        }
+        // A reachable header needs an entry path besides the two diamond arms.
+        if func.block_preds(join).len() <= 2 {
+            return false;
+        }
+        let cfg = dominators.get_or_insert_with(|| {
+            CfgAnalysis::build_from_edges(
+                func.block_insts.len(),
+                entry.0,
+                |b, emit| {
+                    for succ in func.block_succs(MBlock(b)) {
+                        emit(succ.0);
+                    }
+                },
+                alloc,
+            )
+        });
+        cfg.dominates(join.0, block.0)
+    };
     for _ in 0..16 {
         let live = live_in(func, alloc);
-        let find = |phase_a| {
+        let mut find = |phase_a| {
             func.block_order.iter().enumerate().find_map(|(i, &block)| {
                 let br = branch(func, block, func.block_order.get(i + 1).copied())?;
                 let replacement =
-                    if phase_a { hoist(func, &br, &live) } else { diamond(func, &br) }?;
+                    if phase_a { hoist(func, &br, live.as_slice()) } else { diamond(func, &br) }?;
+                if let Replacement::Select { join, .. } = &replacement {
+                    // A select feeding the loop header makes the next iteration
+                    // wait on this comparison.
+                    if is_backedge(func, block, *join) {
+                        return None;
+                    }
+                }
                 Some((br, replacement))
             })
         };
         let Some((br, replacement)) = find(false).or_else(|| find(true)) else { break };
+        if rewrite(func, &br, &replacement, alloc).is_none() {
+            break;
+        }
         match &replacement {
             Replacement::Hoist { edge, .. } => {
                 stats.moves_hoisted += u32::try_from(edge.moves().count()).unwrap_or(0);
@@ -456,7 +505,6 @@ pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) ->
                     u32::try_from(removed.iter().flatten().count()).unwrap_or(0);
             }
         }
-        rewrite(func, &br, &replacement, alloc);
     }
     stats
 }
@@ -493,17 +541,17 @@ pub(super) fn test_executable<'a>(
     use blaze_launch_rt::exec::Executable;
 
     assert_eq!(mverify(func), Ok(()));
-    let encoded = mencode_preverified(func, alloc).expect("encode verified fixture");
-    Executable::written(encoded.words.len() * 4, 0, |code, _| {
-        for (out, word) in code.chunks_exact_mut(4).zip(encoded.words.iter()) {
+    let encoded = crate::test_support::must_ok_msg(mencode_preverified(func, alloc), "encode verified fixture");
+    crate::test_support::must_ok_msg(Executable::written(encoded.words.len() * 4, 0, |code, _| {
+        for (out, word) in code.chunks_exact_mut(4).zip(encoded.words.as_slice()) {
             out.copy_from_slice(&word.to_le_bytes());
         }
-    })
-    .expect("map fixture executable")
+    }), "map fixture executable")
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok_msg, must_some_msg};
     use blaze_own::Alloc;
     use blaze_sim::{Broke, Config, Tape};
     use blaze_tier::Os;
@@ -615,6 +663,42 @@ mod tests {
     }
 
     #[test]
+    fn live_in_propagates_around_backedge_and_through_entry_chain() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut func = new_func(alloc);
+        let entry = func.new_block(false);
+        let setup = func.new_block(false);
+        let header = func.new_block(false);
+        let latch = func.new_block(false);
+        func.begin_block(entry);
+        func.push_inst(MOp::B { target: setup }, TERM);
+        func.end_block(entry);
+        func.begin_block(setup);
+        func.push_inst(mov(X9, X1), MInstFlags::NONE);
+        func.push_inst(MOp::B { target: header }, TERM);
+        func.end_block(setup);
+        func.begin_block(header);
+        func.push_inst(mov(X0, X9), MInstFlags::NONE);
+        func.push_inst(MOp::B { target: latch }, TERM);
+        func.end_block(header);
+        func.begin_block(latch);
+        func.push_inst(mov(X3, X2), MInstFlags::NONE);
+        func.push_inst(MOp::B { target: header }, TERM);
+        func.end_block(latch);
+        func.rebuild_cfg(alloc);
+
+        let live = super::live_in(&func, alloc);
+        let before_setup: u64 = (1 << 1) | (1 << 2);
+        let in_loop: u64 = (1 << 2) | (1 << 9);
+        assert_eq!(live.as_slice(), &[
+            (before_setup, before_setup),
+            (before_setup, in_loop),
+            (in_loop, in_loop),
+            (in_loop, in_loop),
+        ]);
+    }
+
+    #[test]
     fn edge_hoist_eliminates_dead_move_trampoline() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut func = trampoline(alloc, X9, X0, false);
@@ -649,7 +733,7 @@ mod tests {
             assert_eq!(mverify(&func), Ok(()));
             let stats = optimize_edge_csel_post_ra(&mut func, alloc);
             assert_eq!(
-                usize::try_from(stats.csels_emitted).expect("fixture select count"),
+                must_ok_msg(usize::try_from(stats.csels_emitted), "fixture select count"),
                 taken.len()
             );
             assert!(stats.trampolines_eliminated > 0);
@@ -663,6 +747,58 @@ mod tests {
                 assert!(matches!(func.ops.get(3), Some(MOp::Csinv { dst: X3, .. })));
             }
             assert!(func.vflag_use.iter().skip(1).take(taken.len()).all(|&id| id == vuse));
+            assert_eq!(mverify(&func), Ok(()));
+        }
+    }
+
+    #[test]
+    fn edge_csel_guards_loop_carried_moves_independent_of_layout() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for backedge in [true, false] {
+            let mut func = new_func(alloc);
+            let entry = func.new_block(false);
+            let join = func.new_block(false);
+            let branch = func.new_block(false);
+            let edge = func.new_block(false);
+            let exit = func.new_block(false);
+            func.begin_block(entry);
+            if !backedge {
+                func.push_inst(MOp::Cbz { rt: X3, target: branch, wide: true }, TERM);
+            }
+            func.push_inst(MOp::B { target: join }, TERM);
+            func.end_block(entry);
+            // Lay out the join before the branch even in the acyclic case.
+            func.begin_block(join);
+            if backedge {
+                func.push_inst(MOp::Cbz { rt: X0, target: branch, wide: true }, TERM);
+            } else {
+                func.push_inst(mov(X1, X0), MInstFlags::NONE);
+            }
+            func.push_inst(MOp::B { target: exit }, TERM);
+            func.end_block(join);
+            func.begin_block(branch);
+            let cmp = func.push_inst(
+                MOp::CmpImm { rn: X1, imm12: 0, shift12: false, wide: true },
+                MInstFlags::NONE,
+            );
+            func.set_vflag_def(cmp, VFLAG);
+            let br = func.push_inst(MOp::BCond { cond: MCond::Eq, target: edge }, TERM);
+            func.set_vflag_use(br, VFLAG);
+            func.push_inst(MOp::B { target: join }, TERM);
+            func.end_block(branch);
+            func.begin_block(edge);
+            func.push_inst(mov(X0, X2), MInstFlags::NONE);
+            func.push_inst(MOp::B { target: join }, TERM);
+            func.end_block(edge);
+            func.begin_block(exit);
+            func.push_inst(MOp::Ret, TERM);
+            func.end_block(exit);
+            func.rebuild_cfg(alloc);
+            assert_eq!(func.block_preds(join).len(), 3);
+            assert_eq!(mverify(&func), Ok(()));
+            let stats = optimize_edge_csel_post_ra(&mut func, alloc);
+            assert_eq!(stats.csels_emitted, u32::from(!backedge));
+            assert_eq!(func.block_order.contains(&edge), backedge);
             assert_eq!(mverify(&func), Ok(()));
         }
     }
@@ -717,10 +853,12 @@ mod tests {
         let mut block = func.block_order[0];
         let slot = |r: MReg| match r {
             MReg::P(PReg::Gpr(n)) => usize::from(n),
-            MReg::XZR => 31,
-            _ => panic!("unexpected register {r:?}"),
+            MReg::P(PReg::Xzr) => 31,
+            MReg::V(_) | MReg::P(PReg::Sp | PReg::V(_) | PReg::Nzcv) => {
+                panic!("unexpected register {r:?}")
+            }
         };
-        for _ in &func.block_order {
+        for _ in func.block_order.as_slice() {
             let mut target = None;
             for i in func.block_inst_range(block) {
                 match func.ops[i] {
@@ -746,14 +884,92 @@ mod tests {
                     MOp::BCond { cond: MCond::Eq, .. } | MOp::Cbz { wide: true, .. } => {}
                     MOp::B { target: next } => target = Some(next),
                     MOp::Ret => return reg[0],
-                    op => panic!("unexpected fixture instruction {op:?}"),
+                    op @ (MOp::Mov { .. }
+                        | MOp::MovImm { .. }
+                        | MOp::MovSp { .. }
+                        | MOp::AddImm { .. }
+                        | MOp::SubImm { .. }
+                        | MOp::AddReg { .. }
+                        | MOp::SubReg { .. }
+                        | MOp::AddExt { .. }
+                        | MOp::SubExt { .. }
+                        | MOp::LogicalImm { .. }
+                        | MOp::LogicalReg { .. }
+                        | MOp::Mvn { .. }
+                        | MOp::ShiftVar { .. }
+                        | MOp::Ubfm { .. }
+                        | MOp::Sbfm { .. }
+                        | MOp::Bfxil { .. }
+                        | MOp::Extr { .. }
+                        | MOp::Rbit { .. }
+                        | MOp::Clz { .. }
+                        | MOp::Rev { .. }
+                        | MOp::Mul { .. }
+                        | MOp::Madd { .. }
+                        | MOp::Msub { .. }
+                        | MOp::Umulh { .. }
+                        | MOp::Smulh { .. }
+                        | MOp::CarryAddSub { .. }
+                        | MOp::Udiv { .. }
+                        | MOp::Sdiv { .. }
+                        | MOp::Umin { .. }
+                        | MOp::Umax { .. }
+                        | MOp::Smin { .. }
+                        | MOp::Smax { .. }
+                        | MOp::CmpImm { .. }
+                        | MOp::CmpReg { .. }
+                        | MOp::TstImm { .. }
+                        | MOp::TstReg { .. }
+                        | MOp::CcmpImm { .. }
+                        | MOp::CcmpReg { .. }
+                        | MOp::Csel { .. }
+                        | MOp::Csinc { .. }
+                        | MOp::Csinv { .. }
+                        | MOp::Csneg { .. }
+                        | MOp::Ldr { .. }
+                        | MOp::Str { .. }
+                        | MOp::Ldp { .. }
+                        | MOp::Stp { .. }
+                        | MOp::FpAlu { .. }
+                        | MOp::FpCmp { .. }
+                        | MOp::Fcsel { .. }
+                        | MOp::VecAlu { .. }
+                        | MOp::Adrp { .. }
+                        | MOp::AddLo12 { .. }
+                        | MOp::AdrTable { .. }
+                        | MOp::Bl
+                        | MOp::BExt
+                        | MOp::Blr { .. }
+                        | MOp::Br { .. }
+                        | MOp::BCond { .. }
+                        | MOp::Cbz { .. }
+                        | MOp::Cbnz { .. }
+                        | MOp::Tbz { .. }
+                        | MOp::Tbnz { .. }
+                        | MOp::Brk { .. }
+                        | MOp::Prfm { .. }
+                        | MOp::Crc32 { .. }
+                        | MOp::Sha256H { .. }
+                        | MOp::Sha256H2 { .. }
+                        | MOp::Sha256Su0 { .. }
+                        | MOp::Sha256Su1 { .. }
+                        | MOp::Ldar { .. }
+                        | MOp::Stlr { .. }
+                        | MOp::LseRmw { .. }
+                        | MOp::LseCas { .. }
+                        | MOp::Ldxr { .. }
+                        | MOp::Stxr { .. }
+                        | MOp::Udf
+                        | MOp::Nop
+                        | MOp::ParallelCopy { .. }
+                        | MOp::RawWord { .. }) => panic!("unexpected fixture instruction {op:?}"),
                 }
                 if target.is_some() {
                     break;
                 }
             }
             block = target.unwrap_or_else(|| {
-                *func.block_order.iter().skip_while(|&&id| id != block).nth(1).expect("fallthrough")
+                *must_some_msg(func.block_order.iter().skip_while(|&&id| id != block).nth(1), "fallthrough")
             });
         }
         panic!("fixture did not return");
@@ -803,6 +1019,59 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn edge_hoist_preserves_internal_fast_call_and_tailcall_args() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (call_op, call_flags, is_tail) in [
+            (MOp::Bl, MInstFlags::CALL, false),
+            (MOp::BExt, MInstFlags::TERMINATOR, true),
+        ] {
+            let mut func = new_func(alloc);
+            let entry = func.new_block(false);
+            let taken = func.new_block(false);
+            let call_blk = func.new_block(false);
+            let join = func.new_block(false);
+            let exit = func.new_block(false);
+            func.begin_block(entry);
+            func.push_inst(MOp::Cbnz { rt: X0, target: taken, wide: true }, TERM);
+            func.push_inst(MOp::B { target: call_blk }, TERM);
+            func.end_block(entry);
+            func.begin_block(taken);
+            func.push_inst(mov(X9, X1), MInstFlags::NONE);
+            func.push_inst(MOp::B { target: join }, TERM);
+            func.end_block(taken);
+            func.begin_block(call_blk);
+            func.push_inst(call_op, call_flags);
+            if !is_tail {
+                func.push_inst(MOp::B { target: exit }, TERM);
+            }
+            func.end_block(call_blk);
+            func.begin_block(join);
+            func.push_inst(
+                MOp::AddImm {
+                    dst: X0,
+                    rn: X9,
+                    imm12: 1,
+                    shift12: false,
+                    wide: true,
+                    sets_flags: false,
+                },
+                MInstFlags::NONE,
+            );
+            func.push_inst(MOp::B { target: exit }, TERM);
+            func.end_block(join);
+            func.begin_block(exit);
+            func.push_inst(MOp::Ret, TERM);
+            func.end_block(exit);
+            func.rebuild_cfg(alloc);
+            assert_eq!(mverify(&func), Ok(()));
+            // X9 is an InternalFast argument register read implicitly by Bl/BExt on call_blk;
+            // hoisting `mov x9, x1` above `cbnz` would clobber the ninth call argument.
+            assert_eq!(optimize_edge_csel_post_ra(&mut func, alloc), EdgeCselStats::default());
+            assert_eq!(mverify(&func), Ok(()));
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ use std::string::String;
 use crate::body::{BinOp, BindAnn, BodyView, Expr, IntSuffix, Lit, Pat, Stmt};
 use crate::columns::Checked;
 use crate::error::CheckError;
+use crate::fixture::ordinal;
 use crate::ids::{Edition, ExprId, IntTy, ItemKey, List, Name, PatId, Range, ScopeId, StmtId};
 use crate::machine::Plant;
 use crate::portable::PTys;
@@ -54,14 +55,14 @@ impl BodyBuf {
     }
 
     fn expr(&mut self, e: Expr) -> ExprId {
-        let at = self.exprs.len() as u32;
+        let at = ordinal(self.exprs.len());
         self.exprs.push(e);
         self.expr_ranges.push(Range { start: at, end: at + 1 });
         ExprId(at)
     }
 
     fn bind(&mut self, name: u64) -> PatId {
-        let at = self.pats.len() as u32;
+        let at = ordinal(self.pats.len());
         self.pats.push(Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name(name), sub: None, ty: None });
         self.pat_ranges.push(Range { start: at, end: at + 1 });
         PatId(at)
@@ -96,6 +97,14 @@ impl BodyBuf {
             fmt_uses: &[],
             coroutine: None,
             super_lets: &[],
+            fn_mode: blaze_zir::FnMode::Exec,
+            source_exprs: &[],
+            source_pats: &[],
+            ghost_lets: &[],
+            ghost_blocks: &[],
+            proof_blocks: &[],
+            decreases: &[],
+            recommends: &[],
             asm_pieces: &[],
             asm_operands: &[],
             asm_clobbers: &[],
@@ -103,6 +112,7 @@ impl BodyBuf {
             call_arg_ints: &[],
             legacy_args: &[],
             unsafe_blocks: &[],
+            synthetic_matches: &[],
             expr_editions: &[],
             pat_editions: &[],
             record_expr_schemas: &[],
@@ -135,17 +145,17 @@ fn field_name(j: u32) -> Name {
 }
 
 fn draw_case(tape: &Tape) -> Case {
-    let n_structs = tape.range(1..4, "structs") as u32;
+    let n_structs = u32::try_from(tape.range(1..4, "structs")).expect("bounded draw");
     let mut structs = Vec::new_in(TestHeap);
     for i in 0..n_structs {
-        let n_fields = tape.range(1..4, "fields") as u32;
+        let n_fields = u32::try_from(tape.range(1..4, "fields")).expect("bounded draw");
         let mut fields = Vec::new_in(TestHeap);
         for j in 0..n_fields {
             let ty = match tape.below(if i == 0 { 3 } else { 4 }, "field type") {
                 0 => FieldTy::I32,
                 1 => FieldTy::U8,
                 2 => FieldTy::Bool,
-                _ => FieldTy::Struct(tape.below(u64::from(i), "inner struct") as u32),
+                _ => FieldTy::Struct(u32::try_from(tape.below(u64::from(i), "inner struct")).expect("bounded draw")),
             };
             fields.push((field_name(j), ty));
         }
@@ -153,12 +163,12 @@ fn draw_case(tape: &Tape) -> Case {
     }
     let edition = if tape.coin("edition 2024") { Edition::E2024 } else { Edition::E2021 };
     let mut body = BodyBuf::new(edition);
-    let n_params = tape.range(1..3, "params") as u32;
+    let n_params = u32::try_from(tape.range(1..3, "params")).expect("bounded draw");
     let mut params = Vec::new_in(TestHeap);
     // Each binding and, for a struct-typed one, its struct.
     let mut locals: Vec<(PatId, Option<u32>), TestHeap> = Vec::new_in(TestHeap);
     for k in 0..n_params {
-        let s = tape.below(u64::from(n_structs), "param struct") as u32;
+        let s = u32::try_from(tape.below(u64::from(n_structs), "param struct")).expect("bounded draw");
         params.push(FieldTy::Struct(s));
         let p = body.bind(u64::from(k));
         body.params.push(p);
@@ -170,20 +180,20 @@ fn draw_case(tape: &Tape) -> Case {
     for k in 0..lets {
         let (e, s) = draw_expr(tape, &mut body, &locals, &structs);
         let p = body.bind(1000 + k);
-        let st = StmtId(body.stmts.len() as u32);
+        let st = StmtId(ordinal(body.stmts.len()));
         body.stmts.push(Stmt::Let { pat: p, ty: None, init: Some(e), else_: None });
         stmt_ids.push(st);
         locals.push((p, s));
         last = Some(p);
     }
-    let start = body.stmt_lists.len() as u32;
+    let start = ordinal(body.stmt_lists.len());
     body.stmt_lists.extend_from_slice(&stmt_ids);
     let tail = match last {
         Some(p) if tape.coin("tail is the last let") => Some(body.expr(Expr::Local(p))),
-        _ => Some(body.expr(Expr::Lit(Lit::Int(None)))),
+        Some(_) | None => Some(body.expr(Expr::Lit(Lit::Int(None)))),
     };
     let root = body.expr(Expr::Block {
-        stmts: List { start, len: stmt_ids.len() as u32 },
+        stmts: List { start, len: ordinal(stmt_ids.len()) },
         tail,
         scope: ScopeId(0),
     });
@@ -210,12 +220,12 @@ fn draw_expr(
             let mut base = body.expr(Expr::Local(p));
             let mut at = s;
             for _ in 0..1 + tape.below(2, "field depth") {
-                let j = tape.below(4, "field") as u32;
+                let j = u32::try_from(tape.below(4, "field")).expect("bounded draw");
                 base = body.expr(Expr::Field { base, name: field_name(j) });
                 at = at.and_then(|i| {
-                    structs[i as usize].fields.iter().find(|(n, _)| *n == field_name(j)).and_then(|(_, t)| match *t {
+                    structs[crate::u32_to_usize(i)].fields.iter().find(|(n, _)| *n == field_name(j)).and_then(|(_, t)| match *t {
                         FieldTy::Struct(k) => Some(k),
-                        _ => None,
+                        FieldTy::I32 | FieldTy::U8 | FieldTy::Bool => None,
                     })
                 });
             }
@@ -274,7 +284,7 @@ fn read_list_property(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let case = draw_case(tape);
     let w = world(&case);
     let first = done(&case, &w, plant)?;
-    for i in 0..case.structs.len() as u32 {
+    for i in 0..ordinal(case.structs.len()) {
         if first.reads.holds(&Question::Adt(struct_key(i))) {
             continue;
         }
@@ -404,7 +414,7 @@ fn restarts_property(tape: &Tape, hints_mode: Hints) -> Result<(), Broke> {
     };
     match o {
         Outcome::Done(c) if c == full => {}
-        _ => return Err(Broke::Oracle(String::from("the logged run's outcome differs from the unlogged one"))),
+        Outcome::Done(_) | Outcome::Need(_) => return Err(Broke::Oracle(String::from("the logged run's outcome differs from the unlogged one"))),
     }
     if log.asks.iter().any(|a| a.missing) {
         return Err(Broke::Oracle(String::from("a full world's log has a missing ask")));
@@ -416,7 +426,7 @@ fn restarts_property(tape: &Tape, hints_mode: Hints) -> Result<(), Broke> {
     }
     let mut hints = Needs::new_in(blaze_own::testing::heap().alloc());
     // Room for the control's lost rounds (at most the prediction, itself at most this).
-    let bound = 2 * (full.reads.questions().len() as u32 + 2);
+    let bound = 2 * (ordinal(full.reads.questions().len()) + 2);
     for entries in 1..=bound {
         match run(&case, &w, &hints, Plant::None) {
             Ok(Outcome::Done(_)) => {
@@ -618,16 +628,16 @@ fn five_fields() -> Case {
         body.params.push(p);
     }
     for k in 0..5u32 {
-        let base = body.expr(Expr::Local(body.params[k as usize]));
+        let base = body.expr(Expr::Local(body.params[crate::u32_to_usize(k)]));
         let e = body.expr(Expr::Field { base, name: field_name(0) });
         let a = body.bind(1000 + u64::from(k));
-        stmt_ids.push(StmtId(body.stmts.len() as u32));
+        stmt_ids.push(StmtId(ordinal(body.stmts.len())));
         body.stmts.push(Stmt::Let { pat: a, ty: None, init: Some(e), else_: None });
     }
-    let start = body.stmt_lists.len() as u32;
+    let start = ordinal(body.stmt_lists.len());
     body.stmt_lists.extend_from_slice(&stmt_ids);
     let tail = Some(body.expr(Expr::Lit(Lit::Int(None))));
-    let root = body.expr(Expr::Block { stmts: List { start, len: stmt_ids.len() as u32 }, tail, scope: ScopeId(0) });
+    let root = body.expr(Expr::Block { stmts: List { start, len: ordinal(stmt_ids.len()) }, tail, scope: ScopeId(0) });
     Case { structs, params, body, root }
 }
 
@@ -776,6 +786,7 @@ fn record_schema_and_infer_non_unification() {
 /// Minimal allocator-backed world for unit-testing union coercions, union pattern narrowing,
 /// and structural records without `Global`.
 struct SigWorld<'a> {
+    nominal: Option<crate::comptime_types::ComptimeAlias<'a>>,
     owner: ItemKey,
     types: crate::portable::PortableTys<'a>,
     inputs: blaze_own::Vec<crate::portable::PTy, Alloc<'a>>,
@@ -792,11 +803,29 @@ impl<'a> SigWorld<'a> {
     ) -> SigWorld<'a> {
         let mut ins = blaze_own::Vec::with_capacity_in(inputs.len(), alloc);
         ins.extend_from_slice(inputs);
-        SigWorld { owner, types, inputs: ins, output }
+        SigWorld { owner, types, inputs: ins, output, nominal: None }
     }
 }
 
+pub(crate) fn nominal_world<'a>(
+    owner: ItemKey,
+    alias: crate::comptime_types::ComptimeAlias<'a>,
+    alloc: Alloc<'a>,
+) -> impl crate::world::World + 'a {
+    let mut types = crate::portable::PortableTys::new_in(alloc);
+    let output = types.intern(crate::portable::PNode::Bool).unwrap();
+    let mut world = SigWorld::new(owner, types, &[], output, alloc);
+    world.nominal = Some(alias);
+    world
+}
+
 impl crate::world::World for SigWorld<'_> {
+    fn comptime_type_nominal(
+        &self, _: crate::world::Seal, item: ItemKey,
+    ) -> crate::world::Fetch<Option<crate::comptime_types::ComptimeAlias<'_>>> {
+        Ok(self.nominal.filter(|_| item == self.owner))
+    }
+
     fn fn_sig(&self, _: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::FnSig<'_>>> {
         if item != self.owner {
             return Ok(None);
@@ -811,6 +840,7 @@ impl crate::world::World for SigWorld<'_> {
             output: self.output,
             types: self.types.view(),
             c_variadic: false,
+            fn_mode: crate::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -914,6 +944,14 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
         fmt_uses: &[],
         coroutine: None,
         super_lets: &[],
+        fn_mode: blaze_zir::FnMode::Exec,
+        source_exprs: &[],
+        source_pats: &[],
+        ghost_lets: &[],
+        ghost_blocks: &[],
+        proof_blocks: &[],
+        decreases: &[],
+        recommends: &[],
         asm_pieces: &[],
         asm_operands: &[],
         asm_clobbers: &[],
@@ -921,6 +959,7 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
         call_arg_ints: &[],
         legacy_args: &[],
         unsafe_blocks: &[],
+        synthetic_matches: &[],
         expr_editions: &[],
         pat_editions: &[],
         record_expr_schemas: &[],
@@ -1236,7 +1275,7 @@ fn structural_records_literal_field_update_and_destructure() {
     ];
     let mut expr_ranges = blaze_own::Vec::with_capacity_in(exprs.len(), alloc);
     for i in 0..exprs.len() {
-        expr_ranges.push(Range { start: 100 + i as u32, end: 101 + i as u32 });
+        expr_ranges.push(Range { start: 100 + ordinal(i), end: 101 + ordinal(i) });
     }
     let field_inits = [
         // Written in reversed order: b then a!
@@ -1825,17 +1864,17 @@ fn inferred_enum_variants_resolve_bidirectionally_and_diagnose_errors() {
         let p0 = fx.param(0);
         let p1 = fx.param(1);
         let (rp0, rp1) = (fx.r(Mutbl::Not, p0), fx.r(Mutbl::Not, p1));
-        let partial_eq = fx.tr("PartialEq", 2, std::vec![], &[]);
+        let partial_eq = fx.tr("PartialEq", 2, Default::default(), &[]);
         fx.lang(LangItem::PartialEq, partial_eq);
         fx.trait_fn(partial_eq, "eq", true, &[rp0, rp1], bool_);
-        fx.imp("eq for Mode", 0, mode_ty, Some((partial_eq, &[mode_ty])), &[], std::vec![]);
+        fx.imp("eq for Mode", 0, mode_ty, Some((partial_eq, &[mode_ty])), &[], Default::default());
 
-        let _take_mode = fx.func("take_mode", 0, &[mode_ty], unit, std::vec![]);
-        let _take_cfg = fx.func("take_cfg", 0, &[cfg_rec], unit, std::vec![]);
-        let owner_ok = fx.func("ok_cases", 0, &[mode_ty, ref_mode_ty], mode_ty, std::vec![]);
-        let owner_unconstrained = fx.func("err_unconstrained", 0, &[], unit, std::vec![]);
-        let owner_not_enum = fx.func("err_not_enum", 0, &[], u32_, std::vec![]);
-        let owner_unknown = fx.func("err_unknown", 0, &[], mode_ty, std::vec![]);
+        let _take_mode = fx.func("take_mode", 0, &[mode_ty], unit, Default::default());
+        let _take_cfg = fx.func("take_cfg", 0, &[cfg_rec], unit, Default::default());
+        let owner_ok = fx.func("ok_cases", 0, &[mode_ty, ref_mode_ty], mode_ty, Default::default());
+        let owner_unconstrained = fx.func("err_unconstrained", 0, &[], unit, Default::default());
+        let owner_not_enum = fx.func("err_not_enum", 0, &[], u32_, Default::default());
+        let owner_unknown = fx.func("err_unknown", 0, &[], mode_ty, Default::default());
         fx.finish();
 
         let expr_def = |checked: &crate::Checked<'_>, e: ExprId| -> Option<Def> {
@@ -2199,7 +2238,7 @@ fn regex_match_exhaustiveness_shadowing_and_witnesses() {
 /// export, `O(log C)` `closure_ordinal`, `PatEpochSet` O(1) clears, and intrusive per-root
 /// capture buckets produce exact clean output.
 #[test]
-fn large_body_expr_buckets_and_linear_closure_analysis() {
+fn large_body_expr_buckets_and_linear_closure_analysis() -> Result<(), crate::CheckError> {
     use crate::expr_buckets::{ExprArchetype, ExprBuckets};
     use crate::fixture::Fx;
     use crate::ids::Mutbl;
@@ -2236,27 +2275,27 @@ fn large_body_expr_buckets_and_linear_closure_analysis() {
             1 => Lit::Bool(true),
             _ => Lit::Char,
         };
-        let e_id = ExprId(exprs.len() as u32);
+        let e_id = ExprId(ordinal(exprs.len()));
         exprs.push(Expr::Lit(lit));
-        expr_ranges.push(Range { start: (i * 2) as u32, end: (i * 2 + 1) as u32 });
+        expr_ranges.push(Range { start: ordinal(i * 2), end: ordinal(i * 2 + 1) });
 
-        let p_id = PatId(pats.len() as u32);
+        let p_id = PatId(ordinal(pats.len()));
         pats.push(mk_bind("x"));
-        pat_ranges.push(Range { start: (i * 2) as u32, end: (i * 2 + 1) as u32 });
+        pat_ranges.push(Range { start: ordinal(i * 2), end: ordinal(i * 2 + 1) });
 
-        let s_id = StmtId(stmts.len() as u32);
+        let s_id = StmtId(ordinal(stmts.len()));
         stmts.push(Stmt::Let { pat: p_id, ty: None, init: Some(e_id), else_: None });
         stmt_list.push(s_id);
     }
 
     let mut closure_ids = std::vec::Vec::with_capacity(N_CLOSURES);
     for c in 0..N_CLOSURES {
-        let cap_pat = PatId((c * 17 % N_LETS) as u32);
-        let body_e = ExprId(exprs.len() as u32);
+        let cap_pat = PatId(ordinal(c * 17 % N_LETS));
+        let body_e = ExprId(ordinal(exprs.len()));
         exprs.push(Expr::Local(cap_pat));
-        expr_ranges.push(Range { start: 10_000 + c as u32, end: 10_001 + c as u32 });
+        expr_ranges.push(Range { start: 10_000 + ordinal(c), end: 10_001 + ordinal(c) });
 
-        let cl_e = ExprId(exprs.len() as u32);
+        let cl_e = ExprId(ordinal(exprs.len()));
         exprs.push(Expr::Closure {
             params: List::EMPTY,
             param_tys: List::EMPTY,
@@ -2265,21 +2304,21 @@ fn large_body_expr_buckets_and_linear_closure_analysis() {
             is_async: false,
             is_move: false,
         });
-        expr_ranges.push(Range { start: 20_000 + c as u32, end: 20_005 + c as u32 });
+        expr_ranges.push(Range { start: 20_000 + ordinal(c), end: 20_005 + ordinal(c) });
         closure_ids.push(cl_e);
 
-        let p_id = PatId(pats.len() as u32);
+        let p_id = PatId(ordinal(pats.len()));
         pats.push(mk_bind("f"));
-        pat_ranges.push(Range { start: 20_000 + c as u32, end: 20_001 + c as u32 });
+        pat_ranges.push(Range { start: 20_000 + ordinal(c), end: 20_001 + ordinal(c) });
 
-        let s_id = StmtId(stmts.len() as u32);
+        let s_id = StmtId(ordinal(stmts.len()));
         stmts.push(Stmt::Let { pat: p_id, ty: None, init: Some(cl_e), else_: None });
         stmt_list.push(s_id);
     }
 
-    let root = ExprId(exprs.len() as u32);
+    let root = ExprId(ordinal(exprs.len()));
     exprs.push(Expr::Block {
-        stmts: List { start: 0, len: stmt_list.len() as u32 },
+        stmts: List { start: 0, len: ordinal(stmt_list.len()) },
         tail: None,
         scope: ScopeId(0),
     });
@@ -2294,7 +2333,7 @@ fn large_body_expr_buckets_and_linear_closure_analysis() {
     bv.stmt_lists = &stmt_list;
 
     // 1. Verify `ExprBuckets` Enum-SoA batch partitioning directly.
-    let buckets = ExprBuckets::build(&bv, alloc);
+    let buckets = ExprBuckets::build(&bv, alloc)?;
     assert!(!buckets.has(ExprArchetype::Do), "O(1) empty archetype check for Do");
     assert!(!buckets.has(ExprArchetype::Index), "O(1) empty archetype check for Index");
     assert_eq!(buckets.of(ExprArchetype::Closure).len(), N_CLOSURES);
@@ -2302,12 +2341,12 @@ fn large_body_expr_buckets_and_linear_closure_analysis() {
     assert_eq!(lit_ids.len(), N_LETS);
     assert_eq!(lit_payloads.len(), N_LETS);
     for (ord, &ce) in closure_ids.iter().enumerate() {
-        assert_eq!(buckets.closure_ordinal(ce), ord as u32);
+        assert_eq!(buckets.closure_ordinal(ce), ordinal(ord));
     }
 
     // 2. End-to-end `blaze_typeck::check` completes cleanly with exact types and closure ordinals.
     let mut ctx = crate::InferCtx::new_in(alloc);
-    let checked = match crate::check(&bv, &fx, &mut ctx, &crate::Needs::new_in(alloc), alloc).expect("check") {
+    let checked = match crate::check(&bv, &fx, &mut ctx, &crate::Needs::new_in(alloc), alloc)? {
         crate::Outcome::Done(c) => c,
         crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
     };
@@ -2322,4 +2361,5 @@ fn large_body_expr_buckets_and_linear_closure_analysis() {
             _ => assert!(matches!(view.node(pty), Ok(PNode::Char))),
         }
     }
+    Ok(())
 }

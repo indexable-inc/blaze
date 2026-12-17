@@ -6,9 +6,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::testing::{Counting, heap};
+use blaze_own::testing::{Counting, every_failure, heap};
 use blaze_own::{
-    Alloc, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, cap::CompactVec, with_brand,
+    Alloc, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, cap::CompactVec,
 };
 
 use crate::arith::{ArithError, ArithOracle, ArithQuery, Interval};
@@ -17,7 +17,7 @@ use crate::games::{
     BorrowGame, BorrowProgram, FrameSplitSpec, GameError, RegionGame, RegionProgram,
     RustTraitGame, SepLogicGame, SepLogicProgram, TraitQuery,
 };
-use crate::graph::{DefHash, KernelGraph, NodeInput, NodeKind};
+use crate::graph::{DefHash, GraphError, KernelGraph, NodeInput, NodeKind};
 use crate::kernel::{
     AccessMode, ArgPattern, ArithClaim, ArithProof, Atom, BoundaryContract, CallBinding,
     CalleeInvocation, DisjointClass, EqStep, EqTermNode, EqualityProof, Fact, HornClause,
@@ -34,15 +34,60 @@ use crate::resource::{ResourceError, ResourceQuery, ResourceSolver};
 // ---------------------------------------------------------------------------
 
 #[test]
+fn graph_allocation_failure_leaves_the_same_row_available_for_retry() {
+    let base = heap().alloc();
+    let events = every_failure(&base, |failing| {
+        BrandedAlloc::scope(failing, |alloc| -> Result<(), GraphError> {
+            let mut graph = LinearGuard::new(KernelGraph::new(), |g| g.free(alloc));
+            let mut previous = None;
+            for tag in 0_u32..16 {
+                let payload = tag.to_le_bytes();
+                let children = match &previous {
+                    Some(idx) => core::slice::from_ref(idx),
+                    None => &[],
+                };
+                let input = NodeInput {
+                    kind: NodeKind::Term,
+                    qty: Qty::Many,
+                    op_tag: tag,
+                    aux: 0,
+                    payload: &payload,
+                    children,
+                };
+                let hash = graph.compute_hash(&input)?;
+                let len = graph.len();
+                match graph.intern(alloc, input) {
+                    Ok(node) => previous = Some(node.idx),
+                    Err(error) => {
+                        assert_eq!(error, GraphError::AllocFailed);
+                        assert_eq!(graph.len(), len);
+                        assert_eq!(graph.lookup(&hash), None);
+                        // Change both slices so a stale prefix cannot pass the retry.
+                        let bytes: &[u8] = b"retry";
+                        let retry = graph.intern(alloc, NodeInput { payload: bytes, children: &[], ..input })
+                            .expect("only one allocation refused");
+                        assert_eq!(retry.idx.index(), len);
+                        assert_eq!(graph.payload_of(retry.idx), Some(bytes));
+                        assert!(graph.children_of(retry.idx).expect("committed row").is_empty());
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }).expect("graph must propagate every refusal and free its slabs");
+    assert!(events > 0);
+}
+
+#[test]
 fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut g1 = LinearGuard::new(KernelGraph::new(), |g| g.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut g1 = LinearGuard::new(KernelGraph::new(), |g| g.free(alloc));
 
         let data_u32 = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Data,
                     qty: Qty::Many,
@@ -58,7 +103,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
         // Exact duplicate must deduplicate in O(1) without growing the SoA slab.
         let data_u32_dup = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Data,
                     qty: Qty::Many,
@@ -77,7 +122,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
         // Same payload with different `Qty` must yield a distinct content hash.
         let data_u32_linear = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Data,
                     qty: Qty::One,
@@ -93,7 +138,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
 
         let term_node = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Term,
                     qty: Qty::One,
@@ -106,7 +151,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
             .expect("intern Term");
         let spec_node = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Spec,
                     qty: Qty::Zero,
@@ -119,7 +164,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
             .expect("intern Spec");
         let rule_node = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Rule,
                     qty: Qty::Zero,
@@ -132,7 +177,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
             .expect("intern Rule");
         let lower_node = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Lowering,
                     qty: Qty::Many,
@@ -156,16 +201,15 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
         assert_eq!(g1.payload_of(rule_node.idx), Some(&b"trans"[..]));
 
         // Insertion-order invariance (Rule 25): build the same DAG in a second graph inside its
-        // own invariant `with_brand` scope with extra unrelated nodes inserted first and verify
+        // own allocator scope with extra unrelated nodes inserted first and verify
         // byte-identical `DefHash`.
         let mut g2_lower_hash = DefHash::ZERO;
         let mut g2_lower_raw = 0u32;
-        with_brand(|brand2| {
-            let alloc2 = BrandedAlloc::new(&counting, brand2);
-            let mut g2 = LinearGuard::new(KernelGraph::new(), |g| g.free(&alloc2));
+        BrandedAlloc::scope(&counting, |alloc2| {
+            let mut g2 = LinearGuard::new(KernelGraph::new(), |g| g.free(alloc2));
             let _noise = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Data,
                         qty: Qty::Many,
@@ -178,7 +222,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
                 .expect("noise");
             let g2_u32 = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Data,
                         qty: Qty::Many,
@@ -191,7 +235,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
                 .expect("g2 u32");
             let g2_term = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Term,
                         qty: Qty::One,
@@ -204,7 +248,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
                 .expect("g2 term");
             let g2_spec = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Spec,
                         qty: Qty::Zero,
@@ -217,7 +261,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
                 .expect("g2 spec");
             let g2_lower = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Lowering,
                         qty: Qty::Many,
@@ -251,6 +295,10 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
 
         let edge = RelationId(1);
         let reach = RelationId(2);
+        let oversized = Fact { arity: u8::MAX, ..Fact::new2(edge, 0, 1) };
+        assert_eq!(engine.add_base_fact(oversized), Err(EgglogError::InvalidArity(u8::MAX)));
+        assert!(engine.facts().is_empty());
+
         let v0 = ArgPattern::Var(0);
         let v1 = ArgPattern::Var(1);
         let v2 = ArgPattern::Var(2);
@@ -353,6 +401,23 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
             tight.saturate(tiny_budget),
             Err(EgglogError::FuelExhausted { .. })
         ));
+        // Interrupt a join mid-round, then retry with the same engine.
+        assert!(matches!(
+            tight.saturate(FuelBudget { max_join_steps: 1, ..tiny_budget }),
+            Err(EgglogError::FuelExhausted { .. })
+        ));
+        let _ = tight.saturate(FuelBudget::DEFAULT).expect("resume");
+        assert!(tight.contains_fact(&Fact::new2(reach, 0, 8)));
+        let inverse = RelationId(3);
+        tight
+            .add_rule(HornClause::rule1(
+                RuleId(3),
+                Atom::new2(inverse, v1, v0),
+                Atom::new2(reach, v0, v1),
+            ))
+            .expect("late rule");
+        let _ = tight.saturate(FuelBudget::DEFAULT).expect("revisit old facts");
+        assert!(tight.contains_fact(&Fact::new2(inverse, 8, 0)));
     }
     counting.assert_empty();
 }
@@ -451,26 +516,61 @@ fn egglog_congruence_closure_and_forged_equality_rejection() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn qtt_branch_stack_limits() {
+    for op in [QttCheckOp::BranchAlt, QttCheckOp::BranchEnd] {
+        let mut cert = QttTermCert::new();
+        cert.ops.push(op).expect("orphan branch operation");
+        assert_eq!(ProofKernel::verify_qtt(&cert), Err(KernelError::InvalidQttCert));
+    }
+
+    // Balance both certificates so only the nesting limit distinguishes them.
+    for depth in [crate::MAX_QTT_CERT_DEPTH, crate::MAX_QTT_CERT_DEPTH + 1] {
+        let mut cert = QttTermCert::new();
+        for _ in 0..depth {
+            cert.ops.push(QttCheckOp::BranchBegin).expect("begin");
+        }
+        for _ in 0..depth {
+            cert.ops.push(QttCheckOp::BranchAlt).expect("alternate");
+            cert.ops.push(QttCheckOp::BranchEnd).expect("end");
+        }
+        let result = ProofKernel::verify_qtt(&cert);
+        if depth == crate::MAX_QTT_CERT_DEPTH {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result, Err(KernelError::InvalidQttCert));
+        }
+    }
+}
+
+#[test]
 fn qtt_zero_one_many_enforcement_and_branch_agreement() {
     let h = DefHash::hash_domain(b"test", b"qtt");
 
     // 1. Valid: `Zero` ghost erased, `One` observed in `Zero` proof (`0 * 1 = 0`) and consumed
     //    once across both arms of a branch, `Many` used multiple times.
     let mut ok = QttTermCert::new();
-    let _ = ok.bindings.push(QttBindingDecl { id: 0, qty: Qty::Zero, node: h });
-    let _ = ok.bindings.push(QttBindingDecl { id: 1, qty: Qty::One, node: h });
-    let _ = ok.bindings.push(QttBindingDecl { id: 2, qty: Qty::Many, node: h });
+    ok.bindings.push(QttBindingDecl { id: 0, qty: Qty::Zero, node: h })
+        .expect("bindings capacity");
+    ok.bindings.push(QttBindingDecl { id: 1, qty: Qty::One, node: h }).expect("bindings capacity");
+    ok.bindings.push(QttBindingDecl { id: 2, qty: Qty::Many, node: h })
+        .expect("bindings capacity");
     // Inspect `One` inside `Zero` proof context (0 * 1 = 0, does not consume!)
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::Zero, sink_is_runtime: false });
-    let _ = ok.ops.push(QttCheckOp::EraseGhost { binding: 0 });
-    let _ = ok.ops.push(QttCheckOp::BranchBegin);
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::BranchAlt);
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::BranchEnd);
+    ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::Zero, sink_is_runtime: false })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::EraseGhost { binding: 0 }).expect("ops capacity");
+    ok.ops.push(QttCheckOp::BranchBegin).expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::BranchAlt).expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::BranchEnd).expect("ops capacity");
 
     let verified = ProofKernel::verify_qtt(&ok).expect("valid QTT");
     assert_eq!(verified.erased_ghosts, 1);
@@ -479,27 +579,32 @@ fn qtt_zero_one_many_enforcement_and_branch_agreement() {
 
     // 2. Double-use of `Qty::One` rejected.
     let mut dup = QttTermCert::new();
-    let _ = dup.bindings.push(QttBindingDecl { id: 1, qty: Qty::One, node: h });
-    let _ = dup.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = dup.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true });
+    dup.bindings.push(QttBindingDecl { id: 1, qty: Qty::One, node: h })
+        .expect("bindings capacity");
+    dup.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    dup.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
     assert_eq!(ProofKernel::verify_qtt(&dup), Err(KernelError::LinearDuplicated { binding: 1 }));
 
     // 3. Dropped `Qty::One` rejected.
     let mut dropped = QttTermCert::new();
-    let _ = dropped.bindings.push(QttBindingDecl { id: 7, qty: Qty::One, node: h });
+    dropped.bindings.push(QttBindingDecl { id: 7, qty: Qty::One, node: h })
+        .expect("bindings capacity");
     assert_eq!(ProofKernel::verify_qtt(&dropped), Err(KernelError::LinearDropped { binding: 7 }));
 
     // 4. Asymmetric branch consumption of `Qty::One` rejected.
     let mut mismatch = QttTermCert::new();
-    let _ = mismatch.bindings.push(QttBindingDecl { id: 3, qty: Qty::One, node: h });
-    let _ = mismatch.ops.push(QttCheckOp::BranchBegin);
-    let _ = mismatch.ops.push(QttCheckOp::Use {
+    mismatch.bindings.push(QttBindingDecl { id: 3, qty: Qty::One, node: h })
+        .expect("bindings capacity");
+    mismatch.ops.push(QttCheckOp::BranchBegin).expect("ops capacity");
+    mismatch.ops.push(QttCheckOp::Use {
         binding: 3,
         ctx_qty: Qty::One,
         sink_is_runtime: true,
-    });
-    let _ = mismatch.ops.push(QttCheckOp::BranchAlt);
-    let _ = mismatch.ops.push(QttCheckOp::BranchEnd);
+    }).expect("ops capacity");
+    mismatch.ops.push(QttCheckOp::BranchAlt).expect("ops capacity");
+    mismatch.ops.push(QttCheckOp::BranchEnd).expect("ops capacity");
     assert_eq!(
         ProofKernel::verify_qtt(&mismatch),
         Err(KernelError::LinearBranchMismatch { binding: 3 })
@@ -507,20 +612,32 @@ fn qtt_zero_one_many_enforcement_and_branch_agreement() {
 
     // 5. `Qty::Zero` ghost leaking into runtime sink rejected.
     let mut leak = QttTermCert::new();
-    let _ = leak.bindings.push(QttBindingDecl { id: 9, qty: Qty::Zero, node: h });
-    let _ = leak.ops.push(QttCheckOp::Use { binding: 9, ctx_qty: Qty::One, sink_is_runtime: true });
+    leak.bindings.push(QttBindingDecl { id: 9, qty: Qty::Zero, node: h })
+        .expect("bindings capacity");
+    leak.ops.push(QttCheckOp::Use { binding: 9, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
     assert_eq!(
         ProofKernel::verify_qtt(&leak),
         Err(KernelError::GhostLeakToRuntime { binding: 9 })
     );
 
+    // A runtime use cannot evade linear counting by claiming an erased context.
+    let mut hidden = QttTermCert::new();
+    hidden.bindings.push(QttBindingDecl { id: 2, qty: Qty::One, node: h }).expect("binding");
+    for ctx_qty in [Qty::Zero, Qty::One] {
+        hidden.ops.push(QttCheckOp::Use { binding: 2, ctx_qty, sink_is_runtime: true })
+            .expect("use");
+    }
+    assert_eq!(ProofKernel::verify_qtt(&hidden), Err(KernelError::InvalidQttCert));
+
     // 6. Ghost erased in only one branch arm MUST still leave 1 ghost remaining.
     let mut half_ghost = QttTermCert::new();
-    let _ = half_ghost.bindings.push(QttBindingDecl { id: 12, qty: Qty::Zero, node: h });
-    let _ = half_ghost.ops.push(QttCheckOp::BranchBegin);
-    let _ = half_ghost.ops.push(QttCheckOp::EraseGhost { binding: 12 });
-    let _ = half_ghost.ops.push(QttCheckOp::BranchAlt);
-    let _ = half_ghost.ops.push(QttCheckOp::BranchEnd);
+    half_ghost.bindings.push(QttBindingDecl { id: 12, qty: Qty::Zero, node: h })
+        .expect("bindings capacity");
+    half_ghost.ops.push(QttCheckOp::BranchBegin).expect("ops capacity");
+    half_ghost.ops.push(QttCheckOp::EraseGhost { binding: 12 }).expect("ops capacity");
+    half_ghost.ops.push(QttCheckOp::BranchAlt).expect("ops capacity");
+    half_ghost.ops.push(QttCheckOp::BranchEnd).expect("ops capacity");
     let half_res = ProofKernel::verify_qtt(&half_ghost).expect("checks cleanly");
     assert_eq!(half_res.erased_ghosts, 0);
     assert_eq!(half_res.ghost_nodes_remaining, 1);
@@ -551,6 +668,22 @@ fn resource_solver_non_monotonic_transitions_and_rejection() {
                 128,
             )
             .expect("alloc");
+
+        // A single live linear frame cannot back two exported obligations.
+        let mut duplicate = solver.current_boundary().expect("live frame");
+        let live = LinearGuard::new(solver.emit_proof(&duplicate).expect("emit"), |p| {
+            p.drop_with(handle)
+        });
+        let slot = duplicate.slots.as_slice()[0];
+        duplicate.slots.push(slot).expect("duplicate slot");
+        assert!(ProofKernel::verify_resource(&live, &duplicate).is_err());
+        match solver.emit_proof(&duplicate) {
+            Err(error) => assert_eq!(error, ResourceError::BoundaryMismatch(slot.res)),
+            Ok(proof) => {
+                proof.drop_with(handle);
+                panic!("duplicate linear export accepted");
+            }
+        }
 
         // Non-monotonic borrow & release cycle: `&mut` -> release -> two `&` -> release!
         solver.borrow_mut(ResourceId(10), LoanId(1), inner).expect("mut loan");
@@ -661,6 +794,9 @@ fn arith_oracle_bounds_disjoint_slices_diff_chains_and_rejection() {
     // Overlapping slices rejected: [100, 140) vs [132, 196).
     oracle.set_bound(6, Interval::const_val(40)).expect("overlap_len");
     assert_eq!(oracle.prove_disjoint_slices(2, 6, 4, 5), Err(ArithError::NotProvable));
+    oracle.set_bound(7, Interval::const_val(0)).expect("empty length");
+    let empty = oracle.prove_disjoint_slices(2, 6, 4, 7).expect("empty interior slice");
+    let _ = ProofKernel::verify_arith(&empty).expect("kernel verifies empty slice");
 
     // Difference-logic chain: v10 - v11 <= 2, v11 - v12 <= 3 => v10 - v12 <= 5.
     oracle.add_diff(10, 11, 2).expect("e1");
@@ -790,6 +926,22 @@ fn four_games_positive_and_planted_bug_rejection() {
                     boundary_slots: &borrow_slots,
                 },
             ),
+            Err(GameError::BorrowUseAfterMove)
+        );
+
+        // A loan is itself a use. Only the two CFG points matter across this wide span.
+        assert_eq!(
+            BorrowGame::check_and_certify(&BorrowProgram {
+                fn_id: 4,
+                fn_hash: DefHash::hash_domain(b"fn", b"loan_after_move"),
+                scope: ScopeId(1),
+                cfg_edges: &[(0, 1), (1, u32::MAX - 1)],
+                shared_loans: &[(10, 1, 1, u32::MAX)],
+                mut_loans: &[],
+                moves: &[(1, 0)],
+                uses: &[],
+                boundary_slots: &[],
+            }),
             Err(GameError::BorrowUseAfterMove)
         );
 
@@ -1290,20 +1442,20 @@ fn cross_game_composition_and_adversarial_falsification() {
 
         // 6c: Boundary contract with colliding exclusive DisjointClass rejected.
         let mut bad_boundary = BoundaryContract::new();
-        let _ = bad_boundary.slots.push(ResourceSlot {
+        bad_boundary.slots.push(ResourceSlot {
             res: ResourceId(1),
             mode: AccessMode::ExclusiveWrite,
             qty: Qty::Many,
             scope: outer,
             disjoint_group: DisjointClass(7),
-        });
-        let _ = bad_boundary.slots.push(ResourceSlot {
+        }).expect("slots capacity");
+        bad_boundary.slots.push(ResourceSlot {
             res: ResourceId(2),
             mode: AccessMode::ExclusiveWrite,
             qty: Qty::Many,
             scope: outer,
             disjoint_group: DisjointClass(7),
-        });
+        }).expect("slots capacity");
         let mut forged_alias = MemSafetyProof {
             fn_hash: DefHash::ZERO,
             game: SafetyGameKind::StaticCap,

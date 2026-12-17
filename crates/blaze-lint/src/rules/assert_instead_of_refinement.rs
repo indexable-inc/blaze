@@ -22,14 +22,14 @@ pub(crate) const RULE: Module = Module {
     template: Template::AssertInsteadOfRefinement,
     name: "assert-instead-of-refinement",
     lint: "assert_instead_of_refinement",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "assert-instead-of-refinement",
         message: "leading entry-guard `assert!` checks a parameter precondition at runtime: \
                   promote it to a zero-cost pattern/refinement type (`u32 is 1..`, `usize is 0..N`) \
                   or `where const { ... }` so checks move to compile time and disappear from hot \
-                  loops (`#[allow(blaze::assert_instead_of_refinement)]` to silence)",
+                  loops",
     }],
 };
 
@@ -37,13 +37,11 @@ const ASSERT_INSTEAD_OF_REFINEMENT: u8 = 0;
 const MAX_PARAMS: usize = 16;
 
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
-    if let Some(tok) = view.tok(i)
-        && !tok.in_attr()
-        && !tok.after_dot()
-        && !tok.after_colons()
-        && view.is_ident(i, "fn")
-        && let Some((params_open, params_close, body_open, body_close)) = find_fn_parts(view, i)
-    {
+    let Some(tok) = view.tok(i) else { return };
+    if tok.in_attr() || tok.after_dot() || tok.after_colons() || !view.is_ident(i, "fn") {
+        return;
+    }
+    if let Some((params_open, params_close, body_open, body_close)) = find_fn_parts(view, i) {
         let mut params = [""; MAX_PARAMS];
         let params_len = collect_param_names(view, params_open + 1, params_close, &mut params);
         if params_len > 0 {
@@ -70,19 +68,16 @@ fn collect_param_names<'u>(view: &View<'u, '_>, from: usize, to: usize, out: &mu
         if cur >= to {
             break;
         }
-        // Skip leading `mut` / `ref` modifiers on the parameter pattern.
+        // Skip leading `comptime` / `mut` / `ref` modifiers on the parameter pattern.
         let mut pat = cur;
-        while pat < to && matches!(view.ident(pat), Some("mut" | "ref")) {
+        while pat < to && matches!(view.ident(pat), Some("comptime" | "mut" | "ref")) && !view.punct(pat + 1, b':') {
             pat += 1;
         }
-        if let Some(name) = view.ident(pat)
-            && name != "self"
-            && name != "_"
-            && view.punct(pat + 1, b':')
-            && !view.colons(pat + 1)
-        {
-            out[count] = name;
-            count += 1;
+        if let Some(name) = view.ident(pat) {
+            if name != "self" && name != "_" && view.punct(pat + 1, b':') && !view.colons(pat + 1) {
+                out[count] = name;
+                count += 1;
+            }
         }
         // Advance past this parameter to the next top-level `,`.
         let mut group = 0u32;
@@ -305,6 +300,10 @@ mod tests {
 
     #[test]
     fn flags_leading_parameter_guard_asserts() {
+        let typed = "pub comptime fn array(comptime n: usize) -> type { assert!(n > 0); [u8; n] }";
+        assert_eq!(found(R, typed, FILE.in_blaze_edition()), [("assert-instead-of-refinement", "assert!(n > 0)")]);
+        let control = "comptime fn array(comptime n: usize) -> type { assert!(other > 0); [u8; n] }";
+        assert!(found(R, control, FILE.in_blaze_edition()).is_empty());
         assert!(
             found(R, "fn div(x: u32, d: u32) -> u32 { assert!(d > 0); x / d }", FILE)
                 == [("assert-instead-of-refinement", "assert!(d > 0)")]

@@ -65,7 +65,7 @@ pub use durable::{
 };
 pub use fixed::{FixedIntoIter, FixedIter, FixedVec, Full};
 pub use graph::{
-    EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES,
+    EdgeKind, EmitLeanError, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES,
     MachineGraph, StateId, StateNode, emit_lean, verify_graph, verify_graph_with,
     verify_graph_with_terminals, verify_graph_with_terminals_planted,
 };
@@ -405,7 +405,7 @@ pub struct Batch<R, const CAP: usize> {
 }
 
 impl<R, const CAP: usize> Batch<R, CAP> {
-    /// Creates an empty batch with compile-time capacity `CAP`.
+    /// Creates an empty batch with `CAP` inline slots.
     #[inline]
     pub const fn new() -> Self {
         Self { items: FixedVec::new() }
@@ -415,6 +415,9 @@ impl<R, const CAP: usize> Batch<R, CAP> {
     #[inline]
     pub fn try_push(#[blaze::consumes] &mut self, #[blaze::consumes] req: R) -> Result<usize, R> {
         let idx = self.items.len();
+        if idx >= self.cap() {
+            return Err(req);
+        }
         self.items.push(req).map(|()| idx).map_err(|full| full.value)
     }
 
@@ -429,10 +432,13 @@ impl<R, const CAP: usize> Batch<R, CAP> {
         self.items.is_empty()
     }
 
-    /// Maximum requests this batch holds.
+    /// Maximum requests with distinct, representable [`BatchReady::index`] values.
     #[inline]
     pub const fn cap(&self) -> usize {
-        CAP
+        let Some(slots) = 1usize.checked_shl(u16::BITS) else {
+            return CAP;
+        };
+        if CAP < slots { CAP } else { slots }
     }
 
     /// Borrows the queued request at `index`, or `None` if out of range.
@@ -534,8 +540,27 @@ pub trait Handler<R: Request> {
     /// Driver-level failure (e.g. script mismatch, handle leak on normal exit, watchdog trip).
     type Error;
 
+    /// Reclaim a request that never reached submission (including exhaustion
+    /// of normal or cleanup fuel). Do not perform the requested IO or deliver an answer.
+    /// Handlers for linear resources must discharge their obligations here,
+    /// and wrappers must forward to the owner. Ordinary values need only drop.
+    fn discard(&mut self, #[blaze::consumes] request: R) -> Result<(), Self::Error> {
+        core::mem::drop(request);
+        Ok(())
+    }
+
+    /// Validate the completed run on success, machine failure, or abandonment
+    /// (including forced abandonment when cleanup fuel runs out). Replay
+    /// handlers can reject an unconsumed history suffix.
+    /// Wrappers must forward this to the underlying handler.
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Performs `request` and invokes `deliver` with the typed [`Perform`] outcome (letting lent
     /// `&'s [u8]` answers live cleanly on the handler's stack/scratch frame without global alloc).
+    /// On failure the handler owns reclamation of `request`. Complete all fallible work before
+    /// calling `deliver` and return its linear output intact, as it may own the next request.
     fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: R,
@@ -578,8 +603,50 @@ pub struct DriveOpts {
     pub max_steps: u32,
 }
 
+/// A stop switches fuel sources exactly once. A later stop can tighten the
+/// remaining grant, even when a different continuation handles it.
+enum DriveBudget {
+    Running { steps: u32 },
+    Cleanup { original: Stopped, left: GraceBudget },
+}
+
+impl DriveBudget {
+    fn charge<E, H>(&mut self, opts: DriveOpts) -> Result<(), DriveError<E, H>> {
+        match self {
+            Self::Running { steps } => {
+                if *steps >= opts.max_steps {
+                    return Err(DriveError::StepBudgetExhausted { max_steps: opts.max_steps });
+                }
+                *steps += 1;
+            }
+            Self::Cleanup { original, left } => {
+                if left.max_steps == 0 || left.max_ns == 0 {
+                    return Err(DriveError::Stopped(*original));
+                }
+                left.max_steps -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, mut notice: Stopped) -> (Stopped, Stopped) {
+        let original = match self {
+            Self::Running { .. } => notice,
+            Self::Cleanup { original, left } => {
+                notice.grace.max_steps = notice.grace.max_steps.min(left.max_steps);
+                notice.grace.max_ns = notice.grace.max_ns.min(left.max_ns);
+                *original
+            }
+        };
+        *self = Self::Cleanup { original, left: notice.grace };
+        (original, notice)
+    }
+}
+
 /// The one driver loop: start, perform, resume, repeat—with bounded step fuel and bounded
 /// graceful cancellation cleanup.
+/// The handler owns the clock and must enforce elapsed time against the original
+/// cleanup deadline. This sans-IO loop enforces step counts and zero time grants.
 pub fn drive<M, Ctx, H>(
     #[blaze::consumes] handler: &mut H,
     cx: &mut Ctx,
@@ -590,72 +657,60 @@ where
     M: Machine<Ctx>,
     H: Handler<M::Req>,
 {
-    let mut turn = machine.start(cx);
-    let mut steps: u32 = 0;
-    let mut cancelling: Option<(Stopped, u32)> = None;
-
-    loop {
-        match turn {
-            Turn::Done(out) => return Ok(out),
-            Turn::Fail(err) => return Err(DriveError::Machine(err)),
-            Turn::Ask { request, next } => {
-                if let Some((stopped, left)) = cancelling {
-                    if left == 0 {
-                        return Err(DriveError::Stopped(stopped));
-                    }
-                    cancelling = Some((stopped, left - 1));
-                } else {
-                    if steps >= opts.max_steps {
-                        return Err(DriveError::StepBudgetExhausted { max_steps: opts.max_steps });
-                    }
-                    steps += 1;
-                }
-
-                enum StepOutcome<T> {
-                    Continue(T),
-                    EnterCleanup(Stopped, T),
-                    Abandon(Stopped),
-                }
-
-                let outcome = handler
-                    .perform(request, |perf| match perf {
-                        Perform::Answered(ans) => StepOutcome::Continue(next.resume(ans, cx)),
-                        Perform::Stopped(stopped) => match next.on_cancel(stopped, cx) {
-                            CancelAction::Abandon => StepOutcome::Abandon(stopped),
-                            CancelAction::Cleanup(cleanup_turn) => {
-                                StepOutcome::EnterCleanup(stopped, cleanup_turn)
-                            }
-                        },
-                    })
-                    .map_err(DriveError::Handler)?;
-
-                match outcome {
-                    StepOutcome::Continue(next_turn) => turn = next_turn,
-                    StepOutcome::EnterCleanup(stopped, cleanup_turn) => {
-                        cancelling = Some((stopped, stopped.grace.max_steps));
-                        turn = cleanup_turn;
-                    }
-                    StepOutcome::Abandon(stopped) => return Err(DriveError::Stopped(stopped)),
-                }
-            }
+    let terminal = run_sub(&mut *handler, cx, machine, opts);
+    match &terminal {
+        Ok(_) | Err(DriveError::Machine(_) | DriveError::Stopped(_)) => {
+            handler.finish_run().map_err(DriveError::Handler)?;
         }
+        Err(DriveError::Handler(_) | DriveError::StepBudgetExhausted { .. }) => {}
     }
+    terminal
 }
 
-/// Helper for composing a child [`Machine`] inside a parent [`Machine`] via [`Call`]: runs `child`
-/// to completion over the same `handler` (mapping `child`'s requests into `PReq` with `lift` and
-/// answers back with `lower`) without flattening `child`'s internal state enum into the parent.
+/// Run a [`Call`] child with its own step budget on the parent's handler.
+/// Only the outer [`drive`] finalizes the run. The parent may still need to
+/// consume further requests from the same replay history.
 pub fn run_sub<Child, Ctx, H>(
-    handler: &mut H,
+    #[blaze::consumes] handler: &mut H,
     cx: &mut Ctx,
-    child: Child,
+    #[blaze::consumes] child: Child,
     opts: DriveOpts,
 ) -> Result<Child::Out, DriveError<Child::Err, H::Error>>
 where
     Child: Machine<Ctx>,
     H: Handler<Child::Req>,
 {
-    drive(handler, cx, child, opts)
+    let mut turn = child.start(cx);
+    let mut budget = DriveBudget::Running { steps: 0 };
+
+    loop {
+        match turn {
+            Turn::Done(out) => break Ok(out),
+            Turn::Fail(err) => break Err(DriveError::Machine(err)),
+            Turn::Ask { request, next } => {
+                if let Err(exhausted) = budget.charge(opts) {
+                    handler.discard(request).map_err(DriveError::Handler)?;
+                    return Err(exhausted);
+                }
+                let outcome = handler
+                    .perform(request, |perf| match perf {
+                        Perform::Answered(ans) => Ok(next.resume(ans, cx)),
+                        Perform::Stopped(stopped) => {
+                            let (original, notice) = budget.stop(stopped);
+                            match next.on_cancel(notice, cx) {
+                                CancelAction::Abandon => Err(original),
+                                CancelAction::Cleanup(cleanup_turn) => Ok(cleanup_turn),
+                            }
+                        }
+                    })
+                    .map_err(DriveError::Handler)?;
+                turn = match outcome {
+                    Ok(next_turn) => next_turn,
+                    Err(stopped) => break Err(DriveError::Stopped(stopped)),
+                };
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -683,14 +738,11 @@ pub enum DoStatus {
 /// Returns `None` on an unrecognized status code or a point ordinal past `u32::MAX`.
 #[inline]
 pub const fn decode_do_status(status: u64, point: u64) -> Option<DoStatus> {
+    let [a, b, c, d, 0, 0, 0, 0] = point.to_le_bytes() else {
+        return None;
+    };
     match status {
-        DO_STATUS_ASK => {
-            if point <= u32::MAX as u64 {
-                Some(DoStatus::Ask { point: point as u32 })
-            } else {
-                None
-            }
-        }
+        DO_STATUS_ASK => Some(DoStatus::Ask { point: u32::from_le_bytes([a, b, c, d]) }),
         DO_STATUS_DONE => Some(DoStatus::Done),
         _ => None,
     }
@@ -1018,4 +1070,31 @@ where
     H: Handler<W::Req>,
 {
     drive(handler, cx, CompiledResultMachine::new(workflow), opts)
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T: fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("expected Err, got Ok({value:?})"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_some<T>(option: Option<T>) -> T {
+    match option {
+        Some(value) => value,
+        None => panic!("expected Some, got None"),
+    }
 }

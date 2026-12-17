@@ -11,7 +11,7 @@
 use core::hash::{Hash, Hasher};
 
 use blaze_own::planted::Planted;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec, replace_linear};
 
 use crate::input::key::KittyFlags;
 use crate::page::{Cell, MAX_EXT, PageList, Row, RowPrompt, SemanticContent, Wide};
@@ -27,7 +27,7 @@ pub enum Refused {
     Alloc(AllocFailure),
     /// 65535 distinct styles are live: a cell's style id is 16 bits.
     Styles,
-    /// [`MAX_EXT`] cells hold graphemes or hyperlinks.
+    /// The extension table, grapheme arena or hyperlink payload budget is full.
     Ext,
 }
 
@@ -51,46 +51,61 @@ impl ScreenStats {
     pub fn note(&mut self, why: Refused) {
         match why {
             Refused::Alloc(f) => {
-                self.alloc_failed += 1;
+                self.alloc_failed = self.alloc_failed.saturating_add(1);
                 if self.first_failure.is_none() {
                     self.first_failure = Some(f);
                 }
             }
-            Refused::Styles => self.styles_refused += 1,
-            Refused::Ext => self.ext_refused += 1,
+            Refused::Styles => self.styles_refused = self.styles_refused.saturating_add(1),
+            Refused::Ext => self.ext_refused = self.ext_refused.saturating_add(1),
         }
     }
 }
 
+// Screen IDs fit every supported pointer width. An unrepresentable ID misses the slice.
+fn screen_index(id: u32) -> usize {
+    usize::try_from(id).unwrap_or(usize::MAX)
+}
+
 /// FNV-1a over what `Hash` writes: the styles table's hash (no seed is needed: a style's bytes
 /// come from SGR parameters, at most 65535 live).
-fn style_hash(s: &Style) -> u64 {
+fn style_hash(s: &Style) -> usize {
     let mut h = blaze_hash::Fnv1a64::new();
     s.hash(&mut h);
-    h.finish()
+    // Only low bits participate in probing (at most 2^17 slots for u16 IDs).
+    let [a, b, c, d, ..] = h.finish().to_le_bytes();
+    screen_index(u32::from_le_bytes([a, b, c, d]))
 }
 
 #[derive(Clone, Copy)]
 struct StyleEntry {
     style: Style,
-    refs: u32,
+    refs: u64,
 }
 
 /// Interned styles: id 0 is the default style and is never counted; every other id is held by
 /// the cells (and cursors) that name it, and freed when the last lets go.
 pub struct StyleSet<'a> {
-    entries: Vec<StyleEntry, Alloc<'a>>,
-    free: Vec<u16, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    entries: Vec<StyleEntry>,
+    free: Vec<u16>,
     /// Open addressing, linear probing: 0 is an empty slot, else an id.
-    table: Vec<u16, Alloc<'a>>,
+    table: Vec<u16>,
     live: usize,
+}
+
+impl Drop for StyleSet<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.table, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> StyleSet<'a> {
     pub fn new(alloc: Alloc<'a>) -> StyleSet<'a> {
-        let mut entries = Vec::new_in(alloc);
-        entries.push(StyleEntry { style: Style::default(), refs: 0 });
-        StyleSet { entries, free: Vec::new_in(alloc), table: Vec::new_in(alloc), live: 0 }
+        let entries = Vec::new();
+        StyleSet { alloc, entries, free: Vec::new(), table: Vec::new(), live: 0 }
     }
 
     /// Distinct non-default styles live.
@@ -99,57 +114,57 @@ impl<'a> StyleSet<'a> {
     }
 
     pub fn get(&self, id: u16) -> &Style {
-        &self.entries[usize::from(id)].style
+        match self.entries.get(usize::from(id)) {
+            Some(e) if e.refs > 0 => &e.style,
+            Some(_) | None => &Cursor::HOME.style,
+        }
     }
 
-    /// References held on `id`.
+    /// References held on `id`, capped at u32::MAX for the public counter.
     pub fn refs(&self, id: u16) -> u32 {
-        self.entries[usize::from(id)].refs
-    }
-
-    fn mask(&self) -> usize {
-        self.table.len() - 1
+        self.entries.get(usize::from(id)).map_or(0, |e| u32::try_from(e.refs).unwrap_or(u32::MAX))
     }
 
     fn find(&self, style: &Style) -> Option<u16> {
-        if self.table.is_empty() {
-            return None;
-        }
-        let mut i = style_hash(style) as usize & self.mask();
+        let mask = self.table.len().checked_sub(1)?;
+        let mut i = style_hash(style) & mask;
         loop {
-            let id = self.table[i];
+            let id = *self.table.get(i)?;
             if id == 0 {
                 return None;
             }
-            if self.entries[usize::from(id)].style == *style {
+            if self.entries.get(usize::from(id))?.style == *style {
                 return Some(id);
             }
-            i = (i + 1) & self.mask();
+            i = (i + 1) & mask;
         }
     }
 
-    fn place(&mut self, id: u16) {
-        let mut i = style_hash(&self.entries[usize::from(id)].style) as usize & self.mask();
-        while self.table[i] != 0 {
-            i = (i + 1) & self.mask();
+    fn place(table: &mut [u16], id: u16, style: &Style) {
+        // acquire keeps the table at most half full.
+        let mask = table.len().saturating_sub(1);
+        let mut i = style_hash(style) & mask;
+        while let Some(slot) = table.get_mut(i) {
+            if *slot == 0 {
+                *slot = id;
+                return;
+            }
+            i = (i + 1) & mask;
         }
-        self.table[i] = id;
     }
 
     fn rehash(&mut self, size: usize) -> Result<(), AllocFailure> {
-        let mut table = Vec::try_with_capacity_in(size, *self.table_alloc())?;
-        table.resize(size, 0u16);
-        self.table = table;
-        for id in 1..self.entries.len() {
-            if self.entries[id].refs > 0 {
-                self.place(id as u16);
+        let alloc = self.alloc;
+        let table = with alloc = alloc { Vec::try_with_capacity(size)? };
+        let mut table = LinearGuard::new(table, move |v| v.drop_with(alloc));
+        with alloc = alloc { table.try_resize(size, 0u16)?; };
+        for (id, entry) in (1..=u16::MAX).zip(self.entries.iter().skip(1)) {
+            if entry.refs > 0 {
+                Self::place(&mut table, id, &entry.style);
             }
         }
+        replace_linear(&mut self.table, LinearGuard::dismiss(table)).drop_with(alloc);
         Ok(())
-    }
-
-    fn table_alloc(&self) -> &Alloc<'a> {
-        self.entries.allocator()
     }
 
     /// The id of `style` with `n` more references on it, interned if new.
@@ -157,8 +172,14 @@ impl<'a> StyleSet<'a> {
         if style.is_default() || n == 0 {
             return Ok(0);
         }
+        if self.entries.is_empty() {
+            with alloc = self.alloc {
+                self.entries.try_push(StyleEntry { style: Style::default(), refs: 0 }).map_err(|r| r.why)?;
+            };
+        }
         if let Some(id) = self.find(style) {
-            self.entries[usize::from(id)].refs += n;
+            let entry = self.entries.get_mut(usize::from(id)).ok_or(Refused::Styles)?;
+            entry.refs = entry.refs.checked_add(u64::from(n)).ok_or(Refused::Styles)?;
             return Ok(id);
         }
         if (self.live + 1) * 2 > self.table.len() {
@@ -166,32 +187,31 @@ impl<'a> StyleSet<'a> {
         }
         let id = match self.free.pop() {
             Some(id) => {
-                self.entries[usize::from(id)] = StyleEntry { style: *style, refs: n };
+                let entry = self.entries.get_mut(usize::from(id)).ok_or(Refused::Styles)?;
+                *entry = StyleEntry { style: *style, refs: u64::from(n) };
                 id
             }
             None => {
-                if self.entries.len() > usize::from(u16::MAX) {
+                let Ok(id) = u16::try_from(self.entries.len()) else {
                     return Err(Refused::Styles);
-                }
-                if let Err(refused) = self.entries.try_push(StyleEntry { style: *style, refs: n }) {
-                    drop(refused);
-                    return Err(Refused::Alloc(AllocFailure::Refused {
-                        what: "blaze_vt::screen::StyleSet::entries",
-                        layout: core::alloc::Layout::new::<StyleEntry>(),
-                    }));
-                }
-                (self.entries.len() - 1) as u16
+                };
+                with alloc = self.alloc { self.free.try_reserve(self.entries.len())?; };
+                let entry = StyleEntry { style: *style, refs: u64::from(n) };
+                with alloc = self.alloc { self.entries.try_push(entry).map_err(|refused| refused.why)?; };
+                id
             }
         };
         self.live += 1;
-        self.place(id);
+        Self::place(&mut self.table, id, style);
         Ok(id)
     }
 
     /// `n` more references on `id`.
     pub fn add(&mut self, id: u16, n: u32) {
-        if id != 0 {
-            self.entries[usize::from(id)].refs += n;
+        if let Some(e) = self.entries.get_mut(usize::from(id)) {
+            if e.refs > 0 {
+                e.refs = e.refs.saturating_add(u64::from(n));
+            }
         }
     }
 
@@ -200,131 +220,172 @@ impl<'a> StyleSet<'a> {
         if id == 0 || n == 0 {
             return;
         }
-        let e = &mut self.entries[usize::from(id)];
-        assert!(e.refs >= n, "style {id} released {n} times with {} references", e.refs);
+        let Some(e) = self.entries.get_mut(usize::from(id)) else { return };
+        let n = u64::from(n);
+        if n > e.refs {
+            return;
+        }
         e.refs -= n;
         if e.refs > 0 {
             return;
         }
         // Remove from the table by backward shift.
-        let mask = self.mask();
-        let mut i = style_hash(&self.entries[usize::from(id)].style) as usize & mask;
-        while self.table[i] != id {
+        let Some(mask) = self.table.len().checked_sub(1) else { return };
+        let mut i = style_hash(&e.style) & mask;
+        loop {
+            let Some(slot) = self.table.get_mut(i) else { return };
+            if *slot == id {
+                *slot = 0;
+                break;
+            }
+            if *slot == 0 {
+                return;
+            }
             i = (i + 1) & mask;
         }
-        self.table[i] = 0;
         let mut j = i;
         loop {
             j = (j + 1) & mask;
-            let other = self.table[j];
+            let Some(&other) = self.table.get(j) else { return };
             if other == 0 {
                 break;
             }
-            let k = style_hash(&self.entries[usize::from(other)].style) as usize & mask;
+            let Some(entry) = self.entries.get(usize::from(other)) else { return };
+            let k = style_hash(&entry.style) & mask;
             let movable = if i <= j { k <= i || k > j } else { k <= i && k > j };
             if movable {
-                self.table[i] = other;
-                self.table[j] = 0;
+                self.table.swap(i, j);
                 i = j;
             }
         }
         self.live -= 1;
-        self.free.push(id);
+        with alloc = self.alloc { self.free.push(id); };
     }
 }
 
 #[derive(Clone, Copy, Default)]
 struct Ext {
+    occupied: bool,
     /// The hyperlink id, 0 for none.
     link: u32,
     /// The grapheme codepoints after the cell's first, in `cps`.
-    start: u32,
+    start: usize,
     len: u16,
     cap: u16,
 }
 
+// A cell count alone permits gigabytes of combining marks or OSC 8 payloads.
+// Budget each pool independently, in addition to the packed cell ID limit.
+const MAX_GRAPHEME_SLOTS: usize = (16 << 20) / size_of::<u32>();
+const MAX_LINK_BYTES: usize = 16 << 20;
+
 /// Cells' out-of-line entries: the codepoints of a grapheme after its first, and a hyperlink
 /// id. Each entry is owned by exactly one cell.
 pub struct ExtTable<'a> {
-    entries: Vec<Ext, Alloc<'a>>,
-    free: Vec<u32, Alloc<'a>>,
-    cps: Vec<u32, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    entries: Vec<Ext>,
+    free: Vec<u32>,
+    cps: Vec<u32>,
     /// Slots of `cps` no entry uses any more.
     dead: usize,
     live: usize,
 }
 
+impl Drop for ExtTable<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.cps, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> ExtTable<'a> {
     pub fn new(alloc: Alloc<'a>) -> ExtTable<'a> {
-        let mut entries = Vec::new_in(alloc);
-        entries.push(Ext::default());
-        ExtTable { entries, free: Vec::new_in(alloc), cps: Vec::new_in(alloc), dead: 0, live: 0 }
+        let entries = Vec::new();
+        ExtTable { alloc, entries, free: Vec::new(), cps: Vec::new(), dead: 0, live: 0 }
     }
 
     pub fn live(&self) -> usize {
         self.live
     }
 
-    fn take(&mut self) -> Result<u32, Refused> {
+    fn take(&mut self, link: u32) -> Result<u32, Refused> {
+        if self.entries.is_empty() {
+            with alloc = self.alloc {
+                self.entries.try_push(Ext::default()).map_err(|r| r.why)?;
+            };
+        }
         let id = match self.free.pop() {
             Some(id) => id,
             None => {
-                if self.entries.len() > MAX_EXT as usize {
+                let Ok(id) = u32::try_from(self.entries.len()) else {
+                    return Err(Refused::Ext);
+                };
+                if id > MAX_EXT {
                     return Err(Refused::Ext);
                 }
-                self.entries.try_reserve(1)?;
-                self.entries.push(Ext::default());
-                (self.entries.len() - 1) as u32
+                with alloc = self.alloc { self.free.try_reserve(self.entries.len())?; };
+                with alloc = self.alloc {
+                    self.entries.try_push(Ext::default()).map_err(|r| r.why)?;
+                };
+                id
             }
         };
-        self.entries[id as usize] = Ext::default();
+        let slot = self.entries.get_mut(screen_index(id)).ok_or(Refused::Ext)?;
+        *slot = Ext { occupied: true, link, ..Ext::default() };
         self.live += 1;
         Ok(id)
     }
 
     fn give(&mut self, id: u32) {
-        let e = self.entries[id as usize];
+        let Some(e) = self.entries.get_mut(screen_index(id)) else { return };
+        if !e.occupied {
+            return;
+        }
         self.dead += usize::from(e.cap);
-        self.entries[id as usize] = Ext::default();
-        self.free.push(id);
+        *e = Ext::default();
+        with alloc = self.alloc { self.free.push(id); };
         self.live -= 1;
     }
 
     pub fn graphemes(&self, id: u32) -> &[u32] {
-        let e = self.entries[id as usize];
-        &self.cps[e.start as usize..e.start as usize + usize::from(e.len)]
+        let Some(e) = self.entries.get(screen_index(id)) else { return &[] };
+        self.cps.get(e.start..e.start.saturating_add(usize::from(e.len))).unwrap_or(&[])
     }
 
     pub fn link(&self, id: u32) -> u32 {
-        self.entries[id as usize].link
+        self.entries.get(screen_index(id)).map_or(0, |e| e.link)
     }
 
     fn push_cp(&mut self, id: u32, cp: u32) -> Result<(), Refused> {
-        let e = self.entries[id as usize];
-        if e.len == u16::MAX {
+        let e = self.entries.get_mut(screen_index(id)).ok_or(Refused::Ext)?;
+        if !e.occupied || e.len == u16::MAX {
             return Err(Refused::Ext);
         }
         if e.len == e.cap {
             let cap = (e.cap.max(1)).saturating_mul(2);
             let start = self.cps.len();
-            self.cps.try_reserve(usize::from(cap))?;
-            for i in 0..usize::from(e.len) {
-                let v = self.cps[e.start as usize + i];
-                self.cps.push(v);
+            if start + usize::from(cap) > MAX_GRAPHEME_SLOTS {
+                return Err(Refused::Ext);
             }
-            self.cps.resize(start + usize::from(cap), 0);
+            let end = e.start.checked_add(usize::from(e.len)).ok_or(Refused::Ext)?;
+            if end > start {
+                return Err(Refused::Ext);
+            }
+            with alloc = self.alloc { self.cps.try_resize(start + usize::from(cap), 0)?; };
+            self.cps.copy_within(e.start..end, start);
             self.dead += usize::from(e.cap);
-            self.entries[id as usize].start = start as u32;
-            self.entries[id as usize].cap = cap;
+            e.start = start;
+            e.cap = cap;
         }
-        let e = &mut self.entries[id as usize];
-        self.cps[e.start as usize + usize::from(e.len)] = cp;
+        let index = e.start.checked_add(usize::from(e.len)).ok_or(Refused::Ext)?;
+        *self.cps.get_mut(index).ok_or(Refused::Ext)? = cp;
         e.len += 1;
         Ok(())
     }
 
     fn clear_graphemes(&mut self, id: u32) {
-        let e = &mut self.entries[id as usize];
+        let Some(e) = self.entries.get_mut(screen_index(id)) else { return };
         self.dead += usize::from(e.cap);
         e.start = 0;
         e.len = 0;
@@ -336,19 +397,27 @@ impl<'a> ExtTable<'a> {
         if self.dead < 4096 || self.dead * 2 < self.cps.len() {
             return Ok(());
         }
-        let mut cps = Vec::try_with_capacity_in(self.cps.len() - self.dead, *self.cps.allocator())?;
-        for e in self.entries.iter_mut() {
-            if e.cap == 0 {
-                continue;
-            }
-            let start = cps.len();
-            for i in 0..usize::from(e.len) {
-                cps.push(self.cps[e.start as usize + i]);
-            }
-            e.start = start as u32;
-            e.cap = e.len;
+        let alloc = self.alloc;
+        let cps = with alloc = alloc { Vec::try_with_capacity(self.cps.len() - self.dead)? };
+        let mut cps = LinearGuard::new(cps, move |v| v.drop_with(alloc));
+        for e in self.entries.iter().filter(|e| e.cap != 0) {
+            let len = usize::from(e.len);
+            let span = self.cps.get(e.start..e.start.saturating_add(len))
+                .ok_or(AllocFailure::CapacityOverflow {
+                    what: "blaze_vt::screen::ExtTable::compact",
+                    len: e.start,
+                    additional: len,
+                })?;
+            with alloc = alloc { cps.try_extend_from_slice(span)?; };
         }
-        self.cps = cps;
+        // Publish offsets only after every source span has been copied.
+        let mut start = 0;
+        for e in self.entries.iter_mut().filter(|e| e.cap != 0) {
+            e.start = start;
+            e.cap = e.len;
+            start += usize::from(e.len);
+        }
+        replace_linear(&mut self.cps, LinearGuard::dismiss(cps)).drop_with(alloc);
         self.dead = 0;
         Ok(())
     }
@@ -361,26 +430,39 @@ pub enum LinkId<'s> {
     Implicit(u32),
 }
 
-struct Link<'a> {
-    uri: Vec<u8, Alloc<'a>>,
-    explicit: Option<Vec<u8, Alloc<'a>>>,
+struct Link {
+    uri: Vec<u8>,
+    explicit: Option<Vec<u8>>,
     implicit: u32,
     refs: u32,
+}
+
+impl DropWith<Alloc<'_>> for Link {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        (self.uri, self.explicit).drop_with(alloc);
+    }
 }
 
 /// Hyperlinks, held by the cells in them and the cursor while one is open.
 pub struct LinkTable<'a> {
     alloc: Alloc<'a>,
-    links: Vec<Option<Link<'a>>, Alloc<'a>>,
-    free: Vec<u32, Alloc<'a>>,
+    links: Vec<Option<Link>>,
+    free: Vec<u32>,
     next_implicit: u32,
+    payload_bytes: usize,
+}
+
+impl Drop for LinkTable<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.links, Vec::new()).drop_with_each(self.alloc, self.alloc);
+        replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> LinkTable<'a> {
     pub fn new(alloc: Alloc<'a>) -> LinkTable<'a> {
-        let mut links = Vec::new_in(alloc);
-        links.push(None);
-        LinkTable { alloc, links, free: Vec::new_in(alloc), next_implicit: 0 }
+        let links = Vec::new();
+        LinkTable { alloc, links, free: Vec::new(), next_implicit: 0, payload_bytes: 0 }
     }
 
     /// Live hyperlinks.
@@ -390,7 +472,7 @@ impl<'a> LinkTable<'a> {
 
     /// The link `id`'s URI and id.
     pub fn get(&self, id: u32) -> Option<(&[u8], LinkId<'_>)> {
-        let l = self.links.get(id as usize)?.as_ref()?;
+        let l = self.links.get(screen_index(id))?.as_ref()?;
         let lid = match &l.explicit {
             Some(e) => LinkId::Explicit(e.as_slice()),
             None => LinkId::Implicit(l.implicit),
@@ -401,45 +483,73 @@ impl<'a> LinkTable<'a> {
     /// A link to `uri` with `id` (or a fresh implicit one), one reference held; an open link
     /// with the same explicit id and URI is shared.
     pub fn open(&mut self, uri: &[u8], id: Option<&[u8]>) -> Result<u32, Refused> {
+        if self.links.is_empty() {
+            with alloc = self.alloc {
+                self.links.try_reserve(1)?;
+                self.links.push(None);
+            };
+        }
         if let Some(want) = id {
             for (i, l) in self.links.iter_mut().enumerate() {
-                if let Some(l) = l
-                    && l.uri.as_slice() == uri
-                    && l.explicit.as_ref().is_some_and(|e| e.as_slice() == want)
-                {
-                    l.refs += 1;
-                    return Ok(i as u32);
+                if let Some(l) = l {
+                    if l.uri.as_slice() == uri
+                        && l.explicit.as_ref().is_some_and(|e| e.as_slice() == want)
+                    {
+                        let Ok(index) = u32::try_from(i) else { return Err(Refused::Ext) };
+                        l.refs = l.refs.checked_add(1).ok_or(Refused::Ext)?;
+                        return Ok(index);
+                    }
                 }
             }
         }
-        let mut u = Vec::try_with_capacity_in(uri.len(), self.alloc)?;
-        u.extend_from_slice(uri);
-        let explicit = match id {
-            Some(v) => {
-                let mut e = Vec::try_with_capacity_in(v.len(), self.alloc)?;
-                e.extend_from_slice(v);
-                Some(e)
-            }
-            None => None,
+        let bytes = uri.len().saturating_add(id.map_or(0, |v| v.len()));
+        if bytes > MAX_LINK_BYTES - self.payload_bytes
+            || (self.free.is_empty() && self.links.len() > screen_index(MAX_EXT).saturating_add(1))
+        {
+            return Err(Refused::Ext);
+        }
+        let implicit = match id {
+            Some(_) => self.next_implicit,
+            None => self.next_implicit.checked_add(1).ok_or(Refused::Ext)?,
         };
-        self.next_implicit += 1;
-        let link = Link { uri: u, explicit, implicit: self.next_implicit, refs: 1 };
-        match self.free.pop() {
+        let alloc = self.alloc;
+        let uri = with alloc = alloc { Vec::try_from_slice(uri)? };
+        let mut link = LinearGuard::new(
+            Link { uri, explicit: None, implicit, refs: 1 },
+            move |link| link.drop_with(alloc),
+        );
+        if let Some(v) = id {
+            link.explicit = Some(with alloc = alloc { Vec::try_from_slice(v)? });
+        }
+        let index = match self.free.pop() {
             Some(i) => {
-                self.links[i as usize] = Some(link);
-                Ok(i)
+                let slot = self.links.get_mut(screen_index(i)).ok_or(Refused::Ext)?;
+                if slot.is_some() {
+                    return Err(Refused::Ext);
+                }
+                *slot = Some(LinearGuard::dismiss(link));
+                i
             }
             None => {
-                self.links.try_reserve(1)?;
-                self.links.push(Some(link));
-                Ok((self.links.len() - 1) as u32)
+                let Ok(index) = u32::try_from(self.links.len()) else {
+                    return Err(Refused::Ext);
+                };
+                with alloc = alloc {
+                    self.free.try_reserve(self.links.len())?;
+                    self.links.try_reserve(1)?;
+                    self.links.push(Some(LinearGuard::dismiss(link)));
+                };
+                index
             }
-        }
+        };
+        self.next_implicit = implicit;
+        self.payload_bytes += bytes;
+        Ok(index)
     }
 
     pub fn add(&mut self, id: u32) {
-        if let Some(Some(l)) = self.links.get_mut(id as usize) {
-            l.refs += 1;
+        if let Some(Some(l)) = self.links.get_mut(screen_index(id)) {
+            l.refs = l.refs.saturating_add(1);
         }
     }
 
@@ -447,12 +557,13 @@ impl<'a> LinkTable<'a> {
         if id == 0 {
             return;
         }
-        let slot = &mut self.links[id as usize];
-        let l = slot.as_mut().expect("a hyperlink released after it was freed");
+        let Some(slot) = self.links.get_mut(screen_index(id)) else { return };
+        let Some(l) = slot.as_mut() else { return };
         l.refs -= 1;
         if l.refs == 0 {
-            *slot = None;
-            self.free.push(id);
+            self.payload_bytes -= l.uri.len() + l.explicit.as_ref().map_or(0, |v| v.len());
+            slot.take().drop_with(self.alloc);
+            with alloc = self.alloc { self.free.push(id); };
         }
     }
 }
@@ -475,6 +586,17 @@ pub enum Slot {
     G1 = 1,
     G2 = 2,
     G3 = 3,
+}
+
+impl Slot {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::G0 => 0,
+            Self::G1 => 1,
+            Self::G2 => 2,
+            Self::G3 => 3,
+        }
+    }
 }
 
 /// The designated charsets and what GL, GR and a single shift invoke (Screen.zig:199).
@@ -504,10 +626,12 @@ const DEC_SPECIAL: [u32; 31] = [
 pub fn map_charset(set: Charset, cp: u32) -> u32 {
     match set {
         Charset::Utf8 | Charset::Ascii => cp,
-        _ if cp > 0xFF => u32::from(b' '),
+        Charset::British | Charset::DecSpecial if cp > 0xFF => u32::from(b' '),
         Charset::British if cp == 0x23 => 0xA3,
-        Charset::DecSpecial if (0x60..=0x7E).contains(&cp) => DEC_SPECIAL[(cp - 0x60) as usize],
-        _ => cp,
+        Charset::DecSpecial if (0x60..=0x7E).contains(&cp) => {
+            DEC_SPECIAL.get(screen_index(cp - 0x60)).copied().unwrap_or(cp)
+        },
+        Charset::British | Charset::DecSpecial => cp,
     }
 }
 
@@ -607,12 +731,25 @@ pub enum KittySet {
 }
 
 impl KittyFlagStack {
+    fn slot<T>([a, b, c, d, e, f, g, h]: [T; 8], idx: u8) -> T {
+        match idx & 7 {
+            0 => a,
+            1 => b,
+            2 => c,
+            3 => d,
+            4 => e,
+            5 => f,
+            6 => g,
+            _ => h,
+        }
+    }
+
     pub fn current(&self) -> KittyFlags {
-        self.flags[usize::from(self.idx)]
+        Self::slot(self.flags, self.idx)
     }
     /// `CSI = v ; mode u`, `v` the protocol's integer.
     pub fn set(&mut self, mode: KittySet, v: u8) {
-        let f = &mut self.flags[usize::from(self.idx)];
+        let f = Self::slot(self.flags.each_mut(), self.idx);
         let cur = f.bits();
         *f = KittyFlags::from_bits(match mode {
             KittySet::Set => v,
@@ -623,7 +760,7 @@ impl KittyFlagStack {
     /// `CSI > v u`.
     pub fn push(&mut self, v: u8) {
         self.idx = (self.idx + 1) & 7;
-        self.flags[usize::from(self.idx)] = KittyFlags::from_bits(v);
+        *Self::slot(self.flags.each_mut(), self.idx) = KittyFlags::from_bits(v);
     }
     pub fn pop(&mut self, n: usize) {
         if n >= 8 {
@@ -631,7 +768,7 @@ impl KittyFlagStack {
             return;
         }
         for _ in 0..n {
-            self.flags[usize::from(self.idx)] = KittyFlags::DISABLED;
+            *Self::slot(self.flags.each_mut(), self.idx) = KittyFlags::DISABLED;
             self.idx = self.idx.wrapping_sub(1) & 7;
         }
     }
@@ -691,7 +828,7 @@ pub struct Screen<'a, P> {
     /// OSC 133 state (ghostty's `Screen.semantic_prompt`).
     pub semantic_prompt: SemanticPromptState,
     /// Pins others hold (kitty placements), moved with their cells.
-    pins: Vec<TrackedPin, Alloc<'a>>,
+    pins: TrackedPins<'a>,
     next_pin: u64,
     plant: P,
 }
@@ -732,6 +869,18 @@ struct TrackedPin {
     x: usize,
 }
 
+// Snapshot restoration swaps this whole owner, keeping the buffer with its allocator.
+struct TrackedPins<'a> {
+    alloc: Alloc<'a>,
+    items: Vec<TrackedPin>,
+}
+
+impl Drop for TrackedPins<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.items, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 /// A tracked pin's row once its row is gone.
 const LOST: usize = usize::MAX - 1;
 
@@ -761,7 +910,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             all_dirty: true,
             stats: ScreenStats::default(),
             semantic_prompt: SemanticPromptState::default(),
-            pins: Vec::new_in(alloc),
+            pins: TrackedPins { alloc, items: Vec::new() },
             next_pin: 0,
             plant,
         })
@@ -769,38 +918,87 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     // ---- tracked pins ----------------------------------------------------------------------
 
+    /// The snapshot has no live pins of its own. Keep the host's handles valid, with
+    /// the same lost-row semantics as a reset, and do not recycle their IDs.
+    pub(crate) fn inherit_lost_pins(&mut self, old: &mut Self) {
+        core::mem::swap(&mut self.pins, &mut old.pins);
+        self.next_pin = old.next_pin;
+        for pin in self.pins.items.iter_mut() {
+            pin.r = LOST;
+        }
+    }
+
     /// Tracks the cell at page-list row `r`, column `x` (ghostty's `trackPin`): the id names it
     /// until [`untrack_pin`](Self::untrack_pin).
     pub fn track_pin(&mut self, r: usize, x: usize) -> Result<u64, AllocFailure> {
-        self.pins.try_reserve(1)?;
         let id = self.next_pin;
-        self.next_pin += 1;
-        self.pins.push(TrackedPin { id, r, x });
+        let overflow = AllocFailure::CapacityOverflow {
+            what: "blaze_vt::screen::Screen::track_pin",
+            len: self.pins.items.len(),
+            additional: 1,
+        };
+        if self.pins.items.len() >= screen_index(MAX_EXT) {
+            return Err(overflow);
+        }
+        let next = id.checked_add(1).ok_or(overflow)?;
+        with alloc = self.pins.alloc {
+            self.pins.items.try_push(TrackedPin { id, r, x }).map_err(|r| r.why)?;
+        };
+        self.next_pin = next;
         Ok(id)
     }
 
     pub fn untrack_pin(&mut self, id: u64) {
-        if let Some(i) = self.pins.iter().position(|p| p.id == id) {
-            self.pins.remove_swap(i);
+        if let Some(i) = self.pins.items.iter().position(|p| p.id == id) {
+            self.pins.items.remove_swap(i);
         }
     }
 
     /// Where a tracked pin is: its page-list row and column, the top left once its row is gone.
     pub fn pin(&self, id: u64) -> Option<(usize, usize)> {
-        let p = self.pins.iter().find(|p| p.id == id)?;
+        let p = self.pins.items.iter().find(|p| p.id == id)?;
         Some(if p.r == LOST { (0, 0) } else { (p.r, p.x) })
+    }
+
+    /// Replay must distinguish an evicted row from one still at the origin.
+    pub(crate) fn pin_lost(&self, id: u64) -> bool {
+        !self.pins.items.iter().any(|p| p.id == id && p.r != LOST)
     }
 
     /// Pins tracked.
     pub fn pins_tracked(&self) -> usize {
-        self.pins.len()
+        self.pins.items.len()
     }
 
     /// `n` rows left the front of the page list.
     fn pins_shift(&mut self, n: usize) {
-        for p in self.pins.iter_mut() {
+        for p in self.pins.items.iter_mut() {
             if p.r != LOST {
                 p.r = p.r.checked_sub(n).unwrap_or(LOST);
+            }
+        }
+    }
+
+    /// Move pins with a rectangular scroll. Rows and columns are inclusive,
+    /// and rows are page-list indices. Pins in the discarded strip are lost.
+    pub(crate) fn shift_pins(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        count: usize,
+        down: bool,
+    ) {
+        for p in self.pins.items.iter_mut() {
+            if p.r >= top && p.r <= bottom && p.x >= left && p.x <= right {
+                p.r = if down {
+                    if count > bottom - p.r { LOST } else { p.r + count }
+                } else if count > p.r - top {
+                    LOST
+                } else {
+                    p.r - count
+                };
             }
         }
     }
@@ -815,7 +1013,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// The page-list row of active row `y`.
     pub fn r(&self, y: usize) -> usize {
-        self.pages.active_top() + y
+        self.pages.active_top().saturating_add(y)
     }
 
     /// The page-list row the cursor is on.
@@ -880,7 +1078,11 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             return Cell::BLANK;
         }
         let bg = Style { bg: self.cursor.style.bg, ..Style::default() };
-        match self.styles.acquire(&bg, n as u32) {
+        let Ok(n) = u32::try_from(n) else {
+            self.note(Refused::Styles);
+            return Cell::BLANK;
+        };
+        match self.styles.acquire(&bg, n) {
             Ok(id) => Cell::bg(id),
             Err(why) => {
                 self.note(why);
@@ -891,6 +1093,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// Clears cells `x0..x1` of row `r` to the blank cell (ghostty's `clearCells`).
     pub fn clear_cells(&mut self, r: usize, x0: usize, x1: usize) {
+        let x1 = x1.min(self.pages.cells(r).len());
         if x0 >= x1 {
             return;
         }
@@ -918,6 +1121,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// Clears the unprotected cells of `x0..x1` (ghostty's `clearUnprotectedCells`).
     pub fn clear_unprotected_cells(&mut self, r: usize, x0: usize, x1: usize) {
+        let x1 = x1.min(self.pages.cells(r).len());
         let mut a = x0;
         while a < x1 {
             while a < x1 && self.pages.cell(r, a).protected() {
@@ -939,7 +1143,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// the rows' flags, or every cell with the flags reset.
     pub fn clear_rows(&mut self, y0: usize, y1: usize, protected: bool) {
         let cols = self.cols();
-        for y in y0..=y1 {
+        for y in y0..=y1.min(self.rows() - 1) {
             let r = self.r(y);
             if protected {
                 self.clear_unprotected_cells(r, 0, cols);
@@ -955,6 +1159,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// cursor's row (ghostty's `splitCellBoundary`, Screen.zig:1732).
     pub fn split_cell_boundary(&mut self, x: usize) {
         let cols = self.cols();
+        if x > cols {
+            return;
+        }
         let r = self.cursor_r();
         if x == cols {
             if !self.pages.row(r).wrap {
@@ -1018,8 +1225,12 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// Writes `cp` (before the charset) at the cursor as a `wide` cell (ghostty's `printCell`,
     /// Terminal.zig:1242).
     pub fn print_cell(&mut self, cp: u32, wide: Wide) {
+        if self.cursor.x >= self.cols() || self.cursor.y >= self.rows() {
+            return;
+        }
         let key = self.charset.single_shift.take().unwrap_or(self.charset.gl);
-        let c = map_charset(self.charset.sets[key as usize], cp);
+        let Some(&set) = self.charset.sets.get(key.index()) else { return };
+        let c = map_charset(set, cp);
         let cols = self.cols();
         let (x, y) = (self.cursor.x, self.cursor.y);
         let r = self.r(y);
@@ -1030,12 +1241,14 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 Wide::Wide => {
                     if x < cols - 1 {
                         self.clear_cells(r, x + 1, x + 2);
-                        self.unhead_prev(y, x);
+                        self.unhead_prev(r, x);
                     }
                 }
                 Wide::SpacerTail => {
-                    self.clear_cells(r, x - 1, x);
-                    self.unhead_prev(y, x);
+                    if x > 0 {
+                        self.clear_cells(r, x - 1, x);
+                        self.unhead_prev(r, x - 1);
+                    }
                 }
             }
         }
@@ -1059,9 +1272,8 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         new.set_protected(self.cursor.protected);
         new.set_semantic(self.cursor.semantic);
         if self.cursor.hyperlink != 0 {
-            match self.ext.take() {
+            match self.ext.take(self.cursor.hyperlink) {
                 Ok(id) => {
-                    self.ext.entries[id as usize].link = self.cursor.hyperlink;
                     self.links.add(self.cursor.hyperlink);
                     new.set_ext(id);
                     new.set_hyperlink(true);
@@ -1077,23 +1289,27 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// A wide character that wrapped from the row above leaves a spacer head there; writing
     /// over its first cells drops it (Terminal.zig:1288).
-    fn unhead_prev(&mut self, y: usize, x: usize) {
-        if y > 0 && x <= 1 {
+    fn unhead_prev(&mut self, r: usize, glyph_x: usize) {
+        if r > 0 && glyph_x == 0 {
             let cols = self.cols();
-            let pr = self.r(y - 1);
+            let pr = r - 1;
             let mut head = self.pages.cell(pr, cols - 1);
             if head.wide() == Wide::SpacerHead {
                 head.set_wide(Wide::Narrow);
                 self.pages.set_cell(pr, cols - 1, head);
+                self.pages.row_mut(pr).dirty = true;
             }
         }
     }
 
     /// Appends `cp` to the grapheme of cell `x` of row `r` (ghostty's `appendGrapheme`).
     pub fn append_grapheme(&mut self, r: usize, x: usize, cp: u32) {
+        if x >= self.pages.cells(r).len() {
+            return;
+        }
         let mut cell = self.pages.cell(r, x);
         if cell.ext() == 0 {
-            match self.ext.take() {
+            match self.ext.take(0) {
                 Ok(id) => cell.set_ext(id),
                 Err(why) => {
                     self.note(why);
@@ -1103,7 +1319,13 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
         match self.ext.push_cp(cell.ext(), cp) {
             Ok(()) => cell.set_grapheme(true),
-            Err(why) => self.note(why),
+            Err(why) => {
+                if !cell.has_grapheme() && !cell.has_hyperlink() {
+                    self.ext.give(cell.ext());
+                    cell.set_ext(0);
+                }
+                self.note(why);
+            }
         }
         self.pages.set_cell(r, x, cell);
         self.pages.row_mut(r).dirty = true;
@@ -1129,31 +1351,53 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     }
 
     /// Moves the grapheme codepoints (not the first) of cell `(r0, x0)` to cell `(r1, x1)`,
-    /// which has none.
+    /// replacing any marks at the destination and retaining both hyperlinks.
     pub fn move_graphemes(&mut self, r0: usize, x0: usize, r1: usize, x1: usize) {
+        if x1 >= self.pages.cells(r1).len() {
+            return;
+        }
         let mut from = self.pages.cell(r0, x0);
-        if !from.has_grapheme() {
+        if !from.has_grapheme() || (r0 == r1 && x0 == x1) {
             return;
         }
         let mut to = self.pages.cell(r1, x1);
         let id = from.ext();
+        if !self.ext.entries.get(screen_index(id)).is_some_and(|e| e.occupied)
+            || (to.ext() != 0 && (to.ext() == id
+                || !self.ext.entries.get(screen_index(to.ext())).is_some_and(|e| e.occupied)))
+        {
+            return self.note(Refused::Ext);
+        }
+        self.pages.row_mut(r0).dirty = true;
+        self.pages.row_mut(r1).dirty = true;
         if from.has_hyperlink() {
-            // The entry also names the source's link: copy the codepoints instead.
-            let cps: [u32; 32] = {
-                let mut buf = [0u32; 32];
-                let g = self.ext.graphemes(id);
-                for (i, &c) in g.iter().take(32).enumerate() {
-                    buf[i] = c;
+            // Transfer the full grapheme span. Link ownership stays on each cell.
+            let dest = if to.ext() == 0 {
+                match self.ext.take(0) {
+                    Ok(index) => index,
+                    Err(why) => {
+                        self.note(why);
+                        return;
+                    }
                 }
-                buf
+            } else {
+                self.ext.clear_graphemes(to.ext());
+                to.ext()
             };
-            let n = self.ext.graphemes(id).len().min(32);
-            self.ext.clear_graphemes(id);
+            let Some(source) = self.ext.entries.get_mut(screen_index(id)) else {
+                return self.note(Refused::Ext);
+            };
+            let span = *source;
+            *source = Ext { occupied: true, link: span.link, ..Ext::default() };
+            let Some(target) = self.ext.entries.get_mut(screen_index(dest)) else {
+                return self.note(Refused::Ext);
+            };
+            *target = Ext { link: target.link, ..span };
             from.set_grapheme(false);
+            to.set_ext(dest);
+            to.set_grapheme(true);
             self.pages.set_cell(r0, x0, from);
-            for &c in &cps[..n] {
-                self.append_grapheme(r1, x1, c);
-            }
+            self.pages.set_cell(r1, x1, to);
             return;
         }
         from.set_ext(0);
@@ -1163,7 +1407,10 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             // `to` holds a link entry: move the link into the grapheme entry.
             let link_id = self.ext.link(to.ext());
             self.ext.give(to.ext());
-            self.ext.entries[id as usize].link = link_id;
+            let Some(entry) = self.ext.entries.get_mut(screen_index(id)) else {
+                return self.note(Refused::Ext);
+            };
+            entry.link = link_id;
         }
         to.set_ext(id);
         to.set_grapheme(true);
@@ -1187,7 +1434,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// Pushes a blank row (the page list's `grow`), first releasing what the rows a prune
     /// would drop name. Returns the rows pruned from the front.
-    fn grow(&mut self) -> usize {
+    fn grow(&mut self) -> Option<usize> {
         let n = self.pages.grow_would_prune();
         let cols = self.cols();
         for r in 0..n {
@@ -1198,11 +1445,11 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 if g.pruned > 0 {
                     self.pins_shift(g.pruned);
                 }
-                g.pruned
+                Some(g.pruned)
             }
             Err(f) => {
                 self.note(Refused::Alloc(f));
-                0
+                None
             }
         }
     }
@@ -1210,32 +1457,11 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// At the bottom row, scrolls the screen up one row (ghostty's `cursorDownScroll`): the
     /// top row goes into scrollback, or, with none, is dropped.
     pub fn cursor_down_scroll(&mut self) {
-        let rows = self.rows();
-        let cols = self.cols();
-        if self.no_scrollback {
-            if rows == 1 {
-                let r = self.cursor_r();
-                self.clear_cells(r, 0, cols);
-                self.mark_cursor_dirty();
-            } else {
-                let top = self.r(0);
-                self.zero_cells(top, 0, cols);
-                self.pages.rotate_up(top, top + rows - 1);
-                // ghostty erases the top row: the pins below move up with their rows.
-                for p in self.pins.iter_mut() {
-                    if p.r != LOST && p.r > top && p.r < top + rows {
-                        p.r -= 1;
-                    }
-                }
-                for y in 0..rows {
-                    let r = self.r(y);
-                    self.pages.row_mut(r).dirty = true;
-                }
-            }
-        } else {
-            self.grow();
-            self.mark_cursor_dirty();
+        if self.no_scrollback || self.grow().is_none() {
+            self.cursor_scroll_region_up(self.cursor.y);
+            return;
         }
+        self.mark_cursor_dirty();
         let r = self.cursor_r();
         self.fill_blank(r);
     }
@@ -1248,10 +1474,14 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             self.cursor_down_scroll();
             return;
         }
-        self.grow();
+        if self.no_scrollback || self.grow().is_none() {
+            self.cursor_scroll_region_up(self.cursor.y);
+            return;
+        }
         let r = self.cursor_r();
         let last = self.pages.total() - 1;
         self.pages.rotate_down(r, last);
+        self.shift_pins(r, last, 0, self.cols() - 1, 1, true);
         for rr in r..=last {
             self.pages.row_mut(rr).dirty = true;
         }
@@ -1262,24 +1492,21 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// Scrolls active rows `cursor.y - limit ..= cursor.y` up one (ghostty's
     /// `cursorScrollRegionUp`): the top row is cleared and becomes the cursor's.
     pub fn cursor_scroll_region_up(&mut self, limit: usize) {
+        if self.cursor.y >= self.rows() {
+            return;
+        }
         let cols = self.cols();
         let bottom = self.cursor_r();
-        let top = bottom - limit;
+        let top = bottom - limit.min(self.cursor.y);
         self.clear_cells(top, 0, cols);
         self.pages.rotate_up(top, bottom);
+        // Keep the region's wrap flags (see Model::region_up). The erased
+        // prompt and its placeholder cells no longer belong to this row.
+        self.pages.row_mut(bottom).prompt = RowPrompt::None;
         for r in top..=bottom {
             self.pages.row_mut(r).dirty = true;
         }
-        // The tracked pins in the region move up with their rows (Screen.zig:1183).
-        for p in self.pins.iter_mut() {
-            if p.r != LOST && p.r >= top && p.r <= bottom {
-                if p.r == 0 {
-                    p.x = 0;
-                } else {
-                    p.r -= 1;
-                }
-            }
-        }
+        self.shift_pins(top, bottom, 0, cols - 1, 1, false);
     }
 
     /// Erases the scrollback (ED 3, ghostty's `eraseHistory`).
@@ -1311,7 +1538,17 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         let mut cursor_r = self.cursor_r();
         let mut lost = false;
         for _ in 0..non_empty {
-            let pruned = self.grow();
+            let pruned = if self.no_scrollback {
+                self.pages.rotate_up(0, rows - 1);
+                self.clear_rows(rows - 1, rows - 1, false);
+                self.pins_shift(1);
+                1
+            } else {
+                match self.grow() {
+                    Some(n) => n,
+                    None => break,
+                }
+            };
             if pruned > cursor_r {
                 lost = true;
             }
@@ -1350,7 +1587,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         self.kitty = KittyFlagStack::default();
         self.protected_mode = ProtectedMode::Off;
         self.semantic_prompt = SemanticPromptState::default();
-        for p in self.pins.iter_mut() {
+        for p in self.pins.items.iter_mut() {
             p.r = LOST;
         }
         self.all_dirty = true;
@@ -1410,7 +1647,31 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// Resizes (ghostty's `Screen.resize`, Screen.zig:1863): reflowing soft wraps when asked,
     /// keeping the cursor and the saved cursor on their cells.
     pub fn resize(&mut self, opts: Resize) {
+        let opts = Resize { cols: opts.cols.max(1), rows: opts.rows.max(1), ..opts };
         if opts.cols == self.cols() && opts.rows == self.rows() {
+            return;
+        }
+        if let Err(f) = PageList::<P>::validate_size(opts.cols, opts.rows, self.pages.page_rows()) {
+            self.note(Refused::Alloc(f));
+            return;
+        }
+        // A tall narrow screen resized to a short wide one (or vice versa)
+        // may pass both endpoint checks yet require an enormous draft.
+        let (cols, rows) = if opts.reflow && opts.cols < self.cols() {
+            (self.cols(), opts.rows)
+        } else {
+            (opts.cols, self.rows())
+        };
+        if let Err(f) = PageList::<P>::validate_size(cols, rows, self.pages.page_rows()) {
+            self.note(Refused::Alloc(f));
+            return;
+        }
+        // The cursor, the saved cursor, then the tracked pins.
+        let alloc = self.alloc;
+        let mut pins = LinearGuard::new(Vec::<Pin>::new(), move |v| v.drop_with(alloc));
+        let reserve = with alloc = alloc { pins.try_reserve(2 + self.pins.items.len()) };
+        if let Err(f) = reserve {
+            self.note(Refused::Alloc(f));
             return;
         }
         if opts.prompt_redraw != PromptRedraw::False
@@ -1418,46 +1679,43 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         {
             self.clear_prompt_for_redraw(opts.prompt_redraw);
         }
-        // The cursor, the saved cursor, then the tracked pins.
-        let mut pins: Vec<Pin, Alloc<'a>> = Vec::new_in(self.alloc);
-        if let Err(f) = pins.try_reserve(2 + self.pins.len()) {
-            self.note(Refused::Alloc(f));
-            for p in self.pins.iter_mut() {
-                p.r = LOST;
-            }
-            if pins.try_reserve(2).is_err() {
-                return;
-            }
-        }
-        pins.push(Pin { r: self.cursor_r(), x: self.cursor.x, moved: false });
-        pins.push(Pin { r: usize::MAX, x: 0, moved: false });
-        if let Some(sc) = self.saved
-            && sc.x < self.cols()
-            && sc.y < self.rows()
-        {
-            pins[1] = Pin { r: self.r(sc.y), x: sc.x, moved: false };
-        }
-        if pins.capacity() >= 2 + self.pins.len() {
-            for p in self.pins.iter() {
+        with alloc = alloc {
+            pins.push(Pin { r: self.cursor_r(), x: self.cursor.x, moved: false });
+            pins.push(match self.saved {
+                Some(sc) if sc.x < self.cols() && sc.y < self.rows() => {
+                    Pin { r: self.r(sc.y), x: sc.x, moved: false }
+                }
+                Some(_) | None => Pin { r: usize::MAX, x: 0, moved: false },
+            });
+            for p in self.pins.items.iter() {
                 let r = if p.r == LOST { usize::MAX } else { p.r };
                 pins.push(Pin { r, x: p.x, moved: false });
             }
-        }
-        let pins = &mut pins[..];
+        };
+        let pins = pins.as_mut_slice();
         let cursor_y = self.cursor.y;
         if !opts.reflow || opts.cols == self.cols() {
             self.resize_without_reflow(opts.cols, opts.rows, pins);
         } else if opts.cols > self.cols() {
-            self.resize_cols(opts.cols, cursor_y, pins);
+            if let Err(f) = self.resize_cols(opts.cols, cursor_y, pins) {
+                self.note(Refused::Alloc(f));
+                return;
+            }
             self.resize_without_reflow(opts.cols, opts.rows, pins);
         } else {
             let cols = self.cols();
             self.resize_without_reflow(cols, opts.rows, pins);
-            self.resize_cols(opts.cols, cursor_y, pins);
+            if let Err(f) = self.resize_cols(opts.cols, cursor_y, pins) {
+                self.note(Refused::Alloc(f));
+            }
         }
-        if self.no_scrollback {
+        let n = if self.no_scrollback {
+            self.pages.scrollback()
+        } else {
+            self.pages.prunable_front_rows()
+        };
+        if n > 0 {
             let cols = self.cols();
-            let n = self.pages.scrollback();
             let shift = n;
             for r in 0..n {
                 self.zero_cells(r, 0, cols);
@@ -1469,22 +1727,25 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 }
             }
         }
+        let cols = self.cols();
+        let total = self.pages.total();
         // The cursor from its pin, or the top left if it left the active area.
         let top = self.pages.active_top();
-        let c = pins[0];
+        let [c, saved, tracked @ ..] = pins else { return };
         if c.r != usize::MAX && c.r != usize::MAX - 1 && c.r >= top && c.r < self.pages.total() {
             self.cursor.y = c.r - top;
-            self.cursor.x = c.x.min(self.cols() - 1);
+            self.cursor.x = c.x.min(cols - 1);
         } else {
             self.cursor.x = 0;
             self.cursor.y = 0;
+            self.cursor.pending_wrap = false;
         }
         if let Some(sc) = self.saved.as_mut() {
-            let p = pins[1];
-            if p.r != usize::MAX && p.r != usize::MAX - 1 && p.r >= top && p.r < top + opts.rows {
-                sc.x = p.x;
+            let p = *saved;
+            if p.r != usize::MAX && p.r != usize::MAX - 1 && p.r >= top && p.r < total {
+                sc.x = p.x.min(cols - 1);
                 sc.y = p.r - top;
-                if sc.pending_wrap && sc.x != opts.cols - 1 {
+                if sc.pending_wrap && sc.x != cols - 1 {
                     sc.pending_wrap = false;
                     sc.x += 1;
                 }
@@ -1494,15 +1755,12 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 sc.pending_wrap = false;
             }
         }
-        if pins.len() == 2 + self.pins.len() {
-            let total = self.pages.total();
-            for (t, p) in self.pins.iter_mut().zip(&pins[2..]) {
-                if p.r < total {
-                    t.r = p.r;
-                    t.x = p.x.min(opts.cols.max(1) - 1);
-                } else {
-                    t.r = LOST;
-                }
+        for (t, p) in self.pins.items.iter_mut().zip(tracked.iter()) {
+            if p.r < total {
+                t.r = p.r;
+                t.x = p.x.min(cols - 1);
+            } else {
+                t.r = LOST;
             }
         }
         self.all_dirty = true;
@@ -1550,7 +1808,10 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     fn resize_without_reflow(&mut self, cols: usize, rows: usize, pins: &mut [Pin]) {
         let old_cols = self.cols();
         if cols != old_cols {
-            self.rebuild_cols(cols);
+            if let Err(f) = self.rebuild_cols(cols, pins) {
+                self.note(Refused::Alloc(f));
+                return;
+            }
             for p in pins.iter_mut() {
                 if p.x >= cols {
                     p.x = cols - 1;
@@ -1563,10 +1824,10 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             let mut trimmed = 0;
             let want = old_rows - rows;
             while trimmed < want {
-                let r = self.pages.total() - 1;
                 if self.pages.total() <= 1 {
                     break;
                 }
+                let r = self.pages.total() - 1;
                 if self.pages.cells(r).iter().any(|c| c.has_text()) {
                     break;
                 }
@@ -1578,78 +1839,98 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 self.pages.truncate_back(1);
                 trimmed += 1;
             }
-            if self.pages.total() < rows {
-                self.pages.set_rows_unchecked(rows);
-                while self.pages.total() < rows {
-                    self.grow_tracking(pins);
-                }
-            } else {
-                self.pages.set_rows(rows);
-            }
+            self.pages.set_rows(rows);
         } else if rows > old_rows {
-            let cursor_y = pins[0].r.wrapping_sub(self.pages.active_top());
-            if cursor_y < old_rows - 1 {
-                self.pages.set_rows_unchecked(rows);
-                // The new rows come below; the active area's top keeps its row.
-                for _ in 0..rows - old_rows {
-                    self.grow_tracking(pins);
-                }
+            let Some(cursor) = pins.first() else { return };
+            let cursor_y = cursor.r.wrapping_sub(self.pages.active_top());
+            let old_total = self.pages.total();
+            let count = if cursor_y < old_rows - 1 {
+                rows - old_rows
             } else {
-                self.pages.set_rows_unchecked(rows);
-                while self.pages.total() < rows {
-                    self.grow_tracking(pins);
+                rows.saturating_sub(old_total)
+            };
+            // Keep the old active area valid until every new row exists.
+            for _ in 0..count {
+                if let Err(f) = self.pages.grow_unpruned() {
+                    self.pages.truncate_back(self.pages.total() - old_total);
+                    self.note(Refused::Alloc(f));
+                    return;
                 }
             }
-        }
-    }
-
-    /// Grows by a row, keeping pins on their rows through a prune.
-    fn grow_tracking(&mut self, pins: &mut [Pin]) {
-        let pruned = self.grow();
-        if pruned > 0 {
-            for p in pins.iter_mut() {
-                if p.r != usize::MAX {
-                    p.r = p.r.checked_sub(pruned).unwrap_or(usize::MAX - 1);
-                }
-            }
+            self.pages.set_rows(rows);
         }
     }
 
     /// The page list rebuilt at `cols` columns, every row's cells cut or padded, flags kept.
-    fn rebuild_cols(&mut self, cols: usize) {
+    fn rebuild_cols(&mut self, cols: usize, pins: &mut [Pin]) -> Result<(), AllocFailure> {
         let old_cols = self.cols();
         let total = self.pages.total();
         let mut list = self.pages.empty_like(cols, self.rows());
-        for r in 0..total {
-            if let Err(f) = list.grow_unpruned() {
-                self.note(Refused::Alloc(f));
-                return;
+        for _ in 0..total {
+            list.grow()?;
+        }
+        let pruned = total - list.total();
+        for p in pins.iter_mut() {
+            if p.r != usize::MAX {
+                p.r = p.r.checked_sub(pruned).unwrap_or(LOST);
             }
-            if cols < old_cols {
-                self.zero_cells(r, cols, old_cols);
+        }
+        for r in 0..pruned {
+            self.zero_cells(r, 0, old_cols);
+        }
+        for r in pruned..total {
+            let mut n = cols.min(old_cols);
+            let edge = self.pages.cell(r, n - 1).wide();
+            if edge == Wide::Wide || edge == Wide::SpacerHead {
+                n -= 1;
             }
-            let n = cols.min(old_cols);
+            self.zero_cells(r, n, old_cols);
             let row = *self.pages.row(r);
-            let (dst_row, dst) = list.row_and_cells_mut(r);
-            dst[..n].copy_from_slice(&self.pages.cells(r)[..n]);
+            let (dst_row, dst) = list.row_and_cells_mut(r - pruned);
+            for (slot, cell) in dst.iter_mut().zip(self.pages.cells(r)).take(n) {
+                *slot = *cell;
+            }
             copy_row_flags(dst_row, &row);
         }
         self.pages = list;
+        Ok(())
     }
 
     /// Reflow to `cols` columns (ghostty's `resizeCols`, PageList.zig:1294).
-    fn resize_cols(&mut self, cols: usize, cursor_y: usize, pins: &mut [Pin]) {
+    fn resize_cols(
+        &mut self,
+        cols: usize,
+        cursor_y: usize,
+        original: &mut [Pin],
+    ) -> Result<(), AllocFailure> {
+        // Keep both the old pins and ownership of every source cell until all
+        // destination rows exist. An allocation failure can discard the draft.
+        let missing_cursor = AllocFailure::CapacityOverflow {
+            what: "blaze_vt::screen::resize_cols cursor pin",
+            len: original.len(),
+            additional: 1,
+        };
+        let alloc = self.alloc;
+        let pins = with alloc = alloc { Vec::try_from_slice(original)? };
+        let mut pins = LinearGuard::new(pins, move |v| v.drop_with(alloc));
+        let mut dropped = LinearGuard::new(Vec::<Cell>::new(), move |v| v.drop_with(alloc));
+        let mut discard = |cell: Cell| -> Result<(), AllocFailure> {
+            if cell.style_id() != 0 || cell.ext() != 0 {
+                with alloc = alloc { dropped.try_push(cell).map_err(|r| r.why)?; };
+            }
+            Ok(())
+        };
         let rows = self.rows();
         // The wraps above the cursor in the active area, before.
         let (remaining, wrapped_before) = {
-            let c = pins[0];
+            let c = pins.first().ok_or(missing_cursor)?;
             let top = self.pages.active_top();
             let wrapped = if c.r >= top && c.r < self.pages.total() {
                 (top..=c.r).filter(|&r| self.pages.row(r).wrap_continuation).count()
             } else {
                 0
             };
-            (rows.saturating_sub(cursor_y + 1), wrapped)
+            (rows.saturating_sub(cursor_y.saturating_add(1)), wrapped)
         };
         let old_cols = self.cols();
         let total = self.pages.total();
@@ -1660,10 +1941,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             pending_wrap: false,
             new_rows: 0,
         };
-        if let Err(f) = dst.list.grow_unpruned() {
-            self.note(Refused::Alloc(f));
-            return;
-        }
+        dst.list.grow_unpruned()?;
         let drop_tail = self.plant.has(VtPlant::ReflowDropsWrappedTail);
         for r in 0..total {
             let src_row = *self.pages.row(r);
@@ -1679,31 +1957,32 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             } else if drop_tail {
                 cols_len -= 1;
             }
-            // The saved cursor's pin, in blanks past the end, is pulled in.
-            {
-                let p = &mut pins[1];
+            // Pull trailing blank pins inward, but never onto the text.
+            // A full line may already need several destination rows.
+            let offset = if dst.new_rows > 0 || dst.pending_wrap { 0 } else { dst.x };
+            let last = (cols - 1 - offset).max(cols_len).min(old_cols - 1);
+            let (cursor, others) = pins.split_first_mut().ok_or(missing_cursor)?;
+            for p in others {
                 if p.r == r && !p.moved {
-                    if p.x >= cols_len {
-                        p.x = p.x.min(cols - 1 - dst.x);
-                    }
+                    p.x = p.x.min(last);
                     cols_len = cols_len.max(p.x + 1);
                 }
             }
-            if pins[0].r == r && !pins[0].moved {
-                cols_len = cols_len.max(pins[0].x + 1);
+            if cursor.r == r && !cursor.moved {
+                cols_len = cols_len.max(cursor.x.min(old_cols - 1) + 1);
             }
             if cols_len == 0 {
-                if !src_row.wrap_continuation {
+                // Even an erased continuation can end a logical line.
+                if !src_row.wrap {
                     dst.new_rows += 1;
                 }
-                self.zero_cells(r, 0, old_cols);
+                for &cell in self.pages.cells(r) {
+                    discard(cell)?;
+                }
                 continue;
             }
             while dst.new_rows > 0 {
-                if let Err(f) = dst.scroll() {
-                    self.note(Refused::Alloc(f));
-                    return;
-                }
+                dst.scroll(pins.as_mut_slice(), &mut discard)?;
                 dst.new_rows -= 1;
             }
             dst.row_mut().prompt = src_row.prompt;
@@ -1711,37 +1990,41 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             while x < cols_len {
                 if dst.pending_wrap {
                     dst.row_mut().wrap = true;
-                    if let Err(f) = dst.scroll() {
-                        self.note(Refused::Alloc(f));
-                        return;
-                    }
+                    dst.scroll(pins.as_mut_slice(), &mut discard)?;
                     dst.row_mut().prompt = src_row.prompt;
                     dst.row_mut().wrap_continuation = true;
                 }
-                for p in pins.iter_mut() {
-                    if p.r == r && p.x == x && !p.moved {
-                        *p = Pin { r: dst.y, x: dst.x, moved: true };
+                let cell = self.pages.cell(r, x);
+                let target = Pin { r: dst.y, x: dst.x, moved: true };
+                let wrote = dst.write(cell);
+                if !matches!(wrote, Wrote::Repeat) {
+                    for p in pins.iter_mut() {
+                        if p.r == r && p.x == x && !p.moved {
+                            *p = target;
+                        }
                     }
                 }
-                let cell = self.pages.cell(r, x);
-                match dst.write(cell) {
+                match wrote {
                     Wrote::Success => x += 1,
                     Wrote::Dropped => {
-                        self.release(cell);
+                        discard(cell)?;
                         x += 1;
                     }
                     Wrote::SkipNext => {
-                        for p in pins.iter_mut() {
-                            if p.r == r && p.x == x + 1 && !p.moved {
-                                *p = Pin { r: dst.y, x: dst.x, moved: true };
+                        // The replacement blank retains the style only.
+                        let mut removed = cell;
+                        removed.set_style_id(0);
+                        discard(removed)?;
+                        x += 1;
+                        if x < cols_len && self.pages.cell(r, x).wide() == Wide::SpacerTail {
+                            for p in pins.iter_mut() {
+                                if p.r == r && p.x == x && !p.moved {
+                                    *p = target;
+                                }
                             }
+                            discard(self.pages.cell(r, x))?;
+                            x += 1;
                         }
-                        // The wide cell's grapheme, hyperlink: gone with its text.
-                        let tail =
-                            if x + 1 < old_cols { self.pages.cell(r, x + 1) } else { Cell::BLANK };
-                        self.release_ext_only(cell);
-                        self.release(tail);
-                        x += 2;
                     }
                     Wrote::Repeat => {}
                 }
@@ -1749,7 +2032,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             // What was past the trimmed end is empty, but may still name a style.
             for xx in cols_len.min(old_cols)..old_cols {
                 let c = self.pages.cell(r, xx);
-                self.release(c);
+                discard(c)?;
             }
             if !src_row.wrap {
                 dst.new_rows += 1;
@@ -1762,62 +2045,39 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 *p = Pin { r: new_total - 1, x: p.x.min(cols - 1), moved: true };
             }
         }
-        self.pages = dst.list;
-        while self.pages.total() < rows {
-            if let Err(f) = self.pages.grow_unpruned() {
-                self.note(Refused::Alloc(f));
-                return;
-            }
-        }
-        // Prune what the cap no longer allows, oldest pages first.
-        let prune = self.pages.prunable_front_rows();
-        if prune > 0 {
-            for r in 0..prune {
-                self.zero_cells(r, 0, cols);
-            }
-            self.pages.erase_front(prune);
-            for p in pins.iter_mut() {
-                p.r = p.r.checked_sub(prune).unwrap_or(usize::MAX - 1);
-            }
+        while dst.list.total() < rows {
+            dst.list.grow_unpruned()?;
         }
         // Keep the rows below the cursor (PageList.zig:1450).
-        let c = pins[0];
-        let top = self.pages.active_top();
-        if c.r != usize::MAX - 1 && c.r >= top && c.r < self.pages.total() {
+        let c = pins.first().ok_or(missing_cursor)?;
+        let top = dst.list.active_top();
+        if c.r >= top && c.r < dst.list.total() {
             let wrapped_after =
-                (top..=c.r).filter(|&r| self.pages.row(r).wrap_continuation).count();
+                (top..=c.r).filter(|&r| dst.list.row(r).wrap_continuation).count();
             let current = rows.saturating_sub(c.r - top + 1);
-            let mut req = remaining;
-            req = req.saturating_sub(wrapped_after.saturating_sub(wrapped_before));
-            req = req.saturating_sub(current);
-            for _ in 0..req {
-                self.grow_tracking(pins);
+            let remaining = remaining.saturating_sub(wrapped_after.saturating_sub(wrapped_before));
+            for _ in 0..remaining.saturating_sub(current) {
+                // The draft can already be at the hard page limit. Recycle
+                // history and shift pins just as for a wrapped text row.
+                dst.scroll(pins.as_mut_slice(), &mut discard)?;
             }
         }
-    }
-
-    /// Lets go of a cell's ext entry (graphemes, hyperlink) but not its style.
-    fn release_ext_only(&mut self, cell: Cell) {
-        if cell.ext() != 0 {
-            if cell.has_hyperlink() {
-                let link = self.ext.link(cell.ext());
-                self.links.release(link);
-            }
-            self.ext.give(cell.ext());
+        self.pages = dst.list;
+        for &cell in dropped.iter() {
+            self.release(cell);
         }
+        original.copy_from_slice(pins.as_slice());
+        Ok(())
     }
 
     /// The text of active row `y`, trailing blanks trimmed, each cell's codepoints.
     pub fn row_text(&self, r: usize, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         let cells = self.pages.cells(r);
-        let mut end = cells.len();
-        while end > 0 && !cells[end - 1].has_text() {
-            end -= 1;
-        }
-        for &c in &cells[..end] {
+        let Some(last) = cells.iter().rposition(|c| c.has_text()) else { return Ok(()) };
+        for &c in cells.iter().take(last + 1) {
             match c.wide() {
                 Wide::SpacerTail | Wide::SpacerHead => continue,
-                _ => {}
+                Wide::Wide | Wide::Narrow => {}
             }
             if c.codepoint() == 0 {
                 out.write_char(' ')?;
@@ -1872,9 +2132,28 @@ impl<P: Planted<VtPlant>> Reflow<'_, P> {
         self.list.row_mut(self.y)
     }
 
-    fn scroll(&mut self) -> Result<(), AllocFailure> {
-        self.list.grow_unpruned()?;
-        self.y += 1;
+    fn scroll(
+        &mut self,
+        pins: &mut [Pin],
+        discard: &mut impl FnMut(Cell) -> Result<(), AllocFailure>,
+    ) -> Result<(), AllocFailure> {
+        // A narrow history expanded to a wide grid can dwarf its original
+        // memory cap. Recycle draft pages as we go, deferring all releases.
+        let prune = self.list.grow_would_prune();
+        for r in 0..prune {
+            for &cell in self.list.cells(r) {
+                discard(cell)?;
+            }
+        }
+        self.list.grow()?;
+        if prune > 0 {
+            for p in pins.iter_mut() {
+                if p.moved && p.r != LOST {
+                    p.r = p.r.checked_sub(prune).unwrap_or(LOST);
+                }
+            }
+        }
+        self.y = self.list.total() - 1;
         self.x = 0;
         self.pending_wrap = false;
         Ok(())

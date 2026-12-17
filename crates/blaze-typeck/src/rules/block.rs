@@ -13,11 +13,10 @@
 //! initializer coercible to the declared type, then the pattern against it, then the `else`
 //! block, which must be `!`; the divergence of the `else` is dropped.
 //!
-//! Omitted for now: a `let` whose pattern has a top-level `ref` binding checks the initializer
-//! by equality rather than coercion in rustc (`check_decl_initializer`'s `ref_bindings`); here
-//! it is always a coercion.
+//! A top-level `ref` binding borrows the initializer's place, so it requires equality
+//! (`check_decl_initializer`'s `ref_bindings`).
 
-use crate::body::Stmt;
+use crate::body::{BindAnn, Pat, Stmt};
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
 use crate::ids::{ExprId, List, StmtId};
@@ -35,11 +34,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             f.b = 0;
             self.breaks.push(BreakCtx { target: e, coerce: Some(f.a), may_break: false });
             self.soa_block_borrow_marks.push(self.soa_let_borrows.len());
-            self.smartcast_enter_block();
+            self.smartcast_enter_block()?;
             f.state = 1;
         }
         if f.state == 1 {
-            if let Some(&s) = list.get(f.b as usize) {
+            if let Some(&s) = list.get(blaze_own::blaze_int::idx(f.b)) {
                 f.b += 1;
                 self.resume(f, 1)?;
                 self.push_stmt(s)?;
@@ -61,7 +60,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let ctx = self.breaks.pop();
         let may_break = ctx.is_some_and(|c| c.may_break);
-        self.smartcast_exit_block(may_break);
+        self.smartcast_exit_block(may_break)?;
         if let Some(mark) = self.soa_block_borrow_marks.pop() {
             self.soa_let_borrows.truncate(mark);
         }
@@ -96,8 +95,14 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             Stmt::Let { pat, ty, init, else_ } => self.step_let(&mut f, pat, ty, init, else_)?,
         };
         if done {
-            self.diverges |= f.saved;
-            self.soa_stmt_borrows.clear();
+            if self.body.ghost_let(s) {
+                self.diverges = f.saved;
+            } else {
+                self.diverges |= f.saved;
+            }
+            if self.mode == blaze_zir::FnMode::Exec {
+                self.soa_stmt_borrows.clear();
+            }
         }
         Ok(())
     }
@@ -118,7 +123,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             };
             if let Some(init) = init {
                 self.resume(*f, 1)?;
-                self.push_coercible(init, f.t)?;
+                if matches!(self.body.pat(pat)?, Pat::Bind { ann: BindAnn { by_ref: Some(_), .. }, .. }) {
+                    self.push_has_type(init, f.t)?;
+                } else {
+                    self.push_coercible(init, f.t)?;
+                }
                 return Ok(false);
             }
             f.state = 1;
@@ -127,7 +136,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             if self.in_device_body {
                 self.record_pat_uniformity(pat, f.t, init)?;
             }
-            self.register_soa_binding(pat, f.t, init)?;
+            if self.mode == blaze_zir::FnMode::Exec {
+                self.register_soa_binding(pat, f.t, init)?;
+            }
             self.resume(*f, 2)?;
             self.push_pat(pat, f.t, 0)?;
             return Ok(false);

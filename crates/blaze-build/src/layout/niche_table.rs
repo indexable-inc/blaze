@@ -39,7 +39,7 @@ const U16: PNode = PNode::Uint(UintTy::U16);
 const U32: PNode = PNode::Uint(UintTy::U32);
 const U64: PNode = PNode::Uint(UintTy::U64);
 const USIZE: PNode = PNode::Uint(UintTy::Usize);
-const MAX64: u128 = u64::MAX as u128;
+const MAX64: u128 = (1u128 << 64) - 1;
 const HIGH: u128 = 1 << 63;
 
 /// The test world with `rustc_layout_scalar_valid_range_*` bounds on some of its structs.
@@ -99,20 +99,20 @@ fn wrong<A: Allocator + Clone>(name: &str, ls: &Layouts<A>, id: LayoutId, w: &Wa
     if place != w.tag {
         out.push(format!("{name}: the tag at {place:?} (offset, bytes), want {:?}", w.tag));
     }
-    if let (Some(want), Some((_, s))) = (w.tag_valid, tag)
-        && (s.valid.start, s.valid.end) != want
-    {
-        out.push(format!("{name}: the tag's valid range {:?}, want {want:?}", (s.valid.start, s.valid.end)));
+    if let (Some(want), Some((_, s))) = (w.tag_valid, tag) {
+        if (s.valid.start, s.valid.end) != want {
+            out.push(format!("{name}: the tag's valid range {:?}, want {want:?}", (s.valid.start, s.valid.end)));
+        }
     }
     for &(v, value) in w.writes {
         let written = ls.tag_write(id, v).map(|t| t.value);
         if written != value {
             out.push(format!("{name}: variant {v} writes {written:x?}, want {value:x?}"));
         }
-        if let Some(bits) = written
-            && ls.variant_of_tag(id, bits) != Some(v)
-        {
-            out.push(format!("{name}: variant {v}'s value {bits:#x} reads as {:?}", ls.variant_of_tag(id, bits)));
+        if let Some(bits) = written {
+            if ls.variant_of_tag(id, bits) != Some(v) {
+                out.push(format!("{name}: variant {v}'s value {bits:#x} reads as {:?}", ls.variant_of_tag(id, bits)));
+            }
         }
     }
     if let Some(want) = w.scalar {
@@ -139,7 +139,10 @@ fn lay_in<A: Allocator + Clone>(facts: &dyn LayoutFacts, g: &mut G, ls: &mut Lay
 fn pat(g: &mut G, base: PTy, start: u128, end: u128) -> PTy {
     let s = g.n(PNode::ConstValue { ty: base, bits: start });
     let e = g.n(PNode::ConstValue { ty: base, bits: end });
-    let l = g.t.intern_list(&[s, e]).expect("the pattern's bounds intern");
+    let l = match g.t.intern_list(&[s, e]) {
+        Ok(l) => l,
+        Err(err) => panic!("the pattern's bounds intern: {err:?}"),
+    };
     g.n(PNode::Pat(base, l))
 }
 
@@ -147,7 +150,10 @@ fn pat(g: &mut G, base: PTy, start: u128, end: u128) -> PTy {
 /// carried out whole.
 fn on_a_large_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|s| {
-        let thread = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, f).expect("the test's thread starts");
+        let thread = match std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, f) {
+            Ok(thread) => thread,
+            Err(err) => panic!("the test's thread starts: {err:?}"),
+        };
         thread.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
     })
 }

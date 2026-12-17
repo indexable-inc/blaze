@@ -98,7 +98,15 @@ fn plan_pgo_warmup_impl<'a>(
         return GuardedVec::new();
     }
 
-    let mut out = GuardedVec::with_capacity(weights.len().min(budget.max_jobs));
+    // Every k arrivals, keep just the best k. A discarded candidate can never
+    // re-enter that prefix. Linear partitions cost O(n) in total and only
+    // the final k rows need sorting.
+    let k = if ignore_cap { weights.len() } else { budget.max_jobs };
+    let batch = k.saturating_mul(2);
+    let rank = |a: &WarmupCandidate, b: &WarmupCandidate| {
+        b.weight.cmp(&a.weight).then_with(|| a.symbol.cmp(&b.symbol))
+    };
+    let mut out = GuardedVec::with_capacity(weights.len().min(k));
     for &(symbol, weight) in weights {
         if weight < budget.min_weight || already_placed(&symbol) {
             continue;
@@ -108,10 +116,16 @@ fn plan_pgo_warmup_impl<'a>(
             weight,
             want_opt: weight >= budget.opt_threshold,
         });
+        if out.len() == batch {
+            if !drop_sort {
+                out.as_mut_slice().select_nth_unstable_by(k, rank);
+            }
+            out.truncate(k);
+        }
     }
 
     if !drop_sort {
-        out.sort_unstable_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.symbol.cmp(&b.symbol)));
+        out.sort_unstable_by(rank);
     }
     if !ignore_cap {
         out.truncate(budget.max_jobs);
@@ -121,7 +135,9 @@ fn plan_pgo_warmup_impl<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_ok;
     use std::cmp::Reverse;
+    use crate::guarded::GuardedVec;
     use std::collections::BTreeSet;
     use std::fmt;
 
@@ -179,8 +195,8 @@ mod tests {
         weights: &[([u8; 32], u64)],
         placed: &BTreeSet<[u8; 32]>,
         budget: WarmupBudget,
-    ) -> std::vec::Vec<WarmupCandidate> {
-        let mut expected: std::vec::Vec<WarmupCandidate> = weights
+    ) -> GuardedVec<'static, WarmupCandidate> {
+        let mut expected: GuardedVec<'static, WarmupCandidate> = weights
             .iter()
             .copied()
             .filter(|&(symbol, weight)| weight >= budget.min_weight && !placed.contains(&symbol))
@@ -196,18 +212,18 @@ mod tests {
     }
 
     fn warmup_case(tape: &Tape, plant: WarmupPlant) -> Result<(), Broken<WarmupBroken>> {
-        let count = usize::try_from(tape.range(2..24, "count")).expect("small");
-        let max_jobs = usize::try_from(tape.range(1..10, "max_jobs")).expect("small");
+        let count = must_ok(usize::try_from(tape.range(2..24, "count")), "small");
+        let max_jobs = must_ok(usize::try_from(tape.range(1..10, "max_jobs")), "small");
         let min_weight = tape.range(0..40, "min_weight");
         let opt_threshold = tape.range(min_weight..120, "opt_threshold");
-        let max_frontier_steps = usize::try_from(tape.range(1..64, "max_frontier_steps")).expect("small");
+        let max_frontier_steps = must_ok(usize::try_from(tape.range(1..64, "max_frontier_steps")), "small");
         let budget = WarmupBudget { max_jobs, max_frontier_steps, min_weight, opt_threshold };
 
-        let mut weights: std::vec::Vec<([u8; 32], u64)> = std::vec::Vec::with_capacity(count);
+        let mut weights: GuardedVec<'static, ([u8; 32], u64)> = GuardedVec::with_capacity_in(count, blaze_own::testing::heap().alloc());
         let mut placed: BTreeSet<[u8; 32]> = BTreeSet::new();
         for _ in 0..count {
-            let b0 = u8::try_from(tape.below(24, "sym_b0")).expect("small");
-            let b1 = u8::try_from(tape.below(8, "sym_b1")).expect("small");
+            let b0 = must_ok(u8::try_from(tape.below(24, "sym_b0")), "small");
+            let b1 = must_ok(u8::try_from(tape.below(8, "sym_b1")), "small");
             let mut symbol = [0u8; 32];
             symbol[0] = b0;
             symbol[1] = b1;
@@ -333,6 +349,20 @@ mod tests {
         let zero_budget = WarmupBudget { max_jobs: 0, ..budget };
         let got_zero = plan_pgo_warmup(&weights, &|_| false, zero_budget, alloc);
         assert!(got_zero.is_empty());
+    }
+
+    #[test]
+    fn warmup_retains_only_two_batches_even_when_the_hottest_arrive_last() {
+        let weights: GuardedVec<'static, _> = (0..4096u64).map(|weight| (sym(0), weight)).collect();
+        let budget = WarmupBudget { max_jobs: 8, max_frontier_steps: 8, min_weight: 0, opt_threshold: 4092 };
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        {
+            let got = plan_pgo_warmup(&weights, &|_| false, budget, erased.handle());
+            assert_eq!(got.as_slice(), reference_plan(&weights, &BTreeSet::new(), budget).as_slice());
+            assert!(counting.live_bytes() <= 2 * budget.max_jobs * core::mem::size_of::<WarmupCandidate>());
+        }
+        counting.assert_empty();
     }
 
     #[test]

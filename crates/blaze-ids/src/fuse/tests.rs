@@ -1,7 +1,8 @@
+use blaze_int::Int;
 use blaze_own::testing::TestHeap;
 use blaze_sim::Config;
 
-use super::{Fuse8, FuseError, HEADER};
+use super::{Fuse8, FuseError, HEADER, checked_slot_counts};
 use crate::rng::SplitMix64;
 
 fn random(seed: u64, n: usize) -> Vec<u64> {
@@ -33,7 +34,7 @@ fn a_filter_never_hides_a_key_it_was_built_of() {
 #[test]
 fn every_size_up_to_a_thousand_holds_its_keys() {
     for n in 0..if cfg!(miri) { 40 } else { 1000 } {
-        let keys = random(n as u64, n);
+        let keys = random(n.widen_to::<u64>(), n);
         let filter = Fuse8::of_in(&keys, TestHeap);
         assert!(keys.iter().all(|&key| filter.contains(key)), "a filter of {n} keys");
     }
@@ -46,10 +47,11 @@ fn a_large_filter_is_about_nine_bits_a_key_and_rarely_wrong() {
     let keys = random(1, N);
     let filter = Fuse8::of_in(&keys, TestHeap);
     assert!(keys.iter().all(|&key| filter.contains(key)));
-    let bits = 8.0 * filter.encoded_len() as f64 / N as f64;
+    let count = |n: usize| f64::from(u32::try_from(n).unwrap());
+    let bits = 8.0 * count(filter.encoded_len()) / count(N);
     assert!(bits < 9.5, "{bits} bits a key");
     let wrong = random(2, N).into_iter().filter(|&key| filter.contains(key)).count();
-    let rate = wrong as f64 / N as f64;
+    let rate = count(wrong) / count(N);
     assert!(rate < 0.006, "{rate} of keys not in it are said to be");
 }
 
@@ -77,5 +79,30 @@ fn decode_refuses_what_a_build_does_not_make() {
     refused(&none, "no segments");
     let mut huge = good;
     huge[8..16].copy_from_slice(&[0, 0, 4, 0, 0, 0, 0, 1]);
-    refused(&huge, "more than 2^32");
+    refused(&huge, "at least 2^32");
+}
+
+#[test]
+fn decode_rejects_overflow_in_trailing_segments_before_checking_payload() {
+    for (length, segments) in [(4u32, (1u32 << 30) - 1), (1u32 << 18, (1u32 << 14) - 1)] {
+        assert!(segments.checked_mul(length).is_some());
+        let mut header = [0u8; HEADER];
+        header[8..12].copy_from_slice(&length.to_le_bytes());
+        header[12..].copy_from_slice(&segments.to_le_bytes());
+        assert_eq!(Fuse8::decode_in(&header, TestHeap).unwrap_err(), FuseError::SegmentCount);
+    }
+}
+
+#[test]
+fn slot_counts_include_both_trailing_segments() {
+    assert_eq!(checked_slot_counts(0, 4), None);
+    assert_eq!(checked_slot_counts(1, 1 << 31), None);
+    for length in [1u32, 4, 1 << 18] {
+        let largest = u32::MAX / length - 2;
+        assert_eq!(
+            checked_slot_counts(largest, length),
+            Some((largest * length, (largest + 2) * length)),
+        );
+        assert_eq!(checked_slot_counts(largest + 1, length), None);
+    }
 }

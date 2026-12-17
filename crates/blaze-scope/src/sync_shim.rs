@@ -55,13 +55,12 @@ mod serial {
     }
 
     pub(crate) struct Signal {
-        name: &'static str,
         notified: Cell<bool>,
     }
 
     impl Signal {
-        pub(crate) const fn new(name: &'static str) -> Self {
-            Self { name, notified: Cell::new(false) }
+        pub(crate) const fn new(_name: &'static str) -> Self {
+            Self { notified: Cell::new(false) }
         }
 
         pub(crate) fn notify_all(&self) {
@@ -75,12 +74,9 @@ mod serial {
             _most: Duration,
         ) -> bool {
             self.notified.take();
-            assert!(
-                !condition(&mut **guard),
-                "{}: a serial solver cannot wait for another worker",
-                self.name,
-            );
-            false
+            // The serial queue has no other worker that can wake it. An
+            // unsatisfied wait immediately reports a stall to the queue.
+            condition(&mut **guard)
         }
     }
 }

@@ -24,6 +24,8 @@
 //!
 //! Run: `examplerun.sh blaze-typeck cost` (release).
 
+#![forbid(unsafe_code)]
+
 use std::time::Instant;
 
 use blaze_own::Alloc;
@@ -42,7 +44,7 @@ struct Wall(Instant);
 
 impl Clock for Wall {
     fn now_ns(&self) -> u64 {
-        self.0.elapsed().as_nanos() as u64
+        u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 }
 
@@ -148,17 +150,17 @@ fn check_one<'a>(f: &File, i: usize, alloc: Alloc<'a>) -> (Checked<'a>, u64) {
 /// The floor: writing the record and nothing else. Every type the record names is interned once
 /// into a fresh table (its nodes are in child-first order, so each child is already there), and
 /// the expression column is copied: a checker that knew every answer still writes this.
-fn floor_one(c: &Checked<'_>, alloc: Alloc<'_>) -> usize {
+fn floor_one(c: &Checked<'_>, alloc: Alloc<'_>) -> Result<usize, blaze_typeck::CheckError> {
     let view = c.types.view();
     let mut out = PortableTys::new_in(alloc);
     for &n in view.nodes() {
-        let _ = out.intern(n);
+        out.intern(n)?;
     }
     let col: Vec<PTy> = c.expr_ty.iter().copied().collect();
-    col.len() + out.view().len()
+    Ok(col.len() + out.view().len())
 }
 
-fn main() {
+fn main() -> Result<(), blaze_typeck::CheckError> {
     let alloc = blaze_own::testing::heap().alloc();
     let t0 = Instant::now();
     let f = file();
@@ -184,25 +186,29 @@ fn main() {
     }
 
     // The floor, then the check, best of five passes.
-    let mut floor_ns = u64::MAX;
+    let mut floor_ns = u128::MAX;
     for _ in 0..5 {
         let t = Instant::now();
         let mut sink = 0usize;
         for c in &records {
-            sink += floor_one(c, alloc);
+            sink += floor_one(c, alloc)?;
         }
         std::hint::black_box(sink);
-        floor_ns = floor_ns.min(t.elapsed().as_nanos() as u64);
+        floor_ns = floor_ns.min(t.elapsed().as_nanos());
     }
-    let mut check_ns = u64::MAX;
+    let mut check_ns = u128::MAX;
     for _ in 0..5 {
         let t = Instant::now();
         for i in 0..BODIES {
             std::hint::black_box(check_one(&f, i, alloc));
         }
-        check_ns = check_ns.min(t.elapsed().as_nanos() as u64);
+        check_ns = check_ns.min(t.elapsed().as_nanos());
     }
-    let per_s = |ns: u64| BODIES as f64 / (ns as f64 / 1e9);
+    if floor_ns == 0 || check_ns == 0 {
+        eprintln!("elapsed time below clock resolution");
+        return Ok(());
+    }
+    let per_s = |ns: u128| BODIES as f64 / (ns as f64 / 1e9);
     println!(
         "floor (write the record only): {:.0} bodies/s ({:.0} ns/body, {:.1} ns/expr)",
         per_s(floor_ns),
@@ -267,4 +273,5 @@ fn main() {
             .collect();
         println!("  top 10% of bodies hold {:.0}% of the waste; largest: {}", 100.0 * top as f64 / wasted.max(1) as f64, show.join(", "));
     }
+    Ok(())
 }

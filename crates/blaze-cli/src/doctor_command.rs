@@ -16,7 +16,7 @@ use bstd::clock::Clock;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, EntryKind, Fs, FsKind, ReadOnly};
+use bstd::fs::{Dir, EntryKind, Fs, ReadOnly};
 use bstd::mem::{Bytes, Frame, Tag};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -101,7 +101,7 @@ struct StoreFacts {
 impl StoreFacts {
     fn corrupt(self) -> bool {
         self.head == Looked::Invalid || self.flip == Looked::Invalid
-            || self.verification.is_some_and(|scan| scan.corrupt_segments != 0 || scan.corrupt_records != 0)
+            || self.verification.map_or(false, |scan| scan.corrupt_segments != 0 || scan.corrupt_records != 0)
     }
 }
 
@@ -213,7 +213,7 @@ impl fmt::Display for Detail {
 
 fn devices_differ(devices: [Option<u64>; 3]) -> bool {
     let mut known = devices.into_iter().flatten();
-    known.next().is_some_and(|first| known.any(|device| device != first))
+    known.next().map_or(false, |first| known.any(|device| device != first))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,8 +258,8 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
             (Fail, Text("The store root or current format directory cannot be read as a directory"), Some(STORE_VERIFY)),
         (Looked::Missing, _) | (_, Looked::Missing) =>
             (Warn, Text("The current store format directory is missing"), Some(TOOLCHAIN_WARM)),
-        _ => {
-            let unreadable = store.verification.is_some_and(|scan| scan.unreadable_segments != 0);
+        (Looked::Present, Looked::Present) => {
+            let unreadable = store.verification.map_or(false, |scan| scan.unreadable_segments != 0);
             let (status, remedy) = if store.corrupt() {
                 (Fail, Some(if store.custom_home { STORE_QUARANTINE } else { STORE_CLEAN }))
             } else if unreadable {
@@ -296,7 +296,7 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
     let detail = Detail::Devices(snapshot.devices);
     let mismatch = devices_differ(snapshot.devices);
     let [checkout, home, _] = snapshot.devices;
-    let (status, remedy) = if checkout.zip(home).is_some_and(|(checkout, home)| checkout != home) {
+    let (status, remedy) = if checkout.zip(home).map_or(false, |(checkout, home)| checkout != home) {
         (Warn, Some(HOME_ON_CHECKOUT_FS))
     } else if mismatch {
         (Warn, Some("TMPDIR=\"$PWD\" blaze doctor"))
@@ -318,13 +318,13 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
         (Warn, "Unix mode checks are unavailable on this host", Some("blaze doctor --json"))
     } else if snapshot.home_mode.is_none() {
         (Warn, "Blaze home mode could not be read", Some("ls -ld \"${BLAZE_HOME:-$HOME/.blaze}\""))
-    } else if snapshot.home_mode.is_some_and(|mode| mode & 0o002 != 0) {
+    } else if snapshot.home_mode.map_or(false, |mode| mode & 0o002 != 0) {
         (Fail, "Blaze home is world-writable", Some("chmod o-w \"${BLAZE_HOME:-$HOME/.blaze}\""))
     } else if snapshot.store_access == Some(false) {
         (Fail, "The store requires owner read, write and search access and must be protected from world writes", Some("ls -ld \"${BLAZE_HOME:-$HOME/.blaze}/store\""))
     } else if snapshot.bins_access == Some(false) {
         (Fail, "The bins directory requires owner read, write and search access and must be protected from world writes", Some("ls -ld \"${BLAZE_HOME:-$HOME/.blaze}/bins\""))
-    } else if snapshot.bins.active_mode.is_some_and(|mode| mode & 0o111 == 0) {
+    } else if snapshot.bins.active_mode.map_or(false, |mode| mode & 0o111 == 0) {
         (Fail, "The active Blaze binary has no execute bit", Some("chmod u+x \"${BLAZE_HOME:-$HOME/.blaze}/bins/current/blaze\""))
     } else {
         (Pass, "Home is protected and existing store and bins mode bits permit access", None)
@@ -335,22 +335,26 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
 }
 
 fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
+    let len = bstd::int::Cast::<usize, u64>::widen(bytes.len());
     let described = plain::check_segment(bytes);
-    let structurally_readable = bytes.get(..HEADER).zip(bytes.last_chunk::<FOOTER>())
-        .and_then(|(head, foot)| plain::describe(head, foot, bytes.len() as u64));
+    let footer = bytes.len().checked_sub(FOOTER).and_then(|at| bytes.get(at..));
+    let structurally_readable = bytes.get(..HEADER).zip(footer)
+        .and_then(|(head, foot)| plain::describe(head, foot, len));
     let corrupt_before = counts.corrupt_records;
-    if let Some(index_at) = structurally_readable.and_then(|desc| usize::try_from(desc.index_at).ok())
-        && let Some(index) = bytes.get(index_at..bytes.len() - FOOTER)
-    {
+    let index = structurally_readable.and_then(|desc| {
+        let at = usize::try_from(desc.index_at).ok()?;
+        Some((at, bytes.get(at..bytes.len().checked_sub(FOOTER)?)?))
+    });
+    if let Some((index_at, index)) = index {
         for raw in index.chunks_exact(ENTRY) {
-            let verified = Entry::decode(raw).ok().is_some_and(|entry| {
+            let verified = Entry::decode(raw).ok().map_or(false, |entry| {
                 let payload = || {
                     let at = usize::try_from(entry.at).ok()?;
                     let end = at.checked_add(usize::try_from(entry.len).ok()?)?;
                     (at >= HEADER && end <= index_at).then_some(())?;
                     bytes.get(at..end)
                 };
-                payload().is_some_and(|payload| plain::record_crc(&entry.key, entry.tag, payload) == entry.crc)
+                payload().map_or(false, |payload| plain::record_crc(&entry.key, entry.tag, payload) == entry.crc)
             });
             if verified {
                 counts.good_records += 1;
@@ -359,7 +363,7 @@ fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
             }
         }
     }
-    if described.is_ok_and(|description| plain::Segment::of(&description, bytes.len() as u64).id == id)
+    if described.is_ok_and(|description| plain::Segment::of(&description, len).id == id)
         && counts.corrupt_records == corrupt_before
     {
         counts.good_segments += 1;
@@ -368,8 +372,8 @@ fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
     }
 }
 
-fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> StoreFacts {
-    let root = Path::new(STORE_ROOT).expect("store root is a relative path");
+fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Result<StoreFacts, CliError> {
+    let root = Path::new(STORE_ROOT)?;
     let mut facts = StoreFacts::default();
     facts.root = match home.entries_confined(cx, &root) {
         Ok(Some(_)) => Looked::Present,
@@ -377,26 +381,42 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
         Err(_) => Looked::Invalid,
     };
     if facts.root != Looked::Present {
-        return facts;
+        return Ok(facts);
     }
-    let format = Path::new(STORE_DIR).expect("store format is a relative path");
+    let format = Path::new(STORE_DIR)?;
     let entries = match home.entries_confined(cx, &format) {
         Ok(Some(entries)) => entries,
-        Ok(None) => return facts,
+        Ok(None) => return Ok(facts),
         Err(_) => {
             facts.format = Looked::Invalid;
-            return facts;
+            return Ok(facts);
         }
     };
     facts.format = Looked::Present;
+    let mut counts = Verification::default();
     if let Some(index) = entries.find("head") {
         if let Some(head) = crate::store_usage::inspect_store_head(cx, home, &entries, index) {
             facts.head = Looked::Present;
             facts.recovered_head = head.recovered;
-            facts.committed = head.committed.map(|summary| Committed {
-                generation: summary.generation,
-                active: summary.active_segments().count(),
-                retired: summary.retired_segments().count(),
+            facts.committed = head.committed.map(|summary| {
+                // A scan of existing files alone cannot detect a missing local segment.
+                // An older directory listing may also have raced a commit. In either
+                // case verification is incomplete, not evidence for destructive repair.
+                let mut active = 0;
+                for id in summary.active_segments() {
+                    active += 1;
+                    if verify {
+                        let name = blaze_own::text::format(cx.frame(), core::format_args!("seg-{id:016x}"));
+                        if entries.find(name.as_str()).is_none() {
+                            counts.unreadable_segments += 1;
+                        }
+                    }
+                }
+                Committed {
+                    generation: summary.generation,
+                    active,
+                    retired: summary.retired_segments().count(),
+                }
             });
         } else {
             facts.head = Looked::Invalid;
@@ -405,7 +425,6 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
     if let Some(index) = entries.find("flip") {
         facts.flip = if entries.kind(index) == EntryKind::File { Looked::Present } else { Looked::Invalid };
     }
-    let mut counts = Verification::default();
     for (index, (name, kind)) in entries.iter().enumerate() {
         if name.starts_with("ribbon-tmp-") && plain::store_leaf(name)
             && now_ns.saturating_sub(entries.look(index).modified_ns) >= STALE_NS
@@ -428,7 +447,7 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
             counts.unreadable_segments += 1;
             continue;
         };
-        if entries.len_of(index) < (HEADER + FOOTER) as u64 || entries.len_of(index) > plain::SEGMENT_MOST {
+        if entries.len_of(index) < bstd::int::Cast::<usize, u64>::widen(HEADER + FOOTER) || entries.len_of(index) > plain::SEGMENT_MOST {
             counts.corrupt_segments += 1;
             continue;
         }
@@ -447,28 +466,27 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
         let mut bytes = Bytes::new_in(&frame, "doctor store segment");
         match home.read_range_confined(cx, &path, 0, len + 1, &mut bytes) {
             Ok(read) if read == len => verify_segment(bytes.as_slice(), id, &mut counts),
-            Err(error) if error.kind == FsKind::NotFound => {}
             Ok(_) | Err(_) => counts.unreadable_segments += 1,
         }
     }
     facts.verification = verify.then_some(counts);
-    facts
+    Ok(facts)
 }
 
-fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> BinsFacts {
-    let bins = Path::new(BINS).expect("bins is a relative path");
+fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> Result<BinsFacts, CliError> {
+    let bins = Path::new(BINS)?;
     let mut facts = BinsFacts::default();
     let entries = match home.entries_confined(cx, &bins) {
         Ok(Some(entries)) => entries,
-        Ok(None) => return facts,
+        Ok(None) => return Ok(facts),
         Err(_) => {
             facts.directory = Looked::Invalid;
-            return facts;
+            return Ok(facts);
         }
     };
     facts.directory = Looked::Present;
     let frame = cx.frame();
-    let binary = Path::new(blaze_paths::BLAZE_BIN).expect("binary name is a relative path");
+    let binary = Path::new(blaze_paths::BLAZE_BIN)?;
     // The shelf's directory entries are sorted. Preserve that order for history lookups.
     let mut snapshots = Vec::new_in(frame);
     for (index, (hash, kind)) in entries.iter().enumerate() {
@@ -488,7 +506,7 @@ fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> BinsFacts {
     let current_index = entries.find(BINS_CURRENT);
     let read = current_index.filter(|&index| entries.kind(index) == EntryKind::Link)
         .and_then(|index| entries.path(index).ok())
-        .is_some_and(|path| home.read_link(cx, &path, &mut link).is_ok());
+        .map_or(false, |path| home.read_link(cx, &path, &mut link).is_ok());
     // Activation writes a relative symlink with exactly one hash component.
     let current = if read {
         core::str::from_utf8(link.as_slice()).ok().filter(|hash| is_snapshot_hash_name(hash))
@@ -508,7 +526,7 @@ fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> BinsFacts {
     if let Some(index) = entries.find(BINS_GENERATIONS) {
         let mut history = Bytes::new_in(frame, "doctor generation history");
         let read = entries.kind(index) == EntryKind::File && entries.path(index).ok()
-            .is_some_and(|path| home.read_all_confined(cx, &path, &mut history).is_ok());
+            .map_or(false, |path| home.read_all_confined(cx, &path, &mut history).is_ok());
         if read {
             let exists = |hash: &str| snapshots.binary_search_by(|&(name, _, _)| name.cmp(hash)).is_ok();
             let hashes = snapshots.iter().map(|&(hash, _, _)| hash);
@@ -531,12 +549,12 @@ fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> BinsFacts {
             .and_then(|index| entries.path(index).ok())
             .filter(|path| home.read_link(cx, path, &mut link).is_ok())
             .and_then(|_| core::str::from_utf8(link.as_slice()).ok());
-        facts.invalid_previous = entries.find(BINS_PREVIOUS).is_some() && !previous.is_some_and(is_snapshot_hash_name);
+        facts.invalid_previous = entries.find(BINS_PREVIOUS).is_some() && !previous.map_or(false, is_snapshot_hash_name);
         snapshots.sort_unstable_by_key(|&(hash, _, modified)| core::cmp::Reverse((modified, hash)));
         facts.evictable = snapshots.iter().skip(DEFAULT_KEEP_RECENT)
             .filter(|&&(hash, _, _)| Some(hash) != current && Some(hash) != previous).count();
     }
-    facts
+    Ok(facts)
 }
 
 fn toolchain_facts(cx: &Cx, fs: &Fs, user_home: Option<&str>) -> Looked {
@@ -559,7 +577,7 @@ fn toolchain_facts(cx: &Cx, fs: &Fs, user_home: Option<&str>) -> Looked {
         match home.size(hex.as_str()) {
             Ok(Some(len)) if len == krate.pack_len => {}
             Ok(None) => missing = true,
-            _ => return Looked::Invalid,
+            Ok(Some(_)) | Err(_) => return Looked::Invalid,
         }
     }
     if missing { Looked::Missing } else { Looked::Present }
@@ -577,7 +595,7 @@ fn native_device(meta: &blaze_sys::posix::proc::stat) -> u64 {
     #[cfg(target_os = "linux")]
     { meta.st_dev }
     #[cfg(target_os = "macos")]
-    { u64::from(meta.st_dev.cast_unsigned()) }
+    { u64::from(u32::from_ne_bytes(meta.st_dev.to_ne_bytes())) }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -632,13 +650,11 @@ fn collect_doctor_snapshot(
         ..DoctorSnapshot::default()
     };
     if let Some(home) = home {
-        let opened = home.split_for_fs().ok()
-            .and_then(|(base, leaf)| fs.home(cx, base, &Path::new(leaf).ok()?).ok());
-        if let Some(dir) = opened {
+        if let Ok(dir) = home.open_dir(cx, fs) {
             let dir = dir.read_only();
-            snapshot.store = store_facts(cx, &dir, clock.wall().as_ns(), verify);
+            snapshot.store = store_facts(cx, &dir, clock.wall().as_ns(), verify)?;
             snapshot.store.custom_home = matches!(home, HomeRoot::BlazeHome(_));
-            snapshot.bins = bins_facts(cx, &dir, alloc);
+            snapshot.bins = bins_facts(cx, &dir, alloc)?;
         } else {
             snapshot.store.root = Looked::Invalid;
             snapshot.bins.directory = Looked::Invalid;
@@ -652,8 +668,8 @@ fn collect_doctor_snapshot(
     Ok(snapshot)
 }
 
-fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) -> String<Alloc<'a>> {
-    let mut output = String::new_in(alloc);
+fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) -> Result<blaze_ladder::Covariant<'a, blaze_own::cap::String>, CliError> {
+    let mut output = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), alloc);
     let theme = Theme {
         depth: match caps.colour {
             frame::Colour::None => Depth::None,
@@ -667,13 +683,14 @@ fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) 
     for check in &report.checks {
         if let Some(command) = check.remedy {
             let option = FixOption { label: "", file_hint: "", command, code_lines: &[] };
-            frame::fix_box(&mut output, &FixBox { title: check.title, options: &[option] }, caps);
+            with alloc = alloc { frame::fix_box(&mut output, &FixBox { title: check.title, options: &[option] }, caps); }
         }
         let (badge, token) = check.status.badge();
         let badge = theme.paint(token, badge);
-        writeln!(output, "{badge}  {}: {}", check.title, check.detail).expect("writing to an owned string");
+        writeln!(output, "{badge}  {}: {}", check.title, check.detail)
+            .map_err(|_| CliError::Text { what: "blaze doctor: could not format a diagnostic" })?;
     }
-    output
+    Ok(output)
 }
 
 fn json_object<'a, const N: usize>(entries: [(&str, Value<Alloc<'a>>); N], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
@@ -696,7 +713,8 @@ fn render_doctor_json<'a>(report: &DoctorReport, alloc: Alloc<'a>) -> Result<Str
     let mut checks = Vec::new_in(alloc);
     for check in &report.checks {
         let mut detail = String::new_in(alloc);
-        write!(detail, "{}", check.detail).expect("writing to an owned string");
+        write!(detail, "{}", check.detail)
+            .map_err(|_| CliError::Text { what: "blaze doctor: could not format a diagnostic" })?;
         checks.push(json_object([
             ("id", label(check.id)),
             ("title", label(check.title)),
@@ -734,7 +752,7 @@ pub(crate) fn run(
         out.line(cx, json.as_str())?;
     } else {
         let caps = crate::print::report_caps(env, out, frame::Choice::Auto)?;
-        let text = render_doctor_human(&report, caps, alloc);
+        let text = render_doctor_human(&report, caps, alloc)?;
         out.write_all(cx, text.as_bytes())?;
     }
     Ok(report.status())
@@ -742,7 +760,12 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BLAZE_APP, BinsFacts, Caps, CheckStatus, Committed, DoctorReport, DoctorSnapshot, Erased,
+        Frame, HEADER, Looked, ParseOutcome, SHELF_GC, SHELF_LIST, STORE_CLEAN, STORE_VERIFY,
+        Status, StoreFacts, TOOLCHAIN_WARM, Value, Vec, Verification, evaluate_doctor, parse_in,
+        plain, render_doctor_human, render_doctor_json, verify_segment,
+    };
     use blaze_ids::ContentId;
     use blaze_keyed::exec::RecordRef;
 
@@ -829,7 +852,7 @@ mod tests {
         let record = RecordRef { key: ContentId([5; 32]), tag: plain::Tag(1) };
         let mut segment = std::vec::Vec::new_in(&frame);
         let description = plain::seal_segment(plain::Namespace(2), &[(record, b"record")], &mut segment).expect("seal fixture");
-        let id = plain::Segment::of(&description, segment.len() as u64).id;
+        let id = plain::Segment::of(&description, bstd::int::Cast::<usize, u64>::widen(segment.len())).id;
         let mut before = Verification::default();
         verify_segment(&segment, id, &mut before);
         assert_eq!(before.good_segments, 1);
@@ -890,9 +913,9 @@ mod tests {
         let mut snapshot = healthy();
         snapshot.bins.evictable = 2;
         let report = evaluate_doctor(&snapshot);
-        let human = render_doctor_human(&report, Caps::FRAMES, alloc);
+        let human = render_doctor_human(&report, Caps::FRAMES, alloc).expect("render report");
         assert!(human.as_str().contains('╭') && human.as_str().contains(SHELF_GC));
-        let lines = render_doctor_human(&report, Caps::LINES, alloc);
+        let lines = render_doctor_human(&report, Caps::LINES, alloc).expect("render report");
         assert!(lines.as_str().contains(SHELF_GC));
         assert!(!lines.as_str().contains('\x1b') && !lines.as_str().contains('╭') && !lines.as_str().contains('│'));
         for remedy in [SHELF_GC, SHELF_LIST, STORE_CLEAN, STORE_VERIFY, TOOLCHAIN_WARM, "blaze gc --dry-run", "blaze doctor --json"] {

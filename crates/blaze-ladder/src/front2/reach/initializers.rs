@@ -77,7 +77,8 @@ impl Initializers {
         for d in c.expr_defs.column::<1>().iter() {
             let k = match *d {
                 tc::Def::Static(k, _) | tc::Def::Const(k) => k,
-                _ => continue,
+                tc::Def::Fn(_) | tc::Def::Ctor { .. } | tc::Def::Adt(_) | tc::Def::Trait(_)
+                | tc::Def::TyParam(_) | tc::Def::Prim(_) | tc::Def::SelfTy | tc::Def::Alias(_) => continue,
             };
             if let Err(at) = self.seen.binary_search(&k) {
                 self.seen.insert_shift(at, k);
@@ -136,18 +137,29 @@ impl Initializers {
                 Some(lib) => lower_fn(r.names, prepared, r.keys, r.store, lib),
                 None => lower_member(r.names, prepared, r.keys, r.store, k),
             };
-            let Ok(body) = lowered else { continue };
+            let Ok(mut body) = lowered else { continue };
             // The view, spelling and scope borrow `body`: they end with this block, so the
             // body can be handed on below.
             let checked = {
                 let view = body.lowered.view();
                 let Ok(spell) = Spelling::of(&view) else { continue };
+                let Ok(mut c) = check_body(r, &body, &body.scope(&spell)) else { continue };
+                match tc::project_owned(&mut body.typeck, tc::PTys::EMPTY, &mut c, r.store.tys.alloc()) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        let error = crate::front2::check::CheckFail::Check { owner: k, error };
+                        let outcome = super::diags_failed(r, k, &error);
+                        let refusal = crate::front2::program::Front2Refusal::Check(error);
+                        fns.push((k, super::with_refusal(outcome, refusal)));
+                        continue;
+                    }
+                }
                 let scope = body.scope(&spell);
-                let Ok(mut c) = check_body(r, &body, &scope) else { continue };
                 let (q, f) = (queue.len(), fns.len());
                 queue_targets(r, &scope, body.owner, &mut c, queue);
                 needs.read(r, body.owner, Some(&body), &c, queue, fns);
-                note_edges(edges, k, &queue[q..], &fns[f..]);
+                note_edges(edges, k, queue.get(q..).unwrap_or(&[]), fns.get(f..).unwrap_or(&[]));
                 c
             };
             let c = checked;

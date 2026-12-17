@@ -10,7 +10,7 @@
 //! text and asked cfg atoms are unchanged has the expansion it had.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::vec;
 use std::vec::Vec;
 
@@ -23,7 +23,7 @@ use crate::resolve::{CrateInput, aligned};
 use crate::task::{ExpandPart, Par};
 use blaze_ids::producer::{Expander, ProducerId, Producers, Row};
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// The library: two builtin derives and a `macro_rules!` macro.
 const DEP: &str = "#![no_core]
@@ -209,6 +209,25 @@ fn a_re_solve_after_a_name_edit_expands_no_unchanged_derive_again() {
     solve(&crates, &TEXTS, &none);
     let (without, _) = solve(&crates, &TEXTS_RENAMED, &none);
     assert_eq!(without, (5, 1, 0), "without kept expansions every call runs again and none is keyed");
+}
+
+#[test]
+fn a_rust_expansion_cannot_answer_a_blaze_call_with_the_same_key() {
+    use super::macro_edition::caller;
+    use blaze_unit_graph::StdIs;
+
+    static FILES: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]\nmacro_rules! make { () => { pub struct Made; } } make!();")]]);
+    let rust = [caller("/k/lib.rs", StdIs::Rust)];
+    let blaze = [caller("/k/lib.rs", StdIs::Bstd(edition::BlazeEdition::Blaze2026_11))];
+    // Deliberately hold the crate key fixed to exercise the cache's own policy check.
+    assert_eq!(rust[0].key, blaze[0].key);
+    let sets = Sets::new(true, Planted::None);
+    let (first, rust_records) = solve(&rust, &FILES, &sets);
+    assert_eq!(first, (0, 1, 1));
+    assert_eq!(solve(&rust, &FILES, &sets).0, (0, 0, 1), "the Rust expansion is reusable");
+    let (_, after_switch) = solve(&blaze, &FILES, &sets);
+    assert_ne!(after_switch, rust_records);
+    assert_eq!(after_switch, cold(&blaze, &FILES));
 }
 
 /// D105's causal test (rule 23): a set kept by one expander is found by the same expander id

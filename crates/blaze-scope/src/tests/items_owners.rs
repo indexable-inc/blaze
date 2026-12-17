@@ -15,6 +15,7 @@
 //! blaze-scope test a_member_finds_its_owner_in_one_search`:
 //! `test tests::items_owners::a_member_finds_its_owner_in_one_search ... ok`.
 
+use blaze_own::blaze_int::idx;
 use blaze_id::ItemKey;
 use crate::guarded::GuardedVec;
 use blaze_own::Alloc;
@@ -108,7 +109,7 @@ fn a_member_finds_its_owner_in_one_search() {
 
     // A key that is no member: the struct's.
     let s = (0..record.items())
-        .filter_map(|i| record.item_at(i).ok().flatten())
+        .filter_map(|i| record.item_at(i).expect("read item row"))
         .find(|row| row.kind == ItemKind::Struct)
         .unwrap_or_else(|| panic!("no item row for the struct"))
         .key;
@@ -121,7 +122,7 @@ fn a_member_finds_its_owner_in_one_search() {
     }
 
     // PLANTED BUG 1: the section's first row names another owner's row.
-    let at = u32::from_le_bytes(bytes[8 + 4 * F_OWNED_AT..][..4].try_into().expect("four bytes")) as usize;
+    let at = idx(u32::from_le_bytes(bytes[8 + 4 * F_OWNED_AT..][..4].try_into().expect("four bytes")));
     assert!(at % 16 == 0 && at + members.len() * OWNED_ROW <= bytes.len(), "the section at {at} lies in the record's {} bytes", bytes.len());
     let first: ItemKey = record.owned_key_at(0).unwrap_or_else(|e| panic!("first owned key: {e:?}")).unwrap_or_else(|| panic!("no first owned row"));
     let (_, true_owner, first_name) = *members.iter().find(|m| m.0 == first).unwrap_or_else(|| panic!("the section's first key {first:?} is no listed member"));
@@ -129,7 +130,7 @@ fn a_member_finds_its_owner_in_one_search() {
     let other_owner = if owner_row == 0 { 1 } else { 0 };
     let planted = ItemsRecord::open(with_u32(bytes, at, other_owner), g).unwrap_or_else(|e| panic!("open the planted record: {e:?}"));
     let got = planted.member_owner(first).unwrap_or_else(|e| panic!("the planted owner of `{first_name}`: {e:?}"));
-    assert!(got.is_some_and(|(owner, name)| owner != true_owner && name == first_name), "planted bug 1 (another owner's row) was not caught: `{first_name}` answers {got:?}, its owner is {true_owner:?}");
+    assert!(got.map_or(false, |(owner, name)| owner != true_owner && name == first_name), "planted bug 1 (another owner's row) was not caught: `{first_name}` answers {got:?}, its owner is {true_owner:?}");
 
     // PLANTED BUG 2: the section's first row names another member's row (the 8-byte row looks up
     // the member key directly from `T_MEMBERS`, so `first` is no longer present at row 0), and an

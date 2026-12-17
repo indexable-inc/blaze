@@ -20,7 +20,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{Clone, Copy, transmute};
 
 #[repr(simd)]
 struct U8x8([u8; 8]);

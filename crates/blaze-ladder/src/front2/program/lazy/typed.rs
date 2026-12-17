@@ -2,8 +2,9 @@
 //! run` reads from the check of a body so it builds the body without checking it again.
 //!
 //! Run needs, per body, the check's answer: blaze-typeck `Checked`, over the run's own
-//! lowering of the body (the lowering is deterministic from the body's text and the heads it
-//! names, so its expression, pattern and local ids are the check's). `Checked` is
+//! lowering of the body. The record stores the executable projection. On a cache hit,
+//! `check_one_key_by` repeats just the deterministic syntax projection to recover the
+//! same expression, pattern and local IDs. Verification owners have no such row. `Checked` is
 //! self-contained: its types are its own `PortableTys`, every item in it is a key from text.
 //! The columns the make reads: `types`, `expr_ty`, `pat_ty`, `local_ty`, `adjusts`,
 //! `callees`, `expr_defs`, `const_args`, `pat_const_args`, `pat_defs`, `fields`, `captures`,
@@ -100,7 +101,12 @@ impl RunChecked {
     pub const ALL: [RunChecked; 4] = [RunChecked::Toolchain, RunChecked::Dependency, RunChecked::Local, RunChecked::Unrecorded];
 
     pub fn index(self) -> usize {
-        self as usize
+        match self {
+            Self::Toolchain => 0,
+            Self::Dependency => 1,
+            Self::Local => 2,
+            Self::Unrecorded => 3,
+        }
     }
 
     /// The kind as the run's closing line names it.
@@ -138,7 +144,7 @@ pub trait KeptBodies {
 /// (byte 8, `LibKey::INNER`; front2 nested_exports.rs sets it), which a checker key keeps in its
 /// first 16 bytes (front2 keys.rs `checker_of`).
 pub fn is_local(key: ItemKey) -> bool {
-    key.0.to_be_bytes()[8] & blaze_id::ItemKey::INNER != 0
+    super::shared::is_body_local(key)
 }
 
 /// One body's columns, read before the lowering by [`KeptBodies::source`], handed to
@@ -172,7 +178,7 @@ pub enum TypedGap {
     Record { key: ItemKey, why: CheckedRecordError },
     /// The record source failed to read the body's record (the command's store: blaze-cli
     /// engine_body_record.rs `TypedReadError`, which names the body and the store key).
-    Read { key: ItemKey, why: Box<dyn core::error::Error> },
+    Read { key: ItemKey, why: Box<dyn std::error::Error> },
 }
 
 impl core::fmt::Display for TypedGap {
@@ -187,7 +193,7 @@ impl core::fmt::Display for TypedGap {
     }
 }
 
-impl core::error::Error for TypedGap {}
+impl std::error::Error for TypedGap {}
 
 /// THE TEST DOUBLE of the typed records: today's second check, in a lazy program of its own over
 /// the same names, each body checked once when it is asked and its columns handed over. What a
@@ -224,5 +230,247 @@ impl<'n, S: PositionSource<'n>> TypedRecords for Rechecked<'n, S> {
 impl<'n, S: PositionSource<'n>> KeptBodies for Rechecked<'n, S> {
     fn source(&mut self, key: ItemKey) -> Result<BodySource, TypedGap> {
         self.typed(key).map(BodySource::Read)
+    }
+}
+
+use super::shared::{SharedBytes, SharedLazyFront};
+use blaze_own::SharedAlloc;
+use std::sync::OnceLock;
+use crate::run::make_one::{Typing, TypingCounts};
+use crate::seam::FrontEnd;
+
+/// The only constructors are a full owned copy and a checked record decode.
+/// Keep the columns private. A worker gets its own mutable copy, never a
+/// reference to the portable interner or an allocator from another worker.
+struct Frozen(blaze_own::Box<Checked<'static>, SharedAlloc<'static>>);
+
+// SAFETY: copy_in and decode build standalone Owned PortableTys (no overlay,
+// Stable storage or borrowed columns). All vectors, indexes and their box
+// use the same thread-safe SharedAlloc, including on final drop.
+unsafe impl Send for Frozen {}
+// SAFETY: copy_in, encode and the prefetch probe only read the private
+// Owned columns or interner. No access to a mutable table escapes.
+unsafe impl Sync for Frozen {}
+
+/// One command slot per non-local body. A staged byte record is decoded on
+/// first use. Encode live checks before publication so errors reach the producer.
+pub(super) struct Slot {
+    bytes: SharedBytes,
+    checked: Decoded,
+}
+
+/// Scoped to exactly one immutable record. The world already owns the
+/// bytes, so a dense world row only needs this lazy decoded column.
+#[derive(Default)]
+pub(super) struct Decoded(OnceLock<Result<Frozen, CheckedRecordError>>);
+
+#[test]
+fn malformed_world_row_is_decoded_only_once() {
+    let heap = blaze_own::testing::heap();
+    let row = Decoded::default();
+    let first = crate::must_some(row.copy(|| &[], heap.shared(), heap.alloc()).err(), "empty record");
+    let second = row.copy(|| panic!("decoded the same row twice"), heap.shared(), heap.alloc());
+    assert_eq!(second.err(), Some(first));
+}
+
+#[test]
+fn prefetch_does_not_decode_or_count_a_staged_read() {
+    let alloc = blaze_own::testing::heap().shared();
+    let shared = SharedLazyFront::new_in(alloc);
+    let key = ItemKey(27);
+    assert!(shared.put_typed_bytes(key, &[1; 129]));
+    let before = shared.stats();
+    shared.prefetch_checked(key);
+    shared.prefetch_checked(ItemKey(28));
+    assert_eq!(shared.stats(), before);
+    let (slot, claimed) = shared.claim_slot(key);
+    assert!(!claimed);
+    assert!(crate::must_some(slot, "resident record").checked.0.get().is_none());
+}
+
+impl Decoded {
+    pub(super) fn copy<'b>(&self, bytes: impl FnOnce() -> &'b [u8], shared: SharedAlloc<'static>, alloc: Alloc<'static>)
+        -> Result<Checked<'static>, CheckedRecordError>
+    {
+        let body = self.0.get_or_init(|| {
+            checked_record::decode(bytes(), shared.local())
+                .map(|body| Frozen(blaze_own::Box::new_in(body, shared)))
+        }).as_ref().map_err(|why| *why)?;
+        body.0.copy_in(alloc).map_err(CheckedRecordError::Types)
+    }
+}
+
+impl Slot {
+    /// Probe only initialized data. Decoding, encoding and waiting for a
+    /// producer all belong to the consumer of the actual request.
+    pub(super) fn prefetch(&self) {
+        if let Some(Ok(body)) = self.checked.0.get() {
+            let types = body.0.expr_ty.as_slice();
+            core::hint::black_box((types.first().copied(), types.get(32).copied()));
+        } else {
+            let bytes = &self.bytes;
+            core::hint::black_box((bytes.first().copied(), bytes.get(128).copied()));
+        }
+    }
+
+    pub(super) fn staged(bytes: SharedBytes) -> Self {
+        Self { bytes, checked: Decoded::default() }
+    }
+
+    pub(super) fn live(body: &Checked<'_>, shared: SharedAlloc<'static>) -> Result<Self, CheckedRecordError> {
+        let mut copy = body.copy_in(shared.local()).map_err(CheckedRecordError::Types)?;
+        // Match CheckedRecord::checked_in: analysis-only columns are not
+        // part of the portable answer delivered to a sibling worker.
+        copy.reads.rows.clear();
+        copy.suggests.holes.clear();
+        copy.suggests.cands.clear();
+        copy.suggests.steps = 0;
+        copy.findings.clear();
+        copy.inferred_output = None;
+        copy.suspends = false;
+        let bytes = checked_record::encode(&copy, shared.local())?;
+        Ok(Self {
+            bytes: super::shared::shared_bytes(&bytes, shared),
+            checked: Decoded(OnceLock::from(Ok(Frozen(blaze_own::Box::new_in(copy, shared))))),
+        })
+    }
+
+    pub(super) fn bytes(&self, _shared: SharedAlloc<'static>) -> SharedBytes {
+        self.bytes.clone()
+    }
+
+    fn copy(&self, shared: SharedAlloc<'static>, alloc: Alloc<'static>) -> Result<Checked<'static>, CheckedRecordError> {
+        self.checked.copy(|| self.bytes.as_slice(), shared, alloc)
+    }
+}
+
+struct Claim<'a>(&'a SharedLazyFront, ItemKey);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.abandon_typed_claim(self.1);
+    }
+}
+
+#[test]
+fn failed_producer_releases_the_slot_before_a_sibling_retries() {
+    let shared = SharedLazyFront::new_in(blaze_own::testing::heap().shared());
+    for (key, unwind) in [(ItemKey(31), false), (ItemKey(32), true)] {
+        let (hit, claimed) = shared.claim_slot(key);
+        assert!(claimed && hit.is_none());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _claim = Claim(&shared, key);
+            if unwind {
+                panic!("injected check failure");
+            }
+            Err::<(), _>("record unavailable")
+        }));
+        assert_eq!(result.is_err(), unwind);
+        // A retry on the same thread could succeed even with a leaked claim.
+        std::thread::scope(|scope| {
+            crate::must_ok(scope.spawn(|| {
+                let (hit, claimed) = shared.claim_slot(key);
+                assert!(claimed && hit.is_none());
+                shared.abandon_typed_claim(key);
+            }).join(), "sibling retry");
+        });
+    }
+}
+
+/// Worker adapter. Resolve a staged or live body before asking the snapshot.
+/// The maker retains the resulting Checked by row for all later instances.
+pub struct TileTyping<'n, K> {
+    index: Option<&'n crate::front2::index::IndexIn>,
+    pub kept: K,
+    shared: super::SharedLazyFrontHandle,
+    alloc: Alloc<'static>,
+    counts: TypingCounts,
+}
+
+impl<'n, K> TileTyping<'n, K> {
+    /// Borrow the pool's verified language index for the lifetime of this epoch.
+    pub fn with_index(mut self, index: &'n crate::front2::index::IndexIn) -> Self {
+        self.index = Some(index);
+        self
+    }
+
+    pub fn new(kept: K, shared: &super::SharedLazyFrontHandle, alloc: Alloc<'static>) -> Self {
+        Self { index: None, kept, shared: shared.clone(), alloc, counts: TypingCounts::default() }
+    }
+}
+
+impl<'n, S: PositionSource<'n>, K: KeptBodies> Typing<LazyProgram<'n, S>> for TileTyping<'n, K> {
+    fn check_one(&mut self, program: &mut LazyProgram<'n, S>, key: ItemKey)
+        -> Result<Option<(usize, Checked<'static>)>, crate::run::RunError>
+    {
+        if let Some(index) = self.index.take() {
+            let mut borrowed = index.borrow();
+            borrowed.impls = program.front.index.impls;
+            program.front.index = borrowed;
+        }
+        program.attach_shared(&self.shared);
+        // Like ByKind, use the resident image first. A staged body under
+        // the same item key cannot supply the image's extra edges.
+        if program.world().and_then(|world| world.checked_row(key)).is_some_and(|row| row.body_len != 0) {
+            let made = program.check_one(key)?;
+            if made.is_some() {
+                self.counts.read += 1;
+            }
+            return Ok(made);
+        }
+        let mut claim = None;
+        let mut cached = None;
+        if !is_local(key) {
+            let (slot, claimed) = self.shared.claim_slot(key);
+            if claimed {
+                claim = Some(Claim(&self.shared, key));
+            }
+            cached = slot;
+        }
+        let source = match cached.as_ref() {
+            Some(slot) => slot.copy(self.shared.alloc(), self.alloc)
+                .map(BodySource::Read).map_err(|why| TypedGap::Record { key, why }),
+            None => self.kept.source(key),
+        };
+        let (made, kind) = match source {
+            Ok(BodySource::Run(kind)) => (program.check_one(key)?, Some(kind)),
+            Ok(BodySource::Read(body)) => {
+                let mut given = Given { key, got: Some(Ok(body)) };
+                (program.check_one_typed(key, &mut given)?, None)
+            }
+            Err(gap) => return program.check_one_typed(key, &mut Given { key, got: Some(Err(gap)) }),
+        };
+        if let Some((_, body)) = &made {
+            let share = !is_local(key) && cached.is_none()
+                && matches!(kind, None | Some(RunChecked::Dependency | RunChecked::Toolchain))
+                && body.diags.is_empty() && body.why.is_empty() && body.stalled.is_empty() && body.undecided.is_empty();
+            let persist = if share {
+                let slot = Slot::live(body, self.shared.alloc()).map_err(|error| {
+                    crate::run::RunError::Front2(crate::front2::program::Front2Refusal::Lazy(LazyRefusal::Typed {
+                        function: program.shown(key).into_boxed_str(),
+                        gap: TypedGap::Record { key, why: error },
+                    }))
+                })?;
+                self.shared.put_slot(key, || slot) || !self.shared.has_slot(key)
+            } else {
+                true
+            };
+            if let Some(kind) = kind {
+                if let Some(count) = self.counts.checked.get_mut(kind.index()) {
+                    *count += 1;
+                }
+                if persist {
+                    self.kept.keep_checked(key, kind, body);
+                }
+            } else {
+                self.counts.read += 1;
+            }
+        }
+        drop(claim);
+        Ok(made)
+    }
+
+    fn counts(&self) -> Option<TypingCounts> {
+        Some(self.counts)
     }
 }

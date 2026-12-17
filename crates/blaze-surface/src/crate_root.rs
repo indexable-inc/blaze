@@ -7,14 +7,13 @@
 //! the toolchain's built-in attributes. Every list but the `#[macro_use]` prelude, whose order
 //! is the source's, is sorted when it is written, so the order it was given in moves no byte.
 
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{BrandedVecIdx, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
-use crate::scratch::ScratchVec;
+use crate::scratch::{dedup_prefix, scoped_vec};
 
 use crate::column::{
     Column, RecordBytes, Strings, Text, at_of_record, check_increasing, check_text, count,
@@ -107,6 +106,8 @@ impl<N: AsRef<str>> MacroUseCrate<N> {
 /// One crate's root record as a working form. [`CrateRootBuilder::write`] writes it as a
 /// [`CrateRoot`] record and [`CrateRootBuilder::from`] reads it back, equal when its lists were
 /// sorted as the record sorts them.
+/// Grow and release every field with the same live allocator, including each
+/// `MacroUseCrate::only` vector supplied by a caller.
 #[blaze::linear]
 #[derive(PartialEq, Debug)]
 pub struct CrateRootBuilder<N> {
@@ -233,82 +234,81 @@ blaze_format::record! {
     }
 }
 
+type CrateRootRootOffsets = crate::RecordOffsets<
+    CrateRootRoot, { blaze_format::declared::Reflected::<CrateRootRoot>::COUNT },
+>;
+
 const TABLE: &str = "CrateRoot";
 
 /// The indexes of `rows` in the order of `key` (a name, then a key), an exact repeat kept
 /// once; with `unique`, two rows of one name are refused as a repeat of that table.
-fn sorted_order<'b, T>(
+fn sorted_order<'id, T>(
     rows: &[T],
     key: impl Fn(&T) -> (&str, ContentId),
     unique: Option<&'static str>,
-    alloc: Alloc<'b>,
-) -> Result<ScratchVec<'b, usize>, BuildError> {
-    let mut order = ScratchVec::from_iter_in(0..rows.len(), alloc);
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
+    order: &mut BrandedVecIdx<'id, usize, usize>,
+) -> Result<(), BuildError> {
+    order.clear();
+    order.extend_from_iter(cx, 0..rows.len());
     order.sort_unstable_by(|a, b| key(&rows[*a]).cmp(&key(&rows[*b])));
-    order.dedup_by(|a, b| key(&rows[*a]) == key(&rows[*b]));
+    let kept = dedup_prefix(order, |a, b| key(&rows[*a]) == key(&rows[*b]));
+    order.truncate(kept);
     if let Some(table) = unique {
         if let Some(pair) = order.windows(2).find(|pair| key(&rows[pair[0]]).0 == key(&rows[pair[1]]).0) {
             return Err(BuildError::Twice { table, key: key(&rows[pair[1]]).1 });
         }
     }
-    Ok(order)
+    Ok(())
 }
 
 impl<N: AsRef<str>> CrateRootBuilder<N> {
     /// The [`CrateRoot`] record of this crate, in `alloc`. Two names of the extern prelude or
     /// of the dependencies that name different crates are refused; an exact repeat is kept once.
     pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
-        with alloc = alloc {
-            self.write_record()
-        }
+        BrandedAlloc::scope(alloc, |cx| self.write_record(cx))
     }
 
-    fn write_record<'b>(&self) -> Result<RecordBytes<'b>, BuildError> using alloc: Alloc<'b> {
+    fn write_record<'id, 'b>(&self, cx: &BrandedAlloc<'id, Alloc<'b>>) -> Result<RecordBytes<'b>, BuildError> {
+        let alloc = *cx.alloc();
+        let mut order = scoped_vec(cx, 0);
         let zero = ContentId([0; 32]);
         let mut strings = Strings::new_in(alloc);
-        let named = |rows: &[(N, ItemKey)], unique, strings: &mut Strings<'b>| -> Result<ScratchVec<'b, NamedKeyRow>, BuildError> {
-            let order = sorted_order(rows, |(name, key)| (name.as_ref(), key.0), unique, alloc)?;
-            let mut out = ScratchVec::with_capacity_in(order.len(), alloc);
-            with alloc = alloc {
-                for &at in order.iter() {
-                    let (name, key) = &rows[at];
-                    out.push(NamedKeyRow { name: strings.push(name.as_ref(), TABLE)?, key: key.0 });
-                }
-            }
-            Ok(out)
-        };
-        let externs = named(&self.extern_prelude, Some("CrateRoot extern prelude"), &mut strings)?;
-        let order = sorted_order(&self.deps, |d| (d.name.as_ref(), d.krate.0), Some("CrateRoot deps"), alloc)?;
-        let mut deps = ScratchVec::with_capacity_in(order.len(), alloc);
+        sorted_order(&self.extern_prelude, |(name, key)| (name.as_ref(), key.0), Some("CrateRoot extern prelude"), cx, &mut order)?;
+        let mut externs = scoped_vec(cx, order.len());
+        for &at in order.iter() {
+            let (name, key) = &self.extern_prelude[at];
+            externs.push(cx, NamedKeyRow { name: strings.push(name.as_ref(), TABLE)?, key: key.0 });
+        }
+        sorted_order(&self.deps, |d| (d.name.as_ref(), d.krate.0), Some("CrateRoot deps"), cx, &mut order)?;
+        let mut deps = scoped_vec(cx, order.len());
         for &at in order.iter() {
             let d = &self.deps[at];
-            deps.push(DepRow { name: strings.push(d.name.as_ref(), TABLE)?, krate: d.krate.0, root: d.root.0 });
+            deps.push(cx, DepRow { name: strings.push(d.name.as_ref(), TABLE)?, krate: d.krate.0, root: d.root.0 });
         }
-        let order = sorted_order(&self.macro_exports, |(name, key, _)| (name.as_ref(), key.0), None, alloc)?;
-        let mut macro_exports = ScratchVec::with_capacity_in(order.len(), alloc);
+        sorted_order(&self.macro_exports, |(name, key, _)| (name.as_ref(), key.0), None, cx, &mut order)?;
+        let mut macro_exports = scoped_vec(cx, order.len());
         for &at in order.iter() {
             let (name, key, shapes) = &self.macro_exports[at];
             let name = strings.push(name.as_ref(), TABLE)?;
-            macro_exports.push(ExportRow { name, key: key.0, shapes: *shapes, pad: 0, pad2: 0 });
+            macro_exports.push(cx, ExportRow { name, key: key.0, shapes: *shapes, pad: 0, pad2: 0 });
         }
-        let names = |rows: &[N], strings: &mut Strings<'b>| -> Result<ScratchVec<'b, Text>, BuildError> {
-            let order = sorted_order(rows, |name| (name.as_ref(), zero), None, alloc)?;
-            let mut out = ScratchVec::with_capacity_in(order.len(), alloc);
-            with alloc = alloc {
-                for &at in order.iter() {
-                    out.push(strings.push(rows[at].as_ref(), TABLE)?);
-                }
+        let mut names = |rows: &[N], strings: &mut Strings<'b>| {
+            sorted_order(rows, |name| (name.as_ref(), zero), None, cx, &mut order)?;
+            let mut out = scoped_vec(cx, order.len());
+            for &at in order.iter() {
+                out.push(cx, strings.push(rows[at].as_ref(), TABLE)?);
             }
-            Ok(out)
+            Ok::<_, BuildError>(out)
         };
         let tools = names(&self.tools, &mut strings)?;
         let builtin_attrs = names(&self.builtin_attrs, &mut strings)?;
         let features = names(&self.features, &mut strings)?;
-        let mut macro_use = ScratchVec::with_capacity_in(self.macro_use.len(), alloc);
-        let mut macro_use_names = ScratchVec::new_in(alloc);
+        let mut macro_use = scoped_vec(cx, self.macro_use.len());
+        let mut macro_use_names = scoped_vec(cx, 0);
         for entry in self.macro_use.iter() {
             match &entry.only {
-                None => macro_use.push(MacroUseRow {
+                None => macro_use.push(cx, MacroUseRow {
                     root: entry.root.0,
                     names: Range::new(0, 0),
                     all: true,
@@ -316,15 +316,15 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
                     pad2: 0,
                 }),
                 Some(list) => {
-                    let order = sorted_order(list, |name| (name.as_ref(), zero), None, alloc)?;
+                    sorted_order(list, |name| (name.as_ref(), zero), None, cx, &mut order)?;
                     let start = count(macro_use_names.len(), TABLE)?;
                     for &at in order.iter() {
                         if let Some(name) = list.get(at) {
-                            macro_use_names.push(strings.push(name.as_ref(), TABLE)?);
+                            macro_use_names.push(cx, strings.push(name.as_ref(), TABLE)?);
                         }
                     }
                     let end = count(macro_use_names.len(), TABLE)?;
-                    macro_use.push(MacroUseRow {
+                    macro_use.push(cx, MacroUseRow {
                         root: entry.root.0,
                         names: Range::new(start, end),
                         all: false,
@@ -346,20 +346,20 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
         let builtin_attrs = Column::push(&mut out, &builtin_attrs);
         let features = Column::push(&mut out, &features);
         let head = self.head;
-        Ok(finish_with(out, |at| CrateRootRoot {
+        finish_with(out, "CrateRootRoot", |at| Ok(CrateRootRoot {
             krate: head.krate.0,
             root_module: head.root_module.0,
             root_file: head.root_file,
             prelude: key_word(head.prelude),
-            externs: externs.slice(at, offset_of!(CrateRootRoot, externs)),
-            deps: deps.slice(at, offset_of!(CrateRootRoot, deps)),
-            macro_use: macro_use.slice(at, offset_of!(CrateRootRoot, macro_use)),
-            macro_use_names: macro_use_names.slice(at, offset_of!(CrateRootRoot, macro_use_names)),
-            macro_exports: macro_exports.slice(at, offset_of!(CrateRootRoot, macro_exports)),
-            tools: tools.slice(at, offset_of!(CrateRootRoot, tools)),
-            builtin_attrs: builtin_attrs.slice(at, offset_of!(CrateRootRoot, builtin_attrs)),
-            features: features.slice(at, offset_of!(CrateRootRoot, features)),
-            strings: text.slice(at, offset_of!(CrateRootRoot, strings)),
+            externs: externs.try_slice(at, const { CrateRootRootOffsets::field("externs") })?,
+            deps: deps.try_slice(at, const { CrateRootRootOffsets::field("deps") })?,
+            macro_use: macro_use.try_slice(at, const { CrateRootRootOffsets::field("macro_use") })?,
+            macro_use_names: macro_use_names.try_slice(at, const { CrateRootRootOffsets::field("macro_use_names") })?,
+            macro_exports: macro_exports.try_slice(at, const { CrateRootRootOffsets::field("macro_exports") })?,
+            tools: tools.try_slice(at, const { CrateRootRootOffsets::field("tools") })?,
+            builtin_attrs: builtin_attrs.try_slice(at, const { CrateRootRootOffsets::field("builtin_attrs") })?,
+            features: features.try_slice(at, const { CrateRootRootOffsets::field("features") })?,
+            strings: text.try_slice(at, const { CrateRootRootOffsets::field("strings") })?,
             edition: head.edition,
             no_std: head.no_std,
             no_core: head.no_core,
@@ -391,17 +391,13 @@ impl<'a> CrateRootBuilder<&'a str> {
 /// A [`CrateRoot`] record read in place.
 #[derive(Clone, Copy, Debug)]
 pub struct CrateRootView<'a> {
-    head: CrateRootHead,
-    externs: &'a [NamedKeyRow],
-    deps: &'a [DepRow],
-    macro_use: &'a [MacroUseRow],
-    macro_use_names: &'a [Text],
-    macro_exports: &'a [ExportRow],
-    tools: &'a [Text],
-    builtin_attrs: &'a [Text],
-    features: &'a [Text],
+    // Project only the columns each lookup reads from the verified record.
+    root: &'a blaze_format::Verified<CrateRootRoot>,
     strings: &'a str,
 }
+
+const _: () = assert!(core::mem::size_of::<CrateRootView<'static>>() <= 32);
+const _: () = assert!(core::mem::size_of::<Option<CrateRootView<'static>>>() <= 40);
 
 impl<'a> CrateRootView<'a> {
     /// The record in `buffer`, checked once: its layout, every name, and the order of each
@@ -455,73 +451,67 @@ impl<'a> CrateRootView<'a> {
         for names in [tools, builtin_attrs, features] {
             check_increasing(names, buffer, "names out of order or repeated", |text| text_of(strings, *text))?;
         }
-        Ok(CrateRootView {
-            head: CrateRootHead {
-                krate: CrateItemKey(root.krate),
-                root_module: ItemKey(root.root_module),
-                root_file: root.root_file,
-                edition: root.edition,
-                no_std: root.no_std,
-                no_core: root.no_core,
-                arbitrary_ints: root.arbitrary_ints,
-                recursion_limit: root.recursion_limit,
-                prelude: key_of_word(root.prelude),
-            },
-            externs,
-            deps,
-            macro_use,
-            macro_use_names,
-            macro_exports,
-            tools,
-            builtin_attrs,
-            features,
-            strings,
-        })
+        Ok(CrateRootView { root, strings })
     }
 
+    #[inline]
     pub fn head(&self) -> CrateRootHead {
-        self.head
+        let root = self.root;
+        CrateRootHead {
+            krate: CrateItemKey(root.krate),
+            root_module: ItemKey(root.root_module),
+            root_file: root.root_file,
+            edition: root.edition,
+            no_std: root.no_std,
+            no_core: root.no_core,
+            arbitrary_ints: root.arbitrary_ints,
+            recursion_limit: root.recursion_limit,
+            prelude: key_of_word(root.prelude),
+        }
     }
 
     /// The root module `name` names in the extern prelude, by one binary search.
     pub fn extern_crate(&self, name: &str) -> Option<ItemKey> {
         let strings = self.strings;
-        let at = self.externs.binary_search_by(|row| text_of(strings, row.name).cmp(name)).ok()?;
-        Some(ItemKey(self.externs[at].key))
+        let rows = blaze_format::field!(self.root, CrateRootRoot, externs).items().as_slice();
+        let at = rows.binary_search_by(|row| text_of(strings, row.name).cmp(name)).ok()?;
+        Some(ItemKey(rows[at].key))
     }
 
     /// The extern prelude, by name.
     pub fn externs(&self) -> impl ExactSizeIterator<Item = (&'a str, ItemKey)> + 'a {
-        named_of(self.strings, self.externs)
+        named_of(self.strings, blaze_format::field!(self.root, CrateRootRoot, externs).items().as_slice())
+    }
+
+    fn dependency(strings: &'a str, row: &DepRow) -> Dep<&'a str> {
+        Dep { name: text_of(strings, row.name), krate: CrateItemKey(row.krate), root: ItemKey(row.root) }
     }
 
     /// The dependency known by `name`, by one binary search.
     pub fn dep(&self, name: &str) -> Option<Dep<&'a str>> {
         let strings = self.strings;
-        let at = self.deps.binary_search_by(|row| text_of(strings, row.name).cmp(name)).ok()?;
-        self.deps().nth(at)
+        let rows = blaze_format::field!(self.root, CrateRootRoot, deps).items().as_slice();
+        let at = rows.binary_search_by(|row| text_of(strings, row.name).cmp(name)).ok()?;
+        Some(Self::dependency(strings, &rows[at]))
     }
 
     /// Every dependency, by name.
     pub fn deps(&self) -> impl ExactSizeIterator<Item = Dep<&'a str>> + 'a {
         let strings = self.strings;
-        self.deps.iter().map(move |row| Dep {
-            name: text_of(strings, row.name),
-            krate: CrateItemKey(row.krate),
-            root: ItemKey(row.root),
-        })
+        let rows = blaze_format::field!(self.root, CrateRootRoot, deps).items().as_slice();
+        rows.iter().map(move |row| Self::dependency(strings, row))
     }
 
     /// The `#[macro_use]` prelude's crates' root modules, in order.
     pub fn macro_use(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'a {
-        self.macro_use.iter().map(|row| ItemKey(row.root))
+        blaze_format::field!(self.root, CrateRootRoot, macro_use).items().as_slice().iter().map(|row| ItemKey(row.root))
     }
 
     /// The `#[macro_use]` prelude's entries in order: each crate's root module and optional
     /// selective allowlist (`None` = bare `#[macro_use]`, all exported macros).
     pub fn macro_use_entries(&self) -> impl ExactSizeIterator<Item = (ItemKey, Option<NameListView<'a>>)> + 'a {
-        let (names, strings) = (self.macro_use_names, self.strings);
-        self.macro_use.iter().map(move |row| {
+        let (names, strings) = (blaze_format::field!(self.root, CrateRootRoot, macro_use_names).items().as_slice(), self.strings);
+        blaze_format::field!(self.root, CrateRootRoot, macro_use).items().as_slice().iter().map(move |row| {
             let only = (!row.all).then(|| {
                 let slice = names.get(row.names.to_usize()).unwrap_or(&[]);
                 NameListView::new(slice, strings)
@@ -533,32 +523,32 @@ impl<'a> CrateRootView<'a> {
     /// The `#[macro_export]` macros written in source, by name.
     pub fn macro_exports(&self) -> impl ExactSizeIterator<Item = (&'a str, ItemKey, MacroShapes)> + 'a {
         let strings = self.strings;
-        self.macro_exports.iter().map(move |row| (text_of(strings, row.name), ItemKey(row.key), row.shapes))
+        blaze_format::field!(self.root, CrateRootRoot, macro_exports).items().as_slice().iter().map(move |row| (text_of(strings, row.name), ItemKey(row.key), row.shapes))
     }
 
     /// The tool names, sorted.
     pub fn tools(&self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
         let strings = self.strings;
-        self.tools.iter().map(move |text| text_of(strings, *text))
+        blaze_format::field!(self.root, CrateRootRoot, tools).items().as_slice().iter().map(move |text| text_of(strings, *text))
     }
 
     /// The built-in attribute names, sorted.
     pub fn builtin_attrs(&self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
         let strings = self.strings;
-        self.builtin_attrs.iter().map(move |text| text_of(strings, *text))
+        blaze_format::field!(self.root, CrateRootRoot, builtin_attrs).items().as_slice().iter().map(move |text| text_of(strings, *text))
     }
 
     /// The language features the root turns on, sorted.
     pub fn features(&self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
         let strings = self.strings;
-        self.features.iter().map(move |text| text_of(strings, *text))
+        blaze_format::field!(self.root, CrateRootRoot, features).items().as_slice().iter().map(move |text| text_of(strings, *text))
     }
 
     /// Whether the root turns on the language feature `name` (`#![feature(name)]`), by one
     /// binary search.
     pub fn has_feature(&self, name: &str) -> bool {
         let strings = self.strings;
-        self.features.binary_search_by(|text| text_of(strings, *text).cmp(name)).is_ok()
+        blaze_format::field!(self.root, CrateRootRoot, features).items().as_slice().binary_search_by(|text| text_of(strings, *text).cmp(name)).is_ok()
     }
 }
 

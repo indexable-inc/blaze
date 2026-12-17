@@ -51,9 +51,10 @@ impl Fabric {
     /// Convert to a `blaze-cad-out::Material` for deterministic glTF and studio previews.
     #[inline]
     pub const fn to_out_material(&self) -> Material<'static> {
+        let [r, g, b] = self.base_colour;
         Material {
             name: self.name,
-            base_colour: [self.base_colour[0], self.base_colour[1], self.base_colour[2], 1.0],
+            base_colour: [r, g, b, 1.0],
             metallic: self.metallic,
             roughness: self.roughness,
             emissive: [0.0, 0.0, 0.0],

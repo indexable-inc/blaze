@@ -7,8 +7,8 @@
 //! reference model after every operation and that mutating one fork never mutates another.
 
 use core::fmt;
-use std::collections::BTreeMap;
-use std::vec::Vec as StdVec;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
@@ -18,6 +18,19 @@ use crate::persist::{PMap, PVec};
 
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
+}
+
+#[test]
+fn pmap_preserves_distinct_hashes_at_the_last_branch() {
+    assert_eq!(crate::persist::top_bit_entries(heap()), [true; 3]);
+}
+
+#[test]
+fn external_signal_status_does_not_wrap() {
+    use crate::ExternalOutcome;
+    assert_eq!(ExternalOutcome::Signaled(9).exit_code(), 137);
+    assert_eq!(ExternalOutcome::Signaled(i32::MAX).exit_code(), i32::MAX);
+    assert_eq!(ExternalOutcome::Cancelled { signal: i32::MAX }.exit_code(), i32::MAX);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,7 +65,7 @@ fn check_pmap_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
 
     let n_ops = tape.int_in(1..=80usize, "ops");
     for _ in 0..n_ops {
-        let b = tape.below(maps.len() as u64, "branch") as usize;
+        let b = tape.index(maps.len(), "branch");
         let kind = tape.below(4, "op");
         match kind {
             0 => {
@@ -70,7 +83,7 @@ fn check_pmap_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
                 }
                 if plant == PersistPlant::ForkNotIsolated && maps.len() > 1 {
                     let other = (b + 1) % maps.len();
-                    let _ = maps[other].insert(k, v);
+                    let _previous_value = maps[other].insert(k, v);
                 }
             }
             1 => {
@@ -150,7 +163,7 @@ fn check_pvec_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
 
     let n_ops = tape.int_in(1..=120usize, "ops");
     for _ in 0..n_ops {
-        let b = tape.below(vecs.len() as u64, "branch") as usize;
+        let b = tape.index(vecs.len(), "branch");
         let kind = tape.below(5, "op");
         match kind {
             0 | 1 => {
@@ -175,7 +188,7 @@ fn check_pvec_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
                 }
             }
             3 if !models[b].is_empty() => {
-                let idx = tape.below(models[b].len() as u64, "idx") as usize;
+                let idx = tape.index(models[b].len(), "idx");
                 let v = tape.int_in(0..=10_000u32, "new_val");
                 let old_got = vecs[b].set(idx, v);
                 let old_want = Some(core::mem::replace(&mut models[b][idx], v));

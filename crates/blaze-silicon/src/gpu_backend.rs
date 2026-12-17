@@ -3,7 +3,7 @@
 use bstd::gpu::{
     AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed,
     GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES,
-    SafeKernelRef, SubmissionId, UnifiedBytes, UnifiedBytesMut,
+    SafeKernelRef, SubmissionId,
 };
 use bstd::int::Int;
 use bstd::machine::{Handler, Perform};
@@ -14,9 +14,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{
-    MetalDevice, MetalDispatchTiming, MetalInFlightCmd, MetalKernel, MetalLanguageVersion,
-    MetalPipelineCache, MetalPipelineCacheStats, MetalSlotBinding, MetalUniformBinding,
-    SharedMetalBuf,
+    MetalBuffer, MetalDevice, MetalDispatchTiming, MetalInFlightCmd, MetalKernel,
+    MetalLanguageVersion, MetalPipelineCache, MetalPipelineCacheStats, MetalSlotBinding,
+    MetalUniformBinding,
 };
 use crate::rt::MetalAccelStruct;
 
@@ -70,9 +70,7 @@ struct KernelSlot {
 
 struct BufferSlot {
     id: GpuBufId,
-    len: usize,
-    buffer: SharedMetalBuf,
-    in_flight_refs: u32,
+    buffer: MetalBuffer,
 }
 
 struct AccelSlot {
@@ -83,7 +81,6 @@ struct AccelSlot {
 enum SubmissionWork {
     Command {
         cmd: MetalInFlightCmd,
-        refs: FixedVec<usize, MAX_SAFE_BINDINGS>,
         fuel: u64,
         bytes: u64,
     },
@@ -148,13 +145,6 @@ impl MetalBackendState {
         Ok((u64::from(self.backend_id) << 32) | u64::from(self.local_seq))
     }
 
-    fn buffer_index(&self, id: GpuBufId) -> Result<usize, GpuError> {
-        self.buffers
-            .iter()
-            .position(|slot| matches!(slot, Some(buffer) if buffer.id == id))
-            .ok_or(GpuError::UnknownBuffer { buf_id: id })
-    }
-
     fn unavailable_buffer(&mut self, id: GpuBufId) -> GpuError {
         self.last_error = Some(SiliconError::MetalBufferFailed(ErrorMsg::from_text(|out| {
             out.str("Metal buffer ").show(&id.raw())
@@ -165,6 +155,10 @@ impl MetalBackendState {
 }
 
 /// Live Metal implementation of the bstd GPU capability. Register shaders only from a trusted host.
+/// Shaders must access only declared resources and stay within their bounds.
+/// Use `GpuBuf::with_unified_slice` or `GpuBuf::with_unified_slice_mut` for
+/// zero-copy access. Guard-returning APIs depend on public release-by-ID
+/// hooks and return `GpuError::NotUnifiedMemory` even on unified hardware.
 pub struct MetalGpuBackend {
     state: Lock<MetalBackendState>,
     device: MetalDevice,
@@ -193,7 +187,9 @@ impl MetalGpuBackend {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
                 (id != 0).then(|| id.wrapping_add(1))
             })
-            .map_err(|_| invalid("Metal backend identifiers exhausted"))?;
+            .map_err(|id| SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                "Metal backend identifiers exhausted at reserved ID {id}"
+            ))))?;
         Ok(Self {
             #[blaze::lock_exception(
                 tried = "claimed",
@@ -234,11 +230,13 @@ impl MetalGpuBackend {
         }) {
             return Err(invalid("Metal kernel ID is already registered"));
         }
-        let index = vacant(&state.kernels, "Metal kernels")
-            .map_err(|_| invalid("Metal kernel table is full"))?;
+        let entry = vacant(&mut state.kernels, "Metal kernels")
+            .map_err(|error| SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                "Metal kernel registration: {error}"
+            ))))?;
         match self.compile_kernel(spec) {
             Ok((kernel, stats)) => {
-                state.kernels[index] = Some(KernelSlot {
+                *entry = Some(KernelSlot {
                     verified: spec.kernel_ref,
                     uniform_slot: spec.uniform_slot,
                     kernel,
@@ -284,7 +282,7 @@ impl MetalGpuBackend {
         let threads = spec.kernel_ref.workgroup_size().into_iter()
             .try_fold(1u64, |count, axis| count.checked_mul(u64::from(axis)));
         let max = kernel.max_total_threads_per_threadgroup().widen_to::<u64>();
-        if threads.is_none_or(|count| count > max) {
+        if threads.map_or(true, |count| count > max) {
             return Err(invalid("verified workgroup exceeds the Metal pipeline's thread limit"));
         }
         Ok((kernel, stats))
@@ -319,7 +317,7 @@ impl MetalGpuBackend {
     }
 
     fn vram_limit(&self, max_buffer_bytes: u64) -> u64 {
-        max_buffer_bytes.min(self.config.vram_quota_bytes)
+        max_buffer_bytes.min(self.config.limits.max_buffer_bytes).min(self.config.vram_quota_bytes)
     }
 }
 
@@ -327,9 +325,25 @@ fn invalid(message: &str) -> SiliconError {
     SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(message))
 }
 
-fn vacant<T>(slots: &[Option<T>], table: &'static str) -> Result<usize, GpuError> {
-    slots.iter().position(Option::is_none)
-        .ok_or(GpuError::BackendTableFull { table, capacity: slots.len() })
+fn buffer(buffers: &[Option<BufferSlot>], id: GpuBufId) -> Result<&BufferSlot, GpuError> {
+    buffers.iter().flatten().find(|slot| slot.id == id)
+        .ok_or(GpuError::UnknownBuffer { buf_id: id })
+}
+
+fn vacant<'a, T>(
+    slots: &'a mut [Option<T>],
+    table: &'static str,
+) -> Result<&'a mut Option<T>, GpuError> {
+    let capacity = slots.len();
+    slots.iter_mut().find(|slot| slot.is_none())
+        .ok_or(GpuError::BackendTableFull { table, capacity })
+}
+
+fn host_len(byte_len: u64) -> Result<usize, GpuError> {
+    let Ok(len) = isize::try_from(byte_len) else {
+        return Err(GpuError::OutOfMemory { asked: byte_len });
+    };
+    Ok(len.unsigned_abs())
 }
 
 fn check_length(expected: usize, actual: usize) -> Result<(), GpuError> {
@@ -351,23 +365,18 @@ impl GpuBackend for MetalGpuBackend {
         if byte_len == 0 {
             return Err(GpuError::OutOfMemory { asked: byte_len });
         }
-        let len = usize::try_from(byte_len).map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
+        let len = host_len(byte_len)?;
         let mut state = self.state.lock();
         let vram_bytes = checked_vram(
             state.vram_bytes,
             byte_len,
             self.vram_limit(max_buffer_bytes),
         )?;
-        let index = vacant(&state.buffers, "Metal buffers")?;
         let id = GpuBufId::from_raw(state.next_id()?);
+        let entry = vacant(&mut state.buffers, "Metal buffers")?;
         match self.device.new_buffer_shared(len) {
             Ok(buffer) => {
-                state.buffers[index] = Some(BufferSlot {
-                    id,
-                    len,
-                    buffer: SharedMetalBuf::new(buffer),
-                    in_flight_refs: 0,
-                });
+                *entry = Some(BufferSlot { id, buffer });
                 state.vram_bytes = vram_bytes;
                 state.live_buffers += 1;
                 Ok(id)
@@ -381,53 +390,61 @@ impl GpuBackend for MetalGpuBackend {
 
     fn free_vram(&self, id: GpuBufId, byte_len: u64) -> Result<(), GpuError> {
         let mut state = self.state.lock();
-        let index = state.buffer_index(id)?;
-        let slot = state.buffers[index].as_ref().expect("live Metal buffer");
-        if slot.buffer.is_host_borrowed() {
+        let entry = state.buffers.iter_mut()
+            .find(|entry| matches!(entry, Some(slot) if slot.id == id))
+            .ok_or(GpuError::UnknownBuffer { buf_id: id })?;
+        let slot = entry.as_ref().ok_or(GpuError::UnknownBuffer { buf_id: id })?;
+        if slot.buffer.has_active_host_borrow() {
             return Err(GpuError::BufferHostBorrowed { buf_id: id });
         }
-        if slot.in_flight_refs != 0 {
+        if slot.buffer.is_gpu_in_flight() {
             return Err(state.unavailable_buffer(id));
         }
-        let len = slot.len;
-        check_length(len, byte_len.saturate())?;
-        drop(state.buffers[index].take());
+        let len = slot.buffer.len_bytes();
+        check_length(len, host_len(byte_len)?)?;
+        drop(entry.take());
         state.vram_bytes -= len.widen_to::<u64>();
         state.live_buffers -= 1;
         Ok(())
     }
 
     fn write_vram(&self, id: GpuBufId, bytes: &[u8]) -> Result<(), GpuError> {
-        let mut state = self.state.lock();
-        let index = state.buffer_index(id)?;
-        let Some(slot) = &mut state.buffers[index] else {
-            return Err(GpuError::UnknownBuffer { buf_id: id });
-        };
-        if slot.buffer.is_host_borrowed() {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let slot = buffer(&state.buffers, id)?;
+        if slot.buffer.has_active_host_borrow() {
             return Err(GpuError::BufferHostBorrowed { buf_id: id });
         }
-        if slot.in_flight_refs != 0 {
+        if slot.buffer.is_gpu_in_flight() {
             return Err(state.unavailable_buffer(id));
         }
-        check_length(slot.len, bytes.len())?;
-        slot.buffer.inner_mut().as_mut_slice::<u8>().copy_from_slice(bytes);
+        check_length(slot.buffer.len_bytes(), bytes.len())?;
+        let mut dst = slot.buffer.try_borrow_mut_slice::<u8>().map_err(|error| {
+            state.last_error = Some(error);
+            GpuError::BufferHostBorrowed { buf_id: id }
+        })?;
+        dst.as_mut().copy_from_slice(bytes);
         Ok(())
     }
 
     fn read_vram(&self, id: GpuBufId, dst: &mut [u8]) -> Result<(), GpuError> {
-        let mut state = self.state.lock();
-        let index = state.buffer_index(id)?;
-        let Some(slot) = &state.buffers[index] else {
-            return Err(GpuError::UnknownBuffer { buf_id: id });
-        };
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let slot = buffer(&state.buffers, id)?;
         if slot.buffer.is_host_mut_borrowed() {
             return Err(GpuError::BufferHostBorrowed { buf_id: id });
         }
-        if slot.in_flight_refs != 0 {
+        if slot.buffer.is_gpu_in_flight() {
             return Err(state.unavailable_buffer(id));
         }
-        check_length(slot.len, dst.len())?;
-        dst.copy_from_slice(slot.buffer.inner().as_slice::<u8>());
+        check_length(slot.buffer.len_bytes(), dst.len())?;
+        // The copy completes under the backend lock. No host view escapes to
+        // require an exclusive reclaim before this buffer's next submission.
+        let bytes = slot.buffer.try_borrow_slice::<u8>().map_err(|error| {
+            state.last_error = Some(error);
+            GpuError::BufferHostBorrowed { buf_id: id }
+        })?;
+        dst.copy_from_slice(&bytes);
         Ok(())
     }
 
@@ -445,39 +462,43 @@ impl GpuBackend for MetalGpuBackend {
         }
         let vertices = primitive_count.checked_mul(3).ok_or(GpuError::EmptyGeometry)?;
         let index_bytes = u64::from(vertices) * 4;
-        let mut state = self.state.lock();
-        let geometry_index = state.buffer_index(geometry_id)?;
-        let geometry = state.buffers[geometry_index].as_ref().expect("live Metal geometry");
-        if geometry.len.widen_to::<u64>() < u64::from(primitive_count) * 36 {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let geometry = &buffer(&state.buffers, geometry_id)?.buffer;
+        if geometry.len_bytes().widen_to::<u64>() < u64::from(primitive_count) * 36 {
             return Err(GpuError::EmptyGeometry);
         }
-        if geometry.buffer.is_host_borrowed() {
+        if geometry.has_active_host_borrow() {
             return Err(GpuError::BufferHostBorrowed { buf_id: geometry_id });
         }
-        if geometry.in_flight_refs != 0 {
+        if geometry.is_gpu_in_flight() {
             return Err(state.unavailable_buffer(geometry_id));
         }
-        let (bvh_bytes, scratch_bytes) = self.device.triangle_blas_sizes(primitive_count)
+        let limit = self.vram_limit(max_buffer_bytes);
+        checked_vram(state.vram_bytes, index_bytes, limit)?;
+        let mut indices = self.device.new_buffer_shared(host_len(index_bytes)?)
             .map_err(|error| {
                 state.last_error = Some(error);
                 GpuError::OutOfMemory { asked: index_bytes }
             })?;
-        let limit = self.vram_limit(max_buffer_bytes);
+        let (bvh_bytes, scratch_bytes) = self.device
+            .triangle_blas_sizes(geometry, &indices, primitive_count)
+            .map_err(|error| {
+                state.last_error = Some(error);
+                GpuError::OutOfMemory { asked: index_bytes }
+            })?;
         let peak_bytes = index_bytes.checked_add(bvh_bytes.widen_to())
             .and_then(|bytes| bytes.checked_add(scratch_bytes.widen_to()))
             .ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
         checked_vram(state.vram_bytes, peak_bytes, limit)?;
-        let index_len = usize::try_from(index_bytes)
-            .map_err(|_| GpuError::OutOfMemory { asked: index_bytes })?;
-        let accel_index = vacant(&state.accels, "Metal acceleration structures")?;
-        let id = AccelStructId::from_raw(state.next_id()?);
-        let geometry = state.buffers[geometry_index].as_ref().expect("live Metal geometry").buffer.inner();
-        let built = self.device.new_buffer_shared(index_len).and_then(|mut indices| {
-            for (dst, index) in indices.as_mut_slice::<u32>().iter_mut().zip(0..vertices) {
-                *dst = index;
-            }
-            self.device.build_triangle_blas(geometry, 12, &indices, primitive_count.widen_to())
-        });
+        let words = indices.try_as_mut_slice::<u32>().map_err(|error| {
+            state.last_error = Some(error);
+            GpuError::OutOfMemory { asked: index_bytes }
+        })?;
+        for (dst, index) in words.iter_mut().zip(0..vertices) {
+            *dst = index;
+        }
+        let built = self.device.build_triangle_blas(geometry, 12, &indices, primitive_count.widen_to());
         let accel = match built {
             Ok(accel) => accel,
             Err(error) => {
@@ -486,21 +507,23 @@ impl GpuBackend for MetalGpuBackend {
             }
         };
         let byte_len = accel.size_bytes().widen_to::<u64>();
-        state.vram_bytes = checked_vram(state.vram_bytes, byte_len, limit)?;
+        let vram_bytes = checked_vram(state.vram_bytes, byte_len, limit)?;
+        let id = AccelStructId::from_raw(state.next_id()?);
+        *vacant(&mut state.accels, "Metal acceleration structures")? = Some(AccelSlot { id, accel });
+        state.vram_bytes = vram_bytes;
         state.live_accels += 1;
-        state.accels[accel_index] = Some(AccelSlot { id, accel });
         Ok((id, byte_len))
     }
 
     fn free_accel_struct(&self, id: AccelStructId, byte_len: u64) -> Result<(), GpuError> {
         let mut state = self.state.lock();
-        let index = state.accels.iter().position(|slot| {
-            matches!(slot, Some(entry) if entry.id == id)
-        }).ok_or(GpuError::UnknownAccelStruct { accel_id: id })?;
-        let accel = &state.accels[index].as_ref().expect("live Metal acceleration structure").accel;
-        let len = accel.size_bytes();
-        check_length(len, byte_len.saturate())?;
-        drop(state.accels[index].take());
+        let entry = state.accels.iter_mut()
+            .find(|slot| matches!(slot, Some(entry) if entry.id == id))
+            .ok_or(GpuError::UnknownAccelStruct { accel_id: id })?;
+        let len = entry.as_ref().ok_or(GpuError::UnknownAccelStruct { accel_id: id })?
+            .accel.size_bytes();
+        check_length(len, host_len(byte_len)?)?;
+        drop(entry.take());
         state.vram_bytes -= len.widen_to::<u64>();
         state.live_accels -= 1;
         Ok(())
@@ -532,66 +555,101 @@ impl GpuBackend for MetalGpuBackend {
         self.state.lock().in_flight_dma
     }
 
-    fn unified_slice(&self, id: GpuBufId, byte_len: u64) -> Result<UnifiedBytes<'_>, GpuError> {
-        if !self.has_unified_memory {
-            return Err(GpuError::NotUnifiedMemory);
-        }
-        let mut state = self.state.lock();
-        let index = state.buffer_index(id)?;
-        let Some(slot) = &mut state.buffers[index] else {
-            return Err(GpuError::UnknownBuffer { buf_id: id });
-        };
-        if slot.in_flight_refs != 0 {
-            return Err(state.unavailable_buffer(id));
-        }
-        let expected = usize::try_from(byte_len)
-            .map_err(|_| GpuError::LengthMismatch { expected: slot.len, actual: usize::MAX })?;
-        check_length(slot.len, expected)?;
-        slot.buffer.acquire_unified_slice(id, &self.device)
-    }
-
-    fn unified_slice_mut(
+    // #4004's guard constructors are private and their release hooks are
+    // callable by ID. Leave both legacy acquisition and release at the trait
+    // defaults. Only the scoped callbacks can pin a Metal allocation.
+    fn with_unified_bytes<R>(
         &self,
         id: GpuBufId,
         byte_len: u64,
-    ) -> Result<UnifiedBytesMut<'_>, GpuError> {
-        if !self.has_unified_memory {
-            return Err(GpuError::NotUnifiedMemory);
-        }
-        let mut state = self.state.lock();
-        let index = state.buffer_index(id)?;
-        let Some(slot) = &mut state.buffers[index] else {
-            return Err(GpuError::UnknownBuffer { buf_id: id });
-        };
-        if slot.in_flight_refs != 0 {
-            return Err(state.unavailable_buffer(id));
-        }
-        let expected = usize::try_from(byte_len)
-            .map_err(|_| GpuError::LengthMismatch { expected: slot.len, actual: usize::MAX })?;
-        check_length(slot.len, expected)?;
-        slot.buffer.acquire_unified_slice_mut(id, &self.device)
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, GpuError>
+    where
+        Self: Sized,
+    {
+        let lease = self.reserve_host(id, byte_len, HostAccess::Read)?;
+        // SAFETY: reserve_read checked the initialized, non-null u8 extent.
+        // The lease pins the independent MTLBuffer allocation and excludes
+        // writers through f. R cannot borrow the callback argument.
+        Ok(f(unsafe { core::slice::from_raw_parts(lease.ptr, lease.len) }))
     }
 
-    fn release_unified_slice(&self, id: GpuBufId) {
-        let mut state = self.state.lock();
-        if let Ok(index) = state.buffer_index(id)
-            && let Some(slot) = &mut state.buffers[index]
-        {
-            slot.buffer.release_unified_slice();
-        }
+    fn with_unified_bytes_mut<R>(
+        &self,
+        id: GpuBufId,
+        byte_len: u64,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, GpuError>
+    where
+        Self: Sized,
+    {
+        let lease = self.reserve_host(id, byte_len, HostAccess::Write)?;
+        // SAFETY: reserve_write checked the initialized u8 extent and
+        // excludes all other host and device access until this lease drops.
+        // f receives the only view, which cannot escape through R.
+        Ok(f(unsafe { core::slice::from_raw_parts_mut(lease.ptr, lease.len) }))
     }
+}
 
-    fn release_unified_slice_mut(&self, id: GpuBufId) {
-        let mut state = self.state.lock();
-        if let Ok(index) = state.buffer_index(id)
-            && let Some(slot) = &mut state.buffers[index]
-        {
-            slot.buffer.release_unified_slice_mut();
+enum HostAccess {
+    Read,
+    Write,
+}
+
+struct HostLease<'a> {
+    backend: &'a MetalGpuBackend,
+    id: GpuBufId,
+    access: HostAccess,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Drop for HostLease<'_> {
+    fn drop(&mut self) {
+        let state = self.backend.state.lock();
+        // free_vram rejects reserved slots and IDs never repeat.
+        if let Ok(slot) = buffer(&state.buffers, self.id) {
+            // SAFETY: each private lease owns exactly one matching reservation.
+            // The callback has ended (including unwind) before this drop runs.
+            unsafe {
+                match self.access {
+                    HostAccess::Read => slot.buffer.release_read(),
+                    HostAccess::Write => slot.buffer.release_write(),
+                }
+            }
         }
     }
 }
 
 impl MetalGpuBackend {
+    fn reserve_host(
+        &self,
+        id: GpuBufId,
+        byte_len: u64,
+        access: HostAccess,
+    ) -> Result<HostLease<'_>, GpuError> {
+        if !self.has_unified_memory {
+            return Err(GpuError::NotUnifiedMemory);
+        }
+        let mut state = self.state.lock();
+        let slot = buffer(&state.buffers, id)?;
+        if slot.buffer.is_gpu_in_flight() {
+            return Err(state.unavailable_buffer(id));
+        }
+        check_length(slot.buffer.len_bytes(), host_len(byte_len)?)?;
+        let reservation = match access {
+            HostAccess::Read => slot.buffer.reserve_read::<u8>(),
+            HostAccess::Write => slot.buffer.reserve_write::<u8>(),
+        };
+        let (ptr, len) = reservation.map_err(|error| {
+            state.last_error = Some(error);
+            GpuError::BufferHostBorrowed { buf_id: id }
+        })?;
+        // Release the state lock before calling user code. Nested reads are
+        // legal and conflicting operations must return an error without waiting.
+        Ok(HostLease { backend: self, id, access, ptr, len })
+    }
+
     fn submit_locked(
         &self,
         state: &mut MetalBackendState,
@@ -600,7 +658,7 @@ impl MetalGpuBackend {
         need.validate(&self.config.limits)?;
         for (index, binding) in need.bindings.iter().enumerate() {
             let Some(binding) = binding else { continue };
-            if need.bindings[..index].iter().flatten().any(|previous| {
+            if need.bindings.iter().take(index).flatten().any(|previous| {
                 previous.buf_id == binding.buf_id
                     && (previous.access == BindingAccess::ReadWrite
                         || binding.access == BindingAccess::ReadWrite)
@@ -611,7 +669,6 @@ impl MetalGpuBackend {
         if need.kind == GpuDispatchKind::RayQuery {
             return Err(GpuError::RayTracingUnsupported);
         }
-        let index = vacant(&state.submissions, "Metal submissions")?;
         let id = SubmissionId::from_raw(state.next_id()?);
         let kernel = state.kernels.iter().flatten()
             .find(|entry| entry.verified.kernel_id() == need.kernel_id
@@ -645,9 +702,9 @@ impl MetalGpuBackend {
             }
             None => None,
         };
-        let table_full = GpuError::BackendTableFull {
+        let table_full = |capacity| GpuError::BackendTableFull {
             table: "Metal dispatch bindings",
-            capacity: MAX_SAFE_BINDINGS,
+            capacity,
         };
         let mut bindings = FixedVec::<_, MAX_SAFE_BINDINGS>::new();
         let mut refs = FixedVec::<_, MAX_SAFE_BINDINGS>::new();
@@ -656,21 +713,21 @@ impl MetalGpuBackend {
             if kernel.uniform_slot == Some(binding.slot) {
                 return Err(GpuError::DuplicateBindingSlot { slot: binding.slot });
             }
-            let buffer_index = state.buffer_index(binding.buf_id)?;
-            let slot = state.buffers[buffer_index].as_ref().expect("live Metal buffer");
-            if slot.buffer.is_host_borrowed() {
+            let slot = buffer(&state.buffers, binding.buf_id)?;
+            if slot.buffer.has_active_host_borrow() {
                 return Err(GpuError::BufferHostBorrowed { buf_id: binding.buf_id });
             }
-            check_length(slot.len, binding.byte_len.saturate())?;
-            bindings.push(MetalSlotBinding { slot: usize::from(binding.slot), buffer: slot.buffer.inner() })
-                .map_err(|_| table_full)?;
-            if !refs.as_slice().contains(&buffer_index) {
-                refs.push(buffer_index).map_err(|_| table_full)?;
-                bytes = bytes.saturating_add(slot.len.widen_to());
+            check_length(slot.buffer.len_bytes(), host_len(binding.byte_len)?)?;
+            bindings.push(MetalSlotBinding { slot: usize::from(binding.slot), buffer: &slot.buffer })
+                .map_err(|full| table_full(full.cap))?;
+            if !refs.as_slice().contains(&binding.buf_id) {
+                refs.push(binding.buf_id).map_err(|full| table_full(full.cap))?;
+                bytes = bytes.saturating_add(slot.buffer.len_bytes().widen_to());
             }
         }
         let fuel = need.total_workgroups()
             .and_then(|groups| groups.checked_mul(self.config.fuel_per_workgroup));
+        let entry = vacant(&mut state.submissions, "Metal submissions")?;
         let work = if let Some(fuel) = fuel.filter(|&fuel| fuel <= need.gpu_fuel_budget) {
             let submitted = self.device.submit_indexed(
                 &kernel.kernel,
@@ -682,19 +739,15 @@ impl MetalGpuBackend {
             drop(bindings);
             match submitted {
                 Ok(cmd) => {
-                    for &buffer in refs.as_slice() {
-                        state.buffers[buffer].as_mut()
-                            .expect("validated Metal buffer slot").in_flight_refs += 1;
-                    }
                     state.in_flight_dma += 1;
-                    SubmissionWork::Command { cmd, refs, fuel, bytes }
+                    SubmissionWork::Command { cmd, fuel, bytes }
                 }
                 Err(error) => SubmissionWork::Rejected(error),
             }
         } else {
             SubmissionWork::FuelExhausted
         };
-        state.submissions[index] = Some(SubmissionSlot { id, work });
+        *entry = Some(SubmissionSlot { id, work });
         Ok(id)
     }
 
@@ -702,22 +755,19 @@ impl MetalGpuBackend {
         state: &mut MetalBackendState,
         id: SubmissionId,
     ) -> Result<GpuDispatchOutcome, GpuError> {
-        let index = state.submissions.iter().position(|slot| {
-            matches!(slot, Some(entry) if entry.id == id)
-        }).ok_or(GpuError::UnknownSubmission { sub_id: id })?;
-        let entry = state.submissions[index].take().expect("live Metal submission");
+        let entry = state.submissions.iter_mut()
+            .find(|slot| matches!(slot, Some(entry) if entry.id == id))
+            .and_then(Option::take)
+            .ok_or(GpuError::UnknownSubmission { sub_id: id })?;
         let (status, timing, error, gpu_fuel_used, vram_bytes_ms) = match entry.work {
-            SubmissionWork::Command { cmd, refs, fuel, bytes } => {
+            SubmissionWork::Command { cmd, fuel, bytes } => {
                 let result = cmd.wait_and_finish();
-                for &buffer in refs.as_slice() {
-                    state.buffers[buffer].as_mut()
-                        .expect("in-flight Metal buffer slot").in_flight_refs -= 1;
-                }
                 state.in_flight_dma -= 1;
                 match result {
                     Ok(timing) => {
                         let byte_ns = u128::from(bytes) * u128::from(timing.gpu_elapsed_ns);
-                        let byte_ms = byte_ns.div_ceil(1_000_000).saturate();
+                        let byte_ms =
+                            (byte_ns / 1_000_000 + u128::from(byte_ns % 1_000_000 != 0)).saturate();
                         (GpuDispatchStatus::Completed, Some(timing), None, fuel, byte_ms)
                     }
                     Err(error) => (GpuDispatchStatus::DeviceRejected, None, Some(error), 0, 0),
@@ -749,10 +799,10 @@ impl Drop for MetalGpuBackend {
 impl Handler<GpuDispatchNeed> for MetalGpuBackend {
     type Error = GpuError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: GpuDispatchNeed,
-        deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
     ) -> Result<Out, Self::Error> {
         let outcome = {
             let mut state = self.state.lock();

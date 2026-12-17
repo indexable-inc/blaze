@@ -1,9 +1,9 @@
 //! Where a daemon answer's records reach the inbox's heap: [`Msg::Rows`], blaze-data values the link decoded, copied
 //! into the inbox's heap on arrival.
 use blaze_data::Value;
-use blaze_own::{Alloc, SharedAlloc, Vec};
+use blaze_own::{Alloc, SharedAlloc};
 
-use crate::{Answer, Mail, Msg, Record};
+use crate::{Answer, Mail, Msg, Record, Scratch};
 
 /// `msg` as the inbox applies it: its record lists copied into `alloc`.
 pub(crate) fn mail_of(msg: Msg, alloc: Alloc<'static>) -> Mail {
@@ -17,13 +17,14 @@ pub(crate) fn mail_of(msg: Msg, alloc: Alloc<'static>) -> Mail {
                 Answer::RunsFound => Mail::RunsFound(rows),
             }
         }
-        other => Mail::Plain(other),
+        plain @ (Msg::Link(_) | Msg::Refused(_) | Msg::RunsPageFailed { .. } | Msg::Data { .. }
+        | Msg::Exit { .. } | Msg::Detached { .. } | Msg::RunData { .. }) => Mail::Plain(plain),
     }
 }
 
 /// The link's records, copied into the inbox's heap.
-fn copied(list: &[Value<SharedAlloc<'static>>], alloc: Alloc<'static>) -> Vec<Record, Alloc<'static>> {
-    let mut out = Vec::with_capacity_in(list.len(), alloc);
+fn copied(list: &[Value<SharedAlloc<'static>>], alloc: Alloc<'static>) -> Scratch<'static, Record> {
+    let mut out = Scratch::new(list.len().min(4096), alloc);
     for v in list {
         out.push(v.copy_in(alloc));
     }

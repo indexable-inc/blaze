@@ -1,0 +1,111 @@
+{
+  "crate": "blaze-tokens",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4185,
+  "fixed": [
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Harden token stream construction and decoding against malformed delimiters, deep nesting, stale syntax-extension masks, offset overflow, and quadratic context interning",
+      "mechanism": "Added iterative delimiter, invisible-group, and hygiene-chain validation (1,024 depth cap) during build and open; expanded the syntax-extension mask from 4 to all 7 parser bits and rejected invalid contextual kinds/placeholders; preserved valid empty ERROR token spellings while rejecting invalid empty/malformed lexemes; returned BuildError on relative column-offset overflow; replaced quadratic context interning with hash lookup; hardened inverted ranges and foreign-context lookups.",
+      "files": [
+        "crates/blaze-tokens/src/build.rs",
+        "crates/blaze-tokens/src/form.rs",
+        "crates/blaze-tokens/src/lib.rs",
+        "crates/blaze-tokens/src/view.rs"
+      ]
+    },
+    {
+      "pr": 3963,
+      "lane": "H95",
+      "severity": "P1",
+      "summary": "Enforce parser word/context edition agreement, balanced visible pairs across invisible groups, fragment-bit parity, and accurate group-range errors",
+      "mechanism": "Required parser words and contexts to agree on edition, balanced visible delimiter pairs across invisible groups, kept fragment bits consistent on empty invisible groups, fixed invalid group-range error attribution in build.rs/view.rs, and verified all 7 extension bits survive both parser views.",
+      "files": [
+        "crates/blaze-tokens/src/build.rs",
+        "crates/blaze-tokens/src/form.rs",
+        "crates/blaze-tokens/src/tests.rs",
+        "crates/blaze-tokens/src/view.rs"
+      ]
+    },
+    {
+      "pr": 4049,
+      "lane": "H183",
+      "severity": "P2",
+      "summary": "Reject oversized token records and bound lookahead to its view",
+      "mechanism": "Check total column bytes before serialization, cap lexeme offsets, and propagate field and row conversion errors. Return EOF for lookahead past interior slices, bound lexeme and mark queries, and reject invalid display ranges.",
+      "files": [
+        "crates/blaze-tokens/src/build.rs",
+        "crates/blaze-tokens/src/form.rs",
+        "crates/blaze-tokens/src/view.rs"
+      ]
+    },
+    {
+      "pr": 4076,
+      "lane": "H215",
+      "severity": "P2",
+      "summary": "Bound token view Debug output",
+      "mechanism": "Report offset and length so formatting one slice per token no longer dumps the shared tables and padded suffix repeatedly.",
+      "files": [
+        "crates/blaze-tokens/src/view.rs",
+        "crates/blaze-tokens/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4120,
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Preserve joined column length at word boundaries",
+      "mechanism": "Compute the quotient plus one for a partial word. Reviewed parser input and token words, surface keys and format validation. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-tokens/src/view.rs"
+      ]
+    },
+    {
+      "pr": 4170,
+      "lane": "H286",
+      "severity": "P2",
+      "summary": "Compute test column offsets on Stage-0",
+      "mechanism": "Locate the row by partitioning the backing bytes at its pointer.",
+      "files": [
+        "crates/blaze-tokens/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4185,
+      "lane": "H337",
+      "severity": "P2",
+      "summary": "Cover pipe spacing in stored parser input",
+      "mechanism": "Round-trip PIPE and R_ANGLE words for |> and | > through the token builder, view and display, checking both parser JOINT and the joined column.",
+      "files": [
+        "crates/blaze-tokens/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Focused #![no_std] token-record crate; Wave-3 audit and adversarial review complete."
+  },
+  "conclusions": [
+    "Token record construction and view decoding enforce bounded iterative delimiter/invisible-group/hygiene validation, full 7-bit syntax-extension masks, checked offsets, and O(1) context interning (#3926).",
+    "Cross-crate seam audit verified 7-bit extension mask parity across both parser views, edition agreement between words and contexts, balanced visible delimiters across invisible groups, and fragment-bit consistency on empty invisible groups (#3963).",
+    "H183 static review found no remaining P0 or P1 issues. Hygiene and origin indexing and infallible range operations still require valid positions. No compilation or tests ran.",
+    "H215 static review confirmed flat storage, bounded iterative nesting checks and no listed Stage-0 patterns. Added a slice Debug assertion without compiling or running tests.",
+    "H286 static review only. CompactVec columns use bump teardown. No nested vector or box teardown found.",
+    "H337 static audit only. Existing parser words preserve |> spacing and the dot and keyword for postfix .match without a record change. Reviewed conversions, delimiter bounds, error paths, indexing and dead code. No lossy integer as casts or unsafe blocks found. Infallible context, origin and range accessors still require valid positions. No compilation or test execution.",
+    "H351 Use matches! guards for optional group predicates and derive field positions in declaration order from the common slice descriptor size in TokensRoot. Static review found no production casts targeted by blaze_edition_as_cast. Compact token columns retain their bump teardown. Direct offset_of! calls were removed, but external blaze-format-core record! and field! expansions still depend on offset_of!. No compilation or tests.",
+    "H351 P2 files under crates/blaze-tokens/src include build.rs, form.rs, view.rs.",
+    "H391 Tokens::slice and words return the rejected TokenRange on failure. Digest uses one validated subview. Forward parser::WordRefused from copy_words_into, borrow Input words in tests and reuse the original lexeme index on intern hits. Added inverted, past-end and empty subview cases. External digest, context and origin callers still require valid positions.",
+    "H391 No local macro_rules definitions. Keep cap::CompactVec and the two private FrameMap tables. Growth can use a different live arena and must never deallocate the previous slab, whereas blaze_hash::cap::Map deallocates on growth. bstd is a test dependency. Static review only, no compilation or tests.",
+    "H391 P2 files under crates/blaze-tokens/src include build.rs, tests.rs, view.rs.",
+    "H423 All macro_rules mentions describe input fragments. Token columns already use cap::CompactVec. Static review only, no compilation or tests.",
+    "H449 Static audit only. Eliminated all 11 production .expect() calls and all 41 production unchecked indexing expressions across form.rs, build.rs, and view.rs while keeping blaze_format_core::record! declarations intact (matching blaze-c on edition = \"blaze-2026.11\") and preserving external caller signatures in blaze-expand and blaze-zir. Checked column growth and access, retained u32 view bounds and verified root bytes 0 through 3 against Edition. Ready for edition = \"blaze-2026.11\" (zero prod expect/unwrap, zero prod unchecked indexing, zero numeric casts, zero macro_rules! definitions, zero std or Deref). No compilation or tests.",
+    "H490 Static review of PR #4323 and current sources. Align builder and reader word checks with expansion input. Reject composite punctuation, source-only kinds and impossible keyword positions for the context edition. Added builder and record corruption cases, edition-sensitive dyn, 1024/1025 delimiter depth and a lexeme split inside UTF-8. No compilation or test execution.",
+    "H502 Replaced unwrap/expect calls in token sources and tests. Zero internal macro_rules! definitions and zero unwrap, expect, unwrap_err or expect_err calls in src and tests. Static review only, no builds or tests."
+  ]
+}

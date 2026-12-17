@@ -9,7 +9,7 @@
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic, explicit allocator only.
 
-use core::fmt::Write as _;
+use blaze_own::text::format_into;
 
 use blaze_cert::bv_lrat::{BvCounterexample, BvOpts};
 use blaze_cert::pcc::{VerifiedArtifact, serialize_envelope};
@@ -20,9 +20,10 @@ use super::cert_text;
 
 use super::cert_validate::{BvTranslationVerdict, validate_pass_bv_lrat};
 use crate::{
-    BlockKind, BuildError, Builder, Flags, Full, Func, IntCond, Op, Ty, Value,
+    BlockKind, BuildError, Builder, Flags, Full, Func, IntCond, Op, Scalar, Ty, Value,
     builder::{Param, Variadic},
     func::Conv,
+    ty::Form,
 };
 
 /// Certification report for one LIR rewrite rule or planted miscompilation control in
@@ -46,61 +47,48 @@ fn format_counterexample<'a>(
     let mut first = true;
     for (name, width, val) in ce.bv_values.as_slice() {
         if !first {
-            out.write_str(", ").expect("writing separator");
+            format_into(&mut out, format_args!(", "));
         }
         first = false;
-        write!(&mut out, "{}:bv{}=0x{:x}", name.as_str(), width, val).expect("writing counterexample");
+        format_into(&mut out, format_args!("{}:bv{}=0x{:x}", name.as_str(), width, val));
     }
     for (name, val) in ce.bool_values.as_slice() {
         if !first {
-            out.write_str(", ").expect("writing separator");
+            format_into(&mut out, format_args!(", "));
         }
         first = false;
-        write!(&mut out, "{}:bool={}", name.as_str(), val).expect("writing counterexample");
+        format_into(&mut out, format_args!("{}:bool={}", name.as_str(), val));
     }
-    out.write_char(']').expect("writing counterexample");
+    format_into(&mut out, format_args!("]"));
     out
 }
 
-fn build_lir_fn<'a>(
-    params: &[Ty],
+fn build_lir_fn<'a, const N: usize>(
+    params: [Ty; N],
     ret: Ty,
     alloc: Alloc<'a>,
-    body: impl FnOnce(&mut Builder<Alloc<'a>, Full>, &[Value]),
+    body: impl FnOnce(&mut Builder<Alloc<'a>, Full>, [Value; N]),
 ) -> Result<Func<Alloc<'a>>, BuildError> {
     let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
-    let mut sig_params = blaze_own::LinearGuard::new(
-        with alloc = alloc { blaze_own::cap::Vec::with_capacity(params.len()) },
-        move |v: blaze_own::cap::Vec<Param>| with alloc = alloc { v.free() },
-    );
-    for &ty in params {
-        with alloc = alloc { sig_params.push(Param::of(ty)) };
-    }
-    let sig = b.sig(Conv::C, Variadic::No, sig_params.as_slice(), &[Param::of(ret)]);
+    let sig_params = params.map(Param::of);
+    let sig = b.sig(Conv::C, Variadic::No, &sig_params, &[Param::of(ret)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let mut pvals = blaze_own::LinearGuard::new(
-        with alloc = alloc { blaze_own::cap::Vec::with_capacity(params.len()) },
-        move |v: blaze_own::cap::Vec<Value>| with alloc = alloc { v.free() },
-    );
-    for &ty in params {
-        let pv = b.param(ty);
-        with alloc = alloc { pvals.push(pv) };
-    }
-    body(&mut b, pvals.as_slice());
+    let pvals = params.map(|ty| b.param(ty));
+    body(&mut b, pvals);
     b.finish_checked()
 }
 
-fn check_rewrite_rule<'a>(
+fn check_rewrite_rule<'a, const N: usize>(
     name_owned: Guarded<'a, String>,
     is_planted_control: bool,
-    params: &[Ty],
+    params: [Ty; N],
     ret: Ty,
     opts: BvOpts,
     alloc: Alloc<'a>,
-    build_before: impl FnOnce(&mut Builder<Alloc<'a>, Full>, &[Value]),
-    build_after: impl FnOnce(&mut Builder<Alloc<'a>, Full>, &[Value]),
+    build_before: impl FnOnce(&mut Builder<Alloc<'a>, Full>, [Value; N]),
+    build_after: impl FnOnce(&mut Builder<Alloc<'a>, Full>, [Value; N]),
 ) -> RewriteRuleReport<'a> {
     let name = name_owned.as_str();
     let before = match build_lir_fn(params, ret, alloc, build_before) {
@@ -256,12 +244,17 @@ pub const SCALAR_INT_TYS: [Ty; 4] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
 
 /// Diagnostic width tag for a fixed-width scalar integer type.
 pub const fn scalar_int_width_tag(ty: Ty) -> &'static str {
-    match ty {
-        Ty::I8 => "i8",
-        Ty::I16 => "i16",
-        Ty::I32 => "i32",
-        Ty::I64 => "i64",
-        _ => "int",
+    match ty.form() {
+        Form::Scalar => match ty.elem() {
+            Scalar::I8 => "i8",
+            Scalar::I16 => "i16",
+            Scalar::I32 => "i32",
+            Scalar::I64 => "i64",
+            Scalar::None | Scalar::I1 | Scalar::I128 | Scalar::F16 | Scalar::F32
+            | Scalar::F64 | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler
+            | Scalar::Tlas => "int",
+        },
+        Form::Vector | Form::Scalable | Form::Compound => "int",
     }
 }
 
@@ -277,17 +270,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let z = b.iconst(ty, 0);
-            let sum = b.binary(Op::Add, Flags::NONE, p[0], z);
+            let sum = b.binary(Op::Add, Flags::NONE, p0, z);
             b.ret(&[sum]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -297,17 +290,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let z = b.iconst(ty, 0);
-            let diff = b.binary(Op::Sub, Flags::NONE, p[0], z);
+            let diff = b.binary(Op::Sub, Flags::NONE, p0, z);
             b.ret(&[diff]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -317,12 +310,12 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let diff = b.binary(Op::Sub, Flags::NONE, p[0], p[0]);
+        |b, [p0]| {
+            let diff = b.binary(Op::Sub, Flags::NONE, p0, p0);
             b.ret(&[diff]);
         },
         |b, _p| {
@@ -337,17 +330,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty, ty],
+        [ty, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let sum = b.binary(Op::Add, Flags::NONE, p[0], p[1]);
-            let diff = b.binary(Op::Sub, Flags::NONE, sum, p[1]);
+        |b, [p0, p1]| {
+            let sum = b.binary(Op::Add, Flags::NONE, p0, p1);
+            let diff = b.binary(Op::Sub, Flags::NONE, sum, p1);
             b.ret(&[diff]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0, _]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -357,17 +350,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty, ty],
+        [ty, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let diff = b.binary(Op::Sub, Flags::NONE, p[0], p[1]);
-            let sum = b.binary(Op::Add, Flags::NONE, diff, p[1]);
+        |b, [p0, p1]| {
+            let diff = b.binary(Op::Sub, Flags::NONE, p0, p1);
+            let sum = b.binary(Op::Add, Flags::NONE, diff, p1);
             b.ret(&[sum]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0, _]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -377,16 +370,16 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty, ty],
+        [ty, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let sum = b.binary(Op::Add, Flags::NONE, p[0], p[1]);
+        |b, [p0, p1]| {
+            let sum = b.binary(Op::Add, Flags::NONE, p0, p1);
             b.ret(&[sum]);
         },
-        |b, p| {
-            let sum = b.binary(Op::Add, Flags::NONE, p[1], p[0]);
+        |b, [p0, p1]| {
+            let sum = b.binary(Op::Add, Flags::NONE, p1, p0);
             b.ret(&[sum]);
         },
     );
@@ -397,17 +390,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let n1 = b.unary(Op::Neg, Flags::NONE, p[0]);
+        |b, [p0]| {
+            let n1 = b.unary(Op::Neg, Flags::NONE, p0);
             let n2 = b.unary(Op::Neg, Flags::NONE, n1);
             b.ret(&[n2]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -417,17 +410,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty, ty],
+        [ty, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let diff = b.binary(Op::Sub, Flags::NONE, p[0], p[1]);
+        |b, [p0, p1]| {
+            let diff = b.binary(Op::Sub, Flags::NONE, p0, p1);
             b.ret(&[diff]);
         },
-        |b, p| {
-            let ny = b.unary(Op::Neg, Flags::NONE, p[1]);
-            let sum = b.binary(Op::Add, Flags::NONE, p[0], ny);
+        |b, [p0, p1]| {
+            let ny = b.unary(Op::Neg, Flags::NONE, p1);
+            let sum = b.binary(Op::Add, Flags::NONE, p0, ny);
             b.ret(&[sum]);
         },
     );
@@ -438,18 +431,18 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let two = b.iconst(ty, 2);
-            let prod = b.binary(Op::Mul, Flags::NONE, p[0], two);
+            let prod = b.binary(Op::Mul, Flags::NONE, p0, two);
             b.ret(&[prod]);
         },
-        |b, p| {
+        |b, [p0]| {
             let one = b.iconst(ty, 1);
-            let shifted = b.binary(Op::Shl, Flags::NONE, p[0], one);
+            let shifted = b.binary(Op::Shl, Flags::NONE, p0, one);
             b.ret(&[shifted]);
         },
     );
@@ -460,17 +453,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let two = b.iconst(ty, 2);
-            let prod = b.binary(Op::Mul, Flags::NONE, p[0], two);
+            let prod = b.binary(Op::Mul, Flags::NONE, p0, two);
             b.ret(&[prod]);
         },
-        |b, p| {
-            let doubled = b.binary(Op::Add, Flags::NONE, p[0], p[0]);
+        |b, [p0]| {
+            let doubled = b.binary(Op::Add, Flags::NONE, p0, p0);
             b.ret(&[doubled]);
         },
     );
@@ -481,13 +474,13 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let z = b.iconst(ty, 0);
-            let masked = b.binary(Op::And, Flags::NONE, p[0], z);
+            let masked = b.binary(Op::And, Flags::NONE, p0, z);
             b.ret(&[masked]);
         },
         |b, _p| {
@@ -502,16 +495,16 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let res = b.binary(Op::And, Flags::NONE, p[0], p[0]);
+        |b, [p0]| {
+            let res = b.binary(Op::And, Flags::NONE, p0, p0);
             b.ret(&[res]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -521,17 +514,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let z = b.iconst(ty, 0);
-            let res = b.binary(Op::Or, Flags::NONE, p[0], z);
+            let res = b.binary(Op::Or, Flags::NONE, p0, z);
             b.ret(&[res]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -541,16 +534,16 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let res = b.binary(Op::Or, Flags::NONE, p[0], p[0]);
+        |b, [p0]| {
+            let res = b.binary(Op::Or, Flags::NONE, p0, p0);
             b.ret(&[res]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -560,17 +553,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let z = b.iconst(ty, 0);
-            let res = b.binary(Op::Xor, Flags::NONE, p[0], z);
+            let res = b.binary(Op::Xor, Flags::NONE, p0, z);
             b.ret(&[res]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -580,12 +573,12 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let res = b.binary(Op::Xor, Flags::NONE, p[0], p[0]);
+        |b, [p0]| {
+            let res = b.binary(Op::Xor, Flags::NONE, p0, p0);
             b.ret(&[res]);
         },
         |b, _p| {
@@ -600,17 +593,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty, ty],
+        [ty, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let t = b.binary(Op::Xor, Flags::NONE, p[0], p[1]);
-            let res = b.binary(Op::Xor, Flags::NONE, t, p[1]);
+        |b, [p0, p1]| {
+            let t = b.binary(Op::Xor, Flags::NONE, p0, p1);
+            let res = b.binary(Op::Xor, Flags::NONE, t, p1);
             b.ret(&[res]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0, _]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -620,17 +613,17 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let n1 = b.unary(Op::Not, Flags::NONE, p[0]);
+        |b, [p0]| {
+            let n1 = b.unary(Op::Not, Flags::NONE, p0);
             let n2 = b.unary(Op::Not, Flags::NONE, n1);
             b.ret(&[n2]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -640,18 +633,18 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty, ty],
+        [ty, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let both = b.binary(Op::And, Flags::NONE, p[0], p[1]);
+        |b, [p0, p1]| {
+            let both = b.binary(Op::And, Flags::NONE, p0, p1);
             let res = b.unary(Op::Not, Flags::NONE, both);
             b.ret(&[res]);
         },
-        |b, p| {
-            let nx = b.unary(Op::Not, Flags::NONE, p[0]);
-            let ny = b.unary(Op::Not, Flags::NONE, p[1]);
+        |b, [p0, p1]| {
+            let nx = b.unary(Op::Not, Flags::NONE, p0);
+            let ny = b.unary(Op::Not, Flags::NONE, p1);
             let res = b.binary(Op::Or, Flags::NONE, nx, ny);
             b.ret(&[res]);
         },
@@ -663,19 +656,19 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty, ty],
+        [ty, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let lhs = b.binary(Op::And, Flags::NONE, p[0], p[1]);
-            let ny = b.unary(Op::Not, Flags::NONE, p[1]);
-            let rhs = b.binary(Op::And, Flags::NONE, p[0], ny);
+        |b, [p0, p1]| {
+            let lhs = b.binary(Op::And, Flags::NONE, p0, p1);
+            let ny = b.unary(Op::Not, Flags::NONE, p1);
+            let rhs = b.binary(Op::And, Flags::NONE, p0, ny);
             let res = b.binary(Op::Or, Flags::NONE, lhs, rhs);
             b.ret(&[res]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0, _]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -685,16 +678,16 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[Ty::I1, ty],
+        [Ty::I1, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let res = b.select(Flags::NONE, p[0], p[1], p[1]);
+        |b, [p0, p1]| {
+            let res = b.select(Flags::NONE, p0, p1, p1);
             b.ret(&[res]);
         },
-        |b, p| {
-            b.ret(&[p[1]]);
+        |b, [_, p1]| {
+            b.ret(&[p1]);
         },
     );
     emit(r);
@@ -704,16 +697,16 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty, ty],
+        [ty, ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let res = b.binary(Op::Umin, Flags::NONE, p[0], p[1]);
+        |b, [p0, p1]| {
+            let res = b.binary(Op::Umin, Flags::NONE, p0, p1);
             b.ret(&[res]);
         },
-        |b, p| {
-            let res = b.binary(Op::Umin, Flags::NONE, p[1], p[0]);
+        |b, [p0, p1]| {
+            let res = b.binary(Op::Umin, Flags::NONE, p1, p0);
             b.ret(&[res]);
         },
     );
@@ -724,16 +717,16 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         false,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
-            let res = b.binary(Op::Smax, Flags::NONE, p[0], p[0]);
+        |b, [p0]| {
+            let res = b.binary(Op::Smax, Flags::NONE, p0, p0);
             b.ret(&[res]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -747,14 +740,14 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         true,
-        &[ty],
+        [ty],
         Ty::I1,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let one = b.iconst(ty, 1);
-            let sum = b.binary(Op::Add, Flags::NONE, p[0], one);
-            let gt = b.icmp(IntCond::Ugt, sum, p[0]);
+            let sum = b.binary(Op::Add, Flags::NONE, p0, one);
+            let gt = b.icmp(IntCond::Ugt, sum, p0);
             b.ret(&[gt]);
         },
         |b, _p| {
@@ -769,18 +762,18 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         true,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let two = b.iconst(ty, 2);
-            let prod = b.binary(Op::Mul, Flags::NONE, p[0], two);
+            let prod = b.binary(Op::Mul, Flags::NONE, p0, two);
             let q = b.binary(Op::Udiv, Flags::NONE, prod, two);
             b.ret(&[q]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -790,18 +783,18 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         true,
-        &[ty],
+        [ty],
         ty,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let one = b.iconst(ty, 1);
-            let r = b.binary(Op::Lshr, Flags::NONE, p[0], one);
+            let r = b.binary(Op::Lshr, Flags::NONE, p0, one);
             let s = b.binary(Op::Shl, Flags::NONE, r, one);
             b.ret(&[s]);
         },
-        |b, p| {
-            b.ret(&[p[0]]);
+        |b, [p0]| {
+            b.ret(&[p0]);
         },
     );
     emit(r);
@@ -811,19 +804,19 @@ fn push_width_rewrite_rules<'a>(
     let r = check_rewrite_rule(
         name,
         true,
-        &[ty],
+        [ty],
         Ty::I1,
         opts,
         alloc,
-        |b, p| {
+        |b, [p0]| {
             let zero = b.iconst(ty, 0);
-            let nx = b.unary(Op::Neg, Flags::NONE, p[0]);
+            let nx = b.unary(Op::Neg, Flags::NONE, p0);
             let lt = b.icmp(IntCond::Slt, nx, zero);
             b.ret(&[lt]);
         },
-        |b, p| {
+        |b, [p0]| {
             let zero = b.iconst(ty, 0);
-            let gt = b.icmp(IntCond::Sgt, p[0], zero);
+            let gt = b.icmp(IntCond::Sgt, p0, zero);
             b.ret(&[gt]);
         },
     );
@@ -865,18 +858,18 @@ pub fn verify_optimizer_rewrite_suite<'a>() -> Vec<RewriteRuleReport<'a>> using 
     let r = check_rewrite_rule(
         Guarded::from_str("add_assoc_i8"),
         false,
-        &[Ty::I8, Ty::I8, Ty::I8],
+        [Ty::I8, Ty::I8, Ty::I8],
         Ty::I8,
         opts,
         alloc,
-        |b, p| {
-            let xy = b.binary(Op::Add, Flags::NONE, p[0], p[1]);
-            let res = b.binary(Op::Add, Flags::NONE, xy, p[2]);
+        |b, [p0, p1, p2]| {
+            let xy = b.binary(Op::Add, Flags::NONE, p0, p1);
+            let res = b.binary(Op::Add, Flags::NONE, xy, p2);
             b.ret(&[res]);
         },
-        |b, p| {
-            let yz = b.binary(Op::Add, Flags::NONE, p[1], p[2]);
-            let res = b.binary(Op::Add, Flags::NONE, p[0], yz);
+        |b, [p0, p1, p2]| {
+            let yz = b.binary(Op::Add, Flags::NONE, p1, p2);
+            let res = b.binary(Op::Add, Flags::NONE, p0, yz);
             b.ret(&[res]);
         },
     );
@@ -890,7 +883,10 @@ mod tests {
     use blaze_cert::pcc::{EffectManifest, verify_pcc_wire};
     use blaze_own::{Erased, testing::TestHeap};
 
-    use super::*;
+    use super::{
+        SCALAR_INT_TYS, scalar_int_width_tag, verify_optimizer_rewrite_suite,
+        verify_optimizer_rewrite_suite_for_width,
+    };
 
     #[test]
     fn optimizer_rewrite_suite_certifies_all_widths_and_catches_planted_miscompiles() {
@@ -930,15 +926,21 @@ mod tests {
                 );
             } else {
                 certified_count += 1;
-                let artifact = report.verified.as_ref().expect("positive rule must be verified");
+                let Some(artifact) = report.verified.as_ref() else {
+                    panic!("positive rule must be verified");
+                };
                 assert!(
                     artifact.checked_steps() > 0,
                     "rule `{}` must report > 0 checked LRAT steps",
                     report.name.as_str(),
                 );
-                let wire = report.pcc_wire.as_ref().expect("positive rule must carry PCC wire");
-                let wire_verified = verify_pcc_wire(wire.as_str(), &effects, alloc)
-                    .expect("PCC wire must verify cleanly");
+                let Some(wire) = report.pcc_wire.as_ref() else {
+                    panic!("positive rule must carry PCC wire");
+                };
+                let wire_verified = match verify_pcc_wire(wire.as_str(), &effects, alloc) {
+                    Ok(artifact) => artifact,
+                    Err(error) => panic!("PCC wire must verify cleanly: {error:?}"),
+                };
                 assert!(
                     wire_verified.checked_steps() > 0,
                     "rule `{}` wire-verified artifact must report > 0 checked steps",

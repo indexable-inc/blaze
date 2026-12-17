@@ -21,16 +21,9 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// The tests' own vectors are Rust's `alloc`; Rust's `std` stays for the test harness.
-#[cfg(test)]
-extern crate alloc;
-#[cfg(test)]
-extern crate std;
-
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::fmt;
-use core::ops::{Deref, DerefMut};
 
 use blaze_own::Alloc;
 use blaze_own::cap::String;
@@ -58,19 +51,33 @@ impl<'a> Text<'a> {
     pub fn as_str(&self) -> &str {
         self.0.0.as_str()
     }
-}
 
-impl Deref for Text<'_> {
-    type Target = String;
-
-    fn deref(&self) -> &String {
-        &self.0.0
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.0.as_bytes()
     }
-}
 
-impl DerefMut for Text<'_> {
-    fn deref_mut(&mut self) -> &mut String {
-        &mut self.0.0
+    pub fn len(&self) -> usize {
+        self.as_str().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.0.is_empty()
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        with alloc = self.0.1 {
+            self.0.0.push_str(text);
+        }
+    }
+
+    fn push(&mut self, ch: char) {
+        with alloc = self.0.1 {
+            self.0.0.push(ch);
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.0.0.truncate(len);
     }
 }
 
@@ -109,6 +116,7 @@ pub mod format;
 pub mod graph;
 mod math;
 pub mod search;
+mod source;
 pub mod tree;
 
 #[cfg(test)]

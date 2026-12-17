@@ -78,7 +78,8 @@ impl Drawn {
 }
 
 fn to_usize(n: u32) -> usize {
-    usize::try_from(n).expect("a u32 fits a usize")
+    let Ok(value) = usize::try_from(n) else { panic!("a u32 fits a usize") };
+    value
 }
 
 fn oracle(why: String) -> Broke {
@@ -141,11 +142,10 @@ fn record(tape: &Tape, cap: u32) -> Record {
     for _ in 0..tape.below(u64::from(cap) + 2, "spans") {
         let (a, b) = (tape.below(len + 1, "start"), tape.below(len + 1, "end"));
         let (start, end) = (a.min(b), a.max(b));
-        record.spans.push(Span {
-            label: "span",
-            start: u32::try_from(start).expect("a record's length is a u32"),
-            end: u32::try_from(end).expect("a record's length is a u32"),
-        });
+        let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
+            panic!("a record's length is a u32");
+        };
+        record.spans.push(Span { label: "span", start, end });
     }
     record
 }
@@ -196,9 +196,8 @@ fn round_trips(tape: &Tape) -> Result<(), Broke> {
 
     let failed = record(tape, shape.record_cap);
     let said = text(tape);
-    let origin = *tape
-        .pick(&[CaseOrigin::Oracle, CaseOrigin::Harness, CaseOrigin::Error, CaseOrigin::Overran], "origin")
-        .expect("four origins");
+    let origins = [CaseOrigin::Oracle, CaseOrigin::Harness, CaseOrigin::Error, CaseOrigin::Overran];
+    let Some(&origin) = tape.pick(&origins, "origin") else { panic!("four origins") };
     let after = tally(tape);
     Writer::new(Bytes(&mut page), shape)
         .end(case, after, Ending::Failed { origin, record: &failed, text: &said })
@@ -255,8 +254,8 @@ fn a_cut_board_is_refused() {
         let (case, tail, prefix) = case(tape, shape);
         Writer::new(Bytes(&mut page), shape).start_case(case, tally(tape), tail, &prefix).map_err(harness)?;
         let end = shape.end();
-        let cut = usize::try_from(tape.below(u64::try_from(end).expect("a board's length"), "cut"))
-            .expect("below a usize");
+        let Ok(bound) = u64::try_from(end) else { panic!("board length exceeds u64") };
+        let Ok(cut) = usize::try_from(tape.below(bound, "cut")) else { panic!("cut exceeds usize") };
         match Board::open(&page[..cut]) {
             Err(BoardError::Short { .. }) => {}
             other => return Err(oracle(format!("a board cut to {cut} of its {end} bytes opened as {other:?}"))),
@@ -305,8 +304,9 @@ fn opens_only_whole(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut counting = Writer::new(Dying { page: Bytes(&mut copy), left: u32::MAX, took: 0 }, shape);
     counting.start_case(case, before, tail, &prefix).map_err(harness)?;
     let total = counting.into_page().took;
-    let left = u32::try_from(tape.below(u64::from(total) + 1, "writes before the kill"))
-        .expect("at most the writes");
+    let Ok(left) = u32::try_from(tape.below(u64::from(total) + 1, "writes before the kill")) else {
+        panic!("at most the writes");
+    };
     let mut dying = Writer::new(Dying { page: Bytes(&mut page), left, took: 0 }, shape);
     let started = dying.start_case(case, before, tail, &prefix);
     if left < total && started.is_ok() {
@@ -329,4 +329,32 @@ fn opens_only_whole(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 #[test]
 fn a_torn_board_is_refused() {
     control(Config::cases(256), Plant::None, Plant::OpensTorn, "a torn board opened", opens_only_whole);
+}
+
+#[test]
+fn a_short_write_cannot_publish_a_mixture_of_two_checks() {
+    struct Short<'p>(Bytes<'p>);
+
+    impl Page for Short<'_> {
+        fn put(&mut self, at: usize, bytes: &[u8]) -> Result<(), PageError> {
+            // The state word and check number land, but the declared limits stay stale.
+            self.0.put(at, &bytes[..bytes.len().min(12)])?;
+            Err(PageError { at, len: bytes.len(), os: None })
+        }
+    }
+
+    check(Config::cases(8), |tape: &Tape| -> Result<(), Broke> {
+        let (mut page, shape, _given) = fresh(tape)?;
+        let previous = begin(tape, shape, &mut page)?;
+        let declared = Declared { first: !previous.declared.first, ..previous.declared };
+        let mut writer = Writer::new(Short(Bytes(&mut page)), shape);
+        let result = writer.begin(previous.check + 1, 0, declared);
+        if !matches!(result, Err(BoardError::Page(_))) {
+            return Err(Broke::Harness(format!("expected a short write, got {result:?}")));
+        }
+        match Board::open(&page) {
+            Err(BoardError::Torn { .. }) => Ok(()),
+            other => Err(oracle(format!("a partially written check opened as {other:?}"))),
+        }
+    });
 }

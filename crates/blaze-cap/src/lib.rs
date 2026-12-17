@@ -14,6 +14,9 @@
 //! - [`os_profile`]: Tier-2 native C FFI OS confinement synthesizers (macOS Seatbelt SBPL text &
 //!   Linux Landlock ABI v4 path/port rule plan).
 //! - [`plant`]: typed planted-bug seam (`CapPlant`) for `blaze-sim` oracle controls.
+//!
+//! Public records use `#[blaze::no_auto]` with explicit derives to expose the same traits
+//! under Rust 2024 and Blaze, including the absence of automatic debug output for policy data.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -24,6 +27,48 @@
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
+
+use blaze_own::{DropWith, take_option};
+use core::ops::{Deref, DerefMut};
+
+/// Keep a policy or scratch structure paired with its teardown capability
+/// until it is published. Only a consuming operation can empty the slot.
+struct Scoped<T: DropWith<C>, C: Copy>(Option<T>, C);
+
+impl<T: DropWith<C>, C: Copy> Scoped<T, C> {
+    fn new(#[blaze::consumes] value: T, alloc: C) -> Self {
+        Self(Some(value), alloc)
+    }
+
+    fn into_inner(mut self) -> T {
+        let Some(value) = take_option(&mut self.0) else { unreachable!() };
+        value
+    }
+}
+
+impl<T: DropWith<C>, C: Copy> Deref for Scoped<T, C> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        let Some(value) = &self.0 else { unreachable!() };
+        value
+    }
+}
+
+impl<T: DropWith<C>, C: Copy> DerefMut for Scoped<T, C> {
+    fn deref_mut(&mut self) -> &mut T {
+        let Some(value) = &mut self.0 else { unreachable!() };
+        value
+    }
+}
+
+impl<T: DropWith<C>, C: Copy> Drop for Scoped<T, C> {
+    fn drop(&mut self) {
+        if let Some(value) = take_option(&mut self.0) {
+            value.drop_with(self.1);
+        }
+    }
+}
 
 pub mod attenuate;
 pub mod manifest;
@@ -52,7 +97,8 @@ pub use os_profile::{
 };
 pub use plant::CapPlant;
 pub use policy::{
-    CapError, CapabilityPolicy, CidrV4, EnvRule, FixedHost, FixedName, FixedPath, FsAccess, FsRule,
+    CAP_DOMAIN_BITS, CapError, CapSet, CapabilityPolicy, CidrV4, EnvRule, FixedHost, FixedName,
+    FixedPath, FsAccess, FsRule,
     HostPattern, MAX_HOST_LEN, MAX_NAME_LEN, MAX_PATH_LEN, NetKind, NetRule, PathError, PortRange,
     ProcRule, ResourceLimits, SensitivePathKind, is_builtin_sensitive_path,
     is_cloud_metadata_host, is_loopback_host, is_secret_looking_env, path_matches_prefix,

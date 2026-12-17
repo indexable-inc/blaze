@@ -113,12 +113,10 @@ impl CoreUtilization {
     /// discarding existing telemetry of the other kind.
     pub fn merge_from(&mut self, other: &Self) {
         if other.count > 0 && other.source == CoreSampleSource::OsCpu {
-            let n = usize::from(other.count).min(MAX_CORES);
-            self.set_os_pct(&other.pct[..n]);
+            self.set_os_pct(sample_prefix(&other.pct, other.count));
         }
         if other.worker_slot_count > 0 {
-            let n = usize::from(other.worker_slot_count).min(MAX_WORKERS);
-            self.set_worker_busy_pct(&other.worker_busy_pct[..n]);
+            self.set_worker_busy_pct(sample_prefix(&other.worker_busy_pct, other.worker_slot_count));
         }
     }
 
@@ -126,11 +124,9 @@ impl CoreUtilization {
     /// otherwise Blaze's per-worker-slot busy percentages.
     pub fn active_slice(&self) -> (&[u8], CoreSampleSource) {
         if self.source == CoreSampleSource::OsCpu && self.count > 0 {
-            let len = usize::from(self.count).min(MAX_CORES);
-            (&self.pct[..len], CoreSampleSource::OsCpu)
+            (sample_prefix(&self.pct, self.count), CoreSampleSource::OsCpu)
         } else if self.worker_slot_count > 0 {
-            let len = usize::from(self.worker_slot_count).min(MAX_WORKERS);
-            (&self.worker_busy_pct[..len], CoreSampleSource::WorkerSlots)
+            (sample_prefix(&self.worker_busy_pct, self.worker_slot_count), CoreSampleSource::WorkerSlots)
         } else {
             (&[], CoreSampleSource::None)
         }
@@ -148,12 +144,8 @@ impl CoreUtilization {
 
     /// Rounded mean busy percentage across Blaze's own worker slots, if tracked.
     pub fn worker_aggregate_pct(&self) -> Option<u8> {
-        let len = usize::from(self.worker_slot_count).min(MAX_WORKERS);
-        if len == 0 {
-            None
-        } else {
-            Some(mean_pct(&self.worker_busy_pct[..len]))
-        }
+        let samples = sample_prefix(&self.worker_busy_pct, self.worker_slot_count);
+        (!samples.is_empty()).then(|| mean_pct(samples))
     }
 
     /// Number of cores/slots in the active slice at or above [`CORE_ACTIVE_THRESHOLD_PCT`] (`5%`).
@@ -177,31 +169,28 @@ impl Default for CoreUtilization {
     }
 }
 
+// A caller-supplied count above capacity selects all available readings.
+fn sample_prefix(samples: &[u8], count: u8) -> &[u8] {
+    samples.get(..usize::from(count)).unwrap_or(samples)
+}
+
 fn copy_percentages(dst: &mut [u8], samples: &[u8]) -> u8 {
     for (slot, &sample) in dst.iter_mut().zip(samples) {
         *slot = sample.min(100);
     }
-    u8::try_from(dst.len().min(samples.len())).expect("sample count fits in u8")
+    u8::try_from(dst.len().min(samples.len())).unwrap_or(u8::MAX)
 }
 
 pub(super) fn mean_pct(slice: &[u8]) -> u8 {
     if slice.is_empty() {
         return 0;
     }
-    // Keep the previous low-32-bit divisor whenever it is nonzero.
-    let bytes = slice.len().to_le_bytes();
-    let n = u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)));
-    if n == 0 {
-        let count = u128::try_from(slice.len()).expect("sample count fits in u128");
-        let sum: u128 = slice.iter().map(|&v| u128::from(v.min(100))).sum();
-        return u8::try_from((sum + count / 2) / count).expect("percentage fits in u8");
-    }
-    let mut sum = 0u32;
-    for &v in slice {
-        sum = sum.saturating_add(u32::from(v.min(100)));
-    }
-    let avg = sum.saturating_add(n / 2) / n;
-    u8::try_from(avg).unwrap_or(100).min(100)
+    // Folding can pass raw sample slices larger than the bounded display buffers.
+    // Even 100 times the largest addressable slice fits in u128 on 64-bit targets.
+    let (sum, count) = slice.iter().fold((0u128, 0u128), |(sum, count), &v| {
+        (sum + u128::from(v.min(100)), count + 1)
+    });
+    u8::try_from((sum + count / 2) / count).unwrap_or(100)
 }
 
 /// Zero-allocation sliding-window duty-cycle tracker for up to [`MAX_WORKERS`] (64) worker slots.
@@ -231,7 +220,7 @@ impl WorkerDutyTracker {
         if count == 0 {
             return;
         }
-        let count = u8::try_from(count.min(MAX_WORKERS)).expect("worker count fits in u8");
+        let count = u8::try_from(count.min(MAX_WORKERS)).unwrap_or(u8::MAX);
         self.slot_count = self.slot_count.max(count);
         self.samples = self.samples.saturating_add(1).min(WORKER_DUTY_WINDOW);
         for (i, mask) in self.history.iter_mut().take(usize::from(self.slot_count)).enumerate() {
@@ -265,8 +254,8 @@ impl WorkerDutyTracker {
     /// Builds a [`CoreUtilization`] populated from this tracker's worker-slot busy percentages.
     pub fn to_utilization(&self) -> CoreUtilization {
         let mut pcts = [0u8; MAX_WORKERS];
-        let count = usize::from(self.write_pct(&mut pcts)).min(MAX_WORKERS);
-        CoreUtilization::from_worker_busy_pct(&pcts[..count])
+        let count = self.write_pct(&mut pcts);
+        CoreUtilization::from_worker_busy_pct(sample_prefix(&pcts, count))
     }
 }
 
@@ -341,15 +330,17 @@ pub(super) fn choose_cores_per_cell<const LIMIT: usize>(core_count: usize, max_c
     if max_cells == 0 || core_count == 0 {
         return 1;
     }
+    // Both counts are positive. Round up without adding to a potentially full-width count.
+    let required = 1 + (core_count - 1) / max_cells;
     for k in [1usize, 2, 4, 8, 16] {
         if k > LIMIT {
             break;
         }
-        if core_count.div_ceil(k) <= max_cells {
+        if k >= required {
             return k;
         }
     }
-    core_count.div_ceil(max_cells).max(1)
+    required
 }
 
 /// Renders one complete live per-core utilization meter row into `out`, strictly bounded to
@@ -420,7 +411,6 @@ pub fn write_core_meter(
     }
 
     let cores_per_cell = choose_cores_per_cell::<16>(n, max_cells);
-    let cells = n.div_ceil(cores_per_cell).min(max_cells);
 
     let mut used = 0usize;
     out.write_char(' ')?;
@@ -433,10 +423,8 @@ pub fn write_core_meter(
 
     // Emit bar cells, coalescing adjacent cells sharing a heat `Token` into one SGR span.
     let mut open_token: Option<Token> = None;
-    for cell_idx in 0..cells {
-        let start = cell_idx.saturating_mul(cores_per_cell);
-        let end = start.saturating_add(cores_per_cell).min(n);
-        let pct = bucket_pct(samples.get(start..end).unwrap_or(&[]));
+    for bucket in samples.chunks(cores_per_cell).take(max_cells) {
+        let pct = bucket_pct(bucket);
         let token = core_load_heat_token(pct);
         let ch = core_load_glyph(pct, unicode);
         if open_token != Some(token) {
@@ -493,10 +481,10 @@ pub fn write_core_meter(
             }
             Ok(())
         };
-        if source == CoreSampleSource::OsCpu
-            && let Some(wpct) = util.worker_aggregate_pct()
-        {
-            chip("workers", wpct)?;
+        if source == CoreSampleSource::OsCpu {
+            if let Some(wpct) = util.worker_aggregate_pct() {
+                chip("workers", wpct)?;
+            }
         }
         chip("peak", peak)?;
     }

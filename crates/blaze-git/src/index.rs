@@ -105,24 +105,29 @@ impl<'a> CacheTree<'a> {
         find_child(&self.nodes, index_bytes, parent_idx, name)
     }
 
-    /// Name slice of `node_idx` in `index_bytes`.
+    /// Name slice of `node_idx` in `index_bytes`, empty for an invalid node or span.
     #[inline]
     pub fn name<'b>(&self, index_bytes: &'b [u8], node_idx: u32) -> &'b [u8] {
-        let node = self.nodes[node_idx as usize];
-        &index_bytes[node.name_start as usize..(node.name_start + node.name_len) as usize]
+        let Some(node) = self.nodes.get(crate::index32(node_idx)) else { return &[] };
+        index_bytes.get(crate::index32(node.name_start)..)
+            .and_then(|tail| tail.get(..crate::index32(node.name_len)))
+            .unwrap_or_default()
     }
 }
 
 fn find_child(nodes: &[CacheTreeNode], raw: &[u8], parent_idx: u32, name: &[u8]) -> Option<u32> {
-    let mut child = nodes.get(parent_idx as usize)?.first_child;
-    while child != u32::MAX {
-        let node = nodes[child as usize];
-        let node_name = &raw[node.name_start as usize..(node.name_start + node.name_len) as usize];
-        match node_name.cmp(name) {
-            core::cmp::Ordering::Equal => return Some(child),
-            core::cmp::Ordering::Greater => return None,
-            core::cmp::Ordering::Less => child = node.next_sibling,
+    let mut child = nodes.get(crate::index32(parent_idx))?.first_child;
+    let mut previous = parent_idx;
+    while child != u32::MAX && child > previous {
+        let node = nodes.get(crate::index32(child))?;
+        let end = node.name_start.checked_add(node.name_len)?;
+        let node_name = raw.get(crate::index32(node.name_start)..crate::index32(end))?;
+        // Git's cache-tree children sort by length first, then by bytes.
+        if node_name == name {
+            return Some(child);
         }
+        previous = child;
+        child = node.next_sibling;
     }
     None
 }
@@ -179,7 +184,8 @@ impl<'i, 'a> ParsedIndex<'i, 'a> {
         }
         let view = self.view();
         let start = view.dir_start(dir);
-        let end = start + self.entries[start..].partition_point(|entry| view.in_dir(entry, dir));
+        let tail = self.entries.get(start..).unwrap_or_default();
+        let end = start + tail.partition_point(|entry| view.in_dir(entry, dir));
         start..end
     }
 
@@ -221,19 +227,21 @@ pub struct IndexView<'a> {
 
 impl<'a> IndexView<'a> {
     #[inline]
-    fn path_slice(&self, start: u32, len: u32) -> &'a [u8] {
+    fn path_slice(&self, start: u32, len: u32) -> Option<&'a [u8]> {
         let bytes = if self.is_v4 { self.v4_paths } else { self.raw };
-        &bytes[start as usize..start as usize + len as usize]
+        bytes.get(crate::index32(start)..)?.get(..crate::index32(len))
     }
 
+    /// Returns an empty path for a span outside this view.
     #[inline]
     pub fn path_bytes(&self, entry: &IndexEntry) -> &'a [u8] {
-        self.path_slice(entry.path_start, entry.path_len)
+        self.path_slice(entry.path_start, entry.path_len).unwrap_or_default()
     }
 
+    /// Returns an empty path for a span outside this view.
     #[inline]
     pub fn conflict_path_bytes(&self, entry: &ConflictEntry) -> &'a [u8] {
-        self.path_slice(entry.path_start, entry.path_len)
+        self.path_slice(entry.path_start, entry.path_len).unwrap_or_default()
     }
 
     #[inline]
@@ -246,7 +254,7 @@ impl<'a> IndexView<'a> {
 
     #[inline]
     pub fn path_str(&self, entry: &IndexEntry) -> Option<&'a str> {
-        core::str::from_utf8(self.path_bytes(entry)).ok()
+        core::str::from_utf8(self.path_slice(entry.path_start, entry.path_len)?).ok()
     }
 
     pub fn find_entry(&self, path: &[u8]) -> Option<usize> {
@@ -263,12 +271,9 @@ impl<'a> IndexView<'a> {
     fn dir_start(&self, dir: &[u8]) -> usize {
         self.entries.partition_point(|entry| {
             let p = self.path_bytes(entry);
-            let n = p.len().min(dir.len());
-            match p[..n].cmp(&dir[..n]) {
-                core::cmp::Ordering::Less => true,
-                core::cmp::Ordering::Greater => false,
-                core::cmp::Ordering::Equal if p.len() <= dir.len() => true,
-                core::cmp::Ordering::Equal => p[dir.len()] < b'/',
+            match p.strip_prefix(dir) {
+                Some(rest) => rest.first().map_or(true, |&byte| byte < b'/'),
+                None => p < dir,
             }
         })
     }
@@ -323,39 +328,26 @@ impl<'a> OwnedIndex<'a> {
 }
 
 #[inline]
-fn be32(bytes: &[u8], at: usize) -> Option<u32> {
-    let slice = bytes.get(at..at + 4)?;
-    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+fn be32(bytes: &[u8], at: usize) -> Result<u32, GitError> {
+    let tail = bytes.get(at..).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    let word = crate::read_array(tail).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    Ok(u32::from_be_bytes(word))
 }
 
 #[inline]
-fn be16(bytes: &[u8], at: usize) -> Option<u16> {
-    let slice = bytes.get(at..at + 2)?;
-    Some(u16::from_be_bytes([slice[0], slice[1]]))
+fn be16(bytes: &[u8], at: usize) -> Result<u16, GitError> {
+    let tail = bytes.get(at..).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    let word = crate::read_array(tail).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    Ok(u16::from_be_bytes(word))
 }
 
 #[inline]
 fn err(at: usize, kind: ErrorKind) -> GitError {
-    GitError { file: GitFile::Index, at: at as u64, kind }
+    GitError { file: GitFile::Index, at: crate::offset(at), kind }
 }
 
-/// Validate a path as safe relative worktree path (no `.`, `..`, empty component, or `.git`).
-fn path_safe(path: &[u8]) -> bool {
-    if path.is_empty() || path[0] == b'/' {
-        return false;
-    }
-    // Sparse directory entries may have a single trailing '/'.
-    let trimmed = path.strip_suffix(b"/").unwrap_or(path);
-    if trimmed.is_empty() {
-        return false;
-    }
-    for part in trimmed.split(|&b| b == b'/') {
-        if part.is_empty() || part == b"." || part == b".." || part.eq_ignore_ascii_case(b".git") {
-            return false;
-        }
-    }
-    true
-}
+// Match bgit's index I/O budget for both mapped and expanded v4 path spans.
+const MAX_INDEX_BYTES: usize = 512 << 20;
 
 /// Parse `.git/index` (`DIRC` v2, v3, or v4) in place into `alloc`.
 pub fn parse_index<'i, 'a>(
@@ -368,19 +360,41 @@ pub fn parse_index<'i, 'a>(
 }
 
 fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
-    if bytes.len() < 12 + 20 || &bytes[..4] != b"DIRC" {
+    if bytes.len() < 12 + 20 || !bytes.starts_with(b"DIRC") {
         return Err(err(0, ErrorKind::Malformed));
     }
-    let version = be32(bytes, 4).ok_or_else(|| err(4, ErrorKind::Malformed))?;
+    let version = be32(bytes, 4)?;
     if !(2..=4).contains(&version) {
         return Err(err(4, ErrorKind::UnsupportedVersion(version)));
     }
-    let count = be32(bytes, 8).ok_or_else(|| err(8, ErrorKind::Malformed))?;
-    if count > limits.most_index_entries {
-        return Err(err(8, ErrorKind::TooManyEntries { count, most: limits.most_index_entries }));
+    let count = be32(bytes, 8)?;
+    let most = limits.most_index_entries.min(Limits::SHIPPED.most_index_entries);
+    if count > most {
+        return Err(err(8, ErrorKind::TooManyEntries { count, most }));
+    }
+    if bytes.len() > MAX_INDEX_BYTES {
+        return Err(err(0, ErrorKind::BudgetExceeded));
+    }
+    let end = bytes.len() - 20;
+    // 62 fixed bytes plus at least two bytes of path, padding or v4 prefix.
+    if crate::index32(count) > (end - 12) / 64 {
+        return Err(err(8, ErrorKind::Malformed));
+    }
+    // index.skipHash supplies no integrity proof. Require a real digest.
+    let trailer = bytes.get(end..).ok_or_else(|| err(end, ErrorKind::Malformed))?;
+    let body = bytes.get(..end).ok_or_else(|| err(end, ErrorKind::Malformed))?;
+    if blaze_sha1::digest(body).as_slice() != trailer {
+        return Err(err(end, ErrorKind::ChecksumMismatch));
     }
 
     Ok((version, count))
+}
+
+fn delimited(bytes: &[u8], at: usize, end: usize, delimiter: u8) -> Result<&[u8], GitError> {
+    let tail = bytes.get(at..end).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    memchr(delimiter, tail)
+        .and_then(|len| tail.get(..len))
+        .ok_or_else(|| err(at, ErrorKind::Malformed))
 }
 
 fn parse_index_body<'i, 'a>(
@@ -389,15 +403,16 @@ fn parse_index_body<'i, 'a>(
     plant: impl Planted<GitStatusPlant>,
 ) -> Result<ParsedIndex<'i, 'a>, GitError> using alloc: Alloc<'a> {
     let (version, count) = index_header(bytes, limits)?;
-    let mut entries = Scratch::with_capacity(count as usize);
+    let mut entries = Scratch::with_capacity(crate::index32(count));
     let mut conflicts = Scratch::new();
     let end = bytes.len() - 20;
     let is_v4 = version == 4;
     let mut v4_paths = Scratch::new();
     let mut prev_v4 = Scratch::new();
+    let mut previous: Option<(usize, usize, u8)> = None;
 
     let mut conflicted_count: u32 = 0;
-    let mut pending_conflict: Option<(usize, usize, u8)> = None;
+    let mut pending_conflict: Option<ConflictEntry> = None;
 
     let mut at: usize = 12;
     for _ in 0..count {
@@ -405,22 +420,24 @@ fn parse_index_body<'i, 'a>(
         if start + 62 > end {
             return Err(err(start, ErrorKind::Malformed));
         }
-        let ctime_sec = be32(bytes, start).unwrap();
-        let ctime_nsec = be32(bytes, start + 4).unwrap();
-        let mtime_sec = be32(bytes, start + 8).unwrap();
-        let mtime_nsec = be32(bytes, start + 12).unwrap();
-        let dev = be32(bytes, start + 16).unwrap();
-        let ino = be32(bytes, start + 20).unwrap();
-        let mode = be32(bytes, start + 24).unwrap();
-        let uid = be32(bytes, start + 28).unwrap();
-        let gid = be32(bytes, start + 32).unwrap();
-        let size = be32(bytes, start + 36).unwrap();
-        let oid = Oid(bytes[start + 40..start + 60].try_into().expect("20 bytes"));
-        let flags = be16(bytes, start + 60).unwrap();
+        let ctime_sec = be32(bytes, start)?;
+        let ctime_nsec = be32(bytes, start + 4)?;
+        let mtime_sec = be32(bytes, start + 8)?;
+        let mtime_nsec = be32(bytes, start + 12)?;
+        let dev = be32(bytes, start + 16)?;
+        let ino = be32(bytes, start + 20)?;
+        let mode = be32(bytes, start + 24)?;
+        let uid = be32(bytes, start + 28)?;
+        let gid = be32(bytes, start + 32)?;
+        let size = be32(bytes, start + 36)?;
+        let oid = Oid(bytes.get(start + 40..end).and_then(crate::read_array)
+            .ok_or_else(|| err(start, ErrorKind::Malformed))?);
+        let flags = be16(bytes, start + 60)?;
 
         let assume_valid = flags & 0x8000 != 0;
         let has_extended = flags & 0x4000 != 0;
-        let stage = ((flags >> 12) & 0x03) as u8;
+        let [high, _] = flags.to_be_bytes();
+        let stage = (high >> 4) & 0x03;
         let name_len_hint = usize::from(flags & 0x0fff);
 
         at = start + 62;
@@ -430,7 +447,10 @@ fn parse_index_body<'i, 'a>(
             if version < 3 || at + 2 > end {
                 return Err(err(start, ErrorKind::Malformed));
             }
-            let ext = be16(bytes, at).unwrap();
+            let ext = be16(bytes, at)?;
+            if ext & !0x6000 != 0 {
+                return Err(err(at, ErrorKind::Malformed));
+            }
             skip_worktree = ext & 0x4000 != 0;
             intent_to_add = ext & 0x2000 != 0;
             at += 2;
@@ -450,71 +470,76 @@ fn parse_index_body<'i, 'a>(
                     .ok_or_else(|| err(pos, ErrorKind::Malformed))?
                     | u64::from(byte & 0x7f);
             }
-            if drop > prev_v4.len() as u64 {
-                return Err(err(at, ErrorKind::Malformed));
+            let drop = crate::narrow::<_, usize>(drop, err(at, ErrorKind::Malformed))?;
+            let kept = prev_v4.len().checked_sub(drop).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+            let suffix = delimited(bytes, pos, end, 0)?;
+            let len = kept + suffix.len();
+            if len > crate::MAX_PATH_BYTES + 1 || len > MAX_INDEX_BYTES - v4_paths.len() {
+                return Err(err(pos, ErrorKind::BudgetExceeded));
             }
-            let kept = prev_v4.len() - drop as usize;
             prev_v4.truncate(kept);
-            let nul = memchr(0, &bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
-            prev_v4.extend_from_slice(&bytes[pos..pos + nul]);
-            at = pos + nul + 1;
+            prev_v4.extend_from_slice(suffix);
+            at = pos + suffix.len() + 1;
 
             let p_start = v4_paths.len();
             v4_paths.extend_from_slice(&prev_v4);
             (p_start, prev_v4.len())
         } else {
-            // Fast path: in v2/v3, `name_len_hint < 0x0fff` gives exact path length!
-            let nul_offset = if name_len_hint < 0x0fff && at + name_len_hint < end && bytes[at + name_len_hint] == 0 {
-                name_len_hint
-            } else {
-                memchr(0, &bytes[at..end]).ok_or_else(|| err(at, ErrorKind::Malformed))?
-            };
             let p_start = at;
-            let p_len = nul_offset;
-            let entry_len = (at + nul_offset) - start;
+            let p_len = delimited(bytes, at, end, 0)?.len();
+            let entry_len = (at + p_len) - start;
             // Git pads v2/v3 entries with 1..=8 NUL bytes to a multiple of 8 bytes.
-            at = start + ((entry_len + 8) & !7);
-            if at > end {
+            at = entry_len
+                .checked_add(8)
+                .and_then(|len| start.checked_add(len & !7))
+                .ok_or_else(|| err(start, ErrorKind::Malformed))?;
+            let padding = bytes.get(p_start + p_len..at).ok_or_else(|| err(start, ErrorKind::Malformed))?;
+            if at > end || padding.iter().any(|&b| b != 0) {
                 return Err(err(start, ErrorKind::Malformed));
             }
             (p_start, p_len)
         };
 
-        let path_slice: &[u8] = if is_v4 {
-            &v4_paths[path_start..path_start + path_len]
-        } else {
-            &bytes[path_start..path_start + path_len]
+        let paths: &[u8] = if is_v4 { &v4_paths } else { bytes };
+        let path_slice = paths.get(path_start..path_start + path_len)
+            .ok_or_else(|| err(start, ErrorKind::Malformed))?;
+        let worktree_path = match mode {
+            0o040000 if skip_worktree && stage == 0 => {
+                path_slice.strip_suffix(b"/").ok_or_else(|| err(start, ErrorKind::Malformed))?
+            }
+            0o100644 | 0o100755 | 0o120000 | 0o160000 => path_slice,
+            _ => return Err(err(start, ErrorKind::Malformed)),
         };
-        if !path_safe(path_slice) {
+        if path_len.min(0x0fff) != name_len_hint || !crate::valid_entry_path(worktree_path, mode) {
             return Err(err(start, ErrorKind::Malformed));
         }
+        let same_as_last = if let Some((offset, len, last_stage)) = previous {
+            let last = paths.get(offset..offset + len).ok_or_else(|| err(start, ErrorKind::Malformed))?;
+            match last.cmp(path_slice) {
+                core::cmp::Ordering::Less => false,
+                core::cmp::Ordering::Equal if last_stage != 0 && last_stage < stage => true,
+                core::cmp::Ordering::Equal | core::cmp::Ordering::Greater => {
+                    return Err(err(start, ErrorKind::Malformed));
+                }
+            }
+        } else {
+            false
+        };
+        previous = Some((path_start, path_len, stage));
+        let path_start = crate::narrow::<_, u32>(path_start, err(start, ErrorKind::BudgetExceeded))?;
+        let path_len = crate::narrow::<_, u32>(path_len, err(start, ErrorKind::BudgetExceeded))?;
 
         if stage > 0 {
             if !plant.has(GitStatusPlant::SkipConflictCount) {
                 let stage_bit = 1u8 << stage;
-                let same_as_last = pending_conflict.is_some_and(|(start, len, _)| {
-                    let end = start + len;
-                    let prev: &[u8] = if is_v4 {
-                        &v4_paths[start..end]
-                    } else {
-                        &bytes[start..end]
-                    };
-                    prev == path_slice
-                });
                 if same_as_last {
-                    if let Some((_, _, mask)) = pending_conflict.as_mut() {
-                        *mask |= stage_bit;
-                    }
+                    let entry = pending_conflict.as_mut().ok_or_else(|| err(start, ErrorKind::Malformed))?;
+                    entry.stage_mask |= stage_bit;
                 } else {
                     conflicted_count = conflicted_count.saturating_add(1);
-                    if let Some((start, len, mask)) =
-                        pending_conflict.replace((path_start, path_len, stage_bit))
-                    {
-                        conflicts.push(ConflictEntry {
-                            path_start: start as u32,
-                            path_len: len as u32,
-                            stage_mask: mask,
-                        });
+                    let entry = ConflictEntry { path_start, path_len, stage_mask: stage_bit };
+                    if let Some(previous) = pending_conflict.replace(entry) {
+                        conflicts.push(previous);
                     }
                 }
             }
@@ -522,8 +547,8 @@ fn parse_index_body<'i, 'a>(
         }
 
         entries.push(IndexEntry {
-            path_start: path_start as u32,
-            path_len: path_len as u32,
+            path_start,
+            path_len,
             ctime_sec,
             ctime_nsec,
             mtime_sec,
@@ -541,12 +566,8 @@ fn parse_index_body<'i, 'a>(
             intent_to_add,
         });
     }
-    if let Some((start, len, mask)) = pending_conflict {
-        conflicts.push(ConflictEntry {
-            path_start: start as u32,
-            path_len: len as u32,
-            stage_mask: mask,
-        });
+    if let Some(entry) = pending_conflict {
+        conflicts.push(entry);
     }
 
     // Parse extensions (TREE cache-tree; refuse split index `link`).
@@ -555,8 +576,8 @@ fn parse_index_body<'i, 'a>(
         if at + 8 > end {
             return Err(err(at, ErrorKind::Malformed));
         }
-        let sig = &bytes[at..at + 4];
-        let ext_len = be32(bytes, at + 4).unwrap() as usize;
+        let sig = bytes.get(at..at + 4).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+        let ext_len = crate::index32(be32(bytes, at + 4)?);
         let data_start = at + 8;
         let Some(data_end) = data_start.checked_add(ext_len) else {
             return Err(err(at, ErrorKind::Malformed));
@@ -567,9 +588,14 @@ fn parse_index_body<'i, 'a>(
         match sig {
             b"link" => return Err(err(at, ErrorKind::SplitIndexUnsupported)),
             b"TREE" => {
-                cache_tree = Some(parse_cache_tree(bytes, data_start, data_end, limits)?);
+                if cache_tree.is_some() {
+                    return Err(err(at, ErrorKind::Malformed));
+                }
+                cache_tree = Some(parse_cache_tree(bytes, data_start, data_end, limits, count)?);
             }
-            _ => {}
+            b"sdir" if ext_len == 0 => {}
+            tag if tag.first().is_some_and(u8::is_ascii_uppercase) => {}
+            _ => return Err(err(at, ErrorKind::Malformed)),
         }
         at = data_end;
     }
@@ -592,48 +618,71 @@ fn parse_cache_tree<'a>(
     start: usize,
     end: usize,
     limits: Limits,
+    count: u32,
 ) -> Result<CacheTree<'a>, GitError> using alloc: Alloc<'a> {
     let mut nodes = Scratch::<CacheTreeNode>::new();
+    let count = crate::narrow::<_, i32>(count, err(start, ErrorKind::BudgetExceeded))?;
     // Stack frames: (node_idx, remaining_children, last_child_idx).
     let mut stack: Scratch<'a, (u32, u32, u32)> = Scratch::new();
     let mut pos = start;
+    let most = limits.most_cache_tree_nodes.min(Limits::SHIPPED.most_cache_tree_nodes);
+    let depth = limits.most_dir_depth.min(Limits::SHIPPED.most_dir_depth);
 
     while pos < end {
-        if nodes.len() as u32 >= limits.most_cache_tree_nodes {
+        let my_idx = crate::narrow::<_, u32>(nodes.len(), err(pos, ErrorKind::BudgetExceeded))?;
+        if my_idx >= most {
             return Err(err(
                 pos,
                 ErrorKind::TooManyEntries {
-                    count: nodes.len() as u32 + 1,
-                    most: limits.most_cache_tree_nodes,
+                    count: my_idx.checked_add(1).ok_or_else(|| err(pos, ErrorKind::BudgetExceeded))?,
+                    most,
                 },
             ));
         }
-        let nul = memchr(0, &bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
-        let name_start = pos as u32;
-        let name_len = nul as u32;
-        pos += nul + 1;
-
-        let nl = memchr(b'\n', &bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
-        let counts_str =
-            core::str::from_utf8(&bytes[pos..pos + nl]).map_err(|_| err(pos, ErrorKind::Malformed))?;
-        let (ec_str, sc_str) =
-            counts_str.split_once(' ').ok_or_else(|| err(pos, ErrorKind::Malformed))?;
-        let entry_count: i32 = ec_str.parse().map_err(|_| err(pos, ErrorKind::Malformed))?;
-        let subtree_count: u32 = sc_str.parse().map_err(|_| err(pos, ErrorKind::Malformed))?;
-        pos += nl + 1;
-
-        let oid = if entry_count >= 0 {
-            if pos + 20 > end {
+        let name = delimited(bytes, pos, end, 0)?;
+        if nodes.is_empty() {
+            if !name.is_empty() {
                 return Err(err(pos, ErrorKind::Malformed));
             }
-            let o = Oid(bytes[pos..pos + 20].try_into().expect("20 bytes"));
+        } else if stack.is_empty() || !crate::valid_git_entry(name, 0o040000) {
+            return Err(err(pos, ErrorKind::Malformed));
+        }
+        let name_start = crate::narrow::<_, u32>(pos, err(pos, ErrorKind::BudgetExceeded))?;
+        let name_len = crate::narrow::<_, u32>(name.len(), err(pos, ErrorKind::BudgetExceeded))?;
+        pos += name.len() + 1;
+
+        let counts = delimited(bytes, pos, end, b'\n')?;
+        let counts_str =
+            core::str::from_utf8(counts).map_err(|e| err(pos + e.valid_up_to(), ErrorKind::Malformed))?;
+        let (ec_str, sc_str) =
+            counts_str.split_once(' ').ok_or_else(|| err(pos, ErrorKind::Malformed))?;
+        let bad_count = |at, cause: core::num::ParseIntError| {
+            use core::num::IntErrorKind;
+            let kind = if matches!(cause.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
+                ErrorKind::BudgetExceeded
+            } else {
+                ErrorKind::Malformed
+            };
+            err(at, kind)
+        };
+        let entry_count: i32 = ec_str.parse().map_err(|e| bad_count(pos, e))?;
+        let subtree_count: u32 = sc_str.parse().map_err(|e| bad_count(pos + ec_str.len() + 1, e))?;
+        if entry_count < -1 || entry_count > count
+            || (nodes.is_empty() && entry_count >= 0 && entry_count != count)
+        {
+            return Err(err(pos, ErrorKind::Malformed));
+        }
+        pos += counts.len() + 1;
+
+        let oid = if entry_count >= 0 {
+            let o = Oid(bytes.get(pos..end).and_then(crate::read_array)
+                .ok_or_else(|| err(pos, ErrorKind::Malformed))?);
             pos += 20;
             Some(o)
         } else {
             None
         };
 
-        let my_idx = nodes.len() as u32;
         nodes.push(CacheTreeNode {
             name_start,
             name_len,
@@ -646,17 +695,19 @@ fn parse_cache_tree<'a>(
         // Attach to parent if stack is non-empty.
         if let Some((parent_idx, rem, last_child)) = stack.last_mut() {
             if *last_child == u32::MAX {
-                nodes[*parent_idx as usize].first_child = my_idx;
+                nodes.get_mut(crate::index32(*parent_idx)).ok_or_else(|| err(pos, ErrorKind::Malformed))?
+                    .first_child = my_idx;
             } else {
-                nodes[*last_child as usize].next_sibling = my_idx;
+                nodes.get_mut(crate::index32(*last_child)).ok_or_else(|| err(pos, ErrorKind::Malformed))?
+                    .next_sibling = my_idx;
             }
             *last_child = my_idx;
             *rem -= 1;
         }
 
         if subtree_count > 0 {
-            if stack.len() >= usize::from(limits.most_dir_depth) {
-                return Err(err(pos, ErrorKind::DepthExceeded { most: limits.most_dir_depth }));
+            if stack.len() >= usize::from(depth) {
+                return Err(err(pos, ErrorKind::DepthExceeded { most: depth }));
             }
             stack.push((my_idx, subtree_count, u32::MAX));
         } else {
@@ -670,7 +721,7 @@ fn parse_cache_tree<'a>(
         }
     }
 
-    if !stack.is_empty() {
+    if nodes.is_empty() || !stack.is_empty() {
         return Err(err(end, ErrorKind::Malformed));
     }
 

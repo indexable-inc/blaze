@@ -18,6 +18,20 @@ impl PathVisitor {
 }
 
 impl<'ast> MetaVisitor<'ast> for PathVisitor {
+    fn visit_meta_list(
+        &mut self,
+        meta_item: &'ast ast::MetaItem,
+        list: &'ast [ast::MetaItemInner],
+    ) {
+        // Only cfg_attr introduces nested attributes. Its first argument is a
+        // predicate, and path keys in unrelated metadata never declare modules.
+        if meta_item.has_name(sym::cfg_attr) {
+            for attr in list.iter().skip(1) {
+                self.visit_meta_item_inner(attr);
+            }
+        }
+    }
+
     fn visit_meta_name_value(
         &mut self,
         meta_item: &'ast ast::MetaItem,

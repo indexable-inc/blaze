@@ -7,7 +7,7 @@
 //! The file is one deterministic-CBOR map, kind to models. It is written beside (`models.cbor.tmp`), synced, renamed
 //! over, and the directory synced, so a crash leaves the old list or the new one. A file that does not decode is
 //! renamed aside (`models.cbor.corrupt-<ms>`) and named on stderr, never read as empty in place.
-use crate::err::{Context, Result, bail, ensure, err};
+use crate::err::{Context, Error, Result};
 use crate::proto::{self, H, List, ModelChoice, Str};
 use crate::sync::Mutex;
 use blaze_data::ToValue;
@@ -67,7 +67,7 @@ impl Cache {
     /// # Errors
     /// The file's IO (the list is still kept in memory), naming the path.
     pub fn learn(&mut self, kind: &str, models: &[ModelChoice]) -> Result<bool> {
-        if kind.is_empty() || models.is_empty() || self.by_kind.get(kind).is_some_and(|m| same(m, models)) {
+        if kind.is_empty() || models.is_empty() || self.by_kind.get(kind).is_some_and(|m| same(m.as_slice(), models)) {
             return Ok(false);
         }
         Arc::make_mut(&mut self.by_kind).insert(proto::text(kind, self.a), List::from_slice_in(models, self.a));
@@ -99,13 +99,13 @@ fn encode(m: &ByKind, a: H) -> proto::Bytes {
 /// # Errors
 /// Bytes that are not deterministic CBOR, not a map, or a kind whose list is not a list of models (naming the kind).
 fn decode(bytes: &[u8], a: H) -> Result<ByKind> {
-    let v = harness_proto::cbor::read(bytes, a).map_err(|e| err!("not deterministic CBOR: {e}"))?;
-    let Some(m) = v.as_map() else { bail!("not a map of agent kind to its models") };
+    let v = harness_proto::cbor::read(bytes, a).map_err(|e| Error::msg(format!("not deterministic CBOR: {e}")))?;
+    let Some(m) = v.as_map() else { return Err(Error::msg("not a map of agent kind to its models")) };
     let mut out = ByKind::new_in(a);
     for (kind, list) in m.iter() {
         let models = blaze_data::Cursor::root(list, a)
             .get::<List<ModelChoice>>()
-            .map_err(|e| err!("{kind}'s models: {e}"))?;
+            .map_err(|e| Error::msg(format!("{kind}'s models: {e}")))?;
         out.insert(proto::text(kind, a), models);
     }
     Ok(out)
@@ -127,18 +127,18 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// The daemon's cache, at `$HARNESS_HOME/models.cbor`, restored by [`restore`] as the daemon starts.
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
-/// The daemon's cache.
-///
-/// # Panics
-/// Before [`restore`]: a daemon that reads the models before its start restored them is a bug, named here.
-fn cache() -> &'static Mutex<Cache> {
-    CACHE.get().expect("harness: the models cache was read before the daemon's start restored it (chat::models::restore)")
+/// An access before daemon startup restores the same file once, using the process heap.
+fn cache(a: Option<H>) -> &'static Mutex<Cache> {
+    CACHE.get_or_init(|| {
+        let a = a.unwrap_or_else(|| blaze_own::Heap::process().shared());
+        Mutex::new(Cache::restore(crate::paths::home().join(FILE), a))
+    })
 }
 
 /// Restore the daemon's cache now, its lists held in `a` (at start, so a corrupt file is reported then). A second call
 /// keeps the first cache.
 pub fn restore(a: H) {
-    let c = CACHE.get_or_init(|| Mutex::new(Cache::restore(crate::paths::home().join(FILE), a)));
+    let c = cache(Some(a));
     let n = c.lock().snapshot().len();
     if n > 0 {
         eprintln!("models cache: {n} agent kind(s) listed before");
@@ -154,29 +154,34 @@ pub fn restore(a: H) {
 pub fn check(kind: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
     let all = snapshot();
     let Some(list) = all.get(kind) else {
-        ensure!(effort.is_none(), "{kind} has listed no models, so effort {effort:?} is not known to be one it takes");
+        if effort.is_some() {
+            return Err(Error::msg(format!("{kind} has listed no models, so effort {effort:?} is not known to be one it takes")));
+        }
         return Ok(());
     };
     let ids = || list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ");
     let entry = match model {
-        Some(m) => Some(list.iter().find(|c| c.is(m)).ok_or_else(|| err!("{kind} does not offer model {m:?} (it lists {})", ids()))?),
+        Some(m) => Some(list.iter().find(|c| c.is(m)).ok_or_else(|| Error::msg(format!("{kind} does not offer model {m:?} (it lists {})", ids())))?),
         None => None,
     };
     if let Some(e) = effort {
-        let Some(c) = entry else { bail!("effort {e:?} for {kind} names no model, so it is not known to take it") };
-        ensure!(c.efforts.iter().any(|x| x == e), "{kind}'s {} takes efforts {:?}, not {e:?}", c.id, c.efforts);
+        let Some(c) = entry else { return Err(Error::msg(format!("effort {e:?} for {kind} names no model, so it is not known to take it"))) };
+        if !c.efforts.iter().any(|x| x == e) {
+            return Err(Error::msg(format!("{kind}'s {} takes efforts {:?}, not {e:?}", c.id, c.efforts)));
+        }
     }
     Ok(())
 }
 
 /// Every kind's list, as the daemon keeps it.
 pub fn snapshot() -> Arc<ByKind> {
-    cache().lock().snapshot()
+    cache(None).lock().snapshot()
 }
 
 /// Kind `kind`'s agent listed `models` (a `models` event it wrote): kept, and `list` clients told when it changed.
 pub fn learned(kind: &str, models: &[ModelChoice]) {
-    match cache().lock().learn(kind, models) {
+    let learned = cache(None).lock().learn(kind, models);
+    match learned {
         Ok(true) => crate::daemon::changed(),
         Ok(false) => {}
         Err(e) => eprintln!("models cache: keeping {kind}'s models: {e:#}"),
@@ -192,11 +197,11 @@ mod tests {
         blaze_own::testing::heap().shared()
     }
 
-    fn dir(name: &str) -> PathBuf {
+    fn dir(name: &str) -> Result<PathBuf> {
         let d = std::env::temp_dir().join(format!("harness-models-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        std::fs::create_dir_all(&d)?;
+        Ok(d)
     }
 
     fn choice(id: &str, model: &str, name: &str, efforts: &[&str], effort: Option<&str>) -> ModelChoice {
@@ -218,40 +223,44 @@ mod tests {
     /// persisted-state-round-trips: what a daemon learned, a fresh daemon restores equal, and its file is byte for byte
     /// the encoding a fresh cache of the same lists writes; learning the same list again writes nothing new.
     #[test]
-    fn the_models_cache_round_trips() {
-        let d = dir("roundtrip");
+    fn the_models_cache_round_trips() -> Result<()> {
+        let d = dir("roundtrip")?;
         let path = d.join(FILE);
         let mut c = Cache::restore(path.clone(), h());
         assert!(c.snapshot().is_empty(), "no file: nothing listed");
-        assert!(c.learn("claude", &opus()).unwrap());
-        assert!(c.learn("codex", &[choice("gpt-5.6", "", "", &[], Some("medium"))]).unwrap());
-        assert!(!c.learn("claude", &opus()).unwrap(), "the same list again is no change");
+        assert!(c.learn("claude", &opus())?);
+        assert!(c.learn("codex", &[choice("gpt-5.6", "", "", &[], Some("medium"))])?);
+        assert!(!c.learn("claude", &opus())?, "the same list again is no change");
         let back = Cache::restore(path.clone(), h());
         let (kept, restored) = (c.snapshot(), back.snapshot());
         assert_eq!(restored.len(), kept.len());
-        assert!(kept.iter().all(|(k, l)| restored.get(k.as_str()).is_some_and(|r| same(r, l))), "restored equal");
-        let bytes = std::fs::read(&path).unwrap();
+        assert!(kept.iter().all(|(k, l)| restored.get(k.as_str()).is_some_and(|r| same(r.as_slice(), l.as_slice()))), "restored equal");
+        let bytes = std::fs::read(&path)?;
         assert_eq!(bytes, encode(&restored, h()).as_slice(), "the file is the restored lists' encoding");
         let fresh = d.join("fresh.cbor");
         let mut f = Cache::restore(fresh.clone(), h());
-        f.learn("codex", &restored["codex"]).unwrap();
-        f.learn("claude", &restored["claude"]).unwrap();
-        assert_eq!(std::fs::read(&fresh).unwrap(), bytes, "a fresh cache of the same lists writes the same bytes");
+        f.learn("codex", restored.get("codex").ok_or_else(|| Error::msg("missing codex"))?.as_slice())?;
+        f.learn("claude", restored.get("claude").ok_or_else(|| Error::msg("missing claude"))?.as_slice())?;
+        assert_eq!(std::fs::read(&fresh)?, bytes, "a fresh cache of the same lists writes the same bytes");
         assert!(!d.join("models.cbor.tmp").exists(), "no temp file left");
+        Ok(())
     }
 
     /// A file that does not decode is moved aside, never read as empty in its place: the next write does not lose it.
     #[test]
-    fn a_corrupt_models_cache_is_moved_aside() {
-        let d = dir("corrupt");
+    fn a_corrupt_models_cache_is_moved_aside() -> Result<()> {
+        let d = dir("corrupt")?;
         let path = d.join(FILE);
-        std::fs::write(&path, b"\xff not cbor").unwrap();
+        std::fs::write(&path, b"\xff not cbor")?;
         let mut c = Cache::restore(path.clone(), h());
         assert!(c.snapshot().is_empty());
         assert!(!path.exists(), "moved aside");
-        let aside: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let aside: Vec<_> = std::fs::read_dir(&d)?
+            .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
         assert!(aside.iter().any(|n| n.starts_with("models.cbor.corrupt-")), "kept as {aside:?}");
-        c.learn("claude", &opus()).unwrap();
-        assert!(Cache::restore(path, h()).snapshot().get("claude").is_some_and(|l| same(l, &opus())));
+        c.learn("claude", &opus())?;
+        assert!(Cache::restore(path, h()).snapshot().get("claude").is_some_and(|l| same(l.as_slice(), &opus())));
+        Ok(())
     }
 }

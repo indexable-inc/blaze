@@ -7,11 +7,12 @@
 //!
 //! 1. **Edition-gated closed effects**: under [`BlazeEdition::Blaze2027`]
 //!    (`closed_effects_by_default() == true`), every effect performed by a body must be declared
-//!    in its `expect(..)` signature; under [`BlazeEdition::Blaze2026_11`] or plain Rust editions
+//!    in its `/ { ... }` row. Runtime capabilities belong in `using`.
+//!    Under [`BlazeEdition::Blaze2026_11`] or plain Rust editions
 //!    (`None`), unmarked host bodies remain open.
 //! 2. **GPU/compute device eligibility**: inside a device body (`device_mode: Some(mode)`),
 //!    verifies effects via [`check_device_eligible`] and mints a sealed [`DeviceProof`] token
-//!    (Rule 74), rejecting host-only effects (`alloc`, `block`, `diverge`, `state`, `suspend`,
+//!    (Rule 74), rejecting host-only effects (`block`, `diverge`, `state`, `suspend`,
 //!    and `panic` in [`DeviceMode::StrictNoPanic`]).
 //! 3. **Lexical `with numeric(...)` scope stack**: tracks active [`NumericContract`] scopes up
 //!    to [`MAX_NUMERIC_SCOPE_DEPTH`] (`32`) starting at [`NumericContract::STRICT`], verifies
@@ -42,14 +43,13 @@ use crate::rules::uniformity::Uniformity;
 /// `MAX_NUMERIC_SCOPE_DEPTH - 1` nested `with numeric(...)` blocks may be active at once.
 pub const MAX_NUMERIC_SCOPE_DEPTH: u8 = 32;
 
-const MAX_NUMERIC_STACK: usize = MAX_NUMERIC_SCOPE_DEPTH as usize;
+const MAX_NUMERIC_STACK: usize = blaze_own::blaze_int::Cast::<u8, usize>::widen(MAX_NUMERIC_SCOPE_DEPTH) - 1;
 
 /// Typed diagnostic emitted by [`ComputeContractChecker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeContractDiag {
     /// Under [`BlazeEdition::Blaze2027`] (`closed_effects_by_default`), the body performed
-    /// effects (`alloc`, `panic`, `block`, `diverge`, `state`, `suspend`, `convergent`) not
-    /// listed in its `expect(..)` declaration.
+    /// intrinsic effects missing from its declared `/ { ... }` row.
     UndeclaredEffectInBlaze2027 { missing: EffectSet },
     /// A GPU/compute device body performed effects forbidden under its [`DeviceMode`].
     DeviceIneligible(DeviceIneligibleReason),
@@ -74,7 +74,7 @@ impl fmt::Display for ComputeContractDiag {
             ComputeContractDiag::UndeclaredEffectInBlaze2027 { missing } => {
                 write!(
                     f,
-                    "undeclared effects '{missing}' in `blaze-2027` closed-effect body: declare them in `expect(..)`"
+                    "undeclared effects in `blaze-2027` closed-effect body: add {missing} to the signature"
                 )
             }
             ComputeContractDiag::DeviceIneligible(reason) => fmt::Display::fmt(&reason, f),
@@ -113,13 +113,14 @@ pub struct ComputeContractChecker {
     closed_effects_default: bool,
     declared_effects: EffectSet,
     device_mode: Option<DeviceMode>,
+    current_numeric: NumericContract,
     numeric_stack: [NumericContract; MAX_NUMERIC_STACK],
     numeric_depth: u8,
     ctrl_uniformity: Uniformity,
 }
 
 impl ComputeContractChecker {
-    /// Creates a checker configured for `edition`, `declared_effects` (`expect(..)`), and
+    /// Creates a checker configured for `edition`, `declared_effects` (`/ { ... }`), and
     /// optional GPU `device_mode`.
     ///
     /// Starts with a single root [`NumericContract::STRICT`] scope (`numeric_depth == 1`) and
@@ -139,6 +140,7 @@ impl ComputeContractChecker {
             closed_effects_default,
             declared_effects,
             device_mode,
+            current_numeric: NumericContract::STRICT,
             numeric_stack: [NumericContract::STRICT; MAX_NUMERIC_STACK],
             numeric_depth: 1,
             ctrl_uniformity: Uniformity::Uniform,
@@ -157,7 +159,7 @@ impl ComputeContractChecker {
         self.closed_effects_default
     }
 
-    /// Declared `expect(..)` effects on the function signature.
+    /// Declared intrinsic effects on the function signature.
     #[inline]
     pub const fn declared_effects(&self) -> EffectSet {
         self.declared_effects
@@ -198,11 +200,7 @@ impl ComputeContractChecker {
     /// Active [`NumericContract`] at the top of the lexical scope stack.
     #[inline]
     pub const fn current_numeric(&self) -> NumericContract {
-        if self.numeric_depth == 0 {
-            NumericContract::STRICT
-        } else {
-            self.numeric_stack[(self.numeric_depth - 1) as usize]
-        }
+        self.current_numeric
     }
 
     /// Enters a nested lexical `with numeric(inner)` scope.
@@ -214,12 +212,12 @@ impl ComputeContractChecker {
         &mut self,
         inner: NumericContract,
     ) -> Result<(), ComputeContractDiag> {
-        if self.numeric_depth >= MAX_NUMERIC_SCOPE_DEPTH {
-            return Err(ComputeContractDiag::NumericStackOverflow {
+        let slot = self.numeric_depth.checked_sub(1)
+            .and_then(|idx| self.numeric_stack.get_mut(usize::from(idx)))
+            .ok_or(ComputeContractDiag::NumericStackOverflow {
                 max_depth: MAX_NUMERIC_SCOPE_DEPTH,
-            });
-        }
-        self.numeric_stack[self.numeric_depth as usize] = inner;
+            })?;
+        *slot = core::mem::replace(&mut self.current_numeric, inner);
         self.numeric_depth += 1;
         Ok(())
     }
@@ -229,14 +227,11 @@ impl ComputeContractChecker {
     /// Returns `None` when already at the root [`NumericContract::STRICT`] frame (depth `1`).
     #[inline]
     pub fn pop_numeric_scope(&mut self) -> Option<NumericContract> {
-        if self.numeric_depth <= 1 {
-            return None;
-        }
+        let idx = usize::from(self.numeric_depth.checked_sub(2)?);
+        let slot = self.numeric_stack.get_mut(idx)?;
+        let parent = core::mem::replace(slot, NumericContract::STRICT);
         self.numeric_depth -= 1;
-        let idx = self.numeric_depth as usize;
-        let popped = self.numeric_stack[idx];
-        self.numeric_stack[idx] = NumericContract::STRICT;
-        Some(popped)
+        Some(core::mem::replace(&mut self.current_numeric, parent))
     }
 
     /// Verifies the body's observed `actual` [`EffectSet`] against both GPU device eligibility
@@ -337,30 +332,26 @@ mod tests {
 
     fn fmt_diag(diag: ComputeContractDiag) -> FixedString<256> {
         let mut out = FixedString::new();
-        write!(&mut out, "{diag}").expect("diagnostic fits in FixedString<256>");
+        assert_eq!(write!(&mut out, "{diag}"), Ok(()));
         out
     }
 
     #[test]
     fn blaze_2027_enforces_closed_effects_by_default_while_2026_11_stays_open() {
-        // Blaze2027 with `declared = PURE` rejects undeclared `ALLOC`, `PANIC`, `BLOCK`, `DIVERGE`.
+        // Blaze2027 with `declared = PURE` rejects undeclared intrinsic effects.
         let strict_2027 =
             ComputeContractChecker::for_edition(Some(BlazeEdition::Blaze2027), EffectSet::PURE, None);
         assert_eq!(strict_2027.edition(), Some(BlazeEdition::Blaze2027));
         assert!(strict_2027.closed_effects_by_default());
         assert_eq!(strict_2027.check_body_effects(EffectSet::PURE), Ok(None));
 
-        let alloc_err = strict_2027.check_body_effects(EffectSet::ALLOC).unwrap_err();
-        assert_eq!(
-            alloc_err,
-            ComputeContractDiag::UndeclaredEffectInBlaze2027 { missing: EffectSet::ALLOC }
-        );
-        assert!(fmt_diag(alloc_err).as_str().contains("expect(alloc)"));
+        let state_err = ComputeContractDiag::UndeclaredEffectInBlaze2027 { missing: EffectSet::STATE };
+        assert_eq!(strict_2027.check_body_effects(EffectSet::STATE), Err(state_err));
+        assert!(fmt_diag(state_err).as_str().contains("/ {state}"));
 
-        let panic_err = strict_2027.check_body_effects(EffectSet::PANIC).unwrap_err();
         assert_eq!(
-            panic_err,
-            ComputeContractDiag::UndeclaredEffectInBlaze2027 { missing: EffectSet::PANIC }
+            strict_2027.check_body_effects(EffectSet::PANIC),
+            Err(ComputeContractDiag::UndeclaredEffectInBlaze2027 { missing: EffectSet::PANIC })
         );
 
         let block_diverge = EffectSet::BLOCK.union(EffectSet::DIVERGE);
@@ -369,16 +360,16 @@ mod tests {
             Err(ComputeContractDiag::UndeclaredEffectInBlaze2027 { missing: block_diverge })
         );
 
-        // Declaring `expect(alloc)` in Blaze2027 accepts `ALLOC` and `PURE`, rejects extra `PANIC`.
-        let alloc_2027 = ComputeContractChecker::for_edition(
+        // Declaring `/ {state}` accepts a subset and rejects extra `panic`.
+        let state_2027 = ComputeContractChecker::for_edition(
             Some(BlazeEdition::Blaze2027),
-            EffectSet::ALLOC,
+            EffectSet::STATE,
             None,
         );
-        assert_eq!(alloc_2027.check_body_effects(EffectSet::PURE), Ok(None));
-        assert_eq!(alloc_2027.check_body_effects(EffectSet::ALLOC), Ok(None));
+        assert_eq!(state_2027.check_body_effects(EffectSet::PURE), Ok(None));
+        assert_eq!(state_2027.check_body_effects(EffectSet::STATE), Ok(None));
         assert_eq!(
-            alloc_2027.check_body_effects(EffectSet::ALLOC.union(EffectSet::PANIC)),
+            state_2027.check_body_effects(EffectSet::STATE.union(EffectSet::PANIC)),
             Err(ComputeContractDiag::UndeclaredEffectInBlaze2027 { missing: EffectSet::PANIC })
         );
 
@@ -387,9 +378,9 @@ mod tests {
             let open = ComputeContractChecker::for_edition(open_edition, EffectSet::PURE, None);
             assert!(!open.closed_effects_by_default());
             assert_eq!(open.check_body_effects(EffectSet::PURE), Ok(None));
-            assert_eq!(open.check_body_effects(EffectSet::ALLOC), Ok(None));
+            assert_eq!(open.check_body_effects(EffectSet::STATE), Ok(None));
             assert_eq!(open.check_body_effects(EffectSet::PANIC), Ok(None));
-            assert_eq!(open.check_body_effects(EffectSet::HOST_ALL), Ok(None));
+            assert_eq!(open.check_body_effects(EffectSet::INTRINSIC_HOST_ALL), Ok(None));
         }
     }
 
@@ -452,9 +443,8 @@ mod tests {
         assert_eq!(reason.forbidden(), EffectSet::PANIC);
         assert!(reason.is_panic_only_in_strict());
 
-        // `ALLOC`, `BLOCK`, `DIVERGE`, `STATE`, and `SUSPEND` are rejected in both device modes.
+        // Both device modes reject these host effects even when declared.
         for forbidden in [
-            EffectSet::ALLOC,
             EffectSet::BLOCK,
             EffectSet::DIVERGE,
             EffectSet::STATE,

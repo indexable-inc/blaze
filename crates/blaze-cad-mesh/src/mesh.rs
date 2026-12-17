@@ -1,16 +1,18 @@
 //! The mesh in columns: one vector per attribute, vertex columns all as long as `positions`
 //! (the optional ones empty when absent), triangle columns all as long as `triangles`. A
 //! [`MeshView`] is the borrowed form every algorithm reads; making one checks the shape (lengths,
-//! indices in range, creases sorted), so no algorithm indexes out of range and none checks again.
+//! finite attributes, indices in range, creases sorted), so algorithms can rely on those invariants.
 //! Whether the surface is closed, manifold and oriented is the verifier's ([`crate::check()`]).
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec, replace_linear};
 
+use crate::check::{CheckOpts, Defect, Proof, check};
 use crate::geom::P3;
 use crate::ids::{VertexPair, MaterialRole, PartId, TriId, VertexId};
-use crate::vecs::{copied, push};
+use crate::item;
+use crate::vecs::append;
 
 /// A column, as an error names it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +31,8 @@ pub enum Column {
 /// A mesh whose columns do not fit together.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShapeError {
+    /// NaN or infinity in a vertex attribute.
+    NonFinite { column: Column, vertex: VertexId, component: usize },
     /// More entries than a 32-bit id names (`u32::MAX / 3` triangles, so every corner has one).
     TooMany { column: Column, len: usize, most: usize },
     /// A column whose length is not the one its kind needs (`want`; an optional vertex column
@@ -93,6 +97,10 @@ impl<'a> MeshView<'a> {
         need(Column::Colours, columns.colours.len(), n, true)?;
         need(Column::Parts, columns.parts.len(), t, false)?;
         need(Column::Roles, columns.roles.len(), t, false)?;
+        finite(Column::Positions, columns.positions)?;
+        finite(Column::Normals, columns.normals)?;
+        finite(Column::Tangents, columns.tangents)?;
+        finite(Column::Uvs, columns.uvs)?;
         let vertices = crate::vecs::len32(n);
         for (i, tri) in columns.triangles.iter().enumerate() {
             for (corner, &index) in tri.iter().enumerate() {
@@ -183,70 +191,216 @@ impl<'a> MeshView<'a> {
         crate::vecs::len32(self.columns.triangles.len())
     }
 
-    /// Triangle `t`'s corners.
+    /// Resolve an external triangle id against this mesh.
+    #[inline]
+    pub fn get_tri(&self, t: TriId) -> Option<[VertexId; 3]> {
+        let &tri = self.columns.triangles.get(t.index())?;
+        Some(tri.map(VertexId))
+    }
+
+    /// Triangle `t`'s corners, or three zero ids if out of range. Use [`Self::get_tri`]
+    /// for ids not known to come from this mesh.
     #[inline]
     pub fn tri(&self, t: TriId) -> [VertexId; 3] {
-        let tri = self.columns.triangles[t.index()];
-        [VertexId(tri[0]), VertexId(tri[1]), VertexId(tri[2])]
+        self.get_tri(t).unwrap_or([VertexId(0); 3])
     }
 
-    /// Triangle `t`'s corner positions.
+    /// Resolve an external triangle id to positions. The view already checked all
+    /// three stored indices at construction.
+    #[inline]
+    pub fn get_corners(&self, t: TriId) -> Option<[P3; 3]> {
+        let [a, b, c] = self.get_tri(t)?;
+        Some([self.get_position(a)?, self.get_position(b)?, self.get_position(c)?])
+    }
+
+    /// Visit only stored triangles, whose indices were checked against these positions by `new`.
+    #[inline]
+    pub(crate) fn iter_corners(&self) -> impl Iterator<Item = [P3; 3]> + 'a {
+        let view = *self;
+        self.columns.triangles.iter().map(move |&tri| tri.map(|v| view.position(VertexId(v))))
+    }
+
+    /// Triangle `t`'s corner positions, or three origins if out of range. Use
+    /// [`Self::get_corners`] for untrusted ids.
     #[inline]
     pub fn corners(&self, t: TriId) -> [P3; 3] {
-        let tri = self.columns.triangles[t.index()];
-        let p = self.columns.positions;
-        [p[crate::vecs::at(tri[0])], p[crate::vecs::at(tri[1])], p[crate::vecs::at(tri[2])]]
+        self.get_corners(t).unwrap_or([[0.0; 3]; 3])
     }
 
+    /// Resolve an external vertex id against this mesh.
+    #[inline]
+    pub fn get_position(&self, v: VertexId) -> Option<P3> {
+        self.columns.positions.get(v.index()).copied()
+    }
+
+    /// Returns the origin for an out-of-range id. Use [`Self::get_position`] for untrusted ids.
     #[inline]
     pub fn position(&self, v: VertexId) -> P3 {
-        self.columns.positions[v.index()]
+        self.get_position(v).unwrap_or([0.0; 3])
     }
+}
+
+fn finite<const N: usize>(column: Column, rows: &[[f32; N]]) -> Result<(), ShapeError> {
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(component) = row.iter().position(|x| !x.is_finite()) {
+            return Err(ShapeError::NonFinite { column, vertex: VertexId(crate::vecs::len32(i)), component });
+        }
+    }
+    Ok(())
+}
+
+/// A column on loan. A decoder can grow it but cannot replace its allocation.
+pub struct MeshColumnMut<'a, T> {
+    data: &'a mut Vec<T>,
+    alloc: Alloc<'a>,
+}
+
+impl<T> MeshColumnMut<'_, T> {
+    pub fn as_slice(&self) -> &[T] {
+        self.data.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.data.as_mut_slice()
+    }
+}
+
+impl<T: Copy> MeshColumnMut<'_, T> {
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.data.try_reserve(additional) }
+    }
+
+    pub fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
+        append(self.alloc, self.data, value)
+    }
+}
+
+/// Independent mutable column borrows for streaming mesh decoders.
+pub struct MeshColumnsMut<'a> {
+    pub positions: MeshColumnMut<'a, P3>,
+    pub normals: MeshColumnMut<'a, P3>,
+    pub tangents: MeshColumnMut<'a, [f32; 4]>,
+    pub uvs: MeshColumnMut<'a, [f32; 2]>,
+    pub colours: MeshColumnMut<'a, [u8; 4]>,
+    pub triangles: MeshColumnMut<'a, [u32; 3]>,
+    pub parts: MeshColumnMut<'a, PartId>,
+    pub roles: MeshColumnMut<'a, MaterialRole>,
+    pub creases: MeshColumnMut<'a, VertexPair>,
 }
 
 /// A mesh's columns, owned, as [`Mesh::new`] takes them and [`Mesh::into_vecs`] gives them back.
 #[derive(Debug)]
 pub struct MeshVecs<'m> {
-    pub positions: Vec<P3, Alloc<'m>>,
-    pub normals: Vec<P3, Alloc<'m>>,
-    pub tangents: Vec<[f32; 4], Alloc<'m>>,
-    pub uvs: Vec<[f32; 2], Alloc<'m>>,
-    pub colours: Vec<[u8; 4], Alloc<'m>>,
-    pub triangles: Vec<[u32; 3], Alloc<'m>>,
-    pub parts: Vec<PartId, Alloc<'m>>,
-    pub roles: Vec<MaterialRole, Alloc<'m>>,
-    pub creases: Vec<VertexPair, Alloc<'m>>,
+    pub(crate) alloc: Alloc<'m>,
+    pub(crate) data: MeshBuffers,
 }
 
-/// Every column empty, in `alloc`.
-pub(crate) fn empty_vecs(alloc: Alloc<'_>) -> MeshVecs<'_> {
-    MeshVecs {
-        positions: Vec::new_in(alloc),
-        normals: Vec::new_in(alloc),
-        tangents: Vec::new_in(alloc),
-        uvs: Vec::new_in(alloc),
-        colours: Vec::new_in(alloc),
-        triangles: Vec::new_in(alloc),
-        parts: Vec::new_in(alloc),
-        roles: Vec::new_in(alloc),
-        creases: Vec::new_in(alloc),
+#[derive(Debug)]
+#[blaze::linear]
+pub(crate) struct MeshBuffers {
+    pub(crate) positions: Vec<P3>,
+    pub(crate) normals: Vec<P3>,
+    pub(crate) tangents: Vec<[f32; 4]>,
+    pub(crate) uvs: Vec<[f32; 2]>,
+    pub(crate) colours: Vec<[u8; 4]>,
+    pub(crate) triangles: Vec<[u32; 3]>,
+    pub(crate) parts: Vec<PartId>,
+    pub(crate) roles: Vec<MaterialRole>,
+    pub(crate) creases: Vec<VertexPair>,
+}
+
+impl DropWith<Alloc<'_>> for MeshBuffers {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.positions.drop_with(alloc);
+        self.normals.drop_with(alloc);
+        self.tangents.drop_with(alloc);
+        self.uvs.drop_with(alloc);
+        self.colours.drop_with(alloc);
+        self.triangles.drop_with(alloc);
+        self.parts.drop_with(alloc);
+        self.roles.drop_with(alloc);
+        self.creases.drop_with(alloc);
     }
 }
 
-impl MeshVecs<'_> {
+impl MeshBuffers {
+    fn empty() -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            uvs: Vec::new(),
+            colours: Vec::new(),
+            triangles: Vec::new(),
+            parts: Vec::new(),
+            roles: Vec::new(),
+            creases: Vec::new(),
+        }
+    }
+}
+
+impl Drop for MeshVecs<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.data, MeshBuffers::empty()).drop_with(self.alloc);
+    }
+}
+
+impl<'m> MeshVecs<'m> {
+    /// Guard all nine columns with one capability, including partial construction.
+    pub fn new(alloc: Alloc<'m>) -> Self {
+        Self { alloc, data: MeshBuffers::empty() }
+    }
+
+    /// Copy borrowed columns into a single guarded owner.
+    pub fn copy_from(c: Columns<'_>, alloc: Alloc<'m>) -> Result<Self, AllocFailure> {
+        let mut out = Self::new(alloc);
+        with alloc = alloc {
+            out.data.positions.try_extend_from_slice(c.positions)?;
+            out.data.normals.try_extend_from_slice(c.normals)?;
+            out.data.tangents.try_extend_from_slice(c.tangents)?;
+            out.data.uvs.try_extend_from_slice(c.uvs)?;
+            out.data.colours.try_extend_from_slice(c.colours)?;
+            out.data.triangles.try_extend_from_slice(c.triangles)?;
+            out.data.parts.try_extend_from_slice(c.parts)?;
+            out.data.roles.try_extend_from_slice(c.roles)?;
+            out.data.creases.try_extend_from_slice(c.creases)?;
+        }
+        Ok(out)
+    }
+
+    pub fn roles_mut(&mut self) -> &mut [MaterialRole] {
+        self.data.roles.as_mut_slice()
+    }
+
+    pub fn columns_mut(&mut self) -> MeshColumnsMut<'_> {
+        let alloc = self.alloc;
+        MeshColumnsMut {
+            positions: MeshColumnMut { data: &mut self.data.positions, alloc },
+            normals: MeshColumnMut { data: &mut self.data.normals, alloc },
+            tangents: MeshColumnMut { data: &mut self.data.tangents, alloc },
+            uvs: MeshColumnMut { data: &mut self.data.uvs, alloc },
+            colours: MeshColumnMut { data: &mut self.data.colours, alloc },
+            triangles: MeshColumnMut { data: &mut self.data.triangles, alloc },
+            parts: MeshColumnMut { data: &mut self.data.parts, alloc },
+            roles: MeshColumnMut { data: &mut self.data.roles, alloc },
+            creases: MeshColumnMut { data: &mut self.data.creases, alloc },
+        }
+    }
+
     /// Append one complete vertex when reordering or coalescing vertices.
     pub(crate) fn copy_vertex(&mut self, view: &MeshView<'_>, vertex: VertexId) -> Result<(), AllocFailure> {
         let i = vertex.index();
-        push(&mut self.positions, view.positions()[i])?;
-        push(&mut self.normals, view.normals()[i])?;
+        append(self.alloc, &mut self.data.positions, item(view.positions(), i)?)?;
+        append(self.alloc, &mut self.data.normals, item(view.normals(), i)?)?;
         if let Some(t) = view.tangents() {
-            push(&mut self.tangents, t[i])?;
+            append(self.alloc, &mut self.data.tangents, item(t, i)?)?;
         }
         if let Some(uv) = view.uvs() {
-            push(&mut self.uvs, uv[i])?;
+            append(self.alloc, &mut self.data.uvs, item(uv, i)?)?;
         }
         if let Some(c) = view.colours() {
-            push(&mut self.colours, c[i])?;
+            append(self.alloc, &mut self.data.colours, item(c, i)?)?;
         }
         Ok(())
     }
@@ -256,13 +410,26 @@ impl MeshVecs<'_> {
 #[derive(Debug)]
 pub struct Mesh<'m> {
     vecs: MeshVecs<'m>,
+    // A proof must travel with the immutable columns even when callers swap
+    // the public mesh fields of Meshed or Decimated.
+    proof: Option<Proof>,
 }
 
 impl<'m> Mesh<'m> {
     /// The columns as a mesh, or the first way they do not fit together.
     pub fn new(vecs: MeshVecs<'m>) -> Result<Mesh<'m>, ShapeError> {
         MeshView::new(columns_of(&vecs))?;
-        Ok(Mesh { vecs })
+        Ok(Mesh { vecs, proof: None })
+    }
+
+    pub(crate) fn check_and_bind(&mut self, opts: CheckOpts<'_>) -> Result<Proof, Defect> {
+        let proof = check(self.view(), opts)?.proof();
+        self.proof = Some(proof);
+        Ok(proof)
+    }
+
+    pub(crate) fn bound_proof(&self) -> Option<Proof> {
+        self.proof
     }
 
     #[inline]
@@ -277,37 +444,21 @@ impl<'m> Mesh<'m> {
 
     /// A copy in `alloc`.
     pub fn try_clone_in<'n>(&self, alloc: Alloc<'n>) -> Result<Mesh<'n>, AllocFailure> {
-        Ok(Mesh { vecs: vecs_of(&self.view(), alloc)? })
+        Ok(Mesh { vecs: MeshVecs::copy_from(self.view().columns(), alloc)?, proof: self.proof })
     }
-}
-
-/// A copy of `view`'s columns in `alloc`.
-pub(crate) fn vecs_of<'n>(view: &MeshView<'_>, alloc: Alloc<'n>) -> Result<MeshVecs<'n>, AllocFailure> {
-    let c = view.columns;
-    Ok(MeshVecs {
-        positions: copied(c.positions, alloc)?,
-        normals: copied(c.normals, alloc)?,
-        tangents: copied(c.tangents, alloc)?,
-        uvs: copied(c.uvs, alloc)?,
-        colours: copied(c.colours, alloc)?,
-        triangles: copied(c.triangles, alloc)?,
-        parts: copied(c.parts, alloc)?,
-        roles: copied(c.roles, alloc)?,
-        creases: copied(c.creases, alloc)?,
-    })
 }
 
 fn columns_of<'v>(v: &'v MeshVecs<'_>) -> Columns<'v> {
     Columns {
-        positions: &v.positions,
-        normals: &v.normals,
-        tangents: &v.tangents,
-        uvs: &v.uvs,
-        colours: &v.colours,
-        triangles: &v.triangles,
-        parts: &v.parts,
-        roles: &v.roles,
-        creases: &v.creases,
+        positions: &v.data.positions,
+        normals: &v.data.normals,
+        tangents: &v.data.tangents,
+        uvs: &v.data.uvs,
+        colours: &v.data.colours,
+        triangles: &v.data.triangles,
+        parts: &v.data.parts,
+        roles: &v.data.roles,
+        creases: &v.data.creases,
     }
 }
 

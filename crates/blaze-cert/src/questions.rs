@@ -65,12 +65,12 @@ impl<'a> Questions<'a> {
         let mut made = guard(CapVec::new(), alloc);
         for r in checked.reads() {
             if matches!(r.question, Question::ImplHeader(_) | Question::Adt(_)) {
-                made.0.push(r.question);
+                made.get_mut().push(r.question);
             }
         }
-        made.0.sort_unstable();
+        made.get_mut().sort_unstable();
         Self::from_reads(
-            solve_reads.iter().copied().filter(|r| made.0.binary_search(&r.question).is_err()),
+            solve_reads.iter().copied().filter(|r| made.as_slice().binary_search(&r.question).is_err()),
         )
     }
 
@@ -79,35 +79,35 @@ impl<'a> Questions<'a> {
     using alloc: Alloc<'a>
     {
         let mut reads = guard(CapVec::new(), alloc);
-        reads.0.extend_from_iter(recorded);
-        reads.0.sort_unstable();
-        let mut kept = 0;
-        for i in 0..reads.0.len() {
-            let read = reads.0[i];
-            if kept == 0 || reads.0[kept - 1] != read {
-                reads.0[kept] = read;
-                kept += 1;
+        // Ignore the iterator's size hint. Compact in batches so duplicates do
+        // not count against the limit or force a sort after every push.
+        for read in recorded {
+            reads.get_mut().push(read);
+            if reads.len() == idx(MAX_QUESTIONS * 2) {
+                Self::normalize(reads.get_mut())?;
             }
         }
-        reads.0.truncate(kept);
-        Self::check_sorted(reads.0.as_slice())?;
+        Self::normalize(reads.get_mut())?;
         Ok(Self { reads })
     }
 
-    fn check_sorted(reads: &[Read]) -> Result<(), StandError> {
+    fn normalize(reads: &mut CapVec<Read>) -> Result<(), StandError> {
+        reads.sort_unstable();
+        reads.dedup();
+        let reads = reads.as_slice();
         if reads.len() > idx(MAX_QUESTIONS) {
             return Err(StandError::TooMany { n: reads.len(), cap: MAX_QUESTIONS });
         }
-        for w in reads.windows(2) {
-            if w[0].question == w[1].question {
-                return Err(StandError::Conflict { question: w[0].question, a: w[0].digest, b: w[1].digest });
+        for (a, b) in reads.iter().zip(reads.iter().skip(1)) {
+            if a.question == b.question {
+                return Err(StandError::Conflict { question: a.question, a: a.digest, b: b.digest });
             }
         }
         Ok(())
     }
 
     pub fn reads(&self) -> &[Read] {
-        self.reads.0.as_slice()
+        self.reads.as_slice()
     }
 
     /// The first question (in sorted order) whose answer today has another digest, or `None`
@@ -115,9 +115,8 @@ impl<'a> Questions<'a> {
     pub fn moved<F: Facts>(&self, facts: &F) -> Result<Option<Question>, StandError> {
         let ask = Ask::new(facts);
         // One answer per question, so a scratch of one: the ask notes it, we read it back.
-        let mut buf = [Read { question: Question::IsLocal(blaze_solve::Def(0)), digest: 0 }];
         for r in self.reads() {
-            let mut log = One { got: &mut buf, set: false };
+            let mut log = One(None);
             let q = r.question;
             let asked = match q {
                 Question::TraitDef(d) => ask.trait_def(&mut log, d).map(drop),
@@ -139,8 +138,7 @@ impl<'a> Questions<'a> {
                 Err(Stop::Need(question)) => return Err(StandError::Need { question }),
                 Err(Stop::Error(error)) => return Err(StandError::Solve { question: q, error }),
             }
-            let set = log.set;
-            if !set || buf[0].question != q || buf[0].digest != r.digest {
+            if log.0 != Some(*r) {
                 return Ok(Some(q));
             }
         }
@@ -154,15 +152,11 @@ impl<'a> Questions<'a> {
 }
 
 /// A log that holds the one read an ask notes.
-struct One<'b> {
-    got: &'b mut [Read; 1],
-    set: bool,
-}
+struct One(Option<Read>);
 
-impl blaze_solve::facts::Log for One<'_> {
+impl blaze_solve::facts::Log for One {
     fn note(&mut self, r: Read) -> Result<(), blaze_solve::SolveError> {
-        self.got[0] = r;
-        self.set = true;
+        self.0 = Some(r);
         Ok(())
     }
 }

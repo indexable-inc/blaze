@@ -1,0 +1,259 @@
+{
+  "crate": "blaze-cert",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4020,
+  "fixed": [
+    {
+      "pr": 3870,
+      "lane": "H7A",
+      "severity": "P0",
+      "summary": "Seal all k-induction base LRAT certificates 0..k in coind_cegis and pcc",
+      "mechanism": "Emitted and checked base-case LRAT certificates across all steps 0..k in coind_cegis.rs and pcc.rs.",
+      "files": [
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/pcc.rs"
+      ]
+    },
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Harden Lean kernel, CIC/SMT lowering, BV-LRAT bounds, PCC digest checks, and opt_gate DAG scaling by construction",
+      "mechanism": "Hardened KernelEnv (canonical Decl::Quot/propext/Classical.choice/Quot.sound, inductive/ctor/recursor positivity, universe, large-elim, and FVar checks; checked de Bruijn/level arithmetic; memoized universe ops), cic_ir/cic_solver (never erasing nested Trap/Ub, mandatory well-formedness under source_ub, refusing unmodeled fixed-width/signed/bitnot/div0 ops), bv_lrat OOM/ID-gap caps, constant-time PCC digest checks, and O(N) memoized opt_gate DAG + checked KBO arithmetic.",
+      "files": [
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/pcc.rs"
+      ]
+    },
+    {
+      "pr": 3936,
+      "lane": "H78",
+      "severity": "P0",
+      "summary": "Close (blaze-cert, blaze-solve) auto-trait certificate divergence flagged by #3887 and tighten impl/closure checks",
+      "mechanism": "Aligned check.rs::by_auto and emit.rs::certain_rule 100% with blaze-solve::structural (#3887): enforced unary auto-trait arity, raw-pointer Send/Sync exclusion, &T: Send -> T: Sync constituent requirement (with missing Lang::Sync refusal), unconditional childless Auto emission/checking for *const/*mut/&/&mut/&out Unpin (preserving Builtin::Error), AdtFlags::IMMOVABLE Unpin refusal, exact unary PhantomData<T> ownership across auto traits including Unpin, extended coroutine args, closure Foreign(def) capture-witness sentinel rejection (both Auto and CopyClone), opaque self-bound disqualification and opaque_hidden reads, standalone ambient impl disqualification (negative, explicit, blanket, pattern-type, ignoring ImplFlags::SCOPED), and scoped-impl plus higher-ranked where-clause refusal on Impl and Normalize rows.",
+      "files": [
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/emit_tests.rs",
+        "crates/blaze-cert/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3976,
+      "lane": "H106",
+      "severity": "P0",
+      "summary": "Close tv.rs / cic_ir.rs signed MIN % -1 divergence against blaze-lir/src/arith.rs (#3934) and harden cross-crate crypto/trust seam",
+      "mechanism": "Aligned AirOp::SRem in tv.rs (concrete eval_binop and SMT-LIB2 emit_func_smt using divisor-zero-only trap guard, matching SMT-LIB2 bvsrem(INT_MIN, -1) == 0 across widths 1..=64) and signed CicBinOp::Rem in cic_ir.rs with blaze-lir/src/arith.rs (SDiv traps on b == 0 || (INT_MIN, -1); SRem traps only on b == 0 and evaluates MIN % -1 to 0). Fixed masked constant/dynamic shift width-reduction and 1-bit/multi-param edge sweeps in tv.rs, signed overshift sign-fill, narrow literal typing, signed MIN/-1 binary corner coverage, exact contract/parameter-fact word guards, and unbounded Nat u64-overflow falsifier tracking in cic_ir.rs and cic_solver.rs. Deduplicated type_borrow_cert::digests_equal_ct onto pcc::digests_equal_ct (black_box CT), added Sha512::finalize_and_clear with private clear() wired into Ed25519SigningKey plus black_box CT masks in blaze-security/src/signing.rs, and audited bv_lrat, blaze-blake3, blaze-sha256, blaze-sha1, blaze-rng, and remaining blaze-security modules clean.",
+      "files": [
+        "crates/blaze-cert/src/tv.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/type_borrow_cert.rs",
+        "crates/blaze-ed25519/src/lib.rs",
+        "crates/blaze-ed25519/src/sha512.rs",
+        "crates/blaze-security/src/signing.rs",
+        "crates/blaze-sha1/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4020,
+      "lane": "H143",
+      "severity": "P0",
+      "summary": "Close both #3974 (blaze-solve) FnPtr & object-replay follow-ups in blaze-cert and enforce #![forbid(unsafe_code)] + Miri/SIMD audit across all 7 cert/crypto crates",
+      "mechanism": "Aligned blaze-cert FnPtr equality/verification in check.rs with #3974 (binder counts, declared effects, FnPtrHeader, non-empty output, argument/output sorts, escaping bound-var refusal preserving existential ExTrait/ExProj scopes, scoped ReParam equality, and Pred::ForFields matching). Aligned object replay in check.rs, emit.rs, and derivation.rs with #3974 (exact trait & unary lang-item arity, complete existential lifetime prefixes, supertrait elaboration with 4096 Limit::Table parity on principal and auto-bound paths, cost.headers accounting, binder-depth-shifting projection substitution, type-only projection result sort checks, and transitive RegionEq::Exact witness merging). Added regression tests in tests.rs and emit_tests.rs. Verified #![forbid(unsafe_code)] across blaze-cert, blaze-security, blaze-ed25519, blaze-sha1, and blaze-rng; added target-dependent conditional #![cfg_attr(..., forbid(unsafe_code))] and Miri-grade SIMD/CPUID/AT_HWCAP/safety hardening in blaze-blake3 and blaze-sha256, plus secret-scrubbing tightening in blaze-security/src/signing.rs and blaze-ed25519/src/sha512.rs.",
+      "files": [
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/emit_tests.rs",
+        "crates/blaze-cert/src/tests.rs",
+        "crates/blaze-blake3/src/cpu.rs",
+        "crates/blaze-blake3/src/engine.rs",
+        "crates/blaze-blake3/src/lib.rs",
+        "crates/blaze-blake3/src/many.rs",
+        "crates/blaze-ed25519/src/sha512.rs",
+        "crates/blaze-security/src/signing.rs",
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P0",
+      "summary": "Eliminate reachable untrusted-input panics, finite-enum wildcards, and unnecessary lint suppressions across blaze-cert with fail-closed sentinel/depth enforcement",
+      "mechanism": "Audited all 25 source files and hardened 19 files: replaced unchecked indexing, slice splitting, arithmetic/narrowing casts, and production expect/unreachable! calls across lean_kernel, bv_lrat, coind_cegis, opt_gate, cic_ir, cic_solver, lean_auto, tv, derivation, check, emit, pcc, questions, backend_and_runtime_proofs, flow_soundness_proofs, lang_safety, and memory_and_array_proofs; ensured all sentinel IDs and depth/budget caps fail closed (including post-reduction Sort depth validation in lean_kernel::is_def_eq); eliminated finite-enum wildcards and removed clippy::too_many_arguments suppression in cic_prelude; added boundary step-ID regression tests in tests.rs.",
+      "files": [
+        "crates/blaze-cert/src/backend_and_runtime_proofs.rs",
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_prelude.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/flow_soundness_proofs.rs",
+        "crates/blaze-cert/src/lang_safety.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/memory_and_array_proofs.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/pcc.rs",
+        "crates/blaze-cert/src/questions.rs",
+        "crates/blaze-cert/src/tests.rs",
+        "crates/blaze-cert/src/tv.rs"
+      ]
+    },
+    {
+      "lane": "H223",
+      "severity": "P0",
+      "summary": "Deep proof-kernel soundness audit (universe/fuel/de Bruijn/certificate cycles) and Stage-0 split_at_checked cleanup",
+      "mechanism": "Hardened lean_kernel.rs (duplicate universe params, fuel-checked level/def-eq/substitution/FVar checks, binder lift overflow, constructor/recursor/literal/projection validation, atomic export rejection), check.rs (canonical rows, coinductive/projection cycles, exact recursive regions), derivation.rs (slot reuse/order, Auto payload), bv_lrat.rs, pcc.rs, coind_cegis.rs, cic_ir.rs, cic_solver.rs, cic_world.rs, opt_gate.rs, tv.rs, and type_borrow_cert.rs; replaced all split_at_checked calls and Stage-0 traps, and made finite-enum matches exhaustive.",
+      "files": [
+        "crates/blaze-cert/src/backend_and_runtime_proofs.rs",
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/cic_world.rs",
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/flow_soundness_proofs.rs",
+        "crates/blaze-cert/src/lang_safety.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/memory_and_array_proofs.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/pcc.rs",
+        "crates/blaze-cert/src/report.rs",
+        "crates/blaze-cert/src/tv.rs",
+        "crates/blaze-cert/src/type_borrow_cert.rs"
+      ]
+    },
+    {
+      "lane": "H248",
+      "severity": "P1",
+      "summary": "Close the #4020 projection replay follow-up after blaze-solve #4081",
+      "mechanism": "Shift Self and explicit witness arguments at the same binder depth as the replacement term. Match free slots only against the identical outer slot, preserve omitted lifetime prefixes and bound probe work per root. Keep shifting explicit arguments after a mismatch so a competing witness cannot hide overflow. Extended the in-source regression for shifted and captured arguments and late shift overflow.",
+      "files": [
+        "crates/blaze-cert/src/check.rs"
+      ]
+    },
+    {
+      "lane": "H304",
+      "severity": "P1",
+      "summary": "Check certificate indexing and bound initial allocation and expression traversal",
+      "mechanism": "Replaced 354 dynamic subscripts (337 element accesses and 17 slices). Capped initial Vec capacities (including CIC and CEGIS reservations at 1024 elements and the K-induction producer at K_INDUCTION_MAX_K), one string size estimate and one iterator reservation. Added an explicit depth budget to copy_reachable_node.",
+      "files": [
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/cic_world.rs",
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/pcc.rs",
+        "crates/blaze-cert/src/questions.rs",
+        "crates/blaze-cert/src/tv.rs",
+        "crates/blaze-cert/src/type_borrow_cert.rs"
+      ]
+    },
+    {
+      "lane": "H384",
+      "severity": "P1",
+      "summary": "Preserve certificate conversion failures and check walk depth directly",
+      "mechanism": "Retain integer parse kinds, UTF-8 errors and narrowing causes at seven sites. Check depth against u32::MAX before conversion to preserve SolveError::Limit(Limit::Walk).",
+      "files": [
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/lean_kernel.rs"
+      ]
+    },
+    {
+      "lane": "H430",
+      "severity": "P1",
+      "summary": "Remove proof_kind!, buffer deref implementations and test std imports",
+      "mechanism": "Implement ProofKind directly, use explicit Guarded accessors and switch fixtures to alloc and unwind guards. Horde static mode. No local compilation or tests ran.",
+      "files": [
+        "crates/blaze-cert/src/backend_and_runtime_proofs.rs",
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_prelude.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/cic_world.rs",
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/emit_tests.rs",
+        "crates/blaze-cert/src/flow_soundness_proofs.rs",
+        "crates/blaze-cert/src/guarded.rs",
+        "crates/blaze-cert/src/lang_safety.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/lib.rs",
+        "crates/blaze-cert/src/memory_and_array_proofs.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/pcc.rs",
+        "crates/blaze-cert/src/questions.rs",
+        "crates/blaze-cert/src/report.rs",
+        "crates/blaze-cert/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H470",
+      "severity": "P1",
+      "summary": "Compare both CertProofToken digests in full and clarify test fixture failures",
+      "mechanism": "No tests/ directory. Replaced 378 unwrap calls in six src test modules with contextual expectations. PCC, k-induction and type-borrow verification already use the black-boxed XOR/OR comparison. Reused it for both proof token digests, retaining all four count comparisons. Added first/last-byte, paired mutation and count regressions. Only public certificate data is held here, with no secret keys to redact or erase. Horde static mode. No local build or test ran.",
+      "files": [
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_prelude.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/type_borrow_cert.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] proof-carrying certificate checker/emitter, Lean kernel, and formal gate; clean after H7A (#3870), H46 (#3912), H78 (#3936), H106 (#3976), H143 (#4020), and H187."
+  },
+  "conclusions": [
+    "k-induction certificate verification checks every base step 0..k (#3870).",
+    "Lean kernel, CIC/SMT lowering, BV-LRAT caps, constant-time PCC digests, and O(N) opt_gate DAG checks are hardened by construction (#3912).",
+    "Auto-trait certificate emission and checking match blaze-solve #3887 with zero split-brain divergence across &T: Send <-> T: Sync, raw-pointer Send/Sync exclusions, unconditional pointer/ref Unpin, PhantomData, immovable ADTs, scoped impls, higher-ranked impl where-clauses, opaque bounds/hidden reads, and closure capture sentinels (#3936).",
+    "Arithmetic translation validation (tv.rs, cic_ir.rs, cic_solver.rs, bv_lrat.rs) matches blaze-lir/src/arith.rs on signed MIN / -1 -> Trap vs MIN % -1 -> Ok(0), boundary/dynamic shifts, signed overshift sign-fill, exact word contract lowering, and unbounded Nat overflow falsification; cross-crate crypto/trust seam across blaze-cert, blaze-security, blaze-ed25519, blaze-blake3, blaze-sha1, blaze-sha256, and blaze-rng is hardened by construction (#3976).",
+    "Both #3974 (blaze-solve) follow-ups (FnPtr binder counts/declared effects/escaping bound vars and object replay arity/existential lifetimes/supertraits/projections/exact witness merging) are closed in blaze-cert (#4020). Five crates forbid unsafe code unconditionally. blaze-blake3 and blaze-sha256 deny unsafe code by default. blaze-blake3 forbids it except on x86_64 (including Miri) and non-Miri Linux aarch64. blaze-sha256 forbids it under Miri or when neither hardware backend is enabled.",
+    "H187 static audit verified zero Stage-0 mblaze traps (no let-chains or + use<...>), zero bare #[allow(...)], zero finite-enum wildcards, and fail-closed untrusted-input panic-free handling across all 25 source files (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-3 hardening, cross-crate sync, and H187 panic-free sweep (#3912, #3936, #3976, #4020, H187).",
+    "H223 deep static soundness & adversarial review verified fail-closed Lean kernel/check/derivation/PCC/CIC/borrow-cert invariants and zero Stage-0 traps (no local compilation/tests run per Horde mandate).",
+    "#4081 corrected blaze-solve replacement under binders. H248 aligned certificate replay with its Self, argument and result shifts while retaining unique-witness refusal. The #4020 follow-up is closed.",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-own, blaze-solve, blaze-int and blaze-blake3). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Retained supported is_some_and. No compilation or tests run.",
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. tools/mblaze/src/resolve.c supports the nine is_some_and calls, two is_ok_and calls and seven unsigned_abs calls. All seven unsigned_abs calls are on signed integers in bv_lrat.rs. Unconditional forbid(unsafe_code) and digests_equal_ct are unchanged.",
+    "H277 blaze-solve supplies witness::Derivations choices and canon::Canon words. Emitter and Builder::finish write bcrt v1 for View::read and Checker::check. The 28-byte header holds magic, version and five counts. LE u32 goal, argument and nested ends and payload columns precede byte tags 0..7 (Impl, Env, Builtin, Auto, Object, AliasBound, Normalize, Coinductive), LE u32 goal, argument and nested words and LE u128 Def keys.",
+    "H277 blaze-borrow lowers to blaze-flow Flow. FlowSafetyWitness and FlowSafetyProof are separate in-memory types. Neither crate writes BZTC01. TypeBorrowCert::seal_for_body and verify_type_borrow_cert share the blaze.cert.type_borrow.v1 NUL-terminated BLAKE3 domain, magic, LE u16 version 1, name, body digest, regions, locals, steps (tags 1..9) and alias edges with LE u64 lengths. The convenience seal hashes the function name for the body field.",
+    "H277 blaze-lir cert_validate and semproof seal PccEnvelope through seal_bitvec_lrat or seal_coinductive_lrat. certified_opt serializes verified results. blaze-tool-prove seals BV and CIC and calls verify_any_pcc_wire. BLAZE-PCC-V1 v1 uses kind tags bitvec-lrat (1), coinductive-lrat (2) and cic-export (3) with CNF/LRAT, packed init/step or theorem/export payloads. coind_cegis seals KInductionEnvelope for BLAZE-KIND-V1 v1 with k ordered bases 0..k and one step.",
+    "H277 Both text formats match on version, kind or k, five effect bits, spec/impl/cert/envelope hex digests, byte-counted item and proof blocks and exact END trailers. BLAKE3 domains blaze.pcc.cert.v1, blaze.pcc.envelope.v1, blaze.kind.cert.v1 and blaze.kind.envelope.v1 end in NUL. Hash inputs use LE u32 versions/depths and LE u64 lengths. Verification checks digests, required effects and LRAT or Lean theorem replay. No digital signature or independent source-byte comparison is part of wire verification. No API or format drift found.",
+    "H304 static audit of all 23 production files found no remaining violations of the six safe-by-default rules. Public APIs, wire formats and constant-time digest comparisons are unchanged. No compilation or tests ran.",
+    "H350 static review found no production as casts. Certificate columns use blaze_own::cap::Vec. Builder and Checker now share RowEncoder logic. Each encoder reuses its own blaze_own::Vec because blaze_solve::canon::Canon::pred and term require that concrete output type. Structural unification only needs an empty local solver vector. Solver environment and read export APIs also require concrete vectors in fixtures. Higher-ranked teardown callbacks use typed coercions. The casts in format_rust are generated text. No compilation or tests ran.",
+    "H357 static review of 25 source files found no allow attributes, ignored results, production as casts or legacy containers. Improved LRAT and PCC diagnostics and proof limit handling. Kept 8 conversions to existing domain errors. Removed 2 macros and kept proof_kind! to generate trait implementations. No compilation or tests ran.",
+    "H384 static review found zero remaining cause-discarding map_err closures across the eight sites. No builds or tests ran.",
+    "H430 static review: Remove proof_kind!, buffer deref implementations and test std imports. No local compilation or tests ran in Horde mode.",
+    "H470 reviewed all 25 src files including embedded tests. Proof token equality checks both digest bindings in full. No separate integration tests. Horde static mode, no local build or test ran."
+  ]
+}

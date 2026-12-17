@@ -86,14 +86,7 @@ pub enum Advice {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MapOptions {
     populate: bool,
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "huge pages of files are Linux's")
-    )]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(blaze::unwired, reason = "wired on Linux, the one kernel with huge pages of files")
-    )]
+    #[cfg(target_os = "linux")]
     huge: bool,
     advice: Advice,
 }
@@ -108,7 +101,12 @@ impl MapOptions {
     /// Huge pages where the system makes them for a file, nothing faulted in ahead, the
     /// system's own read-ahead.
     pub const fn new() -> MapOptions {
-        MapOptions { populate: false, huge: true, advice: Advice::Normal }
+        MapOptions {
+            populate: false,
+            #[cfg(target_os = "linux")]
+            huge: true,
+            advice: Advice::Normal,
+        }
     }
 
     /// Every page faulted in before the map returns (`MAP_POPULATE` on Linux; elsewhere the
@@ -122,7 +120,15 @@ impl MapOptions {
     /// file system makes them: the TLB then covers a pack in hundreds of entries rather than
     /// hundreds of thousands. Nothing elsewhere. On by default.
     pub const fn huge_pages(self, huge: bool) -> MapOptions {
-        MapOptions { huge, ..self }
+        #[cfg(target_os = "linux")]
+        {
+            MapOptions { huge, ..self }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = huge;
+            self
+        }
     }
 
     /// How the mapping will be read (`madvise` on Linux and macOS; on Windows only
@@ -182,7 +188,7 @@ impl MapOptions {
     ///
     /// As [`MapOptions::map`].
     unsafe fn map_range_known(self, file: &File, at: u64, len: u64, file_len: u64) -> io::Result<Mapped> {
-        if at.checked_add(len).is_none_or(|end| end > file_len) {
+        if at.checked_add(len).map_or(true, |end| end > file_len) {
             // alloc: an error path.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -195,13 +201,16 @@ impl MapOptions {
         if len == 0 {
             return Ok(Mapped::EMPTY);
         }
-        let granule = granularity() as u64;
+        let granule = crate::wide_len(granularity());
         let from = at - at % granule;
-        let slack = usize::try_from(at - from).expect("below the granularity, a usize");
+        let slack = usize::try_from(at - from).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "mapping alignment exceeds address space")
+        })?;
         let len = usize::try_from(len).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "a range larger than memory")
         })?;
-        let mapped = slack.checked_add(len).ok_or_else(|| {
+        // A Rust slice and every pointer offset within the mapping must fit isize.
+        let mapped = slack.checked_add(len).filter(|&n| isize::try_from(n).is_ok()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "a range larger than memory")
         })?;
         // SAFETY: the caller's contract above; `mapped` is not 0, and `from` is a whole number of
@@ -377,12 +386,14 @@ pub(crate) fn map_write(path: &Path, len: u64) -> io::Result<crate::MappingWrite
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd as _;
+        // Reject lengths that cannot form a Rust slice before truncating the file.
+        let size = isize::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a writable mapping larger than memory"))?;
         let open = || std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path);
         let file = super::making_parent_unsynced(path, open)?;
         // Zero bytes of `len`: a hole, which takes no block until written.
         file.set_len(len)?;
-        let len = usize::try_from(len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a writable mapping larger than memory"))?;
+        let len = size.unsigned_abs();
         if len == 0 {
             return Ok(crate::MappingWrite::file(MappedWrite { base: NonNull::dangling(), len: 0 }));
         }
@@ -432,7 +443,7 @@ mod sys {
         options: MapOptions,
     ) -> io::Result<NonNull<u8>> {
         use blaze_sys::posix::types::off_t;
-        let offset = off_t::try_from(from).map_err(|_| {
+        off_t::try_from(from).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "a mapping at an offset past off_t")
         })?;
         let flags = sys_io::MapFlags::SHARED;
@@ -441,10 +452,10 @@ mod sys {
         // SAFETY: the kernel chooses the address. The caller guarantees the shared file
         // bytes stay immutable and mapped while any reference to them lives.
         let base = unsafe {
-            sys_io::mmap(None, len, sys_io::Prot::READ, flags, Some(Fd::new(file.as_raw_fd())), offset as u64)
+            sys_io::mmap(None, len, sys_io::Prot::READ, flags, Some(Fd::new(file.as_raw_fd())), from)
         }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-        advise(base.as_ptr().cast(), len, options);
+        advise(base, len, options);
         Ok(base)
     }
 
@@ -475,8 +486,7 @@ mod sys {
 
     /// The mapping's advice, which is only advice: a call the system refuses changes nothing
     /// of the bytes read, so its result is not looked at.
-    fn advise(at: *mut core::ffi::c_void, len: usize, options: MapOptions) {
-        let at = NonNull::new(at.cast()).expect("mmap mapped a file at address 0");
+    fn advise(at: NonNull<u8>, len: usize, options: MapOptions) {
         #[cfg(target_os = "linux")]
         if options.huge && len >= super::HUGE {
             // SAFETY: the whole mapping `map` just made; the advice changes how its pages are
@@ -548,7 +558,7 @@ mod sys {
         // The section ends where the range does, the end every read is bounded by: Windows
         // refuses a read-only section longer than the file, so one cut short since `fstat`
         // fails here rather than leaving the slice longer than the view.
-        let size = from + len as u64;
+        let size = from + crate::wide_len(len);
         // SAFETY: an open handle; the section is `size` bytes of the file, read-only, unnamed,
         // with no security attributes. The result is checked below.
         let section = unsafe {
@@ -556,8 +566,8 @@ mod sys {
                 Handle::from_raw(file.as_raw_handle()),
                 core::ptr::null(),
                 PAGE_READONLY,
-                (size >> 32) as u32,
-                size as u32,
+                u32::try_from(size >> 32).map_err(io::Error::other)?,
+                u32::try_from(size & u64::from(u32::MAX)).map_err(io::Error::other)?,
                 core::ptr::null(),
             )
         };
@@ -572,8 +582,8 @@ mod sys {
             MapViewOfFile(
                 Handle::from_raw(section.as_raw_handle()),
                 FILE_MAP_READ,
-                (from >> 32) as u32,
-                from as u32,
+                u32::try_from(from >> 32).map_err(io::Error::other)?,
+                u32::try_from(from & u64::from(u32::MAX)).map_err(io::Error::other)?,
                 len,
             )
         };

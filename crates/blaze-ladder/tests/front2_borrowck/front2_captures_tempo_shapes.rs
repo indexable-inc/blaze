@@ -184,23 +184,23 @@ struct Said {
 /// Each free fn by name.
 fn verdicts(free: &[&'static str]) -> Vec<Said> {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/shapes/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
         name: "shapes", dir: "/shapes/", root, files: &files,
-        edition: edition::PackageEdition::of_manifest("2021").expect("Rust 2021"), panic: blaze_build::Panic::Unwind,
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2021"), "Rust 2021"), panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
     let mut out = Vec::new();
     for &name in free {
-        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect(name);
+        let key = crate::must_some(names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)), name);
         let v = world.check(BodyRef::Free(key), alloc);
         let said = Said {
             name,
@@ -223,11 +223,11 @@ fn verdicts(free: &[&'static str]) -> Vec<Said> {
 /// failing, one E0277 each, in any order (`Send` twice when a closure and its future both fail).
 fn judge(rows: &[Said], clean: &[&str], not_send: &[(&str, &[&str])]) {
     for n in clean {
-        let s = rows.iter().find(|s| s.name == *n).expect("checked above");
+        let s = crate::must_some(rows.iter().find(|s| s.name == *n), "checked above");
         assert!(s.clean && !s.stopped, "`{n}`: rustc accepts it: {s:?}");
     }
     for &(n, traits) in not_send {
-        let s = rows.iter().find(|s| s.name == n).expect("checked above");
+        let s = crate::must_some(rows.iter().find(|s| s.name == n), "checked above");
         assert!(!s.stopped, "TWIN `{n}`: a gap where rustc decides E0277: {s:?}");
         assert!(s.codes.iter().all(|c| *c == "E0277"), "TWIN `{n}`: rustc reports E0277 only: {s:?}");
         assert_eq!(s.codes.len(), traits.len(), "TWIN `{n}`: rustc reports one E0277 per failing predicate {traits:?}: {s:?}");

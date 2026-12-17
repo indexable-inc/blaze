@@ -153,13 +153,14 @@
 //! 1. the driver's ring (6.0) against the `threads` driver (blaze-core `threads/`).
 //! 2. fanotify with names (5.9) against inotify (2.6.13).
 
+use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 
 use super::{
     EnterFlags, EnterWait, MapFlags, OwnedFd, Prot, SetupFlags, UringParams, close, fs::arg, futex_wake,
-    io_uring_enter, io_uring_setup, landlock_abi, mmap, munmap, nr, raw,
+    io_uring_enter, io_uring_setup, landlock_abi, mmap, munmap, nr, raw, take,
 };
 use crate::{Errno, Fd, Timespec};
 
@@ -210,57 +211,57 @@ pub enum Fact {
     AtomicWrite,
 }
 
-macro_rules! fact_metadata {
-    ($($fact:ident => $name:literal, $since:literal, $probe:literal;)+) => {
-        impl Fact {
-            /// The fact's name, as the profile line prints it.
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn name(self) -> &'static str {
-                match self { $(Fact::$fact => $name,)+ }
-            }
-
-            /// The call its probe makes.
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn probe(self) -> &'static str {
-                match self { $(Fact::$fact => $probe,)+ }
-            }
-
-            /// The kernel the fact's interface came in.
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn since(self) -> &'static str {
-                match self { $(Fact::$fact => $since,)+ }
-            }
+impl Fact {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    const fn metadata(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Fact::Ring => ("ring", "5.1", "io_uring_setup(1, {0})"),
+            Fact::RingOps => ("ring ops", "5.6", "io_uring_register(ring, IORING_REGISTER_PROBE, probe, 256)"),
+            Fact::RingWaitFlags => ("ring wait flags", "6.1",
+                "io_uring_setup(1, SUBMIT_ALL | R_DISABLED | SINGLE_ISSUER | DEFER_TASKRUN)"),
+            Fact::RingMemRegion => ("ring mem region", "6.13",
+                "io_uring_register(disabled ring, IORING_REGISTER_MEM_REGION, {64 KiB user region, WAIT_ARG}, 1)"),
+            Fact::RingFutex => ("ring futex", "6.7",
+                "a ring FUTEX_WAIT, prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_SET_SLOTS, 16, 0), futex(FUTEX_WAKE | PRIVATE, 1)"),
+            Fact::FutexWaitv => ("futex_waitv", "5.16", "futex_waitv(NULL, 0, 0, NULL, 0)"),
+            Fact::CloseRange => ("close_range", "5.9", "close_range(~0, ~0 - 1, 0)"),
+            Fact::Clone3 => ("clone3", "5.3", "clone3(NULL, 0)"),
+            Fact::Openat2 => ("openat2", "5.6", "openat2(-1, NULL, NULL, 0)"),
+            Fact::Statx => ("statx", "4.11", "statx(-1, \"\", 0, STATX__RESERVED, NULL)"),
+            Fact::PidfdOpen => ("pidfd_open", "5.3", "pidfd_open(0, ~0)"),
+            Fact::PidfdSendSignal => ("pidfd_send_signal", "5.1", "pidfd_send_signal(-1, 0, NULL, 0)"),
+            Fact::CopyFileRange => ("copy_file_range", "4.5", "copy_file_range(-1, NULL, -1, NULL, 0, 0)"),
+            Fact::MemfdSecret => ("memfd_secret", "5.14", "memfd_secret(~0)"),
+            Fact::Cachestat => ("cachestat", "6.5", "cachestat(~0, NULL, NULL, 0)"),
+            Fact::Mseal => ("mseal", "6.10", "mseal(0, 0, ~0)"),
+            Fact::GetAuxv => ("get_auxv", "6.4", "prctl(PR_GET_AUXV, NULL, 0, 0, 0)"),
+            Fact::FutexHash => ("futex hash", "6.16", "prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_GET_SLOTS, 0, 0, 0)"),
+            Fact::Landlock => ("landlock", "5.13", "landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)"),
+            Fact::AtomicWrite => ("atomic write", "6.11", "statx(file, \"\", AT_EMPTY_PATH, STATX_WRITE_ATOMIC)"),
         }
-    };
-}
+    }
 
-fact_metadata! {
-    Ring => "ring", "5.1", "io_uring_setup(1, {0})";
-    RingOps => "ring ops", "5.6", "io_uring_register(ring, IORING_REGISTER_PROBE, probe, 256)";
-    RingWaitFlags => "ring wait flags", "6.1",
-        "io_uring_setup(1, SUBMIT_ALL | R_DISABLED | SINGLE_ISSUER | DEFER_TASKRUN)";
-    RingMemRegion => "ring mem region", "6.13",
-        "io_uring_register(disabled ring, IORING_REGISTER_MEM_REGION, {64 KiB user region, WAIT_ARG}, 1)";
-    RingFutex => "ring futex", "6.7",
-        "a ring FUTEX_WAIT, prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_SET_SLOTS, 16, 0), futex(FUTEX_WAKE | PRIVATE, 1)";
-    FutexWaitv => "futex_waitv", "5.16", "futex_waitv(NULL, 0, 0, NULL, 0)";
-    CloseRange => "close_range", "5.9", "close_range(~0, ~0 - 1, 0)";
-    Clone3 => "clone3", "5.3", "clone3(NULL, 0)";
-    Openat2 => "openat2", "5.6", "openat2(-1, NULL, NULL, 0)";
-    Statx => "statx", "4.11", "statx(-1, \"\", 0, STATX__RESERVED, NULL)";
-    PidfdOpen => "pidfd_open", "5.3", "pidfd_open(0, ~0)";
-    PidfdSendSignal => "pidfd_send_signal", "5.1", "pidfd_send_signal(-1, 0, NULL, 0)";
-    CopyFileRange => "copy_file_range", "4.5", "copy_file_range(-1, NULL, -1, NULL, 0, 0)";
-    MemfdSecret => "memfd_secret", "5.14", "memfd_secret(~0)";
-    Cachestat => "cachestat", "6.5", "cachestat(~0, NULL, NULL, 0)";
-    Mseal => "mseal", "6.10", "mseal(0, 0, ~0)";
-    GetAuxv => "get_auxv", "6.4", "prctl(PR_GET_AUXV, NULL, 0, 0, 0)";
-    FutexHash => "futex hash", "6.16", "prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_GET_SLOTS, 0, 0, 0)";
-    Landlock => "landlock", "5.13", "landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)";
-    AtomicWrite => "atomic write", "6.11", "statx(file, \"\", AT_EMPTY_PATH, STATX_WRITE_ATOMIC)";
+    /// The fact's name, as the profile line prints it.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn name(self) -> &'static str {
+        self.metadata().0
+    }
+
+    /// The kernel the fact's interface came in.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn since(self) -> &'static str {
+        self.metadata().1
+    }
+
+    /// The call its probe makes.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn probe(self) -> &'static str {
+        self.metadata().2
+    }
 }
 
 /// What one probe found: the interface is there, is not, or is denied here (`EPERM` or
@@ -423,49 +424,104 @@ pub struct RingFacts {
     mem_region: Presence,
 }
 
-macro_rules! ring_ops {
-    ($($(#[$doc:meta])* $method:ident => $op:ident = $value:expr;)+) => {
-        $(const $op: u8 = $value;)+
+const OP_WRITE_FIXED: u8 = 5;
+const OP_POLL_ADD: u8 = 6;
+const OP_TIMEOUT: u8 = 11;
+const OP_ASYNC_CANCEL: u8 = 14;
+const OP_LINK_TIMEOUT: u8 = 15;
+const OP_FILES_UPDATE: u8 = 20;
+const OP_FIXED_FD_INSTALL: u8 = 54;
+const OP_URING_CMD: u8 = 46;
+const OP_SEND_ZC: u8 = crate::linux_net_abi::OP_SEND_ZC;
+const OP_RECVMSG_MULTISHOT: u8 = crate::linux_net_abi::OP_RECVMSG_MULTISHOT;
+const OP_RECV_ZC: u8 = crate::linux_net_abi::IORING_OP_RECV_ZC;
+const OP_WAITID: u8 = 50;
 
-        impl RingFacts {
-            $(
-                $(#[$doc])*
-                #[blaze::noalloc]
-                #[blaze::nopanic]
-                pub fn $method(&self) -> bool {
-                    self.op($op)
-                }
-            )+
-        }
-    };
-}
-
-ring_ops! {
+impl RingFacts {
     /// A write from a registered buffer (`IORING_OP_WRITE_FIXED`, 5.1).
-    write_fixed => OP_WRITE_FIXED = 5;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn write_fixed(&self) -> bool {
+        self.op(OP_WRITE_FIXED)
+    }
+
     /// A poll of one descriptor as a request (`IORING_OP_POLL_ADD`, 5.1).
-    poll_add => OP_POLL_ADD = 6;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn poll_add(&self) -> bool {
+        self.op(OP_POLL_ADD)
+    }
+
     /// A timeout as a request (`IORING_OP_TIMEOUT`, 5.4).
-    timeout => OP_TIMEOUT = 11;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn timeout(&self) -> bool {
+        self.op(OP_TIMEOUT)
+    }
+
     /// A cancel of a request by its `user_data` (`IORING_OP_ASYNC_CANCEL`, 5.5).
-    async_cancel => OP_ASYNC_CANCEL = 14;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn async_cancel(&self) -> bool {
+        self.op(OP_ASYNC_CANCEL)
+    }
+
     /// Linked timeouts (`IORING_OP_LINK_TIMEOUT`, 5.5).
-    link_timeout => OP_LINK_TIMEOUT = 15;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn link_timeout(&self) -> bool {
+        self.op(OP_LINK_TIMEOUT)
+    }
+
     /// Updates of the registered file table by request (`IORING_OP_FILES_UPDATE`, 5.6). Opens
     /// straight into the table (5.15) have no operation of their own: the probe cannot say.
-    files_update => OP_FILES_UPDATE = 20;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn files_update(&self) -> bool {
+        self.op(OP_FILES_UPDATE)
+    }
+
     /// A direct descriptor installed as a normal one (`IORING_OP_FIXED_FD_INSTALL`, 6.8).
-    fixed_fd_install => OP_FIXED_FD_INSTALL = 54;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn fixed_fd_install(&self) -> bool {
+        self.op(OP_FIXED_FD_INSTALL)
+    }
+
     /// The driver passthrough command, NVMe's among them (`IORING_OP_URING_CMD`, 6.0).
-    uring_cmd => OP_URING_CMD = 46;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn uring_cmd(&self) -> bool {
+        self.op(OP_URING_CMD)
+    }
+
     /// Zero-copy send (`IORING_OP_SEND_ZC`, 6.0).
-    send_zc => OP_SEND_ZC = crate::linux_net_abi::OP_SEND_ZC;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn send_zc(&self) -> bool {
+        self.op(OP_SEND_ZC)
+    }
+
     /// Multishot `recvmsg` (`IORING_OP_RECVMSG`, 6.0, paired with `IORING_RECV_MULTISHOT`).
-    recvmsg_multishot => OP_RECVMSG_MULTISHOT = crate::linux_net_abi::OP_RECVMSG_MULTISHOT;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn recvmsg_multishot(&self) -> bool {
+        self.op(OP_RECVMSG_MULTISHOT)
+    }
+
     /// Hardware zero-copy receive (`IORING_OP_RECV_ZC`, 6.15+).
-    recv_zc => OP_RECV_ZC = crate::linux_net_abi::IORING_OP_RECV_ZC;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn recv_zc(&self) -> bool {
+        self.op(OP_RECV_ZC)
+    }
+
     /// A child's exit as a request (`IORING_OP_WAITID`, 6.7).
-    waitid => OP_WAITID = 50;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn waitid(&self) -> bool {
+        self.op(OP_WAITID)
+    }
 }
 
 /// `IORING_OP_FUTEX_WAIT`.
@@ -529,7 +585,9 @@ impl RingFacts {
     pub fn supported_ops(&self) -> u16 {
         let mut count = 0u16;
         for &byte in &self.ops {
-            count = count.wrapping_add(byte.count_ones() as u16);
+            // A byte contributes at most eight bits to the 256-bit set.
+            let [bits, ..] = byte.count_ones().to_le_bytes();
+            count = count.wrapping_add(u16::from(bits));
         }
         count
     }
@@ -580,53 +638,140 @@ pub enum Landlock {
 }
 
 // Keep the wire bits, facts in bit order and their accessors together.
-macro_rules! call_facts {
-    ($($(#[$doc:meta])* $method:ident => $fact:ident, $mask:ident = $bit:literal;)+) => {
-        $(const $mask: u16 = 1 << $bit;)+
-        const CALLS_ALL: u16 = 0 $(| $mask)+;
-        pub(super) const CALL_FACTS: [Fact; 13] = [$(Fact::$fact,)+];
+const FUTEX_WAITV: u16 = 1 << 0;
+const CLOSE_RANGE: u16 = 1 << 1;
+const CLONE3: u16 = 1 << 2;
+const OPENAT2: u16 = 1 << 3;
+const STATX: u16 = 1 << 4;
+const PIDFD_OPEN: u16 = 1 << 5;
+const PIDFD_SEND_SIGNAL: u16 = 1 << 6;
+const COPY_FILE_RANGE: u16 = 1 << 7;
+const MEMFD_SECRET: u16 = 1 << 8;
+const CACHESTAT: u16 = 1 << 9;
+const MSEAL: u16 = 1 << 10;
+const GET_AUXV: u16 = 1 << 11;
+const FUTEX_HASH: u16 = 1 << 12;
+const CALLS_ALL: u16 = FUTEX_WAITV
+    | CLOSE_RANGE
+    | CLONE3
+    | OPENAT2
+    | STATX
+    | PIDFD_OPEN
+    | PIDFD_SEND_SIGNAL
+    | COPY_FILE_RANGE
+    | MEMFD_SECRET
+    | CACHESTAT
+    | MSEAL
+    | GET_AUXV
+    | FUTEX_HASH;
+pub(super) const CALL_FACTS: [Fact; 13] = [
+    Fact::FutexWaitv,
+    Fact::CloseRange,
+    Fact::Clone3,
+    Fact::Openat2,
+    Fact::Statx,
+    Fact::PidfdOpen,
+    Fact::PidfdSendSignal,
+    Fact::CopyFileRange,
+    Fact::MemfdSecret,
+    Fact::Cachestat,
+    Fact::Mseal,
+    Fact::GetAuxv,
+    Fact::FutexHash,
+];
 
-        impl KernelFacts {
-            $(
-                $(#[$doc])*
-                #[blaze::noalloc]
-                #[blaze::nopanic]
-                pub const fn $method(&self) -> bool {
-                    self.calls & $mask != 0
-                }
-            )+
-        }
-    };
-}
-
-call_facts! {
+impl KernelFacts {
     /// `futex_waitv` (5.16).
-    futex_waitv => FutexWaitv, FUTEX_WAITV = 0;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn futex_waitv(&self) -> bool {
+        self.calls & FUTEX_WAITV != 0
+    }
+
     /// `close_range` (5.9).
-    close_range => CloseRange, CLOSE_RANGE = 1;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn close_range(&self) -> bool {
+        self.calls & CLOSE_RANGE != 0
+    }
+
     /// `clone3` (5.3).
-    clone3 => Clone3, CLONE3 = 2;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn clone3(&self) -> bool {
+        self.calls & CLONE3 != 0
+    }
+
     /// `openat2` (5.6).
-    openat2 => Openat2, OPENAT2 = 3;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn openat2(&self) -> bool {
+        self.calls & OPENAT2 != 0
+    }
+
     /// `statx` (4.11).
-    statx => Statx, STATX = 4;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn statx(&self) -> bool {
+        self.calls & STATX != 0
+    }
+
     /// `pidfd_open` (5.3).
-    pidfd_open => PidfdOpen, PIDFD_OPEN = 5;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn pidfd_open(&self) -> bool {
+        self.calls & PIDFD_OPEN != 0
+    }
+
     /// `pidfd_send_signal` (5.1).
-    pidfd_send_signal => PidfdSendSignal, PIDFD_SEND_SIGNAL = 6;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn pidfd_send_signal(&self) -> bool {
+        self.calls & PIDFD_SEND_SIGNAL != 0
+    }
+
     /// `copy_file_range` (4.5).
-    copy_file_range => CopyFileRange, COPY_FILE_RANGE = 7;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn copy_file_range(&self) -> bool {
+        self.calls & COPY_FILE_RANGE != 0
+    }
+
     /// `memfd_secret` (5.14, and enabled).
-    memfd_secret => MemfdSecret, MEMFD_SECRET = 8;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn memfd_secret(&self) -> bool {
+        self.calls & MEMFD_SECRET != 0
+    }
+
     /// `cachestat` (6.5).
-    cachestat => Cachestat, CACHESTAT = 9;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn cachestat(&self) -> bool {
+        self.calls & CACHESTAT != 0
+    }
+
     /// `mseal` (6.10).
-    mseal => Mseal, MSEAL = 10;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn mseal(&self) -> bool {
+        self.calls & MSEAL != 0
+    }
+
     /// `prctl(PR_GET_AUXV)` (6.4): what `facts::Aux::for_top_level` takes.
-    get_auxv => GetAuxv, GET_AUXV = 11;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn get_auxv(&self) -> bool {
+        self.calls & GET_AUXV != 0
+    }
+
     /// `prctl(PR_FUTEX_HASH)` (6.16): the kernel gives processes private futex hashes, and
     /// this one may ask for its own (`slot::install_private_hash`).
-    futex_hash => FutexHash, FUTEX_HASH = 12;
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn futex_hash(&self) -> bool {
+        self.calls & FUTEX_HASH != 0
+    }
 }
 
 /// What this kernel offers, probed once at start ([`KernelFacts::probe`]) or told by the
@@ -678,8 +823,6 @@ use super::uring::{MEM_REGION_REG_WAIT_ARG, MEM_REGION_TYPE_USER, MemRegionReg, 
 const REGION_BYTES: usize = 64 * 1024;
 /// `STATX__RESERVED`: a mask bit no kernel accepts.
 const STATX_RESERVED: usize = 0x8000_0000;
-/// `PR_GET_AUXV` (linux/prctl.h).
-const PR_GET_AUXV: usize = 0x4155_5856;
 /// `PR_FUTEX_HASH` (linux/prctl.h, 6.16).
 pub(super) const PR_FUTEX_HASH: usize = 78;
 /// `PR_FUTEX_HASH_SET_SLOTS`: `prctl(PR_FUTEX_HASH, SET_SLOTS, slots, flags)`.
@@ -736,7 +879,6 @@ impl UringProbe {
 
 /// `struct io_uring_sqe`, as the probe ring and the tests fill it. The driver's and the wait
 /// ring's rings keep their own (uring.rs's doc: the rings stay the driver's).
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, read by the kernel")]
 #[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel reads, not Rust")]
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -759,7 +901,6 @@ pub(super) struct Sqe {
 
 /// `struct io_uring_cqe` (without the 32-byte form's tail, which the probe ring does not ask
 /// for).
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, written by the kernel")]
 #[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel writes, not Rust")]
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -818,7 +959,7 @@ impl Sqe {
         Sqe {
             opcode: OP_FUTEX_WAIT,
             fd: FUTEX2_U32_PRIVATE,
-            addr: word.as_ptr() as u64,
+            addr: raw::wide(word.as_ptr().expose_provenance()),
             off: u64::from(expected),
             addr3: FUTEX_BITSET_ANY,
             user_data,
@@ -847,11 +988,14 @@ impl Completion {
     /// No completion: the room's filler.
     pub(super) const NONE: Completion = Completion { user_data: 0, res: 0 };
 
-    /// The errno a negative result names.
+    /// Sign-extend the CQE so only Linux's negated errno range names an error.
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub(super) fn errno(self) -> Errno {
-        Errno::from_raw(u16::try_from(self.res.unsigned_abs()).unwrap_or(u16::MAX))
+    pub(super) fn answer(self) -> Answer {
+        match raw::check(raw::signed(self.res)) {
+            Ok(value) => Answer::Value(value),
+            Err(errno) => Answer::Errno(errno),
+        }
     }
 }
 
@@ -877,12 +1021,23 @@ impl Mapping {
         Ok(Mapping { at, len })
     }
 
+    /// Ordinary exits report munmap errors. Never retry a consumed mapping.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn unmap(self) -> Result<(), Errno> {
+        let at = self.at;
+        let len = self.len;
+        core::mem::forget(self);
+        // SAFETY: these are the original bounds, and consuming self ends all borrows.
+        unsafe { munmap(at, len) }
+    }
+
     /// The `u32` at `offset` as an atomic: `None` past the end or misaligned.
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn word(&self, offset: u32) -> Option<&AtomicU32> {
         const ALIGN_MASK: usize = align_of::<AtomicU32>() - 1;
-        let offset = offset as usize;
+        let offset = raw::unsigned(offset);
         if offset & ALIGN_MASK != 0 || offset.checked_add(size_of::<u32>())? > self.len {
             return None;
         }
@@ -897,15 +1052,17 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: the mapping is this value's, made in `new`, and nothing points into it past
         // its drop.
-        _ = unsafe { munmap(self.at, self.len) };
+        if let Err(_errno) = unsafe { munmap(self.at, self.len) } {
+            // Early-return cleanup cannot report a secondary error or safely retry an unmap.
+        }
     }
 }
 
 /// A small ring of the probe's (and the tests'): set up with the wait ring's flags, enabled,
 /// its queues mapped. One thread, its issuer (`SINGLE_ISSUER`), uses it.
 pub(super) struct ProbeRing {
-    // Closed first (fields drop in order): the kernel ends what is in flight, then the
-    // mappings go.
+    // Closing the descriptor releases our fd reference. Mappings also hold kernel
+    // references, so close alone is not a completion barrier.
     fd: OwnedFd,
     rings: Mapping,
     sqes: Mapping,
@@ -942,14 +1099,24 @@ impl ProbeRing {
         let mut params = UringParams { flags: wait_ring_setup().bits(), ..UringParams::default() };
         let fd = io_uring_setup(entries, &mut params)?;
         let (sq, cq) = (params.sq_off, params.cq_off);
-        let sq_len = (sq.array as usize).saturating_add((params.sq_entries as usize).saturating_mul(size_of::<u32>()));
-        let cq_len = (cq.cqes as usize).saturating_add((params.cq_entries as usize).saturating_mul(size_of::<Cqe>()));
+        if raw::unsigned(cq.cqes) % align_of::<Cqe>() != 0 {
+            return Err(Errno::Fault);
+        }
+        // Mapping::word takes a u32 offset. Check the entire array in that domain
+        // before mapping or writing any of its slots.
+        let stride = u32::try_from(size_of::<u32>()).map_err(raw::overflow)?;
+        let sq_bytes = params.sq_entries.checked_mul(stride).ok_or(Errno::Overflow)?;
+        let sq_len = raw::unsigned(sq.array.checked_add(sq_bytes).ok_or(Errno::Overflow)?);
+        let cq_bytes = raw::unsigned(params.cq_entries).checked_mul(size_of::<Cqe>()).ok_or(Errno::Overflow)?;
+        let cq_len = raw::unsigned(cq.cqes).checked_add(cq_bytes).ok_or(Errno::Overflow)?;
+        let sqes_len = raw::unsigned(params.sq_entries).checked_mul(size_of::<Sqe>()).ok_or(Errno::Overflow)?;
         let rings = Mapping::new(sq_len.max(cq_len), Some(fd.fd()), OFF_SQ_RING)?;
-        let sqes = Mapping::new((params.sq_entries as usize).saturating_mul(size_of::<Sqe>()), Some(fd.fd()), OFF_SQES)?;
+        let sqes = Mapping::new(sqes_len, Some(fd.fd()), OFF_SQES)?;
         let mut index = 0u32;
         while index < params.sq_entries {
             // The kernel's array of submission indices: slot `n` names entry `n`, once.
-            let at = sq.array.wrapping_add(index.wrapping_mul(size_of::<u32>() as u32));
+            let delta = index.checked_mul(stride).ok_or(Errno::Overflow)?;
+            let at = sq.array.checked_add(delta).ok_or(Errno::Overflow)?;
             rings.word(at).ok_or(Errno::Fault)?.store(index, Ordering::Relaxed);
             index = index.wrapping_add(1);
         }
@@ -981,14 +1148,14 @@ impl ProbeRing {
         if self.tail.wrapping_sub(head.load(Ordering::Acquire)) >= self.sq_entries {
             return false;
         }
-        let at = ((self.tail & self.sq_mask) as usize).saturating_mul(size_of::<Sqe>());
+        let at = raw::unsigned(self.tail & self.sq_mask).saturating_mul(size_of::<Sqe>());
         if at.saturating_add(size_of::<Sqe>()) > self.sqes.len {
             return false;
         }
         // SAFETY: in the entries' mapping (checked above), 64-byte aligned (page-aligned
         // mapping, a multiple of 64 in), and past the kernel's head: not the kernel's until the
         // tail below publishes it.
-        unsafe { self.sqes.at.as_ptr().wrapping_add(at).cast::<Sqe>().write(sqe) };
+        unsafe { self.sqes.at.as_ptr().wrapping_add(at).cast::<Sqe>().write_volatile(sqe) };
         self.tail = self.tail.wrapping_add(1);
         tail.store(self.tail, Ordering::Release);
         true
@@ -1000,8 +1167,9 @@ impl ProbeRing {
     ///
     /// # Safety
     ///
-    /// Every request pushed names memory that lives until its completion is taken or the ring
-    /// is closed.
+    /// Every futex word must remain live and atomically accessible while the kernel
+    /// can read it. These waits compare during submission, then queue by private address
+    /// key. Cancellation uses only user_data. Closing a descriptor does not await CQEs.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub(super) unsafe fn enter(&self, to_submit: u32, min: u32, most: Duration) -> Result<u32, Errno> {
@@ -1024,11 +1192,12 @@ impl ProbeRing {
         let tail = tail_word.load(Ordering::Acquire);
         let mut got = 0usize;
         while head != tail {
-            let at = (self.cqes as usize).saturating_add(((head & self.cq_mask) as usize).saturating_mul(size_of::<Cqe>()));
+            let at = raw::unsigned(self.cqes).saturating_add(raw::unsigned(head & self.cq_mask).saturating_mul(size_of::<Cqe>()));
             if at.saturating_add(size_of::<Cqe>()) <= self.rings.len {
-                // SAFETY: in the rings' mapping (checked above), 16-byte aligned, and posted
-                // (the acquire above); not reused until the head moves past it.
-                let cqe = unsafe { self.rings.at.as_ptr().wrapping_add(at).cast::<Cqe>().read() };
+                // SAFETY: the page base and checked CQ offset align every Cqe. This slot
+                // is in bounds and initialized by the acquired tail, and the kernel cannot
+                // reuse it before the release of head.
+                let cqe = unsafe { self.rings.at.as_ptr().wrapping_add(at).cast::<Cqe>().read_volatile() };
                 if let Some(slot) = room.get_mut(got) {
                     *slot = Completion { user_data: cqe.user_data, res: cqe.res };
                     got = got.wrapping_add(1);
@@ -1046,9 +1215,12 @@ impl ProbeRing {
     pub(super) fn close(self) -> Result<(), Errno> {
         let ProbeRing { fd, rings, sqes, .. } = self;
         let closed = close(fd);
-        drop(rings);
-        drop(sqes);
-        closed
+        // Release both queues even if an earlier operation failed.
+        let ring_result = rings.unmap();
+        let sqe_result = sqes.unmap();
+        closed?;
+        ring_result?;
+        sqe_result
     }
 }
 
@@ -1136,7 +1308,7 @@ pub fn probe_ring() -> Result<RingFacts, ProbeError> {
             nr::IO_URING_REGISTER,
             arg(ring.fd()),
             REGISTER_PROBE,
-            core::ptr::from_mut(&mut probe) as usize,
+            core::ptr::addr_of_mut!(probe).expose_provenance(),
             PROBE_OPS,
         )
     };
@@ -1150,11 +1322,10 @@ pub fn probe_ring() -> Result<RingFacts, ProbeError> {
     let known = if probed { u16::from(probe.ops_len) } else { 0 };
     let mut at = 0usize;
     while at < usize::from(known) {
-        if let Some(entry) = probe.ops.get(at)
-            && entry.flags & OP_SUPPORTED != 0
-            && let Some(byte) = ops.get_mut(usize::from(entry.op >> 3))
-        {
-            *byte |= 1u8.rotate_left(u32::from(entry.op & 7));
+        if let Some(entry) = probe.ops.get(at).filter(|entry| entry.flags & OP_SUPPORTED != 0) {
+            if let Some(byte) = ops.get_mut(usize::from(entry.op >> 3)) {
+                *byte |= 1u8.rotate_left(u32::from(entry.op & 7));
+            }
         }
         at = at.wrapping_add(1);
     }
@@ -1178,20 +1349,26 @@ fn probe_wait_ring() -> Result<(Presence, Presence), ProbeError> {
     let mut params = UringParams { flags: flags.bits(), ..UringParams::default() };
     let ring = match io_uring_setup(1, &mut params) {
         Ok(ring) => ring,
-        Err(Errno::Inval) => return Ok((Presence::Absent, Presence::Absent)),
-        Err(Errno::Perm | Errno::Acces) => return Ok((Presence::Denied, Presence::Denied)),
+        Err(Errno::Inval) => {
+            region.unmap().map_err(region_failed)?;
+            return Ok((Presence::Absent, Presence::Absent));
+        }
+        Err(Errno::Perm | Errno::Acces) => {
+            region.unmap().map_err(region_failed)?;
+            return Ok((Presence::Denied, Presence::Denied));
+        }
         Err(errno) => return Err(ProbeError { fact: Fact::RingWaitFlags, answer: Answer::Errno(errno) }),
     };
     let mut desc = RegionDesc {
-        user_addr: region.at.as_ptr() as u64,
-        size: REGION_BYTES as u64,
+        user_addr: raw::wide(region.at.as_ptr().expose_provenance()),
+        size: raw::wide(REGION_BYTES),
         flags: MEM_REGION_TYPE_USER,
         id: 0,
         mmap_offset: 0,
         resv: [0; 4],
     };
     let reg = MemRegionReg {
-        region_uptr: core::ptr::from_mut(&mut desc) as u64,
+        region_uptr: raw::wide(core::ptr::addr_of_mut!(desc).expose_provenance()),
         flags: MEM_REGION_REG_WAIT_ARG,
         resv: [0; 2],
     };
@@ -1200,7 +1377,7 @@ fn probe_wait_ring() -> Result<(Presence, Presence), ProbeError> {
     // multiple of the page size, which the kernel pins until the ring closes below and which
     // is unmapped only after that. The ring is disabled: nothing can wait on it.
     let asked = unsafe {
-        raw::syscall4(nr::IO_URING_REGISTER, arg(ring.fd()), REGISTER_MEM_REGION, core::ptr::from_ref(&reg) as usize, 1)
+        raw::syscall4(nr::IO_URING_REGISTER, arg(ring.fd()), REGISTER_MEM_REGION, core::ptr::addr_of!(reg).expose_provenance(), 1)
     };
     let mem_region = match raw::check(asked) {
         Ok(_) => Ok(Presence::Present),
@@ -1210,8 +1387,9 @@ fn probe_wait_ring() -> Result<(Presence, Presence), ProbeError> {
         Err(errno) => Err(region_failed(errno)),
     };
     close(ring).map_err(|errno| ProbeError { fact: Fact::RingWaitFlags, answer: Answer::Errno(errno) })?;
-    drop(region);
-    Ok((Presence::Present, mem_region?))
+    let mem_region = mem_region?;
+    region.unmap().map_err(region_failed)?;
+    Ok((Presence::Present, mem_region))
 }
 
 /// The ring futex fact (the module doc's section): one ring wait on a word of this function's,
@@ -1245,18 +1423,19 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
     if !probe.push(Sqe::futex_wait(&word, 0, WAITED)) {
         return Err(failed(Answer::Value(0)));
     }
-    // SAFETY: the one request names `word`, which outlives the ring.
+    // SAFETY: this non-SQPOLL ring submits the wait inline on the live atomic word.
+    // Once queued, a private futex wait uses only the address key.
     match unsafe { probe.enter(1, 0, RING_FUTEX_BOUND) } {
         Ok(1) => {}
         Err(Errno::Perm | Errno::Acces) => return Ok(RingFutex::Denied),
-        Ok(taken) => return Err(failed(Answer::Value(taken as usize))),
+        Ok(taken) => return Err(failed(Answer::Value(raw::unsigned(taken)))),
         Err(errno) => return Err(failed(Answer::Errno(errno))),
     }
     let mut room = [Completion::NONE; 4];
     // The wait must be queued: a completion already posted is a request that ended at once.
     if probe.completions(&mut room) > 0 {
         let [first, ..] = room;
-        return Err(failed(Answer::Errno(first.errno())));
+        return Err(failed(first.answer()));
     }
     let hashed = match ensure_private_hash() {
         Ok(step) => Some(step),
@@ -1269,10 +1448,10 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
         (Some(_), 1) => RingFutex::Sound,
         (Some(HashStep::Installed), 0) => RingFutex::LostWake,
         // No hash changed, and still not woken: not a kernel this probe describes.
-        (Some(_), other) => return Err(failed(Answer::Value(other as usize))),
+        (Some(_), other) => return Err(failed(Answer::Value(raw::unsigned(other)))),
     };
     if woken == 1 {
-        // SAFETY: as above.
+        // SAFETY: no submissions, only waiting for the existing wait on the live word.
         end_within(unsafe { probe.enter(0, 1, RING_FUTEX_BOUND) }).map_err(failed)?;
         let got = probe.completions(&mut room);
         let mut found = None;
@@ -1286,14 +1465,14 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
         }
         match found {
             Some(ended) if ended.res == 0 => {}
-            Some(ended) => return Err(failed(Answer::Errno(ended.errno()))),
+            Some(ended) => return Err(failed(ended.answer())),
             None => return Err(failed(Answer::Errno(super::ETIME))),
         }
     } else {
         if !probe.push(Sqe::cancel(WAITED, CANCEL)) {
             return Err(failed(Answer::Value(0)));
         }
-        // SAFETY: as above; the cancel names no memory.
+        // SAFETY: the word is still live and the cancel names only a user_data value.
         end_within(unsafe { probe.enter(1, 2, RING_FUTEX_BOUND) }).map_err(failed)?;
         let got = probe.completions(&mut room);
         let taken = room.get(..got).unwrap_or(&[]);
@@ -1362,7 +1541,7 @@ fn probe_calls() -> Result<(u16, u16), ProbeError> {
     // names nothing, and the reserved mask bit is refused, so the (null) buffer is never
     // written. Which refusal comes first differs by kernel; each listed one is presence.
     let result =
-        unsafe { raw::syscall5(nr::STATX, none, c"".as_ptr() as usize, 0, STATX_RESERVED, 0) };
+        unsafe { raw::syscall5(nr::STATX, none, const { crate::cstr_from_nul(b"\0") }.as_ptr().expose_provenance(), 0, STATX_RESERVED, 0) };
     set(STATX, answered(Fact::Statx, result, &[Errno::Inval, Errno::NoEnt, Errno::BadF, Errno::Fault])?);
     // SAFETY: unknown flags, then pid 0: refused with EINVAL; no descriptor is made.
     let result = unsafe { raw::syscall2(nr::PIDFD_OPEN, 0, UINT_ALL) };
@@ -1386,15 +1565,12 @@ fn probe_calls() -> Result<(u16, u16), ProbeError> {
         MSEAL,
         match raw::check(result) {
             Ok(0) => Presence::Present,
-            _ => answered(Fact::Mseal, result, &[Errno::Inval])?,
+            Ok(_) | Err(_) => answered(Fact::Mseal, result, &[Errno::Inval])?,
         },
     );
-    // SAFETY: a null buffer of length 0: a kernel with `PR_GET_AUXV` copies nothing and
-    // answers the saved vector's size; one without refuses the unknown option with EINVAL.
-    let result = unsafe { raw::syscall5(nr::PRCTL, PR_GET_AUXV, 0, 0, 0, 0) };
     set(
         GET_AUXV,
-        match raw::check(result) {
+        match super::auxv::prctl_get_auxv(&mut []) {
             Ok(size) if size > 0 => Presence::Present,
             Err(Errno::Inval | Errno::NoSys) => Presence::Absent,
             Err(Errno::Perm | Errno::Acces) => Presence::Denied,
@@ -1440,13 +1616,6 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
         *slot = byte;
         each = each.wrapping_add(1);
     }
-}
-
-/// `N` bytes of `bytes` from `at`.
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn take<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..at.checked_add(N)?)?.first_chunk::<N>().copied()
 }
 
 /// The ring's flags byte: a presence as its two bits (`present` at `at`, `denied` at `at + 1`).
@@ -1536,12 +1705,12 @@ impl KernelFacts {
         if calls & !CALLS_ALL != 0 || denied & !CALLS_ALL != 0 || calls & denied != 0 {
             return Err(FromParentError::Invalid { field: "the calls" });
         }
-        let ring_futex = match (futex, state) {
-            (0, _) => RingFutex::Absent,
-            (1, _) => RingFutex::Denied,
-            (2, RingState::Present) => RingFutex::Sound,
-            (3, RingState::Present) => RingFutex::LostWake,
-            _ => return Err(FromParentError::Invalid { field: "the ring futex" }),
+        let ring_futex = match futex {
+            0 => RingFutex::Absent,
+            1 => RingFutex::Denied,
+            2 if matches!(state, RingState::Present) => RingFutex::Sound,
+            3 if matches!(state, RingState::Present) => RingFutex::LostWake,
+            2.. => return Err(FromParentError::Invalid { field: "the ring futex" }),
         };
         let landlock = match (kind, abi) {
             (0, 0) => Landlock::Absent,
@@ -1725,8 +1894,10 @@ impl core::fmt::Display for KernelFacts {
         let shown = |fact: Fact| self.presence(fact).name();
         let pidfd = match (self.presence(Fact::PidfdOpen), self.presence(Fact::PidfdSendSignal)) {
             (Presence::Present, Presence::Present) => "yes",
-            (Presence::Denied, _) | (_, Presence::Denied) => "denied",
-            _ => "no",
+            (Presence::Denied, Presence::Absent | Presence::Present | Presence::Denied)
+            | (Presence::Absent | Presence::Present, Presence::Denied) => "denied",
+            (Presence::Absent, Presence::Absent | Presence::Present)
+            | (Presence::Present, Presence::Absent) => "no",
         };
         write!(
             f,
@@ -1761,12 +1932,16 @@ impl core::fmt::Display for KernelFacts {
 /// profile line has every fact.
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::test_support::ok;
+    use super::{
+        CALLS_ALL, CALL_FACTS, ENCODED, Errno, Fact, FromParentError, KernelFacts, Landlock, Presence,
+        RingFacts, RingFutex, RingState, VERSION,
+    };
     use std::string::ToString;
 
     #[test]
     fn the_probes_answer_and_round_trip() {
-        let facts = KernelFacts::probe().unwrap();
+        let facts = ok(KernelFacts::probe());
         println!("{facts}");
         // Every kernel blaze's tests run on has these (ix VM, 7.x).
         assert!(facts.statx() && facts.pidfd() && facts.copy_file_range());
@@ -1793,7 +1968,7 @@ mod tests {
     /// and the ring's operations hold what blaze-core's driver uses where the ring is there.
     #[test]
     fn the_probes_agree_with_the_calls() {
-        let facts = KernelFacts::probe().unwrap();
+        let facts = ok(KernelFacts::probe());
         let mut room = [0u8; 4096];
         let got = super::super::auxv::prctl_get_auxv(&mut room);
         assert_eq!(facts.get_auxv(), got.is_ok(), "{got:?}");
@@ -1831,7 +2006,7 @@ mod tests {
         facts.to_bytes(&mut bytes);
         assert_eq!(KernelFacts::from_parent(&bytes), Ok(facts), "{facts:?}");
         let mut again = [0u8; ENCODED];
-        KernelFacts::from_parent(&bytes).unwrap().to_bytes(&mut again);
+        ok(KernelFacts::from_parent(&bytes)).to_bytes(&mut again);
         assert_eq!(bytes, again, "the bytes are the same written twice");
     }
 
@@ -1842,7 +2017,10 @@ mod tests {
     fn facts_under_the_confinement_filter() {
         use super::super::confine::{Filter, deny};
         use super::super::slot::{Wait, WaitForm};
-        assert!(deny::EPERM.contains(&(super::super::nr::IO_URING_SETUP as u32)), "the filter denies io_uring_setup");
+        assert!(
+            deny::EPERM.iter().any(|&nr| super::raw::unsigned(nr) == super::super::nr::IO_URING_SETUP),
+            "the filter denies io_uring_setup"
+        );
         for processes in [false, true] {
             let facts = everything().under(Filter { processes });
             assert_eq!(facts.presence(Fact::Ring), Presence::Denied);

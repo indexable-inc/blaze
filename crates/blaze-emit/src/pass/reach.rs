@@ -70,7 +70,7 @@
 
 use blaze_lir::View;
 use blaze_lir::func::NONE;
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, blaze_int::idx, cap::Vec};
 
 use super::{Label, Pass, Patch};
 use crate::{
@@ -122,15 +122,26 @@ pub(crate) struct Far<'s> {
     /// The literal words' copies placed in islands (the literal-word form), appended to the
     /// fixups after the pool's own.
     pub(super) fixups: Vec<Fixup>,
-    /// The most bytes the function's own data takes after the code: each row and 15 bytes of
-    /// alignment.
+    /// Latest copy by dense pool index. Offsets before the current island are stale,
+    /// so each lookup is constant time without clearing a pool-sized table per island.
+    literal_copies: Vec<u32>,
+    word_copies: Vec<u32>,
+    /// Row bytes plus worst-case padding, capped beyond every short-field deadline.
     data_bound: u64,
 }
 
 impl<'s> Far<'s> {
     pub(crate) fn new(reach: Reach, view: View<'_>, scratch: Alloc<'s>) -> Far<'s> {
-        let data_bound = view.datas.iter().map(|rec| u64::from(rec.bytes_len) + 15).sum();
-        Far { reach, scratch, pending: Vec::new(), head: 0, owed: 0, fixups: Vec::new(), data_bound }
+        let data_bound = view.datas.iter().fold(0u64, |bound, rec| {
+            // Mirror settlement's minimum eight-byte alignment. Settlement rejects
+            // over-aligned rows if reached, so bound the shift even for unused rows.
+            let align = 8u64.max(1u64 << rec.align.min(super::MOST_DATA_ALIGN));
+            bound.saturating_add(u64::from(rec.bytes_len) + (align - 1)).min(LONG_REACH + SHORT_REACH)
+        });
+        Far {
+            reach, scratch, pending: Vec::new(), head: 0, owed: 0, fixups: Vec::new(),
+            literal_copies: Vec::new(), word_copies: Vec::new(), data_bound,
+        }
     }
 }
 
@@ -140,13 +151,15 @@ impl Far<'_> {
         with alloc = self.scratch {
             self.pending.free();
             self.fixups.free();
+            self.literal_copies.free();
+            self.word_copies.free();
         }
     }
 }
 
 /// The last byte a short field at `at` reaches forward.
-const fn deadline(at: u32) -> u64 {
-    at as u64 + SHORT_REACH
+fn deadline(at: u32) -> u64 {
+    u64::from(at) + SHORT_REACH
 }
 
 /// The most bytes an island takes for an entry reaching `to`.
@@ -162,11 +175,15 @@ const fn owed_of(to: Label) -> u64 {
 }
 
 impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
-    /// Whether the entry for patch `index` needs no island: its block is placed (in reach: the
+    fn pending_patch(&self, index: u32) -> Result<Patch, EmitError> {
+        self.patches.get(idx(index)).copied().ok_or(EmitError::Record { why: "missing pending branch patch" })
+    }
+
+    /// Whether a patch needs no island: its block is placed (in reach: the
     /// safe points saw to it), or an island already pointed it at a veneer.
-    fn settled(&self, index: u32) -> bool {
-        match self.patches[index as usize].to {
-            Label::Block(block) => self.block_at[block as usize] != NONE,
+    fn settled(&self, to: Label) -> bool {
+        match to {
+            Label::Block(block) => self.block_at.get(idx(block)).is_some_and(|&at| at != NONE),
             Label::At(_) => true,
             Label::Literal(_) | Label::Word(_) | Label::Data(_) => false,
         }
@@ -177,12 +194,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
         if self.far.reach == Reach::ShortOnly || !matches!(field, Field::Imm19 | Field::Adr) {
             return;
         }
-        let placed = match to {
-            Label::Block(block) => self.block_at[block as usize] != NONE,
-            Label::At(_) => true,
-            Label::Literal(_) | Label::Word(_) | Label::Data(_) => false,
-        };
-        if !placed {
+        if !self.settled(to) {
             with alloc = self.far.scratch { self.far.pending.push(index); }
             self.far.owed += owed_of(to);
         }
@@ -192,8 +204,9 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
     /// placed yet (an island reaches it if it ends up far) or is placed within 1 MiB back; else
     /// `over`, the inverted test branching 8 bytes on, then `b to`.
     pub(super) fn branch_if(&mut self, short: u32, over: u32, to: u32) {
-        let placed = self.block_at[to as usize];
-        let far = self.far.reach == Reach::Islands && placed != NONE && u64::from(self.here() - placed) > 1 << 20;
+        // Unresolved targets stay on the patch list for settlement.
+        let far = self.far.reach == Reach::Islands && self.block_at.get(idx(to))
+            .is_some_and(|&placed| placed != NONE && self.here().saturating_sub(placed) > 1 << 20);
         match far {
             true => {
                 self.put(over);
@@ -232,15 +245,18 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
         if self.far.reach == Reach::ShortOnly {
             return Ok(());
         }
-        while self.far.head < self.far.pending.len() && self.settled(self.far.pending[self.far.head]) {
-            let to = self.patches[self.far.pending[self.far.head] as usize].to;
-            self.far.owed = self.far.owed.saturating_sub(owed_of(to));
+        let first = loop {
+            let Some(&index) = self.far.pending.get(self.far.head) else { return Ok(()) };
+            let patch = self.pending_patch(index)?;
+            if !self.settled(patch.to) {
+                break patch;
+            }
+            self.far.owed = self.far.owed.saturating_sub(owed_of(patch.to));
             self.far.head += 1;
-        }
-        let Some(&first) = self.far.pending.get(self.far.head) else { return Ok(()) };
+        };
         let most = ISLAND_HEAD + self.far.owed;
         let here = u64::from(self.here());
-        if here + most + MARGIN <= deadline(self.patches[first as usize].at) {
+        if here + most + MARGIN <= deadline(first.at) {
             return Ok(());
         }
         self.island(here + most + 2 * MARGIN, true)
@@ -259,7 +275,10 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
         }
         // Where the last byte after the code may be: this island at its largest, the pool's
         // 8-alignment and its words, the data rows with their alignment.
-        let pool = 8 * (self.fixups.len() + self.words.len()) as u64;
+        let pool_limit = EmitError::TooLarge { what: "the combined literal and relocation pool byte count (u64)" };
+        let entries = self.out.fixups.len().checked_add(self.words.len()).ok_or(pool_limit)?;
+        let Ok(entries) = u64::try_from(entries) else { return Err(pool_limit) };
+        let pool = entries.checked_mul(8).ok_or(pool_limit)?;
         let bound = here + ISLAND_HEAD + self.far.owed + 8 + pool + self.far.data_bound + 1;
         self.island(bound, false)
     }
@@ -268,10 +287,19 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
     /// is not settled, in emission order; nothing when there is none. `fallthrough`: the code
     /// before may run into it, so it begins with `b over`.
     fn island(&mut self, bound: u64, fallthrough: bool) -> Result<(), EmitError> {
-        let due = self.far.pending[self.far.head..]
-            .iter()
-            .take_while(|&&index| deadline(self.patches[index as usize].at) < bound)
-            .any(|&index| !self.settled(index));
+        let pending = self.far.pending.get(self.far.head..)
+            .ok_or(EmitError::Record { why: "invalid pending branch cursor" })?;
+        let mut due = false;
+        for &index in pending {
+            let patch = self.pending_patch(index)?;
+            if deadline(patch.at) >= bound {
+                break;
+            }
+            if !self.settled(patch.to) {
+                due = true;
+                break;
+            }
+        }
         if !due {
             return Ok(());
         }
@@ -280,30 +308,27 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
         if fallthrough {
             self.put(enc::b(0));
         }
-        // The literal words copied into this island: (what, where), one copy each.
         let scratch = self.far.scratch;
-        let mut copies = with alloc = scratch { super::scratch_vec(Vec::<(Label, u32)>::new()) };
-        while self.far.head < self.far.pending.len() {
-            let index = self.far.pending[self.far.head];
-            let patch = self.patches[index as usize];
+        while let Some(&index) = self.far.pending.get(self.far.head) {
+            let patch = self.pending_patch(index)?;
             if deadline(patch.at) >= bound {
                 break;
             }
             self.far.head += 1;
             self.far.owed = self.far.owed.saturating_sub(owed_of(patch.to));
-            if self.settled(index) {
+            if self.settled(patch.to) {
                 continue;
             }
-            match patch.to {
+            let replacement = match patch.to {
                 Label::Block(block) => {
                     let veneer = self.here();
                     self.put_to(enc::b(0), Field::Imm26, Label::Block(block));
-                    self.patches[index as usize].to = Label::At(veneer);
+                    Patch { to: Label::At(veneer), ..patch }
                 }
                 Label::Data(row) => {
                     // The use site's `adr rd` becomes `b veneer`; the veneer makes the address
                     // in `rd` and branches back to the instruction after the use site.
-                    let rd = self.word_at(patch.at) & 31;
+                    let rd = self.word_at(patch.at)? & 31;
                     let veneer = self.here();
                     with alloc = scratch {
                         self.patches.push(Patch { at: veneer, field: Field::Far32, to: Label::Data(row) });
@@ -311,43 +336,47 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
                     self.far_adr(rd);
                     let back = Field::Imm26.patch(enc::b(0), i64::from(patch.at) + 4 - i64::from(self.here())).ok_or(too_far)?;
                     self.put(back);
-                    self.set(patch.at, enc::b(0));
-                    self.patches[index as usize] = Patch { at: patch.at, field: Field::Imm26, to: Label::At(veneer) };
+                    self.set(patch.at, enc::b(0))?;
+                    Patch { at: patch.at, field: Field::Imm26, to: Label::At(veneer) }
                 }
                 Label::Literal(literal) => {
-                    let at = match copies.iter().find(|&&(to, _)| to == patch.to) {
-                        Some(&(_, at)) => at,
-                        None => {
-                            let at = self.word_copy();
-                            let place = self.fixups[literal as usize].place;
-                            with alloc = scratch {
-                                self.far.fixups.push(Fixup { at, place });
-                                copies.push((patch.to, at));
-                            }
-                            at
-                        }
-                    };
-                    self.patches[index as usize].to = Label::At(at);
+                    let i = idx(literal);
+                    let missing = EmitError::Record { why: "missing island literal" };
+                    let place = self.out.fixups.get(i).ok_or(missing)?.place;
+                    if i >= self.far.literal_copies.len() {
+                        with alloc = scratch { self.far.literal_copies.resize(i + 1, NONE); }
+                    }
+                    let mut at = *self.far.literal_copies.get(i).ok_or(missing)?;
+                    if at == NONE || at < over {
+                        at = self.word_copy();
+                        with alloc = scratch { self.far.fixups.push(Fixup { at, place }); }
+                        *self.far.literal_copies.get_mut(i).ok_or(missing)? = at;
+                    }
+                    Patch { to: Label::At(at), ..patch }
                 }
                 Label::Word(word) => {
-                    let at = match copies.iter().find(|&&(to, _)| to == patch.to) {
-                        Some(&(_, at)) => at,
-                        None => {
-                            let at = self.word_copy();
-                            let to = self.words[word as usize];
-                            self.relocs.push(Reloc { at, to, addend: 0 });
-                            with alloc = scratch { copies.push((patch.to, at)); }
-                            at
-                        }
-                    };
-                    self.patches[index as usize].to = Label::At(at);
+                    let i = idx(word);
+                    let missing = EmitError::Record { why: "missing island word" };
+                    let to = *self.words.get(i).ok_or(missing)?;
+                    if i >= self.far.word_copies.len() {
+                        with alloc = scratch { self.far.word_copies.resize(i + 1, NONE); }
+                    }
+                    let mut at = *self.far.word_copies.get(i).ok_or(missing)?;
+                    if at == NONE || at < over {
+                        at = self.word_copy();
+                        self.out.relocs.push(Reloc { at, to, addend: 0 });
+                        *self.far.word_copies.get_mut(i).ok_or(missing)? = at;
+                    }
+                    Patch { to: Label::At(at), ..patch }
                 }
-                Label::At(_) => {}
-            }
+                Label::At(_) => patch,
+            };
+            *self.patches.get_mut(idx(index))
+                .ok_or(EmitError::Record { why: "lost branch patch during island emission" })? = replacement;
         }
         if fallthrough {
             let word = Field::Imm26.patch(enc::b(0), i64::from(self.here()) - i64::from(over)).ok_or(too_far)?;
-            self.set(over, word);
+            self.set(over, word)?;
         }
         Ok(())
     }
@@ -359,7 +388,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
             self.put(NOP);
         }
         let at = self.here();
-        self.code.extend_from_slice(&[0; 8]);
+        self.out.bytes.extend_from_slice(&[0; 8]);
         at
     }
 }

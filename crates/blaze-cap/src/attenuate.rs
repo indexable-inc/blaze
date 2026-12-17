@@ -7,17 +7,23 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, cap::CompactVec, replace_linear};
+use blaze_own::{
+    BrandedAlloc, DropWith, Erased,
+    cap::{BTreeSet, CompactVec},
+    replace_linear,
+};
 use blaze_text::{Put, Show, Writes};
 
+use crate::Scoped;
 use crate::plant::CapPlant;
 use crate::policy::{
-    CapError, CapabilityPolicy, EnvDenyCause, FixedHost, FixedName, FixedPath, FsAccess,
-    FsDenyCause, NetDenyCause, NetKind, ProcDenyCause, ResourceLimits, SensitivePathKind,
-    push_unique,
+    CapError, CapSet, CapabilityPolicy, EnvDenyCause, FixedHost, FixedName, FixedPath, FsAccess,
+    FsDenyCause, NetDenyCause, NetKind, PathError, PolicyRules, ProcDenyCause, ResourceLimits,
+    SensitivePathKind, push_unique,
 };
 
 /// Dense typed crate identifier passed from Lean-4 SFI `x23` PAL hostcalls.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct CrateId(pub u32);
@@ -111,7 +117,7 @@ pub enum DenyReason {
     /// Path was relative, contained `..`/`.` segments, `//`, trailing `/`, or control bytes.
     NonCanonicalPath,
     /// Host literal failed canonical validation.
-    InvalidHost,
+    InvalidHost(PathError),
     /// Blocked by built-in cloud metadata endpoint protection (`169.254.169.254`,
     /// `fd00:ec2::254`, `metadata.google.internal`).
     CloudMetadataIpDenied,
@@ -138,8 +144,8 @@ impl Show for DenyReason {
             Self::NonCanonicalPath => {
                 let _ = out.str("path is non-canonical or contains traversal ('..'/'.')");
             }
-            Self::InvalidHost => {
-                let _ = out.str("host is empty or malformed");
+            Self::InvalidHost(cause) => {
+                let _ = out.str("host is empty or malformed: ").show(cause);
             }
             Self::CloudMetadataIpDenied => {
                 let _ = out.str("blocked by built-in cloud metadata endpoint protection");
@@ -157,6 +163,7 @@ impl Show for DenyReason {
 /// Actionable structured capability denial returned by [`CapabilityBroker`].
 ///
 /// Formats with zero `core::fmt` via [`write_cap_denied`] or [`Show`].
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CapDenied {
     pub crate_id: CrateId,
@@ -297,7 +304,7 @@ impl<'id> CapabilityPolicy<'id> {
         alloc: &BrandedAlloc<'id, A>,
         plant: CapPlant,
     ) -> Result<Self, CapError> {
-        if plant == CapPlant::AttenuateUnionInsteadOfIntersection {
+        if plant.active(CapPlant::AttenuateUnionInsteadOfIntersection) {
             return self.attenuate_planted_union(requested, alloc);
         }
 
@@ -311,8 +318,16 @@ impl<'id> CapabilityPolicy<'id> {
             limits: self.limits.attenuate(requested.limits),
             ..Self::pure_dependency()
         };
-        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
+        out.try_populate(alloc, |out| self.intersect_rules(requested, out, alloc, plant))
+    }
 
+    fn intersect_rules<A: Allocator>(
+        &self,
+        requested: &Self,
+        out: &mut Self,
+        alloc: &BrandedAlloc<'id, A>,
+        plant: CapPlant,
+    ) -> Result<(), CapError> {
         // Denies ALWAYS union: any deny in parent OR child stays denied.
         for &r in self.fs_deny.as_slice() {
             push_unique(&mut out.fs_deny, r, alloc)?;
@@ -353,13 +368,10 @@ impl<'id> CapabilityPolicy<'id> {
                 }
             }
             (false, false) => {
-                for r1 in self.fs_allow.as_slice() {
-                    for r2 in requested.fs_allow.as_slice() {
-                        if let Some(inter) = r1.intersect(r2, plant) {
-                            push_unique(&mut out.fs_allow, inter, alloc)?;
-                        }
-                    }
-                }
+                intersect_pairs(
+                    &self.fs_allow, &requested.fs_allow, &mut out.fs_allow, alloc,
+                    |a, b| a.intersect(b, plant),
+                )?;
             }
         }
 
@@ -377,13 +389,10 @@ impl<'id> CapabilityPolicy<'id> {
                 }
             }
             (false, false) => {
-                for r1 in self.net_allow.as_slice() {
-                    for r2 in requested.net_allow.as_slice() {
-                        if let Some(inter) = r1.intersect(r2) {
-                            push_unique(&mut out.net_allow, inter, alloc)?;
-                        }
-                    }
-                }
+                intersect_pairs(
+                    &self.net_allow, &requested.net_allow, &mut out.net_allow, alloc,
+                    |a, b| a.intersect(b),
+                )?;
             }
         }
 
@@ -446,7 +455,7 @@ impl<'id> CapabilityPolicy<'id> {
                 }
             }
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(())
     }
 
     /// Deliberately broken union attenuation for the `AttenuateUnionInsteadOfIntersection`
@@ -470,7 +479,15 @@ impl<'id> CapabilityPolicy<'id> {
             },
             ..Self::pure_dependency()
         };
-        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
+        out.try_populate(alloc, |out| self.union_rules(requested, out, alloc))
+    }
+
+    fn union_rules<A: Allocator>(
+        &self,
+        requested: &Self,
+        out: &mut Self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), CapError> {
         for &r in self.fs_allow.as_slice() {
             push_unique(&mut out.fs_allow, r, alloc)?;
         }
@@ -495,8 +512,34 @@ impl<'id> CapabilityPolicy<'id> {
         for &r in requested.proc_allow.as_slice() {
             push_unique(&mut out.proc_allow, r, alloc)?;
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(())
     }
+}
+
+// Many pairs can produce the same intersection. Index results to avoid
+// adding a third linear scan per pair, and release the index even on OOM.
+fn intersect_pairs<'id, T: Copy + Ord, A: Allocator>(
+    left: &PolicyRules<'id, T>,
+    right: &PolicyRules<'id, T>,
+    out: &mut PolicyRules<'id, T>,
+    alloc: &BrandedAlloc<'id, A>,
+    intersect: impl Fn(&T, &T) -> Option<T>,
+) -> Result<(), CapError> {
+    let erased = Erased::new(alloc.alloc());
+    let mut seen = Scoped::new(BTreeSet::new(), erased.handle());
+    for a in left.iter() {
+        for b in right.iter() {
+            if let Some(rule) = intersect(a, b) {
+                let fresh = with alloc = erased.handle() {
+                    seen.try_insert(rule).map_err(|r| CapError::Alloc(r.why))?
+                };
+                if fresh {
+                    out.try_extend_from_slice(alloc, &[rule])?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One registered crate entry inside [`CrateCapabilityTable`].
@@ -509,8 +552,8 @@ struct CratePolicyEntry<'id> {
 
 /// Per-crate capability isolation table mapping [`CrateId`] -> [`CapabilityPolicy`].
 ///
-/// Every transitive dependency defaults to [`CapabilityPolicy::pure_dependency`] (ZERO
-/// capabilities) unless explicitly granted an attenuated subset of the root crate's policy.
+/// Every transitive dependency defaults to [`CapabilityPolicy::pure_dependency`] (no host
+/// access) unless explicitly granted an attenuated subset of the root crate's policy.
 #[blaze::linear]
 pub struct CrateCapabilityTable<'id> {
     root_crate: CrateId,
@@ -532,16 +575,26 @@ impl<'id> CrateCapabilityTable<'id> {
             Ok(n) => n,
             Err(e) => return Err((root_policy, CapError::InvalidInput(e))),
         };
-        Ok(Self {
-            root_crate,
-            root_name: name,
-            root_policy,
-            entries: CompactVec::new(),
-            default_dep_policy: CapabilityPolicy::pure_dependency(),
-        })
+        Ok(Self::from_root(root_crate, name, root_policy))
     }
 
-    /// Registers a dependency crate name with zero capabilities (`pure_dependency()`) so denial
+    fn from_root(
+        root_crate: CrateId,
+        root_name: FixedName,
+        root_policy: CapabilityPolicy<'id>,
+    ) -> Self {
+        let mut default_dep_policy = CapabilityPolicy::pure_dependency();
+        default_dep_policy.limits = default_dep_policy.limits.attenuate(root_policy.limits);
+        Self {
+            root_crate,
+            root_name,
+            root_policy,
+            entries: CompactVec::new(),
+            default_dep_policy,
+        }
+    }
+
+    /// Registers a dependency crate name with no host access (`pure_dependency()`) so denial
     /// diagnostics name the exact crate (e.g. `serde_json`).
     pub fn register_pure_dependency<A: Allocator>(
         &mut self,
@@ -549,7 +602,7 @@ impl<'id> CrateCapabilityTable<'id> {
         crate_name: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
-        let empty = LinearGuard::new(CapabilityPolicy::pure_dependency(), |p: CapabilityPolicy<'id>| p.free(alloc));
+        let empty = Scoped::new(CapabilityPolicy::pure_dependency(), alloc);
         self.grant_crate_attenuated(crate_id, crate_name, &empty, alloc)
     }
 
@@ -563,33 +616,46 @@ impl<'id> CrateCapabilityTable<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
         let name = FixedName::from_name(crate_name)?;
-        let attenuated = LinearGuard::new(
-            self.root_policy.attenuate(requested, alloc)?,
-            |p: CapabilityPolicy<'id>| p.free(alloc),
-        );
+        let attenuated = Scoped::new(self.root_policy.attenuate(requested, alloc)?, alloc);
         if crate_id == self.root_crate {
-            let old = replace_linear(&mut self.root_policy, LinearGuard::dismiss(attenuated));
+            // Stage every intersection before publishing the narrower root. A failed
+            // allocation must leave the old root and its grants together.
+            let mut next = Scoped::new(Self::from_root(crate_id, name, attenuated.into_inner()), alloc);
+            let erased = Erased::new(alloc.alloc());
+            // No push can grow the table once a policy has been handed over.
+            with alloc = erased.handle() {
+                next.entries.try_reserve(self.entries.len())?;
+            }
+            for entry in self.entries.as_slice() {
+                let policy = next.root_policy.attenuate(&entry.policy, alloc)?;
+                with alloc = erased.handle() {
+                    next.entries.push(CratePolicyEntry {
+                        crate_id: entry.crate_id,
+                        crate_name: entry.crate_name,
+                        policy,
+                    });
+                }
+            }
+            let old = replace_linear(self, next.into_inner());
             old.free(alloc);
-            self.root_name = name;
             return Ok(());
         }
         // Replace existing entry if already registered.
         for entry in self.entries.as_mut_slice() {
             if entry.crate_id == crate_id {
-                let old = replace_linear(&mut entry.policy, LinearGuard::dismiss(attenuated));
+                let old = replace_linear(&mut entry.policy, attenuated.into_inner());
                 old.free(alloc);
                 entry.crate_name = name;
                 return Ok(());
             }
         }
-        // Reserve while the policy is guarded, so a failed allocation cannot strand it.
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
             self.entries.try_reserve(1)?;
             self.entries.push(CratePolicyEntry {
                 crate_id,
                 crate_name: name,
-                policy: LinearGuard::dismiss(attenuated),
+                policy: attenuated.into_inner(),
             });
         }
         Ok(())
@@ -618,11 +684,9 @@ impl<'id> CrateCapabilityTable<'id> {
     /// Frees the root policy and every registered crate policy in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let root = LinearGuard::new(self.root_policy, |p: CapabilityPolicy<'id>| p.free(alloc));
-        let default_dep = LinearGuard::new(self.default_dep_policy, |p: CapabilityPolicy<'id>| p.free(alloc));
+        let _root = Scoped::new(self.root_policy, alloc);
+        let _default_dep = Scoped::new(self.default_dep_policy, alloc);
         self.entries.drop_with_fn(alloc.alloc(), |entry| entry.policy.free(alloc));
-        drop(root);
-        drop(default_dep);
     }
 }
 
@@ -634,7 +698,7 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CrateCapabili
 
 /// Sans-IO capability broker invoked directly by Blaze's Lean-4 SFI `x23` PAL hostcalls.
 ///
-/// Every `check_*` call evaluates the calling crate's effective policy and either mints an
+/// Each hostcall evaluates the calling crate's effective policy and either mints an
 /// unforgeable Rule-74 [`CapGrant`] token or returns a structured actionable [`CapDenied`].
 #[blaze::linear]
 pub struct CapabilityBroker<'id> {
@@ -672,6 +736,12 @@ impl<'id> CapabilityBroker<'id> {
     #[inline]
     pub fn table_mut(&mut self) -> &mut CrateCapabilityTable<'id> {
         &mut self.table
+    }
+
+    /// Checks declared domains without issuing a hostcall grant or changing counters.
+    pub fn check_using_caps(&self, crate_id: CrateId, required: CapSet) -> Result<(), CapSet> {
+        let (_, policy) = self.table.lookup(crate_id);
+        policy.permits_caps(required)
     }
 
     /// Checks a filesystem hostcall for `crate_id`.
@@ -751,7 +821,7 @@ impl<'id> CapabilityBroker<'id> {
             Err(cause) => {
                 self.denials_recorded = self.denials_recorded.saturating_add(1);
                 let reason = match cause {
-                    NetDenyCause::InvalidHost => DenyReason::InvalidHost,
+                    NetDenyCause::InvalidHost(cause) => DenyReason::InvalidHost(cause),
                     NetDenyCause::CloudMetadataIp => DenyReason::CloudMetadataIpDenied,
                     NetDenyCause::ExplicitDeny => DenyReason::ExplicitDenyRule,
                     NetDenyCause::NotAllowed => {
@@ -844,4 +914,36 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CapabilityBro
     fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
         self.free(alloc);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn narrowing_root_restricts_existing_and_default_grants() {
+    use crate::tests::{ok, run_leak_checked};
+
+    run_leak_checked(|alloc| {
+        let mut root = CapabilityPolicy::allow_all();
+        root.limits.max_fuel = 10;
+        let table = match CrateCapabilityTable::new(CrateId::ROOT, "main", root) {
+            Ok(t) => t,
+            Err((p, _)) => {
+                p.free(alloc);
+                panic!("failed to build table");
+            }
+        };
+        let mut table = Scoped::new(table, alloc);
+        let dep = CrateId(1);
+        assert!(table.lookup(dep).1.limits.max_fuel == 10);
+        let request = Scoped::new(ok(CapabilityPolicy::workspace_dev_default("/work", alloc)), alloc);
+        ok(table.grant_crate_attenuated(dep, "dep", &request, alloc));
+        assert!(table.lookup(dep).1.evaluate_env("TERM").is_ok());
+        let mut narrow = Scoped::new(CapabilityPolicy::remote_run_default(), alloc);
+        narrow.limits.max_fuel = 1;
+        narrow.allow_stdio = false;
+        ok(table.grant_crate_attenuated(CrateId::ROOT, "main", &narrow, alloc));
+        assert!(table.lookup(dep).1.evaluate_env("TERM").is_err());
+        assert!(!table.lookup(dep).1.allow_stdio);
+        assert!(table.lookup(dep).1.limits.max_fuel == 1);
+        assert!(table.lookup(CrateId(2)).1.limits.max_fuel == 1);
+    });
 }

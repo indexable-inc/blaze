@@ -1,52 +1,42 @@
 //! Trait-shape dependencies for the instance key, gathered before codegen.
 
-use core::alloc::Allocator;
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use blaze_typeck::{
     AdjustKind, AdtKind, BodyView, Checked, Expr, ExprId, ItemKey, List, PNode, PTy,
 };
 
 use crate::checked_lookup::adjustments;
+use crate::guarded::scratch;
 use crate::layout::{LayoutCx, Layouts};
 use crate::vtable::{ObjectRead, Shape, Upcast, VtableError, Word};
-use crate::{Adts, BuildError, Subst, ground, ground_own};
+use crate::{Adts, BuildError, Subst, ground_own};
 
-pub(crate) fn read<A: Allocator + Copy>(
+pub(crate) fn read(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
-    alloc: A,
-) -> Result<Vec<ObjectRead, A>, BuildError> {
-    let mut callee_by_expr = Vec::new_in(alloc);
-    if !checked.callees.is_empty() {
-        callee_by_expr.resize(body.exprs.len(), usize::MAX);
-        // Populate first-occurrence index per `ExprId` (identical to `.iter().position()`),
-        // reducing `Reads::call` callee lookup from O(E * C) to O(E + C).
-        for (at, &expr) in checked.callees.column::<0>().iter().enumerate() {
-            if let Some(slot) = callee_by_expr.get_mut(expr.ix())
-                && *slot == usize::MAX
-            {
-                *slot = at;
-            }
-        }
-    }
+) -> Result<Vec<ObjectRead>, BuildError> using alloc: Alloc<'_> {
+    let expressions = checked.callees.column::<0>();
+    let count = if expressions.is_empty() { 0 } else { body.exprs.len() };
+    let mut rows = scratch(Vec::from_elem(usize::MAX, count), alloc);
+    index_callees(&mut rows, expressions)?;
     let mut reads = Reads {
         body,
         checked,
-        callee_by_expr,
+        callee_by_expr: &rows,
         subst,
         adts,
         layouts: Layouts::new_in(alloc),
-        alloc,
     };
-    let mut out = Vec::new_in(alloc);
+    let mut out = scratch(Vec::new(), alloc);
     for (index, &expr) in body.exprs.iter().enumerate() {
-        let expression = ExprId(index as u32);
-        if let Some((method, self_ty)) = reads.call(expr, expression)?
-            && let Some(row) = reads.method_slot(expression, method, self_ty)?
-        {
-            out.push(row);
+        let expression = ExprId(u32::try_from(index).map_err(|_| malformed("an expression index beyond u32"))?);
+        if let Some((method, self_ty)) = reads.call(expr, expression)? {
+            if let Some(row) = reads.method_slot(expression, method, self_ty)? {
+                out.push(row);
+            }
         }
         let mut previous = None;
         for (kind, target) in adjustments(checked, expression).iter() {
@@ -55,10 +45,10 @@ pub(crate) fn read<A: Allocator + Copy>(
             match kind {
                 AdjustKind::Deref { overloaded: Some(m) } => {
                     let self_ty = reads.ground(before)?;
-                    if let Some(method) = adts.deref_fn(m)
-                        && let Some(row) = reads.method_slot(expression, method, self_ty)?
-                    {
-                        out.push(row);
+                    if let Some(method) = adts.deref_fn(m) {
+                        if let Some(row) = reads.method_slot(expression, method, self_ty)? {
+                            out.push(row);
+                        }
                     }
                 }
                 AdjustKind::Unsize => {
@@ -68,28 +58,60 @@ pub(crate) fn read<A: Allocator + Copy>(
                         out.push(row);
                     }
                 }
-                _ => {}
+                AdjustKind::Deref { overloaded: None } | AdjustKind::NeverToAny
+                | AdjustKind::Borrow { .. } | AdjustKind::ReifyFnPointer
+                | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer
+                | AdjustKind::MutToConstPointer | AdjustKind::UnionInject { .. }
+                | AdjustKind::UnionWiden | AdjustKind::RecordProject | AdjustKind::UniformityWiden => {}
             }
         }
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
-struct Reads<'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
+struct Reads<'b, 'v, 'c, 'g, 's, 't, 'a> {
     body: &'b BodyView<'v>,
     checked: &'b Checked<'c>,
-    callee_by_expr: Vec<usize, A>,
+    callee_by_expr: &'b [usize],
     subst: &'g mut Subst<'s, 't>,
     adts: &'b dyn Adts,
-    layouts: Layouts<A>,
-    alloc: A,
+    layouts: Layouts<Alloc<'a>>,
 }
 
 fn malformed(what: &'static str) -> BuildError {
     BuildError::Malformed { what }
 }
 
-impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
+/// Keep the first row per expression and reject rows outside this body.
+fn index_callees(rows: &mut [usize], expressions: &[ExprId]) -> Result<(), BuildError> {
+    for (at, &expr) in expressions.iter().enumerate() {
+        let slot = rows.get_mut(expr.ix()).ok_or(malformed("a checked callee outside its body"))?;
+        if *slot == usize::MAX {
+            *slot = at;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_in_body_callees_can_enter_the_index() {
+        let ids = [ExprId(1), ExprId(1), ExprId(2)];
+        let mut rows = [usize::MAX; 3];
+        if let Err(err) = index_callees(&mut rows, &ids) {
+            panic!("indexing in-body callees failed: {err:?}");
+        }
+        assert_eq!(rows, [usize::MAX, 0, 2]);
+        assert!(matches!(index_callees(&mut [usize::MAX; 2], &ids), Err(BuildError::Malformed { .. })));
+        assert!(index_callees(&mut [], &[ExprId(0)]).is_err());
+        assert!(index_callees(&mut [], &[]).is_ok());
+    }
+}
+
+impl Reads<'_, '_, '_, '_, '_, '_, '_> {
     fn expr_ty(&self, expr: ExprId) -> Result<PTy, BuildError> {
         self.checked
             .expr_ty
@@ -120,7 +142,7 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
                 .types
                 .view()
                 .node(ty)
-                .map_err(|_| malformed("a callee outside the checked type table"))?
+                .map_err(BuildError::Erasure)?
             {
                 return self.first_arg(item, args);
             }
@@ -139,10 +161,10 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
                 Ok(None)
             };
         };
-        self.first_arg(
-            self.checked.callees.column::<1>()[at],
-            self.checked.callees.column::<2>()[at],
-        )
+        let (&item, &args) = self.checked.callees.column::<1>().get(at)
+            .zip(self.checked.callees.column::<2>().get(at))
+            .ok_or(malformed("an incomplete checked callee row"))?;
+        self.first_arg(item, args)
     }
 
     fn first_arg(
@@ -155,14 +177,14 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
             .types
             .view()
             .list(args)
-            .map_err(|_| malformed("a callee argument list outside the checked type table"))?
+            .map_err(BuildError::Erasure)?
             .first()
             .copied();
         first.map(|ty| self.ground(ty).map(|ground| (item, ground))).transpose()
     }
 
     fn node(&self, ty: PTy) -> Result<PNode, BuildError> {
-        self.subst.ground.view().node(ty).map_err(|_| malformed("a type outside the ground table"))
+        self.subst.ground.view().node(ty).map_err(BuildError::Erasure)
     }
 
     fn principal(&self, ty: PTy) -> Result<Option<ItemKey>, BuildError> {
@@ -172,14 +194,12 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
             .ground
             .view()
             .list(predicates)
-            .map_err(|_| malformed("a trait object's predicates outside the ground table"))?
+            .map_err(BuildError::Erasure)?
             .first()
             .copied()
             .ok_or(malformed("a trait object without predicates"))?;
-        Ok(match self.node(first)? {
-            PNode::ExTrait(key, _) => Some(key),
-            _ => None,
-        })
+        let PNode::ExTrait(key, _) = self.node(first)? else { return Ok(None) };
+        Ok(Some(key))
     }
 
     fn shape(&self, expr: ExprId, principal: ItemKey) -> Result<Shape<'_>, BuildError> {
@@ -269,8 +289,17 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
                     from = a;
                     to = b;
                 }
-                _ if pointee => return Ok(None),
-                _ => {
+                (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_), _) => {
+                    if pointee {
+                        return Ok(None);
+                    }
                     return Err(BuildError::Unsupported {
                         expr,
                         what: "an unsize without a known pointee",
@@ -291,16 +320,19 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
         to: PTy,
         tail: bool,
     ) -> Result<(PTy, PTy), BuildError> {
-        let mut a = Vec::new_in(self.alloc);
-        let mut b = Vec::new_in(self.alloc);
+        let alloc = self.layouts.alloc();
+        let mut a = scratch(Vec::new(), alloc);
+        let mut b = scratch(Vec::new(), alloc);
         let mut cx = LayoutCx {
             ground: self.subst.ground,
             facts: self.adts.facts(),
             scratch: self.subst.scratch,
         };
         let layout_error = crate::shims::layout_error;
-        self.layouts.field_types(from, &mut cx, &mut a).map_err(layout_error)?;
-        self.layouts.field_types(to, &mut cx, &mut b).map_err(layout_error)?;
+        with alloc = alloc {
+            self.layouts.field_types(from, &mut cx, &mut a).map_err(layout_error)?;
+            self.layouts.field_types(to, &mut cx, &mut b).map_err(layout_error)?;
+        }
         if a.len() != b.len() {
             return Err(malformed("an unsized struct with different field counts"));
         }

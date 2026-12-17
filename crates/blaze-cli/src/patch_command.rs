@@ -2,7 +2,7 @@
 //! functions into a `BZOV01` startup GOT-overlay against `<target-bin>.blaze-slots` and
 //! launches `<target-bin>` with `BLAZE_OVERLAY` set.
 
-use blaze_own::Vec;
+use blaze_build_script::guarded::GuardedVec;
 use bstd::Cx;
 use bstd::entry::Status;
 use bstd::fs::Fs;
@@ -30,7 +30,7 @@ pub(crate) fn command(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
-    let mut packages = Vec::new_in(cx.frame());
+    let mut packages = GuardedVec::new_in(blaze_own::Alloc::of(cx.frame()));
     let mut flags = crate::parse_flags(args, |name| packages.push(name))?;
     let Some(target_bin) = flags.dir.take() else {
         return Err(CliError::Usage("`blaze patch` requires `<target-bin>`"));
@@ -44,7 +44,9 @@ pub(crate) fn command(
         crate::guarded::format_scratch(heap.alloc(), format_args!("{target_bin}.bzov"));
     let slots_path = flags.patch_slots.unwrap_or(default_slots.0.as_str());
     let overlay_out = flags.patch_overlay_out.unwrap_or(default_overlay.0.as_str());
-    if overlay_out == target_bin || overlay_out == slots_path {
+    // The output writer strips all leading "./" components before publication.
+    let overlay_path = overlay_out.trim_start_matches("./");
+    if overlay_path == target_bin.trim_start_matches("./") || overlay_path == slots_path.trim_start_matches("./") {
         return Err(CliError::Usage(
             "`--overlay-out` must not overwrite `<target-bin>` or its `.blaze-slots` sidecar",
         ));
@@ -105,11 +107,10 @@ pub(crate) fn command(
     }
 
     // Launch `<target-bin>` with `BLAZE_OVERLAY` (and custom `BLAZE_OVERLAY_SLOTS` if supplied).
-    let mut launch_env: Vec<(&str, &str), _> = Vec::new_in(cx.frame());
-    launch_env.push(("BLAZE_OVERLAY", overlay_out));
-    if flags.patch_slots.is_some() {
-        launch_env.push(("BLAZE_OVERLAY_SLOTS", slots_path));
-    }
+    let overlay = ("BLAZE_OVERLAY", overlay_out);
+    let explicit = [overlay, ("BLAZE_OVERLAY_SLOTS", slots_path)];
+    let default = [overlay];
+    let launch_env: &[(&str, &str)] = if flags.patch_slots.is_some() { &explicit } else { &default };
 
     let spawner = host
         .spawner()
@@ -118,17 +119,18 @@ pub(crate) fn command(
         program: target_bin,
         arg0: Some(target_bin),
         args: flags.program.as_slice(),
-        env: launch_env.as_slice(),
+        env: launch_env,
         dir: ".",
         streams: bstd::procs::Streams::INHERIT,
         own_group: false,
         parent_death: bstd::procs::ParentDeath::STRONGEST,
     };
+    // Acquire the guard before spawning so a refused guard cannot leave a child unowned.
+    let held = bstd::procs::ForegroundGuard::enter()
+        .map_err(|_| CliError::Text { what: "failed to enter foreground guard for patched child" })?;
     let bstd::procs::Started { mut child, pipes: _ } = spawner
         .start(cx, &spec)
         .map_err(|_| CliError::Text { what: "failed to launch target binary under BLAZE_OVERLAY" })?;
-    let held = bstd::procs::ForegroundGuard::enter()
-        .map_err(|_| CliError::Text { what: "failed to enter foreground guard for patched child" })?;
     let exit = loop {
         match child
             .wait(bstd::Deadline::NEVER)

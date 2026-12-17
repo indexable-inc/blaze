@@ -14,6 +14,7 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{ThroughScratch, through_in};
 use crate::kind::{AmbiguityKind, BindingState, Def, Visibility};
 use crate::module_scope::{GlobEdge, Globs};
+use crate::tests::small;
 use crate::through::{Asker, Node, Passed, SeenFrom, Sources, Through, merge};
 
 pub(super) const K1: CrateItemKey = CrateItemKey(ContentId([1; 32]));
@@ -30,7 +31,7 @@ pub(super) fn item(n: u32) -> ItemKey {
 /// The number [`item`] put in `key`.
 fn number(key: ItemKey) -> usize {
     let b = key.0.0;
-    u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize
+    crate::column::wide(u32::from_le_bytes([b[8], b[9], b[10], b[11]]))
 }
 
 pub(super) fn heap() -> Alloc<'static> {
@@ -165,7 +166,9 @@ fn reference_walk<'w, W: Sources<'w>>(
                 }
                 let Some(j) = keys.iter().position(|k| *k == e.source.key) else { continue };
                 let Some(p) = vals[j] else { continue };
-                if !p.vis.visible_from(asker) {
+                // A module must see both the binding and its own re-export scope.
+                // Only then does narrowing stay on its ordered chain of scopes.
+                if !e.vis.visible_from(asker) || !p.vis.visible_from(asker) {
                     continue;
                 }
                 let p = Passed { vis: Visibility::narrower(e.vis, p.vis, asker), ..p };
@@ -194,7 +197,7 @@ fn vis(tape: &Tape) -> Visibility {
         0 => Visibility::Public,
         1 => Visibility::Crate(K1),
         2 => Visibility::Crate(K2),
-        _ => Visibility::Restricted(item(MODULES[tape.below(4, "restricted to") as usize])),
+        _ => Visibility::Restricted(item(MODULES[tape.index(4, "restricted to")])),
     }
 }
 
@@ -208,14 +211,14 @@ pub(super) fn draw(tape: &Tape) -> ScratchVec<'static, Spec> {
 }
 
 fn draw_graph(tape: &Tape) -> ScratchVec<'static, Spec> using alloc: Alloc<'static> {
-    let n = 1 + tape.below(300, "sources") as u32;
+    let n = 1 + small(tape, 300, "sources");
     let mut graph: ScratchVec<'static, Spec> = ScratchVec::new_in(alloc);
     for i in 0..n {
         let kind = if i == 0 { 9 } else { tape.below(10, "kind") };
         let spec = match kind {
             0 => Spec::Value(None),
             1 | 2 => {
-                let def = Def::module(item(200_000 + tape.below(3, "def") as u32));
+                let def = Def::module(item(200_000 + small(tape, 3, "def")));
                 let state = if tape.coin("ambiguous") {
                     BindingState::Ambiguous(AmbiguityKind::GlobVsGlob)
                 } else {
@@ -227,7 +230,7 @@ fn draw_graph(tape: &Tape) -> ScratchVec<'static, Spec> using alloc: Alloc<'stat
             _ => {
                 let mut edges = ScratchVec::new_in(alloc);
                 for _ in 0..tape.below(6, "edges") {
-                    let to = tape.below(u64::from(n), "edge to") as u32;
+                    let to = small(tape, n, "edge to");
                     edges.push(GlobEdge { source: Def::module(item(to)), vis: vis(tape), expansion: 0 });
                 }
                 let mut chain = ScratchVec::new_in(alloc);
@@ -288,6 +291,162 @@ fn agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 #[test]
 fn through_in_is_the_old_walk() {
     blaze_sim::control(Config::cases(300), Plant::None, Plant::LastEdgeIgnored, "differs from the reference", agrees);
+}
+
+#[test]
+fn visibility_laws_include_invisible_restrictions_and_foreign_crates() {
+    let chain = [item(9), item(1)];
+    let asker = Asker { krate: K1, chain: &chain };
+    // Narrowest first. Off-chain restrictions and foreign crates use key order
+    // within their respective groups, even when neither operand is visible.
+    let ordered = [
+        Visibility::Restricted(item(2)),
+        Visibility::Restricted(item(3)),
+        Visibility::Restricted(chain[0]),
+        Visibility::Restricted(chain[1]),
+        Visibility::Crate(K2),
+        Visibility::Crate(CrateItemKey(ContentId([3; 32]))),
+        Visibility::Crate(K1),
+        Visibility::Public,
+    ];
+    let binding = |vis| Passed { def: Def::module(item(4)), vis, state: BindingState::Determined };
+    let join = |x, y| merge(Some(x), y, asker);
+    for (i, &x) in ordered.iter().enumerate() {
+        let a = binding(x);
+        assert_eq!(x.narrower(x, asker), x);
+        assert_eq!(x.wider(x, asker), x);
+        assert_eq!(join(a, a), a);
+        for (j, &y) in ordered.iter().enumerate() {
+            let b = binding(y);
+            let narrow = x.narrower(y, asker);
+            let wide = x.wider(y, asker);
+            assert_eq!(narrow, ordered[i.min(j)]);
+            assert_eq!(wide, ordered[i.max(j)]);
+            assert_eq!(join(a, b), binding(wide));
+            assert_eq!(narrow, y.narrower(x, asker));
+            assert_eq!(wide, y.wider(x, asker));
+            assert_eq!(join(a, b), join(b, a));
+            for z in ordered {
+                let c = binding(z);
+                assert_eq!(narrow.narrower(z, asker), x.narrower(y.narrower(z, asker), asker));
+                assert_eq!(wide.wider(z, asker), x.wider(y.wider(z, asker), asker));
+                assert_eq!(join(join(a, b), c), join(a, join(b, c)));
+            }
+        }
+    }
+}
+
+#[test]
+fn merge_joins_visibility_independently_of_the_canonical_def() {
+    let chain = [item(1), item(9)];
+    let asker = Asker { krate: K1, chain: &chain };
+    let a = Passed { def: Def::module(item(4)), vis: Visibility::Restricted(chain[0]), state: BindingState::Determined };
+    let b = Passed { def: Def::module(item(5)), vis: Visibility::Public, ..a };
+    let c = Passed { vis: Visibility::Crate(K1), state: BindingState::Ambiguous(AmbiguityKind::GlobVsExpanded), ..a };
+    let d = Passed { vis: Visibility::Restricted(chain[1]), state: BindingState::Ambiguous(AmbiguityKind::GlobVsOuter), ..a };
+    let join = |x, y| merge(Some(x), y, asker);
+    let conflict = Passed { vis: Visibility::Public, state: BindingState::Ambiguous(AmbiguityKind::GlobVsGlob), ..a };
+    assert_eq!(join(a, b), conflict);
+    assert_eq!(join(b, a), conflict);
+    assert_eq!(join(c, d), c);
+    let inputs = [a, b, c, d, conflict];
+    for x in inputs {
+        assert_eq!(join(x, x), x);
+        for y in inputs {
+            let xy = join(x, y);
+            assert_eq!(xy, join(y, x));
+            assert_eq!(xy.vis.narrower(x.vis, asker), x.vis);
+            for z in inputs {
+                assert_eq!(join(xy, z), join(x, join(y, z)));
+            }
+        }
+    }
+}
+
+fn imports(i: u32, targets: &[u32]) -> Spec using alloc: Alloc<'static> {
+    let mut chain = ScratchVec::new_in(alloc);
+    chain.push(item(i));
+    let mut edges = ScratchVec::new_in(alloc);
+    for &to in targets {
+        edges.push(GlobEdge { source: Def::module(item(to)), vis: Visibility::Public, expansion: 0 });
+    }
+    Spec::Edges { edges, krate: K1, chain }
+}
+
+#[test]
+fn invisible_reexports_cannot_leak_through_a_self_cycle() {
+    with alloc = heap() {
+        // R = 0, A = 1, B = 2, T = 3. A's chain contains only A, so neither
+        // the direct route to T nor the later route through B can feed R.
+        let terminal = Passed { def: Def::module(item(3)), vis: Visibility::Public, state: BindingState::Determined };
+        let mut a = imports(1, &[1, 3, 2]);
+        let Spec::Edges { edges, .. } = &mut a else { unreachable!("imports constructs edges") };
+        edges[1].vis = Visibility::Restricted(item(0));
+        edges[2].vis = Visibility::Restricted(item(2));
+        let graph = [imports(0, &[0, 1]), a, imports(2, &[3]), Spec::Value(Some(terminal))];
+        let mut scratch = ThroughScratch::new_in(heap());
+        for root in [Def::module(item(0)), Def::module(item(1))] {
+            let got = through_in(&mut Reader::new(&graph), root, &mut scratch);
+            assert_eq!(got, Ok(None));
+            assert_eq!(got, reference(&mut Reader::new(&graph), root, heap(), Plant::None));
+        }
+    }
+}
+
+#[test]
+fn a_late_public_route_exposes_the_conflict_outside_the_restriction() {
+    with alloc = heap() {
+        let small = Passed { def: Def::module(item(5)), vis: Visibility::Restricted(item(1)), state: BindingState::Determined };
+        let large = Passed { def: Def::module(item(6)), vis: Visibility::Public, ..small };
+        let conflict = Passed { vis: Visibility::Public, state: BindingState::Ambiguous(AmbiguityKind::GlobVsGlob), ..small };
+        // 1 sees the restricted value directly, then the public value via both
+        // arms of a diamond. 3 also imports back from 1. Only 1 sees its restriction.
+        let mut graph = [
+            imports(0, &[1]),
+            imports(1, &[4, 2, 3, 6]),
+            imports(2, &[5]),
+            imports(3, &[5, 1]),
+            Spec::Value(Some(small)),
+            Spec::Value(Some(large)),
+            Spec::Halt(Halt::Open),
+        ];
+        let root = Def::module(item(0));
+        let mut scratch = ThroughScratch::new_in(heap());
+        for expected in [Ok(Some(conflict)), Err(Through::Stop(Halt::Open))] {
+            let got = through_in(&mut Reader::new(&graph), root, &mut scratch);
+            assert_eq!(got, expected);
+            assert_eq!(got, reference(&mut Reader::new(&graph), root, heap(), Plant::None));
+            graph[5] = Spec::Value(None);
+        }
+    }
+}
+
+#[test]
+fn duplicate_self_edges_queue_one_revisit() {
+    with alloc = heap() {
+        let value = Passed { def: Def::module(item(1)), vis: Visibility::Public, state: BindingState::Determined };
+        let graph = [imports(0, &[0, 0, 1, 1]), Spec::Value(Some(value))];
+        let mut scratch = ThroughScratch::new_in(heap());
+        let got = through_in(&mut Reader::new(&graph), Def::module(item(0)), &mut scratch);
+        assert_eq!(got, Ok(Some(value)));
+        assert_eq!(scratch.pops, 2);
+    }
+}
+
+#[test]
+fn a_chain_recomputes_each_importer_once() {
+    with alloc = heap() {
+        let mut graph = ScratchVec::new_in(heap());
+        for i in 0..256 {
+            graph.push(imports(i, &[i + 1]));
+        }
+        let value = Passed { def: Def::module(item(256)), vis: Visibility::Public, state: BindingState::Determined };
+        graph.push(Spec::Value(Some(value)));
+        let mut scratch = ThroughScratch::new_in(heap());
+        let got = through_in(&mut Reader::new(&graph), Def::module(item(0)), &mut scratch);
+        assert_eq!(got, Ok(Some(value)));
+        assert_eq!(scratch.pops, 256);
+    }
 }
 
 /// The counter test: a ring of 40 glob nodes, a value entering at its far end, needs about 40

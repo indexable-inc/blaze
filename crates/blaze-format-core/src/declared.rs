@@ -35,12 +35,12 @@
 //! which is identity, not soundness: a wrong one refuses buffers, it never misreads one.
 
 use core::any::TypeId;
-use core::mem::size_of;
+use core::mem::{align_of, size_of};
 use core::mem::type_info::{self, Type, TypeKind};
 
 use crate::{
-    FormatError, Record, SchemaHash, WordTables, check_field, check_field_shallow, field_columns,
-    raw,
+    ColumnError, FormatError, Record, SchemaHash, WordTables, check_field, check_field_shallow,
+    field_columns, raw,
 };
 
 /// A record declared in safe code: its schema, and its layout, which the format checks against
@@ -56,7 +56,7 @@ pub trait Declared: Copy + 'static {
 /// Asserts at compile time that `T`'s declaration is its type's: what [`crate::record!`] writes
 /// beside the struct, so a wrong declaration is refused there and at `cargo check`.
 pub const fn assert_declared<T: Declared>() {
-    <T::Layout as Layout<T>>::VERDICT.assert();
+    let () = <T as Record>::VERIFIED;
 }
 
 mod sealed {
@@ -74,29 +74,81 @@ pub enum Verdict {
     FieldCount,
     /// A list whose type at some place is not the struct's field's there.
     FieldType,
+    /// A field whose alignment is stricter than the struct's or whose offset is misaligned for
+    /// that field (for example a `#[repr(packed)]` struct).
+    MisalignedField,
     /// Fields whose sizes don't sum to the struct's: there is padding.
     Padding,
+    /// A by-value field (or element inside one) whose own [`Declared`] layout is not sound.
+    UnsoundField,
     /// [`ByteEnum`] of a type that is not an enum of one byte whose variants hold nothing.
     NotAByteEnum,
 }
 
 impl Verdict {
+    /// Whether this verdict is [`Verdict::Sound`].
+    pub const fn is_sound(self) -> bool {
+        match self {
+            Verdict::Sound => true,
+            Verdict::NotAStruct
+            | Verdict::FieldCount
+            | Verdict::FieldType
+            | Verdict::MisalignedField
+            | Verdict::Padding
+            | Verdict::UnsoundField
+            | Verdict::NotAByteEnum => false,
+        }
+    }
+
     /// Panics, at compile time where it is a constant, unless the declaration is sound.
     pub const fn assert(self) {
-        match self {
-            Verdict::Sound => {}
-            Verdict::NotAStruct => panic!("a record declared by its fields that is not a struct"),
-            Verdict::FieldCount => {
-                panic!("a record declared with more or fewer fields than its struct has")
+        assert!(self.is_sound(), "record declaration does not match its layout");
+    }
+}
+
+/// Compile-time field metadata for the record and projection macros. Keep the
+/// reflection feature inside this crate, even when the macro expands elsewhere.
+#[doc(hidden)]
+pub struct Reflected<S>(core::marker::PhantomData<S>);
+
+impl<S: 'static> Reflected<S> {
+    pub const COUNT: usize = TypeId::of::<S>().fields(0);
+
+    /// Use with `N = Self::COUNT` in a record's schema constants. A missing field
+    /// must fail the declaration before its offset enters the schema.
+    pub const fn checked_offset<const N: usize>(name: &str) -> usize {
+        let offset = Self::offset::<N>(name);
+        assert!(offset != usize::MAX, "missing reflected field");
+        offset
+    }
+
+    pub const fn offset<const N: usize>(name: &str) -> usize {
+        let fields = const {
+            assert!(N == Self::COUNT);
+            let mut entries = [("", 0usize); N];
+            let mut index = 0;
+            let mut remaining: &mut [(&str, usize)] = &mut entries;
+            while let [slot, rest @ ..] = remaining {
+                let field = TypeId::of::<S>().field(0, index);
+                *slot = (field.name(), field.offset());
+                remaining = rest;
+                index += 1;
             }
-            Verdict::FieldType => {
-                panic!("a record declared with a field type that is not its struct's field's")
+            entries
+        };
+        let name = match name.as_bytes() {
+            [b'r', b'#', ident @ ..] => ident,
+            ident => ident,
+        };
+        let mut remaining: &[(&str, usize)] = &fields;
+        while let [(field, offset), rest @ ..] = remaining {
+            if crate::derive_record::bytes_eq(field.as_bytes(), name) {
+                return *offset;
             }
-            Verdict::Padding => panic!("a record with padding: order its fields by alignment"),
-            Verdict::NotAByteEnum => {
-                panic!("a byte enum that is not a one-byte enum whose variants hold no fields")
-            }
+            remaining = rest;
         }
+        // Both record! and the projection's FieldAt reject this at compile time.
+        usize::MAX
     }
 }
 
@@ -113,9 +165,12 @@ pub unsafe trait Layout<S>: sealed::Sealed<S> {
     const SHALLOW_PLAIN: bool;
     const COLUMNS: bool;
     const VERDICT: Verdict;
+    const VERIFIED: ();
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
-    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O);
+    fn columns<O: WordTables + ?Sized>(
+        bytes: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError>;
 }
 
 /// A struct's layout: its fields' types, in order, as a list `(F0, (F1, (.. , ())))`, which
@@ -135,9 +190,14 @@ pub unsafe trait FieldList<S>: sealed::List<S> {
     const SHALLOW_PLAIN: bool;
     const COLUMNS: bool;
     const TYPES: bool;
+    const ALIGNED: bool;
+    const FIELDS_SOUND: bool;
+    const VERIFIED: ();
     fn check(record: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
     fn check_shallow(record: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
-    fn columns<O: WordTables + ?Sized>(record: &[u8], buffer: &[u8], out: &mut O);
+    fn columns<O: WordTables + ?Sized>(
+        record: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError>;
 }
 
 impl<S> sealed::List<S> for () {}
@@ -150,13 +210,18 @@ unsafe impl<S> FieldList<S> for () {
     const SHALLOW_PLAIN: bool = true;
     const COLUMNS: bool = false;
     const TYPES: bool = true;
+    const ALIGNED: bool = true;
+    const FIELDS_SOUND: bool = true;
+    const VERIFIED: () = ();
     fn check(_: &[u8], _: &[u8]) -> Result<(), FormatError> {
         Ok(())
     }
     fn check_shallow(_: &[u8], _: &[u8]) -> Result<(), FormatError> {
         Ok(())
     }
-    fn columns<O: WordTables + ?Sized>(_: &[u8], _: &[u8], _: &mut O) {}
+    fn columns<O: WordTables + ?Sized>(_: &[u8], _: &[u8], _: &mut O) -> Result<(), ColumnError> {
+        Ok(())
+    }
 }
 
 impl<S, F, R: FieldList<S>> sealed::List<S> for (F, R) {}
@@ -200,6 +265,19 @@ unsafe impl<S: 'static, F: Record, R: FieldList<S>> FieldList<S> for (F, R) {
         }
         None => false,
     };
+    const ALIGNED: bool = match index_of::<S>(R::LEN) {
+        Some(_) => {
+            align_of::<S>() >= align_of::<F>()
+                && <Self as FieldOf<S>>::OFFSET % align_of::<F>() == 0
+                && R::ALIGNED
+        }
+        None => false,
+    };
+    const FIELDS_SOUND: bool = F::SOUND && R::FIELDS_SOUND;
+    const VERIFIED: () = {
+        let () = F::VERIFIED;
+        let () = R::VERIFIED;
+    };
     #[inline]
     fn check(record: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         check_field::<F>(record, <Self as FieldOf<S>>::OFFSET, buffer)?;
@@ -211,9 +289,15 @@ unsafe impl<S: 'static, F: Record, R: FieldList<S>> FieldList<S> for (F, R) {
         R::check_shallow(record, buffer)
     }
     #[inline]
-    fn columns<O: WordTables + ?Sized>(record: &[u8], buffer: &[u8], out: &mut O) {
-        field_columns::<F, O>(record, <Self as FieldOf<S>>::OFFSET, buffer, out);
-        R::columns(record, buffer, out);
+    fn columns<O: WordTables + ?Sized>(
+        record: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError> {
+        if !<Self as FieldList<S>>::COLUMNS {
+            return Ok(());
+        }
+        let _scope = crate::check_ctx::inline_columns(record, buffer, 0)?;
+        field_columns::<F, O>(record, <Self as FieldOf<S>>::OFFSET, buffer, out)?;
+        R::columns(record, buffer, out)
     }
 }
 
@@ -226,12 +310,26 @@ unsafe impl<S: 'static, L: FieldList<S>> Layout<S> for Fields<L> {
     const PLAIN: bool = L::PLAIN;
     const SHALLOW_PLAIN: bool = L::SHALLOW_PLAIN;
     const COLUMNS: bool = L::COLUMNS;
-    const VERDICT: Verdict = match Type::of::<S>().kind {
-        TypeKind::Struct if TypeId::of::<S>().fields(0) != L::LEN => Verdict::FieldCount,
-        TypeKind::Struct if !L::TYPES => Verdict::FieldType,
-        TypeKind::Struct if L::SIZE != size_of::<S>() => Verdict::Padding,
-        TypeKind::Struct => Verdict::Sound,
-        _ => Verdict::NotAStruct,
+    const VERDICT: Verdict = if let TypeKind::Struct = Type::of::<S>().kind {
+        if TypeId::of::<S>().fields(0) != L::LEN {
+            Verdict::FieldCount
+        } else if !L::TYPES {
+            Verdict::FieldType
+        } else if !L::ALIGNED {
+            Verdict::MisalignedField
+        } else if L::SIZE != size_of::<S>() {
+            Verdict::Padding
+        } else if !L::FIELDS_SOUND {
+            Verdict::UnsoundField
+        } else {
+            Verdict::Sound
+        }
+    } else {
+        Verdict::NotAStruct
+    };
+    const VERIFIED: () = {
+        <Self as Layout<S>>::VERDICT.assert();
+        let () = L::VERIFIED;
     };
     #[inline]
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
@@ -242,8 +340,10 @@ unsafe impl<S: 'static, L: FieldList<S>> Layout<S> for Fields<L> {
         L::check_shallow(bytes, buffer)
     }
     #[inline]
-    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O) {
-        L::columns(bytes, buffer, out);
+    fn columns<O: WordTables + ?Sized>(
+        bytes: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError> {
+        L::columns(bytes, buffer, out)
     }
 }
 
@@ -284,17 +384,23 @@ unsafe impl<S: FromByte> Layout<S> for ByteEnum {
     const PLAIN: bool = false;
     const SHALLOW_PLAIN: bool = false;
     const COLUMNS: bool = false;
-    const VERDICT: Verdict = match Type::of::<S>().kind {
-        TypeKind::Enum if size_of::<S>() == 1 && Fieldless::<S>::FIELDLESS => Verdict::Sound,
-        _ => Verdict::NotAByteEnum,
+    const VERDICT: Verdict = if let TypeKind::Enum = Type::of::<S>().kind {
+        if size_of::<S>() == 1 && Fieldless::<S>::FIELDLESS {
+            Verdict::Sound
+        } else {
+            Verdict::NotAByteEnum
+        }
+    } else {
+        Verdict::NotAByteEnum
     };
+    const VERIFIED: () = <Self as Layout<S>>::VERDICT.assert();
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         match bytes {
             [byte] if S::from_byte(*byte).is_some_and(|value| raw::enum_byte(&value) == *byte) => {
                 Ok(())
             }
             _ => Err(FormatError::Invalid {
-                at: (bytes.as_ptr() as usize).wrapping_sub(buffer.as_ptr() as usize) as u64,
+                at: crate::raw::offset_in(bytes, buffer),
                 what: S::WHAT,
             }),
         }
@@ -302,7 +408,9 @@ unsafe impl<S: FromByte> Layout<S> for ByteEnum {
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         <ByteEnum as Layout<S>>::check(bytes, buffer)
     }
-    fn columns<O: WordTables + ?Sized>(_: &[u8], _: &[u8], _: &mut O) {}
+    fn columns<O: WordTables + ?Sized>(_: &[u8], _: &[u8], _: &mut O) -> Result<(), ColumnError> {
+        Ok(())
+    }
 }
 
 // SAFETY: the module's comment: `VERIFIED` is the layout's verdict asserted, which every view
@@ -315,7 +423,8 @@ unsafe impl<T: Declared> Record for T {
     const PLAIN: bool = <T::Layout as Layout<T>>::PLAIN;
     const SHALLOW_PLAIN: bool = <T::Layout as Layout<T>>::SHALLOW_PLAIN;
     const COLUMNS: bool = <T::Layout as Layout<T>>::COLUMNS;
-    const VERIFIED: () = <T::Layout as Layout<T>>::VERDICT.assert();
+    const SOUND: bool = <T::Layout as Layout<T>>::VERDICT.is_sound();
+    const VERIFIED: () = <T::Layout as Layout<T>>::VERIFIED;
 
     #[inline]
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
@@ -334,8 +443,13 @@ unsafe impl<T: Declared> Record for T {
     }
 
     #[inline]
-    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O) {
-        <T::Layout as Layout<T>>::columns(bytes, buffer, out);
+    fn columns<O: WordTables + ?Sized>(
+        bytes: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError> {
+        if !<T as Record>::COLUMNS {
+            return Ok(());
+        }
+        <T::Layout as Layout<T>>::columns(bytes, buffer, out)
     }
 }
 
@@ -389,7 +503,16 @@ macro_rules! record {
                 $crate::Part::U64($version),
                 $(
                     $crate::Part::Str(::core::stringify!($field)),
-                    $crate::Part::U64(::core::mem::offset_of!($name, $field) as u64),
+                    $crate::Part::U64({
+                        let offset = $crate::declared::Reflected::<$name>::offset::<{
+                            $crate::declared::Reflected::<$name>::COUNT
+                        }>(::core::stringify!($field));
+                        ::core::assert!(
+                            offset != ::core::primitive::usize::MAX,
+                            ::core::concat!("missing reflected field ", ::core::stringify!($field)),
+                        );
+                        $crate::derive_record::usize_to_u64(offset)
+                    }),
                     $crate::Part::Schema(<$ty as $crate::Record>::SCHEMA),
                 )*
             ]);

@@ -19,7 +19,7 @@ use core::fmt::{self, Write};
 use blaze_own::{Alloc, BrandedAlloc};
 
 use crate::ir::{
-    CmpOp, Expr, ExprId, FnContract, IntSort, Pred, PredId, VarId, VerifyError, VerifyIr,
+    CmpOp, Expr, ExprId, FnContract, IntSort, Pred, PredId, StepBudget, VarId, VerifyError, VerifyIr,
 };
 use crate::solver::{AssumeWitness, ProofDigest, Verdict, verify_contract};
 
@@ -52,6 +52,15 @@ pub enum TvWidth {
 }
 
 impl TvWidth {
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::W8 => 0,
+            Self::W16 => 1,
+            Self::W32 => 2,
+            Self::W64 => 3,
+        }
+    }
+
     #[inline]
     pub const fn lean_ctor(self) -> &'static str {
         match self {
@@ -80,6 +89,21 @@ pub enum TvIntCond {
 }
 
 impl TvIntCond {
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Ult => 2,
+            Self::Ule => 3,
+            Self::Ugt => 4,
+            Self::Uge => 5,
+            Self::Slt => 6,
+            Self::Sle => 7,
+            Self::Sgt => 8,
+            Self::Sge => 9,
+        }
+    }
+
     #[inline]
     pub const fn lean_ctor(self) -> &'static str {
         match self {
@@ -142,6 +166,24 @@ pub enum TvBinOp {
 }
 
 impl TvBinOp {
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Add => 0,
+            Self::Sub => 1,
+            Self::Mul => 2,
+            Self::Udiv => 3,
+            Self::Urem => 4,
+            Self::And => 5,
+            Self::Or => 6,
+            Self::Xor => 7,
+            Self::Shl => 8,
+            Self::Lshr => 9,
+            Self::Ashr => 10,
+            Self::AddNuw => 11,
+            Self::SubNuw => 12,
+        }
+    }
+
     #[inline]
     pub const fn lean_ctor(self) -> &'static str {
         match self {
@@ -238,6 +280,9 @@ pub struct TvCertReport {
 /// Typed error returned by translation-validation certificate emission or contract lowering.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TvCertError {
+    WitnessMismatch,
+    MissingRegister { val_id: u32 },
+    AliasedLiveRegister { reg: u8 },
     InvalidFnName,
     InvalidExprId { id: TvExprId, count: usize },
     CyclicExprDag { id: TvExprId },
@@ -289,7 +334,10 @@ impl<'a, W: Write> BoundedWriter<'a, W> {
 
 impl<W: Write> Write for BoundedWriter<'_, W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let next = self.written.saturating_add(s.len());
+        let Some(next) = self.written.checked_add(s.len()) else {
+            self.overflowed = true;
+            return Err(fmt::Error);
+        };
         if next > self.max_bytes {
             self.overflowed = true;
             return Err(fmt::Error);
@@ -302,19 +350,27 @@ impl<W: Write> Write for BoundedWriter<'_, W> {
 
 fn validate_fn_name(name: &str) -> Result<(), TvCertError> {
     let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
+    let (&first, rest) = bytes.split_first().ok_or(TvCertError::InvalidFnName)?;
+    if bytes.len() > 128 || !(first.is_ascii_alphabetic() || first == b'_') {
         return Err(TvCertError::InvalidFnName);
     }
-    let first = bytes[0];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return Err(TvCertError::InvalidFnName);
-    }
-    for &b in &bytes[1..] {
+    for &b in rest {
         if !(b.is_ascii_alphanumeric() || b == b'_') {
             return Err(TvCertError::InvalidFnName);
         }
     }
     Ok(())
+}
+
+impl TvExprId {
+    fn index(self, count: usize) -> Result<usize, TvCertError> {
+        let invalid = TvCertError::InvalidExprId { id: self, count };
+        let index = usize::try_from(self.0).map_err(|_| invalid)?;
+        if index >= count {
+            return Err(invalid);
+        }
+        Ok(index)
+    }
 }
 
 fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
@@ -323,10 +379,7 @@ fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
     // with zero recursion and O(N) single-pass validation.
     for (idx, node) in block.exprs.iter().enumerate() {
         let check_child = |child: TvExprId| -> Result<(), TvCertError> {
-            let ci = child.0 as usize;
-            if ci >= count {
-                return Err(TvCertError::InvalidExprId { id: child, count });
-            }
+            let ci = child.index(count)?;
             if ci >= idx {
                 return Err(TvCertError::CyclicExprDag { id: child });
             }
@@ -350,13 +403,7 @@ fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
             }
         }
     }
-    let check_ref = |id: TvExprId| -> Result<(), TvCertError> {
-        if (id.0 as usize) >= count {
-            Err(TvCertError::InvalidExprId { id, count })
-        } else {
-            Ok(())
-        }
-    };
+    let check_ref = |id: TvExprId| id.index(count).map(|_| ());
     for inst in block.insts {
         match *inst {
             TvAirInst::Assign { rhs, .. } => check_ref(rhs)?,
@@ -380,16 +427,30 @@ fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
     Ok(())
 }
 
+fn cert_count(count: usize) -> Result<u32, TvCertError> {
+    u32::try_from(count).map_err(|_| TvCertError::BufferLimitExceeded {
+        limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+    })
+}
+
 fn validate_certificate(cert: &TvCertificate<'_>) -> Result<(), TvCertError> {
     validate_fn_name(cert.fn_name)?;
+    for count in [
+        cert.before_air.exprs.len(), cert.after_air.exprs.len(),
+        cert.before_air.insts.len(), cert.after_air.insts.len(),
+        cert.aarch64_words.len(), cert.reg_map.len(), cert.live_in.len(),
+    ] {
+        cert_count(count)?;
+    }
     if cert.ret_reg > MAX_AARCH64_GPR {
         return Err(TvCertError::InvalidRegister { reg: cert.ret_reg });
     }
-    for (i, entry) in cert.reg_map.iter().enumerate() {
+    let mut entries = cert.reg_map.iter();
+    while let Some(entry) = entries.next() {
         if entry.reg > MAX_AARCH64_GPR {
             return Err(TvCertError::InvalidRegister { reg: entry.reg });
         }
-        for other in &cert.reg_map[i + 1..] {
+        for other in entries.as_slice() {
             if other.val_id == entry.val_id {
                 return Err(TvCertError::DuplicateRegMapVal { val_id: entry.val_id });
             }
@@ -397,6 +458,24 @@ fn validate_certificate(cert: &TvCertificate<'_>) -> Result<(), TvCertError> {
     }
     validate_block(&cert.before_air)?;
     validate_block(&cert.after_air)?;
+    let mut live_regs = [false; 31];
+    for &val_id in cert.live_in {
+        let entry = cert.reg_map.iter().find(|entry| entry.val_id == val_id)
+            .ok_or(TvCertError::MissingRegister { val_id })?;
+        let live = live_regs.get_mut(usize::from(entry.reg))
+            .ok_or(TvCertError::InvalidRegister { reg: entry.reg })?;
+        if *live {
+            return Err(TvCertError::AliasedLiveRegister { reg: entry.reg });
+        }
+        *live = true;
+    }
+    for node in cert.after_air.exprs {
+        if let TvExprNode::Var(val_id) = *node {
+            if !cert.reg_map.iter().any(|entry| entry.val_id == val_id) {
+                return Err(TvCertError::MissingRegister { val_id });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -405,20 +484,20 @@ pub fn compute_tv_cert_digest(cert: &TvCertificate<'_>) -> Result<TvCertDigest, 
     validate_certificate(cert)?;
     let mut h = blaze_blake3::Hasher::new_derive_key(DOMAIN_TV_CERT_DIGEST);
     let name_bytes = cert.fn_name.as_bytes();
-    h.update(&(name_bytes.len() as u32).to_le_bytes());
+    h.update(&cert_count(name_bytes.len())?.to_le_bytes());
     h.update(name_bytes);
-    hash_block(&mut h, &cert.before_air);
-    hash_block(&mut h, &cert.after_air);
-    h.update(&(cert.aarch64_words.len() as u32).to_le_bytes());
+    hash_block(&mut h, &cert.before_air)?;
+    hash_block(&mut h, &cert.after_air)?;
+    h.update(&cert_count(cert.aarch64_words.len())?.to_le_bytes());
     for &w in cert.aarch64_words {
         h.update(&w.to_le_bytes());
     }
-    h.update(&(cert.reg_map.len() as u32).to_le_bytes());
+    h.update(&cert_count(cert.reg_map.len())?.to_le_bytes());
     for entry in cert.reg_map {
         h.update(&entry.val_id.to_le_bytes());
         h.update(&[entry.reg]);
     }
-    h.update(&(cert.live_in.len() as u32).to_le_bytes());
+    h.update(&cert_count(cert.live_in.len())?.to_le_bytes());
     for &v in cert.live_in {
         h.update(&v.to_le_bytes());
     }
@@ -435,8 +514,8 @@ pub fn compute_tv_cert_digest(cert: &TvCertificate<'_>) -> Result<TvCertDigest, 
     Ok(TvCertDigest(h.finalize()))
 }
 
-fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) {
-    h.update(&(block.exprs.len() as u32).to_le_bytes());
+fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
+    h.update(&cert_count(block.exprs.len())?.to_le_bytes());
     for node in block.exprs {
         match *node {
             TvExprNode::Var(v) => {
@@ -457,21 +536,21 @@ fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) {
                         h.update(&[1u8, 0u8]);
                     }
                     TvUnOp::Zext(w) => {
-                        h.update(&[2u8, w as u8]);
+                        h.update(&[2u8, w.wire_tag()]);
                     }
                     TvUnOp::Trunc(w) => {
-                        h.update(&[3u8, w as u8]);
+                        h.update(&[3u8, w.wire_tag()]);
                     }
                 }
                 h.update(&arg.0.to_le_bytes());
             }
             TvExprNode::BinOp { op, lhs, rhs } => {
-                h.update(&[4u8, op as u8]);
+                h.update(&[4u8, op.wire_tag()]);
                 h.update(&lhs.0.to_le_bytes());
                 h.update(&rhs.0.to_le_bytes());
             }
             TvExprNode::Cmp { cond, lhs, rhs } => {
-                h.update(&[5u8, cond as u8]);
+                h.update(&[5u8, cond.wire_tag()]);
                 h.update(&lhs.0.to_le_bytes());
                 h.update(&rhs.0.to_le_bytes());
             }
@@ -488,7 +567,7 @@ fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) {
             }
         }
     }
-    h.update(&(block.insts.len() as u32).to_le_bytes());
+    h.update(&cert_count(block.insts.len())?.to_le_bytes());
     for inst in block.insts {
         match *inst {
             TvAirInst::Assign { dst, rhs } => {
@@ -533,6 +612,7 @@ fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) {
             h.update(&else_blk.to_le_bytes());
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -553,10 +633,8 @@ fn emit_expr_iterative<W: Write>(
                 sp: &mut usize,
                 frame: ExprEmitFrame|
      -> Result<(), TvCertError> {
-        if *sp >= MAX_EMIT_STACK {
-            return Err(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK });
-        }
-        stack[*sp] = frame;
+        *stack.get_mut(*sp)
+            .ok_or(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK })? = frame;
         *sp += 1;
         Ok(())
     };
@@ -565,13 +643,13 @@ fn emit_expr_iterative<W: Write>(
 
     while sp > 0 {
         sp -= 1;
-        match stack[sp] {
+        match *stack.get(sp).ok_or(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK })? {
             ExprEmitFrame::Literal(lit) => {
                 w.write_str(lit).map_err(|_| map_write_err(w))?;
             }
             ExprEmitFrame::Eval(id) => {
                 let node = *exprs
-                    .get(id.0 as usize)
+                    .get(id.index(exprs.len())?)
                     .ok_or(TvCertError::InvalidExprId { id, count: exprs.len() })?;
                 match node {
                     TvExprNode::Var(v) => {
@@ -886,19 +964,19 @@ pub struct AssumeLowerReport {
 }
 
 #[inline]
-const fn sort_fits_u64(sort: IntSort) -> bool {
+fn sort_fits_u64(sort: IntSort) -> bool {
     match sort {
-        IntSort::U64 => true,
-        IntSort::Range { min, max } => min >= 0 && max <= u64::MAX as i128,
+        IntSort::U64 | IntSort::Bool => true,
+        IntSort::Range { min, max } => min >= 0 && max <= i128::from(u64::MAX),
         IntSort::Nat | IntSort::Int | IntSort::I64 => false,
     }
 }
 
 #[inline]
-const fn sort_fits_i64(sort: IntSort) -> bool {
+fn sort_fits_i64(sort: IntSort) -> bool {
     match sort {
-        IntSort::I64 => true,
-        IntSort::Range { min, max } => min >= i64::MIN as i128 && max <= i64::MAX as i128,
+        IntSort::I64 | IntSort::Bool => true,
+        IntSort::Range { min, max } => min >= i128::from(i64::MIN) && max <= i128::from(i64::MAX),
         IntSort::U64 | IntSort::Nat | IntSort::Int => false,
     }
 }
@@ -906,7 +984,7 @@ const fn sort_fits_i64(sort: IntSort) -> bool {
 #[inline]
 const fn sort_is_non_negative(sort: IntSort) -> bool {
     match sort {
-        IntSort::Nat | IntSort::U64 => true,
+        IntSort::Nat | IntSort::U64 | IntSort::Bool => true,
         IntSort::Range { min, .. } => min >= 0,
         IntSort::Int | IntSort::I64 => false,
     }
@@ -916,7 +994,7 @@ const fn sort_is_non_negative(sort: IntSort) -> bool {
 /// only when BOTH sorts fit in the same 64-bit domain (`u64` or `i64`); rejects mixed `U64`/`I64`
 /// or unbounded sorts (`Int`/`Nat`) to prevent silent wrap/sign unsoundness.
 #[inline]
-const fn common_cmp_unsigned(a: IntSort, b: IntSort) -> Option<bool> {
+fn common_cmp_unsigned(a: IntSort, b: IntSort) -> Option<bool> {
     if sort_fits_u64(a) && sort_fits_u64(b) {
         Some(true)
     } else if sort_fits_i64(a) && sort_fits_i64(b) {
@@ -927,10 +1005,10 @@ const fn common_cmp_unsigned(a: IntSort, b: IntSort) -> Option<bool> {
 }
 
 #[inline]
-const fn var_const_cmp_unsigned(sort: IntSort, c: i128) -> Option<bool> {
-    if sort_fits_u64(sort) && c >= 0 && c <= u64::MAX as i128 {
+fn var_const_cmp_unsigned(sort: IntSort, c: i128) -> Option<bool> {
+    if sort_fits_u64(sort) && c >= 0 && c <= i128::from(u64::MAX) {
         Some(true)
-    } else if sort_fits_i64(sort) && c >= i64::MIN as i128 && c <= i64::MAX as i128 {
+    } else if sort_fits_i64(sort) && c >= i128::from(i64::MIN) && c <= i128::from(i64::MAX) {
         Some(false)
     } else {
         None
@@ -967,22 +1045,35 @@ const fn swap_cmp(op: CmpOp) -> CmpOp {
 
 fn lower_atomic_cmp(
     ir: &VerifyIr<'_>,
+    scope: AssumeScope,
     op: CmpOp,
     lhs: ExprId,
     rhs: ExprId,
 ) -> Result<Option<AssumeAtom>, TvCertError> {
-    let le = ir.expr(lhs)?;
-    let re = ir.expr(rhs)?;
-    match (le, re) {
-        (Expr::Var(a), Expr::Var(b)) => {
-            let Some(unsigned) = common_cmp_unsigned(ir.var_info(a)?.sort, ir.var_info(b)?.sort)
-            else {
+    // Assignment and loop havoc can invalidate every entry range. Only equality
+    // survives reduction of arbitrary post-state integers to 64-bit words.
+    if scope == AssumeScope::PostCallEnsures && op != CmpOp::Eq {
+        return Ok(None);
+    }
+    let left = ir.expr(lhs)?;
+    let right = ir.expr(rhs)?;
+    let (a, op, term) = if let Expr::Var(a) = left {
+        (a, op, right)
+    } else if let Expr::Var(a) = right {
+        (a, swap_cmp(op), left)
+    } else {
+        return Ok(None);
+    };
+    let sort = ir.var_info(a)?.sort;
+    match term {
+        Expr::Var(b) => {
+            let Some(unsigned) = common_cmp_unsigned(sort, ir.var_info(b)?.sort) else {
                 return Ok(None);
             };
             Ok(Some(AssumeAtom::VarCmpVar { cond: cmp_to_tv_cond(op, unsigned), lhs: a, rhs: b }))
         }
-        (Expr::Var(a), Expr::Const(c)) => {
-            let Some(unsigned) = var_const_cmp_unsigned(ir.var_info(a)?.sort, c) else {
+        Expr::Const(c) => {
+            let Some(unsigned) = var_const_cmp_unsigned(sort, c) else {
                 return Ok(None);
             };
             Ok(Some(AssumeAtom::VarCmpConst {
@@ -991,46 +1082,19 @@ fn lower_atomic_cmp(
                 rhs: c,
             }))
         }
-        (Expr::Const(c), Expr::Var(b)) => {
-            let swapped = swap_cmp(op);
-            let Some(unsigned) = var_const_cmp_unsigned(ir.var_info(b)?.sort, c) else {
+        Expr::Len(arr) => {
+            if !sort_is_non_negative(sort) {
                 return Ok(None);
-            };
-            Ok(Some(AssumeAtom::VarCmpConst {
-                cond: cmp_to_tv_cond(swapped, unsigned),
-                lhs: b,
-                rhs: c,
-            }))
-        }
-        (Expr::Var(idx), Expr::Len(arr)) => {
-            let non_neg = sort_is_non_negative(ir.var_info(idx)?.sort);
+            }
             match op {
-                CmpOp::Lt if non_neg => Ok(Some(AssumeAtom::IdxBelowLen { idx, arr })),
-                CmpOp::Le if non_neg => Ok(Some(AssumeAtom::IdxLeLen { idx, arr })),
-                _ => Ok(None),
+                CmpOp::Lt => Ok(Some(AssumeAtom::IdxBelowLen { idx: a, arr })),
+                CmpOp::Le => Ok(Some(AssumeAtom::IdxLeLen { idx: a, arr })),
+                CmpOp::Eq | CmpOp::Ne | CmpOp::Gt | CmpOp::Ge => Ok(None),
             }
         }
-        (Expr::Len(arr), Expr::Var(idx)) => {
-            let non_neg = sort_is_non_negative(ir.var_info(idx)?.sort);
-            match swap_cmp(op) {
-                CmpOp::Lt if non_neg => Ok(Some(AssumeAtom::IdxBelowLen { idx, arr })),
-                CmpOp::Le if non_neg => Ok(Some(AssumeAtom::IdxLeLen { idx, arr })),
-                _ => Ok(None),
-            }
-        }
-        (Expr::Var(a), Expr::Add(x, y)) => {
-            lower_var_cmp_affine(ir, op, a, x, y, false)
-        }
-        (Expr::Var(a), Expr::Sub(x, y)) => {
-            lower_var_cmp_affine(ir, op, a, x, y, true)
-        }
-        (Expr::Add(x, y), Expr::Var(b)) => {
-            lower_var_cmp_affine(ir, swap_cmp(op), b, x, y, false)
-        }
-        (Expr::Sub(x, y), Expr::Var(b)) => {
-            lower_var_cmp_affine(ir, swap_cmp(op), b, x, y, true)
-        }
-        _ => Ok(None),
+        Expr::Add(x, y) => lower_var_cmp_affine(ir, op, a, x, y, false),
+        Expr::Sub(x, y) => lower_var_cmp_affine(ir, op, a, x, y, true),
+        Expr::Neg(_) | Expr::Mul(..) | Expr::Ite { .. } | Expr::Bool(_) | Expr::App { .. } => Ok(None),
     }
 }
 
@@ -1044,25 +1108,35 @@ fn lower_var_cmp_affine(
 ) -> Result<Option<AssumeAtom>, TvCertError> {
     let xe = ir.expr(x)?;
     let ye = ir.expr(y)?;
-    let (rhs, offset) = match (xe, ye) {
-        (Expr::Var(b), Expr::Const(k)) => {
-            let off = if is_sub {
-                match k.checked_neg() {
-                    Some(v) => v,
-                    None => return Ok(None),
-                }
-            } else {
-                k
-            };
-            (b, off)
+    let (rhs, offset) = if let (Expr::Var(b), Expr::Const(k)) = (xe, ye) {
+        if is_sub {
+            let Some(offset) = k.checked_neg() else { return Ok(None) };
+            (b, offset)
+        } else {
+            (b, k)
         }
-        (Expr::Const(k), Expr::Var(b)) if !is_sub => (b, k),
-        _ => return Ok(None),
+    } else if let (Expr::Const(k), Expr::Var(b)) = (xe, ye) {
+        if is_sub {
+            return Ok(None);
+        }
+        (b, k)
+    } else {
+        return Ok(None);
     };
-    let Some(unsigned) = common_cmp_unsigned(ir.var_info(lhs)?.sort, ir.var_info(rhs)?.sort)
+    let rhs_sort = ir.var_info(rhs)?.sort;
+    let Some(unsigned) = common_cmp_unsigned(ir.var_info(lhs)?.sort, rhs_sort)
     else {
         return Ok(None);
     };
+    // The comparison is mathematical. Do not publish a word-sized hint if
+    // adding the offset can wrap at either end of the declared range.
+    let (Some(lo), Some(hi)) = rhs_sort.bounds() else { return Ok(None) };
+    let domain = if unsigned { IntSort::U64 } else { IntSort::I64 };
+    if !lo.checked_add(offset).is_some_and(|v| domain.contains(v))
+        || !hi.checked_add(offset).is_some_and(|v| domain.contains(v))
+    {
+        return Ok(None);
+    }
     Ok(Some(AssumeAtom::VarCmpVarOffset {
         cond: cmp_to_tv_cond(op, unsigned),
         lhs,
@@ -1082,67 +1156,80 @@ pub fn lower_pred_to_assume_hints(
     witness: AssumeWitness,
     out: &mut [Option<AssumeHint>],
 ) -> Result<AssumeLowerReport, TvCertError> {
-    let max_steps = ir.limits().max_steps;
-    let mut stack = [(PredId(0), false); MAX_PRED_STACK];
-    let mut sp: usize = 0;
-    stack[0] = (pred, false);
-    sp += 1;
+    let mut budget = StepBudget::new(ir.limits().max_steps);
+    let result = lower_pred_into(ir, pred, scope, witness, out, &mut budget);
+    remaining_hints(out, result.as_ref().map_or(0, |report| report.emitted))?.fill(None);
+    result
+}
+
+fn remaining_hints(
+    out: &mut [Option<AssumeHint>],
+    emitted: usize,
+) -> Result<&mut [Option<AssumeHint>], TvCertError> {
+    let limit = out.len();
+    out.get_mut(emitted..).ok_or(TvCertError::HintBufferTooSmall { limit })
+}
+
+fn lower_pred_into(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    scope: AssumeScope,
+    witness: AssumeWitness,
+    out: &mut [Option<AssumeHint>],
+    budget: &mut StepBudget,
+) -> Result<AssumeLowerReport, TvCertError> {
+    let expected = match scope {
+        AssumeScope::EntryRequires => witness.requires,
+        AssumeScope::PostCallEnsures => witness.ensures,
+    };
+    if expected != Some(ProofDigest::predicate(ir, pred)?) {
+        return Err(TvCertError::WitnessMismatch);
+    }
+    let mut stack = [(pred, false); MAX_PRED_STACK];
+    let mut sp = 1usize;
+    let depth_error = TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK };
 
     let mut emitted = 0usize;
     let mut skipped_non_atomic = 0usize;
-    let mut steps_used = 0u32;
 
     while sp > 0 {
         sp -= 1;
-        let (pid, negated) = stack[sp];
-        steps_used = steps_used.saturating_add(1);
-        if steps_used > max_steps {
-            return Err(TvCertError::StepBudgetExhausted { used: steps_used, limit: max_steps });
-        }
+        let (pid, negated) = *stack.get(sp).ok_or(depth_error)?;
+        let mut push = |frame| -> Result<(), TvCertError> {
+            *stack.get_mut(sp).ok_or(depth_error)? = frame;
+            sp += 1;
+            Ok(())
+        };
+        // A shared predicate DAG can expand past u32::MAX visits even at shallow depth.
+        budget.charge(1).map_err(|(used, limit)| TvCertError::StepBudgetExhausted {
+            used: used.saturating_add(1),
+            limit,
+        })?;
         match (ir.pred(pid)?, negated) {
             (Pred::True, false) | (Pred::False, true) => {}
             (Pred::False, false) | (Pred::True, true) => {
                 skipped_non_atomic += 1;
             }
-            (Pred::Not(inner), neg) => {
-                if sp >= MAX_PRED_STACK {
-                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
-                }
-                stack[sp] = (inner, !neg);
-                sp += 1;
-            }
+            (Pred::Not(inner), neg) => push((inner, !neg))?,
             (Pred::And(a, b), false) => {
-                if sp + 2 > MAX_PRED_STACK {
-                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
-                }
-                stack[sp] = (b, false);
-                stack[sp + 1] = (a, false);
-                sp += 2;
+                push((b, false))?;
+                push((a, false))?;
             }
             (Pred::Or(a, b), true) => {
-                if sp + 2 > MAX_PRED_STACK {
-                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
-                }
-                stack[sp] = (b, true);
-                stack[sp + 1] = (a, true);
-                sp += 2;
+                push((b, true))?;
+                push((a, true))?;
             }
             (Pred::Implies(a, b), true) => {
-                if sp + 2 > MAX_PRED_STACK {
-                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
-                }
-                stack[sp] = (b, true);
-                stack[sp + 1] = (a, false);
-                sp += 2;
+                push((b, true))?;
+                push((a, false))?;
             }
             (Pred::Cmp { op, lhs, rhs }, neg) => {
                 let eff_op = if neg { op.negate() } else { op };
-                match lower_atomic_cmp(ir, eff_op, lhs, rhs)? {
+                match lower_atomic_cmp(ir, scope, eff_op, lhs, rhs)? {
                     Some(atom) => {
-                        if emitted >= out.len() {
-                            return Err(TvCertError::HintBufferTooSmall { limit: out.len() });
-                        }
-                        out[emitted] = Some(AssumeHint { scope, atom, witness });
+                        let limit = out.len();
+                        *out.get_mut(emitted).ok_or(TvCertError::HintBufferTooSmall { limit })? =
+                            Some(AssumeHint { scope, atom, witness });
                         emitted += 1;
                     }
                     None => {
@@ -1158,7 +1245,7 @@ pub fn lower_pred_to_assume_hints(
         }
     }
 
-    Ok(AssumeLowerReport { emitted, skipped_non_atomic, steps_used })
+    Ok(AssumeLowerReport { emitted, skipped_non_atomic, steps_used: budget.used() })
 }
 
 /// Lowers both `contract.requires` ([`AssumeScope::EntryRequires`]) and `contract.ensures`
@@ -1169,25 +1256,30 @@ pub fn lower_contract_to_assume_hints(
     witness: AssumeWitness,
     out: &mut [Option<AssumeHint>],
 ) -> Result<AssumeLowerReport, TvCertError> {
-    let req = lower_pred_to_assume_hints(
-        ir,
-        contract.requires,
-        AssumeScope::EntryRequires,
-        witness,
-        out,
-    )?;
-    let ens = lower_pred_to_assume_hints(
-        ir,
-        contract.ensures,
-        AssumeScope::PostCallEnsures,
-        witness,
-        &mut out[req.emitted..],
-    )?;
-    Ok(AssumeLowerReport {
-        emitted: req.emitted + ens.emitted,
-        skipped_non_atomic: req.skipped_non_atomic + ens.skipped_non_atomic,
-        steps_used: req.steps_used.saturating_add(ens.steps_used),
-    })
+    let result = (|| {
+        let signature = crate::proof_db::SpecDigest::from_ir_contract(
+            ir, contract.requires, contract.ensures,
+        )?;
+        if witness.contract != Some(signature) {
+            return Err(TvCertError::WitnessMismatch);
+        }
+        let mut budget = StepBudget::new(ir.limits().max_steps);
+        let req = lower_pred_into(
+            ir, contract.requires, AssumeScope::EntryRequires, witness, out, &mut budget,
+        )?;
+        let ens = lower_pred_into(
+            ir, contract.ensures, AssumeScope::PostCallEnsures, witness,
+            remaining_hints(out, req.emitted)?, &mut budget,
+        )?;
+        // Each visit charges the shared budget before incrementing either count.
+        Ok(AssumeLowerReport {
+            emitted: req.emitted + ens.emitted,
+            skipped_non_atomic: req.skipped_non_atomic + ens.skipped_non_atomic,
+            steps_used: budget.used(),
+        })
+    })();
+    remaining_hints(out, result.as_ref().map_or(0, |report| report.emitted))?.fill(None);
+    result
 }
 
 /// End-to-end live verifier + `Op::Assume` lowering pipeline: verifies `contract` with
@@ -1199,13 +1291,19 @@ pub fn verify_contract_and_lower_assumes<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     out: &mut [Option<AssumeHint>],
 ) -> Result<(Verdict<'id>, Option<AssumeLowerReport>), TvCertError> {
-    let verdict = verify_contract(ir, contract, alloc)?;
+    let verdict = verify_contract(ir, contract, alloc).map_err(|err| {
+        out.fill(None);
+        TvCertError::IrError(err)
+    })?;
     let report = match &verdict {
         Verdict::Proved(proof) => {
             let witness = proof.assume_witness();
             Some(lower_contract_to_assume_hints(ir, contract, witness, out)?)
         }
-        Verdict::Counterexample { .. } | Verdict::Unknown { .. } => None,
+        Verdict::Counterexample { .. } | Verdict::Unknown { .. } => {
+            out.fill(None);
+            None
+        }
     };
     Ok((verdict, report))
 }
@@ -1220,11 +1318,12 @@ pub fn assume_hint_to_tv_inst(
     expr_len: &mut usize,
 ) -> Result<Option<TvAirInst>, TvCertError> {
     let mut push_expr = |node: TvExprNode| -> Result<TvExprId, TvCertError> {
-        if *expr_len >= exprs_out.len() {
-            return Err(TvCertError::ExprBufferTooSmall { limit: exprs_out.len() });
-        }
-        let id = TvExprId(*expr_len as u32);
-        exprs_out[*expr_len] = node;
+        let limit = exprs_out.len();
+        let slot = exprs_out.get_mut(*expr_len).ok_or(TvCertError::ExprBufferTooSmall { limit })?;
+        let id = TvExprId(u32::try_from(*expr_len).map_err(|_| TvCertError::ExprBufferTooSmall {
+            limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+        })?);
+        *slot = node;
         *expr_len += 1;
         Ok(id)
     };
@@ -1270,11 +1369,16 @@ pub fn assume_hint_to_tv_inst(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AssumeAtom, AssumeHint, AssumeScope, RegMapEntry, TvAirBlock, TvAirInst, TvAirTerm,
+        TvBinOp, TvCertError, TvCertificate, TvExprId, TvExprNode, TvIntCond, TvUnOp,
+        assume_hint_to_tv_inst, emit_transval_cert, lower_atomic_cmp, verify_contract_and_lower_assumes,
+    };
+    use core::fmt::{self, Write};
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Erased, with_brand};
+    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard};
 
-    use crate::ir::VerifyLimits;
+    use crate::ir::{CmpOp, IntSort, VerifyError, VerifyIr, VerifyLimits};
 
     struct FixedStrBuf<const N: usize> {
         buf: [u8; N],
@@ -1287,7 +1391,10 @@ mod tests {
         }
 
         fn as_str(&self) -> &str {
-            core::str::from_utf8(&self.buf[..self.len]).expect("valid utf8")
+            match core::str::from_utf8(&self.buf[..self.len]) {
+                Ok(text) => text,
+                Err(error) => panic!("invalid certificate UTF-8: {error}"),
+            }
         }
     }
 
@@ -1345,8 +1452,12 @@ mod tests {
 
         let mut buf1 = FixedStrBuf::<4096>::new();
         let mut buf2 = FixedStrBuf::<4096>::new();
-        let r1 = emit_transval_cert(&cert, 4096, &mut buf1).expect("emit cert 1");
-        let r2 = emit_transval_cert(&cert, 4096, &mut buf2).expect("emit cert 2");
+        let Ok(r1) = emit_transval_cert(&cert, 4096, &mut buf1) else {
+            panic!("failed to emit cert 1");
+        };
+        let Ok(r2) = emit_transval_cert(&cert, 4096, &mut buf2) else {
+            panic!("failed to emit cert 2");
+        };
 
         assert_eq!(r1, r2);
         assert_eq!(buf1.as_str(), buf2.as_str());
@@ -1401,45 +1512,98 @@ mod tests {
     }
 
     #[test]
+    fn assume_hints_require_word_bounds_at_the_point_of_use() {
+        let erased = Erased::new(Counting::new(TestHeap));
+        let scratch = Alloc::of(&erased);
+        let built = BrandedAlloc::scope(scratch, |alloc| -> Result<(), VerifyError> {
+            let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+                v.free(alloc);
+            });
+            let i = ir.add_var("i", IntSort::U64, alloc)?;
+            let n = ir.add_var("n", IntSort::U64, alloc)?;
+            let idx = ir.var(i, alloc)?;
+            let len = ir.var(n, alloc)?;
+            let one = ir.const_int(1, alloc)?;
+            let plus = ir.add(len, one, alloc)?;
+            let minus = ir.sub(len, one, alloc)?;
+            for rhs in [plus, minus] {
+                assert_eq!(
+                    lower_atomic_cmp(&ir, AssumeScope::EntryRequires, CmpOp::Lt, idx, rhs),
+                    Ok(None),
+                );
+            }
+
+            // The mathematical postcondition holds, but -1 <u 1 is false.
+            let negative = ir.const_int(-1, alloc)?;
+            let body = ir.assign(i, negative, alloc)?;
+            let req = ir.lt(idx, len, alloc)?;
+            let ens = ir.lt(idx, one, alloc)?;
+            let contract = ir.make_contract("set_negative", req, ens, body, alloc)?;
+            let mut hints = [None; 2];
+            let Ok((verdict, Some(report))) = verify_contract_and_lower_assumes(
+                &mut ir, &contract, alloc, &mut hints,
+            ) else { panic!("expected proved contract with lowered hints") };
+            assert_eq!(report.emitted, 1);
+            assert_eq!(hints[0].map(|hint| hint.scope()), Some(AssumeScope::EntryRequires));
+            assert!(hints[1].is_none());
+            verdict.free(alloc);
+
+            let both = ir.and(req, req, alloc)?;
+            let contract = ir.make_contract("two_requires", both, ens, body, alloc)?;
+            assert!(matches!(
+                verify_contract_and_lower_assumes(&mut ir, &contract, alloc, &mut hints[..1]),
+                Err(TvCertError::HintBufferTooSmall { limit: 1 })
+            ));
+            assert!(hints[0].is_none());
+            Ok(())
+        });
+        assert_eq!(built, Ok(()));
+        erased.inner().assert_empty();
+    }
+
+    #[test]
     fn verify_contract_and_lower_assumes_produces_bce_hints_and_tv_assume_inst() {
         let erased = Erased::new(Counting::new(TestHeap));
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
-            let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
-            let i = ir.add_var("i", IntSort::Nat, &alloc).expect("var i");
-            let arr = ir.add_var("arr", IntSort::Nat, &alloc).expect("var arr");
-            let e_i = ir.var(i, &alloc).expect("e_i");
-            let e_len = ir.len(arr, &alloc).expect("e_len");
-            let req = ir.cmp(CmpOp::Lt, e_i, e_len, &alloc).expect("i < len(arr)");
-            let ens = ir.pred_true(&alloc).expect("true");
-            let check = ir.index_check(e_i, e_len, 1, &alloc).expect("index_check");
-            let contract =
-                ir.make_contract("safe_get", req, ens, check, &alloc).expect("contract");
+        let scratch = Alloc::of(&erased);
+        let built = BrandedAlloc::scope(scratch, |alloc| -> Result<(), VerifyError> {
+            let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+                v.free(alloc);
+            });
+            let i = ir.add_var("i", IntSort::Nat, alloc)?;
+            let arr = ir.add_var("arr", IntSort::Nat, alloc)?;
+            let e_i = ir.var(i, alloc)?;
+            let e_len = ir.len(arr, alloc)?;
+            let req = ir.cmp(CmpOp::Lt, e_i, e_len, alloc)?;
+            let ens = ir.pred_true(alloc)?;
+            let check = ir.index_check(e_i, e_len, 1, alloc)?;
+            let contract = ir.make_contract("safe_get", req, ens, check, alloc)?;
 
             let mut hints: [Option<AssumeHint>; 8] = [None; 8];
 
-            let (verdict, report_opt) =
-                verify_contract_and_lower_assumes(&mut ir, &contract, &alloc, &mut hints)
-                    .expect("verify_contract_and_lower_assumes");
+            let Ok((verdict, report_opt)) =
+                verify_contract_and_lower_assumes(&mut ir, &contract, alloc, &mut hints)
+            else { panic!("failed to lower verified contract") };
             assert!(verdict.is_proved());
-            let report = report_opt.expect("proved contract emits assume hints");
+            let Some(report) = report_opt else {
+                panic!("proved contract must emit assume hints");
+            };
             assert_eq!(report.emitted, 1);
-            let h0 = hints[0].expect("first assume hint populated");
+            let Some(h0) = hints[0] else {
+                panic!("missing first assume hint");
+            };
             assert_eq!(h0.scope(), AssumeScope::EntryRequires);
             assert_eq!(h0.atom(), AssumeAtom::IdxBelowLen { idx: i, arr });
 
             // Bridge lowered AssumeHint directly into a `BlazeSemantics.TransVal` AirInst::Assume.
             let mut tv_exprs = [TvExprNode::Const(0); 8];
             let mut tv_len = 0usize;
-            let inst = assume_hint_to_tv_inst(
+            let Ok(Some(inst)) = assume_hint_to_tv_inst(
                 &h0,
                 |v| v.0,
                 |a| a.0 + 10,
                 &mut tv_exprs,
                 &mut tv_len,
-            )
-            .expect("lower to TvAirInst")
-            .expect("atomic hint lowers");
+            ) else { panic!("expected atomic hint to lower to TvAirInst") };
             assert_eq!(inst, TvAirInst::Assume { cond: TvExprId(2) });
             assert_eq!(tv_exprs[2], TvExprNode::Cmp {
                 cond: TvIntCond::Ult,
@@ -1447,9 +1611,10 @@ mod tests {
                 rhs: TvExprId(1),
             });
 
-            verdict.free(&alloc);
-            ir.free(&alloc);
+            verdict.free(alloc);
+            Ok(())
         });
+        assert_eq!(built, Ok(()));
         erased.inner().assert_empty();
     }
 }

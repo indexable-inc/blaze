@@ -3,13 +3,13 @@
 //! loop").
 //!
 //! A space is reserved once ([`SPACE_BYTES`] of address space, nothing committed) and carved
-//! in order; a chunk given back goes on its space's lock-free stack and is the next one taken
+//! in order; a chunk given back goes on its space's stack and is the next one taken
 //! there, warm in cache and already backed by pages. A space keeps a burst's chunks warm up to
 //! [`WARM_MOST`]; the give that passes it lets the kernel take the pages of the cache's chunks
 //! past [`WARM_KEEP`] (they stay committed and come back zeroed), so a burst's peak is not kept
 //! resident for the process's life, and a working set under [`WARM_MOST`] never pays for a
 //! purge. [`trim`] does that to every cached chunk, for after a burst. Each chunk is
-//! aligned to a huge page, and on Linux the space is advised to use them.
+//! aligned to a huge page on Unix and to 64 KiB elsewhere.
 //!
 //! There is a space per place: one whose pages the kernel places as it likes (first touch), and
 //! one per NUMA node, reserved on that node ([`Region::reserve_huge_on`]), made the first time a
@@ -17,11 +17,11 @@
 //! chunk taken on a node is the node's for good, and goes back to its own space whichever
 //! thread gives it, so a worker's frames are on its node with no system call per chunk.
 //!
-//! Cost: a take or give is one compare-and-swap on the stack's head; carving is one
-//! `fetch_add`, plus a commit system call every quarter of what is committed.
+//! Shared-stack pops serialize per stack. Pushes are lock-free. Carving is one
+//! compare-and-swap, plus a commit system call every quarter of what is committed.
 
 use core::{
-    cell::{Cell, UnsafeCell},
+    cell::Cell,
     ops::Range,
     ptr::NonNull,
 };
@@ -123,13 +123,10 @@ const _: () = assert!((Cast::<usize, u64>::widen(PLACES) << SHIFT) < Cast::<u32,
 /// is therefore reserved a segment at a time, each when its first chunk is carved: the cost is
 /// in proportion to the chunks used. Linux reserves a readable, writable range in constant
 /// time and keeps one segment, so its huge pages and NUMA placement are as they were.
-const SEGMENT_CHUNKS: u32 = match (cfg!(target_os = "linux"), COUNT < 2048) {
-    (false, false) => 2048,
-    _ => COUNT,
-};
+const SEGMENT_CHUNKS: u32 = if cfg!(target_os = "linux") || COUNT < 2048 { COUNT } else { 2048 };
 
 /// The segments of a space, at most.
-const SEGMENTS: usize = idx(COUNT.div_ceil(SEGMENT_CHUNKS));
+const SEGMENTS: usize = crate::align::units_for(idx(COUNT), idx(SEGMENT_CHUNKS));
 
 /// A space's address space: segments of `per` chunks, each reserved when its first chunk is
 /// carved. A chunk's segment and offset follow from its local index, so a chunk never moves
@@ -173,7 +170,9 @@ impl<const N: usize> Segments<N> {
         let (segment, _) = self.split(local);
         match self.regions.get(segment).and_then(|slot| slot.get()) {
             Some(region) => region,
-            _ => unreachable!("chunk {local} was carved before its segment was reserved"),
+            // Carving reserves the segment before publishing its index. A missing
+            // mapping means the shared chunk list can no longer be trusted.
+            None => crate::sync::abort(),
         }
     }
 
@@ -189,29 +188,6 @@ impl<const N: usize> Segments<N> {
 
     fn reuse(&self, local: u32) -> Result<(), MemError> {
         self.made(local).reuse(self.split(local).1, CHUNK)
-    }
-
-    /// # Safety
-    ///
-    /// As [`Region::purge`]: no one holds chunk `local` or reads it before writing it.
-    unsafe fn purge(&self, local: u32) -> usize {
-        // SAFETY: the caller's.
-        unsafe { self.made(local).purge(self.split(local).1, CHUNK) }
-    }
-
-    /// Purges a slice of coalesced byte ranges in `segment` via [`Region::purge_batch`].
-    ///
-    /// # Safety
-    ///
-    /// As [`Region::purge_batch`]: no one holds any chunk covered by `ranges` or reads its
-    /// contents before writing it after [`Segments::reuse`].
-    unsafe fn purge_batch(&self, segment: usize, ranges: &[Range<usize>]) -> usize {
-        let Some(region) = self.regions.get(segment).and_then(Once::get) else {
-            debug_assert!(false, "segment {segment} was purged before it was reserved");
-            return 0;
-        };
-        // SAFETY: the caller's.
-        unsafe { region.purge_batch(ranges) }
     }
 }
 
@@ -289,14 +265,43 @@ static SPACES: [Once<Space>; PLACES] = [const { once("blaze-mem chunks: a place'
 
 /// Per-worker warm chunk magazine holding up to [`MAG_CAP`] packed chunk indices of one `place`.
 struct ChunkMagazine {
-    chunks: [u32; MAG_CAP],
-    len: u8,
-    place: u8,
+    chunks: [Cell<u32>; MAG_CAP],
+    len: Cell<u8>,
+    place: Cell<u8>,
 }
 
 impl ChunkMagazine {
     const fn empty() -> ChunkMagazine {
-        ChunkMagazine { chunks: [0; MAG_CAP], len: 0, place: 0 }
+        ChunkMagazine {
+            chunks: [const { Cell::new(0) }; MAG_CAP],
+            len: Cell::new(0),
+            place: Cell::new(0),
+        }
+    }
+
+    fn drain(&self) -> (usize, [u32; MAG_CAP], usize) {
+        let len = usize::from(self.len.replace(0));
+        let mut locals = [0u32; MAG_CAP];
+        for (dst, src) in locals.iter_mut().zip(self.chunks.iter()).take(len) {
+            *dst = local_of(src.get());
+        }
+        (usize::from(self.place.get()), locals, len)
+    }
+
+    /// Replace the oldest batch of a full magazine, keeping the newest chunks in order.
+    fn spill_and_push(&self, chunk: u32) -> [u32; MAG_BATCH] {
+        let mut spill = [0u32; MAG_BATCH];
+        for (dst, src) in spill.iter_mut().zip(self.chunks.iter()) {
+            *dst = local_of(src.get());
+        }
+        for (dst, src) in self.chunks.iter().zip(self.chunks.iter().skip(MAG_BATCH)) {
+            dst.set(src.get());
+        }
+        let keep = MAG_CAP - MAG_BATCH;
+        let Some(slot) = self.chunks.get(keep) else { crate::sync::abort() };
+        slot.set(chunk);
+        self.len.set((keep + 1).narrow_or_stop::<u8>());
+        spill
     }
 }
 
@@ -305,28 +310,21 @@ impl ChunkMagazine {
 /// `take`/`give` hits); spills excess batches to `Space::warm` when full and drains back to
 /// `Space::warm` on thread exit via [`Drop`].
 struct ThreadMagazine {
-    mag: UnsafeCell<ChunkMagazine>,
+    mag: ChunkMagazine,
 }
 
 impl ThreadMagazine {
     const fn new() -> ThreadMagazine {
-        ThreadMagazine { mag: UnsafeCell::new(ChunkMagazine::empty()) }
+        ThreadMagazine { mag: ChunkMagazine::empty() }
     }
 }
 
 impl Drop for ThreadMagazine {
     fn drop(&mut self) {
-        let mag = self.mag.get_mut();
-        let len = usize::from(mag.len);
+        let (place, locals, len) = self.mag.drain();
         if len == 0 {
             return;
         }
-        let place = usize::from(mag.place);
-        let mut locals = [0u32; MAG_CAP];
-        for (dst, &src) in locals.iter_mut().zip(mag.chunks.iter()).take(len) {
-            *dst = local_of(src);
-        }
-        mag.len = 0;
         if let Some(slice) = locals.get(..len) {
             made(place).give(slice);
         }
@@ -342,24 +340,10 @@ thread_local! {
 
 /// Drains the calling thread's magazine, returning `(place, locals, len)` if non-empty.
 fn drain_thread_mag() -> Option<(usize, [u32; MAG_CAP], usize)> {
-    THREAD_MAG
-        .try_with(|cell| {
-            // SAFETY: `THREAD_MAG` is thread-local and this closure performs no re-entrant calls.
-            let mag = unsafe { &mut *cell.mag.get() };
-            let len = usize::from(mag.len);
-            if len == 0 {
-                return None;
-            }
-            let place = usize::from(mag.place);
-            let mut locals = [0u32; MAG_CAP];
-            for (dst, &src) in locals.iter_mut().zip(mag.chunks.iter()).take(len) {
-                *dst = local_of(src);
-            }
-            mag.len = 0;
-            Some((place, locals, len))
-        })
-        .ok()
-        .flatten()
+    match THREAD_MAG.try_with(|cell| cell.mag.drain()) {
+        Ok((_, _, 0)) | Err(_) => None,
+        Ok(batch) => Some(batch),
+    }
 }
 
 /// Spills the calling thread's chunk magazine warm into its space (one CAS), keeping chunks
@@ -443,7 +427,8 @@ fn space(place: usize) -> Result<&'static Space, MemError> {
 fn made(place: usize) -> &'static Space {
     match SPACES.get(place).and_then(Once::get) {
         Some(space) => space,
-        _ => unreachable!("a chunk outlived its space"),
+        // Spaces are permanent. An unowned chunk means shared allocator corruption.
+        None => crate::sync::abort(),
     }
 }
 
@@ -468,7 +453,7 @@ impl Chunk {
         self.0
     }
 
-    /// The chunk's first byte; the chunk is `CHUNK` bytes, committed, aligned to `CHUNK`.
+    /// The chunk's first byte; `CHUNK` bytes, committed, aligned to `os::RESERVE_ALIGN`.
     pub(crate) fn ptr(&self) -> NonNull<u8> {
         made(place_of(self.0)).segments.at(local_of(self.0))
     }
@@ -494,26 +479,20 @@ pub(crate) fn take(owner: Tag) -> Result<Chunk, MemError> {
 
     // Fast path: pop from this thread's lock-free TLS magazine if it holds chunks for `place`.
     let tls_result = THREAD_MAG.try_with(|cell| {
-        // SAFETY: `THREAD_MAG` is thread-local and this closure performs no re-entrant calls.
-        let mag = unsafe { &mut *cell.mag.get() };
-        let len = usize::from(mag.len);
+        let mag = &cell.mag;
+        let len = usize::from(mag.len.get());
         if len == 0 {
             return TakeMagOutcome::Empty;
         }
-        if usize::from(mag.place) == place {
+        if usize::from(mag.place.get()) == place {
             let top = len - 1;
-            if let Some(&chunk) = mag.chunks.get(top) {
-                mag.len = top.narrow_or_stop::<u8>();
-                return TakeMagOutcome::Hit(chunk);
+            if let Some(chunk) = mag.chunks.get(top) {
+                mag.len.set(top.narrow_or_stop::<u8>());
+                return TakeMagOutcome::Hit(chunk.get());
             }
         }
         // Thread switched NUMA place: drain the old place's chunks outside the TLS borrow.
-        let old_place = usize::from(mag.place);
-        let mut drained = [0u32; MAG_CAP];
-        for (dst, &src) in drained.iter_mut().zip(mag.chunks.iter()).take(len) {
-            *dst = local_of(src);
-        }
-        mag.len = 0;
+        let (old_place, drained, len) = mag.drain();
         TakeMagOutcome::WrongPlace(old_place, drained, len)
     });
 
@@ -546,25 +525,24 @@ pub(crate) fn take(owner: Tag) -> Result<Chunk, MemError> {
             let mut overflow = [0u32; MAG_BATCH];
             let mut overflow_len = 0usize;
             let stashed = THREAD_MAG.try_with(|cell| {
-                // SAFETY: `THREAD_MAG` is thread-local and this closure performs no re-entrant calls.
-                let mag = unsafe { &mut *cell.mag.get() };
-                let len = usize::from(mag.len);
+                let mag = &cell.mag;
+                let len = usize::from(mag.len.get());
                 if len == 0 {
-                    mag.place = place.narrow_or_stop::<u8>();
+                    mag.place.set(place.narrow_or_stop::<u8>());
                 }
                 if let Some(rest) = batch.get(1..popped) {
-                    if usize::from(mag.place) == place {
+                    if usize::from(mag.place.get()) == place {
                         let mut cur = len;
                         for &local in rest {
-                            if let Some(slot) = mag.chunks.get_mut(cur) {
-                                *slot = index(place, local);
+                            if let Some(slot) = mag.chunks.get(cur) {
+                                slot.set(index(place, local));
                                 cur += 1;
                             } else if let Some(slot) = overflow.get_mut(overflow_len) {
                                 *slot = local;
                                 overflow_len += 1;
                             }
                         }
-                        mag.len = cur.narrow_or_stop::<u8>();
+                        mag.len.set(cur.narrow_or_stop::<u8>());
                     } else {
                         for &local in rest {
                             if let Some(slot) = overflow.get_mut(overflow_len) {
@@ -602,20 +580,35 @@ pub(crate) fn take(owner: Tag) -> Result<Chunk, MemError> {
 
 #[cold]
 fn carve<const N: usize>(space: &Space<N>) -> Result<u32, MemError> {
-    let local = space.carved.0.fetch_add(1, Ordering::Relaxed);
     let count = space.segments.count;
-    if local >= count {
-        space.carved.0.store(count, Ordering::Relaxed);
-        return Err(MemError::Exhausted {
-            tag: space.segments.tag,
-            reserved: idx(count) * CHUNK,
-            wanted: (idx(local) + 1) * CHUNK,
-        });
+    let mut local = space.carved.0.load(Ordering::Relaxed);
+    loop {
+        if local >= count {
+            return Err(MemError::Exhausted {
+                tag: space.segments.tag,
+                reserved: idx(count) * CHUNK,
+                wanted: (idx(count) + 1) * CHUNK,
+            });
+        }
+        // Both commitments are idempotent. A refusal must leave the index available
+        // for retry, and a losing thread must never overwrite the winner's link.
+        space.segments.ensure(local)?;
+        space.links.ensure(local)?;
+        match space.carved.0.compare_exchange_weak(
+            local,
+            local + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                // SAFETY: ensure committed this slot. The monotone CAS grants it once,
+                // and no stack or owner sees its index until after initialization.
+                unsafe { space.links.init_committed(local) };
+                return Ok(local);
+            }
+            Err(now) => local = now,
+        }
     }
-    space.segments.ensure(local)?;
-    // SAFETY: `local` came from the `fetch_add` just now, so no other thread has it.
-    unsafe { space.links.init(local) }?;
-    Ok(local)
 }
 
 enum GiveMagOutcome {
@@ -637,36 +630,26 @@ pub(crate) fn give(chunk: Chunk, owner: Tag) {
     tag::transfer(owner, Tag::Chunks, CHUNK);
     let outcome = THREAD_MAG
         .try_with(|cell| {
-            // SAFETY: `THREAD_MAG` is thread-local and this closure performs no re-entrant calls.
-            let mag = unsafe { &mut *cell.mag.get() };
-            let len = usize::from(mag.len);
+            let mag = &cell.mag;
+            let len = usize::from(mag.len.get());
             if len == 0 {
-                mag.place = chunk_place.narrow_or_stop::<u8>();
-                mag.chunks[0] = chunk;
-                mag.len = 1;
+                mag.place.set(chunk_place.narrow_or_stop::<u8>());
+                let [first, ..] = &mag.chunks;
+                first.set(chunk);
+                mag.len.set(1);
                 return GiveMagOutcome::Kept;
             }
-            if usize::from(mag.place) == chunk_place {
+            if usize::from(mag.place.get()) == chunk_place {
                 if len < MAG_CAP {
-                    if let Some(slot) = mag.chunks.get_mut(len) {
-                        *slot = chunk;
+                    if let Some(slot) = mag.chunks.get(len) {
+                        slot.set(chunk);
                     }
-                    mag.len = (len + 1).narrow_or_stop::<u8>();
+                    mag.len.set((len + 1).narrow_or_stop::<u8>());
                     return GiveMagOutcome::Kept;
                 }
                 // Magazine full at `MAG_CAP`: spill the oldest `MAG_BATCH` chunks to `Space.warm`
                 // in one CAS and retain the newest `MAG_CAP - MAG_BATCH + 1` warm in cache.
-                let mut spill = [0u32; MAG_BATCH];
-                for (dst, &src) in spill.iter_mut().zip(mag.chunks.iter()).take(MAG_BATCH) {
-                    *dst = local_of(src);
-                }
-                let keep = MAG_CAP - MAG_BATCH;
-                mag.chunks.rotate_left(MAG_BATCH);
-                if let Some(slot) = mag.chunks.get_mut(keep) {
-                    *slot = chunk;
-                }
-                mag.len = (keep + 1).narrow_or_stop::<u8>();
-                return GiveMagOutcome::Spill(spill);
+                return GiveMagOutcome::Spill(mag.spill_and_push(chunk));
             }
             GiveMagOutcome::Direct
         })
@@ -706,22 +689,21 @@ pub(crate) fn give_all(chunks: &[u32], owner: Tag) {
             tag::transfer(owner, Tag::Chunks, run * CHUNK);
             let kept_in_mag = THREAD_MAG
                 .try_with(|cell| {
-                    // SAFETY: `THREAD_MAG` is thread-local and this closure performs no re-entrant calls.
-                    let mag = unsafe { &mut *cell.mag.get() };
-                    let len = usize::from(mag.len);
+                    let mag = &cell.mag;
+                    let len = usize::from(mag.len.get());
                     if len == 0 {
-                        mag.place = place.narrow_or_stop::<u8>();
+                        mag.place.set(place.narrow_or_stop::<u8>());
                     }
-                    if usize::from(mag.place) == place && len < MAG_CAP {
+                    if usize::from(mag.place.get()) == place && len < MAG_CAP {
                         let take_n = (MAG_CAP - len).min(run);
                         if let (Some(dsts), Some(srcs)) =
-                            (mag.chunks.get_mut(len..len + take_n), locals.get(..take_n))
+                            (mag.chunks.get(len..len + take_n), locals.get(..take_n))
                         {
-                            for (dst, &src) in dsts.iter_mut().zip(srcs.iter()) {
-                                *dst = index(place, src);
+                            for (dst, &src) in dsts.iter().zip(srcs.iter()) {
+                                dst.set(index(place, src));
                             }
                         }
-                        mag.len = (len + take_n).narrow_or_stop::<u8>();
+                        mag.len.set((len + take_n).narrow_or_stop::<u8>());
                         return take_n;
                     }
                     0
@@ -1008,16 +990,18 @@ impl<const N: usize> Space<N> {
                 .map_or(0, |s| s.iter().take_while(|&&c| idx(c / per) == segment).count());
             let (seg_locals, tail) = rest.split_at(seg_len);
             rest = tail;
-            let mut ranges = [const { 0usize..0usize }; PURGE_BATCH];
+            const EMPTY_RANGE: Range<usize> = 0..0;
+            let mut ranges = [EMPTY_RANGE; PURGE_BATCH];
             let range_count = coalesce_chunk_ranges(seg_locals, per, &mut ranges);
 
-            // SAFETY: every chunk in `seg_locals` was given up by its owner or popped off `warm`,
-            // so no thread holds it or reads its contents before writing them after `reuse`.
-            let range_slice = ranges.get(..range_count).unwrap_or(&[]);
-            let given = unsafe { self.segments.purge_batch(segment, range_slice) };
-            // `seg_locals` is ascending, so `purge_batch` purges an exact prefix; `div_ceil`
-            // conservatively classifies any partially purged chunk as cold (ensuring `reuse`).
-            let purged_chunks = given.div_ceil(CHUNK).min(seg_locals.len());
+            let region = self.segments.made(first);
+            let Some(range_slice) = ranges.get(..range_count) else { crate::sync::abort() };
+            // SAFETY: coalescing covers only relinquished or popped chunks in first's
+            // segment. Purged pages go cold until reuse, then owners write before reading.
+            let given = unsafe { region.purge_batch(range_slice) };
+            // `purge_batch` purges a prefix of the ascending list. Count a partially
+            // purged chunk as cold so its next owner calls `reuse`.
+            let purged_chunks = crate::align::units_for(given, CHUNK).min(seg_locals.len());
             let (purged_slice, kept_slice) = seg_locals.split_at(purged_chunks);
             if !purged_slice.is_empty() {
                 self.cold_count
@@ -1039,10 +1023,11 @@ impl<const N: usize> Space<N> {
     /// Gives the pages of a chunk no owner holds back to the kernel and caches it cold; says
     /// whether they went ([`Space::cache_purged`]).
     fn purge_cold(&self, local: u32) -> bool {
-        // SAFETY: the chunk was given up (by its owner, or popped off the warm cache), so no one
-        // holds it or reads its contents before writing them; it is touched again only through
-        // a take, which `reuse`s a cold chunk first.
-        let given = unsafe { self.segments.purge(local) };
+        let region = self.segments.made(local);
+        let (_, offset) = self.segments.split(local);
+        // SAFETY: the owner relinquished this entire committed chunk. Purged pages
+        // go cold until reuse, then the next owner writes before reading.
+        let given = unsafe { region.purge(offset, CHUNK) };
         self.cache_purged(local, given)
     }
 
@@ -1075,7 +1060,11 @@ impl<const N: usize> Space<N> {
 /// coalesced batched purging on isolated spaces without cross-test interference.
 #[cfg(all(test, not(blaze_check)))]
 pub(crate) mod test_support {
-    use super::*;
+    use super::{
+        AtomicBool, AtomicU32, ChunkMagazine, Int, LinkTable, MAG_BATCH, MAG_CAP, MemError,
+        Ordering, Padded, Segments, Space, Stack, Tag,
+    };
+    use crate::ok;
 
     /// Runs a deterministic conservation simulation of `WORKERS` per-worker magazines over a
     /// private `Space<1>` (`CHUNKS` total chunks, `keep = 4`, `most = 8`) for `steps` seeded
@@ -1087,7 +1076,7 @@ pub(crate) mod test_support {
         const WORKERS: usize = 8;
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("sim links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1097,16 +1086,16 @@ pub(crate) mod test_support {
             cold: Stack::new(),
             cold_count: Padded(AtomicU32::new(0)),
         };
-        let mut mags = [const { ChunkMagazine::empty() }; WORKERS];
+        let mags = [const { ChunkMagazine::empty() }; WORKERS];
         let mut held: [Vec<u32>; WORKERS] = core::array::from_fn(|_| Vec::new());
         let mut rng = blaze_rng::SplitMix64::new(seed);
 
         let check_counts = |mags: &[ChunkMagazine; WORKERS], held: &[Vec<u32>; WORKERS]| {
             let held_n: usize = held.iter().map(Vec::len).sum();
-            let mag_n: usize = mags.iter().map(|m| usize::from(m.len)).sum();
-            let warm_n = space.warm_count.0.load(Ordering::Relaxed) as usize;
-            let cold_n = space.cold_count.0.load(Ordering::Relaxed) as usize;
-            let carved_n = space.carved.0.load(Ordering::Relaxed) as usize;
+            let mag_n: usize = mags.iter().map(|m| usize::from(m.len.get())).sum();
+            let warm_n = crate::index(space.warm_count.0.load(Ordering::Relaxed));
+            let cold_n = crate::index(space.cold_count.0.load(Ordering::Relaxed));
+            let carved_n = crate::index(space.carved.0.load(Ordering::Relaxed));
             assert_eq!(
                 held_n + mag_n + warm_n + cold_n,
                 carved_n,
@@ -1115,27 +1104,32 @@ pub(crate) mod test_support {
         };
 
         for step in 0..steps {
-            let w = (rng.next_u64() as usize) % WORKERS;
-            let op = (rng.next_u64() as usize) % 10;
+            let w = crate::tests::low_word(rng.next_u64()) % WORKERS;
+            let op = crate::tests::low_word(rng.next_u64()) % 10;
             match op {
                 0..=4 => {
                     // Take a chunk through worker `w`'s magazine.
-                    let mag = &mut mags[w];
-                    let got = if mag.len > 0 {
-                        mag.len -= 1;
-                        Some(mag.chunks[usize::from(mag.len)])
+                    let mag = &mags[w];
+                    let got = if mag.len.get() > 0 {
+                        let top = mag.len.get() - 1;
+                        mag.len.set(top);
+                        Some(mag.chunks[usize::from(top)].get())
                     } else {
                         let mut batch = [0u32; MAG_BATCH];
                         let popped = space.take_warm_batch(&mut batch);
                         if popped > 0 {
                             for &local in &batch[1..popped] {
-                                let len = usize::from(mag.len);
-                                mag.chunks[len] = local;
-                                mag.len = (len + 1) as u8;
+                                let len = usize::from(mag.len.get());
+                                mag.chunks[len].set(local);
+                                mag.len.set((len + 1).narrow_or_stop::<u8>());
                             }
                             Some(batch[0])
                         } else {
-                            space.take_cold_or_carve().ok()
+                            match space.take_cold_or_carve() {
+                                Ok(local) => Some(local),
+                                Err(MemError::Exhausted { .. }) => None,
+                                Err(error) => panic!("simulated chunk take failed: {error:?}"),
+                            }
                         }
                     };
                     if let Some(local) = got {
@@ -1145,30 +1139,21 @@ pub(crate) mod test_support {
                 5..=8 => {
                     // Give a held chunk back through worker `w`'s magazine (batch-4 spill when full).
                     if let Some(local) = held[w].pop() {
-                        let mag = &mut mags[w];
-                        let len = usize::from(mag.len);
+                        let mag = &mags[w];
+                        let len = usize::from(mag.len.get());
                         if len < MAG_CAP {
-                            mag.chunks[len] = local;
-                            mag.len = (len + 1) as u8;
+                            mag.chunks[len].set(local);
+                            mag.len.set((len + 1).narrow_or_stop::<u8>());
                         } else {
-                            let mut spill = [0u32; MAG_BATCH];
-                            spill.copy_from_slice(&mag.chunks[..MAG_BATCH]);
-                            let keep = MAG_CAP - MAG_BATCH;
-                            mag.chunks.copy_within(MAG_BATCH..MAG_CAP, 0);
-                            mag.chunks[keep] = local;
-                            mag.len = (keep + 1) as u8;
+                            let spill = mag.spill_and_push(local);
                             space.give(&spill);
                         }
                     }
                 }
                 _ => {
                     // Drain worker `w`'s magazine and occasionally run explicit `trim_to(0)`.
-                    let mag = &mut mags[w];
-                    let len = usize::from(mag.len);
+                    let (_, drained, len) = mags[w].drain();
                     if len > 0 {
-                        let mut drained = [0u32; MAG_CAP];
-                        drained[..len].copy_from_slice(&mag.chunks[..len]);
-                        mag.len = 0;
                         space.give(&drained[..len]);
                     }
                     if step % 23 == 0 {
@@ -1182,12 +1167,8 @@ pub(crate) mod test_support {
         // Full audit: return everything, drain all magazines, take all carved chunks, verify
         // exact permutation of `0..carved` with zero lost chunks and zero duplicates.
         for w in 0..WORKERS {
-            let mag = &mut mags[w];
-            let len = usize::from(mag.len);
+            let (_, drained, len) = mags[w].drain();
             if len > 0 {
-                let mut drained = [0u32; MAG_CAP];
-                drained[..len].copy_from_slice(&mag.chunks[..len]);
-                mag.len = 0;
                 space.give(&drained[..len]);
             }
             while let Some(local) = held[w].pop() {
@@ -1201,7 +1182,7 @@ pub(crate) mod test_support {
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), carved);
         let mut recovered: Vec<u32> =
-            (0..carved).map(|_| space.take().expect("every carved chunk is recoverable")).collect();
+            (0..carved).map(|_| ok(space.take())).collect();
         assert_eq!(space.carved.0.load(Ordering::Relaxed), carved, "no extra chunks carved");
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), 0);
@@ -1217,7 +1198,7 @@ pub(crate) mod test_support {
         const CHUNKS: u32 = 24;
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1227,7 +1208,7 @@ pub(crate) mod test_support {
             cold: Stack::new(),
             cold_count: Padded(AtomicU32::new(0)),
         };
-        let taken: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("carved chunk")).collect();
+        let taken: Vec<u32> = (0..CHUNKS).map(|_| ok(space.take())).collect();
         assert_eq!(space.carved.0.load(Ordering::Relaxed), CHUNKS);
 
         // Single-trimmer gate: while `trimming` is held, `try_trim_to` returns 0 immediately.
@@ -1240,16 +1221,13 @@ pub(crate) mod test_support {
         // down to `keep = 4` in a single batch (`24 - 4 = 20` chunks purged).
         let mut rest = taken[12..].to_vec();
         rest.reverse();
-        let before_other =
-            blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
+        let before = blaze_meter::Meter::now();
         space.give(&rest);
-        let after_other =
-            blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
+        let (purge_calls, _) = ok(before.used()).calls(blaze_meter::Call::Other);
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 4);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), CHUNKS - 4);
         // 20 contiguous chunks sorted and coalesced into at most a couple of purge syscalls
         // (far fewer than 20 per-chunk madvise calls).
-        let purge_calls = after_other - before_other;
         assert!(
             purge_calls < 20,
             "coalesced purge of 20 chunks made {purge_calls} calls (expected < 20)"
@@ -1257,7 +1235,7 @@ pub(crate) mod test_support {
 
         // Every chunk is recovered intact with zero extra carving.
         let mut recovered: Vec<u32> =
-            (0..CHUNKS).map(|_| space.take().expect("recovered chunk")).collect();
+            (0..CHUNKS).map(|_| ok(space.take())).collect();
         assert_eq!(space.carved.0.load(Ordering::Relaxed), CHUNKS);
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), 0);
@@ -1268,7 +1246,11 @@ pub(crate) mod test_support {
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
-    use super::*;
+    use super::{
+        AtomicBool, AtomicU32, CHUNK, Cached, Chunk, LinkTable, MemError, Ordering, Padded,
+        Segments, Space, Stack, Tag, cached, carved_bytes, give, take, trim,
+    };
+    use crate::ok;
 
     /// coord-102 (B5): the warm chunk cache had no bound, so the frames of a build's peak (4.72
     /// GiB) stayed resident as warm chunks (3.3 GiB) to the end. A space's cache grows to its
@@ -1280,7 +1262,7 @@ mod tests {
         const CHUNKS: u32 = 8;
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1291,7 +1273,7 @@ mod tests {
             cold_count: Padded(AtomicU32::new(0)),
         };
         let warm = || space.warm_count.0.load(Ordering::Relaxed);
-        let taken: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("a chunk")).collect();
+        let taken: Vec<u32> = (0..CHUNKS).map(|_| ok(space.take())).collect();
         let mut seen = Vec::new();
         for &local in &taken {
             space.give(&[local]);
@@ -1308,7 +1290,7 @@ mod tests {
             6,
             "each purged chunk counts cold, so the memory line can say it is not resident"
         );
-        let again: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("a chunk")).collect();
+        let again: Vec<u32> = (0..CHUNKS).map(|_| ok(space.take())).collect();
         assert_eq!(
             space.carved.0.load(Ordering::Relaxed),
             CHUNKS,
@@ -1333,7 +1315,7 @@ mod tests {
         const CHUNKS: u32 = 2 * PER;
         let space: Space<2> = Space {
             segments: Segments::<2>::new(PER, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1345,20 +1327,20 @@ mod tests {
         };
         let reserved = || space.segments.regions.iter().filter(|slot| slot.get().is_some()).count();
         assert_eq!(reserved(), 0, "a space made reserves nothing");
-        let mut taken: Vec<u32> = (0..PER).map(|_| space.take().expect("a chunk")).collect();
+        let mut taken: Vec<u32> = (0..PER).map(|_| ok(space.take())).collect();
         assert_eq!(reserved(), 1, "four chunks are the first segment's");
-        taken.push(space.take().expect("a chunk"));
+        taken.push(ok(space.take()));
         assert_eq!(reserved(), 2, "the fifth chunk reserves the second segment");
-        taken.extend((PER + 1..CHUNKS).map(|_| space.take().expect("a chunk")));
+        taken.extend((PER + 1..CHUNKS).map(|_| ok(space.take())));
         assert!(
             matches!(space.take(), Err(MemError::Exhausted { .. })),
             "past the space's count a carve is refused"
         );
-        let mut at: Vec<usize> = taken.iter().map(|local| space.segments.at(*local).addr().get()).collect();
-        assert!(at.iter().all(|a| a % CHUNK == 0), "each chunk is aligned to a chunk");
-        for (local, addr) in taken.iter().zip(&at) {
+        let mut at: Vec<usize> = taken.iter().map(|local| space.segments.at(*local).as_ptr().addr()).collect();
+        assert!(at.iter().all(|a| a % crate::os::RESERVE_ALIGN == 0));
+        for &local in &taken {
             // SAFETY: the chunk is the test's, committed whole: its last byte is written.
-            unsafe { (*addr as *mut u8).add(CHUNK - 1).write(*local as u8) };
+            unsafe { space.segments.at(local).add(CHUNK - 1).write(ok(u8::try_from(local))) };
         }
         at.sort_unstable();
         assert!(at.windows(2).all(|w| w[1] - w[0] >= CHUNK), "no two chunks overlap");
@@ -1374,7 +1356,7 @@ mod tests {
         const CHUNKS: u32 = 4;
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1384,26 +1366,26 @@ mod tests {
             cold: Stack::new(),
             cold_count: Padded(AtomicU32::new(0)),
         };
-        let kept = space.take().expect("a chunk");
-        let given = space.take().expect("a chunk");
+        let kept = ok(space.take());
+        let given = ok(space.take());
         assert!(
             !space.cache_purged(kept, 0),
             "a purge that gave nothing back leaves the chunk warm"
         );
         assert_eq!(
             space.cached(),
-            Cached { warm: CHUNK as u64, cold: 0 },
+            Cached { warm: crate::tag::as_u64(CHUNK), cold: 0 },
             "its pages are resident: none of its bytes come off the footprint"
         );
         assert!(space.cache_purged(given, CHUNK), "a purge that gave the chunk back makes it cold");
-        assert_eq!(space.cached(), Cached { warm: CHUNK as u64, cold: CHUNK as u64 });
+        assert_eq!(space.cached(), Cached { warm: crate::tag::as_u64(CHUNK), cold: crate::tag::as_u64(CHUNK) });
         assert_eq!(
-            space.take().expect("a chunk"),
+            ok(space.take()),
             kept,
             "the warm chunk is taken first, with no reuse"
         );
         assert_eq!(
-            space.take().expect("a chunk"),
+            ok(space.take()),
             given,
             "then the cold one, made the process's again"
         );
@@ -1422,7 +1404,7 @@ mod tests {
         // drained chunks rather than carving new ones each time.
         for _ in 0..4 {
             crate::tests::run_on_thread(|| {
-                let held: [Chunk; 4] = core::array::from_fn(|_| take(Tag::Solver).expect("chunk"));
+                let held: [Chunk; 4] = core::array::from_fn(|_| ok(take(Tag::Solver)));
                 for c in held {
                     give(c, Tag::Solver);
                 }
@@ -1435,15 +1417,15 @@ mod tests {
         // Stronger single-space check: spawn a thread that puts 3 chunks in its TLS magazine and
         // exits; after join, the space's warm count must include them and `trim()` can purge them.
         crate::tests::run_on_thread(|| {
-            let c1 = take(Tag::Solver).expect("c1");
-            let c2 = take(Tag::Solver).expect("c2");
-            let c3 = take(Tag::Solver).expect("c3");
+            let c1 = ok(take(Tag::Solver));
+            let c2 = ok(take(Tag::Solver));
+            let c3 = ok(take(Tag::Solver));
             give(c1, Tag::Solver);
             give(c2, Tag::Solver);
             give(c3, Tag::Solver);
         });
         assert!(
-            cached().warm >= 3 * (CHUNK as u64) || trim() >= 3,
+            cached().warm >= 3 * (crate::tag::as_u64(CHUNK)) || trim() >= 3,
             "exiting thread must drain its TLS magazine back into Space::warm"
         );
     }

@@ -60,39 +60,90 @@ impl<T> UnsafeCell<T> {
         UnsafeCell { id: Id::new(0), data: core::cell::UnsafeCell::new(value) }
     }
 
+    #[track_caller]
     pub fn into_inner(self) -> T {
+        drop(self.access(Location::caller(), false));
         self.data.into_inner()
     }
 }
 
-impl<T: ?Sized> UnsafeCell<T> {
-    fn access(&self, at: At, write: bool) {
+/// A callback may synchronize with another thread while it still holds the pointer.
+/// Keep it active until return and record the end clock even when the callback unwinds.
+struct Access {
+    obj: u32,
+    at: At,
+    write: bool,
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
         let checked = rt::with(|rt| {
-            let obj = rt.object(&self.id, |_| Object::Cell(memory::Cell::new()));
-            if write { rt.cell_write(obj, at) } else { rt.cell_read(obj, at) }
+            let me = rt.current();
+            let (reads, writes) = rt.cell_mut(self.obj)?.active.get_mut(me)
+                .ok_or_else(|| format!("blaze-check: invalid cell owner {me} at {}", self.at))?;
+            if self.write {
+                *writes = writes.checked_sub(1).ok_or("blaze-check: unmatched cell write")?;
+                rt.cell_write(self.obj, self.at)
+            } else {
+                *reads = reads.checked_sub(1).ok_or("blaze-check: unmatched cell read")?;
+                rt.cell_read(self.obj, self.at)
+            }
         });
         if let Some(Err(found)) = checked {
             rt::stop(found);
+        }
+    }
+}
+
+impl<T: ?Sized> UnsafeCell<T> {
+    fn access(&self, at: At, write: bool) -> Option<Access> {
+        let checked = rt::with(|rt| {
+            let obj = rt.object(&self.id, |_| Object::Cell(memory::Cell::new()));
+            let me = rt.current();
+            for (other, &(reads, writes)) in rt.cell_mut(obj)?.active.iter().enumerate() {
+                if other != me && (writes != 0 || (write && reads != 0)) {
+                    return Err(format!(
+                        "data race: an UnsafeCell access at {at} by thread {me} overlaps \
+                         an active callback in thread {other}"
+                    ));
+                }
+            }
+            if write {
+                rt.cell_write(obj, at)?;
+            } else {
+                rt.cell_read(obj, at)?;
+            }
+            let (reads, writes) = rt.cell_mut(obj)?.active.get_mut(me)
+                .ok_or_else(|| format!("blaze-check: invalid cell owner {me} at {at}"))?;
+            let count = if write { writes } else { reads };
+            *count = count.checked_add(1).ok_or_else(|| {
+                format!("blaze-check: cell callback count exhausted at {at} by thread {me}")
+            })?;
+            Ok(Access { obj, at, write })
+        })?;
+        match checked {
+            Ok(access) => Some(access),
+            Err(found) => rt::stop(found),
         }
     }
 
     /// A read through `*const T`, for as long as `f` runs.
     #[track_caller]
     pub fn with<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
-        self.access(Location::caller(), false);
+        let _access = self.access(Location::caller(), false);
         f(self.data.get())
     }
 
     /// A write through `*mut T`, for as long as `f` runs.
     #[track_caller]
     pub fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
-        self.access(Location::caller(), true);
+        let _access = self.access(Location::caller(), true);
         f(self.data.get())
     }
 
     #[track_caller]
     pub fn get_mut(&mut self) -> &mut T {
-        self.access(Location::caller(), true);
+        drop(self.access(Location::caller(), true));
         self.data.get_mut()
     }
 }

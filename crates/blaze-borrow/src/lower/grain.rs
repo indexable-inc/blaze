@@ -18,10 +18,8 @@
 //! Every layout walk derives from the grain's count (`npos`): a tuple's offsets, a reference's
 //! referent, an ADT field's row (`field_slot`, which refuses a row of another count by name).
 //! The walks that knew the position model by node are behind the grain too: the variances
-//! ([`Grain::variances`]), the body's own signature laid over its types ([`Grain::lay`],
-//! `Lower::lay_slots` here), and the signature's open-projection knowns ([`Grain::own_known`]:
-//! a projection has no region of its own in the slot grain, so nothing is known of one; knowing
-//! less is never unsound).
+//! ([`Grain::variances`]) and the body's own signature laid over its types ([`Grain::lay`],
+//! `Lower::lay_slots` here).
 //!
 //! A count the slot grain cannot make is refused by name: `Form::OneRule` with
 //! `OneRuleWhy::Count { at: CountAt::Place }`, the body's own item as its `callee` (no call
@@ -30,7 +28,8 @@
 use core::alloc::Allocator;
 
 use crate::{Columns, Kids, RegionTypes, SlotCount, Unknown, Variance, Why};
-use blaze_own::{BTreeMap, BTreeSet, Vec};
+use blaze_flow::ScratchVec;
+use blaze_own::{BTreeMap, BTreeSet};
 use blaze_typeck::region_facts::ColView;
 use blaze_typeck::regions::Region;
 use blaze_typeck::{CaptureKind, Checked, ExprId, ItemKey, Name, PNode, PTy};
@@ -42,18 +41,53 @@ use crate::lower::{Facts, Form, Lower, MOST_POSITIONS, ProjectionUnbound, Refusa
 /// closure capturing ...): past it, `Form::Bound` (rule 18), never an unbounded recursion.
 pub(crate) const MOST_BODY_NEST: usize = 64;
 
+/// Sharing a completed capture count across siblings avoids re-expanding
+/// zero-width diamonds. Depth is part of the key because the remaining
+/// nesting budget is observable, and an active ancestor is never a hit.
+struct CaptureWalk<A: Allocator> {
+    active: BTreeSet<ExprId, A>,
+    widths: BTreeMap<(PTy, usize), u32, A>,
+}
+
+impl<A: Allocator + Copy> CaptureWalk<A> {
+    fn new_in(alloc: A) -> Self {
+        Self { active: BTreeSet::new_in(alloc), widths: BTreeMap::new_in(alloc) }
+    }
+}
+
+/// The Places layout, restricting the whole-binding case to the owner's
+/// sorted rows. EnvFields otherwise scans all bindings for each empty owner.
+pub(super) fn capture_fields<'a, 'c: 'a>(ck: &'a Checked<'c>, expr: ExprId) -> impl Iterator<Item = blaze_typeck::EnvField> + 'a {
+    let places = !ck.capture_places_of(expr).is_empty();
+    let fields = places.then(|| ck.env_fields_by::<blaze_typeck::Places>(expr));
+    let whole = (!places).then(|| whole_fields(ck, expr));
+    fields.into_iter().flatten().chain(whole.into_iter().flatten())
+}
+
+pub(super) fn whole_fields<'a, 'c: 'a>(ck: &'a Checked<'c>, expr: ExprId) -> impl Iterator<Item = blaze_typeck::EnvField> + 'a {
+    let rows = ck.captures.column::<0>();
+    let whole = rows.partition_point(|&owner| owner < expr)..rows.partition_point(|&owner| owner <= expr);
+    whole.map(move |i| blaze_typeck::EnvField {
+        base: ck.captures.column::<1>()[i],
+        start: 0,
+        len: 0,
+        how: ck.captures.column::<2>()[i],
+        stored: None,
+    })
+}
+
 /// Captured lifetime groups recorded by [`Lower::lay_slots`] for return-position `impl Trait`
 /// opaques nested inside a signature output (e.g. `Result<impl Trait, E>`). Each entry in
 /// `slots` maps a laid output slot index to its group index in `groups`, which slices `caps`.
 pub(crate) struct RpitLaid<A: Allocator> {
-    pub(crate) slots: Vec<(u32, u32), A>,
-    pub(crate) groups: Vec<(u32, u32, ItemKey), A>,
-    pub(crate) caps: Vec<Region, A>,
+    pub(crate) slots: ScratchVec<(u32, u32), A>,
+    pub(crate) groups: ScratchVec<(u32, u32, ItemKey), A>,
+    pub(crate) caps: ScratchVec<Region, A>,
 }
 
 impl<A: Allocator + Copy> RpitLaid<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
-        RpitLaid { slots: Vec::new_in(alloc), groups: Vec::new_in(alloc), caps: Vec::new_in(alloc) }
+        RpitLaid { slots: ScratchVec::new_in(alloc), groups: ScratchVec::new_in(alloc), caps: ScratchVec::new_in(alloc) }
     }
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
@@ -69,7 +103,7 @@ pub(crate) trait Grain {
     /// How many origins a value of type `t` has.
     fn count<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: PTy, e: ExprId) -> Result<u32, Refusal>;
     /// The variance of each origin of `t`, in its order, relative to the whole at covariant.
-    fn variances<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: TyD, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal>;
+    fn variances<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: TyD, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal>;
     /// The column `slots` of the body's own declared type `declared` laid over the body's type
     /// `body_t` of the same value: one entry per origin of `body_t`, its region, or `None` for a
     /// placeholder. `false` where the two do not walk in step (the caller refuses by name).
@@ -78,12 +112,10 @@ pub(crate) trait Grain {
         declared: PTy,
         body_t: PTy,
         slots: &[Region],
-        out: &mut Vec<Option<Region>, A>,
+        out: &mut ScratchVec<Option<Region>, A>,
         rpit: Option<&mut RpitLaid<A>>,
         e: ExprId,
     ) -> Result<bool, Refusal>;
-    /// The knowns of the body's own signature's open projections, once it is laid.
-    fn own_known<F: Facts, A: Allocator + Copy, R: CallRule>(l: &mut Lower<'_, '_, F, A, R>, nparams: u32, root: ExprId) -> Result<(), Refusal>;
 }
 
 /// The flow's positions (the old paths' grain, the module doc).
@@ -94,7 +126,7 @@ impl Grain for Positions {
     fn count<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: PTy, e: ExprId) -> Result<u32, Refusal> {
         l.npos_positions(t, e)
     }
-    fn variances<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: TyD, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+    fn variances<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: TyD, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         l.variances_by_positions(t, out, e)
     }
     fn lay<F: Facts, A: Allocator + Copy, R: CallRule>(
@@ -102,14 +134,11 @@ impl Grain for Positions {
         declared: PTy,
         body_t: PTy,
         slots: &[Region],
-        out: &mut Vec<Option<Region>, A>,
+        out: &mut ScratchVec<Option<Region>, A>,
         _rpit: Option<&mut RpitLaid<A>>,
         e: ExprId,
     ) -> Result<bool, Refusal> {
         l.lay_over_in(declared, body_t, slots, out, true, e)
-    }
-    fn own_known<F: Facts, A: Allocator + Copy, R: CallRule>(l: &mut Lower<'_, '_, F, A, R>, nparams: u32, root: ExprId) -> Result<(), Refusal> {
-        l.own_alias_known(nparams, root)
     }
 }
 
@@ -121,7 +150,7 @@ impl Grain for RegionSlots {
     fn count<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: PTy, e: ExprId) -> Result<u32, Refusal> {
         l.region_slots(t, e)
     }
-    fn variances<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: TyD, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+    fn variances<F: Facts, A: Allocator + Copy, R: CallRule>(l: &Lower<'_, '_, F, A, R>, t: TyD, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         l.variances_by_slots(t, out, e)
     }
     fn lay<F: Facts, A: Allocator + Copy, R: CallRule>(
@@ -129,17 +158,11 @@ impl Grain for RegionSlots {
         declared: PTy,
         body_t: PTy,
         slots: &[Region],
-        out: &mut Vec<Option<Region>, A>,
+        out: &mut ScratchVec<Option<Region>, A>,
         rpit: Option<&mut RpitLaid<A>>,
         e: ExprId,
     ) -> Result<bool, Refusal> {
         l.lay_slots(declared, body_t, slots, out, rpit, e)
-    }
-    /// A projection's slots are its trait's lifetimes and its arguments' (rustc: an alias's
-    /// regions are its arguments'): no origin stands for "the projection" to know a meet of,
-    /// as the position grain's one position did. Its outlives are by components at each use.
-    fn own_known<F: Facts, A: Allocator + Copy, R: CallRule>(_: &mut Lower<'_, '_, F, A, R>, _: u32, _: ExprId) -> Result<(), Refusal> {
-        Ok(())
     }
 }
 
@@ -153,12 +176,16 @@ pub(crate) struct BodyTypes<'t> {
 }
 
 impl<'t> BodyTypes<'t> {
+    /// The completed table is sorted by type after all roots have been visited.
     pub(crate) fn new(cols: Columns<'t>, bodies: &'t [(PTy, SlotCount)]) -> BodyTypes<'t> {
         BodyTypes { cols, bodies }
     }
 
     fn body(&self, ty: PTy) -> Option<SlotCount> {
-        self.bodies.iter().find(|&&(t, _)| t == ty).map(|&(_, n)| n)
+        match self.bodies.binary_search_by_key(&ty, |&(t, _)| t) {
+            Ok(i) => Some(self.bodies[i].1),
+            Err(_) => None,
+        }
     }
 }
 
@@ -188,10 +215,10 @@ impl RegionTypes for BodyTypes<'_> {
 /// own lifetime arguments (`Region::Late { binder: u32::MAX, var }`). `tys[p]` maps impl type
 /// parameter `Param(p)` to `(declared_ty_in_heads, start, len)` slicing `ty_slots`.
 struct ImplBinds<A: Allocator> {
-    regs: Vec<Option<Region>, A>,
+    regs: ScratchVec<Option<Region>, A>,
     gat_base: usize,
-    tys: Vec<Option<(PTy, usize, usize)>, A>,
-    ty_slots: Vec<Option<Region>, A>,
+    tys: ScratchVec<Option<(PTy, usize, usize)>, A>,
+    ty_slots: ScratchVec<Option<Region>, A>,
 }
 
 impl<A: Allocator> ImplBinds<A> {
@@ -222,7 +249,7 @@ struct ProjectionHeader<'s, A: Allocator> {
     self_col: ColView<'s>,
     trait_col: Option<ColView<'s>>,
     value: ColView<'s>,
-    regs: Vec<Option<Region>, A>,
+    regs: ScratchVec<Option<Region>, A>,
     gat_base: usize,
 }
 
@@ -230,7 +257,7 @@ struct ProjectionHeader<'s, A: Allocator> {
 /// (mapped through `frame.binds`), or pre-mapped `Option<Region>`s from a substituted type param.
 enum FrameSlots<'s, A: Allocator> {
     Borrowed(&'s [Region]),
-    Owned(Vec<Option<Region>, A>),
+    Owned(ScratchVec<Option<Region>, A>),
 }
 
 impl<A: Allocator> FrameSlots<'_, A> {
@@ -241,7 +268,7 @@ impl<A: Allocator> FrameSlots<'_, A> {
         }
     }
 
-    fn push_mapped(&self, at: usize, count: usize, binds: Option<&ImplBinds<A>>, out: &mut Vec<Option<Region>, A>) -> bool {
+    fn push_mapped(&self, at: usize, count: usize, binds: Option<&ImplBinds<A>>, out: &mut ScratchVec<Option<Region>, A>) -> bool {
         let Some(end) = at.checked_add(count) else { return false };
         match self {
             FrameSlots::Borrowed(s) => {
@@ -287,18 +314,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             self.npos_cache_set(t, 0);
             return Ok(0);
         }
-        let mut path = BTreeSet::new_in(self.alloc);
-        self.region_slots_in(t, &mut path, e)
+        self.region_slots_in(t, &mut CaptureWalk::new_in(self.alloc), e)
     }
 
     /// [`Lower::region_slots`] inside the bodies `path` (the body expressions whose captures
     /// are being counted).
-    fn region_slots_in(&self, t: PTy, path: &mut BTreeSet<ExprId, A>, e: ExprId) -> Result<u32, Refusal> {
+    fn region_slots_in(&self, t: PTy, path: &mut CaptureWalk<A>, e: ExprId) -> Result<u32, Refusal> {
         if let Some(cached) = self.npos_cached(t) {
             return Ok(cached);
         }
-        let mut table: Vec<(PTy, SlotCount), A> = Vec::new_in(self.alloc);
+        let mut table: ScratchVec<(PTy, SlotCount), A> = ScratchVec::new_in(self.alloc);
         self.body_slots_in(t, &mut table, &mut BTreeSet::new_in(self.alloc), path, e)?;
+        table.sort_unstable_by_key(|&(ty, _)| ty);
         let facts: &'b F = self.facts;
         let arity = FactsArity { facts };
         let types = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &table);
@@ -319,23 +346,25 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// Into `table`, each body type of this body `t` holds (not already there) and its own
     /// slots ([`BodyTypes`]). A node whose children are not known is left to the count, which
     /// names it.
-    pub(crate) fn body_slots(&self, t: PTy, table: &mut Vec<(PTy, SlotCount), A>, e: ExprId) -> Result<(), Refusal> {
+    pub(crate) fn body_slots(&self, t: PTy, table: &mut ScratchVec<(PTy, SlotCount), A>, e: ExprId) -> Result<(), Refusal> {
         let mut seen = BTreeSet::new_in(self.alloc);
         for &(ty, _) in table.iter() {
             seen.insert(ty);
         }
-        self.body_slots_indexed(t, table, &mut seen, e)
+        self.body_slots_indexed(t, table, &mut seen, e)?;
+        table.sort_unstable_by_key(|&(ty, _)| ty);
+        Ok(())
     }
 
     /// Calls append several roots to one table, sharing its membership index.
     pub(super) fn body_slots_indexed(
         &self,
         t: PTy,
-        table: &mut Vec<(PTy, SlotCount), A>,
+        table: &mut ScratchVec<(PTy, SlotCount), A>,
         seen: &mut BTreeSet<PTy, A>,
         e: ExprId,
     ) -> Result<(), Refusal> {
-        self.body_slots_in(t, table, seen, &mut BTreeSet::new_in(self.alloc), e)
+        self.body_slots_in(t, table, seen, &mut CaptureWalk::new_in(self.alloc), e)
     }
 
     /// [`Lower::body_slots`] inside the bodies `path`. The walk recurses through captures
@@ -347,50 +376,64 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     fn body_slots_in(
         &self,
         t: PTy,
-        table: &mut Vec<(PTy, SlotCount), A>,
+        table: &mut ScratchVec<(PTy, SlotCount), A>,
         seen: &mut BTreeSet<PTy, A>,
-        path: &mut BTreeSet<ExprId, A>,
+        path: &mut CaptureWalk<A>,
         e: ExprId,
     ) -> Result<(), Refusal> {
         let facts: &'b F = self.facts;
         let arity = FactsArity { facts };
         let cols = Columns::new(self.tys, &arity, &arity);
         let mut stack = crate::lower::TyStack::new(t, self.alloc);
-        let mut steps = 0u32;
+        // Charge each visit before enqueueing it. A cyclic list with many
+        // siblings can otherwise fill the arena before the pop limit fires.
+        let mut remaining = MOST_POSITIONS - 1;
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             let node = self.node(t, e)?;
-            let (expr, row, future_out) = if let PNode::Closure { owner, ordinal, .. } = node && owner == self.body.owner {
-                let Some(&ce) = self.ck.closures.column::<0>().get(ordinal as usize) else {
+            let local = matches!(node, PNode::Closure { owner, .. } if owner == self.body.owner);
+            let (expr, row, future_out) = if local {
+                let PNode::Closure { ordinal, .. } = node else { return self.refuse(Form::Malformed, e) };
+                let Ok(row) = usize::try_from(ordinal) else { return self.refuse(Form::Bound, e) };
+                let Some(&ce) = self.ck.closures.column::<0>().get(row) else {
                     return self.refuse(Form::Malformed, e);
                 };
-                (ce, Some(ordinal as usize), None)
+                (ce, Some(row), None)
             } else if let PNode::Future(fe, out, _) = node {
                 (fe, None, Some(out))
             } else {
-                if let Ok(kids) = cols.kids(t) {
-                    for k in 0..kids.len() {
-                        if let Some(c) = kids.get(k) {
-                            stack.push(c);
-                        }
-                    }
+                let kids = match cols.kids(t) {
+                    Ok(kids) => kids,
+                    // An opaque body or inference hole is diagnosed by the count.
+                    Err(u) if matches!(u.why, Why::BodyType | Why::Hole) => continue,
+                    Err(u) => return self.uncounted(u, e),
+                };
+                let Some(left) = remaining.checked_sub(kids.len()) else { return self.refuse(Form::Bound, e) };
+                remaining = left;
+                for k in 0..kids.len() {
+                    let Some(c) = kids.get(k) else { return self.refuse(Form::Malformed, e) };
+                    stack.push(c);
                 }
                 continue;
             };
             if !seen.insert(t) {
                 continue;
             }
-            if !path.insert(expr) {
+            if !path.active.insert(expr) {
                 return self.refuse(Form::Malformed, e);
             }
-            if path.len() > MOST_BODY_NEST {
+            if path.active.len() > MOST_BODY_NEST {
                 return self.refuse(Form::Bound, e);
             }
-            let n = self.captured_slots(expr, row, future_out, path, e)?;
-            path.remove(&expr);
+            let key = (t, path.active.len());
+            let n = match path.widths.get(&key) {
+                Some(&n) => n,
+                None => {
+                    let n = self.captured_slots(expr, row, future_out, path, e)?;
+                    path.widths.insert(key, n);
+                    n
+                }
+            };
+            path.active.remove(&expr);
             table.push((t, SlotCount::new(n)));
         }
         Ok(())
@@ -400,7 +443,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// `Checked::closures`, or an async block): each capture in row order, by reference its
     /// reference's slot then the captured variable's type's slots (`Checked::local_ty`, as
     /// lib.rs `closure_value` lays them), then a closure's owner-bound signature slots.
-    fn captured_slots(&self, expr: ExprId, row: Option<usize>, future_out: Option<PTy>, path: &mut BTreeSet<ExprId, A>, e: ExprId) -> Result<u32, Refusal> {
+    fn captured_slots(&self, expr: ExprId, row: Option<usize>, future_out: Option<PTy>, path: &mut CaptureWalk<A>, e: ExprId) -> Result<u32, Refusal> {
         let ck: &'c Checked<'c> = self.ck;
         let mut n = match row {
             Some(r) => self.owner_sig_count(r, e)?,
@@ -409,7 +452,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 None => 0,
             },
         };
-        for f in ck.env_fields_by::<blaze_typeck::Places>(expr) {
+        for f in capture_fields(ck, expr) {
             let Some(t) = f.place_ty(ck) else {
                 return self.refuse(Form::Malformed, e);
             };
@@ -460,7 +503,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         declared: PTy,
         body_t: PTy,
         slots: &[Region],
-        out: &mut Vec<Option<Region>, A>,
+        out: &mut ScratchVec<Option<Region>, A>,
         mut rpit: Option<&mut RpitLaid<A>>,
         e: ExprId,
     ) -> Result<bool, Refusal> {
@@ -471,7 +514,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let facts: &'b F = self.facts;
         let arity = FactsArity { facts };
         let heads = Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
-        let mut table: Vec<(PTy, SlotCount), A> = Vec::new_in(self.alloc);
+        let mut table: ScratchVec<(PTy, SlotCount), A> = ScratchVec::new_in(self.alloc);
         self.body_slots(body_t, &mut table, e)?;
         let body = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &table);
 
@@ -490,24 +533,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             slots: FrameSlots<'s, Al>,
             at: usize,
             binds: Option<ImplBinds<Al>>,
-            stack: Vec<(PTy, PTy), Al>,
+            stack: ScratchVec<(PTy, PTy), Al>,
             steps: u32,
             failed: bool,
             kind: FrameKind,
         }
 
-        let mut root_stack: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
+        let mut root_stack: ScratchVec<(PTy, PTy), A> = ScratchVec::new_in(self.alloc);
         root_stack.push((declared, body_t));
-        let mut frames: Vec<Frame<'_, A>, A> = Vec::new_in(self.alloc);
+        let mut frames: ScratchVec<Frame<'_, A>, A> = ScratchVec::new_in(self.alloc);
         frames.push(Frame { slots: FrameSlots::Borrowed(slots), at: 0, binds: None, stack: root_stack, steps: 0, failed: false, kind: FrameKind::Root });
 
         'frames: while let Some(mut frame) = frames.pop() {
             let mut aligned = !frame.failed;
-            while aligned
-                && let Some((d, b)) = frame.stack.pop()
-            {
+            while aligned {
+                let Some((d, b)) = frame.stack.pop() else { break };
                 frame.steps += 1;
-                if frame.steps > MOST_POSITIONS || out.len() as u32 > MOST_POSITIONS {
+                if frame.steps > MOST_POSITIONS || out.len() > crate::index32(MOST_POSITIONS) {
                     return self.refuse(Form::Bound, e);
                 }
                 let (dn, bn) = (self.head_node(d, e)?, self.node(b, e)?);
@@ -518,14 +560,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 // Inside an impl's associated type value, substitute a bound impl type parameter
                 // (`Param(p)`) with its argument type and pre-mapped slots (e.g. `type Output = T`
                 // or `impl<T0, T1> SolType for (T0, T1)`).
-                if let PNode::Param(p) = dn
-                    && let Some(ref binds) = frame.binds
-                    && let Some((sub_ty, sub_slots)) = binds.ty_param(p)
-                {
+                let substitution = if let PNode::Param(p) = dn {
+                    frame.binds.as_ref().and_then(|binds| binds.ty_param(p))
+                } else {
+                    None
+                };
+                if let Some((sub_ty, sub_slots)) = substitution {
                     if frames.len() < MAX_IMPL_PROJ_DEPTH {
-                        let mut owned: Vec<Option<Region>, A> = Vec::with_capacity_in(sub_slots.len(), self.alloc);
+                        let mut owned: ScratchVec<Option<Region>, A> = ScratchVec::with_capacity_in(sub_slots.len(), self.alloc);
                         owned.extend_from_slice(sub_slots);
-                        let mut child_stack: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
+                        let mut child_stack: ScratchVec<(PTy, PTy), A> = ScratchVec::new_in(self.alloc);
                         child_stack.push((sub_ty, b));
                         frames.push(frame);
                         frames.push(Frame {
@@ -574,7 +618,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     aligned = false;
                     break;
                 };
-                let mut mine_mapped: Vec<Option<Region>, A> = Vec::with_capacity_in(dc.len(), self.alloc);
+                let mut mine_mapped: ScratchVec<Option<Region>, A> = ScratchVec::with_capacity_in(dc.len(), self.alloc);
                 if !frame.slots.push_mapped(frame.at, dc.len(), frame.binds.as_ref(), &mut mine_mapped) {
                     aligned = false;
                     break;
@@ -591,7 +635,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                                 Some(rp) => (rp.slots.len(), rp.groups.len(), rp.caps.len()),
                                 None => (0, 0, 0),
                             };
-                            let mut child_stack: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
+                            let mut child_stack: ScratchVec<(PTy, PTy), A> = ScratchVec::new_in(self.alloc);
                             child_stack.push((vty, b));
                             frames.push(frame);
                             frames.push(Frame {
@@ -653,6 +697,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 for _ in 0..n {
                     out.push(None);
                 }
+            }
+            if out.len() > crate::index32(MOST_POSITIONS) {
+                return self.refuse(Form::Bound, e);
             }
             let ok = aligned && frame.at == frame.slots.len();
             match frame.kind {
@@ -738,14 +785,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             {
                 continue;
             }
-            if use_binds
-                && let PNode::Param(p) = xdn
-                && let Some(b_map) = binds
-                && let Some((sub_ty, _)) = b_map.ty_param(p)
-            {
-                stack[len] = (sub_ty, xb, false);
-                len += 1;
-                continue;
+            if let (true, PNode::Param(p), Some(b_map)) = (use_binds, xdn, binds) {
+                if let Some((sub_ty, _)) = b_map.ty_param(p) {
+                    stack[len] = (sub_ty, xb, false);
+                    len += 1;
+                    continue;
+                }
             }
             if matches!(xdn, PNode::Alias { .. } | PNode::Opaque(..) | PNode::FnDef(..) | PNode::Param(_)) {
                 continue;
@@ -803,9 +848,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // Resolve each argument of `d` through `outer`'s type bindings (and if an argument is
         // itself a concrete outer projection like `Self::Parameters<'a>`, normalize it one step
         // so both `sig_impl` disambiguation and impl-header matching see its normalized head).
-        let mut arg_tys: Vec<PTy, A> = Vec::with_capacity_in(raw_args.len(), self.alloc);
-        let mut arg_spans: Vec<(usize, usize), A> = Vec::with_capacity_in(raw_args.len(), self.alloc);
-        let mut arg_slots: Vec<Option<Region>, A> = Vec::new_in(self.alloc);
+        let mut arg_tys: ScratchVec<PTy, A> = ScratchVec::with_capacity_in(raw_args.len(), self.alloc);
+        let mut arg_spans: ScratchVec<core::ops::Range<usize>, A> = ScratchVec::with_capacity_in(raw_args.len(), self.alloc);
+        let mut arg_slots: ScratchVec<Option<Region>, A> = ScratchVec::new_in(self.alloc);
         let mut cursor = 0usize;
         for &raw_arg in raw_args {
             let Ok(raw_n) = heads.count(raw_arg) else { return note(ProjectionUnbound::SelfTypeUnread) };
@@ -819,15 +864,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             let (mut cur_ty, initial) = substitution.unwrap_or((raw_arg, raw_slice));
             let mut cur_start = arg_slots.len();
-            let mut cur_len = initial.len();
             arg_slots.extend_from_slice(initial);
             // Normalize an outer `Alias` argument (e.g. `<Call as SolCall>::Parameters<'a>` ->
             // `(sol_data::Address, ...)`) so selecting the outer trait sees the concrete tuple.
             let mut norm_steps = 0usize;
-            while depth + norm_steps + 1 < MAX_IMPL_PROJ_DEPTH
-                && let Ok(PNode::Alias { trait_: at, name: an, .. }) = heads.node(cur_ty)
-            {
-                let Some(slice) = arg_slots.get(cur_start..cur_start + cur_len) else { break };
+            while depth + norm_steps + 1 < MAX_IMPL_PROJ_DEPTH {
+                let Ok(PNode::Alias { trait_: at, name: an, .. }) = heads.node(cur_ty) else { break };
+                let Some(slice) = arg_slots.get(cur_start..) else { return note(ProjectionUnbound::SelfTypeUnread) };
                 match self.through_impl_quiet(heads, at, an, cur_ty, slice, e)? {
                     Some((nty, nslots, nbinds)) => {
                         let s = arg_slots.len();
@@ -837,26 +880,38 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         }
                         cur_ty = nty;
                         cur_start = s;
-                        cur_len = nlen;
                         norm_steps += 1;
                     }
                     None => break,
                 }
             }
             arg_tys.push(cur_ty);
-            arg_spans.push((cur_start, cur_len));
+            arg_spans.push(cur_start..arg_slots.len());
+        }
+        if cursor != after_own.len() {
+            return note(ProjectionUnbound::SelfTypeUnread);
         }
 
+        // An owner equality must match the normalized arguments and their
+        // corresponding slots together, including outer parameter substitutions.
+        let owner_equality = || {
+            let mut normalized = ScratchVec::new_in(self.alloc);
+            normalized.extend_from_slice(mine.get(..own_len)?);
+            for span in arg_spans.iter() {
+                normalized.extend_from_slice(arg_slots.get(span.clone())?);
+            }
+            self.through_owner_exproj(heads, trait_, name, &arg_tys, own_len, &normalized)
+        };
         let imp = match self.sig_impl(heads, trait_, name, Some(&arg_tys)) {
             Ok(Some(imp)) => imp,
             Ok(None) => {
-                if let Some((c_term, resolved)) = self.through_owner_exproj(heads, trait_, name, &arg_tys, own_len, mine) {
+                if let Some((c_term, resolved)) = owner_equality() {
                     return Ok(Some((c_term, FrameSlots::Owned(resolved), None)));
                 }
                 return Ok(None);
             }
             Err(ProjectionUnbound::NoRow) => {
-                if let Some((c_term, resolved)) = self.through_owner_exproj(heads, trait_, name, &arg_tys, own_len, mine) {
+                if let Some((c_term, resolved)) = owner_equality() {
                     return Ok(Some((c_term, FrameSlots::Owned(resolved), None)));
                 }
                 return note(ProjectionUnbound::NoRow);
@@ -868,13 +923,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 Ok(header) => header,
                 Err(why) => return note(why),
             };
-        let mut ty_binds: Vec<Option<(PTy, usize, usize)>, A> = Vec::new_in(self.alloc);
-        let mut ty_slots: Vec<Option<Region>, A> = Vec::new_in(self.alloc);
+        let mut ty_binds: ScratchVec<Option<(PTy, usize, usize)>, A> = ScratchVec::new_in(self.alloc);
+        let mut ty_slots: ScratchVec<Option<Region>, A> = ScratchVec::new_in(self.alloc);
         // Bind `Self` (`self_col` against `arg_tys[0]`), structurally so generic impls like
         // `impl<T0, T1> SolType for (T0, T1)` bind both lifetimes and type parameters `T0, T1`.
         let Some(&self_ty) = arg_tys.first() else { return note(ProjectionUnbound::SelfTypeUnread) };
-        let Some(&(s_start, s_len)) = arg_spans.first() else { return note(ProjectionUnbound::SelfTypeUnread) };
-        let Some(decl_self) = arg_slots.get(s_start..s_start + s_len) else { return note(ProjectionUnbound::SelfTypeUnread) };
+        let Some(decl_self) = arg_spans.first().and_then(|span| arg_slots.get(span.clone())) else {
+            return note(ProjectionUnbound::SelfTypeUnread);
+        };
         {
             let Some(param_regs) = regs.get_mut(..gat_base) else { return note(ProjectionUnbound::SelfRegionUnnumbered) };
             if let Err(why) = self.bind_header_ty(heads, self_col.ty(), self_col.as_slice(), self_ty, decl_self, param_regs, &mut ty_binds, &mut ty_slots, e)? {
@@ -882,16 +938,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             // Also bind any trait type arguments (`trait_col.child(k)` against `arg_tys[k]` for `k >= 1`)
             // so impl lifetimes or type params appearing in trait arguments are bound too.
-            if let Some(tc) = trait_col
-                && let Ok(Kids::List(hkids)) = heads.kids(tc.ty())
-            {
+            if let Some(tc) = trait_col {
+                let Ok(Kids::List(hkids)) = heads.kids(tc.ty()) else { return note(ProjectionUnbound::SelfTypeUnread) };
                 for k in 1..arg_tys.len().min(hkids.len()) {
                     let Some(&h_arg) = hkids.get(k) else { break };
                     let Ok(k32) = u32::try_from(k) else { break };
                     let Some(h_slots) = tc.child(k32) else { break };
                     let Some(&a_ty) = arg_tys.get(k) else { break };
-                    let Some(&(a_start, a_len)) = arg_spans.get(k) else { break };
-                    let Some(a_slots) = arg_slots.get(a_start..a_start + a_len) else { break };
+                    let Some(a_slots) = arg_spans.get(k).and_then(|span| arg_slots.get(span.clone())) else {
+                        return note(ProjectionUnbound::SelfTypeUnread);
+                    };
                     if let Err(why) = self.bind_header_ty(heads, h_arg, h_slots, a_ty, a_slots, param_regs, &mut ty_binds, &mut ty_slots, e)? {
                         return note(why);
                     }
@@ -903,7 +959,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             // `impl<'t, I: Iterator<Item = AnyAttr<'t>>> Iterator for AttrsIter<I>`) is the
             // body's own `Region::Param(i)`.
             if outer.is_none()
-                && self.facts.owner_trait_impl(trait_).is_some_and(|oti| oti.is_enclosing && oti.imp == imp)
+                && self.facts.owner_trait_impl(trait_).map_or(false, |oti| oti.is_enclosing && oti.imp == imp)
                 && param_regs.iter().enumerate().all(|(i, r)| match r {
                     None => true,
                     Some(Region::Param(p)) => usize::try_from(*p).ok() == Some(i),
@@ -915,10 +971,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 })
             {
                 for (i, slot) in param_regs.iter_mut().enumerate() {
-                    if slot.is_none()
-                        && let Ok(i32) = u32::try_from(i)
-                    {
-                        *slot = Some(Region::Param(i32));
+                    if slot.is_none() {
+                        let Ok(index) = u32::try_from(i) else { return note(ProjectionUnbound::SelfRegionUnnumbered) };
+                        *slot = Some(Region::Param(index));
                     }
                 }
             }
@@ -940,36 +995,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         arg_tys: &[PTy],
         own_len: usize,
         mine: &[Option<Region>],
-    ) -> Option<(PTy, Vec<Option<Region>, A>)> {
+    ) -> Option<(PTy, ScratchVec<Option<Region>, A>)> {
         let Ok(owner_clauses) = self.facts.regions().clauses(self.body.owner) else {
             return None;
         };
-        let head_eq_deep = |a: PTy, c: PTy| -> bool {
-            let mut stack: crate::lower::SmallStack<(PTy, PTy), 16, A> = crate::lower::SmallStack::new_in(self.alloc);
-            stack.push((a, c));
-            let mut steps = 0u32;
-            while let Some((x, y)) = stack.pop() {
-                steps += 1;
-                if steps > 128 {
-                    return false;
-                }
-                let (Ok(nx), Ok(ny)) = (heads.node(x), heads.node(y)) else { return false };
-                if !crate::head_eq(nx, ny) {
-                    return false;
-                }
-                let (Ok(kx), Ok(ky)) = (heads.kids(x), heads.kids(y)) else { return false };
-                if kx.len() != ky.len() {
-                    return false;
-                }
-                for k in 0..kx.len() {
-                    let (Some(cx), Some(cy)) = (kx.get(k), ky.get(k)) else { return false };
-                    stack.push((cx, cy));
-                }
-            }
-            true
-        };
-        let mut matched: Option<(PTy, Vec<Option<Region>, A>)> = None;
-        for cv in owner_clauses {
+        let tys = self.facts.region_tys().unwrap_or(self.tys);
+        let mut matched: Option<(PTy, ScratchVec<Option<Region>, A>)> = None;
+        let Ok(arity) = u32::try_from(arg_tys.len()) else { return None };
+        let group = self.param_implied.projection_group(owner_clauses, tys, (trait_, name, arity))?;
+        for row in group.matching(tys, arg_tys, mine) {
+            let cv = owner_clauses.get(row)?;
             let Ok(PNode::ExProj { trait_: ct, name: cn, .. }) = heads.node(cv.col.ty()) else {
                 continue;
             };
@@ -980,9 +1015,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 continue;
             };
             if c_args.len() != arg_tys.len() || cv.col.own().len() != own_len {
-                continue;
-            }
-            if !arg_tys.iter().zip(c_args.iter()).all(|(&dk, &ck)| head_eq_deep(dk, ck)) {
                 continue;
             }
             let Ok(c_args_u32) = u32::try_from(c_args.len()) else {
@@ -1006,12 +1038,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             for (&clause_r, &arg_r_opt) in cv_input_slots.iter().zip(mine.iter()) {
                 match clause_r {
                     Region::Late { binder: 0, var } if var < cv.binders => {
-                        if let Some(prev) = late_map.insert(var, arg_r_opt) && prev != arg_r_opt {
+                        if late_map.insert(var, arg_r_opt).map_or(false, |prev| prev != arg_r_opt) {
                             binder_ok = false;
                             break;
                         }
                     }
-                    other => {
+                    other @ (Region::Param(_) | Region::Static | Region::Late { .. }) => {
                         if arg_r_opt != Some(other) {
                             binder_ok = false;
                             break;
@@ -1022,7 +1054,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             if !binder_ok {
                 continue;
             }
-            let mut resolved: Vec<Option<Region>, A> = Vec::with_capacity_in(c_term_slots.len(), self.alloc);
+            let mut resolved: ScratchVec<Option<Region>, A> = ScratchVec::with_capacity_in(c_term_slots.len(), self.alloc);
             let mut term_ok = true;
             for &r in c_term_slots {
                 match r {
@@ -1072,7 +1104,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let tl = trait_own.len();
         let gat = mine.get(tl..own_len).ok_or(ProjectionUnbound::GatLifetimes)?;
         let gat_base = usize::try_from(params.count()).map_err(|_| ProjectionUnbound::SelfRegionUnnumbered)?;
-        let mut regs = Vec::with_capacity_in(gat_base + gat.len(), self.alloc);
+        let count = gat_base.checked_add(gat.len()).ok_or(ProjectionUnbound::GatLifetimes)?;
+        if count > crate::index32(MOST_POSITIONS) {
+            return Err(ProjectionUnbound::GatLifetimes);
+        }
+        let mut regs = ScratchVec::with_capacity_in(count, self.alloc);
         regs.resize(gat_base, None);
         for (&ir, &dr) in trait_own.iter().zip(mine.iter()) {
             bind_one_region(&mut regs, ir, dr)?;
@@ -1103,8 +1139,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let Some(&self_ty) = raw_args.first() else { return Ok(None) };
         let Ok(self_n) = heads.count(self_ty) else { return Ok(None) };
         let Some(decl_self) = after_own.get(..self_n.len()) else { return Ok(None) };
-        let mut ty_binds: Vec<Option<(PTy, usize, usize)>, A> = Vec::new_in(self.alloc);
-        let mut ty_slots: Vec<Option<Region>, A> = Vec::new_in(self.alloc);
+        let mut ty_binds: ScratchVec<Option<(PTy, usize, usize)>, A> = ScratchVec::new_in(self.alloc);
+        let mut ty_slots: ScratchVec<Option<Region>, A> = ScratchVec::new_in(self.alloc);
         let Some(param_regs) = regs.get_mut(..gat_base) else { return Ok(None) };
         if self.bind_header_ty(heads, self_col.ty(), self_col.as_slice(), self_ty, decl_self, param_regs, &mut ty_binds, &mut ty_slots, e)?.is_err() {
             return Ok(None);
@@ -1124,8 +1160,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         a_ty: PTy,
         a_slots: &[Option<Region>],
         reg_binds: &mut [Option<Region>],
-        ty_binds: &mut Vec<Option<(PTy, usize, usize)>, A>,
-        ty_slots: &mut Vec<Option<Region>, A>,
+        ty_binds: &mut ScratchVec<Option<(PTy, usize, usize)>, A>,
+        ty_slots: &mut ScratchVec<Option<Region>, A>,
         e: ExprId,
     ) -> Result<Result<(), ProjectionUnbound>, Refusal> {
         let differ = || {
@@ -1159,9 +1195,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     }
                     ty_binds.resize(idx + 1, None);
                 }
-                if let Some(slot) = ty_binds.get_mut(idx)
-                    && slot.is_none()
-                {
+                let Some(slot) = ty_binds.get_mut(idx) else { return Ok(Err(differ())) };
+                if let Some((previous, start, len)) = *slot {
+                    // Equal region columns alone cannot distinguish e.g. u8 from bool.
+                    let tys = self.facts.region_tys().unwrap_or(self.tys);
+                    if previous != at && !crate::lower::param_outlives::erased_pty_eq(tys, previous, tys, at) {
+                        return Ok(Err(ProjectionUnbound::ValueUnaligned));
+                    }
+                    let Some(end) = start.checked_add(len) else { return Ok(Err(differ())) };
+                    if ty_slots.get(start..end) != Some(aslice) {
+                        return Ok(Err(ProjectionUnbound::BoundTwice));
+                    }
+                } else {
                     let start = ty_slots.len();
                     ty_slots.extend_from_slice(aslice);
                     *slot = Some((at, start, aslice.len()));

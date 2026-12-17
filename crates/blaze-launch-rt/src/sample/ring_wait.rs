@@ -13,7 +13,6 @@
 //! written after the release the consumer's acquire reads, so their old value is still readable).
 //! Pure: no sampler, no signal; the model's threads are coroutines.
 
-use std::alloc::Global;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -41,7 +40,7 @@ fn outcomes(plant: Plant) -> (BTreeSet<Seen>, u64) {
     let seen = Arc::new(Mutex::new((BTreeSet::new(), 0u64)));
     let into = Arc::clone(&seen);
     blaze_check::model(move || {
-        let ring = Arc::new(Ring::try_new_in(1, Global).expect("a ring of one slot"));
+        let ring = Arc::new(Ring::try_new_in(1, blaze_own::testing::heap().shared()).expect("a ring of one slot"));
         let producer = {
             let ring = Arc::clone(&ring);
             thread::spawn(move || {

@@ -21,13 +21,23 @@
 //! `ASM_OPTIONS`) are each packed into one value by [`Machine::asm_part`] when they close; the
 //! nodes inside those read through (their tokens and lowered children are the part's).
 
-use blaze_own::{Alloc, LinearGuard, cap::Vec};
+use blaze_hash::cap::Map;
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
 use parser::LexedStr;
-use parser::SyntaxKind::{self, *};
+use parser::SyntaxKind::{
+    self, ASM_KW, ATT_SYNTAX_KW, BUILTIN_KW, CLOBBER_ABI_KW, COMMA, CONST_KW, EOF, EQ, FAT_ARROW,
+    GLOBAL_ASM_KW, INLATEOUT_KW, INOUT_KW, IN_KW, LABEL_KW, LATEOUT_KW, L_PAREN, MAY_UNWIND_KW,
+    NAKED_ASM_KW, NOMEM_KW, NORETURN_KW, NOSTACK_KW, OPTIONS_KW, OUT_KW, POUND, PRESERVES_FLAGS_KW,
+    PURE_KW, RAW_KW, READONLY_KW, R_PAREN, STRING, SYM_KW,
+};
 
 use crate::body::view::{Lens, ZirBodyView};
-use crate::body::form::*;
+use crate::body::form::{
+    BadRow, BodyRange, DiagKind, Expr, ExprId, List, Lit, NONE, Name, NameIdx, Node, PathIdx,
+    ROW_ASM, ROW_ASM_CLOBBER, ROW_ASM_OPERAND, ROW_ASM_OPTIONS, ROW_ASM_PIECE, ROW_ATTR, RowIdx,
+    Why, opt, unopt,
+};
 use crate::body::machine::{Frame, Machine, V, Val, idx};
 
 /// The architecture selected by the body's `target_arch` cfg reads.
@@ -89,7 +99,7 @@ impl AsmForm {
     }
 
     pub(crate) fn decode(n: Node) -> Result<AsmForm, BadRow> {
-        if n.tag != ROW_ASM {
+        if n.tag != ROW_ASM || n.flags & 0x0c00 != 0 {
             return Err(BadRow { column: "asm", tag: n.tag });
         }
         let arch = match n.flags >> 12 {
@@ -114,8 +124,7 @@ pub enum AsmPiece {
     /// Text, by its range in a template literal. `{{` and `}}` are cut to one brace (the range
     /// ends after the first, the next piece starts after the second). `cooked`: the literal is
     /// not raw, so its string escapes (`\n`, `\t`, a line continuation) are still to be applied
-    /// to the range's text; no escape in it makes a brace (those are refused,
-    /// [`Why::AsmTemplateEscape`]).
+    /// to the range's text. A doubled brace keeps the first brace's full source spelling.
     Text { text: BodyRange, cooked: bool },
     /// `{}`, `{0}` or `{name}`, with `:m` a one-character modifier: the operand's position
     /// among the [`AsmForm`]'s operands, the modifier, and the placeholder's range (braces
@@ -141,7 +150,7 @@ impl AsmPiece {
                 n.b = at.raw().end;
                 n.c = index;
                 n.d = match modifier {
-                    Some(m) => m as u32,
+                    Some(m) => u32::from(m),
                     None => NONE,
                 };
                 n.flags = 1;
@@ -157,8 +166,8 @@ impl AsmPiece {
             return Err(bad);
         }
         let range = BodyRange::new(Range::new(n.a, n.b), lens);
-        Ok(match n.flags & 3 {
-            0 => AsmPiece::Text { text: range, cooked: n.flags & 4 != 0 },
+        Ok(match n.flags {
+            0 | 4 => AsmPiece::Text { text: range, cooked: n.flags == 4 },
             1 => {
                 let modifier = match n.d {
                     NONE => None,
@@ -262,7 +271,7 @@ impl AsmOperand {
 
     pub(crate) fn decode(n: Node) -> Result<AsmOperand, BadRow> {
         let bad = BadRow { column: "asm operands", tag: n.tag };
-        if n.tag != ROW_ASM_OPERAND {
+        if n.tag != ROW_ASM_OPERAND || n.flags & !0x1f != 0 || n.c == NONE {
             return Err(bad);
         }
         let kind = *AsmKind::ALL.get(usize::from(n.flags & 15)).ok_or(bad)?;
@@ -272,6 +281,14 @@ impl AsmOperand {
             (None, false) => None,
             (None, true) => return Err(bad),
         };
+        let valid = match kind {
+            AsmKind::In | AsmKind::Out | AsmKind::LateOut => reg.is_some() && n.d == NONE,
+            AsmKind::InOut | AsmKind::InLateOut => reg.is_some(),
+            AsmKind::Sym | AsmKind::Const | AsmKind::Label => reg.is_none() && n.d == NONE,
+        };
+        if !valid {
+            return Err(bad);
+        }
         Ok(AsmOperand {
             name: unopt(n.a).map(NameIdx),
             kind,
@@ -385,7 +402,7 @@ impl AsmRule {
     }
 
     pub(crate) fn of_code(code: u32) -> Option<AsmRule> {
-        AsmRule::ALL.get(code as usize).copied()
+        AsmRule::ALL.get(usize::try_from(code).unwrap_or(usize::MAX)).copied()
     }
 }
 
@@ -418,93 +435,49 @@ enum TemplateKind {
     Other,
 }
 
-const fn option_bit(k: SyntaxKind) -> Option<u16> {
-    Some(match k {
-        PURE_KW => AsmForm::PURE,
-        NOMEM_KW => AsmForm::NOMEM,
-        READONLY_KW => AsmForm::READONLY,
-        PRESERVES_FLAGS_KW => AsmForm::PRESERVES_FLAGS,
-        NORETURN_KW => AsmForm::NORETURN,
-        NOSTACK_KW => AsmForm::NOSTACK,
-        ATT_SYNTAX_KW => AsmForm::ATT_SYNTAX,
-        RAW_KW => AsmForm::RAW,
-        MAY_UNWIND_KW => AsmForm::MAY_UNWIND,
-        _ => return None,
-    })
-}
+static OPTION_BIT: [Option<u16>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
+    (PURE_KW, Some(AsmForm::PURE)),
+    (NOMEM_KW, Some(AsmForm::NOMEM)),
+    (READONLY_KW, Some(AsmForm::READONLY)),
+    (PRESERVES_FLAGS_KW, Some(AsmForm::PRESERVES_FLAGS)),
+    (NORETURN_KW, Some(AsmForm::NORETURN)),
+    (NOSTACK_KW, Some(AsmForm::NOSTACK)),
+    (ATT_SYNTAX_KW, Some(AsmForm::ATT_SYNTAX)),
+    (RAW_KW, Some(AsmForm::RAW)),
+    (MAY_UNWIND_KW, Some(AsmForm::MAY_UNWIND)),
+]);
 
-const fn operand_kind(k: SyntaxKind) -> Option<AsmKind> {
-    Some(match k {
-        IN_KW => AsmKind::In,
-        OUT_KW => AsmKind::Out,
-        LATEOUT_KW => AsmKind::LateOut,
-        INOUT_KW => AsmKind::InOut,
-        INLATEOUT_KW => AsmKind::InLateOut,
-        SYM_KW => AsmKind::Sym,
-        CONST_KW => AsmKind::Const,
-        LABEL_KW => AsmKind::Label,
-        _ => return None,
-    })
-}
+static OPERAND_KIND: [Option<AsmKind>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
+    (IN_KW, Some(AsmKind::In)),
+    (OUT_KW, Some(AsmKind::Out)),
+    (LATEOUT_KW, Some(AsmKind::LateOut)),
+    (INOUT_KW, Some(AsmKind::InOut)),
+    (INLATEOUT_KW, Some(AsmKind::InLateOut)),
+    (SYM_KW, Some(AsmKind::Sym)),
+    (CONST_KW, Some(AsmKind::Const)),
+    (LABEL_KW, Some(AsmKind::Label)),
+]);
 
-/// The bytes a string escape at `b[i]` (a `\`) takes, or `Err` when its character is a brace
-/// (`\u{7b}`, `\x7D`), which a template's syntax would read: rustc parses the template's value,
-/// and blaze keeps text by its range, so such a template is refused by name. An escape the
-/// lexer refused is skipped as text (its error is the lexer's).
-fn escape_len(b: &[u8], i: usize) -> Result<usize, ()> {
-    let brace = |v: u32| v == u32::from(b'{') || v == u32::from(b'}');
-    match b.get(i + 1) {
-        Some(b'u') => {
-            if b.get(i + 2) != Some(&b'{') {
-                return Ok(2);
-            }
-            let Some(close) = (i + 3..b.len()).find(|&j| b[j] == b'}') else { return Ok(b.len() - i) };
-            let mut v = 0u32;
-            for &d in &b[i + 3..close] {
-                if d == b'_' {
-                    continue;
-                }
-                let Some(h) = char::from(d).to_digit(16) else { return Ok(close + 1 - i) };
-                v = v.saturating_mul(16).saturating_add(h);
-            }
-            if brace(v) { Err(()) } else { Ok(close + 1 - i) }
-        }
-        Some(b'x') => {
-            let hi = b.get(i + 2).and_then(|&d| char::from(d).to_digit(16));
-            let lo = b.get(i + 3).and_then(|&d| char::from(d).to_digit(16));
-            match (hi, lo) {
-                (Some(hi), Some(lo)) if brace(hi * 16 + lo) => Err(()),
-                _ => Ok(4),
-            }
-        }
-        Some(_) => Ok(2),
-        None => Ok(1),
-    }
-}
-
-/// Whether `s` is an identifier a placeholder may name.
+/// The lexer applies Rust's XID_Start and XID_Continue rules, including for raw names.
 fn is_ident(s: &str) -> bool {
     let s = s.strip_prefix("r#").unwrap_or(s);
-    let mut cs = s.chars();
-    match cs.next() {
-        Some(c) if c == '_' || c.is_alphabetic() => {}
-        _ => return false,
-    }
-    s != "_" && cs.all(|c| c == '_' || c.is_alphanumeric())
+    let mut tokens = blaze_lex::tokenize(s, blaze_lex::FrontmatterAllowed::No, blaze_lex::Cpu::BASELINE);
+    s != "_"
+        && matches!(tokens.next(), Some(t) if t.kind == blaze_lex::TokenKind::Ident && usize::try_from(t.len) == Ok(s.len()))
 }
 
 /// The operand a placeholder's inside (`0`, `name:w`, ``) names, and its modifier.
 fn placeholder(
     inner: &str,
     at: Range,
-    named: &[(u64, u32)],
+    named: &Map<u64, u32>,
     npos: u32,
     next: &mut u32,
 ) -> Result<(u32, Option<char>), Refusal> {
     // alloc's fmt docs: "format := '{' [ argument ] [ ':' format_spec ] [ ws ] * '}'".
     let inner = inner.trim_end_matches(|c: char| c.is_ascii_whitespace());
-    let (arg, spec) = match inner.find(':') {
-        Some(c) => (&inner[..c], Some(&inner[c + 1..])),
+    let (arg, spec) = match inner.split_once(':') {
+        Some((arg, spec)) => (arg, Some(spec)),
         None => (inner, None),
     };
     let positional = |k: u32| if k < npos { Ok(k) } else { Err(Refusal::Rule(AsmRule::NoSuchPositional, at)) };
@@ -513,12 +486,13 @@ fn placeholder(
         *next = next.saturating_add(1);
         positional(k)?
     } else if arg.bytes().all(|d| d.is_ascii_digit()) {
-        let k = arg.parse::<u32>().map_err(|_| Refusal::Rule(AsmRule::NoSuchPositional, at))?;
+        // A nonempty decimal can fail to parse only by exceeding every positional index.
+        let Ok(k) = arg.parse::<u32>() else { return Err(Refusal::Rule(AsmRule::NoSuchPositional, at)) };
         positional(k)?
     } else if is_ident(arg) {
         let hash = Name::of(arg.strip_prefix("r#").unwrap_or(arg)).0;
-        match named.iter().find(|(h, _)| *h == hash) {
-            Some(&(_, i)) => i,
+        match named.get(&hash) {
+            Some(&i) => i,
             None => return Err(Refusal::Rule(AsmRule::NoSuchName, at)),
         }
     } else {
@@ -538,9 +512,9 @@ fn placeholder(
     Ok((index, modifier))
 }
 
-fn push_text(pieces: &mut Vec<(Node, Range)>, at: u32, from: usize, to: usize, cooked: bool) using alloc: Alloc<'_> {
+fn push_text(pieces: &mut Vec<(Node, Range)>, from: u32, to: u32, cooked: bool) using alloc: Alloc<'_> {
     if to > from {
-        let r = Range::new(at + idx(from), at + idx(to));
+        let r = Range::new(from, to);
         pieces.push((AsmPiece::Text { text: BodyRange::building(r), cooked }.encode(), r));
     }
 }
@@ -555,67 +529,83 @@ fn template_pieces(
     at: u32,
     cooked: bool,
     raw: bool,
-    named: &[(u64, u32)],
+    named: &Map<u64, u32>,
     npos: u32,
     next: &mut u32,
     used: &mut [bool],
     pieces: &mut Vec<(Node, Range)>,
 ) -> Result<(), Refusal> using alloc: Alloc<'_> {
-    let b = s.as_bytes();
-    let n = b.len();
-    let abs = |i: usize| at + idx(i);
+    let malformed = Refusal::Rule(AsmRule::Malformed, Range::new(at, at));
+    let offset = |i: usize| {
+        let Ok(delta) = u32::try_from(i) else { return Err(malformed) };
+        at.checked_add(delta).ok_or(malformed)
+    };
+    let limit = offset(s.len())?;
     if raw {
-        push_text(pieces, at, 0, n, cooked);
+        push_text(pieces, at, limit, cooked);
         return Ok(());
     }
-    let mut i = 0usize;
+    // Parse the literal's value, but emit ranges into the original spelling. Text
+    // pieces are cooked by typeck, so cuts must fall at whole escape boundaries.
+    let decoded = if cooked && s.as_bytes().contains(&b'\\') {
+        let value = super::fmt::template_value(s, false, alloc);
+        if let Some(bad) = &value.bad {
+            let range = Range::new(offset(bad.start)?, offset(bad.end)?);
+            return Err(Refusal::Form(Why::AsmTemplateEscape, range));
+        }
+        Some(value)
+    } else {
+        None
+    };
+    let s = decoded.as_ref().map_or(s, |value| value.text());
+    let absolute = |delta: u32| at.checked_add(delta).filter(|&p| p <= limit).ok_or(malformed);
+    let abs = |i: usize| match &decoded {
+        Some(value) => absolute(value.source_offset(i)),
+        None => offset(i),
+    };
+    // A continuation between characters belongs to neither adjacent span.
+    let end = |i: usize| match &decoded {
+        Some(value) => absolute(value.source_end(i)),
+        None => offset(i),
+    };
+    let mut bytes = s.bytes().enumerate().peekable();
     let mut from = 0usize;
-    while i < n {
-        match b[i] {
-            b'\\' if cooked => match escape_len(b, i) {
-                Ok(len) => i = (i + len).min(n),
-                Err(()) => {
-                    let end = (i + 2).min(n);
-                    return Err(Refusal::Form(Why::AsmTemplateEscape, Range::new(abs(i), abs(end))));
-                }
-            },
-            b'{' if b.get(i + 1) == Some(&b'{') => {
-                push_text(pieces, at, from, i + 1, cooked);
-                i += 2;
-                from = i;
+    while let Some((i, byte)) = bytes.next() {
+        // Every enumerated byte is strictly below the string length.
+        let after = i + 1;
+        match byte {
+            b'{' | b'}' if bytes.peek().is_some_and(|&(_, b)| b == byte) => {
+                push_text(pieces, abs(from)?, end(after)?, cooked);
+                let (second, _) = bytes.next().ok_or(malformed)?;
+                from = second + 1;
             }
             b'{' => {
-                push_text(pieces, at, from, i, cooked);
-                let stop = (i + 1..n).find(|&j| matches!(b[j], b'}' | b'{' | b'\\'));
-                let j = match stop {
-                    Some(j) if b[j] == b'}' => j,
-                    Some(j) if b[j] == b'\\' => {
-                        return Err(Refusal::Form(Why::AsmTemplateEscape, Range::new(abs(i), abs(j + 1))));
-                    }
-                    _ => return Err(Refusal::Rule(AsmRule::UnclosedPlaceholder, Range::new(abs(i), abs(n)))),
+                push_text(pieces, abs(from)?, end(i)?, cooked);
+                let Some((j, b'}')) = bytes.find(|&(_, b)| matches!(b, b'}' | b'{')) else {
+                    return Err(Refusal::Rule(AsmRule::UnclosedPlaceholder, Range::new(abs(i)?, end(s.len())?)));
                 };
-                let place = Range::new(abs(i), abs(j + 1));
-                // `i + 1` follows an ASCII `{` and `j` is an ASCII `}`: both char boundaries.
-                let (index, modifier) = placeholder(&s[i + 1..j], place, named, npos, next)?;
-                if let Some(u) = used.get_mut(index as usize) {
-                    *u = true;
-                }
+                let place = Range::new(abs(i)?, end(j + 1)?);
+                let inner = s.get(after..j).ok_or(malformed)?;
+                let (index, modifier) = placeholder(inner, place, named, npos, next)?;
+                let slot = crate::wide(index);
+                *used.get_mut(slot).ok_or(malformed)? = true;
                 let piece = AsmPiece::Operand { index, modifier, at: BodyRange::building(place) };
                 pieces.push((piece.encode(), place));
-                i = j + 1;
-                from = i;
+                from = j + 1;
             }
-            b'}' if b.get(i + 1) == Some(&b'}') => {
-                push_text(pieces, at, from, i + 1, cooked);
-                i += 2;
-                from = i;
-            }
-            b'}' => return Err(Refusal::Rule(AsmRule::UnmatchedClose, Range::new(abs(i), abs(i + 1)))),
-            _ => i += 1,
+            b'}' => return Err(Refusal::Rule(AsmRule::UnmatchedClose, Range::new(abs(i)?, end(after)?))),
+            _ => {}
         }
     }
-    push_text(pieces, at, from, n, cooked);
+    push_text(pieces, abs(from)?, end(s.len())?, cooked);
     Ok(())
+}
+
+/// A direct child selected by the machine's assembly dispatch.
+pub(crate) enum AsmPart {
+    Operand,
+    ClobberAbi,
+    Options,
 }
 
 impl Machine<'_, '_, '_, '_> {
@@ -623,25 +613,31 @@ impl Machine<'_, '_, '_, '_> {
     /// (an unplaced row of `ROW_ASM_OPERAND`, `ROW_ASM_CLOBBER` per ABI, or `ROW_ASM_OPTIONS`)
     /// for its `ASM_EXPR`. A part refused here writes its diagnostic and leaves a value marked
     /// [`BROKEN`], so the `asm!` gives no form and says nothing twice.
-    pub(crate) fn asm_part(&mut self, f: &Frame, r: Range) {
-        with alloc = self.scratch_allocator() { self.asm_part_in(f, r) }
+    pub(crate) fn asm_part(&mut self, f: &Frame, r: Range, part: AsmPart) {
+        with alloc = self.scratch_allocator() { self.asm_part_in(f, r, part) }
     }
 
-    fn asm_part_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
-        let base = f.base as usize;
-        match f.kind {
-            ASM_OPTIONS => {
+    fn asm_part_in(&mut self, f: &Frame, r: Range, part: AsmPart) using alloc: Alloc<'_> {
+        let base = usize::try_from(f.base).unwrap_or(usize::MAX);
+        let Some(values) = self.vals.0.get(base..) else {
+            self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(AsmRule::Malformed), r);
+            return;
+        };
+        match part {
+            AsmPart::Options => {
                 let mut bits = 0u16;
                 let mut rule = None;
-                for v in &self.vals.0[base..] {
-                    match v.v {
-                        V::Tok(k) => match option_bit(k) {
-                            Some(bit) => bits |= bit,
+                for v in values {
+                    if let V::Tok(k) = v.v {
+                        match OPTION_BIT.get(usize::from(u16::from(k))).copied().flatten() {
+                            Some(bit) if bits & bit == 0 => bits |= bit,
                             None if matches!(k, OPTIONS_KW | L_PAREN | R_PAREN | COMMA) => {}
-                            None => rule = rule.or(Some(AsmRule::Malformed)),
-                        },
-                        V::Row(ROW_ATTR) => rule = rule.or(Some(AsmRule::AttributeNotCfg)),
-                        _ => rule = rule.or(Some(AsmRule::Malformed)),
+                            Some(_) | None => rule = rule.or(Some(AsmRule::Malformed)),
+                        }
+                    } else if v.v == V::Row(ROW_ATTR) {
+                        rule = rule.or(Some(AsmRule::AttributeNotCfg));
+                    } else {
+                        rule = rule.or(Some(AsmRule::Malformed));
                     }
                 }
                 self.vals.0.truncate(base);
@@ -649,15 +645,16 @@ impl Machine<'_, '_, '_, '_> {
                 node.flags = bits;
                 self.close_asm_part(node, rule, r);
             }
-            ASM_CLOBBER_ABI => {
-                let mut strings = LinearGuard::new(Vec::new(), move |v: Vec<Range>| with alloc = alloc { v.free() });
+            AsmPart::ClobberAbi => {
+                let mut strings = crate::scratch::vector::<Range>(alloc);
                 let mut rule = None;
-                for v in &self.vals.0[base..] {
-                    match v.v {
-                        V::Tok(STRING) => strings.push(v.range),
-                        V::Tok(CLOBBER_ABI_KW | L_PAREN | R_PAREN | COMMA) => {}
-                        V::Row(ROW_ATTR) => rule = rule.or(Some(AsmRule::AttributeNotCfg)),
-                        _ => rule = rule.or(Some(AsmRule::Malformed)),
+                for v in values {
+                    if v.v == V::Tok(STRING) {
+                        strings.push(v.range);
+                    } else if v.v == V::Row(ROW_ATTR) {
+                        rule = rule.or(Some(AsmRule::AttributeNotCfg));
+                    } else if !matches!(v.v, V::Tok(CLOBBER_ABI_KW | L_PAREN | R_PAREN | COMMA)) {
+                        rule = rule.or(Some(AsmRule::Malformed));
                     }
                 }
                 self.vals.0.truncate(base);
@@ -679,45 +676,64 @@ impl Machine<'_, '_, '_, '_> {
                     }
                 }
             }
-            _ => self.asm_operand_part(f, r),
+            AsmPart::Operand => self.asm_operand_part(f, r),
         }
     }
 
     /// `ASM_OPERAND_NAMED`: `[name =] kind (reg) expr [=> expr]`, `sym path`, `const expr` or
     /// `label { .. }`, its inner nodes read through.
     fn asm_operand_part(&mut self, f: &Frame, r: Range) {
-        let base = f.base as usize;
+        let base = usize::try_from(f.base).unwrap_or(usize::MAX);
         let mut name = None;
         let mut kind = None;
         let mut class = None;
         let mut explicit = None;
         let mut exprs: [Option<ExprId>; 2] = [None, None];
         let mut n_exprs = 0usize;
+        let mut split = false;
         let mut path = None;
         let mut rule = None;
-        for v in &self.vals.0[base..] {
+        let Some(values) = self.vals.0.get(base..) else {
+            self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(AsmRule::Malformed), r);
+            return;
+        };
+        for v in values {
             match v.v {
-                V::Name => name = Some(NameIdx(v.id)),
-                V::Tok(k) => match (operand_kind(k), k) {
-                    (Some(op), _) if kind.is_none() => kind = Some(op),
-                    (None, STRING) if explicit.is_none() => explicit = Some(v.range),
-                    (None, EQ | L_PAREN | R_PAREN | FAT_ARROW) => {}
-                    _ => rule = rule.or(Some(AsmRule::Malformed)),
+                V::Name if name.is_none() => name = Some(NameIdx(v.id)),
+                V::Name => rule = rule.or(Some(AsmRule::Malformed)),
+                V::Tok(k) => match OPERAND_KIND.get(usize::from(u16::from(k))).copied().flatten() {
+                    Some(op) if kind.is_none() => kind = Some(op),
+                    None if k == STRING && explicit.is_none() => explicit = Some(v.range),
+                    None if k == FAT_ARROW && !split && n_exprs == 1 => split = true,
+                    None if matches!(k, EQ | L_PAREN | R_PAREN) => {}
+                    Some(_) | None => rule = rule.or(Some(AsmRule::Malformed)),
                 },
                 V::NameRef(_) if class.is_none() => class = Some(NameIdx(v.id)),
                 V::Expr => {
                     match exprs.get_mut(n_exprs) {
-                        Some(slot) => *slot = Some(ExprId(v.id)),
+                        Some(slot) => {
+                            *slot = Some(ExprId(v.id));
+                            n_exprs += 1;
+                        }
                         None => rule = rule.or(Some(AsmRule::Malformed)),
                     }
-                    n_exprs += 1;
                 }
                 V::Path if path.is_none() => path = Some((PathIdx(v.id), v.range)),
                 V::Row(ROW_ATTR) => rule = rule.or(Some(AsmRule::AttributeNotCfg)),
-                _ => rule = rule.or(Some(AsmRule::Malformed)),
+                V::NameRef(_) | V::Path | V::Row(_) | V::Pat | V::Type | V::Stmt | V::Lifetime
+                | V::Lit | V::Seg | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_)
+                | V::CfgStr | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else | V::Guard
+                | V::StmtList | V::ForFields | V::RetPat | V::SpecRequires | V::SpecEnsures
+                | V::SpecDecreases | V::SpecRecommends | V::EmptyUsing | V::EffectRow
+                | V::RefinementPred => rule = rule.or(Some(AsmRule::Malformed)),
             }
         }
         self.vals.0.truncate(base);
+        // Parser recovery can leave an arrow without an output expression.
+        // Such an operand cannot use the input as its implicit output.
+        if split != (n_exprs == 2) {
+            rule = rule.or(Some(AsmRule::Malformed));
+        }
         let reg = match (class, explicit) {
             (Some(c), None) => Some(AsmReg::Class(c)),
             (None, Some(s)) => match self.string_name(s) {
@@ -754,7 +770,12 @@ impl Machine<'_, '_, '_, '_> {
                 let node = AsmOperand { name, kind, reg, expr, out_expr }.encode();
                 self.close_asm_part(node, None, r);
             }
-            (_, rule) => self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(rule.unwrap_or(AsmRule::Malformed)), r),
+            (None, None) => {
+                self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(AsmRule::Malformed), r)
+            }
+            (None | Some(_), Some(reason)) => {
+                self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(reason), r)
+            }
         }
     }
 
@@ -768,8 +789,10 @@ impl Machine<'_, '_, '_, '_> {
 
     /// The name of a string token's contents (an explicit register, an ABI).
     fn string_name(&mut self, tok: Range) -> Option<NameIdx> {
-        let (cs, ce) = crate::body::fmt::string_contents(tok.of(self.text()))?;
-        Some(self.name(Range::new(tok.start + idx(cs), tok.start + idx(ce))))
+        let (cs, ce, _) = crate::body::lit::str_contents(tok.get(self.text())?)?;
+        let start = tok.start.checked_add(idx(cs))?;
+        let end = tok.start.checked_add(idx(ce))?;
+        Some(self.name(Range::new(start, end)))
     }
 
     /// `builtin # asm(..)`: its templates, then its parts as [`Machine::asm_part`] packed them.
@@ -779,32 +802,47 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     fn asm_expr_in(&mut self, f: &Frame, r: Range) -> Expr using alloc: Alloc<'_> {
-        let base = f.base as usize;
+        let base = usize::try_from(f.base).unwrap_or(usize::MAX);
         let mut keyword = None;
-        let mut templates = LinearGuard::new(Vec::new(), move |v: Vec<(ExprId, Range)>| with alloc = alloc { v.free() });
-        let mut operands = LinearGuard::new(Vec::new(), move |v: Vec<(Node, Range)>| with alloc = alloc { v.free() });
-        let mut clobbers = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
+        let mut templates = crate::scratch::vector::<(ExprId, Range)>(alloc);
+        let mut operands = crate::scratch::vector::<(Node, Range)>(alloc);
+        let mut clobbers = crate::scratch::vector::<u32>(alloc);
         let mut options = 0u16;
         let mut broken = false;
         let mut malformed = false;
-        for v in &self.vals.0[base..] {
+        let Some(values) = self.vals.0.get(base..) else {
+            self.diag(DiagKind::Asm(AsmRule::Malformed), r);
+            return Expr::Missing;
+        };
+        for v in values {
             match v.v {
                 V::Tok(k @ (ASM_KW | GLOBAL_ASM_KW | NAKED_ASM_KW)) => keyword = Some(k),
                 V::Tok(BUILTIN_KW | POUND | L_PAREN | R_PAREN | COMMA) => {}
                 V::Expr => templates.push((ExprId(v.id), v.range)),
                 V::Row(ROW_ASM_OPERAND | ROW_ASM_OPTIONS | ROW_ASM_CLOBBER) if v.node.e == BROKEN => broken = true,
                 V::Row(ROW_ASM_OPERAND) => operands.push((v.node, v.range)),
-                V::Row(ROW_ASM_OPTIONS) => options |= v.node.flags,
+                V::Row(ROW_ASM_OPTIONS) if options & v.node.flags == 0 => options |= v.node.flags,
+                V::Row(ROW_ASM_OPTIONS) => malformed = true,
                 V::Row(ROW_ASM_CLOBBER) => clobbers.push(v.node.a),
-                _ => malformed = true,
+                V::Tok(_) | V::Name | V::NameRef(_) | V::Path | V::Row(_) | V::Pat | V::Type
+                | V::Stmt | V::Lifetime | V::Lit | V::Seg | V::List(_) | V::Skipped(_)
+                | V::CfgFalse | V::Pred(_) | V::CfgStr | V::CfgBad | V::Ret | V::Abi | V::Vis
+                | V::Else | V::Guard | V::StmtList | V::ForFields | V::RetPat | V::SpecRequires
+                | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends | V::EmptyUsing
+                | V::EffectRow | V::RefinementPred => malformed = true,
             }
         }
         self.vals.0.truncate(base);
         // Only a template's text is read: no node holds its literal, so its slot becomes a
         // hole the checker and the writeback skip (as `fmt.rs` does for `format_args!`).
-        let mut kinds = LinearGuard::new(Vec::new(), move |v: Vec<TemplateKind>| with alloc = alloc { v.free() });
+        let mut kinds = crate::scratch::vector::<TemplateKind>(alloc);
         for &(t, _) in templates.iter() {
-            let expr = Expr::decode(self.out.buffers.0.exprs[t.0 as usize]);
+            let index = usize::try_from(t.0).unwrap_or(usize::MAX);
+            let Some(slot) = self.out.buffers.0.exprs.get_mut(index) else {
+                self.diag(DiagKind::Asm(AsmRule::Malformed), r);
+                return Expr::Missing;
+            };
+            let expr = Expr::decode(*slot);
             let kind = if let Ok(Expr::Lit(_)) = expr {
                 TemplateKind::Lit
             } else if let Ok(Expr::MacroCall { .. }) = expr {
@@ -813,7 +851,7 @@ impl Machine<'_, '_, '_, '_> {
                 TemplateKind::Other
             };
             kinds.push(kind);
-            self.out.buffers.0.exprs[t.0 as usize] = Expr::Missing.encode();
+            *slot = Expr::Missing.encode();
         }
         let naked = match keyword {
             Some(ASM_KW) => false,
@@ -873,15 +911,16 @@ impl Machine<'_, '_, '_, '_> {
             }
             options |= AsmForm::NAKED | AsmForm::NORETURN;
         }
-        let mut named = LinearGuard::new(Vec::new(), move |v: Vec<(u64, u32)>| with alloc = alloc { v.free() });
-        let mut used = LinearGuard::new(Vec::new(), move |v: Vec<bool>| with alloc = alloc { v.free() });
+        let mut named = crate::scratch::guard(Map::<u64, u32>::new(), alloc);
+        let mut used = crate::scratch::vector::<bool>(alloc);
         let mut npos = 0u32;
         let mut past_positional = false;
-        let mut outputs = 0u32;
-        let mut kept_outputs = 0u32;
-        let mut labels = 0u32;
+        let mut outputs = false;
+        let mut kept_outputs = false;
+        let mut labels = false;
         for (i, &(node, range)) in operands.iter().enumerate() {
-            let op = AsmOperand::decode(node).map_err(|_| Refusal::Rule(AsmRule::Malformed, range))?;
+            let malformed = Refusal::Rule(AsmRule::Malformed, range);
+            let Ok(op) = AsmOperand::decode(node) else { return Err(malformed) };
             if naked && !matches!(op.kind, AsmKind::Sym | AsmKind::Const) {
                 return Err(Refusal::Rule(AsmRule::NakedOperand, range));
             }
@@ -891,11 +930,12 @@ impl Machine<'_, '_, '_, '_> {
                     if explicit {
                         return Err(Refusal::Rule(AsmRule::NamedExplicitRegister, range));
                     }
-                    let hash = self.out.buffers.0.names[n.0 as usize];
-                    if named.iter().any(|&(h, _)| h == hash) {
+                    let name = crate::wide(n.0);
+                    let hash = *self.out.buffers.0.names.get(name).ok_or(malformed)?;
+                    let Ok(index) = u32::try_from(i) else { return Err(malformed) };
+                    if named.insert(hash, index).is_some() {
                         return Err(Refusal::Rule(AsmRule::DuplicateName, range));
                     }
-                    named.push((hash, idx(i)));
                     past_positional = true;
                 }
                 None if explicit => past_positional = true,
@@ -903,13 +943,13 @@ impl Machine<'_, '_, '_, '_> {
                     if past_positional {
                         return Err(Refusal::Rule(AsmRule::PositionalAfterNamed, range));
                     }
-                    npos += 1;
+                    npos = npos.checked_add(1).ok_or(malformed)?;
                 }
             }
             // An explicit register is used by its name in the text, never by a placeholder.
             used.push(explicit);
             if op.kind.is_output() {
-                outputs += 1;
+                outputs = true;
                 if !clobbers.is_empty() && !explicit {
                     return Err(Refusal::Rule(AsmRule::ClassOutputWithClobberAbi, range));
                 }
@@ -918,12 +958,15 @@ impl Machine<'_, '_, '_, '_> {
                     AsmKind::In | AsmKind::Out | AsmKind::LateOut | AsmKind::Const
                     | AsmKind::Label | AsmKind::Sym => op.expr,
                 };
-                if !matches!(Expr::decode(self.out.buffers.0.exprs[place.0 as usize]), Ok(Expr::Underscore)) {
-                    kept_outputs += 1;
+                let index = crate::wide(place.0);
+                let node = *self.out.buffers.0.exprs.get(index).ok_or(malformed)?;
+                let Ok(expr) = Expr::decode(node) else { return Err(malformed) };
+                if !matches!(expr, Expr::Underscore) {
+                    kept_outputs = true;
                 }
             }
             if op.kind == AsmKind::Label {
-                labels += 1;
+                labels = true;
             }
         }
         let has = |bit: u16| options & bit != 0;
@@ -933,17 +976,17 @@ impl Machine<'_, '_, '_, '_> {
         if has(AsmForm::PURE) && !has(AsmForm::NOMEM) && !has(AsmForm::READONLY) {
             return Err(Refusal::Rule(AsmRule::PureNeedsNomemOrReadonly, r));
         }
-        if has(AsmForm::PURE) && kept_outputs == 0 {
+        if has(AsmForm::PURE) && !kept_outputs {
             return Err(Refusal::Rule(AsmRule::PureWithoutOutputs, r));
         }
-        if has(AsmForm::NORETURN) && outputs > 0 && labels == 0 {
+        if has(AsmForm::NORETURN) && outputs && !labels {
             return Err(Refusal::Rule(AsmRule::NoreturnWithOutputs, r));
         }
         // The templates, in order, one `Line` between two; `{}` counts on across them
         // ("treated as if all the strings were concatenated").
         let pe = crate::body::parser_edition(self.edition);
         let text = self.text();
-        let mut pieces = LinearGuard::new(Vec::new(), move |v: Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut pieces = crate::scratch::vector::<(Node, Range)>(alloc);
         let mut next = 0u32;
         for (k, (&(_, tr), &kind)) in templates.iter().zip(kinds.iter()).enumerate() {
             match kind {
@@ -952,29 +995,139 @@ impl Machine<'_, '_, '_, '_> {
                 TemplateKind::Other => return Err(Refusal::Rule(AsmRule::TemplateNotString, tr)),
             }
             // The literal is the expression's last token (a `cfg` attribute may stand first).
-            let lexed = LexedStr::new(pe, tr.of(text));
+            let malformed = Refusal::Rule(AsmRule::Malformed, tr);
+            let lexed = LexedStr::new(pe, tr.get(text).ok_or(malformed)?);
             let last = (0..lexed.len()).rev().find(|&i| !lexed.kind(i).is_trivia() && lexed.kind(i) != EOF);
             let Some(last) = last.filter(|&i| lexed.kind(i) == STRING) else {
                 return Err(Refusal::Rule(AsmRule::TemplateNotString, tr));
             };
             let tok = lexed.text(last);
-            let Some((cs, ce)) = crate::body::fmt::string_contents(tok) else {
+            let Some((cs, ce, is_raw)) = crate::body::lit::str_contents(tok) else {
                 return Err(Refusal::Rule(AsmRule::TemplateNotString, tr));
             };
-            let at = tr.start + idx(lexed.text_start(last) + cs);
+            let offset = lexed.text_start(last).checked_add(cs).ok_or(malformed)?;
+            let Ok(offset) = u32::try_from(offset) else { return Err(malformed) };
+            let at = tr.start.checked_add(offset).ok_or(malformed)?;
+            let contents = tok.get(cs..ce).ok_or(malformed)?;
             if k > 0 {
                 pieces.push((AsmPiece::Line.encode(), Range::new(at, at)));
             }
-            let cooked = !tok.starts_with('r');
+            let cooked = !is_raw;
             let raw = has(AsmForm::RAW);
-            template_pieces(&tok[cs..ce], at, cooked, raw, &named, npos, &mut next, &mut used, &mut pieces)?;
+            template_pieces(contents, at, cooked, raw, &named, npos, &mut next, &mut used, &mut pieces)?;
         }
         if let Some(i) = used.iter().position(|u| !*u) {
-            return Err(Refusal::Rule(AsmRule::UnusedOperand, operands[i].1));
+            let (_, range) = operands.get(i).ok_or(Refusal::Rule(AsmRule::Malformed, r))?;
+            return Err(Refusal::Rule(AsmRule::UnusedOperand, *range));
         }
         let pieces = self.put_rows_of(&pieces);
         let operands = self.put_rows_of(operands);
         let clobber_abis = self.put_ids_of(clobbers);
         Ok(self.put_row(AsmForm { pieces, operands, options, clobber_abis, arch }.encode(), r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AsmPiece, AsmRule, DiagKind, Expr, ExprId, Map, template_pieces};
+    use crate::body::{Cfg, CfgAnswer, Edition, NoModule, lower_body};
+
+    struct Target;
+
+    impl Cfg for Target {
+        fn atom(&mut self, _: &str, value: Option<&str>) -> CfgAnswer {
+            if value == Some("x86_64") { CfgAnswer::Yes } else { CfgAnswer::No }
+        }
+    }
+
+    #[test]
+    fn template_escapes_preserve_source_ranges_and_named_indices() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = r#"fn f() {
+            builtin # asm("/* \x7b0\x7d \u{7b}a·b:\x78} {c} {a·b} */", const 1, c = const 2, a·b = const 3);
+        }"#;
+        let body = lower_body(src, Edition::E2024, &mut Target, &mut NoModule, alloc)
+            .map_err(|_| "failed to lower asm body")?;
+        let v = body.view();
+        assert!(v.diags.is_empty() && v.unhandled.is_empty());
+        let mut expected = [
+            (0, None, r"\x7b0\x7d"),
+            (2, Some('x'), r"\u{7b}a·b:\x78}"),
+            (1, None, "{c}"),
+            (2, None, "{a·b}"),
+        ].into_iter();
+        let count = u32::try_from(v.exprs.len()).map_err(|_| "too many expressions")?;
+        for id in (0..count).map(ExprId) {
+            if let Expr::Asm { row } = v.expr(id).map_err(|_| "invalid expression")? {
+                let node = v.row(row).map_err(|_| "invalid asm row")?;
+                let form = v.asm_form(node).map_err(|_| "invalid asm form")?;
+                for &piece in v.rows(form.pieces).map_err(|_| "invalid asm pieces")? {
+                    let piece = v.asm_piece(piece).map_err(|_| "invalid asm piece")?;
+                    if let AsmPiece::Operand { index, modifier, at } = piece {
+                        let spelling = v.text_at(at).map_err(|_| "invalid placeholder range")?;
+                        assert_eq!(expected.next(), Some((index, modifier, spelling)));
+                    }
+                }
+            }
+        }
+        assert_eq!(expected.next(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn continuations_after_placeholders_and_between_doubled_braces_stay_out_of_spans() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let named = crate::scratch::guard(Map::<u64, u32>::new(), alloc);
+            let mut pieces = crate::scratch::vector(alloc);
+            let s = "{0}\\\n  \\x7b\\\n  {\\u{7d}\\\n  }";
+            template_pieces(s, 0, true, false, &named, 1, &mut 0, &mut [false], &mut pieces)
+                .map_err(|_| "failed to parse template with continuations")?;
+            assert_eq!(pieces.len(), 3);
+            assert_eq!(pieces[0].1.of(s), "{0}");
+            assert_eq!(pieces[1].1.of(s), r"\x7b");
+            assert_eq!(pieces[2].1.of(s), r"\u{7d}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doubled_escaped_braces_and_raw_options_keep_cooked_text() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let named = crate::scratch::guard(Map::<u64, u32>::new(), alloc);
+            let mut pieces = crate::scratch::vector(alloc);
+            let s = r"\x7b{\u{7d}}";
+            template_pieces(s, 0, true, false, &named, 0, &mut 0, &mut [], &mut pieces)
+                .map_err(|_| "failed to parse doubled braces")?;
+            assert_eq!(pieces.len(), 2);
+            assert_eq!(pieces[0].1.of(s), r"\x7b");
+            assert_eq!(pieces[1].1.of(s), r"\u{7d}");
+            pieces.clear();
+            template_pieces(s, 0, true, true, &named, 0, &mut 0, &mut [], &mut pieces)
+                .map_err(|_| "failed to parse raw template")?;
+            assert_eq!(pieces.len(), 1);
+            assert_eq!(pieces[0].1.of(s), s);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_options_and_operand_names_are_refused() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, rule) in [
+            (r#"fn f() { builtin # asm("", options(nomem, nomem)); }"#, AsmRule::Malformed),
+            (r#"fn f() { builtin # asm("", options(nomem), options(nostack, nomem)); }"#, AsmRule::Malformed),
+            (r#"fn f() { builtin # asm("{a}", a = const 1, a = const 2); }"#, AsmRule::DuplicateName),
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut Target, &mut NoModule, alloc)
+                .map_err(|_| "failed to lower invalid asm body")?;
+            let mut found = false;
+            for diag in body.view().diags() {
+                found |= diag.map_err(|_| "invalid asm diagnostic")?.kind == DiagKind::Asm(rule);
+            }
+            assert!(found, "{src}");
+        }
+        Ok(())
     }
 }

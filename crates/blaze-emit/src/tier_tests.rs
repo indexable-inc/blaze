@@ -14,6 +14,7 @@
 //! The ladder's rungs are not here: blaze-ladder exposes no rung's LIR, and it depends on this
 //! crate (a dev-dependency on it would be a cycle).
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use core::cell::RefCell;
 
 use blaze_code::image::ImageError;
@@ -32,7 +33,7 @@ use blaze_tier::{
 };
 
 use crate::POLL_PAGE;
-use crate::tests::{FUEL, mask, run, sum_func};
+use crate::tests::{FUEL, addr_u64, low_u64, mask, run, sum_func};
 use crate::{EmitError, EmitProfile, RecordEmitError, emit_opt_record_with_profile};
 
 /// The routine table feeds both emitters and an `f128` add runs through `__addtf3`.
@@ -72,7 +73,7 @@ fn host_arm64() -> Machine {
 }
 
 fn emit_fast<'a>(func: View<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, RecordEmitError> {
-    let verified = blaze_lir::verify(func).expect("the harness's function is LIR");
+    let verified = must_ok_msg(blaze_lir::verify(func), "the harness's function is LIR");
     emit_opt_record_with_profile(verified, names, &names.routines(), machine, EmitProfile::Fast, &[], alloc)
         .map(|(record, _, _)| record)
 }
@@ -116,11 +117,16 @@ impl Words for PollOnly {
 const POLL_PAGE_ROOM: usize = 8192;
 
 fn carve_poll_page(data: &mut [u8]) -> (u64, &mut [u8]) {
-    let skip = (4096 - data.as_ptr() as usize % 4096) % 4096;
+    let skip = (4096 - data.as_ptr().addr() % 4096) % 4096;
     let (poll_and_pad, rest) = data.split_at_mut(skip + 4096);
     let poll = &mut poll_and_pad[skip..];
     poll.fill(0);
-    (poll.as_ptr() as u64, rest)
+    (addr_u64(poll.as_ptr()), rest)
+}
+
+fn import_word_offset(skip: usize, relro_len: usize) -> usize {
+    let padded = must_some_msg(crate::scalar::ceil_usize(relro_len, 8).checked_mul(8), "aligned relro fits");
+    must_some_msg(skip.checked_add(padded), "import word offset fits")
 }
 
 /// `e` sealed, encoded, read back and placed by the one new placer into executable memory: its
@@ -130,20 +136,19 @@ fn placed(e: Emitted<'static>, tier: TierName) -> Result<Executable, Broke> {
     let name = tier.as_str();
     let sealed = seal(e).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not seal: {error}")))?;
     let bytes = encoded(&sealed, Alloc::global());
-    let view = read(&bytes).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not read back: {error}")))?;
+    let view = read(bytes.as_slice()).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not read back: {error}")))?;
     let relro_len = view.relro().len();
     let align = 1usize << view.relro_align();
     let symbol = Symbol::of_name("blaze-emit tier_tests: the function under test");
     let mut done: Result<(), PlaceError> = Ok(());
-    let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align, |code, data| {
+    let exec = must_ok_msg(Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align, |code, data| {
         let (page, rest) = carve_poll_page(data);
-        let skip = (align - rest.as_ptr() as usize % align) % align;
+        let skip = (align - rest.as_ptr().addr() % align) % align;
         let relro = &mut rest[skip..skip + relro_len];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+        let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut words = PollOnly { page };
         done = place(&view, symbol, at, &mut words, code, relro);
-    })
-    .expect("the code maps");
+    }), "the code maps");
     done.map_err(|error| Broke::Oracle(format!("the {name} tier's record does not place: {error}")))?;
     Ok(exec)
 }
@@ -270,18 +275,17 @@ fn reason_text(args: core::fmt::Arguments<'_>) -> String {
     let mut text = blaze_own::LinearGuard::new(String::new(), |text| {
         with alloc = Alloc::global() { text.free(); }
     });
-    core::fmt::write(&mut ReasonWriter { text: &mut text, alloc: Alloc::global() }, args).expect("format reason");
+    must_ok_msg(core::fmt::write(&mut ReasonWriter { text: &mut text, alloc: Alloc::global() }, args), "format reason");
     blaze_own::LinearGuard::dismiss(text)
 }
 
 /// A tier's refusal as its count's reason: the reason without the instruction's number, so one
 /// form is one line.
 fn reason(error: RecordEmitError) -> String {
-    match error {
-        RecordEmitError::Emit(EmitError::Selector { error: TierError::Refused { what, .. }, .. }) =>
-            reason_text(format_args!("refused: {what}")),
-        other => reason_text(format_args!("{other}")),
+    if let RecordEmitError::Emit(EmitError::Selector { error: TierError::Refused { what, .. }, .. }) = &error {
+        return reason_text(format_args!("refused: {what}"));
     }
+    reason_text(format_args!("{error}"))
 }
 
 /// The evaluator's answer on `args`, or why the program is not compared.
@@ -289,8 +293,9 @@ fn evaluated(view: View<'_>, args: &[Val]) -> Result<u64, String> {
     match eval::run_in(view, args, FUEL, Alloc::global()) {
         Err(why) => Err(reason_text(format_args!("refused: {why}"))),
         Ok(Outcome::Returned(values)) => match values.first() {
-            Some(Val::Int(it)) => Ok(*it as u64),
-            _ => Err(with alloc = Alloc::global() { String::from_str("a return other than one integer") }),
+            Some(Val::Int(it)) => Ok(low_u64(*it)),
+            None | Some(Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }) =>
+                Err(with alloc = Alloc::global() { String::from_str("a return other than one integer") }),
         },
         // A trap stops this process; traps are run in a child (tests.rs `traps_stop_with_sigtrap`).
         Ok(Outcome::Trapped(_)) => Err(with alloc = Alloc::global() { String::from_str("the run traps") }),
@@ -318,8 +323,8 @@ fn tiers_agree(tape: &Tape, machine: Machine, tally: &RefCell<GuardedTally>) -> 
     let mut regs = [0u64; 4];
     for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
         let Val::Int(bits) = *arg else { return Err(Broke::Harness("a pointer argument".to_owned())) };
-        let width = view.ty(Value(inst as u32)).bits(64);
-        regs[at] = bits as u64 | (garbage & !mask(width));
+        let width = view.ty(Value(must_ok(u32::try_from(inst)))).bits(64);
+        regs[at] = low_u64(bits) | (garbage & !mask(width));
     }
     for row in TIERS.iter() {
         let name = row.name.as_str();
@@ -419,7 +424,7 @@ fn sum_agrees_in_every_tier() {
 fn fast_emits_x86_64_record() {
     let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
     let func = sum_func();
-    let emitted = emit_fast(func.view(), &Nameless, machine, Alloc::global()).unwrap();
+    let emitted = must_ok(emit_fast(func.view(), &Nameless, machine, Alloc::global()));
     assert!(!emitted.code.is_empty());
-    assert!(seal(emitted).unwrap().is_x86_64());
+    assert!(must_ok(seal(emitted)).is_x86_64());
 }

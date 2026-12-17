@@ -66,7 +66,7 @@ fn over_pane(v: View<'_>, pane: Laid, shown: bool) {
 fn pointer_on(part: View<'_>) -> bool {
     let w = part.entity().world();
     let Some(h) = w.try_lookup(harness_native_api::APP).and_then(|app| app.target(Hovered::id(), 0)) else { return false };
-    core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == part.id())
+    core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == part.id())
 }
 
 /// A Popover or a Menu: its trigger inline (its first child; a press on it sends onToggle), and while it is open its plate
@@ -88,19 +88,17 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
             let on = [v.part("trigger"), v.part("float")].into_iter().flatten().any(pointer_on)
                 || v.part("trigger").zip(v.part("float")).is_some_and(|(t, f)| view::bridged(t.entity(), f.entity()));
             let was = live.hovering.insert(id, on).unwrap_or(said);
-            if was != on
-                && let Some(h) = &toggle
-            {
+            if let Some(h) = toggle.as_ref().filter(|_| was != on) {
                 live.pending.push((cell.to_owned(), h.clone(), Value::Bool(on)));
             }
             on
         }
         Some(live) if context => live.context.contains_key(&id),
-        _ => said,
+        Some(_) | None => said,
     };
     // Open, its plate floats while its trigger is in view: one scrolled out of its Scroll (or the transcript) leaves no
     // plate hanging over what is there now; it comes back with the trigger, still open.
-    let shows = open && v.part(lead).is_none_or(|t| in_view(t.entity()));
+    let shows = open && v.part(lead).map_or(true, |t| in_view(t.entity()));
     let plate = if menu { "hn.GenMenuPlate" } else { "hn.GenFloat" };
     let head = if context { ("region", "hn.GenRegion") } else { ("trigger", "hn.GenTrigger") };
     let mut parts = vec![head]; // alloc: a float's two or three parts
@@ -123,7 +121,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
         let events: Vec<(String, Value)> = toggle.iter().filter(|_| !hover).map(|h| (h.clone(), Value::Bool(!open))).collect();
         arm(trigger, (!events.is_empty()).then(|| sends(cell, &events, b.fx.shared())).as_deref());
         b.next = Within::Trigger(events);
-        children(trigger, &kids[..kids.len().min(1)], depth + 1, b);
+        children(trigger, kids.get(..1).unwrap_or_default(), depth + 1, b);
     }
     let Some(f) = v.part("float") else { return };
     let gap = view::prefab(v.entity().world(), "hn.GenFloat").and_then(|p| p.try_cloned::<&Side>()).map_or(0.0, |s| s.dy);
@@ -134,19 +132,19 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
         (_, Some("top")) => Side { edge: Opens::Top, dx: 0.0, dy: gap, align: along },
         (_, Some("left")) => Side { edge: Opens::Left, dx: gap, dy: 0.0, align: along },
         (_, Some("right")) => Side { edge: Opens::Right, dx: gap, dy: 0.0, align: along },
-        _ => Side { edge: Opens::Bottom, dx: 0.0, dy: gap, align: along },
+        (false, Some(_) | None) => Side { edge: Opens::Bottom, dx: 0.0, dy: gap, align: along },
     };
     match (context, v.part("at")) {
         (true, Some(at)) => {
-            let off = b.live.as_deref().and_then(|l| l.context.get(&id).copied()).unwrap_or_default();
+            let [dx, dy] = b.live.as_deref().and_then(|l| l.context.get(&id).copied()).unwrap_or_default();
             let r = trigger.entity().try_cloned::<&Laid>().unwrap_or_default();
-            let point = Laid { x: r.x + off[0], y: r.y + off[1], w: 0.0, h: 0.0 };
+            let point = Laid { x: r.x + dx, y: r.y + dy, w: 0.0, h: 0.0 };
             if at.entity().try_cloned::<&Laid>() != Some(point) {
                 at.set(point);
             }
             f.anchored(at.id());
         }
-        _ => {
+        (true, None) | (false, Some(_) | None) => {
             f.anchored(trigger.id());
         }
     }
@@ -159,10 +157,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
         children(f, kids.get(1..).unwrap_or_default(), depth + 1, b);
     }
     // What a press off it or Escape closes (a hover popover closes as the pointer leaves).
-    if let Some(live) = b.live.as_deref_mut()
-        && !hover
-        && (toggle.is_some() || context)
-    {
+    if let Some(live) = b.live.as_deref_mut().filter(|_| !hover && (toggle.is_some() || context)) {
         let close = toggle.map(|h| (h, Value::Bool(false))).into_iter().collect();
         live.floats.insert(id, Float { cell: cell.to_owned(), close, modal: false });
     }
@@ -269,10 +264,8 @@ fn toast(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let tone = words(node, "tone");
     let world = v.entity().world();
     let ink = view::prefab(world, &format!("hn.GenTone.{}", if tone.is_empty() { "ink" } else { &tone })).and_then(|e| e.try_cloned::<&Fill>());
-    if let (Some(m), Some(f)) = (p.part("mark"), ink)
-        && m.entity().try_cloned::<&Fill>() != Some(f)
-    {
-        m.set(f);
+    if let Some(m) = p.part("mark") {
+        media::filled(m, ink);
     }
     arm(p, Some(&control::toast_action(cell, v.id(), dismiss, b.fx.shared())));
 }

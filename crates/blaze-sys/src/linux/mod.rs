@@ -10,6 +10,11 @@
 //! replaces libc::syscall: by the typed call per number (grep "replaces libc::SYS_<name>"; the
 //! table of every number and its wrapper is linux/nr.rs's module doc)
 
+// x32 and AArch64 ILP32 share target_arch names with LP64 but cannot use
+// this layer's register widths, syscall numbers and pointer-bearing layouts.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("blaze-sys Linux raw syscalls require a 64-bit pointer ABI");
+
 pub mod nr;
 mod raw;
 
@@ -20,7 +25,10 @@ pub mod vdso;
 
 /// D182: block devices' facts, the flagged positional write (`RWF_DSYNC`, `RWF_ATOMIC`).
 mod block;
-pub use block::*;
+pub use block::{
+    QueueFact, RWF_ATOMIC, RWF_DSYNC, atomic_write_bounds, block_discard, block_logical,
+    block_numbers, block_physical, block_size, pwrite_flagged, sysfs_queue,
+};
 
 /// D177: a confined child's step, made in the parent, entered between fork and exec.
 pub mod confine;
@@ -85,7 +93,7 @@ pub use process::{Arg, Args, execveat, kill_group, sched_yield};
 pub use process::pidfd_send_signal;
 pub use counters::{PerfCounters, Who, getrusage, perf_counters_open, perf_counters_read};
 pub use counters::{PerfAttrFlags, PerfEventAttr, PerfOpenFlags, perf_event_open};
-pub use mem::{Advice, MapFlags, Prot, madvise, mmap, mprotect, munmap};
+pub use mem::{Advice, MapFlags, Prot, madvise, mmap, mmap_anonymous, mprotect, mremap_fixed, munmap};
 pub use mem::{Membarrier, membarrier};
 pub use mem::{MemPolicy, PIDFD_SELF_THREAD_GROUP, mbind, process_madvise};
 pub use net::{
@@ -117,6 +125,19 @@ pub use wait::{
     clock_nanosleep_until, futex_wait_bitset, futex_wake, ppoll,
 };
 pub use wait::{futex_wait_bitset_shared, futex_wait_shared, futex_wake_shared};
+
+/// Read a fixed-width field from a possibly unaligned kernel record.
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn take<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    let field = bytes.get(at..at.checked_add(N)?)?;
+    match field.try_into() {
+        Ok(array) => Some(array),
+        Err(_) => None,
+    }
+}
+
+pub(crate) use crate::posix::retry_intr;
 
 #[cfg(test)]
 mod tests;

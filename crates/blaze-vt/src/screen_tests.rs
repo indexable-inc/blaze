@@ -716,3 +716,133 @@ fn resize_keeps_graphemes_styles_and_links() {
     assert_eq!(text(&t), "abc\ne\u{301}fg");
     assert!(cell(&t, 0, 1).has_grapheme());
 }
+
+#[test]
+fn resize_rejects_unrepresentable_page_before_mutating_cells() {
+    let mut t = fed(4, 2, b"\x1b[1mabc");
+    let s = t.screen_mut();
+    let style = s.cursor.style_id;
+    let refs = s.styles.refs(style);
+    for reflow in [false, true] {
+        s.resize(Resize { cols: usize::MAX, rows: 2, reflow, prompt_redraw: PromptRedraw::False });
+        assert_eq!((s.cols(), s.rows()), (4, 2));
+        assert_eq!(s.styles.refs(style), refs);
+        assert_eq!(s.pages.cell(s.r(0), 2).codepoint(), u32::from(b'c'));
+    }
+    assert_eq!(s.stats.alloc_failed, 2);
+}
+
+#[test]
+fn oversized_grid_and_outside_coordinates_leave_real_cells_alone() {
+    let mut t = fed(4, 2, b"abc");
+    let s = t.screen_mut();
+    s.resize(Resize {
+        cols: 8192,
+        rows: 8192,
+        reflow: true,
+        prompt_redraw: PromptRedraw::False,
+    });
+    assert_eq!((s.cols(), s.rows()), (4, 2));
+    assert_eq!(s.stats.alloc_failed, 1);
+    s.pages.row_mut(usize::MAX).wrap = true;
+    s.pages.set_cell(0, usize::MAX, crate::page::Cell::BLANK);
+    s.clear_rows(usize::MAX, usize::MAX, false);
+    s.append_grapheme(usize::MAX, 0, 0x301);
+    assert!(s.pages.cells(usize::MAX).is_empty());
+    assert!(!s.pages.row(0).wrap);
+    assert_eq!(s.pages.cell(0, 0).codepoint(), u32::from(b'a'));
+}
+
+#[test]
+fn resize_without_reflow_removes_both_halves_of_clipped_wide_text() {
+    let mut t = fed(4, 2, "a\u{1F600}\x1b[?7l".as_bytes());
+    t.resize(2, 2);
+    assert_eq!(wide_at(&t, 1, 0), Wide::Narrow);
+    assert_eq!(text(&t), "a");
+}
+
+#[test]
+fn reflow_pin_follows_wide_glyph_past_inserted_spacer() {
+    let mut t = fed(3, 3, "x\u{1F600}".as_bytes());
+    let pin = t.screen_mut().track_pin(0, 1).expect("test heap");
+    t.resize(2, 3);
+    assert_eq!(t.screen().pin(pin), Some((1, 0)));
+}
+
+#[test]
+fn scroll_inside_region_resets_recycled_row_and_loses_evicted_pin() {
+    let mut t = fed(4, 3, b"A\r\nB\r\nC");
+    let s = t.screen_mut();
+    let pin = s.track_pin(1, 2).expect("test heap");
+    s.pages.row_mut(1).prompt = crate::page::RowPrompt::Prompt;
+    s.cursor_scroll_region_up(1);
+    assert_eq!(s.pages.row(2).prompt, crate::page::RowPrompt::None);
+    assert_eq!(s.pin(pin), Some((0, 0)));
+    assert_eq!(text(&t), "A\nC");
+}
+
+#[test]
+fn moving_a_long_grapheme_preserves_both_links_and_every_mark() {
+    let mut t = term(4, 2);
+    let s = t.screen_mut();
+    s.start_hyperlink(b"first", None);
+    s.print_cell(u32::from(b'a'), Wide::Narrow);
+    for _ in 0..40 {
+        s.append_grapheme(0, 0, 0x301);
+    }
+    s.cursor.x = 1;
+    s.start_hyperlink(b"second", None);
+    s.print_cell(u32::from(b'b'), Wide::Narrow);
+    s.append_grapheme(0, 1, 0x300);
+    let first = s.cell_link(s.pages.cell(0, 0));
+    let second = s.cell_link(s.pages.cell(0, 1));
+    s.move_graphemes(0, 0, 0, 1);
+    assert_eq!(s.cell_link(s.pages.cell(0, 0)), first);
+    assert_eq!(s.cell_link(s.pages.cell(0, 1)), second);
+    assert!(s.graphemes(s.pages.cell(0, 0)).is_empty());
+    assert_eq!(s.graphemes(s.pages.cell(0, 1)), &[0x301u32; 40][..]);
+}
+
+#[test]
+fn saved_cursor_after_rewrapped_text_does_not_overwrite_it() {
+    let mut t = fed(8, 3, b"abcdef\x1b7\x1b[H");
+    t.resize(4, 3);
+    t.feed(b"\x1b8X");
+    assert_eq!(text(&t), "abcd\nefX");
+}
+
+#[test]
+fn erased_continuation_still_ends_a_logical_line() {
+    let mut t = fed(3, 3, b"abcd\r\x1b[X\r\nZ");
+    t.resize(8, 3);
+    assert_eq!(text(&t), "abc\nZ");
+}
+
+#[test]
+fn wrapped_glyph_overlapping_an_old_wide_cell_keeps_its_spacer() {
+    let mut t = fed(3, 2, "\x1b[2;2H界\x1b[Hxx界".as_bytes());
+    assert_eq!(wide_at(&t, 2, 0), Wide::SpacerHead);
+    t.resize(4, 2);
+    assert_eq!(text(&t), "xx界");
+}
+
+#[test]
+fn overwriting_the_first_visible_wide_cell_removes_its_history_spacer() {
+    let t = fed(3, 1, "xx界\rA".as_bytes());
+    assert_eq!(t.screen().pages.cell(0, 2).wide(), Wide::Narrow);
+}
+
+#[test]
+fn impossible_page_offset_preserves_prompt_on_resize() {
+    let mut t = fed(4, 2, b"$ ");
+    let s = t.screen_mut();
+    s.set_semantic_content(SemanticSet::Prompt { continuation: false });
+    s.resize(Resize {
+        cols: usize::try_from(u32::MAX).expect("at least 32-bit platform"),
+        rows: 2,
+        reflow: true,
+        prompt_redraw: PromptRedraw::True,
+    });
+    assert_eq!(s.stats.alloc_failed, 1);
+    assert_eq!(text(&t), "$ ");
+}

@@ -38,9 +38,11 @@ impl<'n> Records<'n> {
     /// Read the current file, preserving the refusal for a driver that can schedule
     /// a changed surface. Other consumers of this job still see it in the records log.
     pub fn try_file_now(&'n self, krate: usize, file: u32) -> Result<&'n str, ItemsRecordError> {
-        self.items.file_now(krate, file).inspect_err(|error| {
+        let result = self.items.file_now(krate, file);
+        if let Err(error) = &result {
             self.log.put(SourceError::Items { krate, name: self.log.name(krate), error: error.clone() });
-        })
+        }
+        result
     }
 }
 

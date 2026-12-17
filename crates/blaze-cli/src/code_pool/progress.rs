@@ -83,6 +83,7 @@ impl ActiveWorkerSlots {
     /// (descending by `elapsed_ms`, ties broken deterministically by lowest worker index) plus
     /// the total count of active slots.
     pub(crate) fn sample_top(&self, now_ms: u64) -> ([Option<(usize, u64)>; MAX_GROUP_ITEMS], usize) {
+        const { assert!(MAX_GROUP_ITEMS <= 64); }
         let mut top: [Option<(usize, u64)>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
         if !self.enabled {
             return (top, 0);
@@ -97,7 +98,7 @@ impl ActiveWorkerSlots {
             let started = slot.started_ms.load(Ordering::Relaxed);
             let elapsed = now_ms.saturating_sub(started);
             active = active.saturating_add(1);
-            if let Some(at) = top.iter().position(|existing| existing.is_none_or(|(_, e)| elapsed > e)) {
+            if let Some(at) = top.iter().position(|existing| existing.map_or(true, |(_, e)| elapsed > e)) {
                 top.copy_within(at..MAX_GROUP_ITEMS - 1, at + 1);
                 if let Some(cell) = top.get_mut(at) {
                     *cell = Some((row, elapsed));
@@ -171,10 +172,9 @@ pub(crate) fn write_short_path(mod_path: Option<&str>, name: Option<&str>, max_b
         (Some(m), Some(n)) => {
             if m.len().saturating_add(2).saturating_add(n.len()) <= max_bytes {
                 let _ = write!(out, "{m}::{n}");
-            } else if let Some(last) = m.rsplit("::").next()
-                && !last.is_empty()
-                && last.len().saturating_add(2).saturating_add(n.len()) <= max_bytes
-            {
+            } else if let Some(last) = m.rsplit("::").next().filter(|last| {
+                !last.is_empty() && last.len().saturating_add(2).saturating_add(n.len()) <= max_bytes
+            }) {
                 let _ = write!(out, "{last}::{n}");
             } else {
                 let _ = out.write_str(n);
@@ -261,7 +261,7 @@ impl<'a> ProgressReporter<'a> {
         if !self.is_active() {
             return;
         }
-        if self.last_emit_ms.is_some_and(|last| now_ms.saturating_sub(last) < RUN_EVERY_MS) {
+        if self.last_emit_ms.map_or(false, |last| now_ms.saturating_sub(last) < RUN_EVERY_MS) {
             return;
         }
         self.last_emit_ms = Some(now_ms);
@@ -370,13 +370,14 @@ fn elapsed_ms_since(started: Instant, clock: &Clock) -> u64 {
 #[cfg(test)]
 mod tests {
     use core::cell::RefCell;
+    use core::fmt::Write as _;
     use core::time::Duration;
 
     use blaze_engine::Stage;
     use blaze_own::testing::heap;
     use blaze_screen::{Activity, MAX_GROUP_ITEMS, RUN_EVERY_MS, Step, Watch, WorkKind};
 
-    use super::*;
+    use super::{ActiveWorkerSlots, ProgressReporter, WalkProgress, format_slot_label, write_short_path};
     use crate::engine_status::{Asking, Board, Heading, Label, write_status};
 
     #[test]

@@ -23,13 +23,12 @@
 //! stays clean. Control (rule 23: the cause removed): a STABLE inherent item beside a trait's of
 //! the same name still shadows it (`HashMap::insert`, `Vec::with_capacity`): E0308 in both.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, BodyVerdict, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
 
-macro_rules! candidates {
-    () => {
-        r#"
+const PLAIN: &str = r#"
 use std::collections::HashMap;
 pub trait MapExt<K, V> {
     fn try_insert(&mut self, k: K, v: V) -> Result<(), u8>;
@@ -56,13 +55,7 @@ pub fn by_path() -> Result<DynVec<u8>, u8> {
     DynVec::try_with_capacity_in(4, 0u8)
 }
 fn main() {}
-"#
-    };
-}
-
-const PLAIN: &str = candidates!();
-const MAP_FEATURE: &str = concat!("#![feature(map_try_insert)]\n", candidates!());
-const IMPLIED_FEATURE: &str = concat!("#![feature(allocator_api)]\n", candidates!());
+"#;
 
 const CONTROL: &str = r#"
 use std::collections::HashMap;
@@ -92,24 +85,24 @@ fn main() {}
 "#;
 
 /// Checks each of `bodies` of the one-crate program `source`, handing each verdict to `see`.
-fn check_each(source: &'static str, bodies: &[&str], see: &mut dyn FnMut(&str, &BodyVerdict<'_>)) {
+fn check_each(source: &str, bodies: &[&str], see: &mut dyn FnMut(&str, &BodyVerdict<'_>)) {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = std::env::var("HOME").must("HOME");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).must("installed toolchain");
     let root = "/unstable/src/main.rs";
     let files = [(root.to_owned(), source.to_owned())];
     let user = UserCrate {
         name: "unstable", dir: "/unstable/", root, files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+        edition: edition::PackageEdition::of_manifest("2024").must("Rust 2024"), panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+    let inputs = Inputs::new(&user, &tc).must("fixture crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: source }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).must("body checker");
     for &name in bodies {
-        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect(name);
+        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).must(name);
         let v = world.check(BodyRef::Free(key), alloc);
         see(name, &v);
     }
@@ -133,11 +126,11 @@ fn an_unstable_inherent_item_yields_to_a_trait_without_its_feature() {
 
 #[test]
 fn the_feature_or_its_implied_by_makes_the_inherent_item_the_pick() {
-    check_each(MAP_FEATURE, &["by_method", "by_path"], &mut |name, v| match name {
+    check_each(&format!("#![feature(map_try_insert)]\n{PLAIN}"), &["by_method", "by_path"], &mut |name, v| match name {
         "by_method" => mismatch("TWIN map_try_insert", name, v),
         _ => clean("TWIN map_try_insert", name, v),
     });
-    check_each(IMPLIED_FEATURE, &["by_method", "by_path"], &mut |name, v| match name {
+    check_each(&format!("#![feature(allocator_api)]\n{PLAIN}"), &["by_method", "by_path"], &mut |name, v| match name {
         "by_path" => mismatch("TWIN allocator_api (implied_by)", name, v),
         _ => clean("TWIN allocator_api (implied_by)", name, v),
     });

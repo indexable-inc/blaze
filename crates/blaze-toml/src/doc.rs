@@ -9,8 +9,8 @@
 
 use core::{alloc::Allocator, fmt, ops::Range};
 
-use blaze_own::cap::{CompactString, CompactVec};
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard};
+use blaze_own::cap::{CompactString, CompactVec, Soa};
+use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, Int};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 /// No node: the end of a chain.
@@ -47,7 +47,7 @@ impl Kind {
 
 /// How a table or array came to be, which decides what may add to it later (TOML 1.1's
 /// rules, as makepad/relax's reader states them).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// Named only on the way to another: `a` in `[a.b]`. A later `[a]` may define it once.
     Implicit,
@@ -62,7 +62,29 @@ pub enum Origin {
     Value,
 }
 
-blaze_text::debug_variants!(Origin { Implicit, Header, Dotted, Inline, Value });
+impl Origin {
+    fn debug_name(self) -> &'static str {
+        match self {
+            Self::Implicit => "Implicit",
+            Self::Header => "Header",
+            Self::Dotted => "Dotted",
+            Self::Inline => "Inline",
+            Self::Value => "Value",
+        }
+    }
+}
+
+impl fmt::Debug for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.debug_name())
+    }
+}
+
+impl DebugForm for Origin {
+    fn debug_form(&self, out: &mut dyn Put) {
+        out.put_str(self.debug_name());
+    }
+}
 
 /// Text that is either a range of the source or of the arena.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +96,12 @@ pub(crate) struct Text {
 
 impl Text {
     pub(crate) const EMPTY: Text = Text { at: 0, len: 0, arena: false };
+
+    fn resolve<'a>(self, source: &'a str, arena: &'a str) -> &'a str {
+        let text = if self.arena { arena } else { source };
+        let start = widen(self.at);
+        text.get(start..start.saturating_add(widen(self.len))).unwrap_or_default()
+    }
 }
 
 /// A byte range of the source.
@@ -90,33 +118,105 @@ impl Span {
 }
 
 pub(crate) fn widen(n: u32) -> usize {
-    match usize::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("blaze's targets have a `usize` of 32 bits or more"),
-    }
+    n.widen_to::<usize>()
 }
 
 /// A source offset as stored; the reader has checked the text fits.
 pub(crate) fn narrow(n: usize) -> u32 {
-    match u32::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("the reader refuses a text past `u32::MAX` bytes"),
-    }
+    n.truncate_to::<u32>()
 }
 
-blaze_own::soa! {
-    unmanaged
-    pub(crate) struct Node, Nodes, NodeRef {
-        pub(crate) kind: Kind => kinds / kinds_mut,
-        pub(crate) origin: Origin => origins / origins_mut,
-        pub(crate) parent: u32 => parents / parents_mut,
-        pub(crate) key: Text => keys / keys_mut,
-        pub(crate) key_span: Span => key_spans / key_spans_mut,
-        pub(crate) span: Span => spans / spans_mut,
-        pub(crate) payload: u64 => payloads / payloads_mut,
-        pub(crate) first_child: u32 => first_children / first_children_mut,
-        pub(crate) last_child: u32 => last_children / last_children_mut,
-        pub(crate) next_sibling: u32 => next_siblings / next_siblings_mut,
+pub(crate) struct Node {
+    pub(crate) kind: Kind,
+    pub(crate) origin: Origin,
+    pub(crate) parent: u32,
+    pub(crate) key: Text,
+    pub(crate) key_span: Span,
+    pub(crate) span: Span,
+    pub(crate) payload: u64,
+    pub(crate) first_child: u32,
+    pub(crate) last_child: u32,
+    pub(crate) child_count: u32,
+    pub(crate) next_sibling: u32,
+}
+
+pub(crate) struct NodeRef<'a> {
+    pub(crate) kind: &'a Kind,
+    pub(crate) origin: &'a Origin,
+    pub(crate) parent: &'a u32,
+    pub(crate) key: &'a Text,
+    pub(crate) key_span: &'a Span,
+    pub(crate) span: &'a Span,
+    pub(crate) payload: &'a u64,
+    pub(crate) first_child: &'a u32,
+    pub(crate) last_child: &'a u32,
+    pub(crate) child_count: &'a u32,
+    pub(crate) next_sibling: &'a u32,
+}
+
+/// Keep allocator identity invariant across growth and document teardown.
+#[blaze::linear]
+pub(crate) struct Nodes<'id> {
+    rows: Soa<(Kind, Origin, u32, Text, Span, Span, u64, u32, u32, u32, u32)>,
+    _brand: Brand<'id>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Nodes<'_>>() == 16);
+
+impl<'id> Nodes<'id> {
+    pub(crate) fn new(brand: Brand<'id>) -> Self {
+        Self { rows: Soa::new(), _brand: brand }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn try_push<A: Allocator>(&mut self, owner: &BrandedAlloc<'id, A>, node: Node) -> Result<(), AllocFailure> {
+        let erased = Erased::new(owner.alloc());
+        let Node { kind, origin, parent, key, key_span, span, payload, first_child, last_child, child_count, next_sibling } = node;
+        with alloc = erased.handle() {
+            self.rows.try_push((kind, origin, parent, key, key_span, span, payload, first_child, last_child, child_count, next_sibling))
+                .map_err(|refused| refused.why)
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<NodeRef<'_>> {
+        let (kind, origin, parent, key, key_span, span, payload, first_child, last_child, child_count, next_sibling) = self.rows.get(index)?;
+        Some(NodeRef { kind, origin, parent, key, key_span, span, payload, first_child, last_child, child_count, next_sibling })
+    }
+
+    fn next_siblings(&self) -> &[u32] {
+        self.rows.column::<10>()
+    }
+
+    pub(crate) fn origins_mut(&mut self) -> &mut [Origin] {
+        self.rows.column_mut::<1>()
+    }
+
+    pub(crate) fn spans_mut(&mut self) -> &mut [Span] {
+        self.rows.column_mut::<5>()
+    }
+
+    pub(crate) fn payloads_mut(&mut self) -> &mut [u64] {
+        self.rows.column_mut::<6>()
+    }
+
+    pub(crate) fn first_children_mut(&mut self) -> &mut [u32] {
+        self.rows.column_mut::<7>()
+    }
+
+    pub(crate) fn last_children_mut(&mut self) -> &mut [u32] {
+        self.rows.column_mut::<8>()
+    }
+
+    pub(crate) fn child_counts_mut(&mut self) -> &mut [u32] {
+        self.rows.column_mut::<9>()
+    }
+
+    pub(crate) fn next_siblings_mut(&mut self) -> &mut [u32] {
+        self.rows.column_mut::<10>()
     }
 }
 
@@ -206,6 +306,8 @@ pub struct Document<'t, 'id> {
     pub(crate) nodes: Nodes<'id>,
     pub(crate) arena: CompactString,
     pub(crate) datetimes: CompactVec<Datetime>,
+    /// Keyed nodes in sorted runs, largest first, one run for each set bit of the length.
+    pub(crate) index: CompactVec<u32>,
 }
 
 impl<'t, 'id> Document<'t, 'id> {
@@ -228,32 +330,56 @@ impl<'t, 'id> Document<'t, 'id> {
         self.nodes.len() <= 1
     }
 
-    /// Frees the document's node columns, string arena, and datetimes in `alloc`.
+    /// Frees the document's node columns, key index, string arena, and datetimes in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let Document { text: _, nodes, arena, datetimes } = self;
         let erased = Erased::new(alloc.alloc());
-        let handle = erased.handle();
-        let _datetimes = LinearGuard::new(datetimes, move |v| v.drop_with(handle));
-        let _arena = LinearGuard::new(arena, move |s| s.drop_with(handle));
-        nodes.free(alloc);
-    }
-
-    pub(crate) fn text_of(&self, text: Text) -> &str {
-        let range = widen(text.at)..widen(text.at) + widen(text.len);
-        match text.arena {
-            true => &self.arena.as_str()[range],
-            false => &self.text[range],
+        with alloc = erased.handle() {
+            let Document { text: _, nodes, arena, datetimes, index } = self;
+            let Nodes { rows, _brand: _ } = nodes;
+            rows.free();
+            arena.free();
+            datetimes.free();
+            index.free();
         }
     }
 
+    pub(crate) fn text_of(&self, text: Text) -> &str {
+        text.resolve(self.text, self.arena.as_str())
+    }
+
+    fn order<'a>(nodes: &'a Nodes<'id>, source: &'a str, arena: &'a str, id: u32) -> Option<(u32, usize, &'a str)> {
+        let node = nodes.get(widen(id))?;
+        let key = node.key.resolve(source, arena);
+        Some((*node.parent, key.len(), key))
+    }
+
+    pub(crate) fn sort_new_run(&mut self) -> Option<()> {
+        // A binary carry combines only the trailing runs. Each ID participates
+        // at most once per size, and document sibling order never changes.
+        let end = self.index.len();
+        let start = end & end.checked_sub(1)?;
+        let nodes = &self.nodes;
+        let source = self.text;
+        let arena = self.arena.as_str();
+        let run = self.index.as_mut_slice().get_mut(start..)?;
+        run.sort_unstable_by_key(|&id| Self::order(nodes, source, arena, id));
+        Some(())
+    }
+
+    /// Share the parser's duplicate index with readers and batches of edits.
     pub(crate) fn child(&self, parent: u32, key: &str) -> Option<u32> {
-        let mut at = self.nodes.first_children()[widen(parent)];
-        while at != NONE {
-            if self.text_of(self.nodes.keys()[widen(at)]) == key {
-                return Some(at);
+        let wanted = Some((parent, key.len(), key));
+        let ids = self.index.as_slice();
+        let mut end = ids.len();
+        while end != 0 {
+            let start = end & (end - 1);
+            let run = ids.get(start..end)?;
+            let slot = run.binary_search_by_key(&wanted, |&id| Self::order(&self.nodes, self.text, self.arena.as_str(), id));
+            if let Ok(i) = slot {
+                return run.get(i).copied();
             }
-            at = self.nodes.next_siblings()[widen(at)];
+            end = start;
         }
         None
     }
@@ -275,33 +401,50 @@ pub struct Item<'d, 't, 'id> {
 }
 
 impl<'d, 't, 'id> Item<'d, 't, 'id> {
-    fn i(&self) -> usize {
-        widen(self.id)
+    // Only the parser creates nodes. A published document always has row zero,
+    // and links only name rows already pushed. Keep the infallible view total
+    // with the representation of an empty document's root.
+    #[inline]
+    fn row(&self) -> NodeRef<'d> {
+        const EMPTY_ROOT: NodeRef<'static> = NodeRef {
+            kind: &Kind::Table,
+            origin: &Origin::Header,
+            parent: &NONE,
+            key: &Text::EMPTY,
+            key_span: &Span { start: 0, end: 0 },
+            span: &Span { start: 0, end: 0 },
+            payload: &0,
+            first_child: &NONE,
+            last_child: &NONE,
+            child_count: &0,
+            next_sibling: &NONE,
+        };
+        self.doc.nodes.get(widen(self.id)).unwrap_or(EMPTY_ROOT)
     }
 
     pub fn kind(&self) -> Kind {
-        self.doc.nodes.kinds()[self.i()]
+        *self.row().kind
     }
 
     pub fn origin(&self) -> Origin {
-        self.doc.nodes.origins()[self.i()]
+        *self.row().origin
     }
 
     /// The key it is under, decoded; empty for the root and an array's element.
     pub fn key(&self) -> &'d str {
-        self.doc.text_of(self.doc.nodes.keys()[self.i()])
+        self.doc.text_of(*self.row().key)
     }
 
     /// The byte range of its key as written (for a header, the header's last key); empty for
     /// the root and an array's element.
     pub fn key_span(&self) -> Range<usize> {
-        self.doc.nodes.key_spans()[self.i()].range()
+        self.row().key_span.range()
     }
 
     /// Its byte range: a value's text; a header table's `[a.b]` or `[[a.b]]`; an inline
     /// table's or an array's brackets and all; for a table named only by keys, its first key.
     pub fn span(&self) -> Range<usize> {
-        self.doc.nodes.spans()[self.i()].range()
+        self.row().span.range()
     }
 
     /// The 1-based line and column of its start.
@@ -310,24 +453,29 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     }
 
     pub(crate) fn payload(&self) -> u64 {
-        self.doc.nodes.payloads()[self.i()]
+        *self.row().payload
     }
 
     pub fn parent(&self) -> Option<Item<'d, 't, 'id>> {
-        let parent = self.doc.nodes.parents()[self.i()];
+        let parent = *self.row().parent;
         (parent != NONE).then_some(Item { doc: self.doc, id: parent })
     }
 
     pub fn as_str(&self) -> Option<&'d str> {
-        (self.kind() == Kind::String).then(|| {
-            let p = self.payload();
-            let text = Text { at: high(p), len: low(p), arena: true };
-            self.doc.text_of(text)
-        })
+        (self.kind() == Kind::String).then(|| self.string_payload())
+    }
+
+    pub(crate) fn string_payload(&self) -> &'d str {
+        let p = self.payload();
+        self.doc.text_of(Text { at: high(p), len: low(p), arena: true })
     }
 
     pub fn as_integer(&self) -> Option<i64> {
-        (self.kind() == Kind::Integer).then(|| self.payload().cast_signed())
+        (self.kind() == Kind::Integer).then(|| self.integer_payload())
+    }
+
+    pub(crate) fn integer_payload(&self) -> i64 {
+        i64::from_ne_bytes(self.payload().to_ne_bytes())
     }
 
     pub fn as_float(&self) -> Option<f64> {
@@ -342,9 +490,9 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
         match self.kind() {
             Kind::Datetime => match usize::try_from(self.payload()) {
                 Ok(index) => self.doc.datetimes.get(index),
-                Err(_) => unreachable!("a datetime's index fits"),
+                Err(_) => None,
             },
-            _ => None,
+            Kind::Table | Kind::Array | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
         }
     }
 
@@ -360,29 +508,33 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     pub fn get(&self, key: &str) -> Option<Item<'d, 't, 'id>> {
         match self.kind() {
             Kind::Table => self.doc.child(self.id, key).map(|id| Item { doc: self.doc, id }),
-            _ => None,
+            Kind::Datetime | Kind::Array | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
         }
     }
 
     /// A table's entries or an array's elements, in the order the text names them.
     pub fn children(&self) -> Children<'d, 't, 'id> {
-        Children { doc: self.doc, at: self.doc.nodes.first_children()[self.i()] }
+        Children { doc: self.doc, at: *self.row().first_child }
     }
 
     /// How many entries or elements.
     pub fn len(&self) -> usize {
-        self.children().count()
+        widen(*self.row().child_count)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.doc.nodes.first_children()[self.i()] == NONE
+        *self.row().first_child == NONE
     }
 
     /// The element `index` of an array.
     pub fn at(&self, index: usize) -> Option<Item<'d, 't, 'id>> {
         match self.kind() {
+            Kind::Array if index >= self.len() => None,
+            Kind::Array if index + 1 == self.len() => {
+                Some(Item { doc: self.doc, id: *self.row().last_child })
+            }
             Kind::Array => self.children().nth(index),
-            _ => None,
+            Kind::Datetime | Kind::Table | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
         }
     }
 }
@@ -416,7 +568,7 @@ impl<'d, 't, 'id> Iterator for Children<'d, 't, 'id> {
             return None;
         }
         let item = Item { doc: self.doc, id: self.at };
-        self.at = self.doc.nodes.next_siblings()[widen(self.at)];
+        self.at = *self.doc.nodes.next_siblings().get(widen(self.at))?;
         Some(item)
     }
 }
@@ -426,15 +578,9 @@ pub(crate) fn pack(at: u32, len: u32) -> u64 {
 }
 
 pub(crate) fn high(p: u64) -> u32 {
-    match u32::try_from(p >> 32) {
-        Ok(n) => n,
-        Err(_) => unreachable!("the high half of a word fits"),
-    }
+    (p >> 32).truncate_to::<u32>()
 }
 
 pub(crate) fn low(p: u64) -> u32 {
-    match u32::try_from(p & u64::from(u32::MAX)) {
-        Ok(n) => n,
-        Err(_) => unreachable!("the low half of a word fits"),
-    }
+    p.truncate_to::<u32>()
 }

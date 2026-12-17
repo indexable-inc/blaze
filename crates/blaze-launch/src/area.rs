@@ -12,7 +12,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec};
 
 use crate::{Error, Range};
 
@@ -26,7 +26,14 @@ pub struct Area<A: Allocator> {
     /// Where the next range goes. Everything below was handed out or skipped for alignment.
     end: u64,
     /// By page number, for each page below `end`: how many ranges not yet freed overlap it.
-    live: Vec<u32, A>,
+    live: Vec<u32>,
+    alloc: Erased<A>,
+}
+
+impl<A: Allocator> Drop for Area<A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() { self.live.clear_and_free(); }
+    }
 }
 
 impl<A: Allocator> Area<A> {
@@ -41,7 +48,15 @@ impl<A: Allocator> Area<A> {
                 value: limit,
             });
         }
-        Ok(Area { limit, page, end: 0, live: Vec::new_in(alloc) })
+        // Ranges are nonempty and disjoint, so at most one per byte can overlap a page.
+        if page > u64::from(u32::MAX) {
+            return Err(Error::Config { what: "the page's live count can exceed 32 bits", value: page });
+        }
+        let pages = limit / page;
+        if !usize::try_from(pages).is_ok_and(|n| core::alloc::Layout::array::<u32>(n).is_ok()) {
+            return Err(Error::Config { what: "the page counts exceed address space", value: pages });
+        }
+        Ok(Area { limit, page, end: 0, live: Vec::new(), alloc: Erased::new(alloc) })
     }
 
     /// Where the next range would begin.
@@ -58,9 +73,34 @@ impl<A: Allocator> Area<A> {
     /// would end: `None` when the area has no room for it. Changes nothing, so a caller that
     /// must place several ranges or none asks for each in turn first.
     pub fn plan(&self, end: u64, len: u64, align: u64) -> Option<(u64, u64)> {
+        if len == 0 || !align.is_power_of_two() || align > self.page {
+            return None;
+        }
         let at = end.checked_add(align - 1)? & !(align - 1);
         let after = at.checked_add(len)?;
         (after <= self.limit).then_some((at, after))
+    }
+
+    /// Reserve counts up to a planned end before any range of an edit is handed out.
+    pub(crate) fn reserve_counts(&mut self, end: u64) -> Result<usize, Error> {
+        if end < self.end || end > self.limit {
+            return Err(Error::Config { what: "page counts requested outside the remaining area", value: end });
+        }
+        let pages = end / self.page + u64::from(end % self.page != 0);
+        let Ok(count) = usize::try_from(pages) else {
+            return Err(Error::Config { what: "page count exceeds address space", value: pages });
+        };
+        let additional = count.checked_sub(self.live.len()).ok_or(Error::Config {
+            what: "page count would shrink", value: pages,
+        })?;
+        with alloc = self.alloc.handle() { self.live.try_reserve(additional) }.map_err(|cause| Error::Config {
+            what: match cause {
+                blaze_own::AllocFailure::CapacityOverflow { .. } => "page count capacity overflow",
+                blaze_own::AllocFailure::Refused { .. } => "allocator refused the page counts",
+            },
+            value: pages,
+        })?;
+        Ok(count)
     }
 
     /// Hands out the next `len` bytes aligned to `align` (a power of two; `len` is not zero:
@@ -69,12 +109,17 @@ impl<A: Allocator> Area<A> {
         let Some((at, after)) = self.plan(self.end, len, align) else {
             return Err(Error::Full { need: len, room: self.room() });
         };
-        let last = (after - 1) / self.page;
-        while (self.live.len() as u64) <= last {
-            self.live.push(0);
+        let pages = self.reserve_counts(after)?;
+        with alloc = self.alloc.handle() {
+            self.live.resize(pages, 0);
         }
-        for page in at / self.page..=last {
-            self.live[page as usize] += 1;
+        let Ok(first) = usize::try_from(at / self.page) else {
+            return Err(Error::Config { what: "page index exceeds address space", value: at });
+        };
+        let counts = self.live.get_mut(first..pages)
+            .ok_or(Error::Config { what: "missing page counts for range", value: at })?;
+        for count in counts {
+            *count += 1;
         }
         self.end = after;
         Ok(Range { at, len })
@@ -86,12 +131,22 @@ impl<A: Allocator> Area<A> {
     /// OS. A page the end is still in is not named; it is when a later range in it is freed
     /// (a page the end then leaves through alignment alone, with no later range in it, stays
     /// committed: one page, and only when the end was within an alignment of the page's end).
+    /// Empty or out-of-bounds ranges and ranges touching an empty page leave all counts intact.
     pub fn free(&mut self, range: Range, mut gone: impl FnMut(Range)) {
+        let Some(end) = range.at.checked_add(range.len) else { return };
+        if range.len == 0 || end > self.end {
+            return;
+        }
         let first = range.at / self.page;
-        let last = (range.end() - 1) / self.page;
+        let last = (end - 1) / self.page;
+        // The reservation fits usize by construction. Check every page before freeing any.
+        let (Ok(lo), Ok(hi)) = (usize::try_from(first), usize::try_from(last)) else { return };
+        let Some(counts) = self.live.get_mut(lo..=hi) else { return };
+        if counts.contains(&0) {
+            return;
+        }
         let mut run: Option<u64> = None;
-        for page in first..=last {
-            let count = &mut self.live[page as usize];
+        for (page, count) in (first..=last).zip(counts.iter_mut()) {
             *count -= 1;
             let empty = *count == 0 && (page + 1) * self.page <= self.end;
             match (empty, run) {
@@ -100,7 +155,7 @@ impl<A: Allocator> Area<A> {
                     gone(Range { at: from * self.page, len: (page - from) * self.page });
                     run = None;
                 }
-                _ => {}
+                (true, Some(_)) | (false, None) => {}
             }
         }
         if let Some(from) = run {

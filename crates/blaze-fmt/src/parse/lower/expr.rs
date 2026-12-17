@@ -4,16 +4,35 @@
 //! operand's first outer attribute (`mk_expr_sp`).
 
 use syntax::view::{self as ra, AstNode, HasArgList as _, HasGenericArgs as _, HasLoopBody as _};
-use syntax::{NodeOrToken, SyntaxKind, T};
+use syntax::{NodeOrToken, SyntaxKind};
 
 use super::Lower;
 use crate::ast::token::Delimiter;
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
-use crate::span::{Ident, Span, Spanned, sym};
+use crate::span::{BytePos, Ident, Span, Spanned, sym};
 
 impl Lower<'_> {
     pub(crate) fn expr(&self, e: ra::Expr<'_>) -> Box<ast::Expr> {
-        self.expr_with(e, ThinVec::new())
+        self.expr_with(e, ThinVec::new(), None)
+    }
+
+    fn call_arg(&self, arg: ra::CallArg<'_>) -> Box<ast::Expr> {
+        match arg {
+            ra::CallArg::Positional(expr) => self.expr(expr),
+            ra::CallArg::Named(field) => {
+                let (Some(name), Some(expr)) = (field.name_ref(), field.expr()) else {
+                    return self.expr_err(self.nsp(field.syntax()));
+                };
+                let mut value = self.expr(expr);
+                // Field attributes precede the label, even for binary values
+                // whose own attributes may belong to their left operand.
+                let mut attrs = self.outer_attrs(field.syntax());
+                attrs.extend(value.attrs);
+                value.attrs = attrs;
+                value.label = Some(self.name_ref(name));
+                value
+            }
+        }
     }
 
     /// `form` at `span`, which the formatter cannot format yet: refused, an error expression.
@@ -46,6 +65,7 @@ impl Lower<'_> {
         attrs: ast::AttrVec,
     ) -> Box<ast::Expr> {
         Box::new(ast::Expr {
+            label: None,
             id: DUMMY_NODE_ID,
             kind,
             span,
@@ -56,30 +76,37 @@ impl Lower<'_> {
 
     fn opt_expr(&self, e: Option<ra::Expr<'_>>, span: Span) -> Box<ast::Expr> {
         match e {
-            Some(e) => self.expr(e),
+            Some(e) => self.expr_with(e, ThinVec::new(), Some(span.lo())),
             None => self.expr_err(span),
         }
     }
 
     /// `inherited` are outer attributes rustc gives this expression although rust-analyzer
     /// hangs them on an enclosing binary expression.
-    fn expr_with(&self, e: ra::Expr<'_>, inherited: ast::AttrVec) -> Box<ast::Expr> {
+    fn expr_with(
+        &self,
+        e: ra::Expr<'_>,
+        inherited: ast::AttrVec,
+        parent_lo: Option<BytePos>,
+    ) -> Box<ast::Expr> {
         let mut attrs = inherited;
         let own = self.outer_attrs(e.syntax());
-        let span = self.nsp(e.syntax());
-        let binary_like = match e {
-            ra::Expr::BinExpr(_) | ra::Expr::CastExpr(_) => true,
-            ra::Expr::RangeExpr(r) => {
-                use syntax::view::RangeItem as _;
-                r.start().is_some()
+        // Only the leading operand can contain the parent's first non-attribute
+        // token. Reuse it down a pipe or postfix chain instead of walking the
+        // whole left spine again at every link.
+        let node = e.syntax();
+        let span = match parent_lo {
+            Some(lo) if {
+                let range = self.sp(node.text_range());
+                range.lo() <= lo && lo < range.hi()
+            } => {
+                let Some(last) = super::last_token(node) else {
+                    return self.expr_err(self.sp(node.text_range()));
+                };
+                self.tsp(last).with_lo(lo)
             }
-            _ => false,
+            Some(_) | None => self.nsp(node),
         };
-        if binary_like {
-            let mut pass = attrs;
-            pass.extend(own);
-            return self.binary_like(e, pass, span);
-        }
         attrs.extend(own);
         let kind = match e {
             ra::Expr::ArrayExpr(a) => match a.kind() {
@@ -123,7 +150,7 @@ impl Lower<'_> {
             ra::Expr::CallExpr(c) => {
                 let args = c
                     .arg_list()
-                    .map(|l| l.args().map(|a| self.expr(a)).collect())
+                    .map(|l| l.call_args().map(|arg| self.call_arg(arg)).collect())
                     .unwrap_or_default();
                 ast::ExprKind::Call(self.opt_expr(c.expr(), span), args)
             }
@@ -177,9 +204,16 @@ impl Lower<'_> {
             }
             ra::Expr::IfExpr(i) => self.if_kind(i, span),
             ra::Expr::IndexExpr(i) => {
+                // The syntax tree also uses INDEX_EXPR for compute binders and tensor
+                // accesses. The AST can only represent one index expression.
+                if i.syntax().child_token(SyntaxKind::COLON).is_some()
+                    || i.syntax().child_token(SyntaxKind::COMMA).is_some()
+                {
+                    self.unsupported(span, "a compute binder or multi-index access");
+                }
                 let delim = match (i.l_brack_token(), i.r_brack_token()) {
                     (Some(l), Some(r)) => self.tsp(l).to(self.tsp(r)),
-                    _ => return self.expr_err(span),
+                    (None, _) | (Some(_), None) => return self.expr_err(span),
                 };
                 ast::ExprKind::Index(
                     self.opt_expr(i.base(), span),
@@ -225,7 +259,18 @@ impl Lower<'_> {
                         arms.push(self.arm(arm));
                     }
                 }
-                ast::ExprKind::Match(scrutinee, arms, ast::MatchKind::Prefix)
+                let Some(token) = m.match_token() else {
+                    return self.expr_err(span);
+                };
+                let keyword = self.tsp(token);
+                let kind = if let Some(dot) = m.dot_token() {
+                    ast::MatchKind::Postfix { op: self.tsp(dot), keyword }
+                } else if let Some(pipe) = m.pipe_gt_token() {
+                    ast::MatchKind::Pipe { op: self.tsp(pipe), keyword }
+                } else {
+                    ast::MatchKind::Prefix
+                };
+                ast::ExprKind::Match(scrutinee, arms, kind)
             }
             ra::Expr::MethodCallExpr(m) => {
                 let ident = match m.name_ref() {
@@ -241,7 +286,7 @@ impl Lower<'_> {
                 let receiver = self.opt_expr(m.receiver(), span);
                 let list = m.arg_list();
                 let call_args = list
-                    .map(|l| l.args().map(|a| self.expr(a)).collect())
+                    .map(|l| l.call_args().map(|arg| self.call_arg(arg)).collect())
                     .unwrap_or_default();
                 let hi = list.map(|l| self.nsp(l.syntax())).unwrap_or(span);
                 ast::ExprKind::MethodCall(Box::new(ast::MethodCall {
@@ -268,15 +313,84 @@ impl Lower<'_> {
                 };
                 ast::ExprKind::Unary(op, self.opt_expr(p.expr(), span))
             }
+            ra::Expr::BinExpr(b) => {
+                let (Some(left), Some((token, op))) = (b.lhs(), b.op_details()) else {
+                    return self.expr_err(span);
+                };
+                if matches!(op, ra::BinaryOp::CmpOp(_)) {
+                    let is_comparison = |e| {
+                        matches!(e, ra::Expr::BinExpr(inner)
+                            if matches!(inner.op_kind(), Some(ra::BinaryOp::CmpOp(_))))
+                    };
+                    if is_comparison(left) || b.rhs().is_some_and(is_comparison) {
+                        self.rustc_rejects(span, "comparison operators cannot be chained");
+                    }
+                }
+                let (lhs, lo) = self.binary_lhs(left, attrs, span.lo());
+                let rhs = self.opt_expr(b.rhs(), span);
+                let op_span = self.tsp(token);
+                let full = lo.to(op_span).to(rhs.span);
+                let kind = match op {
+                    ra::BinaryOp::Assignment { op: None } => ast::ExprKind::Assign(lhs, rhs, op_span),
+                    ra::BinaryOp::Assignment { op: Some(a) } => ast::ExprKind::AssignOp(
+                        Spanned { node: assign_op(a), span: op_span }, lhs, rhs,
+                    ),
+                    ra::BinaryOp::ArithOp(_) | ra::BinaryOp::CmpOp(_)
+                    | ra::BinaryOp::LogicOp(_) | ra::BinaryOp::Pipe => {
+                        let Some(node) = bin_op(op) else {
+                            return self.expr_err(span);
+                        };
+                        ast::ExprKind::Binary(Spanned { node, span: op_span }, lhs, rhs)
+                    }
+                    ra::BinaryOp::Coalesce => return self.expr_err(span),
+                };
+                return self.mk_expr(full, kind, ThinVec::new());
+            }
+            ra::Expr::CastExpr(c) => {
+                let (Some(left), Some(token)) = (c.expr(), c.as_token()) else {
+                    return self.expr_err(span);
+                };
+                let (lhs, lo) = self.binary_lhs(left, attrs, span.lo());
+                let ty = self.opt_ty(c.ty(), span);
+                let full = lo.to(self.tsp(token)).to(ty.span);
+                return self.mk_expr(full, ast::ExprKind::Cast(lhs, ty), ThinVec::new());
+            }
             ra::Expr::RangeExpr(r) => {
                 use syntax::view::RangeItem as _;
-                let limits = self.range_limits(r.syntax());
+                let Some(token) = range_op(r.syntax()) else {
+                    return self.expr_err(span);
+                };
+                let limits = if token.kind() == SyntaxKind::DOT2EQ {
+                    ast::RangeLimits::Closed
+                } else {
+                    ast::RangeLimits::HalfOpen
+                };
+                if let Some(left) = r.start() {
+                    // rustc permits `a .. ..b` but rejects chained ranges.
+                    if matches!(left, ra::Expr::RangeExpr(_))
+                        || matches!(r.end(), Some(ra::Expr::RangeExpr(e)) if e.start().is_some())
+                    {
+                        self.rustc_rejects(span, "ranges cannot be chained");
+                    }
+                    let (lhs, lo) = self.binary_lhs(left, attrs, span.lo());
+                    let end = r.end().map(|e| self.expr(e));
+                    let op_span = self.tsp(token);
+                    let hi = end.as_ref().map_or(op_span, |e| e.span);
+                    let kind = ast::ExprKind::Range(Some(lhs), end, limits);
+                    return self.mk_expr(lo.to(op_span).to(hi), kind, ThinVec::new());
+                }
                 ast::ExprKind::Range(None, r.end().map(|e| self.expr(e)), limits)
             }
             ra::Expr::RecordExpr(r) => self.struct_expr(r, span),
             ra::Expr::RefExpr(r) => {
+                if let Some(t) = r.syntax().child_token(SyntaxKind::OUT_KW) {
+                    self.unsupported(self.tsp(t), "an `&out` borrow");
+                }
                 let mutbl = super::mutability(r.mut_token());
                 let kind = if r.raw_token().is_some() {
+                    if r.mut_token().is_none() && r.const_token().is_none() {
+                        self.rustc_rejects(span, "expected `mut` or `const` after `&raw`");
+                    }
                     ast::BorrowKind::Raw
                 } else {
                     ast::BorrowKind::Ref
@@ -321,9 +435,7 @@ impl Lower<'_> {
             | ra::Expr::CfgPredExpr(_)
             | ra::Expr::FormatArgsExpr(_)
             | ra::Expr::IncludeBytesExpr(_)
-            | ra::Expr::OffsetOfExpr(_)
-            | ra::Expr::BinExpr(_)
-            | ra::Expr::CastExpr(_) => {
+            | ra::Expr::OffsetOfExpr(_) => {
                 self.unsupported(span, "a builtin expression");
                 ast::ExprKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed())
             }
@@ -333,110 +445,19 @@ impl Lower<'_> {
 
     /// `a op b`, `a = b`, `a op= b`, `a as T`, `a..b`: the attributes rust-analyzer puts on the
     /// whole expression belong to the left operand, and the span starts at the first of them.
-    fn binary_like(&self, e: ra::Expr<'_>, attrs: ast::AttrVec, span: Span) -> Box<ast::Expr> {
-        let (lhs_node, op_tok) = match e {
-            ra::Expr::BinExpr(b) => (b.lhs(), b.op_token()),
-            ra::Expr::CastExpr(c) => (c.expr(), c.as_token()),
-            ra::Expr::RangeExpr(r) => {
-                use syntax::view::RangeItem as _;
-                (r.start(), range_op(r.syntax()))
-            }
-            _ => (None, None),
-        };
-        let (Some(lhs_node), Some(op_tok)) = (lhs_node, op_tok) else {
-            return self.expr_err(span);
-        };
-        self.check_non_associative(e, span);
-        let lhs = self.expr_with(lhs_node, attrs);
-        let lhs_lo = lhs
+    fn binary_lhs(
+        &self,
+        left: ra::Expr<'_>,
+        attrs: ast::AttrVec,
+        parent_lo: BytePos,
+    ) -> (Box<ast::Expr>, Span) {
+        let lhs = self.expr_with(left, attrs, Some(parent_lo));
+        let lo = lhs
             .attrs
             .iter()
             .find(|a| a.style == ast::AttrStyle::Outer)
             .map_or(lhs.span, |a| a.span);
-        let op_span = self.tsp(op_tok);
-        let (kind, hi) = match e {
-            ra::Expr::BinExpr(b) => {
-                let rhs = self.opt_expr(b.rhs(), span);
-                let hi = rhs.span;
-                let kind = match op_tok.kind() {
-                    T![=] => ast::ExprKind::Assign(lhs, rhs, op_span),
-                    k => match assign_op(k) {
-                        Some(op) => ast::ExprKind::AssignOp(
-                            Spanned {
-                                node: op,
-                                span: op_span,
-                            },
-                            lhs,
-                            rhs,
-                        ),
-                        None => match bin_op(k) {
-                            Some(op) => ast::ExprKind::Binary(
-                                Spanned {
-                                    node: op,
-                                    span: op_span,
-                                },
-                                lhs,
-                                rhs,
-                            ),
-                            None => return self.expr_err(span),
-                        },
-                    },
-                };
-                (kind, hi)
-            }
-            ra::Expr::CastExpr(c) => {
-                let ty = self.opt_ty(c.ty(), span);
-                let hi = ty.span;
-                (ast::ExprKind::Cast(lhs, ty), hi)
-            }
-            ra::Expr::RangeExpr(r) => {
-                use syntax::view::RangeItem as _;
-                let end = r.end().map(|e| self.expr(e));
-                let hi = end.as_ref().map_or(op_span, |e| e.span);
-                (
-                    ast::ExprKind::Range(Some(lhs), end, self.range_limits(r.syntax())),
-                    hi,
-                )
-            }
-            _ => return self.expr_err(span),
-        };
-        self.mk_expr(lhs_lo.to(op_span).to(hi), kind, ThinVec::new())
-    }
-
-    /// Ranges and comparisons do not chain in rustc's grammar: `a..b..c` and `a < b < c` are
-    /// errors there (and make rustfmt try a macro argument as a type or pattern instead), where
-    /// rust-analyzer nests them.
-    fn check_non_associative(&self, e: ra::Expr<'_>, span: Span) {
-        use syntax::view::RangeItem as _;
-        let is_comparison = |e: &ra::Expr<'_>| match e {
-            ra::Expr::BinExpr(b) => matches!(b.op_kind(), Some(ra::BinaryOp::CmpOp(_))),
-            _ => false,
-        };
-        match e {
-            // The right operand may be a range of its own only when it has no start: rustc
-            // reads `a .. ..b` as `a..(..b)`.
-            ra::Expr::RangeExpr(r) => {
-                let start_is_range = matches!(r.start(), Some(ra::Expr::RangeExpr(_)));
-                let end_is_range =
-                    matches!(r.end(), Some(ra::Expr::RangeExpr(e)) if e.start().is_some());
-                if start_is_range || end_is_range {
-                    self.rustc_rejects(span, "ranges cannot be chained");
-                }
-            }
-            ra::Expr::BinExpr(b) if is_comparison(&e) => {
-                if [b.lhs(), b.rhs()].iter().flatten().any(is_comparison) {
-                    self.rustc_rejects(span, "comparison operators cannot be chained");
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn range_limits(&self, node: ra::Node<'_>) -> ast::RangeLimits {
-        match range_op(node).map(|t| t.kind()) {
-            Some(T![..=]) => ast::RangeLimits::Closed,
-            _ => ast::RangeLimits::HalfOpen,
-        }
+        (lhs, lo)
     }
 
     fn label(&self, label: Option<ra::Label<'_>>) -> Option<ast::Label> {
@@ -460,16 +481,32 @@ impl Lower<'_> {
 
     // ---- if, match ----
 
+    // Bare branch blocks have no attribute slot, and the single-line if/else
+    // rewriter reads both branches as bare blocks.
+    fn check_branch_attrs(&self, b: ra::BlockExpr<'_>) {
+        if let Some(list) = b.stmt_list() {
+            if let Some(attr) = list.syntax().children().find(|n| super::is_attr_node(n.kind())) {
+                self.unsupported(self.sp(attr.text_range()), "an inner attribute on a branch");
+            }
+        }
+    }
+
     /// rustc's `parse_expr_if`: an `else if` is an `if` expression spanning from its own `if`,
     /// and an `else { .. }` a block expression spanning its braces.
     fn if_kind(&self, i: ra::IfExpr<'_>, span: Span) -> ast::ExprKind {
         let cond = self.opt_expr(i.condition(), span);
         let then = match i.then_branch() {
-            Some(b) => self.block_expr_inner(b),
+            Some(b) => {
+                self.check_branch_attrs(b);
+                self.block_expr_inner(b)
+            }
             None => return self.expr_err(span).kind,
         };
         let els = i.else_branch().map(|e| match e {
-            ra::ElseBranch::Block(b) => self.block_expr(b, ThinVec::new()),
+            ra::ElseBranch::Block(b) => {
+                self.check_branch_attrs(b);
+                self.block_expr(b, ThinVec::new())
+            }
             ra::ElseBranch::IfExpr(i) => {
                 let span = self.nsp(i.syntax());
                 let kind = self.if_kind(i, span);
@@ -535,6 +572,19 @@ impl Lower<'_> {
                 fields.push(self.expr_field(f));
             }
             if let Some(dots) = list.dotdot_token() {
+                // A struct update has a single, unannotated, trailing base.
+                // The grammar also accepts attributed spreads and, for records,
+                // comma-separated spreads interleaved with ordinary fields.
+                let node = list.syntax();
+                if let Some(attr) = node.children().find(|n| super::is_attr_node(n.kind())) {
+                    self.unsupported(self.sp(attr.text_range()), "an attributed spread");
+                }
+                let mut tokens = node.children_with_tokens().filter_map(NodeOrToken::into_token);
+                if let Some(comma) = tokens.find(|t| {
+                    t.kind() == SyntaxKind::COMMA && t.text_range().start() > dots.text_range().start()
+                }) {
+                    self.unsupported(self.tsp(comma), "a comma after a struct update");
+                }
                 rest = match list.spread() {
                     Some(base) => ast::StructRest::Base(self.expr(base)),
                     None => ast::StructRest::Rest(self.tsp(dots)),
@@ -553,17 +603,20 @@ impl Lower<'_> {
         let attrs = self.outer_attrs(f.syntax());
         let span = self.nsp(f.syntax());
         let expr = self.opt_expr(f.expr(), span);
-        let (ident, is_shorthand) = match f.name_ref() {
-            Some(n) if f.colon_token().is_some() => (self.name_ref(n), false),
-            _ => match &expr.kind {
-                ast::ExprKind::Path(None, path) if path.segments.len() == 1 => {
-                    (path.segments[0].ident, true)
+        let (ident, is_shorthand) = if let (Some(n), Some(_)) = (f.name_ref(), f.colon_token()) {
+            (self.name_ref(n), false)
+        } else {
+            let mut ident = None;
+            if let ast::ExprKind::Path(None, path) = &expr.kind {
+                if let [segment] = path.segments.as_slice() {
+                    ident = Some(segment.ident);
                 }
-                _ => {
-                    self.unsupported(span, "a struct literal field rustc would reject");
-                    (Ident::new(sym::empty, span), true)
-                }
-            },
+            }
+            let name = ident.unwrap_or_else(|| {
+                self.unsupported(span, "a struct literal field rustc would reject");
+                Ident::new(sym::empty, span)
+            });
+            (name, true)
         };
         ast::ExprField {
             attrs,
@@ -617,7 +670,7 @@ impl Lower<'_> {
             Some(t) => ast::CaptureBy::Value {
                 move_kw: self.tsp(t),
             },
-            None => match c.syntax().child_token(T![use]) {
+            None => match c.syntax().child_token(SyntaxKind::USE_KW) {
                 Some(t) => ast::CaptureBy::Use {
                     use_kw: self.tsp(t),
                 },
@@ -630,10 +683,8 @@ impl Lower<'_> {
         let fn_arg_span = self.nsp(params.syntax());
         let inputs = params.params().map(|p| self.closure_param(p)).collect();
         let output = self.ret_ty(c.ret_type(), fn_arg_span);
-        let decl_hi = match &output {
-            ast::FnRetTy::Ty(ty) => ty.span,
-            ast::FnRetTy::Default(_) => fn_arg_span,
-        };
+        let effects = c.effect_row().map(|row| self.effect_row(row));
+        let decl_hi = effects.as_ref().map_or(output.span(), |row| row.span);
         let body = self.opt_expr(c.body(), span);
         let closure_span = lo.to(body.span);
         let closure = ast::Closure {
@@ -642,7 +693,7 @@ impl Lower<'_> {
             constness,
             coroutine_marker,
             movability,
-            fn_decl: Box::new(ast::FnDecl { inputs, output }),
+            fn_decl: Box::new(ast::FnDecl { inputs, output, effects }),
             body,
             fn_decl_span: lo.to(decl_hi),
             fn_arg_span,
@@ -692,7 +743,7 @@ impl Lower<'_> {
             let kind = match (b.async_token(), b.gen_token()) {
                 (Some(_), Some(_)) => ast::CoroutineKind::AsyncGen,
                 (Some(_), None) => ast::CoroutineKind::Async,
-                _ => ast::CoroutineKind::Gen,
+                (None, Some(_)) | (None, None) => ast::CoroutineKind::Gen,
             };
             let capture = match b.move_token() {
                 Some(m) => ast::CaptureBy::Value {
@@ -706,7 +757,7 @@ impl Lower<'_> {
             ) {
                 (Some(first), Some(last)) => self.tsp(first).to(self.tsp(last)),
                 (Some(first), None) => self.tsp(first),
-                _ => span,
+                (None, _) => span,
             };
             ast::ExprKind::Gen(
                 capture,
@@ -791,7 +842,7 @@ impl Lower<'_> {
         let tail = list.tail_expr();
         for child in list.syntax().children_with_tokens() {
             match child {
-                NodeOrToken::Token(t) if t.kind() == T![;] => stmts.push(ast::Stmt {
+                NodeOrToken::Token(t) if t.kind() == SyntaxKind::SEMICOLON => stmts.push(ast::Stmt {
                     id: DUMMY_NODE_ID,
                     kind: ast::StmtKind::Empty,
                     span: self.tsp(t),
@@ -802,10 +853,14 @@ impl Lower<'_> {
                         if let Some(s) = self.stmt(stmt) {
                             stmts.push(s);
                         }
-                    } else if let Some(e) = ra::Expr::cast(n)
-                        && tail.is_some_and(|t| t.syntax() == n)
-                    {
-                        stmts.push(self.expr_stmt(e, None));
+                    } else if let Some(e) = ra::Expr::cast(n) {
+                        if tail.is_some_and(|t| t.syntax() == n) {
+                            stmts.push(self.expr_stmt(e, None));
+                        } else {
+                            self.unsupported(self.nsp(n), "a non-final expression without a statement");
+                        }
+                    } else if !super::is_attr_node(n.kind()) {
+                        self.unsupported(self.nsp(n), "an unrecognized block statement");
                     }
                 }
             }
@@ -817,7 +872,10 @@ impl Lower<'_> {
         match stmt {
             ra::Stmt::LetStmt(l) => Some(self.let_stmt(l)),
             ra::Stmt::ExprStmt(s) => {
-                let e = s.expr()?;
+                let Some(e) = s.expr() else {
+                    self.unsupported(self.nsp(s.syntax()), "a statement without an expression");
+                    return None;
+                };
                 Some(self.expr_stmt(e, s.semicolon_token()))
             }
             ra::Stmt::Item(item) => {
@@ -837,13 +895,12 @@ impl Lower<'_> {
     }
 
     fn expr_stmt(&self, e: ra::Expr<'_>, semi: Option<ra::Token<'_>>) -> ast::Stmt {
-        if let ra::Expr::MacroExpr(m) = e
-            && let Some(mc) = m.macro_call()
-        {
-            let attrs = self.outer_attrs(e.syntax());
-            let brace = mc.token_tree().and_then(|tt| tt.l_curly_token()).is_some();
-            if brace || semi.is_some() {
-                return self.mac_stmt(mc, attrs, semi);
+        if let ra::Expr::MacroExpr(m) = e {
+            if let Some(mc) = m.macro_call() {
+                let brace = mc.token_tree().and_then(|tt| tt.l_curly_token()).is_some();
+                if brace || semi.is_some() {
+                    return self.mac_stmt(mc, self.outer_attrs(e.syntax()), semi);
+                }
             }
         }
         let expr = self.expr(e);
@@ -915,12 +972,19 @@ impl Lower<'_> {
         let colon_sp = l.colon_token().map(|t| self.tsp(t));
         let ty = l.ty().map(|t| self.ty(t));
         let kind = match (l.initializer(), l.let_else()) {
-            (None, _) => ast::LocalKind::Decl,
+            (None, Some(_)) => {
+                self.rustc_rejects(span, "a `let .. else` without an initializer");
+                ast::LocalKind::Decl
+            }
+            (None, None) => ast::LocalKind::Decl,
             (Some(init), None) => ast::LocalKind::Init(self.expr(init)),
             (Some(init), Some(els)) => {
                 let init = self.expr(init);
                 match els.block_expr() {
-                    Some(b) => ast::LocalKind::InitElse(init, self.block_expr_inner(b)),
+                    Some(b) => {
+                        self.check_branch_attrs(b);
+                        ast::LocalKind::InitElse(init, self.block_expr_inner(b))
+                    }
                     None => {
                         self.unsupported(span, "a `let .. else` without a block");
                         ast::LocalKind::Init(init)
@@ -953,47 +1017,55 @@ impl Lower<'_> {
 pub(super) fn range_op(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
     node.children_with_tokens()
         .filter_map(NodeOrToken::into_token)
-        .find(|t| matches!(t.kind(), T![..] | T![..=] | T![...]))
+        .find(|t| matches!(t.kind(), SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3))
 }
 
-fn bin_op(kind: SyntaxKind) -> Option<ast::BinOpKind> {
-    use ast::BinOpKind::*;
-    Some(match kind {
-        T![+] => Add,
-        T![-] => Sub,
-        T![*] => Mul,
-        T![/] => Div,
-        T![%] => Rem,
-        T![&&] => And,
-        T![||] => Or,
-        T![^] => BitXor,
-        T![&] => BitAnd,
-        T![|] => BitOr,
-        T![<<] => Shl,
-        T![>>] => Shr,
-        T![==] => Eq,
-        T![<] => Lt,
-        T![<=] => Le,
-        T![!=] => Ne,
-        T![>=] => Ge,
-        T![>] => Gt,
-        _ => return None,
+fn bin_op(op: ra::BinaryOp) -> Option<ast::BinOpKind> {
+    use ast::BinOpKind::{
+        Add, And, BitAnd, BitOr, BitXor, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Or, Pipe, Rem, Shl,
+        Shr, Sub,
+    };
+    use ra::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering};
+    Some(match op {
+        BinaryOp::ArithOp(ArithOp::Add) => Add,
+        BinaryOp::ArithOp(ArithOp::Sub) => Sub,
+        BinaryOp::ArithOp(ArithOp::Mul) => Mul,
+        BinaryOp::ArithOp(ArithOp::Div) => Div,
+        BinaryOp::ArithOp(ArithOp::Rem) => Rem,
+        BinaryOp::LogicOp(LogicOp::And) => And,
+        BinaryOp::LogicOp(LogicOp::Or) => Or,
+        BinaryOp::ArithOp(ArithOp::BitXor) => BitXor,
+        BinaryOp::ArithOp(ArithOp::BitAnd) => BitAnd,
+        BinaryOp::ArithOp(ArithOp::BitOr) => BitOr,
+        BinaryOp::ArithOp(ArithOp::Shl) => Shl,
+        BinaryOp::ArithOp(ArithOp::Shr) => Shr,
+        BinaryOp::CmpOp(CmpOp::Eq { negated: false }) => Eq,
+        BinaryOp::CmpOp(CmpOp::Eq { negated: true }) => Ne,
+        BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less, strict: true }) => Lt,
+        BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less, strict: false }) => Le,
+        BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: true }) => Gt,
+        BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: false }) => Ge,
+        BinaryOp::Pipe => Pipe,
+        BinaryOp::Assignment { .. } | BinaryOp::Coalesce => return None,
     })
 }
 
-fn assign_op(kind: SyntaxKind) -> Option<ast::AssignOpKind> {
-    use ast::AssignOpKind::*;
-    Some(match kind {
-        T![+=] => AddAssign,
-        T![-=] => SubAssign,
-        T![*=] => MulAssign,
-        T![/=] => DivAssign,
-        T![%=] => RemAssign,
-        T![^=] => BitXorAssign,
-        T![&=] => BitAndAssign,
-        T![|=] => BitOrAssign,
-        T![<<=] => ShlAssign,
-        T![>>=] => ShrAssign,
-        _ => return None,
-    })
+fn assign_op(op: ra::ArithOp) -> ast::AssignOpKind {
+    use ast::AssignOpKind::{
+        AddAssign, BitAndAssign, BitOrAssign, BitXorAssign, DivAssign, MulAssign, RemAssign,
+        ShlAssign, ShrAssign, SubAssign,
+    };
+    use ra::ArithOp;
+    match op {
+        ArithOp::Add => AddAssign,
+        ArithOp::Sub => SubAssign,
+        ArithOp::Mul => MulAssign,
+        ArithOp::Div => DivAssign,
+        ArithOp::Rem => RemAssign,
+        ArithOp::BitXor => BitXorAssign,
+        ArithOp::BitAnd => BitAndAssign,
+        ArithOp::BitOr => BitOrAssign,
+        ArithOp::Shl => ShlAssign,
+        ArithOp::Shr => ShrAssign,
+    }
 }

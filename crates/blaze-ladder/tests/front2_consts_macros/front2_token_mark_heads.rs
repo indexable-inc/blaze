@@ -23,6 +23,7 @@
 //! test token_mark_heads ... ok
 //! ```
 
+use crate::test_assert::Must;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::crates::{Toolchain, syntax_of};
 use blaze_ladder::front2::Front2;
@@ -135,7 +136,7 @@ fn token_mark_heads() {
     ];
     let names = resolve_crates(&crates, Sysroot::default(), &Files, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: ROOT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
     let mut failed: Vec<String> = Vec::new();
@@ -172,7 +173,7 @@ fn token_mark_heads() {
         match (res, must_make, misses.is_empty()) {
             (Ok(()), true, true) => said.push(format!("{name}: made")),
             (Ok(()), true, false) => failed.push(format!("{name}: head had unresolved type misses: {misses:?}")),
-            (Err(HeadError::Item(_, Why::Resolve(..))), false, _) => said.push(format!("{name}: Resolve (the control)")),
+            (Err(HeadError::Item(_, why)), false, _) if matches!(*why, Why::Resolve(..)) => said.push(format!("{name}: Resolve (the control)")),
             (Ok(()), false, false) => said.push(format!("{name}: type miss (the control)")),
             (Ok(()), false, true) => failed.push(format!("{name}: THE CONTROL's head was made cleanly: a `macro_rules!` item's `Hidden` was found at the macro's module")),
             (Err(e), true, _) => failed.push(format!("{name}: no head: {e:?}")),
@@ -266,7 +267,7 @@ dep::define_plain_crate!(PlainId);
             let refused = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused };
             let text = match (call.kind, def.proc_name()) {
                 (ProcKind::Derive, Some("Show" | "Tag")) => "",
-                _ => return Err(refused),
+                (ProcKind::Derive | ProcKind::Attr | ProcKind::FnLike, Some(_) | None) => return Err(refused),
             };
             let tokens = lex(text, Edition::E2024, alloc).map_err(|_| refused)?;
             Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
@@ -322,7 +323,7 @@ dep::define_plain_crate!(PlainId);
     let names = resolve_crates(&crates, Sysroot::default(), &KeptFiles, &Serial, blaze_own::testing::bump())
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: ROOT_KEPT_SRC }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
 
@@ -338,7 +339,7 @@ dep::define_plain_crate!(PlainId);
             assert!(res.is_ok(), "{name}: expected clean ADT head, got {res:?}");
             assert!(misses.is_empty(), "{name}: expected zero type misses, got {misses:?}");
         } else {
-            let failed_resolve = matches!(res, Err(HeadError::Item(_, Why::Resolve(..)))) || !misses.is_empty();
+            let failed_resolve = matches!(&res, Err(HeadError::Item(_, why)) if matches!(**why, Why::Resolve(..))) || !misses.is_empty();
             assert!(
                 failed_resolve,
                 "{name} (negative control): plain `crate::nonmax::NonMaxU32` must NOT resolve in `dep`, got res={res:?}, misses={misses:?}"

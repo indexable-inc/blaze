@@ -16,7 +16,7 @@ use core::fmt;
 use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, String, Vec};
 
-use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey};
+use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey, ct_eq_32};
 
 /// Magic prefix for Blaze canonical SBOM records (`BZSBM01`).
 pub const SBOM_MAGIC: [u8; 7] = *b"BZSBM01";
@@ -137,12 +137,21 @@ impl<'a> DropWith<Alloc<'a>> for BuildSbomInput {
 /// Signed SBOM attestation envelope carrying canonical `BZSBM01` bytes, their BLAKE3 digest,
 /// the signer's Ed25519 public key, and the Ed25519 signature.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct SignedSbomAttestation {
     pub canonical_bytes: Vec<u8>,
     pub canonical_digest: [u8; 32],
     pub signer_pubkey: [u8; 32],
     pub signature: [u8; 64],
+}
+
+impl PartialEq for SignedSbomAttestation {
+    fn eq(&self, other: &Self) -> bool {
+        bstd::secret::ct_eq_bytes(self.canonical_bytes.as_slice(), other.canonical_bytes.as_slice())
+            & ct_eq_32(&self.canonical_digest, &other.canonical_digest)
+            & ct_eq_32(&self.signer_pubkey, &other.signer_pubkey)
+            & bstd::secret::ct_eq_bytes(&self.signature, &other.signature)
+    }
 }
 
 impl fmt::Debug for SignedSbomAttestation {
@@ -259,6 +268,9 @@ impl VerifiedSbom {
 /// Errors refused when building/encoding a canonical SBOM.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SbomBuildError {
+    PackageCountOverflow { count: usize, cause: core::num::TryFromIntError },
+    FunctionCountOverflow { count: usize, cause: core::num::TryFromIntError },
+    StringLengthOverflow { len: usize, cause: core::num::TryFromIntError },
     TooManyPackages { count: usize },
     TooManyFunctions { count: usize },
     InvalidCallerIndex { fn_index: u32, caller_idx: u32, fn_count: u32 },
@@ -276,12 +288,82 @@ pub enum SbomVerifyError {
     InvalidMagic,
     UnsupportedVersion { version: u8 },
     Truncated,
-    InvalidUtf8,
+    InvalidUtf8(core::str::Utf8Error),
     TooManyPackages { count: u32 },
     TooManyFunctions { count: u32 },
     InvalidCallerIndex { fn_index: u32, caller_idx: u32, fn_count: u32 },
     CallerCycle { fn_index: u32 },
     TrailingBytes { remaining: usize },
+}
+
+impl fmt::Display for SbomBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PackageCountOverflow { count, cause } => {
+                write!(f, "SBOM package count {count} does not fit u32: {cause}")
+            }
+            Self::FunctionCountOverflow { count, cause } => {
+                write!(f, "SBOM function count {count} does not fit u32: {cause}")
+            }
+            Self::StringLengthOverflow { len, cause } => {
+                write!(f, "SBOM string length {len} does not fit u32: {cause}")
+            }
+            Self::TooManyPackages { count } => write!(f, "too many SBOM packages ({count})"),
+            Self::TooManyFunctions { count } => write!(f, "too many SBOM functions ({count})"),
+            Self::InvalidCallerIndex { fn_index, caller_idx, fn_count } => write!(
+                f, "SBOM function {fn_index} has caller {caller_idx} outside 0..{fn_count}"
+            ),
+            Self::CallerCycle { fn_index } => write!(f, "SBOM caller cycle from function {fn_index}"),
+            Self::PayloadTooLarge { len, max } => write!(f, "SBOM too large ({len} > {max} bytes)"),
+        }
+    }
+}
+
+impl core::error::Error for SbomBuildError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::PackageCountOverflow { cause, .. } | Self::FunctionCountOverflow { cause, .. }
+            | Self::StringLengthOverflow { cause, .. } => Some(cause),
+            Self::TooManyPackages { .. } | Self::TooManyFunctions { .. }
+            | Self::InvalidCallerIndex { .. } | Self::CallerCycle { .. }
+            | Self::PayloadTooLarge { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for SbomVerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge { len, max } => write!(f, "SBOM too large ({len} > {max} bytes)"),
+            Self::PublicKeyMismatch => f.write_str("SBOM public key mismatch"),
+            Self::DigestMismatch => f.write_str("SBOM digest mismatch"),
+            Self::InvalidSignature(reason) => write!(f, "invalid SBOM signature: {reason}"),
+            Self::InvalidMagic => f.write_str("invalid SBOM magic"),
+            Self::UnsupportedVersion { version } => write!(f, "unsupported SBOM version {version}"),
+            Self::Truncated => f.write_str("truncated SBOM"),
+            Self::InvalidUtf8(cause) => write!(f, "invalid UTF-8 in SBOM: {cause}"),
+            Self::TooManyPackages { count } => write!(f, "too many SBOM packages ({count})"),
+            Self::TooManyFunctions { count } => write!(f, "too many SBOM functions ({count})"),
+            Self::InvalidCallerIndex { fn_index, caller_idx, fn_count } => write!(
+                f, "SBOM function {fn_index} has caller {caller_idx} outside 0..{fn_count}"
+            ),
+            Self::CallerCycle { fn_index } => write!(f, "SBOM caller cycle from function {fn_index}"),
+            Self::TrailingBytes { remaining } => write!(f, "{remaining} trailing bytes after SBOM"),
+        }
+    }
+}
+
+impl core::error::Error for SbomVerifyError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidUtf8(cause) => Some(cause),
+            Self::PayloadTooLarge { .. } | Self::PublicKeyMismatch | Self::DigestMismatch
+            | Self::InvalidSignature(..) | Self::InvalidMagic | Self::UnsupportedVersion { .. }
+            | Self::Truncated | Self::TooManyPackages { .. } | Self::TooManyFunctions { .. }
+            | Self::InvalidCallerIndex { .. } | Self::CallerCycle { .. }
+            | Self::TrailingBytes { .. } => None,
+        }
+    }
 }
 
 /// Mathematical reachability verdict for a CVE query against a [`VerifiedSbom`].
@@ -346,27 +428,43 @@ impl<'a> DropWith<Alloc<'a>> for CveAuditVerdict {
     }
 }
 
-fn validate_caller_graph(fns: &[ReachableFn]) -> Result<(), (u32, Option<u32>)> {
-    let fn_count = u32::try_from(fns.len()).expect("fn count fits u32");
-    for (idx, f) in fns.iter().enumerate() {
-        let fn_index = u32::try_from(idx).expect("fn index fits u32");
-        if let Some(caller) = f.caller_idx
-            && caller >= fn_count
-        {
-            return Err((fn_index, Some(caller)));
-        }
-    }
-    // Check acyclicity via tortoise-and-hare / bounded step walk (zero allocation).
-    for idx in 0..fns.len() {
-        let mut cur = fns[idx].caller_idx;
-        let mut steps = 0usize;
-        while let Some(parent) = cur {
-            steps += 1;
-            if steps > fns.len() {
-                let fn_index = u32::try_from(idx).expect("fn index fits u32");
-                return Err((fn_index, None));
+fn validate_caller_graph(fns: &[ReachableFn], fn_count: u32) -> Result<(), (u32, Option<u32>)>
+using alloc: Alloc<'_>
+{
+    const UNVISITED: u8 = 0;
+    const VISITING: u8 = 1;
+    const ACYCLIC: u8 = 2;
+    let cap = alloc;
+    let mut state = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
+    let mut path = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
+    for (idx, f) in (0..fn_count).zip(fns) {
+        if let Some(caller) = f.caller_idx {
+            if caller >= fn_count {
+                return Err((idx, Some(caller)));
             }
-            cur = fns[usize::try_from(parent).expect("parent fits usize")].caller_idx;
+        }
+        state.push(UNVISITED);
+    }
+    // Each node enters and leaves the path at most once, even across shared tails.
+    for (start, idx) in (0..fn_count).enumerate() {
+        let mut cur = start;
+        loop {
+            let mark = state.as_mut_slice().get_mut(cur).ok_or((idx, None))?;
+            if *mark == ACYCLIC {
+                break;
+            }
+            if *mark == VISITING {
+                return Err((idx, None));
+            }
+            *mark = VISITING;
+            path.push(cur);
+            match fns.get(cur).ok_or((idx, None))?.caller_idx {
+                Some(parent) => cur = bstd::int::idx(parent),
+                None => break,
+            }
+        }
+        while let Some(node) = path.pop() {
+            *state.as_mut_slice().get_mut(node).ok_or((idx, None))? = ACYCLIC;
         }
     }
     Ok(())
@@ -376,10 +474,17 @@ fn push_u32(out: &mut Vec<u8>, v: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) using alloc: Alloc<'_> {
-    let len = u32::try_from(s.len()).expect("str length fits u32");
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), SbomBuildError> using alloc: Alloc<'_> {
+    let end = out.len().saturating_add(4).saturating_add(s.len());
+    let too_large = SbomBuildError::PayloadTooLarge { len: end, max: MAX_SBOM_BYTES };
+    if end > MAX_SBOM_BYTES {
+        return Err(too_large);
+    }
+    let len = u32::try_from(s.len())
+        .map_err(|cause| SbomBuildError::StringLengthOverflow { len: s.len(), cause })?;
     push_u32(out, len);
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 /// Serializes `input` into the deterministic canonical `BZSBM01` binary format.
@@ -390,92 +495,97 @@ pub fn encode_canonical_sbom(input: &BuildSbomInput) -> Result<Vec<u8>, SbomBuil
 using alloc: Alloc<'_>
 {
     let cap = alloc;
-    let pkg_count = input.packages.len();
-    if pkg_count > usize::try_from(MAX_SBOM_PACKAGES).expect("u32 fits usize") {
-        return Err(SbomBuildError::TooManyPackages { count: pkg_count });
+    let count = input.packages.len();
+    let pkg_count = u32::try_from(count)
+        .map_err(|cause| SbomBuildError::PackageCountOverflow { count, cause })?;
+    if pkg_count > MAX_SBOM_PACKAGES {
+        return Err(SbomBuildError::TooManyPackages { count });
     }
-    let fn_count = input.reachable_fns.len();
-    if fn_count > usize::try_from(MAX_SBOM_FNS).expect("u32 fits usize") {
-        return Err(SbomBuildError::TooManyFunctions { count: fn_count });
+    let count = input.reachable_fns.len();
+    let too_many_fns = SbomBuildError::TooManyFunctions { count };
+    let fn_count = u32::try_from(count)
+        .map_err(|cause| SbomBuildError::FunctionCountOverflow { count, cause })?;
+    if fn_count > MAX_SBOM_FNS {
+        return Err(too_many_fns);
     }
 
-    if let Err((fn_index, bad_caller)) = validate_caller_graph(input.reachable_fns.as_slice()) {
+    let fns = input.reachable_fns.as_slice();
+    if let Err((fn_index, bad_caller)) = validate_caller_graph(fns, fn_count) {
         return match bad_caller {
             Some(caller_idx) => Err(SbomBuildError::InvalidCallerIndex {
                 fn_index,
                 caller_idx,
-                fn_count: u32::try_from(fn_count).expect("fn_count fits u32"),
+                fn_count,
             }),
             None => Err(SbomBuildError::CallerCycle { fn_index }),
         };
     }
 
     // Canonical package permutation.
-    let mut pkg_order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..pkg_count {
-        pkg_order.push(i);
+    let mut pkg_order = LinearGuard::new(Vec::<&SbomPackage>::new(), |v| v.drop_with(cap));
+    for pkg in input.packages.as_slice() {
+        pkg_order.push(pkg);
     }
-    let pkgs = input.packages.as_slice();
-    pkg_order.as_mut_slice().sort_by(|&a, &b| {
-        pkgs[a]
-            .name
+    pkg_order.as_mut_slice().sort_by(|a, b| {
+        a.name
             .as_str()
-            .cmp(pkgs[b].name.as_str())
-            .then_with(|| pkgs[a].version.as_str().cmp(pkgs[b].version.as_str()))
-            .then_with(|| pkgs[a].source_digest.cmp(&pkgs[b].source_digest))
-            .then_with(|| pkgs[a].license.as_str().cmp(pkgs[b].license.as_str()))
+            .cmp(b.name.as_str())
+            .then_with(|| a.version.as_str().cmp(b.version.as_str()))
+            .then_with(|| a.source_digest.cmp(&b.source_digest))
+            .then_with(|| a.license.as_str().cmp(b.license.as_str()))
     });
 
     // Canonical reachable function permutation + inverse index map for `caller_idx`.
-    let mut fn_order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..fn_count {
-        fn_order.push(i);
+    let mut fn_order = LinearGuard::new(Vec::<(u32, &ReachableFn)>::new(), |v| v.drop_with(cap));
+    for entry in (0..fn_count).zip(fns) {
+        fn_order.push(entry);
     }
-    let fns = input.reachable_fns.as_slice();
-    fn_order.as_mut_slice().sort_by(|&a, &b| {
-        fns[a]
-            .crate_name
+    fn_order.as_mut_slice().sort_by(|(_, a), (_, b)| {
+        a.crate_name
             .as_str()
-            .cmp(fns[b].crate_name.as_str())
-            .then_with(|| fns[a].symbol_path.as_str().cmp(fns[b].symbol_path.as_str()))
-            .then_with(|| fns[a].def_hash.cmp(&fns[b].def_hash))
-            .then_with(|| fns[a].emitted_bytes.cmp(&fns[b].emitted_bytes))
+            .cmp(b.crate_name.as_str())
+            .then_with(|| a.symbol_path.as_str().cmp(b.symbol_path.as_str()))
+            .then_with(|| a.def_hash.cmp(&b.def_hash))
+            .then_with(|| a.emitted_bytes.cmp(&b.emitted_bytes))
     });
 
     let mut old_to_new = LinearGuard::new(Vec::<u32>::new(), |v| v.drop_with(cap));
     for _ in 0..fn_count {
         old_to_new.push(0);
     }
-    for (new_idx, &old_idx) in fn_order.as_slice().iter().enumerate() {
-        old_to_new.as_mut_slice()[old_idx] = u32::try_from(new_idx).expect("new_idx fits u32");
+    for (new_idx, &(old_idx, _)) in (0..fn_count).zip(fn_order.as_slice()) {
+        *old_to_new.as_mut_slice().get_mut(bstd::int::idx(old_idx)).ok_or(too_many_fns)? = new_idx;
     }
 
     let mut out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
     out.extend_from_slice(&SBOM_MAGIC);
     out.push(SBOM_VERSION);
-    push_str(&mut out, input.binary_name.as_str());
-    push_str(&mut out, input.target_triple.as_str());
+    push_str(&mut out, input.binary_name.as_str())?;
+    push_str(&mut out, input.target_triple.as_str())?;
     out.extend_from_slice(&input.binary_sha256);
 
-    push_u32(&mut out, u32::try_from(pkg_count).expect("pkg_count fits u32"));
-    for &idx in pkg_order.as_slice() {
-        let p = &pkgs[idx];
-        push_str(&mut out, p.name.as_str());
-        push_str(&mut out, p.version.as_str());
+    push_u32(&mut out, pkg_count);
+    for &p in pkg_order.as_slice() {
+        push_str(&mut out, p.name.as_str())?;
+        push_str(&mut out, p.version.as_str())?;
         out.extend_from_slice(&p.source_digest);
-        push_str(&mut out, p.license.as_str());
+        push_str(&mut out, p.license.as_str())?;
     }
 
-    push_u32(&mut out, u32::try_from(fn_count).expect("fn_count fits u32"));
-    for &old_idx in fn_order.as_slice() {
-        let f = &fns[old_idx];
+    push_u32(&mut out, fn_count);
+    for &(old_idx, f) in fn_order.as_slice() {
         out.extend_from_slice(&f.def_hash);
-        push_str(&mut out, f.crate_name.as_str());
-        push_str(&mut out, f.symbol_path.as_str());
+        push_str(&mut out, f.crate_name.as_str())?;
+        push_str(&mut out, f.symbol_path.as_str())?;
         push_u32(&mut out, f.emitted_bytes);
         let remapped_caller = match f.caller_idx {
             Some(old_parent) => {
-                old_to_new.as_slice()[usize::try_from(old_parent).expect("parent fits usize")]
+                let invalid = SbomBuildError::InvalidCallerIndex {
+                    fn_index: old_idx,
+                    caller_idx: old_parent,
+                    fn_count,
+                };
+                *old_to_new.as_slice().get(bstd::int::idx(old_parent)).ok_or(invalid)?
             }
             None => NO_CALLER_SENTINEL,
         };
@@ -512,46 +622,6 @@ using alloc: Alloc<'_>
     })
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn take_exact<const N: usize>(&mut self) -> Result<[u8; N], SbomVerifyError> {
-        let end = self.pos.checked_add(N).ok_or(SbomVerifyError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(SbomVerifyError::Truncated)?;
-        self.pos = end;
-        slice.try_into().map_err(|_| SbomVerifyError::Truncated)
-    }
-
-    fn take_u8(&mut self) -> Result<u8, SbomVerifyError> {
-        let [b] = self.take_exact::<1>()?;
-        Ok(b)
-    }
-
-    fn take_u32(&mut self) -> Result<u32, SbomVerifyError> {
-        Ok(u32::from_le_bytes(self.take_exact::<4>()?))
-    }
-
-    fn take_str(&mut self) -> Result<String, SbomVerifyError> using alloc: Alloc<'_> {
-        let len = usize::try_from(self.take_u32()?).map_err(|_| SbomVerifyError::Truncated)?;
-        let end = self.pos.checked_add(len).ok_or(SbomVerifyError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(SbomVerifyError::Truncated)?;
-        self.pos = end;
-        let text = core::str::from_utf8(slice).map_err(|_| SbomVerifyError::InvalidUtf8)?;
-        Ok(String::from_str(text))
-    }
-}
-
 /// Verifies `attestation` against `public_key` **before** parsing or trusting any SBOM field:
 /// 1. Enforces [`MAX_SBOM_BYTES`].
 /// 2. Checks `attestation.signer_pubkey == *public_key`.
@@ -570,11 +640,11 @@ using alloc: Alloc<'_>
     if payload.len() > MAX_SBOM_BYTES {
         return Err(SbomVerifyError::PayloadTooLarge { len: payload.len(), max: MAX_SBOM_BYTES });
     }
-    if attestation.signer_pubkey != *public_key {
+    if !ct_eq_32(&attestation.signer_pubkey, public_key) {
         return Err(SbomVerifyError::PublicKeyMismatch);
     }
     let computed_digest = blaze_blake3::hash(payload);
-    if computed_digest != attestation.canonical_digest {
+    if !ct_eq_32(&computed_digest, &attestation.canonical_digest) {
         return Err(SbomVerifyError::DigestMismatch);
     }
     let vk = VerifyingKey::decode(public_key).map_err(SbomVerifyError::InvalidSignature)?;
@@ -585,7 +655,8 @@ using alloc: Alloc<'_>
     .map_err(SbomVerifyError::InvalidSignature)?;
 
     // Cryptographic authenticity is now proven; parse `BZSBM01` strictly.
-    let mut cur = Cursor::new(payload);
+    let mut cur = crate::Cursor::new(payload, SbomVerifyError::Truncated);
+    let invalid_utf8 = SbomVerifyError::InvalidUtf8;
     let magic = cur.take_exact::<7>()?;
     if magic != SBOM_MAGIC {
         return Err(SbomVerifyError::InvalidMagic);
@@ -595,8 +666,8 @@ using alloc: Alloc<'_>
         return Err(SbomVerifyError::UnsupportedVersion { version });
     }
 
-    let binary_name = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
-    let target_triple = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+    let binary_name = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
+    let target_triple = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
     let binary_sha256 = cur.take_exact::<32>()?;
 
     let pkg_count = cur.take_u32()?;
@@ -607,10 +678,10 @@ using alloc: Alloc<'_>
         v.drop_with_alloc_elems(cap);
     });
     for _ in 0..pkg_count {
-        let name = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
-        let version_str = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+        let name = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
+        let version_str = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
         let source_digest = cur.take_exact::<32>()?;
-        let license = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+        let license = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
         packages.push(SbomPackage {
             name: LinearGuard::dismiss(name),
             version: LinearGuard::dismiss(version_str),
@@ -628,8 +699,8 @@ using alloc: Alloc<'_>
     });
     for _ in 0..fn_count {
         let def_hash = cur.take_exact::<32>()?;
-        let crate_name = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
-        let symbol_path = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+        let crate_name = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
+        let symbol_path = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
         let emitted_bytes = cur.take_u32()?;
         let caller_raw = cur.take_u32()?;
         let caller_idx = if caller_raw == NO_CALLER_SENTINEL { None } else { Some(caller_raw) };
@@ -642,11 +713,11 @@ using alloc: Alloc<'_>
         });
     }
 
-    if cur.remaining() != 0 {
-        return Err(SbomVerifyError::TrailingBytes { remaining: cur.remaining() });
+    if !cur.wire.is_empty() {
+        return Err(SbomVerifyError::TrailingBytes { remaining: cur.wire.remaining() });
     }
 
-    if let Err((fn_index, bad_caller)) = validate_caller_graph(reachable_fns.as_slice()) {
+    if let Err((fn_index, bad_caller)) = validate_caller_graph(reachable_fns.as_slice(), fn_count) {
         return match bad_caller {
             Some(caller_idx) => {
                 Err(SbomVerifyError::InvalidCallerIndex { fn_index, caller_idx, fn_count })
@@ -683,16 +754,12 @@ using alloc: Alloc<'_>
     let cap = alloc;
     let fns = verified_sbom.reachable_fns();
 
-    let mut matched_indices = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for (idx, f) in fns.iter().enumerate() {
-        if f.crate_name.as_str() == target_crate
+    let mut matches = fns.iter().filter(|f| {
+        f.crate_name.as_str() == target_crate
             && f.symbol_path.as_str().starts_with(target_symbol_prefix)
-        {
-            matched_indices.push(idx);
-        }
-    }
+    }).peekable();
 
-    if matched_indices.is_empty() {
+    if matches.peek().is_none() {
         let crate_present = verified_sbom
             .packages()
             .iter()
@@ -715,32 +782,18 @@ using alloc: Alloc<'_>
         v.drop_with(cap);
     });
 
-    for &start_idx in matched_indices.as_slice() {
-        matched_symbols.push(String::from_str(fns[start_idx].symbol_path.as_str()));
-
-        // Walk caller_idx upward from matched function to root entrypoint (`caller_idx == None`).
-        let mut rev_indices = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-        let mut cur = Some(start_idx);
-        let mut guard_steps = 0usize;
-        while let Some(idx) = cur {
-            rev_indices.push(idx);
-            guard_steps += 1;
-            if guard_steps > fns.len() {
-                break;
-            }
-            cur = fns[idx].caller_idx.map(|p| usize::try_from(p).expect("caller fits usize"));
-        }
-
-        // Reverse into root -> ... -> vulnerable symbol order.
+    for start in matches {
+        matched_symbols.push(String::from_str(start.symbol_path.as_str()));
         let mut chain = LinearGuard::new(Vec::<String>::new(), |v| {
             v.drop_with_alloc_elems(cap);
         });
-        let mut i = rev_indices.len();
-        while i > 0 {
-            i -= 1;
-            let fn_idx = rev_indices.as_slice()[i];
-            chain.push(String::from_str(fns[fn_idx].symbol_path.as_str()));
+        // VerifiedSbom proves that every parent exists and no chain contains a cycle.
+        let mut current = Some(start);
+        while let Some(f) = current {
+            chain.push(String::from_str(f.symbol_path.as_str()));
+            current = f.caller_idx.and_then(|parent| fns.get(bstd::int::idx(parent)));
         }
+        chain.as_mut_slice().reverse();
         call_chains.push(LinearGuard::dismiss(chain));
     }
 
@@ -750,15 +803,28 @@ using alloc: Alloc<'_>
     }
 }
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+fn hex_digit(nibble: u8, alpha: u8) -> char {
+    char::from(if nibble < 10 { b'0' + nibble } else { alpha + (nibble - 10) })
+}
+
+/// Percent-encode a PURL component (RFC 3986 unreserved bytes pass through verbatim;
+/// delimiters, whitespace, and control bytes are encoded as `%XX`).
+fn push_purl_component(out: &mut String, s: &str) using alloc: Alloc<'_> {
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(hex_digit(b >> 4, b'A'));
+            out.push(hex_digit(b & 0x0f, b'A'));
+        }
+    }
+}
 
 fn push_hex_lower(out: &mut String, bytes: &[u8]) using alloc: Alloc<'_> {
-    let mut pair = [0u8; 2];
     for &b in bytes {
-        pair[0] = HEX_LOWER[usize::from(b >> 4)];
-        pair[1] = HEX_LOWER[usize::from(b & 0x0f)];
-        let s = core::str::from_utf8(&pair).expect("ASCII hex digits are valid UTF-8");
-        out.push_str(s);
+        out.push(hex_digit(b >> 4, b'a'));
+        out.push(hex_digit(b & 0x0f, b'a'));
     }
 }
 
@@ -768,17 +834,16 @@ fn push_u32_dec(out: &mut String, mut n: u32) using alloc: Alloc<'_> {
         return;
     }
     let mut digits = [0u8; 10];
-    let mut len = 0usize;
-    while n > 0 {
-        let d = u8::try_from(n % 10).expect("digit fits u8");
-        digits[len] = b'0' + d;
-        len += 1;
+    for digit in &mut digits {
+        if n == 0 {
+            break;
+        }
+        let [d, ..] = (n % 10).to_le_bytes();
+        *digit = b'0' + d;
         n /= 10;
     }
-    let mut i = len;
-    while i > 0 {
-        i -= 1;
-        out.push(char::from(digits[i]));
+    for &digit in digits.iter().rev().skip_while(|&&d| d == 0) {
+        out.push(char::from(digit));
     }
 }
 
@@ -792,7 +857,7 @@ fn push_json_str(out: &mut String, text: &str) using alloc: Alloc<'_> {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if u32::from(c) < 0x20 => {
-                let code = u8::try_from(u32::from(c)).expect("control char fits u8");
+                let [code, ..] = u32::from(c).to_le_bytes();
                 out.push_str("\\u00");
                 push_hex_lower(out, &[code]);
             }
@@ -829,20 +894,14 @@ pub fn emit_cyclonedx_json(sbom: &VerifiedSbom) -> String using alloc: Alloc<'_>
         push_json_str(&mut out, pkg.name.as_str());
         out.push_str(",\"version\":");
         push_json_str(&mut out, pkg.version.as_str());
-        out.push_str(",\"purl\":\"pkg:cargo/");
-        // Escape package name/version inside purl string safely.
+        out.push_str(",\"purl\":");
         let mut purl_inner = LinearGuard::new(String::new(), |s| s.drop_with(cap));
-        purl_inner.push_str(pkg.name.as_str());
+        purl_inner.push_str("pkg:cargo/");
+        push_purl_component(&mut purl_inner, pkg.name.as_str());
         purl_inner.push('@');
-        purl_inner.push_str(pkg.version.as_str());
-        for ch in purl_inner.as_str().chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c => out.push(c),
-            }
-        }
-        out.push_str("\",\"hashes\":[{\"alg\":\"BLAKE3\",\"content\":\"");
+        push_purl_component(&mut purl_inner, pkg.version.as_str());
+        push_json_str(&mut out, purl_inner.as_str());
+        out.push_str(",\"hashes\":[{\"alg\":\"BLAKE3\",\"content\":\"");
         push_hex_lower(&mut out, &pkg.source_digest);
         out.push_str("\"}],\"licenses\":[{\"license\":{\"id\":");
         push_json_str(&mut out, pkg.license.as_str());
@@ -852,7 +911,7 @@ pub fn emit_cyclonedx_json(sbom: &VerifiedSbom) -> String using alloc: Alloc<'_>
     out.push_str("],\"properties\":[{\"name\":\"blaze:reachable_functions\",\"value\":\"");
     push_u32_dec(
         &mut out,
-        u32::try_from(sbom.reachable_fns().len()).expect("reachable fn count fits u32"),
+        u32::try_from(sbom.reachable_fns().len()).unwrap_or(u32::MAX),
     );
     out.push_str("\"}],\"blazeReachability\":[");
 

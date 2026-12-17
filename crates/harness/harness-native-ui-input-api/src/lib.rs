@@ -162,9 +162,9 @@ pub fn register(world: &World) {
     // A node that says how the pointer looks over it takes the pointer: the input pass hit-tests it.
     world.component::<Cursor>().with(Hoverable::id()).writable();
     world.component::<PointerShape>().writable();
-    world.component::<Hovered>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Remove);
-    world.component::<Pressed>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Remove);
-    world.component::<Focused>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Remove);
+    world.component::<Hovered>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Remove);
+    world.component::<Pressed>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Remove);
+    world.component::<Focused>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Remove);
     world.component::<Draggable>().writable();
     world.component::<Action>().writable();
     world.component::<Tooltip>().writable();

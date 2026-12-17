@@ -89,7 +89,11 @@ impl Show for ArtifactKind {
     }
 }
 
-debug_via_show!(ArtifactKind);
+impl blaze_text::DebugForm for ArtifactKind {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// File entry kind recorded in a minimal bundle manifest.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,10 +205,8 @@ impl AttestedBuildManifest {
         let bin = copy_fixed::<96>(input.bin, ManifestField::Bin)?;
 
         let mut stored = [MinimalEntry::EMPTY; MAX_MINIMAL_ENTRIES];
-        let mut idx = 0usize;
-        while idx < entries.len() {
-            stored[idx] = entries[idx];
-            idx += 1;
+        for (slot, entry) in stored.iter_mut().zip(entries) {
+            *slot = *entry;
         }
         Ok(AttestedBuildManifest {
             repo,
@@ -224,8 +226,7 @@ impl AttestedBuildManifest {
 
     /// Returns the populated entries slice bounded by [`MAX_MINIMAL_ENTRIES`].
     pub fn entries(&self) -> &[MinimalEntry] {
-        let len = self.entry_count.min(MAX_MINIMAL_ENTRIES);
-        &self.entries[..len]
+        self.entries.get(..self.entry_count).unwrap_or(&self.entries)
     }
 }
 
@@ -265,6 +266,7 @@ impl Show for ManifestField {
 /// [`PrebuiltTargetSpec`] failed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ManifestBuildError {
+    InvalidCoordinate { field: ManifestField },
     FieldTooLong { field: ManifestField, len: usize, max: usize },
     TooManyEntries { count: usize, max: usize },
 }
@@ -272,6 +274,9 @@ pub enum ManifestBuildError {
 impl Show for ManifestBuildError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            ManifestBuildError::InvalidCoordinate { field } => {
+                out.str("invalid prebuilt coordinate `").show(&field).str("`");
+            }
             ManifestBuildError::FieldTooLong { field, len, max } => {
                 out.str("manifest field `")
                     .show(&field)
@@ -440,7 +445,11 @@ impl Show for MinimalBundleError {
     }
 }
 
-debug_via_show!(MinimalBundleError);
+impl blaze_text::DebugForm for MinimalBundleError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Rule-74 proof returned ONLY by [`MinimalBundleGuard::verify_entries`], certifying that every
 /// entry in the bundle belongs strictly to the minimal build output whitelist.
@@ -487,6 +496,7 @@ impl MinimalBundleGuard {
         entries: &[MinimalEntry],
         max_bundle_bytes: u64,
     ) -> Result<MinimalBundleProof, MinimalBundleError> {
+        let max_bundle_bytes = max_bundle_bytes.min(MAX_BUNDLE_BYTES);
         if !is_safe_bin_name(bin_name) {
             return Err(MinimalBundleError::InvalidBinName);
         }
@@ -506,15 +516,13 @@ impl MinimalBundleGuard {
         let mut has_pgo_profile = false;
         let mut payload_count = 0usize;
 
-        let mut idx = 0usize;
-        while idx < entries.len() {
-            let entry = &entries[idx];
+        for (idx, entry) in entries.iter().enumerate() {
             let path = entry.path.as_str();
 
             if entry.kind == EntryKind::Symlink {
                 return Err(MinimalBundleError::SymlinkEscape { path: entry.path });
             }
-            if is_path_traversal(path) {
+            if entry.path.is_refused() || is_path_traversal(path) {
                 return Err(MinimalBundleError::PathTraversal { path: entry.path });
             }
             if is_secret_or_hidden_path(path) {
@@ -522,12 +530,8 @@ impl MinimalBundleGuard {
             }
 
             // Refuse duplicate or case-colliding entries (APFS / macOS safety).
-            let mut prev = 0usize;
-            while prev < idx {
-                if entries[prev].path.as_str().eq_ignore_ascii_case(path) {
-                    return Err(MinimalBundleError::DuplicatePath { path: entry.path });
-                }
-                prev += 1;
+            if entries.iter().take(idx).any(|prev| prev.path.as_str().eq_ignore_ascii_case(path)) {
+                return Err(MinimalBundleError::DuplicatePath { path: entry.path });
             }
 
             // Strict whitelist: ONLY `manifest.json`, `SHA256SUMS`, optional `profile.blzpgo`,
@@ -581,8 +585,6 @@ impl MinimalBundleGuard {
                     });
                 }
             }
-
-            idx += 1;
         }
 
         if !saw_manifest {
@@ -756,7 +758,11 @@ impl Show for AttestationError {
     }
 }
 
-debug_via_show!(AttestationError);
+impl blaze_text::DebugForm for AttestationError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Rule-74 proof type certifying that a prebuilt artifact passed OIDC SLSA provenance checks,
 /// repository/commit/target binding, [`MinimalBundleGuard`], and exact cryptographic payload
@@ -1117,7 +1123,11 @@ impl Show for PrebuiltSource {
     }
 }
 
-debug_via_show!(PrebuiltSource);
+impl blaze_text::DebugForm for PrebuiltSource {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Target coordinates requested by `blaze run` when probing for a prebuilt artifact.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1147,7 +1157,7 @@ pub struct PrebuiltTargetInput<'a> {
 impl PrebuiltTargetSpec {
     /// Builds a validated [`PrebuiltTargetSpec`].
     pub fn try_new(input: PrebuiltTargetInput<'_>) -> Result<PrebuiltTargetSpec, ManifestBuildError> {
-        Ok(PrebuiltTargetSpec {
+        let spec = PrebuiltTargetSpec {
             require_package: true,
             require_bin: true,
             repo: copy_fixed::<160>(input.repo, ManifestField::Repo)?,
@@ -1156,7 +1166,28 @@ impl PrebuiltTargetSpec {
             package: copy_fixed::<96>(input.package, ManifestField::Package)?,
             bin: copy_fixed::<96>(input.bin, ManifestField::Bin)?,
             ix_registry_url: copy_fixed::<160>(input.ix_registry_url, ManifestField::RegistryUrl)?,
-        })
+        };
+        for (field, valid) in [
+            (ManifestField::Repo, is_valid_repo_ident(input.repo)),
+            (ManifestField::CommitSha, is_valid_commit_sha(input.commit_sha)),
+            (ManifestField::TargetTriple, is_safe_target_triple(input.target_triple)),
+            (ManifestField::Package, is_safe_bin_name(input.package)),
+            (ManifestField::Bin, is_safe_bin_name(input.bin)),
+        ] {
+            if !valid {
+                return Err(ManifestBuildError::InvalidCoordinate { field });
+            }
+        }
+        // Bound the full URL including separators before any fixed-buffer writes.
+        let suffix_len = "/v1/artifacts/".len() + 3 + "/bundle.tar.gz".len()
+            + input.repo.len() + input.commit_sha.len() + input.target_triple.len() + input.bin.len();
+        let base_len = input.ix_registry_url.trim_end_matches('/').len();
+        if base_len + suffix_len > 512 {
+            return Err(ManifestBuildError::FieldTooLong {
+                field: ManifestField::RegistryUrl, len: base_len, max: 512 - suffix_len,
+            });
+        }
+        Ok(spec)
     }
 
     /// For an omitted selector, the registry's default manifest supplies the actual name.
@@ -1294,7 +1325,11 @@ impl Show for UnattestedReason {
     }
 }
 
-debug_via_show!(UnattestedReason);
+impl blaze_text::DebugForm for UnattestedReason {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Why the resolver skipped a prebuilt. The CLI reports a missing attestation only
 /// when the caller explicitly requires one.
@@ -1339,7 +1374,11 @@ impl Show for UnattestedWarning {
     }
 }
 
-debug_via_show!(UnattestedWarning);
+impl blaze_text::DebugForm for UnattestedWarning {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Answer delivered by the thin driver to [`PrebuiltRunResolver::on_fetch_outcome`].
 #[derive(Clone, Copy)]
@@ -1427,7 +1466,11 @@ impl Show for PrebuiltResolveError {
     }
 }
 
-debug_via_show!(PrebuiltResolveError);
+impl blaze_text::DebugForm for PrebuiltResolveError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Current decision / next effect of [`PrebuiltRunResolver`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1655,7 +1698,7 @@ fn push_trunc<const N: usize>(out: &mut FixedString<N>, text: &str) {
 }
 
 fn is_safe_bin_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 96 || name.starts_with('.') || name.contains("..") {
+    if name.is_empty() || name.len() > 96 || name.starts_with('.') || name.ends_with('.') || name.contains("..") {
         return false;
     }
     name.bytes()
@@ -1663,7 +1706,9 @@ fn is_safe_bin_name(name: &str) -> bool {
 }
 
 fn is_safe_target_triple(triple: &str) -> bool {
-    if triple.is_empty() || triple.len() > 96 || triple.starts_with('-') || triple.contains("..") {
+    if triple.is_empty() || triple.len() > 96 || triple.starts_with('-') || triple.starts_with('.')
+        || triple.ends_with('.') || triple.contains("..")
+    {
         return false;
     }
     triple
@@ -1756,6 +1801,7 @@ fn is_path_traversal(path: &str) -> bool {
         || path.starts_with('/')
         || path.ends_with('/')
         || path.contains('\\')
+        || path.contains(':')
         || path.contains("//")
         || path.bytes().any(|b| b < 0x20 || b == 0x7F)
     {
@@ -2862,7 +2908,18 @@ mod tests {
                         FetchOutcome::NotFound
                     }
                 }
-                _ => {
+                ScenarioKind::Clean
+                | ScenarioKind::FlipPayloadBit
+                | ScenarioKind::TamperRepo
+                | ScenarioKind::TamperCommit
+                | ScenarioKind::TamperTarget
+                | ScenarioKind::TamperOidcIssuer
+                | ScenarioKind::TamperWorkflowRef
+                | ScenarioKind::TamperPredicateDigest
+                | ScenarioKind::InjectSourceFile
+                | ScenarioKind::InjectSecretFile
+                | ScenarioKind::InjectPathTraversal
+                | ScenarioKind::InjectBadPgoFile => {
                     if src == source_to_hit {
                         FetchOutcome::Attested {
                             manifest: &manifest,
@@ -2892,10 +2949,15 @@ mod tests {
                         return Err(oracle("verified bundle_proof has_pgo_profile mismatch"));
                     }
                 }
-                _ => return Err(oracle("clean attested artifact was unexpectedly rejected")),
+                PrebuiltStep::NeedProbe(_)
+                | PrebuiltStep::UseLocalJitCompile { .. }
+                | PrebuiltStep::Failed(_) => return Err(oracle("clean attested artifact was unexpectedly rejected")),
             },
             ScenarioKind::Unattested | ScenarioKind::AllNotFound => match (policy, step) {
-                (_, PrebuiltStep::ReadyPrebuilt { .. }) => {
+                (
+                    PrebuiltPolicy::PreferPrebuilt | PrebuiltPolicy::RequireAttestedPrebuilt | PrebuiltPolicy::FromSource,
+                    PrebuiltStep::ReadyPrebuilt { .. },
+                ) => {
                     return Err(oracle("unattested prebuilt artifact was executed as ReadyPrebuilt"));
                 }
                 (
@@ -2916,11 +2978,37 @@ mod tests {
                 ) => {
                     check_warning_text(w)?;
                 }
-                _ => {
+                (
+                    PrebuiltPolicy::PreferPrebuilt | PrebuiltPolicy::RequireAttestedPrebuilt | PrebuiltPolicy::FromSource,
+                    PrebuiltStep::NeedProbe(_),
+                )
+                | (
+                    PrebuiltPolicy::RequireAttestedPrebuilt | PrebuiltPolicy::FromSource,
+                    PrebuiltStep::UseLocalJitCompile { .. },
+                )
+                | (PrebuiltPolicy::PreferPrebuilt | PrebuiltPolicy::FromSource, PrebuiltStep::Failed(_))
+                | (
+                    PrebuiltPolicy::RequireAttestedPrebuilt,
+                    PrebuiltStep::Failed(
+                        PrebuiltResolveError::SecurityRefusal { .. }
+                        | PrebuiltResolveError::TransportFailure { .. }
+                        | PrebuiltResolveError::ProtocolViolation,
+                    ),
+                ) => {
                     return Err(oracle("unattested/missing prebuilt yielded unexpected resolver outcome"));
                 }
             },
-            _ => match step {
+            ScenarioKind::FlipPayloadBit
+            | ScenarioKind::TamperRepo
+            | ScenarioKind::TamperCommit
+            | ScenarioKind::TamperTarget
+            | ScenarioKind::TamperOidcIssuer
+            | ScenarioKind::TamperWorkflowRef
+            | ScenarioKind::TamperPredicateDigest
+            | ScenarioKind::InjectSourceFile
+            | ScenarioKind::InjectSecretFile
+            | ScenarioKind::InjectPathTraversal
+            | ScenarioKind::InjectBadPgoFile => match step {
                 PrebuiltStep::Failed(PrebuiltResolveError::SecurityRefusal { source, .. }) => {
                     if source != source_to_hit {
                         return Err(oracle("security refusal attributed to wrong source"));

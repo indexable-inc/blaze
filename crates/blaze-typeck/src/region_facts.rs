@@ -141,6 +141,7 @@ impl core::fmt::Display for RegionsUnread {
 
 /// What a [`ColView`] reads of a [`RegionCol`] of any allocator.
 trait ColRead {
+    fn len(&self) -> u32;
     fn ty(&self) -> PTy;
     fn slots(&self) -> &[Region];
     fn own(&self) -> &[Region];
@@ -149,6 +150,9 @@ trait ColRead {
 }
 
 impl<A: Allocator> ColRead for RegionCol<A> {
+    fn len(&self) -> u32 {
+        RegionCol::len(self)
+    }
     fn ty(&self) -> PTy {
         RegionCol::ty(self)
     }
@@ -185,7 +189,7 @@ impl<'a> ColView<'a> {
 
     /// The number of slots.
     pub fn len(&self) -> u32 {
-        self.col.slots().len() as u32
+        self.col.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -200,7 +204,7 @@ impl<'a> ColView<'a> {
 
     /// The slot `i`; `None` past the column.
     pub fn slot(&self, i: u32) -> Option<Region> {
-        self.as_slice().get(i as usize).copied()
+        self.as_slice().get(blaze_own::blaze_int::idx(i)).copied()
     }
 
     /// The root node's own slots (before any child's).
@@ -317,7 +321,7 @@ impl<'a> ClauseView<'a> {
     pub fn of_in<A: Allocator + 'a>(clause: &'a ClauseRegions<A>, outlives: &[Outlives]) -> ClauseView<'a> {
         let rhs = outlives.iter().find_map(|o| match *o {
             Outlives::Type { clause: c, region } if c == clause.nth => Some(region),
-            _ => None,
+            Outlives::Type { .. } | Outlives::Region { .. } => None,
         });
         ClauseView { nth: clause.nth, binders: clause.binders, col: ColView::of(&clause.col), outlives: rhs }
     }
@@ -353,7 +357,7 @@ impl<A: Allocator> HeadRegions<A> {
         let opt = |a: Option<&RegionCol<A>>, b: Option<&RegionCol<B>>| match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => col(a, b),
-            _ => false,
+            (Some(_), None) | (None, Some(_)) => false,
         };
         ParamsView::of(&self.params).same(&ParamsView::of(&other.params))
             && opt(self.sig.as_ref(), other.sig.as_ref())
@@ -366,7 +370,7 @@ impl<A: Allocator> HeadRegions<A> {
             && match (&self.impl_header, &other.impl_header) {
                 (None, None) => true,
                 (Some((s1, t1)), Some((s2, t2))) => col(s1, s2) && opt(t1.as_ref(), t2.as_ref()),
-                _ => false,
+                (Some(_), None) | (None, Some(_)) => false,
             }
             && self.impl_assoc.len() == other.impl_assoc.len()
             && self.impl_assoc.iter().zip(other.impl_assoc.iter()).all(|(a, b)| a.0 == b.0 && col(&a.1, &b.1))
@@ -407,7 +411,7 @@ mod tests {
         let r = t.intern(PNode::Ref(Mutbl::Not, u)).unwrap();
         let io = t.intern_list(&[r, r, r]).unwrap();
         let f = t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
-        RegionCol::lay(t.view(), f, &NoNominal, slots, blaze_own::testing::heap().alloc()).unwrap()
+        RegionCol::lay(&t.view(), f, &NoNominal, slots, blaze_own::testing::heap().alloc()).unwrap()
     }
 
     /// A view reads what the owned column and parameters read; two columns that differ in one
@@ -472,10 +476,13 @@ mod tests {
 
     /// An unread names its item and its cause.
     #[test]
-    fn unread_names_the_item() {
+    fn unread_names_the_item() -> core::fmt::Result {
+        use core::fmt::Write;
         let u = RegionsUnread { item: ItemKey(0xab), why: UnreadWhy::RecordForm { found: 21 } };
-        let text = std::format!("{u}");
+        let mut text = blaze_own::FixedString::<256>::new();
+        write!(text, "{u}")?;
         assert!(text.contains("0x000000000000000000000000000000ab"), "{text}");
         assert!(text.contains("form 21"), "{text}");
+        Ok(())
     }
 }

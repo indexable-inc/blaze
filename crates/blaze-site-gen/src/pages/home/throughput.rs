@@ -1,8 +1,8 @@
 //! Compare the work needed for one common function across agent worktrees.
 
-use blaze_own::{Alloc, String as OwnString};
+use crate::RenderBuffer;
 
-pub(super) fn write<'a>(out: &mut OwnString<Alloc<'a>>) {
+pub(super) fn write<'a>(out: &mut RenderBuffer<'a>) {
     out.push_str(r##"<section class="throughput" id="instant" aria-labelledby="throughput-heading">
   <div class="tp-copy">
     <span class="tp-why">Why Blaze?</span>

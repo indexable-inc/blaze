@@ -21,7 +21,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{align_of, size_of};
 
 #[repr(packed)]
 struct P {

@@ -12,7 +12,7 @@
 //! tasks of the macro-written fixture freeze as many heads by item as those of its twin written
 //! by hand.
 
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, Status, engine_check, stdout, write};
 
 use super::engine_check_tests::{engine_opts, entries, error_lines, opts};
 use crate::engine_heads::HeadUnits;
@@ -23,58 +23,50 @@ use blaze_engine::Stage;
 /// calling `make!` (a nested call); `two_impls!` writing two impls whose fns share a name (one
 /// entry, two unnamed impls: two cells only by where they were written); three calls; a reader
 /// of `a` (`$read`); and a fn the comment row edits.
-macro_rules! lib {
-    ($make_tail:literal, $a_call:literal, $c_call:literal, $read:literal, $unrelated:literal) => {
-        concat!(
-            "pub trait Tr {\n    fn get(&self) -> u8;\n}\n\n",
-            "macro_rules! make {\n    ($n:ident, $f:ident) => {\n        pub struct $n(pub u8);\n        impl $n {\n            pub fn new() -> $n {\n                $n(1)\n            }\n        }\n        impl Tr for $n {\n            fn get(&self) -> u8 {\n                self.0\n            }\n        }\n",
-            $make_tail,
-            "    };\n}\n\n",
-            "macro_rules! outer {\n    ($n:ident, $f:ident) => {\n        make!($n, $f);\n    };\n}\n\n",
-            "macro_rules! two_impls {\n    () => {\n        impl Tr for Pair {\n            fn get(&self) -> u8 {\n                2\n            }\n        }\n        impl Tr for Other {\n            fn get(&self) -> u8 {\n                3\n            }\n        }\n    };\n}\n\n",
-            $a_call,
-            $c_call,
-            "outer!(D, d);\n\npub struct Pair;\npub struct Other;\n\ntwo_impls!();\n\n",
-            "pub fn read() -> u8 {\n    ",
-            $read,
-            "\n}\n\npub fn unrelated() -> u8 {\n",
-            $unrelated,
-            "    7\n}\n"
-        )
-    };
+fn library(make_tail: &str, a_call: &str, c_call: &str, read: &str, unrelated: &str) -> std::string::String {
+    [
+        "pub trait Tr {\n    fn get(&self) -> u8;\n}\n\n",
+        "macro_rules! make {\n    ($n:ident, $f:ident) => {\n        pub struct $n(pub u8);\n        impl $n {\n            pub fn new() -> $n {\n                $n(1)\n            }\n        }\n        impl Tr for $n {\n            fn get(&self) -> u8 {\n                self.0\n            }\n        }\n",
+        make_tail,
+        "    };\n}\n\n",
+        "macro_rules! outer {\n    ($n:ident, $f:ident) => {\n        make!($n, $f);\n    };\n}\n\n",
+        "macro_rules! two_impls {\n    () => {\n        impl Tr for Pair {\n            fn get(&self) -> u8 {\n                2\n            }\n        }\n        impl Tr for Other {\n            fn get(&self) -> u8 {\n                3\n            }\n        }\n    };\n}\n\n",
+        a_call,
+        c_call,
+        "outer!(D, d);\n\npub struct Pair;\npub struct Other;\n\ntwo_impls!();\n\n",
+        "pub fn read() -> u8 {\n    ",
+        read,
+        "\n}\n\npub fn unrelated() -> u8 {\n",
+        unrelated,
+        "    7\n}\n",
+    ].concat()
 }
 
-/// `make!`'s tail in [`BASE`]: the fn `$f`, whose body declares `Local` and its impl (front2
+/// `make!`'s tail in [`original`]: the fn `$f`, whose body declares `Local` and its impl (front2
 /// tables/seeds.rs `of_the_body`: its body's own store makes their heads), and reads `$n`'s.
-macro_rules! base {
-    ($a_call:literal, $c_call:literal, $unrelated:literal) => {
-        lib!(
-            "        pub fn $f() -> u8 {\n            struct Local(u8);\n            impl Local {\n                fn get(&self) -> u8 {\n                    self.0\n                }\n            }\n            Local($n::new().get()).get()\n        }\n",
-            $a_call,
-            $c_call,
-            "a()",
-            $unrelated
-        )
-    };
+fn base(a_call: &str, c_call: &str, unrelated: &str) -> std::string::String {
+    library(
+        "        pub fn $f() -> u8 {\n            struct Local(u8);\n            impl Local {\n                fn get(&self) -> u8 {\n                    self.0\n                }\n            }\n            Local($n::new().get()).get()\n        }\n",
+        a_call, c_call, "a()", unrelated,
+    )
 }
 
-const BASE: &str = base!("make!(A, a);\n", "make!(C, c);\n", "");
-/// A comment in `unrelated`'s body (R2's edit, at a fn no macro wrote).
-const COMMENTED: &str = base!("make!(A, a);\n", "make!(C, c);\n", "    // a comment\n");
-/// The first call's input edited: `A` is `B`.
-const A_RENAMED: &str = base!("make!(B, a);\n", "make!(C, c);\n", "");
-/// The other call's input edited: `C` is `E`.
-const C_RENAMED: &str = base!("make!(A, a);\n", "make!(E, c);\n", "");
-/// `make!`'s definition edited (the tail's `Local` takes `0`): every call's output moves.
-const DEFINITION: &str = lib!(
-    "        pub fn $f() -> u8 {\n            struct Local(u8);\n            impl Local {\n                fn get(&self) -> u8 {\n                    self.0\n                }\n            }\n            Local(0).get()\n        }\n",
-    "make!(A, a);\n",
-    "make!(C, c);\n",
-    "a()",
-    ""
-);
+fn original() -> std::string::String {
+    base("make!(A, a);\n", "make!(C, c);\n", "")
+}
 
-/// [`BASE`] written by hand: what each call writes, in place of the calls.
+/// `make!`'s definition edited (the tail's `Local` takes `0`): every call's output moves.
+fn definition() -> std::string::String {
+    library(
+        "        pub fn $f() -> u8 {\n            struct Local(u8);\n            impl Local {\n                fn get(&self) -> u8 {\n                    self.0\n                }\n            }\n            Local(0).get()\n        }\n",
+        "make!(A, a);\n",
+        "make!(C, c);\n",
+        "a()",
+        "",
+    )
+}
+
+/// [`original`] written by hand: what each call writes, in place of the calls.
 const TWIN: &str = concat!(
     "pub trait Tr {\n    fn get(&self) -> u8;\n}\n\n",
     "pub struct A(pub u8);\nimpl A {\n    pub fn new() -> A {\n        A(1)\n    }\n}\nimpl Tr for A {\n    fn get(&self) -> u8 {\n        self.0\n    }\n}\n",
@@ -89,10 +81,14 @@ const TWIN: &str = concat!(
 );
 
 /// THE CONTROL's fixture before its edit: `make!` writes no fn, and `read` reads nothing of it.
-const NEW_ITEM_BEFORE: &str = lib!("", "make!(A, a);\n", "make!(C, c);\n", "0", "");
+fn new_item_before() -> std::string::String {
+    library("", "make!(A, a);\n", "make!(C, c);\n", "0", "")
+}
 /// After: `make!`'s definition writes a fn `$f` (a NEW item of every call's output, so no `Item`
 /// cell a head task read before moves), and `read` calls `a`.
-const NEW_ITEM_AFTER: &str = lib!("        pub fn $f() -> u8 {\n            1\n        }\n", "make!(A, a);\n", "make!(C, c);\n", "a()", "");
+fn new_item_after() -> std::string::String {
+    library("        pub fn $f() -> u8 {\n            1\n        }\n", "make!(A, a);\n", "make!(C, c);\n", "a()", "")
+}
 
 /// What one request listed, printed (its closing line dropped) and counted.
 struct Answer {
@@ -115,7 +111,7 @@ fn request(io: &Io, workers: u32, fresh: bool, units: HeadUnits) -> Answer {
 
 /// The printed answer: each finding line and each body's note, in order.
 fn answer_lines(answer: &Answer) -> std::vec::Vec<&str> {
-    answer.lines.iter().map(std::string::String::as_str).filter(|line| line.contains("error[") || line.contains("warning[") || line.starts_with("note:")).collect()
+    answer.lines.iter().map(|line| line.as_str()).filter(|line| line.contains("error[") || line.contains("warning[") || line.starts_with("note:")).collect()
 }
 
 /// Whether two answers say the same: their findings and notes, and their status.
@@ -174,7 +170,7 @@ fn engine_expansion_heads_freeze_every_written_item() {
     for workers in [1u32, 4] {
         let written = Io::simulated(SimWorld::new(31, Limits::USUAL));
         write(&written, "Cargo.toml", MANIFEST);
-        write(&written, "src/lib.rs", BASE);
+        write(&written, "src/lib.rs", &original());
         let macro_answer = request(&written, workers, true, HeadUnits::Each);
         written_heads_hold("written by macros", &macro_answer);
         let by_hand = Io::simulated(SimWorld::new(31, Limits::USUAL));
@@ -199,7 +195,12 @@ fn engine_expansion_heads_freeze_every_written_item() {
 fn engine_expansion_heads_edit_rows() {
     let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
     write(&io, "Cargo.toml", MANIFEST);
-    write(&io, "src/lib.rs", BASE);
+    let source = original();
+    let commented = base("make!(A, a);\n", "make!(C, c);\n", "    // a comment\n");
+    let a_renamed = base("make!(B, a);\n", "make!(C, c);\n", "");
+    let c_renamed = base("make!(A, a);\n", "make!(E, c);\n", "");
+    let changed = definition();
+    write(&io, "src/lib.rs", &source);
     let cold = request(&io, 2, true, HeadUnits::Each);
     written_heads_hold("cold", &cold);
     // Each row's edit is one entry's from the row before (the definition's: its own entry, if
@@ -208,13 +209,13 @@ fn engine_expansion_heads_edit_rows() {
         // A comment is no token: since item keys are from tokens (lane K1, 2026-11-18) the edit
         // moves no head task's key (first run: 0 entered, the answer a fresh request's). It was
         // 1 while a fn's head task held its text's bytes.
-        ("a comment in an unrelated fn", COMMENTED, 0..=0),
-        ("the comment taken out", BASE, 0..=0),
-        ("`make!(A, a)` is `make!(B, a)`", A_RENAMED, 1..=1),
-        ("`make!(B, a)` back", BASE, 1..=1),
-        ("`make!(C, c)` is `make!(E, c)`, the other call of the file", C_RENAMED, 1..=1),
-        ("`make!(E, c)` back", BASE, 1..=1),
-        ("`make!`'s definition edited", DEFINITION, 3..=4),
+        ("a comment in an unrelated fn", &commented, 0..=0),
+        ("the comment taken out", &source, 0..=0),
+        ("`make!(A, a)` is `make!(B, a)`", &a_renamed, 1..=1),
+        ("`make!(B, a)` back", &source, 1..=1),
+        ("`make!(C, c)` is `make!(E, c)`, the other call of the file", &c_renamed, 1..=1),
+        ("`make!(E, c)` back", &source, 1..=1),
+        ("`make!`'s definition edited", &changed, 3..=4),
     ];
     for (row, text, heads) in rows.iter() {
         write(&io, "src/lib.rs", text);
@@ -245,7 +246,7 @@ const LATER_AFTER: &str = concat!(
 );
 
 /// One control case: (its name, the files before, after, whether the plant must go stale).
-type Case = (&'static str, &'static str, &'static str, bool);
+type Case<'a> = (&'static str, &'a str, &'a str, bool);
 
 /// THE CONTROL (rule 23): THE PLANT `HeadUnits::NoExpansionReads` drops every head task's read
 /// of its calls' expansion records (engine_heads.rs `heads_of`).
@@ -255,13 +256,15 @@ type Case = (&'static str, &'static str, &'static str, bool);
 ///   `NameCell::Expansion` only for a head it freezes). Under the plant the task is not entered,
 ///   `m`'s head is no task's, and `read` is refused where a fresh request checks it: the oracle
 ///   catches the stale head. With the rule the expansion read moves and the task is entered.
-/// - `make!`'s definition writes a new fn under every call (`NEW_ITEM_*`; the first run's
-///   fixture): the calls' head tasks already read their expansion through the heads they froze
+/// - From [`new_item_before`] to [`new_item_after`], `make!` writes a new fn under every call.
+///   The calls' head tasks already read their expansion through the heads they froze
 ///   (`text_marks`), so the plant goes NOT stale; printed with the kind of each moved read
 ///   (`moved_reads`) as the witness of which read carried it.
 #[test]
 fn engine_expansion_heads_plant_drops_expansion_reads() {
-    let cases: [Case; 2] = [("a call's first head", LATER_BEFORE, LATER_AFTER, true), ("a new fn under calls that already write heads", NEW_ITEM_BEFORE, NEW_ITEM_AFTER, false)];
+    let before = new_item_before();
+    let after = new_item_after();
+    let cases: [Case<'_>; 2] = [("a call's first head", LATER_BEFORE, LATER_AFTER, true), ("a new fn under calls that already write heads", &before, &after, false)];
     for (case, before, after, plant_stale) in cases.iter() {
         for (units, stale) in [(HeadUnits::Each, false), (HeadUnits::NoExpansionReads, *plant_stale)] {
             let io = Io::simulated(SimWorld::new(41, Limits::USUAL));

@@ -46,11 +46,11 @@ pub trait Real:
     fn bits_sub(a: Self::Bits, b: Self::Bits) -> Self::Bits;
     /// Wrapping product of bits.
     fn bits_mul(a: Self::Bits, b: Self::Bits) -> Self::Bits;
-    /// Logical shift left by a constant (`by < 64`).
+    /// Logical shift left by a constant modulo 64.
     fn bits_shl(a: Self::Bits, by: u32) -> Self::Bits;
-    /// Logical shift right by a constant (`by < 64`).
+    /// Logical shift right by a constant modulo 64.
     fn bits_shr(a: Self::Bits, by: u32) -> Self::Bits;
-    /// Logical shift left of each lane by that lane's amount (each `< 64`).
+    /// Logical shift left of each lane by that lane's amount modulo 64.
     fn bits_shl_each(a: Self::Bits, by: Self::Bits) -> Self::Bits;
     /// Unsigned `a < b` per lane.
     fn bits_lt(a: Self::Bits, b: Self::Bits) -> Self::Mask;
@@ -145,15 +145,15 @@ impl Real for f64 {
     }
     #[inline]
     fn bits_shl(a: u64, by: u32) -> u64 {
-        a << by
+        a.wrapping_shl(by)
     }
     #[inline]
     fn bits_shr(a: u64, by: u32) -> u64 {
-        a >> by
+        a.wrapping_shr(by)
     }
     #[inline]
     fn bits_shl_each(a: u64, by: u64) -> u64 {
-        a << by
+        a << (by & 63)
     }
     #[inline]
     fn bits_lt(a: u64, b: u64) -> bool {
@@ -243,15 +243,15 @@ impl<const N: usize> Real for Simd<f64, N> {
     }
     #[inline]
     fn bits_shl(a: Simd<u64, N>, by: u32) -> Simd<u64, N> {
-        a << u64::from(by)
+        a << u64::from(by & 63)
     }
     #[inline]
     fn bits_shr(a: Simd<u64, N>, by: u32) -> Simd<u64, N> {
-        a >> u64::from(by)
+        a >> u64::from(by & 63)
     }
     #[inline]
     fn bits_shl_each(a: Simd<u64, N>, by: Simd<u64, N>) -> Simd<u64, N> {
-        a << by
+        a << (by & Self::bits(63))
     }
     #[inline]
     fn bits_lt(a: Simd<u64, N>, b: Simd<u64, N>) -> Mask<i64, N> {
@@ -271,8 +271,7 @@ impl<const N: usize> Real for Simd<f64, N> {
     }
     #[inline]
     fn fma(self, a: Self, b: Self) -> Self {
-        let (x, a, b) = (self.to_array(), a.to_array(), b.to_array());
-        Simd::from_array(core::array::from_fn(|i| core::f64::math::mul_add(x[i], a[i], b[i])))
+        Self::map3(self, a, b, core::f64::math::mul_add)
     }
     #[inline]
     fn lt(self, o: Self) -> Mask<i64, N> {
@@ -296,20 +295,25 @@ impl<const N: usize> Real for Simd<f64, N> {
     }
     #[inline]
     fn map2(a: Self, b: Self, f: impl Fn(f64, f64) -> f64) -> Self {
-        let (a, b) = (a.to_array(), b.to_array());
-        Simd::from_array(core::array::from_fn(|i| f(a[i], b[i])))
+        let mut out = a.to_array();
+        for (x, y) in out.iter_mut().zip(b.to_array()) {
+            *x = f(*x, y);
+        }
+        Simd::from_array(out)
     }
     #[inline]
     fn map3(a: Self, b: Self, c: Self, f: impl Fn(f64, f64, f64) -> f64) -> Self {
-        let (a, b, c) = (a.to_array(), b.to_array(), c.to_array());
-        Simd::from_array(core::array::from_fn(|i| f(a[i], b[i], c[i])))
+        let mut out = a.to_array();
+        for ((x, y), z) in out.iter_mut().zip(b.to_array()).zip(c.to_array()) {
+            *x = f(*x, y, z);
+        }
+        Simd::from_array(out)
     }
     #[inline]
     fn map_triple(self, f: impl Fn(f64) -> (f64, f64, f64)) -> (Self, Self, Self) {
-        let a = self.to_array();
-        let (mut p, mut q, mut r) = ([0.0; N], [0.0; N], [0.0; N]);
-        for i in 0..N {
-            (p[i], q[i], r[i]) = f(a[i]);
+        let (mut p, mut q, mut r) = (self.to_array(), [0.0; N], [0.0; N]);
+        for ((x, y), z) in p.iter_mut().zip(&mut q).zip(&mut r) {
+            (*x, *y, *z) = f(*x);
         }
         (Simd::from_array(p), Simd::from_array(q), Simd::from_array(r))
     }

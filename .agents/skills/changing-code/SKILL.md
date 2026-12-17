@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "Use before designing or refactoring Blaze code, moving APIs, adding crates or lints, removing duplicates, optimizing a system, or fixing a recurring failure. Covers compiler architecture, whole-tree migrations, syntax-aware edits, and pre-PR duplication checks. For durable or concurrent state tests, use the testing skill."
+description: "Use before designing, changing or refactoring Blaze code, moving APIs, adding crates or lints, optimizing or fixing recurring failures. Default to Blaze type proofs for state transitions, bounds, verified inputs, region roles, effects and errors. Covers sans-IO architecture, whole-tree migrations, syntax-aware edits and duplication checks. See testing for durable or concurrent state."
 ---
 
 # Changing code across blaze
@@ -11,61 +11,42 @@ Merged into rule 72, `edit-rust-by-syntax` (`changing-code` skill).
 
 ## sans-io-cores (rule 14)
 
-**Functional-first 85/15 core idiom:** prefer pure functional data transforms (~85% of core logic:
-`using {}` / `using out: Alloc`, `Soa`+`Idx` pipelines, `map`/`filter`/`reduce`/`tabulate`, linear
-FBIP, `bstd::automaton`/Datalog) inside `#![blaze::sans_io]` cores, confining explicit mutation
-(`&self.{mut a}`, `region`, `x.do`) to the ~15% inherently stateful seams (hash tables, rings,
-WAL/CAS, OS drivers). Every core (a scheduler decision, a protocol, a retry or backoff policy, a
-lease, a maintainer's plan) is a synchronous state machine that reads time only from an injected
-clock (`advance_clock(now)`), owns no socket, file, thread, timer or sleep, and hands back decisions
-and deadlines (`take_decisions`, `next_deadline`). Drivers do the IO and stay thin. A test replays a
-transcript with no real clock, and a deterministic simulation test drives the core through
-`blaze_core::sim::Sim` (`testing` skill): a core that does its own IO cannot be simulated, so it
-cannot be proven. Protocol code is a core too: an HTTP client or server, TLS (through rustls's own
-byte-in/byte-out `Connection`, never `tokio-rustls`), the client's wire protocol to a build's helper
-process, a shared-cache or registry client. Its interface is bytes in, bytes and events out, so any
-IO backend can drive it by writing one thin driver, with no change to the core. A dependency that
-ties protocol logic to one runtime (hyper's connectors, hyper-util, reqwest, tokio-rustls) is
-replaced by a core and a driver, not wrapped. Persisted state is a core too: a writer of files that
-must survive a crash (a manifest, a journal, a history, a store) asks for each write, sync, rename,
-delete and lock as a blaze-core `Effect` and takes `Completion`s, so `Sim` sees every one and can
-tear what was not synced; its durability is the order of the effects it emits, never a direct
-`fsync`, `F_FULLFSYNC` or `flock`. Each core module carries `#![blaze::sans_io]` and
-`#![deny(blaze::sans_io_core)]`: the lint walks every call the module makes, through workspace
-functions, and refuses the clock, `std::fs`, `std::thread`, `std::net`, `std::process`, `std::env`,
-OS randomness and `libc`/`rustix`/`nix`. What a core needs of its process beyond IO (its pid,
-whether another process lives, symbols to name a stack) comes through a trait the driver implements,
-passed via `using` / `&dyn` or a strategy parameter: calls through it are the driver's, not the
-core's. Drivers are separate, unmarked modules, so the exemption is by module, never by an allow on
-a line. A core's errors carry the path the driver will report, and a step that waits on no effect is
-a typed error (`bounded-progress`). There is no part of blaze this does not cover: the request loop
-(one command's process), a build's helper process (no `watch`: nothing builds unless asked), the
-build plan and the scheduler, the file watcher, the store, the linker's writes, the launcher, the
-client, the hub. Logic that does its own IO (reads a file, the clock or the environment, starts a
-thread or a process, opens a socket, sleeps) is not finished work, whoever wrote it and however long
-it has been there. When you meet such code in what you are changing, cut the seam in the same change
-without being asked: the decisions go into a core, the IO into a driver that only performs effects
-and returns completions; when it is too large for the change, record a fact/gotcha in
-`agents/kb/facts.jsonl` via `scripts/src/bin/kb.rs` naming the file and what blocks it, and record a
-decision row if it needs one. One implementation, the real one: the code that ships is the code the
-simulation runs. A fake, mock, stub, test double or second model written because the real code could
-not run in a test (a simulated request loop beside the real one, a toy scheduler in a test, a
-hand-written in-memory store with its own logic) is a duplicate (`one-concept-one-home`) that proves
-nothing about what ships: make the real code sans-IO, drive it with `Sim`, and delete the fake in
-the same change. What stays outside the cores is only the drivers, and a driver holds no decision:
-no branch on state, no retry, no ordering choice; if a driver needs a test of its logic, that logic
-belongs in the core. The same unifying goes for two cores that decide the same thing: merge them and
-ban the removed name.
+Every core is a synchronous state machine. Mark core modules `#![blaze::sans_io]` and
+`#![deny(blaze::sans_io_core)]`. Mark pure decisions `#[blaze::pure]`. Prefer functional transforms
+(~85% of logic, `Soa` + `Idx`, map/filter/reduce/tabulate, linear FBIP, `bstd::automaton`/Datalog).
+Confine mutation (`&self.{mut a}`, `region`, `x.do`) to stateful operations such as ring updates.
+
+- **Allocation.** Pass `using alloc` with distinct region types for temporary `Scratch` and retained
+  `Stretch` storage. Require the destination role in the signature so a scratch allocation cannot
+  escape into a retained result. Never store an allocator in a core ADT.
+- **Effects.** Only thin, separate driver modules receive `using fs` and `using env`. Pass observed
+  values, process facts and time (`advance_clock(now)`) into the core. The transitive lint rejects
+  ambient clock, file, network, thread, process, environment, randomness and OS calls, including
+  through workspace helpers. No line exemptions. Daemons and tests replay the same inputs.
+- **Decisions.** The core owns scheduling, leases, retries, ordering and deadlines
+  (`take_decisions`, `next_deadline`). Drivers execute effects and return completions. Report the
+  path on failure and a typed error on a stalled step with no pending effect (`bounded-progress`).
+  Protocols take bytes and emit bytes and events. Use rustls's byte-oriented `Connection` for TLS.
+  Replace runtime-bound connectors (hyper, reqwest, tokio-rustls) with this split.
+- **Durability.** Request every write, sync, rename, delete and lock as a blaze-core `Effect`.
+  Advance on `Completion` so `blaze_core::sim::Sim` can tear unsynced writes and check ordering.
+  Replay a clock-free transcript and simulate the production core. Delete duplicate models and
+  mocks. Merge cores that make the same decision and ban the removed name.
+
+Apply this split from request loop and build helper (build only on request) through scheduler,
+watcher, store, linker, launcher, client and hub. Extract embedded IO in the same change. If blocked,
+record the file and blocker in `agents/kb/facts.jsonl` via `scripts/src/bin/kb.rs` and a decision
+row when needed.
 
 ## whole-ports (rule 24)
 
-**Subtraction-First / Delete-on-Sight.** Zero backward compatibility. Ship the cleanest 2040
-abstraction in one atomic whole-tree port. Replace IRs, backends and containers in a single cut.
-Port every caller, sibling command (`check`, `build`, `run`, `test`), script, workflow and doc together
-using `blaze codemod`, astlog, `ast-grep` or parallel agents. Keep every save point compiling.
-Delete old shapes, shims, synonyms, aliases, `#[deprecated]` wrappers, legacy modules and dual paths
-or decoders across language syntax, `bstd`, types, methods, APIs, CLI, config keys, env vars,
-on-disk formats and wire protocols.
+**Break public APIs freely whenever a cleaner, safer, or canonical shape exists.** Across `bstd`,
+compiler crates, runtime, CLI, and tools, never preserve an outdated or panicking public API for
+compatibility — break it cleanly, migrate every workspace caller, sibling command, script,
+workflow, and doc in one atomic whole-port, and delete old paths, shims, aliases, deprecated
+wrappers, and dual decoders. Apply this to syntax, IRs, backends, containers, configuration,
+environment variables, disk formats, and wire protocols. Use `blaze codemod`, astlog, `ast-grep`,
+or parallel agents. Keep every save point compiling.
 
 Apply the same rule to build, CI and developer infrastructure. Whenever you see a slow runner,
 OS matrix, sidecar script/workspace, duplicate workflow/job, dead crate, dual pipeline or wrapper,
@@ -100,16 +81,15 @@ in one enum or `const` table (`bstd::reflect::Enum` / `#[comptime]`). Share form
 and escaping helpers across modules, crates and tests. CLIs use `bstd::cli`, never `clap`.
 `blaze-cli-spec` (`BLAZE_APP`) alone defines `blaze` and `blaze-shell` completions.
 
-**Four orthogonal PL unifications** (`own-the-language`)
+**Give each proof one owner.** The module that checks an invariant owns its constructor and
+exports the proof to every sink (rule 73). Share a single pattern type for each subset of
+`Expr`, `Pat`, `Def`, `Op` or `PNode`. Delete parallel predicates, validity flags and raw overloads.
+Deny `wildcard-enum-match` globally (#3828). Match every finite enum explicitly, never with
+`_ =>`, so a new variant forces every consumer to decide how to handle it.
 
-- Lower `#[track_caller]` (`using caller: Location`), `using alloc: Alloc<'_>` and trait witnesses
-  through one `using` capability mechanism with no side channels.
-- Classify `Expr`, `Pat`, `Def`, `Op` and `PNode` via pattern-typed subsets or exhaustive enums.
-  Deny `wildcard-in-ir-match` on IR enums and remove duplicate `_ =>` classifiers.
-- Preserve causes via structural union errors (`ErrA | ErrB`) or attached causes. Never use
-  lossy `map_err(|_| Generic)`.
-- Lower `Drop`, `DropWith` and `#[blaze::linear]` to one `LinearObligation` and async, actors
-  and generators to one `machine`.
+Use the common lowerings in `own-the-language` (rule 55) for capabilities, linear obligations
+and machines. Propagate `ErrA | ErrB` through callers and retain the cause when adding context.
+Never discard failures with `.ok()`, `continue` or `map_err(|_| Generic)`.
 
 On duplicate logic, scattered literals or redundant wrappers/sidecars, spawn a subagent to
 unify the home, sweep callers, ban copies via a gate or lint (`edit-rust-by-syntax`)
@@ -365,42 +345,61 @@ Use name resolution to cover imports, renames, globs and re-exports. See docs/pl
 
 ## type-then-lint-then-rule (rule 73)
 
-When you see suboptimal, WET, drifted, slow, or error-prone code (yours, a lane's, or existing in
-the tree), diagnose **why** it was written that way and make the old/slow way impossible along this
-strict ladder, deleting old paths in one whole-port (`whole-ports`), then sweep the whole class and
-land it agentically (PR + smoke + admin-merge). (1) **Language/`#[comptime]` or `bstd` primitive ->
-closed/proof type** so the wrong, slow, copying, or duplicated code cannot even be written: `using`
-explicit capabilities, `machine` protocol/state-machine types, `#[blaze::linear]` obligations,
-`#[repr(wire)]` zero-copy wire layouts, `#[repr(soa)]` cache-line-packed layouts, unified `using
-alloc` `bstd` containers (`Soa`, `Buckets`, `Lists`, `BitCol`), `#[comptime]` reflection
-(`bstd::reflect::Enum`), an allocator parameter with no default, a position type that is
-item-relative, a lock that cannot be made without a name, a key type built only from all its inputs,
-one home for a closed vocabulary, a tool whose only mode is the right one. Embrace the newtype: when
-a number, a string or a `bool` means something (an id, an index into one table, a byte offset, a
-line, a length, a count, a tick, a size in bytes, a percentage, a name of one kind), wrap it, even
-for one use, and when in doubt, wrap; it costs nothing at run time. A key, a digest or an id is its
-own type per kind (a digest per record kind, a dense id per table), never raw bytes, a `u64` or a
-`usize`; a length, an offset or a count has checked arithmetic; item-relative and absolute positions
-are two types (`item-relative-positions`); a state is an enum or a typestate, not a flag beside the
-data; a unit (bytes, pages, nanoseconds) is in the type. A value that must be handed over or
-consumed (a lease, a reservation, a write to commit or abort) is linear (`#[blaze::linear]`):
-dropping it is an error. What was checked is a proof type only its checker can make (`verify-once`).
-At function and capability boundaries, a bare `bool` flag is a two-variant enum or a
-`#[blaze::args]` options struct (`options-struct`), adjacent parameters of one primitive type are
-avoided (`blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`), a result
-is a named struct, never an anonymous tuple like `(Option<T>, bool)` or `Option<(A, B, C)>`
-(`blaze::anon_tuple_return`), and capabilities narrow monotonically (`Dir<ReadOnly, Flat>`, `Leaf`,
-`Budget`). Where the language cannot state the type, extend the language (`own-the-language`). (2)
-Where no type can hold it, make it loud: the wrong thing fails at once, naming itself. (3)
-**Deny-by-default compiler lint or ambient ratchet** — a `blaze-lint` with a MachineApplicable fix,
-an `ambient` ratchet (`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant.
-Deny by default and sweep the whole tree in the same change.
-(4) **Instruction/skill/rule last:** only last, a line in
-`AGENTS.md`, a skill, or a how-to, because prose relies on its reader and is the
-weakest guard. Design every API so the obvious call is the correct one: the safe form is the short
-one, and the risky form is longer and named for its risk. Before adding a lint, list the lints that
-already cover the same mistake in `crates/blaze-lint/src` and extend the one that
-covers it, or say in the change why none does.
+**Default to Blaze type proofs across the tree.** Start at the sink. Identify what it assumes,
+who can establish that fact and when it expires. Make the shortest call require that evidence.
+Apply these steps in order and port all callers together (`whole-ports`).
+
+1. **Encode the invariant in the API.** Change public signatures to require canonical types
+   (`cap::Vec`/`BrandedVec` store zero allocator bytes). Replace panics with typed `Result`s
+   where failure remains possible. Extend missing primitives (`own-the-language`).
+   - **Bounds and identity.** Use refined pattern types (`T is P`, e.g. `u16 is 0..64` for a
+     64-bit shift count). Check dynamic inputs once. Give each ID, table index, digest, key,
+     name, unit and position kind its own type, even for one use. Use checked arithmetic for
+     lengths, offsets and counts. Keep absolute and item-relative positions distinct.
+   - **Verified inputs.** Restrict construction with `#[blaze::verified_by(fn)]` or a private
+     constructor. Require `ClosedBundle` to publish, `CheckedValue` to consume a validated value,
+     `CodeUnit` or `CompleteListing` to hash complete inputs, and `ExhaustedWorklist` to cache
+     a negative result (`verify-once`). Reject unchecked inputs at compile time.
+   - **Transitions.** Put the obligation in a `#[blaze::linear]` token or variant. Enter
+     `TxState::Publishing` before fallible publication and carry partial reads in `ReadProgress`.
+     Every exit, including `?`, must discharge the obligation or preserve it for recovery.
+     Never carry irreversible state across `?` in a bare `bool`.
+   - **Interfaces.** Narrow capabilities monotonically (`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`,
+     rule 14). Use enums or `#[blaze::args]` options for choices and named structs for results.
+     Avoid swappable primitive arguments and anonymous tuples (`blaze::bool_param`,
+     `blaze::swappable_parameters`, `blaze::primitive_meaning`, `blaze::anon_tuple_return`).
+2. **Prove behavior.** For pure LIR/codegen algebra and bitwidth rewrites or small state-machine
+   protocols, write native `requires` / `ensures` / `recommends` / `decreases` / `invariant`
+   clauses (with named return `-> (r: T)`) verified by `blaze-prove` (`blaze check --verify`)
+   over `blaze-verify::solver` (QF_IDL, congruence closure, intervals) and `blaze_cert::bv_lrat`
+   (native bitvector CDCL+LRAT for LIR translation validation, never Z3), paired with `< 5 s`
+   runtime tests and `blaze-sim` differential oracles (rule 74). Report any remaining dynamic
+   violation immediately with its cause.
+3. **Enforce remaining constraints mechanically.** List matching lints in `crates/blaze-lint/src`
+   and extend one or explain why none fits. Use a deny-by-default lint with a MachineApplicable
+   fix, an `ambient` ratchet, a gate or a simulation invariant. Sweep the whole tree.
+4. **Use prose last.** Put residual guidance in the narrowest applicable skill before considering
+   an always-on rule.
+
+**Preserve six safety guarantees by construction.** `crates/edition` defines the canonical
+policy queries on `PackageEdition`, `BlazeEdition` and `Edition`. Use `PackageEdition` for
+manifests because `Edition` records only Rust syntax. All six queries (including
+`is_blaze_safe_by_default`) return `false` for Rust 2015–2024 to preserve crates.io parity
+and `true` for `blaze-2026.11` and later Blaze editions. The compiler, lints and `bstd`
+enforce the returned policy.
+
+- Deny production `unwrap`, `expect`, `todo!`, `unimplemented!`, `unreachable!`, `panic!`,
+  unchecked indexing and narrowing `as` casts (`denies_prod_panics`).
+- Default to `#![forbid(unsafe_code)]` (`forbids_unsafe_by_default`). Use semantic
+  `Published*` atomics and `#[blaze::linear]` FDs.
+- Bound wire allocations with `WireSlice::checked_reserve_count` and recursion with
+  `Depth<MAX>` (`enforces_bounded_wire_alloc`).
+- Use `OrderMap` for output and hashes. Never depend on unordered `HashMap::iter`
+  (`requires_deterministic_collections`). Keep spans item-relative with `RelSpan`.
+- Exclude NaN and infinity with `FiniteF32`/`FiniteF64`. Require `Align` for power-of-two alignment.
+- Name every finite-enum variant (`denies_finite_enum_wildcards`). Independently, the Blaze
+  workspace bans wildcard arms on finite enums for every edition. Mark bootstrap crates
+  `#[blaze::stage0]`.
 
 ## correct-by-construction (rule 76)
 

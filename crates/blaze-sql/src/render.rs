@@ -13,7 +13,6 @@
 
 #![blaze::sans_io]
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
@@ -23,7 +22,7 @@ use crate::ast::{
     self, CallArgs, CompareOp, Expr, ExprKind, JoinKind, Name, ResultColumn, Span, Statement,
     TableRef, UnaryOp,
 };
-use crate::desc::{Backend, Param, Rendered, Slot, Storage};
+use crate::desc::{Backend, Rendered, Slot, Storage};
 use crate::funcs::{self, Postgres};
 use crate::infer::{self, Cx, Entry, TypeError, keyword};
 // The one bound on nesting, the parser's: rendering recurses once per level, and the checker
@@ -129,7 +128,7 @@ pub enum RenderError {
     TooDeep { span: Span },
     /// An `offset` with no `limit`, which the parser refuses: a tree built by hand.
     OffsetWithoutLimit { span: Span },
-    /// Writing a number into the text failed.
+    /// A name cannot be represented by the engine or formatting a number failed.
     Format(fmt::Error),
 }
 
@@ -185,7 +184,7 @@ impl fmt::Display for RenderError {
                 span.start, span.end
             ),
             RenderError::Format(error) => {
-                write!(f, "writing a number into the statement's text failed: {error}")
+                write!(f, "writing a SQL identifier or number failed: {error}")
             }
         }
     }
@@ -201,28 +200,28 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     list_lens: &[u32],
     alloc: B,
 ) -> Result<Rendered<B>, RenderError> {
-    let params = &checked.description.params[..];
-    let mut list_of = Vec::with_capacity_in(params.len(), alloc);
+    let params = checked.description.params.as_slice();
+    let mut by_name = infer::NameIndex::new(alloc);
     let mut lists: usize = 0;
-    for param in params {
-        if param.list {
-            list_of.push(Some(lists));
+    for (index, param) in params.iter().enumerate() {
+        // Count even missing lengths to report the full mismatch before rendering.
+        let list_len = if param.list {
+            let len = list_lens.get(lists).copied();
             lists = lists.saturating_add(1);
+            len
         } else {
-            list_of.push(None);
-        }
+            None
+        };
+        // Inference emits each parameter once, in first-use order.
+        let entry = ParamAt { index, list_len, number: UNNUMBERED };
+        let _ = by_name.insert(param.name, false, entry);
     }
     if lists != list_lens.len() {
         return Err(RenderError::ListLens { expected: lists, found: list_lens.len() });
     }
-    let mut numbers = Vec::with_capacity_in(params.len(), alloc);
-    numbers.resize(params.len(), UNNUMBERED);
     let mut writer = Writer {
         backend,
-        params,
-        list_lens,
-        list_of: list_of.into_boxed_slice(),
-        numbers,
+        by_name,
         text: Vec::new_in(alloc),
         slots: Vec::new_in(alloc),
         placeholders: 0,
@@ -233,9 +232,9 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     Ok(Rendered { text: writer.text, slots: writer.slots })
 }
 
-/// In `numbers`: the parameter has no placeholder yet.
+/// The parameter has no placeholder yet.
 const UNNUMBERED: u32 = 0;
-/// In `numbers`: a SQLite list parameter, written once.
+/// A SQLite list parameter, written once even when empty.
 const LIST_WRITTEN: u32 = u32::MAX;
 
 /// The base numbers are written in.
@@ -251,11 +250,12 @@ enum Membership {
     NotIn,
 }
 
-/// A parameter of the description: its index there, and that index as a [`Slot`] names it.
+/// Keep the binding state on the name's trie node, including zero-length lists.
 #[derive(Clone, Copy, Debug)]
 struct ParamAt {
     index: usize,
-    slot: u32,
+    list_len: Option<u32>,
+    number: u32,
 }
 
 /// A statement that does not type against its own schema while it is rendered: the checker
@@ -279,24 +279,19 @@ impl<B: Allocator> fmt::Write for Bytes<'_, B> {
     }
 }
 
-struct Writer<'c, 's, B: Allocator + Copy> {
+struct Writer<'s, B: Allocator + Copy> {
     backend: Backend,
-    params: &'c [Param<'s>],
-    list_lens: &'c [u32],
-    /// Per parameter: its index in `list_lens`, or `None` for a scalar.
-    list_of: Box<[Option<usize>], B>,
-    /// Per parameter: its placeholder number, [`UNNUMBERED`] or [`LIST_WRITTEN`].
-    numbers: Vec<u32, B>,
+    by_name: infer::NameIndex<'s, ParamAt, B>,
     text: Vec<u8, B>,
     slots: Vec<Slot, B>,
     /// How many placeholders `slots` holds, as their numbers count.
     placeholders: u32,
-    /// The typer, run again for the scope and a `sum`'s argument.
+    /// The typer, run again for scope, aggregate arguments and casts.
     cx: Cx<'s, B>,
     depth: u32,
 }
 
-impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
+impl<'s, B: Allocator + Copy> Writer<'s, B> {
     fn put(&mut self, s: &str) {
         self.text.extend_from_slice(s.as_bytes());
     }
@@ -335,33 +330,14 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
             .map_err(RenderError::Format)
     }
 
-    /// A name of the schema, quoted.
-    fn schema_name(&mut self, name: &str) {
-        self.put("\"");
-        for piece in name.split_inclusive('"') {
-            self.put(piece);
-            if piece.ends_with('"') {
-                self.put("\"");
-            }
-        }
-        self.put("\"");
-    }
-
-    /// A name from the source (an alias), quoted: its text is the source between its quotes,
-    /// with any `""` still doubled.
-    fn source_name(&mut self, name: &str) {
-        self.put("\"");
-        self.put(name);
-        self.put("\"");
+    fn identifier(&mut self, name: &str) -> Result<(), RenderError> {
+        crate::ddl::quoted(name, self.backend, &mut Bytes(&mut self.text))
+            .map_err(RenderError::Format)
     }
 
     /// What a qualified column names its table by: its alias, or the table's schema name.
-    fn entry_name(&mut self, entry: Entry<'s>) {
-        if entry.alias {
-            self.source_name(entry.name.text);
-        } else {
-            self.schema_name(entry.table.name);
-        }
+    fn entry_name(&mut self, entry: Entry<'s>) -> Result<(), RenderError> {
+        self.identifier(if entry.alias { entry.name.text } else { entry.table.name })
     }
 
     fn placeholder(&mut self, number: u32) {
@@ -379,10 +355,10 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         }
     }
 
-    /// Adds a placeholder binding `slot`, and gives its number.
-    fn push_slot(&mut self, slot: Slot, name: &Name<'_>) -> Result<u32, RenderError> {
+    /// Reject an entire list before writing any of its placeholders.
+    fn require_slots(&self, count: u32, name: &Name<'_>) -> Result<(), RenderError> {
         let limit = self.limit();
-        if self.placeholders >= limit {
+        if count > limit.saturating_sub(self.placeholders) {
             return Err(RenderError::TooManyPlaceholders {
                 backend: self.backend,
                 limit,
@@ -390,36 +366,44 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 span: name.span,
             });
         }
+        Ok(())
+    }
+
+    /// Adds a placeholder binding `slot`, and gives its number.
+    fn push_slot(&mut self, slot: Slot, name: &Name<'_>) -> Result<u32, RenderError> {
+        self.require_slots(1, name)?;
         self.slots.push(slot);
         // Below `limit`, so one more fits a u32.
         self.placeholders += 1;
         Ok(self.placeholders)
     }
 
-    fn param_index(&self, name: &Name<'_>) -> Result<ParamAt, RenderError> {
-        self.params
-            .iter()
-            .enumerate()
-            .zip(0u32..)
-            .find(|((_, param), _)| param.name == name.text)
-            .map(|((index, _), slot)| ParamAt { index, slot })
-            .ok_or(RenderError::NotInDescription {
-                param: ParamName::new(name.text),
-                span: name.span,
-            })
+    fn param_index(&self, name: &Name<'_>) -> Result<(u32, ParamAt), RenderError> {
+        let entry = self.by_name.get(name.text, false).ok_or_else(|| {
+            RenderError::NotInDescription { param: ParamName::new(name.text), span: name.span }
+        })?;
+        let Ok(slot) = u32::try_from(entry.index) else {
+            return Err(RenderError::Inconsistent { span: name.span });
+        };
+        Ok((slot, entry))
+    }
+
+    fn record_number(&mut self, name: &Name<'_>, number: u32) -> Result<(), RenderError> {
+        let entry = self.by_name.get_mut(name.text, false)
+            .ok_or(RenderError::Inconsistent { span: name.span })?;
+        entry.number = number;
+        Ok(())
     }
 
     fn param(&mut self, name: &Name<'_>) -> Result<(), RenderError> {
-        let ParamAt { index, slot } = self.param_index(name)?;
-        if self.list_of.get(index) != Some(&None) {
+        let (slot, entry) = self.param_index(name)?;
+        if entry.list_len.is_some() {
             return Err(RenderError::Inconsistent { span: name.span });
         }
-        let mut number = self.numbers.get(index).copied().unwrap_or(UNNUMBERED);
+        let mut number = entry.number;
         if number == UNNUMBERED {
             number = self.push_slot(Slot::Scalar { param: slot }, name)?;
-            if let Some(entry) = self.numbers.get_mut(index) {
-                *entry = number;
-            }
+            self.record_number(name, number)?;
         }
         self.placeholder(number);
         Ok(())
@@ -427,11 +411,11 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
 
     /// ` in $list` after its operand.
     fn list_param(&mut self, name: &Name<'_>, membership: Membership) -> Result<(), RenderError> {
-        let ParamAt { index, slot: param } = self.param_index(name)?;
-        let Some(&Some(ord)) = self.list_of.get(index) else {
+        let (param, entry) = self.param_index(name)?;
+        let Some(len) = entry.list_len else {
             return Err(RenderError::Inconsistent { span: name.span });
         };
-        let number = self.numbers.get(index).copied().unwrap_or(UNNUMBERED);
+        let number = entry.number;
         match self.backend {
             Backend::Sqlite => {
                 if number != UNNUMBERED {
@@ -440,12 +424,8 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                         span: name.span,
                     });
                 }
-                if let Some(entry) = self.numbers.get_mut(index) {
-                    *entry = LIST_WRITTEN;
-                }
-                let Some(&len) = self.list_lens.get(ord) else {
-                    return Err(RenderError::Inconsistent { span: name.span });
-                };
+                self.require_slots(len, name)?;
+                self.record_number(name, LIST_WRITTEN)?;
                 self.put(match membership {
                     Membership::In => " in (",
                     Membership::NotIn => " not in (",
@@ -466,9 +446,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 });
                 let number = if number == UNNUMBERED {
                     let number = self.push_slot(Slot::Array { param }, name)?;
-                    if let Some(entry) = self.numbers.get_mut(index) {
-                        *entry = number;
-                    }
+                    self.record_number(name, number)?;
                     number
                 } else {
                     number
@@ -519,17 +497,19 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         }
         for (index, group) in select.group_by.iter().enumerate() {
             self.put(if index == 0 { " group by " } else { ", " });
-            self.expr(group)?;
+            self.group_or_order_term(group)?;
         }
         if let Some(having) = &select.having {
             self.spaced(keyword::HAVING);
             self.expr(having)?;
         }
+        let aliases = (!select.order_by.is_empty())
+            .then(|| infer::aliases(&select.columns, *self.text.allocator()));
         for (index, term) in select.order_by.iter().enumerate() {
             self.put(if index == 0 { " order by " } else { ", " });
-            match infer::order_alias(&term.expr, &select.columns) {
-                Some(alias) => self.source_name(alias.text),
-                None => self.expr(&term.expr)?,
+            match aliases.as_ref().and_then(|index| index.order_alias(&term.expr)) {
+                Some(alias) => self.identifier(alias.text)?,
+                None => self.group_or_order_term(&term.expr)?,
             }
             if term.descending {
                 self.put(" ");
@@ -559,12 +539,30 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         Ok(())
     }
 
+    fn group_or_order_term<X: Allocator>(&mut self, term: &Expr<'s, X>) -> Result<(), RenderError> {
+        if self.backend == Backend::Sqlite {
+            // SQLite looks through unary signs and parentheses for column positions.
+            // Keep signed integers as expressions, even for -(-1) and i64::MIN.
+            let mut inner = term;
+            while let ExprKind::Unary { op: UnaryOp::Neg, operand } = &inner.kind {
+                inner = operand;
+            }
+            if matches!(inner.kind, ExprKind::Integer(_)) {
+                self.put("(");
+                self.expr(term)?;
+                self.put(" + 0)");
+                return Ok(());
+            }
+        }
+        self.expr(term)
+    }
+
     fn table_ref(&mut self, table_ref: &TableRef<'s>) -> Result<(), RenderError> {
         let table = self.cx.table(&table_ref.table)?;
-        self.schema_name(table.name);
+        self.identifier(table.name)?;
         if let Some(alias) = &table_ref.alias {
             self.spaced(keyword::AS);
-            self.source_name(alias.text);
+            self.identifier(alias.text)?;
         }
         Ok(())
     }
@@ -580,7 +578,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 ResultColumn::Star { .. } => {
                     let mut index = 0;
                     while let Some(entry) = self.cx.entry(index).copied() {
-                        self.entry_columns(entry, &mut first);
+                        self.entry_columns(entry, &mut first)?;
                         index += 1;
                     }
                 }
@@ -589,7 +587,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     let Some(entry) = self.cx.entry(index).copied() else {
                         return Err(RenderError::Inconsistent { span: table.span });
                     };
-                    self.entry_columns(entry, &mut first);
+                    self.entry_columns(entry, &mut first)?;
                 }
                 ResultColumn::Expr { expr, alias } => {
                     if !first {
@@ -599,11 +597,11 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     self.expr(expr)?;
                     self.spaced(keyword::AS);
                     match alias {
-                        Some(alias) => self.source_name(alias.text),
+                        Some(alias) => self.identifier(alias.text)?,
                         None => match &expr.kind {
                             ExprKind::Column { table, column } => {
                                 let resolved = self.cx.resolve(table.as_ref(), column)?;
-                                self.schema_name(resolved.column.name);
+                                self.identifier(resolved.column.name)?;
                             }
                             ExprKind::Null
                             | ExprKind::Boolean(_)
@@ -634,18 +632,19 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         Ok(())
     }
 
-    fn entry_columns(&mut self, entry: Entry<'s>, first: &mut bool) {
+    fn entry_columns(&mut self, entry: Entry<'s>, first: &mut bool) -> Result<(), RenderError> {
         for column in entry.table.columns.iter() {
             if !*first {
                 self.put(", ");
             }
             *first = false;
-            self.entry_name(entry);
+            self.entry_name(entry)?;
             self.put(".");
-            self.schema_name(column.name);
+            self.identifier(column.name)?;
             self.spaced(keyword::AS);
-            self.schema_name(column.name);
+            self.identifier(column.name)?;
         }
+        Ok(())
     }
 
     fn returning<X: Allocator>(
@@ -662,16 +661,16 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
     fn insert<X: Allocator>(&mut self, insert: &ast::Insert<'s, X>) -> Result<(), RenderError> {
         let table = self.cx.table(&insert.table)?;
         self.put("insert into ");
-        self.schema_name(table.name);
+        self.identifier(table.name)?;
         self.put(" (");
         for (index, name) in insert.columns.iter().enumerate() {
             if index > 0 {
                 self.put(", ");
             }
-            let Some(column) = infer::column_of(table, name) else {
+            let Some(column) = self.cx.column_of(table, name)? else {
                 return Err(RenderError::Inconsistent { span: name.span });
             };
-            self.schema_name(column.name);
+            self.identifier(column.name)?;
         }
         self.put(") values ");
         for (index, row) in insert.rows.iter().enumerate() {
@@ -694,17 +693,17 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         let table = self.cx.enter_table(&update.table)?;
         self.put(keyword::UPDATE);
         self.put(" ");
-        self.schema_name(table.name);
+        self.identifier(table.name)?;
         for (index, assignment) in update.sets.iter().enumerate() {
             if index == 0 {
                 self.spaced(keyword::SET);
             } else {
                 self.put(", ");
             }
-            let Some(column) = infer::column_of(table, &assignment.column) else {
+            let Some(column) = self.cx.column_of(table, &assignment.column)? else {
                 return Err(RenderError::Inconsistent { span: assignment.column.span });
             };
-            self.schema_name(column.name);
+            self.identifier(column.name)?;
             self.put(" = ");
             self.expr(&assignment.value)?;
         }
@@ -718,7 +717,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
     fn delete<X: Allocator>(&mut self, delete: &ast::Delete<'s, X>) -> Result<(), RenderError> {
         let table = self.cx.enter_table(&delete.table)?;
         self.put("delete from ");
-        self.schema_name(table.name);
+        self.identifier(table.name)?;
         if let Some(filter) = &delete.filter {
             self.spaced(keyword::WHERE);
             self.expr(filter)?;
@@ -728,7 +727,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
 
     /// An operand of an operator: in parentheses unless it is a single term.
     fn operand<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<(), RenderError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let single = match &e.kind {
             ExprKind::Null
@@ -763,7 +762,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
     }
 
     fn expr<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<(), RenderError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.depth >= MAX_DEPTH {
             return Err(RenderError::TooDeep { span: e.span });
@@ -775,13 +774,20 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
     }
 
     fn expr_kind<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<(), RenderError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let postgres = self.backend == Backend::Postgres;
         match &e.kind {
             ExprKind::Null => self.put(keyword::NULL),
             ExprKind::Boolean(value) => {
-                self.put(if *value { keyword::TRUE } else { keyword::FALSE });
+                // SQLite resolves true and false as column names first. Comparisons also
+                // avoid positional integer references in ORDER BY and GROUP BY.
+                self.put(match (self.backend, *value) {
+                    (Backend::Sqlite, true) => "(1 = 1)",
+                    (Backend::Sqlite, false) => "(1 = 0)",
+                    (Backend::Postgres, true) => keyword::TRUE,
+                    (Backend::Postgres, false) => keyword::FALSE,
+                });
             }
             ExprKind::Integer(value) => {
                 self.put_u64(*value);
@@ -799,13 +805,26 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 }
             }
             ExprKind::Text(text) => {
-                self.put("'");
-                self.put(text);
+                // The lexer preserves doubled quotes. Make backslashes literal even when
+                // Postgres has standard_conforming_strings disabled.
+                if postgres && text.contains('\\') {
+                    self.put("E'");
+                    let mut rest = *text;
+                    while let Some((before, after)) = rest.split_once('\\') {
+                        self.put(before);
+                        self.put("\\\\");
+                        rest = after;
+                    }
+                    self.put(rest);
+                } else {
+                    self.put("'");
+                    self.put(text);
+                }
                 self.put("'");
             }
             ExprKind::Blob(hex) => {
                 if postgres {
-                    self.put("'\\x");
+                    self.put("E'\\\\x");
                     self.put(hex);
                     self.put("'::bytea");
                 } else {
@@ -820,16 +839,14 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     let Some(entry) = self.cx.entry(resolved.entry).copied() else {
                         return Err(RenderError::Inconsistent { span: e.span });
                     };
-                    self.entry_name(entry);
+                    self.entry_name(entry)?;
                     self.put(".");
                 }
-                self.schema_name(resolved.column.name);
+                self.identifier(resolved.column.name)?;
             }
             ExprKind::Param(name) => self.param(name)?,
             ExprKind::Unary { op: UnaryOp::Neg, operand } => {
-                if let ExprKind::Integer(magnitude) = operand.kind
-                    && magnitude == i64::MIN.unsigned_abs()
-                {
+                if matches!(operand.kind, ExprKind::Integer(n) if n == i64::MIN.unsigned_abs()) {
                     // The one integer whose magnitude is no `bigint`: Postgres negates it as a
                     // numeric, SQLite reads `-9223372036854775808` as an integer.
                     self.put(if postgres {
@@ -855,7 +872,15 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     self.put(" ");
                     self.put(infer::chain_text(link.op));
                     self.put(" ");
-                    self.operand(&link.operand)?;
+                    // SQLite returns NULL on a zero divisor. Preserve that nullable
+                    // result on Postgres without evaluating the divisor twice.
+                    if postgres && matches!(link.op, ast::ChainOp::Div | ast::ChainOp::Rem) {
+                        self.put("nullif(");
+                        self.expr(&link.operand)?;
+                        self.put(", 0)");
+                    } else {
+                        self.operand(&link.operand)?;
+                    }
                 }
             }
             ExprKind::Compare {
@@ -962,10 +987,42 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     | Storage::Text
                     | Storage::Blob),
             } => {
+                let source = if postgres {
+                    match self.cx.synth(operand)? {
+                        infer::Shape::Typed(ty) => ty.storage,
+                        infer::Shape::Param(_) | infer::Shape::Null => *to,
+                    }
+                } else {
+                    *to
+                };
+                // Postgres bytea casts interpret escapes or print a hex representation.
+                // SQLite's text/blob cast preserves the actual UTF-8 bytes.
+                let encode = source != Storage::Blob && *to == Storage::Blob;
+                if encode {
+                    self.put("pg_catalog.convert_to(");
+                }
                 self.put(CAST_OPEN);
-                self.expr(operand)?;
+                if source == Storage::Blob && *to != Storage::Blob {
+                    self.put("pg_catalog.convert_from(");
+                    self.expr(operand)?;
+                    self.put(", 'UTF8')");
+                } else if source == Storage::Real && *to == Storage::Integer {
+                    // Postgres rounds a float8 cast to bigint, SQLite truncates.
+                    self.put("pg_catalog.trunc(");
+                    self.expr(operand)?;
+                    self.put(")");
+                } else if source == Storage::Boolean && *to != Storage::Boolean {
+                    // Postgres has a boolean-to-int4 cast. The outer cast supplies
+                    // the described wire type, including bigint instead of int4.
+                    self.put(CAST_OPEN);
+                    self.expr(operand)?;
+                    self.put(" as integer)");
+                } else {
+                    self.expr(operand)?;
+                }
                 self.spaced(keyword::AS);
-                self.put(match (to, postgres) {
+                let target = if encode { Storage::Text } else { *to };
+                self.put(match (target, postgres) {
                     (Storage::Boolean, true) => engine_type::BOOLEAN,
                     (Storage::Integer, true) => engine_type::BIGINT,
                     (Storage::Real, true) => "double precision",
@@ -977,6 +1034,9 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     (Storage::Blob, false) => engine_type::BLOB,
                 });
                 self.put(")");
+                if encode {
+                    self.put(", 'UTF8')");
+                }
             }
             ExprKind::Call { function, args: args @ (CallArgs::Star | CallArgs::List { .. }) } => {
                 self.call(function, args, e.span)?
@@ -993,7 +1053,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         args: &CallArgs<'s, X>,
         at: Span,
     ) -> Result<(), RenderError> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let Some(function) = funcs::lookup(name) else {
             return Err(RenderError::Inconsistent { span: at });
@@ -1048,4 +1108,48 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn zero_divisors_are_guarded_without_folding_signed_overflow() {
+    use blaze_own::testing::TestHeap;
+
+    let schema = crate::schema::Schema { tables: &[] };
+    let checked = crate::check(
+        &schema,
+        "select 0 / 0 as d, 1 % 0 as m, -9223372036854775808 / -1 as q",
+        TestHeap,
+    )
+    .unwrap();
+    let sqlite = render(&checked, Backend::Sqlite, &[], TestHeap).unwrap();
+    assert_eq!(
+        sqlite.text.as_slice(),
+        br#"select 0 / 0 as "d", 1 % 0 as "m", (-9223372036854775808) / (-1) as "q""#
+    );
+    let pg = render(&checked, Backend::Postgres, &[], TestHeap).unwrap();
+    assert_eq!(
+        pg.text.as_slice(),
+        b"select 0::bigint / nullif(0::bigint, 0) as \"d\", 1::bigint % nullif(0::bigint, 0) as \"m\", \
+          ((-9223372036854775808)::bigint) / nullif(-1::bigint, 0) as \"q\""
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn sqlite_signed_integer_terms_are_values() {
+    use blaze_own::testing::TestHeap;
+
+    let schema = crate::schema::Schema { tables: &[] };
+    let checked = crate::check(
+        &schema,
+        "select count(*) as n group by -1 order by -(-1), -9223372036854775808, -0.0",
+        TestHeap,
+    )
+    .unwrap();
+    let out = render(&checked, Backend::Sqlite, &[], TestHeap).unwrap();
+    assert_eq!(
+        out.text.as_slice(),
+        br#"select count(*) as "n" group by (-1 + 0) order by (-(-1) + 0), (-9223372036854775808 + 0), -0.0"#
+    );
 }

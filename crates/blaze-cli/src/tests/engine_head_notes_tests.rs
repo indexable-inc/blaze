@@ -4,7 +4,7 @@
 
 use super::engine_check_tests::{engine_opts, entries, opts, said};
 use super::engine_heads_once_tests::{fixture_signature, frozen_runs, module_members};
-use super::*;
+use super::{Io, Limits, SimWorld, engine_check, write};
 use crate::engine_heads::ListingsPlant;
 
 /// One package `heads`: `takes` holds an array of `LEN` in its signature, `uses` calls it, and

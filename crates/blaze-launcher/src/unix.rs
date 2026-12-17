@@ -15,7 +15,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use blaze_launch::wire::run::{COMPLETION_FRAME_MAX, COMPLETION_PREFIX, PANIC_PAYLOAD_MAX, PanicPayload, TestCompletion};
+use blaze_launch_rt::run_mode::{Bind, BindError, Dlsym, End, STOPPED};
 use blaze_sys::posix::io::{ClockId, clock_gettime, close_on_exec, nanosleep, set_close_on_exec, write};
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
@@ -28,6 +31,12 @@ const CANNOT_RUN: i32 = 127;
 
 /// The process's standard error: the launcher's one channel, as a loader's.
 const STDERR: Fd = Fd::new(2);
+
+#[cfg(target_os = "linux")]
+fn proc_self_exe() -> &'static CStr {
+    CStr::from_bytes_with_nul(b"/proc/self/exe\0")
+        .unwrap_or_else(|_| stop(CANNOT_RUN, "invalid procfs executable path"))
+}
 
 /// The guest policy is already active at startup. Read only the launch protocol directly,
 /// then remove it before user code runs, without granting the guest env or env-write.
@@ -55,8 +64,12 @@ fn report_error(why: &str) {
     use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap::String};
     use blaze_report::frame::{self, Caps, Choice};
 
+    let alloc = SharedAlloc::global().local();
     let caps = if std::io::stderr().is_terminal() {
-        let vars: Vec<_> = std::env::vars_os().collect();
+        let mut vars = LinearGuard::new(blaze_own::cap::Vec::new(), |vars| vars.drop_with(alloc));
+        with alloc = alloc {
+            vars.extend_from_iter(std::env::vars_os());
+        }
         let var = |key: &str| vars.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.to_str());
         let width = blaze_sys::tty::get_winsize(STDERR).ok().map(|size| size.cols);
         if var("BLAZE_UI") == Some("plain") || var("TF_BUILD").is_some() {
@@ -67,7 +80,6 @@ fn report_error(why: &str) {
     } else {
         Caps::LINES
     };
-    let alloc = SharedAlloc::global().local();
     let mut out = LinearGuard::new(String::new(), |text| text.drop_with(alloc));
     with alloc = alloc {
         frame::message(&mut out, blaze_report::Severity::Error, why, &[], caps);
@@ -75,17 +87,14 @@ fn report_error(why: &str) {
     say(&[out.as_bytes()]);
 }
 
-/// Writes `parts`, in order, to standard error, each whole. Only the launcher's last words
-/// go through it: every caller ends the process next, so a write the system refuses (other
-/// than an interrupted one, which is made again) ends the words there and nothing else.
+/// Writes diagnostics to stderr, retrying interrupted writes and stopping on a hard error.
 fn say(parts: &[&[u8]]) {
     for part in parts {
         let mut rest: &[u8] = part;
         while !rest.is_empty() {
-            match write(STDERR, rest) {
+            match retry_intr(|| write(STDERR, rest)) {
                 Ok(0) => return,
                 Ok(wrote) => rest = rest.get(wrote..).unwrap_or(&[]),
-                Err(Errno::Intr) => {}
                 Err(_) => return,
             }
         }
@@ -105,9 +114,13 @@ fn stop(status: i32, why: &str) -> ! {
 fn stop_now(status: i32, why: &str) -> ! {
     // The process ends below whether or not its last words could be written.
     report_error(why);
+    finish_now(status)
+}
+
+fn finish_now(status: i32) -> ! {
     // SAFETY: flushes every C stdio stream; it takes no memory of ours.
-    unsafe {
-        blaze_sys::posix::io::fflush(core::ptr::null_mut());
+    if unsafe { blaze_sys::posix::io::fflush(core::ptr::null_mut()) } != 0 {
+        say(&[b"blaze: failed to flush C stdio before exit\n"]);
     }
     exit_now(status)
 }
@@ -144,7 +157,7 @@ enum Sidecar {
 fn hex_path(hex: &str) -> Option<PathBuf> {
     let mut buf = [0u8; 4096];
     let len = blaze_hex::decode_into(hex.as_bytes(), &mut buf).ok()?;
-    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+    Some(PathBuf::from(OsStr::from_bytes(buf.get(..len)?)))
 }
 
 /// Capacity and tags of the in-binary stub configuration slot patched by `blaze test` when creating
@@ -159,6 +172,11 @@ struct StubSlotBytes {
     header: [u8; 32],
     rest: [u8; STUB_SLOT_SIZE - 32],
 }
+
+const _: () = assert!(
+    core::mem::size_of::<StubSlotBytes>() == STUB_SLOT_SIZE
+        && core::mem::align_of::<StubSlotBytes>() == 1
+);
 
 #[repr(C, align(4096))]
 pub struct EmbeddedStubSlot(core::cell::UnsafeCell<StubSlotBytes>);
@@ -178,21 +196,31 @@ pub static EMBEDDED_STUB_SLOT: EmbeddedStubSlot = EmbeddedStubSlot(core::cell::U
     rest: [0u8; STUB_SLOT_SIZE - 32],
 }));
 
+fn embedded_stub_slot() -> &'static [u8] {
+    // Pass the slot pointer through `black_box` so LLVM cannot constant-fold the initial bytes
+    // even under LTO.
+    let ptr: *const StubSlotBytes = core::hint::black_box(EMBEDDED_STUB_SLOT.0.get().cast_const());
+    // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of exactly
+    // `STUB_SLOT_SIZE` initialized `u8` bytes (verified by the const assert above) and is never
+    // mutated at runtime.
+    unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) }
+}
+
 /// Returns `true` when this binary carries a patched `EMBEDDED_STUB_SLOT` (a `CARGO_BIN_EXE_*`
 /// stub or default `blaze build` JIT executable), so user flags like `--viewer` are forwarded to
 /// the program instead of intercepted by `blaze-launcher`'s own helper flags.
 fn has_patched_stub_slot() -> bool {
-    let ptr: *const StubSlotBytes = core::hint::black_box(EMBEDDED_STUB_SLOT.0.get().cast_const());
-    // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of
-    // `STUB_SLOT_SIZE` bytes, never mutated at runtime.
-    let slot: &[u8] = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) };
+    let slot = embedded_stub_slot();
     slot.get(..16) == Some(STUB_SLOT_MAGIC.as_slice()) && slot.get(16..32) == Some(STUB_SLOT_PATCHED.as_slice())
 }
 
 fn parse_owner_field(label: &str, raw: &str) -> Result<(u32, u32), String> {
     let invalid = || format!("invalid test owner in `{label}`. Run `blaze test` again.");
     let (suite, row) = raw.split_once(':').ok_or_else(invalid)?;
-    Ok((suite.parse().map_err(|_| invalid())?, row.parse().map_err(|_| invalid())?))
+    let parse = |field: &str, value: &str| {
+        value.parse::<u32>().map_err(|why| format!("invalid test owner {field} in `{label}`: {why}. Run `blaze test` again."))
+    };
+    Ok((parse("suite", suite)?, parse("row", row)?))
 }
 
 /// Linux std routes current_exe through the guest's read_link policy. Only resolve
@@ -201,9 +229,13 @@ fn launcher_path() -> std::io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let mut buf = [0u8; 4096];
-        let exe = blaze_sys::posix::io::readlink(blaze_sys::Path::new(c"/proc/self/exe"), &mut buf)
-            .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
-        Ok(PathBuf::from(OsStr::from_bytes(exe)))
+        let len = retry_intr(|| {
+            blaze_sys::posix::io::readlink(blaze_sys::Path::new(proc_self_exe()), &mut buf)
+                .map(|exe| exe.len())
+        })
+        .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
+        let path = buf.get(..len).ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(PathBuf::from(OsStr::from_bytes(path)))
     }
     #[cfg(target_os = "macos")]
     {
@@ -221,19 +253,21 @@ fn sidecar_path_for(exe: &Path) -> PathBuf {
 /// ability to open a caller-selected path outside the guest filesystem policy.
 fn open_launch_file(path: &Path) -> std::io::Result<std::fs::File> {
     use blaze_sys::posix::io::{OpenFlags, open};
+    use blaze_sys::posix::proc;
     use std::os::fd::FromRawFd as _;
 
     let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?;
     let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK;
-    let fd = open(blaze_sys::Path::new(&path), flags, 0)
+    let fd = retry_intr(|| open(blaze_sys::Path::new(&path), flags, 0))
         .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
-    // SAFETY: into_raw transfers the newly opened descriptor to its sole owner.
-    let file = unsafe { std::fs::File::from_raw_fd(fd.into_raw()) };
-    if !file.metadata()?.is_file() {
+    let status = retry_intr(|| proc::stat_fd(fd.fd()))
+        .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
+    if status.st_mode & proc::S_IFMT != proc::S_IFREG {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    Ok(file)
+    // SAFETY: into_raw transfers the newly opened descriptor to its sole owner.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd.into_raw()) })
 }
 
 fn open_boot_image(path: &Path) -> std::fs::File {
@@ -247,7 +281,7 @@ fn read_config(exe: &Path) -> std::io::Result<String> {
     let file = open_launch_file(&sidecar_path_for(exe))?;
     let mut text = String::new();
     // Bound the read itself, including a file growing after the metadata check.
-    file.take(STUB_SLOT_SIZE as u64 + 1).read_to_string(&mut text)?;
+    file.take(blaze_own::blaze_int::Cast::<usize, u64>::widen(STUB_SLOT_SIZE) + 1).read_to_string(&mut text)?;
     if text.len() > STUB_SLOT_SIZE {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
@@ -289,12 +323,7 @@ fn read_optional_row_sidecar(exe: &Path) -> Result<Option<(String, String)>, Str
 /// shared signed launcher binary, an adjacent `<exe>.blaze-program` supplies per-row `owner=` and
 /// optional `image_hex=`/`image_gen=` fields without copying or re-signing the launcher per row.
 fn sidecar(exe: &Path) -> Result<Sidecar, String> {
-    // Pass the slot pointer through `black_box` so LLVM cannot constant-fold the initial bytes
-    // even under LTO.
-    let ptr: *const StubSlotBytes = core::hint::black_box(EMBEDDED_STUB_SLOT.0.get().cast_const());
-    // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of
-    // `STUB_SLOT_SIZE` bytes, never mutated at runtime.
-    let slot: &[u8] = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) };
+    let slot = embedded_stub_slot();
     let (label, owned_text, from_embedded);
     let text: &str = if slot.get(..16) == Some(STUB_SLOT_MAGIC.as_slice())
         && slot.get(16..32) == Some(STUB_SLOT_PATCHED.as_slice())
@@ -305,10 +334,9 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
         let Ok(len) = usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])) else {
             return Err(format!("{} has an out-of-range embedded stub length", exe.display()));
         };
-        let end = match STUB_SLOT_HEADER.checked_add(len) {
-            Some(end) if end <= STUB_SLOT_SIZE => end,
-            _ => return Err(format!("{} has an invalid configuration length ({len})", exe.display())),
-        };
+        let end = STUB_SLOT_HEADER.checked_add(len)
+            .filter(|end| *end <= STUB_SLOT_SIZE)
+            .ok_or_else(|| format!("{} has an invalid configuration length ({len})", exe.display()))?;
         let Some(payload) = slot.get(STUB_SLOT_HEADER..end) else {
             return Err(format!("{} has an unreadable embedded stub payload", exe.display()));
         };
@@ -340,8 +368,8 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
     let socket = PathBuf::from(field("socket")?);
     if line("mode") == Some("run") {
         let bin_raw = field("bin")?;
-        let bin = bin_raw.parse::<u32>().map_err(|_| {
-            format!("invalid test program number in {label}")
+        let bin = bin_raw.parse::<u32>().map_err(|why| {
+            format!("invalid test program number in {label}: {why}")
         })?;
         let mut owner = match line("owner") {
             None => (u32::MAX, u32::MAX),
@@ -382,14 +410,13 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
             None => None,
         };
         let mut image_gen = match line("image_gen") {
-            Some(raw) => raw.parse::<u32>().map_err(|_| {
-                format!("invalid cached program version in {label}")
+            Some(raw) => raw.parse::<u32>().map_err(|why| {
+                format!("invalid cached program version in {label}: {why}")
             })?,
             None => 0,
         };
-        if from_embedded
-            && let Some((row_label, row_text)) = read_optional_row_sidecar(exe)?
-        {
+        let row = if from_embedded { read_optional_row_sidecar(exe)? } else { None };
+        if let Some((row_label, row_text)) = row {
             let row_line = |name: &str| row_text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='));
             if let Some(raw) = row_line("owner") {
                 owner = parse_owner_field(&row_label, raw)?;
@@ -409,8 +436,8 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
                 }
             }
             if let Some(raw) = row_line("image_gen") {
-                image_gen = raw.parse::<u32>().map_err(|_| {
-                    format!("invalid cached program version in {row_label}")
+                image_gen = raw.parse::<u32>().map_err(|why| {
+                    format!("invalid cached program version in {row_label}: {why}")
                 })?;
             }
         }
@@ -446,24 +473,32 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
     let arg0_c = to_cstr("argv[0]", arg0_bytes);
     let manifest_c = to_cstr("manifest", manifest_hex);
 
-    let mut args: Vec<CString> = Vec::new();
-    args.push(blaze_c.clone());
-    args.push(CString::new("jit-exec").expect("static"));
-    args.push(CString::new("--exe").expect("static"));
-    args.push(exe_c);
-    args.push(CString::new("--arg0").expect("static"));
-    args.push(arg0_c);
-    args.push(CString::new("--manifest").expect("static"));
-    args.push(manifest_c);
-    args.push(CString::new("--").expect("static"));
-    for (idx, arg) in raw_args.enumerate() {
-        args.push(to_cstr(&format!("argument {}", idx + 1), arg.into_vec()));
+    use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap::Vec as CapVec};
+    let alloc = SharedAlloc::global().local();
+    let mut args = LinearGuard::new(CapVec::new(), |args| args.drop_with(alloc));
+    let mut argv = LinearGuard::new(CapVec::new(), |argv| argv.drop_with(alloc));
+    with alloc = alloc {
+        args.push(blaze_c.clone());
+        args.push(to_cstr("subcommand", b"jit-exec".to_vec()));
+        args.push(to_cstr("executable flag", b"--exe".to_vec()));
+        args.push(exe_c);
+        args.push(to_cstr("argv[0] flag", b"--arg0".to_vec()));
+        args.push(arg0_c);
+        args.push(to_cstr("manifest flag", b"--manifest".to_vec()));
+        args.push(manifest_c);
+        args.push(to_cstr("argument separator", b"--".to_vec()));
+        for (idx, arg) in raw_args.enumerate() {
+            args.push(to_cstr(&format!("argument {}", idx.saturating_add(1)), arg.into_vec()));
+        }
+        argv.extend_from_iter(args.iter().map(|s| s.as_ptr()));
+        argv.push(core::ptr::null());
     }
-    let mut argv: Vec<*const c_char> = args.iter().map(|s| s.as_ptr()).collect();
-    argv.push(core::ptr::null());
     // SAFETY: `blaze_c` and every element of `argv` are valid NUL-terminated C strings alive across
-    // the call, and `argv` is NULL-terminated. The process environment is inherited unchanged.
+    // the call, `argv` is NULL-terminated, and the process is still single-threaded with no
+    // concurrent mutation of the process environment.
     let failed = unsafe { execv_inherit_env(blaze_c.as_ptr(), argv.as_ptr()) };
+    drop(argv);
+    drop(args);
     stop(
         CANNOT_RUN,
         &format!(
@@ -480,24 +515,29 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
 /// # Safety
 ///
 /// `path` and every element of `argv` are valid NUL-terminated C strings alive across the call,
-/// and `argv` is NULL-terminated.
+/// `argv` is NULL-terminated, and no other thread concurrently mutates the process environment.
 unsafe fn execv_inherit_env(path: *const c_char, argv: *const *const c_char) -> std::io::Error {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: the caller's contract for `path` and `argv`.
+        // SAFETY: the caller's contract for `path`, `argv`, and single-threaded environment access.
         unsafe { blaze_sys::posix::proc::execv(path, argv) };
         std::io::Error::last_os_error()
     }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: the caller's contract for `path` and `argv`; `environ` is the process's
-        // NULL-terminated environment array maintained by the runtime.
-        let errno = unsafe { blaze_sys::posix::proc::execve_raw(path, argv, environ) };
+        const EMPTY_ENV: [*const c_char; 1] = [core::ptr::null()];
+        // SAFETY: the caller guarantees no concurrent mutation of the process `environ` global.
+        let envp = unsafe { environ };
+        let envp = if envp.is_null() { EMPTY_ENV.as_ptr() } else { envp };
+        // SAFETY: the caller's contract for `path` and `argv`; `envp` is a live NULL-terminated
+        // array (either the non-null runtime `environ` or the static empty terminator).
+        let errno = unsafe { blaze_sys::posix::proc::execve_raw(path, argv, envp) };
         std::io::Error::from_raw_os_error(i32::from(errno.raw()))
     }
 }
 
 #[cfg(target_os = "linux")]
+// SAFETY: `environ` is the standard POSIX process environment pointer provided by the C runtime.
 unsafe extern "C" {
     /// The process's environment, as the C library keeps it.
     static environ: *const *const c_char;
@@ -511,6 +551,302 @@ const EXCHANGE: usize = 4096;
 /// The threads the hosted world's native driver may run file calls on: one, since the hosted
 /// wire carries no file effect yet (run.md, "The hosted world": `Timer` and `Random` alone).
 const HOSTED_FILE_THREADS: usize = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerMode {
+    Disabled,
+    Unwind,
+    Completion,
+}
+
+impl MarkerMode {
+    fn end(self) -> End {
+        match self {
+            Self::Disabled => End::Exit,
+            // End::Return drops the entry mutator and joins the JIT control
+            // thread before returning. Only run_mode can safely run C exit
+            // with that thread serving guest TLS destructors and atexit.
+            Self::Unwind | Self::Completion => End::ExitOrReturnUnwound,
+        }
+    }
+}
+
+fn marker_target(raw: &OsStr) -> (&OsStr, MarkerMode) {
+    match raw.as_bytes().strip_prefix(COMPLETION_PREFIX.as_bytes()) {
+        Some(target) => (OsStr::from_bytes(target), MarkerMode::Completion),
+        None => (raw, MarkerMode::Unwind),
+    }
+}
+
+enum MarkerSink {
+    File(OwnedFd),
+    Fd(OwnedFd),
+}
+
+impl MarkerSink {
+    fn open_file(path: &Path) -> std::io::Result<Self> {
+        use blaze_sys::posix::io::{OpenFlags, ftruncate, open};
+        use blaze_sys::posix::proc;
+        use std::os::fd::FromRawFd as _;
+
+        let name = CString::new(path.as_os_str().as_bytes())
+            .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?;
+        let path = blaze_sys::Path::new(&name);
+        let flags = OpenFlags::WRITE | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW
+            | OpenFlags::NONBLOCK | OpenFlags::NO_CONTROLLING_TTY;
+        let error = |why: Errno| std::io::Error::from_raw_os_error(i32::from(why.raw()));
+        // test_drive normally supplies an absent path. A retried row can leave a
+        // marker behind. Verify that inode before truncating it, even on a retry.
+        let fd = match retry_intr(|| open(path, flags | OpenFlags::CREATE | OpenFlags::EXCLUSIVE, 0o600)) {
+            Ok(fd) => fd,
+            Err(Errno::Exist) => {
+                let fd = retry_intr(|| open(path, flags, 0)).map_err(error)?;
+                let status = retry_intr(|| proc::stat_fd(fd.fd())).map_err(error)?;
+                if status.st_mode & proc::S_IFMT != proc::S_IFREG || status.st_nlink != 1 {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                retry_intr(|| ftruncate(fd.fd(), 0)).map_err(error)?;
+                fd
+            }
+            Err(why) => return Err(error(why)),
+        };
+        // SAFETY: into_raw transfers the newly opened descriptor to its sole owner.
+        Ok(Self::File(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) }))
+    }
+
+    fn send(&self, completion: TestCompletion<'_>) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        let mut bytes = [0; COMPLETION_FRAME_MAX];
+        let frame = completion.encode(&mut bytes);
+        let (fd, mut rest) = match self {
+            Self::File(fd) => (fd, frame.get(4..).ok_or_else(|| String::from("truncated test marker header"))?),
+            Self::Fd(fd) => (fd, frame),
+        };
+        let raw = fd.as_raw_fd();
+        while !rest.is_empty() {
+            match retry_intr(|| write(Fd::new(raw), rest)) {
+                Ok(0) => return Err(format!("test marker write on descriptor {raw} made no progress")),
+                Ok(n) => {
+                    rest = rest
+                        .get(n..)
+                        .ok_or_else(|| format!("test marker write on descriptor {raw} returned invalid length {n}"))?;
+                }
+                Err(why) => return Err(format!("test marker write on descriptor {raw} failed: {why}")),
+            }
+        }
+        Ok(())
+    }
+}
+
+// One test per process. The guest owns its own std, panic hook and exception object.
+// Its outer catch reports the message just before resuming the escaping unwind. Only
+// RunModeError::Unwound commits this text to the parent.
+static MARKER: OnceLock<MarkerSink> = OnceLock::new();
+static MARKER_SENT: OnceLock<()> = OnceLock::new();
+static PANIC_MESSAGE: OnceLock<String> = OnceLock::new();
+
+fn commit_marker(completion: TestCompletion<'_>) {
+    let Some(sink) = MARKER.get() else {
+        stop_now(STOPPED, "missing test completion channel");
+    };
+    if MARKER_SENT.set(()).is_err() {
+        stop_now(STOPPED, "test entry reported completion twice");
+    }
+    if let Err(why) = sink.send(completion) {
+        stop_now(STOPPED, &why);
+    }
+}
+
+// An atexit callback would also run on a premature exit(0). Only the
+// outermost guest wrapper can attest that the test actually returned.
+extern "C" fn report_test_return() {
+    if PANIC_MESSAGE.get().is_some() {
+        stop_now(STOPPED, "test entry returned after reporting an escaping panic");
+    }
+    commit_marker(TestCompletion::NormalReturn);
+}
+
+fn capture_message(slot: &OnceLock<String>, bytes: &[u8], len: usize) -> Result<(), &'static str> {
+    let text = match core::str::from_utf8(bytes) {
+        Ok(text) => text,
+        // The bounded read can end inside a scalar. Four extra bytes ensure that the
+        // valid prefix still exceeds the wire limit and PanicPayload records the cut.
+        Err(why) if bytes.len() < len && why.error_len().is_none() => {
+            bytes.utf8_chunks().next().ok_or("invalid test panic prefix")?.valid()
+        }
+        Err(_) => return Err("test panic message was not UTF-8"),
+    };
+    if slot.set(text.to_owned()).is_err() {
+        return Err("test entry reported its panic twice");
+    }
+    Ok(())
+}
+
+/// # Safety
+/// `ptr` must be non-null and valid for reads of at least `len.min(PANIC_PAYLOAD_MAX + 4)`
+/// initialized bytes (for `len == 0`, any non-null pointer is valid) with no concurrent mutation
+/// for the duration of this synchronous call.
+unsafe extern "C" fn report_test_panic(ptr: *const u8, len: usize) {
+    if ptr.is_null() {
+        stop_now(STOPPED, "null test panic message");
+    }
+    let bounded = len.min(PANIC_PAYLOAD_MAX + 4);
+    // SAFETY: `ptr` was checked non-null, `u8` has alignment 1, `bounded <= PANIC_PAYLOAD_MAX + 4 <= isize::MAX`,
+    // and the caller guarantees `ptr` is valid for reads of `bounded` initialized bytes for this call.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, bounded) };
+    if let Err(why) = capture_message(&PANIC_MESSAGE, bytes, len) {
+        stop_now(STOPPED, why);
+    }
+}
+
+struct TestBind(MarkerMode);
+
+fn panic_callback_address() -> u64 {
+    // SAFETY: on the supported Unix ABIs code and data pointers have
+    // identical representation. Expose the address for the guest call.
+    let ptr = unsafe {
+        core::mem::transmute::<unsafe extern "C" fn(*const u8, usize), *const ()>(report_test_panic)
+    };
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(ptr.expose_provenance())
+}
+
+fn return_callback_address() -> u64 {
+    // SAFETY: same Unix code-pointer representation as the panic hook.
+    let ptr = unsafe {
+        core::mem::transmute::<extern "C" fn(), *const ()>(report_test_return)
+    };
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(ptr.expose_provenance())
+}
+
+impl Bind for TestBind {
+    fn intercept(&mut self, name: &str) -> Option<u64> {
+        if self.0 == MarkerMode::Completion {
+            if name == "__blaze_test_panic_v1" {
+                return Some(panic_callback_address());
+            }
+            if name == "__blaze_test_return_v1" {
+                return Some(return_callback_address());
+            }
+        }
+        Dlsym.intercept(name)
+    }
+
+    fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
+        Dlsym.address(name, cname)
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::{
+        Bind, End, MarkerMode, MarkerSink, OnceLock, OsStr, OsStrExt, PANIC_MESSAGE, PANIC_PAYLOAD_MAX,
+        PanicPayload, TestBind, TestCompletion, UnixStream, capture_message, marker_target,
+        panic_callback_address, report_test_panic, return_callback_address,
+    };
+    use std::io::Read as _;
+
+    #[test]
+    fn only_opted_in_tests_bind_callbacks_and_both_modes_keep_c_exit() {
+        let (fd, old) = marker_target(OsStr::new("fd:4"));
+        assert_eq!(old.end(), End::ExitOrReturnUnwound);
+        let (new_fd, new) = marker_target(OsStr::new("completion-v1:fd:4"));
+        assert_eq!(new_fd, fd);
+        assert_eq!(new.end(), End::ExitOrReturnUnwound);
+        for (symbol, address) in [
+            ("__blaze_test_panic_v1", panic_callback_address()),
+            ("__blaze_test_return_v1", return_callback_address()),
+        ] {
+            assert_eq!(TestBind(old).intercept(symbol), None);
+            assert_eq!(TestBind(MarkerMode::Disabled).intercept(symbol), None);
+            assert_eq!(TestBind(new).intercept(symbol), Some(address));
+        }
+        let path = OsStr::from_bytes(b"completion-v1:/tmp/\xff");
+        assert_eq!(marker_target(path), (OsStr::from_bytes(b"/tmp/\xff"), MarkerMode::Completion));
+    }
+
+    #[test]
+    fn guest_text_survives_the_unwind_with_a_bounded_utf8_prefix() {
+        let slot = OnceLock::new();
+        assert!(capture_message(&slot, b"\xff", 1).is_err());
+        let empty_slot = OnceLock::new();
+        capture_message(&empty_slot, b"", 0).unwrap();
+        assert_eq!(empty_slot.get().map(String::as_str), Some(""));
+        assert_eq!(super::embedded_stub_slot().len(), super::STUB_SLOT_SIZE);
+        let message = format!("{}\u{10000}\u{10000}", "a".repeat(PANIC_PAYLOAD_MAX - 1));
+        capture_message(&slot, &message.as_bytes()[..PANIC_PAYLOAD_MAX + 4], message.len()).unwrap();
+        drop(message);
+        let payload = PanicPayload::new(slot.get().unwrap());
+        assert!(payload.truncated());
+        assert_eq!(payload.message().len(), PANIC_PAYLOAD_MAX - 1);
+        assert!(capture_message(&slot, b"duplicate", 9).is_err());
+    }
+
+    #[test]
+    fn only_the_escaping_guest_panic_reaches_the_launcher() {
+        let report = |text: &str| {
+            // SAFETY: text is live during the synchronous copy, exactly as in a guest.
+            unsafe { report_test_panic(text.as_ptr(), text.len()) }
+        };
+        blaze_launch::blaze_test_entry!(|| {
+            assert!(std::panic::catch_unwind(|| panic!("handled")).is_err());
+        }, report);
+        assert!(PANIC_MESSAGE.get().is_none());
+        let escaped = std::panic::catch_unwind(|| {
+            blaze_launch::blaze_test_entry!(|| panic!("outer {}", 42), report);
+        });
+        assert!(escaped.is_err());
+        assert_eq!(PANIC_MESSAGE.get().map(String::as_str), Some("outer 42"));
+    }
+
+    #[test]
+    fn file_marker_clears_stale_bytes_and_never_follows_a_replacement() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("blaze-marker-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut cleanup = Ok(());
+        let dir = bstd::safety::ScopeGuard::new(dir, |path| cleanup = fs::remove_dir_all(path));
+        let path = dir.join("marker");
+        let original = dir.join("original");
+        drop(MarkerSink::open_file(&path).unwrap());
+        fs::write(&path, b"1stale").unwrap();
+        let sink = MarkerSink::open_file(&path).unwrap();
+        assert!(fs::read(&path).unwrap().is_empty());
+        fs::rename(&path, &original).unwrap();
+        fs::write(dir.join("other"), b"untouched").unwrap();
+        symlink("other", &path).unwrap();
+        assert!(MarkerSink::open_file(&path).is_err());
+        sink.send(TestCompletion::NormalReturn).unwrap();
+        drop(sink);
+        assert_eq!(fs::read(&path).unwrap(), b"untouched");
+        let bytes = fs::read(&original).unwrap();
+        assert_eq!(TestCompletion::decode_marker(&bytes), Ok(TestCompletion::NormalReturn));
+        drop(dir);
+        cleanup.expect("remove marker test directory");
+    }
+
+    #[test]
+    fn premature_exit_leaves_no_bytes_and_legacy_unwind_is_exact() {
+        let read = |completion: Option<TestCompletion<'_>>| {
+            let (mut parent, child) = UnixStream::pair().unwrap();
+            let sink = MarkerSink::Fd(child.into());
+            if let Some(value) = completion {
+                sink.send(value).unwrap();
+            }
+            drop(sink);
+            let mut bytes = Vec::new();
+            parent.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        assert!(read(None).is_empty());
+        assert_eq!(read(Some(TestCompletion::Panicked(None))), [0, 0, 0, 1, b'1']);
+        for value in [TestCompletion::NormalReturn, TestCompletion::Panicked(Some(PanicPayload::new("nested: λ")))] {
+            let bytes = read(Some(value));
+            assert_eq!(TestCompletion::decode_frame(&bytes), Ok(value));
+        }
+    }
+}
 
 /// The run path's mode (docs/plan/design/run.md, piece 5): the parent, `blaze run`, set
 /// `BLAZE_LAUNCH_FD=3` (its socket pair's end), `BLAZE_LAUNCH_STORE` (the folder of code records)
@@ -528,18 +864,24 @@ fn run_mode(
     shared: blaze_own::SharedAlloc<'static>,
 ) -> ! {
     use blaze_launch::{grants, telemetry};
-    use blaze_launch_rt::run_mode::{self, Dlsym, End, EntryForm, Folder, Handed, LauncherOwn, ObservedBind, STOPPED, Start};
+    use blaze_launch_rt::run_mode::{self, EntryForm, Folder, Handed, LauncherOwn, ObservedBind, Start};
     use blaze_sys::posix::net::{SOCK_STREAM, SOL_SOCKET, SO_TYPE, getsockopt_int};
     use std::os::fd::FromRawFd;
 
     // Claim the inherited socket before telemetry can open a replacement descriptor or
     // spawn a viewer. The control thread needs it throughout the run, descendants do not.
     let control = Fd::new(3);
-    if fd.as_encoded_bytes() != b"3"
-        || getsockopt_int(control, SOL_SOCKET, SO_TYPE) != Ok(SOCK_STREAM)
-        || set_close_on_exec(control, true).is_err()
-    {
-        stop(CANNOT_RUN, "invalid connection to Blaze. Start the program with `blaze run`.");
+    let invalid = "invalid connection to Blaze. Start the program with `blaze run`.";
+    if fd.as_encoded_bytes() != b"3" {
+        stop(CANNOT_RUN, invalid);
+    }
+    match retry_intr(|| getsockopt_int(control, SOL_SOCKET, SO_TYPE)) {
+        Ok(SOCK_STREAM) => {}
+        Ok(_) => stop(CANNOT_RUN, invalid),
+        Err(why) => stop(CANNOT_RUN, &format!("{invalid} Could not read fd 3 socket type: {why}")),
+    }
+    if let Err(why) = retry_intr(|| set_close_on_exec(control, true)) {
+        stop(CANNOT_RUN, &format!("{invalid} Could not mark fd 3 close-on-exec: {why}"));
     }
     // SAFETY: descriptor 3 is open, inherited exclusively by the launcher at startup.
     let stream = unsafe { UnixStream::from_raw_fd(3) };
@@ -548,7 +890,7 @@ fn run_mode(
     }
     let socket: OwnedFd = stream.into();
     let take = |key: &'static str| {
-        let name = CString::new(key).expect("static launch key");
+        let name = CString::new(key).unwrap_or_else(|_| stop(CANNOT_RUN, "invalid launch variable name"));
         // SAFETY: this startup block consumes all launch fields before creating any threads.
         unsafe { take_launch_var(&name) }
     };
@@ -566,9 +908,9 @@ fn run_mode(
     // when the program links C, and then the parent's first frame is its `Native`. A
     // compile-time program has none.
     let native = match (take("BLAZE_LAUNCH_NATIVE"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime) => stop(CANNOT_RUN, "BLAZE_LAUNCH_NATIVE is set for a compile-time program, which links no native library"),
-        (Some(raw), _) => match run_mode::parse_native_start(raw.as_encoded_bytes()) {
+        (Some(raw), EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted) => match run_mode::parse_native_start(raw.as_encoded_bytes()) {
             Ok(start) => Some(start),
             Err(why) => stop(CANNOT_RUN, &format!("BLAZE_LAUNCH_NATIVE (the program's native library record): {why}")),
         },
@@ -599,46 +941,53 @@ fn run_mode(
     // Optional per-run shared-memory telemetry ring file (`BLAZE_LAUNCH_TELEMETRY`): read once
     // and removed before any program thread starts.
     let telemetry_path = match (take(telemetry::VAR), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime) => stop(
             CANNOT_RUN,
             &format!("{} is set for a compile-time program, which runs walled under Table", telemetry::VAR),
         ),
-        (Some(path), _) => Some(path),
+        (Some(path), EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted) => Some(path),
     };
-    // Optional unwind marker path (`BLAZE_LAUNCH_UNWOUND_FILE`, set only by `blaze test` for
-    // harnessed tests): runs the entry with `End::Return` so an uncaught Rust panic unwinding
-    // out of the test entry writes the marker and exits 101 instead of aborting with SIGABRT,
-    // keeping genuine SIGABRTs (C `abort()`, double-panic, allocator abort) distinct.
-    enum UnwoundSink {
-        File(PathBuf),
-        Fd(OwnedFd),
-    }
-    let unwound_sink = match (take("BLAZE_LAUNCH_UNWOUND_FILE"), start.form) {
-        (None, _) => None,
+    let marker = match (take("BLAZE_LAUNCH_UNWOUND_FILE"), start.form) {
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => MarkerMode::Disabled,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_UNWOUND_FILE is set for a non-test entry",
         ),
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => {
-            if let Some(fd_str) = raw.to_str().and_then(|s| s.strip_prefix("fd:")) {
+            let (target, mode) = marker_target(&raw);
+            if target.is_empty() {
+                stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE target is empty");
+            }
+            let sink = if let Some(fd_str) = target.to_str().and_then(|s| s.strip_prefix("fd:")) {
                 let fd: i32 = match fd_str.parse() {
                     Ok(n) if n > 3 => n,
-                    _ => stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd target is invalid"),
+                    Ok(_) | Err(_) => stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd target is invalid"),
                 };
                 // `fd` must be open, and is marked close-on-exec at once, so no subprocess
                 // spawned by the test inherits the launcher-owned unwind channel.
-                if close_on_exec(Fd::new(fd)).is_err() {
-                    stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd is not open");
+                match retry_intr(|| close_on_exec(Fd::new(fd))) {
+                    Ok(_) => {}
+                    Err(Errno::BadF) => stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd is not open"),
+                    Err(why) => stop(CANNOT_RUN, &format!("could not read BLAZE_LAUNCH_UNWOUND_FILE fd {fd} flags: {why}")),
                 }
-                if let Err(why) = set_close_on_exec(Fd::new(fd), true) {
+                if let Err(why) = retry_intr(|| set_close_on_exec(Fd::new(fd), true)) {
                     stop(CANNOT_RUN, &format!("BLAZE_LAUNCH_UNWOUND_FILE fd {fd} could not be marked close-on-exec: {why}"));
                 }
-                // SAFETY: `fd` was inherited from `blaze test` exclusively for this launcher.
-                Some(UnwoundSink::Fd(unsafe { OwnedFd::from_raw_fd(fd) }))
+                // SAFETY: `fd` is > 3 (disjoint from stdio 0..=2 and control socket 3, and
+                // `start.form` is not `Comptime` so disjoint from FD 4), was verified open by
+                // `close_on_exec` and marked `FD_CLOEXEC`, and was inherited exclusively for this
+                // launcher.
+                MarkerSink::Fd(unsafe { OwnedFd::from_raw_fd(fd) })
             } else {
-                Some(UnwoundSink::File(PathBuf::from(raw)))
+                MarkerSink::open_file(Path::new(target)).unwrap_or_else(|why| {
+                    stop(CANNOT_RUN, &format!("could not open test marker {target:?}: {why}"))
+                })
+            };
+            if MARKER.set(sink).is_err() {
+                stop(CANNOT_RUN, "test marker already installed");
             }
+            mode
         }
     };
     #[cfg(not(target_os = "linux"))]
@@ -648,11 +997,13 @@ fn run_mode(
         "BLAZE_LAUNCH_BINS_SOCK_DIR",
         "BLAZE_LAUNCH_BINS_EXTENT_DIR",
     ] {
-        drop(take(key));
+        if take(key).is_some() {
+            stop(CANNOT_RUN, &format!("{key} requires a Linux test sandbox"));
+        }
     }
     #[cfg(target_os = "linux")]
     let sandbox_temp = match (take("BLAZE_LAUNCH_SANDBOX_TEMP"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_SANDBOX_TEMP is set for a non-test entry",
@@ -661,7 +1012,7 @@ fn run_mode(
     };
     #[cfg(target_os = "linux")]
     let bins_dir = match (take("BLAZE_LAUNCH_BINS_DIR"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_BINS_DIR is set for a non-test entry",
@@ -670,7 +1021,7 @@ fn run_mode(
     };
     #[cfg(target_os = "linux")]
     let bins_sock_dir = match (take("BLAZE_LAUNCH_BINS_SOCK_DIR"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_BINS_SOCK_DIR is set for a non-test entry",
@@ -679,15 +1030,19 @@ fn run_mode(
     };
     #[cfg(target_os = "linux")]
     let bins_extent_dir = match (take("BLAZE_LAUNCH_BINS_EXTENT_DIR"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_BINS_EXTENT_DIR is set for a non-test entry",
         ),
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
     };
+    #[cfg(target_os = "linux")]
+    if sandbox_temp.is_none() && (bins_dir.is_some() || bins_sock_dir.is_some() || bins_extent_dir.is_some()) {
+        stop(CANNOT_RUN, "Linux test helper directories require BLAZE_LAUNCH_SANDBOX_TEMP");
+    }
     let bin_map = match (take("BLAZE_LAUNCH_BIN_MAP"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_BIN_MAP is set for a non-test entry",
@@ -697,7 +1052,7 @@ fn run_mode(
     // The checkout `/workspace` names for a workspace member's test (D96 (3)): its compiled-in
     // `env!("CARGO_MANIFEST_DIR")` is `/workspace/<member dir>`.
     let workspace = match (take("BLAZE_LAUNCH_WORKSPACE"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_WORKSPACE is set for a non-test entry",
@@ -762,7 +1117,10 @@ fn run_mode(
         let keep_ro: &[&core::ffi::CStr] = match (bins_c.as_deref(), sock_c.as_deref(), extent_c.as_deref()) {
             (None, None, None) => &[store_c.as_c_str(), cwd_c.as_c_str()],
             (Some(bins), Some(sock), Some(extents)) => &[store_c.as_c_str(), cwd_c.as_c_str(), bins, sock, extents],
-            _ => stop(CANNOT_RUN, "Linux test helpers require stub, socket and extent directories together"),
+            (Some(_), None, None | Some(_)) | (Some(_), Some(_), None)
+            | (None, Some(_), None | Some(_)) | (None, None, Some(_)) => {
+                stop(CANNOT_RUN, "Linux test helpers require stub, socket and extent directories together")
+            }
         };
         let temp_mount = match blaze_sys::linux::confine::enter_test_sandbox(
             temp_c.as_c_str(),
@@ -773,12 +1131,9 @@ fn run_mode(
             Ok(mount) => mount,
             Err(why) => stop(CANNOT_RUN, &format!("Linux test sandbox refused: {why:?}")),
         };
-        if let Ok(mount_str) = temp_mount.to_str() {
-            // SAFETY: still single-threaded before any launcher/guest thread starts; point
-            // `$TMPDIR` at the exact non-colliding short mount chosen for this test's temp folder.
-            unsafe {
-                std::env::set_var("TMPDIR", mount_str);
-            }
+        // SAFETY: still single-threaded before any launcher/guest thread starts.
+        unsafe {
+            std::env::set_var("TMPDIR", OsStr::from_bytes(temp_mount.to_bytes()));
         }
     }
     let telemetry_on = match telemetry_path {
@@ -833,16 +1188,44 @@ fn run_mode(
                     &format!("{}: the telemetry ring {} could not be installed: {why}", telemetry::VAR, path_buf.display()),
                 );
             }
-            if open_explore {
+            if open_explore && has_patched_stub_slot() {
+                // A patched stub forwards helper arguments to the guest.
+                report_error("cannot open Explore through a patched program stub");
+            } else if open_explore {
                 if let (Ok(exe), Some(runs_dir)) = (launcher_path(), path_buf.parent()) {
-                    let _ = std::process::Command::new(exe)
+                    // Start the opener before even a short-lived guest can exit, but keep
+                    // viewer startup and browser latency off the guest's launch path.
+                    let mut opener = std::process::Command::new(exe);
+                    opener
                         .arg("--open-explore")
                         .arg("--runs-dir")
                         .arg(runs_dir)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
+                        .stderr(std::process::Stdio::null());
+                    // Establish ownership before spawning. A failed waiter must neither
+                    // orphan a child nor prevent the guest from running.
+                    let (send, receive) = std::sync::mpsc::channel::<std::process::Child>();
+                    match std::thread::Builder::new().spawn(move || {
+                        // The sender disconnects without a child if spawn fails.
+                        if let Ok(mut child) = receive.recv() {
+                            match child.wait() {
+                                Ok(status) if status.success() => {}
+                                Ok(status) => say(&[format!("Explore opener failed with {status}\n").as_bytes()]),
+                                Err(why) => say(&[format!("could not wait for Explore opener: {why}\n").as_bytes()]),
+                            }
+                        }
+                    }) {
+                        Err(why) => report_error(&format!("could not start Explore waiter: {why}")),
+                        Ok(_) => match opener.spawn() {
+                            Err(why) => report_error(&format!("could not run Explore opener: {why}")),
+                            Ok(child) => {
+                                if let Err(mut unsent) = send.send(child) {
+                                    report_error(&format!("Explore waiter disconnected, opener result {:?}", unsent.0.wait()));
+                                }
+                            }
+                        },
+                    }
                 }
             }
             true
@@ -851,13 +1234,11 @@ fn run_mode(
     };
     let store = store.into_vec();
     let folder = Folder::new(&store);
-    // An ordinary run always goes through `LauncherOwn<Dlsym>` (so `pthread_create` registers
-    // every user thread with the sampler/epoch table and `_Unwind_RaiseException` restores
-    // span_exit frames). When `BLAZE_LAUNCH_TELEMETRY` is set, `ObservedBind` layers zero-touch
-    // alloc/IO/mutex telemetry on top; otherwise plain `LauncherOwn<Dlsym>` pays zero overhead.
+    // LauncherOwn retains its thread, unwind and bin-remap intercepts with or without telemetry.
     let ordinary = |socket, handed| {
         let boot_image = boot_image.map(|(path, digest)| (open_boot_image(path), digest));
-        let end = if unwound_sink.is_some() { End::ExitOrReturnUnwound } else { End::Exit };
+        let bind = LauncherOwn::with_bin_remap(TestBind(marker), remap_bins);
+        let end = marker.end();
         let ran = if telemetry_on {
             run_mode::run(
                 socket,
@@ -866,7 +1247,7 @@ fn run_mode(
                 native,
                 boot_image,
                 handed,
-                ObservedBind::new(LauncherOwn::with_bin_remap(Dlsym, remap_bins)),
+                ObservedBind::new(bind),
                 end,
                 shared,
             )
@@ -878,55 +1259,21 @@ fn run_mode(
                 native,
                 boot_image,
                 handed,
-                LauncherOwn::with_bin_remap(Dlsym, remap_bins),
+                bind,
                 end,
                 shared,
             )
         };
         match ran {
-            Ok(status) => stop(STOPPED, &format!("the run returned status {status} where it ends the process")),
+            Ok(status) => stop_now(STOPPED, &format!("unexpected return of status {status} from C exit mode")),
             Err(run_mode::RunModeError::Unwound) => {
-                if let Some(sink) = unwound_sink.as_ref() {
-                    // The marker is how the parent learns the entry unwound: a marker not written
-                    // ends the run with blaze's own status and says where, never a bare 101.
-                    match sink {
-                        UnwoundSink::File(path) => {
-                            if let Err(why) = std::fs::write(path, b"1") {
-                                stop_now(STOPPED, &format!(
-                                    "the program's entry unwound, and the unwind marker {} could not be written: {why}",
-                                    path.display(),
-                                ));
-                            }
-                        }
-                        UnwoundSink::Fd(fd) => {
-                            use std::os::fd::AsRawFd;
-                            // One 5-byte length-prefixed sentinel frame on the open launcher-owned
-                            // unwind socket, before exiting 101.
-                            let frame: [u8; 5] = [0, 0, 0, 1, b'1'];
-                            match write(Fd::new(fd.as_raw_fd()), &frame) {
-                                Ok(wrote) if wrote == frame.len() => {}
-                                Ok(wrote) => stop_now(STOPPED, &format!(
-                                    "the program's entry unwound, and the unwind marker frame on descriptor {} was not written whole ({wrote} of {} bytes)",
-                                    fd.as_raw_fd(),
-                                    frame.len(),
-                                )),
-                                Err(why) => stop_now(STOPPED, &format!(
-                                    "the program's entry unwound, and the unwind marker frame on descriptor {} was not written: {why}",
-                                    fd.as_raw_fd(),
-                                )),
-                            }
-                        }
-                    }
-                    // Flush stdio buffers and exit directly with `_exit(101)` so dyld TLS
-                    // destructors cannot attempt JIT stub resolution after the control thread
-                    // stopped.
-                    // SAFETY: flushes every C stdio stream; it takes no memory of ours.
-                    unsafe {
-                        blaze_sys::posix::io::fflush(core::ptr::null_mut());
-                    }
-                    exit_now(101);
+                if marker == MarkerMode::Disabled {
+                    stop_now(STOPPED, "an uncaught panic unwound out of the program's entry");
                 }
-                stop(STOPPED, "an uncaught panic unwound out of the program's entry")
+                let payload = PANIC_MESSAGE.get().map(|text| PanicPayload::new(text));
+                commit_marker(TestCompletion::Panicked(payload));
+                // Only the unwind path has already stopped the control thread.
+                finish_now(101)
             }
             Err(why) => why.to_string(),
         }
@@ -947,8 +1294,11 @@ fn run_mode(
                 Ok(args) => args,
                 Err(why) => break 'comptime why.to_string(),
             };
-            // SAFETY: `argc` and `argv` are the layer's (`child::argv`): `argc` strings and a
-            // null, in words the installed layer keeps, unchanged, for the process's life.
+            if argc < 0 || argv.is_null() {
+                break 'comptime String::from("the compile-time host returned invalid argument pointers");
+            }
+            // SAFETY: `argc >= 0` and `argv` is non-null from the installed layer (`child::argv`):
+            // `argc` NUL-terminated strings and a trailing null kept unchanged for the process's life.
             let args = unsafe { run_mode::ComptimeArgs::new(argc, argv) };
             // The table's data rows bound HERE, on the thread that installed the layer, before
             // `run` starts its threads: its control thread binds the rest from constants and
@@ -1034,15 +1384,20 @@ fn viewer_config_from_args() -> blaze_launch_rt::viewer::ViewerConfig {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let mut cfg = blaze_launch_rt::viewer::ViewerConfig::for_home(&home);
-    let mut args = std::env::args().skip(2);
+    let mut args = std::env::args_os().skip(2);
     while let Some(arg) = args.next() {
         if arg == "--runs-dir" {
             if let Some(dir) = args.next() {
                 cfg.runs_dir = PathBuf::from(dir);
             }
         } else if arg == "--port" {
-            if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
-                cfg.port = p;
+            if let Some(port) = args.next() {
+                let Some(text) = port.to_str() else {
+                    stop(CANNOT_RUN, "viewer port is not UTF-8");
+                };
+                if let Ok(p) = text.parse::<u16>() {
+                    cfg.port = p;
+                }
             }
         }
     }
@@ -1074,7 +1429,8 @@ fn ensure_viewer_and_open_explore() -> ! {
     let mut active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
     if active.is_none() {
         if let Ok(exe) = launcher_path() {
-            let _ = std::process::Command::new(exe)
+            // A live viewer outlives this opener. Reap early exits during startup.
+            let mut viewer = std::process::Command::new(exe)
                 .arg("--viewer")
                 .arg("--runs-dir")
                 .arg(&cfg.runs_dir)
@@ -1083,7 +1439,8 @@ fn ensure_viewer_and_open_explore() -> ! {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn();
+                .spawn()
+                .unwrap_or_else(|why| stop(CANNOT_RUN, &format!("could not start viewer: {why}")));
             // Bounded wait (20 * 25ms = 500ms) for the local viewer to bind.
             for _ in 0..20 {
                 // A sleep a signal cut short only shortens this bounded wait.
@@ -1092,11 +1449,19 @@ fn ensure_viewer_and_open_explore() -> ! {
                     Err(why) => stop(CANNOT_RUN, &format!("the wait for the local viewer to bind could not sleep: {why}")),
                 }
                 active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
+                match viewer.try_wait() {
+                    Ok(Some(status)) if !status.success() => stop(CANNOT_RUN, &format!("viewer exited during startup: {status}")),
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(why) => stop(CANNOT_RUN, &format!("could not check viewer status: {why}")),
+                }
                 if active.is_some() {
                     break;
                 }
             }
         }
+    }
+    if active.is_none() {
+        stop(CANNOT_RUN, "could not reach the Explore viewer");
     }
     if active == Some(0) {
         let url = if std::env::var_os("BLAZE_EXPLORE_LOCAL").is_some() {
@@ -1104,7 +1469,9 @@ fn ensure_viewer_and_open_explore() -> ! {
         } else {
             String::from(blaze_launch_rt::viewer::DEFAULT_EXPLORE_URL)
         };
-        let _ = blaze_launch_rt::viewer::open_browser_url(&url);
+        if !blaze_launch_rt::viewer::open_browser_url(&url) {
+            stop(CANNOT_RUN, "could not open the Explore URL");
+        }
     }
     std::process::exit(0);
 }
@@ -1119,6 +1486,8 @@ fn ensure_viewer_and_open_explore() -> ! {
 #[inline(never)]
 fn retain_libm() {
     #[link(name = "m")]
+    // SAFETY: `log2(double) -> double` is a standard C math symbol in `libm`; it is referenced
+    // solely to keep `DT_NEEDED libm.so.6` and is never invoked here.
     unsafe extern "C" {
         fn log2(x: f64) -> f64;
     }
@@ -1128,19 +1497,28 @@ fn retain_libm() {
 
 #[used]
 static BUNDLE_CAPABILITY: [u8; 32] = blaze_export::bundle::BUNDLE_LAUNCHER_MARKER;
+const BUNDLE_CAPABILITY_MARKER_INDEX: usize = 31;
+const _: () = assert!(BUNDLE_CAPABILITY_MARKER_INDEX < BUNDLE_CAPABILITY.len());
+
+pub(crate) fn retry_intr<T>(operation: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+    bstd::safety::eintr_retry(1024, operation, |why| *why == Errno::Intr)
+}
 
 enum BundleReadError {
+    #[cfg(target_os = "macos")]
     Path(Errno),
     Open(Errno),
     Stat(Errno),
-    ExecutableSize,
+    ExecutableSize(i64, core::num::TryFromIntError),
     Read(Errno),
     NotRegular,
     ReadRange,
+    OffsetOverflow,
     Map(Errno),
-    PageSize,
+    PageSize(blaze_launch_rt::sys::SysError),
     Format(blaze_export::bundle::BundleError),
-    PayloadSize,
+    PayloadOverflow(u64, core::num::TryFromIntError),
+    PayloadSize(u64),
 }
 
 fn write_errno<P: Put + ?Sized>(out: &mut P, operation: &str, errno: Errno) {
@@ -1157,6 +1535,7 @@ fn write_errno<P: Put + ?Sized>(out: &mut P, operation: &str, errno: Errno) {
 impl Show for BundleReadError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            #[cfg(target_os = "macos")]
             Self::Path(errno) => write_errno(out, "prepare executable path", errno),
             Self::Open(errno) => write_errno(out, "open executable", errno),
             Self::Stat(errno) => write_errno(out, "read executable metadata", errno),
@@ -1164,65 +1543,68 @@ impl Show for BundleReadError {
             Self::NotRegular => {
                 out.str("bundle executable path does not name a regular file");
             }
-            Self::ExecutableSize => {
-                out.str("bundle executable size is invalid");
+            Self::ExecutableSize(size, why) => {
+                out.str("invalid bundle executable size ").int(size).str(": ").put_display(&why);
             }
             Self::ReadRange => {
                 out.str("unexpected end of bundle executable");
             }
+            Self::OffsetOverflow => {
+                out.str("bundle executable read offset overflow");
+            }
             Self::Map(errno) => write_errno(out, "mmap bundle executable", errno),
-            Self::PageSize => {
-                out.str("cannot query host page size for bundle mapping");
+            Self::PageSize(why) => {
+                out.str("cannot query host page size for bundle mapping: ");
+                out.put_display(&why);
             }
             Self::Format(ref why) => {
                 why.show(out);
             }
-            Self::PayloadSize => {
-                out.str("bundle payload exceeds the bundle archive size limit");
+            Self::PayloadOverflow(size, why) => {
+                out.str("invalid bundle payload size ").int(size).str(": ").put_display(&why);
+            }
+            Self::PayloadSize(size) => {
+                out.str("bundle payload exceeds the bundle archive size limit: ");
+                out.int(size);
+                out.str(" bytes");
             }
         }
     }
 }
 
-fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [core::mem::MaybeUninit<u8>]) -> Result<(), BundleReadError> {
+fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [u8]) -> Result<(), BundleReadError> {
     while !out.is_empty() {
-        match blaze_sys::posix::io::pread_uninit(fd, out, at) {
+        match retry_intr(|| blaze_sys::posix::io::pread(fd, out, at)) {
             Ok(0) => return Err(BundleReadError::ReadRange),
             Ok(n) => {
-                at += n as u64;
-                out = &mut out[n..];
+                at = at.checked_add(blaze_own::blaze_int::Cast::<usize, u64>::widen(n))
+                    .ok_or(BundleReadError::OffsetOverflow)?;
+                out = out.get_mut(n..).ok_or(BundleReadError::ReadRange)?;
             }
-            Err(Errno::Intr) => continue,
             Err(why) => return Err(BundleReadError::Read(why)),
         }
     }
     Ok(())
 }
 
-fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<usize> {
-    let mut at = 0usize;
+fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<&[u8]> {
     if let Some(home) = std::env::var_os("HOME") {
         let h = home.as_os_str().as_bytes();
         let suffix = b"/.blaze/bundle-verified";
-        if !h.is_empty() && h.len() + suffix.len() < buf.len() {
-            buf[..h.len()].copy_from_slice(h);
-            at = h.len();
-            buf[at..at + suffix.len()].copy_from_slice(suffix);
-            at += suffix.len();
-            return Some(at);
+        let end = h.len().checked_add(suffix.len())?;
+        if !h.is_empty() && end < buf.len() {
+            buf.get_mut(..h.len())?.copy_from_slice(h);
+            buf.get_mut(h.len()..end)?.copy_from_slice(suffix);
+            return buf.get(..end);
         }
     }
     let tmp = b"/tmp/blaze-bundle-verified-";
     let uid = blaze_sys::posix::thread::geteuid();
     let uid_hex = blaze_hex::encode_array::<4, 8>(&uid.to_be_bytes());
-    if tmp.len() + uid_hex.len() < buf.len() {
-        buf[..tmp.len()].copy_from_slice(tmp);
-        at = tmp.len();
-        buf[at..at + uid_hex.len()].copy_from_slice(&uid_hex);
-        at += uid_hex.len();
-        return Some(at);
-    }
-    None
+    let end = tmp.len().checked_add(uid_hex.len())?;
+    buf.get_mut(..tmp.len())?.copy_from_slice(tmp);
+    buf.get_mut(tmp.len()..end)?.copy_from_slice(&uid_hex);
+    buf.get(..end)
 }
 
 fn force_verify_bundle_requested() -> bool {
@@ -1235,33 +1617,37 @@ fn force_verify_bundle_requested() -> bool {
 }
 
 fn read_bundle(
-    exe: &Path,
+    _exe: &Path,
 ) -> Result<Option<(blaze_launch_rt::run_mode::MmapBundleSlice, blaze_launch_rt::run_mode::VerifiedBundleProof)>, BundleReadError> {
     use blaze_launch_rt::run_mode::{BundleStamp, MmapBundleSlice, VerifiedBundleProof};
     use blaze_sys::posix::{io, proc};
 
-    // SAFETY: this byte is inside the static. Read the value patched into the
-    // executable by the bundler, even under constant folding and dead stripping.
-    let marker = unsafe { core::ptr::read_volatile(&BUNDLE_CAPABILITY[31]) };
+    let byte = BUNDLE_CAPABILITY.get(BUNDLE_CAPABILITY_MARKER_INDEX).ok_or(BundleReadError::ReadRange)?;
+    // SAFETY: this byte of the static array is initialized and live. Volatile
+    // read observes the byte patched offline by the bundler without constant folding.
+    let marker = unsafe { core::ptr::read_volatile(byte) };
     if marker != blaze_export::bundle::BUNDLE_REQUIRED_BYTE {
         return Ok(None);
     }
 
+    // A package upgrade may already have replaced or unlinked the pathname.
+    // Linux keeps the running executable available through procfs.
+    #[cfg(target_os = "linux")]
+    let path = blaze_sys::Path::new(proc_self_exe());
+    #[cfg(target_os = "macos")]
     let mut path = [0u8; 4096];
-    let path = blaze_sys::Path::in_buffer(exe.as_os_str().as_bytes(), &mut path)
+    #[cfg(target_os = "macos")]
+    let path = blaze_sys::Path::in_buffer(_exe.as_os_str().as_bytes(), &mut path)
         .map_err(BundleReadError::Path)?;
     let flags = io::OpenFlags::READ.with(io::OpenFlags::CLOSE_ON_EXEC).with(io::OpenFlags::NONBLOCK);
-    let file = io::open(path, flags, 0).map_err(BundleReadError::Open)?;
-    let status = proc::stat_fd(file.fd()).map_err(BundleReadError::Stat)?;
+    let file = retry_intr(|| io::open(path, flags, 0)).map_err(BundleReadError::Open)?;
+    let status = retry_intr(|| proc::stat_fd(file.fd())).map_err(BundleReadError::Stat)?;
     if status.st_mode & proc::S_IFMT != proc::S_IFREG {
         return Err(BundleReadError::NotRegular);
     }
     let file_len = u64::try_from(status.st_size)
-        .map_err(|_| BundleReadError::ExecutableSize)?;
+        .map_err(|why| BundleReadError::ExecutableSize(status.st_size, why))?;
     let Some(trailer) = blaze_export::bundle::locate(file_len, true, |at, out| {
-        // SAFETY: MaybeUninit<u8> has the same layout as u8. Every bit pattern
-        // written by pread is valid for u8 and the slice is exclusively borrowed.
-        let out = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
         read_bundle_at(file.fd(), at, out)
     })
         .map_err(|why| match why {
@@ -1272,17 +1658,21 @@ fn read_bundle(
         return Err(BundleReadError::Format(blaze_export::bundle::BundleError::MissingTrailer));
     };
     let payload_len = usize::try_from(trailer.payload_len)
-        .map_err(|_| BundleReadError::PayloadSize)?;
+        .map_err(|why| BundleReadError::PayloadOverflow(trailer.payload_len, why))?;
     if payload_len > blaze_launch::bundle_archive::MOST_ARCHIVE_BYTES {
-        return Err(BundleReadError::PayloadSize);
+        return Err(BundleReadError::PayloadSize(trailer.payload_len));
     }
-    let page = blaze_launch_rt::sys::page().map_err(|_| BundleReadError::PageSize)?;
+    let page = blaze_launch_rt::sys::page().map_err(BundleReadError::PageSize)?;
     // Zero-copy read-only private `mmap` directly from the executable's page cache (Rule 51).
     let slice = MmapBundleSlice::map_fd(file.fd(), trailer.payload_offset, payload_len, page)
         .map_err(BundleReadError::Map)?;
     let stamp = blaze_core::boot::system().ok().map(|boot| BundleStamp {
         boot_id: boot.0,
-        dev: status.st_dev as u64,
+        #[cfg(target_os = "linux")]
+        dev: status.st_dev,
+        // Match the runtime's sign-extended Darwin dev_t bit pattern in the cache key.
+        #[cfg(target_os = "macos")]
+        dev: u64::from_ne_bytes(i64::from(status.st_dev).to_ne_bytes()),
         ino: status.st_ino,
         size: file_len,
         mtime_sec: status.st_mtime,
@@ -1292,7 +1682,7 @@ fn read_bundle(
         digest_prefix: trailer.digest_prefix,
     });
     let mut cache_buf = [0u8; 4096];
-    let cache_dir = bundle_marker_cache_dir(&mut cache_buf).map(|n| &cache_buf[..n]);
+    let cache_dir = bundle_marker_cache_dir(&mut cache_buf);
     let force_verify = force_verify_bundle_requested();
     let (proof, _outcome) = VerifiedBundleProof::verify_or_reuse_boot_marker(
         &slice,
@@ -1359,7 +1749,8 @@ fn start_bundle(
             };
             let host = make_host(os, &grants, shared);
             let table = host.table();
-            // SAFETY: the host and table remain live in this block until the process exits.
+            // SAFETY: `table` is made by `host`, a `Hosting` of this process; both stay live and
+            // unmoved in this block until the process exits because `run` returns `!`.
             let at = unsafe { HostTableAt::new(core::ptr::NonNull::from(&table).cast()) };
             run(Handed::Hosted(at))
         }
@@ -1399,11 +1790,13 @@ pub(crate) fn main() {
             }
         }
     }
+    let launch_fd_env = CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_FD\0")
+        .unwrap_or_else(|_| stop(CANNOT_RUN, "invalid launch fd variable"));
     // SAFETY: no threads have started and the guest has not been entered. Even a
     // sidecar-launched helper must discard ambient image coordinates.
     let (fd, image, digest) = unsafe {
         (
-            take_launch_var(c"BLAZE_LAUNCH_FD"),
+            take_launch_var(launch_fd_env),
             take_launch_var(blaze_launch::WARM_BOOT_IMAGE_ENV_C),
             take_launch_var(blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV_C),
         )
@@ -1412,13 +1805,12 @@ pub(crate) fn main() {
         let boot_image = match (image.as_deref(), digest.as_deref()) {
             (Some(path), Some(hash)) => Some((Path::new(path), hash.as_bytes())),
             (None, None) => None,
-            _ => stop(CANNOT_RUN, "incomplete cached program. Rebuild with `blaze build`."),
+            (None, Some(_)) | (Some(_), None) => stop(CANNOT_RUN, "incomplete cached program. Rebuild with `blaze build`."),
         };
         run_mode(fd, boot_image, os, shared);
     }
-    if !has_patched_stub_slot()
-        && let Some(first) = std::env::args_os().nth(1)
-    {
+    let helper = if has_patched_stub_slot() { None } else { std::env::args_os().nth(1) };
+    if let Some(first) = helper {
         if first == "--viewer" {
             run_viewer_daemon(shared);
         } else if first == "--open-explore" {

@@ -7,15 +7,26 @@
 //! A crate's cfg is the target's atoms as the toolchain record states them, the profile's
 //! (`debug_assertions`), and a `feature` atom per feature on.
 
-use blaze_build_script::guarded::{GuardedString, GuardedVec};
+use blaze_build_script::guarded::GuardedString;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{Alloc, Bump};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Bump, DropWith, replace_linear};
 use blaze_scope::units::{toolchain_edition, toolchain_unit_hasher};
 use blaze_surface::Edition;
-use blaze_toolchain::{Role, Shelf, ToolchainId, ToolchainView, UnitKind};
+use blaze_toolchain::record::RecordRefused;
+use blaze_toolchain::{Role, Shelf, ToolchainId, UnitKind};
 use blaze_unit_graph::Implicit;
 
 use crate::{WorldError, join};
+
+/// After toolchain_edition parsed a proc-macro row, its implicit prelude
+/// is already Rust. Check the original package spelling on both sides.
+pub(super) fn validate_proc_macro_edition<'w>(written: &str, package: impl FnOnce() -> &'w str) -> Result<(), WorldError<'w>> {
+    if written.starts_with("blaze-") {
+        return Err(WorldError::BlazeEditionProcMacro { package: package() });
+    }
+    Ok(())
+}
 
 /// The profile's atoms beside the target's: `dev`.
 const PROFILE: &[(&str, Option<&str>)] = &[("debug_assertions", None)];
@@ -100,9 +111,65 @@ pub struct ToolchainCrate<'w> {
     pub proc_macro: bool,
     role: Role,
     pack: usize,
+    pub(crate) pack_digest: [u8; 32],
+    pub(crate) pack_kind: blaze_fetch::pack::Kind,
 }
 
 impl ToolchainCrate<'_> {
+    pub const fn forces_cap_prelude(&self) -> bool {
+        self.implicit.forces_cap_prelude()
+    }
+
+    pub const fn forces_auto_drop_with(&self) -> bool {
+        self.implicit.forces_auto_drop_with()
+    }
+
+    pub const fn forces_native_entry_and_test(&self) -> bool {
+        self.implicit.forces_native_entry_and_test()
+    }
+
+    pub const fn forces_comptime_type_position(&self) -> bool {
+        self.implicit.forces_comptime_type_position()
+    }
+
+    pub const fn forces_safe_defaults(&self) -> bool {
+        self.implicit.forces_safe_defaults()
+    }
+
+    pub const fn forces_explicit_effects(&self) -> bool {
+        self.implicit.forces_explicit_effects()
+    }
+
+    pub const fn forces_single_canonical_syntax(&self) -> bool {
+        self.implicit.forces_single_canonical_syntax()
+    }
+
+    pub const fn forces_checked_arith(&self) -> bool {
+        self.implicit.forces_checked_arith()
+    }
+
+    pub const fn forces_named_ambiguous_args(&self) -> bool {
+        self.implicit.forces_named_ambiguous_args()
+    }
+
+    pub const fn denies_glob_imports(&self) -> bool {
+        self.implicit.denies_glob_imports()
+    }
+
+    pub const fn forces_witness_diagnostics(&self) -> bool {
+        self.implicit.forces_witness_diagnostics()
+    }
+
+    /// The portable directory belongs to one manifest, target and compiler.
+    /// Individual rows still require the full feature- and cfg-closed unit key.
+    pub fn shard_scope(id: ToolchainId, target: ContentId, compiler: ContentId) -> ContentId {
+        let mut bytes = [0u8; 96];
+        for (slot, digest) in bytes.chunks_exact_mut(32).zip([&id.0, &target.0, &compiler.0]) {
+            slot.copy_from_slice(digest);
+        }
+        ContentId::of("blaze toolchain shard scope 1", &bytes)
+    }
+
     /// The dependency-closed seed, independent of the workspace's row and pack indices.
     pub fn global_shard_seed(&self) -> ContentId {
         self.key.0
@@ -111,8 +178,8 @@ impl ToolchainCrate<'_> {
 
 /// Hash precisely the cfg set exposed to the compiler. A bare atom differs from
 /// one with a value, including an empty value.
-fn hash_cfg(cfg: &mut GuardedVec<'_, (&str, Option<&str>)>, mut part: impl FnMut(&[u8])) {
-    cfg.sort_unstable();
+fn hash_cfg(cfg: &mut Vec<(&str, Option<&str>)>, mut part: impl FnMut(&[u8])) {
+    cfg.as_mut_slice().sort_unstable();
     cfg.dedup();
     for &(name, value) in cfg.iter() {
         part(name.as_bytes());
@@ -127,7 +194,55 @@ fn hash_cfg(cfg: &mut GuardedVec<'_, (&str, Option<&str>)>, mut part: impl FnMut
 pub struct Toolchain<'w, B> {
     crates: &'w [ToolchainCrate<'w>],
     // A static Listed can outlive its opener, and shelf bytes need not be Copy.
-    packs: GuardedVec<'w, B>,
+    packs: Vec<B>,
+    pack_alloc: Alloc<'w>,
+}
+
+impl<B> Drop for Toolchain<'_, B> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.packs, Vec::new()).drop_with(self.pack_alloc);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Visit { New, Active, Keyed }
+
+// Manifest rows borrow the shelf record. Only bump-backed data can escape
+// through the finished toolchain. One grant releases all temporary columns.
+struct OpenRows<'b, 'w> {
+    alloc: Alloc<'w>,
+    all: Vec<blaze_toolchain::UnitRow<'b>>,
+    keep_unit: Vec<bool>,
+    todo: Vec<u32>,
+    at: Vec<usize>,
+    crates: Vec<ToolchainCrate<'w>>,
+    cfg_target: Vec<(&'w str, Option<&'w str>)>,
+    raw_deps: Vec<&'w mut [(&'w str, usize)]>,
+    features: Vec<&'w str>,
+    cfg: Vec<(&'w str, Option<&'w str>)>,
+    deps: Vec<(&'w str, usize)>,
+    state: Vec<Visit>,
+    path: Vec<(usize, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl Drop for OpenRows<'_, '_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        let _all = crate::Scoped::take(&mut self.all, alloc);
+        let _keep_unit = crate::Scoped::take(&mut self.keep_unit, alloc);
+        let _todo = crate::Scoped::take(&mut self.todo, alloc);
+        let _at = crate::Scoped::take(&mut self.at, alloc);
+        let _crates = crate::Scoped::take(&mut self.crates, alloc);
+        let _cfg_target = crate::Scoped::take(&mut self.cfg_target, alloc);
+        let _raw_deps = crate::Scoped::take(&mut self.raw_deps, alloc);
+        let _features = crate::Scoped::take(&mut self.features, alloc);
+        let _cfg = crate::Scoped::take(&mut self.cfg, alloc);
+        let _deps = crate::Scoped::take(&mut self.deps, alloc);
+        let _state = crate::Scoped::take(&mut self.state, alloc);
+        let _path = crate::Scoped::take(&mut self.path, alloc);
+        let _bytes = crate::Scoped::take(&mut self.bytes, alloc);
+    }
 }
 
 /// Optional `std` features and dependencies exclusively enabling DWARF/Mach-O/ELF backtrace
@@ -169,77 +284,92 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, load_packs: bool, std_backtrace: bool, bump: Bump<'w>,
     ) -> Result<Toolchain<'w, B>, WorldError<'w>> using alloc: Alloc<'w> {
         let manifest = blaze_toolchain::shelf::open_manifest(shelf, id).map_err(WorldError::Toolchain)?;
-        let view = ToolchainView::open(manifest.as_ref(), id).expect("open_manifest checked it");
+        let location = shelf.at();
+        let too_large = || crate::manifest_error(id, location, RecordRefused::TooLarge);
+        let view = crate::manifest_view(manifest.as_ref(), id, &*shelf)?;
         let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or(WorldError::NoTarget { triple })?;
-        let mut all = GuardedVec::new();
+        let mut rows = OpenRows {
+            alloc,
+            all: Vec::new(),
+            keep_unit: Vec::new(),
+            todo: Vec::new(),
+            at: Vec::new(),
+            crates: Vec::new(),
+            cfg_target: Vec::new(),
+            raw_deps: Vec::new(),
+            features: Vec::new(),
+            cfg: Vec::new(),
+            deps: Vec::new(),
+            state: Vec::new(),
+            path: Vec::new(),
+            bytes: Vec::new(),
+        };
+        let OpenRows { all, keep_unit, todo, at, crates, cfg_target, raw_deps, features, cfg, deps, state, path, bytes, .. } = &mut rows;
         all.extend_from_iter(view.units(triple).ok_or(WorldError::NoTarget { triple })?);
-        let mut keep_unit = GuardedVec::with_capacity(all.len());
+        keep_unit.reserve_exact(all.len());
         keep_unit.resize(all.len(), false);
-        let mut todo = GuardedVec::new();
         // core and alloc; std for the program's own need. Every other toolchain crate comes in
         // by an edge: a row's deps hold the sysroot crates its root names (the cutter's
         // implied edges), so std is opened iff a crate of the closure names it.
-        todo.extend_from_iter([sys.core.0 as usize, sys.alloc.0 as usize]);
+        todo.extend_from_iter([sys.core.0, sys.alloc.0]);
         if needs.std {
-            todo.push(sys.std.0 as usize);
+            todo.push(sys.std.0);
         }
         if needs.bstd {
-            todo.push(sys.bstd.0 as usize);
+            todo.push(sys.bstd.0);
         }
         if needs.proc_macro {
-            todo.push(sys.proc_macro.0 as usize);
+            todo.push(sys.proc_macro.0);
         }
         if needs.test {
-            if let Some(test_u) = blaze_toolchain::test_unit(&view, triple, false) {
-                todo.push(test_u.0 as usize);
-            }
+            let test = blaze_toolchain::test_unit(&view, triple, false)
+                .ok_or(WorldError::NoToolchainCrate { role: "test" })?;
+            todo.push(test.0);
         }
-        while let Some(u) = todo.pop() {
-            if keep_unit[u] {
+        while let Some(index) = todo.pop() {
+            let u = crate::index(index);
+            let keep = keep_unit.get_mut_at(u).ok_or(WorldError::NoTarget { triple })?;
+            if core::mem::replace(keep, true) {
                 continue;
             }
-            keep_unit[u] = true;
-            if all[u].kind != UnitKind::ProcMacro {
-                let drop_bt_deps = !std_backtrace && u == sys.std.0 as usize;
+            let unit = all.get(u).ok_or(WorldError::NoTarget { triple })?;
+            if unit.kind != UnitKind::ProcMacro {
+                let drop_bt_deps = !std_backtrace && index == sys.std.0;
                 todo.extend_from_iter(
-                    all[u]
+                    unit
                         .deps()
                         .filter(|(dep_name, _)| !drop_bt_deps || !STD_BACKTRACE_DEPS.contains(dep_name))
-                        .map(|(_, d)| d as usize),
+                        .map(|(_, d)| d),
                 );
             }
         }
-        let mut at = GuardedVec::with_capacity(all.len());
+        at.reserve_exact(all.len());
         at.resize(all.len(), usize::MAX);
-        let mut crates = GuardedVec::new();
-        let mut packs = GuardedVec::new();
-        let cfg_target = {
-            let mut v = GuardedVec::new();
-            for (name, value) in view.cfg(triple).ok_or(WorldError::NoTarget { triple })? {
-                v.push((&*bump.alloc_str(name), value.map(|v| &*bump.alloc_str(v))));
-            }
-            v
-        };
+        let mut tc = Toolchain { crates: &[], packs: Vec::new(), pack_alloc: alloc };
+        for (name, value) in view.cfg(triple).ok_or(WorldError::NoTarget { triple })? {
+            cfg_target.push((&*bump.alloc_str(name), value.map(|v| &*bump.alloc_str(v))));
+        }
         // First the rows, then their dependencies by index among the kept.
-        let mut raw_deps: GuardedVec<'w, &'w mut [(&'w str, usize)]> = GuardedVec::new();
         // Reuse the buffers across rows. Only the populated slices live in the toolchain.
         let mut base = GuardedString::with_capacity(16);
-        let mut features = GuardedVec::new();
-        let mut cfg = GuardedVec::with_capacity(cfg_target.len() + PROFILE.len() + 1);
-        let mut deps = GuardedVec::new();
-        for (u, row) in all.iter().enumerate() {
+        let cfg_capacity = cfg_target.len().checked_add(PROFILE.len() + 1).ok_or_else(too_large)?;
+        cfg.reserve_exact(cfg_capacity);
+        for (u, ((row, &keep), slot)) in all.iter().zip(keep_unit.iter()).zip(at.as_mut_slice().iter_mut()).enumerate() {
             let proc_macro = row.kind == UnitKind::ProcMacro;
-            if !keep_unit[u] || !(proc_macro || (row.kind == UnitKind::Lib && !row.for_host)) {
+            if !keep || !(proc_macro || (row.kind == UnitKind::Lib && !row.for_host)) {
                 continue;
             }
             let krate = view.krate(row.krate);
             let name = bump.alloc_str(krate.lib);
             let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
                 .map_err(|_| WorldError::ToolchainEdition { krate: name, written: bump.alloc_str(krate.edition) })?;
+            if proc_macro {
+                validate_proc_macro_edition(krate.edition, || &*bump.alloc_str(krate.name))?;
+            }
             let pack_idx = if load_packs {
                 let pack = blaze_toolchain::shelf::open_pack(shelf, id, &krate).map_err(WorldError::Toolchain)?;
-                let idx = packs.len();
-                packs.push(pack);
+                let idx = tc.packs.len();
+                tc.packs.push(pack);
                 idx
             } else {
                 usize::MAX
@@ -247,13 +377,14 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             let index = crates.len();
             base.truncate(0);
             base.push_str("/");
-            crate::push_u32(&mut base, index as u32 + 1);
+            let directory = u32::try_from(index).map_err(|_| too_large())?.checked_add(1).ok_or_else(too_large)?;
+            crate::push_u32(&mut base, directory);
             base.push_str("/");
             // Some rows already include the package directory. Match a whole
             // component so e.g. `src_alt` does not stand in for `src`.
             let dir = krate.dir.trim_end_matches('/');
             let relative;
-            let pack_root = if dir.is_empty() || row.root.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')) {
+            let pack_root = if dir.is_empty() || matches!(row.root.strip_prefix(dir), Some(rest) if rest.starts_with('/')) {
                 row.root
             } else {
                 relative = join(dir, row.root);
@@ -267,10 +398,10 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                     .filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f))
                     .map(|f| &*bump.alloc_str(f)),
             );
-            features.sort_unstable();
+            features.as_mut_slice().sort_unstable();
             features.dedup();
             cfg.clear();
-            cfg.extend_from_slice(&cfg_target);
+            cfg.extend_from_slice(cfg_target.as_slice());
             cfg.extend_from_slice(PROFILE);
             cfg.extend_from_iter(features.iter().map(|f| ("feature", Some(*f))));
             let script: &[&str] = if krate.role == Role::Std {
@@ -287,9 +418,10 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 .part(krate.name.as_bytes())
                 .part(krate.version.as_bytes())
                 .part(krate.lib.as_bytes())
-                .update(&[krate.role as u8, row.sysroot as u8, u8::from(row.for_host), u8::from(strip_bt)])
+                // Both discriminants are #[repr(u8)] in the manifest schema.
+                .update(&[krate.role.byte(), row.sysroot.byte(), u8::from(row.for_host), u8::from(strip_bt)])
                 .part(pack_root.as_bytes());
-            hash_cfg(&mut cfg, |bytes| {
+            hash_cfg(cfg, |bytes| {
                 key.part(bytes);
             });
             deps.clear();
@@ -297,76 +429,87 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 deps.extend_from_iter(
                     row.deps()
                         .filter(|(n, _)| !strip_bt || !STD_BACKTRACE_DEPS.contains(n))
-                        .map(|(n, d)| (&*bump.alloc_str(n), d as usize)),
+                        .map(|(n, d)| (&*bump.alloc_str(n), crate::index(d))),
                 );
             }
-            raw_deps.push(bump.alloc_slice_copy(&deps));
-            at[u] = index;
+            raw_deps.push(bump.alloc_slice_copy(deps.as_slice()));
+            *slot = index;
             crates.push(ToolchainCrate {
                 name,
                 version: bump.alloc_str(krate.version),
-                unit: u as u32,
+                unit: u32::try_from(u).map_err(|_| too_large())?,
                 key: CrateItemKey(key.finish()),
                 edition,
                 implicit,
                 sysroot: row.sysroot,
                 root: bump.alloc_str(&root),
                 shown_from: bump.alloc_str(&base),
-                features: bump.alloc_slice_copy(&features),
+                features: bump.alloc_slice_copy(features.as_slice()),
                 deps: &[],
-                cfg: bump.alloc_slice_copy(&cfg),
+                cfg: bump.alloc_slice_copy(cfg.as_slice()),
                 proc_macro,
                 role: krate.role,
                 pack: pack_idx,
+                pack_digest: krate.pack,
+                pack_kind: blaze_toolchain::record::source_pack_kind(krate.pack_kind)
+                    .ok_or(WorldError::ToolchainCrateNotOpened { krate: name })?,
             });
         }
-        for (c, deps) in crates.iter().zip(raw_deps.iter_mut()) {
+        for (c, deps) in crates.iter().zip(raw_deps.as_mut_slice().iter_mut()) {
             for dep in deps.iter_mut() {
-                let kept = at[dep.1];
-                if kept == usize::MAX {
-                    return Err(WorldError::ToolchainDependencyNotKept { krate: c.name, dep: dep.0 });
-                }
-                dep.1 = kept;
+                dep.1 = at.get(dep.1).copied().filter(|&i| i != usize::MAX)
+                    .ok_or(WorldError::ToolchainDependencyNotKept { krate: c.name, dep: dep.0 })?;
             }
         }
+        // Each non-sentinel entry of `at` came from a push to both crates and raw_deps.
+        // The walk below indexes only those remapped rows or roots in 0..crates.len().
         // Close each unit's own key over its dependencies by extern name and key.
-        // Dependencies first, by passes over the kept crates (no recursion): a
-        // toolchain is a DAG, so each pass keys at least one crate; past `crates.len()` passes
-        // a dependency cycle is a typed refusal.
-        let mut keyed = GuardedVec::with_capacity(crates.len());
-        keyed.resize(crates.len(), false);
-        let mut left = crates.len();
-        let mut passes = 0;
-        let mut bytes = GuardedVec::new();
-        while left > 0 {
-            passes += 1;
-            if passes > crates.len() {
-                let c = keyed.iter().position(|k| !k).expect("left counts unkeyed crates");
-                return Err(WorldError::ToolchainCycle { krate: crates[c].name });
+        // A suspended frame remembers the next edge. Even a reverse-ordered chain
+        // visits each dependency once, and only an edge into this path is a cycle.
+        state.reserve_exact(crates.len());
+        state.resize(crates.len(), Visit::New);
+        let missing_row = || crate::manifest_error(id, location, RecordRefused::Form { why: "missing kept toolchain dependency row" });
+        for root in 0..crates.len() {
+            let visit = state.get_mut_at(root).ok_or_else(missing_row)?;
+            if matches!(*visit, Visit::Keyed) {
+                continue;
             }
-            for (c, deps) in raw_deps.iter_mut().enumerate() {
-                if keyed[c] || deps.iter().any(|(_, d)| !keyed[*d]) {
+            *visit = Visit::Active;
+            path.push((root, 0usize));
+            while let Some((c, edge)) = path.pop() {
+                let deps = raw_deps.get_mut_at(c).ok_or_else(missing_row)?;
+                if let Some(&(_, d)) = deps.get(edge) {
+                    path.push((c, edge.checked_add(1).ok_or_else(too_large)?));
+                    let visit = state.get_mut_at(d).ok_or_else(missing_row)?;
+                    match *visit {
+                        Visit::New => {
+                            *visit = Visit::Active;
+                            path.push((d, 0));
+                        }
+                        Visit::Active => return Err(WorldError::ToolchainCycle { krate: crates.get(d).ok_or_else(missing_row)?.name }),
+                        Visit::Keyed => {}
+                    }
                     continue;
                 }
                 // Hand the resolver the same order we hash, including when two
                 // edges have the same extern name but different targets.
-                deps.sort_unstable_by_key(|&(name, d)| (name, crates[d].global_shard_seed()));
+                deps.sort_unstable_by_key(|&(name, d)| (name, crates.get(d).map(ToolchainCrate::global_shard_seed)));
                 bytes.clear();
-                bytes.extend_from_slice(&crates[c].key.0.0);
+                bytes.extend_from_slice(&crates.get(c).ok_or_else(missing_row)?.key.0.0);
                 for &(name, d) in deps.iter() {
-                    bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(&u64::try_from(name.len()).map_err(|_| too_large())?.to_le_bytes());
                     bytes.extend_from_slice(name.as_bytes());
-                    bytes.extend_from_slice(&crates[d].global_shard_seed().0);
+                    bytes.extend_from_slice(&crates.get(d).ok_or_else(missing_row)?.global_shard_seed().0);
                 }
-                crates[c].key = CrateItemKey(ContentId::of("blaze toolchain crate 3", &bytes));
-                keyed[c] = true;
-                left -= 1;
+                crates.get_mut_at(c).ok_or_else(missing_row)?.key = CrateItemKey(ContentId::of("blaze toolchain crate 3", bytes.as_slice()));
+                *state.get_mut_at(c).ok_or_else(missing_row)? = Visit::Keyed;
             }
         }
-        for (c, deps) in crates.iter_mut().zip(raw_deps) {
+        for (c, slot) in crates.as_mut_slice().iter_mut().zip(raw_deps.as_mut_slice().iter_mut()) {
+            let deps = core::mem::take(slot);
             c.deps = deps;
         }
-        let tc = Toolchain { crates: bump.alloc_slice_copy(&crates), packs };
+        tc.crates = bump.alloc_slice_copy(crates.as_slice());
         if tc.core().is_none() {
             return Err(WorldError::NoToolchainCrate { role: "core" });
         }
@@ -388,9 +531,18 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         self.crates
     }
 
-    /// The verified pack bytes `c` is read from.
+    /// The verified pack bytes, or the empty slice (never a valid pack) for an
+    /// unopened crate. World builders use `opened_pack` to report the missing crate.
     pub fn pack(&self, c: &ToolchainCrate<'_>) -> &[u8] {
-        self.packs[c.pack].as_ref()
+        self.opened_pack(c).unwrap_or(&[])
+    }
+
+    pub(crate) fn opened_pack(&self, c: &ToolchainCrate<'_>) -> Option<&[u8]> {
+        let row = self.crates.get(c.pack)?;
+        if row.pack_digest != c.pack_digest || row.pack_kind != c.pack_kind {
+            return None;
+        }
+        Some(self.packs.get(c.pack)?.as_ref())
     }
 
     fn role(&self, role: Role) -> Option<usize> {
@@ -420,14 +572,34 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuardedVec, Needs, Toolchain, ToolchainId, hash_cfg, std_script_cfg};
+    use super::{ContentId, Needs, Toolchain, ToolchainCrate, ToolchainId, Vec, hash_cfg, std_script_cfg};
+
+    #[test]
+    fn shard_scope_binds_manifest_target_and_compiler_in_order() {
+        let manifest = ToolchainId([1; 32]);
+        let target = ContentId([2; 32]);
+        let compiler = ContentId([3; 32]);
+        let scope = ToolchainCrate::shard_scope(manifest, target, compiler);
+        assert_ne!(scope, ToolchainCrate::shard_scope(ToolchainId([0; 32]), target, compiler));
+        assert_ne!(scope, ToolchainCrate::shard_scope(manifest, compiler, compiler));
+        assert_ne!(scope, ToolchainCrate::shard_scope(manifest, target, target));
+        assert_ne!(scope, ToolchainCrate::shard_scope(manifest, compiler, target));
+    }
 
     #[test]
     fn windows_targets_have_std_script_cfg() {
-        assert_eq!(std_script_cfg("x86_64-pc-windows-msvc").expect("x86_64 windows msvc"), &["backtrace_in_libstd"]);
-        assert_eq!(std_script_cfg("x86_64-pc-windows-gnu").expect("x86_64 windows gnu"), &["backtrace_in_libstd"]);
-        assert_eq!(std_script_cfg("aarch64-pc-windows-msvc").expect("aarch64 windows msvc"), &["backtrace_in_libstd"]);
-        assert_eq!(std_script_cfg("x86_64-unknown-linux-gnu").expect("x86_64 linux"), &["backtrace_in_libstd"]);
+        for (target, description) in [
+            ("x86_64-pc-windows-msvc", "x86_64 windows msvc"),
+            ("x86_64-pc-windows-gnu", "x86_64 windows gnu"),
+            ("aarch64-pc-windows-msvc", "aarch64 windows msvc"),
+            ("x86_64-unknown-linux-gnu", "x86_64 linux"),
+        ] {
+            let cfg = match std_script_cfg(target) {
+                Ok(cfg) => cfg,
+                Err(err) => panic!("{description}: {err:?}"),
+            };
+            assert_eq!(cfg, &["backtrace_in_libstd"]);
+        }
         assert!(std_script_cfg("wasm32-unknown-unknown").is_err());
     }
 
@@ -444,15 +616,17 @@ mod tests {
         let (id, files) = crate::fixture::shelf("x86_64-pc-windows-msvc", crate::fixture::STD, WIN_CFG, heap.alloc());
         let mut shelf = MemShelf(&files);
         let bump = blaze_own::testing::bump();
-        let tc = super::Toolchain::open(
+        let tc = match super::Toolchain::open(
             &mut shelf,
             id,
             "x86_64-pc-windows-msvc",
             super::Needs { std: true, bstd: false, proc_macro: false, test: false },
             bump,
-        )
-        .expect("open x86_64-pc-windows-msvc toolchain");
-        let std_idx = tc.std().expect("std crate present");
+        ) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "open x86_64-pc-windows-msvc toolchain"),
+        };
+        let Some(std_idx) = tc.std() else { panic!("std crate present") };
         let std_crate = &tc.crates()[std_idx];
         assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
         assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
@@ -467,7 +641,11 @@ mod tests {
             blaze_toolchain::shelf::ShelfAt::Elsewhere
         }
         fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
-            Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref().len() as u64))
+            let Some((_, bytes)) = self.0.iter().find(|(n, _)| n.as_ref() == name) else {
+                return Ok(None);
+            };
+            let Ok(len) = u64::try_from(bytes.as_ref().len()) else { panic!("fixture length") };
+            Ok(Some(len))
         }
         fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
             self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref()).ok_or("missing")
@@ -482,7 +660,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let pack = crate::fixture::pack(&[("src/lib.rs", "#![no_core]\n")], alloc);
-        let pack_digest = blaze_toolchain::shelf::pack_digest(&pack).expect("pack footer");
+        let Some(pack_digest) = blaze_toolchain::shelf::pack_digest(&pack) else { panic!("pack footer") };
         let pack_hex = std::string::String::from(blaze_toolchain::Hex::of(&pack_digest).as_str());
         let krate = |name: &'static str, edition: &'static str, role: blaze_toolchain::Role| blaze_toolchain::record::CrateIn {
             name,
@@ -493,7 +671,10 @@ mod tests {
             dir: "",
             role,
             pack_kind: 3,
-            pack_len: pack.len() as u64,
+            pack_len: match u64::try_from(pack.len()) {
+                Ok(len) => len,
+                Err(err) => panic!("{}: {err:?}", "fixture length"),
+            },
             pack: pack_digest,
         };
         let crates = [
@@ -539,12 +720,29 @@ mod tests {
     }
 
     #[test]
+    fn requested_test_library_must_exist() {
+        let (id, files) = make_shelf("blaze-2026.11", false);
+        let needs = Needs { test: true, ..ALL };
+        let opened = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, needs, blaze_own::testing::bump());
+        assert!(matches!(opened, Err(crate::WorldError::NoToolchainCrate { role: "test" })));
+    }
+
+    #[test]
     fn manifest_only_matches_full_without_access_to_packs() {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let bump = blaze_own::testing::bump();
-        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("full");
-        let manifest = Toolchain::open_manifest_only(&mut MemShelf(&files[..1]), id, TRIPLE, ALL, bump).expect("manifest");
+        let full = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "full"),
+        };
+        let manifest = match Toolchain::open_manifest_only(&mut MemShelf(&files[..1]), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "manifest"),
+        };
         assert_eq!(full.crates().len(), 6);
+        // The first row reaches std through a forward edge and shares core
+        // with both std and alloc. A finished sibling is not a back edge.
+        assert_eq!(full.crates()[0].deps, &[("core", 1), ("std", 3)]);
         assert_eq!(manifest.crates().len(), full.crates().len());
         for (a, b) in full.crates().iter().zip(manifest.crates()) {
             assert_eq!(a.name, b.name);
@@ -558,11 +756,17 @@ mod tests {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let bump = blaze_own::testing::bump();
         let needs = Needs { proc_macro: false, ..ALL };
-        let small = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, needs, bump).expect("without proc_macro");
-        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("with proc_macro");
+        let small = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, needs, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "without proc_macro"),
+        };
+        let full = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "with proc_macro"),
+        };
         assert_eq!(small.crates().len(), 5);
         for a in small.crates() {
-            let b = full.crates().iter().find(|b| b.name == a.name).expect("shared crate");
+            let Some(b) = full.crates().iter().find(|b| b.name == a.name) else { panic!("shared crate") };
             assert_ne!(a.root, b.root, "{}", a.name);
             assert_eq!(a.key, b.key, "{}", a.name);
         }
@@ -578,8 +782,14 @@ mod tests {
             blaze_own::testing::heap().alloc(),
         );
         let bump = blaze_own::testing::bump();
-        let arm = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("arm");
-        let x86 = Toolchain::open(&mut MemShelf(&files), id, OTHER, ALL, bump).expect("x86");
+        let arm = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "arm"),
+        };
+        let x86 = match Toolchain::open(&mut MemShelf(&files), id, OTHER, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "x86"),
+        };
         for (a, b) in arm.crates().iter().zip(x86.crates()) {
             assert_eq!(a.cfg, b.cfg);
             assert_ne!(a.key, b.key, "{}", a.name);
@@ -591,8 +801,14 @@ mod tests {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let (other_id, other) = make_shelf("blaze-2026.11", true);
         let bump = blaze_own::testing::bump();
-        let first = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("first");
-        let second = Toolchain::open(&mut MemShelf(&other), other_id, TRIPLE, ALL, bump).expect("permuted");
+        let first = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "first"),
+        };
+        let second = match Toolchain::open(&mut MemShelf(&other), other_id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "permuted"),
+        };
         for (a, b) in first.crates().iter().zip(second.crates()) {
             assert_eq!(a.features, b.features);
             assert_eq!(a.cfg, b.cfg);
@@ -606,8 +822,8 @@ mod tests {
         // The manifest writer refuses unordered target atoms. Exercise the
         // combined target, script and profile set at the production hash step.
         let digest = |atoms: &[(&str, Option<&str>)]| {
-            let mut cfg = GuardedVec::new_in(blaze_own::testing::bump().alloc());
-            cfg.extend_from_slice(atoms);
+            let alloc = blaze_own::testing::bump().alloc();
+            let mut cfg = crate::Scoped::new(with alloc = alloc { Vec::from_slice(atoms) }, alloc);
             let mut key = blaze_ids::Hasher::new("test toolchain cfg");
             hash_cfg(&mut cfg, |bytes| {
                 key.part(bytes);
@@ -627,8 +843,14 @@ mod tests {
     fn only_std_and_its_dependents_move_without_backtrace() {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let bump = blaze_own::testing::bump();
-        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("full");
-        let lean = Toolchain::open_without_std_backtrace(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("lean");
+        let full = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "full"),
+        };
+        let lean = match Toolchain::open_without_std_backtrace(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "lean"),
+        };
         for (a, b) in full.crates().iter().zip(lean.crates()) {
             assert_eq!(a.name, b.name);
             assert_eq!(a.key != b.key, matches!(a.name, "std" | "proc_macro"), "{}", a.name);
@@ -640,28 +862,44 @@ mod tests {
         let bump = blaze_own::testing::bump();
         let (ok_id, ok_files) = make_shelf("blaze-2026.11", false);
         let mut ok_shelf = MemShelf(&ok_files);
-        let tc = super::Toolchain::open(
+        let tc = match super::Toolchain::open(
             &mut ok_shelf,
             ok_id,
             "aarch64-unknown-linux-gnu",
             super::Needs { std: false, bstd: true, proc_macro: false, test: false },
             bump,
-        )
-        .expect("blaze-2026.11 toolchain crate must open cleanly");
-        let ecs = tc.crates().iter().find(|c| c.name == "blaze_ecs").expect("blaze_ecs present");
+        ) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "blaze-2026.11 toolchain crate must open cleanly"),
+        };
+        let Some(ecs) = tc.crates().iter().find(|c| c.name == "blaze_ecs") else { panic!("blaze_ecs present") };
         assert_eq!(ecs.edition, blaze_surface::Edition::E2024);
+        let core = crate::must_some(tc.crates().iter().find(|c| c.name == "core"));
+        for (krate, expected) in [(core, false), (ecs, true)] {
+            assert_eq!(krate.forces_cap_prelude(), expected);
+            assert_eq!(krate.forces_auto_drop_with(), expected);
+            assert_eq!(krate.forces_native_entry_and_test(), expected);
+            assert_eq!(krate.forces_comptime_type_position(), expected);
+            assert_eq!(krate.forces_safe_defaults(), expected);
+            assert_eq!(krate.forces_explicit_effects(), expected);
+            assert_eq!(krate.forces_single_canonical_syntax(), expected);
+            assert_eq!(krate.forces_checked_arith(), expected);
+            assert_eq!(krate.forces_named_ambiguous_args(), expected);
+            assert_eq!(krate.denies_glob_imports(), expected);
+            assert_eq!(krate.forces_witness_diagnostics(), expected);
+        }
 
         let (bad_id, bad_files) = make_shelf("1999", false);
         let mut bad_shelf = MemShelf(&bad_files);
-        let err = super::Toolchain::open(
+        let Err(err) = super::Toolchain::open(
             &mut bad_shelf,
             bad_id,
             "aarch64-unknown-linux-gnu",
             super::Needs { std: false, bstd: true, proc_macro: false, test: false },
             bump,
-        )
-        .err()
-        .expect("unknown edition must be refused");
+        ) else {
+            panic!("unknown edition must be refused");
+        };
         assert!(matches!(err, crate::WorldError::ToolchainEdition { krate: "blaze_ecs", written: "1999" }));
     }
 }

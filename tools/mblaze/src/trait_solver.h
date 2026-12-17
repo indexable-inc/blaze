@@ -324,6 +324,11 @@ typedef struct MbTraitSolver {
     MbTsActiveGoal *active_goals;
     size_t active_goal_count;
     size_t active_goal_cap;
+
+    /* Registration-ordered impl chains keyed by trait name and arity. */
+    struct MbTsImplSlot *impl_index;
+    size_t impl_index_cap;
+    size_t *impl_next;
 } MbTraitSolver;
 
 /* ---- Lifecycle ---- */

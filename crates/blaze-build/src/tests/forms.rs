@@ -24,8 +24,8 @@ fn a_char_is_its_scalar_value_compared_and_cast() {
     let mut w = TestWorld::new();
     w.func(1, "main", &[], U32);
     let mut b = BodyBuf::new();
-    let u32_ty = b.types.intern(U32).expect("a type interns");
-    let char_ty = b.types.intern(CHAR).expect("a type interns");
+    let Ok(u32_ty) = b.types.intern(U32) else { panic!("a type interns") };
+    let Ok(char_ty) = b.types.intern(CHAR) else { panic!("a type interns") };
     let lit = |b: &mut BodyBuf, v: u128| {
         let e = b.e(Expr::Lit(Lit::Char));
         with alloc = blaze_own::testing::heap().alloc() {
@@ -95,11 +95,11 @@ fn a_c_string_literal_is_its_bytes_with_a_nul() {
         w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
     }
     let mut b = BodyBuf::new();
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let usize_ty = b.types.intern(USIZE).expect("a type interns");
-    let p = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)).expect("a type interns");
-    let l = b.types.intern_list(&[p, usize_ty]).expect("a list interns");
-    let pair = b.types.intern(PNode::Tuple(l)).expect("a type interns");
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(usize_ty) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(p) = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)) else { panic!("a type interns") };
+    let Ok(l) = b.types.intern_list(&[p, usize_ty]) else { panic!("a list interns") };
+    let Ok(pair) = b.types.intern(PNode::Tuple(l)) else { panic!("a type interns") };
     let (s, t) = (b.bind("s"), b.bind("t"));
     let lit = b.e(Expr::Lit(Lit::CStr));
     with alloc = blaze_own::testing::heap().alloc() {
@@ -152,15 +152,16 @@ fn offset_of_adds_each_steps_offset() {
         }
     }
     let mut b = BodyBuf::new();
-    let s_ty = b.types.intern(PNode::Adt(ItemKey(72), List::EMPTY)).expect("a type interns");
+    let Ok(s_ty) = b.types.intern(PNode::Adt(ItemKey(72), List::EMPTY)) else { panic!("a type interns") };
     let path = |b: &mut BodyBuf, names: &[&str]| {
-        let start = b.segments.0.len() as u32;
+        let Ok(start) = u32::try_from(b.segments.0.len()) else { panic!("fixture fits u32") };
         for n in names {
             with alloc = blaze_own::testing::heap().alloc() {
                 b.segments.0.push(Segment { name: Name::of(n), generic_args: List::EMPTY, has_args: false });
             }
         }
-        b.e(Expr::OffsetOf { ty: s_ty, fields: List { start, len: names.len() as u32 } })
+        let Ok(len) = u32::try_from(names.len()) else { panic!("fixture fits u32") };
+        b.e(Expr::OffsetOf { ty: s_ty, fields: List { start, len } })
     };
     let ob = path(&mut b, &["b"]);
     let k = b.int(100, None);
@@ -200,8 +201,8 @@ fn f64_arithmetic_comparison_and_saturating_casts_run() {
     let mut w = TestWorld::new();
     w.func(1, "main", &[], I32);
     let mut b = BodyBuf::new();
-    let i32_ty = b.types.intern(I32).expect("a type interns");
-    let i8_ty = b.types.intern(PNode::Int(IntTy::I8)).expect("a type interns");
+    let Ok(i32_ty) = b.types.intern(I32) else { panic!("a type interns") };
+    let Ok(i8_ty) = b.types.intern(PNode::Int(IntTy::I8)) else { panic!("a type interns") };
     let (a, bb, n) = (b.bind("a"), b.bind("b"), b.bind("n"));
     let a_init = f64_lit(&mut b, 1.5);
     let a_e = b.local(a);
@@ -267,7 +268,7 @@ fn u128_multiply_shift_compare_and_cast_run() {
     let u64_ = PNode::Uint(UintTy::U64);
     w.func(1, "main", &[], u64_);
     let mut b = BodyBuf::new();
-    let u64_ty = b.types.intern(u64_).expect("a type interns");
+    let Ok(u64_ty) = b.types.intern(u64_) else { panic!("a type interns") };
     let (a, p) = (b.bind("a"), b.bind("b"));
     let a_init = b.int(u128::from(u64::MAX), Some(IntSuffix::Uint(UintTy::U128)));
     let (a1, a2) = (b.local(a), b.local(a));

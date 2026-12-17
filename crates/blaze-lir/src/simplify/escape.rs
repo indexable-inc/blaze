@@ -15,15 +15,15 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased};
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, constant_of, copy_remapped_checked, each, filled, for_each_use, owners},
+    dce::{Item, NONE, constant_of, copy_remapped_checked, each, for_each_use, scratch_owners},
     at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{
-    Block, Flags, Func, IntCond, Op, Ty, View,
+    Block, Flags, Func, Op, Ty, View,
     func::{SlotKind, SlotRec},
     verify,
 };
@@ -87,16 +87,6 @@ fn u32_to_u8(x: u32) -> u8 {
 }
 
 #[inline]
-const fn slot_kind_byte(kind: SlotKind) -> u8 {
-    match kind {
-        SlotKind::Temp => 0,
-        SlotKind::Named => 1,
-        SlotKind::ArgSpill => 2,
-        SlotKind::WorkgroupShared => 3,
-    }
-}
-
-#[inline]
 fn at_u64(slice: &[u64], i: usize) -> u64 {
     slice.get(i).copied().unwrap_or(0)
 }
@@ -136,23 +126,122 @@ pub fn summarize_escape<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Escape
         return EscapeSummary::default();
     }
 
-    let sources = escape_sources(view, alloc);
+    let allocator = Erased::new(alloc);
+    let sources = escape_sources(view, allocator.handle());
     EscapeSummary { param_escapes: sources.local | sources.calls, returns_fresh_alloc: false }
 }
 
 /// Direct calls can be refined by LTO. Keep their contribution separate even when the
 /// same parameter also escapes locally, and retain the provenance needed to filter arguments.
-pub(crate) struct EscapeSources<A: Allocator> {
-    pub(crate) taint: Vec<u64, A>,
+pub(crate) struct EscapeSources<'a> {
+    pub(crate) taint: crate::GuardedVec<'a, u64>,
     pub(crate) local: u64,
     pub(crate) calls: u64,
 }
 
+/// Index each provenance edge once. Only a changed value wakes its dependents.
+/// Each taint bit can arrive once and an origin can only lose base precision or become mixed.
+fn propagate<T: Copy + Eq>(
+    view: &View<'_>,
+    state: &mut [T],
+    empty: T,
+    wave_alloc: blaze_own::Alloc<'_>,
+    mut join: impl FnMut(T, T, usize) -> T,
+) -> Option<()> {
+    let mut heads = super::scratch_filled(view.len(), usize::MAX, wave_alloc);
+    let mut links = super::scratch_vec(0, wave_alloc);
+    let mut complete = true;
+    let mut link = |src: u32, dst: usize| {
+        let Some(head) = heads.get_mut(to_idx(src)) else {
+            complete = false;
+            return;
+        };
+        links.push((dst, *head));
+        *head = links.len() - 1;
+    };
+    for inst in 0..view.len() {
+        let op = view.op(inst);
+        let data = at_u32(view.data, inst);
+        let at = to_idx(data);
+        match op {
+            Op::PtrAdd | Op::PtrWithAddr | Op::Extract | Op::Swizzle => link(at_u32(view.extra, at), inst),
+            Op::Freeze | Op::Bitcast | Op::AddrSpaceCast | Op::Splat => link(data, inst),
+            Op::Select | Op::Insert | Op::Shuffle => {
+                let first = at + usize::from(op == Op::Select);
+                link(at_u32(view.extra, first), inst);
+                link(at_u32(view.extra, first + 1), inst);
+            }
+            // Inactive lanes retain the passthrough pointers.
+            Op::MaskedLoad | Op::Gather => link(at_u32(view.extra, at + 2), inst),
+            Op::Jump | Op::Br | Op::Switch => each(view, inst, |item| {
+                if let Item::Edge(edge) = item {
+                    if let Some((start, count)) = edge.args {
+                        let first = view.block(Block(edge.block)).start;
+                        for k in 0..count {
+                            link(at_u32(view.extra, start + k), first + k);
+                        }
+                    }
+                }
+            }),
+            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+            | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
+            | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
+            | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+            | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt
+            | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext
+            | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Fadd | Op::Fsub
+            | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+            | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAddr | Op::Expose
+            | Op::FromExposed | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive
+            | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+            | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::ReduceAdd
+            | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+            | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
+            | Op::ReduceFmax | Op::Bitmask | Op::MaskedStore | Op::Scatter | Op::Call | Op::CallIndirect
+            | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
+            | Op::StackPointer | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
+            | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend
+            | Op::Cancelled | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
+            | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
+        }
+    }
+    if !complete { return None; }
+    let mut queued = super::scratch_filled(state.len(), false, wave_alloc);
+    let mut work = super::scratch_vec(0, wave_alloc);
+    for (i, (&value, pending)) in state.iter().zip(queued.iter_mut()).enumerate() {
+        if value != empty {
+            work.push(i);
+            *pending = true;
+        }
+    }
+    while let Some(src) = work.pop() {
+        *queued.get_mut(src)? = false;
+        let mut edge = *heads.get(src)?;
+        while edge != usize::MAX {
+            let &(dst, next) = links.get(edge)?;
+            let value = join(*state.get(dst)?, *state.get(src)?, dst);
+            let current = state.get_mut(dst)?;
+            if value != *current {
+                *current = value;
+                let pending = queued.get_mut(dst)?;
+                if !*pending {
+                    *pending = true;
+                    work.push(dst);
+                }
+            }
+            edge = next;
+        }
+    }
+    Some(())
+}
+
 /// Compute once for a nonempty function, before consulting any callee summaries.
-pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> EscapeSources<A> {
+pub(crate) fn escape_sources<'a>(view: View<'_>, alloc: Alloc<'a>) -> EscapeSources<'a> {
     let len = view.len();
     // Per-SSA-value bitmask of entry parameters (0..64) from which this value may be derived.
-    let mut taint = filled(len, 0u64, &alloc);
+    let mut taint = super::scratch_filled(len, 0u64, alloc);
     let entry_params = view.params(Block(0));
     for (k, inst) in entry_params.enumerate() {
         if k < 64 {
@@ -160,67 +249,9 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
         }
     }
 
-    // Phase 1: monotone fixed-point propagation of parameter provenance across derived pointers
-    // and block-parameter edges. Bounded by `len + 1` iterations (deterministic).
-    for _ in 0..=len {
-        let mut changed = false;
-        for inst in 0..len {
-            let op = view.op(inst);
-            match op {
-                Op::PtrAdd | Op::PtrWithAddr => {
-                    let base = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst))));
-                    let cur = at_u64(&taint, inst);
-                    let next = cur | at_u64(&taint, base);
-                    if next != cur {
-                        set_at(&mut taint, inst, next);
-                        changed = true;
-                    }
-                }
-                Op::Freeze => {
-                    let v = to_idx(at_u32(view.data, inst));
-                    let cur = at_u64(&taint, inst);
-                    let next = cur | at_u64(&taint, v);
-                    if next != cur {
-                        set_at(&mut taint, inst, next);
-                        changed = true;
-                    }
-                }
-                Op::Select => {
-                    let at = to_idx(at_u32(view.data, inst));
-                    let a = to_idx(at_u32(view.extra, at + 1));
-                    let b = to_idx(at_u32(view.extra, at + 2));
-                    let cur = at_u64(&taint, inst);
-                    let next = cur | at_u64(&taint, a) | at_u64(&taint, b);
-                    if next != cur {
-                        set_at(&mut taint, inst, next);
-                        changed = true;
-                    }
-                }
-                Op::Jump | Op::Br | Op::Switch => {
-                    each(&view, inst, |item| {
-                        if let Item::Edge(edge) = item {
-                            if let Some((start, count)) = edge.args {
-                                let params = view.params(Block(edge.block));
-                                for k in 0..count {
-                                    let arg = to_idx(at_u32(view.extra, start + k));
-                                    let param = params.start + k;
-                                    let cur = at_u64(&taint, param);
-                                    let next = cur | at_u64(&taint, arg);
-                                    if next != cur {
-                                        set_at(&mut taint, param, next);
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-                _ => {}
-            }
-        }
-        if !changed {
-            break;
-        }
+    if propagate(&view, &mut taint, 0, alloc, |dst, src, _| dst | src).is_none() {
+        taint.fill(u64::MAX);
+        return EscapeSources { taint, local: u64::MAX, calls: u64::MAX };
     }
 
     // Phase 2: inspect every use of every tainted value and record escaping parameters.
@@ -228,9 +259,17 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
     let mut call_escapes = 0u64;
     for inst in 0..len {
         let op = view.op(inst);
+        // A volatile access observes the address itself. A callee using one
+        // cannot authorize relocation of its caller's allocation.
+        if matches!(op, Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
+            | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg)
+            && view.flags(inst).contains(Flags::VOLATILE)
+        {
+            for_each_use(&view, inst, |v| param_escapes |= at_u64(&taint, to_idx(v)));
+        }
         match op {
             // Pure reads/writes *through* a pointer address do not leak the pointer itself.
-            Op::Load | Op::AtomicLoad | Op::MaskedLoad => {}
+            Op::Load | Op::AtomicLoad | Op::MaskedLoad | Op::Gather => {}
             Op::Store | Op::AtomicStore | Op::MaskedStore => {
                 // `extra[at]` is the stored value (escapes!), `extra[at + 1]` is the address.
                 let val = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst))));
@@ -242,21 +281,37 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
                 param_escapes |= at_u64(&taint, to_idx(at_u32(view.extra, at + 2)));
             }
             Op::Cmpxchg => {
-                // `[addr, expected, new]`: `new` is written to memory and escapes.
+                // [addr, expected, new] compares pointer identity like Icmp even
+                // when the exchange fails. Success also publishes the new value.
                 let at = to_idx(at_u32(view.data, inst));
+                let expected = to_idx(at_u32(view.extra, at + 1));
+                if Ty(at_u16(view.tys, expected)).is_ptr() {
+                    param_escapes |= at_u64(&taint, expected);
+                }
                 param_escapes |= at_u64(&taint, to_idx(at_u32(view.extra, at + 2)));
             }
             Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => {}
             // Pointer propagation ops handled in Phase 1.
-            Op::PtrAdd | Op::Freeze => {}
+            Op::PtrAdd | Op::Freeze | Op::AddrSpaceCast | Op::Splat | Op::Extract | Op::Insert
+            | Op::Shuffle | Op::Swizzle => {}
             Op::PtrWithAddr => {
-                // `[ptr, addr]`: pointer provenance was propagated; `addr` is an integer.
+                // Relocating the provenance does not relocate the absolute address.
+                let ptr = at_u32(view.extra, to_idx(at_u32(view.data, inst)));
+                param_escapes |= at_u64(&taint, to_idx(ptr));
             }
             Op::Select => {
                 // `[cond, a, b]`: `a` and `b` propagated in Phase 1; `cond` is `i1`.
             }
-            // Pointer comparisons and local control/scalar checks do not capture a pointer.
-            Op::Icmp | Op::Fcmp | Op::Assume | Op::Jump | Op::Br | Op::Switch => {}
+            // LTO uses this summary to authorize allocation relocation. A callee can
+            // observe the address (including allocation failure) without retaining it.
+            Op::Icmp => {
+                for_each_use(&view, inst, |v| {
+                    if Ty(at_u16(view.tys, to_idx(v))).is_ptr() {
+                        param_escapes |= at_u64(&taint, to_idx(v));
+                    }
+                });
+            }
+            Op::Fcmp | Op::Assume | Op::Jump | Op::Br | Op::Switch => {}
             // Pure scalar arithmetic/bitwise/conversion ops (excluding pointer-to-int casts).
             Op::Add
             | Op::Sub
@@ -350,11 +405,6 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
             | Op::SlotLive
             | Op::SlotDead
             | Op::Fence
-            | Op::Splat
-            | Op::Extract
-            | Op::Insert
-            | Op::Shuffle
-            | Op::Swizzle
             | Op::ReduceAdd
             | Op::ReduceMul
             | Op::ReduceAnd
@@ -369,7 +419,6 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
             | Op::ReduceFmin
             | Op::ReduceFmax
             | Op::Bitmask
-            | Op::Gather
             | Op::Scatter
             | Op::CallIndirect
             | Op::TargetIntrinsic
@@ -387,7 +436,6 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
             | Op::AsmBr
             | Op::Suspend
             | Op::Cancelled
-            | Op::AddrSpaceCast
             | Op::GpuBarrier
             | Op::SubgroupOp
             | Op::GpuBuiltin
@@ -450,43 +498,6 @@ fn join_origin(dst: Origin, src: Origin, escaped: &mut [bool]) -> Origin {
     }
 }
 
-/// Returns `true` iff there is a directed CFG path of length >= 0 from `from` to `target`.
-fn can_reach<A: Allocator + Copy>(
-    from: usize,
-    target: usize,
-    succs: &[Vec<u32, A>],
-    alloc: &A,
-) -> bool {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
-    if from == target {
-        return true;
-    }
-    let blocks = succs.len();
-    let mut seen = filled(blocks, false, alloc);
-    let mut work = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    set_at(&mut seen, from, true);
-    with alloc = wave_alloc { work.push(to_u32(from)) };
-    while let Some(b) = work.pop() {
-        if let Some(row) = succs.get(to_idx(b)) {
-            for &s in row.iter() {
-                let si = to_idx(s);
-                if si == target {
-                    return true;
-                }
-                if !at_bool(&seen, si) {
-                    set_at(&mut seen, si, true);
-                    with alloc = wave_alloc { work.push(s) };
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Promotes non-escaping fixed-size heap allocations (`AllocRole::Alloc`) in `view` to local
 /// `Op::SlotAddr` stack slots and elides matching `AllocRole::Dealloc` calls.
 ///
@@ -507,7 +518,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
         });
     }
 
-    let inst_block = owners(&view, &alloc);
+    let inst_block = scratch_owners(&view, wave_alloc);
     let mut stats = EscapeStats::default();
     let mut cands = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -567,106 +578,44 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
         return Ok(EscapeOutput { func: view.to_func_in(alloc), stats });
     }
 
-    // Build CFG successors once for loop-carried allocation checks.
-    let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        succs.push(Vec::new_in(alloc));
-    }
+    // A candidate reaching an edge already has a path to its destination.
+    // The reverse path exists exactly when the two blocks share an SCC.
+    let mut offsets = super::scratch_vec(0, wave_alloc);
+    let mut successors = super::scratch_vec(0, wave_alloc);
+    offsets.push(0);
     for b in 0..blocks {
-        let term = view.terminator(Block(to_u32(b)));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item {
-                if let Some(row) = succs.get_mut(b) {
-                    if row.scan_for(&edge.block).is_none() {
-                        row.push(edge.block);
-                    }
-                }
-            }
-        });
+        crate::cfg::for_each_succ(&view, to_u32(b), |dst| successors.push(dst));
+        offsets.push(to_u32(successors.len()));
+    }
+    let components = crate::lto::tarjan_sccs(blocks, &offsets, &successors, alloc);
+    let mut component = super::scratch_filled(blocks, NONE, wave_alloc);
+    for k in 0..components.len() {
+        for &b in components.component(k) {
+            *component.get_mut(to_idx(b)).ok_or(SimplifyError::Refused {
+                inst: 0, what: "invalid escape analysis component block",
+            })? = to_u32(k);
+        }
     }
 
     // Step 2 (Phase A): Monotone fixed-point propagation of candidate pointer origins.
-    let mut origin = filled(len, Origin::None, &alloc);
-    let mut escaped = filled(cands.len(), false, &alloc);
+    let mut origin = super::scratch_filled(len, Origin::None, wave_alloc);
+    let mut escaped = super::scratch_filled(cands.len(), false, wave_alloc);
     for (id, cand) in cands.iter().enumerate() {
         set_at(&mut origin, cand.inst, Origin::Cand { id: to_u32(id), is_base: true });
     }
 
-    let max_iters = len.saturating_mul(3).saturating_add(1);
-    for _ in 0..max_iters {
-        let mut changed = false;
-        for inst in 0..len {
-            let op = view.op(inst);
-            match op {
-                Op::PtrAdd => {
-                    let at = to_idx(at_u32(view.data, inst));
-                    let base = to_idx(at_u32(view.extra, at));
-                    let off = at_u32(view.extra, at + 1);
-                    let derived = match at_origin(&origin, base) {
-                        Origin::None => Origin::None,
-                        Origin::Mixed => Origin::Mixed,
-                        Origin::Cand { id, is_base } => {
-                            let zero_off = constant_of(&view, off) == Some(0);
-                            Origin::Cand { id, is_base: is_base && zero_off }
-                        }
-                    };
-                    let cur = at_origin(&origin, inst);
-                    let next = join_origin(cur, derived, &mut escaped);
-                    if next != cur {
-                        set_at(&mut origin, inst, next);
-                        changed = true;
-                    }
-                }
-                Op::Freeze => {
-                    let v = to_idx(at_u32(view.data, inst));
-                    let cur = at_origin(&origin, inst);
-                    let next = join_origin(cur, at_origin(&origin, v), &mut escaped);
-                    if next != cur {
-                        set_at(&mut origin, inst, next);
-                        changed = true;
-                    }
-                }
-                Op::Select => {
-                    let at = to_idx(at_u32(view.data, inst));
-                    let a = to_idx(at_u32(view.extra, at + 1));
-                    let b = to_idx(at_u32(view.extra, at + 2));
-                    let cur = at_origin(&origin, inst);
-                    let m1 = join_origin(cur, at_origin(&origin, a), &mut escaped);
-                    let next = join_origin(m1, at_origin(&origin, b), &mut escaped);
-                    if next != cur {
-                        set_at(&mut origin, inst, next);
-                        changed = true;
-                    }
-                }
-                Op::Jump | Op::Br | Op::Switch => {
-                    each(&view, inst, |item| {
-                        if let Item::Edge(edge) = item {
-                            if let Some((start, count)) = edge.args {
-                                let params = view.params(Block(edge.block));
-                                for k in 0..count {
-                                    let arg = to_idx(at_u32(view.extra, start + k));
-                                    let param = params.start + k;
-                                    let cur = at_origin(&origin, param);
-                                    let next = join_origin(cur, at_origin(&origin, arg), &mut escaped);
-                                    if next != cur {
-                                        set_at(&mut origin, param, next);
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-                _ => {}
+    propagate(&view, &mut origin, Origin::None, wave_alloc, |dst, mut src, inst| {
+        if view.op(inst) == Op::PtrAdd {
+            let off = at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1);
+            if let Origin::Cand { is_base, .. } = &mut src {
+                *is_base &= constant_of(&view, off) == Some(0);
             }
         }
-        if !changed {
-            break;
-        }
-    }
+        join_origin(dst, src, &mut escaped)
+    }).ok_or(SimplifyError::Refused { inst: 0, what: "invalid escape analysis provenance edge" })?;
 
     // Step 3 (Phase B): Sound escape verification and dealloc matching on stabilized origins.
-    let mut dealloc_cand = filled(len, NONE, &alloc);
+    let mut dealloc_cand = super::scratch_filled(len, NONE, wave_alloc);
     let mark_escaped = |v: u32, origin: &[Origin], escaped: &mut [bool]| {
         if let Origin::Cand { id, .. } = at_origin(origin, to_idx(v)) {
             set_at(escaped, to_idx(id), true);
@@ -675,6 +624,12 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 
     for inst in 0..len {
         let op = view.op(inst);
+        if matches!(op, Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset)
+            && view.flags(inst).contains(Flags::VOLATILE)
+        {
+            for_each_use(&view, inst, |v| mark_escaped(v, &origin, &mut escaped));
+            continue;
+        }
         match op {
             Op::Load => {
                 // Address operand is safe.
@@ -703,24 +658,6 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                     let b_ok = matches!(at_origin(&origin, to_idx(b)), Origin::Cand { id: bid, .. } if bid == id);
                     if !a_ok || !b_ok {
                         set_at(&mut escaped, to_idx(id), true);
-                    }
-                }
-            }
-            Op::Icmp => {
-                let at = to_idx(at_u32(view.data, inst));
-                let cond = IntCond::from_word(at_u32(view.extra, at));
-                let a = at_u32(view.extra, at + 1);
-                let b = at_u32(view.extra, at + 2);
-                let a_cand = matches!(at_origin(&origin, to_idx(a)), Origin::Cand { .. });
-                let b_cand = matches!(at_origin(&origin, to_idx(b)), Origin::Cand { .. });
-                if a_cand || b_cand {
-                    let eq_or_ne = matches!(cond, Some(IntCond::Eq | IntCond::Ne));
-                    let safe_null_check = eq_or_ne
-                        && ((a_cand && view.op(to_idx(b)) == Op::Null)
-                            || (b_cand && view.op(to_idx(a)) == Op::Null));
-                    if !safe_null_check {
-                        mark_escaped(a, &origin, &mut escaped);
-                        mark_escaped(b, &origin, &mut escaped);
                     }
                 }
             }
@@ -781,8 +718,11 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                                         at_origin(&origin, to_idx(arg)),
                                         Origin::Cand { id: aid, .. } if aid == id
                                     );
-                                    let cand_blk = cands.get(to_idx(id)).map_or(0, |c| to_idx(c.block));
-                                    if !arg_same || can_reach(tb, cand_blk, &succs, &alloc) {
+                                    let distinct = cands.get(to_idx(id))
+                                        .and_then(|c| component.get(to_idx(c.block)))
+                                        .zip(component.get(tb))
+                                        .is_some_and(|(&a, &b)| a != NONE && b != NONE && a != b);
+                                    if !arg_same || !distinct {
                                         set_at(&mut escaped, to_idx(id), true);
                                     }
                                 }
@@ -791,15 +731,37 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                     }
                 });
             }
-            _ => {
+            // Even equality against null can observe a failed allocation.
+            Op::PtrWithAddr | Op::Extract | Op::Swizzle | Op::Bitcast | Op::AddrSpaceCast | Op::Splat
+            | Op::Insert | Op::Shuffle | Op::MaskedLoad | Op::Gather | Op::Param | Op::Iconst | Op::IconstWide
+            | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul
+            | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not
+            | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat
+            | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+            | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+            | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp
+            | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp
+            | Op::SitoFp | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum
+            | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor
+            | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume
+            | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::FuncAddr | Op::DataAddr | Op::TlsAddr
+            | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw
+            | Op::Cmpxchg | Op::Fence | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr
+            | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+            | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedStore | Op::Scatter
+            | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress
+            | Op::ReturnAddress | Op::StackPointer | Op::Return | Op::Unreachable | Op::Trap | Op::Resume
+            | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend
+            | Op::Cancelled | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+            | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {
                 for_each_use(&view, inst, |v| mark_escaped(v, &origin, &mut escaped));
             }
         }
     }
 
     // Count promotable allocations.
-    let mut promote_slot = filled(len, NONE, &alloc);
-    let mut elided = filled(len, false, &alloc);
+    let mut promote_slot = super::scratch_filled(len, NONE, wave_alloc);
+    let mut elided = super::scratch_filled(len, false, wave_alloc);
     let base_slot_count = to_u32(view.slots.len());
     let mut next_slot = base_slot_count;
 
@@ -835,7 +797,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let temp_kind = slot_kind_byte(SlotKind::Temp);
+    let temp_kind = SlotKind::Temp.to_byte();
     for (id, cand) in cands.iter().enumerate() {
         if !at_bool(&escaped, id) {
             func.slots.push(SlotRec {
@@ -847,7 +809,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
         }
     }
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut next_val = 0u32;
     for inst in 0..len {
         if !at_bool(&elided, inst) {
@@ -873,7 +835,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                 func.attrs.push(0);
                 func.locs.push(at_u32(view.locs, inst));
             } else {
-                let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
+                copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
             }
         }
     }
@@ -889,11 +851,13 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{AllocRole, Flags, Op, Ty, promote_heap_to_stack, summarize_escape};
     use crate::{
+        tests::{must_ok, must_some},
         BlockKind,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
+        flags::Ordering,
         func::{Conv, RefKind},
     };
 
@@ -941,7 +905,7 @@ mod tests {
         let _ = b.call(Flags::NONE, dealloc_ref, dealloc_sig, &[p]);
         let sum = b.binary(Op::Add, Flags::NONE, lx, ly);
         b.ret(&[sum]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let classify = |r: u32| {
             if r == alloc_ref.0 {
@@ -952,7 +916,7 @@ mod tests {
                 AllocRole::EscapingCall
             }
         };
-        let promoted = promote_heap_to_stack(func.view(), classify, TestHeap).unwrap();
+        let promoted = must_ok(promote_heap_to_stack(func.view(), classify, TestHeap));
         assert_eq!(promoted.stats.allocations_analyzed, 1);
         assert_eq!(promoted.stats.promoted_to_stack, 1);
         assert_eq!(promoted.stats.deallocs_elided, 1);
@@ -965,25 +929,25 @@ mod tests {
         assert_eq!((0..pv.len()).filter(|&i| pv.op(i) == Op::Call).count(), 0);
 
         // Chain SROA -> propagate -> dead to eliminate ALL memory ops and stack slots!
-        let sroaed = super::super::sroa::scalar_replace(promoted.func.view(), TestHeap).unwrap();
-        let proped = super::super::propagate(sroaed.view(), TestHeap).unwrap();
-        let folded = super::super::dead(proped.view(), TestHeap).unwrap();
+        let sroaed = must_ok(super::super::sroa::scalar_replace(promoted.func.view(), TestHeap));
+        let proped = must_ok(super::super::propagate(sroaed.view(), TestHeap));
+        let folded = must_ok(super::super::dead(proped.view(), TestHeap));
         assert!(folded.slots.is_empty(), "SROA should eliminate the promoted stack slot");
         let fv = folded.view();
         assert_eq!((0..fv.len()).filter(|&i| matches!(fv.op(i), Op::Load | Op::Store | Op::SlotAddr | Op::Call)).count(), 0);
 
-        for &(a, c) in &[(0u128, 0u128), (7, 35), (123_456, 789_012), (u64::MAX as u128, 1)] {
+        for &(a, c) in &[(0u128, 0u128), (7, 35), (123_456, 789_012), (u128::from(u64::MAX), 1)] {
             let Outcome::Returned(r_stack) =
-                eval::run_in(promoted.func.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(promoted.func.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap))
             else {
                 panic!("promoted stack version did not return");
             };
             let Outcome::Returned(r_reg) =
-                eval::run_in(folded.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(folded.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap))
             else {
                 panic!("folded register version did not return");
             };
-            let expected = (a as u64).wrapping_add(c as u64) as u128;
+            let expected = a.wrapping_add(c) & u128::from(u64::MAX);
             assert_eq!(r_stack.as_slice(), &[Val::Int(expected)]);
             assert_eq!(r_reg.as_slice(), &[Val::Int(expected)]);
         }
@@ -1002,9 +966,9 @@ mod tests {
         let sz = b.iconst(Ty::I64, 32);
         let p = b.call(Flags::NONE, alloc_ref, alloc_sig, &[sz]);
         b.ret(&[p]);
-        let func_ret = b.finish_checked().unwrap();
+        let func_ret = must_ok(b.finish_checked());
 
-        let out_ret = promote_heap_to_stack(
+        let out_ret = must_ok(promote_heap_to_stack(
             func_ret.view(),
             |r| {
                 if r == alloc_ref.0 {
@@ -1014,8 +978,7 @@ mod tests {
                 }
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         assert_eq!(out_ret.stats.allocations_analyzed, 1);
         assert_eq!(out_ret.stats.promoted_to_stack, 0);
         assert_eq!(out_ret.stats.deallocs_elided, 0);
@@ -1034,9 +997,9 @@ mod tests {
         let p = b.call(Flags::NONE, alloc_ref, alloc_sig, &[sz]);
         b.store(Flags::NONE, p, out_slot, 0, MemAttrs::default());
         b.ret(&[]);
-        let func_store = b.finish_checked().unwrap();
+        let func_store = must_ok(b.finish_checked());
 
-        let out_store = promote_heap_to_stack(
+        let out_store = must_ok(promote_heap_to_stack(
             func_store.view(),
             |r| {
                 if r == alloc_ref.0 {
@@ -1046,16 +1009,40 @@ mod tests {
                 }
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         assert_eq!(out_store.stats.allocations_analyzed, 1);
         assert_eq!(out_store.stats.promoted_to_stack, 0);
         assert!(out_store.func.slots.is_empty());
     }
 
     #[test]
+    fn masked_load_passthrough_escapes_only_with_the_result() {
+        let ptrs = must_some(Ty::vector(crate::Scalar::Ptr, 2));
+        let mask_ty = ptrs.with_elem(crate::Scalar::I1);
+        for returned in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let args = [Param::of(ptrs), Param::of(Ty::PTR), Param::of(mask_ty)];
+            let results = [Param::of(ptrs)];
+            let sig = b.sig(Conv::C, Variadic::No, &args, if returned { &results } else { &[] });
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(ptrs);
+            let addr = b.param(Ty::PTR);
+            let mask = b.param(mask_ty);
+            let ml = b.masked_load(Op::MaskedLoad, ptrs, addr, mask, p, MemAttrs::default());
+            if returned {
+                b.ret(&[ml]);
+            } else {
+                b.ret(&[]);
+            }
+            let f = must_ok(b.finish_checked());
+            assert_eq!(summarize_escape(f.view(), TestHeap).param_escapes, u64::from(returned));
+        }
+    }
+
+    #[test]
     fn summarize_escape_distinguishes_readonly_and_escaping_params() {
-        // fn(ro: ptr, ret_p: ptr, stored_p: ptr, cast_p: ptr, called_p: ptr, sink: ptr) -> ptr
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(
             Conv::C,
@@ -1067,6 +1054,8 @@ mod tests {
                 Param::of(Ty::PTR), // 3: ptr_addr cast -> escapes
                 Param::of(Ty::PTR), // 4: passed to unknown call -> escapes
                 Param::of(Ty::PTR), // 5: store destination address -> does NOT escape
+                Param::of(Ty::PTR), // 6: CAS expected pointer -> identity observed
+                Param::of(Ty::PTR), // 7: CAS replacement -> escapes
             ],
             &[Param::of(Ty::PTR)],
         );
@@ -1082,15 +1071,20 @@ mod tests {
         let cast_p = b.param(Ty::PTR);
         let called_p = b.param(Ty::PTR);
         let sink = b.param(Ty::PTR);
+        let expected = b.param(Ty::PTR);
+        let replacement = b.param(Ty::PTR);
 
         let off = b.iconst(Ty::I64, 8);
         let ro_off = b.ptr_add(Flags::NONE, ro, off);
         let _loaded = b.load(Ty::I64, Flags::NONE, ro_off, 0, MemAttrs::default());
         b.store(Flags::NONE, stored_p, sink, 0, MemAttrs::default());
+        let flags = Flags::NONE.with_ordering(Ordering::SeqCst).with_failure(Ordering::SeqCst);
+        let derived = b.ptr_add(Flags::NONE, expected, off);
+        let _ = b.cmpxchg(flags, sink, derived, replacement, MemAttrs::aligned(3));
         let _addr = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, cast_p);
         let _ = b.call(Flags::NONE, ext_ref, ext_sig, &[called_p]);
         b.ret(&[ret_p]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let summary = summarize_escape(func.view(), TestHeap);
         assert_eq!(summary.param_escapes & (1 << 0), 0, "read-only param 0 must not escape");
@@ -1099,6 +1093,8 @@ mod tests {
         assert_ne!(summary.param_escapes & (1 << 3), 0, "ptr_addr param 3 must escape");
         assert_ne!(summary.param_escapes & (1 << 4), 0, "call-arg param 4 must escape");
         assert_eq!(summary.param_escapes & (1 << 5), 0, "store-dest param 5 must not escape");
+        assert_ne!(summary.param_escapes & (1 << 6), 0, "CAS observes the expected address");
+        assert_ne!(summary.param_escapes & (1 << 7), 0, "CAS can store the replacement");
         assert!(!summary.returns_fresh_alloc);
     }
 }

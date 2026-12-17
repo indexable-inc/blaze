@@ -7,7 +7,7 @@
 //! [`crate::var!`] as the crate compiles.
 
 use alloc::{borrow::ToOwned, string::String, sync::Arc};
-use core::{alloc::Allocator, fmt};
+use core::fmt;
 
 use blaze_own::{NotRooted, OsStr, RootedPath};
 use blaze_text::{Put, Show, Writes as _};
@@ -126,13 +126,106 @@ impl TryFrom<&str> for VarName {
     }
 }
 
+impl core::str::FromStr for VarName {
+    type Err = VarNameError;
+
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::new(raw)
+    }
+}
+
+/// A borrowed, compile-time- or runtime-validated environment variable name (non-empty,
+/// no `=`, no NUL). Macro-free replacement for [`crate::var!`]:
+/// `const HOME: EnvVar<'static> = EnvVar::new("HOME");`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EnvVar<'a>(&'a str);
+
+impl<'a> EnvVar<'a> {
+    /// Validates `raw` at compile time or runtime without allocating.
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn parse(raw: &'a str) -> Result<Self, VarNameWhy> {
+        match refused(raw) {
+            None => Ok(Self(raw)),
+            Some(why) => Err(why),
+        }
+    }
+
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn as_str(&self) -> &'a str {
+        self.0
+    }
+
+    /// Converts this validated borrowed name into an owned [`VarName`] without re-validating.
+    #[blaze::pure(trusted = "Arc::from allocates an immutable Arc<str> for a pre-validated name")]
+    #[blaze::nonblocking]
+    pub fn to_var_name(&self) -> VarName {
+        VarName(Arc::from(self.0))
+    }
+}
+
+impl EnvVar<'static> {
+    /// Validates a name literal. Empty names and names containing `=` or NUL panic,
+    /// so use a constant for compile-time checking and [`EnvVar::parse`] for runtime input.
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    #[track_caller]
+    pub const fn new(raw: &'static str) -> Self {
+        check_literal(raw);
+        Self(raw)
+    }
+}
+
+impl<'a> TryFrom<&'a str> for EnvVar<'a> {
+    type Error = VarNameWhy;
+
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn try_from(raw: &'a str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl AsRef<str> for EnvVar<'_> {
+    fn as_ref(&self) -> &str {
+        self.0
+    }
+}
+
+impl fmt::Display for EnvVar<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl fmt::Debug for EnvVar<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EnvVar({:?})", self.0)
+    }
+}
+
+impl From<EnvVar<'_>> for VarName {
+    fn from(var: EnvVar<'_>) -> VarName {
+        var.to_var_name()
+    }
+}
+
 /// A [`VarName`] from a string literal, checked as the crate compiles: `var!("HOME")`. A bad
 /// literal (`var!("A=B")`) is a compile error saying why.
+///
+/// The macro checks the literal with [`EnvVar::new`] before calling [`EnvVar::to_var_name`].
 #[macro_export]
 macro_rules! var {
     ($raw:literal) => {{
-        const _: () = $crate::env::check_literal($raw);
-        $crate::env::VarName::new($raw).expect("a var! literal was checked as the crate compiled")
+        const VAR: $crate::env::EnvVar<'static> = $crate::env::EnvVar::new($raw);
+        VAR.to_var_name()
     }};
 }
 
@@ -231,10 +324,10 @@ impl Vars {
         match &self.0 {
             Source::Process(entries) => {
                 for entry in *entries {
-                    if let Some((it, value)) = split(entry.to_bytes())
-                        && process_var_eq(it.as_bytes(), name.as_bytes())
-                    {
-                        return Some(value);
+                    if let Some((it, value)) = split(entry.to_bytes()) {
+                        if process_var_eq(it.as_bytes(), name.as_bytes()) {
+                            return Some(value);
+                        }
                     }
                 }
                 None
@@ -268,10 +361,10 @@ impl Vars {
         match &self.0 {
             Source::Process(entries) => {
                 for entry in *entries {
-                    if let Some((it, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=')
-                        && process_var_eq(it.as_bytes(), name)
-                    {
-                        return Some(value);
+                    if let Some((it, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
+                        if process_var_eq(it.as_bytes(), name) {
+                            return Some(value);
+                        }
                     }
                 }
                 None
@@ -402,7 +495,7 @@ impl Env {
     /// Whether this may read the variable whose name is the bytes `name`: a name that is not
     /// UTF-8 is never a [`VarName`], so only an unnarrowed `Env` reads one.
     fn may_read_bytes(&self, name: &[u8]) -> bool {
-        self.allowed.as_deref().is_none_or(|allowed| allowed.iter().any(|it| it.as_str().as_bytes() == name))
+        self.allowed.as_deref().map_or(true, |allowed| allowed.iter().any(|it| it.as_str().as_bytes() == name))
     }
 
     /// The variable `name` as the host spells it (std's `var_os`): its bytes whatever they
@@ -434,48 +527,62 @@ impl Env {
     /// allocation of that many pairs, one scan to fill. An allocator that refuses is
     /// [`Stopped::OutOfMemory`] naming `bstd::env pairs_in` and the bytes asked; nothing is
     /// read from the process here, the world's environment was read when it was made.
-    fn for_each_os<'a>(&'a self, mut f: impl FnMut((&'a OsStr, &'a OsStr))) {
+    #[blaze::nonblocking]
+    pub fn pairs_in(&self) -> Result<blaze_own::cap::Vec<(&OsStr, &OsStr)>, Stopped>
+    using alloc: blaze_own::Alloc<'_> {
+        let mut count = 0usize;
         match &self.vars.0 {
             Source::Process(entries) => {
                 for entry in *entries {
-                    if let Some((name, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=')
-                        && self.may_read_bytes(name.as_bytes())
-                    {
-                        f((name, value));
+                    if let Some((name, _)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
+                        if self.may_read_bytes(name.as_bytes()) {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            Source::Given(vars) => {
+                for (name, _) in vars.iter() {
+                    if self.may_read_bytes(name.as_bytes()) {
+                        count += 1;
+                    }
+                }
+            }
+            Source::Owned(vars) => {
+                for (name, _) in vars.iter() {
+                    if self.may_read_bytes(name.as_bytes()) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        let mut pairs = blaze_own::cap::Vec::try_with_capacity(count)
+            .map_err(|error| crate::mem::scratch_oom(error, "bstd::env pairs_in"))?;
+        match &self.vars.0 {
+            Source::Process(entries) => {
+                for entry in *entries {
+                    if let Some((name, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
+                        if self.may_read_bytes(name.as_bytes()) {
+                            pairs.push((name, value));
+                        }
                     }
                 }
             }
             Source::Given(vars) => {
                 for (name, value) in vars.iter() {
                     if self.may_read_bytes(name.as_bytes()) {
-                        f((OsStr::from_text(name), OsStr::from_text(value)));
+                        pairs.push((OsStr::from_text(name), OsStr::from_text(value)));
                     }
                 }
             }
             Source::Owned(vars) => {
                 for (name, value) in vars.iter() {
                     if self.may_read_bytes(name.as_bytes()) {
-                        f((OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str())));
+                        pairs.push((OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str())));
                     }
                 }
             }
         }
-    }
-
-    #[blaze::nonblocking]
-    pub fn pairs_in<A: Allocator>(&self, alloc: A) -> Result<blaze_own::Vec<(&OsStr, &OsStr), A>, Stopped> {
-        let mut count = 0usize;
-        self.for_each_os(|_| {
-            count = count.saturating_add(1);
-        });
-        let mut pairs = blaze_own::Vec::new_in(alloc);
-        if pairs.try_reserve_exact(count).is_err() {
-            return Err(Stopped::OutOfMemory { arena: "bstd::env pairs_in", asked: count.saturating_mul(size_of::<(&OsStr, &OsStr)>()) });
-        }
-        self.for_each_os(|pair| {
-            // Reserved above: the push grows nothing.
-            pairs.push(pair);
-        });
         Ok(pairs)
     }
 
@@ -548,7 +655,7 @@ mod tests {
 
     use blaze_own::{EnvView, OsStr};
 
-    use super::{Env, TempDirError, VarName};
+    use super::{Env, EnvVar, TempDirError, VarName, VarNameWhy};
     use crate::io::{Io, Limits, SimWorld};
 
     fn env_of(vars: &[(&str, &str)]) -> Env {
@@ -581,7 +688,9 @@ mod tests {
     #[test]
     fn pairs_hand_down_exactly_what_the_env_allows() {
         let env = env_of(&[("HOME", "/home/b"), ("TOKEN", "secret"), ("LANG", "C")]).only(&[name("HOME"), name("LANG")]);
-        let pairs = match env.pairs_in(blaze_own::testing::heap().alloc()) {
+        let h = blaze_own::testing::heap();
+        let result = with alloc = h.alloc() { env.pairs_in() };
+        let pairs = match result {
             Ok(pairs) => pairs,
             Err(_) => panic!("the test heap has room for three pairs"),
         };
@@ -589,6 +698,7 @@ mod tests {
         assert_eq!(view.get_str(OsStr::from_text("HOME")).ok().flatten(), Some("/home/b"));
         assert!(view.get(OsStr::from_text("TOKEN")).is_none(), "a narrowed-away variable is not handed down");
         assert_eq!(pairs.len(), 2);
+        with alloc = h.alloc() { pairs.free() }
     }
 
     #[test]
@@ -598,5 +708,25 @@ mod tests {
         assert!(matches!(env_of(&[]).temp_dir(), Ok(None)), "unset is said, not replaced by /tmp");
         assert!(matches!(env_of(&[("TMPDIR", "tmp")]).temp_dir(), Err(TempDirError::NotRooted(_))));
         assert!(matches!(set.only(&[name("HOME")]).temp_dir(), Err(TempDirError::NotAllowed)));
+    }
+
+    #[test]
+    fn env_var_literal_and_parsers_agree() {
+        const HOME: EnvVar<'static> = EnvVar::new("HOME");
+        const EMPTY: Result<EnvVar<'static>, VarNameWhy> = EnvVar::parse("");
+        const EQUALS: Result<EnvVar<'static>, VarNameWhy> = EnvVar::parse("A=B");
+        const NUL: Result<EnvVar<'static>, VarNameWhy> = EnvVar::parse("A\0B");
+        assert_eq!(HOME.as_str(), "HOME");
+        assert_eq!(EnvVar::try_from("HOME"), Ok(HOME));
+        assert_eq!(EnvVar::try_from("A=B"), EQUALS);
+        assert_eq!("HOME".parse::<VarName>(), Ok(HOME.to_var_name()));
+        assert_eq!("A=B".parse::<VarName>().map_err(|err| err.why), Err(VarNameWhy::Equals));
+        assert_eq!(EMPTY, Err(VarNameWhy::Empty));
+        assert_eq!(EQUALS, Err(VarNameWhy::Equals));
+        assert_eq!(NUL, Err(VarNameWhy::Nul));
+        let owned: VarName = HOME.into();
+        assert_eq!(owned.as_str(), "HOME");
+        let env = env_of(&[("HOME", "/home/b")]);
+        assert_eq!(env.get(&HOME.to_var_name()).ok().flatten(), Some("/home/b"));
     }
 }

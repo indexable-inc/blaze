@@ -14,7 +14,7 @@ fn every_reserved_tag_is_unique_and_apart_from_the_kinds() {
         assert!(one.tag().0 >= RESERVED_FROM, "{} below the reserved block", one.name());
         assert_eq!(ReservedTag::of(one.tag()), Some(*one), "{} does not map back", one.name());
         assert!(one.is(one.tag()));
-        for other in &all[i + 1..] {
+        for other in all.iter().skip(i + 1) {
             assert_ne!(one.tag(), other.tag(), "{} and {} share a value", one.name(), other.name());
             assert!(!one.is(other.tag()));
         }

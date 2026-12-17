@@ -88,7 +88,7 @@ impl HeadClass {
             HeadError::Seed { .. } => HeadClass::Seed,
             HeadError::Filed { what, .. } => HeadClass::Filed(what),
             HeadError::Item(_, why) => {
-                let (why, at) = match why {
+                let (why, at) = match why.as_ref() {
                     Why::Need(_) => (WhyClass::Need, None),
                     Why::Unsupported(what, r) | Why::UnsupportedIn(what, _, r) => (WhyClass::Unsupported(what), range_of(r)),
                     Why::Program(_, r) => (WhyClass::Program, range_of(r)),
@@ -111,7 +111,7 @@ impl HeadClass {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HeadClass, HeadError, Range, Why, WhyClass};
 
     /// An item's refusal keeps its class and range; the store's own refusals keep theirs. A
     /// `HeadClass::of` that collapsed every error to one class (what `ensure_one`'s
@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn head_class_keeps_the_why() {
         let key = blaze_id::ItemKey(blaze_id::ContentId([7; 32]));
-        let e = HeadError::Item(key, Why::Unsupported("a field type", Range::new(3, 9)));
+        let e = HeadError::item(key, Why::Unsupported("a field type", Range::new(3, 9)));
         assert_eq!(HeadClass::of(&e), HeadClass::Item { why: WhyClass::Unsupported("a field type"), at: Some((3, 9)) });
         assert_eq!(HeadClass::of(&HeadError::NoText(key)), HeadClass::NoText);
         assert_ne!(HeadClass::of(&HeadError::Cfg(key)), HeadClass::of(&HeadError::NoText(key)));

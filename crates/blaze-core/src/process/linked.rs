@@ -132,14 +132,14 @@ pub fn start_linked(command: &Command, link: &Link<'_>) -> Result<Piped, LinkErr
     match (stdout, stderr) {
         (Some(stdout), Some(stderr)) => Ok(Piped { child, stdout, stderr }),
         // `child` drops here: killed and reaped.
-        _ => Err(child.error(LinkOp::NoPipe, 0)),
+        (None, _) | (Some(_), None) => Err(child.error(LinkOp::NoPipe, 0)),
     }
 }
 
 impl LinkedChild {
     /// Its process id; also its group's id where it leads one.
     pub fn pid(&self) -> u32 {
-        self.pid as u32
+        u32::from_ne_bytes(self.pid.to_ne_bytes())
     }
 
     /// The clock [`LinkedChild::wait_until`] reads: zero at its start.
@@ -163,9 +163,14 @@ impl LinkedChild {
                     // `self.pid` is unreaped, so its process group id (`self.pid`) cannot be
                     // reused. Terminate any surviving helpers spawned inside the child's process
                     // group before reaping the leader so helpers never outlive a finished test
-                    // or command. A group with no member left is `ESRCH`, which is what was
-                    // asked; the result is not read, as before.
-                    _ = signal::kill(-self.pid, SIGKILL);
+                    // or command. Report failures here while the pid is still pinned.
+                    match signal::kill(-self.pid, SIGKILL) {
+                        Ok(()) | Err(Errno::Srch) => {}
+                        // macOS can report EPERM for a group whose members all exited.
+                        #[cfg(target_os = "macos")]
+                        Err(Errno::Perm) => {}
+                        Err(errno) => return Err(self.error(LinkOp::KillGroup, i32::from(errno.raw()))),
+                    }
                 }
                 self.reap_now().map(Waited::Ended)
             }
@@ -301,9 +306,10 @@ impl Drop for LinkedChild {
 }
 
 /// `fd` copied to the lowest free descriptor at `lowest` or above, closed on exec.
+#[expect(unsafe_code, reason = "take ownership of the new descriptor returned by dup_at_least")]
 fn copy_past(fd: BorrowedFd<'_>, lowest: RawFd) -> io::Result<OwnedFd> {
     // An open descriptor (borrowed for this call); the copy is a descriptor of its own.
-    let copied = blaze_sys::posix::io::dup_at_least(Fd::new(fd.as_raw_fd()), lowest, true)
+    let copied = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(Fd::new(fd.as_raw_fd()), lowest, true))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: `into_raw` hands over the call's new descriptor, owned once from here.
     Ok(unsafe { OwnedFd::from_raw_fd(copied.into_raw()) })
@@ -314,14 +320,15 @@ fn copy_past(fd: BorrowedFd<'_>, lowest: RawFd) -> io::Result<OwnedFd> {
 /// sees the exit by its first look (TO VERIFY BY A TEST: which of the two macOS does for a
 /// zombie; both are handled).
 #[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "take ownership of the new kqueue descriptor")]
 fn watch_exit(pid: pid_t) -> io::Result<OwnedFd> {
     use blaze_sys::posix::io::{Filter, Kevent, KeventFlags, NoteFlags, kevent, kqueue};
-    let made = kqueue().map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    let made = crate::raw::retry_intr(kqueue).map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: `into_raw` hands over the new kqueue, owned once from here.
     let kq = unsafe { OwnedFd::from_raw_fd(made.into_raw()) };
     crate::net::set_cloexec(kq.as_raw_fd())?;
     let change = Kevent {
-        ident: pid as usize,
+        ident: usize::try_from(pid).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
         filter: Filter::PROC,
         flags: KeventFlags::ADD | KeventFlags::ONESHOT,
         fflags: NoteFlags::EXIT,
@@ -329,7 +336,7 @@ fn watch_exit(pid: pid_t) -> io::Result<OwnedFd> {
         udata: 0,
     };
     // The kqueue made above; one change; no events asked.
-    match kevent(Fd::new(kq.as_raw_fd()), &[change], &mut [], None) {
+    match crate::raw::retry_intr(|| kevent(Fd::new(kq.as_raw_fd()), &[change], &mut [], None)) {
         Ok(_) | Err(Errno::Srch) => {}
         Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
     }

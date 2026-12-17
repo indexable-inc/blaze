@@ -23,7 +23,7 @@ use crate::canon::encode;
 use crate::front::{CFrontEnd, FileNo, FrontEffect, FrontError, FrontFault, FrontInput, FrontState};
 use crate::grammar::Request;
 use crate::key::{CDialect, CTarget, ImportKey, KeyInputs, ReadList, ReadsBuilder, ReadsError, RequestKey};
-use crate::model::ModelError;
+use crate::model::{FloatKind, ModelError, TypeId, tag};
 use crate::place::{Place, RelPath, Root};
 use crate::render::{RenderError, Rendered, render};
 use crate::{at, narrow};
@@ -91,10 +91,10 @@ impl core::fmt::Debug for ImportError<'_> {
 
 impl Drop for ImportError<'_> {
     fn drop(&mut self) {
-        if let Self::Front { place, alloc, .. } = self
-            && let Some((_, path)) = take_option(place)
-        {
-            path.drop_with(*alloc);
+        if let Self::Front { place, alloc, .. } = self {
+            if let Some((_, path)) = take_option(place) {
+                path.drop_with(*alloc);
+            }
         }
     }
 }
@@ -126,6 +126,7 @@ pub struct Import<'a, F> {
     state: ImportState,
     front: Option<F>,
     request_key: RequestKey,
+    abi: crate::CAbi,
     reads: Option<ReadsBuilder<'a>>,
     /// The probe out: its place's text, its root, and which folder of the ask's search it is.
     probe: String,
@@ -150,6 +151,9 @@ impl<F> Drop for Import<'_, F> {
 
 impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     pub fn new(opts: ImportOpts<'a, F>) -> Result<Import<'a, F>, ImportError<'a>> {
+        if !opts.target.abi.is_valid() {
+            return Err(ImportError::Model(ModelError::TargetMismatch { ty: None }));
+        }
         let request_key = RequestKey::of(KeyInputs {
             request: opts.request,
             target: opts.target,
@@ -162,6 +166,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
             state: ImportState::Waiting,
             front: Some(front),
             request_key,
+            abi: opts.target.abi,
             reads: Some(ReadsBuilder::new(opts.alloc)),
             probe: String::new(),
             probe_root: Root::Package,
@@ -174,7 +179,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         if let Err(e) = begun {
             return Err(import.front_error(e));
         }
-        import.after_front(opts.now)?;
+        import.after_front()?;
         Ok(import)
     }
 
@@ -185,10 +190,10 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     pub fn next_effect(&self) -> Option<ImportEffect<'_>> {
         match self.state {
             ImportState::Probing => {
-                let path = RelPath::new(self.probe.as_str()).expect("a join of two RelPaths");
+                let Ok(path) = RelPath::new(self.probe.as_str()) else { return None };
                 Some(ImportEffect::Read { place: Place { root: self.probe_root, path } })
             }
-            _ => None,
+            ImportState::Waiting | ImportState::Done | ImportState::Failed => None,
         }
     }
 
@@ -197,133 +202,192 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     }
 
     pub fn step(&mut self, now: u64, event: ImportEvent<'_>) -> Result<(), ImportError<'a>> {
+        let result = self.advance(now, event);
+        if result.is_err() {
+            self.state = ImportState::Failed;
+        }
+        result
+    }
+
+    fn advance(&mut self, now: u64, event: ImportEvent<'_>) -> Result<(), ImportError<'a>> {
         match (self.state, event) {
             (ImportState::Probing, ImportEvent::Present { text }) => {
-                let path = RelPath::new(self.probe.as_str()).expect("a join of two RelPaths");
+                let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
+                    place: None, at: 0, fault: FrontFault::Path(error), alloc: self.alloc,
+                })?;
                 let place = Place { root: self.probe_root, path };
-                self.reads.as_mut().expect("kept until done").push(place, Some(text)).map_err(ImportError::Reads)?;
+                self.reads.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
+                    .push(place, Some(text)).map_err(ImportError::Reads)?;
                 let file = FileNo(narrow(self.opened_at.len()).ok_or(ImportError::Reads(ReadsError::TooMany))?);
                 let start = narrow(self.opened.len()).ok_or(ImportError::Reads(ReadsError::TooMany))?;
+                let end = self.opened.len().checked_add(path.as_str().len()).and_then(narrow)
+                    .ok_or(ImportError::Reads(ReadsError::TooMany))?;
                 with alloc = self.alloc { self.opened.push_str(path.as_str()); }
-                let end = narrow(self.opened.len()).ok_or(ImportError::Reads(ReadsError::TooMany))?;
                 with alloc = self.alloc { self.opened_at.push((place.root, start, end)); }
                 // The field, not `front_mut`: `place` borrows the probe's text beside it.
-                let stepped = self.front.as_mut().expect("kept until done").step(now, FrontInput::File { file, place, text });
-                self.stepped(now, stepped)
+                let stepped = self.front.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
+                    .step(now, FrontInput::File { file, place, text });
+                self.stepped(stepped)
             }
             (ImportState::Probing, ImportEvent::Absent) => {
-                let path = RelPath::new(self.probe.as_str()).expect("a join of two RelPaths");
+                let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
+                    place: None, at: 0, fault: FrontFault::Path(error), alloc: self.alloc,
+                })?;
                 let place = Place { root: self.probe_root, path };
-                self.reads.as_mut().expect("kept until done").push(place, None).map_err(ImportError::Reads)?;
-                self.dir += 1;
-                if self.probe_next() {
+                self.reads.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
+                    .push(place, None).map_err(ImportError::Reads)?;
+                self.dir = self.dir.checked_add(1).ok_or(ImportError::Reads(ReadsError::TooMany))?;
+                if self.probe_next()? {
                     return Ok(());
                 }
-                let stepped = self.front_mut().step(now, FrontInput::Missing);
-                self.stepped(now, stepped)
+                let stepped = self.front_mut()?.step(now, FrontInput::Missing);
+                self.stepped(stepped)
             }
             (ImportState::Waiting | ImportState::Probing, ImportEvent::Tick) => {
                 if self.next_deadline().is_some_and(|d| now >= d) || self.state == ImportState::Waiting {
-                    let stepped = self.front_mut().step(now, FrontInput::Tick);
-                    return self.stepped(now, stepped);
+                    // Empty searches yield to the driver between Missing replies.
+                    let waiting = self.state == ImportState::Waiting;
+                    let front = self.front_mut()?;
+                    let input = if front.state() == FrontState::Reading && waiting {
+                        FrontInput::Missing
+                    } else {
+                        FrontInput::Tick
+                    };
+                    let stepped = front.step(now, input);
+                    return self.stepped(stepped);
                 }
                 Ok(())
             }
-            (state, _) => {
-                self.state = ImportState::Failed;
-                Err(ImportError::OutOfState { state })
+            (ImportState::Done | ImportState::Failed, ImportEvent::Tick | ImportEvent::Present { .. } | ImportEvent::Absent)
+            | (ImportState::Waiting, ImportEvent::Present { .. } | ImportEvent::Absent) => {
+                Err(ImportError::OutOfState { state: self.state })
             }
         }
     }
 
     /// What the import made, once [`ImportState::Done`].
     pub fn finish(mut self) -> Result<Imported<'a>, ImportError<'a>> {
-        match (self.state, take_option(&mut self.done)) {
-            (ImportState::Done, Some(done)) => Ok(done),
-            (state, _) => Err(ImportError::OutOfState { state }),
+        if self.state != ImportState::Done {
+            return Err(ImportError::OutOfState { state: self.state });
         }
+        take_option(&mut self.done).ok_or(ImportError::OutOfState { state: self.state })
     }
 
-    fn front_mut(&mut self) -> &mut F {
-        self.front.as_mut().expect("kept until done")
+    fn front_mut(&mut self) -> Result<&mut F, ImportError<'a>> {
+        self.front.as_mut().ok_or(ImportError::OutOfState { state: self.state })
     }
 
-    fn stepped(&mut self, now: u64, stepped: Result<(), FrontError>) -> Result<(), ImportError<'a>> {
+    fn stepped(&mut self, stepped: Result<(), FrontError>) -> Result<(), ImportError<'a>> {
         if let Err(e) = stepped {
             return Err(self.front_error(e));
         }
-        self.after_front(now)
+        self.after_front()
     }
 
     fn front_error(&mut self, e: FrontError) -> ImportError<'a> {
         self.state = ImportState::Failed;
-        let place = e.file.and_then(|f| self.opened_at.get(at(f.0))).map(|&(root, start, end)| {
-            let text = with alloc = self.alloc { String::from_str(&self.opened.as_str()[at(start)..at(end)]) };
-            (root, text)
+        let place = e.file.and_then(|f| self.opened_at.get(at(f.0))).and_then(|&(root, start, end)| {
+            let path = self.opened.as_str().get(at(start)..at(end))?;
+            let text = with alloc = self.alloc { String::from_str(path) };
+            Some((root, text))
         });
         ImportError::Front { alloc: self.alloc, place, at: e.at, fault: e.fault }
     }
 
     /// Starts the probe of folder `self.dir` of the front end's ask; `false` when the search has
     /// no such folder.
-    fn probe_next(&mut self) -> bool {
-        let front = self.front.as_ref().expect("kept until done");
+    fn probe_next(&mut self) -> Result<bool, ImportError<'a>> {
+        let front = self.front.as_ref().ok_or(ImportError::OutOfState { state: self.state })?;
         let Some(FrontEffect::Read { name, search }) = front.next_effect() else {
-            return false;
+            return Err(self.front_error(FrontError {
+                file: None, at: 0, fault: FrontFault::OutOfState { state: FrontState::Reading },
+            }));
         };
         let Some(dir) = search.get(self.dir) else {
-            return false;
+            return Ok(false);
         };
         with alloc = self.alloc { dir.join(name, &mut self.probe); }
+        if let Err(error) = RelPath::new(self.probe.as_str()) {
+            return Err(self.front_error(FrontError { file: None, at: 0, fault: FrontFault::Path(error) }));
+        }
         self.probe_root = dir.root;
         self.state = ImportState::Probing;
-        true
+        Ok(true)
     }
 
     /// After the front end was stepped: probe its new ask, wait for it, or finish.
-    fn after_front(&mut self, now: u64) -> Result<(), ImportError<'a>> {
-        let state = self.front.as_ref().expect("kept until done").state();
+    fn after_front(&mut self) -> Result<(), ImportError<'a>> {
+        let state = self.front.as_ref().ok_or(ImportError::OutOfState { state: self.state })?.state();
         match state {
             FrontState::Reading => {
                 self.dir = 0;
-                if self.probe_next() {
-                    return Ok(());
+                if !self.probe_next()? {
+                    // Return control even for an unbounded sequence of empty
+                    // searches. The next drive step can enforce its deadline.
+                    self.state = ImportState::Waiting;
                 }
-                // An ask with no folder to search: answered at once, and it is no read.
-                let stepped = self.front_mut().step(now, FrontInput::Missing);
-                self.stepped(now, stepped)
+                Ok(())
             }
-            FrontState::Working | FrontState::Begin => {
+            FrontState::Working => {
                 self.state = ImportState::Waiting;
                 Ok(())
             }
-            FrontState::Failed => {
-                self.state = ImportState::Failed;
-                Err(ImportError::Front { alloc: self.alloc, place: None, at: 0, fault: FrontFault::OutOfState { state } })
+            FrontState::Failed | FrontState::Begin => {
+                Err(self.front_error(FrontError { file: None, at: 0, fault: FrontFault::OutOfState { state } }))
             }
             FrontState::Done => {
-                let front = take_option(&mut self.front).expect("kept until done");
+                let front = take_option(&mut self.front).ok_or(ImportError::OutOfState { state: self.state })?;
                 let decls = match front.finish() {
                     Ok(decls) => decls,
                     Err(e) => return Err(self.front_error(e)),
                 };
+                validate_target(&decls, &self.abi).map_err(ImportError::Model)?;
                 let record = with alloc = self.alloc { encode(&decls, NoPlant) }.map_err(|e| {
                     self.state = ImportState::Failed;
                     ImportError::Model(e)
                 })?;
-                let reads = take_option(&mut self.reads).expect("kept until done").seal().map_err(|e| {
+                let reads = take_option(&mut self.reads).ok_or(ImportError::OutOfState { state: self.state })?.seal().map_err(|e| {
                     self.state = ImportState::Failed;
                     ImportError::Reads(e)
                 })?;
                 let key = ImportKey::of(self.request_key, &reads);
                 let imported = Imported { request_key: self.request_key, key, record, reads };
-                assert!(self.done.is_none(), "an import must complete only once");
+                if self.done.is_some() {
+                    return Err(ImportError::OutOfState { state: self.state });
+                }
                 self.done = Some(imported);
                 self.state = ImportState::Done;
                 Ok(())
             }
         }
     }
+}
+
+/// Bind the provider's layout to the ABI in the request key before publishing any bytes.
+fn validate_target(decls: &crate::DeclsBuilder<'_>, abi: &crate::CAbi) -> Result<(), ModelError> {
+    if decls.abi() != crate::abi_row(abi) {
+        return Err(ModelError::TargetMismatch { ty: None });
+    }
+    for (index, row) in decls.types.iter().enumerate() {
+        let valid = match row.kind {
+            tag::BOOL => row.scalar() == Some(abi.bool_),
+            tag::INT => row.integer_kind(abi.char_signed).and_then(|kind| abi.integer(kind))
+                .is_some_and(|scalar| row.scalar() == Some(scalar)),
+            tag::FLOAT => match FloatKind::from_byte(row.extra) {
+                Some(FloatKind::Float) => row.scalar() == Some(abi.float),
+                Some(FloatKind::Double) => row.scalar() == Some(abi.double),
+                Some(FloatKind::LongDouble) => row.scalar() == Some(abi.long_double),
+                Some(FloatKind::Float16) => row.scalar().is_some_and(|s| s.size == 2),
+                Some(FloatKind::Float128) => row.scalar().is_some_and(|s| s.size == 16),
+                None => false,
+            },
+            _ => true, // Other type tags carry no target scalar dimensions.
+        };
+        if !valid {
+            return Err(ModelError::TargetMismatch { ty: narrow(index).map(TypeId) });
+        }
+    }
+    Ok(())
 }
 
 /// The driver's side of an import: the bytes at a place (`None` for nothing there), and the
@@ -338,14 +402,6 @@ pub trait Files {
 pub struct Expansion<'a> {
     pub imported: Imported<'a>,
     pub rendered: Rendered<'a>,
-}
-
-impl<'a> core::ops::Deref for Expansion<'a> {
-    type Target = Rendered<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.rendered
-    }
 }
 
 /// The import of `request` by `front`, its reads answered by `files`, rendered: the one function
@@ -382,6 +438,6 @@ pub fn import<'a, #[blaze::linear] F: CFrontEnd<'a>>(
     let imported = machine.finish()?;
     // No unit yet: the expansion side does not hand the import its site, so `UnitKey::of` has
     // no input to be computed from here; bodies and header-local variables are findings.
-    let rendered = with alloc = alloc { render(&imported.record, request, None) }.map_err(ImportError::Render)?;
+    let rendered = with alloc = alloc { render(imported.record.as_slice(), request, None) }.map_err(ImportError::Render)?;
     Ok(Expansion { imported, rendered })
 }

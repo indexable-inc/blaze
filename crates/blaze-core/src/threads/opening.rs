@@ -90,7 +90,8 @@ impl OpenCount {
     }
 }
 
-/// Whether [`Kept`] covers `effect`.
+/// Whether [`Kept`] covers `effect`. Exclude `SyncExisting` and `TruncateExisting`:
+/// they must resolve the current name and invalidate any stale descriptor via `threads::run`.
 fn covered(effect: &Effect) -> bool {
     matches!(
         effect,
@@ -137,16 +138,18 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
         }
         Effect::WriteBack { file, .. } => {
             let opened = kept.file(root, &file, Cache::Kept)?;
-            sys_io::fsync(Fd::new(opened.as_raw_fd()))
+            crate::raw::retry_intr(|| sys_io::fsync(Fd::new(opened.as_raw_fd())))
                 .map_err(|errno| named(&file, &io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
             Ok(Done::WrittenBack)
         }
         Effect::Read { file, at, len, .. } => {
+            super::require_valid_span(crate::valid_positional_span(at, len))?;
             let opened = kept.file(root, &file, Cache::Kept)?;
             let bytes = crate::fs::read_file_at(&opened, at, len).map_err(|error| named(&file, &error))?;
             Ok(Done::Read(bytes))
         }
         Effect::WriteAt { file, at, bytes, .. } => {
+            super::require_valid_span(crate::valid_positional_span(at, bytes.len()))?;
             // The page cache, whatever the write's size: `Effect::WriteAt`'s contract.
             let opened = kept.writable(root, &file, Cache::Kept)?;
             crate::fs::write_from(&opened, &bytes, at).map_err(|error| named(&file, &error))?;
@@ -161,6 +164,7 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
             Ok(Done::Written)
         }
         Effect::WriteMany { file, at, chunks, .. } => {
+            super::require_valid_span(crate::valid_write_many(at, &chunks))?;
             let opened = kept.writable(root, &file, Cache::Kept)?;
             let bytes = crate::fs::write_many_fd(&opened, at, &chunks).map_err(|error| named(&file, &error))?;
             Ok(Done::WrittenMany { bytes })
@@ -200,7 +204,7 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
         }
         Effect::Barrier { file, tag } => match kept.file(root, &file, Cache::Kept) {
             Ok(opened) => {
-                sys_io::barrier_fsync(Fd::new(opened.as_raw_fd()))
+                crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(opened.as_raw_fd())))
                     .map_err(|errno| named(&file, &io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
                 Ok(Done::Ordered)
             }
@@ -213,7 +217,7 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
         Effect::Sync { file, tag } => match kept.file(root, &file, Cache::Kept) {
             Ok(opened) => {
                 // durable: the effect is the sync its caller asked for (`F_FULLFSYNC` here).
-                opened.sync_all().map_err(|error| named(&file, &error))?;
+                crate::raw::retry_io(|| opened.sync_all()).map_err(|error| named(&file, &error))?;
                 Ok(Done::Synced)
             }
             // Missing: made by its name (the module's rule).

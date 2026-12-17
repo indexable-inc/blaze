@@ -16,8 +16,9 @@
 //! - The control: the same table without `a`'s row: `a`'s home is a slot the walk made that the
 //!   table does not name, read after the resume (`a + r`): refused by name.
 
-use std::alloc::Global;
-use std::vec::Vec as StdVec;
+use crate::tests::fixture_ok;
+use alloc::alloc::Global;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::borrow_air::identity::{Identity, Role};
@@ -46,7 +47,13 @@ impl Laid {
         let mut rows: StdVec<StateName> = saved
             .iter()
             .enumerate()
-            .map(|(i, s)| StateName { identity: s.0, offset: l.field[i], size: s.1.0 as u32, flag: l.flag[i], rest: l.rest[i] })
+            .map(|(i, s)| StateName {
+                identity: s.0,
+                offset: l.field[i],
+                size: fixture_ok(u32::try_from(s.1.0), "fixture fits u32"),
+                flag: l.flag[i],
+                rest: l.rest[i],
+            })
             .collect();
         rows.sort_unstable_by_key(|r| r.identity);
         Laid { laid: l.state, rows, plant }
@@ -128,7 +135,7 @@ fn lay_state_with_upvar_flags_places_flags_inside_region() {
     for (i, &flag_off) in laid.upvar_flag.iter().enumerate() {
         assert!(flag_off >= region.start && flag_off + 1 <= region.end);
         rows.push(StateName {
-            identity: Identity::Binding(PatId(i as u32)),
+            identity: Identity::Binding(PatId(fixture_ok(u32::try_from(i), "fixture fits u32"))),
             offset: flag_off,
             size: 0,
             flag: Some(flag_off),
@@ -137,9 +144,9 @@ fn lay_state_with_upvar_flags_places_flags_inside_region() {
     }
     for (i, &(size, _)) in saved_sizes.iter().enumerate() {
         rows.push(StateName {
-            identity: Identity::Binding(PatId((i + 10) as u32)),
+            identity: Identity::Binding(PatId(fixture_ok(u32::try_from(i + 10), "fixture fits u32"))),
             offset: laid.field[i],
-            size: size as u32,
+            size: fixture_ok(u32::try_from(size), "fixture fits u32"),
             flag: laid.flag[i],
             rest: laid.rest[i],
         });
@@ -603,7 +610,7 @@ fn deref_expr(b: &mut blaze_typeck::fixture::Bb, operand: ExprId) -> ExprId {
 fn assert_ran(got: Result<Ran, BuildError>, want: Ran) {
     match got {
         Ok(ran) => assert_eq!(ran, want),
-        Err(e) => assert_eq!(std::format!("Err({e})"), std::format!("Ok({want:?})")),
+        Err(e) => assert_eq!(alloc::format!("Err({e})"), alloc::format!("Ok({want:?})")),
     }
 }
 

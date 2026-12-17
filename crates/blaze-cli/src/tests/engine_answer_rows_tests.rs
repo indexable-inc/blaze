@@ -5,7 +5,7 @@
 //! after it is not served as standing; and the write's order, cut at every point, never pins a
 //! root whose segments are not put. A child of main.rs's tests: its helpers are theirs.
 
-use super::*;
+use super::{BUDGET, Io, Limits, Path, Phases, SimWorld, TASK_FRAME, engine_check};
 
 use std::collections::BTreeMap as StdMap;
 
@@ -103,7 +103,7 @@ pub(super) fn ask<L: LastAnswer>(form: &L, names: &[Name], cells: &[CellId], fil
         for cell in cells {
             let saw = match (task, form.cell(cell)) {
                 (Some(t), Some(c)) => form.saw(t, c).expect("a read found by search"),
-                _ => false,
+                (None, None | Some(_)) | (Some(_), None) => false,
             };
             asked.saw.push((*name, *cell, saw));
         }
@@ -330,9 +330,10 @@ impl AnswerSink for Recording {
         Ok(())
     }
 
-    fn index_rows(&mut self, owner: Key, records: &[Key], _: &[(Name, Key)], _: blaze_own::Alloc<'_>) -> Result<(), Self::Error> {
+    fn index_rows(&mut self, owner: Key, records: &[(Name, Key)], _: blaze_own::Alloc<'_>) -> Result<(), Self::Error> {
         // This model has no expansion payloads. CAS sorts and deduplicates index records.
-        let mut keys = records.to_vec();
+        let mut keys: List<_> = records.iter().map(|&(_, key)| key).collect();
+        keys.push(owner);
         keys.sort_unstable();
         keys.dedup();
         let bytes = keys.iter().flat_map(|key| key.0.0).collect();
@@ -501,12 +502,12 @@ fn reached(lent: &crate::store::CommandLent, name: &str) -> std::collections::BT
     let root = lent.get(&named).expect("root lookup").expect("the named root exists");
     assert_eq!(root.tag, blaze_keyed::kind::ReservedTag::IndexedRoot.tag());
     let mut reached = std::collections::BTreeSet::new();
-    for index in root.bytes.as_chunks::<32>().0 {
-        let index = blaze_cas::Key(ContentId(*index));
+    for index in root.bytes.chunks_exact(32) {
+        let index = blaze_cas::Key(ContentId(index.try_into().expect("a whole key")));
         let held = lent.get(&index).expect("index lookup").expect("the indexed root's child exists");
         assert_eq!(held.tag, blaze_keyed::kind::ReservedTag::Index.tag());
         assert_eq!(held.bytes.len() % 32, 0);
-        reached.extend(held.bytes.as_chunks::<32>().0.iter().map(|key| Key(ContentId(*key))));
+        reached.extend(held.bytes.chunks_exact(32).map(|key| Key(ContentId(key.try_into().expect("a whole key")))));
     }
     reached
 }
@@ -610,7 +611,7 @@ fn publish_page<'m>(
 ) -> Result<(), crate::engine_answer_rows::PublishError> {
     let mut sink = StoreSink { cx, store, lent, toolchain: opts.toolchain };
     let mut cas_buf = blaze_own::Vec::new_in(opts.heap.alloc());
-    sink.index_rows_into(page, &[page, scope.1], &[scope], &mut cas_buf).map(|_| ())
+    sink.index_rows_into(page, &[scope], &mut cas_buf).map(|_| ())
 }
 
 /// The keys of the index filed beside `owner`, as the store holds it.
@@ -618,7 +619,7 @@ fn beside_of(lent: &crate::store::CommandLent, owner: Key) -> List<Key> {
     let index = blaze_cas::plain::beside_key(blaze_cas::Key(owner.0));
     let held = lent.get(&index).expect("index lookup").expect("the index beside is held");
     assert!(blaze_keyed::kind::ReservedTag::Index.is(held.tag), "the record beside is an index");
-    held.bytes.as_chunks::<32>().0.iter().map(|key| Key(ContentId(*key))).collect()
+    held.bytes.chunks_exact(32).map(|key| Key(ContentId(key.try_into().expect("a whole key")))).collect()
 }
 
 /// The history that stopped a whole-workspace `blaze check` (rule 21): a page's reach index is
@@ -784,7 +785,7 @@ fn payload_history(tape: &blaze_sim::Tape, omit_carried: bool) -> Result<(), bla
             let index = Key(blaze_cas::plain::beside_key(blaze_cas::Key(segment.id)).0);
             if pins.contains(&index) {
                 let bytes = &memory.records[&index.0.0];
-                reached.extend(bytes.as_chunks::<32>().0.iter().map(|key| Key(ContentId(*key))));
+                reached.extend(bytes.chunks_exact(32).map(|key| Key(ContentId(key.try_into().expect("a whole key")))));
             }
         }
         for i in 0..count {

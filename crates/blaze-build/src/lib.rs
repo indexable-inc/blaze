@@ -4,10 +4,16 @@
 //! move and initialization facts, and call references along the way. Synthetic entries use the
 //! same ABI, layout, and drop facts directly.
 
+// Keep exceptions local to the L1 allocator, read-back entry and native test fixtures.
+#![deny(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![cfg_attr(test, feature(fn_static))]
 #![register_tool(blaze)]
 
+extern crate alloc;
+
 pub mod abi;
+pub mod abi_split_result;
 mod drop_lower;
 pub mod body_lower;
 mod machine_lower;
@@ -16,7 +22,10 @@ pub mod asm_discard;
 pub mod cabi;
 mod checked_lookup;
 mod closure;
+pub mod code_hash;
 pub mod compiled_world;
+pub mod comptime_type;
+pub use comptime_type::{ComptimeAdts, ComptimeLayoutFacts, ComptimeSchemaFacts, ComptimeTypes};
 mod coroutine;
 pub mod coroutine_niche;
 pub mod coroutine_state;
@@ -29,12 +38,14 @@ pub mod hot_sig;
 pub mod imports;
 pub mod instance;
 pub mod intrinsics;
+pub mod l1_tile;
 pub mod layout;
 pub mod lower_lir;
 mod mono_outline;
 mod normalize;
 mod object_reads;
 mod panic_const;
+pub mod parametric_mono;
 #[cfg(any(test, feature = "testing"))]
 pub mod read_back;
 pub mod schema_hash;
@@ -42,6 +53,9 @@ pub mod shape_mono;
 mod shims;
 pub mod sink_bridge;
 pub mod start;
+pub use start::{
+    CapabilityParam, EntryReturn, HostCapability, HostEntry, ParamPassing, build as build_native_entry,
+};
 pub mod synthetic_item;
 pub mod tls;
 pub mod type_name;
@@ -105,22 +119,22 @@ mod lowering_counts {
 
 use core::alloc::Allocator;
 use core::fmt;
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_lir::VerifyError;
+pub(crate) use blaze_own::blaze_int::idx as u32_to_usize;
 use blaze_typeck::{
     Adt, BodyView, Checked, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Mutbl, PTy, PTys,
     PatId, PortableTys,
 };
 
 pub use body_lower::{
-    CalleeTarget, ContractAssumeMode, LoweredAir, lower_checked_to_air,
-    lower_checked_to_air_with_contracts, lower_closure_to_air,
+    CalleeTarget, LoweredAir, lower_checked_to_air, lower_closure_to_air,
 };
 pub use machine_lower::build_do_machine_body;
 pub use body_layout::{
     AirCoroutine, AirStageB, ColdAirStageB, PreparedAirStageB, build_air_stage_b,
-    build_checked_stage_b, build_checked_stage_b_with_contracts, prepare_air_stage_b_cold,
+    build_checked_stage_b, prepare_air_stage_b_cold,
     prepare_checked_stage_b_cold,
 };
 pub use using_cap::{UsingCap, UsingCapList, UsingCapQuery};
@@ -154,6 +168,8 @@ pub use panic_const::PanicConst;
 /// adding a new field fails to compile at every producer or destructuring site that omits it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FnSigMeta<'a> {
+    /// The declaration mode, shared with the checker.
+    pub fn_mode: blaze_typeck::FnMode,
     /// For a C-variadic foreign fn (`fn printf(format: *const c_char, ...)`), its declared fixed
     /// parameter count; `None` when not variadic.
     pub c_variadic: Option<u32>,
@@ -175,6 +191,8 @@ pub struct Subst<'g, 't> {
 /// fields, for layout), and the values of the body's literals, which blaze-typeck's body form
 /// does not hold (its `Lit::Int` keeps the suffix, `Lit::ByteStr` the length).
 ///
+/// Expression and pattern arguments at this boundary use source ids. Execution columns are
+/// dense after verification erasure, so lowering translates before consulting these records.
 /// The literal answers default to none, which the build refuses with
 /// [`BuildError::NoLiteralValue`] naming the literal: a lowering that makes literals answers
 /// them, until the body form carries the values itself.
@@ -383,7 +401,36 @@ pub trait Adts {
         _context: PTy,
         _ground: &mut PortableTys<'_>,
     ) -> Result<Instance, BuildError> {
-        Err(BuildError::UnsupportedSig { what: "an AIR DropWith target without an impl plan" })
+        Err(BuildError::NoLangFn { expr: None, name: "drop_with" })
+    }
+
+    /// Does this value require contextual teardown with the allocator capability?
+    /// Pass a provider to check it directly. `None` means the caller exhausted
+    /// both type tables without finding Alloc. Worlds with an independent impl
+    /// index can answer that case precisely.
+    fn drop_with_alloc(
+        &self,
+        ty: PTy,
+        context: Option<PTy>,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<bool, BuildError> {
+        if context.is_none() {
+            return body_layout::library_alloc_drop(self.type_names(), ty, ground.view());
+        }
+        let decision = body_layout::resolve_contextual_drop(
+            self, ty, context, ground, &mut Default::default(),
+            |canonical, ground| match canonical {
+                Some(provider) => body_layout::implements_drop_with(self, ty, provider, ground),
+                None => body_layout::library_alloc_drop(self.type_names(), ty, ground.view()),
+            },
+        )?;
+        Ok(decision != body_layout::ContextualDrop::None)
+    }
+
+    /// Whether this particular context reclaims its storage in bulk. A region
+    /// binding by itself says nothing about the allocator's reclamation policy.
+    fn is_bump_alloc(&self, context: PTy, ground: &PortableTys<'_>) -> bool {
+        body_layout::library_bump(self.type_names(), context, ground.view())
     }
 
     /// The ABI a call of fn item `item` is made with, asked of every fn built or called; no
@@ -412,7 +459,7 @@ pub trait Adts {
     /// (walk/c_variadic.rs). `None`: not variadic. Delegates to [`Self::fn_sig_meta`] by default;
     /// only granular read-log wrappers override this directly.
     fn c_variadic(&self, item: ItemKey) -> Option<u32> {
-        let FnSigMeta { c_variadic, legacy_const_generics: _ } = self.fn_sig_meta(item);
+        let FnSigMeta { fn_mode: _, c_variadic, legacy_const_generics: _ } = self.fn_sig_meta(item);
         c_variadic
     }
 
@@ -423,7 +470,7 @@ pub trait Adts {
     /// Delegates to [`Self::fn_sig_meta`] by default; only granular read-log wrappers override
     /// this directly.
     fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        let FnSigMeta { c_variadic: _, legacy_const_generics } = self.fn_sig_meta(item);
+        let FnSigMeta { fn_mode: _, c_variadic: _, legacy_const_generics } = self.fn_sig_meta(item);
         legacy_const_generics
     }
 
@@ -509,7 +556,7 @@ pub trait Adts {
     /// reads the old method's answer; when the last is ported the old method goes and this
     /// default answers none (tools/switches.txt).
     fn const_record(&self, item: ItemKey, args: &[PTy]) -> Option<&dyn data::DataRead> {
-        self.const_value(item, args).map(|r| r as &dyn data::DataRead)
+        self.const_value(item, args).map(|r| -> &dyn data::DataRead { r })
     }
 
     /// [`Adts::const_block_value`] read through [`data::DataRead`], as [`Adts::const_record`].
@@ -519,7 +566,7 @@ pub trait Adts {
         block: ExprId,
         args: &[PTy],
     ) -> Option<&dyn data::DataRead> {
-        self.const_block_value(owner, block, args).map(|r| r as &dyn data::DataRead)
+        self.const_block_value(owner, block, args).map(|r| -> &dyn data::DataRead { r })
     }
 
     /// [`Adts::promoted_value`] read through [`data::DataRead`], as [`Adts::const_record`].
@@ -529,7 +576,7 @@ pub trait Adts {
         borrow: ExprId,
         args: &[PTy],
     ) -> Option<&dyn data::DataRead> {
-        self.promoted_value(owner, borrow, args).map(|r| r as &dyn data::DataRead)
+        self.promoted_value(owner, borrow, args).map(|r| -> &dyn data::DataRead { r })
     }
 
     /// The fn instance that key `key` names in an evaluated constant's record (a
@@ -967,15 +1014,28 @@ impl Abi {
     ];
 
     pub const fn to_byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Rust => 0,
+            Self::C => 1,
+            Self::RustCall => 2,
+            Self::SysV64 => 3,
+            Self::Win64 => 4,
+            Self::Aapcs => 5,
+            Self::RustCold => 6,
+        }
     }
 
     pub const fn from_byte(byte: u8) -> Option<Self> {
-        if (byte as usize) < Self::ALL.len() {
-            Some(Self::ALL[byte as usize])
-        } else {
-            None
-        }
+        Some(match byte {
+            0 => Self::Rust,
+            1 => Self::C,
+            2 => Self::RustCall,
+            3 => Self::SysV64,
+            4 => Self::Win64,
+            5 => Self::Aapcs,
+            6 => Self::RustCold,
+            7..=u8::MAX => return None,
+        })
     }
 
     pub const fn lir_conv(self) -> blaze_lir::func::Conv {
@@ -1062,12 +1122,10 @@ pub struct ClosureOf {
 
 /// Ground type `ty` as a closure, or `None`.
 pub fn closure_of(ground: PTys<'_>, ty: PTy) -> Option<ClosureOf> {
-    match ground.node(ty).ok()? {
-        blaze_typeck::PNode::Closure { owner, ordinal, args } => {
-            Some(ClosureOf { owner, owner_args: args, ordinal })
-        }
-        _ => None,
-    }
+    let Some(&blaze_typeck::PNode::Closure { owner, ordinal, args }) = ground.get(ty) else {
+        return None;
+    };
+    Some(ClosureOf { owner, owner_args: args, ordinal })
 }
 
 /// One built function.
@@ -1185,6 +1243,8 @@ impl UbChecks {
 /// Why a body was not built.
 #[derive(Debug)]
 pub enum BuildError {
+    /// Executable projection or access to its checked types failed.
+    Erasure(blaze_typeck::CheckError),
     /// Stage A failed its structural verifier.
     AirBody(blaze_typeck::typed_body::BodyError),
     /// AIR move and initialization facts could not be established.
@@ -1444,7 +1504,7 @@ pub struct BuiltCoroutine<A: Allocator> {
     /// `LayoutFacts::coroutine_niche` answers from, kept beside `state`.
     pub niche: StateNiche,
     #[cfg(all(test, target_arch = "aarch64"))]
-    pub(crate) slot_locals: Vec<(u32, blaze_typeck::typed_body::Local), A>,
+    pub(crate) slot_locals: alloc::boxed::Box<[(u32, blaze_typeck::typed_body::Local)], A>,
 }
 
 impl BuildError {
@@ -1459,6 +1519,7 @@ impl BuildError {
 
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use body_lower::{INCOMPATIBLE_DROP_ALLOC, MISSING_DROP_ALLOC};
         match self {
             BuildError::AirBody(error) => write!(f, "Stage A AIR does not verify: {error:?}"),
             BuildError::AirDrop { statement, what } => {
@@ -1466,6 +1527,15 @@ impl fmt::Display for BuildError {
             }
             BuildError::AirStageB(error) => write!(f, "Stage B AIR lowering: {error}"),
             BuildError::AirSink(error) => write!(f, "AIR sink emission: {error}"),
+            BuildError::Unsupported { expr, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+                write!(f, "{what} at expression {}", expr.0)
+            }
+            BuildError::UnsupportedPat { pat, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+                write!(f, "{what} at binding {}", pat.0)
+            }
+            BuildError::UnsupportedSig { what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+                f.write_str(what)
+            }
             BuildError::Unsupported { expr, what } => {
                 write!(f, "expression {}: {what} is not built to LIR yet", expr.0)
             }
@@ -1498,6 +1568,7 @@ impl fmt::Display for BuildError {
             BuildError::MalformedField { adt, field, what } => {
                 write!(f, "malformed type in field {field} of ADT {:#x}: {what}", adt.0)
             }
+            BuildError::Erasure(error) => write!(f, "executable lowering failed {error:?}"),
             BuildError::Diagnostics { count } => write!(f, "the body has {count} type errors"),
             BuildError::NoLiteralValue { expr } => {
                 write!(
@@ -1714,8 +1785,36 @@ impl fmt::Display for BuildError {
 
 impl core::error::Error for BuildError {}
 
-/// Builds coroutine `ordinal` of `body` (the owner's, checked once as `checked`: the
-/// `ordinal`-th `async` block in expression order, [`coroutines_in`]) at the owner's instance
+/// Synthetic entries (including fn-pointer shims) may have only a signature.
+fn exec_mode(mode: blaze_typeck::FnMode) -> Result<(), BuildError> {
+    match mode {
+        blaze_typeck::FnMode::Exec => Ok(()),
+        blaze_typeck::FnMode::Proof | blaze_typeck::FnMode::Spec => {
+            Err(BuildError::Malformed { what: "a verification signature reached code generation" })
+        }
+    }
+}
+
+/// Reject invalid checks before discarding diagnostics or looking up runtime instances.
+fn exec_body<'a>(
+    body: &BodyView<'a>,
+    checked: &'a Checked<'a>,
+    scratch: blaze_own::Alloc<'a>,
+) -> Result<blaze_typeck::CheckedExecBody<'a>, BuildError> {
+    if !checked.diags.is_empty() {
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
+    }
+    with alloc = scratch {
+        blaze_typeck::project_exec(body, checked)
+            .map_err(BuildError::Erasure)?
+            .ok_or(BuildError::Malformed { what: "a verification owner reached runtime lowering" })
+    }
+}
+
+/// Builds coroutine `ordinal` of `body` (an async block or async closure in the
+/// executable projection of `checked`, see [`coroutines_in`]) at the owner's instance
 /// `subst` names (coroutine.rs, "THE EMIT POINTS"): its entry, its resume fn, its drop and its
 /// state's shape. The caller finds the owner, its arguments and the ordinal from the
 /// coroutine's ground type ([`coroutine_of`]), for an instance of `Adts::future_poll`, of
@@ -1734,18 +1833,12 @@ pub fn build_coroutine<A: Allocator + Copy>(
     plan: Option<coroutine_state::StatePlan<'_>>,
     alloc: A,
 ) -> Result<BuiltCoroutine<A>, BuildError> {
-    if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics {
-            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
-        });
-    }
-    let expr = coroutines_in(body)
-        .find(|&(index, _)| index == ordinal)
-        .map(|(_, expr)| expr)
-        .ok_or(BuildError::Malformed {
-            what: "a coroutine ordinal past its owner body's async blocks",
-        })?;
-    coroutine::build_ready(body, checked, expr, ordinal, subst, adts, plan, alloc, coroutine::Stage::Direct)
+    exec_mode(adts.fn_sig_meta(body.owner).fn_mode)?;
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let expr = coroutine::coroutine_expr(&exec, ordinal).ok_or(BuildError::Malformed {
+        what: "a coroutine ordinal missing from its owner body",
+    })?;
+    coroutine::build_ready(&exec, expr, ordinal, subst, adts, plan, alloc, coroutine::Stage::Direct)
 }
 
 /// Builds the instance `subst` names of `body`, checked once generically as `checked`, of a fn
@@ -1763,16 +1856,17 @@ pub fn build<A: Allocator + Copy>(
 }
 
 fn do_suspend_error(body: &BodyView<'_>, span: blaze_typeck::typed_body::Span) -> BuildError {
-    let Some(expr) = body.exprs.iter().enumerate().find_map(|(index, expr)| {
-        let range = body.expr_ranges.get(index).copied().unwrap_or_default();
-        (matches!(expr, blaze_typeck::Expr::Do(_)) && range.start == span.lo && range.end == span.hi)
-            .then_some(ExprId(index as u32))
+    let Some(index) = body.exprs.iter().zip(body.expr_ranges.iter()).position(|(expr, range)| {
+        matches!(expr, blaze_typeck::Expr::Do(_)) && range.start == span.lo && range.end == span.hi
     }) else {
         return BuildError::Malformed {
             what: "a .do suspension without its source expression",
         };
     };
-    BuildError::Unsupported { expr, what: "a .do suspension outside the machine ABI" }
+    let Ok(index) = u32::try_from(index) else {
+        return BuildError::Malformed { what: "a .do expression index beyond u32" };
+    };
+    BuildError::Unsupported { expr: ExprId(index), what: "a .do suspension outside the machine ABI" }
 }
 
 fn finish_build<A: Allocator + Copy>(lowered: AirStageB<A>, alloc: A) -> Built<A> {
@@ -1792,16 +1886,12 @@ pub fn build_witness_body<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics {
-            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
-        });
-    }
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
     let generics = sig
         .parent_count
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
-    if subst.args.len() != generics as usize {
+    if usize::try_from(generics) != Ok(subst.args.len()) {
         return Err(BuildError::Malformed {
             what: "a witness body whose argument count is not its fn's generic count",
         });
@@ -1813,8 +1903,7 @@ pub fn build_witness_body<A: Allocator + Copy>(
     }
     let erased = blaze_own::Erased::new(alloc);
     let air = body_lower::lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, body_lower::LowerEntry::Owned { source_entry: true },
-        ContractAssumeMode::VerifiedOnly, false,
+        &exec, sig, subst, adts, alloc, body_lower::LowerEntry::Owned { source_entry: true },
     )?;
     let mut air = guarded::guard(air, erased.handle());
     machine_lower::add_witness_params(&mut air.0, bounds, subst, adts, alloc)?;
@@ -1834,11 +1923,12 @@ pub fn build_witness_trampoline<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    exec_mode(sig.fn_mode)?;
     let generics = sig
         .parent_count
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
-    if subst.args.len() != generics as usize {
+    if usize::try_from(generics) != Ok(subst.args.len()) {
         return Err(BuildError::Malformed {
             what: "a witness trampoline whose argument count is not its fn's generic count",
         });
@@ -1865,17 +1955,15 @@ pub fn build_mono_outline<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics {
-            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
-        });
-    }
+    exec_mode(sig.fn_mode)?;
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let body = &exec.body();
     if !subst.args.is_empty() {
         return Err(BuildError::Malformed {
             what: "a monomorphic outlined helper built with non-empty generic arguments",
         });
     }
-    let air = mono_outline::lower_region(body, checked, sig, target, subst, adts, alloc)?;
+    let air = mono_outline::lower_region(&exec, sig, target, subst, adts, alloc)?;
     body_layout::build_direct(air, Some(body), subst, adts, alloc)
 }
 
@@ -1895,11 +1983,9 @@ pub fn build_closure<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics {
-            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
-        });
-    }
+    exec_mode(sig.fn_mode)?;
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let body = &exec.body();
     let closure = closure::closures_in(body).find(|c| c.0 == ordinal).map(|c| c.1).ok_or(
         BuildError::Malformed { what: "a closure ordinal past its owner body's closures" },
     )?;
@@ -1913,27 +1999,24 @@ pub fn build_closure<A: Allocator + Copy>(
             what: "a closure called through a stronger trait than it implements",
         });
     }
-    if which > facts.kind {
-        let full = |_| BuildError::Malformed { what: "the closure instance type table is full" };
-        let args = subst.ground.intern_list(subst.args).map_err(full)?;
-        let ty = subst
-            .ground
-            .intern(blaze_typeck::PNode::Closure { owner: body.owner, ordinal, args })
-            .map_err(|_| BuildError::Malformed {
-                what: "the closure instance type table is full",
-            })?;
-        return shims::build_closure_shim(ty, which, subst, adts, alloc);
-    }
     let generics = sig
         .parent_count
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a closure owner generic count past u32" })?;
-    if subst.args.len() != generics as usize {
+    if usize::try_from(generics) != Ok(subst.args.len()) {
         return Err(BuildError::Malformed {
             what: "a closure instance with the wrong owner argument count",
         });
     }
-    let air = body_lower::lower_closure_direct(body, checked, closure, which, subst, adts, alloc)?;
+    if which > facts.kind {
+        let args = subst.ground.intern_list(subst.args).map_err(BuildError::Erasure)?;
+        let ty = subst
+            .ground
+            .intern(blaze_typeck::PNode::Closure { owner: body.owner, ordinal, args })
+            .map_err(BuildError::Erasure)?;
+        return shims::build_closure_shim(ty, which, subst, adts, alloc);
+    }
+    let air = body_lower::lower_closure_direct(&exec, closure, which, Some(sig), subst, adts, alloc)?;
     body_layout::build_direct(air, None, subst, adts, alloc)
 }
 
@@ -1957,6 +2040,9 @@ pub fn build_fn_shim<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    if let Some(target_sig) = sig {
+        exec_mode(target_sig.fn_mode)?;
+    }
     shims::build_fn_shim(callee, tuple, which, sig, subst, adts, alloc)
 }
 
@@ -1972,6 +2058,7 @@ pub fn build_reify_shim<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    exec_mode(sig.fn_mode)?;
     shims::build_reify_shim(callee, sig, subst, adts, alloc)
 }
 
@@ -1990,6 +2077,9 @@ pub fn build_vtable_shim<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    if let Some(target_sig) = sig {
+        exec_mode(target_sig.fn_mode)?;
+    }
     shims::build_vtable_shim(target, sig, subst, adts, alloc)
 }
 
@@ -2007,6 +2097,8 @@ pub fn build_test_report_shim<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    exec_mode(test_sig.fn_mode)?;
+    exec_mode(report_sig.fn_mode)?;
     shims::build_test_report_shim(test, test_sig, report_fn, report_sig, subst, adts, alloc)
 }
 
@@ -2025,6 +2117,7 @@ pub fn build_ctor_fn<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    exec_mode(sig.fn_mode)?;
     shims::build_ctor_fn(ctor, variant, sig, subst, adts, alloc)
 }
 
@@ -2041,6 +2134,7 @@ pub fn build_builtin_clone<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    exec_mode(adts.fn_sig_meta(clone).fn_mode)?;
     shims::build_builtin_clone(clone, copy, subst, adts, alloc)
 }
 
@@ -2052,6 +2146,7 @@ pub fn build_builtin_from<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    exec_mode(adts.fn_sig_meta(from).fn_mode)?;
     shims::build_builtin_from(from, subst, adts, alloc)
 }
 
@@ -2063,6 +2158,7 @@ pub fn build_builtin_fn_ptr<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    exec_mode(sig.fn_mode)?;
     shims::build_builtin_fn_ptr(method, sig, subst, adts, alloc)
 }
 
@@ -2071,19 +2167,14 @@ pub fn build_builtin_fn_ptr<A: Allocator + Copy>(
 /// [`InstanceKey`] it makes the record's key ([`vtable::record_key`]; codegen.md, "Trait
 /// objects: vtables and dynamic calls"): an edit to a trait changes the key of exactly the
 /// functions whose slot or word moved.
-pub fn object_reads<A: Allocator + Copy>(
+pub fn object_reads(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
-    alloc: A,
-) -> Result<Vec<vtable::ObjectRead, A>, BuildError> {
-    if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics {
-            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
-        });
-    }
-    object_reads::read(body, checked, subst, adts, alloc)
+) -> Result<blaze_own::cap::Vec<vtable::ObjectRead>, BuildError> using alloc: blaze_own::Alloc<'_> {
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    object_reads::read(&exec.body(), exec.checked(), subst, adts)
 }
 
 /// Builds the instance `subst` names of the `drop_in_place` lang fn as the drop glue of its
@@ -2098,11 +2189,12 @@ pub fn build_drop_glue<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    exec_mode(sig.fn_mode)?;
     if subst.args.len() != 1 || sig.inputs.len() != 1 {
         return Err(BuildError::Malformed {
             what: "a `drop_in_place` not of one type parameter and one parameter",
         });
     }
-    let _ = (body, checked);
+    let _exec = exec_body(body, checked, subst.scratch)?;
     shims::build_drop_glue(subst, adts, alloc)
 }

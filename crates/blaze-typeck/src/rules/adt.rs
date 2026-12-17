@@ -25,14 +25,13 @@
 //!   a missing E0277, not a miscompile;
 //! - the definition rule that only a struct's last field may be unsized (E0277, rustc's
 //!   wfcheck `check_type_defn`): a rule of the ADT item, not of a body, so no body check here
-//!   reaches it; blaze-build layout.rs refuses such a layout as `Refusal::Malformed`;
-//! - union single-field rules, and `#[non_exhaustive]` construction from other crates.
+//!   reaches it; blaze-build layout.rs refuses such a layout as `Refusal::Malformed`.
 
 use blaze_own::Alloc;
 
 use crate::body::{Expr, Segment};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, List, Mutbl, Name, PathIdx, RecordSchema};
 use crate::machine::{Expectation, FieldNameSet, Flow, Frame, Lower, Machine, Then};
 use crate::portable::PTy;
@@ -58,22 +57,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             f.a = 0;
         }
-        let n = if f.c == 1 { self.ty.list_len(f.l) as usize } else { 0 };
-        if let Some(&el) = ids.get(f.a as usize) {
-            let i = f.a as usize;
+        let n = if f.c == 1 { self.ty.list_len(f.l) } else { 0 };
+        if let Some(&el) = ids.get(crate::u32_to_usize(f.a)) {
+            let i = f.a;
             f.a += 1;
             self.resume(f, 1)?;
             if i < n {
-                let to = self.ty.list_get(f.l, i as u32);
+                let to = self.ty.list_get(f.l, i);
                 self.push_coercible(el, to)?;
             } else {
                 self.push_expr(el, Expectation::None, Then::Nothing)?;
             }
             return Ok(Flow::Wait);
         }
-        let mut tys: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(ids.len(), self.alloc);
-        for (i, &el) in ids.iter().enumerate() {
-            tys.push(if i < n { self.ty.list_get(f.l, i as u32) } else { self.expr_ty[el.ix()] });
+        let mut tys = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { tys.try_reserve(ids.len().min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
+        for (i, &el) in (0..elems.len).zip(ids.iter()) {
+            let value = if i < n { self.ty.list_get(f.l, i) } else { self.checked_expr_ty(el)? };
+            with alloc = self.alloc { tys.try_push(value) }.map_err(|r| table_alloc(r.why))?;
         }
         let l = self.mk_list(&tys)?;
         Ok(Flow::Done(self.mk(TyView::Tuple(l))?))
@@ -82,9 +83,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The element type an expectation of an array or slice gives.
     fn expected_elem(&mut self, ex: Expectation) -> Option<Ty> {
         let t = ex.to_option()?;
-        match self.view(t) {
-            TyView::Array(e, _) | TyView::Slice(e) => Some(e),
-            _ => None,
+        if let TyView::Array(e, _) | TyView::Slice(e) = self.view(t) {
+            Some(e)
+        } else {
+            None
         }
     }
 
@@ -104,7 +106,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             f.b = self.new_coerce_many(f.t)?;
             f.a = 0;
         }
-        if let Some(&el) = ids.get(f.a as usize) {
+        if let Some(&el) = ids.get(crate::u32_to_usize(f.a)) {
             f.a += 1;
             self.resume(f, 1)?;
             let hint = self.coerce_many_hint(f.b);
@@ -112,7 +114,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(Flow::Wait);
         }
         let elem = self.coerce_many_complete(f.b)?;
-        let n = self.len_value(ids.len() as u64)?;
+        let n = self.len_value(u64::from(elems.len))?;
         Ok(Flow::Done(self.mk(TyView::Array(elem, n))?))
     }
 
@@ -137,9 +139,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             return Ok(Flow::Wait);
         }
-        if f.state == 1
-            && let Some(c) = count
-        {
+        if let (1, Some(c)) = (f.state, count) {
             let usize_ = self.common.usize_;
             self.resume(f, 2)?;
             self.push_has_type(c, usize_)?;
@@ -172,7 +172,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut copy: Option<Option<ItemKey>> = None;
         for (ix, &node) in body.exprs.iter().enumerate() {
             let Expr::Repeat { elem, .. } = node else { continue };
-            let TyView::Array(elem_ty, len) = self.view(self.expr_ty[ix]) else { continue };
+            let id = ExprId(crate::table_index(ix)?);
+            let TyView::Array(elem_ty, len) = self.view(self.checked_expr_ty(id)?) else { continue };
             let len = self.ty.shallow_resolve(len);
             if matches!(self.len_of(len), Some(0 | 1)) || self.repeat_operand_is_const(elem)? {
                 continue;
@@ -207,11 +208,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn repeat_operand_is_const(&self, mut x: ExprId) -> Result<bool, Stop> {
         // Each step goes to a child: a body of `n` expressions has at most `n` of them.
         for _ in 0..=self.body.exprs.len() {
-            match self.body.expr(x)? {
-                Expr::Paren(inner) => x = inner,
-                Expr::ConstBlock { .. } => return Ok(true),
-                Expr::Path(_) => return Ok(matches!(self.expr_def(x), Some(Def::Const(_)))),
-                _ => return Ok(false),
+            let expr = self.body.expr(x)?;
+            if let Expr::Paren(inner) = expr {
+                x = inner;
+            } else {
+                return Ok(matches!(expr, Expr::ConstBlock { .. })
+                    || (matches!(expr, Expr::Path(_)) && matches!(self.expr_def(x), Some(Def::Const(_)))));
             }
         }
         Err(CheckError::Malformed(crate::error::Malformed::Expr(x)).into())
@@ -245,9 +247,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.defs.push((at, Def::Ctor { adt: k, variant, kind: ctor }));
             return Ok(Some((k, variant, args)));
         }
-        let mut names: blaze_own::Vec<crate::ids::Name, Alloc<'a>> = blaze_own::Vec::with_capacity_in(segs.len(), self.alloc);
+        let mut names = crate::scratch_vec::<crate::ids::Name>(self.alloc);
+        with alloc = self.alloc { names.try_reserve(segs.len().min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         for s in segs {
-            names.push(s.name);
+            with alloc = self.alloc { names.try_push(s.name) }.map_err(|r| table_alloc(r.why))?;
         }
         let last = segs.last().map(|s| s.name);
         // Anchored struct pattern `<T>::Variant { .. }`: resolve `T` directly as an enum type.
@@ -283,23 +286,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let res = self.path_res(bp, path, &names, at)?;
         // The segments the world consumed: the last of them names the type.
         let consumed = match &res {
-            Ok(r) => r.consumed as usize,
+            Ok(r) => crate::u32_to_usize(r.consumed),
             Err(_) => 0,
         };
         if let Ok(PathRes { def: Def::Alias(alias), consumed: c }) = res {
-            return self.alias_struct_path(at, alias, segs, c as usize, last);
+            return self.alias_struct_path(at, alias, segs, crate::u32_to_usize(c), last);
         }
         // `Self::Output { .. }`, `T::Out { .. }`: one segment after `Self` or a parameter that
         // is no variant names an associated type ([`Self::assoc_struct_path`]).
         if let Ok(PathRes { def, consumed: c }) = res {
-            let c = c as usize;
-            if c != 0 && c + 1 == segs.len() {
+            if c != 0 && c.checked_add(1) == Some(bp.segments.len) {
                 use crate::rules::self_path::AssocPrefix;
-                let by_self = c == 1 && segs[0].name == SELF_NAME;
+                let seg = *segs.get(crate::u32_to_usize(c)).ok_or(CheckError::Malformed(Malformed::List {
+                    column: "associated struct segment", start: c, len: 1,
+                }))?;
+                let by_self = c == 1 && segs.first().is_some_and(|s| s.name == SELF_NAME);
                 let prefix = match def {
                     Def::TyParam(i) => Some(AssocPrefix::Param(i)),
                     Def::SelfTy => Some(AssocPrefix::ImplSelf),
-                    Def::Adt(k) if by_self && self.assoc_route_for_adt(k, segs[c].name)? => Some(AssocPrefix::ImplSelf),
+                    Def::Adt(k) if by_self && self.assoc_route_for_adt(k, seg.name)? => Some(AssocPrefix::ImplSelf),
                     Def::Fn(_)
                     | Def::Const(_)
                     | Def::Static(_, _)
@@ -310,12 +315,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     | Def::Alias(_) => None,
                 };
                 if let Some(prefix) = prefix {
-                    return self.assoc_struct_path(at, prefix, segs[c], last);
+                    return self.assoc_struct_path(at, prefix, seg, last);
                 }
             }
         }
         let (k, variant, def) = match res {
-            Ok(r) if r.consumed as usize == segs.len() => match r.def {
+            Ok(r) if crate::u32_to_usize(r.consumed) == segs.len() => match r.def {
                 Def::Adt(k) => (k, None, r.def),
                 Def::Ctor { adt, variant, .. } => (adt, Some(variant), r.def),
                 Def::Fn(_)
@@ -331,8 +336,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             },
             // Type-relative: `Self::A`, `Alias::A`, the prefix an enum and `A` its variant.
-            Ok(PathRes { def: Def::Adt(k), consumed: c }) if c != 0 && c as usize + 1 == segs.len() => {
-                match self.struct_variant(at, k, segs[c as usize])? {
+            Ok(PathRes { def: Def::Adt(k), consumed: c }) if c != 0 && c.checked_add(1) == Some(bp.segments.len) => {
+                let seg = *segs.get(crate::u32_to_usize(c)).ok_or(CheckError::Malformed(Malformed::List {
+                    column: "struct variant segment", start: c, len: 1,
+                }))?;
+                match self.struct_variant(at, k, seg)? {
                     Some((variant, def)) => (k, Some(variant), def),
                     None => return Ok(None),
                 }
@@ -351,7 +359,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(None);
         };
         let variant = match (variant, adt.kind) {
-            (Some(v), _) => v,
+            (Some(v), AdtKind::Struct | AdtKind::Union | AdtKind::Enum) => v,
             (None, AdtKind::Struct | AdtKind::Union) => 0,
             (None, AdtKind::Enum) => {
                 self.diag(DiagCode::NotAStruct, at, About::path(last));
@@ -385,7 +393,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// E0574 for an aliased type that is no ADT, an enum named whole, a struct or union with a
     /// trailing segment, or more than one trailing segment.
     fn alias_struct_path(&mut self, at: At, alias: ItemKey, segs: &[Segment], consumed: usize, last: Option<crate::ids::Name>) -> Result<Option<(ItemKey, u32, TyList)>, Stop> {
-        let (Some(&seg), true) = (consumed.checked_sub(1).and_then(|i| segs.get(i)), consumed + 1 >= segs.len()) else {
+        let (Some(&seg), true) = (consumed.checked_sub(1).and_then(|i| segs.get(i)), consumed >= segs.len().saturating_sub(1)) else {
             self.diag(DiagCode::NotAStruct, at, About::path(last));
             return Ok(None);
         };
@@ -404,7 +412,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Some(found) => found,
                 None => return Ok(None),
             },
-            _ => {
+            (Some(_), AdtKind::Struct | AdtKind::Union) | (None, AdtKind::Enum) => {
                 self.diag(DiagCode::NotAStruct, at, About::path(last));
                 return Ok(None);
             }
@@ -473,7 +481,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.defs.push((at, Def::Adt(k)));
                 Ok(Some((k, 0, args)))
             }
-            _ => {
+            Some(_) | None => {
                 self.diag(DiagCode::NotAStruct, at, About::path(last));
                 Ok(None)
             }
@@ -491,7 +499,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(None);
         };
         let found = match adt.kind {
-            AdtKind::Enum => self.find_adt_variant(k, adt.variants, seg.name).map(|i| (i, adt.variants[i as usize].ctor)),
+            AdtKind::Enum => self.find_adt_variant(k, adt.variants, seg.name)
+                .and_then(|i| adt.variants.get(crate::u32_to_usize(i)).map(|v| (i, v.ctor))),
             AdtKind::Struct | AdtKind::Union => None,
         };
         let Some((i, ctor)) = found else {
@@ -520,13 +529,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let self_ty = self.lower(h.types, h.self_ty, Lower::Body, at.cause())?;
         let self_ty = self.try_structurally_resolve(self_ty)?;
-        match self.view(self_ty) {
-            TyView::Adt(k, args) if k == adt => Ok(Some(args)),
-            _ => {
-                self.diag(DiagCode::NotAStruct, at, About::found_named(self_ty, SELF_NAME));
-                Ok(None)
+        if let TyView::Adt(k, args) = self.view(self_ty) {
+            if k == adt {
+                return Ok(Some(args));
             }
         }
+        self.diag(DiagCode::NotAStruct, at, About::found_named(self_ty, SELF_NAME));
+        Ok(None)
     }
 
     /// `check_expr_struct`. `f.t` is the struct's type, `f.l` its arguments, `f.c` the variant,
@@ -567,6 +576,95 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }))
     }
 
+    /// An enum-level attribute reserves new variants, not new fields on existing
+    /// variants. The owning ADT always determines the crate, even for a ctor key.
+    pub(crate) fn foreign_non_exhaustive(&mut self, k: ItemKey, kind: AdtKind, variant_key: ItemKey) -> Result<bool, Stop> {
+        let item = match kind {
+            AdtKind::Struct | AdtKind::Union => k,
+            AdtKind::Enum if k != variant_key && self.reads.supports_variant_attrs() => variant_key,
+            AdtKind::Enum => return Ok(false),
+        };
+        Ok(self.reads.attrs(item)?.0 & crate::world::TypeAttrs::NON_EXHAUSTIVE != 0
+            && !self.reads.same_crate(self.body.owner, k)?)
+    }
+
+    /// A struct expression uses every field, including fields provided by defaults or
+    /// `..base`. A union uses only the selected field. Enum fields inherit visibility.
+    /// Check once before scheduling the children, also for inferred nominal expressions.
+    fn check_construction(
+        &mut self,
+        e: ExprId,
+        ty: Ty,
+        variant: u32,
+        inits: &[crate::body::FieldInit],
+    ) -> Result<(), Stop> {
+        let TyView::Adt(k, _) = self.view(ty) else {
+            return Err(CheckError::Malformed(Malformed::Expr(e)).into());
+        };
+        let adt = self.reads.adt(k)?.ok_or(CheckError::Malformed(Malformed::NoRecord(crate::world::Question::Adt(k))))?;
+        let v = adt.variants.get(crate::u32_to_usize(variant)).ok_or(CheckError::Malformed(Malformed::List {
+            column: "constructor variant", start: variant, len: 1,
+        }))?;
+        let fields = adt.checked_fields(v)?;
+        self.check_ctor_access(e, ty, k, adt, v.key)?;
+        if adt.kind == AdtKind::Union {
+            if inits.len() != 1 {
+                let count = About::Count { expected: 1, got: crate::table_index(inits.len())?, found: Some(ty) };
+                self.diag(DiagCode::ArgCount, At::Expr(e), count);
+            }
+            for init in inits {
+                if self.find_adt_field(k, variant, fields, init.name).is_some() && !self.reads.member_visible(k, init.name)? {
+                    self.diag(DiagCode::PrivateField, At::Expr(init.expr), About::found_named(ty, init.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_ctor_access(
+        &mut self,
+        e: ExprId,
+        ty: Ty,
+        k: ItemKey,
+        adt: crate::world::Adt<'_>,
+        variant_key: ItemKey,
+    ) -> Result<(), Stop> {
+        if self.foreign_non_exhaustive(k, adt.kind, variant_key)? {
+            self.diag(DiagCode::MissingFields, At::Expr(e), About::found(ty));
+        }
+        if adt.kind != AdtKind::Enum {
+            let [v] = adt.variants else {
+                return Err(CheckError::Malformed(Malformed::List {
+                    column: "struct or union variants", start: 0, len: crate::table_index(adt.variants.len())?,
+                }).into());
+            };
+            if adt.kind == AdtKind::Union {
+                return Ok(());
+            }
+            for field in adt.checked_fields(v)? {
+                if !self.reads.member_visible(k, field.name)? {
+                    self.diag(DiagCode::PrivateField, At::Expr(e), About::found_named(ty, field.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A duplicate must not disappear when forming the set of fields to omit from
+    /// defaults or a base. Reuse the set needed for the declaration walk.
+    fn checked_init_set<'s>(
+        &mut self,
+        e: ExprId,
+        ty: Ty,
+        inits: &'s [crate::body::FieldInit],
+    ) -> FieldNameSet<'s, 'a, crate::body::FieldInit> {
+        let (set, duplicate) = FieldNameSet::with_duplicate(inits, self.alloc);
+        if let Some(name) = duplicate {
+            self.diag(DiagCode::NoSuchFieldInit, At::Expr(e), About::found_named(ty, name));
+        }
+        set
+    }
+
     /// Shared states for checking field initializers, base expression (`..base`), and
     /// omitted/defaulted fields of a nominal struct or enum-variant expression (used by both
     /// `expr_struct` and inferred `.{ ... }` in `expr_record`).
@@ -585,7 +683,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Flow, Stop> {
         use crate::body::StructBase;
         if f.state == fields_state {
-            if let Some(init) = inits.get(f.a as usize).copied() {
+            if f.a == 0 && f.b == 0 {
+                self.check_construction(e, f.t, f.c, inits)?;
+            }
+            if let Some(init) = inits.get(crate::u32_to_usize(f.a)).copied() {
                 f.a += 1;
                 let to = if f.b == 1 { None } else { self.struct_field_ty(f.t, f.c, f.l, init.name, crate::ty::Cause::Expr(init.expr))? };
                 self.resume(f, fields_state)?;
@@ -629,7 +730,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         e: ExprId,
         inits: &[crate::body::FieldInit],
     ) -> Result<Flow, Stop> {
-        if let Some(init) = inits.get(f.a as usize).copied() {
+        if f.a == 0 {
+            self.check_construction(e, f.t, 0, inits)?;
+        }
+        if let Some(init) = inits.get(crate::u32_to_usize(f.a)).copied() {
             f.a += 1;
             let to = self.struct_field_ty(f.t, 0, f.l, init.name, crate::ty::Cause::Expr(init.expr))?;
             self.resume(f, 7)?;
@@ -683,26 +787,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Err(CheckError::Malformed(Malformed::Expr(e)).into());
         }
         if f.state == 0 {
-            if let Some(base_expr) = base.expr()
-                && crate::zir::multi_spread_bases(&self.body, e, base).is_some()
-            {
-                f.a = 0;
-                self.resume(f, 8)?;
-                self.push_expr(base_expr, Expectation::None, Then::Nothing)?;
-                return Ok(Flow::Wait);
+            if let Some(base_expr) = base.expr() {
+                if crate::zir::multi_spread_bases(&self.body, e, base).is_some() {
+                    f.a = 0;
+                    self.resume(f, 8)?;
+                    self.push_expr(base_expr, Expectation::None, Then::Nothing)?;
+                    return Ok(Flow::Wait);
+                }
             }
             let mut exp_rec = None;
             let mut exp_nominal = None;
             if let Some(t) = f.expect.only_has_type() {
                 let r = self.try_structurally_resolve(t)?;
-                match self.view(r) {
-                    TyView::Record(_, l) => exp_rec = Some((r, l)),
-                    TyView::Adt(k, args) => {
-                        if self.is_braced_struct(k)? {
-                            exp_nominal = Some((k, r, args));
-                        }
+                let view = self.view(r);
+                if let TyView::Record(_, l) = view {
+                    exp_rec = Some((r, l));
+                } else if let TyView::Adt(k, args) = view {
+                    if self.is_braced_struct(k)? {
+                        exp_nominal = Some((k, r, args));
                     }
-                    _ => {}
                 }
             }
             if let Some((k, adt_ty, args)) = exp_nominal {
@@ -722,7 +825,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // when `exp_rec` is closed and covers every written init field.
                     let base_expect = match exp_rec {
                         Some((r, _)) if !self.is_open_record(r) => Expectation::HasType(r),
-                        _ => Expectation::None,
+                        Some(_) | None => Expectation::None,
                     };
                     self.resume(f, 1)?;
                     self.push_expr(base_expr, base_expect, Then::Nothing)?;
@@ -734,15 +837,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let is_open_exp = self.is_open_record(rec_ty);
                         let is_wider = base == StructBase::None
                             && (is_open_exp
-                                || if let TyView::Record(exp_schema, _) = self.view(rec_ty)
-                                    && let Some(exp_names) = self.record_names(exp_schema)
-                                {
-                                    if inits.len() > exp_names.len() {
+                                || if let TyView::Record(exp_schema, _) = self.view(rec_ty) {
+                                    self.record_names(exp_schema).is_some_and(|exp_names| {
+                                        if inits.len() <= exp_names.len() {
+                                            return false;
+                                        }
                                         let init_set = FieldNameSet::new(inits, self.alloc);
                                         exp_names.iter().all(|&en| init_set.contains(en))
-                                    } else {
-                                        false
-                                    }
+                                    })
                                 } else {
                                     false
                                 });
@@ -796,12 +898,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Record(base_schema, field_tys) => {
                     let is_extending = self.is_open_record(base_ty)
                         && inits.iter().any(|init| self.record_field_index(base_schema, init.name).is_none());
-                    if !is_extending
-                        && let Some(hint) = f.expect.only_has_type()
-                    {
-                        self.commit_if(|m| -> Result<Option<()>, Stop> {
-                            Ok(if m.unify(base_ty, hint)? { Some(()) } else { None })
-                        })?;
+                    if !is_extending {
+                        if let Some(hint) = f.expect.only_has_type() {
+                            self.commit_if(|m| -> Result<Option<()>, Stop> {
+                                Ok(if m.unify(base_ty, hint)? { Some(()) } else { None })
+                            })?;
+                        }
                     }
                     f.t = base_ty;
                     f.l = field_tys;
@@ -831,7 +933,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     f.t = self.common.err;
                     f.b = 1;
                 }
-                _ => {
+                TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+                | TyView::Never | TyView::Tuple(..) | TyView::Union(..) | TyView::Ref(..) | TyView::OutRef(..)
+                | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::FnDef(..)
+                | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. }
+                | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..)
+                | TyView::Infer(..) | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
+                | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
+                | TyView::Foreign(..) => {
                     self.diag(DiagCode::Mismatch, At::Expr(base_expr), About::found(base_ty));
                     f.t = self.common.err;
                     f.b = 1;
@@ -842,16 +951,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         if f.state == 2 || f.state == 3 {
             let cur_state = f.state;
-            if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
+            if let Some(init) = inits.get(crate::u32_to_usize(f.a)).copied() {
                 f.a += 1;
-                let (to, open_tail) = if f.b == 0
-                    && let TyView::Record(schema, field_tys) = self.view(f.t)
-                {
+                let (to, open_tail) = if let Some(TyView::Record(schema, field_tys)) = (f.b == 0).then(|| self.view(f.t)) {
                     let explicit_n = match self.record_names(schema) {
-                        Some(ns) => match blaze_own::blaze_int::len32(ns.len()) {
-                            Ok(n) => n,
-                            Err(blaze_own::blaze_int::Narrowed { .. }) => self.ty.list_len(field_tys),
-                        },
+                        Some(ns) => crate::table_index(ns.len())?,
                         None => self.ty.list_len(field_tys),
                     };
                     let tail = if cur_state == 2
@@ -880,14 +984,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             self.required_row_lacks.push((tail_ty, init.name, Cause::Expr(init.expr)));
                             let hint = if let Some(exp) = f.expect.only_has_type() {
                                 let exp_r = self.try_structurally_resolve(exp)?;
-                                if let TyView::Record(es, el) = self.view(exp_r)
-                                    && let Some(idx) = self.record_field_index(es, init.name)
-                                    && idx < self.ty.list_len(el)
-                                {
-                                    Expectation::HasType(self.ty.list_get(el, idx))
-                                } else {
-                                    Expectation::None
-                                }
+                                self.record_init_hint(exp_r, init.name)
                             } else {
                                 Expectation::None
                             };
@@ -902,23 +999,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 return Ok(Flow::Wait);
             }
-            if f.b == 0
-                && let TyView::Record(schema, field_tys) = self.view(f.t)
-            {
+            if let Some(TyView::Record(schema, field_tys)) = (f.b == 0).then(|| self.view(f.t)) {
                 if cur_state == 2 {
                     let n = self.ty.list_len(field_tys);
-                    let mut unwritten: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
-                    let mut explicit_fields: blaze_own::Vec<(Name, Ty), Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+                    let mut unwritten = crate::scratch_vec::<u32>(self.alloc);
+                    let mut explicit_fields = crate::scratch_vec::<(Name, Ty)>(self.alloc);
+                    let init_set = self.checked_init_set(e, f.t, inits);
                     if let Some(names) = self.record_names(schema) {
-                        let init_set = FieldNameSet::new(inits, self.alloc);
                         for (idx, &nm) in (0u32..n).zip(names.iter()) {
-                            explicit_fields.push((nm, self.ty.list_get(field_tys, idx)));
+                            let value = (nm, self.ty.list_get(field_tys, idx));
+                            with alloc = self.alloc { explicit_fields.try_push(value) }.map_err(|r| table_alloc(r.why))?;
                             if !init_set.contains(nm) {
-                                unwritten.push(idx);
+                                with alloc = self.alloc { unwritten.try_push(idx) }.map_err(|r| table_alloc(r.why))?;
                             }
                         }
                     }
-                    for idx in unwritten {
+                    for &idx in unwritten.iter() {
                         if idx < n {
                             let t = self.ty.list_get(field_tys, idx);
                             self.fru_fields.push((e, idx, t));
@@ -928,15 +1024,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // `explicit_fields`, assemble and return the extended open record type.
                     if let Some((_, Some(tail_ty))) = self.record_arity_and_tail(schema, field_tys) {
                         let mut extended = false;
+                        let mut declared = blaze_hash::HashSet::new_in(self.alloc);
+                        for &(nm, _) in explicit_fields.iter() {
+                            declared.insert(nm);
+                        }
                         for init in inits {
-                            if explicit_fields.iter().any(|&(nm, _)| nm == init.name) {
+                            if !declared.insert(init.name) {
                                 continue;
                             }
                             let &ety = self
                                 .expr_ty
                                 .get(init.expr.ix())
                                 .ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
-                            explicit_fields.push((init.name, ety));
+                            with alloc = self.alloc { explicit_fields.try_push((init.name, ety)) }.map_err(|r| table_alloc(r.why))?;
                             extended = true;
                         }
                         if extended {
@@ -945,14 +1045,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                 } else {
-                    let init_set = FieldNameSet::new(inits, self.alloc);
+                    let init_set = self.checked_init_set(e, f.t, inits);
                     let has_omitted = self.record_names(schema).is_some_and(|names| {
                         names.iter().any(|&nm| !init_set.contains(nm))
                     });
                     if has_omitted {
                         let n = self.ty.list_len(field_tys);
                         let mut missing: Option<Name> = None;
-                        let mut unwritten: blaze_own::Vec<(u32, ItemKey), Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+                        let mut unwritten = crate::scratch_vec::<(u32, ItemKey)>(self.alloc);
                         {
                             let defaults_tag = self.ty.record_defaults_tag(f.t);
                             let defaults_key = schema.scoped_defaults_key(defaults_tag);
@@ -964,9 +1064,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     }
                                     match defaults.get(i).copied().flatten() {
                                         Some(key) => {
-                                            if let Ok(idx) = u32::try_from(i) {
-                                                unwritten.push((idx, key));
-                                            }
+                                            let idx = crate::table_index(i)?;
+                                            with alloc = self.alloc { unwritten.try_push((idx, key)) }.map_err(|r| table_alloc(r.why))?;
                                         }
                                         None => {
                                             if missing.is_none() {
@@ -980,7 +1079,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if let Some(nm) = missing {
                             self.diag(DiagCode::MissingFields, At::Expr(e), About::found_named(f.t, nm));
                         } else {
-                            for (idx, key) in unwritten {
+                            for &(idx, key) in unwritten.iter() {
                                 if idx < n {
                                     let t = self.ty.list_get(field_tys, idx);
                                     self.fru_fields.push((e, idx, t));
@@ -995,14 +1094,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         // State 4: inferred anonymous record literal `{ b: 1u8, a: 2i32 }` (or wider record
         // literal coerced via width-subtyping when `f.b == 3`).
-        if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
+        if let Some(init) = inits.get(crate::u32_to_usize(f.a)).copied() {
             f.a += 1;
-            let hint = if f.b == 3
-                && let TyView::Record(exp_schema, field_tys) = self.view(f.t)
-                && let Some(idx) = self.record_field_index(exp_schema, init.name)
-                && idx < self.ty.list_len(field_tys)
-            {
-                Expectation::HasType(self.ty.list_get(field_tys, idx))
+            let hint = if f.b == 3 {
+                self.record_init_hint(f.t, init.name)
             } else {
                 Expectation::None
             };
@@ -1016,18 +1111,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // the expression, never a schema guessed from the field names.
         let schema = self.body.record_expr_schema(e).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?;
         let field_count = self.record_names(schema).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?.len();
-        let mut canonical: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(field_count, self.alloc);
-        canonical.resize(field_count, self.common.err);
+        if let (_, Some(name)) = FieldNameSet::with_duplicate(inits, self.alloc) {
+            self.diag(DiagCode::NoSuchFieldInit, At::Expr(e), About::name(name));
+            return Ok(Flow::Done(self.common.err));
+        }
+        if field_count != inits.len() {
+            return Err(CheckError::Malformed(Malformed::NoRecordSchema(e)).into());
+        }
+        let mut canonical = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { canonical.try_resize(field_count, self.common.err) }.map_err(table_alloc)?;
         for init in inits {
             let outside = CheckError::Malformed(Malformed::RecordFieldOutsideSchema { expr: e, name: init.name });
             let idx = self.record_field_index(schema, init.name).ok_or(outside)?;
-            let slot = usize::try_from(idx).ok().and_then(|ix| canonical.get_mut(ix)).ok_or(outside)?;
+            let slot = canonical.get_mut(crate::u32_to_usize(idx)).ok_or(outside)?;
             // State 4 pushed every init above, so each has its type.
             let &ety = self.expr_ty.get(init.expr.ix()).ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
             *slot = ety;
         }
         let list = self.mk_list(&canonical)?;
         Ok(Flow::Done(self.mk(TyView::Record(schema, list))?))
+    }
+
+    fn record_init_hint(&mut self, ty: Ty, name: Name) -> Expectation {
+        let TyView::Record(schema, fields) = self.view(ty) else { return Expectation::None };
+        self.record_field_index(schema, name)
+            .filter(|&index| index < self.ty.list_len(fields))
+            .map_or(Expectation::None, |index| Expectation::HasType(self.ty.list_get(fields, index)))
     }
 
     /// Multi-spread structural record literal (`.{ ..a, ..b }` / `.{ ..a, ..b, c: 3 }`):
@@ -1042,18 +1151,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         inits: &[crate::body::FieldInit],
         spreads: &[ExprId],
     ) -> Result<Flow, Stop> {
-        if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
+        if let Some(init) = inits.get(crate::u32_to_usize(f.a)).copied() {
             f.a += 1;
             let hint = if let Some(exp) = f.expect.only_has_type() {
                 let exp_r = self.try_structurally_resolve(exp)?;
-                if let TyView::Record(exp_schema, exp_tys) = self.view(exp_r)
-                    && let Some(idx) = self.record_field_index(exp_schema, init.name)
-                    && idx < self.ty.list_len(exp_tys)
-                {
-                    Expectation::HasType(self.ty.list_get(exp_tys, idx))
-                } else {
-                    Expectation::None
-                }
+                self.record_init_hint(exp_r, init.name)
             } else {
                 Expectation::None
             };
@@ -1062,10 +1164,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(Flow::Wait);
         }
 
-        let mut merged: blaze_own::Vec<(Name, Ty), Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+        let mut merged = crate::scratch_vec::<(Name, Ty)>(self.alloc);
         let mut row_tail: Option<Ty> = None;
-        let mut open_spread_names: blaze_own::Vec<Name, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+        let mut open_spread_names = blaze_hash::HashSet::new_in(self.alloc);
+        let mut positions: blaze_hash::HashMap<Name, usize, Alloc<'a>> = blaze_hash::HashMap::new_in(self.alloc);
         let mut had_error = false;
+        // A written field may override a spread, but two written fields cannot share a name.
+        if let (_, Some(name)) = FieldNameSet::with_duplicate(inits, self.alloc) {
+            self.diag(DiagCode::NoSuchFieldInit, At::Expr(e), About::name(name));
+            had_error = true;
+        }
 
         for &spread_expr in spreads {
             let &raw_ty = self
@@ -1087,33 +1195,37 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         } else {
                             row_tail = Some(tail);
                             if let Some(names) = self.record_names(schema) {
-                                open_spread_names.extend_from_slice(names);
+                                for &nm in names {
+                                    open_spread_names.insert(nm);
+                                }
                             }
                         }
                     }
-                    let mut pairs: blaze_own::Vec<(Name, Ty), Alloc<'a>> =
-                        blaze_own::Vec::with_capacity_in(explicit_n, self.alloc);
-                    if let Some(names) = self.record_names(schema) {
-                        for (i, &nm) in names.iter().enumerate() {
-                            if let Ok(idx) = blaze_own::blaze_int::len32(i)
-                                && idx < self.ty.list_len(field_tys)
-                            {
-                                pairs.push((nm, self.ty.list_get(field_tys, idx)));
-                            }
-                        }
-                    }
-                    for (nm, fty) in pairs {
-                        if let Some(slot) = merged.iter_mut().find(|(existing, _)| *existing == nm) {
-                            slot.1 = fty;
+                    // record_arity_and_tail verified the list contains exactly the named fields
+                    // plus the optional open tail. Only the former can take part in the merge.
+                    let names = self.record_names(schema).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(spread_expr)))?;
+                    let count = crate::table_index(explicit_n)?;
+                    for (idx, &nm) in (0..count).zip(names.iter()) {
+                        let fty = self.ty.list_get(field_tys, idx);
+                        if let Some(&pos) = positions.get(&nm) {
+                            merged.get_mut(pos).ok_or(CheckError::Malformed(Malformed::Expr(e)))?.1 = fty;
                         } else {
-                            merged.push((nm, fty));
+                            positions.insert(nm, merged.len());
+                            with alloc = self.alloc { merged.try_push((nm, fty)) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                 }
                 TyView::Error => {
                     had_error = true;
                 }
-                _ => {
+                TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+                | TyView::Never | TyView::Tuple(..) | TyView::Union(..) | TyView::Ref(..) | TyView::OutRef(..)
+                | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::Adt(..)
+                | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+                | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. }
+                | TyView::Opaque(..) | TyView::Infer(..) | TyView::ConstValue { .. } | TyView::ConstParam(..)
+                | TyView::ConstInfer(..) | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. }
+                | TyView::ExAuto(..) | TyView::Foreign(..) => {
                     self.diag(DiagCode::Mismatch, At::Expr(spread_expr), About::found(spread_ty));
                     had_error = true;
                 }
@@ -1125,10 +1237,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 .expr_ty
                 .get(init.expr.ix())
                 .ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
-            if let Some(slot) = merged.iter_mut().find(|(existing, _)| *existing == init.name) {
-                slot.1 = ety;
+            if let Some(&pos) = positions.get(&init.name) {
+                merged.get_mut(pos).ok_or(CheckError::Malformed(Malformed::Expr(e)))?.1 = ety;
             } else {
-                merged.push((init.name, ety));
+                positions.insert(init.name, merged.len());
+                with alloc = self.alloc { merged.try_push((init.name, ety)) }.map_err(|r| table_alloc(r.why))?;
             }
         }
 
@@ -1162,14 +1275,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Err(CheckError::Unported("functional record update of a union or an enum variant (E0436)").into());
         }
         let Some(v) = adt.variants.first() else { return Ok(()) };
-        let declared = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-        let init_set = FieldNameSet::new(inits, self.alloc);
-        for (i, d) in declared.iter().enumerate() {
+        let declared = adt.checked_fields(v)?;
+        let init_set = self.checked_init_set(e, adt_ty, inits);
+        for (i, d) in (0..v.fields.len).zip(declared.iter()) {
             if init_set.contains(d.name) {
                 continue;
             }
             let t = self.lower(adt.types, d.ty, Lower::Args(args), crate::ty::Cause::Expr(e))?;
-            self.fru_fields.push((e, i as u32, t));
+            self.fru_fields.push((e, i, t));
         }
         Ok(())
     }
@@ -1185,9 +1298,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Option<Ty>, Stop> {
         let TyView::Adt(k, _) = self.view(adt_ty) else { return Ok(None) };
         let Some(adt) = self.reads.adt(k)? else { return Ok(None) };
-        let Some(v) = adt.variants.get(variant as usize) else { return Ok(None) };
-        let declared = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-        match self.find_adt_field(k, variant, declared, name).and_then(|i| declared.get(i as usize)) {
+        let Some(v) = adt.variants.get(crate::u32_to_usize(variant)) else { return Ok(None) };
+        let declared = adt.checked_fields(v)?;
+        match self.find_adt_field(k, variant, declared, name).and_then(|i| declared.get(crate::u32_to_usize(i))) {
             Some(d) => Ok(Some(self.lower(adt.types, d.ty, Lower::Args(args), cause)?)),
             None => Ok(None),
         }
@@ -1205,11 +1318,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn record_default_fields(&mut self, e: ExprId, adt_ty: Ty, variant: u32, args: TyList, inits: &[crate::body::FieldInit]) -> Result<(), Stop> {
         let TyView::Adt(k, _) = self.view(adt_ty) else { return Ok(()) };
         let Some(adt) = self.reads.adt(k)? else { return Ok(()) };
-        let Some(v) = adt.variants.get(variant as usize) else { return Ok(()) };
-        let range = v.fields.range();
-        let first = range.start;
-        let declared = adt.fields.get(range).unwrap_or(&[]);
-        let init_set = FieldNameSet::new(inits, self.alloc);
+        let Some(v) = adt.variants.get(crate::u32_to_usize(variant)) else { return Ok(()) };
+        let first = crate::u32_to_usize(v.fields.start);
+        let declared = adt.checked_fields(v)?;
+        let init_set = self.checked_init_set(e, adt_ty, inits);
         // Fast path: when every declared field is explicitly written (or `adt` is a union,
         // which cannot have field defaults), skip querying `field_defaults` so read lists stay
         // tight and call sites overriding all fields are not invalidated by default edits.
@@ -1217,15 +1329,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         let defaults = self.reads.field_defaults(k)?;
-        for (i, d) in declared.iter().enumerate() {
+        for (i, d) in (0..v.fields.len).zip(declared.iter()) {
             if init_set.contains(d.name) {
                 continue;
             }
-            match defaults.get(first + i).copied().flatten() {
+            match defaults.get(first + crate::u32_to_usize(i)).copied().flatten() {
                 Some(key) => {
                     let t = self.lower(adt.types, d.ty, Lower::Args(args), crate::ty::Cause::Expr(e))?;
-                    self.fru_fields.push((e, i as u32, t));
-                    self.default_fields.push((e, i as u32, key));
+                    self.fru_fields.push((e, i, t));
+                    self.default_fields.push((e, i, key));
                 }
                 None => self.diag(DiagCode::MissingFields, At::Expr(e), About::found_named(adt_ty, d.name)),
             }
@@ -1236,10 +1348,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn check_missing_fields(&mut self, e: ExprId, adt_ty: Ty, variant: u32, inits: &[crate::body::FieldInit]) -> Result<(), Stop> {
         let TyView::Adt(k, _) = self.view(adt_ty) else { return Ok(()) };
         let Some(adt) = self.reads.adt(k)? else { return Ok(()) };
-        let Some(v) = adt.variants.get(variant as usize) else { return Ok(()) };
+        let Some(v) = adt.variants.get(crate::u32_to_usize(variant)) else { return Ok(()) };
         if adt.kind != AdtKind::Union {
-            let declared = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-            let init_set = FieldNameSet::new(inits, self.alloc);
+            let declared = adt.checked_fields(v)?;
+            let init_set = self.checked_init_set(e, adt_ty, inits);
             if let Some(d) = declared.iter().find(|d| !init_set.contains(d.name)) {
                 self.diag(DiagCode::MissingFields, At::Expr(e), About::found_named(adt_ty, d.name));
             }
@@ -1271,11 +1383,9 @@ fn language_copy(v: TyView) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::format;
-    use std::string::String;
-    use std::vec::Vec;
+    use core::fmt::Write;
 
-    use blaze_own::Alloc;
+    use blaze_own::{FixedString, FixedVec};
 
     use crate::body::{Expr, IntSuffix};
     use crate::diag::DiagCode;
@@ -1296,59 +1406,60 @@ mod tests {
     #[test]
     fn large_struct_literal_200_fields_fru_and_accesses_are_exact_and_deterministic() {
         const N: usize = 200;
-        let names: Vec<String> = (0..N).map(|i| format!("f{i}")).collect();
+        let names: [_; N] = core::array::from_fn(|i| {
+            let mut name = FixedString::<4>::new();
+            write!(name, "f{i}").expect("field name");
+            name
+        });
         let mut fx = Fx::new();
         let u8_ = fx.ty(PNode::Uint(UintTy::U8));
         let u16_ = fx.ty(PNode::Uint(UintTy::U16));
         let u32_ = fx.ty(PNode::Uint(UintTy::U32));
         let unit = fx.unit();
-        let field_defs: Vec<(&str, crate::portable::PTy)> = names
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.as_str(), match i % 3 { 0 => u8_, 1 => u16_, _ => u32_ }))
-            .collect();
+        let field_defs: [_; N] = core::array::from_fn(|i| {
+            (names[i].as_str(), match i % 3 { 0 => u8_, 1 => u16_, _ => u32_ })
+        });
         fx.strukt("Big", 0, &field_defs);
-        let main = fx.func("main", 0, &[], unit, Vec::new());
-        let missing_fn = fx.func("missing_fn", 0, &[], unit, Vec::new());
+        let main = fx.func("main", 0, &[], unit, [].into());
+        let missing_fn = fx.func("missing_fn", 0, &[], unit, [].into());
         fx.finish();
 
         // Body 1: construct 200-field struct in reverse order, update half via `..s`, and read all 200 fields.
         let mut b = Bb::new();
-        let mut inits: Vec<(&str, ExprId)> = Vec::with_capacity(N);
+        let mut inits = FixedVec::<_, N>::new();
         for i in (0..N).rev() {
             let v = match i % 3 {
                 0 => b.int(Some(IntSuffix::Uint(UintTy::U8))),
                 1 => b.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            inits.push((names[i].as_str(), v));
+            inits.push((names[i].as_str(), v)).expect("one initializer per field");
         }
         let lit = b.struct_lit(&["Big"], &inits, None);
         let s_pat = b.bind("s");
-        let mut stmts = Vec::with_capacity(N + 2);
-        stmts.push(b.let_(s_pat, None, lit));
+        let mut stmts = FixedVec::<_, { N + 2 }>::new();
+        stmts.push(b.let_(s_pat, None, lit)).expect("initial binding");
 
-        let mut fru_inits: Vec<(&str, ExprId)> = Vec::with_capacity(N / 2);
+        let mut fru_inits = FixedVec::<_, { N / 2 }>::new();
         for i in (0..N).step_by(2) {
             let v = match i % 3 {
                 0 => b.int(Some(IntSuffix::Uint(UintTy::U8))),
                 1 => b.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            fru_inits.push((names[i].as_str(), v));
+            fru_inits.push((names[i].as_str(), v)).expect("even fields");
         }
         let s_base = b.local(s_pat);
         let fru_expr = b.struct_lit(&["Big"], &fru_inits, Some(s_base));
         let s2_pat = b.bind("s2");
-        stmts.push(b.let_(s2_pat, None, fru_expr));
+        stmts.push(b.let_(s2_pat, None, fru_expr)).expect("update binding");
 
-        let mut field_exprs = Vec::with_capacity(N);
-        for name in &names {
+        let field_exprs = names.each_ref().map(|name| {
             let recv = b.local(s2_pat);
             let fe = b.e(Expr::Field { base: recv, name: Name::of(name.as_str()) });
-            field_exprs.push(fe);
-            stmts.push(b.semi(fe));
-        }
+            stmts.push(b.semi(fe)).expect("one read per field");
+            fe
+        });
         let root = b.block(&stmts, None);
 
         let c1 = run_check(&fx, &b, main, root);
@@ -1357,7 +1468,7 @@ mod tests {
         // Every odd field index (1, 3, ..., 199) must be recorded in declaration order as an FRU field.
         assert_eq!(c1.fru_fields.len(), N / 2);
         for (k, &idx) in c1.fru_fields.column::<1>().iter().enumerate() {
-            assert_eq!(idx, (k * 2 + 1) as u32);
+            assert_eq!(crate::u32_to_usize(idx), k * 2 + 1);
         }
         // Every field access resolves to its exact declared type.
         let view = c1.types.view();
@@ -1375,7 +1486,7 @@ mod tests {
 
         // Body 2: omit field `f137` and verify `MissingFields` names `f137` deterministically.
         let mut b2 = Bb::new();
-        let mut partial: Vec<(&str, ExprId)> = Vec::with_capacity(N - 1);
+        let mut partial = FixedVec::<_, { N - 1 }>::new();
         for i in 0..N {
             if i == 137 {
                 continue;
@@ -1385,7 +1496,7 @@ mod tests {
                 1 => b2.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b2.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            partial.push((names[i].as_str(), v));
+            partial.push((names[i].as_str(), v)).expect("all but f137");
         }
         let bad_lit = b2.struct_lit(&["Big"], &partial, None);
         let st = b2.semi(bad_lit);
@@ -1411,8 +1522,8 @@ mod tests {
         let tls_default = fx.konst("ConnectOpts::tls::default", bool_);
         fx.set_field_defaults(opts, &[None, Some(port_default), Some(tls_default)]);
 
-        let _connect = fx.func("connect", 0, &[opts_ty], u16_, Vec::new());
-        let caller = fx.func("caller", 0, &[], unit, Vec::new());
+        let _connect = fx.func("connect", 0, &[opts_ty], u16_, [].into());
+        let caller = fx.func("caller", 0, &[], unit, [].into());
         let bad_default = fx.konst("BadOpts::port::default", u16_);
         fx.finish();
 
@@ -1520,51 +1631,49 @@ mod tests {
             }
         }
 
-        struct MiniTypes<'a> {
-            aliases: Vec<(Name, crate::portable::PTy)>,
-            field_names: Vec<(Name, String)>,
-            alloc: Alloc<'a>,
+        struct MiniTypes {
+            field_names: FixedVec<(Name, FixedString<16>), 8>,
         }
 
-        impl crate::zir::Types for MiniTypes<'_> {
+        impl crate::zir::Types for MiniTypes {
             fn ty(
                 &mut self,
                 view: &blaze_zir::body::view::ZirBodyView<'_>,
                 t: blaze_zir::body::form::TypeId,
                 tys: &mut PortableTys<'_>,
             ) -> Result<crate::portable::PTy, crate::zir::Refused> {
+                use blaze_zir::body::form::TypeRef;
                 let range = view.site(view.type_range(t)?)?;
                 match view.ty(t)? {
-                    blaze_zir::body::form::TypeRef::Record(fields) => {
+                    TypeRef::Record(fields) => {
                         crate::zir::lower_record_type_ref(view, fields, range, self, tys)
                     }
-                    blaze_zir::body::form::TypeRef::Union(members) => {
+                    TypeRef::Union(members) => {
                         let ids = view.ids(members)?;
-                        let mut out = blaze_own::Vec::with_capacity_in(ids.len(), self.alloc);
+                        let alloc = tys.alloc();
+                        let mut out = crate::scratch_vec(alloc);
                         for &id in ids {
-                            out.push(self.ty(view, blaze_zir::body::form::TypeId(id), tys)?);
+                            let member = self.ty(view, blaze_zir::body::form::TypeId(id), tys)?;
+                            with alloc = alloc { out.try_push(member) }.map_err(|r| crate::error::table_alloc(r.why))?;
                         }
                         let list = tys.intern_list(&out)?;
                         Ok(tys.intern(PNode::Union(list))?)
                     }
-                    blaze_zir::body::form::TypeRef::Path(p) => {
+                    TypeRef::Path(p) => {
                         let raw = view.text_at(view.path_range(p)?)?.trim();
                         Ok(match raw {
                             "i32" => tys.intern(PNode::Int(IntTy::I32))?,
                             "u8" => tys.intern(PNode::Uint(UintTy::U8))?,
                             "u16" => tys.intern(PNode::Uint(UintTy::U16))?,
                             "bool" => tys.intern(PNode::Bool)?,
-                            other => {
-                                let key = Name::of(other);
-                                if let Some(&(_, ty)) = self.aliases.iter().find(|&&(nm, _)| nm == key) {
-                                    ty
-                                } else {
-                                    return Err(crate::zir::Refused::Form { what: "unknown path", range });
-                                }
-                            }
+                            _ => return Err(crate::zir::Refused::Form { what: "unknown path", range }),
                         })
                     }
-                    _ => Err(crate::zir::Refused::Form { what: "unsupported type", range }),
+                    TypeRef::Ref { .. } | TypeRef::OutRef { .. } | TypeRef::Ptr { .. } | TypeRef::Tuple(..)
+                    | TypeRef::Array { .. } | TypeRef::Slice(..) | TypeRef::FnPtr { .. } | TypeRef::Dyn(..)
+                    | TypeRef::Impl(..) | TypeRef::Never | TypeRef::Infer | TypeRef::Macro(..)
+                    | TypeRef::For { .. } | TypeRef::Pat { .. } | TypeRef::InRegion { .. }
+                    | TypeRef::Refined { .. } | TypeRef::Error => Err(crate::zir::Refused::Form { what: "unsupported type", range }),
                 }
             }
 
@@ -1587,7 +1696,9 @@ mod tests {
 
             fn note_record_field_name(&mut self, name: Name, text: &str) {
                 if !self.field_names.iter().any(|(nm, _)| *nm == name) {
-                    self.field_names.push((name, String::from(text)));
+                    let mut spelling = FixedString::new();
+                    spelling.try_push_str(text).expect("fixture field name");
+                    self.field_names.push((name, spelling)).expect("fixture field table");
                 }
             }
 
@@ -1615,11 +1726,11 @@ mod tests {
         let union_list = fx.t.intern_list(&[narrow_a_ty, cd_ty]).expect("union list");
         let union_ty = fx.ty(PNode::Union(union_list));
 
-        let fn_checked = fx.func("checked_merge", 0, &[a_ty, b_ty], merged_ty, Vec::new());
-        let fn_inferred = fx.func("inferred_merge", 0, &[a_ty, b_ty], bool_t, Vec::new());
-        let fn_ab_only = fx.func("ab_only", 0, &[a_ty, b_ty], ab_only_ty, Vec::new());
-        let fn_tuple_err = fx.func("tuple_err", 0, &[a_ty, b_ty], ab_only_ty, Vec::new());
-        let fn_union = fx.func("in_union", 0, &[c_only_ty], union_ty, Vec::new());
+        let fn_checked = fx.func("checked_merge", 0, &[a_ty, b_ty], merged_ty, [].into());
+        let fn_inferred = fx.func("inferred_merge", 0, &[a_ty, b_ty], bool_t, [].into());
+        let fn_ab_only = fx.func("ab_only", 0, &[a_ty, b_ty], ab_only_ty, [].into());
+        let fn_tuple_err = fx.func("tuple_err", 0, &[a_ty, b_ty], ab_only_ty, [].into());
+        let fn_union = fx.func("in_union", 0, &[c_only_ty], union_ty, [].into());
         fx.finish();
 
         let check_src = |src: &str, owner: ItemKey| -> (ExprId, crate::Checked<'static>) {
@@ -1633,7 +1744,7 @@ mod tests {
             )
             .expect("body lowers");
             let mut body_tys = PortableTys::new_in(alloc);
-            let mut env = MiniTypes { aliases: Vec::new(), field_names: Vec::new(), alloc };
+            let mut env = MiniTypes { field_names: FixedVec::new() };
             let tb = with alloc = alloc { crate::zir::to_typeck(&lowered.view(), owner, &mut body_tys, &mut env) }
                 .expect("to_typeck");
             let root = tb.root;

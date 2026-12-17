@@ -4,6 +4,7 @@
 //! a reference and two numbers.
 
 use blaze_id::ItemKey;
+use blaze_own::blaze_int::idx;
 use blaze_surface::{ItemIndex, ItemKind};
 
 use super::{
@@ -71,7 +72,7 @@ impl<'a> ItemsRecord<'a> {
     }
 
     /// Merge the sorted owner table with a nondecreasing stream of item keys.
-    pub(crate) fn members_for_item(&self, cursor: &mut usize, item: ItemKey) -> Result<Option<Members<'_, 'a>>, ItemsRecordError> {
+    pub fn members_for_item(&self, cursor: &mut usize, item: ItemKey) -> Result<Option<Members<'_, 'a>>, ItemsRecordError> {
         while *cursor < self.counts[T_OWNERS] {
             let owner = key_at(self.bytes, self.row(T_OWNERS, *cursor));
             if owner == item {
@@ -87,8 +88,8 @@ impl<'a> ItemsRecord<'a> {
 
     fn members_at(&self, i: usize) -> Result<Members<'_, 'a>, ItemsRecordError> {
         let r = self.row(T_OWNERS, i);
-        let (first, count) = (le32(self.bytes, r + 32) as usize, le32(self.bytes, r + 36) as usize);
-        if first.checked_add(count).is_none_or(|end| end > self.counts[T_MEMBERS]) {
+        let (first, count) = (idx(le32(self.bytes, r + 32)), idx(le32(self.bytes, r + 36)));
+        if first.checked_add(count).map_or(true, |end| end > self.counts[T_MEMBERS]) {
             return Err(ItemsRecordError::Short { what: "an owner's member rows", at: first });
         }
         Ok(Members { record: self, first, count })
@@ -96,7 +97,7 @@ impl<'a> ItemsRecord<'a> {
 
     /// Member row `k` of the members table, below its count.
     fn member_row(&self, k: usize) -> Result<MemberRow<'a>, ItemsRecordError> {
-        let cols = self.member_cols;
+        let cols = &self.member_cols;
         let meta = cols.meta.get(k);
         let name_len = u32::try_from(meta & 0xffff).unwrap_or(0);
         let kind_byte = u8::try_from((meta >> 16) & 0xff).unwrap_or(0);
@@ -105,9 +106,13 @@ impl<'a> ItemsRecord<'a> {
         let outline = ItemIndex(cols.outline.get_u32(k));
         let at = self.at_of(cols.code.get_u32(k))?;
         let text = self.item_span(at, outline, cols.start.get_u32(k), cols.len.get_u32(k))?;
-        let written_by = match text {
-            Some(TextSpan { at: At::Expansion(call), .. }) if flags & CTOR_OR_WRITTEN_BY != 0 => Some(call),
-            _ => None,
+        let written_by = if flags & CTOR_OR_WRITTEN_BY != 0 {
+            let Some(TextSpan { at: At::Expansion(call), .. }) = text else {
+                return Err(ItemsRecordError::NoPlace { key: self.member_key(k) });
+            };
+            Some(call)
+        } else {
+            None
         };
         Ok(MemberRow {
             key: self.member_key(k),

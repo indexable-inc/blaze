@@ -149,16 +149,11 @@ impl Sim {
     /// Opt-in: a simulation not asked keeps no waker ([`crate::Driver::waker`] is `None`), so
     /// a loop that would hand it to real threads stays deterministic.
     pub fn give_wakers(&mut self) {
-        if self.wakes.is_none() {
-            self.wakes = Some(Box::new_in(Wakes::new(), Global));
-        }
+        self.wakes_mut();
     }
 
-    fn wakes_mut(&mut self, what: &str) -> &mut Wakes {
-        match self.wakes.as_deref_mut() {
-            Some(wakes) => wakes,
-            None => panic!("Sim::{what}: the simulation keeps no waker; call Sim::give_wakers first"),
-        }
+    fn wakes_mut(&mut self) -> &mut Wakes {
+        self.wakes.get_or_insert_with(|| Box::new_in(Wakes::new(), Global))
     }
 
     /// Another thread acts at virtual time `at` (now, if `at` is past): `post`, which puts
@@ -169,7 +164,7 @@ impl Sim {
     /// due at once.
     pub fn wake_at(&mut self, at: Duration, post: impl FnOnce() + Send + 'static) {
         let at = at.max(self.now);
-        let posts = &mut self.wakes_mut("wake_at").posts;
+        let posts = &mut self.wakes_mut().posts;
         let place = posts.partition_point(|it| it.at <= at);
         posts.insert(place, Post { at, post: Box::new_in(post, Global) });
     }
@@ -178,7 +173,7 @@ impl Sim {
     /// poll is parked is lost, so the poll sleeps on to its next completion or deadline. The
     /// message the wake was for stays queued, read at the loop's next turn, whenever that is.
     pub fn lose_wakes_while_parked(&mut self) {
-        self.wakes_mut("lose_wakes_while_parked").lose_parked = true;
+        self.wakes_mut().lose_parked = true;
     }
 
     /// A second process on this machine, owning the tags `tags`: each completion of one of
@@ -187,16 +182,13 @@ impl Sim {
     /// submitted by the test with [`crate::Driver::submit`] like any other, and its effects
     /// count in [`crate::Driver::in_flight`]. A process with deadlines of its own (a QUIC
     /// endpoint) arms them as timers, whose completions step it. A crash ends it with the
-    /// machine.
+    /// machine. Earlier registrations own overlapping tags.
     pub fn other_process(
         &mut self,
         tags: Range<u64>,
         step: impl FnMut(Duration, Completion, &mut Vec<Effect>) + Send + 'static,
     ) {
-        let others = &mut self.wakes_mut("other_process").others;
-        if let Some(clash) = others.iter().find(|it| it.tags.start < tags.end && tags.start < it.tags.end) {
-            panic!("Sim::other_process: tags {tags:?} overlap another process's {:?}", clash.tags);
-        }
+        let others = &mut self.wakes_mut().others;
         others.push(Other { tags, step: Box::new_in(step, Global) });
     }
 
@@ -217,16 +209,14 @@ impl Sim {
                 at += 1;
                 continue;
             }
-            let wakes = self.wakes.as_deref_mut().expect("looked at above");
             let Post { post, .. } = wakes.posts.remove(at);
             let landed = &mut wakes.landed;
             match lands {
-                Lands::Drawn => landed.before_look += 1,
-                Lands::BeforePark => landed.before_park += 1,
-                Lands::Parked => landed.parked += 1,
+                Lands::Drawn => landed.before_look = landed.before_look.saturating_add(1),
+                Lands::BeforePark => landed.before_park = landed.before_park.saturating_add(1),
+                Lands::Parked => landed.parked = landed.parked.saturating_add(1),
             }
             post();
-            let wakes = self.wakes.as_deref_mut().expect("looked at above");
             if lands == Lands::Parked && wakes.lose_parked {
                 wakes.wake.asked.store(false, Ordering::Release);
             }
@@ -243,8 +233,8 @@ impl Sim {
         }
         let mut effects = Vec::new_in(Global);
         let mut at = from;
-        while at < out.len() {
-            let tag = out[at].tag.0;
+        while let Some(item) = out.get(at) {
+            let tag = item.tag.0;
             let Some(other) = wakes.others.iter_mut().find(|it| it.tags.contains(&tag)) else {
                 at += 1;
                 continue;
@@ -336,7 +326,7 @@ mod tests {
         }
         let timers = tape.vec(0..=4, "timers", |tape| Duration::from_micros(tape.int_in(0..=40_000u64, "timer us")));
         let mut effects = Vec::new_in(Global);
-        effects.extend(timers.iter().enumerate().map(|(i, after)| Effect::Timer { after: *after, tag: Tag(i as u64) }));
+        effects.extend(timers.iter().enumerate().map(|(i, after)| Effect::Timer { after: *after, tag: Tag(crate::wide_len(i)) }));
         sim.submit(&mut effects);
         let mut taken = Vec::new_in(Global);
         let mut done = Vec::new_in(Global);

@@ -6,9 +6,8 @@
 //! `verified-compiler`, rule 57).
 
 use core::alloc::Allocator;
-use core::fmt::Write as _;
 
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, AllocFailure, Erased, String as OwnString, cap, text::format_into};
 
 use crate::{PatNode, RewriteMode, RewriteRule};
 
@@ -295,19 +294,18 @@ pub const DERIV_RULES: &[DerivRule] = &[
     },
 ];
 
-/// Filter [`STANDARD_REWRITE_RULES`] by [`RewriteMode`] into an allocated `OwnVec<RewriteRule>`
+/// Filter [`STANDARD_REWRITE_RULES`] by [`RewriteMode`] into a `cap::Vec<RewriteRule>`
 /// ready to pass directly to [`crate::simplify_with_rules`].
-pub fn standard_rewrite_rules<A: Allocator + Copy>(
+pub fn standard_rewrite_rules(
     mode: RewriteMode,
-    alloc: A,
-) -> OwnVec<RewriteRule<'static>, A> {
-    let mut out = OwnVec::with_capacity_in(STANDARD_REWRITE_RULES.len(), alloc);
+) -> Result<cap::Vec<RewriteRule<'static>>, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = cap::Vec::try_with_capacity(STANDARD_REWRITE_RULES.len())?;
     for rule in STANDARD_REWRITE_RULES {
         if mode == RewriteMode::FastMath || rule.mode == RewriteMode::IeeeExact {
-            out.push(rule.as_rewrite());
+            out.try_push(rule.as_rewrite()).map_err(|refused| refused.why)?;
         }
     }
-    out
+    Ok(out)
 }
 
 fn max_pat_var(pat: &[PatNode]) -> Option<u8> {
@@ -324,6 +322,7 @@ fn max_pat_var(pat: &[PatNode]) -> Option<u8> {
 }
 
 enum LeanFmtStep {
+    Bind(usize),
     Node(usize),
     Str(&'static str),
 }
@@ -332,20 +331,53 @@ fn fmt_pat_lean<A: Allocator + Copy>(
     pat: &[PatNode],
     root: usize,
     out: &mut OwnString<A>,
-    alloc: A,
-) {
-    let mut stack: OwnVec<LeanFmtStep, A> = OwnVec::new_in(alloc);
+) -> Option<()> using alloc: Alloc<'_> {
+    // A shared subterm can have exponentially many paths from the root. Bind each
+    // repeated non-leaf once, in postorder. Names are local to this side of the
+    // equality and disjoint from pattern variables x0, x1, ...
+    let mut uses = cap::Vec::<u8>::new();
+    uses.reserve_exact(pat.len().min(crate::INITIAL_CAPACITY));
+    for _ in pat {
+        uses.push(0u8);
+    }
+    let mut stack = cap::Vec::<LeanFmtStep>::new();
     stack.push(LeanFmtStep::Node(root));
+    for (idx, &node) in pat.iter().enumerate().rev() {
+        if idx != root && uses.as_slice().get(idx) == Some(&0) {
+            continue;
+        }
+        if matches!(node, PatNode::Var(_) | PatNode::Const(_)) {
+            continue;
+        }
+        if uses.as_slice().get(idx).is_some_and(|&n| n > 1) {
+            stack.push(LeanFmtStep::Bind(idx));
+        }
+        for child in node.children().into_iter().flatten() {
+            let count = uses.get_mut_at(child)?;
+            *count = count.saturating_add(1);
+        }
+    }
+    let shared = stack.len() > 1;
+    if shared {
+        out.push('(');
+    }
     while let Some(step) = stack.pop() {
         match step {
             LeanFmtStep::Str(s) => out.push_str(s),
-            LeanFmtStep::Node(idx) => {
-                let Some(&node) = pat.get(idx) else {
+            LeanFmtStep::Bind(idx) | LeanFmtStep::Node(idx) => {
+                let node = *pat.get(idx)?;
+                if matches!(step, LeanFmtStep::Bind(_)) {
+                    format_into(out, format_args!("let p{idx} : ℝ := "));
+                    stack.push(LeanFmtStep::Str("; "));
+                } else if uses.as_slice().get(idx).is_some_and(|&n| n > 1)
+                    && !matches!(node, PatNode::Var(_) | PatNode::Const(_))
+                {
+                    format_into(out, format_args!("p{idx}"));
                     continue;
-                };
+                }
                 match node {
                     PatNode::Var(v) => {
-                        let _ = write!(out, "x{v}");
+                        format_into(out, format_args!("x{v}"));
                     }
                     PatNode::Const(bits) => {
                         let v = f64::from_bits(bits);
@@ -356,7 +388,7 @@ fn fmt_pat_lean<A: Allocator + Copy>(
                         } else if v == 2.0 {
                             out.push_str("(2 : ℝ)");
                         } else {
-                            let _ = write!(out, "({v} : ℝ)");
+                            format_into(out, format_args!("({v} : ℝ)"));
                         }
                     }
                     PatNode::Neg(a) => {
@@ -395,9 +427,7 @@ fn fmt_pat_lean<A: Allocator + Copy>(
                     PatNode::Pow(a, b) => {
                         out.push('(');
                         stack.push(LeanFmtStep::Str(")"));
-                        if let Some(&PatNode::Const(bits)) = pat.get(b)
-                            && f64::from_bits(bits) == 2.0
-                        {
+                        if pat.get(b) == Some(&PatNode::lit(2.0)) {
                             stack.push(LeanFmtStep::Str("(2 : ℕ)"));
                         } else {
                             stack.push(LeanFmtStep::Node(b));
@@ -458,16 +488,24 @@ fn fmt_pat_lean<A: Allocator + Copy>(
             }
         }
     }
+    if shared {
+        out.push(')');
+    }
+    Some(())
 }
 
 /// Export a self-contained Lean 4 proof-obligation module from `rules` and `derivs` (matching
 /// `lean/analysis/BlazeDiff/Rewrites.lean`'s `AllSound` structure so adding an unproven rule
 /// fails to compile in Lean).
+///
+/// An empty pattern or a forward or cyclic reference emits a Lean error instead of a partial module,
+/// so an invalid rule can never silently drop a proof obligation.
 pub fn export_lean_theorems<A: Allocator + Copy>(
     rules: &[AlgebraicRule<'_>],
     derivs: &[DerivRule],
     alloc: A,
 ) -> OwnString<A> {
+    let storage = Erased::new(alloc);
     let mut out = OwnString::new_in(alloc);
     out.push_str("/-\n");
     out.push_str("Generated directly from `blaze_algebra::rules` (`STANDARD_REWRITE_RULES` & `DERIV_RULES`).\n");
@@ -480,13 +518,21 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
     out.push_str("namespace BlazeAlgebra.Verified\n\n");
 
     for r in rules {
-        if r.lhs.is_empty() || r.rhs.is_empty() {
-            continue;
+        let invalid_pattern = || {
+            let mut error = OwnString::from_str_in("import Lean\n", alloc);
+            format_into(&mut error, format_args!("-- Invalid rewrite {:?}\n", r.name));
+            error.push_str("run_cmd Lean.throwError \"Empty pattern or forward or cyclic reference\"\n");
+            error
+        };
+        if r.lhs.is_empty() || r.rhs.is_empty()
+            || !PatNode::is_postorder(r.lhs) || !PatNode::is_postorder(r.rhs)
+        {
+            return invalid_pattern();
         }
         out.push_str("/-- `");
         out.push_str(r.name);
-        let _ = writeln!(out, "`: {} -/", r.doc);
-        let _ = writeln!(out, "def rule_{} : Prop :=", r.name);
+        format_into(&mut out, format_args!("`: {} -/\n", r.doc));
+        format_into(&mut out, format_args!("def rule_{} : Prop :=\n", r.name));
         let max_v = max_pat_var(r.lhs).into_iter().chain(max_pat_var(r.rhs)).max();
         out.push_str("  ");
         if let Some(mv) = max_v {
@@ -495,35 +541,39 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
                 if v > 0 {
                     out.push(' ');
                 }
-                let _ = write!(out, "x{v}");
+                format_into(&mut out, format_args!("x{v}"));
             }
             out.push_str(" : ℝ), ");
         }
         if !r.requires.is_empty() {
-            let _ = write!(out, "{} → ", r.requires);
+            format_into(&mut out, format_args!("{} → ", r.requires));
         }
-        fmt_pat_lean(r.lhs, r.lhs.len() - 1, &mut out, alloc);
-        out.push_str(" = ");
-        fmt_pat_lean(r.rhs, r.rhs.len() - 1, &mut out, alloc);
+        with alloc = storage.handle() {
+            if fmt_pat_lean(r.lhs, r.lhs.len() - 1, &mut out).is_none() {
+                return invalid_pattern();
+            }
+            out.push_str(" = ");
+            if fmt_pat_lean(r.rhs, r.rhs.len() - 1, &mut out).is_none() {
+                return invalid_pattern();
+            }
+        }
         out.push_str("\n\n");
     }
 
     for d in derivs {
         out.push_str("/-- Derivative soundness for `");
         out.push_str(d.op);
-        let _ = writeln!(out, "` (arity {}). -/", d.arity);
-        let _ = writeln!(out, "def deriv_{} : Prop :=\n  {}\n", d.op, d.lean_stmt);
+        format_into(&mut out, format_args!("` (arity {}). -/\n", d.arity));
+        format_into(&mut out, format_args!("def deriv_{} : Prop :=\n  {}\n\n", d.op, d.lean_stmt));
     }
 
     out.push_str("/-- Proof witness bundle: one field per rewrite and derivative rule. -/\n");
     out.push_str("structure AllSound : Prop where\n");
     for r in rules {
-        if !r.lhs.is_empty() && !r.rhs.is_empty() {
-            let _ = writeln!(out, "  rule_{0} : rule_{0}", r.name);
-        }
+        format_into(&mut out, format_args!("  rule_{0} : rule_{0}\n", r.name));
     }
     for d in derivs {
-        let _ = writeln!(out, "  deriv_{0} : deriv_{0}", d.op);
+        format_into(&mut out, format_args!("  deriv_{0} : deriv_{0}\n", d.op));
     }
     out.push_str("\nend BlazeAlgebra.Verified\n");
     out

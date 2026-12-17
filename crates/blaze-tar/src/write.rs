@@ -1,7 +1,7 @@
 //! The deterministic tar writer: ustar headers whose every field is a function of the entry's
 //! path, kind and size. Times are 0, owners 0 with no names, modes 0o644 (0o755 for an
 //! executable or a directory), devices 0. A path that fits splits into ustar's prefix and name
-//! at its last `/` that fits; one that does not, or a link target past 100 bytes, gets a pax
+//! at its first `/` that fits; one that does not, or a link target past 100 bytes, gets a pax
 //! header of fixed name before it. So equal entries give equal bytes, on any machine.
 
 #![blaze::sans_io]
@@ -10,15 +10,15 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_own::{
-    AllocFailure, Vec,
+    Alloc, AllocFailure, Erased, Int as _, Vec, cap,
     planted::{NoPlant, Planted},
 };
 
 use crate::{
-    error::{Name, PathWhy, Why},
-    path::normalize,
+    error::{Name, PathWhy},
+    path::{normalize, syntax},
     plant::TarPlant,
-    read::BLOCK,
+    read::{BLOCK, padding},
 };
 
 /// What to write.
@@ -35,9 +35,9 @@ pub enum Make<'a> {
 pub enum WriteWhy {
     /// The path is not one the reader would take as it is.
     Path(PathWhy),
-    /// A link target that is empty or holds a NUL.
+    /// An empty or malformed link target.
     Target(PathWhy),
-    /// The entry's bytes were not the size its header gave.
+    /// The bytes differ from the declared size or exceed the reader's metadata capacity.
     Size { declared: u64, written: u64 },
     /// An entry begun before the last ended, bytes with no file open, or anything after the end.
     Order,
@@ -94,6 +94,35 @@ pub type Writer = PlantedWriter<NoPlant>;
 const OCTAL_MOST: u64 = (1 << 33) - 1;
 const PAX_NAME: &[u8] = b"././@PaxHeader";
 
+/// Reserve the whole header group before publishing any part of it.
+pub(crate) trait Output {
+    fn room(&mut self, additional: usize) -> Result<(), AllocFailure>;
+    fn extend_reserved(&mut self, bytes: &[u8]);
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        self.room(bytes.len())?;
+        self.extend_reserved(bytes);
+        Ok(())
+    }
+
+    fn pad(&mut self, size: u64);
+}
+
+impl<B: Allocator> Output for Vec<u8, B> {
+    fn room(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        self.try_reserve(additional)
+    }
+
+    fn extend_reserved(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn pad(&mut self, size: u64) {
+        // Both callers reserved a full block. Padding is at most BLOCK - 1.
+        self.resize(self.len() + usize::from(padding(size)), 0);
+    }
+}
+
 impl PlantedWriter<NoPlant> {
     #[expect(clippy::new_without_default, reason = "blaze's types have no `Default`: a value is made by name")]
     pub const fn new() -> Writer {
@@ -115,59 +144,55 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         size: u64,
         out: &mut Vec<u8, B>,
     ) -> Result<(), WriteError> {
+        let erased = Erased::new(out.allocator().clone());
+        with alloc = erased.handle() { self.begin_into(path, make, size, out) }
+    }
+
+    pub(crate) fn begin_into(
+        &mut self,
+        path: &str,
+        make: Make<'_>,
+        size: u64,
+        out: &mut impl Output,
+    ) -> Result<(), WriteError> using alloc: Alloc<'_> {
         let name = Name::of(path.as_bytes());
         let fail = |why| WriteError { name, why };
         if self.stage != Stage::Between {
             return Err(fail(WriteWhy::Order));
         }
-        check_path(path.as_bytes(), out.allocator().clone(), self.plant).map_err(|why| fail(WriteWhy::Path(why)))?;
-        let size = match make {
-            Make::File { .. } => size,
-            Make::Dir | Make::Symlink { .. } => 0,
-        };
+        let mut full = cap::Vec::new();
+        normalize(path.as_bytes(), u32::MAX, &mut full, self.plant, WriteWhy::Path, WriteWhy::Alloc).map_err(fail)?;
+        if full.is_empty() {
+            return Err(fail(WriteWhy::Path(PathWhy::Empty)));
+        }
+        if full.as_slice() != path.as_bytes() {
+            return Err(fail(WriteWhy::Path(PathWhy::NotNormal)));
+        }
+        if size != 0 && !matches!(make, Make::File { .. }) {
+            return Err(fail(WriteWhy::Size { declared: 0, written: size }));
+        }
         let target = match make {
             Make::Symlink { target } => {
                 if target.is_empty() {
                     return Err(fail(WriteWhy::Target(PathWhy::Empty)));
                 }
-                if target.as_bytes().contains(&0) {
-                    return Err(fail(WriteWhy::Target(PathWhy::Nul)));
-                }
+                syntax(target.as_bytes()).map_err(|why| fail(WriteWhy::Target(why)))?;
                 target.as_bytes()
             }
-            _ => b"",
+            Make::File { .. } | Make::Dir => b"",
         };
         // The name as written: a directory's ends in `/`.
-        let mut full = Vec::new_in(out.allocator().clone());
-        full.try_reserve(path.len() + 1).map_err(|e| fail(WriteWhy::Alloc(e)))?;
-        full.extend_from_slice(path.as_bytes());
         if make == Make::Dir {
-            full.push(b'/');
+            full.try_push(b'/').map_err(|e| fail(WriteWhy::Alloc(e.why)))?;
         }
         let split = split(&full);
         let long_link = target.len() > 100;
         let big = size > OCTAL_MOST;
-        let alloc = |e| fail(WriteWhy::Alloc(e));
-        if split.is_none() || long_link || big {
-            let mut records = Vec::new_in(out.allocator().clone());
-            if split.is_none() {
-                pax_record(b"path", &full, &mut records).map_err(alloc)?;
-            }
-            if long_link {
-                pax_record(b"linkpath", target, &mut records).map_err(alloc)?;
-            }
-            if big {
-                let mut digits = [0u8; 20];
-                let text = decimal(size, &mut digits);
-                pax_record(b"size", text, &mut records).map_err(alloc)?;
-            }
-            let pax = header(b"", PAX_NAME, b'x', 0o644, records.len() as u64, b"");
-            out.try_reserve(2 * BLOCK + records.len()).map_err(alloc)?;
-            out.extend_from_slice(&pax);
-            out.extend_from_slice(&records);
-            pad(records.len() as u64, out);
-        }
-        let (prefix, name_part) = split.unwrap_or((&[], truncate(&full, 100)));
+        let allocation_error = |e| fail(WriteWhy::Alloc(e));
+        // PAX supplies the complete names. A byte prefix might cut a UTF-8 scalar
+        // or turn a component like `..file` into a parent step in the base header.
+        let (prefix, name_part) = split.unwrap_or((&[], b"PaxEntry"));
+        let link: &[u8] = if long_link { b"." } else { target };
         let (kind, mode) = match make {
             Make::File { exec: false } => (b'0', 0o644),
             Make::File { exec: true } => (b'0', 0o755),
@@ -178,47 +203,92 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             true => size - 1,
             false => size,
         };
-        let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), truncate(target, 100));
-        out.try_reserve(BLOCK).map_err(alloc)?;
-        out.extend_from_slice(&block);
+        let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), link).map_err(fail)?;
+        if split.is_none() || long_link || big {
+            let mut records = cap::Vec::new();
+            if split.is_none() {
+                pax_record(b"path", &full, &mut records).map_err(fail)?;
+            }
+            if long_link {
+                pax_record(b"linkpath", target, &mut records).map_err(fail)?;
+            }
+            if big {
+                let mut digits = [0u8; 20];
+                let text = decimal(size, &mut digits);
+                pax_record(b"size", text, &mut records).map_err(fail)?;
+            }
+            let records_len = records.len().widen_to::<u64>();
+            let pax = header(b"", PAX_NAME, b'x', 0o644, records_len, b"").map_err(fail)?;
+            // Reserve through the entry header before publishing a pax override.
+            let reserve = (3 * BLOCK).checked_add(records.len()).ok_or_else(|| {
+                fail(WriteWhy::Alloc(AllocFailure::CapacityOverflow {
+                    what: "tar pax header",
+                    len: 3 * BLOCK,
+                    additional: records.len(),
+                }))
+            })?;
+            out.room(reserve).map_err(allocation_error)?;
+            out.extend_reserved(&pax);
+            out.extend_reserved(&records);
+            out.pad(records_len);
+        } else {
+            out.room(BLOCK).map_err(allocation_error)?;
+        }
+        out.extend_reserved(&block);
         self.stage = Stage::Open { name, size, written: 0 };
         Ok(())
     }
 
     /// The next bytes of the open file.
     pub fn data<B: Allocator>(&mut self, bytes: &[u8], out: &mut Vec<u8, B>) -> Result<(), WriteError> {
+        self.data_into(bytes, out)
+    }
+
+    pub(crate) fn data_into(&mut self, bytes: &[u8], out: &mut impl Output) -> Result<(), WriteError> {
         let Stage::Open { name, size, written } = &mut self.stage else {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         };
-        let now = *written + bytes.len() as u64;
+        let len = bytes.len().widen_to::<u64>();
+        let now = written.checked_add(len).ok_or(WriteError {
+            name: *name,
+            why: WriteWhy::Size { declared: *size, written: u64::MAX },
+        })?;
         if now > *size {
             return Err(WriteError { name: *name, why: WriteWhy::Size { declared: *size, written: now } });
         }
-        out.try_extend_from_slice(bytes).map_err(|e| WriteError { name: *name, why: WriteWhy::Alloc(e) })?;
+        out.append(bytes).map_err(|e| WriteError { name: *name, why: WriteWhy::Alloc(e) })?;
         *written = now;
         Ok(())
     }
 
     /// The open entry ended: its bytes padded to a block.
     pub fn end<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), WriteError> {
+        self.end_into(out)
+    }
+
+    pub(crate) fn end_into(&mut self, out: &mut impl Output) -> Result<(), WriteError> {
         let Stage::Open { name, size, written } = self.stage else {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         };
-        self.stage = Stage::Between;
         if written != size {
             return Err(WriteError { name, why: WriteWhy::Size { declared: size, written } });
         }
-        out.try_reserve(BLOCK).map_err(|e| WriteError { name, why: WriteWhy::Alloc(e) })?;
-        pad(size, out);
+        out.room(BLOCK).map_err(|e| WriteError { name, why: WriteWhy::Alloc(e) })?;
+        out.pad(size);
+        self.stage = Stage::Between;
         Ok(())
     }
 
     /// The archive's end: two zero blocks.
     pub fn finish<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), WriteError> {
+        self.finish_into(out)
+    }
+
+    pub(crate) fn finish_into(&mut self, out: &mut impl Output) -> Result<(), WriteError> {
         if self.stage != Stage::Between {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         }
-        out.try_extend_from_slice(&[0; 2 * BLOCK]).map_err(|e| WriteError { name: Name::NONE, why: WriteWhy::Alloc(e) })?;
+        out.append(&[0; 2 * BLOCK]).map_err(|e| WriteError { name: Name::NONE, why: WriteWhy::Alloc(e) })?;
         self.stage = Stage::Finished;
         Ok(())
     }
@@ -231,25 +301,23 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         bytes: &[u8],
         out: &mut Vec<u8, B>,
     ) -> Result<(), WriteError> {
-        self.begin(path, make, bytes.len() as u64, out)?;
-        if matches!(make, Make::File { .. }) {
-            self.data(bytes, out)?;
-        }
-        self.end(out)
+        let erased = Erased::new(out.allocator().clone());
+        with alloc = erased.handle() { self.entry_into(path, make, bytes, out) }
     }
-}
 
-/// A path the reader takes as it is: normal form, and nothing it refuses.
-fn check_path<B: Allocator>(path: &[u8], alloc: B, plant: impl Planted<TarPlant>) -> Result<(), PathWhy> {
-    let mut normal = Vec::new_in(alloc);
-    match normalize(path, u32::MAX, &mut normal, plant) {
-        Ok(()) if normal.is_empty() => Err(PathWhy::Empty),
-        Ok(()) if normal[..] != *path => Err(PathWhy::NotNormal),
-        Ok(()) => Ok(()),
-        Err(Why::Path(why)) => Err(why),
-        // `normalize` refuses only paths, and memory, which a short path's copy is not worth
-        // a variant for: the copy is the writer's own check.
-        Err(_) => Err(PathWhy::TooLong { len: path.len() as u32, most: u32::MAX }),
+    pub(crate) fn entry_into(
+        &mut self,
+        path: &str,
+        make: Make<'_>,
+        bytes: &[u8],
+        out: &mut impl Output,
+    ) -> Result<(), WriteError> using alloc: Alloc<'_> {
+        let size = bytes.len().widen_to::<u64>();
+        self.begin_into(path, make, size, out)?;
+        if matches!(make, Make::File { .. }) {
+            self.data_into(bytes, out)?;
+        }
+        self.end_into(out)
     }
 }
 
@@ -263,84 +331,101 @@ fn split(full: &[u8]) -> Option<(&[u8], &[u8])> {
     // trailing `/` stays with its name.
     let body = full.strip_suffix(b"/").unwrap_or(full);
     for (i, &b) in body.iter().enumerate() {
-        if b == b'/' && full.len() - i - 1 <= 100 {
-            return match i <= 155 && i > 0 {
-                true => Some((&full[..i], &full[i + 1..])),
-                false => None,
-            };
+        if b == b'/' {
+            let name = full.get(i..)?.strip_prefix(b"/")?;
+            if name.len() <= 100 {
+                return match i <= 155 && i > 0 {
+                    true => Some((full.get(..i)?, name)),
+                    false => None,
+                };
+            }
         }
     }
     None
 }
 
-fn truncate(bytes: &[u8], most: usize) -> &[u8] {
-    &bytes[..bytes.len().min(most)]
-}
-
 /// One ustar header block.
-fn header(prefix: &[u8], name: &[u8], kind: u8, mode: u32, size: u64, link: &[u8]) -> [u8; BLOCK] {
+fn header(prefix: &[u8], name: &[u8], kind: u8, mode: u32, size: u64, link: &[u8]) -> Result<[u8; BLOCK], WriteWhy> {
+    fn put(field: &mut [u8], bytes: &[u8]) -> Result<(), PathWhy> {
+        let most = u32::try_from(field.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        field.get_mut(..bytes.len()).ok_or(PathWhy::TooLong { len, most })?.copy_from_slice(bytes);
+        Ok(())
+    }
     let mut h = [0u8; BLOCK];
-    h[..name.len()].copy_from_slice(name);
-    octal(&mut h[100..108], u64::from(mode));
-    octal(&mut h[108..116], 0);
-    octal(&mut h[116..124], 0);
-    octal(&mut h[124..136], size);
-    octal(&mut h[136..148], 0);
-    h[156] = kind;
-    h[157..157 + link.len()].copy_from_slice(link);
-    h[257..263].copy_from_slice(b"ustar\0");
-    h[263..265].copy_from_slice(b"00");
-    octal(&mut h[329..337], 0);
-    octal(&mut h[337..345], 0);
-    h[345..345 + prefix.len()].copy_from_slice(prefix);
-    h[148..156].fill(b' ');
+    let short = WriteWhy::Size { declared: 512, written: BLOCK.widen_to::<u64>() };
+    put(h.get_mut(..100).ok_or(short)?, name).map_err(WriteWhy::Path)?;
+    octal(h.get_mut(100..108).ok_or(short)?, u64::from(mode));
+    octal(h.get_mut(108..116).ok_or(short)?, 0);
+    octal(h.get_mut(116..124).ok_or(short)?, 0);
+    octal(h.get_mut(124..136).ok_or(short)?, size);
+    octal(h.get_mut(136..148).ok_or(short)?, 0);
+    *h.get_mut(156).ok_or(short)? = kind;
+    put(h.get_mut(157..257).ok_or(short)?, link).map_err(WriteWhy::Target)?;
+    h.get_mut(257..263).ok_or(short)?.copy_from_slice(b"ustar\0");
+    h.get_mut(263..265).ok_or(short)?.copy_from_slice(b"00");
+    octal(h.get_mut(329..337).ok_or(short)?, 0);
+    octal(h.get_mut(337..345).ok_or(short)?, 0);
+    put(h.get_mut(345..500).ok_or(short)?, prefix).map_err(WriteWhy::Path)?;
+    h.get_mut(148..156).ok_or(short)?.fill(b' ');
     let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
-    octal(&mut h[148..155], sum);
-    h
+    octal(h.get_mut(148..155).ok_or(short)?, sum);
+    Ok(h)
 }
 
 /// `value` as zero-padded octal digits filling `field` but its last byte, which is NUL.
 fn octal(field: &mut [u8], mut value: u64) {
-    let digits = field.len() - 1;
-    for i in (0..digits).rev() {
-        field[i] = b'0' + (value & 7) as u8;
+    let mut bytes = field.iter_mut().rev();
+    if let Some(nul) = bytes.next() {
+        *nul = 0;
+    }
+    for byte in bytes {
+        let [digit, ..] = value.to_le_bytes();
+        *byte = b'0' + (digit & 7);
         value >>= 3;
     }
-    field[digits] = 0;
 }
 
 fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
-    let mut at = buf.len();
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (value % 10) as u8;
+    let mut digits = 0;
+    for byte in buf.iter_mut().rev() {
+        let [digit, ..] = (value % 10).to_le_bytes();
+        *byte = b'0' + digit;
+        digits += 1;
         value /= 10;
         if value == 0 {
-            return &buf[at..];
+            break;
         }
     }
+    buf.get(buf.len() - digits..).unwrap_or(buf)
 }
 
 /// A pax record `<len> <key>=<value>\n`, whose length counts its own digits.
-fn pax_record<B: Allocator>(key: &[u8], value: &[u8], out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
-    let rest = 1 + key.len() + 1 + value.len() + 1;
-    let mut len = rest + 1;
+fn pax_record(key: &[u8], value: &[u8], out: &mut cap::Vec<u8>) -> Result<(), WriteWhy> using alloc: Alloc<'_> {
+    let limit = u64::from(u32::MAX);
+    let over = |written| WriteWhy::Size { declared: limit, written };
+    let rest = 3u64
+        .checked_add(key.len().widen_to::<u64>())
+        .and_then(|n| n.checked_add(value.len().widen_to::<u64>()))
+        .ok_or_else(|| over(u64::MAX))?;
+    let mut len_u64 = rest.checked_add(1).ok_or_else(|| over(u64::MAX))?;
     let mut digits = [0u8; 20];
-    while decimal(len as u64, &mut digits).len() + rest != len {
-        len += 1;
+    while decimal(len_u64, &mut digits).len().widen_to::<u64>().checked_add(rest) != Some(len_u64) {
+        len_u64 = len_u64.checked_add(1).ok_or_else(|| over(u64::MAX))?;
     }
-    out.try_reserve(len)?;
-    out.extend_from_slice(decimal(len as u64, &mut digits));
+    // Limits::most_meta is u32. Enforcing the combined limit also proves the
+    // 11-octal-digit size in the metadata header cannot truncate.
+    let written = out.len().widen_to::<u64>().checked_add(len_u64).ok_or_else(|| over(u64::MAX))?;
+    if written > limit {
+        return Err(over(written));
+    }
+    let len = usize::try_from(len_u64).map_err(|_| over(written))?;
+    out.try_reserve(len).map_err(WriteWhy::Alloc)?;
+    out.extend_from_slice(decimal(len_u64, &mut digits));
     out.push(b' ');
     out.extend_from_slice(key);
     out.push(b'=');
     out.extend_from_slice(value);
     out.push(b'\n');
     Ok(())
-}
-
-/// Zeros to the end of the block `size` bytes of data end in.
-fn pad<B: Allocator>(size: u64, out: &mut Vec<u8, B>) {
-    let pad = ((BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64) as usize;
-    out.extend_from_slice(&[0; BLOCK][..pad]);
 }

@@ -4,8 +4,8 @@
 //!
 //! The solver records only its CHOICE per framed goal (the candidate its merge kept); this
 //! module rebuilds each row from that choice with the checker's own rule function
-//! ([`Checker::expect`]): the impl's arguments by matching its header against the goal, and
-//! the row's nested goals as `expect` computes them. So a row's nested steps are what the
+//! ([`Checker::apply_rule`]): the impl's arguments by matching its header against the goal, and
+//! the row's nested goals as `apply_rule` computes them. So a row's nested steps are what the
 //! check compares, by construction, and every row is checked once as it is built (a solver
 //! choice the certificate cannot express is a typed [`NotCertifiable`], never a row that fails
 //! later). The rules and what each becomes:
@@ -13,14 +13,15 @@
 //! | solver rule | certificate |
 //! |---|---|
 //! | trait `Impl` | `Impl` |
-//! | trait `Env(i)` | `Env` (a `MetaSized` goal by a `Sized` clause: refused by `expect`) |
+//! | trait `Env(i)` | `Env` (a `MetaSized` goal by a `Sized` clause: refused by `apply_rule`) |
 //! | builtin `Sizedness`, `CopyClone` | `Builtin` Sized / MetaSized / CopyClone |
-//! | builtin `Certain(Yes)` | `Builtin` Error, PointeeSized, Tuple, FnPtr, AnyType by lang; else unsupported |
+//! | builtin `Certain(Yes)` | `Builtin` Error for the error type, childless `Auto` for pointer Unpin, or `Builtin` PointeeSized, Tuple, FnPtr, AnyType by lang |
 //! | structural `Auto` | `Auto` |
-//! | builtin `Object` | `Object` (the auto bound, or the principal itself; a supertrait: unsupported) |
+//! | builtin `Object` | `Object` (the auto bound, or the principal for itself and its supertraits) |
 //! | alias `Bound` (self bounds) on a trait goal | `AliasBound` |
 //! | alias `Impl` on a projection's `NormalizesTo` | `Normalize` |
-//! | everything else (FnTrait, AsyncFnTrait, TraitAlias, Unsize*, WellFormed, alias Env, Object, Rigid, builtin normalizations, coherence) | [`NotCertifiable::Unsupported`] |
+//! | alias `Object(i)` on a projection's `NormalizesTo` | `Object` (the selected projection binding) |
+//! | everything else (FnTrait, AsyncFnTrait, TraitAlias, Unsize*, WellFormed, alias Env, Rigid, builtin normalizations, coherence) | [`NotCertifiable::Unsupported`] |
 //!
 //! Cycles: a nested goal already open on the walk is a back-edge row closed with its ancestor
 //! (`Builder::close_cycle`). The emitter never decides a cycle is allowed: the checker refuses
@@ -34,8 +35,8 @@
 
 use blaze_int::len32;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, LinearGuard, Vec};
-use blaze_solve::assembly::{Clause, EnvId, Goal, Rule, Source};
+use blaze_own::{Alloc, LinearGuard};
+use blaze_solve::assembly::{BuiltinSource, Clause, EnvId, Goal, Rule, Source};
 use blaze_solve::error::{SolveError, Stop};
 use blaze_solve::eval::Solver;
 use blaze_solve::facts::{Ask, Facts};
@@ -70,7 +71,28 @@ pub enum NotCertifiable {
     Build(BuildError),
     Stop(Stop),
     TooMany { rows: usize },
+    RowOverflow(blaze_int::Narrowed),
     TooDeep { depth: usize },
+}
+
+impl core::fmt::Display for NotCertifiable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "blaze-cert: cannot certify goal: {self:?}")
+    }
+}
+
+impl core::error::Error for NotCertifiable {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::RowOverflow(cause) => Some(cause),
+            Self::Refused(cause) => Some(cause),
+            Self::Build(cause) => Some(cause),
+            Self::Stop(Stop::Error(cause)) => Some(cause),
+            Self::Unsupported { .. } | Self::Goal { .. } | Self::Inference { .. }
+            | Self::NoChoice { .. } | Self::Unconstrained { .. } | Self::Stop(Stop::Need(_))
+            | Self::TooMany { .. } | Self::TooDeep { .. } => None,
+        }
+    }
 }
 
 impl NotCertifiable {
@@ -87,7 +109,7 @@ impl NotCertifiable {
             NotCertifiable::Refused(_) => 5,
             NotCertifiable::Build(_) => 6,
             NotCertifiable::Stop(_) => 7,
-            NotCertifiable::TooMany { .. } => 8,
+            NotCertifiable::TooMany { .. } | NotCertifiable::RowOverflow(_) => 8,
             NotCertifiable::TooDeep { .. } => 9,
         }
     }
@@ -166,8 +188,6 @@ pub struct Emitter<'a> {
     /// Back-edges waiting for their ancestor's row: (back-edge, the ancestor's frame index).
     backs: Guarded<'a, CapVec<(StepId, usize)>>,
     list: Guarded<'a, CapVec<Ty>>,
-    // The solver's Tys::unify writes deferred pairs into this buffer.
-    deferred: Vec<(Ty, Ty), Alloc<'a>>,
     count: Count,
 }
 
@@ -186,7 +206,6 @@ impl<'a> Emitter<'a> {
             memo: guard(CapVec::new(), alloc),
             backs: guard(CapVec::new(), alloc),
             list: guard(CapVec::new(), alloc),
-            deferred: Vec::new_in(alloc),
             count: Count::default(),
         }
     }
@@ -216,12 +235,16 @@ impl<'a> Emitter<'a> {
         };
         match &r {
             Ok(()) => {
-                self.count.goals += 1;
+                self.count.goals = self.count.goals.saturating_add(1);
                 for (c, s) in self.count.steps.iter_mut().zip(steps) {
-                    *c += s;
+                    *c = c.saturating_add(s);
                 }
             }
-            Err(e) => self.count.not_certifiable[e.reason()] += 1,
+            Err(e) => {
+                if let Some(count) = self.count.not_certifiable.get_mut(e.reason()) {
+                    *count = count.saturating_add(1);
+                }
+            }
         }
         r
     }
@@ -237,49 +260,50 @@ impl<'a> Emitter<'a> {
         out: &mut CapVec<u8>,
         steps: &mut [u64; 8],
     ) -> Result<(), NotCertifiable> using alloc: Alloc<'_> {
-        self.frames.0.clear();
-        self.args.0.clear();
-        self.kids.0.clear();
-        self.ids.0.clear();
-        self.memo.0.clear();
-        self.backs.0.clear();
+        self.frames.get_mut().clear();
+        self.args.get_mut().clear();
+        self.kids.get_mut().clear();
+        self.ids.get_mut().clear();
+        self.memo.get_mut().clear();
+        self.backs.get_mut().clear();
         self.reads.clear();
-        self.env.0.clear();
+        self.env.get_mut().clear();
         with alloc = self.alloc {
-            self.env.0.extend_from_slice(solver.env_clauses(env));
+            self.env.get_mut().extend_from_slice(solver.env_clauses(env));
         }
         let ask = Ask::new(facts);
         let root = self.resolved(tys, root)?;
         let mut b = Builder::new_in(self.alloc);
         self.open(solver, tys, &ask, mode, env, root, b.rows())?;
-        while let Some(top) = self.frames.0.last().copied() {
+        while let Some(mut top) = self.frames.get_mut().pop() {
+            let missing = NotCertifiable::NoChoice { goal: top.goal };
             if top.next < top.kids_hi {
-                let g = self.kids.0[top.next];
-                if let Some(f) = self.frames.0.last_mut() {
-                    f.next += 1;
-                }
-                if let Ok(i) = self.memo.0.binary_search_by(|(p, _)| p.cmp(&g)) {
+                let &g = self.kids.as_slice().get(top.next).ok_or(missing)?;
+                top.next += 1;
+                // Keep the ancestor visible while checking for a back-edge.
+                with alloc = self.alloc { self.frames.get_mut().push(top) };
+                if let Ok(i) = self.memo.as_slice().binary_search_by(|(p, _)| p.cmp(&g)) {
+                    let &(_, id) = self.memo.as_slice().get(i).ok_or(missing)?;
                     with alloc = self.alloc {
-                        self.ids.0.push(self.memo.0[i].1);
+                        self.ids.get_mut().push(id);
                     }
-                } else if let Some(j) = self.frames.0.iter().position(|f| f.goal == g) {
+                } else if let Some(j) = self.frames.iter().position(|f| f.goal == g) {
                     let s = b.back_edge(&*tys, g).map_err(NotCertifiable::Build)?;
                     steps[7] += 1;
                     with alloc = self.alloc {
-                        self.backs.0.push((s, j));
-                        self.ids.0.push(s);
+                        self.backs.get_mut().push((s, j));
+                        self.ids.get_mut().push(s);
                     }
                 } else {
-                    if self.frames.0.len() >= MAX_EMIT_DEPTH {
-                        return Err(NotCertifiable::TooDeep { depth: self.frames.0.len() });
+                    if self.frames.len() >= MAX_EMIT_DEPTH {
+                        return Err(NotCertifiable::TooDeep { depth: self.frames.len() });
                     }
                     self.open(solver, tys, &ask, mode, env, g, b.rows())?;
                 }
                 continue;
             }
             // Every nested step is written: this row.
-            let top = self.frames.0.pop().expect("the current emission frame is still on the stack");
-            let args = &self.args.0[top.args_lo..top.args_hi];
+            let args = self.args.as_slice().get(top.args_lo..top.args_hi).ok_or(missing)?;
             let by = match top.rule {
                 RowRule::Impl(impl_) => By::Impl { impl_, args },
                 RowRule::Normalize(impl_) => By::Normalize { impl_, args },
@@ -289,28 +313,29 @@ impl<'a> Emitter<'a> {
                 RowRule::Object(bound) => By::Object { bound },
                 RowRule::AliasBound(bound) => By::AliasBound { bound },
             };
-            let s = b.push(&*tys, top.goal, by, &self.ids.0[top.ids_lo..]).map_err(NotCertifiable::Build)?;
-            steps[tag(top.rule)] += 1;
+            let ids = self.ids.as_slice().get(top.ids_lo..).ok_or(missing)?;
+            let s = b.push(&*tys, top.goal, by, ids).map_err(NotCertifiable::Build)?;
+            *steps.get_mut(tag(top.rule)).ok_or(missing)? += 1;
             if b.rows() > MAX_EMIT_ROWS {
                 return Err(NotCertifiable::TooMany { rows: b.rows() });
             }
-            self.ids.0.truncate(top.ids_lo);
-            self.args.0.truncate(top.args_lo);
-            self.kids.0.truncate(top.kids_lo);
-            let depth = self.frames.0.len();
+            self.ids.get_mut().truncate(top.ids_lo);
+            self.args.get_mut().truncate(top.args_lo);
+            self.kids.get_mut().truncate(top.kids_lo);
+            let depth = self.frames.len();
             let mut i = 0;
-            while i < self.backs.0.len() {
-                if self.backs.0[i].1 == depth {
-                    b.close_cycle(self.backs.0[i].0, s).map_err(NotCertifiable::Build)?;
-                    self.backs.0.remove_swap(i);
+            while let Some(&(back, ancestor)) = self.backs.as_slice().get(i) {
+                if ancestor == depth {
+                    b.close_cycle(back, s).map_err(NotCertifiable::Build)?;
+                    self.backs.get_mut().remove_swap(i);
                 } else {
                     i += 1;
                 }
             }
-            if let Err(at) = self.memo.0.binary_search_by(|(p, _)| p.cmp(&top.goal)) {
+            if let Err(at) = self.memo.as_slice().binary_search_by(|(p, _)| p.cmp(&top.goal)) {
                 with alloc = self.alloc {
-                    self.memo.0.insert_shift(at, (top.goal, s));
-                    self.ids.0.push(s);
+                    self.memo.get_mut().insert_shift(at, (top.goal, s));
+                    self.ids.get_mut().push(s);
                 }
             }
         }
@@ -321,15 +346,15 @@ impl<'a> Emitter<'a> {
     fn resolved<T: Tys>(&mut self, tys: &mut T, goal: Pred) -> Result<Pred, NotCertifiable> {
         let (p, terms) = match goal {
             Pred::Trait { trait_, args, polarity } => {
-                self.list.0.clear();
+                self.list.get_mut().clear();
                 for i in 0..args.len {
                     let t = tys.list_get(args, i);
                     let t = fold::resolve(tys, &mut self.scratch, t).map_err(se)?;
                     with alloc = self.alloc {
-                        self.list.0.push(t);
+                        self.list.get_mut().push(t);
                     }
                 }
-                let args = tys.mk_list(&self.list.0).map_err(se)?;
+                let args = tys.mk_list(self.list.as_slice()).map_err(se)?;
                 (Pred::Trait { trait_, args, polarity }, args)
             }
             Pred::Projection { alias, term } => {
@@ -365,9 +390,9 @@ impl<'a> Emitter<'a> {
         goal: Pred,
         row: usize,
     ) -> Result<(), NotCertifiable> {
-        let step = StepId(len32(row).map_err(|_| NotCertifiable::TooMany { rows: row })?);
+        let step = StepId(len32(row).map_err(NotCertifiable::RowOverflow)?);
         let rule = self.rule_of(solver, tys, ask, mode, env, goal)?;
-        let args_lo = self.args.0.len();
+        let args_lo = self.args.len();
         match rule {
             RowRule::Impl(d) => {
                 let Pred::Trait { args, .. } = goal else { return Err(NotCertifiable::Goal { goal }) };
@@ -382,17 +407,18 @@ impl<'a> Emitter<'a> {
             }
             RowRule::Env(_) | RowRule::Builtin(_) | RowRule::Auto | RowRule::Object(_) | RowRule::AliasBound(_) => {}
         }
-        let args_hi = self.args.0.len();
-        self.checker.set_terms(&self.args.0[args_lo..args_hi]);
+        let args_hi = self.args.len();
+        let args = self.args.as_slice().get(args_lo..args_hi).ok_or(NotCertifiable::NoChoice { goal })?;
+        self.checker.set_terms(args);
         let mut cost = Cost::default();
-        self.checker.expect(tys, ask, &mut self.reads, &self.env.0, step, goal, rule, &mut cost).map_err(NotCertifiable::Refused)?;
-        let kids_lo = self.kids.0.len();
+        self.checker.apply_rule(tys, ask, &mut self.reads, self.env.as_slice(), step, goal, rule, &mut cost).map_err(NotCertifiable::Refused)?;
+        let kids_lo = self.kids.len();
         with alloc = self.alloc {
-            self.kids.0.extend_from_slice(self.checker.expected());
+            self.kids.get_mut().extend_from_slice(self.checker.expected());
         }
-        let o = Open { goal, rule, args_lo, args_hi, kids_lo, kids_hi: self.kids.0.len(), next: kids_lo, ids_lo: self.ids.0.len() };
+        let o = Open { goal, rule, args_lo, args_hi, kids_lo, kids_hi: self.kids.len(), next: kids_lo, ids_lo: self.ids.len() };
         with alloc = self.alloc {
-            self.frames.0.push(o);
+            self.frames.get_mut().push(o);
         }
         Ok(())
     }
@@ -412,16 +438,17 @@ impl<'a> Emitter<'a> {
         let h = ask.impl_header(&mut self.reads, impl_).map_err(NotCertifiable::Stop)?;
         let vars = coherence::fresh_for(tys, &mut self.scratch, &h, self.alloc).map_err(se)?;
         let header = with alloc = self.alloc {
-            import_list(tys, &mut self.scratch, h.portable, h.args, &vars, &mut self.list.0)
+            import_list(tys, &mut self.scratch, h.portable, h.args, &vars, self.list.get_mut())
         }.map_err(se)?;
         let mismatch = NotCertifiable::Refused(CheckError::HeaderMismatch { step, impl_ });
         if header.len > want.len {
             return Err(mismatch);
         }
+        // Tys::unify requires its concrete output type even though Structural never defers.
+        let mut deferred = blaze_own::Vec::new_in(self.alloc);
         for i in 0..header.len {
             let (x, y) = (tys.list_get(header, i), tys.list_get(want, i));
-            self.deferred.clear();
-            if !tys.unify(x, y, Relate::Structural, &mut self.deferred).map_err(se)? {
+            if !tys.unify(x, y, Relate::Structural, &mut deferred).map_err(se)? {
                 return Err(mismatch);
             }
         }
@@ -431,7 +458,7 @@ impl<'a> Emitter<'a> {
                 return Err(NotCertifiable::Unconstrained { goal, impl_ });
             }
             with alloc = self.alloc {
-                self.args.0.push(t);
+                self.args.get_mut().push(t);
             }
         }
         Ok(())
@@ -463,14 +490,28 @@ impl<'a> Emitter<'a> {
                     }
                     Rule::Builtin(builtin::Rule::CopyClone) => RowRule::Builtin(Builtin::CopyClone),
                     Rule::Structural(structural::Rule::Auto) => RowRule::Auto,
-                    Rule::Builtin(builtin::Rule::Object) => RowRule::Object(object_bound(&*tys, trait_, args).ok_or(un)?),
+                    Rule::Builtin(builtin::Rule::Object) => {
+                        // assemble_object records principal and elaborated supertrait
+                        // candidates as Object. Only explicit auto bounds use Misc.
+                        if c.source == Source::Builtin(BuiltinSource::Object) {
+                            RowRule::Object(0)
+                        } else {
+                            if c.source != Source::Builtin(BuiltinSource::Misc) || args.len == 0 {
+                                return Err(un);
+                            }
+                            let self_ty = tys.shallow_resolve(tys.list_get(args, 0));
+                            let TyKind::Dynamic(preds, _) = tys.kind(self_ty) else { return Err(un) };
+                            let bound = (0..preds.len).find(|&i| tys.kind(tys.list_get(preds, i)) == TyKind::ExAuto(trait_));
+                            RowRule::Object(bound.ok_or(un)?)
+                        }
+                    }
                     Rule::Alias(alias::Rule::Bound { .. }) => {
                         let Source::AliasBound { self_bounds: true } = c.source else { return Err(un) };
                         RowRule::AliasBound(c.n)
                     }
                     Rule::Certain(Certainty::Yes) => {
                         let Source::Builtin(_) = c.source else { return Err(un) };
-                        RowRule::Builtin(self.certain_rule(&*tys, ask, trait_, args)?.ok_or(un)?)
+                        self.certain_rule(&*tys, ask, trait_, args)?.ok_or(un)?
                     }
                     Rule::Certain(Certainty::Ambiguous | Certainty::Overflow | Certainty::OverflowLimit)
                     | Rule::Structural(structural::Rule::WellFormed)
@@ -495,6 +536,9 @@ impl<'a> Emitter<'a> {
                 let q = Goal { env, pred: Pred::NormalizesTo { alias, term: v }, bound: 0 };
                 let c = solver.choice(&*tys, mode, q).map_err(NotCertifiable::Stop)?;
                 let c = c.ok_or(NotCertifiable::NoChoice { goal })?;
+                if let (Source::Builtin(BuiltinSource::Object), Rule::Alias(alias::Rule::Object(i))) = (c.source, c.rule) {
+                    return Ok(RowRule::Object(i));
+                }
                 let (Source::Impl(d), Rule::Alias(alias::Rule::Impl)) = (c.source, c.rule) else {
                     return Err(NotCertifiable::Unsupported { rule: c.rule, goal });
                 };
@@ -509,19 +553,23 @@ impl<'a> Emitter<'a> {
 
     /// A builtin candidate that holds with no step (`certain`): which certificate rule, by the
     /// self type and the trait's lang item.
-    fn certain_rule<T: Tys, F: Facts>(&mut self, tys: &T, ask: &Ask<'_, F>, trait_: Def, args: List) -> Result<Option<Builtin>, NotCertifiable> {
+    fn certain_rule<T: Tys, F: Facts>(&mut self, tys: &T, ask: &Ask<'_, F>, trait_: Def, args: List) -> Result<Option<RowRule>, NotCertifiable> {
         if args.len == 0 {
             return Ok(None);
         }
-        if matches!(tys.kind(tys.shallow_resolve(tys.list_get(args, 0))), TyKind::Error) {
-            return Ok(Some(Builtin::Error));
+        let k = tys.kind(tys.shallow_resolve(tys.list_get(args, 0)));
+        if matches!(k, TyKind::Error) {
+            return Ok(Some(RowRule::Builtin(Builtin::Error)));
         }
         let td = ask.trait_def(&mut self.reads, trait_).map_err(NotCertifiable::Stop)?;
-        Ok(match td.lang {
-            Some(Lang::PointeeSized) => Some(Builtin::PointeeSized),
-            Some(Lang::Tuple) => Some(Builtin::Tuple),
-            Some(Lang::FnPtrTrait) => Some(Builtin::FnPtr),
-            Some(Lang::Pointee | Lang::DiscriminantKind | Lang::Destruct) => Some(Builtin::AnyType),
+        if args.len == 1 && crate::check::unconditional_unpin(k, td.lang) {
+            return Ok(Some(RowRule::Auto));
+        }
+        let builtin = match td.lang {
+            Some(Lang::PointeeSized) => Builtin::PointeeSized,
+            Some(Lang::Tuple) => Builtin::Tuple,
+            Some(Lang::FnPtrTrait) => Builtin::FnPtr,
+            Some(Lang::Pointee | Lang::DiscriminantKind | Lang::Destruct) => Builtin::AnyType,
             None | Some(
                 Lang::Sized | Lang::MetaSized | Lang::Copy | Lang::Clone | Lang::Send | Lang::Sync | Lang::Unpin
                 | Lang::Fn | Lang::FnMut | Lang::FnOnce | Lang::FnOnceOutput | Lang::Metadata | Lang::DynMetadata
@@ -530,34 +578,8 @@ impl<'a> Emitter<'a> {
                 | Lang::AsyncFn | Lang::AsyncFnMut | Lang::AsyncFnOnce | Lang::AsyncFnOnceOutput
                 | Lang::CallOnceFuture | Lang::CallRefFuture | Lang::From | Lang::Enum | Lang::UnitEnum
                 | Lang::TryAsDyn | Lang::PartialEq | Lang::Eq | Lang::Hash | Lang::Debug,
-            ) => None,
-        })
+            ) => return Ok(None),
+        };
+        Ok(Some(RowRule::Builtin(builtin)))
     }
-}
-
-/// The index of the `dyn` self type's bound the object candidate used: `+ Trait` for the goal's
-/// trait, or the principal (index 0) when it is the goal's trait itself. A supertrait of the
-/// principal has no certificate step.
-fn object_bound<T: Tys>(tys: &T, trait_: Def, args: List) -> Option<u32> {
-    if args.len == 0 {
-        return None;
-    }
-    let TyKind::Dynamic(preds, _) = tys.kind(tys.shallow_resolve(tys.list_get(args, 0))) else { return None };
-    for i in 0..preds.len {
-        match tys.kind(tys.list_get(preds, i)) {
-            TyKind::ExAuto(d) if d == trait_ => return Some(i),
-            TyKind::ExTrait(d, _) if d == trait_ && i == 0 => return Some(0),
-            TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..)
-            | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
-            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
-            | TyKind::Dynamic(..) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::Placeholder(..)
-            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
-            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => {}
-        }
-    }
-    None
 }

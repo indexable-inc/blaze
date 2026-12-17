@@ -4,7 +4,7 @@
 //! on a disagreement (engine_names.rs `OracleFinding`). A child of main.rs's tests: its helpers
 //! are theirs.
 
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, Status, engine_check, stdout, write};
 use crate::engine_names::NamesOracle;
 
 /// One crate with the shapes the oracle must agree on: a glob cycle (`a` globs `b` and `d`,

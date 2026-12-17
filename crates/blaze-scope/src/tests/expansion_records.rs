@@ -93,7 +93,8 @@ fn code_identity_distinguishes_absent_origins_from_broken_ones() {
     let bump = super::SyncFrame::leaked();
     let names = solve(source(None), bump);
     let (call, made) = names.expansions.iter()
-        .find_map(|(&call, expansion)| expansion.made.map(|made| (call, made)))
+        .filter_map(|(&call, expansion)| expansion.made.map(|made| (call, made)))
+        .min_by_key(|&(call, _)| call)
         .expect("a rendered many! call");
     let origins = made.origins.expect("the call has an origin column");
     let rendered = code_identity(made).expect("valid origin column");
@@ -108,6 +109,29 @@ fn code_identity_distinguishes_absent_origins_from_broken_ones() {
     assert_ne!(identity("struct Changed;", rewritten).expect("changed module"), plain);
     assert_eq!(identity(made.text, Err(OriginsError::InputNotInText { call })), None);
     assert_eq!(identity(made.text, Ok(&origins[..origins.len() - 1])), None);
+}
+
+#[test]
+fn directory_rejects_an_orphan_even_when_calls_share_a_record() {
+    use crate::expansion_records::{DIRECTORY_FORM, DIRECTORY_HEAD, ExpansionRecordsError};
+
+    const ROWS: usize = DIRECTORY_HEAD + 2 * 32;
+    let mut bytes = [0u8; ROWS + 3 * DIRECTORY_ROW];
+    bytes[..4].copy_from_slice(&3u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&DIRECTORY_FORM.to_le_bytes());
+    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bytes[DIRECTORY_HEAD + 32] = 1;
+    bytes[ROWS + DIRECTORY_ROW] = 1;
+    bytes[ROWS + 2 * DIRECTORY_ROW] = 2;
+    let last_index = ROWS + 2 * DIRECTORY_ROW + 32;
+    bytes[last_index] = 1;
+    Directory::open(&bytes).expect("two calls share slot zero and the third references slot one");
+
+    bytes[last_index] = 0;
+    assert!(matches!(
+        Directory::open(&bytes),
+        Err(ExpansionRecordsError::Short { what: "referenced expansion record keys in window", len: 1, want: 2 })
+    ));
 }
 
 /// Rule: 50 calls of one macro with equal input name ONE expansion record, from 50 directory
@@ -152,7 +176,7 @@ fn the_directory_and_its_records_answer_as_the_texts_did() {
     let names = solve(source(Some(EDITED)), alloc);
     let (split, directory) = split_of(names, alloc);
     let mut made = 0usize;
-    for (call, expansion) in names.expansions.iter() {
+    for (call, expansion) in crate::resolve::by_item_key(&names.expansions, alloc.alloc()) {
         let Some(text) = expansion.made else { continue };
         made += 1;
         let entry = directory.entry(*call).unwrap_or_else(|e| panic!("call {call:?}: {e}")).unwrap_or_else(|| panic!("call {call:?} has a row"));
@@ -175,8 +199,8 @@ fn the_directory_and_its_records_answer_as_the_texts_did() {
     assert_eq!(made, directory.len(), "a row for each call that made a text, and no other");
     assert_eq!(split.records.len(), 2, "two inputs, two records");
 
-    let items = crate::items_record::encode(names, alloc.alloc()).unwrap_or_else(|e| panic!("the items record: {e:?}"));
-    let items = ItemsRecord::open(aligned(&items, alloc), alloc.alloc()).unwrap_or_else(|e| panic!("the items record opens: {e:?}"));
+    let bytes = crate::items_record::encode(names, alloc.alloc()).unwrap_or_else(|e| panic!("the items record: {e:?}"));
+    let items = ItemsRecord::open(aligned(&bytes, alloc), alloc.alloc()).unwrap_or_else(|e| panic!("the items record opens: {e:?}"));
     assert_eq!(items.expansions(), directory.len(), "the items record's expansion rows are the directory's set");
     for i in 0..directory.len() {
         let (row, entry) = (items.expansion_at(i).unwrap_or_else(|| panic!("items row {i}")), directory.entry_at(i).unwrap_or_else(|e| panic!("row {i}: {e}")));
@@ -184,12 +208,100 @@ fn the_directory_and_its_records_answer_as_the_texts_did() {
         assert_eq!(row.id, expansion_id(record(&split, entry.record).text), "row {i}: the items row's text id is its record's text's");
     }
 
+    // A repeated call key would otherwise make binary search hide one expansion.
+    use crate::items_record::{ItemsRecordError, VerifiedItems};
+    let first = items.expansion_at(0).expect("first call");
+    let second = items.expansion_at(1).expect("second call");
+    let mut corrupt = bytes.to_vec();
+    let at = corrupt.windows(64).position(|row| row[..32] == first.call.0.0 && row[32..] == first.id.0)
+        .expect("call and its text identity");
+    corrupt[at..at + 32].copy_from_slice(&second.call.0.0);
+    let corrupt = aligned(&corrupt, alloc);
+    assert!(matches!(VerifiedItems::check_header(corrupt), Err(ItemsRecordError::ExpansionOrder { row: 1 })));
+    assert!(matches!(VerifiedItems::check(corrupt), Err(ItemsRecordError::ExpansionOrder { row: 1 })));
+
     let (again, _) = split_of(names, alloc);
     assert_eq!(&again.directory[..], &split.directory[..], "the directory is a function of the solve");
     assert_eq!(again.records.len(), split.records.len());
     for (a, b) in again.records.iter().zip(split.records.iter()) {
         assert_eq!((a.key, &a.bytes[..]), (b.key, &b.bytes[..]), "the records are a function of the solve");
     }
+}
+
+#[test]
+fn bodies_share_the_digest_of_equal_expansions_but_check_changed_bytes() {
+    use crate::items_record::{ItemsRecordError, VerifiedItems};
+    use crate::resolve::At;
+
+    let bump = super::SyncFrame::leaked();
+    // Keep the first-hash count independent of other tests using the shared fixture.
+    let names = solve(leak(source(None).replace("Thing", "ProofRow")), bump);
+    let bytes = crate::items_record::encode(names, bump.alloc()).expect("items");
+    let proof = VerifiedItems::check_header(aligned(&bytes, bump)).expect("open items");
+    #[cfg(feature = "parallel")]
+    let _request = crate::expansions::verification::Request::new(blaze_own::testing::heap().shared());
+    let items = ItemsRecord::from_verified(proof, bump.alloc());
+    let first = items.expansion_at(0).expect("first call").call;
+    let text = names.expansions.get(&first).and_then(|e| e.made).expect("expansion").text;
+    let expected = expansion_id(text);
+    for i in 0..MODULES {
+        let row = items.expansion_at(i).expect("call");
+        assert_eq!(row.id, expected);
+        let at = At::Expansion(row.call);
+        assert_eq!(items.whole(at, &|_| Some(text)).expect("first body"), text);
+        assert_eq!(items.whole(at, &|_| panic!("reloaded")).expect("next body"), text);
+    }
+    assert_eq!(items.decoded().texts, 1);
+    let at = At::Expansion(items.expansion_at(0).expect("first call").call);
+    let copy = leak(String::from(text));
+    let changed = leak(text.replacen("ProofRow", "ProofRoy", 1));
+    assert_ne!(changed, text);
+    assert_eq!(changed.len(), text.len());
+    let stale = ItemsRecord::from_verified(proof, bump.alloc());
+    let other = At::Expansion(items.expansion_at(1).expect("second call").call);
+    assert_eq!(stale.whole(other, &|_| Some(copy)).expect("same digest"), text);
+    let before = stale.decoded().texts;
+    for _ in 0..2 {
+        let fresh = ItemsRecord::from_verified(proof, bump.alloc());
+        assert_eq!(fresh.whole(at, &|_| Some(copy)).expect("new stretch"), text);
+        #[cfg(feature = "parallel")]
+        assert_eq!(fresh.decoded().texts, 0);
+        #[cfg(not(feature = "parallel"))]
+        assert_eq!(fresh.decoded().texts, 1);
+        assert!(matches!(stale.whole(at, &|_| Some(changed)),
+            Err(ItemsRecordError::Stale { saw, found, .. }) if saw == expected && found == expansion_id(changed)));
+    }
+    assert_eq!(stale.decoded().texts, before + 1);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn concurrent_readers_publish_only_a_matching_expansion() {
+    use crate::expansions::verification::{Request, check};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let heap = blaze_own::testing::heap().shared();
+    let first = Request::new(heap);
+    let text = "fn shared_expansion() {}";
+    let expected = expansion_id(text);
+    let bad = "fn shared_expansioN() {}";
+    assert_eq!(check(expected, bad, || {}), expansion_id(bad));
+    let hashes = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                assert_eq!(check(expected, text, || {
+                    hashes.fetch_add(1, Ordering::Relaxed);
+                }), expected);
+            });
+        }
+    });
+    assert_eq!(hashes.load(Ordering::Relaxed), 1);
+    let _overlap = Request::new(heap);
+    drop(first);
+    assert_eq!(check(expected, text, || panic!("lost the overlapping request's proof")), expected);
+    assert_eq!(check(expected, bad, || {}), expansion_id(bad));
+    assert_eq!(check(expected, text, || panic!("stale bytes displaced the proof")), expected);
 }
 
 /// Each call's (call key, record key), sorted by call.

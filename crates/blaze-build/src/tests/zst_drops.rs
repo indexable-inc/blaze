@@ -79,9 +79,9 @@ fn glue_of(w: &TestWorld, ground: &mut PortableTys<'_>, t: PNode) -> (List, Buil
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check did not finish: {:?}", other.err()),
     };
-    let sig = w.sig(DROP_IN_PLACE).expect("a signature");
-    let ty = ground.intern(t).expect("intern");
-    let args = ground.intern_list(&[ty]).expect("intern");
+    let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+    let Ok(ty) = ground.intern(t) else { panic!("intern") };
+    let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
     let mut subst = Subst { args: &[ty], ground: &mut *ground, scratch: Alloc::global() };
     let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
         .unwrap_or_else(|e| panic!("{e}"));
@@ -92,9 +92,9 @@ const HOST: [(ItemKey, extern "C" fn(*mut u8)); 3] = [(Z1_DROP, host_z1_drop), (
 
 fn host() -> Vec<(ItemKey, u64), Global> {
     let mut all = Vec::new_in(Global);
-    all.extend(HOST.iter().map(|&(k, f)| (k, f as usize as u64)));
-    all.push((TOUCH1, host_touch as usize as u64));
-    all.push((TOUCH2, host_touch as usize as u64));
+    all.extend(HOST.iter().map(|&(k, f)| (k, host_address(f))));
+    all.push((TOUCH1, host_address::<extern "C" fn(_) -> _>(host_touch)));
+    all.push((TOUCH2, host_address::<extern "C" fn(_) -> _>(host_touch)));
     all
 }
 
@@ -168,7 +168,7 @@ fn zero_sized_locals_fields_and_elements_drop_in_reverse_order() {
     let seven = b.int(7, None);
     let z = z_lit(&mut b, "Z3");
     let w_path = b.path("W");
-    let start = b.field_inits.0.len() as u32;
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("n"), expr: seven });
         b.field_inits.0.push(FieldInit { name: Name::of("z"), expr: z });
@@ -195,8 +195,9 @@ fn zero_sized_locals_fields_and_elements_drop_in_reverse_order() {
     let (a3, g3) = glue_of(&w, &mut ground, z3);
     let (aw, gw) = glue_of(&w, &mut ground, wt);
     // `[Z3; 2]` as a node of the ground table (its element and length are that table's).
-    let z3_ground = ground.intern(z3).expect("intern");
-    let arr_t = PNode::Array(z3_ground, ground.usize_value(2).expect("a length interns"));
+    let Ok(z3_ground) = ground.intern(z3) else { panic!("intern") };
+    let Ok(len) = ground.usize_value(2) else { panic!("a length interns") };
+    let arr_t = PNode::Array(z3_ground, len);
     let (aa, ga) = glue_of(&w, &mut ground, arr_t);
     DROPPED.with(|d| d.borrow_mut().clear());
     run_native_with(

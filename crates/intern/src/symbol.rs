@@ -27,9 +27,8 @@ impl Text {
 
 /// # Invariant
 ///
-/// `id` names a text of the symbol table: compiled in (`id <= STATIC`), or made by this
-/// process, which never frees it. Two symbols are one string exactly when they are
-/// one ID.
+/// `id` names a compiled-in text or a published record. Callers with raw IDs must
+/// validate them through [`Symbol::from_id`].
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub struct Symbol {
     id: NonZeroU32,
@@ -43,13 +42,14 @@ impl fmt::Debug for Symbol {
 
 const _: () = assert!(size_of::<Symbol>() == size_of::<u32>());
 const _: () = assert!(size_of::<Option<Symbol>>() == size_of::<u32>());
+const _: () = assert!(symbols::STATIC < usize::MAX >> (usize::BITS - u32::BITS));
 
 /// The process's symbol table, every value of which is text. Only this module reaches it, so
 /// every value in it is a compiled-in `&str` or a copy of a `&str` interned: reading one as a
 /// `str` needs no check. That is what its one unsafe operation buys: [`Symbol::as_str`] costs a
 /// range check and two loads, where checking the UTF-8 again would scan every byte of the name
 /// each time.
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "the private table preserves UTF-8 across repeated reads")]
 mod text {
     use std::sync::OnceLock;
 
@@ -61,8 +61,15 @@ mod text {
     /// The symbol table's shape: the compiled-in texts first, every value text.
     fn shape() -> Shape {
         Shape {
-            statics: symbols::STATIC as u32,
-            static_bytes: |id| symbols::TEXTS[id as usize - 1].str.as_bytes(),
+            statics: u32::try_from(symbols::STATIC)
+                .unwrap_or_else(|error| crate::space::capacity_exhausted(error)),
+            static_bytes: |id| {
+                let text = id.checked_sub(1).and_then(|i| symbols::TEXTS.get(crate::space::index(i)));
+                match text {
+                    Some(text) => text.str.as_bytes(),
+                    None => crate::space::capacity_exhausted(format_args!("invalid static ID {id}")),
+                }
+            },
             key: order_key,
         }
     }
@@ -80,12 +87,12 @@ mod text {
     }
 
     pub(super) fn find(s: &str) -> Option<u32> {
-        table().find(s.as_bytes())
+        TABLE.get()?.find(s.as_bytes())
     }
 
     /// Whether `id` names a symbol of this process.
     pub(super) fn names(id: u32) -> bool {
-        table().get(id).is_some()
+        TABLE.get().is_some_and(|table| table.get(id).is_some())
     }
 
     pub(super) fn key(id: u32) -> u64 {
@@ -96,9 +103,9 @@ mod text {
     #[inline]
     pub(super) fn str(id: u32) -> &'static str {
         let bytes = table().bytes(id);
-        // SAFETY: every value of `TABLE` is text (the module's doc): its compiled-in values are
-        // `&str`s and `intern` copies a `&str`. A value that was not would make a `&str` that is
-        // not UTF-8.
+        // SAFETY: `bytes` rejects unknown IDs. Static entries come from `str`, and the
+        // only writer, `intern`, copies a whole `str`. The ID slot's acquire load sees
+        // the initialized bytes, which stay immutable for the life of the process.
         unsafe { core::str::from_utf8_unchecked(bytes) }
     }
 
@@ -112,16 +119,22 @@ mod text {
 impl Symbol {
     /// Compiled-in symbol `index` of [`symbols::TEXTS`].
     pub(crate) const fn from_index(index: usize) -> Symbol {
-        assert!(index < symbols::STATIC);
-        match NonZeroU32::new(index as u32 + 1) {
-            Some(id) => Symbol { id },
-            None => unreachable!(),
+        if index < symbols::STATIC {
+            // STATIC fits in u32 and index is zero-based.
+            let [a, b, c, d, ..] = index.to_le_bytes();
+            Symbol { id: NonZeroU32::MIN.saturating_add(u32::from_le_bytes([a, b, c, d])) }
+        } else {
+            panic!("invalid compiled-in symbol index")
         }
     }
 
+    /// Names too large for a record are rejected before hashing or publication.
     #[inline]
     pub fn intern(s: &str) -> Self {
-        Symbol::intern_hashed(s, blaze_phf::name_hash(s.as_bytes()))
+        if !crate::typed::fits_record(s.len()) {
+            crate::space::capacity_exhausted("symbol exceeds the record length limit");
+        }
+        Self::intern_at(s, symbols::COMPILED.get(s))
     }
 
     /// [`Symbol::intern`] of `s` whose [`blaze_phf::name_hash`] is `hash`, from a caller that
@@ -131,42 +144,57 @@ impl Symbol {
     /// of `s`. Any other is looked up in the table, which places values by SipHash under keys
     /// of its own, never by `name_hash`: that hash is fixed and inverts step by step, so a source
     /// could pick thousands of names with one (`crate::table`'s doc).
+    /// Returns `None` for oversized names or a lookup miss with a stale hash.
     #[inline]
-    pub fn intern_hashed(s: &str, hash: u64) -> Self {
-        debug_assert_eq!(
-            hash,
-            blaze_phf::name_hash(s.as_bytes()),
-            "{s:?}: a hash not its name_hash"
-        );
-        match symbols::COMPILED.index_by_name_hash(hash, s.as_bytes()) {
+    pub fn intern_hashed(s: &str, hash: u64) -> Option<Self> {
+        Some(Self::intern_at(s, Self::compiled_hashed(s, hash)?))
+    }
+
+    /// Outer None rejects invalid input. Some(None) permits an overlay lookup.
+    #[inline]
+    fn compiled_hashed(s: &str, hash: u64) -> Option<Option<usize>> {
+        if !crate::typed::fits_record(s.len()) {
+            return None;
+        }
+        let index = symbols::COMPILED.index_by_name_hash(hash, s.as_bytes());
+        // Hits already compared the bytes. A false miss would give a compiled-in
+        // name a second ID in the overlay, breaking pointer-free symbol equality.
+        if index.is_none() && hash != blaze_phf::name_hash(s.as_bytes()) {
+            return None;
+        }
+        Some(index)
+    }
+
+    #[inline]
+    fn intern_at(s: &str, compiled: Option<usize>) -> Self {
+        match compiled {
             Some(index) => Symbol::from_index(index),
-            None => Symbol::from_table(text::intern(s)),
+            None => Symbol::from_held_id(text::intern(s)),
         }
     }
 
     /// The symbol of `s`, if one was interned.
     #[inline]
     pub fn find(s: &str) -> Option<Symbol> {
-        Symbol::find_hashed(s, blaze_phf::name_hash(s.as_bytes()))
+        if !crate::typed::fits_record(s.len()) {
+            return None;
+        }
+        Self::find_at(s, symbols::COMPILED.get(s))
     }
 
     /// [`Symbol::find`] of `s` whose [`blaze_phf::name_hash`] is `hash`, as
     /// [`Symbol::intern_hashed`].
     #[inline]
     pub fn find_hashed(s: &str, hash: u64) -> Option<Symbol> {
-        debug_assert_eq!(
-            hash,
-            blaze_phf::name_hash(s.as_bytes()),
-            "{s:?}: a hash not its name_hash"
-        );
-        match symbols::COMPILED.index_by_name_hash(hash, s.as_bytes()) {
-            Some(index) => Some(Symbol::from_index(index)),
-            None => text::find(s).map(Symbol::from_table),
-        }
+        Self::find_at(s, Self::compiled_hashed(s, hash)?)
     }
 
-    fn from_table(id: u32) -> Symbol {
-        Symbol { id: NonZeroU32::new(id).expect("the table never gives ID 0") }
+    #[inline]
+    fn find_at(s: &str, compiled: Option<usize>) -> Option<Symbol> {
+        match compiled {
+            Some(index) => Some(Symbol::from_index(index)),
+            None => text::find(s).map(Symbol::from_held_id),
+        }
     }
 
     /// The symbol's ID, which means this text in this process alone.
@@ -179,16 +207,15 @@ impl Symbol {
     #[inline]
     pub fn from_id(id: u32) -> Option<Symbol> {
         let id = NonZeroU32::new(id)?;
-        let known = id.get() as usize <= symbols::STATIC || text::names(id.get());
+        let known = crate::space::index(id.get()) <= symbols::STATIC || text::names(id.get());
         known.then_some(Symbol { id })
     }
 
-    /// The symbol of an ID [`Symbol::id`] gave in this process, with no lookup: for columns of
-    /// IDs that were symbols when written (`tt`'s token trees). An ID that names no symbol
-    /// panics when its text is read.
+    /// Only the private text table supplies these already published IDs.
     #[inline]
-    pub fn from_held_id(id: u32) -> Symbol {
-        Symbol { id: NonZeroU32::new(id).expect("a symbol's ID is never 0") }
+    fn from_held_id(id: u32) -> Symbol {
+        let Some(id) = NonZeroU32::new(id) else { panic!("a symbol ID is never zero") };
+        Symbol { id }
     }
 
     pub fn empty() -> Self {
@@ -221,7 +248,8 @@ impl Symbol {
         }
         match self.order_key().cmp(&other.order_key()) {
             Ordering::Equal => self.as_str().as_bytes().cmp(other.as_str().as_bytes()),
-            unequal => unequal,
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
         }
     }
 
@@ -231,20 +259,23 @@ impl Symbol {
     /// has its index too.
     #[inline]
     pub fn declared_index(&self) -> Option<u16> {
-        let index = self.id() as usize - 1;
-        (index < symbols::DECLARED).then_some(index as u16)
+        let index = crate::space::index(self.id()) - 1;
+        if index >= symbols::DECLARED {
+            return None;
+        }
+        Some(u16::try_from(index).unwrap_or_else(|error| crate::space::capacity_exhausted(error)))
     }
 
     /// The symbol's index in [`symbols::TEXTS`] when it is compiled in.
     #[inline]
     pub(crate) fn static_index(&self) -> Option<usize> {
-        let index = self.id() as usize - 1;
+        let index = crate::space::index(self.id()) - 1;
         (index < symbols::STATIC).then_some(index)
     }
 
     #[inline]
     fn text(&self) -> Option<&'static Text> {
-        symbols::TEXTS.get(self.id() as usize - 1)
+        symbols::TEXTS.get(crate::space::index(self.id()) - 1)
     }
 }
 
@@ -266,16 +297,22 @@ impl KnownNames {
     const NONE: u16 = u16::MAX;
 
     /// The set whose member `i` is `members[i]`. A symbol named twice is the first member
-    /// that names it.
-    pub const fn new(members: &[symbols::Declared]) -> KnownNames {
-        assert!(members.len() < KnownNames::NONE as usize, "fewer than 65535 members");
-        let mut by_declared = [KnownNames::NONE; symbols::DECLARED];
-        let mut i = members.len();
-        while i > 0 {
-            i -= 1;
-            by_declared[members[i] as usize] = i as u16;
+    /// that names it. Returns `None` if a position would reach the absent sentinel.
+    pub const fn new(members: &[symbols::Declared]) -> Option<KnownNames> {
+        if members.len() > 65_535 {
+            return None;
         }
-        KnownNames { by_declared }
+        let mut by_declared = [KnownNames::NONE; symbols::DECLARED];
+        // Declared is dense from zero and generated together with DECLARED.
+        // The length guard keeps every position below the sentinel.
+        let mut remaining = members;
+        while let [prefix @ .., last] = remaining {
+            let [lo, hi, ..] = prefix.len().to_le_bytes();
+            let (_, [slot, ..]) = by_declared.split_at_mut(last.ordinal()) else { return None };
+            *slot = u16::from_le_bytes([lo, hi]);
+            remaining = prefix;
+        }
+        Some(KnownNames { by_declared })
     }
 
     /// The index in the set of `symbol`, if it is a member.
@@ -287,9 +324,9 @@ impl KnownNames {
 
     /// The index in the set of the declared symbol `declared`, if it is a member.
     pub const fn get_declared(&self, declared: symbols::Declared) -> Option<u16> {
-        match self.by_declared[declared as usize] {
-            KnownNames::NONE => None,
-            at => Some(at),
+        match self.by_declared.split_at(declared.ordinal()) {
+            (_, [at, ..]) if *at != KnownNames::NONE => Some(*at),
+            _ => None,
         }
     }
 }
@@ -307,7 +344,7 @@ mod tests {
         let q = Symbol::intern("?");
         assert_eq!(Symbol::intern("!"), bang);
         assert_eq!(Symbol::intern("hello"), hello);
-        assert!(text::end() as usize > symbols::STATIC + 1);
+        assert!(usize::try_from(text::end()).unwrap() > symbols::STATIC + 1);
         assert_ne!(hello, world);
         assert_ne!(bang, q);
         let default = Symbol::intern("default");
@@ -325,8 +362,6 @@ mod tests {
             assert_eq!(Symbol::intern(s), Symbol::intern(&s.to_owned()));
             assert_eq!(Symbol::find(s), Some(Symbol::intern(s)));
             assert_eq!(Symbol::from_id(Symbol::intern(s).id()), Some(Symbol::intern(s)));
-            assert_eq!(Symbol::from_held_id(Symbol::intern(s).id()), Symbol::intern(s));
-            assert_eq!(Symbol::from_held_id(Symbol::intern(s).id()).as_str(), s);
         }
         let long = "y".repeat(1 << 20);
         assert_eq!(Symbol::intern(&long).as_str(), long);
@@ -351,14 +386,15 @@ mod tests {
     #[test]
     fn declared_indices() {
         use crate::sym::Declared;
-        assert_eq!(sym::self_.declared_index(), Some(Declared::self_ as u16));
-        assert_eq!(Symbol::intern("self").declared_index(), Some(Declared::self_ as u16));
-        assert_eq!(sym::Self_.declared_index(), Some(Declared::Self_ as u16));
-        assert_eq!(Symbol::empty().declared_index(), Some(Declared::__empty as u16));
+        let ordinal = |d: Declared| Some(u16::try_from(d.ordinal()).unwrap());
+        assert_eq!(sym::self_.declared_index(), ordinal(Declared::self_));
+        assert_eq!(Symbol::intern("self").declared_index(), ordinal(Declared::self_));
+        assert_eq!(sym::Self_.declared_index(), ordinal(Declared::Self_));
+        assert_eq!(Symbol::empty().declared_index(), ordinal(Declared::__empty));
         assert_eq!(Symbol::intern("not a declared symbol").declared_index(), None);
         assert_eq!(sym::Integer::get(3).declared_index(), None);
         assert_eq!(sym::RaGeneratedName::get(3).declared_index(), None);
-        assert!(sym::DECLARED <= u16::MAX as usize);
+        assert!(sym::DECLARED <= usize::from(u16::MAX));
     }
 
     /// No two declared symbols share a text, and none is a list's: interning each text gives
@@ -370,7 +406,8 @@ mod tests {
         for (at, text) in symbols::TEXTS.iter().enumerate() {
             let symbol = Symbol::intern(text.str);
             assert_eq!(symbol, Symbol::from_index(at), "{:?}", text.str);
-            assert_eq!(symbol.declared_index(), (at < sym::DECLARED).then_some(at as u16));
+            let expected = (at < sym::DECLARED).then(|| u16::try_from(at).unwrap());
+            assert_eq!(symbol.declared_index(), expected);
             assert_eq!(symbol.order_key(), order_key(text.str.as_bytes()));
         }
     }
@@ -414,6 +451,20 @@ mod tests {
     }
 
     #[test]
+    fn stale_hash_cannot_bypass_a_declared_symbol() {
+        // A stale hash can still hit the right slot. Exercise a definite false miss.
+        let stale = symbols::TEXTS
+            .iter()
+            .map(|text| blaze_phf::name_hash(text.str.as_bytes()))
+            .find(|&hash| symbols::COMPILED.index_by_name_hash(hash, b"self").is_none())
+            .expect("a hash that misses self");
+        assert_eq!(Symbol::find_hashed("self", stale), None);
+        assert_eq!(Symbol::intern_hashed("self", stale), None);
+        assert_eq!(text::find("self"), None);
+        assert_eq!(Symbol::intern("self"), sym::self_);
+    }
+
+    #[test]
     fn a_hash_handed_over_is_the_same_as_hashing() {
         let mut names: Vec<String> =
             symbols::TEXTS.iter().map(|text| text.str.to_owned()).collect();
@@ -421,7 +472,7 @@ mod tests {
         names.extend(["", "x_", "ünïcödé", "a much longer name than one word"].map(String::from));
         for name in &names {
             let hash = blaze_phf::name_hash(name.as_bytes());
-            assert_eq!(Symbol::intern_hashed(name, hash), Symbol::intern(name), "{name:?}");
+            assert_eq!(Symbol::intern_hashed(name, hash), Some(Symbol::intern(name)), "{name:?}");
             assert_eq!(Symbol::find_hashed(name, hash), Symbol::find(name), "{name:?}");
             assert_eq!(Symbol::find_hashed(name, hash), Some(Symbol::intern(name)), "{name:?}");
         }
@@ -437,15 +488,22 @@ mod tests {
     #[test]
     fn known_names() {
         use crate::sym::Declared;
-        static SET: KnownNames = KnownNames::new(&[Declared::fn_, Declared::self_, Declared::fn_]);
-        assert_eq!(SET.get(&sym::fn_), Some(0));
-        assert_eq!(SET.get(&Symbol::intern("fn")), Some(0));
-        assert_eq!(SET.get(&sym::self_), Some(1));
-        assert_eq!(SET.get(&sym::Self_), None);
-        assert_eq!(SET.get(&Symbol::intern("a runtime name")), None);
-        assert_eq!(SET.get(&sym::Integer::get(0)), None);
-        assert_eq!(SET.get_declared(Declared::self_), Some(1));
-        assert_eq!(SET.get_declared(Declared::crate_), None);
+        static SET: Option<KnownNames> =
+            KnownNames::new(&[Declared::fn_, Declared::self_, Declared::fn_]);
+        let set = SET.as_ref().expect("three members fit");
+        assert_eq!(set.get(&sym::fn_), Some(0));
+        assert_eq!(set.get(&Symbol::intern("fn")), Some(0));
+        assert_eq!(set.get(&sym::self_), Some(1));
+        assert_eq!(set.get(&sym::Self_), None);
+        assert_eq!(set.get(&Symbol::intern("a runtime name")), None);
+        assert_eq!(set.get(&sym::Integer::get(0)), None);
+        assert_eq!(set.get_declared(Declared::self_), Some(1));
+        assert_eq!(set.get_declared(Declared::crate_), None);
+        let mut members = vec![Declared::fn_; 65_534];
+        members.push(Declared::self_);
+        assert_eq!(KnownNames::new(&members).and_then(|s| s.get(&sym::self_)), Some(65_534));
+        members.push(Declared::crate_);
+        assert!(KnownNames::new(&members).is_none());
     }
 
     #[test]
@@ -482,9 +540,9 @@ mod tests {
         });
         for (worker, symbols) in seen.iter().enumerate() {
             for (i, &symbol) in symbols.iter().enumerate() {
-                let n = (i as u32 + worker as u32 * 613) % 10_000;
+                let n = (u32::try_from(i).unwrap() + u32::try_from(worker).unwrap() * 613) % 10_000;
                 assert_eq!(symbol.as_str(), format!("racing {n}"));
-                assert_eq!(symbol, seen[0][n as usize]);
+                assert_eq!(symbol, seen[0][usize::try_from(n).unwrap()]);
             }
         }
     }

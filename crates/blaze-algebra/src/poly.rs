@@ -10,7 +10,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{AllocFailure, CloneIn, Vec as OwnVec};
+use blaze_own::{AllocFailure, CloneIn, Erased, LinearGuard, cap, replace_linear};
 
 use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, expr_cost, u32_to_usize};
 
@@ -82,11 +82,83 @@ const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
+/// Round a magnitude once to binary64, keeping all 75 discarded bits for ties.
+fn rounded_magnitude(n: u128) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let zeros = n.leading_zeros();
+    let normalized = n << zeros;
+    let [a, b, c, d, e, f, g, h, ..] = normalized.to_be_bytes();
+    let significand = u64::from_be_bytes([a, b, c, d, e, f, g, h]) >> 11;
+    let half = 1_u128 << 74;
+    let tail = normalized & (2 * half - 1);
+    let up = tail > half || (tail == half && significand & 1 != 0);
+    // The implicit leading one adds one to the exponent. A carry from rounding
+    // adds another, including when u128::MAX rounds up to 2^128.
+    let exponent = 1023 + 127 - zeros;
+    f64::from_bits((u64::from(exponent - 1) << 52) + significand + u64::from(up))
+}
+
+/// Recover an integral binary64 value, including the asymmetric i64 minimum.
+fn exact_i64(x: f64) -> Option<i64> {
+    if x == 0.0 {
+        return Some(0);
+    }
+    let bits = x.abs().to_bits();
+    let exponent = (bits >> 52).checked_sub(1023)?;
+    if exponent > 63 {
+        return None;
+    }
+    // Align the implicit one at bit 63, then shift it to its integer position.
+    let aligned = (bits << 11) | (1_u64 << 63);
+    let shift = 63 - exponent;
+    let magnitude = aligned >> shift;
+    if magnitude << shift != aligned {
+        return None;
+    }
+    match i64::try_from(magnitude) {
+        Ok(value) => Some(if x < 0.0 { -value } else { value }),
+        Err(_) if x < 0.0 && magnitude == i64::MIN.unsigned_abs() => Some(i64::MIN),
+        Err(_) => None,
+    }
+}
+
 /// Exact reduced rational number `num / den` (`den > 0`, `gcd(|num|, den) == 1`, zero is `0 / 1`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rat {
     num: i128,
     den: u128,
+}
+
+impl Ord for Rat {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.num.signum() != other.num.signum() {
+            return self.num.cmp(&other.num);
+        }
+        // Compare continued fractions without cross products. Reciprocating
+        // two nonzero remainders reverses order and decreases both denominators.
+        let (mut a, mut b) = (self.num.unsigned_abs(), self.den);
+        let (mut c, mut d) = (other.num.unsigned_abs(), other.den);
+        let mut reverse = self.num < 0;
+        loop {
+            let whole = (a / b).cmp(&(c / d));
+            let (r, s) = (a % b, c % d);
+            if whole != Ordering::Equal || r == 0 || s == 0 {
+                let order = whole.then(r.cmp(&s));
+                return if reverse { order.reverse() } else { order };
+            }
+            (a, b) = (b, r);
+            (c, d) = (d, s);
+            reverse = !reverse;
+        }
+    }
+}
+
+impl PartialOrd for Rat {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Rat {
@@ -102,27 +174,28 @@ impl Rat {
         if num == 0 {
             return Ok(Self::ZERO);
         }
-        let (signed_num, pos_den) = if den < 0 {
-            let n = num.checked_neg().ok_or(PolyError::Overflow)?;
-            (n, den.unsigned_abs())
+        // Reduce unsigned magnitudes before applying the sign. In particular,
+        // MIN / -2 fits even though negating MIN as an intermediate does not.
+        let pos_den = den.unsigned_abs();
+        let g = gcd_u128(num.unsigned_abs(), pos_den);
+        Self::from_reduced(num.unsigned_abs() / g, pos_den / g, (num < 0) != (den < 0))
+    }
+
+    fn from_reduced(mag: u128, den: u128, negative: bool) -> Result<Self, PolyError> {
+        let num = if negative && mag == i128::MIN.unsigned_abs() {
+            i128::MIN
         } else {
-            (num, den.cast_unsigned())
+            let Ok(n) = i128::try_from(mag) else { return Err(PolyError::Overflow) };
+            if negative { -n } else { n }
         };
-        let g = gcd_u128(signed_num.unsigned_abs(), pos_den);
-        let red_den = pos_den / g;
-        let red_mag = signed_num.unsigned_abs() / g;
-        let red_num = if signed_num < 0 {
-            let v = i128::try_from(red_mag).map_err(|_| PolyError::Overflow)?;
-            v.checked_neg().ok_or(PolyError::Overflow)?
-        } else {
-            i128::try_from(red_mag).map_err(|_| PolyError::Overflow)?
-        };
-        Ok(Self { num: red_num, den: red_den })
+        Ok(Self { num, den })
     }
 
     #[inline]
     pub const fn from_i64(n: i64) -> Self {
-        Self { num: n as i128, den: 1 }
+        let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+        let s = if n < 0 { 0xff } else { 0 };
+        Self { num: i128::from_le_bytes([a, b, c, d, e, f, g, h, s, s, s, s, s, s, s, s]), den: 1 }
     }
 
     #[inline]
@@ -152,59 +225,51 @@ impl Rat {
 
     #[inline]
     pub fn to_f64(self) -> f64 {
-        (self.num as f64) / (self.den as f64)
+        let magnitude = rounded_magnitude(self.num.unsigned_abs()) / rounded_magnitude(self.den);
+        if self.num < 0 { -magnitude } else { magnitude }
     }
 
     /// Convert a finite `f64` to an exact `Rat` if it is an integer or a small-denominator
     /// rational (`den <= 1_000_000`) whose round-trip `to_f64()` equals `x` bit-for-bit.
     pub fn from_f64_exact(x: f64) -> Option<Self> {
-        if !x.is_finite() {
+        // The sole rational zero converts back to positive zero.
+        if !x.is_finite() || x.to_bits() == (-0.0_f64).to_bits() {
             return None;
         }
-        if x == 0.0 {
-            return Some(Self::ZERO);
+        if let Some(integer) = exact_i64(x) {
+            return Some(Self::from_i64(integer));
         }
-        // Fast path: exact integer within i64 range.
-        let trunc = blaze_math::trunc(x);
-        if trunc == x && blaze_math::abs(x) <= 9_007_199_254_740_992.0 {
-            return Some(Self::from_i64(trunc as i64));
-        }
-        // Bounded continued-fraction expansion (up to 16 convergents, den <= 1_000_000)
-        // verified by exact bit-level `to_f64() == x` check (so 0.5 -> 1/2, 0.25 -> 1/4, 1/3 -> 1/3).
-        let sign = if x < 0.0 { -1_i128 } else { 1_i128 };
+        // A nonintegral candidate is at least 1/1_000_000 and below 2^52.
+        // Its exact binary denominator therefore fits in 73 bits.
         let ax = blaze_math::abs(x);
-        if ax > 1e12 || ax < 1e-12 {
+        if ax >= 4_503_599_627_370_496.0 || ax < 1e-6 {
             return None;
         }
+        let bits = ax.to_bits();
+        let mut num = i128::from((bits & ((1_u64 << 52) - 1)) | (1_u64 << 52));
+        let mut den = 1_i128 << (1075 - (bits >> 52));
+        // Iterate exact convergents until the denominator limit, without
+        // limiting the integer part or accumulating floating reciprocal error.
         let mut h0: i128 = 0;
         let mut h1: i128 = 1;
-        let mut k0: u128 = 1;
-        let mut k1: u128 = 0;
-        let mut rem = ax;
-        for _ in 0..16 {
-            let a_f = blaze_math::floor(rem);
-            if a_f > 1_000_000.0 {
-                break;
-            }
-            let a = a_f as i128;
+        let mut k0: i128 = 1;
+        let mut k1: i128 = 0;
+        while den != 0 {
+            let a = num / den;
             let h2 = a.checked_mul(h1)?.checked_add(h0)?;
-            let k2 = a.cast_unsigned().checked_mul(k1)?.checked_add(k0)?;
+            let k2 = a.checked_mul(k1)?.checked_add(k0)?;
             if k2 > 1_000_000 {
                 break;
             }
-            let cand = Self::new(sign.checked_mul(h2)?, i128::try_from(k2).ok()?).ok()?;
-            if cand.to_f64() == x {
+            let cand = Self::new(if x < 0.0 { -h2 } else { h2 }, k2).ok()?;
+            if cand.to_f64().to_bits() == x.to_bits() {
                 return Some(cand);
             }
             h0 = h1;
             h1 = h2;
             k0 = k1;
             k1 = k2;
-            let frac = rem - a_f;
-            if frac <= 1e-15 {
-                break;
-            }
-            rem = 1.0 / frac;
+            (num, den) = (den, num % den);
         }
         None
     }
@@ -218,53 +283,63 @@ impl Rat {
         if self.is_zero() {
             return Ok(rhs);
         }
+        self.combine(rhs, rhs.num < 0)
+    }
+
+    pub fn checked_sub(self, rhs: Self) -> Result<Self, PolyError> {
+        if self.is_zero() {
+            return rhs.checked_neg();
+        }
+        // Subtract directly so cancellation never has to negate i128::MIN.
+        self.combine(rhs, rhs.num > 0)
+    }
+
+    fn combine(self, rhs: Self, rhs_negative: bool) -> Result<Self, PolyError> {
         if rhs.is_zero() {
             return Ok(self);
         }
         let g = gcd_u128(self.den, rhs.den);
-        let d1 = i128::try_from(self.den / g).map_err(|_| PolyError::Overflow)?;
-        let d2 = i128::try_from(rhs.den / g).map_err(|_| PolyError::Overflow)?;
-        let n = self
-            .num
-            .checked_mul(d2)
-            .ok_or(PolyError::Overflow)?
-            .checked_add(rhs.num.checked_mul(d1).ok_or(PolyError::Overflow)?)
-            .ok_or(PolyError::Overflow)?;
+        let left = self.num.unsigned_abs().checked_mul(rhs.den / g).ok_or(PolyError::Overflow)?;
+        let right = rhs.num.unsigned_abs().checked_mul(self.den / g).ok_or(PolyError::Overflow)?;
+        let left_negative = self.num < 0;
+        let (mag, negative) = if left_negative == rhs_negative {
+            (left.checked_add(right).ok_or(PolyError::Overflow)?, left_negative)
+        } else if left >= right {
+            (left - right, left_negative)
+        } else {
+            (right - left, rhs_negative)
+        };
+        // Only factors shared by both denominators can still cancel.
+        let cancel = gcd_u128(mag, g);
         let den = (self.den / g)
-            .checked_mul(rhs.den)
+            .checked_mul(rhs.den / cancel)
             .ok_or(PolyError::Overflow)?;
-        let den_i = i128::try_from(den).map_err(|_| PolyError::Overflow)?;
-        Self::new(n, den_i)
-    }
-
-    pub fn checked_sub(self, rhs: Self) -> Result<Self, PolyError> {
-        self.checked_add(rhs.checked_neg()?)
+        Self::from_reduced(mag / cancel, den, negative)
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, PolyError> {
-        if self.is_zero() || rhs.is_zero() {
-            return Ok(Self::ZERO);
-        }
-        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den);
-        let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den);
-        let g1_i = i128::try_from(g1).map_err(|_| PolyError::Overflow)?;
-        let g2_i = i128::try_from(g2).map_err(|_| PolyError::Overflow)?;
-        let n1 = self.num / g1_i;
-        let n2 = rhs.num / g2_i;
-        let d1 = self.den / g2;
-        let d2 = rhs.den / g1;
-        let num = n1.checked_mul(n2).ok_or(PolyError::Overflow)?;
-        let den = d1.checked_mul(d2).ok_or(PolyError::Overflow)?;
-        Ok(Self { num, den })
+        self.mul_ratio(rhs.num.unsigned_abs(), rhs.den, rhs.num < 0)
     }
 
     pub fn checked_div(self, rhs: Self) -> Result<Self, PolyError> {
         if rhs.is_zero() {
             return Err(PolyError::DivisionByZero);
         }
-        let inv_num = i128::try_from(rhs.den).map_err(|_| PolyError::Overflow)?;
-        let inv = Self::new(inv_num, rhs.num)?;
-        self.checked_mul(inv)
+        self.mul_ratio(rhs.den, rhs.num.unsigned_abs(), rhs.num < 0)
+    }
+
+    // A reciprocal or a cancellation factor may exceed i128::MAX even when
+    // the result fits. Keep both magnitudes unsigned through cancellation.
+    fn mul_ratio(self, num: u128, den: u128, negative: bool) -> Result<Self, PolyError> {
+        if self.is_zero() || num == 0 {
+            return Ok(Self::ZERO);
+        }
+        let mag = self.num.unsigned_abs();
+        let g1 = gcd_u128(mag, den);
+        let g2 = gcd_u128(num, self.den);
+        let product = (mag / g1).checked_mul(num / g2).ok_or(PolyError::Overflow)?;
+        let divisor = (self.den / g2).checked_mul(den / g1).ok_or(PolyError::Overflow)?;
+        Self::from_reduced(product, divisor, (self.num < 0) != negative)
     }
 
     pub fn checked_pow(self, mut exp: u32) -> Result<Self, PolyError> {
@@ -300,17 +375,25 @@ impl fmt::Display for Rat {
 }
 
 /// Canonical sparse monomial `x_0^e_0 * x_1^e_1 * ...`, sorted by ascending [`VarId`] with all
-/// exponents strictly positive. Uses [`blaze_own::CloneIn`] instead of storing a redundant
-/// allocator field beside its inner `Vec`.
+/// exponents strictly positive. The monomial owns the allocator used to release its powers.
 pub struct Monomial<A: Allocator + Copy> {
-    powers: OwnVec<(VarId, u32), A>,
+    powers: cap::Vec<(VarId, u32)>,
+    alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for Monomial<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.powers, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy, B: Allocator + Copy> CloneIn<B> for Monomial<A> {
     type In = Monomial<B>;
 
     fn try_clone_in(&self, alloc: B) -> Result<Monomial<B>, AllocFailure> {
-        Ok(Monomial { powers: self.powers.try_clone_in(alloc)? })
+        let storage = Erased::new(alloc);
+        let powers = with alloc = storage.handle() { self.powers.try_clone_in()? };
+        Ok(Monomial { powers, alloc })
     }
 }
 
@@ -324,15 +407,16 @@ impl<A: Allocator + Copy> Eq for Monomial<A> {}
 
 impl<A: Allocator + Copy> Monomial<A> {
     pub fn one_in(alloc: A) -> Self {
-        Self { powers: OwnVec::new_in(alloc) }
+        Self { powers: cap::Vec::new(), alloc }
     }
 
     pub fn var_in(var: VarId, exp: u32, alloc: A) -> Self {
-        let mut powers = OwnVec::new_in(alloc);
+        let mut out = Self::one_in(alloc);
         if exp > 0 {
-            powers.push((var, exp));
+            let storage = Erased::new(alloc);
+            with alloc = storage.handle() { out.powers.push((var, exp)); }
         }
-        Self { powers }
+        out
     }
 
     #[inline]
@@ -367,7 +451,7 @@ impl<A: Allocator + Copy> Monomial<A> {
     pub fn total_cmp(&self, other: &Self) -> Ordering {
         match self.total_degree().cmp(&other.total_degree()) {
             Ordering::Equal => {}
-            ord => return ord,
+            ord @ (Ordering::Less | Ordering::Greater) => return ord,
         }
         let a = self.powers.as_slice();
         let b = other.powers.as_slice();
@@ -384,60 +468,68 @@ impl<A: Allocator + Copy> Monomial<A> {
     }
 
     pub fn mul_in<B: Allocator + Copy>(&self, other: &Self, alloc: B) -> Result<Monomial<B>, PolyError> {
-        let mut out = OwnVec::with_capacity_in(self.powers.len() + other.powers.len(), alloc);
-        let a = self.powers.as_slice();
-        let b = other.powers.as_slice();
-        let (mut i, mut j) = (0, 0);
-        let mut total_deg = 0u32;
-        while let (Some(&(va, ea)), Some(&(vb, eb))) = (a.get(i), b.get(j)) {
-            match va.cmp(&vb) {
-                Ordering::Less => {
-                    total_deg = total_deg.saturating_add(ea);
-                    out.push((va, ea));
-                    i += 1;
-                }
-                Ordering::Greater => {
-                    total_deg = total_deg.saturating_add(eb);
-                    out.push((vb, eb));
-                    j += 1;
-                }
-                Ordering::Equal => {
-                    let e = ea.saturating_add(eb);
-                    total_deg = total_deg.saturating_add(e);
-                    out.push((va, e));
-                    i += 1;
-                    j += 1;
+        let mut out = Monomial::one_in(alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            out.powers.reserve_exact(self.powers.len() + other.powers.len());
+            let a = self.powers.as_slice();
+            let b = other.powers.as_slice();
+            let (mut i, mut j) = (0, 0);
+            let mut total_deg = 0u32;
+            while let (Some(&(va, ea)), Some(&(vb, eb))) = (a.get(i), b.get(j)) {
+                match va.cmp(&vb) {
+                    Ordering::Less => {
+                        total_deg = total_deg.saturating_add(ea);
+                        out.powers.push((va, ea));
+                        i += 1;
+                    }
+                    Ordering::Greater => {
+                        total_deg = total_deg.saturating_add(eb);
+                        out.powers.push((vb, eb));
+                        j += 1;
+                    }
+                    Ordering::Equal => {
+                        let e = ea.saturating_add(eb);
+                        total_deg = total_deg.saturating_add(e);
+                        out.powers.push((va, e));
+                        i += 1;
+                        j += 1;
+                    }
                 }
             }
+            for &(va, ea) in a.get(i..).unwrap_or(&[]) {
+                total_deg = total_deg.saturating_add(ea);
+                out.powers.push((va, ea));
+            }
+            for &(vb, eb) in b.get(j..).unwrap_or(&[]) {
+                total_deg = total_deg.saturating_add(eb);
+                out.powers.push((vb, eb));
+            }
+            if total_deg > MAX_POLY_DEGREE {
+                return Err(PolyError::DegreeLimitExceeded { degree: total_deg, limit: MAX_POLY_DEGREE });
+            }
         }
-        for &(va, ea) in a.get(i..).unwrap_or(&[]) {
-            total_deg = total_deg.saturating_add(ea);
-            out.push((va, ea));
-        }
-        for &(vb, eb) in b.get(j..).unwrap_or(&[]) {
-            total_deg = total_deg.saturating_add(eb);
-            out.push((vb, eb));
-        }
-        if total_deg > MAX_POLY_DEGREE {
-            return Err(PolyError::DegreeLimitExceeded { degree: total_deg, limit: MAX_POLY_DEGREE });
-        }
-        Ok(Monomial { powers: out })
+        Ok(out)
     }
 
     fn without_one_power_in<B: Allocator + Copy>(&self, var: VarId, alloc: B) -> Option<(u32, Monomial<B>)> {
         let mut found = None;
-        let mut out = OwnVec::with_capacity_in(self.powers.len(), alloc);
-        for &(v, e) in self.powers.iter() {
-            if v == var {
-                found = Some(e);
-                if e > 1 {
-                    out.push((v, e - 1));
+        let mut out = Monomial::one_in(alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            out.powers.reserve_exact(self.powers.len());
+            for &(v, e) in self.powers.iter() {
+                if v == var {
+                    found = Some(e);
+                    if e > 1 {
+                        out.powers.push((v, e - 1));
+                    }
+                } else {
+                    out.powers.push((v, e));
                 }
-            } else {
-                out.push((v, e));
             }
         }
-        found.map(|e| (e, Monomial { powers: out }))
+        found.map(|e| (e, out))
     }
 }
 
@@ -447,19 +539,29 @@ impl<A: Allocator + Copy> Monomial<A> {
 /// a strictly nonzero [`Rat`] coefficient. Implements [`CloneIn`] for cross-allocator cloning
 /// (e.g. from a scratch frame into a persistent arena).
 pub struct Poly<A: Allocator + Copy> {
-    terms: OwnVec<(Monomial<A>, Rat), A>,
+    terms: cap::Vec<(Monomial<A>, Rat)>,
     alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for Poly<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.terms, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy, B: Allocator + Copy> CloneIn<B> for Poly<A> {
     type In = Poly<B>;
 
     fn try_clone_in(&self, alloc: B) -> Result<Poly<B>, AllocFailure> {
-        let mut terms = OwnVec::try_with_capacity_in(self.terms.len(), alloc)?;
-        for (m, c) in self.terms.iter() {
-            terms.try_push((m.try_clone_in(alloc)?, *c)).map_err(|r| r.why)?;
+        let mut out = Poly::zero_in(alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            out.terms.try_reserve_exact(self.terms.len())?;
+            for (m, c) in self.terms.iter() {
+                out.terms.try_push((m.try_clone_in(out.alloc)?, *c)).map_err(|r| r.why)?;
+            }
         }
-        Ok(Poly { terms, alloc })
+        Ok(out)
     }
 }
 
@@ -479,21 +581,25 @@ impl<A: Allocator + Copy> Eq for Poly<A> {}
 
 impl<A: Allocator + Copy> Poly<A> {
     pub fn zero_in(alloc: A) -> Self {
-        Self { terms: OwnVec::new_in(alloc), alloc }
+        Self { terms: cap::Vec::new(), alloc }
     }
 
     pub fn constant_in(c: Rat, alloc: A) -> Self {
-        let mut terms = OwnVec::new_in(alloc);
+        let mut out = Self::zero_in(alloc);
         if !c.is_zero() {
-            terms.push((Monomial::one_in(alloc), c));
+            let storage = Erased::new(alloc);
+            with alloc = storage.handle() { out.terms.push((Monomial::one_in(out.alloc), c)); }
         }
-        Self { terms, alloc }
+        out
     }
 
     pub fn var_in(var: VarId, alloc: A) -> Self {
-        let mut terms = OwnVec::new_in(alloc);
-        terms.push((Monomial::var_in(var, 1, alloc), Rat::ONE));
-        Self { terms, alloc }
+        let mut out = Self::zero_in(alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            out.terms.push((Monomial::var_in(var, 1, out.alloc), Rat::ONE));
+        }
+        out
     }
 
     #[inline]
@@ -515,10 +621,8 @@ impl<A: Allocator + Copy> Poly<A> {
         if self.terms.is_empty() {
             return Some(Rat::ZERO);
         }
-        if let [(m, c)] = self.terms.as_slice()
-            && m.is_one()
-        {
-            return Some(*c);
+        if let [(m, c)] = self.terms.as_slice() {
+            return m.is_one().then_some(*c);
         }
         None
     }
@@ -555,20 +659,16 @@ impl<A: Allocator + Copy> Poly<A> {
         if coeff.is_zero() {
             return Ok(());
         }
-        let mut pos = 0usize;
-        while let Some((cur_m, cur_c)) = self.terms.get_mut(pos) {
-            match mono.total_cmp(cur_m) {
-                Ordering::Greater => break,
-                Ordering::Equal => {
-                    let sum = cur_c.checked_add(coeff)?;
-                    if sum.is_zero() {
-                        let _ = self.terms.remove_shift(pos);
-                    } else {
-                        *cur_c = sum;
-                    }
-                    return Ok(());
+        let pos = self.terms.as_slice().partition_point(|(m, _)| m.total_cmp(&mono).is_gt());
+        if let Some((cur_m, cur_c)) = self.terms.get_mut(pos) {
+            if *cur_m == mono {
+                let sum = cur_c.checked_add(coeff)?;
+                if sum.is_zero() {
+                    drop(self.terms.remove_shift(pos));
+                } else {
+                    *cur_c = sum;
                 }
-                Ordering::Less => pos += 1,
+                return Ok(());
             }
         }
         if self.terms.len() >= MAX_POLY_TERMS {
@@ -577,40 +677,89 @@ impl<A: Allocator + Copy> Poly<A> {
                 limit: MAX_POLY_TERMS,
             });
         }
-        self.terms.insert_shift(pos, (mono, coeff));
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() { self.terms.insert_shift(pos, (mono, coeff)); }
         Ok(())
     }
 
     pub fn neg(&self) -> Result<Self, PolyError> {
-        let mut terms = OwnVec::with_capacity_in(self.terms.len(), self.alloc);
-        for (m, c) in self.terms.iter() {
-            terms.push((m.clone_in(self.alloc), c.checked_neg()?));
-        }
-        Ok(Self { terms, alloc: self.alloc })
+        self.map_coefficients(Rat::checked_neg)
     }
 
     pub fn add(&self, rhs: &Self) -> Result<Self, PolyError> {
-        let mut out = self.clone_in(self.alloc);
-        for (m, c) in rhs.terms.iter() {
-            out.add_term(m.clone_in(self.alloc), *c)?;
-        }
-        Ok(out)
+        self.merge(rhs, Rat::checked_add)
     }
 
     pub fn sub(&self, rhs: &Self) -> Result<Self, PolyError> {
-        let neg_rhs = rhs.neg()?;
-        self.add(&neg_rhs)
+        self.merge(rhs, Rat::checked_sub)
+    }
+
+    fn merge(&self, rhs: &Self, op: impl Fn(Rat, Rat) -> Result<Rat, PolyError>) -> Result<Self, PolyError> {
+        // Both inputs are canonical. Merge once, counting the unconsumed left
+        // suffix toward the same intermediate term budget as insertion.
+        let capacity = (self.term_count() + rhs.term_count()).min(MAX_POLY_TERMS);
+        let mut out = Self::zero_in(self.alloc);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            out.terms.reserve_exact(capacity);
+            let mut left = self.terms.as_slice();
+            for (m, c) in rhs.terms.iter() {
+                let mut lhs = Rat::ZERO;
+                while let Some(((lm, lc), tail)) = left.split_first() {
+                    match lm.total_cmp(m) {
+                        Ordering::Less => break,
+                        Ordering::Greater => {
+                            out.terms.push((lm.clone_in(self.alloc), *lc));
+                            left = tail;
+                        }
+                        Ordering::Equal => {
+                            lhs = *lc;
+                            left = tail;
+                            break;
+                        }
+                    }
+                }
+                let coeff = op(lhs, *c)?;
+                if !coeff.is_zero() {
+                    let count = out.terms.len() + left.len() + 1;
+                    if count > MAX_POLY_TERMS {
+                        return Err(PolyError::TermLimitExceeded { terms: count, limit: MAX_POLY_TERMS });
+                    }
+                    out.terms.push((m.clone_in(self.alloc), coeff));
+                }
+            }
+            for (m, c) in left {
+                out.terms.push((m.clone_in(self.alloc), *c));
+            }
+        }
+        Ok(out)
     }
 
     pub fn scale(&self, factor: Rat) -> Result<Self, PolyError> {
         if factor.is_zero() {
             return Ok(Self::zero_in(self.alloc));
         }
-        let mut terms = OwnVec::with_capacity_in(self.terms.len(), self.alloc);
-        for (m, c) in self.terms.iter() {
-            terms.push((m.clone_in(self.alloc), c.checked_mul(factor)?));
+        self.map_coefficients(|c| c.checked_mul(factor))
+    }
+
+    fn divide_by(&self, divisor: Rat) -> Result<Self, PolyError> {
+        if divisor.is_zero() {
+            return Err(PolyError::DivisionByZero);
         }
-        Ok(Self { terms, alloc: self.alloc })
+        // An isolated reciprocal may overflow before cancellation with c.
+        self.map_coefficients(|c| c.checked_div(divisor))
+    }
+
+    fn map_coefficients(&self, op: impl Fn(Rat) -> Result<Rat, PolyError>) -> Result<Self, PolyError> {
+        let mut out = Self::zero_in(self.alloc);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            out.terms.reserve_exact(self.terms.len());
+            for (m, c) in self.terms.iter() {
+                out.terms.push((m.clone_in(self.alloc), op(*c)?));
+            }
+        }
+        Ok(out)
     }
 
     pub fn mul(&self, rhs: &Self) -> Result<Self, PolyError> {
@@ -654,6 +803,7 @@ impl<A: Allocator + Copy> Poly<A> {
     /// Exact polynomial differentiation with [`PolyPlant`] for oracle controls.
     pub fn diff_with_plant(&self, var: VarId, plant: PolyPlant) -> Result<Self, PolyError> {
         let mut out = Self::zero_in(self.alloc);
+        let storage = Erased::new(self.alloc);
         for (m, c) in self.terms.iter() {
             if let Some((e, reduced_m)) = m.without_one_power_in(var, self.alloc) {
                 let factor = if plant == PolyPlant::WrongPolyDiffCoeff {
@@ -662,7 +812,10 @@ impl<A: Allocator + Copy> Poly<A> {
                     Rat::from_i64(i64::from(e))
                 };
                 let new_c = c.checked_mul(factor)?;
-                out.add_term(reduced_m, new_c)?;
+                // Removing the same power preserves graded lexicographic order.
+                if !new_c.is_zero() {
+                    with alloc = storage.handle() { out.terms.push((reduced_m, new_c)); }
+                }
             }
         }
         Ok(out)
@@ -709,8 +862,7 @@ impl<A: Allocator + Copy> Poly<A> {
         let Some((_, lc)) = self.terms.first() else {
             return Ok(self.clone_in(self.alloc));
         };
-        let inv = Rat::ONE.checked_div(*lc)?;
-        self.scale(inv)
+        self.divide_by(*lc)
     }
 
     fn assert_univariate_in(&self, var: VarId) -> Result<(), PolyError> {
@@ -808,139 +960,144 @@ pub fn expr_to_poly<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
 ) -> Result<Option<Poly<A>>, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
-    let alloc = g.alloc();
-    let mut cache: OwnVec<Option<Option<Poly<A>>>, A> = OwnVec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        cache.push(None);
-    }
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(alloc);
-    stack.push((root, false));
-    while let Some((id, ready)) = stack.pop() {
-        let idx = u32_to_usize(id.0);
-        if matches!(cache.get(idx), Some(Some(_))) {
-            continue;
+    let n = g.root_len(root)?;
+    let limit = crate::table_limit::<Option<Option<Poly<A>>>>(n)?;
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() {
+        // Poly owns allocations. Preserve the cache's reverse teardown order.
+        let mut cache = LinearGuard::new(cap::Vec::<Option<Option<Poly<A>>>>::new(), |v| {
+            v.drop_with_fn(storage.handle(), drop);
+        });
+        let mut stack = cap::Vec::<(ExprId, bool)>::new();
+        let Ok(()) = cache.try_reserve_exact(n.min(crate::INITIAL_CAPACITY)) else {
+            return Err(AlgebraError::SaturationBoundHit { limit });
+        };
+        for _ in 0..n {
+            let Ok(()) = cache.try_push(None) else {
+                return Err(AlgebraError::SaturationBoundHit { limit });
+            };
         }
-        let op = g.node(id)?;
-        if !ready {
-            match op {
-                Op::Const(bits) => {
-                    let res = Rat::from_f64_exact(f64::from_bits(bits))
-                        .map(|r| Poly::constant_in(r, alloc));
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(res);
+        stack.push((root, false));
+        while let Some((id, ready)) = stack.pop() {
+            let idx = u32_to_usize(id.0);
+            if matches!(cache.get(idx), Some(Some(_))) {
+                continue;
+            }
+            let op = g.node(id)?;
+            if !ready {
+                match op {
+                    Op::Const(bits) => {
+                        let res = Rat::from_f64_exact(f64::from_bits(bits))
+                            .map(|r| Poly::constant_in(r, g.alloc()));
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(res);
+                        }
                     }
-                }
-                Op::Var(v) => {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(Some(Poly::var_in(v, alloc)));
+                    Op::Var(v) => {
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(Some(Poly::var_in(v, g.alloc())));
+                        }
                     }
-                }
-                Op::Neg(a) => {
-                    stack.push((id, true));
-                    stack.push((a, false));
-                }
-                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) => {
-                    stack.push((id, true));
-                    stack.push((b, false));
-                    stack.push((a, false));
-                }
-                Op::Pow(a, b) => {
-                    let valid_exp = g
-                        .node(b)?
-                        .as_const()
-                        .and_then(|exp_f| (0..=MAX_POLY_DEGREE).find(|&k| f64::from(k) == exp_f));
-                    if valid_exp.is_some() {
+                    Op::Neg(a) => {
                         stack.push((id, true));
                         stack.push((a, false));
-                    } else if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(None);
+                    }
+                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) => {
+                        stack.push((id, true));
+                        stack.push((b, false));
+                        stack.push((a, false));
+                    }
+                    Op::Pow(a, b) => {
+                        let valid_exp = g
+                            .node(b)?
+                            .as_const()
+                            .and_then(|exp_f| (0..=MAX_POLY_DEGREE).find(|&k| f64::from(k) == exp_f));
+                        if valid_exp.is_some() {
+                            stack.push((id, true));
+                            stack.push((a, false));
+                        } else if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(None);
+                        }
+                    }
+                    Op::Fma(a, b, c) => {
+                        stack.push((id, true));
+                        stack.push((c, false));
+                        stack.push((b, false));
+                        stack.push((a, false));
+                    }
+                    Op::Sin(_)
+                    | Op::Cos(_)
+                    | Op::Tan(_)
+                    | Op::Exp(_)
+                    | Op::Ln(_)
+                    | Op::Sqrt(_)
+                    | Op::Tanh(_)
+                    | Op::Abs(_)
+                    | Op::Select(_, _, _) => {
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(None);
+                        }
                     }
                 }
-                Op::Fma(a, b, c) => {
-                    stack.push((id, true));
-                    stack.push((c, false));
-                    stack.push((b, false));
-                    stack.push((a, false));
-                }
-                Op::Sin(_)
-                | Op::Cos(_)
-                | Op::Tan(_)
-                | Op::Exp(_)
-                | Op::Ln(_)
-                | Op::Sqrt(_)
-                | Op::Tanh(_)
-                | Op::Abs(_)
-                | Op::Select(_, _, _) => {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(None);
-                    }
-                }
+                continue;
             }
-            continue;
-        }
-        fn get_p<'c, A: Allocator + Copy>(
-            cache: &'c [Option<Option<Poly<A>>>],
-            e: ExprId,
-        ) -> Option<&'c Poly<A>> {
-            cache
-                .get(u32_to_usize(e.0))
-                .and_then(Option::as_ref)
-                .and_then(Option::as_ref)
-        }
-        let res: Option<Poly<A>> = match op {
-            Op::Neg(a) => get_p(&cache, a).and_then(|pa| pa.neg().ok()),
-            Op::Add(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => pa.add(pb).ok(),
-                _ => None,
-            },
-            Op::Sub(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => pa.sub(pb).ok(),
-                _ => None,
-            },
-            Op::Mul(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => pa.mul(pb).ok(),
-                _ => None,
-            },
-            Op::Div(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => match pb.as_const() {
-                    Some(c) if !c.is_zero() => {
-                        Rat::ONE.checked_div(c).ok().and_then(|inv| pa.scale(inv).ok())
-                    }
-                    _ => None,
+            fn get_p<'c, A: Allocator + Copy>(
+                cache: &'c [Option<Option<Poly<A>>>],
+                e: ExprId,
+            ) -> Option<&'c Poly<A>> {
+                cache
+                    .get(u32_to_usize(e.0))
+                    .and_then(Option::as_ref)
+                    .and_then(Option::as_ref)
+            }
+            let res: Option<Poly<A>> = match op {
+                Op::Neg(a) => get_p(&cache, a).and_then(|pa| pa.neg().ok()),
+                Op::Add(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
+                    (Some(pa), Some(pb)) => pa.add(pb).ok(),
+                    (None, _) | (Some(_), None) => None,
                 },
-                _ => None,
-            },
-            Op::Pow(a, b) => {
-                if let Some(exp_f) = g.node(b)?.as_const() {
-                    if let Some(exp_u) = (0..=MAX_POLY_DEGREE).find(|&k| f64::from(k) == exp_f) {
-                        get_p(&cache, a).and_then(|pa| pa.pow_u32(exp_u).ok())
+                Op::Sub(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
+                    (Some(pa), Some(pb)) => pa.sub(pb).ok(),
+                    (None, _) | (Some(_), None) => None,
+                },
+                Op::Mul(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
+                    (Some(pa), Some(pb)) => pa.mul(pb).ok(),
+                    (None, _) | (Some(_), None) => None,
+                },
+                Op::Div(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
+                    (Some(pa), Some(pb)) => pb.as_const().and_then(|c| pa.divide_by(c).ok()),
+                    (None, _) | (Some(_), None) => None,
+                },
+                Op::Pow(a, b) => {
+                    if let Some(exp_f) = g.node(b)?.as_const() {
+                        if let Some(exp_u) = (0..=MAX_POLY_DEGREE).find(|&k| f64::from(k) == exp_f) {
+                            get_p(&cache, a).and_then(|pa| pa.pow_u32(exp_u).ok())
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
                 }
+                Op::Fma(a, b, c) => match (get_p(&cache, a), get_p(&cache, b), get_p(&cache, c)) {
+                    (Some(pa), Some(pb), Some(pc)) => {
+                        pa.mul(pb).ok().and_then(|ab| ab.add(pc).ok())
+                    }
+                    (None, _, _) | (Some(_), None, _) | (Some(_), Some(_), None) => None,
+                },
+                Op::Const(_) | Op::Var(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_)
+                | Op::Exp(_) | Op::Ln(_) | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_)
+                | Op::Select(_, _, _) => None,
+            };
+            if let Some(slot) = cache.get_mut(idx) {
+                *slot = Some(res);
             }
-            Op::Fma(a, b, c) => match (get_p(&cache, a), get_p(&cache, b), get_p(&cache, c)) {
-                (Some(pa), Some(pb), Some(pc)) => {
-                    pa.mul(pb).ok().and_then(|ab| ab.add(pc).ok())
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(slot) = cache.get_mut(idx) {
-            *slot = Some(res);
         }
+        Ok(cache
+            .get_mut(u32_to_usize(root.0))
+            .and_then(Option::take)
+            .flatten())
     }
-    Ok(cache
-        .get_mut(u32_to_usize(root.0))
-        .and_then(Option::take)
-        .flatten())
 }
 
 /// Emit a canonical [`Poly`] back into [`ExprGraph`] as a clean sum of monomials.
@@ -981,15 +1138,14 @@ pub fn poly_to_expr<A: Allocator + Copy>(g: &mut ExprGraph<A>, poly: &Poly<A>) -
             None => term_expr,
             Some(prev) => {
                 if coeff.num() < 0 {
-                    let pos_c = i128::try_from(coeff.den())
-                        .ok()
-                        .and_then(|d| Rat::new(-coeff.num(), d).ok())
-                        .unwrap_or(*coeff);
+                    // Negate after conversion: MIN and denominators above i128::MAX
+                    // need no signed integer intermediate.
+                    let pos_c = -coeff.to_f64();
                     let pos_term = match mono_expr {
-                        None => g.lit(pos_c.to_f64()),
-                        Some(me) if pos_c.is_one() => me,
+                        None => g.lit(pos_c),
+                        Some(me) if coeff.is_neg_one() => me,
                         Some(me) => {
-                            let c_lit = g.lit(pos_c.to_f64());
+                            let c_lit = g.lit(pos_c);
                             g.mul(c_lit, me)
                         }
                     };
@@ -1019,7 +1175,8 @@ pub fn simplify_poly_expr<A: Allocator + Copy>(
                 let var_opt = match (pn.univariate_var(), pd.univariate_var()) {
                     (Some(Some(v1)), Some(Some(v2))) if v1 == v2 => Some(v1),
                     (Some(Some(v)), Some(None)) | (Some(None), Some(Some(v))) => Some(v),
-                    _ => None,
+                    (None, _) | (Some(_), None) | (Some(None), Some(None))
+                    | (Some(Some(_)), Some(Some(_))) => None,
                 };
                 if let Some(var) = var_opt {
                     if let Ok(common) = pn.gcd_univariate(&pd, var) {
@@ -1028,18 +1185,8 @@ pub fn simplify_poly_expr<A: Allocator + Copy>(
                                 (pn.div_rem_univariate(&common, var), pd.div_rem_univariate(&common, var))
                             {
                                 if rem_n.is_zero() && rem_d.is_zero() {
-                                    let reduced = if let Some(c) = rd.as_const() {
-                                        if let Ok(inv) = Rat::ONE.checked_div(c) {
-                                            if let Ok(scaled) = rn.scale(inv) {
-                                                poly_to_expr(g, &scaled)
-                                            } else {
-                                                let n_e = poly_to_expr(g, &rn);
-                                                let d_e = poly_to_expr(g, &rd);
-                                                g.div(n_e, d_e)
-                                            }
-                                        } else {
-                                            root
-                                        }
+                                    let reduced = if let Some(Ok(scaled)) = rd.as_const().map(|c| rn.divide_by(c)) {
+                                        poly_to_expr(g, &scaled)
                                     } else {
                                         let n_e = poly_to_expr(g, &rn);
                                         let d_e = poly_to_expr(g, &rd);

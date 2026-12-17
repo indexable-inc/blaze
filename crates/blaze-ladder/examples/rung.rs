@@ -3,6 +3,8 @@
 //! probe of a rung that is not running yet: `examplerun.sh blaze-ladder rung 7b-dyn`. A hosted
 //! program needs a host table and is refused here (`RunError::NoHost`); tests/hosted.rs runs it.
 
+#![forbid(unsafe_code)]
+
 #[path = "../tests/rungs/mod.rs"]
 pub mod rungs;
 

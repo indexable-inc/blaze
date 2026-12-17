@@ -17,8 +17,8 @@
 //! ```
 //!
 //! An entry reads the flag once and jumps: a call resolves old or new at that load. It
-//! changes no register a call passes anything in: x16 on AArch64 (the register a call
-//! through a word already holds its target in), none on x86-64.
+//! changes no argument register: on AArch64 x17 holds the flag and x16 the target,
+//! on x86-64 no register changes.
 //!
 //! # The stubs (launcher.md, section 1)
 //!
@@ -46,6 +46,9 @@ pub const STUB: usize = 16;
 /// The bytes of one entry thunk.
 #[cfg(target_arch = "aarch64")]
 pub const THUNK: usize = 16;
+/// Acquire a mutable slot or observe body word at the address in x16.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const LDAR_X16_X16: u32 = 0xc8df_fe10;
 /// The bytes of one entry thunk.
 #[cfg(target_arch = "x86_64")]
 pub const THUNK: usize = 8;
@@ -65,18 +68,22 @@ mod encode {
     pub(super) const ADR_X16_HERE: u32 = 0x1000_0010;
 
     /// `ldr x<reg>, <this instruction + delta>`: `delta` is a multiple of 4 within 1 MiB.
-    pub(super) const fn ldr_literal(reg: u32, delta: i64) -> u32 {
-        0x5800_0000 | ((((delta >> 2) as u32) & 0x7_ffff) << 5) | reg
+    pub(super) const fn ldr_literal(reg: u32, delta: u32) -> u32 {
+        0x5800_0000 | (((delta >> 2) & 0x7_ffff) << 5) | reg
     }
 
     /// `cbnz x<reg>, <this instruction + delta>`.
-    pub(super) const fn cbnz(reg: u32, delta: i64) -> u32 {
-        0xb500_0000 | ((((delta >> 2) as u32) & 0x7_ffff) << 5) | reg
+    pub(super) const fn cbnz(reg: u32, delta: u32) -> u32 {
+        0xb500_0000 | (((delta >> 2) & 0x7_ffff) << 5) | reg
     }
+}
 
-    /// `b <this instruction + delta>`: `delta` is a multiple of 4 within 128 MiB.
-    pub(super) const fn b(delta: i64) -> u32 {
-        0x1400_0000 | (((delta >> 2) as u32) & 0x03ff_ffff)
+/// Emit complete AArch64 words before any inline literals.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn emit<const N: usize, const M: usize>(code: &[u32; N], into: &mut [u8; M]) {
+    const { assert!(N <= M / 4) };
+    for (chunk, word) in into.chunks_exact_mut(4).zip(code) {
+        chunk.copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -84,24 +91,25 @@ mod encode {
 /// is set, else to `old`.
 #[cfg(target_arch = "aarch64")]
 pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], OutOfReach> {
+    use blaze_code::a64::{Reg, adr};
     use encode::{BR_X16, cbnz, ldr_literal};
 
-    let back = flag.wrapping_sub(at) as i64;
-    if back % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&back) {
-        return Err(OutOfReach { what: "a gate entry's load of its flag", from: at, to: flag });
+    let far = OutOfReach { what: "a gate entry's load of its flag", from: at, to: flag };
+    if flag % GATE_ALIGN != 0 || at % GATE_ALIGN != 0 {
+        return Err(far);
     }
+    // Acquire the commit before any subsequent slot read in the new body. Keep
+    // the destination in x16, the register inspected by asynchronous stack walks.
     let code = [
-        ldr_literal(16, back), //  0: ldr  x16, flag
-        cbnz(16, 12),          //  4: cbnz x16, 16
-        ldr_literal(16, 16),   //  8: ldr  x16, old (at 24)
-        BR_X16,                // 12: br   x16
-        ldr_literal(16, 16),   // 16: ldr  x16, new (at 32)
-        BR_X16,                // 20: br   x16
+        adr(Reg::X17, at, flag).map_err(|_| far)?, //  0: adr  x17, flag
+        0xc8df_fe31,                                //  4: ldar x17, [x17]
+        ldr_literal(16, 24),                        //  8: ldr  x16, new (at 32)
+        cbnz(17, 8),                                // 12: cbnz x17, 20
+        ldr_literal(16, 8),                         // 16: ldr  x16, old (at 24)
+        BR_X16,                                     // 20: br   x16
     ];
     let mut bytes = [0; 40];
-    for (index, word) in code.iter().enumerate() {
-        bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
-    }
+    emit(&code, &mut bytes);
     bytes[24..32].copy_from_slice(&old.to_le_bytes());
     bytes[32..40].copy_from_slice(&new.to_le_bytes());
     Ok(bytes)
@@ -111,10 +119,13 @@ pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], Ou
 /// is set, else to `old`.
 #[cfg(target_arch = "x86_64")]
 pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], OutOfReach> {
+    // Both the commit load and the inline target words must be naturally aligned.
+    let far = OutOfReach { what: "a gate entry's load of its flag", from: at, to: flag };
+    if flag % GATE_ALIGN != 0 || at % GATE_ALIGN != 0 {
+        return Err(far);
+    }
     // The compare is 8 bytes long, and its displacement counts from its end.
-    let Ok(back) = i32::try_from(flag.wrapping_sub(at + 8) as i64) else {
-        return Err(OutOfReach { what: "a gate entry's load of its flag", from: at, to: flag });
-    };
+    let back = i32::try_from(i128::from(flag) - i128::from(at) - 8).map_err(|_| far)?;
     let mut bytes = [0xcc; 40];
     //  0: cmp qword ptr [rip + flag], 0
     bytes[0..3].copy_from_slice(&[0x48, 0x83, 0x3d]);
@@ -132,25 +143,26 @@ pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], Ou
 }
 
 /// The entry thunk at address `at` of the slot whose word is at `word`:
-/// `adrp x16, word; ldr x16, [x16, word's offset in its page]; br x16`.
+/// `adrp x16, word; add x16, x16, #lo12; ldar x16, [x16]; br x16`.
 #[cfg(target_arch = "aarch64")]
 pub fn thunk(at: u64, word: u64) -> Result<[u8; THUNK], OutOfReach> {
-    use blaze_code::a64::{adrp_to, lo12};
+    use blaze_code::a64::{add_lo12, adrp_to};
     use encode::BR_X16;
 
-    /// `adrp x16, 0` and `ldr x16, [x16, #0]`, whose fields blaze-code's one encoders fill.
+    /// `adrp x16, 0`.
     const ADRP_X16: u32 = 0x9000_0010;
-    const LDR_X16_X16: u32 = 0xf940_0210;
+    const ADD_X16_X16: u32 = 0x9100_0210;
     let far = OutOfReach { what: "an entry thunk's load of its word", from: at, to: word };
+    if word % 8 != 0 || at % 4 != 0 {
+        return Err(far);
+    }
     // The page: refused past 4 GiB of pages by the encoder itself, whoever calls it.
     let page = adrp_to(ADRP_X16, at, word).map_err(|_| far)?;
-    // The 8-byte load's offset in the page: refused unless the word is 8-aligned.
-    let load = lo12(LDR_X16_X16, word, 3).ok_or(far)?;
-    let code = [page, load, BR_X16, 0];
+    // LDAR pairs with the slot publication and has no immediate offset.
+    let address = add_lo12(ADD_X16_X16, word);
+    let code = [page, address, LDAR_X16_X16, BR_X16];
     let mut bytes = [0; THUNK];
-    for (index, instruction) in code.iter().enumerate() {
-        bytes[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
-    }
+    emit(&code, &mut bytes);
     Ok(bytes)
 }
 
@@ -158,10 +170,13 @@ pub fn thunk(at: u64, word: u64) -> Result<[u8; THUNK], OutOfReach> {
 /// `jmp qword ptr [rip + word]`.
 #[cfg(target_arch = "x86_64")]
 pub fn thunk(at: u64, word: u64) -> Result<[u8; THUNK], OutOfReach> {
+    // A split load could tear across a concurrent atomic slot publication.
+    let far = OutOfReach { what: "an entry thunk's load of its word", from: at, to: word };
+    if word % 8 != 0 {
+        return Err(far);
+    }
     // The jump is 6 bytes long, and its displacement counts from its end.
-    let Ok(to) = i32::try_from(word.wrapping_sub(at + 6) as i64) else {
-        return Err(OutOfReach { what: "an entry thunk's load of its word", from: at, to: word });
-    };
+    let to = i32::try_from(i128::from(word) - i128::from(at) - 6).map_err(|_| far)?;
     let mut bytes = [0xcc; THUNK];
     bytes[0..2].copy_from_slice(&[0xff, 0x25]);
     bytes[2..6].copy_from_slice(&to.to_le_bytes());
@@ -181,9 +196,7 @@ pub fn stub_head(context: u64, entry: u64) -> [u8; STUB_HEAD] {
         BR_X15,              // 12: br  x15
     ];
     let mut bytes = [0; STUB_HEAD];
-    for (index, word) in code.iter().enumerate() {
-        bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
-    }
+    emit(&code, &mut bytes);
     bytes[16..24].copy_from_slice(&context.to_le_bytes());
     bytes[24..32].copy_from_slice(&entry.to_le_bytes());
     bytes
@@ -193,15 +206,15 @@ pub fn stub_head(context: u64, entry: u64) -> [u8; STUB_HEAD] {
 /// `adr x16, .; b head`.
 #[cfg(target_arch = "aarch64")]
 pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
-    use encode::{ADR_X16_HERE, b};
+    use encode::ADR_X16_HERE;
 
-    let at = STUB_HEAD as u64 + u64::from(slot) * STUB as u64;
+    let at = crate::wide(STUB_HEAD) + u64::from(slot) * crate::wide(STUB);
     if at + 4 >= 1 << 27 {
         return Err(OutOfReach { what: "a stub's branch to the head", from: at, to: 0 });
     }
     let mut bytes = [0; STUB];
     bytes[0..4].copy_from_slice(&ADR_X16_HERE.to_le_bytes());
-    bytes[4..8].copy_from_slice(&b(-(at as i64 + 4)).to_le_bytes());
+    bytes[4..8].copy_from_slice(&blaze_code::a64::b(at + 4, 0)?.to_le_bytes());
     Ok(bytes)
 }
 
@@ -222,7 +235,7 @@ pub fn stub_head(context: u64, entry: u64) -> [u8; STUB_HEAD] {
 /// `lea r11, [rip - 7]; jmp head`.
 #[cfg(target_arch = "x86_64")]
 pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
-    let at = STUB_HEAD as u64 + u64::from(slot) * STUB as u64;
+    let at = crate::wide(STUB_HEAD) + u64::from(slot) * crate::wide(STUB);
     // The jump's displacement counts from its end, 12 bytes into the stub.
     let Ok(back) = i32::try_from(at + 12) else {
         return Err(OutOfReach { what: "a stub's jump to the head", from: at, to: 0 });
@@ -249,6 +262,8 @@ pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
 /// does not follow the C convention on entry (its arguments are two stacked words) or on exit (it
 /// leaves by a jump through the slot's word).
 #[cfg(target_arch = "aarch64")]
+// SAFETY: the head supplies both stacked words. Naked entry lets the assembly
+// consume them before any frame setup and preserve the caller's link register.
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
     core::arch::naked_asm!(
@@ -282,10 +297,32 @@ pub unsafe extern "C" fn resolver() {
         "ldp x0, x1, [sp, #16]",
         "ldp x29, x30, [sp], #224",
         // The call again, as every call is made: load the word, jump.
-        "ldr x16, [x17]",
+        "ldar x16, [x17]",
         "br x16",
         resolve = sym crate::table::resolve,
     )
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn slot_and_commit_loads_acquire_the_published_target() {
+    use blaze_code::a64::{adr_target, adrp_add_target, read32};
+
+    let code = thunk(0x4000, 0x1ff8).expect("aligned slot");
+    assert_eq!(read32(&code, 4), 0x913f_e210); // add x16, x16, #0xff8
+    assert_eq!(adrp_add_target(read32(&code, 0), read32(&code, 4), 0x4000), Some(0x1ff8));
+    assert_eq!(read32(&code, 8), 0xc8df_fe10); // ldar x16, [x16]
+    assert_eq!(read32(&code, 12), encode::BR_X16);
+    assert!(thunk(0x4000, 0x1ffc).is_err());
+
+    let gate = gate_entry(0x4000, 0x3ff8, 8, 16).expect("aligned gate");
+    assert_eq!(adr_target(read32(&gate, 0), 0x4000), Some(0x3ff8));
+    assert_eq!(read32(&gate, 4), 0xc8df_fe31); // ldar x17, [x17]
+    assert_eq!(read32(&gate, 8), 0x5800_00d0); // ldr x16, .+24
+    assert_eq!(read32(&gate, 12), 0xb500_0051); // cbnz x17, .+8
+    assert_eq!(read32(&gate, 16), 0x5800_0050); // ldr x16, .+8
+    assert_eq!(read32(&gate, 20), encode::BR_X16);
+    assert!(gate_entry(0x4000, 0x3ffc, 8, 16).is_err());
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -316,6 +353,8 @@ fn stub_head_stacks_stub_and_context_before_branching() {
 /// does not follow the C convention on entry (its arguments are r11 and a word on the stack)
 /// or on exit (it leaves by a jump through the slot's word).
 #[cfg(all(target_arch = "x86_64", unix))]
+// SAFETY: naked entry leaves the head's context at [rsp] and stub in r11.
+// The tail jump must see the original return address after popping the context.
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
     core::arch::naked_asm!(
@@ -372,7 +411,14 @@ pub unsafe extern "C" fn resolver() {
 
 /// Windows x64 ABI variant of [`resolver`]: passes `(stub, context)` in `(rcx, rdx)` with
 /// 32 bytes of Win64 shadow space and preserves volatile `xmm0..xmm5` plus GP argument regs.
+///
+/// # Safety
+/// Enter only through the stub head with a live stub in r11, its live launcher
+/// context pushed above the return address, and the target's arguments intact.
+/// No unwind may cross the resolver.
 #[cfg(all(target_arch = "x86_64", windows))]
+// SAFETY: naked entry preserves the head's stack layout. The assembly supplies
+// its own shadow space for resolve and removes the context before tail jumping.
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
     core::arch::naked_asm!(

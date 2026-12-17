@@ -30,7 +30,9 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{ABTreeMap, ADeque, Alloc, BTreeMap, BrandedAlloc, DropWith, VecDeque, soa};
+use blaze_own::blaze_int::idx;
+use blaze_own::cap::{BTreeMap, VecDeque};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, soa};
 
 use crate::guarded::GuardedVec;
 #[cfg(test)]
@@ -201,7 +203,7 @@ enum State {
     Queued { snapshot: Snapshot },
     Optimizing { snapshot: Snapshot },
     /// Waits for `left` records to be made; holds no worker.
-    Blocked { snapshot: Snapshot, left: u32 },
+    Blocked { snapshot: Snapshot, left: usize },
     Optimized,
     Failed,
     Dropped,
@@ -212,17 +214,17 @@ enum State {
 pub struct Tier<'id, 'a> {
     alloc: Alloc<'a>,
     slots: Rows<'id>,
-    queue: ADeque<'a, SlotId>,
+    queue: VecDeque<SlotId>,
     workers: u32,
     running: u32,
     snapshot: Snapshot,
     /// Sorted by slot: one insert a hot function, the few the tier ever optimizes.
-    records: ABTreeMap<'a, SlotId, Optimized<'a>>,
+    records: BTreeMap<SlotId, Optimized<'a>>,
     /// Hashed, not sorted: every record adds a key for each body it absorbed, in no order, so a
     /// sorted vector would shift its tail on almost every insert.
     inlined_into: Map<CodeId, GuardedVec<'a, SlotId>, FixedState, Alloc<'a>>,
     /// Each record being made, and the jobs that lack it: the few in flight.
-    making: ABTreeMap<'a, RecordKey, GuardedVec<'a, SlotId>>,
+    making: BTreeMap<RecordKey, GuardedVec<'a, SlotId>>,
 }
 
 impl<'id, 'a> Tier<'id, 'a> {
@@ -237,31 +239,39 @@ impl<'id, 'a> Tier<'id, 'a> {
             return Err(Error::Config { what: "no worker" });
         }
         let raw = *alloc.alloc();
-        let rows = Rows::from_elem_in(
+        let count = idx(slots);
+        let rows = Rows::try_from_elem_in(
             alloc,
             Row { state: State::Fast, instance: None },
-            slots as usize,
-        );
+            count,
+        ).map_err(|cause| Error::Config {
+            what: match cause {
+                AllocFailure::CapacityOverflow { .. } => "tier table exceeds address space",
+                AllocFailure::Refused { .. } => "allocator refused tier table",
+            },
+        })?;
         Ok(Tier {
             slots: rows,
-            queue: VecDeque::new_in(raw),
+            queue: VecDeque::new(),
             workers,
             running: 0,
             snapshot,
-            records: BTreeMap::new_in(raw),
+            records: BTreeMap::new(),
             inlined_into: Map::new(MapOpts { hasher: FixedState, alloc: raw, capacity: None }),
-            making: BTreeMap::new_in(raw),
+            making: BTreeMap::new(),
             alloc: raw,
         })
     }
 
-    fn state(&mut self, slot: SlotId) -> &mut State {
-        &mut self.slots.states_mut()[slot.index()]
+    fn state(&mut self, slot: SlotId) -> Result<&mut State, Error> {
+        let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+        self.slots.states_mut().get_mut(slot.index()).ok_or(Error::NoSlot { slot, slots })
     }
 
     /// The instance a slot past `Fast` runs: [`Tier::hot`] set it before the state left `Fast`.
-    fn instance(&self, slot: SlotId) -> InstanceKey {
-        self.slots.instances()[slot.index()].expect("a slot past `Fast` was given its instance by `hot`")
+    fn instance(&self, slot: SlotId) -> Result<InstanceKey, Error> {
+        self.slots.instances().get(slot.index()).copied().flatten()
+            .ok_or(Error::Config { what: "hot slot has no instance" })
     }
 
     /// `slot`, which runs `instance`, is hot: queued, and started if a worker is free.
@@ -271,49 +281,51 @@ impl<'id, 'a> Tier<'id, 'a> {
         instance: InstanceKey,
         out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
-        let slots = self.slots.len() as u32;
+        let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
         let snapshot = self.snapshot;
-        let Some(state) = self.slots.states_mut().get_mut(slot.index()) else {
+        let (states, instances) = self.slots.columns_mut();
+        let Some((state, current)) = states.get_mut(slot.index()).zip(instances.get_mut(slot.index())) else {
             return Err(Error::NoSlot { slot, slots });
         };
         if *state != State::Fast {
             return Err(Error::Twice { slot });
         }
         *state = State::Queued { snapshot };
-        self.slots.instances_mut()[slot.index()] = Some(instance);
-        self.queue.push_back(slot);
-        self.pump(out);
-        Ok(())
+        *current = Some(instance);
+        with alloc = self.alloc { self.queue.push_back(slot) };
+        self.pump(out)
     }
 
-    fn pump(&mut self, out: &mut GuardedVec<'_, Effect>) {
+    fn pump(&mut self, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         while self.running < self.workers {
-            let Some(slot) = self.queue.pop_front() else { return };
-            let State::Queued { snapshot } = *self.state(slot) else { continue };
+            let Some(slot) = self.queue.pop_front() else { break };
+            let State::Queued { snapshot } = *self.state(slot)? else { continue };
             if snapshot < self.snapshot {
-                *self.state(slot) = State::Dropped;
+                *self.state(slot)? = State::Dropped;
                 out.push(Effect::Dropped { slot, snapshot });
                 continue;
             }
-            *self.state(slot) = State::Optimizing { snapshot };
+            let instance = self.instance(slot)?;
+            *self.state(slot)? = State::Optimizing { snapshot };
             self.running += 1;
-            let instance = self.instance(slot);
             out.push(Effect::Optimize(Job { slot, instance, snapshot }));
         }
+        Ok(())
     }
 
     /// The end of one entry of `job`.
     pub fn done(&mut self, job: Job, ended: Ended<'_, 'a>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         let Job { slot, snapshot, instance } = job;
-        if self.slots.states().get(slot.index()) != Some(&State::Optimizing { snapshot }) {
+        if self.slots.states().get(slot.index()) != Some(&State::Optimizing { snapshot })
+            || self.instance(slot)? != instance
+        {
             return Err(Error::NotRunning { slot, snapshot });
         }
         self.running -= 1;
         if snapshot < self.snapshot {
-            *self.state(slot) = State::Dropped;
+            *self.state(slot)? = State::Dropped;
             out.push(Effect::Dropped { slot, snapshot });
-            self.pump(out);
-            return Ok(());
+            return self.pump(out);
         }
         match ended {
             Ended::Record(optimized) => {
@@ -322,72 +334,76 @@ impl<'id, 'a> Tier<'id, 'a> {
                         .inlined_into
                         .entry(each.code)
                         .or_insert_with(|| GuardedVec::new_in(self.alloc));
-                    if !callers.contains(&slot) {
+                    // Only this call can append this slot. Repeated uses of the same
+                    // code in its record therefore always find it at the tail.
+                    if callers.last() != Some(&slot) {
                         callers.push(slot);
                     }
                 }
                 let code = optimized.code;
-                self.records.insert(slot, optimized);
-                *self.state(slot) = State::Optimized;
+                with alloc = self.alloc { self.records.insert(slot, optimized); }
+                *self.state(slot)? = State::Optimized;
                 out.push(Effect::File { slot });
                 out.push(Effect::Publish { slot, code });
             }
             Ended::Need(keys) => {
                 if keys.is_empty() {
-                    *self.state(slot) = State::Failed;
+                    *self.state(slot)? = State::Failed;
+                    self.pump(out)?;
                     return Err(Error::EmptyNeed { slot });
                 }
                 let mut left = 0;
                 for key in keys {
                     match self.making.get_mut(key) {
-                        Some(jobs) if jobs.contains(&slot) => continue,
+                        // Re-entry requires every prior wait list to have been removed.
+                        // Only a duplicate in this very Need can already contain slot.
+                        Some(jobs) if jobs.last() == Some(&slot) => continue,
                         Some(jobs) => jobs.push(slot),
                         None => {
                             let mut jobs = GuardedVec::new_in(self.alloc);
                             jobs.push(slot);
-                            self.making.insert(*key, jobs);
+                            with alloc = self.alloc { self.making.insert(*key, jobs); }
                             out.push(Effect::Make { key: *key });
                         }
                     }
                     left += 1;
                 }
-                *self.state(slot) = State::Blocked { snapshot, left };
+                *self.state(slot)? = State::Blocked { snapshot, left };
             }
             Ended::Failed(why) => {
-                *self.state(slot) = State::Failed;
+                *self.state(slot)? = State::Failed;
                 let error = CompileError { function: instance, slot, why };
                 out.push(Effect::Failed { slot, error });
             }
         }
-        self.pump(out);
-        Ok(())
+        self.pump(out)
     }
 
     /// The record `key` was made (or could not be): each job that lacked it is entered again
     /// once it lacks nothing, or fails.
     pub fn made(&mut self, key: RecordKey, result: Result<(), Why>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
-        let Some(jobs) = self.making.remove(&key) else {
+        let jobs = with alloc = self.alloc { self.making.remove(&key) };
+        let Some(jobs) = jobs else {
             return Err(Error::NotNeeded { key });
         };
         for &slot in &jobs {
-            let State::Blocked { snapshot, left } = *self.state(slot) else { continue };
+            let State::Blocked { snapshot, left } = *self.state(slot)? else { continue };
             match result {
                 Err(why) => {
-                    *self.state(slot) = State::Failed;
-                    let error = CompileError { function: self.instance(slot), slot, why };
+                    *self.state(slot)? = State::Failed;
+                    let error = CompileError { function: self.instance(slot)?, slot, why };
                     out.push(Effect::Failed { slot, error });
                 }
                 Ok(()) if left > 1 => {
-                    *self.state(slot) = State::Blocked { snapshot, left: left - 1 };
+                    *self.state(slot)? = State::Blocked { snapshot, left: left - 1 };
                 }
                 Ok(()) => {
-                    *self.state(slot) = State::Queued { snapshot };
-                    self.queue.push_front(slot);
+                    *self.state(slot)? = State::Queued { snapshot };
+                    with alloc = self.alloc { self.queue.push_front(slot) };
                 }
             }
         }
-        self.pump(out);
-        Ok(())
+        self.pump(out)
     }
 
     /// A newer snapshot exists: what runs or is blocked now is dropped when it ends or is
@@ -397,10 +413,12 @@ impl<'id, 'a> Tier<'id, 'a> {
             return Err(Error::NotNewer { asked: snapshot, at: self.snapshot });
         }
         self.snapshot = snapshot;
+        let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
         let states = self.slots.states_mut();
-        for slot in self.queue.drain(..) {
-            if let State::Queued { .. } = states[slot.index()] {
-                states[slot.index()] = State::Dropped;
+        while let Some(slot) = self.queue.pop_front() {
+            let state = states.get_mut(slot.index()).ok_or(Error::NoSlot { slot, slots })?;
+            if let State::Queued { .. } = *state {
+                *state = State::Dropped;
             }
         }
         Ok(())
@@ -420,9 +438,12 @@ impl<'id, 'a> Tier<'id, 'a> {
         self.running
     }
 
-    /// Consumes the tier, freeing its slot table in `alloc`.
+    /// Free the slot table in `alloc` and the queue and maps in their original grant.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.queue.drop_with(self.alloc);
+        self.records.drop_with(self.alloc);
+        self.making.drop_with(self.alloc);
         self.slots.free(alloc);
     }
 }

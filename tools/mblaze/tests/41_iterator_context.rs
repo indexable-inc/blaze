@@ -21,6 +21,12 @@ mod digest_context {
 
 struct Id([u8; 2]);
 
+impl Id {
+    fn parse(bytes: &[u8]) -> Result<Self, DecodeError> {
+        decode(bytes).map(Id)
+    }
+}
+
 struct Oid([u8; 20]);
 
 enum DecodeError {
@@ -133,7 +139,111 @@ fn is_middle(value: u32) -> bool {
     }
 }
 
+fn borrowed_tail(bytes: &[u8]) -> Result<(usize, u8), u8> {
+    let &[first, ref tail @ ..] = bytes else { return Err(1u8) };
+    let mut data = [0; 4];
+    let prefix = data.get_mut(..tail.len()).ok_or(2u8)?;
+    prefix.copy_from_slice(tail);
+    Ok((prefix.len(), first + *prefix.first().ok_or(3u8)?))
+}
+
+fn extract_byte(word: u32, shift: u32) -> u8 {
+    (word >> shift) as u8
+}
+
+fn rebuild_word(word: u32) -> u32 {
+    let mut lanes = [0; 4];
+    for (slot, shift) in lanes.iter_mut().zip([0, 8, 16, 24]) {
+        *slot = Some(word).map_or(0, |value| extract_byte(value, shift));
+    }
+    u32::from_le_bytes(lanes)
+}
+
+fn prefix_len(items: &[u32; 3], n: usize) -> usize {
+    let [one @ .., _, _] = items;
+    let [two @ .., _] = items;
+    let prefix: &[u32] = match n {
+        1 => one,
+        2 => two,
+        _ => items,
+    };
+    let (slice, count): (&[u32], _) = match n {
+        0 => (&[], None),
+        _ => (prefix, Some(n)),
+    };
+    assert_eq!(slice.len(), count.unwrap_or(0));
+    slice.len()
+}
+
+struct Mapped {
+    value: Option<(u32, u8)>,
+}
+
+fn mapped_value(source: Option<(u32, u16)>, input: Option<u8>) -> Mapped {
+    // The output field constrains the unsuffixed integer inside the callback.
+    let (tag, value) = match source {
+        Some((key, _)) => {
+            let saved = key;
+            (saved, input.map(|byte| (0, byte)))
+        }
+        None => (1u32, None),
+    };
+    assert!(tag > 0);
+    Mapped { value }
+}
+
+trait Length: Sized {
+    fn from_usize(value: usize) -> Option<Self>;
+}
+
+impl Length for u16 {
+    fn from_usize(value: usize) -> Option<Self> {
+        match u16::try_from(value) {
+            Ok(n) => Some(n),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Length for usize {
+    fn from_usize(value: usize) -> Option<Self> {
+        Some(value)
+    }
+}
+
+fn next_len<I: Length>(len: usize) -> Option<I> {
+    len.checked_add(1).and_then(I::from_usize)
+}
+
 fn main() {
+    assert_eq!(next_len::<u16>(6), Some(7u16));
+    assert_eq!(next_len::<u16>(65535), None);
+    assert_eq!(next_len::<usize>(8), Some(9usize));
+    assert_eq!(Some(5usize).map(u16::from_usize), Some(Some(5u16)));
+    let bytes: Result<&[u8], DecodeError> = Ok(&[3u8]);
+    assert!(matches!(bytes.and_then(Id::parse), Ok(Id([3, 3]))));
+
+    // None is a variant, not a binding of the scrutinee's type. There is
+    // no destination annotation to override an incorrect sibling-arm hint.
+    let source = Some((2u32, 7u16));
+    let (tag, mapped_byte) = match source {
+        Some((key, _)) => {
+            let saved = key;
+            (saved, Some(9u8).map(|byte| (0u32, byte)))
+        }
+        None => (1u32, None),
+    };
+    assert!(tag == 2 && mapped_byte == Some((0u32, 9u8)));
+    assert!(mapped_value(Some((2u32, 7u16)), Some(9u8)).value == Some((0u32, 9u8)));
+    assert!(mapped_value(None, Some(9u8)).value.is_none());
+    assert_eq!(rebuild_word(0x12345678), 0x12345678);
+    for n in 0usize..=3 {
+        assert_eq!(prefix_len(&[1, 2, 3], n), n);
+    }
+    assert_eq!(borrowed_tail(&[1u8, 3, 5]), Ok((2usize, 4u8)));
+    assert_eq!(borrowed_tail(&[]), Err(1u8));
+    assert_eq!(borrowed_tail(&[7u8]), Err(3u8));
+    assert_eq!(borrowed_tail(&[0u8; 6]), Err(2u8));
     assert!(!is_middle(0));
     assert!(is_middle(0x7000_0001));
     assert!(!is_middle(0x7000_0003));

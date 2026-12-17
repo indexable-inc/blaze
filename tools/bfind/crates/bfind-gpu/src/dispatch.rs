@@ -1,16 +1,16 @@
 //! Deterministic `#![no_std]` CPU compute dispatch helpers backed by [`gpu::cpu::dispatch_compute`]
-//! and [`gpu::compute::check_launch`].
+//! and [`gpu::compute::check_launch_entry_covered`].
 //!
 //! Each helper validates input shapes, verifies the dispatch [`Grid`] against the kernel's
-//! [`gpu::EntryDesc`] via [`gpu::compute::check_launch`], and executes the exact `#[gpu::kernel]`
+//! [`gpu::EntryDesc`] via [`gpu::compute::check_launch_entry_covered`], and executes the exact `#[gpu::kernel]`
 //! function across all workgroups on CPU with zero `unsafe`.
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_int::Int;
-use blaze_own::{AllocFailure, Vec};
-use gpu::compute::{Grid, LaunchError, LaunchProof, check_launch};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
+use gpu::compute::{Grid, LaunchError, LaunchProof, check_launch_entry_covered};
 use gpu::cpu::dispatch_compute;
 use gpu::prelude::{RawOut, UVec4, Vec4, uvec4};
 
@@ -43,7 +43,7 @@ pub enum DispatchError {
         required: usize,
         actual: usize,
     },
-    /// Pre-dispatch verification via [`gpu::compute::check_launch`] failed.
+    /// Pre-dispatch verification via [`gpu::compute::check_launch_entry_covered`] failed.
     Launch(LaunchError),
     /// Explicit allocator refused an allocation in an `*_in` convenience helper.
     Alloc(AllocFailure),
@@ -78,79 +78,78 @@ impl fmt::Display for DispatchError {
             Self::OutputTooSmall { required, actual } => {
                 write!(f, "bfind-gpu: output slice length {actual} < required {required}")
             }
-            Self::Launch(err) => write!(f, "bfind-gpu: check_launch failed: {err:?}"),
+            Self::Launch(err) => write!(f, "bfind-gpu: check_launch_entry_covered failed: {err:?}"),
             Self::Alloc(err) => write!(f, "bfind-gpu: allocation failed: {err:?}"),
         }
     }
 }
 
-/// Validates a 1D tail-padded [`Grid::cover`] launch against `entry` using [`check_launch`].
-///
-/// Note: [`gpu::compute::check_launch`] requires `output_len >= grid.thread_count()` (the
-/// workgroup-padded count). Because all `bfind-gpu` kernels guard tail lanes with bounds checks
-/// and [`gpu::compute::Out::try_write`], we check `actual_out_len >= doc_count` and pass the
-/// padded thread count to `check_launch` so unpadded caller slices work without wasting memory
-/// while still proving stage, workgroup dimensions, and `MAX_THREADS`.
+fn batch_count(buffer: &'static str, len: usize, stride: usize) -> Result<usize, DispatchError> {
+    if stride == 0 || len % stride != 0 {
+        return Err(DispatchError::MisalignedBuffer { buffer, len, stride });
+    }
+    Ok(len / stride)
+}
+
+fn clause_count(clauses: &[UVec4]) -> Result<u32, DispatchError> {
+    let got = batch_count("clauses", clauses.len(), BLOOM_WORDS_UVEC4)?;
+    match got.narrow::<u32>() {
+        Ok(n) if n <= MAX_BLOOM_CLAUSES => Ok(n),
+        Ok(_) | Err(_) => Err(DispatchError::TooManyClauses { got, max: MAX_BLOOM_CLAUSES }),
+    }
+}
+
+/// Validate the logical output length. Tail threads never need storage.
 fn verify_1d_launch(
     entry: &gpu::EntryDesc,
-    doc_count: usize,
-    actual_out_len: usize,
-) -> Result<(Grid, LaunchProof), DispatchError> {
-    if actual_out_len < doc_count {
-        return Err(DispatchError::OutputTooSmall { required: doc_count, actual: actual_out_len });
+    count: usize,
+    output_len: usize,
+) -> Result<(LaunchProof, u32), DispatchError> {
+    if output_len < count {
+        return Err(DispatchError::OutputTooSmall { required: count, actual: output_len });
     }
-    let Ok(doc_count_u32) = doc_count.narrow::<u32>() else {
-        return Err(DispatchError::DocumentCountOverflow { count: doc_count });
+    // Retain the original usize in the public overflow diagnostic.
+    let Ok(n) = count.narrow::<u32>() else {
+        return Err(DispatchError::DocumentCountOverflow { count });
     };
-    let grid = Grid::cover(doc_count_u32, WORKGROUP_SIZE);
-    let Ok(padded_len) = grid.thread_count().narrow::<usize>() else {
-        return Err(DispatchError::DocumentCountOverflow { count: doc_count });
-    };
-    let proof = check_launch(entry, grid, padded_len)?;
-    Ok((grid, proof))
+    let proof = check_launch_entry_covered(entry, Grid::cover(n, WORKGROUP_SIZE), count, output_len)?;
+    Ok((proof, n))
+}
+
+/// Check the grid before reserving or initializing a potentially oversized output.
+fn batch_output<'a, T: Copy>(
+    entry: &gpu::EntryDesc,
+    count: usize,
+    zero: T,
+    storage: Alloc<'a>,
+) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + use<'a, T>>, DispatchError> {
+    verify_1d_launch(entry, count, count)?;
+    let out = with alloc = storage { Vec::try_from_elem(zero, count)? };
+    Ok(LinearGuard::new(out, move |v| v.drop_with(storage)))
 }
 
 /// Dispatches [`cosine_similarity_64`] on CPU via [`gpu::cpu::dispatch_compute`], writing `N`
 /// cosine scores into `scores[..N]` (where `N = docs.len() / 16`).
-///
-/// Returns the [`LaunchProof`] produced by [`gpu::compute::check_launch`].
 pub fn dispatch_cosine_batch(
     query: &[Vec4; COSINE_LANES],
     docs: &[Vec4],
     scores: &mut [f32],
 ) -> Result<LaunchProof, DispatchError> {
-    if !docs.len().is_multiple_of(COSINE_LANES) {
-        return Err(DispatchError::MisalignedBuffer {
-            buffer: "docs",
-            len: docs.len(),
-            stride: COSINE_LANES,
-        });
-    }
-    let doc_count = docs.len() / COSINE_LANES;
-    let (grid, proof) = verify_1d_launch(&cosine_similarity_64::ENTRY, doc_count, scores.len())?;
-    let raw_out = RawOut::from_slice(&mut scores[..doc_count]);
-    dispatch_compute(grid, |t| cosine_similarity_64(t, query, docs, raw_out));
+    let count = batch_count("docs", docs.len(), COSINE_LANES)?;
+    let (proof, _) = verify_1d_launch(&cosine_similarity_64::ENTRY, count, scores.len())?;
+    let raw_out = RawOut::from_slice(scores);
+    dispatch_compute(proof.grid(), |t| cosine_similarity_64(t, query, docs, raw_out))?;
     Ok(proof)
 }
 
-/// Explicit-allocator variant of [`dispatch_cosine_batch`] returning a `blaze_own::Vec<f32, A>`.
-pub fn dispatch_cosine_batch_in<A: Allocator>(
+/// [`dispatch_cosine_batch`] with output storage guarded by its allocation grant.
+pub fn dispatch_cosine_batch_in<'a>(
     query: &[Vec4; COSINE_LANES],
     docs: &[Vec4],
-    alloc: A,
-) -> Result<Vec<f32, A>, DispatchError> {
-    if !docs.len().is_multiple_of(COSINE_LANES) {
-        return Err(DispatchError::MisalignedBuffer {
-            buffer: "docs",
-            len: docs.len(),
-            stride: COSINE_LANES,
-        });
-    }
-    let doc_count = docs.len() / COSINE_LANES;
-    let mut out = Vec::try_with_capacity_in(doc_count, alloc)?;
-    for _ in 0..doc_count {
-        out.try_push(0.0).map_err(|r| r.why)?;
-    }
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
+    let count = batch_count("docs", docs.len(), COSINE_LANES)?;
+    let mut out = batch_output(&cosine_similarity_64::ENTRY, count, 0.0, alloc)?;
     dispatch_cosine_batch(query, docs, out.as_mut_slice())?;
     Ok(out)
 }
@@ -166,57 +165,24 @@ pub fn dispatch_trigram_filter(
     clauses: &[UVec4],
     matches: &mut [u32],
 ) -> Result<LaunchProof, DispatchError> {
-    if !docs.len().is_multiple_of(BLOOM_WORDS_UVEC4) {
-        return Err(DispatchError::MisalignedBuffer {
-            buffer: "docs",
-            len: docs.len(),
-            stride: BLOOM_WORDS_UVEC4,
-        });
-    }
-    if !clauses.len().is_multiple_of(BLOOM_WORDS_UVEC4) {
-        return Err(DispatchError::MisalignedBuffer {
-            buffer: "clauses",
-            len: clauses.len(),
-            stride: BLOOM_WORDS_UVEC4,
-        });
-    }
-    let clause_count = clauses.len() / BLOOM_WORDS_UVEC4;
-    if clause_count > MAX_BLOOM_CLAUSES.widen_to::<usize>() {
-        return Err(DispatchError::TooManyClauses { got: clause_count, max: MAX_BLOOM_CLAUSES });
-    }
-    let doc_count = docs.len() / BLOOM_WORDS_UVEC4;
-    let (grid, proof) = verify_1d_launch(&trigram_bloom_filter::ENTRY, doc_count, matches.len())?;
-
-    let Ok(clause_count_u32) = clause_count.narrow::<u32>() else {
-        return Err(DispatchError::TooManyClauses { got: clause_count, max: MAX_BLOOM_CLAUSES });
-    };
-    let Ok(doc_count_u32) = doc_count.narrow::<u32>() else {
-        return Err(DispatchError::DocumentCountOverflow { count: doc_count });
-    };
-    let params = uvec4(clause_count_u32, doc_count_u32, 0, 0);
-    let raw_out = RawOut::from_slice(&mut matches[..doc_count]);
-    dispatch_compute(grid, |t| trigram_bloom_filter(t, &params, docs, clauses, raw_out));
+    let count = batch_count("docs", docs.len(), BLOOM_WORDS_UVEC4)?;
+    let clauses_len = clause_count(clauses)?;
+    let (proof, n) = verify_1d_launch(&trigram_bloom_filter::ENTRY, count, matches.len())?;
+    let params = uvec4(clauses_len, n, 0, 0);
+    let raw_out = RawOut::from_slice(matches);
+    dispatch_compute(proof.grid(), |t| trigram_bloom_filter(t, &params, docs, clauses, raw_out))?;
     Ok(proof)
 }
 
-/// Explicit-allocator variant of [`dispatch_trigram_filter`] returning a `blaze_own::Vec<u32, A>`.
-pub fn dispatch_trigram_filter_in<A: Allocator>(
+/// [`dispatch_trigram_filter`] with output storage guarded by its allocation grant.
+pub fn dispatch_trigram_filter_in<'a>(
     docs: &[UVec4],
     clauses: &[UVec4],
-    alloc: A,
-) -> Result<Vec<u32, A>, DispatchError> {
-    if !docs.len().is_multiple_of(BLOOM_WORDS_UVEC4) {
-        return Err(DispatchError::MisalignedBuffer {
-            buffer: "docs",
-            len: docs.len(),
-            stride: BLOOM_WORDS_UVEC4,
-        });
-    }
-    let doc_count = docs.len() / BLOOM_WORDS_UVEC4;
-    let mut out = Vec::try_with_capacity_in(doc_count, alloc)?;
-    for _ in 0..doc_count {
-        out.try_push(0).map_err(|r| r.why)?;
-    }
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<u32>, impl FnOnce(Vec<u32>) + use<'a>>, DispatchError> {
+    let count = batch_count("docs", docs.len(), BLOOM_WORDS_UVEC4)?;
+    clause_count(clauses)?;
+    let mut out = batch_output(&trigram_bloom_filter::ENTRY, count, 0, alloc)?;
     dispatch_trigram_filter(docs, clauses, out.as_mut_slice())?;
     Ok(out)
 }
@@ -228,24 +194,19 @@ pub fn dispatch_bm25_batch(
     doc_stats: &[Vec4],
     scores: &mut [f32],
 ) -> Result<LaunchProof, DispatchError> {
-    let doc_count = doc_stats.len();
-    let (grid, proof) = verify_1d_launch(&bm25_batch_score::ENTRY, doc_count, scores.len())?;
-    let raw_out = RawOut::from_slice(&mut scores[..doc_count]);
-    dispatch_compute(grid, |t| bm25_batch_score(t, params, doc_stats, raw_out));
+    let (proof, _) = verify_1d_launch(&bm25_batch_score::ENTRY, doc_stats.len(), scores.len())?;
+    let raw_out = RawOut::from_slice(scores);
+    dispatch_compute(proof.grid(), |t| bm25_batch_score(t, params, doc_stats, raw_out))?;
     Ok(proof)
 }
 
-/// Explicit-allocator variant of [`dispatch_bm25_batch`] returning a `blaze_own::Vec<f32, A>`.
-pub fn dispatch_bm25_batch_in<A: Allocator>(
+/// [`dispatch_bm25_batch`] with output storage guarded by its allocation grant.
+pub fn dispatch_bm25_batch_in<'a>(
     params: &Vec4,
     doc_stats: &[Vec4],
-    alloc: A,
-) -> Result<Vec<f32, A>, DispatchError> {
-    let doc_count = doc_stats.len();
-    let mut out = Vec::try_with_capacity_in(doc_count, alloc)?;
-    for _ in 0..doc_count {
-        out.try_push(0.0).map_err(|r| r.why)?;
-    }
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
+    let mut out = batch_output(&bm25_batch_score::ENTRY, doc_stats.len(), 0.0, alloc)?;
     dispatch_bm25_batch(params, doc_stats, out.as_mut_slice())?;
     Ok(out)
 }

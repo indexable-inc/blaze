@@ -8,8 +8,9 @@
 //! and reads the arena's binding log from a cursor, so a pass costs what changed; [`Rescan`]
 //! evaluates every pending obligation on every pass, the reference's loop.
 
-use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith, Vec, replace_linear};
 
 use crate::assembly::Goal;
 use crate::error::{SolveError, Stop};
@@ -55,21 +56,23 @@ pub const MAX_PASSES: u32 = 1 << 20;
 /// Obligations in columns.
 pub struct Fulfill<'a, S: Strategy> {
     alloc: Alloc<'a>,
-    pub goal: Vec<Goal, Alloc<'a>>,
+    goal: CapVec<Goal>,
     pub state: Vec<State, Alloc<'a>>,
     /// Bumped each time the obligation is evaluated: a wake entry of an older generation is
     /// stale.
-    stamp: Vec<u32, Alloc<'a>>,
-    ready: Vec<u32, Alloc<'a>>,
-    batch: Vec<u32, Alloc<'a>>,
-    queued: Vec<bool, Alloc<'a>>,
+    stamp: CapVec<u32>,
+    ready: CapVec<u32>,
+    /// First unacknowledged entry. A stopped evaluation must retry the same
+    /// obligation before consuming the rest of the queue.
+    next_ready: usize,
+    queued: CapVec<bool>,
     /// Variable index to the first wake entry; entries store `(ob, stamp, next)` in one buffer.
     wait_head: Map<u32, u32, FixedState, Alloc<'a>>,
-    wait_entries: Vec<(u32, u32, u32), Alloc<'a>>,
+    wait_entries: CapVec<(u32, u32, u32)>,
     cursor: u32,
-    work: Vec<(Ty, u32), Alloc<'a>>,
-    vars: Vec<u32, Alloc<'a>>,
-    seen_vars: Set<u32, FixedState, Alloc<'a>>,
+    work: CapVec<(Ty, u32)>,
+    vars: CapVec<u32>,
+    seen_terms: crate::fold::VisitPairs<'a>,
     /// Goal evaluations made (for the cost example).
     pub evaluations: u64,
     /// Obligation indices that transitioned out of `State::Pending` since the caller last cleared
@@ -79,22 +82,34 @@ pub struct Fulfill<'a, S: Strategy> {
     _s: core::marker::PhantomData<S>,
 }
 
+impl<S: Strategy> Drop for Fulfill<'_, S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.goal, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.stamp, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.ready, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.queued, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.wait_entries, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.work, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.vars, CapVec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a, S: Strategy> Fulfill<'a, S> {
     pub fn new_in(alloc: Alloc<'a>) -> Fulfill<'a, S> {
         Fulfill {
             alloc,
-            goal: Vec::new_in(alloc),
+            goal: CapVec::new(),
             state: Vec::new_in(alloc),
-            stamp: Vec::new_in(alloc),
-            ready: Vec::new_in(alloc),
-            batch: Vec::new_in(alloc),
-            queued: Vec::new_in(alloc),
+            stamp: CapVec::new(),
+            ready: CapVec::new(),
+            next_ready: 0,
+            queued: CapVec::new(),
             wait_head: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            wait_entries: Vec::new_in(alloc),
+            wait_entries: CapVec::new(),
             cursor: 0,
-            work: Vec::with_capacity_in(16, alloc),
-            vars: Vec::with_capacity_in(8, alloc),
-            seen_vars: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
+            work: CapVec::new(),
+            vars: CapVec::new(),
+            seen_terms: crate::fold::VisitPairs::new_in(alloc),
             evaluations: 0,
             resolved: Vec::new_in(alloc),
             _s: core::marker::PhantomData,
@@ -112,25 +127,40 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         self.state.clear();
         self.stamp.clear();
         self.ready.clear();
-        self.batch.clear();
+        self.next_ready = 0;
         self.queued.clear();
         self.wait_head.clear();
         self.wait_entries.clear();
         self.cursor = 0;
         self.work.clear();
         self.vars.clear();
-        self.seen_vars.clear();
+        self.seen_terms.clear();
         self.resolved.clear();
+    }
+
+    /// The goal and state columns must still match the registered IDs.
+    fn validate_columns(&self) -> Result<(), SolveError> {
+        if self.goal.len() != self.stamp.len() || self.state.len() != self.stamp.len() || self.queued.len() != self.stamp.len() {
+            return Err(SolveError::Malformed(crate::error::bad_pred()));
+        }
+        Ok(())
     }
 
     /// Adds an obligation; it is evaluated on the next `select`.
     pub fn register(&mut self, g: Goal) -> Result<u32, SolveError> {
-        let id = crate::error::row(self.goal.len())?;
-        self.goal.push(g);
-        self.state.push(State::Pending);
-        self.stamp.push(0);
-        self.queued.push(true);
-        self.ready.push(id);
+        self.validate_columns()?;
+        let id = crate::error::row(self.stamp.len())?;
+        self.state.try_reserve(1).map_err(SolveError::Allocation)?;
+        with alloc = self.alloc {
+            self.stamp.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.queued.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.ready.try_reserve(1).map_err(SolveError::Allocation)?;
+            self.goal.try_push(g).map_err(|e| SolveError::Allocation(e.why))?;
+            self.state.push(State::Pending);
+            self.stamp.push(0);
+            self.queued.push(true);
+            self.ready.push(id);
+        }
         Ok(id)
     }
 
@@ -141,23 +171,30 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     /// The unresolved variables of `g`, into `self.vars`.
     fn stalled_on<T: Tys>(&mut self, tys: &T, g: Goal) -> Result<(), SolveError> {
         self.vars.clear();
-        self.seen_vars.clear();
-        let each = |t: Ty,
-                    vars: &mut Vec<u32, Alloc<'a>>,
-                    seen: &mut Set<u32, FixedState, Alloc<'a>>,
-                    work: &mut Vec<(Ty, u32), Alloc<'a>>| {
-            fold_vars(tys, work, t, vars, seen)
+        self.seen_terms.clear();
+        let (work, seen, vars) = (&mut self.work, &mut self.seen_terms, &mut self.vars);
+        let mut each = |t: Ty| with alloc = self.alloc {
+            crate::fold::visit_with_fuel(tys, work, t, &mut crate::fold::WalkFuel(crate::fold::MAX_WALK), |term, kind, _| {
+                if tys.flags(term).no_infer() || !seen.insert((term, term))? {
+                    return Ok(false);
+                }
+                if let TyKind::Infer(v) = kind {
+                    vars.try_push(v.index).map_err(|e| SolveError::Allocation(e.why))?;
+                    return Ok(false);
+                }
+                Ok(true)
+            })
         };
         match g.pred {
             Pred::Trait { args, .. } | Pred::HostEffect { args, .. } | Pred::ConstHolds { args, .. } => {
                 for i in 0..args.len {
-                    each(tys.list_get(args, i), &mut self.vars, &mut self.seen_vars, &mut self.work)?;
+                    each(tys.list_get(args, i))?;
                 }
             }
             Pred::ForFields { container, args_after_self, .. } => {
-                each(container, &mut self.vars, &mut self.seen_vars, &mut self.work)?;
+                each(container)?;
                 for i in 0..args_after_self.len {
-                    each(tys.list_get(args_after_self, i), &mut self.vars, &mut self.seen_vars, &mut self.work)?;
+                    each(tys.list_get(args_after_self, i))?;
                 }
             }
             Pred::Projection { alias: a, term: b }
@@ -168,11 +205,11 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             | Pred::Coerce { a, b }
             | Pred::ConstArgHasType { ct: a, ty: b }
             | Pred::Eq { a, b } => {
-                each(a, &mut self.vars, &mut self.seen_vars, &mut self.work)?;
-                each(b, &mut self.vars, &mut self.seen_vars, &mut self.work)?;
+                each(a)?;
+                each(b)?;
             }
             Pred::WellFormed(t) | Pred::ConstEvaluatable(t) => {
-                each(t, &mut self.vars, &mut self.seen_vars, &mut self.work)?;
+                each(t)?;
             }
             Pred::DynCompatible(_) => {}
         }
@@ -180,49 +217,62 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     }
 
     fn wait(&mut self, ob: u32) -> Result<(), SolveError> {
-        let stamp = self.stamp[ob as usize];
-        self.wait_entries.reserve(self.vars.len());
-        for k in 0..self.vars.len() {
-            let v = self.vars[k];
+        let stamp = *self.stamp.get(crate::index(ob)).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+        crate::error::row(self.wait_entries.len().saturating_add(self.vars.len()))?;
+        self.wait_head.try_reserve(self.vars.len()).map_err(SolveError::Allocation)?;
+        with alloc = self.alloc {
+            self.wait_entries.try_reserve(self.vars.len()).map_err(SolveError::Allocation)?;
+        }
+        for &v in self.vars.iter() {
             let e = crate::error::row(self.wait_entries.len())?;
             let prev = self.wait_head.insert(v, e).unwrap_or(NONE);
-            self.wait_entries.push((ob, stamp, prev));
+            with alloc = self.alloc { self.wait_entries.push((ob, stamp, prev)); }
         }
         Ok(())
     }
 
     /// Queues the obligations waiting on variables bound since the cursor.
-    fn wake<T: Tys>(&mut self, tys: &T) {
+    fn wake<T: Tys>(&mut self, tys: &T) -> Result<(), SolveError> {
+        let bad = || SolveError::Malformed(crate::error::bad_pred());
         let n = tys.bindings_len();
         if n < self.cursor {
             // The log was rolled back under the cursor: every pending obligation may have
             // changed.
-            for i in 0..self.state.len() {
-                if self.state[i] == State::Pending && !self.queued[i] {
-                    self.queued[i] = true;
-                    self.ready.push(i as u32);
+            for (i, (&state, queued)) in self.state.iter().zip(self.queued.iter_mut()).enumerate() {
+                if state == State::Pending && !*queued {
+                    with alloc = self.alloc { self.ready.try_push(crate::error::row(i)?).map_err(|e| SolveError::Allocation(e.why))?; }
+                    *queued = true;
                 }
             }
             self.cursor = n;
-            return;
+            return Ok(());
         }
         for i in self.cursor..n {
             let v = tys.binding(i);
-            let Some(mut e) = self.wait_head.remove(&v) else { continue };
+            // A refused enqueue must leave the chain reachable for retry.
+            let Some(mut e) = self.wait_head.get(&v).copied() else { continue };
             while e != NONE {
-                let (ob, stamp, next) = self.wait_entries[e as usize];
-                if self.stamp[ob as usize] == stamp && self.state[ob as usize] == State::Pending && !self.queued[ob as usize] {
-                    self.queued[ob as usize] = true;
-                    self.ready.push(ob);
+                let &(ob, stamp, next) = self.wait_entries.get(crate::index(e)).ok_or_else(bad)?;
+                let index = crate::index(ob);
+                let queued = self.queued.get_mut(index).ok_or_else(bad)?;
+                if *self.stamp.get(index).ok_or_else(bad)? == stamp
+                    && *self.state.get(index).ok_or_else(bad)? == State::Pending
+                    && !*queued
+                {
+                    with alloc = self.alloc {
+                        self.ready.try_push(ob).map_err(|e| SolveError::Allocation(e.why))?;
+                    }
+                    *queued = true;
                 }
                 e = next;
             }
+            self.wait_head.remove(&v).ok_or_else(bad)?;
         }
         self.cursor = n;
+        Ok(())
     }
 
-    /// Evaluates obligations until no pass binds a variable (`select_where_possible`). Returns
-    /// how many hold now in total.
+    /// Evaluates obligations until no pass binds a variable (`select_where_possible`).
     pub fn select<T: Tys, F: Facts>(
         &mut self,
         solver: &mut Solver<'a>,
@@ -231,24 +281,10 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         mode: TypingMode,
         reads: &mut Vec<Read, Alloc<'a>>,
     ) -> Result<(), Stop> {
-        self.select_from(solver, tys, &mut crate::facts::Stopping(facts), mode, reads)
+        self.select_from_opt(solver, tys, &mut crate::facts::Stopping(facts), mode, Some(reads))
     }
 
-    /// [`Fulfill::select`] over a source that fills a missing fact where a goal meets it
-    /// (`Solver::evaluate_from`): no pass stops for a fact, so no obligation is registered
-    /// again for one.
-    pub fn select_from<T: Tys, Src: crate::facts::Source<T>>(
-        &mut self,
-        solver: &mut Solver<'a>,
-        tys: &mut T,
-        src: &mut Src,
-        mode: TypingMode,
-        reads: &mut Vec<Read, Alloc<'a>>,
-    ) -> Result<(), Stop> {
-        self.select_from_opt(solver, tys, src, mode, Some(reads))
-    }
-
-    /// Like [`Fulfill::select_from`], without exporting solver reads into a caller `Vec<Read>`
+    /// Like [`Fulfill::select`] over a source that fills missing facts, without exporting solver reads into a caller `Vec<Read>`
     /// (used by typeck where `src` records reads directly and the exported read log is discarded).
     pub fn select_from_quiet<T: Tys, Src: crate::facts::Source<T>>(
         &mut self,
@@ -268,14 +304,16 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         mode: TypingMode,
         mut reads: Option<&mut Vec<Read, Alloc<'a>>>,
     ) -> Result<(), Stop> {
+        self.validate_columns()?;
         for _ in 0..MAX_PASSES {
             if S::WAKE {
-                self.wake(&*tys);
+                self.wake(&*tys)?;
             } else {
                 self.ready.clear();
-                for i in 0..self.state.len() {
-                    if self.state[i] == State::Pending {
-                        self.ready.push(i as u32);
+                self.next_ready = 0;
+                for (i, &state) in self.state.iter().enumerate() {
+                    if state == State::Pending {
+                        with alloc = self.alloc { self.ready.try_push(crate::error::row(i)?).map_err(|e| SolveError::Allocation(e.why))?; }
                     }
                 }
             }
@@ -283,14 +321,16 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                 return Ok(());
             }
             let before = tys.bindings_len();
-            self.batch.clear();
-            core::mem::swap(&mut self.batch, &mut self.ready);
-            for i in 0..self.batch.len() {
-                let ob = self.batch[i];
-                self.queued[ob as usize] = false;
-                let g = self.goal[ob as usize];
-                self.evaluations += 1;
-                self.stamp[ob as usize] += 1;
+            while let Some(&ob) = self.ready.get(self.next_ready) {
+                let bad = || SolveError::Malformed(crate::error::bad_pred());
+                let index = crate::index(ob);
+                let g = *self.goal.get(index).ok_or_else(bad)?;
+                self.evaluations = self.evaluations.saturating_add(1);
+                let stamp = self.stamp.get_mut(index).ok_or_else(bad)?;
+                *stamp = stamp
+                    .checked_add(1)
+                    .ok_or(SolveError::Limit(crate::error::Limit::Rounds))?;
+                self.resolved.try_reserve(1).map_err(SolveError::Allocation)?;
                 let a = match reads.as_deref_mut() {
                     Some(r) => solver.evaluate_from(tys, src, mode, g, r)?,
                     None => solver.evaluate_from_quiet(tys, src, mode, g)?,
@@ -298,8 +338,8 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                 let next_state = match a {
                     Answer::Yes => State::Holds,
                     Answer::No => State::Fails,
-                    Answer::Maybe(c) if c == Certainty::Overflow || c == Certainty::OverflowLimit => State::Overflow,
-                    Answer::Maybe(_) => {
+                    Answer::Maybe(Certainty::Overflow | Certainty::OverflowLimit) => State::Overflow,
+                    Answer::Maybe(Certainty::Ambiguous | Certainty::Yes) => {
                         if S::WAKE {
                             self.stalled_on(&*tys, g)?;
                             self.wait(ob)?;
@@ -307,12 +347,15 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                         State::Pending
                     }
                 };
-                self.state[ob as usize] = next_state;
+                *self.state.get_mut(index).ok_or_else(bad)? = next_state;
+                *self.queued.get_mut(index).ok_or_else(bad)? = false;
+                self.next_ready += 1;
                 if next_state != State::Pending {
                     self.resolved.push(ob);
                 }
             }
-            self.batch.clear();
+            self.ready.clear();
+            self.next_ready = 0;
             if !S::WAKE && tys.bindings_len() == before {
                 return Ok(());
             }
@@ -321,20 +364,46 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     }
 }
 
-fn fold_vars<T: Tys>(
-    tys: &T,
-    work: &mut Vec<(Ty, u32), Alloc<'_>>,
-    t: Ty,
-    out: &mut Vec<u32, Alloc<'_>>,
-    seen: &mut Set<u32, FixedState, Alloc<'_>>,
-) -> Result<(), SolveError> {
-    crate::fold::visit(tys, work, t, |_, k| {
-        if let TyKind::Infer(v) = k {
-            if seen.insert(v.index) {
-                out.push(v.index);
-            }
-            return false;
+#[cfg(test)]
+mod tests {
+    use super::{Fulfill, Goal, Pred, SolveError, Solver, State, Stop, TyKind, TypingMode, Tys, Vec, Wake};
+    use crate::testing::{stagger::staggered, tys::TestTys, world::World};
+
+    #[test]
+    fn wake_retries_stopped_obligation_and_keeps_tail() -> Result<(), Stop> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let Ok(mut s) = staggered(1, 1, |_| 0) else { panic!("invalid staggered fixture") };
+        let Ok(missing) = World::build(&[]) else { panic!("invalid empty world") };
+        let mut solver = Solver::new_in(alloc);
+        let mut reads = Vec::new_in(alloc);
+        let env = solver.env(&mut s.tys, &s.world, &[], &mut reads)?;
+        let mut f = Fulfill::<Wake>::new_in(alloc);
+        for pred in s.goals {
+            f.register(Goal { env, pred, bound: 0 })?;
         }
-        true
-    })
+        assert!(matches!(
+            f.select(&mut solver, &mut s.tys, &missing, TypingMode::Analysis, &mut reads),
+            Err(Stop::Need(_))
+        ));
+        f.select(&mut solver, &mut s.tys, &s.world, TypingMode::Analysis, &mut reads)?;
+        assert_eq!(&f.state[..], &[State::Holds, State::Holds]);
+        assert_eq!(f.resolved.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn wake_walk_visits_shared_subterms_once() -> Result<(), SolveError> {
+        let mut tys = TestTys::new();
+        let mut t = tys.fresh(crate::term::VarKind::Ty)?;
+        for _ in 0..32 {
+            let pair = tys.mk_list(&[t, t])?;
+            t = tys.mk(TyKind::Tuple(pair))?;
+        }
+        let mut f = Fulfill::<Wake>::new_in(blaze_own::testing::heap().alloc());
+        let g = Goal { env: crate::EnvId(0), pred: Pred::Eq { a: t, b: t }, bound: 0 };
+        f.stalled_on(&tys, g)?;
+        assert_eq!(f.seen_terms.len(), 33);
+        assert_eq!(f.vars.len(), 1);
+        Ok(())
+    }
 }

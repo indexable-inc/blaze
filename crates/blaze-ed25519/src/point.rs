@@ -126,9 +126,14 @@ pub(crate) const BASEPOINT_BYTES: [u8; 32] = [
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
 ];
 
-pub(crate) const BASEPOINT: Point = match Point::decode(&BASEPOINT_BYTES) {
-    Ok(point) => point,
-    Err(_) => panic!("the base point's encoding decodes"),
+/// RFC 8032 §5.1 affine x, little endian. The encoding supplies y.
+pub(crate) const BASEPOINT: Point = {
+    let x = Fe::from_bytes(&[
+        0x1a, 0xd5, 0x25, 0x8f, 0x60, 0x2d, 0x56, 0xc9, 0xb2, 0xa7, 0x25, 0x95, 0x60, 0xc7, 0x2c, 0x69,
+        0x5c, 0xdc, 0xd6, 0xfd, 0x31, 0xe2, 0xa4, 0xc0, 0xfe, 0x53, 0x6e, 0xcd, 0xd3, 0x36, 0x69, 0x21,
+    ]);
+    let y = Fe::from_bytes(&BASEPOINT_BYTES);
+    Point { x, y, z: Fe::ONE, t: x.mul(&y) }
 };
 
 /// Signed-digit width for the base point: 64 odd multiples, B to 127B, computed by the
@@ -147,7 +152,7 @@ impl Point {
     /// The point 32 bytes encode, by RFC 8032 section 5.1.3, refusing every encoding that is
     /// not the canonical one of its point: y must be below p, and x = 0 must have its sign
     /// bit clear. Every point has exactly one encoding this accepts.
-    pub(crate) const fn decode(bytes: &[u8; 32]) -> Result<Point, Encoding> {
+    pub(crate) fn decode(bytes: &[u8; 32]) -> Result<Point, Encoding> {
         let y = Fe::from_bytes(bytes);
         let mut low = *bytes;
         low[31] &= 0x7f;
@@ -158,7 +163,7 @@ impl Point {
     }
 
     /// Steps 2 to 4 of section 5.1.3, from a y already read.
-    pub(crate) const fn decode_y(y: Fe, x_odd: bool) -> Result<Point, Encoding> {
+    pub(crate) fn decode_y(y: Fe, x_odd: bool) -> Result<Point, Encoding> {
         // x^2 = u / v, u = y^2 - 1, v = d y^2 + 1; the candidate root is
         // x = u v^3 (u v^7)^((p - 5) / 8).
         let yy = y.square();
@@ -211,7 +216,7 @@ impl Point {
         if plant.has(Plant::IdentityByXOnly) {
             return self.x.is_zero();
         }
-        self.x.is_zero() && self.y.equals(&self.z)
+        self.x.is_zero() & self.y.equals(&self.z)
     }
 
     /// Whether two points are equal: X1 Z2 = X2 Z1 and Y1 Z2 = Y2 Z1, compared as values.
@@ -219,7 +224,7 @@ impl Point {
         if plant.has(Plant::EqualsByXOnly) {
             return self.x.mul(&other.z).equals(&other.x.mul(&self.z));
         }
-        self.x.mul(&other.z).equals(&other.x.mul(&self.z)) && self.y.mul(&other.z).equals(&other.y.mul(&self.z))
+        self.x.mul(&other.z).equals(&other.x.mul(&self.z)) & self.y.mul(&other.z).equals(&other.y.mul(&self.z))
     }
 
     /// [`Point::is_identity_planted`] with no plant: the tests' algebra.
@@ -235,7 +240,7 @@ impl Point {
     }
 
     /// Whether Z is zero: no point (every correct operation keeps Z nonzero).
-    pub(crate) const fn z_is_zero(&self) -> bool {
+    pub(crate) fn z_is_zero(&self) -> bool {
         self.z.is_zero()
     }
 
@@ -290,10 +295,14 @@ impl Point {
     /// Whether [L]P is the identity: P lies in the subgroup the base point generates (which,
     /// with `is_small_order` false, excludes the identity too: P has order exactly L).
     pub(crate) fn is_torsion_free_planted(&self, plant: impl Planted<Plant>) -> bool {
-        if plant.has(Plant::TorsionBy4L) {
-            return double_scalar_mul_basepoint(&scalar::L, self, &[0; 4]).double().double().is_identity_planted(plant);
+        let multiple = double_scalar_mul_basepoint(&scalar::L, self, &[0; 4]);
+        if multiple.z_is_zero() {
+            return false;
         }
-        double_scalar_mul_basepoint(&scalar::L, self, &[0; 4]).is_identity_planted(plant)
+        if plant.has(Plant::TorsionBy4L) {
+            return multiple.double().double().is_identity_planted(plant);
+        }
+        multiple.is_identity_planted(plant)
     }
 
     /// [`Point::is_small_order_planted`] with no plant: the tests'.
@@ -313,20 +322,22 @@ impl Point {
         let mut table = [self.to_cached(); N];
         let twice = self.double().to_cached();
         let mut current = *self;
-        let mut i = 1;
-        while i < N {
-            current = twice.add_to(&current).to_point();
-            table[i] = current.to_cached();
-            i += 1;
+        let mut slots: &mut [Cached] = &mut table;
+        while let Some((slot, rest)) = slots.split_first_mut() {
+            *slot = current.to_cached();
+            slots = rest;
+            if !slots.is_empty() {
+                current = twice.add_to(&current).to_point();
+            }
         }
         table
     }
 }
 
 /// Adds or subtracts the table's entry for a signed odd digit.
-fn step(point: &Point, table: &[Cached], digit: i8) -> Completed {
-    let entry = &table[Cast::<u8, usize>::widen(digit.unsigned_abs() / 2)];
-    if digit > 0 { entry.add_to(point) } else { entry.sub_from(point) }
+fn step(point: &Point, table: &[Cached], digit: i8) -> Option<Completed> {
+    let entry = table.get(Cast::<u8, usize>::widen(digit.unsigned_abs() / 2))?;
+    Some(if digit > 0 { entry.add_to(point) } else { entry.sub_from(point) })
 }
 
 /// [a]P + [b]B, both scalars below 2^255, by Straus's method: one shared chain of doublings
@@ -337,18 +348,19 @@ pub(crate) fn double_scalar_mul_basepoint(a: &[u64; 4], p: &Point, b: &[u64; 4])
     let a_digits = scalar::naf(a, POINT_WIDTH);
     let b_digits = scalar::naf(b, BASE_WIDTH);
     let p_table: [Cached; 8] = p.odd_multiples::<8>();
-    let mut top = 256;
-    while top > 0 && a_digits[top - 1] == 0 && b_digits[top - 1] == 0 {
-        top -= 1;
-    }
+    let digits = a_digits.iter().copied().zip(b_digits.iter().copied()).rev();
     let mut r = Projective::IDENTITY;
-    for i in (0..top).rev() {
+    // An invalid digit must fail both the torsion check and signature comparison.
+    const INVALID: Point = Point { x: Fe::ZERO, y: Fe::ZERO, z: Fe::ZERO, t: Fe::ZERO };
+    for (a, b) in digits.skip_while(|&(a, b)| a == 0 && b == 0) {
         let mut t = r.double();
-        if a_digits[i] != 0 {
-            t = step(&t.to_point(), &p_table, a_digits[i]);
+        if a != 0 {
+            let Some(next) = step(&t.to_point(), &p_table, a) else { return INVALID };
+            t = next;
         }
-        if b_digits[i] != 0 {
-            t = step(&t.to_point(), &BASE_TABLE, b_digits[i]);
+        if b != 0 {
+            let Some(next) = step(&t.to_point(), &BASE_TABLE, b) else { return INVALID };
+            t = next;
         }
         r = t.to_projective();
     }

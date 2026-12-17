@@ -1,7 +1,7 @@
 //! Automatic `Copy` / `Clone` for Blaze-edition transparent all-`pub` no-`Drop` structs
 //! (`AdtFlags::AUTO_COPY_PUB`, builtin.rs `step_copy_clone`).
 
-use crate::testing::parse::parse_file;
+use crate::testing::parse::{Parsed, parse_file};
 use crate::testing::run::{PRELUDE, Report, run_text};
 
 const CASES: &str = r#"
@@ -64,6 +64,18 @@ goal CustomClone: Copy => yes
 goal CustomCopy: Copy => yes
 goal CustomCopy: Clone => yes
 
+case auto_copy_pub_conditional_clone = builtin.rs::step_copy_clone
+extern impl Copy for u8
+extern impl Clone for u8
+trait Gate
+impl Gate for u32
+auto_copy_pub struct W<T>(T)
+impl<T: Gate> Clone for W<T>
+goal W<u8>: Clone => no
+goal W<u8>: Copy => no
+goal W<u32>: Clone => yes
+goal W<u32>: Copy => yes
+
 case auto_copy_pub_negative_impl_overrides = builtin.rs::step_copy_clone
 auto_copy_pub struct BigBuf(i32, i32)
 impl !Copy for BigBuf
@@ -123,6 +135,19 @@ goal Unit: Copy => yes
 goal Point: PartialEq<i32> => no
 goal UnsizedTail: Debug => no
 goal UnsizedTail: PartialEq<UnsizedTail> => no
+
+case scoped_impl_does_not_suppress_global_defaults = builtin.rs::has_explicit_adt_impl
+auto_copy_pub struct Local(i32)
+scoped_impl impl@local_clone Clone for Local
+scoped_impl impl@local_debug Debug for Local
+auto_copy_pub struct Blocked(i32)
+scoped_impl impl@local_blocked Clone for Blocked
+impl@global_blocked !Clone for Blocked
+goal Local: Clone => yes
+goal Local: Copy => yes
+goal Local: Debug => yes
+goal Blocked: Clone => no
+goal Blocked: Copy => no
 
 case auto_structural_private_field_gets_none = builtin.rs::step_auto_pub_structural
 struct Private(i32)
@@ -193,20 +218,109 @@ goal HetEq: PartialEq<HetEq> => yes
 "#;
 
 #[test]
-fn auto_copy_pub_solver_cases() {
-    let prelude = parse_file(PRELUDE).expect("prelude parses");
+fn auto_copy_pub_solver_cases() -> Parsed<()> {
+    let prelude = parse_file(PRELUDE)?;
     let mut report = Report::default();
-    run_text("auto_copy_pub", &prelude, CASES, &|_| true, &mut report).expect("auto_copy_pub cases parse");
-    assert_eq!(report.cases, 6, "expected 6 cases");
+    run_text("auto_copy_pub", &prelude, CASES, &|_| true, &mut report)?;
+    assert_eq!(report.cases, 7, "expected 7 cases");
     assert!(report.failures.is_empty(), "failures: {:#?}", report.failures);
+    Ok(())
 }
 
 #[test]
-fn auto_structural_pub_solver_cases() {
-    let prelude = parse_file(PRELUDE).expect("prelude parses");
+fn auto_structural_pub_solver_cases() -> Parsed<()> {
+    let prelude = parse_file(PRELUDE)?;
     let mut report = Report::default();
-    run_text("auto_structural_pub", &prelude, STRUCTURAL_CASES, &|_| true, &mut report)
-        .expect("auto_structural_pub cases parse");
-    assert_eq!(report.cases, 5, "expected 5 cases");
+    run_text("auto_structural_pub", &prelude, STRUCTURAL_CASES, &|_| true, &mut report)?;
+    assert_eq!(report.cases, 6, "expected 6 cases");
     assert!(report.failures.is_empty(), "failures: {:#?}", report.failures);
+    Ok(())
+}
+
+#[test]
+fn structural_defaults_require_their_lang_items() -> Result<(), crate::Stop> {
+    use crate::assembly::Goal;
+    use crate::error::{SolveError, Stop};
+    use crate::eval::Solver;
+    use crate::term::{List, Polarity, Pred, TyKind, TypingMode};
+    use crate::testing::{tys::TestTys, world::{World, def_of}};
+    use crate::tys::Tys;
+
+    // A unit struct has no field goals to hide a missing prerequisite.
+    for (declarations, name) in [
+        ("lang(blaze_debug) trait Debug\nauto_structural_pub struct Unit", "Debug"),
+        ("lang(sized) trait Sized\nlang(blaze_eq) trait Eq\nauto_structural_pub struct Unit", "Eq"),
+    ] {
+        let file = match parse_file(declarations) {
+            Ok(file) => file,
+            Err(e) => panic!("structural declarations: {e}"),
+        };
+        let decls: alloc::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+        let world = match World::build(&decls) {
+            Ok(world) => world,
+            Err(e) => panic!("structural world: {e}"),
+        };
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut solver = Solver::new_in(alloc);
+        let mut tys = TestTys::new();
+        let mut reads = blaze_own::Vec::new_in(alloc);
+        let env = solver.env(&mut tys, &world, &[], &mut reads)?;
+        let unit = tys.mk(TyKind::Adt(def_of("adt", "Unit"), List::EMPTY))?;
+        let args = tys.mk_list(&[unit])?;
+        let pred = Pred::Trait { trait_: def_of("trait", name), args, polarity: Polarity::Positive };
+        let goal = Goal { env, pred, bound: 0 };
+        let answer = solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads);
+        assert!(matches!(answer, Err(Stop::Error(SolveError::Malformed(_)))), "{name}: {answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn builtin_lifetimes_and_dyn_upcasts() -> Parsed<()> {
+    let cases = r#"
+case unsize_preserves_prefix = builtin.rs::step_struct_unsize
+auto_copy_pub struct Borrowed<A, T: ?Sized>(&'a A, T)
+goal Borrowed<'a, u8, [u8; 3]>: Unsize<Borrowed<'a, u8, [u8]>> => yes
+goal Borrowed<'a, u8, [u8; 3]>: Unsize<Borrowed<'b, u8, [u8]>> => no
+goal Borrowed<'a, u8, [u8; 3]>: Unsize<Borrowed<'a, u16, [u8]>> => no
+
+case dyn_marker_lifetime = builtin.rs::assemble_try_as_dyn
+goal dyn Debug + 'a: TryAsDynCompatible<'a> => yes
+goal dyn Debug + 'a: TryAsDynCompatible<'b> => no
+goal dyn Debug + 'static: TryAsDynCompatible<'a> => no
+goal dyn Debug + 'a: TryAsDynCompatible => yes
+
+case upcast_requires_target_verdict = builtin.rs::assemble_unsize
+dyn_undecided trait Pending
+trait Derived: Pending
+goal dyn Derived: Unsize<dyn Pending> => dyn_undecided
+"#;
+    let prelude = parse_file(PRELUDE)?;
+    let mut report = Report::default();
+    run_text("builtin_lifetimes", &prelude, cases, &|_| true, &mut report)?;
+    assert_eq!(report.cases, 3);
+    assert!(report.failures.is_empty(), "{:#?}", report.failures);
+    Ok(())
+}
+
+#[test]
+fn auto_summary_rejects_late_lifetimes() -> Parsed<()> {
+    // The third type argument is Rc<u8>. Treating slot two as the third type
+    // would prove Send for u8 instead, both directly and inside Wrapper.
+    let cases = r#"
+struct Last<A, B, C>(C)
+struct Wrapper<T>(Last<u8, 'static, u8, T>)
+case late_direct = structural.rs::step_auto_in
+goal Last<u8, 'static, u8, Rc<u8>>: Send => no
+case late_nested = auto_summary.rs::walk_field
+goal Wrapper<Rc<u8>>: Send => no
+"#;
+    let prelude = parse_file(PRELUDE)?;
+    let mut report = Report::default();
+    run_text("late_lifetime", &prelude, cases, &|_| true, &mut report)?;
+    assert_eq!(report.failures.len(), 2, "{:#?}", report.failures);
+    for failure in report.failures {
+        assert!(failure.contains("stop Error(Malformed("), "{failure}");
+    }
+    Ok(())
 }

@@ -20,8 +20,9 @@ pub fn readable(
     until(what, clock, deadline, |left| {
         let timeout = left.map(|left| {
             // Rounded up, so a wait shorter than a millisecond is not a spin.
-            let ms = core::ffi::c_int::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(core::ffi::c_int::MAX);
-            Timespec::from_duration(Duration::from_millis(ms as u64))
+            let rounded = left.as_millis() + u128::from(left.subsec_nanos() % 1_000_000 != 0);
+            let ms = core::ffi::c_int::try_from(rounded).unwrap_or(core::ffi::c_int::MAX);
+            Timespec::from_duration(Duration::from_millis(u64::from(ms.unsigned_abs())))
         });
         match poll(fds, timeout) {
             Ok(0) => Ok(Once::TimedOut),

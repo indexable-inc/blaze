@@ -1,0 +1,99 @@
+{
+  "crate": "blaze-tool-size",
+  "status": "clean",
+  "wave": 5,
+  "last_pr": 4192,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Harden ELF/Mach-O/PE extent validation, eliminate repeated string-table scans, bound demangler backreferences, check arithmetic, and fix baseline attribution",
+      "mechanism": "Validated binary format extents and buffer bounds in formats.rs, removed repeated string-table scans, hardened demangler backreference limits in demangle.rs, checked size conversions/arithmetic, and fixed invalid baseline attribution in size_command.rs.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command.rs",
+        "crates/blaze-tool-size/src/size_command/demangle.rs",
+        "crates/blaze-tool-size/src/size_command/formats.rs"
+      ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Propagate formatting errors, check UTF-8 path boundaries, and check punycode index conversions",
+      "mechanism": "Propagated formatting errors in encode_json, write_name, render_size_human, render_diff_human, and run; checked UTF-8 boundaries in file_location; checked punycode length and insertion-index conversions in demangle.rs.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command.rs",
+        "crates/blaze-tool-size/src/size_command/demangle.rs"
+      ]
+    },
+    {
+      "pr": 4087,
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Bound binary analysis and baseline processing.",
+      "mechanism": "Check confined reads and cap binaries at 1 GiB. Limit JSON depth and events, report rows and name bytes, use checked slices in demangling and format parsing and publish baselines through synced replacement.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command.rs",
+        "crates/blaze-tool-size/src/size_command/demangle.rs",
+        "crates/blaze-tool-size/src/size_command/formats.rs"
+      ]
+    },
+    {
+      "pr": 4119,
+      "lane": "H252",
+      "severity": "P1",
+      "summary": "Replace six unsupported Stage-0 calls in binary decoding.",
+      "mechanism": "Use checked spans for integer reads, remainder checks for Mach-O alignment and ELF stride, and checked subtraction for symbol bounds.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command/formats.rs"
+      ]
+    },
+    {
+      "pr": 4192,
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Remove primitive casts and bound report reservations.",
+      "mechanism": "Convert byte counts through 32-bit halves, check demangler insertion ranges and cap report list capacity.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command.rs",
+        "crates/blaze-tool-size/src/size_command/demangle.rs",
+        "crates/blaze-tool-size/src/size_command/formats.rs"
+      ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use guarded JSON output and explicitly check size report, baseline and binary format fixtures.",
+      "mechanism": "Replaced 47 unwrap/expect calls. Replaced 3 glob imports with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command.rs",
+        "crates/blaze-tool-size/src/size_command/demangle.rs",
+        "crates/blaze-tool-size/src/size_command/formats.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean binary-size inspection CLI crate; audited clean with zero additional seam mismatches in Wave-3 H91 (#3924, #3948). H331 reviewed size arithmetic, demangling and report allocation."
+  },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-size/src/main.rs — main() starts the process runtime via blaze_tool_rt::entry::main and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
+  "conclusions": [
+    "ELF/Mach-O/PE bounds, demangler safety, arithmetic checks, and baseline attribution hardened in H41 (#3924).",
+    "Wave-3 H91 cross-crate seam audit confirmed zero remaining P0/P1 or protocol/exit-code mismatches (#3948).",
+    "Wave-4 H176 production panic-free and Stage-0 audit closed formatting, UTF-8, and demangler conversion risks (#4048).",
+    "H216 covered binary parsing, report growth and baseline IO. No P0 or P1 findings remain.",
+    "H252 source audit found no cross-crate signature mismatches, including H216 baseline and file IO.",
+    "H331 static review covered all six production safety rules. No compilation was run.",
+    "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 5 to zero. No local compilation.",
+    "H360 P2 (src/size_command.rs). Use a guarded buffer for JSON escaping. Report length, reservation, encoding and rendering failures and retain serializer-owned values.",
+    "H411 diff_rows uses key_runs for equal sorted keys with checked byte totals. JSON rows retain Value::List storage. No public panic targets found.",
+    "H443 Used allocator-aware text formatting for wide deltas and guarded formatting for unexpected test errors.",
+    "H476 capped individual string-table names at 1 MiB and charged expanded names and section copies together. Baseline JSON checks row and key counts before tree allocation. File paths use the shared file_location resolver, reject ambiguous Windows roots and are limited to 4096 bytes and 128 components. Saving rechecks the original input identity and rejects links and special files. Added name, JSON shape, path and save-target regression cases and simplified test assertions. Static review only."
+  ]
+}

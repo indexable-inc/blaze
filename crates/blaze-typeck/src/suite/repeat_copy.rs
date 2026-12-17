@@ -196,7 +196,7 @@ fn repeats_that_need_no_copy_are_accepted() {
     for (name, owner, make, want) in cases {
         let c = case(&w, owner, None, make);
         assert!(c.checked.diags.is_empty(), "`{name}`: {:?}", c.checked.diags);
-        assert_eq!(show(&w.fx, c.checked.types.view(), c.checked.expr_ty[c.repeat.0 as usize]), want, "`{name}`'s type");
+        assert_eq!(show(&w.fx, c.checked.types.view(), c.checked.expr_ty[c.repeat.ix()]), want, "`{name}`'s type");
     }
 
     let c = case(&w, w.f, Some(s_array_of_one), |b, _| {
@@ -205,7 +205,7 @@ fn repeats_that_need_no_copy_are_accepted() {
         (b.e(Expr::Repeat { elem: e, len: hole, count: None }), e)
     });
     assert!(c.checked.diags.is_empty(), "`let a: [S; 1] = [mk(); _]`: {:?}", c.checked.diags);
-    assert_eq!(show(&w.fx, c.checked.types.view(), c.checked.expr_ty[c.repeat.0 as usize]), "[S; 1]");
+    assert_eq!(show(&w.fx, c.checked.types.view(), c.checked.expr_ty[c.repeat.ix()]), "[S; 1]");
 }
 
 /// The annotation `[S; 1]`.

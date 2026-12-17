@@ -35,7 +35,11 @@ use blaze_engine::LastAnswer;
 use blaze_ids::ContentId;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_manifest::layout;
+#[cfg(test)]
 use blaze_own::Vec;
+// Layout and decoded members borrow different frames. Their nested vectors
+// must be covariant so collect can borrow either table for the same walk.
+use blaze_build_script::guarded::GuardedVec;
 use bstd::Cx;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::{Bytes, Frame};
@@ -91,7 +95,7 @@ impl UnusedDepLevel {
     pub(crate) const fn override_with(self, next: UnusedDepLevel) -> UnusedDepLevel {
         match self {
             UnusedDepLevel::Forbid => UnusedDepLevel::Forbid,
-            _ => next,
+            UnusedDepLevel::Allow | UnusedDepLevel::Warn | UnusedDepLevel::Deny => next,
         }
     }
 
@@ -111,7 +115,7 @@ impl UnusedDepLevel {
 /// different prefix sets can never collide under one key across target/bin switches or edits).
 pub(crate) fn semantic_deps_key(bytes: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new(SEMANTIC_DEPS_DOMAIN);
-    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(&(bstd::int::Cast::<usize, u64>::widen(bytes.len())).to_le_bytes());
     h.update(bytes);
     Key(h.finish())
 }
@@ -120,7 +124,7 @@ pub(crate) fn semantic_deps_key(bytes: &[u8]) -> Key {
 /// content-addressed `BSD1` CAS key (`Locate::Source(bsd1_key.0)`).
 pub(crate) fn semantic_deps_part_name(task_name: Name) -> Name {
     let mut h = blaze_ids::Hasher::new(SEMANTIC_DEPS_PART_DOMAIN);
-    h.update(&[task_name.kind as u8]);
+    h.update(&[task_name.kind.wire_byte()]);
     h.update(&task_name.subject.0);
     Name::new(task_name.kind, h.finish())
 }
@@ -133,10 +137,10 @@ pub(crate) fn semantic_deps_key_from_parts(
 ) -> Option<Key> {
     let wanted = semantic_deps_part_name(task_name);
     for part in whole.parts() {
-        if part.name == wanted
-            && let blaze_drive::Locate::Source(id) = part.locate
-        {
-            return Some(Key(id));
+        if part.name == wanted {
+            if let blaze_drive::Locate::Source(id) = part.locate {
+                return Some(Key(id));
+            }
         }
     }
     None
@@ -147,10 +151,10 @@ pub(crate) fn semantic_deps_key_from_parts(
 pub(crate) fn encode_semantic_deps<A: core::alloc::Allocator>(
     prefixes: &[[u8; 8]],
     alloc: A,
-) -> Vec<u8, A> {
+) -> std::vec::Vec<u8, A> {
     let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
     let usable = usize::try_from(count).unwrap_or(0);
-    let mut out = Vec::with_capacity_in(8 + usable.saturating_mul(8), alloc);
+    let mut out = std::vec::Vec::with_capacity_in(8 + usable.saturating_mul(8), alloc);
     out.extend_from_slice(SEMANTIC_DEPS_MAGIC);
     out.extend_from_slice(&count.to_le_bytes());
     for prefix in prefixes.iter().take(usable) {
@@ -159,7 +163,7 @@ pub(crate) fn encode_semantic_deps<A: core::alloc::Allocator>(
     out
 }
 
-/// Decodes a `BSD1` CAS record in place (zero allocations) and marks matching `targets` in `used`.
+/// Decodes a `BSD1` record in place and marks matching sorted, unique `targets` in `used`.
 /// Returns `true` iff `bytes` is a valid whole `BSD1` record.
 pub(crate) fn match_semantic_deps(bytes: &[u8], targets: &[[u8; 8]], used: &mut [bool]) -> bool {
     if bytes.get(..4) != Some(SEMANTIC_DEPS_MAGIC.as_slice()) {
@@ -177,31 +181,18 @@ pub(crate) fn match_semantic_deps(bytes: &[u8], targets: &[[u8; 8]], used: &mut 
     if bytes.len() != expected_len {
         return false;
     }
-    if all_used(used) {
-        return true;
+    // The code and build target lists are sorted and deduplicated once per member.
+    if used.len() != targets.len() {
+        return false;
     }
-    for i in 0..count {
-        let start = 8 + i * 8;
-        let Some(slice) = bytes.get(start..start + 8) else {
-            return false;
-        };
+    for bytes in bytes[8..].chunks_exact(8) {
         let mut prefix = [0u8; 8];
-        prefix.copy_from_slice(slice);
-        mark_prefix_if_target(prefix, targets, used);
-        if all_used(used) {
-            break;
+        prefix.copy_from_slice(bytes);
+        if let Ok(slot) = targets.binary_search(&prefix) {
+            used[slot] = true;
         }
     }
     true
-}
-
-/// Marks `prefix` in `used` if it matches any slot in `targets`.
-fn mark_prefix_if_target(prefix: [u8; 8], targets: &[[u8; 8]], used: &mut [bool]) {
-    for (&target, slot) in targets.iter().zip(used.iter_mut()) {
-        if !*slot && prefix == target {
-            *slot = true;
-        }
-    }
 }
 
 /// Whether all entries in `used` are already `true`.
@@ -219,17 +210,17 @@ pub(crate) fn member_deps_key(units_key: Key) -> Key {
     Key(h.finish())
 }
 
-fn push_u32<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, v: u32) {
+fn push_u32(out: &mut GuardedVec<'_, u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn push_str<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, s: &str) {
+fn push_str(out: &mut GuardedVec<'_, u8>, s: &str) {
     let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
     push_u32(out, len);
     out.extend_from_slice(&s.as_bytes()[..usize::try_from(len).unwrap_or(0)]);
 }
 
-fn push_opt_str<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, s: Option<&str>) {
+fn push_opt_str(out: &mut GuardedVec<'_, u8>, s: Option<&str>) {
     match s {
         Some(v) => {
             out.push(1);
@@ -246,15 +237,15 @@ fn read_u8<'a>(bytes: &mut &'a [u8]) -> Option<u8> {
 }
 
 fn read_u32<'a>(bytes: &mut &'a [u8]) -> Option<u32> {
-    let (head, rest) = bytes.split_at_checked(4)?;
-    *bytes = rest;
-    Some(u32::from_le_bytes([head[0], head[1], head[2], head[3]]))
+    let head = bytes.get(..4)?.try_into().ok()?;
+    *bytes = bytes.get(4..)?;
+    Some(u32::from_le_bytes(head))
 }
 
 fn read_str<'a, 'f>(bytes: &mut &'a [u8], frame: &'f Frame) -> Option<&'f str> {
     let len = usize::try_from(read_u32(bytes)?).ok()?;
-    let (head, rest) = bytes.split_at_checked(len)?;
-    *bytes = rest;
+    let head = bytes.get(..len)?;
+    *bytes = bytes.get(len..)?;
     let s = core::str::from_utf8(head).ok()?;
     Some(frame.alloc_str(s))
 }
@@ -268,11 +259,11 @@ fn read_opt_str<'a, 'f>(bytes: &mut &'a [u8], frame: &'f Frame) -> Option<Option
 }
 
 /// Encodes `members` into a deterministic `BMD1` CAS record.
-pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(
+fn encode_member_deps<'f>(
     members: &[MemberDeps<'_>],
-    alloc: A,
-) -> Vec<u8, A> {
-    let mut out = Vec::new_in(alloc);
+    frame: &'f Frame,
+) -> GuardedVec<'f, u8> {
+    let mut out = GuardedVec::new_in(frame.arena().alloc());
     out.extend_from_slice(MEMBER_DEPS_MAGIC);
     push_u32(&mut out, u32::try_from(members.len()).unwrap_or(u32::MAX));
     for m in members.iter() {
@@ -305,11 +296,7 @@ pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(
             push_str(&mut out, d.package);
             out.push(u8::from(d.renamed));
             push_str(&mut out, d.key_ident);
-            out.push(match d.kind {
-                layout::DepKind::Normal => 0,
-                layout::DepKind::Dev => 1,
-                layout::DepKind::Build => 2,
-            });
+            out.push(table_tag(d.kind));
             push_u32(&mut out, d.span.0);
             push_u32(&mut out, d.span.1);
         }
@@ -321,26 +308,32 @@ pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(
 pub(crate) fn decode_member_deps<'f>(
     mut bytes: &[u8],
     frame: &'f Frame,
-) -> Option<Vec<MemberDeps<'f>, &'f Frame>> {
-    let (magic, rest) = bytes.split_at_checked(4)?;
+) -> Option<GuardedVec<'f, MemberDeps<'f>>> {
+    let magic = bytes.get(..4)?;
     if magic != MEMBER_DEPS_MAGIC {
         return None;
     }
-    bytes = rest;
+    bytes = bytes.get(4..)?;
     let count = usize::try_from(read_u32(&mut bytes)?).ok()?;
-    let mut out = Vec::with_capacity_in(count, frame);
+    // Even empty strings have a four-byte length. Bound each reservation by
+    // the minimum encoded row width before trusting a persisted count.
+    if count > bytes.len() / 61 {
+        return None;
+    }
+    let mut out = GuardedVec::with_capacity_in(count, frame.arena().alloc());
     for _ in 0..count {
         let manifest_path = read_str(&mut bytes, frame)?;
-        let (subj_bytes, rest) = bytes.split_at_checked(32)?;
-        bytes = rest;
-        let mut subj = [0u8; 32];
-        subj.copy_from_slice(subj_bytes);
+        let subj = bytes.get(..32)?.try_into().ok()?;
+        bytes = bytes.get(32..)?;
         let manifest_name = Name::new(Kind::Units, ContentId(subj));
         let dir = read_str(&mut bytes, frame)?;
         let package = read_str(&mut bytes, frame)?;
         let lib_root = read_opt_str(&mut bytes, frame)?;
         let bin_len = usize::try_from(read_u32(&mut bytes)?).ok()?;
-        let mut bin_roots = Vec::with_capacity_in(bin_len, frame);
+        if bin_len > bytes.len() / 4 {
+            return None;
+        }
+        let mut bin_roots = GuardedVec::with_capacity_in(bin_len, frame.arena().alloc());
         for _ in 0..bin_len {
             bin_roots.push(read_str(&mut bytes, frame)?);
         }
@@ -356,7 +349,10 @@ pub(crate) fn decode_member_deps<'f>(
             _ => return None,
         };
         let dev_len = usize::try_from(read_u32(&mut bytes)?).ok()?;
-        let mut dev_roots = Vec::with_capacity_in(dev_len, frame);
+        if dev_len > bytes.len() / 4 {
+            return None;
+        }
+        let mut dev_roots = GuardedVec::with_capacity_in(dev_len, frame.arena().alloc());
         for _ in 0..dev_len {
             dev_roots.push(read_str(&mut bytes, frame)?);
         }
@@ -369,7 +365,10 @@ pub(crate) fn decode_member_deps<'f>(
             _ => return None,
         };
         let dep_len = usize::try_from(read_u32(&mut bytes)?).ok()?;
-        let mut deps = Vec::with_capacity_in(dep_len, frame);
+        if dep_len > bytes.len() / 22 {
+            return None;
+        }
+        let mut deps = GuardedVec::with_capacity_in(dep_len, frame.arena().alloc());
         for _ in 0..dep_len {
             let key = read_str(&mut bytes, frame)?;
             let package = read_str(&mut bytes, frame)?;
@@ -426,6 +425,15 @@ pub(crate) struct DeclaredDep<'f> {
     pub(crate) span: (u32, u32),
 }
 
+/// Stable BMD1 table identity, also used to index dependency edges.
+fn table_tag(kind: layout::DepKind) -> u8 {
+    match kind {
+        layout::DepKind::Normal => 0,
+        layout::DepKind::Dev => 1,
+        layout::DepKind::Build => 2,
+    }
+}
+
 impl DeclaredDep<'_> {
     pub(crate) fn section(&self) -> &'static str {
         match self.kind {
@@ -444,14 +452,14 @@ pub(crate) struct MemberDeps<'f> {
     pub(crate) dir: &'f str,
     pub(crate) package: &'f str,
     pub(crate) lib_root: Option<&'f str>,
-    pub(crate) bin_roots: Vec<&'f str, &'f Frame>,
+    pub(crate) bin_roots: GuardedVec<'f, &'f str>,
     pub(crate) has_build_script: bool,
     pub(crate) build_script_path: Option<&'f str>,
     pub(crate) has_refused_targets: bool,
-    pub(crate) dev_roots: Vec<&'f str, &'f Frame>,
+    pub(crate) dev_roots: GuardedVec<'f, &'f str>,
     /// Lint level configured via `[lints]` (and `[workspace.lints]` when `lints.workspace = true`).
     pub(crate) manifest_lint_level: Option<UnusedDepLevel>,
-    pub(crate) deps: Vec<DeclaredDep<'f>, &'f Frame>,
+    pub(crate) deps: GuardedVec<'f, DeclaredDep<'f>>,
 }
 
 /// Normalize a Cargo dependency key to its Rust crate identifier (`-` -> `_`) in `frame`.
@@ -519,9 +527,7 @@ fn read_lints_table(lints: blaze_toml::Item<'_, '_, '_>) -> Option<UnusedDepLeve
             if !is_unused_dep_lint_name(tool, key_name) {
                 continue;
             }
-            if let Some(entry) = table.get(key_name)
-                && let Some(parsed) = read_entry(entry)
-            {
+            if let Some(parsed) = table.get(key_name).and_then(read_entry) {
                 apply(parsed);
             }
         }
@@ -589,7 +595,7 @@ pub(crate) fn parse_crate_root_lint_level(text: &str) -> Option<UnusedDepLevel> 
             loop {
                 let token = self.tokens.next()?;
                 let start = self.pos;
-                self.pos = start.saturating_add(token.len as usize);
+                self.pos = start.saturating_add(bstd::int::idx(token.len));
                 match token.kind {
                     TokenKind::Whitespace
                     | TokenKind::LineComment { .. }
@@ -602,14 +608,12 @@ pub(crate) fn parse_crate_root_lint_level(text: &str) -> Option<UnusedDepLevel> 
     }
 
     let depth_of = |kind: TokenKind, depth: usize| -> usize {
-        match kind {
-            TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace => {
-                depth.saturating_add(1)
-            }
-            TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace => {
-                depth.saturating_sub(1)
-            }
-            _ => depth,
+        if matches!(kind, TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace) {
+            depth.saturating_add(1)
+        } else if matches!(kind, TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace) {
+            depth.saturating_sub(1)
+        } else {
+            depth
         }
     };
 
@@ -645,9 +649,7 @@ pub(crate) fn parse_crate_root_lint_level(text: &str) -> Option<UnusedDepLevel> 
             "forbid" => Some(UnusedDepLevel::Forbid),
             _ => None,
         };
-        if let Some(next_level) = attr_level
-            && matches!(sig.peek(), Some(&(TokenKind::OpenParen, _)))
-        {
+        if let Some(next_level) = attr_level.filter(|_| matches!(sig.peek(), Some(&(TokenKind::OpenParen, _)))) {
             sig.next();
             depth = depth.saturating_add(1);
             let mut paren_depth = 1usize;
@@ -699,13 +701,8 @@ fn is_feature_referenced(member: &layout::Member<'_>, key: &str) -> bool {
             if s == key {
                 return true;
             }
-            if let Some(rest) = s.strip_prefix("dep:")
-                && rest == key
-            {
-                return true;
-            }
-            if let Some(rest) = s.strip_prefix(key)
-                && (rest.starts_with('/') || rest.starts_with("?/"))
+            if s.strip_prefix("dep:") == Some(key)
+                || s.strip_prefix(key).map_or(false, |rest| rest.starts_with('/') || rest.starts_with("?/"))
             {
                 return true;
             }
@@ -718,10 +715,10 @@ fn is_feature_referenced(member: &layout::Member<'_>, key: &str) -> bool {
 /// `*-sys` / `*_sys`). Semantic lang/link checks in [`dep_is_link_or_runtime_provider`] cover
 /// `#[panic_handler]`, `#[global_allocator]`, `#[link]`, `.init_array`, and C exports too.
 fn is_link_only_manifest(dep: &layout::Dependency<'_>, members: &[layout::Member<'_>]) -> bool {
-    if let layout::Source::Member(idx) = dep.source
-        && members.get(idx).is_some_and(|m| m.links.is_some())
-    {
-        return true;
+    if let layout::Source::Member(idx) = dep.source {
+        if members.get(idx).map_or(false, |m| m.links.is_some()) {
+            return true;
+        }
     }
     let pkg = dep.package.as_str();
     pkg.ends_with("-sys") || pkg.ends_with("_sys")
@@ -730,38 +727,36 @@ fn is_link_only_manifest(dep: &layout::Dependency<'_>, members: &[layout::Member
 /// Extract candidate declared dependencies for every workspace member from `units`.
 pub(crate) fn extract_from_layout<'f>(
     units: &layout::Units<'_>,
-    paths: &blaze_own::FrameTexts<'_>,
-    texts: &blaze_own::FrameTexts<'_>,
+    paths: &crate::sweep::CapTexts<'_>,
+    texts: &crate::sweep::CapTexts<'_>,
     root_manifest_text: &str,
     frame: &'f Frame,
-) -> Vec<MemberDeps<'f>, &'f Frame> {
-    let mut out = Vec::with_capacity_in(units.members.len(), frame);
+) -> Result<GuardedVec<'f, MemberDeps<'f>>, CliError> {
+    let mut out = GuardedVec::with_capacity_in(units.members.len(), frame.arena().alloc());
     for member in units.members.iter() {
-        let id = usize::try_from(member.manifest.0).unwrap_or(usize::MAX);
-        if id >= paths.len() {
-            continue;
-        }
-        let manifest_path = frame.alloc_str(paths.text(id));
-        let manifest_text = if id < texts.len() { texts.text(id) } else { "" };
+        let id = bstd::int::idx(member.manifest.0);
+        let invalid = || CliError::Text { what: "invalid manifest index while checking unused dependencies" };
+        let manifest_path = frame.alloc_str(paths.get(id).ok_or_else(invalid)?);
+        let manifest_text = texts.get(id).ok_or_else(invalid)?;
         let manifest_name = Name::manifest(manifest_path.as_bytes());
         let dir = frame.alloc_str(member.dir.as_str());
         let package = frame.alloc_str(member.name.as_str());
         let lib_root: Option<&'f str> =
             member.lib.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
-        let mut bin_roots: Vec<&'f str, &'f Frame> =
-            Vec::with_capacity_in(member.bins.len(), frame);
+        let mut bin_roots: GuardedVec<'f, &'f str> =
+            GuardedVec::with_capacity_in(member.bins.len(), frame.arena().alloc());
         for bin in member.bins.iter() {
             bin_roots.push(&*frame.alloc_str(bin.root.as_str()));
         }
         let build_script_path: Option<&'f str> =
             member.build.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
-        let mut dev_roots: Vec<&'f str, &'f Frame> =
-            Vec::with_capacity_in(member.extras.len(), frame);
+        let mut dev_roots: GuardedVec<'f, &'f str> =
+            GuardedVec::with_capacity_in(member.extras.len(), frame.arena().alloc());
         for extra in member.extras.iter() {
             dev_roots.push(&*frame.alloc_str(extra.root.as_str()));
         }
         let manifest_lint_level = parse_manifest_lint_level(manifest_text, root_manifest_text);
-        let mut deps = Vec::new_in(frame);
+        let mut deps = GuardedVec::new_in(frame.arena().alloc());
         let blaze_ed = member.edition.blaze.is_some();
         for dep in member.dependencies.iter() {
             // Skip toolchain lines (`bstd` / `blaze-std` in blaze editions): `TOOLCHAIN_NAMED` owns those.
@@ -808,36 +803,25 @@ pub(crate) fn extract_from_layout<'f>(
             deps,
         });
     }
-    out
+    Ok(out)
 }
 
-/// Whether `path` lies inside directory `dir` (`""` matches every relative path).
-fn path_in_dir(path: &str, dir: &str) -> bool {
-    if dir.is_empty() {
-        return true;
-    }
-    match path.strip_prefix(dir) {
-        Some(rest) => rest.starts_with('/'),
-        None => false,
-    }
-}
-
-/// Return the index of the most specific workspace member owning `path` (longest matching `dir`).
-fn owner_member(path: &str, members: &[MemberDeps<'_>]) -> Option<usize> {
-    let mut best: Option<(usize, usize)> = None;
-    for (idx, member) in members.iter().enumerate() {
-        if path_in_dir(path, member.dir) {
-            let len = member.dir.len();
-            let take = match best {
-                None => true,
-                Some((_, best_len)) => len > best_len,
-            };
-            if take {
-                best = Some((idx, len));
+/// Search parent directories deepest first. Ties keep the first manifest in layout order.
+fn owner_member(path: &str, dirs: &[(&str, usize)]) -> Option<usize> {
+    let mut rest = path;
+    loop {
+        let dir = rest.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let i = dirs.partition_point(|&(candidate, _)| candidate < dir);
+        if let Some(&(candidate, idx)) = dirs.get(i) {
+            if candidate == dir {
+                return Some(idx);
             }
         }
+        if dir.is_empty() {
+            return None;
+        }
+        rest = dir;
     }
-    best.map(|(idx, _)| idx)
 }
 
 /// Inspects a dependency crate's stored `CrateScope` record to determine whether it is a link-only
@@ -848,71 +832,62 @@ fn dep_is_link_or_runtime_provider(
     cx: &Cx,
     store: &mut dyn crate::store::Store<'_>,
     names: &NamesStage<'_>,
-    finished: &blaze_engine::Finished<'_>,
+    records: &crate::engine_check::RecordKeys<'_>,
     dep_row: usize,
     frame: &Frame,
 ) -> Result<bool, CliError> {
     let Some(world) = names.names.as_ref() else {
-        return Ok(false);
+        return Ok(true);
     };
     let list = world.list();
     let scope_name = blaze_drive::key::crate_scope_name(&list.key(dep_row));
-    let record_key = crate::engine_names::NamesInputs::ran(names)
-        .input_of(scope_name)
-        .map(|i| i.at)
-        .or_else(|| {
-            finished
-                .answer
-                .stored()
-                .and_then(|pages| {
-                    blaze_engine::StoredPages::header(pages, scope_name).ok().flatten()
-                })
-                .and_then(|h| h.record)
-        });
-    let Some(record_key) = record_key else {
+    // Consult the same overlay as the member itself. Missing or unreadable
+    // facts cannot prove absence of runtime hooks.
+    let Some(record_key) = records.get(scope_name)? else {
         // If the dependency's own `CrateScope` did not succeed (e.g. failed proc-macro),
         // never falsely claim it is unused.
         return Ok(true);
     };
     let Some(held_scope) = store.get(cx, record_key)? else {
-        return Ok(false);
+        return Ok(true);
     };
     let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held_scope.bytes)
     else {
-        return Ok(false);
+        return Ok(true);
     };
     let Ok(parts) = crate::names::sections::sections(view.payload) else {
-        return Ok(false);
+        return Ok(true);
     };
     let erased = blaze_own::Erased::new(frame);
     // 1. Check `ItemsRecord::langs()` for runtime hooks (`panic_handler`, `global_allocator`, etc.).
-    if !parts.items.is_empty()
-        && let Ok(items) =
-            blaze_scope::items_record::ItemsRecord::open(parts.items, erased.handle())
-    {
+    if !parts.items.is_empty() {
+        let Ok(items) = blaze_scope::items_record::ItemsRecord::open(parts.items, erased.handle()) else {
+            return Ok(true);
+        };
         for i in 0..items.langs() {
-            if let Ok(Some((lang, _))) = items.lang_at(i)
-                && matches!(
-                    lang,
-                    "panic_handler"
-                        | "panic_impl"
-                        | "global_allocator"
-                        | "alloc_error_handler"
-                        | "oom"
-                        | "eh_personality"
-                        | "start"
-                )
-            {
+            let Ok(Some((lang, _))) = items.lang_at(i) else { return Ok(true) };
+            if matches!(
+                lang,
+                "panic_handler"
+                    | "panic_impl"
+                    | "global_allocator"
+                    | "alloc_error_handler"
+                    | "oom"
+                    | "eh_personality"
+                    | "start"
+            ) {
                 return Ok(true);
             }
         }
     }
     // 2. Check `native_links` table for `#[link(...)]`, `.init_array` constructors, or exported C symbols.
     if !parts.links.is_empty() {
-        if let Ok(blaze_ladder::native_links::Table::Links(links)) =
+        let Ok(blaze_ladder::native_links::Table::Links(links)) =
             blaze_ladder::native_links::open_table(parts.links, erased.handle())
-            && (!links.decls.is_empty() || !links.inits.is_empty() || !links.exports.is_empty())
-        {
+        else {
+            return Ok(true);
+        };
+        if !links.decls.is_empty() || !links.inits.is_empty() || !links.exports.is_empty() {
             return Ok(true);
         }
     }
@@ -1000,61 +975,24 @@ fn check_body_facts_semantic_deps(
 /// Check whether a member's targets in the engine answer completed cleanly enough to report
 /// unused dependencies without false positives.
 fn member_checked_completely(
-    member_idx: usize,
-    members: &[MemberDeps<'_>],
+    member: &MemberDeps<'_>,
+    rows: &[(&str, usize)],
     names: &NamesStage<'_>,
     finished: &blaze_engine::Finished<'_>,
-    outlined: &[Outlined<'_>],
-    skipped_roots: &[&str],
     scoped: Option<&crate::engine_check::ScopedUnits>,
     eager_bodies: Option<&crate::engine_check::ScopedUnits>,
 ) -> bool {
-    let Some(member) = members.get(member_idx) else {
-        return false;
-    };
-    if member.has_refused_targets {
-        return false;
-    }
-    // If any target of this member was skipped (e.g., required-features off), skip the member.
-    for &skipped_path in skipped_roots {
-        if owner_member(skipped_path, members) == Some(member_idx) {
-            return false;
-        }
-    }
-    // If any outlined file owned by this member failed or had syntax errors, skip the member.
-    for one in outlined.iter() {
-        let Ok(path) = core::str::from_utf8(&one.path) else {
-            continue;
-        };
-        if owner_member(path, members) != Some(member_idx) {
-            continue;
-        }
-        match &one.made {
-            Err(_) => return false,
-            Ok(rec) => {
-                if rec.findings.iter().any(|&(rule, ..)| {
-                    rule == crate::work::SYNTAX || rule == crate::work::FILE_NOT_TEXT
-                }) {
-                    return false;
-                }
-            }
-        }
-    }
     // Check that every CrateScope (and any Script) for this member's crates succeeded.
     let Some(world) = names.names.as_ref() else {
         return false;
     };
     let list = world.list();
-    let count = blaze_world::crate_list::CrateGraph::len(list);
     let mut saw_member_crate = false;
     let mut saw_lib_non_test = false;
     let mut saw_test_unit = false;
     let mut seen_bins = 0usize;
     let mut seen_devs = 0usize;
-    for r in 0..count {
-        if !list.member(r) || list.package(r) != member.package {
-            continue;
-        }
+    for &(_, r) in rows {
         // Under a scoped check (`CheckScope::Test` / `CheckScope::Bin`) or demand-driven dependency
         // body checking (`eager_bodies`), any member unit outside strict `scoped` / `eager_bodies`
         // did NOT run `Stage::Heads` / `Stage::Bodies` (even if `preserve_standing_sibling_names`
@@ -1063,7 +1001,7 @@ fn member_checked_completely(
         // unused-dependency detection would false-positive on body-only dependencies (e.g.
         // `[dependencies]` or `[dev-dependencies]` used in `#[cfg(test)]` unit tests when running
         // `blaze test -p <other>` or `blaze test --test <name>`).
-        if scoped.is_some_and(|s| !s.allows(r)) || eager_bodies.is_some_and(|eb| !eb.allows(r)) {
+        if scoped.map_or(false, |s| !s.allows(r)) || eager_bodies.map_or(false, |eb| !eb.allows(r)) {
             return false;
         }
         saw_member_crate = true;
@@ -1084,18 +1022,17 @@ fn member_checked_completely(
         let scope_name = blaze_drive::key::crate_scope_name(&list.key(r));
         match finished.answer.row_facts(scope_name) {
             Ok(Some(row)) if !row.failed => {}
-            _ => return false,
+            Ok(Some(_)) | Ok(None) | Err(_) => return false,
         }
         // If the crate reads a build script, ensure that script succeeded.
-        if let Some(script_bytes) = list.script(r)
-            && let Some(raw_subject) = script_bytes.get(1..33)
-        {
+        if let Some(script_bytes) = list.script(r) {
+            let Some(raw_subject) = script_bytes.get(1..33) else { return false };
             let mut id = [0u8; 32];
             id.copy_from_slice(raw_subject);
             let script_name = Name::new(Kind::Script, blaze_ids::ContentId(id));
             match finished.answer.row_facts(script_name) {
                 Ok(Some(row)) if !row.failed => {}
-                _ => return false,
+                Ok(Some(_)) | Ok(None) | Err(_) => return false,
             }
         }
     }
@@ -1126,11 +1063,10 @@ fn member_checked_completely(
 /// loop so the check is O(F) instead of O(M × F).
 fn any_macro_module_failed(finished: &blaze_engine::Finished<'_>) -> bool {
     for &with_f in finished.answer.with_findings.iter() {
-        if with_f.kind == Kind::MacroModule
-            && let Ok(Some(row)) = finished.answer.row_facts(with_f)
-            && row.failed
-        {
-            return true;
+        if with_f.kind == Kind::MacroModule {
+            if !matches!(finished.answer.row_facts(with_f), Ok(Some(row)) if !row.failed) {
+                return true;
+            }
         }
     }
     false
@@ -1235,8 +1171,11 @@ pub(crate) fn collect<'a>(
     kept_keys: &mut blaze_engine::SVec<'_, Key>,
     frame: &Frame,
 ) -> Result<bool, CliError> {
-    let units_key = finished.answer.row_facts(Name::units()).ok().flatten().map(|r| r.key);
-    let decoded: Option<Vec<MemberDeps<'_>, &Frame>> = match laid {
+    let units_key = finished.answer.row_facts(Name::units())
+        .map_err(blaze_engine::EngineError::from)
+        .map_err(crate::engine_check::EngineCheckError::Engine)?
+        .map(|r| r.key);
+    let decoded: Option<GuardedVec<'_, MemberDeps<'_>>> = match laid {
         Some(laid) => {
             if let Some(ukey) = units_key {
                 let key = member_deps_key(ukey);
@@ -1294,39 +1233,75 @@ pub(crate) fn collect<'a>(
                 Kind::Units | Kind::UnitGraph | Kind::CrateScope | Kind::Script | Kind::MacroModule
             )
         });
-    let mut dirty_members: Option<Vec<usize, &Frame>> = None;
+    let mut dirs: GuardedVec<'_, (&str, usize)> = GuardedVec::with_capacity_in(members.len(), frame.arena().alloc());
+    dirs.extend_from_iter(members.iter().enumerate().map(|(i, m)| (m.dir, i)));
+    dirs.sort_unstable();
+    let mut dirty_members: Option<GuardedVec<'_, usize>> = None;
     if leaf_only_incremental {
-        let mut dirty: Vec<usize, &Frame> = Vec::new_in(frame);
+        let mut dirty: GuardedVec<'_, usize> = GuardedVec::new_in(frame.arena().alloc());
         for &name in finished.entered.iter() {
             if name.kind != Kind::FileItems {
                 continue;
             }
-            if let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&name))
-                && let Some(one) = outlined.get(at)
-                && let Ok(path) = core::str::from_utf8(&one.path)
-                && let Some(idx) = owner_member(path, members)
-                && !dirty.contains(&idx)
-            {
+            let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&name)) else { continue };
+            let Some(one) = outlined.get(at) else { continue };
+            let Ok(path) = core::str::from_utf8(&one.path) else { continue };
+            if let Some(idx) = owner_member(path, &dirs) {
                 dirty.push(idx);
             }
         }
         if dirty.is_empty() {
             return Ok(false);
         }
+        dirty.sort_unstable();
+        dirty.dedup();
         dirty_members = Some(dirty);
     }
 
+    // Partition once. Formerly each member scanned every outlined file, and
+    // every such lookup in turn scanned every member to find the owner.
+    let mut incomplete: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(members.len(), frame.arena().alloc());
+    incomplete.extend_from_iter(members.iter().map(|m| m.has_refused_targets));
+    let invalid_owner = || CliError::Text { what: "invalid member index while checking unused dependencies" };
+    for &path in skipped_roots {
+        if let Some(owner) = owner_member(path, &dirs) {
+            *incomplete.get_mut(owner).ok_or_else(invalid_owner)? = true;
+        }
+    }
+    let mut files = GuardedVec::with_capacity_in(outlined.len(), frame.arena().alloc());
+    for (i, one) in outlined.iter().enumerate() {
+        let Ok(path) = core::str::from_utf8(&one.path) else { return Ok(false) };
+        let Some(owner) = owner_member(path, &dirs) else { continue };
+        let flag = incomplete.get_mut(owner).ok_or_else(invalid_owner)?;
+        match &one.made {
+            Err(_) => *flag = true,
+            Ok(rec) => {
+                if rec.findings.iter().any(|&(rule, ..)| {
+                    rule == crate::work::SYNTAX || rule == crate::work::FILE_NOT_TEXT
+                }) {
+                    *flag = true;
+                }
+            }
+        }
+        if edition::is_source_path(path) {
+            files.push((owner, i, path));
+        }
+    }
+    files.sort_unstable();
+    let mut rows = GuardedVec::with_capacity_in(crate_count, frame.arena().alloc());
+    for r in 0..crate_count {
+        if list.member(r) {
+            rows.push((list.package(r), r));
+        }
+    }
+    rows.sort_unstable();
+
     for (member_idx, member) in members.iter().enumerate() {
-        if let Some(dirty_set) = &dirty_members
-            && !dirty_set.contains(&member_idx)
-        {
+        if dirty_members.as_ref().map_or(false, |dirty| dirty.binary_search(&member_idx).is_err()) {
             // Preserve standing `unused-dependency` findings for untouched members when
             // `leaf_only_incremental` skips re-evaluating them (`lines_of` stripped them from
             // standing `Kind::Units` blocks before calling `collect`).
-            if scoped.is_none()
-                && let Some(last) = last_lines
-                && let Some(block) = last.block(member.manifest_name)
-            {
+            if let Some(block) = last_lines.filter(|_| scoped.is_none()).and_then(|last| last.block(member.manifest_name)) {
                 lines
                     .keep_split_rule(member.manifest_name, block, is_unused_dep_rule, true)
                     .map_err(crate::engine_check::EngineCheckError::Lines)?;
@@ -1347,7 +1322,7 @@ pub(crate) fn collect<'a>(
                 .any(|d| matches!(d.kind, layout::DepKind::Normal | layout::DepKind::Dev));
             let has_build_deps = member.deps.iter().any(|d| d.kind == layout::DepKind::Build);
             let code_allowed = if has_code_deps {
-                let mut code_roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                let mut code_roots: GuardedVec<'_, &str> = GuardedVec::new_in(frame.arena().alloc());
                 if let Some(lib) = member.lib_root {
                     code_roots.push(lib);
                 }
@@ -1367,7 +1342,7 @@ pub(crate) fn collect<'a>(
                 true
             };
             let build_allowed = if has_build_deps {
-                let mut build_roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                let mut build_roots: GuardedVec<'_, &str> = GuardedVec::new_in(frame.arena().alloc());
                 if let Some(bp) = member.build_script_path {
                     build_roots.push(bp);
                 }
@@ -1388,13 +1363,14 @@ pub(crate) fn collect<'a>(
             }
         }
 
-        if !member_checked_completely(
-            member_idx,
-            members,
+        let start = rows.partition_point(|&(pkg, _)| pkg < member.package);
+        let end = rows.partition_point(|&(pkg, _)| pkg <= member.package);
+        let member_rows = rows.get(start..end).ok_or_else(invalid_owner)?;
+        if *incomplete.get(member_idx).ok_or_else(invalid_owner)? || !member_checked_completely(
+            member,
+            member_rows,
             names,
             finished,
-            outlined,
-            skipped_roots,
             scoped,
             eager_bodies,
         ) {
@@ -1402,20 +1378,17 @@ pub(crate) fn collect<'a>(
         }
 
         // Partition this member's checked crates in `CrateList` into Normal, Dev, and Build units.
-        let mut member_units: Vec<(usize, MemberUnitKind), &Frame> = Vec::new_in(frame);
+        let mut member_units: GuardedVec<'_, (usize, MemberUnitKind)> = GuardedVec::new_in(frame.arena().alloc());
         let mut has_dev_unit = false;
         let mut has_build_unit = false;
-        for r in 0..crate_count {
-            if !list.member(r) || list.package(r) != member.package {
-                continue;
-            }
+        for &(_, r) in member_rows {
             let rel_root = list.root(r).strip_prefix("/0/");
             let unit_kind =
                 if member.build_script_path.is_some() && rel_root == member.build_script_path {
                     has_build_unit = true;
                     MemberUnitKind::Build
                 } else if list.test(r)
-                    || rel_root.is_some_and(|p| member.dev_roots.iter().any(|&dr| dr == p))
+                    || rel_root.map_or(false, |p| member.dev_roots.iter().any(|&dr| dr == p))
                 {
                     has_dev_unit = true;
                     MemberUnitKind::Dev
@@ -1431,56 +1404,48 @@ pub(crate) fn collect<'a>(
         // Map each declared dependency to its exact target crate prefix(es) and crate-list rows
         // via `list.deps_named(r)` (deferring `dep_is_link_or_runtime_provider` to Step 3 so used
         // dependencies never trigger extra `CrateScope` header probes).
-        let mut dep_prefixes: Vec<Vec<[u8; 8], &Frame>, &Frame> =
-            Vec::with_capacity_in(member.deps.len(), frame);
-        let mut dep_rows: Vec<Vec<usize, &Frame>, &Frame> =
-            Vec::with_capacity_in(member.deps.len(), frame);
-        let mut dep_unmapped: Vec<bool, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
+        let mut dep_prefixes: GuardedVec<'_, GuardedVec<'_, [u8; 8]>> =
+            GuardedVec::with_capacity_in(member.deps.len(), frame.arena().alloc());
+        let mut dep_rows: GuardedVec<'_, GuardedVec<'_, usize>> =
+            GuardedVec::with_capacity_in(member.deps.len(), frame.arena().alloc());
+        let mut dep_unmapped: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(member.deps.len(), frame.arena().alloc());
 
-        for (dep_idx, dep) in member.deps.iter().enumerate() {
-            let mut prefixes: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
-            let mut rows: Vec<usize, &Frame> = Vec::new_in(frame);
-
-            // Collect renamed keys for the same package so an unrenamed dep doesn't accidentally
-            // claim an edge that exclusively belongs to a sibling renamed dep.
-            for &(r, unit_kind) in member_units.iter() {
-                let kind_matches = match dep.kind {
-                    layout::DepKind::Normal => {
-                        matches!(unit_kind, MemberUnitKind::Normal | MemberUnitKind::Dev)
-                    }
-                    layout::DepKind::Dev => unit_kind == MemberUnitKind::Dev,
-                    layout::DepKind::Build => unit_kind == MemberUnitKind::Build,
-                };
-                if !kind_matches {
-                    continue;
-                }
-                for (extern_name, dep_row) in list.deps_named(r) {
-                    if list.package(dep_row) != dep.package {
-                        continue;
-                    }
-                    let edge_matches = if dep.renamed {
-                        extern_name == dep.key_ident
-                    } else {
-                        !member.deps.iter().enumerate().any(|(other_idx, other)| {
-                            other_idx != dep_idx
-                                && other.renamed
-                                && other.package == dep.package
-                                && other.kind == dep.kind
-                                && other.key_ident == extern_name
-                        })
-                    };
-                    if !edge_matches {
-                        continue;
-                    }
-                    if !rows.contains(&dep_row) {
-                        rows.push(dep_row);
-                    }
-                    let prefix = list.key(dep_row).prefix();
-                    if !prefixes.contains(&prefix) {
-                        prefixes.push(prefix);
-                    }
+        // Index each edge once per applicable table. An explicit alias claims the
+        // edge before the unrenamed dependency in the same package and table.
+        let mut renamed = blaze_own::BTreeSet::new_in(frame);
+        for dep in member.deps.iter().filter(|dep| dep.renamed) {
+            renamed.insert((table_tag(dep.kind), dep.package, dep.key_ident));
+        }
+        let mut edges = blaze_own::BTreeMap::new_in(frame);
+        for &(r, unit_kind) in member_units.iter() {
+            let tables: &[layout::DepKind] = match unit_kind {
+                MemberUnitKind::Normal => &[layout::DepKind::Normal],
+                MemberUnitKind::Dev => &[layout::DepKind::Normal, layout::DepKind::Dev],
+                MemberUnitKind::Build => &[layout::DepKind::Build],
+            };
+            for (extern_name, row) in list.deps_named(r) {
+                let package = list.package(row);
+                for &kind in tables {
+                    let table = table_tag(kind);
+                    let alias = renamed.contains(&(table, package, extern_name)).then_some(extern_name);
+                    edges.entry((table, package, alias)).or_insert_with(|| GuardedVec::new_in(frame.arena().alloc())).push(row);
                 }
             }
+        }
+        let mut code_count = 0;
+        let mut build_count = 0;
+        for dep in member.deps.iter() {
+            let key = (table_tag(dep.kind), dep.package, dep.renamed.then_some(dep.key_ident));
+            let hits = edges.get(&key).map_or(&[][..], |rows| rows.as_slice());
+            let mut rows = GuardedVec::from_slice_in(hits, frame.arena().alloc());
+            rows.sort_unstable();
+            rows.dedup();
+            let mut prefixes = GuardedVec::with_capacity_in(rows.len(), frame.arena().alloc());
+            for &row in rows.iter() {
+                prefixes.push(list.key(row).prefix());
+            }
+            prefixes.sort_unstable();
+            prefixes.dedup();
 
             let unmapped = if dep.kind == layout::DepKind::Build && !member.has_build_script {
                 // Declared `[build-dependencies]` with no `build.rs` at all -> genuinely unused.
@@ -1495,48 +1460,48 @@ pub(crate) fn collect<'a>(
                 prefixes.is_empty()
             };
 
+            if !unmapped {
+                match dep.kind {
+                    layout::DepKind::Normal | layout::DepKind::Dev => code_count += prefixes.len(),
+                    layout::DepKind::Build => build_count += prefixes.len(),
+                }
+            }
             dep_prefixes.push(prefixes);
             dep_rows.push(rows);
             dep_unmapped.push(unmapped);
         }
 
         // Build deduplicated target prefix lists for code (Normal + Dev) and build (Build) crates.
-        let mut code_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
-        let mut build_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
+        let mut code_targets: GuardedVec<'_, [u8; 8]> = GuardedVec::with_capacity_in(code_count, frame.arena().alloc());
+        let mut build_targets: GuardedVec<'_, [u8; 8]> = GuardedVec::with_capacity_in(build_count, frame.arena().alloc());
         for (dep, (&unmapped, prefixes)) in
             member.deps.iter().zip(dep_unmapped.iter().zip(dep_prefixes.iter()))
         {
             if unmapped {
                 continue;
             }
-            for &prefix in prefixes.iter() {
-                match dep.kind {
-                    layout::DepKind::Normal | layout::DepKind::Dev => {
-                        if !code_targets.contains(&prefix) {
-                            code_targets.push(prefix);
-                        }
-                    }
-                    layout::DepKind::Build => {
-                        if !build_targets.contains(&prefix) {
-                            build_targets.push(prefix);
-                        }
-                    }
-                }
+            match dep.kind {
+                layout::DepKind::Normal | layout::DepKind::Dev => code_targets.extend_from_slice(prefixes.as_slice()),
+                layout::DepKind::Build => build_targets.extend_from_slice(prefixes.as_slice()),
             }
         }
+        code_targets.sort_unstable();
+        code_targets.dedup();
+        build_targets.sort_unstable();
+        build_targets.dedup();
 
-        let mut code_used: Vec<bool, &Frame> = Vec::with_capacity_in(code_targets.len(), frame);
-        code_used.extend(code_targets.iter().map(|_| false));
-        let mut build_used: Vec<bool, &Frame> = Vec::with_capacity_in(build_targets.len(), frame);
-        build_used.extend(build_targets.iter().map(|_| false));
+        let mut code_used: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(code_targets.len(), frame.arena().alloc());
+        code_used.resize(code_targets.len(), false);
+        let mut build_used: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(build_targets.len(), frame.arena().alloc());
+        build_used.resize(build_targets.len(), false);
 
         // 1. Check `CrateScope` `BSD1` semantic records for every crate unit of this member,
         //    and record the member's `CrateScope` record keys so Step 2 can enumerate ALL files
         //    of standing crates even when `outlined` holds only newly-edited files.
         let mut code_complete = true;
         let mut build_complete = true;
-        let mut member_scope_keys: Vec<(usize, MemberUnitKind, Key), &Frame> =
-            Vec::with_capacity_in(member_units.len(), frame);
+        let mut member_scope_keys: GuardedVec<'_, (usize, MemberUnitKind, Key)> =
+            GuardedVec::with_capacity_in(member_units.len(), frame.arena().alloc());
         for &(r, unit_kind) in member_units.iter() {
             let (targets, used, complete) = match unit_kind {
                 MemberUnitKind::Normal | MemberUnitKind::Dev => {
@@ -1555,7 +1520,7 @@ pub(crate) fn collect<'a>(
             let scope_name = blaze_drive::key::crate_scope_name(&list.key(r));
             match finished.answer.row_facts(scope_name) {
                 Ok(Some(row)) if !row.failed => {}
-                _ => {
+                Ok(Some(_)) | Ok(None) | Err(_) => {
                     *complete = false;
                     continue;
                 }
@@ -1586,7 +1551,7 @@ pub(crate) fn collect<'a>(
         let need_build_tasks = !build_targets.is_empty() && !all_used(&build_used);
         if need_code_tasks || need_build_tasks {
             let erased = blaze_own::Erased::new(frame);
-            let mut member_files: Vec<(Name, bool), &Frame> = Vec::new_in(frame);
+            let mut member_files: GuardedVec<'_, (Name, bool)> = GuardedVec::new_in(frame.arena().alloc());
             for &(r, unit_kind, scope_record_key) in member_scope_keys.iter() {
                 let is_build_unit = unit_kind == MemberUnitKind::Build;
                 if is_build_unit {
@@ -1639,24 +1604,19 @@ pub(crate) fn collect<'a>(
                     }
                     let is_build_file = is_build_unit || member.build_script_path == Some(rel_path);
                     let entry = (Name::file(rel_path.as_bytes()), is_build_file);
-                    if !member_files.contains(&entry) {
-                        member_files.push(entry);
-                    }
-                }
-            }
-            for one in outlined.iter() {
-                let Ok(path) = core::str::from_utf8(&one.path) else {
-                    continue;
-                };
-                if !edition::is_source_path(path) || owner_member(path, members) != Some(member_idx) {
-                    continue;
-                }
-                let is_build_file = member.build_script_path == Some(path);
-                let entry = (one.name, is_build_file);
-                if !member_files.contains(&entry) {
                     member_files.push(entry);
                 }
             }
+            let start = files.partition_point(|&(owner, ..)| owner < member_idx);
+            let end = files.partition_point(|&(owner, ..)| owner <= member_idx);
+            for &(_, i, path) in files.get(start..end).ok_or_else(invalid_owner)? {
+                let one = outlined.get(i).ok_or(CliError::Text { what: "invalid outline index while checking unused dependencies" })?;
+                let is_build_file = member.build_script_path == Some(path);
+                let entry = (one.name, is_build_file);
+                member_files.push(entry);
+            }
+            member_files.sort_unstable();
+            member_files.dedup();
             for &(file_name, is_build_file) in member_files.iter() {
                 if all_used(&code_used) && all_used(&build_used) {
                     break;
@@ -1687,7 +1647,7 @@ pub(crate) fn collect<'a>(
                         Kind::Signature => {
                             let row_out = match finished.answer.row_facts(task_name) {
                                 Ok(Some(row)) if !row.failed => row.out,
-                                _ => {
+                                Ok(Some(_)) | Ok(None) | Err(_) => {
                                     *complete = false;
                                     continue;
                                 }
@@ -1714,7 +1674,7 @@ pub(crate) fn collect<'a>(
                         Kind::BodyCheck => {
                             match finished.answer.row_facts(task_name) {
                                 Ok(Some(row)) if !row.failed => {}
-                                _ => {
+                                Ok(Some(_)) | Ok(None) | Err(_) => {
                                     *complete = false;
                                     continue;
                                 }
@@ -1734,7 +1694,11 @@ pub(crate) fn collect<'a>(
                                 *complete = false;
                             }
                         }
-                        _ => continue,
+                        Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems
+                        | Kind::ModuleScope | Kind::Group | Kind::Expansion | Kind::ImplBucket
+                        | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+                        | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links
+                        | Kind::Native | Kind::Given | Kind::Lint => continue,
                     }
                 }
             }
@@ -1754,10 +1718,7 @@ pub(crate) fn collect<'a>(
             let (is_used, complete) = match dep.kind {
                 layout::DepKind::Normal | layout::DepKind::Dev => {
                     let any_used = prefixes.iter().any(|p| {
-                        code_targets
-                            .iter()
-                            .position(|t| t == p)
-                            .is_some_and(|slot| code_used.get(slot).copied().unwrap_or(false))
+                        code_targets.binary_search(p).is_ok_and(|slot| code_used.get(slot).copied().unwrap_or(false))
                     });
                     (any_used, code_complete)
                 }
@@ -1766,10 +1727,7 @@ pub(crate) fn collect<'a>(
                         (false, true)
                     } else {
                         let any_used = prefixes.iter().any(|p| {
-                            build_targets
-                                .iter()
-                                .position(|t| t == p)
-                                .is_some_and(|slot| build_used.get(slot).copied().unwrap_or(false))
+                            build_targets.binary_search(p).is_ok_and(|slot| build_used.get(slot).copied().unwrap_or(false))
                         });
                         (any_used, build_complete)
                     }
@@ -1781,7 +1739,7 @@ pub(crate) fn collect<'a>(
 
             let mut exempt = false;
             for &dep_row in dep_hit_rows.iter() {
-                if dep_is_link_or_runtime_provider(cx, store, names, finished, dep_row, frame)? {
+                if dep_is_link_or_runtime_provider(cx, store, names, records, dep_row, frame)? {
                     exempt = true;
                     break;
                 }
@@ -1795,7 +1753,7 @@ pub(crate) fn collect<'a>(
                     if let Some(cached) = code_level_cache {
                         cached
                     } else {
-                        let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                        let mut roots: GuardedVec<'_, &str> = GuardedVec::new_in(frame.arena().alloc());
                         if let Some(lib) = member.lib_root {
                             roots.push(lib);
                         }
@@ -1817,7 +1775,7 @@ pub(crate) fn collect<'a>(
                     if let Some(cached) = build_level_cache {
                         cached
                     } else {
-                        let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                        let mut roots: GuardedVec<'_, &str> = GuardedVec::new_in(frame.arena().alloc());
                         if let Some(bp) = member.build_script_path {
                             roots.push(bp);
                         }
@@ -1866,18 +1824,26 @@ pub(crate) fn line_deletion_fix<'a>(
     let words_str = core::str::from_utf8(words).ok()?;
     let dep_key = words_str.split('\x1f').next()?;
     let bytes = text.as_bytes();
-    let s = usize::try_from(start).ok()?.min(bytes.len());
-    let e = usize::try_from(end).ok()?.clamp(s, bytes.len());
+    let s = usize::try_from(start).ok()?;
+    let e = usize::try_from(end).ok()?;
+    if text.get(s..e)?.is_empty() || dep_key.is_empty() {
+        return None;
+    }
     let line_start = bytes.get(..s)?.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
     let line_end_no_nl =
         bytes.get(e..)?.iter().position(|&b| b == b'\n').map_or(bytes.len(), |at| e + at);
     let snippet = text.get(line_start..line_end_no_nl)?.trim();
-    // Do not blindly delete a `[dependencies.foo]` table header; its sub-keys live on later lines.
-    if snippet.starts_with('[') {
+    // An old span must never delete a different key or a table header.
+    let (key, value) = snippet.split_once('=')?;
+    let key = key.trim();
+    let unquoted = key.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .or_else(|| key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(key);
+    if unquoted != dep_key || value.trim().is_empty() {
         return None;
     }
     // Only auto-delete when the entry spans a single line (inline table or version string).
-    if bytes.get(s..e).is_some_and(|slice| slice.contains(&b'\n')) {
+    if bytes.get(s..e).map_or(false, |slice| slice.contains(&b'\n')) {
         return None;
     }
     let line_end =
@@ -1887,7 +1853,14 @@ pub(crate) fn line_deletion_fix<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CliError, ContentId, DeclaredDep, Frame, GuardedVec, Key, Kind, MemberDeps, Name,
+        SEMANTIC_DEPS_MAGIC, UnusedDepLevel, Vec, check_bdr4_part_semantic_deps,
+        check_body_facts_semantic_deps, decode_member_deps, encode_member_deps,
+        encode_semantic_deps, layout, line_deletion_fix, match_semantic_deps, member_deps_key,
+        owner_member, parse_crate_root_lint_level, parse_manifest_lint_level, semantic_deps_key,
+        semantic_deps_part_name,
+    };
 
     #[test]
     fn bsd1_semantic_deps_round_trip_and_rejects_corrupt_bytes() {
@@ -1972,6 +1945,15 @@ mod tests {
     }
 
     #[test]
+    fn deepest_workspace_directory_owns_each_source() {
+        let dirs = [("", 0), ("a", 1), ("a/b", 2)];
+        assert_eq!(owner_member("a/b/src/lib.rs", &dirs), Some(2));
+        assert_eq!(owner_member("a/beta/lib.rs", &dirs), Some(1));
+        assert_eq!(owner_member("abc/lib.rs", &dirs), Some(0));
+        assert_eq!(owner_member("abc/lib.rs", &dirs[1..]), None);
+    }
+
+    #[test]
     fn line_deletion_handles_inline_and_skips_subtable_header() {
         let toml = "[package]\nname = \"a\"\n\n[dependencies]\nfoo = \"1.0\"\n[dependencies.bar]\nversion = \"1\"\n";
         let foo_start = toml.find("foo = ").map_or(0, |i| u32::try_from(i).unwrap_or(0));
@@ -1991,16 +1973,18 @@ mod tests {
         let bar_end = bar_start + 18;
         let bar_words = b"bar\x1f[dependencies]\x1fa";
         assert!(line_deletion_fix(toml, bar_start, bar_end, bar_words).is_none());
+        assert!(line_deletion_fix(toml, foo_start, foo_end, bar_words).is_none());
+        assert!(line_deletion_fix(toml, foo_start, u32::MAX, words).is_none());
     }
 
     #[test]
     fn member_deps_bmd1_round_trips_and_rejects_corrupt_bytes() {
         let frame = bstd::test::expect_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other));
-        let mut bin_roots = Vec::new_in(&frame);
+        let mut bin_roots = GuardedVec::new_in(frame.arena().alloc());
         bin_roots.push("app/src/main.rs");
-        let mut dev_roots = Vec::new_in(&frame);
+        let mut dev_roots = GuardedVec::new_in(frame.arena().alloc());
         dev_roots.push("app/tests/it.rs");
-        let mut deps = Vec::new_in(&frame);
+        let mut deps = GuardedVec::new_in(frame.arena().alloc());
         deps.push(DeclaredDep {
             key: "blaze-std",
             package: "blaze-std",
@@ -2017,7 +2001,7 @@ mod tests {
             kind: layout::DepKind::Dev,
             span: (70, 110),
         });
-        let mut members = Vec::new_in(&frame);
+        let mut members = GuardedVec::new_in(frame.arena().alloc());
         members.push(MemberDeps {
             manifest_path: "app/Cargo.toml",
             manifest_name: Name::new(Kind::Units, ContentId([7u8; 32])),
@@ -2058,7 +2042,7 @@ mod tests {
 
         // Truncated or trailing bytes must fail decode.
         assert!(decode_member_deps(&bytes[..bytes.len() - 1], &frame).is_none());
-        let mut extra = Vec::new_in(&frame);
+        let mut extra = GuardedVec::new_in(frame.arena().alloc());
         extra.extend_from_slice(bytes.as_slice());
         extra.push(0);
         assert!(decode_member_deps(extra.as_slice(), &frame).is_none());
@@ -2078,13 +2062,8 @@ mod tests {
 
         use crate::store::{CommandStore, Facts, Home, Store};
 
-        macro_rules! ok_must {
-            ($expr:expr, $msg:expr) => {
-                match $expr {
-                    Ok(v) => v,
-                    Err(e) => panic!("{}: {:?}", $msg, e),
-                }
-            };
+        fn ok_must<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T {
+            result.expect(message)
         }
 
         let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
@@ -2093,15 +2072,15 @@ mod tests {
         let err = io.need_err().expect("err");
         let clock = io.need_clock().expect("clock");
         let home =
-            ok_must!(Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))), "home");
+            ok_must(Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))), "home");
         let heap = blaze_own::testing::heap();
-        let lent = ok_must!(
+        let lent = ok_must(
             home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 41 }, heap.alloc()),
             "open store"
         );
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);
-        let mut store = ok_must!(
+        let mut store = ok_must(
             CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()),
             "command store"
         );
@@ -2134,7 +2113,7 @@ mod tests {
         // Put all three BSD1 records and their listed Signature BDR4 records into the SAME store.
         let mut head_record_keys = std::vec::Vec::new();
         for (k, bytes) in [(k_40, &bsd_40), (k_160, &bsd_160), (k_184, &bsd_184)] {
-            ok_must!(store.put(&cx, k, bytes.as_slice()), "put BSD1 without TwoValues");
+            ok_must(store.put(&cx, k, bytes.as_slice()), "put BSD1 without TwoValues");
             let part = blaze_drive::Part {
                 name: semantic_deps_part_name(sig_name),
                 locate: blaze_drive::Locate::Source(k.0),
@@ -2161,20 +2140,20 @@ mod tests {
                 core::slice::from_ref(&part),
                 sig_payload,
             );
-            ok_must!(
+            ok_must(
                 store.put_parts(&cx, rec_key, &[head.as_slice(), sig_payload]),
                 "put listed Signature BDR4 without TwoValues"
             );
             head_record_keys.push((rec_key, k));
         }
-        ok_must!(store.commit_puts(), "commit Heads wave 0");
+        ok_must(store.commit_puts(), "commit Heads wave 0");
         assert_ne!(head_record_keys[0].0, head_record_keys[1].0);
         assert_ne!(head_record_keys[0].0, head_record_keys[2].0);
 
         // Verify each Signature BDR4 record resolves back to its exact BSD1 payload.
         let mut kept: blaze_engine::SVec<'_, Key> = blaze_engine::SVec::new_in(heap.shared());
         let mut used_22 = [false; 22];
-        assert!(ok_must!(
+        assert!(ok_must(
             check_bdr4_part_semantic_deps(
                 &cx,
                 &mut store,
@@ -2205,7 +2184,7 @@ mod tests {
 
         let mut body_rec_keys = std::vec::Vec::new();
         for (k, bytes) in [(k_32, &bsd_32), (k_16, &bsd_16)] {
-            ok_must!(store.put(&cx, k, bytes.as_slice()), "put body BSD1 without TwoValues");
+            ok_must(store.put(&cx, k, bytes.as_slice()), "put body BSD1 without TwoValues");
             let mut brf2 = Vec::new_in(heap.alloc());
             crate::engine_body_facts::write_with_body_ir(
                 crate::engine_body_facts::Class::Clean,
@@ -2230,17 +2209,17 @@ mod tests {
                 brf2.len(),
                 heap.alloc(),
             );
-            ok_must!(
+            ok_must(
                 store.put_parts(&cx, rec_key, &[head.as_slice(), brf2.as_slice()]),
                 "put BRF2 Form 5 without TwoValues"
             );
             body_rec_keys.push(rec_key);
         }
-        ok_must!(store.commit_puts(), "commit Bodies wave 0");
+        ok_must(store.commit_puts(), "commit Bodies wave 0");
         assert_ne!(body_rec_keys[0], body_rec_keys[1]);
 
         let mut used_b3 = [false; 3];
-        assert!(ok_must!(
+        assert!(ok_must(
             check_body_facts_semantic_deps(
                 &cx,
                 &mut store,
@@ -2253,7 +2232,7 @@ mod tests {
         ));
         assert_eq!(used_b3, [true, true, true]);
         let mut used_b1 = [false; 3];
-        assert!(ok_must!(
+        assert!(ok_must(
             check_body_facts_semantic_deps(
                 &cx,
                 &mut store,
@@ -2269,8 +2248,8 @@ mod tests {
         // --- 3. Rule-25 deduplication: identical BSD1 payload re-put under same key succeeds.
         let bsd_16_dup = encode_semantic_deps(&b1, std::alloc::Global);
         assert_eq!(semantic_deps_key(&bsd_16_dup), k_16);
-        ok_must!(store.put(&cx, k_16, bsd_16_dup.as_slice()), "idempotent duplicate BSD1 put");
-        ok_must!(store.commit_puts(), "commit idempotent duplicate BSD1");
+        ok_must(store.put(&cx, k_16, bsd_16_dup.as_slice()), "idempotent duplicate BSD1 put");
+        ok_must(store.commit_puts(), "commit idempotent duplicate BSD1");
 
         // --- 4. BMD1 (`Units`): editing Cargo.toml changes `units_key` even with same `units_out`.
         let units_key_before = Key(ContentId([0x31; 32]));
@@ -2282,13 +2261,13 @@ mod tests {
         let legacy_key = {
             let mut h = blaze_ids::Hasher::new("blaze-cli semantic dep prefixes 1");
             h.update(SEMANTIC_DEPS_MAGIC);
-            h.update(&[sig_name.kind as u8]);
+            h.update(&[sig_name.kind.wire_byte()]);
             h.update(&sig_name.subject.0);
             h.update(&sig_out.0);
             Key(h.finish())
         };
-        ok_must!(store.put(&cx, legacy_key, bsd_40.as_slice()), "legacy first put");
-        ok_must!(store.flush_puts(), "legacy commit");
+        ok_must(store.put(&cx, legacy_key, bsd_40.as_slice()), "legacy first put");
+        ok_must(store.flush_puts(), "legacy commit");
         let conflict = match store.put(&cx, legacy_key, bsd_184.as_slice()) {
             Ok(()) => store.flush_puts(),
             Err(e) => Err(e),

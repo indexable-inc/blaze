@@ -4,6 +4,7 @@
 //!
 //! Self-contained `#![no_core]` fixture (runs without external toolchain).
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::head_record::{HeadAt, HeadRef, decode, encode, from_store};
@@ -110,7 +111,7 @@ pub fn make_driver(alloc: Alloc, wrap: DriverWrap) -> DriverState {
 fn capability_firewall_end_to_end_and_head_record_roundtrip() {
     let alloc: Alloc<'static> = blaze_own::testing::heap().alloc();
     let files = [(String::from("/cap-test/src/lib.rs"), String::from(TEXT))];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("edition 2024");
+    let edition = edition::PackageEdition::of_manifest("2024").must("edition 2024");
     let user = UserCrate {
         name: "cap_test",
         dir: "/cap-test/",
@@ -120,12 +121,12 @@ fn capability_firewall_end_to_end_and_head_record_roundtrip() {
         panic: blaze_build::Panic::Abort,
     };
     let tc = Toolchain::none(alloc);
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = Inputs::new(&user, &tc).must("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("resolve");
     let sources = [SourceFile { path: "src/lib.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-    let mut front = Front2::new(&names, &frame, &sources, alloc).expect("front2");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
+    let mut front = Front2::new(&names, &frame, &sources, alloc).must("front2");
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
 
     let resolve_in = |ns: Namespace, segs: &[&str]| {
@@ -177,20 +178,17 @@ fn capability_firewall_end_to_end_and_head_record_roundtrip() {
     }
 
     // 2. End-to-end body checks through `ProjectWorld` verifying `blaze::capability_in_sans_io`.
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("ProjectWorld");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).must("ProjectWorld");
 
-    macro_rules! check_fn {
-        ($segs:expr) => {{
-            let segs: &[&str] = $segs;
-            let lib = resolve_in(Namespace::Values, segs);
-            let v = world.check(BodyRef::Free(lib), alloc);
-            assert!(v.refused.is_none(), "{segs:?} refused: {:?}", v.refused);
-            assert!(v.diagnostics.is_empty(), "{segs:?} diags: {:?}", v.diagnostics);
-            v
-        }};
-    }
+    let mut check_fn = |segs: &[&str]| {
+        let lib = resolve_in(Namespace::Values, segs);
+        let v = world.check(BodyRef::Free(lib), alloc);
+        assert!(v.refused.is_none(), "{segs:?} refused: {:?}", v.refused);
+        assert!(v.diagnostics.is_empty(), "{segs:?} diags: {:?}", v.diagnostics);
+        v
+    };
 
-    let v_direct = check_fn!(&["core_mod", "make_direct_bad"]);
+    let v_direct = check_fn(&["core_mod", "make_direct_bad"]);
     assert_eq!(v_direct.findings.len(), 1, "DirectBad findings: {:?}", v_direct.findings);
     assert_eq!(v_direct.findings[0].lint, "capability-in-sans-io");
     assert!(
@@ -199,7 +197,7 @@ fn capability_firewall_end_to_end_and_head_record_roundtrip() {
         v_direct.findings[0].text
     );
 
-    let v_trans = check_fn!(&["core_mod", "make_transitive_bad"]);
+    let v_trans = check_fn(&["core_mod", "make_transitive_bad"]);
     assert_eq!(v_trans.findings.len(), 1, "TransitiveBad findings: {:?}", v_trans.findings);
     assert_eq!(v_trans.findings[0].lint, "capability-in-sans-io");
     assert!(
@@ -210,7 +208,7 @@ fn capability_firewall_end_to_end_and_head_record_roundtrip() {
         v_trans.findings[0].text
     );
 
-    let v_borrowed = check_fn!(&["core_mod", "make_borrowed_bad"]);
+    let v_borrowed = check_fn(&["core_mod", "make_borrowed_bad"]);
     assert_eq!(v_borrowed.findings.len(), 1, "BorrowedBad findings: {:?}", v_borrowed.findings);
     assert_eq!(v_borrowed.findings[0].lint, "capability-in-sans-io");
     assert!(
@@ -225,7 +223,7 @@ fn capability_firewall_end_to_end_and_head_record_roundtrip() {
         &["core_mod", "make_branded"][..],
         &["make_driver"][..],
     ] {
-        let v = check_fn!(clean);
+        let v = check_fn(clean);
         assert!(v.findings.is_empty(), "{clean:?} must have zero findings, got: {:?}", v.findings);
     }
 }

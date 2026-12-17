@@ -27,6 +27,11 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_start_rule.rs.
 
 
+use crate::test_assert::Must;
+#[path = "../support/count.rs"]
+mod count;
+use count::{count_f64, len_f64};
+
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -202,25 +207,22 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
     // Each line printed is kept too, and written to `front2_tables_core.out` in the temp
     // directory: the build queue shows a passing test's output to no one.
     let mut said = String::new();
-    macro_rules! say {
-        ($($t:tt)*) => {{
-            let line = format!($($t)*);
-            println!("{line}");
-            said.push_str(&line);
-            said.push('\n');
-        }};
-    }
-    let home = std::env::var("HOME").expect("HOME is set");
+    let mut say = |line: &str| {
+        println!("{line}");
+        said.push_str(line);
+        said.push('\n');
+    };
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/tables/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "tables", dir: "/tables/", root: "/tables/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
-    let core = crate_names.iter().position(|n| *n == "core").expect("a crate named core");
+    let core = crate_names.iter().position(|n| *n == "core").must("a crate named core");
     let lang_crates = [0, core];
     let g = Alloc::global();
 
@@ -240,12 +242,12 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         fns.sort_unstable();
         (kept, fns)
     };
-    say!("SOLVED {} crates {crate_names:?}, {} fns of the root, records written in {:?}", crate_names.len(), fns.len(), start.elapsed());
+    say(&format!("SOLVED {} crates {crate_names:?}, {} fns of the root, records written in {:?}", crate_names.len(), fns.len(), start.elapsed()));
     assert!(fns.len() >= 10, "the root has its fns: {}", fns.len());
 
     // Over the records alone.
     // Keep the synthetic store frame alive for the `'static` records used by this test.
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, g)));
@@ -262,7 +264,7 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         let body = match lower_fn(records, prepared, &mut front.keys, &mut store, *key) {
             Ok(body) => body,
             Err(e) => {
-                say!("NOT LOWERED {key:x}: {e}");
+                say(&format!("NOT LOWERED {key:x}: {e}"));
                 continue;
             }
         };
@@ -272,11 +274,11 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         let mut r = check::Records { names: records, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
         match check_body(&mut r, &body, &scope) {
             Ok(_) => clean += 1,
-            Err(e) => say!("NOT CLEAN {key:x}: {}", format!("{e:?}").chars().take(300).collect::<String>()),
+            Err(e) => say(&format!("NOT CLEAN {key:x}: {}", format!("{e:?}").chars().take(300).collect::<String>())),
         }
     }
     let asked = buckets.as_ref().map(|b| b.asked()).unwrap_or_default();
-    say!("CHECKED {} bodies ({clean} clean) in {} ms; {} questions asked", fns.len(), start.elapsed().as_millis(), asked.len());
+    say(&format!("CHECKED {} bodies ({clean} clean) in {} ms; {} questions asked", fns.len(), start.elapsed().as_millis(), asked.len()));
     assert!(asked.len() >= 20, "the check asked {} impl questions", asked.len());
     // 2. Every crate's impl tables.
     let mut tables = TableSet::new(g);
@@ -291,7 +293,7 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         let took = start.elapsed();
         let bytes: usize = written.records.buckets.iter().map(|b| b.bytes.len()).sum::<usize>() + written.records.directory.len() + written.records.no_impls_of.len();
         let largest = written.records.buckets.iter().max_by_key(|b| b.bytes.len());
-        say!(
+        say(&format!(
             "TABLES {}: {} rows, {} buckets, {bytes} bytes (directory {}, NoImplsOf {}; largest bucket {} bytes: {:?}), {} cells, {} from rows, {} from text, {} us",
             crate_names[krate],
             rows.len(),
@@ -304,11 +306,11 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
             written.counts.from_rows,
             written.counts.from_text,
             took.as_micros()
-        );
+        ));
         // THE TASK: the same tables through the read-only view, with what the filing read.
         let done = impl_tables_task(records, krate, &rows, g);
         assert_eq!(done.failed, None, "`{}`'s impl tables task failed", crate_names[krate]);
-        let task_records = done.records.as_ref().expect("a task that did not fail has its records");
+        let task_records = done.records.as_ref().must("a task that did not fail has its records");
         assert_eq!(task_records.directory, written.records.directory, "`{}`: the task's directory differs from the writer's", crate_names[krate]);
         assert_eq!(task_records.no_impls_of, written.records.no_impls_of, "`{}`: the task's NoImplsOf differs from the writer's", crate_names[krate]);
         assert_eq!(done.key.0, written.key, "`{}`: the task's key is not the tables' key", crate_names[krate]);
@@ -340,14 +342,14 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         }
         if krate == 0 || crate_names[krate] == "core" || wholes > 0 {
             let shown: Vec<String> = done.reads.iter().filter(|r| matches!(r, TableRead::Names(NameCell::Whole { .. }))).take(4).map(|r| format!("{r:?}")).collect();
-            say!("TASK {}: {} reads (own items rows {items}, other crates' cells {other_crates}, whole sections {wholes}, other {other}) {shown:?}", crate_names[krate], done.reads.len());
+            say(&format!("TASK {}: {} reads (own items rows {items}, other crates' cells {other_crates}, whole sections {wholes}, other {other}) {shown:?}", crate_names[krate], done.reads.len()));
         }
         task_reads += done.reads.len();
         task_wholes += wholes;
         crate_keys.push(written.krate);
         tables.put(written);
     }
-    say!("TASKS: {} crates, {task_reads} reads in all, {task_wholes} of a whole section", crate_names.len());
+    say(&format!("TASKS: {} crates, {task_reads} reads in all, {task_wholes} of a whole section", crate_names.len()));
 
     // A table row of `impl_`, for the negatives' shapes.
     let row_of = |impl_: ItemKey| -> Option<blaze_surface::ImplRow> {
@@ -382,15 +384,15 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         most = most.max(reads);
         most_index = most_index.max(index_reads);
     }
-    let n = asked.len().max(1) as u64;
-    say!("EQUAL: {} questions, {candidates} candidates in all, equal over both sources", asked.len());
-    say!(
+    let n = asked.len().max(1);
+    say(&format!("EQUAL: {} questions, {candidates} candidates in all, equal over both sources", asked.len()));
+    say(&format!(
         "PROBES tables: {over_tables} bucket reads, {most} at most for one question, {:.1} per question; index: {over_index} bucket lookups, {most_index} at most, {:.1} per question",
-        over_tables as f64 / n as f64,
-        over_index as f64 / n as f64
-    );
+        count_f64(over_tables) / len_f64(n),
+        count_f64(over_index) / len_f64(n)
+    ));
     let errors: Vec<String> = records.errors().iter().map(|e| e.to_string()).collect();
-    say!("RECORD ERRORS: {errors:?}");
+    say(&format!("RECORD ERRORS: {errors:?}"));
     let out = std::env::temp_dir().join("front2_tables_core.out");
     std::fs::write(&out, said).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
 }

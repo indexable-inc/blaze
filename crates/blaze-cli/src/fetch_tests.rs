@@ -11,6 +11,7 @@ use blaze_drive::fetch_task;
 use blaze_fetch::local::{Miss, Tried, Try};
 use blaze_fetch::plan::Unit;
 use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_run::guarded::GuardedVec;
 use blaze_tar::{Make, Writer};
 use blaze_text::Writes as _;
 use bstd::cx::Cx;
@@ -107,14 +108,12 @@ fn store(io: &Io, cx: &Cx) -> Dir<ReadWrite> {
 
 /// The record at `unit`'s key in `dir` (the sources store, or a checkout's old folder), if
 /// one is there.
-fn held_bytes(cx: &Cx, dir: &Dir<ReadWrite>, unit: &Unit<'_, '_>) -> Option<OwnVec<u8, Alloc<'static>>> {
+fn held_bytes(cx: &Cx, dir: &Dir<ReadWrite>, unit: &Unit<'_, '_>) -> Option<GuardedVec<'static, u8>> {
     let path = record_path(&unit.key()).expect("a record's path");
     dir.stat(cx, &path).expect("stat")?;
     let mut bytes = Bytes::new_in(cx.frame(), "a source record, compared");
     dir.read_all(cx, &path, &mut bytes).expect("read");
-    let mut out = OwnVec::new_in(Alloc::global());
-    out.extend_from_slice(bytes.as_slice());
-    Some(out)
+    Some(GuardedVec::from_slice_in(bytes.as_slice(), Alloc::global()))
 }
 
 /// One command's `Fetch` task of the unit `c` over the lock `lock`, in the checkout `checkout`:
@@ -217,8 +216,7 @@ fn a_tampered_archive_in_cargos_cache_is_refused_and_named() {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let pinned = archive();
     let sha256 = blaze_sha256::digest(pinned.as_slice());
-    let mut tampered = OwnVec::new_in(Alloc::global());
-    tampered.extend_from_slice(pinned.as_slice());
+    let mut tampered = GuardedVec::from_slice_in(pinned.as_slice(), Alloc::global());
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
     let got = blaze_sha256::digest(tampered.as_slice());
@@ -234,8 +232,8 @@ fn a_tampered_archive_in_cargos_cache_is_refused_and_named() {
     let unit = unit_c(lockfile.units);
     let env = env(&io, CHECKOUT);
     let mut cargo = CargoCache::new();
-    let mut tries = OwnVec::new_in(Alloc::global());
-    tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
+    let mut tries = with alloc = env.heap.alloc() { crate::guarded::Scratch::new() };
+    with alloc = env.heap.alloc() { tries.push(Try { place: STORE_PLACE, miss: Miss::Absent }); }
     let adopted = adopt_local(&cx, &root, &mut cargo, &env, unit, &mut tries).expect("no error of the tool's");
     assert!(!adopted, "a tampered archive is never adopted");
     assert!(held_bytes(&cx, &root, unit).is_none(), "nothing is written at the unit's key");
@@ -261,7 +259,9 @@ fn a_tampered_archive_in_cargos_cache_is_refused_and_named() {
             want.str("; this build cannot fetch (built without `fetch`)");
             assert!(said.contains(want.as_str()), "the finding names every place tried: {said}");
         }
-        _ => panic!("the task did not answer with its finding"),
+        (Did::Failed(_) | Did::FailedSaying(..) | Did::Hole(..) | Did::Need(_), _) => {
+            panic!("the task did not answer with its finding")
+        }
     }
 }
 
@@ -307,8 +307,8 @@ fn a_second_worktree_fetches_and_adopts_nothing() {
     assert!(answered_held(&did, subject), "worktree two answers `c` from the home's store, with no place left to adopt or fetch it from");
 }
 
-fn git_pack_and_idx_of(objects: &[(blaze_git_fetch::Kind, &[u8])]) -> (OwnVec<u8, Alloc<'static>>, OwnVec<u8, Alloc<'static>>) {
-    let mut pack = OwnVec::new_in(Alloc::global());
+fn git_pack_and_idx_of(objects: &[(blaze_git_fetch::Kind, &[u8])]) -> (GuardedVec<'static, u8>, GuardedVec<'static, u8>) {
+    let mut pack = GuardedVec::new_in(Alloc::global());
     pack.extend_from_slice(b"PACK");
     pack.extend_from_slice(&2u32.to_be_bytes());
     pack.extend_from_slice(&u32::try_from(objects.len()).unwrap_or(0).to_be_bytes());
@@ -339,7 +339,7 @@ fn git_pack_and_idx_of(objects: &[(blaze_git_fetch::Kind, &[u8])]) -> (OwnVec<u8
     pack.extend_from_slice(&pack_sha);
 
     entries.sort_by(|a, b| a.0.0.cmp(&b.0.0));
-    let mut idx = OwnVec::new_in(Alloc::global());
+    let mut idx = GuardedVec::new_in(Alloc::global());
     idx.extend_from_slice(&[0xff, b't', b'O', b'c']);
     idx.extend_from_slice(&2u32.to_be_bytes());
     for first in 0u8..=255 {
@@ -362,7 +362,7 @@ fn git_pack_and_idx_of(objects: &[(blaze_git_fetch::Kind, &[u8])]) -> (OwnVec<u8
 }
 
 fn git_loose_of(kind: blaze_git_fetch::Kind, body: &[u8]) -> OwnVec<u8, Alloc<'static>> {
-    let mut raw = OwnVec::new_in(Alloc::global());
+    let mut raw = GuardedVec::new_in(Alloc::global());
     let header = std::format!("{} {}\0", kind.name(), body.len());
     raw.extend_from_slice(header.as_bytes());
     raw.extend_from_slice(body);
@@ -371,9 +371,9 @@ fn git_loose_of(kind: blaze_git_fetch::Kind, body: &[u8]) -> OwnVec<u8, Alloc<'s
     z
 }
 
-fn git_tree_of(entries: &mut [(&str, u32, blaze_git_fetch::Oid)]) -> OwnVec<u8, Alloc<'static>> {
+fn git_tree_of(entries: &mut [(&str, u32, blaze_git_fetch::Oid)]) -> GuardedVec<'static, u8> {
     entries.sort_by(|a, b| a.0.cmp(b.0));
-    let mut out = OwnVec::new_in(Alloc::global());
+    let mut out = GuardedVec::new_in(Alloc::global());
     for (name, mode, oid) in entries.iter() {
         let header = std::format!("{mode:o} {name}\0");
         out.extend_from_slice(header.as_bytes());
@@ -518,8 +518,8 @@ fn a_git_db_without_the_pinned_commit_or_tampered_is_refused_and_named() {
     let unit = unit_g(lockfile.units).expect("the lock's git unit");
     let env = env(&io, CHECKOUT);
     let mut cargo = CargoCache::new();
-    let mut tries = OwnVec::new_in(Alloc::global());
-    tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
+    let mut tries = with alloc = env.heap.alloc() { crate::guarded::Scratch::new() };
+    with alloc = env.heap.alloc() { tries.push(Try { place: STORE_PLACE, miss: Miss::Absent }); }
     let adopted = adopt_local(&cx, &root, &mut cargo, &env, unit, &mut tries).expect("no tool error");
     assert!(!adopted, "missing and tampered git dbs are never adopted");
     assert!(held_bytes(&cx, &root, unit).is_none(), "nothing written to sources store");
@@ -624,7 +624,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         };
         let unit = unit_g(lockfile.units).expect("git unit");
         let mut cargo = CargoCache::new();
-        let mut tries = OwnVec::new_in(Alloc::global());
+        let mut tries = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
         let adopted = adopt_local(&cx, &root, &mut cargo, &native_env, unit, &mut tries).expect("no tool error");
         assert!(!adopted, "no symlinked repo, pack dir, or pack/idx file may be followed or adopted");
         assert!(held_bytes(&cx, &root, unit).is_none(), "nothing written to sources store");
@@ -640,7 +640,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         std::fs::write(real_pack_dir.join(pack_name), pack.as_slice()).expect("write real pack");
         std::fs::write(real_pack_dir.join(idx_name), idx.as_slice()).expect("write real idx");
         let mut cargo_ok = CargoCache::new();
-        let mut tries_ok = OwnVec::new_in(Alloc::global());
+        let mut tries_ok = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
         let adopted_ok = adopt_local(&cx, &root, &mut cargo_ok, &native_env, unit, &mut tries_ok).expect("no tool error");
         assert!(adopted_ok, "pack-only Cargo git/db must adopt over native confined reads");
         let held = held_bytes(&cx, &root, unit).expect("record written");
@@ -666,11 +666,11 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
             Err(words) => panic!("lock refused: {}", words.as_str()),
         };
         let other_unit = unit_g(other_lockfile.units).expect("other git unit");
-        let mut prime_tries = OwnVec::new_in(Alloc::global());
+        let mut prime_tries = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
         assert!(!adopt_local(&cx, &root, &mut cargo_bad, &native_env, other_unit, &mut prime_tries).expect("prime"));
         std::fs::remove_file(bad_pack_dir.join(pack_name)).expect("remove real pack");
         std::os::unix::fs::symlink(outside.join("objects/pack").join(pack_name), bad_pack_dir.join(pack_name)).expect("symlink pack");
-        let mut tries_bad = OwnVec::new_in(Alloc::global());
+        let mut tries_bad = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
         let adopted_bad = adopt_local(&cx, &root, &mut cargo_bad, &native_env, unit, &mut tries_bad).expect("no tool error");
         assert!(!adopted_bad, "symlinked .pack must be refused");
         assert!(
@@ -696,7 +696,7 @@ fn dir_reserve_crash_faults_and_interleaving_dst() {
 
     let payload_of = |seq: u8, len: usize| -> std::vec::Vec<u8> {
         let fill = seq.wrapping_mul(37).wrapping_add(1);
-        (0..len).map(|i| fill.wrapping_add((i % 251) as u8)).collect()
+        (0..len).map(|i| fill.wrapping_add(u8::try_from(i % 251).expect("remainder"))).collect()
     };
     let ask_sim = |sim: &mut Sim, effect: Effect, skip_sync: bool| -> Done {
         if skip_sync && matches!(effect, Effect::Sync { .. }) {
@@ -720,7 +720,21 @@ fn dir_reserve_crash_faults_and_interleaving_dst() {
                     }
                 }
                 Done::Read(bytes) => return Some(bytes),
-                _ => continue,
+                Done::ReadInto { .. } | Done::ReadMany(_) | Done::Appended | Done::Synced
+                | Done::Ordered | Done::WrittenBack | Done::Truncated | Done::Written
+                | Done::Listed(_) | Done::Renamed | Done::Moded | Done::Private(_) | Done::Timed
+                | Done::Cloned | Done::Copied { .. } | Done::Prewarmed { .. } | Done::Linked
+                | Done::Stat(_) | Done::Removed | Done::Locked | Done::Contended | Done::Unlocked
+                | Done::Changed { .. } | Done::Journaled(_) | Done::Stamped(_) | Done::Entries(_)
+                | Done::Unwatched | Done::Pressed { .. } | Done::Flushed | Done::Fired
+                | Done::Mapped(_) | Done::MappedWrite(_) | Done::Exited(_) | Done::Accepted { .. }
+                | Done::Connected { .. } | Done::Unlistened | Done::Sent(_) | Done::HungUp
+                | Done::Broken { .. } | Done::Bound { .. } | Done::Datagrams(_)
+                | Done::SentDatagrams(_) | Done::DatagramsFailed { .. } | Done::Unbound
+                | Done::Resolved(_) | Done::Unresolved(_) | Done::Wall(_) | Done::Random(_)
+                | Done::Roots(_) | Done::Untrusted(_) | Done::MadeDir | Done::RemovedDir
+                | Done::Ancestors(_) | Done::Allocated | Done::Discarded | Done::Advised
+                | Done::Swapped | Done::WrittenMany { .. } | Done::Failed(_) => continue,
             }
         }
         None
@@ -771,7 +785,7 @@ fn dir_reserve_crash_faults_and_interleaving_dst() {
                         continue;
                     }
                     seq = seq.wrapping_add(1);
-                    let len = if skip_sync { 8192 } else { 1 + (((rng >> 16) as usize) % 8192) };
+                    let len = if skip_sync { 8192 } else { 1 + usize::try_from((rng >> 16) % 8192).expect("bounded length") };
                     let refuse = !skip_sync && ((rng >> 8) & 3) == 0;
                     let payload = payload_of(seq, len);
                     let room = u64::try_from(len + 4096).unwrap_or(u64::MAX);
@@ -1049,7 +1063,7 @@ fn fetch_step_budget_resets_on_progress_and_catches_stuck_unit() {
     // 1. 650 small units, 2 waits per unit => 1,300 total steps (> 600 and > STEPS_MOST = 480).
     // Must pass both when driven sequentially and when all units are wanted ahead.
     const MANY: u32 = 650;
-    let mut units = OwnVec::with_capacity_in(MANY as usize, alloc);
+    let mut units = GuardedVec::with_capacity_in(bstd::int::idx(MANY), alloc);
     for i in 0..MANY {
         let mut sha = [0u8; 32];
         sha[..4].copy_from_slice(&i.to_le_bytes());
@@ -1480,13 +1494,13 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
 
     struct AuthSpyIo<'a> {
         alloc: Alloc<'a>,
-        archive: OwnVec<u8, Alloc<'a>>,
+        archive: GuardedVec<'a, u8>,
         expected_tok: OwnString<Alloc<'a>>,
-        store: BTreeMap<ContentId, OwnVec<u8, Alloc<'a>>, Alloc<'a>>,
+        store: BTreeMap<ContentId, GuardedVec<'a, u8>, Alloc<'a>>,
         in_flight: blaze_own::VecDeque<(Ask, Option<OwnString<Alloc<'a>>>), Alloc<'a>>,
-        seen_urls: OwnVec<OwnString<Alloc<'a>>, Alloc<'a>>,
-        seen_auths: OwnVec<Option<OwnString<Alloc<'a>>>, Alloc<'a>>,
-        last: Option<OwnVec<u8, Alloc<'a>>>,
+        seen_urls: GuardedVec<'a, OwnString<Alloc<'a>>>,
+        seen_auths: GuardedVec<'a, Option<OwnString<Alloc<'a>>>>,
+        last: Option<GuardedVec<'a, u8>>,
     }
 
     impl FetchIo for AuthSpyIo<'_> {
@@ -1497,9 +1511,7 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
             self.store.contains_key(key)
         }
         fn put(&mut self, key: &ContentId, record: &[u8]) -> Result<(), StoreFailure> {
-            let mut copy = OwnVec::with_capacity_in(record.len(), self.alloc);
-            copy.extend_from_slice(record);
-            self.store.insert(*key, copy);
+            self.store.insert(*key, GuardedVec::from_slice_in(record, self.alloc));
             Ok(())
         }
         fn send(
@@ -1527,9 +1539,7 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
                 return Woke::Due;
             };
             if sent.as_deref() == Some(self.expected_tok.as_str()) {
-                let mut copy = OwnVec::with_capacity_in(self.archive.len(), self.alloc);
-                copy.extend_from_slice(self.archive.as_slice());
-                let body = self.last.insert(copy);
+                let body = self.last.insert(self.archive.clone());
                 Woke::Answer { ask, reply: Reply::Body { status: 200, bytes: body.as_slice() } }
             } else {
                 Woke::Answer { ask, reply: Reply::Body { status: 401, bytes: b"Unauthorized" } }
@@ -1589,16 +1599,14 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
     let mut machine = Machine::wanting(&units, limits, alloc);
     machine.set_crate_origin(0, CrateOrigin::from_outcome(INDEX_URL, DL_TEMPLATE, true, resolved, alloc));
 
-    let mut archive_copy = OwnVec::with_capacity_in(crate_bytes.len(), alloc);
-    archive_copy.extend_from_slice(crate_bytes.as_slice());
     let mut spy = AuthSpyIo {
         alloc,
-        archive: archive_copy,
+        archive: GuardedVec::from_slice_in(crate_bytes.as_slice(), alloc),
         expected_tok: OwnString::from_str_in(GOOD_TOK, alloc),
         store: BTreeMap::new_in(alloc),
         in_flight: blaze_own::VecDeque::new_in(alloc),
-        seen_urls: OwnVec::new_in(alloc),
-        seen_auths: OwnVec::new_in(alloc),
+        seen_urls: GuardedVec::new_in(alloc),
+        seen_auths: GuardedVec::new_in(alloc),
         last: None,
     };
     let outcome = match super::net::settle_unit(&mut machine, &mut spy, 0, 1_000_000, super::net::STEPS_MOST, heap) {
@@ -1634,16 +1642,14 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
     );
     let mut machine_401 = Machine::wanting(&units, limits, alloc);
     machine_401.set_crate_origin(0, CrateOrigin::from_outcome(INDEX_URL, DL_TEMPLATE, true, bad_resolved, alloc));
-    let mut archive_copy2 = OwnVec::with_capacity_in(crate_bytes.len(), alloc);
-    archive_copy2.extend_from_slice(crate_bytes.as_slice());
     let mut spy_401 = AuthSpyIo {
         alloc,
-        archive: archive_copy2,
+        archive: GuardedVec::from_slice_in(crate_bytes.as_slice(), alloc),
         expected_tok: OwnString::from_str_in(GOOD_TOK, alloc),
         store: BTreeMap::new_in(alloc),
         in_flight: blaze_own::VecDeque::new_in(alloc),
-        seen_urls: OwnVec::new_in(alloc),
-        seen_auths: OwnVec::new_in(alloc),
+        seen_urls: GuardedVec::new_in(alloc),
+        seen_auths: GuardedVec::new_in(alloc),
         last: None,
     };
     let outcome_401 =

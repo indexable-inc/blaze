@@ -1,11 +1,22 @@
-use std::{format, string::String};
+use alloc::{fmt::format, string::String};
 
-use test_utils::{Expect, expect};
+use test_utils::expect_text;
 
 use super::*;
 
+#[test]
+fn guarded_string_after_guarded_prefix() {
+    let mut cursor = Cursor::new("###\"é\"#", FrontmatterAllowed::No);
+    assert_eq!(cursor.advance_token().kind, TokenKind::GuardedStrPrefix);
+    assert_eq!(
+        cursor.guarded_double_quoted_string(),
+        Some(GuardedStr { n_hashes: 1, terminated: true, token_len: 6 }),
+    );
+    assert!(cursor.as_str().is_empty());
+}
+
 fn check_raw_str(s: &str, expected: Result<u8, RawStrError>) {
-    let s = &format!("r{}", s);
+    let s = &format(format_args!("r{s}"));
     let mut cursor = Cursor::new(s, FrontmatterAllowed::No);
     cursor.bump();
     let res = cursor.raw_double_quoted_string(0);
@@ -27,11 +38,47 @@ fn newline_fence_is_upstreams_find() {
                 rest /= 3;
             }
             for dashes in 0..=4usize {
-                let upstream = text.find(&format!("\n{:-<1$}", "", dashes));
+                let upstream = text.find(&format(format_args!("\n{:-<1$}", "", dashes)));
                 assert_eq!(find_newline_fence(&text, dashes), upstream, "{text:?} with {dashes} dashes");
             }
         }
     }
+}
+
+#[test]
+fn raw_terminator_hint_counts_utf8_bytes() {
+    assert_eq!(
+        validate_raw_str("br##\"é\"#", 2),
+        Err(RawStrError::NoTerminator {
+            expected: 2,
+            found: 1,
+            possible_terminator_offset: Some(8),
+        }),
+    );
+    assert_eq!(
+        validate_raw_str("ér\"\"", 2),
+        Err(RawStrError::InvalidStarter { bad_char: 'é' }),
+    );
+}
+
+#[test]
+fn nested_comments_scan_past_nul() {
+    let mut source = "/*".repeat(4096);
+    source.push_str("é\0");
+    source.push_str(&"*/".repeat(4095));
+    let mut cursor = Cursor::new(&source, FrontmatterAllowed::No);
+    let token = cursor.advance_token();
+    assert_eq!(token.kind, TokenKind::BlockComment { doc_style: None, terminated: false });
+    assert_eq!(usize::try_from(token.len), Ok(source.len()));
+    assert_eq!(cursor.advance_token().kind, TokenKind::Eof);
+
+    source.push_str("*/x");
+    let mut cursor = Cursor::new(&source, FrontmatterAllowed::No);
+    assert_eq!(
+        cursor.advance_token().kind,
+        TokenKind::BlockComment { doc_style: None, terminated: true },
+    );
+    assert_eq!(cursor.as_str(), "x");
 }
 
 #[test]
@@ -88,8 +135,8 @@ fn test_unterminated_no_pound() {
 #[test]
 fn test_too_many_hashes() {
     let max_count = u8::MAX;
-    let hashes1 = "#".repeat(max_count as usize);
-    let hashes2 = "#".repeat(max_count as usize + 1);
+    let hashes1 = "#".repeat(usize::from(max_count));
+    let hashes2 = "#".repeat(usize::from(max_count) + 1);
     let middle = "\"abc\"";
     let s1 = [&hashes1, middle, &hashes1].join("");
     let s2 = [&hashes2, middle, &hashes2].join("");
@@ -148,18 +195,20 @@ fn test_valid_shebang() {
     assert_eq!(strip_shebang(input), None);
 }
 
-fn check_lexing(src: &str, frontmatter_allowed: FrontmatterAllowed, expect: Expect) {
-    let actual: String =
-        tokenize(src, frontmatter_allowed).map(|token| format!("{:?}\n", token)).collect();
-    expect.assert_eq(&actual)
+fn token_text(src: &str, frontmatter_allowed: FrontmatterAllowed) -> String {
+    tokenize(src, frontmatter_allowed)
+        .map(|token| format(format_args!("{token:?}\n")))
+        .collect()
 }
 
 #[test]
 fn smoke_test() {
-    check_lexing(
+    let actual = token_text(
         "/* my source file */ fn main() { println!(\"zebra\"); }\n",
         FrontmatterAllowed::No,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: BlockComment { doc_style: None, terminated: true }, len: 20 }
             Token { kind: Whitespace, len: 1 }
             Token { kind: Ident, len: 2 }
@@ -179,13 +228,14 @@ fn smoke_test() {
             Token { kind: Whitespace, len: 1 }
             Token { kind: CloseBrace, len: 1 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn comment_flavors() {
-    check_lexing(
+    let actual = token_text(
         r"
 // line
 //// line as well
@@ -198,7 +248,9 @@ fn comment_flavors() {
 /*! inner doc block */
 ",
         FrontmatterAllowed::No,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: Whitespace, len: 1 }
             Token { kind: LineComment { doc_style: None }, len: 7 }
             Token { kind: Whitespace, len: 1 }
@@ -218,62 +270,63 @@ fn comment_flavors() {
             Token { kind: Whitespace, len: 1 }
             Token { kind: BlockComment { doc_style: Some(Inner), terminated: true }, len: 22 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn nested_block_comments() {
-    check_lexing(
-        "/* /* */ */'a'",
-        FrontmatterAllowed::No,
-        expect![[r#"
+    let actual = token_text("/* /* */ */'a'", FrontmatterAllowed::No);
+    expect_text(
+        r#"
             Token { kind: BlockComment { doc_style: None, terminated: true }, len: 11 }
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 3 }, len: 3 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn characters() {
-    check_lexing(
-        "'a' ' ' '\\n'",
-        FrontmatterAllowed::No,
-        expect![[r#"
+    let actual = token_text("'a' ' ' '\\n'", FrontmatterAllowed::No);
+    expect_text(
+        r#"
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 3 }, len: 3 }
             Token { kind: Whitespace, len: 1 }
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 3 }, len: 3 }
             Token { kind: Whitespace, len: 1 }
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 4 }, len: 4 }
-        "#]],
+        "#,
+        &actual,
     );
 }
 
 #[test]
 fn lifetime() {
-    check_lexing(
-        "'abc",
-        FrontmatterAllowed::No,
-        expect![[r#"
+    let actual = token_text("'abc", FrontmatterAllowed::No);
+    expect_text(
+        r#"
             Token { kind: Lifetime { starts_with_number: false }, len: 4 }
-        "#]],
+        "#,
+        &actual,
     );
 }
 
 #[test]
 fn raw_string() {
-    check_lexing(
-        "r###\"\"#a\\b\x00c\"\"###",
-        FrontmatterAllowed::No,
-        expect![[r#"
+    let actual = token_text("r###\"\"#a\\b\x00c\"\"###", FrontmatterAllowed::No);
+    expect_text(
+        r#"
             Token { kind: Literal { kind: RawStr { n_hashes: Some(3) }, suffix_start: 17 }, len: 17 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn literal_suffixes() {
-    check_lexing(
+    let actual = token_text(
         r####"
 'a'
 b'a'
@@ -289,7 +342,9 @@ r###"raw"###suffix
 br###"raw"###suffix
 "####,
         FrontmatterAllowed::No,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: Whitespace, len: 1 }
             Token { kind: Literal { kind: Char { terminated: true }, suffix_start: 3 }, len: 3 }
             Token { kind: Whitespace, len: 1 }
@@ -315,13 +370,14 @@ br###"raw"###suffix
             Token { kind: Whitespace, len: 1 }
             Token { kind: Literal { kind: RawByteStr { n_hashes: Some(3) }, suffix_start: 13 }, len: 19 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn frontmatter_allowed() {
-    check_lexing(
+    let actual = token_text(
         r#"
 ---cargo
 [dependencies]
@@ -331,7 +387,9 @@ clap = "4"
 fn main() {}
 "#,
         FrontmatterAllowed::Yes,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: Whitespace, len: 1 }
             Token { kind: Frontmatter { has_invalid_preceding_whitespace: false, invalid_infostring: false }, len: 38 }
             Token { kind: Whitespace, len: 2 }
@@ -344,13 +402,14 @@ fn main() {}
             Token { kind: OpenBrace, len: 1 }
             Token { kind: CloseBrace, len: 1 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }
 
 #[test]
 fn frontmatter_disallowed() {
-    check_lexing(
+    let actual = token_text(
         r#"
 ---cargo
 [dependencies]
@@ -360,7 +419,9 @@ clap = "4"
 fn main() {}
 "#,
         FrontmatterAllowed::No,
-        expect![[r#"
+    );
+    expect_text(
+        r#"
             Token { kind: Whitespace, len: 1 }
             Token { kind: Minus, len: 1 }
             Token { kind: Minus, len: 1 }
@@ -390,6 +451,7 @@ fn main() {}
             Token { kind: OpenBrace, len: 1 }
             Token { kind: CloseBrace, len: 1 }
             Token { kind: Whitespace, len: 1 }
-        "#]],
-    )
+        "#,
+        &actual,
+    );
 }

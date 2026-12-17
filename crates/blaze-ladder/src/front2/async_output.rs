@@ -28,7 +28,7 @@ use super::keys::opaque_key;
 /// for a body of no `async fn`, or one with no return type written (`to_typeck` makes its `()`
 /// itself: no written type is read).
 pub(super) fn written(view: &ZirBodyView<'_>) -> Option<lf::TypeId> {
-    if view.head[head::FLAGS] & sig::ASYNC == 0 {
+    if *view.head.get(head::FLAGS)? & sig::ASYNC == 0 {
         return None;
     }
     view.head_opt(head::TY).map(lf::TypeId)
@@ -46,6 +46,8 @@ pub(super) fn of(store: &Store<'_>, owner: ItemKey) -> Option<PTy> {
     let output = Name::of("Output");
     store.preds.get(&k)?.clauses.iter().find_map(|c| match *c {
         PClause::Projection { name, term, .. } if name == output => Some(term),
-        _ => None,
+        PClause::Projection { .. } | PClause::Trait { .. } | PClause::Const { .. }
+        | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+        | PClause::ForFields { .. } | PClause::RowLacks { .. } => None,
     })
 }

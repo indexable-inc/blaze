@@ -17,7 +17,10 @@
 
 use super::engine_check_tests::{boxed, engine_from, entries, error_lines, opts};
 use super::engine_macro_mods_tests::{BAD, GOOD, checked, good_and_bad, refused};
-use super::*;
+use super::{
+    BUDGET, Io, Limits, MANIFEST, Path, Phases, SimWorld, Status, TASK_FRAME, View, engine_check, print, stdout,
+    write,
+};
 
 use blaze_drive::Name;
 use blaze_engine::Stage;

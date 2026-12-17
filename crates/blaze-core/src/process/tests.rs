@@ -22,7 +22,13 @@ fn sh(script: &str) -> Box<Command> {
 
 /// `pid` as the list says it now. Other tests' children are listed too: only `pid` is looked at.
 fn listed(pid: blaze_sys::posix::types::pid_t) -> Option<Unreaped> {
-    unreaped().into_iter().find(|it| it.pid == pid)
+    let heap = blaze_own::Erased::new(blaze_own::testing::TestHeap);
+    with alloc = heap.handle() {
+        let report = crate::ok(unreaped());
+        let found = report.iter().find(|it| it.pid == pid).cloned();
+        report.free();
+        found
+    }
 }
 
 /// A child is listed from its start; once it exits and nothing has reaped it (the daemon's
@@ -31,12 +37,12 @@ fn listed(pid: blaze_sys::posix::types::pid_t) -> Option<Unreaped> {
 /// listed after its reap.
 #[test]
 fn a_child_is_listed_until_its_one_reap_and_said_exited_while_unreaped() {
-    let started = start(Path::new("/"), sh("exit 3"), None).unwrap();
+    let started = crate::ok(start(Path::new("/"), sh("exit 3"), None));
     let pid = started.pid;
     started.finish.waited_by(Tag(0x5ca1_ab1e));
     // Exited, and left unreaped: a zombie, as a stuck loop leaves one.
-    wait_exited(pid).unwrap();
-    let it = listed(pid).expect("a child is listed until it is reaped");
+    crate::ok(wait_exited(pid));
+    let it = crate::some(listed(pid));
     assert_eq!(
         (it.state, it.waiter, it.program.as_path()),
         (State::Exited, Waiter::Effect(Tag(0x5ca1_ab1e)), Path::new("/bin/sh")),
@@ -51,7 +57,7 @@ fn a_child_is_listed_until_its_one_reap_and_said_exited_while_unreaped() {
     ] {
         assert!(said.contains(&named), "it says {named:?}: {said}");
     }
-    let exit = started.finish.exited(pid, Vec::new(), Vec::new()).unwrap();
+    let exit = crate::ok(started.finish.exited(pid, Vec::new(), Vec::new()));
     assert_eq!((exit.code, exit.signal), (Some(3), None), "{exit:?}");
     assert_eq!(listed(pid), None, "reaped, it is no longer listed");
 }
@@ -60,13 +66,13 @@ fn a_child_is_listed_until_its_one_reap_and_said_exited_while_unreaped() {
 /// no one will reap is named, not forgotten. Reaping it takes it off.
 #[test]
 fn a_child_dropped_unreaped_stays_listed_as_abandoned() {
-    let started = start(Path::new("/"), sh("exit 0"), None).unwrap();
+    let started = crate::ok(start(Path::new("/"), sh("exit 0"), None));
     let pid = started.pid;
     drop(started.finish);
-    wait_exited(pid).unwrap();
-    let it = listed(pid).expect("still listed: nothing reaped it");
+    crate::ok(wait_exited(pid));
+    let it = crate::some(listed(pid));
     assert_eq!((it.state, it.waiter), (State::Exited, Waiter::Abandoned), "{it}");
     assert!(it.to_string().contains("no one"), "{it}");
-    reap(pid).unwrap();
+    crate::ok(reap(pid));
     assert_eq!(listed(pid), None, "reaped, it is no longer listed");
 }

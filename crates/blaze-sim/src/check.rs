@@ -22,6 +22,8 @@ use std::os::unix::fs::FileExt as _;
 use std::os::windows::fs::FileExt as _;
 use std::{env, fs::File, io};
 
+use blaze_own::{DropWith, cap::Vec as CapVec};
+
 use crate::board::{
     self, BoardError, CaseOrigin, Declared, Ending, Page, PageError, Plan, Seeds, Shape, Tally,
     TailWord, Writer,
@@ -48,7 +50,6 @@ pub trait Outcome {
 }
 
 impl Outcome for () {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -58,7 +59,6 @@ impl Outcome for () {
 }
 
 impl Outcome for Result<(), Broke> {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -88,7 +88,6 @@ impl<E: fmt::Display> Outcome for Result<(), Broken<E>> {
 }
 
 impl Outcome for Result<(), String> {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -192,7 +191,12 @@ fn keep(info: &PanicHookInfo<'_>) {
         Some(at) => format!("{}:{}:{}", at.file(), at.line(), at.column()),
         None => "a place the panic did not give".to_owned(),
     };
-    let message = match info.payload_as_str() {
+    let payload = info.payload();
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    let message = match text {
         Some(text) => text.to_owned(),
         None => "a panic whose payload is not text".to_owned(),
     };
@@ -213,8 +217,8 @@ impl Inside {
         reason = "the depth is the thread's, so the process-wide hook can tell a panic inside a search from one outside"
     )]
     fn enter() -> Inside {
-        let outer = DEPTH.get();
-        DEPTH.set(outer + 1);
+        let outer = DEPTH.with(Cell::get);
+        DEPTH.with(|depth| depth.set(outer + 1));
         Inside { outer }
     }
 }
@@ -227,7 +231,7 @@ impl Drop for Inside {
         reason = "the depth is the thread's, so the process-wide hook can tell a panic inside a search from one outside"
     )]
     fn drop(&mut self) {
-        DEPTH.set(self.outer);
+        DEPTH.with(|depth| depth.set(self.outer));
     }
 }
 
@@ -259,9 +263,9 @@ pub(crate) fn enforced(
                 passed.cases
             ))
         }
-        (ObserveMode::Observe, _)
+        (ObserveMode::Observe, Verdict::Passed(_))
         | (
-            ObserveMode::Enforce,
+            ObserveMode::Observe | ObserveMode::Enforce,
             Verdict::Failed(_)
             | Verdict::NotAFunction { .. }
             | Verdict::DrewNothing { .. }
@@ -310,7 +314,7 @@ fn drive_observing<O: Outcome>(
     let tape = Tape::new(&[], Tail::Calm, search.most_choices());
     let mut record = Record::new();
     let most_runs = search.most_runs();
-    for _ in 0..=most_runs {
+    for runs in 0..=most_runs {
         let proposal = match search.next() {
             Next::Done(
                 verdict @ (Verdict::Passed(_)
@@ -324,36 +328,35 @@ fn drive_observing<O: Outcome>(
                 let verdict = verdict.clone();
                 return (verdict, search);
             }
+            Next::Run(_) if runs == most_runs => break,
             Next::Run(proposal) => proposal,
         };
         tape.reset(proposal.prefix, proposal.tail);
-        KEPT.take();
+        KEPT.with(|kept| kept.set(None));
         let result = panic::catch_unwind(AssertUnwindSafe(|| body(&tape)));
-        let kept = KEPT.take();
+        let kept = KEPT.with(Cell::take);
         tape.finish(&mut record);
         let ended = decide(&record, result, kept);
         search.ran(&record, ended);
     }
-    panic!(
-        "blaze-sim: the search proposed more than its {most_runs} runs (its cases, shrink runs and final run)"
-    )
+    (search.run_limit(), search)
 }
 
-/// How a case ended: discarded, then overran, then a panic, then what the body returned.
+/// Exhaustion takes precedence even if the body caught the panic and discarded the case.
 fn decide<O: Outcome>(
     record: &Record,
     result: std::thread::Result<O>,
     kept: Option<Kept>,
 ) -> Ended {
-    if record.discarded {
-        return Ended::Discarded;
-    }
     if record.overran {
         let text = match kept {
             Some(kept) => kept.message,
             None => "the case drew more than its bound of choices".to_owned(),
         };
         return Ended::Failed(Failure { origin: Origin::Overran, text });
+    }
+    if record.discarded {
+        return Ended::Discarded;
     }
     match result {
         Ok(outcome) => outcome.ended(),
@@ -364,7 +367,7 @@ fn decide<O: Outcome>(
                 None => {
                     let text =
                         match (payload.downcast_ref::<&str>(), payload.downcast_ref::<String>()) {
-                            (Some(text), _) => (*text).to_owned(),
+                            (Some(text), Some(_) | None) => (*text).to_owned(),
                             (None, Some(text)) => text.clone(),
                             (None, None) => "a panic whose payload is not text".to_owned(),
                         };
@@ -435,6 +438,16 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         }
         given_run = plan.tapes_len();
     }
+    let seeds = match (&config.given.tape, config.given.seed) {
+        (Some(_), Some(_) | None) | (None, Some(_)) => 1,
+        (None, None) => config.given.seeds.unwrap_or(config.cases),
+    };
+    // One-based case numbers and the combined verdict must both fit the board's u32.
+    let total = given_run.checked_add(seeds).ok_or(BoardError::OverCap {
+        what: "given tapes plus seed cases",
+        value: u64::from(given_run) + u64::from(seeds),
+        cap: u64::from(u32::MAX),
+    })?;
     board.begin(check, given_run, Declared { most_choices: config.most_choices, ..declared })?;
     let tape = Tape::new(&[], Tail::Calm, config.most_choices);
     let mut record = Record::new();
@@ -450,16 +463,25 @@ fn search_on_board_observing<O: Outcome, P: Page>(
             let outcome = body(&tape);
             tape.finish(&mut record);
             tally.choices += drawn(&record);
-            match ended_on_board(&record, outcome) {
+            let ended = ended_on_board(&record, outcome);
+            if record.clamped != 0 || record.unused != 0 {
+                let verdict = Verdict::Misfit { clamped: record.clamped, unused: record.unused, ended };
+                return end_on_board(board, case, tally, verdict);
+            }
+            match ended {
                 Ended::Passed => tally.passed += 1,
                 Ended::Discarded => tally.discarded += 1,
                 Ended::Failed(failure) => {
                     let verdict = Verdict::Failed(Failed {
                         seed: None,
                         case,
-                        cases: given_run,
+                        cases: total,
                         failure,
-                        first_len: drawn_u32(&record),
+                        first_len: u32::try_from(record.choices.len()).map_err(|_| BoardError::OverCap {
+                            what: "choices drawn in a case",
+                            value: drawn(&record),
+                            cap: u64::from(u32::MAX),
+                        })?,
                         least: record.clone(),
                         shrink_runs: 0,
                     });
@@ -469,10 +491,6 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         }
     }
     let given_tally = tally;
-    let seeds = match (&config.given.tape, config.given.seed) {
-        (Some(_), _) | (None, Some(_)) => 1,
-        (None, None) => config.given.seeds.unwrap_or(config.cases),
-    };
     if seeds == 0 && given_run > 0 {
         let verdict = if tally.choices == 0 {
             Verdict::DrewNothing { cases: given_run }
@@ -488,14 +506,14 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         return end_on_board(board, case, tally, verdict);
     }
     let mut search = Search::new(config);
-    let most_runs = search.most_runs();
-    for _ in 0..=most_runs {
+    for runs in 0..=seeds {
         let proposal = match search.next() {
             Next::Done(verdict) => {
                 let verdict = with_given(verdict.clone(), given_run, given_tally);
                 observed.clone_from(search.tally());
                 return end_on_board(board, case, tally, verdict);
             }
+            Next::Run(_) if runs == seeds => break,
             Next::Run(proposal) => proposal,
         };
         case += 1;
@@ -517,34 +535,50 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         }
         search.ran(&record, ended);
     }
-    panic!(
-        "blaze-sim: the search on the case board proposed more than its {most_runs} runs (its cases and no shrink runs)"
-    )
+    Err(BoardError::OverCap {
+        what: "seed cases proposed on the case board",
+        value: u64::from(seeds) + 1,
+        cap: u64::from(seeds),
+    })
+}
+
+#[test]
+fn board_refuses_unrepresentable_case_numbers_before_running() -> Result<(), BoardError> {
+    let spec = board::Spec {
+        target_check: 1,
+        given: &[&[1]],
+        seeds: Seeds::Declared,
+        budget: board::Budget::NONE,
+        record_cap: 1,
+        coverage_bytes: 0,
+    };
+    let shape = Shape::of(&spec)?;
+    let mut bytes = vec![0; shape.end()];
+    board::encode(&spec, &mut bytes)?;
+    let front = bytes[..shape.tape_at()].to_vec();
+    let plan = Plan::open(&shape, &front)?;
+    let mut writer = Writer::new(board::Bytes(&mut bytes), shape);
+    let result = search_on_board(Config::cases(u32::MAX), 1, &plan, &mut writer, |_| -> () {
+        panic!("the first case must not run");
+    });
+    assert!(matches!(result, Err(BoardError::OverCap { .. })));
+    Ok(())
 }
 
 /// The choices a record holds.
-#[expect(
-    blaze::as_cast,
-    reason = "a count of choices, `usize` to `u64`, widens on every target blaze builds"
-)]
 fn drawn(record: &Record) -> u64 {
-    record.choices.len() as u64
-}
-
-/// The choices a record holds, which its case's `most_choices`, a `u32`, bounds.
-fn drawn_u32(record: &Record) -> u32 {
-    u32::try_from(record.choices.len()).expect("a case draws at most its `most_choices`, a `u32`")
+    board::u64_of(record.choices.len())
 }
 
 /// How a case on a board ended: there is no panic to catch, and a discard or an overrun panics
 /// in the tape, so what is left is what the body returned.
 fn ended_on_board<O: Outcome>(record: &Record, outcome: O) -> Ended {
-    if record.discarded {
-        return Ended::Discarded;
-    }
     if record.overran {
         let text = "the case drew more than its bound of choices".to_owned();
         return Ended::Failed(Failure { origin: Origin::Overran, text });
+    }
+    if record.discarded {
+        return Ended::Discarded;
     }
     outcome.ended()
 }
@@ -620,15 +654,20 @@ struct OnBoard;
 
 impl OnBoard {
     /// The turn and the check's number, from 1 in the process; a second check on the board at
-    /// once panics naming the rule.
-    fn take() -> (OnBoard, u32) {
+    /// once is refused without disturbing the first check's turn.
+    fn take() -> Result<(OnBoard, u32), &'static str> {
         if on_board::BUSY.swap(true, Ordering::AcqRel) {
-            panic!(
+            return Err(
                 "blaze-sim: two checks at once on the case board (descriptor 4): a board tells one check's cases at a time, so under `blaze test` a test runs its checks one after another"
             );
         }
-        let check = on_board::CHECKS.fetch_add(1, Ordering::AcqRel) + 1;
-        (OnBoard, check)
+        let turn = OnBoard;
+        // BUSY serializes this counter. Dropping the turn on overflow releases BUSY.
+        let check = on_board::CHECKS.load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or("case board check number overflow")?;
+        on_board::CHECKS.store(check, Ordering::Relaxed);
+        Ok((turn, check))
     }
 }
 
@@ -669,9 +708,11 @@ fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()
                 "failed to write whole buffer to case board",
             ));
         }
-        bytes = &bytes[written..];
+        bytes = bytes.get(written..).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "case board write exceeded buffer")
+        })?;
         offset = offset
-            .checked_add(written as u64)
+            .checked_add(board::u64_of(written))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
     }
     Ok(())
@@ -700,9 +741,11 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
                 "failed to fill whole buffer from case board",
             ));
         }
-        buf = &mut buf[read..];
+        buf = buf.get_mut(read..).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "case board read exceeded buffer")
+        })?;
         offset = offset
-            .checked_add(read as u64)
+            .checked_add(board::u64_of(read))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
     }
     Ok(())
@@ -773,7 +816,7 @@ fn check_on_board<O: Outcome>(
     file: File,
     at: &Location<'_>,
     body: impl FnMut(&Tape) -> O,
-) {
+) -> Result<bool, String> {
     let page_len = match file.metadata() {
         Ok(metadata) => metadata.len(),
         Err(error) => board_refused("its length did not read", &error),
@@ -783,10 +826,13 @@ fn check_on_board<O: Outcome>(
     };
     let mut head = [0u8; board::HEADER];
     let head_len = page_len.min(board::HEADER);
-    if let Err(error) = read_exact_at(&file, &mut head[..head_len], 0) {
+    let Some(header) = head.get_mut(..head_len) else {
+        board_refused("invalid header length", &head_len)
+    };
+    if let Err(error) = read_exact_at(&file, header, 0) {
         board_refused("its header did not read", &error);
     }
-    let shape = match Shape::open(&head[..head_len], page_len) {
+    let shape = match Shape::open(header, page_len) {
         Ok(shape) => shape,
         Err(error) => board_refused("its header", &error),
     };
@@ -798,7 +844,19 @@ fn check_on_board<O: Outcome>(
         Ok(plan) => plan,
         Err(error) => board_refused("its plan", &error),
     };
-    let (_turn, check) = OnBoard::take();
+    let (_turn, check) = match OnBoard::take() {
+        Ok(turn) => turn,
+        Err(error) => board_refused("cannot start check", &error),
+    };
+    let declared = if check != shape.target_check {
+        given_is_declared(&config.given, config.cases)
+    } else {
+        let same_seeds = match shape.seeds {
+            Seeds::Declared => given_is_declared(&config.given, config.cases),
+            Seeds::Range { first, count } => first == config.first && count == config.cases,
+        };
+        plan.tapes_len() == 0 && same_seeds
+    };
     let mut writer = Writer::new(FilePage { file }, shape);
     let mode = config.observe;
     let mut observed = observe::Tally::new();
@@ -807,21 +865,8 @@ fn check_on_board<O: Outcome>(
             Ok(verdict) => verdict,
             Err(error) => board_refused("a write", &error),
         };
-    let here = with_test_name(|test| place(at, test));
-    if let Some(refused) = enforced(mode, &verdict, &observed, &here) {
-        panic!("{refused}");
-    }
-    match &verdict {
-        Verdict::Passed(passed) => {
-            say_passed(&here, passed.cases, passed.choices);
-        }
-        Verdict::Failed(_)
-        | Verdict::NotAFunction { .. }
-        | Verdict::DrewNothing { .. }
-        | Verdict::AllDiscarded { .. }
-        | Verdict::Unreached { .. }
-        | Verdict::Misfit { .. } => panic!("{}", report_here(&verdict, at)),
-    }
+    finish_check(at, mode, &verdict, &observed)?;
+    Ok(declared)
 }
 
 /// `search` with what the person gave in the environment, then: prints one line for a pass,
@@ -833,46 +878,71 @@ fn check_on_board<O: Outcome>(
 /// seed, a count or a tape as well is refused, naming both.
 #[track_caller]
 pub fn check<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) {
+    if let Err(report) = check_declared(config, body) {
+        panic!("{report}");
+    }
+}
+
+/// Whether a selection still runs the whole declared range. A one-case replay can
+/// have exactly the same count and yet exercise a different input.
+pub(crate) fn given_is_declared(given: &Given, cases: u32) -> bool {
+    given.tape.is_none() && given.seed.is_none() && given.seeds.unwrap_or(cases) == cases
+}
+
+/// Run the check and tell the differential judge whether it saw the declared cases.
+#[track_caller]
+pub(crate) fn check_declared<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) -> Result<bool, String> {
     let given = given_by_the_person();
     if let Some(file) = board_by_the_runner() {
         if given != Given::NOTHING {
-            panic!(
+            return Err(format!(
                 "blaze-sim: a case board (`{}`) and `{SEED}`, `{SEEDS}` or `{TAPE}` were both given: under a board the runner's plan alone says which cases run",
                 board::SETTING
-            );
+            ));
         }
-        check_on_board(config, file, Location::caller(), body);
-        return;
+        return check_on_board(config, file, Location::caller(), body);
     }
     let given = if given == Given::NOTHING { config.given.clone() } else { given };
-    check_given(config, given, body);
+    let declared = given_is_declared(&given, config.cases);
+    check_given(config, given, body)?;
+    Ok(declared)
 }
 
 /// `check` with `given` in place of what the environment says: runs the search with
-/// `config.given(given)`, prints one line for a pass, panics with `report` for anything else.
+/// `config.given(given)`, prints one line for a pass, returns `report` for anything else.
 /// Reads nothing from outside.
 #[track_caller]
-pub fn check_given<O: Outcome>(config: Config, given: Given, body: impl FnMut(&Tape) -> O) {
+pub fn check_given<O: Outcome>(config: Config, given: Given, body: impl FnMut(&Tape) -> O) -> Result<(), String> {
     let at = Location::caller();
     let mode = config.observe;
     let (verdict, searched) = search_observing(config.given(given), body);
     let mut observed = observed_lines();
     searched.tally().lines_into(&mut observed);
     say_observed(at, &observed);
+    finish_check(at, mode, &verdict, searched.tally())
+}
+
+fn finish_check(
+    at: &Location<'_>,
+    mode: ObserveMode,
+    verdict: &Verdict,
+    tally: &observe::Tally,
+) -> Result<(), String> {
     let here = with_test_name(|test| place(at, test));
-    if let Some(refused) = enforced(mode, &verdict, searched.tally(), &here) {
-        panic!("{refused}");
+    if let Some(refused) = enforced(mode, verdict, tally, &here) {
+        return Err(refused);
     }
-    match &verdict {
+    match verdict {
         Verdict::Passed(passed) => {
             say_passed(&here, passed.cases, passed.choices);
+            Ok(())
         }
         Verdict::Failed(_)
         | Verdict::NotAFunction { .. }
         | Verdict::DrewNothing { .. }
         | Verdict::AllDiscarded { .. }
         | Verdict::Unreached { .. }
-        | Verdict::Misfit { .. } => panic!("{}", report_here(&verdict, at)),
+        | Verdict::Misfit { .. } => Err(report_here(verdict, at)),
     }
 }
 
@@ -991,13 +1061,7 @@ pub(crate) fn place(at: &Location<'_>, test: Option<&str>) -> String {
 pub fn report(verdict: &Verdict, at: &Location<'_>, test: Option<&str>) -> String {
     let place = place(at, test);
     match verdict {
-        Verdict::Failed(failed) => {
-            let mut out = report_failed(failed, &place);
-            // The ONE line to keep (piece S3): a failure found once is replayed forever.
-            #[expect(clippy::let_underscore_must_use, reason = "writing to a `String` cannot fail")]
-            let _ = crate::kept::keep_lines(&mut out, failed, &place, at);
-            out
-        }
+        Verdict::Failed(failed) => report_failed(failed, &place, at),
         Verdict::Passed(passed) => {
             format!(
                 "blaze-sim: `{place}` passed: {} cases ({} discarded), {} choices",
@@ -1038,20 +1102,22 @@ fn report_not_a_function(
     first: &Failure,
     again: &Ended,
 ) -> String {
-    let mut tape_text = blaze_own::String::new_in(Root::default());
-    text::write_tape_in(&mut tape_text, tape);
+    let alloc = crate::root_alloc();
+    let tape_text = with alloc = alloc { text::tape_text(tape) };
     let tape = tape_text.as_str();
     let found = match seed {
         Some(seed) => format!(" {}", as_found(seed)),
         None => String::new(),
     };
-    format!(
+    let report = format!(
         "blaze-sim: `{place}` is not a function of its tape: its least tape failed with `{}` ({}), and run once more it {}\n\
          it reads something outside its tape (a counter, a clock, a global); the tape: {TAPE}='{tape}'{found}",
         first.text,
         origin(&first.origin),
         ended(again),
-    )
+    );
+    tape_text.drop_with(alloc);
+    report
 }
 
 /// The report of a search whose passing cases never reached the points `missing`.
@@ -1070,17 +1136,24 @@ fn report_unreached(place: &str, cases: u32, missing: &[&'static str]) -> String
 
 /// The report of a failure: what failed, the least tape, its choices that are not calm, the
 /// notes, and the line that replays it.
-fn report_failed(failed: &Failed, place: &str) -> String {
-    let mut values = blaze_own::Vec::new_in(Root::default());
-    failed.least.values_in(&mut values);
-    let mut tape_text = blaze_own::String::new_in(Root::default());
-    text::write_tape_in(&mut tape_text, &values);
+fn report_failed(failed: &Failed, place: &str, at: &Location<'_>) -> String {
+    let alloc = crate::root_alloc();
+    let mut values = CapVec::new();
+    with alloc = alloc {
+        failed.least.values_cap(&mut values);
+    }
+    let tape_text = with alloc = alloc { text::tape_text(&values) };
     let tape = tape_text.as_str();
     let mut out = failed_what(failed, place);
     failed_tape(&mut out, failed, tape);
     failed_not_calm(&mut out, &failed.least);
     failed_notes(&mut out, &failed.least);
     failed_replay(&mut out, tape, failed.seed);
+    tape_text.drop_with(alloc);
+    if let Err(error) = crate::kept::keep_lines(&mut out, failed, &values, place, at) {
+        out.push_str(&format!("\nblaze-sim: could not format the kept tape: {error}"));
+    }
+    values.drop_with(alloc);
     out
 }
 
@@ -1198,11 +1271,11 @@ fn ended(ended: &Ended) -> String {
 /// How many searches this thread is inside.
 #[cfg(test)]
 pub(crate) fn depth() -> u32 {
-    DEPTH.get()
+    DEPTH.with(Cell::get)
 }
 
 /// The panic the hook kept on this thread, taken.
 #[cfg(test)]
 pub(crate) fn take_kept() -> Option<(String, String)> {
-    KEPT.take().map(|kept| (kept.at, kept.message))
+    KEPT.with(Cell::take).map(|kept| (kept.at, kept.message))
 }

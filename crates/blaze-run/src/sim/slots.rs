@@ -13,10 +13,11 @@
 
 use std::collections::VecDeque;
 
-use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, blaze_int::idx};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::test_support::must_ok;
 use crate::guarded::GuardedVec;
 use crate::slots::{Body, Names, Slots, Word, Write};
 use crate::{CodeRef, Hooks, Plant, SlotId, ThreadId, Tier, Watch};
@@ -27,29 +28,29 @@ const WATCHES: [Watch; 3] = [Watch::HEAT, Watch::MARK, Watch::hooks(Hooks::TRACE
 
 /// The program's memory as the driver has written it.
 struct Memory {
-    slot_words: Vec<Word>,
-    body_words: Vec<Word>,
-    placed: Vec<bool>,
-    freed: Vec<bool>,
+    slot_words: GuardedVec<'static, Word>,
+    body_words: GuardedVec<'static, Word>,
+    placed: GuardedVec<'static, bool>,
+    freed: GuardedVec<'static, bool>,
     epoch: u64,
 }
 
 struct Thread {
     id: ThreadId,
     /// The bodies its frames are in, the innermost last.
-    stack: Vec<Body>,
+    stack: GuardedVec<'static, Body>,
 }
 
 fn carry(write: Write, memory: &mut Memory, threads: &[Thread]) -> Result<(), Broke> {
-    let grow = |flags: &mut Vec<bool>, body: Body| {
-        if flags.len() <= body.0 as usize {
-            flags.resize(body.0 as usize + 1, false);
+    let grow = |flags: &mut GuardedVec<'static, bool>, body: Body| {
+        if flags.len() <= idx(body.0) {
+            flags.resize(idx(body.0) + 1, false);
         }
     };
     match write {
         Write::Place { body, .. } => {
             grow(&mut memory.placed, body);
-            memory.placed[body.0 as usize] = true;
+            memory.placed[idx(body.0)] = true;
         }
         Write::Body { slot, word } => memory.body_words[slot.index()] = word,
         Write::Slot { slot, word } => memory.slot_words[slot.index()] = word,
@@ -61,7 +62,7 @@ fn carry(write: Write, memory: &mut Memory, threads: &[Thread]) -> Result<(), Br
                 })?;
             }
             grow(&mut memory.freed, body);
-            memory.freed[body.0 as usize] = true;
+            memory.freed[idx(body.0)] = true;
         }
     }
     Ok(())
@@ -75,11 +76,11 @@ fn call(memory: &Memory, slot: usize) -> Result<Option<Body>, Broke> {
         oracle(!matches!(word.names(), Names::Stub(_)), || format!("slot {slot}'s body word names a stub"))?;
     }
     let Names::Code { body, .. } = word.names() else { return Ok(None) };
-    let placed = memory.placed.get(body.0 as usize).copied().unwrap_or(false);
+    let placed = memory.placed.get(idx(body.0)).copied().unwrap_or(false);
     oracle(placed, || {
         format!("a call of slot {slot} reached body {}, not placed yet: a publish seen half-written", body.0)
     })?;
-    let freed = memory.freed.get(body.0 as usize).copied().unwrap_or(false);
+    let freed = memory.freed.get(idx(body.0)).copied().unwrap_or(false);
     oracle(!freed, || format!("a call of slot {slot} reached freed body {}", body.0))?;
     Ok(Some(body))
 }
@@ -87,7 +88,7 @@ fn call(memory: &Memory, slot: usize) -> Result<Option<Body>, Broke> {
 /// With every write carried: each slot word is what the watch asked for says, each body word
 /// the newest publish.
 fn settled(memory: &Memory, asked: &[Watch], newest: &[Word]) -> Result<(), Broke> {
-    for slot in 0..SLOTS as usize {
+    for slot in 0..idx(SLOTS) {
         let body = memory.body_words[slot];
         oracle(body == newest[slot], || {
             format!("slot {slot}'s body word is {body:?}, not its newest publish {:?}: a store was lost", newest[slot])
@@ -105,31 +106,30 @@ fn settled(memory: &Memory, asked: &[Watch], newest: &[Word]) -> Result<(), Brok
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let mut core = LinearGuard::new(
-            Slots::new(SLOTS, 1 << 20, &alloc).map_err(harness)?,
-            |c| c.free(&alloc),
+            Slots::new(SLOTS, 1 << 20, alloc).map_err(harness)?,
+            |c| c.free(alloc),
         );
         core.plant = plant;
         let mut memory = Memory {
-            slot_words: vec![Word::NEED; SLOTS as usize],
-            body_words: vec![Word::NEED; SLOTS as usize],
-            placed: Vec::new(),
-            freed: Vec::new(),
+            slot_words: GuardedVec::from_iter([Word::NEED; idx(SLOTS)]),
+            body_words: GuardedVec::from_iter([Word::NEED; idx(SLOTS)]),
+            placed: GuardedVec::default(),
+            freed: GuardedVec::default(),
             epoch: 0,
         };
-        let mut asked = [Watch::NONE; SLOTS as usize];
-        let mut newest = [Word::NEED; SLOTS as usize];
+        let mut asked = [Watch::NONE; idx(SLOTS)];
+        let mut newest = [Word::NEED; idx(SLOTS)];
         let mut pending: VecDeque<Write> = VecDeque::new();
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        let mut threads: Vec<Thread> = Vec::new();
+        let mut threads: GuardedVec<'static, Thread> = GuardedVec::default();
         let mut next_thread = 0u64;
         let mut next_code = 0u64;
         for _ in 0..2 {
             next_thread += 1;
-            core.thread_began(ThreadId(next_thread), memory.epoch, &alloc).map_err(harness)?;
-            threads.push(Thread { id: ThreadId(next_thread), stack: Vec::new() });
+            core.thread_began(ThreadId(next_thread), memory.epoch, alloc).map_err(harness)?;
+            threads.push(Thread { id: ThreadId(next_thread), stack: GuardedVec::default() });
         }
         let steps = tape.range(1..160, "steps");
         for _ in 0..steps {
@@ -141,7 +141,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 }
                 2 if !threads.is_empty() => {
                     let at = tape.index(threads.len(), "caller");
-                    let slot = tape.below(u64::from(SLOTS), "slot") as usize;
+                    let slot = tape.index(idx(SLOTS), "slot");
                     if let Some(body) = call(&memory, slot)? {
                         threads[at].stack.push(body);
                     }
@@ -151,11 +151,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     threads[at].stack.pop();
                 }
                 4 if pending.is_empty() => {
-                    let slot = SlotId(tape.below(u64::from(SLOTS), "published slot") as u32);
+                    let slot = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "published slot")).map_err(harness)?);
                     let tier = if tape.coin("optimized") { Tier::Optimized } else { Tier::Fast };
                     next_code += 1;
                     let body = core
-                        .publish(slot, tier, CodeRef(key(next_code)), &alloc, &mut out)
+                        .publish(slot, tier, CodeRef(key(next_code)), alloc, &mut out)
                         .map_err(harness)?;
                     newest[slot.index()] = Word::of(body, tier);
                     pending.extend(out.drain(..));
@@ -169,23 +169,23 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 // driver's contract (slots.rs). Without it a body was freed while the old word still
                 // named it in memory (the regression case below).
                 6 if pending.is_empty() => {
-                    core.collect(&alloc, &mut out);
+                    core.collect(alloc, &mut out);
                     pending.extend(out.drain(..));
                 }
                 7 => {
                     if threads.len() < MOST_THREADS && tape.coin("begin or end") {
                         next_thread += 1;
-                        core.thread_began(ThreadId(next_thread), memory.epoch, &alloc)
+                        core.thread_began(ThreadId(next_thread), memory.epoch, alloc)
                             .map_err(harness)?;
-                        threads.push(Thread { id: ThreadId(next_thread), stack: Vec::new() });
+                        threads.push(Thread { id: ThreadId(next_thread), stack: GuardedVec::default() });
                     } else if let Some(at) = threads.iter().position(|thread| thread.stack.is_empty()) {
                         core.thread_ended(threads[at].id).map_err(harness)?;
-                        threads.remove(at);
+                        threads.remove_shift(at).ok_or_else(|| harness("invalid thread index"))?;
                     }
                 }
                 // A watch on or off at any time, a publish's writes still pending or not.
                 8 => {
-                    let slot = SlotId(tape.below(u64::from(SLOTS), "watched slot") as u32);
+                    let slot = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "watched slot")).map_err(harness)?);
                     let watch = WATCHES[tape.index(WATCHES.len(), "watch")];
                     let on = tape.coin("on");
                     asked[slot.index()] = asked[slot.index()].with(watch, on);
@@ -207,11 +207,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             carry(write, &mut memory, &threads)?;
         }
         settled(&memory, &asked, &newest)?;
-        for thread in &mut threads {
+        for thread in threads.iter_mut() {
             thread.stack.clear();
             core.report(thread.id, memory.epoch, &[], true).map_err(harness)?;
         }
-        core.collect(&alloc, &mut out);
+        core.collect(alloc, &mut out);
         for write in out.drain(..) {
             carry(write, &mut memory, &threads)?;
         }
@@ -244,43 +244,77 @@ fn a_collect_waits_for_the_publish_before_it() {
 /// old epoch is refused by name.
 #[test]
 fn a_thread_behind_a_freed_body_is_refused() {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let mut core = LinearGuard::new(
-            Slots::new(1, 8, &alloc).expect("a table"),
-            |c| c.free(&alloc),
+            must_ok(Slots::new(1, 8, alloc), "a table"),
+            |c| c.free(alloc),
         );
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        core.publish(SlotId(0), Tier::Fast, CodeRef(key(1)), &alloc, &mut out).expect("first");
-        core.publish(SlotId(0), Tier::Fast, CodeRef(key(2)), &alloc, &mut out).expect("second");
-        assert_eq!(core.collect(&alloc, &mut out), 1);
+        must_ok(core.publish(SlotId(0), Tier::Fast, CodeRef(key(1)), alloc, &mut out), "first");
+        must_ok(core.publish(SlotId(0), Tier::Fast, CodeRef(key(2)), alloc, &mut out), "second");
+        assert_eq!(core.collect(alloc, &mut out), 1);
         assert_eq!(
-            core.thread_began(ThreadId(9), 0, &alloc),
+            core.thread_began(ThreadId(9), 0, alloc),
             Err(crate::slots::Error::BehindFree { thread: ThreadId(9), epoch: 0, freed: 1 })
         );
     });
 }
 
 #[test]
+fn late_threads_hold_only_bodies_retired_after_their_epoch() {
+    let raw = blaze_own::testing::heap().alloc();
+    BrandedAlloc::scope(raw, |alloc| {
+        let mut core = LinearGuard::new(must_ok(Slots::new(1, 8, alloc), "table"), |c| c.free(alloc));
+        let mut out = GuardedVec::new_in(raw);
+        for n in 0..128 {
+            must_ok(core.thread_began(ThreadId(n), 0, alloc), "begin");
+        }
+        for n in 0..4 {
+            must_ok(core.publish(SlotId(0), Tier::Fast, CodeRef(key(n)), alloc, &mut out), "publish");
+        }
+        let late = ThreadId(128);
+        must_ok(core.thread_began(late, 1, alloc), "late registration");
+        for n in 0..128 {
+            if n % 2 == 0 {
+                must_ok(core.thread_ended(ThreadId(n)), "end");
+            } else {
+                must_ok(core.report(ThreadId(n), 3, &[], true), "clear");
+            }
+        }
+        out.clear();
+        assert_eq!(core.collect(alloc, &mut out), 1);
+        assert_eq!(out.as_slice(), &[Write::Free { body: Body(0) }]);
+        must_ok(core.report(late, 3, &[], false), "incomplete");
+        assert_eq!(core.collect(alloc, &mut out), 0);
+        must_ok(core.report(late, 2, &[], true), "through epoch two");
+        assert_eq!(core.collect(alloc, &mut out), 1);
+        must_ok(core.thread_ended(late), "end late thread");
+        assert_eq!(core.collect(alloc, &mut out), 1);
+        assert_eq!(out.as_slice(), &[
+            Write::Free { body: Body(0) }, Write::Free { body: Body(1) }, Write::Free { body: Body(2) },
+        ]);
+    });
+}
+
+#[test]
 fn collecting_interleaved_batches_preserves_the_survivors_stamp_order() {
-    with_brand(|brand| {
-        let raw = blaze_own::testing::heap().alloc();
-        let alloc = BrandedAlloc::new(raw, brand);
-        let mut core = LinearGuard::new(Slots::new(1, 8, &alloc).expect("a table"), |c| c.free(&alloc));
+    let raw = blaze_own::testing::heap().alloc();
+    BrandedAlloc::scope(raw, |alloc| {
+        let mut core = LinearGuard::new(must_ok(Slots::new(1, 8, alloc), "a table"), |c| c.free(alloc));
         let mut out = GuardedVec::new_in(raw);
         let thread = ThreadId(1);
-        core.thread_began(thread, 0, &alloc).expect("thread began");
+        must_ok(core.thread_began(thread, 0, alloc), "thread began");
         for n in 0..5 {
-            core.publish(SlotId(0), Tier::Fast, CodeRef(key(n)), &alloc, &mut out).expect("publish");
+            must_ok(core.publish(SlotId(0), Tier::Fast, CodeRef(key(n)), alloc, &mut out), "publish");
         }
         let epoch = core.epoch();
-        core.report(thread, epoch, &[Body(1), Body(3)], true).expect("stack");
+        must_ok(core.report(thread, epoch, &[Body(1), Body(3)], true), "stack");
         out.clear();
-        assert_eq!(core.collect(&alloc, &mut out), 2);
+        assert_eq!(core.collect(alloc, &mut out), 2);
         assert_eq!(out.as_slice(), &[Write::Free { body: Body(0) }, Write::Free { body: Body(2) }]);
-        core.thread_ended(thread).expect("thread ended");
+        must_ok(core.thread_ended(thread), "thread ended");
         out.clear();
-        assert_eq!(core.collect(&alloc, &mut out), 2);
+        assert_eq!(core.collect(alloc, &mut out), 2);
         assert_eq!(out.as_slice(), &[Write::Free { body: Body(1) }, Write::Free { body: Body(3) }]);
         assert_eq!(core.retired(), 0);
     });
@@ -290,24 +324,23 @@ fn collecting_interleaved_batches_preserves_the_survivors_stamp_order() {
 /// one the stub went in front of.
 #[test]
 fn a_publish_under_a_stub_keeps_it_and_plain_names_the_newest_body() {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let mut core = LinearGuard::new(
-            Slots::new(1, 8, &alloc).expect("a table"),
-            |c| c.free(&alloc),
+            must_ok(Slots::new(1, 8, alloc), "a table"),
+            |c| c.free(alloc),
         );
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let slot = SlotId(0);
-        let first = core.publish(slot, Tier::Fast, CodeRef(key(1)), &alloc, &mut out).expect("first");
-        core.observe(slot, Watch::HEAT, &mut out).expect("counted");
+        let first = must_ok(core.publish(slot, Tier::Fast, CodeRef(key(1)), alloc, &mut out), "first");
+        must_ok(core.observe(slot, Watch::HEAT, &mut out), "counted");
         let second =
-            core.publish(slot, Tier::Optimized, CodeRef(key(2)), &alloc, &mut out).expect("tiered");
+            must_ok(core.publish(slot, Tier::Optimized, CodeRef(key(2)), alloc, &mut out), "tiered");
         assert_eq!(
-            core.words(slot).expect("a slot"),
+            must_ok(core.words(slot), "a slot"),
             (Word::stub(Watch::HEAT), Word::of(second, Tier::Optimized), Watch::HEAT)
         );
-        core.plain(slot, Watch::HEAT, &mut out).expect("hot");
-        let (slot_word, _, _) = core.words(slot).expect("a slot");
+        must_ok(core.plain(slot, Watch::HEAT, &mut out), "hot");
+        let (slot_word, _, _) = must_ok(core.words(slot), "a slot");
         assert_ne!(slot_word, Word::of(first, Tier::Fast), "plain restored the retired body");
         assert_eq!(slot_word, Word::of(second, Tier::Optimized));
     });

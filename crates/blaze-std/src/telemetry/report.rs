@@ -10,9 +10,10 @@
 
 use core::{alloc::Allocator, fmt};
 
+use crate::int::idx;
 use blaze_meter::{Bytes, CALLS, Call, Cells, Grouped, Ns, Process, Tally, WaitRow, Waited};
 use blaze_own::{
-    Vec,
+    Alloc, Vec, cap,
     planted::{NoPlant, Planted},
 };
 
@@ -136,15 +137,23 @@ pub struct Report<A: Allocator + Copy> {
     alloc: A,
 }
 
+impl TelemetryError {
+    // A growth request may round up. Report the refused layout, or the full
+    // requested size when the element count itself overflowed.
+    pub(super) fn reservation<T>(what: &'static str, cause: blaze_own::AllocFailure) -> Self {
+        Self::Reserve { what, bytes: crate::mem::allocation_bytes::<T>(cause) }
+    }
+}
+
 fn grow<T, A: Allocator>(rows: &mut Vec<T, A>, more: usize, what: &'static str) -> Result<(), TelemetryError> {
-    rows.try_reserve(more).map_err(|_| TelemetryError::Reserve { what, bytes: more * size_of::<T>() })
+    rows.try_reserve(more).map_err(|cause| TelemetryError::reservation::<T>(what, cause))
 }
 
 impl<A: Allocator + Copy> Report<A> {
     /// An empty report; its scratch and rows are in `alloc` (the exit's).
     pub fn new(opts: ReportOpts, alloc: A) -> Result<Report<A>, TelemetryError> {
-        let most = opts.most_workers as usize;
-        let mut merged = Vec::try_with_capacity_in(most, alloc).map_err(|_| TelemetryError::Reserve { what: "the report's merge marks", bytes: most })?;
+        let most = idx(opts.most_workers);
+        let mut merged = Vec::try_with_capacity_in(most, alloc).map_err(|cause| TelemetryError::reservation::<bool>("the report's merge marks", cause))?;
         for _ in 0..most {
             merged.push(false);
         }
@@ -195,24 +204,36 @@ impl<A: Allocator + Copy> Report<A> {
         if cell.level() != self.level {
             return Err(TelemetryError::LevelDiffers { cell: cell.level(), report: self.level });
         }
-        let Some(mark) = self.merged.get_mut(worker as usize) else {
+        let Some(mark) = self.merged.get_mut(idx(worker)) else {
             return Err(TelemetryError::WorkerPastMost { worker, most: self.most_workers });
         };
         if *mark && !plant.has(TelemetryPlant::MergedTwice) {
             return Err(TelemetryError::MergedTwice { worker });
         }
         *mark = true;
-        self.merges += 1;
+        self.merges = self.merges.saturating_add(1);
         self.finished = false;
-        self.cells = self.cells.plus(tally.cells());
+        // Cells::plus uses modular arithmetic for live readings. Finished worker totals saturate.
+        let add = |into: &mut [u64], from: &[u64]| {
+            for (dst, src) in into.iter_mut().zip(from) {
+                *dst = dst.saturating_add(*src);
+            }
+        };
+        let cells = tally.cells();
+        add(&mut self.cells.counts, &cells.counts);
+        add(&mut self.cells.sizes, &cells.sizes);
+        add(&mut self.cells.frame_bytes, &cells.frame_bytes);
+        add(&mut self.cells.frame_resets, &cells.frame_resets);
+        add(&mut self.cells.calls, &cells.calls);
+        add(&mut self.cells.call_ns, &cells.call_ns);
         let waits_of = tally.waits();
         grow(&mut self.wait_rows, waits_of.rows.len(), "the report's wait rows")?;
         for row in waits_of.rows.iter().flatten() {
             self.wait_rows.push(*row);
         }
-        self.wait_other = (self.wait_other.0.wrapping_add(waits_of.other_count), self.wait_other.1.wrapping_add(waits_of.other_ns));
+        self.wait_other = (self.wait_other.0.saturating_add(waits_of.other_count), self.wait_other.1.saturating_add(waits_of.other_ns));
         let (spans, waits, effects, pool, chain, sites) = cell.parts();
-        self.open_spans = self.open_spans.wrapping_add(cell.open_spans());
+        self.open_spans = self.open_spans.saturating_add(cell.open_spans());
         let rows: usize = spans.rows().count();
         grow(&mut self.spans, rows, "the report's spans")?;
         for row in spans.rows() {
@@ -237,8 +258,8 @@ impl<A: Allocator + Copy> Report<A> {
         grow(&mut self.wait_recs, chain.waits().len(), "the report's chain waits")?;
         self.wait_recs.extend_from_slice(chain.waits());
         let past = chain.partial();
-        self.partial.tasks_past += past.tasks_past;
-        self.partial.waits_past += past.waits_past;
+        self.partial.tasks_past = self.partial.tasks_past.saturating_add(past.tasks_past);
+        self.partial.waits_past = self.partial.waits_past.saturating_add(past.waits_past);
         grow(&mut self.sites, sites.rows().len(), "the report's sites")?;
         for row in sites.rows() {
             self.sites.push(*row);
@@ -302,19 +323,19 @@ impl<A: Allocator + Copy> Report<A> {
         let mut accounted_ns = 0u64;
         let mut working_ns = 0u64;
         for row in self.workers.iter() {
-            lifetime_ns = lifetime_ns.wrapping_add(row.pool.lifetime().unwrap_or(0));
-            accounted_ns = accounted_ns.wrapping_add(row.pool.accounted());
-            working_ns = working_ns.wrapping_add(row.pool.working_ns);
+            lifetime_ns = lifetime_ns.saturating_add(row.pool.lifetime().unwrap_or(0));
+            accounted_ns = accounted_ns.saturating_add(row.pool.accounted());
+            working_ns = working_ns.saturating_add(row.pool.working_ns);
         }
         let used = ended.system.since(begun.system);
         let process_cpu_ns = match (used.user_ns.got(), used.system_ns.got()) {
-            (Some(user), Some(system)) => Some(user.wrapping_add(system)),
-            _ => None,
+            (Some(user), Some(system)) => Some(user.saturating_add(system)),
+            (None, _) | (Some(_), None) => None,
         };
         let span_cpu_ns = if self.level.keeps(Level::Detail) {
             let mut sum = 0u64;
             for row in self.spans.iter().filter(|row| row.path.depth() == 1) {
-                sum = sum.wrapping_add(row.sum.get(Field::UserNs)).wrapping_add(row.sum.get(Field::SystemNs));
+                sum = sum.saturating_add(row.sum.get(Field::UserNs)).saturating_add(row.sum.get(Field::SystemNs));
             }
             Some(sum)
         } else {
@@ -411,10 +432,10 @@ impl<A: Allocator + Copy> Report<A> {
     }
 
     /// The last [`DEPTH_SAMPLES`] ready-queue samples of all workers, by time then worker.
-    pub fn depth_samples(&self, into: &mut Vec<DepthSample, A>) -> Result<(), TelemetryError> {
+    pub fn depth_samples(&self, into: &mut cap::Vec<DepthSample>) -> Result<(), TelemetryError> using alloc: Alloc<'_> {
         into.clear();
-        let all: usize = self.workers.iter().map(|row| row.pool.samples().count()).sum();
-        grow(into, all, "the report's depth samples")?;
+        let all: usize = self.workers.iter().fold(0usize, |sum, row| sum.saturating_add(row.pool.samples().count()));
+        into.try_reserve(all).map_err(|cause| TelemetryError::reservation::<DepthSample>("the report's depth samples", cause))?;
         for row in self.workers.iter() {
             for sample in row.pool.samples() {
                 into.push(*sample);
@@ -423,7 +444,8 @@ impl<A: Allocator + Copy> Report<A> {
         into.sort_unstable_by(|a, b| a.at_ns.cmp(&b.at_ns).then(a.worker.cmp(&b.worker)));
         if into.len() > DEPTH_SAMPLES {
             let drop = into.len() - DEPTH_SAMPLES;
-            into.drain(..drop);
+            into.as_mut_slice().copy_within(drop.., 0);
+            into.truncate(DEPTH_SAMPLES);
         }
         Ok(())
     }
@@ -582,11 +604,11 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
         writeln!(f, "used: {}", Fields(&totals))?;
         // Effects, syncs on their own line after the rest.
         for pass in [false, true] {
-            for call in Call::ALL {
+            for (at, call) in Call::ALL.into_iter().enumerate() {
                 if (call == Call::Fsync) != pass {
                     continue;
                 }
-                let row = &self.effects[call as usize];
+                let row = &self.effects[at];
                 if row.count == 0 {
                     continue;
                 }
@@ -595,7 +617,7 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
                 if row.bytes > 0 {
                     write!(f, " {}", Bytes(row.bytes))?;
                 }
-                write!(f, "{}", Shape(&self.effect_dists[call as usize]))?;
+                write!(f, "{}", Shape(&self.effect_dists[at]))?;
                 writeln!(f)?;
             }
         }
@@ -621,7 +643,7 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
                     Then::Wait { on, ns } => write!(f, " <- wait `{on}` {}", Ns(ns))?,
                 }
             }
-            if chain.len as usize > chain.links.len() {
+            if idx(chain.len) > chain.links.len() {
                 write!(f, " … ({} links)", chain.len)?;
             }
             if chain.partial.tasks_past > 0 || chain.partial.waits_past > 0 {

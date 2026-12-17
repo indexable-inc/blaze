@@ -11,7 +11,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind as K;
 
@@ -65,9 +65,47 @@ fn slice_token_span<'a>(view: ZirView<'a>, first: usize, last: usize) -> Option<
     if first > last || last >= view.token_ranges.len() {
         return None;
     }
-    let lo = view.token_ranges[first].start as usize;
-    let hi = view.token_ranges[last].end as usize;
-    view.strings.get(lo..hi).and_then(|b| core::str::from_utf8(b).ok())
+    let lo = view.token_ranges.get(first)?.as_range().start;
+    let hi = view.token_ranges.get(last)?.as_range().end;
+    let Ok(text) = core::str::from_utf8(view.strings.get(lo..hi)?) else { return None };
+    Some(text)
+}
+
+/// Reject truncated instruction columns and invalid parser words before reading a clause.
+/// The checked word slice bounds all subsequent cursor and depth increments.
+fn clauses<'a>(
+    view: ZirView<'a>, item: ItemIdx, expected: ItemKind,
+) -> impl Iterator<Item = (ZirInst, RangeU32, usize, &'a [u32])> {
+    let body = (|| {
+        let Ok(idx) = usize::try_from(item.0) else { return None };
+        if ItemKind::from_byte(*view.item_kind.get(idx)?) != Some(expected) {
+            return None;
+        }
+        let body = *view.item_body_range.get(idx)?;
+        let range = body.as_range();
+        view.tags.get(range.clone())?;
+        view.data.get(range.clone())?;
+        view.inst_item.get(range.clone())?;
+        view.inst_tokens.get(range)?;
+        Some(body.start..body.end)
+    })();
+    body.into_iter().flatten().filter_map(move |inst| {
+        let Ok(i) = usize::try_from(inst) else { return None };
+        if *view.inst_item.get(i)? != item.0
+            || ZirTag::from_byte(*view.tags.get(i)?) != Some(ZirTag::Syntax)
+            || *view.data.get(i)? & 0xffff != u64::from(u16::from(K::SPEC_CLAUSE))
+        {
+            return None;
+        }
+        let toks = *view.inst_tokens.get(i)?;
+        let range = toks.as_range();
+        let words = view.raw_tokens.get(range.clone())?;
+        view.token_ranges.get(range.clone())?;
+        if !words.iter().copied().all(crate::body::valid_word) {
+            return None;
+        }
+        Some((ZirInst(inst), toks, range.start, words))
+    })
 }
 
 /// Validates a qualified dotted Lean 4 theorem path (e.g. `BlazeLir.LawfulTraits.nat_ord_refl`),
@@ -105,98 +143,92 @@ pub fn extract_trait_laws<'a>(
     view: ZirView<'a>,
     trait_item: ItemIdx,
 ) -> CapVec<ZirTraitLaw<'a>> using alloc: Alloc<'_> {
-    let mut out = LinearGuard::new(CapVec::<ZirTraitLaw<'a>>::new(), |v: CapVec<ZirTraitLaw<'a>>| v.drop_with(alloc));
     if view.extensions.is_none() {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     }
-    let idx = trait_item.0 as usize;
-    if view.item_kind.get(idx).copied() != Some(ItemKind::Trait as u8) {
-        return LinearGuard::dismiss(out);
-    }
-    let body = view.item_body_range[idx];
-    for inst in body.start..body.end {
-        let i = inst as usize;
-        if view.inst_item[i] != trait_item.0 {
+    let mut out = crate::scratch::vector::<ZirTraitLaw<'a>>(alloc);
+    for (inst, toks, start, words) in clauses(view, trait_item, ItemKind::Trait) {
+        let end = toks.as_range().end;
+        if words.len() < 6 {
             continue;
         }
-        if view.tags[i] != ZirTag::Syntax as u8 {
-            continue;
-        }
-        let syntax = (view.data[i] & 0xFFFF) as u16;
-        if syntax != K::SPEC_CLAUSE as u16 {
-            continue;
-        }
-        let toks = view.inst_tokens[i];
-        let start = toks.start as usize;
-        let end = toks.end as usize;
-        if start + 5 >= end || end > view.raw_tokens.len() {
-            continue;
-        }
+        let kind_at = |index: usize| {
+            words.get(index.checked_sub(start)?).copied().map(parser::word_kind)
+        };
         // Lead keyword MUST be exact `"law"`.
         if view.raw_token_text(start) != "law" {
             continue;
         }
-        if parser::word_kind(view.raw_tokens[start + 1]) != K::IDENT {
+        if kind_at(start + 1) != Some(K::IDENT) {
             continue;
         }
         let name = view.raw_token_text(start + 1);
+        if name.is_empty() { continue; }
 
         // Locate parameter list `(...)` (skipping optional `<generics>`, respecting `{ ... }` const
         // generic blocks so comparisons like `{ 1 < 2 }` never corrupt angle nesting).
         let mut cursor = start + 2;
-        if cursor < end && parser::word_kind(view.raw_tokens[cursor]) == K::L_ANGLE {
-            let mut angle_depth = 0u32;
-            let mut brace_depth = 0u32;
+        if cursor < end && kind_at(cursor) == Some(K::L_ANGLE) {
+            let mut angle_depth = 0usize;
+            let mut brace_depth = 0usize;
             while cursor < end {
-                match parser::word_kind(view.raw_tokens[cursor]) {
-                    K::L_CURLY => brace_depth += 1,
-                    K::R_CURLY => brace_depth = brace_depth.saturating_sub(1),
-                    K::L_ANGLE if brace_depth == 0 => angle_depth += 1,
-                    K::R_ANGLE if brace_depth == 0 => {
-                        angle_depth = angle_depth.saturating_sub(1);
+                let Some(kind) = kind_at(cursor) else { break };
+                if kind == K::L_CURLY {
+                    brace_depth += 1;
+                } else if kind == K::R_CURLY {
+                    brace_depth = brace_depth.saturating_sub(1);
+                } else if brace_depth == 0 && kind == K::L_ANGLE {
+                    angle_depth += 1;
+                } else if brace_depth == 0 && kind == K::R_ANGLE {
+                    // Raw parser words split both arrows into joint punctuation.
+                    // A composite THIN_ARROW or FAT_ARROW never enters this branch.
+                    let Some(&prev) = view.raw_tokens.get(cursor - 1) else { break };
+                    let arrow = prev & parser::JOINT != 0
+                        && matches!(parser::word_kind(prev), K::MINUS | K::EQ);
+                    if !arrow {
+                        angle_depth -= 1;
                         if angle_depth == 0 {
                             cursor += 1;
                             break;
                         }
                     }
-                    _ => {}
                 }
                 cursor += 1;
             }
         }
-        if cursor >= end || parser::word_kind(view.raw_tokens[cursor]) != K::L_PAREN {
+        if cursor >= end || kind_at(cursor) != Some(K::L_PAREN) {
             continue;
         }
         let lparen = cursor;
-        let mut paren_depth = 0u32;
+        let mut paren_depth = 0usize;
         let mut rparen = None;
         for t in lparen..end {
-            match parser::word_kind(view.raw_tokens[t]) {
-                K::L_PAREN => paren_depth += 1,
-                K::R_PAREN => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                    if paren_depth == 0 {
-                        rparen = Some(t);
-                        break;
-                    }
+            let Some(kind) = kind_at(t) else { break };
+            if kind == K::L_PAREN {
+                paren_depth += 1;
+            } else if kind == K::R_PAREN {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    rparen = Some(t);
+                    break;
                 }
-                _ => {}
             }
         }
         let Some(rp) = rparen else { continue };
         let colon = rp + 1;
-        if colon >= end || parser::word_kind(view.raw_tokens[colon]) != K::COLON {
+        if colon >= end || kind_at(colon) != Some(K::COLON) {
             continue;
         }
         let semi = end - 1;
-        if parser::word_kind(view.raw_tokens[semi]) != K::SEMICOLON {
+        if kind_at(semi) != Some(K::SEMICOLON) {
             continue;
         }
         if colon + 1 >= semi {
             continue;
         }
         let params_text = if lparen + 1 < rp {
-            slice_token_span(view, lparen + 1, rp - 1).unwrap_or("").trim()
+            let Some(params) = slice_token_span(view, lparen + 1, rp - 1) else { continue };
+            params.trim()
         } else {
             ""
         };
@@ -205,14 +237,14 @@ pub fn extract_trait_laws<'a>(
         };
         out.push(ZirTraitLaw {
             trait_item,
-            inst: ZirInst(inst),
+            inst,
             name,
             params_text,
             expr_text: expr_raw.trim(),
             token_range: toks,
         });
     }
-    LinearGuard::dismiss(out)
+    out.into_inner()
 }
 
 /// Extracts all erased `proof <law_name> = <expr_or_lean_ref>;` clauses declared directly inside
@@ -223,48 +255,34 @@ pub fn extract_impl_proofs<'a>(
     view: ZirView<'a>,
     impl_item: ItemIdx,
 ) -> CapVec<ZirImplProof<'a>> using alloc: Alloc<'_> {
-    let mut out = LinearGuard::new(CapVec::<ZirImplProof<'a>>::new(), |v: CapVec<ZirImplProof<'a>>| v.drop_with(alloc));
     if view.extensions.is_none() {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     }
-    let idx = impl_item.0 as usize;
-    if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
-        return LinearGuard::dismiss(out);
-    }
-    let body = view.item_body_range[idx];
-    for inst in body.start..body.end {
-        let i = inst as usize;
-        if view.inst_item[i] != impl_item.0 {
+    let mut out = crate::scratch::vector::<ZirImplProof<'a>>(alloc);
+    for (inst, toks, start, words) in clauses(view, impl_item, ItemKind::Impl) {
+        let end = toks.as_range().end;
+        if words.len() < 5 {
             continue;
         }
-        if view.tags[i] != ZirTag::Syntax as u8 {
-            continue;
-        }
-        let syntax = (view.data[i] & 0xFFFF) as u16;
-        if syntax != K::SPEC_CLAUSE as u16 {
-            continue;
-        }
-        let toks = view.inst_tokens[i];
-        let start = toks.start as usize;
-        let end = toks.end as usize;
-        if start + 4 >= end || end > view.raw_tokens.len() {
-            continue;
-        }
+        let kind_at = |index: usize| {
+            words.get(index.checked_sub(start)?).copied().map(parser::word_kind)
+        };
         // Lead keyword MUST be exact `"proof"`.
         if view.raw_token_text(start) != "proof" {
             continue;
         }
-        if parser::word_kind(view.raw_tokens[start + 1]) != K::IDENT {
+        if kind_at(start + 1) != Some(K::IDENT) {
             continue;
         }
-        if parser::word_kind(view.raw_tokens[start + 2]) != K::EQ {
+        if kind_at(start + 2) != Some(K::EQ) {
             continue;
         }
         let semi = end - 1;
-        if parser::word_kind(view.raw_tokens[semi]) != K::SEMICOLON {
+        if kind_at(semi) != Some(K::SEMICOLON) {
             continue;
         }
         let law_name = view.raw_token_text(start + 1);
+        if law_name.is_empty() { continue; }
         let rhs_start = start + 3;
         let rhs_end = semi - 1;
         if rhs_start > rhs_end {
@@ -276,9 +294,13 @@ pub fn extract_impl_proofs<'a>(
         let rhs = rhs_text.trim();
         // Token-based classification for `<scheme> : <dotted.path>` (handles optional whitespace
         // around `:`, e.g. `lean:BlazeLir.LawfulTraits.nat_ord_refl` or `lean : M.t`).
+        // Mirror the parser's single-colon test. A joint `::` starts a path.
+        let Some(&colon) = view.raw_tokens.get(rhs_start + 1) else { continue };
         let is_scheme_ref = rhs_start + 2 <= rhs_end
-            && parser::word_kind(view.raw_tokens[rhs_start]) == K::IDENT
-            && parser::word_kind(view.raw_tokens[rhs_start + 1]) == K::COLON;
+            && kind_at(rhs_start) == Some(K::IDENT)
+            && parser::word_kind(colon) == K::COLON
+            && !(colon & parser::JOINT != 0
+                && kind_at(rhs_start + 2) == Some(K::COLON));
         let kind = if is_scheme_ref {
             if view.raw_token_text(rhs_start) != "lean" {
                 continue;
@@ -299,23 +321,72 @@ pub fn extract_impl_proofs<'a>(
         };
         out.push(ZirImplProof {
             impl_item,
-            inst: ZirInst(inst),
+            inst,
             law_name,
             kind,
             token_range: toks,
         });
     }
-    LinearGuard::dismiss(out)
+    out.into_inner()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ItemIdx, ItemKind, ZirProofKind, ZirView, extract_impl_proofs, extract_trait_laws};
     use crate::{Edition, Extensions, lower_file};
     use crate::scratch::guard;
 
+    fn item_index(view: ZirView<'_>, kind: ItemKind) -> Result<ItemIdx, std::string::String> {
+        let index = view.item_kind.iter().position(|&byte| byte == kind.byte())
+            .ok_or_else(|| std::format!("missing {kind:?} item"))?;
+        u32::try_from(index).map(ItemIdx).map_err(|err| std::format!("{kind:?} index: {err}"))
+    }
+
     #[test]
-    fn extracts_trait_laws_and_impl_proofs_and_erases_them_from_runtime_items() {
+    fn arrows_inside_law_generics_do_not_close_the_parameter_list() -> Result<(), crate::ParseError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
+        let src = br#"
+            trait T {
+                law must<F: Fn() -> bool>(f: F): false;
+                law mapped<F: Fn(ty!(x => y))>(g: F): true;
+            }
+        "#;
+        with alloc = alloc {
+            let file = guard(lower_file(src, Edition::Edition2024, ext)?, alloc);
+            let laws = guard(extract_trait_laws(file.view(), ItemIdx(0)), alloc);
+            assert_eq!(laws.len(), 2);
+            assert_eq!(laws.as_slice()[0].params_text, "f: F");
+            assert_eq!(laws.as_slice()[0].expr_text, "false");
+            assert_eq!(laws.as_slice()[1].params_text, "g: F");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proof_paths_are_expressions_even_with_a_scheme_name() -> Result<(), crate::ParseError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
+        let src = br#"
+            impl T for S {
+                proof must = helpers::witness();
+                proof other = lean::witness();
+                proof external = lean : M.t;
+            }
+        "#;
+        with alloc = alloc {
+            let file = guard(lower_file(src, Edition::Edition2024, ext)?, alloc);
+            let proofs = guard(extract_impl_proofs(file.view(), ItemIdx(0)), alloc);
+            assert_eq!(proofs.len(), 3);
+            assert_eq!(proofs.as_slice()[0].kind, ZirProofKind::Expr("helpers::witness()"));
+            assert_eq!(proofs.as_slice()[1].kind, ZirProofKind::Expr("lean::witness()"));
+            assert_eq!(proofs.as_slice()[2].kind, ZirProofKind::LeanTheorem("M.t"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_trait_laws_and_impl_proofs_and_erases_them_from_runtime_items() -> Result<(), std::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -335,27 +406,24 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower lawful trait file"), alloc);
+            let file = guard(lower_file(src, Edition::Edition2024, ext)
+                .map_err(|err| std::format!("lower lawful trait file: {err:?}"))?, alloc);
             let view = file.view();
 
-            let trait_idx = (0..view.item_kind.len())
-                .find(|&i| view.item_kind[i] == ItemKind::Trait as u8)
-                .expect("trait item");
-            let impl_idx = (0..view.item_kind.len())
-                .find(|&i| view.item_kind[i] == ItemKind::Impl as u8)
-                .expect("impl item");
+            let trait_idx = item_index(view, ItemKind::Trait)?;
+            let impl_idx = item_index(view, ItemKind::Impl)?;
 
             // Erasure check: ONLY runtime `fn cmp` items appear as children of Trait and Impl!
             let trait_children: usize = (0..view.item_kind.len())
-                .filter(|&i| view.item_parent[i] == trait_idx as u32)
+                .filter(|&i| view.item_parent[i] == trait_idx.0)
                 .count();
             let impl_children: usize = (0..view.item_kind.len())
-                .filter(|&i| view.item_parent[i] == impl_idx as u32)
+                .filter(|&i| view.item_parent[i] == impl_idx.0)
                 .count();
             assert_eq!(trait_children, 1, "laws must be erased from runtime trait children");
             assert_eq!(impl_children, 1, "proofs must be erased from runtime impl children");
 
-            let laws = guard(extract_trait_laws(view, ItemIdx(trait_idx as u32)), alloc);
+            let laws = guard(extract_trait_laws(view, trait_idx), alloc);
             assert_eq!(laws.len(), 3);
             assert_eq!(laws.as_slice()[0].name, "reflexive");
             assert_eq!(laws.as_slice()[0].params_text, "&self, a: &T");
@@ -363,7 +431,7 @@ mod tests {
             assert_eq!(laws.as_slice()[1].name, "antisymmetric");
             assert_eq!(laws.as_slice()[2].name, "transitive");
 
-            let proofs = guard(extract_impl_proofs(view, ItemIdx(impl_idx as u32)), alloc);
+            let proofs = guard(extract_impl_proofs(view, impl_idx), alloc);
             assert_eq!(proofs.len(), 3);
             assert_eq!(proofs.as_slice()[0].law_name, "reflexive");
             assert_eq!(
@@ -374,12 +442,12 @@ mod tests {
             assert_eq!(proofs.as_slice()[1].kind, ZirProofKind::Auto);
             assert_eq!(proofs.as_slice()[2].law_name, "transitive");
             assert_eq!(proofs.as_slice()[2].kind, ZirProofKind::Expr("a <= b && b <= c"));
-
         }
+        Ok(())
     }
 
     #[test]
-    fn plain_rust_extensions_none_yields_no_laws_or_proofs_and_ignores_non_law_keywords() {
+    fn plain_rust_extensions_none_yields_no_laws_or_proofs_and_ignores_non_law_keywords() -> Result<(), std::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         let plain_src = br#"
             trait Plain {
@@ -391,7 +459,7 @@ mod tests {
         "#;
         with alloc = alloc {
             let file = guard(lower_file(plain_src, Edition::Edition2024, Extensions::NONE)
-                .expect("lower plain Rust file"), alloc);
+                .map_err(|err| std::format!("lower plain Rust file: {err:?}"))?, alloc);
             let view = file.view();
             let laws = guard(extract_trait_laws(view, ItemIdx(0)), alloc);
             assert!(laws.is_empty());
@@ -406,18 +474,16 @@ mod tests {
                     bogus foo = auto;
                 }
             "#;
-            let bogus_file = guard(lower_file(bogus_src, Edition::Edition2024, ext).expect("lower bogus file"), alloc);
+            let bogus_file = guard(lower_file(bogus_src, Edition::Edition2024, ext)
+                .map_err(|err| std::format!("lower bogus file: {err:?}"))?, alloc);
             let bv = bogus_file.view();
-            let trait_idx = (0..bv.item_kind.len())
-                .find(|&i| bv.item_kind[i] == ItemKind::Trait as u8)
-                .unwrap();
-            let impl_idx = (0..bv.item_kind.len())
-                .find(|&i| bv.item_kind[i] == ItemKind::Impl as u8)
-                .unwrap();
-            let blaws = guard(extract_trait_laws(bv, ItemIdx(trait_idx as u32)), alloc);
-            let bproofs = guard(extract_impl_proofs(bv, ItemIdx(impl_idx as u32)), alloc);
+            let trait_idx = item_index(bv, ItemKind::Trait)?;
+            let impl_idx = item_index(bv, ItemKind::Impl)?;
+            let blaws = guard(extract_trait_laws(bv, trait_idx), alloc);
+            let bproofs = guard(extract_impl_proofs(bv, impl_idx), alloc);
             assert!(blaws.is_empty(), "non-`law` identifier must not extract as a trait law");
             assert!(bproofs.is_empty(), "non-`proof` identifier must not extract as an impl proof");
         }
+        Ok(())
     }
 }

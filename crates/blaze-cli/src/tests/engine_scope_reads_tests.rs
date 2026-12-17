@@ -15,7 +15,7 @@
 //! run prints no finding: a fixture that does not check clean measures the error paths.
 
 use super::engine_check_tests::{engine_opts, entries, opts, placed_ids, profile};
-use super::*;
+use super::{Io, Limits, SimWorld, Status, engine_check, stdout, write};
 use crate::engine_scope_reads::ScopeReadsAs;
 
 const MANIFEST_SR: &str = "[package]\nname = \"meters\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";

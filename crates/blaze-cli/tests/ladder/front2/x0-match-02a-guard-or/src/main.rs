@@ -31,7 +31,6 @@
 #![allow(unreachable_patterns)]
 
 mod prelude;
-use prelude::*;
 
 fn bump(p: *mut u32) -> bool {
     // SAFETY: `p` points at a live local of `check`, written only through it.

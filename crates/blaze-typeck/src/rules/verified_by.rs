@@ -11,6 +11,7 @@
 
 #![blaze::sans_io]
 
+use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
 
 use crate::body::{BodyView, Expr};
@@ -18,15 +19,12 @@ use crate::columns::Checked;
 use crate::ids::{ExprId, ItemKey, Name};
 use crate::world::{CtorKind, Def};
 
-/// Maximum number of expressions scanned in one body (Rule 18).
-const MAX_VERIFIED_BY_EXPRS: usize = 1 << 20;
-
 /// How a `#[blaze::verified_by(fn_name)]` proof struct was constructed illegally.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ConstructionKind {
     /// Braced struct literal `VerifiedHeader { ... }`.
     StructLiteral,
-    /// Tuple struct constructor call `VerifiedDigest(...)`.
+    /// Tuple struct constructor used directly or as a first-class function.
     TupleCtor,
     /// Unit struct path constructor `VerifiedToken`.
     UnitCtor,
@@ -171,10 +169,32 @@ pub fn check_verified_by_sites<'a>(
     decls: &[VerifiedByDecl],
     alloc: Alloc<'a>,
 ) -> Result<VerifiedByProof, Vec<VerifiedByViolation, Alloc<'a>>> {
-    let mut violations: Vec<VerifiedByViolation, Alloc<'a>> = Vec::new_in(alloc);
-    for &(site, adt, kind) in sites.iter().take(MAX_VERIFIED_BY_EXPRS) {
-        for decl in decls {
-            if decl.adt == adt && !is_authorized_verifier(decl, owner_fn, owner_fn_name) {
+    check_constructors(owner_fn, owner_fn_name, sites.iter().copied(), sites.len(), decls, alloc)
+}
+
+fn check_constructors<'a>(
+    owner_fn: ItemKey,
+    owner_fn_name: Name,
+    sites: impl Iterator<Item = (ExprId, ItemKey, ConstructionKind)>,
+    expr_count: usize,
+    decls: &[VerifiedByDecl],
+    alloc: Alloc<'a>,
+) -> Result<VerifiedByProof, Vec<VerifiedByViolation, Alloc<'a>>> {
+    let (Ok(exprs_checked), Ok(decls_checked)) = (u32::try_from(expr_count), u32::try_from(decls.len())) else {
+        return Err(Vec::new_in(alloc));
+    };
+    // Index only the forbidden constructors. Traversal is bounded by the input and
+    // emitted diagnostics, with no prefix that can establish a whole-body proof.
+    let mut forbidden = HashMap::new_in(alloc);
+    for decl in decls {
+        if !is_authorized_verifier(decl, owner_fn, owner_fn_name) {
+            forbidden.entry(decl.adt).or_insert_with(|| Vec::new_in(alloc)).push(decl);
+        }
+    }
+    let mut violations = Vec::new_in(alloc);
+    for (site, adt, kind) in sites {
+        if let Some(matches) = forbidden.get(&adt) {
+            for decl in matches {
                 violations.push(VerifiedByViolation {
                     adt: decl.adt,
                     adt_name: decl.adt_name,
@@ -190,19 +210,20 @@ pub fn check_verified_by_sites<'a>(
     if violations.is_empty() {
         Ok(VerifiedByProof {
             owner_fn,
-            exprs_checked: u32::try_from(sites.len()).unwrap_or(u32::MAX),
-            decls_checked: u32::try_from(decls.len()).unwrap_or(u32::MAX),
+            exprs_checked,
+            decls_checked,
         })
     } else {
         Err(violations)
     }
 }
 
-/// Checks every struct literal, tuple constructor call, and unit struct constructor in `body` /
+/// Checks every struct literal, tuple constructor value, and unit struct constructor in `body` /
 /// `checked` against all `#[blaze::verified_by(verifier_fn)]` declarations in `decls`.
 ///
 /// Any construction of a protected proof-token struct outside its designated `verifier_fn` is
-/// refused with [`VerifiedByViolation`].
+/// refused with [`VerifiedByViolation`]. An empty error vector means a count
+/// cannot be represented in the proof, so no whole-body proof can be issued.
 pub fn check_verified_by_constructions<'a>(
     owner_fn: ItemKey,
     owner_fn_name: Name,
@@ -214,61 +235,29 @@ pub fn check_verified_by_constructions<'a>(
     if decls.is_empty() {
         return Ok(VerifiedByProof { owner_fn, exprs_checked: 0, decls_checked: 0 });
     }
-    let mut violations: Vec<VerifiedByViolation, Alloc<'a>> = Vec::new_in(alloc);
-
-    for (raw_idx, &expr) in body.exprs.iter().take(MAX_VERIFIED_BY_EXPRS).enumerate() {
-        let Some(id_u32) = u32::try_from(raw_idx).ok() else {
-            break;
-        };
-        let site = ExprId(id_u32);
-        let constructed: Option<(ItemKey, ConstructionKind)> = match expr {
-            Expr::Struct { .. } | Expr::Record { .. } => match expr_def_of(checked, site) {
-                Some(Def::Adt(adt) | Def::Ctor { adt, .. }) => {
-                    Some((adt, ConstructionKind::StructLiteral))
-                }
-                _ => None,
-            },
-            Expr::Call { callee, .. } => match expr_def_of(checked, callee) {
-                Some(Def::Ctor { adt, kind: CtorKind::Tuple, .. }) => {
-                    Some((adt, ConstructionKind::TupleCtor))
-                }
-                _ => None,
-            },
-            Expr::Path(_) => match expr_def_of(checked, site) {
-                Some(Def::Ctor { adt, kind: CtorKind::Unit, .. }) => {
-                    Some((adt, ConstructionKind::UnitCtor))
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-
-        if let Some((adt, kind)) = constructed {
-            for decl in decls {
-                if decl.adt == adt && !is_authorized_verifier(decl, owner_fn, owner_fn_name) {
-                    violations.push(VerifiedByViolation {
-                        adt: decl.adt,
-                        adt_name: decl.adt_name,
-                        required_verifier: decl.verifier_fn,
-                        required_verifier_name: decl.verifier_name,
-                        caller_fn: owner_fn,
-                        site,
-                        kind,
-                    });
-                }
-            }
+    let Ok(count) = u32::try_from(body.exprs.len()) else {
+        return Err(Vec::new_in(alloc));
+    };
+    let sites = (0..count).zip(body.exprs.iter()).filter_map(|(raw_idx, &expr)| {
+        let site = ExprId(raw_idx);
+        if let Expr::Struct { .. } | Expr::Record { .. } = expr {
+            let (Def::Adt(adt) | Def::Ctor { adt, .. }) = expr_def_of(checked, site)? else { return None };
+            Some((site, adt, ConstructionKind::StructLiteral))
+        } else if let Expr::Path(_) = expr {
+            // Check the path itself. A constructor can be stored in a local or
+            // passed as a function pointer without a direct call in this body.
+            let Def::Ctor { adt, kind, .. } = expr_def_of(checked, site)? else { return None };
+            let kind = match kind {
+                CtorKind::Tuple => ConstructionKind::TupleCtor,
+                CtorKind::Unit => ConstructionKind::UnitCtor,
+                CtorKind::Braces => return None,
+            };
+            Some((site, adt, kind))
+        } else {
+            None
         }
-    }
-
-    if violations.is_empty() {
-        Ok(VerifiedByProof {
-            owner_fn,
-            exprs_checked: u32::try_from(body.exprs.len()).unwrap_or(u32::MAX),
-            decls_checked: u32::try_from(decls.len()).unwrap_or(u32::MAX),
-        })
-    } else {
-        Err(violations)
-    }
+    });
+    check_constructors(owner_fn, owner_fn_name, sites, body.exprs.len(), decls, alloc)
 }
 
 #[cfg(test)]
@@ -299,6 +288,27 @@ mod tests {
             parse_verified_by_attr("(123bad)"),
             Err(VerifiedByAttrError::InvalidVerifierPath)
         );
+    }
+
+    #[test]
+    fn proof_requires_inspecting_sites_beyond_the_old_prefix_limit() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let protected = ItemKey(1);
+        let decl = VerifiedByDecl {
+            adt: protected,
+            adt_name: Name::of("Token"),
+            verifier_fn: Some(ItemKey(2)),
+            verifier_name: Name::of("verify"),
+        };
+        let end = 1 << 20;
+        let sites = (0..=end).map(|i| {
+            let adt = if i == end { protected } else { ItemKey(0) };
+            (ExprId(i), adt, ConstructionKind::UnitCtor)
+        });
+        let err = check_constructors(ItemKey(3), Name::of("other"), sites, usize::try_from(end).unwrap() + 1, &[decl], alloc)
+            .expect_err("a forbidden final site must invalidate the proof");
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].site, ExprId(end));
     }
 
     #[test]

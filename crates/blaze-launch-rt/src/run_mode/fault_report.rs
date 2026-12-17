@@ -19,7 +19,7 @@
 //! words, stubs, thunks, the code area, the hot region).
 //!
 //! The handler is async-signal-safe: atomic loads, reads of rows published before the count it
-//! loaded, byte copies into a stack buffer, one `write(2)`, `sigaction`. It then hands the
+//! loaded, kernel copies of guest memory, bounded socket sends, stderr writes and `sigaction`. It then hands the
 //! signal on: to the action that was installed before it (the launcher's std handler, which
 //! names a stack overflow on a guard page and otherwise puts the default back and returns), or
 //! the default, so the fault repeats and the process ends by the signal: `blaze run`'s status
@@ -30,7 +30,7 @@
 //! where it struck ([`fault_of`]: blaze-launch wire/fault.rs `Up::Fault`, one frame with id 0)
 //! on the parent's socket ([`channel`]), and the parent says the line that names the function
 //! by its path and a trap by its reason (blaze-cli run_fault.rs). The frame is encoded on the
-//! handler's stack (`blaze_own::Inline`) and written with `write(2)`; the socket's one other
+//! off-stack scratch (`blaze_own::Inline`) and written with `send(2)`; the socket's one other
 //! writer, the control thread's `send`, holds [`hold_channel`] for each of its writes, so the
 //! fault's frame never lands inside one of its frames.
 //!
@@ -102,10 +102,16 @@ pub const REGION_NAMES: [&str; 8] = [
 /// [`Regions::edges`], stored by [`install`] before any guest code runs.
 static EDGES: [AtomicU64; REGION_NAMES.len() + 1] = [const { AtomicU64::new(0) }; REGION_NAMES.len() + 1];
 
-/// Registers placed code into the signal-safe [`crate::symbolize`] table, optional
-/// `/tmp/perf-<pid>.map` writer ([`crate::perf_map`]), and optional JIT telemetry log
-/// ([`crate::jit_telemetry`]). Zero syscalls/locks when perf-map and JIT trace are disabled.
-fn note_jit_code_metadata(row: &Row) {
+/// Records a placement and registers code with symbolization, perf-map and JIT telemetry.
+/// NativeMemory knows its own hot range even if a different run installed later.
+pub(crate) fn note_in_reservation(row: Row, is_hot: bool) {
+    #[cfg(unix)]
+    if !unix_signal::append(row) {
+        return;
+    }
+    if row.kind != Kind::Code {
+        return;
+    }
     let Ok(pc_start) = usize::try_from(row.at) else {
         return;
     };
@@ -115,16 +121,15 @@ fn note_jit_code_metadata(row: &Row) {
     let Ok(pc_end) = usize::try_from(pc_end_u64) else {
         return;
     };
-    let hot_lo = EDGES[7].load(Ordering::Relaxed);
-    let hot_hi = EDGES[8].load(Ordering::Relaxed);
-    let is_hot = (hot_lo..hot_hi).contains(&row.at);
     let code_tier = if is_hot {
         crate::symbolize::JitCodeTier::Tier2
     } else {
         crate::symbolize::JitCodeTier::Tier1
     };
     let mut item_key = [0u8; 16];
-    item_key.copy_from_slice(&row.symbol[..16]);
+    for (dest, &byte) in item_key.iter_mut().zip(&row.symbol) {
+        *dest = byte;
+    }
     let sym = crate::symbolize::fallback_symbol_name(&row.symbol);
 
     let entry = crate::symbolize::JitCodeEntry {
@@ -175,25 +180,33 @@ fn note_jit_code_metadata(row: &Row) {
     }
 }
 
+#[cfg(windows)]
+static WRITER: blaze_core::lock::Lock<()> = blaze_core::lock::Lock::unrecorded("launch.fault.edges", ());
+
 /// Records `regions` for Windows in-process JIT symbolization and tier attribution.
 ///
 /// # Safety
 ///
-/// Called once on the control thread before any guest code runs.
+/// Called on the control thread before the reservation's guest code runs.
 #[cfg(windows)]
+// SAFETY: the control thread supplies the initial region boundaries before guest execution.
 pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
-    for (i, edge) in regions.edges.iter().enumerate() {
-        EDGES[i].store(*edge, Ordering::Relaxed);
+    let _writer = WRITER.lock();
+    for (dest, &edge) in EDGES.iter().zip(&regions.edges) {
+        dest.store(edge, Ordering::Relaxed);
     }
     Ok(())
 }
 
-/// Records placed code metadata on Windows for symbolization and optional JIT telemetry.
-#[cfg(windows)]
+/// Records a placement for the most recently installed reservation.
 pub fn note(row: Row) {
-    if row.kind == Kind::Code {
-        note_jit_code_metadata(&row);
-    }
+    #[cfg(unix)]
+    let writer = unix_signal::WRITER.lock();
+    #[cfg(windows)]
+    let writer = WRITER.lock();
+    let hot = EDGES[7].load(Ordering::Relaxed)..EDGES[8].load(Ordering::Relaxed);
+    drop(writer);
+    note_in_reservation(row, hot.contains(&row.at));
 }
 
 #[cfg(unix)]
@@ -203,25 +216,33 @@ pub use unix_signal::*;
 mod unix_signal {
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
-use blaze_launch::wire::RecordId;
+use blaze_core::lock::Lock;
+use blaze_launch::wire::{RecordId, WireError};
 use blaze_launch::wire::fault::{AROUND, Around, Callers, Fault, MOST_CALLERS, NAMED_CALLERS, Placed, Regs, Signal, Spot, WalkEnd};
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 use blaze_launch::wire::fault::Arm64;
 use blaze_launch::wire::run::{Symbol as WireSymbol, Up};
-use blaze_sys::posix::{io, signal as os, types::sighandler_t};
+use blaze_sys::posix::{io, signal as os};
+use blaze_sys::posix::net::{MsgFlags, send};
 use blaze_sys::{Errno, Fd, Timespec};
 
-use super::{EDGES, Kind, MOST_ROWS, REGION_NAMES, Regions, Row, RunModeError, note_jit_code_metadata};
+use super::{EDGES, Kind, MOST_ROWS, REGION_NAMES, Regions, Row, RunModeError};
 
 type SignalInfo = os::siginfo_t;
 
 /// The rows' mapping (`MOST_ROWS` rows followed by one [`Scratch`] in the same `mmap`, mapped
 /// once by [`install`], never unmapped).
 static ROWS: AtomicPtr<Row> = AtomicPtr::new(ptr::null_mut());
+// Different NativeMemory instances can have different control threads. Serialize only
+// those writers. The handler never takes this lock, even when it interrupts a writer.
+pub(super) static WRITER: Lock<Option<Result<(), RunModeError>>> = Lock::unrecorded("launch.fault.rows", None);
+// ROWS is published once, but each subsequent reservation replaces all nine edges.
+// Odd while WRITER updates them. A handler may interrupt that very thread.
+static EDGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Off-stack scratch for the crash signal handler, placed at [`SCRATCH_OFFSET`] inside the
-/// [`ROWS`] mapping and serialized by [`CHANNEL_HELD`]. Keeps the 4 KiB frame buffer and the
+/// [`ROWS`] mapping and serialized by [`CHANNEL_OWNER`]. Keeps the 4 KiB frame buffer and the
 /// ~1.5 KiB `Up::Fault` off the alternate signal stack (Linux AArch64's `SIGSTKSZ` is 16 KiB).
 struct Scratch {
     room: blaze_own::Inline<FRAME_ROOM>,
@@ -257,17 +278,18 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Placements not kept because the table was full.
 static DROPPED: AtomicUsize = AtomicUsize::new(0);
 /// The signals reported, and the action each had before [`install`]: its handler word and
-/// flags (stored before the handler is installed, never changed after).
+/// flags. A one-shot handler is consumed atomically on the first forwarded delivery.
 const SIGNALS: [c_int; 4] = [os::SIGSEGV, os::SIGBUS, os::SIGILL, os::SIGTRAP];
-static PREVIOUS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-static PREVIOUS_FLAGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static PREVIOUS: [AtomicUsize; SIGNALS.len()] = [const { AtomicUsize::new(0) }; SIGNALS.len()];
+static PREVIOUS_FLAGS: [AtomicI32; SIGNALS.len()] = [const { AtomicI32::new(0) }; SIGNALS.len()];
 
 /// Initializes one off-stack [`Scratch`] in place at `ptr` (caller guarantees `ptr` points to
 /// properly aligned, writable, unaliased memory of at least `size_of::<Scratch>()` bytes).
+// SAFETY: the caller owns an uninitialized Scratch slot until both field writes complete.
 unsafe fn init_scratch(ptr: *mut Scratch) {
     // SAFETY: caller guarantees `ptr` points to writable, aligned memory for `Scratch`.
     unsafe { ptr::addr_of_mut!((*ptr).room).write(blaze_own::Inline::new()) };
-    // SAFETY: as above.
+    // SAFETY: up is the other disjoint field in the same exclusive slot.
     unsafe {
         ptr::addr_of_mut!((*ptr).up).write(Up::Fault {
             fault: Fault {
@@ -290,9 +312,26 @@ unsafe fn init_scratch(ptr: *mut Scratch) {
 ///
 /// # Safety
 ///
-/// Called once, by the control thread, before any program code runs (so no program action is
-/// replaced and no fault can come while `PREVIOUS` is written).
+/// The first control thread calls this before program code runs. Subsequent reservations
+/// share the process-lifetime mapping and actions, including the original handler chain.
+/// No other installer may race the initial get/set pairs. Any saved handlers must remain
+/// callable with their installed ABI for the life of the process.
+// SAFETY: callers guarantee exclusive initial disposition setup and live chained handlers.
 pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
+    let mut installed = WRITER.lock();
+    let seq = EDGE_SEQ.load(Ordering::Relaxed);
+    EDGE_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+    fence(Ordering::Release);
+    for (dest, &edge) in EDGES.iter().zip(&regions.edges) {
+        dest.store(edge, Ordering::Relaxed);
+    }
+    EDGE_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+    // Never chain on_signal to itself or pair an old COUNT with a fresh mapping. Retain
+    // any installation error too, since some actions may already have been installed.
+    *installed.get_or_insert_with(install_once)
+}
+
+fn install_once() -> Result<(), RunModeError> {
     // SAFETY: an anonymous private mapping; the kernel picks the address. Its pages are made
     // as rows are written, so the cap costs address space, not memory.
     let rows = unsafe {
@@ -303,22 +342,25 @@ pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
     // SAFETY: `TABLE_BYTES >= SCRATCH_OFFSET + size_of::<Scratch>()` and `SCRATCH_OFFSET` is
     // aligned to `align_of::<Scratch>()`; `rows` is newly mapped and unaliased.
     unsafe { init_scratch(rows.as_ptr().add(SCRATCH_OFFSET).cast::<Scratch>()) };
-    for (i, edge) in regions.edges.iter().enumerate() {
-        EDGES[i].store(*edge, Ordering::Relaxed);
-    }
     // Release: a handler that acquires the table's pointer sees the edges and initialized scratch.
     ROWS.store(rows.as_ptr().cast(), Ordering::Release);
-    for (i, &sig) in SIGNALS.iter().enumerate() {
+    for ((&sig, previous), flags) in SIGNALS.iter().zip(&PREVIOUS).zip(&PREVIOUS_FLAGS) {
         let before = os::get_action(sig).map_err(|error| RunModeError::Sys(crate::sys::SysError {
             call: "sigaction (reading an action before the crash report)", errno: i32::from(error.raw()), at: 0, len: 0,
         }))?;
-        PREVIOUS[i].store(before.sa_sigaction, Ordering::Relaxed);
-        PREVIOUS_FLAGS[i].store(before.sa_flags as usize, Ordering::Relaxed);
+        flags.store(before.sa_flags, Ordering::Relaxed);
+        previous.store(before.sa_sigaction, Ordering::Release);
         let mut ours = os::sigaction::DEFAULT;
-        ours.sa_sigaction = on_signal as extern "C" fn(c_int, *mut SignalInfo, *mut c_void) as sighandler_t;
+        let handler: unsafe extern "C" fn(c_int, *mut SignalInfo, *mut c_void) = on_signal;
+        // SAFETY: handler is a thin C function pointer.
+        ours.sa_sigaction = unsafe { crate::fn_raw_ptr(handler) }.expose_provenance();
         // SA_ONSTACK: a thread with an alternate stack (the launcher's std gives its threads
         // one) reports a stack overflow too; a thread without one runs the handler on its own.
-        ours.sa_flags = os::SA_SIGINFO | os::SA_ONSTACK;
+        // Let the kernel apply the chained handler's mask and restart policy. Reset
+        // only the saved handler, since poll faults must leave our action installed.
+        ours.sa_mask = before.sa_mask;
+        ours.sa_flags = os::SA_SIGINFO | os::SA_ONSTACK
+            | (before.sa_flags & (os::SA_NODEFER | os::SA_RESTART));
         // SAFETY: `on_signal` is async-signal-safe and a function of this binary.
         unsafe { os::set_action(sig, &ours) }.map_err(|error| RunModeError::Sys(crate::sys::SysError {
             call: "sigaction (installing the crash report)", errno: i32::from(error.raw()), at: 0, len: 0,
@@ -327,45 +369,64 @@ pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
     Ok(())
 }
 
-/// Appends `row`. Only the control thread calls it (the one writer of code and words), so a
-/// row is written whole before the count that publishes it.
-pub fn note(row: Row) {
+/// Appends `row` and publishes only the fully initialized prefix.
+pub(super) fn append(row: Row) -> bool {
+    let _writer = WRITER.lock();
     let rows = ROWS.load(Ordering::Acquire);
     if rows.is_null() {
         // No table: a run mode in a test with no reservation; nothing reads one.
-        return;
+        return false;
     }
     let n = COUNT.load(Ordering::Relaxed);
     if n >= MOST_ROWS {
         DROPPED.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
     // SAFETY: `rows` maps `MOST_ROWS` rows and `n` is below; row `n` is above the count, so no
-    // reader reads it until the store below publishes it, and no other thread writes rows.
+    // reader reads it until the store below publishes it, and WRITER excludes other writers.
     unsafe { rows.add(n).write(row) };
     COUNT.store(n + 1, Ordering::Release);
-    if row.kind == Kind::Code {
-        note_jit_code_metadata(&row);
-    }
+    true
 }
 
 /// The handler (the module's doc). Kept lean so its stack frame stays tiny on Linux AArch64's
 /// 16 KiB `SIGSTKSZ` alternate signal stack: the 4 KiB frame buffer and `Fault` live in
-/// [`SCRATCH`], and the stderr fallback is `#[inline(never)]`.
-extern "C" fn on_signal(sig: c_int, info: *mut SignalInfo, ctx: *mut c_void) {
-    #[cfg(unix)]
-    if !info.is_null() {
-        // SAFETY: the kernel hands an `SA_SIGINFO` handler a live `siginfo_t`.
-        let fault_addr = unsafe { (*info).si_addr() }.addr();
-        if crate::poll::is_poll_page_addr(fault_addr) {
-            crate::signals::handle_osr_poll_fault(ctx);
+/// [`Scratch`], and the stderr fallback is `#[inline(never)]`.
+// SAFETY: invoked only by SA_SIGINFO with this delivery's live siginfo and context.
+unsafe extern "C" fn on_signal(sig: c_int, info: *mut SignalInfo, ctx: *mut c_void) {
+    let saved = crate::signals::errno();
+    if info.is_null() || !info.is_aligned() || ctx.is_null() {
+        // No valid delivery to forward to a previous SA_SIGINFO action.
+        os::exit_now(128 + sig);
+    }
+    // SAFETY: kernel delivery with SA_SIGINFO supplies the live signal information.
+    let from_fault = crate::signals::is_fault(unsafe { (*info).si_code });
+    if from_fault {
+        // SAFETY: this is a kernel fault, not a sender's pid/uid in the siginfo union.
+        let address = unsafe { (*info).si_addr() }.addr();
+        if matches!(sig, os::SIGSEGV | os::SIGBUS) && crate::poll::is_poll_page_addr(address) {
+            // SAFETY: this synchronous poll-page fault delivery owns the live aligned kernel
+            // `ucontext_t` and interrupted frame exclusively until signal return.
+            unsafe { crate::signals::handle_osr_poll_fault(ctx) };
+            crate::signals::set_errno(saved);
             return;
         }
+        // SAFETY: ctx is the live kernel context for this delivery. Copy its registers
+        // before the chained handler may change them.
+        let (state, write) = unsafe { thread_state(ctx) };
+        let pc = state.as_ref().map(|regs| match regs {
+            Regs::Arm64(a) => a.pc,
+            Regs::X86_64(x) => x.rip,
+        });
+        report_fault(Struck { sig, address: crate::wide(address), pc, write }, state);
     }
-    // SAFETY: the kernel hands an SA_SIGINFO handler a live `siginfo_t` and `ucontext_t`.
-    let (address, (pc, write)) = unsafe { ((*info).si_addr() as u64, regs(ctx)) };
-    // SAFETY: as above: the same live `ucontext_t`.
-    let state = unsafe { thread_state(ctx) };
+    crate::signals::set_errno(saved);
+    // SAFETY: both original kernel arguments remain live through the chained call.
+    unsafe { hand_on(sig, info, ctx, from_fault) };
+    crate::signals::set_errno(saved);
+}
+
+fn report_fault(struck: Struck, state: Option<Regs>) {
     let rows = ROWS.load(Ordering::Acquire);
     let count = COUNT.load(Ordering::Acquire);
     let placed: &[Row] = match rows.is_null() {
@@ -374,33 +435,40 @@ extern "C" fn on_signal(sig: c_int, info: *mut SignalInfo, ctx: *mut c_void) {
         // loaded Acquire above) and are never written again; the mapping is never unmapped.
         false => unsafe { core::slice::from_raw_parts(rows, count) },
     };
-    let struck = Struck { sig, pc, address, write };
     // ONE report (rule 30): the parent's, which names paths and reasons (blaze-cli
     // run_fault.rs). The child's own line is written only when the parent could not be told:
     // a signal the frame does not carry, no socket, or a failed write (then with why).
     if let Err(why) = tell_parent_struck(struck, state, placed) {
         write_fallback(struck, state, placed, why);
     }
-    hand_on(sig, info.cast(), ctx);
 }
 
 /// Fallback stderr report when the parent could not be told. Marked `#[inline(never)]` so
 /// `Line` (648 bytes) never sits in `on_signal`'s hot stack frame on a 16 KiB signal stack.
 #[inline(never)]
 fn write_fallback(struck: Struck, state: Option<Regs>, placed: &[Row], why: &'static str) {
+    let seq = EDGE_SEQ.load(Ordering::Acquire);
     let mut edges = [0u64; REGION_NAMES.len() + 1];
-    for (i, edge) in EDGES.iter().enumerate() {
-        edges[i] = edge.load(Ordering::Relaxed);
+    for (dest, edge) in edges.iter_mut().zip(&EDGES) {
+        *dest = edge.load(Ordering::Relaxed);
+    }
+    // Reading any new edge pairs the fences, forcing the recheck to see at
+    // least the odd claim. Never wait for an interrupted writer to resume.
+    fence(Ordering::Acquire);
+    if seq & 1 != 0 || EDGE_SEQ.load(Ordering::Relaxed) != seq {
+        edges.fill(0);
     }
     let mut line = Line::new();
     report_with_regs(&mut line, struck, state, placed, &Regions { edges }, DROPPED.load(Ordering::Relaxed));
-    let _ = io::write(Fd::STDERR, &line.bytes[..line.at]);
+    // Best-effort stderr fallback in the signal handler. Never retry or delay chaining.
+    let _ = io::write(Fd::STDERR, line.text());
     write_symbolized_fallback(struck, state.as_ref());
     line.at = 0;
     line.put(b"blaze run: (the parent was not told where: ");
     line.put(why.as_bytes());
     line.put(b")\n");
-    let _ = io::write(Fd::STDERR, &line.bytes[..line.at]);
+    // Best-effort stderr fallback in the signal handler. Never retry or delay chaining.
+    let _ = io::write(Fd::STDERR, line.text());
 }
 
 /// Signal-safe symbolized backtrace, fault classification, and stack-overflow root-cause blame
@@ -451,8 +519,9 @@ fn write_symbolized_fallback(struck: Struck, state: Option<&Regs>) {
         fault_sp,
         stack_bounds: classify_bounds,
     };
-    let analysis = analyze_crash_frames(&frames[..walked.len], walked.stop, table, classify);
-    emit_symbolized_report(&frames[..walked.len], &analysis, table);
+    let walked_frames = frames.get(..walked.len).unwrap_or(&frames);
+    let analysis = analyze_crash_frames(walked_frames, walked.stop, table, classify);
+    emit_symbolized_report(walked_frames, &analysis, table);
 }
 
 /// Separate `#[inline(never)]` frame for formatting the 2 KiB stderr buffer so it never overlaps
@@ -467,7 +536,7 @@ fn emit_symbolized_report(
     let mut out = [0u8; SIGNAL_REPORT_BUF];
     let n = crate::symbolize::format_crash_report(frames, analysis, table, &mut out);
     if n > 0 {
-        _ = io::write(Fd::STDERR, &out[..n]);
+        _ = io::write(Fd::STDERR, out.get(..n).unwrap_or(&out));
     }
 }
 
@@ -494,9 +563,10 @@ fn exact_thread_stack_bounds() -> Option<(usize, usize)> {
     }
 }
 
-/// Returns safe readable stack bounds for [`crate::symbolize::walk_jit_frames`]:
-/// - On macOS: `[max(sp, bottom), top)` (committed stack pages above `sp`, or `[bottom, top)`
-///   when `sp` has dropped below `bottom` on a stack overflow).
+/// Returns candidate stack bounds for [`crate::symbolize::walk_jit_frames`].
+/// Only the kernel copy establishes readability on either platform.
+/// - On macOS: `[sp, top)` only when the interrupted stack pointer is inside the
+///   pthread stack. Its reserved extent alone cannot establish readable pages.
 /// - On Linux: `[sp, sp + LINUX_STACK_REACH)` (every word is read via `process_vm_readv`).
 fn walk_stack_bounds(
     sp_u64: Option<u64>,
@@ -504,8 +574,8 @@ fn walk_stack_bounds(
     exact_bounds: Option<(usize, usize)>,
 ) -> Option<(usize, usize)> {
     if let Some((lo, hi)) = exact_bounds {
-        let walk_lo = fault_sp.map_or(lo, |sp| sp.max(lo));
-        return (walk_lo < hi).then_some((walk_lo, hi));
+        let sp = fault_sp?;
+        return (lo <= sp && sp < hi).then_some((sp, hi));
     }
     #[cfg(target_os = "linux")]
     {
@@ -521,11 +591,12 @@ fn walk_stack_bounds(
 
 /// The parent's socket, once [`channel`] named it (-1 before: no frame is sent).
 static CHANNEL: AtomicI32 = AtomicI32::new(-1);
-/// Held by whoever writes the socket: the control thread's `send`, or the handler's one frame.
-static CHANNEL_HELD: AtomicBool = AtomicBool::new(false);
+/// Zero when free. Acquiring the socket and publishing the writer's pthread identity
+/// must be one atomic operation because a signal can interrupt either instruction.
+static CHANNEL_OWNER: AtomicUsize = AtomicUsize::new(0);
 /// How many 1 ms waits a holder of the socket is waited for (rule 18): 2 s.
 const HOLD_WAITS: u32 = 2000;
-/// The room a fault's frame is encoded in on the handler's stack (a frame is under 900 bytes
+/// The room a fault's frame is encoded in off the handler's stack (a frame is under 900 bytes
 /// without callers: two spots of 32-byte ids, 34 register words of at most 9 bytes each, 32
 /// code bytes, short keys; the callers add at most 32 words of 9 bytes and 8 spots of about
 /// 110, about 1.2 KiB). 4 KiB, a quarter of the smallest signal stack the launcher's std makes
@@ -538,34 +609,71 @@ pub fn channel(fd: c_int) {
     CHANNEL.store(fd, Ordering::Release);
 }
 
-/// The socket held for one write by the control thread; released on drop.
-pub struct ChannelHeld(());
+/// The control thread drops this before the parent socket owner can close its descriptor.
+pub(crate) struct ScopedChannel(());
+
+pub(crate) fn scoped_channel(fd: c_int) -> Result<ScopedChannel, RunModeError> {
+    let _held = hold_channel()?;
+    if CHANNEL.load(Ordering::Acquire) >= 0 {
+        return Err(RunModeError::Socket {
+            call: "a second parent socket for crash reports",
+            errno: i32::from(Errno::Busy.raw()),
+        });
+    }
+    channel(fd);
+    Ok(ScopedChannel(()))
+}
+
+impl Drop for ScopedChannel {
+    fn drop(&mut self) {
+        // Drain an active report before releasing the descriptor for reuse. Returning
+        // without ownership could let a handler send guest registers to an unrelated fd.
+        let Ok(_held) = hold_channel() else {
+            super::super::stop_process(b"blaze run: crash report held the parent socket past shutdown\n");
+        };
+        channel(-1);
+    }
+}
+
+/// Exclusive ownership of the socket and scratch until this guard drops.
+pub struct ChannelHeld(core::marker::PhantomData<*mut ()>);
 
 impl Drop for ChannelHeld {
     fn drop(&mut self) {
-        CHANNEL_HELD.store(false, Ordering::Release);
+        CHANNEL_OWNER.store(0, Ordering::Release);
     }
 }
 
 /// Takes the socket for one of the control thread's writes, waiting at most [`HOLD_WAITS`] ms
 /// for a crash report's frame to be written (the process then ends by its signal).
 pub fn hold_channel() -> Result<ChannelHeld, RunModeError> {
-    match take_channel() {
-        true => Ok(ChannelHeld(())),
-        false => Err(RunModeError::Socket { call: "the parent's socket, held by a crash report past 2 s (rule 18)", errno: i32::from(Errno::TimedOut.raw()) }),
-    }
+    take_channel().map_err(|(call, errno)| RunModeError::Socket { call, errno: i32::from(errno.raw()) })
 }
 
-/// One take of [`CHANNEL_HELD`], bounded: async-signal-safe (an atomic and `poll(2)` as a 1 ms
-/// sleep).
-fn take_channel() -> bool {
-    for _ in 0..HOLD_WAITS {
-        if CHANNEL_HELD.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return true;
-        }
-        let _ = io::poll(&mut [], Some(Timespec { sec: 0, nsec: 1_000_000 }));
+/// An interrupted owner cannot release the socket until its handler returns.
+/// Only wait for a different writer, which can still make progress.
+fn take_channel() -> Result<ChannelHeld, (&'static str, Errno)> {
+    #[cfg(target_os = "macos")]
+    let me = blaze_sys::posix::thread::pthread_self().addr();
+    #[cfg(target_os = "linux")]
+    let me = usize::from_ne_bytes(blaze_sys::posix::thread::pthread_self().to_ne_bytes());
+    if me == 0 {
+        return Err(("no thread identity for the parent socket", Errno::Busy));
     }
-    false
+    for attempt in 0..=HOLD_WAITS {
+        match CHANNEL_OWNER.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => return Ok(ChannelHeld(core::marker::PhantomData)),
+            Err(owner) if owner == me => return Err(("this thread already holds the parent socket", Errno::Busy)),
+            Err(_) if attempt == HOLD_WAITS => break,
+            Err(_) => {
+                match io::poll(&mut [], Some(Timespec { sec: 0, nsec: 1_000_000 })) {
+                    Ok(_) | Err(Errno::Intr) => {}
+                    Err(error) => return Err(("poll while waiting for the parent socket", error)),
+                }
+            }
+        }
+    }
+    Err(("the parent socket remained busy for 2 s", Errno::TimedOut))
 }
 
 fn signal_of(sig: c_int) -> Option<Signal> {
@@ -611,14 +719,13 @@ pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64
     let mut fp = fp;
     let mut next_min = lo;
     let mask = crate::symbolize::FrameArch::NATIVE.fp_align_mask();
-    let mut n = 0usize;
+    const { assert!(MOST_CALLERS <= blaze_own::blaze_int::Cast::<u8, usize>::widen(u8::MAX)) };
+    let mut n = 0u8;
     let end = loop {
         if fp == 0 {
             break WalkEnd::Top;
         }
-        if n == MOST_CALLERS {
-            break WalkEnd::Cap;
-        }
+        let Some(dest) = rets.get_mut(usize::from(n)) else { break WalkEnd::Cap };
         let Ok(addr) = usize::try_from(fp) else { break WalkEnd::OutOfStack };
         if addr & mask != 0 {
             break WalkEnd::Unaligned;
@@ -634,12 +741,12 @@ pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64
         if ret == 0 {
             break WalkEnd::Top;
         }
-        rets[n] = ret;
+        *dest = ret;
         n += 1;
         next_min = record_end;
         fp = next;
     };
-    (n as u8, rets, end)
+    (n, rets, end)
 }
 
 /// The spot of return address `ret`: the placed code holding its call, the byte before it (a
@@ -654,8 +761,8 @@ pub fn return_spot(ret: u64, rows: &[Row]) -> Option<Spot> {
 pub fn callers_from(walked: (u8, [u64; MOST_CALLERS], WalkEnd), rows: &[Row]) -> Callers {
     let (len, ret, end) = walked;
     let mut callers = Callers { len, ret, at: [None; NAMED_CALLERS], end };
-    for (i, spot) in callers.at.iter_mut().enumerate().take(usize::from(len)) {
-        *spot = return_spot(ret[i], rows);
+    for (spot, &address) in callers.at.iter_mut().zip(ret.iter()).take(usize::from(len)) {
+        *spot = return_spot(address, rows);
     }
     callers
 }
@@ -679,22 +786,13 @@ fn fill_callers_into(out: &mut Option<Callers>, regs: &Regs, rows: &[Row]) {
     }
 }
 
-/// The faulting thread's stack, `lo..hi`: from its `sp` at the fault up to the stack's top, as
-/// the thread's own pthread says (`pthread_get_stackaddr_np` is the top, the stack grows down
-/// `pthread_get_stacksize_np` bytes from it). Both read the calling thread's `pthread_t`
-/// fields (the main thread's size from the stack's rlimit, `getrlimit`, a system call): no lock
-/// and no allocation, so they are safe in a handler although POSIX lists neither. The handler
-/// runs on the faulting thread (an alternate signal stack is the same thread), so
-/// `pthread_self` is it. `None` when `sp` is not inside the stack (an overflow into the guard).
+/// Restrict the candidate range to this thread's stack above the interrupted sp.
+/// An overflow into the guard or a switched stack supplies no such range.
 #[cfg(target_os = "macos")]
 fn stack_bounds(sp: u64) -> Option<(u64, u64)> {
-    let me = blaze_sys::posix::thread::pthread_self();
-    // SAFETY: `me` is the calling thread, live for both reads of its stack bounds.
-    let (top, size) = unsafe {
-        (blaze_sys::posix::thread::pthread_get_stackaddr_np(me) as u64, blaze_sys::posix::thread::pthread_get_stacksize_np(me) as u64)
-    };
-    let bottom = top.checked_sub(size)?;
-    (sp >= bottom && sp < top).then_some((sp, top))
+    let (bottom, top) = exact_thread_stack_bounds()?;
+    let sp = usize::try_from(sp).ok()?;
+    (bottom <= sp && sp < top).then_some((crate::wide(sp), crate::wide(top)))
 }
 
 /// Linux: the range a handler may name without reading `/proc/self/maps` (not readable in a
@@ -716,29 +814,11 @@ fn stack_bounds(_sp: u64) -> Option<(u64, u64)> {
 #[cfg(target_os = "linux")]
 const LINUX_STACK_REACH: u64 = 64 << 20;
 
-/// One word of the stack at `at`, already inside [`stack_bounds`] and 8-byte aligned.
-/// macOS's bounds are the thread's mapped stack above its `sp`, so it is read in
-/// place.
-#[cfg(target_os = "macos")]
+/// An in-range frame pointer may still name a hole, uninitialized stack
+/// storage or a live mutable object. Let the kernel copy a complete word.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_stack_word(at: u64) -> Option<u64> {
-    // SAFETY: `walk_frames` reads only inside `stack_bounds`: from the faulting `sp` to the
-    // thread's stack top, every page of which is mapped readable (the stack grows down to
-    // `sp`, and pages above `sp` were touched by the frames there). The address is 8-byte
-    // aligned (either word of a frame record). A volatile read: the word may be
-    // changed by nothing while this thread runs the handler, but it is not this program's
-    // object.
-    Some(unsafe { ptr::read_volatile(at as *const u64) })
-}
-
-/// One word read by `process_vm_readv` of this very process: an unmapped word is EFAULT, never
-/// a fault in the handler (`process_vm_readv` is a system call, async-signal-safe).
-#[cfg(target_os = "linux")]
-fn read_stack_word(at: u64) -> Option<u64> {
-    use blaze_sys::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
-    let mut word = [0; 8];
-    let remote = RemoteSlice { base: at as usize, len: word.len() };
-    let n = process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut word)], &[remote]);
-    (n == Ok(8)).then_some(u64::from_ne_bytes(word))
+    crate::sample::read_word::<8>(at).map(u64::from_ne_bytes)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -763,68 +843,109 @@ pub fn code_window(struck: Struck, rows: &[Row]) -> Option<(u64, usize)> {
     if fetch {
         return None;
     }
-    let half = (AROUND / 2) as u64;
+    let half = crate::wide(AROUND / 2);
     let start = pc.saturating_sub(half).max(row.at).max(page);
-    let end = pc.saturating_add(half).min(row.at + row.len).min(page + SMALLEST_PAGE);
-    Some((start, end.saturating_sub(start) as usize))
+    // Measure the suffix by subtraction. Neither a page nor a row ending at 2^64
+    // has a representable exclusive end.
+    let suffix = half.min(row.len - (pc - row.at)).min(SMALLEST_PAGE - (pc - page));
+    Some((start, usize::try_from(pc - start + suffix).ok()?))
 }
 
-/// The code bytes around the pc ([`code_window`]), copied onto the handler's stack.
+/// A published row describes addresses, not a lease on a mapping. A placement can
+/// outlive its code, and a fault can race a remap. Ask the kernel for exactly the
+/// clipped bytes. A failed read makes the optional code snapshot unavailable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn code_around(struck: Struck, rows: &[Row]) -> Option<Around> {
     let (start, len) = code_window(struck, rows)?;
     let mut bytes = [0u8; AROUND];
-    let len = len.min(AROUND);
-    // SAFETY: the window is inside a published code row (its bytes are mapped for the run's
-    // life: the table's rows are never unmapped while the program runs, as `on_signal`'s read
-    // of them assumes) and inside the page of the pc, which the core just fetched an
-    // instruction from (a fetch fault is excluded by `code_window`), so every byte is mapped
-    // and readable (run-mode code is mapped readable and executable, never execute-only). A
-    // byte copy into a stack buffer is async-signal-safe.
-    unsafe { ptr::copy_nonoverlapping(start as *const u8, bytes.as_mut_ptr(), len) };
-    Some(Around { start, len: len as u8, bytes })
+    if len == AROUND {
+        bytes = crate::sample::read_word::<AROUND>(start)?;
+    } else {
+        for (i, byte) in bytes.get_mut(..len)?.iter_mut().enumerate() {
+            let [value] = crate::sample::read_word::<1>(start.checked_add(crate::wide(i))?)?;
+            *byte = value;
+        }
+    }
+    Some(Around { start, len: u8::try_from(len).ok()?, bytes })
 }
 
-/// The interrupted thread's general registers (`None` where run mode does not read them).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn code_around(_struck: Struck, _rows: &[Row]) -> Option<Around> {
+    None
+}
+
+/// Copy the interrupted registers and the data-abort write bit when available.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
-    // SAFETY: the caller's contract; `uc_mcontext` points at the state the kernel saved.
-    let ss = unsafe { &(*(*ctx.cast::<os::ucontext_t>()).uc_mcontext).__ss };
-    let mut x = [0u64; 31];
-    x[..29].copy_from_slice(&ss.__x);
-    x[29] = ss.__fp;
-    x[30] = ss.__lr;
-    Some(Regs::Arm64(Arm64 { x, sp: ss.__sp, pc: ss.__pc, pstate: u64::from(ss.__cpsr) }))
+// SAFETY: ctx must be a live Darwin SA_SIGINFO context for this thread.
+unsafe fn thread_state(ctx: *mut c_void) -> (Option<Regs>, Option<bool>) {
+    let uc = ctx.cast::<os::ucontext_t>();
+    if uc.is_null() || !uc.is_aligned() {
+        return (None, None);
+    }
+    // SAFETY: Darwin supplies these fields in the signal frame. Do not borrow the
+    // entire machine context, which also includes the unused NEON state.
+    let (mc, size) = unsafe { ((*uc).uc_mcontext, (*uc).uc_mcsize) };
+    if mc.is_null() || !mc.is_aligned() || size < core::mem::offset_of!(os::__darwin_mcontext64, __ns) {
+        return (None, None);
+    }
+    // SAFETY: the kernel's exception and general state fit in the checked aligned
+    // prefix. Read only saved fields, leaving __ss.__pad untouched.
+    let (state, esr) = unsafe {
+        let ss = ptr::addr_of!((*mc).__ss);
+        let mut x = [0u64; 31];
+        x[..29].copy_from_slice(&(*ss).__x);
+        x[29] = (*ss).__fp;
+        x[30] = (*ss).__lr;
+        let arm = Arm64 { x, sp: (*ss).__sp, pc: (*ss).__pc, pstate: u64::from((*ss).__cpsr) };
+        (Regs::Arm64(arm), (*mc).__es.__esr)
+    };
+    // ESR_EL1.EC 0x24/0x25 denotes a data abort. Bit 6 is WnR.
+    let write = matches!(esr >> 26, 0x24 | 0x25).then_some(esr & (1 << 6) != 0);
+    (Some(state), write)
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
-    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
-    let mc = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext };
-    Some(Regs::Arm64(Arm64 { x: mc.regs, sp: mc.sp, pc: mc.pc, pstate: mc.pstate }))
+// SAFETY: ctx must be a live Linux AArch64 SA_SIGINFO context for this thread.
+unsafe fn thread_state(ctx: *mut c_void) -> (Option<Regs>, Option<bool>) {
+    let uc = ctx.cast::<os::ucontext_t>();
+    if uc.is_null() || !uc.is_aligned() {
+        return (None, None);
+    }
+    // SAFETY: the kernel initializes these fields inline. Read only the general
+    // registers, leaving the reserved extension records and padding untouched.
+    let state = unsafe {
+        let mc = ptr::addr_of!((*uc).uc_mcontext);
+        Arm64 { x: (*mc).regs, sp: (*mc).sp, pc: (*mc).pc, pstate: (*mc).pstate }
+    };
+    (Some(Regs::Arm64(state)), None)
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-// SAFETY: the caller must supply the live Linux ucontext from this SA_SIGINFO delivery.
-unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
+// SAFETY: ctx must be a live Linux x86-64 SA_SIGINFO context for this thread.
+unsafe fn thread_state(ctx: *mut c_void) -> (Option<Regs>, Option<bool>) {
+    let uc = ctx.cast::<os::ucontext_t>();
+    if uc.is_null() || !uc.is_aligned() {
+        return (None, None);
+    }
     // SAFETY: the kernel saved the register array inline and it remains live during the handler.
-    let gregs = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext.gregs };
+    let gregs = unsafe { &(*uc).uc_mcontext.gregs };
     let greg = |idx: c_int| gregs.get(usize::try_from(idx).ok()?).copied().map(i64::cast_unsigned);
     let mut gpr = [0u64; 16];
     for (word, idx) in gpr.iter_mut().zip(os::GREGS_BY_ENCODING) {
-        *word = greg(idx)?;
+        let Some(value) = greg(idx) else { return (None, None) };
+        *word = value;
     }
-    Some(Regs::X86_64(blaze_launch::wire::fault::X86_64 {
-        gpr,
-        rip: greg(os::REG_RIP)?,
-        rflags: greg(os::REG_EFL)?,
-    }))
+    let (Some(rip), Some(rflags)) = (greg(os::REG_RIP), greg(os::REG_EFL)) else { return (None, None) };
+    (Some(Regs::X86_64(blaze_launch::wire::fault::X86_64 { gpr, rip, rflags })), None)
 }
 
-#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
+#[cfg(not(any(
+    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")),
+    all(target_arch = "x86_64", target_os = "linux")
+)))]
 // SAFETY: matches the signal handler interface without dereferencing the unsupported context.
-unsafe fn thread_state(_ctx: *mut c_void) -> Option<Regs> {
-    // Run mode is arm64 and x86-64 Linux only (`run_mode::run` refuses any other before code).
-    None
+unsafe fn thread_state(_ctx: *mut c_void) -> (Option<Regs>, Option<bool>) {
+    (None, None)
 }
 
 /// The latest row holding `at` (rows never overlap; the latest is the one placed last).
@@ -845,40 +966,38 @@ fn spot(at: u64, rows: &[Row]) -> Option<Spot> {
 
 /// `fault`'s frame (id 0) onto `out`, which must hold [`FRAME_ROOM`] bytes already reserved so
 /// the encoder never asks the allocator again.
-pub fn fault_frame<A: core::alloc::Allocator>(fault: &Fault, out: &mut std::vec::Vec<u8, A>) -> Result<(), &'static str> {
-    Up::Fault { fault: *fault }.encode(0, out).map_err(|_| "the fault's frame is longer than a frame carries")?;
-    match out.len() <= FRAME_ROOM {
-        true => Ok(()),
-        false => Err("the fault's frame outgrew its room in the handler's scratch"),
+pub fn fault_frame(fault: &Fault, out: &mut impl blaze_launch::sink::Bytes) -> Result<(), WireError> {
+    let start = out.as_mut_slice().len();
+    Up::Fault { fault: *fault }.encode(0, out)?;
+    if out.as_mut_slice().len() > FRAME_ROOM {
+        out.truncate(start);
+        return Err(WireError::Range { at: start, what: "the fault's frame outgrew its room in the handler's scratch" });
     }
+    Ok(())
 }
 
 /// Writes the fault frame for `struck` on the parent's socket, async-signal-safely: encoded in
-/// the off-stack [`Scratch`] inside [`ROWS`] under [`CHANNEL_HELD`], each wait bounded. `Err`
+/// the off-stack [`Scratch`] inside [`ROWS`] under [`CHANNEL_OWNER`], each wait bounded. `Err`
 /// says why it was not.
 #[inline(never)]
 fn tell_parent_struck(struck: Struck, state: Option<Regs>, placed: &[Row]) -> Result<(), &'static str> {
     let Some(signal) = signal_of(struck.sig) else {
         return Err("a signal the parent's report does not carry");
     };
-    let fd = CHANNEL.load(Ordering::Acquire);
-    if fd < 0 {
-        return Err("no socket named");
-    }
     let rows = ROWS.load(Ordering::Acquire);
     if rows.is_null() {
         return Err("no off-stack scratch mapped");
     }
-    if !take_channel() {
-        return Err("the socket stayed held past 2 s");
+    let _held = take_channel().map_err(|(reason, _)| reason)?;
+    let fd = CHANNEL.load(Ordering::Acquire);
+    if fd < 0 {
+        return Err("no socket named");
     }
     // SAFETY: `rows` points to `TABLE_BYTES` mapped and initialized by `install` (never
-    // unmapped), `SCRATCH_OFFSET` is aligned for `Scratch`, and `CHANNEL_HELD` (acquired by
-    // `take_channel` above) serializes exclusive access until released below.
+    // unmapped), `SCRATCH_OFFSET` is aligned for `Scratch`, and `CHANNEL_OWNER` (acquired by
+    // `take_channel` above) serializes exclusive access until the guard drops.
     let scratch = unsafe { &mut *rows.cast::<u8>().add(SCRATCH_OFFSET).cast::<Scratch>() };
-    let wrote = tell_parent_in_scratch(Fd::new(fd), scratch, signal, struck, state, placed).map_err(TellError::reason);
-    CHANNEL_HELD.store(false, Ordering::Release);
-    wrote
+    tell_parent_in_scratch(Fd::new(fd), scratch, signal, struck, state, placed).map_err(TellError::reason)
 }
 
 /// Fills `scratch.up` in place, encodes it into `scratch.room` (off the signal stack, without
@@ -907,15 +1026,17 @@ fn tell_parent_in_scratch(
         }
     }
     scratch.room.reset();
-    let mut frame: std::vec::Vec<u8, &blaze_own::Inline<FRAME_ROOM>> = match std::vec::Vec::try_with_capacity_in(FRAME_ROOM, &scratch.room) {
-        Ok(frame) => frame,
+    let storage = blaze_own::Erased::new(&scratch.room);
+    let alloc = storage.handle();
+    let mut frame = match with alloc = alloc { blaze_own::cap::Vec::<u8>::try_with_capacity(FRAME_ROOM) } {
+        Ok(frame) => crate::guarded::guard(frame, alloc),
         Err(_) => return Err(TellError::NoRoom),
     };
-    scratch.up.encode(0, &mut frame).map_err(|_| TellError::FrameTooLong)?;
-    if frame.len() > FRAME_ROOM {
+    scratch.up.encode(0, &mut (&mut frame.get_mut().0, alloc)).map_err(|_| TellError::FrameTooLong)?;
+    if frame.as_slice().len() > FRAME_ROOM {
         return Err(TellError::RoomOverflow);
     }
-    let mut bytes: &[u8] = &frame;
+    let mut bytes = frame.as_slice();
     let mut tries = 0u32;
     loop {
         if bytes.is_empty() {
@@ -925,78 +1046,67 @@ fn tell_parent_in_scratch(
         if tries > 64 {
             return Err(TellError::WriteStalled);
         }
-        match io::write(fd, bytes) {
-            Ok(n) if n > 0 => bytes = &bytes[n..],
+        // Keep the whole report within the shutdown wait even on a blocking socket.
+        match send(fd, bytes, MsgFlags::DONT_WAIT | MsgFlags::NO_SIGNAL) {
+            Ok(n) if n > 0 => bytes = bytes.get(n..).ok_or(TellError::WriteRefused)?,
             Err(Errno::Again) => {
                 let mut poll = [io::PollFd::new(fd, io::PollEvents::OUT)];
-                let _ = io::poll(&mut poll, Some(Timespec { sec: 0, nsec: 100_000_000 }));
+                match io::poll(&mut poll, Some(Timespec { sec: 0, nsec: 10_000_000 })) {
+                    Ok(_) | Err(Errno::Intr) => {}
+                    Err(_) => return Err(TellError::WriteRefused),
+                }
             }
             Err(Errno::Intr) => continue,
-            _ => return Err(TellError::WriteRefused),
+            Ok(_) | Err(_) => return Err(TellError::WriteRefused),
         }
     }
 }
 
 /// Hands the signal to the action before ours, or puts the default back: a fault then repeats
 /// under it and the process ends by the signal.
-fn hand_on(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
-    let Some(i) = SIGNALS.iter().position(|&s| s == sig) else { return };
-    let handler = PREVIOUS[i].load(Ordering::Relaxed);
-    let flags = PREVIOUS_FLAGS[i].load(Ordering::Relaxed) as c_int;
-    if handler != os::SIG_DFL && handler != os::SIG_IGN {
+// SAFETY: pass the original siginfo and writable context, valid for the entire chained call.
+unsafe fn hand_on(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void, from_fault: bool) {
+    let Some(((_, previous), flags)) = SIGNALS.iter().zip(&PREVIOUS).zip(&PREVIOUS_FLAGS)
+        .find(|&((&s, _), _)| s == sig) else { return };
+    let handler = previous.load(Ordering::Acquire);
+    let flags = flags.load(Ordering::Relaxed);
+    if handler == os::SIG_IGN && !from_fault {
+        return;
+    }
+    if handler != os::SIG_DFL && handler != os::SIG_IGN
+        && (flags & os::SA_RESETHAND == 0
+            || previous.compare_exchange(handler, os::SIG_DFL, Ordering::AcqRel, Ordering::Acquire).is_ok())
+    {
+        // sigaction returns an exposed function address. Both sentinel values
+        // are excluded and the acquire load pairs it with the installed ABI.
+        let entry = ptr::with_exposed_provenance::<()>(handler);
         if flags & os::SA_SIGINFO != 0 {
             // SAFETY: the previous action was installed with SA_SIGINFO, so its word is a
-            // three-argument handler; it gets this delivery's own `info` and `ctx`. Its mask is
-            // not applied around the call (the signal itself is blocked while this runs).
-            let previous = unsafe { core::mem::transmute::<usize, extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void)>(handler) };
-            previous(sig, info, ctx);
+            // three-argument handler; it gets this delivery's own `info` and `ctx`.
+            unsafe {
+                let previous = core::mem::transmute::<*const (), unsafe extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void)>(entry);
+                previous(sig, info, ctx);
+            }
         } else {
-            // SAFETY: installed without SA_SIGINFO: a one-argument handler.
-            let previous = unsafe { core::mem::transmute::<usize, extern "C" fn(c_int)>(handler) };
-            previous(sig);
+            // SAFETY: installed without SA_SIGINFO, this live handler accepts the signal alone.
+            unsafe {
+                let previous = core::mem::transmute::<*const (), unsafe extern "C" fn(c_int)>(entry);
+                previous(sig);
+            }
         }
         return;
     }
     // SAFETY: installs SIG_DFL, with no handler pointer or alternate-stack requirement.
-    let _ = unsafe { os::set_action(sig, &os::sigaction::DEFAULT) };
+    if unsafe { os::set_action(sig, &os::sigaction::DEFAULT) }.is_err() {
+        os::exit_now(128 + sig);
+    }
+    // A sent signal and a trap such as x86 INT3 (saved pc after the instruction)
+    // need not repeat. Queue delivery under SIG_DFL before returning to the guest.
+    if (!from_fault || sig == os::SIGTRAP) && os::raise_signal(sig).is_err() {
+        os::exit_now(128 + sig);
+    }
 }
 
-/// The interrupted pc, and whether the fault was a write (macOS: the exception syndrome's WnR
-/// bit for a data abort; `None` where it is not read).
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
-    // SAFETY: the caller's contract; `uc_mcontext` points at the state the kernel saved.
-    let mc = unsafe { &*(*ctx.cast::<os::ucontext_t>()).uc_mcontext };
-    let esr = mc.__es.__esr;
-    // ESR_EL1.EC (bits 26..32): 0x24/0x25 a data abort; then bit 6, WnR, is a write.
-    let ec = esr >> 26;
-    let write = matches!(ec, 0x24 | 0x25).then_some(esr & (1 << 6) != 0);
-    (Some(mc.__ss.__pc), write)
-}
-
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
-    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
-    let mc = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext };
-    (Some(mc.pc), None)
-}
-
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
-    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
-    let mc = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext };
-    let rip = usize::try_from(os::REG_RIP)
-        .ok()
-        .and_then(|idx| mc.gregs.get(idx).copied())
-        .map(i64::cast_unsigned);
-    (rip, None)
-}
-
-#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
-unsafe fn regs(_ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
-    // Run mode is arm64 and x86-64 Linux only (`run_mode::run` refuses any other before code).
-    (None, None)
-}
 
 /// One delivery: the signal, the interrupted pc (`None` where it is not read), the faulting
 /// address (`si_addr`), and whether the access was a write (`None` where it is not known).
@@ -1066,7 +1176,7 @@ pub fn report_with_regs(line: &mut Line, struck: Struck, state: Option<Regs>, ro
     describe(line, address, rows, regions);
     if dropped > 0 {
         line.put(b" (the placement table was full: ");
-        line.dec(dropped as u64);
+        line.dec(crate::wide(dropped));
         line.put(b" placements not kept)");
     }
     line.put(b"\n");
@@ -1091,17 +1201,21 @@ pub fn describe(line: &mut Line, at: u64, rows: &[Row], regions: &Regions) {
         line.put(b")");
         return;
     }
-    for (i, name) in REGION_NAMES.iter().enumerate() {
-        if regions.edges[i] <= at && at < regions.edges[i + 1] {
+    for (name, (&lo, &hi)) in REGION_NAMES.iter().zip(regions.edges.iter().zip(regions.edges.iter().skip(1))) {
+        if lo <= at && at < hi {
             line.put(b"in ");
             line.put(name.as_bytes());
             line.put(b" (+");
-            line.hex(at - regions.edges[i]);
+            line.hex(at - lo);
             line.put(b")");
             return;
         }
     }
-    line.put(b"outside the run's reservation");
+    if regions.edges == [0; REGION_NAMES.len() + 1] {
+        line.put(b"unknown (reservation unavailable)");
+    } else {
+        line.put(b"outside the run's reservation");
+    }
 }
 
 fn signal_name(sig: c_int) -> &'static [u8] {
@@ -1128,7 +1242,7 @@ impl Line {
     }
 
     pub fn text(&self) -> &[u8] {
-        &self.bytes[..self.at]
+        self.bytes.get(..self.at).unwrap_or(&self.bytes)
     }
 
     fn put(&mut self, text: &[u8]) {
@@ -1144,10 +1258,11 @@ impl Line {
         self.put(b"0x");
         let mut started = false;
         for shift in (0..u64::BITS).step_by(4).rev() {
-            let digit = ((value >> shift) & 0xf) as usize;
+            let [low, ..] = (value >> shift).to_le_bytes();
+            let digit = low & 0xf;
             if digit != 0 || started || shift == 0 {
                 started = true;
-                self.put(&[blaze_hex::digit(digit as u8)]);
+                self.put(&[blaze_hex::digit(digit)]);
             }
         }
     }
@@ -1155,23 +1270,23 @@ impl Line {
     fn dec(&mut self, mut value: u64) {
         let mut digits = [0u8; 20];
         let mut n = 0;
-        loop {
-            digits[n] = b'0' + (value % 10) as u8;
+        for digit in &mut digits {
+            let [remainder, ..] = (value % 10).to_le_bytes();
+            *digit = b'0' + remainder;
             n += 1;
             value /= 10;
             if value == 0 {
                 break;
             }
         }
-        while n > 0 {
-            n -= 1;
-            self.put(&[digits[n]]);
+        for &digit in digits.iter().take(n).rev() {
+            self.put(&[digit]);
         }
     }
 
     /// The first eight bytes of `id` in hex, then `..`.
     fn short(&mut self, id: &[u8; 32]) {
-        for &byte in &id[..8] {
+        for &byte in id.iter().take(8) {
             self.put(&blaze_hex::byte(byte));
         }
         self.put(b"..");
@@ -1186,6 +1301,7 @@ impl Default for Line {
 
 #[cfg(test)]
 mod tests {
+    use super::super::note;
     use super::*;
 
     const BASE: u64 = 0x70_0000_0000;
@@ -1193,15 +1309,97 @@ mod tests {
     fn regions() -> Regions {
         let mut edges = [0u64; REGION_NAMES.len() + 1];
         for (i, edge) in edges.iter_mut().enumerate() {
-            *edge = BASE + 0x1000 * i as u64;
+            *edge = BASE + 0x1000 * crate::wide(i);
         }
         Regions { edges }
     }
 
-    fn said(sig: c_int, pc: Option<u64>, address: u64, write: Option<bool>, rows: &[Row]) -> std::string::String {
+    /// Isolate process-wide signal dispositions and the socket from other test threads.
+    #[test]
+    fn repeated_install_keeps_rows_and_chains_once() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::{net::UnixStream, process::ExitStatusExt};
+
+        const CHILD: &str = "BLAZE_FAULT_REINSTALL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["run_mode::fault_report::unix_signal::tests::repeated_install_keeps_rows_and_chains_once", "--exact"])
+                .env(CHILD, "1")
+                .output()
+                .expect("start crash-report child");
+            assert_eq!(child.status.signal(), Some(os::SIGTRAP), "{child:?}");
+            return;
+        }
+        static SEEN: AtomicI32 = AtomicI32::new(0);
+        extern "C" fn returning_handler(_: c_int) {
+            SEEN.store(crate::signals::errno(), Ordering::Release);
+            crate::signals::set_errno(777);
+        }
+        let mut action = os::sigaction::DEFAULT;
+        let handler: extern "C" fn(c_int) = returning_handler;
+        // SAFETY: handler is a thin C function pointer.
+        action.sa_sigaction = unsafe { crate::fn_raw_ptr(handler) }.expose_provenance();
+        action.sa_flags = os::SA_RESETHAND;
+        // SAFETY: the child owns these dispositions, and the handler accesses TLS and atomics only.
+        unsafe {
+            os::set_action(os::SIGILL, &action).expect("chain");
+            os::set_action(os::SIGTRAP, &os::sigaction::DEFAULT).expect("default");
+            install(regions()).expect("first install");
+        }
+        let rows = ROWS.load(Ordering::Acquire);
+        let row = Row::new(Kind::Relro, BASE, 8, blaze_code::record::Symbol([1; 32]), RecordId([2; 32]));
+        note(row);
+        // SAFETY: the same child, before any guest code runs.
+        unsafe { install(regions()) }.expect("second install");
+        assert_eq!(ROWS.load(Ordering::Acquire), rows);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    for _ in 0..64 {
+                        note(row);
+                    }
+                });
+            }
+        });
+        assert_eq!(COUNT.load(Ordering::Acquire), 257);
+        // SAFETY: COUNT published the immutable prefix, and the mapping lives for the process.
+        assert!(unsafe { core::slice::from_raw_parts(rows, 257) }.iter().all(|r| *r == row));
+        let (socket, peer) = UnixStream::pair().expect("socket pair");
+        let owner = scoped_channel(socket.as_raw_fd()).expect("register");
+        assert!(scoped_channel(peer.as_raw_fd()).is_err());
+        let struck = Struck { sig: os::SIGILL, pc: None, address: 0, write: None };
+        let writer = hold_channel().expect("control thread owns the socket");
+        assert_eq!(tell_parent_struck(struck, None, &[]), Err("this thread already holds the parent socket"));
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                tell_parent_struck(struck, None, &[]).expect("report after transient contention");
+            });
+            ready.wait();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(writer);
+        });
+        drop(peer);
+        assert_eq!(tell_parent_struck(struck, None, &[]), Err(TellError::WriteRefused.reason()));
+        drop(owner);
+        assert_eq!(tell_parent_struck(struck, None, &[]), Err("no socket named"));
+        crate::signals::set_errno(123);
+        let raised = os::raise_signal(os::SIGILL);
+        let restored = crate::signals::errno();
+        raised.expect("raise SIGILL");
+        assert_eq!(SEEN.load(Ordering::Acquire), 123);
+        assert_eq!(restored, 123);
+        let ill = SIGNALS.iter().position(|&sig| sig == os::SIGILL).expect("SIGILL slot");
+        assert_eq!(PREVIOUS[ill].load(Ordering::Acquire), os::SIG_DFL);
+        os::raise_signal(os::SIGTRAP).expect("raise SIGTRAP");
+        panic!("the default trap disposition must terminate the child");
+    }
+
+    fn said(sig: c_int, pc: Option<u64>, address: u64, write: Option<bool>, rows: &[Row]) -> Line {
         let mut line = Line::new();
         report(&mut line, Struck { sig, pc, address, write }, rows, &regions(), 0);
-        std::string::String::from_utf8(line.text().to_vec()).expect("the line is text")
+        line
     }
 
     /// The coordinator's stop of 11:40 on 2026-11-17, in its shape: a SIGBUS whose pc is inside
@@ -1214,14 +1412,17 @@ mod tests {
         let f = Row::new(Kind::Code, area + 0x100, 0x80, blaze_code::record::Symbol([0xf1; 32]), RecordId([0xc1; 32]));
         let s = Row::new(Kind::ReadOnlyDatum, area + 0x40, 0x10, blaze_code::record::Symbol([0x51; 32]), RecordId([0x77; 32]));
         let line = said(os::SIGBUS, Some(area + 0x140), area + 0x48, Some(true), &[s, f]);
+        let line = core::str::from_utf8(line.text()).expect("SIGBUS report");
         assert_eq!(
             line,
             "blaze run: the program was killed by SIGBUS: pc 0x7000006140 is +0x40 in the code of function f1f1f1f1f1f1f1f1.. (record c1c1c1c1c1c1c1c1..); it wrote 0x7000006048, which is +0x8 in the read-only datum of static 5151515151515151.. (record 7777777777777777..)\n"
         );
         let stub = said(os::SIGSEGV, Some(area + 0x200), BASE + 0x3008, None, &[s, f]);
+        let stub = core::str::from_utf8(stub.text()).expect("SIGSEGV report");
         assert!(stub.contains("pc 0x7000006200 is in the code area, in no placed record (+0x200)"), "{stub}");
         assert!(stub.contains("the address 0x7000003008, which is in the statics' words (+0x8)"), "{stub}");
         let outside = said(os::SIGILL, None, BASE + 0x9000, Some(false), &[]);
+        let outside = core::str::from_utf8(outside.text()).expect("SIGILL report");
         assert!(outside.contains("SIGILL: pc unknown; it read 0x7000009000, which is outside the run's reservation"), "{outside}");
         let mut x = [0u64; 31];
         x[0] = 0x11;
@@ -1229,7 +1430,7 @@ mod tests {
         let low_regs = Regs::Arm64(blaze_launch::wire::fault::Arm64 { x, sp: 0x1_6fd0_0000, pc: 0x0, pstate: 0 });
         let mut low_line = Line::new();
         report_with_regs(&mut low_line, Struck { sig: os::SIGSEGV, pc: Some(0x0), address: 0x0, write: None }, Some(low_regs), &[], &regions(), 0);
-        let low_text = std::string::String::from_utf8(low_line.text().to_vec()).expect("valid utf8");
+        let low_text = core::str::from_utf8(low_line.text()).expect("valid utf8");
         assert!(low_text.contains("(x0=0x11 lr=0x7000006120 sp=0x16fd00000 si_addr=0x0)"), "{low_text}");
         std::println!("{}", line.trim_end());
     }
@@ -1242,31 +1443,33 @@ mod tests {
     /// usage well below 16 KiB.
     #[test]
     fn tell_parent_fits_a_16kib_signal_stack() {
+        use core::sync::atomic::AtomicBool;
         use blaze_launch::wire::split;
-        use blaze_sys::posix::net::{AF_UNIX, SOCK_STREAM, socketpair};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
 
         static TEST_FD: AtomicI32 = AtomicI32::new(-1);
         static TEST_SCRATCH: AtomicPtr<Scratch> = AtomicPtr::new(ptr::null_mut());
         static TEST_OK: AtomicBool = AtomicBool::new(false);
 
-        extern "C" fn on_usr1(_sig: c_int, info: *mut SignalInfo, ctx: *mut c_void) {
-            // SAFETY: the kernel hands an SA_SIGINFO handler a live `siginfo_t` and `ucontext_t`.
-            let (address, (pc, write)) = unsafe { ((*info).si_addr() as u64, regs(ctx)) };
-            // SAFETY: the same live `ucontext_t`.
-            let state = unsafe { thread_state(ctx) };
+        // SAFETY: called by SA_SIGINFO with the live SIGUSR1 delivery context.
+        unsafe extern "C" fn on_usr1(_sig: c_int, _info: *mut SignalInfo, ctx: *mut c_void) {
+            let saved = crate::signals::errno();
+            // SAFETY: the kernel supplies the live ucontext. SIGUSR1 has no fault address.
+            let (state, write) = unsafe { thread_state(ctx) };
+            let scratch = TEST_SCRATCH.swap(ptr::null_mut(), Ordering::AcqRel);
             let fd = TEST_FD.load(Ordering::Acquire);
-            let scratch = TEST_SCRATCH.load(Ordering::Acquire);
             if fd >= 0 && !scratch.is_null() {
-                let struck = Struck { sig: os::SIGTRAP, pc, address, write };
-                // SAFETY: `scratch` is uniquely owned by this test until the handler returns.
+                let struck = Struck { sig: os::SIGTRAP, pc: None, address: 0, write };
+                // SAFETY: only one delivery can take the initialized slot. The test must
+                // acquire TEST_OK before reclaiming either the slot or the socket.
                 let res = tell_parent_in_scratch(Fd::new(fd), unsafe { &mut *scratch }, Signal::Trap, struck, state, &[]);
                 TEST_OK.store(res.is_ok(), Ordering::Release);
             }
+            crate::signals::set_errno(saved);
         }
 
-        let pair = socketpair(AF_UNIX, SOCK_STREAM, 0);
-        assert!(pair.is_ok(), "socketpair failed: {pair:?}");
-        let Ok([parent_fd, child_fd]) = pair else { return };
+        let (parent, child) = UnixStream::pair().expect("socketpair");
 
         let scratch_bytes = core::mem::size_of::<Scratch>();
         // SAFETY: fresh private anonymous mapping for the test's off-stack scratch.
@@ -1279,7 +1482,9 @@ mod tests {
         // SAFETY: `scratch` points to `scratch_bytes` newly mapped writable bytes.
         unsafe { init_scratch(scratch) };
 
-        let alt_size = os::SIGSTKSZ;
+        // Linux x86-64 advertises only 8 KiB. Exercise at least the 16 KiB
+        // budget being measured, without shrinking Darwin's alternate stack.
+        let alt_size = os::SIGSTKSZ.max(16 * 1024);
         // SAFETY: fresh private anonymous mapping for the test's alternate signal stack.
         let mapped_alt = unsafe {
             io::mmap(None, alt_size, io::Prot::READ | io::Prot::WRITE, io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS, None, 0)
@@ -1293,10 +1498,6 @@ mod tests {
         assert!(prev_stack_res.is_ok(), "alt_stack failed: {prev_stack_res:?}");
         let Ok(prev_stack) = prev_stack_res else { return };
 
-        let prev_action_res = os::get_action(os::SIGUSR1);
-        assert!(prev_action_res.is_ok(), "get_action(SIGUSR1) failed: {prev_action_res:?}");
-        let Ok(prev_action) = prev_action_res else { return };
-
         let mut new_stack = os::stack_t::DISABLED;
         new_stack.ss_sp = alt_raw.as_ptr().cast::<c_void>();
         new_stack.ss_size = alt_size;
@@ -1306,41 +1507,60 @@ mod tests {
         assert!(set_stack_ok, "set_alt_stack failed");
 
         TEST_OK.store(false, Ordering::Release);
-        TEST_FD.store(child_fd.raw(), Ordering::Release);
+        TEST_FD.store(child.as_raw_fd(), Ordering::Release);
         TEST_SCRATCH.store(scratch, Ordering::Release);
 
         let mut act = os::sigaction::DEFAULT;
-        act.sa_sigaction = on_usr1 as extern "C" fn(c_int, *mut SignalInfo, *mut c_void) as sighandler_t;
+        let handler: unsafe extern "C" fn(c_int, *mut SignalInfo, *mut c_void) = on_usr1;
+        // SAFETY: handler is a thin C function pointer.
+        act.sa_sigaction = unsafe { crate::fn_raw_ptr(handler) }.expose_provenance();
         act.sa_flags = os::SA_SIGINFO | os::SA_ONSTACK;
         // SAFETY: `on_usr1` is async-signal-safe and a function of this binary.
-        let set_act_ok = unsafe { os::set_action(os::SIGUSR1, &act) }.is_ok();
-        assert!(set_act_ok, "set_action(SIGUSR1) failed");
-
-        let raise_res = os::raise_signal(os::SIGUSR1);
-        assert!(raise_res.is_ok(), "raise_signal(SIGUSR1) failed: {raise_res:?}");
-
-        // SAFETY: restoring the thread's prior signal action and alternate stack.
-        let _ = unsafe { os::set_action(os::SIGUSR1, &prev_action) };
-        // SAFETY: restoring the thread's prior alternate stack before unmapping `alt_raw`.
-        let _ = unsafe { os::set_alt_stack(&prev_stack) };
+        let installed = unsafe { os::set_action(os::SIGUSR1, &act) };
+        let delivery = installed.and_then(|prev_action| {
+            let raised = os::raise_signal(os::SIGUSR1);
+            // SAFETY: the previous process action and its handler remain live throughout the test.
+            unsafe { os::set_action(os::SIGUSR1, &prev_action) }?;
+            raised
+        });
+        // SAFETY: the thread's original stack remains mapped. Require successful
+        // restoration before measuring or unmapping the temporary alternate stack.
+        unsafe { os::set_alt_stack(&prev_stack) }.expect("restore alternate stack");
         TEST_FD.store(-1, Ordering::Release);
         TEST_SCRATCH.store(ptr::null_mut(), Ordering::Release);
-
+        delivery.expect("install, raise and restore SIGUSR1");
         assert!(TEST_OK.load(Ordering::Acquire), "tell_parent_in_scratch failed inside SIGUSR1 handler");
 
         // Measure high-water usage of the alternate signal stack (stack grows downward).
-        // SAFETY: `alt_raw` maps `alt_size` readable bytes and is no longer the active altstack.
-        let stack_bytes = unsafe { core::slice::from_raw_parts(alt_raw.as_ptr(), alt_size) };
-        let lowest_touched = stack_bytes.iter().position(|&b| b != 0xA5).unwrap_or(alt_size);
+        // Spilled values may contain uninitialized padding. Inspect a kernel
+        // snapshot instead of treating the used stack as an initialized byte slice.
+        assert_eq!(alt_size % 256, 0);
+        let mut lowest_touched = alt_size;
+        for off in (0..alt_size).step_by(256) {
+            let at = crate::wide(alt_raw.as_ptr().wrapping_add(off).addr());
+            let bytes = crate::sample::read_word::<256>(at).expect("read alternate stack");
+            if let Some(i) = bytes.iter().position(|&b| b != 0xA5) {
+                lowest_touched = off + i;
+                break;
+            }
+        }
         let used = alt_size - lowest_touched;
         assert!(used > 0, "signal handler did not execute on the alternate stack");
         assert!(used < 14 * 1024, "signal handler used {used} bytes of altstack (must fit in Linux AArch64's 16 KiB SIGSTKSZ)");
 
-        // Read and decode the wire frame from the parent end of the socket pair.
+        // A stream read can return only part of the frame. Mark the end of the
+        // handler's writes explicitly, even if a concurrent fork inherited the fd.
+        child.shutdown(std::net::Shutdown::Write).expect("finish fault frame");
         let mut buf = [0u8; FRAME_ROOM];
-        let read_res = io::read(parent_fd, &mut buf);
-        assert!(read_res.is_ok(), "read from parent socket failed: {read_res:?}");
-        let Ok(n) = read_res else { return };
+        let mut n = 0;
+        while n < buf.len() {
+            match io::read(Fd::new(parent.as_raw_fd()), &mut buf[n..]) {
+                Ok(0) => break,
+                Ok(count) => n += count,
+                Err(Errno::Intr) => continue,
+                Err(err) => panic!("read from parent socket failed: {err:?}"),
+            }
+        }
         assert!(n > 0, "parent socket received 0 bytes");
         let split_res = split(&buf[..n]);
         assert!(matches!(split_res, Ok(Some(_))), "received bytes did not form a complete frame: {split_res:?}");
@@ -1352,16 +1572,10 @@ mod tests {
             "unexpected decoded frame: {decoded:?}"
         );
 
-        // SAFETY: both descriptors are owned by this test and no longer referenced.
-        let _ = io::close(unsafe { io::OwnedFd::from_raw(parent_fd.raw()) });
-        // SAFETY: as above.
-        let _ = io::close(unsafe { io::OwnedFd::from_raw(child_fd.raw()) });
         // SAFETY: `alt_raw` is no longer installed as an altstack.
-        let _ = unsafe { io::munmap(alt_raw, alt_size) };
-        if let Some(nn) = core::ptr::NonNull::new(scratch.cast::<u8>()) {
-            // SAFETY: `scratch` is no longer referenced.
-            let _ = unsafe { io::munmap(nn, core::mem::size_of::<Scratch>()) };
-        }
+        unsafe { io::munmap(alt_raw, alt_size) }.expect("unmap alternate stack");
+        // SAFETY: TEST_OK confirms the sole handler relinquished the original mapping.
+        unsafe { io::munmap(scratch_raw, scratch_bytes) }.expect("unmap scratch");
     }
 }
 } // mod unix_signal

@@ -22,7 +22,7 @@
 //! with the encoding of bytes without writing it.
 //!
 //! Sixteen bytes encode at a time by a vector table lookup (`core::simd`'s `swizzle_dyn`,
-//! moved from blaze-text), the tail by the scalar table; the tests hold the two equal.
+//! moved from blaze-text), the tail by scalar arithmetic; the tests hold the two equal.
 
 #![no_std]
 #![feature(allocator_api, portable_simd, register_tool, custom_inner_attributes)]
@@ -33,9 +33,6 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
-
-#[cfg(test)]
-extern crate std;
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -51,44 +48,20 @@ pub const LOWER: &[u8; 16] = b"0123456789abcdef";
 /// The sixteen uppercase digits.
 pub const UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Not a digit, in [`EITHER`] and [`LOWER_ONLY`]: any value above 15 would do.
-const BAD: u8 = 0x10;
-
-/// The value of each byte as a digit of either case, or [`BAD`].
-const EITHER: [u8; 256] = nibbles(true);
-/// The value of each byte as a lowercase digit, or [`BAD`].
-const LOWER_ONLY: [u8; 256] = nibbles(false);
-
-const fn nibbles(upper: bool) -> [u8; 256] {
-    let mut table = [BAD; 256];
-    let mut at = 0;
-    while at < 10 {
-        table[b'0' as usize + at] = at as u8;
-        at += 1;
-    }
-    let mut at = 0;
-    while at < 6 {
-        table[b'a' as usize + at] = 10 + at as u8;
-        if upper {
-            table[b'A' as usize + at] = 10 + at as u8;
-        }
-        at += 1;
-    }
-    table
-}
-
 /// The lowercase digit of `nibble`'s low four bits.
 #[inline]
 #[must_use]
 pub const fn digit(nibble: u8) -> u8 {
-    LOWER[(nibble & 0x0f) as usize]
+    let n = nibble & 15;
+    if n < 10 { b'0' + n } else { b'a' + (n - 10) }
 }
 
 /// The uppercase digit of `nibble`'s low four bits.
 #[inline]
 #[must_use]
 pub const fn digit_upper(nibble: u8) -> u8 {
-    UPPER[(nibble & 0x0f) as usize]
+    let n = nibble & 15;
+    if n < 10 { b'0' + n } else { b'A' + (n - 10) }
 }
 
 /// `value`'s two lowercase digits, high nibble first.
@@ -109,9 +82,9 @@ pub const fn byte_upper(value: u8) -> [u8; 2] {
 #[inline]
 #[must_use]
 pub const fn nibble(byte: u8) -> Option<u8> {
-    match EITHER[byte as usize] {
-        BAD => None,
-        value => Some(value),
+    match byte {
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => nibble_lower(byte),
     }
 }
 
@@ -119,9 +92,10 @@ pub const fn nibble(byte: u8) -> Option<u8> {
 #[inline]
 #[must_use]
 pub const fn nibble_lower(byte: u8) -> Option<u8> {
-    match LOWER_ONLY[byte as usize] {
-        BAD => None,
-        value => Some(value),
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
     }
 }
 
@@ -181,48 +155,42 @@ type V16 = Simd<u8, 16>;
 
 /// Sixteen bytes as 32 lowercase digits, high nibble first, by a vector table lookup.
 #[inline(always)]
-fn encode16(bytes: &[u8; 16]) -> [u8; 32] {
+fn encode16(bytes: &[u8], out: &mut [u8]) {
     let table = V16::from_array(*LOWER);
-    let v = V16::from_array(*bytes);
+    // Only complete 16-byte chunks enter this path.
+    let v = V16::from_slice(bytes);
     let high = table.swizzle_dyn(v >> V16::splat(4));
     let low = table.swizzle_dyn(v & V16::splat(15));
     let (first, second) = high.interleave(low);
-    let mut out = [0u8; 32];
-    out[..16].copy_from_slice(first.as_array());
-    out[16..].copy_from_slice(second.as_array());
-    out
+    for (place, digits) in out.chunks_exact_mut(16).zip([first, second]) {
+        place.copy_from_slice(digits.as_array());
+    }
 }
 
-/// `bytes` into `out` (exactly twice as long) with `table`'s digits: sixteen at a time by
-/// [`encode16`] for the lowercase table, the rest a byte at a time.
+/// Each byte gets exactly two slots. Only the lowercase path uses the SIMD table.
 #[inline]
 fn encode_exact(bytes: &[u8], out: &mut [u8], upper: bool) {
-    let (blocks, rest) = bytes.as_chunks::<16>();
-    let (wide, tail) = out.split_at_mut(blocks.len() * 32);
-    match upper {
-        false => {
-            for (block, place) in blocks.iter().zip(wide.as_chunks_mut::<32>().0) {
-                *place = encode16(block);
-            }
+    let (bytes, out) = if upper {
+        (bytes, out)
+    } else {
+        let blocks = bytes.chunks_exact(16);
+        let rest = blocks.remainder();
+        let mut places = out.chunks_exact_mut(32);
+        for (block, place) in blocks.zip(places.by_ref()) {
+            encode16(block, place);
         }
-        true => {
-            for (block, place) in blocks.iter().zip(wide.as_chunks_mut::<32>().0) {
-                for (&b, pair) in block.iter().zip(place.as_chunks_mut::<2>().0) {
-                    *pair = byte_upper(b);
-                }
-            }
-        }
-    }
-    for (&b, pair) in rest.iter().zip(tail.as_chunks_mut::<2>().0) {
-        *pair = if upper { byte_upper(b) } else { byte(b) };
+        (rest, places.into_remainder())
+    };
+    for (&b, pair) in bytes.iter().zip(out.chunks_exact_mut(2)) {
+        pair.copy_from_slice(&if upper { byte_upper(b) } else { byte(b) });
     }
 }
 
 /// The scalar twin of the vector path, for the tests' oracle.
 #[cfg(test)]
 fn encode_scalar(bytes: &[u8], out: &mut [u8]) {
-    for (&b, pair) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
-        *pair = byte(b);
+    for (&b, pair) in bytes.iter().zip(out.chunks_exact_mut(2)) {
+        pair.copy_from_slice(&byte(b));
     }
 }
 
@@ -234,11 +202,14 @@ fn encode_with<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> Result<&'o s
     let Some(place) = out.get_mut(..need) else {
         return Err(OutputTooSmall { need, have });
     };
-    encode_exact(bytes, place, upper);
-    match core::str::from_utf8(place) {
-        Ok(text) => Ok(text),
-        Err(error) => unreachable!("hex digits are ASCII: {error}"),
-    }
+    Ok(encode_text(bytes, place, upper))
+}
+
+/// As in `encode_exact`, the caller supplies exactly two slots per byte.
+fn encode_text<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> &'o str {
+    encode_exact(bytes, out, upper);
+    // Both digit ranges and every entry in the SIMD table are ASCII.
+    core::str::from_utf8(out).unwrap_or_default()
 }
 
 /// Writes `bytes` in lowercase hex to the start of `out`; the written text.
@@ -268,66 +239,46 @@ pub fn encode_array<const N: usize, const OUT: usize>(bytes: &[u8; N]) -> [u8; O
 #[inline]
 pub fn encode_array_str<'o, const N: usize, const OUT: usize>(bytes: &[u8; N], out: &'o mut [u8; OUT]) -> &'o str {
     const { assert!(OUT == 2 * N, "a hex array holds two digits a byte") };
-    encode_exact(bytes, out, false);
-    match core::str::from_utf8(out) {
-        Ok(text) => text,
-        Err(error) => unreachable!("hex digits are ASCII: {error}"),
-    }
+    encode_text(bytes, out, false)
 }
 
 /// Every nibble of `value`, most significant first.
 #[inline]
 #[must_use]
 pub const fn encode_u16(value: u16) -> [u8; 4] {
-    let [a, b] = value.to_be_bytes();
-    let ([a0, a1], [b0, b1]) = (byte(a), byte(b));
-    [a0, a1, b0, b1]
+    encode_integer(&value.to_be_bytes())
 }
 
 /// Every nibble of `value`, most significant first.
 #[inline]
 #[must_use]
 pub const fn encode_u32(value: u32) -> [u8; 8] {
-    let bytes = value.to_be_bytes();
-    let mut out = [0u8; 8];
-    let mut at = 0;
-    while at < 4 {
-        let [high, low] = byte(bytes[at]);
-        out[2 * at] = high;
-        out[2 * at + 1] = low;
-        at += 1;
-    }
-    out
+    encode_integer(&value.to_be_bytes())
 }
 
 /// Every nibble of `value`, most significant first: the sixteen digits of a 64-bit name.
 #[inline]
 #[must_use]
 pub const fn encode_u64(value: u64) -> [u8; 16] {
-    let bytes = value.to_be_bytes();
-    let mut out = [0u8; 16];
-    let mut at = 0;
-    while at < 8 {
-        let [high, low] = byte(bytes[at]);
-        out[2 * at] = high;
-        out[2 * at + 1] = low;
-        at += 1;
-    }
-    out
+    encode_integer(&value.to_be_bytes())
 }
 
 /// Every nibble of `value`, most significant first.
 #[inline]
 #[must_use]
 pub const fn encode_u128(value: u128) -> [u8; 32] {
-    let bytes = value.to_be_bytes();
-    let mut out = [0u8; 32];
-    let mut at = 0;
-    while at < 16 {
-        let [high, low] = byte(bytes[at]);
-        out[2 * at] = high;
-        out[2 * at + 1] = low;
-        at += 1;
+    encode_integer(&value.to_be_bytes())
+}
+
+const fn encode_integer<const N: usize>(mut bytes: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    let mut slots: &mut [u8] = &mut out;
+    while let ([b, rest @ ..], [high, low, tail @ ..]) = (bytes, slots) {
+        let [hi, lo] = byte(*b);
+        *high = hi;
+        *low = lo;
+        bytes = rest;
+        slots = tail;
     }
     out
 }
@@ -335,14 +286,18 @@ pub const fn encode_u128(value: u128) -> [u8; 32] {
 /// Appends `bytes` in lowercase hex to `out`, a string in the caller's allocator.
 pub fn encode_append<A: Allocator>(bytes: &[u8], out: &mut String<A>) {
     if let Some(need) = encoded_len(bytes.len()) {
-        out.reserve(need);
+        out.reserve(need.min(4096));
     }
     // 32 bytes are 64 digits: a stack piece, pushed as one `&str`.
     let mut piece = [0u8; 64];
     for chunk in bytes.chunks(32) {
-        match encode_into(chunk, &mut piece) {
-            Ok(text) => out.push_str(text),
-            Err(small) => unreachable!("64 digits hold 32 bytes: {small}"),
+        match <&[u8; 32]>::try_from(chunk) {
+            Ok(block) => out.push_str(encode_array_str(block, &mut piece)),
+            Err(_) => {
+                for digit in chunk.iter().copied().flat_map(byte) {
+                    out.push(char::from(digit));
+                }
+            }
         }
     }
 }
@@ -363,10 +318,10 @@ impl fmt::Display for Hex<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut piece = [0u8; 64];
         for chunk in self.0.chunks(32) {
-            match encode_into(chunk, &mut piece) {
-                Ok(text) => f.write_str(text)?,
-                Err(small) => unreachable!("64 digits hold 32 bytes: {small}"),
-            }
+            let Ok(encoded) = encode_into(chunk, &mut piece) else {
+                return Err(fmt::Error);
+            };
+            f.write_str(encoded)?;
         }
         Ok(())
     }
@@ -381,35 +336,42 @@ impl fmt::Debug for Hex<'_> {
 /// Whether `text` is what [`encode_into`] writes of `bytes`, compared without writing it.
 #[must_use]
 pub fn is_encoding(text: &str, bytes: &[u8]) -> bool {
-    text.len() == 2 * bytes.len()
-        && text.as_bytes().as_chunks::<2>().0.iter().zip(bytes).all(|(pair, &b)| *pair == byte(b))
+    encoded_len(bytes.len()) == Some(text.len())
+        && text.as_bytes().chunks_exact(2).zip(bytes).all(|(pair, &b)| pair == byte(b))
 }
 
-/// `text`'s digits into `out`, `table` saying which bytes are digits: the one body of every
-/// decoder. The first bad digit is named; `out` is unspecified on an error.
-const fn decode_with(table: &[u8; 256], text: &[u8], out: &mut [u8]) -> Result<(), DecodeError> {
+/// Decode one byte per pair and report the first bad digit.
+const fn decode_with(lower: bool, mut text: &[u8], mut out: &mut [u8]) -> Result<(), DecodeError> {
+    let expected = out.len().saturating_mul(2);
+    let actual = text.len();
     let mut at = 0;
-    while at < out.len() {
-        let (high_byte, low_byte) = (text[2 * at], text[2 * at + 1]);
-        let (high, low) = (table[high_byte as usize], table[low_byte as usize]);
-        if high == BAD {
-            return Err(DecodeError::NotADigit { at: 2 * at, byte: high_byte });
-        }
-        if low == BAD {
-            return Err(DecodeError::NotADigit { at: 2 * at + 1, byte: low_byte });
-        }
-        out[at] = (high << 4) | low;
-        at += 1;
+    while let [slot, tail @ ..] = out {
+        let [a, b, rest @ ..] = text else {
+            return Err(DecodeError::Length { expected, actual });
+        };
+        let Some(high) = (if lower { nibble_lower(*a) } else { nibble(*a) }) else {
+            return Err(DecodeError::NotADigit { at, byte: *a });
+        };
+        let Some(low) = (if lower { nibble_lower(*b) } else { nibble(*b) }) else {
+            return Err(DecodeError::NotADigit { at: at + 1, byte: *b });
+        };
+        *slot = (high << 4) | low;
+        at += 2;
+        text = rest;
+        out = tail;
     }
     Ok(())
 }
 
-const fn decode_array_with<const N: usize>(table: &[u8; 256], text: &[u8]) -> Result<[u8; N], DecodeError> {
-    if text.len() != 2 * N {
-        return Err(DecodeError::Length { expected: 2 * N, actual: text.len() });
+const fn decode_array_with<const N: usize>(lower: bool, text: &[u8]) -> Result<[u8; N], DecodeError> {
+    let Some(expected) = encoded_len(N) else {
+        return Err(DecodeError::Length { expected: usize::MAX, actual: text.len() });
+    };
+    if text.len() != expected {
+        return Err(DecodeError::Length { expected, actual: text.len() });
     }
     let mut out = [0u8; N];
-    match decode_with(table, text, &mut out) {
+    match decode_with(lower, text, &mut out) {
         Ok(()) => Ok(out),
         Err(error) => Err(error),
     }
@@ -417,13 +379,13 @@ const fn decode_array_with<const N: usize>(table: &[u8; 256], text: &[u8]) -> Re
 
 /// The `N` bytes `text` writes in hex of either case: exactly `2 * N` digits.
 pub const fn decode_array<const N: usize>(text: &[u8]) -> Result<[u8; N], DecodeError> {
-    decode_array_with(&EITHER, text)
+    decode_array_with(false, text)
 }
 
 /// The `N` bytes `text` writes in lowercase hex: exactly `2 * N` lowercase digits, what the
 /// encoders write (a name or token compared as text has one spelling).
 pub const fn decode_lower_array<const N: usize>(text: &[u8]) -> Result<[u8; N], DecodeError> {
-    decode_array_with(&LOWER_ONLY, text)
+    decode_array_with(true, text)
 }
 
 /// The `u64` whose sixteen digits (either case) `text` is: [`encode_u64`] backwards.
@@ -436,7 +398,7 @@ pub const fn decode_u64(text: &[u8]) -> Result<u64, DecodeError> {
 
 /// Decodes `text` (either case) into the start of `out`; the bytes written.
 pub fn decode_into(text: &[u8], out: &mut [u8]) -> Result<usize, DecodeError> {
-    if !text.len().is_multiple_of(2) {
+    if text.len() % 2 != 0 {
         return Err(DecodeError::OddLength { len: text.len() });
     }
     let need = text.len() / 2;
@@ -444,17 +406,20 @@ pub fn decode_into(text: &[u8], out: &mut [u8]) -> Result<usize, DecodeError> {
     let Some(place) = out.get_mut(..need) else {
         return Err(DecodeError::OutputTooSmall(OutputTooSmall { need, have }));
     };
-    decode_with(&EITHER, text, place)?;
+    decode_with(false, text, place)?;
     Ok(need)
 }
 
-/// The bytes `text` (either case) writes, in `alloc`.
+/// The bytes `text` (either case) writes, in `alloc`. Invalid input allocates nothing.
 pub fn decode_in<A: Allocator>(text: &[u8], alloc: A) -> Result<Vec<u8, A>, DecodeError> {
-    if !text.len().is_multiple_of(2) {
+    if text.len() % 2 != 0 {
         return Err(DecodeError::OddLength { len: text.len() });
+    }
+    if let Some((at, byte)) = text.iter().copied().enumerate().find(|&(_, b)| nibble(b).is_none()) {
+        return Err(DecodeError::NotADigit { at, byte });
     }
     let mut out = Vec::new_in(alloc);
     out.resize(text.len() / 2, 0);
-    decode_with(&EITHER, text, out.as_mut_slice())?;
+    decode_with(false, text, out.as_mut_slice())?;
     Ok(out)
 }

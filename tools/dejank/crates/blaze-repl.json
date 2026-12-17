@@ -1,0 +1,284 @@
+{
+  "crate": "blaze-repl",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3989,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Add two LinearGuard constructions to the struct redefinition test.",
+      "mechanism": "Guard the staged cell until commit takes ownership and guard the commit result across eviction assertions. Release the state error before asserting the saved layout comparison. Static review only.",
+      "files": [
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Shrink REPL tokens, parser state, action records, graph nodes and profile spans.",
+      "mechanism": "Derive token offsets from source slices, consume the remaining token slice and encode unterminated input past EOF. Derive success and dispatch counts from the action log. Store action and span labels as tags, bound counts and graph indices, and mark finished nodes in the discovery index. Store the glob resume position after the star.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/syntax.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P0",
+      "summary": "Prevent type confusion and overlapping mutable access in generated REPL cells",
+      "mechanism": "Checked TypeId and layout hashes before accessing erased slots, emitted moves before borrows, and split mixed borrows into unique slot views. Rebinding now places the newest definition last for reverse-order teardown.",
+      "files": [
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/state.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Bound session frames and staging work and keep operator lookahead on UTF-8 boundaries",
+      "mechanism": "Checked JSON byte, nesting, field and diagnostic limits before building the value tree, capped snippets at 64 KiB and restricted mutations after 4096 turns. Reworked operator lookahead and scanned attributes and qualifiers once per snippet unit.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/session_wire.rs",
+        "crates/blaze-repl/src/syntax.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Bound pipeline evaluation, join expansion and snapshot growth across turns",
+      "mechanism": "Walked nested let prefixes iteratively, limited tokens and expression depth, charged copies, captures and escaped binding bytes, and priced matching row ranges before materializing joins. Snapshot saves count and omit unrestorable bindings as whole units.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Reject stale workspace selections and invalid run observations and preserve fractional KPI samples",
+      "mechanism": "Checked crate indices before dispatch, validated runs.ab arguments and paired observations, rejected malformed KPI fields and non-finite changepoint inputs, and retained floating-point samples through table rendering.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Harden REPL/API/telemetry seams across generated cells, TAB encoding, action reports, snapshots, and run profiling",
+      "mechanism": "Nested generated cells beneath defs with collision-free module names and fully qualified std/core types/macros; validated filters/targets pre-dispatch; added trailing exit_code to action reports; fixed canonical TAB encoding for nested text, floats, empty tables, and typed records; preserved snapshot decoder errors; aligned phase/CPU parsing across profile.txt and start.txt using single complete phase observations.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Bound nested pipeline values and snapshot allocations.",
+      "mechanism": "Cap cloning, persistence, rendering and serialization at 24 levels. Tear down values iteratively, bound snapshot and A/B preallocations, check hex and join sizes, and compute Walsh ranks and counts in u128.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/session.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Bound single-line session payloads and escaped JSON allocation.",
+      "mechanism": "Discount a complete LF or CRLF before enforcing the cap, reject embedded line breaks, and budget escaped request, diagnostic and reply text before serialization.",
+      "files": [
+        "crates/blaze-repl/src/session_wire.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Reject control characters before eval dispatch and snapshot restoration.",
+      "mechanism": "Validate source on both sides of the session codec while preserving tabs and line endings. Reject control characters in persisted bindings, closure parameters, captures and capability names.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/session_wire.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Keep pipeline budget checks compatible with Stage-0.",
+      "mechanism": "Replace three is_none_or calls with map_or(true, ...) so absent values still pass and present values charge the budget in the same order.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs"
+      ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P1",
+      "summary": "Reject unbalanced pipeline delimiters before publishing bindings.",
+      "mechanism": "Match delimiters during bounded tokenization before dispatch and on both snapshot paths. Skip and count whole bindings with invalid host-supplied closure bodies on save so they cannot prevent restore. Free temporary buffers on mismatches or premature EOF.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs"
+      ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P2",
+      "summary": "Make bottleneck ranking deterministic for repeated phases.",
+      "mechanism": "Compare recoverable time and wall time descending, then the entire row in phase-first order. Remove the unused score-only sort.",
+      "files": [
+        "crates/blaze-repl/src/runs.rs"
+      ]
+    },
+    {
+      "lane": "H335",
+      "severity": "P2",
+      "summary": "Remove size casts from Walsh rank calculations.",
+      "mechanism": "Widen lengths, partition offsets and row counts with checked u128 conversions.",
+      "files": [
+        "crates/blaze-repl/src/runs.rs"
+      ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove intermediate stored-allocator vectors from diagnostic and snapshot decoding.",
+      "mechanism": "Borrow cursor text and decode indexed lists into guarded compact storage. Replace test casts with checked conversions.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H361",
+      "severity": "P2",
+      "summary": "Fail the generated session on stdout flush errors and simplify pipeline parsing.",
+      "mechanism": "Check stdout before and after the turn marker and after active output. Declare each cell module once, consume primary tokens once and share postfix traversal across locals and ordinary values.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/session.rs"
+      ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Keep integer conversion errors and build option names in pipeline diagnostics.",
+      "mechanism": "Validate five numeric options together and include the rejected number and conversion cause. Report the field from BuildSpec::validate. Share snapshot and socket path assembly and append validated ASCII digits without a second UTF-8 conversion.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/session_wire.rs"
+      ]
+    },
+    {
+      "lane": "H413",
+      "severity": "P2",
+      "summary": "Recognize Blaze pipe and postfix match expressions during staging.",
+      "mechanism": "Tokenize |> as one operator. Detect open literals, comments and delimiters as well as missing operands and match arms. Distinguish incomplete cells from session limits and keep Rust expressions out of relational dispatch. Track direct pipe inputs as call arguments and preserve source in value and binding wrappers. Mount cell modules under defs in an anonymous const without declarative macros. Use explicit alloc paths and edition-specific checked output, including the completion marker appended by blaze-tool-repl.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/syntax.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H465",
+      "severity": "P1",
+      "summary": "Persist comptime functions and reject incomplete input before pipeline dispatch.",
+      "mechanism": "Wait for the type function body and unfinished character literals. Split and stage type functions under their function keys and track them in dependent layout hashes. Reject unterminated pipeline tokens before evaluation or snapshot restore and reject ambiguous closure parameter and capture names.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/syntax.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H504",
+      "severity": "P2",
+      "summary": "Remove 103 unwrap, expect and expect_err calls from REPL tests.",
+      "mechanism": "Match Option and Result explicitly in session, pipeline and run report tests, including cases that require an error.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace 12 format_in! calls.",
+      "mechanism": "Pass the original allocator expressions and core::format_args! to blaze_own::text::format across the REPL, pipeline, run and session code.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/session_wire.rs"
+      ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace the remaining formatting macro in the session diagnostics test.",
+      "mechanism": "Pass the original allocator and core::format_args! to blaze_own::text::format. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Session staging, persistent bindings, wire codecs and pipeline evaluation share the sans-IO REPL core."
+  },
+  "conclusions": [
+    "H546 static review only. On 64-bit targets Tok goes from 32 to 24 bytes, TokenIter 32 to 24, Parser 40 to 32, ActionLogRow 88 to 56, EvalCtx 88 to 64, Tarjan Node 12 to 4 and ParsedSpan 64 to 40. The optional glob resume offset goes from 16 to 8 bytes. Public and persisted types are unchanged. No targeted macros found. No builds or tests ran.",
+    "H40 static review confirmed that bare evaluation responses and wrapped session replies share bounded frame decoding (#3898).",
+    "Regression cases cover rejected staging, failed rebinding, mixed slot access, stale crate sets and join amplification (#3898).",
+    "H108 cross-crate seam audit verified REPL <-> API <-> MCP session-wire, UTF-8, TAB, and telemetry contracts, and confirmed blaze-query is clean with no direct REPL filter dependency (#3989).",
+    "H190 bounded both recursive operations and teardown for nested values. No P0 or P1 findings remain.",
+    "H217 static review tightened session framing and source validation. No targeted Stage-0 constructs or process and FD handling were found in this sans-IO crate.",
+    "H244 static review found no signature mismatches in allocator, data, JSON, TAB, API, BLAKE3 or hex calls. The Stage-0 sweep replaced three is_none_or calls in pipeline budget checks.",
+    "H267 reviewed staging, rollback, snapshots, output order and Stage-0 calls. Delimiter errors now precede dispatch and restore, and tied bottleneck rows have a total ordering.",
+    "H302 static sweep replaced panic paths, unchecked indexing and narrowing casts with checked access and conversions, capped initial reservations, and reviewed recursion limits, deterministic ordering and Stage-0 compatibility.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static review retained Value list encoders and public API types. Cursor traversal preserves indexed errors and guards release partially decoded lists.",
+    "H361 static audit found no allow attributes. The generated crate-local __blaze_declare_cells macro must emit module items inside defs so separately compiled cells can access private definitions. Remaining discards ignore replaced entries, popped values, unused cell parameters or replay output.",
+    "H392 Preserved option diagnostics and unified session paths. Kept cap storage, blaze-data wire containers and externally used session path signatures. The generated cell macro emits modules. No blaze-std dependency.",
+    "H413 ReplSession defaults to blaze-2026.11 and accepts explicit 2024. The interactive CellBalance reader in blaze-tool-repl is separate from the core continuation query and remains unchanged.",
+    "H444 Static review. Reviewed #4277 pipeline, syntax, session rendering and tests against both blaze-tool-repl stage callers. They handle and release ReplError. The generated entry points match the selected edition and preserve the driver splice marker. No source fix or edition regression identified. No direct blaze-std dependency.",
+    "H465 Static review added rollback and recovery coverage for type function redefinition and failed pipeline input, plus malformed closure snapshots, duplicate escaped request keys and concatenated frames. No builds or tests executed.",
+    "H504 Static review found all affected calls in tests. REPL runtime behavior is unchanged.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 12 -> 0."
+  ]
+}

@@ -17,6 +17,8 @@
 #![register_tool(blaze)]
 
 #[cfg(any(test, feature = "testing"))]
+extern crate alloc;
+#[cfg(any(test, feature = "testing"))]
 extern crate std;
 
 pub mod assembly;
@@ -55,6 +57,13 @@ pub mod testing;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use blaze_own::blaze_int::idx as index;
+
+#[inline]
+pub(crate) const fn len64(len: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(len)
+}
 
 pub use assembly::{Clause, EnvId, Goal};
 pub use dbsp_impls::{DbspImplIndex, DbspSolverState};

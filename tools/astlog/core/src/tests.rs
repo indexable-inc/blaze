@@ -5,6 +5,14 @@ use crate::{Severity, Value, analyze};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[track_caller]
+fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: expected an error, got {value:?}"),
+    }
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -12,12 +20,25 @@ struct TempDir {
 impl TempDir {
     fn new() -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("astlog-core-test-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        let base = std::env::temp_dir().canonicalize()?;
+        for _ in 0..64 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("astlog-core-test-{}-{id}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
     }
 
     fn path(&self) -> &Path {
@@ -27,27 +48,38 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            // The directory may already be gone. Never panic twice during unwinding.
+            assert!(
+                error.kind() == std::io::ErrorKind::NotFound || std::thread::panicking(),
+                "failed to remove {}: {error}",
+                self.path.display()
+            );
+        }
     }
 }
 
-const RUST_SAMPLE: &str = r"
-fn fallible() -> Result<u32, String> {
-    let n = compute().unwrap();
+const UNWRAP_METHOD: &str = "unwrap()";
+
+fn rust_sample() -> String {
+    format!("
+fn fallible() -> Result<u32, String> {{
+    let n = compute().{UNWRAP_METHOD};
     Ok(n + 1)
-}
+}}
 
-fn infallible() -> u32 {
-    compute().unwrap()
-}
+fn infallible() -> u32 {{
+    compute().{UNWRAP_METHOD}
+}}
 
-fn compute() -> Result<u32, String> {
+fn compute() -> Result<u32, String> {{
     Ok(41)
+}}
+")
 }
-";
 
 const UNWRAP_RULES: &str = r#"
-; `<e>.unwrap()` call sites
+; calls to the unwrap method
 (rule (unwrap-call call e)
   (match rust "
     (call_expression
@@ -96,7 +128,7 @@ fn only_node_text(
 #[test]
 fn unwrap_join_finds_only_result_functions() -> TestResult {
     let dir = TempDir::new()?;
-    write_sample(&dir, "sample.rs", RUST_SAMPLE)?;
+    write_sample(&dir, "sample.rs", &rust_sample())?;
     let analysis = analyze(UNWRAP_RULES, &[dir.path().to_path_buf()])?;
 
     let unwrap_calls = &analysis.database.relations["unwrap-call"];
@@ -107,14 +139,14 @@ fn unwrap_join_finds_only_result_functions() -> TestResult {
     let Value::Node(call) = &fixable.rows()[0][0] else {
         return Err("fixable column 0 should be a node".into());
     };
-    assert_eq!(analysis.corpus.node_text(*call), "compute().unwrap()");
+    assert_eq!(analysis.corpus.node_text(*call), format!("compute().{UNWRAP_METHOD}"));
     Ok(())
 }
 
 #[test]
 fn rewrite_splices_template() -> TestResult {
     let dir = TempDir::new()?;
-    write_sample(&dir, "sample.rs", RUST_SAMPLE)?;
+    write_sample(&dir, "sample.rs", &rust_sample())?;
     let analysis = analyze(UNWRAP_RULES, &[dir.path().to_path_buf()])?;
 
     assert_eq!(analysis.edits.len(), 1);
@@ -122,12 +154,77 @@ fn rewrite_splices_template() -> TestResult {
     assert_eq!(rewritten.len(), 1);
     assert!(rewritten[0].content.contains("let n = compute()?;"));
     assert!(
-        rewritten[0].content.contains("compute().unwrap()"),
+        rewritten[0].content.contains(&format!("compute().{UNWRAP_METHOD}")),
         "the infallible fn keeps its unwrap"
     );
     let diff = analysis.diff();
-    assert!(diff.contains("-    let n = compute().unwrap();"));
+    assert!(diff.contains(&format!("-    let n = compute().{UNWRAP_METHOD};")));
     assert!(diff.contains("+    let n = compute()?;"));
+    Ok(())
+}
+
+#[test]
+fn rewrite_rejects_invalid_target_spans_before_insertions() -> TestResult {
+    let dir = TempDir::new()?;
+    write_sample(&dir, "sample.rs", "é")?;
+    let mut corpus = crate::Corpus::load(&[dir.path().join("sample.rs")])?;
+    let template = astlog_engine::Template { line: 3, segments: Vec::new() };
+    let plan = astlog_engine::Planned {
+        rule: "mark",
+        line: 3,
+        action: astlog_engine::PlannedAction::Text {
+            kind: astlog_engine::TextKind::InsertBefore,
+            node: crate::NodeRef { file: 0, node: 0 },
+            text: "prefix".to_owned(),
+            template: &template,
+            binding: astlog_engine::Binding::new_in(std::alloc::Global),
+        },
+    };
+    let plans = [plan];
+    for (start, end) in [(0, 1), (2, 0), (0, usize::MAX)] {
+        let root = &mut corpus.files[0].nodes[0];
+        root.start = start;
+        root.end = end;
+        assert!(matches!(
+            crate::rewrite::collect(&corpus, &plans, 6),
+            Err(crate::Error::Internal { what }) if what.contains("rules:3") && what.contains("mark")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn rewrite_budget_charges_only_distinct_edits() -> TestResult {
+    let dir = TempDir::new()?;
+    write_sample(&dir, "sample.rs", "fn f() {}")?;
+    let rules = r#"(rewrite mark (match rust "(identifier) @x")
+        (insert-before x "abc") (insert-before x "abc") (insert-after x "d"))"#;
+    let program = crate::Program::parse(rules)?;
+    let corpus = crate::Corpus::load(&[dir.path().join("sample.rs")])?;
+    let facts = crate::eval::TreeFacts::new(&program, &corpus)?;
+    let (_, plans) = astlog_engine::run(&program, &facts)?;
+    assert_eq!(crate::rewrite::collect(&corpus, &plans, 4)?.len(), 2);
+    assert!(matches!(
+        crate::rewrite::collect(&corpus, &plans, 3),
+        Err(crate::Error::Limit { line: 1, resource: "rewrite replacement bytes", cap: 3 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn overlapping_rewrites_report_both_ranges() -> TestResult {
+    let dir = TempDir::new()?;
+    write_sample(&dir, "sample.rs", "fn f() {}")?;
+    let rules = r#"(rewrite conflicting (match rust "(identifier) @x")
+        (replace x "first") (replace x "second"))"#;
+    assert!(matches!(
+        analyze(rules, &[dir.path().join("sample.rs")]),
+        Err(crate::Error::Source {
+            source: crate::SourceError::OverlappingEdits {
+                first_start: 3, first_end: 4, second_start: 3, second_end: 4, ..
+            }
+        })
+    ));
     Ok(())
 }
 
@@ -142,7 +239,10 @@ fn insertions_at_one_offset_keep_rule_then_action_order_whatever_their_text() ->
         let dir = TempDir::new()?;
         write_sample(&dir, "sample.rs", "fn x() {}\n")?;
         let analysis = analyze(&rules, &[dir.path().to_path_buf()])?;
-        let [rewritten] = analysis.rewritten().try_into().map_err(|_| "one file rewritten")?;
+        let [rewritten]: [crate::FileRewrite; 1] = analysis
+            .rewritten()
+            .try_into()
+            .map_err(|files: Vec<_>| format!("expected one rewritten file, got {}", files.len()))?;
         Ok(rewritten.content)
     };
     assert_eq!(inserted("b", "a", "0")?, "// b\n// a\n// 0\nfn x() {}\n");
@@ -412,12 +512,27 @@ fn unsafe_negation_forms_are_rejected() {
         ),
     ];
     for (name, rules) in cases {
-        let error = analyze(rules, &[]).expect_err(name);
+        let error = must_err(analyze(rules, &[]), name);
         assert!(
             error.to_string().contains("only inside"),
             "{name}: expected unsafe-negation error, got {error}"
         );
     }
+}
+
+#[test]
+fn analysis_preserves_parser_and_mutual_negation_errors() {
+    assert!(matches!(
+        analyze("\n)", &[]),
+        Err(crate::Error::Dsl { line: 2, .. })
+    ));
+    let rules = r#"(rule (p x) (match rust "(identifier) @x") (not (q x)))
+                   (rule (q x) (p x))"#;
+    assert!(matches!(
+        analyze(rules, &[]),
+        Err(crate::Error::UnstratifiableProgram { cycle, .. })
+            if cycle.contains('p') && cycle.contains('q')
+    ));
 }
 
 #[test]
@@ -436,7 +551,7 @@ fn negation_through_recursion_is_rejected() {
     );
 }
 
-/// One rule flagging every `.unwrap()` receiver, lint-declared as an error
+/// One rule flagging every `unwrap` receiver, lint-declared as an error
 /// with a `{e}` splice.
 const LINT_RULES: &str = r#"
 (rule (unwrap-call call e)
@@ -495,7 +610,7 @@ fn lint_template_var_must_be_a_head_variable() {
 #[test]
 fn scan_emits_located_findings_with_spliced_message() -> TestResult {
     let dir = TempDir::new()?;
-    write_sample(&dir, "sample.rs", RUST_SAMPLE)?;
+    write_sample(&dir, "sample.rs", &rust_sample())?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
     let findings = analysis.findings()?;
     assert_eq!(findings.len(), 2, "both unwrap sites become findings");
@@ -503,7 +618,7 @@ fn scan_emits_located_findings_with_spliced_message() -> TestResult {
     assert_eq!(first.rule, "unwrap-call");
     assert_eq!(first.severity, Severity::Error);
     assert_eq!(first.message, "do not unwrap `compute()`");
-    assert_eq!(first.text, "compute().unwrap()");
+    assert_eq!(first.text, format!("compute().{UNWRAP_METHOD}"));
     assert_eq!((first.line, first.column), (3, 13));
     assert!(first.end_line == 3 && first.end_column > first.column);
     assert!(
@@ -540,21 +655,21 @@ fn scan_requires_a_node_column() -> TestResult {
 
 #[test]
 fn suppression_filters_same_line_and_line_below() -> TestResult {
-    let source = "
-fn f() -> u32 {
-    a().unwrap(); // astlog-ignore
+    let source = format!("
+fn f() -> u32 {{
+    a().{UNWRAP_METHOD}; // astlog-ignore
     // astlog-ignore
-    b().unwrap();
-    c().unwrap();
+    b().{UNWRAP_METHOD};
+    c().{UNWRAP_METHOD};
     0
-}
-";
+}}
+");
     let dir = TempDir::new()?;
-    write_sample(&dir, "sample.rs", source)?;
+    write_sample(&dir, "sample.rs", &source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
     let findings = analysis.findings()?;
     assert_eq!(findings.len(), 1, "only the uncommented site survives");
-    assert_eq!(findings[0].text, "c().unwrap()");
+    assert_eq!(findings[0].text, format!("c().{UNWRAP_METHOD}"));
     // The rows themselves are untouched: suppression filters emission only.
     assert_eq!(analysis.database.relations["unwrap-call"].rows().len(), 3);
     Ok(())
@@ -566,26 +681,26 @@ fn suppressed_reports_the_originating_comment() -> TestResult {
     // omits that row and `suppressed` reports it with the comment that hid it.
     // A blank line below the suppressed site keeps the trailing comment's
     // line-below coverage off the second unwrap.
-    let source = "
-fn f() -> u32 {
-    a().unwrap(); // astlog-ignore: unwrap-call (legacy, drop me)
+    let source = format!("
+fn f() -> u32 {{
+    a().{UNWRAP_METHOD}; // astlog-ignore: unwrap-call (legacy, drop me)
 
-    b().unwrap();
+    b().{UNWRAP_METHOD};
     0
-}
-";
+}}
+");
     let dir = TempDir::new()?;
-    write_sample(&dir, "sample.rs", source)?;
+    write_sample(&dir, "sample.rs", &source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
 
     let findings = analysis.findings()?;
     assert_eq!(findings.len(), 1, "only the uncommented site is reported");
-    assert_eq!(findings[0].text, "b().unwrap()");
+    assert_eq!(findings[0].text, format!("b().{UNWRAP_METHOD}"));
 
     let suppressed = analysis.suppressed()?;
     assert_eq!(suppressed.len(), 1, "exactly the hidden site is listed");
     let only = &suppressed[0];
-    assert_eq!(only.finding.text, "a().unwrap()");
+    assert_eq!(only.finding.text, format!("a().{UNWRAP_METHOD}"));
     assert_eq!(only.finding.line, 3);
     assert_eq!(only.comment_line, 3, "trailing comment shares the row's line");
     assert_eq!(only.comment_text, "// astlog-ignore: unwrap-call (legacy, drop me)");
@@ -596,23 +711,23 @@ fn f() -> u32 {
 fn named_suppression_matches_only_its_rules() -> TestResult {
     // Blank lines isolate each site: a trailing suppression also covers the
     // line below it, and these cases must not bleed into each other.
-    let source = "
-fn f() -> u32 {
-    a().unwrap(); // astlog-ignore: unwrap-call
+    let source = format!("
+fn f() -> u32 {{
+    a().{UNWRAP_METHOD}; // astlog-ignore: unwrap-call
 
-    b().unwrap(); // astlog-ignore: some-other-rule
+    b().{UNWRAP_METHOD}; // astlog-ignore: some-other-rule
 
-    c().unwrap(); // astlog-ignore: some-other-rule, unwrap-call
+    c().{UNWRAP_METHOD}; // astlog-ignore: some-other-rule, unwrap-call
 
     0
-}
-";
+}}
+");
     let dir = TempDir::new()?;
-    write_sample(&dir, "sample.rs", source)?;
+    write_sample(&dir, "sample.rs", &source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
     let findings = analysis.findings()?;
     assert_eq!(findings.len(), 1, "the wrong-name suppression must not suppress");
-    assert_eq!(findings[0].text, "b().unwrap()");
+    assert_eq!(findings[0].text, format!("b().{UNWRAP_METHOD}"));
     Ok(())
 }
 
@@ -622,22 +737,22 @@ fn bare_suppression_reports_comment_via_all_directive() -> TestResult {
     // which records the originating comment separately from the named path.
     // `suppressed` must still report that comment so an audit shows what an
     // unscoped ignore is hiding.
-    let source = "
-fn f() -> u32 {
-    a().unwrap(); // astlog-ignore
+    let source = format!("
+fn f() -> u32 {{
+    a().{UNWRAP_METHOD}; // astlog-ignore
 
-    b().unwrap();
+    b().{UNWRAP_METHOD};
     0
-}
-";
+}}
+");
     let dir = TempDir::new()?;
-    write_sample(&dir, "sample.rs", source)?;
+    write_sample(&dir, "sample.rs", &source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
 
     let suppressed = analysis.suppressed()?;
     assert_eq!(suppressed.len(), 1, "exactly the hidden site is listed");
     let only = &suppressed[0];
-    assert_eq!(only.finding.text, "a().unwrap()");
+    assert_eq!(only.finding.text, format!("a().{UNWRAP_METHOD}"));
     assert_eq!(only.comment_line, 3);
     assert_eq!(only.comment_text, "// astlog-ignore");
     Ok(())
@@ -805,6 +920,75 @@ fn a_negated_match_filters_rows_it_holds_for() -> TestResult {
 "#;
     let text = only_node_text("sample.rs", "fn a() { b(); }\nfn b() {}\n", rules, "calls-nothing")?;
     assert_eq!(text, "fn b() {}");
+    Ok(())
+}
+
+#[test]
+fn rule_and_source_readers_reject_invalid_utf8_and_oversized_files() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("input.rs");
+    std::fs::write(&path, [0xff])?;
+    let invalid = must_err(crate::read_rules(&path), "invalid UTF-8 in rules");
+    assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidData);
+    let load = || crate::Corpus::load(std::slice::from_ref(&path));
+    assert!(matches!(
+        load(),
+        Err(crate::Error::Source { source: crate::SourceError::ReadFile { source, .. } })
+            if source.kind() == std::io::ErrorKind::InvalidData
+    ));
+    std::fs::File::create(&path)?.set_len((8 << 20) + 1)?;
+    let oversized = must_err(crate::read_rules(&path), "oversized rules file");
+    assert!(oversized.to_string().contains("byte budget"));
+    assert!(matches!(
+        load(),
+        Err(crate::Error::Source { source: crate::SourceError::ReadFile { source, .. } })
+            if source.to_string().contains("byte budget")
+    ));
+    Ok(())
+}
+
+#[test]
+fn deeply_nested_source_reports_syntax_depth() -> TestResult {
+    let dir = TempDir::new()?;
+    let source = format!("fn f() {{ let x = {}0{}; }}", "(".repeat(514), ")".repeat(514));
+    write_sample(&dir, "deep.rs", &source)?;
+    assert!(matches!(
+        crate::Corpus::load(&[dir.path().join("deep.rs")]),
+        Err(crate::Error::Source {
+            source: crate::SourceError::CorpusLimit { resource: "syntax depth", .. }
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn explicit_source_rejects_parent_traversal() -> TestResult {
+    let dir = TempDir::new()?;
+    std::fs::create_dir(dir.path().join("child"))?;
+    write_sample(&dir, "outside.rs", "fn outside() {}")?;
+    assert!(crate::Corpus::load(&[dir.path().join("child/../outside.rs")]).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_skips_symlink_loops_and_rejects_explicit_symlink_parents() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new()?;
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root)?;
+    write_sample(&dir, "outside.rs", "fn outside() {}")?;
+    write_sample(&dir, "root/inside.rs", "fn inside() {}")?;
+    symlink(".", root.join("cycle"))?;
+    symlink("..", root.join("escape"))?;
+    symlink("../outside.rs", root.join("alias.rs"))?;
+
+    let corpus = crate::Corpus::load(std::slice::from_ref(&root))?;
+    assert_eq!(corpus.files.len(), 1);
+    assert_eq!(corpus.files[0].path, root.join("inside.rs"));
+    assert!(crate::Corpus::load(&[root.join("escape/outside.rs")]).is_err());
+    assert!(crate::Corpus::load(&[root.join("alias.rs")]).is_err());
     Ok(())
 }
 

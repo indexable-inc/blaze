@@ -1,8 +1,8 @@
 //! journal_ask.rs's sans-IO parts: the differential between the helper's names and the
-//! replay's ([`differ`]), the checkout's key, and which stored helper place is asked from.
+//! replay's ([`super::differ`]), the checkout's key, and which stored helper place is asked from.
 //! The ask's wire and its session are blaze-watch helper.rs's, simulated there (sim/helper.rs).
 //!
-//! THE ORACLE for [`differ`], independent of its sort and search: a name of one side, not the
+//! THE ORACLE for [`super::differ`], independent of its sort and search: a name of one side, not the
 //! checkout itself and not blaze's own traffic, is that side's alone exactly when no such name
 //! of the other side is it or a folder above it (a quadratic scan with `since::covers`).
 //! Planted, caught: a name covered only by itself ([`DifferPlant::NamesOnly`]).
@@ -13,7 +13,10 @@ use std::vec::Vec as StdVec;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::*;
+use super::{
+    Cursor, DifferPlant, Frame, HELPER_ARGS, Me, PAST_HOME, Place, SocketFits, Stored, Taken, Vec,
+    checkout_key, differ_planted, helper, paired_place, since,
+};
 
 const FSEVENTS_COOKIE: &blaze_paths::ConstPath = &blaze_paths::checkout::paths::FSEVENTS.join("cookie-1");
 const JOURNAL_SOCK: &blaze_paths::ConstPath = &blaze_paths::home::paths::JOURNAL.join("helper.sock");
@@ -138,12 +141,12 @@ fn the_helper_place_is_asked_from_only_with_its_pair() {
         let mut bytes = Vec::new_in(&frame);
         Stored::encode_units(units.iter().copied(), Some(1), &mut bytes);
         if let Some(helper) = helper {
-            Stored::encode_helper(helper.encode(), &mut bytes);
+            bytes.extend_from_slice(&helper.encode());
         }
         StdVec::from(&bytes[..])
     };
-    let checkout = crate::journal_sweep::Where::Checkout as u8;
-    let home = crate::journal_sweep::Where::Home as u8;
+    let checkout = crate::journal_sweep::Where::Checkout.byte();
+    let home = crate::journal_sweep::Where::Home.byte();
     let paired = encoded(&[(checkout, "", cursor), (home, "", cursor)], Some(place));
     assert_eq!(paired_place(Stored::of(&paired).expect("whole")), Some(place), "paired: asked from");
     let unpaired = encoded(&[(checkout, "crates", cursor), (home, "", cursor)], Some(place));
@@ -170,7 +173,7 @@ fn refused_with_helper_place_pairs_cursor_without_replay() {
     let cursor = Cursor::Sim { journal: 7, next: 42 };
     let place = Place { instance: 0xbeef, seq: 5 };
     let mut none_bytes = Vec::new_in(&frame);
-    Stored::encode_units([(crate::journal_sweep::Where::Checkout as u8, "", Cursor::None)].into_iter(), Some(1), &mut none_bytes);
+    Stored::encode_units([(crate::journal_sweep::Where::Checkout.byte(), "", Cursor::None)].into_iter(), Some(1), &mut none_bytes);
     assert!(!Stored::of(&none_bytes).expect("whole").has_checkout_cursor());
 
     let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(11, bstd::io::Limits::USUAL));

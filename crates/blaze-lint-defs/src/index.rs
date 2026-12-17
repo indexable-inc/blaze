@@ -77,10 +77,11 @@ const LINT_NAMES: [&str; LINT_COUNT] = {
 
 pub(super) const LINT_KEYS: &[&str] = &LINT_NAMES;
 
-blaze_phf::phf_table!(
-    /// Every lint's name to its [`LintId`]: the index of a key is the id.
-    pub(super) static LINTS_BY_NAME = LINT_KEYS;
-);
+/// Every lint's name to its [`LintId`]: the index of a key is the id.
+pub(super) static LINTS_BY_NAME: blaze_phf::Phf<
+    { blaze_phf::slots(LINT_KEYS.len()) },
+    { blaze_phf::buckets(LINT_KEYS.len()) },
+> = blaze_phf::Phf::new(LINT_KEYS);
 
 /// What a name of rustc's store that is not a lint's stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,12 +134,12 @@ const FCW_ORDER: ([u8; FCW_GROUPS.len()], usize) = {
     let mut count = 0;
     let mut at = 0;
     while at < lints::BUILTIN.len() {
-        if let Some(group) = fcw_group(&lints::BUILTIN[at])
-            && !seen[group]
-        {
-            seen[group] = true;
-            order[count] = group.to_le_bytes()[0];
-            count += 1;
+        if let Some(group) = fcw_group(&lints::BUILTIN[at]) {
+            if !seen[group] {
+                seen[group] = true;
+                order[count] = group.to_le_bytes()[0];
+                count += 1;
+            }
         }
         at += 1;
     }
@@ -240,15 +241,16 @@ pub(super) const OTHER_KEYS: &[&str] = &OTHERS.0;
 /// What each of [`OTHER_KEYS`] stands for, by its index.
 pub(super) static OTHER_ENTRIES: [Entry; OTHER_COUNT] = OTHERS.1;
 
-blaze_phf::phf_table!(
-    /// The names of [`OTHER_KEYS`] to their index.
-    pub(super) static OTHERS_BY_NAME = OTHER_KEYS;
-);
+/// The names of [`OTHER_KEYS`] to their index.
+pub(super) static OTHERS_BY_NAME: blaze_phf::Phf<
+    { blaze_phf::slots(OTHER_KEYS.len()) },
+    { blaze_phf::buckets(OTHER_KEYS.len()) },
+> = blaze_phf::Phf::new(OTHER_KEYS);
 
 /// What `name` stands for in the store if it is no lint's.
 #[inline]
 pub(super) fn other(name: &[u8]) -> Option<Entry> {
-    OTHERS_BY_NAME.index(name).map(|at| OTHER_ENTRIES[at])
+    OTHER_ENTRIES.get(OTHERS_BY_NAME.index(name)?).copied()
 }
 
 /// The longest name of either table: a longer one is none of them.
@@ -283,19 +285,22 @@ pub(super) struct Joined {
 
 impl Joined {
     pub(super) fn new(tool: &str, name: &str) -> Joined {
-        let len = tool.len() + 2 + name.len();
+        let len = tool.len().saturating_add(2).saturating_add(name.len());
         let mut joined = Joined { bytes: [0; LONGEST], len: 0 };
         if len <= LONGEST {
-            joined.bytes[..tool.len()].copy_from_slice(tool.as_bytes());
-            joined.bytes[tool.len()..tool.len() + 2].copy_from_slice(b"::");
-            joined.bytes[tool.len() + 2..len].copy_from_slice(name.as_bytes());
+            let (prefix, _) = joined.bytes.split_at_mut(len);
+            let (tool_bytes, rest) = prefix.split_at_mut(tool.len());
+            let (separator, name_bytes) = rest.split_at_mut(2);
+            tool_bytes.copy_from_slice(tool.as_bytes());
+            separator.copy_from_slice(b"::");
+            name_bytes.copy_from_slice(name.as_bytes());
             joined.len = len;
         }
         joined
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.bytes.split_at(self.len).0
     }
 }
 
@@ -399,11 +404,10 @@ const TOOLS: ([(u16, u8); MOST_TOOLS], usize) = {
 
 /// Whether some registered lint is `tool`'s.
 pub(super) fn has_lints_of(tool: &str, internal: bool) -> bool {
-    let list = TOOLS.0;
-    list[..TOOLS.1].iter().any(|&(first, len)| {
+    TOOLS.0.iter().take(TOOLS.1).any(|&(first, len)| {
         let first = usize::from(first);
         (first < CLIPPY_END || internal)
-            && ALL[first].name.as_bytes()[..usize::from(len)] == *tool.as_bytes()
+            && ALL.get(first).and_then(|lint| lint.name.get(..usize::from(len))) == Some(tool)
     })
 }
 
@@ -424,7 +428,8 @@ const KNOWN_TOOL_NAMES: [&str; 3 + super::PREDEFINED_TOOLS.len()] = {
 
 const KNOWN_TOOL_KEYS: &[&str] = &KNOWN_TOOL_NAMES;
 
-blaze_phf::phf_table!(
-    /// [`KNOWN_TOOL_NAMES`].
-    pub(super) static KNOWN_TOOLS = KNOWN_TOOL_KEYS;
-);
+/// [`KNOWN_TOOL_NAMES`].
+pub(super) static KNOWN_TOOLS: blaze_phf::Phf<
+    { blaze_phf::slots(KNOWN_TOOL_KEYS.len()) },
+    { blaze_phf::buckets(KNOWN_TOOL_KEYS.len()) },
+> = blaze_phf::Phf::new(KNOWN_TOOL_KEYS);

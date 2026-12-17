@@ -32,14 +32,16 @@ use blaze_code::datum::{self, DatumError, DatumView, OWN_DATUM, Place as DatumPl
 use blaze_code::eh::{self, EhError, Placed};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
-use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{LEAST_CODE_ALIGN, OWN_CODE, OWN_RELRO, Space, Symbol as CodeSymbol, Target};
 use blaze_tier::record::{FormError, RecordView, place_resolved, read as read_record};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_BYTES as TLS_DESC_BYTES, ROW_BYTES as TLS_ROW_BYTES};
 use blaze_code::unwind::{self, UnwindError};
 use blaze_core::{Driver, Mapping};
 use blaze_emit::Isa;
+use blaze_export::exttsp::{CallEdge, order_functions};
+use blaze_export::layout::for_each_direct_call;
 use blaze_hash::{BuildKeyHasher, ByHash};
-use blaze_hash::cap::Map;
+use blaze_hash::cap::{Map, Set};
 use blaze_hex::Hex;
 use blaze_ids::extent::{
     ExtentEntry, ExtentManifestMode, ExtentRef, MANIFEST_HEADER_LEN, MANIFEST_MAGIC,
@@ -51,7 +53,7 @@ use blaze_ladder::code_records::{CodeStore, EntryError, StoreError};
 use blaze_ladder::run::special::{EntryForm, StartHead};
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
 use blaze_own::cap::Vec as CapVec;
 use bstd::Cx;
 use bstd::fs::{
@@ -72,12 +74,14 @@ use crate::store::plain_place::StoreAlloc;
 enum Ignore {
     /// A refusal met after the first one `BuildBinder::refused` already holds.
     AfterFirstRefusal,
+    AfterEarlierChunk,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::AfterFirstRefusal => "after-first-refusal: BuildBinder::refused already holds the first failure that the build returns; this later one was met on the way out",
+            Ignore::AfterEarlierChunk => "after-earlier-chunk: the build returns the placement failure at the earliest image offset",
         }
     }
 }
@@ -93,11 +97,11 @@ pub(crate) use blaze_launch_rt::bzex::{
 };
 
 /// Cache / key domain strings (also documented in `docs/plan/design/caches.md`).
-/// Layout v2 rebases absolute relro relocations as well as relro words.
-pub(crate) const FULL_KEY_DOMAIN: &str = "blaze-cli warm boot image key 2";
-/// Version 3 binds the named dependency set and frames each group's position rows.
-pub(crate) const CLOSED_KEY_DOMAIN: &str = "blaze-cli warm boot closed image key 3";
-pub(crate) const BIN_KEY_DOMAIN: &str = "blaze-cli test bin warm boot image key 2";
+/// ExtTSP changes executable offsets in all three builders, without changing BZEX01.
+pub(crate) const FULL_KEY_DOMAIN: &str = "blaze-cli warm boot image key 3";
+pub(crate) const CLOSED_KEY_DOMAIN: &str = "blaze-cli warm boot closed image key 4";
+pub(crate) const BIN_KEY_DOMAIN: &str = "blaze-cli test bin warm boot image key 3";
+const TEST_KEY_DOMAIN: &str = "blaze-cli warm boot test key 1";
 pub(crate) const BIN_FRONTIER_PTR_DOMAIN: &str = "blaze-cli test bin warm boot frontier ptr 1";
 pub(crate) const BIN_FRONTIER_REC_DOMAIN: &str = "blaze-cli test bin warm boot frontier rec 1";
 pub(crate) const PTR_DOMAIN: &str = "blaze-cli local image manifest ptr 1";
@@ -227,7 +231,32 @@ impl ImageKey {
         isa: Isa,
         native_library: Option<[u8; 32]>,
     ) -> ImageKey {
-        let mut h = Hasher::new(BIN_KEY_DOMAIN);
+        Self::for_suite(BIN_KEY_DOMAIN, certificate, cache_id, head, geometry, isa, native_library)
+    }
+
+    /// A test's entry is unique within the suite. Both certificates must still stand before
+    /// this image can suppress even one demand from a row unkeepable at launch.
+    pub(crate) fn for_test(
+        certificate: &Certificate,
+        suite_cert: [u8; 32],
+        head: StartHead,
+        geometry: Geometry,
+        isa: Isa,
+        native_library: Option<[u8; 32]>,
+    ) -> ImageKey {
+        Self::for_suite(TEST_KEY_DOMAIN, certificate, ContentId(suite_cert), head, geometry, isa, native_library)
+    }
+
+    fn for_suite(
+        domain: &'static str,
+        certificate: &Certificate,
+        cache_id: ContentId,
+        head: StartHead,
+        geometry: Geometry,
+        isa: Isa,
+        native_library: Option<[u8; 32]>,
+    ) -> ImageKey {
+        let mut h = Hasher::new(domain);
         h.update(&MANIFEST_MAGIC);
         h.update(certificate.bytes());
         h.id(&cache_id);
@@ -444,7 +473,8 @@ pub(crate) enum BootImageError {
     UnsupportedTarget { symbol: [u8; 32], space: Space },
     Store(StoreError),
     Entry(EntryError),
-    Admission(std::boxed::Box<str>),
+    AdmissionRecord { record: [u8; 32], why: crate::run_bytes::SentWhy },
+    Admission(blaze_own::String<SharedAlloc<'static>>),
     Cas(LentError),
     Path(PathError),
     Fs(FsError),
@@ -478,6 +508,7 @@ impl fmt::Display for BootImageError {
             BootImageError::UnsupportedTarget { symbol, space } => write!(f, "BZEX01 unsupported target space {space:?} for {}", Hex(symbol)),
             BootImageError::Store(why) => write!(f, "BZEX01 code store: {why}"),
             BootImageError::Entry(why) => write!(f, "BZEX01 entry decode: {why}"),
+            BootImageError::AdmissionRecord { record, why } => write!(f, "BZEX01 group admission record {}: {why}", Hex(record)),
             BootImageError::Admission(why) => write!(f, "BZEX01 group admission: {why}"),
             BootImageError::Cas(why) => write!(f, "BZEX01 CAS store: {why}"),
             BootImageError::Path(why) => write!(f, "BZEX01 path: {why}"),
@@ -494,14 +525,17 @@ impl fmt::Display for BootImageError {
 
 impl BootImageError {
     // Image workers return Send errors. ParentError also carries non-Send walk
-    // state, so retain the store/decoder causes directly and render front refusals.
-    fn admission(error: ParentError) -> Self {
+    // state. Keep all admission causes typed. A custom Front can also return
+    // arbitrary walk errors. Their text must outlive the caller's local scratch.
+    fn admission(#[blaze::consumes] error: ParentError) -> Self {
         if let ParentError::Store { why, .. } = error {
             Self::Store(why)
         } else if let ParentError::Entry { why, .. } = error {
             Self::Entry(why)
+        } else if let ParentError::Sent { record, why } = error {
+            Self::AdmissionRecord { record, why }
         } else {
-            Self::Admission(std::format!("{error}").into_boxed_str())
+            Self::Admission(blaze_own::text::format(SharedAlloc::global(), core::format_args!("{error}")))
         }
     }
 
@@ -593,7 +627,6 @@ impl<'b> ImageView<'b> {
     }
 
     /// Authenticates the boot manifest and its inline extents.
-    #[cfg(test)]
     pub(crate) fn verify(bytes: &'b [u8]) -> Result<ImageView<'b>, BootImageError> {
         let inner = BzexView::verify(bytes).map_err(BootImageError::from_bzex)?;
         Ok(ImageView { header: Header::from_bzex(inner.header), inner })
@@ -603,6 +636,19 @@ impl<'b> ImageView<'b> {
         let inner = blaze_launch_rt::bzex::VerifiedImage::verify(bytes, Some(expected.0.0))
             .map_err(BootImageError::from_bzex)?.view();
         Ok(Self { header: Header::from_bzex(inner.header), inner })
+    }
+
+    /// A checkpoint names a previously sealed or fully verified image. The
+    /// outer digest covers every mapped byte, including the inline table.
+    /// Recheck it on each mapping before using the structural reader.
+    pub(crate) fn reopen_record(bytes: &'b [u8], expected: CasKey) -> Result<Self, BootImageError> {
+        if bytes.len() > MOST_IMAGE_BYTES {
+            return Err(BootImageError::Oversized { len: bytes.len() });
+        }
+        if blaze_launch_rt::bzex::record_id(bytes) != expected.0.0 {
+            return Err(BootImageError::DigestMismatch);
+        }
+        Self::read(bytes)
     }
 
     pub(crate) fn slot_count(&self) -> usize {
@@ -715,13 +761,14 @@ fn image_rows<'a, T: Copy + Send>(
     count: usize,
     alloc: Alloc<'a>,
     workers: Option<&Workers<'_>>,
-    row: impl Fn(usize, &mut Vec<u8, Alloc<'_>>) -> Result<T, BootImageError> + Sync,
+    row: impl Fn(usize, &mut (&mut CapVec<u8>, Alloc<'_>)) -> Result<T, BootImageError> + Sync,
 ) -> Result<Scratch<'a, T>, BootImageError> {
     let mut rows = with alloc = alloc { Scratch::with_capacity(count) };
     if let Some((par, heap)) = workers {
-        let grain = count.div_ceil(par.workers() * 4).max(1);
+        let target = par.workers().saturating_mul(4);
+        let grain = (count / target + usize::from(count % target != 0)).max(1);
         let chunks = par.map_range(count, grain, alloc, |lo, hi| {
-            let mut scratch = Vec::new_in(heap.local());
+            let mut scratch = with alloc = heap.local() { Scratch::new() };
             // Only the shared allocator may cross the worker boundary.
             let shared = *heap;
             let mut chunk = with alloc = shared.local() {
@@ -729,7 +776,7 @@ fn image_rows<'a, T: Copy + Send>(
             };
             with alloc = shared.local() {
                 for i in lo..hi {
-                    chunk.push(row(i, &mut scratch)?);
+                    chunk.push(row(i, &mut (&mut *scratch, shared.local()))?);
                 }
             }
             Ok::<_, BootImageError>(chunk)
@@ -739,10 +786,13 @@ fn image_rows<'a, T: Copy + Send>(
             with alloc = alloc { rows.extend_from_slice(chunk.as_slice()); }
         }
     } else {
-        let mut scratch = Vec::new_in(alloc);
+        let mut scratch = with alloc = alloc { Scratch::new() };
         for i in 0..count {
-            with alloc = alloc { rows.push(row(i, &mut scratch)?); }
+            with alloc = alloc { rows.push(row(i, &mut (&mut *scratch, alloc))?); }
         }
+    }
+    if rows.len() != count {
+        return Err(BootImageError::BadSection { what: "incomplete image rows" });
     }
     Ok(rows)
 }
@@ -760,6 +810,14 @@ fn relro_sites<'a>(view: &'a RecordView<'a>) -> impl Iterator<Item = (u32, u32)>
     }))
 }
 
+fn aligned_offset(offset: usize, alignment: usize) -> Option<usize> {
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    let mask = alignment - 1;
+    offset.checked_add(mask).map(|end| end & !mask)
+}
+
 fn build_image_with_cx(
     head: StartHead,
     groups: &[GroupInput<'_>],
@@ -772,9 +830,15 @@ fn build_image_with_cx(
     let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol().0;
     let tls_ender_sym = blaze_ladder::tls_index::tls_ender_symbol().0;
 
+    // Every group binds a distinct slot. Bound the worker tables before decoding.
+    if groups.len() > MOST_SLOTS {
+        return Err(BootImageError::LimitExceeded { what: "groups", count: groups.len(), cap: MOST_SLOTS });
+    }
+    let bad_group = || BootImageError::BadSection { what: "group index" };
+    let bad_datum = || BootImageError::BadSection { what: "datum index" };
     // 1. Decode in parallel, retaining first occurrence order for shared datums.
     let decoded = image_rows(groups.len(), alloc, workers, |gi, _| {
-        let g = &groups[gi];
+        let g = groups.get(gi).ok_or_else(bad_group)?;
         let record = match g.proof {
             Some(proof) if core::ptr::eq(proof.bytes(), g.code_bytes) => blaze_tier::record::read_preverified(proof),
             Some(_) => Err(FormError::Digest),
@@ -793,20 +857,23 @@ fn build_image_with_cx(
     let mut datum_seen = guard(Map::<[u8; 32], (), _>::with_hasher(BuildKeyHasher::default()), alloc);
     let mut has_tls = false;
     let mut code_error = None;
-    for (gi, result) in decoded.iter().copied().enumerate() {
+    for (group, result) in groups.iter().zip(decoded.iter().copied()) {
         let (view, tls) = match result {
             Ok(row) => row,
             Err(why) => {
                 // The serial walk visited each group's datums before the next code record.
-                code_error = Some(BootImageError::DecodeCode { symbol: groups[gi].symbol, why });
+                code_error = Some(BootImageError::DecodeCode { symbol: group.symbol, why });
                 break;
             }
         };
         has_tls |= tls;
         with alloc = alloc {
             code_views.push(view);
-            for d in groups[gi].datums {
+            for d in group.datums {
                 if datum_seen.0.insert(d.symbol, ()).is_none() {
+                    if unique.len() >= MOST_STATICS {
+                        return Err(BootImageError::LimitExceeded { what: "statics", count: unique.len() + 1, cap: MOST_STATICS });
+                    }
                     unique.push(*d);
                 }
             }
@@ -816,7 +883,7 @@ fn build_image_with_cx(
     let code_views = code_views.as_slice();
     let unique = unique.as_slice();
     let all_datums = image_rows(unique.len(), alloc, workers, |i, _| {
-        let d = unique[i];
+        let d = unique.get(i).ok_or_else(bad_datum)?;
         let view = DatumView::read(d.bytes).map_err(|why| BootImageError::DecodeDatum { symbol: d.symbol, why })?;
         Ok((d.symbol, view))
     })?;
@@ -857,9 +924,10 @@ fn build_image_with_cx(
     };
 
     let mut group_slots = with alloc = alloc { Scratch::with_capacity(groups.len()) };
-    let mut bound_seen = guard(Map::<[u8; 32], (), _>::with_hasher(BuildKeyHasher::default()), alloc);
-    for g in groups {
-        if (with alloc = alloc { bound_seen.0.insert(g.symbol, ()) }).is_some() {
+    let mut bound_groups = guard(SymbolIndices::with_hasher(BuildKeyHasher::default()), alloc);
+    for (gi, g) in groups.iter().enumerate() {
+        let index = u32::try_from(gi).map_err(|_| BootImageError::Overflow { what: "group index" })?;
+        if (with alloc = alloc { bound_groups.0.insert(g.symbol, index) }).is_some() {
             return Err(BootImageError::DuplicateSlot { symbol: g.symbol });
         }
         let s = ensure_slot(g.symbol, &mut slot_list, &mut slot_map.0)?;
@@ -890,19 +958,49 @@ fn build_image_with_cx(
     }
 
     // 3. Layout pass 1: executable code slab [0 .. code_exec_len).
+    // The start list has no execution counts. Count real call sites to bound bodies
+    // only, leaving stubs and address-taken references out of the static graph.
+    let order = with alloc = alloc {
+        let mut lengths = Scratch::with_capacity(groups.len());
+        let mut edges = Scratch::new();
+        for &view in code_views {
+            let caller = u32::try_from(lengths.len()).map_err(|_| BootImageError::Overflow { what: "caller index" })?;
+            // Every successor has at least 16-byte alignment. Larger alignments
+            // depend on the chosen successor and are applied during placement.
+            let footprint = aligned_offset(view.code().len(), 1usize << LEAST_CODE_ALIGN)
+                .and_then(|len| u32::try_from(len).ok())
+                .ok_or_else(|| BootImageError::Overflow { what: "code footprint" })?;
+            lengths.push(footprint);
+            for_each_direct_call(view, |target| {
+                // BuildBinder also resolves outside calls to matching local slots.
+                if let Some(&callee) = bound_groups.0.get(&target.symbol.0) {
+                    with alloc = alloc { edges.push(CallEdge { caller, callee, weight: 1 }); }
+                }
+            });
+        }
+        guard(order_functions(&lengths, &[], &edges), alloc)
+    };
+    drop(bound_groups);
+    // Only physical code order changes. Keep every offset table indexed by input group.
+    let code_order = order.0.iter().map(|&gi| {
+        usize::try_from(gi).map_err(|_| BootImageError::Overflow { what: "group index" })
+    });
     let mut code_cursor = 0usize;
     let mut group_code_off = with alloc = alloc { Scratch::with_capacity(groups.len()) };
-    for view in code_views {
+    with alloc = alloc { group_code_off.resize(groups.len(), 0u32); }
+    for gi in code_order.clone() {
+        let gi = gi?;
+        let view = *code_views.get(gi).ok_or(BootImageError::BadSection { what: "group index" })?;
         // The record reader checks LEAST_CODE_ALIGN. Pad between bodies, never inside a PC range.
-        let align = 1usize << usize::from(view.code_align());
-        let off = code_cursor.checked_next_multiple_of(align).ok_or_else(|| BootImageError::Overflow { what: "code align" })?;
+        let align = 1usize.checked_shl(u32::from(view.code_align()))
+            .ok_or(BootImageError::Overflow { what: "code_align shift" })?;
+        let off = aligned_offset(code_cursor, align).ok_or_else(|| BootImageError::Overflow { what: "code align" })?;
         let end = off.checked_add(view.code().len()).ok_or_else(|| BootImageError::Overflow { what: "code len" })?;
-        with alloc = alloc {
-            group_code_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "code_off" })?);
-        }
+        *group_code_off.get_mut(gi).ok_or_else(bad_group)? =
+            u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "code_off" })?;
         code_cursor = end;
     }
-    let code_exec_len = code_cursor.checked_next_multiple_of(16).ok_or_else(|| BootImageError::Overflow { what: "code_exec_len" })?;
+    let code_exec_len = aligned_offset(code_cursor, 16).ok_or_else(|| BootImageError::Overflow { what: "code_exec_len" })?;
 
     // 4. Layout pass 1: non-executable area data (RO statics, relro, eh, TLS index words) + writable/zeroed data.
     let mut area_cursor = code_exec_len;
@@ -914,9 +1012,6 @@ fn build_image_with_cx(
     // 4a. Read-only and initialized writable statics first.
     let mut zeroed_indices = with alloc = alloc { Scratch::new() };
     for (di, &(sym, dview)) in all_datums.iter().enumerate() {
-        if static_list.len() >= MOST_STATICS {
-            return Err(BootImageError::LimitExceeded { what: "statics", count: static_list.len() + 1, cap: MOST_STATICS });
-        }
         let idx = u32::try_from(static_list.len()).map_err(|_| BootImageError::Overflow { what: "static index" })?;
         let align_usize = usize::try_from(dview.align()).map_err(|_| BootImageError::Overflow { what: "static align" })?;
         let align_u32 = u32::try_from(align_usize).map_err(|_| BootImageError::Overflow { what: "static align u32" })?;
@@ -924,7 +1019,7 @@ fn build_image_with_cx(
         let len_u32 = u32::try_from(len_usize).map_err(|_| BootImageError::Overflow { what: "static len u32" })?;
         match dview.place() {
             DatumPlace::ReadOnly => {
-                let off = area_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "ro static align" })?;
+                let off = aligned_offset(area_cursor, align_usize).ok_or_else(|| BootImageError::Overflow { what: "ro static align" })?;
                 area_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "ro static len" })?;
                 let off_u32 = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "ro static off" })?;
                 with alloc = alloc {
@@ -932,7 +1027,7 @@ fn build_image_with_cx(
                 }
             }
             DatumPlace::Writable => {
-                let off = data_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "rw static align" })?;
+                let off = aligned_offset(data_cursor, align_usize).ok_or_else(|| BootImageError::Overflow { what: "rw static align" })?;
                 data_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "rw static len" })?;
                 let off_u32 = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "rw static off" })?;
                 with alloc = alloc {
@@ -960,7 +1055,7 @@ fn build_image_with_cx(
         let st = static_list.get_mut(st_pos).ok_or_else(|| BootImageError::BadSection { what: "zeroed static index out of range" })?;
         let align_usize = usize::try_from(st.align).map_err(|_| BootImageError::Overflow { what: "zeroed align" })?;
         let len_usize = usize::try_from(st.len).map_err(|_| BootImageError::Overflow { what: "zeroed len" })?;
-        let off = data_reserved_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "zeroed off" })?;
+        let off = aligned_offset(data_reserved_cursor, align_usize).ok_or_else(|| BootImageError::Overflow { what: "zeroed off" })?;
         data_reserved_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "zeroed end" })?;
         st.off = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "zeroed off u32" })?;
     }
@@ -975,8 +1070,9 @@ fn build_image_with_cx(
                 group_relro_off.push(0);
             }
         } else {
-            let align = 1usize << usize::from(view.relro_align());
-            let off = area_cursor.checked_next_multiple_of(align).ok_or_else(|| BootImageError::Overflow { what: "relro align" })?;
+            let align = 1usize.checked_shl(u32::from(view.relro_align()))
+                .ok_or(BootImageError::Overflow { what: "relro_align shift" })?;
+            let off = aligned_offset(area_cursor, align).ok_or_else(|| BootImageError::Overflow { what: "relro align" })?;
             area_cursor = off.checked_add(view.relro().len()).ok_or_else(|| BootImageError::Overflow { what: "relro len" })?;
             with alloc = alloc {
                 group_relro_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "relro off" })?);
@@ -993,25 +1089,26 @@ fn build_image_with_cx(
     let eh_start = area_cursor;
     let group_code_off = group_code_off.as_slice();
     let sizes = image_rows(groups.len(), alloc, workers, |gi, scratch| {
-        let symbol = groups[gi].symbol;
-        let relro_fixes = relro_sites(&code_views[gi]).count();
-        let uw = code_views[gi].unwind().map_err(|why| BootImageError::Unwind { symbol, why })?;
+        let symbol = groups.get(gi).ok_or_else(bad_group)?.symbol;
+        let view = code_views.get(gi).ok_or_else(bad_group)?;
+        let relro_fixes = relro_sites(view).count();
+        let uw = view.unwind().map_err(|why| BootImageError::Unwind { symbol, why })?;
         if uw.frame().is_none() {
             return Ok((0, relro_fixes));
         }
-        let code_at = u64::from(geometry.area_start) + u64::from(group_code_off[gi]);
+        let code_at = u64::from(geometry.area_start) + u64::from(*group_code_off.get(gi).ok_or_else(bad_group)?);
         let parts = eh::entry(&uw, Placed { entry_at: 0, code_at, personality: personality_thunk }, scratch)
             .map_err(|why| BootImageError::Eh { symbol, why })?;
         let eh_fixes = 1 + usize::from(uw.lands()) + usize::from(parts.lsda.is_some());
-        Ok((scratch.len(), relro_fixes + eh_fixes))
+        Ok((scratch.0.len(), relro_fixes + eh_fixes))
     })?;
     let mut group_eh_off = with alloc = alloc { Scratch::with_capacity(groups.len()) };
     for &(len, _) in sizes.iter() {
         let offset = if len == 0 {
             NONE_U32
         } else {
-            let off = area_cursor.checked_next_multiple_of(8).ok_or(BootImageError::Overflow { what: "eh align" })?;
-            area_cursor = off.checked_add(len).ok_or(BootImageError::Overflow { what: "eh len" })?;
+            let off = aligned_offset(area_cursor, 8).ok_or_else(|| BootImageError::Overflow { what: "eh align" })?;
+            area_cursor = off.checked_add(len).ok_or_else(|| BootImageError::Overflow { what: "eh len" })?;
             u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "eh off" })?
         };
         with alloc = alloc {
@@ -1038,9 +1135,11 @@ fn build_image_with_cx(
         if static_list.len() >= MOST_STATICS {
             return Err(BootImageError::LimitExceeded { what: "statics", count: static_list.len() + 1, cap: MOST_STATICS });
         }
-        let desc_off = area_bytes_len.checked_next_multiple_of(16).ok_or_else(|| BootImageError::Overflow { what: "tls desc align" })?;
-        let desc_total = TLS_DESC_BYTES
-            .checked_add(usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls cap" })? * TLS_ROW_BYTES).ok_or_else(|| BootImageError::Overflow { what: "tls desc size" })?;
+        let desc_off = aligned_offset(area_bytes_len, 16).ok_or_else(|| BootImageError::Overflow { what: "tls desc align" })?;
+        let desc_total = usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls cap" })?
+            .checked_mul(TLS_ROW_BYTES)
+            .and_then(|rows| TLS_DESC_BYTES.checked_add(rows))
+            .ok_or(BootImageError::Overflow { what: "tls desc size" })?;
         let desc_end = desc_off.checked_add(desc_total).ok_or_else(|| BootImageError::Overflow { what: "tls desc end" })?;
         for (vi, &sym) in tls_symbols.iter().enumerate() {
             let Some(&tpl_idx) = static_map.0.get(&sym) else {
@@ -1121,7 +1220,7 @@ fn build_image_with_cx(
         .map(|(_, d)| d.words());
     let group_counts = sizes.iter().map(|&(_, n)| n);
     let fix_count = datum_counts.chain(group_counts).try_fold(0usize, |total, count| {
-        let count = total.checked_add(count).ok_or(BootImageError::Overflow { what: "fix count" })?;
+        let count = total.checked_add(count).ok_or_else(|| BootImageError::Overflow { what: "fix count" })?;
         if count > MOST_FIXES {
             return Err(BootImageError::LimitExceeded { what: "fixes", count, cap: MOST_FIXES });
         }
@@ -1132,6 +1231,9 @@ fn build_image_with_cx(
         fixes.resize(fix_count, FixEntry { offset: 0, index: 0, slab: Slab::Area, kind: FixKind::CodeBase });
     }
     let mut remaining = fixes.as_mut_slice();
+    if code_exec_len > relro_start || relro_start > eh_start || eh_start > area_bytes.0.len() {
+        return Err(BootImageError::BadSection { what: "slab boundaries" });
+    }
     let (exec, ro) = area_bytes.0.split_at_mut(code_exec_len);
     let (statics, rest) = ro.split_at_mut(relro_start - code_exec_len);
     let (relro, eh_bytes) = rest.split_at_mut(eh_start - relro_start);
@@ -1142,25 +1244,28 @@ fn build_image_with_cx(
         if matches!(dview.place(), DatumPlace::Zeroed { .. }) {
             continue;
         }
-        let st = static_list[di];
+        let st = static_list.get(di).ok_or_else(bad_datum)?;
         let dst = match st.room {
             Slab::Area => ro_cursor.take(st.off, dview.bytes().len())?,
             Slab::Data => rw_cursor.take(st.off, dview.bytes().len())?,
         };
+        if dview.words() > remaining.len() {
+            return Err(BootImageError::BadSection { what: "datum fix range" });
+        }
         let (row_fixes, rest) = remaining.split_at_mut(dview.words());
         remaining = rest;
         with alloc = alloc { datum_jobs.push((di, dst, row_fixes)); }
     }
     place_rows(datum_jobs.as_mut_slice(), alloc, workers, |_, (di, dst, row_fixes), _| {
-        let (sym, dview) = all_datums[*di];
-        let st = static_list[*di];
+        let &(sym, dview) = all_datums.get(*di).ok_or_else(bad_datum)?;
+        let st = static_list.get(*di).ok_or_else(bad_datum)?;
         let base_at = match st.room {
             Slab::Area => u64::from(geometry.area_start) + u64::from(st.off),
             Slab::Data => u64::from(st.off),
         };
         let mut binder = binder_for_row();
         let filled = datum::fill(&dview, CodeSymbol(sym), base_at, &mut binder, dst);
-        if let Some(why) = binder.refused.take() {
+        if let Some(why) = blaze_own::take_option(&mut binder.refused) {
             return Err(why);
         }
         filled.map_err(|why| BootImageError::Fill { symbol: sym, why })?;
@@ -1185,28 +1290,31 @@ fn build_image_with_cx(
     })?;
     drop(datum_jobs);
 
-    let mut exec_cursor = SlabCursor { rest: exec, offset: 0 };
     let mut relro_cursor = SlabCursor { rest: relro, offset: relro_start };
     let mut eh_cursor = SlabCursor { rest: eh_bytes, offset: eh_start };
     let mut destinations = with alloc = alloc { Scratch::with_capacity(groups.len()) };
     for (gi, g) in groups.iter().enumerate() {
-        let view = code_views[gi];
-        let code_off = group_code_off[gi];
-        let relro_off = group_relro_off[gi];
-        let (eh_len, group_fixes) = sizes[gi];
+        let view = code_views.get(gi).ok_or_else(bad_group)?;
+        let code_off = *group_code_off.get(gi).ok_or_else(bad_group)?;
+        let relro_off = *group_relro_off.get(gi).ok_or_else(bad_group)?;
+        let &(eh_len, group_fixes) = sizes.get(gi).ok_or_else(bad_group)?;
+        if group_fixes > remaining.len() {
+            return Err(BootImageError::BadSection { what: "group fix range" });
+        }
         let (row_fixes, rest) = remaining.split_at_mut(group_fixes);
         remaining = rest;
         with alloc = alloc {
             destinations.push(GroupDest {
-                code: exec_cursor.take(code_off, view.code().len())?,
+                code: &mut [],
                 relro: relro_cursor.take(relro_off, view.relro().len())?,
-                eh: eh_cursor.take(group_eh_off[gi], eh_len)?,
+                eh: eh_cursor.take(*group_eh_off.get(gi).ok_or_else(bad_group)?, eh_len)?,
                 fixes: row_fixes,
                 span: None,
             });
         }
-        let slot = usize::try_from(group_slots[gi]).map_err(|_| BootImageError::Overflow { what: "slot index" })?;
-        slot_list[slot] = SlotEntry {
+        let slot = usize::try_from(*group_slots.get(gi).ok_or_else(bad_group)?)
+            .map_err(|_| BootImageError::Overflow { what: "slot index" })?;
+        *slot_list.get_mut(slot).ok_or(BootImageError::BadSection { what: "slot index" })? = SlotEntry {
             symbol: g.symbol,
             record_id: g.record_id,
             code_off,
@@ -1216,21 +1324,30 @@ fn build_image_with_cx(
             flags: g.slot_flags & SLOT_FLAGS_KNOWN,
         };
     }
+    // SlabCursor must split the executable slab monotonically. Attach these slices
+    // to the existing jobs so relro, EH, fix ranges and diagnostics stay in wire order.
+    let mut exec_cursor = SlabCursor { rest: exec, offset: 0 };
+    for gi in code_order.clone() {
+        let gi = gi?;
+        let off = *group_code_off.get(gi).ok_or_else(bad_group)?;
+        let len = code_views.get(gi).ok_or_else(bad_group)?.code().len();
+        destinations.get_mut(gi).ok_or_else(bad_group)?.code = exec_cursor.take(off, len)?;
+    }
     let group_slots = group_slots.as_slice();
     let group_relro_off = group_relro_off.as_slice();
     let group_eh_off = group_eh_off.as_slice();
     place_rows(destinations.as_mut_slice(), alloc, workers, |gi, dst, eh_scratch| {
-        let g = &groups[gi];
-        let view = code_views[gi];
-        let code_off = group_code_off[gi];
+        let g = groups.get(gi).ok_or_else(bad_group)?;
+        let view = *code_views.get(gi).ok_or_else(bad_group)?;
+        let code_off = *group_code_off.get(gi).ok_or_else(bad_group)?;
         let code_len = u32::try_from(dst.code.len()).map_err(|_| BootImageError::Overflow { what: "code_len" })?;
-        let relro_off = group_relro_off[gi];
+        let relro_off = *group_relro_off.get(gi).ok_or_else(bad_group)?;
         let code_at = u64::from(geometry.area_start) + u64::from(code_off);
         let relro_at = u64::from(geometry.area_start) + u64::from(relro_off);
         let mut binder = binder_for_row();
         let mut entries = dst.fixes.iter_mut();
         let mut emit = |fix| {
-            *entries.next().ok_or(BootImageError::BadSection { what: "too many group fixes" })? = fix;
+            *entries.next().ok_or_else(|| BootImageError::BadSection { what: "too many group fixes" })? = fix;
             Ok::<(), BootImageError>(())
         };
         let placed = place_resolved(
@@ -1242,14 +1359,14 @@ fn build_image_with_cx(
             dst.relro,
             g.values,
         );
-        if let Some(why) = binder.refused.take() {
+        if let Some(why) = blaze_own::take_option(&mut binder.refused) {
             return Err(why);
         }
         placed.map_err(|why| BootImageError::Place { symbol: g.symbol, why })?;
 
         // Placement already included the addend. Rebase only the target base.
         for (at, target_index) in relro_sites(&view) {
-            let fix_off = relro_off.checked_add(at).ok_or(BootImageError::Overflow { what: "relro word off" })?;
+            let fix_off = relro_off.checked_add(at).ok_or_else(|| BootImageError::Overflow { what: "relro word off" })?;
             let (kind, index) = match target_index {
                 OWN_CODE | OWN_RELRO => (FixKind::CodeBase, 0),
                 t_idx => {
@@ -1260,16 +1377,17 @@ fn build_image_with_cx(
             emit(FixEntry { offset: fix_off, index, slab: Slab::Area, kind })?;
         }
 
-        let eh_off = group_eh_off[gi];
+        let eh_off = *group_eh_off.get(gi).ok_or_else(bad_group)?;
         if eh_off != NONE_U32 {
             let uw = view.unwind().map_err(|why| BootImageError::Unwind { symbol: g.symbol, why })?;
             let entry_at = u64::from(geometry.area_start) + u64::from(eh_off);
             let parts = eh::entry(&uw, Placed { entry_at, code_at, personality: personality_thunk }, eh_scratch)
                 .map_err(|why| BootImageError::Eh { symbol: g.symbol, why })?;
+            let eh_scratch = eh_scratch.0.as_slice();
             if dst.eh.len() != eh_scratch.len() {
                 return Err(BootImageError::BadSection { what: "EH size changed during placement" });
             }
-            dst.eh.copy_from_slice(eh_scratch.as_slice());
+            dst.eh.copy_from_slice(eh_scratch);
 
             // Verify exact ABSPTR byte offsets written by `blaze_code::eh::entry` before recording fixes.
             if uw.lands() {
@@ -1304,7 +1422,7 @@ fn build_image_with_cx(
                     code_hi_off: code_off + code_len,
                     eh_at_off: eh_off,
                     eh_len,
-                    slot: group_slots[gi],
+                    slot: *group_slots.get(gi).ok_or_else(bad_group)?,
                 });
             }
         }
@@ -1314,7 +1432,8 @@ fn build_image_with_cx(
         Ok(())
     })?;
     let mut unwind_spans = with alloc = alloc { Scratch::with_capacity(groups.len()) };
-    for span in destinations.iter().filter_map(|dst| dst.span) {
+    for gi in code_order {
+        let Some(span) = destinations.get(gi?).ok_or_else(bad_group)?.span else { continue };
         if unwind_spans.len() >= MOST_UNWIND_SPANS {
             return Err(BootImageError::LimitExceeded { what: "unwind_spans", count: unwind_spans.len() + 1, cap: MOST_UNWIND_SPANS });
         }
@@ -1381,11 +1500,14 @@ fn build_image_with_cx(
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&opt_digest);
         out.extend_from_slice(&[0u8; 8]);
-        debug_assert_eq!(out.len() - start_pos, TABLE_START);
+        if out.len().checked_sub(start_pos) != Some(TABLE_START) {
+            out.truncate(start_pos);
+            return Err(BootImageError::BadSection { what: "header table offset" });
+        }
         out.extend_from_slice(&[0; HEADER_LEN - TABLE_START]);
 
         let pad8 = |buf: &mut CapVec<u8>, base: usize| {
-            while !(buf.len() - base).is_multiple_of(8) {
+            while (buf.len() - base) % 8 != 0 {
                 with alloc = alloc { buf.push(0); }
             }
         };
@@ -1411,13 +1533,17 @@ fn build_image_with_cx(
         }
         pad8(out, start_pos);
 
+        let slab_byte = |slab| match slab {
+            Slab::Area => 0,
+            Slab::Data => 1,
+        };
         // Section 4: statics (48 bytes each)
         for st in static_list {
             out.extend_from_slice(&st.symbol);
             out.extend_from_slice(&st.off.to_le_bytes());
             out.extend_from_slice(&st.len.to_le_bytes());
             out.extend_from_slice(&st.align.to_le_bytes());
-            out.push(st.room as u8);
+            out.push(slab_byte(st.room));
             out.extend_from_slice(&[0u8; 3]);
         }
         pad8(out, start_pos);
@@ -1450,8 +1576,12 @@ fn build_image_with_cx(
         for fix in fixes.iter() {
             out.extend_from_slice(&fix.offset.to_le_bytes());
             out.extend_from_slice(&fix.index.to_le_bytes());
-            out.push(fix.slab as u8);
-            out.push(fix.kind as u8);
+            out.push(slab_byte(fix.slab));
+            out.push(match fix.kind {
+                FixKind::CodeBase => 0,
+                FixKind::DataBase => 1,
+                FixKind::Outside => 2,
+            });
             out.extend_from_slice(&[0u8; 2]);
         }
         pad8(out, start_pos);
@@ -1468,16 +1598,18 @@ fn build_image_with_cx(
         pad8(out, start_pos);
     }
 
-    let total_len = out.len() - start_pos;
+    let total_len = out.len().checked_sub(start_pos).ok_or(BootImageError::BadSection { what: "image start" })?;
     if total_len > MOST_IMAGE_BYTES {
         out.truncate(start_pos);
         return Err(BootImageError::Oversized { len: total_len });
     }
-    let bytes = &mut out.as_mut_slice()[start_pos..];
+    let bytes = out.as_mut_slice().get_mut(start_pos..).ok_or(BootImageError::BadSection { what: "image start" })?;
     let sealed = if let Some((par, _)) = workers {
         blaze_launch_rt::bzex::seal_image_with(bytes, |jobs| {
             // CxPar assigns contiguous ranges. Separate the code and RO slabs.
-            jobs.swap(1, jobs.len() / 2);
+            if jobs.len() > 1 {
+                jobs.swap(1, jobs.len() / 2);
+            }
             par.for_each_mut_chunks(jobs, 1, |_, batch| {
                 for job in batch {
                     job.hash();
@@ -1507,47 +1639,70 @@ impl<'a> SlabCursor<'a> {
             return Ok(&mut []);
         }
         let off = usize::try_from(off).map_err(|_| BootImageError::Overflow { what: "slab offset" })?;
-        let gap = off.checked_sub(self.offset).ok_or(BootImageError::BadSection { what: "overlapping slab rows" })?;
-        let (row, rest) = core::mem::take(&mut self.rest).get_mut(gap..)
-            .and_then(|tail| tail.split_at_mut_checked(len))
-            .ok_or(BootImageError::BadSection { what: "slab row out of range" })?;
+        let gap = off.checked_sub(self.offset).ok_or_else(|| BootImageError::BadSection { what: "overlapping slab rows" })?;
+        let tail = core::mem::take(&mut self.rest).get_mut(gap..)
+            .filter(|tail| len <= tail.len())
+            .ok_or_else(|| BootImageError::BadSection { what: "slab row out of range" })?;
+        let (row, rest) = tail.split_at_mut(len);
         self.offset = off + len;
         self.rest = rest;
         Ok(row)
     }
 }
 
-// The error slot belongs to the chunk, so failures are reported in image order.
+// Workers borrow disjoint output slots. Pop from the end so that the last
+// error retained is the first one in image order, independent of completion.
 fn place_rows<T: Send>(
     rows: &mut [T],
     alloc: Alloc<'_>,
     workers: Option<&Workers<'_>>,
-    place: impl Fn(usize, &mut T, &mut Vec<u8, Alloc<'_>>) -> Result<(), BootImageError> + Sync,
+    place: impl Fn(usize, &mut T, &mut (&mut CapVec<u8>, Alloc<'_>)) -> Result<(), BootImageError> + Sync,
 ) -> Result<(), BootImageError> {
     let run = |start: usize, chunk: &mut [T], local: Alloc<'_>| {
-        let mut scratch = Vec::new_in(local);
+        let mut scratch = with alloc = local { Scratch::new() };
         for (i, row) in chunk.iter_mut().enumerate() {
-            place(start + i, row, &mut scratch)?;
+            place(start + i, row, &mut (&mut *scratch, local))?;
         }
         Ok(())
     };
     let Some((par, heap)) = workers else {
         return run(0, rows, alloc);
     };
-    let grain = rows.len().div_ceil(par.workers()).max(1);
-    let mut chunks = with alloc = alloc { Scratch::with_capacity(rows.len().div_ceil(grain)) };
-    for chunk in rows.chunks_mut(grain) {
-        with alloc = alloc { chunks.push((chunk, None)); }
+    let width = par.workers();
+    let grain = (rows.len() / width + usize::from(rows.len() % width != 0)).max(1);
+    let count = rows.len() / grain + usize::from(rows.len() % grain != 0);
+    let mut results = with alloc = alloc { Scratch::with_capacity(count) };
+    for _ in 0..count {
+        with alloc = alloc { results.push(None); }
     }
-    par.for_each_mut_chunks(chunks.as_mut_slice(), 1, |i, batch| {
-        for (chunk, result) in batch {
-            *result = Some(run(i * grain, chunk, heap.local()));
+    {
+        let mut jobs = with alloc = alloc { Scratch::with_capacity(count) };
+        for (chunk, slot) in rows.chunks_mut(grain).zip(results.as_mut_slice()) {
+            with alloc = alloc { jobs.push((chunk, slot)); }
         }
-    });
-    for (_, result) in chunks.iter_mut() {
-        result.take().ok_or(BootImageError::BadSection { what: "unfinished placement chunk" })??;
+        par.for_each_mut_chunks(jobs.as_mut_slice(), 1, |start, batch| {
+            for (i, (chunk, slot)) in batch.iter_mut().enumerate() {
+                **slot = Some(if slot.is_some() {
+                    Err(BootImageError::BadSection { what: "placement chunk ran twice" })
+                } else {
+                    run((start + i) * grain, chunk, heap.local())
+                });
+            }
+        });
     }
-    Ok(())
+    let mut first = Ok(());
+    while let Some(result) = results.pop() {
+        let why = match result {
+            Some(Ok(())) => continue,
+            Some(Err(why)) => why,
+            None => BootImageError::BadSection { what: "unfinished placement chunk" },
+        };
+        if let Err(later) = first {
+            bstd::error::ignored(later, Ignore::AfterEarlierChunk);
+        }
+        first = Err(why);
+    }
+    first
 }
 
 struct GroupDest<'a> {
@@ -1592,7 +1747,7 @@ fn collect_outside(
         if let Some(&idx) = table.map.get(&sym) {
             if !weak {
                 let i = usize::try_from(idx).map_err(|_| BootImageError::Overflow { what: "outside index" })?;
-                let row = table.list.get_mut(i).ok_or(BootImageError::BadSection { what: "outside index out of range" })?;
+                let row = table.list.get_mut(i).ok_or_else(|| BootImageError::BadSection { what: "outside index out of range" })?;
                 row.weak = false;
             }
             return Ok(());
@@ -1661,7 +1816,7 @@ struct BuildBinder<'b> {
 
 impl BuildBinder<'_> {
     fn outside_index(&self, symbol: [u8; 32]) -> Result<u32, BootImageError> {
-        self.outside_map.get(&symbol).copied().ok_or(BootImageError::MissingOutsideName { symbol })
+        self.outside_map.get(&symbol).copied().ok_or_else(|| BootImageError::MissingOutsideName { symbol })
     }
 
     fn fix_for_value(&self, target: Target) -> Result<(FixKind, u32), BootImageError> {
@@ -1824,26 +1979,30 @@ pub(crate) fn standing(
     alloc: Alloc<'_>,
 ) -> bool {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
-    let mut own = ByHash::with_capacity_in(data.len(), alloc);
-    for datum in data {
-        own.insert(datum.symbol.0, ());
+    let mut own = with alloc = alloc {
+        guard(Set::with_capacity_and_hasher(data.len().min(MOST_STATICS), BuildKeyHasher::default()), alloc)
+    };
+    with alloc = alloc {
+        for datum in data {
+            own.0.insert(datum.symbol.0);
+        }
     }
-    named.all(|s| s.0 == descriptor || available(&s.0) || own.contains_key(&s.0))
+    named.all(|s| s.0 == descriptor || available(&s.0) || own.0.contains(&s.0))
 }
 
 pub(crate) fn filter_standing_groups<'b, 'a>(
     groups: impl Iterator<Item = TodayGroup<'b>>,
     alloc: Alloc<'a>,
 ) -> Scratch<'a, TodayGroup<'b>> {
-    let mut available = ByHash::new_in(alloc);
+    let mut available = guard(Set::with_hasher(BuildKeyHasher::default()), alloc);
     let mut kept = with alloc = alloc { Scratch::new() };
     for group in groups {
         let view = group.view();
-        if standing(|sym| available.contains_key(sym), view.data(), view.named(), alloc) {
-            for datum in view.data() {
-                available.insert(datum.symbol.0, ());
-            }
+        if standing(|sym| available.0.contains(sym), view.data(), view.named(), alloc) {
             with alloc = alloc {
+                for datum in view.data() {
+                    available.0.insert(datum.symbol.0);
+                }
                 kept.push(group);
             }
         }
@@ -1922,13 +2081,13 @@ where
 {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     let mut available = ByHash::new_in(alloc);
-    let mut symbols = ByHash::new_in(alloc);
+    let mut symbols = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
     let mut staged = with alloc = alloc { Scratch::new() };
     let mut result = BootImageBuild::default();
     let mut vtables = crate::run_bytes::VtableCache::new(alloc);
     for (code, data, mut named, chunks) in groups {
         let mut baseline = None;
-        let mut datums = with alloc = alloc { Scratch::with_capacity(data.len()) };
+        let mut datums = with alloc = alloc { Scratch::with_capacity(data.len().min(MOST_STATICS)) };
         let mut missing = if standing(|sym| available.contains_key(sym), data.clone(), named.clone(), alloc) {
             crate::run_bytes::admit_code(code, front, store, |bytes, _, entry| {
                 baseline = Some((bytes, entry.bytes(), entry.proof()));
@@ -1957,18 +2116,18 @@ where
             result.first_omission.get_or_insert(reason);
             continue;
         }
-        let (code_bytes, entry, proof) = baseline.ok_or(BootImageError::BadSection { what: "admitted code without entry" })?;
+        let (code_bytes, entry, proof) = baseline.ok_or_else(|| BootImageError::BadSection { what: "admitted code without entry" })?;
         for (symbol, _) in datums.iter() {
             available.insert(*symbol, ());
         }
-        symbols.insert(code.symbol.0, code);
+        with alloc = alloc { symbols.0.insert(code.symbol.0, code); }
         let mut values = with alloc = alloc { Scratch::new() };
         with alloc = alloc {
             for chunk in chunks {
                 values.extend_from_slice(chunk);
             }
         }
-        let slot_flags = if no_tierup.is_some_and(|set| set.contains_key(&code.symbol.0)) {
+        let slot_flags = if no_tierup.map_or(false, |set| set.contains_key(&code.symbol.0)) {
             SLOT_FLAG_NO_TIERUP
         } else {
             0
@@ -2006,6 +2165,7 @@ where
         }
     }
     let mut inputs = with alloc = alloc { Scratch::with_capacity(staged.len()) };
+    let symbols = &symbols.0;
     for (sg, &(from, to)) in staged.iter().zip(datum_spans.iter()) {
         let datums = flat_datums.get(from..to).ok_or_else(|| BootImageError::BadSection { what: "datum span out of range" })?;
         let mut input = GroupInput {
@@ -2022,7 +2182,7 @@ where
         // A declaration introduced by optimized code alone is insufficient.
         let promoted = opt.and_then(|map| map.get(&sg.symbol)).filter(|promoted| {
             symbols.get(&sg.symbol) == Some(&promoted.baseline)
-                && promoted.inlined.iter().all(|(s, key)| symbols.get(s).is_some_and(|r| r.key.0.0 == *key))
+                && promoted.inlined.iter().all(|(s, key)| symbols.get(s).map_or(false, |r| r.key.0.0 == *key))
         });
         if let Some(promoted) = promoted {
             let view = blaze_tier::record::read_preverified(promoted.code_bytes)
@@ -2035,7 +2195,7 @@ where
             };
             if let Some(names_tls_desc) = admitted_opt(
                 sg.symbol, promoted, head.personality.is_some(),
-                |target| symbols.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0)),
+                |target| symbols.contains_key(&target.0) || cold.as_ref().map_or(false, |set| set.contains(&target.0)),
                 &available,
             )? {
                 input.record_id = promoted.record_id;
@@ -2174,7 +2334,7 @@ fn load_extent<D: Driver>(
     let Some(held) = lent.get(&keys.record).map_err(BootImageError::Cas)? else {
         return Ok(None);
     };
-    if held.tag != ReservedTag::Image.tag() || held.bytes.len() as u64 != extent.len
+    if held.tag != ReservedTag::Image.tag() || bstd::int::Cast::<usize, u64>::widen(held.bytes.len()) != extent.len
         || blaze_launch_rt::bzex::record_id(held.bytes) != extent.id.0
     {
         return Err(BootImageError::DigestMismatch);
@@ -2273,16 +2433,76 @@ pub(crate) fn load_bin_frontier<'m, D: Driver>(
     Ok(Some((ptr, frec, held.bytes)))
 }
 
+/// The image and its walk frontier have a single lifetime under GC.
+#[derive(Clone, Copy)]
+pub(crate) struct WarmRoot {
+    pub(crate) root_id: ContentId,
+    pub(crate) keys: [CasKey; 5],
+}
+
+pub(crate) struct WarmImage<'m> {
+    pub(crate) view: ImageView<'m>,
+    pub(crate) frontier: &'m [u8],
+    pub(crate) record: CasKey,
+    pub(crate) root: WarmRoot,
+}
+
+pub(crate) fn load_warm_image<'m, D: Driver>(
+    cx: &Cx,
+    records_dir: &Dir<ReadWrite>,
+    lent: &'m Lent<D, StoreAlloc>,
+    key: ImageKey,
+    head: StartHead,
+    geom: Geometry,
+) -> Result<Option<WarmImage<'m>>, BootImageError> {
+    let Some((keys, bytes)) = load_cas(lent, key)? else { return Ok(None) };
+    let record = keys.record;
+    // load_cas authenticated the outer record digest on this immutable slice.
+    // Verify its inline extents without hashing the entire record a second time.
+    let view = ImageView::verify(bytes)?;
+    if view.header.entry_symbol != head.line.symbol.0 || view.header.geometry != geom {
+        return Ok(None);
+    }
+    let Some((ptr, rec, frontier)) = load_bin_frontier(lent, record)? else { return Ok(None) };
+    materialize_record(cx, records_dir, record, bytes)?;
+    let root = WarmRoot { root_id: key.root_id(), keys: keys.with_companion(ptr, rec) };
+    Ok(Some(WarmImage { view, frontier, record, root }))
+}
+
+pub(crate) fn save_warm_image<D: Driver>(
+    cx: &Cx,
+    records_dir: &Dir<ReadWrite>,
+    lent: &Lent<D, StoreAlloc>,
+    key: ImageKey,
+    bytes: &[u8],
+    frontier: &[u8],
+) -> Result<(CasKey, WarmRoot), BootImageError> {
+    let keys = save_cas(lent, key, bytes)?;
+    let (ptr, rec) = save_bin_frontier(lent, keys.record, frontier)?;
+    materialize_record(cx, records_dir, keys.record, bytes)?;
+    Ok((keys.record, WarmRoot { root_id: key.root_id(), keys: keys.with_companion(ptr, rec) }))
+}
+
 fn record_path(record: CasKey) -> Result<Path, BootImageError> {
     let name = record_file_name(record);
     let text = core::str::from_utf8(&name).map_err(|_| BootImageError::BadSection { what: "file name not UTF-8" })?;
     Path::new(text).map_err(BootImageError::Path)
 }
 
-const READ_ONLY: FileMode = match FileMode::new(0o444) {
-    Ok(mode) => mode,
-    Err(_) => panic!("invalid boot extent permissions"),
+const BOOT_MODE: Option<FileMode> = match FileMode::new(0o444) {
+    Ok(mode) => Some(mode),
+    Err(_) => None,
 };
+
+#[cfg(test)]
+const READ_ONLY: FileMode = match BOOT_MODE {
+    Some(mode) => mode,
+    None => panic!("invalid boot extent permissions"),
+};
+
+fn boot_mode() -> Result<FileMode, BootImageError> {
+    BOOT_MODE.ok_or(BootImageError::BadSection { what: "invalid boot extent permissions" })
+}
 
 /// The digest path comes from the authenticated LocalStore manifest. Only borrow the
 /// immutable inode for planning. Both parent and launcher authenticate it before use.
@@ -2302,14 +2522,14 @@ fn mapped_record(
         }
     }
     // A writable or truncated copy needs fresh publication from verified bytes.
-    if meta.mode & 0o7777 != READ_ONLY.bits() || meta.look.len != len {
+    if meta.mode & 0o7777 != boot_mode()?.bits() || meta.look.len != len {
         return Ok(None);
     }
-    if len < HEADER_LEN as u64 || len > MOST_IMAGE_BYTES as u64 {
+    if len < bstd::int::Cast::<usize, u64>::widen(HEADER_LEN) || len > bstd::int::Cast::<usize, u64>::widen(MOST_IMAGE_BYTES) {
         return Err(BootImageError::BadSection { what: "invalid boot extent length" });
     }
     let mapping = dir.map_read(cx, path).map_err(BootImageError::Fs)?;
-    if mapping.bytes().len() as u64 != len {
+    if bstd::int::Cast::<usize, u64>::widen(mapping.bytes().len()) != len {
         return Err(BootImageError::DigestMismatch);
     }
     Ok(Some(mapping))
@@ -2324,6 +2544,7 @@ fn publish_record(
     bytes: &[u8],
 ) -> Result<(), BootImageError> {
     blaze_launch_rt::bzex::image_header(bytes).map_err(BootImageError::from_bzex)?;
+    let read_only = boot_mode()?;
     let stage = dir.temp_dir(cx, "bzex", Unsynced::No).map_err(|why| match why {
         TempDirError::Fs(why) => BootImageError::Fs(why),
         TempDirError::Name(why) => BootImageError::Path(why),
@@ -2337,12 +2558,12 @@ fn publish_record(
         // or loses its read-only bit. mapped_record rejects either state.
         if cfg!(windows) && !cx.is_simulated() {
             dir.publish_synced(cx, &staged, Content::bytes(bytes))?;
-            dir.set_mode(cx, &staged, READ_ONLY, Durable::No)?;
+            dir.set_mode(cx, &staged, read_only, Durable::No)?;
             return dir.rename_replacing(cx, &staged, path, Durable::No);
         }
         // Sync bytes and read-only mode together, then the destination name.
         dir.publish_unsynced(cx, &staged, Content::bytes(bytes), Unsynced::No)?;
-        dir.set_mode_synced(cx, &staged, READ_ONLY)?;
+        dir.set_mode_synced(cx, &staged, read_only)?;
         dir.rename_replacing(cx, &staged, path, Durable::No)?;
         dir.sync_names(cx)
     })();
@@ -2364,7 +2585,7 @@ pub(crate) fn materialize_record(
     bytes: &[u8],
 ) -> Result<(), BootImageError> {
     let path = record_path(record)?;
-    if let Some(mapping) = mapped_record(cx, records_dir, &path, bytes.len() as u64)? {
+    if let Some(mapping) = mapped_record(cx, records_dir, &path, bstd::int::Cast::<usize, u64>::widen(bytes.len()))? {
         // An intact header does not certify the code pages under this name.
         if mapping.bytes() != bytes {
             return Err(BootImageError::DigestMismatch);
@@ -2378,7 +2599,7 @@ pub(crate) fn materialize_record(
 
 /// Return the mapping that owns the caller's structural ImageView. A warm hit
 /// consults only the pointer and manifest, never the packed CAS image. The caller
-/// must use ImageView::verify_record before relying on the mapped contents.
+/// must verify the record (or reopen an exact checkpoint) before using it.
 pub(crate) fn find_and_materialize<D: Driver>(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
@@ -2421,14 +2642,25 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BootImageBuild, BootImageError, BootImageMissReason, ByHash, CapVec, CasKey,
+        Certificate, CodeStore, CodeSymbol, Content, ContentId, Datum, DatumInput, Durable,
+        EntryError, EntryForm, EntryKind, ExtentManifestMode, ExtentRef, FLAG_CLOSED_PREFIX,
+        FLAG_HAS_TLS, FLAG_OPT_PROMOTED, FileMode, Front, Geometry, Group, GroupInput, HEADER_LEN,
+        ImageKey, ImageView, Isa, LentError, ManifestRole, NONE_U32, Namespace, OWN_CODE, OWN_RELRO,
+        OptOverride, ParentError, Path, READ_ONLY, ReservedTag, Row, SLOT_FLAG_NO_TIERUP,
+        SLOT_FLAG_OPT, Scratch, Space, StartHead, StoreError, Symbol, Target, UnifiedExtentManifest,
+        build_from_groups_with_opt, build_image, build_image_par, find_and_materialize, guard,
+        load_cas, manifest_target, materialize_record, probe_cas, read_record, read_u32,
+        rebase_buffers, record_file_name, record_path, save_cas,
+    };
     use blaze_code::datum::{Datum as CodeDatum, OWN_DATUM, Place as DatumPlace};
     use blaze_code::record::{PositionField, PositionPart, PositionRow, Word};
     use blaze_code::unwind::{Action, Frame as UnwindFrame, Row as UnwindRow};
     use blaze_ladder::code_records::{CodeClass, CodeKey, MemoryStore};
     use blaze_ladder::run::special::EntryLine;
     use blaze_launch::wire::RecordId;
-    use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+    use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded, seal};
     use crate::run_parent::{Gate, Publication, Start};
 
     fn make_test_code_record<'a>(
@@ -2438,7 +2670,7 @@ mod tests {
         outside_name: &str,
         with_unwind: bool,
         with_position: bool,
-    ) -> Vec<u8, Alloc<'a>> {
+    ) -> RecordBytes<'a> {
         let mut rec = Emitted::new_in(alloc);
         // Standard AArch64 prologue (0..8) followed by call/load/relro sites:
         // 0..8:   stp x29, x30, [sp, #-16]!; mov x29, sp
@@ -2458,69 +2690,71 @@ mod tests {
             0x9100_0021, // add x1, x1, #0
             0xd65f_03c0, // ret
         ];
-        for inst in insts {
-            rec.code.extend_from_slice(&inst.to_le_bytes());
-        }
-        // Relro: 40 bytes = 5 words:
-        // [0..8]: OWN_CODE + 4
-        // [8..16]: Func(callee) thunk
-        // [16..24]: Static(static_sym) + 8
-        // [24..32]: Outside(outside_name)
-        // [32..40]: position slot (u32 line + u32 col)
-        rec.relro.resize(40, 0);
-        let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee_sym) });
-        let t_static = rec.target(Target { space: Space::Static, symbol: CodeSymbol(static_sym) });
-        let t_outside = rec.outside(outside_name);
-        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
-        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
-        rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_static, addend: 0 });
-        rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_static, addend: 0 });
-        rec.relocs.push(Reloc { at: 28, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 0 });
-        rec.relocs.push(Reloc { at: 32, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend: 0 });
-        rec.words.push(Word { at: 0, target: OWN_CODE, addend: 4 });
-        rec.words.push(Word { at: 8, target: t_callee, addend: 0 });
-        rec.words.push(Word { at: 16, target: t_static, addend: 8 });
-        rec.words.push(Word { at: 24, target: t_outside, addend: 0 });
-        if with_position {
-            rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 32, item: 7, site: 1, field: PositionField::Line });
-            rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 36, item: 7, site: 1, field: PositionField::Col });
-        }
-        if with_unwind {
-            rec.unwind_frame = Some(UnwindFrame::PLAIN);
-            rec.unwind.push(UnwindRow { start: 8, len: 12, landing: 36, action: Action::Cleanup });
+        with alloc = alloc {
+            for inst in insts {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            // Relro: 40 bytes = 5 words:
+            // [0..8]: OWN_CODE + 4
+            // [8..16]: Func(callee) thunk
+            // [16..24]: Static(static_sym) + 8
+            // [24..32]: Outside(outside_name)
+            // [32..40]: position slot (u32 line + u32 col)
+            rec.relro.resize(40, 0);
+            let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee_sym) });
+            let t_static = rec.target(Target { space: Space::Static, symbol: CodeSymbol(static_sym) });
+            let t_outside = rec.outside(outside_name);
+            rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
+            rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
+            rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_static, addend: 0 });
+            rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_static, addend: 0 });
+            rec.relocs.push(Reloc { at: 28, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 0 });
+            rec.relocs.push(Reloc { at: 32, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend: 0 });
+            rec.words.push(Word { at: 0, target: OWN_CODE, addend: 4 });
+            rec.words.push(Word { at: 8, target: t_callee, addend: 0 });
+            rec.words.push(Word { at: 16, target: t_static, addend: 8 });
+            rec.words.push(Word { at: 24, target: t_outside, addend: 0 });
+            if with_position {
+                rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 32, item: 7, site: 1, field: PositionField::Line });
+                rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 36, item: 7, site: 1, field: PositionField::Col });
+            }
+            if with_unwind {
+                rec.unwind_frame = Some(UnwindFrame::PLAIN);
+                rec.unwind.push(UnwindRow { start: 8, len: 12, landing: 36, action: Action::Cleanup });
+            }
         }
         declare(&mut rec, &BasicDeclares).expect("declared code record");
-        let mut out = Vec::new_in(alloc);
-        encode(&seal(rec).expect("sealed code record"), &mut out);
-        out
+        encoded(&seal(rec).expect("sealed code record"), alloc)
     }
 
-    fn make_test_datum<'a>(alloc: Alloc<'a>, place: DatumPlace, fn_sym: [u8; 32]) -> Vec<u8, Alloc<'a>> {
+    fn make_test_datum<'a>(alloc: Alloc<'a>, place: DatumPlace, fn_sym: [u8; 32]) -> Scratch<'a, u8> {
         let mut d = CodeDatum::new_in(place, 3, alloc);
         match place {
             DatumPlace::Zeroed { .. } => {}
             DatumPlace::ReadOnly | DatumPlace::Writable => {
-                d.bytes.resize(16, 0);
-                let t_fn = d.target(Target { space: Space::Func, symbol: CodeSymbol(fn_sym) });
-                d.words.push(Word { at: 0, target: OWN_DATUM, addend: 8 });
-                d.words.push(Word { at: 8, target: t_fn, addend: 0 });
+                with alloc = alloc {
+                    d.bytes.resize(16, 0);
+                    let t_fn = d.target(Target { space: Space::Func, symbol: CodeSymbol(fn_sym) });
+                    d.words.push(Word { at: 0, target: OWN_DATUM, addend: 8 });
+                    d.words.push(Word { at: 8, target: t_fn, addend: 0 });
+                }
             }
         }
-        let mut out = Vec::new_in(alloc);
-        d.seal().expect("sealed datum").encode(&mut out);
+        let mut out = with alloc = alloc { Scratch::new() };
+        d.seal().expect("sealed datum").encode(&mut (&mut *out, alloc));
         out
     }
 
-    fn inline_rodata_record(alloc: Alloc<'_>) -> Vec<u8, Alloc<'_>> {
+    fn inline_rodata_record(alloc: Alloc<'_>) -> RecordBytes<'_> {
         let mut rec = Emitted::new_in(alloc);
-        rec.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
-        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        rec.code.extend_from_slice(b"src/lib.rs\0");
+        with alloc = alloc {
+            rec.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
+            rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+            rec.code.extend_from_slice(b"src/lib.rs\0");
+        }
         rec.unwind_frame = Some(UnwindFrame::PLAIN);
         declare(&mut rec, &BasicDeclares).expect("declare inline data record");
-        let mut bytes = Vec::new_in(alloc);
-        encode(&seal(rec).expect("seal inline data record"), &mut bytes);
-        bytes
+        encoded(&seal(rec).expect("seal inline data record"), alloc)
     }
 
     fn test_group<'a>(symbol: [u8; 32], code_bytes: &'a [u8], datums: &'a [DatumInput<'a>]) -> GroupInput<'a> {
@@ -2537,12 +2771,72 @@ mod tests {
     }
 
     #[test]
+    fn static_calls_pack_bound_bodies_without_renumbering_slots() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let caller_symbol = [1; 32];
+        let cold = [2; 32];
+        let entry = [3; 32];
+        let rw = [4; 32];
+        let personality = [5; 32];
+        let caller = make_test_code_record(alloc, entry, rw, "write", true, false);
+        let leaf = inline_rodata_record(alloc);
+        let data = make_test_datum(alloc, DatumPlace::Writable, cold);
+        let datums = [DatumInput { symbol: rw, bytes: &data }];
+        let groups = [
+            test_group(cold, leaf.as_slice(), &[]),
+            GroupInput { names_tls_desc: true, ..test_group(caller_symbol, caller.as_slice(), &datums) },
+            test_group(entry, leaf.as_slice(), &[]),
+        ];
+        let head = StartHead {
+            line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(entry) },
+            personality: Some(CodeSymbol(personality)),
+        };
+        let geom = Geometry::for_page_size(16_384).expect("16K geometry");
+        let build = || {
+            let mut image = with alloc = alloc { Scratch::new() };
+            build_image(head, &groups, geom, false, alloc, &mut image).expect("build image");
+            image
+        };
+        let image = build();
+        assert_eq!(image.as_slice(), build().as_slice());
+        let view = ImageView::verify(&image).expect("verify ordered image");
+        assert_eq!(view.slot_count(), 5);
+        assert_eq!(view.header.entry_symbol, entry);
+        assert_eq!(view.header.personality_slot, 1);
+        assert_eq!((view.slot(1).symbol, view.slot(1).code_off), (personality, NONE_U32));
+        assert_eq!(view.header.tls_ender_slot, 2);
+        assert_eq!(view.slot(2).symbol, blaze_ladder::tls_index::tls_ender_symbol().0);
+        assert_eq!(view.slot(2).code_off, NONE_U32);
+        assert_eq!(view.unwind_count(), 3);
+        let base = 0x1_0000_0000u64;
+        let mut area = with alloc = alloc { guard(CapVec::from_elem(0u8, view.area_bytes().len()), alloc) };
+        let area = area.0.as_mut_slice();
+        rebase_buffers(&view, base, 0, &[0x2000], area, &mut [0; 16]).expect("rebase ordered image");
+        // 40-byte caller, then two 19-byte leaves, all 16-byte aligned.
+        for (i, (slot, group, off)) in [(4, 1, 0), (0, 2, 48), (3, 0, 80)].into_iter().enumerate() {
+            let row = view.slot(slot);
+            assert_eq!(row.symbol, groups[group].symbol);
+            assert_eq!(row.record_id, groups[group].record_id);
+            assert_eq!(row.code_off, off);
+            let span = view.unwind_span(i);
+            assert_eq!(usize::try_from(span.slot).expect("span slot"), slot);
+            assert_eq!((span.code_lo_off, span.code_hi_off), (off, off + row.code_len));
+            let cie = usize::try_from(span.eh_at_off).expect("CIE offset");
+            let fde = cie + 4 + usize::try_from(read_u32(area, cie)).expect("CIE size");
+            let pc = base + u64::from(geom.area_start) + u64::from(off);
+            assert_eq!(&area[fde + 8..fde + 16], &pc.to_le_bytes());
+        }
+        let relro = usize::try_from(view.slot(4).relro_off).expect("relro offset");
+        assert_eq!(&area[relro + 8..relro + 16], &(base + geom.thunk_off(0)).to_le_bytes());
+    }
+
+    #[test]
     fn inline_rodata_preserves_raw_unwind_ranges_and_aligns_the_next_entry() {
         let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let code = inline_rodata_record(alloc);
-        let groups = [test_group([1; 32], &code, &[]), test_group([2; 32], &code, &[])];
+        let groups = [test_group([1; 32], code.as_slice(), &[]), test_group([2; 32], code.as_slice(), &[])];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(groups[0].symbol) },
             personality: None,
@@ -2575,17 +2869,17 @@ mod tests {
         let alloc = heap.alloc();
         let code = inline_rodata_record(alloc);
         let datums = [DatumInput { symbol: [3; 32], bytes: &[] }];
-        let groups = [test_group([1; 32], &code, &datums), test_group([2; 32], &[], &[])];
+        let groups = [test_group([1; 32], code.as_slice(), &datums), test_group([2; 32], &[], &[])];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(groups[0].symbol) },
             personality: None,
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
         let mut image = with alloc = alloc { Scratch::new() };
-        assert!(matches!(
-            build_image(head, &groups, geom, false, alloc, &mut image),
-            Err(BootImageError::DecodeDatum { symbol, .. }) if symbol == datums[0].symbol
-        ));
+        match bstd::test::expect_err(build_image(head, &groups, geom, false, alloc, &mut image)) {
+            BootImageError::DecodeDatum { symbol, .. } => assert_eq!(symbol, datums[0].symbol),
+            other => panic!("expected a bad datum, got {other:?}"),
+        }
         assert!(image.is_empty());
     }
 
@@ -2606,20 +2900,22 @@ mod tests {
         let zero = make_test_datum(alloc, DatumPlace::Zeroed { len: 64 }, entry);
         // Visit weak "write" before either group, then promote it in the last group.
         let mut ro = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
-        ro.bytes.resize(8, 0);
-        let target = ro.weak_outside("write");
-        ro.words.push(Word { at: 0, target, addend: 0 });
-        let mut readonly = Vec::new_in(alloc);
-        ro.seal().expect("seal weak datum").encode(&mut readonly);
+        with alloc = alloc {
+            ro.bytes.resize(8, 0);
+            let target = ro.weak_outside("write");
+            ro.words.push(Word { at: 0, target, addend: 0 });
+        }
+        let mut readonly = with alloc = alloc { Scratch::new() };
+        ro.seal().expect("seal weak datum").encode(&mut (&mut *readonly, alloc));
         let datums = [
             DatumInput { symbol: rw, bytes: &writable },
             DatumInput { symbol: [3; 32], bytes: &zero },
             DatumInput { symbol: [4; 32], bytes: &readonly },
         ];
         let groups = [
-            test_group(entry, &code, &[]),
-            test_group([5; 32], &read, &datums),
-            test_group([6; 32], &write, &datums),
+            test_group(entry, code.as_slice(), &[]),
+            test_group([5; 32], read.as_slice(), &datums),
+            test_group([6; 32], write.as_slice(), &datums),
         ];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(entry) },
@@ -2631,7 +2927,12 @@ mod tests {
         let view = ImageView::verify(&serial).expect("verify serial image");
         assert_eq!(view.static_count(), 3);
         assert_eq!(view.unwind_count(), 2);
-        assert_eq!(view.unwind_span(1).code_lo_off, view.slot(3).code_off);
+        let mut framed = [0, 3];
+        framed.sort_unstable_by_key(|&slot| view.slot(slot).code_off);
+        for (i, slot) in framed.into_iter().enumerate() {
+            assert_eq!(usize::try_from(view.unwind_span(i).slot).expect("span slot"), slot);
+            assert_eq!(view.unwind_span(i).code_lo_off, view.slot(slot).code_off);
+        }
         assert_eq!(view.outside_count(), 2);
         let first = view.outside_entry(0).expect("first outside");
         assert_eq!(view.outside_name(first), Some("write"));
@@ -2640,10 +2941,21 @@ mod tests {
         let shared = blaze_own::testing::heap().shared();
         let io = Io::simulated(SimWorld::new(707, Limits::USUAL));
         let zeros = [DatumInput { symbol: rw, bytes: &zero }];
-        let zeroed_only = [test_group(entry, &read, &zeros)];
+        let zeroed_only = [test_group(entry, read.as_slice(), &zeros)];
         for width in [2, 4] {
             io.with_test_workers(core::num::NonZeroU32::new(width).expect("worker count"), |cx| {
                 assert_eq!(cx.workers(), width);
+                let workers = (crate::store::CxPar::new(cx), shared);
+                let mut attempted = [false; 4];
+                let failed = super::place_rows(&mut attempted, shared.local(), Some(&workers), |i, seen, _| {
+                    *seen = true;
+                    Err(BootImageError::MissingOutsideName { symbol: [u8::try_from(i).expect("row index"); 32] })
+                });
+                match bstd::test::expect_err(failed) {
+                    BootImageError::MissingOutsideName { symbol } => assert_eq!(symbol, [0; 32]),
+                    other => panic!("unexpected placement failure: {other:?}"),
+                }
+                assert_eq!(attempted, [true, width == 4, true, width == 4]);
                 let mut parallel = with alloc = shared.local() { Scratch::new() };
                 build_image_par(head, &groups, geom, false, shared, cx, &mut parallel).expect("parallel image");
                 assert_eq!(parallel.as_slice(), serial.as_slice(), "{width} workers");
@@ -2663,16 +2975,17 @@ mod tests {
     fn abs64_relocations_and_words_each_rebase_once() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut rec = Emitted::new_in(alloc);
-        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        rec.relro.resize(24, 0);
-        let outside = rec.outside("write");
-        rec.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target: OWN_RELRO, addend: 8 });
-        rec.words.push(Word { at: 8, target: OWN_CODE, addend: 0 });
-        rec.relocs.push(Reloc { at: 16, in_relro: true, kind: RelocKind::Abs64, target: outside, addend: 0 });
+        with alloc = alloc {
+            rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+            rec.relro.resize(24, 0);
+            let outside = rec.outside("write");
+            rec.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target: OWN_RELRO, addend: 8 });
+            rec.words.push(Word { at: 8, target: OWN_CODE, addend: 0 });
+            rec.relocs.push(Reloc { at: 16, in_relro: true, kind: RelocKind::Abs64, target: outside, addend: 0 });
+        }
         declare(&mut rec, &BasicDeclares).expect("declare Abs64 record");
-        let mut bytes = Vec::new_in(alloc);
-        encode(&seal(rec).expect("seal Abs64 record"), &mut bytes);
-        let group = test_group([1; 32], &bytes, &[]);
+        let bytes = encoded(&seal(rec).expect("seal Abs64 record"), alloc);
+        let group = test_group([1; 32], bytes.as_slice(), &[]);
         let head = StartHead {
             line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(group.symbol) },
             personality: None,
@@ -2709,12 +3022,12 @@ mod tests {
         let zero_sym = [0x66u8; 32];
 
         let code_bytes = make_test_code_record(alloc, callee_sym, rw_sym, "write", true, true);
-        let code_id = blaze_blake3::hash(&code_bytes);
+        let code_id = blaze_blake3::hash(code_bytes.as_slice());
         let ro_bytes = make_test_datum(alloc, DatumPlace::ReadOnly, callee_sym);
         let rw_bytes = make_test_datum(alloc, DatumPlace::Writable, entry_sym);
         let zero_bytes = make_test_datum(alloc, DatumPlace::Zeroed { len: 64 }, entry_sym);
 
-        let pos_values = [42u32.to_le_bytes(), 9u32.to_le_bytes()].concat();
+        let pos_values = [42, 0, 0, 0, 9, 0, 0, 0];
         let datums = [
             DatumInput { symbol: ro_sym, bytes: &ro_bytes },
             DatumInput { symbol: rw_sym, bytes: &rw_bytes },
@@ -2723,7 +3036,7 @@ mod tests {
         let groups = [GroupInput {
             symbol: entry_sym,
             record_id: code_id,
-            code_bytes: &code_bytes,
+            code_bytes: code_bytes.as_slice(),
             proof: None,
             values: &pos_values,
             datums: &datums,
@@ -2805,9 +3118,10 @@ mod tests {
         let corrupt = corrupt.0.as_mut_slice();
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xff;
-        match bstd::test::expect_err(ImageView::verify(corrupt)) {
+        let error = bstd::test::expect_err(ImageView::verify(corrupt));
+        match error {
             BootImageError::DigestMismatch => {}
-            other => panic!("expected DigestMismatch, got {other:?}"),
+            error => panic!("expected DigestMismatch, got {error:?}"),
         }
     }
 
@@ -2825,8 +3139,8 @@ mod tests {
         let datums = [DatumInput { symbol: closed_static, bytes: &ro_bytes }];
         let groups = [GroupInput {
             symbol: closed_fn,
-            record_id: blaze_blake3::hash(&code_bytes),
-            code_bytes: &code_bytes,
+            record_id: blaze_blake3::hash(code_bytes.as_slice()),
+            code_bytes: code_bytes.as_slice(),
             proof: None,
             values: &[],
             datums: &datums,
@@ -2864,26 +3178,27 @@ mod tests {
             0xf940_0000, // ldr x0, [x0, #0]
             0xd65f_03c0, // ret
         ];
-        for inst in insts {
-            rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc {
+            for inst in insts {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let t_tls = rec.target(Target { space: Space::Tls, symbol: CodeSymbol(tls_sym) });
+            rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_tls, addend: 0 });
+            rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_tls, addend: 0 });
         }
-        let t_tls = rec.target(Target { space: Space::Tls, symbol: CodeSymbol(tls_sym) });
-        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_tls, addend: 0 });
-        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_tls, addend: 0 });
         declare(&mut rec, &BasicDeclares).expect("declared");
-        let mut code_bytes = Vec::new_in(alloc);
-        encode(&seal(rec).expect("sealed"), &mut code_bytes);
+        let code_bytes = encoded(&seal(rec).expect("sealed"), alloc);
 
         let mut tpl = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
-        tpl.bytes.extend_from_slice(&42u64.to_le_bytes());
-        let mut tpl_bytes = Vec::new_in(alloc);
-        tpl.seal().expect("sealed tpl").encode(&mut tpl_bytes);
+        with alloc = alloc { tpl.bytes.extend_from_slice(&42u64.to_le_bytes()); }
+        let mut tpl_bytes = with alloc = alloc { Scratch::new() };
+        tpl.seal().expect("sealed tpl").encode(&mut (&mut *tpl_bytes, alloc));
 
         let datums = [DatumInput { symbol: tls_sym, bytes: &tpl_bytes }];
         let groups = [GroupInput {
             symbol: entry_sym,
-            record_id: blaze_blake3::hash(&code_bytes),
-            code_bytes: &code_bytes,
+            record_id: blaze_blake3::hash(code_bytes.as_slice()),
+            code_bytes: code_bytes.as_slice(),
             proof: None,
             values: &[],
             datums: &datums,
@@ -2963,6 +3278,16 @@ mod tests {
         fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> { Ok(entry) }
     }
 
+    fn return_constant(alloc: Alloc<'_>, value: u16) -> RecordBytes<'_> {
+        let mut rec = Emitted::new_in(alloc);
+        with alloc = alloc {
+            rec.code.extend_from_slice(&(0xd280_0000 | (u32::from(value) << 5)).to_le_bytes()); // mov x0, #value
+            rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        }
+        declare(&mut rec, &BasicDeclares).expect("declare constant function");
+        encoded(&seal(rec).expect("seal constant function"), alloc)
+    }
+
     #[test]
     fn opt_override_supersedes_o0_and_sets_flag() {
         let frame = bstd::mem::Frame::with_reserve(1 << 21, bstd::mem::Tag::Other).expect("frame");
@@ -2972,32 +3297,18 @@ mod tests {
         let hot_sym = [0x11u8; 32];
         let cold_sym = [0x22u8; 32];
 
-        let mut o0_hot = Emitted::new_in(alloc);
-        o0_hot.code.extend_from_slice(&0xd280_0000u32.to_le_bytes()); // mov x0, #0
-        o0_hot.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let mut o0_hot_bytes = Vec::new_in(alloc);
-        encode(&seal(o0_hot).expect("o0 hot"), &mut o0_hot_bytes);
-        let o0_hot_id = blaze_blake3::hash(&o0_hot_bytes);
-
-        let mut opt_hot = Emitted::new_in(alloc);
-        opt_hot.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
-        opt_hot.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let mut opt_hot_bytes = Vec::new_in(alloc);
-        encode(&seal(opt_hot).expect("opt hot"), &mut opt_hot_bytes);
-        let opt_hot_id = blaze_blake3::hash(&opt_hot_bytes);
-
-        let mut o0_cold = Emitted::new_in(alloc);
-        o0_cold.code.extend_from_slice(&0xd280_0020u32.to_le_bytes()); // mov x0, #1
-        o0_cold.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let mut o0_cold_bytes = Vec::new_in(alloc);
-        encode(&seal(o0_cold).expect("o0 cold"), &mut o0_cold_bytes);
-        let o0_cold_id = blaze_blake3::hash(&o0_cold_bytes);
+        let o0_hot_bytes = return_constant(alloc, 0);
+        let o0_hot_id = blaze_blake3::hash(o0_hot_bytes.as_slice());
+        let opt_hot_bytes = return_constant(alloc, 42);
+        let opt_hot_id = blaze_blake3::hash(opt_hot_bytes.as_slice());
+        let o0_cold_bytes = return_constant(alloc, 1);
+        let o0_cold_id = blaze_blake3::hash(o0_cold_bytes.as_slice());
 
         let mut store = MemoryStore::new_in(alloc);
         let key_hot = CodeKey(ContentId([0xA1; 32]));
         let key_cold = CodeKey(ContentId([0xA2; 32]));
-        store.put(CodeClass::Program, key_hot, &o0_hot_bytes).expect("put hot");
-        store.put(CodeClass::Program, key_cold, &o0_cold_bytes).expect("put cold");
+        store.put(CodeClass::Program, key_hot, o0_hot_bytes.as_slice()).expect("put hot");
+        store.put(CodeClass::Program, key_cold, o0_cold_bytes.as_slice()).expect("put cold");
 
         let groups = [
             Group::code(Row {
@@ -3021,7 +3332,7 @@ mod tests {
         opt_map.insert(
             hot_sym,
             OptOverride::new(
-                groups[0].code, &[], read_record(&opt_hot_bytes).expect("hot code").verified_bytes(), &[],
+                groups[0].code, &[], read_record(opt_hot_bytes.as_slice()).expect("hot code").verified_bytes(), &[],
             ),
         );
 
@@ -3071,14 +3382,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut store = MemoryStore::new_in(alloc);
         let code = inline_rodata_record(alloc);
-        let live = Row { symbol: Symbol([1; 32]), key: CodeKey(ContentId([2; 32])), record: RecordId(blaze_blake3::hash(&code)) };
+        let live = Row { symbol: Symbol([1; 32]), key: CodeKey(ContentId([2; 32])), record: RecordId(blaze_blake3::hash(code.as_slice())) };
         let stale = Row { symbol: Symbol([3; 32]), key: CodeKey(ContentId([4; 32])), record: RecordId([5; 32]) };
         let missing = Group::code(stale);
         let good = Group::code(live);
         let head = StartHead { line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(live.symbol.0) }, personality: None };
         let geom = Geometry::for_page_size(16_384).expect("geometry");
         let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
-        store.put(CodeClass::Program, live.key, &code).expect("put baseline");
+        store.put(CodeClass::Program, live.key, code.as_slice()).expect("put baseline");
         let mut refused = with alloc = alloc { Scratch::new() };
         let empty = build_from_groups_with_opt(
             head, core::iter::empty(), &DummyFront, &store, None, None, geom, false, alloc, &mut refused,
@@ -3087,9 +3398,12 @@ mod tests {
             built: false, omitted: 0, first_omission: Some(BootImageMissReason::EmptyGroups),
         });
         let corrupt = Group::code(Row { key: live.key, ..stale });
-        assert!(matches!(build_from_groups_with_opt(
+        match bstd::test::expect_err(build_from_groups_with_opt(
             head, [corrupt, good].into_iter(), &DummyFront, &store, None, None, geom, false, alloc, &mut refused,
-        ), Err(BootImageError::Store(StoreError::Failed { .. }))));
+        )) {
+            BootImageError::Store(StoreError::Failed { .. }) => {}
+            other => panic!("expected a store failure, got {other:?}"),
+        }
         assert!(refused.is_empty());
         let check = |source: &dyn CodeStore, bad: Group<'_>, reason| {
             let mut image = with alloc = alloc { Scratch::new() };
@@ -3114,7 +3428,7 @@ mod tests {
             let promoted = make_test_code_record(alloc, callee, data, "getpid", lands, false);
             let mut overrides = ByHash::new_in(alloc);
             overrides.insert(live.symbol.0, OptOverride::new(
-                live, &[], read_record(&promoted).expect("promoted code").verified_bytes(), &[],
+                live, &[], read_record(promoted.as_slice()).expect("promoted code").verified_bytes(), &[],
             ));
             let mut baseline = with alloc = alloc { Scratch::new() };
             let built = build_from_groups_with_opt(
@@ -3233,8 +3547,8 @@ mod tests {
         let save_revision = |slot_flags| {
             let group = GroupInput {
                 symbol: entry,
-                record_id: blaze_blake3::hash(&code),
-                code_bytes: &code,
+                record_id: blaze_blake3::hash(code.as_slice()),
+                code_bytes: code.as_slice(),
                 proof: None,
                 values: &[],
                 datums: &datums,
@@ -3313,9 +3627,10 @@ mod tests {
         assert_eq!(selected.record, shared.record);
         assert_ne!(selected.manifest, shared.manifest);
         lent.point(ReservedTag::Image.tag(), &shared.pointer, &selected.manifest).expect("swap manifest");
-        match bstd::test::expect_err(load_cas(&lent, other)) {
+        let error = bstd::test::expect_err(load_cas(&lent, other));
+        match error {
             BootImageError::DigestMismatch => {}
-            other => panic!("swapped manifest must fail authentication, got {other:?}"),
+            error => panic!("swapped manifest must fail authentication, got {error:?}"),
         }
         for (name, image) in [(old_name, old_image), (new_name, new_image)] {
             let path = Path::new(core::str::from_utf8(&name).expect("ASCII filename")).expect("image path");
@@ -3324,6 +3639,34 @@ mod tests {
             records.read_all(&cx, &path, &mut read).expect("read both revisions");
             assert_eq!(read.as_slice(), image.as_slice());
         }
+    }
+
+    #[test]
+    fn test_image_key_covers_both_certificates_and_launch_inputs() {
+        let cert = Certificate::for_tests([1; 32]);
+        let suite = [2; 32];
+        let head = StartHead {
+            line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol([3; 32]) },
+            personality: None,
+        };
+        let geom = Geometry::for_page_size(16_384).expect("16K geometry");
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
+        let key = ImageKey::for_test(&cert, suite, head, geom, isa, None);
+        assert_eq!(key, ImageKey::for_test(&cert, suite, head, geom, isa, None));
+        assert_ne!(key, ImageKey::for_bin(&cert, ContentId(suite), head, geom, isa, None));
+        assert_ne!(key, ImageKey::for_test(&Certificate::for_tests([4; 32]), suite, head, geom, isa, None));
+        assert_ne!(key, ImageKey::for_test(&cert, [5; 32], head, geom, isa, None));
+        for other in [
+            StartHead { line: EntryLine { symbol: CodeSymbol([6; 32]), ..head.line }, ..head },
+            StartHead { line: EntryLine { form: EntryForm::CMain, ..head.line }, ..head },
+            StartHead { personality: Some(CodeSymbol([7; 32])), ..head },
+        ] {
+            assert_ne!(key, ImageKey::for_test(&cert, suite, other, geom, isa, None));
+        }
+        let small = Geometry::for_page_size(4096).expect("4K geometry");
+        assert_ne!(key, ImageKey::for_test(&cert, suite, head, small, isa, None));
+        assert_ne!(key, ImageKey::for_test(&cert, suite, head, geom, Isa { lse: false, ..isa }, None));
+        assert_ne!(key, ImageKey::for_test(&cert, suite, head, geom, isa, Some([8; 32])));
     }
 
     #[test]
@@ -3379,12 +3722,7 @@ mod tests {
         let alloc = erased.handle();
 
         // Build a real executable AArch64 CodeRecord returning 42.
-        let mut rec = Emitted::new_in(alloc);
-        rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
-        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        declare(&mut rec, &BasicDeclares).expect("declare");
-        let mut code_bytes = Vec::new_in(alloc);
-        encode(&seal(rec).expect("seal"), &mut code_bytes);
+        let code_bytes = return_constant(alloc, 42);
 
         let entry_sym = CodeSymbol::of_name("cli_embed_entry").0;
         let head = StartHead {
@@ -3394,8 +3732,8 @@ mod tests {
         let geom = Geometry::for_host().expect("host geometry");
         let group = GroupInput {
             symbol: entry_sym,
-            record_id: blaze_blake3::hash(&code_bytes),
-            code_bytes: &code_bytes,
+            record_id: blaze_blake3::hash(code_bytes.as_slice()),
+            code_bytes: code_bytes.as_slice(),
             proof: None,
             values: &[],
             datums: &[],
@@ -3405,7 +3743,7 @@ mod tests {
         let mut img = with alloc = alloc { Scratch::new() };
         build_image(head, &[group], geom, false, alloc, &mut img).expect("build BZEX01");
 
-        let mut opts = blaze_launch_rt::EmbedOpts::new(blaze_own::SharedAlloc::global());
+        let mut opts = blaze_launch_rt::EmbedOpts::new(blaze_own::testing::heap().shared());
         opts.expected_digest = Some(blaze_launch_rt::bzex::record_id(&img));
         let mut rt = blaze_launch_rt::EmbeddedRuntime::from_bundle_bytes(
             &img,

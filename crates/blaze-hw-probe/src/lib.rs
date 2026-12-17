@@ -15,8 +15,20 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
+/// Round unsigned work counts up without overflowing the numerator.
+#[inline]
+fn ceil_div<T>(count: T, size: T) -> T
+where
+    T: Copy
+        + PartialEq
+        + From<u8>
+        + core::ops::Div<Output = T>
+        + core::ops::Rem<Output = T>
+        + core::ops::Add<Output = T>,
+{
+    let whole = count / size;
+    if count % size == T::from(0u8) { whole } else { whole + T::from(1u8) }
+}
 
 pub mod probe;
 pub mod profile;

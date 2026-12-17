@@ -96,7 +96,7 @@ impl fmt::Display for ProgramPanicError<'_> {
     }
 }
 
-impl core::error::Error for ProgramPanicError<'_> {}
+impl std::error::Error for ProgramPanicError<'_> {}
 
 /// The program's strategy, as its crate's cfg says it ([`derive_cfg`] put it there from the
 /// program's inputs): what front2 binds `__rust_start_panic` and `__rust_panic_cleanup` by.

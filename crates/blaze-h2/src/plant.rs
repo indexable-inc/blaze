@@ -1,6 +1,10 @@
-//! Planted bugs for the oracles' controls (rule 53): a test sets one for the length of a closure
-//! on its own thread, and the code it names misbehaves on purpose. Outside tests [`on`] is
-//! `false` and folds away.
+//! Per-machine controls keep parallel simulations independent. Production uses a zero-sized
+//! control whose checks fold away.
+
+#[cfg(not(test))]
+pub(crate) use blaze_own::planted::NoPlant as Control;
+#[cfg(test)]
+pub(crate) type Control = Plant;
 
 /// A bug a control plants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,27 +20,11 @@ pub(crate) enum Plant {
     WindowUpdateWrongStream,
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static PLANTED: core::cell::Cell<Plant> = const { core::cell::Cell::new(Plant::Clean) };
-}
+impl blaze_own::planted::Plants for Plant {}
 
-/// Whether `plant` is planted on this thread.
 #[cfg(test)]
-pub(crate) fn on(plant: Plant) -> bool {
-    PLANTED.with(core::cell::Cell::get) == plant
-}
-
-#[cfg(not(test))]
-#[inline(always)]
-pub(crate) const fn on(_plant: Plant) -> bool {
-    false
-}
-
-/// Runs `body` with `plant` planted on this thread, and puts the clean code back after.
-#[cfg(test)]
-pub(crate) fn with<R>(plant: Plant, body: impl FnOnce() -> R) -> R {
-    let before = PLANTED.with(|p| p.replace(plant));
-    let _back = core::mem::DropGuard::new(before, |before| PLANTED.with(|p| p.set(before)));
-    body()
+impl Default for Plant {
+    fn default() -> Self {
+        Self::Clean
+    }
 }

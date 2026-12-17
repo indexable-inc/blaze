@@ -53,7 +53,7 @@ use super::{BodyAt, BodyRef, ProjectWorld};
 /// `None` else. The one home of "where in its file is this text" for [`list_bodies`] and
 /// [`ProjectWorld::each_body`].
 pub fn offset_in(base: &str, text: &str) -> Option<u32> {
-    let (b, t) = (base.as_ptr() as usize, text.as_ptr() as usize);
+    let (b, t) = (base.as_ptr().addr(), text.as_ptr().addr());
     if t >= b && t + text.len() <= b + base.len() { u32::try_from(t - b).ok() } else { None }
 }
 
@@ -92,8 +92,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         let mut out = with alloc = alloc { Covariant::new(Vec::with_capacity(work.0.len()), alloc) };
         // A queue over `work`: each body checked appends its local fns after the rest.
         let mut next = 0usize;
-        while next < work.0.len() {
-            let (l, within) = work.0[next];
+        while let Some(&(l, within)) = work.0.get(next) {
             next += 1;
             let got = check(self, l.body);
             with alloc = alloc { out.push(Reached { listed: l, within, got }); }
@@ -122,7 +121,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 // enclosing body's text is); a copy (an expansion wrote it) has no place.
                 let at = match (l.at, self.store.locals.head(ck)) {
                     (Some(outer), Some(head)) => self.front.names.own_file(outer.file).and_then(|file| offset_in(file, head.text)).map(|start| BodyAt { file: outer.file, start }),
-                    _ => None,
+                    (None, _) | (Some(_), None) => None,
                 };
                 with alloc = alloc {
                     work.0.push((Listed { body: BodyRef::Free(row.key), at, entry: None }, Some((l.body, row.name))));

@@ -20,14 +20,25 @@ pub use blaze_sys::bulk_io::{
     AtomicBulkStats, BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader,
     BulkStats, BulkWriter, DisjointWrite, FixedSlabPool, FixedSlabPoolOpts, FixedSliceWrite,
     MAX_RING_BATCH, MAX_SHORT_IO_RETRIES, SLAB_ALIGN, SealedRoMap, SlabBacking, SlabPolicy,
-    SliceWriter, read_host_file_chunked, validate_disjoint_fixed_writes, validate_disjoint_writes,
+    SliceWriter, validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+use blaze_sys::bulk_io::NativeBulkReader;
+
+/// Legacy host-driver exports retained solely for `blaze-cli` (`build/link.rs` and
+/// `source_io.rs`) until it migrates to `NativeDirAnchor` and `AnchoredBulkReader`.
+pub use blaze_sys::bulk_io::read_host_file_chunked;
+/// Legacy host-driver writer for `blaze-cli`'s `build/link.rs` pending migration to `NativeDirAnchor`.
 #[cfg(any(
     target_os = "macos",
     windows,
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
-pub use blaze_sys::bulk_io::{NativeBulkIo, NativeBulkReader, NativeSliceWriter};
+pub use blaze_sys::bulk_io::NativeSliceWriter;
+/// Legacy host-driver read for `blaze-cli`'s `build/link.rs` pending migration to `AnchoredBulkReader`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use blaze_sys::bulk_io::read_output_slice_at;
 

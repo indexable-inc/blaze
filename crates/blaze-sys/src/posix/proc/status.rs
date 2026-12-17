@@ -5,9 +5,15 @@
 //! the shared (`cfg(unix)`) code uses on both systems: [`stat_fd`], [`stat_at`],
 //! [`change_mode`], [`change_mode_at`], [`rename_at`], [`unlink_at`].
 
+#![expect(non_camel_case_types, reason = "Preserve the C ABI type names")]
+
 #[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_void};
-use core::ffi::{c_int, c_uint};
+#[cfg(target_os = "macos")]
+use core::mem::{align_of, size_of};
+use core::ffi::c_int;
+#[cfg(target_os = "linux")]
+use core::ffi::c_uint;
 
 #[cfg(target_os = "macos")]
 use super::said;
@@ -22,7 +28,6 @@ use crate::{
 /// has on both architectures, asserted there), what `newfstatat` fills.
 /// replaces libc::stat
 #[cfg(target_os = "linux")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type stat = crate::linux::task::Stat;
 
 /// The calls on a file's status, names and owners by system call on Linux: `fstat` and
@@ -41,7 +46,6 @@ pub use crate::linux::task::{RealPathError, fchown, fchownat, fstat, fstatat, mk
 /// what `fstat` and `fstatat` fill.
 /// replaces libc::stat
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct stat {
@@ -118,17 +122,42 @@ impl stat {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn zeroed() -> stat {
-        // SAFETY: every field is an integer or an array of them, for which zero bytes are valid.
-        unsafe { core::mem::zeroed() }
+        Self {
+            st_dev: 0,
+            st_mode: 0,
+            st_nlink: 0,
+            st_ino: 0,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_atime: 0,
+            st_atime_nsec: 0,
+            st_mtime: 0,
+            st_mtime_nsec: 0,
+            st_ctime: 0,
+            st_ctime_nsec: 0,
+            st_birthtime: 0,
+            st_birthtime_nsec: 0,
+            st_size: 0,
+            st_blocks: 0,
+            st_blksize: 0,
+            st_flags: 0,
+            st_gen: 0,
+            st_lspare: 0,
+            st_qspare: [0; 2],
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin stat uses the asserted 64-bit inode layout and a writable output.
+// mkfifo takes a NUL-terminated path. All remaining arguments are scalars.
 unsafe extern "C" {
     /// `int fstat(int fd, struct stat *buf)` (sys/stat.h): the status of the open file `fd`.
     /// replaces libc::fstat
     #[blaze::noalloc(trusted = "POSIX fstat C syscall")]
     #[blaze::nopanic(trusted = "POSIX fstat C syscall")]
+    #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
     pub fn fstat(fd: c_int, buf: *mut stat) -> c_int;
 
     /// `int mkfifo(const char *path, mode_t mode)` (sys/stat.h): a named pipe made at `path`.
@@ -152,6 +181,8 @@ unsafe extern "C" {
 pub use crate::macos::cold::fstatat;
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin realpath accepts a NUL-terminated input and a separate writable
+// PATH_MAX buffer, or null to allocate the output.
 unsafe extern "C" {
     /// `char *realpath(const char *path, char *resolved)` (stdlib.h): `path` with every link,
     /// `.` and `..` resolved, written to `resolved` (`PATH_MAX` bytes); null and `errno`.
@@ -176,7 +207,7 @@ pub use crate::linux::task::fstat as stat_fd;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn stat_at(dir: Fd, path: Path<'_>, flags: c_int) -> Result<stat, Errno> {
-    fstatat(dir, path, crate::linux::AtFlags::from_bits(flags as u32))
+    fstatat(dir, path, crate::linux::AtFlags::from_bits(u32::from_ne_bytes(flags.to_ne_bytes())))
 }
 
 /// `chown`'s open-file form, typed on both systems: the open file's owner and group set;
@@ -211,7 +242,7 @@ pub fn stat_fd(fd: Fd) -> Result<stat, Errno> {
     let mut status = stat::zeroed();
     // SAFETY: `status` is a live `struct stat` (the layout asserted above) the call writes and
     // does not keep.
-    said(unsafe { fstat(fd.raw(), &raw mut status) })?;
+    said(unsafe { fstat(fd.raw(), core::ptr::addr_of_mut!(status)) })?;
     Ok(status)
 }
 
@@ -224,7 +255,7 @@ pub fn stat_at(dir: Fd, path: Path<'_>, flags: c_int) -> Result<stat, Errno> {
     let mut status = stat::zeroed();
     // SAFETY: `path` is a live NUL-terminated string the call reads; `status` a live `struct
     // stat` (the layout asserted above) it writes; it keeps neither.
-    said(unsafe { fstatat(dir.raw(), path.as_ptr().cast(), (&raw mut status).cast(), flags) })?;
+    said(unsafe { fstatat(dir.raw(), path.as_ptr().cast(), core::ptr::addr_of_mut!(status).cast(), flags) })?;
     Ok(status)
 }
 
@@ -329,7 +360,8 @@ pub const PATH_MAX: c_int = 1024;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn major(dev: dev_t) -> c_uint {
-    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as c_uint
+    let [a, b, c, d, ..] = (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)).to_le_bytes();
+    c_uint::from_le_bytes([a, b, c, d])
 }
 
 /// `minor(dev)` (sys/sysmacros.h, glibc): a device number's minor part.
@@ -338,7 +370,8 @@ pub const fn major(dev: dev_t) -> c_uint {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn minor(dev: dev_t) -> c_uint {
-    ((dev & 0xff) | ((dev >> 12) & !0xff)) as c_uint
+    let [a, b, c, d, ..] = ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)).to_le_bytes();
+    c_uint::from_le_bytes([a, b, c, d])
 }
 
 /// `makedev(major, minor)` (sys/sysmacros.h, glibc): a device number from its parts.
@@ -347,7 +380,7 @@ pub const fn minor(dev: dev_t) -> c_uint {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn makedev(major: c_uint, minor: c_uint) -> dev_t {
-    let (major, minor) = (major as dev_t, minor as dev_t);
+    let (major, minor) = (crate::u32_to_u64(major), crate::u32_to_u64(minor));
     ((major & 0xfff) << 8) | ((major & !0xfff) << 32) | (minor & 0xff) | ((minor & !0xff) << 12)
 }
 
@@ -531,29 +564,51 @@ pub fn rename_at(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>) -> Resu
 }
 
 #[cfg(target_os = "macos")]
-flag_set! {
-    /// Flags for [`rename_at_ex`] (`sys/stdio.h`, macOS `RENAME_*`).
-    RenameFlags: u32 {
-        /// `RENAME_SECLUDE`: keep the destination secluded during replacement.
-        SECLUDE = 0x0001;
-        /// `RENAME_SWAP`: atomically swap the two names. replaces libc::RENAME_SWAP.
-        SWAP = 0x0002;
-        /// `RENAME_EXCL`: fail with [`Errno::Exist`] if the destination name already exists.
-        /// replaces libc::RENAME_EXCL.
-        EXCL = 0x0004;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RenameFlagsDomain {}
+
+#[cfg(target_os = "macos")]
+impl crate::flags::Domain for RenameFlagsDomain {
+    const NAME: &'static str = "RenameFlags";
+}
+
+#[cfg(target_os = "macos")]
+/// Flags for [`rename_at_ex`] (`sys/stdio.h`, macOS `RENAME_*`).
+pub type RenameFlags = crate::flags::Flags<u32, RenameFlagsDomain>;
+
+#[cfg(target_os = "macos")]
+impl RenameFlags {
+    /// `RENAME_SECLUDE`: keep the destination secluded during replacement.
+    pub const SECLUDE: Self = Self::from_bits(0x0001);
+    /// `RENAME_SWAP`: atomically swap the two names. replaces libc::RENAME_SWAP.
+    pub const SWAP: Self = Self::from_bits(0x0002);
+    /// `RENAME_EXCL`: fail with [`Errno::Exist`] if the destination name already exists.
+    /// replaces libc::RENAME_EXCL.
+    pub const EXCL: Self = Self::from_bits(0x0004);
 }
 
 #[cfg(target_os = "linux")]
-flag_set! {
-    /// Flags for [`rename_at_ex`] (`linux/fs.h`, Linux `RENAME_*`).
-    RenameFlags: u32 {
-        /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] if the destination name already exists.
-        /// replaces libc::RENAME_NOREPLACE.
-        EXCL = crate::linux::RenameFlags::NO_REPLACE.bits();
-        /// `RENAME_EXCHANGE`: atomically swap the two names. replaces libc::RENAME_EXCHANGE.
-        SWAP = crate::linux::RenameFlags::EXCHANGE.bits();
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RenameFlagsDomain {}
+
+#[cfg(target_os = "linux")]
+impl crate::flags::Domain for RenameFlagsDomain {
+    const NAME: &'static str = "RenameFlags";
+}
+
+#[cfg(target_os = "linux")]
+/// Flags for [`rename_at_ex`] (`linux/fs.h`, Linux `RENAME_*`).
+pub type RenameFlags = crate::flags::Flags<u32, RenameFlagsDomain>;
+
+#[cfg(target_os = "linux")]
+impl RenameFlags {
+    /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] if the destination name already exists.
+    /// replaces libc::RENAME_NOREPLACE.
+    pub const EXCL: Self = Self::from_bits(crate::linux::RenameFlags::NO_REPLACE.bits());
+    /// `RENAME_EXCHANGE`: atomically swap the two names. replaces libc::RENAME_EXCHANGE.
+    pub const SWAP: Self = Self::from_bits(crate::linux::RenameFlags::EXCHANGE.bits());
 }
 
 /// Atomic rename with flags: `renameatx_np` on macOS (through the cold table), `renameat2` on
@@ -584,13 +639,14 @@ pub fn rename_at_ex(
             from.as_ptr().cast(),
             to_dir.raw(),
             to.as_ptr().cast(),
-            flags.bits() as c_uint,
+            flags.bits(),
         )
     })
     .map(drop);
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin renameat reads two NUL-terminated paths during the call.
 unsafe extern "C" {
     /// `int renameat(int from_dir, const char *from, int to_dir, const char *to)` (stdio.h).
     /// The typed call on both systems is [`rename_at`].
@@ -607,7 +663,6 @@ unsafe extern "C" {
 /// and by [`statfs()`].
 /// replaces libc::statfs
 #[cfg(target_os = "linux")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type statfs = crate::linux::Statfs;
 
 /// `fstatfs(fd)`: the file system the open file `fd` is on, by system call.
@@ -624,7 +679,6 @@ pub use crate::linux::task::statfs;
 /// `struct statfs` (sys/mount.h, macOS, 64-bit-inode form): what `statfs` and `fstatfs` fill.
 /// replaces libc::statfs
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct statfs {
@@ -687,8 +741,25 @@ impl statfs {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn zeroed() -> statfs {
-        // SAFETY: every field is an integer or an array of them, for which zero bytes are valid.
-        unsafe { core::mem::zeroed() }
+        Self {
+            f_bsize: 0,
+            f_iosize: 0,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            f_fsid: [0; 2],
+            f_owner: 0,
+            f_type: 0,
+            f_flags: 0,
+            f_fssubtype: 0,
+            f_fstypename: [0; 16],
+            f_mntonname: [0; 1024],
+            f_mntfromname: [0; 1024],
+            f_flags_ext: 0,
+            f_reserved: [0; 7],
+        }
     }
 }
 
@@ -699,12 +770,14 @@ impl statfs {
 pub use crate::macos::cold::statfs;
 
 #[cfg(target_os = "macos")]
+// SAFETY: The selected Darwin symbol writes one statfs in the asserted layout.
 unsafe extern "C" {
     /// `int fstatfs(int fd, struct statfs *buf)` (sys/mount.h): the file system the open file
     /// `fd` is on.
     /// replaces libc::fstatfs
     #[blaze::noalloc(trusted = "POSIX fstatfs C syscall")]
     #[blaze::nopanic(trusted = "POSIX fstatfs C syscall")]
+    #[cfg_attr(target_arch = "x86_64", link_name = "fstatfs$INODE64")]
     pub fn fstatfs(fd: c_int, buf: *mut statfs) -> c_int;
 }
 
@@ -717,7 +790,7 @@ pub fn stat_fs_fd(fd: Fd) -> Result<statfs, Errno> {
     let mut status = statfs::zeroed();
     // SAFETY: `status` is a live `struct statfs` (the layout asserted above) the call writes and
     // does not keep.
-    said(unsafe { fstatfs(fd.raw(), &raw mut status) })?;
+    said(unsafe { fstatfs(fd.raw(), core::ptr::addr_of_mut!(status)) })?;
     Ok(status)
 }
 
@@ -737,13 +810,11 @@ pub const MNT_IGNORE_OWNERSHIP: c_int = 0x0020_0000;
 /// `attrgroup_t` (sys/attr.h): a group of `ATTR_*` bits.
 /// replaces libc::attrgroup_t
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type attrgroup_t = u32;
 
 /// `struct attrlist` (sys/attr.h): which attributes `getattrlistbulk` returns.
 /// replaces libc::attrlist
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(C)]
 pub struct attrlist {
@@ -832,18 +903,29 @@ pub use crate::macos::cold::getattrlistbulk;
 pub use crate::macos::cold::fclonefileat;
 
 #[cfg(target_os = "macos")]
-flag_set! {
-    /// Flags for [`fclonefile_at`] (`sys/clonefile.h`, `CLONE_*`).
-    CloneFlags: u32 {
-        /// `CLONE_NOFOLLOW`: do not follow symbolic links.
-        NO_FOLLOW = 0x0001;
-        /// `CLONE_NOOWNERCOPY`: do not copy ownership information from the source.
-        NO_OWNER_COPY = 0x0002;
-        /// `CLONE_ACL`: copy access control lists from the source.
-        ACL = 0x0004;
-        /// `CLONE_NOFOLLOW_ANY`: do not follow any symbolic links in the path.
-        NO_FOLLOW_ANY = 0x0008;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CloneFlagsDomain {}
+
+#[cfg(target_os = "macos")]
+impl crate::flags::Domain for CloneFlagsDomain {
+    const NAME: &'static str = "CloneFlags";
+}
+
+#[cfg(target_os = "macos")]
+/// Flags for [`fclonefile_at`] (`sys/clonefile.h`, `CLONE_*`).
+pub type CloneFlags = crate::flags::Flags<u32, CloneFlagsDomain>;
+
+#[cfg(target_os = "macos")]
+impl CloneFlags {
+    /// `CLONE_NOFOLLOW`: do not follow symbolic links.
+    pub const NO_FOLLOW: Self = Self::from_bits(0x0001);
+    /// `CLONE_NOOWNERCOPY`: do not copy ownership information from the source.
+    pub const NO_OWNER_COPY: Self = Self::from_bits(0x0002);
+    /// `CLONE_ACL`: copy access control lists from the source.
+    pub const ACL: Self = Self::from_bits(0x0004);
+    /// `CLONE_NOFOLLOW_ANY`: do not follow any symbolic links in the path.
+    pub const NO_FOLLOW_ANY: Self = Self::from_bits(0x0008);
 }
 
 /// `fclonefileat(from, to_dir, to, flags)`: create a copy-on-write clone of the open file
@@ -858,6 +940,7 @@ pub fn fclonefile_at(from: Fd, to_dir: Fd, to: Path<'_>, flags: CloneFlags) -> R
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin clonefile reads two NUL-terminated paths and a 32-bit flag word.
 unsafe extern "C" {
     /// `int clonefile(const char *from, const char *to, uint32_t flags)` (sys/clonefile.h): `to`
     /// made a copy of `from` that shares its blocks (APFS); [`Errno::NotSup`] on a volume that
@@ -877,18 +960,16 @@ pub fn clone_file(from: Path<'_>, to: Path<'_>) -> Result<(), Errno> {
     said(unsafe { clonefile(from.as_ptr().cast(), to.as_ptr().cast(), 0) }).map(drop)
 }
 
-/// `struct radvisory` (sys/fcntl.h, macOS): re-export of the one canonical 12-byte packed
+/// `struct radvisory` (sys/fcntl.h, macOS): re-export of the one canonical 16-byte
 /// [`crate::posix::io::Radvisory`].
 /// replaces libc::radvisory
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub use crate::posix::io::Radvisory as radvisory;
 
 /// `fstore_t` (sys/fcntl.h, macOS): re-export of the one canonical 32-byte
 /// [`crate::posix::io::Fstore`].
 /// replaces libc::fstore_t
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub use crate::posix::io::Fstore as fstore_t;
 
 // ---- Linux: advice, room, mounts --------------------------------------------------------
@@ -947,10 +1028,14 @@ pub fn advise_will_need(fd: Fd, offset: off_t, len: off_t) -> Result<(), Errno> 
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn allocate(fd: Fd, offset: off_t, len: off_t) -> Result<(), Errno> {
-    if offset < 0 || len <= 0 {
+    if offset < 0 || len < 0 {
         return Err(Errno::Inval);
     }
-    fallocate(fd, FallocateFlags::NONE, offset as u64, len as u64)
+    let (offset, len) = (offset.unsigned_abs(), len.unsigned_abs());
+    if len == 0 {
+        return Err(Errno::Inval);
+    }
+    fallocate(fd, FallocateFlags::NONE, offset, len)
 }
 
 // ---- extended attributes ----------------------------------------------------------------
@@ -978,6 +1063,9 @@ pub const XATTR_CREATE: c_int = 0x0002;
 pub const XATTR_REPLACE: c_int = 0x0004;
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin xattr calls take NUL-terminated paths and names, size_t lengths
+// and 32-bit positions. Callers provide readable set buffers and writable get
+// buffers of the stated size, or null for size queries.
 unsafe extern "C" {
     /// `int setxattr(const char *path, const char *name, const void *value, size_t size,
     /// u_int32_t position, int options)` (sys/xattr.h, macOS: a resource fork's position and

@@ -63,7 +63,7 @@ impl<'a> RunMode<'a> {
     pub fn native(&self) -> Option<Loaded> {
         match self.native {
             NativeState::Loaded(loaded) => Some(loaded),
-            _ => None,
+            NativeState::Waiting | NativeState::Declared { .. } => None,
         }
     }
 }

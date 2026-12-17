@@ -16,59 +16,244 @@ pub trait HasAttrs {
     fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec));
 }
 
-macro_rules! impl_has_attrs {
-    (const SUPPORTS_CUSTOM_INNER_ATTRS: bool = $inner:literal, $($T:ty),+ $(,)?) => {
-        $(
-            impl HasAttrs for $T {
-                const SUPPORTS_CUSTOM_INNER_ATTRS: bool = $inner;
+impl HasAttrs for AssocItem {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = true;
 
-                #[inline]
-                fn attrs(&self) -> &[Attribute] {
-                    &self.attrs
-                }
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
 
-                fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
-                    f(&mut self.attrs)
-                }
-            }
-        )+
-    };
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
 }
 
-macro_rules! impl_has_attrs_none {
-    ($($T:ty),+ $(,)?) => {
-        $(
-            impl HasAttrs for $T {
-                const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
-                fn attrs(&self) -> &[Attribute] {
-                    &[]
-                }
-                fn visit_attrs(&mut self, _f: impl FnOnce(&mut AttrVec)) {}
-            }
-        )+
-    };
+impl HasAttrs for ForeignItem {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = true;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
 }
 
-impl_has_attrs!(
-    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = true,
-    AssocItem,
-    ForeignItem,
-    Item,
-);
-impl_has_attrs!(
-    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false,
-    Arm,
-    Crate,
-    Expr,
-    ExprField,
-    FieldDef,
-    GenericParam,
-    Param,
-    PatField,
-    Variant,
-    WherePredicate,
-);
-impl_has_attrs_none!(Attribute, AttrItem, Block, Pat, Path, Ty, Visibility);
+impl HasAttrs for Item {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = true;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for Arm {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for Crate {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for Expr {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for ExprField {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for FieldDef {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for GenericParam {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for Param {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for PatField {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for Variant {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for WherePredicate {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    #[inline]
+    fn attrs(&self) -> &[Attribute] {
+        &self.attrs
+    }
+
+    fn visit_attrs(&mut self, f: impl FnOnce(&mut AttrVec)) {
+        f(&mut self.attrs)
+    }
+}
+
+impl HasAttrs for Attribute {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    fn attrs(&self) -> &[Attribute] {
+        &[]
+    }
+
+    fn visit_attrs(&mut self, _f: impl FnOnce(&mut AttrVec)) {}
+}
+
+impl HasAttrs for AttrItem {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    fn attrs(&self) -> &[Attribute] {
+        &[]
+    }
+
+    fn visit_attrs(&mut self, _f: impl FnOnce(&mut AttrVec)) {}
+}
+
+impl HasAttrs for Block {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    fn attrs(&self) -> &[Attribute] {
+        &[]
+    }
+
+    fn visit_attrs(&mut self, _f: impl FnOnce(&mut AttrVec)) {}
+}
+
+impl HasAttrs for Pat {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    fn attrs(&self) -> &[Attribute] {
+        &[]
+    }
+
+    fn visit_attrs(&mut self, _f: impl FnOnce(&mut AttrVec)) {}
+}
+
+impl HasAttrs for Path {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    fn attrs(&self) -> &[Attribute] {
+        &[]
+    }
+
+    fn visit_attrs(&mut self, _f: impl FnOnce(&mut AttrVec)) {}
+}
+
+impl HasAttrs for Ty {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    fn attrs(&self) -> &[Attribute] {
+        &[]
+    }
+
+    fn visit_attrs(&mut self, _f: impl FnOnce(&mut AttrVec)) {}
+}
+
+impl HasAttrs for Visibility {
+    const SUPPORTS_CUSTOM_INNER_ATTRS: bool = false;
+
+    fn attrs(&self) -> &[Attribute] {
+        &[]
+    }
+
+    fn visit_attrs(&mut self, _f: impl FnOnce(&mut AttrVec)) {}
+}
 
 impl<T: HasAttrs> HasAttrs for Box<T> {
     const SUPPORTS_CUSTOM_INNER_ATTRS: bool = T::SUPPORTS_CUSTOM_INNER_ATTRS;

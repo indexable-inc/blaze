@@ -52,7 +52,7 @@ fn a_promoted_vtable_outlives_its_fn() {
 fn a_promoted_constants_fn_pointer_is_a_reference_of_the_function() {
     let mut w = TestWorld::new();
     let u32_ = w.ty(U32);
-    let io = w.types.intern_list(&[u32_]).expect("a list interns");
+    let Ok(io) = w.types.intern_list(&[u32_]) else { panic!("a list interns") };
     let fn_ptr = PNode::FnPtr(io, blaze_typeck::FnPtrHeader::RUST);
     w.func(1, "main", &[], fn_ptr);
     w.func(40, "seven", &[], U32);

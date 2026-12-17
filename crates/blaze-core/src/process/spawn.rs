@@ -199,43 +199,48 @@ impl Plan {
         };
         let resolved = bytes.len();
         resolve(program.program, program.env, program.dir, &mut bytes)?;
-        if bytes[resolved..].contains(&0) {
+        if bytes.iter().skip(resolved).any(|&byte| byte == 0) {
             return Err(nul("its path"));
         }
         bytes.push(0);
         // Offsets into `bytes` until it is whole, then pointers.
-        let offset = ptr::without_provenance::<core::ffi::c_char>;
+        let offset = |at: usize| ptr::null::<core::ffi::c_char>().wrapping_add(at);
         // alloc: once per spawn, the arguments as the system takes them.
-        let mut argv = Vec::with_capacity(program.args.len() + 2);
+        let mut argv = Vec::with_capacity(program.args.len().min(4096) + 2);
         let name = arg0.unwrap_or(program.program.as_os_str());
         argv.push(offset(push(&mut bytes, &[name.as_bytes()], "its name")?));
         for arg in program.args {
             argv.push(offset(push(&mut bytes, &[arg.as_bytes()], "an argument")?));
         }
-        // alloc: once per spawn, the environment as the system takes it.
-        let mut envp = Vec::with_capacity(program.env.len() + 1);
         let env = program.env;
-        let name = |at: u32| env[at as usize].0.as_bytes();
+        let count = u32::try_from(env.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many environment entries"))?;
+        // alloc: once per spawn, the environment as the system takes it.
+        let mut envp = Vec::with_capacity(env.len().min(4096) + 1);
+        // The indices come from 0..count, where count was converted from env.len().
+        let entry = |at: u32| {
+            let index = usize::try_from(at).map_err(io::Error::other)?;
+            env.get(index).ok_or_else(|| io::Error::other("invalid environment index"))
+        };
+        let name = |at| entry(at).map_or(None, |(key, _)| Some(key.as_bytes()));
         blaze_mem::scratch::with_u32s(|order| {
-            order.extend(0..env.len() as u32);
-            order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)).then(a.cmp(&b)));
-            let mut at = 0;
-            while at < order.len() {
-                let mut last = at;
-                while last + 1 < order.len() && name(order[last + 1]) == name(order[at]) {
-                    last += 1;
+            order.extend(0..count);
+            order.sort_unstable_by(|&a, &b| name(a).cmp(&name(b)).then(a.cmp(&b)));
+            let mut entries = order.iter().copied().peekable();
+            while let Some(at) = entries.next() {
+                let (key, value) = entry(at)?;
+                if matches!(entries.peek(), Some(&next) if name(next) == Some(key.as_bytes())) {
+                    continue;
                 }
-                let (key, value) = &env[order[last] as usize];
                 let pair = [key.as_bytes(), b"=", value.as_bytes()];
                 envp.push(offset(push(&mut bytes, &pair, "its environment")?));
-                at = last + 1;
             }
             Ok::<(), io::Error>(())
         })?;
         let dir = push(&mut bytes, &[program.dir.as_os_str().as_bytes()], "its directory")?;
         let base = bytes.as_ptr().cast::<core::ffi::c_char>();
         for pointer in argv.iter_mut().chain(envp.iter_mut()) {
-            *pointer = base.wrapping_add(pointer.addr());
+            *pointer = base.wrapping_add((*pointer).addr());
         }
         argv.push(ptr::null());
         envp.push(ptr::null());
@@ -308,17 +313,7 @@ fn resolve(
 /// A pipe, its read end first, both closed on exec and numbered past 2.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    #[cfg(target_os = "linux")]
-    let made = blaze_sys::posix::io::pipe2(blaze_sys::posix::io::PipeFlags::CLOSE_ON_EXEC);
-    // macOS has no `pipe2`: `above_stdio` sets close-on-exec, and its spawns close what they
-    // are not given.
-    #[cfg(target_os = "macos")]
-    let made = blaze_sys::posix::io::pipe();
-    let (read, write) = made.map_err(os_error)?;
-    // SAFETY: the call made both; each is owned once from here, handed from blaze-sys's owner.
-    let read = unsafe { OwnedFd::from_raw_fd(read.into_raw()) };
-    // SAFETY: as above.
-    let write = unsafe { OwnedFd::from_raw_fd(write.into_raw()) };
+    let (read, write) = crate::raw::pipe()?;
     Ok((above_stdio(read)?, above_stdio(write)?))
 }
 
@@ -347,11 +342,10 @@ fn open(path: &CStr, flags: blaze_sys::posix::io::OpenFlags) -> io::Result<Owned
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     if fd.as_raw_fd() > 2 {
-        #[cfg(target_os = "macos")]
-        crate::net::set_cloexec(fd.as_raw_fd())?;
         return Ok(fd);
     }
-    let moved = blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(fd.as_raw_fd()), 3, true).map_err(os_error)?;
+    let moved = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(fd.as_raw_fd()), 3, true))
+        .map_err(os_error)?;
     // SAFETY: the copy is a descriptor of its own, handed from blaze-sys's owner.
     Ok(unsafe { OwnedFd::from_raw_fd(moved.into_raw()) })
 }
@@ -431,7 +425,9 @@ fn clone(plan: &Plan, fds: [RawFd; 3], ask: &ChildAsk<'_>) -> io::Result<Cloned>
         // alloc: once per thread that spawns, kept: the child's stack, its room unwritten.
         stack.clear();
         stack.reserve(STACK);
-        clone_on(&mut stack.spare_capacity_mut()[..STACK], plan, fds, ask)
+        let stack = stack.spare_capacity_mut().get_mut(..STACK)
+            .ok_or_else(|| io::Error::other("insufficient child stack"))?;
+        clone_on(stack, plan, fds, ask)
     })
 }
 
@@ -443,35 +439,25 @@ fn clone_on(
     fds: [RawFd; 3],
     ask: &ChildAsk<'_>,
 ) -> io::Result<Cloned> {
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+    use blaze_sys::linux::{Arg, Args};
+
     let form = start_form()?;
-    let mut argv_vec = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
-    let mut envp_vec = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+    // Both argument lists live until vfork returns, so they can share one allocation.
+    let alloc = Alloc::global();
+    let mut args = LinearGuard::new(cap::Vec::<Arg<'_>>::new(), move |v| v.drop_with(alloc));
     let exec_args = if ask.confine.and_then(|c| c.exec_fd).is_some() {
-        argv_vec.reserve(plan.argv.len());
-        for &p in &plan.argv {
-            let arg = if p.is_null() {
-                blaze_sys::linux::Arg::END
+        let strings = plan.argv.iter().chain(&plan.envp).map(|&p| {
+            if p.is_null() {
+                Arg::END
             } else {
-                // SAFETY: `Plan` keeps every NUL-terminated argument string live until `clone_on` returns.
-                blaze_sys::linux::Arg::new(unsafe { CStr::from_ptr(p) })
-            };
-            argv_vec.push(arg);
-        }
-        envp_vec.reserve(plan.envp.len());
-        for &p in &plan.envp {
-            let arg = if p.is_null() {
-                blaze_sys::linux::Arg::END
-            } else {
-                // SAFETY: `Plan` keeps every NUL-terminated env string live until `clone_on` returns.
-                blaze_sys::linux::Arg::new(unsafe { CStr::from_ptr(p) })
-            };
-            envp_vec.push(arg);
-        }
-        let argv = blaze_sys::linux::Args::new(argv_vec.as_slice())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid execveat argv"))?;
-        let envp = blaze_sys::linux::Args::new(envp_vec.as_slice())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid execveat envp"))?;
-        Some((argv, envp))
+                // SAFETY: Plan owns each NUL-terminated string through the vfork call.
+                Arg::new(unsafe { CStr::from_ptr(p) })
+            }
+        });
+        with alloc = alloc { args.try_extend_from_iter(strings) }.map_err(io::Error::other)?;
+        let (argv, envp) = args.as_slice().split_at(plan.argv.len());
+        Some((Args::new(argv).map_err(os_error)?, Args::new(envp).map_err(os_error)?))
     } else {
         None
     };
@@ -504,11 +490,14 @@ fn clone_on(
             return Err(io::Error::other(err.to_string()));
         }
         Err(err @ blaze_sys::linux::vfork::StartFailed::NoPidfd { pid }) => {
+            // The child may already have exec'd and be waiting for its parent's input.
+            super::kill(pid);
             _ = super::reap(pid);
             // alloc: an error path.
             return Err(io::Error::other(err.to_string()));
         }
         Err(blaze_sys::linux::vfork::StartFailed::MaskNotRestored { errno, launched }) => {
+            super::kill(launched.pid);
             _ = super::reap(launched.pid);
             return Err(io::Error::from_raw_os_error(i32::from(errno.raw())));
         }
@@ -578,7 +567,7 @@ fn run(child: &mut Child<'_>) -> i32 {
         };
         // Ignored stays ignored across exec, but SIGPIPE, which std ignores in the daemon and
         // gives back to its children.
-        if old.sa_sigaction == signal::SIG_IGN && sig != signal::SIGPIPE.cast_unsigned() {
+        if old.sa_sigaction == signal::SIG_IGN && sig != u32::from_ne_bytes(signal::SIGPIPE.to_ne_bytes()) {
             continue;
         }
         // Signals stay blocked (the parent's mask, inherited from `start_on_stack`) until every
@@ -590,7 +579,7 @@ fn run(child: &mut Child<'_>) -> i32 {
     // in this case is considered to be the thread that created this process"). A parent killed
     // before the arming has reparented the child, which `getppid` shows: then it ends now.
     if child.parent != 0 {
-        if let Err(errno) = linux::prctl(Prctl::ParentDeathSignal(signal::SIGKILL.cast_unsigned())) {
+        if let Err(errno) = linux::prctl(Prctl::ParentDeathSignal(u32::from_ne_bytes(signal::SIGKILL.to_ne_bytes()))) {
             fail(child, 7, errno);
         }
         if host::getppid() != child.parent {
@@ -609,19 +598,19 @@ fn run(child: &mut Child<'_>) -> i32 {
         }
     }
     for (target, fd) in (0..).zip(child.fds) {
-        if let Err(errno) = fdctl::dup2(Fd::new(fd), Fd::new(target)) {
+        if let Err(errno) = crate::raw::retry_intr(|| fdctl::dup2(Fd::new(fd), Fd::new(target))) {
             fail(child, 1, errno);
         }
     }
     // After the standard three, so none of these lands on a descriptor they still read; each
     // source is past every target (`spawn_with`), so none lands on a later one's source.
     for &(source, target) in child.extra {
-        if let Err(errno) = fdctl::dup2(Fd::new(source), Fd::new(target)) {
+        if let Err(errno) = crate::raw::retry_intr(|| fdctl::dup2(Fd::new(source), Fd::new(target))) {
             fail(child, 6, errno);
         }
     }
     if child.procs >= 0 {
-        match linux::write(Fd::new(child.procs), b"0") {
+        match crate::raw::retry_intr(|| linux::write(Fd::new(child.procs), b"0")) {
             Ok(1) => {}
             Ok(_) => fail(child, 2, Errno::Io),
             Err(errno) => fail(child, 2, errno),
@@ -686,6 +675,20 @@ fn posix_spawn(
     const SETPGROUP: i16 = 0x0002;
     /// The child starts a new session (`setsid`) before the program runs (Apple `<sys/spawn.h>`).
     const SETSID: i16 = 0x0400;
+    struct Actions(proc::posix_spawn_file_actions_t);
+    impl Drop for Actions {
+        fn drop(&mut self) {
+            // SAFETY: constructed only after successful initialization, owned once.
+            unsafe { proc::posix_spawn_file_actions_destroy(&mut self.0) };
+        }
+    }
+    struct Attr(proc::posix_spawnattr_t);
+    impl Drop for Attr {
+        fn drop(&mut self) {
+            // SAFETY: constructed only after successful initialization, owned once.
+            unsafe { proc::posix_spawnattr_destroy(&mut self.0) };
+        }
+    }
     let check = |code: core::ffi::c_int| match code {
         0 => Ok(()),
         _ => Err(io::Error::from_raw_os_error(code)),
@@ -693,77 +696,67 @@ fn posix_spawn(
     let mut actions: proc::posix_spawn_file_actions_t = ptr::null_mut();
     // SAFETY: a `posix_spawn_file_actions_t` to make.
     check(unsafe { proc::posix_spawn_file_actions_init(&mut actions) })?;
+    let mut actions = Actions(actions);
     let mut attr: proc::posix_spawnattr_t = ptr::null_mut();
     // SAFETY: a `posix_spawnattr_t` to make.
-    if let Err(error) = check(unsafe { proc::posix_spawnattr_init(&mut attr) }) {
-        // SAFETY: made above.
-        unsafe { proc::posix_spawn_file_actions_destroy(&mut actions) };
-        return Err(error);
+    check(unsafe { proc::posix_spawnattr_init(&mut attr) })?;
+    let mut attr = Attr(attr);
+    for (target, fd) in (0..).zip(fds) {
+        // SAFETY: made above; an open descriptor onto one of 0, 1 and 2.
+        check(unsafe { proc::posix_spawn_file_actions_adddup2(&mut actions.0, fd, target) })?;
     }
-    let spawned = (|| {
-        for (target, fd) in (0..).zip(fds) {
-            // SAFETY: made above; an open descriptor onto one of 0, 1 and 2.
-            check(unsafe { proc::posix_spawn_file_actions_adddup2(&mut actions, fd, target) })?;
-        }
-        for &(source, target) in extra {
-            // SAFETY: made above; an open descriptor onto a target past 2 that no later action
-            // reads (`spawn_with`).
-            check(unsafe { proc::posix_spawn_file_actions_adddup2(&mut actions, source, target) })?;
-        }
-        if group && !session {
-            // SAFETY: made above; group 0 is the child's own pid.
-            check(unsafe { posix_spawnattr_setpgroup(&mut attr, 0) })?;
-        }
-        // SAFETY: made above; a NUL-terminated path kept until the spawn.
-        check(unsafe { posix_spawn_file_actions_addchdir_np(&mut actions, plan.dir) })?;
-        // SIGPIPE, which std ignores in the daemon, back to its default in the child, and the
-        // child's mask empty, as std's spawn makes them. On macOS `sigset_t` is an integer.
-        let mut defaults: signal::sigset_t = 0;
-        // SAFETY: a `sigset_t` to fill.
-        unsafe { signal::sigaddset(&mut defaults, signal::SIGPIPE) };
-        // SAFETY: made above; a `sigset_t` to read.
-        check(unsafe { proc::posix_spawnattr_setsigdefault(&mut attr, &defaults) })?;
-        let none: signal::sigset_t = 0;
-        // SAFETY: as above.
-        check(unsafe { proc::posix_spawnattr_setsigmask(&mut attr, &none) })?;
-        let flags = CLOEXEC_DEFAULT
-            | proc::POSIX_SPAWN_SETSIGDEF as core::ffi::c_short
-            | proc::POSIX_SPAWN_SETSIGMASK as core::ffi::c_short
-            | if session {
-                SETSID
-            } else if group {
-                SETPGROUP
-            } else {
-                0
-            };
-        // SAFETY: made above.
-        check(unsafe { proc::posix_spawnattr_setflags(&mut attr, flags) })?;
-        let mut pid = 0;
-        while_busy(|| {
-            loop {
-                // SAFETY: a NUL-terminated path, the actions and attributes made above, and two
-                // NULL-terminated arrays of NUL-terminated strings kept by `plan`.
-                let result = check(unsafe {
-                    proc::posix_spawn(
-                        &mut pid,
-                        plan.program,
-                        &actions,
-                        &attr,
-                        plan.argv.as_ptr().cast(),
-                        plan.envp.as_ptr().cast(),
-                    )
-                });
-                if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) {
-                    continue;
-                }
-                return result;
-            }
-        })?;
-        Ok(pid)
-    })();
-    // SAFETY: made above, destroyed once.
-    unsafe { proc::posix_spawnattr_destroy(&mut attr) };
+    for &(source, target) in extra {
+        // SAFETY: made above; an open descriptor onto a target past 2 that no later action
+        // reads (`spawn_with`).
+        check(unsafe { proc::posix_spawn_file_actions_adddup2(&mut actions.0, source, target) })?;
+    }
+    if group && !session {
+        // SAFETY: made above; group 0 is the child's own pid.
+        check(unsafe { posix_spawnattr_setpgroup(&mut attr.0, 0) })?;
+    }
+    // SAFETY: made above; a NUL-terminated path kept until the spawn.
+    check(unsafe { posix_spawn_file_actions_addchdir_np(&mut actions.0, plan.dir) })?;
+    // SIGPIPE, which std ignores in the daemon, back to its default in the child, and the
+    // child's mask empty, as std's spawn makes them. On macOS `sigset_t` is an integer.
+    let mut defaults: signal::sigset_t = 0;
+    signal::add_to_set(&mut defaults, signal::SIGPIPE).map_err(os_error)?;
+    // SAFETY: made above; a `sigset_t` to read.
+    check(unsafe { proc::posix_spawnattr_setsigdefault(&mut attr.0, &defaults) })?;
+    let none: signal::sigset_t = 0;
     // SAFETY: as above.
-    unsafe { proc::posix_spawn_file_actions_destroy(&mut actions) };
-    spawned
+    check(unsafe { proc::posix_spawnattr_setsigmask(&mut attr.0, &none) })?;
+    let signals = core::ffi::c_short::try_from(proc::POSIX_SPAWN_SETSIGDEF | proc::POSIX_SPAWN_SETSIGMASK)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let flags = CLOEXEC_DEFAULT | signals
+        | if session {
+            SETSID
+        } else if group {
+            SETPGROUP
+        } else {
+            0
+        };
+    // SAFETY: made above.
+    check(unsafe { proc::posix_spawnattr_setflags(&mut attr.0, flags) })?;
+    let mut pid = 0;
+    while_busy(|| {
+        loop {
+            // SAFETY: a NUL-terminated path, the actions and attributes made above, and two
+            // NULL-terminated arrays of NUL-terminated strings kept by `plan`.
+            let result = check(unsafe {
+                proc::posix_spawn(
+                    &mut pid,
+                    plan.program,
+                    &actions.0,
+                    &attr.0,
+                    plan.argv.as_ptr().cast(),
+                    plan.envp.as_ptr().cast(),
+                )
+            });
+            if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) {
+                continue;
+            }
+            return result;
+        }
+    })?;
+    Ok(pid)
 }

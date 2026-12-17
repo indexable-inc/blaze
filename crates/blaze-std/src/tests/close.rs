@@ -12,6 +12,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
 use crate::{
+    int::Int,
     Cx, Plant,
     fs::{File, FsKind, FsOp, ReadWrite, Unsynced},
     io::{Io, Limits, SimWorld},
@@ -29,7 +30,7 @@ struct Plan {
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
     let latency_us = *tape.one_of(&[0, 50, 2_000], "latency us");
-    let appends = (0..tape.int_in(1..=8u64, "appends")).map(|_| tape.int_in(1..=32u64, "append len") as usize).collect();
+    let appends = (0..tape.int_in(1..=8u64, "appends")).map(|_| tape.int_in(1..=32usize, "append len")).collect();
     Plan { seed, latency_us, appends, fail: tape.one_in(2, "fail") }
 }
 
@@ -37,7 +38,7 @@ fn plan(tape: &Tape) -> Plan {
 fn appends(plan: &Plan, cx: &Cx, file: &File<ReadWrite>) -> Result<Vec<u8>, String> {
     let mut written = Vec::new();
     for (at, &len) in plan.appends.iter().enumerate() {
-        let bytes: Vec<u8> = (0..len).map(|i| (at * 17 + i) as u8).collect();
+        let bytes: Vec<u8> = (0..len).map(|i| (at * 17 + i).truncate_to::<u8>()).collect();
         file.append_unsynced(cx, &bytes, Unsynced::No).map_err(|e| format!("harness: append {at}: {e}"))?;
         written.extend_from_slice(&bytes);
     }

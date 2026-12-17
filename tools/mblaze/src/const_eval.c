@@ -32,6 +32,13 @@ static void mb_ce_oom(const char *where) {
     exit(1);
 }
 
+static size_t mb_ce_next_cap(size_t cap, size_t initial) {
+    if (cap > SIZE_MAX / 2u) {
+        mb_ce_oom("table capacity");
+    }
+    return cap == 0u ? initial : cap * 2u;
+}
+
 static void *mb_ce_realloc(void *ptr, size_t count, size_t elem_size, const char *where) {
     void *next;
     if (elem_size != 0u && count > SIZE_MAX / elem_size) {
@@ -148,6 +155,7 @@ const char *mb_const_err_name(MbConstErrKind err) {
  * ========================================================================= */
 
 void mb_const_env_init(MbConstEnv *env, MbArena *arena, FILE *err_out) {
+    typedef struct { char pad; void *value; } PointerProbe;
     if (env == NULL) {
         return;
     }
@@ -159,8 +167,8 @@ void mb_const_env_init(MbConstEnv *env, MbArena *arena, FILE *err_out) {
     env->max_call_depth = 128u;
     env->cur_call_depth = 0u;
     env->max_array_elems = 65536u;
-    env->ptr_size = 8u;
-    env->ptr_align = 8u;
+    env->ptr_size = sizeof(void *);
+    env->ptr_align = offsetof(PointerProbe, value);
     env->arith_mode = MB_CONST_ARITH_CHECKED;
 }
 
@@ -278,13 +286,6 @@ static uint64_t u64_mask_bits(unsigned bits) {
     return ((uint64_t)1u << bits) - 1u;
 }
 
-static int64_t u64_to_i64_bits(uint64_t u) {
-    if (u <= (uint64_t)INT64_MAX) {
-        return (int64_t)u;
-    }
-    return -(int64_t)(~u) - 1;
-}
-
 static int64_t i64_sign_extend_bits(uint64_t raw, unsigned bits) {
     uint64_t mask = u64_mask_bits(bits);
     uint64_t sign_bit = (uint64_t)1u << (bits - 1u);
@@ -292,7 +293,7 @@ static int64_t i64_sign_extend_bits(uint64_t raw, unsigned bits) {
     if ((v & sign_bit) != 0u) {
         v |= ~mask;
     }
-    return u64_to_i64_bits(v);
+    return mb_i64_from_bits(v);
 }
 
 static int64_t i64_min_for_bits(unsigned bits) {
@@ -766,6 +767,11 @@ MbConstVal mb_cval_bool(bool b) {
 
 MbConstVal mb_cval_i64(int64_t val, MbPrimKind prim) {
     MbConstVal v;
+    if (prim == MB_PRIM_I128 || prim == MB_PRIM_U128) {
+        MbI128 wide = mb_i128_from_i64(val);
+        return prim == MB_PRIM_I128 ? mb_cval_i128(wide)
+                                    : mb_cval_u128(mb_u128_make(wide.hi, wide.lo));
+    }
     memset(&v, 0, sizeof(v));
     v.kind = MB_CVAL_I64;
     v.int_prim = prim;
@@ -775,6 +781,12 @@ MbConstVal mb_cval_i64(int64_t val, MbPrimKind prim) {
 
 MbConstVal mb_cval_u64(uint64_t val, MbPrimKind prim) {
     MbConstVal v;
+    if (prim == MB_PRIM_U128) {
+        return mb_cval_u128(mb_u128_from_u64(val));
+    }
+    if (prim == MB_PRIM_I128) {
+        return mb_cval_i128(mb_i128_make(0u, val));
+    }
     memset(&v, 0, sizeof(v));
     v.kind = MB_CVAL_U64;
     v.int_prim = prim;
@@ -1138,7 +1150,7 @@ bool mb_cval_as_i64(const MbConstVal *v, int64_t *out) {
                 return true;
             }
             if (v->v.i128.hi == UINT64_MAX && v->v.i128.lo >= ((uint64_t)1u << 63u)) {
-                *out = u64_to_i64_bits(v->v.i128.lo);
+                *out = mb_i64_from_bits(v->v.i128.lo);
                 return true;
             }
             return false;
@@ -1476,10 +1488,7 @@ static void index_set(MbConstIndex *table, MbStr owner, MbStr name, size_t index
     if (table->count == table->cap / 2u) {
         MbConstIndex old = *table;
         size_t i;
-        if (old.cap > SIZE_MAX / 2u) {
-            mb_ce_oom("const index capacity");
-        }
-        table->cap = old.cap == 0u ? 32u : old.cap * 2u;
+        table->cap = mb_ce_next_cap(old.cap, 32u);
         table->slots = mb_ce_realloc(NULL, table->cap, sizeof(*table->slots), "const index");
         memset(table->slots, 0, table->cap * sizeof(*table->slots));
         for (i = 0u; i < old.cap; i += 1u) {
@@ -1579,6 +1588,27 @@ static MbConstItemRec *find_const_rec_scoped(MbConstEnv *env, MbStr name) {
     return find_scoped_const_rec(env, name, true);
 }
 
+/* A standalone evaluator may lack resolver annotations. Preserve every
+ * component in either registration spelling, never just the final pair. */
+static MbStr const_path_probe(MbArena *arena, char buf[CE_JOIN_BUF_SIZE], MbStr head,
+                              const char *separator, const MbExpr *expr) {
+    MbStrBuf path;
+    MbStr result;
+    size_t i;
+    if (expr->path_seg_count == 2u) {
+        return join_probe(arena, buf, head, separator, expr->path_segs[1]);
+    }
+    mb_strbuf_init(&path);
+    mb_strbuf_push_str(&path, head);
+    for (i = 1u; i < expr->path_seg_count; ++i) {
+        mb_strbuf_push_cstr(&path, separator);
+        mb_strbuf_push_str(&path, expr->path_segs[i]);
+    }
+    result = mb_arena_copy_str(arena, mb_strbuf_as_str(&path));
+    mb_strbuf_free(&path);
+    return result;
+}
+
 static MbConstItemRec *find_expr_const_rec(MbConstEnv *env, const MbExpr *expr) {
     MbConstItemRec *rec;
     MbStr head;
@@ -1606,15 +1636,15 @@ static MbConstItemRec *find_expr_const_rec(MbConstEnv *env, const MbExpr *expr) 
     if (expr->path_seg_count == 1u) {
         return find_const_rec_scoped(env, tail);
     }
-    head = expr->path_segs[expr->path_seg_count - 2u];
+    head = expr->path_segs[0];
     if (mb_str_eq_cstr(head, "Self")) {
         if (env->cur_impl_type.len == 0u) {
-            return find_const_rec_scoped(env, tail);
+            return NULL;
         }
         head = env->cur_impl_type;
     }
-    joined = join_probe(env->arena, joined_buf, head, "::", tail);
-    dunder = join_probe(env->arena, dunder_buf, head, "__", tail);
+    joined = const_path_probe(env->arena, joined_buf, head, "::", expr);
+    dunder = const_path_probe(env->arena, dunder_buf, head, "__", expr);
     rec = find_scoped_const_rec(env, dunder, false);
     if (rec == NULL) {
         rec = find_scoped_const_rec(env, joined, false);
@@ -1625,7 +1655,7 @@ static MbConstItemRec *find_expr_const_rec(MbConstEnv *env, const MbExpr *expr) 
     if (rec == NULL) {
         rec = find_const_rec(env, dunder);
     }
-    return rec != NULL ? rec : find_const_rec_scoped(env, tail);
+    return rec;
 }
 
 static void set_const_definition_scope(MbConstEnv *env, const MbConstItemRec *rec) {
@@ -1780,7 +1810,7 @@ static MbConstLocal *lookup_local(MbConstEnv *env, MbStr name) {
 
 static void push_local(MbConstEnv *env, MbStr name, MbConstVal val, bool is_mut, bool is_init) {
     if (env->local_count == env->local_cap) {
-        size_t next_cap = (env->local_cap == 0u) ? 32u : (env->local_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->local_cap, 32u);
         env->locals = (MbConstLocal *)mb_ce_realloc(
             env->locals, next_cap, sizeof(MbConstLocal), "locals"
         );
@@ -1808,7 +1838,7 @@ bool mb_const_env_register_const(
     const MbExpr *expr
 ) {
     MbConstItemRec *existing;
-    if (env == NULL || name.len == 0u) {
+    if (env == NULL || env->arena == NULL || name.len == 0u || name.ptr == NULL) {
         return false;
     }
     existing = find_const_rec(env, name);
@@ -1820,7 +1850,7 @@ bool mb_const_env_register_const(
         return true;
     }
     if (env->const_count == env->const_cap) {
-        size_t next_cap = (env->const_cap == 0u) ? 32u : (env->const_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->const_cap, 32u);
         env->consts = (MbConstItemRec *)mb_ce_realloc(
             env->consts, next_cap, sizeof(MbConstItemRec), "consts"
         );
@@ -1856,7 +1886,8 @@ bool mb_const_env_register_method(
 ) {
     uint32_t head;
     uint32_t i;
-    if (env == NULL || method_name.len == 0u || fn_item == NULL) {
+    if (env == NULL || env->arena == NULL || method_name.len == 0u || method_name.ptr == NULL ||
+        (owner_type.len != 0u && owner_type.ptr == NULL) || fn_item == NULL) {
         return false;
     }
     head = index_find(&env->fn_idx, owner_type, method_name);
@@ -1866,7 +1897,7 @@ bool mb_const_env_register_method(
         }
     }
     if (env->fn_count == env->fn_cap) {
-        size_t next_cap = (env->fn_cap == 0u) ? 32u : (env->fn_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->fn_cap, 32u);
         size_t j;
         env->fns = (MbConstFnRec *)mb_ce_realloc(
             env->fns, next_cap, sizeof(MbConstFnRec), "fns"
@@ -1903,7 +1934,7 @@ static void register_type_def(MbConstEnv *env, MbStr name, const MbItem *item) {
         return;
     }
     if (env->type_def_count == env->type_def_cap) {
-        size_t next_cap = (env->type_def_cap == 0u) ? 32u : (env->type_def_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->type_def_cap, 32u);
         env->type_defs = (MbConstTypeDefRec *)mb_ce_realloc(
             env->type_defs, next_cap, sizeof(MbConstTypeDefRec), "type_defs"
         );
@@ -1920,7 +1951,8 @@ bool mb_const_env_register_layout(MbConstEnv *env, const MbTypeLayout *layout) {
     MbTypeLayout copy;
     uint32_t index;
     size_t i;
-    if (env == NULL || layout == NULL || layout->type_name.len == 0u) {
+    if (env == NULL || env->arena == NULL || layout == NULL || layout->type_name.len == 0u ||
+        layout->type_name.ptr == NULL || (layout->field_count != 0u && layout->fields == NULL)) {
         return false;
     }
     copy.type_name = mb_arena_copy_str(env->arena, layout->type_name);
@@ -1943,7 +1975,7 @@ bool mb_const_env_register_layout(MbConstEnv *env, const MbTypeLayout *layout) {
         return true;
     }
     if (env->layout_count == env->layout_cap) {
-        size_t next_cap = (env->layout_cap == 0u) ? 32u : (env->layout_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->layout_cap, 32u);
         env->layouts = (MbTypeLayout *)mb_ce_realloc(
             env->layouts, next_cap, sizeof(MbTypeLayout), "layouts"
         );
@@ -1967,7 +1999,11 @@ static void register_assoc_const(MbConstEnv *env, MbStr name, MbStr owner, const
 
 bool mb_const_env_register_item(MbConstEnv *env, const MbItem *item) {
     size_t i;
-    if (env == NULL || item == NULL) {
+    if (env == NULL || env->arena == NULL || item == NULL ||
+        (item->method_count != 0u && item->methods == NULL) ||
+        (item->assoc_const_count != 0u && item->assoc_consts == NULL) ||
+        (item->mod_item_count != 0u && item->mod_items == NULL) ||
+        (item->variant_count != 0u && item->variants == NULL)) {
         return false;
     }
     switch (item->kind) {
@@ -2028,7 +2064,7 @@ bool mb_const_env_register_item(MbConstEnv *env, const MbItem *item) {
 
 bool mb_const_env_register_module(MbConstEnv *env, const MbModule *mod) {
     size_t i;
-    if (env == NULL || mod == NULL) {
+    if (env == NULL || mod == NULL || (mod->item_count != 0u && mod->items == NULL)) {
         return false;
     }
     for (i = 0u; i < mod->item_count; i += 1u) {
@@ -2068,7 +2104,9 @@ bool mb_const_env_push_generic_scope(
 ) {
     MbConstGenericFrame fr;
     size_t i;
-    if (env == NULL) {
+    if (env == NULL || (ty_count != 0u && ty_binds == NULL) ||
+        (const_count != 0u && const_binds == NULL) ||
+        ((ty_count != 0u || const_count != 0u) && env->arena == NULL)) {
         return false;
     }
     memset(&fr, 0, sizeof(fr));
@@ -2093,7 +2131,7 @@ bool mb_const_env_push_generic_scope(
         fr.const_count = const_count;
     }
     if (env->generic_frame_count == env->generic_frame_cap) {
-        size_t next_cap = (env->generic_frame_cap == 0u) ? 16u : (env->generic_frame_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->generic_frame_cap, 16u);
         env->generic_frames = (MbConstGenericFrame *)mb_ce_realloc(
             env->generic_frames, next_cap, sizeof(MbConstGenericFrame), "generic_frames"
         );
@@ -2156,18 +2194,32 @@ static bool align_up_checked(uint64_t val, uint64_t align, uint64_t *out) {
     return true;
 }
 
+/* Stored fields use the placeholders emitted by push_c_decl for unit values
+ * and zero-length dimensions. Standalone size queries keep logical lengths. */
+static bool compute_type_layout(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout, bool stored);
+
 static bool compute_struct_layout(
     MbConstEnv *env,
     const MbItem *st,
     MbStr concrete_name,
     MbTypeLayout *out_layout
 ) {
-    uint64_t offset = 0u;
+    if (st->atomic_storage != NULL) {
+        if (!compute_type_layout(env, st->atomic_storage, out_layout, true)) { return false; }
+        out_layout->type_name = concrete_name;
+        return true;
+    }
+    /* Marker placeholders have no logical size in a containing record. */
+    uint64_t offset = st->field_count == 0u && !st->is_phantom_data ? 1u : 0u;
     uint64_t max_align = st->repr_align != 0u ? st->repr_align : 1u;
     uint64_t total_size = 0u;
     MbLayoutField *fields = NULL;
     size_t i;
 
+    if (env->arena == NULL || (st->field_count != 0u && st->fields == NULL)) {
+        ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, st->span, "missing arena or struct fields");
+        return false;
+    }
     if (st->field_count > 0u) {
         fields = (MbLayoutField *)mb_arena_alloc_array(
             env->arena, st->field_count, sizeof(MbLayoutField), 8u
@@ -2176,7 +2228,7 @@ static bool compute_struct_layout(
     for (i = 0u; i < st->field_count; i += 1u) {
         MbTypeLayout fl;
         uint64_t aligned_off = 0u;
-        if (!mb_const_layout_of_type(env, st->fields[i].ty, &fl)) {
+        if (!compute_type_layout(env, st->fields[i].ty, &fl, true)) {
             return false;
         }
         if (fl.align == 0u) {
@@ -2185,7 +2237,7 @@ static bool compute_struct_layout(
         if (fl.align > max_align) {
             max_align = fl.align;
         }
-        if (!align_up_checked(offset, fl.align, &aligned_off)) {
+        if (!st->is_union && !align_up_checked(offset, fl.align, &aligned_off)) {
             ce_set_err(env, MB_CERR_OVERFLOW, st->fields[i].span, "struct field offset overflow");
             return false;
         }
@@ -2198,7 +2250,9 @@ static bool compute_struct_layout(
             ce_set_err(env, MB_CERR_OVERFLOW, st->fields[i].span, "struct size overflow");
             return false;
         }
-        offset = aligned_off + fl.size;
+        if (aligned_off + fl.size > offset) {
+            offset = aligned_off + fl.size;
+        }
     }
     if (!align_up_checked(offset, max_align, &total_size)) {
         ce_set_err(env, MB_CERR_OVERFLOW, st->span, "struct padded size overflow");
@@ -2212,105 +2266,77 @@ static bool compute_struct_layout(
     return true;
 }
 
+/* Primitive repr prefixes each variant with the tag. Other layouts place
+ * the entire payload union after the tag, aligned for its widest variant. */
 static bool compute_enum_layout(
     MbConstEnv *env,
     const MbItem *en,
     MbStr concrete_name,
-    MbTypeLayout *out_layout
+    MbTypeLayout *out_layout,
+    const MbVariantDecl *variant,
+    size_t index,
+    uint64_t *field_offset
 ) {
+    MbType tag_ty = { .kind = MB_TY_PRIM, .prim = mb_enum_tag_prim(en), .span = en->span };
+    MbTypeLayout tag;
+    const bool prefixed = mb_enum_tag_in_variant(en);
     uint64_t max_payload_size = 0u;
     uint64_t max_payload_align = 1u;
-    bool has_payload = false;
+    uint64_t payload_off;
+    uint64_t relative = UINT64_MAX;
     size_t i;
-    size_t j;
 
+    if (!mb_const_layout_of_type(env, &tag_ty, &tag)) { return false; }
+    if (prefixed) { max_payload_size = tag.size; }
     for (i = 0u; i < en->variant_count; i += 1u) {
         const MbVariantDecl *vd = &en->variants[i];
-        if (vd->kind == MB_VAR_TUPLE && vd->tuple_count > 0u) {
-            uint64_t off = 0u;
-            uint64_t align = 1u;
-            uint64_t sz = 0u;
-            has_payload = true;
-            for (j = 0u; j < vd->tuple_count; j += 1u) {
-                MbTypeLayout tl;
-                if (!mb_const_layout_of_type(env, vd->tuple_tys[j], &tl)) {
-                    return false;
-                }
-                if (tl.align > align) {
-                    align = tl.align;
-                }
-                if (!align_up_checked(off, tl.align, &off) || off > UINT64_MAX - tl.size) {
-                    ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload size overflow");
-                    return false;
-                }
-                off += tl.size;
-            }
-            if (!align_up_checked(off, align, &sz)) {
-                ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload align overflow");
-                return false;
-            }
-            if (sz > max_payload_size) {
-                max_payload_size = sz;
-            }
-            if (align > max_payload_align) {
-                max_payload_align = align;
-            }
-        } else if (vd->kind == MB_VAR_STRUCT && vd->field_count > 0u) {
-            uint64_t off = 0u;
-            uint64_t align = 1u;
-            uint64_t sz = 0u;
-            has_payload = true;
-            for (j = 0u; j < vd->field_count; j += 1u) {
-                MbTypeLayout fl;
-                if (!mb_const_layout_of_type(env, vd->fields[j].ty, &fl)) {
-                    return false;
-                }
-                if (fl.align > align) {
-                    align = fl.align;
-                }
-                if (!align_up_checked(off, fl.align, &off) || off > UINT64_MAX - fl.size) {
-                    ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload size overflow");
-                    return false;
-                }
-                off += fl.size;
-            }
-            if (!align_up_checked(off, align, &sz)) {
-                ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload align overflow");
-                return false;
-            }
-            if (sz > max_payload_size) {
-                max_payload_size = sz;
-            }
-            if (align > max_payload_align) {
-                max_payload_align = align;
-            }
+        size_t count = vd->kind == MB_VAR_TUPLE ? vd->tuple_count : vd->field_count;
+        uint64_t off = prefixed ? tag.size : 0u;
+        uint64_t align = prefixed ? tag.align : 1u;
+        size_t j;
+        if (count != 0u && (vd->kind == MB_VAR_TUPLE ? vd->tuple_tys == NULL : vd->fields == NULL)) {
+            ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, vd->span, "missing enum payload fields");
+            return false;
         }
+        for (j = 0u; j < count; j += 1u) {
+            const MbType *ty = vd->kind == MB_VAR_TUPLE ? vd->tuple_tys[j] : vd->fields[j].ty;
+            MbTypeLayout fl;
+            if (!compute_type_layout(env, ty, &fl, true)) { return false; }
+            if (fl.align > align) { align = fl.align; }
+            if (!align_up_checked(off, fl.align, &off) || off > UINT64_MAX - fl.size) {
+                ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload size overflow");
+                return false;
+            }
+            if (vd == variant && j == index) { relative = off; }
+            off += fl.size;
+        }
+        if (!align_up_checked(off, align, &off)) {
+            ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload align overflow");
+            return false;
+        }
+        if (off > max_payload_size) { max_payload_size = off; }
+        if (align > max_payload_align) { max_payload_align = align; }
     }
 
     out_layout->type_name = mb_arena_copy_str(env->arena, concrete_name);
     out_layout->fields = NULL;
     out_layout->field_count = 0u;
-    if (!has_payload) {
-        out_layout->size = en->repr_tag_bytes != 0u ? en->repr_tag_bytes : 4u;
-        out_layout->align = out_layout->size;
-        return true;
+    out_layout->align = max_payload_align > tag.align ? max_payload_align : tag.align;
+    if (en->repr_align > out_layout->align) { out_layout->align = en->repr_align; }
+    if (!align_up_checked(prefixed ? 0u : tag.size, max_payload_align, &payload_off) ||
+        payload_off > UINT64_MAX - max_payload_size ||
+        !align_up_checked(payload_off + max_payload_size, out_layout->align, &out_layout->size)) {
+        ce_set_err(env, MB_CERR_OVERFLOW, en->span, "enum total size overflow");
+        return false;
     }
-    {
-        uint64_t tag_size = 4u;
-        uint64_t tag_align = 4u;
-        uint64_t total_align = (max_payload_align > tag_align) ? max_payload_align : tag_align;
-        uint64_t payload_off = 0u;
-        uint64_t total_size = 0u;
-        if (!align_up_checked(tag_size, max_payload_align, &payload_off) ||
-            payload_off > UINT64_MAX - max_payload_size ||
-            !align_up_checked(payload_off + max_payload_size, total_align, &total_size)) {
-            ce_set_err(env, MB_CERR_OVERFLOW, en->span, "enum total size overflow");
+    if (field_offset != NULL) {
+        if (relative == UINT64_MAX || relative > max_payload_size) {
+            ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, en->span, "invalid enum payload field");
             return false;
         }
-        out_layout->size = total_size;
-        out_layout->align = total_align;
-        return true;
+        *field_offset = payload_off + relative;
     }
+    return true;
 }
 
 bool mb_const_env_register_struct_layout(MbConstEnv *env, const MbItem *struct_item) {
@@ -2346,9 +2372,13 @@ static bool resolve_array_len_ident(MbConstEnv *env, MbStr ident, MbSpan span, u
     return false;
 }
 
-static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout);
+static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout, bool stored);
 
 bool mb_const_layout_of_type(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout) {
+    return compute_type_layout(env, ty, out_layout, false);
+}
+
+static bool compute_type_layout(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout, bool stored) {
     bool ok;
     if (env == NULL || ty == NULL || out_layout == NULL) {
         return false;
@@ -2358,14 +2388,15 @@ bool mb_const_layout_of_type(MbConstEnv *env, const MbType *ty, MbTypeLayout *ou
         return false;
     }
     env->layout_depth += 1u;
-    ok = mb_const_layout_of_type_inner(env, ty, out_layout);
+    ok = mb_const_layout_of_type_inner(env, ty, out_layout, stored);
     env->layout_depth -= 1u;
     return ok;
 }
 
-static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout) {
-    MbSpan zero_span;
-    memset(&zero_span, 0, sizeof(zero_span));
+static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout, bool stored) {
+    /* A 64-bit member can have four-byte alignment on 32-bit C targets. */
+    typedef struct { char pad; uint64_t value; } U64Probe;
+    typedef struct { char pad; double value; } F64Probe;
     memset(out_layout, 0, sizeof(*out_layout));
     switch (ty->kind) {
         case MB_TY_PRIM:
@@ -2373,7 +2404,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                 case MB_PRIM_UNIT:
                 case MB_PRIM_NEVER:
                 case MB_PRIM_NONE:
-                    out_layout->size = 0u;
+                    out_layout->size = stored ? 1u : 0u;
                     out_layout->align = 1u;
                     return true;
                 case MB_PRIM_BOOL:
@@ -2396,15 +2427,18 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                     return true;
                 case MB_PRIM_U64:
                 case MB_PRIM_I64:
+                    out_layout->size = 8u;
+                    out_layout->align = offsetof(U64Probe, value);
+                    return true;
                 case MB_PRIM_F64:
                     out_layout->size = 8u;
-                    out_layout->align = 8u;
+                    out_layout->align = offsetof(F64Probe, value);
                     return true;
                 case MB_PRIM_U128:
                 case MB_PRIM_I128:
                     /* mblaze_core.h stores two 64-bit limbs, never a native i128. */
                     out_layout->size = 16u;
-                    out_layout->align = 8u;
+                    out_layout->align = offsetof(U64Probe, value);
                     return true;
                 case MB_PRIM_USIZE:
                 case MB_PRIM_ISIZE:
@@ -2425,7 +2459,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                 ce_set_err_named(env, MB_CERR_UNKNOWN_LAYOUT, ty->span, "unbound type parameter: ", ty->name);
                 return false;
             }
-            return mb_const_layout_of_type(env, bound, out_layout);
+            return compute_type_layout(env, bound, out_layout, stored);
         }
         case MB_TY_REF:
         case MB_TY_RAW_PTR:
@@ -2457,7 +2491,8 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                     return false;
                 }
             }
-            if (!mb_const_layout_of_type(env, ty->inner, &elem_layout)) {
+            if (stored && len == 0u) { len = 1u; }
+            if (!compute_type_layout(env, ty->inner, &elem_layout, stored)) {
                 return false;
             }
             if (elem_layout.size != 0u && len > UINT64_MAX / elem_layout.size) {
@@ -2469,7 +2504,11 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
             return true;
         }
         case MB_TY_TUPLE: {
-            uint64_t offset = 0u;
+            uint64_t offset = stored && ty->type_arg_count == 0u ? 1u : 0u;
+            if (ty->type_arg_count != 0u && (ty->type_args == NULL || env->arena == NULL)) {
+                ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, ty->span, "missing arena or tuple elements");
+                return false;
+            }
             uint64_t max_align = 1u;
             uint64_t total_size = 0u;
             MbLayoutField *fields = NULL;
@@ -2483,7 +2522,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                 MbTypeLayout fl;
                 MbStrBuf nsb;
                 uint64_t aligned_off = 0u;
-                if (!mb_const_layout_of_type(env, ty->type_args[i], &fl)) {
+                if (!compute_type_layout(env, ty->type_args[i], &fl, true)) {
                     return false;
                 }
                 if (fl.align > max_align) {
@@ -2522,7 +2561,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
             if (ty->type_arg_count == 0u) {
                 bound = lookup_type_param(env, ty->name);
                 if (bound != NULL) {
-                    return mb_const_layout_of_type(env, bound, out_layout);
+                    return compute_type_layout(env, bound, out_layout, stored);
                 }
             }
             if (ty->type_arg_count > 0u) {
@@ -2552,10 +2591,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                     return true;
                 }
                 if (def->kind == MB_ITEM_ENUM) {
-                    if (!compute_enum_layout(env, def, ty->name, out_layout)) {
-                        return false;
-                    }
-                    return true;
+                    return compute_enum_layout(env, def, ty->name, out_layout, NULL, 0u, NULL);
                 }
             }
             ce_set_err_named(env, MB_CERR_UNKNOWN_LAYOUT, ty->span, "unknown layout for type: ", ty->name);
@@ -2589,6 +2625,69 @@ bool mb_const_align_of(MbConstEnv *env, const MbType *ty, uint64_t *out_align) {
     return true;
 }
 
+const MbType *mb_enum_offset_field(
+    const MbItem *en,
+    MbStr variant_name,
+    MbStr field_name,
+    const MbVariantDecl **variant,
+    size_t *index
+) {
+    size_t i;
+    if (field_name.len == 0u) { return NULL; }
+    for (i = 0u; i < en->variant_count; i += 1u) {
+        const MbVariantDecl *vd = &en->variants[i];
+        size_t j;
+        if (!mb_str_eq(vd->name, variant_name)) { continue; }
+        if (vd->kind == MB_VAR_TUPLE) {
+            size_t n = 0u;
+            for (j = 0u; j < field_name.len; j += 1u) {
+                char c = field_name.ptr[j];
+                size_t digit;
+                if (c < '0' || c > '9') { return NULL; }
+                digit = (size_t)(c - '0');
+                if (n > (SIZE_MAX - digit) / 10u) { return NULL; }
+                n = n * 10u + digit;
+            }
+            if (n >= vd->tuple_count) { return NULL; }
+            *variant = vd;
+            *index = n;
+            return vd->tuple_tys[n];
+        }
+        for (j = 0u; j < vd->field_count; j += 1u) {
+            if (mb_str_eq(vd->fields[j].name, field_name)) {
+                *variant = vd;
+                *index = j;
+                return vd->fields[j].ty;
+            }
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+MbStr mb_offset_path_part(MbStr *path) {
+    MbStr part = { path->ptr, 0u };
+    while (part.len < path->len && path->ptr[part.len] != '.') { part.len += 1u; }
+    if (part.len == path->len) {
+        path->ptr = NULL;
+        path->len = 0u;
+    } else {
+        path->ptr += part.len + 1u;
+        path->len -= part.len + 1u;
+    }
+    return part;
+}
+
+bool mb_offset_field_matches(const MbItem *item, MbStr name, MbStr part) {
+    /* The parser names tuple struct fields _0, _1, ... */
+    if (item != NULL && item->is_tuple_struct && name.len != 0u && name.ptr[0] == '_' &&
+        part.len != 0u && part.ptr[0] >= '0' && part.ptr[0] <= '9') {
+        name.ptr += 1u;
+        name.len -= 1u;
+    }
+    return mb_str_eq(name, part);
+}
+
 bool mb_const_offset_of(
     MbConstEnv *env,
     const MbType *ty,
@@ -2597,29 +2696,50 @@ bool mb_const_offset_of(
 ) {
     uint64_t offset = 0u;
     MbStr path = field_name;
+    if (env == NULL || ty == NULL) { return false; }
     for (;;) {
         MbTypeLayout layout;
-        MbStr part = path;
-        size_t i;
-        if (!mb_const_layout_of_type(env, ty, &layout)) { return false; }
-        part.len = 0u;
-        while (part.len < path.len && path.ptr[part.len] != '.') { part.len++; }
-        for (i = 0u; i < layout.field_count; i += 1u) {
-            if (mb_str_eq(layout.fields[i].name, part)) { break; }
+        MbStr part = mb_offset_path_part(&path);
+        const MbItem *def = ty->kind == MB_TY_NAMED ? find_scoped_type_def(env, ty->name) : NULL;
+        const MbType *next = NULL;
+        uint64_t step = 0u;
+        bool found = false;
+        if (def != NULL && def->kind == MB_ITEM_ENUM) {
+            if (path.ptr != NULL) {
+                const MbVariantDecl *variant = NULL;
+                size_t index = 0u;
+                MbStr name = part;
+                part = mb_offset_path_part(&path);
+                next = mb_enum_offset_field(def, name, part, &variant, &index);
+                found = next != NULL;
+                if (found &&
+                    !compute_enum_layout(env, def, ty->name, &layout, variant, index, &step)) {
+                    return false;
+                }
+            }
+        } else {
+            size_t i;
+            if (!mb_const_layout_of_type(env, ty, &layout)) { return false; }
+            for (i = 0u; i < layout.field_count; i += 1u) {
+                if (mb_offset_field_matches(def, layout.fields[i].name, part)) {
+                    next = layout.fields[i].ty;
+                    step = layout.fields[i].offset;
+                    found = true;
+                    break;
+                }
+            }
         }
-        if (i == layout.field_count || part.len == 0u) {
+        if (!found || part.len == 0u || (path.ptr != NULL && next == NULL)) {
             ce_set_err_named(env, MB_CERR_UNKNOWN_FIELD, ty->span, "unknown field in offset_of: ", field_name);
             return false;
         }
-        if (offset > UINT64_MAX - layout.fields[i].offset) {
+        if (offset > UINT64_MAX - step) {
             ce_set_err(env, MB_CERR_OVERFLOW, ty->span, "nested field offset overflow");
             return false;
         }
-        offset += layout.fields[i].offset;
-        if (part.len == path.len) { break; }
-        ty = layout.fields[i].ty;
-        path.ptr += part.len + 1u;
-        path.len -= part.len + 1u;
+        offset += step;
+        if (path.ptr == NULL) { break; }
+        ty = next;
     }
     if (out_offset != NULL) { *out_offset = offset; }
     return true;
@@ -2685,6 +2805,10 @@ static bool coerce_val_to_prim(
             *out = mb_cval_i128(mb_i128_make(0u, v->v.u64));
             return true;
         }
+        if (v->kind == MB_CVAL_U128 && v->v.u128.hi <= (uint64_t)INT64_MAX) {
+            *out = mb_cval_i128(mb_i128_make(v->v.u128.hi, v->v.u128.lo));
+            return true;
+        }
         ce_set_err(env, MB_CERR_OVERFLOW, span, "value out of range for i128");
         return false;
     }
@@ -2712,6 +2836,58 @@ static bool coerce_val_to_prim(
     return true;
 }
 
+static bool eval_integer_literal(
+    MbConstEnv *env, const MbExpr *lit, bool negative, MbPrimKind expected, MbConstVal *out
+) {
+    MbPrimKind pk = lit->int_suffix;
+    MbU128 mag = mb_u128_make(lit->int_val_hi, lit->int_val);
+    MbConstVal raw;
+    if (pk == MB_PRIM_NONE && lit->resolved_ty != NULL && lit->resolved_ty->kind == MB_TY_PRIM) {
+        pk = lit->resolved_ty->prim;
+    }
+    if (pk == MB_PRIM_NONE) {
+        pk = expected;
+    }
+    if (negative) {
+        /* Apply the sign before coercion so the signed minimum is representable. */
+        MbU128 bits;
+        if (prim_is_unsigned_int(pk)) {
+            ce_set_err(env, MB_CERR_TYPE_MISMATCH, lit->span, "cannot negate unsigned integer literal");
+            return false;
+        }
+        if (mb_u128_cmp(mag, mb_u128_make(UINT64_C(1) << 63, 0u)) > 0) {
+            ce_set_err(env, MB_CERR_OVERFLOW, lit->span, "negated integer literal overflow");
+            return false;
+        }
+        bits = u128_neg_wrap(mag);
+        raw = mag.hi == 0u && mag.lo <= (UINT64_C(1) << 63)
+            ? mb_cval_i64(mb_i64_from_bits(bits.lo), MB_PRIM_NONE)
+            : mb_cval_i128(mb_i128_make(bits.hi, bits.lo));
+    } else {
+        raw = mag.hi == 0u ? mb_cval_u64(mag.lo, MB_PRIM_NONE) : mb_cval_u128(mag);
+    }
+    if (prim_is_signed_int(pk) || prim_is_unsigned_int(pk)) {
+        return coerce_val_to_prim(env, &raw, pk, lit->span, out);
+    }
+    *out = raw;
+    return true;
+}
+
+static bool eval_enum_discriminant(MbConstEnv *env, const MbConstVal *src, MbSpan span,
+                                   MbConstVal *out) {
+    const MbItem *en = find_scoped_type_def(env, src->v.en.enum_name);
+    int32_t index = src->v.en.variant_idx;
+    if (en == NULL || en->kind != MB_ITEM_ENUM || index < 0 || (size_t)index >= en->variant_count) {
+        ce_set_err(env, MB_CERR_INVALID_CAST, span, "missing enum declaration for discriminant");
+        return false;
+    }
+    uint64_t bits = en->variants[index].discriminant_value;
+    MbPrimKind prim = mb_enum_discriminant_prim(en);
+    *out = mb_enum_unsigned_repr(en) ? mb_cval_u64(bits, prim)
+                                    : mb_cval_i64(mb_i64_from_bits(bits), prim);
+    return true;
+}
+
 static bool eval_cast_prim(
     MbConstEnv *env,
     const MbConstVal *src,
@@ -2721,14 +2897,8 @@ static bool eval_cast_prim(
 ) {
     /* Rust `as` cast semantics: truncating / zero-extending / sign-extending */
     if (src->kind == MB_CVAL_ENUM) {
-        const MbItem *en = find_scoped_type_def(env, src->v.en.enum_name);
-        int32_t index = src->v.en.variant_idx;
         MbConstVal number;
-        if (en == NULL || en->kind != MB_ITEM_ENUM || index < 0 || (size_t)index >= en->variant_count) {
-            ce_set_err(env, MB_CERR_INVALID_CAST, span, "missing enum declaration for discriminant");
-            return false;
-        }
-        number = mb_cval_i64(en->variants[index].discriminant_value, MB_PRIM_I64);
+        if (!eval_enum_discriminant(env, src, span, &number)) { return false; }
         return eval_cast_prim(env, &number, dst, span, out);
     }
     if (dst == MB_PRIM_CHAR) {
@@ -2854,6 +3024,11 @@ static bool unify_int_operands(
     return false;
 }
 
+static bool int_storage_matches_prim(const MbConstVal *v) {
+    return (v->kind == MB_CVAL_I128) == (v->int_prim == MB_PRIM_I128) &&
+           (v->kind == MB_CVAL_U128) == (v->int_prim == MB_PRIM_U128);
+}
+
 static bool eval_int_binop(
     MbConstEnv *env,
     MbBinOp op,
@@ -2863,6 +3038,11 @@ static bool eval_int_binop(
     MbSpan span,
     MbConstVal *out
 ) {
+    /* Public values may have been assembled without the constructors. */
+    if (!int_storage_matches_prim(&lhs) || !int_storage_matches_prim(&rhs)) {
+        ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "integer storage does not match primitive width");
+        return false;
+    }
     /* Shift ops take any integer type as RHS */
     if (op == MB_BIN_SHL || op == MB_BIN_SHR) {
         unsigned bits;
@@ -2872,22 +3052,15 @@ static bool eval_int_binop(
             ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "shift requires integer operands");
             return false;
         }
-        bits = (lhs.kind == MB_CVAL_U128 || lhs.kind == MB_CVAL_I128)
-                   ? 128u
-                   : prim_bit_width(lhs.int_prim, env->ptr_size);
+        bits = prim_bit_width(lhs.int_prim, env->ptr_size);
         if (!mb_cval_as_u64(&rhs, &shift_u)) {
             if (!wrapping) {
                 ce_set_err(env, MB_CERR_SHIFT_OVERFLOW, span, "negative or huge shift count");
                 return false;
             }
-            {
-                int64_t si = 0;
-                if (mb_cval_as_i64(&rhs, &si)) {
-                    shift_u = (uint64_t)si;
-                } else {
-                    shift_u = 0u;
-                }
-            }
+            /* Only the low seven bits can affect a wrapping shift. */
+            shift_u = rhs.kind == MB_CVAL_U128 ? rhs.v.u128.lo :
+                      rhs.kind == MB_CVAL_I128 ? rhs.v.i128.lo : (uint64_t)rhs.v.i64;
         }
         if (!wrapping && shift_u >= (uint64_t)bits) {
             ce_set_err(env, MB_CERR_SHIFT_OVERFLOW, span, "shift count >= integer bit width");
@@ -3086,7 +3259,7 @@ static bool eval_int_binop(
                     ce_set_err(env, MB_CERR_DIV_BY_ZERO, span, "division by zero in const expression");
                     return false;
                 }
-                if (a == i64_min_for_bits(bits) && b == -1) {
+                if (b == -1 && (a == INT64_MIN || a == i64_min_for_bits(bits))) {
                     if (!wrapping) {
                         ce_set_err(env, MB_CERR_OVERFLOW, span, "signed division overflow (MIN / -1)");
                         return false;
@@ -3101,7 +3274,7 @@ static bool eval_int_binop(
                     ce_set_err(env, MB_CERR_DIV_BY_ZERO, span, "remainder by zero in const expression");
                     return false;
                 }
-                if (a == i64_min_for_bits(bits) && b == -1) {
+                if (b == -1 && (a == INT64_MIN || a == i64_min_for_bits(bits))) {
                     if (!wrapping) {
                         ce_set_err(env, MB_CERR_OVERFLOW, span, "signed remainder overflow (MIN % -1)");
                         return false;
@@ -3295,6 +3468,11 @@ static bool eval_prim_assoc_const(
     MbConstVal *out
 ) {
     MbPrimKind pk = MB_PRIM_NONE;
+    if (mb_str_eq_cstr(type_name, "char")) {
+        if (mb_str_eq_cstr(const_name, "MIN")) { *out = mb_cval_char(0u); return true; }
+        if (mb_str_eq_cstr(const_name, "MAX")) { *out = mb_cval_char(0x10ffffu); return true; }
+        return false;
+    }
     if (mb_str_eq_cstr(type_name, "u8"))         { pk = MB_PRIM_U8; }
     else if (mb_str_eq_cstr(type_name, "u16"))   { pk = MB_PRIM_U16; }
     else if (mb_str_eq_cstr(type_name, "u32"))   { pk = MB_PRIM_U32; }
@@ -3367,28 +3545,60 @@ static bool eval_prim_assoc_const(
  * Pattern matching (for match, if let, while let, let destructuring)
  * ========================================================================= */
 
-static bool pat_bound_to_i64(uint64_t mag, bool is_neg, int64_t *out) {
-    if (is_neg) {
-        if (mag == ((uint64_t)INT64_MAX + 1u)) {
-            *out = INT64_MIN;
-            return true;
-        }
-        if (mag <= (uint64_t)INT64_MAX) {
-            *out = -(int64_t)mag;
-            return true;
-        }
-        return false;
+/* Preserve all 128 bits, including the magnitude of i128::MIN. */
+MbU128 mb_cval_integer_magnitude(const MbConstVal *v, bool *negative) {
+    *negative = false;
+    if (v->kind == MB_CVAL_U128) {
+        return v->v.u128;
     }
-    if (mag <= (uint64_t)INT64_MAX) {
-        *out = (int64_t)mag;
-        return true;
+    if (v->kind == MB_CVAL_I128) {
+        MbU128 raw = mb_u128_make(v->v.i128.hi, v->v.i128.lo);
+        *negative = i128_is_neg(v->v.i128);
+        return *negative ? u128_neg_wrap(raw) : raw;
     }
-    return false;
+    if (v->kind == MB_CVAL_I64) {
+        uint64_t raw = (uint64_t)v->v.i64;
+        *negative = v->v.i64 < 0;
+        return mb_u128_from_u64(*negative ? 0u - raw : raw);
+    }
+    return mb_u128_from_u64(v->v.u64);
+}
+
+static int compare_pat_bound(MbU128 mag, bool neg, MbU128 bound, bool bound_neg) {
+    int cmp;
+    if (neg != (bound_neg && (bound.hi != 0u || bound.lo != 0u))) {
+        return neg ? -1 : 1;
+    }
+    cmp = mb_u128_cmp(mag, bound);
+    return neg ? -cmp : cmp;
 }
 
 static MbConstVal cval_subseq(
     MbArena *arena, const MbConstVal *val, size_t start, size_t end, bool live
 );
+
+/* Const functions can be evaluated before their pattern paths are resolved.
+ * Read the bound in the current scope without mutating the shared pattern. */
+static bool eval_range_bound(MbConstEnv *env, MbSpan span, MbStr *segs, size_t count,
+                             MbStr resolved, MbU128 *magnitude, bool *negative) {
+    MbExpr path = { .kind = MB_EXPR_PATH, .span = span, .path_segs = segs,
+                    .path_seg_count = count, .resolved_enum_idx = -1, .resolved_variant_idx = -1 };
+    MbConstVal value;
+    MbFlow flow = {0};
+    if (resolved.len != 0u) {
+        if (!eval_const_item_internal(env, resolved, &value)) { return false; }
+    } else if (!eval_expr_flow(env, &path, MB_PRIM_NONE, &value, &flow)) { return false; }
+    if (value.kind == MB_CVAL_CHAR) {
+        *magnitude = mb_u128_from_u64(value.v.ch);
+        *negative = false;
+    } else if (cval_is_int(&value)) {
+        *magnitude = mb_cval_integer_magnitude(&value, negative);
+    } else {
+        ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "expected integer or char range bound");
+        return false;
+    }
+    return true;
+}
 
 static bool match_pat_rec(
     MbConstEnv *env,
@@ -3416,53 +3626,41 @@ static bool match_pat_rec(
                 return mb_cval_eq(val, &literal);
             }
             return false;
-        case MB_PAT_INT: {
-            if (pat->is_neg) {
-                int64_t sv = 0;
-                int64_t expected;
-                if (!mb_cval_as_i64(val, &sv)) {
-                    return false;
-                }
-                if (pat->int_val == ((uint64_t)INT64_MAX + 1u)) {
-                    expected = INT64_MIN;
-                } else if (pat->int_val <= (uint64_t)INT64_MAX) {
-                    expected = -(int64_t)pat->int_val;
-                } else {
-                    return false;
-                }
-                return sv == expected;
-            }
-            {
-                uint64_t uv = 0u;
-                return mb_cval_as_u64(val, &uv) && uv == pat->int_val;
-            }
-        }
+        case MB_PAT_INT:
         case MB_PAT_RANGE: {
-            if (!pat->range_is_char &&
-                (pat->is_neg || pat->range_end_neg || val->kind == MB_CVAL_I64 || val->kind == MB_CVAL_I128)) {
-                int64_t sv, lo = 0, hi = 0;
-                if (!mb_cval_as_i64(val, &sv) ||
-                    (!pat->range_no_start && !pat_bound_to_i64(pat->int_val, pat->is_neg, &lo)) ||
-                    (!pat->range_no_end && !pat_bound_to_i64(pat->range_end_val, pat->range_end_neg, &hi))) {
+            MbU128 mag;
+            MbU128 start = mb_u128_make(pat->int_val_hi, pat->int_val);
+            bool neg = false;
+            bool start_neg = pat->is_neg;
+            bool end_neg = pat->range_end_neg;
+            MbU128 end = mb_u128_make(pat->range_end_val_hi, pat->range_end_val);
+            if (pat->kind == MB_PAT_RANGE && val->kind == MB_CVAL_CHAR) {
+                mag = mb_u128_from_u64(val->v.ch);
+            } else {
+                if (!cval_is_int(val)) {
                     return false;
                 }
-                return (pat->range_no_start || sv >= lo) &&
-                       (pat->range_no_end || (pat->range_inclusive ? sv <= hi : sv < hi));
+                mag = mb_cval_integer_magnitude(val, &neg);
             }
-            {
-                uint64_t uv;
-                if (pat->range_is_char) {
-                    if (val->kind != MB_CVAL_CHAR) {
-                        return false;
-                    }
-                    uv = val->v.ch;
-                } else if (!mb_cval_as_u64(val, &uv)) {
-                    return false;
-                }
-                return (pat->range_no_start || uv >= pat->int_val) &&
-                       (pat->range_no_end ||
-                        (pat->range_inclusive ? uv <= pat->range_end_val : uv < pat->range_end_val));
+            if (pat->kind == MB_PAT_INT) {
+                return compare_pat_bound(mag, neg, start, pat->is_neg) == 0;
             }
+            if ((pat->path_seg_count != 0u &&
+                 !eval_range_bound(env, pat->span, pat->path_segs, pat->path_seg_count,
+                                   pat->resolved_range_start, &start, &start_neg)) ||
+                (pat->range_end_seg_count != 0u &&
+                 !eval_range_bound(env, pat->span, pat->range_end_segs, pat->range_end_seg_count,
+                                   pat->resolved_range_end, &end, &end_neg))) {
+                return false;
+            }
+            if (!pat->range_no_start && compare_pat_bound(mag, neg, start, start_neg) < 0) {
+                return false;
+            }
+            if (!pat->range_no_end) {
+                int cmp = compare_pat_bound(mag, neg, end, end_neg);
+                return pat->range_inclusive ? cmp <= 0 : cmp < 0;
+            }
+            return true;
         }
         case MB_PAT_IDENT: {
             /* If it matches a known const (and not marked mut), compare as const pattern */
@@ -3537,6 +3735,17 @@ static bool match_pat_rec(
             size_t len;
             size_t rest = pat->sub_pat_count;
             size_t fixed;
+            /* A row bound from a mutable outer slice is an &mut [T; N].
+             * Matching it as a slice reborrows the original row's storage. */
+            MbConstVal view;
+            if (val->kind == MB_CVAL_MUT_REF) {
+                MbConstVal *row = cval_auto_deref(env, mut_ref_target(env, val->v.mut_ref));
+                if (row == NULL || (row->kind != MB_CVAL_ARRAY && row->kind != MB_CVAL_MUT_SLICE)) {
+                    return false;
+                }
+                view = mb_cval_mut_slice(row->v.arr.elems, row->v.arr.len);
+                val = &view;
+            }
             if (!cval_is_slice(val)) {
                 return false;
             }
@@ -3557,6 +3766,15 @@ static bool match_pat_rec(
                     cval_subseq(env->arena, val, i, len - (pat->sub_pat_count - i - 1u),
                                 val->kind == MB_CVAL_MUT_SLICE) :
                     cval_slice_elem(val, index);
+                /* A binding in a borrowed slice pattern denotes the element
+                 * itself. Copying it here would discard writes via *binding. */
+                if (i != rest && val->kind == MB_CVAL_MUT_SLICE &&
+                    pat->sub_pats[i]->kind == MB_PAT_IDENT &&
+                    pat->sub_pats[i]->resolved_ident_ty != NULL &&
+                    pat->sub_pats[i]->resolved_ident_ty->kind == MB_TY_REF &&
+                    pat->sub_pats[i]->resolved_ident_ty->is_mut) {
+                    elem = mb_cval_mut_ref_ptr(&val->v.arr.elems[index]);
+                }
                 if (!match_pat_rec(env, pat->sub_pats[i], &elem, bind_locals)) {
                     return false;
                 }
@@ -3606,7 +3824,11 @@ static bool match_pat_rec(
                 return false;
             }
             if (pat->path_seg_count >= 2u && val->v.en.enum_name.len > 0u) {
-                MbStr ename = pat->path_segs[pat->path_seg_count - 2u];
+                MbStr ename = pat->const_enum_owner.len > 0u ? pat->const_enum_owner :
+                              pat->path_segs[pat->path_seg_count - 2u];
+                if (mb_str_eq_cstr(ename, "Self") && env->cur_impl_type.len > 0u) {
+                    ename = env->cur_impl_type;
+                }
                 const MbResolvedProgram *prog = env->resolved_program;
                 bool resolved_match = prog != NULL && pat->resolved_enum_idx >= 0 &&
                     (size_t)pat->resolved_enum_idx < prog->enum_count &&
@@ -3687,30 +3909,6 @@ static unsigned count_ones_u64(uint64_t x) {
     return c;
 }
 
-static unsigned leading_zeros_u64(uint64_t x, unsigned bits) {
-    unsigned count = 0u;
-    unsigned i;
-    for (i = bits; i > 0u; i -= 1u) {
-        if (((x >> (i - 1u)) & 1u) != 0u) {
-            break;
-        }
-        count += 1u;
-    }
-    return count;
-}
-
-static unsigned trailing_zeros_u64(uint64_t x, unsigned bits) {
-    unsigned count = 0u;
-    unsigned i;
-    for (i = 0u; i < bits; i += 1u) {
-        if (((x >> i) & 1u) != 0u) {
-            break;
-        }
-        count += 1u;
-    }
-    return count;
-}
-
 /* Integer builtins operate on finite-width unsigned bit patterns. */
 static MbU128 integer_builtin_bits(const MbConstVal *v, unsigned width) {
     MbU128 raw;
@@ -3733,7 +3931,36 @@ static MbConstVal integer_builtin_value(MbU128 raw, MbPrimKind prim, unsigned wi
                 : mb_cval_u64(raw.lo & u64_mask_bits(width), prim);
 }
 
-static MbPrimKind integer_builtin_sign_prim(MbPrimKind prim, bool sign) {
+static bool eval_integer_narrow(
+    MbConstEnv *env, const MbConstVal *src, MbPrimKind dst, bool saturate, MbSpan span, MbConstVal *out
+) {
+    bool sign = prim_is_signed_int(dst);
+    unsigned width = prim_bit_width(dst, env->ptr_size);
+    bool negative;
+    MbU128 mag;
+    MbU128 limit;
+    if (!cval_is_int(src) || (!sign && !prim_is_unsigned_int(dst))) {
+        ce_set_err(env, MB_CERR_INVALID_CAST, span, "integer conversion requires integer types");
+        return false;
+    }
+    mag = mb_cval_integer_magnitude(src, &negative);
+    if (negative) {
+        limit = sign ? u128_shl_bits(mb_u128_from_u64(1u), width - 1u) : mb_u128_from_u64(0u);
+    } else {
+        limit = u128_shr_bits(mb_u128_make(UINT64_MAX, UINT64_MAX), 128u - width + (sign ? 1u : 0u));
+    }
+    if (mb_u128_cmp(mag, limit) > 0) {
+        if (!saturate) {
+            ce_set_err(env, MB_CERR_OVERFLOW, span, "integer out of range in Cast::narrow_or_stop");
+            return false;
+        }
+        mag = limit;
+    }
+    *out = integer_builtin_value(negative ? u128_neg_wrap(mag) : mag, dst, width, sign);
+    return true;
+}
+
+MbPrimKind mb_integer_sign_prim(MbPrimKind prim, bool sign) {
     switch (prim) {
         case MB_PRIM_I8: case MB_PRIM_U8: return sign ? MB_PRIM_I8 : MB_PRIM_U8;
         case MB_PRIM_I16: case MB_PRIM_U16: return sign ? MB_PRIM_I16 : MB_PRIM_U16;
@@ -3774,7 +4001,9 @@ static bool eval_integer_from_bytes(
         !mb_str_eq_cstr(method, "from_ne_bytes")) {
         return true;
     }
-    if (mb_str_eq_cstr(type_name, "u16")) prim = MB_PRIM_U16;
+    if (mb_str_eq_cstr(type_name, "u8")) prim = MB_PRIM_U8;
+    else if (mb_str_eq_cstr(type_name, "i8")) prim = MB_PRIM_I8;
+    else if (mb_str_eq_cstr(type_name, "u16")) prim = MB_PRIM_U16;
     else if (mb_str_eq_cstr(type_name, "u32")) prim = MB_PRIM_U32;
     else if (mb_str_eq_cstr(type_name, "u64")) prim = MB_PRIM_U64;
     else if (mb_str_eq_cstr(type_name, "u128")) prim = MB_PRIM_U128;
@@ -3820,6 +4049,15 @@ static bool eval_integer_from_bytes(
     return true;
 }
 
+static bool ce_ascii_whitespace(uint64_t ch) {
+    return ch == 9u || ch == 10u || ch == 12u || ch == 13u || ch == 32u;
+}
+
+static MbConstVal cval_pair(MbArena *arena, MbConstVal a, MbConstVal b) {
+    MbConstField fields[2] = {{mb_str_from_cstr("0"), &a}, {mb_str_from_cstr("1"), &b}};
+    return mb_cval_struct(arena, mb_str_empty(), fields, 2u, true);
+}
+
 static bool eval_integer_builtin_method(
     MbConstEnv *env, const MbConstVal *recv, MbStr method, const MbConstVal *args,
     size_t arg_count, MbSpan span, MbConstVal *out, bool *handled
@@ -3831,6 +4069,10 @@ static bool eval_integer_builtin_method(
         "to_ascii_lowercase", "to_ascii_uppercase"
     };
     static const char *const integer_methods[] = {
+        "div_ceil", "is_multiple_of", "next_multiple_of", "checked_next_multiple_of",
+        "checked_add", "checked_sub", "checked_mul", "saturating_add", "saturating_sub", "saturating_mul",
+        "checked_add_signed", "saturating_add_signed",
+        "overflowing_add", "overflowing_sub", "overflowing_mul", "checked_next_power_of_two",
         "checked_div", "checked_div_euclid", "checked_rem", "checked_shl", "checked_shr", "checked_neg",
         "checked_abs", "checked_ilog2", "signum", "rem_euclid", "div_euclid",
         "wrapping_div", "wrapping_rem", "next_power_of_two", "ilog2", "swap_bytes",
@@ -3885,7 +4127,7 @@ static bool eval_integer_builtin_method(
         else if (mb_str_eq_cstr(method, "is_ascii_hexdigit")) result = digit || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
         else if (mb_str_eq_cstr(method, "is_ascii_alphabetic")) result = lower || upper;
         else if (mb_str_eq_cstr(method, "is_ascii_alphanumeric")) result = lower || upper || digit;
-        else if (mb_str_eq_cstr(method, "is_ascii_whitespace")) result = ch == 9u || ch == 10u || ch == 12u || ch == 13u || ch == 32u;
+        else if (mb_str_eq_cstr(method, "is_ascii_whitespace")) result = ce_ascii_whitespace(ch);
         else if (mb_str_eq_cstr(method, "is_ascii_lowercase")) result = lower;
         else if (mb_str_eq_cstr(method, "is_ascii_uppercase")) result = upper;
         else if (mb_str_eq_cstr(method, "is_ascii_control")) result = ch < 32u || ch == 127u;
@@ -3902,7 +4144,18 @@ static bool eval_integer_builtin_method(
         }
     }
     if (!*handled) return true;
-    binary = mb_str_eq_cstr(method, "checked_div_euclid") ||
+    bool overflow_add = mb_str_eq_cstr(method, "overflowing_add");
+    bool overflow_sub = mb_str_eq_cstr(method, "overflowing_sub");
+    bool overflow_mul = mb_str_eq_cstr(method, "overflowing_mul");
+    bool signed_add = mb_str_eq_cstr(method, "checked_add_signed") || mb_str_eq_cstr(method, "saturating_add_signed");
+    bool add = overflow_add || signed_add || mb_str_eq_cstr(method, "checked_add") || mb_str_eq_cstr(method, "saturating_add");
+    bool sub = overflow_sub || mb_str_eq_cstr(method, "checked_sub") || mb_str_eq_cstr(method, "saturating_sub");
+    bool mul = overflow_mul || mb_str_eq_cstr(method, "checked_mul") || mb_str_eq_cstr(method, "saturating_mul");
+    bool ceil_div = mb_str_eq_cstr(method, "div_ceil");
+    bool divisible = mb_str_eq_cstr(method, "is_multiple_of");
+    bool checked_next = mb_str_eq_cstr(method, "checked_next_multiple_of");
+    bool next = checked_next || mb_str_eq_cstr(method, "next_multiple_of");
+    binary = ceil_div || divisible || next || add || sub || mul || mb_str_eq_cstr(method, "checked_div_euclid") ||
              mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
              mb_str_eq_cstr(method, "rem_euclid") || mb_str_eq_cstr(method, "div_euclid") ||
              mb_str_eq_cstr(method, "checked_shl") || mb_str_eq_cstr(method, "checked_shr") ||
@@ -3924,6 +4177,20 @@ static bool eval_integer_builtin_method(
                 return false;
             }
             rhs = mb_cval_u64(count, MB_PRIM_U32);
+        } else if (signed_add) {
+            if (!prim_is_unsigned_int(lhs.int_prim)) {
+                ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "adding a signed delta requires an unsigned receiver");
+                return false;
+            }
+            width = prim_bit_width(lhs.int_prim, env->ptr_size);
+            MbConstVal delta = integer_builtin_value(mb_u128_from_u64(0u),
+                                                     mb_integer_sign_prim(lhs.int_prim, true), width, true);
+            if (!unify_int_operands(env, &delta, &rhs, span)) return false;
+            /* Reduce to unsigned add/sub without negating signed MIN. */
+            sub = rhs.kind == MB_CVAL_I128 ? i128_is_neg(rhs.v.i128) : rhs.v.i64 < 0;
+            add = !sub;
+            raw = integer_builtin_bits(&rhs, width);
+            rhs = integer_builtin_value(sub ? u128_neg_wrap(raw) : raw, lhs.int_prim, width, false);
         } else if (!unify_int_operands(env, &lhs, &rhs, span)) {
             return false;
         }
@@ -3933,9 +4200,52 @@ static bool eval_integer_builtin_method(
     raw = integer_builtin_bits(&lhs, width);
     if (mb_str_eq_cstr(method, "cast_signed") || mb_str_eq_cstr(method, "cast_unsigned")) {
         bool result_signed = mb_str_eq_cstr(method, "cast_signed");
-        MbPrimKind result_prim = integer_builtin_sign_prim(lhs.int_prim, result_signed);
+        MbPrimKind result_prim = mb_integer_sign_prim(lhs.int_prim, result_signed);
+        if (sign == result_signed && lhs.int_prim != MB_PRIM_NONE) {
+            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "integer cast requires the opposite signedness");
+            return false;
+        }
         *out = integer_builtin_value(raw, result_prim, width, result_signed);
         return true;
+    }
+    if (ceil_div || divisible || next) {
+        MbConstVal rem, delta, quot;
+        MbU128 divisor = integer_builtin_bits(&rhs, width);
+        bool rem_negative, divisor_negative;
+        if (divisible && sign) {
+            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "is_multiple_of requires an unsigned integer");
+            return false;
+        }
+        if ((divisible || checked_next) && divisor.hi == 0u && divisor.lo == 0u) {
+            *out = divisible ? mb_cval_bool(raw.hi == 0u && raw.lo == 0u) : integer_builtin_option(env, NULL);
+            return true;
+        }
+        if (ceil_div && !eval_int_binop(env, MB_BIN_DIV, lhs, rhs, false, span, &quot)) { return false; }
+        /* MIN is a multiple of -1 even though the quotient overflows. */
+        if (!eval_int_binop(env, MB_BIN_REM, lhs, rhs, next, span, &rem)) { return false; }
+        MbU128 magnitude = mb_cval_integer_magnitude(&rem, &rem_negative);
+        bool exact = magnitude.hi == 0u && magnitude.lo == 0u;
+        if (divisible) {
+            *out = mb_cval_bool(exact);
+            return true;
+        }
+        (void)mb_cval_integer_magnitude(&rhs, &divisor_negative);
+        if (ceil_div) {
+            if (exact || rem_negative != divisor_negative) { *out = quot; return true; }
+            MbConstVal one = integer_builtin_value(mb_u128_from_u64(1u), lhs.int_prim, width, sign);
+            return eval_int_binop(env, MB_BIN_ADD, quot, one, false, span, out);
+        }
+        if (exact || rem_negative != divisor_negative) {
+            /* Truncating towards zero cannot increase the magnitude. */
+            if (!exact && !eval_int_binop(env, MB_BIN_SUB, lhs, rem, false, span, &lhs)) { return false; }
+            *out = checked_next ? integer_builtin_option(env, &lhs) : lhs;
+            return true;
+        }
+        if (!eval_int_binop(env, MB_BIN_SUB, rhs, rem, false, span, &delta)) { return false; }
+        if (!checked_next) { return eval_int_binop(env, MB_BIN_ADD, lhs, delta, false, span, out); }
+        /* Only the final addition can overflow. Use the checked_add path below. */
+        rhs = delta;
+        add = true;
     }
     sign_bit = u128_shl_bits(mb_u128_from_u64(1u), width - 1u);
     negative = sign && ((raw.hi & sign_bit.hi) != 0u || (raw.lo & sign_bit.lo) != 0u);
@@ -4001,16 +4311,20 @@ static bool eval_integer_builtin_method(
         *out = integer_builtin_option(env, &result);
         return true;
     }
-    if (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
+    if (add || sub || mul || mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
         mb_str_eq_cstr(method, "wrapping_div") || mb_str_eq_cstr(method, "wrapping_rem")) {
-        bool checked = mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem");
-        MbBinOp op = (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "wrapping_div")) ? MB_BIN_DIV : MB_BIN_REM;
+        bool saturating = mb_str_eq_cstr(method, "saturating_add") || mb_str_eq_cstr(method, "saturating_sub") ||
+                          mb_str_eq_cstr(method, "saturating_mul") || mb_str_eq_cstr(method, "saturating_add_signed");
+        MbBinOp op = add ? MB_BIN_ADD : sub ? MB_BIN_SUB : mul ? MB_BIN_MUL :
+                     (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "wrapping_div")) ? MB_BIN_DIV : MB_BIN_REM;
         MbConstVal result;
         MbConstDiag saved_err;
         MbConstDiag failure;
         FILE *saved_out;
         bool ok;
-        if (!checked) return eval_int_binop(env, op, lhs, rhs, true, span, out);
+        if (mb_str_eq_cstr(method, "wrapping_div") || mb_str_eq_cstr(method, "wrapping_rem")) {
+            return eval_int_binop(env, op, lhs, rhs, true, span, out);
+        }
         saved_err = env->last_err;
         saved_out = env->err_out;
         env->err_out = NULL;
@@ -4023,7 +4337,24 @@ static bool eval_integer_builtin_method(
             ce_set_err(env, failure.kind, failure.span, failure.message);
             return false;
         }
-        *out = integer_builtin_option(env, ok ? &result : NULL);
+        if (overflow_add || overflow_sub || overflow_mul) {
+            /* Recover the low bits using the same width as the checked operation. */
+            if (!ok && !eval_int_binop(env, op, lhs, rhs, true, span, &result)) { return false; }
+            *out = cval_pair(env->arena, result, mb_cval_bool(!ok));
+        } else if (saturating) {
+            if (ok) {
+                *out = result;
+            } else {
+                bool rhs_negative = (rhs.kind == MB_CVAL_I64 && rhs.v.i64 < 0) ||
+                                    (rhs.kind == MB_CVAL_I128 && i128_is_neg(rhs.v.i128));
+                bool lower = sign ? (mul ? negative != rhs_negative : negative) : sub;
+                MbU128 bound = sign ? sign_bit : mb_u128_from_u64(0u);
+                if (!lower) { bound = u128_sub_wrap(bound, mb_u128_from_u64(1u), NULL); }
+                *out = integer_builtin_value(bound, lhs.int_prim, width, sign);
+            }
+        } else {
+            *out = integer_builtin_option(env, ok ? &result : NULL);
+        }
         return true;
     }
     if (mb_str_eq_cstr(method, "checked_shl") || mb_str_eq_cstr(method, "checked_shr")) {
@@ -4059,7 +4390,7 @@ static bool eval_integer_builtin_method(
             return false;
         }
         if (negative) raw = u128_neg_wrap(raw);
-        *out = integer_builtin_value(raw, unsigned_result ? integer_builtin_sign_prim(lhs.int_prim, false) : lhs.int_prim,
+        *out = integer_builtin_value(raw, unsigned_result ? mb_integer_sign_prim(lhs.int_prim, false) : lhs.int_prim,
                                      width, !unsigned_result);
         return true;
     }
@@ -4068,10 +4399,11 @@ static bool eval_integer_builtin_method(
         bool other_negative = sign && ((other.hi & sign_bit.hi) != 0u || (other.lo & sign_bit.lo) != 0u);
         bool less = negative != other_negative ? negative : mb_u128_cmp(raw, other) < 0;
         raw = less ? u128_sub_wrap(other, raw, NULL) : u128_sub_wrap(raw, other, NULL);
-        *out = integer_builtin_value(raw, integer_builtin_sign_prim(lhs.int_prim, false), width, false);
+        *out = integer_builtin_value(raw, mb_integer_sign_prim(lhs.int_prim, false), width, false);
         return true;
     }
-    if (mb_str_eq_cstr(method, "next_power_of_two")) {
+    if (mb_str_eq_cstr(method, "next_power_of_two") || mb_str_eq_cstr(method, "checked_next_power_of_two")) {
+        bool checked = mb_str_eq_cstr(method, "checked_next_power_of_two");
         MbU128 power = mb_u128_from_u64(1u);
         unsigned bit = 0u;
         if (sign) {
@@ -4081,12 +4413,17 @@ static bool eval_integer_builtin_method(
         while (mb_u128_cmp(power, raw) < 0) {
             bit += 1u;
             if (bit >= width) {
+                if (checked) {
+                    *out = integer_builtin_option(env, NULL);
+                    return true;
+                }
                 ce_set_err(env, MB_CERR_OVERFLOW, span, "next_power_of_two overflow");
                 return false;
             }
             power = u128_shl_bits(power, 1u);
         }
-        *out = integer_builtin_value(power, lhs.int_prim, width, false);
+        MbConstVal result = integer_builtin_value(power, lhs.int_prim, width, false);
+        *out = checked ? integer_builtin_option(env, &result) : result;
         return true;
     }
     if (mb_str_eq_cstr(method, "ilog2")) {
@@ -4147,7 +4484,12 @@ static bool eval_integer_builtin_method(
 }
 
 static bool is_mut_slice_method(MbStr method) {
-    return mb_str_eq_cstr(method, "as_mut_slice") || mb_str_eq_cstr(method, "split_at_mut") ||
+    return mb_str_eq_cstr(method, "each_mut") ||
+           mb_str_eq_cstr(method, "as_mut_slice") || mb_str_eq_cstr(method, "split_at_mut") ||
+           mb_str_eq_cstr(method, "split_at_mut_checked") || mb_str_eq_cstr(method, "first_chunk_mut") ||
+           mb_str_eq_cstr(method, "last_chunk_mut") || mb_str_eq_cstr(method, "split_first_chunk_mut") ||
+           mb_str_eq_cstr(method, "split_last_chunk_mut") ||
+           mb_str_eq_cstr(method, "as_chunks_mut") || mb_str_eq_cstr(method, "as_rchunks_mut") ||
            mb_str_eq_cstr(method, "first_mut") || mb_str_eq_cstr(method, "last_mut") ||
            mb_str_eq_cstr(method, "get_mut") || mb_str_eq_cstr(method, "split_first_mut") ||
            mb_str_eq_cstr(method, "split_last_mut") || mb_str_eq_cstr(method, "copy_from_slice") ||
@@ -4180,18 +4522,37 @@ static MbConstVal cval_subseq(
 }
 
 static bool utf8_boundary(MbStr value, size_t idx) {
-    return idx == 0u || idx == value.len || ((unsigned char)value.ptr[idx] & 0xC0u) != 0x80u;
-}
-
-static MbConstVal cval_pair(MbArena *arena, MbConstVal a, MbConstVal b) {
-    MbConstField fields[2] = {{mb_str_from_cstr("0"), &a}, {mb_str_from_cstr("1"), &b}};
-    return mb_cval_struct(arena, mb_str_empty(), fields, 2u, true);
+    return idx == 0u || idx == value.len ||
+           (idx < value.len && ((unsigned char)value.ptr[idx] & 0xC0u) != 0x80u);
 }
 
 static MbConstVal cval_option(MbArena *arena, const MbConstVal *payload) {
     MbStr name = mb_str_from_cstr("Option");
     return payload == NULL ? mb_cval_enum_unit(name, mb_str_from_cstr("None"), 0) :
            mb_cval_enum_tuple(arena, name, mb_str_from_cstr("Some"), 1, payload, 1u);
+}
+
+static bool eval_nonzero_ctor(MbConstEnv *env, MbStr name, bool checked,
+                              MbConstVal value, MbSpan span, MbConstVal *out) {
+    MbU128 bits;
+    MbConstVal wrapped;
+    MbConstField field = { mb_str_from_cstr("value"), &value };
+    if (!cval_is_int(&value)) {
+        ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "NonZero requires an integer");
+        return false;
+    }
+    bits = integer_builtin_bits(&value, prim_bit_width(value.int_prim, env->ptr_size));
+    if (bits.lo == 0u && bits.hi == 0u) {
+        if (!checked) {
+            ce_set_err(env, MB_CERR_NON_CONST_EXPR, span, "NonZero::new_unchecked received zero");
+            return false;
+        }
+        *out = cval_option(env->arena, NULL);
+        return true;
+    }
+    wrapped = mb_cval_struct(env->arena, name, &field, 1u, false);
+    *out = checked ? cval_option(env->arena, &wrapped) : wrapped;
+    return true;
 }
 
 static bool cval_has_affix(const MbConstVal *val, const MbConstVal *needle, bool suffix) {
@@ -4218,24 +4579,169 @@ static bool cval_has_affix(const MbConstVal *val, const MbConstVal *needle, bool
     return true;
 }
 
+static bool eval_const_generic_arg(MbConstEnv *env, const MbType *arg, MbSpan span, MbConstVal *out) {
+    MbExpr ident = {0};
+    MbFlow flow = {0};
+    const MbExpr *value;
+    if (arg->kind == MB_TY_CONST_VAL) {
+        value = arg->array_len_expr;
+        if (value == NULL) {
+            *out = arg->const_is_bool ? mb_cval_bool(arg->array_len != 0u) :
+                   mb_cval_u64(arg->array_len, MB_PRIM_NONE);
+            return true;
+        }
+    } else if (arg->kind == MB_TY_NAMED || arg->kind == MB_TY_TYPE_PARAM) {
+        ident.kind = arg->path_seg_count > 1u ? MB_EXPR_PATH : MB_EXPR_IDENT;
+        ident.name = arg->name;
+        ident.path_segs = arg->path_segs;
+        ident.path_seg_count = arg->path_seg_count;
+        ident.span = span;
+        value = &ident;
+    } else {
+        ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "expected const generic argument");
+        return false;
+    }
+    if (!eval_expr_flow(env, value, MB_PRIM_NONE, out, &flow)) { return false; }
+    if (flow.kind != MB_FLOW_NONE) {
+        ce_set_err(env, MB_CERR_INVALID_FLOW, span, "control flow in const generic argument");
+        return false;
+    }
+    return true;
+}
+
 static bool eval_sequence_method(
-    MbConstEnv *env, const MbConstVal *recv, MbStr method, const MbConstVal *args,
-    size_t arg_count, MbSpan span, MbConstVal *out
+    MbConstEnv *env, const MbConstVal *recv, const MbExpr *expr, const MbConstVal *args, MbConstVal *out
 ) {
+    MbStr method = expr->name;
+    MbSpan span = expr->span;
+    size_t arg_count = expr->arg_count;
     size_t len = cval_seq_len(recv);
     bool is_str = recv->kind == MB_CVAL_STR;
     bool mut = is_mut_slice_method(method);
+    bool checked_split = mb_str_eq_cstr(method, "split_at_checked") ||
+                         mb_str_eq_cstr(method, "split_at_mut_checked");
     uint64_t idx;
     if (mut && recv->kind != MB_CVAL_MUT_SLICE) {
         return false;
     }
+    if (!is_str && arg_count == 0u && expr->type_arg_count == 0u &&
+        (mb_str_eq_cstr(method, "each_ref") || mb_str_eq_cstr(method, "each_mut"))) {
+        if (len > env->max_array_elems) {
+            ce_set_err(env, MB_CERR_LIMIT_EXCEEDED, span, "const reference array length exceeds limit");
+            return false;
+        }
+        *out = mb_cval_array(env->arena, NULL, len);
+        for (size_t i = 0u; i < len; ++i) {
+            if (!ce_tick(env, span)) { return false; }
+            if (mut) {
+                out->v.arr.elems[i] = mb_cval_mut_ref_ptr(&recv->v.arr.elems[i]);
+            } else {
+                MbConstVal elem = cval_slice_elem(recv, i);
+                out->v.arr.elems[i] = cval_deep_clone(env->arena, &elem);
+            }
+        }
+        return true;
+    }
     if (arg_count == 0u) {
+        bool split_first = mb_str_eq_cstr(method, "split_first_chunk") || mb_str_eq_cstr(method, "split_first_chunk_mut");
+        bool split_last = mb_str_eq_cstr(method, "split_last_chunk") || mb_str_eq_cstr(method, "split_last_chunk_mut");
+        bool first_chunk = split_first || mb_str_eq_cstr(method, "first_chunk") || mb_str_eq_cstr(method, "first_chunk_mut");
+        bool last_chunk = split_last || mb_str_eq_cstr(method, "last_chunk") || mb_str_eq_cstr(method, "last_chunk_mut");
+        bool as_rchunks = mb_str_eq_cstr(method, "as_rchunks") || mb_str_eq_cstr(method, "as_rchunks_mut");
+        if (!is_str && (first_chunk || last_chunk || as_rchunks ||
+                        mb_str_eq_cstr(method, "as_chunks") || mb_str_eq_cstr(method, "as_chunks_mut"))) {
+            uint64_t width;
+            if (expr->rt_method == MB_RT_SLICE_FIRST_CHUNK || expr->rt_method == MB_RT_SLICE_LAST_CHUNK ||
+                expr->rt_method == MB_RT_SLICE_SPLIT_FIRST_CHUNK || expr->rt_method == MB_RT_SLICE_SPLIT_LAST_CHUNK ||
+                expr->rt_method == MB_RT_SLICE_AS_CHUNKS) {
+                width = expr->resolved_array_len;
+            } else {
+                /* A const fn template may be evaluated before method resolution. */
+                MbConstVal arg;
+                if (expr->type_arg_count != 1u || expr->type_args == NULL || expr->type_args[0] == NULL) {
+                    ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "missing const chunk length");
+                    return false;
+                }
+                if (!eval_const_generic_arg(env, expr->type_args[0], span, &arg)) { return false; }
+                if ((arg.int_prim != MB_PRIM_NONE && arg.int_prim != MB_PRIM_USIZE) ||
+                    !mb_cval_as_u64(&arg, &width) || (env->ptr_size == 4u && width > UINT32_MAX)) {
+                    ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "chunk length must be a usize");
+                    return false;
+                }
+            }
+            if (first_chunk || last_chunk) {
+                if (width > (uint64_t)len) {
+                    *out = cval_option(env->arena, NULL);
+                } else {
+                    size_t cut = last_chunk ? len - (size_t)width : (size_t)width;
+                    MbConstVal payload;
+                    if (split_first || split_last) {
+                        payload = cval_pair(env->arena, cval_subseq(env->arena, recv, 0u, cut, mut),
+                                            cval_subseq(env->arena, recv, cut, len, mut));
+                    } else {
+                        payload = cval_subseq(env->arena, recv, last_chunk ? cut : 0u, last_chunk ? len : cut, mut);
+                    }
+                    *out = cval_option(env->arena, &payload);
+                }
+                return true;
+            }
+            if (width == 0u) {
+                ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, span, as_rchunks
+                           ? "as_rchunks requires a nonzero chunk length" : "as_chunks requires a nonzero chunk length");
+                return false;
+            }
+            size_t count = (size_t)((uint64_t)len / width);
+            if (count > env->max_array_elems) {
+                ce_set_err(env, MB_CERR_LIMIT_EXCEEDED, span, "const chunk count exceeds limit");
+                return false;
+            }
+            MbConstVal chunks = mb_cval_array(env->arena, NULL, count);
+            size_t prefix = as_rchunks ? (size_t)((uint64_t)len % width) : 0u;
+            size_t start = prefix;
+            for (size_t i = 0u; i < count; ++i) {
+                if (!ce_tick(env, span)) { return false; }
+                chunks.v.arr.elems[i] = cval_subseq(env->arena, recv, start, start + (size_t)width, mut);
+                start += (size_t)width;
+            }
+            if (mut) { chunks.kind = MB_CVAL_MUT_SLICE; }
+            *out = as_rchunks
+                ? cval_pair(env->arena, cval_subseq(env->arena, recv, 0u, prefix, mut), chunks)
+                : cval_pair(env->arena, chunks, cval_subseq(env->arena, recv, start, len, mut));
+            return true;
+        }
         if (mb_str_eq_cstr(method, "len")) {
             *out = mb_cval_u64((uint64_t)len, MB_PRIM_USIZE);
             return true;
         }
         if (mb_str_eq_cstr(method, "is_empty")) {
             *out = mb_cval_bool(len == 0u);
+            return true;
+        }
+        if (mb_str_eq_cstr(method, "trim_ascii") || mb_str_eq_cstr(method, "trim_ascii_start") ||
+            mb_str_eq_cstr(method, "trim_ascii_end")) {
+            size_t lo = 0u, hi = len;
+            for (unsigned side = 0u; side < 2u; ++side) {
+                bool front = side == 0u;
+                if (mb_str_eq_cstr(method, front ? "trim_ascii_end" : "trim_ascii_start")) { continue; }
+                while (lo < hi) {
+                    size_t at = front ? lo : hi - 1u;
+                    uint64_t byte;
+                    if (!ce_tick(env, span)) { return false; }
+                    if (is_str || recv->kind == MB_CVAL_BYTES) {
+                        byte = (unsigned char)recv->v.str.ptr[at];
+                    } else {
+                        const MbConstVal *elem = &recv->v.arr.elems[at];
+                        if ((elem->int_prim != MB_PRIM_U8 && elem->int_prim != MB_PRIM_NONE) ||
+                            !mb_cval_as_u64(elem, &byte) || byte > UINT8_MAX) {
+                            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "trim_ascii requires str or [u8]");
+                            return false;
+                        }
+                    }
+                    if (!ce_ascii_whitespace(byte)) { break; }
+                    if (front) { ++lo; } else { --hi; }
+                }
+            }
+            *out = cval_subseq(env->arena, recv, lo, hi, false);
             return true;
         }
         if (is_str && mb_str_eq_cstr(method, "as_bytes")) {
@@ -4256,15 +4762,39 @@ static bool eval_sequence_method(
             return true;
         }
     }
+    bool boundary = is_str && (mb_str_eq_cstr(method, "is_char_boundary") ||
+                               mb_str_eq_cstr(method, "floor_char_boundary") ||
+                               mb_str_eq_cstr(method, "ceil_char_boundary"));
     if (arg_count == 1u &&
-        (mb_str_eq_cstr(method, "split_at") || mb_str_eq_cstr(method, "split_at_mut"))) {
-        if (!mb_cval_as_u64(&args[0], &idx) || idx > (uint64_t)len ||
-            (is_str && !utf8_boundary(recv->v.str, (size_t)idx))) {
+        (boundary || checked_split || mb_str_eq_cstr(method, "split_at") || mb_str_eq_cstr(method, "split_at_mut"))) {
+        if ((args[0].int_prim != MB_PRIM_NONE && args[0].int_prim != MB_PRIM_USIZE) ||
+            !mb_cval_as_u64(&args[0], &idx) || (env->ptr_size == 4u && idx > UINT32_MAX)) {
+            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, boundary ? "character boundary requires a usize index" :
+                                                                  "split_at requires a usize index");
+            return false;
+        }
+        if (boundary) {
+            if (mb_str_eq_cstr(method, "is_char_boundary")) {
+                *out = mb_cval_bool(idx <= len && utf8_boundary(recv->v.str, (size_t)idx));
+            } else {
+                bool floor = mb_str_eq_cstr(method, "floor_char_boundary");
+                size_t at = idx < len ? (size_t)idx : len;
+                while (!utf8_boundary(recv->v.str, at)) {
+                    if (!ce_tick(env, span)) { return false; }
+                    if (floor) { --at; } else { ++at; }
+                }
+                *out = mb_cval_u64(at, MB_PRIM_USIZE);
+            }
+            return true;
+        }
+        if (idx > (uint64_t)len || (is_str && !utf8_boundary(recv->v.str, (size_t)idx))) {
+            if (checked_split) { *out = cval_option(env->arena, NULL); return true; }
             ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, span, "invalid split_at boundary");
             return false;
         }
-        *out = cval_pair(env->arena, cval_subseq(env->arena, recv, 0u, (size_t)idx, mut),
-                         cval_subseq(env->arena, recv, (size_t)idx, len, mut));
+        MbConstVal pair = cval_pair(env->arena, cval_subseq(env->arena, recv, 0u, (size_t)idx, mut),
+                                   cval_subseq(env->arena, recv, (size_t)idx, len, mut));
+        *out = checked_split ? cval_option(env->arena, &pair) : pair;
         return true;
     }
     if (arg_count == 1u) {
@@ -4274,8 +4804,7 @@ static bool eval_sequence_method(
             MbConstVal arg = args[0];
             const MbConstVal *needle = cval_auto_deref(env, &arg);
             bool found;
-            if (needle == NULL ||
-                (is_str ? needle->kind != MB_CVAL_STR : !cval_is_slice(needle)) || (strip && !is_str)) {
+            if (needle == NULL || (is_str ? needle->kind != MB_CVAL_STR : !cval_is_slice(needle))) {
                 ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "invalid prefix or suffix argument");
                 return false;
             }
@@ -4459,13 +4988,18 @@ static bool eval_integer_from_str_radix(
 static bool eval_builtin_method(
     MbConstEnv *env,
     const MbConstVal *recv,
-    MbStr method,
+    const MbExpr *expr,
     const MbConstVal *args,
-    size_t arg_count,
-    MbSpan span,
     MbConstVal *out
 ) {
+    MbStr method = expr->name;
+    size_t arg_count = expr->arg_count;
+    MbSpan span = expr->span;
     bool integer_handled = false;
+    if (cval_is_int(recv) && !int_storage_matches_prim(recv)) {
+        ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "integer storage does not match primitive width");
+        return false;
+    }
     if (!eval_integer_builtin_method(env, recv, method, args, arg_count, span, out, &integer_handled)) {
         return false;
     }
@@ -4473,7 +5007,7 @@ static bool eval_builtin_method(
         return true;
     }
     if ((recv->kind == MB_CVAL_STR || cval_is_slice(recv)) &&
-        eval_sequence_method(env, recv, method, args, arg_count, span, out)) {
+        eval_sequence_method(env, recv, expr, args, out)) {
         return true;
     }
     if (env->last_err.kind != MB_CERR_NONE) {
@@ -4484,26 +5018,6 @@ static bool eval_builtin_method(
         return true;
     }
     if (cval_is_int(recv)) {
-        if (mb_str_eq_cstr(method, "next_multiple_of") && arg_count == 1u && recv->kind == MB_CVAL_U64) {
-            MbConstVal rem, delta;
-            if (!eval_int_binop(env, MB_BIN_REM, *recv, args[0], false, span, &rem)) { return false; }
-            if (rem.v.u64 == 0u) { *out = *recv; return true; }
-            return eval_int_binop(env, MB_BIN_SUB, args[0], rem, false, span, &delta) &&
-                   eval_int_binop(env, MB_BIN_ADD, *recv, delta, false, span, out);
-        }
-        if (mb_str_eq_cstr(method, "div_ceil") && arg_count == 1u && recv->kind == MB_CVAL_U64) {
-            MbConstVal lhs = *recv;
-            MbConstVal rhs = args[0];
-            if (!unify_int_operands(env, &lhs, &rhs, span)) {
-                return false;
-            }
-            if (rhs.v.u64 == 0u) {
-                ce_set_err(env, MB_CERR_DIV_BY_ZERO, span, "div_ceil by zero");
-                return false;
-            }
-            *out = mb_cval_u64((lhs.v.u64 / rhs.v.u64) + ((lhs.v.u64 % rhs.v.u64 != 0u) ? 1u : 0u), lhs.int_prim);
-            return true;
-        }
         if (mb_str_eq_cstr(method, "wrapping_add") && arg_count == 1u) {
             return eval_int_binop(env, MB_BIN_ADD, *recv, args[0], true, span, out);
         }
@@ -4529,90 +5043,32 @@ static bool eval_builtin_method(
                                                 : mb_cval_u64(0u, recv->int_prim)));
             return eval_int_binop(env, MB_BIN_SUB, zero, *recv, true, span, out);
         }
-        if ((mb_str_eq_cstr(method, "saturating_add") ||
-             mb_str_eq_cstr(method, "saturating_sub") ||
-             mb_str_eq_cstr(method, "saturating_mul")) && arg_count == 1u && recv->kind == MB_CVAL_U64) {
-            MbConstVal lhs = *recv;
-            MbConstVal rhs = args[0];
-            uint64_t a;
-            uint64_t b;
-            uint64_t mask;
-            uint64_t res;
-            if (!unify_int_operands(env, &lhs, &rhs, span)) {
-                return false;
-            }
-            a = lhs.v.u64;
-            b = rhs.v.u64;
-            mask = (lhs.int_prim == MB_PRIM_U8) ? UINT8_MAX :
-                   (lhs.int_prim == MB_PRIM_U16) ? UINT16_MAX :
-                   (lhs.int_prim == MB_PRIM_U32) ? UINT32_MAX : UINT64_MAX;
-            if (mb_str_eq_cstr(method, "saturating_add")) {
-                res = (a > mask - b) ? mask : (a + b);
-            } else if (mb_str_eq_cstr(method, "saturating_sub")) {
-                res = (a < b) ? 0u : (a - b);
-            } else {
-                res = (b != 0u && a > mask / b) ? mask : (a * b);
-            }
-            *out = mb_cval_u64(res, lhs.int_prim);
-            return true;
-        }
-        if ((mb_str_eq_cstr(method, "checked_add") ||
-             mb_str_eq_cstr(method, "checked_sub") ||
-             mb_str_eq_cstr(method, "checked_mul")) && arg_count == 1u) {
-            MbBinOp bop = mb_str_eq_cstr(method, "checked_add")
-                              ? MB_BIN_ADD
-                              : (mb_str_eq_cstr(method, "checked_sub") ? MB_BIN_SUB : MB_BIN_MUL);
-            MbConstDiag saved_err = env->last_err;
-            FILE *saved_out = env->err_out;
-            MbConstVal res;
-            env->err_out = NULL;
-            memset(&env->last_err, 0, sizeof(env->last_err));
-            if (eval_int_binop(env, bop, *recv, args[0], false, span, &res)) {
-                env->err_out = saved_out;
-                env->last_err = saved_err;
-                *out = mb_cval_enum_tuple(
-                    env->arena, mb_str_from_cstr("Option"), mb_str_from_cstr("Some"), 1, &res, 1u
-                );
+        if (arg_count == 0u) {
+            unsigned width = prim_bit_width(recv->int_prim, env->ptr_size);
+            MbU128 bits = integer_builtin_bits(recv, width);
+            bool leading = mb_str_eq_cstr(method, "leading_zeros") || mb_str_eq_cstr(method, "leading_ones");
+            bool trailing = mb_str_eq_cstr(method, "trailing_zeros") || mb_str_eq_cstr(method, "trailing_ones");
+            if (leading || trailing) {
+                unsigned count = 0u;
+                bool ones = mb_str_eq_cstr(method, "leading_ones") || mb_str_eq_cstr(method, "trailing_ones");
+                while (count < width) {
+                    unsigned bit = leading ? width - count - 1u : count;
+                    uint64_t word = bit < 64u ? bits.lo : bits.hi;
+                    if (((word >> (bit % 64u)) & 1u) != (ones ? 1u : 0u)) { break; }
+                    ++count;
+                }
+                *out = mb_cval_u64(count, MB_PRIM_U32);
                 return true;
             }
-            env->err_out = saved_out;
-            env->last_err = saved_err;
-            *out = mb_cval_enum_unit(mb_str_from_cstr("Option"), mb_str_from_cstr("None"), 0);
-            return true;
-        }
-        if (mb_str_eq_cstr(method, "is_power_of_two") && arg_count == 0u &&
-            recv->kind == MB_CVAL_U64) {
-            uint64_t u = recv->v.u64;
-            *out = mb_cval_bool(u != 0u && (u & (u - 1u)) == 0u);
-            return true;
-        }
-        if (mb_str_eq_cstr(method, "count_ones") && arg_count == 0u) {
-            if (recv->kind == MB_CVAL_U64 || recv->kind == MB_CVAL_I64) {
-                unsigned bits = prim_bit_width(recv->int_prim, env->ptr_size);
-                uint64_t raw = (recv->kind == MB_CVAL_U64) ? recv->v.u64 : (uint64_t)recv->v.i64;
-                *out = mb_cval_u64((uint64_t)count_ones_u64(raw & u64_mask_bits(bits)), MB_PRIM_U32);
+            if (mb_str_eq_cstr(method, "count_ones")) {
+                *out = mb_cval_u64(count_ones_u64(bits.hi) + count_ones_u64(bits.lo), MB_PRIM_U32);
                 return true;
             }
-            if (recv->kind == MB_CVAL_U128 || recv->kind == MB_CVAL_I128) {
-                uint64_t hi = (recv->kind == MB_CVAL_U128) ? recv->v.u128.hi : recv->v.i128.hi;
-                uint64_t lo = (recv->kind == MB_CVAL_U128) ? recv->v.u128.lo : recv->v.i128.lo;
-                *out = mb_cval_u64((uint64_t)(count_ones_u64(hi) + count_ones_u64(lo)), MB_PRIM_U32);
+            if (mb_str_eq_cstr(method, "is_power_of_two") &&
+                (recv->kind == MB_CVAL_U64 || recv->kind == MB_CVAL_U128)) {
+                *out = mb_cval_bool(count_ones_u64(bits.hi) + count_ones_u64(bits.lo) == 1u);
                 return true;
             }
-        }
-        if (mb_str_eq_cstr(method, "leading_zeros") && arg_count == 0u &&
-            (recv->kind == MB_CVAL_U64 || recv->kind == MB_CVAL_I64)) {
-            unsigned bits = prim_bit_width(recv->int_prim, env->ptr_size);
-            uint64_t raw = (recv->kind == MB_CVAL_U64) ? recv->v.u64 : (uint64_t)recv->v.i64;
-            *out = mb_cval_u64((uint64_t)leading_zeros_u64(raw & u64_mask_bits(bits), bits), MB_PRIM_U32);
-            return true;
-        }
-        if (mb_str_eq_cstr(method, "trailing_zeros") && arg_count == 0u &&
-            (recv->kind == MB_CVAL_U64 || recv->kind == MB_CVAL_I64)) {
-            unsigned bits = prim_bit_width(recv->int_prim, env->ptr_size);
-            uint64_t raw = (recv->kind == MB_CVAL_U64) ? recv->v.u64 : (uint64_t)recv->v.i64;
-            *out = mb_cval_u64((uint64_t)trailing_zeros_u64(raw & u64_mask_bits(bits), bits), MB_PRIM_U32);
-            return true;
         }
         if ((mb_str_eq_cstr(method, "min") || mb_str_eq_cstr(method, "max")) && arg_count == 1u) {
             MbConstVal cmp_res;
@@ -4652,6 +5108,10 @@ static bool eval_const_fn_item(
 
     if (fn_item == NULL || fn_item->body == NULL) {
         ce_set_err(env, MB_CERR_UNKNOWN_FN, call_span, "const fn has no body");
+        return false;
+    }
+    if ((arg_count != 0u && args == NULL) || (fn_item->param_count != 0u && fn_item->params == NULL)) {
+        ce_set_err(env, MB_CERR_ARITY_MISMATCH, call_span, "missing const fn arguments or parameters");
         return false;
     }
     /* This evaluator's call frame contains only explicit arguments. Even an
@@ -4769,35 +5229,7 @@ static bool push_call_generic_scope(
         }
         if (param->is_const) {
             MbConstVal val;
-            if (arg->kind == MB_TY_CONST_VAL) {
-                if (arg->array_len_expr != NULL) {
-                    MbFlow flow = {0};
-                    if (!eval_expr_flow(env, arg->array_len_expr, MB_PRIM_NONE, &val, &flow)) {
-                        return false;
-                    }
-                    if (flow.kind != MB_FLOW_NONE) {
-                        ce_set_err(env, MB_CERR_INVALID_FLOW, span, "control flow in const generic argument");
-                        return false;
-                    }
-                } else {
-                    val = arg->const_is_bool ? mb_cval_bool(arg->array_len != 0u) :
-                          mb_cval_u64(arg->array_len, MB_PRIM_NONE);
-                }
-            } else if (arg->kind == MB_TY_NAMED || arg->kind == MB_TY_TYPE_PARAM) {
-                MbExpr ident = {0};
-                MbFlow flow = {0};
-                ident.kind = arg->path_seg_count > 1u ? MB_EXPR_PATH : MB_EXPR_IDENT;
-                ident.name = arg->name;
-                ident.path_segs = arg->path_segs;
-                ident.path_seg_count = arg->path_seg_count;
-                ident.span = span;
-                if (!eval_expr_flow(env, &ident, MB_PRIM_NONE, &val, &flow)) {
-                    return false;
-                }
-            } else {
-                ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "expected const generic argument");
-                return false;
-            }
+            if (!eval_const_generic_arg(env, arg, span, &val)) { return false; }
             if (param->const_ty != NULL && param->const_ty->kind == MB_TY_PRIM &&
                 !coerce_val_to_prim(env, &val, param->const_ty->prim, span, &val)) {
                 return false;
@@ -4926,7 +5358,7 @@ static bool resolve_place(
             *out_ref = inner.v.mut_ref;
             return true;
         }
-        if (inner.kind == MB_CVAL_MUT_SLICE && projection) {
+        if (inner.kind == MB_CVAL_MUT_SLICE && (projection || assignment)) {
             base = (MbConstVal *)mb_arena_alloc(env->arena, sizeof(MbConstVal), 8u);
             *base = inner;
             *out_ref = mb_cval_mut_ref_ptr(base).v.mut_ref;
@@ -5053,7 +5485,19 @@ static bool label_matches(MbStr loop_label, MbStr flow_label) {
     return mb_str_eq(loop_label, flow_label);
 }
 
-/* A false match selects another arm. Reject unsupported drops before matching. */
+/* A failed bound evaluation must stop the match before another arm runs. */
+static bool match_in_scope(MbConstEnv *env, const MbPat *pat, const MbConstVal *val,
+                           bool *matched) {
+    bool result = match_pat_rec(env, pat, val, true);
+    if (env->last_err.kind != MB_CERR_NONE) {
+        pop_scope_locals(env, env->scope_depth);
+        env->scope_depth -= 1u;
+        return false;
+    }
+    if (matched != NULL) { *matched = result; }
+    return true;
+}
+
 static bool const_pattern_supported(MbConstEnv *env, const MbPat *pat) {
     if (pat == NULL) { return true; }
     if (pat->resolved_drop_with != NULL) {
@@ -5113,9 +5557,12 @@ static bool eval_stmt_flow(MbConstEnv *env, const MbStmt *st, MbFlow *flow) {
             }
             if (st->pat != NULL) {
                 size_t saved = env->local_count;
+                bool matched;
                 if (!const_pattern_supported(env, st->pat)) { return false; }
-                if (!match_pat_rec(env, st->pat, &init_v, true)) {
+                matched = match_pat_rec(env, st->pat, &init_v, true);
+                if (!matched || env->last_err.kind != MB_CERR_NONE) {
                     env->local_count = saved;
+                    if (env->last_err.kind != MB_CERR_NONE) { return false; }
                     if (st->else_branch != NULL) {
                         MbConstVal ignored;
                         return eval_expr_flow(env, st->else_branch, MB_PRIM_NONE, &ignored, flow);
@@ -5231,10 +5678,22 @@ static MbConstVal reflect_const_id(MbArena *arena, uint64_t id) {
     return mb_cval_struct(arena, mb_str_from_cstr("MbTypeId"), &field, 1u, false);
 }
 
+MbStr mb_reflect_field_name(MbArena *arena, const MbItem *def, const MbVariantDecl *variant, size_t index) {
+    if (variant != NULL ? variant->kind == MB_VAR_TUPLE : def->is_tuple_struct) {
+        MbStrBuf buf;
+        MbStr name;
+        mb_strbuf_init(&buf);
+        mb_strbuf_push_u64(&buf, (uint64_t)index);
+        name = mb_arena_copy_str(arena, mb_strbuf_as_str(&buf));
+        mb_strbuf_free(&buf);
+        return name;
+    }
+    return variant == NULL ? def->fields[index].name : variant->fields[index].name;
+}
+
 static bool reflect_field_offset(MbConstEnv *env, const MbReflectType *type,
                                  const MbVariantDecl *variant, size_t index, uint64_t *offset) {
     MbTypeLayout layout;
-    size_t i;
     if (variant == NULL) {
         if (type->ty->kind == MB_TY_TUPLE) {
             if (!mb_const_layout_of_type(env, type->ty, &layout)) { return false; }
@@ -5244,22 +5703,7 @@ static bool reflect_field_offset(MbConstEnv *env, const MbReflectType *type,
         *offset = layout.fields[index].offset;
         return true;
     }
-    if (!compute_enum_layout(env, type->definition, type->ty->name, &layout) ||
-        !align_up_checked(4u, layout.align, offset)) {
-        return false;
-    }
-    for (i = 0u; i <= index; i += 1u) {
-        const MbType *field_ty = variant->kind == MB_VAR_TUPLE
-            ? variant->tuple_tys[i] : variant->fields[i].ty;
-        if (!mb_const_layout_of_type(env, field_ty, &layout)) { return false; }
-        if (!align_up_checked(*offset, layout.align, offset) ||
-            (i < index && *offset > UINT64_MAX - layout.size)) {
-            ce_set_err(env, MB_CERR_OVERFLOW, variant->span, "reflected field offset overflow");
-            return false;
-        }
-        if (i < index) { *offset += layout.size; }
-    }
-    return true;
+    return compute_enum_layout(env, type->definition, type->ty->name, &layout, variant, index, offset);
 }
 
 static uint64_t reflect_hash_uint(uint64_t hash, uint64_t value) {
@@ -5327,9 +5771,10 @@ static bool eval_reflect_method(
     uint64_t offset;
     size_t count = 0u;
     size_t i;
-    if (expr->rt_method == MB_RT_REFLECT_OFFSET || expr->rt_method == MB_RT_REFLECT_FIELD_ID) {
-        if (recv->kind == MB_CVAL_STRUCT && recv->v.st.field_count == 2u) {
-            size_t field = expr->rt_method == MB_RT_REFLECT_OFFSET ? 0u : 1u;
+    if (expr->rt_method >= MB_RT_REFLECT_OFFSET && expr->rt_method <= MB_RT_REFLECT_FIELD_ID) {
+        if (recv->kind == MB_CVAL_STRUCT && recv->v.st.field_count == 3u) {
+            size_t field = expr->rt_method == MB_RT_REFLECT_OFFSET ? 0u :
+                           expr->rt_method == MB_RT_REFLECT_FIELD_ID ? 1u : 2u;
             *out = *recv->v.st.fields[field].val;
             return true;
         }
@@ -5369,14 +5814,16 @@ static bool eval_reflect_method(
                 const MbType *field_ty = variant == NULL ? def->fields[fi].ty :
                     variant->kind == MB_VAR_TUPLE ? variant->tuple_tys[fi] : variant->fields[fi].ty;
                 MbConstVal field_id = reflect_const_id(env->arena, mb_reflect_type_id(field_ty));
+                MbConstVal field_name = mb_cval_str(mb_reflect_field_name(env->arena, def, variant, fi));
                 MbConstVal field_offset;
                 MbConstField fields[] = {
                     { mb_str_from_cstr("offset"), &field_offset },
-                    { mb_str_from_cstr("type_id"), &field_id }
+                    { mb_str_from_cstr("type_id"), &field_id },
+                    { mb_str_from_cstr("name"), &field_name }
                 };
                 if (!reflect_field_offset(env, type, variant, fi, &offset)) { return false; }
                 field_offset = mb_cval_u64(offset, MB_PRIM_USIZE);
-                *out = mb_cval_struct(env->arena, mb_str_from_cstr("MbTypeInfoField"), fields, 2u, false);
+                *out = mb_cval_struct(env->arena, mb_str_from_cstr("MbTypeInfoField"), fields, 3u, false);
                 return true;
             }
             ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, expr->span, "reflected field index out of bounds");
@@ -5694,6 +6141,14 @@ static bool eval_expr_flow(
     if (!ce_tick(env, expr->span)) {
         return false;
     }
+    if ((expr->arg_count != 0u && expr->args == NULL) ||
+        (expr->path_seg_count != 0u && expr->path_segs == NULL) ||
+        (expr->type_arg_count != 0u && expr->type_args == NULL) ||
+        (expr->elem_count != 0u && expr->elems == NULL) ||
+        (expr->field_count != 0u && expr->fields == NULL)) {
+        ce_set_err(env, MB_CERR_NON_CONST_EXPR, expr->span, "missing expression data");
+        return false;
+    }
     if (expr->resolved_using_arg_count != 0u || expr->container_init != NULL ||
         expr->resolved_drop_with != NULL) {
         ce_set_err(env, MB_CERR_NON_CONST_EXPR, expr->span,
@@ -5728,21 +6183,8 @@ static bool eval_expr_flow(
             *out = mb_cval_bytes(expr->str_val);
             return true;
 
-        case MB_EXPR_INT: {
-            MbPrimKind pk = expr->int_suffix;
-            MbConstVal raw = mb_cval_u64(expr->int_val, MB_PRIM_NONE);
-            if (pk == MB_PRIM_NONE && expr->resolved_ty != NULL && expr->resolved_ty->kind == MB_TY_PRIM) {
-                pk = expr->resolved_ty->prim;
-            }
-            if (pk == MB_PRIM_NONE) {
-                pk = expected_prim;
-            }
-            if (pk != MB_PRIM_NONE && (prim_is_signed_int(pk) || prim_is_unsigned_int(pk))) {
-                return coerce_val_to_prim(env, &raw, pk, expr->span, out);
-            }
-            *out = raw;
-            return true;
-        }
+        case MB_EXPR_INT:
+            return eval_integer_literal(env, expr, false, expected_prim, out);
 
         case MB_EXPR_IDENT: {
             MbConstLocal *loc = lookup_local(env, expr->name);
@@ -5796,7 +6238,8 @@ static bool eval_expr_flow(
                 return eval_expr_flow(env, &id, expected_prim, out, flow);
             }
             {
-                MbStr head = expr->path_segs[expr->path_seg_count - 2u];
+                MbStr head = expr->const_enum_owner.len > 0u ? expr->const_enum_owner :
+                             expr->path_segs[expr->path_seg_count - 2u];
                 MbStr tail = expr->path_segs[expr->path_seg_count - 1u];
                 MbStr joined;
                 MbConstItemRec *rec = find_expr_const_rec(env, expr);
@@ -5808,7 +6251,7 @@ static bool eval_expr_flow(
                     mb_str_eq(rec->name, expr->resolved_ident_c_name)) {
                     return eval_const_item_internal(env, rec->name, out);
                 }
-                if (eval_prim_assoc_const(env, head, tail, out)) {
+                if (expr->path_seg_count == 2u && eval_prim_assoc_const(env, head, tail, out)) {
                     return true;
                 }
                 if (rec != NULL) {
@@ -5842,24 +6285,8 @@ static bool eval_expr_flow(
 
         case MB_EXPR_UNARY: {
             if (expr->un_op == MB_UN_NEG) {
-                /* Special-case literal negation so `-INT64_MIN` / `-42` work cleanly */
-                if (expr->lhs != NULL && expr->lhs->kind == MB_EXPR_INT &&
-                    expr->lhs->int_suffix == MB_PRIM_NONE) {
-                    uint64_t mag = expr->lhs->int_val;
-                    MbConstVal neg_v;
-                    if (mag == ((uint64_t)INT64_MAX + 1u)) {
-                        neg_v = mb_cval_i64(INT64_MIN, MB_PRIM_NONE);
-                    } else if (mag <= (uint64_t)INT64_MAX) {
-                        neg_v = mb_cval_i64(-(int64_t)mag, MB_PRIM_NONE);
-                    } else {
-                        ce_set_err(env, MB_CERR_OVERFLOW, expr->span, "negated integer literal overflow");
-                        return false;
-                    }
-                    if (expected_prim != MB_PRIM_NONE) {
-                        return coerce_val_to_prim(env, &neg_v, expected_prim, expr->span, out);
-                    }
-                    *out = neg_v;
-                    return true;
+                if (expr->lhs != NULL && expr->lhs->kind == MB_EXPR_INT) {
+                    return eval_integer_literal(env, expr->lhs, true, expected_prim, out);
                 }
                 {
                     MbConstVal v;
@@ -5883,7 +6310,11 @@ static bool eval_expr_flow(
                     }
                     if (v.kind == MB_CVAL_I64) {
                         unsigned bits = prim_bit_width(v.int_prim, env->ptr_size);
-                        if (v.v.i64 == i64_min_for_bits(bits)) {
+                        if (!int_storage_matches_prim(&v)) {
+                            ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "invalid signed integer width");
+                            return false;
+                        }
+                        if (v.v.i64 == INT64_MIN || v.v.i64 == i64_min_for_bits(bits)) {
                             if (env->arith_mode == MB_CONST_ARITH_WRAPPING) {
                                 *out = v;
                                 return true;
@@ -5930,6 +6361,10 @@ static bool eval_expr_flow(
                 }
                 if (v.kind == MB_CVAL_I64) {
                     unsigned bits = prim_bit_width(v.int_prim, env->ptr_size);
+                    if (!int_storage_matches_prim(&v)) {
+                        ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "invalid signed integer width");
+                        return false;
+                    }
                     uint64_t raw = (~(uint64_t)v.v.i64) & u64_mask_bits(bits);
                     *out = mb_cval_i64(i64_sign_extend_bits(raw, bits), v.int_prim);
                     return true;
@@ -6017,7 +6452,23 @@ static bool eval_expr_flow(
                             return false;
                         }
                     }
-                    *place = cval_deep_clone(env->arena, &rhs_v);
+                    if (place->kind == MB_CVAL_MUT_SLICE && cval_is_slice(&rhs_v) &&
+                        ((expr->lhs->resolved_ty != NULL && expr->lhs->resolved_ty->kind == MB_TY_ARRAY) ||
+                         (expr->lhs->resolved_ty == NULL && rhs_v.kind == MB_CVAL_ARRAY &&
+                          (expr->lhs->kind == MB_EXPR_INDEX || expr->lhs->kind == MB_EXPR_UNARY)))) {
+                        /* A chunk is a view into the original array. Replacing its
+                         * descriptor would leave the borrowed elements untouched. */
+                        if (cval_seq_len(&rhs_v) != place->v.arr.len) {
+                            ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "chunk assignment length mismatch");
+                            return false;
+                        }
+                        MbConstVal copy = cval_subseq(env->arena, &rhs_v, 0u, place->v.arr.len, false);
+                        for (i = 0u; i < place->v.arr.len; ++i) {
+                            place->v.arr.elems[i] = cval_slice_elem(&copy, i);
+                        }
+                    } else {
+                        *place = cval_deep_clone(env->arena, &rhs_v);
+                    }
                 } else {
                     MbConstVal updated;
                     bool wrapping = (env->arith_mode == MB_CONST_ARITH_WRAPPING);
@@ -6158,6 +6609,12 @@ static bool eval_expr_flow(
             MbConstVal *eval_args = NULL;
             MbConstFnRec resolved_fn;
             const MbItem *en;
+            if (expr->callee != NULL &&
+                ((expr->callee->type_arg_count != 0u && expr->callee->type_args == NULL) ||
+                 (expr->callee->path_seg_count != 0u && expr->callee->path_segs == NULL))) {
+                ce_set_err(env, MB_CERR_UNKNOWN_FN, expr->span, "missing callee type arguments or path");
+                return false;
+            }
             if (expr->rt_method == MB_RT_REFLECT_ID) {
                 *out = reflect_const_id(env->arena, expr->resolved_array_len);
                 return true;
@@ -6168,7 +6625,10 @@ static bool eval_expr_flow(
             if (handled) {
                 return true;
             }
-            if (expr->callee == NULL) {
+            /* Lowered NonZero arithmetic and integer parsing carry the
+             * selected operation directly, without a callee expression. */
+            if (expr->callee == NULL && expr->rt_method != MB_RT_NONZERO_NEW_UNCHECKED &&
+                expr->rt_method != MB_RT_INT_FROM_STR_RADIX) {
                 ce_set_err(env, MB_CERR_UNKNOWN_FN, expr->span, "null callee in const call");
                 return false;
             }
@@ -6185,8 +6645,53 @@ static bool eval_expr_flow(
                     }
                 }
             }
+            if (expr->rt_method == MB_RT_NONZERO_NEW || expr->rt_method == MB_RT_NONZERO_NEW_UNCHECKED) {
+                bool checked = expr->rt_method == MB_RT_NONZERO_NEW;
+                const MbType *nz = checked ? expr->rt_extra_ty : expr->resolved_ty;
+                if (nz == NULL || expr->arg_count != 1u) {
+                    ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "missing NonZero type or argument");
+                    return false;
+                }
+                return eval_nonzero_ctor(env, nz->name, checked, eval_args[0], expr->span, out);
+            }
             if (expr->rt_method == MB_RT_INT_FROM_STR_RADIX) {
+                if (expr->arg_count != 2u || expr->rt_extra_ty == NULL || expr->resolved_ty == NULL) {
+                    ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "from_str_radix requires two arguments and a type");
+                    return false;
+                }
                 return eval_integer_from_str_radix(env, expr, &eval_args[0], &eval_args[1], out);
+            }
+            if (expr->rt_method == MB_RT_ATOMIC_NEW && expr->arg_count == 1u &&
+                expr->resolved_ty != NULL && expr->resolved_ty->kind == MB_TY_NAMED &&
+                !mb_str_eq_cstr(expr->resolved_ty->name, "MbAtomicPtr")) {
+                /* Scalar atomic initialization inside a const fn is a value
+                 * constructor. No atomic load or store takes place here. */
+                MbConstField field = { mb_str_from_cstr("val"), &eval_args[0] };
+                *out = mb_cval_struct(env->arena, expr->resolved_ty->name, &field, 1u, false);
+                return true;
+            }
+            if (expr->rt_method == MB_RT_INTRINSIC_DISCRIMINANT && expr->arg_count == 1u) {
+                const MbConstVal *arg = &eval_args[0];
+                MbConstVal number = mb_cval_u64(0u, MB_PRIM_U8);
+                if (expr->resolved_ty == NULL) {
+                    ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "missing discriminant result type");
+                    return false;
+                }
+                if (expr->rt_extra_ty != NULL && expr->rt_extra_ty->is_enum_ty) {
+                    if (arg->kind == MB_CVAL_MUT_REF) { arg = mut_ref_target(env, arg->v.mut_ref); }
+                    if (arg == NULL || arg->kind != MB_CVAL_ENUM) {
+                        ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "expected enum for discriminant");
+                        return false;
+                    }
+                    if (!eval_enum_discriminant(env, arg, expr->span, &number)) { return false; }
+                }
+                if (expr->resolved_ty->kind == MB_TY_NAMED) {
+                    MbConstField field = { mb_str_from_cstr("_mb_variant"), &number };
+                    *out = mb_cval_struct(env->arena, expr->resolved_ty->name, &field, 1u, false);
+                } else {
+                    *out = number;
+                }
+                return true;
             }
             if (resolved_const_fn(env, expr, &resolved_fn)) {
                 return eval_registered_const_call(env, &resolved_fn, expr, expr->callee,
@@ -6230,6 +6735,9 @@ static bool eval_expr_flow(
                     return eval_registered_const_call(env, frec, expr, expr->callee, eval_args, expr->arg_count, out);
                 }
                 /* Tuple struct constructor */
+                if (mb_str_eq_cstr(name, "Self") && env->cur_impl_type.len > 0u) {
+                    name = env->cur_impl_type;
+                }
                 td = find_scoped_type_def(env, name);
                 if (td != NULL && td->kind == MB_ITEM_STRUCT && td->is_tuple_struct) {
                     MbConstField *fields = NULL;
@@ -6276,13 +6784,44 @@ static bool eval_expr_flow(
             }
             /* Check path call: Type::const_fn(...) or Enum::Variant(...) */
             if (expr->callee->kind == MB_EXPR_PATH && expr->callee->path_seg_count >= 2u) {
-                MbStr head = expr->callee->path_segs[expr->callee->path_seg_count - 2u];
+                MbStr head = expr->callee->const_enum_owner.len > 0u ? expr->callee->const_enum_owner :
+                             expr->callee->path_segs[expr->callee->path_seg_count - 2u];
                 MbStr tail = expr->callee->path_segs[expr->callee->path_seg_count - 1u];
                 const MbConstFnRec *frec;
                 const MbItem *td;
                 bool integer_bytes_handled = false;
                 if (mb_str_eq_cstr(head, "Self") && env->cur_impl_type.len > 0u) {
                     head = env->cur_impl_type;
+                }
+                /* Registered const fn templates precede runtime-method resolution. */
+                if (mb_str_eq_cstr(head, "mem") && mb_str_eq_cstr(tail, "transmute") &&
+                    expr->arg_count == 1u && eval_args[0].kind == MB_CVAL_ENUM &&
+                    expr->callee->type_arg_count == 2u && expr->callee->type_args[1] != NULL &&
+                    expr->callee->type_args[1]->kind == MB_TY_PRIM) {
+                    MbPrimKind dst = expr->callee->type_args[1]->prim;
+                    td = find_scoped_type_def(env, eval_args[0].v.en.enum_name);
+                    if (td != NULL && td->kind == MB_ITEM_ENUM && td->repr_tag_prim != MB_PRIM_NONE &&
+                        (prim_is_signed_int(dst) || prim_is_unsigned_int(dst)) &&
+                        prim_bit_width(td->repr_tag_prim, env->ptr_size) == prim_bit_width(dst, env->ptr_size)) {
+                        for (i = 0u; i < td->variant_count; i += 1u) {
+                            if (td->variants[i].kind != MB_VAR_UNIT) { break; }
+                        }
+                        if (i == td->variant_count) {
+                            return eval_cast_prim(env, &eval_args[0], dst, expr->span, out);
+                        }
+                    }
+                }
+                if (head.len > 7u && memcmp(head.ptr, "NonZero", 7u) == 0 && expr->arg_count == 1u &&
+                    (mb_str_eq_cstr(tail, "new") || mb_str_eq_cstr(tail, "new_unchecked"))) {
+                    td = find_scoped_type_def(env, head);
+                    if (td != NULL && td->format_as_field && td->field_count == 1u &&
+                        td->fields[0].ty != NULL && td->fields[0].ty->kind == MB_TY_PRIM) {
+                        MbConstVal val;
+                        if (!coerce_val_to_prim(env, eval_args, td->fields[0].ty->prim, expr->span, &val)) {
+                            return false;
+                        }
+                        return eval_nonzero_ctor(env, head, mb_str_eq_cstr(tail, "new"), val, expr->span, out);
+                    }
                 }
                 if (!eval_integer_from_bytes(env, head, tail, eval_args, expr->arg_count,
                                              expr->span, out, &integer_bytes_handled)) {
@@ -6303,6 +6842,10 @@ static bool eval_expr_flow(
                         dst_p = expr->callee->type_args[1]->prim;
                     } else if (expected_prim != MB_PRIM_NONE) {
                         dst_p = expected_prim;
+                    }
+                    if (mb_str_eq_cstr(tail, "saturate") || mb_str_eq_cstr(tail, "narrow_or_stop")) {
+                        return eval_integer_narrow(env, &eval_args[0], dst_p, mb_str_eq_cstr(tail, "saturate"),
+                                                   expr->span, out);
                     }
                     return eval_cast_prim(env, &eval_args[0], dst_p, expr->span, out);
                 }
@@ -6334,21 +6877,6 @@ static bool eval_expr_flow(
                     *out = mb_cval_enum_tuple(env->arena, expr->resolved_ty->name, tail,
                                               expr->resolved_variant_idx, eval_args, expr->arg_count);
                     return true;
-                }
-                if (mb_str_eq_cstr(head, "Cast") &&
-                    (mb_str_eq_cstr(tail, "widen") || mb_str_eq_cstr(tail, "truncate") ||
-                     mb_str_eq_cstr(tail, "narrow_or_stop") || mb_str_eq_cstr(tail, "saturate")) &&
-                    expr->arg_count == 1u) {
-                    MbPrimKind dst_p = MB_PRIM_USIZE;
-                    if (expr->resolved_ty != NULL && expr->resolved_ty->kind == MB_TY_PRIM) {
-                        dst_p = expr->resolved_ty->prim;
-                    } else if (expr->callee->type_arg_count >= 2u && expr->callee->type_args[1] != NULL &&
-                               expr->callee->type_args[1]->kind == MB_TY_PRIM) {
-                        dst_p = expr->callee->type_args[1]->prim;
-                    } else if (expected_prim != MB_PRIM_NONE) {
-                        dst_p = expected_prim;
-                    }
-                    return eval_cast_prim(env, &eval_args[0], dst_p, expr->span, out);
                 }
                 if (mb_str_eq_cstr(head, "Simd") && mb_str_eq_cstr(tail, "from_array") && expr->arg_count == 1u) {
                     MbConstField *fld = (MbConstField *)mb_arena_alloc(env->arena, sizeof(MbConstField), 8u);
@@ -6451,6 +6979,16 @@ static bool eval_expr_flow(
                 return false;
             }
             recv = *target;
+            if (recv.kind == MB_CVAL_STRUCT && recv.v.st.type_name.len >= 7u &&
+                memcmp(recv.v.st.type_name.ptr, "NonZero", 7u) == 0 &&
+                recv.v.st.field_count == 1u && mb_str_eq_cstr(recv.v.st.fields[0].name, "value") &&
+                expr->arg_count == 0u && mb_str_eq_cstr(expr->name, "get")) {
+                const MbItem *td = find_scoped_type_def(env, recv.v.st.type_name);
+                if (expr->rt_method == MB_RT_CELL_GET || (td != NULL && td->format_as_field)) {
+                    *out = *recv.v.st.fields[0].val;
+                    return true;
+                }
+            }
             if (recv.kind == MB_CVAL_ARRAY && is_mut_slice_method(expr->name) &&
                 (live || (expr->lhs != NULL && expr->lhs->kind != MB_EXPR_IDENT))) {
                 recv = mb_cval_mut_slice(recv.v.arr.elems, recv.v.arr.len);
@@ -6471,7 +7009,7 @@ static bool eval_expr_flow(
             if (expr->rt_method >= MB_RT_REFLECT_VARIANTS && expr->rt_method <= MB_RT_REFLECT_FIELD_ID) {
                 return eval_reflect_method(env, expr, &recv, eval_args, out);
             }
-            if (eval_builtin_method(env, &recv, expr->name, eval_args, expr->arg_count, expr->span, out)) {
+            if (eval_builtin_method(env, &recv, expr, eval_args, out)) {
                 return true;
             }
             if (env->last_err.kind != MB_CERR_NONE) {
@@ -6864,7 +7402,7 @@ static bool eval_expr_flow(
                     return true;
                 }
                 env->scope_depth = enter_depth;
-                matched = match_pat_rec(env, expr->let_pat, &scrut, true);
+                if (!match_in_scope(env, expr->let_pat, &scrut, &matched)) { return false; }
                 if (matched && expr->let_guard != NULL) {
                     MbConstVal gv;
                     if (!eval_expr_flow(env, expr->let_guard, MB_PRIM_BOOL, &gv, flow)) {
@@ -6931,8 +7469,10 @@ static bool eval_expr_flow(
                     if (flow->kind != MB_FLOW_NONE) {
                         return true;
                     }
+                    bool matched;
                     env->scope_depth = enter_depth;
-                    if (!match_pat_rec(env, expr->let_pat, &scrut, true)) {
+                    if (!match_in_scope(env, expr->let_pat, &scrut, &matched)) { return false; }
+                    if (!matched) {
                         pop_scope_locals(env, enter_depth);
                         env->scope_depth = enter_depth - 1u;
                         break;
@@ -7038,7 +7578,7 @@ static bool eval_expr_flow(
                     }
                     env->scope_depth = enter_depth;
                     if (expr->for_pat != NULL) {
-                        (void)match_pat_rec(env, expr->for_pat, &item_v, true);
+                        if (!match_in_scope(env, expr->for_pat, &item_v, NULL)) { return false; }
                     } else if (expr->name.len > 0u) {
                         push_local(env, expr->name, item_v, false, true);
                     }
@@ -7087,7 +7627,7 @@ static bool eval_expr_flow(
                     }
                     env->scope_depth = enter_depth;
                     if (expr->for_pat != NULL) {
-                        (void)match_pat_rec(env, expr->for_pat, &elem, true);
+                        if (!match_in_scope(env, expr->for_pat, &elem, NULL)) { return false; }
                     } else if (expr->name.len > 0u) {
                         push_local(env, expr->name, elem, false, true);
                     }
@@ -7129,7 +7669,7 @@ static bool eval_expr_flow(
                 if (!const_pattern_supported(env, arm->pat) ||
                     !const_pattern_supported(env, arm->guard_pat)) { return false; }
                 env->scope_depth = enter_depth;
-                matched = match_pat_rec(env, arm->pat, &scrut, true);
+                if (!match_in_scope(env, arm->pat, &scrut, &matched)) { return false; }
                 if (matched && arm->guard_pat != NULL && arm->guard_scrut != NULL) {
                     MbConstVal gs;
                     if (!eval_expr_flow(env, arm->guard_scrut, MB_PRIM_NONE, &gs, flow)) {
@@ -7142,7 +7682,7 @@ static bool eval_expr_flow(
                         env->scope_depth = enter_depth - 1u;
                         return true;
                     }
-                    matched = match_pat_rec(env, arm->guard_pat, &gs, true);
+                    if (!match_in_scope(env, arm->guard_pat, &gs, &matched)) { return false; }
                 }
                 if (matched && arm->guard != NULL) {
                     MbConstVal gv;
@@ -7228,7 +7768,7 @@ static bool eval_expr_flow(
  * Public evaluation entry points
  * ========================================================================= */
 
-bool mb_const_eval_expr(MbConstEnv *env, const MbExpr *expr, MbConstVal *out) {
+static bool eval_expr_in_scope(MbConstEnv *env, const MbExpr *expr, const MbStr *scope, MbConstVal *out) {
     MbFlow flow;
     MbStr saved_scope;
     MbStr saved_impl;
@@ -7238,7 +7778,9 @@ bool mb_const_eval_expr(MbConstEnv *env, const MbExpr *expr, MbConstVal *out) {
     }
     saved_scope = env->cur_scope_prefix;
     saved_impl = env->cur_impl_type;
-    if (saved_scope.len == 0u) {
+    if (scope != NULL) {
+        env->cur_scope_prefix = *scope;
+    } else if (saved_scope.len == 0u) {
         const MbConstItemRec *best = NULL;
         size_t best_len = 0u;
         size_t i;
@@ -7268,6 +7810,14 @@ bool mb_const_eval_expr(MbConstEnv *env, const MbExpr *expr, MbConstVal *out) {
         return false;
     }
     return materialize_public_cval(env, out, expr->span);
+}
+
+bool mb_const_eval_expr(MbConstEnv *env, const MbExpr *expr, MbConstVal *out) {
+    return eval_expr_in_scope(env, expr, NULL, out);
+}
+
+bool mb_const_eval_in_scope(MbConstEnv *env, const MbExpr *expr, MbStr scope, MbConstVal *out) {
+    return eval_expr_in_scope(env, expr, &scope, out);
 }
 
 static bool eval_const_item_internal(MbConstEnv *env, MbStr name, MbConstVal *out) {
@@ -7780,7 +8330,7 @@ MbStr mb_const_mangle_inst_key(
     MbStrBuf sb;
     MbStr out;
     size_t i;
-    if (env == NULL) {
+    if (env == NULL || env->arena == NULL || (arg_count != 0u && args == NULL)) {
         return mb_str_empty();
     }
     mb_strbuf_init(&sb);
@@ -7829,7 +8379,8 @@ bool mb_const_instantiate_struct(
     MbConstMonoEntry entry;
     size_t i;
 
-    if (env == NULL || struct_tmpl == NULL || struct_tmpl->kind != MB_ITEM_STRUCT) {
+    if (env == NULL || env->arena == NULL || struct_tmpl == NULL || struct_tmpl->kind != MB_ITEM_STRUCT ||
+        (arg_count != 0u && (args == NULL || struct_tmpl->generics == NULL))) {
         return false;
     }
     if (arg_count != struct_tmpl->generic_count) {
@@ -7899,7 +8450,7 @@ bool mb_const_instantiate_struct(
     entry.has_layout = true;
 
     if (env->mono_count == env->mono_cap) {
-        size_t next_cap = (env->mono_cap == 0u) ? 16u : (env->mono_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->mono_cap, 16u);
         env->monos = (MbConstMonoEntry *)mb_ce_realloc(
             env->monos, next_cap, sizeof(MbConstMonoEntry), "monos"
         );

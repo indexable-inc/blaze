@@ -28,7 +28,12 @@ impl BlazeVersion {
         let s = raw.trim();
         let s = s.strip_prefix('v').unwrap_or(s);
         let (core, is_release) = match s.split_once('-') {
-            Some((prefix, _pre)) => (prefix, false),
+            Some((prefix, pre)) => {
+                if pre.is_empty() || !pre.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+')) {
+                    return None;
+                }
+                (prefix, false)
+            }
             None => (s, true),
         };
         let mut parts = core.split('.');
@@ -70,7 +75,8 @@ impl<'a> CachedLatestStable<'a> {
     /// Returns `true` when `now_unix_secs` is within `ttl_secs` of `fetched_unix_secs`.
     #[inline]
     pub const fn is_fresh(&self, now_unix_secs: u64) -> bool {
-        now_unix_secs.saturating_sub(self.fetched_unix_secs) <= self.ttl_secs
+        now_unix_secs >= self.fetched_unix_secs
+            && now_unix_secs - self.fetched_unix_secs <= self.ttl_secs
     }
 }
 
@@ -106,8 +112,9 @@ pub fn check_blaze_freshness<'a>(
 
     if let Some(pinned) = repo_pinned_version.map(str::trim).filter(|s| !s.is_empty()) {
         let same = match (running_parsed, BlazeVersion::parse(pinned)) {
-            (Some(r), Some(p)) => r == p,
-            _ => running_clean == pinned,
+            (Some(r), Some(p)) => r == p && running_clean.split_once('-').map(|(_, s)| s)
+                == pinned.split_once('-').map(|(_, s)| s),
+            (None, Some(_)) | (Some(_), None) | (None, None) => running_clean == pinned,
         };
         if !same {
             return FreshnessStatus::RepoVersionMismatch { running: running_clean, pinned };
@@ -117,7 +124,7 @@ pub fn check_blaze_freshness<'a>(
     if let Some(pinned) = global_pinned_version.map(str::trim).filter(|s| !s.is_empty()) {
         let behind = match (running_parsed, BlazeVersion::parse(pinned)) {
             (Some(r), Some(p)) => r < p,
-            _ => running_clean != pinned,
+            (None, Some(_)) | (Some(_), None) | (None, None) => running_clean != pinned,
         };
         if behind {
             return FreshnessStatus::BehindGlobal { running: running_clean, pinned };
@@ -129,7 +136,7 @@ pub fn check_blaze_freshness<'a>(
         if !latest.is_empty() && cached.is_fresh(now_unix_secs) {
             let outdated = match (running_parsed, BlazeVersion::parse(latest)) {
                 (Some(r), Some(l)) => r < l,
-                _ => false,
+                (None, Some(_)) | (Some(_), None) | (None, None) => false,
             };
             if outdated {
                 return FreshnessStatus::OutdatedVsStable { running: running_clean, latest };
@@ -177,8 +184,10 @@ pub fn render_freshness_banner<P: Put + ?Sized>(
     }
     out.str("========================================================================\n");
     out.str("  ").str(headline).byte(b'\n');
-    out.str("  running    : ").str(running_ver).byte(b'\n');
-    out.str("  ").str(detail_label).str(": ").str(target_ver).byte(b'\n');
+    out.str("  running    : ");
+    write_version(running_ver, out);
+    out.str("  ").str(detail_label).str(": ");
+    write_version(target_ver, out);
     out.str("  fix now    : ").str(fix_cmd).byte(b'\n');
     out.str("========================================================================\n");
     if color {
@@ -187,42 +196,82 @@ pub fn render_freshness_banner<P: Put + ?Sized>(
     true
 }
 
+fn write_version<P: Put + ?Sized>(version: &str, out: &mut P) {
+    for ch in version.chars() {
+        out.char(if ch.is_control() { '\u{fffd}' } else { ch });
+    }
+    out.byte(b'\n');
+}
+
 /// Encodes [`CachedLatestStable`] into canonical deterministic JSON (`~/.blaze/latest-stable.json`).
 pub fn encode_latest_stable_json<P: Put + ?Sized>(cached: &CachedLatestStable<'_>, out: &mut P) {
-    out.str("{\"version\":\"")
-        .str(cached.version)
-        .str("\",\"fetched_unix_secs\":")
+    out.str("{\"version\":")
+        .json_str(cached.version)
+        .str(",\"fetched_unix_secs\":")
         .int(cached.fetched_unix_secs)
         .str(",\"ttl_secs\":")
         .int(cached.ttl_secs)
         .str("}\n");
 }
 
-/// Zero-alloc parser for `~/.blaze/latest-stable.json`.
+/// Zero-alloc decoder for the flat cache schema. A borrowed version cannot
+/// represent JSON escapes, so require the plain version spelling emitted for
+/// valid releases. Only an absent TTL receives the schema default.
 pub fn parse_latest_stable_json(raw: &str) -> Option<CachedLatestStable<'_>> {
-    let version = extract_json_str_field(raw, "\"version\"")?;
-    let fetched_unix_secs = extract_json_u64_field(raw, "\"fetched_unix_secs\"")?;
-    let ttl_secs =
-        extract_json_u64_field(raw, "\"ttl_secs\"").unwrap_or(DEFAULT_STABLE_TTL_SECS);
-    Some(CachedLatestStable { version, fetched_unix_secs, ttl_secs })
+    let mut rest = json_ws(raw).strip_prefix('{')?;
+    let mut version = None;
+    let mut fetched = None;
+    let mut ttl = None;
+    loop {
+        let (key, tail) = json_ws(rest).strip_prefix('"')?.split_once('"')?;
+        rest = json_ws(json_ws(tail).strip_prefix(':')?);
+        match key {
+            "version" if version.is_none() => {
+                let (value, tail) = rest.strip_prefix('"')?.split_once('"')?;
+                if value != value.trim() || !BlazeVersion::parse(value)?.is_release {
+                    return None;
+                }
+                version = Some(value);
+                rest = tail;
+            }
+            "fetched_unix_secs" if fetched.is_none() => {
+                let (value, tail) = json_uint(rest)?;
+                fetched = Some(value);
+                rest = tail;
+            }
+            "ttl_secs" if ttl.is_none() => {
+                let (value, tail) = json_uint(rest)?;
+                ttl = Some(value);
+                rest = tail;
+            }
+            _ => return None,
+        }
+        rest = json_ws(rest);
+        if let Some(tail) = rest.strip_prefix('}') {
+            if !json_ws(tail).is_empty() {
+                return None;
+            }
+            break;
+        }
+        rest = rest.strip_prefix(',')?;
+    }
+    Some(CachedLatestStable {
+        version: version?,
+        fetched_unix_secs: fetched?,
+        ttl_secs: ttl.unwrap_or(DEFAULT_STABLE_TTL_SECS),
+    })
 }
 
-fn extract_json_str_field<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
-    let start = raw.find(key)? + key.len();
-    let rest = raw.get(start..)?.trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    rest.get(..end)
+fn json_ws(raw: &str) -> &str {
+    raw.trim_start_matches([' ', '\t', '\r', '\n'])
 }
 
-fn extract_json_u64_field(raw: &str, key: &str) -> Option<u64> {
-    let start = raw.find(key)? + key.len();
-    let rest = raw.get(start..)?.trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let end = rest
-        .bytes()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(rest.len());
-    parse_u64_dec(rest.get(..end)?)
+fn json_uint(raw: &str) -> Option<(u64, &str)> {
+    let end = raw.bytes().take_while(u8::is_ascii_digit).count();
+    let digits = raw.get(..end)?;
+    let tail = raw.get(end..)?;
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    Some((parse_u64_dec(digits)?, tail))
 }

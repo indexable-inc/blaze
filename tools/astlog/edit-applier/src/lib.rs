@@ -9,10 +9,12 @@
 //!
 //! Edits are keyed by `file`, an index into the `files`/`paths` slice the caller
 //! passes, so the caller owns the file numbering. Callers must sort edits before
-//! [`check_overlaps`] (apply is order-independent within a file because it
-//! splices right-to-left).
+//! [`check_overlaps`]. [`apply`] sorts each file's edits internally.
+
+#![forbid(unsafe_code)]
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 mod myers;
@@ -95,35 +97,50 @@ pub fn check_overlaps(paths: &[PathBuf], edits: &[Edit]) -> Result<(), OverlapEr
 
 /// Apply edits, returning only the files that changed.
 ///
-/// `files` is `(path, contents)` indexed by [`Edit::file`]. Within each file the
-/// edits are spliced right-to-left so earlier offsets stay valid as later ranges
-/// are replaced; the caller is responsible for non-overlap (see
-/// [`check_overlaps`]). Edits of one range keep the order given: of two
+/// `files` is `(path, contents)` indexed by [`Edit::file`]. A file is omitted
+/// if its edits overlap, have invalid UTF-8 byte ranges, or the result cannot
+/// fit in a string. Edits of one range keep the order given: of two
 /// insertions at one offset, the one given first comes first in the text.
 #[must_use]
 pub fn apply(files: &[Source], edits: &[Edit]) -> Vec<FileRewrite> {
-    let mut by_file: Vec<Vec<&Edit>> = vec![Vec::new(); files.len()];
+    // Allocate buckets only for edited files, regardless of corpus size.
+    let mut by_file: BTreeMap<usize, Vec<&Edit>> = BTreeMap::new();
     for edit in edits {
         // An edit naming a file outside `files` has no text to splice into, so
         // there is nothing to apply it to; see the `file` note on [`Edit`].
-        if let Some(bucket) = by_file.get_mut(edit.file) {
-            bucket.push(edit);
+        if edit.file < files.len() {
+            by_file.entry(edit.file).or_default().push(edit);
         }
     }
-    // `by_file` was built with one bucket per file, so zipping pairs each
-    // bucket with its own source without indexing either.
-    files
-        .iter()
-        .zip(by_file)
-        .filter(|(_, edits)| !edits.is_empty())
-        .map(|((path, text), mut file_edits)| {
+    by_file
+        .into_iter()
+        .filter_map(|(file, mut file_edits)| {
+            let (path, text) = files.get(file)?;
             // Stable and by place alone: their text never decides the order.
             file_edits.sort_by_key(|edit| (edit.start, edit.end));
-            let mut content = text.clone();
-            for edit in file_edits.into_iter().rev() {
-                content.replace_range(edit.start..edit.end, &edit.replacement);
+            // Validate the entire file before allocating its output. A reversed
+            // gap signals an overlap. Check both endpoints on the original.
+            let mut cursor = 0;
+            let mut len = 0usize;
+            for edit in &file_edits {
+                let gap = text.get(cursor..edit.start)?;
+                text.get(edit.start..edit.end)?;
+                len = len.checked_add(gap.len())?.checked_add(edit.replacement.len())?;
+                cursor = edit.end;
             }
-            FileRewrite { path: path.clone(), content }
+            let rest = text.get(cursor..)?;
+            let mut content = String::new();
+            if content.try_reserve_exact(len.checked_add(rest.len())?).is_err() {
+                return None;
+            }
+            cursor = 0;
+            for edit in file_edits {
+                content.push_str(text.get(cursor..edit.start)?);
+                content.push_str(&edit.replacement);
+                cursor = edit.end;
+            }
+            content.push_str(rest);
+            Some(FileRewrite { path: path.clone(), content })
         })
         .collect()
 }
@@ -135,21 +152,32 @@ pub fn apply(files: &[Source], edits: &[Edit]) -> Vec<FileRewrite> {
 #[must_use]
 pub fn unified_diff(files: &[Source], rewrites: &[FileRewrite]) -> String {
     let mut out = String::new();
+    // Keep the first source for each requested path without rescanning the
+    // corpus for every rewrite.
+    let mut originals = BTreeMap::new();
     for rewrite in rewrites {
-        let original = files
-            .iter()
-            .find(|(path, _)| *path == rewrite.path)
-            .map_or("", |(_, text)| text.as_str());
+        originals.insert(rewrite.path.as_path(), None);
+    }
+    for (path, text) in files {
+        if let Some(entry) = originals.get_mut(path.as_path()) {
+            entry.get_or_insert(text.as_str());
+        }
+    }
+    // All files in one patch draw from the same search budget.
+    let mut remaining = 64 << 20;
+    for rewrite in rewrites {
+        let original = originals.get(rewrite.path.as_path()).copied().flatten().unwrap_or("");
         let label = rewrite.path.display();
         let (old_label, new_label) = (format!("a/{label}"), format!("b/{label}"));
-        myers::unified(&mut out, original, &rewrite.content, &old_label, &new_label, 3);
+        myers::unified(&mut out, original, &rewrite.content, &old_label, &new_label, 3, &mut remaining);
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Edit, FileRewrite, Source, apply, check_overlaps, unified_diff};
+    use std::path::PathBuf;
 
     fn file(name: &str, text: &str) -> Source {
         (PathBuf::from(name), text.to_owned())
@@ -183,9 +211,39 @@ mod tests {
             Edit { file: 0, start: 0, end: 5, replacement: "x".to_owned() },
             Edit { file: 0, start: 3, end: 8, replacement: "y".to_owned() },
         ];
-        let error = check_overlaps(&paths, &edits).unwrap_err();
+        let Err(error) = check_overlaps(&paths, &edits) else {
+            panic!("expected overlapping edits to be rejected: {edits:?}");
+        };
         assert_eq!(error.first_end, 5);
         assert_eq!(error.second_start, 3);
+    }
+
+    #[test]
+    fn invalid_spans_leave_the_entire_file_out() {
+        let files = [file("a.rs", "éx")];
+        for (start, end) in [(1, 2), (2, 1), (2, usize::MAX)] {
+            let edits = [
+                Edit { file: 0, start: 0, end: 0, replacement: "prefix".to_owned() },
+                Edit { file: 0, start, end, replacement: String::new() },
+            ];
+            assert!(apply(&files, &edits).is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_overlaps_but_keeps_ordered_insertions_in_other_files() {
+        let files = [file("a.rs", "abc"), file("b.rs", "é")];
+        let edits = [
+            Edit { file: 0, start: 1, end: 3, replacement: String::new() },
+            Edit { file: 1, start: 2, end: 2, replacement: "z".to_owned() },
+            Edit { file: 0, start: 0, end: 2, replacement: String::new() },
+            Edit { file: 1, start: 2, end: 2, replacement: "a".to_owned() },
+            Edit { file: usize::MAX, start: 0, end: 0, replacement: String::new() },
+        ];
+        assert_eq!(
+            apply(&files, &edits),
+            vec![FileRewrite { path: PathBuf::from("b.rs"), content: "éza".to_owned() }]
+        );
     }
 
     #[test]

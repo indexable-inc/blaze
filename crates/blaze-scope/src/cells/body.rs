@@ -20,7 +20,7 @@ use core::cell::RefCell;
 
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, blaze_int::idx};
 use blaze_surface::ScopeBuilder;
 
 use super::edit::MemberRefusal;
@@ -45,14 +45,14 @@ pub(crate) struct FinishedScopes<'r, 'a> {
     /// Each module's chain up to the root, itself first (`CrateNames::chains`): how a module
     /// no text of the body solve names is reached ([`Outside::chain`]). `None` only under the
     /// planted bug ([`crate::resolve::ReachPlant::Unplaced`]).
-    chains: Option<&'r HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>>,
+    chains: Option<&'r crate::resolve::ModuleChains<'a>>,
     read: RefCell<GuardedVec<'a, ItemKey>>,
 }
 
 impl<'r, 'a> FinishedScopes<'r, 'a> {
     pub(crate) fn new(
         done: &'r HashMap<ItemKey, Resolved<'a, &'a str>, Alloc<'a>>,
-        chains: Option<&'r HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>>,
+        chains: Option<&'r crate::resolve::ModuleChains<'a>>,
         alloc: Alloc<'a>,
     ) -> FinishedScopes<'r, 'a> {
         FinishedScopes { done, chains, read: RefCell::new(GuardedVec::new_in(alloc)) }
@@ -187,6 +187,8 @@ pub(crate) struct BodyTree<'r, 'a> {
     pub(crate) members: &'r dyn Fn(ItemKey) -> bool,
     /// A block module's body place (`BodySrc::place`), for a walk out of it.
     pub(crate) places: &'r dyn Fn(ItemKey) -> Option<(ItemKey, u32)>,
+    /// Local item bodies, including those that made no blocks of their own.
+    pub(crate) sites: &'r dyn Fn(&mut GuardedVec<'_, crate::resolve::BodySite>),
     /// Each outermost block module of the body, with the length of its module's finished
     /// textual sequence at the body's place.
     pub(crate) cuts: &'r [(ItemKey, u32)],
@@ -243,7 +245,10 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     for &(block, len) in tree.cuts {
         c.body_cuts.insert(block, len);
     }
-    c.pend(0..c.modules.len() as ModId);
+    let count = ModId::try_from(c.modules.len()).map_err(|_| Unwritten::Load(super::CellError::Facts {
+        module: root, error: blaze_surface::SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "body module count", item: root }),
+    }))?;
+    c.pend(0..count);
     c.fill_macro_use_children();
     c.run(facts, expand, &[]).map_err(Unwritten::Run)?;
     // The body's blocks, then the modules their expansions make, round by round.
@@ -252,7 +257,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     loop {
         let seen = discovered.len();
         (tree.made)(&mut discovered);
-        let extra = c.unloaded(&mut discovered[seen..]);
+        let extra = c.unloaded(discovered.get_mut(seen..).ok_or(Unwritten::Rounds)?);
         if extra.is_empty() {
             break;
         }
@@ -265,10 +270,13 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
         c.fill_macro_use_children();
         c.run(facts, expand, &[]).map_err(Unwritten::Run)?;
     }
-    if let Some(r) = c.member_refusal {
+    if let Some(r) = c.member_refusal.take() {
         return Err(Unwritten::Member(r));
     }
-    let ix = c.write_index(work);
+    let mut sites = GuardedVec::new_in(work);
+    (tree.sites)(&mut sites);
+    let ix = c.write_index_at(work, &sites, &mut GuardedVec::new_in(work), &mut GuardedVec::new_in(work))
+        .map_err(|module| Unwritten::TextualLimit { module })?;
     let mut keys: GuardedVec<'_, ItemKey> = GuardedVec::new_in(work);
     keys.extend(c.modules.iter().filter(|m| m.answered == Answered::Text && !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));
     keys.sort_unstable();
@@ -306,17 +314,17 @@ impl<N: crate::Name> Cells<'_, N> {
     /// Count the flattened textual sequence through each requested position (including
     /// equal slots). Walk a module once, even when another module carries its definitions
     /// out through `#[macro_use]`. Only expansions inherit the enclosing prefix.
-    pub(super) fn textual_cuts(&self, at: &[(ItemKey, u32)], cuts: &mut GuardedVec<'_, ((ItemKey, u32), u32)>) {
+    pub(super) fn textual_cuts(&self, at: &[(ItemKey, u32)], cuts: &mut GuardedVec<'_, ((ItemKey, u32), u32)>) -> Result<(), ItemKey> {
         if at.is_empty() {
-            return;
+            return Ok(());
         }
         let mut queries: GuardedVec<'_, (FragId, u32, usize)> = GuardedVec::with_capacity_in(at.len(), self.alloc);
         for (i, &(owner, pos)) in at.iter().enumerate() {
             let f = match self.by_key.get(&owner) {
-                Some(&m) => self.modules[m as usize].text,
+                Some(&m) => self.modules[idx(m)].text,
                 None => {
                     let Some(&j) = self.call_ids.get(&owner) else { continue };
-                    let Some(expansion) = self.items[j as usize].expansion else { continue };
+                    let Some(expansion) = self.items[idx(j)].expansion else { continue };
                     expansion
                 }
             };
@@ -334,8 +342,8 @@ impl<N: crate::Name> Cells<'_, N> {
         // record invalidates the rest of every active module, but earlier cuts stand.
         let mut totals: HashMap<ModId, Option<u32>, Alloc<'_>> = HashMap::new_in(self.alloc);
         for &(target, _, _) in queries.iter() {
-            let module = self.frags[target as usize].module;
-            let root = self.modules[module as usize].text;
+            let module = self.frags[idx(target)].module;
+            let root = self.modules[idx(module)].text;
             if root == FragId::MAX || totals.contains_key(&module) {
                 continue;
             }
@@ -343,10 +351,13 @@ impl<N: crate::Name> Cells<'_, N> {
             stack.clear();
             stack.push(enter(root, 0));
             while let Some(frame) = stack.last_mut() {
-                let frag = &self.frags[frame.frag as usize];
+                let frag = &self.frags[idx(frame.frag)];
+                // MAX encodes a missing cut in both held-body and body-scope records.
+                let add = |a: u32, b: u32| a.checked_add(b).filter(|&n| n != u32::MAX)
+                    .ok_or_else(|| self.modules[idx(module)].key);
                 let next = frag.slots.get(frame.slot).copied();
                 while let Some(&(f, pos, i)) = queries.get(frame.query) {
-                    if f != frame.frag || next.is_some_and(|(p, _)| p <= pos) {
+                    if f != frame.frag || next.map_or(false, |(p, _)| p <= pos) {
                         break;
                     }
                     lengths[i] = Some(frame.count);
@@ -358,7 +369,7 @@ impl<N: crate::Name> Cells<'_, N> {
                     if frag.up.is_none() {
                         totals.insert(frag.module, Some(count));
                         if let Some(parent) = stack.last_mut() {
-                            parent.count += count;
+                            parent.count = add(parent.count, count)?;
                         }
                     } else if let Some(parent) = stack.last_mut() {
                         parent.count = count;
@@ -369,29 +380,29 @@ impl<N: crate::Name> Cells<'_, N> {
                 match slot {
                     Slot::Rules(_, def, _) => {
                         if matches!(def.kind, DefKind::Macro(_)) {
-                            frame.count += 1;
+                            frame.count = add(frame.count, 1)?;
                         }
                     }
                     Slot::Mod(_, false) => {}
                     Slot::Mod(child, true) => {
-                        let c = &self.modules[child as usize];
+                        let c = &self.modules[idx(child)];
                         if c.foreign || c.unread {
                             continue;
                         }
                         if c.text == FragId::MAX {
                             let Some(r) = self.recorded_textual.get(&child) else { break };
-                            let Ok(len) = u32::try_from(r.defs.len()) else { break };
-                            frame.count += len;
+                            let len = u32::try_from(r.defs.len()).map_err(|_| c.key)?;
+                            frame.count = add(frame.count, len)?;
                         } else if let Some(&total) = totals.get(&child) {
                             let Some(len) = total else { break };
-                            frame.count += len;
+                            frame.count = add(frame.count, len)?;
                         } else {
                             totals.insert(child, None);
                             stack.push(enter(c.text, 0));
                         }
                     }
                     Slot::Call(j) => {
-                        if let Some(e) = self.items.get(j as usize).and_then(|it| it.expansion) {
+                        if let Some(e) = self.items.get(idx(j)).and_then(|it| it.expansion) {
                             let count = frame.count;
                             stack.push(enter(e, count));
                         }
@@ -405,5 +416,6 @@ impl<N: crate::Name> Cells<'_, N> {
                 cuts.push((place, len));
             }
         }
+        Ok(())
     }
 }

@@ -17,12 +17,14 @@
 //! [`probe_slot`], [`opened`]); each read or probe becomes a row ([`Rows`]). Stamps come from a [`Stamps`]
 //! strategy (rule 78): [`FromMeta`] in the binary, the simulation's own in the test.
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::{WireError, WireWhy};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, FrameTexts, Vec};
+use blaze_own::{AllocFailure, Arena, BTreeMap, Vec, cap};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, FsKind, Meta, ReadWrite};
+use bstd::int::idx;
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
@@ -176,7 +178,7 @@ impl<'a> FactFiles<'a> {
             // while still reusing `self.root_reader` across leaves.
             let id = match (self.home, self.home_path) {
                 (Some((cx, home_dir)), Some(home)) => {
-                    if self.root_reader.as_ref().is_none_or(|r| r.is_stalled()) {
+                    if self.root_reader.as_ref().map_or(true, |r| r.is_stalled()) {
                         let created = bstd::procs::hermetic::RootReader::new(cx).map_err(|_| {
                             CliError::Text { what: "cannot open root reader for c-probe runtime closure identity" }
                         })?;
@@ -205,7 +207,7 @@ impl<'a> FactFiles<'a> {
                         .map_err(|_| CliError::Text { what: "cannot compute active c-probe runtime closure identity" })?
                         .unwrap_or_else(blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id)
                 }
-                _ => blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id(),
+                (None, _) | (Some(_), None) => blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id(),
             };
             Ok(id)
         }
@@ -217,13 +219,14 @@ impl<'a> FactFiles<'a> {
     }
 
     fn read(&mut self, path: &str, alloc: blaze_own::Alloc<'_>) -> Result<ContentId, CliError> {
-        if let Some(subject) = path.strip_prefix(REPLY_FILES)
-            && let Some(parsed) = blaze_build_script::facts::parse_cc_probe_subject(subject)
-            && let Some(key_hex) = subject.rsplit('\n').next()
-        {
-            let active_sdk = self.active_sdk_digest()?;
-            let active_answerer = self.active_answerer_id(alloc)?;
-            return read_c_probe_reply(self.home, parsed, key_hex, &active_answerer, &active_sdk, alloc);
+        if let Some(subject) = path.strip_prefix(REPLY_FILES) {
+            if let Some(parsed) = blaze_build_script::facts::parse_cc_probe_subject(subject) {
+                if let Some(key_hex) = subject.rsplit('\n').next() {
+                    let active_sdk = self.active_sdk_digest()?;
+                    let active_answerer = self.active_answerer_id(alloc)?;
+                    return read_c_probe_reply(self.home, parsed, key_hex, &active_answerer, &active_sdk, alloc);
+                }
+            }
         }
         if path == SHIM_FILE {
             let installed = || {
@@ -245,7 +248,9 @@ impl<'a> FactFiles<'a> {
             };
         }
         use blaze_proc_macro::fact_pins::{FactNow, command_spawn_setting, fact_now};
-        if self.setting.is_none() {
+        let setting = if let Some(setting) = &mut self.setting {
+            setting
+        } else {
             let from_host = || command_spawn_setting(crate::graph::TRIPLE, alloc)
                 .map_err(|_| CliError::Text { what: "cannot obtain the command's pinned userland and clang setting to replay a build-script fact" });
             #[cfg(test)]
@@ -253,9 +258,8 @@ impl<'a> FactFiles<'a> {
                 .map_or_else(from_host, Ok)?;
             #[cfg(not(test))]
             let read = from_host()?;
-            self.setting = Some(read);
-        }
-        let setting = self.setting.as_ref().expect("opened the command's fact pins above");
+            self.setting.insert(read)
+        };
         if path == PINS_FILE {
             return Ok(blaze_proc_macro::native_facts::pins_digest(setting.pins.as_ref(), alloc));
         }
@@ -315,13 +319,13 @@ impl Stamp {
         }
     }
 
-    fn get(bytes: &[u8]) -> Stamp {
-        let part = |at: usize| {
-            let mut word = [0; 8];
-            word.copy_from_slice(&bytes[at * 8..at * 8 + 8]);
-            u64::from_le_bytes(word)
+    fn get(bytes: &[u8]) -> Option<Stamp> {
+        let mut words = bytes.chunks_exact(8);
+        let mut part = || {
+            let [a, b, c, d, e, f, g, h] = *words.next()? else { return None };
+            Some(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
         };
-        Stamp { len: part(0), mtime_ns: part(1), ctime_ns: part(2), ino: part(3), dev: part(4) }
+        Some(Stamp { len: part()?, mtime_ns: part()?, ctime_ns: part()?, ino: part()?, dev: part()? })
     }
 }
 
@@ -437,21 +441,28 @@ fn remember_source(path: &str, digest: ContentId, data: &[u8]) {
     }
     let Ok(text) = core::str::from_utf8(data) else { return };
     let id = blaze_drive::Name::file(path.as_bytes()).subject;
-    let mut bucket = SOURCES[usize::from(id.0[0])].lock();
+    let Some(source_bucket) = SOURCES.get(usize::from(id.0[0])) else { return };
+    let mut bucket = source_bucket.lock();
     if bucket.entries.iter().any(|(key, source)| *key == id && source.digest == digest) {
         return;
     }
-    while bucket.bytes + text.len() > BUCKET_BYTES || bucket.entries.len() >= BUCKET_ENTRIES {
-        let (_, evicted) = bucket.entries.remove_shift(0);
-        bucket.bytes -= evicted.text.as_str().len();
+    let mut expired = 0;
+    let mut retained = bucket.bytes;
+    for (_, source) in bucket.entries.iter() {
+        if retained + text.len() <= BUCKET_BYTES && bucket.entries.len() - expired < BUCKET_ENTRIES {
+            break;
+        }
+        retained -= source.text.as_str().len();
+        expired += 1;
     }
-    bucket.bytes += text.len();
+    drop(bucket.entries.drain(..expired));
+    bucket.bytes = retained + text.len();
     bucket.entries.push((id, SourceSnapshot::new(digest, text)));
 }
 
 fn cached_source(path: &[u8], matches: impl Fn(ContentId) -> bool) -> Option<SourceSnapshot> {
     let id = blaze_drive::Name::file(path).subject;
-    let bucket = SOURCES[usize::from(id.0[0])].lock();
+    let bucket = SOURCES.get(usize::from(id.0[0]))?.lock();
     bucket.entries.iter().rev().find_map(|(key, source)| {
         (*key == id && matches(source.digest)).then(|| source.clone())
     })
@@ -529,6 +540,23 @@ pub(crate) fn record_dep_probes(rows: &mut Rows<'_>, id: ContentId) {
 }
 
 impl LeafKind {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Slot => 0,
+            Self::Manifest => 1,
+            Self::Listing => 2,
+            Self::HomeListing => 3,
+            Self::MacroFiles => 4,
+            Self::MacroFile => 5,
+            Self::MacroFolder => 6,
+            Self::ScriptFile => 7,
+            Self::ScriptListing => 8,
+            Self::ScriptStat => 9,
+            Self::ScriptGit => 10,
+            Self::DepProbes => 11,
+        }
+    }
+
     /// Exactly the observations served by SourceTree::follow_leaf. Native scripts
     /// read a separately projected, writable directory, even on GitHub runs.
     pub(crate) fn in_snapshot(self, path: &str) -> bool {
@@ -610,9 +638,82 @@ pub enum Plant {
     AbsentForgotten,
 }
 
+/// UTF-8 runs in one frame slab. Only the matching frame may grow either column.
+/// The lifetime keeps both buffers inside that frame without storing an allocator.
+pub struct CapTexts<'f> {
+    bytes: cap::CompactVec<u8>,
+    // Bound the count as well as each offset, even for a run of empty strings.
+    ends: cap::CompactVec<u32>,
+    frame: core::marker::PhantomData<blaze_own::Brand<'f>>,
+}
+
+impl Drop for CapTexts<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.bytes, cap::CompactVec::new()).drop_in_bump();
+        blaze_own::replace_linear(&mut self.ends, cap::CompactVec::new()).drop_in_bump();
+    }
+}
+
+impl<'f> CapTexts<'f> {
+    pub(crate) fn new() -> Self {
+        Self { bytes: cap::CompactVec::new(), ends: cap::CompactVec::new(), frame: core::marker::PhantomData }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(crate) fn try_push(&mut self, arena: &Arena<'f>, text: &str) -> Result<u32, AllocFailure> {
+        let len = self.bytes.len();
+        let overflow = AllocFailure::CapacityOverflow { what: "sweep UTF-8 bytes", len, additional: text.len() };
+        let end = u32::try_from(len.checked_add(text.len()).ok_or(overflow)?).map_err(|_| overflow)?;
+        let index = u32::try_from(self.len()).map_err(|_| AllocFailure::CapacityOverflow {
+            what: "sweep text index", len: self.len(), additional: 1,
+        })?;
+        with alloc = arena.alloc() {
+            self.ends.try_reserve(1)?;
+            self.bytes.try_extend_from_slice(text.as_bytes())?;
+            if let Err(refused) = self.ends.try_push(end) {
+                self.bytes.truncate(len);
+                return Err(refused.why);
+            }
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn push(&mut self, arena: &Arena<'f>, text: &str) -> u32 {
+        match self.try_push(arena, text) {
+            Ok(index) => index,
+            Err(failure) => arena.fail(failure),
+        }
+    }
+
+    pub(crate) fn get(&self, i: usize) -> Option<&str> {
+        let end = idx(*self.ends.get(i)?);
+        let start = if i == 0 { 0 } else { idx(*self.ends.get(i - 1)?) };
+        let bytes = self.bytes.get(start..end)?;
+        match core::str::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(_) => None,
+        }
+    }
+
+    /// Only for indices returned by this table's push. Layout IDs use get.
+    pub(crate) fn text(&self, index: usize) -> &str {
+        match self.get(index) {
+            Some(text) => text,
+            None => unreachable!("invalid sweep text index {index}"),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &str> {
+        (0..self.len()).map(|i| self.text(i))
+    }
+}
+
 /// Rows in a frame: the paths in one buffer.
 pub struct Rows<'f> {
-    pub names: FrameTexts<'f>,
+    pub names: CapTexts<'f>,
     pub rows: Vec<Leaf, &'f Frame>,
     /// The checkout's workspace, when this request read its lock's bytes (the layout's
     /// [`read_manifest`] of it, or the follow of its row when its stamp did not prove it): what
@@ -626,7 +727,7 @@ const LOCK_ROW: &str = "Cargo.lock";
 
 impl<'f> Rows<'f> {
     pub fn new_in(frame: &'f Frame) -> Rows<'f> {
-        Rows { names: FrameTexts::new(), rows: Vec::new_in(frame), workspace: None }
+        Rows { names: CapTexts::new(), rows: Vec::new_in(frame), workspace: None }
     }
 
     /// Whether `path` names the workspace's `Cargo.lock` (at root or under a widened/nested manifest dir).
@@ -657,12 +758,12 @@ impl<'f> Rows<'f> {
     }
 
     pub fn path(&self, leaf: &Leaf) -> &str {
-        self.names.text(leaf.path as usize)
+        self.names.text(idx(leaf.path))
     }
 
     pub fn push(&mut self, kind: LeafKind, flags: u8, path: &str, stamp: Option<Stamp>, id: ContentId) {
         let arena = (*self.rows.allocator()).arena();
-        let path = u32::try_from(self.names.push(&arena, path)).expect("sweep path idx fits in u32");
+        let path = self.names.push(&arena, path);
         self.rows.push(Leaf { kind, flags, path, stamp, id });
     }
 
@@ -682,15 +783,15 @@ impl<'f> Rows<'f> {
 /// The units' source: every manifest and listing row (path, where found, id), in path order.
 /// What the layout read: equal sources, equal layouts.
 pub fn units_source<'r>(rows: impl Iterator<Item = (&'r str, &'r Leaf)>, frame: &Frame) -> ContentId {
-    let mut sorted: Vec<(&str, &Leaf), &Frame> = Vec::new_in(frame);
+    let mut sorted = GuardedVec::new_in(frame.arena().alloc());
     // A build script's read is a cell its script reads, and a post-graph macro closure row is
     // tracked per `MacroModule` task: neither enters the layout's source.
-    sorted.extend(rows.filter(|(_, leaf)| leaf.kind != LeafKind::Slot && !leaf.kind.by_script() && !leaf.post_graph_macro()));
+    sorted.extend_from_iter(rows.filter(|(_, leaf)| leaf.kind != LeafKind::Slot && !leaf.kind.by_script() && !leaf.post_graph_macro()));
     sorted.sort_unstable_by(|a, b| (a.1.kind, a.0).cmp(&(b.1.kind, b.0)));
     let mut h = blaze_ids::Hasher::new(UNITS_SOURCE_DOMAIN);
     for (path, leaf) in sorted.iter() {
         let (flags, id) = leaf.state();
-        h.update(&[leaf.kind as u8, flags]).part(path.as_bytes()).update(&id.0);
+        h.update(&[leaf.kind.tag(), flags]).part(path.as_bytes()).update(&id.0);
     }
     h.finish()
 }
@@ -744,7 +845,10 @@ fn ancestor_err_to_fs(op: bstd::fs::FsOp, root: &Dir<ReadWrite>, err: bstd::fs::
         AncestorKind::NotADirectory => FsKind::NotADirectory,
         AncestorKind::Stopped(stopped) => FsKind::Stopped(stopped),
         AncestorKind::Driver(said) => FsKind::Driver(said),
-        other => FsKind::Driver(std::format!("{other:?}")),
+        other @ (AncestorKind::Refused(blaze_core::AboveRefused::Root | blaze_core::AboveRefused::IntoStart { .. })
+            | AncestorKind::Answered { .. } | AncestorKind::NotAPath { .. } | AncestorKind::OutOfMemory { .. }) => {
+            FsKind::Driver(std::format!("{other:?}"))
+        }
     };
     bstd::fs::FsError { op, path: root.name().clone(), kind }
 }
@@ -780,7 +884,7 @@ fn resolve_above(cx: &Cx, root: &Dir<ReadWrite>, op: bstd::fs::FsOp, up: u8, tai
         joined.push_str(tail);
         return Ok(AboveTarget::Dir { dir: fs.root(), path: Path::new(joined.as_str())? });
     }
-    let mut cur_up = up - u8::try_from(depth).expect("depth < up <= u8::MAX");
+    let mut cur_up = up - u8::try_from(depth).map_err(|_| Unread::Text("checkout depth exceeds ancestor range"))?;
     let mut cur_tail = tail;
     loop {
         if cur_up == 0 {
@@ -812,10 +916,10 @@ fn resolve_above(cx: &Cx, root: &Dir<ReadWrite>, op: bstd::fs::FsOp, up: u8, tai
 /// Stats a checkout-relative path or canonical above-checkout path (`"../../far/code.rs"`).
 /// Returns `Ok(None)` when absent or past the filesystem top.
 pub(crate) fn stat_checkout_entry(cx: &Cx, root: &Dir<ReadWrite>, path: &str) -> Result<Option<Meta>, Unread> {
-    if let Some(tree) = crate::source_tree::active_source_tree()
-        && let crate::source_tree::Lookup::Hit(meta) = tree.stat(path)
-    {
-        return Ok(meta);
+    if let Some(tree) = crate::source_tree::active_source_tree() {
+        if let crate::source_tree::Lookup::Hit(meta) = tree.stat(path) {
+            return Ok(meta);
+        }
     }
     let Some((up, tail)) = split_above(path) else {
         return Ok(root.stat(cx, &Path::new(path)?)?);
@@ -860,13 +964,12 @@ pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, int
     }
     let Some((up, tail)) = split_above(path) else {
         let file = Path::new(path)?;
-        return if edition::is_source_path(path)
-            && let Some(inputs) = crate::multi_target::active()
-        {
-            Ok(inputs.read_source(cx, root, &file, into)?)
-        } else {
-            Ok(root.read_all(cx, &file, into)?)
-        };
+        if edition::is_source_path(path) {
+            if let Some(inputs) = crate::multi_target::active() {
+                return Ok(inputs.read_source(cx, root, &file, into)?);
+            }
+        }
+        return Ok(root.read_all(cx, &file, into)?);
     };
     match resolve_above(cx, root, bstd::fs::FsOp::Read, up, tail)? {
         AboveTarget::Dir { dir, path } => Ok(dir.read_all(cx, &path, into)?),
@@ -905,10 +1008,10 @@ fn look_at(
         Plant::RacyTrusted => seen,
         Plant::None | Plant::AbsentForgotten => seen.filter(|it| it.settled(stamps.swept_at_ns(), stamps.granularity_ns())),
     };
-    if let (Some(now), Some((was, id))) = (stamp, old)
-        && now == was
-    {
-        return Ok(Some((stamp, id)));
+    if let (Some(now), Some((was, id))) = (stamp, old) {
+        if now == was {
+            return Ok(Some((stamp, id)));
+        }
     }
     bytes.truncate(0);
     match read_checkout_file(cx, root, path, bytes) {
@@ -923,31 +1026,13 @@ fn look_at(
     }
 }
 
-/// `x/mod.rs` of the slot `x.rs` (or `x.bl`).
-pub fn mod_rs_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
-    let mut out = Vec::with_capacity_in(stem.len() + 7, frame);
-    out.extend_from_slice(stem.as_bytes());
-    out.extend_from_slice(b"/mod.rs");
-    out
-}
-
-/// `x.bl` of the slot `x.rs` (or `x.bl`).
-pub fn bl_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
-    let mut out = Vec::with_capacity_in(stem.len() + 3, frame);
-    out.extend_from_slice(stem.as_bytes());
-    out.extend_from_slice(b".bl");
-    out
-}
-
-/// `x/mod.bl` of the slot `x.rs` (or `x.bl`).
-pub fn mod_bl_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
-    let mut out = Vec::with_capacity_in(stem.len() + 7, frame);
-    out.extend_from_slice(stem.as_bytes());
-    out.extend_from_slice(b"/mod.bl");
-    out
+/// Alternative files in sweep variant order (1, 2, 3).
+pub(crate) fn alternate_paths<'f>(slot: &str, frame: &'f Frame) -> [&'f str; 3] {
+    [
+        real_path(slot, AT_MOD_RS, frame),
+        real_path(slot, AT_BL, frame),
+        real_path(slot, AT_MOD_RS | AT_BL, frame),
+    ]
 }
 
 /// If `real` is an alternate physical path for a canonical `x.rs` module slot
@@ -985,23 +1070,15 @@ pub fn both_paths<'f>(
     slot: &str,
     frame: &'f Frame,
 ) -> Result<(&'f str, &'f str), Unread> {
-    let slot_in = core::str::from_utf8(Vec::from_slice_in(slot.as_bytes(), frame).into_bump_slice())
-        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
-    let mod_rs = core::str::from_utf8(mod_rs_of(slot, frame).into_bump_slice())
-        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
-    let bl = core::str::from_utf8(bl_of(slot, frame).into_bump_slice())
-        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
-    let mod_bl = core::str::from_utf8(mod_bl_of(slot, frame).into_bump_slice())
-        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
-    let mut found: [&'f str; 4] = [""; 4];
-    let mut count = 0usize;
+    let slot_in: &str = frame.alloc_str(slot);
+    let [mod_rs, bl, mod_bl] = alternate_paths(slot, frame);
+    let mut first = None;
     for candidate in [bl, slot_in, mod_bl, mod_rs] {
         if file_meta(cx, root, candidate)?.is_some() {
-            found[count] = candidate;
-            count += 1;
-            if count == 2 {
-                return Ok((found[0], found[1]));
+            if let Some(previous) = first {
+                return Ok((previous, candidate));
             }
+            first = Some(candidate);
         }
     }
     Ok((slot_in, mod_rs))
@@ -1009,34 +1086,23 @@ pub fn both_paths<'f>(
 
 /// The file a slot was found at: `x.rs`, `x/mod.rs` ([`AT_MOD_RS`]), `x.bl` ([`AT_BL`]),
 /// or `x/mod.bl` ([`AT_MOD_RS`] | [`AT_BL`]).
-pub fn real_path<'f>(slot: &str, flags: u8, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
-        (false, false) => Vec::from_slice_in(slot.as_bytes(), frame),
-        (true, false) => mod_rs_of(slot, frame),
-        (false, true) => bl_of(slot, frame),
-        (true, true) => mod_bl_of(slot, frame),
-    }
+pub(crate) fn real_path<'f>(slot: &str, flags: u8, frame: &'f Frame) -> &'f str {
+    let (stem, suffix) = real_path_parts(slot, flags);
+    let mut out = blaze_own::String::with_capacity_in(stem.len() + suffix.len(), frame);
+    out.push_str(stem);
+    out.push_str(suffix);
+    out.into_bump_str()
 }
 
-/// [`real_path`] allocated directly in `alloc`, with exact capacity and no frame copy.
-pub fn real_path_in<A: core::alloc::Allocator>(slot: &str, flags: u8, alloc: A) -> Vec<u8, A> {
-    let suffix: Option<&[u8]> = match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
-        (false, false) => None,
-        (true, false) => Some(b"/mod.rs"),
-        (false, true) => Some(b".bl"),
-        (true, true) => Some(b"/mod.bl"),
+/// The same spellings feed both frame paths and shared outline records.
+pub(crate) fn real_path_parts(slot: &str, flags: u8) -> (&str, &'static str) {
+    let suffix = match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
+        (false, false) => return (slot, ""),
+        (true, false) => "/mod.rs",
+        (false, true) => ".bl",
+        (true, true) => "/mod.bl",
     };
-    if let Some(suffix) = suffix {
-        let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
-        let mut out = Vec::with_capacity_in(stem.len() + suffix.len(), alloc);
-        out.extend_from_slice(stem.as_bytes());
-        out.extend_from_slice(suffix);
-        out
-    } else {
-        let mut out = Vec::with_capacity_in(slot.len(), alloc);
-        out.extend_from_slice(slot.as_bytes());
-        out
-    }
+    (edition::strip_source_ext(slot).map_or(slot, |(stem, _)| stem), suffix)
 }
 
 /// Where a slot is today: its flags and stamp and id, or absent. `old` is its last row.
@@ -1073,13 +1139,8 @@ fn slot_now(
         });
     }
     // The planted bug: a probe absent last time is not looked at again.
-    let forgotten = plant == Plant::AbsentForgotten && old.is_some_and(|leaf| leaf.flags & (AT_MOD_RS | AT_BL | BOTH) == 0);
-    let mod_rs = mod_rs_of(slot, frame);
-    let mod_rs = core::str::from_utf8(&mod_rs).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
-    let bl = bl_of(slot, frame);
-    let bl = core::str::from_utf8(&bl).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
-    let mod_bl = mod_bl_of(slot, frame);
-    let mod_bl = core::str::from_utf8(&mod_bl).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
+    let forgotten = plant == Plant::AbsentForgotten && old.map_or(false, |leaf| leaf.flags & (AT_MOD_RS | AT_BL | BOTH) == 0);
+    let [mod_rs, bl, mod_bl] = alternate_paths(slot, frame);
     let (at_mod_rs, at_bl, at_mod_bl) = match forgotten {
         true => (None, None, None),
         false => (file_meta(cx, root, mod_rs)?, file_meta(cx, root, bl)?, file_meta(cx, root, mod_bl)?),
@@ -1230,22 +1291,20 @@ pub(crate) fn cargo_target_tagged(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame)
 
 pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame) -> Result<Option<Listing<'f>>, CliError> {
     let arena = frame.arena();
-    let mut names: FrameTexts<'f> = FrameTexts::new();
-    let mut kinds: Vec<bool, &Frame> = Vec::new_in(frame);
-    if let Some(tree) = crate::source_tree::active_source_tree()
-        && let crate::source_tree::Lookup::Hit(entries_opt) = tree.list_dir(dir)
-    {
-        let Some(entries) = entries_opt else {
-            return Ok(None);
-        };
-        let last = dir.rsplit('/').next().unwrap_or(dir);
-        for (name, is_dir) in entries {
-            if wanted(last, &name, is_dir, false) {
-                names.push(&arena, &name);
-                kinds.push(is_dir);
+    let mut listing = Listing::new(&arena);
+    if let Some(tree) = crate::source_tree::active_source_tree() {
+        if let crate::source_tree::Lookup::Hit(entries_opt) = tree.list_dir(dir) {
+            let Some(entries) = entries_opt else {
+                return Ok(None);
+            };
+            let last = dir.rsplit('/').next().unwrap_or(dir);
+            for (name, is_dir) in entries {
+                if wanted(last, &name, is_dir, false) {
+                    listing.try_push(&arena, &name, is_dir)?;
+                }
             }
+            return Ok(Some(listing));
         }
-        return Ok(Some(Listing { names, dirs: kinds }));
     }
     // The checkout's root is the `Dir` itself: always there (the command opened it).
     let listed = match dir.is_empty() {
@@ -1266,11 +1325,10 @@ pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame)
             bstd::fs::EntryKind::Other | bstd::fs::EntryKind::Gone => continue,
         };
         if wanted(last, first, is_dir, target_tagged) {
-            names.push(&arena, first);
-            kinds.push(is_dir);
+            listing.try_push(&arena, first, is_dir)?;
         }
     }
-    Ok(Some(Listing { names, dirs: kinds }))
+    Ok(Some(listing))
 }
 
 /// Whether `name`, in the checkout's root, is blaze's, git's or cargo's folder (`target` only
@@ -1312,14 +1370,31 @@ pub(crate) fn wanted(last: &str, name: &str, is_dir: bool, target_tagged: bool) 
 
 /// A directory's entries as the layout is handed them, in name order.
 pub struct Listing<'f> {
-    pub names: FrameTexts<'f>,
+    names: CapTexts<'f>,
     /// Whether entry `i` is a directory.
-    pub dirs: Vec<bool, &'f Frame>,
+    dirs: crate::guarded::Scratch<'f, bool>,
 }
 
-impl Listing<'_> {
+impl<'f> Listing<'f> {
+    pub(crate) fn new(arena: &Arena<'f>) -> Self {
+        Self { names: CapTexts::new(), dirs: with alloc = arena.alloc() { crate::guarded::Scratch::new() } }
+    }
+
+    pub(crate) fn try_push(&mut self, arena: &Arena<'f>, name: &str, is_dir: bool) -> Result<(), CliError> {
+        with alloc = arena.alloc() {
+            self.dirs.try_reserve(1).map_err(|_| CliError::Text { what: "cannot reserve directory entry flags" })?;
+            self.names.try_push(arena, name).map_err(|_| CliError::Text { what: "cannot store directory entry names in the 32-bit text slab" })?;
+            self.dirs.push(is_dir);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
-        self.dirs.iter().enumerate().map(|(i, is_dir)| (self.names.text(i), *is_dir))
+        self.names.iter().zip(self.dirs.iter().copied())
     }
 }
 
@@ -1339,12 +1414,9 @@ pub(crate) fn dir_stamp(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, pl
         // The checkout's root: its stamp is not asked (a listing of it is listed again).
         return Ok(Some(None));
     }
-    let meta = if let Some(tree) = crate::source_tree::active_source_tree()
-        && let crate::source_tree::Lookup::Hit(hit) = tree.stat(dir)
-    {
-        hit
-    } else {
-        root.stat(cx, &Path::new(dir)?)?
+    let meta = match crate::source_tree::active_source_tree().map(|tree| tree.stat(dir)) {
+        Some(crate::source_tree::Lookup::Hit(hit)) => hit,
+        Some(crate::source_tree::Lookup::Miss) | None => root.stat(cx, &Path::new(dir)?)?,
     };
     Ok(match meta {
         Some(meta) if meta.dir => Some(match plant {
@@ -1353,7 +1425,7 @@ pub(crate) fn dir_stamp(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, pl
                 stamps.stamp(dir, &meta).filter(|it| it.settled(stamps.swept_at_ns(), stamps.granularity_ns()))
             }
         }),
-        _ => None,
+        None | Some(_) => None,
     })
 }
 
@@ -1395,10 +1467,10 @@ fn home_listing_now(
     let Some(home) = home else { return Ok((ABSENT, None, ContentId([0; 32]))) };
     // The virtual checkout cannot answer questions about the user's module store.
     let _checkout = crate::source_tree::ActiveSourceTreeGuard::enter(None);
-    Ok(match dir_stamp(cx, home, stamps, plant, dir)? {
-        None => (ABSENT, None, ContentId([0; 32])),
-        Some(Some(stamp)) if old.is_some_and(|old| old.stamp == Some(stamp) && !old.absent()) => (0, Some(stamp), old.expect("matched above").id),
-        Some(stamp) => {
+    Ok(match (dir_stamp(cx, home, stamps, plant, dir)?, old) {
+        (None, _) => (ABSENT, None, ContentId([0; 32])),
+        (Some(Some(stamp)), Some(old)) if old.stamp == Some(stamp) && !old.absent() => (0, Some(stamp), old.id),
+        (Some(stamp), _) => {
             let entries = list_dir(cx, home, dir, frame)?;
             let (flags, id) = listing_id(entries.as_ref().map(Listing::entries));
             (flags, stamp.filter(|_| flags & ABSENT == 0), id)
@@ -1511,8 +1583,8 @@ pub struct LookCounts {
 /// module slot: 0 = `x.rs`, 1 = `x/mod.rs`, 2 = `x.bl`, 3 = `x/mod.bl`), [`NO_LOOK`] where none
 /// was asked.
 struct Looked<'f> {
-    at: Vec<[u32; 4], &'f Frame>,
-    looks: Vec<bstd::fs::Look, &'f Frame>,
+    at: GuardedVec<'f, [u32; 4]>,
+    looks: GuardedVec<'f, bstd::fs::Look>,
     counts: LookCounts,
 }
 
@@ -1530,6 +1602,7 @@ const PAR_SWEEP_FRAME: usize = 4 << 20;
 enum ShardFactsError {
     Task(bstd::task::TaskError),
     Facts(bstd::fs::FactsError),
+    PathIndex,
 }
 
 impl From<bstd::task::TaskError> for ShardFactsError {
@@ -1544,7 +1617,8 @@ fn parent_dir(path: &str) -> &str {
 
 impl<'f> Looked<'f> {
     fn none(frame: &'f Frame) -> Looked<'f> {
-        Looked { at: Vec::new_in(frame), looks: Vec::new_in(frame), counts: LookCounts::default() }
+        let alloc = frame.arena().alloc();
+        Looked { at: GuardedVec::new_in(alloc), looks: GuardedVec::new_in(alloc), counts: LookCounts::default() }
     }
 
     /// Every path of the rows to be looked at (`asked(i)`), sorted and each once, in batches
@@ -1560,9 +1634,10 @@ impl<'f> Looked<'f> {
         frame: &'f Frame,
     ) -> Result<Looked<'f>, CliError> {
         let cx = cx.span("sweep: the rows' paths looked at in one batch a folder (bstd facts_of)");
-        let mut at = Vec::with_capacity_in(last.len(), frame);
+        let alloc = frame.arena().alloc();
+        let mut at = GuardedVec::with_capacity_in(last.len(), alloc);
         // (path, row, which): 0 = slot (`x.rs`), 1 = `x/mod.rs`, 2 = `x.bl`, 3 = `x/mod.bl`.
-        let mut wanted: Vec<(&str, u32, u8), &Frame> = Vec::new_in(frame);
+        let mut wanted: GuardedVec<'_, (&str, u32, u8)> = GuardedVec::new_in(alloc);
         for i in 0..last.len() {
             at.push([NO_LOOK; 4]);
             if !asked(i) {
@@ -1575,14 +1650,9 @@ impl<'f> Looked<'f> {
                 LeafKind::Slot if split_above(path).is_none() => {
                     wanted.push((path, row, 0));
                     if old.flags & MODULE != 0 {
-                        let mod_rs = mod_rs_of(path, frame).into_bump_slice();
-                        let mod_rs = core::str::from_utf8(mod_rs).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
+                        let [mod_rs, bl, mod_bl] = alternate_paths(path, frame);
                         wanted.push((mod_rs, row, 1));
-                        let bl = bl_of(path, frame).into_bump_slice();
-                        let bl = core::str::from_utf8(bl).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
                         wanted.push((bl, row, 2));
-                        let mod_bl = mod_bl_of(path, frame).into_bump_slice();
-                        let mod_bl = core::str::from_utf8(mod_bl).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
                         wanted.push((mod_bl, row, 3));
                     }
                 }
@@ -1604,43 +1674,48 @@ impl<'f> Looked<'f> {
                 {
                     wanted.push((path, row, 0));
                 }
-                _ => {}
+                LeafKind::Slot | LeafKind::Manifest | LeafKind::Listing | LeafKind::HomeListing
+                | LeafKind::MacroFiles | LeafKind::MacroFile | LeafKind::MacroFolder
+                | LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat
+                | LeafKind::ScriptGit | LeafKind::DepProbes => {}
             }
         }
         wanted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut paths: Vec<Path, &Frame> = Vec::new_in(frame);
+        let mut paths = GuardedVec::new_in(alloc);
         for (text, row, which) in wanted.iter() {
-            if paths.last().is_none_or(|last: &Path| last.as_str() != *text) {
+            if paths.last().map_or(true, |last: &Path| last.as_str() != *text) {
                 paths.push(Path::new(text)?);
             }
             let index = u32::try_from(paths.len() - 1).map_err(|_| CliError::Text { what: "sweep.rs looks: past 2^32 paths" })?;
-            at[*row as usize][usize::from(*which)] = index;
+            if index == NO_LOOK {
+                return Err(CliError::Text { what: "sweep path index collides with the missing look marker" });
+            }
+            *at.get_mut(idx(*row)).and_then(|slots| slots.get_mut(usize::from(*which)))
+                .ok_or(CliError::Text { what: "invalid sweep row or path variant" })? = index;
         }
         let mut counts = LookCounts { asked: u32::try_from(paths.len()).unwrap_or(u32::MAX), ..LookCounts::default() };
-        if let Some(workers) = workers
-            && workers.get() > 1
-            && paths.len() >= PAR_SWEEP_MIN_PATHS
-            && !cx.is_simulated()
-        {
+        if let Some(workers) = workers.filter(|workers| {
+            workers.get() > 1 && paths.len() >= PAR_SWEEP_MIN_PATHS && !cx.is_simulated()
+        }) {
             // Shard by parent directory so every directory's entries stay together for dcache
             // locality and bulk stat batching while independent directories stat concurrently.
-            let mut dir_order: Vec<u32, &Frame> = Vec::with_capacity_in(paths.len(), frame);
+            let mut dir_order = GuardedVec::with_capacity_in(paths.len(), alloc);
             for idx in 0..paths.len() {
                 dir_order.push(u32::try_from(idx).map_err(|_| CliError::Text { what: "sweep.rs looks: past 2^32 paths" })?);
             }
-            dir_order.sort_unstable_by(|&a, &b| {
-                let (pa, pb) = (paths[a as usize].as_str(), paths[b as usize].as_str());
-                parent_dir(pa).as_bytes().cmp(parent_dir(pb).as_bytes()).then_with(|| a.cmp(&b))
-            });
-            let worker_count = usize::try_from(workers.get()).unwrap_or(1).max(1);
-            let target_shard = paths.len().div_ceil(worker_count.saturating_mul(2)).clamp(32, blaze_core::STAMP_MOST);
-            let mut bounds: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
+            let directory = |index: u32| paths.get(idx(index)).map(|path| parent_dir(path.as_str()));
+            dir_order.sort_unstable_by_key(|&idx| (directory(idx), idx));
+            let worker_count = usize::try_from(workers.get()).map_err(|_| CliError::Text { what: "sweep worker count exceeds address space" })?;
+            let shards = worker_count.saturating_mul(2);
+            let target_shard = (paths.len() / shards + usize::from(paths.len() % shards != 0))
+                .clamp(32, blaze_core::STAMP_MOST);
+            let mut bounds = GuardedVec::new_in(alloc);
             let mut shard_start = 0usize;
             let mut cursor = 0usize;
-            while cursor < dir_order.len() {
-                let dir = parent_dir(paths[dir_order[cursor] as usize].as_str());
+            while let Some(&idx) = dir_order.get(cursor) {
+                let dir = directory(idx).ok_or(CliError::Text { what: "invalid sweep directory index" })?;
                 let mut dir_end = cursor + 1;
-                while dir_end < dir_order.len() && parent_dir(paths[dir_order[dir_end] as usize].as_str()) == dir {
+                while dir_order.get(dir_end).and_then(|&i| directory(i)) == Some(dir) {
                     dir_end += 1;
                 }
                 let dir_len = dir_end - cursor;
@@ -1667,7 +1742,7 @@ impl<'f> Looked<'f> {
                 // Sort each shard's original indices ascending so each shard's `Path` slice is
                 // strictly byte-sorted and unique for `Dir::facts_of`.
                 for &(start, end) in bounds.iter() {
-                    dir_order[start..end].sort_unstable();
+                    dir_order.get_mut(start..end).ok_or(CliError::Text { what: "invalid sweep shard bounds" })?.sort_unstable();
                 }
                 struct DirShard<'a> {
                     indices: &'a [u32],
@@ -1675,14 +1750,18 @@ impl<'f> Looked<'f> {
                     listed: u32,
                     stamped: u32,
                 }
-                let mut flat_looks: Vec<Option<bstd::fs::Look>, &Frame> = Vec::with_capacity_in(paths.len(), frame);
+                let mut flat_looks = GuardedVec::with_capacity_in(paths.len(), alloc);
                 flat_looks.resize(paths.len(), None);
-                let mut shards: Vec<DirShard<'_>, &Frame> = Vec::with_capacity_in(bounds.len(), frame);
+                let mut shards = GuardedVec::with_capacity_in(bounds.len(), alloc);
                 let mut rest = flat_looks.as_mut_slice();
                 for &(start, end) in bounds.iter() {
-                    let (slot, tail) = rest.split_at_mut(end - start);
+                    let indices = dir_order.get(start..end).ok_or(CliError::Text { what: "invalid sweep shard bounds" })?;
+                    if indices.len() > rest.len() {
+                        return Err(CliError::Text { what: "sweep shard exceeds the look buffer" });
+                    }
+                    let (slot, tail) = rest.split_at_mut(indices.len());
                     rest = tail;
-                    shards.push(DirShard { indices: &dir_order[start..end], out: slot, listed: 0, stamped: 0 });
+                    shards.push(DirShard { indices, out: slot, listed: 0, stamped: 0 });
                 }
                 let paths_slice = paths.as_slice();
                 let grain = crate::par_split::balanced_grain(shards.len(), workers, 1);
@@ -1696,9 +1775,9 @@ impl<'f> Looked<'f> {
                     |wcx, _base, slice| {
                         let wframe = wcx.frame();
                         for shard in slice.iter_mut() {
-                            let mut batch: Vec<Path, &Frame> = Vec::with_capacity_in(shard.indices.len(), wframe);
+                            let mut batch = GuardedVec::with_capacity_in(shard.indices.len(), wframe.arena().alloc());
                             for &orig in shard.indices.iter() {
-                                batch.push(paths_slice[orig as usize].clone());
+                                batch.push(paths_slice.get(idx(orig)).ok_or(ShardFactsError::PathIndex)?.clone());
                             }
                             let facts = root.facts_of(wcx, &batch, wframe).map_err(ShardFactsError::Facts)?;
                             shard.listed = facts.listed();
@@ -1714,6 +1793,7 @@ impl<'f> Looked<'f> {
                     Ok(()) => {}
                     Err(ShardFactsError::Task(error)) => return Err(CliError::Pool(error)),
                     Err(ShardFactsError::Facts(error)) => return Err(facts_error(error)),
+                    Err(ShardFactsError::PathIndex) => return Err(CliError::Text { what: "invalid sweep shard path index" }),
                 }
                 for shard in shards.iter() {
                     counts.batches = counts.batches.saturating_add(1);
@@ -1728,23 +1808,23 @@ impl<'f> Looked<'f> {
                     ino: 0,
                     dev: 0,
                 };
-                let mut looks: Vec<bstd::fs::Look, &'f Frame> = Vec::with_capacity_in(paths.len(), frame);
+                drop(shards);
+                let mut looks = GuardedVec::with_capacity_in(paths.len(), alloc);
                 looks.resize(paths.len(), gone);
                 for (&orig, slot) in dir_order.iter().zip(flat_looks.iter()) {
-                    if let Some(look) = *slot {
-                        looks[orig as usize] = look;
-                    }
+                    *looks.get_mut(idx(orig)).ok_or(CliError::Text { what: "invalid sweep look index" })? =
+                        (*slot).ok_or(CliError::Text { what: "sweep shard omitted a look" })?;
                 }
                 return Ok(Looked { at, looks, counts });
             }
         }
-        let mut looks = Vec::with_capacity_in(paths.len(), frame);
+        let mut looks = GuardedVec::with_capacity_in(paths.len(), alloc);
         for batch in paths.chunks(blaze_core::STAMP_MOST) {
             let facts = root.facts_of(&cx, batch, frame).map_err(facts_error)?;
             counts.batches = counts.batches.saturating_add(1);
             counts.listed = counts.listed.saturating_add(facts.listed());
             counts.stamped = counts.stamped.saturating_add(facts.stamped());
-            looks.extend(facts.iter());
+            looks.extend_from_iter(facts.iter());
         }
         Ok(Looked { at, looks, counts })
     }
@@ -1752,7 +1832,7 @@ impl<'f> Looked<'f> {
     /// Row `i`'s look of its path (`which` 0) or of a module slot's `x/mod.rs` (1).
     fn look(&self, i: usize, which: usize) -> Option<&bstd::fs::Look> {
         let index = *self.at.get(i)?.get(which)?;
-        (index != NO_LOOK).then(|| self.looks.get(index as usize)).flatten()
+        (index != NO_LOOK).then(|| self.looks.get(idx(index))).flatten()
     }
 
     /// Settled [`Stamp`] extracted directly from row `i`'s batched `Look` (zero extra stat
@@ -1763,7 +1843,8 @@ impl<'f> Looked<'f> {
         let dir = match look.kind {
             bstd::fs::EntryKind::File => false,
             bstd::fs::EntryKind::Dir => true,
-            _ => return None,
+            bstd::fs::EntryKind::Link | bstd::fs::EntryKind::Other
+            | bstd::fs::EntryKind::Gone | bstd::fs::EntryKind::Unknown => return None,
         };
         if look.ino == 0 {
             return None;
@@ -1781,7 +1862,7 @@ impl<'f> Looked<'f> {
     /// Row `old`'s (at `i`) state as the table has it, when its looks prove it stands; `None`:
     /// the loop's own path decides it.
     fn proves<W: Walk>(&self, stamps: &impl Stamps, i: usize, old: &Leaf) -> Option<(u8, Option<Stamp>, ContentId)> {
-        let gone = |which: usize| self.look(i, which).is_some_and(|look| look.kind == bstd::fs::EntryKind::Gone);
+        let gone = |which: usize| self.look(i, which).map_or(false, |look| look.kind == bstd::fs::EntryKind::Gone);
         let proved = |which: usize, dir: bool| match (old.stamp, self.look(i, which)) {
             (Some(stamp), Some(look)) => match W::PLANT {
                 LookPlant::None => stamps.look_proves(stamp, look, dir),
@@ -1794,7 +1875,7 @@ impl<'f> Looked<'f> {
                 #[cfg(test)]
                 LookPlant::DevIgnored => stamps.look_proves(stamp, &bstd::fs::Look { dev: stamp.dev, ..*look }, dir),
             },
-            _ => false,
+            (None, _) | (Some(_), None) => false,
         };
         let module = old.flags & MODULE != 0;
         let stands = match old.kind {
@@ -1837,7 +1918,8 @@ impl<'f> Looked<'f> {
             {
                 proved(0, false) || proved(0, true)
             }
-            _ => false,
+            LeafKind::HomeListing | LeafKind::MacroFiles | LeafKind::ScriptFile | LeafKind::ScriptListing
+            | LeafKind::ScriptStat | LeafKind::ScriptGit | LeafKind::DepProbes => false,
         };
         stands.then_some((old.flags, old.stamp, old.id))
     }
@@ -1865,7 +1947,7 @@ pub struct Followed<'f> {
     /// Today's rows, one per row of the table, in its order.
     pub now: Rows<'f>,
     /// Each row's state in the table: what changed is what differs.
-    pub was: Vec<(u8, ContentId), &'f Frame>,
+    pub was: GuardedVec<'f, (u8, ContentId)>,
     /// A manifest or a listing moved: the layout is read again.
     pub layout_moved: bool,
     /// What the batched looks did ([`Walk`]); all zero under the serial control.
@@ -1875,7 +1957,7 @@ pub struct Followed<'f> {
 impl Followed<'_> {
     /// Row `i` changed since the table.
     pub fn changed(&self, i: usize) -> bool {
-        self.now.rows[i].state() != self.was[i]
+        self.now.rows.get(i).zip(self.was.get(i)).map_or(true, |(row, old)| row.state() != *old)
     }
 }
 
@@ -1981,7 +2063,7 @@ impl<S: Stamps> Follow<S> {
         let cx = cx.span("sweep: stat each path the last answer read, and read only what its stamp does not prove");
         let mut statted = 0u32;
         let mut now = Rows::new_in(frame);
-        let mut was = Vec::with_capacity_in(last.len(), frame);
+        let mut was = GuardedVec::with_capacity_in(last.len(), frame.arena().alloc());
         let mut bytes = Bytes::new_in(frame, "a file the last answer read");
         let mut layout_moved = false;
         let erased = blaze_own::Erased::new(frame);
@@ -1997,15 +2079,15 @@ impl<S: Stamps> Follow<S> {
         };
         // The `MacroFiles` rows, decided after the loop: their files' and folders' rows come
         // after them in the table's (kind, path) order.
-        let mut crates: Vec<usize, &Frame> = Vec::new_in(frame);
-        if marked.is_some_and(|marks| marks.len() != last.len()) {
+        let mut crates = GuardedVec::new_in(frame.arena().alloc());
+        if marked.map_or(false, |marks| marks.len() != last.len()) {
             return Err(CliError::Text { what: "sweep journal marks do not match the leaf table length" });
         }
-        let unmarked = |i: usize| marked.is_some_and(|marks| !marks[i]);
+        let unmarked = |i: usize| marked.and_then(|marks| marks.get(i)) == Some(&false);
         let active_source_tree = crate::source_tree::active_source_tree();
         let snapshot = active_source_tree.as_deref().filter(|tree| !tree.has_disk_backing());
         let initial_root = snapshot.map(crate::source_tree::SourceTree::workspace_lthash);
-        let same_tree = self.plant == Plant::None && initial_root.as_ref().is_some_and(|root| last.matches_root(root));
+        let same_tree = self.plant == Plant::None && initial_root.as_ref().map_or(false, |root| last.matches_root(root));
         let from_virtual = last.has_snapshot();
         // A clean journal needs no per-row look index. On a virtual checkout
         // batch only native script paths, never the PACK-backed sources.
@@ -2050,21 +2132,19 @@ impl<S: Stamps> Follow<S> {
             if old.kind != LeafKind::MacroFiles {
                 statted = statted.saturating_add(1);
             }
-            if let Some(tree) = snapshot
-                && self.plant == Plant::None
-                && let crate::source_tree::Lookup::Hit((flags, stamp, id)) =
-                    tree.follow_leaf(old.kind, old.flags, path, frame)
-            {
-                now.push(old.kind, flags, path, stamp, id);
-                was.push(old_state);
-                if old.kind != LeafKind::Slot
-                    && !old.kind.by_script()
-                    && !old.post_graph_macro()
-                    && now.rows.get(i).is_some_and(|r| r.state() != old_state)
-                {
-                    layout_moved = true;
+            if let Some(tree) = snapshot.filter(|_| self.plant == Plant::None) {
+                if let crate::source_tree::Lookup::Hit((flags, stamp, id)) = tree.follow_leaf(old.kind, old.flags, path, frame) {
+                    now.push(old.kind, flags, path, stamp, id);
+                    was.push(old_state);
+                    if old.kind != LeafKind::Slot
+                        && !old.kind.by_script()
+                        && !old.post_graph_macro()
+                        && now.rows.get(i).map_or(false, |r| r.state() != old_state)
+                    {
+                        layout_moved = true;
+                    }
+                    continue;
                 }
-                continue;
             }
             if let Some((flags, stamp, id)) = looked.proves::<W>(&self.stamps, i, &old) {
                 looked.counts.proved = looked.counts.proved.saturating_add(1);
@@ -2141,11 +2221,11 @@ impl<S: Stamps> Follow<S> {
                         (Some(checkout), _, _) => {
                             // The served tree's reads go around the effect layer (std paths,
                             // a git status's walk): timed by the two events, not by a wait.
-                            let asked = cx.span(match old.kind {
-                                LeafKind::ScriptGit => "sweep: a build script's git fact asked again of its served tree",
-                                LeafKind::ScriptListing => "sweep: a build script's listing asked again of its served tree",
-                                LeafKind::ScriptStat => "sweep: a build script's stat asked again of its served tree",
-                                _ => "sweep: a build script's file asked again of its served tree",
+                            let asked = cx.span(match kind {
+                                crate::engine_script_reads::ReadKind::Git => "sweep: a build script's git fact asked again of its served tree",
+                                crate::engine_script_reads::ReadKind::Listing => "sweep: a build script's listing asked again of its served tree",
+                                crate::engine_script_reads::ReadKind::Stat => "sweep: a build script's stat asked again of its served tree",
+                                crate::engine_script_reads::ReadKind::File => "sweep: a build script's file asked again of its served tree",
                             });
                             let before_stamp = match kind {
                                 crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing => {
@@ -2225,7 +2305,7 @@ impl<S: Stamps> Follow<S> {
             };
             now.push(old.kind, flags, path, stamp, id);
             was.push(old_state);
-            if old.kind != LeafKind::Slot && !old.kind.by_script() && !old.post_graph_macro() && now.rows.get(i).is_some_and(|r| r.state() != old_state) {
+            if old.kind != LeafKind::Slot && !old.kind.by_script() && !old.post_graph_macro() && now.rows.get(i).map_or(false, |r| r.state() != old_state) {
                 layout_moved = true;
             }
         }
@@ -2238,14 +2318,21 @@ impl<S: Stamps> Follow<S> {
         // The singleton check is linear. With multiple (possibly nested)
         // crates, index changed paths once instead of rescanning every row
         // for each crate. The table orders folders by path within their kind.
-        let mut changed = Vec::new_in(frame);
-        let mut folders = Vec::new_in(frame);
-        if crates.len() > 1 {
+        let macro_rows = if crates.len() > 1 {
+            now.rows.iter()
+                .filter(|leaf| matches!(leaf.kind, LeafKind::MacroFolder | LeafKind::MacroFile))
+                .count()
+        } else {
+            0
+        };
+        let mut changed = GuardedVec::with_capacity_in(macro_rows, frame.arena().alloc());
+        let mut folders = GuardedVec::with_capacity_in(macro_rows, frame.arena().alloc());
+        if macro_rows != 0 {
             for (i, leaf) in now.rows.iter().enumerate() {
                 if leaf.kind == LeafKind::MacroFolder {
                     folders.push(last.path(i));
                 }
-                if matches!(leaf.kind, LeafKind::MacroFolder | LeafKind::MacroFile) && leaf.state() != was[i] {
+                if matches!(leaf.kind, LeafKind::MacroFolder | LeafKind::MacroFile) && Some(&leaf.state()) != was.get(i) {
                     changed.push(last.path(i));
                 }
             }
@@ -2260,23 +2347,25 @@ impl<S: Stamps> Follow<S> {
                 // the directory itself and its first descendant.
                 let prefix = dir.bytes().chain(core::iter::once(b'/'));
                 let at = changed.partition_point(|path| path.bytes().lt(prefix.clone()));
-                let beneath = changed.get(at).is_some_and(|path| path.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/')));
+                let beneath = changed.get(at).map_or(false, |path| path.strip_prefix(dir).map_or(false, |tail| tail.starts_with('/')));
                 let moved = if dir.is_empty() { !changed.is_empty() } else { changed.binary_search(&dir).is_ok() || beneath };
                 folders.binary_search(&dir).is_ok() && !moved
             };
-            if !stands && let Some(row) = now.rows.get_mut(i) {
-                let post_graph = row.flags & POST_GRAPH_MACRO;
-                row.flags = post_graph;
-                row.id = ContentId([0; 32]);
-                if post_graph == 0 {
-                    layout_moved = true;
+            if !stands {
+                if let Some(row) = now.rows.get_mut(i) {
+                    let post_graph = row.flags & POST_GRAPH_MACRO;
+                    row.flags = post_graph;
+                    row.id = ContentId([0; 32]);
+                    if post_graph == 0 {
+                        layout_moved = true;
+                    }
                 }
             }
         }
-        if let (Some(tree), Some(root)) = (snapshot, initial_root)
-            && tree.workspace_lthash() != root
-        {
-            return Err(CliError::Text { what: "source tree changed during the sweep, retry the sweep" });
+        if let (Some(tree), Some(root)) = (snapshot, initial_root) {
+            if tree.workspace_lthash() != root {
+                return Err(CliError::Text { what: "source tree changed during the sweep, retry the sweep" });
+            }
         }
         Ok((Followed { now, was, layout_moved, looks: looked.counts }, statted))
     }
@@ -2286,12 +2375,11 @@ impl<S: Stamps> Follow<S> {
 const LEAVES_PREFIX: &str = "a pointer in ";
 const LEAVES_SUFFIX: &str = " (its leaf table)";
 const LEAVES_LEN: usize = LEAVES_PREFIX.len() + blaze_paths::checkout::AT.len() + LEAVES_SUFFIX.len();
-const LEAVES_BUF: &[u8; 64] = &{
+const LEAVES_BUF: &[u8; LEAVES_LEN] = &{
     let prefix = LEAVES_PREFIX.as_bytes();
     let at = blaze_paths::checkout::AT.as_bytes();
     let suffix = LEAVES_SUFFIX.as_bytes();
-    assert!(LEAVES_LEN <= 64);
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; LEAVES_LEN];
     let mut i = 0;
     while i < prefix.len() {
         buf[i] = prefix[i];
@@ -2308,10 +2396,6 @@ const LEAVES_BUF: &[u8; 64] = &{
         k += 1;
     }
     buf
-};
-const LEAVES: &str = match core::str::from_utf8(LEAVES_BUF.split_at(LEAVES_LEN).0) {
-    Ok(s) => s,
-    Err(_) => panic!("LEAVES is UTF-8"),
 };
 /// What the last answer read, as rows read in place:
 ///
@@ -2346,17 +2430,18 @@ const ROW: usize = 4 + Stamp::BYTES + 32;
 pub struct Leaves<'f> {
     bytes: &'f [u8],
     rows: u32,
-    names: usize,
+    names: &'f str,
     ends: usize,
     row_at: usize,
 }
 
-fn word(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    let [a, b, c, d, ..] = *bytes.get(at..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 impl<'f> Leaves<'f> {
-    pub const EMPTY: Leaves<'static> = Leaves { bytes: &[], rows: 0, names: 0, ends: 0, row_at: 0 };
+    pub const EMPTY: Leaves<'static> = Leaves { bytes: &[], rows: 0, names: "", ends: 0, row_at: 0 };
 
     /// The table in `bytes`, the pointer file's (seal.rs): none when there are none, empty with
     /// an [`Older`] when they are another form's.
@@ -2364,7 +2449,8 @@ impl<'f> Leaves<'f> {
         if bytes.is_empty() {
             return Ok((Leaves::EMPTY, None));
         }
-        if let Err(older) = home::current(LEAVES, bytes, LEAVES_MAGIC) {
+        let label = core::str::from_utf8(LEAVES_BUF).map_err(|_| CliError::Text { what: "invalid UTF-8 in the leaf table label" })?;
+        if let Err(older) = home::current(label, bytes, LEAVES_MAGIC) {
             return Ok((Leaves::EMPTY, Some(older)));
         }
         Leaves::parse(bytes).map(|leaves| (leaves, None))
@@ -2376,19 +2462,21 @@ impl<'f> Leaves<'f> {
         if bytes.len() < HEADER {
             return Err(refuse(bytes.len(), WireWhy::Short));
         }
-        let (rows, name_bytes) = (word(bytes, 4), word(bytes, 8) as usize);
+        let read = |at| word(bytes, at).ok_or_else(|| refuse(at, WireWhy::Short));
+        let (rows, name_bytes) = (read(4)?, idx(read(8)?));
+        let count = idx(rows);
         let names = HEADER;
         // Bound both columns before multiplying or adding untrusted counts,
         // including on 32-bit readers.
-        if name_bytes > bytes.len() - names || rows as usize > (bytes.len() - names - name_bytes) / (4 + ROW) {
+        if name_bytes > bytes.len() - names || count > (bytes.len() - names - name_bytes) / (4 + ROW) {
             return Err(refuse(bytes.len(), WireWhy::Short));
         }
         let ends = names + name_bytes;
-        let row_at = ends + 4 * rows as usize;
-        let end = row_at + ROW * rows as usize;
+        let row_at = ends + 4 * count;
+        let end = row_at + ROW * count;
         // A missing or torn optional proof is a full follow. The rows
         // themselves must still be present and well formed.
-        let trailer = match word(bytes, 12) {
+        let trailer = match read(12)? {
             0 => 0,
             1 | 2 => SNAPSHOT_BYTES,
             bad => return Err(refuse(12, WireWhy::Count(bad))),
@@ -2396,20 +2484,25 @@ impl<'f> Leaves<'f> {
         if bytes.len() - end > trailer {
             return Err(refuse(end, WireWhy::Trailing));
         }
-        let leaves = Leaves { bytes, rows, names, ends, row_at };
+        let text = core::str::from_utf8(bytes.get(names..ends).ok_or_else(|| refuse(names, WireWhy::Short))?)
+            .map_err(|error| refuse(names + error.valid_up_to(), WireWhy::Utf8))?;
+        let leaves = Leaves { bytes, rows, names: text, ends, row_at };
         let mut start = 0;
-        for k in 0..rows as usize {
-            let end = word(bytes, ends + 4 * k) as usize;
+        let mut previous = None;
+        for k in 0..count {
+            let raw_end = read(ends + 4 * k)?;
+            let end = idx(raw_end);
             if end < start || end > name_bytes {
-                return Err(refuse(ends + 4 * k, WireWhy::Count(end as u32)));
+                return Err(refuse(ends + 4 * k, WireWhy::Count(raw_end)));
             }
-            if core::str::from_utf8(&bytes[names + start..names + end]).is_err() {
-                return Err(refuse(names + start, WireWhy::Utf8));
-            }
+            let path = text.get(start..end).ok_or_else(|| refuse(names + start, WireWhy::Utf8))?;
             start = end;
             let at = row_at + ROW * k;
-            if bytes[at] > LeafKind::DepProbes as u8 {
-                return Err(refuse(at, WireWhy::Tag(bytes[at])));
+            let Some(&[tag, flags, pad0, pad1, ..]) = bytes.get(at..) else {
+                return Err(refuse(at, WireWhy::Short));
+            };
+            if tag > LeafKind::DepProbes.tag() {
+                return Err(refuse(at, WireWhy::Tag(tag)));
             }
             // All eight bits are in use across the table, but never on one
             // kind. In particular a slot must not masquerade as a script read.
@@ -2421,15 +2514,16 @@ impl<'f> Leaves<'f> {
                 LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => DIRECT_PATH,
                 LeafKind::DepProbes => POST_GRAPH_MACRO,
             };
-            if bytes[at + 1] & !allowed != 0 {
-                return Err(refuse(at + 1, WireWhy::Tag(bytes[at + 1])));
+            if flags & !allowed != 0 {
+                return Err(refuse(at + 1, WireWhy::Tag(flags)));
             }
-            if bytes[at + 2..at + 4] != [0, 0] {
+            if [pad0, pad1] != [0, 0] {
                 return Err(refuse(at + 2, WireWhy::Pad));
             }
-            if k > 0 && (bytes[at - ROW], leaves.path_bytes(k - 1)) >= (bytes[at], leaves.path_bytes(k)) {
+            if previous.map_or(false, |key| key >= (tag, path)) {
                 return Err(refuse(at, WireWhy::Unsorted));
             }
+            previous = Some((tag, path));
         }
         if start != name_bytes {
             return Err(refuse(names + start, WireWhy::Trailing));
@@ -2438,11 +2532,11 @@ impl<'f> Leaves<'f> {
     }
 
     pub fn len(&self) -> usize {
-        self.rows as usize
+        idx(self.rows)
     }
 
     pub(crate) fn has_snapshot(&self) -> bool {
-        !self.bytes.is_empty() && word(self.bytes, 12) != 0
+        matches!(word(self.bytes, 12), Some(1 | 2))
     }
 
     pub(crate) fn matches_tree(&self, tree: &crate::source_tree::SourceTree) -> bool {
@@ -2450,26 +2544,29 @@ impl<'f> Leaves<'f> {
     }
 
     fn matches_root(&self, root: &crate::source_tree::LtHash) -> bool {
-        !self.bytes.is_empty() && word(self.bytes, 12) == 1
-            && self.bytes[self.row_at + self.len() * ROW..] == root.checksum()
-    }
-
-    fn path_bytes(&self, k: usize) -> &'f [u8] {
-        let start = match k {
-            0 => 0,
-            k => word(self.bytes, self.ends + 4 * (k - 1)) as usize,
-        };
-        &self.bytes[self.names + start..self.names + word(self.bytes, self.ends + 4 * k) as usize]
+        word(self.bytes, 12) == Some(1)
+            && self.bytes.get(self.row_at + self.len() * ROW..) == Some(root.checksum().as_slice())
     }
 
     /// Row `k`'s path: checked UTF-8 by [`Leaves::parse`].
     pub fn path(&self, k: usize) -> &'f str {
-        core::str::from_utf8(self.path_bytes(k)).expect("checked when the table was parsed")
+        if k >= self.len() {
+            return "";
+        }
+        let end = |i| word(self.bytes, self.ends + 4 * i).map(idx);
+        let start = k.checked_sub(1).and_then(end).unwrap_or(0);
+        end(k).and_then(|stop| self.names.get(start..stop)).unwrap_or_default()
     }
 
     /// Row `k`, its `path` the row's own index.
     pub fn row(&self, k: usize) -> Leaf {
-        let row = &self.bytes[self.row_at + ROW * k..][..ROW];
+        let path = u32::try_from(k).unwrap_or(u32::MAX);
+        let absent = Leaf { kind: LeafKind::Slot, flags: ABSENT, path, stamp: None, id: ContentId([0; 32]) };
+        if k >= self.len() {
+            return absent;
+        }
+        let at = self.row_at + ROW * k;
+        let Some(row) = self.bytes.get(at..at + ROW) else { return absent };
         let kind = match row[0] {
             0 => LeafKind::Slot,
             1 => LeafKind::Manifest,
@@ -2484,30 +2581,28 @@ impl<'f> Leaves<'f> {
             10 => LeafKind::ScriptGit,
             _ => LeafKind::DepProbes,
         };
-        let stamp = Stamp::get(&row[4..4 + Stamp::BYTES]);
+        let stamp = Stamp::get(&row[4..4 + Stamp::BYTES]).filter(|stamp| stamp.ino != 0);
         let mut id = [0; 32];
         id.copy_from_slice(&row[4 + Stamp::BYTES..]);
-        Leaf { kind, flags: row[1], path: k as u32, stamp: (stamp.ino != 0).then_some(stamp), id: ContentId(id) }
+        Leaf { kind, flags: row[1], path, stamp, id: ContentId(id) }
     }
 
     /// The table of `rows`: sorted by (kind, path), one row a path of a kind (the last pushed).
     pub fn bytes_in<'g>(rows: &Rows<'_>, frame: &'g Frame) -> Result<Vec<u8, &'g Frame>, CliError> {
         let too_big = |_| CliError::Text { what: "a leaf table past 4 GiB" };
-        let count = u32::try_from(rows.rows.len()).map_err(too_big)?;
-        let mut order: Vec<u32, &Frame> = Vec::with_capacity_in(rows.rows.len(), frame);
-        order.extend((0..count).rev());
+        u32::try_from(rows.rows.len()).map_err(too_big)?;
+        let mut order = GuardedVec::with_capacity_in(rows.rows.len(), frame.arena().alloc());
+        order.extend_from_iter(rows.rows.iter().rev());
         // Stable, from the last pushed: the dedup below keeps a path's newest row.
         order.sort_by(|a, b| {
-            let (a, b) = (&rows.rows[*a as usize], &rows.rows[*b as usize]);
             (a.kind, rows.path(a)).cmp(&(b.kind, rows.path(b)))
         });
         order.dedup_by(|a, b| {
-            let (a, b) = (&rows.rows[*a as usize], &rows.rows[*b as usize]);
             (a.kind, rows.path(a)) == (b.kind, rows.path(b))
         });
-        let name_bytes = order.iter().try_fold(0usize, |size, &index| {
-            size.checked_add(rows.path(&rows.rows[index as usize]).len())
-        }).ok_or(CliError::Text { what: "leaf name column size overflow" })?;
+        let name_bytes = order.iter().try_fold(0usize, |size, leaf| {
+            size.checked_add(rows.path(leaf).len())
+        }).ok_or_else(|| CliError::Text { what: "leaf name column size overflow" })?;
         let name_count = u32::try_from(name_bytes).map_err(too_big)?;
         // Rows may come from another answer or precede an overlay edit. Certify
         // each covered observation at seal time, including absent alternatives.
@@ -2515,8 +2610,7 @@ impl<'f> Leaves<'f> {
         let snapshot = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
         let marker = snapshot.as_ref().and_then(|tree| {
             let root = tree.workspace_lthash();
-            for &index in order.iter() {
-                let leaf = &rows.rows[index as usize];
+            for &leaf in order.iter() {
                 let path = rows.path(leaf);
                 if !leaf.kind.in_snapshot(path) {
                     continue;
@@ -2535,23 +2629,23 @@ impl<'f> Leaves<'f> {
         let size = order.len().checked_mul(4 + ROW)
             .and_then(|n| n.checked_add(HEADER + trailer))
             .and_then(|n| n.checked_add(name_bytes))
-            .ok_or(CliError::Text { what: "leaf table size overflow" })?;
+            .ok_or_else(|| CliError::Text { what: "leaf table size overflow" })?;
         let mut bytes = Vec::with_capacity_in(size, frame);
         bytes.extend_from_slice(LEAVES_MAGIC);
         bytes.extend_from_slice(&u32::try_from(order.len()).map_err(too_big)?.to_le_bytes());
         bytes.extend_from_slice(&name_count.to_le_bytes());
         bytes.extend_from_slice(&tag.to_le_bytes());
         for r in order.iter() {
-            bytes.extend_from_slice(rows.path(&rows.rows[*r as usize]).as_bytes());
+            bytes.extend_from_slice(rows.path(r).as_bytes());
         }
         let mut end = 0u32;
         for r in order.iter() {
-            end += rows.path(&rows.rows[*r as usize]).len() as u32;
+            end = end.checked_add(u32::try_from(rows.path(r).len()).map_err(too_big)?)
+                .ok_or(CliError::Text { what: "leaf name offset overflow" })?;
             bytes.extend_from_slice(&end.to_le_bytes());
         }
-        for r in order.iter() {
-            let leaf = rows.rows[*r as usize];
-            bytes.extend_from_slice(&[leaf.kind as u8, leaf.flags, 0, 0]);
+        for &leaf in order.iter() {
+            bytes.extend_from_slice(&[leaf.kind.tag(), leaf.flags, 0, 0]);
             leaf.stamp.unwrap_or(Stamp { len: 0, mtime_ns: 0, ctime_ns: 0, ino: 0, dev: 0 }).put(&mut bytes);
             bytes.extend_from_slice(&leaf.id.0);
         }
@@ -2607,15 +2701,38 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{
+        ABSENT, AT_MOD_RS, BOTH, BOTH_DOMAIN, Bytes, CapTexts, CliError, ContentId, DIRECT_PATH,
+        Dir, FILE_DOMAIN, Follow, FromMeta, FsKind, LEAVES_MAGIC, LeafKind, Leaves, MODULE, Meta,
+        Path, Plant, ReadWrite, Rows, SNAPSHOT_BYTES, Stamp, Stamps, TARGET_TAG, Unread, WireError,
+        idx, list_dir, listing_id, opened, probe_slot, read_c_probe_reply_with, read_checkout_file,
+        read_home_listing, read_listing, read_manifest, split_above, stat_checkout_entry, units_source,
+    };
 
     const TICK: u64 = 1_000;
+
+    #[test]
+    fn dense_text_runs_keep_empty_and_multibyte_entries() {
+        let io = Io::simulated(SimWorld::new(8, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
+        let arena = cx.frame().arena();
+        let mut texts = CapTexts::new();
+        assert_eq!(texts.len(), 0);
+        let runs = ["", "café", "", "日", ""];
+        for (i, run) in runs.iter().enumerate() {
+            assert_eq!(idx(texts.try_push(&arena, run).expect("text")), i);
+        }
+        assert_eq!(texts.ends.as_slice(), &[0, 5, 5, 8, 8]);
+        assert_eq!(texts.bytes.as_slice(), "café日".as_bytes());
+        assert!(texts.iter().eq(runs));
+        assert_eq!(texts.get(runs.len()), None);
+    }
 
     #[test]
     fn only_a_matching_snapshot_skips_every_source_probe() {
         use crate::source_tree::{ActiveSourceTreeGuard, SourceTree};
         use blaze_git::ObjectKind;
-        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
+        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store_planted};
         use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into};
         let io = Io::simulated(SimWorld::new(8, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
@@ -2636,10 +2753,10 @@ mod tests {
         let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
         with alloc = alloc { encode_commit_into(oid, &[], author, author, "demo", &mut scratch); }
         let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
-        let mut pack = blaze_own::Vec::new_in(alloc);
-        write_pack_from_store(&store, &[sha, oid, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
+        let mut pack = with alloc = alloc { crate::guarded::Scratch::new() };
+        write_pack_from_store_planted(&store, &[sha, oid, blob], PackWriteOpts::FAST, alloc, &mut pack, blaze_own::planted::NoPlant).expect("pack");
         let imported = SourceTree::open_or_import_remote_pack(sha, pack.as_slice(), heap).expect("import");
-        let record = imported.encode_verified();
+        let record = imported.encode_verified().expect("encode verified tree");
         let tree = std::sync::Arc::new(SourceTree::open_verified(sha, &record, heap).expect("verify"));
         let guard = ActiveSourceTreeGuard::enter(Some(tree.clone()));
         let mut rows = Rows::new_in(frame);
@@ -2650,7 +2767,11 @@ mod tests {
         let journal = crate::journal_sweep::Taken::direct_sweep(&clock, frame);
         let marked = journal.marked(&last, frame).expect("marks");
         assert_eq!(marked.as_slice(), &[false, false]);
-        assert!(matches!(follow.follow_marked(&cx, &root, None, &last, Some(&[false]), frame), Err(CliError::Text { .. })));
+        let Err(error) = follow.follow_marked(&cx, &root, None, &last, Some(&[false]), frame) else {
+            panic!("accepted invalid marks");
+        };
+        assert!(matches!(&error, CliError::Text { .. }));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let before = tree.stats_snapshot();
         let (warm, count) = follow.follow_marked(&cx, &root, None, &last, None, frame).expect("warm");
         assert_eq!((count, warm.looks.asked), (0, 0));
@@ -2665,7 +2786,11 @@ mod tests {
         }
         assert!(tree.stats_snapshot().stat_calls_avoided > before.stat_calls_avoided);
         tree.apply_workspace_edit(path, b"fn main(){ }", None).expect("edit");
-        assert!(matches!(follow.follow_marked(&cx, &root, None, &last, Some(marked.as_slice()), frame), Err(CliError::Text { .. })));
+        let Err(error) = follow.follow_marked(&cx, &root, None, &last, Some(marked.as_slice()), frame) else {
+            panic!("accepted invalid marks");
+        };
+        assert!(matches!(&error, CliError::Text { .. }));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let dirty = journal.marked(&last, frame).expect("updated marks");
         assert_eq!(dirty.as_slice(), &[true, true]);
         let (edited, count) = follow.follow_marked(&cx, &root, None, &last, Some(dirty.as_slice()), frame).expect("changed");
@@ -2962,13 +3087,17 @@ mod tests {
         assert!(Leaves::of(&prior).expect("previous format").1.is_some());
         let mut malformed = bytes.to_vec();
         malformed[12..16].copy_from_slice(&257u32.to_le_bytes());
-        assert!(matches!(Leaves::of(&malformed), Err(CliError::Leaves(WireError { at: 12, .. }))));
+        let Err(error) = Leaves::of(&malformed) else { panic!("accepted malformed leaves") };
+        assert!(matches!(&error, CliError::Leaves(WireError { at: 12, .. })));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let (leaves, older) = Leaves::of(&bytes).expect("read back");
         assert!(older.is_none());
         for (offset, value) in [(1, DIRECT_PATH), (2, 1), (3, 1)] {
             let mut bad = bytes.to_vec();
             bad[leaves.row_at + offset] = value;
-            assert!(matches!(Leaves::of(&bad), Err(CliError::Leaves(_))));
+            let Err(error) = Leaves::of(&bad) else { panic!("accepted invalid leaves") };
+            assert!(matches!(&error, CliError::Leaves(_)));
+            bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         }
         let read: std::vec::Vec<(LeafKind, &str, u8, ContentId)> =
             (0..leaves.len()).map(|k| (leaves.row(k).kind, leaves.path(k), leaves.row(k).flags, leaves.row(k).id)).collect();
@@ -3245,7 +3374,7 @@ mod tests {
 
         // Oversized corrupted record (> MAX_RECORD_BYTES) is rejected as NONE before allocating in
         // BOTH sweep and primary DirStore::get_c_probe readers.
-        let oversized = std::vec![0u8; (blaze_proc_macro::probe_clang::MAX_RECORD_BYTES as usize) + 1];
+        let oversized = std::vec![0u8; usize::try_from(blaze_proc_macro::probe_clang::MAX_RECORD_BYTES).expect("record size") + 1];
         home.publish(&cx, &Path::new(&rel_a).expect("rel_a"), Content::bytes(&oversized), Durable::No).expect("oversized A");
         assert_eq!(
             read_c_probe_reply_with(Some((&cx, &home)), parsed_a, key_a_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(),

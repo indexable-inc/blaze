@@ -15,9 +15,9 @@
 //!
 //! Everything here is pure: text and a row in, corrected text and the replaced ranges out. A
 //! file is lexed by the tree's lexer (`blaze_lex::lexer::tokenize`); a match is a run of
-//! significant tokens (whitespace and comments skipped) equal to the row's predicate, starting
-//! right after the `(` or `,` of a `cfg(..)` or `cfg_attr(..)` attribute's argument tree, so it
-//! is a whole token subtree. Never a text match. No recursion: brackets are counted in loops.
+//! significant tokens (whitespace and comments skipped) equal to the row's predicate and
+//! occupying a whole predicate argument. An explicit stack distinguishes predicates from
+//! the attributes after the first comma of `cfg_attr`.
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -25,7 +25,8 @@ use core::ops::Range;
 
 use blaze_lex::Cpu;
 use blaze_lex::lexer::{FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{String, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec};
 use blaze_semver::{Version, VersionReq};
 
 /// The table as checked in.
@@ -82,10 +83,12 @@ blaze_data::fields!(for<A> Table<A> { rows });
 /// file.
 #[derive(Debug)]
 pub enum Refused<'t> {
+    Alloc { name: &'t str, decision: &'t str, why: AllocFailure },
     /// A row's `find` or `replace` is not a balanced, non-empty token tree.
     Pattern { name: &'t str, decision: &'t str, which: &'static str },
     /// A row lists no files.
     NoFiles { name: &'t str, decision: &'t str },
+    InvalidFile { name: &'t str, decision: &'t str, file: &'t str },
     /// A file a row lists is not in the crate.
     MissingFile { name: &'t str, version: &'t str, file: &'t str, decision: &'t str },
     /// A file a row lists is not UTF-8.
@@ -101,10 +104,14 @@ pub enum Refused<'t> {
 impl fmt::Display for Refused<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Refused::Alloc { name, decision, why } => write!(f, "source correction {name} ({decision}) failed to allocate because {why}"),
             Refused::Pattern { name, decision, which } => {
                 write!(f, "source correction {name} ({decision}): its `{which}` is not a balanced, non-empty token tree")
             }
             Refused::NoFiles { name, decision } => write!(f, "source correction {name} ({decision}) lists no files"),
+            Refused::InvalidFile { name, decision, file } => {
+                write!(f, "source correction {name} ({decision}) lists an invalid or duplicate path {file:?}")
+            }
             Refused::MissingFile { name, version, file, decision } => {
                 write!(f, "source correction {name} ({decision}): {name} {version} has no file {file}")
             }
@@ -162,53 +169,67 @@ struct Sig {
     end: u32,
 }
 
-fn significant<A: Allocator>(text: &str, cpu: Cpu, alloc: A) -> Vec<Sig, A> {
-    let mut out = Vec::new_in(alloc);
+const MAX_SOURCE_BYTES: usize = 64 << 20;
+const MAX_TOKENS: usize = 4 << 20;
+
+/// Nonempty, balanced token trees with offsets representable by `Corrected::replaced`.
+fn significant<'a>(
+    text: &str,
+    cpu: Cpu,
+) -> Result<Option<LinearGuard<CapVec<Sig>, impl FnOnce(CapVec<Sig>) + 'a>>, AllocFailure> using alloc: Alloc<'a> {
+    if text.is_empty() || text.len() > MAX_SOURCE_BYTES {
+        return Ok(None);
+    }
+    let mut expected = LinearGuard::new(CapVec::<TokenKind>::new(), move |v| v.drop_with(alloc));
+    let mut out = LinearGuard::new(CapVec::<Sig>::new(), move |v| v.drop_with(alloc));
     let mut at = 0u32;
     for token in tokenize(text, FrontmatterAllowed::No, cpu) {
         let start = at;
-        at += token.len;
+        let Some(end) = at.checked_add(token.len) else { return Ok(None) };
+        at = end;
+        if token.kind == TokenKind::OpenParen {
+            expected.try_push(TokenKind::CloseParen).map_err(|error| error.why)?;
+        } else if token.kind == TokenKind::OpenBracket {
+            expected.try_push(TokenKind::CloseBracket).map_err(|error| error.why)?;
+        } else if token.kind == TokenKind::OpenBrace {
+            expected.try_push(TokenKind::CloseBrace).map_err(|error| error.why)?;
+        } else if matches!(token.kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+            if expected.pop() != Some(token.kind) {
+                return Ok(None);
+            }
+        }
         if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
-            out.push(Sig { kind: token.kind, start, end: at });
+            if out.len() == MAX_TOKENS {
+                return Ok(None);
+            }
+            out.try_push(Sig { kind: token.kind, start, end: at }).map_err(|error| error.why)?;
         }
     }
-    out
+    Ok((expected.is_empty() && !out.is_empty()).then_some(out))
 }
 
-fn depth_step(kind: TokenKind) -> i32 {
-    match kind {
-        TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => 1,
-        TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => -1,
-        _ => 0,
-    }
+enum Arguments {
+    Predicates,
+    Condition,
+    Attributes,
+    Other,
 }
 
-/// Non-empty, and balanced with no prefix closing below zero.
-fn balanced(tokens: &[Sig]) -> bool {
-    let mut depth = 0i32;
-    for t in tokens {
-        depth += depth_step(t.kind);
-        if depth < 0 {
-            return false;
+impl Arguments {
+    fn nested(&self, name: &str) -> Self {
+        match self {
+            Self::Attributes if name == "cfg" => Self::Predicates,
+            Self::Attributes if name == "cfg_attr" => Self::Condition,
+            Self::Predicates | Self::Condition if matches!(name, "all" | "any" | "not") => Self::Predicates,
+            Self::Other | Self::Attributes | Self::Predicates | Self::Condition => Self::Other,
         }
     }
-    depth == 0 && !tokens.is_empty()
 }
 
-fn same(text: &str, a: Sig, pattern: &str, b: Sig) -> bool {
-    a.kind == b.kind && text[a.start as usize..a.end as usize] == pattern[b.start as usize..b.end as usize]
-}
-
-/// The index of the token closing the bracket opened at `open`, or `None` when unclosed.
-fn closing(tokens: &[Sig], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    for (i, t) in tokens.iter().enumerate().skip(open) {
-        depth += depth_step(t.kind);
-        if depth == 0 {
-            return Some(i);
-        }
+impl Sig {
+    fn text(self, source: &str) -> Option<&str> {
+        source.get(usize::try_from(self.start).ok()?..usize::try_from(self.end).ok()?)
     }
-    None
 }
 
 impl<A: Allocator + Clone> Row<A> {
@@ -232,11 +253,12 @@ impl<A: Allocator + Clone> Row<A> {
         let field = |tag: &str, text: &str, h: &mut blaze_sha256::Sha256| {
             h.update(tag.as_bytes()).update(&[0xfe]).update(text.as_bytes()).update(&[0xff]);
         };
-        field("source-correction-v1", "", &mut hasher);
+        // v2 matches whole predicate arguments. Derived text from v1 may differ for the same row.
+        field("source-correction-v2", "", &mut hasher);
         field("name", &self.name, &mut hasher);
         hasher.update(b"versions").update(&[0xfe]);
         // Writing into a hasher cannot fail.
-        let _ = fmt::write(&mut Feed(&mut hasher), format_args!("{}", self.versions));
+        blaze_own::format_into!(&mut Feed(&mut hasher), "{}", self.versions);
         hasher.update(&[0xff]);
         for file in self.files.iter() {
             field("file", file, &mut hasher);
@@ -262,6 +284,14 @@ impl<A: Allocator + Clone> Row<A> {
         if self.files.is_empty() {
             return Err(Refused::NoFiles { name, decision });
         }
+        for (at, path) in self.files.iter().enumerate() {
+            let file = path.as_str();
+            if at >= 4096 || file.len() > 4096 || crate::tree::bad_path(file).is_some()
+                || self.files.iter().take(at).any(|p| p.as_str().eq_ignore_ascii_case(file))
+            {
+                return Err(Refused::InvalidFile { name, decision, file });
+            }
+        }
         for pin in self.digests.iter() {
             let (file, hex) = (pin.file.as_str(), pin.sha256.as_bytes());
             let listed = self.files.iter().any(|it| it.as_str() == file);
@@ -269,69 +299,108 @@ impl<A: Allocator + Clone> Row<A> {
                 return Err(Refused::Digest { name, decision, file });
             }
         }
-        let alloc = self.files.allocator().clone();
-        if !balanced(&significant(&self.find, cpu, alloc.clone())) {
-            return Err(Refused::Pattern { name, decision, which: "find" });
-        }
-        if !balanced(&significant(&self.replace, cpu, alloc)) {
-            return Err(Refused::Pattern { name, decision, which: "replace" });
+        let scratch = Erased::new(self.files.allocator());
+        with alloc = scratch.handle() {
+            if significant(&self.find, cpu).map_err(|why| Refused::Alloc { name, decision, why })?.is_none() {
+                return Err(Refused::Pattern { name, decision, which: "find" });
+            }
+            if significant(&self.replace, cpu).map_err(|why| Refused::Alloc { name, decision, why })?.is_none() {
+                return Err(Refused::Pattern { name, decision, which: "replace" });
+            }
         }
         Ok(())
     }
 
     /// `text` with every occurrence of the row's predicate inside a `cfg(..)` or `cfg_attr(..)`
     /// attribute replaced. Nothing matched: the text by reference and no ranges.
-    pub fn correct_text<'t, B: Allocator + Clone>(&self, text: &'t str, cpu: Cpu, alloc: B) -> Corrected<'t, B> {
-        let pattern = significant(&self.find, cpu, alloc.clone());
-        let tokens = significant(text, cpu, alloc.clone());
+    pub fn correct_text<'t, B: Allocator + Clone>(&self, text: &'t str, cpu: Cpu, alloc: B) -> Result<Corrected<'t, B>, AllocFailure> {
         let mut replaced: Vec<Range<u32>, B> = Vec::new_in(alloc.clone());
-        let n = pattern.len();
-        let mut i = 0;
-        while i < tokens.len() {
-            // `#` `!`? `[` `cfg` | `cfg_attr` `(`
-            if tokens[i].kind != TokenKind::Pound {
-                i += 1;
-                continue;
+        let scratch = Erased::new(alloc.clone());
+        let Some(pattern) = (with alloc = scratch.handle() { significant(&self.find, cpu) })? else {
+            return Ok(Corrected { text: Text::Same(text), replaced });
+        };
+        let Some(tokens) = (with alloc = scratch.handle() { significant(text, cpu) })? else {
+            return Ok(Corrected { text: Text::Same(text), replaced });
+        };
+        let matched_range = |start: usize, end: usize| {
+            let run = tokens.as_slice().get(start..end)?;
+            if run.len() != pattern.len() {
+                return None;
             }
-            let mut j = i + 1;
-            if tokens.get(j).is_some_and(|t| t.kind == TokenKind::Bang) {
-                j += 1;
-            }
-            let is_cfg = tokens.get(j).is_some_and(|t| t.kind == TokenKind::OpenBracket)
-                && tokens.get(j + 1).is_some_and(|t| {
-                    t.kind == TokenKind::Ident && matches!(&text[t.start as usize..t.end as usize], "cfg" | "cfg_attr")
-                })
-                && tokens.get(j + 2).is_some_and(|t| t.kind == TokenKind::OpenParen);
-            if !is_cfg {
-                i += 1;
-                continue;
-            }
-            let open = j + 2;
-            let Some(close) = closing(&tokens, open) else { break };
-            let mut k = open + 1;
-            while n > 0 && k + n <= close {
-                let after_separator = matches!(tokens[k - 1].kind, TokenKind::OpenParen | TokenKind::Comma);
-                if after_separator && (0..n).all(|p| same(text, tokens[k + p], &self.find, pattern[p])) {
-                    replaced.push(tokens[k].start..tokens[k + n - 1].end);
-                    k += n;
-                } else {
-                    k += 1;
+            for (a, b) in run.iter().zip(pattern.iter()) {
+                if a.kind != b.kind || a.text(text)? != b.text(&self.find)? {
+                    return None;
                 }
             }
-            i = close + 1;
+            Some(run.first()?.start..run.last()?.end)
+        };
+        let mut groups = LinearGuard::new(CapVec::<(Arguments, usize)>::new(), |v| v.drop_with(scratch.handle()));
+        for (i, token) in tokens.iter().enumerate() {
+            if matches!(token.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                let mut args = Arguments::Other;
+                if token.kind == TokenKind::OpenBracket
+                    && matches!(tokens.as_slice().get(..i),
+                        Some([.., Sig { kind: TokenKind::Pound, .. }])
+                        | Some([.., Sig { kind: TokenKind::Pound, .. }, Sig { kind: TokenKind::Bang, .. }]))
+                {
+                    args = Arguments::Attributes;
+                } else if token.kind == TokenKind::OpenParen {
+                    if let Some((parent, start)) = groups.as_slice().last() {
+                        if let Some([ident @ Sig { kind: TokenKind::Ident, .. }]) = tokens.as_slice().get(*start..i) {
+                            if let Some(name) = ident.text(text) {
+                                args = parent.nested(name);
+                            }
+                        }
+                    }
+                }
+                with alloc = scratch.handle() { groups.try_push((args, i + 1)) }.map_err(|error| error.why)?;
+            } else if matches!(token.kind, TokenKind::Comma | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+                if let Some((args, start)) = groups.last_mut() {
+                    if matches!(args, Arguments::Predicates | Arguments::Condition) {
+                        if let Some(range) = matched_range(*start, i) {
+                            replaced.try_push(range).map_err(|error| error.why)?;
+                        }
+                    }
+                    if matches!(args, Arguments::Condition) {
+                        *args = Arguments::Attributes;
+                    }
+                    *start = i + 1;
+                }
+                if token.kind != TokenKind::Comma {
+                    // significant already checked balanced delimiters.
+                    let _closed = groups.pop();
+                }
+            }
         }
         if replaced.is_empty() {
-            return Corrected { text: Text::Same(text), replaced };
+            return Ok(Corrected { text: Text::Same(text), replaced });
         }
-        let mut out = String::new_in(alloc);
-        let mut at = 0usize;
-        for range in replaced.iter() {
-            out.push_str(&text[at..range.start as usize]);
-            out.push_str(&self.replace);
-            at = range.end as usize;
-        }
-        out.push_str(&text[at..]);
-        Corrected { text: Text::New(out), replaced }
+        let rewrite = || {
+            let kept = replaced.iter().try_fold(text.len(), |n, r| {
+                n.checked_sub(usize::try_from(r.end.checked_sub(r.start)?).ok()?)
+            })?;
+            if self.replace.len() > (MAX_SOURCE_BYTES - kept) / replaced.len() {
+                return None;
+            }
+            let size = kept + self.replace.len() * replaced.len();
+            let mut out = match String::try_with_capacity_in(size, alloc.clone()) {
+                Ok(out) => out,
+                Err(why) => return Some(Err(why)),
+            };
+            let mut at = 0usize;
+            for range in replaced.iter() {
+                out.push_str(text.get(at..usize::try_from(range.start).ok()?)?);
+                out.push_str(&self.replace);
+                at = usize::try_from(range.end).ok()?;
+            }
+            out.push_str(text.get(at..)?);
+            Some(Ok(out))
+        };
+        Ok(match rewrite().transpose()? {
+            Some(out) => Corrected { text: Text::New(out), replaced },
+            // As with an oversized token stream, correct_crate refuses this as a stale row.
+            None => Corrected { text: Text::Same(text), replaced: Vec::new_in(alloc) },
+        })
     }
 
     /// Every file the row lists, corrected, in the row's order; `files` gives a file's bytes
@@ -346,7 +415,8 @@ impl<A: Allocator + Clone> Row<A> {
     ) -> Result<Vec<(&'t str, Corrected<'t, B>), B>, Refused<'t>> {
         self.check(cpu)?;
         let (name, decision) = (self.name.as_str(), self.decision.as_str());
-        let mut out = Vec::new_in(alloc.clone());
+        let mut out = Vec::try_with_capacity_in(self.files.len(), alloc.clone())
+            .map_err(|why| Refused::Alloc { name, decision, why })?;
         for file in self.files.iter() {
             let file = file.as_str();
             let bytes = files(file).ok_or(Refused::MissingFile { name, version, file, decision })?;
@@ -361,8 +431,12 @@ impl<A: Allocator + Clone> Row<A> {
                     return Err(Refused::Changed { name, version, file, decision, found });
                 }
             }
-            let text = core::str::from_utf8(bytes).map_err(|_| Refused::NotText { name, version, file, decision })?;
-            let corrected = self.correct_text(text, cpu, alloc.clone());
+            // The public refusal identifies the entire file and correction row, with no byte-offset field.
+            let Ok(text) = core::str::from_utf8(bytes) else {
+                return Err(Refused::NotText { name, version, file, decision });
+            };
+            let corrected = self.correct_text(text, cpu, alloc.clone())
+                .map_err(|why| Refused::Alloc { name, decision, why })?;
             if corrected.replaced.is_empty() {
                 return Err(Refused::Stale { name, version, file, decision });
             }
@@ -379,7 +453,7 @@ impl<A: Allocator + Clone> Table<A> {
             blaze_json::from_slice_in(text.as_bytes(), blaze_json::Limits::DEFAULT, alloc).map_err(TableError::Json)?;
         for (at, row) in table.rows.iter().enumerate() {
             if let Err(why) = row.check(cpu) {
-                return Err(TableError::Row { at, why: alloc_text(&why, table.rows.allocator().clone()) });
+                return Err(TableError::Row { at, why: blaze_own::format_in!(table.rows.allocator().clone(), "{why}") });
             }
         }
         Ok(table)
@@ -388,12 +462,15 @@ impl<A: Allocator + Clone> Table<A> {
     /// The row naming this crate version, if any (the table holds at most one per crate
     /// version: [`Table::read`]'s caller keeps that by review of a small file).
     pub fn find<B: Allocator>(&self, name: &str, version: &Version<B>) -> Option<&Row<A>> {
-        self.rows.iter().find(|row| row.applies(name, version))
+        self.rows.iter().find(|row| row.files.is_empty() || row.applies(name, version))
     }
 
     /// [`Table::find`] by a lock's version text; a version that does not parse names no row
     /// (a lock's versions always parse).
     pub fn find_text(&self, name: &str, version: &str) -> Option<&Row<A>> {
+        if let Some(refused) = self.rows.as_slice().first().filter(|row| row.files.is_empty()) {
+            return Some(refused);
+        }
         if !self.rows.iter().any(|row| row.name.as_str() == name) {
             return None;
         }
@@ -411,35 +488,37 @@ impl<A: Allocator + Clone> Table<A> {
         if let Some(row) = self.find_text(name, version) {
             out.push_str(" corrected ");
             for byte in row.digest() {
-                out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-                out.push(char::from(b"0123456789abcdef"[usize::from(byte & 15)]));
+                out.push(char::from(blaze_hex::digit(byte >> 4)));
+                out.push(char::from(blaze_hex::digit(byte & 0x0f)));
             }
         }
         out
     }
 
-    /// The checked-in table, [`TABLE`]. Its reading is a test (`tests::synstructure_seven_sites`),
-    /// so a refusal here is a tree whose own data is broken: it panics naming the row.
+    /// The checked-in table, [`TABLE`]. This infallible API must not turn corrupt built-in
+    /// data into an empty correction set. Retain the cause in a no-files row (impossible
+    /// in a validated table), so every lookup gets a distinct pin and fails [`Row::check`].
     pub fn checked_in(alloc: A) -> Table<A> {
-        match Table::read(TABLE, Cpu::BASELINE, alloc) {
+        match Table::read(TABLE, Cpu::BASELINE, alloc.clone()) {
             Ok(table) => table,
-            Err(error) => panic!("{error}"),
+            Err(error) => {
+                let mut rows = Vec::new_in(alloc.clone());
+                rows.push(Row {
+                    name: String::from_str_in("invalid correction table", alloc.clone()),
+                    versions: VersionReq::star_in(alloc.clone()),
+                    files: Vec::new_in(alloc.clone()),
+                    find: String::new_in(alloc.clone()),
+                    replace: String::new_in(alloc.clone()),
+                    reason: String::new_in(alloc.clone()),
+                    decision: blaze_own::format_in!(alloc.clone(), "{error}"),
+                    upstream: String::new_in(alloc.clone()),
+                    issue: String::new_in(alloc.clone()),
+                    digests: Vec::new_in(alloc),
+                });
+                Table { rows }
+            }
         }
     }
-}
-
-fn alloc_text<A: Allocator + Clone>(what: &dyn fmt::Display, alloc: A) -> String<A> {
-    struct Into<'s, A: Allocator>(&'s mut String<A>);
-    impl<A: Allocator> fmt::Write for Into<'_, A> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.0.push_str(s);
-            Ok(())
-        }
-    }
-    let mut out = String::new_in(alloc);
-    // Writing into a string cannot fail.
-    let _ = fmt::write(&mut Into(&mut out), format_args!("{what}"));
-    out
 }
 
 /// Why the table could not be read.

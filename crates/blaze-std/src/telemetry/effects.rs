@@ -22,9 +22,9 @@ impl EffectRow {
     pub const ZERO: EffectRow = EffectRow { count: 0, bytes: 0, ns: 0, most_ns: 0 };
 
     pub fn join(&mut self, other: &EffectRow) {
-        self.count = self.count.wrapping_add(other.count);
-        self.bytes = self.bytes.wrapping_add(other.bytes);
-        self.ns = self.ns.wrapping_add(other.ns);
+        self.count = self.count.saturating_add(other.count);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.ns = self.ns.saturating_add(other.ns);
         if other.most_ns > self.most_ns {
             self.most_ns = other.most_ns;
         }
@@ -42,7 +42,7 @@ impl<A: Allocator + Copy> Effects<A> {
     pub(super) fn new(keeps: bool, alloc: A) -> Result<Effects<A>, TelemetryError> {
         let most = if keeps { CALLS } else { 0 };
         let mut dists = Vec::try_with_capacity_in(most, alloc)
-            .map_err(|_| TelemetryError::Reserve { what: "the effect distributions", bytes: most * size_of::<Dist>() })?;
+            .map_err(|cause| TelemetryError::reservation::<Dist>("the effect distributions", cause))?;
         for _ in 0..most {
             dists.push(Dist::ZERO);
         }
@@ -51,14 +51,15 @@ impl<A: Allocator + Copy> Effects<A> {
 
     #[inline]
     pub(super) fn record(&mut self, kind: Call, bytes: u64, ns: u64) {
-        let row = &mut self.rows[kind as usize];
-        row.count += 1;
-        row.bytes = row.bytes.wrapping_add(bytes);
-        row.ns = row.ns.wrapping_add(ns);
+        let at = kind as usize;
+        let row = &mut self.rows[at];
+        row.count = row.count.saturating_add(1);
+        row.bytes = row.bytes.saturating_add(bytes);
+        row.ns = row.ns.saturating_add(ns);
         if ns > row.most_ns {
             row.most_ns = ns;
         }
-        if let Some(dist) = self.dists.get_mut(kind as usize) {
+        if let Some(dist) = self.dists.get_mut(at) {
             dist.record(ns);
         }
     }

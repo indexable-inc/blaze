@@ -104,37 +104,49 @@ impl Waiters {
         self.seq.wake(true);
     }
 
-    /// Waits until `ready` gives a value, or `deadline` passes (`None` then). `ready` is
-    /// asked first, again after this thread is counted, and after each wake.
-    fn wait<R>(
+    /// Each unsuccessful attempt returns its state for the next try. On timeout the
+    /// caller gets that state back, including any value still waiting for a slot.
+    fn wait<S, R>(
         &self,
         name: &'static str,
         deadline: Option<Instant>,
-        mut ready: impl FnMut() -> Option<R>,
-    ) -> Option<R> {
-        if let Some(it) = ready() {
-            return Some(it);
+        state: S,
+        mut ready: impl FnMut(S) -> Result<R, S>,
+    ) -> Result<R, S> {
+        let state = match ready(state) {
+            Ok(it) => return Ok(it),
+            Err(state) => state,
+        };
+        // Word::wait can unwind on a kernel error. Always retire the count
+        // before leaving this attempt, including on a successful second look.
+        struct Waiting<'a>(&'a AtomicU32);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         signal_span(name, deadline.map(|at| at.saturating_duration_since(Instant::now())), || {
+            let mut state = state;
             loop {
                 let seq = self.seq.value.load(Ordering::SeqCst);
                 self.waiting.fetch_add(1, Ordering::SeqCst);
-                if let Some(it) = ready() {
-                    self.waiting.fetch_sub(1, Ordering::Relaxed);
-                    return Some(it);
-                }
+                let waiting = Waiting(&self.waiting);
+                state = match ready(state) {
+                    Ok(it) => return Ok(it),
+                    Err(state) => state,
+                };
                 let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
                 if left == Some(Duration::ZERO) {
-                    self.waiting.fetch_sub(1, Ordering::Relaxed);
-                    return None;
+                    return Err(state);
                 }
                 // wakes: `Waiters::notify` after the other side's change, `notify_all` at a
                 // disconnect
                 self.seq.wait(seq, left);
-                self.waiting.fetch_sub(1, Ordering::Relaxed);
-                if let Some(it) = ready() {
-                    return Some(it);
-                }
+                drop(waiting);
+                state = match ready(state) {
+                    Ok(it) => return Ok(it),
+                    Err(state) => state,
+                };
             }
         })
     }
@@ -149,10 +161,12 @@ struct Rendezvous<T> {
 }
 
 struct Hand<T> {
-    value: Option<T>,
-    /// Values put in the slot, and taken from it, since the channel was made.
-    put: u64,
-    taken: u64,
+    /// Active value offered in the rendezvous slot paired with its unique monotonically
+    /// increasing ticket. Pairing the value with its ticket prevents timed-out or disconnected
+    /// sends from skewing subsequent deliveries (no separate `put` / `taken` counters that can
+    /// diverge when a sender withdraws its value).
+    slot: Option<(u64, T)>,
+    next_ticket: u64,
     /// Receivers waiting in the slot's lock now: a `try_send` succeeds only to one of them.
     receiving: usize,
 }
@@ -206,7 +220,13 @@ impl<T> Shared<T> {
                 Some(value)
             }
             Flavor::List(queue) => queue.pop(),
-            Flavor::Zero(_) => unreachable!("a rendezvous is taken under its lock"),
+            Flavor::Zero(zero) => {
+                let mut hand = zero.hand.lock();
+                let (_, value) = hand.slot.take()?;
+                drop(hand);
+                zero.cond.notify(true);
+                Some(value)
+            }
         }
     }
 
@@ -221,27 +241,19 @@ impl<T> Shared<T> {
                 Ok(())
             }
             Flavor::Array(queue) => {
-                let mut held = Some(value);
-                let done = self.received.wait(Self::name(), deadline, || {
-                    let value = held.take().expect("a value until it is sent or refused");
+                let done = self.received.wait(Self::name(), deadline, value, |value| {
                     if self.disconnected_from_receivers() {
-                        return Some(Err(value));
+                        return Ok(Err(value));
                     }
-                    match queue.push(value) {
-                        Ok(()) => Some(Ok(())),
-                        Err(back) => {
-                            held = Some(back);
-                            None
-                        }
-                    }
+                    queue.push(value).map(Ok)
                 });
                 match done {
-                    Some(Ok(())) => {
+                    Ok(Ok(())) => {
                         self.sent.notify(plant);
                         Ok(())
                     }
-                    Some(Err(value)) => Err(SendTimeoutError::Disconnected(value)),
-                    None => Err(SendTimeoutError::Timeout(held.take().expect("not sent"))),
+                    Ok(Err(value)) => Err(SendTimeoutError::Disconnected(value)),
+                    Err(value) => Err(SendTimeoutError::Timeout(value)),
                 }
             }
             Flavor::Zero(zero) => self.hand_over(zero, value, deadline),
@@ -254,12 +266,16 @@ impl<T> Shared<T> {
         if let Flavor::Zero(zero) = &self.flavor {
             return self.take_over(zero, name, deadline);
         }
-        let got = self.sent.wait(name, deadline, || {
+        let got = self.sent.wait(name, deadline, (), |()| {
             if let Some(value) = self.pop() {
-                return Some(Ok(value));
+                return Ok(Ok(value));
             }
             // Gone: a value sent before the last sender's drop is still taken.
-            self.disconnected_from_senders().then(|| self.pop().ok_or(RecvTimeoutError::Disconnected))
+            if self.disconnected_from_senders() {
+                Ok(self.pop().ok_or(RecvTimeoutError::Disconnected))
+            } else {
+                Err(())
+            }
         });
         got.unwrap_or(Err(RecvTimeoutError::Timeout))
     }
@@ -271,6 +287,25 @@ impl<T> Shared<T> {
         value: T,
         deadline: Option<Instant>,
     ) -> Result<(), SendTimeoutError<T>> {
+        // A failed kernel wait can unwind after publishing the offer. Withdraw
+        // only our ticket and drop its value after releasing the hand lock.
+        struct Offer<'a, T> {
+            hand: raw::MutexGuard<'a, Hand<T>>,
+            ticket: u64,
+            cond: Option<&'a raw::Cond>,
+            // Fields drop in declaration order, so hand unlocks before T drops.
+            _abandoned: Option<(u64, T)>,
+        }
+        impl<T> Drop for Offer<'_, T> {
+            fn drop(&mut self) {
+                if matches!(self.hand.slot, Some((id, _)) if id == self.ticket) {
+                    self._abandoned = self.hand.slot.take();
+                    if let Some(cond) = self.cond {
+                        cond.notify(true);
+                    }
+                }
+            }
+        }
         let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
         signal_span(Self::name(), left, || {
             let mut hand = zero.hand.lock();
@@ -278,29 +313,38 @@ impl<T> Shared<T> {
                 if self.disconnected_from_receivers() {
                     return Err(SendTimeoutError::Disconnected(value));
                 }
-                if hand.value.is_none() {
+                if hand.slot.is_none() {
                     break;
                 }
                 if !wait_in(&zero.cond, &mut hand, deadline) {
                     return Err(SendTimeoutError::Timeout(value));
                 }
             }
-            hand.value = Some(value);
-            hand.put += 1;
-            let ticket = hand.put;
+            let ticket = hand.next_ticket;
+            hand.next_ticket = hand.next_ticket.wrapping_add(1);
+            hand.slot = Some((ticket, value));
+            let mut offer = Offer { hand, ticket, cond: None, _abandoned: None };
             zero.cond.notify(true);
+            offer.cond = Some(&zero.cond);
+            let hand = &mut offer.hand;
             loop {
-                if hand.taken >= ticket {
+                if !matches!(hand.slot, Some((id, _)) if id == ticket) {
                     return Ok(());
                 }
-                // Not taken: the slot still holds this send's value.
+                // Not taken: the slot still holds this send's `(ticket, value)`.
                 if self.disconnected_from_receivers() {
-                    let back = hand.value.take().expect("the value not taken");
+                    let Some((_, back)) = hand.slot.take() else { return Ok(()) };
+                    // A failed wake can unwind into a reentrant T::drop.
+                    drop(offer);
                     zero.cond.notify(true);
                     return Err(SendTimeoutError::Disconnected(back));
                 }
-                if !wait_in(&zero.cond, &mut hand, deadline) && hand.taken < ticket {
-                    let back = hand.value.take().expect("the value not taken");
+                if !wait_in(&zero.cond, hand, deadline) {
+                    if !matches!(hand.slot, Some((id, _)) if id == ticket) {
+                        return Ok(());
+                    }
+                    let Some((_, back)) = hand.slot.take() else { return Ok(()) };
+                    drop(offer);
                     zero.cond.notify(true);
                     return Err(SendTimeoutError::Timeout(back));
                 }
@@ -315,25 +359,32 @@ impl<T> Shared<T> {
         name: &'static str,
         deadline: Option<Instant>,
     ) -> Result<T, RecvTimeoutError> {
+        // Cond::wait reacquires the lock on unwind. A stale count here would
+        // let try_send succeed with nobody left to take the value.
+        struct Receiving<'a, T>(raw::MutexGuard<'a, Hand<T>>);
+        impl<T> Drop for Receiving<'_, T> {
+            fn drop(&mut self) {
+                self.0.receiving -= 1;
+            }
+        }
         let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
         signal_span(name, left, || {
             let mut hand = zero.hand.lock();
             hand.receiving += 1;
-            let got = loop {
-                if let Some(value) = hand.value.take() {
-                    hand.taken += 1;
+            let mut receiving = Receiving(hand);
+            loop {
+                if let Some((_, value)) = receiving.0.slot.take() {
+                    drop(receiving);
                     zero.cond.notify(true);
                     break Ok(value);
                 }
                 if self.disconnected_from_senders() {
                     break Err(RecvTimeoutError::Disconnected);
                 }
-                if !wait_in(&zero.cond, &mut hand, deadline) {
+                if !wait_in(&zero.cond, &mut receiving.0, deadline) {
                     break Err(RecvTimeoutError::Timeout);
                 }
-            };
-            hand.receiving -= 1;
-            got
+            }
         })
     }
 
@@ -377,7 +428,7 @@ fn wait_in<T>(cond: &raw::Cond, hand: &mut raw::MutexGuard<'_, Hand<T>>, deadlin
 pub fn bounded<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
     let flavor = match cap {
         0 => Flavor::Zero(Rendezvous {
-            hand: raw::Mutex::new(Hand { value: None, put: 0, taken: 0, receiving: 0 }),
+            hand: raw::Mutex::new(Hand { slot: None, next_ticket: 0, receiving: 0 }),
             cond: raw::Cond::new(),
         }),
         cap => Flavor::Array(ArrayQueue::new(cap)),
@@ -440,11 +491,12 @@ impl<T> Sender<T> {
             },
             Flavor::Zero(zero) => {
                 let mut hand = zero.hand.lock();
-                if hand.receiving == 0 || hand.value.is_some() {
+                if hand.receiving == 0 || hand.slot.is_some() {
                     return Err(TrySendError::Full(value));
                 }
-                hand.value = Some(value);
-                hand.put += 1;
+                let ticket = hand.next_ticket;
+                hand.next_ticket = hand.next_ticket.wrapping_add(1);
+                hand.slot = Some((ticket, value));
                 zero.cond.notify(true);
                 Ok(())
             }
@@ -453,7 +505,7 @@ impl<T> Sender<T> {
 
     /// [`Sender::send`], waiting at most `most` for room.
     pub fn send_timeout(&self, value: T, most: Duration) -> Result<(), SendTimeoutError<T>> {
-        self.send_deadline(value, Instant::now() + most)
+        self.shared.send(value, Instant::now().checked_add(most), Plant::None)
     }
 
     /// [`Sender::send`], waiting for room until `deadline`.
@@ -489,46 +541,73 @@ impl<T> Shared<T> {
 }
 
 // Cloning either end adds one owner to that end's count.
-macro_rules! channel_end {
-    ($end:ident, $count:ident) => {
-        impl<T> $end<T> {
-            pub fn len(&self) -> usize {
-                self.shared.len()
-            }
+impl<T> Sender<T> {
+    pub fn len(&self) -> usize {
+        self.shared.len()
+    }
 
-            pub fn is_empty(&self) -> bool {
-                self.len() == 0
-            }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
-            pub fn is_full(&self) -> bool {
-                self.shared.is_full()
-            }
+    pub fn is_full(&self) -> bool {
+        self.shared.is_full()
+    }
 
-            /// Its bound: `None` for an unbounded channel.
-            pub fn capacity(&self) -> Option<usize> {
-                self.shared.capacity()
-            }
-        }
-
-        impl<T> Clone for $end<T> {
-            fn clone(&self) -> $end<T> {
-                self.shared.$count.fetch_add(1, Ordering::SeqCst);
-                $end { shared: Arc::clone(&self.shared) }
-            }
-        }
-
-        impl<T> blaze_own::Share for $end<T> {}
-
-        impl<T> fmt::Debug for $end<T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.pad(concat!(stringify!($end), " { .. }"))
-            }
-        }
-    };
+    /// Its bound: `None` for an unbounded channel.
+    pub fn capacity(&self) -> Option<usize> {
+        self.shared.capacity()
+    }
 }
 
-channel_end!(Sender, senders);
-channel_end!(Receiver, receivers);
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Sender<T> {
+        self.shared.senders.fetch_add(1, Ordering::SeqCst);
+        Sender { shared: Arc::clone(&self.shared) }
+    }
+}
+
+impl<T> blaze_own::Share for Sender<T> {}
+
+impl<T> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("Sender { .. }")
+    }
+}
+
+impl<T> Receiver<T> {
+    pub fn len(&self) -> usize {
+        self.shared.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.shared.is_full()
+    }
+
+    /// Its bound: `None` for an unbounded channel.
+    pub fn capacity(&self) -> Option<usize> {
+        self.shared.capacity()
+    }
+}
+
+impl<T> Clone for Receiver<T> {
+    fn clone(&self) -> Receiver<T> {
+        self.shared.receivers.fetch_add(1, Ordering::SeqCst);
+        Receiver { shared: Arc::clone(&self.shared) }
+    }
+}
+
+impl<T> blaze_own::Share for Receiver<T> {}
+
+impl<T> fmt::Debug for Receiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("Receiver { .. }")
+    }
+}
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
@@ -571,32 +650,16 @@ impl<T> Receiver<T> {
     /// The next value, if one is there now.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         let shared = &*self.shared;
-        match &shared.flavor {
-            Flavor::Zero(zero) => {
-                let mut hand = zero.hand.lock();
-                match hand.value.take() {
-                    Some(value) => {
-                        hand.taken += 1;
-                        zero.cond.notify(true);
-                        Ok(value)
-                    }
-                    None if shared.disconnected_from_senders() => Err(TryRecvError::Disconnected),
-                    None => Err(TryRecvError::Empty),
-                }
-            }
-            Flavor::Array(_) | Flavor::List(_) => match shared.pop() {
-                Some(value) => Ok(value),
-                None if shared.disconnected_from_senders() => {
-                    shared.pop().ok_or(TryRecvError::Disconnected)
-                }
-                None => Err(TryRecvError::Empty),
-            },
+        match shared.pop() {
+            Some(value) => Ok(value),
+            None if shared.disconnected_from_senders() => shared.pop().ok_or(TryRecvError::Disconnected),
+            None => Err(TryRecvError::Empty),
         }
     }
 
     /// [`Receiver::recv`], waiting at most `most`.
     pub fn recv_timeout(&self, most: Duration) -> Result<T, RecvTimeoutError> {
-        self.recv_deadline(Instant::now() + most)
+        self.shared.recv(Shared::<T>::name(), Instant::now().checked_add(most))
     }
 
     /// [`Receiver::recv`], waiting until `deadline`.
@@ -607,7 +670,7 @@ impl<T> Receiver<T> {
     /// [`Receiver::recv_timeout`], its wait's span named `what` (what the caller waits for)
     /// instead of the value's type (rule every-wait-says-what).
     pub fn recv_timeout_named(&self, what: &'static str, within: Duration) -> Result<T, RecvTimeoutError> {
-        self.shared.recv(what, Some(Instant::now() + within))
+        self.shared.recv(what, Instant::now().checked_add(within))
     }
 
     /// Each value as it arrives, until the channel is disconnected.
@@ -750,85 +813,140 @@ impl<T> core::error::Error for SendError<T> {}
 impl core::error::Error for RecvError {}
 
 // A failed try or timed send returns the value without imposing Debug on it.
-macro_rules! send_error {
-    ($error:ident, $reason:ident, $predicate:ident, $message:literal) => {
-        impl<T> $error<T> {
-            pub fn into_inner(self) -> T {
-                match self {
-                    Self::$reason(it) | Self::Disconnected(it) => it,
-                }
-            }
-
-            pub fn $predicate(&self) -> bool {
-                matches!(self, Self::$reason(_))
-            }
-
-            pub fn is_disconnected(&self) -> bool {
-                matches!(self, Self::Disconnected(_))
-            }
+impl<T> TrySendError<T> {
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Full(it) | Self::Disconnected(it) => it,
         }
+    }
 
-        impl<T> fmt::Debug for $error<T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    Self::$reason(_) => f.pad(concat!(stringify!($reason), "(..)")),
-                    Self::Disconnected(_) => f.pad("Disconnected(..)"),
-                }
-            }
-        }
+    pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full(_))
+    }
 
-        impl<T> fmt::Display for $error<T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    Self::$reason(_) => f.pad($message),
-                    Self::Disconnected(_) => f.pad(NO_RECEIVERS),
-                }
-            }
-        }
-
-        impl<T> core::error::Error for $error<T> {}
-
-        impl<T> From<SendError<T>> for $error<T> {
-            fn from(error: SendError<T>) -> $error<T> {
-                Self::Disconnected(error.0)
-            }
-        }
-    };
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected(_))
+    }
 }
 
-send_error!(TrySendError, Full, is_full, "sending on a full channel");
-send_error!(SendTimeoutError, Timeout, is_timeout, "a send timed out waiting for room");
-
-macro_rules! recv_error {
-    ($error:ident, $reason:ident, $predicate:ident, $message:literal) => {
-        impl $error {
-            pub fn $predicate(&self) -> bool {
-                matches!(self, Self::$reason)
-            }
-
-            pub fn is_disconnected(&self) -> bool {
-                matches!(self, Self::Disconnected)
-            }
+impl<T> fmt::Debug for TrySendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(_) => f.pad("Full(..)"),
+            Self::Disconnected(_) => f.pad("Disconnected(..)"),
         }
-
-        impl fmt::Display for $error {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    Self::$reason => f.pad($message),
-                    Self::Disconnected => f.pad(NO_SENDERS),
-                }
-            }
-        }
-
-        impl core::error::Error for $error {}
-
-        impl From<RecvError> for $error {
-            fn from(_: RecvError) -> $error {
-                Self::Disconnected
-            }
-        }
-    };
+    }
 }
 
-recv_error!(TryRecvError, Empty, is_empty, "receiving on an empty channel");
-recv_error!(RecvTimeoutError, Timeout, is_timeout, "a receive timed out waiting for a value");
+impl<T> fmt::Display for TrySendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(_) => f.pad("sending on a full channel"),
+            Self::Disconnected(_) => f.pad(NO_RECEIVERS),
+        }
+    }
+}
+
+impl<T> core::error::Error for TrySendError<T> {}
+
+impl<T> From<SendError<T>> for TrySendError<T> {
+    fn from(error: SendError<T>) -> TrySendError<T> {
+        Self::Disconnected(error.0)
+    }
+}
+
+impl<T> SendTimeoutError<T> {
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Timeout(it) | Self::Disconnected(it) => it,
+        }
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected(_))
+    }
+}
+
+impl<T> fmt::Debug for SendTimeoutError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(_) => f.pad("Timeout(..)"),
+            Self::Disconnected(_) => f.pad("Disconnected(..)"),
+        }
+    }
+}
+
+impl<T> fmt::Display for SendTimeoutError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(_) => f.pad("a send timed out waiting for room"),
+            Self::Disconnected(_) => f.pad(NO_RECEIVERS),
+        }
+    }
+}
+
+impl<T> core::error::Error for SendTimeoutError<T> {}
+
+impl<T> From<SendError<T>> for SendTimeoutError<T> {
+    fn from(error: SendError<T>) -> SendTimeoutError<T> {
+        Self::Disconnected(error.0)
+    }
+}
+
+impl TryRecvError {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected)
+    }
+}
+
+impl fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.pad("receiving on an empty channel"),
+            Self::Disconnected => f.pad(NO_SENDERS),
+        }
+    }
+}
+
+impl core::error::Error for TryRecvError {}
+
+impl From<RecvError> for TryRecvError {
+    fn from(_: RecvError) -> TryRecvError {
+        Self::Disconnected
+    }
+}
+
+impl RecvTimeoutError {
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected)
+    }
+}
+
+impl fmt::Display for RecvTimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => f.pad("a receive timed out waiting for a value"),
+            Self::Disconnected => f.pad(NO_SENDERS),
+        }
+    }
+}
+
+impl core::error::Error for RecvTimeoutError {}
+
+impl From<RecvError> for RecvTimeoutError {
+    fn from(_: RecvError) -> RecvTimeoutError {
+        Self::Disconnected
+    }
+}

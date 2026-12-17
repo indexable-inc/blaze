@@ -4,7 +4,7 @@
 //! changed regions are aligned by line first and each bounded change hunk is refined by
 //! character.
 
-use core::ops::{Index, IndexMut, Range};
+use core::ops::Range;
 
 /// Byte-length ceiling below which a changed region is diffed character by character.
 const CHAR_DIFF_LIMIT: usize = 4096;
@@ -33,106 +33,68 @@ pub fn diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
         return vec![Chunk::Delete(a)];
     }
 
+    // As with edit-budget exhaustion, a failed mapping must still reconstruct
+    // both inputs. Never display a partial diff or cut through a UTF-8 scalar.
     let mut ops = Vec::new();
-    let prefix = common_prefix_bytes(a, b);
-    if prefix > 0 {
-        push_op(&mut ops, Tag::Equal, 0..prefix, 0..prefix);
-    }
-    let a_rest = &a[prefix..];
-    let b_rest = &b[prefix..];
-    let suffix = common_suffix_bytes(a_rest, b_rest);
-    let a_mid = &a_rest[..a_rest.len() - suffix];
-    let b_mid = &b_rest[..b_rest.len() - suffix];
-
-    if a_mid.is_empty() || b_mid.is_empty() {
-        push_op(&mut ops, Tag::Delete, prefix..prefix + a_mid.len(), prefix..prefix);
-        push_op(
-            &mut ops,
-            Tag::Insert,
-            prefix + a_mid.len()..prefix + a_mid.len(),
-            prefix..prefix + b_mid.len(),
-        );
-    } else if a_mid.len() + b_mid.len() <= CHAR_DIFF_LIMIT {
-        let (a_chars, a_pos) = char_positions(a_mid, prefix);
-        let (b_chars, b_pos) = char_positions(b_mid, prefix);
-        for op in myers(&a_chars, &b_chars) {
-            push_op(
-                &mut ops,
-                op.tag,
-                a_pos[op.old.start]..a_pos[op.old.end],
-                b_pos[op.new.start]..b_pos[op.new.end],
-            );
-        }
-    } else {
-        diff_lines(a_mid, prefix, b_mid, prefix, &mut ops);
-    }
-
-    if suffix > 0 {
-        let a_tail = a.len() - suffix;
-        let b_tail = b.len() - suffix;
-        push_op(&mut ops, Tag::Equal, a_tail..a.len(), b_tail..b.len());
-    }
-
-    ops.into_iter()
-        .map(|op| match op.tag {
-            Tag::Equal => Chunk::Equal(&a[op.old]),
-            Tag::Delete => Chunk::Delete(&a[op.old]),
-            Tag::Insert => Chunk::Insert(&b[op.new]),
-        })
-        .collect()
+    let chunks = diff_region(a, 0, b, 0, &mut ops).and_then(|()| {
+        ops.into_iter()
+            .map(|op| match op.tag {
+                Tag::Equal => a.get(op.old).map(Chunk::Equal),
+                Tag::Delete => a.get(op.old).map(Chunk::Delete),
+                Tag::Insert => b.get(op.new).map(Chunk::Insert),
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    chunks.unwrap_or_else(|| {
+        use std::io::Write;
+        // A closed stderr must not prevent the caller from receiving both inputs intact.
+        let _ = writeln!(std::io::stderr().lock(), "invalid diff range, showing full replacement");
+        vec![Chunk::Delete(a), Chunk::Insert(b)]
+    })
 }
 
-fn diff_lines(a_mid: &str, a_off: usize, b_mid: &str, b_off: usize, ops: &mut Vec<Op>) {
+fn byte_range(pos: &[usize], range: Range<usize>) -> Option<Range<usize>> {
+    Some(*pos.get(range.start)?..*pos.get(range.end)?)
+}
+
+fn diff_lines(a_mid: &str, a_off: usize, b_mid: &str, b_off: usize, ops: &mut Vec<Op>) -> Option<()> {
     let (a_lines, a_pos) = line_positions(a_mid, a_off);
     let (b_lines, b_pos) = line_positions(b_mid, b_off);
-    let line_ops = myers(&a_lines, &b_lines);
-    let mut i = 0;
-    while i < line_ops.len() {
-        if line_ops[i].tag == Tag::Delete
-            && let Some(ins) = line_ops.get(i + 1)
-            && ins.tag == Tag::Insert
-        {
-            let del = &line_ops[i];
-            let a_start = a_pos[del.old.start];
-            let a_end = a_pos[del.old.end];
-            let b_start = b_pos[ins.new.start];
-            let b_end = b_pos[ins.new.end];
-            if (a_end - a_start) + (b_end - b_start) <= CHAR_DIFF_LIMIT {
-                diff_chars(
-                    &a_mid[a_start - a_off..a_end - a_off],
-                    a_start,
-                    &b_mid[b_start - b_off..b_end - b_off],
-                    b_start,
+    let mut line_ops = myers(&a_lines, &b_lines)?.into_iter().peekable();
+    while let Some(op) = line_ops.next() {
+        let old = byte_range(&a_pos, op.old)?;
+        if op.tag == Tag::Delete && line_ops.peek().is_some_and(|next| next.tag == Tag::Insert) {
+            let new = byte_range(&b_pos, line_ops.next()?.new)?;
+            if old.len() + new.len() <= CHAR_DIFF_LIMIT {
+                diff_region(
+                    a_mid.get(old.start.checked_sub(a_off)?..old.end.checked_sub(a_off)?)?,
+                    old.start,
+                    b_mid.get(new.start.checked_sub(b_off)?..new.end.checked_sub(b_off)?)?,
+                    new.start,
                     ops,
-                );
+                )?;
             } else {
-                push_op(ops, Tag::Delete, a_start..a_end, b_start..b_start);
-                push_op(ops, Tag::Insert, a_end..a_end, b_start..b_end);
+                let end = old.end;
+                push_op(ops, Tag::Delete, old, new.start..new.start);
+                push_op(ops, Tag::Insert, end..end, new);
             }
-            i += 2;
         } else {
-            let op = &line_ops[i];
-            push_op(
-                ops,
-                op.tag,
-                a_pos[op.old.start]..a_pos[op.old.end],
-                b_pos[op.new.start]..b_pos[op.new.end],
-            );
-            i += 1;
+            push_op(ops, op.tag, old, byte_range(&b_pos, op.new)?);
         }
     }
+    Some(())
 }
 
-fn diff_chars(a: &str, a_off: usize, b: &str, b_off: usize, ops: &mut Vec<Op>) {
+fn diff_region(a: &str, a_off: usize, b: &str, b_off: usize, ops: &mut Vec<Op>) -> Option<()> {
     let prefix = common_prefix_bytes(a, b);
     if prefix > 0 {
         push_op(ops, Tag::Equal, a_off..a_off + prefix, b_off..b_off + prefix);
     }
-    let a_rest = &a[prefix..];
-    let b_rest = &b[prefix..];
+    let a_rest = a.get(prefix..)?;
+    let b_rest = b.get(prefix..)?;
     let suffix = common_suffix_bytes(a_rest, b_rest);
-    let a_mid = &a_rest[..a_rest.len() - suffix];
-    let b_mid = &b_rest[..b_rest.len() - suffix];
+    let a_mid = a_rest.get(..a_rest.len().checked_sub(suffix)?)?;
+    let b_mid = b_rest.get(..b_rest.len().checked_sub(suffix)?)?;
     let a_mid_off = a_off + prefix;
     let b_mid_off = b_off + prefix;
     if a_mid.is_empty() || b_mid.is_empty() {
@@ -143,16 +105,14 @@ fn diff_chars(a: &str, a_off: usize, b: &str, b_off: usize, ops: &mut Vec<Op>) {
             a_mid_off + a_mid.len()..a_mid_off + a_mid.len(),
             b_mid_off..b_mid_off + b_mid.len(),
         );
+    } else if a_mid.len() + b_mid.len() > CHAR_DIFF_LIMIT {
+        // Line alignment only refines hunks within the limit, so it cannot recurse again.
+        diff_lines(a_mid, a_mid_off, b_mid, b_mid_off, ops)?;
     } else {
         let (a_chars, a_pos) = char_positions(a_mid, a_mid_off);
         let (b_chars, b_pos) = char_positions(b_mid, b_mid_off);
-        for op in myers(&a_chars, &b_chars) {
-            push_op(
-                ops,
-                op.tag,
-                a_pos[op.old.start]..a_pos[op.old.end],
-                b_pos[op.new.start]..b_pos[op.new.end],
-            );
+        for op in myers(&a_chars, &b_chars)? {
+            push_op(ops, op.tag, byte_range(&a_pos, op.old)?, byte_range(&b_pos, op.new)?);
         }
     }
     if suffix > 0 {
@@ -160,6 +120,7 @@ fn diff_chars(a: &str, a_off: usize, b: &str, b_off: usize, ops: &mut Vec<Op>) {
         let b_tail = b_mid_off + b_mid.len();
         push_op(ops, Tag::Equal, a_tail..a_tail + suffix, b_tail..b_tail + suffix);
     }
+    Some(())
 }
 
 fn common_prefix_bytes(a: &str, b: &str) -> usize {
@@ -223,36 +184,45 @@ struct Op {
     new: Range<usize>,
 }
 
-fn myers<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Op> {
-    let max_d = (old.len() + new.len()).div_ceil(2) + 1;
+fn myers<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<Op>> {
+    // Bound both diagonal storage and search on unrelated multiline snapshots.
+    // Every character-level hunk still fits in the full search.
+    let budget = old.len().saturating_add(new.len()).min(CHAR_DIFF_LIMIT);
+    let max_d = budget / 2 + budget % 2 + 1;
     let mut forward = V::new(max_d);
     let mut backward = V::new(max_d);
     let mut ops = Vec::new();
-    conquer(old, 0..old.len(), new, 0..new.len(), &mut forward, &mut backward, &mut ops);
-    ops
+    conquer(old, 0..old.len(), new, 0..new.len(), &mut forward, &mut backward, &mut ops)?;
+    Some(ops)
 }
 
 struct V {
-    offset: isize,
+    offset: usize,
     v: Vec<usize>,
 }
 
 impl V {
     fn new(max_d: usize) -> Self {
-        Self { offset: max_d as isize, v: vec![0; 2 * max_d + 1] }
+        // max_d is bounded by ceil(CHAR_DIFF_LIMIT / 2) + 1.
+        Self { offset: max_d, v: vec![0; 2 * max_d + 1] }
     }
-}
 
-impl Index<isize> for V {
-    type Output = usize;
-    fn index(&self, k: isize) -> &usize {
-        &self.v[(k + self.offset) as usize]
+    fn get(&self, k: isize) -> Option<usize> {
+        self.v.get(self.offset.checked_add_signed(k)?).copied()
     }
-}
 
-impl IndexMut<isize> for V {
-    fn index_mut(&mut self, k: isize) -> &mut usize {
-        &mut self.v[(k + self.offset) as usize]
+    fn set(&mut self, k: isize, x: usize) -> Option<()> {
+        *self.v.get_mut(self.offset.checked_add_signed(k)?)? = x;
+        Some(())
+    }
+
+    fn advance(&self, k: isize, d: isize) -> Option<(usize, usize)> {
+        let x = if k == -d || (k != d && self.get(k - 1)? < self.get(k + 1)?) {
+            self.get(k + 1)?
+        } else {
+            self.get(k - 1)?.checked_add(1)?
+        };
+        Some((x, x.checked_add_signed(-k)?))
     }
 }
 
@@ -272,27 +242,33 @@ fn conquer<T: PartialEq>(
     forward: &mut V,
     backward: &mut V,
     ops: &mut Vec<Op>,
-) {
-    let head = prefix(&old[o.start..o.end], &new[n.start..n.end]);
+) -> Option<()> {
+    let head = prefix(old.get(o.clone())?, new.get(n.clone())?);
     push_op(ops, Tag::Equal, o.start..o.start + head, n.start..n.start + head);
     o.start += head;
     n.start += head;
-    let tail = suffix(&old[o.start..o.end], &new[n.start..n.end]);
+    let tail = suffix(old.get(o.clone())?, new.get(n.clone())?);
     o.end -= tail;
     n.end -= tail;
     let tail_old = o.end..o.end + tail;
     let tail_new = n.end..n.end + tail;
-    if o.is_empty() || n.is_empty() {
+    let split = if o.is_empty() || n.is_empty() {
+        None
+    } else {
+        middle_snake(old, &o, new, &n, forward, backward)
+    };
+    if let Some((x, y)) = split {
+        conquer(old, o.start..x, new, n.start..y, forward, backward, ops)?;
+        conquer(old, x..o.end, new, y..n.end, forward, backward, ops)?;
+    } else {
+        // Above the edit budget, show the whole unmatched region as a replacement.
         let o_end = o.end;
         let n_start = n.start;
         push_op(ops, Tag::Delete, o, n_start..n_start);
         push_op(ops, Tag::Insert, o_end..o_end, n);
-    } else {
-        let (x, y) = middle_snake(old, &o, new, &n, forward, backward);
-        conquer(old, o.start..x, new, n.start..y, forward, backward, ops);
-        conquer(old, x..o.end, new, y..n.end, forward, backward, ops);
     }
     push_op(ops, Tag::Equal, tail_old, tail_new);
+    Some(())
 }
 
 fn middle_snake<T: PartialEq>(
@@ -302,67 +278,69 @@ fn middle_snake<T: PartialEq>(
     n: &Range<usize>,
     forward: &mut V,
     backward: &mut V,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     let (rows, cols) = (o.len(), n.len());
-    let delta = rows as isize - cols as isize;
+    let (Ok(height), Ok(width)) = (isize::try_from(rows), isize::try_from(cols)) else {
+        return None;
+    };
+    let delta = height - width;
     let odd = delta & 1 == 1;
-    forward[1] = 0;
-    backward[1] = 0;
-    for d in 0..=(rows + cols).div_ceil(2) as isize {
+    forward.set(1, 0)?;
+    backward.set(1, 0)?;
+    let Ok(limit) = isize::try_from(forward.offset.checked_sub(1)?) else {
+        return None;
+    };
+    if delta.abs() > 2 * limit {
+        return None;
+    }
+    // Only split at a point inside the grid that shrinks both recursive problems.
+    let split = |x: usize, y: usize| {
+        if x > rows || y > cols || (x == 0 && y == 0) || (x == rows && y == cols) {
+            return None;
+        }
+        Some((o.start + x, n.start + y))
+    };
+    for d in 0..=limit {
         for k in (-d..=d).rev().step_by(2) {
-            let mut x = if k == -d || (k != d && forward[k - 1] < forward[k + 1]) {
-                forward[k + 1]
-            } else {
-                forward[k - 1] + 1
-            };
-            let y = (x as isize - k) as usize;
+            let (mut x, y) = forward.advance(k, d)?;
             let start = (x, y);
             if x < rows && y < cols {
-                x += prefix(&old[o.start + x..o.end], &new[n.start + y..n.end]);
+                x += prefix(old.get(o.start + x..o.end)?, new.get(n.start + y..n.end)?);
             }
-            forward[k] = x;
-            if odd && (k - delta).abs() < d && forward[k] + backward[-(k - delta)] >= rows {
-                return (o.start + start.0, n.start + start.1);
+            forward.set(k, x)?;
+            if odd && (k - delta).abs() < d && backward.get(delta - k)? >= rows.saturating_sub(x) {
+                return split(start.0, start.1);
             }
         }
         for k in (-d..=d).rev().step_by(2) {
-            let mut x = if k == -d || (k != d && backward[k - 1] < backward[k + 1]) {
-                backward[k + 1]
-            } else {
-                backward[k - 1] + 1
-            };
-            let mut y = (x as isize - k) as usize;
+            let (mut x, mut y) = backward.advance(k, d)?;
             if x < rows && y < cols {
-                let run = suffix(&old[o.start..o.end - x], &new[n.start..n.end - y]);
+                let run = suffix(old.get(o.start..o.end - x)?, new.get(n.start..n.end - y)?);
                 x += run;
                 y += run;
             }
-            backward[k] = x;
-            if !odd && (k - delta).abs() <= d && backward[k] + forward[-(k - delta)] >= rows {
-                return (o.end - x, n.end - y);
+            backward.set(k, x)?;
+            if !odd && (k - delta).abs() <= d && forward.get(delta - k)? >= rows.saturating_sub(x) {
+                return split(rows.checked_sub(x)?, cols.checked_sub(y)?);
             }
         }
     }
-    unreachable!("the forward and backward searches of Myers' algorithm always meet")
+    None
 }
 
 fn push_op(ops: &mut Vec<Op>, tag: Tag, old: Range<usize>, new: Range<usize>) {
     if old.is_empty() && new.is_empty() {
         return;
     }
-    if tag == Tag::Delete
-        && let Some(last) = ops.last()
-        && last.tag == Tag::Insert
-    {
-        let Some(insert) = ops.pop() else { return };
-        let old_end = old.end;
-        push_op(ops, Tag::Delete, old, insert.new.start..insert.new.start);
-        push_op(ops, Tag::Insert, old_end..old_end, insert.new);
-        return;
+    if tag == Tag::Delete && ops.last().is_some_and(|last| last.tag == Tag::Insert) {
+        if let Some(insert) = ops.pop() {
+            let old_end = old.end;
+            push_op(ops, Tag::Delete, old, insert.new.start..insert.new.start);
+            push_op(ops, Tag::Insert, old_end..old_end, insert.new);
+            return;
+        }
     }
-    if let Some(last) = ops.last_mut()
-        && last.tag == tag
-    {
+    if let Some(last) = ops.last_mut().filter(|last| last.tag == tag) {
         debug_assert_eq!(last.old.end, old.start);
         debug_assert_eq!(last.new.end, new.start);
         last.old.end = old.end;

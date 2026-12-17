@@ -91,7 +91,7 @@ pub(crate) fn expand(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
     if out.call.attr_args().is_some() {
         return refuse(out, TAKES_NO_ARGS, None);
     }
-    let Some(name) = static_name(input) else {
+    let Some((name, token)) = static_name(input).and_then(|at| input.tokens().get(at).map(|t| (at, t))) else {
         let at = (!input.tokens().is_empty()).then_some(TokenOrigin::Input(0));
         return refuse(out, NOT_STATIC, at);
     };
@@ -103,10 +103,13 @@ pub(crate) fn expand(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
         out.made_code(symbol.name, MADE)?;
         out.made_code(symbol.params, MADE)?;
         out.made_code(symbol.ret, MADE)?;
+        // SAFETY: The generated unsafe allocator entry points take the runtime's
+        // valid size/alignment pair. Deallocation and reallocation also require
+        // a live pointer from this allocator with that layout. Forward those
+        // arguments unchanged to the same static's GlobalAlloc implementation.
         out.made_code("{ unsafe { $crate::alloc::GlobalAlloc::", MADE)?;
         out.made_code(symbol.method, MADE)?;
         out.made_code("(&", MADE)?;
-        let token = &input.tokens()[name];
         let ident = token.kind.with_spacing(crate::tokens::Spacing::Alone);
         out.push(ident, input.text_of(token), TokenOrigin::Input(index(name)))?;
         out.made_code(",", MADE)?;

@@ -122,7 +122,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
         leaf_crate: "blaze_hash",
         category: BatteryCategory::Data,
         std_drop_in: true,
-        note: "use `bstd::hash::FixedState` (foldhash) or `bstd::hash::SipKey` for DoS-resistant hashing with zero ambient seed",
+        note: "use `bstd::hash::FixedState` for deterministic hashing or a caller-seeded `bstd::hash::SipKey` for untrusted keys",
     },
     BatteryReplacement {
         external_crate: "aho_corasick",
@@ -343,7 +343,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
     BatteryReplacement {
         external_crate: "globset",
         bstd_path: "bstd::glob",
-        leaf_crate: "blaze_glob",
+        leaf_crate: "bstd",
         category: BatteryCategory::Search,
         std_drop_in: true,
         note: "use `bstd::glob::GlobSet` for bounded multi-pattern glob matching with zero regex bloat",
@@ -398,11 +398,11 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
     },
     BatteryReplacement {
         external_crate: "indexmap",
-        bstd_path: "bstd::map",
+        bstd_path: "bstd::cap",
         leaf_crate: "blaze_hash",
         category: BatteryCategory::Data,
-        std_drop_in: true,
-        note: "use `bstd::map::OrderMap` / `bstd::set::OrderSet` for insertion-ordered maps/sets with explicit hashers and allocators",
+        std_drop_in: false,
+        note: "use `bstd::cap::{OrderMap, OrderSet}` with `using alloc: Alloc<'_>` for insertion-ordered maps and sets",
     },
     BatteryReplacement {
         external_crate: "ipnet",
@@ -463,7 +463,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
     BatteryReplacement {
         external_crate: "parking_lot",
         bstd_path: "bstd::sync",
-        leaf_crate: "blaze_core",
+        leaf_crate: "bstd",
         category: BatteryCategory::Concurrency,
         std_drop_in: false,
         note: "use `bstd::sync::{Lock, RwLock, RankedLock, Swap, Flight}` for named, ranked, deadline-bounded synchronization",
@@ -519,7 +519,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
     BatteryReplacement {
         external_crate: "regex",
         bstd_path: "bstd::regex",
-        leaf_crate: "bstd",
+        leaf_crate: "blaze_regex",
         category: BatteryCategory::Search,
         std_drop_in: true,
         note: "use `bstd::regex` for linear-time Thompson NFA/PikeVM regex matching with bounded step budgets",
@@ -618,7 +618,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
         leaf_crate: "blaze_kit",
         category: BatteryCategory::Data,
         std_drop_in: true,
-        note: "use `bstd::vec::InlineVec` (or `bstd::vec::FixedVec`) for inline-storage vectors with explicit allocators",
+        note: "use `bstd::vec::FixedVec` for a fixed inline bound or `bstd::vec::InlineVec` to spill into a caller-provided allocator",
     },
     BatteryReplacement {
         external_crate: "snap",
@@ -853,26 +853,27 @@ pub fn lookup_external_crate_index(external_crate: &str) -> Option<usize> {
     if len < MIN_CRATE_LEN || len > MAX_CRATE_LEN {
         return None;
     }
-    let first = bytes[0];
+    let &first = bytes.first()?;
     if !first.is_ascii_lowercase() {
         return None;
     }
-    let (start, end) = FIRST_LETTER_RANGES[usize::from(first - b'a')];
+    let &(start, end) = FIRST_LETTER_RANGES.get(usize::from(first - b'a'))?;
     if start == end {
         return None;
     }
     let start = usize::from(start);
     let end = usize::from(end);
-    BATTERY_REPLACEMENTS[start..end]
-        .binary_search_by_key(&external_crate, |entry| entry.external_crate)
-        .ok()
-        .map(|offset| start + offset)
+    let bucket = BATTERY_REPLACEMENTS.get(start..end)?;
+    match bucket.binary_search_by_key(&external_crate, |entry| entry.external_crate) {
+        Ok(offset) => Some(start + offset),
+        Err(_) => None,
+    }
 }
 
 /// Looks up `external_crate` in [`BATTERY_REPLACEMENTS`] in O(log N) with zero runtime allocation.
 #[inline]
 pub fn lookup_external_crate(external_crate: &str) -> Option<&'static BatteryReplacement> {
-    lookup_external_crate_index(external_crate).map(|idx| &BATTERY_REPLACEMENTS[idx])
+    BATTERY_REPLACEMENTS.get(lookup_external_crate_index(external_crate)?)
 }
 
 #[cfg(test)]
@@ -880,7 +881,10 @@ mod tests {
     use alloc::string::String;
     use core::fmt::Write;
 
-    use super::*;
+    use super::{
+        BATTERY_REPLACEMENTS, BatteryCategory, format_tab_row, lookup_external_crate,
+        lookup_external_crate_index,
+    };
 
     #[test]
     fn registry_is_strictly_sorted_unique_and_well_formed() {
@@ -912,6 +916,16 @@ mod tests {
     }
 
     #[test]
+    fn ordered_collections_require_allocator_capability() -> Result<(), &'static str> {
+        let ordered = lookup_external_crate("indexmap").ok_or("indexmap missing")?;
+        assert_eq!(ordered.bstd_path, "bstd::cap");
+        assert_eq!(ordered.leaf_crate, "blaze_hash");
+        assert!(!ordered.std_drop_in);
+        assert!(ordered.note.contains("using alloc"));
+        Ok(())
+    }
+
+    #[test]
     fn non_battery_names_return_none() {
         for miss in [
             "",
@@ -939,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn category_as_str_and_tab_row_formatting() {
+    fn category_as_str_and_tab_row_formatting() -> Result<(), &'static str> {
         assert_eq!(BatteryCategory::Format.as_str(), "format");
         assert_eq!(BatteryCategory::Compression.as_str(), "compression");
         assert_eq!(BatteryCategory::Encoding.as_str(), "encoding");
@@ -951,24 +965,23 @@ mod tests {
         assert_eq!(BatteryCategory::Data.as_str(), "data");
         assert_eq!(BatteryCategory::Vcs.as_str(), "vcs");
 
-        let json = lookup_external_crate("serde_json").expect("serde_json mapped");
+        let json = lookup_external_crate("serde_json").ok_or("serde_json missing")?;
         assert_eq!(json.bstd_path, "bstd::json");
         assert_eq!(json.leaf_crate, "blaze_json");
         assert!(json.std_drop_in);
 
         let mut row = String::new();
-        format_tab_row(json, &mut row).expect("format_tab_row");
-        let cols: alloc::vec::Vec<&str> = row.split('\t').collect();
-        assert_eq!(cols.len(), 6);
-        assert_eq!(cols[0], "serde_json");
-        assert_eq!(cols[1], "bstd::json");
-        assert_eq!(cols[2], "blaze_json");
-        assert_eq!(cols[3], "format");
-        assert_eq!(cols[4], "true");
-        assert!(cols[5].contains("bstd::json"));
+        assert_eq!(format_tab_row(json, &mut row), Ok(()));
+        let mut cols = row.split('\t');
+        for expected in ["serde_json", "bstd::json", "blaze_json", "format", "true"] {
+            assert_eq!(cols.next(), Some(expected));
+        }
+        assert!(cols.next().is_some_and(|note| note.contains("bstd::json")));
+        assert_eq!(cols.next(), None);
 
         let mut via_display = String::new();
-        write!(&mut via_display, "{}", json.tab_row()).expect("Display TabRow");
+        assert_eq!(write!(&mut via_display, "{}", json.tab_row()), Ok(()));
         assert_eq!(via_display, row);
+        Ok(())
     }
 }

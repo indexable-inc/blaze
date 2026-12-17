@@ -95,18 +95,7 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; SHA256_LEN] {
 }
 
 /// Constant-time equality comparison for equal-length byte slices (e.g. MACs and digests).
-#[inline(never)]
-#[must_use]
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    core::hint::black_box(diff) == 0
-}
+pub use crate::secret::ct_eq_bytes as ct_eq;
 
 // ---------------------------------------------------------------------------
 // XXH32 & XXH64 (Yann Collet's xxHash specification)
@@ -199,15 +188,14 @@ impl Xxh32 {
                 self.buf_len += bytes.len();
                 return self;
             }
-            if let Some((head, tail)) = bytes.split_at_checked(need) {
-                if let Some(dst) = self.buf.get_mut(self.buf_len..16) {
-                    dst.copy_from_slice(head);
-                }
-                let stripe = self.buf;
-                self.consume_stripe(&stripe);
-                self.buf_len = 0;
-                bytes = tail;
+            let (head, tail) = bytes.split_at(need);
+            if let Some(dst) = self.buf.get_mut(self.buf_len..16) {
+                dst.copy_from_slice(head);
             }
+            let stripe = self.buf;
+            self.consume_stripe(&stripe);
+            self.buf_len = 0;
+            bytes = tail;
         }
 
         let mut chunks = bytes.chunks_exact(16);
@@ -240,7 +228,8 @@ impl Xxh32 {
         h = h.wrapping_add(u32::from_le_bytes([l0, l1, l2, l3]));
 
         let mut rem = self.buf.get(..self.buf_len).unwrap_or(&[]);
-        while let Some((head, tail)) = rem.split_at_checked(4) {
+        while rem.len() >= 4 {
+            let (head, tail) = rem.split_at(4);
             h = h
                 .wrapping_add(read_u32_le(head).wrapping_mul(XXH32_P3))
                 .rotate_left(17)

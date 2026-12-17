@@ -1,4 +1,4 @@
-//! The evaluator's soft IEEE floats ([`super::float`]) against what Rust's floats are.
+//! The evaluator's soft IEEE floats ([`crate::arith::float`]) against what Rust's floats are.
 //!
 //! The rule (the pinned library, core/src/primitive_docs.rs, `f32`): "When a primitive
 //! operation (addition, subtraction, multiplication, or division) is performed on this type,
@@ -19,7 +19,8 @@
 //! needs no other implementation of binary16 arithmetic. Its two conversions are written here
 //! independently of the code under test.
 
-use super::float::float_bin;
+use crate::tests::must_ok_msg;
+use crate::arith::float::{float_bin, float_convert, float_to_int, float_unary, int_to_float};
 use crate::{Op, Ty};
 
 /// A seeded splitmix64: the same pairs on every run and machine.
@@ -48,23 +49,22 @@ const F64_EDGES: [u64; 12] = [
     0x7FF8_0000_0000_0000,
 ];
 
-fn f32_host(op: Op, a: f32, b: f32) -> f32 {
-    match op {
-        Op::Fadd => a + b,
-        Op::Fsub => a - b,
-        Op::Fmul => a * b,
-        Op::Fdiv => a / b,
-        _ => a % b,
-    }
-}
-
-fn f64_host(op: Op, a: f64, b: f64) -> f64 {
-    match op {
-        Op::Fadd => a + b,
-        Op::Fsub => a - b,
-        Op::Fmul => a * b,
-        Op::Fdiv => a / b,
-        _ => a % b,
+fn host<T>(op: Op, a: T, b: T) -> T
+where
+    T: core::ops::Add<Output = T> + core::ops::Sub<Output = T> + core::ops::Mul<Output = T>
+        + core::ops::Div<Output = T> + core::ops::Rem<Output = T>,
+{
+    if op == Op::Fadd {
+        a + b
+    } else if op == Op::Fsub {
+        a - b
+    } else if op == Op::Fmul {
+        a * b
+    } else if op == Op::Fdiv {
+        a / b
+    } else {
+        assert_eq!(op, Op::Frem);
+        a % b
     }
 }
 
@@ -74,14 +74,14 @@ fn f32_pair(seq: &mut Seq) -> (u32, u32) {
     let pick = |seq: &mut Seq| {
         let r = seq.next();
         match r % 8 {
-            0 => F32_EDGES[(r >> 8) as usize % F32_EDGES.len()],
-            _ => (r >> 32) as u32,
+            0 => F32_EDGES[must_ok_msg(usize::try_from((r >> 8) % crate::size64(F32_EDGES.len())), "edge index")],
+            _ => must_ok_msg(u32::try_from(r >> 32), "upper word"),
         }
     };
     let a = pick(seq);
     let b = match seq.next() % 2 {
         0 => pick(seq),
-        _ => (a & 0xFF80_0000) ^ ((seq.next() as u32) & 0x00FF_FFFF),
+        _ => (a & 0xFF80_0000) ^ must_ok_msg(u32::try_from(seq.next() & 0x00FF_FFFF), "low 24 bits"),
     };
     (a, b)
 }
@@ -90,7 +90,7 @@ fn f64_pair(seq: &mut Seq) -> (u64, u64) {
     let pick = |seq: &mut Seq| {
         let r = seq.next();
         match r % 8 {
-            0 => F64_EDGES[(r >> 8) as usize % F64_EDGES.len()],
+            0 => F64_EDGES[must_ok_msg(usize::try_from((r >> 8) % crate::size64(F64_EDGES.len())), "edge index")],
             _ => seq.next(),
         }
     };
@@ -113,9 +113,9 @@ fn f32_matches_host() {
     for _ in 0..10_000 {
         let (a, b) = f32_pair(&mut seq);
         for op in OPS {
-            let host = f32_host(op, f32::from_bits(a), f32::from_bits(b));
-            let soft = float_bin(op, Ty::F32, u128::from(a), u128::from(b)).expect("a modeled f32 operation");
-            let soft = f32::from_bits(soft as u32);
+            let host = host(op, f32::from_bits(a), f32::from_bits(b));
+            let soft = must_ok_msg(float_bin(op, Ty::F32, u128::from(a), u128::from(b)), "a modeled f32 operation");
+            let soft = f32::from_bits(must_ok_msg(u32::try_from(soft), "binary32 result"));
             assert!(
                 (host.is_nan() && soft.is_nan()) || host.to_bits() == soft.to_bits(),
                 "f32 {}: {a:#010x}, {b:#010x}: host {:#010x}, soft {:#010x}",
@@ -126,9 +126,9 @@ fn f32_matches_host() {
         }
         let (a, b) = f64_pair(&mut seq);
         for op in OPS {
-            let host = f64_host(op, f64::from_bits(a), f64::from_bits(b));
-            let soft = float_bin(op, Ty::F64, u128::from(a), u128::from(b)).expect("a modeled f64 operation");
-            let soft = f64::from_bits(soft as u64);
+            let host = host(op, f64::from_bits(a), f64::from_bits(b));
+            let soft = must_ok_msg(float_bin(op, Ty::F64, u128::from(a), u128::from(b)), "a modeled f64 operation");
+            let soft = f64::from_bits(must_ok_msg(u64::try_from(soft), "binary64 result"));
             assert!(
                 (host.is_nan() && soft.is_nan()) || host.to_bits() == soft.to_bits(),
                 "f64 {}: {a:#018x}, {b:#018x}: host {:#018x}, soft {:#018x}",
@@ -148,14 +148,14 @@ fn widen(h: u16) -> f32 {
         (0x1F, 0) => f32::from_bits(sign | 0x7F80_0000),
         (0x1F, _) => f32::NAN,
         // A subnormal: `f * 2^-24`, both factors exact in binary32 (0x3380_0000 is 2^-24).
-        (0, _) => f32::from_bits(sign | (f32::from_bits(0x3380_0000) * f as f32).to_bits()),
+        (0, _) => f32::from_bits(sign | (f32::from_bits(0x3380_0000) * f32::from(h & 0x3FF)).to_bits()),
         _ => f32::from_bits(sign | ((e + 127 - 15) << 23) | (f << 13)),
     }
 }
 
 /// binary32 to binary16, rounded to nearest, ties to even.
 fn narrow(x: f32) -> u16 {
-    let sign = ((x.to_bits() >> 16) & 0x8000) as u16;
+    let sign = u16::from(x.is_sign_negative()) << 15;
     if x.is_nan() {
         return 0x7E00;
     }
@@ -167,18 +167,19 @@ fn narrow(x: f32) -> u16 {
     }
     if a < f32::from_bits(0x3880_0000) {
         // Below 2^-14, binary16's subnormals: count units of 2^-24, scaled exactly.
-        let units = (a * f32::from_bits(0x4B80_0000)).round_ties_even();
-        return sign | units as u16;
+        // Adding 2^23 rounds to units with ties to even. The fraction holds the count.
+        let units = a * f32::from_bits(0x4B80_0000) + f32::from_bits(0x4B00_0000);
+        return sign | must_ok_msg(u16::try_from(units.to_bits() - 0x4B00_0000), "at most 1024 units");
     }
     let bits = a.to_bits();
-    let e = (bits >> 23) as i32 - 127;
+    let e = (bits >> 23) - (127 - 15);
     let m = bits & 0x7F_FFFF;
     let (mut r, rest) = (m >> 13, m & 0x1FFF);
     if rest > 0x1000 || (rest == 0x1000 && r & 1 == 1) {
         r += 1;
     }
     // A carry out of the fraction moves into the exponent field, as the encoding allows.
-    sign | ((((e + 15) as u32) << 10) + r) as u16
+    sign | must_ok_msg(u16::try_from((e << 10) + r), "binary16 magnitude")
 }
 
 /// Every binary16 `a` (all 2^16) with 64 seeded `b`, through `fadd`, `fsub`, `fmul` and
@@ -189,12 +190,13 @@ fn narrow(x: f32) -> u16 {
 #[test]
 fn f16_via_f32_exact() {
     let mut seq = Seq(0x00F1_6F16_0000_0016);
-    let bs: [u16; 64] = core::array::from_fn(|_| seq.next() as u16);
+    let bs: [u16; 64] = core::array::from_fn(|_| must_ok_msg(u16::try_from(seq.next() & 0xffff), "low 16 bits"));
     for a in 0..=u16::MAX {
         for &b in &bs {
             for op in [Op::Fadd, Op::Fsub, Op::Fmul, Op::Fdiv] {
-                let want = narrow(f32_host(op, widen(a), widen(b)));
-                let got = float_bin(op, Ty::F16, u128::from(a), u128::from(b)).expect("a modeled f16 operation") as u16;
+                let want = narrow(host(op, widen(a), widen(b)));
+                let bits = must_ok_msg(float_bin(op, Ty::F16, u128::from(a), u128::from(b)), "a modeled f16 operation");
+                let got = must_ok_msg(u16::try_from(bits), "binary16 result");
                 let nan = |h: u16| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
                 assert!(
                     (nan(want) && nan(got)) || want == got,
@@ -202,6 +204,83 @@ fn f16_via_f32_exact() {
                     op.name(),
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn extrema_and_signaling_nans() {
+    for (ty, exp, frac) in [(Ty::F16, 5, 10), (Ty::F32, 8, 23), (Ty::F64, 11, 52), (Ty::F128, 15, 112)] {
+        let sign = 1u128 << (exp + frac);
+        let inf = sign - (1 << frac);
+        let snan = inf | 1;
+        let quiet = inf | (1 << (frac - 1));
+        for (a, b) in [(0, sign), (sign, 0)] {
+            for op in [Op::FminNum, Op::Fminimum] {
+                assert_eq!(float_bin(op, ty, a, b), Ok(sign));
+            }
+            for op in [Op::FmaxNum, Op::Fmaximum] {
+                assert_eq!(float_bin(op, ty, a, b), Ok(0));
+            }
+        }
+        for op in [Op::FminNum, Op::FmaxNum] {
+            assert_eq!(float_bin(op, ty, snan, 1), Ok(1));
+            assert_eq!(float_bin(op, ty, quiet, snan), Ok(quiet));
+        }
+        for op in [Op::Fminimum, Op::Fmaximum] {
+            assert_eq!(float_bin(op, ty, 1, snan), Ok(quiet));
+        }
+        assert_eq!(float_bin(Op::Fcopysign, ty, snan, sign), Ok(sign | snan));
+        assert_eq!(float_unary(Op::Fneg, ty, snan), Ok(sign | snan));
+        assert_eq!(float_unary(Op::Fabs, ty, sign | snan), Ok(snan));
+        assert_eq!(float_unary(Op::Sqrt, ty, snan), Ok(quiet));
+        assert_eq!(float_unary(Op::Sqrt, ty, sign), Ok(sign));
+    }
+    assert_eq!(float_convert(Op::Fpext, Ty::F16, Ty::F32, 0x7c01), Ok(0x7fc0_0000));
+    assert_eq!(float_convert(Op::Fptrunc, Ty::F64, Ty::F16, 0x7ff0_0000_0000_0001), Ok(0x7e00));
+}
+
+#[test]
+fn integer_endpoints_after_truncation() {
+    for width in 1u32..=128 {
+        let min = 1u128 << (width - 1);
+        let mask = min | (min - 1);
+        let upper = u128::from(16383 + width - 1) << 112;
+        let negative = 1u128 << 127;
+        assert_eq!(float_to_int(Op::FptoSi, Ty::F128, upper, width), Ok((min - 1, false)));
+        assert_eq!(float_to_int(Op::FptoSi, Ty::F128, upper | negative, width), Ok((min, true)));
+        assert_eq!(float_to_int(Op::FptoUi, Ty::F128, upper + (1 << 112), width), Ok((mask, false)));
+        assert_eq!(int_to_float(Op::SitoFp, min, width, Ty::F128), Ok(upper | negative));
+        assert_eq!(int_to_float(Op::UitoFp, min, width, Ty::F128), Ok(upper));
+    }
+    assert_eq!(int_to_float(Op::UitoFp, 65519, 16, Ty::F16), Ok(0x7bff));
+    assert_eq!(int_to_float(Op::UitoFp, 65520, 16, Ty::F16), Ok(0x7c00));
+    assert_eq!(float_to_int(Op::FptoUi, Ty::F16, 0xbbff, 1), Ok((0, true)));
+    assert_eq!(float_to_int(Op::FptoSi, Ty::F16, 0xfc00, 1), Ok((1, false)));
+    assert_eq!(float_to_int(Op::FptoSi, Ty::F64, 0x43e0_0000_0000_0000, 64), Ok((u128::from(i64::MAX.unsigned_abs()), false)));
+}
+
+#[test]
+fn square_root_and_integral_rounding() {
+    // The least subnormal is 2^-16494 in binary128 and 2^-24 in binary16.
+    assert_eq!(float_unary(Op::Sqrt, Ty::F128, 1), Ok((16383u128 - 8247) << 112));
+    assert_eq!(float_unary(Op::Sqrt, Ty::F16, 1), Ok(3 << 10));
+    assert_eq!(float_unary(Op::Sqrt, Ty::F128, 0x4000 << 112), Ok(0x3fff_6a09_e667_f3bc_c908_b2fb_1366_ea95));
+    assert_eq!(float_unary(Op::Nearest, Ty::F16, 0xb800), Ok(0x8000));
+    assert_eq!(float_unary(Op::Fround, Ty::F16, 0xb800), Ok(0xbc00));
+    let mut seq = Seq(0x3578_38b4_2a31_e352);
+    for _ in 0..2048 {
+        let bits = seq.next();
+        let x = f64::from_bits(bits);
+        if !x.is_nan() {
+            for (op, expected) in [
+                (Op::Floor, x.floor()), (Op::Ceil, x.ceil()), (Op::Ftrunc, x.trunc()),
+                (Op::Nearest, x.round_ties_even()), (Op::Fround, x.round()),
+            ] {
+                assert_eq!(float_unary(op, Ty::F64, u128::from(bits)), Ok(u128::from(expected.to_bits())));
+            }
+            let y = x.abs();
+            assert_eq!(float_unary(Op::Sqrt, Ty::F64, u128::from(y.to_bits())), Ok(u128::from(y.sqrt().to_bits())));
         }
     }
 }

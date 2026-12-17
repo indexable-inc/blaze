@@ -11,8 +11,8 @@ const STATICS: [&str; 3] = ["a", "b", "a"];
 
 fn shape() -> Shape {
     Shape {
-        statics: STATICS.len() as u32,
-        static_bytes: |id| STATICS[id as usize - 1].as_bytes(),
+        statics: u32::try_from(STATICS.len()).unwrap(),
+        static_bytes: |id| STATICS[usize::try_from(id).unwrap() - 1].as_bytes(),
         key: order_key,
     }
 }
@@ -33,6 +33,44 @@ fn compiled_in_values_are_their_ids() {
     assert_eq!(table.intern(b"c"), 4);
     assert_eq!(table.end(), 5);
     assert_eq!(table.key(4), order_key(b"c"));
+}
+
+#[test]
+fn a_panicking_key_leaves_the_last_id_available() {
+    let table = Table::new_overlay_only(Shape {
+        statics: u32::MAX - 2,
+        key: |bytes| {
+            assert_ne!(bytes, b"reject");
+            order_key(bytes)
+        },
+        ..shape()
+    });
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| table.intern(b"reject")));
+    assert!(result.is_err());
+    assert_eq!(table.end(), u32::MAX - 1);
+    assert_eq!(table.find(b"reject"), None);
+    assert_eq!(table.intern(b"last"), u32::MAX - 1);
+}
+
+#[test]
+fn exhausted_ids_never_wrap_or_reuse_a_slot() {
+    let table = Table::new_overlay_only(Shape { statics: u32::MAX - 2, ..shape() });
+    let last = table.intern(b"last");
+    assert_eq!(last, u32::MAX - 1);
+    for _ in 0..2 {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| table.intern(b"overflow")));
+        assert!(result.is_err());
+        assert_eq!(table.end(), u32::MAX);
+        assert_eq!(table.find(b"overflow"), None);
+        assert_eq!(table.intern(b"last"), last);
+        assert_eq!(table.bytes(last), b"last");
+    }
+}
+
+#[test]
+#[should_panic(expected = "too many compiled-in values")]
+fn compiled_in_ids_cannot_wrap_the_first_overlay_id() {
+    Table::new_overlay_only(Shape { statics: u32::MAX, ..shape() });
 }
 
 #[test]
@@ -125,7 +163,10 @@ fn names_with_one_name_hash(n: usize) -> Vec<String> {
     assert_eq!(NAME_K.wrapping_mul(inverse), 1);
     let before = STATE.rotate_right(26).wrapping_mul(inverse);
     let hex = |word: u64| -> [u8; 8] {
-        std::array::from_fn(|at| b"0123456789abcdef"[(word >> (4 * at)) as usize & 15])
+        std::array::from_fn(|at| {
+            let nibble = (word >> (4 * at)) & 15;
+            b"0123456789abcdef"[usize::try_from(nibble).unwrap()]
+        })
     };
     let mut names = Vec::with_capacity(n);
     for tries in 0u64.. {
@@ -167,7 +208,7 @@ fn names_with_one_name_hash_take_bounded_probes() {
         assert_eq!(table.find(name.as_bytes()), Some(id));
     }
     let found = probes::take();
-    let bound = 16 * N as u64;
+    let bound = 16 * u64::try_from(N).unwrap();
     for (what, probes) in [("interning", interned), ("finding", found)] {
         assert!(
             probes <= bound,

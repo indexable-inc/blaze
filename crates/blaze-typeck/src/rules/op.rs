@@ -22,7 +22,7 @@ use blaze_own::Alloc;
 
 use crate::body::{BinOp, Expr, UnOp};
 use crate::diag::{About, At, Because, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, IntTy, LangItem, Mutbl, Name, UintTy};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PNode;
@@ -147,20 +147,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// reads it and never decides from how a value is held.
     pub(crate) fn operator_settled_builtin(&mut self, e: ExprId, args: crate::ty::TyList) -> Result<bool, crate::error::CheckError> {
         let n = self.ty.list_len(args);
-        match self.body.expr(e)? {
-            Expr::Binary { op, .. } | Expr::AssignOp { op, .. } if n == 2 => {
-                let lhs = self.ty.list_get(args, 0);
-                let lhs = self.ty.resolve(lhs)?;
-                let rhs = self.ty.list_get(args, 1);
-                let rhs = self.ty.resolve(rhs)?;
-                Ok(self.is_builtin_binop(lhs, rhs, op))
-            }
-            Expr::Unary { op: op @ (UnOp::Neg | UnOp::Not), .. } if n == 1 => {
-                let t = self.ty.list_get(args, 0);
-                let t = self.ty.resolve(t)?;
-                Ok(self.is_err(t) || if op == UnOp::Not { self.is_integral(t) || self.is_bool(t) } else { self.is_neg_builtin(t) })
-            }
-            _ => Ok(false),
+        let node = self.body.expr(e)?;
+        if let Expr::Binary { op, .. } | Expr::AssignOp { op, .. } = node {
+            if n != 2 { return Ok(false) }
+            let lhs = self.ty.list_get(args, 0);
+            let lhs = self.ty.resolve(lhs)?;
+            let rhs = self.ty.list_get(args, 1);
+            let rhs = self.ty.resolve(rhs)?;
+            Ok(self.is_builtin_binop(lhs, rhs, op))
+        } else if let Expr::Unary { op: op @ (UnOp::Neg | UnOp::Not), .. } = node {
+            if n != 1 { return Ok(false) }
+            let t = self.ty.list_get(args, 0);
+            let t = self.ty.resolve(t)?;
+            Ok(self.is_err(t) || if op == UnOp::Not { self.is_integral(t) || self.is_bool(t) } else { self.is_neg_builtin(t) })
+        } else {
+            Ok(false)
         }
     }
 
@@ -192,27 +193,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// rustc op.rs `deref_ty_if_possible`: `T` for `&T` (a shared reference only), else `t`.
     fn peel_shared_ref(&mut self, t: Ty) -> Ty {
-        match self.view(t) {
-            TyView::Ref(Mutbl::Not, inner) => inner,
-            _ => t,
-        }
+        if let TyView::Ref(Mutbl::Not, inner) = self.view(t) { inner } else { t }
     }
 
     /// Records the operator `e` as the call of its trait's method at `[lhs, rhs]`. That is the
     /// row `operator_settled_builtin` drops when the final types are builtin scalars.
     fn push_binop_callee(&mut self, e: ExprId, op: BinOp, assign: bool, lhs: Ty, rhs: Ty) -> Result<(), Stop> {
-        if let Some(item) = op_lang(op, assign)
-            && let Some(tr) = self.lang(item)?
-            && let Some(name) = binop_method(op, assign)
-            && let Some(m) = self.reads.assoc_item(tr, Name::of(name))?
-        {
-            let first_row = self.projected.len();
-            let args = self.mk_list(&[lhs, rhs])?;
-            self.record_callee(e, m.item, args);
-            if !assign && category(op) != Category::Comparison {
-                self.projected.push((e, tr, Some(Name::of("Output")), args));
-            }
-            self.record_lifetime_impls(e, m.item, args, first_row)?;
+        let Some(item) = op_lang(op, assign) else { return Ok(()) };
+        let Some(tr) = self.lang(item)? else { return Ok(()) };
+        let Some(name) = binop_method(op, assign) else { return Ok(()) };
+        let args = self.mk_list(&[lhs, rhs])?;
+        let Some(m) = self.reads.assoc_item(tr, Name::of(name))? else {
+            return self.defer_unknown_operator(e, args);
+        };
+        let first_row = self.projected.len();
+        self.record_callee(e, m.item, args);
+        if !assign && category(op) != Category::Comparison {
+            self.projected.push((e, tr, Some(Name::of("Output")), args));
+        }
+        self.record_lifetime_impls(e, m.item, args, first_row)?;
+        Ok(())
+    }
+
+    // A trait can be available without a method signature. Wait for numeric
+    // fallback before charging an unknown row, just as for a known method.
+    fn defer_unknown_operator(&mut self, e: ExprId, args: crate::ty::TyList) -> Result<(), Stop> {
+        if self.body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default) {
+            self.unresolved_operators.try_push((e, args)).map_err(|r| crate::error::table_alloc(r.why))?;
         }
         Ok(())
     }
@@ -273,7 +280,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let b = self.common.bool_;
         match f.state {
             0 => {
-                self.smartcast_begin_cond();
+                self.smartcast_begin_cond()?;
                 self.resume(f, 1)?;
                 self.push_coercible(lhs, b)?;
                 Ok(Flow::Wait)
@@ -286,7 +293,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Ok(Flow::Wait)
             }
             _ => {
-                self.smartcast_exit_shortcircuit_rhs();
+                self.smartcast_exit_shortcircuit_rhs()?;
                 self.diverges = f.b != 0;
                 Ok(Flow::Done(b))
             }
@@ -315,10 +322,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // `Output` projected, both settled by a later use.
         if self.ty.may_hold(goal, &mut self.reads)? {
             self.register_trait(tr, args, Cause::Expr(e))?;
-            let out = match category(op) {
-                Category::Comparison => self.common.bool_,
-                _ if assign => self.common.unit,
-                _ => self.project(tr, args, Name::of("Output"), Cause::Expr(e))?,
+            let out = if category(op) == Category::Comparison {
+                self.common.bool_
+            } else if assign {
+                self.common.unit
+            } else {
+                self.project(tr, args, Name::of("Output"), Cause::Expr(e))?
             };
             f.a = out.0;
             f.b = 1;
@@ -330,14 +339,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `.Variant(args...)`, `.Variant { fields... }`, optionally wrapped in parentheses or `&`).
     fn is_inferred_variant_expr(&self, mut e: ExprId) -> Result<bool, Stop> {
         for _ in 0..=self.body.exprs.len() {
-            match self.body.expr(e)? {
-                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } => e = inner,
-                Expr::Path(p) | Expr::Struct { path: p, .. } => return Ok(self.body.path(p)?.inferred_enum),
-                Expr::Call { callee, .. } => e = callee,
-                _ => return Ok(false),
+            let expr = self.body.expr(e)?;
+            if let Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Call { callee: inner, .. } = expr {
+                e = inner;
+            } else if let Expr::Path(p) | Expr::Struct { path: p, .. } = expr {
+                return Ok(self.body.path(p)?.inferred_enum);
+            } else {
+                return Ok(false);
             }
         }
-        Ok(false)
+        Err(CheckError::Malformed(Malformed::Expr(e)).into())
     }
 
     /// `check_overloaded_binop` and the builtin fast path. `f.t` holds the left type, `f.u` the
@@ -370,7 +381,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 f.u = rhs_var;
                 f.b = 0;
                 f.a = self.common.err.0;
-                let lhs_shape = builtin_ops::shape(self.view(lhs_ty));
+                let builtin_lhs = self.arithmetic_base(op, lhs_ty);
+                let lhs_shape = builtin_ops::shape(self.view(builtin_lhs));
                 if builtin_ops::defers(op, assign, lhs_shape) {
                     // `f.b == 3`: the left side is integral, floating, `bool` or `char` (a
                     // literal's variable included). The trait is not asked yet: if the right
@@ -426,14 +438,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // operator is the built-in one, with no callee row, no obligation and no
                     // question to the solver. Unifying `{integer}` with `u8` resolves the
                     // variable as the solver's answer would have.
-                    let lhs_shape = builtin_ops::shape(self.view(lhs_ty));
-                    let rhs_shape = builtin_ops::shape(self.view(rhs_ty));
+                    // Arithmetic produces the base integer, never the input refinement.
+                    // Keep the original operand types for overloads and the interval pass.
+                    let builtin_lhs = self.arithmetic_base(op, lhs_ty);
+                    let builtin_rhs = self.arithmetic_base(op, rhs_ty);
+                    let lhs_shape = builtin_ops::shape(self.view(builtin_lhs));
+                    let rhs_shape = builtin_ops::shape(self.view(builtin_rhs));
                     if let Decision::Builtin { unify, yields } = builtin_ops::classify(op, assign, lhs_shape, rhs_shape) {
                         if unify {
-                            self.demand_eq(At::Expr(e), lhs_ty, rhs_ty)?;
+                            self.demand_eq(At::Expr(e), builtin_lhs, builtin_rhs)?;
                         }
                         let value = match yields {
-                            Yields::Left => lhs_ty,
+                            Yields::Left => builtin_lhs,
                             Yields::Bool => self.common.bool_,
                             Yields::Unit => self.common.unit,
                         };
@@ -461,10 +477,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // `is_scalar` on the unpeeled types, as `operator_settled_builtin` does.
                 // A peeled side is taken only once the trait is registered (`f.b == 1`). Where
                 // `&T: Op<..>` cannot hold, the error below is still the trait's (E0369).
-                let (lhs_b, rhs_b) = match (self.peel_shared_ref(lhs_ty), self.peel_shared_ref(rhs_ty)) {
-                    (l, r) if f.b == 1 => (l, r),
-                    _ => (lhs_ty, rhs_ty),
-                };
+                let peeled = (self.peel_shared_ref(lhs_ty), self.peel_shared_ref(rhs_ty));
+                let (lhs_b, rhs_b) = if f.b == 1 { peeled } else { (lhs_ty, rhs_ty) };
                 if !self.is_ty_var(lhs_ty) && !self.is_ty_var(rhs_ty) && self.is_builtin_binop(lhs_b, rhs_b, op) {
                     let builtin = self.enforce_builtin(e, lhs_b, rhs_b, op, assign)?;
                     if f.b == 1 {
@@ -487,11 +501,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     return Ok(Flow::Done(out));
                 }
-                if f.b == 2
-                    && let Some(item) = op_lang(op, assign)
-                {
-                    self.missing_lang(item, At::Expr(e));
-                    return Ok(Flow::Done(self.common.err));
+                if f.b == 2 {
+                    if let Some(item) = op_lang(op, assign) {
+                        self.missing_lang(item, At::Expr(e));
+                        return Ok(Flow::Done(self.common.err));
+                    }
                 }
                 if !self.is_err(lhs_ty) {
                     self.diag(DiagCode::BinOp, At::Expr(e), About::found(lhs_ty));
@@ -507,7 +521,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 UnOp::Deref => Expectation::None,
                 UnOp::Neg | UnOp::Not => match f.expect {
                     Expectation::Castable(_) => Expectation::None,
-                    other => other,
+                    Expectation::None | Expectation::HasType(_) | Expectation::RvalueLikeUnsized(_) => f.expect,
                 },
             };
             self.resume(f, 1)?;
@@ -521,10 +535,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let t = self.structurally_resolve(t, At::Expr(operand))?;
         match op {
             UnOp::Deref => {
-                match self.view(t) {
-                    TyView::Ref(_, inner) | TyView::OutRef(inner) | TyView::Ptr(_, inner) => return Ok(Flow::Done(inner)),
-                    TyView::Error => return Ok(Flow::Done(t)),
-                    _ => {}
+                let view = self.view(t);
+                if let TyView::Ref(_, inner) | TyView::OutRef(inner) | TyView::Ptr(_, inner) = view {
+                    return Ok(Flow::Done(inner));
+                }
+                if let TyView::Error = view {
+                    return Ok(Flow::Done(t));
                 }
                 if let Some(target) = self.overloaded_deref_at(t, crate::machine::DerefAt::Operator)? {
                     let kind = crate::columns::AdjustKind::Deref { overloaded: Some(Mutbl::Not) };
@@ -538,18 +554,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Ok(Flow::Done(self.common.err))
             }
             UnOp::Not | UnOp::Neg => {
+                let t = if op == UnOp::Neg { self.arithmetic_base(BinOp::Sub, t) } else { t };
                 let builtin = if op == UnOp::Not { self.is_integral(t) || self.is_bool(t) } else { self.is_neg_builtin(t) };
                 if builtin {
                     // rustc's `check_expr_unop`: `-x` on an integer variable still owes `Neg`,
                     // so a variable that later resolves to an unsigned type is refused when the
                     // obligation is solved ([`NEG_UNSIGNED`]); the builtin type is kept for
                     // inference. A concrete signed integer or float has core's impl: nothing owed.
-                    if op == UnOp::Neg
-                        && matches!(self.view(t), TyView::Infer(Var { kind: VarKind::Int, .. }))
-                        && let Some(tr) = self.lang(LangItem::Neg)?
-                    {
-                        let args = self.mk_list(&[t])?;
-                        self.register_trait(tr, args, Cause::Expr(e))?;
+                    if op == UnOp::Neg && matches!(self.view(t), TyView::Infer(Var { kind: VarKind::Int, .. })) {
+                        if let Some(tr) = self.lang(LangItem::Neg)? {
+                            let args = self.mk_list(&[t])?;
+                            self.register_trait(tr, args, Cause::Expr(e))?;
+                        }
                     }
                     return Ok(Flow::Done(t));
                 }
@@ -565,15 +581,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let name = if op == UnOp::Not { "not" } else { "neg" };
                     if let Some(m) = self.reads.assoc_item(tr, Name::of(name))? {
                         self.record_callee(e, m.item, args);
+                    } else {
+                        self.defer_unknown_operator(e, args)?;
                     }
                     return Ok(Flow::Done(out));
                 }
                 self.diag(DiagCode::UnOp, At::Expr(e), About::found(t));
-                if op == UnOp::Neg
-                    && matches!(self.view(t), TyView::Uint(_))
-                    && let Some(d) = self.diags.last_mut()
-                {
-                    d.because = Some(NEG_UNSIGNED);
+                if op == UnOp::Neg && matches!(self.view(t), TyView::Uint(_)) {
+                    if let Some(d) = self.diags.last_mut() {
+                        d.because = Some(NEG_UNSIGNED);
+                    }
                 }
                 Ok(Flow::Done(self.common.err))
             }
@@ -590,15 +607,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn expr_borrow(&mut self, f: Frame, e: ExprId, mutbl: Mutbl, operand: ExprId, raw: bool) -> Result<Flow, Stop> {
         if f.state == 0 {
             self.smartcast_on_borrow(mutbl, operand)?;
-            let hint = match f.expect.to_option() {
-                Some(t) => match self.view(t) {
-                    TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
-                        let inner = self.ty.shallow_resolve(inner);
-                        self.rvalue_hint(inner)?
-                    }
-                    _ => Expectation::None,
-                },
-                None => Expectation::None,
+            let hint = if let Some(TyView::Ref(_, inner) | TyView::Ptr(_, inner)) = f.expect.to_option().map(|t| self.view(t)) {
+                let inner = self.ty.shallow_resolve(inner);
+                self.rvalue_hint(inner)?
+            } else {
+                Expectation::None
             };
             self.resume(f, 1)?;
             self.push_expr(operand, hint, Then::Nothing)?;
@@ -617,26 +630,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// field whose bit offset is not byte-aligned or whose bit width is narrower than its storage
     /// integer (`DiagCode::UnalignedBitfieldRef`, E0793).
     fn check_bitfield_borrow(&mut self, borrow_expr: ExprId, operand: ExprId) -> Result<(), Stop> {
-        let mut cur = operand;
-        while let Expr::Paren(inner) = self.body.expr(cur)? {
-            cur = inner;
-        }
-        let (base, field_name) = match self.body.expr(cur)? {
-            Expr::Field { base, name } => (base, name),
-            Expr::TupleField { base, index } => (base, Name::of_index(index)),
-            _ => return Ok(()),
-        };
-        let Some(&base_ty) = self.expr_ty.get(base.ix()) else {
+        let cur = self.unparen(operand)?;
+        let node = self.body.expr(cur)?;
+        let (base, field_name) = if let Expr::Field { base, name } = node {
+            (base, name)
+        } else if let Expr::TupleField { base, index } = node {
+            (base, Name::of_index(index))
+        } else {
             return Ok(());
         };
+        let &base_ty = self.expr_ty.get(base.ix()).ok_or(CheckError::Malformed(Malformed::Expr(base)))?;
         let mut owner = self.try_structurally_resolve(base_ty)?;
-        for _ in 0..8 {
-            match self.view(owner) {
-                TyView::Ref(_, inner) | TyView::Ptr(_, inner) | TyView::OutRef(inner) => {
-                    owner = self.try_structurally_resolve(inner)?;
-                }
-                _ => break,
-            }
+        let mut budget = crate::machine::RECURSION_LIMIT;
+        while let TyView::Ref(_, inner) | TyView::Ptr(_, inner) | TyView::OutRef(inner) = self.view(owner) {
+            budget = budget.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+            owner = self.try_structurally_resolve(inner)?;
         }
         let TyView::Adt(adt_key, _) = self.view(owner) else {
             return Ok(());
@@ -654,7 +662,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(variant) = adt.variants.first() else {
             return Ok(());
         };
-        let fields = adt.fields.get(variant.fields.range()).unwrap_or(&[]);
+        let fields = adt.checked_fields(variant)?;
         let has_bit_int = fields.iter().any(|f| {
             matches!(
                 adt.types.get(f.ty).copied(),
@@ -664,14 +672,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !has_bit_int {
             return Ok(());
         }
-        let mut bit_cursor: u32 = 0;
+        // Only the offset within the current byte affects alignment.
+        let mut bit_offset: u32 = 0;
         for f in fields {
             let (width, storage_bits): (u32, u32) = match adt.types.get(f.ty).copied() {
                 Some(PNode::Bool) => (1, 8),
                 Some(PNode::Int(i)) => (u32::from(i.bit_width(64)), u32::from(i.storage_bits(64))),
                 Some(PNode::Uint(u)) => (u32::from(u.bit_width(64)), u32::from(u.storage_bits(64))),
-                _ => {
-                    bit_cursor = (bit_cursor + 7) & !7;
+                Some(_) | None => {
+                    bit_offset = 0;
                     if f.name == field_name {
                         return Ok(());
                     }
@@ -679,7 +688,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             };
             if f.name == field_name {
-                if bit_cursor % 8 != 0 || width != storage_bits {
+                if bit_offset != 0 || width != storage_bits {
                     self.diag(
                         DiagCode::UnalignedBitfieldRef,
                         At::Expr(borrow_expr),
@@ -688,7 +697,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 return Ok(());
             }
-            bit_cursor = bit_cursor.saturating_add(width);
+            bit_offset = (bit_offset + (width % 8)) % 8;
         }
         Ok(())
     }
@@ -707,15 +716,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if f.state == 0 {
             self.check_place(operand)?;
             self.smartcast_on_borrow(Mutbl::Mut, operand)?;
-            let hint = match f.expect.to_option() {
-                Some(t) => match self.view(t) {
-                    TyView::OutRef(inner) => {
-                        let inner = self.ty.shallow_resolve(inner);
-                        self.rvalue_hint(inner)?
-                    }
-                    _ => Expectation::None,
-                },
-                None => Expectation::None,
+            let hint = if let Some(TyView::OutRef(inner)) = f.expect.to_option().map(|t| self.view(t)) {
+                let inner = self.ty.shallow_resolve(inner);
+                self.rvalue_hint(inner)?
+            } else {
+                Expectation::None
             };
             self.resume(f, 1)?;
             self.push_expr(operand, hint, Then::Nothing)?;
@@ -747,7 +752,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Ok(Flow::Wait)
                 }
                 _ => {
-                    self.expr_ty[lhs.ix()] = self.ret;
+                    *self.expr_ty.get_mut(lhs.ix()).ok_or(CheckError::Malformed(Malformed::Expr(lhs)))? = self.ret;
                     Ok(Flow::Done(self.common.unit))
                 }
             };
@@ -783,37 +788,36 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn check_place_code(&mut self, lhs: ExprId, code: DiagCode) -> Result<(), Stop> {
         let mut cur = lhs;
         for _ in 0..=self.body.exprs.len() {
-            match self.body.expr(cur)? {
-                Expr::Paren(inner) => cur = inner,
-                Expr::Local(_) | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Index { .. } | Expr::Missing => {
-                    return Ok(());
-                }
-                Expr::Unary { op: UnOp::Deref, .. } => return Ok(()),
-                Expr::Path(p) => {
-                    // A static is a place; anything else a path names is not.
-                    let bp = self.body.path(p)?;
-                    // `<T as Tr>::x` names an associated fn or const: never a place.
-                    if bp.anchor.is_some() {
-                        self.diag(code, At::Expr(lhs), PLACE_EXPR);
-                        return Ok(());
-                    }
-                    let segs = self.body.segment_list(bp.segments)?;
-                    let mut names: blaze_own::Vec<Name, Alloc<'a>> = blaze_own::Vec::with_capacity_in(segs.len(), self.alloc);
-                    for s in segs {
-                        names.push(s.name);
-                    }
-                    let res = self.path_res(bp, p, &names, At::Expr(lhs))?;
-                    if !matches!(res.map(|r| r.def), Ok(Def::Static(..)) | Err(_)) {
-                        self.diag(code, At::Expr(lhs), PLACE_EXPR);
-                    }
-                    return Ok(());
-                }
-                _ => {
+            let node = self.body.expr(cur)?;
+            if let Expr::Paren(inner) = node {
+                cur = inner;
+            } else if matches!(node, Expr::Local(_) | Expr::Field { .. } | Expr::TupleField { .. }
+                | Expr::Index { .. } | Expr::Missing | Expr::Unary { op: UnOp::Deref, .. })
+            {
+                return Ok(());
+            } else if let Expr::Path(p) = node {
+                let bp = self.body.path(p)?;
+                // `<T as Tr>::x` names an associated fn or const: never a place.
+                if bp.anchor.is_some() {
                     self.diag(code, At::Expr(lhs), PLACE_EXPR);
                     return Ok(());
                 }
+                let segs = self.body.segment_list(bp.segments)?;
+                let mut names: blaze_own::Vec<Name, Alloc<'a>> =
+                    blaze_own::Vec::with_capacity_in(segs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+                for s in segs {
+                    names.push(s.name);
+                }
+                let res = self.path_res(bp, p, &names, At::Expr(lhs))?;
+                if !matches!(res.map(|r| r.def), Ok(Def::Static(..)) | Err(_)) {
+                    self.diag(code, At::Expr(lhs), PLACE_EXPR);
+                }
+                return Ok(());
+            } else {
+                self.diag(code, At::Expr(lhs), PLACE_EXPR);
+                return Ok(());
             }
         }
-        Err(crate::error::CheckError::Malformed(crate::error::Malformed::Expr(lhs)).into())
+        Err(CheckError::Malformed(Malformed::Expr(lhs)).into())
     }
 }

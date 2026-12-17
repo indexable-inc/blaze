@@ -159,6 +159,7 @@ fn control_superset_refuses_and_missing_is_named() {
 /// Expected line: `test suite::coroutine::stalled::a_stalled_finding_chains_on_the_exact_interior ... ok`.
 #[test]
 fn a_stalled_finding_chains_on_the_exact_interior() {
+    use blaze_own::blaze_int::idx;
     use crate::diag::{UnmetGoal, WhyDef, WhyLeaf, WhyReached};
     let k = case(rc_across_await);
     let (out, t) = exact(&k, true);
@@ -167,7 +168,7 @@ fn a_stalled_finding_chains_on_the_exact_interior() {
     let got = k.c.decide_stalled_with_storage(&view, &out, &[(k.block, t)], &k.fx, alloc, |_, _, _| {}).expect("decided");
     assert_eq!(got.found.len(), 1, "{:?}", got.found);
     let w = got.found[0].why.expect("the stalled finding carries its chain");
-    let steps = got.why.get(w.start as usize..(w.start + w.len) as usize).expect("the chain's rows in the decision's column");
+    let steps = got.why.get(idx(w.start)..idx(w.start + w.len)).expect("the chain's rows in the decision's column");
     let tys = got.types.view();
     let mut said = blaze_own::Vec::with_capacity_in(steps.len(), alloc);
     for s in steps {

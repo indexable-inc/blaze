@@ -27,6 +27,7 @@
 //! The rungs are edition 2024 with no `core` (no toolchain needed) except where a rung's
 //! edition is a blaze edition, which reads the toolchain's shelf under `$HOME/.blaze`.
 
+use crate::test_assert::Must;
 use super::rungs;
 
 use std::collections::BTreeMap;
@@ -106,7 +107,7 @@ fn builder_of(tier: TierName, overflow: OverflowChecks, edition: &str) -> Builde
         settings: Settings::baseline(overflow, blaze_build::Panic::Abort),
         toolchain: ToolchainId([7; 32]),
         producer: blaze_ids::producer::Producers::for_tests(b"code records test builder").get::<blaze_ids::producer::CodeBuilder>(),
-        edition: edition::PackageEdition::of_manifest(edition).expect("the package's edition is one blaze knows"),
+        edition: edition::PackageEdition::of_manifest(edition).must("the package's edition is one blaze knows"),
     }
 }
 
@@ -126,7 +127,7 @@ fn walk(files: &[(String, String)], edition: &str, store: &mut dyn CodeStore, ti
 /// read list answered otherwise today) and built again.
 fn walk_reading(files: &[(String, String)], edition: &str, store: &mut dyn CodeStore, tier: TierName, overflow: OverflowChecks, plant: ReadPlant) -> Result<(Vec<Met>, String, usize), String> {
     let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
-    let shelf = edition.starts_with("blaze-").then(|| format!("{}/{}", std::env::var("HOME").expect("HOME"), blaze_paths::home::TOOLCHAIN));
+    let shelf = edition.starts_with("blaze-").then(|| format!("{}/{}", std::env::var("HOME").must("HOME"), blaze_paths::home::TOOLCHAIN));
     let new = NewFront { package: "ladder", edition, shelf: shelf.as_deref(), overflow };
     let mut run = RecordRun::planted(store, builder_of(tier, overflow, edition), plant, blaze_own::testing::heap().alloc()).map_err(|e| e.to_string())?;
     build_records_new(&views, "src/main.rs", new, &mut run, blaze_own::Alloc::global()).map_err(|e| e.to_string())?;
@@ -144,8 +145,8 @@ fn walk_program(text: &str, store: &mut dyn CodeStore, tier: TierName) -> (Vec<M
 }
 
 fn edition_of(dir: &std::path::Path) -> String {
-    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).expect("a rung's Cargo.toml");
-    let line = manifest.lines().find_map(|l| l.trim().strip_prefix("edition")).expect("an edition line");
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).must("a rung's Cargo.toml");
+    let line = manifest.lines().find_map(|l| l.trim().strip_prefix("edition")).must("an edition line");
     line.trim().trim_start_matches('=').trim().trim_matches('"').to_string()
 }
 
@@ -326,8 +327,8 @@ fn a_second_build_makes_nothing() {
     for m in &first {
         // Through the code key's pointer (`entry_of`): the entry is put under its content key,
         // and a plain `get` of the code key is `None` on both sides, which compared equal.
-        let mine = entry_of(&store, m.key).expect("reads").unwrap_or_else(|| panic!("`{}`: no entry under its code key", m.function));
-        let theirs = entry_of(&other, m.key).expect("reads").unwrap_or_else(|| panic!("`{}`: no entry under its code key elsewhere", m.function));
+        let mine = entry_of(&store, m.key).must("reads").unwrap_or_else(|| panic!("`{}`: no entry under its code key", m.function));
+        let theirs = entry_of(&other, m.key).must("reads").unwrap_or_else(|| panic!("`{}`: no entry under its code key elsewhere", m.function));
         assert_eq!(mine, theirs, "`{}`: two builders of one key write equal bytes", m.function);
     }
     let line = format!("second build: {summary}; keys equal, entries byte-equal");
@@ -441,7 +442,7 @@ fn a_census_walk_hands_over_every_instance_and_makes_no_record() {
     {
         let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
         let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: PROGRAM_OVERFLOW };
-        let mut run = RecordRun::census_in(&mut store, builder(TierName::Reference, PROGRAM_OVERFLOW), &mut seen, blaze_own::testing::heap().alloc()).expect("the builder names the emitting tier");
+        let mut run = RecordRun::census_in(&mut store, builder(TierName::Reference, PROGRAM_OVERFLOW), &mut seen, blaze_own::testing::heap().alloc()).must("the builder names the emitting tier");
         build_records_new(&views, "src/main.rs", new, &mut run, Alloc::global()).unwrap_or_else(|e| panic!("the census walk: {e}"));
     }
     let in_order = seen.0.iter().map(|s| s.0).eq(made.iter().map(|m| m.symbol));

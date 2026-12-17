@@ -35,7 +35,10 @@ impl Source {
     }
 
     pub(super) fn count(&mut self, n: usize) {
-        self.0.part(&u64::try_from(n).expect("hash length fits in u64").to_le_bytes());
+        match u64::try_from(n) {
+            Ok(count) => self.0.part(&count.to_le_bytes()),
+            Err(_) => self.0.part(&n.to_le_bytes()),
+        };
     }
 
     pub(super) fn texts(&mut self, values: &[Text<'_>]) {
@@ -66,7 +69,7 @@ impl Source {
             self.count(bins.len());
             for Bin { name, root, required_features } in bins.iter() {
                 self.0.part(name.as_bytes()).part(root.as_bytes());
-                self.texts(required_features);
+                self.texts(required_features.as_slice());
             }
             self.count(extras.len());
             for Extra { kind, name, root, harness, test, required_features } in extras.iter() {
@@ -76,7 +79,7 @@ impl Source {
                     ExtraKind::Bench => 2,
                 };
                 self.0.part(&[tag, u8::from(*harness), u8::from(*test)]).part(name.as_bytes()).part(root.as_bytes());
-                self.texts(required_features);
+                self.texts(required_features.as_slice());
             }
             self.optional(build.as_deref());
             self.optional(links.as_deref());
@@ -99,7 +102,7 @@ impl Source {
                 self.dependency(dep);
             }
             self.texts(meta.values());
-            self.texts(patched_from);
+            self.texts(patched_from.as_slice());
         }
     }
 
@@ -116,7 +119,7 @@ impl Source {
             Some(Platform::Triple(t)) => self.0.part(b"triple").part(t.as_bytes()),
             Some(Platform::Cfg(c)) => self.0.part(b"cfg").part(c.as_bytes()),
         };
-        self.texts(features);
+        self.texts(features.as_slice());
         match source {
             DepSource::Path => { self.0.part(b"path"); }
             DepSource::OutsideAnchor { path } => { self.0.part(b"outside").part(path.as_bytes()); }

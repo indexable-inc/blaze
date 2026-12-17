@@ -5,7 +5,7 @@
 //! against it, each operation of a scheduled atomic one step here.
 //!
 //! **Messages and views.** A cell is the list of the messages written to it, oldest first
-//! ([`World::cells`], a cell's number its place); a message's place in that list is its
+//! (`World::cells`, a cell's number its place); a message's place in that list is its
 //! timestamp, and "newer" is later in the list. A [`Msg`] has a unique id (in order of
 //! creation), a value, the [`View`] its writer published with it, and `glued`: an update read it
 //! and wrote the message right after it in the same step, so nothing is ever put between the
@@ -17,7 +17,7 @@
 //! end); threads 1 and 2 are the run's. A thread other than 0 with no view yet has thread 0's
 //! ([`World::view_of`]: a spawn shows the child everything its parent saw). Before each
 //! operation of thread 0 its view becomes the join of every thread's view, and the others'
-//! views and [`World::loaded`] are dropped ([`World::rejoin`]: a join shows the parent
+//! views and `World::loaded` are dropped ([`World::rejoin`]: a join shows the parent
 //! everything its children saw).
 //!
 //! **Orderings.** A read acquires under `Acquire`, `AcqRel` and `SeqCst` ([`acquires`]), else it
@@ -38,7 +38,7 @@
 //! - [`World::make`]: a new cell of one message, which its maker's view names.
 //! - [`World::load`]: reads a message by the pick; the thread's view of the cell becomes it; an
 //!   acquiring load also joins the message's view into the thread's; a relaxed one is recorded
-//!   in [`World::loaded`].
+//!   in `World::loaded`.
 //! - [`World::store`]: puts a new message where the pick says; the thread's view of the cell
 //!   becomes it. The message's view is the thread's whole view where the store releases, else
 //!   only itself.
@@ -51,7 +51,7 @@
 //!   and the new message's view is also joined with the view of the message read (C++20's
 //!   release sequence). Where it writes nothing, it is a load of the message with `failure`.
 //! - [`World::wait`] and [`World::asleep`] read the cell as a load does, by the pick, but never
-//!   older than the newer of the thread's view and [`World::futex`]'s entry for the cell
+//!   older than the newer of the thread's view and `World::futex`'s entry for the cell
 //!   ([`World::look`]); the thread's view of the cell becomes the message read. A wait that
 //!   returns woken joins `futex`'s entry for the cell into the thread's view. Asleep or woken,
 //!   the pick means what it means in the sequentially consistent world: 1 returns for nothing,
@@ -79,9 +79,9 @@
 
 #![blaze::sans_io]
 
-use std::alloc::Global;
+use blaze_own::{cap::Vec, replace_linear};
 
-use super::threads::Woke;
+use super::threads::{Woke, WORLD_ALLOC};
 use crate::atomic::Ordering;
 
 /// A thread: 0 the program alone, 1 and 2 a run's.
@@ -89,10 +89,39 @@ pub type Who = u8;
 
 /// Per cell number, the id of the newest message of that cell seen. A cell not listed: its
 /// first message.
-pub type View = Vec<(usize, u64), Global>;
+#[derive(Debug, PartialEq, Eq)]
+pub struct View {
+    entries: Vec<(usize, u64)>,
+}
+
+impl View {
+    fn from_entries(entries: &[(usize, u64)]) -> Self {
+        let entries = with alloc = WORLD_ALLOC.handle() { Vec::from_slice(entries) };
+        Self { entries }
+    }
+
+    fn put(&mut self, cell: usize, id: u64) {
+        put_at(&mut self.entries, cell, id);
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        with alloc = WORLD_ALLOC.handle() { self.entries.clear_and_free() }
+    }
+}
+
+/// A read-modify-write and the two orderings of its possible outcomes.
+#[derive(Clone, Copy)]
+pub struct Update<'a> {
+    pub change: &'a dyn Fn(u64) -> Option<u64>,
+    pub weak: bool,
+    pub success: Ordering,
+    pub failure: Ordering,
+}
 
 /// One write to a cell.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Msg {
     /// Unique, in order of creation.
     pub id: u64,
@@ -138,10 +167,10 @@ pub fn get_at<'a, K: PartialEq, V>(list: &'a [(K, V)], key: &K) -> Option<&'a V>
 
 /// The association list with `key` set to `value`, appended where it was not there (Lean's
 /// `putAt`).
-pub fn put_at<K: PartialEq, V>(list: &mut Vec<(K, V), Global>, key: K, value: V) {
+fn put_at<K: PartialEq, V>(list: &mut Vec<(K, V)>, key: K, value: V) {
     match list.iter_mut().find(|(k, _)| *k == key) {
         Some(entry) => entry.1 = value,
-        None => list.push((key, value)),
+        None => with alloc = WORLD_ALLOC.handle() { list.push((key, value)) },
     }
 }
 
@@ -159,13 +188,13 @@ pub fn place_in(msgs: &[Msg], id: Option<u64>) -> usize {
 }
 
 /// `view` joined with `other`: per cell, the newer message (Lean's `joinView`).
-pub fn join_view(cells: &[Vec<Msg, Global>], view: &mut View, other: &[(usize, u64)]) {
+pub fn join_view(cells: &[Vec<Msg>], view: &mut View, other: &[(usize, u64)]) {
     for &(cell, id) in other {
         let msgs: &[Msg] = cells.get(cell).map_or(&[], |msgs| msgs);
-        let mine = place_in(msgs, get_at(view, &cell).copied());
+        let mine = place_in(msgs, get_at(&view.entries, &cell).copied());
         let theirs = idx_of(msgs, id).unwrap_or(0);
         if mine < theirs {
-            put_at(view, cell, id);
+            view.put(cell, id);
         }
     }
 }
@@ -181,16 +210,16 @@ pub fn back(len: usize, k: usize, floor: usize) -> usize {
 /// from there is; `place` where it is past the end).
 pub fn unglued(msgs: &[Msg], place: usize) -> usize {
     let mut at = place;
-    while at < msgs.len() && msgs[at].glued {
+    while msgs.get(at).is_some_and(|msg| msg.glued) {
         at += 1;
     }
     at
 }
 
 /// `msgs` with `m` put at place `n` (at the end where `n` is past it). Answers where it went.
-pub fn insert_at(msgs: &mut Vec<Msg, Global>, n: usize, m: Msg) -> usize {
+fn insert_at(msgs: &mut Vec<Msg>, n: usize, m: Msg) -> usize {
     let at = n.min(msgs.len());
-    msgs.insert(at, m);
+    with alloc = WORLD_ALLOC.handle() { msgs.insert_shift(at, m) };
     at
 }
 
@@ -219,49 +248,64 @@ pub fn passed(clock: u128, deadline: Option<u128>) -> bool {
 
 /// What threads share: messages per cell, each thread's view, and what rule R1, the futex and
 /// the clock need.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct World {
     /// Per cell, its messages oldest first; a cell's number is its place.
-    pub cells: Vec<Vec<Msg, Global>, Global>,
+    cells: Vec<Vec<Msg>>,
     /// Thread to its view.
-    pub views: Vec<(Who, View), Global>,
+    views: Vec<(Who, View)>,
     /// The next message id.
-    pub next: u64,
+    next: u64,
     /// (thread, cell) of every relaxed read (rule R1), newest first.
-    pub loaded: Vec<(Who, usize), Global>,
+    loaded: Vec<(Who, usize)>,
     /// Per cell, the newest message any thread had seen of it when it called wake on it.
-    pub futex: View,
+    futex: View,
     /// (thread, cell): asleep in a wait of the cell, newest first.
-    pub asleep: Vec<(Who, usize), Global>,
+    asleep: Vec<(Who, usize)>,
     /// (thread, cell): woken by a wake, its wait not yet returned, newest first.
-    pub woken: Vec<(Who, usize), Global>,
+    woken: Vec<(Who, usize)>,
     /// The clock's last reading, in nanoseconds.
     pub clock: u128,
     /// The clock's script: the readings still to come, the next one last.
-    pub readings: Vec<u128, Global>,
+    readings: Vec<u128>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Each message owns its view. Free both levels of the cell table, letting
+        // each message and each thread entry drop its own view.
+        replace_linear(&mut self.cells, Vec::new()).drop_with_alloc_elems(WORLD_ALLOC.handle());
+        with alloc = WORLD_ALLOC.handle() {
+            self.views.clear_and_free();
+            self.loaded.clear_and_free();
+            self.asleep.clear_and_free();
+            self.woken.clear_and_free();
+            self.readings.clear_and_free();
+        }
+    }
 }
 
 impl World {
     /// Nothing shared yet.
     pub fn new() -> World {
         World {
-            cells: Vec::new_in(Global),
-            views: Vec::new_in(Global),
+            cells: Vec::new(),
+            views: Vec::new(),
             next: 0,
-            loaded: Vec::new_in(Global),
-            futex: Vec::new_in(Global),
-            asleep: Vec::new_in(Global),
-            woken: Vec::new_in(Global),
+            loaded: Vec::new(),
+            futex: View::from_entries(&[]),
+            asleep: Vec::new(),
+            woken: Vec::new(),
             clock: 0,
-            readings: Vec::new_in(Global),
+            readings: Vec::new(),
         }
     }
 
     /// Thread `who`'s view: thread 0's where it has none yet.
     pub fn view_of(&self, who: Who) -> &[(usize, u64)] {
         match get_at(&self.views, &who) {
-            Some(view) => view,
-            None => get_at(&self.views, &0).map_or(&[], |view| view),
+            Some(view) => &view.entries,
+            None => get_at(&self.views, &0).map_or(&[], |view| view.entries.as_slice()),
         }
     }
 
@@ -272,12 +316,12 @@ impl World {
 
     /// Thread 0's view becomes the join of every thread's; the others' and `loaded` are dropped.
     pub fn rejoin(&mut self) {
-        let mut all = Vec::new_in(Global);
-        for (_, view) in &self.views {
-            join_view(&self.cells, &mut all, view);
+        let mut all = View::from_entries(&[]);
+        for (_, view) in self.views.iter() {
+            join_view(&self.cells, &mut all, &view.entries);
         }
         self.views.clear();
-        self.views.push((0, all));
+        with alloc = WORLD_ALLOC.handle() { self.views.push((0, all)) };
         self.loaded.clear();
     }
 
@@ -300,14 +344,14 @@ impl World {
     /// `who` reads the message at `place` of `cell` with `order` (Lean's `readMsg`).
     fn read_msg(&mut self, who: Who, cell: usize, place: usize, order: Ordering) -> Result<(), Refusal> {
         let m = self.cells.get(cell).and_then(|msgs| msgs.get(place)).ok_or(Refusal::NoMessage)?;
-        let mut view = self.view_of(who).to_vec_in(Global);
-        put_at(&mut view, cell, m.id);
+        let mut view = View::from_entries(self.view_of(who));
+        view.put(cell, m.id);
         if acquires(order) {
-            join_view(&self.cells, &mut view, &m.view);
+            join_view(&self.cells, &mut view, &m.view.entries);
         }
         put_at(&mut self.views, who, view);
         if !acquires(order) && who != 0 && !self.loaded.contains(&(who, cell)) {
-            self.loaded.insert(0, (who, cell));
+            with alloc = WORLD_ALLOC.handle() { self.loaded.insert_shift(0, (who, cell)) };
         }
         Ok(())
     }
@@ -324,19 +368,24 @@ impl World {
         extra: &[(usize, u64)],
     ) -> Result<(), Refusal> {
         let id = self.next;
-        let mut view = self.view_of(who).to_vec_in(Global);
-        put_at(&mut view, cell, id);
-        let msgs = self.cells.get_mut(cell).ok_or(Refusal::NotACell)?;
-        let place = insert_at(msgs, at, Msg { id, value, view: Vec::new_in(Global), glued: false });
+        let mut view = View::from_entries(self.view_of(who));
+        view.put(cell, id);
+        let Some(msgs) = self.cells.get_mut_at(cell) else {
+            return Err(Refusal::NotACell);
+        };
+        let place = insert_at(msgs, at, Msg { id, value, view: View::from_entries(&[]), glued: false });
         let mut published = if releases(order) {
-            view.clone()
+            View::from_entries(&view.entries)
         } else {
-            let mut only = Vec::with_capacity_in(1, Global);
-            only.push((cell, id));
-            only
+            View::from_entries(&[(cell, id)])
         };
         join_view(&self.cells, &mut published, extra);
-        let m = self.cells.get_mut(cell).and_then(|msgs| msgs.get_mut(place)).ok_or(Refusal::NoMessage)?;
+        let Some(msgs) = self.cells.get_mut_at(cell) else {
+            return Err(Refusal::NoMessage);
+        };
+        let Some(m) = msgs.get_mut_at(place) else {
+            return Err(Refusal::NoMessage);
+        };
         m.view = published;
         put_at(&mut self.views, who, view);
         self.next = id + 1;
@@ -349,7 +398,7 @@ impl World {
     pub fn look(&self, who: Who, cell: usize, pick: usize) -> Option<usize> {
         let msgs = self.cells.get(cell)?;
         let mine = place_in(msgs, get_at(self.view_of(who), &cell).copied());
-        let woke = place_in(msgs, get_at(&self.futex, &cell).copied());
+        let woke = place_in(msgs, get_at(&self.futex.entries, &cell).copied());
         let place = back(msgs.len(), pick, mine.max(woke));
         (place < msgs.len()).then_some(place)
     }
@@ -358,8 +407,8 @@ impl World {
     fn sees(&mut self, who: Who, cell: usize, place: usize) -> Result<u64, Refusal> {
         let m = self.cells.get(cell).and_then(|msgs| msgs.get(place)).ok_or(Refusal::NoMessage)?;
         let (id, value) = (m.id, m.value);
-        let mut view = self.view_of(who).to_vec_in(Global);
-        put_at(&mut view, cell, id);
+        let mut view = View::from_entries(self.view_of(who));
+        view.put(cell, id);
         put_at(&mut self.views, who, view);
         Ok(value)
     }
@@ -367,11 +416,11 @@ impl World {
     /// A woken `who` returns from its wait of `cell`, the entry at `at` of `woken`: `futex`'s
     /// entry for the cell is joined into its view.
     fn woken_returns(&mut self, who: Who, cell: usize, at: usize) -> Waited {
-        let mut view = self.view_of(who).to_vec_in(Global);
-        if let Some(&id) = get_at(&self.futex, &cell) {
+        let mut view = View::from_entries(self.view_of(who));
+        if let Some(&id) = get_at(&self.futex.entries, &cell) {
             join_view(&self.cells, &mut view, &[(cell, id)]);
         }
-        self.woken.remove(at);
+        self.woken.remove_shift(at);
         put_at(&mut self.views, who, view);
         Waited::Returned(Woke::Woken)
     }
@@ -382,9 +431,9 @@ impl World {
         self.enter(who);
         let cell = self.cells.len();
         let id = self.next;
-        self.cells.push(Self::first(cell, id, value));
-        let mut view = self.view_of(who).to_vec_in(Global);
-        put_at(&mut view, cell, id);
+        self.push_first(cell, id, value);
+        let mut view = View::from_entries(self.view_of(who));
+        view.put(cell, id);
         put_at(&mut self.views, who, view);
         self.next = id + 1;
         cell
@@ -397,24 +446,26 @@ impl World {
     pub fn seen(&mut self, value: u64) -> usize {
         let cell = self.cells.len();
         let id = self.next;
-        self.cells.push(Self::first(cell, id, value));
+        self.push_first(cell, id, value);
         if get_at(&self.views, &0).is_none() {
-            self.views.push((0, Vec::new_in(Global)));
+            with alloc = WORLD_ALLOC.handle() { self.views.push((0, View::from_entries(&[]))) };
         }
         for (_, view) in self.views.iter_mut() {
-            put_at(view, cell, id);
+            view.put(cell, id);
         }
         self.next = id + 1;
         cell
     }
 
     /// A cell's first message: `id`, holding `value`, whose view names itself.
-    fn first(cell: usize, id: u64, value: u64) -> Vec<Msg, Global> {
-        let mut view = Vec::with_capacity_in(1, Global);
-        view.push((cell, id));
-        let mut msgs = Vec::with_capacity_in(1, Global);
-        msgs.push(Msg { id, value, view, glued: false });
-        msgs
+    fn push_first(&mut self, cell: usize, id: u64, value: u64) {
+        let view = View::from_entries(&[(cell, id)]);
+        with alloc = WORLD_ALLOC.handle() {
+            self.cells.reserve(1);
+            let mut msgs = Vec::with_capacity(1);
+            msgs.push(Msg { id, value, view, glued: false });
+            self.cells.push(msgs);
+        }
     }
 
     /// A load of `cell` with `order` by `who` with `pick`. Answers the value, flagged.
@@ -443,16 +494,12 @@ impl World {
     /// `Some(new)`, writes `new` right after it in the same step. `weak`: a
     /// `compare_exchange_weak`, whose odd picks fail for nothing. Answers what it read, flagged
     /// with whether it wrote.
-    #[allow(clippy::too_many_arguments, reason = "Lean's `Op.update` and the step's who and pick, one argument each")]
     pub fn update(
         &mut self,
         who: Who,
         pick: usize,
         cell: usize,
-        change: &dyn Fn(u64) -> Option<u64>,
-        weak: bool,
-        success: Ordering,
-        failure: Ordering,
+        Update { change, weak, success, failure }: Update<'_>,
     ) -> Result<Got, Refusal> {
         self.enter(who);
         let msgs = self.cells.get(cell).ok_or(Refusal::NotACell)?;
@@ -470,11 +517,16 @@ impl World {
         if let Some(other) = self.refused(who, cell, success) {
             return Err(Refusal::R1 { read: other });
         }
-        let (value, extra) = (m.value, m.view.clone());
+        let (value, extra) = (m.value, View::from_entries(&m.view.entries));
         self.read_msg(who, cell, read, success)?;
-        let m = self.cells.get_mut(cell).and_then(|msgs| msgs.get_mut(read)).ok_or(Refusal::NoMessage)?;
+        let Some(msgs) = self.cells.get_mut_at(cell) else {
+            return Err(Refusal::NoMessage);
+        };
+        let Some(m) = msgs.get_mut_at(read) else {
+            return Err(Refusal::NoMessage);
+        };
         m.glued = true;
-        self.write_msg(who, cell, read + 1, new, success, &extra)?;
+        self.write_msg(who, cell, read + 1, new, success, &extra.entries)?;
         Ok(Got { value, flag: true })
     }
 
@@ -497,11 +549,11 @@ impl World {
         }
         if let Some(at) = self.asleep.iter().position(|it| *it == (who, cell)) {
             if pick == 1 {
-                self.asleep.remove(at);
+                self.asleep.remove_shift(at);
                 return Ok(Waited::Returned(Woke::Spurious));
             }
             if pick == 2 && timed {
-                self.asleep.remove(at);
+                self.asleep.remove_shift(at);
                 return Ok(Waited::Returned(Woke::TimedOut));
             }
             return Ok(Waited::Asleep);
@@ -510,7 +562,7 @@ impl World {
         if self.sees(who, cell, place)? != expected {
             return Ok(Waited::Returned(Woke::Changed));
         }
-        self.asleep.insert(0, (who, cell));
+        with alloc = WORLD_ALLOC.handle() { self.asleep.insert_shift(0, (who, cell)) };
         Ok(Waited::Asleep)
     }
 
@@ -530,15 +582,17 @@ impl World {
             return Ok(0);
         };
         if all {
-            let mut sleepers = Vec::new_in(Global);
-            sleepers.extend(self.asleep.iter().copied().filter(|it| it.1 == cell));
-            self.asleep.retain(|it| it.1 != cell);
-            let woke = sleepers.len();
-            self.woken.splice(0..0, sleepers);
+            let before = self.woken.len();
+            with alloc = WORLD_ALLOC.handle() {
+                self.woken.extend_from_iter(self.asleep.iter().copied().filter(|it| it.1 == cell));
+            }
+            self.asleep.retain_mut(|it| it.1 != cell);
+            let woke = self.woken.len() - before;
+            self.woken.rotate_right(woke);
             return Ok(woke);
         }
-        let one = self.asleep.remove(at);
-        self.woken.insert(0, one);
+        let one = self.asleep.remove_shift(at);
+        with alloc = WORLD_ALLOC.handle() { self.woken.insert_shift(0, one) };
         Ok(1)
     }
 
@@ -549,17 +603,24 @@ impl World {
     }
 
     /// Installs the clock's script: the readings still to come, the next one last.
-    pub fn clock(&mut self, who: Who, readings: Vec<u128, Global>) {
+    pub fn clock(&mut self, who: Who, readings: &[u128]) {
         self.enter(who);
-        self.readings = readings;
+        self.install_readings(readings);
+    }
+
+    pub(super) fn install_readings(&mut self, readings: &[u128]) {
+        self.readings.clear();
+        with alloc = WORLD_ALLOC.handle() { self.readings.extend_from_slice(readings) };
     }
 
     /// Reads the clock. `moves`: it first becomes the later of itself and the script's next
     /// reading, which it takes (with the script empty it stays).
     pub fn now(&mut self, who: Who, moves: bool) -> u128 {
         self.enter(who);
-        if moves && let Some(reading) = self.readings.pop() {
-            self.clock = self.clock.max(reading);
+        if moves {
+            if let Some(reading) = self.readings.pop() {
+                self.clock = self.clock.max(reading);
+            }
         }
         self.clock
     }
@@ -582,19 +643,19 @@ impl World {
         }
         if let Some(at) = self.asleep.iter().position(|it| *it == (who, cell)) {
             if passed(self.clock, deadline) {
-                self.asleep.remove(at);
+                self.asleep.remove_shift(at);
                 return Ok(Waited::Returned(Woke::TimedOut));
             }
             if pick == 1 {
-                self.asleep.remove(at);
+                self.asleep.remove_shift(at);
                 return Ok(Waited::Returned(Woke::Spurious));
             }
-            if let Some(deadline) = deadline
-                && pick == 2
-            {
-                self.asleep.remove(at);
-                self.clock = deadline;
-                return Ok(Waited::Returned(Woke::TimedOut));
+            if pick == 2 {
+                if let Some(deadline) = deadline {
+                    self.asleep.remove_shift(at);
+                    self.clock = deadline;
+                    return Ok(Waited::Returned(Woke::TimedOut));
+                }
             }
             return Ok(Waited::Asleep);
         }
@@ -605,7 +666,7 @@ impl World {
         if passed(self.clock, deadline) {
             return Ok(Waited::Returned(Woke::TimedOut));
         }
-        self.asleep.insert(0, (who, cell));
+        with alloc = WORLD_ALLOC.handle() { self.asleep.insert_shift(0, (who, cell)) };
         Ok(Waited::Asleep)
     }
 
@@ -638,7 +699,7 @@ impl Default for World {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Got, Ordering, Refusal, Update, World, halve};
 
     const RELAXED: Ordering = Ordering::Relaxed;
     const RELEASE: Ordering = Ordering::Release;
@@ -690,11 +751,11 @@ mod tests {
     /// the glued message, so it reads the newest, and the total is 2.
     #[test]
     fn an_update_skips_the_glued_message() {
-        let add = |old: u64| Some(old + 1);
+        let add = Update { change: &|old| Some(old + 1), weak: false, success: RELAXED, failure: RELAXED };
         let mut w = World::new();
         let n = w.make(0, 0);
-        assert_eq!(w.update(2, 3, n, &add, false, RELAXED, RELAXED), Ok(Got { value: 0, flag: true }));
-        assert_eq!(w.update(1, 7, n, &add, false, RELAXED, RELAXED), Ok(Got { value: 1, flag: true }));
+        assert_eq!(w.update(2, 3, n, add), Ok(Got { value: 0, flag: true }));
+        assert_eq!(w.update(1, 7, n, add), Ok(Got { value: 1, flag: true }));
         assert!(w.cells[n][0].glued && w.cells[n][1].glued && !w.cells[n][2].glued);
         assert_eq!(value(w.load(0, 0, n, RELAXED)), 2);
     }
@@ -708,7 +769,8 @@ mod tests {
         let y = w.make(0, 0);
         value(w.load(1, 0, x, RELAXED));
         assert_eq!(w.store(1, 0, y, 1, RELAXED), Err(Refusal::R1 { read: x }));
-        assert_eq!(w.update(1, 0, y, &|_| Some(1), false, RELAXED, RELAXED), Err(Refusal::R1 { read: x }));
+        let set = Update { change: &|_| Some(1), weak: false, success: RELAXED, failure: RELAXED };
+        assert_eq!(w.update(1, 0, y, set), Err(Refusal::R1 { read: x }));
         // The same cell is not refused, nor is a release, nor another thread.
         assert!(w.store(1, 0, x, 1, RELAXED).is_ok());
         assert!(w.store(1, 0, y, 1, RELEASE).is_ok());
@@ -721,7 +783,7 @@ mod tests {
     #[test]
     fn a_weak_update_halves_its_pick() {
         assert_eq!((halve(4), halve(5), halve(0), halve(1)), ((2, false), (2, true), (0, false), (0, true)));
-        let cas = |old: u64| (old == 0).then_some(5);
+        let cas = Update { change: &|old| (old == 0).then_some(5), weak: true, success: RELAXED, failure: RELAXED };
         let made = || {
             let mut w = World::new();
             let x = w.make(0, 0);
@@ -730,9 +792,9 @@ mod tests {
             (w, x)
         };
         let (mut w, x) = made();
-        assert_eq!(w.update(1, 5, x, &cas, true, RELAXED, RELAXED), Ok(Got { value: 0, flag: false }));
+        assert_eq!(w.update(1, 5, x, cas), Ok(Got { value: 0, flag: false }));
         let (mut w2, x2) = made();
-        assert_eq!(w2.update(1, 4, x2, &cas, true, RELAXED, RELAXED), Ok(Got { value: 0, flag: true }));
+        assert_eq!(w2.update(1, 4, x2, cas), Ok(Got { value: 0, flag: true }));
         assert!(w2.cells[x2].iter().map(|m| m.value).eq([0, 5, 1, 0]), "5 goes right after the first 0");
         assert_eq!(value(w.load(1, 1, x, RELAXED)), 1);
     }

@@ -25,7 +25,8 @@ impl<A: core::alloc::Allocator + Clone> blaze_data::ToValue<A> for Emotion {
 impl<A: core::alloc::Allocator + Clone> blaze_data::FromValue<A> for Emotion {
     fn from_value(c: &blaze_data::Cursor<'_, '_, A>) -> Result<Self, blaze_data::ShapeError<A>> {
         let names = Self::ALL.map(Self::name);
-        c.one_of(&names).map(|i| Self::ALL[i])
+        let i = c.one_of(&names)?;
+        Self::ALL.get(i).copied().ok_or_else(|| c.error(blaze_data::Shape::NoIndex { len: names.len() }))
     }
 }
 
@@ -121,16 +122,17 @@ mod tests {
     #[test]
     fn the_oracle_catches_a_sound_on_every_negative_report() { assert_eq!(sequence(|m, _| m.negative()), Err(2)); }
     #[test]
-    fn reports_target_one_agent_and_reason_updates_do_not_ring() {
-        let world = super::super::scene_world().unwrap();
+    fn reports_target_one_agent_and_reason_updates_do_not_ring() -> Result<(), String> {
+        let world = super::super::scene_world()?;
         let w = world.world_ref();
         let local = w.entity().set(model::Device { host: "local".into(), sock: "/local.sock".into() });
         let remote = w.entity().set(model::Device { host: "server".into(), sock: "/server.sock".into() });
         let a = w.entity().child_of(local).set(model::Object { id: 41 }).add((model::Kind::id(), model::Claude::id()));
         let b = w.entity().child_of(remote).set(model::Object { id: 41 }).add((model::Kind::id(), model::Codex::id()));
-        assert!(apply(w, "/local.sock", 41, Emotion::Blocked, "Need a concrete success criterion").unwrap().cue);
-        assert!(!apply(w, "/local.sock", 41, Emotion::Blocked, "Need the priority order").unwrap().cue);
+        assert!(apply(w, "/local.sock", 41, Emotion::Blocked, "Need a concrete success criterion")?.cue);
+        assert!(!apply(w, "/local.sock", 41, Emotion::Blocked, "Need the priority order")?.cue);
         assert!(a.has(AgentEmotion::id()) && !b.has(AgentEmotion::id()));
-        assert!(apply(w, "/local.sock", 99, Emotion::Focused, "").unwrap_err().contains("s99"));
+        assert!(matches!(apply(w, "/local.sock", 99, Emotion::Focused, ""), Err(e) if e.contains("s99")));
+        Ok(())
     }
 }

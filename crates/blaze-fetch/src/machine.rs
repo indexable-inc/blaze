@@ -256,7 +256,10 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
         answer: FetchUnitAnswer<'_>,
         _cx: &mut (),
     ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        use FetchUnitAnswer::{HttpsGet, LocalArchive, StoreLookup, StorePut};
+
         let Self { spec, state, plant } = self;
+        let max_bytes = spec.max_bytes.min(crate::Limits::REAL.crate_most);
         match (state, answer) {
             (State::CheckingStore, FetchUnitAnswer::StoreLookup(StoreLookupAnswer::Hit)) => {
                 Turn::Done(FetchUnitOutcome::Cached)
@@ -277,7 +280,7 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
             (State::CheckingLocal, FetchUnitAnswer::LocalArchive(LocalArchiveAnswer::Found(bytes))) => {
                 let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 // Local cache is untrusted: accept only if within `max_bytes` AND SHA-256 matches.
-                if bytes_len <= spec.max_bytes
+                if bytes_len <= max_bytes
                     && blaze_sha256::digest(bytes) == spec.expected_sha256
                 {
                     Turn::Ask {
@@ -288,7 +291,7 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
                     Turn::Ask {
                         request: FetchUnitReq::HttpsGet {
                             url_hash: spec.url_hash,
-                            max_bytes: spec.max_bytes,
+                            max_bytes,
                             timeout_ns: spec.timeout_ns,
                         },
                         next: Self { spec, state: State::FetchingHttps, plant },
@@ -303,20 +306,20 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
             ) => Turn::Ask {
                 request: FetchUnitReq::HttpsGet {
                     url_hash: spec.url_hash,
-                    max_bytes: spec.max_bytes,
+                    max_bytes,
                     timeout_ns: spec.timeout_ns,
                 },
                 next: Self { spec, state: State::FetchingHttps, plant },
             },
             (State::FetchingHttps, FetchUnitAnswer::HttpsGet(HttpsGetAnswer::Ok(bytes))) => {
                 let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                if bytes_len > spec.max_bytes {
+                if bytes_len > max_bytes {
                     return Turn::Fail(FetchUnitError::PayloadTooLarge {
                         actual: bytes_len,
-                        max: spec.max_bytes,
+                        max: max_bytes,
                     });
                 }
-                if !plant.has(FetchMachinePlant::SkipSha256Check) {
+                if !cfg!(test) || !plant.has(FetchMachinePlant::SkipSha256Check) {
                     let actual = blaze_sha256::digest(bytes);
                     if actual != spec.expected_sha256 {
                         return Turn::Fail(FetchUnitError::ChecksumMismatch {
@@ -337,9 +340,15 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
             (State::Storing { bytes_len }, FetchUnitAnswer::StorePut(Ok(()))) => {
                 Turn::Done(FetchUnitOutcome::Fetched { bytes_len })
             }
-            _ => Turn::Fail(FetchUnitError::UnexpectedState(
-                "FetchUnitAnswer did not match active waiting state",
-            )),
+            (State::Init, StoreLookup(_) | LocalArchive(_) | HttpsGet(_) | StorePut(_))
+            | (State::CheckingStore, LocalArchive(_) | HttpsGet(_) | StorePut(_))
+            | (State::CheckingLocal, StoreLookup(_) | HttpsGet(_) | StorePut(_))
+            | (State::FetchingHttps, StoreLookup(_) | LocalArchive(_) | StorePut(_))
+            | (State::Storing { .. }, StoreLookup(_) | LocalArchive(_) | HttpsGet(_)) => {
+                Turn::Fail(FetchUnitError::UnexpectedState(
+                    "FetchUnitAnswer did not match active waiting state",
+                ))
+            }
         }
     }
 }
@@ -539,13 +548,14 @@ mod tests {
             },
             ScriptFetchAnswer(FetchUnitAnswer::HttpsGet(HttpsGetAnswer::Ok(VALID_ARCHIVE))),
         );
+        let bytes_len = u64::try_from(VALID_ARCHIVE.len()).expect("fixture length");
         script.expect_answer(
-            FetchUnitReq::StorePut { key: spec.key, bytes_len: VALID_ARCHIVE.len() as u64 },
+            FetchUnitReq::StorePut { key: spec.key, bytes_len },
             ScriptFetchAnswer(FetchUnitAnswer::StorePut(Ok(()))),
         );
 
         let res = drive(&mut script, &mut (), FetchUnitMachine::new(spec), DriveOpts { max_steps: 8 });
-        assert_eq!(res, Ok(FetchUnitOutcome::Fetched { bytes_len: VALID_ARCHIVE.len() as u64 }));
+        assert_eq!(res, Ok(FetchUnitOutcome::Fetched { bytes_len }));
         assert_eq!(script.finish(), Ok(()));
     }
 
@@ -620,7 +630,7 @@ mod tests {
                 step: 3,
                 actual: FetchUnitReq::StorePut {
                     key: spec.key,
-                    bytes_len: CORRUPT_HTTPS.len() as u64,
+                    bytes_len: u64::try_from(CORRUPT_HTTPS.len()).expect("fixture length"),
                 },
             }))
         );
@@ -681,7 +691,7 @@ mod tests {
         assert_eq!(
             big_res,
             Err(DriveError::Machine(FetchUnitError::PayloadTooLarge {
-                actual: VALID_ARCHIVE.len() as u64,
+                actual: u64::try_from(VALID_ARCHIVE.len()).expect("fixture length"),
                 max: 8,
             }))
         );

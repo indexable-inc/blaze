@@ -28,10 +28,10 @@ pub fn discarded(x86_64: bool, reg: &str, kind: RegKind) -> Option<Discarded> {
             _ => None,
         },
         (false, RegKind::Reg) => match reg.as_bytes().first() {
-            _ if reg == "lr" => Some(Discarded::Word),
+            Some(b'l') if reg == "lr" => Some(Discarded::Word),
             Some(b'x' | b'w') => Some(Discarded::Word),
             Some(b'v' | b'q' | b'd' | b's' | b'h' | b'b') => Some(Discarded::Vector),
-            _ => None,
+            Some(_) | None => None,
         },
         (true, RegKind::Class) => match reg {
             "reg" | "reg_abcd" | "reg_byte" => Some(Discarded::Word),

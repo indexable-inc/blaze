@@ -18,10 +18,8 @@
 //! started one's are, and no process of the driver's.
 
 use std::{
-    cell::UnsafeCell,
     ffi::{OsString, c_void},
     io,
-    marker::PhantomPinned,
     os::windows::io::OwnedHandle,
     path::{Path, PathBuf},
     sync::{
@@ -30,6 +28,7 @@ use std::{
     },
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Bool, Handle,
     foundation::{GENERIC_READ, GENERIC_WRITE, STATUS_COMMITMENT_LIMIT},
@@ -74,7 +73,7 @@ const PIPE: u32 = 64 << 10;
 pub(super) const KILLED: u32 = 1;
 /// The exit code of a process killed for going past its memory: the status Windows refuses
 /// the commit with.
-pub(super) const OUT_OF_MEMORY: u32 = STATUS_COMMITMENT_LIMIT as u32;
+pub(super) const OUT_OF_MEMORY: u32 = u32::from_ne_bytes(STATUS_COMMITMENT_LIMIT.to_ne_bytes());
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
@@ -147,8 +146,8 @@ pub(super) fn start(
     let launch = match &confined {
         Some(confined) => Launch {
             program: &confined.program,
-            args: &confined.args,
-            env: &confined.env,
+            args: confined.args.as_slice(),
+            env: confined.env.as_slice(),
             dir: &confined.dir,
         },
         None => Launch {
@@ -223,7 +222,10 @@ pub(super) fn standard(command: &Command, n: u64) -> io::Result<Standard> {
 fn run(launch: &Launch<'_>, command: &Command, n: u64) -> io::Result<Handles> {
     let job = job(command.memory)?;
     let Standard { stdin, stdout, stderr, theirs } = standard(command, n)?;
-    let inherited = theirs.each_ref().map(handle_of);
+    let inherited = {
+        let [input, output, error] = &theirs;
+        [handle_of(input), handle_of(output), handle_of(error)]
+    };
     let flags = CREATE_UNICODE_ENVIRONMENT
         | EXTENDED_STARTUPINFO_PRESENT
         | CREATE_SUSPENDED
@@ -254,17 +256,23 @@ pub(super) fn create(
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     // alloc: what the process is started with, made once as it starts.
     let program = sys::wide(launch.program.as_os_str())?;
-    let mut line = crate::create_process::command_line(launch.program, launch.args)?;
-    let env = crate::create_process::environment(launch.env)?;
+    let encoded = blaze_mem::Frame::new(blaze_mem::Tag::Frames).map_err(io::Error::other)?;
+    let (mut line, env) = with alloc = blaze_own::Alloc::of(&encoded) {
+        (
+            crate::create_process::command_line(launch.program, launch.args)?,
+            crate::create_process::environment(launch.env)?,
+        )
+    };
     let dir = sys::wide(launch.dir.as_os_str())?;
-    let attributes = Attributes::new(inherited)?;
+    let mut attributes = Attributes::new(inherited)?;
     // SAFETY: all zeros is a valid `STARTUPINFOEXW` before its fields are set.
     let mut startup: STARTUPINFOEXW = unsafe { core::mem::zeroed() };
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).map_err(io::Error::other)?;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = standard[0];
-    startup.StartupInfo.hStdOutput = standard[1];
-    startup.StartupInfo.hStdError = standard[2];
+    let [input, output, error] = standard;
+    startup.StartupInfo.hStdInput = input;
+    startup.StartupInfo.hStdOutput = output;
+    startup.StartupInfo.hStdError = error;
     startup.lpAttributeList = attributes.list();
     // SAFETY: all zeros is a valid `PROCESS_INFORMATION` for the call to fill.
     let mut info: PROCESS_INFORMATION = unsafe { core::mem::zeroed() };
@@ -303,10 +311,11 @@ pub(super) fn resume(thread: OwnedHandle, job: &OwnedHandle) -> io::Result<()> {
 }
 
 /// The job's messages posted to `port` with `key` (at least [`KEY_JOB`]).
-pub(super) fn follow(job: &OwnedHandle, port: &Port, key: usize) -> io::Result<()> {
+pub(super) fn follow(job: &OwnedHandle, port: &Port, key: u64) -> io::Result<()> {
+    let key = usize::try_from(key).map_err(io::Error::other)?;
     debug_assert!(key >= KEY_JOB);
     let associate = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-        CompletionKey: key as *mut c_void,
+        CompletionKey: core::ptr::without_provenance_mut(key),
         CompletionPort: port.raw(),
     };
     // SAFETY: an open job, and information of the class named, of its size; the key is a
@@ -316,7 +325,7 @@ pub(super) fn follow(job: &OwnedHandle, port: &Port, key: usize) -> io::Result<(
             handle_of(job),
             JobObjectAssociateCompletionPortInformation,
             (&raw const associate).cast(),
-            size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+            u32::try_from(size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>()).map_err(io::Error::other)?,
         )
     })
 }
@@ -340,7 +349,7 @@ pub(super) fn job(memory: Option<u64>) -> io::Result<OwnedHandle> {
             handle_of(&job),
             JobObjectExtendedLimitInformation,
             (&raw const limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(io::Error::other)?,
         )
     })?;
     Ok(job)
@@ -365,7 +374,7 @@ pub(super) fn seal(job: &OwnedHandle) -> io::Result<()> {
             handle_of(job),
             JobObjectExtendedLimitInformation,
             (&raw const limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(io::Error::other)?,
         )
     })
 }
@@ -375,7 +384,7 @@ pub(super) fn code(process: &OwnedHandle) -> io::Result<i32> {
     let mut code = 0u32;
     // SAFETY: an open process and a code to write.
     sys::check(unsafe { GetExitCodeProcess(handle_of(process), &mut code) })?;
-    Ok(code as i32)
+    Ok(i32::from_ne_bytes(code.to_ne_bytes()))
 }
 
 static PIPES: AtomicU64 = AtomicU64::new(0);
@@ -392,6 +401,7 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
         .text(which)
         .text("-")
         .number(PIPES.fetch_add(1, Ordering::Relaxed));
+    wide.validate()?;
     let access = match inbound {
         true => PIPE_ACCESS_INBOUND,
         false => PIPE_ACCESS_OUTBOUND,
@@ -411,7 +421,7 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
     };
     let ours = sys::owned(ours)?;
     let inherit = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
         lpSecurityDescriptor: core::ptr::null_mut(),
         bInheritHandle: Bool::TRUE,
     };
@@ -429,16 +439,16 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
 
 /// The child's input where it is given none: the null device, as on Unix.
 fn nothing() -> io::Result<OwnedHandle> {
-    const NUL: [u16; 4] = [b'N' as u16, b'U' as u16, b'L' as u16, 0];
+    let nul = (*b"NUL\0").map(u16::from);
     let inherit = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
         lpSecurityDescriptor: core::ptr::null_mut(),
         bInheritHandle: Bool::TRUE,
     };
     // SAFETY: a NUL-terminated name and attributes that outlive the call.
     let handle = unsafe {
         CreateFileW(
-            NUL.as_ptr(),
+            nul.as_ptr(),
             GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             &inherit,
@@ -460,19 +470,25 @@ impl Attributes {
         let mut size = 0;
         // SAFETY: a query of the size, writing nothing but `size`; it fails, as it must.
         unsafe { InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &mut size) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
         // alloc: per process, made once as it starts (CreateProcessW costs a thousand times more).
-        let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let words = crate::chunks_for(size, size_of::<usize>());
+        let mut memory = Vec::new();
+        memory.try_reserve_exact(words).map_err(io::Error::other)?;
+        memory.resize(words, 0usize);
         let list: LPPROC_THREAD_ATTRIBUTE_LIST = memory.as_mut_ptr().cast();
         // SAFETY: memory of the size asked for, aligned for the pointers it holds.
         sys::check(unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) })?;
-        let attributes = Attributes { memory };
+        let mut attributes = Attributes { memory };
         // SAFETY: the list just made; the handles live in the caller's array for as long as
         // the list is used.
         sys::check(unsafe {
             UpdateProcThreadAttribute(
                 attributes.list(),
                 0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST.to_usize(),
                 handles.as_ptr().cast(),
                 size_of_val(handles),
                 core::ptr::null_mut(),
@@ -482,8 +498,8 @@ impl Attributes {
         Ok(attributes)
     }
 
-    fn list(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.memory.as_ptr().cast_mut().cast()
+    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.memory.as_mut_ptr().cast()
     }
 }
 impl Drop for Attributes {
@@ -493,81 +509,72 @@ impl Drop for Attributes {
     }
 }
 
-/// What the thread pool's wait posts once the process has ended: its key
-/// ([`super::sys::KEY_EXIT`] with the bits of its spawn's handle, or
-/// [`super::sys::KEY_WARM`] with the warm launcher's), to the driver's port. Inline in the
-/// entry of the driver's slab it is in, which never moves while it is there, and read by a
-/// thread of the pool's while the wait is registered (`UnsafeCell`; no `&mut` of the entry may
-/// assume it alone reaches it: `PhantomPinned`). The driver drops the entry's [`Waiting`],
-/// which waits out a call in progress, before the entry leaves the slab.
-pub(super) struct Waiter {
-    posted: UnsafeCell<Posted>,
-    _pinned: PhantomPinned,
-}
-
-#[derive(Clone, Copy)]
+/// Own both handles independently of the driver's slab. A failed unregister can
+/// leave the thread pool using the process handle or posting to the port.
 struct Posted {
-    port: Handle,
+    process: OwnedHandle,
+    port: Arc<Port>,
     key: usize,
-    id: u64,
+    id: usize,
 }
 
-impl Waiter {
-    /// Posting to `port`, which outlives every wait of the driver's, `id` with `key`.
-    pub(super) fn new(port: &Port, key: usize, id: u64) -> Waiter {
-        Waiter {
-            posted: UnsafeCell::new(Posted { port: port.raw(), key, id }),
-            _pinned: PhantomPinned,
-        }
-    }
-}
-
-/// Asks the thread pool to post as its [`Waiter`] says once the process has ended;
-/// unregistered, and waited out, when dropped.
+/// The process wait and the callback's immutable context.
 pub(super) struct Waiting {
     wait: Handle,
+    posted: Arc<Posted>,
 }
 
 /// # Safety
-/// `context` is a [`Waiter`] that stays where it is until the wait that calls this is
-/// unregistered by `Waiting::drop`, which waits for a call in progress.
+/// `context` points to a live [`Posted`] until this callback returns.
 unsafe extern "system" fn ended(context: *mut c_void, _timed_out: bool) {
-    // SAFETY: as above; the waiter is written only as it is made, before its wait.
-    let Posted { port, key, id } = unsafe { *context.cast::<Posted>() };
-    _ = sys::post(port, key, 0, id as usize);
+    // SAFETY: Waiting keeps this Arc allocation alive and immutable through unregister.
+    let posted = unsafe { &*context.cast::<Posted>() };
+    _ = posted.port.post(posted.key, 0, posted.id);
 }
 
 impl Waiting {
-    /// # Safety
-    ///
-    /// `waiter` stays where it is, alive, until the `Waiting` is dropped.
-    pub(super) unsafe fn new(process: &OwnedHandle, waiter: &Waiter) -> io::Result<Waiting> {
-        let context = waiter.posted.get();
+    pub(super) fn new(
+        process: &OwnedHandle,
+        port: &Arc<Port>,
+        key: usize,
+        id: u64,
+    ) -> io::Result<Waiting> {
+        // alloc: one stable callback context per started process, none per handed run.
+        let posted = Arc::new(Posted {
+            process: process.try_clone()?,
+            port: Arc::clone(port),
+            key,
+            id: usize::try_from(id).map_err(io::Error::other)?,
+        });
         let mut wait = Handle::NULL;
-        // SAFETY: an open process, a callback of the signature asked for, and a context that
-        // lives until the wait is unregistered (the caller's word).
+        // SAFETY: the Arc owns the open process and the callback context. On success
+        // Waiting takes that Arc even if the callback has already started.
         let ok = unsafe {
             RegisterWaitForSingleObject(
                 &mut wait,
-                handle_of(process),
+                handle_of(&posted.process),
                 Some(ended),
-                context.cast_const().cast(),
+                Arc::as_ptr(&posted).cast(),
                 INFINITE,
                 WT_EXECUTEONLYONCE,
             )
         };
         match ok.is_true() {
             false => Err(io::Error::last_os_error()),
-            true => Ok(Waiting { wait }),
+            true => Ok(Waiting { wait, posted }),
         }
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        // SAFETY: the wait `new` registered; `INVALID_HANDLE_VALUE` waits for a callback in
-        // progress to return, after which no call reads the waiter.
-        unsafe { UnregisterWaitEx(self.wait, Handle::INVALID) };
+        // SAFETY: this is the registered wait. INVALID_HANDLE_VALUE requests synchronous
+        // teardown, so success proves the callback can no longer access the context.
+        if !unsafe { UnregisterWaitEx(self.wait, Handle::INVALID) }.is_true() {
+            // Failure gives no such guarantee. Retain the context and both handles
+            // permanently, even if the driver drops or reuses this spawn's slab slot.
+            core::mem::forget(Arc::clone(&self.posted));
+        }
     }
 }
 
@@ -586,9 +593,10 @@ impl Finish {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     ) -> io::Result<Exit> {
-        let ended = code.and_then(|code| Ok((code, peak(job)?)));
-        let traced = match (&ended, &self.command.sandbox, &self.confine, &self.scratch) {
-            (Ok(_), Sandbox::On { trace: true, .. }, Some(confine), Some(scratch)) => {
+        let code = code?;
+        let peak_memory = peak(job)?;
+        let traced = match (&self.command.sandbox, &self.confine, &self.scratch) {
+            (Sandbox::On { trace: true, .. }, Some(confine), Some(scratch)) => {
                 Some(confine.traced(&self.command, scratch).map_err(|why| {
                     // alloc: an error path.
                     io::Error::other(format!(
@@ -597,9 +605,10 @@ impl Finish {
                     ))
                 }))
             }
-            _ => None,
+            (Sandbox::Off | Sandbox::On { trace: false, .. }, _, _)
+            | (Sandbox::On { trace: true, .. }, None, _)
+            | (Sandbox::On { trace: true, .. }, Some(_), None) => None,
         };
-        let (code, peak_memory) = ended?;
         let traced = traced.transpose()?;
         Ok(Exit { code: Some(code), signal: None, stdout, stderr, traced, peak_memory })
     }
@@ -607,7 +616,7 @@ impl Finish {
 
 /// The most memory (commit) everything in the job held at once.
 fn peak(job: &OwnedHandle) -> io::Result<u64> {
-    Ok(job_limits(job)?.PeakJobMemoryUsed as u64)
+    Ok(crate::wide_len(job_limits(job)?.PeakJobMemoryUsed))
 }
 
 fn job_limits(job: &OwnedHandle) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> {
@@ -619,7 +628,7 @@ fn job_limits(job: &OwnedHandle) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMAT
             handle_of(job),
             JobObjectExtendedLimitInformation,
             (&raw mut limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(io::Error::other)?,
             core::ptr::null_mut(),
         )
     })?;

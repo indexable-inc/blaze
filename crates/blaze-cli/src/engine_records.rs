@@ -32,6 +32,7 @@ use blaze_drive::{Input, Key, Name};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::CrateItemKey;
 use blaze_own::Alloc;
+use bstd::int::Int as _;
 use bstd::cx::Cx;
 
 use crate::front_load::{CrateRecords, LoadError};
@@ -125,14 +126,14 @@ pub(crate) enum Copying {}
 #[cfg(test)]
 impl Route for Copying {
     fn section<'r>(_name: Name, _which: &'static str, bytes: &'r [u8], counts: &mut ReadCounts, _alloc: Alloc<'r>) -> Result<&'r [u8], ReadError> {
-        counts.copied += bytes.len() as u64;
+        counts.copied += bytes.len().widen_to::<u64>();
         Ok(blaze_scope::resolve::aligned(bytes, blaze_own::testing::bump()))
     }
 
     fn exports<'r>(_name: Name, bytes: &'r [u8], counts: &mut ReadCounts, _alloc: Alloc<'r>) -> Result<&'r [u8], ReadError> {
         // Twice, as before: out of the store, then aligned again (names/scope.rs before this
         // reader: `work::payload` into the round's frame, then `aligned`).
-        counts.copied += 2 * bytes.len() as u64;
+        counts.copied += 2 * bytes.len().widen_to::<u64>();
         let bump = blaze_own::testing::bump();
         let once = blaze_scope::resolve::aligned(bytes, bump);
         Ok(blaze_scope::resolve::aligned(once, bump))
@@ -158,7 +159,7 @@ fn payload_of<'r>(name: Name, record: Aligned16<'r>) -> Result<(Aligned16<'r>, s
 fn store_read(bytes: usize) {
     blaze_meter::add(blaze_meter::Count::StoreGets, 1);
     blaze_meter::add(blaze_meter::Count::StoreKeys, 1);
-    blaze_meter::add(blaze_meter::Count::StoreRead, bytes as u64);
+    blaze_meter::add(blaze_meter::Count::StoreRead, bytes.widen_to::<u64>());
 }
 
 /// The `CrateScope` record `record` of `name`, crate `key`'s, opened by route `R`: its payload
@@ -174,9 +175,9 @@ pub(crate) fn open_record<'r, R: Route>(
 ) -> Result<CrateRecords<'r>, ReadError> {
     let (_, parts) = payload_of(name, record)?;
     counts.records += 1;
-    counts.bytes += record.len() as u64;
+    counts.bytes += record.len().widen_to::<u64>();
     store_read(record.len());
-    counts.sections += (parts.names.len() + parts.items.len() + parts.expansions.len()) as u64;
+    counts.sections += (parts.names.len() + parts.items.len() + parts.expansions.len()).widen_to::<u64>();
     let exports = Aligned16::new(parts.exports)
         .map(Aligned16::bytes)
         .map_err(|why| ReadError::Misaligned { name, which: "exports section", why })?;
@@ -250,7 +251,7 @@ impl<'r> EngineRecords<'r> {
     /// record gone from the store ([`LoadError::NotInStore`]), the error a refusal then names.
     #[expect(clippy::too_many_arguments, reason = "the read's handles, each named")]
     pub(crate) fn scope_records(&mut self, cx: &Cx, store: &mut dyn Store<'r>, input: &Input, key: CrateItemKey, krate: &str, alloc: Alloc<'r>) -> Result<CrateRecords<'r>, ReadError> {
-        if self.unreadable.is_some_and(|planted| planted == krate) {
+        if self.unreadable.map_or(false, |planted| planted == krate) {
             return Err(LoadError::NotInStore { name: input.name, at: input.at }.into());
         }
         self.records(cx, store, input, key, alloc)
@@ -354,9 +355,9 @@ impl<'r> EngineRecords<'r> {
         let record = held.place.map_err(|why| ReadError::NotInPlace { name: input.name, why })?;
         let (payload, parts) = payload_of(input.name, record)?;
         self.counts.records += 1;
-        self.counts.bytes += record.len() as u64;
+        self.counts.bytes += record.len().widen_to::<u64>();
         store_read(record.len());
-        self.counts.sections += parts.exports.len() as u64;
+        self.counts.sections += parts.exports.len().widen_to::<u64>();
         let exports = R::exports(input.name, parts.exports, &mut self.counts, alloc)?;
         if let Ok(aligned) = Aligned16::new(parts.exports) {
             self.exports_cache.insert((input.name, input.at), Exports { payload: payload.bytes(), exports: aligned.bytes() });
@@ -376,9 +377,9 @@ impl<'r> EngineRecords<'r> {
         let record = held.place.map_err(|why| ReadError::NotInPlace { name: input.name, why })?;
         let (_, parts) = payload_of(input.name, record)?;
         self.counts.records += 1;
-        self.counts.bytes += record.len() as u64;
+        self.counts.bytes += record.len().widen_to::<u64>();
         store_read(record.len());
-        self.counts.sections += parts.tests.len() as u64;
+        self.counts.sections += parts.tests.len().widen_to::<u64>();
         Ok(parts.tests)
     }
 

@@ -19,7 +19,9 @@ fn fn_target(w: &mut crate::fixture::World, name: &str) -> blaze_build::Instance
     assert_eq!(r.data.allocs[0].relocs.len(), 1, "`{name}`: its one relocation");
     match r.data.allocs[0].relocs[0].target {
         DataTarget::Fn(key) => key,
-        ref other => panic!("`{name}`: the pointer's target is {other:?}, not a fn instance"),
+        other @ (DataTarget::Local(_) | DataTarget::Static(_) | DataTarget::Vtable(_)) => {
+            panic!("`{name}`: the pointer's target is {other:?}, not a fn instance")
+        }
     }
 }
 
@@ -48,7 +50,7 @@ fn no_call_once_is_refused_by_name() {
     w.build();
     assert_eq!(
         refusal(&mut w, "A"),
-        std::format!(
+        alloc::format!(
             "{:?}",
             Refusal::Unsupported { what: "a closure as a fn pointer in a world that names no `FnOnce::call_once` (ConstWorld::fn_trait_method)" }
         )
@@ -56,9 +58,9 @@ fn no_call_once_is_refused_by_name() {
 }
 
 #[test]
-fn pending_call_once_names_the_trait_and_resolves_when_loaded() {
+fn pending_call_once_names_the_trait_and_resolves_when_loaded() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
-    let trait_ = w.fx.tr("FnOnce", 2, std::vec![], &[]);
+    let trait_ = w.fx.tr("FnOnce", 2, alloc::vec![], &[]);
     let self_ty = w.fx.param(0);
     let args = w.fx.param(1);
     let output = w.ty("u32");
@@ -67,10 +69,11 @@ fn pending_call_once_names_the_trait_and_resolves_when_loaded() {
     w.build();
 
     w.fn_once = FnTraitMethod::Pending { trait_ };
-    let e = w.eval("A").expect_err("the trait's members are pending");
+    let Err(e) = w.eval("A") else { panic!("the trait's members are pending") };
     assert!(matches!(e.refusal, Refusal::Missing { item, .. } if item == trait_), "{e:?}");
 
     w.fn_once_is(call_once);
-    let record = w.eval("A").expect("the trait's members are now available");
+    let record = w.eval("A")?;
     assert!(matches!(&record.fns[..], [f] if f.instance.item == call_once));
+    Ok(())
 }

@@ -38,7 +38,7 @@ mod tests {
     fn has_every_key() {
         let map = squares(10);
         assert_eq!(map.len(), 10);
-        assert_eq!(map[&3], 9);
+        assert_eq!(map.get(&3), Some(&9));
     }
 
     #[test]

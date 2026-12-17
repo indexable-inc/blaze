@@ -2,16 +2,19 @@
 
 use core::alloc::Allocator;
 
+use crate::abi::air_column_start;
 use crate::lower_lir::{CoroutinePlan, DoMachineAbi};
 use blaze_typeck::typed_body::{
     AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, Callee, Local, LocalDecl, LocalKind,
     Operand, Place, PlaceId, PortableTy, Proj, Range, Span, Statement, StmtKind, Unwind, Value,
 };
 use blaze_lir::coroutine_machine::MachineShape;
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec as CapVec};
+#[cfg(test)]
+use blaze_own::Vec;
 use blaze_typeck::{BodyView, Checked, FnSig, Mutbl, PNode, PTy};
 
-use crate::body_lower::{ContractAssumeMode, DirectAirLowering, LowerEntry, lower_checked_direct};
+use crate::body_lower::{DirectAirLowering, LowerEntry, lower_checked_direct};
 use crate::body_layout::build_pre_split_machine;
 use crate::layout::{LayoutCx, Layouts};
 use crate::vtable::{PolyWitnessBound, Shape};
@@ -29,9 +32,9 @@ pub fn build_do_machine_body<A: Allocator + Copy>(
 ) -> Result<(blaze_lir::Func<A>, MachineShape), BuildError> {
     let erased = Erased::new(alloc);
     let arena = erased.handle();
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
     let air = lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Owned { source_entry: true },
-        ContractAssumeMode::VerifiedOnly, false,
+        &exec, sig, subst, adts, alloc, LowerEntry::Owned { source_entry: true },
     )?;
     let mut air = LinearGuard::new(air, |air| air.drop_with(arena));
     let backing = alloc;
@@ -61,25 +64,43 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     backing: A,
 ) -> Result<AirCoroutine, BuildError> using alloc: Alloc<'_>
 {
-    let span = air.view().statement_at(0).span;
-    let mut args = Vec::new_in(backing);
-    let mut arg_types = Vec::new_in(backing);
-    for row in &air.builder.locals[1..] {
+    let view = air.view();
+    let invalid_entry = || BuildError::Malformed { what: "a .do machine without a valid AIR entry" };
+    if matches!(view.stmt_order, Some(order) if order.len() != view.statements.len()) {
+        return Err(BuildError::Malformed { what: "an AIR statement order with the wrong length" });
+    }
+    let first = match view.stmt_order {
+        Some(order) => usize::try_from(*order.first().ok_or_else(invalid_entry)?)
+            .map_err(|_| invalid_entry())?,
+        None => 0,
+    };
+    let span = view.statements.get(first).ok_or_else(invalid_entry)?.span;
+    if view.blocks.is_empty() {
+        return Err(invalid_entry());
+    }
+    let mut args = crate::guarded::scratch(CapVec::new(), alloc);
+    let mut arg_types = crate::guarded::scratch(CapVec::new(), alloc);
+    for row in view.locals.get(1..).ok_or_else(invalid_entry)? {
         if !matches!(row.kind, LocalKind::Param(_)) {
             break;
         }
         args.push(row.ty);
-        arg_types.push(air.ground_types[row.ty.index()]);
+        arg_types.push(*air.ground_types.get(row.ty.index()).ok_or(BuildError::Malformed {
+            what: "a .do machine argument without a ground type",
+        })?);
     }
-    let malformed =
-        |_| BuildError::Malformed { what: "the .do machine's argument type table is full" };
-    let list = subst.ground.intern_list(&arg_types).map_err(malformed)?;
-    let tuple = subst.ground.intern(PNode::Tuple(list)).map_err(|_| BuildError::Malformed {
-        what: "the .do machine's argument type table is full",
-    })?;
-    let state_ptr = subst.ground.intern(PNode::Ptr(Mutbl::Mut, tuple)).map_err(|_| {
-        BuildError::Malformed { what: "the .do machine's state pointer type table is full" }
-    })?;
+    // Account for the three hidden parameters, prefix, argument projections,
+    // initializers and the drop/cancellation blocks before remapping any IDs.
+    let extra = if args.is_empty() { 1 } else { 2 };
+    let count = air_column_start(args.len(), 4)?;
+    let start = air_column_start(view.statements.len(), args.len() + extra)?;
+    let unresumed = Block(air_column_start(view.blocks.len(), extra)?);
+    air_column_start(view.places.len(), args.len() + 4)?;
+    air_column_start(view.tys.len(), 2)?;
+    air_column_start(view.tys.list_words().len(), args.len())?;
+    let list = subst.ground.intern_list(&arg_types).map_err(BuildError::Erasure)?;
+    let tuple = subst.ground.intern(PNode::Tuple(list)).map_err(BuildError::Erasure)?;
+    let state_ptr = subst.ground.intern(PNode::Ptr(Mutbl::Mut, tuple)).map_err(BuildError::Erasure)?;
     let mut layouts = Layouts::new_in(backing);
     let layout = layouts
         .of(
@@ -108,14 +129,13 @@ pub(crate) fn prepare<A: Allocator + Copy>(
             row.kind = LocalKind::Temp(index);
         }
     }
-    let root = insert_params(body, roots, 1, 3, pointer);
+    let root = insert_params(body, roots, 1, 3, pointer)?;
     let prefix = push_place(
         body,
         Place { local: Local(1), parent: Some(root), projection: Some(Proj::Deref), ty: tuple },
     );
-    let start = body.statements.len() as u32;
-    for (index, &ty) in args.iter().enumerate() {
-        let local = Local(index as u32 + 4);
+    for (index, &ty) in (0..count).zip(args.iter()) {
+        let local = Local(index + 4);
         let dest = roots
             .get(local.index())
             .copied()
@@ -126,7 +146,7 @@ pub(crate) fn prepare<A: Allocator + Copy>(
             Place {
                 local: Local(1),
                 parent: Some(prefix),
-                projection: Some(Proj::Field(index as u32)),
+                projection: Some(Proj::Field(index)),
                 ty,
             },
         );
@@ -138,31 +158,33 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     if !args.is_empty() {
         // Only the permutation moves. Block ranges, loans and subset facts
         // all name logical positions in the resulting statement stream.
-        let count = args.len() as u32;
         let initializers = start..start + count;
         if let Some(order) = &mut air.stmt_order {
             order.reserve(args.len() + 2);
-            order.extend(initializers);
+            order.extend_from_iter(initializers);
             order.rotate_right(args.len());
         } else {
-            let mut order = Vec::with_capacity_in(body.statements.len() + 2, backing);
-            order.extend(initializers);
-            order.extend(0..start);
+            let mut order = CapVec::with_capacity(body.statements.len() + 2);
+            order.extend_from_iter(initializers);
+            order.extend_from_iter(0..start);
             air.stmt_order = Some(order);
         }
-        body.blocks[0].stmts.end += count;
-        for block in &mut body.blocks[1..] {
-            block.stmts.start += count;
-            block.stmts.end += count;
+        let shift = |pos: u32| pos.checked_add(count).ok_or(BuildError::Malformed {
+            what: "a .do machine statement position exceeds the AIR column index range",
+        });
+        let (entry, rest) = body.blocks.split_first_mut().ok_or_else(invalid_entry)?;
+        entry.stmts.end = shift(entry.stmts.end)?;
+        for block in rest {
+            block.stmts.start = shift(block.stmts.start)?;
+            block.stmts.end = shift(block.stmts.end)?;
         }
         for loan in body.loans.iter_mut() {
-            loan.statement += count;
+            loan.statement = shift(loan.statement)?;
         }
         for edge in body.subsets.iter_mut() {
-            edge.statement += count;
+            edge.statement = shift(edge.statement)?;
         }
     }
-    let unresumed = Block(body.blocks.len() as u32);
     if !args.is_empty() {
         let next = Block(unresumed.0 + 1);
         append(
@@ -178,7 +200,9 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     air.facts.has_suspend = true;
     air.facts.first_suspend_span.get_or_insert(span);
     let grace_max_steps = if grace_max_steps == 0 {
-        body.statements.iter().filter(|row| matches!(row.kind, StmtKind::Suspend { .. })).count() as u32
+        let suspends = body.statements.iter()
+            .filter(|row| matches!(row.kind, StmtKind::Suspend { .. })).count();
+        air_column_start(suspends, 0)?
     } else {
         grace_max_steps
     };
@@ -200,27 +224,37 @@ pub(crate) fn prepare<A: Allocator + Copy>(
 }
 
 // New parameter roots occupy consecutive place IDs starting at the returned ID.
-fn insert_params<A: Allocator>(
-    body: &mut AirBodyBuilder, roots: &mut Vec<Option<PlaceId>, A>,
+fn insert_params(
+    body: &mut AirBodyBuilder, roots: &mut CapVec<Option<PlaceId>>,
     first: u32, count: u32, pointer: AirTy,
-) -> PlaceId using alloc: Alloc<'_>
+) -> Result<PlaceId, BuildError> using alloc: Alloc<'_>
 {
+    let invalid = || BuildError::Malformed { what: "inconsistent AIR parameter and root columns" };
+    let extra = usize::try_from(count).map_err(|_| invalid())?;
+    let locals = air_column_start(body.locals.len(), extra)?;
+    if first == 0 || first > locals || roots.len() != body.locals.len() {
+        return Err(invalid());
+    }
+    let start = PlaceId(air_column_start(body.places.len(), extra)?);
     let remap = |local: Local| {
-        if local.0 < first { local } else { Local(local.0 + count) }
+        if local.0 >= locals {
+            return Err(invalid());
+        }
+        Ok(if local.0 < first { local } else { Local(local.0 + count) })
     };
     for row in body.locals.iter_mut() {
         row.kind = match row.kind {
-            LocalKind::DropFlag(local) => LocalKind::DropFlag(remap(local)),
-            kind => kind,
+            LocalKind::DropFlag(local) => LocalKind::DropFlag(remap(local)?),
+            LocalKind::Return | LocalKind::Param(_) | LocalKind::Var(_) | LocalKind::Temp(_) => row.kind,
         };
         if let Some(context) = &mut row.drop_context {
-            context.binding = remap(context.binding);
+            context.binding = remap(context.binding)?;
         }
     }
     for place in body.places.iter_mut() {
-        place.local = remap(place.local);
+        place.local = remap(place.local)?;
         if let Some(Proj::Index(local)) = &mut place.projection {
-            *local = remap(*local);
+            *local = remap(*local)?;
         }
     }
     for row in body.statements.iter_mut() {
@@ -228,19 +262,28 @@ fn insert_params<A: Allocator>(
             StmtKind::DropWith { ctx, .. }
             | StmtKind::StorageLive(ctx)
             | StmtKind::StorageDead(ctx) => {
-                *ctx = remap(*ctx);
+                *ctx = remap(*ctx)?;
             }
-            _ => {}
+            StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::BorrowPlace { .. }
+            | StmtKind::TwoPhaseActivate(_) | StmtKind::LoadPlace { .. }
+            | StmtKind::StorePlace { .. } | StmtKind::MovePlace { .. } | StmtKind::DropPlace { .. }
+            | StmtKind::CallPoly { .. } | StmtKind::MakeClosure { .. } | StmtKind::Suspend { .. }
+            | StmtKind::SwitchInt { .. } | StmtKind::Goto(_) | StmtKind::Return | StmtKind::Resume
+            | StmtKind::Unreachable | StmtKind::InlineAsm { .. } | StmtKind::Intrinsic { .. }
+            | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
+            | StmtKind::SetDiscriminant { .. } | StmtKind::Cancelled | StmtKind::Terminate
+            | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_)
+            | StmtKind::TailCall { .. } => {}
         }
     }
-    let start = PlaceId(body.places.len() as u32);
     for index in first..first + count {
         let root = push_place(
             body, Place { local: Local(index), parent: None, projection: None, ty: pointer },
         );
-        roots.insert_shift(index as usize, Some(root));
+        let position = usize::try_from(index).map_err(|_| invalid())?;
+        roots.insert_shift(position, Some(root));
         body.locals.insert_shift(
-            index as usize,
+            position,
             LocalDecl {
                 ty: pointer,
                 kind: LocalKind::Param(index - 1),
@@ -250,7 +293,7 @@ fn insert_params<A: Allocator>(
             },
         );
     }
-    start
+    Ok(start)
 }
 
 /// Add hidden witness parameters and lower the object-safe calls that read them.
@@ -276,28 +319,30 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             what: "an AIR witness layout or destructor operation without a value-witness plan",
         });
     }
-    let empty = subst.ground.intern_list(&[]).map_err(|_| BuildError::Malformed {
-        what: "the AIR witness parameter type table is full",
-    })?;
-    let unit = subst.ground.intern(PNode::Tuple(empty)).map_err(|_| BuildError::Malformed {
-        what: "the AIR witness parameter type table is full",
-    })?;
-    let ptr = subst.ground.intern(PNode::Ptr(Mutbl::Not, unit)).map_err(|_| {
-        BuildError::Malformed { what: "the AIR witness parameter type table is full" }
-    })?;
+    let empty = subst.ground.intern_list(&[]).map_err(BuildError::Erasure)?;
+    let unit = subst.ground.intern(PNode::Tuple(empty)).map_err(BuildError::Erasure)?;
+    let ptr = subst.ground.intern(PNode::Ptr(Mutbl::Not, unit)).map_err(BuildError::Erasure)?;
     with alloc = arena
     {
+        air_column_start(air.builder.tys.view().len(), 2)?;
         let unit = abi_type(air, unit, PortableTy::Unit);
         let pointer = abi_type(air, ptr, PortableTy::RawConst(unit));
         let body = &mut air.builder;
-        let first = 1 + body.locals[1..]
+        let params = body.locals.get(1..).ok_or(BuildError::Malformed {
+            what: "an AIR witness body without a return local",
+        })?
             .iter()
             .take_while(|row| matches!(row.kind, LocalKind::Param(_)))
-            .count() as u32;
-        let roots = insert_params(body, &mut air.facts.root_places, first, bounds.len() as u32, pointer);
+            .count();
+        let first = air_column_start(params + 1, bounds.len())?;
+        let count = air_column_start(bounds.len(), 0)?;
+        let roots = insert_params(body, &mut air.facts.root_places, first, count, pointer)?;
         let callees = &mut air.callees;
-        for (index, callee) in body.callees.iter_mut().enumerate() {
-            let crate::CalleeTarget::Direct(instance) = callees[index] else {
+        if callees.len() != body.callees.len() {
+            return Err(BuildError::Malformed { what: "inconsistent AIR witness callee columns" });
+        }
+        for (callee, target) in body.callees.iter_mut().zip(callees.iter_mut()) {
+            let crate::CalleeTarget::Direct(instance) = *target else {
                 return Err(BuildError::UnsupportedSig {
                     what: "an indirect or witness callee in a shared AIR witness body",
                 });
@@ -323,9 +368,10 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
                     what: "a polymorphic AIR call outside the witness method ABI",
                 });
             }
-            let witness = Operand::Copy(PlaceId(roots.0 + table as u32));
+            let table = air_column_start(table, 0)?;
+            let witness = Operand::Copy(PlaceId(roots.0 + table));
             *callee = Callee::WitnessMethod { witness, method: slot };
-            callees[index] = crate::CalleeTarget::WitnessSlot { table: table as u32, slot };
+            *target = crate::CalleeTarget::WitnessSlot { table, slot };
         }
     }
     Ok(())
@@ -341,10 +387,12 @@ fn witness_slot(
     let ground = subst.ground.view();
     let args = ground
         .list(instance.args)
-        .map_err(|_| invalid("an invalid AIR witness method argument list"))?;
+        .map_err(BuildError::Erasure)?;
     let mut matched = None;
     for (table, bound) in bounds.iter().enumerate() {
-        if subst.args.get(bound.param_index as usize) != args.first() {
+        let param = usize::try_from(bound.param_index)
+            .map_err(|_| invalid("an invalid AIR witness parameter index"))?;
+        if subst.args.get(param) != args.first() {
             continue;
         }
         let Some(principal) = adts.object_trait(bound.principal) else {
@@ -355,7 +403,7 @@ fn witness_slot(
         }
         let bound_args = ground
             .list(bound.args)
-            .map_err(|_| invalid("an invalid AIR witness bound argument list"))?;
+            .map_err(BuildError::Erasure)?;
         if args.get(1..) != Some(bound_args) {
             continue;
         }
@@ -376,21 +424,26 @@ fn witness_slot(
 
 fn push_place(body: &mut AirBodyBuilder, place: Place) -> PlaceId using alloc: Alloc<'_>
 {
-    let id = PlaceId(body.places.len() as u32);
+    // The caller reserves the full column range with air_column_start before pushing.
+    let id = PlaceId(u32::try_from(body.places.len()).unwrap_or(u32::MAX));
     body.places.push(place);
     id
 }
 
-fn append<A: Allocator>(
-    body: &mut AirBodyBuilder, order: &mut Option<Vec<u32, A>>, kind: StmtKind, span: Span,
+fn append(
+    body: &mut AirBodyBuilder, order: &mut Option<CapVec<u32>>, kind: StmtKind, span: Span,
 ) using alloc: Alloc<'_>
 {
-    let start = body.statements.len() as u32;
+    // prepare checks the entire statement range, including both trailing blocks.
+    let start = u32::try_from(body.statements.len()).unwrap_or(u32::MAX);
     if let Some(order) = order {
         order.push(start);
     }
     body.statements.push(Statement { kind, span });
-    body.blocks.push(BlockDecl { stmts: Range { start, end: start + 1 }, kind: BlockKind::Normal });
+    body.blocks.push(BlockDecl {
+        stmts: Range { start, end: start.saturating_add(1) },
+        kind: BlockKind::Normal,
+    });
 }
 
 #[cfg(test)]
@@ -448,7 +501,7 @@ mod tests {
         unit: PTy, param: PTy, ty: PortableTy, alloc: Alloc<'_>,
     ) -> DirectAirLowering<Alloc<'_>> {
         let mut body = AirBodyBuilder::new(blaze_typeck::typed_body::PortableTys::new());
-        let mut root_places = Vec::new_in(alloc);
+        let mut root_places = CapVec::new();
         let mut ground_types = Vec::new_in(alloc);
         let mut air_types = crate::instance::PtyMap::new_in(alloc);
         with alloc = alloc {
@@ -457,7 +510,10 @@ mod tests {
                 (param, ty, LocalKind::Param(0)),
             ] {
                 let ty = body.tys.push(portable);
-                let local = Local(body.locals.len() as u32);
+                let Ok(index) = u32::try_from(body.locals.len()) else {
+                    panic!("local index exceeds u32");
+                };
+                let local = Local(index);
                 body.locals.push(LocalDecl {
                     ty, kind, mutable: false, drop_context: None, region_alloc: false,
                 });
@@ -481,7 +537,7 @@ mod tests {
             },
             air_types,
             drop_answers: crate::instance::PtyMap::new_in(alloc),
-            array_tys: Vec::new_in(alloc),
+            array_tys: CapVec::new(),
             owner: ItemKey(99),
             entry: None,
             using_caps: crate::UsingCapList::EMPTY,
@@ -501,7 +557,10 @@ mod tests {
         let mut air = test_air(unit, receiver, PortableTy::RawMut(AirTy(0)), alloc);
         let body = &mut air.builder;
         with alloc = alloc {
-            let callee_id = CalleeId(body.callees.len() as u32);
+            let Ok(index) = u32::try_from(body.callees.len()) else {
+                panic!("callee index exceeds u32");
+            };
+            let callee_id = CalleeId(index);
             body.callees.push(Callee::Method { item: ItemId(0), args: Range { start: 0, end: 0 } });
             body.operands.push(Operand::Copy(PlaceId(1)));
             append(
@@ -530,9 +589,14 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let mut ground = PortableTys::new_in(alloc);
-        let empty = ground.intern_list(&[]).unwrap();
-        let unit = ground.intern(PNode::Tuple(empty)).unwrap();
-        let param = ground.intern(PNode::Bool).unwrap();
+        let unit = match ground.intern(PNode::Tuple(List::EMPTY)) {
+            Ok(ty) => ty,
+            Err(err) => panic!("unit: {err:?}"),
+        };
+        let param = match ground.intern(PNode::Bool) {
+            Ok(ty) => ty,
+            Err(err) => panic!("bool: {err:?}"),
+        };
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
         let adts = WitnessOnlyAdts {
             trait_key: ItemKey(101),
@@ -545,10 +609,8 @@ mod tests {
         let span = Span { lo: 2, hi: 3 };
         let place = PlaceId(1);
         let kind = BorrowKind::Shared;
-        let mut order = Vec::new_in(alloc);
-        order.extend([2, 0, 3, 1]);
-        air.stmt_order = Some(order);
         with alloc = alloc {
+            air.stmt_order = Some(CapVec::from_slice(&[2, 0, 3, 1]));
             let body = &mut air.builder;
             body.origins = 1;
             body.loans.push(LoanDecl { place, kind, origin: 0, statement: 0 });
@@ -562,10 +624,16 @@ mod tests {
             body.statements.push(Statement { kind: StmtKind::Goto(Block(1)), span });
             body.blocks.push(BlockDecl { kind: BlockKind::Normal, stmts: Range { start: 0, end: 3 } });
             body.blocks.push(BlockDecl { kind: BlockKind::Normal, stmts: Range { start: 3, end: 4 } });
-            prepare(&mut air, &mut subst, &adts, 0, alloc).unwrap();
+            if let Err(err) = prepare(&mut air, &mut subst, &adts, 0, alloc) {
+                panic!("machine preparation failed: {err:?}");
+            }
         }
-        let view = blaze_typeck::typed_body::verify_lowering(air.view()).unwrap().view();
-        assert_eq!(view.stmt_order.unwrap(), &[4, 2, 0, 3, 1, 5, 6]);
+        let verified = match blaze_typeck::typed_body::verify_lowering(air.view()) {
+            Ok(verified) => verified,
+            Err(err) => panic!("invalid lowering: {err:?}"),
+        };
+        let view = verified.view();
+        assert_eq!(view.stmt_order, Some(&[4, 2, 0, 3, 1, 5, 6][..]));
         assert_eq!(view.blocks[1].stmts, Range { start: 4, end: 5 });
         assert!(matches!(view.statement_at(2).kind, StmtKind::StorageDead(Local(4))));
         assert!(matches!(view.statement_at(5).kind, StmtKind::DropPlace { next: Block(3), unwind: Unwind::Terminate, .. }));
@@ -578,12 +646,21 @@ mod tests {
         assert_eq!(view.places[place.index()].local, Local(4));
         assert!(air.facts.has_drop && air.facts.has_suspend && !air.facts.has_landing);
         assert_eq!(air.facts.first_suspend_span, Some(span));
-        let mut expected = Vec::new_in(alloc);
-        for index in 0..view.stmt_len() {
-            expected.push(*view.statement_at(index));
+        let mut expected = crate::guarded::scratch(CapVec::new(), alloc);
+        with alloc = alloc {
+            for index in 0..view.stmt_len() {
+                expected.push(*view.statement_at(index));
+            }
         }
-        let owned = crate::guarded::guard(LinearGuard::dismiss(air).into_owned(alloc).unwrap(), alloc);
-        assert_eq!(owned.0.body.verify().unwrap().view().statements, &expected[..]);
+        let owned = match LinearGuard::dismiss(air).into_owned(alloc) {
+            Ok(body) => crate::guarded::guard(body, alloc),
+            Err(err) => panic!("materializing AIR failed: {err:?}"),
+        };
+        let verified = match owned.0.body.verify() {
+            Ok(verified) => verified,
+            Err(err) => panic!("invalid owned AIR: {err:?}"),
+        };
+        assert_eq!(verified.view().statements, &expected[..]);
     }
 
     #[test]
@@ -593,13 +670,30 @@ mod tests {
         let trait_key = ItemKey(101);
         let method_key = ItemKey(102);
         let mut ground = PortableTys::new_in(alloc);
-        let empty = ground.intern_list(&[]).expect("empty list");
-        let unit = ground.intern(PNode::Tuple(empty)).expect("unit");
-        let erased = ground.intern(PNode::Foreign(crate::synthetic_item::OPAQUE_THIN_FOREIGN_KEY)).expect("erased");
-        let receiver = ground.intern(PNode::Ptr(Mutbl::Mut, unit)).unwrap();
-        let arg_ty = ground.intern(PNode::Str).expect("arg");
-        let bound_args = ground.intern_list(&[arg_ty]).expect("bound args");
-        let call_args = ground.intern_list(&[erased, arg_ty]).expect("call args");
+        let unit = match ground.intern(PNode::Tuple(List::EMPTY)) {
+            Ok(ty) => ty,
+            Err(err) => panic!("unit: {err:?}"),
+        };
+        let erased = match ground.intern(PNode::Foreign(crate::synthetic_item::OPAQUE_THIN_FOREIGN_KEY)) {
+            Ok(ty) => ty,
+            Err(err) => panic!("erased: {err:?}"),
+        };
+        let receiver = match ground.intern(PNode::Ptr(Mutbl::Mut, unit)) {
+            Ok(ty) => ty,
+            Err(err) => panic!("receiver: {err:?}"),
+        };
+        let arg_ty = match ground.intern(PNode::Str) {
+            Ok(ty) => ty,
+            Err(err) => panic!("arg: {err:?}"),
+        };
+        let bound_args = match ground.intern_list(&[arg_ty]) {
+            Ok(args) => args,
+            Err(err) => panic!("bound args: {err:?}"),
+        };
+        let call_args = match ground.intern_list(&[erased, arg_ty]) {
+            Ok(args) => args,
+            Err(err) => panic!("call args: {err:?}"),
+        };
         let bounds = [PolyWitnessBound { param_index: 0, principal: trait_key, args: bound_args }];
         let adts = WitnessOnlyAdts {
             trait_key,
@@ -612,28 +706,46 @@ mod tests {
         let air = witness_air(method_key, call_args, unit, receiver, alloc);
         let mut lowered = LinearGuard::new(air, |air| air.drop_with(alloc));
         crate::lowering_counts::reset();
-        add_witness_params(&mut lowered, &bounds, &mut subst, &adts, alloc)
-            .expect("witness method lowering must not invoke trait solver on erased receiver");
+        if let Err(err) = add_witness_params(&mut lowered, &bounds, &mut subst, &adts, alloc) {
+            panic!("witness method lowering must not invoke trait solver on erased receiver: {err:?}");
+        }
         assert_eq!(lowered.using_caps.witness_count(), 1);
         assert_eq!(lowered.callees[0], crate::CalleeTarget::WitnessSlot { table: 0, slot: 0 });
         assert_eq!(lowered.facts.root_places[2], Some(PlaceId(2)));
-        let mut reference_ground = subst.ground.fork_in(alloc).unwrap();
-        let stage = crate::body_layout::DirectStage::verify(&mut lowered, None, alloc, alloc).unwrap();
+        let mut reference_ground = match subst.ground.fork_in(alloc) {
+            Ok(ground) => ground,
+            Err(err) => panic!("forking ground types failed: {err:?}"),
+        };
+        let stage = match crate::body_layout::DirectStage::verify(&mut lowered, None, alloc, alloc) {
+            Ok(stage) => stage,
+            Err(err) => panic!("invalid direct stage: {err:?}"),
+        };
         assert!(matches!(stage.body.view().callees[0],
             Callee::WitnessMethod { method: 0, witness: Operand::Copy(PlaceId(2)) }));
-        let direct = stage.build(&mut subst, &adts, None, None, None, alloc, alloc).unwrap();
+        let direct = match stage.build(&mut subst, &adts, None, None, None, alloc, alloc) {
+            Ok(direct) => direct,
+            Err(err) => panic!("direct build failed: {err:?}"),
+        };
         let counts = crate::lowering_counts::snapshot();
         assert_eq!((counts.checked_body_lowering_visits, counts.direct_stage_b_runs), (0, 1));
         assert_eq!((counts.owned_air_materializations, counts.copied_statement_rows), (0, 0));
-        let owned = crate::guarded::guard(LinearGuard::dismiss(lowered).into_owned(alloc).unwrap(), alloc);
+        let owned = match LinearGuard::dismiss(lowered).into_owned(alloc) {
+            Ok(body) => crate::guarded::guard(body, alloc),
+            Err(err) => panic!("materializing AIR failed: {err:?}"),
+        };
         let mut inputs = Subst { args: &subst_args, ground: &mut reference_ground, scratch: alloc };
-        let reference = crate::build_air_stage_b(&owned.0, &mut inputs, &adts, None, alloc, alloc).unwrap();
+        let reference = match crate::build_air_stage_b(&owned.0, &mut inputs, &adts, None, alloc, alloc) {
+            Ok(reference) => reference,
+            Err(err) => panic!("reference build failed: {err:?}"),
+        };
         assert_eq!(*subst.ground, reference_ground);
         let view = direct.lir.view();
         assert_eq!(view, reference.lir.view());
         assert_eq!(direct.lir.stats().shared_witness_calls, 1);
         assert_eq!(view.params(blaze_lir::Block(0)).len(), 2);
-        let call = (0..view.len()).find(|&i| view.op(i) == blaze_lir::Op::CallIndirect).unwrap();
+        let Some(call) = (0..view.len()).find(|&i| view.op(i) == blaze_lir::Op::CallIndirect) else {
+            panic!("missing indirect call");
+        };
         let mut args = view.operands(call);
         let _method = args.value();
         assert_eq!(view.sig(args.sig()).params.len(), 1, "only the erased receiver is forwarded");

@@ -56,6 +56,30 @@ pub struct ProcRates {
     pub io_write_bps: u64,
 }
 
+// Round to nearest, ties up. All callers use at most 66 bits of counters and
+// a scale <= 1000. Only the quotient may exceed a destination counter.
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn rate(delta: u128, scale: u128, period: u128) -> u64 {
+    let numerator = delta.saturating_mul(scale).saturating_add(period >> 1);
+    match numerator.checked_div(period) {
+        None => 0,
+        Some(value) if value > crate::u128_from_u64(u64::MAX) => u64::MAX,
+        Some(value) => {
+            let [a, b, c, d, e, f, g, h, ..] = value.to_le_bytes();
+            u64::from_le_bytes([a, b, c, d, e, f, g, h])
+        }
+    }
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) const fn percent(used: u128, total: u128) -> u8 {
+    let pct = rate(used, 100, total);
+    let [low, ..] = pct.to_le_bytes();
+    if pct > 100 { 100 } else { low }
+}
+
 /// Computes rounded aggregate CPU% and disk read/write bytes/second between `prev` and `curr`
 /// over `elapsed_ms` milliseconds.
 ///
@@ -67,34 +91,18 @@ pub const fn compute_proc_rates(prev: ProcTelemetry, curr: ProcTelemetry, elapse
     if elapsed_ms == 0 {
         return ProcRates { proc_cpu_pct: 0, io_read_bps: 0, io_write_bps: 0 };
     }
-    let dt_ms = elapsed_ms as u128;
+    let dt_ms = crate::u128_from_u64(elapsed_ms);
     let dt_ns = dt_ms.saturating_mul(1_000_000);
-
-    let d_cpu_ns = curr.cpu_time_ns.saturating_sub(prev.cpu_time_ns) as u128;
-    let cpu_num = d_cpu_ns.saturating_mul(100).saturating_add(dt_ns >> 1);
-    let cpu_raw = match cpu_num.checked_div(dt_ns) {
-        Some(v) => v,
-        None => 0,
-    };
-    let proc_cpu_pct = if cpu_raw > u16::MAX as u128 { u16::MAX } else { cpu_raw as u16 };
-
-    let d_read = curr.disk_read_bytes.saturating_sub(prev.disk_read_bytes) as u128;
-    let read_num = d_read.saturating_mul(1_000).saturating_add(dt_ms >> 1);
-    let read_raw = match read_num.checked_div(dt_ms) {
-        Some(v) => v,
-        None => 0,
-    };
-    let io_read_bps = if read_raw > u64::MAX as u128 { u64::MAX } else { read_raw as u64 };
-
-    let d_write = curr.disk_write_bytes.saturating_sub(prev.disk_write_bytes) as u128;
-    let write_num = d_write.saturating_mul(1_000).saturating_add(dt_ms >> 1);
-    let write_raw = match write_num.checked_div(dt_ms) {
-        Some(v) => v,
-        None => 0,
-    };
-    let io_write_bps = if write_raw > u64::MAX as u128 { u64::MAX } else { write_raw as u64 };
-
-    ProcRates { proc_cpu_pct, io_read_bps, io_write_bps }
+    let d_cpu_ns = crate::u128_from_u64(curr.cpu_time_ns.saturating_sub(prev.cpu_time_ns));
+    let d_read = crate::u128_from_u64(curr.disk_read_bytes.saturating_sub(prev.disk_read_bytes));
+    let d_write = crate::u128_from_u64(curr.disk_write_bytes.saturating_sub(prev.disk_write_bytes));
+    let cpu = rate(d_cpu_ns, 100, dt_ns);
+    let [a, b, ..] = cpu.to_le_bytes();
+    ProcRates {
+        proc_cpu_pct: if cpu > 0xffff { u16::MAX } else { u16::from_le_bytes([a, b]) },
+        io_read_bps: rate(d_read, 1_000, dt_ms),
+        io_write_bps: rate(d_write, 1_000, dt_ms),
+    }
 }
 
 /// Computes rounded aggregate process CPU utilization in tenths of a percent (`1425` = `142.5%`)
@@ -105,14 +113,11 @@ pub const fn compute_proc_cpu_x10(prev: ProcTelemetry, curr: ProcTelemetry, elap
     if elapsed_ms == 0 {
         return 0;
     }
-    let dt_ns = (elapsed_ms as u128).saturating_mul(1_000_000);
-    let d_cpu_ns = curr.cpu_time_ns.saturating_sub(prev.cpu_time_ns) as u128;
-    let num = d_cpu_ns.saturating_mul(1_000).saturating_add(dt_ns >> 1);
-    let raw = match num.checked_div(dt_ns) {
-        Some(v) => v,
-        None => 0,
-    };
-    if raw > u32::MAX as u128 { u32::MAX } else { raw as u32 }
+    let dt_ns = crate::u128_from_u64(elapsed_ms).saturating_mul(1_000_000);
+    let d_cpu_ns = crate::u128_from_u64(curr.cpu_time_ns.saturating_sub(prev.cpu_time_ns));
+    let cpu = rate(d_cpu_ns, 1_000, dt_ns);
+    let [a, b, c, d, ..] = cpu.to_le_bytes();
+    if cpu > crate::u32_to_u64(u32::MAX) { u32::MAX } else { u32::from_le_bytes([a, b, c, d]) }
 }
 
 /// Samples point-in-time cumulative CPU, physical footprint, disk I/O, and thread count for `pid`.
@@ -148,20 +153,21 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
         // Linux USER_HZ is 100 ticks/sec across arm64 and x86_64.
         const LINUX_CLK_TCK: u64 = 100;
 
+        let pid = u32::from_ne_bytes(pid.to_ne_bytes());
         let mut path_buf = [0u8; 40];
         let mut data_buf = [0u8; PROC_BUF];
 
-        let stat_path = format_proc_path(pid as u32, b"stat", &mut path_buf)?;
+        let stat_path = format_proc_path(pid, b"stat", &mut path_buf)?;
         let stat_len = read_proc_file(stat_path, &mut data_buf, 8)?;
         let (cpu_time_ns, stat_threads) =
             parse_linux_proc_pid_stat(data_buf.get(..stat_len).unwrap_or(&[]), LINUX_CLK_TCK);
 
-        let status_path = format_proc_path(pid as u32, b"status", &mut path_buf)?;
+        let status_path = format_proc_path(pid, b"status", &mut path_buf)?;
         let status_len = read_proc_file(status_path, &mut data_buf, 8)?;
         let (phys_footprint_bytes, rss_bytes, status_threads) =
             parse_linux_proc_pid_status_with_rss(data_buf.get(..status_len).unwrap_or(&[]));
 
-        let io_path = format_proc_path(pid as u32, b"io", &mut path_buf)?;
+        let io_path = format_proc_path(pid, b"io", &mut path_buf)?;
         let io_len = read_proc_file(io_path, &mut data_buf, 8)?;
         let (disk_read_bytes, disk_write_bytes) =
             parse_linux_proc_pid_io(data_buf.get(..io_len).unwrap_or(&[]));
@@ -222,7 +228,7 @@ pub fn format_proc_path<'a>(pid: u32, leaf: &[u8], buf: &'a mut [u8]) -> Result<
     let mut dlen = 0usize;
     let mut rem = pid;
     loop {
-        let d = (rem % 10) as u8;
+        let [d, ..] = (rem % 10).to_le_bytes();
         if let Some(slot) = digits.get_mut(dlen) {
             *slot = b'0'.wrapping_add(d);
             dlen = dlen.wrapping_add(1);
@@ -293,7 +299,7 @@ pub fn parse_linux_proc_pid_stat(data: &[u8], clk_tck: u64) -> (u64, u32) {
     let stime = fields.next().and_then(parse_digits).unwrap_or(0);
     let threads = fields.nth(4).and_then(parse_digits).unwrap_or(0);
     let cpu_time_ns = ticks_to_ns(utime.saturating_add(stime), clk_tck).unwrap_or(0);
-    (cpu_time_ns, threads.min(u64::from(u32::MAX)) as u32)
+    (cpu_time_ns, u32::try_from(threads).unwrap_or(u32::MAX))
 }
 
 /// Parses Linux `/proc/<pid>/status` bytes into `(phys_footprint_bytes, threads)`.
@@ -328,7 +334,7 @@ pub fn parse_linux_proc_pid_status_with_rss(data: &[u8]) -> (u64, u64, u32) {
             vm_rss_kb = parse_leading_u64(rest);
         } else if key == b"Threads" {
             let n = parse_leading_u64(rest);
-            threads = if n > u32::MAX as u64 { u32::MAX } else { n as u32 };
+            threads = u32::try_from(n).unwrap_or(u32::MAX);
         }
     }
 
@@ -433,8 +439,8 @@ impl<'a> Iterator for StatFields<'a> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub(crate) fn ticks_to_ns(ticks: u64, clk_tck: u64) -> Option<u64> {
-    let ns = (ticks as u128).saturating_mul(1_000_000_000).checked_div(clk_tck as u128)?;
-    Some(ns.min(u64::MAX as u128) as u64)
+    let ns = u128::from(ticks).saturating_mul(1_000_000_000).checked_div(u128::from(clk_tck))?;
+    Some(u64::try_from(ns).unwrap_or(u64::MAX))
 }
 
 #[blaze::noalloc]
@@ -470,7 +476,14 @@ pub(crate) fn parse_digits(bytes: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Errno, ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, format_proc_path,
+        parse_linux_proc_pid_io, parse_linux_proc_pid_stat, parse_linux_proc_pid_status,
+        parse_linux_proc_pid_status_with_rss,
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::sample_proc_telemetry;
+    use crate::test_support::ok;
 
     #[test]
     fn compute_proc_rates_calculates_cpu_pct_and_io_bps() {
@@ -521,7 +534,7 @@ mod tests {
     #[test]
     fn linux_proc_parsers_decode_stat_status_io_and_paths() {
         let mut path_buf = [0u8; 40];
-        let p = format_proc_path(4219, b"status", &mut path_buf).expect("path fits");
+        let p = ok(format_proc_path(4219, b"status", &mut path_buf));
         assert_eq!(p.bytes(), b"/proc/4219/status");
         let mut tiny = [0u8; 8];
         assert_eq!(format_proc_path(4219, b"status", &mut tiny).err(), Some(Errno::NameTooLong));
@@ -549,8 +562,8 @@ mod tests {
         assert_eq!(sample_proc_telemetry(0), Err(Errno::Inval));
         assert_eq!(sample_proc_telemetry(-1), Err(Errno::Inval));
 
-        let self_pid = std::process::id() as i32;
-        let sample = sample_proc_telemetry(self_pid).expect("sample self telemetry");
+        let self_pid = ok(i32::try_from(std::process::id()));
+        let sample = ok(sample_proc_telemetry(self_pid));
         assert!(sample.phys_footprint_bytes > 0, "expected nonzero footprint: {sample:?}");
         assert!(sample.threads >= 1, "expected at least 1 thread: {sample:?}");
     }

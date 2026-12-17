@@ -8,7 +8,7 @@
 //! bytes back, a `u8` length): a `Rel` of 2 or 1 bytes, a `Slice` of 4 or 2, against 4 and 8.
 //! The writer finds out whether a distance fits when it makes the reference
 //! ([`Rel::between_as`]), and is refused by type when it does not; the default `i32` offset's
-//! [`Rel::between`] is a plain value, which panics past 2 GiB.
+//! [`Rel::between`] is a plain value, which encodes an invalid forward edge past its range.
 //!
 //! [`Text`]: crate::Text
 #![blaze::sans_io]
@@ -25,9 +25,9 @@ mod sealed {
 
 /// The integer a reference's offset is held in, and the one its slice's length is: `i32` and
 /// `u32`, `i16` and `u16`, or `i8` and `u8`. Implemented only here.
-pub trait Offset: Record + Copy + Eq + fmt::Debug + sealed::Sealed {
+pub trait Offset: Record + Copy + Eq + fmt::Debug + sealed::Sealed + Into<i64> + TryFrom<i64> {
     /// The length of a [`Slice`] with this offset.
-    type Len: Record + Copy + Eq + fmt::Debug;
+    type Len: Record + Copy + Eq + fmt::Debug + Into<u64> + TryFrom<u64>;
     /// What the schema hash of a reference of this width adds, and what [`Unfit`] names.
     const NAME: &'static str;
     /// `i32`, whose references' schema hashes are the ones they were before widths existed:
@@ -36,49 +36,53 @@ pub trait Offset: Record + Copy + Eq + fmt::Debug + sealed::Sealed {
     const ZERO: Self;
     const LEN_ZERO: Self::Len;
     /// The offset as a signed distance in bytes.
-    fn distance(self) -> i64;
+    #[inline]
+    fn distance(self) -> i64 {
+        self.into()
+    }
     /// The offset of `distance`, `None` when it does not fit.
-    fn of_distance(distance: i64) -> Option<Self>;
+    #[inline]
+    fn of_distance(distance: i64) -> Option<Self> {
+        Self::try_from(distance).ok()
+    }
     /// The length as a count.
-    fn count(len: Self::Len) -> u64;
+    #[inline]
+    fn count(len: Self::Len) -> u64 {
+        len.into()
+    }
     /// The length of `count`, `None` when it does not fit.
-    fn of_count(count: u64) -> Option<Self::Len>;
+    #[inline]
+    fn of_count(count: u64) -> Option<Self::Len> {
+        Self::Len::try_from(count).ok()
+    }
 }
 
-macro_rules! offset {
-    ($($offset:ty, $len:ty, $name:literal, $wide:literal;)*) => {$(
-        impl sealed::Sealed for $offset {}
+impl sealed::Sealed for i8 {}
+impl sealed::Sealed for i16 {}
+impl sealed::Sealed for i32 {}
 
-        impl Offset for $offset {
-            type Len = $len;
-            const NAME: &'static str = $name;
-            const WIDE: bool = $wide;
-            const ZERO: $offset = 0;
-            const LEN_ZERO: $len = 0;
-            #[inline]
-            fn distance(self) -> i64 {
-                i64::from(self)
-            }
-            #[inline]
-            fn of_distance(distance: i64) -> Option<$offset> {
-                <$offset>::try_from(distance).ok()
-            }
-            #[inline]
-            fn count(len: $len) -> u64 {
-                u64::from(len)
-            }
-            #[inline]
-            fn of_count(count: u64) -> Option<$len> {
-                <$len>::try_from(count).ok()
-            }
-        }
-    )*};
+impl Offset for i8 {
+    type Len = u8;
+    const NAME: &'static str = "i8";
+    const WIDE: bool = false;
+    const ZERO: Self = 0;
+    const LEN_ZERO: Self::Len = 0;
 }
 
-offset! {
-    i8, u8, "i8", false;
-    i16, u16, "i16", false;
-    i32, u32, "i32", true;
+impl Offset for i16 {
+    type Len = u16;
+    const NAME: &'static str = "i16";
+    const WIDE: bool = false;
+    const ZERO: Self = 0;
+    const LEN_ZERO: Self::Len = 0;
+}
+
+impl Offset for i32 {
+    type Len = u32;
+    const NAME: &'static str = "i32";
+    const WIDE: bool = true;
+    const ZERO: Self = 0;
+    const LEN_ZERO: Self::Len = 0;
 }
 
 /// Why a reference cannot be made between two places of a buffer: what [`Rel::between_as`] and
@@ -136,7 +140,7 @@ pub(crate) fn offset_between<O: Offset>(
     // Both are below 2^63 in any buffer; one that is not is far past every width.
     let (field, target) = match (i64::try_from(field_at), i64::try_from(target_at)) {
         (Ok(field), Ok(target)) => (field, target),
-        _ => return Err(far),
+        (Err(_), Ok(_)) | (Ok(_), Err(_)) | (Err(_), Err(_)) => return Err(far),
     };
     O::of_distance(target - field).ok_or(far)
 }

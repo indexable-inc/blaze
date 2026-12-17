@@ -1,9 +1,62 @@
-use std::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{string::{String, ToString}, vec, vec::Vec};
 
 use blaze_ids::rng::SplitMix64;
 use blaze_sim::Config;
 
 use super::*;
+
+#[test]
+fn hmac_reduces_only_keys_longer_than_one_block() {
+    let key = [0u8; 65];
+    let message = [0x5a; 56];
+    // A 63-byte key gains a zero by padding. A 65-byte key is hashed first.
+    let full = hmac(&key[..64], &message);
+    assert_eq!(hmac(&key[..63], &message), full);
+    assert_ne!(hmac(&reference(&key[..64]), &message), full);
+    assert_eq!(hmac(&key, &message), hmac(&reference(&key), &message));
+}
+
+#[test]
+fn hmac_clears_chaining_words_and_buffered_bytes() {
+    assert!(core::mem::needs_drop::<HmacSha256>());
+    let mut mac = HmacSha256::new(&[0xa5; 65]);
+    mac.update(b"partial");
+    for hash in [&mut mac.inner, &mut mac.outer] {
+        hash.clear();
+        assert_eq!(hash.state, [0; 8]);
+        assert_eq!(hash.pending, [0; 64]);
+        assert_eq!((hash.pending_len, hash.len), (0, 0));
+    }
+}
+
+#[test]
+fn last_representable_byte_and_empty_update() {
+    let mut hash = Sha256::new();
+    hash.len = u64::MAX / 8 - 1;
+    hash.pending_len = 62;
+    hash.update(&[1]);
+    assert_eq!(hash.len, u64::MAX / 8);
+    let digest = hash.finish();
+    assert_eq!(hash.update(&[]).finish(), digest);
+}
+
+#[test]
+fn bit_length_wraps_without_losing_the_completed_block() {
+    let mut hash = Sha256::new();
+    hash.len = u64::MAX / 8 - 1;
+    hash.pending_len = 62;
+    hash.update(&[1, 2]);
+    assert_eq!((hash.len, hash.pending_len), (1u64 << 61, 0));
+
+    // At exactly 2^64 bits the final length field is zero.
+    let mut expected = Sha256::new();
+    let mut block = [0; 64];
+    block[62] = 1;
+    block[63] = 2;
+    expected.update(&block);
+    expected.len = 0;
+    assert_eq!(hash.finish(), expected.finish());
+}
 
 #[cfg(not(blaze_check))]
 #[global_allocator]
@@ -23,7 +76,7 @@ impl Reference {
     }
 
     fn update(&mut self, mut bytes: &[u8]) {
-        self.len += bytes.len() as u64;
+        self.len += u64::try_from(bytes.len()).expect("len fits u64");
         if !self.pending.is_empty() {
             let take = (64 - self.pending.len()).min(bytes.len());
             self.pending.extend_from_slice(&bytes[..take]);
@@ -31,11 +84,12 @@ impl Reference {
             if self.pending.len() < 64 {
                 return;
             }
-            let block: [u8; 64] = self.pending[..].try_into().unwrap();
+            let block: [u8; 64] = self.pending[..].try_into().expect("reference filled one SHA-256 block");
             self.compress(&block);
             self.pending.clear();
         }
-        let (blocks, rest) = bytes.as_chunks::<64>();
+        let blocks = bytes.chunks_exact(64);
+        let rest = blocks.remainder();
         for block in blocks {
             self.compress(block);
         }
@@ -49,16 +103,16 @@ impl Reference {
         tail.extend_from_slice(&bits.to_be_bytes());
         self.update(&tail);
         let mut out = [0; 32];
-        for (word, at) in self.state.iter().zip(out.as_chunks_mut::<4>().0) {
-            *at = word.to_be_bytes();
+        for (word, at) in self.state.iter().zip(out.chunks_exact_mut(4)) {
+            at.copy_from_slice(&word.to_be_bytes());
         }
         out
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
+    fn compress(&mut self, block: &[u8]) {
         let mut w = [0u32; 64];
-        for (word, at) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*at);
+        for (word, at) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes([at[0], at[1], at[2], at[3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -87,18 +141,37 @@ fn reference(bytes: &[u8]) -> [u8; 32] {
     hasher.finish()
 }
 
-/// Every compression this processor can run, by name, for the differential tests.
-#[allow(unsafe_code)]
+/// Every compression enabled for this target, by name, for the differential tests.
+#[cfg_attr(
+    all(
+        not(miri),
+        any(
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
+            all(
+                target_arch = "x86_64", target_feature = "sse2",
+                target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+            )
+        )
+    ),
+    expect(unsafe_code, reason = "the target guarantees the features of each enabled hardware backend")
+)]
 fn paths() -> Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> {
-    let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> = vec![("portable", portable)];
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("sha2") {
-        // SAFETY: the processor has the SHA-256 instructions, checked just above.
+    let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> = Vec::new();
+    out.push(("portable", portable));
+    #[cfg(all(
+        not(miri), target_arch = "aarch64", target_endian = "little",
+        target_feature = "neon", target_feature = "sha2"
+    ))]
+    if AARCH64_SHA2 {
+        // SAFETY: the target guarantees NEON and SHA-256.
         out.push(("aarch64 sha2", |state, blocks| unsafe { aarch64::compress(state, blocks) }));
     }
-    #[cfg(target_arch = "x86_64")]
-    if x86::detected() {
-        // SAFETY: `detected` checked SHA-NI, SSSE3 and SSE4.1.
+    #[cfg(all(
+        not(miri), target_arch = "x86_64", target_feature = "sse2",
+        target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+    ))]
+    if X86_SHA_NI {
+        // SAFETY: the target guarantees SHA-NI, SSE2, SSSE3 (which implies SSE3) and SSE4.1.
         out.push(("x86-64 sha-ni", |state, blocks| unsafe { x86::compress(state, blocks) }));
     }
     out
@@ -177,12 +250,13 @@ fn instructions_as_portable() {
     let bytes = noise(70_000, 2);
     for len in [0, 64, 128, 4096, 16384, 69_952] {
         let (mut fast, mut slow) = (INITIAL, INITIAL);
-        compress(&mut fast, &bytes[..len]);
-        portable(&mut slow, &bytes[..len]);
+        let blocks = &bytes[..len];
+        compress(&mut fast, blocks);
+        portable(&mut slow, blocks);
         assert_eq!(fast, slow, "{len} bytes");
         for (name, path) in paths() {
             let mut state = INITIAL;
-            path(&mut state, &bytes[..len]);
+            path(&mut state, blocks);
             assert_eq!(state, slow, "{name}, {len} bytes");
         }
     }
@@ -194,7 +268,7 @@ fn every_path_on_random_states() {
     for round in 0..64 {
         let blocks = 1 + rng.index(8);
         let bytes = noise(blocks * 64, rng.next_u64());
-        let start: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
+        let start: [u32; 8] = core::array::from_fn(|_| rng.next_u32());
         let mut want = start;
         portable(&mut want, &bytes);
         for (name, path) in paths() {
@@ -288,7 +362,7 @@ fn hmac_rfc4231_vectors() {
         let mut mac = HmacSha256::new(key);
         let half = message.len() / 2;
         mac.update(&message[..half]);
-        let _ = mac.finish();
+        assert_eq!(mac.finish(), hmac(key, &message[..half]));
         mac.update(&message[half..]);
         assert_eq!(blaze_hex::Hex(&mac.finish()).to_string(), want);
     }

@@ -15,6 +15,8 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+use blaze_own::LenIdx as _;
+
 use crate::{DATAGRAM_MOST, Dgram};
 
 /// The most runs one batch carries, sent or received. Linux's `sendmmsg` and `recvmmsg` take
@@ -133,7 +135,7 @@ impl Head {
     pub fn datagrams(&self) -> usize {
         match self.segment {
             0 => 0,
-            segment => (self.len as usize).div_ceil(segment as usize),
+            segment => crate::chunks_for(self.len.to_usize(), segment.to_usize()),
         }
     }
 }
@@ -157,16 +159,22 @@ impl Batch {
         Batch { bytes: Vec::new_in(Global), heads: Vec::new_in(Global) }
     }
 
-    /// An empty batch with room for `runs` runs of `bytes` bytes in all.
+    /// An empty batch with initial space capped at one full batch.
     pub fn with_capacity(runs: usize, bytes: usize) -> Batch {
-        Batch { bytes: Vec::with_capacity_in(bytes, Global), heads: Vec::with_capacity_in(runs, Global) }
+        Batch {
+            bytes: Vec::with_capacity_in(bytes.min(BATCH_MOST * RUN_MOST), Global),
+            heads: Vec::with_capacity_in(runs.min(BATCH_MOST), Global),
+        }
     }
 
     /// `datagram` to `peer` as a run of its own, with `ecn`, from the system's choice of
-    /// address.
+    /// address. An unrepresentable length records an invalid empty run so
+    /// [`Batch::refused`] rejects the entire batch before sending any bytes.
     pub fn push(&mut self, peer: SocketAddr, ecn: Ecn, datagram: &[u8]) {
-        let len = u32::try_from(datagram.len()).expect("a datagram is shorter than 4 GiB");
-        self.bytes.extend_from_slice(datagram);
+        let len = u32::try_from(datagram.len()).unwrap_or(0);
+        if len != 0 {
+            self.bytes.extend_from_slice(datagram);
+        }
         self.heads.push(Head { peer, local: None, ecn, len, segment: len, truncated: false });
     }
 
@@ -182,24 +190,27 @@ impl Batch {
 
     /// How many datagrams it carries, every run's counted.
     pub fn datagrams(&self) -> usize {
-        self.heads.iter().map(Head::datagrams).sum()
+        self.heads.iter().map(Head::datagrams).fold(0, usize::saturating_add)
     }
 
-    /// Each run's head and bytes, in order.
+    /// Each complete run in order, stopping at the first incomplete run.
     pub fn runs(&self) -> impl Iterator<Item = (&Head, &[u8])> + '_ {
-        let mut at = 0;
-        self.heads.iter().map(move |head| {
-            let end = at + head.len as usize;
-            let bytes = &self.bytes[at..end];
-            at = end;
-            (head, bytes)
-        })
+        let mut remaining = self.bytes.as_slice();
+        self.heads.iter().map_while(move |head| {
+            let len = head.len.to_usize();
+            if len > remaining.len() {
+                return None;
+            }
+            let (bytes, rest) = remaining.split_at(len);
+            remaining = rest;
+            Some((head, bytes))
+        }).fuse()
     }
 
     /// Each datagram's head and bytes, in order, a run's cut at its segment length.
     pub fn each(&self) -> impl Iterator<Item = (&Head, &[u8])> + '_ {
         self.runs().flat_map(|(head, bytes)| {
-            bytes.chunks(head.segment.max(1) as usize).map(move |datagram| (head, datagram))
+            bytes.chunks(head.segment.max(1).to_usize()).map(move |datagram| (head, datagram))
         })
     }
 
@@ -214,20 +225,20 @@ impl Batch {
         if self.heads.len() > BATCH_MOST {
             return Some(Refused::Runs { runs: self.heads.len() });
         }
-        let total: usize = self.heads.iter().map(|it| it.len as usize).sum();
+        let total = self.heads.iter().fold(0usize, |sum, it| sum.saturating_add(it.len.to_usize()));
         if total != self.bytes.len() {
             return Some(Refused::Lengths { heads: total, bytes: self.bytes.len() });
         }
         for head in &self.heads {
-            let len = head.segment.min(head.len) as usize;
+            let len = head.segment.min(head.len).to_usize();
             if len == 0 || len > DATAGRAM_MOST {
                 return Some(Refused::Datagram { peer: head.peer, len });
             }
-            if head.len as usize > RUN_MOST || head.datagrams() > SEGMENTS_MOST {
+            if head.len.to_usize() > RUN_MOST || head.datagrams() > SEGMENTS_MOST {
                 return Some(Refused::Run {
                     peer: head.peer,
-                    len: head.len as usize,
-                    segment: head.segment as usize,
+                    len: head.len.to_usize(),
+                    segment: head.segment.to_usize(),
                 });
             }
         }
@@ -280,11 +291,14 @@ pub struct Slots {
 
 impl Slots {
     /// One datagram of any length: what a receive that wants one at a time asks.
-    pub const ONE: Slots = Slots { most: 1, size: DATAGRAM_MOST as u32 };
+    pub const ONE: Slots = {
+        // The protocol maximum fits in one u32 slot.
+        Slots { most: 1, size: blaze_own::blaze_int::Cast::<usize, u32>::narrow_or_stop(DATAGRAM_MOST) }
+    };
 
     /// Why a receive into these is refused, if it is.
     pub fn refused(&self, coalesce: bool) -> Option<String> {
-        let (most, size) = (self.most as usize, self.size as usize);
+        let (most, size) = (usize::from(self.most), self.size.to_usize());
         if most == 0 || most > BATCH_MOST {
             return Some(format!(
                 "a receive of {most} slots: one has 1 to BATCH_MOST ({BATCH_MOST})"
@@ -361,11 +375,11 @@ pub const RESOLVE_WAIT: core::time::Duration = core::time::Duration::from_secs(1
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Batch, Ecn, Head, Refused, SocketAddr};
 
     #[test]
     fn a_batch_s_datagrams_are_its_runs_cut_at_their_segment() {
-        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let peer: SocketAddr = crate::ok("127.0.0.1:9".parse());
         let mut batch = Batch::new();
         batch.push(peer, Ecn::Ect0, b"one");
         batch.bytes.extend_from_slice(b"aabbc");

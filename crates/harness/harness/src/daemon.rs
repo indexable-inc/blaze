@@ -2,15 +2,17 @@
 //! the web view can redraw the current screen), records the parent/child tree, and serves the
 //! socket API plus the web UI. Survives client exit like a tmux server. A driver (tokio, portable-pty, std fs and
 //! threads); the terminal and query filter it runs are cores (harness-vt, [`crate::queries`]).
-use crate::err::{Context, Error, Result, bail, ensure, err};
+use crate::err::{Context, Error, Result, panic_text};
+use blaze_own::{DropWith, LinearGuard, cap};
 use crate::frame_io;
 use crate::json::{self, J};
 use crate::proto::{self, Body, Down, H, List, Reply, Request as Req, SessionInfo, Up, Value};
+use crate::runs::now_ms;
 use crate::sync::Mutex;
 use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
 use blaze_data::value;
 use harness_proto::frame::{T_CBOR, T_DATA};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -19,13 +21,90 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 
+// portable-pty sets FD_CLOEXEC on both ends after openpty returns. Keep
+// harnessd's other forks outside that interval, never across a child wait.
+pub(crate) static PTY_EXEC: Mutex<()> = Mutex::new(());
+
+/// Only a run started in its own process group may address an entire group.
+#[derive(Clone, Copy)]
+pub(crate) enum SignalTarget {
+    Process(u32),
+    Group(u32),
+}
+
+impl SignalTarget {
+    pub(crate) fn send(self, signal: i32) -> std::io::Result<()> {
+        // kill(0, ...) targets our group and kill(-1, ...) broadcasts.
+        let checked_pid = |pid: u32| {
+            i32::try_from(pid).map_err(|e| std::io::Error::new(
+                std::io::ErrorKind::InvalidInput, format!("invalid signal target {pid}: {e}"),
+            ))
+        };
+        let target = match self {
+            Self::Process(0) | Self::Group(0 | 1) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid signal target"));
+            }
+            Self::Process(pid) => checked_pid(pid)?,
+            Self::Group(pid) => -checked_pid(pid)?,
+        };
+        loop {
+            // SAFETY: kill borrows no memory. Checked pid_t conversion and exclusion of
+            // 0 and -1 select one process or one group. The kernel validates the signal.
+            if unsafe { libc::kill(target, signal) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Neither std nor portable-pty reaps a child on drop. Keep ownership across
+/// every fallible setup step, including moving into a failed thread spawn.
+pub(crate) struct WatchedChild<C: portable_pty::Child + ?Sized>(pub(crate) Box<C>);
+
+impl<C: portable_pty::Child + ?Sized> Drop for WatchedChild<C> {
+    fn drop(&mut self) {
+        // Both Unix backends cache a completed wait. Never signal a reaped PID.
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("checking child during cleanup: {e}");
+                    return;
+                }
+            }
+        }
+        if let Err(e) = self.0.kill() {
+            eprintln!("stopping child during cleanup: {e}");
+        }
+        loop {
+            match self.0.wait() {
+                Ok(_) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("reaping child during cleanup: {e}");
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// The tree's generation: bumped whenever a session or run comes, goes, or changes what `list`/`runs` say of it that a
 /// client draws (status, title, busy). `watch` clients get an event per change (coalesced), instead of polling.
-static CHANGES: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> = std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+fn changes() -> &'static tokio::sync::watch::Sender<u64> {
+    static CHANGES: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    CHANGES.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
 
 /// Something `list` or `runs` reports changed: tell the `watch` clients.
 pub fn changed() {
-    CHANGES.send_modify(|g| *g = g.wrapping_add(1));
+    changes().send_modify(|g| *g = g.wrapping_add(1));
 }
 
 /// A session is busy while its program wrote output in the last this many milliseconds.
@@ -34,11 +113,19 @@ const BUSY_MS: u64 = 1500;
 /// Rows of history a PTY session's terminal keeps.
 const SCROLLBACK_ROWS: usize = 10_000;
 
+/// Bound each axis as well as the screen. Scrollback storage scales with width alone.
+fn validate_grid(cols: u16, rows: u16) -> Result<()> {
+    if harness_vt::bounded_grid(cols, rows) != (cols.max(1), rows.max(1)) {
+        return Err(Error::msg(format!("terminal grid {cols}x{rows} exceeds the session limit")));
+    }
+    Ok(())
+}
+
 /// A fresh terminal in `heap` with the builtin theme (a [`Look`] puts the user's on before the first query).
 fn new_term(cols: u16, rows: u16, scrollback: usize, heap: &'static blaze_own::Heap) -> Result<harness_vt::Term> {
     let theme = harness_ghostty_config::builtin();
     let opts = harness_vt::TermOpts { cols, rows, scrollback, theme: &theme, dark: true };
-    harness_vt::Term::new(opts, heap.shared()).map_err(|e| err!("{}", blaze_text::Shown(&e)))
+    harness_vt::Term::new(opts, heap.shared()).map_err(|e| Error::msg(blaze_text::Shown(&e).to_string()))
 }
 
 /// The user's Ghostty theme and the system appearance, which a session's terminal answers colour queries (OSC
@@ -54,7 +141,7 @@ struct Look {
 
 impl Look {
     fn new(heap: &'static blaze_own::Heap) -> Result<Look> {
-        let live = harness_ghostty_config::Live::new(heap.alloc()).map_err(|e| err!("{}", blaze_text::Shown(&e)))?;
+        let live = harness_ghostty_config::Live::new(heap.alloc()).map_err(|e| Error::msg(blaze_text::Shown(&e).to_string()))?;
         Ok(Look { live, appearance: harness_ghostty_config::Appearance::from_env(), given: None })
     }
 
@@ -114,7 +201,6 @@ pub struct Session {
     writer: Mutex<Box<dyn Write + Send>>,
     /// None for a chat session (no PTY).
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pub tx: broadcast::Sender<Ev>,
     pub exit: Mutex<Option<i32>>,
     /// How and when it ended, once it has: `exited` or `killed` (by a signal), ms since the epoch.
@@ -131,26 +217,16 @@ pub struct Session {
     resuming: Mutex<()>,
 }
 
-/// The stand-in for a chat's agent while none runs (a chat restored from its log, before a resume): writing to it is an
-/// error naming why, and there is nothing to kill.
+/// A session with no live child has no input pipe or signal target.
 #[derive(Debug, Clone, Copy)]
 struct NoAgent;
 
 impl Write for NoAgent {
     fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::other("this chat's agent is not running (a message resumes it)"))
+        Err(std::io::Error::other("this session's process is not running"))
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-impl ChildKiller for NoAgent {
-    fn kill(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(*self)
     }
 }
 
@@ -158,7 +234,10 @@ impl ChildKiller for NoAgent {
 static STARTED_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 /// Each kernel's UI feed (ui_feed.rs): where the app's `ui_event`s go.
-static FEEDS: std::sync::LazyLock<Mutex<crate::ui_feed::Feeds<FeedSink>>> = std::sync::LazyLock::new(|| Mutex::new(crate::ui_feed::Feeds::default()));
+fn feeds() -> &'static Mutex<crate::ui_feed::Feeds<FeedSink>> {
+    static FEEDS: std::sync::OnceLock<Mutex<crate::ui_feed::Feeds<FeedSink>>> = std::sync::OnceLock::new();
+    FEEDS.get_or_init(|| Mutex::new(crate::ui_feed::Feeds::default()))
+}
 
 /// A `ui_listen` connection's queue, [`crate::ui_feed::FEED_CAP`] deep.
 struct FeedSink(tokio::sync::mpsc::Sender<crate::ui_feed::UiEv>);
@@ -175,7 +254,6 @@ impl crate::ui_feed::Sink for FeedSink {
 
 impl Session {
     /// A chat session around `chat`, its agent not running yet (a new chat starts it next; a restored one when resumed).
-    #[allow(clippy::too_many_arguments)]
     fn chat(
         id: u64, kind: &str, name: Option<String>, label: Option<String>, parent: Option<u64>, cwd: String, argv: Vec<String>,
         created_ms: u64, chat: Arc<chat::Chat>, ended: Option<(&'static str, u64)>, exit: Option<i32>,
@@ -185,7 +263,7 @@ impl Session {
         Ok(Self {
             id, kind: kind.into(), name, label: Mutex::new(label), parent, cwd, argv, created_ms, pid: Mutex::new(None),
             term: Mutex::new(new_term(80, 24, 0, heap)?), heap,
-            writer: Mutex::new(Box::new(NoAgent)), master: Mutex::new(None), killer: Mutex::new(Box::new(NoAgent)),
+            writer: Mutex::new(Box::new(NoAgent)), master: Mutex::new(None),
             tx, exit: Mutex::new(exit), ended: Mutex::new(ended), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(chat.busy.load(Ordering::Relaxed)), chat: Some(chat),
             resuming: Mutex::new(()),
@@ -194,6 +272,33 @@ impl Session {
 
     pub fn pid(&self) -> Option<u32> {
         *self.pid.lock()
+    }
+
+    pub fn signal(&self, signal: i32) -> Result<()> {
+        let target = self.pid.lock();
+        let pid = (*target).ok_or_else(|| Error::msg(format!("s{} has no pid", self.id)))?;
+        SignalTarget::Process(pid).send(signal).with_context(|| format!("signal s{} (pid {pid})", self.id))
+    }
+
+    /// Observe exit without reaping. The kernel reserves the PID until the
+    /// subsequent child.wait(), so a signal holding the same lock finishes
+    /// before the PID can be recycled.
+    fn retire_pid(&self, pid: u32) {
+        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        loop {
+            // SAFETY: the sole waiter owns this child. P_PID selects its ID,
+            // WNOWAIT leaves it waitable, and the aligned writable siginfo_t
+            // is live for the call only. No output bytes are read by Rust.
+            if unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) } == 0 {
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                eprintln!("session {}: observing child {pid}: {e}; disabling signals before wait", self.id);
+                break;
+            }
+        }
+        *self.pid.lock() = None;
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
@@ -209,7 +314,8 @@ impl Session {
         }
         let master = self.master.lock();
         let Some(master) = master.as_ref() else { return Ok(()) };
-        master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| err!("{e}"))?;
+        validate_grid(cols, rows)?;
+        master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| Error::msg(format!("{e}")))?;
         self.term.lock().resize(cols, rows);
         Ok(())
     }
@@ -221,9 +327,9 @@ impl Session {
         let rx = self.tx.subscribe();
         // The snapshot goes out on the socket as std bytes: the driver's edge (harness-proto's frames are std).
         let snap = term
-            .vt_snapshot_in(self.heap.alloc())
-            .map_err(|e| err!("session {}: the attach snapshot: {}", self.id, blaze_text::Shown(&e)))?;
-        Ok((snap.as_slice().to_vec(), rx))
+            .vt_snapshot_in(self.heap.alloc(), <[u8]>::to_vec)
+            .map_err(|e| Error::msg(format!("session {}: the attach snapshot: {}", self.id, blaze_text::Shown(&e))))?;
+        Ok((snap, rx))
     }
 
     pub fn screen_text(&self) -> String {
@@ -232,7 +338,7 @@ impl Session {
         }
         let term = self.term.lock();
         match term.text_in(self.heap.alloc()) {
-            Ok(t) => t.as_str().to_owned(),
+            Ok(t) => LinearGuard::new(t, |s: cap::String| s.drop_with(self.heap.alloc())).as_str().to_owned(),
             // The screen is a reply's field: the reason in its place, so the asker sees why.
             Err(e) => format!("harnessd: the screen could not be read: {}", blaze_text::Shown(&e)),
         }
@@ -264,7 +370,7 @@ impl Session {
             ended_ms: ended.map(|(_, ms)| ms),
             exit: self.exit.lock().map(i64::from),
             status: Some(proto::text(ended.map_or("running", |(s, _)| s), a)),
-            attached: self.attached.load(Ordering::Relaxed) as u64,
+            attached: u64::try_from(self.attached.load(Ordering::Relaxed)).unwrap_or(u64::MAX),
             cols: Some(cols),
             rows: Some(rows),
             busy: self.busy.load(Ordering::Relaxed),
@@ -294,10 +400,10 @@ impl Session {
     /// A chat session's message, its words and the pictures at `images`: its user lines to the agent (Err: not a chat
     /// session, or one of `images` is not a picture an agent takes).
     pub fn chat_send(&self, text: &str, images: &[String]) -> Result<()> {
-        let c = self.chat.as_ref().ok_or_else(|| err!("session {} is not a chat session", self.id))?;
+        let c = self.chat.as_ref().ok_or_else(|| Error::msg(format!("session {} is not a chat session", self.id)))?;
         chat::check_pictures(images).with_context(|| format!("sending to chat s{}", self.id))?;
         let untitled = c.title().is_empty();
-        let lines = c.user_lines(text, images, &self.tx);
+        let lines = c.user_lines(text, images, &self.tx)?;
         if untitled && !c.title().is_empty() {
             // The index keeps the title, so `list` names a past chat without reading its log.
             let a = self.heap.shared();
@@ -311,7 +417,7 @@ impl Session {
     /// Switch a chat session's model and/or effort for its turns from here on ([`chat::Chat::choose`]): recorded, and asked
     /// of its agent when it runs (else its resume starts with it).
     pub fn chat_choose(&self, model: Option<&str>, effort: Option<&str>) -> Result<()> {
-        let c = self.chat.as_ref().ok_or_else(|| err!("session {} is not a chat session, so it has no model to set", self.id))?;
+        let c = self.chat.as_ref().ok_or_else(|| Error::msg(format!("session {} is not a chat session, so it has no model to set", self.id)))?;
         // An ended chat only records the choice (nothing runs to tell); its resume starts the agent with it.
         let live = self.ended.lock().is_none();
         let lines = c.choose(&self.kind, model, effort, live, &self.tx)?;
@@ -324,7 +430,7 @@ impl Session {
     pub fn rename(&self, title: &str) -> Result<()> {
         let title = title.trim();
         if title.contains(['\n', '\r']) {
-            bail!("session {}: {title:?} is not a name: a name is one line", self.id);
+            return Err(Error::msg(format!("session {}: {title:?} is not a name: a name is one line", self.id)));
         }
         let label = (!title.is_empty()).then(|| title.to_owned());
         let a = self.heap.shared();
@@ -336,7 +442,7 @@ impl Session {
 
     /// Stop a chat session's turn in flight.
     pub fn chat_interrupt(&self) -> Result<()> {
-        let c = self.chat.as_ref().ok_or_else(|| err!("session {} is not a chat session", self.id))?;
+        let c = self.chat.as_ref().ok_or_else(|| Error::msg(format!("session {} is not a chat session", self.id)))?;
         self.write_lines(&c.interrupt_lines())
     }
 
@@ -349,8 +455,20 @@ impl Session {
     }
 
     pub fn kill(&self) {
-        self.killed.store(true, Ordering::Relaxed);
-        let _ = self.killer.lock().kill();
+        let target = self.pid.lock();
+        let Some(pid) = *target else { return };
+        let signal = if self.chat.is_some() { libc::SIGTERM } else { libc::SIGHUP };
+        match SignalTarget::Process(pid).send(signal) {
+            Ok(()) => self.killed.store(true, Ordering::Relaxed),
+            Err(e) => eprintln!("session {}: stopping child: {e}", self.id),
+        }
+    }
+
+    fn release_child(&self) {
+        // portable-pty writes EOF on drop. Never hold a session lock across it.
+        let writer = core::mem::replace(&mut *self.writer.lock(), Box::new(NoAgent));
+        *self.master.lock() = None;
+        drop(writer);
     }
 }
 
@@ -362,10 +480,6 @@ pub struct Daemon {
     pub last: Mutex<Option<u64>>,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
-}
-
 impl Daemon {
     /// Session `id`: a live one, else a chat from before this daemon started, restored from its log (chat/mod.rs) and kept
     /// from then on as a session whose agent is not running.
@@ -373,9 +487,14 @@ impl Daemon {
         if let Some(s) = self.sessions.lock().get(&id).cloned() {
             return Ok(s);
         }
-        let row = db::session(id, self.heap.shared()).ok_or_else(|| err!("no session {id}"))?;
+        let row = db::session(id, self.heap.shared()).ok_or_else(|| Error::msg(format!("no session {id}")))?;
         if row.mode != "chat" {
-            bail!("no session {id}: it ended before this daemon started, and only a chat can be opened again");
+            return Err(Error::msg(format!("no session {id}: it ended before this daemon started, and only a chat can be opened again")));
+        }
+        // A new chat has an index row before its waiter and reader are ready.
+        // Restoring that row would open a second writer on the same log.
+        if row.status.as_deref() == Some("running") {
+            return self.sessions.lock().get(&id).cloned().ok_or_else(|| Error::msg(format!("chat {id} is still starting")));
         }
         let s = Arc::new(Self::restore_chat(id, &row, self.heap)?);
         Ok(self.sessions.lock().entry(id).or_insert(s).clone())
@@ -390,21 +509,22 @@ impl Daemon {
         let status: &'static str = match row.status.as_deref() {
             Some("killed") => "killed",
             Some("exited") => "exited",
-            _ => "lost",
+            Some(_) | None => "lost",
         };
         let ended = row.ended_ms.or(row.created_ms).unwrap_or(0);
         Session::chat(
             id, &row.kind, row.name.as_deref().map(str::to_owned), row.label.as_deref().map(str::to_owned), row.parent,
-            row.cwd.as_deref().unwrap_or("/").to_owned(), proto::owned_all(&row.argv), row.created_ms.unwrap_or(0),
-            Arc::new(c), Some((status, ended)), row.exit.map(|c| c as i32), heap,
+            row.cwd.as_deref().unwrap_or("/").to_owned(), proto::owned_all(row.argv.as_slice()), row.created_ms.unwrap_or(0),
+            Arc::new(c), Some((status, ended)), row.exit.map(i32::try_from).transpose().context("invalid session exit code")?, heap,
         )
     }
 
     /// The live sessions' rows, in `a`.
     pub fn list(&self, a: H) -> List<SessionInfo> {
-        let sessions = self.sessions.lock();
-        let mut out = List::with_capacity_in(sessions.len(), a);
-        for s in sessions.values() {
+        // Reading a session's title may wait on its chat log or terminal.
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().values().cloned().collect();
+        let mut out = List::with_capacity_in(sessions.len().min(1024), a);
+        for s in sessions {
             out.push(s.info(a));
         }
         out
@@ -417,7 +537,6 @@ impl Daemon {
         self.spawn_named(kind, args, parent, cwd, prompt, None, &BTreeMap::new(), cols, rows)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_named(
         self: &Arc<Self>, kind: &str, args: &[String], parent: Option<u64>, cwd: Option<String>, prompt: Option<&str>,
         name: Option<String>, env: &BTreeMap<String, String>, cols: u16, rows: u16,
@@ -427,7 +546,6 @@ impl Daemon {
 
     /// [`Self::spawn_named`], a Codex chat starting on `codex_choice` (its model and effort, on its thread/start and every
     /// turn; recorded as the chat's choice, so a resume keeps them).
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_full(
         self: &Arc<Self>, kind: &str, args: &[String], parent: Option<u64>, cwd: Option<String>, prompt: Option<&str>,
         name: Option<String>, env: &BTreeMap<String, String>, cols: u16, rows: u16,
@@ -457,7 +575,7 @@ impl Daemon {
         }
         let resumes = args.iter().any(|a| matches!(a.as_str(), "-r" | "--resume" | "-c" | "--continue" | "--session-id"));
         if kind == "claude" && !resumes {
-            let uuid = uuid_v4();
+            let uuid = uuid_v4()?;
             args.splice(0..0, ["--session-id".to_string(), uuid.clone()]);
             json::set(&mut meta, "claude_session", &uuid, a);
         }
@@ -467,14 +585,20 @@ impl Daemon {
         if chat {
             return self.spawn_chat(id, kind, launch, parent, cwd, prompt, name, env, meta, created_ms, codex_choice);
         }
-        let mut cmd = CommandBuilder::new(&launch.program);
+        let cols = if cols == 0 { 80 } else { cols };
+        let rows = if rows == 0 { 24 } else { rows };
+        validate_grid(cols, rows)?;
+        let mut cmd = {
+            // With SHELL unset the builder consults a shared passwd record.
+            let _guard = PTY_EXEC.lock();
+            CommandBuilder::new(&launch.program)
+        };
         cmd.args(&launch.args);
         cmd.cwd(&cwd);
         // The profile's own variables are set below, over the daemon's less another agent's markers.
         for (k, _) in std::env::vars_os() {
-            let k = k.to_string_lossy();
             if agent_marker(&k) {
-                cmd.env_remove(k.as_ref());
+                cmd.env_remove(&k);
             }
         }
         for (k, v) in launch.env.iter().chain(env) {
@@ -483,67 +607,97 @@ impl Daemon {
         if let Some(p) = parent {
             cmd.env("HARNESS_PARENT", p.to_string());
         }
-        let pair = native_pty_system()
-            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| err!("openpty: {e}"))?;
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| err!("spawn {}: {e}", launch.program))?;
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| err!("{e}"))?;
-        let writer = pair.master.take_writer().map_err(|e| err!("{e}"))?;
-        let killer = child.clone_killer();
-        let pid = child.process_id();
+        let (pair, mut reader, writer) = {
+            let _guard = PTY_EXEC.lock();
+            let pair = native_pty_system()
+                .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+                .map_err(|e| Error::msg(format!("openpty: {e}")))?;
+            // The clone implementation can fall back to dup followed by fcntl.
+            let reader = pair.master.try_clone_reader().map_err(|e| Error::msg(format!("clone PTY reader: {e}")))?;
+            let writer = pair.master.take_writer().map_err(|e| Error::msg(format!("take PTY writer: {e}")))?;
+            (pair, reader, writer)
+        };
         let (tx, _) = broadcast::channel(4096);
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
         let raw_path = db::object_dir(&format!("s{id}")).join("pty");
-        std::fs::create_dir_all(raw_path.parent().unwrap())?;
+        std::fs::create_dir_all(raw_path.parent().context("session stream path has no parent")?)?;
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(&raw_path)?;
+        let term = new_term(cols, rows, SCROLLBACK_ROWS, self.heap)?;
+        let mut child = {
+            let _guard = PTY_EXEC.lock();
+            WatchedChild(pair.slave.spawn_command(cmd).map_err(|e| Error::msg(format!("spawn {}: {e}", launch.program)))?)
+        };
+        drop(pair.slave);
+        let pid = child.0.process_id().context("spawned PTY has no pid")?;
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "pty",
         }, a);
         let session = Arc::new(Session {
-            id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(pid),
-            term: Mutex::new(new_term(if cols == 0 { 80 } else { cols }, if rows == 0 { 24 } else { rows }, SCROLLBACK_ROWS, self.heap)?),
+            id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(Some(pid)),
+            term: Mutex::new(term),
             heap: self.heap,
-            writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)), killer: Mutex::new(killer),
+            writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)),
             tx, exit: Mutex::new(None), ended: Mutex::new(None), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(false), chat: None, resuming: Mutex::new(()),
         });
-        self.sessions.lock().insert(id, session.clone());
-        changed();
-
         let s = session.clone();
         let heap = self.heap;
-        std::thread::Builder::new().name(format!("pty-read-{id}")).spawn(move || {
+        let rollback = |e: std::io::Error| {
+            session.release_child();
+            db::session_end(id, -1, "exited", now_ms());
+            Error::msg(format!("session {id}: starting PTY thread: {e}"))
+        };
+        // Do not let a reader outlive failed waiter setup, even if another
+        // process inherited the slave as its terminal.
+        let (start, ready) = std::sync::mpsc::channel::<()>();
+        let reader_thread = std::thread::Builder::new().name(format!("pty-read-{id}")).spawn(move || {
+            if ready.recv().is_err() {
+                return;
+            }
             // Made here: the `Look` and the chunk allocator are this thread's (an `Alloc` is not `Send`).
             let alloc = heap.alloc();
             let mut look = match Look::new(heap) {
-                Ok(l) => l,
+                Ok(l) => Some(l),
                 Err(e) => {
-                    eprintln!("session {id}: the Ghostty config: {e:#}; the PTY is not read");
-                    return;
+                    eprintln!("session {id}: the Ghostty config: {e:#}; keeping the built-in theme");
+                    None
                 }
             };
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let n = match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eprintln!("session {id}: reading PTY: {e}");
+                        s.kill();
+                        break;
+                    }
                     Ok(n) => n,
                 };
                 // Every byte the PTY produced, so the transcript outlives the daemon.
-                if let Err(e) = raw.write_all(&buf[..n]) {
+                let Some(chunk) = buf.get(..n) else {
+                    eprintln!("session {id}: PTY read exceeded buffer");
+                    s.kill();
+                    break;
+                };
+                if let Err(e) = raw.write_all(chunk) {
                     eprintln!("session {id} pty stream: {e}");
                 }
                 // An OSC in the chunk may set the title `list` reports: compare it around the feed (only then).
-                let osc = buf[..n].windows(2).any(|w| w == b"\x1b]");
+                let osc = chunk.windows(2).any(|w| w == b"\x1b]");
                 let (f, retitled) = {
                     let mut term = s.term.lock();
                     let before = osc.then(|| term.title_bytes().to_vec());
-                    look.apply(&mut term, now_ns());
-                    let f = match queries::filter(&buf[..n], &mut term, alloc) {
+                    if let Some(look) = &mut look {
+                        look.apply(&mut term, now_ns());
+                    }
+                    let f = match queries::filter(chunk, &mut term, alloc) {
                         Ok(f) => f,
                         Err(e) => {
                             eprintln!("session {id}: the PTY's output could not be held: {e:?}; the PTY is not read further");
+                            s.kill();
                             break;
                         }
                     };
@@ -558,14 +712,20 @@ impl Daemon {
                     changed();
                 }
                 if !f.replies.is_empty() {
-                    let _ = s.write(&f.replies);
+                    if let Err(e) = s.write(&f.replies) {
+                        eprintln!("session {id}: writing PTY replies: {e}");
+                    }
                 }
             }
-        })?;
+        }).map_err(&rollback)?;
         let s = session.clone();
         std::thread::Builder::new().name(format!("pty-wait-{id}")).spawn(move || {
-            let st = child.wait();
-            let code = st.as_ref().map(|st| st.exit_code() as i32).unwrap_or(-1);
+            s.retire_pid(pid);
+            let st = child.0.wait();
+            if let Err(e) = &st {
+                eprintln!("session {id}: waiting for PTY child: {e}");
+            }
+            let code = st.as_ref().map(|st| i32::try_from(st.exit_code()).unwrap_or(-1)).unwrap_or(-1);
             let signalled = st.as_ref().is_ok_and(|st| st.signal().is_some());
             let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
             let ended = now_ms();
@@ -574,15 +734,23 @@ impl Daemon {
             changed();
             let _ = s.tx.send(Ev::Exit(code));
             db::session_end(s.id, code, status, ended);
+            // A descendant may hold the slave open. Reap and publish exit
+            // promptly, but never compact while the reader can still append.
+            s.release_child();
+            if let Err(p) = reader_thread.join() {
+                eprintln!("session {id}: PTY reader panicked: {}", panic_text(&*p));
+            }
             archive::compact_bg(format!("s{}", s.id));
-        })?;
+        }).map_err(rollback)?;
+        start.send(()).context("starting PTY reader")?;
+        self.sessions.lock().insert(id, session);
+        changed();
         eprintln!("spawned session {id}: {kind} (parent {parent:?})");
         Ok(id)
     }
 
     /// A chat session (chat/mod.rs): its log opened, its agent started ([`Daemon::start_agent`]); `prompt`, if any, sent
     /// as its first message.
-    #[allow(clippy::too_many_arguments)]
     fn spawn_chat(
         self: &Arc<Self>, id: u64, kind: &str, launch: profiles::Launch, parent: Option<u64>, cwd: String,
         prompt: Option<&str>, name: Option<String>, env: &BTreeMap<String, String>, meta: Value, created_ms: u64,
@@ -592,7 +760,7 @@ impl Daemon {
         let adapter: Box<dyn chat::Adapter> = match kind {
             "claude" => Box::new(chat::claude::Claude::new(&launch, a)),
             "codex" => Box::new(chat::codex::Codex::new(&cwd, a).with_choice(codex_choice.clone().unwrap_or_default())),
-            other => bail!("{other} has no chat adapter (chat/mod.rs); spawn it with mode \"tui\""),
+            other => return Err(Error::msg(format!("{other} has no chat adapter (chat/mod.rs); spawn it with mode \"tui\""))),
         };
         let oid = format!("s{id}");
         let mut argv = vec![launch.program.clone()];
@@ -600,14 +768,19 @@ impl Daemon {
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "chat",
         }, a);
-        let c = Arc::new(chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter), a)?);
-        let session = Arc::new(Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, c, None, None, self.heap)?);
+        let session = chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter), a)
+            .and_then(|c| Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, Arc::new(c), None, None, self.heap))
+            .map(Arc::new)
+            .map_err(|e| {
+                db::session_end(id, -1, "exited", now_ms());
+                e
+            })?;
         if let (Some((model, effort)), Some(c)) = (codex_choice, &session.chat) {
             let choice = Body::Choice { model: proto::opt_text(model.as_deref(), a), effort: proto::opt_text(effort.as_deref(), a) };
             c.record(choice, &session.tx);
         }
-        self.sessions.lock().insert(id, session.clone());
         self.start_agent(&session, &launch, adapter, env)?;
+        self.sessions.lock().insert(id, session.clone());
         changed();
         if let Some(p) = prompt.filter(|p| !p.trim().is_empty()) {
             session.chat_send(p, &[])?;
@@ -621,34 +794,61 @@ impl Daemon {
     fn start_agent(
         &self, s: &Arc<Session>, launch: &profiles::Launch, adapter: Box<dyn chat::Adapter>, env: &BTreeMap<String, String>,
     ) -> Result<()> {
-        use std::io::BufRead;
-        let c = s.chat.clone().ok_or_else(|| err!("session {} is not a chat session", s.id))?;
+        let c = s.chat.clone().ok_or_else(|| Error::msg(format!("session {} is not a chat session", s.id)))?;
         let (id, oid) = (s.id, format!("s{}", s.id));
+        let setup_failed = |e: Error| {
+            db::session_end(id, -1, "exited", now_ms());
+            e
+        };
         let dir = db::object_dir(&oid);
         db::index_stream(&oid, "chat", &dir.join("chat"));
         let mut cmd = agent_command(s, launch, env);
-        let stderr = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stderr"))?;
+        let stderr = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stderr"))
+            .with_context(|| format!("{oid}: open agent stderr")).map_err(&setup_failed)?;
         cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr);
-        let mut child = cmd.spawn().with_context(|| format!("{oid}: spawn {}", launch.program))?;
-        let stdin = child.stdin.take().ok_or_else(|| err!("{oid}: no stdin pipe"))?;
-        let stdout = child.stdout.take().ok_or_else(|| err!("{oid}: no stdout pipe"))?;
-        let pid = child.id();
-        c.set_adapter(&dir, adapter)?;
+        let child = {
+            let _guard = PTY_EXEC.lock();
+            cmd.spawn()
+        }.with_context(|| format!("{oid}: spawn {}", launch.program)).map_err(&setup_failed)?;
+        let mut child = WatchedChild(Box::new(child));
+        let stdin = child.0.stdin.take().ok_or_else(|| setup_failed(Error::msg(format!("{oid}: no stdin pipe"))))?;
+        let stdout = child.0.stdout.take().ok_or_else(|| setup_failed(Error::msg(format!("{oid}: no stdout pipe"))))?;
+        let pid = child.0.id();
+        c.set_adapter(&dir, adapter).map_err(setup_failed)?;
         *s.writer.lock() = Box::new(stdin);
-        *s.killer.lock() = Box::new(chat::PidKiller(pid));
-        *s.pid.lock() = Some(pid);
         s.killed.store(false, Ordering::Relaxed);
+        let rollback = |e: std::io::Error| {
+            s.release_child();
+            c.ended(&s.tx);
+            let ended = now_ms();
+            *s.exit.lock() = Some(-1);
+            *s.ended.lock() = Some(("exited", ended));
+            db::session_end(id, -1, "exited", ended);
+            Error::msg(format!("{oid}: starting agent thread: {e}"))
+        };
         *s.exit.lock() = None;
         *s.ended.lock() = None;
+        let (start, ready) = std::sync::mpsc::channel::<()>();
         let reader = {
             let (s, c) = (s.clone(), c.clone());
             std::thread::Builder::new().name(format!("chat-read-{id}")).spawn(move || {
+                if ready.recv().is_err() {
+                    return;
+                }
                 let mut r = std::io::BufReader::new(stdout);
                 let mut line = String::new();
                 loop {
-                    line.clear();
-                    match r.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
+                    match read_agent_line(&mut r, &mut line) {
+                        Ok(0) => break,
+                        Err(e) => {
+                            eprintln!("chat session {id}: reading from the agent: {e}");
+                            // The waiter joins this reader only after the child exits. Close
+                            // both pipes so an agent awaiting another request sees EOF.
+                            drop(r);
+                            *s.writer.lock() = Box::new(NoAgent);
+                            c.record(chat::error(&format!("reading from the agent: {e}"), s.heap.shared()), &s.tx);
+                            break;
+                        }
                         Ok(_) => {}
                     }
                     let (flipped, replies) = c.agent_line(&line, &s.tx);
@@ -660,14 +860,24 @@ impl Daemon {
                         eprintln!("chat session {id}: writing to the agent: {e}");
                     }
                 }
-            })?
+            }).map_err(&rollback)?
         };
         let s2 = s.clone();
+        // A resumed chat is already visible. Publish only once the waiter
+        // owns the child, and serialize publication with immediate exit.
+        let mut publish = s.pid.lock();
         std::thread::Builder::new().name(format!("chat-wait-{id}")).spawn(move || {
             let s = s2;
-            let st = child.wait();
+            s.retire_pid(pid);
+            let st = child.0.wait();
+            s.release_child();
+            if let Err(e) = &st {
+                eprintln!("chat session {id}: waiting for agent: {e}");
+            }
             // Every line it wrote is recorded before the chat says it ended (and before a resume can start another).
-            let _ = reader.join();
+            if let Err(p) = reader.join() {
+                eprintln!("chat session {id}: reader panicked: {}", panic_text(&*p));
+            }
             let code = st.as_ref().ok().and_then(std::process::ExitStatus::code).unwrap_or(-1);
             let signalled = st.as_ref().is_ok_and(|st| std::os::unix::process::ExitStatusExt::signal(st).is_some());
             let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
@@ -675,17 +885,22 @@ impl Daemon {
             if let Some(c) = &s.chat {
                 c.ended(&s.tx);
             }
-            *s.writer.lock() = Box::new(NoAgent);
-            *s.killer.lock() = Box::new(NoAgent);
-            *s.pid.lock() = None;
             s.busy.store(false, Ordering::Relaxed);
-            *s.ended.lock() = Some((status, ended));
+            // Publishing ended permits resume. Finish the old generation's
+            // database and exit writes before another agent can replace it.
+            db::session_end(s.id, code, status, ended);
             *s.exit.lock() = Some(code);
+            *s.ended.lock() = Some((status, ended));
             changed();
             let _ = s.tx.send(Ev::Exit(code));
-            db::session_end(s.id, code, status, ended);
-        })?;
-        s.write_lines(&c.start_lines())?;
+        }).map_err(rollback)?;
+        *publish = Some(pid);
+        drop(publish);
+        start.send(()).context("starting chat reader")?;
+        if let Err(e) = s.write_lines(&c.start_lines()) {
+            s.kill();
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -744,12 +959,8 @@ impl Daemon {
                 let mut v = self.list(a);
                 if all || chats {
                     let live: std::collections::HashSet<u64> = v.iter().map(|s| s.id).collect();
-                    for s in db::sessions(a) {
-                        if !live.contains(&s.id) && (all || s.mode == "chat") {
-                            v.push(s);
-                        }
-                    }
-                    v.sort_by_key(|s| s.id);
+                    db::sessions(a, &mut v, |s| !live.contains(&s.id) && (all || s.mode == "chat"));
+                    v.as_mut_slice().sort_by_key(|s| s.id);
                 }
                 let started = STARTED_MS.get().copied().unwrap_or(0);
                 for s in v.iter_mut() {
@@ -762,16 +973,18 @@ impl Daemon {
                 // A cell a chat session's tool call ran: that call's card (chat/mod.rs `tool_detail`).
                 if let (Some(call), Some(sid)) =
                     (task.get("call").and_then(|v| v.as_str()), task.get("session").and_then(|v| v.as_u64()))
-                    && let Ok(s) = self.get(sid)
-                    && let Some(c) = &s.chat
                 {
-                    c.record(chat::tool_detail(call, &task, a), &s.tx);
+                    if let Ok(s) = self.get(sid) {
+                        if let Some(c) = &s.chat {
+                            c.record(chat::tool_detail(call, &task, a), &s.tx);
+                        }
+                    }
                 }
                 changed();
                 Reply::Ok
             }
             // The app's chips and hover cards (github.rs, page.rs): gh's token and curl stay in their own processes.
-            Req::GithubStatus { refs, fresh } => Reply::Github { items: crate::github::status(&refs, fresh, a)? },
+            Req::GithubStatus { refs, fresh } => Reply::Github { items: crate::github::status(refs.as_slice(), fresh, a)? },
             Req::GithubChecks { pr } => Reply::GithubChecks { checks: crate::github::checks(&pr, a) },
             Req::PagePeek { url } => Reply::Page { page: crate::page::peek(&url, a) },
             Req::Info => Reply::Daemon { pid: std::process::id(), sock: proto::text(&paths::sock().display().to_string(), a) },
@@ -786,7 +999,7 @@ impl Daemon {
             Req::Spawn { kind, args, parent, cwd, prompt, name, cols, rows, mode, model, effort } => {
                 // The spawn's launch is std (profiles.rs, the PTY, the index): its text leaves the protocol here.
                 let kind = proto::owned(&kind);
-                let mut args = proto::owned_all(&args);
+                let mut args = proto::owned_all(args.as_slice());
                 let tui = mode.as_deref() == Some("tui");
                 let (model, effort) = (model.as_ref().map(proto::owned), effort.as_ref().map(proto::owned));
                 let choice = launch_choice(&kind, &mut args, model, effort, tui)?;
@@ -799,12 +1012,12 @@ impl Daemon {
             Req::Send { id, text, raw, submit, images } => {
                 let s = self.get(id)?;
                 if !images.is_empty() && (raw || s.chat.is_none()) {
-                    bail!("session {id} takes no pictures: only a chat message carries them");
+                    return Err(Error::msg(format!("session {id} takes no pictures: only a chat message carries them")));
                 }
                 if raw {
                     s.write(text.as_bytes())?;
                 } else if s.chat.is_some() {
-                    self.chat_send(&s, &text, &proto::owned_all(&images))?;
+                    self.chat_send(&s, &text, &proto::owned_all(images.as_slice()))?;
                 } else {
                     crate::inject::send(&s, &text, submit.unwrap_or(true))?;
                 }
@@ -850,17 +1063,22 @@ impl Daemon {
                     s.kill();
                 }
                 crate::browser::stop();
-                let _ = std::fs::remove_file(paths::sock());
+                let sock = paths::sock();
+                if let Err(e) = std::fs::remove_file(&sock) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("remove daemon socket {} on shutdown: {e}", sock.display());
+                    }
+                }
                 std::process::exit(0);
             }
             Req::Runs(r) => Reply::Record(runs::handle(r, a)?),
             Req::Browser => crate::browser::request(a)?,
             Req::UiEvent { cell, handler, value } => {
-                FEEDS.lock().deliver(crate::ui_feed::UiEv { cell, handler, value }).map_err(Error::msg)?;
+                feeds().lock().deliver(crate::ui_feed::UiEv { cell, handler, value }).map_err(Error::msg)?;
                 Reply::Ok
             }
             Req::Attach { .. } | Req::Watch | Req::UiListen { .. } => {
-                bail!("attach, watch and ui_listen hold the connection: send them as a connection's request, not through rpc")
+                return Err(Error::msg("attach, watch and ui_listen hold the connection: send them as a connection's request, not through rpc"))
             }
         })
     }
@@ -868,8 +1086,10 @@ impl Daemon {
 
 /// A variable another agent sets in its sessions (Claude Code's, Codex's, an agent marker): the daemon inherits whatever
 /// environment first started it (often another agent's shell), and never passes these on to an agent it starts.
-fn agent_marker(k: &str) -> bool {
-    k == "CLAUDECODE" || k == "AI_AGENT" || k.starts_with("CLAUDE_CODE_") || k.starts_with("CODEX_")
+fn agent_marker(k: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = k.as_bytes();
+    bytes == b"CLAUDECODE" || bytes == b"AI_AGENT" || bytes.starts_with(b"CLAUDE_CODE_") || bytes.starts_with(b"CODEX_")
 }
 
 /// The command that runs `launch` for chat `s` in its directory: the daemon's environment less [`agent_marker`]s, the
@@ -878,9 +1098,8 @@ fn agent_command(s: &Session, launch: &profiles::Launch, env: &BTreeMap<String, 
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args).current_dir(&s.cwd);
     for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy();
         if agent_marker(&k) {
-            cmd.env_remove(k.as_ref());
+            cmd.env_remove(&k);
         }
     }
     cmd.envs(launch.env.iter().chain(env));
@@ -924,14 +1143,14 @@ fn claude_conversation(session: &str, spoke: bool, fork: bool) -> Vec<String> {
 /// Not a chat; its log never named the agent's id for the conversation; a kind with no chat adapter; the launch's.
 fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
     let a = s.heap.shared();
-    let c = s.chat.clone().ok_or_else(|| err!("session {} is not a chat session", s.id))?;
+    let c = s.chat.clone().ok_or_else(|| Error::msg(format!("session {} is not a chat session", s.id)))?;
     let oid = format!("s{}", s.id);
     let meta = db::object_kind_meta(&oid, a).map(|(_, m)| m).unwrap_or_else(|| json::empty(a));
     // A Claude chat recorded before `session` events carried its id was started with `--session-id` set to the id
     // the index keeps (spawn_named): the same id, from where it was written then.
     let session = c.session_id().or_else(|| (s.kind == "claude").then(|| J::of(&meta).k("claude_session").str().map(str::to_owned)).flatten());
     let Some(session) = session else {
-        bail!("its log never named {}'s id for the conversation (it predates harness recording it), so there is nothing to resume or fork", s.kind);
+        return Err(Error::msg(format!("its log never named {}'s id for the conversation (it predates harness recording it), so there is nothing to resume or fork", s.kind)));
     };
     let chosen = c.chosen();
     let mut args = Vec::new();
@@ -965,12 +1184,26 @@ fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
         }
         // Codex's choice rides on its thread/resume (or thread/fork) and every turn/start (chat/codex.rs `with_choice`).
         "codex" => {}
-        other => bail!("{other} has no chat adapter to resume with"),
+        other => return Err(Error::msg(format!("{other} has no chat adapter to resume with"))),
     }
     let launch = profiles::launch(
         &s.kind, &profiles::Ctx { session: s.id, cwd: &s.cwd, sock: &paths::sock(), user_args: &args, prompt: None, chat: true, a },
     )?;
     Ok(Relaunch { launch, session, chosen, meta })
+}
+
+/// Stop before an unterminated agent record can grow past the wire budget.
+fn read_agent_line(r: &mut impl std::io::BufRead, line: &mut String) -> std::io::Result<usize> {
+    use std::io::BufRead;
+    let limit = harness_proto::frame::MAX_FRAME;
+    line.clear();
+    let budget = u64::try_from(limit).ok().and_then(|n| n.checked_add(1))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "agent frame limit overflow"))?;
+    let n = r.take(budget).read_line(line)?;
+    if n > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "agent line exceeds the frame limit"));
+    }
+    Ok(n)
 }
 
 /// An aside's fork driven through its turn: the adapter's opening lines and `text` as its one message written, then each
@@ -980,14 +1213,12 @@ fn ask_fork(
     adapter: &mut dyn chat::Adapter, turn: &mut chat::aside::Turn, stdin: &mut impl Write, stdout: impl Read, text: &str,
     a: H,
 ) -> std::io::Result<Option<chat::aside::Answer>> {
-    use std::io::BufRead;
     send_lines(stdin, &adapter.start())?;
     send_lines(stdin, &adapter.user(text, &[]))?;
     let mut r = std::io::BufReader::new(stdout);
     let mut line = String::new();
     loop {
-        line.clear();
-        if r.read_line(&mut line)? == 0 {
+        if read_agent_line(&mut r, &mut line)? == 0 {
             return Ok(None);
         }
         let l = line.trim_end_matches(['\r', '\n']);
@@ -1027,7 +1258,9 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     use harness_proto::msg::ASIDE_SECS;
     let oid = format!("s{}", s.id);
     let text = text.trim();
-    ensure!(!text.is_empty(), "an aside to chat {oid} asks nothing");
+    if text.is_empty() {
+        return Err(Error::msg(format!("an aside to chat {oid} asks nothing")));
+    }
     let r = relaunch(s, true).with_context(|| format!("forking chat {oid} for an aside"))?;
     let mut adapter: Box<dyn chat::Adapter> = if s.kind == "claude" {
         Box::new(chat::claude::Claude::new(&r.launch, s.heap.shared()))
@@ -1040,10 +1273,13 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     let stderr = std::fs::File::create(&err_path).with_context(|| format!("{oid}: opening {} for an aside", err_path.display()))?;
     let mut cmd = agent_command(s, &r.launch, &BTreeMap::new());
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr);
-    let mut child = cmd.spawn().with_context(|| format!("{oid}: spawning {} for an aside", r.launch.program))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| err!("{oid}: the aside's fork has no stdin pipe"))?;
-    let stdout = child.stdout.take().ok_or_else(|| err!("{oid}: the aside's fork has no stdout pipe"))?;
-    let pid = child.id();
+    let mut child = {
+        let _guard = PTY_EXEC.lock();
+        WatchedChild(Box::new(cmd.spawn().with_context(|| format!("{oid}: spawning {} for an aside", r.launch.program))?))
+    };
+    let mut stdin = child.0.stdin.take().ok_or_else(|| Error::msg(format!("{oid}: the aside's fork has no stdin pipe")))?;
+    let stdout = child.0.stdout.take().ok_or_else(|| Error::msg(format!("{oid}: the aside's fork has no stdout pipe")))?;
+    let pid = child.0.id();
     // The bound: past ASIDE_SECS the fork is stopped, its stdout ends, and the aside fails saying so. The watch ends as
     // soon as `done` goes (the aside is over).
     let late = Arc::new(AtomicBool::new(false));
@@ -1053,20 +1289,25 @@ fn aside(s: &Session, text: &str) -> Result<String> {
         std::thread::Builder::new().name(format!("aside-wait-{}", s.id)).spawn(move || {
             if over.recv_timeout(core::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 late.store(true, Ordering::Relaxed);
-                let _ = chat::PidKiller(pid).kill();
+                if let Err(e) = SignalTarget::Process(pid).send(libc::SIGKILL) {
+                    eprintln!("stopping overdue aside {pid}: {e}");
+                }
             }
         })?
     };
     let mut turn = chat::aside::Turn::default();
     let said = ask_fork(adapter.as_mut(), &mut turn, &mut stdin, stdout, text, s.heap.shared());
-    // Done with it either way: stopped (one that already exited refuses the signal, which is fine), reaped, the watch ended.
-    let _ = chat::PidKiller(pid).kill();
-    let _ = child.wait();
+    // Stop the watch before reaping so it can never signal a recycled PID.
+    drop(stdin);
     drop(done);
-    let _ = watch.join();
+    watch.join().map_err(|p| Error::msg(format!("{oid}: aside timer panicked: {}", panic_text(&*p))))?;
+    if child.0.try_wait()?.is_none() {
+        child.0.kill().with_context(|| format!("{oid}: stop aside"))?;
+        child.0.wait().with_context(|| format!("{oid}: reap aside"))?;
+    }
     let kind = &s.kind;
     if late.load(Ordering::Relaxed) {
-        bail!("{kind}'s fork of chat {oid} did not answer the aside within {ASIDE_SECS}s, so it was stopped");
+        return Err(Error::msg(format!("{kind}'s fork of chat {oid} did not answer the aside within {ASIDE_SECS}s, so it was stopped")));
     }
     let why = |what: String| match turn.error() {
         Some(e) => format!("{what} (it last said: {e}); its stderr is in {}", err_path.display()),
@@ -1074,9 +1315,9 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     };
     match said {
         Ok(Some(Ok(words))) => Ok(words),
-        Ok(Some(Err(e))) => bail!("{kind}'s fork of chat {oid} could not answer the aside: {e}"),
-        Ok(None) => bail!("{}", why(format!("{kind}'s fork of chat {oid} exited before answering the aside"))),
-        Err(e) => bail!("{}", why(format!("talking to {kind}'s fork of chat {oid} for an aside: {e}"))),
+        Ok(Some(Err(e))) => Err(Error::msg(format!("{kind}'s fork of chat {oid} could not answer the aside: {e}"))),
+        Ok(None) => Err(Error::msg(why(format!("{kind}'s fork of chat {oid} exited before answering the aside")))),
+        Err(e) => Err(Error::msg(why(format!("talking to {kind}'s fork of chat {oid} for an aside: {e}")))),
     }
 }
 
@@ -1087,21 +1328,34 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     eprintln!("harnessd kernel {}", kernel.display());
     std::fs::create_dir_all(paths::home())?;
     let sock = paths::sock();
-    if UnixStream::connect(&sock).await.is_ok() {
-        bail!("harnessd already running at {}", sock.display());
+    // Serialize stale-socket removal and bind. Two concurrent starters can
+    // otherwise both see ConnectionRefused and unlink the winner's listener.
+    let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(sock.with_extension("lock"))?;
+    guard.try_lock().with_context(|| format!("lock daemon socket {}", sock.display()))?;
+    match UnixStream::connect(&sock).await {
+        Ok(_) => return Err(Error::msg(format!("harnessd already running at {}", sock.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            use std::os::unix::fs::FileTypeExt;
+            if !std::fs::symlink_metadata(&sock)?.file_type().is_socket() {
+                return Err(Error::msg(format!("not a socket: {}", sock.display())));
+            }
+            std::fs::remove_file(&sock)?;
+        }
+        Err(e) => return Err(Error::msg(format!("connect {}: {e}", sock.display()))),
     }
+    let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     let a = heap.shared();
     // Old chat logs move to this schema before anyone can attach to one (chat/mod.rs `migrate_logs`).
     chat::migrate_logs(a);
     // The models each agent kind last listed (chat/models.rs): what a chat with none of its own picks from.
     chat::models::restore(a);
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     // The object index: session ids continue after the last one ever used; sessions the last daemon
     // left running are lost; older runs get indexed, finished objects compacted, transcripts mirrored.
     STARTED_MS.get_or_init(now_ms);
     db::mark_lost_sessions();
-    let next = db::max_session_id() + 1;
+    let next = db::max_session_id().context("reading the last session id")?.checked_add(1).context("session IDs exhausted")?;
     std::thread::spawn(move || {
         runs::backfill(a);
         archive::compact_pending();
@@ -1133,10 +1387,24 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     }
     std::fs::write(paths::info(), json::line(&value!(in a; { "pid": std::process::id(), "sock": sock }), a))?;
     eprintln!("harnessd pid {} socket {}", std::process::id(), sock.display());
+    let connections = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
-        let (stream, _) = listener.accept().await?;
-        let d = d.clone();
-        tokio::spawn(guarded(d, stream));
+        let (stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // Reject overload before spawning tasks or duplicating socket handles.
+        match connections.clone().try_acquire_owned() {
+            Ok(permit) => {
+                let d = d.clone();
+                tokio::spawn(async move {
+                    guarded(d, stream).await;
+                    drop(permit);
+                });
+            }
+            Err(e) => eprintln!("harnessd: refusing connection at capacity: {e}"),
+        }
     }
 }
 
@@ -1153,8 +1421,13 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
         Err(e) if e.is_panic() => {
             let error = format!("harnessd panicked serving this connection: {}; it keeps serving others", panic_text(&*e.into_panic()));
             eprintln!("{error}");
-            if let Ok(fd) = report {
-                let _ = tokio::task::spawn_blocking(move || report_panic(fd, &error, a)).await;
+            match report {
+                Ok(fd) => {
+                    if let Err(e) = tokio::task::spawn_blocking(move || report_panic(fd, &error, a)).await {
+                        eprintln!("connection panic report task: {e}");
+                    }
+                }
+                Err(e) => eprintln!("duplicate connection for panic report: {e}"),
             }
         }
         Err(e) => eprintln!("connection task cancelled: {e}"),
@@ -1166,20 +1439,21 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
 fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     let mut s = std::os::unix::net::UnixStream::from(fd);
     let message = proto::encode(&Down::Error { error: proto::text(error, a) }, a);
-    let frame = harness_proto::frame::frame(T_CBOR, &message, a);
+    let frame = match harness_proto::frame::frame(T_CBOR, message.as_slice(), a) {
+        Ok(frame) => frame,
+        Err(e) => {
+            eprintln!("framing a connection's panic report: {e}");
+            return;
+        }
+    };
     let sent = s
         .set_nonblocking(false)
         .and_then(|()| s.set_write_timeout(Some(core::time::Duration::from_secs(1))))
-        .and_then(|()| s.write_all(&frame))
+        .and_then(|()| s.write_all(frame.as_slice()))
         .and_then(|()| s.flush());
     if let Err(e) = sent {
         eprintln!("reporting a connection's panic to its client: {e}");
     }
-}
-
-/// What a panic said.
-fn panic_text(p: &(dyn core::any::Any + Send)) -> String {
-    p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_owned())
 }
 
 /// `f` on the blocking pool; a panic in it is the error of `what` (the request it served), never the connection's or
@@ -1188,11 +1462,11 @@ async fn blocking<T: Send + 'static>(what: &str, f: impl FnOnce() -> Result<T> +
     match tokio::task::spawn_blocking(f).await {
         Ok(r) => r,
         Err(e) if e.is_panic() => {
-            let error = err!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*e.into_panic()));
+            let error = Error::msg(format!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*e.into_panic())));
             eprintln!("{error}");
             Err(error)
         }
-        Err(e) => Err(err!("harnessd cancelled {what}: {e}")),
+        Err(e) => Err(Error::msg(format!("harnessd cancelled {what}: {e}"))),
     }
 }
 
@@ -1203,7 +1477,7 @@ fn request_name(req: &Req, a: H) -> String {
 
 /// One message to a client, its bytes made in `a`.
 async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
-    frame_io::write(w, T_CBOR, &proto::encode(m, a), a).await
+    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await
 }
 
 /// The client's next message, read into `a`: None when it closed the connection.
@@ -1213,9 +1487,9 @@ async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> st
 async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Option<Up>> {
     let Some((t, payload)) = frame_io::read(r, a).await? else { return Ok(None) };
     if t != T_CBOR {
-        bail!("a frame of type {t} where a message (type {T_CBOR}) belongs");
+        return Err(Error::msg(format!("a frame of type {t} where a message (type {T_CBOR}) belongs")));
     }
-    Ok(Some(proto::decode::<Up>(&payload, a)?))
+    Ok(Some(proto::decode::<Up>(payload.as_slice(), a)?))
 }
 
 /// A connection: the client's hello (its schema must be this daemon's, else an error naming both and the connection
@@ -1228,7 +1502,6 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
         Ok(Some(Up::Hello { schema })) if schema == harness_proto::SCHEMA => {
             send(&mut w, &Down::Hello { schema, pid: std::process::id() }, a).await?;
         }
-        Ok(None) => return Ok(()),
         other => {
             let error = match other {
                 Ok(Some(Up::Hello { schema })) => {
@@ -1240,10 +1513,10 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     proto::describe(&m, a)
                 ),
                 Err(e) => format!("{e:#}"),
-                Ok(None) => unreachable!(),
+                Ok(None) => return Ok(()),
             };
             send(&mut w, &Down::Error { error: proto::text(&error, a) }, a).await?;
-            bail!("refused a client: {error}");
+            return Err(Error::msg(format!("refused a client: {error}")));
         }
     }
     loop {
@@ -1304,7 +1577,7 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
 /// A `watch` connection: an event per change of the tree's generation, at most one each 50 ms (a burst of changes is
 /// one event, sent after the burst's first), until the client sends anything or goes.
 async fn watch(mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H) -> Result<()> {
-    let mut rx = CHANGES.subscribe();
+    let mut rx = changes().subscribe();
     rx.mark_unchanged();
     loop {
         tokio::select! {
@@ -1327,7 +1600,7 @@ async fn ui_listen(
     repl: proto::Str, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(crate::ui_feed::FEED_CAP);
-    let id = FEEDS.lock().listen(&repl, FeedSink(tx));
+    let id = feeds().lock().listen(&repl, FeedSink(tx));
     let out = async {
         loop {
             tokio::select! {
@@ -1340,7 +1613,7 @@ async fn ui_listen(
         }
     }
     .await;
-    FEEDS.lock().gone(&repl, id);
+    feeds().lock().gone(&repl, id);
     out
 }
 
@@ -1381,15 +1654,15 @@ async fn attach(
             match t {
                 T_DATA => {
                     let s = s.clone();
-                    blocking("keys to an attached session", move || s.write(&payload)).await?;
+                    blocking("keys to an attached session", move || s.write(payload.as_slice())).await?;
                 }
-                T_CBOR => match proto::decode::<Up>(&payload, a) {
+                T_CBOR => match proto::decode::<Up>(payload.as_slice(), a) {
                     Ok(Up::Resize { cols, rows }) => s.resize(cols, rows)?,
                     Ok(Up::Detach) => break,
-                    Ok(m) => bail!("{} on an attach stream (it takes keys, resize and detach)", proto::describe(&m, a)),
-                    Err(e) => bail!("on an attach stream: {e:#}"),
+                    Ok(m) => return Err(Error::msg(format!("{} on an attach stream (it takes keys, resize and detach)", proto::describe(&m, a)))),
+                    Err(e) => return Err(Error::msg(format!("on an attach stream: {e:#}"))),
                 },
-                t => bail!("a frame of type {t} on an attach stream (it takes keys and messages)"),
+                t => return Err(Error::msg(format!("a frame of type {t} on an attach stream (it takes keys and messages)"))),
             }
         }
         Ok::<_, Error>(())
@@ -1435,7 +1708,7 @@ async fn attach_chat(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    return Err(err!("chat attach to s{sid} fell {n} events behind; attach again"));
+                    return Err(Error::msg(format!("chat attach to s{sid} fell {n} events behind; attach again")));
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
@@ -1443,7 +1716,7 @@ async fn attach_chat(
     });
     let input = async {
         while let Some((t, payload)) = frame_io::read(&mut r, a).await? {
-            if t == T_CBOR && matches!(proto::decode::<Up>(&payload, a), Ok(Up::Detach)) {
+            if t == T_CBOR && matches!(proto::decode::<Up>(payload.as_slice(), a), Ok(Up::Detach)) {
                 break;
             }
         }
@@ -1474,9 +1747,10 @@ async fn send_events(w: &mut tokio::net::unix::OwnedWriteHalf, frames: &[u8], ev
 
 /// A chat's history to an attach, about 256 KB of frames at a time.
 async fn send_history(w: &mut tokio::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool, a: H) -> Result<()> {
-    let mut buf = proto::Bytes::with_capacity_in(256 * 1024, a);
+    let bytes = with alloc = a.local() { cap::Vec::try_with_capacity(256 * 1024) }?;
+    let mut buf = LinearGuard::new(bytes, move |v: cap::Vec<u8>| v.drop_with(a.local()));
     for f in history {
-        buf.extend_from_slice(f);
+        with alloc = a.local() { buf.try_extend_from_slice(f) }?;
         if buf.len() >= 256 * 1024 {
             send_events(w, &buf, events, a).await?;
             buf.clear();
@@ -1489,21 +1763,34 @@ async fn send_history(w: &mut tokio::net::unix::OwnedWriteHalf, history: &[Arc<[
 }
 
 /// Random RFC 4122 v4 UUID (for Claude's --session-id).
-fn uuid_v4() -> String {
+fn uuid_v4() -> Result<String> {
     let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    let [_, _, _, _, _, _, version, _, variant, ..] = &mut b;
+    *version = (*version & 0x0f) | 0x40;
+    *variant = (*variant & 0x3f) | 0x80;
+    let mut uuid = String::with_capacity(36);
+    for (i, byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            uuid.push('-');
+        }
+        uuid.push_str(&format!("{byte:02x}"));
     }
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    Ok(uuid)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::{recv, send};
+
+    #[test]
+    fn reject_broadcast_and_truncated_signal_targets() {
+        use SignalTarget::{Group, Process};
+        for target in [Process(0), Process(u32::MAX), Group(0), Group(1), Group(1 << 31), Group(u32::MAX)] {
+            assert!(target.send(0).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
+        }
+    }
 
     /// A Claude chat no turn ever reached has no conversation on disk, so its relaunch starts it under its id; `--resume`
     /// of it is what failed with "No conversation found with session ID". One the agent spoke in resumes.
@@ -1522,7 +1809,7 @@ mod tests {
     /// same connection (and on a new one) is answered. Remove the cause (no planted panic) and the first answer is a
     /// reply; with std's poisoning locks the second request panicked too and the connection closed.
     #[tokio::test]
-    async fn a_panicking_request_fails_only_itself() {
+    async fn a_panicking_request_fails_only_itself() -> Result<()> {
         let d = Arc::new(Daemon {
             heap: blaze_own::testing::heap(),
             sessions: Mutex::new(BTreeMap::new()),
@@ -1532,25 +1819,26 @@ mod tests {
         let a = blaze_own::testing::heap().shared();
         let list = || Up::Req(Req::List { all: false, chats: false });
         let open = |d: Arc<Daemon>| async move {
-            let (client, server) = UnixStream::pair().expect("socket pair");
+            let (client, server) = UnixStream::pair().context("socket pair")?;
             tokio::spawn(guarded(d, server));
             let mut client = client;
-            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).await.expect("hello");
-            assert!(matches!(recv(&mut client, a).await.expect("hello back"), Down::Hello { .. }));
-            client
+            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).await.context("hello")?;
+            assert!(matches!(recv(&mut client, a).await.context("hello back")?, Down::Hello { .. }));
+            Ok::<_, Error>(client)
         };
-        let mut c = open(d.clone()).await;
+        let mut c = open(d.clone()).await?;
         PANIC_NEXT.store(true, Ordering::SeqCst);
-        send(&mut c, &list(), a).await.expect("send");
-        match recv(&mut c, a).await.expect("an answer to the panicking request") {
+        send(&mut c, &list(), a).await.context("send")?;
+        match recv(&mut c, a).await.context("an answer to the panicking request")? {
             Down::Error { error } => assert!(error.contains("panicked") && error.contains("planted panic"), "{error}"),
-            m => panic!("the planted panic was not reported: {}", proto::describe(&m, a)),
+            m => return Err(Error::msg(format!("the planted panic was not reported: {}", proto::describe(&m, a)))),
         }
-        send(&mut c, &list(), a).await.expect("send");
-        assert!(matches!(recv(&mut c, a).await.expect("the next request answered"), Down::Reply(Reply::Sessions { .. })));
-        let mut c2 = open(d).await;
-        send(&mut c2, &list(), a).await.expect("send");
-        assert!(matches!(recv(&mut c2, a).await.expect("a new connection answered"), Down::Reply(Reply::Sessions { .. })));
+        send(&mut c, &list(), a).await.context("send")?;
+        assert!(matches!(recv(&mut c, a).await.context("the next request answered")?, Down::Reply(Reply::Sessions { .. })));
+        let mut c2 = open(d).await?;
+        send(&mut c2, &list(), a).await.context("send")?;
+        assert!(matches!(recv(&mut c2, a).await.context("a new connection answered")?, Down::Reply(Reply::Sessions { .. })));
+        Ok(())
     }
 }
 
@@ -1570,7 +1858,9 @@ pub fn launch_choice(
             args.extend(["--model".to_owned(), m.clone()]);
         }
         if let Some(e) = &effort {
-            ensure!(kind == "claude", "{kind} takes no effort at launch, so effort {e:?} is refused");
+            if kind != "claude" {
+                return Err(Error::msg(format!("{kind} takes no effort at launch, so effort {e:?} is refused")));
+            }
             args.extend(["--effort".to_owned(), e.clone()]);
         }
     }

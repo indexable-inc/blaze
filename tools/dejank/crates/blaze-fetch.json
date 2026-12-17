@@ -1,0 +1,438 @@
+{
+  "crate": "blaze-fetch",
+  "status": "clean",
+  "wave": 6,
+  "last_pr": 4105,
+  "fixed": [
+    {
+      "pr": 3938,
+      "lane": "H37",
+      "severity": "P0",
+      "summary": "Harden archive unpack path safety, state-machine liveness/cancellation, P2P hedge tracking, delta sync reconciliation, and sparse-index lookups",
+      "mechanism": "Rejected backslashes and trailing slashes in stripped tar/symlink paths in unpack.rs; fixed queued-vs-dispatched states, zero-slot deadlocks, combined WAN/LAN in_flight_most, timeout cancel drain, and preserved peer failures in fetch.rs; enforced atomic loser cancel/ban reservation and hedge stall detection in p2p_swarm.rs; fixed reconciliation slots, idle key reclamation, and O(N) duplicate accounting in delta_sync.rs; fixed sink failure completion and O(N) waiter lookup in stream_exec.rs; replaced O(N^2) index lookups with B-tree lookup and hardened HTTP 304/checked offsets across index, tree, submodule, correct, and remote_spec.",
+      "files": [
+        "crates/blaze-fetch/src/attested.rs",
+        "crates/blaze-fetch/src/auth.rs",
+        "crates/blaze-fetch/src/correct.rs",
+        "crates/blaze-fetch/src/correct/tests.rs",
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/digest.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/github.rs",
+        "crates/blaze-fetch/src/index/line.rs",
+        "crates/blaze-fetch/src/index/machine.rs",
+        "crates/blaze-fetch/src/index/request.rs",
+        "crates/blaze-fetch/src/machine.rs",
+        "crates/blaze-fetch/src/native.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/pkg_index.rs",
+        "crates/blaze-fetch/src/remote_cas.rs",
+        "crates/blaze-fetch/src/remote_spec.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/submodule.rs",
+        "crates/blaze-fetch/src/tests.rs",
+        "crates/blaze-fetch/src/tests/index.rs",
+        "crates/blaze-fetch/src/tests/peer_race.rs",
+        "crates/blaze-fetch/src/tests/sim.rs",
+        "crates/blaze-fetch/src/tests/submodule.rs",
+        "crates/blaze-fetch/src/tree.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
+    },
+    {
+      "pr": 3959,
+      "lane": "H102",
+      "severity": "P1",
+      "summary": "Migrate all 4 BrandedAlloc::new files to sound generative BrandedAlloc::scope, align BZWC01 framing with blaze-format CheckedCodeFrame, and harden blaze-git-fetch seam",
+      "mechanism": "Migrated all 19 BrandedAlloc::new sites across stream_exec.rs (11), p2p_swarm.rs (6), remote_cas.rs (1), and tests/auth.rs (1) to BrandedAlloc::scope (zero BrandedAlloc::new calls remain in blaze-fetch); aligned delta_sync.rs validate_bzwc01_frame empty-output and compressed-stream checks with canonical blaze-format::wire_codec::inspect_code_frame / CheckedCodeFrame; propagated blaze_git_fetch::fetch_request errors through Why::Git in fetch.rs instead of panicking; unified checked Listed::new/Listed::path across git_db_record_in and git_pack_record_in in unpack.rs so path offsets never truncate via as u32/as u16.",
+      "files": [
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/remote_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/tests/auth.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
+    },
+    {
+      "pr": 3980,
+      "lane": "H127",
+      "severity": "P2",
+      "summary": "Deduplication #2 / Tuple #6 delegates tree-v3 listing and validation to blaze-pack",
+      "mechanism": "Fetch sorts entries in place before calling blaze_pack::tree::listing_in. Parsing uses the shared HEADER, bad_path and check_in. TreeRefused preserves allocation failures and reports paths from bounded Cut diagnostics.",
+      "files": [
+        "crates/blaze-fetch/src/tree.rs"
+      ]
+    },
+    {
+      "pr": 4027,
+      "lane": "H171",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics on untrusted wire/archive/index/CAS inputs and enforce Stage-0 hygiene",
+      "mechanism": "Checked wire/IBLT/gzip trailer decoding, guarded unit IDs, request sequencing, queue transitions, record/allocation sizing, frame-length arithmetic, and conversion expectations across auth.rs, delta_sync.rs, digest.rs, fetch.rs, index/{line,machine,record}.rs, remote_cas.rs, shard_cas.rs, and unpack.rs; replaced remaining finite-enum wildcard matches with explicit arms; confirmed #![cfg_attr(not(test), forbid(unsafe_code))] and zero Stage-0 let-chains/+ use<>/#[allow].",
+      "files": [
+        "crates/blaze-fetch/src/auth.rs",
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/digest.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/index/line.rs",
+        "crates/blaze-fetch/src/index/machine.rs",
+        "crates/blaze-fetch/src/index/record.rs",
+        "crates/blaze-fetch/src/remote_cas.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
+    },
+    {
+      "pr": 4105,
+      "lane": "H194",
+      "severity": "P0",
+      "summary": "Harden archive/tree/submodule path containment, bounded pre-allocation and decompression caps, and pre-unpack digest verification",
+      "mechanism": "Rejected .git/.bgit metadata aliases, unsafe symlink/hardlink targets, and conflicting archive paths in tree.rs and unpack.rs while preserving safe relative symlinks and regular-file .gitmodules; verified archive SHA-256 before unpacking and enforced regular-file checks in local.rs and submodule.rs; bounded archive expansion, PAX/GNU metadata, Git names, sparse-index/URL/auth/P2P/CAS/delta-sync/stream buffers and pre-allocations across 24 files; eliminated remaining production panic paths and confirmed #![cfg_attr(not(test), forbid(unsafe_code))], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards.",
+      "files": [
+        "crates/blaze-fetch/src/attested.rs",
+        "crates/blaze-fetch/src/auth.rs",
+        "crates/blaze-fetch/src/correct.rs",
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/digest.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/github.rs",
+        "crates/blaze-fetch/src/index/line.rs",
+        "crates/blaze-fetch/src/index/machine.rs",
+        "crates/blaze-fetch/src/index/record.rs",
+        "crates/blaze-fetch/src/index/request.rs",
+        "crates/blaze-fetch/src/local.rs",
+        "crates/blaze-fetch/src/machine.rs",
+        "crates/blaze-fetch/src/native.rs",
+        "crates/blaze-fetch/src/native/tests.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/peer.rs",
+        "crates/blaze-fetch/src/remote_cas.rs",
+        "crates/blaze-fetch/src/remote_spec.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/submodule.rs",
+        "crates/blaze-fetch/src/tree.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
+    },
+    {
+      "lane": "H275",
+      "severity": "P1",
+      "summary": "Replace 27 listed Stage-0 calls and 6 related trailing chunk calls in fetch and archive processing.",
+      "mechanism": "Replaced 8 div_ceil, 7 split_at_checked, 4 first_chunk, 2 split_first_chunk, 2 is_none_or, 1 as_chunks, 1 checked_next_multiple_of, 1 is_multiple_of and 1 is_sorted, plus 3 last_chunk and 3 split_last_chunk. Use quotient and remainder for rounding, checked padding for extents, bounded field and trailer reads, map_or for optional versions and adjacent comparisons for sorted keys.",
+      "files": [
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/peer.rs",
+        "crates/blaze-fetch/src/pkg_index.rs",
+        "crates/blaze-fetch/src/remote_spec.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
+    },
+    {
+      "lane": "H310",
+      "severity": "P1",
+      "summary": "Remove unchecked access, narrowing casts and index record assertions across 22 production files.",
+      "mechanism": "Use checked slice access and iteration, validate narrowing conversions, propagate index record errors and match finite enums exhaustively.",
+      "files": [
+        "crates/blaze-fetch/src/attested.rs",
+        "crates/blaze-fetch/src/auth.rs",
+        "crates/blaze-fetch/src/correct.rs",
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/digest.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/github.rs",
+        "crates/blaze-fetch/src/index/line.rs",
+        "crates/blaze-fetch/src/index/machine.rs",
+        "crates/blaze-fetch/src/index/record.rs",
+        "crates/blaze-fetch/src/index/request.rs",
+        "crates/blaze-fetch/src/local.rs",
+        "crates/blaze-fetch/src/native.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/peer.rs",
+        "crates/blaze-fetch/src/pkg_index.rs",
+        "crates/blaze-fetch/src/remote_cas.rs",
+        "crates/blaze-fetch/src/remote_spec.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/submodule.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
+    },
+    {
+      "lane": "H371",
+      "severity": "P1",
+      "summary": "Migrate 50 production buffers across 26 changed source files and remove 107 production numeric casts. Replace 4 macro definitions and 2 declarations embedded in test fixtures.",
+      "mechanism": "Move 38 vectors to cap::Vec, 11 deques to cap::VecDeque and 1 UTF-8 folder buffer to cap::String. Use the originating allocator for guarded cleanup and owner teardown. Remove 1 duplicate shard entries vector. Replace stream_metadata, debug_via_show, branded_drop and index_fields with explicit methods, trait implementations and field mappings. Keep the cfg predicates of the decl_derive and decl_attribute fixtures on ordinary functions. Replace or document all 239 production wildcard map_err sites. Preserve causes and context where public variants permit them. Fixed variants such as AllocFailure and NotUtf8 cannot store allocator layouts or UTF-8 offsets. Handle 2 ignored formatting results and 5 ignored test pushes. Migrate 28 original test vector construction sites (13 in auth including consolidated constructors, 5 in peer_race, 1 in index, 1 in tests.rs and 8 in local) and 1 test deque. Eliminate 13 further test vectors (10 local copies or lists, 1 auth archive copy and 2 correction collections) and remove 2 test casts.",
+      "files": [
+        "crates/blaze-fetch/src/attested.rs",
+        "crates/blaze-fetch/src/auth.rs",
+        "crates/blaze-fetch/src/correct.rs",
+        "crates/blaze-fetch/src/correct/tests.rs",
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/digest.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/github.rs",
+        "crates/blaze-fetch/src/index/line.rs",
+        "crates/blaze-fetch/src/index/machine.rs",
+        "crates/blaze-fetch/src/index/record.rs",
+        "crates/blaze-fetch/src/lib.rs",
+        "crates/blaze-fetch/src/local.rs",
+        "crates/blaze-fetch/src/native.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/pkg_index.rs",
+        "crates/blaze-fetch/src/remote_cas.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/submodule.rs",
+        "crates/blaze-fetch/src/tests.rs",
+        "crates/blaze-fetch/src/tests/auth.rs",
+        "crates/blaze-fetch/src/tests/index.rs",
+        "crates/blaze-fetch/src/tests/peer_race.rs",
+        "crates/blaze-fetch/src/tree.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
+    },
+    {
+      "lane": "H404",
+      "severity": "P1",
+      "summary": "Changed 10 legacy vector surfaces, propagated allocation failures through source correction and sparse-index handling, preserved 40 simulation failure causes and removed 50 fixture casts.",
+      "counts": {
+        "legacy_vec_public_surfaces": 10,
+        "guarded_cap_vec": 5,
+        "fixed_vec": 2,
+        "removed_heap_wrappers": 3,
+        "typed_result_conversions": 1,
+        "allocation_error_variants": 3,
+        "shard_reservations_made_fallible": 4,
+        "simulation_causes_preserved": 40,
+        "test_numeric_casts_removed": 50,
+        "remaining_legacy_vec_surfaces": 19,
+        "direct_external_callers": 14,
+        "indirect_or_dependency_constraints": 5,
+        "source_files": 21
+      },
+      "migrated_public_vec": [
+        "submodule::submodules -> LinearGuard<cap::Vec<Submodule>, _>",
+        "submodule::gitmodules -> LinearGuard<cap::Vec<(&str, &str)>, _>",
+        "index::line::parse_in -> LinearGuard<cap::Vec<u8>, _>",
+        "index::machine::IndexEffect::Write.record -> LinearGuard<cap::Vec<u8>, F>",
+        "tree::parse(bytes, alloc) -> LinearGuard<cap::Vec<TreeEntry<'_>>, _> borrowing paths",
+        "fetch::Effect::Http.body -> FixedVec<u8, 256>",
+        "fetch::Effect::PeerProbe.hashes -> FixedVec<[u8; 32], HAVE_MAX_HASHES>",
+        "local::adopt_git_db removed in favor of adopt_git_db_in",
+        "unpack::git_db_record removed in favor of git_db_record_in",
+        "unpack::git_record removed in favor of git_record_in"
+      ],
+      "related_public_changes": [
+        "correct::Row::correct_text -> Result<Corrected<'t, B>, AllocFailure>",
+        "correct::Refused::Alloc",
+        "index::line::Bad::Alloc",
+        "index::machine::Refused::Alloc",
+        "index::machine::IndexEffect<'a, F> and Index::poll now carry the record cleanup function",
+        "submodule::Submodule<'v>.url and resolve_url(parent, written) now use FixedString<520>. Submodule::unit borrows the inline URL."
+      ],
+      "mechanism": "The index queue takes ownership from the parser guard. A failed enqueue frees the rejected record, polling restores the guard and Index::drop drains unconsumed records. Cached validators, ready queue growth, request URLs, conditions, token boxes and deadline registration propagate allocation failures per file. Polling continues after a refused request and authorization diagnostics use inline storage. Inline Git request encoding keeps the Vec required by blaze-git-fetch on the stack. The bounded LAN batch uses the protocol's 32-slot limit. The tree guard releases its rows while paths borrow verified listing bytes. Static review only.",
+      "external_callers": [
+        {
+          "item": "blaze_fetch::unpack::crate_record",
+          "legacy": "Result<(blaze_own::Vec<u8, Alloc<'a>>, Made), UnpackError>",
+          "callers": [
+            "crates/blaze-cli/src/toolchain/cut.rs",
+            "crates/blaze-cli/src/fetch_tests.rs",
+            "scripts-release/src/bin/toolchain_cut.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::unpack::git_pack_record",
+          "legacy": "Result<(blaze_own::Vec<u8, Alloc<'a>>, Made), UnpackError>",
+          "callers": [
+            "crates/blaze-cli/src/fetch_tests.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::local::adopt",
+          "legacy": "Result<(blaze_own::Vec<u8, Alloc<'a>>, Made), AdoptRefused>",
+          "callers": [
+            "crates/blaze-cli/src/engine_units.rs",
+            "crates/blaze-cli/src/fetch.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::tree::listing",
+          "legacy": "Result<alloc::vec::Vec<u8>, TreeRefused>",
+          "callers": [
+            "crates/blaze-audit/src/tree.rs",
+            "crates/blaze-cli/src/toolchain/cut.rs",
+            "crates/blaze-cli/src/toolchain/ensure.rs",
+            "scripts-release/src/bin/toolchain_cut.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::pkg_index::encode_pkg_index_in",
+          "legacy": "Result<blaze_own::Vec<u8, A>, PkgIndexError>",
+          "callers": [
+            "crates/blaze-cli/src/pkg_picker.rs",
+            "crates/blaze-tool-shell/src/lib.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::github::RemoteEffect::HttpPost.body",
+          "legacy": "blaze_own::Vec<u8, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::github::RemoteEvent::HttpResponse.body",
+          "legacy": "blaze_own::Vec<u8, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::correct::Row::correct_crate",
+          "legacy": "Result<blaze_own::Vec<(&'t str, Corrected<'t, B>), B>, Refused<'t>>",
+          "callers": [
+            "crates/blaze-world/src/lib.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::correct::Corrected.replaced",
+          "legacy": "blaze_own::Vec<Range<u32>, A>",
+          "callers": [
+            "crates/blaze-world/src/lib.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::Manifest.entries",
+          "legacy": "alloc::vec::Vec<Entry>",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::encode_manifest",
+          "legacy": "Result<alloc::vec::Vec<u8>, RemoteShardError>",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::encode_signed_bundle",
+          "legacy": "Result<alloc::vec::Vec<u8>, RemoteShardError>",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::fetch_inline_batch",
+          "legacy": "FnOnce(&[Request]) -> Result<Vec<Result<Vec<u8>, RemoteShardError>>, RemoteShardError>, returns Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> using alloc::vec::Vec",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::fetch_batch",
+          "legacy": "FnMut(&[Request]) -> Result<Vec<Vec<u8>>, RemoteShardError>, returns Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> using alloc::vec::Vec",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs"
+          ]
+        }
+      ],
+      "dependency_constraints": [
+        {
+          "item": "blaze_fetch::fetch::Effect::Put.record",
+          "legacy": "blaze_own::Vec<u8, Alloc<'a>>",
+          "reason": "No direct external field access. The record moves from blaze_pack::pack::Sink into Machine::poll without copying. Only the legacy Vec and Fixed implement Sink. The CLI names Machine::poll as a function item.",
+          "paths": [
+            "crates/blaze-pack/src/pack.rs",
+            "crates/blaze-cli/src/producers.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::github::RemoteEffect::Done.tarball",
+          "legacy": "Option<blaze_own::Vec<u8, Alloc<'a>>>",
+          "reason": "No direct external field access. Forwards the external RemoteEvent::HttpResponse.body allocation without copying the tarball.",
+          "paths": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "items": {
+            "blaze_fetch::correct::Table.rows": "blaze_own::Vec<Row<A>, A>",
+            "blaze_fetch::correct::Row.files": "blaze_own::Vec<String<A>, A>",
+            "blaze_fetch::correct::Row.digests": "blaze_own::Vec<FileDigest<A>, A>"
+          },
+          "reason": "No direct external field access. blaze_data::fields! needs allocator-generic FromValue and ToValue. External consumers use Table and Row through their APIs.",
+          "paths": [
+            "crates/blaze-data/src/traits.rs",
+            "crates/blaze-proc-macro/src/module.rs",
+            "crates/blaze-proc-macro/src/module_lock_tests.rs",
+            "crates/blaze-world/src/lib.rs",
+            "crates/blaze-world/src/list.rs",
+            "crates/blaze-world/src/tests.rs",
+            "crates/blaze-cli/src/engine_scripts.rs"
+          ]
+        }
+      ],
+      "files": [
+        "crates/blaze-fetch/src/correct.rs",
+        "crates/blaze-fetch/src/correct/tests.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/index/line.rs",
+        "crates/blaze-fetch/src/index/machine.rs",
+        "crates/blaze-fetch/src/index/record.rs",
+        "crates/blaze-fetch/src/local.rs",
+        "crates/blaze-fetch/src/machine.rs",
+        "crates/blaze-fetch/src/native/tests.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/submodule.rs",
+        "crates/blaze-fetch/src/tests.rs",
+        "crates/blaze-fetch/src/tests/index.rs",
+        "crates/blaze-fetch/src/tests/local_step.rs",
+        "crates/blaze-fetch/src/tests/peer_race.rs",
+        "crates/blaze-fetch/src/tests/sim.rs",
+        "crates/blaze-fetch/src/tests/submodule.rs",
+        "crates/blaze-fetch/src/tree.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Deduplication #3 / Tuple #5 final 1-line dep wire: add `blaze-format.workspace = true` to crates/blaze-fetch/Cargo.toml and replace delta_sync.rs validate_bzwc01_frame / bzwc01_payload_digest with canonical blaze_format::wire_codec::{CheckedCodeFrame, inspect_code_frame, payload_digest} prepared in #3959",
+      "files": [
+        "crates/blaze-fetch/Cargo.toml",
+        "crates/blaze-fetch/src/delta_sync.rs"
+      ],
+      "blocked_by": "Cargo.lock lane (H99)"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical sans-IO dependency fetch, archive verification/unpacking, sparse index, P2P swarm, remote CAS, and delta-sync crate; clean after Wave-2 hardening (#3938 H37) and BrandedAlloc::scope + seam closure (#3959 H102)."
+  },
+  "conclusions": [
+    "All 19 BrandedAlloc::new sites across stream_exec.rs, p2p_swarm.rs, remote_cas.rs, and tests/auth.rs are migrated to sound generative BrandedAlloc::scope (#3959).",
+    "Canonical BZWC01 CheckedCodeFrame / inspect_code_frame now lives in blaze-format/src/wire_codec.rs and matches delta_sync.rs byte-for-byte; only the 1-line blaze-format.workspace = true Cargo.toml wire remains queued behind Cargo.lock lane H99 (#3959).",
+    "Cross-crate seams with blaze-git-fetch, blaze-remote, and blaze-p2p are verified clean after fetch_request error propagation and checked Git path offset handling (#3938, #3959).",
+    "H127 static audit found no unsafe code outside tests. The crate root enforces #![cfg_attr(not(test), forbid(unsafe_code))]. The test-only Bounded allocator tracks the largest refused request and forwards all six Allocator methods to TestHeap with the original pointers and layouts.",
+    "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed zero reachable panics on untrusted inputs, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
+    "H194 path-containment, bounded-allocation/decompression, and digest-verification sweep hardened 24 files and confirmed #![cfg_attr(not(test), forbid(unsafe_code))], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
+    "H275 static review caught a slice type mismatch in the Ribbon decoder. A checked conversion restores the borrowed 32-byte array required by VerifiedRibbonFilter. All 33 replacements were reviewed without compilation.",
+    "H310 source-only review covered all 27 production files against the six Safe-by-Default rules and listed Stage-0 traps. No builds or tests ran.",
+    "H371 static review found no production numeric or pointer casts, macro_rules! definitions, allow attributes or calls to div_ceil, is_multiple_of, split_first_chunk, split_at_checked or is_none_or. Public APIs retain their concrete vector types. GzipDecoder::feed, ObjectDb::read_object and fetched_pack still require legacy output vectors. No builds or tests ran. Credential parsing now rejects trailing response data, with a regression assertion covering that case."
+  ]
+}

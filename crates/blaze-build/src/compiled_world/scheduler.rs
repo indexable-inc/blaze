@@ -4,9 +4,11 @@ use core::alloc::Allocator;
 use core::cmp::Reverse;
 use core::fmt;
 
-use blaze_own::{CachePadded, Heap4};
+use blaze_own::cap::{Heap4, Vec as CapVec};
+use blaze_own::{CachePadded, Erased};
 
 use super::NodeId;
+use crate::u32_to_usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PriorityMode {
@@ -89,33 +91,60 @@ impl Node {
     }
 }
 
+fn edge_range(offsets: &[usize], id: NodeId) -> Result<core::ops::Range<usize>, SchedulerError> {
+    let Some(&[start, end, ..]) = offsets.get(u32_to_usize(id.0)..) else {
+        return Err(SchedulerError::UnknownNode(id));
+    };
+    Ok(start..end)
+}
+
 pub struct DagBuilder<A: Allocator + Copy> {
-    nodes: Vec<Node, A>,
-    edges: Vec<(NodeId, NodeId), A>,
+    alloc: A,
+    nodes: CapVec<Node>,
+    edges: CapVec<(NodeId, NodeId)>,
+    limit_exceeded: bool,
+}
+
+impl<A: Allocator + Copy> Drop for DagBuilder<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(self.alloc);
+        with alloc = erased.handle() {
+            self.nodes.clear_and_free();
+            self.edges.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> DagBuilder<A> {
     pub fn new_in(alloc: A) -> Self {
-        Self { nodes: Vec::new_in(alloc), edges: Vec::new_in(alloc) }
+        Self { alloc, nodes: CapVec::new(), edges: CapVec::new(), limit_exceeded: false }
     }
 
+    /// Exhaustion returns a reserved invalid ID and causes construction to fail with NodeLimit.
     pub fn add_node(&mut self, weight_ns: u64) -> NodeId {
-        assert!(self.nodes.len() < u32::MAX as usize, "DAG count exceeds u32");
-        let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(Node::new(weight_ns));
+        let index = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        if index == u32::MAX {
+            self.limit_exceeded = true;
+            return NodeId(index);
+        }
+        let id = NodeId(index);
+        let erased = Erased::new(self.alloc);
+        with alloc = erased.handle() { self.nodes.push(Node::new(weight_ns)); }
         id
     }
 
     /// Both endpoints must already exist. Parallel edges are counted independently.
     pub fn add_edge(&mut self, from: NodeId, to: NodeId) -> Result<(), SchedulerError> {
-        if from.0 as usize >= self.nodes.len() {
+        if self.limit_exceeded {
+            return Err(SchedulerError::NodeLimit);
+        }
+        if u32_to_usize(from.0) >= self.nodes.len() {
             return Err(SchedulerError::UnknownNode(from));
         }
-        if to.0 as usize >= self.nodes.len() {
-            return Err(SchedulerError::UnknownNode(to));
-        }
-        self.edges.push((from, to));
-        self.nodes[to.0 as usize].remaining += 1;
+        let child = self.nodes.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
+        let erased = Erased::new(self.alloc);
+        with alloc = erased.handle() { self.edges.push((from, to)); }
+        child.remaining += 1;
         Ok(())
     }
 
@@ -127,86 +156,112 @@ impl<A: Allocator + Copy> DagBuilder<A> {
     }
 
     pub fn build_scheduler_with_mode(
-        self,
+        mut self,
         priority: PriorityMode,
         schedule: ScheduleMode<'_>,
     ) -> Result<KahnLptScheduler<A>, SchedulerError> {
-        let Self { mut nodes, edges } = self;
-        let alloc = *nodes.allocator();
-        let n = nodes.len();
-        let mut starts = Vec::new_in(alloc);
-        let mut prerequisites = Vec::new_in(alloc);
-        let mut work = Vec::new_in(alloc);
+        if self.limit_exceeded {
+            return Err(SchedulerError::NodeLimit);
+        }
+        let erased = Erased::new(self.alloc);
+        let alloc = erased.handle();
         let all = matches!(schedule, ScheduleMode::All);
-        let mut paths = Vec::new_in(alloc);
+        // Install the owner before the first fallible step so every exit frees
+        // the partially initialized columns. The builder retains only the edges.
+        let mut scheduler = KahnLptScheduler {
+            alloc: self.alloc,
+            all,
+            priority,
+            paths: CapVec::new(),
+            extra: CapVec::new(),
+            nodes: core::mem::replace(&mut self.nodes, CapVec::new()),
+            offsets: CapVec::new(),
+            targets: CapVec::new(),
+            starts: CapVec::new(),
+            prerequisites: CapVec::new(),
+            work: CapVec::new(),
+            dispatch: CachePadded::new(Dispatch {
+                ready: CapVec::new(),
+                reachable_remaining: 0,
+                completed: 0,
+                in_flight: 0,
+            }),
+        };
+        let KahnLptScheduler {
+            nodes, paths, starts, prerequisites, offsets, targets, dispatch, work, ..
+        } = &mut scheduler;
+        let n = nodes.len();
+        let edges = &self.edges;
         if priority == PriorityMode::CriticalPathLpt {
-            paths.reserve(n);
-            for node in &nodes {
-                paths.push(CriticalPath { weight_ns: node.priority, staged: 0, rank: 0 });
+            with alloc = alloc {
+                paths.extend_from_iter(nodes.iter().map(|node| CriticalPath {
+                    weight_ns: node.priority, staged: 0, rank: 0,
+                }));
             }
         }
         if let ScheduleMode::ReachableFirst { roots } = schedule {
             for &root in roots {
-                let node = nodes.get_mut(root.0 as usize).ok_or(SchedulerError::UnknownNode(root))?;
+                let node = nodes.get_mut(u32_to_usize(root.0)).ok_or(SchedulerError::UnknownNode(root))?;
                 node.reachable = true;
             }
-            work.reserve(n);
+            with alloc = alloc { work.reserve(n); }
         }
         // Both demand promotion and critical-path increases walk backwards.
         if !all || priority == PriorityMode::CriticalPathLpt {
-            starts.reserve(n + 1);
-            let mut end = 0;
-            for node in &nodes {
-                end += node.remaining;
+            with alloc = alloc {
+                starts.reserve(n + 1);
+                let mut end = 0;
+                for node in nodes.iter() {
+                    end += node.remaining;
+                    starts.push(end);
+                }
                 starts.push(end);
+                prerequisites.resize(edges.len(), NodeId(0));
             }
-            starts.push(end);
-            prerequisites.resize(edges.len(), NodeId(0));
-            for &(from, to) in &edges {
-                let cursor = &mut starts[to.0 as usize];
-                *cursor -= 1;
-                prerequisites[*cursor] = from;
+            for &(from, to) in edges.iter() {
+                let cursor = starts.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
+                *cursor = cursor.checked_sub(1).ok_or(SchedulerError::UnknownNode(to))?;
+                *prerequisites.get_mut(*cursor).ok_or(SchedulerError::UnknownNode(to))? = from;
             }
         }
-        let mut offsets = Vec::with_capacity_in(n + 1, alloc);
-        offsets.resize(n + 1, 0usize);
-        for &(from, _) in &edges {
-            offsets[from.0 as usize] += 1;
+        with alloc = alloc { offsets.resize(n + 1, 0usize); }
+        for &(from, _) in edges.iter() {
+            *offsets.get_mut(u32_to_usize(from.0)).ok_or(SchedulerError::UnknownNode(from))? += 1;
         }
         // Inclusive ends become CSR starts as each adjacency list fills backwards.
-        for i in 1..=n {
-            let previous = offsets[i - 1];
-            offsets[i] += previous;
+        let mut end = 0;
+        for count in offsets.iter_mut() {
+            end += *count;
+            *count = end;
         }
-        let mut targets = Vec::with_capacity_in(edges.len(), alloc);
-        targets.resize(edges.len(), NodeId(0));
-        for &(from, to) in &edges {
-            let cursor = &mut offsets[from.0 as usize];
-            *cursor -= 1;
-            targets[*cursor] = to;
+        with alloc = alloc { targets.resize(edges.len(), NodeId(0)); }
+        for &(from, to) in edges.iter() {
+            let cursor = offsets.get_mut(u32_to_usize(from.0)).ok_or(SchedulerError::UnknownNode(from))?;
+            *cursor = cursor.checked_sub(1).ok_or(SchedulerError::UnknownNode(from))?;
+            *targets.get_mut(*cursor).ok_or(SchedulerError::UnknownNode(from))? = to;
         }
-        drop(edges);
+        drop(self);
 
         // Validate the entire DAG before releasing any work, including disconnected roots.
         // Reuse the topological queue's initial prefix as the runtime ready heap.
-        let mut ready = Vec::with_capacity_in(n, alloc);
-        let mut root = 0;
-        while root < n {
-            if nodes[root].remaining == 0 {
-                nodes[root].heap_index = ready.len() as u32;
-                ready.push(NodeId(root as u32));
+        let ready = &mut dispatch.ready;
+        with alloc = alloc { ready.reserve_exact(n); }
+        for (root, node) in nodes.iter_mut().enumerate() {
+            if node.remaining == 0 {
+                node.heap_index = u32::try_from(ready.len()).map_err(|_| SchedulerError::NodeLimit)?;
+                let id = NodeId(u32::try_from(root).map_err(|_| SchedulerError::NodeLimit)?);
+                with alloc = alloc { ready.push(id); }
             }
-            root += 1;
         }
         let roots = ready.len();
         let mut next = 0;
-        while next < ready.len() {
-            let i = ready[next].0 as usize;
-            for &to in &targets[offsets[i]..offsets[i + 1]] {
-                let child = &mut nodes[to.0 as usize];
-                child.remaining -= 1;
+        while let Some(&id) = ready.get(next) {
+            let children = targets.get(edge_range(offsets, id)?).ok_or(SchedulerError::UnknownNode(id))?;
+            for &to in children {
+                let child = nodes.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
+                child.remaining = child.remaining.checked_sub(1).ok_or(SchedulerError::UnknownNode(to))?;
                 if child.remaining == 0 {
-                    ready.push(to);
+                    with alloc = alloc { ready.push(to); }
                 }
             }
             next += 1;
@@ -218,53 +273,37 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         // Reverse topological order finalizes both bottom levels and the
         // prerequisite closure in one pass, even for overlapping roots.
         let mut reachable_remaining = 0;
-        while next > 0 {
-            next -= 1;
-            let id = ready[next];
-            let i = id.0 as usize;
+        for (rank, &id) in ready.iter().enumerate().rev() {
+            let i = u32_to_usize(id.0);
             let mut longest = 0;
-            let mut reachable = all || nodes[i].reachable;
-            for &to in &targets[offsets[i]..offsets[i + 1]] {
-                let child = &mut nodes[to.0 as usize];
+            let mut reachable = all || nodes.get(i).ok_or(SchedulerError::UnknownNode(id))?.reachable;
+            let children = targets.get(edge_range(offsets, id)?).ok_or(SchedulerError::UnknownNode(id))?;
+            for &to in children {
+                let child = nodes.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
                 child.remaining += 1;
                 longest = longest.max(child.priority);
                 reachable |= child.reachable;
             }
-            nodes[i].reachable = reachable;
+            let node = nodes.get_mut(i).ok_or(SchedulerError::UnknownNode(id))?;
+            node.reachable = reachable;
             if reachable {
                 reachable_remaining += 1;
             }
             if priority == PriorityMode::CriticalPathLpt {
-                paths[i].rank = next as u32;
-                nodes[i].priority = nodes[i]
+                paths.get_mut(i).ok_or(SchedulerError::UnknownNode(id))?.rank =
+                    u32::try_from(rank).map_err(|_| SchedulerError::NodeLimit)?;
+                node.priority = node
                     .priority
                     .checked_add(longest)
                     .ok_or(SchedulerError::CriticalPathOverflow(id))?;
             }
         }
         ready.truncate(roots);
-        let mut scheduler = KahnLptScheduler {
-            all,
-            priority,
-            paths,
-            extra: Vec::new_in(alloc),
-            nodes,
-            offsets,
-            targets,
-            starts,
-            prerequisites,
-            work,
-            dispatch: CachePadded::new(Dispatch {
-                ready,
-                reachable_remaining,
-                completed: 0,
-                in_flight: 0,
-            }),
-        };
+        dispatch.reachable_remaining = reachable_remaining;
         let mut parent = roots / 2;
         while parent > 0 {
             parent -= 1;
-            scheduler.sift_down(parent);
+            scheduler.sift_down(parent).ok_or(SchedulerError::NodeLimit)?;
         }
         Ok(scheduler)
     }
@@ -273,26 +312,44 @@ impl<A: Allocator + Copy> DagBuilder<A> {
 /// The ready heap stores IDs. Monotone priority increases only need a sift up.
 /// The initial outgoing CSR stays in place as new edges are appended.
 pub struct KahnLptScheduler<A: Allocator + Copy> {
+    alloc: A,
     all: bool,
     priority: PriorityMode,
-    paths: Vec<CriticalPath, A>,
-    extra: Vec<(NodeId, usize), A>,
-    nodes: Vec<Node, A>,
-    offsets: Vec<usize, A>,
-    targets: Vec<NodeId, A>,
-    starts: Vec<usize, A>,
-    prerequisites: Vec<NodeId, A>,
-    work: Vec<NodeId, A>,
-    dispatch: CachePadded<Dispatch<A>>,
+    paths: CapVec<CriticalPath>,
+    extra: CapVec<(NodeId, usize)>,
+    nodes: CapVec<Node>,
+    offsets: CapVec<usize>,
+    targets: CapVec<NodeId>,
+    starts: CapVec<usize>,
+    prerequisites: CapVec<NodeId>,
+    work: CapVec<NodeId>,
+    dispatch: CachePadded<Dispatch>,
 }
 
 // One owner polls and completes work. Keep its heap header and counts together,
 // isolated from adjacent schedulers without widening the per-node arrays.
-struct Dispatch<A: Allocator + Copy> {
-    ready: Vec<NodeId, A>,
+struct Dispatch {
+    ready: CapVec<NodeId>,
     reachable_remaining: u32,
     completed: usize,
     in_flight: usize,
+}
+
+impl<A: Allocator + Copy> Drop for KahnLptScheduler<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(self.alloc);
+        with alloc = erased.handle() {
+            self.paths.clear_and_free();
+            self.extra.clear_and_free();
+            self.nodes.clear_and_free();
+            self.offsets.clear_and_free();
+            self.targets.clear_and_free();
+            self.starts.clear_and_free();
+            self.prerequisites.clear_and_free();
+            self.work.clear_and_free();
+            self.dispatch.ready.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> KahnLptScheduler<A> {
@@ -305,51 +362,53 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         deps: &[NodeId],
         reachable: bool,
     ) -> Result<NodeId, SchedulerError> {
-        if self.nodes.len() >= u32::MAX as usize {
+        if self.nodes.len() >= u32_to_usize(u32::MAX) {
             return Err(SchedulerError::NodeLimit);
         }
         for &dep in deps {
-            if dep.0 as usize >= self.nodes.len() {
+            if u32_to_usize(dep.0) >= self.nodes.len() {
                 return Err(SchedulerError::UnknownNode(dep));
             }
         }
-        let id = NodeId(self.nodes.len() as u32);
+        let id = NodeId(u32::try_from(self.nodes.len()).map_err(|_| SchedulerError::NodeLimit)?);
+        let erased = Erased::new(self.alloc);
         if self.priority == PriorityMode::CriticalPathLpt {
             if weight_ns != 0 {
                 self.raise_priorities(deps, weight_ns)?;
             }
-            self.paths.push(CriticalPath { weight_ns, staged: 0, rank: id.0 });
+            with alloc = erased.handle() { self.paths.push(CriticalPath { weight_ns, staged: 0, rank: id.0 }); }
         }
         let mut node = Node::new(weight_ns);
         for &dep in deps {
-            let parent = &mut self.nodes[dep.0 as usize];
+            let parent = self.nodes.get_mut(u32_to_usize(dep.0)).ok_or(SchedulerError::UnknownNode(dep))?;
             // This sink is the most recent target on every list it has joined.
             if parent.state == State::Complete
-                || (parent.head != 0 && self.extra[parent.head - 1].0 == id)
+                || (parent.head != 0 && self.extra.get(parent.head - 1).ok_or(SchedulerError::UnknownNode(dep))?.0 == id)
             {
                 continue;
             }
-            self.extra.push((id, parent.head));
+            with alloc = erased.handle() { self.extra.push((id, parent.head)); }
             parent.head = self.extra.len();
             node.remaining += 1;
             if !self.starts.is_empty() {
-                self.prerequisites.push(dep);
+                with alloc = erased.handle() { self.prerequisites.push(dep); }
             }
         }
         if !self.starts.is_empty() {
-            self.starts.push(self.prerequisites.len());
+            with alloc = erased.handle() { self.starts.push(self.prerequisites.len()); }
         }
-        self.offsets.push(self.targets.len());
+        with alloc = erased.handle() { self.offsets.push(self.targets.len()); }
         node.reachable = self.all || reachable;
         if node.reachable {
             self.dispatch.reachable_remaining += 1;
         }
-        self.nodes.push(node);
-        if self.nodes[id.0 as usize].remaining == 0 {
-            self.wake(id);
+        let ready = node.remaining == 0;
+        with alloc = erased.handle() { self.nodes.push(node); }
+        if ready {
+            self.wake(id)?;
         } else if !self.all && reachable {
-            self.work.push(id);
-            self.promote_ancestors();
+            with alloc = erased.handle() { self.work.push(id); }
+            self.promote_ancestors()?;
         }
         Ok(id)
     }
@@ -358,45 +417,52 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     // precede their parent, so even a diamond queues each increased node just once.
     // Zero is a free scratch sentinel because every staged priority strictly grows.
     fn raise_priorities(&mut self, deps: &[NodeId], weight_ns: u64) -> Result<(), SchedulerError> {
-        let mut queue = Heap4::new_in(*self.nodes.allocator());
+        let erased = Erased::new(self.alloc);
+        let mut queue = crate::guarded::guard(Heap4::new(), erased.handle());
         let mut parents = deps;
         let mut tail = weight_ns;
         loop {
             for &id in parents {
-                let node = &self.nodes[id.0 as usize];
+                let node = self.nodes.get(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
                 if node.state == State::Complete {
                     continue;
                 }
-                let path = &mut self.paths[id.0 as usize];
+                let path = self.paths.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
                 let Some(candidate) = path.weight_ns.checked_add(tail) else {
                     while let Some(touched) = self.work.pop() {
-                        self.paths[touched.0 as usize].staged = 0;
+                        self.paths.get_mut(u32_to_usize(touched.0))
+                            .ok_or(SchedulerError::UnknownNode(touched))?.staged = 0;
                     }
                     return Err(SchedulerError::CriticalPathOverflow(id));
                 };
                 if candidate > node.priority && candidate > path.staged {
                     if path.staged == 0 {
-                        queue.push(Reverse((path.rank, id)));
-                        self.work.push(id);
+                        with alloc = erased.handle() {
+                            queue.0.push(Reverse((path.rank, id)));
+                            self.work.push(id);
+                        }
                     }
                     path.staged = candidate;
                 }
             }
-            let Some(Reverse((_, id))) = queue.pop() else { break };
-            let i = id.0 as usize;
-            tail = self.paths[i].staged;
-            parents = if self.nodes[i].remaining == 0 {
+            let Some(Reverse((_, id))) = queue.0.pop() else { break };
+            let i = u32_to_usize(id.0);
+            tail = self.paths.get(i).ok_or(SchedulerError::UnknownNode(id))?.staged;
+            parents = if self.nodes.get(i).ok_or(SchedulerError::UnknownNode(id))?.remaining == 0 {
                 &[]
             } else {
-                &self.prerequisites[self.starts[i]..self.starts[i + 1]]
+                self.prerequisites.get(edge_range(&self.starts, id)?)
+                    .ok_or(SchedulerError::UnknownNode(id))?
             };
         }
         while let Some(id) = self.work.pop() {
-            let node = &mut self.nodes[id.0 as usize];
-            node.priority = core::mem::take(&mut self.paths[id.0 as usize].staged);
+            let node = self.nodes.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
+            node.priority = core::mem::take(
+                &mut self.paths.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?.staged,
+            );
             if node.state == State::Pending && node.remaining == 0 {
-                let index = node.heap_index as usize;
-                self.sift_up(index);
+                let index = u32_to_usize(node.heap_index);
+                self.sift_up(index).ok_or(SchedulerError::NodeLimit)?;
             }
         }
         Ok(())
@@ -404,7 +470,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
 
     /// Membership persists after completion. Unknown IDs are outside the closure.
     pub fn is_reachable(&self, node: NodeId) -> bool {
-        match self.nodes.get(node.0 as usize) {
+        match self.nodes.get(u32_to_usize(node.0)) {
             Some(entry) => entry.reachable,
             None => false,
         }
@@ -415,108 +481,116 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         self.dispatch.reachable_remaining
     }
 
-    fn promote(&mut self, id: NodeId) {
-        let node = &mut self.nodes[id.0 as usize];
+    fn promote(&mut self, id: NodeId) -> Result<(), SchedulerError> {
+        let node = self.nodes.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
         if node.reachable || node.state == State::Complete {
-            return;
+            return Ok(());
         }
         node.reachable = true;
         self.dispatch.reachable_remaining += 1;
         if node.remaining != 0 {
-            self.work.push(id);
+            let erased = Erased::new(self.alloc);
+            with alloc = erased.handle() { self.work.push(id); }
         } else if node.state == State::Pending {
-            let index = node.heap_index as usize;
-            self.sift_up(index);
+            let index = u32_to_usize(node.heap_index);
+            self.sift_up(index).ok_or(SchedulerError::NodeLimit)?;
         }
+        Ok(())
     }
 
     /// Return the number of newly reachable unfinished nodes. Mark on enqueue
     /// so shared prerequisites and parallel edges never duplicate work.
     pub fn promote_demand_root(&mut self, root: NodeId) -> Result<u32, SchedulerError> {
-        if root.0 as usize >= self.nodes.len() {
-            return Err(SchedulerError::UnknownNode(root));
-        }
         let before = self.dispatch.reachable_remaining;
-        self.promote(root);
-        self.promote_ancestors();
+        self.promote(root)?;
+        self.promote_ancestors()?;
         Ok(self.dispatch.reachable_remaining - before)
     }
 
-    fn promote_ancestors(&mut self) {
+    fn promote_ancestors(&mut self) -> Result<(), SchedulerError> {
         while let Some(id) = self.work.pop() {
-            let i = id.0 as usize;
-            for edge in self.starts[i]..self.starts[i + 1] {
-                let from = self.prerequisites[edge];
-                self.promote(from);
+            for edge in edge_range(&self.starts, id)? {
+                let &from = self.prerequisites.get(edge).ok_or(SchedulerError::UnknownNode(id))?;
+                self.promote(from)?;
             }
         }
+        Ok(())
     }
 
-    fn higher(&self, a: usize, b: usize) -> bool {
-        let left = self.dispatch.ready[a].0;
-        let right = self.dispatch.ready[b].0;
-        let x = &self.nodes[left as usize];
-        let y = &self.nodes[right as usize];
+    fn higher(&self, a: usize, b: usize) -> Option<bool> {
+        let left = self.dispatch.ready.get(a)?.0;
+        let right = self.dispatch.ready.get(b)?.0;
+        let x = self.nodes.get(u32_to_usize(left))?;
+        let y = self.nodes.get(u32_to_usize(right))?;
         if x.reachable != y.reachable {
-            return x.reachable;
+            return Some(x.reachable);
         }
-        x.priority > y.priority || (x.priority == y.priority && left < right)
+        Some(x.priority > y.priority || (x.priority == y.priority && left < right))
     }
 
-    fn swap_ready(&mut self, a: usize, b: usize) {
-        self.dispatch.ready.swap(a, b);
-        self.nodes[self.dispatch.ready[a].0 as usize].heap_index = a as u32;
-        self.nodes[self.dispatch.ready[b].0 as usize].heap_index = b as u32;
+    fn swap_ready(&mut self, a: usize, b: usize) -> Option<()> {
+        let ready = &mut self.dispatch.ready;
+        let left = *ready.get(a)?;
+        let right = *ready.get(b)?;
+        let (Ok(i), Ok(j)) = (u32::try_from(a), u32::try_from(b)) else { return None };
+        self.nodes.get_mut(u32_to_usize(right.0))?.heap_index = i;
+        self.nodes.get_mut(u32_to_usize(left.0))?.heap_index = j;
+        ready.swap(a, b);
+        Some(())
     }
 
-    fn sift_down(&mut self, mut parent: usize) {
+    fn sift_down(&mut self, mut parent: usize) -> Option<()> {
         while parent < self.dispatch.ready.len() / 2 {
             let mut child = 2 * parent + 1;
-            if child + 1 < self.dispatch.ready.len() && self.higher(child + 1, child) {
+            if child + 1 < self.dispatch.ready.len() && self.higher(child + 1, child)? {
                 child += 1;
             }
-            if !self.higher(child, parent) {
+            if !self.higher(child, parent)? {
                 break;
             }
-            self.swap_ready(parent, child);
+            self.swap_ready(parent, child)?;
             parent = child;
         }
+        Some(())
     }
 
-    fn wake(&mut self, id: NodeId) {
+    fn wake(&mut self, id: NodeId) -> Result<(), SchedulerError> {
         let child = self.dispatch.ready.len();
-        self.nodes[id.0 as usize].heap_index = child as u32;
-        self.dispatch.ready.push(id);
-        self.sift_up(child);
+        let node = self.nodes.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
+        node.heap_index = u32::try_from(child).map_err(|_| SchedulerError::NodeLimit)?;
+        let erased = Erased::new(self.alloc);
+        with alloc = erased.handle() { self.dispatch.ready.push(id); }
+        self.sift_up(child).ok_or(SchedulerError::NodeLimit)
     }
 
-    fn sift_up(&mut self, mut child: usize) {
+    fn sift_up(&mut self, mut child: usize) -> Option<()> {
         while child > 0 {
             let parent = (child - 1) / 2;
-            if !self.higher(child, parent) {
+            if !self.higher(child, parent)? {
                 break;
             }
-            self.swap_ready(child, parent);
+            self.swap_ready(child, parent)?;
             child = parent;
         }
+        Some(())
     }
 
     pub fn poll_ready(&mut self) -> Option<NodeId> {
         if self.dispatch.ready.is_empty() {
             return None;
         }
-        let id = self.dispatch.ready.swap_remove(0);
-        if !self.dispatch.ready.is_empty() {
-            self.nodes[self.dispatch.ready[0].0 as usize].heap_index = 0;
-            self.sift_down(0);
+        let id = self.dispatch.ready.remove_swap(0);
+        if let Some(&first) = self.dispatch.ready.first() {
+            self.nodes.get_mut(u32_to_usize(first.0))?.heap_index = 0;
+            self.sift_down(0)?;
         }
-        self.nodes[id.0 as usize].state = State::InFlight;
+        self.nodes.get_mut(u32_to_usize(id.0))?.state = State::InFlight;
         self.dispatch.in_flight += 1;
         Some(id)
     }
 
     pub fn complete(&mut self, node: NodeId) -> Result<WakeReport, SchedulerError> {
-        let i = node.0 as usize;
+        let i = u32_to_usize(node.0);
         let entry = self.nodes.get_mut(i).ok_or(SchedulerError::UnknownNode(node))?;
         if entry.state != State::InFlight {
             return Err(SchedulerError::NotInFlight(node));
@@ -528,24 +602,26 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         self.dispatch.in_flight -= 1;
         self.dispatch.completed += 1;
         let before = self.dispatch.ready.len();
-        let mut head = self.nodes[i].head;
+        let mut head = entry.head;
         while head != 0 {
-            let (to, next) = self.extra[head - 1];
-            self.release_edge(to);
+            let &(to, next) = self.extra.get(head - 1).ok_or(SchedulerError::UnknownNode(node))?;
+            self.release_edge(to)?;
             head = next;
         }
-        for edge in self.offsets[i]..self.offsets[i + 1] {
-            self.release_edge(self.targets[edge]);
+        for edge in edge_range(&self.offsets, node)? {
+            let &to = self.targets.get(edge).ok_or(SchedulerError::UnknownNode(node))?;
+            self.release_edge(to)?;
         }
         Ok(WakeReport { newly_ready: self.dispatch.ready.len() - before })
     }
 
-    fn release_edge(&mut self, to: NodeId) {
-        let child = &mut self.nodes[to.0 as usize];
-        child.remaining -= 1;
+    fn release_edge(&mut self, to: NodeId) -> Result<(), SchedulerError> {
+        let child = self.nodes.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
+        child.remaining = child.remaining.checked_sub(1).ok_or(SchedulerError::UnknownNode(to))?;
         if child.remaining == 0 {
-            self.wake(to);
+            self.wake(to)?;
         }
+        Ok(())
     }
 
     pub fn is_finished(&self) -> bool {
@@ -594,36 +670,46 @@ pub struct ItemChunk {
 }
 
 /// Pack consecutive source-ordered items up to both limits. An overweight item
-/// occupies a chunk alone. Byte ends are exclusive, and all spans must fit u32.
+/// occupies a chunk alone. Byte ends are exclusive. A zero item limit or a count
+/// or span outside u32 returns an empty plan, never a partial partition.
 pub fn split_top_level_chunks<A: Allocator + Copy>(
     items: &[ChunkItem],
     target_weight: u64,
     max_items_per_chunk: u32,
     alloc: A,
 ) -> Vec<ItemChunk, A> {
-    assert!(max_items_per_chunk != 0, "chunk item limit must be positive");
-    assert!(u32::try_from(items.len()).is_ok(), "chunk input exceeds u32 item space");
     let mut chunks = Vec::new_in(alloc);
-    let mut first = 0;
-    while first < items.len() {
-        let mut end = first + 1;
-        let mut weight = items[first].weight;
-        while end < items.len() && end - first < max_items_per_chunk as usize {
-            if weight > target_weight || items[end].weight > target_weight - weight {
+    if max_items_per_chunk == 0 || u32::try_from(items.len()).is_err() {
+        return chunks;
+    }
+    // Source order constrains starts, not ends. An enclosing item may
+    // extend beyond every later item in its chunk.
+    let end_of = |item: &ChunkItem| item.byte_start.checked_add(item.byte_len);
+    let mut first_item_idx = 0;
+    let mut remaining = items;
+    while let Some((first, rest)) = remaining.split_first() {
+        remaining = rest;
+        let Some(mut byte_end) = end_of(first) else { return Vec::new_in(alloc) };
+        let mut item_count = 1;
+        let mut weight = first.weight;
+        while let Some((next, rest)) = remaining.split_first() {
+            if item_count == max_items_per_chunk || weight > target_weight || next.weight > target_weight - weight {
                 break;
             }
-            weight += items[end].weight;
-            end += 1;
+            weight += next.weight;
+            let Some(end) = end_of(next) else { return Vec::new_in(alloc) };
+            byte_end = byte_end.max(end);
+            item_count += 1;
+            remaining = rest;
         }
-        let last = items[end - 1];
         chunks.push(ItemChunk {
-            first_item_idx: first as u32,
-            item_count: (end - first) as u32,
-            byte_start: items[first].byte_start,
-            byte_end: last.byte_start.checked_add(last.byte_len).expect("chunk exceeds u32 span"),
+            first_item_idx,
+            item_count,
+            byte_start: first.byte_start,
+            byte_end,
             total_weight: weight,
         });
-        first = end;
+        first_item_idx += item_count;
     }
     chunks
 }

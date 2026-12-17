@@ -1,20 +1,9 @@
 //! Bytes-level tests of the Thrift encoder and the level encoding against vectors computed by
 //! hand from the specs, and round trips of the writer through the reader and the merge.
 
-// The tests' own scratch is Rust's `alloc` (the crate's `#[cfg(test)] extern crate alloc;`):
-// no Rust `std` path in the tests' library code (bstd's test surface is not built: S5b).
-use alloc::{
-    borrow::ToOwned,
-    format,
-    string::{String, ToString},
-    vec,
-};
-
-use blaze_columns::{Batch, Column, Field, Scalar, Texts, Type};
-use blaze_own::{Vec, testing::TestHeap};
-
-use blaze_columns::Values;
+use blaze_columns::{Batch, Column, Field, Scalar, Texts, Type, Values};
 use blaze_int::Int;
+use blaze_own::{CollectIn, DropWith, Erased, LinearGuard, String, Vec, cap, format_in, testing::TestHeap, vec_in};
 
 use crate::{
     Compression, Concat, Encoding, File, Input, Options, ParquetError, delta, levels, lz4,
@@ -22,12 +11,155 @@ use crate::{
     write,
 };
 
-fn bytes(f: impl FnOnce(&mut Struct<'_, TestHeap>)) -> alloc::vec::Vec<u8> {
+fn bytes(f: impl FnOnce(&mut Struct<'_, Vec<u8, TestHeap>>)) -> Vec<u8, TestHeap> {
     let mut out = Vec::new_in(TestHeap);
     let mut s = Struct::new(&mut out);
     f(&mut s);
-    s.end();
-    out.as_slice().to_vec()
+    s.end().unwrap();
+    out
+}
+
+#[test]
+fn compact_sizes_and_skipped_values_are_checked() {
+    use crate::thrift::{I16, I32, LIST, MAP};
+    let mut out = Vec::<u8, _>::new_in(TestHeap);
+    let mut writer = Struct::new(&mut out);
+    let mut visits = 0;
+    writer.repeated(1, usize::MAX, |_| visits += 1);
+    assert!(matches!(writer.end(), Err(ParquetError::TooLarge { .. })));
+    assert_eq!(visits, 0);
+    let oversized = [0x80, 0x80, 0x80, 0x80, 8];
+    assert!(matches!(In::new(&oversized).binary(), Err(ParquetError::Thrift { .. })));
+    assert!(In::new(&[0x80, 0x80, 4]).skip(I16).is_err());
+    assert!(In::new(&[0x11, 0]).skip(LIST).is_err());
+    assert!(In::new(&[1, 0x33, 0]).skip(MAP).is_err());
+    assert!(In::new(&[0x03]).list(I32, "wrong type", |_| Ok(())).is_err());
+    assert!(In::new(&[1, 0xff]).string().is_err());
+    let encoded = bytes(|s| {
+        s.bool(i16::MIN, true);
+        s.bool(i16::MAX, false);
+    });
+    let mut input = In::new(&encoded);
+    let mut last = 0;
+    assert_eq!(input.field(&mut last).unwrap(), Some((i16::MIN, crate::thrift::TRUE)));
+    assert_eq!(input.field(&mut last).unwrap(), Some((i16::MAX, crate::thrift::FALSE)));
+}
+
+#[test]
+fn page_headers_require_the_correct_nonnegative_fields() {
+    use crate::meta::{page, read_page_header};
+    assert!(read_page_header(&[0], "x").is_err());
+    for (kind, count, size) in [
+        (page::DATA_PAGE, 1, 1),
+        (page::DICTIONARY_PAGE, -1, 1),
+        (page::DICTIONARY_PAGE, 1, -1),
+    ] {
+        let header = bytes(|s| {
+            s.i32(1, kind);
+            s.i32(2, size);
+            s.i32(3, 1);
+            s.strukt(7, |d| {
+                d.i32(1, count);
+                d.i32(2, 0);
+            });
+        });
+        assert!(read_page_header(&header, "x").is_err());
+    }
+    for (nulls, length) in [(0, 0), (2, 0), (0, -1)] {
+        let header = bytes(|s| {
+            s.i32(1, page::DATA_PAGE_V2);
+            s.i32(2, 1);
+            s.i32(3, 1);
+            s.strukt(8, |d| {
+                d.i32(1, 1);
+                d.i32(2, nulls);
+                d.i32(3, 1);
+                d.i32(4, 0);
+                d.i32(5, length);
+                d.i32(6, 0);
+            });
+        });
+        assert_eq!(read_page_header(&header, "x").is_ok(), nulls == 0 && length == 0);
+    }
+}
+
+#[test]
+fn page_crc32_covers_only_the_stored_body() {
+    use crate::meta::{page, read_page_header};
+    let mut data = bytes(|s| {
+        s.i32(1, page::DICTIONARY_PAGE);
+        s.i32(2, 32);
+        s.i32(3, 9);
+        s.i32(4, i32::from_ne_bytes(0xcbf4_3926u32.to_ne_bytes()));
+        s.strukt(7, |d| {
+            d.i32(1, 8);
+            d.i32(2, 0);
+        });
+    });
+    let at = data.len();
+    data.extend_from_slice(b"123456789next");
+    assert_eq!(read_page_header(&data, "x").unwrap().1, at);
+    assert!(matches!(read_page_header(&data[..at + 8], "x"), Err(ParquetError::Truncated { .. })));
+    data[at] ^= 1;
+    assert!(matches!(read_page_header(&data, "x"), Err(ParquetError::Corrupt { what: "page CRC32 mismatch", .. })));
+}
+
+#[test]
+fn footer_sizes_offsets_and_row_totals_are_checked() {
+    for (children, offset, size, rows) in [
+        (0, 0, 0, 0), (-1, 0, 0, 0), (0, -1, 0, 0), (0, 0, -1, 0), (0, 0, 0, 1), (0, 0, 0, i64::MAX),
+    ] {
+        let footer = bytes(|s| {
+            s.i32(1, 1);
+            s.repeated(2, 1, |root| {
+                root.binary(4, b"root");
+                root.i32(5, children);
+            });
+            s.i64(3, 0);
+            s.repeated(4, 2, |group| {
+                group.repeated(1, 0, |_| {});
+                group.i64(2, size);
+                group.i64(3, rows);
+                group.i64(5, offset);
+            });
+        });
+        let parsed = crate::meta::read_file_meta(&footer, TestHeap);
+        assert_eq!(parsed.is_ok(), children == 0 && offset == 0 && size == 0 && rows == 0);
+    }
+}
+
+#[test]
+fn negative_column_offsets_and_sizes_are_refused() {
+    for (chunk, size, index, dict) in [
+        (0, 0, 0, 0), (-1, 0, 0, 0), (0, -1, 0, 0), (0, 0, -1, 0), (0, 0, 0, -1),
+    ] {
+        let footer = bytes(|s| {
+            s.i32(1, 1);
+            s.repeated(2, 1, |root| root.binary(4, b"root"));
+            s.i64(3, 0);
+            s.repeated(4, 1, |group| {
+                group.repeated(1, 1, |column| {
+                    column.i64(2, chunk);
+                    column.strukt(3, |meta| {
+                        meta.i32(1, 0);
+                        meta.i32s(2, [0].into_iter());
+                        meta.binaries(3, [b"x".as_slice()].into_iter());
+                        meta.i32(4, 0);
+                        meta.i64(5, 0);
+                        meta.i64(6, size);
+                        meta.i64(7, 0);
+                        meta.i64(9, 4);
+                        meta.i64(10, index);
+                        meta.i64(11, dict);
+                    });
+                });
+                group.i64(2, 0);
+                group.i64(3, 0);
+            });
+        });
+        let parsed = crate::meta::read_file_meta(&footer, TestHeap);
+        assert_eq!(parsed.is_ok(), chunk == 0 && size == 0 && index == 0 && dict == 0);
+    }
 }
 
 #[test]
@@ -66,7 +198,7 @@ fn lists_short_and_long() {
     // Three i32s: list header 0011_0101.
     assert_eq!(bytes(|s| s.i32s(1, [1, 2, 3].into_iter())), [0x19, 0x35, 0x02, 0x04, 0x06, 0x00]);
     // Fifteen: the size no longer fits the nibble, so 1111_0101 and a varint 15.
-    let mut want = vec![0x19, 0xF5, 0x0F];
+    let mut want = vec_in![TestHeap; 0x19, 0xF5, 0x0F];
     want.extend([0; 15]);
     want.push(0x00);
     assert_eq!(bytes(|s| s.i32s(1, [0; 15].into_iter())), want);
@@ -123,20 +255,21 @@ fn a_truncated_or_deep_footer_is_refused() {
     assert!(matches!(err, ParquetError::Thrift { .. }), "{err:?}");
 }
 
-fn encode(values: &[u8], width: u8) -> alloc::vec::Vec<u8> {
+fn encode(values: &[u8], width: u8) -> Vec<u8, TestHeap> {
     let mut out = Vec::new_in(TestHeap);
     levels::encode(&mut out, values.len(), width, |i| u32::from(values[i])).unwrap();
-    out.as_slice().to_vec()
+    out
 }
 
-fn decode(bytes: &[u8], width: u8, count: usize) -> alloc::vec::Vec<u8> {
-    let mut out = vec![];
+fn decode(bytes: &[u8], width: u8, count: usize) -> Vec<u8, TestHeap> {
+    let mut out = Vec::new_in(TestHeap);
     levels::decode(bytes, width, count, |it| out.push(u8::try_from(it).unwrap())).unwrap();
     out
 }
 
 #[test]
 fn widths() {
+    assert_eq!(levels::groups_of_eight(usize::MAX), usize::MAX / 8 + 1);
     assert_eq!([0, 1, 2, 3, 4, 7, 8].map(levels::bit_width), [0, 1, 2, 2, 3, 3, 4]);
 }
 
@@ -163,7 +296,7 @@ fn short_runs_are_bit_packed() {
 fn a_run_fills_the_packed_group_before_it_repeats() {
     // 2,2,2 then twenty 0s at width 2: the first five 0s fill the packed group
     // (2 | 2 << 2 | 2 << 4 = 0x2A, then 0x00), the other fifteen are one run (30, value 0).
-    let mut values = vec![2, 2, 2];
+    let mut values = vec_in![TestHeap; 2, 2, 2];
     values.extend([0; 20]);
     let got = encode(&values, 2);
     assert_eq!(got, [0x03, 0x2A, 0x00, 0x1E, 0x00]);
@@ -176,8 +309,8 @@ fn levels_that_end_early_are_refused() {
     assert!(levels::decode(&[0x05, 0xFE], 1, 12, |_| {}).is_err());
 }
 
-fn fields() -> alloc::vec::Vec<Field<TestHeap>> {
-    vec![
+fn fields() -> [Field<TestHeap>; 11] {
+    [
         Field::new("flag", Type::One(Scalar::Bool), false),
         Field::new("small", Type::One(Scalar::I32), true),
         Field::new("t_ns", Type::One(Scalar::I64), false),
@@ -242,6 +375,31 @@ fn three(dict: bool) -> Batch<TestHeap> {
 }
 
 #[test]
+fn streaming_output_and_named_projection_match_the_whole_file() {
+    let options = Options { row_group_rows: 2, ..Options::DEFAULT };
+    let expected = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    let mut writer = crate::Writer::new(&fields(), options, TestHeap).unwrap();
+    writer.write(&three(true)).unwrap();
+    let bytes = writer.finish(&[]).unwrap();
+    assert_eq!(bytes.as_slice(), expected.as_slice());
+    let file = File::open(bytes.as_slice(), TestHeap).unwrap();
+    let storage = Erased::new(TestHeap);
+    let projection = with alloc = storage.handle() { file.read_named(&["build_id"]).unwrap() };
+    let projection = LinearGuard::new(projection, |v| v.drop_with(storage.handle()));
+    assert_eq!(projection.len(), 2);
+    assert!(projection.iter().all(|batch| batch.columns().len() == 1));
+
+    let inputs = [Input::open(bytes.as_slice(), &TestHeap).unwrap()];
+    let mut merge = Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap();
+    let mut pieces = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(storage.handle()));
+    while let Some(piece) = merge.next().unwrap() {
+        with alloc = storage.handle() { pieces.extend_from_slice(piece); }
+    }
+    let merged = Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().unwrap();
+    assert_eq!(pieces.as_slice(), merged.as_slice());
+}
+
+#[test]
 fn a_file_reads_back_as_it_was_written() {
     let options = Options { row_group_rows: 2, page_rows: 1, ..Options::DEFAULT };
     let file = write(&fields(), &[three(true)], &[("blaze.schema", "5")], options, TestHeap).unwrap();
@@ -278,6 +436,363 @@ fn a_file_reads_back_as_it_was_written() {
 }
 
 #[test]
+fn absent_row_groups_and_columns_are_checked() {
+    let data = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
+    let file = File::open(&data, TestHeap).unwrap();
+    assert_eq!(file.group_rows(usize::MAX), 0);
+    assert_eq!(file.int_stats(usize::MAX, 1), None);
+    assert_eq!(file.int_stats(0, usize::MAX), None);
+    assert!(file.read_group(usize::MAX, &[0]).is_err());
+    assert!(file.read_group(0, &[usize::MAX]).is_err());
+}
+
+#[test]
+fn external_chunk_offsets_are_never_read_or_copied_locally() {
+    let data = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
+    let (mut footer, end) = crate::read::footer(&data, TestHeap).unwrap();
+    // Leave the local pages and offsets intact so only the path distinguishes the cases.
+    for path in ["", "other.parquet"] {
+        footer.row_groups[0].columns[0].file_path = Some(String::from_str_in(path, TestHeap));
+        let mut file = Vec::from_slice_in(&data[..end], TestHeap);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
+        let size = u32::try_from(file.len() - end).unwrap();
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(&crate::MAGIC);
+
+        let read = File::open(&file, TestHeap).unwrap().read_group(0, &[0]);
+        let inputs = [Input::open(file.as_slice(), &TestHeap).unwrap()];
+        let merged = Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap().all();
+        if path.is_empty() {
+            assert!(read.is_ok());
+            assert!(merged.is_ok());
+        } else {
+            assert!(matches!(read, Err(ParquetError::Unsupported { .. })));
+            assert!(matches!(merged.err().unwrap().error, ParquetError::Corrupt { .. }));
+        }
+    }
+}
+
+#[test]
+fn huge_row_counts_do_not_reserve_the_claimed_capacity() {
+    let data = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
+    let (mut footer, end) = crate::read::footer(&data, TestHeap).unwrap();
+    footer.num_rows = i64::MAX;
+    footer.row_groups[0].num_rows = i64::MAX;
+    footer.row_groups[0].columns[0].meta.as_mut().unwrap().num_values = i64::MAX;
+    let mut bad = Vec::from_slice_in(&data[..end], TestHeap);
+    crate::meta::write_file_meta(&mut bad, &footer).unwrap();
+    let size = u32::try_from(bad.len() - end).unwrap();
+    bad.extend_from_slice(&size.to_le_bytes());
+    bad.extend_from_slice(&crate::MAGIC);
+    assert!(File::open(&bad, TestHeap).unwrap().read_group(0, &[0]).is_err());
+}
+
+#[test]
+fn dictionary_indices_must_name_entries() {
+    let options = Options { encoding: Encoding::Dictionary, compression: Compression::None, ..Options::DEFAULT };
+    let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    let file = File::open(&data, TestHeap).unwrap();
+    let at = usize::try_from(file.meta().row_groups[0].columns[2].meta.as_ref().unwrap().data_page_offset).unwrap();
+    let (_, len, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
+    let mut bad = Vec::from_slice_in(data.as_slice(), TestHeap);
+    // Three distinct timestamps, width two, one packed group. Index three is absent.
+    assert_eq!(&bad[at + len..at + len + 2], &[2, 3]);
+    bad[at + len + 2] |= 3;
+    assert!(File::open(&bad, TestHeap).unwrap().read_group(0, &[2]).is_err());
+}
+
+#[test]
+fn page_totals_and_index_offsets_must_match_real_page_boundaries() {
+    let options = Options { encoding: Encoding::Dictionary, compression: Compression::None, ..Options::DEFAULT };
+    let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    for (delta, wrong_index) in [(-1, false), (1, false), (0, true)] {
+        let (mut footer, end) = crate::read::footer(&data, TestHeap).unwrap();
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size += delta;
+        let chunk = group.columns.get_mut(2).unwrap().meta.as_mut().unwrap();
+        chunk.total_uncompressed_size += delta;
+        if wrong_index {
+            chunk.index_page_offset = Some(chunk.data_page_offset + 1);
+        }
+        let mut file = Vec::from_slice_in(data.get(..end).unwrap(), TestHeap);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
+        let size = u32::try_from(file.len() - end).unwrap();
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(&crate::MAGIC);
+        let read = File::open(&file, TestHeap).unwrap();
+        assert!(matches!(read.read_group(0, &[2]), Err(ParquetError::Corrupt { .. })));
+    }
+}
+
+#[test]
+fn dictionary_size_is_validated_before_decompression() {
+    let options = Options { encoding: Encoding::Dictionary, compression: Compression::Lz4, ..Options::DEFAULT };
+    let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    let file = File::open(&data, TestHeap).unwrap();
+    let group = file.meta().row_groups.first().unwrap();
+    let chunk = group.columns.get(2).unwrap().meta.as_ref().unwrap();
+    let at = usize::try_from(chunk.dictionary_page_offset.unwrap()).unwrap();
+    let (mut page, len, _) = crate::meta::read_page_header(data.get(at..).unwrap(), "x").unwrap();
+    page.dictionary.as_mut().unwrap().0 += 1;
+    let mut bad = Vec::from_slice_in(data.get(..at).unwrap(), TestHeap);
+    crate::meta::write_page_header(&mut bad, &page).unwrap();
+    assert_eq!(bad.len(), at + len);
+    bad.extend_from_slice(data.get(at + len..).unwrap());
+    let read = File::open(&bad, TestHeap).unwrap();
+    assert!(matches!(read.read_group(0, &[2]), Err(ParquetError::Corrupt {
+        what: "plain value count disagrees with page size", ..
+    })));
+}
+
+#[test]
+fn only_index_pages_may_follow_the_last_chunk_value() {
+    use crate::meta::{encoding, page};
+    let options = Options { encoding: Encoding::Plain, compression: Compression::None, ..Options::DEFAULT };
+    let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    // Each zero-length page carries the required i32 fields of its Thrift subheader.
+    for (kind, subheader, values) in [
+        (page::INDEX_PAGE, 6, &[][..]),
+        (page::DATA_PAGE, 5, &[0, encoding::PLAIN, encoding::RLE, encoding::RLE][..]),
+        (page::DATA_PAGE_V2, 8, &[0, 0, 0, encoding::PLAIN, 0, 0][..]),
+        (page::DICTIONARY_PAGE, 7, &[0, encoding::PLAIN][..]),
+    ] {
+        let extra = bytes(|s| {
+            s.i32(1, kind);
+            s.i32(2, 0);
+            s.i32(3, 0);
+            s.strukt(subheader, |d| {
+                for (id, &value) in values.iter().enumerate() {
+                    d.i32(i16::try_from(id + 1).unwrap(), value);
+                }
+            });
+        });
+        let (mut footer, end) = crate::read::footer(&data, TestHeap).unwrap();
+        let column = footer.row_groups[0].columns.len() - 1;
+        let chunk = footer.row_groups[0].columns[column].meta.as_mut().unwrap();
+        chunk.total_compressed_size += i64::try_from(extra.len()).unwrap();
+        chunk.total_uncompressed_size += i64::try_from(extra.len()).unwrap();
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size += i64::try_from(extra.len()).unwrap();
+        *group.total_compressed_size.as_mut().unwrap() += i64::try_from(extra.len()).unwrap();
+        let mut file = Vec::from_slice_in(&data[..end], TestHeap);
+        file.extend_from_slice(&extra);
+        let start = file.len();
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
+        let size = u32::try_from(file.len() - start).unwrap();
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(&crate::MAGIC);
+        let result = File::open(&file, TestHeap).unwrap().read_group(0, &[column]);
+        if kind == page::INDEX_PAGE {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(ParquetError::Corrupt { .. })));
+        }
+    }
+}
+
+#[test]
+fn v2_levels_only_page_checks_rows_nulls_and_sizes() {
+    use crate::meta::{codec, encoding, page};
+    let field = Field::new("x", Type::One(Scalar::I32), true);
+    let column = Column::options([None::<i32>], TestHeap);
+    let batch = Batch::try_new(Vec::from_iter_in([field], TestHeap), Vec::from_iter_in([column], TestHeap)).unwrap();
+    let options = Options { encoding: Encoding::Plain, compression: Compression::None, ..Options::DEFAULT };
+    let data = write(batch.fields(), core::slice::from_ref(&batch), &[], options, TestHeap).unwrap();
+    for (rows, nulls, size) in [(1, 1, 2), (0, 1, 2), (1, 0, 2), (1, 1, 1), (1, 1, 3)] {
+        let (mut footer, _) = crate::read::footer(&data, TestHeap).unwrap();
+        let chunk = footer.row_groups[0].columns[0].meta.as_mut().unwrap();
+        chunk.codec = codec::ZSTD;
+        let at = usize::try_from(chunk.data_page_offset).unwrap();
+        let header = bytes(|s| {
+            s.i32(1, page::DATA_PAGE_V2);
+            s.i32(2, size);
+            s.i32(3, 2);
+            s.strukt(8, |d| {
+                d.i32(1, 1);
+                d.i32(2, nulls);
+                d.i32(3, rows);
+                d.i32(4, encoding::PLAIN);
+                d.i32(5, 2);
+                d.i32(6, 0);
+            });
+        });
+        let mut file = Vec::from_slice_in(&data[..at], TestHeap);
+        file.extend_from_slice(&header);
+        file.extend_from_slice(&[2, 0]);
+        let end = file.len();
+        chunk.total_compressed_size = i64::try_from(end - at).unwrap();
+        chunk.total_uncompressed_size = i64::try_from(header.len()).unwrap() + i64::from(size);
+        let (raw, stored) = (chunk.total_uncompressed_size, chunk.total_compressed_size);
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size = raw;
+        group.total_compressed_size = Some(stored);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
+        let footer_len = u32::try_from(file.len() - end).unwrap();
+        file.extend_from_slice(&footer_len.to_le_bytes());
+        file.extend_from_slice(&crate::MAGIC);
+        let result = File::open(&file, TestHeap).unwrap().read_group(0, &[0]);
+        assert_eq!(result.is_ok(), (rows, nulls, size) == (1, 1, 2));
+    }
+}
+
+#[test]
+fn decoded_chunk_accounts_for_previous_pages_offsets_and_expanded_text() {
+    use crate::{compress::MOST_PAGE, read::{decoded_room, text_room}};
+    let rows = MOST_PAGE / 9;
+    assert_eq!(decoded_room("v", Scalar::I64, rows, rows, false), Ok(MOST_PAGE % 9));
+    assert!(decoded_room("v", Scalar::I64, rows + 1, rows + 1, false).is_err());
+    assert!(decoded_room("v", Scalar::I64, usize::MAX, 0, false).is_err());
+    let room = decoded_room("v", Scalar::Text, 3, 2, true).unwrap();
+    assert_eq!(room, MOST_PAGE - 16 - 2 - 12);
+    let left = text_room(room, room - 2, "v").unwrap();
+    assert_eq!(text_room(left, 2, "v"), Ok(0));
+    assert!(matches!(text_room(left, 3, "v"), Err(ParquetError::TooLarge { .. })));
+}
+
+#[test]
+fn tiny_runs_cannot_expand_into_oversized_levels_indices_or_values() {
+    let count = 16_777_217i32;
+    for (nullable, boolean) in [(true, false), (false, false), (false, true)] {
+        let scalar = if boolean { Scalar::Bool } else { Scalar::I32 };
+        let field = Field::new("x", Type::One(scalar), nullable);
+        let column = match (nullable, boolean) {
+            (true, _) => Column::options([None, Some(1i32)], TestHeap),
+            (false, true) => Column::values([true, false], TestHeap),
+            (false, false) => Column::values([1i32, 2], TestHeap),
+        };
+        let batch = Batch::try_new(Vec::from_iter_in([field], TestHeap), Vec::from_iter_in([column], TestHeap)).unwrap();
+        let encoding = if nullable { Encoding::Plain } else { Encoding::Dictionary };
+        let options = Options { encoding, compression: Compression::None, ..Options::DEFAULT };
+        let data = write(batch.fields(), core::slice::from_ref(&batch), &[], options, TestHeap).unwrap();
+        let (mut footer, _) = crate::read::footer(&data, TestHeap).unwrap();
+        footer.num_rows = i64::from(count);
+        footer.row_groups[0].num_rows = i64::from(count);
+        let chunk = footer.row_groups[0].columns[0].meta.as_mut().unwrap();
+        chunk.num_values = i64::from(count);
+        let at = usize::try_from(chunk.data_page_offset).unwrap();
+        let (mut page, _, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
+        page.data.as_mut().unwrap().num_values = count;
+        // Null levels or required false booleans (length prefix), or index zero (width prefix).
+        let body = if nullable || boolean {
+            &[5u8, 0, 0, 0, 0x82, 0x80, 0x80, 0x10, 0][..]
+        } else {
+            &[1u8, 0x82, 0x80, 0x80, 0x10, 0][..]
+        };
+        page.compressed_page_size = i32::try_from(body.len()).unwrap();
+        page.uncompressed_page_size = page.compressed_page_size;
+        let mut file = Vec::from_slice_in(&data[..at], TestHeap);
+        crate::meta::write_page_header(&mut file, &page).unwrap();
+        file.extend_from_slice(body);
+        let end = file.len();
+        chunk.total_compressed_size = i64::try_from(end).unwrap() - chunk.start();
+        chunk.total_uncompressed_size = chunk.total_compressed_size;
+        let stored = chunk.total_compressed_size;
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size = stored;
+        group.total_compressed_size = Some(stored);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
+        let size = u32::try_from(file.len() - end).unwrap();
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(&crate::MAGIC);
+        let result = File::open(&file, TestHeap).unwrap().read_group(0, &[0]);
+        assert!(matches!(result, Err(ParquetError::TooLarge { .. })));
+    }
+}
+
+#[test]
+fn hybrid_and_delta_sections_reject_trailing_runs() {
+    for (encoding, column, section_length) in [
+        (Encoding::Dictionary, 0usize, true), // RLE booleans
+        (Encoding::Plain, 0, false),          // packed booleans
+        (Encoding::Plain, 7, false),          // plain text
+        (Encoding::Plain, 1, true),          // definition levels
+        (Encoding::Dictionary, 2, false),
+        (Encoding::Delta, 2, false),
+        (Encoding::Delta, 7, false),
+        (Encoding::DeltaLength, 7, false),
+    ] {
+        let options = Options { encoding, compression: Compression::None, ..Options::DEFAULT };
+        let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+        let (mut footer, end) = crate::read::footer(&data, TestHeap).unwrap();
+        let chunk = footer.row_groups[0].columns[column].meta.as_mut().unwrap();
+        let at = usize::try_from(chunk.data_page_offset).unwrap();
+        let (mut page, len, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
+        let mut bad = Vec::from_slice_in(&data[..at], TestHeap);
+        page.compressed_page_size += 2;
+        page.uncompressed_page_size += 2;
+        crate::meta::write_page_header(&mut bad, &page).unwrap();
+        assert_eq!(bad.len(), at + len);
+        let body = at + len;
+        let insert = if section_length {
+            let size = u32::from_le_bytes(data[body..body + 4].try_into().unwrap());
+            bad.extend_from_slice(&(size + 2).to_le_bytes());
+            let insert = body + 4 + usize::try_from(size).unwrap();
+            bad.extend_from_slice(&data[body + 4..insert]);
+            insert
+        } else {
+            let insert = body + usize::try_from(page.compressed_page_size).unwrap() - 2;
+            bad.extend_from_slice(&data[body..insert]);
+            insert
+        };
+        bad.extend_from_slice(&[2, 0]);
+        bad.extend_from_slice(&data[insert..end]);
+        chunk.total_compressed_size += 2;
+        chunk.total_uncompressed_size += 2;
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size += 2;
+        *group.total_compressed_size.as_mut().unwrap() += 2;
+        for later in footer.row_groups[0].columns.iter_mut().skip(column + 1) {
+            let meta = later.meta.as_mut().unwrap();
+            meta.data_page_offset += 2;
+            if let Some(offset) = &mut meta.dictionary_page_offset {
+                *offset += 2;
+            }
+        }
+        let footer_start = bad.len();
+        crate::meta::write_file_meta(&mut bad, &footer).unwrap();
+        let size = u32::try_from(bad.len() - footer_start).unwrap();
+        bad.extend_from_slice(&size.to_le_bytes());
+        bad.extend_from_slice(&crate::MAGIC);
+        let result = File::open(&bad, TestHeap).unwrap().read_group(0, &[column]);
+        assert!(matches!(result, Err(ParquetError::Corrupt { what, .. }) if what.starts_with("trailing bytes")));
+    }
+}
+
+#[test]
+fn page_counts_sizes_and_list_continuations_are_checked() {
+    let options = Options { encoding: Encoding::Plain, compression: Compression::None, ..Options::DEFAULT };
+    let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    let file = File::open(&data, TestHeap).unwrap();
+    let start = |column: usize| {
+        usize::try_from(file.meta().row_groups[0].columns[column].meta.as_ref().unwrap().data_page_offset).unwrap()
+    };
+    // The first page has three BOOLEAN values in one byte. Both changes retain
+    // the one-byte zigzag representation of the altered header field.
+    let at = start(0);
+    let (header, len, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
+    for change_count in [false, true] {
+        let mut changed = header;
+        if change_count {
+            changed.data.as_mut().unwrap().num_values += 1;
+        } else {
+            changed.uncompressed_page_size += 1;
+        }
+        let mut page = Vec::new_in(TestHeap);
+        crate::meta::write_page_header(&mut page, &changed).unwrap();
+        assert_eq!(page.len(), len);
+        let mut bad = Vec::from_slice_in(data.as_slice(), TestHeap);
+        bad[at..at + len].copy_from_slice(&page);
+        assert!(File::open(&bad, TestHeap).unwrap().read_group(0, &[0]).is_err());
+    }
+    // First repetition level of the list, after the length and packed-run header.
+    let at = start(9);
+    let (_, len, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
+    let mut bad = Vec::from_slice_in(data.as_slice(), TestHeap);
+    bad[at + len + 5] |= 1;
+    assert!(File::open(&bad, TestHeap).unwrap().read_group(0, &[9]).is_err());
+}
+
+#[test]
 fn the_same_batches_write_the_same_bytes() {
     let a = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
     let b = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
@@ -289,8 +804,7 @@ fn an_empty_file_has_its_schema_and_no_row_group() {
     let file = write(&fields(), &[], &[], Options::DEFAULT, TestHeap).unwrap();
     let read = File::open(&file, TestHeap).unwrap();
     assert_eq!((read.num_rows(), read.row_groups()), (0, 0));
-    let names: alloc::vec::Vec<_> = read.fields().iter().map(|it| it.name().to_owned()).collect();
-    assert_eq!(names, fields().iter().map(|it| it.name().to_owned()).collect::<alloc::vec::Vec<_>>());
+    assert!(read.fields().iter().map(|it| it.name()).eq(fields().iter().map(|it| it.name())));
     assert_eq!(read.fields()[9].ty, Type::List(Scalar::Text));
 }
 
@@ -299,35 +813,27 @@ fn a_merge_holds_every_input_row_and_counts_them() {
     let options = Options { row_group_rows: 2, ..Options::DEFAULT };
     let a = write(&fields(), &[three(true)], &[("blaze.schema", "5"), ("rows", "9")], options, TestHeap).unwrap();
     let b = write(&fields(), &[three(true)], &[("blaze.schema", "5")], options, TestHeap).unwrap();
-    let inputs = Vec::from_iter_in(
-        [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
-        TestHeap,
-    );
-    let merged = Concat::new(inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().unwrap();
+    let inputs = [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()];
+    let merged = Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().unwrap();
     let read = File::open(&merged, TestHeap).unwrap();
     assert_eq!((read.num_rows(), read.row_groups()), (6, 4));
     assert_eq!(read.value("rows"), Some("6"));
     assert_eq!(read.value("blaze.schema"), Some("5"));
     let all = read.read_all().unwrap();
-    let names: alloc::vec::Vec<_> =
-        all.iter().flat_map(|batch| (0..batch.num_rows()).map(|i| batch.column(7).text(i).map(str::to_owned))).collect();
-    let one = [Some("x".to_owned()), None, Some(String::new())];
-    assert_eq!(names, [one.clone(), one].concat());
+    let names = all.iter().flat_map(|batch| (0..batch.num_rows()).map(move |i| batch.column(7).text(i)));
+    assert!(names.eq([Some("x"), None, Some(""), Some("x"), None, Some("")]));
 }
 
 #[test]
 fn a_merge_recompresses_chunks_of_another_codec() {
-    let want = [rows(&[many(3000)]), rows(&[many(3000)])].concat();
+    let want = rows(&[many(3000), many(3000)]);
     for from in CODECS {
         for to in CODECS {
             let options = Options { row_group_rows: 1000, page_rows: 300, compression: from, ..Options::DEFAULT };
             let a = write(&fields(), &[many(3000)], &[], options, TestHeap).unwrap();
             let b = write(&fields(), &[many(3000)], &[], Options { compression: to, ..options }, TestHeap).unwrap();
-            let inputs = Vec::from_iter_in(
-                [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
-                TestHeap,
-            );
-            let merged = Concat::new(inputs, "rows", 1 << 16, to, TestHeap).unwrap().all().unwrap();
+            let inputs = [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()];
+            let merged = Concat::new(&inputs, "rows", 1 << 16, to, TestHeap).unwrap().all().unwrap();
             let read = File::open(&merged, TestHeap).unwrap();
             for group in read.meta().row_groups.iter() {
                 let sum: i64 = group.columns.iter().map(|it| it.meta.as_ref().unwrap().total_compressed_size).sum();
@@ -344,12 +850,20 @@ fn a_merge_of_another_schema_is_refused() {
     let a = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
     let other = [Field::new("flag", Type::One(Scalar::Bool), true)];
     let b = write(&other, &[], &[], Options::DEFAULT, TestHeap).unwrap();
-    let inputs = Vec::from_iter_in(
-        [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
-        TestHeap,
-    );
-    let err = Concat::new(inputs, "rows", 1 << 20, Compression::None, TestHeap).unwrap().all().unwrap_err();
+    let inputs = [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()];
+    let mut merge = Concat::new(&inputs, "rows", 1 << 20, Compression::None, TestHeap).unwrap();
+    let err = merge.next().unwrap_err();
+    assert_eq!(merge.next().unwrap_err(), err);
+    assert_eq!(merge.all().err().unwrap(), err);
     assert_eq!((err.input, err.error), (Some(1), ParquetError::SchemaDiffers));
+}
+
+#[test]
+fn failed_writer_never_publishes_partial_output() {
+    let mut writer = crate::Writer::new(&[], Options::DEFAULT, TestHeap).unwrap();
+    let err = writer.write(&three(true)).unwrap_err();
+    assert_eq!(writer.write(&three(false)).unwrap_err(), err);
+    assert_eq!(writer.finish(&[]).err().unwrap(), err);
 }
 
 #[test]
@@ -359,7 +873,7 @@ fn a_cut_file_is_refused_not_read() {
         assert!(File::open(&file[..cut], TestHeap).is_err(), "cut at {cut}");
     }
     // A footer that says its chunks lie elsewhere: the data before it cut out.
-    let mut moved = file[..4].to_vec();
+    let mut moved = Vec::from_slice_in(&file[..4], TestHeap);
     let footer_len =
         usize::try_from(u32::from_le_bytes(file[file.len() - 8..file.len() - 4].try_into().unwrap())).unwrap();
     moved.extend_from_slice(&file[file.len() - 8 - footer_len..]);
@@ -367,14 +881,14 @@ fn a_cut_file_is_refused_not_read() {
     assert!(read.read_all().is_err());
 }
 
-fn delta_bytes(values: &[i64], narrow: bool) -> alloc::vec::Vec<u8> {
+fn delta_bytes(values: &[i64], narrow: bool) -> Vec<u8, TestHeap> {
     let mut out = Vec::new_in(TestHeap);
     delta::encode(&mut out, values.len(), narrow, |i| values[i]).unwrap();
-    out.as_slice().to_vec()
+    out
 }
 
-fn delta_values(bytes: &[u8], most: usize) -> alloc::vec::Vec<i64> {
-    let mut out = vec![];
+fn delta_values(bytes: &[u8], most: usize) -> Vec<i64, TestHeap> {
+    let mut out = Vec::new_in(TestHeap);
     let (total, used) = delta::decode(bytes, most, |it| out.push(it)).unwrap();
     assert_eq!((total, used), (out.len(), bytes.len()));
     out
@@ -394,7 +908,7 @@ fn delta_binary_packed_is_the_specs() {
     assert_eq!(got[10..], [0b1100_0000, 0b0011_1111, 0, 0, 0, 0, 0, 0]);
     assert_eq!(delta_values(&got, 8), [7, 5, 3, 1, 2, 3, 4, 5]);
     // None, and one.
-    assert_eq!(delta_values(&delta_bytes(&[], false), 0), [] as [i64; 0]);
+    assert!(delta_values(&delta_bytes(&[], false), 0).is_empty());
     assert_eq!(delta_values(&delta_bytes(&[-9], false), 1), [-9]);
 }
 
@@ -407,18 +921,27 @@ fn delta_round_trips_across_blocks_and_extremes() {
         seed ^= seed << 17;
         seed
     };
-    let wide: alloc::vec::Vec<i64> =
-        (0..1000).map(|i| if i % 97 == 0 { i64::MIN } else if i % 89 == 0 { i64::MAX } else { next().cast_signed() >> (i % 60) }).collect();
+    let wide: Vec<i64, TestHeap> = (0..1000)
+        .map(|i| {
+            if i % 97 == 0 {
+                i64::MIN
+            } else if i % 89 == 0 {
+                i64::MAX
+            } else {
+                i64::from_ne_bytes(next().to_ne_bytes()) >> (i % 60)
+            }
+        })
+        .collect_in(TestHeap);
     assert_eq!(delta_values(&delta_bytes(&wide, false), wide.len()), wide);
-    let rising: alloc::vec::Vec<i64> = (0..777).map(|i| 1_700_000_000_000_000_000 + i * 1_000 + (i % 13)).collect();
+    let rising: Vec<i64, TestHeap> = (0..777).map(|i| 1_700_000_000_000_000_000 + i * 1_000 + (i % 13)).collect_in(TestHeap);
     let got = delta_bytes(&rising, false);
     assert!(got.len() < rising.len() * 2, "{} bytes for {} rising values", got.len(), rising.len());
     assert_eq!(delta_values(&got, rising.len()), rising);
     // INT32s wrap in 32 bits: the reader's 64-bit sums keep the right low half.
-    let narrow: alloc::vec::Vec<i64> = (0..300).map(|i| i64::from(if i % 2 == 0 { i32::MIN } else { i32::MAX }) + i).collect();
+    let narrow: Vec<i64, TestHeap> = (0..300).map(|i| i64::from(if i % 2 == 0 { i32::MIN } else { i32::MAX }) + i).collect_in(TestHeap);
     let back = delta_values(&delta_bytes(&narrow, true), narrow.len());
-    let low: alloc::vec::Vec<i32> = back.iter().map(|it| it.truncate_to::<i32>()).collect();
-    let want: alloc::vec::Vec<i32> = narrow.iter().map(|it| it.truncate_to::<i32>()).collect();
+    let low: Vec<i32, TestHeap> = back.iter().map(|it| it.truncate_to::<i32>()).collect_in(TestHeap);
+    let want: Vec<i32, TestHeap> = narrow.iter().map(|it| it.truncate_to::<i32>()).collect_in(TestHeap);
     assert_eq!(low, want);
     // More values than the page holds, and bytes cut short, are refused.
     let five = delta_bytes(&[1, 2, 3, 4, 50], false);
@@ -428,66 +951,67 @@ fn delta_round_trips_across_blocks_and_extremes() {
 
 #[test]
 fn lz4_round_trips_and_refuses_what_lies() {
-    let mut cases: alloc::vec::Vec<alloc::vec::Vec<u8>> = vec![vec![], b"a".to_vec(), b"abcdefghijkl".to_vec(), vec![7; 100_000]];
-    cases.push((0..70_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect());
-    cases.push(b"crate::module::function_".repeat(500));
+    assert!(lz4::decompress(&[0x10, b'a', 0], &mut [0; 1]).is_err());
+    let sevens = Vec::from_elem_in(7u8, 100_000, TestHeap);
+    let patterned = (0..70_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect_in(TestHeap);
+    let repeated = (0..500).flat_map(|_| b"crate::module::function_".iter().copied()).collect_in(TestHeap);
     let mut seed = 1u64;
-    cases.push(
-        (0..5000)
-            .map(|_| {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                (seed >> 56).truncate_to::<u8>()
-            })
-            .collect(),
-    );
-    for case in &cases {
-        let mut packed = Vec::new_in(TestHeap);
-        lz4::compress(case, &mut packed);
+    let random = (0..5000)
+        .map(|_| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 56).truncate_to::<u8>()
+        })
+        .collect_in(TestHeap);
+    let storage = Erased::new(TestHeap);
+    let cases: [&[u8]; 7] = [b"", b"a", b"abcdefghijkl", &sevens, &patterned, &repeated, &random];
+    for case in cases {
+        let mut packed = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(storage.handle()));
+        with alloc = storage.handle() { lz4::compress(case, &mut packed).unwrap(); }
         assert!(packed.len() <= lz4::bound(case.len()));
-        let mut back = vec![0; case.len()];
+        let mut back = vec_in![TestHeap; 0; case.len()];
         lz4::decompress(&packed, &mut back).unwrap();
-        assert_eq!(&back, case);
+        assert_eq!(back.as_slice(), case);
         if case.len() > 1000 {
-            let mut short = vec![0; case.len() - 1];
+            let mut short = vec_in![TestHeap; 0; case.len() - 1];
             assert!(lz4::decompress(&packed, &mut short).is_err());
             assert!(lz4::decompress(&packed[..packed.len() / 2], &mut back).is_err());
         }
     }
-    let mut repeat = Vec::new_in(TestHeap);
-    lz4::compress(&[7; 100_000], &mut repeat);
+    let mut repeat = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(storage.handle()));
+    with alloc = storage.handle() { lz4::compress(&sevens, &mut repeat).unwrap(); }
     assert!(repeat.len() < 500, "{} bytes for 100 000 sevens", repeat.len());
     // An offset before the start.
     assert!(lz4::decompress(&[0x10, b'a', 0x05, 0x00], &mut [0; 5]).is_err());
 }
 
 /// Row `at` of `values` as text.
-fn cell(values: &Values<TestHeap>, at: usize) -> String {
+fn cell(values: &Values<TestHeap>, at: usize) -> String<TestHeap> {
     match values {
-        Values::Bool(it) => it[at].to_string(),
-        Values::I32(it) => it[at].to_string(),
-        Values::U16(it) => it[at].to_string(),
-        Values::U32(it) => it[at].to_string(),
-        Values::I64(it) => it[at].to_string(),
-        Values::U64(it) => it[at].to_string(),
-        Values::F64(it) => format!("{:x}", it[at].to_bits()),
-        Values::Text(it) => format!("{:?}", it.get(at)),
-        Values::Dict { keys, values } => format!("{:?}", values.get(usize::try_from(keys[at]).unwrap())),
+        Values::Bool(it) => format_in!(TestHeap, "{}", it[at]),
+        Values::I32(it) => format_in!(TestHeap, "{}", it[at]),
+        Values::U16(it) => format_in!(TestHeap, "{}", it[at]),
+        Values::U32(it) => format_in!(TestHeap, "{}", it[at]),
+        Values::I64(it) => format_in!(TestHeap, "{}", it[at]),
+        Values::U64(it) => format_in!(TestHeap, "{}", it[at]),
+        Values::F64(it) => format_in!(TestHeap, "{:x}", it[at].to_bits()),
+        Values::Text(it) => format_in!(TestHeap, "{:?}", it.get(at)),
+        Values::Dict { keys, values } => format_in!(TestHeap, "{:?}", values.get(usize::try_from(keys[at]).unwrap())),
     }
 }
 
 /// Every row of `batches`, each column as text.
-fn rows(batches: &[Batch<TestHeap>]) -> alloc::vec::Vec<String> {
-    let mut out = vec![];
+fn rows(batches: &[Batch<TestHeap>]) -> Vec<String<TestHeap>, TestHeap> {
+    let mut out = Vec::new_in(TestHeap);
     for batch in batches {
         for row in 0..batch.num_rows() {
-            let mut line = String::new();
+            let mut line = String::new_in(TestHeap);
             for column in batch.columns() {
                 if column.is_null(row) {
                     line.push_str("NULL");
                 } else if let Some(lists) = column.lists() {
                     let range = lists.row(row).unwrap();
-                    let items: alloc::vec::Vec<_> = range.map(|at| cell(lists.elements(), at)).collect();
-                    line.push_str(&format!("{items:?}"));
+                    let items = range.map(|at| cell(lists.elements(), at)).collect_in(TestHeap);
+                    line.push_str(&format_in!(TestHeap, "{items:?}"));
                 } else {
                     line.push_str(&cell(column.buffer(), row));
                 }
@@ -502,7 +1026,8 @@ fn rows(batches: &[Batch<TestHeap>]) -> alloc::vec::Vec<String> {
 /// `n` rows of every type, as a profile's: rising times, a few names, paths that share
 /// prefixes, nulls and empty lists.
 fn many(n: usize) -> Batch<TestHeap> {
-    let names: alloc::vec::Vec<String> = (0..n).map(|i| format!("blaze_query::passes::item_{}", (i * 7) % 40)).collect();
+    let names = (0..n).map(|i| format_in!(TestHeap, "blaze_query::passes::item_{}", (i * 7) % 40)).collect_in(TestHeap);
+    let optional_names = names.iter().enumerate().map(|(i, it)| (i % 13 != 0).then_some(it.as_str())).collect_in(TestHeap);
     let mut stack_texts = Texts::new_in(TestHeap);
     let mut stack_offsets = Vec::new_in(TestHeap);
     stack_offsets.push(0u32);
@@ -511,7 +1036,7 @@ fn many(n: usize) -> Batch<TestHeap> {
     pc_offsets.push(0u32);
     for i in 0..n {
         for depth in 0..i % 4 {
-            stack_texts.push(&format!("crates/blaze-front/src/f{}.rs", (i + depth) % 9));
+            stack_texts.push(&format_in!(TestHeap, "crates/blaze-front/src/f{}.rs", (i + depth) % 9));
         }
         stack_offsets.push(u32::try_from(stack_texts.len()).unwrap());
         for depth in 0..(i % 3) {
@@ -519,7 +1044,7 @@ fn many(n: usize) -> Batch<TestHeap> {
         }
         pc_offsets.push(u32::try_from(pcs.len()).unwrap());
     }
-    let stack_valid: alloc::vec::Vec<bool> = (0..n).map(|i| i % 11 != 3).collect();
+    let stack_valid = (0..n).map(|i| i % 11 != 3).collect_in(TestHeap);
     let mut kinds = Texts::new_in(TestHeap);
     for kind in ["span", "event", "counter"] {
         kinds.push(kind);
@@ -532,9 +1057,9 @@ fn many(n: usize) -> Batch<TestHeap> {
         Column::options((0..n).map(|i| (i % 9 != 0).then_some(4242u32)), TestHeap),
         Column::options((0..n).map(|i| (i % 17 != 0).then(|| u64::MAX - u64::try_from(i / 100).unwrap())), TestHeap),
         Column::options((0..n).map(|i| (i % 6 != 0).then(|| f64::from(u32::try_from(i % 300).unwrap()) / 8.0)), TestHeap),
-        Column::opt_texts(&names.iter().enumerate().map(|(i, it)| (i % 13 != 0).then_some(it.as_str())).collect::<alloc::vec::Vec<_>>(), TestHeap),
+        Column::opt_texts(&optional_names, TestHeap),
         Column::dict((0..n).map(|i| Some(u32::try_from(i % 3).unwrap())), kinds, TestHeap).unwrap(),
-        Column::list(stack_offsets, Some(Vec::from_iter_in(stack_valid, TestHeap)), Values::Text(stack_texts)).unwrap(),
+        Column::list(stack_offsets, Some(stack_valid), Values::Text(stack_texts)).unwrap(),
         Column::list(pc_offsets, None, Values::U64(pcs)).unwrap(),
     ];
     Batch::try_new(Vec::from_iter_in(fields(), TestHeap), Vec::from_iter_in(columns, TestHeap)).unwrap()
@@ -561,29 +1086,68 @@ fn every_encoding_and_codec_reads_back_as_written() {
 }
 
 #[test]
+fn page_entry_count_uses_the_full_i32_range() {
+    let max = usize::try_from(i32::MAX).unwrap();
+    assert_eq!(crate::write::page_entry_count((1 << 24) + 1).unwrap(), (1 << 24) + 1);
+    assert_eq!(crate::write::page_entry_count(max).unwrap(), i32::MAX);
+    assert!(crate::write::page_entry_count(max + 1).is_err());
+    assert!(crate::write::page_entry_count(usize::MAX).is_err());
+}
+
+#[test]
+fn unsigned_delta_first_value_preserves_unsigned_statistics() {
+    let options = Options { encoding: Encoding::Delta, ..Options::DEFAULT };
+    let bytes = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    let file = File::open(&bytes, TestHeap).unwrap();
+    let column = file.meta().row_groups[0].columns[4].meta.as_ref().unwrap();
+    let stats = column.statistics.as_ref().unwrap();
+    assert_eq!(stats.min_value.as_ref().unwrap().as_slice(), &1u32.to_le_bytes());
+    assert_eq!(stats.max_value.as_ref().unwrap().as_slice(), &u32::MAX.to_le_bytes());
+    assert_eq!(rows(&file.read_all().unwrap()), rows(&[three(false)]));
+}
+
+#[test]
+fn merge_piece_is_a_threshold_and_offsets_must_fit_the_chunk() {
+    let bytes = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
+    let inputs = [Input::open(bytes.as_slice(), &TestHeap).unwrap()];
+    let merged = Concat::new(&inputs, "rows", usize::MAX, Compression::None, TestHeap).unwrap().all().unwrap();
+    assert_eq!(File::open(&merged, TestHeap).unwrap().num_rows(), 3);
+
+    let (mut meta, end) = crate::read::footer(bytes.as_slice(), TestHeap).unwrap();
+    meta.row_groups[0].columns[0].meta.as_mut().unwrap().index_page_offset = Some(i64::MAX);
+    let mut bad = Vec::from_slice_in(&bytes[..end], TestHeap);
+    crate::meta::write_file_meta(&mut bad, &meta).unwrap();
+    let len = u32::try_from(bad.len() - end).unwrap();
+    bad.extend_from_slice(&len.to_le_bytes());
+    bad.extend_from_slice(&crate::MAGIC);
+    let inputs = [Input::open(bad.as_slice(), &TestHeap).unwrap()];
+    assert!(Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().is_err());
+}
+
+#[test]
 fn auto_picks_the_encoding_each_column_suits() {
     let file = write(&fields(), &[many(5000)], &[], Options { row_group_rows: 10_000, ..Options::DEFAULT }, TestHeap).unwrap();
     let read = File::open(&file, TestHeap).unwrap();
-    let mut got = vec![];
+    let mut got = Vec::new_in(TestHeap);
     for chunk in read.meta().row_groups[0].columns.iter() {
         let meta = chunk.meta.as_ref().unwrap();
-        got.push((meta.path.last().unwrap().as_str().to_owned(), meta.encodings.as_slice().to_vec()));
+        got.push((meta.path.last().unwrap().as_str(), meta.encodings.as_slice()));
     }
-    let want: alloc::vec::Vec<(&str, alloc::vec::Vec<i32>)> = vec![
-        ("flag", vec![3]),
-        ("small", vec![3, 5]),
-        ("t_ns", vec![3, 5]),
-        ("depth", vec![3, 0, 8]),
-        ("pid", vec![3, 0, 8]),
+    let want: [(&str, &[i32]); 11] = [
+        ("flag", &[3]),
+        ("small", &[3, 5]),
+        ("t_ns", &[3, 5]),
+        ("depth", &[3, 0, 8]),
+        ("pid", &[3, 0, 8]),
         // Slowly falling from u64::MAX: deltas of 0 and -1 pack smaller than a dictionary.
-        ("build_id", vec![3, 5]),
-        ("ratio", vec![3, 0, 8]),
-        ("name", vec![3, 0, 8]),
-        ("kind", vec![3, 0, 8]),
-        ("element", vec![3, 0, 8]),
-        ("element", vec![3, 5]),
+        ("build_id", &[3, 5]),
+        ("ratio", &[3, 0, 8]),
+        ("name", &[3, 0, 8]),
+        ("kind", &[3, 0, 8]),
+        ("element", &[3, 0, 8]),
+        ("element", &[3, 5]),
     ];
-    let got: alloc::vec::Vec<(&str, alloc::vec::Vec<i32>)> = got.iter().map(|(name, it)| (name.as_str(), it.clone())).collect();
+
     assert_eq!(got, want);
     // A dictionary past its bound gives way to the best encoding that is not one.
     let options = Options { row_group_rows: 10_000, page_rows: 500, dictionary_bytes: 16, ..Options::DEFAULT };
@@ -592,4 +1156,62 @@ fn auto_picks_the_encoding_each_column_suits() {
     let name = read.meta().row_groups[0].columns[7].meta.as_ref().unwrap();
     assert!(!name.encodings.contains(&8), "{:?}", name.encodings.as_slice());
     assert_eq!(rows(&read.read_all().unwrap()), rows(&[many(5000)]));
+}
+
+#[test]
+fn hybrid_runs_fit_their_width_and_only_pad_one_group() {
+    for bytes in [&[0, 1][..], &[1], &[4, 1], &[2, 2], &[5, 0, 0]] {
+        assert_eq!(levels::decode(bytes, 1, 1, |_| {}), Err(levels::LevelError::Header));
+    }
+    assert_eq!(levels::decode(&[3, 1], 1, 1, |_| {}), Ok(2));
+    assert_eq!(levels::decode(&[2, 0], 33, 1, |_| {}), Err(levels::LevelError::Width));
+    let mut out = Vec::new_in(TestHeap);
+    assert!(levels::encode(&mut out, 8, 33, |_| 0).is_err());
+}
+
+#[test]
+fn delta_int32_checks_header_minimum_and_active_width() {
+    let past = i64::from(i32::MAX) + 1;
+    for values in [[past, past], [0, past]] {
+        let mut out = Vec::new_in(TestHeap);
+        delta::encode(&mut out, 2, false, |i| values[i]).unwrap();
+        assert!(delta::decode_i32(&out, 2, |_| {}).is_err());
+        assert!(delta::decode(&out, 2, |_| {}).is_ok());
+    }
+    let mut wide = vec_in![TestHeap; 0x80, 1, 4, 2, 0, 0, 33, 0, 0, 0];
+    wide.extend([0; 132]);
+    assert!(delta::decode_i32(&wide, 2, |_| {}).is_err());
+    assert!(delta::decode(&wide, 2, |_| {}).is_ok());
+    wide[6] = 65;
+    assert!(delta::decode(&wide, 2, |_| {}).is_err());
+}
+
+#[test]
+fn recoding_checks_uncompressed_size_and_zstd_excludes_the_levels_prefix() {
+    use crate::{compress::decompress, meta::codec};
+    let mut out = Vec::from_slice_in(&[42u8], TestHeap);
+    assert!(matches!(decompress("v", codec::UNCOMPRESSED, &[1], 2, &mut out), Err(ParquetError::Corrupt { .. })));
+    let mut frame = Vec::new_in(TestHeap);
+    Compression::COLD.compress(&[1, 2], &mut frame).unwrap();
+    for size in [1, 3] {
+        assert!(matches!(decompress("v", codec::ZSTD, &frame, size, &mut out), Err(ParquetError::Corrupt { .. })));
+        assert_eq!(out.as_slice(), &[42]);
+    }
+    assert!(decompress("v", codec::ZSTD, &frame, 2, &mut out).unwrap());
+    assert_eq!(out.as_slice(), &[42, 1, 2]);
+}
+
+#[test]
+fn corrupt_lz4_preserves_prefix_and_checks_size_before_reserving() {
+    let mut out = Vec::new_in(TestHeap);
+    out.push(42);
+    let codec = crate::meta::codec::LZ4_RAW;
+    let capacity = out.capacity();
+    assert!(crate::compress::decompress("v", codec, &[0], 128 * 1024, &mut out).is_err());
+    assert_eq!(out.capacity(), capacity);
+    assert!(crate::compress::decompress("v", codec, &[0], 1, &mut out).is_err());
+    assert_eq!(out.as_slice(), &[42]);
+    assert!(lz4::decompress(&[0x10, 1, 1, 0, 0], &mut [0; 5]).is_err());
+    assert!(lz4::decompress(&[0xf0, 255], &mut [0; 5]).is_err());
+    assert_eq!(lz4::bound(usize::MAX), usize::MAX);
 }

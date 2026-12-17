@@ -36,29 +36,26 @@ fn compare_items(a: &ast::Item, b: &ast::Item, context: &RewriteContext<'_>) -> 
             version_sort(a, b)
         }
     };
-    match (&a.kind, &b.kind) {
-        (&ast::ItemKind::Mod(_, a_ident, _), &ast::ItemKind::Mod(_, b_ident, _)) => {
-            compare(a_ident.as_str(), b_ident.as_str())
-        }
-        (
-            &ast::ItemKind::ExternCrate(ref a_name, a_ident),
-            &ast::ItemKind::ExternCrate(ref b_name, b_ident),
-        ) => {
-            // `extern crate foo as bar;`
-            //               ^^^ Comparing this.
-            let a_orig_name = a_name.unwrap_or(a_ident.name);
-            let b_orig_name = b_name.unwrap_or(b_ident.name);
-            compare(a_orig_name.as_str(), b_orig_name.as_str()).then_with(|| {
-                match (a_name, b_name) {
-                    (Some(..), None) => Ordering::Greater,
-                    (None, Some(..)) => Ordering::Less,
-                    (None, None) => Ordering::Equal,
-                    (Some(..), Some(..)) => compare(a_ident.as_str(), b_ident.as_str()),
-                }
-            })
-        }
-        _ => unreachable!(),
+    if let (ast::ItemKind::Mod(_, a_ident, _), ast::ItemKind::Mod(_, b_ident, _)) =
+        (&a.kind, &b.kind)
+    {
+        return compare(a_ident.as_str(), b_ident.as_str());
     }
+    let (
+        ast::ItemKind::ExternCrate(a_name, a_ident),
+        ast::ItemKind::ExternCrate(b_name, b_ident),
+    ) = (&a.kind, &b.kind) else {
+        // Preserve source order if an unexpected item reaches this group.
+        return Ordering::Equal;
+    };
+    let a_orig_name = a_name.unwrap_or(a_ident.name);
+    let b_orig_name = b_name.unwrap_or(b_ident.name);
+    compare(a_orig_name.as_str(), b_orig_name.as_str()).then_with(|| match (a_name, b_name) {
+        (Some(..), None) => Ordering::Greater,
+        (None, Some(..)) => Ordering::Less,
+        (None, None) => Ordering::Equal,
+        (Some(..), Some(..)) => compare(a_ident.as_str(), b_ident.as_str()),
+    })
 }
 
 fn wrap_reorderable_items(
@@ -77,10 +74,12 @@ fn rewrite_reorderable_item(
     item: &ast::Item,
     shape: Shape,
 ) -> RewriteResult {
-    match item.kind {
-        ast::ItemKind::ExternCrate(..) => rewrite_extern_crate(context, item, shape),
-        ast::ItemKind::Mod(_, ident, _) => rewrite_mod(context, item, ident, shape),
-        _ => Err(RewriteError::Unknown),
+    if let ast::ItemKind::ExternCrate(..) = item.kind {
+        rewrite_extern_crate(context, item, shape)
+    } else if let ast::ItemKind::Mod(_, ident, _) = item.kind {
+        rewrite_mod(context, item, ident, shape)
+    } else {
+        Err(RewriteError::Unknown)
     }
 }
 
@@ -93,93 +92,93 @@ fn rewrite_reorderable_or_regroupable_items(
     shape: Shape,
     span: Span,
 ) -> RewriteResult {
-    match reorderable_items[0].kind {
+    let first = reorderable_items.first().ok_or(RewriteError::Unknown)?;
+    if let ast::ItemKind::Use(..) = first.kind {
         // FIXME: Remove duplicated code.
-        ast::ItemKind::Use(..) => {
-            let mut normalized_items: Vec<_> = reorderable_items
-                .iter()
-                .filter_map(|item| UseTree::from_ast_with_normalization(context, item))
-                .collect();
-            // Add comments before merging.
-            let list_items = itemize_list(
-                context.snippet_provider,
-                normalized_items.iter(),
-                "",
-                ";",
-                |item| item.span().lo(),
-                |item| item.span().hi(),
-                |_item| Ok("".to_owned()),
-                span.lo(),
-                span.hi(),
-                false,
-            )
-            .collect::<Vec<_>>();
-            for (item, list_item) in normalized_items.iter_mut().zip(list_items) {
-                item.list_item = Some(list_item);
+        let mut normalized_items: Vec<_> = reorderable_items
+            .iter()
+            .filter_map(|item| UseTree::from_ast_with_normalization(context, item))
+            .collect();
+        // Add comments before merging.
+        let list_items = itemize_list(
+            context.snippet_provider,
+            normalized_items.iter(),
+            "",
+            ";",
+            |item| item.span().lo(),
+            |item| item.span().hi(),
+            |_item| Ok("".to_owned()),
+            span.lo(),
+            span.hi(),
+            false,
+        )
+        .collect::<Vec<_>>();
+        for (item, list_item) in normalized_items.iter_mut().zip(list_items) {
+            item.list_item = Some(list_item);
+        }
+        normalized_items = normalize_use_trees_with_granularity(
+            context,
+            normalized_items,
+            context.config.imports_granularity(),
+        )
+        .ok_or(RewriteError::Unknown)?;
+
+        let mut regrouped_items = match context.config.group_imports() {
+            GroupImportsTactic::Preserve | GroupImportsTactic::One => {
+                vec![normalized_items]
             }
-            normalized_items = normalize_use_trees_with_granularity(
-                normalized_items,
-                context.config.imports_granularity(),
-            );
+            GroupImportsTactic::StdExternalCrate => group_imports(normalized_items),
+        };
 
-            let mut regrouped_items = match context.config.group_imports() {
-                GroupImportsTactic::Preserve | GroupImportsTactic::One => {
-                    vec![normalized_items]
-                }
-                GroupImportsTactic::StdExternalCrate => group_imports(normalized_items),
-            };
+        if context.config.reorder_imports() {
+            regrouped_items.iter_mut().for_each(|items| items.sort())
+        }
 
-            if context.config.reorder_imports() {
-                regrouped_items.iter_mut().for_each(|items| items.sort())
-            }
-
-            // 4 = "use ", 1 = ";"
-            let nested_shape = shape.offset_left(4, span)?.sub_width(1, span)?;
-            let item_vec: Vec<_> = regrouped_items
-                .into_iter()
-                .filter(|use_group| !use_group.is_empty())
-                .map(|use_group| {
-                    let item_vec: Vec<_> = use_group
-                        .into_iter()
-                        .map(|use_tree| {
-                            let item = use_tree.rewrite_top_level(context, nested_shape);
-                            if let Some(list_item) = use_tree.list_item {
-                                ListItem {
-                                    item: item,
-                                    ..list_item
-                                }
-                            } else {
-                                ListItem::from_item(item)
+        // 4 = "use ", 1 = ";"
+        let nested_shape = shape.offset_left(4, span)?.sub_width(1, span)?;
+        let item_vec: Vec<_> = regrouped_items
+            .into_iter()
+            .filter(|use_group| !use_group.is_empty())
+            .map(|use_group| {
+                let item_vec: Vec<_> = use_group
+                    .into_iter()
+                    .map(|use_tree| {
+                        let item = use_tree.rewrite_top_level(context, nested_shape);
+                        if let Some(list_item) = use_tree.list_item {
+                            ListItem {
+                                item: item,
+                                ..list_item
                             }
-                        })
-                        .collect();
-                    wrap_reorderable_items(context, &item_vec, nested_shape)
-                })
-                .collect::<Result<Vec<_>, RewriteError>>()?;
+                        } else {
+                            ListItem::from_item(item)
+                        }
+                    })
+                    .collect();
+                wrap_reorderable_items(context, &item_vec, nested_shape)
+            })
+            .collect::<Result<Vec<_>, RewriteError>>()?;
 
-            let join_string = format!("\n\n{}", shape.indent.to_string(context.config));
-            Ok(item_vec.join(&join_string))
-        }
-        _ => {
-            let list_items = itemize_list(
-                context.snippet_provider,
-                reorderable_items.iter(),
-                "",
-                ";",
-                |item| item.span().lo(),
-                |item| item.span().hi(),
-                |item| rewrite_reorderable_item(context, item, shape),
-                span.lo(),
-                span.hi(),
-                false,
-            );
+        let join_string = format!("\n\n{}", shape.indent.to_string(context.config));
+        Ok(item_vec.join(&join_string))
+    } else {
+        let list_items = itemize_list(
+            context.snippet_provider,
+            reorderable_items.iter(),
+            "",
+            ";",
+            |item| item.span().lo(),
+            |item| item.span().hi(),
+            |item| rewrite_reorderable_item(context, item, shape),
+            span.lo(),
+            span.hi(),
+            false,
+        );
 
-            let mut item_pair_vec: Vec<_> = list_items.zip(reorderable_items.iter()).collect();
-            item_pair_vec.sort_by(|a, b| compare_items(a.1, b.1, context));
-            let item_vec: Vec<_> = item_pair_vec.into_iter().map(|pair| pair.0).collect();
+        let mut item_pair_vec: Vec<_> = list_items.zip(reorderable_items.iter()).collect();
+        item_pair_vec.sort_by(|a, b| compare_items(a.1, b.1, context));
+        let item_vec: Vec<_> = item_pair_vec.into_iter().map(|pair| pair.0).collect();
 
-            wrap_reorderable_items(context, &item_vec, shape)
-        }
+        wrap_reorderable_items(context, &item_vec, shape)
     }
 }
 
@@ -195,11 +194,11 @@ fn group_imports(uts: Vec<UseTree>) -> Vec<Vec<UseTree>> {
     let mut local_imports = Vec::new();
 
     for ut in uts.into_iter() {
-        if ut.path.is_empty() {
+        let Some(first) = ut.path.first() else {
             external_imports.push(ut);
             continue;
-        }
-        match &ut.path[0].kind {
+        };
+        match &first.kind {
             UseSegmentKind::Ident(id, _) => match id.as_ref() {
                 "std" | "alloc" | "core" => std_imports.push(ut),
                 _ => external_imports.push(ut),
@@ -228,14 +227,17 @@ enum ReorderableItemKind {
 
 impl ReorderableItemKind {
     fn from(item: &ast::Item) -> Self {
-        match item.kind {
-            _ if contains_macro_use_attr(item) | contains_skip(&item.attrs) => {
-                ReorderableItemKind::Other
-            }
-            ast::ItemKind::ExternCrate(..) => ReorderableItemKind::ExternCrate,
-            ast::ItemKind::Mod(..) if is_mod_decl(item) => ReorderableItemKind::Mod,
-            ast::ItemKind::Use(..) => ReorderableItemKind::Use,
-            _ => ReorderableItemKind::Other,
+        if contains_macro_use_attr(item) || contains_skip(&item.attrs) {
+            return Self::Other;
+        }
+        if let ast::ItemKind::ExternCrate(..) = item.kind {
+            Self::ExternCrate
+        } else if let ast::ItemKind::Use(..) = item.kind {
+            Self::Use
+        } else if matches!(item.kind, ast::ItemKind::Mod(..)) && is_mod_decl(item) {
+            Self::Mod
+        } else {
+            Self::Other
         }
     }
 
@@ -273,34 +275,35 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     /// Format items with the same item kind and reorder them, regroup them, or
     /// both. If `in_group` is `true`, then the items separated by an empty line
     /// will not be reordered together.
-    fn walk_reorderable_or_regroupable_items(
+    fn walk_reorderable_or_regroupable_items<'slice, 'item>(
         &mut self,
-        items: &[&ast::Item],
+        items: &'slice [&'item ast::Item],
         item_kind: ReorderableItemKind,
         in_group: bool,
-    ) -> usize {
-        let mut last = self.psess.lookup_line_range(items[0].span());
-        let item_length = items
+    ) -> Option<&'slice [&'item ast::Item]> {
+        let (first, rest) = items.split_first()?;
+        let mut last = self.psess.lookup_line_range(first.span());
+        let additional = rest
             .iter()
             .take_while(|ppi| {
                 item_kind.is_same_item_kind(&***ppi)
                     && (!in_group || {
                         let current = self.psess.lookup_line_range(ppi.span());
-                        let in_same_group = current.lo < last.hi + 2;
+                        let in_same_group = current.lo <= last.hi.saturating_add(1);
                         last = current;
                         in_same_group
                     })
             })
             .count();
-        let items = &items[..item_length];
+        let (items, remaining) = items.split_at(1 + additional);
 
         let at_least_one_in_file_lines = items
             .iter()
-            .any(|item| !out_of_file_lines_range!(self, item.span));
+            .any(|item| !self.psess.outside_file_lines(self.config, item.span));
 
-        if at_least_one_in_file_lines && !items.is_empty() {
-            let lo = items.first().unwrap().span().lo();
-            let hi = items.last().unwrap().span().hi();
+        if at_least_one_in_file_lines {
+            let lo = first.span().lo();
+            let hi = items.last()?.span().hi();
             let span = mk_sp(lo, hi);
             let rw = rewrite_reorderable_or_regroupable_items(
                 &self.get_context(),
@@ -315,32 +318,29 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             }
         }
 
-        item_length
+        Some(remaining)
     }
 
     /// Visits and format the given items. Items are reordered If they are
     /// consecutive and reorderable.
     pub(crate) fn visit_items_with_reordering(&mut self, mut items: &[&ast::Item]) {
-        while !items.is_empty() {
+        while let Some((item, rest)) = items.split_first() {
             // If the next item is a `use`, `extern crate` or `mod`, then extract it and any
             // subsequent items that have the same item kind to be reordered within
             // `walk_reorderable_items`. Otherwise, just format the next item for output.
-            let item_kind = ReorderableItemKind::from(items[0]);
+            let item_kind = ReorderableItemKind::from(item);
             if item_kind.is_reorderable(self.config) || item_kind.is_regroupable(self.config) {
-                let visited_items_num = self.walk_reorderable_or_regroupable_items(
+                if let Some(remaining) = self.walk_reorderable_or_regroupable_items(
                     items,
                     item_kind,
                     item_kind.in_group(self.config),
-                );
-                let (_, rest) = items.split_at(visited_items_num);
-                items = rest;
-            } else {
-                // Reaching here means items were not reordered. There must be at least
-                // one item left in `items`, so calling `unwrap()` here is safe.
-                let (item, rest) = items.split_first().unwrap();
-                self.visit_item(item);
-                items = rest;
+                ) {
+                    items = remaining;
+                    continue;
+                }
             }
+            self.visit_item(item);
+            items = rest;
         }
     }
 }

@@ -3,10 +3,12 @@
 //! the previous one with the same hash. One `blaze_hash` table (rule 30); a lookup compares
 //! content only among lists of equal hash.
 
+use blaze_own::blaze_int::idx;
 use blaze_hash::ByHash;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
-use crate::error::{CheckError, Limit};
+use crate::error::{CheckError, Limit, table_alloc};
 
 const NONE: u32 = u32::MAX;
 
@@ -14,12 +16,18 @@ const NONE: u32 = u32::MAX;
 pub(crate) struct ListIndex<'a> {
     newest: ByHash<u64, u32, Alloc<'a>>,
     /// Per list: the previous list with the same hash, or `NONE`.
-    prev: Vec<u32, Alloc<'a>>,
+    prev: Vec<u32>,
+}
+
+impl Drop for ListIndex<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc() { self.prev.clear_and_free(); }
+    }
 }
 
 impl<'a> ListIndex<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> ListIndex<'a> {
-        ListIndex { newest: ByHash::new_in(alloc), prev: Vec::new_in(alloc) }
+        ListIndex { newest: ByHash::new_in(alloc), prev: Vec::new() }
     }
 
     /// The list of `hash` for which `eq` holds. The chain is at most every list.
@@ -29,22 +37,36 @@ impl<'a> ListIndex<'a> {
             if at == NONE {
                 return None;
             }
+            let &previous = self.prev.get(idx(at))?;
             if eq(at) {
                 return Some(at);
             }
-            at = self.prev[at as usize];
+            at = previous;
         }
         None
     }
 
-    /// Adds the next list, numbered `self.len()`, under `hash`.
-    pub(crate) fn push(&mut self, hash: u64) -> Result<u32, CheckError> {
-        let id = u32::try_from(self.prev.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
-        if id == NONE {
+    pub(crate) fn alloc(&self) -> Alloc<'a> {
+        *self.newest.allocator()
+    }
+
+    /// Finish all growth before the caller commits a stable list column.
+    pub(crate) fn reserve_one(&mut self) -> Result<(), CheckError> {
+        if crate::table_index(self.prev.len())? == NONE {
             return Err(CheckError::Limit(Limit::Table));
         }
-        let prev = self.newest.insert(hash, id).unwrap_or(NONE);
-        self.prev.push(prev);
+        self.newest.try_reserve(1).map_err(table_alloc)?;
+        with alloc = self.alloc() { self.prev.try_reserve(1) }.map_err(table_alloc)
+    }
+
+    /// Adds the next list, numbered in insertion order, under `hash`.
+    pub(crate) fn push(&mut self, hash: u64) -> Result<u32, CheckError> {
+        self.reserve_one()?;
+        let id = crate::table_index(self.prev.len())?;
+        let alloc = self.alloc();
+        let head = self.newest.try_get_or_insert_with(&hash, |&key| (key, NONE)).map_err(table_alloc)?;
+        with alloc = alloc { self.prev.try_push(*head) }.map_err(|r| table_alloc(r.why))?;
+        *head = id;
         Ok(id)
     }
 
@@ -52,11 +74,11 @@ impl<'a> ListIndex<'a> {
     pub(crate) fn clear(&mut self) {
         self.newest.clear();
         if self.newest.capacity() > 2048 {
-            self.newest.shrink_to(256);
+            self.newest = ByHash::new_in(self.alloc());
         }
         self.prev.clear();
         if self.prev.capacity() > 2048 {
-            self.prev.shrink_to(256);
+            with alloc = self.alloc() { self.prev.clear_and_free(); }
         }
     }
 }

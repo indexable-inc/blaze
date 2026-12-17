@@ -10,15 +10,12 @@
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// The core module is marked `#![blaze::sans_io]`, not the crate root: a tool attribute on the
-// crate root makes `#[macro_export]` macros macro-expanded, which rustc forbids naming by
-// `$crate::` path (agents/annoyances/crate-root-tool-attribute-hides-macros.json).
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// The tests' growable buffers and `catch_unwind`: `core` has neither.
+// The tests use growable buffers.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 mod rng {
     #![blaze::sans_io]
@@ -35,8 +32,15 @@ mod rng {
     }
 
     /// One SplitMix64 stream: its state is the seed plus `GAMMA` once per draw.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct SplitMix64(u64);
+
+    // Replay state is available explicitly via state(), never incidentally in logs.
+    impl core::fmt::Debug for SplitMix64 {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("SplitMix64(<redacted>)")
+        }
+    }
 
 impl SplitMix64 {
     pub const fn new(seed: u64) -> SplitMix64 {
@@ -57,20 +61,42 @@ impl SplitMix64 {
     /// The high half of a draw, the better mixed one.
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
+        let [_, _, _, _, a, b, c, d] = self.next_u64().to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
     }
 
-    /// `next_u64() % n`: below `n`, and 0 when `n` is 0.
+    /// Uniform below `n` by rejection sampling. A zero bound consumes one draw and returns 0.
     #[inline]
     pub fn below(&mut self, n: u64) -> u64 {
-        let draw = self.next_u64();
-        if n == 0 { 0 } else { draw % n }
+        let mut draw = self.next_u64();
+        if n == 0 {
+            return 0;
+        }
+        // Skip the first 2^64 mod n values so each residue has equally many representatives.
+        if draw < n {
+            let threshold = n.wrapping_neg() % n;
+            while draw < threshold {
+                draw = self.next_u64();
+            }
+        }
+        draw % n
     }
 
     /// [`SplitMix64::below`] for an index into something `len` long.
     #[inline]
     pub fn index(&mut self, len: usize) -> usize {
-        self.below(len as u64) as usize
+        // Zero-extend the pointer-sized bound on 16-, 32- and 64-bit targets.
+        let mut bound = [0; 8];
+        for (dst, src) in bound.iter_mut().zip(len.to_le_bytes()) {
+            *dst = src;
+        }
+        // The draw is below len (or zero), so any higher bytes are zero.
+        let draw = self.below(u64::from_le_bytes(bound));
+        let mut index = 0usize.to_le_bytes();
+        for (dst, src) in index.iter_mut().zip(draw.to_le_bytes()) {
+            *dst = src;
+        }
+        usize::from_le_bytes(index)
     }
 
     /// In `start..end`, or `start` when the range is empty.
@@ -106,7 +132,12 @@ impl SplitMix64 {
     /// Uniform in `[0, 1)`, from the high 53 bits of a draw.
     #[inline]
     pub fn unit_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+        // Scale the upper 32 and next 21 bits separately. Their sum fits exactly
+        // in the 53-bit significand, including the draw just below 1.
+        let [a, b, c, d, e, f, g, h] = self.next_u64().to_le_bytes();
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        let lo = u32::from_le_bytes([a, b, c, d]) >> 11;
+        f64::from(hi) * (1.0 / 4_294_967_296.0) + f64::from(lo) * (1.0 / 9_007_199_254_740_992.0)
     }
 
     /// One of `items`, `None` when it is empty.
@@ -117,82 +148,55 @@ impl SplitMix64 {
 
     /// `out` filled with draws, each little-endian, the last cut to fit.
     pub fn fill(&mut self, out: &mut [u8]) {
-        let mut chunks = out.chunks_exact_mut(8);
-        for chunk in &mut chunks {
-            chunk.copy_from_slice(&self.next_u64().to_le_bytes());
-        }
-        let rest = chunks.into_remainder();
-        if !rest.is_empty() {
-            let len = rest.len();
-            rest.copy_from_slice(&self.next_u64().to_le_bytes()[..len]);
+        for chunk in out.chunks_mut(8) {
+            for (dest, byte) in chunk.iter_mut().zip(self.next_u64().to_le_bytes()) {
+                *dest = byte;
+            }
         }
     }
 
     /// `items` in an order of the seed's (Fisher-Yates, from the back).
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
-        for at in (1..items.len()).rev() {
-            items.swap(at, self.index(at + 1));
+        let mut remaining = items;
+        while let Some((last, prefix)) = remaining.split_last_mut() {
+            if prefix.is_empty() {
+                break;
+            }
+            // Selecting the last element is the identity permutation.
+            if let Some(other) = prefix.get_mut(self.index(prefix.len() + 1)) {
+                core::mem::swap(last, other);
+            }
+            remaining = prefix;
         }
     }
 
-    /// Which arm [`choose!`] takes: the position in `open` of one of its `true`s, each as
-    /// likely; `None` when there is none.
-    pub fn arm(&mut self, open: &[bool]) -> Option<usize> {
-        let at = self.index(open.iter().filter(|it| **it).count());
-        open.iter().enumerate().filter(|(_, it)| **it).nth(at).map(|(arm, _)| arm)
+    /// Choose uniformly among open positions. Even an empty choice consumes a draw.
+    pub fn choose_open(&mut self, open: &[bool]) -> Option<usize> {
+        self.choose_enabled(open.iter().enumerate().filter_map(|(i, &enabled)| enabled.then_some(i)))
+    }
+
+    /// Choose a value uniformly among enabled arms, or `None` if all are closed.
+    pub fn choose_from<T: Copy>(&mut self, arms: &[(bool, T)]) -> Option<T> {
+        self.choose_enabled(arms.iter().filter_map(|&(enabled, value)| enabled.then_some(value)))
+    }
+
+    /// Run only the selected arm, returning `fallback` when none are open.
+    pub fn choose_or<T>(&mut self, open: &[bool], fallback: T, run: impl FnMut(usize) -> T) -> T {
+        self.choose_open(open).map_or(fallback, run)
+    }
+
+    fn choose_enabled<T>(&mut self, mut enabled: impl Iterator<Item = T> + Clone) -> Option<T> {
+        let at = self.index(enabled.clone().count());
+        enabled.nth(at)
     }
 }
 }
 
 pub use rng::{GAMMA, SplitMix64, mix};
 
-/// One of the arms, evaluated, drawn from `rng` (a [`SplitMix64`]): each arm whose condition
-/// holds is as likely as the others. `if cond => arm` gives an arm a condition; an arm without
-/// one always can be taken. An arm that is an `if` expression goes in braces.
-///
-/// The list is all the bookkeeping: no count beside it and no number on an arm, so two
-/// changes that each add an arm merge without renumbering. It panics, naming itself, when no
-/// condition holds.
-///
-/// It is for other crates: its rules call each other through `$crate::choose!`, which rustc
-/// refuses where the call is inside blaze-rng (`macro_expanded_macro_exports_accessed_by_absolute_paths`:
-/// the crate-root `#![blaze::sans_io]` makes the crate's exported macros count as
-/// macro-expanded; annoyance crate-root-tool-attribute-hides-macros), and the recursion cannot go, since one matcher cannot tell an `if` arm from an `if`
-/// expression. Its test is tests/choose.rs.
-#[macro_export]
-macro_rules! choose {
-    // Each arm in turn moves to the lists of conditions and arms; one rule per form, since a
-    // matcher that took an optional `if` before an expression could not tell the two apart.
-    (@arms $rng:expr; [$($open:expr),+]; [$($arm:expr),+];) => {
-        'chosen: {
-            let open = [$($open),+];
-            let Some(chosen) = $rng.arm(&open) else {
-                panic!("choose! with no arm whose condition holds");
-            };
-            let mut arms = 0..;
-            $(
-                if arms.next() == Some(chosen) {
-                    break 'chosen $arm;
-                }
-            )+
-            unreachable!("SplitMix64::arm gives a position in the arms")
-        }
-    };
-    (@arms $rng:expr; [$($open:expr),*]; [$($arm:expr),*];
-        if $can:expr => $next:expr $(, $($rest:tt)*)?) => {
-        $crate::choose!(@arms $rng; [$($open,)* $can]; [$($arm,)* $next]; $($($rest)*)?)
-    };
-    (@arms $rng:expr; [$($open:expr),*]; [$($arm:expr),*]; $next:expr $(, $($rest:tt)*)?) => {
-        $crate::choose!(@arms $rng; [$($open,)* true]; [$($arm,)* $next]; $($($rest)*)?)
-    };
-    ($rng:expr; $($arms:tt)+) => {
-        $crate::choose!(@arms $rng; []; []; $($arms)+)
-    };
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{vec, vec::Vec};
+    use alloc::{vec, vec::Vec};
 
     use blaze_sim::Config;
 
@@ -207,9 +211,7 @@ mod tests {
         z ^ (z >> 31)
     }
 
-    /// `blaze_core::sim::Rng` and `blaze-check`'s `rng::Rng` as they were, the same code in
-    /// both. Its `below(0)` drew nothing; [`SplitMix64::below`] draws, so their streams agree
-    /// everywhere but after a draw below 0.
+    /// Simulator-style draws with an independent full-width sampling calculation.
     struct Kept(u64);
 
     impl Kept {
@@ -218,16 +220,31 @@ mod tests {
         }
 
         fn below(&mut self, n: u64) -> u64 {
-            if n == 0 { 0 } else { self.next_u64() % n }
+            if n == 0 {
+                self.next_u64();
+                return 0;
+            }
+            let threshold = (1u128 << 64) % u128::from(n);
+            loop {
+                let draw = self.next_u64();
+                if u128::from(draw) >= threshold {
+                    return draw % n;
+                }
+            }
         }
 
         fn one_in(&mut self, n: u32) -> bool {
             n != 0 && self.below(u64::from(n)) == 0
         }
 
+        fn index(&mut self, len: usize) -> usize {
+            let bound = u64::try_from(len).expect("len fits u64");
+            usize::try_from(self.below(bound)).expect("draw fits usize")
+        }
+
         fn shuffle<T>(&mut self, items: &mut [T]) {
             for at in (1..items.len()).rev() {
-                let other = self.below(at as u64 + 1) as usize;
+                let other = self.index(at + 1);
                 items.swap(at, other);
             }
         }
@@ -251,6 +268,21 @@ mod tests {
     }
 
     #[test]
+    fn rejection_consumes_only_the_incomplete_prefix() {
+        // The first draw is mix(0), the second is the first known output from seed zero.
+        for n in [3, (1u64 << 63) + 1, u64::MAX] {
+            let mut rng = SplitMix64::new(GAMMA.wrapping_neg());
+            assert_eq!(rng.below(n), 0xe220_a839_7b1d_cdafu64 % n);
+            assert_eq!(rng.state(), GAMMA);
+        }
+        for n in [0, 1, 1u64 << 63] {
+            let mut rng = SplitMix64::new(GAMMA.wrapping_neg());
+            assert_eq!(rng.below(n), 0);
+            assert_eq!(rng.state(), 0);
+        }
+    }
+
+    #[test]
     fn bounded_draws_stay_in_bounds() {
         let mut rng = SplitMix64::new(1);
         assert!((0..1000).all(|_| rng.below(3) < 3));
@@ -268,9 +300,6 @@ mod tests {
         assert_eq!(rng.pick::<u8>(&[]), None);
         assert_eq!(rng.pick(&[9]), Some(&9));
     }
-
-    // `choose!`'s test is tests/choose.rs: an exported macro that calls itself through
-    // `$crate::choose!` is refused inside its own crate (see the macro).
 
     #[test]
     fn shuffle_permutes() {
@@ -298,15 +327,25 @@ mod tests {
     fn matches_the_reference() {
         blaze_sim::check(Config::DEFAULT, |tape| {
             let seed: u64 = tape.int("seed");
-            let n: u64 = tape.int_in(1..=u64::MAX - 1, "n");
+            let n: u64 = tape.int("n");
             let len: usize = tape.int_in(0..=39, "len");
             let mut state = seed;
             let mut rng = SplitMix64::new(seed);
             for _ in 0..16 {
                 assert_eq!(rng.next_u64(), reference(&mut state));
             }
-            assert_eq!(rng.below(n), reference(&mut state) % n);
-            assert_eq!(rng.next_u32(), (reference(&mut state) >> 32) as u32);
+            let mut expected_rng = Kept(state);
+            assert_eq!(rng.below(n), expected_rng.below(n));
+            state = expected_rng.0;
+            let [_, _, _, _, a, b, c, d] = reference(&mut state).to_le_bytes();
+            assert_eq!(rng.next_u32(), u32::from_le_bytes([a, b, c, d]));
+            let [a, b, c, d, e, f, g, h] = (reference(&mut state) >> 11).to_le_bytes();
+            let hi21 = u32::from_le_bytes([e, f, g, h]);
+            let lo32 = u32::from_le_bytes([a, b, c, d]);
+            // Power-of-two scaling is exact and the sum has at most 53 significant bits.
+            let unit = f64::from(hi21) * (1.0 / 2_097_152.0)
+                + f64::from(lo32) * (1.0 / 9_007_199_254_740_992.0);
+            assert_eq!(rng.unit_f64().to_bits(), unit.to_bits());
             assert_eq!(rng.state(), state);
             assert_eq!(mix(seed), reference(&mut seed.wrapping_sub(GAMMA)));
 
@@ -321,8 +360,7 @@ mod tests {
         });
     }
 
-    /// The simulator's and the model checker's draws, as they call them (`below` of a
-    /// nonzero bound, `one_in` of a `u32`, `shuffle`), are the old copy's.
+    /// Simulator and model checker draws match the reference stream.
     #[test]
     fn matches_the_kept_copy() {
         blaze_sim::check(Config::DEFAULT, |tape| {

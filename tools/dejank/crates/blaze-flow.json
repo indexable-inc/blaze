@@ -1,0 +1,148 @@
+{
+  "crate": "blaze-flow",
+  "edition_2026_11_ready": false,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4170,
+  "fixed": [
+    {
+      "pr": 3879,
+      "lane": "H13",
+      "severity": "P0",
+      "summary": "Make OutTargets O(V+E), enforce &out entry invariant, and use forward worklist for cert checking",
+      "mechanism": "Replaced quadratic OutTargets traversal with O(V+E) pass in moves.rs, enforced &out entry invariants in flow.rs, and switched cert.rs to a forward worklist.",
+      "files": [
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-flow/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3902,
+      "lane": "H45",
+      "severity": "P0",
+      "summary": "Fix ViewLoanSet loan_id branch aliasing soundness hole",
+      "mechanism": "Replaced per-branch cloned next_loan_id with a shared overflow-checked ViewLoanCounter (Cell<u32>) borrowed by ViewLoanSet, enforced same-counter merges, deduplicated by loan_id, and preserved immutable parent lineage edges across kill_loan and merge_branch.",
+      "files": [
+        "crates/blaze-flow/src/lib.rs",
+        "crates/blaze-flow/src/view_borrows.rs",
+        "crates/blaze-flow/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3902,
+      "lane": "H45",
+      "severity": "P0",
+      "summary": "Enforce cert &out initialization check on Return terminators and flow-sensitive OutTargets tracking",
+      "mechanism": "Added &out pointee definite-initialization verification at Return in cert.rs and moves.rs, upgraded OutTargets to flow-sensitive tracking across reused temporaries, forwarding, alias deref/drop/linear-obligation/borrow provenance, and storage resets, and fixed indirect drop origin liveness in loans.rs.",
+      "files": [
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/loans.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-flow/src/record.rs",
+        "crates/blaze-flow/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4049,
+      "lane": "H183",
+      "severity": "P1",
+      "summary": "Reject malformed flow tables before analysis and guard packed indices",
+      "mechanism": "Check root, projection, statement, block, operand, loan and origin references before issuing proofs. Bound builder IDs, matrix products, work counters and view loan issuance. Use native-width sparse offsets, share the loan adjacency representation, propagate traversal errors and match suspension statements exhaustively. Remove the solver dead-code allowance.",
+      "files": [
+        "crates/blaze-flow/src/bits.rs",
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/loans.rs",
+        "crates/blaze-flow/src/loans/components.rs",
+        "crates/blaze-flow/src/loans/filter.rs",
+        "crates/blaze-flow/src/loans/points.rs",
+        "crates/blaze-flow/src/loans/solver.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-flow/src/record.rs",
+        "crates/blaze-flow/src/semiring.rs",
+        "crates/blaze-flow/src/soundness_oracle.rs",
+        "crates/blaze-flow/src/suspend.rs",
+        "crates/blaze-flow/src/view_borrows.rs"
+      ]
+    },
+    {
+      "pr": 4076,
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Preserve projection restrictions and coroutine reservations",
+      "mechanism": "Accumulate late projection marks and reject shared-deref exemptions on non-dereferences. Save reservation destinations used by activation after suspension and retain implicit storage until StorageDead. Reviewed loan conflicts, drop liveness, iterative graph walks and Stage-0 syntax statically. Regression fixtures added, uncompiled.",
+      "files": [
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/place_mark_tests.rs",
+        "crates/blaze-flow/src/suspend.rs",
+        "crates/blaze-flow/src/suspend_tests.rs"
+      ]
+    },
+    {
+      "pr": 4120,
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Round bit rows without addition overflow",
+      "mechanism": "Share quotient and remainder arithmetic across flow matrices, certificates and loan propagation. Check adjacent rows and preserve absent-limit behavior. Reviewed allocator, SoA and simulator calls. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-flow/src/bits.rs",
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/loans.rs",
+        "crates/blaze-flow/src/loans/components.rs",
+        "crates/blaze-flow/src/loans/filter.rs",
+        "crates/blaze-flow/src/loans/points.rs",
+        "crates/blaze-flow/src/loans/solver.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-flow/src/record.rs",
+        "crates/blaze-flow/src/semiring.rs",
+        "crates/blaze-flow/src/suspend.rs",
+        "crates/blaze-flow/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H502",
+      "severity": "P1",
+      "summary": "Removed all 296 unwrap, expect, unwrap_err and expect_err calls in scope. Found 0 macro_rules! definitions in scope.",
+      "mechanism": "Test helpers match Option and Result and preserve caller locations and failure details. The public soundness oracle handles fixture construction and formatting failures explicitly. HC12 owns crates/blaze-borrow/src/lower/linear.rs, which was excluded and untouched. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-flow/src/bits.rs",
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/dst_tests.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/lib.rs",
+        "crates/blaze-flow/src/loans.rs",
+        "crates/blaze-flow/src/loans/components.rs",
+        "crates/blaze-flow/src/loans/solver_tests.rs",
+        "crates/blaze-flow/src/place_mark_tests.rs",
+        "crates/blaze-flow/src/semiring.rs",
+        "crates/blaze-flow/src/soundness_oracle.rs",
+        "crates/blaze-flow/src/suspend_tests.rs",
+        "crates/blaze-flow/src/tests.rs",
+        "crates/blaze-flow/src/view_borrows.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 soundness fixes landed in #3902 (H45); marked clean in Wave-3 (#3943)."
+  },
+  "conclusions": [
+    "OutTargets is O(V+E), &out entry invariant is enforced, and cert uses a forward worklist (#3879).",
+    "ViewLoanSet uses a shared overflow-checked ViewLoanCounter, cert/moves enforce &out definite initialization at Return with flow-sensitive OutTargets, and indirect drop origin liveness is fixed (#3902); Wave-3 clean sign-off recorded (#3943).",
+    "H183 source review covered production code only. No known open P0/P1 findings. Infallible row accessors and standalone matrix helpers require validated IDs and dimensions. No compilation or runtime checks ran.",
+    "H286 static review only. Certificate vectors, SoA storage and oracle containers use ordinary contextual cleanup. No requested Stage-0 calls or nested vector or box teardown found.",
+    "H351 ScratchVec pairs cap::Vec with the allocator used for growth. Its Drop implementation releases the buffer with that allocator on every return path. Index and count conversions are explicit and optional predicates use map_or. Public Flow columns, Inits::reached, saved-state fields, loan parts and finding results retain blaze_own::Vec for callers. No compilation or tests.",
+    "H351 P2 files under crates/blaze-flow/src include bits.rs, cert.rs, flow.rs, lib.rs, loans.rs, loans/components.rs, loans/filter.rs, loans/points.rs, loans/solver.rs, moves.rs, record.rs, semiring.rs, soundness_oracle.rs, suspend.rs, view_borrows.rs.",
+    "H391 Packed matrix builders and solvers return cap::Vec with using alloc. Shared linear guards reclaim intermediate matrices. Matrix shape, padding, coordinate, edge and allocation errors return Bound through loans and witness emission. Removed the unused panicking matrix membership helper and added invalid-matrix test cases. Kept ids! because it defines six distinct public tuple structs and their index and Display implementations. Flow columns and exported findings still cross crate boundaries. Static review only, no compilation or tests.",
+    "H391 P2 files under crates/blaze-flow/src include cert.rs, lib.rs, loans.rs, semiring.rs.",
+    "H423 SavedPlan locals and conflicts use cap-backed ScratchVec. Test buffers use guards and FixedString. Retained ids! for the public index types and preserved external Flow and Inits contracts. Static review only, no compilation or tests.",
+    "H449 Replaced ids! with six public tuple structs preserving their derives, index methods and Display prefixes. Removed all 131 numeric casts in tests and reference solvers. Remaining blockers include ScratchVec's Deref and DerefMut in lib.rs, legacy blaze_own::Vec columns in Flow and Inits, direct production indexing in flow tables, bitsets, move and loan analysis, and discarded map_err causes in cert.rs, flow.rs and moves.rs. Tests still import std. Static review only.",
+    "H490 Reviewed #4323 statically. Isolated disconnected predecessors in loans.rs and loans/{points,solver}.rs, preserved loop-carried loans at issuance and restricted suspension and storage conflicts to reachable blocks in suspend.rs. StorageLive invalidates loans on reentry in loans.rs, cert.rs and soundness_oracle.rs. Mixed origin positions in flow.rs retain drop liveness. moves.rs and cert.rs check indexed pointer loads against overlapping moves on drops, output borrows and call destinations. Added regressions in flow.rs, loans/solver_tests.rs, suspend_tests.rs and tests.rs, including a real back-edge for two-phase reservation reset. No builds or tests run."
+  ]
+}

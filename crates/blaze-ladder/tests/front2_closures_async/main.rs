@@ -1,5 +1,9 @@
 //! Consolidated closures, async/futures, coroutines, `dyn`, and fn-pointer integration tests.
 
+#[path = "../support/assertions.rs"]
+mod assertions;
+use assertions::{must_err, must_ok, must_some};
+
 mod front2_async_callables;
 mod front2_await_output;
 mod front2_await_unrelated;

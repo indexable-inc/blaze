@@ -20,7 +20,7 @@ is; "measure" rows name the measurement that decides them, below the tables.
 |---|---|---|---|---|
 | `wait::Parker` (the pool's idle park) parked on std's `thread::park` behind a lock holding the `Thread` | `os_sync_wait_on_address_with_deadline`, `os_sync_wait_on_address`, `os_sync_wake_by_address_any`: a wait on the word's address | The compare and the block are one step in the kernel, as Linux's futex; a wake is one call and takes no lock; the same sans-IO core and DST as Linux (`crates/blaze-core/src/wait/parking.rs`). Time: to measure (M1) | Public header since macOS 14.4; older systems do not start blaze. Same on Intel | **In use**: `crates/blaze-core/src/wait/macos.rs` |
 | the same | `__ulock_wait2` / `__ulock_wake` (private) | Nothing over the row above: `os_sync_*` is its documented face, with an absolute Mach deadline where `__ulock_wait2` takes a length | Operation numbers are XNU's to change | Not used: the public call is the better |
-| `blaze_core::lock` is blaze's own word lock (`crates/blaze-core/src/lock.rs`), whose slow path waits on an address | `os_unfair_lock` | Priority inheritance on a contended wait; the fast path is one compare-and-swap either way | A port of the lock | Measure (M2): only if `lock_waits` shows park time |
+| `blaze_core::lock` is blaze's own word lock (`crates/blaze-lock/src/raw.rs`), whose slow path waits on an address | `os_unfair_lock` | Priority inheritance on a contended wait; the fast path is one compare-and-swap either way | A port of the lock | Measure (M2): only if `lock_waits` shows park time |
 | `wait::sleep_until` | `mach_wait_until` to an absolute `mach_absolute_time` | No relative restart | Stable Mach call | In use: `crates/blaze-core/src/wait/macos.rs` |
 
 ## The event loop

@@ -13,7 +13,7 @@ fn bump(by: u32) -> u32 {
     })
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     bump(1);
     bump(2);
     LOG.with_borrow_mut(|log| log.push("main".to_string()));
@@ -24,14 +24,17 @@ fn main() {
                 bump(i)
             })
             .join()
-            .unwrap()
+            .map_err(|err| format!("counter thread panicked: {err:?}"))
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     println!("main {}", COUNTER.get());
     println!("others {others:?}");
     LOG.with_borrow(|log| println!("log {log:?}"));
-    let fresh = thread::spawn(|| LOG.with_borrow(|log| log.len())).join().unwrap();
+    let fresh = thread::spawn(|| LOG.with_borrow(|log| log.len()))
+        .join()
+        .map_err(|err| format!("log thread panicked: {err:?}"))?;
     println!("fresh log {fresh}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -39,8 +42,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn own_counter() {
-        assert_eq!(thread::spawn(|| bump(5)).join().unwrap(), 5);
+    fn own_counter() -> Result<(), String> {
+        let count = thread::spawn(|| bump(5)).join().map_err(|err| format!("counter thread panicked: {err:?}"))?;
+        assert_eq!(count, 5);
+        Ok(())
     }
 
     #[test]

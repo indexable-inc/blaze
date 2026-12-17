@@ -32,7 +32,7 @@ use crate::core_meter::{CoreUtilization, write_core_meter};
 use crate::dashboard::{
     FixedStr, RowWriter, bar_eighths, format_timer, push_row, render_rule, sorted_indices, write_progress_bar,
 };
-use crate::encode::{columns as str_cols, encode_erase_lines};
+use crate::encode::{alt_frame, columns as str_cols, encode_erase_lines, painted as write_styled};
 use crate::osc_progress::{OscProgress, write_osc_progress};
 use crate::run_line::{LineBuf, RUN_EVERY_MS, RUN_QUIET_MS};
 
@@ -545,35 +545,36 @@ impl TestTuiSnapshot {
     }
 
     pub fn push_recent(&mut self, row: RecentTestRow) {
-        let len = usize::from(self.recent_count).min(MAX_RECENT_COMPLETED);
-        let shift_end = len.min(MAX_RECENT_COMPLETED.saturating_sub(1));
-        for i in (0..shift_end).rev() {
-            self.recent[i + 1] = self.recent[i];
-        }
-        self.recent[0] = row;
-        if len < MAX_RECENT_COMPLETED {
+        let len = usize::from(self.recent_count.saturating_add(1));
+        let mut next = row;
+        self.recent_count = 0;
+        for slot in self.recent.iter_mut().take(len) {
+            core::mem::swap(slot, &mut next);
             self.recent_count = self.recent_count.saturating_add(1);
         }
     }
 
     pub fn suites(&self) -> &[SuiteRow] {
-        let len = usize::from(self.suite_count).min(MAX_SUITES);
-        &self.suites[..len]
+        self.suites.get(..usize::from(self.suite_count)).unwrap_or(&self.suites)
+    }
+
+    fn suite_mut(&mut self, suite_idx: u8) -> Option<&mut SuiteRow> {
+        if suite_idx >= self.suite_count {
+            return None;
+        }
+        self.suites.get_mut(usize::from(suite_idx))
     }
 
     pub fn executing(&self) -> &[RunningTestSlot] {
-        let len = usize::from(self.executing_count).min(MAX_RUNNING_TESTS);
-        &self.executing[..len]
+        self.executing.get(..usize::from(self.executing_count)).unwrap_or(&self.executing)
     }
 
     pub fn failures(&self) -> &[FailedPreview] {
-        let len = usize::from(self.failure_count).min(MAX_FAILED_PREVIEW);
-        &self.failures[..len]
+        self.failures.get(..usize::from(self.failure_count)).unwrap_or(&self.failures)
     }
 
     pub fn recent(&self) -> &[RecentTestRow] {
-        let len = usize::from(self.recent_count).min(MAX_RECENT_COMPLETED);
-        &self.recent[..len]
+        self.recent.get(..usize::from(self.recent_count)).unwrap_or(&self.recent)
     }
 }
 
@@ -611,7 +612,7 @@ impl TestTuiLayout {
 
     /// Left pane width in Wide mode: `(cols * 44 / 100).clamp(38, 60)`.
     pub fn wide_left_width(cols: u16) -> usize {
-        (usize::from(cols) * 44 / 100).clamp(38, 60)
+        (usize::from(cols).saturating_mul(44) / 100).clamp(38, 60)
     }
 }
 
@@ -679,6 +680,8 @@ pub struct TestTuiOpts<'a> {
 pub struct TestTui {
     caps: Caps,
     snapshot: TestTuiSnapshot,
+    // Parallel to snapshot.executing, kept out of the public display snapshot.
+    name_tails: [u64; MAX_RUNNING_TESTS],
     now_ms: u64,
     in_alt_screen: bool,
     drawn_inline_rows: u16,
@@ -697,6 +700,7 @@ impl TestTui {
         Self {
             caps: opts.caps,
             snapshot,
+            name_tails: [0; MAX_RUNNING_TESTS],
             now_ms: 0,
             in_alt_screen: false,
             drawn_inline_rows: 0,
@@ -726,9 +730,7 @@ impl TestTui {
     pub fn seed_suite_counts(&mut self, suite_idx: u8, reused: u32, ignored: u32) {
         self.snapshot.reused = self.snapshot.reused.saturating_add(reused);
         self.snapshot.ignored = self.snapshot.ignored.saturating_add(ignored);
-        if let Some(suite) = self.snapshot.suites.get_mut(usize::from(suite_idx))
-            && usize::from(suite_idx) < usize::from(self.snapshot.suite_count)
-        {
+        if let Some(suite) = self.snapshot.suite_mut(suite_idx) {
             suite.reused = suite.reused.saturating_add(reused);
             suite.ignored = suite.ignored.saturating_add(ignored);
             suite.refresh_state(0, 0);
@@ -740,14 +742,13 @@ impl TestTui {
     pub fn test_started(&mut self, now_ms: u64, suite_idx: u8, test_name: &str) {
         self.advance_clock(now_ms);
         let mut suite_name = FixedStr::EMPTY;
-        if let Some(suite) = self.snapshot.suites.get_mut(usize::from(suite_idx))
-            && usize::from(suite_idx) < usize::from(self.snapshot.suite_count)
-        {
+        let (made, found) = (self.snapshot.jit_made, self.snapshot.jit_found);
+        if let Some(suite) = self.snapshot.suite_mut(suite_idx) {
             if suite.started_at_ms.is_none() {
                 suite.started_at_ms = Some(self.now_ms);
             }
             suite.running = suite.running.saturating_add(1);
-            suite.refresh_state(self.snapshot.jit_made, self.snapshot.jit_found);
+            suite.refresh_state(made, found);
             suite_name = suite.name;
         }
         self.snapshot.running_count = self.snapshot.running_count.saturating_add(1);
@@ -759,21 +760,32 @@ impl TestTui {
             elapsed_ms: 0,
             started_at_ms: self.now_ms,
         };
-        let _ = self.snapshot.push_executing(slot);
+        let index = usize::from(self.snapshot.executing_count);
+        if self.snapshot.push_executing(slot) {
+            if let Some(key) = self.name_tails.get_mut(index) {
+                *key = name_tail_key(test_name, &slot.name);
+            }
+        }
         self.changed = true;
     }
 
     /// Records that a test in `suite_idx` finished at `now_ms` with `outcome`.
     pub fn test_finished(&mut self, now_ms: u64, suite_idx: u8, test_name: &str, outcome: TestOutcome<'_>) {
         self.advance_clock(now_ms);
-        let was_running = self.remove_executing(suite_idx, test_name);
+        let ran = matches!(outcome, TestOutcome::Pass { .. } | TestOutcome::Fail { .. });
+        let elapsed = self.remove_executing(suite_idx, test_name);
+        // Cached and skipped results need not have a corresponding start.
+        let overflow = ran && elapsed.is_none() && self.snapshot.extra_executing > 0;
+        if overflow {
+            self.snapshot.extra_executing -= 1;
+        }
+        let was_running = elapsed.is_some() || overflow;
         if was_running {
             self.snapshot.running_count = self.snapshot.running_count.saturating_sub(1);
         }
         let mut suite_name = FixedStr::EMPTY;
-        if let Some(suite) = self.snapshot.suites.get_mut(usize::from(suite_idx))
-            && usize::from(suite_idx) < usize::from(self.snapshot.suite_count)
-        {
+        let (made, found) = (self.snapshot.jit_made, self.snapshot.jit_found);
+        if let Some(suite) = self.snapshot.suite_mut(suite_idx) {
             suite_name = suite.name;
             if was_running {
                 suite.running = suite.running.saturating_sub(1);
@@ -788,7 +800,7 @@ impl TestTui {
                 TestOutcome::Ignored => suite.ignored = suite.ignored.saturating_add(1),
                 TestOutcome::NotRun { .. } => suite.not_run = suite.not_run.saturating_add(1),
             }
-            suite.refresh_state(self.snapshot.jit_made, self.snapshot.jit_found);
+            suite.refresh_state(made, found);
         }
         let (kind, duration_ms, failure) = match outcome {
             TestOutcome::Pass { duration_ms, not_cached } => {
@@ -815,6 +827,13 @@ impl TestTui {
                 self.snapshot.not_run = self.snapshot.not_run.saturating_add(1);
                 (CompletedTestKind::NotRun, 0, Some(reason))
             }
+        };
+        // The CLI derives duration from the displayed name. For clipped names its
+        // lookup misses, but the matching live slot still carries the elapsed time.
+        let duration_ms = if ran && duration_ms == 0 && test_name.len() > TEST_NAME_BYTES {
+            elapsed.unwrap_or(duration_ms)
+        } else {
+            duration_ms
         };
         if let Some(reason) = failure {
             let preview = FailedPreview::new(suite_name.as_str(), test_name, reason, duration_ms);
@@ -852,16 +871,16 @@ impl TestTui {
     pub fn advance_clock(&mut self, now_ms: u64) {
         self.now_ms = self.now_ms.max(now_ms);
         self.snapshot.elapsed_ms = self.now_ms;
-        let exec_len = usize::from(self.snapshot.executing_count).min(MAX_RUNNING_TESTS);
-        for slot in &mut self.snapshot.executing[..exec_len] {
+        let exec_len = usize::from(self.snapshot.executing_count);
+        for slot in self.snapshot.executing.iter_mut().take(exec_len) {
             slot.elapsed_ms = self.now_ms.saturating_sub(slot.started_at_ms);
         }
-        let suite_len = usize::from(self.snapshot.suite_count).min(MAX_SUITES);
-        for suite in &mut self.snapshot.suites[..suite_len] {
-            if suite.running > 0
-                && let Some(started) = suite.started_at_ms
-            {
-                suite.elapsed_ms = self.now_ms.saturating_sub(started);
+        let suite_len = usize::from(self.snapshot.suite_count);
+        for suite in self.snapshot.suites.iter_mut().take(suite_len) {
+            if suite.running > 0 {
+                if let Some(started) = suite.started_at_ms {
+                    suite.elapsed_ms = self.now_ms.saturating_sub(started);
+                }
             }
         }
     }
@@ -897,25 +916,22 @@ impl TestTui {
     /// off-TTY silence (`!caps.live`), and `RUN_EVERY_MS` throttling.
     pub fn frame(&mut self, now_ms: u64) -> Option<TestTuiAction<'_>> {
         self.advance_clock(now_ms);
-        if self.over || !self.caps.live || self.caps.cols < MIN_COLS || self.now_ms < RUN_QUIET_MS {
+        if self.over || !self.caps.live || self.now_ms < RUN_QUIET_MS {
             return None;
+        }
+        if self.caps.cols < MIN_COLS || self.caps.rows == 0 {
+            return self.clear_drawn();
         }
         let layout = TestTuiLayout::for_size(self.caps.cols, self.caps.rows);
         let wants_alt = layout.uses_alt_screen();
         let entering_alt = wants_alt && !self.in_alt_screen;
-        let leaving_alt = !wants_alt && self.in_alt_screen;
-        if leaving_alt {
-            self.in_alt_screen = false;
-            self.drawn_inline_rows = 0;
-            self.last_draw_ms = None;
-            self.changed = true;
-            return Some(TestTuiAction::LeaveAltScreen);
+        if !wants_alt && self.in_alt_screen {
+            return self.clear_drawn();
         }
         let tenth = self.now_ms / 100;
         let rested = entering_alt
-            || self.last_draw_ms.is_none_or(|at| self.now_ms.saturating_sub(at) >= RUN_EVERY_MS);
-        let on_screen = self.in_alt_screen || self.drawn_inline_rows > 0;
-        if !rested || (on_screen && !self.changed && tenth == self.tenth) {
+            || self.last_draw_ms.map_or(true, |at| self.now_ms.saturating_sub(at) >= RUN_EVERY_MS);
+        if !rested || (self.is_drawn() && !self.changed && tenth == self.tenth) {
             return None;
         }
         self.last_draw_ms = Some(self.now_ms);
@@ -961,48 +977,71 @@ impl TestTui {
     /// was ever drawn (e.g. `< 150 ms` fast exit or off-TTY).
     pub fn finish(&mut self) -> Option<TestTuiAction<'static>> {
         self.over = true;
+        self.clear_drawn()
+    }
+
+    fn clear_drawn(&mut self) -> Option<TestTuiAction<'static>> {
+        self.last_draw_ms = None;
         if core::mem::replace(&mut self.in_alt_screen, false) {
             self.drawn_inline_rows = 0;
             return Some(TestTuiAction::LeaveAltScreen);
         }
+        // An empty viewport needs an OSC clear without cursor movement or row erasure.
         let rows = core::mem::replace(&mut self.drawn_inline_rows, 0);
         if rows > 0 {
+            let rows = if self.caps.cols == 0 { 0 } else { rows.min(self.caps.rows) };
             Some(TestTuiAction::EraseInline { rows })
         } else {
             None
         }
     }
 
-    fn remove_executing(&mut self, suite_idx: u8, test_name: &str) -> bool {
-        let len = usize::from(self.snapshot.executing_count).min(MAX_RUNNING_TESTS);
-        let pos = self.snapshot.executing[..len]
+    fn remove_executing(&mut self, suite_idx: u8, test_name: &str) -> Option<u64> {
+        let executing = self.snapshot.executing();
+        let preview = FixedStr::<TEST_NAME_BYTES>::new(test_name);
+        let tail = name_tail_key(test_name, &preview);
+        let idx = executing
             .iter()
-            .position(|slot| {
+            .zip(&self.name_tails)
+            .position(|(slot, &key)| {
                 slot.kind == RunningSlotKind::Test
                     && slot.suite_idx == suite_idx
-                    && slot.name.as_str() == test_name
-            });
-        let Some(idx) = pos else {
-            if self.snapshot.extra_executing > 0 {
-                self.snapshot.extra_executing = self.snapshot.extra_executing.saturating_sub(1);
-                return true;
-            }
-            return false;
-        };
-        // Shift left to preserve deterministic start order.
-        for i in idx + 1..len {
-            self.snapshot.executing[i - 1] = self.snapshot.executing[i];
+                    && slot.name == preview
+                    && key == tail
+            })?;
+        // Shift both columns left in start order, clearing the vacated last row.
+        let len = executing.len();
+        let slots = self.snapshot.executing.get_mut(idx..len)?;
+        let keys = self.name_tails.get_mut(idx..len)?;
+        let mut removed = RunningTestSlot::EMPTY;
+        let mut removed_key = 0;
+        for (slot, key) in slots.iter_mut().zip(keys).rev() {
+            core::mem::swap(slot, &mut removed);
+            core::mem::swap(key, &mut removed_key);
         }
-        if len > 0 {
-            self.snapshot.executing[len - 1] = RunningTestSlot::EMPTY;
-            self.snapshot.executing_count = self.snapshot.executing_count.saturating_sub(1);
-        }
-        true
+        self.snapshot.executing_count -= 1;
+        Some(removed.elapsed_ms)
     }
 }
 
-/// Computes row count for the compact inline Test TUI block (`1..=5` rows, clamped to terminal height).
+// A bounded FNV-1a fingerprint distinguishes names sharing the same display prefix.
+fn name_tail_key(name: &str, preview: &FixedStr<TEST_NAME_BYTES>) -> u64 {
+    if name.len() <= TEST_NAME_BYTES {
+        return 0;
+    }
+    let tail = name.bytes().skip(preview.as_str().len());
+    // FNV-1a is defined modulo 2^64.
+    let hash = tail.fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    hash.max(1)
+}
+
+/// Computes row count for the compact inline Test TUI block (up to three rows).
 pub(crate) fn compact_inline_rows(snap: &TestTuiSnapshot, term_rows: u16) -> u16 {
+    if term_rows == 0 {
+        return 0;
+    }
     let mut rows = 1u16;
     if snap.running_count > 0 || snap.jit_active {
         rows = rows.saturating_add(1);
@@ -1010,11 +1049,7 @@ pub(crate) fn compact_inline_rows(snap: &TestTuiSnapshot, term_rows: u16) -> u16
     if snap.failure_count > 0 {
         rows = rows.saturating_add(1);
     }
-    if term_rows > 0 {
-        rows.min(term_rows.saturating_sub(1).max(1))
-    } else {
-        rows
-    }
+    rows.min(term_rows.saturating_sub(1).max(1))
 }
 
 /// Encodes a [`TestTuiAction`] onto `out` (zero allocations, tmux-safe, balanced sync updates).
@@ -1024,13 +1059,16 @@ pub fn encode_test_tui_action(
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
     let progress = match action {
-        TestTuiAction::EnterAltScreen(frame) | TestTuiAction::DrawAltScreen(frame) => {
-            if matches!(action, TestTuiAction::EnterAltScreen(_)) {
-                if frame.prev_inline_rows > 0 {
-                    encode_erase_lines(frame.prev_inline_rows, out)?;
-                }
-                out.write_str("\x1b[?1049h\x1b[?25l")?;
-            }
+        TestTuiAction::EnterAltScreen(frame)
+        | TestTuiAction::DrawAltScreen(frame)
+        | TestTuiAction::DrawInline { frame, .. }
+            if frame.cols == 0 || frame.rows == 0 => return Ok(()),
+        TestTuiAction::EnterAltScreen(frame) => {
+            let prev_rows = frame.prev_inline_rows.min(frame.rows);
+            alt_frame(out, Some(prev_rows), |out| render_test_rows(frame, terminal, out))?;
+            frame.osc_progress()
+        }
+        TestTuiAction::DrawAltScreen(frame) => {
             encode_test_tui_frame(frame, terminal, out)?;
             frame.osc_progress()
         }
@@ -1059,7 +1097,7 @@ pub(crate) fn encode_test_tui_inline(
 ) -> fmt::Result {
     let budget = usize::from(frame.cols).saturating_sub(1);
     let new_rows = compact_inline_rows(frame.snapshot, frame.rows);
-    let max_rows = new_rows.max(prev_rows);
+    let max_rows = new_rows.max(prev_rows.min(frame.rows));
     if max_rows <= 1 {
         out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
         let mut row = RowWriter::new(out, budget);
@@ -1101,7 +1139,18 @@ pub fn encode_test_tui_frame(
     terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
-    let total_rows = usize::from(frame.rows).max(1);
+    if frame.cols == 0 || frame.rows == 0 {
+        return Ok(());
+    }
+    alt_frame(out, None, |out| render_test_rows(frame, terminal, out))
+}
+
+fn render_test_rows(
+    frame: &TestTuiFrame<'_>,
+    terminal: &Terminal,
+    out: &mut dyn fmt::Write,
+) -> fmt::Result {
+    let total_rows = usize::from(frame.rows);
     let budget = usize::from(frame.cols).saturating_sub(1);
     let layout = frame.layout();
     let wide_left = if layout == TestTuiLayout::Wide {
@@ -1115,10 +1164,10 @@ pub fn encode_test_tui_frame(
     });
     let (exec_order, exec_count) =
         sorted_indices::<MAX_RUNNING_TESTS, _, _>(frame.snapshot.executing(), |slot| Reverse(slot.elapsed_ms));
+    let suite_order = suite_order.get(..suite_count).ok_or(fmt::Error)?;
+    let exec_order = exec_order.get(..exec_count).ok_or(fmt::Error)?;
     let has_failures = frame.snapshot.failure_count > 0 || frame.snapshot.extra_failures > 0;
     let footer_rows = if has_failures { 3usize } else { 2usize };
-
-    out.write_str("\x1b[?2026h\x1b[?7l\x1b[H")?;
 
     let mut row_idx = 0usize;
     let emit_row = |idx: &mut usize,
@@ -1175,8 +1224,8 @@ pub fn encode_test_tui_frame(
                 budget,
                 frame,
                 terminal,
-                &suite_order[..suite_count],
-                &exec_order[..exec_count],
+                suite_order,
+                exec_order,
                 out,
             )?;
         }
@@ -1188,8 +1237,8 @@ pub fn encode_test_tui_frame(
                 budget,
                 frame,
                 terminal,
-                &suite_order[..suite_count],
-                &exec_order[..exec_count],
+                suite_order,
+                exec_order,
                 out,
             )?;
         }
@@ -1215,7 +1264,7 @@ pub fn encode_test_tui_frame(
         row_idx += 1;
     }
 
-    out.write_str("\x1b[?7h\x1b[?2026l")
+    Ok(())
 }
 
 /// Duration heat token for an executing test:
@@ -1267,7 +1316,7 @@ fn render_header_title(
     let target = snap.target.as_str();
     if !target.is_empty() {
         let room = if show_right {
-            row.budget.saturating_sub(row.used + right_w + 3)
+            row.remaining().saturating_sub(right_w + 3)
         } else {
             row.remaining().saturating_sub(1)
         };
@@ -1279,7 +1328,7 @@ fn render_header_title(
 
     if show_right {
         let target_col = row.budget.saturating_sub(right_w);
-        if target_col >= row.used + 2 {
+        if target_col.saturating_sub(row.used) >= 2 {
             row.pad_to(target_col)?;
             row.write_painted(terminal, Token::Number, timer.as_str())?;
             row.write_painted(terminal, Token::Dim, sep)?;
@@ -1403,7 +1452,8 @@ fn render_wide_body(
     let show_jit = should_show_jit_slot(frame.snapshot);
     let active_rows = usize::from(show_jit)
         .saturating_add(exec_order.len())
-        .saturating_add(usize::from(frame.snapshot.extra_executing))
+        // All untracked tests share one overflow row.
+        .saturating_add(usize::from(frame.snapshot.extra_executing > 0))
         .max(1);
     // Reserve space for recent nextest-style completed rows below active executing rows when
     // vertical room permits, never crowding out live executing tests.
@@ -1439,16 +1489,14 @@ fn render_wide_body(
             let mut right = RowWriter::new(out, right_w);
             if r == 0 {
                 render_executing_header(&mut right, frame, terminal)?;
-            } else if let Some(rec_start) = recent_start_row
-                && r - 1 >= rec_start
-            {
+            } else if let Some(rec_start) = recent_start_row.filter(|&start| r - 1 >= start) {
                 let rel = (r - 1) - rec_start;
                 if rel == 0 {
                     render_recent_header(&mut right, recent.len(), terminal)?;
                 } else if let Some(entry) = recent.get(rel - 1) {
                     render_recent_row(&mut right, entry, frame.unicode, terminal)?;
                 }
-            } else if recent_start_row.is_none_or(|rec_start| r - 1 < rec_start.saturating_sub(1)) {
+            } else if recent_start_row.map_or(true, |rec_start| r - 1 < rec_start.saturating_sub(1)) {
                 render_executing_slot(&mut right, r - 1, exec_data_rows, exec_order, executing, show_jit, frame, terminal)?;
             }
         }
@@ -1476,7 +1524,8 @@ fn render_medium_body(
     let exec_rows = if body_rows <= 3 {
         body_rows
     } else {
-        (body_rows * 60 / 100).max(3).min(body_rows.saturating_sub(2))
+        let share = (body_rows / 5) * 3 + (body_rows % 5) * 3 / 5;
+        share.max(3).min(body_rows - 2)
     };
     let suite_rows = body_rows.saturating_sub(exec_rows);
 
@@ -1588,9 +1637,9 @@ fn render_suite_slot(
         return Ok(());
     }
     let total_suites = order.len().saturating_add(usize::from(frame.snapshot.extra_suites));
-    let overflow = total_suites > data_rows;
-    if overflow && item_row + 1 == data_rows {
-        let omitted = total_suites.saturating_sub(data_rows.saturating_sub(1));
+    let overflow = total_suites > data_rows || frame.snapshot.extra_suites > 0;
+    if overflow && item_row == order.len().min(data_rows.saturating_sub(1)) {
+        let omitted = total_suites.saturating_sub(item_row);
         let mut msg = LineBuf::<32>::new();
         let dots = if frame.unicode { "…" } else { "..." };
         write!(msg, " {dots} +{omitted} more suites")?;
@@ -1637,7 +1686,7 @@ fn render_suite_row(
     row.write_painted_trunc(terminal, Token::Waiting, suite.name.as_str(), name_room.max(6), frame.unicode)?;
 
     let bar_start = row.budget.saturating_sub(right_w + 1);
-    if bar_start >= row.used + 1 {
+    if bar_start > row.used {
         row.pad_to(bar_start)?;
         let eighths = bar_eighths(suite.done(), suite.total, 100, suite.running > 0, mini_cells);
         write_progress_bar(row, terminal, frame.unicode, eighths, mini_cells, suite.failed > 0 || suite.not_run > 0)?;
@@ -1664,7 +1713,8 @@ fn render_executing_slot(
     terminal: &Terminal,
 ) -> fmt::Result {
     let jit_rows = usize::from(show_jit);
-    let total_items = jit_rows.saturating_add(order.len()).saturating_add(usize::from(frame.snapshot.extra_executing));
+    let tracked = jit_rows.saturating_add(order.len());
+    let total_items = tracked.saturating_add(usize::from(frame.snapshot.extra_executing));
     if total_items == 0 {
         if item_row == 0 {
             row.write_plain(" ")?;
@@ -1675,10 +1725,9 @@ fn render_executing_slot(
     if show_jit && item_row == 0 {
         return render_jit_row(row, frame, terminal);
     }
-    let overflow = total_items > data_rows;
-    if overflow && item_row + 1 == data_rows {
-        let shown_before = data_rows.saturating_sub(1);
-        let omitted = total_items.saturating_sub(shown_before);
+    let overflow = total_items > data_rows || frame.snapshot.extra_executing > 0;
+    if overflow && item_row == tracked.min(data_rows.saturating_sub(1)) {
+        let omitted = total_items.saturating_sub(item_row);
         let mut msg = LineBuf::<36>::new();
         let dots = if frame.unicode { "…" } else { "..." };
         write!(msg, " {dots} +{omitted} more executing")?;
@@ -1718,7 +1767,7 @@ fn render_jit_row(row: &mut RowWriter<'_>, frame: &TestTuiFrame<'_>, terminal: &
     row.write_plain(" ")?;
     row.write_painted(terminal, tag_token, tag)?;
 
-    let content_room = row.budget.saturating_sub(row.used + timer_w + 2);
+    let content_room = row.remaining().saturating_sub(timer_w + 2);
     let detail_w = str_cols(detail.as_str());
     if !sym.is_empty() && detail_w + str_cols(sep) + 8 <= content_room {
         row.write_painted(terminal, Token::Emphasis, detail.as_str())?;
@@ -1730,7 +1779,7 @@ fn render_jit_row(row: &mut RowWriter<'_>, frame: &TestTuiFrame<'_>, terminal: &
     }
 
     let timer_col = row.budget.saturating_sub(timer_w);
-    if timer_col >= row.used + 1 {
+    if timer_col > row.used {
         row.pad_to(timer_col)?;
         row.write_painted(terminal, Token::Dim, timer.as_str())?;
     }
@@ -1759,11 +1808,10 @@ fn render_running_test_row(
         RunningSlotKind::Jit { made, found } => {
             let loading_only = made == 0 && found > 0;
             let (tag, tag_token) = if loading_only { ("[cache] ", Token::Path) } else { ("[jit] ", Token::Warning) };
-            let mut body = LineBuf::<96>::new();
-            let suite = slot.suite.as_str();
-            if !suite.is_empty() {
-                body.write_str(suite)?;
-                body.write_str(sep)?;
+            // Longest suffix is two separators, "loading cached", a u32 and " found".
+            let mut body = LineBuf::<{ SUITE_NAME_BYTES + 38 }>::new();
+            if !slot.suite.is_empty() {
+                write!(body, "{}{sep}", slot.suite)?;
             }
             if loading_only {
                 write!(body, "loading cached{sep}{found} found")?;
@@ -1774,7 +1822,7 @@ fn render_running_test_row(
             }
             row.write_plain(" ")?;
             row.write_painted(terminal, tag_token, tag)?;
-            let room = row.budget.saturating_sub(row.used + dur_w + 2);
+            let room = row.remaining().saturating_sub(dur_w + 2);
             row.write_painted_trunc(terminal, Token::Code, body.as_str(), room, frame.unicode)?;
         }
         RunningSlotKind::Test => {
@@ -1782,7 +1830,7 @@ fn render_running_test_row(
             let glyph_token = if eff_ms >= SLOW_TEST_WARN_MS { Token::Warning } else { Token::Running };
             row.write_plain(" ")?;
             row.write_painted(terminal, glyph_token, glyph)?;
-            let room = row.budget.saturating_sub(row.used + dur_w + 2);
+            let room = row.remaining().saturating_sub(dur_w + 2);
             let suite = slot.suite.as_str();
             let name = slot.name.as_str();
             if !suite.is_empty() && !name.is_empty() {
@@ -1804,7 +1852,7 @@ fn render_running_test_row(
     }
 
     let timer_col = row.budget.saturating_sub(dur_w);
-    if timer_col >= row.used + 1 {
+    if timer_col > row.used {
         row.pad_to(timer_col)?;
         row.write_painted(terminal, heat, dur_label.as_str())?;
     }
@@ -1831,14 +1879,14 @@ fn render_failures_strip(
             }
             row.write_painted(terminal, Token::Dim, ", ")?;
         }
-        let mut entry = LineBuf::<160>::new();
+        let mut entry = LineBuf::<{ SUITE_NAME_BYTES + TEST_NAME_BYTES + FAIL_REASON_BYTES + 4 }>::new();
         if !f.suite.is_empty() && !f.name.as_str().starts_with(f.suite.as_str()) {
-            let _ = write!(entry, "{}/{}", f.suite.as_str(), f.name.as_str());
+            write!(entry, "{}/{}", f.suite, f.name)?;
         } else {
-            let _ = entry.write_str(f.name.as_str());
+            write!(entry, "{}", f.name)?;
         }
         if !f.reason.is_empty() && i == 0 {
-            let _ = write!(entry, " ({})", f.reason.as_str());
+            write!(entry, " ({})", f.reason)?;
         }
         let rem = row.remaining();
         if i == 0 {
@@ -1848,7 +1896,7 @@ fn render_failures_strip(
         } else {
             let left = total_fail.saturating_sub(i);
             let mut more = LineBuf::<20>::new();
-            let _ = write!(more, "+{left} more");
+            write!(more, "+{left} more")?;
             if row.remaining() >= str_cols(more.as_str()) {
                 row.write_painted(terminal, Token::Dim, more.as_str())?;
             }
@@ -1879,7 +1927,7 @@ fn render_footer_row(
         } else {
             write!(jit, "compiling{sep}{} made", snap.jit_made)?;
         }
-        let room = row.budget.saturating_sub(row.used + hint_w + 4);
+        let room = row.remaining().saturating_sub(hint_w + 4);
         row.write_painted_trunc(terminal, Token::Dim, jit.as_str(), room, frame.unicode)?;
         wrote_any = true;
     }
@@ -1892,7 +1940,7 @@ fn render_footer_row(
             if snap.not_cached == 1 { "test" } else { "tests" }
         )?;
         let needed = str_cols(nc.as_str()) + if wrote_any { str_cols(sep) } else { 0 };
-        if row.used + needed + hint_w + 3 <= row.budget {
+        if needed + hint_w + 3 <= row.remaining() {
             if wrote_any {
                 row.write_painted(terminal, Token::Dim, sep)?;
             }
@@ -1901,12 +1949,12 @@ fn render_footer_row(
         }
     }
     if !wrote_any {
-        let room = row.budget.saturating_sub(row.used + hint_w + 4);
+        let room = row.remaining().saturating_sub(hint_w + 4);
         row.write_painted_trunc(terminal, Token::Dim, "running test suites", room, frame.unicode)?;
     }
 
     let hint_col = row.budget.saturating_sub(hint_w);
-    if hint_col >= row.used + 2 {
+    if hint_col.saturating_sub(row.used) >= 2 {
         row.pad_to(hint_col)?;
         row.write_painted(terminal, Token::Dim, hint)?;
     }
@@ -1926,13 +1974,6 @@ fn render_compact_executing_line(
     }
 }
 
-fn write_styled(out: &mut dyn fmt::Write, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
-    match terminal.sgr(token) {
-        "" => out.write_str(text),
-        code => write!(out, "\x1b[{code}m{text}\x1b[0m"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use blaze_report::{
@@ -1943,9 +1984,9 @@ mod tests {
     use blaze_sim::{Config as SimConfig, check};
 
     use super::*;
+    use crate::dashboard_tests::strip_escapes;
 
     const ENCODED_CAP: usize = 65_536;
-    const PLAIN_CAP: usize = 32_768;
 
     fn rich_terminal(progress: bool) -> Terminal {
         Terminal {
@@ -1956,57 +1997,6 @@ mod tests {
             ground: Ground::Dark,
             ..Terminal::PIPE
         }
-    }
-
-    fn strip_escapes(raw: &str) -> LineBuf<PLAIN_CAP> {
-        let mut out = LineBuf::<PLAIN_CAP>::new();
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == 0x1b && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'[' => {
-                        i += 2;
-                        while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
-                            i += 1;
-                        }
-                        if i < bytes.len() {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    b']' => {
-                        i += 2;
-                        while i < bytes.len() && bytes[i] != 0x07 {
-                            i += 1;
-                        }
-                        if i < bytes.len() {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    b'P' => {
-                        i += 2;
-                        while i + 1 < bytes.len() && !(bytes[i] == 0x1b && bytes[i + 1] == b'\\') {
-                            i += 1;
-                        }
-                        i = (i + 2).min(bytes.len());
-                        continue;
-                    }
-                    _ => {
-                        i += 2;
-                        continue;
-                    }
-                }
-            }
-            if let Some(ch) = raw[i..].chars().next() {
-                out.write_char(ch).expect("plain buffer fits");
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        out
     }
 
     fn sample_tui(cols: u16, rows: u16, unicode: bool) -> TestTui {
@@ -2057,8 +2047,9 @@ mod tests {
             let raw_str = raw.as_str();
 
             // Balanced sync updates, autowrap off/on, EL-only (zero \x1b[2J), OSC 9;4 Error state (since 1 failed).
-            assert!(raw_str.contains("\x1b[?2026h"));
-            assert!(raw_str.contains("\x1b[?2026l"));
+            assert!(raw_str.starts_with("\x1b[?2026h\x1b[?1049h"));
+            assert_eq!(raw_str.matches("\x1b[?2026h").count(), 1);
+            assert_eq!(raw_str.matches("\x1b[?2026l").count(), 1);
             assert!(!raw_str.contains("\x1b[2J"), "ED \\x1b[2J is forbidden");
             assert!(raw_str.contains("\x1b]9;4;2;"), "expected OSC 9;4 error bar when a test failed: {raw_str:?}");
             // Amber slow-test highlight SGR appears for > 5s test.
@@ -2105,6 +2096,75 @@ mod tests {
             encode_test_tui_action(&exit, &term, &mut exit_raw).expect("exit encode");
             assert_eq!(exit_raw.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07");
         }
+    }
+
+    #[test]
+    fn tall_panes_count_untracked_rows_once_and_keep_recent_results() {
+        let mut snap = TestTuiSnapshot::EMPTY;
+        for _ in 0..=MAX_SUITES {
+            snap.push_suite(SuiteRow::new("suite", 1));
+        }
+        for _ in 0..MAX_RUNNING_TESTS + 25 {
+            snap.push_executing(RunningTestSlot::test(0, "suite", "界", 0, 0));
+        }
+        snap.running_count = 89;
+        snap.push_recent(RecentTestRow::new(CompletedTestKind::Pass, "suite", "done", 1));
+        let frame = TestTuiFrame {
+            snapshot: &snap,
+            elapsed_ms: 500,
+            drift_ms: 0,
+            prev_inline_rows: 0,
+            cols: 140,
+            rows: 80,
+            unicode: true,
+        };
+        let mut raw = LineBuf::<ENCODED_CAP>::new();
+        encode_test_tui_frame(&frame, &Terminal::PIPE, &mut raw).expect("fits");
+        let text = raw.as_str();
+        assert_eq!(text.matches("+1 more suites").count(), 1);
+        assert_eq!(text.matches("+25 more executing").count(), 1);
+        assert!(text.contains("RECENT (1)"));
+        assert!(text.contains("done"));
+    }
+
+    #[test]
+    fn long_test_names_finish_out_of_order_across_a_utf8_cut() {
+        use core::fmt::Write;
+
+        let mut tui = TestTui::new(TestTuiOpts { caps: Caps::PIPE, worker_slots: 2, target: "unit" });
+        let suite = tui.register_suite("unit", 2);
+        let mut a = LineBuf::<160>::new();
+        let mut b = LineBuf::<160>::new();
+        for _ in 1..TEST_NAME_BYTES {
+            a.write_char('x').expect("prefix fits");
+            b.write_char('x').expect("prefix fits");
+        }
+        a.write_str("界::a").expect("suffix fits");
+        b.write_str("界::b").expect("suffix fits");
+        tui.test_started(10, suite, a.as_str());
+        tui.test_started(15, suite, b.as_str());
+        tui.test_finished(40, suite, b.as_str(), TestOutcome::Fail { duration_ms: 0, reason: "failed" });
+        assert_eq!(tui.snapshot().executing()[0].started_at_ms, 10);
+        assert_eq!(tui.snapshot().failures()[0].duration_ms, 25);
+        tui.test_finished(60, suite, a.as_str(), TestOutcome::Pass { duration_ms: 42, not_cached: false });
+        assert_eq!(tui.snapshot().recent()[0].duration_ms, 42);
+        assert!(tui.snapshot().executing().is_empty());
+        assert_eq!(tui.snapshot().running_count, 0);
+        assert_eq!(tui.snapshot().suites()[0].running, 0);
+    }
+
+    #[test]
+    fn tiny_resize_clears_drawn_state_once_and_allows_resume() {
+        let mut tui = sample_tui(140, 24, true);
+        assert!(matches!(tui.frame(500), Some(TestTuiAction::EnterAltScreen(_))));
+        tui.resize(1, 1);
+        assert_eq!(tui.frame(501), Some(TestTuiAction::LeaveAltScreen));
+        assert_eq!(tui.frame(502), None);
+        tui.resize(40, 10);
+        assert!(matches!(tui.frame(503), Some(TestTuiAction::DrawInline { .. })));
+        tui.resize(40, 0);
+        assert!(matches!(tui.frame(504), Some(TestTuiAction::EraseInline { .. })));
+        assert_eq!(tui.finish(), None);
     }
 
     #[test]

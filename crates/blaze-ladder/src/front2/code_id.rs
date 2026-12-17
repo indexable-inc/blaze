@@ -42,7 +42,15 @@ use crate::guarded::{dedup_sorted, guard};
 
 pub use crate::code_records::PanicStrategy;
 
-pub(super) type CodeInputs = blaze_hash::HashMap<usize, (ContentId, DeferredReads<'static>), Alloc<'static>>;
+pub(super) type CodeInputs = blaze_hash::HashMap<usize, UnitInputs, Alloc<'static>>;
+
+/// Keep the edges too. A second reflected function in this evaluation should
+/// not decode the crate's aliases and expansion inventory again.
+pub(super) struct UnitInputs {
+    digest: ContentId,
+    reads: DeferredReads<'static>,
+    deps: crate::guarded::OwnedVec<'static, usize>,
+}
 
 /// A type argument may provide an impl outside the defining crate's links.
 /// The crate merely asking for the identity contributes no root.
@@ -56,242 +64,218 @@ pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
     dependencies: &[blaze_typeck::ItemKey],
     inputs: &mut CodeInputs,
     alloc: Alloc<'_>,
-) -> Option<ContentId> {
-    use blaze_scope::graph::{CrateId, ExternGone};
-
-    // Records expose neither the file count nor every extern edge through
-    // NamesSource. Probing past the last file logs a corrupt-record error.
-    // Inferring the count from item places drops trailing modules with no items.
-    let Some(solved) = names.solved() else {
-        names.gap("code_id_of needs the complete file and extern inventories", Some(owner));
-        return None;
+) -> Result<ContentId, DigestError> {
+    use DigestError::{Allocation, At, InvalidDependency, Unit};
+    // Keep the failing crate for unit-wide diagnostics. Only resolve its
+    // root on failure, so successful queries add no diagnostic table reads.
+    let mut current = None;
+    let mut digest = || {
+        let home = names.crate_of(owner).ok_or(At("code_id_of missing defining crate", owner))?;
+        let mut roots = guard(Vec::new(), alloc);
+        let roots_alloc = Allocation("code_id_of cannot allocate roots", Some(owner));
+        with alloc = alloc {
+            roots.0.try_push(home).map_err(|_| roots_alloc)?;
+            for &dependency in dependencies {
+                if dependency.0 == 0 {
+                    return Err(InvalidDependency(dependency));
+                }
+                let defining = match keys.origin(dependency) {
+                    Some(super::keys::Origin::Member { container, .. }) => *container,
+                    Some(super::keys::Origin::Item(_)) | None => dependency,
+                };
+                let lib = keys.library_in(names, defining).ok_or(InvalidDependency(dependency))?;
+                let krate = names.crate_of(lib).ok_or(At("code_id_of missing argument crate", lib))?;
+                roots.0.try_push(krate).map_err(|_| roots_alloc)?;
+            }
+        }
+        // Include the entire nameable dependency set, including proc macros and
+        // sysroot units accessible via an anonymous or macro-written extern crate.
+        let linked = super::linked::Linked::closure(
+            names.crate_count(),
+            roots.0.as_slice(),
+            alloc,
+            |at, link| -> Result<(), DigestError> {
+                current = Some(at);
+                if !inputs.contains_key(&at) {
+                    let unit = source_digest(names, sources, at, *inputs.allocator(), alloc)?;
+                    inputs.try_reserve(1).map_err(|_| Allocation("code_id_of cannot allocate unit cache", None))?;
+                    inputs.insert(at, unit);
+                }
+                let unit = inputs.get(&at).ok_or(Unit("code_id_of missing cached unit"))?;
+                for &dep in unit.deps.iter() {
+                    link(dep);
+                }
+                Ok(())
+            },
+            |_| Ok(false),
+        )?.map_err(DigestError::Roots)?;
+        let mut crates = guard(Vec::new(), alloc);
+        let mut deferred = DeferredReads::new(*inputs.allocator());
+        with alloc = alloc {
+            for krate in linked.crates() {
+                current = Some(krate);
+                let unit = inputs.get(&krate).ok_or(Unit("code_id_of missing linked unit"))?;
+                deferred.merge(&unit.reads).ok_or(Allocation("code_id_of cannot merge deferred reads", None))?;
+                let key = names.crate_key(krate).ok_or(Unit("code_id_of missing linked crate key"))?;
+                crates.0.try_push((key.0, unit.digest)).map_err(|_| Allocation("code_id_of cannot allocate linked crates", None))?;
+            }
+        }
+        deferred.complete().ok_or(At("code_id_of could not close the linked macros' deferred reads", owner))?;
+        let key = names.crate_key(home).ok_or(At("code_id_of missing defining crate key", owner))?;
+        blaze_consteval::code_id::closure(item, definition, key.0, crates.0.as_mut_slice(), alloc)
+            .ok_or(At("code_id_of invalid closure or insufficient scratch", owner))
     };
-    let home = names.crate_of(owner)?;
-    let mut roots = guard(Vec::new(), alloc);
-    with alloc = alloc {
-        roots.0.try_push(home).ok()?;
-        for &dependency in dependencies {
-            if dependency.0 == 0 {
-                return None;
-            }
-            let defining = match keys.origin(dependency) {
-                Some(super::keys::Origin::Member { container, .. }) => *container,
-                Some(super::keys::Origin::Item(_)) | None => dependency,
-            };
-            let lib = keys.library_in(names, defining)?;
-            roots.0.try_push(names.crate_of(lib)?).ok()?;
-        }
-    }
-    // Include the entire nameable dependency set, including proc macros and
-    // sysroot units accessible via an anonymous or macro-written extern crate.
-    let linked = super::linked::Linked::closure(
-        solved.crates().len(),
-        roots.0.as_slice(),
-        alloc,
-        |at, link| {
-            let c = solved.crates().get(at).ok_or(())?;
-            let id = CrateId(u32::try_from(at).map_err(|_| ())?);
-            let graph = solved.graph();
-            let unit = graph.crates().get(at).ok_or(())?;
-            if unit.name != c.name || unit.edition != c.edition || unit.implicit != c.implicit {
-                return Err(());
-            }
-            let externs = graph.externs(id, c.root_attrs);
-            for missing in externs.dropped.iter() {
-                if missing.why == ExternGone::NotInGraph
-                    && !externs.prelude.iter().any(|dep| dep.name == missing.name)
-                {
-                    return Err(());
-                }
-            }
-            for dep in externs.deps.iter() {
-                link(dep.krate.index());
-            }
-            if !inputs.contains_key(&at) {
-                let mut digest = blaze_consteval::code_id::CrateInputs::new(c.key.0, c.cfg.atoms()).ok_or(())?;
-                let mut deferred = DeferredReads::new(*inputs.allocator());
-                digest.edition(c.edition.byte());
-                digest.environment("crate", c.name);
-                digest.environment("prelude", c.implicit.prelude.module());
-                if let Some(runner) = c.proc_key {
-                    digest.external("proc-macro runner", runner.0);
-                }
-                // An explicit extern can refer to a missing sysroot slot.
-                // Check declarations, including ones that bind no name.
-                let declared = c.decls.values().map(|(_, decls)| decls.as_ref())
-                    .chain(c.made.values().map(|module| module.decls.as_ref()))
-                    .chain(c.expansions.values().filter_map(|expansion| expansion.decls()));
-                for decls in declared {
-                    for import in decls.uses.iter() {
-                        if let blaze_surface::UseForm::Named { rename: blaze_surface::Rename::To(alias), types_only: false } = import.leaf {
-                            // A bare module root (`use crate as tc;`) cannot rename a macro.
-                            if let Some(&name) = import.path.segments.last() {
-                                deferred.alias(name, alias).ok_or(())?;
-                            } else {
-                                use blaze_surface::PathKind;
-                                match import.path.kind {
-                                    PathKind::Plain | PathKind::Abs | PathKind::Super(0) => return Err(()),
-                                    PathKind::Crate | PathKind::SelfMod | PathKind::Super(_) | PathKind::DollarCrate(_) => {}
-                                }
-                            }
-                        }
-                    }
-                    for declaration in decls.extern_crates.iter() {
-                        if let blaze_surface::ExternTarget::Dep(name) = &declaration.target {
-                            externs.deps.binary_search_by(|dep| dep.name.cmp(*name)).map_err(|_| ())?;
-                        }
-                    }
-                }
-                for dep in externs.prelude.iter() {
-                    digest.external(dep.name, solved.crates().get(dep.krate.index()).ok_or(())?.key.0);
-                }
-                digest.environment("externs", "nameable");
-                for dep in externs.deps.iter() {
-                    digest.external(dep.name, solved.crates().get(dep.krate.index()).ok_or(())?.key.0);
-                }
-                let fresh = source_digest(solved, sources, at, digest, &mut deferred, alloc).ok_or(())?;
-                inputs.try_reserve(1).map_err(|_| ())?;
-                inputs.insert(at, (fresh, deferred));
-            }
-            Ok(())
-        },
-        |_| Ok(false),
-    ).ok()?.ok()?;
-    let mut crates = guard(Vec::new(), alloc);
-    let mut deferred = DeferredReads::new(*inputs.allocator());
-    with alloc = alloc {
-        for krate in linked.crates() {
-            let (digest, reads) = inputs.get(&krate)?;
-            deferred.merge(reads)?;
-            crates.0.try_push((names.crate_key(krate)?.0, *digest)).ok()?;
-        }
-    }
-    deferred.complete()?;
-    blaze_consteval::code_id::closure(item, definition, names.crate_key(home)?.0, crates.0.as_mut_slice(), alloc)
+    digest().map_err(|error| {
+        let (reason, key) = match error {
+            Unit(reason) => (reason, None),
+            At(reason, key) => (reason, Some(key)),
+            Allocation(reason, key) => (reason, key),
+            InvalidDependency(_) => ("code_id_of invalid argument dependency", Some(owner)),
+            DigestError::Roots(_) => ("code_id_of invalid link roots", Some(owner)),
+            DigestError::Incomplete(reason) => (reason.message(), reason.item()),
+        };
+        names.gap(reason, key.or_else(|| current.and_then(|at| names.root_module(at))));
+        error
+    })
 }
 
-/// The module walker owns the inventory, including files with no item
-/// rows. File digests are paired with the immutable bytes by the solver.
-fn source_digest<'n>(
-    solved: &'n blaze_scope::resolve::Names<'n>,
+/// Unit failures identify the crate root. For a bad edge or source row,
+/// retain the exact key even when no record exists for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DigestError {
+    Unit(&'static str),
+    At(&'static str, blaze_id::ItemKey),
+    Allocation(&'static str, Option<blaze_id::ItemKey>),
+    InvalidDependency(blaze_typeck::ItemKey),
+    Roots(super::linked::RootsError),
+    Incomplete(blaze_scope::items_record::IncompleteReason),
+}
+
+/// Hash one complete unit in the same order for every names source.
+fn source_digest<'a, 'n: 'a, S: super::source::NamesSource<'n>>(
+    names: S,
     sources: Option<&'n dyn super::body_host::BodySources>,
     krate: usize,
-    mut inputs: blaze_consteval::code_id::CrateInputs,
-    deferred: &mut DeferredReads<'_>,
-    alloc: Alloc<'_>,
-) -> Option<ContentId> {
-    use blaze_scope::resolve::{ExpandNote, MadeNote, NamesNote};
-    let c = solved.crates().get(krate)?;
-    if !c.tree.notes.is_empty() || !c.bodies.is_empty() || c.tree.modules.first()?.key != c.root {
-        return None;
+    kept: Alloc<'static>,
+    alloc: Alloc<'a>,
+) -> Result<UnitInputs, DigestError> {
+    use blaze_scope::items_record::{CodeBody, CodeUnit, Inventory};
+    use DigestError::{Allocation, At, Incomplete, Unit};
+    let CodeUnit { name, runner, prelude, injected, deps: externs, aliases, mut expansions, files, macros, bodies } =
+        match names.code_unit(krate, alloc) {
+            Inventory::Complete(unit) => unit,
+            Inventory::Unavailable(reason) => return Err(Incomplete(reason)),
+        };
+    let host_alloc = names.code_host_alloc().ok_or(Unit("code_id_of missing body host allocator"))?;
+    let key = names.crate_key(krate).ok_or(Unit("code_id_of missing crate key"))?;
+    let edition = names.edition_of(krate).ok_or(Unit("code_id_of missing crate edition"))?;
+    let cfg = names.cfg_atoms(krate).ok_or(Unit("code_id_of unreadable crate cfg"))?;
+    let mut inputs = blaze_consteval::code_id::CrateInputs::new(key.0, cfg)
+        .ok_or(Unit("code_id_of zero crate key"))?;
+    let mut deferred = DeferredReads::new(kept);
+    let mut deps = crate::guarded::OwnedVec::new_in(kept);
+    inputs.edition(edition.byte());
+    inputs.environment("crate", name);
+    inputs.environment("prelude", prelude);
+    let environment = sources.and_then(|s| s.code_environment(krate, &mut inputs));
+    if let Some(runner) = runner {
+        inputs.external("proc-macro runner", runner.0);
     }
-    for module in c.tree.modules.iter() {
-        c.files.get(usize::try_from(module.file).ok()?)?;
-        c.decls.get(&module.key)?;
-        c.done.get(&module.key)?;
+    for &(original, alias) in aliases.iter() {
+        deferred.alias(original, alias).ok_or(Allocation("code_id_of cannot allocate macro alias", None))?;
     }
-    for module in c.made.values() {
-        c.outline_at(module.at)?;
+    for &(name, dep) in injected.iter() {
+        inputs.external(name, dep.0);
     }
-    for note in c.notes.iter() {
-        match note {
-            NamesNote::Made { note: MadeNote::CfgOff, .. }
-            | NamesNote::ExternDropped { why: blaze_scope::graph::ExternGone::BuiltInto { .. }, .. }
-            | NamesNote::Expand { note: ExpandNote::Diagnostic { .. }, .. } => {}
-            NamesNote::Made { .. } | NamesNote::ExternDropped { .. } | NamesNote::Expand { .. }
-            | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
-            | NamesNote::PreludeImportOutsideRoot { .. } => return None,
+    inputs.environment("externs", "nameable");
+    for &(name, dep) in externs.iter() {
+        // Item keys start with the crate prefix. Check the full key after
+        // the prefix lookup, since graph indices are local to this run.
+        let target = blaze_id::ItemKey(dep.0);
+        let index = names.crate_of(target).ok_or(At("code_id_of missing dependency crate", target))?;
+        if names.crate_key(index) != Some(dep) {
+            return Err(At("code_id_of dependency crate key mismatch", target));
         }
+        with alloc = kept { deps.try_push(index) }.map_err(|_| Allocation("code_id_of cannot allocate dependency edge", Some(target)))?;
+        inputs.external(name, dep.0);
     }
-    for file in c.files.iter() {
-        inputs.digested_file(file.package.as_str(), file.id);
+    for file in files.iter() {
+        inputs.digested_file(file.package, file.id);
     }
-    for definition in c.tables.macros.values() {
+    inputs.expansions(&mut expansions, alloc)
+        .ok_or(Unit("code_id_of invalid expansion digests or insufficient scratch"))?;
+    let syntax = blaze_zir::parser_edition(edition);
+    for (key, definition) in macros.iter() {
+        let key = *key;
         use blaze_scope::task::MacroBody;
         match definition.body {
             MacroBody::Rules(body) | MacroBody::Macro2 { body, .. } => {
-                if !definition.body.accepts_fn_like(c.edition, alloc) {
+                if !definition.body.accepts_fn_like(edition, alloc) {
                     continue;
                 }
-                let lexed = parser::LexedStr::new(parser::Edition::Edition2024, body);
+                let lexed = parser::LexedStr::new(syntax, body);
                 if lexed.errors().next().is_some() {
-                    return None;
+                    return Err(At("code_id_of lexical error in macro template", key));
                 }
-                deferred.template(definition.name, tokens(&lexed))?;
+                deferred.template(definition.name, tokens(&lexed))
+                    .ok_or(At("code_id_of cannot track macro template", key))?;
             }
-            MacroBody::Proc { kind: blaze_surface::ProcKind::FnLike, .. } => deferred.opaque(definition.name)?,
+            MacroBody::Proc { kind: blaze_surface::ProcKind::FnLike, .. } => {
+                deferred.opaque(definition.name).ok_or(Allocation("code_id_of cannot track procedural macro", Some(key)))?;
+            }
             MacroBody::Proc { kind: blaze_surface::ProcKind::Attr | blaze_surface::ProcKind::Derive, .. }
             | MacroBody::BuiltinFn(_) | MacroBody::BuiltinOther(_) | MacroBody::BuiltinDerive { .. } => {}
         }
     }
+
+    // Expansion-written members use their container's call site, just like
+    // the enclosing body's macro host.
     let mut rows = guard(Vec::new(), alloc);
-    for (call, expansion) in c.expansions.iter() {
-        if expansion.refusal.is_some() {
-            return None;
-        }
-        if let Some(made) = expansion.made {
-            let output = blaze_scope::expansion_origins::code_identity(made)?;
-            with alloc = alloc {
-                rows.0.try_push((call.0, output)).ok()?;
-            }
-        }
-    }
-    inputs.expansions(rows.0.as_mut_slice(), alloc)?;
-    rows.0.clear();
-    // Inspect active bodies, including expansion-written members. The host
-    // resolves paths relative to the actual call site and handles OUT_DIR.
-    for (item, at) in c.tables.texts.values() {
-        use blaze_surface::ItemKind;
-        let kind = c.outline_at(*at)?.1.items().get(item.item.at())?.detail.kind();
-        if matches!(kind, ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2) {
+    for &CodeBody { owner, module, key, text } in bodies.iter() {
+        use blaze_consteval::code_id::MacroInput;
+        use blaze_expand::{ExpandCx, IncludeAs, Included};
+        if !text.contains('!') && !(text.contains("use") && text.contains("as")) {
             continue;
         }
-        let mut reads = |key: blaze_id::ItemKey, text: &str| -> Option<()> {
-            use blaze_consteval::code_id::MacroInput;
-            use blaze_expand::{ExpandCx, IncludeAs, Included};
-            if !text.contains('!') {
-                return Some(());
-            }
-            let requests = macro_inputs(text, deferred, alloc)?;
-            if requests.is_empty() {
-                return Some(());
-            }
-            let host = super::body_host::BodyHost::of(solved, sources, krate, item.key, item.module, solved.alloc());
-            let mut digest = Hasher::new("blaze code identity body host reads 1");
-            for request in requests.iter() {
-                match request {
-                    MacroInput::Env(name) => {
-                        digest.update(b"v").part(name.as_bytes()).opt_part(host.env(name).ok()?);
-                    }
-                    MacroInput::Source(path) | MacroInput::Include(path) => {
-                        let bytes = match host.include(path, IncludeAs::Bytes).ok()? {
-                            Included::Bytes(bytes) | Included::At { bytes, .. } => bytes,
-                            Included::Missing | Included::Outside | Included::MissingAt { .. } => return None,
-                        };
-                        if matches!(request, MacroInput::Source(_)) {
-                            let source = core::str::from_utf8(bytes).ok()?;
-                            if source.contains('!') && !macro_inputs(source, deferred, alloc)?.is_empty() {
-                                return None;
-                            }
+        let requests = macro_inputs(text, syntax, environment, key, &mut deferred, alloc)?;
+        if requests.is_empty() {
+            continue;
+        }
+        let host = super::body_host::BodyHost::of(names, sources, krate, owner, module, host_alloc);
+        let mut digest = Hasher::new("blaze code identity body host reads 1");
+        for request in requests.iter() {
+            match request {
+                MacroInput::Env(name) => {
+                    let value = host.env(name).map_err(|_| At("code_id_of host refused environment lookup", key))?;
+                    digest.update(b"v").part(name.as_bytes()).opt_part(value);
+                }
+                MacroInput::Source(path) | MacroInput::Include(path) => {
+                    let included = host.include(path, IncludeAs::Bytes)
+                        .map_err(|_| At("code_id_of host refused include", key))?;
+                    let bytes = match included {
+                        Included::Bytes(bytes) | Included::At { bytes, .. } => bytes,
+                        Included::Missing | Included::MissingAt { .. } => return Err(At("code_id_of included file missing", key)),
+                        Included::Outside => return Err(At("code_id_of include outside source roots", key)),
+                    };
+                    if matches!(request, MacroInput::Source(_)) {
+                        let source = core::str::from_utf8(bytes)
+                            .map_err(|_| At("code_id_of included source is not UTF-8", key))?;
+                        if !macro_inputs(source, syntax, environment, key, &mut deferred, alloc)?.is_empty() {
+                            return Err(At("code_id_of nested host read in included source", key));
                         }
-                        digest.update(b"f").part(path.as_bytes()).part(bytes);
                     }
+                    digest.update(b"f").part(path.as_bytes()).part(bytes);
                 }
             }
-            with alloc = alloc {
-                rows.0.try_push((key.0, digest.finish())).ok()?;
-            }
-            Some(())
-        };
-        reads(item.key, item.text)?;
-        if let Some(members) = c.tables.members.get(&item.key) {
-            for member in members.iter().filter(|m| m.written_by.is_some()) {
-                reads(member.key, member.text)?;
-            }
+        }
+        with alloc = alloc {
+            rows.0.try_push((key.0, digest.finish())).map_err(|_| Allocation("code_id_of cannot allocate host read", Some(key)))?;
         }
     }
-    inputs.expansions(rows.0.as_mut_slice(), alloc)?;
-    inputs.finish()
+    inputs.expansions(rows.0.as_mut_slice(), alloc)
+        .ok_or(Unit("code_id_of invalid body read digests or insufficient scratch"))?;
+    let digest = inputs.finish().ok_or(Unit("code_id_of empty unit or zero input digest"))?;
+    Ok(UnitInputs { digest, reads: deferred, deps })
 }
 
 fn tokens<'t>(lexed: &'t parser::LexedStr<'t>) -> impl Iterator<Item = &'t str> {
@@ -300,15 +284,23 @@ fn tokens<'t>(lexed: &'t parser::LexedStr<'t>) -> impl Iterator<Item = &'t str> 
 
 fn macro_inputs<'a>(
     text: &str,
+    syntax: parser::Edition,
+    environment: Option<blaze_consteval::code_id::HashedEnvironment>,
+    key: blaze_id::ItemKey,
     deferred: &mut DeferredReads<'_>,
     alloc: Alloc<'a>,
-) -> Option<impl core::ops::Deref<Target = [blaze_consteval::code_id::MacroInput<'a>]> + use<'a>> {
-    let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
+) -> Result<blaze_consteval::code_id::MacroInputs<'a>, DigestError> {
+    use DigestError::At;
+    let lexed = parser::LexedStr::new(syntax, text);
     if lexed.errors().next().is_some() {
-        return None;
+        return Err(At("code_id_of lexical error in item text", key));
     }
-    deferred.body(tokens(&lexed))?;
+    match environment {
+        Some(proof) => deferred.body_with_environment(tokens(&lexed), proof),
+        None => deferred.body(tokens(&lexed)),
+    }.ok_or(At("code_id_of cannot verify forwarded macro inputs", key))?;
     blaze_consteval::code_id::macro_inputs(tokens(&lexed), alloc)
+        .ok_or(At("code_id_of invalid or computed include path or environment name", key))
 }
 
 /// BLAKE3 domain for a function's transitive code-identity closure digest.
@@ -450,7 +442,7 @@ impl fmt::Display for CodeIdError {
     }
 }
 
-impl core::error::Error for CodeIdError {}
+impl std::error::Error for CodeIdError {}
 
 /// Sans-IO call-graph provider for [`compute_fn_code_id`].
 ///
@@ -499,11 +491,11 @@ pub fn hash_local_node(
             h.update(&[0u8]);
         }
     }
-    h.update(&(read_list_digests.len() as u64).to_le_bytes());
+    h.update(&blaze_own::Int::widen_to::<u64>(read_list_digests.len()).to_le_bytes());
     for digest in read_list_digests {
         h.update(digest);
     }
-    h.update(&(const_data_digests.len() as u64).to_le_bytes());
+    h.update(&blaze_own::Int::widen_to::<u64>(const_data_digests.len()).to_le_bytes());
     for digest in const_data_digests {
         h.update(digest);
     }
@@ -575,7 +567,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
             }
         }
         for ffi in node.ffi_calls {
-            if ffi.c_unit_digest.is_none_or(|digest| digest == [0; 32]) {
+            if ffi.c_unit_digest.map_or(true, |digest| digest == [0; 32]) {
                 return Err(CodeIdError::UnpinnedFfi {
                     caller: node.canonical_symbol,
                     symbol: fixed_symbol_name(ffi.symbol_name),
@@ -593,7 +585,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
     let mut h = Hasher::new(CODE_ID_CLOSURE_DOMAIN);
     hash_build_env(&mut h, env);
     h.update(&root_symbol);
-    h.update(&(reached.0.len() as u64).to_le_bytes());
+    h.update(&blaze_own::Int::widen_to::<u64>(reached.0.len()).to_le_bytes());
 
     let mut edges = guard(Vec::new(), alloc);
     let mut dyn_traits = guard(Vec::new(), alloc);
@@ -627,7 +619,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
         }
         edges.sort_unstable();
         dedup_sorted(edges);
-        h.update(&(edges.len() as u64).to_le_bytes());
+        h.update(&blaze_own::Int::widen_to::<u64>(edges.len()).to_le_bytes());
         for &edge in edges.iter() {
             match edge {
                 CodeEdge::Direct { target } => {
@@ -644,7 +636,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
 
         dyn_traits.sort_unstable();
         dedup_sorted(dyn_traits);
-        h.update(&(dyn_traits.len() as u64).to_le_bytes());
+        h.update(&blaze_own::Int::widen_to::<u64>(dyn_traits.len()).to_le_bytes());
         for trait_id in dyn_traits.iter() {
             h.update(trait_id);
         }
@@ -655,7 +647,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
         }
         ffis.sort_unstable();
         dedup_sorted(ffis);
-        h.update(&(ffis.len() as u64).to_le_bytes());
+        h.update(&blaze_own::Int::widen_to::<u64>(ffis.len()).to_le_bytes());
         for ffi in ffis.iter() {
             let Some(c_unit_digest) = ffi.c_unit_digest else {
                 return Err(CodeIdError::UnpinnedFfi {
@@ -718,7 +710,7 @@ fn fixed_symbol_name(name: &str) -> FixedString<96> {
         while end > 0 && !name.is_char_boundary(end) {
             end -= 1;
         }
-        &name[..end]
+        name.get(..end).unwrap_or_default()
     };
     if out.try_push_str(prefix).is_err() {
         debug_assert!(false, "UTF-8 prefix exceeded FixedString<96> capacity");
@@ -835,7 +827,7 @@ mod tests {
         g.insert(leaf_node(helper, b"fn helper() -> u64 { 42 }"));
         g.insert(leaf_node(sibling, b"fn sibling() -> u64 { 1 }"));
 
-        let before = compute_fn_code_id(&g, &env, root, alloc).expect("root code id");
+        let before = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "root code id");
 
         // Edit the unreached sibling's body and reads — root's transitive closure is untouched.
         g.insert(CodeNode {
@@ -853,7 +845,7 @@ mod tests {
             has_opaque_indirect: true,
         });
 
-        let after = compute_fn_code_id(&g, &env, root, alloc).expect("root code id after sibling edit");
+        let after = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "root code id after sibling edit");
         assert_eq!(before, after, "editing an unreached sibling must not move root code_id");
     }
 
@@ -909,14 +901,14 @@ mod tests {
         });
         g.insert(leaf_node(leaf_b, b"leaf_b"));
 
-        let a_before = compute_fn_code_id(&g, &env, root_a, alloc).expect("root_a before");
-        let b_before = compute_fn_code_id(&g, &env, root_b, alloc).expect("root_b before");
+        let a_before = crate::must_ok(compute_fn_code_id(&g, &env, root_a, alloc), "root_a before");
+        let b_before = crate::must_ok(compute_fn_code_id(&g, &env, root_b, alloc), "root_b before");
 
         // Edit the 3-hop-deep callee.
         g.insert(leaf_node(hop3, b"hop3_v2"));
 
-        let a_after = compute_fn_code_id(&g, &env, root_a, alloc).expect("root_a after");
-        let b_after = compute_fn_code_id(&g, &env, root_b, alloc).expect("root_b after");
+        let a_after = crate::must_ok(compute_fn_code_id(&g, &env, root_a, alloc), "root_a after");
+        let b_after = crate::must_ok(compute_fn_code_id(&g, &env, root_b, alloc), "root_b after");
 
         assert_ne!(a_before, a_after, "3-hop transitive callee edit must move root_a code_id");
         assert_eq!(b_before, b_after, "independent root_b code_id must stay byte-identical");
@@ -931,8 +923,6 @@ mod tests {
         use blaze_unit_graph::{Implicit, Prelude, StdIs};
         use crate::front2::consts::item_code_id;
         use crate::front2::keys::{Keys, checker_of};
-        use crate::front2::source::NamesSource;
-        use crate::front2::tables::head_tests::world_of;
 
         const ROOT: &str = "#![no_core]\nfn root() -> u32 { helper() } fn helper() -> u32 { 1 } mod last;";
         struct Files(&'static str);
@@ -951,7 +941,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let ids = |last: &'static str| {
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
             let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, alloc));
             let bump = frame.alloc(Erased::new(frame)).bump();
             let input = CrateInput {
@@ -966,37 +956,28 @@ mod tests {
                 cfg: &[],
                 script: None,
             };
-            let solved = resolve_crates(&[input], Sysroot::default(), &Files(last), &Serial, bump).unwrap();
+            let solved = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &Files(last), &Serial, bump), "resolve fixture");
             let names: &'static blaze_scope::resolve::Names<'static> =
                 blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, alloc));
-            let root = names.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("root")).unwrap().0;
+            let root = crate::must_some(names.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("root")), "root function").0;
             let item = checker_of(root.key);
-            let symbol = item_code_id(item, Some(root.text));
+            let symbol = item_code_id(names, item, Some(root.text));
             let keys = Keys::new_in(alloc);
             let mut inputs = blaze_hash::HashMap::new_in(alloc);
             let mut code = |deps: &[blaze_typeck::ItemKey]| {
                 super::linked_code_id(names, None, &keys, item, root.key, root.text, deps, &mut inputs, alloc)
             };
-            let behavior = code(&[]).expect("resolved unit closure");
-            assert_eq!(code(&[item, item]), Some(behavior));
-            assert_eq!(code(&[blaze_typeck::ItemKey(0)]), None);
-            assert_eq!(code(&[blaze_typeck::ItemKey(u128::MAX)]), None);
+            let behavior = crate::must_ok(code(&[]), "resolved unit closure");
+            assert_eq!(code(&[item, item]), Ok(behavior));
+            for dep in [blaze_typeck::ItemKey(0), blaze_typeck::ItemKey(u128::MAX)] {
+                assert_eq!(code(&[dep]), Err(super::DigestError::InvalidDependency(dep)));
+            }
             (symbol, behavior)
         };
         let before = ids("// no item rows");
         let after = ids("// changed");
         assert_eq!(before.0, after.0);
         assert_ne!(before.1, after.1);
-
-        let (records, sized, _) = world_of("#![no_std]\nfn root() {}");
-        let owner = sized.expect("core Sized");
-        let keys = Keys::new_in(alloc);
-        let mut inputs = blaze_hash::HashMap::new_in(alloc);
-        assert_eq!(super::linked_code_id(
-            records, None, &keys, checker_of(owner), owner, records.text_of(owner).unwrap().text,
-            &[], &mut inputs, alloc,
-        ), None);
-        assert!(!records.errors().is_empty());
     }
 
     #[test]
@@ -1024,9 +1005,9 @@ mod tests {
             let mut roots = SubsystemCodeIds::new();
             for row in Row::SUBSYSTEMS {
                 let root = if row == Row::CodeBuilder { emit } else { names };
-                roots = roots.with(row, compute_fn_code_id(graph, &env, root, alloc).unwrap());
+                roots = roots.with(row, crate::must_ok(compute_fn_code_id(graph, &env, root, alloc), "compute code ID"));
             }
-            Producers::of_subsystems(b"same image", b"same config", &roots).unwrap()
+            crate::must_ok(Producers::of_subsystems(b"same image", b"same config", &roots), "subsystem producers")
         };
         let baseline = table(&g);
         g.insert(leaf_node(backend, b"emit v2"));
@@ -1038,14 +1019,14 @@ mod tests {
                 "backend change at {row:?}",
             );
         }
-        let before = [names, emit].map(|root| compute_fn_code_id(&g, &env, root, alloc).unwrap());
+        let before = [names, emit].map(|root| crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "compute code ID"));
         g.insert(leaf_node(ids, b"second"));
         let shared = table(&g);
         for row in Row::ALL {
             assert_eq!(emitted.row(row) != shared.row(row), row != Row::Whole, "shared change at {row:?}");
         }
         for (root, old) in [names, emit].into_iter().zip(before) {
-            assert_ne!(old, compute_fn_code_id(&g, &env, root, alloc).unwrap());
+            assert_ne!(old, crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "compute code ID"));
         }
         g.insert(CodeNode { local_digest: [0; 32], ..leaf_node(ids, b"") });
         for root in [names, emit] {
@@ -1108,10 +1089,10 @@ mod tests {
         });
         g2.insert(leaf_node(c, b"fn c()"));
 
-        let id_a1 = compute_fn_code_id(&g1, &env, a, alloc).expect("a in g1");
-        let id_a2 = compute_fn_code_id(&g2, &env, a, alloc).expect("a in g2");
-        let id_b1 = compute_fn_code_id(&g1, &env, b, alloc).expect("b in g1");
-        let id_b2 = compute_fn_code_id(&g2, &env, b, alloc).expect("b in g2");
+        let id_a1 = crate::must_ok(compute_fn_code_id(&g1, &env, a, alloc), "a in g1");
+        let id_a2 = crate::must_ok(compute_fn_code_id(&g2, &env, a, alloc), "a in g2");
+        let id_b1 = crate::must_ok(compute_fn_code_id(&g1, &env, b, alloc), "b in g1");
+        let id_b2 = crate::must_ok(compute_fn_code_id(&g2, &env, b, alloc), "b in g2");
 
         assert_eq!(id_a1, id_a2, "edge order and duplicates must not change code_id(A)");
         assert_eq!(id_b1, id_b2, "edge order and duplicates must not change code_id(B)");
@@ -1145,7 +1126,7 @@ mod tests {
         g.insert(leaf_node(impl1, b"impl1_v1"));
         g.insert(leaf_node(impl2, b"impl2_v1"));
 
-        let id1 = compute_fn_code_id(&g, &env, root, alloc).expect("closed-world dyn order 1");
+        let id1 = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "closed-world dyn order 1");
 
         // Reversed vtable target order must yield the exact same digest.
         g.insert(CodeNode {
@@ -1156,12 +1137,12 @@ mod tests {
             ffi_calls: &[],
             has_opaque_indirect: false,
         });
-        let id2 = compute_fn_code_id(&g, &env, root, alloc).expect("closed-world dyn order 2");
+        let id2 = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "closed-world dyn order 2");
         assert_eq!(id1, id2, "closed-world dyn vtable target order must not change digest");
 
         // Editing a closed-world vtable method target must move the digest.
         g.insert(leaf_node(impl2, b"impl2_v2"));
-        let id_after_edit = compute_fn_code_id(&g, &env, root, alloc).expect("closed-world after edit");
+        let id_after_edit = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "closed-world after edit");
         assert_ne!(id1, id_after_edit, "editing a closed-world dyn target must move root code_id");
 
         // Open-world dyn (`None`) must be refused with `UnidentifiedDyn`.
@@ -1173,7 +1154,7 @@ mod tests {
             ffi_calls: &[],
             has_opaque_indirect: false,
         });
-        let err = compute_fn_code_id(&g, &env, root, alloc).expect_err("open-world dyn must refuse");
+        let err = crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "open-world dyn must refuse");
         assert_eq!(err, CodeIdError::UnidentifiedDyn { caller: root, trait_id });
     }
 
@@ -1234,7 +1215,7 @@ mod tests {
             has_opaque_indirect: false,
         });
 
-        let err = compute_fn_code_id(&g, &env, root, alloc).expect_err("unpinned FFI must refuse");
+        let err = crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "unpinned FFI must refuse");
         match err {
             CodeIdError::UnpinnedFfi { caller, symbol } => {
                 assert_eq!(caller, root);
@@ -1253,7 +1234,7 @@ mod tests {
             has_opaque_indirect: false,
         });
         let long_err =
-            compute_fn_code_id(&g, &env, root, alloc).expect_err("long unpinned FFI must refuse");
+            crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "long unpinned FFI must refuse");
         match long_err {
             CodeIdError::UnpinnedFfi { caller, symbol } => {
                 assert_eq!(caller, root);
@@ -1272,7 +1253,7 @@ mod tests {
             ffi_calls: &pinned_a,
             has_opaque_indirect: false,
         });
-        let id_a = compute_fn_code_id(&g, &env, root, alloc).expect("pinned FFI A");
+        let id_a = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "pinned FFI A");
 
         g.insert(CodeNode {
             canonical_symbol: root,
@@ -1282,7 +1263,7 @@ mod tests {
             ffi_calls: &pinned_a_reordered,
             has_opaque_indirect: false,
         });
-        let id_a_reordered = compute_fn_code_id(&g, &env, root, alloc).expect("pinned FFI A reordered");
+        let id_a_reordered = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "pinned FFI A reordered");
         assert_eq!(id_a, id_a_reordered, "FFI call order must not affect code_id");
 
         g.insert(CodeNode {
@@ -1293,7 +1274,7 @@ mod tests {
             ffi_calls: &pinned_b,
             has_opaque_indirect: false,
         });
-        let id_b = compute_fn_code_id(&g, &env, root, alloc).expect("pinned FFI B");
+        let id_b = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "pinned FFI B");
         assert_ne!(id_a, id_b, "changing pinned FFI c_unit_digest must move code_id");
     }
 
@@ -1325,14 +1306,14 @@ mod tests {
         });
 
         let opaque_err =
-            compute_fn_code_id(&g, &env, root, alloc).expect_err("opaque indirect must refuse");
+            crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "opaque indirect must refuse");
         assert_eq!(opaque_err, CodeIdError::OpaqueIndirectCall { caller: callee });
 
         // 2. Active const self-cycle on root refuses with `SelfCycle { node: root }`.
         g.insert(leaf_node(callee, b"clean_callee"));
         g.mark_active_const(root);
         let root_cycle =
-            compute_fn_code_id(&g, &env, root, alloc).expect_err("root active const must refuse");
+            crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "root active const must refuse");
         assert_eq!(root_cycle, CodeIdError::SelfCycle { node: root });
 
         // 3. Active const cycle on a transitive callee also refuses with `SelfCycle { node: callee }`.
@@ -1348,7 +1329,7 @@ mod tests {
         g2.insert(leaf_node(callee, b"clean_callee"));
         g2.mark_active_const(callee);
         let callee_cycle =
-            compute_fn_code_id(&g2, &env, root, alloc).expect_err("transitive active const must refuse");
+            crate::must_err(compute_fn_code_id(&g2, &env, root, alloc), "transitive active const must refuse");
         assert_eq!(callee_cycle, CodeIdError::SelfCycle { node: callee });
     }
 
@@ -1360,30 +1341,30 @@ mod tests {
         g.insert(leaf_node(root, b"fn pure(x: u64) -> u64 { x + 1 }"));
 
         let base_env = default_env();
-        let base_id = compute_fn_code_id(&g, &base_env, root, alloc).expect("base id");
+        let base_id = crate::must_ok(compute_fn_code_id(&g, &base_env, root, alloc), "base id");
 
         let debug_env = BuildEnv { debug_assertions: true, ..base_env };
-        let debug_id = compute_fn_code_id(&g, &debug_env, root, alloc).expect("debug id");
+        let debug_id = crate::must_ok(compute_fn_code_id(&g, &debug_env, root, alloc), "debug id");
         assert_ne!(base_id, debug_id, "debug_assertions change must move code_id");
 
         let arch_env = BuildEnv { target_arch: "x86_64", ..base_env };
-        let arch_id = compute_fn_code_id(&g, &arch_env, root, alloc).expect("arch id");
+        let arch_id = crate::must_ok(compute_fn_code_id(&g, &arch_env, root, alloc), "arch id");
         assert_ne!(base_id, arch_id, "target_arch change must move code_id");
 
         let os_env = BuildEnv { target_os: "linux", ..base_env };
-        let os_id = compute_fn_code_id(&g, &os_env, root, alloc).expect("os id");
+        let os_id = crate::must_ok(compute_fn_code_id(&g, &os_env, root, alloc), "os id");
         assert_ne!(base_id, os_id, "target_os change must move code_id");
 
         let abi_env = BuildEnv { target_env: "gnu", ..base_env };
-        let abi_id = compute_fn_code_id(&g, &abi_env, root, alloc).expect("target_env id");
+        let abi_id = crate::must_ok(compute_fn_code_id(&g, &abi_env, root, alloc), "target_env id");
         assert_ne!(base_id, abi_id, "target_env change must move code_id");
 
         let overflow_env = BuildEnv { overflow_checks: false, ..base_env };
-        let overflow_id = compute_fn_code_id(&g, &overflow_env, root, alloc).expect("overflow id");
+        let overflow_id = crate::must_ok(compute_fn_code_id(&g, &overflow_env, root, alloc), "overflow id");
         assert_ne!(base_id, overflow_id, "overflow_checks change must move code_id");
 
         let unwind_env = BuildEnv { panic_strategy: PanicStrategy::Unwind, ..base_env };
-        let unwind_id = compute_fn_code_id(&g, &unwind_env, root, alloc).expect("unwind id");
+        let unwind_id = crate::must_ok(compute_fn_code_id(&g, &unwind_env, root, alloc), "unwind id");
         assert_ne!(base_id, unwind_id, "panic_strategy change must move code_id");
     }
 

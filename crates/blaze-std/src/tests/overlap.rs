@@ -37,8 +37,8 @@ struct Plan {
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
-    let capacity = tape.int_in(1..=4u64, "capacity") as usize;
-    let values = (capacity as u64 + tape.int_in(1..=8u64, "past the capacity")) as u32;
+    let capacity = tape.int_in(1..=4usize, "capacity");
+    let values = u32::try_from(capacity).expect("capacity at most four") + tape.int_in(1..=8u32, "past the capacity");
     let narrowed = tape.coin("narrowed");
     Plan { seed, capacity, values, narrowed }
 }
@@ -94,7 +94,7 @@ fn pair(plan: &Plan, cx: &Cx, scope: &Scope<'_>, jobs: &chan::Chan<u32, Global>,
         produce(&cx.until(clock.after(Duration::from_millis(50))))
     });
     let stopped_at = task.join(cx).map_err(|error| format!("the inline producer: {error}"))?;
-    if stopped_at != plan.capacity as u32 || jobs.len() != plan.capacity {
+    if crate::int::idx(stopped_at) != plan.capacity || jobs.len() != plan.capacity {
         return Err(format!(
             "the inline producer stopped at value {stopped_at} with {} held; the capacity is {}",
             jobs.len(),

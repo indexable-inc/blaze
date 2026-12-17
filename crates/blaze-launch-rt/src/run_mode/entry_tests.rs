@@ -15,7 +15,7 @@ const HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDE
 fn symbol() -> CodeSymbol {
     let mut bytes = [0u8; 32];
     for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = (index as u8 % 16) * 0x11;
+        *byte = (u8::try_from(index).expect("small index") % 16) * 0x11;
     }
     CodeSymbol(bytes)
 }
@@ -61,41 +61,46 @@ fn an_unknown_form_or_a_bad_symbol_is_refused_by_name() {
 #[test]
 fn a_comptime_entry_is_called_with_the_hosts_arguments() {
     use super::ComptimeArgs;
-    extern "C" fn count(argc: c_int, argv: *const *const core::ffi::c_char) -> c_int {
-        // SAFETY: `argv` holds `argc` strings and a null (the test's words below).
-        if unsafe { !(*argv.add(argc as usize)).is_null() } { -1 } else { argc }
+    extern "C-unwind" fn count(argc: c_int, argv: *const *const core::ffi::c_char) -> c_int {
+        // SAFETY: both calls forward the nonnegative count and matching live pointer
+        // array from build_guest_args, including the aligned slot at index argc.
+        if unsafe { !(*argv.add(usize::try_from(argc).expect("nonnegative argc"))).is_null() } { -1 } else { argc }
     }
-    let words: [*const core::ffi::c_char; 3] = [c"macro".as_ptr(), c"--derive".as_ptr(), core::ptr::null()];
-    // SAFETY: two C-string literals (static) and a null, alive across the call.
-    let two = unsafe { ComptimeArgs::new(2, words.as_ptr()) };
-    assert_eq!(call_entry(count as usize as u64, Handed::Comptime(two)), EntryExit::Returned(2));
-    let empty: [*const core::ffi::c_char; 1] = [core::ptr::null()];
-    // SAFETY: as above.
-    let none = unsafe { ComptimeArgs::new(0, empty.as_ptr()) };
-    assert_eq!(call_entry(count as usize as u64, Handed::Comptime(none)), EntryExit::Returned(0));
+    // SAFETY: count has the guest C main signature.
+    let entry = unsafe { crate::fn_address::<extern "C-unwind" fn(c_int, *const *const core::ffi::c_char) -> c_int>(count) };
+    let (argc, words) = super::in_process::build_guest_args(&["macro", "--derive"]).expect("guest args");
+    // SAFETY: the builder retains both C strings and the null-terminated array for
+    // the process lifetime. The only consumer, count, reads the terminator.
+    let two = unsafe { ComptimeArgs::new(argc, words) };
+    assert_eq!(call_entry(entry, Handed::Comptime(two)), EntryExit::Returned(2));
+    let (argc, empty) = super::in_process::build_guest_args(&[]).expect("empty guest args");
+    // SAFETY: the sole pointer slot stays null and live for the process lifetime.
+    let none = unsafe { ComptimeArgs::new(argc, empty) };
+    assert_eq!(call_entry(entry, Handed::Comptime(none)), EntryExit::Returned(0));
 }
 
 /// A stand-in for bstd's host table: only its address is compared, never read.
 static TABLE: [u64; 4] = [0; 4];
 
 /// A hosted entry of this form: 7 when handed [`TABLE`], 1 when handed anything else.
-extern "C" fn hosted_seven(table: *const c_void) -> c_int {
+extern "C-unwind" fn hosted_seven(table: *const c_void) -> c_int {
     if core::ptr::eq(table, core::ptr::from_ref(&TABLE).cast()) { 7 } else { 1 }
 }
 
-/// A hosted entry is called as `extern "C" fn(*const HostTable) -> i32` with the table the
+/// A hosted entry is called as `extern "C-unwind" fn(*const HostTable) -> i32` with the table the
 /// launcher made, and what it returns is the status `run` hands `exit` (7 here). Control: handed
 /// another table, the same entry answers 1, so the 7 is the table's arriving, not a constant.
 #[test]
 fn a_hosted_entry_returning_seven_ends_with_seven() {
-    // SAFETY: the stand-in is never read (`hosted_seven` compares its address only), and the
-    // static outlives the call.
-    let table = unsafe { HostTableAt::new(NonNull::from(&TABLE).cast::<c_void>()) };
-    assert_eq!(call_entry(hosted_seven as usize as u64, Handed::Hosted(table)), EntryExit::Returned(7));
+    // These fixtures are address tokens only. Keep them private to hosted_seven,
+    // which compares pointers and never reads a wire table.
+    // SAFETY: hosted_seven takes the host table pointer and returns a C status.
+    let entry = unsafe { crate::fn_address::<extern "C-unwind" fn(*const c_void) -> c_int>(hosted_seven) };
+    let table = HostTableAt(NonNull::from(&TABLE).cast::<c_void>());
+    assert_eq!(call_entry(entry, Handed::Hosted(table)), EntryExit::Returned(7));
     static OTHER: [u64; 4] = [0; 4];
-    // SAFETY: as above.
-    let other = unsafe { HostTableAt::new(NonNull::from(&OTHER).cast::<c_void>()) };
-    assert_eq!(call_entry(hosted_seven as usize as u64, Handed::Hosted(other)), EntryExit::Returned(1));
+    let other = HostTableAt(NonNull::from(&OTHER).cast::<c_void>());
+    assert_eq!(call_entry(entry, Handed::Hosted(other)), EntryExit::Returned(1));
 }
 
 /// An uncaught guest panic raised by the guest's `panic_unwind` carries `MOZ\0RUST` with the
@@ -123,21 +128,20 @@ fn a_guest_unwind_with_foreign_canary_is_caught_at_the_entry_boundary() {
         canary: *const u8,
     }
 
-    struct SyncExc(UnsafeCell<ForeignRustException>);
-    // SAFETY: accessed only on this single test thread while raising the test exception.
-    unsafe impl Sync for SyncExc {}
-
-    static EXC: SyncExc = SyncExc(UnsafeCell::new(ForeignRustException {
+    #[thread_local]
+    static EXC: UnsafeCell<ForeignRustException> = UnsafeCell::new(ForeignRustException {
         exception_class: RUST_EXCEPTION_CLASS,
         exception_cleanup: Some(on_cleanup),
         private: [core::ptr::null(); 2],
         canary: &raw const GUEST_CANARY,
-    }));
+    });
 
     extern "C" fn on_cleanup(_code: c_int, _exc: *mut ForeignRustException) {
         CLEANUP_CALLED.store(true, Ordering::Relaxed);
     }
 
+    // SAFETY: the Itanium unwinder takes one exception pointer, returns a C reason
+    // code on failure and may unwind through its caller on success.
     unsafe extern "C-unwind" {
         fn _Unwind_RaiseException(exception: *mut ForeignRustException) -> c_int;
     }
@@ -151,10 +155,11 @@ fn a_guest_unwind_with_foreign_canary_is_caught_at_the_entry_boundary() {
 
     extern "C-unwind" fn guest_unwinds() {
         let _guard = Guard;
-        // SAFETY: `EXC` is 16-byte aligned, lives past this frame, and matches the Itanium
-        // `_Unwind_Exception` layout plus `panic_unwind`'s `canary` field.
+        let exc = EXC.get();
+        // SAFETY: the sole raise on this thread owns the aligned, thread-local
+        // Itanium header through both unwind phases. Its storage survives the
+        // guest frame and the catch, and no other thread can access it.
         unsafe {
-            let exc = EXC.0.get();
             (*exc).private = [core::ptr::null(); 2];
             _Unwind_RaiseException(exc);
         }
@@ -165,8 +170,12 @@ fn a_guest_unwind_with_foreign_canary_is_caught_at_the_entry_boundary() {
     DROPPED.store(false, Ordering::Relaxed);
     CLEANUP_CALLED.store(false, Ordering::Relaxed);
 
-    assert_eq!(call_entry(guest_returns as *const () as usize as u64, Handed::Unit), EntryExit::Returned(0));
-    assert_eq!(call_entry(guest_unwinds as *const () as usize as u64, Handed::Unit), EntryExit::Unwound);
+    // SAFETY: both unit entries are thin C-unwind pointers taking no arguments.
+    let (returns, unwinds) = unsafe {
+        (crate::fn_address::<extern "C-unwind" fn()>(guest_returns), crate::fn_address::<extern "C-unwind" fn()>(guest_unwinds))
+    };
+    assert_eq!(call_entry(returns, Handed::Unit), EntryExit::Returned(0));
+    assert_eq!(call_entry(unwinds, Handed::Unit), EntryExit::Unwound);
     assert!(DROPPED.load(Ordering::Relaxed), "phase 2 unwinding must run guest destructors before stopping at call_entry");
     assert!(!CLEANUP_CALLED.load(Ordering::Relaxed), "call_entry must not invoke _Unwind_DeleteException on a guest panic");
 }
@@ -188,8 +197,9 @@ fn jit_stack_headroom_policy_and_deep_large_frame_execution() {
     assert!(!should_use_large_entry_thread(&Handed::CMain, Some(JIT_ENTRY_STACK_BYTES), false));
     assert!(!should_use_large_entry_thread(&Handed::CMain, Some(JIT_MIN_STACK_BYTES), false));
     assert!(!should_use_large_entry_thread(&Handed::CMain, Some(MACOS_DEFAULT_STACK), true));
-    // SAFETY: zero-length comptime args for decision check only (never dereferenced).
-    let comptime = Handed::Comptime(unsafe { ComptimeArgs::new(0, core::ptr::null()) });
+    let (argc, empty) = super::in_process::build_guest_args(&[]).expect("empty guest args");
+    // SAFETY: the builder retains a single null slot for the process lifetime.
+    let comptime = Handed::Comptime(unsafe { ComptimeArgs::new(argc, empty) });
     assert!(!should_use_large_entry_thread(&comptime, Some(MACOS_DEFAULT_STACK), false));
 
     // Recursive function allocating 64 KiB per frame across 192 levels = 12 MiB of live stack,

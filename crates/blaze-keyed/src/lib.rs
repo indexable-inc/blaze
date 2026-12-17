@@ -30,7 +30,7 @@
 //! store.
 
 #![cfg_attr(not(test), no_std)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 // `#![blaze::sans_io]` in each module; inert under rustc.
 #![register_tool(blaze)]
@@ -50,6 +50,35 @@ pub mod proof;
 pub mod record;
 pub mod store;
 pub mod tracked;
+
+// Every supported host can address a u32 row and encode a native length in u64.
+// Keep those proofs next to the two infallible conversions.
+const _: () = assert!(usize::BITS >= u32::BITS && usize::BITS <= u64::BITS);
+
+#[inline]
+fn index(row: u32) -> usize {
+    usize::try_from(row).unwrap_or(usize::MAX)
+}
+
+#[inline]
+fn wide(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+/// The position and reason available to the surface and segment diagnostics.
+fn format_location(error: blaze_format::FormatError) -> (u64, &'static str) {
+    use blaze_format::FormatError;
+    match error {
+        FormatError::Schema { .. } => (0, "record schema mismatch"),
+        FormatError::Header(what) => (0, what),
+        FormatError::Invalid { at, what }
+        | FormatError::Bound { at, what, .. }
+        | FormatError::Zero { at, what } => (at, what),
+        FormatError::OutOfBounds { at } => (at, "misaligned or out-of-bounds record reference"),
+        FormatError::Hash { .. } => (0, "record content hash mismatch"),
+        FormatError::Frame { at, .. } => (at, "invalid compressed frame"),
+    }
+}
 
 #[cfg(test)]
 mod tests;

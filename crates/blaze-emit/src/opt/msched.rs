@@ -30,23 +30,24 @@
 //!    glued while reordering all five SoA columns (`ops`, `flags`, `vflag_def`, `vflag_use`,
 //!    `note_idx`) in lockstep with zero note remapping.
 
-use blaze_own::{Alloc, Vec};
-use blaze_tier::{Machine, Os};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, cap::{BrandedVec, Vec}};
+use crate::{ScratchVecGuard, guard_scratch, scratch_vec};
 use crate::scalar::{
-    at, set_at as set, to_idx, u8_or_max as u8_of, u32_or_max as u32_of, vec_filled,
+    at, ceil_usize, set_at as set, to_idx, u8_or_max as u8_of, u32_or_max as u32_of,
 };
 
+pub use super::facile::{CalibratedTargetOpts, TargetModel};
 use super::facile::{
-    FACILE_MAX_INSTS, FacileTarget, ParetoVerdict, analyze_mfunc_block, analyze_window_with_order,
-    pareto_strictly_better,
+    FACILE_MAX_INSTS, OpClass, ParetoVerdict, RegEffects, analyze_mfunc_block,
+    analyze_window_with_order, cbz_tested_reg, classify_op, is_cbz_fusible, is_cmp_br_fusible,
+    is_flag_cond_branch, pareto_strictly_better,
 };
 use super::mfunc::{
-    AddrMode, FpAluOp, LogicalKind, MBlock, MCond, MFunc, MInstFlags, MNoteKind, MOp, MReg,
-    NO_NOTE, NO_VFLAG, PReg, VecAluOp,
+    AddrMode, MBlock, MFunc, MInstFlags, MNoteKind, MOp, MReg, NO_NOTE, NO_VFLAG, PReg,
 };
 
 /// Maximum instructions scheduled in one list-scheduling window (strict O(N * 128) = O(N), Rule 18).
-const WINDOW_MAX: usize = 128;
+const WINDOW_MAX: usize = FACILE_MAX_INSTS;
 
 /// Height bonus applied to loop-carried recurrence-closing instructions so critical backedge
 /// updates schedule immediately once their inputs are ready instead of sinking to height `0`.
@@ -110,161 +111,14 @@ fn add_at_u8(s: &mut [u8], i: usize, delta: u8) {
 
 #[inline]
 fn max_at_u16(s: &mut [u16], i: usize, val: u16) {
-    if let Some(slot) = s.get_mut(i)
-        && val > *slot
-    {
-        *slot = val;
+    if let Some(slot) = s.get_mut(i) {
+        *slot = (*slot).max(val);
     }
 }
 
 // -----------------------------------------------------------------------------
-// 1. Data-Driven `TargetModel`
+// 1. Scheduling statistics
 // -----------------------------------------------------------------------------
-
-/// Measured microarchitectural parameters for [`TargetModel::calibrated`] (Rule 83).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct CalibratedTargetOpts {
-    /// Baseline ISA & microarchitecture model supplying ISA flags, page size, and fusion defaults.
-    pub base: TargetModel,
-    /// Measured front-end decode/dispatch width (instructions/cycle; clamped to `>= 1`).
-    pub decode_width: u8,
-    /// Measured integer ALU execution pipes per cycle (clamped to `>= 1`).
-    pub alu_pipes: u8,
-    /// Measured load/store execution pipes per cycle (clamped to `>= 1`).
-    pub ldst_pipes: u8,
-    /// Measured FP/NEON SIMD execution pipes per cycle (clamped to `>= 1`).
-    pub fp_pipes: u8,
-    /// Measured integer multiply execution pipes per cycle (clamped to `>= 1`).
-    pub mul_pipes: u8,
-    /// Measured L1 load-to-use latency in cycles (clamped to `>= 1`).
-    pub load_latency: u8,
-    /// Measured 64-bit integer multiply latency in cycles (clamped to `>= 1`).
-    pub mul_latency: u8,
-    /// Measured scalar FP / NEON ALU latency in cycles (clamped to `>= 1`).
-    pub fp_latency: u8,
-    /// Measured branch misprediction penalty in cycles (clamped to `>= 1`).
-    pub branch_mispredict_cycles: u8,
-}
-
-impl CalibratedTargetOpts {
-    /// Initializes calibration options from `base` so callers may override measured fields via
-    /// struct update syntax (`CalibratedTargetOpts { load_latency: 5, ..CalibratedTargetOpts::from_base(base) }`).
-    #[inline]
-    pub const fn from_base(base: TargetModel) -> Self {
-        Self {
-            base,
-            decode_width: base.decode_width,
-            alu_pipes: base.alu_pipes,
-            ldst_pipes: base.ldst_pipes,
-            fp_pipes: base.fp_pipes,
-            mul_pipes: base.mul_pipes,
-            load_latency: base.load_latency,
-            mul_latency: base.mul_latency,
-            fp_latency: base.fp_latency,
-            branch_mispredict_cycles: base.branch_mispredict_cycles,
-        }
-    }
-}
-
-/// Microarchitectural and ISA model driving AArch64 machine scheduling across Apple Silicon Macs
-/// and Linux Arm64 servers (Graviton 5 / Neoverse V3) through one shared code path.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct TargetModel {
-    pub decode_width: u8,
-    pub alu_pipes: u8,
-    pub ldst_pipes: u8,
-    pub fp_pipes: u8,
-    pub mul_pipes: u8,
-    pub load_latency: u8,
-    pub mul_latency: u8,
-    pub fp_latency: u8,
-    pub branch_mispredict_cycles: u8,
-    pub macro_fuse_cmp_br: bool,
-    pub macro_fuse_adrp_add: bool,
-    pub page_size: u32,
-    pub has_cssc: bool,
-    pub has_lse: bool,
-    pub has_sve2: bool,
-}
-
-impl TargetModel {
-    /// Apple Silicon M5 (macOS arm64): 10-wide decode, 8 ALU / 3 LD / 2 ST (`ldst_pipes = 3` load
-    /// cap; exact 3-ld / 2-st split modeled in [`FacileTarget::APPLE_M5`]) / 4 FP / 2 MUL, 16 KiB pages.
-    pub const APPLE_M5: Self = Self {
-        decode_width: 10,
-        alu_pipes: 8,
-        ldst_pipes: 3,
-        fp_pipes: 4,
-        mul_pipes: 2,
-        load_latency: 4,
-        mul_latency: 3,
-        fp_latency: 3,
-        branch_mispredict_cycles: 14,
-        macro_fuse_cmp_br: true,
-        macro_fuse_adrp_add: true,
-        page_size: 16384,
-        has_cssc: true,
-        has_lse: true,
-        has_sve2: false,
-    };
-
-    /// AWS Graviton 5 / Arm Neoverse V3 (Linux arm64): 8-wide decode, 6 ALU / 3 LDST / 4 FP / 2 MUL,
-    /// 4 KiB pages, SVE2 enabled.
-    pub const GRAVITON5_NEOVERSE_V3: Self = Self {
-        decode_width: 8,
-        alu_pipes: 6,
-        ldst_pipes: 3,
-        fp_pipes: 4,
-        mul_pipes: 2,
-        load_latency: 4,
-        mul_latency: 3,
-        fp_latency: 3,
-        branch_mispredict_cycles: 12,
-        macro_fuse_cmp_br: true,
-        macro_fuse_adrp_add: true,
-        page_size: 4096,
-        has_cssc: true,
-        has_lse: true,
-        has_sve2: true,
-    };
-
-    /// Derives a [`TargetModel`] from a [`blaze_tier::Machine`] target descriptor.
-    #[inline]
-    pub const fn from_machine(machine: Machine) -> Self {
-        let mut model = match machine.os {
-            Os::MacOs => Self::APPLE_M5,
-            Os::Linux | Os::Device => Self::GRAVITON5_NEOVERSE_V3,
-        };
-        model.has_lse = (machine.features & Machine::LSE) != 0;
-        model.has_cssc = (machine.features & Machine::CSSC) != 0;
-        model
-    }
-
-    /// Constructs a [`TargetModel`] with widths and latencies supplied by an on-device µbench
-    /// calibrator while preserving ISA feature flags, page size, and fusion defaults from
-    /// `opts.base` (Rule 83). Zero values are clamped to `1`.
-    #[inline]
-    pub const fn calibrated(opts: CalibratedTargetOpts) -> Self {
-        let mut model = opts.base;
-        model.decode_width = if opts.decode_width == 0 { 1 } else { opts.decode_width };
-        model.alu_pipes = if opts.alu_pipes == 0 { 1 } else { opts.alu_pipes };
-        model.ldst_pipes = if opts.ldst_pipes == 0 { 1 } else { opts.ldst_pipes };
-        model.fp_pipes = if opts.fp_pipes == 0 { 1 } else { opts.fp_pipes };
-        model.mul_pipes = if opts.mul_pipes == 0 { 1 } else { opts.mul_pipes };
-        model.load_latency = if opts.load_latency == 0 { 1 } else { opts.load_latency };
-        model.mul_latency = if opts.mul_latency == 0 { 1 } else { opts.mul_latency };
-        model.fp_latency = if opts.fp_latency == 0 { 1 } else { opts.fp_latency };
-        model.branch_mispredict_cycles =
-            if opts.branch_mispredict_cycles == 0 { 1 } else { opts.branch_mispredict_cycles };
-        model
-    }
-
-    /// Converts this [`TargetModel`] to its calibrated [`FacileTarget`] microarchitecture profile.
-    #[inline]
-    pub const fn to_facile(self) -> FacileTarget {
-        FacileTarget::from_target_model(self)
-    }
-}
 
 /// Summary statistics returned by [`schedule_mfunc`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -306,408 +160,6 @@ enum MemKind {
     Barrier,
 }
 
-/// Operand dependencies shared by the list scheduler and the Facile cost model.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RegEffects {
-    /// Physical GPR mask: bits `0..=30` = `X0..=X30`, bit `31` = `SP` (`XZR` sets 0).
-    pub(super) phys_gpr_defs: u32,
-    pub(super) phys_gpr_uses: u32,
-    /// Physical SIMD/FP mask: bits `0..=31` = `V0..=V31`.
-    pub(super) phys_fp_defs: u32,
-    pub(super) phys_fp_uses: u32,
-    /// Virtual register defs (`VReg.0`), max 3 (e.g. `Ldp` with writeback).
-    vreg_defs: [u32; 3],
-    vreg_def_len: u8,
-    /// Virtual register uses (`VReg.0`), max 4.
-    vreg_uses: [u32; 4],
-    vreg_use_len: u8,
-    pub(super) writes_flags: bool,
-    pub(super) reads_flags: bool,
-}
-
-impl RegEffects {
-    pub(super) const EMPTY: Self = Self {
-        phys_gpr_defs: 0,
-        phys_gpr_uses: 0,
-        phys_fp_defs: 0,
-        phys_fp_uses: 0,
-        vreg_defs: [0; 3],
-        vreg_def_len: 0,
-        vreg_uses: [0; 4],
-        vreg_use_len: 0,
-        writes_flags: false,
-        reads_flags: false,
-    };
-
-    #[inline]
-    fn add_reg(reg: MReg, gpr: &mut u32, fp: &mut u32, flags: &mut bool, ids: &mut [u32], len: &mut u8) {
-        match reg {
-            MReg::P(PReg::Gpr(r)) if r <= 30 => *gpr |= 1u32 << r,
-            MReg::P(PReg::Sp) => *gpr |= 1u32 << 31,
-            MReg::P(PReg::V(r)) if r <= 31 => *fp |= 1u32 << r,
-            MReg::P(PReg::Nzcv) => *flags = true,
-            MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Xzr) => {}
-            MReg::V(v) => {
-                let n = usize::from(*len);
-                if ids.get(..n).unwrap_or(&[]).contains(&v.0) {
-                    return;
-                }
-                if let Some(slot) = ids.get_mut(n) {
-                    *slot = v.0;
-                    *len = (*len).saturating_add(1);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn add_def(&mut self, reg: MReg) {
-        Self::add_reg(
-            reg, &mut self.phys_gpr_defs, &mut self.phys_fp_defs, &mut self.writes_flags,
-            &mut self.vreg_defs, &mut self.vreg_def_len,
-        );
-    }
-
-    #[inline]
-    fn add_use(&mut self, reg: MReg) {
-        Self::add_reg(
-            reg, &mut self.phys_gpr_uses, &mut self.phys_fp_uses, &mut self.reads_flags,
-            &mut self.vreg_uses, &mut self.vreg_use_len,
-        );
-    }
-
-    #[inline]
-    pub(super) fn vreg_defs_slice(&self) -> &[u32] {
-        self.vreg_defs.get(..usize::from(self.vreg_def_len)).unwrap_or(&[])
-    }
-
-    #[inline]
-    pub(super) fn vreg_uses_slice(&self) -> &[u32] {
-        self.vreg_uses.get(..usize::from(self.vreg_use_len)).unwrap_or(&[])
-    }
-
-    #[inline]
-    fn add_addr(&mut self, addr: AddrMode) {
-        match addr {
-            AddrMode::BaseOff { base, .. } => {
-                self.add_use(base);
-            }
-            AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => {
-                self.add_use(base);
-                self.add_use(idx);
-            }
-            AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } => {
-                self.add_use(base);
-                self.add_def(base);
-            }
-        }
-    }
-}
-
-/// Decoded operation and address facts. Each consumer assigns its own costs and resources.
-#[derive(Clone, Copy)]
-pub(super) enum OpClass {
-    Alu,
-    MovImm { imm: u64, wide: bool },
-    Step { reg: MReg, delta: i32 },
-    Mul,
-    Div,
-    Branch,
-    Load { addr: AddrMode, bytes: u32 },
-    Store { addr: AddrMode, bytes: u32 },
-    LoadPair { base: MReg, off: i16, post_idx: bool, pre_idx: bool, bytes: u32 },
-    StorePair { base: MReg, off: i16, post_idx: bool, pre_idx: bool, bytes: u32 },
-    Fp,
-    FpExtended,
-    FpDivSqrt,
-    Prefetch,
-    Crc,
-    AtomicLoad { base: MReg, bytes: u32 },
-    ReleaseStore { base: MReg, bytes: u32 },
-    ExclusiveStore { base: MReg, bytes: u32 },
-    AtomicRmw { base: MReg, bytes: u32 },
-    RawBarrier,
-    Nop,
-    ParallelCopy,
-}
-
-pub(super) fn classify_op(op: MOp, vflag_def: u32, vflag_use: u32, info: &mut RegEffects) -> OpClass {
-    info.writes_flags = op.writes_flags() || vflag_def != NO_VFLAG;
-    info.reads_flags = op.reads_flags() || vflag_use != NO_VFLAG;
-    match op {
-        MOp::MovImm { dst, imm, wide } => {
-            info.add_def(dst);
-            OpClass::MovImm { imm, wide }
-        }
-        MOp::Adrp { dst } | MOp::AdrTable { dst, .. } => {
-            info.add_def(dst);
-            OpClass::Alu
-        }
-        MOp::AddImm { dst, rn, imm12, shift12, .. }
-        | MOp::SubImm { dst, rn, imm12, shift12, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            if dst == rn {
-                let delta = if shift12 { i32::from(imm12) << 12 } else { i32::from(imm12) };
-                let delta = if matches!(op, MOp::SubImm { .. }) { delta.saturating_neg() } else { delta };
-                OpClass::Step { reg: dst, delta }
-            } else {
-                OpClass::Alu
-            }
-        }
-        MOp::Mov { dst, src: rn, .. }
-        | MOp::MovSp { dst, src: rn }
-        | MOp::LogicalImm { dst, rn, .. }
-        | MOp::Ubfm { dst, rn, .. }
-        | MOp::Sbfm { dst, rn, .. }
-        | MOp::Rbit { dst, rn, .. }
-        | MOp::Clz { dst, rn, .. }
-        | MOp::Rev { dst, rn, .. }
-        | MOp::AddLo12 { dst, rn }
-        | MOp::Mvn { dst, rm: rn, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            OpClass::Alu
-        }
-        MOp::Bfxil { dst, rn, .. } => {
-            // `bfxil` preserves unmodified bits of `dst`, so it both reads and writes `dst`.
-            info.add_use(dst);
-            info.add_use(rn);
-            info.add_def(dst);
-            OpClass::Alu
-        }
-        MOp::AddReg { dst, rn, rm, .. }
-        | MOp::SubReg { dst, rn, rm, .. }
-        | MOp::AddExt { dst, rn, rm, .. }
-        | MOp::SubExt { dst, rn, rm, .. }
-        | MOp::LogicalReg { dst, rn, rm, .. }
-        | MOp::ShiftVar { dst, rn, rm, .. }
-        | MOp::Extr { dst, rn, rm, .. }
-        | MOp::Umin { dst, rn, rm, .. }
-        | MOp::Umax { dst, rn, rm, .. }
-        | MOp::Smin { dst, rn, rm, .. }
-        | MOp::Smax { dst, rn, rm, .. }
-        | MOp::Csel { dst, rn, rm, .. }
-        | MOp::Csinc { dst, rn, rm, .. }
-        | MOp::Csinv { dst, rn, rm, .. }
-        | MOp::Csneg { dst, rn, rm, .. }
-        | MOp::CarryAddSub { dst, rn, rm, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            OpClass::Alu
-        }
-        MOp::Mul { dst, rn, rm, .. }
-        | MOp::Umulh { dst, rn, rm }
-        | MOp::Smulh { dst, rn, rm } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            OpClass::Mul
-        }
-        MOp::Madd { dst, rn, rm, ra, .. } | MOp::Msub { dst, rn, rm, ra, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            info.add_use(ra);
-            OpClass::Mul
-        }
-        MOp::Udiv { dst, rn, rm, .. } | MOp::Sdiv { dst, rn, rm, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            OpClass::Div
-        }
-        MOp::CmpImm { rn: reg, .. }
-        | MOp::TstImm { rn: reg, .. }
-        | MOp::CcmpImm { rn: reg, .. } => {
-            info.add_use(reg);
-            OpClass::Alu
-        }
-        MOp::Blr { target: reg }
-        | MOp::Br { target: reg }
-        | MOp::Cbz { rt: reg, .. }
-        | MOp::Cbnz { rt: reg, .. }
-        | MOp::Tbz { rt: reg, .. }
-        | MOp::Tbnz { rt: reg, .. } => {
-            info.add_use(reg);
-            OpClass::Branch
-        }
-        MOp::CmpReg { rn, rm, .. } | MOp::TstReg { rn, rm, .. } | MOp::CcmpReg { rn, rm, .. } => {
-            info.add_use(rn);
-            info.add_use(rm);
-            OpClass::Alu
-        }
-        MOp::Ldr { dst, addr, size, .. } => {
-            info.add_addr(addr);
-            info.add_def(dst);
-            OpClass::Load { addr, bytes: size.byte_size() }
-        }
-        MOp::Str { src, addr, size } => {
-            info.add_use(src);
-            info.add_addr(addr);
-            OpClass::Store { addr, bytes: size.byte_size() }
-        }
-        MOp::Ldp { dst0, dst1, base, off, size, post_idx, pre_idx } => {
-            info.add_use(base);
-            info.add_def(dst0);
-            info.add_def(dst1);
-            if post_idx || pre_idx {
-                info.add_def(base);
-            }
-            OpClass::LoadPair {
-                base, off, post_idx, pre_idx, bytes: size.byte_size().saturating_mul(2),
-            }
-        }
-        MOp::Stp { src0, src1, base, off, size, post_idx, pre_idx } => {
-            info.add_use(src0);
-            info.add_use(src1);
-            info.add_use(base);
-            if post_idx || pre_idx {
-                info.add_def(base);
-            }
-            OpClass::StorePair {
-                base, off, post_idx, pre_idx, bytes: size.byte_size().saturating_mul(2),
-            }
-        }
-        MOp::FpAlu { op: fp_op, dst, rn, rm, ra, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            if let Some(m) = rm {
-                info.add_use(m);
-            }
-            if let Some(a) = ra {
-                info.add_use(a);
-            }
-            if matches!(fp_op, FpAluOp::Div | FpAluOp::Sqrt) {
-                OpClass::FpDivSqrt
-            } else if matches!(fp_op, FpAluOp::Madd | FpAluOp::Msub) {
-                OpClass::FpExtended
-            } else {
-                OpClass::Fp
-            }
-        }
-        MOp::FpCmp { rn, rm, .. } => {
-            info.add_use(rn);
-            info.add_use(rm);
-            OpClass::Fp
-        }
-        MOp::Fcsel { dst, rn, rm, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            OpClass::Fp
-        }
-        MOp::VecAlu { op: vec_op, dst, rn, rm, .. } => {
-            if !matches!(vec_op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
-                info.add_use(rn);
-            }
-            if let Some(m) = rm {
-                info.add_use(m);
-            }
-            if matches!(
-                vec_op,
-                VecAluOp::Bsl
-                    | VecAluOp::Bit
-                    | VecAluOp::Bif
-                    | VecAluOp::Mla
-                    | VecAluOp::Mls
-                    | VecAluOp::Fmla
-                    | VecAluOp::Fmls
-                    | VecAluOp::InsGpr { .. }
-                    | VecAluOp::InsElem0 { .. }
-                    | VecAluOp::Sdot
-                    | VecAluOp::Udot
-            ) {
-                info.add_use(dst);
-            }
-            info.add_def(dst);
-            if matches!(
-                vec_op,
-                VecAluOp::Mul
-                    | VecAluOp::Mla
-                    | VecAluOp::Mls
-                    | VecAluOp::Fmul
-                    | VecAluOp::Fmla
-                    | VecAluOp::Fmls
-                    | VecAluOp::Sdot
-                    | VecAluOp::Udot
-                    | VecAluOp::Umull2d
-                    | VecAluOp::Umull2_2d
-            ) {
-                OpClass::FpExtended
-            } else {
-                OpClass::Fp
-            }
-        }
-        MOp::RawWord { defs_gpr, uses_gpr, defs_fp, uses_fp, is_mem_barrier, .. } => {
-            info.phys_gpr_defs = defs_gpr;
-            info.phys_gpr_uses = uses_gpr;
-            info.phys_fp_defs = defs_fp;
-            info.phys_fp_uses = uses_fp;
-            if is_mem_barrier { OpClass::RawBarrier } else { OpClass::Alu }
-        }
-        MOp::Prfm { base, .. } => {
-            info.add_use(base);
-            OpClass::Prefetch
-        }
-        MOp::Crc32 { dst, rn, rm, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            OpClass::Crc
-        }
-        MOp::Sha256H { dst, rn, rm }
-        | MOp::Sha256H2 { dst, rn, rm }
-        | MOp::Sha256Su1 { dst, rn, rm } => {
-            info.add_use(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            info.add_def(dst);
-            OpClass::FpExtended
-        }
-        MOp::Sha256Su0 { dst, rn } => {
-            info.add_use(dst);
-            info.add_use(rn);
-            info.add_def(dst);
-            OpClass::Fp
-        }
-        MOp::Ldar { dst, base, size } | MOp::Ldxr { dst, base, size, .. } => {
-            info.add_def(dst);
-            info.add_use(base);
-            OpClass::AtomicLoad { base, bytes: size.byte_size() }
-        }
-        MOp::Stlr { src, base, size } => {
-            info.add_use(src);
-            info.add_use(base);
-            OpClass::ReleaseStore { base, bytes: size.byte_size() }
-        }
-        MOp::LseRmw { dst, val, base, size, .. } => {
-            info.add_def(dst);
-            info.add_use(val);
-            info.add_use(base);
-            OpClass::AtomicRmw { base, bytes: size.byte_size() }
-        }
-        MOp::LseCas { dst_expected, new_val, base, size, .. } => {
-            info.add_use(dst_expected);
-            info.add_use(new_val);
-            info.add_use(base);
-            info.add_def(dst_expected);
-            OpClass::AtomicRmw { base, bytes: size.byte_size() }
-        }
-        MOp::Stxr { status, src, base, size, .. } => {
-            info.add_use(src);
-            info.add_use(base);
-            info.add_def(status);
-            OpClass::ExclusiveStore { base, bytes: size.byte_size() }
-        }
-        MOp::Bl | MOp::BExt | MOp::B { .. } | MOp::BCond { .. } | MOp::Ret
-        | MOp::Brk { .. } | MOp::Udf => OpClass::Branch,
-        MOp::Nop => OpClass::Nop,
-        MOp::ParallelCopy { .. } => OpClass::ParallelCopy,
-    }
-}
-
 /// Compact per-instruction dependency and resource metadata for one schedulable `MOp`.
 #[derive(Clone, Copy, Debug)]
 struct InstInfo {
@@ -745,7 +197,6 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
     let op = at(&func.ops, idx, MOp::Nop);
     let flags = at(&func.flags, idx, MInstFlags::NONE);
     let mut info = InstInfo::EMPTY;
-    info.may_trap = flags.contains(MInstFlags::MAY_TRAP);
     let class = classify_op(
         op,
         at(&func.vflag_def, idx, NO_VFLAG),
@@ -788,6 +239,10 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
         info.mem = MemKind::Load;
     }
 
+    // Ordinary loads and stores are emitted with MEM_READ/WRITE alone. Either
+    // can fault, including pair and writeback forms. PRFM is only a hint.
+    info.may_trap = flags.contains(MInstFlags::MAY_TRAP)
+        || (!matches!(class, OpClass::Prefetch) && !matches!(info.mem, MemKind::None));
     info
 }
 
@@ -814,51 +269,36 @@ fn is_sched_barrier(func: &MFunc<'_>, idx: usize) -> bool {
             | MOp::BExt
             | MOp::Blr { .. }
             | MOp::ParallelCopy { .. }
-            | MOp::RawWord { is_mem_barrier: true, .. }
+            | MOp::RawWord { .. }
+            | MOp::Ldar { .. }
+            | MOp::Stlr { .. }
+            | MOp::Ldxr { .. }
+            | MOp::Stxr { .. }
+            | MOp::LseRmw { .. }
+            | MOp::LseCas { .. }
     ) {
         return true;
     }
 
-    // Check side-band notes for volatile or jump-table anchor constraints.
-    let n_notes = func.notes.len();
+    // A trap site must retain fault order even without MAY_TRAP. Memory
+    // operations already participate in the trap DAG below.
+    let n_notes = func.notes().len();
     let mut cur = at(&func.note_idx, idx, NO_NOTE);
     let mut steps = 0usize;
     while cur != NO_NOTE && steps < n_notes {
-        let Some(note) = func.notes.get(to_idx(cur)) else {
+        let Some(note) = func.notes().get(to_idx(cur)) else {
             break;
         };
-        if matches!(note.kind, MNoteKind::Volatile | MNoteKind::JumpTableAnchor { .. }) {
+        if matches!(note.kind, MNoteKind::Volatile | MNoteKind::JumpTableAnchor { .. } | MNoteKind::Unwind { .. })
+            || (matches!(note.kind, MNoteKind::Trap { .. })
+                && !matches!(op, MOp::Ldr { .. } | MOp::Ldp { .. } | MOp::Str { .. } | MOp::Stp { .. }))
+        {
             return true;
         }
         cur = note.next;
         steps += 1;
     }
     false
-}
-
-/// Returns `true` if instruction `op` is a conditional flag-reading branch (`b.cc`, not `al`/`nv`).
-#[inline]
-pub(super) fn is_flag_cond_branch(op: &MOp) -> bool {
-    matches!(*op, MOp::BCond { cond, .. } if !matches!(cond, MCond::Al | MCond::Nv))
-}
-
-/// Returns `true` if `op` macro-op fuses with an immediately following `BCond` on Apple Silicon
-/// and Arm Neoverse V3 (`cmp`/`tst`/`adds`/`subs`/`ands`).
-#[inline]
-pub(super) fn is_cmp_br_fusible(op: &MOp) -> bool {
-    matches!(
-        *op,
-        MOp::CmpImm { .. }
-            | MOp::CmpReg { .. }
-            | MOp::TstImm { .. }
-            | MOp::TstReg { .. }
-            | MOp::AddImm { sets_flags: true, .. }
-            | MOp::SubImm { sets_flags: true, .. }
-            | MOp::AddReg { sets_flags: true, .. }
-            | MOp::SubReg { sets_flags: true, .. }
-            | MOp::LogicalImm { kind: LogicalKind::Ands, .. }
-            | MOp::LogicalReg { kind: LogicalKind::Ands, .. }
-    )
 }
 
 /// Returns `true` if `first` (`adrp`) and `second` (`addlo12` or `ldr [base, #off]`) macro-op
@@ -868,51 +308,24 @@ fn is_adrp_fusion_pair(first: &MOp, second: &MOp) -> bool {
     super::facile::is_adrp_add_pair(first, second) || super::facile::is_adrp_ldr_pair(first, second)
 }
 
-/// Returns the tested register if `op` is `Cbz` or `Cbnz`.
-#[inline]
-pub(super) fn cbz_tested_reg(op: &MOp) -> Option<MReg> {
-    match *op {
-        MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. } => Some(rt),
-        _ => None,
-    }
-}
-
-/// Returns `true` if `op` (`and` or `ubfm`) macro-op fuses with an adjacent `Cbz`/`Cbnz` testing `rt`.
-#[inline]
-pub(super) fn is_cbz_fusible(op: &MOp, rt: MReg) -> bool {
-    match *op {
-        MOp::LogicalReg { dst, kind: LogicalKind::And, .. } | MOp::Ubfm { dst, .. } => dst == rt,
-        _ => false,
-    }
-}
-
 /// If `op` is a pre-RA SSA pointer-advance step (`AddImm`/`SubImm`/`AddReg`/`SubReg`/
 /// `AddExt`/`SubExt` defining a distinct virtual register from one or two candidate virtual base
 /// registers), returns the candidate base `VReg` ids.
 #[inline]
 fn ssa_ptr_step_bases(op: &MOp) -> (Option<u32>, Option<u32>) {
-    match *op {
-        MOp::AddImm { dst: MReg::V(d), rn: MReg::V(base), .. }
-        | MOp::SubImm { dst: MReg::V(d), rn: MReg::V(base), .. }
-        | MOp::SubReg { dst: MReg::V(d), rn: MReg::V(base), .. }
-        | MOp::AddExt { dst: MReg::V(d), rn: MReg::V(base), .. }
-        | MOp::SubExt { dst: MReg::V(d), rn: MReg::V(base), .. }
-            if d != base =>
-        {
-            (Some(base.0), None)
-        }
-        MOp::AddReg { dst: MReg::V(d), rn, rm, .. } => {
-            let b0 = match rn {
-                MReg::V(v) if v != d => Some(v.0),
-                _ => None,
-            };
-            let b1 = match rm {
-                MReg::V(v) if v != d && Some(v.0) != b0 => Some(v.0),
-                _ => None,
-            };
-            (b0, b1)
-        }
-        _ => (None, None),
+    if let MOp::AddReg { dst: MReg::V(d), rn, rm, .. } = *op {
+        let b0 = rn.as_virt().filter(|&v| v != d);
+        let b1 = rm.as_virt().filter(|&v| v != d && Some(v) != b0);
+        (b0.map(|v| v.0), b1.map(|v| v.0))
+    } else if let MOp::AddImm { dst: MReg::V(d), rn, .. }
+    | MOp::SubImm { dst: MReg::V(d), rn, .. }
+    | MOp::SubReg { dst: MReg::V(d), rn, .. }
+    | MOp::AddExt { dst: MReg::V(d), rn, .. }
+    | MOp::SubExt { dst: MReg::V(d), rn, .. } = *op
+    {
+        (rn.as_virt().filter(|&v| v != d).map(|v| v.0), None)
+    } else {
+        (None, None)
     }
 }
 
@@ -920,22 +333,20 @@ fn ssa_ptr_step_bases(op: &MOp) -> (Option<u32>, Option<u32>) {
 /// `base`, returns `Some(base.0)`.
 #[inline]
 fn mem_base_vreg(op: &MOp) -> Option<u32> {
-    match *op {
-        MOp::Ldr { addr, .. } | MOp::Str { addr, .. } => match addr {
-            AddrMode::BaseOff { base: MReg::V(b), .. }
-            | AddrMode::ScaledIdx { base: MReg::V(b), .. }
-            | AddrMode::UxtwIdx { base: MReg::V(b), .. }
-            | AddrMode::PostIdx { base: MReg::V(b), .. }
-            | AddrMode::PreIdx { base: MReg::V(b), .. } => Some(b.0),
-            AddrMode::BaseOff { .. }
-            | AddrMode::ScaledIdx { .. }
-            | AddrMode::UxtwIdx { .. }
-            | AddrMode::PostIdx { .. }
-            | AddrMode::PreIdx { .. } => None,
-        },
-        MOp::Ldp { base: MReg::V(b), .. } | MOp::Stp { base: MReg::V(b), .. } => Some(b.0),
-        _ => None,
-    }
+    let base = if let MOp::Ldr { addr, .. } | MOp::Str { addr, .. } = *op {
+        match addr {
+            AddrMode::BaseOff { base, .. }
+            | AddrMode::ScaledIdx { base, .. }
+            | AddrMode::UxtwIdx { base, .. }
+            | AddrMode::PostIdx { base, .. }
+            | AddrMode::PreIdx { base, .. } => base,
+        }
+    } else if let MOp::Ldp { base, .. } | MOp::Stp { base, .. } = *op {
+        base
+    } else {
+        return None;
+    };
+    base.as_virt().map(|v| v.0)
 }
 
 // -----------------------------------------------------------------------------
@@ -945,19 +356,30 @@ fn mem_base_vreg(op: &MOp) -> Option<u32> {
 /// Hybrid physical (`u32` GPR + `u32` FP) + virtual (`[u64; vwords]`) register set with
 /// O(touched) `clear()` via `dirty_words` so per-block resets never scan empty megabyte bitsets.
 struct HybridRegSet<'a> {
+    alloc: Alloc<'a>,
     gpr: u32,
     fp: u32,
-    vwords: Vec<u64, Alloc<'a>>,
-    dirty_words: Vec<usize, Alloc<'a>>,
+    vwords: Vec<u64>,
+    dirty_words: Vec<usize>,
+}
+
+impl Drop for HybridRegSet<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.vwords.clear_and_free();
+            self.dirty_words.clear_and_free();
+        }
+    }
 }
 
 impl<'a> HybridRegSet<'a> {
     fn new(num_vwords: usize, alloc: Alloc<'a>) -> Self {
         Self {
+            alloc,
             gpr: 0,
             fp: 0,
-            vwords: vec_filled(num_vwords, 0u64, alloc),
-            dirty_words: Vec::new_in(alloc),
+            vwords: with alloc = alloc { Vec::from_elem(0u64, num_vwords) },
+            dirty_words: Vec::new(),
         }
     }
 
@@ -1008,7 +430,7 @@ impl<'a> HybridRegSet<'a> {
         let w = to_idx(id >> 6);
         if let Some(slot) = self.vwords.get_mut(w) {
             if *slot == 0 {
-                self.dirty_words.push(w);
+                with alloc = self.alloc { self.dirty_words.push(w); }
             }
             *slot |= 1u64 << (id & 63);
         }
@@ -1083,23 +505,25 @@ fn for_each_block_succ(func: &MFunc<'_>, block: MBlock, mut f: impl FnMut(MBlock
     }
 }
 
-/// Computes block-level `(upward_uses, block_defs)` for block `b_idx` into flat per-block arrays.
+#[derive(Clone, Copy, Default)]
+struct BlockMasks {
+    up_gpr: u32,
+    up_fp: u32,
+    def_gpr: u32,
+    def_fp: u32,
+}
+
+/// Visit uses before defs, including all sources of a simultaneous copy. The SSA
+/// pass records dense bits while loop analysis stores sparse rows and effects.
 fn compute_block_use_def(
     func: &MFunc<'_>,
     b_idx: usize,
-    slot: usize,
-    num_vwords: usize,
     target: TargetModel,
-    up_gpr: &mut [u32],
-    up_fp: &mut [u32],
-    up_v: &mut [u64],
-    def_gpr: &mut [u32],
-    def_fp: &mut [u32],
-    def_v: &mut [u64],
-) {
+    mut visit_vreg: impl FnMut(u32, bool),
+    mut record: impl FnMut(RegEffects),
+) -> BlockMasks {
     let range = func.block_inst_range(MBlock(u32_of(b_idx)));
     let end = range.end.min(func.ops.len());
-    let vbase = slot * num_vwords;
 
     let mut d_gpr = 0u32;
     let mut d_fp = 0u32;
@@ -1107,6 +531,8 @@ fn compute_block_use_def(
     let mut u_fp = 0u32;
 
     for i in range.start..end {
+        let info = classify_inst(func, i, target);
+        record(info.regs);
         if let Some(&MOp::ParallelCopy { start, len }) = func.ops.get(i) {
             let cs = to_idx(start);
             let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
@@ -1126,13 +552,7 @@ fn compute_block_use_def(
                             u_fp |= bit;
                         }
                     }
-                    MReg::V(v) => {
-                        let w = to_idx(v.0 >> 6);
-                        let bit = 1u64 << (v.0 & 63);
-                        if w < num_vwords && (at(def_v, vbase + w, 0u64) & bit) == 0 {
-                            bitor_at(up_v, vbase + w, bit);
-                        }
-                    }
+                    MReg::V(v) => visit_vreg(v.0, false),
                     MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv) => {}
                 }
             }
@@ -1140,54 +560,38 @@ fn compute_block_use_def(
                 match dst {
                     MReg::P(PReg::Gpr(r)) if r <= 30 => d_gpr |= 1u32 << r,
                     MReg::P(PReg::V(r)) if r <= 31 => d_fp |= 1u32 << r,
-                    MReg::V(v) => {
-                        let w = to_idx(v.0 >> 6);
-                        if w < num_vwords {
-                            bitor_at(def_v, vbase + w, 1u64 << (v.0 & 63));
-                        }
-                    }
+                    MReg::V(v) => visit_vreg(v.0, true),
                     MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv) => {}
                 }
             }
             continue;
         }
 
-        let info = classify_inst(func, i, target);
         // Uses BEFORE defs (e.g. `add x1, x1, #8` is an upward-exposed read of `x1`).
         let ug = info.regs.phys_gpr_uses & 0x7fff_ffff;
         let uf = info.regs.phys_fp_uses;
         u_gpr |= ug & !d_gpr;
         u_fp |= uf & !d_fp;
         for &v in info.regs.vreg_uses_slice() {
-            let w = to_idx(v >> 6);
-            let bit = 1u64 << (v & 63);
-            if w < num_vwords && (at(def_v, vbase + w, 0u64) & bit) == 0 {
-                bitor_at(up_v, vbase + w, bit);
-            }
+            visit_vreg(v, false);
         }
 
         d_gpr |= info.regs.phys_gpr_defs & 0x7fff_ffff;
         d_fp |= info.regs.phys_fp_defs;
         for &v in info.regs.vreg_defs_slice() {
-            let w = to_idx(v >> 6);
-            if w < num_vwords {
-                bitor_at(def_v, vbase + w, 1u64 << (v & 63));
-            }
+            visit_vreg(v, true);
         }
     }
 
-    set(up_gpr, slot, u_gpr);
-    set(up_fp, slot, u_fp);
-    set(def_gpr, slot, d_gpr);
-    set(def_fp, slot, d_fp);
+    BlockMasks { up_gpr: u_gpr, up_fp: u_fp, def_gpr: d_gpr, def_fp: d_fp }
 }
 
 /// Result of natural-loop & loop-carried recurrence analysis over an [`MFunc`].
 struct LoopAnalysis<'a> {
     /// Per-instruction flag: `true` if the instruction closes a loop-carried recurrence.
-    is_recurrence: Vec<bool, Alloc<'a>>,
+    is_recurrence: ScratchVecGuard<'a, bool>,
     /// Per-block flag: `true` if the basic block lies inside any natural loop.
-    in_loop_block: Vec<bool, Alloc<'a>>,
+    in_loop_block: ScratchVecGuard<'a, bool>,
 }
 
 /// Identifies loop-carried recurrence-closing instructions and natural-loop blocks across all
@@ -1199,505 +603,396 @@ fn analyze_loop_recurrences<'a>(
 ) -> LoopAnalysis<'a> {
     let n_ops = func.ops.len();
     let n_blocks = func.block_insts.len();
-    let mut is_recurrence = vec_filled(n_ops, false, alloc);
-    let mut in_loop_block = vec_filled(n_blocks, false, alloc);
+    let mut is_recurrence = with alloc = alloc { scratch_vec(Vec::from_elem(false, n_ops)) };
+    let mut summary_ready = with alloc = alloc { scratch_vec(Vec::from_elem(false, n_blocks)) };
 
     if n_ops == 0 || n_blocks == 0 || func.block_order.is_empty() {
-        return LoopAnalysis { is_recurrence, in_loop_block };
+        return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
     }
 
-    // Map each `MBlock` index to its position in `block_order`.
-    let mut order_pos = vec_filled(n_blocks, usize::MAX, alloc);
-    for (pos, &blk) in func.block_order.iter().enumerate() {
-        let b = to_idx(blk.0);
-        if b < n_blocks && at(&order_pos, b, usize::MAX) == usize::MAX {
-            set(&mut order_pos, b, pos);
+    BrandedAlloc::scope(alloc, |cx| {
+        // Map each `MBlock` index to its position in `block_order`.
+        let mut order_pos = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, n_blocks), |v| v.free(cx));
+        for (pos, &blk) in func.block_order.iter().enumerate() {
+            let b = to_idx(blk.0);
+            if b < n_blocks && at(&order_pos, b, usize::MAX) == usize::MAX {
+                set(&mut order_pos, b, pos);
+            }
         }
-    }
 
-    // 1. Find all loop backedges `b -> h` (`order_pos[h] <= order_pos[b]`).
-    //    Chain each header's latches in exact FIFO order via `header_backedge_ends[h]` `(head, tail)`
-    //    so loop-body collection is O(|headers| + |backedges|) instead of O(|headers| * |backedges|),
-    //    and pre-size `headers` and `backedges` to avoid interleaved bump-arena doubling.
-    let mut header_backedge_ends = vec_filled(n_blocks, (usize::MAX, usize::MAX), alloc);
-    let mut backedges: Vec<(usize, usize), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut headers: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+        // 1. Find all loop backedges `b -> h` (`order_pos[h] <= order_pos[b]`).
+        //    Chain each header's latches in exact FIFO order via `header_backedge_ends[h]` `(head, tail)`
+        //    so loop-body collection is O(|headers| + |backedges|) instead of O(|headers| * |backedges|),
+        //    and pre-size `headers` and `backedges` to avoid interleaved bump-arena doubling.
+        let mut header_backedge_ends = LinearGuard::new(BrandedVec::from_elem_in(cx, (usize::MAX, usize::MAX), n_blocks), |v| v.free(cx));
+        let mut backedges = LinearGuard::new(BrandedVec::<(usize, usize)>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut headers = LinearGuard::new(BrandedVec::<usize>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
 
-    for &blk in func.block_order.iter() {
-        let b = to_idx(blk.0);
-        if b >= n_blocks {
-            continue;
-        }
-        let b_pos = at(&order_pos, b, usize::MAX);
-        if b_pos == usize::MAX {
-            continue;
-        }
-        for_each_block_succ(func, blk, |succ| {
-            let h = to_idx(succ.0);
-            if h < n_blocks && at(&order_pos, h, usize::MAX) <= b_pos {
-                let (head, tail) = at(&header_backedge_ends, h, (usize::MAX, usize::MAX));
-                let edge_idx = backedges.len();
-                backedges.push((b, usize::MAX));
-                if head == usize::MAX {
-                    set(&mut header_backedge_ends, h, (edge_idx, edge_idx));
-                    headers.push(h);
-                } else {
-                    if let Some(prev_slot) = backedges.get_mut(tail) {
-                        prev_slot.1 = edge_idx;
+        for &blk in func.block_order.iter() {
+            let b = to_idx(blk.0);
+            if b >= n_blocks {
+                continue;
+            }
+            let b_pos = at(&order_pos, b, usize::MAX);
+            if b_pos == usize::MAX {
+                continue;
+            }
+            for_each_block_succ(func, blk, |succ| {
+                let h = to_idx(succ.0);
+                if h < n_blocks && at(&order_pos, h, usize::MAX) <= b_pos {
+                    let (head, tail) = at(&header_backedge_ends, h, (usize::MAX, usize::MAX));
+                    let edge_idx = backedges.len();
+                    backedges.push(cx, (b, usize::MAX));
+                    if head == usize::MAX {
+                        set(&mut header_backedge_ends, h, (edge_idx, edge_idx));
+                        headers.push(cx, h);
+                    } else {
+                        if let Some(prev_slot) = backedges.get_mut(tail) {
+                            prev_slot.1 = edge_idx;
+                        }
+                        set(&mut header_backedge_ends, h, (head, edge_idx));
                     }
-                    set(&mut header_backedge_ends, h, (head, edge_idx));
+                }
+            });
+        }
+
+        if headers.is_empty() {
+            return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
+        }
+
+        let num_vregs = func.vreg_class().len();
+        let num_vwords = ceil_usize(num_vregs, 64);
+
+        // Reusable per-loop scratch buffers hoisted outside `headers` so mega-functions with
+        // hundreds of loop headers never accumulate bump-arena allocations or scan all function
+        // vregs per loop.
+        let mut block_to_slot = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, n_blocks), |v| v.free(cx));
+        let mut worklist = LinearGuard::new(BrandedVec::<usize>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut needed = HybridRegSet::new(num_vwords, alloc);
+        let mut consumed_later = HybridRegSet::new(num_vwords, alloc);
+        let mut copy_add_srcs = LinearGuard::new(BrandedVec::<MReg>::new(), |v| v.free(cx));
+        let mut copy_kill_dsts = LinearGuard::new(BrandedVec::<MReg>::new(), |v| v.free(cx));
+        let mut vreg_to_local = LinearGuard::new(BrandedVec::from_elem_in(cx, u32::MAX, num_vregs), |v| v.free(cx));
+        let mut local_to_vreg = LinearGuard::new(BrandedVec::<u32>::new(), |v| v.free(cx));
+        let mut loop_blocks = LinearGuard::new(BrandedVec::<usize>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        // Every visited block belongs to a loop, so summary_ready also supplies in_loop_block.
+        let mut blk_masks = LinearGuard::new(BrandedVec::from_elem_in(cx, BlockMasks::default(), n_blocks), |v| v.free(cx));
+        let mut blk_up_v_range = LinearGuard::new(BrandedVec::from_elem_in(cx, (0, 0), n_blocks), |v| v.free(cx));
+        let mut blk_def_v_range = LinearGuard::new(BrandedVec::from_elem_in(cx, (0, 0), n_blocks), |v| v.free(cx));
+        let mut blk_up_v_data = LinearGuard::new(BrandedVec::<u32>::new(), |v| v.free(cx));
+        let mut blk_def_v_data = LinearGuard::new(BrandedVec::<u32>::new(), |v| v.free(cx));
+        let mut effect_start = LinearGuard::new(BrandedVec::from_elem_in(cx, 0, n_blocks), |v| v.free(cx));
+        let mut effects = LinearGuard::new(BrandedVec::<RegEffects>::new(), |v| v.free(cx));
+        let mut up_stamp = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, num_vregs), |v| v.free(cx));
+        let mut def_stamp = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, num_vregs), |v| v.free(cx));
+        let mut live_in_gpr = LinearGuard::new(BrandedVec::<u32>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut live_in_fp = LinearGuard::new(BrandedVec::<u32>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut def_v = LinearGuard::new(BrandedVec::<u64>::new(), |v| v.free(cx));
+        let mut live_in_v = LinearGuard::new(BrandedVec::<u64>::new(), |v| v.free(cx));
+
+        for &h in headers.iter() {
+            let h_pos = at(&order_pos, h, usize::MAX);
+            loop_blocks.clear();
+            worklist.clear();
+
+            // 2. Collect natural loop body blocks for header `h`.
+            set(&mut block_to_slot, h, 0usize);
+            loop_blocks.push(cx, h);
+
+            let mut edge_cur = at(&header_backedge_ends, h, (usize::MAX, usize::MAX)).0;
+            while edge_cur != usize::MAX {
+                let Some(&(b, next_edge)) = backedges.get(edge_cur) else {
+                    break;
+                };
+                edge_cur = next_edge;
+                if at(&block_to_slot, b, usize::MAX) == usize::MAX {
+                    let slot: usize = loop_blocks.len();
+                    set(&mut block_to_slot, b, slot);
+                    loop_blocks.push(cx, b);
+                    worklist.push(cx, b);
                 }
             }
-        });
-    }
 
-    if headers.is_empty() {
-        return LoopAnalysis { is_recurrence, in_loop_block };
-    }
-
-    let num_vregs = func.vreg_class.len();
-    let num_vwords = num_vregs.div_ceil(64);
-
-    // Reusable per-loop scratch buffers hoisted outside `headers` so mega-functions with
-    // hundreds of loop headers never accumulate bump-arena allocations or scan all function
-    // vregs per loop.
-    let mut block_to_slot = vec_filled(n_blocks, usize::MAX, alloc);
-    let mut loop_blocks: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut worklist: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut needed = HybridRegSet::new(num_vwords, alloc);
-    let mut consumed_later = HybridRegSet::new(num_vwords, alloc);
-    let mut copy_add_srcs: Vec<MReg, Alloc<'a>> = Vec::new_in(alloc);
-    let mut copy_kill_dsts: Vec<MReg, Alloc<'a>> = Vec::new_in(alloc);
-    let mut def_stamp = vec_filled(num_vregs, 0u32, alloc);
-    let mut vreg_to_local = vec_filled(num_vregs, u32::MAX, alloc);
-    let mut local_to_vreg: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut cur_stamp = 0u32;
-
-    let mut up_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut up_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut def_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut def_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut live_in_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut live_in_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut up_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
-    let mut def_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
-    let mut live_in_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
-
-    for &h in headers.iter() {
-        let h_pos = at(&order_pos, h, usize::MAX);
-        loop_blocks.clear();
-        worklist.clear();
-
-        // 2. Collect natural loop body blocks for header `h`.
-        set(&mut block_to_slot, h, 0usize);
-        loop_blocks.push(h);
-
-        let mut edge_cur = at(&header_backedge_ends, h, (usize::MAX, usize::MAX)).0;
-        while edge_cur != usize::MAX {
-            let Some(&(b, next_edge)) = backedges.get(edge_cur) else {
-                break;
-            };
-            edge_cur = next_edge;
-            if at(&block_to_slot, b, usize::MAX) == usize::MAX {
-                let slot = loop_blocks.len();
-                set(&mut block_to_slot, b, slot);
-                loop_blocks.push(b);
-                worklist.push(b);
-            }
-        }
-
-        // Natural-loop body: walk predecessors back from each latch (the `block_preds` CSR is
-        // built by `schedule_mfunc` before this analysis runs).
-        while let Some(cur) = worklist.pop() {
-            for &pred in func.block_preds(MBlock(u32_of(cur))) {
-                let p = to_idx(pred.0);
-                if p < n_blocks
-                    && at(&order_pos, p, usize::MAX) >= h_pos
-                    && at(&block_to_slot, p, usize::MAX) == usize::MAX
-                {
-                    let slot = loop_blocks.len();
-                    set(&mut block_to_slot, p, slot);
-                    loop_blocks.push(p);
-                    worklist.push(p);
-                }
-            }
-        }
-
-        for &b_idx in loop_blocks.iter() {
-            if b_idx < n_blocks {
-                set(&mut in_loop_block, b_idx, true);
-            }
-        }
-
-        let k_len = loop_blocks.len();
-
-        // 2b. Compact loop-candidate `VReg`s: only vregs upward-exposed in at least one block of
-        //     this loop can ever enter `live_in` of any block in the loop. Block-local SSA vregs
-        //     are excluded without changing the recurrence solution.
-        local_to_vreg.clear();
-        if num_vregs > 0 {
-            for &b_idx in loop_blocks.iter() {
-                if cur_stamp == u32::MAX {
-                    for s in def_stamp.iter_mut() {
-                        *s = 0;
-                    }
-                    cur_stamp = 1;
-                } else {
-                    cur_stamp += 1;
-                }
-                let stamp = cur_stamp;
-                let range = func.block_inst_range(MBlock(u32_of(b_idx)));
-                let end = range.end.min(n_ops);
-                for i in range.start..end {
-                    if let Some(&MOp::ParallelCopy { start, len }) = func.ops.get(i) {
-                        let cs = to_idx(start);
-                        let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                        let copy_slice = func.copy_pairs.get(cs..ce).unwrap_or(&[]);
-                        for &(_, src) in copy_slice {
-                            if let MReg::V(v) = src {
-                                let vi = to_idx(v.0);
-                                if vi < num_vregs
-                                    && at(&def_stamp, vi, 0u32) != stamp
-                                    && at(&vreg_to_local, vi, u32::MAX) == u32::MAX
-                                {
-                                    let lid = u32_of(local_to_vreg.len());
-                                    set(&mut vreg_to_local, vi, lid);
-                                    local_to_vreg.push(v.0);
-                                }
-                            }
-                        }
-                        for &(dst, _) in copy_slice {
-                            if let MReg::V(v) = dst {
-                                let vi = to_idx(v.0);
-                                if vi < num_vregs {
-                                    set(&mut def_stamp, vi, stamp);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let info = classify_inst(func, i, target);
-                    for &v in info.regs.vreg_uses_slice() {
-                        let vi = to_idx(v);
-                        if vi < num_vregs
-                            && at(&def_stamp, vi, 0u32) != stamp
-                            && at(&vreg_to_local, vi, u32::MAX) == u32::MAX
-                        {
-                            let lid = u32_of(local_to_vreg.len());
-                            set(&mut vreg_to_local, vi, lid);
-                            local_to_vreg.push(v);
-                        }
-                    }
-                    for &v in info.regs.vreg_defs_slice() {
-                        let vi = to_idx(v);
-                        if vi < num_vregs {
-                            set(&mut def_stamp, vi, stamp);
-                        }
+            // Natural-loop body: walk predecessors back from each latch (the `block_preds` CSR is
+            // built by `schedule_mfunc` before this analysis runs).
+            while let Some(cur) = worklist.pop() {
+                for &pred in func.block_preds(MBlock(u32_of(cur))) {
+                    let p = to_idx(pred.0);
+                    if p < n_blocks
+                        && at(&order_pos, p, usize::MAX) >= h_pos
+                        && at(&block_to_slot, p, usize::MAX) == usize::MAX
+                    {
+                        let slot: usize = loop_blocks.len();
+                        set(&mut block_to_slot, p, slot);
+                        loop_blocks.push(cx, p);
+                        worklist.push(cx, p);
                     }
                 }
             }
-        }
 
-        let loop_vwords = local_to_vreg.len().div_ceil(64);
-        let raw_total_vwords = k_len.saturating_mul(loop_vwords);
-        let active_vwords = if raw_total_vwords <= MAX_SSA_LIVENESS_WORDS {
-            loop_vwords
-        } else {
-            0
-        };
-        let total_vwords = k_len.saturating_mul(active_vwords);
-
-        up_gpr.clear();
-        up_gpr.resize(k_len, 0u32);
-        up_fp.clear();
-        up_fp.resize(k_len, 0u32);
-        def_gpr.clear();
-        def_gpr.resize(k_len, 0u32);
-        def_fp.clear();
-        def_fp.resize(k_len, 0u32);
-        up_v.clear();
-        up_v.resize(total_vwords, 0u64);
-        def_v.clear();
-        def_v.resize(total_vwords, 0u64);
-
-        for (slot, &b_idx) in loop_blocks.iter().enumerate() {
-            let range = func.block_inst_range(MBlock(u32_of(b_idx)));
-            let end = range.end.min(n_ops);
-            let vbase = slot * active_vwords;
-            let mut d_gpr = 0u32;
-            let mut d_fp = 0u32;
-            let mut u_gpr = 0u32;
-            let mut u_fp = 0u32;
-
-            for i in range.start..end {
-                if let Some(&MOp::ParallelCopy { start, len }) = func.ops.get(i) {
-                    let cs = to_idx(start);
-                    let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                    let copy_slice = func.copy_pairs.get(cs..ce).unwrap_or(&[]);
-                    for &(_, src) in copy_slice {
-                        match src {
-                            MReg::P(PReg::Gpr(r)) if r <= 30 => {
-                                let bit = 1u32 << r;
-                                if (d_gpr & bit) == 0 {
-                                    u_gpr |= bit;
-                                }
-                            }
-                            MReg::P(PReg::V(r)) if r <= 31 => {
-                                let bit = 1u32 << r;
-                                if (d_fp & bit) == 0 {
-                                    u_fp |= bit;
-                                }
-                            }
-                            MReg::V(v) if active_vwords > 0 => {
-                                let lid = at(&vreg_to_local, to_idx(v.0), u32::MAX);
-                                if lid != u32::MAX {
-                                    let w = to_idx(lid >> 6);
-                                    let bit = 1u64 << (lid & 63);
-                                    if w < active_vwords && (at(&def_v, vbase + w, 0u64) & bit) == 0 {
-                                        bitor_at(&mut up_v, vbase + w, bit);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    for &(dst, _) in copy_slice {
-                        match dst {
-                            MReg::P(PReg::Gpr(r)) if r <= 30 => d_gpr |= 1u32 << r,
-                            MReg::P(PReg::V(r)) if r <= 31 => d_fp |= 1u32 << r,
-                            MReg::V(v) if active_vwords > 0 => {
-                                let lid = at(&vreg_to_local, to_idx(v.0), u32::MAX);
-                                if lid != u32::MAX {
-                                    let w = to_idx(lid >> 6);
-                                    if w < active_vwords {
-                                        bitor_at(&mut def_v, vbase + w, 1u64 << (lid & 63));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+            // 2a. Classify each block once. Block indices double as sparse VReg stamps.
+            // Nested loops reuse both the summaries and the per-instruction register effects.
+            for &b in loop_blocks.iter() {
+                if at(summary_ready.as_slice(), b, false) {
                     continue;
                 }
+                let up_start: usize = blk_up_v_data.len();
+                let def_start: usize = blk_def_v_data.len();
+                set(&mut effect_start, b, effects.len());
+                let masks: BlockMasks = compute_block_use_def(
+                    func,
+                    b,
+                    target,
+                    |v, is_def| {
+                        let vi = to_idx(v);
+                        if vi >= num_vregs || at(&def_stamp, vi, usize::MAX) == b {
+                            return;
+                        }
+                        if is_def {
+                            set(&mut def_stamp, vi, b);
+                            blk_def_v_data.push(cx, v);
+                        } else if at(&up_stamp, vi, usize::MAX) != b {
+                            set(&mut up_stamp, vi, b);
+                            blk_up_v_data.push(cx, v);
+                        }
+                    },
+                    |regs| effects.push(cx, regs),
+                );
+                set(&mut blk_masks, b, masks);
+                set(&mut blk_up_v_range, b, (up_start, blk_up_v_data.len()));
+                set(&mut blk_def_v_range, b, (def_start, blk_def_v_data.len()));
+                set(summary_ready.as_mut_slice(), b, true);
+            }
+            let k_len: usize = loop_blocks.len();
 
-                let info = classify_inst(func, i, target);
-                let ug = info.regs.phys_gpr_uses & 0x7fff_ffff;
-                let uf = info.regs.phys_fp_uses;
-                u_gpr |= ug & !d_gpr;
-                u_fp |= uf & !d_fp;
-                if active_vwords > 0 {
-                    for &v in info.regs.vreg_uses_slice() {
-                        let lid = at(&vreg_to_local, to_idx(v), u32::MAX);
-                        if lid != u32::MAX {
-                            let w = to_idx(lid >> 6);
-                            let bit = 1u64 << (lid & 63);
-                            if w < active_vwords && (at(&def_v, vbase + w, 0u64) & bit) == 0 {
-                                bitor_at(&mut up_v, vbase + w, bit);
-                            }
-                        }
-                    }
-                }
-                d_gpr |= info.regs.phys_gpr_defs & 0x7fff_ffff;
-                d_fp |= info.regs.phys_fp_defs;
-                if active_vwords > 0 {
-                    for &v in info.regs.vreg_defs_slice() {
-                        let lid = at(&vreg_to_local, to_idx(v), u32::MAX);
-                        if lid != u32::MAX {
-                            let w = to_idx(lid >> 6);
-                            if w < active_vwords {
-                                bitor_at(&mut def_v, vbase + w, 1u64 << (lid & 63));
-                            }
-                        }
+            // 2b. Compact only upward-exposed VRegs, preserving first-use order.
+            for &b in loop_blocks.iter() {
+                let (lo, hi): (usize, usize) = at(&blk_up_v_range, b, (0, 0));
+                for &v in blk_up_v_data.get(lo..hi).unwrap_or(&[]) {
+                    let vi = to_idx(v);
+                    if at(&vreg_to_local, vi, u32::MAX) == u32::MAX {
+                        set(&mut vreg_to_local, vi, u32_of(local_to_vreg.len()));
+                        local_to_vreg.push(cx, v);
                     }
                 }
             }
 
-            set(&mut up_gpr, slot, u_gpr);
-            set(&mut up_fp, slot, u_fp);
-            set(&mut def_gpr, slot, d_gpr);
-            set(&mut def_fp, slot, d_fp);
-        }
+            let loop_vwords = ceil_usize(local_to_vreg.len(), 64);
+            let raw_total_vwords = k_len.saturating_mul(loop_vwords);
+            let active_vwords = if raw_total_vwords <= MAX_SSA_LIVENESS_WORDS {
+                loop_vwords
+            } else {
+                0
+            };
+            let total_vwords = k_len.saturating_mul(active_vwords);
 
-        // 3. Bounded backward liveness inside the natural loop body (`live_in[0]` = header `h` live-in).
-        live_in_gpr.clear();
-        live_in_gpr.extend_from_slice(&up_gpr);
-        live_in_fp.clear();
-        live_in_fp.extend_from_slice(&up_fp);
-        live_in_v.clear();
-        live_in_v.extend_from_slice(&up_v);
+            // 2c. Seed live-in directly from the block rows in loop-local numbering.
+            live_in_gpr.clear();
+            live_in_fp.clear();
+            live_in_v.clear();
+            live_in_v.resize(cx, total_vwords, 0u64);
+            def_v.clear();
+            def_v.resize(cx, total_vwords, 0u64);
+            for (slot, &b) in loop_blocks.iter().enumerate() {
+                let masks: BlockMasks = at(&blk_masks, b, BlockMasks::default());
+                live_in_gpr.push(cx, masks.up_gpr);
+                live_in_fp.push(cx, masks.up_fp);
+                if active_vwords == 0 {
+                    continue;
+                }
+                let base = slot * active_vwords;
+                let (lo, hi): (usize, usize) = at(&blk_up_v_range, b, (0, 0));
+                for &v in blk_up_v_data.get(lo..hi).unwrap_or(&[]) {
+                    let id: u32 = at(&vreg_to_local, to_idx(v), u32::MAX);
+                    bitor_at(&mut live_in_v, base + to_idx(id >> 6), 1u64 << (id & 63));
+                }
+                let (lo, hi): (usize, usize) = at(&blk_def_v_range, b, (0, 0));
+                for &v in blk_def_v_data.get(lo..hi).unwrap_or(&[]) {
+                    let id: u32 = at(&vreg_to_local, to_idx(v), u32::MAX);
+                    if id != u32::MAX {
+                        bitor_at(&mut def_v, base + to_idx(id >> 6), 1u64 << (id & 63));
+                    }
+                }
+            }
 
-        if k_len > 1 {
-            for _ in 0..MAX_LOOP_LIVENESS_ITERS {
-                let mut changed = false;
-                for slot in (0..k_len).rev() {
-                    let b_idx = at(&loop_blocks, slot, 0usize);
-                    let vbase = slot * active_vwords;
-                    let mut out_gpr = 0u32;
-                    let mut out_fp = 0u32;
+            // 3. Bounded backward liveness inside the natural loop body.
+            if k_len > 1 {
+                for _ in 0..MAX_LOOP_LIVENESS_ITERS {
+                    let mut changed = false;
+                    for slot in (0..k_len).rev() {
+                        let b_idx = at(&loop_blocks, slot, 0usize);
+                        let vbase = slot * active_vwords;
+                        let mut out_gpr = 0u32;
+                        let mut out_fp = 0u32;
 
-                    for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
-                        let s = to_idx(succ.0);
-                        if s < n_blocks {
-                            let s_slot = at(&block_to_slot, s, usize::MAX);
-                            if s_slot != usize::MAX {
-                                out_gpr |= at(&live_in_gpr, s_slot, 0u32);
-                                out_fp |= at(&live_in_fp, s_slot, 0u32);
-                                let svbase = s_slot * active_vwords;
-                                for w in 0..active_vwords {
-                                    let add = at(&live_in_v, svbase + w, 0u64)
-                                        & !at(&def_v, vbase + w, 0u64);
-                                    if let Some(cell) = live_in_v.get_mut(vbase + w) {
-                                        let next = *cell | add;
-                                        if next != *cell {
-                                            *cell = next;
-                                            changed = true;
+                        for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
+                            let s = to_idx(succ.0);
+                            if s < n_blocks {
+                                let s_slot = at(&block_to_slot, s, usize::MAX);
+                                if s_slot != usize::MAX {
+                                    out_gpr |= at(&live_in_gpr, s_slot, 0u32);
+                                    out_fp |= at(&live_in_fp, s_slot, 0u32);
+                                    let svbase = s_slot * active_vwords;
+                                    for w in 0..active_vwords {
+                                        let add = at(&live_in_v, svbase + w, 0u64)
+                                            & !at(&def_v, vbase + w, 0u64);
+                                        if let Some(cell) = live_in_v.get_mut(vbase + w) {
+                                            let next = *cell | add;
+                                            if next != *cell {
+                                                *cell = next;
+                                                changed = true;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                    });
+                        });
 
-                    let prev_g = at(&live_in_gpr, slot, 0u32);
-                    let prev_f = at(&live_in_fp, slot, 0u32);
-                    let new_g = prev_g | (out_gpr & !at(&def_gpr, slot, 0u32));
-                    let new_f = prev_f | (out_fp & !at(&def_fp, slot, 0u32));
-                    if new_g != prev_g || new_f != prev_f {
-                        set(&mut live_in_gpr, slot, new_g);
-                        set(&mut live_in_fp, slot, new_f);
-                        changed = true;
+                        let prev_g = at(&live_in_gpr, slot, 0u32);
+                        let prev_f = at(&live_in_fp, slot, 0u32);
+                        let masks: BlockMasks = at(&blk_masks, b_idx, BlockMasks::default());
+                        let new_g = prev_g | (out_gpr & !masks.def_gpr);
+                        let new_f = prev_f | (out_fp & !masks.def_fp);
+                        if new_g != prev_g || new_f != prev_f {
+                            set(&mut live_in_gpr, slot, new_g);
+                            set(&mut live_in_fp, slot, new_f);
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
                     }
                 }
-                if !changed {
-                    break;
-                }
             }
-        }
 
-        // 4. For each block in the loop body, mark instructions defining loop-carried registers
-        //    (live-in to header `h` AND live into an in-loop successor) without further in-block
-        //    non-terminator/non-branch-cmp consumers (including values fed into a latch `ParallelCopy`).
-        let hdr_live_gpr = at(&live_in_gpr, 0, 0u32);
-        let hdr_live_fp = at(&live_in_fp, 0, 0u32);
-        for &b_idx in loop_blocks.iter() {
-            needed.clear();
-            consumed_later.clear();
+            // 4. For each block in the loop body, mark instructions defining loop-carried registers
+            //    (live-in to header `h` AND live into an in-loop successor) without further in-block
+            //    non-terminator/non-branch-cmp consumers (including values fed into a latch `ParallelCopy`).
+            let hdr_live_gpr = at(&live_in_gpr, 0, 0u32);
+            let hdr_live_fp = at(&live_in_fp, 0, 0u32);
+            for &b_idx in loop_blocks.iter() {
+                needed.clear();
+                consumed_later.clear();
 
-            // Intersect union of in-loop successors' `live_in` with header `h`'s `live_in` (slot 0).
-            for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
-                let s = to_idx(succ.0);
-                if s < n_blocks {
-                    let s_slot = at(&block_to_slot, s, usize::MAX);
-                    if s_slot != usize::MAX {
-                        needed.gpr |= at(&live_in_gpr, s_slot, 0u32) & hdr_live_gpr;
-                        needed.fp |= at(&live_in_fp, s_slot, 0u32) & hdr_live_fp;
-                        let svbase = s_slot * active_vwords;
-                        for w in 0..active_vwords {
-                            let mut bits =
-                                at(&live_in_v, svbase + w, 0u64) & at(&live_in_v, w, 0u64);
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                if let Some(&orig_v) = local_to_vreg.get(w * 64 + tz) {
-                                    needed.insert_vreg(orig_v);
+                // Intersect union of in-loop successors' `live_in` with header `h`'s `live_in` (slot 0).
+                for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
+                    let s = to_idx(succ.0);
+                    if s < n_blocks {
+                        let s_slot = at(&block_to_slot, s, usize::MAX);
+                        if s_slot != usize::MAX {
+                            needed.gpr |= at(&live_in_gpr, s_slot, 0u32) & hdr_live_gpr;
+                            needed.fp |= at(&live_in_fp, s_slot, 0u32) & hdr_live_fp;
+                            let svbase = s_slot * active_vwords;
+                            for w in 0..active_vwords {
+                                let mut bits =
+                                    at(&live_in_v, svbase + w, 0u64) & at(&live_in_v, w, 0u64);
+                                while bits != 0 {
+                                    let tz = to_idx(bits.trailing_zeros());
+                                    bits &= bits - 1;
+                                    if let Some(&orig_v) = local_to_vreg.get(w * 64 + tz) {
+                                        needed.insert_vreg(orig_v);
+                                    }
                                 }
                             }
                         }
                     }
+                });
+
+                let range = func.block_inst_range(MBlock(u32_of(b_idx)));
+                let end = range.end.min(n_ops);
+                if range.start >= end {
+                    continue;
                 }
-            });
 
-            let range = func.block_inst_range(MBlock(u32_of(b_idx)));
-            let end = range.end.min(n_ops);
-            if range.start >= end {
-                continue;
-            }
+                // Identify trailing flag-setting compare feeding a conditional branch (e.g. `cmp i, n; b.lt loop`)
+                // so a loop IV update feeding only that branch-compare still receives the recurrence boost.
+                let mut branch_cmp_idx = usize::MAX;
+                if end >= range.start + 2 && func.ops.get(end - 1).is_some_and(is_flag_cond_branch) {
+                    let mut scan = end - 1;
+                    while scan > range.start {
+                        scan -= 1;
+                        let Some(op) = func.ops.get(scan) else {
+                            break;
+                        };
+                        if op.writes_flags() {
+                            if matches!(
+                                *op,
+                                MOp::CmpImm { .. }
+                                    | MOp::CmpReg { .. }
+                                    | MOp::TstImm { .. }
+                                    | MOp::TstReg { .. }
+                                    | MOp::FpCmp { .. }
+                            ) {
+                                branch_cmp_idx = scan;
+                            }
+                            break;
+                        }
+                    }
+                }
 
-            // Identify trailing flag-setting compare feeding a conditional branch (e.g. `cmp i, n; b.lt loop`)
-            // so a loop IV update feeding only that branch-compare still receives the recurrence boost.
-            let mut branch_cmp_idx = usize::MAX;
-            if end >= range.start + 2 && func.ops.get(end - 1).is_some_and(is_flag_cond_branch) {
-                let mut scan = end - 1;
-                while scan > range.start {
-                    scan -= 1;
-                    let Some(op) = func.ops.get(scan) else {
-                        break;
+                let offset: usize = at(&effect_start, b_idx, 0);
+                for i in (range.start..end).rev() {
+                    let Some(op) = func.ops.get(i) else {
+                        continue;
                     };
-                    if op.writes_flags() {
-                        if matches!(
-                            *op,
-                            MOp::CmpImm { .. }
-                                | MOp::CmpReg { .. }
-                                | MOp::TstImm { .. }
-                                | MOp::TstReg { .. }
-                                | MOp::FpCmp { .. }
-                        ) {
-                            branch_cmp_idx = scan;
+                    if let MOp::ParallelCopy { start, len } = *op {
+                        let cs = to_idx(start);
+                        let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
+                        copy_add_srcs.clear();
+                        copy_kill_dsts.clear();
+                        for &(dst, src) in func.copy_pairs.get(cs..ce).unwrap_or(&[]) {
+                            if needed.contains_mreg(dst) && !consumed_later.contains_mreg(dst) {
+                                copy_add_srcs.push(cx, src);
+                            }
+                            copy_kill_dsts.push(cx, dst);
                         }
-                        break;
+                        for &dst in copy_kill_dsts.iter() {
+                            needed.remove_mreg(dst);
+                        }
+                        for &src in copy_add_srcs.iter() {
+                            needed.insert_mreg(src);
+                        }
+                        continue;
+                    }
+
+                    if op.is_unconditional_terminator() || op.is_conditional_branch() {
+                        continue;
+                    }
+
+                    let Some(regs) = effects.get(offset + (i - range.start)) else {
+                        continue;
+                    };
+                    let vdefs = regs.vreg_defs_slice();
+                    let vuses = regs.vreg_uses_slice();
+
+                    if !is_sched_barrier(func, i)
+                        && needed.hits_unexcluded(&consumed_later, regs.phys_gpr_defs, regs.phys_fp_defs, vdefs)
+                    {
+                        set(is_recurrence.as_mut_slice(), i, true);
+                    }
+
+                    // Kill defined registers from `needed` (earlier defs of the same reg are overwritten).
+                    needed.remove_info_mask(regs.phys_gpr_defs, regs.phys_fp_defs, vdefs);
+
+                    // Record uses as in-block consumers (except a trailing branch-feeding compare).
+                    if i != branch_cmp_idx {
+                        consumed_later.insert_info_mask(regs.phys_gpr_uses, regs.phys_fp_uses, vuses);
                     }
                 }
             }
 
-            for i in (range.start..end).rev() {
-                let Some(op) = func.ops.get(i) else {
-                    continue;
-                };
-                if let MOp::ParallelCopy { start, len } = *op {
-                    let cs = to_idx(start);
-                    let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                    copy_add_srcs.clear();
-                    copy_kill_dsts.clear();
-                    for &(dst, src) in func.copy_pairs.get(cs..ce).unwrap_or(&[]) {
-                        if needed.contains_mreg(dst) && !consumed_later.contains_mreg(dst) {
-                            copy_add_srcs.push(src);
-                        }
-                        copy_kill_dsts.push(dst);
-                    }
-                    for &dst in copy_kill_dsts.iter() {
-                        needed.remove_mreg(dst);
-                    }
-                    for &src in copy_add_srcs.iter() {
-                        needed.insert_mreg(src);
-                    }
-                    continue;
-                }
-
-                if op.is_unconditional_terminator() || op.is_conditional_branch() {
-                    continue;
-                }
-
-                let info = classify_inst(func, i, target);
-                let vdefs = info.regs.vreg_defs_slice();
-                let vuses = info.regs.vreg_uses_slice();
-
-                if !is_sched_barrier(func, i)
-                    && needed.hits_unexcluded(&consumed_later, info.regs.phys_gpr_defs, info.regs.phys_fp_defs, vdefs)
-                {
-                    set(&mut is_recurrence, i, true);
-                }
-
-                // Kill defined registers from `needed` (earlier defs of the same reg are overwritten).
-                needed.remove_info_mask(info.regs.phys_gpr_defs, info.regs.phys_fp_defs, vdefs);
-
-                // Record uses as in-block consumers (except a trailing branch-feeding compare).
-                if i != branch_cmp_idx {
-                    consumed_later.insert_info_mask(info.regs.phys_gpr_uses, info.regs.phys_fp_uses, vuses);
-                }
+            // Clear `vreg_to_local` and `block_to_slot` entries for next header.
+            for &v in local_to_vreg.iter() {
+                set(&mut vreg_to_local, to_idx(v), u32::MAX);
+            }
+            local_to_vreg.clear();
+            for &b_idx in loop_blocks.iter() {
+                set(&mut block_to_slot, b_idx, usize::MAX);
             }
         }
 
-        // Clear `vreg_to_local` and `block_to_slot` entries for next header.
-        for &v in local_to_vreg.iter() {
-            set(&mut vreg_to_local, to_idx(v), u32::MAX);
-        }
-        local_to_vreg.clear();
-        for &b_idx in loop_blocks.iter() {
-            set(&mut block_to_slot, b_idx, usize::MAX);
-        }
-    }
-
-    LoopAnalysis { is_recurrence, in_loop_block }
+        LoopAnalysis { is_recurrence, in_loop_block: summary_ready }
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -1707,41 +1002,59 @@ fn analyze_loop_recurrences<'a>(
 /// Per-function reusable scratch state tracking exact SSA `VReg` liveness and per-window
 /// remaining-use counts (`rem_uses`) in strictly `O(N)` per-window cleanup time.
 struct SsaLiveness<'a> {
-    num_vregs: usize,
-    num_vwords: usize,
+    alloc: Alloc<'a>,
     /// Bitmask of `VReg`s belonging to the GPR register bank (`Gpr32` / `Gpr64`).
-    gpr_mask: Vec<u64, Alloc<'a>>,
+    gpr_mask: Vec<u64>,
     /// Bitmask of `VReg`s belonging to the FP/SIMD register bank (`Fp32` / `Fp64` / `Vec128`).
-    fp_mask: Vec<u64, Alloc<'a>>,
+    fp_mask: Vec<u64>,
     /// Flat per-block `live_out_v` bitsets (`n_blocks * num_vwords`), or empty if capped.
-    block_live_out_v: Vec<u64, Alloc<'a>>,
+    block_live_out_v: Vec<u64>,
     /// Current backward live `VReg` bitset while scanning a block from bottom to top (`num_vwords`).
-    cur_live_v: Vec<u64, Alloc<'a>>,
+    cur_live_v: Vec<u64>,
     /// Remaining uses in the active window (+1 sentinel if live-out of window), indexed by `VReg.0`.
-    rem_uses: Vec<u16, Alloc<'a>>,
+    rem_uses: Vec<u16>,
     /// Currently-live flag for `VReg`s touched in the active window, indexed by `VReg.0`.
-    vreg_live: Vec<bool, Alloc<'a>>,
+    vreg_live: Vec<bool>,
+    // Keep full counts until the query so removals after saturation stay exact.
+    cur_live_gpr: u32,
+    cur_live_fp: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<SsaLiveness<'static>>() == 160);
+
+impl Drop for SsaLiveness<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.gpr_mask.clear_and_free();
+            self.fp_mask.clear_and_free();
+            self.block_live_out_v.clear_and_free();
+            self.cur_live_v.clear_and_free();
+            self.rem_uses.clear_and_free();
+            self.vreg_live.clear_and_free();
+        }
+    }
 }
 
 impl<'a> SsaLiveness<'a> {
     /// Builds [`SsaLiveness`] for an SSA function, computing bounded cross-block `live_out_v`.
     fn new(func: &MFunc<'_>, target: TargetModel, alloc: Alloc<'a>) -> Option<Self> {
-        if !func.is_ssa || func.vreg_class.is_empty() {
+        if !func.is_ssa || func.vreg_class().is_empty() {
             return None;
         }
-        let num_vregs = func.vreg_class.len();
-        let num_vwords = num_vregs.div_ceil(64);
+        let num_vregs = func.vreg_class().len();
+        let num_vwords = ceil_usize(num_vregs, 64);
         let n_blocks = func.block_insts.len();
 
-        let mut gpr_mask = vec_filled(num_vwords, 0u64, alloc);
-        let mut fp_mask = vec_filled(num_vwords, 0u64, alloc);
-        for (vi, &cls) in func.vreg_class.iter().enumerate() {
+        let mut gpr_mask = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, num_vwords)) };
+        let mut fp_mask = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, num_vwords)) };
+        for (vi, &cls) in func.vreg_class().iter().enumerate() {
             let w = vi >> 6;
             let bit = 1u64 << (vi & 63);
             if cls.is_gpr() {
-                bitor_at(&mut gpr_mask, w, bit);
+                bitor_at(gpr_mask.as_mut_slice(), w, bit);
             } else if cls.is_fp_or_vec() {
-                bitor_at(&mut fp_mask, w, bit);
+                bitor_at(fp_mask.as_mut_slice(), w, bit);
             }
         }
 
@@ -1750,32 +1063,33 @@ impl<'a> SsaLiveness<'a> {
             && total_vwords <= MAX_SSA_LIVENESS_WORDS
             && !func.block_order.is_empty()
         {
-            let mut up_gpr = vec_filled(n_blocks, 0u32, alloc);
-            let mut up_fp = vec_filled(n_blocks, 0u32, alloc);
-            let mut up_v = vec_filled(total_vwords, 0u64, alloc);
-            let mut def_gpr = vec_filled(n_blocks, 0u32, alloc);
-            let mut def_fp = vec_filled(n_blocks, 0u32, alloc);
-            let mut def_v = vec_filled(total_vwords, 0u64, alloc);
+            let mut up_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
+            let mut def_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
 
             for b in 0..n_blocks {
                 compute_block_use_def(
                     func,
                     b,
-                    b,
-                    num_vwords,
                     target,
-                    &mut up_gpr,
-                    &mut up_fp,
-                    &mut up_v,
-                    &mut def_gpr,
-                    &mut def_fp,
-                    &mut def_v,
+                    |v, is_def| {
+                        let word = to_idx(v >> 6);
+                        if word < num_vwords {
+                            let idx = b * num_vwords + word;
+                            let bit = 1u64 << (v & 63);
+                            if is_def {
+                                bitor_at(def_v.as_mut_slice(), idx, bit);
+                            } else if at(def_v.as_slice(), idx, 0u64) & bit == 0 {
+                                bitor_at(up_v.as_mut_slice(), idx, bit);
+                            }
+                        }
+                    },
+                    |_| {},
                 );
             }
 
-            let mut live_in_v = vec_filled(total_vwords, 0u64, alloc);
-            let mut live_out_v = vec_filled(total_vwords, 0u64, alloc);
-            live_in_v.copy_from_slice(&up_v);
+            let mut live_in_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
+            let mut live_out_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
+            live_in_v.as_mut_slice().copy_from_slice(up_v.as_slice());
 
             for _ in 0..MAX_LOOP_LIVENESS_ITERS {
                 let mut changed = false;
@@ -1790,17 +1104,17 @@ impl<'a> SsaLiveness<'a> {
                         if s < n_blocks {
                             let svbase = s * num_vwords;
                             for w in 0..num_vwords {
-                                let succ_in = at(&live_in_v, svbase + w, 0u64);
-                                let out_prev = at(&live_out_v, vbase + w, 0u64);
+                                let succ_in = at(live_in_v.as_slice(), svbase + w, 0u64);
+                                let out_prev = at(live_out_v.as_slice(), vbase + w, 0u64);
                                 let out_next = out_prev | succ_in;
                                 if out_next != out_prev {
-                                    set(&mut live_out_v, vbase + w, out_next);
+                                    set(live_out_v.as_mut_slice(), vbase + w, out_next);
                                     changed = true;
                                 }
-                                let in_prev = at(&live_in_v, vbase + w, 0u64);
-                                let in_next = in_prev | (out_next & !at(&def_v, vbase + w, 0u64));
+                                let in_prev = at(live_in_v.as_slice(), vbase + w, 0u64);
+                                let in_next = in_prev | (out_next & !at(def_v.as_slice(), vbase + w, 0u64));
                                 if in_next != in_prev {
-                                    set(&mut live_in_v, vbase + w, in_next);
+                                    set(live_in_v.as_mut_slice(), vbase + w, in_next);
                                     changed = true;
                                 }
                             }
@@ -1813,18 +1127,22 @@ impl<'a> SsaLiveness<'a> {
             }
             live_out_v
         } else {
-            Vec::new_in(alloc)
+            guard_scratch(Vec::new(), alloc)
         };
 
+        let cur_live_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, num_vwords)) };
+        let rem_uses = with alloc = alloc { scratch_vec(Vec::from_elem(0u16, num_vregs)) };
+        let vreg_live = with alloc = alloc { scratch_vec(Vec::from_elem(false, num_vregs)) };
         Some(Self {
-            num_vregs,
-            num_vwords,
-            gpr_mask,
-            fp_mask,
-            block_live_out_v,
-            cur_live_v: vec_filled(num_vwords, 0u64, alloc),
-            rem_uses: vec_filled(num_vregs, 0u16, alloc),
-            vreg_live: vec_filled(num_vregs, false, alloc),
+            alloc,
+            gpr_mask: gpr_mask.into_vec(),
+            fp_mask: fp_mask.into_vec(),
+            block_live_out_v: block_live_out_v.into_vec(),
+            cur_live_v: cur_live_v.into_vec(),
+            cur_live_gpr: 0,
+            cur_live_fp: 0,
+            rem_uses: rem_uses.into_vec(),
+            vreg_live: vreg_live.into_vec(),
         })
     }
 
@@ -1838,7 +1156,12 @@ impl<'a> SsaLiveness<'a> {
     fn cur_live_insert(&mut self, v: u32) {
         let w = to_idx(v >> 6);
         if let Some(slot) = self.cur_live_v.get_mut(w) {
-            *slot |= 1u64 << (v & 63);
+            let bit = 1u64 << (v & 63);
+            if *slot & bit == 0 {
+                *slot |= bit;
+                self.cur_live_gpr += u32::from(at(&self.gpr_mask, w, 0u64) & bit != 0);
+                self.cur_live_fp += u32::from(at(&self.fp_mask, w, 0u64) & bit != 0);
+            }
         }
     }
 
@@ -1846,22 +1169,30 @@ impl<'a> SsaLiveness<'a> {
     fn cur_live_remove(&mut self, v: u32) {
         let w = to_idx(v >> 6);
         if let Some(slot) = self.cur_live_v.get_mut(w) {
-            *slot &= !(1u64 << (v & 63));
+            let bit = 1u64 << (v & 63);
+            if *slot & bit != 0 {
+                *slot &= !bit;
+                self.cur_live_gpr -= u32::from(at(&self.gpr_mask, w, 0u64) & bit != 0);
+                self.cur_live_fp -= u32::from(at(&self.fp_mask, w, 0u64) & bit != 0);
+            }
         }
     }
 
     /// Initializes `cur_live_v` to the `live_out_v` set at the bottom of block `b_idx`.
     fn init_block(&mut self, b_idx: usize) {
-        let base = b_idx.saturating_mul(self.num_vwords);
-        let end = base.saturating_add(self.num_vwords);
-        if let Some(src) = self.block_live_out_v.get(base..end)
-            && src.len() == self.cur_live_v.len()
-        {
-            self.cur_live_v.copy_from_slice(src);
-        } else {
-            for w in self.cur_live_v.iter_mut() {
-                *w = 0;
+        let num_vwords = self.cur_live_v.len();
+        let base = b_idx.saturating_mul(num_vwords);
+        let end = base.saturating_add(num_vwords);
+        self.cur_live_gpr = 0;
+        self.cur_live_fp = 0;
+        if let Some(src) = self.block_live_out_v.get(base..end) {
+            for (w, (&live, dst)) in src.iter().zip(self.cur_live_v.iter_mut()).enumerate() {
+                *dst = live;
+                self.cur_live_gpr += (live & at(&self.gpr_mask, w, 0u64)).count_ones();
+                self.cur_live_fp += (live & at(&self.fp_mask, w, 0u64)).count_ones();
             }
+        } else {
+            self.cur_live_v.fill(0);
         }
     }
 
@@ -1895,16 +1226,9 @@ impl<'a> SsaLiveness<'a> {
     /// Counts currently live GPR and FP/SIMD `VReg`s in `cur_live_v`.
     #[inline]
     fn count_live_banks(&self) -> (u16, u16) {
-        let mut gpr = 0u32;
-        let mut fp = 0u32;
-        for w in 0..self.num_vwords {
-            let live = at(&self.cur_live_v, w, 0u64);
-            gpr = gpr.saturating_add((live & at(&self.gpr_mask, w, 0u64)).count_ones());
-            fp = fp.saturating_add((live & at(&self.fp_mask, w, 0u64)).count_ones());
-        }
         (
-            u16::try_from(gpr).unwrap_or(u16::MAX),
-            u16::try_from(fp).unwrap_or(u16::MAX),
+            u16::try_from(self.cur_live_gpr).unwrap_or(u16::MAX),
+            u16::try_from(self.cur_live_fp).unwrap_or(u16::MAX),
         )
     }
 
@@ -1927,7 +1251,7 @@ impl<'a> SsaLiveness<'a> {
         for ci in window {
             for &v in ci.regs.vreg_uses_slice() {
                 let vi = to_idx(v);
-                if vi < self.num_vregs && !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
+                if !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
                     set(&mut self.vreg_live, vi, true);
                     if let Some(slot) = self.rem_uses.get_mut(vi) {
                         *slot = slot.saturating_add(1);
@@ -1936,7 +1260,7 @@ impl<'a> SsaLiveness<'a> {
             }
             for &v in ci.regs.vreg_defs_slice() {
                 let vi = to_idx(v);
-                if vi < self.num_vregs && !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
+                if !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
                     set(&mut self.vreg_live, vi, true);
                     if let Some(slot) = self.rem_uses.get_mut(vi) {
                         *slot = slot.saturating_add(1);
@@ -2003,14 +1327,16 @@ struct WindowCtx<'a> {
     pure_height: &'a [u16; WINDOW_MAX],
     rec_height: &'a [u16; WINDOW_MAX],
     pure_rec_height: &'a [u16; WINDOW_MAX],
-    len: usize,
+    target: &'a TargetModel,
+    followed_by_cbz_rt: Option<MReg>,
     is_ssa: bool,
     followed_by_flag_branch: bool,
-    followed_by_cbz_rt: Option<MReg>,
     pipe_caps: [u8; 4],
     issue_width: u8,
-    target: TargetModel,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<WindowCtx<'static>>() == 96);
 
 /// Exact simulated execution cost of a complete window schedule (lexicographically minimized).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -2052,7 +1378,7 @@ fn effective_ready_at(
 }
 
 /// Simulates exact Apple M5 / Graviton 5 issue-cycle makespan, loop-carried recurrence
-/// completion cycle, and macro-op fusion count for a candidate topological `order[0..ctx.len]`.
+/// completion cycle, and macro-op fusion count for a candidate topological `order[0..ctx.ops.len()]`.
 fn simulate_schedule_cost(ctx: &WindowCtx<'_>, order: &[usize]) -> ScheduleCost {
     let mut ready_at = [0u16; WINDOW_MAX];
     let mut cycle = 0u16;
@@ -2063,7 +1389,7 @@ fn simulate_schedule_cost(ctx: &WindowCtx<'_>, order: &[usize]) -> ScheduleCost 
     let mut max_rec_done = 0u16;
     let mut fused_pairs = 0u8;
 
-    for (step, &u) in order.iter().enumerate().take(ctx.len) {
+    for (step, &u) in order.iter().enumerate().take(ctx.ops.len()) {
         let fused_adrp = fuses_adrp_with_prev(ctx, prev_op_idx, u);
         let eff_ready = effective_ready_at(ctx, prev_op_idx, u, at(&ready_at, u, 0u16), cycle);
         let u_info = at(ctx.info, u, InstInfo::EMPTY);
@@ -2102,7 +1428,7 @@ fn simulate_schedule_cost(ctx: &WindowCtx<'_>, order: &[usize]) -> ScheduleCost 
             max_rec_done = done_c;
         }
 
-        if step + 1 == ctx.len && ctx.target.macro_fuse_cmp_br {
+        if step + 1 == ctx.ops.len() && ctx.target.macro_fuse_cmp_br {
             let tail_fused = ctx.ops.get(u).is_some_and(|op| {
                 (ctx.followed_by_flag_branch && is_cmp_br_fusible(op))
                     || (!ctx.is_ssa
@@ -2138,18 +1464,19 @@ fn simulate_schedule_cost(ctx: &WindowCtx<'_>, order: &[usize]) -> ScheduleCost 
 struct BeamState {
     ready: u128,
     scheduled: u128,
-    pred_rem: [u8; BEAM_MAX_LEN],
     ready_at: [u16; BEAM_MAX_LEN],
-    order: [u8; BEAM_MAX_LEN],
     cycle: u16,
     max_completion: u16,
     max_rec_done: u16,
+    pred_rem: [u8; BEAM_MAX_LEN],
+    order: [u8; BEAM_MAX_LEN],
     rem_pipe_ops: [u8; 4],
     pipe_used: [u8; 4],
     issued_in_cycle: u8,
     fused_pairs: u8,
-    prev_op_idx: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<BeamState>() == 432);
 
 impl BeamState {
     const EMPTY: Self = Self {
@@ -2165,7 +1492,6 @@ impl BeamState {
         pipe_used: [0; 4],
         issued_in_cycle: 0,
         fused_pairs: 0,
-        prev_op_idx: NO_LOCAL_OP,
     };
 }
 
@@ -2196,16 +1522,17 @@ impl BeamRank {
 fn select_beam_candidates(
     ctx: &WindowCtx<'_>,
     state: &BeamState,
+    prev_op_idx: u8,
 ) -> ([u8; MAX_BEAM_BRANCH], usize) {
     let mut out = [0u8; MAX_BEAM_BRANCH];
 
     // If the previous op was `adrp` and its fusible `addlo12`/`ldr` consumer is ready, glue it!
-    if !ctx.is_ssa && ctx.target.macro_fuse_adrp_add && state.prev_op_idx != NO_LOCAL_OP {
+    if !ctx.is_ssa && ctx.target.macro_fuse_adrp_add && prev_op_idx != NO_LOCAL_OP {
         let mut scan = state.ready;
         while scan != 0 {
             let u = to_idx(scan.trailing_zeros());
             scan &= scan - 1;
-            if fuses_adrp_with_prev(ctx, state.prev_op_idx, u) {
+            if fuses_adrp_with_prev(ctx, prev_op_idx, u) {
                 set(&mut out, 0, u8_of(u));
                 return (out, 1);
             }
@@ -2401,10 +1728,16 @@ fn select_beam_candidates(
 
 /// Advances a [`BeamState`] by issuing instruction `u` at position `step`, using the exact same
 /// per-pipe dispatch and macro-op fusion timing model as [`simulate_schedule_cost`].
-fn advance_beam_state(ctx: &WindowCtx<'_>, mut state: BeamState, u: usize, step: usize) -> BeamState {
-    let fused_adrp = fuses_adrp_with_prev(ctx, state.prev_op_idx, u);
+fn advance_beam_state(
+    ctx: &WindowCtx<'_>,
+    mut state: BeamState,
+    u: usize,
+    step: usize,
+    prev_op_idx: u8,
+) -> BeamState {
+    let fused_adrp = fuses_adrp_with_prev(ctx, prev_op_idx, u);
     let eff_ready =
-        effective_ready_at(ctx, state.prev_op_idx, u, at(&state.ready_at, u, 0u16), state.cycle);
+        effective_ready_at(ctx, prev_op_idx, u, at(&state.ready_at, u, 0u16), state.cycle);
     let u_info = at(ctx.info, u, InstInfo::EMPTY);
     let p_idx = u_info.pipe.index();
     let extra_decode: u8 = if fused_adrp { 0 } else { 1 };
@@ -2445,7 +1778,7 @@ fn advance_beam_state(ctx: &WindowCtx<'_>, mut state: BeamState, u: usize, step:
         state.max_rec_done = done_c;
     }
 
-    if step + 1 == ctx.len && ctx.target.macro_fuse_cmp_br {
+    if step + 1 == ctx.ops.len() && ctx.target.macro_fuse_cmp_br {
         let tail_fused = ctx.ops.get(u).is_some_and(|op| {
             (ctx.followed_by_flag_branch && is_cmp_br_fusible(op))
                 || (!ctx.is_ssa
@@ -2460,7 +1793,6 @@ fn advance_beam_state(ctx: &WindowCtx<'_>, mut state: BeamState, u: usize, step:
     let u_bit = 1u128 << u;
     state.ready &= !u_bit;
     state.scheduled |= u_bit;
-    state.prev_op_idx = u8_of(u);
 
     let mut smask = at(ctx.succs, u, 0u128);
     let raw_mask = at(ctx.is_raw, u, 0u128);
@@ -2483,7 +1815,7 @@ fn advance_beam_state(ctx: &WindowCtx<'_>, mut state: BeamState, u: usize, step:
 
 /// Computes an admissible lower-bound [`BeamRank`] combining critical-path latency of ready
 /// instructions and per-pipe throughput capacity of all remaining unscheduled instructions.
-fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_u: usize) -> BeamRank {
+fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_op: u8) -> BeamRank {
     let mut est_ms = state.max_completion;
     let mut est_rec = state.max_rec_done;
 
@@ -2493,9 +1825,9 @@ fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_u: usize) -> B
         let r = to_idx(scan.trailing_zeros());
         scan &= scan - 1;
         let eff_r =
-            effective_ready_at(ctx, state.prev_op_idx, r, at(&state.ready_at, r, 0u16), state.cycle);
+            effective_ready_at(ctx, last_op, r, at(&state.ready_at, r, 0u16), state.cycle);
         let mut e = if eff_r > state.cycle { eff_r } else { state.cycle };
-        if e == state.cycle && !fuses_adrp_with_prev(ctx, state.prev_op_idx, r) {
+        if e == state.cycle && !fuses_adrp_with_prev(ctx, last_op, r) {
             let p = at(ctx.info, r, InstInfo::EMPTY).pipe.index();
             if state.issued_in_cycle >= ctx.issue_width
                 || at(&state.pipe_used, p, 0u8) >= at(&ctx.pipe_caps, p, 1u8)
@@ -2530,7 +1862,7 @@ fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_u: usize) -> B
             state.cycle.saturating_add(1)
         } else {
             let after_now = rem - avail_now;
-            let extra_cycles = u16::from(after_now.div_ceil(cap));
+            let extra_cycles = u16::from(1 + (after_now - 1) / cap);
             state.cycle.saturating_add(extra_cycles).saturating_add(1)
         };
         if pipe_lb > est_ms {
@@ -2544,7 +1876,7 @@ fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_u: usize) -> B
         cycle: state.cycle,
         max_completion: state.max_completion,
         neg_fused: u8::MAX.saturating_sub(state.fused_pairs),
-        last_op: u8_of(last_u),
+        last_op,
     }
 }
 
@@ -2554,11 +1886,11 @@ fn beam_search_window(
     ctx: &WindowCtx<'_>,
     init_pred_rem: &[u8; WINDOW_MAX],
 ) -> Option<([usize; WINDOW_MAX], ScheduleCost)> {
-    if ctx.is_ssa || ctx.len > BEAM_MAX_LEN {
+    if ctx.is_ssa || ctx.ops.len() > BEAM_MAX_LEN {
         return None;
     }
     let mut init = BeamState::EMPTY;
-    for u in 0..ctx.len {
+    for u in 0..ctx.ops.len() {
         let pr = at(init_pred_rem, u, 0u8);
         set(&mut init.pred_rem, u, pr);
         if pr == 0 {
@@ -2572,7 +1904,7 @@ fn beam_search_window(
     set(&mut beam, 0, init);
     let mut beam_len = 1usize;
 
-    for step in 0..ctx.len {
+    for step in 0..ctx.ops.len() {
         let mut next_beam = [BeamState::EMPTY; MAX_BEAM_STATES];
         let mut next_rank = [BeamRank::MAX; MAX_BEAM_STATES];
         let mut next_len = 0usize;
@@ -2581,11 +1913,12 @@ fn beam_search_window(
             if state.ready == 0 {
                 continue;
             }
-            let (cands, cand_len) = select_beam_candidates(ctx, &state);
+            let prev_op_idx = state.order.get(..step)?.last().copied().unwrap_or(NO_LOCAL_OP);
+            let (cands, cand_len) = select_beam_candidates(ctx, &state, prev_op_idx);
             for &cand_u in cands.get(..cand_len).unwrap_or(&[]) {
                 let u = usize::from(cand_u);
-                let cand_state = advance_beam_state(ctx, state, u, step);
-                let cand_rank = compute_beam_rank(ctx, &cand_state, u);
+                let cand_state = advance_beam_state(ctx, state, u, step, prev_op_idx);
+                let cand_rank = compute_beam_rank(ctx, &cand_state, cand_u);
 
                 // Deduplicate identical `scheduled` subsets so all 4 beam slots stay distinct.
                 let mut dup_idx = usize::MAX;
@@ -2644,11 +1977,11 @@ fn beam_search_window(
 
     for state in beam.iter().take(beam_len) {
         let mut ord = [0usize; WINDOW_MAX];
-        for (i, &op_u8) in state.order.iter().enumerate().take(ctx.len) {
+        for (i, &op_u8) in state.order.iter().enumerate().take(ctx.ops.len()) {
             set(&mut ord, i, usize::from(op_u8));
         }
-        let cost = simulate_schedule_cost(ctx, ord.get(..ctx.len).unwrap_or(&[]));
-        if best_cost.is_none_or(|bc| cost < bc) {
+        let cost = simulate_schedule_cost(ctx, ord.get(..ctx.ops.len()).unwrap_or(&[]));
+        if best_cost.map_or(true, |bc| cost < bc) {
             best_cost = Some(cost);
             best_order = ord;
         }
@@ -2662,7 +1995,6 @@ fn beam_search_window(
 /// register-pressure control, post-RA bounded Beam-4 lookahead on hot loops, and Apple Silicon /
 /// Graviton 5 macro-op fusion (`cmp`/`tst`/`adds`/`subs`/`ands`+`b.cc`, `adrp`+`addlo12`/`ldr`,
 /// adjacent `and`/`ubfm`+`cbz`/`cbnz`).
-#[allow(clippy::too_many_arguments)]
 fn schedule_window(
     func: &mut MFunc<'_>,
     blk: MBlock,
@@ -2676,7 +2008,8 @@ fn schedule_window(
     target: TargetModel,
     stats: &mut MSchedStats,
 ) {
-    let len = w_end - w_start;
+    let Some(ops) = func.ops.get(w_start..w_end) else { return };
+    let len = ops.len();
     if len < 2 || len > WINDOW_MAX {
         return;
     }
@@ -2688,7 +2021,13 @@ fn schedule_window(
 
     for a in 0..len {
         let ga = w_start + a;
-        let ci = classify_inst(func, ga, target);
+        let mut ci = classify_inst(func, ga, target);
+        // A derived address need not mention SP or FP. Keep its access in
+        // the same frame lifetime, including across pre/post-index writeback.
+        if ci.may_trap || !matches!(ci.mem, MemKind::None) {
+            ci.regs.add_use(MReg::SP);
+            ci.regs.add_use(MReg::p(PReg::FP));
+        }
         set(&mut info, a, ci);
         if ci.regs.writes_flags {
             last_flag_writer = Some(a);
@@ -2730,7 +2069,7 @@ fn schedule_window(
                 || vreg_slices_intersect(a_vdefs, b_vdefs)
                 || (ia.regs.writes_flags && ib.regs.writes_flags);
 
-            // Loads reorder freely past loads; stores order against loads and stores.
+            // Store aliasing is independent of the fault-order edges below.
             let mem_dep = !matches!(
                 (ia.mem, ib.mem),
                 (MemKind::None, _) | (_, MemKind::None) | (MemKind::Load, MemKind::Load)
@@ -2805,8 +2144,8 @@ fn schedule_window(
     if !func.is_ssa && target.macro_fuse_adrp_add {
         for a in 0..len.saturating_sub(1) {
             let b = a + 1;
-            if let (Some(op_a), Some(op_b)) = (func.ops.get(w_start + a), func.ops.get(w_start + b))
-                && is_adrp_fusion_pair(op_a, op_b)
+            if ops.get(a).zip(ops.get(b))
+                .is_some_and(|(op_a, op_b)| is_adrp_fusion_pair(op_a, op_b))
             {
                 let a_bit = 1u128 << a;
                 let b_bit = 1u128 << b;
@@ -2824,12 +2163,14 @@ fn schedule_window(
     // 3b. Branch Macro-Op Fusion Locks:
     //     - `cmp`/`tst`/`adds`/`subs`/`ands` locked to final slot before `b.cc` (when `succs[f] == 0`),
     //     - post-RA adjacent `and`/`ubfm` locked to final slot before `cbz`/`cbnz` (when `succs[last] == 0`).
-    if target.macro_fuse_cmp_br
-        && followed_by_flag_branch
-        && let Some(f) = last_flag_writer
-        && func.ops.get(w_start + f).is_some_and(is_cmp_br_fusible)
-        && at(&succs, f, 0u128) == 0
-    {
+    let flag_lock = last_flag_writer.filter(|&f| {
+        target.macro_fuse_cmp_br
+            && followed_by_flag_branch
+            && ops.get(f).is_some_and(is_cmp_br_fusible)
+            && at(&succs, f, 0u128) == 0
+    });
+    let cbz_lock = followed_by_cbz_rt.filter(|_| !func.is_ssa && target.macro_fuse_cmp_br);
+    if let Some(f) = flag_lock {
         let f_bit = 1u128 << f;
         for u in 0..len {
             if u == f {
@@ -2840,12 +2181,9 @@ fn schedule_window(
                 add_at_u8(&mut pred_rem, f, 1);
             }
         }
-    } else if !func.is_ssa
-        && target.macro_fuse_cmp_br
-        && let Some(rt) = followed_by_cbz_rt
-    {
+    } else if let Some(rt) = cbz_lock {
         let last = len - 1;
-        if func.ops.get(w_start + last).is_some_and(|op| is_cbz_fusible(op, rt))
+        if ops.last().is_some_and(|op| is_cbz_fusible(op, rt))
             && at(&succs, last, 0u128) == 0
         {
             let last_bit = 1u128 << last;
@@ -2871,10 +2209,8 @@ fn schedule_window(
         let mut mem_base = [None; WINDOW_MAX];
         let mut mem_mask = 0u128;
         let mut store_mask = 0u128;
-        for j in 0..len {
-            if let Some(op) = func.ops.get(w_start + j)
-                && let Some(base) = mem_base_vreg(op)
-            {
+        for (j, op) in ops.iter().enumerate() {
+            if let Some(base) = mem_base_vreg(op) {
                 set(&mut mem_base, j, Some(base));
                 mem_mask |= 1u128 << j;
                 if matches!(*op, MOp::Str { .. } | MOp::Stp { .. }) {
@@ -2883,28 +2219,26 @@ fn schedule_window(
             }
         }
         if mem_mask != 0 {
-            for i in 0..len {
-                if let Some(op) = func.ops.get(w_start + i) {
-                    let (b0, b1) = ssa_ptr_step_bases(op);
-                    if b0.is_none() && b1.is_none() {
-                        continue;
+            for (i, op) in ops.iter().enumerate() {
+                let (b0, b1) = ssa_ptr_step_bases(op);
+                if b0.is_none() && b1.is_none() {
+                    continue;
+                }
+                let succ_i = at(&succs, i, 0u128);
+                let mut peers = 0u128;
+                let mut scan = mem_mask & !(1u128 << i);
+                while scan != 0 {
+                    let j = to_idx(scan.trailing_zeros());
+                    scan &= scan - 1;
+                    let mb = at(&mem_base, j, None);
+                    let matches_base = (b0.is_some() && mb == b0) || (b1.is_some() && mb == b1);
+                    if ((succ_i >> j) & 1) == 0 && matches_base {
+                        peers |= 1u128 << j;
                     }
-                    let succ_i = at(&succs, i, 0u128);
-                    let mut peers = 0u128;
-                    let mut scan = mem_mask & !(1u128 << i);
-                    while scan != 0 {
-                        let j = to_idx(scan.trailing_zeros());
-                        scan &= scan - 1;
-                        let mb = at(&mem_base, j, None);
-                        let matches_base = (b0.is_some() && mb == b0) || (b1.is_some() && mb == b1);
-                        if ((succ_i >> j) & 1) == 0 && matches_base {
-                            peers |= 1u128 << j;
-                        }
-                    }
-                    if peers != 0 {
-                        set(&mut ptr_step_mem_peers, i, peers);
-                        set(&mut ptr_step_store_peers, i, peers & store_mask);
-                    }
+                }
+                if peers != 0 {
+                    set(&mut ptr_step_mem_peers, i, peers);
+                    set(&mut ptr_step_store_peers, i, peers & store_mask);
                 }
             }
         }
@@ -2922,7 +2256,7 @@ fn schedule_window(
     let init_pred_rem = pred_rem;
 
     let ctx = WindowCtx {
-        ops: func.ops.get(w_start..w_end).unwrap_or(&[]),
+        ops,
         info: &info,
         succs: &succs,
         is_raw: &is_raw,
@@ -2930,13 +2264,12 @@ fn schedule_window(
         pure_height: &pure_height,
         rec_height: &rec_height,
         pure_rec_height: &pure_rec_height,
-        len,
         is_ssa: func.is_ssa,
         followed_by_flag_branch,
         followed_by_cbz_rt,
         pipe_caps,
         issue_width,
-        target,
+        target: &target,
     };
 
     let (mut cur_gpr_live, mut cur_fp_live) = if let Some(ssa) = ssa_live.as_deref_mut() {
@@ -3059,22 +2392,19 @@ fn schedule_window(
                 if let Some(ssa) = ssa_live.as_deref() {
                     for &v in u_info.regs.vreg_uses_slice() {
                         let vi = to_idx(v);
-                        if vi < ssa.num_vregs
-                            && at(&ssa.rem_uses, vi, 0u16) == 1
-                            && let Some(&cls) = func.vreg_class.get(vi)
-                        {
-                            if cls.is_gpr() {
-                                gpr_kills = gpr_kills.saturating_add(1);
-                            } else if cls.is_fp_or_vec() {
-                                fp_kills = fp_kills.saturating_add(1);
+                        if at(&ssa.rem_uses, vi, 0u16) == 1 {
+                            if let Some(&cls) = func.vreg_class().get(vi) {
+                                if cls.is_gpr() {
+                                    gpr_kills = gpr_kills.saturating_add(1);
+                                } else if cls.is_fp_or_vec() {
+                                    fp_kills = fp_kills.saturating_add(1);
+                                }
                             }
                         }
                     }
                     for &v in u_info.regs.vreg_defs_slice() {
                         let vi = to_idx(v);
-                        if vi < ssa.num_vregs
-                            && let Some(&cls) = func.vreg_class.get(vi)
-                        {
+                        if let Some(&cls) = func.vreg_class().get(vi) {
                             if cls.is_gpr() {
                                 gpr_defs = gpr_defs.saturating_add(1);
                             } else if cls.is_fp_or_vec() {
@@ -3218,16 +2548,11 @@ fn schedule_window(
         if let Some(ssa) = ssa_live.as_deref_mut() {
             for &v in best_info.regs.vreg_uses_slice() {
                 let vi = to_idx(v);
-                if vi < ssa.num_vregs {
-                    let new_rem = if let Some(slot) = ssa.rem_uses.get_mut(vi) {
-                        *slot = slot.saturating_sub(1);
-                        *slot
-                    } else {
-                        u16::MAX
-                    };
-                    if new_rem == 0 && at(&ssa.vreg_live, vi, false) {
+                if let Some(slot) = ssa.rem_uses.get_mut(vi) {
+                    *slot = slot.saturating_sub(1);
+                    if *slot == 0 && at(&ssa.vreg_live, vi, false) {
                         set(&mut ssa.vreg_live, vi, false);
-                        if let Some(&cls) = func.vreg_class.get(vi) {
+                        if let Some(&cls) = func.vreg_class().get(vi) {
                             if cls.is_gpr() {
                                 cur_gpr_live = cur_gpr_live.saturating_sub(1);
                             } else if cls.is_fp_or_vec() {
@@ -3239,12 +2564,11 @@ fn schedule_window(
             }
             for &v in best_info.regs.vreg_defs_slice() {
                 let vi = to_idx(v);
-                if vi < ssa.num_vregs
-                    && at(&ssa.rem_uses, vi, 0u16) > 0
+                if at(&ssa.rem_uses, vi, 0u16) > 0
                     && !at(&ssa.vreg_live, vi, true)
                 {
                     set(&mut ssa.vreg_live, vi, true);
-                    if let Some(&cls) = func.vreg_class.get(vi) {
+                    if let Some(&cls) = func.vreg_class().get(vi) {
                         if cls.is_gpr() {
                             cur_gpr_live = cur_gpr_live.saturating_add(1);
                         } else if cls.is_fp_or_vec() {
@@ -3421,8 +2745,39 @@ pub fn schedule_mfunc<'a>(
         || func.vflag_def.len() != n_ops
         || func.vflag_use.len() != n_ops
         || func.note_idx.len() != n_ops
+        // A raw PC-relative displacement can name an instruction inside
+        // another window. Pinning the source alone cannot pin its target.
+        || func.ops.iter().any(|op| matches!(op, MOp::RawWord { word, .. }
+            if super::edge_csel::raw_control_or_pc_relative(*word)))
     {
         return stats;
+    }
+
+    // mverify checks each range separately. If two blocks share a suffix,
+    // scheduling the longer block can move a definition across the shorter
+    // block's entry. Ordered ranges prove disjointness without scratch.
+    let mut end = 0;
+    for &block in func.block_order.as_slice() {
+        let range = func.block_inst_range(block);
+        if range.is_empty() {
+            continue;
+        }
+        if range.start < end {
+            // Layout order can differ from storage order.
+            let mut occupied = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, ceil_usize(n_ops, 64))) };
+            for &blk in func.block_order.as_slice() {
+                for i in func.block_inst_range(blk) {
+                    let Some(word) = occupied.as_mut_slice().get_mut(i >> 6) else { return stats };
+                    let bit = 1u64 << (i & 63);
+                    if *word & bit != 0 {
+                        return stats;
+                    }
+                    *word |= bit;
+                }
+            }
+            break;
+        }
+        end = range.end;
     }
 
     // 0. Loop membership walks `block_preds` and liveness walks `block_succs`: build the CFG CSR
@@ -3434,7 +2789,7 @@ pub fn schedule_mfunc<'a>(
 
     // 1. Exact loop-carried recurrence & natural-loop analysis across all backedges `b -> h`.
     let loop_analysis = analyze_loop_recurrences(func, target, alloc);
-    for &boosted in loop_analysis.is_recurrence.iter() {
+    for &boosted in loop_analysis.is_recurrence.as_slice() {
         if boosted {
             stats.recurrences_boosted = stats.recurrences_boosted.saturating_add(1);
         }
@@ -3445,17 +2800,17 @@ pub fn schedule_mfunc<'a>(
 
     // 2. Schedule every unique block in `block_order`, splitting at barriers and into <= 128-inst
     //    windows (walked from last window down to first so backward SSA liveness stays exact).
-    let mut visited_block = vec_filled(n_blocks, false, alloc);
+    let mut visited_block = with alloc = alloc { scratch_vec(Vec::from_elem(false, n_blocks)) };
     let num_ord = func.block_order.len();
     for ord_idx in 0..num_ord {
         let Some(&blk) = func.block_order.get(ord_idx) else {
             continue;
         };
         let b = to_idx(blk.0);
-        if b >= n_blocks || at(&visited_block, b, true) {
+        if b >= n_blocks || at(visited_block.as_slice(), b, true) {
             continue;
         }
-        set(&mut visited_block, b, true);
+        set(visited_block.as_mut_slice(), b, true);
 
         let range = func.block_inst_range(blk);
         let b_start = range.start.min(n_ops);
@@ -3467,7 +2822,7 @@ pub fn schedule_mfunc<'a>(
         if let Some(ssa) = ssa_live.as_mut() {
             ssa.init_block(b);
         }
-        let in_loop = loop_analysis.in_loop_block.get(b).copied().unwrap_or(false);
+        let in_loop = loop_analysis.in_loop_block.as_slice().get(b).copied().unwrap_or(false);
 
         let mut pos = b_end;
         while pos > b_start {
@@ -3499,7 +2854,7 @@ pub fn schedule_mfunc<'a>(
                 if r_end < b_end { func.ops.get(r_end).and_then(cbz_tested_reg) } else { None };
 
             // Sub-partition giant barrier-free regions into forward-aligned `<= WINDOW_MAX` windows.
-            let num_windows = r_len.div_ceil(WINDOW_MAX);
+            let num_windows = ceil_usize(r_len, WINDOW_MAX);
             for w_idx in (0..num_windows).rev() {
                 let w_start = r_start + w_idx * WINDOW_MAX;
                 let w_end = w_start.saturating_add(WINDOW_MAX).min(r_end);
@@ -3520,7 +2875,7 @@ pub fn schedule_mfunc<'a>(
                     is_last_window && followed_by_flag_branch,
                     if is_last_window { followed_by_cbz_rt } else { None },
                     in_loop,
-                    &loop_analysis.is_recurrence,
+                    loop_analysis.is_recurrence.as_slice(),
                     ssa_live.as_mut(),
                     target,
                     &mut stats,
@@ -3539,6 +2894,7 @@ pub fn schedule_mfunc<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_some_msg;
     use blaze_own::Alloc;
     use blaze_tier::{Arch, Machine, Os, RelocKind};
 
@@ -3774,7 +3130,9 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let enc_out = mencode(&func, alloc).expect("mencode must succeed after scheduling");
+            use crate::test_support::must_ok_msg;
+
+            let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed after scheduling");
             let mut bytes: blaze_own::Vec<u8, Alloc<'static>> =
                 blaze_own::Vec::with_capacity_in(enc_out.words.len() * 4, alloc);
             for &w in enc_out.words.iter() {
@@ -3782,7 +3140,7 @@ mod tests {
                     bytes.push(b);
                 }
             }
-            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 frameless leaf touching only caller-saved `X0..=X13`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -3910,6 +3268,102 @@ mod tests {
         );
     }
 
+    #[test]
+    fn live_bank_counts_follow_bitmap_across_blocks_and_duplicate_edits() {
+        let alloc = test_alloc();
+        let mut func = new_ssa(Os::MacOs);
+        let gpr = func.alloc_vreg(VRegClass::Gpr64);
+        for _ in 1..64 {
+            let _ = func.alloc_vreg(VRegClass::Gpr32);
+        }
+        let fp = func.alloc_vreg(VRegClass::Fp64);
+        let dst = func.alloc_vreg(VRegClass::Fp64);
+        let a = func.new_block(false);
+        let b = func.new_block(false);
+        func.begin_block(a);
+        func.push_inst(MOp::B { target: b }, MInstFlags::TERMINATOR);
+        func.end_block(a);
+        func.begin_block(b);
+        func.push_parallel_copy(&[(MReg::V(dst), MReg::V(fp))], MInstFlags::NONE);
+        func.push_inst(MOp::Cbz { rt: MReg::V(gpr), target: b, wide: true }, MInstFlags::TERMINATOR);
+        func.end_block(b);
+        func.rebuild_cfg(alloc);
+
+        let mut live = must_some_msg(
+            super::SsaLiveness::new(&func, TargetModel::APPLE_M5, alloc),
+            "SSA function with allocated registers",
+        );
+        let check = |state: &super::SsaLiveness<'_>| {
+            let count = |mask: &[u64]| {
+                let mut total = 0u32;
+                for (&bits, &bank) in state.cur_live_v.iter().zip(mask) {
+                    total += (bits & bank).count_ones();
+                }
+                u16::try_from(total).unwrap_or(u16::MAX)
+            };
+            assert_eq!(state.count_live_banks(), (count(&state.gpr_mask), count(&state.fp_mask)));
+        };
+        live.init_block(to_idx(a.0));
+        assert_eq!(live.count_live_banks(), (1, 1));
+        for v in [fp, gpr, fp, gpr] {
+            live.cur_live_remove(v.0);
+            check(&live);
+        }
+        for v in [dst, dst, gpr, fp, gpr] {
+            live.cur_live_insert(v.0);
+            check(&live);
+        }
+        live.init_block(to_idx(b.0));
+        check(&live);
+        assert_eq!(live.count_live_banks(), (1, 1));
+        live.block_live_out_v.clear();
+        live.init_block(to_idx(a.0));
+        check(&live);
+        assert_eq!(live.count_live_banks(), (0, 0));
+    }
+
+    #[test]
+    fn nested_loops_mark_only_the_two_updates_feeding_latch_copies() {
+        let alloc = test_alloc();
+        let mut func = new_ssa(Os::MacOs);
+        let outer = func.new_block(true);
+        let inner = func.new_block(true);
+        let latch = func.new_block(false);
+        let exit = func.new_block(false);
+        let a = MReg::V(func.alloc_vreg(VRegClass::Gpr64));
+        let b = MReg::V(func.alloc_vreg(VRegClass::Gpr64));
+        let a_next = MReg::V(func.alloc_vreg(VRegClass::Gpr64));
+        let b_next = MReg::V(func.alloc_vreg(VRegClass::Gpr64));
+        let update = |dst: MReg, rn: MReg| MOp::AddImm {
+            dst, rn, imm12: 1, shift12: false, wide: true, sets_flags: false,
+        };
+
+        func.begin_block(outer);
+        func.push_inst(MOp::B { target: inner }, MInstFlags::TERMINATOR);
+        func.end_block(outer);
+        func.begin_block(inner);
+        func.push_inst(update(b_next, b), MInstFlags::NONE);
+        func.push_parallel_copy(&[(b, b_next)], MInstFlags::NONE);
+        func.push_inst(MOp::Cbnz { rt: b, target: inner, wide: true }, MInstFlags::TERMINATOR);
+        func.end_block(inner);
+        func.begin_block(latch);
+        func.push_inst(update(a_next, a), MInstFlags::NONE);
+        func.push_parallel_copy(&[(a, a_next)], MInstFlags::NONE);
+        func.push_inst(MOp::Cbnz { rt: a, target: outer, wide: true }, MInstFlags::TERMINATOR);
+        func.end_block(latch);
+        func.begin_block(exit);
+        func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        func.end_block(exit);
+        func.rebuild_cfg(alloc);
+
+        let loops = super::analyze_loop_recurrences(&func, TargetModel::APPLE_M5, alloc);
+        assert_eq!(loops.in_loop_block.as_slice(), &[true, true, true, false]);
+        assert_eq!(
+            loops.is_recurrence.as_slice(),
+            &[false, true, false, false, true, false, false, false],
+        );
+    }
+
     /// `schedule_mfunc` on a function with no CFG CSR builds it, and loop membership then comes
     /// from predecessors: block `x` sits between header `h` and latch `l` in the layout but is
     /// not in the loop. Removing the `rebuild_cfg` call in `schedule_mfunc` makes the first
@@ -3952,6 +3406,7 @@ mod tests {
 
     #[test]
     fn msched_handles_1000_inst_block_linearly() {
+        const INST_COUNT: usize = 1000;
         let alloc = test_alloc();
         let mut func = new_post_ra(Os::Linux);
         let b0 = func.new_block(false);
@@ -3959,7 +3414,7 @@ mod tests {
         func.begin_block(b0);
         // Emit 1,000 non-barrier instructions including cross-window VFlag chains, loads, muls, and ALU ops.
         let mut next_vflag = 0u32;
-        for i in 0..1000usize {
+        for i in 0..INST_COUNT {
             let rem = i % 64;
             if rem == 62 {
                 // Place `cmp` near the end of window `k` and its `csel` at index 63 (or across boundary!).
@@ -4075,7 +3530,7 @@ mod tests {
         assert_eq!(mverify(&func), Ok(()));
 
         let stats = schedule_mfunc(&mut func, TargetModel::GRAVITON5_NEOVERSE_V3, alloc);
-        let expected_windows = u32_of(1000usize.div_ceil(WINDOW_MAX));
+        let expected_windows = u32_of(1 + (INST_COUNT - 1) / WINDOW_MAX);
         assert!(
             stats.regions_scheduled >= expected_windows,
             "expected >= {expected_windows} sliding windows for 1000 insts: {stats:?}"
@@ -4192,12 +3647,12 @@ mod tests {
         let mut is_raw = [0u128; WINDOW_MAX];
         for a in 0..len {
             let ia = info[a];
-            let a_vdefs = &ia.regs.vreg_defs[..usize::from(ia.regs.vreg_def_len)];
-            let a_vuses = &ia.regs.vreg_uses[..usize::from(ia.regs.vreg_use_len)];
+            let a_vdefs = ia.regs.vreg_defs_slice();
+            let a_vuses = ia.regs.vreg_uses_slice();
             for b in (a + 1)..len {
                 let ib = info[b];
-                let b_vdefs = &ib.regs.vreg_defs[..usize::from(ib.regs.vreg_def_len)];
-                let b_vuses = &ib.regs.vreg_uses[..usize::from(ib.regs.vreg_use_len)];
+                let b_vdefs = ib.regs.vreg_defs_slice();
+                let b_vuses = ib.regs.vreg_uses_slice();
                 let raw = (ia.regs.phys_gpr_defs & ib.regs.phys_gpr_uses) != 0
                     || (ia.regs.phys_fp_defs & ib.regs.phys_fp_uses) != 0
                     || vreg_slices_intersect(a_vdefs, b_vuses)
@@ -4236,7 +3691,6 @@ mod tests {
             pure_height: &zeros,
             rec_height: &zeros,
             pure_rec_height: &zeros,
-            len,
             is_ssa: func.is_ssa,
             followed_by_flag_branch: w_end < b_end && is_flag_cond_branch(&func.ops[w_end]),
             followed_by_cbz_rt: if w_end < b_end {
@@ -4251,7 +3705,7 @@ mod tests {
                 target.mul_pipes.max(1),
             ],
             issue_width: target.decode_width.max(1),
-            target,
+            target: &target,
         };
         let mut identity = [0usize; WINDOW_MAX];
         for (i, slot) in identity.iter_mut().enumerate().take(len) {
@@ -4866,9 +4320,9 @@ mod tests {
         let n_acc1 = func.note_idx[range.start + pos_acc1];
         assert_ne!(n_ldr0, NO_NOTE);
         assert_ne!(n_acc1, NO_NOTE);
-        assert_eq!(func.notes[to_idx(n_ldr0)].kind, MNoteKind::Trap { trap_idx: 11 });
+        assert_eq!(func.notes()[to_idx(n_ldr0)].kind, MNoteKind::Trap { trap_idx: 11 });
         assert_eq!(
-            func.notes[to_idx(n_acc1)].kind,
+            func.notes()[to_idx(n_acc1)].kind,
             MNoteKind::Reloc { kind: RelocKind::Page21, target: 99, addend: 0 }
         );
         // Verify macro-op fused `subs` stayed glued immediately before `b.ne`.
@@ -5352,8 +4806,8 @@ mod tests {
 
         let range = func.block_inst_range(b0);
         let ops = &func.ops[range.start..range.end];
-        let pos_str = ops.iter().position(|&op| op == str_op).expect("str present");
-        let pos_add = ops.iter().position(|&op| op == add_step_op).expect("add present");
+        let pos_str = must_some_msg(ops.iter().position(|&op| op == str_op), "str present");
+        let pos_add = must_some_msg(ops.iter().position(|&op| op == add_step_op), "add present");
         assert!(
             pos_str < pos_add,
             "pre-RA msched must defer AddReg ptr step behind unscheduled Str [v_ptr]: str={pos_str}, add={pos_add}"

@@ -44,7 +44,7 @@ pub enum ClaimResult<V, G> {
     /// deadlocking.
     TimedOut,
     /// Singleflight wait/tracking was bypassed because `may_wait` was `false` (acyclicity guard)
-    /// or the shard reached `per_shard_cap` (Rule 18 bound); caller computes independently without
+    /// or the shard capacity or unique token space was exhausted. The caller computes independently without
     /// holding a flight slot.
     Bypassed,
 }
@@ -93,7 +93,7 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> FlightGuard<'_, K, A, SHARDS> 
     fn release_claim(&mut self) {
         let tok = core::mem::take(&mut self.token);
         if tok != 0 {
-            self.flight.release_in_shard(self.shard_idx, tok);
+            self.flight.release_in_shard(self.shard_idx, tok, |_| true);
         }
     }
 }
@@ -175,16 +175,14 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A, SHARDS> {
     }
 
     #[inline]
-    fn next_token(&self) -> u64 {
-        loop {
-            let tok = self.next_token.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            if tok != 0 {
-                return tok;
-            }
+    fn next_token(&self) -> Option<u64> {
+        match self.next_token.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) {
+            Ok(previous) => previous.checked_add(1),
+            Err(_) => None,
         }
     }
 
-    fn release_in_shard(&self, shard_idx: usize, token: u64) -> bool {
+    fn release_in_shard(&self, shard_idx: usize, token: u64, matches_key: impl Fn(&K) -> bool) -> bool {
         let Some(shard) = self.shards.get(shard_idx) else {
             return false;
         };
@@ -192,15 +190,17 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A, SHARDS> {
             return false;
         }
         let mut guard = shard.entries.lock_briefly();
-        let Some(pos) = guard.iter().position(|e| e.token == token) else {
+        let Some(pos) = guard.iter().position(|e| e.token == token && matches_key(&e.key)) else {
             return false;
         };
-        guard.remove_swap(pos);
+        let removed = guard.remove_swap(pos);
         shard.active.store(guard.len(), Ordering::Release);
         if shard.waiters.load(Ordering::SeqCst) > 0 {
             shard.signal.notify_all();
         }
         drop(guard);
+        // K::drop may re-enter this shard or panic. Finish the release first.
+        drop(removed);
         true
     }
 }
@@ -277,7 +277,7 @@ impl<K: Eq + Hash, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A,
                 shard.waiters.fetch_add(1, Ordering::SeqCst);
                 let timed_out = shard.signal.wait_while_for(
                     &mut guard,
-                    |entries| entries.iter().any(|e| e.key == key && e.token == target_token),
+                    |entries| entries.iter().any(|e| e.token == target_token),
                     max_wait,
                 );
                 shard.waiters.fetch_sub(1, Ordering::Release);
@@ -296,10 +296,17 @@ impl<K: Eq + Hash, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A,
                 drop(guard);
                 return ClaimResult::Bypassed;
             }
-            let token = self.next_token();
+            let Some(token) = self.next_token() else {
+                drop(guard);
+                return ClaimResult::Bypassed;
+            };
             guard.push(Entry { key, token });
             shard.active.store(guard.len(), Ordering::Release);
             drop(guard);
+            // Captures can panic on drop before the caller receives the token.
+            let mut owner = FlightGuard { flight: self, shard_idx, token };
+            drop(probe_ready);
+            let token = core::mem::take(&mut owner.token);
             return ClaimResult::Claimed(token);
         }
     }
@@ -311,23 +318,7 @@ impl<K: Eq + Hash, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A,
         if token == 0 {
             return false;
         }
-        let Some(shard) = self.shards.get(shard_index::<K, SHARDS>(key)) else {
-            return false;
-        };
-        if shard.active.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let mut guard = shard.entries.lock_briefly();
-        let Some(pos) = guard.iter().position(|e| e.key == *key && e.token == token) else {
-            return false;
-        };
-        guard.remove_swap(pos);
-        shard.active.store(guard.len(), Ordering::Release);
-        if shard.waiters.load(Ordering::SeqCst) > 0 {
-            shard.signal.notify_all();
-        }
-        drop(guard);
-        true
+        self.release_in_shard(shard_index::<K, SHARDS>(key), token, |claimed| claimed == key)
     }
 }
 
@@ -350,6 +341,26 @@ mod tests {
 
     use super::{ClaimResult, ShardedFlight};
     use crate::sync::Lock;
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn release_finishes_before_dropping_the_key() {
+        #[derive(PartialEq, Eq, Hash)]
+        struct Key;
+        impl Drop for Key {
+            fn drop(&mut self) {
+                panic!("key destructor failed");
+            }
+        }
+        let flight: ShardedFlight<Key, _, 1> =
+            ShardedFlight::new_in("test.sf.drop.lock", "test.sf.drop.wait", 1, heap().alloc());
+        let ClaimResult::Claimed(owner) = flight.claim_or_wait(Key, true, Duration::ZERO, || None::<()>) else {
+            panic!("a fresh key must be claimed");
+        };
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)));
+        assert!(failed.is_err());
+        assert_eq!(flight.active(), 0);
+    }
 
     #[test]
     fn claim_hit_bypass_and_token_release_invariants() {
@@ -564,7 +575,7 @@ mod tests {
                     drop(g);
                     true
                 }
-                _ => false,
+                ClaimResult::Hit(_) | ClaimResult::WaitedHit(_) | ClaimResult::TimedOut | ClaimResult::Bypassed => false,
             }
         });
         std::thread::sleep(Duration::from_millis(10));

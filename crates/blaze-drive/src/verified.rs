@@ -16,7 +16,8 @@ use crate::task::{TaskFailure, Why};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Plant {
     None,
-    /// The bytes read are taken without comparing them with the content id the key holds.
+    /// Only the simulation can skip verification.
+    #[cfg(test)]
     SkipContentCompare,
 }
 
@@ -36,12 +37,18 @@ impl<'b> Verified<'b> {
 
 /// Compares the `bytes` task `name` read with `expect`, the content id its key holds; `id` is
 /// the same digest the sweep made `expect` with (the caller's: the drive does not know it).
-/// `plant` is [`Plant::SkipContentCompare`] only in a test's control.
+/// Only the test build exposes a control that skips the comparison.
 pub fn verify<'b>(name: Name, bytes: &'b [u8], expect: ContentId, id: impl FnOnce(&[u8]) -> ContentId, plant: Plant) -> Result<Verified<'b>, TaskFailure> {
-    if plant == Plant::SkipContentCompare || id(bytes) == expect {
-        return Ok(Verified { bytes });
+    match plant {
+        Plant::None => {
+            if id(bytes) != expect {
+                return Err(TaskFailure { name, why: Why::Changed });
+            }
+        }
+        #[cfg(test)]
+        Plant::SkipContentCompare => {}
     }
-    Err(TaskFailure { name, why: Why::Changed })
+    Ok(Verified { bytes })
 }
 
 #[cfg(test)]
@@ -50,8 +57,8 @@ mod tests {
     //! at its one home: bytes edited after the sweep are refused `Why::Changed`, naming the file;
     //! the swept bytes pass. Expected: "test verified::tests::<name> ... ok".
 
-    use std::format;
-    use std::vec::Vec;
+    use alloc::format;
+    use alloc::vec::Vec;
 
     use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
@@ -69,7 +76,9 @@ mod tests {
     /// grown): the read verifies exactly when the bytes are the swept ones.
     fn read_after_sweep(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let len = tape.index(16, "file length");
-        let swept: Vec<u8> = (0..len).map(|i| tape.index(256, "byte") as u8 ^ i as u8).collect();
+        let swept: Vec<u8> = (0..len)
+            .map(|i| crate::ok(u8::try_from(tape.index(256, "byte") ^ i)))
+            .collect();
         let mut read = swept.clone();
         match tape.index(4, "edit after the sweep") {
             0 => {}

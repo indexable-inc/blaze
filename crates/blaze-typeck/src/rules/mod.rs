@@ -4,14 +4,19 @@
 //! its rule and holds what several rules share: argument checking and the `rvalue_hint`.
 
 use blaze_own::{Alloc, Vec};
+use blaze_zir::FnMode;
 
 use crate::body::Expr;
-use crate::error::Stop;
-use crate::ids::{ExprId, ItemKey};
+use crate::diag::{About, At, DiagCode};
+use crate::error::{CheckError, Limit, Stop};
+use crate::ids::{ExprId, ItemKey, Mutbl};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PNode;
 use crate::ty::{Ty, TyList, TyView, TypeCtx};
 use crate::world::{ImplPolarity, Reads, Shape, World};
+
+/// Cap speculative reservations from input sizes. Vectors may grow as elements are validated.
+pub(super) const MAX_INITIAL_CAPACITY: usize = 1024;
 
 pub(crate) mod adt;
 pub(crate) mod alias_path;
@@ -34,8 +39,14 @@ pub(crate) mod coerce_lub;
 pub(crate) mod coerce_nested;
 pub(crate) mod coerce_interior;
 pub mod comptime_types;
+pub mod checked_arith;
+pub mod effect_row;
+mod termination;
+pub mod named_args;
 pub mod compute_contracts;
 pub(crate) mod const_check;
+pub mod const_requires;
+pub mod const_try;
 pub mod context;
 #[cfg(feature = "contracts")]
 pub mod contracts;
@@ -94,6 +105,7 @@ pub mod uniformity;
 pub(crate) mod using_regions;
 pub mod verified_by;
 pub mod view_types;
+mod wildcard_enum_match;
 pub(crate) mod writeback;
 
 #[derive(Clone, Copy)]
@@ -106,6 +118,16 @@ enum AdtMarker {
 enum HeaderPolicy {
     Promotion,
     Pod,
+}
+
+/// A by-value capture must keep the receiver of either destructor intact. Use
+/// the conservative nominal lookup, including blanket contextual destructors.
+pub(crate) fn has_capture_destructor<W: World>(
+    reads: &mut Reads<'_, '_, W>,
+    adt: ItemKey,
+    tr: ItemKey,
+) -> Result<bool, Stop> {
+    has_adt_marker(reads, adt, AdtMarker::Drop(tr), HeaderPolicy::Promotion)
 }
 
 /// Explicit impls only. Drop glue in a field says nothing about the ADT's own destructor.
@@ -143,11 +165,47 @@ fn has_adt_marker<W: World>(
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// One step of `e`'s rule (`check_expr_kind`).
-    pub(crate) fn expr_rule(&mut self, f: Frame, e: ExprId, expr: Expr) -> Result<Flow, Stop> {
-        match expr {
+    pub(crate) fn expr_rule(&mut self, mut f: Frame, e: ExprId, expr: Expr) -> Result<Flow, Stop> {
+        // These three rules reserve f.c for the enclosing const depth. A deferred
+        // body starts fresh, but can itself contain another inline const.
+        let boundary = matches!(expr, Expr::Closure { .. } | Expr::AsyncBlock { .. } | Expr::ConstBlock { .. });
+        if boundary && f.state == 0 {
+            f.c = self.const_block_depth;
+            self.const_block_depth = if matches!(expr, Expr::ConstBlock { .. }) {
+                f.c.checked_add(1).ok_or(CheckError::Limit(Limit::Frames))?
+            } else {
+                0
+            };
+        }
+        // Both logical modes see immutable runtime snapshots. Check the operation itself, even
+        // when the target is a destructuring assignment with no individual place.
+        if f.state == 0 && self.mode != FnMode::Exec && matches!(
+            expr,
+            Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::OutRef { .. } | Expr::Asm { .. }
+            | Expr::Ref { mutbl: Mutbl::Mut, .. } | Expr::RawRef { mutbl: Mutbl::Mut, .. }
+        ) && !(self.mode == FnMode::Proof && self.logical_mutation_allowed(expr)?) {
+            self.diag(DiagCode::ModeMutation, At::Expr(e), About::Rule {
+                rule: "blaze.verify.mutation",
+                says: "Specifications cannot mutate places. Proofs may mutate only logical storage. Neither may execute assembly.",
+            });
+        }
+        let track = self.body.blaze_edition.is_some() && self.mode == FnMode::Exec;
+        let deferred = matches!(expr, Expr::Closure { .. } | Expr::AsyncBlock { .. } | Expr::Defer(_));
+        // Deferred code may run much later or repeatedly, with different captures.
+        if track && deferred && f.state == 0 {
+            self.smartcast_env.invalidate_aliases();
+        }
+        let flow = match expr {
             Expr::Missing => Ok(Flow::Done(self.common.err)),
             Expr::Lit(lit) => self.expr_lit(f, e, lit),
-            Expr::Local(p) => Ok(Flow::Done(self.local_ty[p.ix()])),
+            Expr::Local(p) => {
+                if self.mode == FnMode::Exec && self.ghost_binding(p) {
+                    let ty = self.checked_local_ty(p)?;
+                    self.diag(DiagCode::ModeRead, At::Expr(e), About::found(ty));
+                    return Ok(Flow::Done(self.common.err));
+                }
+                Ok(Flow::Done(self.snapshot_local(p)?))
+            }
             Expr::Path(path) => self.expr_path(f.expect, e, path),
             Expr::Paren(inner) => self.expr_paren(f, inner),
             Expr::Block { stmts, tail, scope: _ } => self.expr_block(f, e, stmts, tail),
@@ -178,6 +236,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Record { fields, base } => self.expr_record(f, e, fields, base),
             Expr::Index { base, index } => self.expr_index(f, e, base, index),
             Expr::Closure { params, param_tys, ret, body, is_async, .. } => {
+                if is_async && f.state == 0 {
+                    self.deny_edition_async(At::Expr(e));
+                }
                 self.expr_closure(f, e, params, param_tys, ret, body, is_async)
             }
             Expr::FormatArgs { args, uses } => self.expr_format_args(f, e, args, uses),
@@ -191,7 +252,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::OutRef { operand } => self.expr_out_ref(f, e, operand),
             Expr::ConstBlock { stmts, tail, scope: _ } => self.expr_block(f, e, stmts, tail),
             Expr::Asm { operands, options, arch, .. } => self.expr_asm(f, operands, arch, options),
+        }?;
+        if boundary && matches!(flow, Flow::Done(_)) {
+            self.const_block_depth = f.c;
         }
+        if track && matches!(flow, Flow::Done(_)) {
+            // An argument or RHS may have re-established facts after the initial kill.
+            // Calls can mutate captures or escaped pointers, even without a visible &mut.
+            // Overloaded operators and indexing are calls too.
+            if deferred || self.has_callee(e) || matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }
+                | Expr::Asm { .. } | Expr::Await(_))
+            {
+                self.smartcast_env.invalidate_aliases();
+            } else if let Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } = expr {
+                self.smartcast_on_assign(lhs)?;
+            } else if let Expr::Ref { mutbl: Mutbl::Mut, operand }
+                | Expr::RawRef { mutbl: Mutbl::Mut, operand } | Expr::OutRef { operand } = expr
+            {
+                self.smartcast_on_borrow(Mutbl::Mut, operand)?;
+            }
+        }
+        Ok(flow)
     }
 
     /// Whether `t`'s struct tail is an unsized built-in (`str`, `[T]`, `dyn ..`, or `extern type`).
@@ -227,21 +308,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn struct_tail(&mut self, t: Ty) -> Result<Ty, Stop> {
         let mut t = self.ty.shallow_resolve(t);
         for _ in 0..Self::TAIL_DEPTH {
-            let next = match self.ty.view(t) {
-                TyView::Tuple(l) | TyView::Record(_, l) => match self.ty.list_len(l) {
+            let view = self.ty.view(t);
+            let next = if let TyView::Tuple(l) | TyView::Record(_, l) = view {
+                match self.ty.list_len(l) {
                     0 => return Ok(t),
                     n => self.ty.list_get(l, n - 1),
-                },
-                TyView::Adt(k, args) => {
-                    let Some(adt) = self.reads.adt(k)? else { return Ok(t) };
-                    if adt.kind != crate::world::AdtKind::Struct {
-                        return Ok(t);
-                    }
-                    let Some(v) = adt.variants.first() else { return Ok(t) };
-                    let Some(last) = adt.fields.get(v.fields.range()).and_then(|f| f.last()).copied() else { return Ok(t) };
-                    self.lower(adt.types, last.ty, crate::machine::Lower::Args(args), crate::ty::Cause::Body)?
                 }
-                _ => return Ok(t),
+            } else if let TyView::Adt(k, args) = view {
+                let Some(adt) = self.reads.adt(k)? else { return Ok(t) };
+                if adt.kind != crate::world::AdtKind::Struct {
+                    return Ok(t);
+                }
+                let Some(v) = adt.variants.first() else { return Ok(t) };
+                let Some(last) = adt.checked_fields(v)?.last().copied() else { return Ok(t) };
+                self.lower(adt.types, last.ty, crate::machine::Lower::Args(args), crate::ty::Cause::Body)?
+            } else {
+                return Ok(t);
             };
             t = self.ty.shallow_resolve(next);
         }
@@ -282,15 +364,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let formals = self.ty.list_len(f.l);
         // Two passes over the arguments at most.
         for _ in 0..2 {
-            while (f.a as usize) < args.len() {
-                let i = f.a as usize;
-                let arg = args[i];
-                f.a += 1;
+            while let Some(&arg) = args.get(blaze_own::blaze_int::idx(f.a)) {
+                let i = f.a;
+                f.a = i.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
                 let is_closure = matches!(self.body.expr(arg)?, Expr::Closure { .. });
                 if is_closure != (f.b == 1) {
                     continue;
                 }
-                let formal = if (i as u32) < formals { self.ty.list_get(f.l, i as u32) } else { self.common.err };
+                let formal = if i < formals { self.ty.list_get(f.l, i) } else { self.common.err };
                 // An unsized input the call's expected type gave is the argument's hint; it is
                 // still coerced to the formal (rustc `check_argument_types`: `coerced_ty =
                 // expectation.only_has_type().unwrap_or(formal_input_ty)`).
@@ -324,8 +405,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         state: u8,
         count_checked: bool,
     ) -> Result<Flow, Stop> {
-        if count_checked && self.ty.list_len(inputs) as usize != args.len() {
-            let count = crate::diag::About::Count { expected: self.ty.list_len(inputs), got: args.len() as u32, found: None };
+        let got = crate::table_index(args.len())?;
+        if count_checked && self.ty.list_len(inputs) != got {
+            let count = crate::diag::About::Count { expected: self.ty.list_len(inputs), got, found: None };
             self.diag(crate::diag::DiagCode::ArgCount, crate::diag::At::Expr(e), count);
         }
         f.l = inputs;
@@ -337,7 +419,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// The types of a list's elements, all the error type: the inputs of a callee that failed.
     pub(crate) fn err_list(&mut self, n: usize) -> Result<TyList, Stop> {
-        let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
+        if u32::try_from(n).is_err() {
+            return Err(CheckError::Limit(Limit::Table).into());
+        }
+        let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(n.min(MAX_INITIAL_CAPACITY), self.alloc);
         v.resize(n, self.common.err);
         self.mk_list(&v)
     }

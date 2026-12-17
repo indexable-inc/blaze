@@ -1,14 +1,9 @@
-//! Where an include may read (include_place.rs `include_place`, decision D111 amending D60,
-//! 2026-11-16): a WORKSPACE MEMBER's include may read any file under the workspace root (tempo's
-//! `crates/precompiles/src/zone_verifier/attestation.rs` reads
-//! `../../../nitro-attestation/testdata/aws_attestation_2026_01_03.b64`), named by its path
-//! under the workspace root, so the read list holds the tree's path and nothing of the machine
-//! (D96: a member sees `/workspace/<dir>`), and one outside its own package is flagged (a
-//! warning finding at the call, blaze-cli names/include_outside.rs); a DEPENDENCY's include
-//! stays inside its own package; a path leaving the workspace root, or absolute and not under
-//! the crate's own seen root, is `None`: the host answers `Included::Outside` and the expansion
-//! refuses it by its path and the rule (`IncludeFailure::Outside`: "the path leaves the unit's
-//! source root: decision D60").
+//! Registry dependencies and crates without an environment can include files only within
+//! their package. Git dependencies can read the whole checkout. Workspace members can
+//! read the whole workspace and climb above its root with relative paths (#1638).
+//! Git and workspace reads outside the package are reported at the call. Absolute paths
+//! must start under the package's own visible root. The host returns `Included::Outside`
+//! for paths that violate these bounds.
 //!
 //! The rule the paths follow is the pinned library's (core `macros/mod.rs`, `include_str!`):
 //! "The file is located relative to the current file (similarly to how modules are found)".
@@ -63,7 +58,7 @@ fn a_member_reads_a_sibling_directory_by_its_workspace_path() {
     assert_eq!(at(MEMBER, member(), "/0/../../far/code.rs", "helper.rs"), Some(("/0/../../far/helper.rs".into(), true)));
 }
 
-/// (b) A dependency's include stays inside its own package: the same climb out of its package
+/// (b) A registry dependency's include stays inside its package: the same climb out of its package
 /// is `None` (refused by the expansion as `Outside`, D60), inside it is read, never flagged.
 ///
 /// Prints nothing; passes as `tests::include_roots::a_dependency_reads_only_inside_its_package ... ok`.
@@ -75,6 +70,18 @@ fn a_dependency_reads_only_inside_its_package() {
     assert_eq!(at(dep, Some(SeenRoot::Package), calling, "../../data/a.bin"), Some(("/3/precompiles-1.0.0/data/a.bin".into(), false)));
     // A crate with no environment (no package known) is held to its package too.
     assert_eq!(at(dep, None, calling, SIBLING), None);
+}
+
+#[test]
+fn a_git_sibling_can_reenter_the_package_but_cannot_leave_the_checkout() {
+    let git = Some(SeenRoot::git("crates/precompiles").unwrap());
+    let sibling = "/0/crates/other/items.rs";
+    assert_eq!(at(MEMBER, git, sibling, "nested/file.rs"), Some(("/0/crates/other/nested/file.rs".into(), true)));
+    assert_eq!(at(MEMBER, git, sibling, "../precompiles/src/a.rs"), Some(("/0/crates/precompiles/src/a.rs".into(), false)));
+    assert_eq!(at(MEMBER, git, sibling, "/repo/crates/precompiles/src/b.rs"), Some(("/0/crates/precompiles/src/b.rs".into(), false)));
+    assert_eq!(at(MEMBER, git, sibling, "../../../outside.rs"), None);
+    assert_eq!(at(MEMBER, git, "/01/crates/other/items.rs", "nested.rs"), None);
+    assert_eq!(at(MEMBER, Some(SeenRoot::Package), "/0/crates/precompiles-extra/items.rs", "nested.rs"), None);
 }
 
 /// (c) A member's relative path climbing above the workspace root resolves canonically under

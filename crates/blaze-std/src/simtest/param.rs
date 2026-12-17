@@ -8,18 +8,18 @@
 //!
 //! - A CAPABILITY (`clock`) is a [`Grant`]: made from the test's simulated world, narrowed to
 //!   that one thing, through the launcher's [`grant::Checking`] and [`grant::Filled`] as `main`'s are (one
-//!   mechanism). The list is [`param!`]'s below, the types `impl Grant` names except [`Io`]:
+//!   mechanism). The sealed list below admits individual grants and excludes [`Io`]:
 //!   a whole `Io` cannot be asked for by a test (D109).
 //! - A DRAWN value (`xs`) is any type that is `blaze_sim::AnyIn<&Frame>` and `Debug`: drawn
 //!   from the case's tape by blaze's own test engine, IN THE START'S FRAME (`cx.frame()`),
 //!   nothing ambient (rule 75). `Vec<u32, _>` is spelled with `_` for the allocator: the
-//!   attribute turns the body into a closure made fresh each start, whose `_` is inferred as
+//!   [`test!(@body …)`](crate::test!) arm makes a fresh closure each start, whose `_` is inferred as
 //!   that start's `&Frame` (a `_` in a `fn` signature is E0121; in a closure's it is inferred).
 //!   `Vec<u32, &Frame>` written out is the same type. Behind bstd's feature `sim-draws`, which
 //!   a crate turns on in its `[dev-dependencies]`: a program that writes no test never
 //!   compiles the test engine, and under blaze's own build only what a test reaches is built.
 //!
-//! Disjoint by coherence: a capability is a type DEFINED in bstd (all of [`param!`]'s list
+//! Disjoint by coherence: a capability is a type DEFINED in bstd (all listed capabilities
 //! are; none is re-exported from another crate), so `Clock: AnyIn<_>` can only be written in
 //! bstd, which does not write it, and blaze-sim does not depend on bstd: rustc accepts the
 //! blanket impl beside the list. The trait is sealed, so no other crate adds a third source. A
@@ -118,10 +118,29 @@ pub const fn grants<const N: usize>(slots: &[Slot]) -> [grant::Param; N] {
 }
 
 mod sealed {
-    /// Only bstd says what a test's parameter may be: the blanket of drawn values and
-    /// `param!`'s capabilities.
-    pub trait Sealed<'f> {}
+    use super::{Checking, Form, From, Making, Narrow};
+
+    /// Only bstd selects a source. Blanket impls of Param for both Grant and
+    /// AnyIn would overlap on downstream types implementing both traits.
+    pub trait Sealed<'f>: Sized {
+        type Provider: Source<'f, Self>;
+    }
+
+    pub struct Granted;
+    #[cfg(any(test, feature = "sim-draws"))]
+    pub struct Drawn;
+
+    pub trait Source<'f, T> {
+        const FROM: From;
+        const SHAPE: (Form, Narrow) = (Form::One, Narrow::None);
+        type Checked;
+
+        fn check<'c, 'g, M>(checking: Checking<'c, 'g, M>, name: &'static str) -> Checking<'c, 'g, (M, Self::Checked)>;
+        fn make(at: &Making<'f>, checked: Self::Checked, name: &'static str) -> T;
+    }
 }
+
+use sealed::{Granted, Sealed, Source};
 
 /// One parameter of a test after `cx`: checked with the others before any is made (a
 /// capability's grant, as `main`'s), then made for one start.
@@ -258,11 +277,13 @@ impl fmt::Write for Capped<'_> {
 }
 
 #[cfg(any(test, feature = "sim-draws"))]
-impl<'f, T: blaze_sim::AnyIn<&'f crate::mem::Frame> + fmt::Debug> sealed::Sealed<'f> for T {}
+impl<'f, T: blaze_sim::AnyIn<&'f crate::mem::Frame> + fmt::Debug> Sealed<'f> for T {
+    type Provider = sealed::Drawn;
+}
 
 /// Every drawn value: from the case's tape, in the start's frame.
 #[cfg(any(test, feature = "sim-draws"))]
-impl<'f, T: blaze_sim::AnyIn<&'f crate::mem::Frame> + fmt::Debug> Param<'f> for T {
+impl<'f, T: blaze_sim::AnyIn<&'f crate::mem::Frame> + fmt::Debug> Source<'f, T> for sealed::Drawn {
     const FROM: From = From::Drawn;
 
     type Checked = ();
@@ -285,130 +306,77 @@ impl<'f, T: blaze_sim::AnyIn<&'f crate::mem::Frame> + fmt::Debug> Param<'f> for 
     }
 }
 
-/// `Param` for each capability a test may take: the types `impl Grant` names, less `Io`
-/// (keep beside grant.rs's list: a capability missing here is refused as "neither").
-macro_rules! param {
-    ($($ty:ty),* $(,)?) => {$(
-        impl<'f> sealed::Sealed<'f> for $ty {}
+impl<'f, G: Grant> Source<'f, G> for Granted {
+    const FROM: From = From::Grant(G::KIND);
+    const SHAPE: (Form, Narrow) = (G::FORM, G::NARROW);
+    type Checked = G;
 
-        impl<'f> Param<'f> for $ty {
-            const FROM: From = From::Grant(<$ty as Grant>::KIND);
+    fn check<'c, 'g, M>(checking: Checking<'c, 'g, M>, name: &'static str) -> Checking<'c, 'g, (M, G)> {
+        checking.check::<G>(name)
+    }
 
-            const SHAPE: (Form, Narrow) = (<$ty as Grant>::FORM, <$ty as Grant>::NARROW);
-
-            type Checked = $ty;
-
-            fn check<'c, 'g, M>(checking: Checking<'c, 'g, M>, name: &'static str) -> Checking<'c, 'g, (M, $ty)> {
-                checking.check::<$ty>(name)
-            }
-
-            fn make(_at: &Making<'f>, checked: $ty, _name: &'static str) -> $ty {
-                checked
-            }
-        }
-    )*};
+    fn make(_at: &Making<'f>, checked: G, _name: &'static str) -> G {
+        checked
+    }
 }
 
-param! {
-    crate::out::Out,
-    crate::args::Args,
-    crate::clock::Clock,
-    crate::mem::Mem,
-    crate::mem::Heap,
-    grant::Spec,
-    Dir<ReadOnly>,
-    Dir<ReadWrite>,
-    crate::net::Net,
-    crate::env::Env,
-    crate::input::In,
-    crate::fs::Fs,
-    crate::rng::Rng,
-    crate::host::Host,
-    crate::streams::Streams,
-    crate::term::Term,
-    crate::keys::Keys,
-    crate::roots::Roots,
-    crate::locale::Locale,
-    crate::user::User,
-    crate::code::Code,
-    crate::window::Window,
-    crate::automation::Automation,
-    crate::opener::Opener,
-    crate::power::Power,
-    crate::audio::Audio,
-    crate::device::Camera,
-    crate::device::Screen,
-    crate::device::Location,
-    crate::device::Bluetooth,
-    crate::device::Usb,
-    crate::device::Serial,
-    crate::device::Clipboard,
-    crate::device::Notify,
-    crate::audio::AudioOut,
-    crate::audio::AudioIn,
-    crate::gpu::Gpu,
-    grant::Connect,
-    grant::Listen,
+impl<'f, T: Sealed<'f>> Param<'f> for T {
+    const FROM: From = <T::Provider as Source<'f, T>>::FROM;
+    const SHAPE: (Form, Narrow) = <T::Provider as Source<'f, T>>::SHAPE;
+    type Checked = <T::Provider as Source<'f, T>>::Checked;
+
+    fn check<'c, 'g, M>(checking: Checking<'c, 'g, M>, name: &'static str) -> Checking<'c, 'g, (M, Self::Checked)> {
+        <T::Provider as Source<'f, T>>::check(checking, name)
+    }
+
+    fn make(at: &Making<'f>, checked: Self::Checked, name: &'static str) -> T {
+        <T::Provider as Source<'f, T>>::make(at, checked, name)
+    }
 }
 
-/// The composed forms (grant.rs's compose.rs), each a bstd type, so each generic impl is
-/// disjoint from the drawn blanket as the listed capabilities are (`Maybe<G>: AnyIn<_>` names a
-/// local type, and only bstd could write it). `Option<G>` is no form for this reason: it would
-/// overlap a drawn `Option<u32>` (E0119).
-macro_rules! composed {
-    ($($(#[$doc:meta])* [$($g:tt)*] $ty:ty;)*) => {$(
-        impl<'f, $($g)*> sealed::Sealed<'f> for $ty {}
-
-        $(#[$doc])*
-        impl<'f, $($g)*> Param<'f> for $ty {
-            const FROM: From = From::Grant(<$ty as Grant>::KIND);
-
-            const SHAPE: (Form, Narrow) = (<$ty as Grant>::FORM, <$ty as Grant>::NARROW);
-
-            type Checked = $ty;
-
-            fn check<'c, 'g, M>(checking: Checking<'c, 'g, M>, name: &'static str) -> Checking<'c, 'g, (M, $ty)> {
-                checking.check::<$ty>(name)
-            }
-
-            fn make(_at: &Making<'f>, checked: $ty, _name: &'static str) -> $ty {
-                checked
-            }
-        }
-    )*};
-}
-
-composed! {
-    [G: Grant] Maybe<G>;
-    [T: Alternatives] OneOf<T>;
-    [G: Grant] Many<G>;
-}
-
+// Keep the allowed capability list explicit. A whole Io is never a test parameter.
+impl<'f> Sealed<'f> for crate::out::Out { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::args::Args { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::clock::Clock { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::mem::Mem { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::mem::Heap { type Provider = Granted; }
+impl<'f> Sealed<'f> for grant::Spec { type Provider = Granted; }
+impl<'f> Sealed<'f> for Dir<ReadOnly> { type Provider = Granted; }
+impl<'f> Sealed<'f> for Dir<ReadWrite> { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::net::Net { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::env::Env { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::input::In { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::fs::Fs { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::rng::Rng { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::host::Host { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::streams::Streams { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::term::Term { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::keys::Keys { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::roots::Roots { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::locale::Locale { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::user::User { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::code::Code { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::window::Window { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::automation::Automation { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::opener::Opener { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::power::Power { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::audio::Audio { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::device::Camera { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::device::Screen { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::device::Location { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::device::Bluetooth { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::device::Usb { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::device::Serial { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::device::Clipboard { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::device::Notify { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::audio::AudioOut { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::audio::AudioIn { type Provider = Granted; }
+impl<'f> Sealed<'f> for crate::gpu::Gpu { type Provider = Granted; }
+impl<'f> Sealed<'f> for grant::Connect { type Provider = Granted; }
+impl<'f> Sealed<'f> for grant::Listen { type Provider = Granted; }
 #[cfg(feature = "requests")]
-param! {
-    crate::requests::Http,
-}
+impl<'f> Sealed<'f> for crate::requests::Http { type Provider = Granted; }
 
-/// The body a test's attribute hands its runner: every parameter checked, then made, then the
-/// test called. The test is a closure made fresh at each call (each start), so a `_` in a
-/// parameter's type is inferred as that start's (`Vec<u32, _>`: the start's `&Frame`).
-/// `$cx` is the test's first parameter (`cx: &Cx`).
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __test_body {
-    ($cx:tt : $cxty:ty $(, $p:tt : $ty:ty)* ; $(-> $ret:ty)? $body:block) => {
-        move |given: &mut $crate::grant::Given<'_>, draws: &$crate::test::Draws<'_>| {
-            let checking = given.checking();
-            $( let checking = <$ty as $crate::test::Param<'_>>::check(checking, ::core::stringify!($p)); )*
-            let filled = checking.filled()?;
-            let cx = filled.cx();
-            let making = $crate::test::Making::new(cx, draws);
-            let $crate::__made!($($p),*) = filled.hand_out();
-            let test = |$cx: $cxty $(, $p: $ty)*| $(-> $ret)? { $body };
-            ::core::result::Result::Ok(test(
-                cx
-                $(, <$ty as $crate::test::Param<'_>>::make(&making, $p, ::core::stringify!($p)))*
-            ))
-        }
-    };
-}
+impl<'f, G: Grant> Sealed<'f> for Maybe<G> { type Provider = Granted; }
+impl<'f, T: Alternatives> Sealed<'f> for OneOf<T> { type Provider = Granted; }
+impl<'f, G: Grant> Sealed<'f> for Many<G> { type Provider = Granted; }

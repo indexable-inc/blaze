@@ -11,7 +11,7 @@
 //! | `assert_eq!(a, b, "plain words")` | the same: a `&str` is a [`Show`] |
 //! | `assert_ne!(..)` | `assert_ne!(..)`, the same forms |
 //! | `r.unwrap_err()` | `expect_err(r)` |
-//! | `r.unwrap()` of a `Result` | `expect_ok(r)` |
+//! | take the success value of a `Result` | `expect_ok(r)` |
 //!
 //! The message is one expression of any [`Show`] type, not a format string: a literal's
 //! `{}` and `{x}` are printed as they are. It is evaluated only when the assertion fails, as
@@ -48,9 +48,8 @@ pub enum Op {
 }
 
 /// Which [`Result`] check failed, and so which variant came instead.
-#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub enum Expected {
+enum Expected {
     /// [`expect_err`] was handed an `Ok`.
     Err,
     /// [`expect_ok`] was handed an `Err`.
@@ -82,11 +81,10 @@ pub fn failed(op: Op, left: Side<'_>, right: Side<'_>, message: Option<Side<'_>>
 }
 
 /// The panic of [`expect_err`] or [`expect_ok`] handed the other variant: its value's debug form.
-#[doc(hidden)]
 #[cold]
 #[inline(never)]
 #[track_caller]
-pub fn unexpected(expected: Expected, value: Side<'_>) -> ! {
+fn unexpected(expected: Expected, value: Side<'_>) -> ! {
     let (called, came) = match expected {
         Expected::Err => ("expect_err", "Ok"),
         Expected::Ok => ("expect_ok", "Err"),
@@ -142,6 +140,8 @@ pub fn assert_err<T, E>(#[blaze::consumes] result: Result<T, E>) {
 /// evaluated only on a failure; no format string. The module doc has the panic's layout.
 ///
 /// `assert_eq!(learns("what is a monad?"), "a monad");`
+///
+/// Legacy transition. Migrate equality checks to generic `bstd::test` assertions.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __bstd_test_assert_eq {
@@ -181,6 +181,8 @@ macro_rules! __bstd_test_assert_eq {
 /// or a panic at the caller printing both by reflection debug; the forms of `assert_eq!`.
 ///
 /// `assert_ne!(view.order, [0, 1, 2], "an order check is never shown solved");`
+///
+/// Legacy transition. Migrate inequality checks to generic `bstd::test` assertions.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __bstd_test_assert_ne {

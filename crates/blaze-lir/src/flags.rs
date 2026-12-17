@@ -17,12 +17,108 @@
 
 use core::{fmt, ops::BitOr};
 
+/// Proofs supplied separately from instruction flags. The byte layout matches
+/// `blaze_verify::VerifiedLawSet` so lowering needs no translation table.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct AlgebraicLaws(u8);
+
+impl AlgebraicLaws {
+    pub const NONE: Self = Self(0);
+    pub const ASSOCIATIVE: Self = Self(1 << 0);
+    pub const COMMUTATIVE: Self = Self(1 << 1);
+    pub const LEFT_IDENTITY: Self = Self(1 << 2);
+    pub const RIGHT_IDENTITY: Self = Self(1 << 3);
+    pub const IDEMPOTENT: Self = Self(1 << 4);
+    pub const DISTRIBUTIVE: Self = Self(1 << 5);
+    pub const FUNCTOR_FUSION: Self = Self(1 << 6);
+    pub const CANONICAL_EQ: Self = Self(1 << 7);
+    pub const IDENTITY: Self = Self::LEFT_IDENTITY.union(Self::RIGHT_IDENTITY);
+
+    /// Decode the verifier's bits. Applying them to a call also requires
+    /// a witness via [`crate::CallAlgebraicSpec::verified`].
+    pub const fn from_verified_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub const fn is_assoc_comm(self) -> bool {
+        self.contains(Self::ASSOCIATIVE.union(Self::COMMUTATIVE))
+    }
+
+    /// Both sides must hold to use an identity without knowing operand order.
+    pub const fn has_identity(self) -> bool {
+        self.contains(Self::IDENTITY)
+    }
+}
+
+impl BitOr for AlgebraicLaws {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn verified_law_byte_layout() {
+    use crate::AlgebraicLaws as Laws;
+
+    assert_eq!(core::mem::size_of::<Laws>(), 1);
+    assert_eq!(Laws::default(), Laws::NONE);
+    assert_eq!(Laws::NONE.bits(), 0);
+    assert!(Laws::NONE.is_empty());
+    assert_eq!([
+        Laws::ASSOCIATIVE, Laws::COMMUTATIVE, Laws::LEFT_IDENTITY, Laws::RIGHT_IDENTITY,
+        Laws::IDEMPOTENT, Laws::DISTRIBUTIVE, Laws::FUNCTOR_FUSION, Laws::CANONICAL_EQ,
+    ].map(Laws::bits), [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]);
+    assert_eq!(Laws::IDENTITY.bits(), 0x0c);
+    assert!(Laws::IDENTITY.has_identity());
+    assert!(!Laws::IDENTITY.without(Laws::LEFT_IDENTITY).has_identity());
+    assert!((Laws::ASSOCIATIVE | Laws::COMMUTATIVE).is_assoc_comm());
+    assert!(!Laws::ASSOCIATIVE.is_assoc_comm());
+    for bits in u8::MIN..=u8::MAX {
+        assert_eq!(Laws::from_verified_bits(bits).bits(), bits);
+    }
+}
+
 /// An instruction's flag byte. Which bits mean what depends on the operation's [`FlagClass`]:
 /// the constants below are named for their meaning, and two of different classes may share a
 /// bit.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 #[repr(transparent)]
 pub struct Flags(pub u8);
+
+/// Proof that a bulk operation permits ordinary memory accesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonvolatileBulk(());
+
+/// Whether a bulk operation requires volatile memory accesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkAccess {
+    Plain(NonvolatileBulk),
+    Volatile,
+}
 
 impl Flags {
     pub const NONE: Flags = Flags(0);
@@ -94,6 +190,14 @@ impl Flags {
         self.0 & other.0 == other.0
     }
 
+    pub const fn bulk_access(self) -> BulkAccess {
+        if self.contains(Self::VOLATILE) {
+            BulkAccess::Volatile
+        } else {
+            BulkAccess::Plain(NonvolatileBulk(()))
+        }
+    }
+
     pub const fn union(self, other: Flags) -> Flags {
         Flags(self.0 | other.0)
     }
@@ -114,12 +218,12 @@ impl Flags {
 
     /// These flags with `ordering` in the ordering field.
     pub const fn with_ordering(self, ordering: Ordering) -> Flags {
-        Flags((self.0 & !0x7) | ordering as u8)
+        Flags((self.0 & !0x7) | ordering.to_byte())
     }
 
     /// These flags with `ordering` in a `Cmpxchg`'s failure field.
     pub const fn with_failure(self, ordering: Ordering) -> Flags {
-        Flags((self.0 & !(0x7 << 3)) | ((ordering as u8) << 3))
+        Flags((self.0 & !(0x7 << 3)) | ((ordering.to_byte()) << 3))
     }
 }
 
@@ -156,13 +260,27 @@ pub enum Ordering {
 }
 
 impl Ordering {
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Self::SeqCst => 0,
+            Self::Relaxed => 1,
+            Self::Acquire => 2,
+            Self::Release => 3,
+            Self::AcqRel => 4,
+        }
+    }
+
     pub const ALL: [Ordering; 5] =
         [Ordering::SeqCst, Ordering::Relaxed, Ordering::Acquire, Ordering::Release, Ordering::AcqRel];
 
     pub const fn from_bits(bits: u8) -> Option<Ordering> {
-        match (bits as usize) < Ordering::ALL.len() {
-            true => Some(Ordering::ALL[bits as usize]),
-            false => None,
+        match bits {
+            0 => Some(Ordering::SeqCst),
+            1 => Some(Ordering::Relaxed),
+            2 => Some(Ordering::Acquire),
+            3 => Some(Ordering::Release),
+            4 => Some(Ordering::AcqRel),
+            _ => None,
         }
     }
 
@@ -230,12 +348,23 @@ impl IntCond {
 
     /// Compact predicate code used by value numbering.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Ult => 2,
+            Self::Ule => 3,
+            Self::Ugt => 4,
+            Self::Uge => 5,
+            Self::Slt => 6,
+            Self::Sle => 7,
+            Self::Sgt => 8,
+            Self::Sge => 9,
+        }
     }
 
     /// First operand word of an integer comparison.
     pub const fn word(self) -> u32 {
-        self.byte() as u32
+        u32::from_le_bytes([self.byte(), 0, 0, 0])
     }
 
     /// The comparison that produces the opposite truth value.
@@ -271,9 +400,18 @@ impl IntCond {
     }
 
     pub const fn from_word(word: u32) -> Option<IntCond> {
-        match (word as usize) < IntCond::ALL.len() {
-            true => Some(IntCond::ALL[word as usize]),
-            false => None,
+        match word {
+            0 => Some(IntCond::Eq),
+            1 => Some(IntCond::Ne),
+            2 => Some(IntCond::Ult),
+            3 => Some(IntCond::Ule),
+            4 => Some(IntCond::Ugt),
+            5 => Some(IntCond::Uge),
+            6 => Some(IntCond::Slt),
+            7 => Some(IntCond::Sle),
+            8 => Some(IntCond::Sgt),
+            9 => Some(IntCond::Sge),
+            _ => None,
         }
     }
 
@@ -321,6 +459,27 @@ pub enum FloatCond {
 }
 
 impl FloatCond {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::False => 0,
+            Self::Oeq => 1,
+            Self::Ogt => 2,
+            Self::Oge => 3,
+            Self::Olt => 4,
+            Self::Ole => 5,
+            Self::One => 6,
+            Self::Ord => 7,
+            Self::Uno => 8,
+            Self::Ueq => 9,
+            Self::Ugt => 10,
+            Self::Uge => 11,
+            Self::Ult => 12,
+            Self::Ule => 13,
+            Self::Une => 14,
+            Self::True => 15,
+        }
+    }
+
     pub const ALL: [FloatCond; 16] = [
         FloatCond::False,
         FloatCond::Oeq,
@@ -341,9 +500,24 @@ impl FloatCond {
     ];
 
     pub const fn from_word(word: u32) -> Option<FloatCond> {
-        match (word as usize) < FloatCond::ALL.len() {
-            true => Some(FloatCond::ALL[word as usize]),
-            false => None,
+        match word {
+            0 => Some(FloatCond::False),
+            1 => Some(FloatCond::Oeq),
+            2 => Some(FloatCond::Ogt),
+            3 => Some(FloatCond::Oge),
+            4 => Some(FloatCond::Olt),
+            5 => Some(FloatCond::Ole),
+            6 => Some(FloatCond::One),
+            7 => Some(FloatCond::Ord),
+            8 => Some(FloatCond::Uno),
+            9 => Some(FloatCond::Ueq),
+            10 => Some(FloatCond::Ugt),
+            11 => Some(FloatCond::Uge),
+            12 => Some(FloatCond::Ult),
+            13 => Some(FloatCond::Ule),
+            14 => Some(FloatCond::Une),
+            15 => Some(FloatCond::True),
+            _ => None,
         }
     }
 
@@ -392,6 +566,22 @@ pub enum AtomicRmw {
 }
 
 impl AtomicRmw {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::Xchg => 0,
+            Self::Add => 1,
+            Self::Sub => 2,
+            Self::And => 3,
+            Self::Nand => 4,
+            Self::Or => 5,
+            Self::Xor => 6,
+            Self::Max => 7,
+            Self::Min => 8,
+            Self::Umax => 9,
+            Self::Umin => 10,
+        }
+    }
+
     pub const ALL: [AtomicRmw; 11] = [
         AtomicRmw::Xchg,
         AtomicRmw::Add,
@@ -407,9 +597,19 @@ impl AtomicRmw {
     ];
 
     pub const fn from_word(word: u32) -> Option<AtomicRmw> {
-        match (word as usize) < AtomicRmw::ALL.len() {
-            true => Some(AtomicRmw::ALL[word as usize]),
-            false => None,
+        match word {
+            0 => Some(AtomicRmw::Xchg),
+            1 => Some(AtomicRmw::Add),
+            2 => Some(AtomicRmw::Sub),
+            3 => Some(AtomicRmw::And),
+            4 => Some(AtomicRmw::Nand),
+            5 => Some(AtomicRmw::Or),
+            6 => Some(AtomicRmw::Xor),
+            7 => Some(AtomicRmw::Max),
+            8 => Some(AtomicRmw::Min),
+            9 => Some(AtomicRmw::Umax),
+            10 => Some(AtomicRmw::Umin),
+            _ => None,
         }
     }
 
@@ -487,6 +687,31 @@ const M: FlagKind = FlagKind::Meaning;
 const H: FlagKind = FlagKind::Hint;
 
 impl FlagClass {
+    pub(crate) const fn schema_code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Wrap => 1,
+            Self::Neg => 2,
+            Self::Div => 3,
+            Self::Rem => 4,
+            Self::Or => 5,
+            Self::Shl => 6,
+            Self::Shr => 7,
+            Self::Count => 8,
+            Self::Cvt => 9,
+            Self::Float => 10,
+            Self::PtrAdd => 11,
+            Self::Mem => 12,
+            Self::Bulk => 13,
+            Self::Atomic => 14,
+            Self::Cmpxchg => 15,
+            Self::Fence => 16,
+            Self::Br => 17,
+            Self::Select => 18,
+            Self::Call => 19,
+        }
+    }
+
     /// The single bits of the class, in the order the text form writes them. The ordering
     /// fields of `Atomic`, `Cmpxchg` and `Fence` are not among them ([`FlagClass::orderings`]).
     pub const fn named(self) -> &'static [Named] {
@@ -588,17 +813,19 @@ impl FlagClass {
     }
 
     const fn mask_of(self, kind: Option<FlagKind>) -> u8 {
-        let named = self.named();
-        let (mut mask, mut i) = (0, 0);
-        while i < named.len() {
+        let mut named = self.named();
+        let mut mask = 0;
+        while let [(bit, _, flag_kind), rest @ ..] = named {
             let wanted = match kind {
                 None => true,
-                Some(kind) => kind as u8 == named[i].2 as u8,
+                Some(FlagKind::Promise) => matches!(*flag_kind, FlagKind::Promise),
+                Some(FlagKind::Meaning) => matches!(*flag_kind, FlagKind::Meaning),
+                Some(FlagKind::Hint) => matches!(*flag_kind, FlagKind::Hint),
             };
             if wanted {
-                mask |= named[i].0.0;
+                mask |= bit.0;
             }
-            i += 1;
+            named = rest;
         }
         mask
     }
@@ -688,7 +915,13 @@ pub fn parse<'a>(class: FlagClass, names: &[&'a str]) -> Result<Flags, &'a str> 
 
 #[cfg(test)]
 mod tests {
-    use super::{FlagClass, FlagKind, Flags, Ordering};
+    use super::{BulkAccess, FlagClass, FlagKind, Flags, Ordering};
+
+    #[test]
+    fn only_plain_bulk_access_provides_a_proof() {
+        assert!(matches!(Flags::NONE.bulk_access(), BulkAccess::Plain(_)));
+        assert_eq!(Flags::VOLATILE.bulk_access(), BulkAccess::Volatile);
+    }
 
     #[test]
     fn kinds_split_every_allowed_bit() {

@@ -33,12 +33,12 @@ pub trait SeenFrom: Sized {
     /// Whether a module with the chain `from` may name a binding of this visibility.
     fn visible_from(self, from: Asker<'_>) -> bool;
 
-    /// The narrower of `self` and `b`, both seen from a module with the chain `from`: what a
-    /// re-export of a `b` binding through a `self` import may be named by. A visibility `from`
-    /// cannot see is the narrower one, so the result is never wider than what `from` sees.
+    /// The narrower scope for a re-export through `self` of a binding with visibility `b`.
+    /// Restrictions precede crates, then Public. Within each kind, invisible scopes come
+    /// first in key order, followed by visible scopes from narrowest to widest.
     fn narrower(self, b: Self, from: Asker<'_>) -> Self;
 
-    /// The wider of two visibilities that `from` both sees.
+    /// The wider scope in the same total order as [`SeenFrom::narrower`].
     fn wider(self, b: Self, from: Asker<'_>) -> Self;
 }
 
@@ -66,10 +66,11 @@ fn narrower(a: Visibility, b: Visibility, from: Asker<'_>) -> Visibility {
         (Visibility::Crate(_), other @ Visibility::Restricted(_))
         | (other @ Visibility::Restricted(_), Visibility::Crate(_)) => other,
         (Visibility::Crate(x), Visibility::Crate(y)) => {
-            if x == from.krate {
-                Visibility::Crate(y)
-            } else {
-                Visibility::Crate(x)
+            match (x == from.krate, y == from.krate) {
+                (true, false) => b,
+                (false, true) => a,
+                (true, true) => a,
+                (false, false) => if x <= y { a } else { b },
             }
         }
         (Visibility::Restricted(x), Visibility::Restricted(y)) => {
@@ -82,8 +83,9 @@ fn narrower(a: Visibility, b: Visibility, from: Asker<'_>) -> Visibility {
                         b
                     }
                 }
-                (None, _) => a,
-                (_, None) => b,
+                (None, Some(_)) => a,
+                (Some(_), None) => b,
+                (None, None) => if x <= y { a } else { b },
             }
         }
     }
@@ -121,8 +123,7 @@ pub trait Sources<'w> {
     /// binding found is not held by another glob still undecided: the stall rule, bottom.md
     /// section 6). When false (the default), such a source stops the lookup. A source whose
     /// record is not given yet is never open: its value is a fact still to arrive.
-    fn open(stop: &Self::Stop) -> bool {
-        let _ = stop;
+    fn open(_: &Self::Stop) -> bool {
         false
     }
 
@@ -155,14 +156,16 @@ pub fn through<'w, W: Sources<'w>>(
 /// moves nothing.
 pub fn merge(acc: Option<Passed>, p: Passed, asker: Asker<'_>) -> Passed {
     let Some(a) = acc else { return p };
-    let state = |x: BindingState, y: BindingState| match (x, y) {
-        (BindingState::Ambiguous(k), _) | (_, BindingState::Ambiguous(k)) => BindingState::Ambiguous(k),
-        (BindingState::Determined, BindingState::Determined) => BindingState::Determined,
-    };
-    if a.def == p.def {
-        Passed { def: a.def, vis: Visibility::wider(a.vis, p.vis, asker), state: state(a.state, p.state) }
+    // Take the maximum in the asker's total order independently of the definition key.
+    let vis = Visibility::wider(a.vis, p.vis, asker);
+    let state = if a.def != p.def {
+        BindingState::Ambiguous(AmbiguityKind::GlobVsGlob)
     } else {
-        let keep = if p.def < a.def { p } else { a };
-        Passed { state: BindingState::Ambiguous(AmbiguityKind::GlobVsGlob), ..keep }
-    }
+        // The lowest tag wins, so GlobVsGlob (zero) also survives regrouping.
+        match (a.state, p.state) {
+            (BindingState::Determined, other) | (other, BindingState::Determined) => other,
+            (BindingState::Ambiguous(x), BindingState::Ambiguous(y)) => BindingState::Ambiguous(x.min(y)),
+        }
+    };
+    Passed { def: a.def.min(p.def), vis, state }
 }

@@ -11,17 +11,15 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, cap::Vec as CapVec};
+use crate::guarded::{Guarded, guard, scratch as scratch_vec};
 use blaze_typeck::{
     AdjustKind, BodyView, Checked, Def, Expr, ExprId, FnPtrHeader, FnSig, ItemKey, List,
     PNode, PTy, PTys, Pat, PatId, PortableTys, StableHasher, Stmt, StructBase,
 };
 
-use crate::checked_lookup::adjustments;
-use crate::instance::{PtyMap, each_child, type_id_hash};
-use crate::shape_mono::{
-    AbiShapeKey, CanonicalShapeId, Dependencies, Layout, Metadata, Refusal, ShapeDeduper, TargetAbi,
-};
+use crate::checked_lookup::{adjustments, expr_def};
+use crate::instance::{PtyMap, each_child_cap, type_id_hash};
 use crate::{Adts, BuildError, MonoOutlineTarget, Subst, UsingCap, UsingCapList, copy_written};
 
 /// Outlining policy for checked source. Reflection exclusions use stable item keys because
@@ -62,59 +60,10 @@ const MAX_TYPE_NODES: usize = 1 << 16;
 // retries per kind. Unexamined regions stay in the original function.
 const MAX_REGION_PROBES: usize = 16;
 
-/// Whole-body counterpart to the source region planner. The driver owns the
-/// address-escape scan and source evidence. Require both before sharing even
-/// two byte-identical bodies. The declaration query returns the owner and
-/// whether the input is a non-null reference for a single-parameter pointer
-/// identity function. A generic signature without the body is insufficient.
-impl<A: Allocator + Copy> ShapeDeduper<'static, A> {
-    pub fn push_pointer_outline<'v>(
-        &mut self,
-        abi: TargetAbi,
-        body: blaze_lir::Verified<'v>,
-        declaration: impl FnOnce() -> Result<(ItemKey, bool), Refusal>,
-        representative: impl FnOnce(usize) -> Option<blaze_lir::Verified<'v>>,
-    ) -> CanonicalShapeId {
-        use blaze_lir::func::{Conv, Ext, ParamKind};
-        use blaze_lir::{Op, Ty};
-        const RAW: &[Layout<'static>] = &[Layout::Pointer { nonnull: false, metadata: Metadata::Thin }];
-        const REF: &[Layout<'static>] = &[Layout::Pointer { nonnull: true, metadata: Metadata::Thin }];
-        let view = body.view();
-        if !view.refs.is_empty() || !view.datas.is_empty() || !view.data_bytes.is_empty()
-            || !view.data_relocs.is_empty() || !view.data_positions.is_empty()
-            || !view.asms.is_empty() || !view.asm_operands.is_empty() || !view.intrinsics.is_empty()
-            || view.head.ptr_bits != 64 || view.len() > 64
-            || view.head.attrs & blaze_lir::func::FnAttrs::NAKED != 0
-        {
-            return self.push(Err(Refusal::UnknownBody));
-        }
-        let sig = view.sig(blaze_lir::func::SigId(view.head.sig));
-        let ([arg], [ret]) = (sig.params, sig.rets) else {
-            return self.push(Err(Refusal::UnknownLayout));
-        };
-        if arg.ty != Ty::PTR.0 || ret.ty != Ty::PTR.0 || sig.bits != 0
-            || sig.conv != Conv::C as u8
-            || arg.kind != ParamKind::Value as u8 || ret.kind != ParamKind::Value as u8
-            || arg.ext != Ext::None as u8 || ret.ext != Ext::None as u8
-            || !(0..view.len()).all(|at| matches!(view.op(at),
-                Op::Param | Op::SlotAddr | Op::Load | Op::Store | Op::Jump | Op::Return))
-        {
-            return self.push(Err(Refusal::UnknownBody));
-        }
-        let key = declaration().and_then(|(owner, nonnull)| {
-            AbiShapeKey::new(owner, abi, if nonnull { REF } else { RAW },
-                Ok(Dependencies { calls: &[], drops: &[], vtables: &[], constants: &[] }))
-        });
-        // Includes the entire signature, extension and aliasing facts, calling
-        // convention, instruction operands, attributes and source positions.
-        self.push_checked(key, |first| representative(first).is_some_and(|f| f.view() == view))
-    }
-}
-
 /// Proves that the type has no reference to the instance's generic arguments.
 fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, mut ty: PTy, owner: ItemKey, alloc: A) -> bool {
     let erased = blaze_own::Erased::new(alloc);
-    let mut pending = Vec::new_in(erased.handle());
+    let mut pending = scratch_vec(CapVec::new(), erased.handle());
     // A signature can borrow the entire workspace type table. Track only the
     // distinct nodes reached from this root, and allocate nothing for a leaf.
     let mut visited: PtyMap<(), blaze_own::Alloc<'_>> = PtyMap::new_in(erased.handle());
@@ -139,9 +88,19 @@ fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, mut ty: PTy, owner: ItemKey, 
             {
                 return false;
             }
-            _ => {}
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+            | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+            | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+            | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Coroutine { .. }
+            | PNode::ConstValue { .. } | PNode::Dynamic(_) | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {}
         }
-        if each_child(tys, node, &mut pending).is_err() {
+        let start = pending.len();
+        let children = with alloc = erased.handle() { each_child_cap(tys, node, &mut pending) };
+        if children.is_err()
+            || pending.iter().skip(start).any(|child| child.0 >= ty.0)
+        {
             return false;
         }
         if pending.is_empty() {
@@ -179,7 +138,7 @@ pub enum MonoRegionKind {
 }
 
 /// One planned monomorphic outlined region for a generic function.
-pub struct MonoRegion<A: Allocator> {
+pub struct MonoRegion<'a> {
     /// Region ordinal within `body.owner` (`0, 1, ...`).
     pub index: u32,
     /// Deterministic, content-addressed, item-relative synthetic `ItemKey` (zero host paths,
@@ -188,7 +147,7 @@ pub struct MonoRegion<A: Allocator> {
     /// Syntactic region boundary in `body`.
     pub kind: MonoRegionKind,
     /// Concrete live-in bindings in deterministic declaration order.
-    pub live_ins: Vec<LiveIn, A>,
+    live_ins: Guarded<'a, CapVec<LiveIn>>,
     /// Concrete return type: if `ret_from_sig` is true, this is `sig.output` in `sig.types`;
     /// otherwise it is a `PTy` in `checked.types`.
     pub ret_ty: PTy,
@@ -201,6 +160,12 @@ pub struct MonoRegion<A: Allocator> {
     pub is_cold_suffix: bool,
 }
 
+impl MonoRegion<'_> {
+    pub fn live_ins(&self) -> &[LiveIn] {
+        &self.live_ins.0
+    }
+}
+
 /// Summary counters for [`plan_mono_outlines`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct MonoOutlineStats {
@@ -210,26 +175,30 @@ pub struct MonoOutlineStats {
 }
 
 /// Planned monomorphic regions for one generic function body.
-pub struct MonoOutlinePlan<A: Allocator> {
-    pub regions: Vec<MonoRegion<A>, A>,
+pub struct MonoOutlinePlan<'a> {
+    regions: Guarded<'a, CapVec<MonoRegion<'a>>>,
     pub stats: MonoOutlineStats,
 }
 
-impl<A: Allocator> MonoOutlinePlan<A> {
-    pub fn empty_in(alloc: A) -> Self {
-        Self { regions: Vec::new_in(alloc), stats: MonoOutlineStats::default() }
+impl<'a> MonoOutlinePlan<'a> {
+    pub fn empty_in(alloc: Alloc<'a>) -> Self {
+        Self { regions: guard(CapVec::new(), alloc), stats: MonoOutlineStats::default() }
+    }
+
+    pub fn regions(&self) -> &[MonoRegion<'a>] {
+        &self.regions.0
     }
 
     /// Finds the region index whose `BlockSuffix` covers `block`, if any.
     pub fn block_suffix(&self, block: ExprId) -> Option<usize> {
-        self.regions.iter().position(
+        self.regions().iter().position(
             |r| matches!(r.kind, MonoRegionKind::BlockSuffix { block: b, .. } if b == block),
         )
     }
 
     /// Finds the region index whose `ColdExpr` covers `expr`, if any.
     pub fn cold_expr(&self, expr: ExprId) -> Option<usize> {
-        self.regions
+        self.regions()
             .iter()
             .position(|r| matches!(r.kind, MonoRegionKind::ColdExpr { expr: e } if e == expr))
     }
@@ -237,14 +206,15 @@ impl<A: Allocator> MonoOutlinePlan<A> {
 
 /// Lowers the independently callable body of a planned outline through Stage A.
 pub(crate) fn lower_region<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     sig: &FnSig<'_>,
     target: MonoOutlineTarget,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<crate::body_lower::DirectAirLowering<A>, BuildError> {
+    let body = &exec.body();
+    let checked = exec.checked();
     let malformed = |what| BuildError::Malformed { what };
     if !subst.args.is_empty() {
         return Err(malformed("an outlined helper with generic arguments"));
@@ -259,35 +229,44 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         .parent_count
         .checked_add(sig.own_count)
         .ok_or_else(|| malformed("an outline owner's generic count past u32"))?;
-    let plan =
-        plan_mono_outlines(body, checked, sig, &OutlineOpts::for_generic(generic_count), alloc);
+    let erased = Erased::new(alloc);
+    let arena = erased.handle();
+    let plan = plan_mono_outlines(exec, sig, &OutlineOpts::for_generic(generic_count), arena)?;
     let region = plan
-        .regions
-        .get(target.region_index as usize)
+        .regions()
+        .get(usize::try_from(target.region_index).map_err(|_| malformed("an oversized region index"))?)
         .ok_or_else(|| malformed("a monomorphic outlined region index past the plan"))?;
     if region.key != target.region_key {
         return Err(malformed("a monomorphic outlined region with a mismatched key"));
     }
-    let mut params = Vec::with_capacity_in(region.live_ins.len(), alloc);
-    let mut inputs = Vec::with_capacity_in(region.live_ins.len(), alloc);
+    let (mut params, mut inputs) = with alloc = arena {
+        (
+            scratch_vec(CapVec::with_capacity(region.live_ins().len()), arena),
+            scratch_vec(CapVec::with_capacity(region.live_ins().len()), arena),
+        )
+    };
     let checked_types = checked.types.view();
     let scratch = subst.scratch;
     let mut signature_types = PortableTys::new_in(scratch);
-    for live in &region.live_ins {
-        params.push(live.pat);
-        inputs.push(copy_written(
+    for live in region.live_ins() {
+        let input = copy_written(
             checked_types,
             live.ty,
             &[],
             body,
             &mut signature_types,
             scratch,
-        )?);
+        )?;
+        with alloc = arena {
+            params.push(live.pat);
+            inputs.push(input);
+        }
     }
     let output_types = if region.ret_from_sig { sig.types } else { checked_types };
     let output =
         copy_written(output_types, region.ret_ty, &[], body, &mut signature_types, scratch)?;
     let outline_sig = FnSig {
+        fn_mode: sig.fn_mode,
         parent_count: 0,
         own_count: 0,
         declared_count: 0,
@@ -305,7 +284,7 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         output,
         types: signature_types.view(),
     };
-    let mut suffix_exprs = Vec::new_in(alloc);
+    let mut suffix_exprs = scratch_vec(CapVec::new(), arena);
     let (root, exprs) = match region.kind {
         MonoRegionKind::ColdExpr { expr } => (expr, body.exprs),
         MonoRegionKind::BlockSuffix { block, split_stmt } => {
@@ -325,8 +304,9 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
                     .checked_sub(split)
                     .ok_or_else(|| malformed("an outlined suffix past its statement list"))?,
             };
-            suffix_exprs.extend_from_slice(body.exprs);
-            suffix_exprs[block.ix()] = Expr::Block { stmts, tail, scope };
+            with alloc = arena { suffix_exprs.extend_from_slice(body.exprs); }
+            *suffix_exprs.get_mut(block.ix()).ok_or_else(|| malformed("a missing suffix block"))? =
+                Expr::Block { stmts, tail, scope };
             (block, suffix_exprs.as_slice())
         }
     };
@@ -334,39 +314,33 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         params: &params,
         root,
         exprs,
-        requires: &[],
-        ensures: &[],
-        ensures_ret: None,
         ..*body
     };
     let entry = crate::mono_outline_instance(target, subst.ground)?;
+    let helper = crate::exec_body(&outline, checked, scratch)?;
     let mut air = crate::body_lower::lower_checked_direct(
-        &outline,
-        checked,
+        &helper,
         &outline_sig,
         subst,
         adts,
         alloc,
         crate::body_lower::LowerEntry::Owned { source_entry: false },
-        crate::ContractAssumeMode::VerifiedOnly,
-        false,
     )?;
     air.entry = Some(entry);
     air.using_caps = target.caps;
     Ok(air)
 }
 
-/// Whether moving source into a helper can preserve the owner's contracts and region drops.
+/// Whether a projected region can preserve the owner's ABI and region drops.
 pub(crate) fn outline_available(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     sig: &FnSig<'_>,
 ) -> bool {
-    sig.header.abi == FnPtrHeader::RUST.abi
+    sig.fn_mode == blaze_typeck::FnMode::Exec
+        && sig.header.abi == FnPtrHeader::RUST.abi
         && !sig.c_variadic
         && !checked.suspends
-        && body.requires.is_empty()
-        && body.ensures.is_empty()
         && body.region_stmts.is_empty()
         && body.with_stmts.is_empty()
         && checked.local_region_owners.is_empty()
@@ -374,15 +348,16 @@ pub(crate) fn outline_available(
             || matches!(sig.using_params, [param] if param.cap() == UsingCap::CallerLocation))
 }
 
-/// Analyzes `(body, checked, sig)` and plans maximal monomorphic regions to
+/// Analyzes the executable body and plans maximal monomorphic regions to
 /// outline from this generic function. Pure, iterative, zero hardcoded trait names.
-pub fn plan_mono_outlines<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+pub fn plan_mono_outlines<'a>(
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     sig: &FnSig<'_>,
     opts: &OutlineOpts<'_>,
-    alloc: A,
-) -> MonoOutlinePlan<A> {
+    alloc: Alloc<'a>,
+) -> Result<MonoOutlinePlan<'a>, BuildError> {
+    let body = &exec.body();
+    let checked = exec.checked();
     if opts.generic_param_count == 0
         || !opts.is_rust_abi
         || opts.has_inline_for
@@ -391,70 +366,70 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         || body.exprs.is_empty()
         || !outline_available(body, checked, sig)
     {
-        return MonoOutlinePlan::empty_in(alloc);
+        return Ok(MonoOutlinePlan::empty_in(alloc));
     }
 
     let n_exprs = body.exprs.len();
     let n_pats = body.pats.len();
     let tys = checked.types.view();
     let owner = body.owner;
-    let mut reflection_items = Vec::from_slice_in(opts.reflection_items, alloc);
+    let arena = alloc;
+    let mut reflection_items = with alloc = arena {
+        scratch_vec(CapVec::from_slice(opts.reflection_items), arena)
+    };
     reflection_items.as_mut_slice().sort_unstable();
 
     // 1. Precompute concreteness & trivial-Copy for every `PatId`'s local type.
-    let mut pat_concrete: Vec<u8, A> = Vec::new_in(alloc);
-    let mut pat_copy: Vec<u8, A> = Vec::new_in(alloc);
-    let mut pat_simple_bind: Vec<u8, A> = Vec::new_in(alloc);
-    pat_concrete.resize(n_pats, 0);
-    pat_copy.resize(n_pats, 0);
-    pat_simple_bind.resize(n_pats, 0);
+    let mut pat_concrete = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
+    let mut pat_copy = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
+    let mut pat_simple_bind = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
 
-    for i in 0..n_pats {
-        if let Some(&ty) = checked.pat_ty.get(i)
-            && is_concrete(tys, ty, owner, alloc)
-        {
-            pat_concrete[i] = 1;
+    for (i, &pat) in body.pats.iter().enumerate() {
+        if checked.pat_ty.get(i).map_or(false, |&ty| is_concrete(tys, ty, owner, alloc)) {
+            let Some(flag) = pat_concrete.get_mut(i) else { return Ok(MonoOutlinePlan::empty_in(alloc)) };
+            *flag = 1;
         }
-        if let Pat::Bind { ann, sub: None, .. } = body.pats[i]
-            && ann.by_ref.is_none()
-            && let Some(&lty) = checked.local_ty.get(i)
-            && is_concrete(tys, lty, owner, alloc)
-        {
-            pat_simple_bind[i] = 1;
-            if crate::body_lower::place::is_copy_pty(tys, lty, None, alloc).unwrap_or(false) {
-                pat_copy[i] = 1;
-            }
+        let Pat::Bind { ann, sub: None, .. } = pat else { continue };
+        let Some(&lty) = checked.local_ty.get(i) else { continue };
+        if ann.by_ref.is_none() && is_concrete(tys, lty, owner, alloc) {
+            let copy = crate::body_lower::place::is_copy_pty(tys, lty, None, alloc)?;
+            let (Some(simple), Some(is_copy)) = (pat_simple_bind.get_mut(i), pat_copy.get_mut(i)) else {
+                return Ok(MonoOutlinePlan::empty_in(alloc));
+            };
+            *simple = 1;
+            *is_copy = u8::from(copy);
         }
     }
 
     // 2. Build postorder of expressions reachable from `body.root` (iterative, zero recursion).
-    let mut visited: Vec<u8, A> = Vec::new_in(alloc);
-    visited.resize(n_exprs, 0);
-    let mut postorder: Vec<ExprId, A> = Vec::with_capacity_in(n_exprs, alloc);
-    let mut stack: Vec<(ExprId, bool), A> = Vec::new_in(alloc);
-    let mut children: Vec<ExprId, A> = Vec::new_in(alloc);
+    let mut visited = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_exprs), arena) };
+    let mut postorder = with alloc = arena {
+        scratch_vec(CapVec::with_capacity(n_exprs), arena)
+    };
+    let mut stack = scratch_vec(CapVec::<(ExprId, bool)>::new(), arena);
+    let mut children = scratch_vec(CapVec::<ExprId>::new(), arena);
     if body.root.ix() < n_exprs {
-        stack.push((body.root, false));
+        with alloc = arena { stack.push((body.root, false)); }
     }
     while let Some((e, expanded)) = stack.pop() {
         let ix = e.ix();
-        if ix >= n_exprs {
-            continue;
-        }
+        let (Some(&expr), Some(seen)) = (body.exprs.get(ix), visited.get_mut(ix)) else {
+            return Ok(MonoOutlinePlan::empty_in(alloc));
+        };
         if expanded {
-            postorder.push(e);
+            with alloc = arena { postorder.push(e); }
             continue;
         }
-        if visited[ix] != 0 {
+        if *seen != 0 {
             continue;
         }
-        visited[ix] = 1;
-        stack.push((e, true));
+        *seen = 1;
+        with alloc = arena { stack.push((e, true)); }
         children.clear();
-        collect_expr_children(body, e, &mut children);
+        with alloc = arena { collect_expr_children(body, expr, &mut children); }
         for &c in children.iter().rev() {
-            if c.ix() < n_exprs && visited[c.ix()] == 0 {
-                stack.push((c, false));
+            if visited.get(c.ix()) == Some(&0) {
+                with alloc = arena { stack.push((c, false)); }
             }
         }
     }
@@ -462,51 +437,49 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     // 3. Bottom-up pass over `postorder`: compute per-expression concreteness, AST node count,
     //    `has_return`, `has_break_or_continue`, and record `borrowed_pats` / `mutated_pats` /
     //    `moved_in_branch_pats`.
-    let mut expr_concrete: Vec<u8, A> = Vec::new_in(alloc);
-    let mut expr_size: Vec<u32, A> = Vec::new_in(alloc);
-    let mut expr_has_return: Vec<u8, A> = Vec::new_in(alloc);
-    expr_concrete.resize(n_exprs, 0);
-    expr_size.resize(n_exprs, 0);
-    expr_has_return.resize(n_exprs, 0);
+    let mut expr_concrete = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_exprs), arena) };
+    let mut expr_size = with alloc = arena { scratch_vec(CapVec::from_elem(0u32, n_exprs), arena) };
+    let mut expr_has_return = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_exprs), arena) };
 
-    let mut pat_borrowed: Vec<u8, A> = Vec::new_in(alloc);
-    let mut pat_mutated: Vec<u8, A> = Vec::new_in(alloc);
-    pat_borrowed.resize(n_pats, 0);
-    pat_mutated.resize(n_pats, 0);
-    let mut roots = Vec::new_in(alloc);
-    roots.resize(n_exprs, None);
+    let mut pat_borrowed = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
+    let mut pat_mutated = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
+    let mut roots = with alloc = arena { scratch_vec(CapVec::from_elem(None, n_exprs), arena) };
 
     for &e in postorder.iter() {
         let ix = e.ix();
-        let expr = body.exprs[ix];
+        let Some(&expr) = body.exprs.get(ix) else { return Ok(MonoOutlinePlan::empty_in(alloc)) };
 
         // Record address-taken & mutated locals across the body.
         if record_pat_effects(&mut roots, checked, e, expr, &mut pat_borrowed, &mut pat_mutated).is_none() {
-            return MonoOutlinePlan::empty_in(alloc);
+            return Ok(MonoOutlinePlan::empty_in(alloc));
         }
 
         // Compute children stats.
         children.clear();
-        collect_expr_children(body, e, &mut children);
+        with alloc = arena { collect_expr_children(body, expr, &mut children); }
         let mut size = 1u32;
         let mut kids_concrete = true;
         let mut has_ret = matches!(expr, Expr::Return { .. });
 
         for &c in children.iter() {
-            if c.ix() < n_exprs {
-                size = size.saturating_add(expr_size[c.ix()]);
-                if expr_concrete[c.ix()] == 0 {
-                    kids_concrete = false;
-                }
-                if expr_has_return[c.ix()] != 0 {
-                    has_ret = true;
-                }
+            let child = c.ix();
+            if let (Some(&count), Some(&concrete), Some(&returns)) =
+                (expr_size.get(child), expr_concrete.get(child), expr_has_return.get(child))
+            {
+                size = size.saturating_add(count);
+                kids_concrete &= concrete != 0;
+                has_ret |= returns != 0;
             } else {
                 kids_concrete = false;
             }
         }
-        expr_size[ix] = size;
-        expr_has_return[ix] = u8::from(has_ret);
+        let (Some(count), Some(returns), Some(concrete)) =
+            (expr_size.get_mut(ix), expr_has_return.get_mut(ix), expr_concrete.get_mut(ix))
+        else {
+            return Ok(MonoOutlinePlan::empty_in(alloc));
+        };
+        *count = size;
+        *returns = u8::from(has_ret);
 
         if kids_concrete
             && is_expr_own_concrete(
@@ -519,32 +492,46 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 alloc,
             )
         {
-            expr_concrete[ix] = 1;
+            *concrete = 1;
         }
     }
 
     let mut plan = MonoOutlinePlan::empty_in(alloc);
-    let mut covered: Vec<u8, A> = Vec::new_in(alloc);
-    covered.resize(n_exprs, 0);
+    let mut covered = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_exprs), arena) };
 
     // 4. Candidate 1: Root block concrete suffix (`fn f<P: ...>(p: P, ...) { let x = p.as_ref(); <suffix> }`).
     let sig_output_concrete = is_concrete(sig.types, sig.output, owner, alloc);
     let root_has_adjusts = !adjustments(checked, body.root).is_empty();
-    if sig_output_concrete
-        && !root_has_adjusts
-        && let Some(Expr::Block { stmts, tail, .. }) = body.exprs.get(body.root.ix()).copied()
-        && let Some(stmt_ids) = body.stmt_lists.get(stmts.range())
-        && !is_break_target(body, body.root)
-    {
+    let root_suffix = body.exprs.get(body.root.ix()).and_then(|&root| {
+        if !sig_output_concrete || root_has_adjusts {
+            return None;
+        }
+        let Expr::Block { stmts, tail, .. } = root else { return None };
+        let stmt_ids = crate::checked_lookup::list(body.stmt_lists, stmts)?;
+        // Before 2024 tail temporaries can outlive block locals. A helper
+        // would instead drop them before any locals retained by the thunk.
+        if tail.is_some() && body.expr_edition(body.root) != blaze_typeck::Edition::E2024 {
+            return None;
+        }
+        // AIR runs the block's defers before dropping its locals. A defer
+        // left in the prefix would run after the helper's locals dropped.
+        for &sid in stmt_ids {
+            let Stmt::Expr { expr, .. } = *body.stmts.get(sid.ix())? else { continue };
+            if matches!(body.exprs.get(expr.ix())?, Expr::Defer(_)) {
+                return None;
+            }
+        }
+        (!is_break_target(body, body.root)).then_some((stmt_ids, tail))
+    });
+    if let Some((stmt_ids, tail)) = root_suffix {
         let tail_ok = match tail {
-            Some(t) => t.ix() < n_exprs && expr_concrete[t.ix()] != 0,
+            Some(t) => expr_concrete.get(t.ix()) == Some(&1),
             None => true,
         };
         if tail_ok {
             // Walk backward from the end of `stmt_ids` to find the earliest concrete statement.
             let mut split = stmt_ids.len();
-            while split > 0 {
-                let s = stmt_ids[split - 1];
+            for &s in stmt_ids.iter().rev() {
                 if !stmt_is_concrete(body, checked, s, &expr_concrete, &pat_concrete, alloc) {
                     break;
                 }
@@ -554,8 +541,11 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             // Try `split`, advancing forward if live-in or drop-order rules reject an earlier split.
             for split in (split..=stmt_ids.len()).take(MAX_REGION_PROBES) {
                 // Must have at least one statement or a non-empty tail, and enough concrete work.
-                let mut suffix_exprs = tail.map_or(0, |t| expr_size[t.ix()]);
-                for &sid in &stmt_ids[split..] {
+                let (Some(prefix), Some(suffix)) = (stmt_ids.get(..split), stmt_ids.get(split..)) else {
+                    return Ok(MonoOutlinePlan::empty_in(alloc));
+                };
+                let mut suffix_exprs = tail.and_then(|t| expr_size.get(t.ix()).copied()).unwrap_or(0);
+                for &sid in suffix {
                     suffix_exprs =
                         suffix_exprs.saturating_add(stmt_expr_size(body, sid, &expr_size));
                 }
@@ -564,15 +554,12 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 }
 
                 // Ensure any `break`/`continue` in the suffix targets a loop/block INSIDE the suffix.
-                let mut suffix_set: Vec<u8, A> = Vec::new_in(alloc);
-                suffix_set.resize(n_exprs, 0);
-                let mut suffix_declared: Vec<u8, A> = Vec::new_in(alloc);
-                suffix_declared.resize(n_pats, 0);
-                let mut suffix_used: Vec<u8, A> = Vec::new_in(alloc);
-                suffix_used.resize(n_pats, 0);
+                let mut suffix_set = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_exprs), arena) };
+                let mut suffix_declared = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
+                let mut suffix_used = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
                 mark_suffix_sets(
                     body,
-                    &stmt_ids[split..],
+                    suffix,
                     tail,
                     &mut suffix_set,
                     &mut suffix_declared,
@@ -580,22 +567,24 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                     alloc,
                 );
 
-                if targets_contained(body, &suffix_set)
-                    && let Some(live_ins) = collect_root_suffix_live_ins(
-                        body,
-                        checked,
-                        &stmt_ids[..split],
-                        &suffix_declared,
-                        &suffix_used,
-                        &pat_simple_bind,
-                        &pat_copy,
-                        &pat_borrowed,
-                        &pat_mutated,
-                        opts.max_live_ins,
-                        alloc,
-                    )
-                {
-                    let region_index = plan.regions.len() as u32;
+                if !targets_contained(body, &suffix_set) {
+                    continue;
+                }
+                if let Some(live_ins) = collect_root_suffix_live_ins(
+                    body,
+                    checked,
+                    prefix,
+                    &suffix_set,
+                    &suffix_declared,
+                    &suffix_used,
+                    &pat_simple_bind,
+                    &pat_copy,
+                    &pat_borrowed,
+                    &pat_mutated,
+                    opts.max_live_ins,
+                    alloc,
+                ) {
+                    let region_index = plan.stats.outlined_regions;
                     let Some(key) = hash_ast_region_key(
                         owner,
                         region_index,
@@ -603,21 +592,19 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                         body,
                         checked,
                         sig,
-                        &live_ins,
+                        &live_ins.0,
                         sig.output,
                         true,
                         alloc,
-                    ) else {
+                    )? else {
                         continue;
                     };
-                    for i in 0..n_exprs {
-                        if suffix_set[i] != 0 {
-                            covered[i] = 1;
-                        }
+                    for (flag, &included) in covered.iter_mut().zip(suffix_set.iter()) {
+                        *flag |= included;
                     }
                     plan.stats.outlined_regions += 1;
                     plan.stats.total_exprs_outlined += suffix_exprs;
-                    plan.regions.push(MonoRegion {
+                    with alloc = arena { plan.regions.0.push(MonoRegion {
                         index: region_index,
                         key,
                         kind: MonoRegionKind::BlockSuffix { block: body.root, split_stmt: split },
@@ -626,7 +613,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                         ret_from_sig: true,
                         expr_count: suffix_exprs,
                         is_cold_suffix: false,
-                    });
+                    }); }
                     break;
                 }
             }
@@ -639,14 +626,15 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     let mut probes = 0;
     for &e in postorder.iter().rev() {
         let ix = e.ix();
-        if covered[ix] != 0 || expr_concrete[ix] == 0 || e == body.root {
+        if covered.get(ix) != Some(&0) || expr_concrete.get(ix) != Some(&1) || e == body.root {
             continue;
         }
-        if expr_size[ix] < opts.min_cold_stmts {
+        let Some(&expr_count) = expr_size.get(ix) else { return Ok(MonoOutlinePlan::empty_in(alloc)) };
+        if expr_count < opts.min_cold_stmts {
             continue;
         }
         // Must have concrete diverging type `!` (`PNode::Never`) and no outer `return`.
-        if expr_has_return[ix] != 0 {
+        if expr_has_return.get(ix) != Some(&0) {
             continue;
         }
         let Some(&ety) = checked.expr_ty.get(ix) else {
@@ -661,12 +649,9 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         probes += 1;
         // No outer adjustments on `e` (e.g., if `e` has `NeverToAny`, we outline `e` itself and
         // lowering preserves the `NeverToAny` adjustment).
-        let mut sub_set: Vec<u8, A> = Vec::new_in(alloc);
-        sub_set.resize(n_exprs, 0);
-        let mut sub_declared: Vec<u8, A> = Vec::new_in(alloc);
-        sub_declared.resize(n_pats, 0);
-        let mut sub_used: Vec<u8, A> = Vec::new_in(alloc);
-        sub_used.resize(n_pats, 0);
+        let mut sub_set = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_exprs), arena) };
+        let mut sub_declared = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
+        let mut sub_used = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, n_pats), arena) };
         mark_expr_sets(body, e, &mut sub_set, &mut sub_declared, &mut sub_used, alloc);
 
         if !targets_contained(body, &sub_set) {
@@ -674,22 +659,25 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         }
 
         // Collect outer `Copy` concrete live-ins (never borrowed outside, never mutated).
-        let mut live_ins: Vec<LiveIn, A> = Vec::new_in(alloc);
+        let mut live_ins = guard(CapVec::new(), arena);
         let mut ok = true;
-        for p in 0..n_pats {
-            if sub_used[p] == 0 || sub_declared[p] != 0 {
+        for (p, &used) in sub_used.iter().enumerate() {
+            if used == 0 || sub_declared.get(p) == Some(&1) {
                 continue;
             }
-            if pat_simple_bind[p] == 0
-                || pat_copy[p] == 0
-                || pat_borrowed[p] != 0
-                || pat_mutated[p] != 0
+            if pat_simple_bind.get(p) != Some(&1)
+                || pat_copy.get(p) != Some(&1)
+                || pat_borrowed.get(p) != Some(&0)
+                || pat_mutated.get(p) != Some(&0)
             {
                 ok = false;
                 break;
             }
-            live_ins.push(LiveIn { pat: PatId(p as u32), ty: checked.local_ty[p], is_copy: true });
-            if live_ins.len() as u32 > opts.max_live_ins {
+            let (Ok(id), Some(&ty)) = (u32::try_from(p), checked.local_ty.get(p)) else {
+                return Ok(MonoOutlinePlan::empty_in(alloc));
+            };
+            with alloc = arena { live_ins.0.push(LiveIn { pat: PatId(id), ty, is_copy: true }); }
+            if !matches!(u32::try_from(live_ins.0.len()), Ok(len) if len <= opts.max_live_ins) {
                 ok = false;
                 break;
             }
@@ -698,7 +686,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             continue;
         }
 
-        let region_index = plan.regions.len() as u32;
+        let region_index = plan.stats.outlined_regions;
         let Some(key) = hash_ast_region_key(
             owner,
             region_index,
@@ -706,41 +694,32 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             body,
             checked,
             sig,
-            &live_ins,
+            &live_ins.0,
             ety,
             false,
             alloc,
-        ) else {
+        )? else {
             continue;
         };
-        for i in 0..n_exprs {
-            if sub_set[i] != 0 {
-                covered[i] = 1;
-            }
+        for (flag, &included) in covered.iter_mut().zip(sub_set.iter()) {
+            *flag |= included;
         }
         plan.stats.outlined_regions += 1;
         plan.stats.cold_regions += 1;
-        plan.stats.total_exprs_outlined += expr_size[ix];
-        plan.regions.push(MonoRegion {
+        plan.stats.total_exprs_outlined = plan.stats.total_exprs_outlined.saturating_add(expr_count);
+        with alloc = arena { plan.regions.0.push(MonoRegion {
             index: region_index,
             key,
             kind: MonoRegionKind::ColdExpr { expr: e },
             live_ins,
             ret_ty: ety,
             ret_from_sig: false,
-            expr_count: expr_size[ix],
+            expr_count,
             is_cold_suffix: true,
-        });
+        }); }
     }
 
-    plan
-}
-
-// Keep the planner's binary-search selection for repeated expression rows.
-// AIR lowering takes the first row instead.
-fn expr_def(checked: &Checked<'_>, e: ExprId) -> Option<Def> {
-    let col = checked.expr_defs.column::<0>();
-    col.binary_search(&e).ok().map(|at| checked.expr_defs.column::<1>()[at])
+    Ok(plan)
 }
 
 /// Visit the expressions whose temporaries belong to the enclosing let scope.
@@ -758,9 +737,7 @@ pub(crate) fn visit_extended_temps(
                 // A `super let` inside an extending block extends its lifetime to the enclosing
                 // `let` scope (RFC 3707, e.g. `core::pin::pin!`). Visit the block itself when it
                 // holds a `super let` so both `body_lower` and `mono_outline` preserve its scope.
-                let has_super_let = body
-                    .stmt_lists
-                    .get(stmts.range())?
+                let has_super_let = crate::checked_lookup::list(body.stmt_lists, stmts)?
                     .iter()
                     .any(|stmt| body.super_lets.binary_search(stmt).is_ok());
                 if has_super_let && visit(expr) {
@@ -787,7 +764,7 @@ pub(crate) fn visit_extended_temps(
                 expr = otherwise;
             }
             Expr::Match { arms, .. } => {
-                for arm in body.arms.get(arms.range())? {
+                for arm in crate::checked_lookup::list(body.arms, arms)? {
                     if visit_extended_temps(body, checked, arm.body, visit)? {
                         return Some(true);
                     }
@@ -801,7 +778,7 @@ pub(crate) fn visit_extended_temps(
                 return Some(false);
             }
             Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
-                for field in body.field_inits.get(fields.range())? {
+                for field in crate::checked_lookup::list(body.field_inits, fields)? {
                     if visit_extended_temps(body, checked, field.expr, visit)? {
                         return Some(true);
                     }
@@ -844,7 +821,7 @@ pub(crate) fn visit_extended_temps(
             | Expr::Asm { .. } => return Some(false),
         }
     };
-    for &elem in body.expr_lists.get(elems.range())? {
+    for &elem in crate::checked_lookup::list(body.expr_lists, elems)? {
         if visit_extended_temps(body, checked, elem, visit)? {
             return Some(true);
         }
@@ -868,7 +845,16 @@ pub(crate) fn visit_extended_place(
             | Expr::Field { base: inner, .. }
             | Expr::TupleField { base: inner, .. }
             | Expr::Index { base: inner, .. } => inner,
-            _ => return Some(false),
+            Expr::Unary { op: blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not, .. } | Expr::Missing
+            | Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Block { .. } | Expr::If { .. }
+            | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+            | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+            | Expr::MethodCall { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+            | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+            | Expr::Struct { .. } | Expr::Record { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. }
+            | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. } | Expr::Underscore
+            | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
+            | Expr::Asm { .. } => return Some(false),
         };
     }
     None
@@ -878,8 +864,9 @@ fn is_break_target(body: &BodyView<'_>, block: ExprId) -> bool {
     body.exprs.iter().any(|&ex| matches!(ex, Expr::Break { target, .. } if target == block))
 }
 
-fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut Vec<ExprId, A>) {
-    match body.exprs[e.ix()] {
+fn collect_expr_children(body: &BodyView<'_>, expr: Expr, out: &mut CapVec<ExprId>)
+using alloc: Alloc<'_> {
+    match expr {
         Expr::Missing
         | Expr::Lit(_)
         | Expr::Local(_)
@@ -921,7 +908,7 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
             }
         }
         Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
-            if let Some(list) = body.stmt_lists.get(stmts.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.stmt_lists, stmts) {
                 for &sid in list {
                     if let Some(&st) = body.stmts.get(sid.ix()) {
                         match st {
@@ -945,7 +932,7 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
         }
         Expr::Match { scrutinee, arms } => {
             out.push(scrutinee);
-            if let Some(list) = body.arms.get(arms.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.arms, arms) {
                 for arm in list {
                     if let Some(g) = arm.guard {
                         out.push(g);
@@ -956,18 +943,18 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
         }
         Expr::Call { callee, args } => {
             out.push(callee);
-            if let Some(list) = body.expr_lists.get(args.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.expr_lists, args) {
                 out.extend_from_slice(list);
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
             out.push(receiver);
-            if let Some(list) = body.expr_lists.get(args.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.expr_lists, args) {
                 out.extend_from_slice(list);
             }
         }
         Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
-            if let Some(list) = body.expr_lists.get(elems.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.expr_lists, elems) {
                 out.extend_from_slice(list);
             }
         }
@@ -978,7 +965,7 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
             }
         }
         Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
-            if let Some(list) = body.field_inits.get(fields.range()) {
+            if let Some(list) = crate::checked_lookup::list(body.field_inits, fields) {
                 for f in list {
                     out.push(f.expr);
                 }
@@ -1011,7 +998,7 @@ fn record_pat_effects(
     } else {
         None
     };
-    roots[e.ix()] = Some(root);
+    *roots.get_mut(e.ix())? = Some(root);
     let mark = |place: ExprId, set: &mut [u8]| {
         if let Some(p) = roots.get(place.ix()).copied().flatten()? {
             *set.get_mut(p.ix())? = 1;
@@ -1048,7 +1035,15 @@ fn record_pat_effects(
         Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } => {
             mark(lhs, pat_mutated)?;
         }
-        _ => {}
+        Expr::Missing | Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Paren(_)
+        | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+        | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+        | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
+        | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Cast { .. }
+        | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. }
+        | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. }
+        | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. } | Expr::Underscore
+        | Expr::OffsetOf { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
     }
     Some(())
 }
@@ -1077,7 +1072,59 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
         | Expr::FormatArgs { .. }
         | Expr::Become { .. }
         | Expr::Missing => return false,
-        _ => {}
+        Expr::Local(p) => {
+            if pat_concrete.get(p.ix()) != Some(&1) {
+                return false;
+            }
+        }
+        Expr::Cast { ty, .. } | Expr::OffsetOf { ty, .. } => {
+            if !is_concrete(body.types, ty, owner, alloc) {
+                return false;
+            }
+        }
+        Expr::Repeat { len, .. } => {
+            if !is_concrete(body.types, len, owner, alloc) {
+                return false;
+            }
+        }
+        Expr::Let { pat, .. } => {
+            if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
+                return false;
+            }
+        }
+        Expr::Match { arms, .. } => {
+            let Some(list) = crate::checked_lookup::list(body.arms, arms) else {
+                return false;
+            };
+            for arm in list {
+                if !pat_tree_concrete(body, checked, arm.pat, pat_concrete, alloc) {
+                    return false;
+                }
+            }
+        }
+        Expr::Block { stmts, .. } => {
+            let Some(list) = crate::checked_lookup::list(body.stmt_lists, stmts) else {
+                return false;
+            };
+            for &sid in list {
+                match body.stmts.get(sid.ix()) {
+                    Some(&Stmt::Let { pat, .. }) => {
+                        if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
+                            return false;
+                        }
+                    }
+                    Some(Stmt::Expr { .. }) => {}
+                    Some(Stmt::Item) | None => return false,
+                }
+            }
+        }
+        Expr::Lit(_) | Expr::Path(_) | Expr::Paren(_) | Expr::If { .. }
+        | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+        | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+        | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+        | Expr::Ref { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Struct { .. }
+        | Expr::Record { .. } | Expr::Index { .. } | Expr::Underscore | Expr::RawRef { .. }
+        | Expr::OutRef { .. } => {}
     }
 
     // 2. Promoted borrows and `using` calls depend on owner's tables / outer capability bindings.
@@ -1102,11 +1149,11 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
     let callee_exprs = checked.callees.column::<0>();
     let at = callee_exprs.partition_point(|&x| x < e);
     if callee_exprs.get(at) == Some(&e) {
-        let item = checked.callees.column::<1>()[at];
+        let Some(&item) = checked.callees.column::<1>().get(at) else { return false };
         if reflection_items.binary_search(&item).is_ok() {
             return false;
         }
-        let args = checked.callees.column::<2>()[at];
+        let Some(&args) = checked.callees.column::<2>().get(at) else { return false };
         if !list_concrete(tys, args, owner, alloc) {
             return false;
         }
@@ -1117,61 +1164,12 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
         match def {
             Def::TyParam(_) | Def::SelfTy => return false,
             Def::Fn(k) if reflection_items.binary_search(&k).is_ok() => return false,
-            _ => {}
+            Def::Fn(_) | Def::Const(_) | Def::Static(..) | Def::Ctor { .. } | Def::Adt(_)
+            | Def::Trait(_) | Def::Prim(_) | Def::Alias(_) => {}
         }
     }
     if checked.const_args_of(e).is_some() {
         return false;
-    }
-
-    // 6. Expression-kind-specific checks.
-    match expr {
-        Expr::Local(p) => {
-            if p.ix() >= pat_concrete.len() || pat_concrete[p.ix()] == 0 {
-                return false;
-            }
-        }
-        Expr::Cast { ty, .. } | Expr::OffsetOf { ty, .. } => {
-            if !is_concrete(body.types, ty, owner, alloc) {
-                return false;
-            }
-        }
-        Expr::Repeat { len, .. } => {
-            if !is_concrete(body.types, len, owner, alloc) {
-                return false;
-            }
-        }
-        Expr::Let { pat, .. } => {
-            if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
-                return false;
-            }
-        }
-        Expr::Match { arms, .. } => {
-            let Some(list) = body.arms.get(arms.range()) else {
-                return false;
-            };
-            for arm in list {
-                if !pat_tree_concrete(body, checked, arm.pat, pat_concrete, alloc) {
-                    return false;
-                }
-            }
-        }
-        Expr::Block { stmts, .. } => {
-            let Some(list) = body.stmt_lists.get(stmts.range()) else {
-                return false;
-            };
-            for &sid in list {
-                if let Some(&Stmt::Let { pat, .. }) = body.stmts.get(sid.ix())
-                    && !pat_tree_concrete(body, checked, pat, pat_concrete, alloc)
-                {
-                    return false;
-                }
-                if matches!(body.stmts.get(sid.ix()), Some(Stmt::Item)) {
-                    return false;
-                }
-            }
-        }
-        _ => {}
     }
 
     true
@@ -1204,48 +1202,51 @@ fn pat_tree_concrete<A: Allocator + Copy>(
     pat_concrete: &[u8],
     alloc: A,
 ) -> bool {
-    let mut stack: Vec<PatId, A> = Vec::new_in(alloc);
-    stack.push(root);
+    let erased = Erased::new(alloc);
+    let arena = erased.handle();
+    let mut stack = scratch_vec(CapVec::<PatId>::new(), arena);
+    with alloc = arena { stack.push(root); }
     while let Some(p) = stack.pop() {
         let ix = p.ix();
-        if ix >= body.pats.len() || pat_concrete[ix] == 0 {
+        if pat_concrete.get(ix) != Some(&1) {
             return false;
         }
         if checked.pat_const_args_of(p).is_some() {
             return false;
         }
-        match body.pats[ix] {
+        let Some(&pat) = body.pats.get(ix) else { return false };
+        match pat {
             Pat::Missing => return false,
             Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
             Pat::Bind { sub, .. } => {
                 if let Some(s) = sub {
-                    stack.push(s);
+                    with alloc = arena { stack.push(s); }
                 }
             }
-            Pat::Ref { inner, .. } => stack.push(inner),
+            Pat::Ref { inner, .. } => with alloc = arena { stack.push(inner) },
             Pat::Tuple { elems, .. }
             | Pat::TupleStruct { elems, .. }
             | Pat::Or { alts: elems }
             | Pat::Slice { elems, .. } => {
-                let Some(list) = body.pat_lists.get(elems.range()) else {
+                let Some(list) = crate::checked_lookup::list(body.pat_lists, elems) else {
                     return false;
                 };
-                stack.extend_from_slice(list);
+                with alloc = arena { stack.extend_from_slice(list); }
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                let Some(list) = body.field_pats.get(fields.range()) else {
+                let Some(list) = crate::checked_lookup::list(body.field_pats, fields) else {
                     return false;
                 };
                 for fp in list {
-                    stack.push(fp.pat);
+                    with alloc = arena { stack.push(fp.pat); }
                 }
             }
             Pat::Range { lo, hi, .. } => {
                 if let Some(l) = lo {
-                    stack.push(l);
+                    with alloc = arena { stack.push(l); }
                 }
                 if let Some(h) = hi {
-                    stack.push(h);
+                    with alloc = arena { stack.push(h); }
                 }
             }
         }
@@ -1266,22 +1267,13 @@ fn stmt_is_concrete<A: Allocator + Copy>(
     };
     match st {
         Stmt::Item => false,
-        Stmt::Expr { expr, .. } => expr.ix() < expr_concrete.len() && expr_concrete[expr.ix()] != 0,
+        Stmt::Expr { expr, .. } => expr_concrete.get(expr.ix()) == Some(&1),
         Stmt::Let { pat, init, else_, .. } => {
             if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
                 return false;
             }
-            if let Some(i) = init
-                && (i.ix() >= expr_concrete.len() || expr_concrete[i.ix()] == 0)
-            {
-                return false;
-            }
-            if let Some(el) = else_
-                && (el.ix() >= expr_concrete.len() || expr_concrete[el.ix()] == 0)
-            {
-                return false;
-            }
-            true
+            let concrete = |e: ExprId| expr_concrete.get(e.ix()) == Some(&1);
+            init.map_or(true, concrete) && else_.map_or(true, concrete)
         }
     }
 }
@@ -1294,7 +1286,7 @@ fn stmt_expr_size(body: &BodyView<'_>, sid: blaze_typeck::StmtId, expr_size: &[u
             let b = else_.and_then(|e| expr_size.get(e.ix()).copied()).unwrap_or(0);
             1u32.saturating_add(a).saturating_add(b)
         }
-        _ => 0,
+        Some(Stmt::Item) | None => 0,
     }
 }
 
@@ -1304,42 +1296,44 @@ fn mark_pat_declared<A: Allocator + Copy>(
     declared: &mut [u8],
     alloc: A,
 ) {
-    let mut stack: Vec<PatId, A> = Vec::new_in(alloc);
-    stack.push(root);
+    let erased = Erased::new(alloc);
+    let arena = erased.handle();
+    let mut stack = scratch_vec(CapVec::<PatId>::new(), arena);
+    with alloc = arena { stack.push(root); }
     while let Some(p) = stack.pop() {
         let ix = p.ix();
-        if ix >= body.pats.len() {
-            continue;
-        }
-        match body.pats[ix] {
+        let Some(&pat) = body.pats.get(ix) else { continue };
+        match pat {
             Pat::Bind { sub, .. } => {
-                declared[ix] = 1;
+                if let Some(flag) = declared.get_mut(ix) {
+                    *flag = 1;
+                }
                 if let Some(s) = sub {
-                    stack.push(s);
+                    with alloc = arena { stack.push(s); }
                 }
             }
-            Pat::Ref { inner, .. } => stack.push(inner),
+            Pat::Ref { inner, .. } => with alloc = arena { stack.push(inner) },
             Pat::Tuple { elems, .. }
             | Pat::TupleStruct { elems, .. }
             | Pat::Or { alts: elems }
             | Pat::Slice { elems, .. } => {
-                if let Some(list) = body.pat_lists.get(elems.range()) {
-                    stack.extend_from_slice(list);
+                if let Some(list) = crate::checked_lookup::list(body.pat_lists, elems) {
+                    with alloc = arena { stack.extend_from_slice(list); }
                 }
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                if let Some(list) = body.field_pats.get(fields.range()) {
+                if let Some(list) = crate::checked_lookup::list(body.field_pats, fields) {
                     for fp in list {
-                        stack.push(fp.pat);
+                        with alloc = arena { stack.push(fp.pat); }
                     }
                 }
             }
             Pat::Range { lo, hi, .. } => {
                 if let Some(l) = lo {
-                    stack.push(l);
+                    with alloc = arena { stack.push(l); }
                 }
                 if let Some(h) = hi {
-                    stack.push(h);
+                    with alloc = arena { stack.push(h); }
                 }
             }
             Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
@@ -1355,31 +1349,34 @@ fn mark_expr_sets<A: Allocator + Copy>(
     used: &mut [u8],
     alloc: A,
 ) {
-    let mut stack: Vec<ExprId, A> = Vec::new_in(alloc);
-    let mut kids: Vec<ExprId, A> = Vec::new_in(alloc);
-    stack.push(root);
+    let erased = Erased::new(alloc);
+    let arena = erased.handle();
+    let mut stack = scratch_vec(CapVec::<ExprId>::new(), arena);
+    let mut kids = scratch_vec(CapVec::<ExprId>::new(), arena);
+    with alloc = arena { stack.push(root); }
     while let Some(e) = stack.pop() {
         let ix = e.ix();
-        if ix >= body.exprs.len() || expr_set[ix] != 0 {
+        let (Some(&expr), Some(flag)) = (body.exprs.get(ix), expr_set.get_mut(ix)) else { continue };
+        if *flag != 0 {
             continue;
         }
-        expr_set[ix] = 1;
-        match body.exprs[ix] {
+        *flag = 1;
+        match expr {
             Expr::Local(p) => {
-                if p.ix() < used.len() {
-                    used[p.ix()] = 1;
+                if let Some(flag) = used.get_mut(p.ix()) {
+                    *flag = 1;
                 }
             }
             Expr::Let { pat, .. } => mark_pat_declared(body, pat, declared, alloc),
             Expr::Match { arms, .. } => {
-                if let Some(list) = body.arms.get(arms.range()) {
+                if let Some(list) = crate::checked_lookup::list(body.arms, arms) {
                     for arm in list {
                         mark_pat_declared(body, arm.pat, declared, alloc);
                     }
                 }
             }
             Expr::Block { stmts, .. } => {
-                if let Some(list) = body.stmt_lists.get(stmts.range()) {
+                if let Some(list) = crate::checked_lookup::list(body.stmt_lists, stmts) {
                     for &sid in list {
                         if let Some(&Stmt::Let { pat, .. }) = body.stmts.get(sid.ix()) {
                             mark_pat_declared(body, pat, declared, alloc);
@@ -1387,11 +1384,22 @@ fn mark_expr_sets<A: Allocator + Copy>(
                     }
                 }
             }
-            _ => {}
+            Expr::Missing | Expr::Lit(_) | Expr::Path(_) | Expr::Paren(_) | Expr::If { .. }
+            | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+            | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
+            | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. }
+            | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+            | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+            | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(_)
+            | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. } | Expr::Underscore
+            | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
+            | Expr::Asm { .. } => {}
         }
         kids.clear();
-        collect_expr_children(body, e, &mut kids);
-        stack.extend_from_slice(&kids);
+        with alloc = arena {
+            collect_expr_children(body, expr, &mut kids);
+            stack.extend_from_slice(&kids);
+        }
     }
 }
 
@@ -1433,23 +1441,51 @@ fn targets_contained(body: &BodyView<'_>, expr_set: &[u8]) -> bool {
         if in_set == 0 {
             continue;
         }
-        match body.exprs[i] {
+        let Some(&expr) = body.exprs.get(i) else { return false };
+        match expr {
             Expr::Break { target, .. } | Expr::Continue { target } => {
-                if target.ix() >= expr_set.len() || expr_set[target.ix()] == 0 {
+                if expr_set.get(target.ix()) != Some(&1) {
                     return false;
                 }
             }
-            _ => {}
+            Expr::Missing | Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Paren(_)
+            | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+            | Expr::Loop { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+            | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+            | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+            | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+            | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+            | Expr::FormatArgs { .. } | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_)
+            | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+            | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
+        }
+    }
+    true
+}
+
+// Parameters drop in reverse declaration order. The helper returns before
+// the thunk drops any retained parameters, including destructured ones.
+fn parameter_drops_preserved(params: &[PatId], pat_copy: &[u8], in_live: &[u8]) -> bool {
+    let mut moved = false;
+    for &param in params {
+        if pat_copy.get(param.ix()) == Some(&1) {
+            continue;
+        }
+        if in_live.get(param.ix()) == Some(&1) {
+            moved = true;
+        } else if moved {
+            return false;
         }
     }
     true
 }
 
 #[expect(clippy::too_many_arguments, reason = "pure sans-IO live-in & drop-order validator")]
-fn collect_root_suffix_live_ins<A: Allocator + Copy>(
+fn collect_root_suffix_live_ins<'a>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     prefix_stmts: &[blaze_typeck::StmtId],
+    suffix_set: &[u8],
     suffix_declared: &[u8],
     suffix_used: &[u8],
     pat_simple_bind: &[u8],
@@ -1457,47 +1493,45 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
     pat_borrowed: &[u8],
     pat_mutated: &[u8],
     max_live_ins: u32,
-    alloc: A,
-) -> Option<Vec<LiveIn, A>> {
+    alloc: Alloc<'a>,
+) -> Option<Guarded<'a, CapVec<LiveIn>>> {
     // Track declaration order of all outer bindings (params first, then prefix `let` statements).
-    let mut decl_order: Vec<PatId, A> = Vec::new_in(alloc);
-    let mut prefix_stmt_of: Vec<Option<usize>, A> = Vec::new_in(alloc);
-    prefix_stmt_of.resize(body.pats.len(), None);
+    let arena = alloc;
+    let mut decl_order = scratch_vec(CapVec::<PatId>::new(), arena);
+    let mut prefix_stmt_of = with alloc = arena { scratch_vec(CapVec::from_elem(None, body.pats.len()), arena) };
 
     for &p in body.params {
-        if let Pat::Bind { sub: None, .. } = body.pats.get(p.ix()).copied().unwrap_or(Pat::Missing)
-        {
-            decl_order.push(p);
+        if matches!(body.pats.get(p.ix())?, Pat::Bind { sub: None, .. }) {
+            with alloc = arena { decl_order.push(p); }
         }
     }
     for (s_idx, &sid) in prefix_stmts.iter().enumerate() {
-        if let Some(&Stmt::Let { pat, .. }) = body.stmts.get(sid.ix())
-            && let Pat::Bind { sub: None, .. } =
-                body.pats.get(pat.ix()).copied().unwrap_or(Pat::Missing)
-        {
-            decl_order.push(pat);
-            prefix_stmt_of[pat.ix()] = Some(s_idx);
+        // A later assignment may initialize this binding inside the suffix.
+        // Never read an uninitialized value to make a helper argument.
+        let Some(&Stmt::Let { pat, init: Some(_), .. }) = body.stmts.get(sid.ix()) else { continue };
+        if matches!(body.pats.get(pat.ix())?, Pat::Bind { sub: None, .. }) {
+            with alloc = arena { decl_order.push(pat); }
+            *prefix_stmt_of.get_mut(pat.ix())? = Some(s_idx);
         }
     }
 
     // Collect live-ins in declaration order.
-    let mut live_ins: Vec<LiveIn, A> = Vec::new_in(alloc);
-    let mut in_live: Vec<u8, A> = Vec::new_in(alloc);
-    in_live.resize(body.pats.len(), 0);
+    let mut live_ins = guard(CapVec::new(), arena);
+    let mut in_live = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, body.pats.len()), arena) };
     let mut earliest_non_copy_prefix_stmt: Option<usize> = None;
 
     for &p in decl_order.iter() {
         let ix = p.ix();
-        if suffix_used[ix] == 0 || suffix_declared[ix] != 0 {
+        if *suffix_used.get(ix)? == 0 || *suffix_declared.get(ix)? != 0 {
             continue;
         }
-        if pat_simple_bind[ix] == 0 || pat_borrowed[ix] != 0 {
+        if *pat_simple_bind.get(ix)? == 0 || *pat_borrowed.get(ix)? != 0 {
             return None;
         }
-        let is_copy = pat_copy[ix] != 0;
+        let is_copy = *pat_copy.get(ix)? != 0;
         // Reject non-Copy bindings that were mutated before or during the suffix if they could have
         // drop-flag ambiguity; simple immutable owned bindings (like `let s = s.into();`) pass!
-        if !is_copy && pat_mutated[ix] != 0 {
+        if !is_copy && *pat_mutated.get(ix)? != 0 {
             return None;
         }
         if !is_copy {
@@ -1505,7 +1539,7 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
             // prefix statements own other locals would drop the param BEFORE prefix locals!
             // Allow non-Copy params ONLY when `prefix_stmts.is_empty()`; allow non-Copy prefix
             // `let` bindings ONLY when no later prefix `let` stays unmoved in the thunk.
-            match prefix_stmt_of[ix] {
+            match *prefix_stmt_of.get(ix)? {
                 None => {
                     if !prefix_stmts.is_empty() {
                         return None;
@@ -1519,35 +1553,45 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
                 }
             }
         }
-        live_ins.push(LiveIn { pat: p, ty: checked.local_ty[ix], is_copy });
-        in_live[ix] = 1;
-        if live_ins.len() as u32 > max_live_ins {
+        with alloc = arena { live_ins.0.push(LiveIn { pat: p, ty: *checked.local_ty.get(ix)?, is_copy }); }
+        *in_live.get_mut(ix)? = 1;
+        if !matches!(u32::try_from(live_ins.0.len()), Ok(len) if len <= max_live_ins) {
             return None;
         }
     }
 
     // Verify no outer binding referenced in the suffix was missed (e.g. complex destructured param).
     for (ix, &used) in suffix_used.iter().enumerate() {
-        if used != 0 && suffix_declared[ix] == 0 && in_live[ix] == 0 {
+        if used != 0 && *suffix_declared.get(ix)? == 0 && *in_live.get(ix)? == 0 {
             return None;
         }
+    }
+
+    if prefix_stmts.is_empty() && !parameter_drops_preserved(body.params, pat_copy, &in_live) {
+        return None;
     }
 
     // Drop-order guard: if any non-Copy prefix `let` binding at `s_idx` is moved into the helper,
     // no later prefix `let` statement (`> s_idx`) may leave an unmoved non-Copy binding in the
     // thunk (which would otherwise drop AFTER the helper instead of BEFORE `s_idx`).
     if let Some(first_moved) = earliest_non_copy_prefix_stmt {
-        for &sid in &prefix_stmts[first_moved + 1..] {
+        // A prefix use can move just one field. Passing the whole binding
+        // would then read the moved field and recreate its drop flag.
+        for (i, expr) in body.exprs.iter().enumerate() {
+            let Expr::Local(p) = expr else { continue };
+            if *suffix_set.get(i)? == 0 && *in_live.get(p.ix())? != 0 && *pat_copy.get(p.ix())? == 0 {
+                return None;
+            }
+        }
+        for &sid in prefix_stmts.get(first_moved + 1..)? {
             if let Stmt::Let { pat, init, .. } = *body.stmts.get(sid.ix())? {
                 let ix = pat.ix();
-                if ix < pat_copy.len() && pat_copy[ix] == 0 && in_live[ix] == 0 {
+                if *pat_copy.get(ix)? == 0 && *in_live.get(ix)? == 0 {
                     return None;
                 }
-                if let Some(init) = init
-                    && visit_extended_temps(body, checked, init, &mut |_| true)?
-                {
-                    // This initializer's extended temporaries stay in the
-                    // thunk and must drop before the earlier moved binding.
+                let Some(init) = init else { continue };
+                // Extended temporaries stay in the thunk and must drop first.
+                if visit_extended_temps(body, checked, init, &mut |_| true)? {
                     return None;
                 }
             }
@@ -1572,54 +1616,53 @@ fn hash_ast_region_key<A: Allocator + Copy>(
     ret_ty: PTy,
     ret_from_sig: bool,
     alloc: A,
-) -> Option<ItemKey> {
+) -> Result<Option<ItemKey>, BuildError> {
     let erased = blaze_own::Erased::new(alloc);
     let mut lo = StableHasher::new(MONO_OUTLINE_DOMAIN_LO);
     let mut hi = StableHasher::new(MONO_OUTLINE_DOMAIN_HI);
     let tys = checked.types.view();
     for h in [&mut lo, &mut hi] {
-        h.u64(owner.0 as u64);
-        h.u64((owner.0 >> 64) as u64);
+        h.u128(owner.0);
         h.u32(region_index);
         match kind {
             MonoRegionKind::BlockSuffix { block, split_stmt } => {
                 h.tag(1);
                 h.u32(block.0);
-                h.u32(split_stmt as u32);
+                let Ok(split) = u32::try_from(split_stmt) else { return Ok(None) };
+                h.u32(split);
             }
             MonoRegionKind::ColdExpr { expr } => {
                 h.tag(2);
                 h.u32(expr.0);
             }
         }
-        h.u32(live_ins.len() as u32);
+        let Ok(count) = u32::try_from(live_ins.len()) else { return Ok(None) };
+        h.u32(count);
         for li in live_ins {
             h.u32(li.pat.0);
             h.tag(u8::from(li.is_copy));
-            let digest = type_id_hash(li.ty, tys, erased.handle()).ok()?;
-            h.u64(digest as u64);
-            h.u64((digest >> 64) as u64);
+            let digest = type_id_hash(li.ty, tys, erased.handle())?;
+            h.u128(digest);
         }
         let ret_table: PTys<'_> = if ret_from_sig { sig.types } else { tys };
-        let digest = type_id_hash(ret_ty, ret_table, erased.handle()).ok()?;
-        h.u64(digest as u64);
-        h.u64((digest >> 64) as u64);
+        let digest = type_id_hash(ret_ty, ret_table, erased.handle())?;
+        h.u128(digest);
         // Hash structural expression range counts & spans (item-relative, zero host paths).
         match kind {
             MonoRegionKind::BlockSuffix { block, split_stmt } => {
-                if let Some(Expr::Block { stmts, tail, .. }) = body.exprs.get(block.ix()).copied() {
-                    if let Some(list) = body.stmt_lists.get(stmts.range()) {
-                        h.u32((list.len() - split_stmt) as u32);
-                        for &sid in &list[split_stmt..] {
-                            h.u32(sid.0);
-                        }
-                    }
-                    if let Some(t) = tail {
-                        h.u32(t.0);
-                        if let Some(r) = body.expr_ranges.get(t.ix()) {
-                            h.u32(r.start);
-                            h.u32(r.end);
-                        }
+                let Some(&Expr::Block { stmts, tail, .. }) = body.exprs.get(block.ix()) else { return Ok(None) };
+                let Some(suffix) = crate::checked_lookup::list(body.stmt_lists, stmts)
+                    .and_then(|list| list.get(split_stmt..)) else { return Ok(None) };
+                let Ok(count) = u32::try_from(suffix.len()) else { return Ok(None) };
+                h.u32(count);
+                for &sid in suffix {
+                    h.u32(sid.0);
+                }
+                if let Some(t) = tail {
+                    h.u32(t.0);
+                    if let Some(r) = body.expr_ranges.get(t.ix()) {
+                        h.u32(r.start);
+                        h.u32(r.end);
                     }
                 }
             }
@@ -1631,12 +1674,21 @@ fn hash_ast_region_key<A: Allocator + Copy>(
             }
         }
     }
-    Some(ItemKey(u128::from(lo.finish()) | (u128::from(hi.finish()) << 64)))
+    Ok(Some(ItemKey(u128::from(lo.finish()) | (u128::from(hi.finish()) << 64))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_a_parameter_cannot_reverse_two_drops() {
+        let params = [PatId(1), PatId(0)];
+        assert!(!parameter_drops_preserved(&params, &[0, 0], &[0, 1]));
+        assert!(parameter_drops_preserved(&params, &[0, 0], &[1, 0]));
+        assert!(parameter_drops_preserved(&params, &[0, 0], &[1, 1]));
+        assert!(parameter_drops_preserved(&params, &[1, 0], &[0, 1]));
+    }
 
     /// A shared DAG with 41 nodes has more paths than MAX_TYPE_NODES. Only
     /// distinct reachable nodes should consume the budget or scratch storage.
@@ -1644,22 +1696,42 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let mut tys = PortableTys::new_in(heap.alloc());
         for n in 0..unrelated {
-            tys.usize_value(n).expect("unrelated constant");
+            if let Err(err) = tys.usize_value(n) {
+                panic!("unrelated constant: {err:?}");
+            }
         }
         let owner = ItemKey(1);
         let scratch = blaze_own::HeapArena::new();
-        let mut ty = tys.intern(PNode::Bool).expect("bool");
+        let mut ty = match tys.intern(PNode::Bool) {
+            Ok(ty) => ty,
+            Err(err) => panic!("bool: {err:?}"),
+        };
         assert!(is_concrete(tys.view(), ty, owner, scratch.alloc()));
         assert_eq!(scratch.used(), 0);
         for _ in 0..40 {
-            let pair = tys.intern_list(&[ty, ty]).expect("pair");
-            ty = tys.intern(PNode::Tuple(pair)).expect("tuple");
+            let pair = match tys.intern_list(&[ty, ty]) {
+                Ok(pair) => pair,
+                Err(err) => panic!("pair: {err:?}"),
+            };
+            ty = match tys.intern(PNode::Tuple(pair)) {
+                Ok(tuple) => tuple,
+                Err(err) => panic!("tuple: {err:?}"),
+            };
         }
         assert!(is_concrete(tys.view(), ty, owner, scratch.alloc()));
         let bytes = scratch.used();
-        let param = tys.intern(PNode::Param(0)).expect("T");
-        let mixed = tys.intern_list(&[param, ty]).expect("mixed pair");
-        let generic = tys.intern(PNode::Tuple(mixed)).expect("(T, tuple)");
+        let param = match tys.intern(PNode::Param(0)) {
+            Ok(param) => param,
+            Err(err) => panic!("T: {err:?}"),
+        };
+        let mixed = match tys.intern_list(&[param, ty]) {
+            Ok(mixed) => mixed,
+            Err(err) => panic!("mixed pair: {err:?}"),
+        };
+        let generic = match tys.intern(PNode::Tuple(mixed)) {
+            Ok(generic) => generic,
+            Err(err) => panic!("(T, tuple): {err:?}"),
+        };
         assert!(!is_concrete(tys.view(), generic, owner, scratch.alloc()));
         assert!(!is_concrete(tys.view(), PTy(u32::MAX), owner, scratch.alloc()));
         bytes
@@ -1668,5 +1740,29 @@ mod tests {
     #[test]
     fn concreteness_scratch_is_independent_of_the_signature_table() {
         assert_eq!(concrete_scratch(0), concrete_scratch(4096));
+    }
+
+    #[test]
+    fn unresolved_or_owner_dependent_fields_prevent_outlining() -> Result<(), blaze_typeck::CheckError> {
+        let heap = blaze_own::testing::heap();
+        let mut tys = PortableTys::new_in(heap.alloc());
+        let scratch = blaze_own::HeapArena::new();
+        let owner = ItemKey(1);
+        let unrelated = ItemKey(2);
+        let concrete = tys.intern(PNode::Bool)?;
+        let len = tys.intern(PNode::ConstParam(0))?;
+        for node in [
+            PNode::Opaque(unrelated, List::EMPTY),
+            PNode::Closure { owner, ordinal: 0, args: List::EMPTY },
+            PNode::Coroutine { owner, ordinal: 0, args: List::EMPTY },
+            PNode::Param(0),
+            PNode::Array(concrete, len),
+        ] {
+            let field = tys.intern(node)?;
+            let fields = tys.intern_list(&[concrete, field])?;
+            let aggregate = tys.intern(PNode::Tuple(fields))?;
+            assert!(!is_concrete(tys.view(), aggregate, owner, scratch.alloc()));
+        }
+        Ok(())
     }
 }

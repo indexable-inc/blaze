@@ -15,11 +15,14 @@ use blaze_lir::{
     func::{BlockKind, Conv, Func},
 };
 
+use crate::test_support::{must_ok, must_ok_msg};
 use crate::{
     BULK_INLINE_MOST, RelocTo, Routine,
     tests::{emitted, run},
 };
 
+// SAFETY: C memcmp takes two read-only buffers and a size_t and returns int.
+// The offsets below leave at least n bytes in both initialized allocations.
 unsafe extern "C" {
     fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
 }
@@ -39,7 +42,7 @@ fn compare(known: Option<u64>) -> Func<Global> {
     };
     let got = b.memcmp(x, y, len, MemAttrs::aligned(0));
     b.ret(&[got]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 /// Whether the emitted code calls `memcmp`, and the placed code.
@@ -50,8 +53,16 @@ fn placed(func: &Func<Global>) -> (bool, blaze_launch_rt::exec::Executable) {
         &code,
         |_| unreachable!("no literal words"),
         |to| match to {
-            RelocTo::Routine(Routine::Memcmp) => memcmp as usize as u64,
-            other => panic!("an unexpected relocation {other:?}"),
+            RelocTo::Routine(Routine::Memcmp) => crate::tests::addr_u64(memcmp as *const ()),
+            other @ (RelocTo::Static(_)
+                | RelocTo::Vtable(_)
+                | RelocTo::Code(_)
+                | RelocTo::Func(_)
+                | RelocTo::SlotStub(_)
+                | RelocTo::Routine(_)
+                | RelocTo::TlsDesc
+                | RelocTo::TlsGetter
+                | RelocTo::TlsIndex(_)) => panic!("an unexpected relocation {other:?}"),
         },
     );
     (calls, exec)
@@ -69,7 +80,7 @@ fn sign(a: &[u8], b: &[u8]) -> i32 {
 /// Every case for length `n` at start offsets `(oa, ob)`: `(a, b)` with `n` bytes from each
 /// offset compared.
 fn cases(n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let base: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+    let base: Vec<u8> = (0..n).map(|i| (i * 37 + 11).to_le_bytes()[0]).collect();
     let mut out = vec![(base.clone(), base.clone())];
     for at in [0, n / 2, n.saturating_sub(1)] {
         if at >= n {
@@ -99,7 +110,9 @@ fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
             // past `n` would show.
             let mut ba = vec![0u64; n / 8 + 3];
             let mut bb = vec![u64::MAX; n / 8 + 3];
-            // SAFETY: each `u64` buffer viewed as its bytes, alive for the call below.
+            // SAFETY: distinct, exclusively borrowed allocations of initialized u64s
+            // with no padding. Each byte view spans exactly the vector's length in
+            // bytes, has alignment one, and every bit pattern remains a valid u64.
             let (sa, sb) = unsafe {
                 (
                     std::slice::from_raw_parts_mut(ba.as_mut_ptr().cast::<u8>(), ba.len() * 8),
@@ -108,8 +121,8 @@ fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
             };
             sa[oa..oa + n].copy_from_slice(&a);
             sb[ob..ob + n].copy_from_slice(&b);
-            let (pa, pb) = (sa[oa..].as_ptr() as u64, sb[ob..].as_ptr() as u64);
-            let got = run::call(exec, [pa, pb, n as u64, 0]) as u32 as i32;
+            let (pa, pb) = (crate::tests::addr_u64(sa[oa..].as_ptr()), crate::tests::addr_u64(sb[ob..].as_ptr()));
+            let got = blaze_own::low_u32(run::call(exec, [pa, pb, must_ok(u64::try_from(n)), 0])).cast_signed();
             assert_eq!(got.signum(), sign(&a, &b), "n {n} starts ({oa}, {ob}) a {a:x?} b {b:x?}");
         }
     }
@@ -120,9 +133,9 @@ fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
 /// Expected: `test memcmp_tests::memcmp_of_a_constant_length_follows_c ... ok`.
 #[test]
 fn memcmp_of_a_constant_length_follows_c() {
-    let most = BULK_INLINE_MOST as usize;
+    let most = must_ok(usize::try_from(BULK_INLINE_MOST));
     for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, most, most + 1, 300] {
-        let (calls, exec) = placed(&compare(Some(n as u64)));
+        let (calls, exec) = placed(&compare(Some(must_ok(u64::try_from(n)))));
         assert_eq!(calls, n > most, "n {n}: inline up to the bound, a call past it");
         check(&exec, n);
     }

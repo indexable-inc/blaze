@@ -9,26 +9,26 @@
 //! Prop values are strings (`"..."`, `'...'`, or the same inside braces as JSX writes them), numbers (`{12}`), or an
 //! expression (`{blazePath}`), which the words cannot evaluate: [`Tag::prop`] reports it as an error naming the prop.
 //!
-//! What a self-closing tag shows, and whether a mark follows its label, is the vocabulary's too ([`Form`]), installed
-//! from the scene once it loads ([`install`]): `<PR repo="indexable-inc/ix" n={7652}/>` reads `#7652` because
-//! `ui.inline.PR` says `label: "#{n}"`. The vocabulary is a value, [`Forms`], that its owner hands to what reads tags;
-//! [`install`] and the free functions over a process-wide one stay until the typesetter (which has no world) is handed it.
+//! What a self-closing tag shows, and whether a mark follows its label, is the vocabulary's too ([`Form`]), read
+//! from the scene once it loads: `<PR repo="indexable-inc/ix" n={7652}/>` reads `#7652` because
+//! `ui.inline.PR` says `label: "#{n}"`. The vocabulary is a value, [`Forms`], that its owner hands to what reads tags.
 //!
 //! A web address is read the same way backwards: a component whose form has an `href` format (`ui.inline.PR`:
 //! `https://github.com/{repo}/pull/{n}`) is what a link to such an address means, so `<Link href="https://github.com/
 //! indexable-inc/ix/pull/7652">`, `[the fix](https://github.com/indexable-inc/ix/pull/7652)` and the bare address all
-//! become `<PR repo="indexable-inc/ix" n={7652}/>` ([`from_url`]); the agent need not pick the component. A component
+//! become `<PR repo="indexable-inc/ix" n={7652}/>` ([`Forms::from_url`]); the agent need not pick the component. A component
 //! whose form names its `url` prop (`ui.inline.Link`: `href`) is the one links are, and a link that stays one shows its
 //! host after its words ([`Tag::meta`]).
+#![forbid(unsafe_code)]
+
 pub mod files;
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
 
 /// What the vocabulary says of one component's words: `label`, a format over its props ([`format`]) a self-closing tag
 /// shows (empty: its first prop's value, a path cut to its last part), `mark`, whether its label is followed by a mark
 /// its live state picks (a pull request's CI check), `href`, the format of the web address it opens (read backwards by
-/// [`from_url`]), and `url`, the prop that holds a web address when the component is a link (`ui.inline.Link`'s `href`).
+/// [`Forms::from_url`]), and `url`, the prop that holds a web address when the component is a link (`ui.inline.Link`'s `href`).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Form {
     pub label: String,
@@ -41,7 +41,7 @@ pub struct Form {
 
 /// The vocabulary's words by component name: what reads a tag ([`Forms::tag`]), a link ([`Forms::from_url`]) or a name
 /// ([`Forms::known`]) is handed one by its owner, the host that read it from the scene (harness-native-render's
-/// `inline::install`), so nothing here is process state.
+/// `inline::forms`), so nothing here is process state.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Forms {
     by_name: BTreeMap<String, Form>,
@@ -67,98 +67,49 @@ impl Forms {
     }
 }
 
-// The process's vocabulary for the old free functions ([`install`], [`known`], [`tag`], [`from_url`]), each of which
-// calls its [`Forms`] method over it. It goes, with them, when their callers hold the `Forms` the host reads
-// (harness-native-render's inline.rs and markdown.rs, harness-native's chat.rs: the report lists each).
-static FORMS: RwLock<Forms> = RwLock::new(Forms { by_name: BTreeMap::new() });
-
-fn installed() -> std::sync::RwLockReadGuard<'static, Forms> {
-    FORMS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Make `forms` (by component name) the process's vocabulary, replacing what was installed. Old form: hand a
-/// [`Forms::new`] to what reads tags instead.
-pub fn install(forms: BTreeMap<String, Form>) {
-    *FORMS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Forms::new(forms);
-}
-
-/// [`Forms::known`] over the process's vocabulary (old form).
-#[must_use]
-pub fn known(name: &str) -> bool {
-    installed().known(name)
-}
-
 /// The props that make `fmt` (an `href` format, `https://github.com/{repo}/pull/{n}`) read `url`: each `{prop}` takes
 /// the text up to the literal after it (the last one up to the address's end, its query or its fragment), never empty
 /// and at most two path parts (`{repo}` before `/pull/` takes `owner/name`; the last prop one). A longer
 /// address that goes on past the format by a path (`/pull/7652/files`) still reads. None when it does not fit.
 #[must_use]
 pub fn unformat(fmt: &str, url: &str) -> Option<Vec<(String, String)>> {
-    // The format's pieces: literals and prop names, alternating from a literal (maybe empty).
-    let mut lits: Vec<&str> = Vec::new();
-    let mut names: Vec<&str> = Vec::new();
-    let mut rest = fmt;
-    loop {
-        match rest.find('{') {
-            Some(i) => {
-                let close = rest[i..].find('}')? + i;
-                lits.push(&rest[..i]);
-                names.push(&rest[i + 1..close]);
-                rest = &rest[close + 1..];
-            }
-            None => {
-                lits.push(rest);
-                break;
-            }
-        }
-    }
-    if names.is_empty() || fmt.contains("{{") {
+    if fmt.contains("{{") {
         return None;
     }
+    let (prefix, mut rest) = fmt.split_once('{')?;
     let url = url.split(['?', '#']).next().unwrap_or(url);
-    let mut at = url.strip_prefix(lits[0])?;
+    let mut at = url.strip_prefix(prefix)?;
     let mut props = Vec::new();
-    for (k, name) in names.iter().enumerate() {
-        let next = lits[k + 1];
+    loop {
+        let (name, suffix) = rest.split_once('}')?;
+        let following = suffix.split_once('{');
+        let next = following.map_or(suffix, |(literal, _)| literal);
         let value = if next.is_empty() {
             // The last prop: to the end, or to a path that goes on past the format.
             let v = at.split('/').next().unwrap_or(at);
-            at = &at[v.len()..];
+            at = at.strip_prefix(v)?;
             v
         } else {
-            let i = at.find(next)?;
-            let v = &at[..i];
+            let (v, after) = at.split_once(next)?;
             // At most two path parts (`owner/name`), so a longer path is no fit.
             if v.matches('/').count() > 1 {
                 return None;
             }
-            at = &at[i + next.len()..];
+            at = after;
             v
         };
         if value.is_empty() {
             return None;
         }
-        props.push(((*name).to_owned(), value.to_owned()));
+        props.push((name.to_owned(), value.to_owned()));
+        let Some((_, tail)) = following else { break };
+        rest = tail;
     }
     (at.is_empty() || at.starts_with('/')).then_some(props)
 }
 
-/// The component a link to `url` is, by the vocabulary's `href` formats ([`unformat`]), as a tag of its props: its
-/// label `words` when it was written with words of its own (not the address again), else its form's. None when no
-/// component's address fits, or one fits whose label its props cannot fill.
-#[must_use]
-pub fn from_url(url: &str, words: Option<&str>) -> Option<Tag> {
-    installed().from_url(url, words)
-}
-
-/// The tag starting at `chars[at]` ([`Forms::tag`]) over the process's vocabulary (old form).
-#[must_use]
-pub fn tag(chars: &[char], at: usize) -> Option<(Tag, usize)> {
-    installed().tag(chars, at)
-}
-
 impl Forms {
-    /// The component a link to `url` is in this vocabulary: [`from_url`].
+    /// Match a link against the vocabulary's href formats and label it with its own words or the matched form.
     #[must_use]
     pub fn from_url(&self, url: &str, words: Option<&str>) -> Option<Tag> {
         let (name, form, props) = self
@@ -189,19 +140,31 @@ impl Forms {
     }
 }
 
-/// A web address's host, `www.` off (`https://www.example.com/a` gives `example.com`).
+/// Strip user information only from the authority, preserving any @ in the path or query.
+fn display_address(url: &str) -> (&str, &str) {
+    let rest = match url.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => rest,
+        Some(_) | None => url.strip_prefix("//").unwrap_or(url),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let address = match authority.rsplit_once('@') {
+        Some((user, _)) => rest.strip_prefix(user).and_then(|s| s.strip_prefix('@')).unwrap_or(""),
+        None => rest,
+    };
+    let address = address.strip_prefix("www.").unwrap_or(address);
+    (address.split(['/', '?', '#']).next().unwrap_or(address), address)
+}
+
+/// Host and optional port as shown by a table's URL cell.
 #[must_use]
 pub fn host(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let h = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    h.strip_prefix("www.").unwrap_or(h)
+    display_address(url).0
 }
 
 /// A web address as words: without its scheme, `www.` or a trailing `/` (`example.com/doc`).
 #[must_use]
 pub fn bare(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let rest = display_address(url).1;
     rest.strip_suffix('/').unwrap_or(rest)
 }
 
@@ -229,19 +192,21 @@ fn as_link(forms: &Forms, mut tag: Tag, form: &Form, own_words: bool) -> Tag {
 pub fn format(fmt: &str, tag: &Tag) -> Result<String, Refused> {
     let mut out = String::new(); // alloc: the formatted words outlive this call.
     let mut rest = fmt;
+    let unmatched = || Refused::UnmatchedBrace { tag: tag.name.clone(), fmt: fmt.to_owned() };
     while let Some(i) = rest.find(['{', '}']) {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        if tail.starts_with("{{") || tail.starts_with("}}") {
-            out.push_str(&tail[..1]);
-            rest = &tail[2..];
-            continue;
+        out.push_str(rest.get(..i).ok_or_else(unmatched)?);
+        let tail = rest.get(i..).ok_or_else(unmatched)?;
+        if let Some(after) = tail.strip_prefix("{{") {
+            out.push('{');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("}}") {
+            out.push('}');
+            rest = after;
+        } else {
+            let (name, after) = tail.strip_prefix('{').and_then(|s| s.split_once('}')).ok_or_else(unmatched)?;
+            out.push_str(&tag.prop(name)?);
+            rest = after;
         }
-        let Some(end) = tail.find('}').filter(|_| tail.starts_with('{')) else {
-            return Err(Refused::UnmatchedBrace { tag: tag.name.clone(), fmt: fmt.to_owned() });
-        };
-        out.push_str(&tag.prop(&tail[1..end])?);
-        rest = &tail[end + 1..];
     }
     out.push_str(rest);
     Ok(out)
@@ -258,6 +223,8 @@ pub enum Refused {
     Expr { tag: String, prop: String, expr: String },
     /// `<tag> prop` is not a line number (1 or more).
     NotALine { tag: String, prop: String },
+    /// The line number could not be parsed as an unsigned 32-bit integer.
+    ParseLine { tag: String, prop: String, source: core::num::ParseIntError },
     /// `<tag>`'s format `fmt` has an unmatched brace.
     UnmatchedBrace { tag: String, fmt: String },
     /// `loc` is neither a path nor an http(s) link.
@@ -273,6 +240,7 @@ impl core::fmt::Display for Refused {
                 "<{tag}> {prop}={{{expr}}} is an expression the words cannot evaluate: write the value as a string, {prop}=\"...\""
             ),
             Self::NotALine { tag, prop } => write!(f, "<{tag}> {prop} is not a line number (1 or more)"),
+            Self::ParseLine { tag, prop, source } => write!(f, "<{tag}> {prop} is not a line number (1 or more): {source}"),
             Self::UnmatchedBrace { tag, fmt } => write!(f, "<{tag}>'s format {fmt:?} has an unmatched brace"),
             Self::NotATarget { loc } => write!(f, "{loc:?} is not a path or an http(s) link"),
         }
@@ -323,17 +291,20 @@ impl Tag {
 
     /// Prop `name` as a line number, when there is one.
     pub fn line(&self, name: &str) -> Result<Option<u32>, Refused> {
-        match self.props.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
-            None => Ok(None),
-            Some(Prop::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => Ok(Some(*n as u32)),
-            Some(Prop::Text(s)) if s.parse::<u32>().is_ok_and(|n| n >= 1) => Ok(s.parse().ok()),
-            Some(_) => Err(Refused::NotALine { tag: self.name.clone(), prop: name.to_owned() }),
+        let invalid = || Refused::NotALine { tag: self.name.clone(), prop: name.to_owned() };
+        let line = match self.props.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
+            None => return Ok(None),
+            Some(Prop::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => fmt_number(*n).parse::<u32>(),
+            Some(Prop::Text(s)) => s.parse::<u32>(),
+            Some(Prop::Number(_) | Prop::Expr(_)) => return Err(invalid()),
         }
+        .map_err(|source| Refused::ParseLine { tag: self.name.clone(), prop: name.to_owned(), source })?;
+        if line == 0 { Err(invalid()) } else { Ok(Some(line)) }
     }
 }
 
 fn fmt_number(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { n.to_string() }
+    if n == 0.0 { "0".to_owned() } else { n.to_string() }
 }
 
 impl Forms {
@@ -396,12 +367,15 @@ fn read_tag(forms: &Forms, chars: &[char], at: usize) -> Option<(Tag, usize)> {
     // Words up to `</Name>`, on this paragraph, with no other tag inside.
     let close: Vec<char> = format!("</{name}>").chars().collect();
     let start = i;
-    while i < chars.len() {
-        if chars[i] == '\n' || (chars[i] == '<' && !chars[i..].starts_with(&close)) {
+    while let Some(&ch) = chars.get(i) {
+        if ch == '\n' {
             return None;
         }
-        if chars[i..].starts_with(&close) {
-            let label: String = chars[start..i].iter().collect::<String>().trim().to_owned();
+        if ch == '<' {
+            if !chars.get(i..)?.starts_with(&close) {
+                return None;
+            }
+            let label = chars.get(start..i)?.iter().collect::<String>().trim().to_owned();
             if label.is_empty() {
                 return None;
             }
@@ -426,7 +400,7 @@ fn ident(chars: &[char], i: &mut usize) -> Option<String> {
     while chars.get(*i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-') {
         *i += 1;
     }
-    (*i > start).then(|| chars[start..*i].iter().collect())
+    if *i == start { None } else { Some(chars.get(start..*i)?.iter().collect()) }
 }
 
 fn quoted(chars: &[char], i: &mut usize) -> Option<String> {
@@ -434,8 +408,8 @@ fn quoted(chars: &[char], i: &mut usize) -> Option<String> {
     if !matches!(q, '"' | '\'' | '`') {
         return None;
     }
-    let end = (*i + 1..chars.len()).find(|&j| chars[j] == q && chars[j - 1] != '\\')?;
-    let s: String = chars[*i + 1..end].iter().collect();
+    let end = *i + 1 + chars.get(*i..)?.windows(2).position(|pair| matches!(pair, [prev, ch] if *ch == q && *prev != '\\'))?;
+    let s: String = chars.get(*i + 1..end)?.iter().collect();
     *i = end + 1;
     Some(s.replace(&format!("\\{q}"), &q.to_string()))
 }
@@ -443,8 +417,9 @@ fn quoted(chars: &[char], i: &mut usize) -> Option<String> {
 fn value(chars: &[char], i: &mut usize) -> Option<Prop> {
     match chars.get(*i)? {
         '{' => {
-            let end = (*i + 1..chars.len()).find(|&j| chars[j] == '}')?;
-            let inner: String = chars[*i + 1..end].iter().collect::<String>().trim().to_owned();
+            let start = *i + 1;
+            let end = start + chars.get(start..)?.iter().position(|&ch| ch == '}')?;
+            let inner = chars.get(start..end)?.iter().collect::<String>().trim().to_owned();
             *i = end + 1;
             let ic: Vec<char> = inner.chars().collect();
             let mut k = 0;
@@ -459,7 +434,7 @@ fn value(chars: &[char], i: &mut usize) -> Option<Prop> {
             while chars.get(*i).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
                 *i += 1;
             }
-            chars[start..*i].iter().collect::<String>().parse().ok().map(Prop::Number)
+            chars.get(start..*i)?.iter().collect::<String>().parse().ok().map(Prop::Number)
         }
         _ => None,
     }
@@ -508,34 +483,38 @@ mod tests {
 
     /// The grammar: JSX's prop forms, a self-closing tag's label, and the words that must stay words.
     #[test]
-    fn tags_and_words() {
+    fn tags_and_words() -> Result<(), String> {
         let v = Forms::default();
-        let (t, n) = at(&v, r#"<Path loc="/Volumes/Projects/blaze">blaze</Path> repo"#).unwrap();
+        let (t, n) = at(&v, r#"<Path loc="/Volumes/Projects/blaze">blaze</Path> repo"#).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str(), n), ("Path", "blaze", 48));
-        assert_eq!(t.prop("loc").unwrap(), "/Volumes/Projects/blaze");
-        let (t, _) = at(&v, "<Path loc={'~/a/b.rs'} line={12} />").unwrap();
-        assert_eq!((t.label.as_str(), t.line("line").unwrap()), ("b.rs", Some(12)));
-        let (t, _) = at(&v, "<Path loc = {blazePath}>blaze</Path>").unwrap();
-        let e = t.prop("loc").unwrap_err();
+        assert_eq!(t.prop("loc")?, "/Volumes/Projects/blaze");
+        let (t, _) = at(&v, "<Path loc={'~/a/b.rs'} line={12} />").ok_or("expected a tag")?;
+        assert_eq!((t.label.as_str(), t.line("line")?), ("b.rs", Some(12)));
+        let (t, _) = at(&v, "<Path loc='b.rs' line='4294967296' />").ok_or("expected a tag")?;
+        assert!(matches!(t.line("line"), Err(Refused::ParseLine { source, .. }) if source.kind() == &core::num::IntErrorKind::PosOverflow));
+        let (t, _) = at(&v, "<Path loc = {blazePath}>blaze</Path>").ok_or("expected a tag")?;
+        let e = t.prop("loc").err().ok_or("expression was accepted as a literal")?;
         assert!(matches!(&e, Refused::Expr { prop, expr, .. } if prop == "loc" && expr == "blazePath"));
         assert!(e.to_string().contains("loc={blazePath} is an expression"), "the words it shows are the old string's");
         for words in ["<T>", "Vec<T> and more", "<Path loc=\"x\">no close", "<Path loc=\"x\">a\nb</Path>", "< Path />", "<path loc=\"x\"/>"] {
             assert!(at(&v, words).is_none(), "{words:?} is words");
         }
+        Ok(())
     }
 
     /// A form's label over the props, its mark, and a tag its format cannot fill staying words.
     #[test]
-    fn forms() {
+    fn forms() -> Result<(), String> {
         let v = Forms::new(vocabulary());
-        let (t, _) = at(&v, r#"<PR repo="indexable-inc/ix" n={7652}/>"#).unwrap();
+        let (t, _) = at(&v, r#"<PR repo="indexable-inc/ix" n={7652}/>"#).ok_or("expected a tag")?;
         assert_eq!((t.label.as_str(), t.mark), ("#7652", true));
-        assert_eq!(format("https://github.com/{repo}/pull/{n}", &t).unwrap(), "https://github.com/indexable-inc/ix/pull/7652");
-        assert_eq!(format("{{n}}", &t).unwrap(), "{n}");
+        assert_eq!(format("https://github.com/{repo}/pull/{n}", &t)?, "https://github.com/indexable-inc/ix/pull/7652");
+        assert_eq!(format("{{n}}", &t)?, "{n}");
         assert!(matches!(format("{n", &t), Err(Refused::UnmatchedBrace { .. })));
         assert!(at(&v, r#"<PR repo="indexable-inc/ix"/>"#).is_none(), "no n: words");
-        let (t, _) = at(&v, r#"<Path loc="a/b"/>"#).unwrap();
+        let (t, _) = at(&v, r#"<Path loc="a/b"/>"#).ok_or("expected a tag")?;
         assert_eq!((t.label.as_str(), t.mark), ("b", false));
+        Ok(())
     }
 
     /// The scene's words for the tests: a pull request and an issue by their addresses, and a link.
@@ -556,43 +535,54 @@ mod tests {
 
     /// A link to a GitHub pull request or issue is one, its own words kept; other links show their host after them.
     #[test]
-    fn links_become_what_they_point_at() {
+    fn links_become_what_they_point_at() -> Result<(), String> {
         let v = Forms::new(vocabulary());
         let pr = "https://github.com/indexable-inc/blaze/pull/1770";
-        let t = v.from_url(pr, None).unwrap();
+        let t = v.from_url(pr, None).ok_or("expected a recognized URL")?;
         assert_eq!((t.name.as_str(), t.label.as_str(), t.mark), ("PR", "#1770", true));
-        assert_eq!((t.prop("repo").unwrap(), t.prop("n").unwrap()), ("indexable-inc/blaze".to_owned(), "1770".to_owned()));
-        assert_eq!(v.from_url(&format!("{pr}/files?w=1"), Some("the charts")).unwrap().label, "the charts");
-        assert_eq!(v.from_url("https://github.com/a/b/issues/9#top", None).unwrap().name, "Issue");
+        assert_eq!((t.prop("repo")?, t.prop("n")?), ("indexable-inc/blaze".to_owned(), "1770".to_owned()));
+        assert_eq!(v.from_url(&format!("{pr}/files?w=1"), Some("the charts")).ok_or("expected a recognized URL")?.label, "the charts");
+        assert_eq!(v.from_url("https://github.com/a/b/issues/9#top", None).ok_or("expected a recognized URL")?.name, "Issue");
         for no in ["https://github.com/a/b", "https://github.com/a/b/pull/", "https://gitlab.com/a/b/pull/1", "https://github.com/a/b/pulls"] {
             assert!(v.from_url(no, None).is_none(), "{no} is no component");
         }
-        let (t, _) = at(&v, &format!(r#"<Link href="{pr}">charts</Link>"#)).unwrap();
+        let (t, _) = at(&v, &format!(r#"<Link href="{pr}">charts</Link>"#)).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str()), ("PR", "charts"));
-        let (t, _) = at(&v, &format!(r#"<Link href="{pr}"/>"#)).unwrap();
+        let (t, _) = at(&v, &format!(r#"<Link href="{pr}"/>"#)).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str()), ("PR", "#1770"));
-        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/">the design doc</Link>"#).unwrap();
+        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/">the design doc</Link>"#).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str(), t.meta.as_str()), ("Link", "the design doc", "example.com"));
-        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/"/>"#).unwrap();
+        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/"/>"#).ok_or("expected a tag")?;
         assert_eq!((t.label.as_str(), t.meta.as_str()), ("example.com/doc", ""));
+        Ok(())
     }
 
     #[test]
-    fn targets() {
-        assert_eq!(open_target("~/x", None, "/c", "/Users/a").unwrap(), "/Users/a/x");
-        assert_eq!(open_target("src/main.rs", Some(3), "/c/", "/h").unwrap(), "3:/c/src/main.rs");
-        assert_eq!(open_target("https://a.b/c", Some(3), "/c", "/h").unwrap(), "https://a.b/c");
+    fn targets() -> Result<(), String> {
+        assert_eq!(open_target("~/x", None, "/c", "/Users/a")?, "/Users/a/x");
+        assert_eq!(open_target("src/main.rs", Some(3), "/c/", "/h")?, "3:/c/src/main.rs");
+        assert_eq!(open_target("https://a.b/c", Some(3), "/c", "/h")?, "https://a.b/c");
         assert!(open_target("ftp://x", None, "/c", "/h") == Err(Refused::NotATarget { loc: "ftp://x".to_owned() }));
+        Ok(())
     }
 
-    /// The old free functions read the process's vocabulary through the same `Forms` methods (the only test that
-    /// installs it, so no other test races it).
     #[test]
-    fn the_old_forms_read_the_installed_vocabulary() {
-        install(vocabulary());
-        assert!(known("PR") && !known("Nope"));
-        let c: Vec<char> = r#"<PR repo="a/b" n={3}/>"#.chars().collect();
-        assert_eq!(tag(&c, 0).unwrap().0.label, "#3");
-        assert_eq!(from_url("https://github.com/a/b/pull/3", None).unwrap().name, "PR");
+    fn display_omits_userinfo_only_in_the_authority() {
+        let url = "https://user@www.example.com:8080/@doc?q=a@b";
+        assert_eq!(host(url), "example.com:8080");
+        assert_eq!(bare(url), "example.com:8080/@doc?q=a@b");
+        assert_eq!(bare("//user@www.example.com/@doc"), "example.com/@doc");
+        assert_eq!(host("example.com/?next=https://other.com"), "example.com");
+    }
+
+    #[test]
+    fn vocabularies_are_independent() -> Result<(), String> {
+        let v = Forms::new(vocabulary());
+        let empty = Forms::default();
+        let url = "https://github.com/a/b/pull/3";
+        assert!(v.known("PR") && !empty.known("PR"));
+        assert_eq!(v.from_url(url, None).ok_or("expected a recognized URL")?.name, "PR");
+        assert!(empty.from_url(url, None).is_none());
+        Ok(())
     }
 }

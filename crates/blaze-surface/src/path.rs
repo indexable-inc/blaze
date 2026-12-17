@@ -7,14 +7,12 @@ use core::fmt;
 
 use blaze_format::FormatError;
 use blaze_id::{ContentId, CrateItemKey, Portable};
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{BrandedVecIdx, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
-use crate::scratch::ScratchVec;
-
-use crate::column::{NONE, Strings, Text, at_of, at_of_record, check_text, count, text_of, wide};
+use crate::column::{NONE, Strings, Text, at_of_record, check_text, count, text_of, wide};
 use crate::error::BuildError;
-use crate::kind::{Range, byte_enum};
+use crate::kind::{Range, check_byte_enum};
 
 /// How a path begins.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -33,15 +31,100 @@ pub enum PathKind {
     DollarCrate(CrateItemKey),
 }
 
-byte_enum! {
-    /// [`PathKind`]'s byte in a record; `super`'s count and `$crate`'s crate are fields beside it.
-    pub(crate) enum PathTag, refused as "a byte that is no path start" {
-        Plain = 0 => "plain",
-        Crate = 1 => "crate",
-        SelfMod = 2 => "self",
-        Super = 3 => "super",
-        Abs = 4 => "::",
-        DollarCrate = 5 => "$crate",
+/// [`PathKind`]'s byte in a record; `super`'s count and `$crate`'s crate are fields beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum PathTag {
+    Plain = 0,
+    Crate = 1,
+    SelfMod = 2,
+    Super = 3,
+    Abs = 4,
+    DollarCrate = 5,
+}
+
+impl PathTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Plain,
+        Self::Crate,
+        Self::SelfMod,
+        Self::Super,
+        Self::Abs,
+        Self::DollarCrate,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Plain),
+            1 => Some(Self::Crate),
+            2 => Some(Self::SelfMod),
+            3 => Some(Self::Super),
+            4 => Some(Self::Abs),
+            5 => Some(Self::DollarCrate),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Plain => 0,
+            Self::Crate => 1,
+            Self::SelfMod => 2,
+            Self::Super => 3,
+            Self::Abs => 4,
+            Self::DollarCrate => 5,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Crate => "crate",
+            Self::SelfMod => "self",
+            Self::Super => "super",
+            Self::Abs => "::",
+            Self::DollarCrate => "$crate",
+        }
+    }
+}
+
+impl fmt::Display for PathTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for PathTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for PathTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("PathTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Plain"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Crate"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("SelfMod"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("Super"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("Abs"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("DollarCrate"),
+        blaze_format::Part::U64(5),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no path start")
     }
 }
 
@@ -75,6 +158,8 @@ impl PathKind {
 
 /// A path as written: how it begins and its segments. `N` is a segment's name: `&str` read
 /// from a record, an interned symbol or a test's `&'static str` in a working form.
+/// Grow and release `segments` with its original allocator, including when
+/// transferring this path to a builder.
 #[blaze::linear]
 #[derive(PartialEq, Eq, Debug)]
 pub struct Path<N> {
@@ -108,12 +193,75 @@ pub enum Rename<N> {
     Underscore,
 }
 
-byte_enum! {
-    /// [`Rename`]'s byte in a record; the new name is a field beside it.
-    pub(crate) enum RenameTag, refused as "a byte that is no rename" {
-        Same = 0 => "same",
-        To = 1 => "as",
-        Underscore = 2 => "as _",
+/// [`Rename`]'s byte in a record; the new name is a field beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum RenameTag {
+    Same = 0,
+    To = 1,
+    Underscore = 2,
+}
+
+impl RenameTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 3] = [Self::Same, Self::To, Self::Underscore];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Same),
+            1 => Some(Self::To),
+            2 => Some(Self::Underscore),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Same => 0,
+            Self::To => 1,
+            Self::Underscore => 2,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::To => "as",
+            Self::Underscore => "as _",
+        }
+    }
+}
+
+impl fmt::Display for RenameTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for RenameTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for RenameTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("RenameTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Same"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("To"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Underscore"),
+        blaze_format::Part::U64(2),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no rename")
     }
 }
 
@@ -172,12 +320,75 @@ pub enum MacroUse<L> {
     Only(L),
 }
 
-byte_enum! {
-    /// [`MacroUse`]'s byte in a record.
-    pub(crate) enum MacroUseTag, refused as "a byte that is no macro_use form" {
-        None = 0 => "none",
-        All = 1 => "all",
-        Only = 2 => "only",
+/// [`MacroUse`]'s byte in a record.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum MacroUseTag {
+    None = 0,
+    All = 1,
+    Only = 2,
+}
+
+impl MacroUseTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 3] = [Self::None, Self::All, Self::Only];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::None),
+            1 => Some(Self::All),
+            2 => Some(Self::Only),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::All => 1,
+            Self::Only => 2,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::All => "all",
+            Self::Only => "only",
+        }
+    }
+}
+
+impl fmt::Display for MacroUseTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for MacroUseTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for MacroUseTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("MacroUseTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("None"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("All"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Only"),
+        blaze_format::Part::U64(2),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no macro_use form")
     }
 }
 
@@ -277,47 +488,49 @@ blaze_format::record! {
 /// A record's paths while it is written: rows and their segments, in the order pushed. The
 /// writer pushes each path where the record's order reaches it, so the bytes are a function
 /// of the value written.
-pub(crate) struct PathTable<'a> {
-    pub(crate) rows: ScratchVec<'a, PathRow>,
-    pub(crate) segments: ScratchVec<'a, Text>,
+#[blaze::linear]
+pub(crate) struct PathTable<'id> {
+    pub(crate) rows: BrandedVecIdx<'id, PathRow, usize>,
+    pub(crate) segments: BrandedVecIdx<'id, Text, usize>,
 }
 
-impl<'a> PathTable<'a> {
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> PathTable<'a> {
-        PathTable { rows: ScratchVec::new_in(alloc), segments: ScratchVec::new_in(alloc) }
+impl<'id> PathTable<'id> {
+    pub(crate) fn new_in<'cx, 'a>(
+        cx: &'cx BrandedAlloc<'id, Alloc<'a>>,
+    ) -> LinearGuard<Self, impl FnOnce(Self) + 'cx> {
+        let paths = Self { rows: BrandedVecIdx::new(), segments: BrandedVecIdx::new() };
+        LinearGuard::new(paths, move |table| (table.rows, table.segments).drop_with(cx))
     }
 
     /// Pushes `path`, its segments' text into `strings`; its row's index.
     pub(crate) fn push<N: AsRef<str>>(
         &mut self,
+        cx: &BrandedAlloc<'id, Alloc<'_>>,
         path: &Path<N>,
         strings: &mut Strings<'_>,
         table: &'static str,
     ) -> Result<u32, BuildError> {
         let index = count(self.rows.len(), table)?;
         let start = count(self.segments.len(), table)?;
-        with alloc = self.segments.alloc() {
-            for segment in path.segments.iter() {
-                self.segments.push(strings.push(segment.as_ref(), table)?);
-            }
+        for segment in path.segments.iter() {
+            self.segments.push(cx, strings.push(segment.as_ref(), table)?);
         }
         let end = count(self.segments.len(), table)?;
         let (kind, depth, krate) = path.kind.to_record();
-        with alloc = self.rows.alloc() {
-            self.rows.push(PathRow { segments: Range::new(start, end), krate, kind, depth, pad: 0 });
-        }
+        self.rows.push(cx, PathRow { segments: Range::new(start, end), krate, kind, depth, pad: 0 });
         Ok(index)
     }
 
     /// [`PathTable::push`] of an optional path; [`NONE`] for none.
     pub(crate) fn push_opt<N: AsRef<str>>(
         &mut self,
+        cx: &BrandedAlloc<'id, Alloc<'_>>,
         path: Option<&Path<N>>,
         strings: &mut Strings<'_>,
         table: &'static str,
     ) -> Result<u32, BuildError> {
         match path {
-            Some(path) => self.push(path, strings, table),
+            Some(path) => self.push(cx, path, strings, table),
             None => Ok(NONE),
         }
     }

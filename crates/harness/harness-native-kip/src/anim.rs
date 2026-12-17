@@ -121,7 +121,16 @@ pub struct Tuning {
 impl Tuning {
     #[must_use]
     pub fn clip(&self, m: Mood) -> Clip {
-        self.clips[m as usize]
+        let [idle, thinking, working, happy, confused, sleeping, wave] = self.clips;
+        match m {
+            Mood::Idle => idle,
+            Mood::Thinking => thinking,
+            Mood::Working => working,
+            Mood::Happy => happy,
+            Mood::Confused => confused,
+            Mood::Sleeping => sleeping,
+            Mood::Wave => wave,
+        }
     }
 }
 
@@ -178,7 +187,34 @@ fn chance(seed: u64, k: u64) -> f32 {
     let mut z = seed ^ k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+    let [hi, mid, lo, ..] = (z ^ (z >> 31)).to_be_bytes();
+    (f32::from(u16::from_be_bytes([hi, mid])) * 256.0 + f32::from(lo)) / 16_777_216.0
+}
+
+// Durations and phase counts are nonnegative. Round their normal binary64
+// significands to 24 bits, ties to even. Subnormal times are effectively zero.
+fn elapsed(value: f64) -> f32 {
+    if value.is_nan() || value < f64::from(f32::MIN_POSITIVE) {
+        return 0.0;
+    }
+    if value >= f64::from(f32::MAX) {
+        return f32::MAX;
+    }
+    let bits = value.to_bits() - ((1023u64 - 127) << 52);
+    let rounded = (bits + ((1 << 28) - 1) + ((bits >> 29) & 1)) >> 29;
+    f32::from_bits(u32::try_from(rounded).unwrap_or(f32::MAX.to_bits()))
+}
+
+fn x_mut([x, _, _]: &mut [f32; 3]) -> &mut f32 {
+    x
+}
+
+fn y_mut([_, y, _]: &mut [f32; 3]) -> &mut f32 {
+    y
+}
+
+fn z_mut([_, _, z]: &mut [f32; 3]) -> &mut f32 {
+    z
 }
 
 /// The pose of mood `m` at `tau` seconds into it (`breath` the breathing's swing, -1 to 1).
@@ -192,27 +228,27 @@ pub fn clip(m: Mood, tau: f32, breath: f32, k: &Tuning) -> Pose {
         let body = p.joint_mut(Role::Body);
         body.s = [1.0 - 0.5 * b, 1.0 + b, 1.0 - 0.5 * b];
     }
-    p.joint_mut(Role::ArmL).r[2] = -0.6 * b;
-    p.joint_mut(Role::ArmR).r[2] = 0.6 * b;
+    *z_mut(&mut p.joint_mut(Role::ArmL).r) = -0.6 * b;
+    *z_mut(&mut p.joint_mut(Role::ArmR).r) = 0.6 * b;
     match m {
         Mood::Idle => {}
         Mood::Thinking => {
             let body = p.joint_mut(Role::Body);
-            body.r[2] = 0.07 * a * (t * 0.9).sin();
-            body.r[0] = -0.05 * a;
+            *z_mut(&mut body.r) = 0.07 * a * (t * 0.9).sin();
+            *x_mut(&mut body.r) = -0.05 * a;
             // A hand to its chin, the near one.
             let arm = p.joint_mut(Role::ArmR);
-            arm.r[0] = -1.15 * a;
-            arm.r[2] = 0.45 * a + 0.06 * a * (t * 5.0).sin();
+            *x_mut(&mut arm.r) = -1.15 * a;
+            *z_mut(&mut arm.r) = 0.45 * a + 0.06 * a * (t * 5.0).sin();
             p.glow = 0.55 + 0.45 * (t * 3.2).sin();
         }
         Mood::Working => {
             let tap = |phase: f32| (t * 13.0 + phase).sin().max(0.0);
             let body = p.joint_mut(Role::Body);
-            body.r[0] = 0.14 * a;
-            body.t[1] = -0.12 * a * (t * 13.0).sin().abs();
-            p.joint_mut(Role::ArmL).r[0] = -0.95 * a + 0.35 * a * tap(0.0);
-            p.joint_mut(Role::ArmR).r[0] = -0.95 * a + 0.35 * a * tap(PI);
+            *x_mut(&mut body.r) = 0.14 * a;
+            *y_mut(&mut body.t) = -0.12 * a * (t * 13.0).sin().abs();
+            *x_mut(&mut p.joint_mut(Role::ArmL).r) = -0.95 * a + 0.35 * a * tap(0.0);
+            *x_mut(&mut p.joint_mut(Role::ArmR).r) = -0.95 * a + 0.35 * a * tap(PI);
             p.glow = 0.3;
         }
         Mood::Happy => {
@@ -230,38 +266,38 @@ pub fn clip(m: Mood, tau: f32, breath: f32, k: &Tuning) -> Pose {
                 p.squash = 1.0 - 0.2 * (-9.0 * u).exp() * (15.0 * u).cos();
             }
             let up = smooth(t / 0.2) * (1.0 - smooth((t - (c.length - 0.35)) / 0.35));
-            p.joint_mut(Role::ArmL).r[2] = -2.3 * up * a;
-            p.joint_mut(Role::ArmR).r[2] = 2.3 * up * a;
+            *z_mut(&mut p.joint_mut(Role::ArmL).r) = -2.3 * up * a;
+            *z_mut(&mut p.joint_mut(Role::ArmR).r) = 2.3 * up * a;
             p.joint_mut(Role::Mouth).s = [1.0 + 0.6 * up, 1.0 + 0.4 * up, 1.0];
             for e in [Role::EyeL, Role::EyeR] {
-                p.joint_mut(e).s[1] = 1.0 - 0.4 * up;
+                *y_mut(&mut p.joint_mut(e).s) = 1.0 - 0.4 * up;
             }
-            p.joint_mut(Role::Body).r[2] = 0.08 * up * (t * 9.0).sin();
+            *z_mut(&mut p.joint_mut(Role::Body).r) = 0.08 * up * (t * 9.0).sin();
         }
         Mood::Confused => {
             p.yaw = 0.28 * a * (-3.0 * t).exp() * (t * 17.0).sin();
             let body = p.joint_mut(Role::Body);
-            body.r[2] = 0.16 * a + 0.03 * (t * 1.3).sin();
-            body.r[0] = -0.05 * a;
-            p.joint_mut(Role::AntennaL).r[2] = 0.5 * a;
-            p.joint_mut(Role::AntennaR).r[2] = -0.15 * a;
-            p.joint_mut(Role::EyeL).s[1] = 1.0 - 0.3 * a;
-            p.joint_mut(Role::EyeR).s[1] = 1.0 + 0.12 * a;
+            *z_mut(&mut body.r) = 0.16 * a + 0.03 * (t * 1.3).sin();
+            *x_mut(&mut body.r) = -0.05 * a;
+            *z_mut(&mut p.joint_mut(Role::AntennaL).r) = 0.5 * a;
+            *z_mut(&mut p.joint_mut(Role::AntennaR).r) = -0.15 * a;
+            *y_mut(&mut p.joint_mut(Role::EyeL).s) = 1.0 - 0.3 * a;
+            *y_mut(&mut p.joint_mut(Role::EyeR).s) = 1.0 + 0.12 * a;
             let mouth = p.joint_mut(Role::Mouth);
-            mouth.t[0] = 0.5 * a;
-            mouth.s[0] = 1.0 - 0.3 * a;
+            *x_mut(&mut mouth.t) = 0.5 * a;
+            *x_mut(&mut mouth.s) = 1.0 - 0.3 * a;
         }
         Mood::Sleeping => {
             let body = p.joint_mut(Role::Body);
             body.s = [1.0 + 0.03 * a - 0.5 * b, 0.93 + b, 1.0 + 0.03 * a - 0.5 * b];
-            body.r[0] = 0.12 * a;
+            *x_mut(&mut body.r) = 0.12 * a;
             for e in [Role::EyeL, Role::EyeR] {
-                p.joint_mut(e).s[1] = 0.12;
+                *y_mut(&mut p.joint_mut(e).s) = 0.12;
             }
             p.joint_mut(Role::AntennaL).r = [0.3 * a, 0.0, 0.55 * a];
             p.joint_mut(Role::AntennaR).r = [0.3 * a, 0.0, -0.55 * a];
-            p.joint_mut(Role::ArmL).r[2] = -0.12 * a - 0.6 * b;
-            p.joint_mut(Role::ArmR).r[2] = 0.12 * a + 0.6 * b;
+            *z_mut(&mut p.joint_mut(Role::ArmL).r) = -0.12 * a - 0.6 * b;
+            *z_mut(&mut p.joint_mut(Role::ArmR).r) = 0.12 * a + 0.6 * b;
             p.joint_mut(Role::Mouth).s = [0.6, 1.0, 1.0];
         }
         Mood::Wave => {
@@ -269,9 +305,9 @@ pub fn clip(m: Mood, tau: f32, breath: f32, k: &Tuning) -> Pose {
             // The near arm (the view turns its right side to you), out from the shoulder and a little forward so it
             // clears the head.
             let arm = p.joint_mut(Role::ArmR);
-            arm.r[2] = up * a * (2.05 + 0.42 * (t * 12.0).sin());
+            *z_mut(&mut arm.r) = up * a * (2.05 + 0.42 * (t * 12.0).sin());
             arm.t = [0.6 * up * a, 0.4 * up * a, 0.8 * up * a];
-            p.joint_mut(Role::Body).r[2] = -0.07 * up * a;
+            *z_mut(&mut p.joint_mut(Role::Body).r) = -0.07 * up * a;
             p.joint_mut(Role::Mouth).s = [1.0 + 0.45 * up, 1.0 + 0.2 * up, 1.0];
         }
     }
@@ -295,15 +331,15 @@ pub fn walk(phase: f32, stride: f32, lift: f32) -> Pose {
     let (l, lr) = foot(phase);
     let (r, rr) = foot(phase + 0.5);
     p.joint_mut(Role::FootL).t = l;
-    p.joint_mut(Role::FootL).r[0] = lr;
+    *x_mut(&mut p.joint_mut(Role::FootL).r) = lr;
     p.joint_mut(Role::FootR).t = r;
-    p.joint_mut(Role::FootR).r[0] = rr;
+    *x_mut(&mut p.joint_mut(Role::FootR).r) = rr;
     let body = p.joint_mut(Role::Body);
-    body.t[1] = 0.35 * (0.5 - 0.5 * (TAU * 2.0 * phase).cos());
-    body.r[2] = 0.06 * (TAU * phase).sin();
-    body.r[0] = 0.06;
-    p.joint_mut(Role::ArmL).r[0] = 0.55 * (TAU * phase).sin();
-    p.joint_mut(Role::ArmR).r[0] = -0.55 * (TAU * phase).sin();
+    *y_mut(&mut body.t) = 0.35 * (0.5 - 0.5 * (TAU * 2.0 * phase).cos());
+    *z_mut(&mut body.r) = 0.06 * (TAU * phase).sin();
+    *x_mut(&mut body.r) = 0.06;
+    *x_mut(&mut p.joint_mut(Role::ArmL).r) = 0.55 * (TAU * phase).sin();
+    *x_mut(&mut p.joint_mut(Role::ArmR).r) = -0.55 * (TAU * phase).sin();
     p
 }
 
@@ -313,12 +349,15 @@ fn over(p: &mut Pose, walk: &Pose, w: f32) {
         *p.joint_mut(r) = p.joint(r).lerp(walk.joint(r), w);
     }
     for r in [Role::ArmL, Role::ArmR] {
-        p.joint_mut(r).r[0] += walk.joint(r).r[0] * w;
+        let [angle, ..] = walk.joint(r).r;
+        *x_mut(&mut p.joint_mut(r).r) += angle * w;
     }
     let (wb, body) = (*walk.joint(Role::Body), p.joint_mut(Role::Body));
-    body.t[1] += wb.t[1] * w;
-    body.r[0] += wb.r[0] * w;
-    body.r[2] += wb.r[2] * w;
+    let [_, vertical, _] = wb.t;
+    let [pitch, _, roll] = wb.r;
+    *y_mut(&mut body.t) += vertical * w;
+    *x_mut(&mut body.r) += pitch * w;
+    *z_mut(&mut body.r) += roll * w;
 }
 
 /// One character's animation: its moods, its route, its layers and its clock.
@@ -554,7 +593,7 @@ impl Mascot {
 
     /// Its clock jumps `secs` on while it was still and drew nothing; a blink or fidget due in that time comes next.
     pub fn resume(&mut self, secs: f64) {
-        if secs > 0.0 && !self.animating() {
+        if secs.is_finite() && secs > 0.0 && !self.animating() {
             self.t += secs;
             self.blink_next = self.blink_next.max(self.t);
             self.fidget = self.fidget.max(self.t);
@@ -578,7 +617,7 @@ impl Mascot {
             return None;
         }
         let springs = self.antenna.iter().flatten().chain(&self.arm).any(|o| !o.calm(0.0));
-        let look = self.look_v.iter().any(|v| v.abs() > 1e-3) || (self.look[0] - self.look_goal()[0]).abs() > 1e-3 || (self.look[1] - self.look_goal()[1]).abs() > 1e-3;
+        let look = self.look_v.iter().any(|v| v.abs() > 1e-3) || self.look.iter().zip(self.look_goal()).any(|(v, target)| (*v - target).abs() > 1e-3);
         [
             ("breath", self.breathing()),
             ("travel", self.moving()),
@@ -612,13 +651,13 @@ impl Mascot {
         while self.acc >= STEP - 1e-9 {
             self.acc -= STEP;
             self.t += STEP;
-            self.substep(STEP as f32);
+            self.substep(elapsed(STEP));
         }
     }
 
     fn blink_gap(&self) -> f64 {
         let m = &self.tuning.motion;
-        self.t + f64::from(m.blink_min + (m.blink_max - m.blink_min).max(0.0) * chance(self.seed, self.blink_k * 2))
+        self.t + f64::from(m.blink_min + (m.blink_max - m.blink_min).max(0.0) * chance(self.seed, self.blink_k.wrapping_mul(2)))
     }
 
     fn fidget_gap(&self) -> f64 {
@@ -634,7 +673,7 @@ impl Mascot {
     fn blink_closure(&self) -> f32 {
         let len = f64::from(self.tuning.motion.blink_len.max(0.02));
         let one = |start: f64| {
-            let u = ((self.t - start) / len) as f32;
+            let u = elapsed((self.t - start) / len);
             if !(0.0..1.0).contains(&u) {
                 0.0
             } else if u < 0.35 {
@@ -678,17 +717,18 @@ impl Mascot {
         }
         match (self.shown.0, self.target) {
             (Mood::Sleeping, _) => [0.0, 0.6],
-            (_, Some(p)) => {
-                let eye = [self.pos[0], self.pos[1] - 0.7 * self.cells * self.cell];
+            (Mood::Idle | Mood::Thinking | Mood::Working | Mood::Happy | Mood::Confused | Mood::Wave, Some([x, y])) => {
+                let [eye_x, top] = self.pos;
+                let eye_y = top - 0.7 * self.cells * self.cell;
                 let d = 3.0 * self.cells * self.cell;
                 let m = &self.tuning.motion;
-                let yaw = (p[0] - eye[0]).atan2(d) / m.look_yaw.max(1e-3);
-                let pitch = (p[1] - eye[1]).atan2(d) / m.look_pitch.max(1e-3);
+                let yaw = (x - eye_x).atan2(d) / m.look_yaw.max(1e-3);
+                let pitch = (y - eye_y).atan2(d) / m.look_pitch.max(1e-3);
                 [yaw.clamp(-1.0, 1.0), pitch.clamp(-1.0, 1.0)]
             }
             (Mood::Thinking, None) => [-0.4, -0.7],
             (Mood::Working, None) => [0.0, 0.8],
-            _ => self.glance.map_or([0.0; 2], |(g, _)| g),
+            (Mood::Idle | Mood::Happy | Mood::Confused | Mood::Wave, None) => self.glance.map_or([0.0; 2], |(g, _)| g),
         }
     }
 
@@ -698,9 +738,7 @@ impl Mascot {
         if self.base == Mood::Idle && !self.asleep && self.arrived() && self.t - self.poked >= f64::from(m.sleep_after) {
             self.asleep = true;
         }
-        if let Some((s, at)) = self.shot
-            && self.t - at >= f64::from(self.tuning.clip(s).length)
-        {
+        if self.shot.is_some_and(|(s, at)| self.t - at >= f64::from(self.tuning.clip(s).length)) {
             self.shot = None;
         }
         let want = self.mood();
@@ -718,14 +756,14 @@ impl Mascot {
             self.breath_until = self.breath_t0 + cycles * period;
         }
         if self.t >= self.fidget {
-            self.fidget_k += 1;
+            self.fidget_k = self.fidget_k.wrapping_add(1);
             if !self.awake() && self.t >= self.breath_until {
                 self.breath_t0 = self.t;
                 self.breath_until = self.t + period;
             }
             if self.shown.0 == Mood::Idle && self.target.is_none() && chance(self.seed ^ 0x61a7, self.fidget_k) < 0.65 {
-                let k = self.fidget_k;
-                let g = [chance(self.seed, k * 7 + 3) * 1.6 - 0.8, chance(self.seed, k * 7 + 5) * 0.8 - 0.5];
+                let k = self.fidget_k.wrapping_mul(7);
+                let g = [chance(self.seed, k.wrapping_add(3)) * 1.6 - 0.8, chance(self.seed, k.wrapping_add(5)) * 0.8 - 0.5];
                 self.glance = Some((g, self.t));
             }
             self.fidget = self.fidget_gap();
@@ -733,20 +771,20 @@ impl Mascot {
         if self.glance.is_some_and(|(_, at)| self.t - at > 1.4) {
             self.glance = None;
         }
-        let breath = if self.t < self.breath_until { (TAU * ((self.t - self.breath_t0) / period) as f32).sin() } else { 0.0 };
+        let breath = if self.t < self.breath_until { (TAU * elapsed((self.t - self.breath_t0) / period)).sin() } else { 0.0 };
 
         if self.t >= self.blink_next {
             self.blink_at = self.blink_next;
-            self.blink_k += 1;
-            self.blink_double = chance(self.seed, self.blink_k * 2 + 1) < 0.2;
+            self.blink_k = self.blink_k.wrapping_add(1);
+            self.blink_double = chance(self.seed, self.blink_k.wrapping_mul(2).wrapping_add(1)) < 0.2;
             self.blink_next = self.blink_gap() + self.blink_span();
         }
 
         // The mood's pose, crossfaded from where the last change left it.
-        let tau = (self.t - self.shown.1) as f32;
+        let tau = elapsed(self.t - self.shown.1);
         let mut raw = clip(self.shown.0, tau, breath, &self.tuning);
         if let Some((from, at, dur)) = self.fade {
-            let w = if dur <= 0.0 { 1.0 } else { smooth(((self.t - at) as f32) / dur) };
+            let w = if dur <= 0.0 { 1.0 } else { smooth(elapsed(self.t - at) / dur) };
             raw = from.lerp(&raw, w);
             if w >= 1.0 {
                 self.fade = None;
@@ -778,26 +816,29 @@ impl Mascot {
         // Look: the body turns part of the way, the eyes the rest.
         let goal = self.look_goal();
         let w = m.look_omega;
-        for i in 0..2 {
-            self.look_v[i] += (w * w * (goal[i] - self.look[i]) - 2.0 * w * self.look_v[i]) * h;
-            self.look[i] += self.look_v[i] * h;
+        for ((value, speed), target) in self.look.iter_mut().zip(&mut self.look_v).zip(goal) {
+            *speed += (w * w * (target - *value) - 2.0 * w * *speed) * h;
+            *value += *speed * h;
         }
-        p.yaw += self.facing + 0.6 * self.look[0] * m.look_yaw;
-        p.joint_mut(Role::Body).r[0] += 0.5 * self.look[1] * m.look_pitch;
+        let [yaw, pitch] = self.look;
+        p.yaw += self.facing + 0.6 * yaw * m.look_yaw;
+        *x_mut(&mut p.joint_mut(Role::Body).r) += 0.5 * pitch * m.look_pitch;
         for e in [Role::EyeL, Role::EyeR] {
             let j = p.joint_mut(e);
-            j.t[0] += 0.4 * self.look[0];
-            j.t[1] -= 0.35 * self.look[1];
+            *x_mut(&mut j.t) += 0.4 * yaw;
+            *y_mut(&mut j.t) -= 0.35 * pitch;
         }
 
         // Springs: the antennae and arms lag what the body does, in its own frame.
-        let body = p.joint(Role::Body).t;
-        let anchor = [self.pos[0] / self.cell, -self.pos[1] / self.cell + p.lift + body[1]];
-        let accel = match self.anchor {
-            Some((last, v0)) => {
-                let v = [(anchor[0] - last[0]) / h, (anchor[1] - last[1]) / h];
-                self.anchor = Some((anchor, v));
-                [((v[0] - v0[0]) / h).clamp(-400.0, 400.0), ((v[1] - v0[1]) / h).clamp(-400.0, 400.0)]
+        let [_, rise, _] = p.joint(Role::Body).t;
+        let [x, y] = self.pos;
+        let anchor = [x / self.cell, -y / self.cell + p.lift + rise];
+        let [ax, ay] = anchor;
+        let [across, up] = match self.anchor {
+            Some(([last_x, last_y], [vx, vy])) => {
+                let [dx, dy] = [(ax - last_x) / h, (ay - last_y) / h];
+                self.anchor = Some((anchor, [dx, dy]));
+                [((dx - vx) / h).clamp(-400.0, 400.0), ((dy - vy) / h).clamp(-400.0, 400.0)]
             }
             None => {
                 self.anchor = Some((anchor, [0.0; 2]));
@@ -805,7 +846,7 @@ impl Mascot {
             }
         };
         let (s, c) = p.yaw.sin_cos();
-        let (side, ahead, up) = (c * accel[0], s * accel[0], accel[1]);
+        let (side, ahead) = (c * across, s * across);
         let g = m.antenna_gain;
         let ins = [[-g * ahead, g * (side + 0.5 * up)], [-g * ahead, g * (side - 0.5 * up)]];
         for (osc, input) in self.antenna.iter_mut().zip(ins) {
@@ -816,13 +857,14 @@ impl Mascot {
         for o in &mut self.arm {
             o.step(0.0, -m.arm_gain * up, m.arm_hz, m.arm_damping, h);
         }
-        for (r, osc) in [Role::AntennaL, Role::AntennaR].into_iter().zip(&self.antenna) {
+        for (r, [pitch, roll]) in [Role::AntennaL, Role::AntennaR].into_iter().zip(&self.antenna) {
             let j = p.joint_mut(r);
-            j.r[0] += osc[0].x;
-            j.r[2] += osc[1].x;
+            *x_mut(&mut j.r) += pitch.x;
+            *z_mut(&mut j.r) += roll.x;
         }
-        p.joint_mut(Role::ArmL).r[2] -= self.arm[0].x;
-        p.joint_mut(Role::ArmR).r[2] += self.arm[1].x;
+        let [left, right] = self.arm;
+        *z_mut(&mut p.joint_mut(Role::ArmL).r) -= left.x;
+        *z_mut(&mut p.joint_mut(Role::ArmR).r) += right.x;
 
         self.blink_into(&mut p);
         self.out = p;
@@ -831,7 +873,7 @@ impl Mascot {
     fn blink_into(&self, p: &mut Pose) {
         let shut = self.blink_closure();
         for e in [Role::EyeL, Role::EyeR] {
-            p.joint_mut(e).s[1] *= 1.0 - 0.9 * shut;
+            *y_mut(&mut p.joint_mut(e).s) *= 1.0 - 0.9 * shut;
         }
     }
 
@@ -854,19 +896,19 @@ impl Mascot {
         let cell = self.cell;
         let most = 4.0 * m.stride * m.cadence * cell;
         let mut face = 0.0;
-        if self.hop.is_none()
-            && let Some(leg) = self.route.first().copied()
-        {
-            let d = [leg.to[0] - self.pos[0], leg.to[1] - self.pos[1]];
-            let dist = d[0].hypot(d[1]);
+        if let (None, Some(leg)) = (&self.hop, self.route.first().copied()) {
+            let [x, y] = self.pos;
+            let [tx, ty] = leg.to;
+            let [dx, dy] = [tx - x, ty - y];
+            let dist = dx.hypot(dy);
             match leg.gait {
                 Gait::Hop => {
-                    let climb = ((self.pos[1] - leg.to[1]) / cell).max(0.0);
+                    let climb = ((y - ty) / cell).max(0.0);
                     self.hop = Some(Hop { at: self.t, from: self.pos, to: leg.to, air: m.hop_time.max(0.1), height: m.hop_height * self.cells + climb });
                     self.speed = 0.0;
                 }
                 Gait::Walk => {
-                    let a = m.accel * cell;
+                    let a = (m.accel * cell).max(0.0);
                     let want = most.min((2.0 * a * dist).sqrt());
                     self.speed += (want - self.speed).clamp(-a * h, a * h);
                     let go = (self.speed * h).min(dist);
@@ -877,8 +919,8 @@ impl Mascot {
                             self.speed = 0.0;
                         }
                     } else {
-                        self.pos = [self.pos[0] + d[0] / dist * go, self.pos[1] + d[1] / dist * go];
-                        face = d[0] / dist * 1.15;
+                        self.pos = [x + dx / dist * go, y + dy / dist * go];
+                        face = dx / dist * 1.15;
                     }
                     self.phase = (self.phase + go / (4.0 * m.stride * cell).max(1e-3)).rem_euclid(1.0);
                 }
@@ -892,27 +934,29 @@ impl Mascot {
         }
 
         if let Some(hop) = self.hop {
-            let tau = (self.t - hop.at) as f32;
+            let tau = elapsed(self.t - hop.at);
             let crouch = m.anticipation.max(0.0);
-            let d = [hop.to[0] - hop.from[0], hop.to[1] - hop.from[1]];
-            let dist = d[0].hypot(d[1]);
+            let [x, y] = hop.from;
+            let [tx, ty] = hop.to;
+            let [dx, dy] = [tx - x, ty - y];
+            let dist = dx.hypot(dy);
             if dist > 1e-3 {
-                face = d[0] / dist * 0.9;
+                face = dx / dist * 0.9;
             }
             if tau < crouch {
                 let u = smooth(tau / crouch.max(1e-3));
                 p.squash *= 1.0 - 0.2 * u;
-                p.joint_mut(Role::Body).r[0] += 0.12 * u;
-                p.joint_mut(Role::ArmL).r[0] += 0.5 * u;
-                p.joint_mut(Role::ArmR).r[0] += 0.5 * u;
+                *x_mut(&mut p.joint_mut(Role::Body).r) += 0.12 * u;
+                *x_mut(&mut p.joint_mut(Role::ArmL).r) += 0.5 * u;
+                *x_mut(&mut p.joint_mut(Role::ArmR).r) += 0.5 * u;
             } else if tau < crouch + hop.air {
                 let s = (tau - crouch) / hop.air;
-                self.pos = [hop.from[0] + d[0] * s, hop.from[1] + d[1] * s];
+                self.pos = [x + dx * s, y + dy * s];
                 p.lift += 4.0 * hop.height * s * (1.0 - s);
                 p.squash *= 1.0 + 0.16 * (1.0 - 2.0 * s).powi(2) * if s < 0.5 { 1.0 } else { 0.5 };
                 let tuck = (PI * s).sin();
                 for f in [Role::FootL, Role::FootR] {
-                    p.joint_mut(f).t[1] += 0.6 * tuck;
+                    *y_mut(&mut p.joint_mut(f).t) += 0.6 * tuck;
                 }
             } else {
                 self.pos = hop.to;
@@ -922,7 +966,7 @@ impl Mascot {
             }
         }
         if let Some(at) = self.landed {
-            let u = (self.t - at) as f32;
+            let u = elapsed(self.t - at);
             if u < 0.6 {
                 p.squash *= 1.0 - 0.22 * (-9.0 * u).exp() * (15.0 * u).cos();
             } else {
@@ -930,5 +974,18 @@ impl Mascot {
             }
         }
         if !self.route.is_empty() || self.hop.is_some() { face } else { 0.0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn elapsed_rounds_halfway_to_even_and_bounds_the_clock() {
+        let half = f64::from(f32::EPSILON) / 2.0;
+        assert_eq!(super::elapsed(1.0 + half), 1.0);
+        assert_eq!(super::elapsed(1.0 + 3.0 * half), 1.0 + 2.0 * f32::EPSILON);
+        assert_eq!(super::elapsed(super::STEP), 1.0_f32 / 240.0);
+        assert_eq!(super::elapsed(-1.0), 0.0);
+        assert_eq!(super::elapsed(f64::INFINITY), f32::MAX);
     }
 }

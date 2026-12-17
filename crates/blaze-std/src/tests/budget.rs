@@ -13,6 +13,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root, world};
 use crate::{
+    int::Int,
     Cx, Plant,
     fs::{Content, Dir, FsKind, ReadWrite, Unsynced},
     io::Io,
@@ -42,8 +43,8 @@ fn net_plan(tape: &Tape) -> NetPlan {
     let inner = tape.coin("inner limit").then(|| tape.int_in(0..=300u64, "inner"));
     let flows = (0..tape.int_in(1..=24u64, "flows"))
         .map(|_| match tape.coin("send") {
-            true => Flow::Send(tape.int_in(0..=48u64, "send len") as usize),
-            false => Flow::Recv(tape.int_in(1..=48u64, "peer sends") as usize, tape.int_in(1..=48u64, "recv most") as usize),
+            true => Flow::Send(tape.int_in(0..=48usize, "send len")),
+            false => Flow::Recv(tape.int_in(1..=48usize, "peer sends"), tape.int_in(1..=48usize, "recv most")),
         })
         .collect();
     NetPlan { seed, limit, inner, flows }
@@ -61,13 +62,13 @@ fn flows(plan: &NetPlan, io: &Io, cx: &Cx, conn: &Conn, peer: blaze_core::Conn, 
     for (at, &flow) in plan.flows.iter().enumerate() {
         match flow {
             Flow::Send(len) => {
-                let bytes = vec![at as u8; len];
-                let fits = used + len as u64 <= limit;
+                let bytes = vec![at.truncate_to::<u8>(); len];
+                let fits = used + len.widen_to::<u64>() <= limit;
                 let sent = conn.send_all(cx, &bytes);
                 let got = io.with_sim(|sim| sim.peer_received(peer)).ok_or("harness: the world is not simulated")?;
-                delivered += got.len() as u64;
+                delivered += got.len().widen_to::<u64>();
                 match (sent, fits) {
-                    (Ok(()), true) if got == bytes => used += len as u64,
+                    (Ok(()), true) if got == bytes => used += len.widen_to::<u64>(),
                     (Err(error), false) if matches!(error.kind, NetKind::OverLimit(_)) => {
                         if !got.is_empty() {
                             return Err(format!(
@@ -85,14 +86,14 @@ fn flows(plan: &NetPlan, io: &Io, cx: &Cx, conn: &Conn, peer: blaze_core::Conn, 
                 }
             }
             Flow::Recv(sends, most) => {
-                io.with_sim(|sim| sim.peer_send(peer, &vec![at as u8; sends])).ok_or("harness: the world is not simulated")?;
+                io.with_sim(|sim| sim.peer_send(peer, &vec![at.truncate_to::<u8>(); sends])).ok_or("harness: the world is not simulated")?;
                 unread += sends;
                 let left = limit - used;
                 let mut into = cx.bytes();
                 match conn.recv(cx, most, &mut into) {
-                    Ok(read) if left > 0 && read >= 1 && read as u64 <= left && read <= most.min(unread) => {
-                        used += read as u64;
-                        received += read as u64;
+                    Ok(read) if left > 0 && read >= 1 && read.widen_to::<u64>() <= left && read <= most.min(unread) => {
+                        used += read.widen_to::<u64>();
+                        received += read.widen_to::<u64>();
                         unread -= read;
                     }
                     Err(error) if left == 0 && matches!(error.kind, NetKind::OverLimit(_)) => {}
@@ -196,8 +197,8 @@ fn quota_plan(tape: &Tape) -> QuotaPlan {
     let quota = tape.int_in(0..=200u64, "quota");
     let changes = (0..tape.int_in(1..=24u64, "changes"))
         .map(|_| match tape.coin("write") {
-            true => Change::Write(tape.int_in(0..=2u64, "file") as usize, tape.int_in(0..=48u64, "len") as usize),
-            false => Change::Append(tape.int_in(0..=2u64, "file") as usize, tape.int_in(0..=48u64, "len") as usize),
+            true => Change::Write(tape.int_in(0..=2usize, "file"), tape.int_in(0..=48usize, "len")),
+            false => Change::Append(tape.int_in(0..=2usize, "file"), tape.int_in(0..=48usize, "len")),
         })
         .collect();
     QuotaPlan { seed, quota, changes }
@@ -232,11 +233,11 @@ fn quota_run(plan: &QuotaPlan, plant: Plant) -> Result<(), String> {
             Change::Write(file, len) => (file, len, Some(limited.publish_unsynced(&cx, &path(FILES[file]), Content::bytes(&vec![3; len]), Unsynced::No).map(|_| ()))),
             Change::Append(file, len) => (file, len, append(&cx, &limited, FILES[file], len)?),
         };
-        let fits = used + len as u64 <= plan.quota;
+        let fits = used + len.widen_to::<u64>() <= plan.quota;
         match (changed, fits) {
             // An append to a file that is not there writes nothing and takes nothing.
             (None, _) => {}
-            (Some(Ok(())), true) => used += len as u64,
+            (Some(Ok(())), true) => used += len.widen_to::<u64>(),
             (Some(Err(error)), false) if matches!(error.kind, FsKind::OverQuota(_)) => {}
             (Some(changed), _) => {
                 return Err(format!(

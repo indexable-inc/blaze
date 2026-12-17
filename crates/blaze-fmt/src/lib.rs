@@ -4,26 +4,31 @@
 // blaze-toml and blaze-data take the allocator by name: the entries (`cli::main`,
 // `cargo_fmt::main`, `command::main`) are handed one and pass it down.
 #![feature(allocator_api)]
+#![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 #![warn(unreachable_pub)]
 #![recursion_limit = "256"]
-#![allow(clippy::match_like_matches_macro)]
-// rustfmt writes its emitters' output and its messages straight to stdout and stderr.
-#![allow(clippy::print_stdout, clippy::print_stderr)]
-// rustfmt's code is kept as upstream writes it, so that each file reads side by side with its
-// upstream; these are the lints upstream does not follow. std's `HashMap` and `HashSet` stay:
-// rustfmt iterates some, and their order is part of what it prints.
-#![allow(
+#![expect(
     clippy::style,
     clippy::complexity,
-    clippy::disallowed_types,
+    reason = "upstream rustfmt code is kept close to rust-lang/rust"
+)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the formatter CLI prints help and diagnostics directly"
+)]
+#![expect(
+    clippy::rc_buffer,
+    reason = "the source map and token streams share owned buffers without copying their contents"
+)]
+#![expect(
     clippy::str_to_string,
-    clippy::rc_buffer
+    reason = "keep string conversions consistent with upstream rustfmt"
 )]
 
 use core::cell::RefCell;
 use core::cmp::min;
-use std::collections::HashMap;
 use core::fmt;
 use std::io::{self, Write};
 use core::mem;
@@ -37,7 +42,7 @@ use crate::span::symbol;
 
 use crate::comment::LineClasses;
 use crate::emitter::Emitter;
-use crate::formatting::{FormatErrorMap, FormattingError, ReportedErrors, SourceFile};
+use crate::formatting::{FormatErrorMap, FormattingError, ReportedErrors};
 use crate::modules::ModuleResolutionErrors;
 use crate::parse::parser::DirectoryOwnership;
 use crate::shape::Indent;
@@ -52,7 +57,6 @@ pub use crate::format_report_formatter::{FormatReportFormatter, FormatReportForm
 
 pub use crate::rustfmt_diff::{ModifiedChunk, ModifiedLines};
 
-#[macro_use]
 mod utils;
 
 pub mod ast;
@@ -89,6 +93,7 @@ mod parse;
 mod patterns;
 mod range;
 mod release_channel;
+use release_channel::is_nightly_channel;
 mod reorder;
 mod rewrite;
 pub(crate) mod rustfmt_diff;
@@ -109,6 +114,10 @@ pub mod workspace;
 
 /// The rustfmt this crate follows; a rustfmt.toml's `required_version` is checked against it.
 pub(crate) const RUSTFMT_VERSION: &str = "1.11.0";
+
+// Limit speculative reservations in bytes for strings and elements for vectors.
+// Actual output can grow beyond this as it is produced.
+const MAX_INITIAL_CAPACITY: usize = 4096;
 
 /// The various errors that can occur during formatting. Note that not all of
 /// these can currently be propagated to clients.
@@ -166,7 +175,15 @@ impl core::error::Error for ErrorKind {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             ErrorKind::ModuleResolutionError(e) => Some(e),
-            _ => None,
+            ErrorKind::IoError(e) => Some(e),
+            ErrorKind::LineOverflow(..)
+            | ErrorKind::TrailingWhitespace
+            | ErrorKind::DeprecatedAttr
+            | ErrorKind::BadAttr
+            | ErrorKind::ParseError
+            | ErrorKind::VersionMismatch
+            | ErrorKind::LostComment
+            | ErrorKind::InvalidGlobPattern(_) => None,
         }
     }
 }
@@ -236,8 +253,8 @@ impl FormattedSnippet {
         self.non_formatted_ranges
             .iter_mut()
             .for_each(|(low, high)| {
-                *low -= 1;
-                *high -= 1;
+                *low = low.saturating_sub(1);
+                *high = high.saturating_sub(1);
             });
     }
 
@@ -265,7 +282,7 @@ impl blaze_own::LocalShare for FormatReport {}
 impl FormatReport {
     fn new() -> FormatReport {
         FormatReport {
-            internal: Rc::new(RefCell::new((HashMap::new(), ReportedErrors::default()))),
+            internal: Rc::new(RefCell::new((FormatErrorMap::new(), ReportedErrors::default()))),
             non_formatted_ranges: Vec::new(),
         }
     }
@@ -308,7 +325,10 @@ impl FormatReport {
                 ErrorKind::DeprecatedAttr | ErrorKind::BadAttr | ErrorKind::VersionMismatch => {
                     errs.has_check_errors = true;
                 }
-                _ => {}
+                ErrorKind::IoError(_)
+                | ErrorKind::ModuleResolutionError(_)
+                | ErrorKind::ParseError
+                | ErrorKind::InvalidGlobPattern(_) => {}
             }
         }
     }
@@ -321,7 +341,7 @@ impl FormatReport {
         self.internal.borrow_mut().1.has_macro_format_failure = true;
     }
 
-    fn add_parsing_error(&mut self) {
+    fn add_parsing_error(&self) {
         self.internal.borrow_mut().1.has_parsing_errors = true;
     }
 
@@ -356,7 +376,7 @@ impl fmt::Display for FormatReport {
 fn format_snippet(snippet: &str, config: &Config, is_macro_def: bool) -> Option<FormattedSnippet> {
     let mut config = config.clone();
     panic::catch_unwind(|| {
-        let mut out: Vec<u8> = Vec::with_capacity(snippet.len() * 2);
+        let mut out: Vec<u8> = Vec::with_capacity(snippet.len().min(crate::MAX_INITIAL_CAPACITY));
         config.set().emit_mode(config::EmitMode::Stdout);
         config.set().verbose(Verbosity::Quiet);
         config.set().show_parse_errors(false);
@@ -364,26 +384,25 @@ fn format_snippet(snippet: &str, config: &Config, is_macro_def: bool) -> Option<
             config.set().error_on_unformatted(true);
         }
 
-        let (formatting_error, result) = {
+        let report = {
             let input = Input::Text(snippet.into());
             let mut session = Session::for_snippet(config, Some(&mut out));
-            let result = session.format_input_inner(input, is_macro_def);
-            (
-                session.errors.has_macro_format_failure
-                    || session.out.as_ref().unwrap().is_empty() && !snippet.is_empty()
-                    || result.is_err()
-                    || (is_macro_def && session.has_unformatted_code_errors()),
-                result,
-            )
+            let report = session.format_input_inner(input, is_macro_def).ok()?;
+            if session.has_parsing_errors()
+                || session.errors.has_macro_format_failure
+                || (is_macro_def && session.has_unformatted_code_errors())
+            {
+                return None;
+            }
+            report
         };
-        if formatting_error {
-            None
-        } else {
-            String::from_utf8(out).ok().map(|snippet| FormattedSnippet {
-                snippet,
-                non_formatted_ranges: result.unwrap().non_formatted_ranges,
-            })
+        if out.is_empty() && !snippet.is_empty() {
+            return None;
         }
+        Some(FormattedSnippet {
+            snippet: String::from_utf8(out).ok()?,
+            non_formatted_ranges: report.non_formatted_ranges,
+        })
     })
     // Discard panics encountered while formatting the snippet
     // The ? operator is needed to remove the extra Option
@@ -403,7 +422,7 @@ fn format_code_block(
 
     fn enclose_in_main_block(s: &str, config: &Config) -> String {
         let indent = Indent::from_width(config, config.tab_spaces());
-        let mut result = String::with_capacity(s.len() * 2);
+        let mut result = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
         result.push_str(FN_MAIN_PREFIX);
         let mut need_indent = true;
         for (kind, line) in LineClasses::new(s) {
@@ -420,7 +439,7 @@ fn format_code_block(
 
     // Wrap the given code block with `fn main()` if it does not have one.
     let snippet = enclose_in_main_block(code_snippet, config);
-    let mut result = String::with_capacity(snippet.len());
+    let mut result = String::with_capacity(snippet.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut is_first = true;
 
     // While formatting the code, ignore the config's newline style setting and always use "\n"
@@ -437,22 +456,9 @@ fn format_code_block(
 
     // Trim "fn main() {" on the first line and "}" on the last line,
     // then unindent the whole code block.
-    let block_len = formatted
-        .snippet
-        .rfind('}')
-        // trim whitespace when using `fn_single_line=true`
-        // ```
-        //                        | `block_len` starts at the index of `}`
-        // fn main { some_func(); }
-        //                      | remove whitespace to move it to the index of `;`
-        // ```
-        // aka, strip off any whitespace between the end of the code and the `}`
-        .map(|i| {
-            formatted.snippet[..i]
-                .strip_suffix(char::is_whitespace)
-                .map_or(i, str::len)
-        })
-        .unwrap_or_else(|| formatted.snippet.len());
+    let (body, _) = formatted.snippet.rsplit_once('}')?;
+    // Strip the space before the closing brace when using `fn_single_line=true`.
+    let block_len = body.strip_suffix(char::is_whitespace).unwrap_or(body).len();
 
     // It's possible that `block_len < FN_MAIN_PREFIX.len()`. This can happen if the code block was
     // formatted into the empty string, leading to the enclosing `fn main() {\n}` being formatted
@@ -461,32 +467,22 @@ fn format_code_block(
 
     let mut is_indented = true;
     let indent_str = Indent::from_width(config, config.tab_spaces()).to_string(config);
-    for (kind, ref line) in LineClasses::new(&formatted.snippet[block_start..block_len]) {
+    for (kind, ref line) in LineClasses::new(body.get(block_start..block_len)?) {
         if !is_first {
             result.push('\n');
         } else {
             is_first = false;
         }
-        let trimmed_line = if !is_indented {
+        let trimmed_line: &str = if !is_indented {
             line
-        } else if line.len() > config.max_width() {
+        } else if crate::utils::last_line_width(line, config.tab_spaces()) > config.max_width() {
             // If there are lines that are larger than max width, we cannot tell
             // whether we have succeeded but have some comments or strings that
             // are too long, or we have failed to format code block. We will be
             // conservative and just return `None` in this case.
             return None;
         } else if line.len() > indent_str.len() {
-            // Make sure that the line has leading whitespaces.
-            if line.starts_with(indent_str.as_ref()) {
-                let offset = if config.hard_tabs() {
-                    1
-                } else {
-                    config.tab_spaces()
-                };
-                &line[offset..]
-            } else {
-                line
-            }
+            line.strip_prefix(indent_str.as_ref()).unwrap_or(line)
         } else {
             line
         };
@@ -504,8 +500,9 @@ pub struct Session<'b, T: Write> {
     pub config: Config,
     pub out: Option<&'b mut T>,
     pub(crate) errors: ReportedErrors,
-    source_file: SourceFile,
+    minimal_config_target: Option<PathBuf>,
     emitter: Emitter<'b>,
+    header_error: Option<io::Error>,
 }
 
 impl<'b, T: Write + 'b> Session<'b, T> {
@@ -527,26 +524,49 @@ impl<'b, T: Write + 'b> Session<'b, T> {
         mut out: Option<&'b mut T>,
         emitter: Emitter<'b>,
     ) -> Session<'b, T> {
-        if let Some(ref mut out) = out {
-            let _ = emitter.emit_header(out);
+        // Keep the public constructor infallible. Every format reports a failed
+        // header before any body, and finish returns the original error.
+        let header_error = out.as_mut().and_then(|out| emitter.emit_header(out).err());
+        if header_error.is_some() {
+            out = None;
         }
 
         Session {
             config,
             out,
             emitter,
+            header_error,
             errors: ReportedErrors::default(),
-            source_file: SourceFile::new(),
+            minimal_config_target: None,
         }
     }
 
     /// The main entry point for Rustfmt. Formats the given input according to the
     /// session's config, after checking its `required_version` (read in `alloc`).
     pub fn format(&mut self, input: Input, alloc: Alloc<'_>) -> Result<FormatReport, ErrorKind> {
+        if let Some(error) = &self.header_error {
+            self.errors.has_operational_errors = true;
+            return Err(io::Error::new(error.kind(), error.to_string()).into());
+        }
         if !self.config.version_meets_requirement(alloc) {
             return Err(ErrorKind::VersionMismatch);
         }
         self.format_input_inner(input, false)
+    }
+
+    /// Complete framed output, including JSON serialization, before reporting success.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.finish_output()
+    }
+
+    fn finish_output(&mut self) -> io::Result<()> {
+        if let Some(error) = self.header_error.take() {
+            return Err(error);
+        }
+        if let Some(out) = self.out.take() {
+            self.emitter.emit_footer(out)?;
+        }
+        Ok(())
     }
 
     pub fn override_config<F, U>(&mut self, mut config: Config, f: F) -> U
@@ -600,8 +620,15 @@ impl<'b, T: Write + 'b> Session<'b, T> {
 
 impl<'b, T: Write + 'b> Drop for Session<'b, T> {
     fn drop(&mut self) {
-        if let Some(ref mut out) = self.out {
-            let _ = self.emitter.emit_footer(out);
+        // Legacy callers may rely on automatic finalization. Never retry a
+        // partially written footer after an explicit finish.
+        if self.header_error.is_some() && self.has_operational_errors() {
+            return; // format already reported the header failure
+        }
+        if let Err(error) = self.finish_output() {
+            if let Err(report) = writeln!(io::stderr(), "Error finishing formatter output: {error}") {
+                blaze_trace::warn!("formatter output failed: {error}, stderr failed: {report}");
+            }
         }
     }
 }
@@ -634,7 +661,7 @@ impl Input {
                     None
                 }
             }
-            _ => None,
+            Input::Text(_) => None,
         }
     }
 }

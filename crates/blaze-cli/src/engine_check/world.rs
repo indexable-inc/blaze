@@ -1,8 +1,9 @@
 //! The coordinator appends columns between waves. Workers borrow an immutable view
 //! until the join. No frame packing, store lookup or drive-record decoding on this path.
 
+use bstd::int::idx;
 use blaze_build::compiled_world::{
-    CompiledWorldBuf, CompiledWorldBuilder, CompiledWorldView, HeadRow, NameRow, OutlineRow, WorldFormatError,
+    CompiledWorldBuf, CompiledWorldBuilder, CompiledWorldView, HeadRow, NameRow, OutlineRow,
     item_key_from_content_id,
 };
 use blaze_drive::{Key, Kind, Name, Part};
@@ -21,7 +22,7 @@ pub(super) struct Builder<'f> {
     rows: SVec<'static, (Key, Option<Part>)>,
     seen: SMap<'static, Key, Name>,
     buckets: SMap<'static, Key, &'f [u8]>,
-    children: SMap<'static, Key, SVec<'static, Key>>,
+    children: SMap<'static, Key, std::vec::Vec<Key, Shared>>,
     heap: &'static Heap,
 }
 
@@ -29,10 +30,6 @@ pub(super) struct Builder<'f> {
 pub(crate) struct World<'a, Image = ()> {
     view: CompiledWorldView<'a, Image>,
     rows: &'a [(Key, Option<Part>)],
-}
-
-fn invalid(_: WorldFormatError) -> CliError {
-    CliError::Text { what: "invalid or oversized live compiler columns (engine_check/world.rs)" }
 }
 
 impl<'f> Builder<'f> {
@@ -49,7 +46,7 @@ impl<'f> Builder<'f> {
     }
 
     pub(super) fn view(&mut self) -> Result<World<'_>, CliError> {
-        Ok(World { view: self.columns.view().map_err(invalid)?, rows: &self.rows })
+        Ok(World { view: self.columns.view().map_err(EngineCheckError::World)?, rows: &self.rows })
     }
 
     // The record identity includes the task key, observations and output. A re-entered
@@ -62,26 +59,27 @@ impl<'f> Builder<'f> {
             }
             return Ok(());
         }
+        let kind = u16::from(name.kind.wire_byte());
         let id = self.columns.push_outline(OutlineRow {
             item_key: item_key_from_content_id(key.0).0,
             content_hash: task.planned.source.fingerprint().0,
             parent_item: u32::MAX,
-            kind: name.kind as u16,
+            kind,
             ..OutlineRow::default()
-        }).map_err(invalid)?;
+        }).map_err(EngineCheckError::World)?;
         self.columns.push_name(NameRow {
             item_id: id.0, path_hash: name.subject.fingerprint().0, dense_target: id.0,
-            def_kind: name.kind as u16, ..NameRow::default()
-        }).map_err(invalid)?;
+            def_kind: kind, ..NameRow::default()
+        }).map_err(EngineCheckError::World)?;
         self.columns.push_head(HeadRow {
-            item_id: id.0, sig_hash: key.0.fingerprint().0, head_kind: name.kind as u16,
+            item_id: id.0, sig_hash: key.0.fingerprint().0, head_kind: kind,
             ..HeadRow::default()
-        }, payload).map_err(invalid)?;
+        }, payload).map_err(EngineCheckError::World)?;
         self.rows.push((key, part));
         Ok(())
     }
 
-    pub(super) fn scope(&mut self, task: &Task, key: Key, children: SVec<'static, Key>) -> Result<(), CliError> {
+    pub(super) fn scope(&mut self, task: &Task, key: Key, children: std::vec::Vec<Key, Shared>) -> Result<(), CliError> {
         self.children.insert(key, children);
         // Exports already occupy aligned request storage in NamesStage. Reference
         // that record by its full digest rather than duplicating the export tables.
@@ -105,8 +103,13 @@ impl<'f> Builder<'f> {
             if name.kind == Kind::ImplBucket {
                 // The shelf lends a whole, aligned drive record even during construction.
                 let bytes = blaze_drive::record::write_plain(name, task.planned.source, one.out, &one.reads, &one.payload, self.heap.alloc());
-                let mut buffer = Vec::<u8, _>::with_capacity_in(bytes.len() + 15, frame);
+                let capacity = bytes.len().checked_add(15).filter(|&n| isize::try_from(n).is_ok())
+                    .ok_or(CliError::Text { what: "aligned implementation bucket exceeds the address space" })?;
+                let mut buffer = Vec::<u8, _>::with_capacity_in(capacity, frame);
                 let pad = buffer.as_ptr().align_offset(16);
+                if pad > 15 {
+                    return Err(CliError::Text { what: "cannot align implementation bucket" });
+                }
                 buffer.resize(pad, 0u8);
                 buffer.extend_from_slice(&bytes);
                 let live: &'f [u8] = &buffer.into_bump_slice()[pad..];
@@ -126,7 +129,7 @@ impl<'f> Builder<'f> {
         let alloc = self.heap.shared();
         let empty = Self::new(self.heap);
         let Self { columns, rows, .. } = core::mem::replace(self, empty);
-        Ok(Final { columns: columns.finish_in(alloc).map_err(invalid)?, rows })
+        Ok(Final { columns: columns.finish_in(alloc).map_err(EngineCheckError::World)?, rows })
     }
 
     pub(super) fn commit(
@@ -139,9 +142,10 @@ impl<'f> Builder<'f> {
         // Phase merges have already sampled the store. Measure each deferred
         // batch separately so sidecars and global shards stay out of these totals.
         let copies = |stage: Stage, before: crate::store::StoreKept, after: crate::store::StoreKept, ledger: &mut Ledger| {
-            let line = &mut ledger.lines[stage.index()];
-            line.copies += after.copies.saturating_sub(before.copies);
-            line.copy_bytes += after.copy_bytes.saturating_sub(before.copy_bytes);
+            let line = ledger.lines.get_mut(stage.index()).ok_or(CliError::Text { what: "invalid ledger stage" })?;
+            line.copies = line.copies.saturating_add(after.copies.saturating_sub(before.copies));
+            line.copy_bytes = line.copy_bytes.saturating_add(after.copy_bytes.saturating_sub(before.copy_bytes));
+            Ok::<(), CliError>(())
         };
         // Both stages released their result buffers at the wave boundary.
         // These bytes belong to the request, so only count the store write.
@@ -149,13 +153,13 @@ impl<'f> Builder<'f> {
             let before = store.kept();
             for (_, key, bytes) in names.live_records() {
                 store.put_head_parts(cx, key, &[bytes])?;
-                if let Some(children) = self.children.get(&key) && !children.is_empty() {
+                if let Some(children) = self.children.get(&key).filter(|children| !children.is_empty()) {
                     store.index_beside(cx, key, children)?;
                 }
                 ledger.put(Stage::Names, key, &[bytes], 0);
                 count = count.saturating_add(1);
             }
-            copies(Stage::Names, before, store.kept(), ledger);
+            copies(Stage::Names, before, store.kept(), ledger)?;
         }
         let before = store.kept();
         for (&key, &bytes) in self.buckets.iter() {
@@ -163,7 +167,7 @@ impl<'f> Builder<'f> {
             ledger.put(Stage::Heads, key, &[bytes], 0);
             count = count.saturating_add(1);
         }
-        copies(Stage::Heads, before, store.kept(), ledger);
+        copies(Stage::Heads, before, store.kept(), ledger)?;
         Ok(count)
     }
 }
@@ -182,19 +186,19 @@ impl Final {
 impl<'a, Image> World<'a, Image> {
     pub(crate) fn head(&self, key: Key) -> Option<&'a [u8]> {
         let id = self.view.lookup_item(item_key_from_content_id(key.0))?;
-        (self.rows.get(id.0 as usize)?.0 == key).then(|| self.view.head_bytes(id))?
+        (self.rows.get(idx(id.0))?.0 == key).then(|| self.view.head_bytes(id))?
     }
 
     pub(super) fn part(&self, key: Key) -> Option<Part> {
         let id = self.view.lookup_item(item_key_from_content_id(key.0))?;
-        let &(full, part) = self.rows.get(id.0 as usize)?;
+        let &(full, part) = self.rows.get(idx(id.0))?;
         (full == key).then_some(part)?
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Builder, Key, Kind, Name, Stage, Task, World, item_key_from_content_id};
     use blaze_engine::{Phase, Planned};
     use blaze_ids::ContentId;
 
@@ -204,7 +208,7 @@ mod tests {
             let key = Key(ContentId([byte; 32]));
             let item = item_key_from_content_id(key.0);
             assert_eq!(world.rows[ordinal].0, key);
-            assert_eq!(world.view.lookup_item(item).expect("indexed head").0 as usize, ordinal);
+            assert_eq!(world.view.lookup_item(item).map(|id| usize::try_from(id.0)), Some(Ok(ordinal)));
             assert_eq!(world.head(key), Some([byte].as_slice()));
 
             let mut collision = key;
@@ -215,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn heads_keep_append_order_and_require_the_full_key_before_and_after_finish() {
+    fn heads_keep_append_order_and_require_the_full_key_before_and_after_finish() -> Result<(), crate::CliError> {
         let mut builder = Builder::new(blaze_own::testing::heap());
         let file = Name::new(Kind::FileItems, ContentId([0; 32]));
         // The canonical signature order deliberately differs from record-key order.
@@ -230,9 +234,10 @@ mod tests {
                 },
                 key: Key(source),
             };
-            builder.append(&task, Key(ContentId([byte; 32])), &[byte], None).expect("append head");
+            builder.append(&task, Key(ContentId([byte; 32])), &[byte], None)?;
         }
-        check_heads(builder.view().expect("live world"));
-        check_heads(builder.finish().expect("seal world").view());
+        check_heads(builder.view()?);
+        check_heads(builder.finish()?.view());
+        Ok(())
     }
 }

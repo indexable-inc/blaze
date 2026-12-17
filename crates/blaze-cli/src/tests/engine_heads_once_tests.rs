@@ -13,8 +13,12 @@
 //! equal second counted `twice`, other bytes refused. CONTROL: the planted "second write wins"
 //! (`OncePlant::SecondWins`) is caught.
 
+use bstd::int::Int as _;
 use super::engine_check_tests::{engine_opts, entries, opts};
-use super::*;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, Path, SHELF_CFG, SimWorld, Status, TASK_FRAME, engine_check, graph,
+    stdout, toolchain, write,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::String as Label;
@@ -462,9 +466,9 @@ fn check_counts(rows: &HeadRows, sources: Sources, units: &UnitReads, counts: On
     assert_eq!(units.keys().copied().collect::<BTreeSet<_>>(), rows.expected, "{sources:?} cold task/unit coverage");
     let lengths = units.values().flatten().map(ReadSet::len);
     let most = lengths.clone().max().expect("the fixture has head tasks");
-    assert_eq!(most, counts.read_most as usize, "{sources:?} longest unit list");
-    assert_eq!(lengths.clone().count(), counts.read_lists as usize, "{sources:?} unit lists counted");
-    assert_eq!(lengths.map(|n| n as u64).sum::<u64>(), counts.read_cells, "{sources:?} total cells counted");
+    assert_eq!(most, bstd::int::idx(counts.read_most), "{sources:?} longest unit list");
+    assert_eq!(lengths.clone().count(), bstd::int::idx(counts.read_lists), "{sources:?} unit lists counted");
+    assert_eq!(lengths.map(|n| n.widen_to::<u64>()).sum::<u64>(), counts.read_cells, "{sources:?} total cells counted");
 }
 
 struct ReadDifference {

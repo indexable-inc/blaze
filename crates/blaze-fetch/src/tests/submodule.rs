@@ -14,7 +14,7 @@ const PARENT: &str = "https://github.com/indexable-inc/flecs-opinionated";
 /// A git commit's record with `files`; a `Mode::Submodule` row's bytes are its commit.
 fn record(files: &[(&str, Mode, &[u8])]) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
-    let total: u64 = files.iter().map(|(_, _, bytes)| bytes.len() as u64).sum();
+    let total: u64 = files.iter().map(|(_, _, bytes)| u64::try_from(bytes.len()).expect("fixture length")).sum();
     let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
     let mut builder = Builder::new(Kind::Git, [0x95; 32], limits, total, alloc).expect("a builder");
     for &(path, mode, bytes) in files {
@@ -42,13 +42,41 @@ fn a_gitlink_named_by_gitmodules_is_a_unit_of_its_pinned_commit() {
     assert!(submodules(&PackView::open(&no_link).expect("a record"), PARENT, alloc).expect("none").is_empty());
 }
 
+#[test]
+fn declarations_keep_file_order_but_resolution_follows_gitlinks() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "[submodule \"z\"]\npath = z\nurl = ../z.git\n[submodule \"a\"]\npath = a\nurl = ../a.git\n";
+    let pairs = gitmodules(text, alloc).expect("read");
+    assert_eq!(pairs.as_slice(), &[("z", "../z.git"), ("a", "../a.git")]);
+    let bytes = record(&[
+        (".gitmodules", Mode::File, text.as_bytes()),
+        ("a", Mode::Submodule, &FLECS),
+        ("m", Mode::Submodule, &FLECS),
+        ("z", Mode::Submodule, &FLECS),
+    ]);
+    let found = submodules(&PackView::open(&bytes).expect("a record"), PARENT, alloc).expect("resolve");
+    assert_eq!(found.len(), 2);
+    assert_eq!((found[0].path, found[0].url.as_str()), ("a", "https://github.com/indexable-inc/a.git"));
+    assert_eq!((found[1].path, found[1].url.as_str()), ("z", "https://github.com/indexable-inc/z.git"));
+}
+
+#[test]
+fn repeated_submodule_keys_report_the_line_of_the_repeat() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for text in [
+        "[submodule \"a\"]\npath = a\nurl = ../a.git\nPATH = b\n",
+        "[submodule \"a\"]\nurl = ../a.git\npath = a\nUrl = ../b.git\n",
+    ] {
+        assert_eq!(gitmodules(text, alloc).err(), Some(SubmoduleRefused::Line { line: 4 }));
+    }
+}
+
 /// A relative URL is resolved against the superproject's (git's `resolve_relative_url`), and
 /// every result is held to the plan's https rule. Each refusal is a control on the rule that
 /// makes it. Prints nothing; passes.
 #[test]
 fn a_submodule_url_is_resolved_against_its_parent_and_held_to_https() {
-    let alloc = blaze_own::testing::heap().alloc();
-    let url = |written: &str| resolve_url(PARENT, written, alloc).map(|it| it.as_str().to_owned());
+    let url = |written: &str| resolve_url(PARENT, written).map(|it| it.as_str().to_owned());
     assert_eq!(url("../flecs.git").as_deref(), Some("https://github.com/indexable-inc/flecs.git"));
     assert_eq!(url("./sub").as_deref(), Some("https://github.com/indexable-inc/flecs-opinionated/sub"));
     assert_eq!(url("../../other/x.git").as_deref(), Some("https://github.com/other/x.git"));

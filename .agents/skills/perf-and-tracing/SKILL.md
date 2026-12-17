@@ -20,6 +20,33 @@ description: "How a slow thing is found and fixed: open your third eye to the li
    Gate per-body and per-item hot paths with `perfladder` in `< 30s`. Compare `N = 10` vs `N = 100`
    at fixed item size. Assert `α̂ <= 1.15` and `O(1)` bytes per item for both hashing and outlining.
 
+For JIT stalls, sample during Tier-0 compilation. A capture confined to `check_for_start`
+cannot identify a later build stall. In the `--stats` top-function tables, `regular(n=…)`
+counts successful ordinary builds. The totals cover checked-body lowering (`air`),
+verification and address-use scanning (`address_scan`), and direct selection or LIR
+materialization (`stage_b`). JIT `serve` sums per-demand latencies, which can overlap.
+On the `run jit` line, `wave_resumed_jobs` counts speculative jobs begun after a
+partially scanned parent regained credit. Zero is omitted. Cached and skipped
+edges do not count. Compare with `need_rpcs`, `serve` and wall time to assess impact.
+
+Check the sample's `Process` and `Path` before attributing a stall. When running under
+`/usr/bin/time`, sample the Blaze compiler process directly. The wrapper only waits.
+In `lower_top`, `fact_consts` and `fact_statics` are inside `table_facts`. The separate
+`consts` timer measures constant pulls during make. `vtables` and `seal_reads` are inside
+`resolve_refs`. `ref_retries` counts resolution retries and `ref_fills` measures the work
+between attempts, including any nested owner checks. Avoid adding overlapping times.
+For a `type_record` peak from `Check`, `peak_rounds` and `round_time` report the
+slowest owner's inference rounds and their total duration. The difference from
+that owner's peak includes fills between rounds and work outside inference.
+
+## Full-send curriculum & <100 ms budget
+
+Follow [docs/full-send-speed-playbook.md](../../../docs/full-send-speed-playbook.md) after HC13. Stage 1 runs `perfladder --suite fn-curriculum` (`F0–F6`, `<5 s`).
+Stage 2 runs `perfladder --suite crate-curriculum` (`C0–C5`) and `tasks converge` (245 crates, leaf-first). Stage 3 verifies `bootstrap_fixpoint` (`Stage-0..4`) and exact-tree Mac smoke.
+Stage 4 runs `corpus --top 500` (`curriculum`, `check -> build -> test`, triage `fix-queue.json`). Advance only on green.
+🔅 Budget `<100 ms` per edit (parse `<5`, ZIR/scope `<10`, typeck/borrow `<20`, LIR+JIT `<15`, store `<10`, patch/launch `<10`, margin `30 ms`). 🧊 Allow `10–60 s` for a cold self-build.
+Log paired `AB/BA` in `tools/orc/kpis.tab`. Block merges on `PASS -> FAIL`, `>15%` latency growth or `>25%` peak RSS growth.
+
 ## slow-is-p0-traced (rule 16)
 
 Anything slow is a P0 until a span names it, and anything large until the profile says what held it
@@ -120,10 +147,6 @@ untouched items in huge files keep identical hashes; (b) per-module export/bloom
 per-item `Head` + inverted `(Trait, SelfShape)` `Impls` buckets; (c) per-body `ItemKey` records
 packed into immutable SoA CAS segments (64 KiB–4 MiB) for O(1) R2/LAN range-GETs and zero-reindex
 post-reboot `mmap`. A daemon/helper is optional; a restart must never force a re-index.
-
-## per-core-units (rule 84)
-
-Merged into rule 16, `slow-is-p0-traced` (`perf-and-tracing` skill).
 
 ## pgo-by-default (rule 86)
 
@@ -322,14 +345,3 @@ Before writing or optimizing any hot kernel (codecs, parsers, hashers, scanners,
 4. **Profile before tuning.** Follow [Fast hill-climbing](#fast-hill-climbing) to confirm the
    bottleneck before changing algorithms. Benchmark back-to-back with the C reference in the same
    host load window.
-
-## Beware of stragglers (no batch barriers + LPT heaviest-first)
-
-In every parallel or batched phase (typeck, codegen, LTO, fetching, hashing, test suites, agent waves):
-
-- **No fixed-size batch barriers:** fixed-size batches (like 4096-item wavefronts) and lock-step
-  level barriers stall all other cores waiting on the slowest straggler. Drive ready work through a
-  continuous Kahn forward-wake DAG so each finished item immediately unlocks its dependents.
-- **Schedule heaviest/largest items first (LPT — Longest-Processing-Time-first):** order ready work
-  by descending cost (body/IR/SCC size, file length, or prior profile duration) so small items fill
-  the tail gaps instead of leaving one giant straggler hanging off the end on a single core.

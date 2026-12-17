@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 use blaze_expand::{Delim, Raw, TokenKind, TokenStream};
 
 use crate::comptime_patch::{
-    Declined, find_top_level, is_any_ident, is_ident, is_punct, parse_attrs, parse_visibility,
+    Declined, find_top_level, is_any_ident, is_ident, is_pair, is_punct, parse_attrs, parse_visibility,
     render_tokens,
 };
 
@@ -120,14 +120,6 @@ fn receiver_body(stream: &TokenStream<'_>, start: usize, end: usize) -> Result<S
         if ["fn", "impl", "trait", "mod", "use", "macro_rules"].iter().any(|name| is_ident(stream, at, name)) {
             return Err(Declined::Shape);
         }
-        if is_punct(stream, at, '!')
-            && matches!(stream.tokens().get(at + 1).map(|token| token.kind), Some(TokenKind::Open(_)))
-        {
-            let close = stream.close_of(at + 1).ok_or(Declined::Shape)?;
-            if (at + 2..close).any(|at| is_ident(stream, at, "self")) {
-                return Err(Declined::HygieneSensitive);
-            }
-        }
         if is_ident(stream, at, "self") && !is_punct(stream, at + 1, ':') {
             out.push_str(&render_tokens(stream, emit_from, at));
             out.push_str(" __blaze_async_trait_self ");
@@ -145,9 +137,9 @@ fn member_end(stream: &TokenStream<'_>, mut at: usize, end: usize, method: bool)
         if is_punct(stream, at, ';') {
             return Ok(at);
         }
-        if let TokenKind::Open(delim) = stream.tokens()[at].kind {
+        if let Some(TokenKind::Open(delim)) = stream.tokens().get(at).map(|token| token.kind) {
             let close = stream.close_of(at).ok_or(Declined::Shape)?;
-            let macro_body = at.checked_sub(1).is_some_and(|before| is_punct(stream, before, '!'));
+            let macro_body = at.checked_sub(1).map_or(false, |before| is_punct(stream, before, '!'));
             if delim == Delim::Brace && (method || macro_body) {
                 return Ok(at);
             }
@@ -189,7 +181,7 @@ fn emit_async_method(
     }
     let result = if output == terminator {
         "()".to_owned()
-    } else if is_punct(stream, output, '-') && is_punct(stream, output + 1, '>') && output + 2 < terminator {
+    } else if is_pair(stream, output, '-', '>') && output + 2 < terminator {
         if is_punct(stream, output + 2, '!') {
             return Err(Declined::Shape);
         }
@@ -256,7 +248,7 @@ fn trait_impl(stream: &TokenStream<'_>, mut at: usize, end: usize) -> bool {
         }
         if is_punct(stream, at, '<') {
             at = find_top_level(stream, at + 1, end, &['>']);
-        } else if matches!(stream.tokens()[at].kind, TokenKind::Open(_)) {
+        } else if matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Open(_))) {
             let Some(close) = stream.close_of(at) else { return false };
             at = close;
         }
@@ -268,13 +260,14 @@ fn trait_impl(stream: &TokenStream<'_>, mut at: usize, end: usize) -> bool {
 pub(crate) fn plan_async_trait(
     stream: &TokenStream<'_>, args: Option<&TokenStream<'_>>,
 ) -> Result<String, Declined> {
+    super::check_attribute_spans(stream)?;
     let send = match args {
         None => true,
         Some(args) if args.is_empty() => true,
         Some(args) if args.len() == 2
             && is_punct(args, 0, '?')
             && is_ident(args, 1, "Send")
-            && matches!(args.tokens()[1].kind, TokenKind::Ident { raw: Raw::No, .. }) => false,
+            && matches!(args.tokens().get(1).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. })) => false,
         Some(_) => return Err(Declined::Attribute),
     };
     let end = stream.len();
@@ -285,7 +278,7 @@ pub(crate) fn plan_async_trait(
     }
     parse_visibility(stream, &mut at, end);
     let body = (at + 1..end).find(|&at| {
-        matches!(stream.tokens()[at].kind, TokenKind::Open(Delim::Brace))
+        matches!(stream.tokens().get(at).map(|token| token.kind), Some(TokenKind::Open(Delim::Brace)))
             && stream.close_of(at) == Some(end - 1)
     }).ok_or(Declined::Shape)?;
     let kind = if is_ident(stream, at, "trait") {

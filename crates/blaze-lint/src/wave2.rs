@@ -3,43 +3,7 @@
 use blaze_lint_defs::{LintId, Level};
 use blaze_own::{Alloc, cap::Vec};
 
-use crate::wave1::{Tokens, SyntaxFinding, FLOAT_CLASS, INT_CLASS, LIT_CLASS, LIFE_CLASS,
-    OTHER_CLASS, OTHER_WORD, WORD_BASE};
-
-enum Anchor {
-    Punct(u8),
-    Word(&'static str),
-    Int,
-    Float,
-    Lit,
-    Life,
-    AnyWord,
-}
-
-macro_rules! syntax_checks {
-    ($($check:ident => $name:literal @ $anchor:expr),+ $(,)?) => {
-        #[derive(Clone, Copy)]
-        pub(super) enum Check { $($check),+ }
-
-        pub(super) const IDS: &[blaze_lint_defs::LintId] = &[
-            $(blaze_lint_defs::LintId::named($name)),+
-        ];
-        const CHECKS: &[Check] = &[$(Check::$check),+];
-        pub(super) const MASKS: [u128; super::OTHER_CLASS + 1] =
-            super::class_masks(&[$($anchor),+]);
-
-        pub(super) fn finding(
-            at: usize,
-            v: crate::wave1::Tokens<'_>,
-            i: usize,
-            in_use: bool,
-            function_end: Option<usize>,
-        ) -> Option<crate::SyntaxFinding> {
-            let range = check(CHECKS[at], v, i, in_use, function_end)?;
-            Some(crate::SyntaxFinding { lint: IDS[at], range })
-        }
-    };
-}
+use crate::wave1::{Anchor, OTHER_CLASS, SyntaxFinding, Tokens};
 
 #[path = "wave2_correctness.rs"]
 mod correctness;
@@ -57,31 +21,6 @@ const EXPR: usize = ATTR + attr::IDS.len();
 const RUSTC: usize = EXPR + expr::IDS.len();
 const COUNT: usize = RUSTC + rustc::IDS.len();
 
-const fn class_masks(anchors: &[Anchor]) -> [u128; OTHER_CLASS + 1] {
-    let mut masks = [0; OTHER_CLASS + 1];
-    let mut i = 0;
-    while i < anchors.len() {
-        let bits = 1u128 << i;
-        match anchors[i] {
-            Anchor::Punct(p) => masks[p as usize] |= bits,
-            Anchor::Word(w) => masks[WORD_BASE + crate::sequences::word(w) as usize] |= bits,
-            Anchor::Int => masks[INT_CLASS] |= bits,
-            Anchor::Float => masks[FLOAT_CLASS] |= bits,
-            Anchor::Lit => masks[LIT_CLASS] |= bits,
-            Anchor::Life => masks[LIFE_CLASS] |= bits,
-            Anchor::AnyWord => {
-                let mut word = WORD_BASE;
-                while word <= OTHER_WORD {
-                    masks[word] |= bits;
-                    word += 1;
-                }
-            }
-        }
-        i += 1;
-    }
-    masks
-}
-
 const MASKS: [u128; OTHER_CLASS + 1] = {
     let mut masks = [0; OTHER_CLASS + 1];
     let mut i = 0;
@@ -96,7 +35,7 @@ const MASKS: [u128; OTHER_CLASS + 1] = {
 };
 
 pub(super) const IDS: [LintId; COUNT] = {
-    assert!(COUNT < u128::BITS as usize);
+    assert!(COUNT < crate::index(u128::BITS));
     let mut ids = [LintId::named("while_true"); COUNT];
     let mut group = 0;
     let mut at = 0;
@@ -135,19 +74,19 @@ pub(super) fn token(
 ) using alloc: Alloc<'_> {
     let mut checks = MASKS[class] & active;
     while checks != 0 {
-        let at = checks.trailing_zeros() as usize;
+        let at = crate::index(checks.trailing_zeros());
         checks &= checks - 1;
-        let finding = if at < ATTR {
-            correctness::finding(at, v, i, in_use, function_end)
+        let range = if at < ATTR {
+            correctness::check(correctness::CHECKS[at], v, i, in_use, function_end)
         } else if at < EXPR {
-            attr::finding(at - ATTR, v, i, in_use, function_end)
+            attr::check(attr::CHECKS[at - ATTR], v, i, in_use, function_end)
         } else if at < RUSTC {
-            expr::finding(at - EXPR, v, i, in_use, function_end)
+            expr::check(expr::CHECKS[at - EXPR], v, i, in_use, function_end)
         } else {
-            rustc::finding(at - RUSTC, v, i, in_use, function_end)
+            rustc::check(rustc::CHECKS[at - RUSTC], v, i, in_use, function_end)
         };
-        if let Some(finding) = finding {
-            out.push(finding);
+        if let Some(range) = range {
+            out.push(SyntaxFinding { lint: IDS[at], range });
         }
     }
 }

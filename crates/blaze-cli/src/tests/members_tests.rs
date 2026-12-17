@@ -2,7 +2,7 @@
 //! each path package is placed at its own member's directory. A child of main.rs's tests: its
 //! helpers are theirs.
 
-use super::*;
+use super::{Io, Limits, SimWorld, check, stdout, write};
 
 /// A virtual workspace of two members, `a` and `b`, each with its own `src/lib.rs` (different
 /// text: a reading of every member's files from the root, or of one member's from another's

@@ -1,7 +1,7 @@
 //! Ultra-fast SIMD-accelerated content scanner over `blaze_memchr` (NEON / SSE2 16-lane vectors).
 //!
 //! Architecture:
-//! 1. **Zero-alloc NUL binary check**: SIMD `memchr(0, &bytes[..512])` skips binary blobs in ~10 ns.
+//! 1. **Zero-alloc NUL binary check** uses SIMD `memchr` on up to 512 leading bytes.
 //! 2. **SIMD rarest-byte prefilter**: For each query term, scans `bytes` with `memchr2(anchor_lo, anchor_hi)`
 //!    (or `memchr` if case-sensitive). Non-matching files (99%+ of the tree) are rejected at memory
 //!    bandwidth (~50-80 GB/s on Apple Silicon) with ZERO allocations and ZERO line splitting!
@@ -12,13 +12,14 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
-use blaze_memchr::{memchr, memchr2, memrchr};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use bfind_expr::GuardedVec;
+use blaze_memchr::{memchr, memrchr};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
 
 use crate::query::{MAX_TERMS, Query, QueryTerm};
 use crate::tokenize::{
-    find_token_sequence_span, find_token_sequence_span_from, is_token_end_boundary,
+    find_literal, find_literal_anchored, find_token_sequence_span, find_token_sequence_span_from, is_token_end_boundary,
     is_token_start_boundary,
 };
 
@@ -36,11 +37,11 @@ const MAX_SNIPPET_BYTES: usize = 160;
 #[inline]
 pub fn is_likely_binary(bytes: &[u8]) -> bool {
     let sniff_len = bytes.len().min(BINARY_SNIFF_LEN);
-    memchr(0, &bytes[..sniff_len]).is_some()
+    memchr(0, bytes.get(..sniff_len).unwrap_or(bytes)).is_some()
 }
 
 /// Per-term content hit statistics for one file.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct TermContentHits {
     /// Whole-word matches (`insta` bounded by non-word chars).
     pub exact_word: u32,
@@ -52,19 +53,25 @@ pub struct TermContentHits {
     pub first_offset: u32,
 }
 
+impl Default for TermContentHits {
+    fn default() -> Self {
+        Self { exact_word: 0, prefix_word: 0, substring: 0, first_offset: u32::MAX }
+    }
+}
+
 impl TermContentHits {
     #[inline(always)]
     pub const fn total(self) -> u32 {
-        self.exact_word + self.prefix_word + self.substring
+        self.exact_word.saturating_add(self.prefix_word).saturating_add(self.substring)
     }
 
     /// Weighted effective term frequency for BM25F:
     /// exact word hits dominate prefix hits, which dominate mid-word substrings.
     #[inline]
     pub fn weighted_tf(self) -> f32 {
-        (self.exact_word as f32) * 3.0
-            + (self.prefix_word as f32) * 0.75
-            + (self.substring as f32) * 0.20
+        crate::u32_to_f32(self.exact_word) * 3.0
+            + crate::u32_to_f32(self.prefix_word) * 0.75
+            + crate::u32_to_f32(self.substring) * 0.20
     }
 }
 
@@ -85,7 +92,7 @@ pub struct Snippet<'a> {
 #[derive(Debug)]
 pub struct ContentScan<'a> {
     /// Per-term hit counts aligned with `query.terms`.
-    pub term_hits: OwnVec<TermContentHits, SharedAlloc<'a>>,
+    pub term_hits: GuardedVec<'a, TermContentHits>,
     /// Bitmask of `clause_id`s matched in content.
     pub matched_clause_mask: u64,
     /// Number of exact quoted phrases matched in content.
@@ -99,7 +106,9 @@ pub struct ContentScan<'a> {
     /// Dominant Unicode script detected for this file's text (via `blaze_search::normalize`).
     pub script: ScriptKind,
     /// Top 1–2 highest-signal snippet lines.
-    pub snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
+    pub snippets: GuardedVec<'a, Snippet<'a>>,
+    /// Allocation failure after the last complete snippet, independent of the match.
+    pub snippet_error: Option<AllocFailure>,
 }
 
 /// Anchor hit recorded during the fast SIMD scan for snippet/proximity analysis.
@@ -113,7 +122,7 @@ struct CandidatePos {
 
 /// Scans `bytes` against `query` using NEON/SSE2 SIMD prefiltering.
 ///
-/// Returns `None` immediately (zero heap allocation!) if:
+/// Returns `Ok(None)` immediately (zero heap allocation!) if:
 /// - `bytes` looks binary (NUL byte in first 512 bytes),
 /// - any `-excluded` term matches as a whole word, or
 /// - zero positive terms match anywhere in `bytes`.
@@ -122,7 +131,17 @@ pub fn scan_content<'a>(
     query: &Query<'_>,
     max_snippets: usize,
     alloc: SharedAlloc<'a>,
-) -> Option<ContentScan<'a>> {
+) -> Result<Option<ContentScan<'a>>, AllocFailure> {
+    scan_match(bytes, query, max_snippets, alloc).transpose()
+}
+
+// Keep the no-match exits allocation-free while preserving failure to materialize a match.
+fn scan_match<'a>(
+    bytes: &[u8],
+    query: &Query<'_>,
+    max_snippets: usize,
+    alloc: SharedAlloc<'a>,
+) -> Option<Result<ContentScan<'a>, AllocFailure>> {
     if bytes.is_empty() || query.terms.is_empty() || is_likely_binary(bytes) {
         return None;
     }
@@ -130,7 +149,7 @@ pub fn scan_content<'a>(
     // Fast path: check positive terms with zero heap allocation first!
     // Stack array for up to MAX_TERMS (64) avoids ANY allocation on non-matching files!
     let term_count = query.terms.len().min(MAX_TERMS);
-    let mut stack_hits = [TermContentHits { exact_word: 0, prefix_word: 0, substring: 0, first_offset: u32::MAX }; MAX_TERMS];
+    let mut stack_hits = [TermContentHits::default(); MAX_TERMS];
     let mut matched_clause_mask = 0u64;
     let mut any_hit = false;
 
@@ -157,12 +176,7 @@ pub fn scan_content<'a>(
             if bytes_is_ascii && term.is_non_ascii {
                 continue;
             }
-            let mut hits = TermContentHits {
-                exact_word: 0,
-                prefix_word: 0,
-                substring: 0,
-                first_offset: u32::MAX,
-            };
+            let mut hits = TermContentHits::default();
             scan_term_simd(
                 bytes,
                 term,
@@ -173,10 +187,10 @@ pub fn scan_content<'a>(
             );
             if hits.total() > 0 {
                 any_hit = true;
-                if (term.clause_id as usize) < 64 {
+                if term.clause_id < 64 {
                     matched_clause_mask |= 1u64 << term.clause_id;
                 }
-                stack_hits[ti] = hits;
+                *stack_hits.get_mut(ti)? = hits;
             }
         }
     }
@@ -198,9 +212,9 @@ pub fn scan_content<'a>(
     let mut phrase_hits = 0u32;
     for phrase in query.phrases.iter() {
         if let Some(off) = find_phrase_simd(bytes, phrase.as_bytes(), query.case_sensitive) {
-            phrase_hits += 1;
+            phrase_hits = phrase_hits.saturating_add(1);
             if cand_len < candidates.len() {
-                candidates[cand_len] = CandidatePos {
+                *candidates.get_mut(cand_len)? = CandidatePos {
                     offset: off,
                     clause_id: 0,
                     is_exact: true,
@@ -212,58 +226,48 @@ pub fn scan_content<'a>(
     }
 
     // Move hit stats into explicit allocator now that we know this file is a real match.
-    let mut term_hits = OwnVec::new_in(alloc);
-    let _ = term_hits.try_reserve(term_count);
-    for h in stack_hits.iter().take(term_count) {
-        let _ = term_hits.try_push(*h);
-    }
+    let term_hits = match GuardedVec::try_from_slice_in(stack_hits.get(..term_count)?, alloc) {
+        Ok(hits) => hits,
+        Err(error) => return Some(Err(error)),
+    };
 
-    // Sort candidate positions by byte offset (small array <= 32, insertion sort).
-    for i in 1..cand_len {
-        let key = candidates[i];
-        let mut j = i;
-        while j > 0 && candidates[j - 1].offset > key.offset {
-            candidates[j] = candidates[j - 1];
-            j -= 1;
-        }
-        candidates[j] = key;
-    }
+    let candidates = candidates.get_mut(..cand_len)?;
+    candidates.sort_unstable_by_key(|c| c.offset);
 
-    // Fast path for walk-time scanning (`max_snippets == 0`):
     // Skip ALL line-boundary & newline-count & snippet-string allocations!
     // Snippets are extracted lazily ONLY for the winning top results after ranking!
     let mut best_line_clauses = 0u16;
     let mut earliest_line = u32::MAX;
-    let mut snippets = OwnVec::new_in(alloc);
+    let mut snippets = GuardedVec::new_in(alloc);
 
     if max_snippets == 0 {
         // Compute cheap window proximity & early-offset heuristic directly from stack `candidates`!
         let mut min_off = usize::MAX;
-        for c in candidates[..cand_len].iter() {
+        for c in candidates.iter() {
             if c.offset < min_off {
                 min_off = c.offset;
             }
         }
         // Estimate whether earliest hit is in the top ~20 lines (~1200 bytes) without scanning newlines.
         if min_off < 1200 {
-            earliest_line = (count_newlines_simd(&bytes[..min_off]) + 1).min(20);
+            earliest_line = (count_newlines_simd(bytes.get(..min_off)?).saturating_add(1)).min(20);
         }
         // Fast multi-clause proximity check within 120 bytes (approx 1-2 lines).
         if query.clause_count > 1 {
-            for (idx, c) in candidates[..cand_len].iter().enumerate() {
+            for (idx, c) in candidates.iter().enumerate() {
                 let mut mask = 0u64;
-                if (c.clause_id as usize) < 64 {
+                if c.clause_id < 64 {
                     mask |= 1u64 << c.clause_id;
                 }
-                for other in candidates[idx + 1..cand_len].iter() {
+                for other in candidates.iter().skip(idx + 1) {
                     if other.offset.saturating_sub(c.offset) > 120 {
                         break;
                     }
-                    if (other.clause_id as usize) < 64 {
+                    if other.clause_id < 64 {
                         mask |= 1u64 << other.clause_id;
                     }
                 }
-                let d = mask.count_ones() as u16;
+                let d = u16::try_from(mask.count_ones()).ok()?;
                 if d > best_line_clauses {
                     best_line_clauses = d;
                 }
@@ -271,8 +275,8 @@ pub fn scan_content<'a>(
         } else if cand_len > 0 {
             best_line_clauses = 1;
         }
-        let doc_len_approx = ((bytes.len() / 5).max(1)).min(u32::MAX as usize) as u32;
-        return Some(ContentScan {
+        let doc_len_approx = u32::try_from((bytes.len() / 5).max(1)).unwrap_or(u32::MAX);
+        return Some(Ok(ContentScan {
             term_hits,
             matched_clause_mask,
             phrase_hits,
@@ -281,7 +285,8 @@ pub fn scan_content<'a>(
             doc_len_approx,
             script: doc_script,
             snippets,
-        });
+            snippet_error: None,
+        }));
     }
 
     // Group candidates by line boundaries, compute line-level multi-term proximity, and pick best snippets!
@@ -308,14 +313,12 @@ pub fn scan_content<'a>(
     }; 16];
     let mut line_cands_len = 0usize;
 
-    for c in candidates[..cand_len].iter() {
-        let ls = find_line_start(bytes, c.offset);
-        let le = find_line_end(bytes, c.offset);
-        // Merge into existing line entry if same line_start.
-        let mut found = false;
-        for lc in line_cands[..line_cands_len].iter_mut() {
-            if lc.line_start == ls {
-                if (c.clause_id as usize) < 64 {
+    for c in candidates.iter() {
+        // Candidates are sorted by offset. Reuse the previous end so a long
+        // single-line file is only scanned once for line boundaries.
+        if let Some(lc) = line_cands.get_mut(..line_cands_len)?.last_mut() {
+            if c.offset <= lc.line_end {
+                if c.clause_id < 64 {
                     lc.clause_mask |= 1u64 << c.clause_id;
                 }
                 if c.is_exact {
@@ -324,38 +327,34 @@ pub fn scan_content<'a>(
                 if c.is_phrase {
                     lc.has_phrase = true;
                 }
-                found = true;
-                break;
+                continue;
             }
         }
-        if !found && line_cands_len < line_cands.len() {
-            let mut mask = 0u64;
-            if (c.clause_id as usize) < 64 {
-                mask |= 1u64 << c.clause_id;
-            }
-            line_cands[line_cands_len] = LineCand {
-                line_start: ls,
-                line_end: le,
-                focus_offset: c.offset,
-                clause_mask: mask,
-                exact_count: if c.is_exact { 1 } else { 0 },
-                has_phrase: c.is_phrase,
-                score: 0,
-            };
-            line_cands_len += 1;
+        if line_cands_len == line_cands.len() {
+            break;
         }
+        *line_cands.get_mut(line_cands_len)? = LineCand {
+            line_start: find_line_start(bytes, c.offset),
+            line_end: find_line_end(bytes, c.offset),
+            focus_offset: c.offset,
+            clause_mask: 1u64.checked_shl(u32::from(c.clause_id)).unwrap_or(0),
+            exact_count: u16::from(c.is_exact),
+            has_phrase: c.is_phrase,
+            score: 0,
+        };
+        line_cands_len += 1;
     }
 
     // Refine each candidate line by checking ALL query terms on that line (catches multi-term lines
     // even if a term appeared earlier in the file and filled its candidate slot before this line!).
-    for lc in line_cands[..line_cands_len].iter_mut() {
-        let line_slice = &bytes[lc.line_start..lc.line_end];
+    for lc in line_cands.iter_mut().take(line_cands_len) {
+        let line_slice = bytes.get(lc.line_start..lc.line_end)?;
         if use_cross_script {
-            if let Ok(line_str) = core::str::from_utf8(line_slice) {
-                for_each_token(line_str, |tok, _, _, _| {
+            for chunk in line_slice.utf8_chunks() {
+                for_each_token(chunk.valid(), |tok, _, _, _| {
                     for term in query.terms.iter().take(term_count) {
                         if !term.is_stopword
-                            && (term.clause_id as usize) < 64
+                            && term.clause_id < 64
                             && (lc.clause_mask & (1u64 << term.clause_id)) == 0
                         {
                             let needle = term.lower.as_str();
@@ -371,7 +370,7 @@ pub fn scan_content<'a>(
         } else {
             for term in query.terms.iter().take(term_count) {
                 if !term.is_stopword
-                    && (term.clause_id as usize) < 64
+                    && term.clause_id < 64
                     && (lc.clause_mask & (1u64 << term.clause_id)) == 0
                 {
                     if has_term_simd(line_slice, term, query.case_sensitive) {
@@ -380,54 +379,57 @@ pub fn scan_content<'a>(
                 }
             }
         }
-        let distinct = lc.clause_mask.count_ones() as u16;
+        let distinct = u16::try_from(lc.clause_mask.count_ones()).ok()?;
         if distinct > best_line_clauses {
             best_line_clauses = distinct;
         }
         // Rank lines by: phrase > distinct clauses > exact word hits >> early-in-file!
         // Ensures exact-word lines always beat prefix-only lines even when earlier in file!
         let early_bonus: u32 = if lc.line_start < 1024 { 12 } else { 0 };
-        lc.score = (distinct as u32) * 100
-            + (lc.exact_count as u32) * 80
+        lc.score = u32::from(distinct) * 100
+            + u32::from(lc.exact_count) * 80
             + if lc.has_phrase { 400 } else { 0 }
             + early_bonus;
     }
 
     // Sort candidate lines by score descending, then offset ascending.
-    for i in 1..line_cands_len {
-        let key = line_cands[i];
-        let mut j = i;
-        while j > 0
-            && (line_cands[j - 1].score < key.score
-                || (line_cands[j - 1].score == key.score && line_cands[j - 1].line_start > key.line_start))
-        {
-            line_cands[j] = line_cands[j - 1];
-            j -= 1;
-        }
-        line_cands[j] = key;
-    }
+    let line_cands = line_cands.get_mut(..line_cands_len)?;
+    line_cands.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.line_start.cmp(&b.line_start)));
 
     // Compute exact 1-based line numbers for top snippets (using SIMD `memchr(b'\n', ...)`!).
     let take_n = max_snippets.min(line_cands_len);
-    for lc in line_cands[..take_n].iter() {
-        let line_no = count_newlines_simd(&bytes[..lc.line_start]) + 1;
+    let mut snippet_error = None;
+    for lc in line_cands.iter().take(take_n) {
+        let line_no = count_newlines_simd(bytes.get(..lc.line_start)?).saturating_add(1);
         if line_no < earliest_line {
             earliest_line = line_no;
         }
-        let text = format_snippet_in(&bytes[lc.line_start..lc.line_end], lc.focus_offset - lc.line_start, alloc);
-        let _ = snippets.try_push(Snippet {
-            line_no,
-            text,
-            distinct_clauses: lc.clause_mask.count_ones() as u16,
-            has_phrase: lc.has_phrase,
-        });
+        // Keep computing line numbers for ranking even if previews ran out of memory.
+        if snippet_error.is_none() {
+            let distinct_clauses = u16::try_from(lc.clause_mask.count_ones()).ok()?;
+            let text = format_snippet_in(
+                bytes.get(lc.line_start..lc.line_end)?,
+                lc.focus_offset.checked_sub(lc.line_start)?,
+                alloc,
+            );
+            if let Err(error) = text.and_then(|text| {
+                snippets.try_push(Snippet {
+                    line_no,
+                    text,
+                    distinct_clauses,
+                    has_phrase: lc.has_phrase,
+                }).map_err(|e| e.why)
+            }) {
+                snippet_error = Some(error);
+            }
+        }
     }
 
     // Also compute earliest_line if top snippet wasn't the earliest hit.
     if cand_len > 0 && earliest_line > 20 {
-        let first_off = candidates[0].offset;
+        let first_off = candidates.first()?.offset;
         if first_off < 2048 {
-            let first_ln = count_newlines_simd(&bytes[..first_off]) + 1;
+            let first_ln = count_newlines_simd(bytes.get(..first_off)?).saturating_add(1);
             if first_ln < earliest_line {
                 earliest_line = first_ln;
             }
@@ -435,9 +437,9 @@ pub fn scan_content<'a>(
     }
 
     // Fast approximate token count for BM25 length normalization (~bytes / 5).
-    let doc_len_approx = ((bytes.len() / 5).max(1)).min(u32::MAX as usize) as u32;
+    let doc_len_approx = u32::try_from((bytes.len() / 5).max(1)).unwrap_or(u32::MAX);
 
-    Some(ContentScan {
+    Some(Ok(ContentScan {
         term_hits,
         matched_clause_mask,
         phrase_hits,
@@ -446,26 +448,22 @@ pub fn scan_content<'a>(
         doc_len_approx,
         script: doc_script,
         snippets,
-    })
+        snippet_error,
+    }))
 }
 
 /// Fast script detection over `bytes` (O(1) bounded to first 4 KiB).
 #[inline]
 pub fn detect_content_script(bytes: &[u8], is_ascii: bool) -> ScriptKind {
     if is_ascii {
-        let sniff = bytes.len().min(512);
-        return if bytes[..sniff].iter().any(|b| b.is_ascii_alphabetic()) {
+        return if bytes.iter().take(512).any(|b| b.is_ascii_alphabetic()) {
             ScriptKind::Latin
         } else {
             ScriptKind::Other
         };
     }
-    let sniff = bytes.len().min(4096);
-    let text = match core::str::from_utf8(&bytes[..sniff]) {
-        Ok(s) => s,
-        Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
-    };
-    dominant_script(text)
+    let sniff = bytes.get(..4096).unwrap_or(bytes);
+    sniff.utf8_chunks().next().map_or(ScriptKind::Other, |chunk| dominant_script(chunk.valid()))
 }
 
 /// Single-pass zero-allocation cross-script UTF-8 scanner using `blaze_search::normalize::for_each_token`.
@@ -483,34 +481,23 @@ fn scan_cross_script_utf8(
     candidates: &mut [CandidatePos; 32],
     cand_len: &mut usize,
 ) {
-    let mut last_off = [usize::MAX; MAX_TERMS];
-    let mut rec_counts = [0usize; MAX_TERMS];
-
-    // Precompute whether each query term is CJK/Kana/Hangul (no-space scripts where bigrams &
-    // substring containment count as exact matches).
-    let mut term_is_cjk = [false; MAX_TERMS];
-    for (ti, term) in query.terms.iter().take(term_count).enumerate() {
-        term_is_cjk[ti] = matches!(term.script, ScriptKind::Han | ScriptKind::Kana | ScriptKind::Hangul);
+    let mut records = [(usize::MAX, 0usize, false); MAX_TERMS];
+    for (record, term) in records.iter_mut().zip(query.terms.iter()).take(term_count) {
+        record.2 = matches!(term.script, ScriptKind::Han | ScriptKind::Kana | ScriptKind::Hangul);
     }
 
     // Stream over all valid UTF-8 chunks of `bytes` without allocating.
     let mut base_off = 0usize;
-    while base_off < bytes.len() {
-        let (chunk, next_off) = match core::str::from_utf8(&bytes[base_off..]) {
-            Ok(s) => (s, bytes.len()),
-            Err(err) => {
-                let good = err.valid_up_to();
-                let s = core::str::from_utf8(&bytes[base_off..base_off + good]).unwrap_or("");
-                let skip = err.error_len().unwrap_or(1);
-                (s, (base_off + good + skip).min(bytes.len()))
-            }
-        };
-
+    for part in bytes.utf8_chunks() {
+        let chunk = part.valid();
         if !chunk.is_empty() {
             for_each_token(chunk, |tok, rel_start, _rel_end, _tok_script| {
                 let abs_start = base_off + rel_start;
-                for (ti, term) in query.terms.iter().take(term_count).enumerate() {
-                    let hits = &mut stack_hits[ti];
+                for ((term, hits), (last, recorded, cjk)) in query.terms.iter()
+                    .take(term_count)
+                    .zip(stack_hits.iter_mut())
+                    .zip(records.iter_mut())
+                {
                     if hits.total() >= MAX_HITS_PER_TERM {
                         continue;
                     }
@@ -518,82 +505,63 @@ fn scan_cross_script_utf8(
                     if needle.is_empty() {
                         continue;
                     }
-                    let match_tier = if tok == needle {
-                        2u8 // exact
-                    } else if term_is_cjk[ti] && tok.len() > needle.len() && tok.contains(needle) {
-                        2u8 // exact CJK phrase inside contiguous run
+                    if *last == abs_start {
+                        continue;
+                    }
+                    let is_exact = if tok == needle || (*cjk && tok.len() > needle.len() && tok.contains(needle)) {
+                        hits.exact_word += 1;
+                        true
                     } else if tok.starts_with(needle) {
-                        1u8 // prefix
+                        hits.prefix_word += 1;
+                        false
                     } else if tok.len() > needle.len() && tok.contains(needle) {
-                        0u8 // substring
+                        hits.substring += 1;
+                        false
                     } else {
                         continue;
                     };
-
-                    if last_off[ti] == abs_start {
-                        continue;
-                    }
-                    last_off[ti] = abs_start;
-
+                    *last = abs_start;
                     if hits.first_offset == u32::MAX {
-                        hits.first_offset = abs_start.min(u32::MAX as usize) as u32;
+                        hits.first_offset = u32::try_from(abs_start).unwrap_or(u32::MAX);
                     }
-                    let is_exact = match match_tier {
-                        2 => {
-                            hits.exact_word += 1;
-                            true
-                        }
-                        1 => {
-                            hits.prefix_word += 1;
-                            false
-                        }
-                        _ => {
-                            hits.substring += 1;
-                            false
-                        }
-                    };
                     *any_hit = true;
-                    if (term.clause_id as usize) < 64 {
+                    if term.clause_id < 64 {
                         *matched_clause_mask |= 1u64 << term.clause_id;
                     }
                     if *cand_len < candidates.len()
-                        && (rec_counts[ti] < 3 || (is_exact && rec_counts[ti] < 5))
+                        && (*recorded < 3 || (is_exact && *recorded < 5))
                     {
-                        candidates[*cand_len] = CandidatePos {
+                        let Some(slot) = candidates.get_mut(*cand_len) else { return };
+                        *slot = CandidatePos {
                             offset: abs_start,
                             clause_id: term.clause_id,
                             is_exact,
                             is_phrase: false,
                         };
                         *cand_len += 1;
-                        rec_counts[ti] += 1;
+                        *recorded += 1;
                     }
                 }
             });
         }
 
-        base_off = next_off;
+        base_off += chunk.len() + part.invalid().len();
     }
 
     // Cross-style compound identifier pass (e.g. `ThisIsCool` <-> `this_is_cool` <-> `THIS_IS_COOL`
     // in UTF-8 files that also contain non-ASCII chars like emojis or em-dashes).
-    for (ti, term) in query.terms.iter().take(term_count).enumerate() {
-        if term.is_non_ascii || !term.is_compound_ident || stack_hits[ti].total() > 0 {
+    for (slot, term) in stack_hits.iter_mut().zip(query.terms.iter()).take(term_count) {
+        if term.is_non_ascii || !term.is_compound_ident || slot.total() > 0 {
             continue;
         }
-        let mut hits = TermContentHits {
-            exact_word: 0,
-            prefix_word: 0,
-            substring: 0,
-            first_offset: u32::MAX,
-        };
+        let mut hits = TermContentHits::default();
         scan_compound_term_simd(bytes, term, &mut hits, candidates, cand_len);
         if hits.total() > 0 {
             *any_hit = true;
-            if (term.clause_id as usize) < 64 {
+            if term.clause_id < 64 {
                 *matched_clause_mask |= 1u64 << term.clause_id;
             }
-            stack_hits[ti] = hits;
+            *slot = hits;
         }
     }
 }
@@ -612,12 +580,12 @@ fn scan_compound_term_simd(
     let mut recorded_for_term = 0usize;
     while let Some(span) = find_token_sequence_span_from(bytes, pos, raw) {
         if out.first_offset == u32::MAX {
-            out.first_offset = span.start.min(u32::MAX as usize) as u32;
+            out.first_offset = u32::try_from(span.start).unwrap_or(u32::MAX);
         }
         // Prefer exact literal spelling (`ThisIsCool` -> `ThisIsCool`, `this_is_cool` -> `this_is_cool`)
         // over case-folded same-separator spelling (`THIS_IS_COOL`) over cross-style matches (`this-is-cool`),
         // while keeping ALL identifier styles as full exact-word hits!
-        let matched_slice = &bytes[span.start..span.end];
+        let Some(matched_slice) = bytes.get(span.start..span.end) else { return };
         let bonus = if matched_slice == raw {
             3
         } else if matched_slice.eq_ignore_ascii_case(raw) {
@@ -627,7 +595,8 @@ fn scan_compound_term_simd(
         };
         out.exact_word = out.exact_word.saturating_add(bonus);
         if *cand_len < candidates.len() && recorded_for_term < 5 {
-            candidates[*cand_len] = CandidatePos {
+            let Some(slot) = candidates.get_mut(*cand_len) else { return };
+            *slot = CandidatePos {
                 offset: span.start,
                 clause_id: term.clause_id,
                 is_exact: true,
@@ -666,64 +635,45 @@ fn scan_term_simd(
         return;
     }
 
-    let anchor_idx = term.anchor_idx;
-    let anchor_lo = if case_sensitive { needle[anchor_idx] } else { term.anchor_lo };
-    let anchor_hi = if case_sensitive { needle[anchor_idx] } else { term.anchor_hi };
-    let same_case = anchor_lo == anchor_hi;
-
-    let mut search_from = anchor_idx;
-    let max_anchor_pos = bytes.len() - (nlen - anchor_idx);
     let mut recorded_for_term = 0usize;
-
-    while search_from <= max_anchor_pos {
-        let slice = &bytes[search_from..=max_anchor_pos];
-        let rel = if same_case {
-            memchr(anchor_lo, slice)
-        } else {
-            memchr2(anchor_lo, anchor_hi, slice)
-        };
-        let Some(rel_pos) = rel else {
+    let mut from = 0usize;
+    while let Some(rest) = bytes.get(from..) {
+        let Some(offset) = find_literal_anchored(rest, needle, case_sensitive, term.anchor_idx) else {
             break;
         };
-        let anchor_pos = search_from + rel_pos;
-        let start = anchor_pos - anchor_idx;
+        let start = from + offset;
+        let end = start + nlen;
+        let left_ok = is_token_start_boundary(bytes, start);
+        let right_ok = is_token_end_boundary(bytes, end);
 
-        if matches_at(bytes, start, needle, case_sensitive) {
-            let end = start + nlen;
-            let left_ok = is_token_start_boundary(bytes, start);
-            let right_ok = is_token_end_boundary(bytes, end);
-
-            if out.first_offset == u32::MAX {
-                out.first_offset = start.min(u32::MAX as usize) as u32;
-            }
-            if left_ok && right_ok {
-                out.exact_word += 1;
-            } else if left_ok {
-                out.prefix_word += 1;
-            } else {
-                out.substring += 1;
-            }
-
-            // Record up to 4 representative candidate positions per term (preferring exact matches).
-            if *cand_len < candidates.len() && (recorded_for_term < 3 || (left_ok && right_ok && recorded_for_term < 5)) {
-                candidates[*cand_len] = CandidatePos {
-                    offset: start,
-                    clause_id: term.clause_id,
-                    is_exact: left_ok && right_ok,
-                    is_phrase: false,
-                };
-                *cand_len += 1;
-                recorded_for_term += 1;
-            }
-
-            if out.total() >= MAX_HITS_PER_TERM {
-                break;
-            }
-            // Advance past this match.
-            search_from = end + anchor_idx;
-        } else {
-            search_from = anchor_pos + 1;
+        if out.first_offset == u32::MAX {
+            out.first_offset = u32::try_from(start).unwrap_or(u32::MAX);
         }
+        if left_ok && right_ok {
+            out.exact_word += 1;
+        } else if left_ok {
+            out.prefix_word += 1;
+        } else {
+            out.substring += 1;
+        }
+
+        // Record up to 4 representative candidate positions per term (preferring exact matches).
+        if *cand_len < candidates.len() && (recorded_for_term < 3 || (left_ok && right_ok && recorded_for_term < 5)) {
+            let Some(slot) = candidates.get_mut(*cand_len) else { return };
+            *slot = CandidatePos {
+                offset: start,
+                clause_id: term.clause_id,
+                is_exact: left_ok && right_ok,
+                is_phrase: false,
+            };
+            *cand_len += 1;
+            recorded_for_term += 1;
+        }
+
+        if out.total() >= MAX_HITS_PER_TERM {
+            break;
+        }
+        from = end;
     }
 }
 
@@ -734,42 +684,17 @@ pub fn has_term_simd(bytes: &[u8], term: &QueryTerm<'_>, case_sensitive: bool) -
         return true;
     }
     let needle = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
-    let nlen = needle.len();
-    if nlen == 0 || bytes.len() < nlen {
-        return false;
-    }
-    let anchor_idx = term.anchor_idx;
-    let anchor_lo = if case_sensitive { needle[anchor_idx] } else { term.anchor_lo };
-    let anchor_hi = if case_sensitive { needle[anchor_idx] } else { term.anchor_hi };
-    let same_case = anchor_lo == anchor_hi;
-
-    let mut search_from = anchor_idx;
-    let max_anchor_pos = bytes.len() - (nlen - anchor_idx);
-    while search_from <= max_anchor_pos {
-        let slice = &bytes[search_from..=max_anchor_pos];
-        let rel = if same_case {
-            memchr(anchor_lo, slice)
-        } else {
-            memchr2(anchor_lo, anchor_hi, slice)
-        };
-        let Some(rel_pos) = rel else {
-            return false;
-        };
-        let anchor_pos = search_from + rel_pos;
-        let start = anchor_pos - anchor_idx;
-        if matches_at(bytes, start, needle, case_sensitive) {
-            return true;
-        }
-        search_from = anchor_pos + 1;
-    }
-    false
+    !needle.is_empty() && find_literal_anchored(bytes, needle, case_sensitive, term.anchor_idx).is_some()
 }
 
 /// Fast SIMD search for a quoted phrase (literal match first, then identifier-style token
 /// sequence when `!case_sensitive`, so `"this is cool"` matches `ThisIsCool`, `this_is_cool`,
 /// `THIS_IS_COOL`, `this-is-cool`, and `this is cool`).
 fn find_phrase_simd(bytes: &[u8], phrase_lower: &[u8], case_sensitive: bool) -> Option<usize> {
-    if let Some(off) = find_literal_phrase_simd(bytes, phrase_lower, case_sensitive) {
+    if phrase_lower.is_empty() {
+        return None;
+    }
+    if let Some(off) = find_literal(bytes, phrase_lower, case_sensitive) {
         return Some(off);
     }
     if !case_sensitive {
@@ -778,42 +703,9 @@ fn find_phrase_simd(bytes: &[u8], phrase_lower: &[u8], case_sensitive: bool) -> 
     None
 }
 
-fn find_literal_phrase_simd(bytes: &[u8], phrase_lower: &[u8], case_sensitive: bool) -> Option<usize> {
-    let nlen = phrase_lower.len();
-    if nlen == 0 || bytes.len() < nlen {
-        return None;
-    }
-    let anchor_idx = crate::tokenize::pick_rarest_byte_index(phrase_lower);
-    let lo = phrase_lower[anchor_idx];
-    let hi = if !case_sensitive && lo.is_ascii_lowercase() { lo - 32 } else { lo };
-    let same = lo == hi;
-
-    let mut search_from = anchor_idx;
-    let max_anchor_pos = bytes.len() - (nlen - anchor_idx);
-    while search_from <= max_anchor_pos {
-        let slice = &bytes[search_from..=max_anchor_pos];
-        let rel = if same { memchr(lo, slice) } else { memchr2(lo, hi, slice) };
-        let rel_pos = rel?;
-        let anchor_pos = search_from + rel_pos;
-        let start = anchor_pos - anchor_idx;
-        if matches_at(bytes, start, phrase_lower, case_sensitive) {
-            return Some(start);
-        }
-        search_from = anchor_pos + 1;
-    }
-    None
-}
-
-#[inline(always)]
-fn matches_at(bytes: &[u8], start: usize, needle: &[u8], case_sensitive: bool) -> bool {
-    bytes.get(start..start + needle.len()).is_some_and(|sub| {
-        if case_sensitive { sub == needle } else { sub.eq_ignore_ascii_case(needle) }
-    })
-}
-
 #[inline]
 fn find_line_start(bytes: &[u8], pos: usize) -> usize {
-    match memrchr(b'\n', &bytes[..pos]) {
+    match memrchr(b'\n', bytes.get(..pos).unwrap_or(bytes)) {
         Some(nl) => nl + 1,
         None => 0,
     }
@@ -821,11 +713,11 @@ fn find_line_start(bytes: &[u8], pos: usize) -> usize {
 
 #[inline]
 fn find_line_end(bytes: &[u8], pos: usize) -> usize {
-    let end = match memchr(b'\n', &bytes[pos..]) {
+    let end = match memchr(b'\n', bytes.get(pos..).unwrap_or_default()) {
         Some(rel) => pos + rel,
         None => bytes.len(),
     };
-    if end > 0 && bytes[end - 1] == b'\r' { end - 1 } else { end }
+    if end > 0 && bytes.get(end - 1) == Some(&b'\r') { end - 1 } else { end }
 }
 
 /// Counts `\n` bytes in `slice` using SIMD `memchr`.
@@ -833,76 +725,67 @@ fn find_line_end(bytes: &[u8], pos: usize) -> usize {
 fn count_newlines_simd(mut slice: &[u8]) -> u32 {
     let mut count = 0u32;
     while let Some(pos) = memchr(b'\n', slice) {
-        count += 1;
-        slice = &slice[pos + 1..];
+        count = count.saturating_add(1);
+        slice = slice.get(pos + 1..).unwrap_or_default();
     }
     count
 }
 
 /// Trims and safely slices a line around `focus_col` into valid UTF-8 (`<= MAX_SNIPPET_BYTES`).
-fn format_snippet_in<'a>(line: &[u8], focus_col: usize, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
+fn format_snippet_in<'a>(
+    line: &[u8],
+    focus_col: usize,
+    alloc: SharedAlloc<'a>,
+) -> Result<OwnString<SharedAlloc<'a>>, AllocFailure> {
     // Strip leading/trailing ASCII whitespace.
-    let mut s = 0usize;
-    let mut e = line.len();
-    while s < e && (line[s] == b' ' || line[s] == b'\t') {
-        s += 1;
+    let mut trimmed = line;
+    while let [b' ' | b'\t', rest @ ..] = trimmed {
+        trimmed = rest;
     }
-    while e > s && (line[e - 1] == b' ' || line[e - 1] == b'\t' || line[e - 1] == b'\r') {
-        e -= 1;
+    let rel_focus = focus_col.saturating_sub(line.len() - trimmed.len());
+    while let [rest @ .., b' ' | b'\t' | b'\r'] = trimmed {
+        trimmed = rest;
     }
-    let trimmed = &line[s..e];
-    let rel_focus = focus_col.saturating_sub(s);
 
     let (win_start, win_end, prefix_dots, suffix_dots) = if trimmed.len() <= MAX_SNIPPET_BYTES {
         (0, trimmed.len(), false, false)
     } else {
-        let half = MAX_SNIPPET_BYTES / 2;
+        // Keep both truncation markers inside the public byte limit.
+        let width = MAX_SNIPPET_BYTES - 2 * "...".len();
+        let half = width / 2;
         let ws = rel_focus.saturating_sub(half);
-        let we = (ws + MAX_SNIPPET_BYTES).min(trimmed.len());
-        let ws = we.saturating_sub(MAX_SNIPPET_BYTES);
+        let we = ws.saturating_add(width).min(trimmed.len());
+        let ws = we.saturating_sub(width);
         (ws, we, ws > 0, we < trimmed.len())
     };
 
-    let mut out = OwnString::new_in(alloc);
-    let _ = out.try_reserve(MAX_SNIPPET_BYTES + 8);
+    let mut out = OwnString::try_with_capacity_in(MAX_SNIPPET_BYTES, alloc)?;
     if prefix_dots {
-        let _ = out.try_push_str("...");
+        out.try_push_str("...")?;
     }
-    let window = &trimmed[win_start..win_end];
+    let window = trimmed.get(win_start..win_end).unwrap_or_default();
     // Lossy-safe UTF-8 emission without `std`: emit valid UTF-8 chunks and replace control/invalid bytes.
-    let mut i = 0;
-    while i < window.len() {
-        match core::str::from_utf8(&window[i..]) {
-            Ok(valid) => {
-                push_sanitized_str(&mut out, valid);
-                break;
-            }
-            Err(err) => {
-                let good = err.valid_up_to();
-                if good > 0 {
-                    if let Ok(valid) = core::str::from_utf8(&window[i..i + good]) {
-                        push_sanitized_str(&mut out, valid);
-                    }
-                }
-                let _ = out.try_push(' ');
-                i += good + err.error_len().unwrap_or(1);
-            }
+    for part in window.utf8_chunks() {
+        push_sanitized_str(&mut out, part.valid())?;
+        if !part.invalid().is_empty() {
+            out.try_push(' ')?;
         }
     }
     if suffix_dots {
-        let _ = out.try_push_str("...");
+        out.try_push_str("...")?;
     }
-    out
+    Ok(out)
 }
 
-fn push_sanitized_str(out: &mut OwnString<SharedAlloc<'_>>, s: &str) {
+fn push_sanitized_str(out: &mut OwnString<SharedAlloc<'_>>, s: &str) -> Result<(), AllocFailure> {
     for ch in s.chars() {
         if ch == '\t' {
-            let _ = out.try_push(' ');
+            out.try_push(' ')?;
         } else if ch.is_control() {
             // Skip raw ANSI escapes / control chars in snippets.
         } else {
-            let _ = out.try_push(ch);
+            out.try_push(ch)?;
         }
     }
+    Ok(())
 }

@@ -15,7 +15,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 use blaze_sql::ast::{CallArgs, ChainOp, CompareOp, Expr, ExprKind, Join};
 
 use crate::catalog::{Catalog, CatalogTable};
@@ -186,7 +185,7 @@ pub fn plan_table_access<'a, 's, A: Allocator, B: Allocator + Copy>(
     table_idx: usize,
     alias: Option<&str>,
     filter: Option<&'a Expr<'s, A>>,
-    alloc: B,
+    _alloc: B,
 ) -> PhysicalAccess<'a, 's, A> {
     let Some(table) = catalog.tables.get(table_idx) else {
         return PhysicalAccess::SeqScan { table_idx };
@@ -195,12 +194,9 @@ pub fn plan_table_access<'a, 's, A: Allocator, B: Allocator + Copy>(
         return PhysicalAccess::SeqScan { table_idx };
     };
 
-    let mut conjuncts = Vec::new_in(alloc);
-    collect_and_conjuncts(filter_expr, &mut conjuncts);
-
     // 1. Check primary key column first (cheapest: no secondary-to-primary indirection).
     if let Some(pk_col) = table.pk_col_index {
-        let bounds = extract_bounds_for_col(table, alias, pk_col, conjuncts.as_slice());
+        let bounds = extract_bounds_for_col(table, alias, pk_col, filter_expr);
         if let Some(key_expr) = bounds.eq {
             return PhysicalAccess::PkPointGet { table_idx, key_expr };
         }
@@ -208,7 +204,7 @@ pub fn plan_table_access<'a, 's, A: Allocator, B: Allocator + Copy>(
         if bounds.has_range() {
             // Check if a secondary index has an exact equality predicate (cost 2 < PK range cost 3).
             if let Some((idx_id, key_expr)) =
-                find_best_index_eq(catalog, table, alias, conjuncts.as_slice())
+                find_best_index_eq(catalog, table, alias, filter_expr)
             {
                 return PhysicalAccess::IndexPointGet { table_idx, index_idx: idx_id, key_expr };
             }
@@ -221,7 +217,7 @@ pub fn plan_table_access<'a, 's, A: Allocator, B: Allocator + Copy>(
     }
 
     // 2. Check secondary indexes for exact equality lookup (cost 2).
-    if let Some((idx_id, key_expr)) = find_best_index_eq(catalog, table, alias, conjuncts.as_slice())
+    if let Some((idx_id, key_expr)) = find_best_index_eq(catalog, table, alias, filter_expr)
     {
         return PhysicalAccess::IndexPointGet { table_idx, index_idx: idx_id, key_expr };
     }
@@ -231,7 +227,7 @@ pub fn plan_table_access<'a, 's, A: Allocator, B: Allocator + Copy>(
         if !ix.table_name.as_str().eq_ignore_ascii_case(table.name.as_str()) {
             continue;
         }
-        let bounds = extract_bounds_for_col(table, alias, ix.column_index, conjuncts.as_slice());
+        let bounds = extract_bounds_for_col(table, alias, ix.column_index, filter_expr);
         if bounds.has_range() {
             return PhysicalAccess::IndexRangeScan {
                 table_idx,
@@ -255,42 +251,59 @@ pub fn extract_equi_join<'a, 's, A: Allocator, B: Allocator + Copy>(
     right_name: &str,
     alloc: B,
 ) -> Option<EquiJoinKeys<'a, 's, A>> {
-    let mut conjuncts = Vec::new_in(alloc);
-    collect_and_conjuncts(&join.on, &mut conjuncts);
+    extract_equi_join_with_columns(join, left_names, right_name, None, alloc)
+}
 
-    for &expr in conjuncts.as_slice() {
+pub(crate) fn extract_equi_join_with_columns<'a, 's, A: Allocator, B: Allocator + Copy>(
+    join: &'a Join<'s, A>,
+    left_names: &[&str],
+    right_name: &str,
+    right_table: Option<&CatalogTable<B>>,
+    _alloc: B,
+) -> Option<EquiJoinKeys<'a, 's, A>> {
+    // Checked ON clauses reject unknown and ambiguous columns. An unqualified
+    // column absent from the right table therefore belongs to the left input.
+    let on_left = |qual: Option<&str>, name: &str| match qual {
+        Some(q) => left_names.iter().any(|a| q.eq_ignore_ascii_case(a)),
+        None => right_table.is_some_and(|t| t.find_column(name).is_none()),
+    };
+    let on_right = |qual: Option<&str>, name: &str| match qual {
+        Some(q) => q.eq_ignore_ascii_case(right_name),
+        None => right_table.is_some_and(|t| t.find_column(name).is_some()),
+    };
+    find_conjunct(&join.on, &mut |expr| {
         if let ExprKind::Compare { op: CompareOp::Eq, left, right } = &expr.kind {
-            if expr_uses_only_tables(left, left_names)
-                && expr_uses_only_table(right, right_name)
+            if expr_uses_only_tables(left, &on_left)
+                && expr_uses_only_tables(right, &on_right)
                 && expr_references_any_column(left)
                 && expr_references_any_column(right)
             {
                 return Some(EquiJoinKeys { left_expr: left, right_expr: right });
             }
-            if expr_uses_only_tables(right, left_names)
-                && expr_uses_only_table(left, right_name)
+            if expr_uses_only_tables(right, &on_left)
+                && expr_uses_only_tables(left, &on_right)
                 && expr_references_any_column(right)
                 && expr_references_any_column(left)
             {
                 return Some(EquiJoinKeys { left_expr: right, right_expr: left });
             }
         }
-    }
-    None
+        None
+    })
 }
 
 fn find_best_index_eq<'a, 's, A: Allocator, B: Allocator>(
     catalog: &Catalog<B>,
     table: &CatalogTable<B>,
     alias: Option<&str>,
-    conjuncts: &[&'a Expr<'s, A>],
+    filter: &'a Expr<'s, A>,
 ) -> Option<(usize, &'a Expr<'s, A>)> {
     let mut best: Option<(usize, bool, &'a Expr<'s, A>)> = None;
     for (idx_id, ix) in catalog.indexes.as_slice().iter().enumerate() {
         if !ix.table_name.as_str().eq_ignore_ascii_case(table.name.as_str()) {
             continue;
         }
-        let bounds = extract_bounds_for_col(table, alias, ix.column_index, conjuncts);
+        let bounds = extract_bounds_for_col(table, alias, ix.column_index, filter);
         if let Some(key_expr) = bounds.eq {
             match best {
                 None => best = Some((idx_id, ix.unique, key_expr)),
@@ -304,27 +317,33 @@ fn find_best_index_eq<'a, 's, A: Allocator, B: Allocator>(
     best.map(|(id, _, e)| (id, e))
 }
 
-fn collect_and_conjuncts<'a, 's, A: Allocator, B: Allocator>(
+// Visit AND leaves directly. Mixed chains are indivisible, and a successful
+// search can stop before examining the rest of a long predicate.
+fn find_conjunct<'a, 's, A: Allocator, R>(
     expr: &'a Expr<'s, A>,
-    out: &mut Vec<&'a Expr<'s, A>, B>,
-) {
-    if let ExprKind::Chain { first, rest } = &expr.kind
-        && rest.iter().all(|link| link.op == ChainOp::And)
-    {
-        collect_and_conjuncts(first, out);
-        for link in rest.iter() {
-            collect_and_conjuncts(&link.operand, out);
+    visit: &mut impl FnMut(&'a Expr<'s, A>) -> Option<R>,
+) -> Option<R> {
+    if let ExprKind::Chain { first, rest } = &expr.kind {
+        if rest.iter().all(|link| link.op == ChainOp::And) {
+            if let Some(found) = find_conjunct(first, visit) {
+                return Some(found);
+            }
+            for link in rest.iter() {
+                if let Some(found) = find_conjunct(&link.operand, visit) {
+                    return Some(found);
+                }
+            }
+            return None;
         }
-        return;
     }
-    let _ = out.try_push(expr);
+    visit(expr)
 }
 
 fn extract_bounds_for_col<'a, 's, A: Allocator, B: Allocator>(
     table: &CatalogTable<B>,
     alias: Option<&str>,
     target_col: u32,
-    conjuncts: &[&'a Expr<'s, A>],
+    filter: &'a Expr<'s, A>,
 ) -> ColBounds<'a, 's, A> {
     let mut bounds = ColBounds::empty();
     let target_col_usize = usize::try_from(target_col).unwrap_or(usize::MAX);
@@ -334,7 +353,7 @@ fn extract_bounds_for_col<'a, 's, A: Allocator, B: Allocator>(
     let col_name = col_desc.name.as_str();
     let table_qual = alias.unwrap_or(table.name.as_str());
 
-    for &expr in conjuncts {
+    let equality = find_conjunct(filter, &mut |expr| {
         match &expr.kind {
             ExprKind::Compare { op, left, right } => {
                 if is_target_column(left, table_qual, col_name)
@@ -382,7 +401,9 @@ fn extract_bounds_for_col<'a, 's, A: Allocator, B: Allocator>(
             | ExprKind::Call { .. }
             | ExprKind::Analytic(_) => {}
         }
-    }
+        bounds.eq
+    });
+    bounds.eq = equality;
     bounds
 }
 
@@ -518,7 +539,10 @@ pub fn expr_references_any_column<A: Allocator>(expr: &Expr<'_, A>) -> bool {
     }
 }
 
-fn expr_uses_only_tables<A: Allocator>(expr: &Expr<'_, A>, allowed: &[&str]) -> bool {
+fn expr_uses_only_tables<A: Allocator>(
+    expr: &Expr<'_, A>,
+    allowed: &impl Fn(Option<&str>, &str) -> bool,
+) -> bool {
     match &expr.kind {
         ExprKind::Null
         | ExprKind::Boolean(_)
@@ -527,10 +551,7 @@ fn expr_uses_only_tables<A: Allocator>(expr: &Expr<'_, A>, allowed: &[&str]) -> 
         | ExprKind::Text(_)
         | ExprKind::Blob(_)
         | ExprKind::Param(_) => true,
-        ExprKind::Column { table, .. } => match table {
-            Some(t) => allowed.iter().any(|a| t.text.eq_ignore_ascii_case(a)),
-            None => false,
-        },
+        ExprKind::Column { table, column } => allowed(table.map(|t| t.text), column.text),
         ExprKind::Unary { operand, .. }
         | ExprKind::IsNull { operand, .. }
         | ExprKind::InParam { operand, .. }
@@ -555,12 +576,12 @@ fn expr_uses_only_tables<A: Allocator>(expr: &Expr<'_, A>, allowed: &[&str]) -> 
             expr_uses_only_tables(operand, allowed) && expr_uses_only_tables(pattern, allowed)
         }
         ExprKind::Case { operand, arms, otherwise } => {
-            operand.as_deref().is_none_or(|e| expr_uses_only_tables(e, allowed))
+            operand.as_deref().map_or(true, |e| expr_uses_only_tables(e, allowed))
                 && arms.iter().all(|a| {
                     expr_uses_only_tables(&a.when, allowed)
                         && expr_uses_only_tables(&a.then, allowed)
                 })
-                && otherwise.as_deref().is_none_or(|e| expr_uses_only_tables(e, allowed))
+                && otherwise.as_deref().map_or(true, |e| expr_uses_only_tables(e, allowed))
         }
         ExprKind::Call { args, .. } => match args {
             CallArgs::Star => false,
@@ -568,8 +589,4 @@ fn expr_uses_only_tables<A: Allocator>(expr: &Expr<'_, A>, allowed: &[&str]) -> 
         },
         ExprKind::Analytic(_) => false,
     }
-}
-
-fn expr_uses_only_table<A: Allocator>(expr: &Expr<'_, A>, allowed: &str) -> bool {
-    expr_uses_only_tables(expr, &[allowed])
 }

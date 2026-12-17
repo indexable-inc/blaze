@@ -1,16 +1,64 @@
-#![blaze::spelling_table = "builtin attribute names and repr arguments read directly from tokens"]
+#![blaze::spelling_table = "builtin attribute names read directly from tokens"]
 
+use crate::syntax::wide;
 use blaze_memchr::simd::for_each_newline;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use parser::{LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
 use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT, OpaqueEvent, PARSE_ERROR};
 use crate::scratch::{Guarded, vector};
 use crate::{
     ByTokens, Compress, Edition, Extensions, Feed, ItemKind, ItemMetadata, ItemSpan, MacroPlace, NONE,
-    ParseError, RangeU32, ReprMetadata, SideBySide, ZirFile, ZirTag, blaze_flags, repr_flags,
+    ParseError, RangeU32, SideBySide, ZirFile, ZirTag, blaze_flags, repr_flags,
     inst_flags as flags, item_flags as item_flags,
 };
+
+const INVALID_ROW: ParseError = ParseError::BadExpansion("invalid lowering column index");
+
+impl ParseError {
+    pub(super) fn size_limit(_: core::num::TryFromIntError) -> Self {
+        Self::TooLarge
+    }
+
+    pub(super) fn allocation(error: blaze_own::AllocFailure) -> Self {
+        match error {
+            blaze_own::AllocFailure::CapacityOverflow { .. } => Self::TooLarge,
+            blaze_own::AllocFailure::Refused { .. } => Self::BadExpansion("allocator refused ZIR storage"),
+        }
+    }
+
+    pub(super) fn refused<T: Copy>(error: blaze_own::Refused<T>) -> Self {
+        Self::allocation(error.why)
+    }
+
+    pub(super) fn topology(error: crate::BpTreeError) -> Self {
+        match error {
+            crate::BpTreeError::TooManyNodes => Self::TooLarge,
+            crate::BpTreeError::Unbalanced => Self::BadExpansion("unbalanced item events"),
+            crate::BpTreeError::InvalidEncoding => Self::BadExpansion("invalid item topology"),
+        }
+    }
+
+    pub(super) fn record(error: crate::ZirRecordError) -> Self {
+        match error {
+            crate::ZirRecordError::Format(error) => Self::SurfaceRecord(error),
+            crate::ZirRecordError::Invalid(detail) => Self::BadExpansion(detail),
+        }
+    }
+}
+
+// The grammar limits recursive descent separately. Iterative constructs such
+// as token trees and postfix chains can still leave many parser nodes open.
+pub(crate) const MAX_OPEN_NODES: usize = 65_536;
+
+fn offset(n: usize) -> Result<u32, ParseError> {
+    u32::try_from(n).map_err(ParseError::size_limit)
+}
+
+fn source_text(file: &ZirFile) -> Result<&str, ParseError> {
+    let bytes = file.strings.get(..wide(file.source_len)).ok_or(INVALID_ROW)?;
+    core::str::from_utf8(bytes).map_err(ParseError::Utf8)
+}
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -22,6 +70,152 @@ struct Frame {
     own_item: bool,
     opaque: bool,
     macro_input: Option<RangeU32>,
+}
+
+/// The typed grammar already delimits USING_PARAM at commas and the closing
+/// parenthesis. Recognize only a single bare binding there, preserving all
+/// original tokens and source coordinates, including the contextual name `in`.
+pub(crate) fn shorthand_param(words: &[u32], clause: u32, start: u32, end: u32) -> bool {
+    let kind = |at| words.get(wide(at)).copied().map(parser::word_kind);
+    clause.checked_add(1).is_some_and(|open| open < start && kind(open) == Some(K::L_PAREN))
+        && start.checked_add(1) == Some(end)
+        && matches!(kind(start), Some(K::IDENT | K::IN_KW))
+        && matches!(kind(end), Some(K::COMMA | K::R_PAREN))
+}
+
+/// Source lowering, direct signature/body parsing and macro replay must see
+/// the same events. The parser currently requires an explicit type. Recognize
+/// its complete recovery sequence for a parenthesized shorthand binding,
+/// leaving every other diagnostic and all token coordinates untouched.
+pub(crate) struct BindingStream {
+    at: usize,
+    depth: usize,
+    // PARSER_DEPTH_LIMIT bounds nested clauses. Iterative postfix chains can
+    // still put a clause at an arbitrarily large event depth.
+    clause_depths: [usize; 256],
+    clause_paren: [u64; 4],
+    clause_len: usize,
+    pending: BindingStep,
+}
+
+impl Default for BindingStream {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            depth: 0,
+            clause_depths: [0; 256],
+            clause_paren: [0; 4],
+            clause_len: 0,
+            pending: BindingStep::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+enum BindingStep {
+    #[default]
+    Parser,
+    Name,
+    Ident,
+    Exit,
+}
+
+impl BindingStream {
+    fn current_clause_parenthesized(&self) -> bool {
+        let Some(top) = self.clause_len.checked_sub(1) else { return false };
+        self.clause_depths.get(top) == Some(&(self.depth - 1))
+            && self.clause_paren.get(top / 64)
+                .is_some_and(|&word| word & (1u64 << (top % 64)) != 0)
+    }
+
+    pub(crate) fn next<'a>(&mut self, output: &'a parser::Output) -> Option<OutlineStep<'a>> {
+        match self.pending {
+            BindingStep::Name => {
+                self.pending = BindingStep::Ident;
+                return Some(OutlineStep::Step(Step::Enter { kind: K::NAME }));
+            }
+            BindingStep::Ident => {
+                self.pending = BindingStep::Exit;
+                return Some(OutlineStep::Step(Step::Token { kind: K::IDENT, n_input_tokens: 1 }));
+            }
+            BindingStep::Exit => {
+                self.pending = BindingStep::Parser;
+                return Some(OutlineStep::Step(Step::Exit));
+            }
+            BindingStep::Parser => {}
+        }
+        let (step, next) = output.step(self.at)?;
+        self.at = next;
+        match &step {
+            OutlineStep::Step(Step::Enter { kind }) => {
+                self.depth += 1;
+                if *kind == K::USING_CLAUSE {
+                    if let (Some(depth), Some(paren)) = (
+                        self.clause_depths.get_mut(self.clause_len),
+                        self.clause_paren.get_mut(self.clause_len / 64),
+                    ) {
+                        *depth = self.depth;
+                        let mask = 1u64 << (self.clause_len % 64);
+                        if parenthesized_clause(output, next) {
+                            *paren |= mask;
+                        } else {
+                            *paren &= !mask;
+                        }
+                        self.clause_len += 1;
+                    }
+                } else if *kind == K::USING_PARAM && self.current_clause_parenthesized() {
+                    if let Some(exit) = shorthand_exit(output, next) {
+                        self.at = exit;
+                        self.pending = BindingStep::Name;
+                    }
+                }
+                return Some(step);
+            }
+            OutlineStep::Step(Step::Exit) => {
+                self.depth = self.depth.saturating_sub(1);
+            }
+            OutlineStep::Step(Step::FloatSplit { ends_in_dot }) => {
+                self.depth = self.depth.saturating_sub(if *ends_in_dot { 1 } else { 2 });
+            }
+            OutlineStep::Step(Step::Token { .. } | Step::Error { .. }) | OutlineStep::Lazy { .. } => {
+                return Some(step);
+            }
+        }
+        while let Some(top) = self.clause_len.checked_sub(1) {
+            if self.clause_depths.get(top).is_some_and(|&d| d > self.depth) {
+                self.clause_len = top;
+            } else {
+                break;
+            }
+        }
+        Some(step)
+    }
+}
+
+fn parenthesized_clause(output: &parser::Output, next: usize) -> bool {
+    output.step(next).and_then(|(_, after)| output.step(after))
+        .is_some_and(|(open, _)| matches!(open, OutlineStep::Step(Step::Token { kind: K::L_PAREN, .. })))
+}
+
+fn shorthand_exit(output: &parser::Output, mut at: usize) -> Option<usize> {
+    let mut take = || {
+        let (OutlineStep::Step(step), next) = output.step(at)? else { return None };
+        at = next;
+        Some(step)
+    };
+    let Step::Enter { kind } = take()? else { return None };
+    if kind == K::NAME {
+        if take()? != (Step::Token { kind: K::IDENT, n_input_tokens: 1 }) { return None; }
+    } else if kind != K::ERROR || take()? != (Step::Error { msg: "expected a name" })
+        || take()? != (Step::Token { kind: K::IN_KW, n_input_tokens: 1 })
+    {
+        return None;
+    }
+    if take()? != Step::Exit || take()? != (Step::Error { msg: "expected `:`" })
+        || take()? != (Step::Error { msg: "expected type" }) { return None; }
+    let (OutlineStep::Step(Step::Exit), after) = output.step(at)? else { return None };
+    matches!(output.step(after)?.0, OutlineStep::Step(Step::Token { kind: K::COMMA | K::R_PAREN, .. }))
+        .then_some(at)
 }
 
 /// Parser lowering's reusable temporary storage. The resulting file owns its own columns.
@@ -53,73 +247,137 @@ impl<'a> OutlineScratch<'a> {
     }
 }
 
-pub(crate) fn parse(text: &str, edition: Edition, ext: Extensions, outline: bool)
+pub(crate) fn parse(text: &str, edition: Edition, ext: Extensions, verification: parser::VerificationEnabled, outline: bool)
     -> Result<ZirFile, ParseError> using alloc: Alloc<'_>
 {
-    parse_entry_in::<SideBySide, ByTokens>(text, edition, ext, TopEntryPoint::SourceFile,
+    parse_entry_in::<SideBySide, ByTokens>(text, edition, ext, verification, TopEntryPoint::SourceFile,
         outline, outline, &mut OutlineScratch::new_in(alloc))
 }
 
+/// Return ownership only once every requested column has been filled.
+pub(crate) fn fill_file(
+    #[blaze::consumes] file: ZirFile, fill: impl FnOnce(&mut ZirFile) -> Result<(), ParseError>,
+) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
+    let mut file = crate::scratch::guard(file, alloc);
+    fill(&mut file)?;
+    Ok(file.into_inner())
+}
+
 pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
-    text: &str, edition: Edition, ext: Extensions, entry: TopEntryPoint, outline: bool, recover: bool,
+    text: &str, edition: Edition, ext: Extensions, verification: parser::VerificationEnabled,
+    entry: TopEntryPoint, outline: bool, recover: bool,
     scratch: &mut OutlineScratch<'_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-    if text.len() > u32::MAX as usize { return Err(ParseError::TooLarge); }
+    let source_len = offset(text.len())?;
     let lexed = LexedStr::new(edition, text);
     if !recover {
         if let Some((token, message)) = lexed.errors().next() {
-            return Err(ParseError::Syntax { byte: lexed.text_start(token) as u32,
+            return Err(ParseError::Syntax { byte: offset(lexed.text_start(token))?,
                 message: parser::Message::Owned(message.into()) });
         }
     }
-    let mut file = LinearGuard::new(ZirFile::empty(edition, ext), move |f: ZirFile| f.drop_with(alloc));
-    file.source_len = text.len() as u32;
-    file.strings.extend_from_slice(text.as_bytes());
-    // The string pool begins with the original source. Every token range points into it:
-    // macros retain exact source spelling while normalized hashes read lexemes only.
-    append_lexed_tokens(&mut file, &lexed);
-    lower_tokens_in::<C, F>(LinearGuard::dismiss(file), entry, outline, recover, Some(&lexed), scratch)
+    let file = fill_file(ZirFile::empty(edition, ext), |file| {
+        file.verification = verification;
+        file.source_len = source_len;
+        // Keep original spellings at the start of the pool for macro token ranges.
+        file.strings.try_extend_from_slice(text.as_bytes()).map_err(ParseError::allocation)?;
+        append_lexed_tokens(file, &lexed)
+    })?;
+    lower_tokens_in::<C, F>(file, entry, outline, recover, Some(&lexed), false, scratch)
 }
 
-pub(crate) fn append_lexed_tokens(file: &mut ZirFile, lexed: &LexedStr<'_>) using alloc: Alloc<'_> {
+pub(crate) fn append_lexed_tokens(
+    file: &mut ZirFile, lexed: &LexedStr<'_>,
+) -> Result<(), ParseError> using alloc: Alloc<'_> {
     // Upper bound on non-trivia tokens (+ 4 EOF pad words for parsing): avoids interleaved
     // bump-arena doubling reallocations on `raw_tokens` and `token_ranges`.
     let est = lexed.len();
-    file.raw_tokens.reserve(est.saturating_add(Tokens::PAD));
-    file.token_ranges.reserve(est);
+    file.raw_tokens.try_reserve(est.saturating_add(Tokens::PAD)).map_err(ParseError::allocation)?;
+    file.token_ranges.try_reserve(est).map_err(ParseError::allocation)?;
     lexed.each_input_token(file.edition, &mut parser::Joiner::new(), |word, range, joint| {
+        // LexedStr guarantees every endpoint fits in its u32 source coordinate space.
+        let (Ok(start), Ok(end)) = (u32::try_from(range.start), u32::try_from(range.end)) else {
+            // Preserve column alignment and let the checked range walk reject this row.
+            file.raw_tokens.push(word);
+            file.token_ranges.push(RangeU32 { start: NONE, end: 0 });
+            return;
+        };
         if joint {
             if let Some(last) = file.raw_tokens.last_mut() { *last |= parser::JOINT; }
         }
         file.raw_tokens.push(word);
-        file.token_ranges.push(RangeU32 { start: range.start as u32, end: range.end as u32 });
+        file.token_ranges.push(RangeU32 { start, end });
     });
+    Ok(())
 }
 
 /// Lower a slab holding spellings and parser words, before any parser events are consumed.
 pub(crate) fn lower_tokens(
-    #[blaze::consumes] file: ZirFile, entry: TopEntryPoint, outline: bool,
+    #[blaze::consumes] file: ZirFile, entry: TopEntryPoint, in_comptime: bool,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
     lower_tokens_in::<SideBySide, ByTokens>(
-        file, entry, outline, entry == TopEntryPoint::MacroItems, None, &mut OutlineScratch::new_in(alloc),
+        file, entry, false, entry == TopEntryPoint::MacroItems, None, in_comptime, &mut OutlineScratch::new_in(alloc),
     )
 }
 
 pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     #[blaze::consumes] file: ZirFile, entry: TopEntryPoint, outline: bool, recover: bool,
     lexed: Option<&LexedStr<'_>>,
+    in_comptime: bool,
     scratch: &mut OutlineScratch<'_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-    let mut owner = LinearGuard::new(file, move |f: ZirFile| f.drop_with(alloc));
-    let file = &mut *owner;
-    let line_starts = &mut file.line_starts;
-    line_starts.reserve((file.source_len as usize / 32).max(16));
-    line_starts.push(0);
-    for_each_newline(&file.strings[..file.source_len as usize], |newline| {
-        line_starts.push((newline + 1) as u32);
-    });
+    fill_file(file, |file| {
+        lower_columns::<C, F>(file, entry, outline, recover, lexed, in_comptime, scratch)
+    })
+}
+
+fn lower_columns<C: Compress, F: Feed>(
+    file: &mut ZirFile, entry: TopEntryPoint, outline: bool, recover: bool,
+    lexed: Option<&LexedStr<'_>>,
+    in_comptime: bool,
+    scratch: &mut OutlineScratch<'_>,
+) -> Result<(), ParseError> using alloc: Alloc<'_> {
     let token_count = file.raw_tokens.len();
-    file.raw_tokens.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+    let token_limit = offset(token_count)?;
+    if token_count != file.token_ranges.len() {
+        return Err(ParseError::BadExpansion("inconsistent token columns"));
+    }
+    if file.raw_tokens.iter().any(|&word| !crate::body::valid_word(word) || parser::word_kind(word).is_trivia()) {
+        return Err(ParseError::BadExpansion("invalid parser token word"));
+    }
+    let text = source_text(file)?;
+    if file.token_ranges.iter().any(|range| text.get(range.as_range()).is_none()) {
+        return Err(ParseError::BadExpansion("invalid token byte range"));
+    }
+    let verification = if !file.verification.is_enabled()
+        && (file.rendered_expansion || entry == TopEntryPoint::MacroItems)
+    {
+        crate::detect_verification_enabled(text)
+    } else {
+        file.verification
+    };
+    file.verification = verification;
+    let source = file.strings.get(..wide(file.source_len)).ok_or(INVALID_ROW)?;
+    let line_starts = &mut file.line_starts;
+    line_starts.try_reserve((source.len() / 32).max(16)).map_err(ParseError::allocation)?;
+    line_starts.push(0);
+    let mut lines: Result<(), ParseError> = Ok(());
+    for_each_newline(source, |newline| {
+        match offset(newline.saturating_add(1)) {
+            Ok(start) => {
+                if lines.is_ok() {
+                    lines = line_starts.try_push(start).map_err(ParseError::refused);
+                }
+            }
+            Err(err) => lines = Err(err),
+        }
+    });
+    lines?;
+    let advance = |at: u32, count: u32| {
+        at.checked_add(count).filter(|&end| end <= token_limit)
+            .ok_or(ParseError::BadExpansion("parser event exceeds token stream"))
+    };
+    file.raw_tokens.try_extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]).map_err(ParseError::allocation)?;
     let (output, surface) = if matches!(entry, TopEntryPoint::SourceFile | TopEntryPoint::MacroItems) {
         let bodies = if outline { crate::Bodies::Skipped } else { crate::Bodies::Parsed };
         let (output, surface) = crate::file_items::project::<C, F>(file, entry, bodies, lexed, &mut scratch.surface);
@@ -128,7 +386,11 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
         // A direct expansion is one parser stream. A block sliced out of a source
         // or rendered item keeps the fragment boundaries of its enclosing parse.
         let fragments = file.rendered_expansion || file.token_contexts.is_empty();
-        let tokens = Tokens::new(&file.raw_tokens, fragments).with_extensions(file.extensions);
+        let mut adapted = crate::scratch::vector::<u32>(scratch.spans.alloc());
+        let tokens = crate::syntax::metatype_tokens(
+            Tokens::new(&file.raw_tokens, fragments), &file.raw_tokens, fragments,
+            file.extensions, in_comptime, &mut adapted,
+        ).with_verification(file.verification);
         let output = if outline { entry.parse_outline(tokens) } else { entry.parse(tokens) };
         (output, None)
     };
@@ -145,21 +407,23 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     } else {
         token_count.saturating_mul(2).saturating_add(16)
     };
-    file.tags.reserve(est_insts);
-    file.flags.reserve(est_insts);
-    file.data.reserve(est_insts);
-    file.inst_tokens.reserve(est_insts);
-    file.inst_item.reserve(est_insts);
+    file.tags.try_reserve(est_insts).map_err(ParseError::allocation)?;
+    file.flags.try_reserve(est_insts).map_err(ParseError::allocation)?;
+    file.data.try_reserve(est_insts).map_err(ParseError::allocation)?;
+    file.inst_tokens.try_reserve(est_insts).map_err(ParseError::allocation)?;
+    file.inst_item.try_reserve(est_insts).map_err(ParseError::allocation)?;
     // Scratch can be reused with a different output allocator.
     let scratch_alloc = spans.alloc();
-    with alloc = scratch_alloc { spans.reserve(est_insts) }
+    let reserved = with alloc = scratch_alloc { spans.try_reserve(est_insts) };
+    reserved.map_err(ParseError::allocation)?;
     let mut at = 0u32;
     let mut current_item = NONE;
     let mut record_opaque = false;
     // BPT1 encodes a forest. Node zero is the first actual item, if any.
     let mut topology = crate::BpTreeBuilder::new();
     {
-        for step in output.steps() {
+        let mut steps = BindingStream::default();
+        while let Some(step) = steps.next(&output) {
             // Opaque macro/attribute roots stay one instruction. Remember their exact
             // inner parser events for body lowering, including composite tokens.
             if record_opaque && stack.last().is_some_and(|frame| frame.opaque) {
@@ -167,7 +431,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     let root_exit = matches!(event, Step::Exit) && stack.last().is_some_and(|frame| frame.inst != NONE);
                     if !root_exit {
                         with alloc = scratch_alloc {
-                            OpaqueEvent::push(opaque_events, event, file.raw_tokens.get(at as usize).copied());
+                            OpaqueEvent::push(opaque_events, event, file.raw_tokens.get(wide(at)).copied()).map_err(ParseError::allocation)?;
                         }
                     }
                 }
@@ -180,33 +444,38 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     }
                     if !stack.last().is_some_and(|frame| frame.opaque) {
                         push_inst(file, spans, ZirTag::Syntax, 0,
-                            K::ERROR as u64 | (1 << 32) | PARSE_ERROR,
-                            RangeU32 { start: at, end: at }, current_item);
+                            u64::from(u16::from(K::ERROR)) | (1 << 32) | PARSE_ERROR,
+                            RangeU32 { start: at, end: at }, current_item)?;
                     }
                 }
                 OutlineStep::Step(Step::Enter { kind }) => {
+                    if stack.len() >= MAX_OPEN_NODES {
+                        return Err(ParseError::TooLarge);
+                    }
                     let suppressed = stack.last().is_some_and(|p| p.opaque);
                     let parent = stack.last().map(|p| p.kind);
                     let own_kind = if suppressed { None } else { item_kind(kind, parent) };
                     let previous_item = current_item;
                     let own_item = own_kind.is_some();
                     if let Some(item_kind) = own_kind {
-                        let node = topology.open().map_err(|_| ParseError::TooLarge)?;
+                        let node = topology.open().map_err(ParseError::topology)?;
                         if node == 0 {
                             let count = surface.as_ref().map_or_else(|| (token_count / 32).max(8), |s| s.len());
-                            reserve_items(file, count);
+                            reserve_items(file, count)?;
                         }
-                        current_item = add_item(file, item_kind, current_item, at);
-                        debug_assert_eq!(node, current_item);
+                        current_item = add_item(file, item_kind, current_item, at)?;
+                        if node != current_item {
+                            return Err(ParseError::BadExpansion("inconsistent item topology"));
+                        }
                         if previous_item != NONE {
-                            file.item_flags[previous_item as usize] |= item_flags::HAS_INNER_ITEMS;
+                            *file.item_flags.get_mut(wide(previous_item)).ok_or(INVALID_ROW)? |= item_flags::HAS_INNER_ITEMS;
                         }
                     }
-                    let start = file.tags.len() as u32;
+                    let start = offset(file.tags.len())?;
                     if !suppressed && current_item != NONE && is_body(kind, parent, file, at) {
-                        set_body(file, current_item, start, at);
+                        set_body(file, current_item, start, at)?;
                     }
-                    let mut tag = tag(kind);
+                    let mut tag = tag(kind, own_kind);
                     let mut opaque = suppressed || kind == K::MACRO_CALL
                         || (kind == K::TOKEN_TREE && matches!(parent, Some(K::MACRO_RULES | K::MACRO_DEF)));
                     if kind == K::ATTR && !suppressed {
@@ -214,7 +483,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                         tag = attr.0;
                         opaque |= tag == ZirTag::MacroCall;
                         if current_item != NONE {
-                            file.item_flags[current_item as usize] |= attr.1;
+                            *file.item_flags.get_mut(wide(current_item)).ok_or(INVALID_ROW)? |= attr.1;
                         }
                     }
                     if opaque && !suppressed {
@@ -222,18 +491,19 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                         record_opaque = tag == ZirTag::MacroCall;
                     }
                     let inst = if suppressed { NONE } else {
-                        push_inst(file, spans, tag, 0, kind as u64,
-                            RangeU32 { start: at, end: at }, current_item)
+                        push_inst(file, spans, tag, 0, u64::from(u16::from(kind)),
+                            RangeU32 { start: at, end: at }, current_item)?
                     };
                     if kind == K::MACRO_CALL && !suppressed && current_item != NONE {
-                        file.item_flags[current_item as usize] |= item_flags::HAS_MACRO_CALL;
+                        *file.item_flags.get_mut(wide(current_item)).ok_or(INVALID_ROW)? |= item_flags::HAS_MACRO_CALL;
                     }
-                    with alloc = scratch_alloc {
-                        stack.push(Frame {
+                    let pushed = with alloc = scratch_alloc {
+                        stack.try_push(Frame {
                             kind, inst, token: at, item: current_item, previous_item, own_item, opaque,
                             macro_input: None,
-                        });
-                    }
+                        })
+                    };
+                    pushed.map_err(ParseError::refused)?;
                 }
                 OutlineStep::Step(Step::Exit) => {
                     let Some(frame) = stack.pop() else {
@@ -245,43 +515,53 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                         }
                     }
                     if frame.inst != NONE {
-                        finish_node(file, spans, &frame, stack, at, opaque_events);
+                        finish_node(file, spans, &frame, stack, at, opaque_events)?;
                     }
                     if frame.own_item {
-                        topology.close().map_err(|_| ParseError::BadExpansion("unbalanced item events"))?;
-                        finish_item(file, frame.item, at);
+                        topology.close().map_err(ParseError::topology)?;
+                        finish_item(file, frame.item, at)?;
                         current_item = frame.previous_item;
                     }
                 }
                 OutlineStep::Step(Step::Token { kind, n_input_tokens }) => {
-                    let end = at + n_input_tokens as u32;
+                    let end = advance(at, u32::from(n_input_tokens))?;
                     if !stack.last().is_some_and(|f| f.opaque) {
                         if let Some(frame) = stack.last() {
-                            let modifier = match (frame.kind, kind) {
-                                (K::CLOSURE_EXPR | K::BLOCK_EXPR, K::MOVE_KW) => flags::MOVE,
-                                (K::FN | K::BLOCK_EXPR | K::TRAIT | K::IMPL | K::EXTERN_BLOCK | K::STATIC, K::UNSAFE_KW) => flags::UNSAFE,
-                                (K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR | K::CONST, K::CONST_KW) => flags::CONST,
-                                (K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR, K::ASYNC_KW) => flags::ASYNC,
-                                _ => 0,
+                            let modifier = if kind == K::MOVE_KW
+                                && matches!(frame.kind, K::CLOSURE_EXPR | K::BLOCK_EXPR)
+                            {
+                                flags::MOVE
+                            } else if kind == K::UNSAFE_KW
+                                && matches!(frame.kind, K::FN | K::BLOCK_EXPR | K::TRAIT
+                                    | K::IMPL | K::EXTERN_BLOCK | K::STATIC)
+                            {
+                                flags::UNSAFE
+                            } else if kind == K::COMPTIME_KW && matches!(frame.kind, K::FN | K::PARAM) {
+                                flags::COMPTIME
+                            } else if kind == K::PURE_KW && frame.kind == K::FN {
+                                flags::PURE
+                            } else if kind == K::CONST_KW
+                                && matches!(frame.kind, K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR | K::CONST)
+                            {
+                                flags::CONST
+                            } else if kind == K::ASYNC_KW
+                                && matches!(frame.kind, K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR)
+                            {
+                                flags::ASYNC
+                            } else {
+                                0
                             };
-                            file.flags[frame.inst as usize] |= modifier;
-                            if frame.kind == K::VISIBILITY && kind == K::PUB_KW {
-                                if let [.., item, _] = stack.as_slice() {
-                                    if item.own_item {
-                                        file.flags[item.inst as usize] |= flags::PUBLIC;
-                                    }
-                                }
-                            }
+                            *file.flags.get_mut(wide(frame.inst)).ok_or(INVALID_ROW)? |= modifier;
                         }
                         if kind == K::EQ && stack.last().is_some_and(|f| matches!(f.kind, K::CONST | K::STATIC)) {
-                            let inst = file.tags.len() as u32;
-                            set_body(file, current_item, inst, at);
+                            let inst = offset(file.tags.len())?;
+                            set_body(file, current_item, inst, at)?;
                         }
                         if kind == K::EQ && stack.last().is_some_and(|f| f.kind == K::TRAIT && f.own_item) {
-                            file.item_kind[current_item as usize] = ItemKind::TraitAlias as u8;
+                            *file.item_kind.get_mut(wide(current_item)).ok_or(INVALID_ROW)? = ItemKind::TraitAlias.byte();
                         }
-                        push_inst(file, spans, ZirTag::Token, flags::TOKEN, kind as u64,
-                            RangeU32 { start: at, end }, current_item);
+                        push_inst(file, spans, ZirTag::Token, flags::TOKEN, u64::from(u16::from(kind)),
+                            RangeU32 { start: at, end }, current_item)?;
                     }
                     at = end;
                 }
@@ -289,63 +569,69 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     if n_input_tokens < 2 {
                         return Err(ParseError::BadExpansion("a deferred body needs its raw parser words"));
                     }
-                    let end = at + n_input_tokens;
+                    let end = advance(at, n_input_tokens)?;
                     if stack.last().is_some_and(|frame| frame.opaque) {
                         // Only an attribute value can have parsed Rust syntax inside
                         // an opaque root. The machine skips that value as a unit.
                         if record_opaque {
                             with alloc = scratch_alloc {
-                                OpaqueEvent::push(opaque_events, &Step::Enter { kind }, None);
+                                OpaqueEvent::push(opaque_events, &Step::Enter { kind }, None).map_err(ParseError::allocation)?;
                                 for t in at..end {
-                                    let raw = file.raw_tokens[t as usize];
+                                    let raw = *file.raw_tokens.get(wide(t)).ok_or(INVALID_ROW)?;
                                     let token = Step::Token { kind: parser::word_kind(raw), n_input_tokens: 1 };
-                                    OpaqueEvent::push(opaque_events, &token, Some(raw));
+                                    OpaqueEvent::push(opaque_events, &token, Some(raw)).map_err(ParseError::allocation)?;
                                 }
-                                OpaqueEvent::push(opaque_events, &Step::Exit, None);
+                                OpaqueEvent::push(opaque_events, &Step::Exit, None).map_err(ParseError::allocation)?;
                             }
                         }
                         at = end;
                         continue;
                     }
-                    let start = file.tags.len() as u32;
-                    set_body(file, current_item, start, at);
+                    let start = offset(file.tags.len())?;
+                    set_body(file, current_item, start, at)?;
                     let mut lazy_flags = item_flags::LAZY_BODY;
-                    let lazy = push_inst(file, spans, ZirTag::LazyBody, 0, kind as u64,
-                        RangeU32 { start: at, end }, current_item);
+                    let lazy = push_inst(file, spans, ZirTag::LazyBody, 0, u64::from(u16::from(kind)),
+                        RangeU32 { start: at, end }, current_item)?;
                     // Raw token rows make AIR/token lint traversal useful before a body is
                     // requested. No expression syntax is parsed, and no placeholder semantics
                     // are invented. The deferred body is visibly marked by LazyBody.
                     for t in at..end {
-                        let kind = parser::word_kind(file.raw_tokens[t as usize]);
+                        let kind = parser::word_kind(*file.raw_tokens.get(wide(t)).ok_or(INVALID_ROW)?);
                         // Derive conservative outline flags from the same raw token.
                         if current_item != NONE {
-                            lazy_flags |= match kind {
-                                K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::IMPL_KW | K::MOD_KW |
-                                K::TRAIT_KW | K::CONST_KW | K::STATIC_KW | K::TYPE_KW => item_flags::HAS_INNER_ITEMS,
-                                K::BANG => item_flags::HAS_MACRO_CALL,
-                                _ => 0,
-                            };
+                            // A metatype path or tail value starts no local declaration.
+                            let alias = kind == K::TYPE_KW && file.raw_tokens.get(wide(t + 1))
+                                .is_some_and(|&next| matches!(parser::word_kind(next), K::IDENT | K::CONST_KW));
+                            if alias || matches!(kind, K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::IMPL_KW
+                                | K::MOD_KW | K::TRAIT_KW | K::CONST_KW | K::STATIC_KW)
+                            {
+                                lazy_flags |= item_flags::HAS_INNER_ITEMS;
+                            } else if kind == K::BANG {
+                                lazy_flags |= item_flags::HAS_MACRO_CALL;
+                            }
                         }
                         push_inst(file, spans, ZirTag::Token, flags::TOKEN,
-                            kind as u64,
-                            RangeU32 { start: t, end: t + 1 }, current_item);
+                            u64::from(u16::from(kind)),
+                            RangeU32 { start: t, end: t + 1 }, current_item)?;
                     }
-                    file.data[lazy as usize] |= ((file.tags.len() as u64 - lazy as u64) << 32);
+                    let count = offset(file.tags.len())?.checked_sub(lazy).ok_or(INVALID_ROW)?;
+                    *file.data.get_mut(wide(lazy)).ok_or(INVALID_ROW)? |= u64::from(count) << 32;
                     if current_item != NONE {
-                        file.item_flags[current_item as usize] |= lazy_flags;
-                        file.item_body_range[current_item as usize].end = file.tags.len() as u32;
+                        *file.item_flags.get_mut(wide(current_item)).ok_or(INVALID_ROW)? |= lazy_flags;
+                        file.item_body_range.get_mut(wide(current_item)).ok_or(INVALID_ROW)?.end = offset(file.tags.len())?;
                     }
                     at = end;
                 }
                 OutlineStep::Step(Step::FloatSplit { ends_in_dot }) => {
+                    let end = advance(at, 1)?;
                     // The parser consumes one lexical float for x.0.1. Preserve it exactly
                     // once; FIELD_EXPR rows retain its structural interpretation.
                     if !stack.last().is_some_and(|f| f.opaque) {
                         push_inst(file, spans, ZirTag::Token, flags::TOKEN,
-                            K::FLOAT_NUMBER as u64 | FLOAT_SPLIT | if ends_in_dot { ENDS_IN_DOT } else { 0 },
-                            RangeU32 { start: at, end: at + 1 }, current_item);
+                            u64::from(u16::from(K::FLOAT_NUMBER)) | FLOAT_SPLIT | if ends_in_dot { ENDS_IN_DOT } else { 0 },
+                            RangeU32 { start: at, end }, current_item)?;
                     }
-                    at += 1;
+                    at = end;
                     // FloatSplit implicitly closes one or two nodes, as Output's contract
                     // specifies. Their end is the split token's end, not the next token.
                     for _ in 0..if ends_in_dot { 1 } else { 2 } {
@@ -353,85 +639,101 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                             return Err(ParseError::BadExpansion("a float split must close its field nodes"));
                         };
                         if frame.inst != NONE {
-                            finish_node(file, spans, &frame, stack, at, opaque_events);
+                            finish_node(file, spans, &frame, stack, at, opaque_events)?;
                         }
                     }
                 }
             }
         }
-        if at as usize != token_count || !stack.is_empty() {
+        if wide(at) != token_count || !stack.is_empty() {
             return Err(ParseError::BadExpansion("parser did not consume the complete token stream"));
         }
-        let tree = topology.finish().map_err(|_| ParseError::BadExpansion("invalid item topology"))?;
-        file.item_bp_bytes.extend_from_slice(tree.as_bytes());
+        let tree = topology.finish().map_err(ParseError::topology)?;
+        file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(ParseError::allocation)?;
     }
     // Rendered expansions hand the projected rows from this scratch directly to their
     // consumer. Persisting a second copy of those same rows would do no work for that path.
     if let Some(surface) = surface.filter(|_| !file.rendered_expansion) {
-        let text = core::str::from_utf8(&file.strings[..file.source_len as usize]).expect("source UTF-8");
+        let text = source_text(file)?;
         let id = blaze_ids::ContentId::of(crate::FILE_ITEMS_DOMAIN, text.as_bytes());
         let encoded = surface.to_file_items(text, id, alloc).map_err(ParseError::Surface)?;
         file.surface_digest = surface.surface().0;
-        file.surface_names.reserve(surface.len());
-        file.surface_names.extend_from_iter((0..surface.len()).map(|index| {
-            surface.names_digest(blaze_surface::ItemIndex(index as u32)).0
-        }));
+        file.surface_names.try_reserve(surface.len()).map_err(ParseError::allocation)?;
+        for index in 0..offset(surface.len())? {
+            file.surface_names.push(surface.names_digest(blaze_surface::ItemIndex(index)).0);
+        }
         let record = blaze_surface::OwnedFileItems::copy_from(&encoded).map_err(ParseError::SurfaceRecord)?;
         blaze_own::replace_linear(&mut file.surface_record, Some(record)).drop_with(alloc);
     }
-    finish_spans(file, spans);
+    finish_spans(file, spans)?;
     crate::fingerprint::compute_file_fingerprints_with::<crate::fingerprint::CanonicalPolicy>(file);
-    Ok(LinearGuard::dismiss(owner))
+    Ok(())
 }
 
 fn token_start(file: &ZirFile, token: u32) -> u32 {
-    file.token_ranges.get(token as usize).map_or(file.source_len, |r| r.start)
+    file.token_ranges.get(wide(token)).map_or(file.source_len, |r| r.start)
 }
 fn token_end(file: &ZirFile, token: u32) -> u32 {
-    if token == 0 { 0 } else { file.token_ranges[(token - 1) as usize].end }
+    token.checked_sub(1).and_then(|i| file.token_ranges.get(wide(i))).map_or(0, |r| r.end)
 }
-fn token_text(file: &ZirFile, token: u32) -> &str {
-    let range = file.token_ranges[token as usize];
-    // Source was validated before the lexer supplied UTF-8 token boundaries.
-    core::str::from_utf8(&file.strings[range.as_range()]).expect("lexer UTF-8 boundary")
+/// Attribute matching reads identifier names. The underlying token spelling
+/// stays intact for macro inputs, diagnostics and fingerprints.
+pub(crate) fn token_text(file: &ZirFile, token: u32) -> &str {
+    let Some(range) = file.token_ranges.get(wide(token)) else { return ""; };
+    let Some(bytes) = file.strings.get(range.as_range()) else { return ""; };
+    let Ok(text) = core::str::from_utf8(bytes) else { return ""; };
+    if file.raw_tokens.get(wide(token)).is_some_and(|&raw| parser::word_kind(raw) == K::IDENT) {
+        text.strip_prefix("r#").unwrap_or(text)
+    } else {
+        text
+    }
 }
 
 #[blaze::max_complexity(O(1))]
 fn push_inst(file: &mut ZirFile, spans: &mut Guarded<'_, Vec<ItemSpan>>, tag: ZirTag, flag: u8,
-    data: u64, tokens: RangeU32, item: u32) -> u32 using alloc: Alloc<'_> {
-    let inst = file.tags.len() as u32;
-    file.tags.push(tag as u8); file.flags.push(flag); file.data.push(data);
-    file.inst_tokens.push(tokens); file.inst_item.push(item);
+    data: u64, tokens: RangeU32, item: u32) -> Result<u32, ParseError> using alloc: Alloc<'_> {
+    let inst = offset(file.tags.len())?;
+    if inst == NONE { return Err(ParseError::TooLarge); }
+    file.tags.try_push(tag.byte()).map_err(ParseError::refused)?;
+    file.flags.try_push(flag).map_err(ParseError::refused)?;
+    file.data.try_push(data).map_err(ParseError::refused)?;
+    file.inst_tokens.try_push(tokens).map_err(ParseError::refused)?;
+    file.inst_item.try_push(item).map_err(ParseError::refused)?;
     with alloc = spans.alloc() {
-        spans.push(ItemSpan { lo: token_start(file, tokens.start),
-            hi: if tokens.is_empty() { token_start(file, tokens.start) } else { token_end(file, tokens.end) } });
+        spans.try_push(ItemSpan { lo: token_start(file, tokens.start),
+            hi: if tokens.is_empty() { token_start(file, tokens.start) } else { token_end(file, tokens.end) } })
+            .map_err(ParseError::refused)?;
     }
-    inst
+    Ok(inst)
 }
 
-fn reserve_items(file: &mut ZirFile, count: usize) using alloc: Alloc<'_> {
-    file.item_kind.reserve(count);
-    file.item_flags.reserve(count);
-    file.item_parent.reserve(count);
-    file.item_metadata.reserve(count);
-    file.item_name.reserve(count);
-    file.item_disambig.reserve(count);
-    file.item_sig_range.reserve(count);
-    file.item_body_range.reserve(count);
-    file.item_tokens.reserve(count);
-    file.item_sig_tokens.reserve(count);
-    file.item_file_starts.reserve(count);
-    file.extra.reserve(count.saturating_mul(2));
+fn reserve_items(file: &mut ZirFile, count: usize) -> Result<(), ParseError> using alloc: Alloc<'_> {
+    file.item_kind.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_flags.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_parent.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_metadata.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_name.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_disambig.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_sig_range.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_body_range.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_tokens.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_sig_tokens.try_reserve(count).map_err(ParseError::allocation)?;
+    file.item_file_starts.try_reserve(count).map_err(ParseError::allocation)?;
+    let words = count.checked_mul(2).ok_or(ParseError::TooLarge)?;
+    file.extra.try_reserve(words).map_err(ParseError::allocation)
 }
 
 #[blaze::max_complexity(O(1))]
-fn add_item(file: &mut ZirFile, kind: ItemKind, parent: u32, token: u32) -> u32 using alloc: Alloc<'_> {
-    let item = file.item_kind.len() as u32;
-    let start = file.tags.len() as u32;
-    let name = file.extra.len() as u32;
+fn add_item(file: &mut ZirFile, kind: ItemKind, parent: u32, token: u32) -> Result<u32, ParseError> using alloc: Alloc<'_> {
+    let item = offset(file.item_kind.len())?;
+    if item == NONE { return Err(ParseError::TooLarge); }
+    let start = offset(file.tags.len())?;
+    let name = offset(file.extra.len())?;
+    name.checked_add(2).ok_or(ParseError::TooLarge)?;
     // item_name is an index of an offset+length pair in the shared extra pool.
+    reserve_items(file, 1)?;
     file.extra.extend_from_slice(&[0, 0]);
-    file.item_kind.push(kind as u8); file.item_flags.push(0); file.item_parent.push(parent);
+    file.item_kind.push(kind.byte()); file.item_flags.push(0); file.item_parent.push(parent);
     file.item_metadata.push(ItemMetadata::default());
     file.item_name.push(name); file.item_disambig.push(0);
     file.item_sig_range.push(RangeU32 { start, end: NONE });
@@ -439,58 +741,87 @@ fn add_item(file: &mut ZirFile, kind: ItemKind, parent: u32, token: u32) -> u32 
     file.item_tokens.push(RangeU32 { start: token, end: token });
     file.item_sig_tokens.push(RangeU32 { start: token, end: NONE });
     file.item_file_starts.push(token_start(file, token));
-    item
+    Ok(item)
 }
 
-fn set_body(file: &mut ZirFile, item: u32, inst: u32, token: u32) {
-    if item == NONE { return; }
-    let i = item as usize;
-    if file.item_body_range[i].start == NONE {
-        file.item_body_range[i].start = inst;
-        file.item_sig_range[i].end = inst;
-        file.item_sig_tokens[i].end = token;
+fn set_body(file: &mut ZirFile, item: u32, inst: u32, token: u32) -> Result<(), ParseError> {
+    if item == NONE { return Ok(()); }
+    let i = wide(item);
+    let body = file.item_body_range.get_mut(i).ok_or(INVALID_ROW)?;
+    if body.start == NONE {
+        body.start = inst;
+        file.item_sig_range.get_mut(i).ok_or(INVALID_ROW)?.end = inst;
+        file.item_sig_tokens.get_mut(i).ok_or(INVALID_ROW)?.end = token;
     }
+    Ok(())
 }
 
-fn finish_item(file: &mut ZirFile, item: u32, token: u32) {
-    let i = item as usize;
-    let end = file.tags.len() as u32;
-    file.item_tokens[i].end = token;
-    if file.item_body_range[i].end == NONE {
-        file.item_body_range[i].end = end;
+fn finish_item(file: &mut ZirFile, item: u32, token: u32) -> Result<(), ParseError> {
+    let i = wide(item);
+    let end = offset(file.tags.len())?;
+    file.item_tokens.get_mut(i).ok_or(INVALID_ROW)?.end = token;
+    let body = file.item_body_range.get_mut(i).ok_or(INVALID_ROW)?;
+    if body.end == NONE { body.end = end; }
+    let signature = file.item_sig_range.get_mut(i).ok_or(INVALID_ROW)?;
+    if signature.end == NONE {
+        signature.end = end;
+        body.start = end;
+        file.item_sig_tokens.get_mut(i).ok_or(INVALID_ROW)?.end = token;
     }
-    if file.item_sig_range[i].end == NONE {
-        file.item_sig_range[i].end = end;
-        file.item_body_range[i].start = end;
-        file.item_sig_tokens[i].end = token;
-    }
+    Ok(())
 }
 
 fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
-    parents: &[Frame], at: u32, opaque_events: &[u32]) using alloc: Alloc<'_> {
-    let i = frame.inst as usize;
-    file.inst_tokens[i].end = at;
-    spans[i].hi = token_end(file, at).max(spans[i].lo);
-    let tag = ZirTag::from_byte(file.tags[i]).expect("builder tag");
-    if frame.item != NONE && file.item_body_range[frame.item as usize].start == frame.inst {
-        file.item_body_range[frame.item as usize].end = file.tags.len() as u32;
+    parents: &[Frame], at: u32, opaque_events: &[u32]) -> Result<(), ParseError> using alloc: Alloc<'_> {
+    let i = wide(frame.inst);
+    file.inst_tokens.get_mut(i).ok_or(INVALID_ROW)?.end = at;
+    let span = spans.get_mut(i).ok_or(INVALID_ROW)?;
+    span.hi = token_end(file, at).max(span.lo);
+    let tag = ZirTag::from_byte(*file.tags.get(i).ok_or(INVALID_ROW)?).ok_or(INVALID_ROW)?;
+    // Only bare pub is public. Wait for the complete visibility node so a
+    // parenthesized tuple field type cannot be mistaken for a restriction.
+    if frame.kind == K::VISIBILITY && frame.token.checked_add(1) == Some(at)
+        && file.raw_tokens.get(wide(frame.token)).is_some_and(|&word| parser::word_kind(word) == K::PUB_KW)
+    {
+        if let Some(item) = parents.last().filter(|p| p.own_item) {
+            *file.flags.get_mut(wide(item.inst)).ok_or(INVALID_ROW)? |= flags::PUBLIC;
+        }
+    }
+    if frame.item != NONE {
+        let body = file.item_body_range.get_mut(wide(frame.item)).ok_or(INVALID_ROW)?;
+        if body.start == frame.inst {
+            body.end = offset(file.tags.len())?;
+        }
     }
     if frame.kind == K::ATTR && frame.item != NONE
-        && parents.last().is_some_and(|p| p.own_item || p.kind == K::ITEM_LIST)
+        && parents.last().is_some_and(|p| p.own_item
+            || matches!(p.kind, K::ITEM_LIST | K::ASSOC_ITEM_LIST | K::EXTERN_ITEM_LIST))
     {
-        let metadata = attribute_metadata(file, frame.token, at, file.item_metadata[frame.item as usize]);
-        file.item_metadata[frame.item as usize] = metadata;
+        let metadata = attribute_metadata(file, frame.token, at, *file.item_metadata.get(wide(frame.item)).ok_or(INVALID_ROW)?);
+        *file.item_metadata.get_mut(wide(frame.item)).ok_or(INVALID_ROW)? = metadata;
         if metadata.blaze & blaze_flags::PURE != 0 {
-            let item_inst = file.item_sig_range[frame.item as usize].start as usize;
-            file.flags[item_inst] |= flags::PURE;
+            let item_inst = wide(file.item_sig_range.get(wide(frame.item)).ok_or(INVALID_ROW)?.start);
+            *file.flags.get_mut(item_inst).ok_or(INVALID_ROW)? |= flags::PURE;
         }
     }
     if tag == ZirTag::MacroCall {
         let input = frame.macro_input.unwrap_or(RangeU32 { start: frame.token, end: at });
-        let delim_token = (input.start..input.end).find(|&t| parser::word_kind(file.raw_tokens[t as usize]).is_l_delimiter());
+        let delimiter = (input.start..input.end).find_map(|t| {
+            let kind = parser::word_kind(*file.raw_tokens.get(wide(t))?);
+            let code = if kind == K::L_PAREN {
+                1
+            } else if kind == K::L_BRACK {
+                2
+            } else if kind == K::L_CURLY {
+                3
+            } else {
+                return None;
+            };
+            Some((t, code))
+        });
         let parent = parents.last().map(|f| f.kind);
         let (place, context_token) = if frame.kind == K::ATTR {
-            let name = delim_token.map_or(frame.token, |open| open + 1);
+            let name = delimiter.map_or(frame.token, |(open, _)| open + 1);
             let place = if name < at && token_text(file, name) == "derive" && !qualified_attribute(file, name) {
                 MacroPlace::Derive
             } else {
@@ -498,70 +829,103 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
             };
             (place, name)
         } else {
-            let place = match parent {
-                Some(K::MACRO_TYPE) => MacroPlace::Type,
-                Some(K::MACRO_PAT) => MacroPlace::Pattern,
-                Some(K::MACRO_EXPR) => MacroPlace::Expression,
-                Some(K::EXPR_STMT | K::STMT_LIST) => MacroPlace::Statement,
-                _ => MacroPlace::Item,
+            let place = if parent == Some(K::MACRO_TYPE) {
+                MacroPlace::Type
+            } else if parent == Some(K::MACRO_PAT) {
+                MacroPlace::Pattern
+            } else if parent == Some(K::MACRO_EXPR) {
+                MacroPlace::Expression
+            } else if matches!(parent, Some(K::EXPR_STMT | K::STMT_LIST)) {
+                MacroPlace::Statement
+            } else {
+                MacroPlace::Item
             };
             (place, frame.token)
         };
-        let delim = delim_token.map_or(0, |t| match parser::word_kind(file.raw_tokens[t as usize]) {
-            K::L_PAREN => 1, K::L_BRACK => 2, K::L_CURLY => 3, _ => 0,
-        });
-        let extra = file.extra.len() as u32;
+        let extra = offset(file.extra.len())?;
+        let event_count = offset(opaque_events.len())?;
+        extra.checked_add(6).and_then(|n| n.checked_add(event_count)).ok_or(ParseError::TooLarge)?;
         let ctx = file.view().token_context(context_token)
             .and_then(blaze_tokens::Ctx::node)
             .unwrap_or(NONE);
-        file.extra.extend_from_slice(&[frame.inst, place as u32, delim as u32,
-            input.start, input.len(), ctx]);
-        file.extra.extend_from_slice(opaque_events);
-        file.data[i] = u64::from(extra) | ((opaque_events.len() as u64) << 32);
+        let delim = delimiter.map_or(0, |(_, code)| code);
+        let place = match place {
+            MacroPlace::Item => 0, MacroPlace::Statement => 1, MacroPlace::Expression => 2,
+            MacroPlace::Pattern => 3, MacroPlace::Type => 4, MacroPlace::Attribute => 5,
+            MacroPlace::Derive => 6,
+        };
+        file.extra.try_extend_from_slice(&[frame.inst, place, delim, input.start, input.len(), ctx])
+            .map_err(ParseError::allocation)?;
+        file.extra.try_extend_from_slice(opaque_events).map_err(ParseError::allocation)?;
+        *file.data.get_mut(i).ok_or(INVALID_ROW)? = u64::from(extra) | (u64::from(event_count) << 32);
     } else {
         // A structural row packs exact syntax kind and its subtree's instruction count.
         // Token rows pack the exact parser token kind; variable operands live in extra.
-        file.data[i] = frame.kind as u64 | ((file.tags.len() as u64 - frame.inst as u64) << 32);
+        let count = offset(file.tags.len())?.checked_sub(frame.inst).ok_or(INVALID_ROW)?;
+        *file.data.get_mut(i).ok_or(INVALID_ROW)? = u64::from(u16::from(frame.kind)) | (u64::from(count) << 32);
     }
     if frame.kind == K::NAME && frame.item != NONE && parents.last().is_some_and(|p| p.own_item) && at > frame.token {
-        let ptr = file.item_name[frame.item as usize] as usize;
-        let start = file.token_ranges[frame.token as usize].start;
-        let end = file.token_ranges[(at - 1) as usize].end;
-        file.extra[ptr] = start; file.extra[ptr + 1] = end - start;
+        let ptr = wide(*file.item_name.get(wide(frame.item)).ok_or(INVALID_ROW)?);
+        let start = file.token_ranges.get(wide(frame.token)).ok_or(INVALID_ROW)?.start;
+        let end = token_end(file, at);
+        let Some([lo, len, ..]) = file.extra.get_mut(ptr..) else { return Err(INVALID_ROW); };
+        *lo = start;
+        *len = end.checked_sub(start).ok_or(INVALID_ROW)?;
     }
+    Ok(())
 }
 
 #[blaze::max_complexity(O(N))]
-fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) using alloc: Alloc<'_> {
-    file.inst_span_delta.reserve(spans.len().saturating_mul(2));
+fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) -> Result<(), ParseError> using alloc: Alloc<'_> {
+    let words = spans.len().checked_mul(2).ok_or(ParseError::TooLarge)?;
+    file.inst_span_delta.try_reserve(words).map_err(ParseError::allocation)?;
     for (i, span) in spans.iter().enumerate() {
-        let item = file.inst_item[i];
-        let base = if item == NONE { 0 } else { file.item_file_starts[item as usize] };
-        let lo = span.lo.saturating_sub(base);
-        let len = span.hi.saturating_sub(span.lo);
-        if lo < u16::MAX as u32 && len < u16::MAX as u32 {
-            file.inst_span_delta.extend_from_slice(&[lo as u16, len as u16]);
+        let item = *file.inst_item.get(i).ok_or(INVALID_ROW)?;
+        let base = if item == NONE { 0 } else { *file.item_file_starts.get(wide(item)).ok_or(INVALID_ROW)? };
+        let lo = span.lo.checked_sub(base).ok_or(INVALID_ROW)?;
+        let len = span.hi.checked_sub(span.lo).ok_or(INVALID_ROW)?;
+        if lo < u32::from(u16::MAX) && len < u32::from(u16::MAX) {
+            file.inst_span_delta.extend_from_slice(&[
+                u16::try_from(lo).map_err(ParseError::size_limit)?,
+                u16::try_from(len).map_err(ParseError::size_limit)?,
+            ]);
         } else {
             file.inst_span_delta.extend_from_slice(&[u16::MAX, u16::MAX]);
-            file.span_overflow_inst.push(i as u32);
-            file.span_overflow.push(ItemSpan { lo, hi: lo + len });
+            file.span_overflow_inst.try_push(offset(i)?).map_err(ParseError::refused)?;
+            file.span_overflow.try_push(ItemSpan { lo, hi: lo.checked_add(len).ok_or(ParseError::TooLarge)? })
+                .map_err(ParseError::refused)?;
         }
     }
+    Ok(())
 }
 
 pub(crate) fn item_kind(kind: K, parent: Option<K>) -> Option<ItemKind> {
-    Some(match kind {
-        K::FN => ItemKind::Fn, K::STRUCT => ItemKind::Struct, K::ENUM => ItemKind::Enum,
-        K::UNION => ItemKind::Union, K::TRAIT => ItemKind::Trait, K::IMPL => ItemKind::Impl,
-        K::MODULE => ItemKind::Mod, K::USE => ItemKind::Use, K::CONST => ItemKind::Const,
-        K::STATIC => ItemKind::Static, K::TYPE_ALIAS => ItemKind::Type,
-        K::MACRO_DEF => ItemKind::MacroDef, K::MACRO_RULES => ItemKind::MacroRules,
-        K::MACRO_CALL if matches!(parent, Some(K::SOURCE_FILE | K::ITEM_LIST | K::ASSOC_ITEM_LIST | K::EXTERN_ITEM_LIST | K::MACRO_ITEMS)) => ItemKind::MacroCall,
-        K::EXTERN_BLOCK => ItemKind::ExternBlock, K::EXTERN_CRATE => ItemKind::ExternCrate,
-        K::MACHINE_DEF => ItemKind::Machine,
-        K::VARIANT => ItemKind::Variant, K::RECORD_FIELD | K::TUPLE_FIELD => ItemKind::Field,
-        _ => return None,
-    })
+    static ITEM_KIND: [Option<ItemKind>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
+        (K::FN, Some(ItemKind::Fn)),
+        (K::STRUCT, Some(ItemKind::Struct)),
+        (K::ENUM, Some(ItemKind::Enum)),
+        (K::UNION, Some(ItemKind::Union)),
+        (K::TRAIT, Some(ItemKind::Trait)),
+        (K::IMPL, Some(ItemKind::Impl)),
+        (K::MODULE, Some(ItemKind::Mod)),
+        (K::USE, Some(ItemKind::Use)),
+        (K::CONST, Some(ItemKind::Const)),
+        (K::STATIC, Some(ItemKind::Static)),
+        (K::TYPE_ALIAS, Some(ItemKind::Type)),
+        (K::MACRO_DEF, Some(ItemKind::MacroDef)),
+        (K::MACRO_RULES, Some(ItemKind::MacroRules)),
+        (K::EXTERN_BLOCK, Some(ItemKind::ExternBlock)),
+        (K::EXTERN_CRATE, Some(ItemKind::ExternCrate)),
+        (K::MACHINE_DEF, Some(ItemKind::Machine)),
+        (K::VARIANT, Some(ItemKind::Variant)),
+        (K::RECORD_FIELD, Some(ItemKind::Field)),
+        (K::TUPLE_FIELD, Some(ItemKind::Field)),
+    ]);
+    if kind == K::MACRO_CALL {
+        return matches!(parent, Some(K::SOURCE_FILE | K::ITEM_LIST | K::ASSOC_ITEM_LIST
+            | K::EXTERN_ITEM_LIST | K::MACRO_ITEMS)).then_some(ItemKind::MacroCall);
+    }
+    ITEM_KIND.get(crate::syntax_index(kind)).copied().flatten()
 }
 
 fn is_body(kind: K, parent: Option<K>, file: &ZirFile, at: u32) -> bool {
@@ -570,58 +934,104 @@ fn is_body(kind: K, parent: Option<K>, file: &ZirFile, at: u32) -> bool {
         (K::EXTERN_ITEM_LIST, Some(K::EXTERN_BLOCK)) |
         (K::TOKEN_TREE, Some(K::MACRO_RULES)))
         || (kind == K::TOKEN_TREE && parent == Some(K::MACRO_DEF)
-            && file.raw_tokens.get(at as usize).is_some_and(|&word| parser::word_kind(word) == K::L_CURLY))
+            && file.raw_tokens.get(wide(at)).is_some_and(|&word| parser::word_kind(word) == K::L_CURLY))
 }
 
-fn tag(kind: K) -> ZirTag {
-    match kind {
-        K::FN => ZirTag::FnSig, K::STRUCT | K::ENUM | K::UNION => ZirTag::AdtSig,
-        K::TRAIT => ZirTag::TraitSig, K::IMPL => ZirTag::ImplHead,
-        K::MODULE => ZirTag::Mod, K::USE => ZirTag::Use,
-        K::MACRO_CALL => ZirTag::MacroCall, K::ATTR => ZirTag::Attr,
-        K::BLOCK_EXPR => ZirTag::Block, K::MATCH_ARM => ZirTag::MatchArm,
-        K::MATCH_GUARD => ZirTag::MatchGuard,
-        K::CLOSURE_EXPR => ZirTag::Closure, K::USING_CLAUSE => ZirTag::UsingClause,
-        K::REFINED_TYPE | K::PATTERN_TYPE => ZirTag::Refine, K::MACHINE_DEF => ZirTag::Machine,
-        K::IDENT_PAT | K::LET_STMT | K::LET_EXPR => ZirTag::Bind, K::NAME | K::NAME_REF => ZirTag::Name,
-        K::LITERAL => ZirTag::Literal, K::CALL_EXPR => ZirTag::Call,
-        K::METHOD_CALL_EXPR => ZirTag::MethodCall, K::SELF_PARAM => ZirTag::Receiver,
-        K::BIN_EXPR => ZirTag::Binary, K::PREFIX_EXPR => ZirTag::Unary,
-        K::RETURN_EXPR => ZirTag::Return, K::IF_EXPR => ZirTag::If,
-        K::LOOP_EXPR | K::WHILE_EXPR | K::FOR_EXPR => ZirTag::Loop, K::MATCH_EXPR => ZirTag::Match,
-        K::REF_EXPR => ZirTag::Borrow, K::FIELD_EXPR => ZirTag::Field,
-        K::INDEX_EXPR => ZirTag::Index, K::AWAIT_EXPR => ZirTag::Await,
-        K::ARRAY_EXPR | K::ARRAY_TYPE => ZirTag::Array, K::SLICE_TYPE => ZirTag::Slice,
-        K::TUPLE_EXPR | K::TUPLE_TYPE => ZirTag::Tuple,
-        K::RECORD_EXPR => ZirTag::Record, K::RECORD_EXPR_FIELD => ZirTag::RecordField,
-        K::RECORD_PAT_FIELD => ZirTag::PatternField,
-        K::RANGE_EXPR => ZirTag::Range, K::TRY_EXPR => ZirTag::Try,
-        K::PTR_TYPE => ZirTag::PointerType, K::CAST_EXPR => ZirTag::Cast,
-        K::WITH_EXPR | K::USING_PARAM => ZirTag::Capability,
-        K::GENERIC_PARAM_LIST | K::GENERIC_ARG_LIST => ZirTag::Generic,
-        K::WHERE_CLAUSE => ZirTag::Where,
-        K::TUPLE_PAT | K::TUPLE_STRUCT_PAT | K::RECORD_PAT | K::SLICE_PAT | K::OR_PAT |
-        K::REF_PAT | K::WILDCARD_PAT | K::REST_PAT | K::PATH_PAT | K::RANGE_PAT |
-        K::LITERAL_PAT | K::REGEX_PAT | K::PAREN_PAT => ZirTag::Pattern,
-        K::CONST | K::STATIC | K::TYPE_ALIAS | K::EXTERN_BLOCK | K::EXTERN_CRATE |
-        K::MACRO_DEF | K::MACRO_RULES | K::VARIANT | K::RECORD_FIELD | K::TUPLE_FIELD => ZirTag::Item,
-        _ => ZirTag::Syntax,
+fn tag(kind: K, item: Option<ItemKind>) -> ZirTag {
+    if let Some(item) = item {
+        return match item {
+            ItemKind::Fn => ZirTag::FnSig,
+            ItemKind::Struct | ItemKind::Enum | ItemKind::Union => ZirTag::AdtSig,
+            ItemKind::Trait | ItemKind::TraitAlias => ZirTag::TraitSig,
+            ItemKind::Impl => ZirTag::ImplHead,
+            ItemKind::Mod => ZirTag::Mod,
+            ItemKind::Use => ZirTag::Use,
+            ItemKind::Machine => ZirTag::Machine,
+            ItemKind::MacroCall => ZirTag::MacroCall,
+            ItemKind::Const | ItemKind::Static | ItemKind::Type | ItemKind::ExternBlock
+            | ItemKind::ExternCrate | ItemKind::MacroDef | ItemKind::MacroRules
+            | ItemKind::Variant | ItemKind::Field => ZirTag::Item,
+        };
     }
+    static TAG: [ZirTag; crate::SYNTAX_KINDS] = crate::syntax_table(ZirTag::Syntax, &[
+        (K::MACRO_CALL, ZirTag::MacroCall),
+        (K::ATTR, ZirTag::Attr),
+        (K::BLOCK_EXPR, ZirTag::Block),
+        (K::MATCH_ARM, ZirTag::MatchArm),
+        (K::MATCH_GUARD, ZirTag::MatchGuard),
+        (K::CLOSURE_EXPR, ZirTag::Closure),
+        (K::USING_CLAUSE, ZirTag::UsingClause),
+        (K::REFINED_TYPE, ZirTag::Refine),
+        (K::PATTERN_TYPE, ZirTag::Refine),
+        (K::IDENT_PAT, ZirTag::Bind),
+        (K::LET_STMT, ZirTag::Bind),
+        (K::LET_EXPR, ZirTag::Bind),
+        (K::NAME, ZirTag::Name),
+        (K::NAME_REF, ZirTag::Name),
+        (K::LITERAL, ZirTag::Literal),
+        (K::CALL_EXPR, ZirTag::Call),
+        (K::METHOD_CALL_EXPR, ZirTag::MethodCall),
+        (K::SELF_PARAM, ZirTag::Receiver),
+        (K::BIN_EXPR, ZirTag::Binary),
+        (K::PREFIX_EXPR, ZirTag::Unary),
+        (K::RETURN_EXPR, ZirTag::Return),
+        (K::IF_EXPR, ZirTag::If),
+        (K::LOOP_EXPR, ZirTag::Loop),
+        (K::WHILE_EXPR, ZirTag::Loop),
+        (K::FOR_EXPR, ZirTag::Loop),
+        (K::MATCH_EXPR, ZirTag::Match),
+        (K::REF_EXPR, ZirTag::Borrow),
+        (K::FIELD_EXPR, ZirTag::Field),
+        (K::INDEX_EXPR, ZirTag::Index),
+        (K::AWAIT_EXPR, ZirTag::Await),
+        (K::ARRAY_EXPR, ZirTag::Array),
+        (K::ARRAY_TYPE, ZirTag::Array),
+        (K::SLICE_TYPE, ZirTag::Slice),
+        (K::TUPLE_EXPR, ZirTag::Tuple),
+        (K::TUPLE_TYPE, ZirTag::Tuple),
+        (K::RECORD_EXPR, ZirTag::Record),
+        (K::RECORD_EXPR_FIELD, ZirTag::RecordField),
+        (K::RECORD_PAT_FIELD, ZirTag::PatternField),
+        (K::RANGE_EXPR, ZirTag::Range),
+        (K::TRY_EXPR, ZirTag::Try),
+        (K::PTR_TYPE, ZirTag::PointerType),
+        (K::CAST_EXPR, ZirTag::Cast),
+        (K::WITH_EXPR, ZirTag::Capability),
+        (K::USING_PARAM, ZirTag::Capability),
+        (K::GENERIC_PARAM_LIST, ZirTag::Generic),
+        (K::GENERIC_ARG_LIST, ZirTag::Generic),
+        (K::WHERE_CLAUSE, ZirTag::Where),
+        (K::TUPLE_PAT, ZirTag::Pattern),
+        (K::TUPLE_STRUCT_PAT, ZirTag::Pattern),
+        (K::RECORD_PAT, ZirTag::Pattern),
+        (K::SLICE_PAT, ZirTag::Pattern),
+        (K::OR_PAT, ZirTag::Pattern),
+        (K::REF_PAT, ZirTag::Pattern),
+        (K::WILDCARD_PAT, ZirTag::Pattern),
+        (K::REST_PAT, ZirTag::Pattern),
+        (K::PATH_PAT, ZirTag::Pattern),
+        (K::RANGE_PAT, ZirTag::Pattern),
+        (K::LITERAL_PAT, ZirTag::Pattern),
+        (K::REGEX_PAT, ZirTag::Pattern),
+        (K::PAREN_PAT, ZirTag::Pattern),
+    ]);
+    TAG.get(crate::syntax_index(kind)).copied().unwrap_or(ZirTag::Syntax)
 }
 
 fn attribute(file: &ZirFile, at: u32) -> (ZirTag, u16) {
     // Built-ins and the compiler-owned blaze namespace are inert. Other unknown
     // or qualified attributes stay opaque macro nodes.
     let mut t = at;
-    while (t as usize) < file.raw_tokens.len() {
-        let k = parser::word_kind(file.raw_tokens[t as usize]);
+    while let Some(&raw) = file.raw_tokens.get(wide(t)) {
+        let k = parser::word_kind(raw);
         if !matches!(k, K::POUND | K::BANG | K::L_BRACK) { break; }
-        t += 1;
+        let Some(next) = t.checked_add(1) else { return (ZirTag::Attr, 0); };
+        t = next;
     }
-    if t as usize >= file.raw_tokens.len() { return (ZirTag::Attr, 0); }
+    if wide(t) >= file.raw_tokens.len() { return (ZirTag::Attr, 0); }
+    if blaze_member(file, t).is_some() { return (ZirTag::Attr, 0); }
     if qualified_attribute(file, t) {
-        return if token_text(file, t) == "blaze" { (ZirTag::Attr, 0) }
-            else { (ZirTag::MacroCall, item_flags::HAS_NON_INERT_ATTR | item_flags::HAS_MACRO_CALL) };
+        return (ZirTag::MacroCall, item_flags::HAS_NON_INERT_ATTR | item_flags::HAS_MACRO_CALL);
     }
     match token_text(file, t) {
         "cfg" | "cfg_attr" => (ZirTag::CfgGate, item_flags::CFG_GATED),
@@ -636,102 +1046,61 @@ fn attribute(file: &ZirFile, at: u32) -> (ZirTag, u16) {
 
 #[blaze::max_complexity(O(1))]
 fn qualified_attribute(file: &ZirFile, name: u32) -> bool {
-    let idx = name as usize;
-    idx + 2 < file.raw_tokens.len()
-        && parser::word_kind(file.raw_tokens[idx + 1]) == K::COLON
-        && parser::word_kind(file.raw_tokens[idx + 2]) == K::COLON
+    name.checked_add(1).is_some_and(|at| path_separator(file, at))
+}
+
+fn path_separator(file: &ZirFile, at: u32) -> bool {
+    let Some([a, b, ..]) = file.raw_tokens.get(wide(at)..) else { return false; };
+    parser::word_kind(*a) == K::COLON && parser::word_kind(*b) == K::COLON
+}
+
+/// Parser words exclude whitespace and comments. Consume one optional leading
+/// `::` only for the compiler-owned namespace, leaving other absolute paths opaque.
+pub(crate) fn blaze_member(file: &ZirFile, start: u32) -> Option<u32> {
+    let name = if path_separator(file, start) { start.checked_add(2)? } else { start };
+    if token_text(file, name) != "blaze" || !qualified_attribute(file, name) { return None; }
+    name.checked_add(3)
 }
 
 /// Interpret only the attribute's own path and top-level repr arguments. Tokens
 /// inside cfg_attr, other argument lists, fields and bodies never supply hints.
 fn attribute_metadata(file: &ZirFile, start: u32, end: u32, mut metadata: ItemMetadata) -> ItemMetadata {
-    let mut name = start + 1; // '#'
-    if name < end && parser::word_kind(file.raw_tokens[name as usize]) == K::BANG { name += 1; }
-    name += 1; // '['
+    let Some(words) = file.raw_tokens.get(wide(start)..wide(end)) else { return metadata; };
+    let inner = words.get(1).is_some_and(|&word| parser::word_kind(word) == K::BANG);
+    let Some(name) = start.checked_add(if inner { 3 } else { 2 }) else { return metadata; };
     if name >= end { return metadata; }
-    if qualified_attribute(file, name) {
-        if token_text(file, name) == "blaze" && name + 3 < end {
-            // A longer path is preserved, but is not one of the known attributes.
-            metadata.blaze |= if qualified_attribute(file, name + 3) { blaze_flags::OTHER }
-                else { match token_text(file, name + 3) {
-                    "pure" => blaze_flags::PURE,
-                    "linear" => blaze_flags::LINEAR,
-                    "sans_io" => blaze_flags::SANS_IO,
-                    "consumes" => blaze_flags::CONSUMES,
-                    "capability" => blaze_flags::CAPABILITY,
-                    "noalloc" => blaze_flags::NOALLOC,
-                    "nopanic" => blaze_flags::NOPANIC,
-                    "nonblocking" => blaze_flags::NONBLOCKING,
-                    "hot_loop" => blaze_flags::HOT_LOOP,
-                    "reflect" => blaze_flags::REFLECT,
-                    "args" => blaze_flags::ARGS,
-                    _ => blaze_flags::OTHER,
-                } };
-        }
+    if let Some(member) = blaze_member(file, name).filter(|&index| index < end) {
+        // A longer path is preserved, but is not one of the known attributes.
+        metadata.blaze |= if qualified_attribute(file, member) { blaze_flags::OTHER }
+            else { match token_text(file, member) {
+                "pure" => blaze_flags::PURE,
+                "linear" => blaze_flags::LINEAR,
+                "sans_io" => blaze_flags::SANS_IO,
+                "consumes" => blaze_flags::CONSUMES,
+                "capability" => blaze_flags::CAPABILITY,
+                "noalloc" => blaze_flags::NOALLOC,
+                "nopanic" => blaze_flags::NOPANIC,
+                "nonblocking" => blaze_flags::NONBLOCKING,
+                "hot_loop" => blaze_flags::HOT_LOOP,
+                "reflect" => blaze_flags::REFLECT,
+                "args" => blaze_flags::ARGS,
+                _unknown => blaze_flags::OTHER,
+            } };
         return metadata;
     }
-    if token_text(file, name) != "repr" { return metadata; }
-    if name + 3 >= end
-        || parser::word_kind(file.raw_tokens[(name + 1) as usize]) != K::L_PAREN
-        || parser::word_kind(file.raw_tokens[(end - 2) as usize]) != K::R_PAREN
+    if token_text(file, name) != "repr" || qualified_attribute(file, name) { return metadata; }
+    let Some([_, open, .., close, bracket]) = file.raw_tokens.get(wide(name)..wide(end)) else {
+        metadata.repr.flags |= repr_flags::OTHER;
+        return metadata;
+    };
+    if parser::word_kind(*open) != K::L_PAREN || parser::word_kind(*close) != K::R_PAREN
+        || parser::word_kind(*bracket) != K::R_BRACK
     {
         metadata.repr.flags |= repr_flags::OTHER;
         return metadata;
     }
-    let mut argument = name + 2;
-    let mut depth = 0u32;
-    for t in argument..end - 2 {
-        match parser::word_kind(file.raw_tokens[t as usize]) {
-            K::L_PAREN | K::L_BRACK | K::L_CURLY => depth += 1,
-            K::R_PAREN | K::R_BRACK | K::R_CURLY => depth = depth.saturating_sub(1),
-            K::COMMA if depth == 0 => {
-                repr_argument(file, argument, t, &mut metadata.repr);
-                argument = t + 1;
-            }
-            _ => (),
-        }
-    }
-    if argument < end - 2 { repr_argument(file, argument, end - 2, &mut metadata.repr); }
+    // The four-word pattern above proves both bounds.
+    let tokens = (name + 1..end - 1).map(|t| token_text(file, t));
+    crate::repr::merge_zir_repr_tokens(&mut metadata.repr, tokens);
     metadata
-}
-
-fn repr_argument(file: &ZirFile, start: u32, end: u32, repr: &mut ReprMetadata) {
-    if start == end { repr.flags |= repr_flags::OTHER; return; }
-    let name = token_text(file, start);
-    if name == "align" || name == "packed" {
-        let value = if name == "packed" && end == start + 1 { Some(1) }
-            else if end == start + 4 && token_text(file, start + 1) == "(" && token_text(file, start + 3) == ")" {
-                repr_number(token_text(file, start + 2)).filter(|n| n.is_power_of_two())
-            } else { None };
-        if let Some(value) = value {
-            let slot = if name == "align" { &mut repr.align } else { &mut repr.packed };
-            if *slot != 0 && *slot != value { repr.flags |= repr_flags::OTHER; }
-            *slot = (*slot).max(value);
-        } else { repr.flags |= repr_flags::OTHER; }
-        return;
-    }
-    repr.flags |= if end != start + 1 { repr_flags::OTHER } else { match name {
-        "C" => repr_flags::C, "Rust" => repr_flags::RUST,
-        "transparent" => repr_flags::TRANSPARENT, "simd" => repr_flags::SIMD,
-        "soa" => repr_flags::SOA, "wire" => repr_flags::WIRE,
-        "u8" => repr_flags::U8, "u16" => repr_flags::U16, "u32" => repr_flags::U32,
-        "u64" => repr_flags::U64, "u128" => repr_flags::U128, "usize" => repr_flags::USIZE,
-        "i8" => repr_flags::I8, "i16" => repr_flags::I16, "i32" => repr_flags::I32,
-        "i64" => repr_flags::I64, "i128" => repr_flags::I128, "isize" => repr_flags::ISIZE,
-        _ => repr_flags::OTHER,
-    } };
-}
-
-fn repr_number(text: &str) -> Option<u32> {
-    let (radix, digits) = if let Some(s) = text.strip_prefix("0x") { (16, s) }
-        else if let Some(s) = text.strip_prefix("0o") { (8, s) }
-        else if let Some(s) = text.strip_prefix("0b") { (2, s) }
-        else { (10, text) };
-    let mut value = 0u32;
-    let mut any = false;
-    for c in digits.chars().filter(|&c| c != '_') {
-        value = value.checked_mul(radix)?.checked_add(c.to_digit(radix)?)?;
-        any = true;
-    }
-    any.then_some(value)
 }

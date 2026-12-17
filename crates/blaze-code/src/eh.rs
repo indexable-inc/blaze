@@ -14,7 +14,7 @@
 //!
 //! The LSDA is the Itanium C++ ABI's exception table in exactly the form the pinned library's
 //! personality routine parses (library/std/src/sys/personality/dwarf/eh.rs, `find_eh_action`,
-//! nightly-2026-10-27). Its steps, quoted, and what is written for each:
+//! nightly-2026-10-27). Its steps and what is written for each:
 //!
 //! - `let start_encoding = reader.read::<u8>(); if start_encoding != DW_EH_PE_omit {..} else
 //!   { func_start }`: `DW_EH_PE_omit`, so landings are offsets from the function's start.
@@ -28,7 +28,7 @@
 //!   by cs_start, so if we've passed the ip, we may stop searching").
 //! - `if cs_lpad == 0 { return Ok(EHAction::None) }`: [`Action::Continue`].
 //! - `if cs_action_entry == 0 { EHAction::Cleanup(lpad) }`: [`Action::Cleanup`].
-//! - `let action_record = action_table.offset(cs_action_entry as isize - 1)`, then
+//! - A nonzero `cs_action_entry` is a one-based byte offset into the action table. Read
 //!   `ttype_index = read_sleb128(); next_action = read_sleb128();` with `ttype_index > 0`
 //!   `EHAction::Catch` and negative `EHAction::Filter`: [`Action::Catch`] is the record
 //!   `(1, 0)` (type 1: the catch-all, a null entry in the type table), [`Action::Terminate`]
@@ -144,6 +144,8 @@ pub const X64_SAVED: [u16; 5] = [3, 12, 13, 14, 15];
 
 /// Callee-saved System V AMD64 DWARF register numbers pushed by `frame` in prologue order.
 pub fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
+    frame.word().expect("invalid x86-64 frame bits");
+    assert_eq!(frame.d_pairs, 0, "System V AMD64 has no saved D pairs");
     (0..5u8).filter(move |&k| frame.x_pairs & (1u8 << k) != 0).map(|k| X64_SAVED[usize::from(k)])
 }
 
@@ -152,6 +154,7 @@ pub fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
 /// `x29 + 16`; after the `k`th pair's `stp`, its registers are saved at `CFA - 32 - 16k` (the
 /// first [`Frame::pairs`] names) and `CFA - 24 - 16k` (the second): x20 below x19.
 pub fn frame_program(frame: Frame, out: &mut impl ByteSink) {
+    frame.word().expect("invalid AArch64 frame bits");
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_OFFSET);
     leb(out, blaze_leb128::encode_u64(16));
@@ -173,6 +176,7 @@ pub fn frame_program(frame: Frame, out: &mut impl ByteSink) {
 /// after the `k`th callee-saved push (1 byte for `rbx` = reg 3, 2 bytes for `r12`..`r15`), that
 /// register is at `CFA - 24 - 8k`.
 pub fn x64_frame_program(frame: Frame, out: &mut impl ByteSink) {
+    let pushes = x64_pushes(frame);
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_OFFSET);
     leb(out, blaze_leb128::encode_u64(16));
@@ -180,7 +184,7 @@ pub fn x64_frame_program(frame: Frame, out: &mut impl ByteSink) {
     out.push(CFA_ADVANCE_LOC | 3);
     out.push(CFA_DEF_CFA_REGISTER);
     leb(out, blaze_leb128::encode_u64(u64::from(X64_DWARF_RBP)));
-    for (k, reg_num) in x64_pushes(frame).enumerate() {
+    for (k, reg_num) in pushes.enumerate() {
         out.push(CFA_ADVANCE_LOC | if reg_num == 3 { 1 } else { 2 });
         offset(out, reg_num, 3 + u64::try_from(k).expect("saved register index fits u64"));
     }
@@ -192,6 +196,8 @@ pub fn x64_frame_program(frame: Frame, out: &mut impl ByteSink) {
 /// (`unwind.is_x86_64()`). The same rows and addresses give the same bytes.
 pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut impl ByteSink) -> Result<Entry, EhError> {
     let frame = unwind.frame().ok_or(EhError::NoFrame)?;
+    // The unwinder computes the exclusive PC limit from the two FDE fields.
+    at.code_at.checked_add(u64::from(unwind.code_len())).ok_or(EhError::TooLarge { what: "code end" })?;
     let personality = match unwind.lands() {
         true => Some(at.personality.ok_or(EhError::NoPersonality)?),
         false => None,
@@ -267,6 +273,9 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut impl ByteSink) -> Result
         }
         None => None,
     };
+    // The LSDA address alone does not bound its contents, or entries without an LSDA.
+    let size = u64::try_from(out.bytes_mut().len()).map_err(|_| EhError::TooLarge { what: "entry length" })?;
+    at.entry_at.checked_add(size).ok_or(EhError::TooLarge { what: "entry end" })?;
     Ok(Entry { fde, lsda })
 }
 
@@ -291,16 +300,9 @@ fn action_entries(unwind: &Unwind<'_>) -> (u64, u64) {
 pub fn lsda_table(unwind: &Unwind<'_>, out: &mut impl ByteSink) -> Result<(), EhError> {
     let (catch, terminate) = action_entries(unwind);
     let typed = catch != 0 || terminate != 0;
-    // The sizes after the type table's offset field, to know that offset first.
-    let mut table = 0usize;
-    for i in 0..unwind.rows() {
-        let entry = match unwind.row(i).action {
-            Action::Catch => catch,
-            Action::Terminate => terminate,
-            Action::Continue | Action::Cleanup => 0,
-        };
-        table += 12 + blaze_leb128::len_u64(entry);
-    }
+    // Each row has three u32s and a one-byte action index (0, 1 or 3).
+    // Both input representations use 16 bytes per row, so this fits even on 32-bit hosts.
+    let table = unwind.rows() * 13;
     let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
     // One 4-byte type entry (index 1, the catch-all) just below the type table's base.
     let types = if typed { 4 } else { 0 };

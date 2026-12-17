@@ -8,6 +8,7 @@ use std::{
     path::Path,
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Handle,
     foundation::{FILE_SUPPORTS_BLOCK_REFCOUNTING, FILETIME, GENERIC_READ, GENERIC_WRITE},
@@ -60,8 +61,8 @@ pub(super) fn open(wide: &[u16], access: Access) -> io::Result<OwnedHandle> {
 
 /// The whole file at `wide` (NUL-terminated, as [`sys::Paths`] makes it), read on the calling
 /// thread: opened for reading alone (not overlapped, so each read returns once done), its
-/// length asked, and read into a buffer one byte longer than that, so the read that comes back
-/// short is the end: open, length, one read and close for a file that does not grow meanwhile.
+/// length asked, and read into a buffer with room for one extra byte up to 8 MiB. A short
+/// read marks the end. Larger files grow the buffer as data arrives.
 /// The error is the system's, unnamed: the caller names the file.
 pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
     let handle = sys::open_existing(
@@ -70,15 +71,16 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
     )?;
     let raw = sys::handle_of(&handle);
-    let size = usize::try_from(size(raw)?).unwrap_or(usize::MAX);
+    let size = usize::try_from(size(raw)?).map_err(io::Error::other)?;
     // alloc: the bytes read, `Done::Read`'s payload, which the reads write in place.
-    let mut bytes = Vec::with_capacity(size.saturating_add(1));
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size.saturating_add(1).min(8 << 20)).map_err(io::Error::other)?;
     loop {
         if bytes.len() == bytes.capacity() {
-            // alloc: the file grew after its length was asked.
-            bytes.reserve(bytes.capacity().max(4096));
+            // alloc: the file exceeded the initial buffer.
+            bytes.try_reserve(bytes.capacity().max(4096)).map_err(io::Error::other)?;
         }
-        let room = (bytes.capacity() - bytes.len()).min(u32::MAX as usize);
+        let room = super::len(bytes.capacity() - bytes.len());
         let mut got = 0u32;
         // SAFETY: an open handle not opened for overlapped I/O, so the call returns once it has
         // written at most `room` bytes into the `Vec`'s spare room, which is that long, and
@@ -87,14 +89,14 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
             ReadFile(
                 raw,
                 bytes.spare_capacity_mut().as_mut_ptr().cast(),
-                room as u32,
+                room,
                 &mut got,
                 core::ptr::null_mut(),
             )
         })?;
         // SAFETY: the call wrote `got` bytes, at most `room`, from the start of the spare room.
-        unsafe { bytes.set_len(bytes.len() + (got as usize).min(room)) };
-        if (got as usize) < room {
+        unsafe { bytes.set_len(bytes.len() + got.min(room).to_usize()) };
+        if got < room {
             return Ok(bytes);
         }
     }
@@ -105,7 +107,7 @@ pub(super) fn size(handle: Handle) -> io::Result<u64> {
     let mut size = 0i64;
     // SAFETY: an open handle (the caller's) and an `i64` to write.
     sys::check(unsafe { GetFileSizeEx(handle, &mut size) })?;
-    Ok(size as u64)
+    u64::try_from(size).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative file size"))
 }
 
 fn moved(from: &Path, to: &Path) -> io::Result<()> {
@@ -121,23 +123,51 @@ fn moved(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// Only a successful exclusive create gives this writer a temporary file to clean up.
+fn with_temporary(
+    temporary: &Path,
+    place: impl FnOnce(std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
+    place(file).map_err(|error| remove_incomplete(temporary, error))
+}
+
+/// The caller created this file exclusively and closed it after a failed write or clone.
+fn remove_incomplete(path: &Path, error: io::Error) -> io::Error {
+    match std::fs::remove_file(path) {
+        Ok(()) => error,
+        Err(cleanup) => io::Error::new(
+            error.kind(),
+            // alloc: both the operation and its cleanup failed.
+            format!("{error}; removing {}: {cleanup}", path.display()),
+        ),
+    }
+}
+
+#[test]
+fn a_failed_exclusive_create_leaves_the_existing_temporary_alone() -> io::Result<()> {
+    let root = crate::temp::TempDir::for_test("blaze-iocp-collision-");
+    let temporary = root.join("taken");
+    std::fs::write(&temporary, b"other writer")?;
+    let error = with_temporary(&temporary, |_| panic!("opened an existing file")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&temporary)?.as_slice(), b"other writer");
+    Ok(())
+}
+
 /// `bytes` as the whole of `path`: a temporary file next to it, written and flushed, moved
 /// over it with the move written through, so a crash leaves the old contents or the new.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     crate::fs::make_parent_synced(path)?;
     let temporary = crate::fs::temporary_next_to(path);
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    with_temporary(&temporary, |mut file| {
         file.write_all(bytes)?;
         // `FlushFileBuffers`.
         // durable: `write_atomically` is `Effect::Write` carried out: the bytes are flushed before the move
-        file.sync_all()
-    })();
-    let placed = written.and_then(|()| moved(&temporary, path));
-    if placed.is_err() {
-        _ = std::fs::remove_file(&temporary);
-    }
-    placed
+        file.sync_all()?;
+        drop(file);
+        moved(&temporary, path)
+    })
 }
 
 /// `from` moved over `to`, replacing it, with no write-through: the new name is in the file
@@ -157,14 +187,11 @@ fn moved_unsynced(from: &Path, to: &Path) -> io::Result<()> {
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     crate::fs::make_parent_unsynced(path)?;
     let temporary = crate::fs::temporary_next_to(path);
-    let written = (|| {
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?.write_all(bytes)
-    })();
-    let placed = written.and_then(|()| moved_unsynced(&temporary, path));
-    if placed.is_err() {
-        _ = std::fs::remove_file(&temporary);
-    }
-    placed
+    with_temporary(&temporary, |mut file| {
+        file.write_all(bytes)?;
+        drop(file);
+        moved_unsynced(&temporary, path)
+    })
 }
 
 /// [`crate::Effect::RenameUnsynced`]: `from` renamed over `to`, with no write-through.
@@ -245,7 +272,11 @@ const UNIX_EPOCH_INTERVALS: u64 = 116_444_736_000_000_000;
 /// is some 3 * 10^17.
 fn file_time(modified_ns: u64) -> FILETIME {
     let intervals = modified_ns / 100 + UNIX_EPOCH_INTERVALS;
-    FILETIME { dwLowDateTime: intervals as u32, dwHighDateTime: (intervals >> 32) as u32 }
+    let [a, b, c, d, e, f, g, h] = intervals.to_le_bytes();
+    FILETIME {
+        dwLowDateTime: u32::from_le_bytes([a, b, c, d]),
+        dwHighDateTime: u32::from_le_bytes([e, f, g, h]),
+    }
 }
 
 /// The access and modification times of the file or directory at `wide` (NUL-terminated, as
@@ -327,7 +358,7 @@ fn attribute_tag(handle: &OwnedHandle) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
             sys::handle_of(handle),
             FileAttributeTagInfo,
             (&raw mut info).cast(),
-            core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            u32::try_from(core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>()).map_err(io::Error::other)?,
         )
     })?;
     Ok(info)
@@ -409,7 +440,7 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
             sys::handle_of(&handle),
             FileBasicInfo,
             (&raw const basic).cast(),
-            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            u32::try_from(core::mem::size_of::<FILE_BASIC_INFO>()).map_err(io::Error::other)?,
         )
     })
     .map_err(named)
@@ -422,9 +453,9 @@ fn control<T, U>(
     output: Option<&mut U>,
 ) -> io::Result<()> {
     let (in_ptr, in_len) =
-        input.map_or((core::ptr::null(), 0), |it| ((it as *const T).cast(), size_of::<T>()));
+        input.map_or((core::ptr::null(), 0), |it| ((&raw const *it).cast(), size_of::<T>()));
     let (out_ptr, out_len) =
-        output.map_or((core::ptr::null_mut(), 0), |it| ((it as *mut U).cast(), size_of::<U>()));
+        output.map_or((core::ptr::null_mut(), 0), |it| ((&raw mut *it).cast(), size_of::<U>()));
     let mut returned = 0;
     // SAFETY: an open handle that is not overlapped, so the call is synchronous and the buffers
     // (of `size_of::<T>()` and `size_of::<U>()` bytes, from live references) outlive it; every
@@ -436,9 +467,9 @@ fn control<T, U>(
             sys::handle_of(handle),
             code,
             in_ptr,
-            in_len as u32,
+            u32::try_from(in_len).map_err(io::Error::other)?,
             out_ptr,
-            out_len as u32,
+            u32::try_from(out_len).map_err(io::Error::other)?,
             &mut returned,
             core::ptr::null_mut(),
         )
@@ -477,14 +508,14 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
             Flags: integrity.Flags,
         };
         control::<_, ()>(&target, FSCTL_SET_INTEGRITY_INFORMATION, Some(&set), None)?;
-        let end = FILE_END_OF_FILE_INFO { EndOfFile: len as i64 };
+        let end = FILE_END_OF_FILE_INFO { EndOfFile: i64::try_from(len).map_err(io::Error::other)? };
         // SAFETY: an open handle and the information of the class named, of its size.
         sys::check(unsafe {
             SetFileInformationByHandle(
                 sys::handle_of(&target),
                 FileEndOfFileInfo,
                 (&raw const end).cast(),
-                size_of::<FILE_END_OF_FILE_INFO>() as u32,
+                u32::try_from(size_of::<FILE_END_OF_FILE_INFO>()).map_err(io::Error::other)?,
             )
         })?;
         let cluster = u64::from(integrity.ClusterSizeInBytes.max(1));
@@ -492,24 +523,23 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
         let most = (u64::from(u32::MAX) / cluster) * cluster;
         let mut at = 0;
         while at < len {
-            let count = (len - at).div_ceil(cluster) * cluster;
-            let count = count.min(most);
+            let span = (len - at).min(most);
+            let count = (span / cluster + u64::from(span % cluster != 0)) * cluster;
+            let offset = i64::try_from(at).map_err(io::Error::other)?;
             let extents = DUPLICATE_EXTENTS_DATA {
                 FileHandle: sys::handle_of(&source),
-                SourceFileOffset: at as i64,
-                TargetFileOffset: at as i64,
-                ByteCount: count as i64,
+                SourceFileOffset: offset,
+                TargetFileOffset: offset,
+                ByteCount: i64::try_from(count).map_err(io::Error::other)?,
             };
             control::<_, ()>(&target, FSCTL_DUPLICATE_EXTENTS_TO_FILE, Some(&extents), None)?;
             at += count;
         }
         Ok(())
     })();
-    if cloned.is_err() {
-        drop(target);
-        _ = std::fs::remove_file(to);
-    }
+    drop(target);
     cloned.map_err(|error: io::Error| {
+        let error = remove_incomplete(to, error);
         // alloc: an error path.
         io::Error::new(
             error.kind(),

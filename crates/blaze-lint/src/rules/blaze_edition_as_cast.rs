@@ -5,7 +5,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BlazeEditionAsCast,
     name: "blaze-edition-as-cast",
     lint: "blaze_edition_as_cast",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -39,14 +39,13 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, i
     // Unwrap any outer parenthesized cast target: `x as (u32)`, `p as (*const u8)`.
     let mut at = i + 1;
     let mut span_end = None;
-    let mut depth = 0usize;
-    while depth < 16 && view.punct(at, b'(') {
+    // Each parenthesis is visited once and has an indexed closing token.
+    while view.punct(at, b'(') {
         let Some(close) = view.closing(at) else { return };
         if span_end.is_none() {
             span_end = Some(close);
         }
         at += 1;
-        depth += 1;
     }
 
     // Raw-pointer cast: `expr as *const T` / `expr as *mut T`.
@@ -61,8 +60,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, i
         && view.colons(qual_start + 1)
         && view.is_ident(qual_start + 3, "primitive")
         && view.colons(qual_start + 4)
-        && let Some(target) = view.ident(qual_start + 6)
-        && NUMERIC_TARGETS.contains(&target)
+        && view.ident(qual_start + 6).is_some_and(|target| NUMERIC_TARGETS.contains(&target))
         && !view.colons(qual_start + 7)
     {
         sink.report(view.span(i, span_end.unwrap_or(qual_start + 6)), 0);
@@ -70,10 +68,25 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, i
     }
 
     // Bare numeric / char primitive cast: `expr as u32`, `expr as f64`, `expr as char`, etc.
-    if let Some(target) = view.ident(at)
-        && NUMERIC_TARGETS.contains(&target)
-        && !view.colons(at + 1)
-    {
+    if view.ident(at).is_some_and(|target| NUMERIC_TARGETS.contains(&target)) && !view.colons(at + 1) {
         sink.report(view.span(i, span_end.unwrap_or(at)), 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn casts_skip_quoted_tokens_but_check_evaluated_arguments() {
+    use super::tests::{FILE, found};
+
+    let src = "fn f() { stringify!(x as u32); dbg!(x as u8); }";
+    assert_eq!(
+        found(Rule::BlazeEditionAsCast, src, FILE.in_blaze_edition()),
+        [("blaze-edition-as-cast", "as u8")],
+    );
+    let src = "fn f() { x |> normalize() as (((((((((((((((((u32))))))))))))))))) }";
+    assert_eq!(
+        found(Rule::BlazeEditionAsCast, src, FILE.in_blaze_edition()),
+        [("blaze-edition-as-cast", "as (((((((((((((((((u32)))))))))))))))))")],
+    );
+    assert!(found(Rule::BlazeEditionAsCast, "use m::N as u32;", FILE.in_blaze_edition()).is_empty());
 }

@@ -15,7 +15,7 @@
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_solve::canon::Canon;
 use blaze_solve::term::{Def, Pred, Ty};
 use blaze_solve::tys::Tys;
@@ -121,8 +121,9 @@ pub enum By<'x> {
     /// The structural impl of an auto trait (`consider_auto_trait_candidate`); nested: one step
     /// per constituent type, in the rule's order.
     Auto,
-    /// The bound at this index of the `dyn` self type's list; nested: the trait's supertraits
-    /// and its non-generic associated types' bounds, as the solver adds them.
+    /// The bound at this index in the `dyn` self type's list. For a trait goal, children
+    /// prove the supertraits and non-generic associated type bounds in solver order.
+    /// For a `Pred::Projection` goal, the sole child proves the parent trait goal.
     Object { bound: u32 },
     /// The item bound at this index of the self type's rigid alias (its associated type's
     /// bounds, or an opaque type's).
@@ -151,7 +152,8 @@ impl<'d> Words<'d> {
 
     /// Appends every word to `out` (the decoder takes `&[u32]`; the bytes need not be aligned).
     pub fn copy_into(&self, out: &mut CapVec<u32>) using alloc: Alloc<'_> {
-        out.extend_from_iter(self.bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        // The view's offsets are in whole words, even for an empty range.
+        out.extend_from_iter(self.bytes.chunks_exact(4).map_while(|b| le32(b, 0)));
     }
 }
 
@@ -226,6 +228,7 @@ impl core::error::Error for FormatError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildError {
     TooMany { table: Table, cap: u32 },
+    LengthOverflow { table: Table, cap: u32, cause: blaze_int::Narrowed },
     NestedForward { row: u32, child: u32 },
     BackEdge { row: u32, target: u32 },
     /// A back-edge never closed (`Builder::close_cycle`).
@@ -241,20 +244,55 @@ impl core::fmt::Display for BuildError {
     }
 }
 
-impl core::error::Error for BuildError {}
+impl core::error::Error for BuildError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::LengthOverflow { cause, .. } => Some(cause),
+            Self::Canon(cause) => Some(cause),
+            Self::TooMany { .. } | Self::NestedForward { .. } | Self::BackEdge { .. }
+            | Self::Unclosed { .. } | Self::Empty => None,
+        }
+    }
+}
 
 fn le32(b: &[u8], o: usize) -> Option<u32> {
-    let s = b.get(o..o.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    let Ok(word) = b.get(o..)?.get(..4)?.try_into() else { return None };
+    Some(u32::from_le_bytes(word))
+}
+
+/// The writer and verifier number variables across rows, but reuse the output
+/// buffer for each encoding. Canon requires this concrete solver output type.
+pub(crate) struct RowEncoder<'a> {
+    canon: Canon<'a>,
+    output: blaze_own::Vec<u32, Alloc<'a>>,
+}
+
+impl<'a> RowEncoder<'a> {
+    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
+        Self { canon: Canon::new_in(alloc), output: blaze_own::Vec::new_in(alloc) }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.canon.clear();
+    }
+
+    /// Return the canonical words and the offset where argument words begin.
+    pub(crate) fn encode<T: Tys>(&mut self, tys: &T, goal: Option<Pred>, args: &[Ty]) -> Result<(&[u32], usize), SolveError> {
+        self.output.clear();
+        if let Some(goal) = goal {
+            self.canon.pred(tys, &mut self.output, goal)?;
+        }
+        let split = self.output.len();
+        for &arg in args {
+            self.canon.term(tys, &mut self.output, arg)?;
+        }
+        Ok((self.output.as_slice(), split))
+    }
 }
 
 /// Writes a derivation step by step (post-order) and then its bytes.
 pub struct Builder<'a> {
-    /// Kept across rows: a variable's canonical number is its first occurrence in the whole
-    /// certificate, so `?0` in two rows is one variable.
-    canon: Canon<'a>,
-    // Canon takes a caller-owned blaze_own::Vec.
-    scratch: Vec<u32, Alloc<'a>>,
+    encoder: RowEncoder<'a>,
     goal_end: Guarded<'a, CapVec<u32>>,
     arg_end: Guarded<'a, CapVec<u32>>,
     nested_end: Guarded<'a, CapVec<u32>>,
@@ -277,14 +315,13 @@ fn grow(n: usize, add: usize, table: Table, cap: u32) -> Result<(), BuildError> 
 }
 
 fn len_u32(n: usize, table: Table, cap: u32) -> Result<u32, BuildError> {
-    len32(n).map_err(|_| BuildError::TooMany { table, cap })
+    len32(n).map_err(|cause| BuildError::LengthOverflow { table, cap, cause })
 }
 
 impl<'a> Builder<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Builder<'a> {
         Builder {
-            canon: Canon::new_in(alloc),
-            scratch: Vec::new_in(alloc),
+            encoder: RowEncoder::new_in(alloc),
             goal_end: guard(CapVec::new(), alloc),
             arg_end: guard(CapVec::new(), alloc),
             nested_end: guard(CapVec::new(), alloc),
@@ -300,7 +337,7 @@ impl<'a> Builder<'a> {
 
     /// The rows written so far.
     pub fn rows(&self) -> usize {
-        self.tag.0.len()
+        self.tag.len()
     }
 
     fn next_row(&self) -> Result<u32, BuildError> {
@@ -320,12 +357,13 @@ impl<'a> Builder<'a> {
     /// Appends a back-edge for `goal`: the step it closes a cycle with is an ancestor, written
     /// later and named by [`Builder::close_cycle`].
     pub fn back_edge<T: Tys>(&mut self, tys: &T, goal: Pred) -> Result<StepId, BuildError> {
-        let r = self.push_row(tys, goal, By::Auto, &[]).map(|row| {
+        let r = self.push_row(tys, goal, By::Auto, &[]).and_then(|row| {
             // The row is the last one: mark it a back-edge with no target yet.
-            let last = self.tag.0.len() - 1;
-            self.tag.0[last] = TAG_COINDUCTIVE;
-            self.payload.0[last] = UNSET;
-            row
+            let tag = self.tag.get_mut().last_mut().ok_or(BuildError::Empty)?;
+            let payload = self.payload.get_mut().last_mut().ok_or(BuildError::Empty)?;
+            *tag = TAG_COINDUCTIVE;
+            *payload = UNSET;
+            Ok(row)
         });
         self.spend(r)
     }
@@ -359,22 +397,17 @@ impl<'a> Builder<'a> {
             By::Object { .. } => (TAG_OBJECT, &[], None),
             By::AliasBound { .. } => (TAG_ALIAS_BOUND, &[], None),
         };
-        // The goal's words, then the arguments', in one scratch: `split` marks where.
-        self.scratch.clear();
-        self.canon.pred(tys, &mut self.scratch, goal).map_err(BuildError::Canon)?;
-        let split = self.scratch.len();
-        for &t in args {
-            self.canon.term(tys, &mut self.scratch, t).map_err(BuildError::Canon)?;
-        }
-        let n_args = self.scratch.len() - split;
-        grow(self.goal_words.0.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
-        grow(self.arg_words.0.len(), n_args, Table::ArgWords, MAX_ARG_WORDS)?;
-        grow(self.nested.0.len(), nested.len(), Table::Nested, MAX_NESTED)?;
+        let (words, split) = self.encoder.encode(tys, Some(goal), args).map_err(BuildError::Canon)?;
+        let goal_words = words.get(..split).ok_or(BuildError::Empty)?;
+        let arg_words = words.get(split..).ok_or(BuildError::Empty)?;
+        grow(self.goal_words.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
+        grow(self.arg_words.len(), arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?;
+        grow(self.nested.len(), nested.len(), Table::Nested, MAX_NESTED)?;
         if def.is_some() {
-            grow(self.defs.0.len(), 1, Table::Defs, MAX_DEFS)?;
+            grow(self.defs.len(), 1, Table::Defs, MAX_DEFS)?;
         }
         let payload = match by {
-            By::Impl { .. } | By::Normalize { .. } => len_u32(self.defs.0.len(), Table::Defs, MAX_DEFS)?,
+            By::Impl { .. } | By::Normalize { .. } => len_u32(self.defs.len(), Table::Defs, MAX_DEFS)?,
             By::Env { clause } => clause,
             By::Builtin(b) => b.code(),
             By::Auto => 0,
@@ -382,20 +415,20 @@ impl<'a> Builder<'a> {
             By::AliasBound { bound } => bound,
         };
         // Every check passed (the caps bound each length below `u32::MAX`): commit.
-        with alloc = *self.scratch.allocator() {
+        with alloc = self.goal_words.allocator() {
             if let Some(d) = def {
-                self.defs.0.push(d);
+                self.defs.get_mut().push(d);
             }
-            self.goal_words.0.extend_from_slice(&self.scratch[..split]);
-            self.arg_words.0.extend_from_slice(&self.scratch[split..]);
+            self.goal_words.get_mut().extend_from_slice(goal_words);
+            self.arg_words.get_mut().extend_from_slice(arg_words);
             for &c in nested {
-                self.nested.0.push(c.0);
+                self.nested.get_mut().push(c.0);
             }
-            self.goal_end.0.push(len_u32(self.goal_words.0.len(), Table::GoalWords, MAX_GOAL_WORDS)?);
-            self.arg_end.0.push(len_u32(self.arg_words.0.len(), Table::ArgWords, MAX_ARG_WORDS)?);
-            self.nested_end.0.push(len_u32(self.nested.0.len(), Table::Nested, MAX_NESTED)?);
-            self.payload.0.push(payload);
-            self.tag.0.push(tag);
+            self.goal_end.get_mut().push(len_u32(self.goal_words.len(), Table::GoalWords, MAX_GOAL_WORDS)?);
+            self.arg_end.get_mut().push(len_u32(self.arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?);
+            self.nested_end.get_mut().push(len_u32(self.nested.len(), Table::Nested, MAX_NESTED)?);
+            self.payload.get_mut().push(payload);
+            self.tag.get_mut().push(tag);
         }
         Ok(StepId(row))
     }
@@ -403,12 +436,13 @@ impl<'a> Builder<'a> {
     /// Names the ancestor `target` the back-edge `back` closes a cycle with.
     pub fn close_cycle(&mut self, back: StepId, target: StepId) -> Result<(), BuildError> {
         let b = idx(back.0);
-        let open = self.tag.0.get(b) == Some(&TAG_COINDUCTIVE) && self.payload.0.get(b) == Some(&UNSET);
-        let r = if !open || target.0 <= back.0 || idx(target.0) >= self.rows() {
-            Err(BuildError::BackEdge { row: back.0, target: target.0 })
-        } else {
-            self.payload.0[b] = target.0;
-            Ok(())
+        let valid = self.tag.as_slice().get(b) == Some(&TAG_COINDUCTIVE) && target.0 > back.0 && idx(target.0) < self.rows();
+        let r = match self.payload.get_mut().get_mut(b) {
+            Some(slot) if valid && *slot == UNSET => {
+                *slot = target.0;
+                Ok(())
+            }
+            Some(_) | None => Err(BuildError::BackEdge { row: back.0, target: target.0 }),
         };
         self.spend(r)
     }
@@ -422,7 +456,7 @@ impl<'a> Builder<'a> {
         if self.rows() == 0 {
             return Err(BuildError::Empty);
         }
-        for (i, (&t, &p)) in self.tag.0.iter().zip(self.payload.0.iter()).enumerate() {
+        for (i, (&t, &p)) in self.tag.iter().zip(self.payload.iter()).enumerate() {
             if t == TAG_COINDUCTIVE && p == UNSET {
                 return Err(BuildError::Unclosed { row: len_u32(i, Table::Rows, MAX_ROWS)? });
             }
@@ -432,26 +466,26 @@ impl<'a> Builder<'a> {
         let counts = [
             VERSION,
             len_u32(self.rows(), Table::Rows, MAX_ROWS)?,
-            len_u32(self.goal_words.0.len(), Table::GoalWords, MAX_GOAL_WORDS)?,
-            len_u32(self.arg_words.0.len(), Table::ArgWords, MAX_ARG_WORDS)?,
-            len_u32(self.nested.0.len(), Table::Nested, MAX_NESTED)?,
-            len_u32(self.defs.0.len(), Table::Defs, MAX_DEFS)?,
+            len_u32(self.goal_words.len(), Table::GoalWords, MAX_GOAL_WORDS)?,
+            len_u32(self.arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?,
+            len_u32(self.nested.len(), Table::Nested, MAX_NESTED)?,
+            len_u32(self.defs.len(), Table::Defs, MAX_DEFS)?,
         ];
         for c in counts {
             out.extend_from_slice(&c.to_le_bytes());
         }
-        for col in [&self.goal_end.0, &self.arg_end.0, &self.nested_end.0, &self.payload.0] {
+        for col in [self.goal_end.as_slice(), self.arg_end.as_slice(), self.nested_end.as_slice(), self.payload.as_slice()] {
             for &w in col.iter() {
                 out.extend_from_slice(&w.to_le_bytes());
             }
         }
-        out.extend_from_slice(self.tag.0.as_slice());
-        for col in [&self.goal_words.0, &self.arg_words.0, &self.nested.0] {
+        out.extend_from_slice(self.tag.as_slice());
+        for col in [self.goal_words.as_slice(), self.arg_words.as_slice(), self.nested.as_slice()] {
             for &w in col.iter() {
                 out.extend_from_slice(&w.to_le_bytes());
             }
         }
-        for d in self.defs.0.iter() {
+        for d in self.defs.iter() {
             out.extend_from_slice(&d.0.to_le_bytes());
         }
         Ok(())
@@ -481,7 +515,7 @@ impl<'d> View<'d> {
         if bytes.len() < HEADER {
             return Err(FormatError::Short { have: bytes.len() });
         }
-        if bytes.get(0..4) != Some(&MAGIC[..]) {
+        if !bytes.starts_with(&MAGIC) {
             return Err(FormatError::Magic);
         }
         let h = |i: usize| le32(bytes, 4 + 4 * i).ok_or(FormatError::Short { have: bytes.len() });
@@ -531,16 +565,18 @@ impl<'d> View<'d> {
 
     /// Element `i` of the `u32` column at `at`. In bounds for every `i` below the column's
     /// count: `read` checked the length the counts give, so an index past it is a bug here.
-    fn col(&self, at: usize, i: u32) -> u32 {
-        let o = at + 4 * idx(i);
-        let b = self.bytes;
-        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    fn col(&self, at: usize, i: u32) -> Option<u32> {
+        le32(self.bytes, at.checked_add(idx(i).checked_mul(4)?)?)
     }
 
     fn check_rows(&self, goals: u32, args: u32, nested: u32, defs: u32) -> Result<(), FormatError> {
         let (mut g0, mut a0, mut n0) = (0u32, 0u32, 0u32);
+        let mut next_def = 0u32;
+        let short = FormatError::Short { have: self.bytes.len() };
         for row in 0..self.rows {
-            let (g, a, n) = (self.col(self.goal_end, row), self.col(self.arg_end, row), self.col(self.nested_end, row));
+            let g = self.col(self.goal_end, row).ok_or(short)?;
+            let a = self.col(self.arg_end, row).ok_or(short)?;
+            let n = self.col(self.nested_end, row).ok_or(short)?;
             if g <= g0 || g > goals {
                 return Err(FormatError::Ends { column: Column::Goal, row });
             }
@@ -550,14 +586,16 @@ impl<'d> View<'d> {
             if n < n0 || n > nested {
                 return Err(FormatError::Ends { column: Column::Nested, row });
             }
-            let tag = self.bytes[self.tag + idx(row)];
-            let p = self.col(self.payload, row);
+            let &tag = self.bytes.get(self.tag + idx(row)).ok_or(short)?;
+            let p = self.col(self.payload, row).ok_or(short)?;
             let takes_args = matches!(tag, TAG_IMPL | TAG_NORMALIZE);
             match tag {
                 TAG_IMPL | TAG_NORMALIZE => {
-                    if p >= defs {
+                    // Builder writes one key per impl/normalization, in row order.
+                    if p >= defs || p != next_def {
                         return Err(FormatError::DefIndex { row, index: p });
                     }
+                    next_def += 1;
                 }
                 TAG_BUILTIN => {
                     if Builtin::from_code(p).is_none() {
@@ -572,6 +610,7 @@ impl<'d> View<'d> {
                         return Err(FormatError::Payload { row });
                     }
                 }
+                TAG_AUTO if p != 0 => return Err(FormatError::Payload { row }),
                 TAG_ENV | TAG_AUTO | TAG_OBJECT | TAG_ALIAS_BOUND => {}
                 _ => return Err(FormatError::Tag { row, tag }),
             }
@@ -579,12 +618,15 @@ impl<'d> View<'d> {
                 return Err(FormatError::Payload { row });
             }
             for k in n0..n {
-                let child = self.col(self.nested, k);
+                let child = self.col(self.nested, k).ok_or(short)?;
                 if child >= row {
                     return Err(FormatError::NestedForward { row, child });
                 }
             }
             (g0, a0, n0) = (g, a, n);
+        }
+        if next_def != defs {
+            return Err(FormatError::DefIndex { row: self.rows, index: next_def });
         }
         if g0 != goals {
             return Err(FormatError::Ends { column: Column::Goal, row: self.rows });
@@ -608,58 +650,71 @@ impl<'d> View<'d> {
     }
 
     /// `[start, end)` of row `i` in an end-offset column.
-    fn range(&self, at: usize, i: u32) -> (u32, u32) {
-        let end = self.col(at, i);
-        let start = if i == 0 { 0 } else { self.col(at, i - 1) };
-        (start, end)
+    fn range(&self, at: usize, i: u32) -> Option<(u32, u32)> {
+        // A StepId can be supplied by a caller independently of this view.
+        if i >= self.rows {
+            return None;
+        }
+        let end = self.col(at, i)?;
+        let start = if i == 0 { 0 } else { self.col(at, i - 1)? };
+        Some((start, end))
     }
 
-    fn words(&self, base: usize, (s, e): (u32, u32)) -> Words<'d> {
+    fn words(&self, base: usize, (s, e): (u32, u32)) -> Option<Words<'d>> {
         // In bounds and ordered: `read` checked every end offset.
         let (s, e) = (base + 4 * idx(s), base + 4 * idx(e));
-        Words { bytes: &self.bytes[s..e] }
+        Some(Words { bytes: self.bytes.get(s..e)? })
     }
 
-    /// Row `i`'s goal words (`i < rows`).
+    /// Row `i`'s goal words, empty for an out-of-range row.
     pub fn goal(&self, i: StepId) -> Words<'d> {
-        self.words(self.goal_words, self.range(self.goal_end, i.0))
+        self.range(self.goal_end, i.0)
+            .and_then(|range| self.words(self.goal_words, range))
+            .unwrap_or(Words { bytes: &[] })
     }
 
-    /// Row `i`'s nested steps, in order.
+    /// Row `i`'s nested steps, in order, empty for an out-of-range row.
     pub fn nested(&self, i: StepId) -> impl Iterator<Item = StepId> + '_ {
-        let (s, e) = self.range(self.nested_end, i.0);
-        (s..e).map(move |k| StepId(self.col(self.nested, k)))
+        let (s, e) = self.range(self.nested_end, i.0).unwrap_or((0, 0));
+        (s..e).map(move |k| StepId(self.col(self.nested, k).unwrap_or(UNSET)))
     }
 
     /// How many nested steps row `i` has.
     pub fn nested_len(&self, i: StepId) -> u32 {
-        let (s, e) = self.range(self.nested_end, i.0);
+        let (s, e) = self.range(self.nested_end, i.0).unwrap_or((0, 0));
         e - s
     }
 
-    /// Row `i`'s step.
+    /// Row `i`'s step. Out-of-range IDs yield an unclosed back-edge, which
+    /// can never be a valid step in a checked certificate.
     pub fn step(&self, i: StepId) -> Step<'d> {
-        let p = self.col(self.payload, i.0);
-        let args = self.words(self.arg_words, self.range(self.arg_end, i.0));
-        let def = || {
-            // In bounds: `read` checked the index against the keys' count.
-            let o = self.defs + 16 * idx(p);
-            let mut a = [0u8; 16];
-            a.copy_from_slice(&self.bytes[o..o + 16]);
-            Def(u128::from_le_bytes(a))
-        };
-        match self.bytes[self.tag + idx(i.0)] {
-            TAG_IMPL => Step::Impl { impl_: def(), args },
-            TAG_NORMALIZE => Step::Normalize { impl_: def(), args },
+        let invalid = Step::Coinductive { target: StepId(UNSET) };
+        if i.0 >= self.rows {
+            return invalid;
+        }
+        let Some(p) = self.col(self.payload, i.0) else { return invalid };
+        let Some(range) = self.range(self.arg_end, i.0) else { return invalid };
+        let Some(args) = self.words(self.arg_words, range) else { return invalid };
+        let Some(&tag) = self.bytes.get(self.tag + idx(i.0)) else { return invalid };
+        match tag {
+            tag @ (TAG_IMPL | TAG_NORMALIZE) => {
+                // Only these tags have a payload bounded by the key count.
+                let o = self.defs + 16 * idx(p);
+                let Some(bytes) = self.bytes.get(o..o + 16) else { return invalid };
+                let Ok(key) = bytes.try_into() else { return invalid };
+                let impl_ = Def(u128::from_le_bytes(key));
+                if tag == TAG_IMPL { Step::Impl { impl_, args } } else { Step::Normalize { impl_, args } }
+            }
             TAG_ENV => Step::Env { clause: p },
             TAG_BUILTIN => match Builtin::from_code(p) {
                 Some(b) => Step::Builtin(b),
-                None => unreachable!("View::read checked row {}'s builtin code {p}", i.0),
+                None => invalid,
             },
             TAG_AUTO => Step::Auto,
             TAG_OBJECT => Step::Object { bound: p },
             TAG_ALIAS_BOUND => Step::AliasBound { bound: p },
-            _ => Step::Coinductive { target: StepId(p) },
+            TAG_COINDUCTIVE => Step::Coinductive { target: StepId(p) },
+            _ => invalid,
         }
     }
 }

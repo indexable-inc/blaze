@@ -10,6 +10,7 @@
 //! libSystem's, declared here or through the cold table.
 
 use core::ffi::{c_char, c_int, c_long};
+use core::mem::{align_of, size_of};
 
 use crate::Errno;
 #[cfg(target_os = "macos")]
@@ -60,6 +61,8 @@ pub fn geteuid() -> uid_t {
 pub use crate::linux::host::{geteuid, getppid, getuid};
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin unistd.h uses scalar pid_t, uid_t, int and long here. All inputs
+// are passed by value and invalid numbers are handled by libSystem.
 unsafe extern "C" {
     /// `getppid` (unistd.h): the parent's process id (1, or a subreaper's, once the parent
     /// has exited). Cannot fail.
@@ -179,6 +182,7 @@ pub fn getsid(pid: pid_t) -> Result<pid_t, Errno> {
 pub const _SC_GETPW_R_SIZE_MAX: c_int = 70;
 
 #[cfg(target_os = "linux")]
+// SAFETY: glibc sysconf takes any int by value and returns a C long.
 unsafe extern "C" {
     /// `sysconf` (unistd.h, glibc): a value of the system's configuration (`_SC_*`).
     /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
@@ -190,11 +194,18 @@ unsafe extern "C" {
     pub safe fn sysconf(name: c_int) -> c_long;
 }
 
-/// `_SC_PAGESIZE` (unistd.h): 29 on macOS.
-///
-/// replaces libc::_SC_PAGESIZE
+/// System page size in bytes. replaces libc::_SC_PAGESIZE
+#[cfg(target_os = "linux")]
+pub const _SC_PAGESIZE: c_int = 30;
+/// System page size in bytes. replaces libc::_SC_PAGESIZE
 #[cfg(target_os = "macos")]
 pub const _SC_PAGESIZE: c_int = 29;
+/// Number of processors online. replaces libc::_SC_NPROCESSORS_ONLN
+#[cfg(target_os = "linux")]
+pub const _SC_NPROCESSORS_ONLN: c_int = 84;
+/// Number of processors online. replaces libc::_SC_NPROCESSORS_ONLN
+#[cfg(target_os = "macos")]
+pub const _SC_NPROCESSORS_ONLN: c_int = 58;
 
 /// `_SC_CLK_TCK` (unistd.h): 3 on macOS.
 ///
@@ -211,7 +222,7 @@ pub const _SC_GETPW_R_SIZE_MAX: c_int = 71;
 // The page size and the clock ticks a second are facts of the process, handed in: the
 // runtime's `crate::facts::Aux` (`aux.page_size()`, `aux.clock_ticks()`), built once from the
 // auxiliary vector on Linux and by `sysconf` in `Aux::from_system()` on macOS. No function
-// here looks them up. `_SC_PAGESIZE` and `_SC_CLK_TCK` above stay for that one caller.
+// here looks them up.
 
 /// `_CS_DARWIN_USER_TEMP_DIR` (unistd.h, macOS): the user's own temporary directory
 /// (`/var/folders/.../T/`).
@@ -250,12 +261,13 @@ pub fn sysctl_bytes(name: &core::ffi::CStr, into: &mut [u8]) -> Result<Option<us
     // SAFETY: `name` is a live NUL-terminated string; `into` is live memory of `len` bytes the
     // call writes at most `len` of, and `len` is written back; nothing new is set (null, 0).
     let said = unsafe {
-        sysctlbyname(name.as_ptr(), into.as_mut_ptr().cast(), &raw mut len, core::ptr::null_mut(), 0)
+        sysctlbyname(name.as_ptr(), into.as_mut_ptr().cast(), core::ptr::addr_of_mut!(len), core::ptr::null_mut(), 0)
     };
     if said != 0 {
         let errno = errno();
         return if errno == Errno::NoEnt { Ok(None) } else { Err(errno) };
     }
+    if len > into.len() { return Err(Errno::Range); }
     Ok(Some(len))
 }
 
@@ -302,6 +314,7 @@ const _: () = {
 };
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin uname takes a writable pointer to the checked five-array layout above.
 unsafe extern "C" {
     /// `uname` (sys/utsname.h): the system's names into `name`; -1 and `errno` on failure.
     /// macOS only: Linux's is [`crate::linux::host::uname`], typed.
@@ -327,7 +340,7 @@ pub fn system_name() -> Result<utsname, Errno> {
     {
         let mut name = utsname::ZERO;
         // SAFETY: `uname` writes one `struct utsname` (bytes only) into the live local given.
-        if unsafe { uname(&raw mut name) } != 0 {
+        if unsafe { uname(core::ptr::addr_of_mut!(name)) } != 0 {
             return Err(errno());
         }
         Ok(name)
@@ -383,6 +396,8 @@ const _: () = {
 };
 
 #[cfg(target_os = "linux")]
+// SAFETY: pwd.h uses the target passwd layout checked above. Callers supply disjoint
+// writable outputs and keep the buffer alive while using returned strings.
 unsafe extern "C" {
     /// `getpwuid_r` (pwd.h, glibc): the user database's entry for `uid` into `entry`, its
     /// strings in `buffer` of `len` bytes, `*found` set to `entry` (or null where there is no
@@ -450,6 +465,8 @@ const _: () = {
 };
 
 #[cfg(target_os = "macos")]
+// SAFETY: pwd.h uses the target passwd layout checked above. Callers supply disjoint
+// writable outputs and keep the buffer alive while using returned strings.
 unsafe extern "C" {
     /// `getpwuid_r` (pwd.h): the user database's entry for `uid` into `entry`, its strings in
     /// `buffer` of `len` bytes, `*found` set to `entry` (or null where there is no such user);
@@ -542,7 +559,7 @@ pub const RLIM_INFINITY: rlim_t = 0x7fff_ffff_ffff_ffff;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn getrlimit(resource: c_int, limit: *mut rlimit) -> c_int {
-    // SAFETY: the caller's contract; the cold entry takes the `struct rlimit *` as `*mut c_void`.
+    // SAFETY: the caller supplies writable rlimit storage. The void pointer preserves its layout and provenance.
     unsafe { crate::macos::cold::getrlimit(resource, limit.cast()) }
 }
 
@@ -564,7 +581,7 @@ pub fn resource_limit(resource: c_int) -> Result<rlimit, Errno> {
     {
         let mut limit = rlimit::default();
         // SAFETY: `limit` is a live `struct rlimit` the call writes once.
-        if unsafe { getrlimit(resource, &raw mut limit) } != 0 {
+        if unsafe { getrlimit(resource, core::ptr::addr_of_mut!(limit)) } != 0 {
             return Err(errno());
         }
         Ok(limit)
@@ -607,7 +624,7 @@ pub fn process_rusage() -> Result<rusage, Errno> {
         let mut usage = rusage::default();
         // SAFETY: `getrusage` writes one `struct rusage` (`crate::macos::Rusage`, its layout,
         // checked against libc's in macos.rs's tests) into the live local given.
-        if unsafe { crate::macos::cold::getrusage(RUSAGE_SELF, (&raw mut usage).cast()) } != 0 {
+        if unsafe { crate::macos::cold::getrusage(RUSAGE_SELF, core::ptr::addr_of_mut!(usage).cast()) } != 0 {
             return Err(errno());
         }
         Ok(usage)

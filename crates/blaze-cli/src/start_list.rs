@@ -79,6 +79,7 @@ use core::alloc::Allocator;
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
+pub(crate) use blaze_cli_core::list_name::ListName;
 use blaze_keyed::kind::ReservedTag;
 use blaze_core::Driver;
 use blaze_hash::ByHashSet;
@@ -91,6 +92,7 @@ use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
+use bstd::int::{Cast, idx};
 
 /// The list's magic: the form's name; its version follows it ([`VERSION`]).
 pub(crate) const MAGIC: [u8; 8] = *b"blzstart";
@@ -154,14 +156,24 @@ pub(crate) const ROW: usize = 1 + 32 * 3;
 
 /// A row's kind byte (the module's second table), decoded once by [`read`]: a byte no kind is
 /// is [`ReadError::Kind`], never read as another kind.
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RowKind {
-    Code = 0,
-    Datum = 1,
-    Named = 2,
+    Code,
+    Datum,
+    Named,
     /// Version 5.
-    Values = 3,
+    Values,
+}
+
+impl RowKind {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Code => 0,
+            Self::Datum => 1,
+            Self::Named => 2,
+            Self::Values => 3,
+        }
+    }
 }
 
 impl TryFrom<u8> for RowKind {
@@ -180,6 +192,9 @@ impl TryFrom<u8> for RowKind {
 
 /// The most value bytes one values row holds: the row less its kind and its count byte.
 pub(crate) const VALUES_ROW: usize = ROW - 2;
+
+// The chunk length, row count and largest arena offset fit their wire fields.
+const _: () = assert!(VALUES_ROW <= 255 && PRODUCTION_MOST_ROWS * VALUES_ROW <= 4_294_967_295);
 
 /// One values row of a positioned group (version 5; the module's third table): `len` bytes,
 /// 1 to [`VALUES_ROW`], of the position values the group's `Positioned` sent (run_parent.rs
@@ -203,7 +218,7 @@ impl Values {
             let mut bytes = [0u8; VALUES_ROW];
             bytes[..chunk.len()].copy_from_slice(chunk);
             // At most VALUES_ROW (95) bytes a chunk: fits in a byte.
-            Values { len: chunk.len() as u8, bytes }
+            Values { len: Cast::<usize, u8>::truncate(chunk.len()), bytes }
         })
     }
 }
@@ -214,9 +229,6 @@ pub(crate) const LONGEST: usize = HEAD + MOST_ROWS * ROW;
 // The list's record is filed under [`ReservedTag::StartList`] in the plain store's index
 // (blaze-keyed's registry of reserved tags). A pointer of the list's name naming a record of
 // another tag is refused by the store (`LentError::TargetTag`), never read as a list.
-
-/// The domain of a list name's key.
-const NAME_DOMAIN: &str = "blaze-cli start list name 1";
 
 /// The domain of a list record's content key.
 const RECORD_DOMAIN: &str = "blaze-cli start list record 1";
@@ -262,39 +274,9 @@ impl Certificate {
     }
 }
 
-/// A launch descriptor's store name, also used for its program root.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ListName(ContentId);
-
-impl ListName {
-    /// Bind the checked answer and code-generation inputs before PgoKeyBundle
-    /// specializes the name. A different generation cannot replace this list.
-    pub(crate) fn for_launch(
-        program_root: &str,
-        certificate: &Certificate,
-        builder: &blaze_ladder::code_records::Builder,
-    ) -> ListName {
-        let mut launch = blaze_ids::Hasher::new("blaze run launch descriptor 1");
-        launch.part(program_root.as_bytes());
-        launch.part(certificate.bytes());
-        launch.id(&crate::producers::semantic_producer(builder));
-        Self::of(&launch.finish())
-    }
-
-    /// Name an already-derived shape, including a witness-specialized descriptor.
-    pub(crate) fn of(shape: &ContentId) -> ListName {
-        ListName(ContentId::of(NAME_DOMAIN, &shape.0))
-    }
-
-    /// Recover a previous descriptor's name from a hint. Its certificate
-    /// still has to be checked by `ListView::under` before placement.
-    pub(crate) fn from_id(id: ContentId) -> ListName {
-        ListName(id)
-    }
-
-    /// The name's key: what the program root's name is made from (store/roots.rs).
-    pub(crate) fn id(&self) -> ContentId {
-        self.0
+impl AsRef<[u8; 32]> for Certificate {
+    fn as_ref(&self) -> &[u8; 32] {
+        self.bytes()
     }
 }
 
@@ -447,11 +429,11 @@ pub(crate) struct Rows<'a> {
     rows: usize,
 }
 
-/// `(start, end)` of one part in its arena, as u32.
+/// `(start, end)` of one part in its arena, stored in 32-bit offsets.
 fn span(start: usize, end: usize) -> (u32, u32) {
     // The arenas hold at most MOST_ROWS rows' worth (`fits`, checked before each push): within
     // 32 bits.
-    (start as u32, end as u32)
+    (Cast::<usize, u32>::truncate(start), Cast::<usize, u32>::truncate(end))
 }
 
 impl<'a> Rows<'a> {
@@ -476,7 +458,8 @@ impl<'a> Rows<'a> {
 
     /// The rows a group of `data`, `named` and `values` bytes takes, its code row included.
     pub(crate) fn group_rows(data: usize, named: usize, values: usize) -> usize {
-        data + named + values.div_ceil(VALUES_ROW) + 1
+        let value_rows = values / VALUES_ROW + usize::from(values % VALUES_ROW != 0);
+        data + named + value_rows + 1
     }
 
     /// One first answer's group after the others (the module's doc): `data` (what its answer
@@ -528,7 +511,7 @@ impl<'a> Rows<'a> {
 
     /// The groups, in the order pushed.
     pub(crate) fn groups(&self) -> impl ExactSizeIterator<Item = Group<'_>> + Clone + '_ {
-        let range = |(from, to): (u32, u32)| from as usize..to as usize;
+        let range = |(from, to): (u32, u32)| idx(from)..idx(to);
         self.groups.0.iter().map(move |at| Group { data: &self.data[range(at.data)], named: &self.named[range(at.named)], values: &self.values[range(at.values)], code: at.code })
     }
 
@@ -591,7 +574,10 @@ pub(crate) fn encode_lines<L: Copy + Into<Line>>(certificate: &Certificate, head
     };
     if rows.len() > MOST_ROWS {
         let past = rows[MOST_ROWS..].iter().find_map(|past| Into::<Line>::into(*past).symbol());
-        return Err(CapError::Full { symbol: past.expect("a test's rows past the cap hold a row with a symbol") });
+        let Some(symbol) = past else {
+            panic!("a test's rows past the cap must hold a row with a symbol");
+        };
+        return Err(CapError::Full { symbol });
     }
     put_head(certificate.bytes(), head, rows.len(), &mut out);
     for row in rows {
@@ -607,7 +593,7 @@ pub(crate) fn encode_lines<L: Copy + Into<Line>>(certificate: &Certificate, head
 
 /// A row of kind `kind`: its symbol, then two words.
 fn put_symbol_row(kind: RowKind, symbol: Symbol, first: [u8; 32], second: [u8; 32], out: &mut impl FnMut(&[u8])) {
-    out(&[kind as u8]);
+    out(&[kind.tag()]);
     out(&symbol.0);
     out(&first);
     out(&second);
@@ -615,7 +601,7 @@ fn put_symbol_row(kind: RowKind, symbol: Symbol, first: [u8; 32], second: [u8; 3
 
 /// A values row: its kind, its count, its bytes (the rest zero).
 fn put_values_row(values: Values, out: &mut impl FnMut(&[u8])) {
-    out(&[RowKind::Values as u8, values.len]);
+    out(&[RowKind::Values.tag(), values.len]);
     out(&values.bytes);
 }
 
@@ -625,7 +611,7 @@ fn put_head(certificate: &[u8; 32], head: StartHead, rows: usize, out: &mut impl
     out(&MAGIC);
     out(&VERSION.to_le_bytes());
     // At most MOST_ROWS (checked by the caller): fits in 32 bits.
-    out(&(rows as u32).to_le_bytes());
+    out(&Cast::<usize, u32>::truncate(rows).to_le_bytes());
     out(certificate);
     out(&form_word(entry.form).to_le_bytes());
     out(&entry.symbol.0);
@@ -730,7 +716,7 @@ pub(crate) fn read<'b>(bytes: &'b [u8], alloc: Alloc<'_>) -> Result<ListView<'b>
     if len > LONGEST {
         return Err(ReadError::Oversized { len });
     }
-    let Some(head) = bytes.first_chunk::<HEAD>() else { return Err(ReadError::Short { len }) };
+    let head = bytes.get(..HEAD).ok_or(ReadError::Short { len })?;
     let mut magic = [0u8; 8];
     magic.copy_from_slice(&head[..8]);
     if magic != MAGIC {
@@ -745,10 +731,10 @@ pub(crate) fn read<'b>(bytes: &'b [u8], alloc: Alloc<'_>) -> Result<ListView<'b>
         return Err(ReadError::Version { found: version });
     }
     let count = word(12);
-    if count as usize > MOST_ROWS {
+    if idx(count) > MOST_ROWS {
         return Err(ReadError::TooMany { rows: count });
     }
-    let want = HEAD + count as usize * ROW;
+    let want = HEAD + idx(count) * ROW;
     if len != want {
         return Err(ReadError::Length { len, want });
     }
@@ -772,9 +758,7 @@ pub(crate) fn read<'b>(bytes: &'b [u8], alloc: Alloc<'_>) -> Result<ListView<'b>
     let mut in_values = false;
     let mut last_named: Option<[u8; 32]> = None;
     let mut open = 0u32;
-    for (at, row) in view.rows.chunks_exact(ROW).enumerate() {
-        // At most MOST_ROWS rows (checked above): fits in 32 bits.
-        let at = at as u32;
+    for (at, row) in (0..count).zip(view.rows.chunks_exact(ROW)) {
         let zero = |from: usize| row[from..].iter().all(|byte| *byte == 0);
         let kind = RowKind::try_from(row[0]).map_err(|found| ReadError::Kind { row: at, found })?;
         match kind {
@@ -813,7 +797,7 @@ pub(crate) fn read<'b>(bytes: &'b [u8], alloc: Alloc<'_>) -> Result<ListView<'b>
                 }
                 let mut symbol = [0u8; 32];
                 symbol.copy_from_slice(&row[1..33]);
-                if last_named.is_some_and(|last| last >= symbol) {
+                if last_named.map_or(false, |last| last >= symbol) {
                     return Err(ReadError::Order { row: at });
                 }
                 in_names = true;
@@ -825,8 +809,8 @@ pub(crate) fn read<'b>(bytes: &'b [u8], alloc: Alloc<'_>) -> Result<ListView<'b>
     if open > 0 {
         return Err(ReadError::Dangling { rows: open });
     }
-    let mut seen: ByHashSet<[u8; 32], Alloc<'_>> = ByHashSet::with_capacity_in(count as usize, alloc);
-    let mut data: ByHashSet<[u8; 32], Alloc<'_>> = ByHashSet::with_capacity_in(count as usize, alloc);
+    let mut seen: ByHashSet<[u8; 32], Alloc<'_>> = ByHashSet::with_capacity_in(idx(count), alloc);
+    let mut data: ByHashSet<[u8; 32], Alloc<'_>> = ByHashSet::with_capacity_in(idx(count), alloc);
     for group in view.groups() {
         if !seen.insert(group.code().symbol.0) {
             return Err(ReadError::Twice { symbol: group.code().symbol });
@@ -894,7 +878,7 @@ impl<'b> GroupView<'b> {
 
 /// The number of rows at the front of `rows` whose kind byte is `kind`.
 fn run_of(rows: &[u8], kind: RowKind) -> usize {
-    rows.chunks_exact(ROW).take_while(|row| row[0] == kind as u8).count()
+    rows.chunks_exact(ROW).take_while(|row| row[0] == kind.tag()).count()
 }
 
 impl<'b> ListView<'b> {
@@ -1120,7 +1104,7 @@ pub(crate) fn rooted_keys<D: Driver, A: Allocator + Clone, B: Allocator>(lent: &
     out.push(CasKey(ContentId::of(RECORD_DOMAIN, bytes)));
     let mut stale = 0u32;
     for row in bytes.get(HEAD..).unwrap_or(&[]).chunks_exact(ROW) {
-        if row[0] != RowKind::Code as u8 {
+        if row[0] != RowKind::Code.tag() {
             continue;
         }
         let mut key = [0u8; 32];

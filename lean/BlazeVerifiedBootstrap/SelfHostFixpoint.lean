@@ -1399,7 +1399,8 @@ theorem compileExprX86_correct (cfg : SliceConfig) (st : ExecState) (dst : Nat) 
                     x86Preserves_trans hpres12 (x86Preserves_writeTemp hdst s2 _ _ _)⟩
           | shl =>
             let s3 : X86_64.State := { X86_64.writeReg s2 x86Scratch (X86_64.readReg s2 (x86Temp (dst + 1))) with rip := s2.rip + 3#64 }
-            let s4 : X86_64.State := { X86_64.writeReg s3 (x86Temp dst) (X86_64.readReg s3 (x86Temp dst) <<< ((X86_64.readReg s3 X86_64.RCX).toNat % 64)) with rip := s3.rip + 3#64 }
+            let s4 : X86_64.State := { X86_64.writeReg s3 (x86Temp dst) (X86_64.readReg s3 (x86Temp dst) <<< ((X86_64.readReg s3 X86_64.RCX).toNat % 64)) with
+              rip := s3.rip + 3#64, flags := X86_64.shlFlags s3.flags (X86_64.readReg s3 (x86Temp dst)) ((X86_64.readReg s3 X86_64.RCX).toNat % 64) }
             have hrun : X86_64.stepSeq s (cL ++ cR ++ [.movReg x86Scratch (x86Temp (dst + 1)), .shlCl (x86Temp dst)]) = some s4 := by
               rw [X86_64.stepSeq_append, hrunLR, Option.bind_some]; rfl
             have hrcx : X86_64.readReg s3 X86_64.RCX = evalExpr cfg st rhs := by
@@ -1411,7 +1412,8 @@ theorem compileExprX86_correct (cfg : SliceConfig) (st : ExecState) (dst : Nat) 
                     x86Preserves_trans hpres12 (x86Preserves_trans (x86Preserves_writeScratch s2 _ _ _) (x86Preserves_writeTemp hdst s3 _ _ _))⟩
           | lsr =>
             let s3 : X86_64.State := { X86_64.writeReg s2 x86Scratch (X86_64.readReg s2 (x86Temp (dst + 1))) with rip := s2.rip + 3#64 }
-            let s4 : X86_64.State := { X86_64.writeReg s3 (x86Temp dst) (X86_64.readReg s3 (x86Temp dst) >>> ((X86_64.readReg s3 X86_64.RCX).toNat % 64)) with rip := s3.rip + 3#64 }
+            let s4 : X86_64.State := { X86_64.writeReg s3 (x86Temp dst) (X86_64.readReg s3 (x86Temp dst) >>> ((X86_64.readReg s3 X86_64.RCX).toNat % 64)) with
+              rip := s3.rip + 3#64, flags := X86_64.shrFlags s3.flags (X86_64.readReg s3 (x86Temp dst)) ((X86_64.readReg s3 X86_64.RCX).toNat % 64) }
             have hrun : X86_64.stepSeq s (cL ++ cR ++ [.movReg x86Scratch (x86Temp (dst + 1)), .shrCl (x86Temp dst)]) = some s4 := by
               rw [X86_64.stepSeq_append, hrunLR, Option.bind_some]; rfl
             have hrcx : X86_64.readReg s3 X86_64.RCX = evalExpr cfg st rhs := by
@@ -2340,14 +2342,16 @@ theorem emitElf64X86_64_decodes_exact_code (entryOffset : UInt32) (codeBytes : L
 def IMAGE_FILE_MACHINE_AMD64 : UInt16 := 0x8664
 def PE32PLUS_OPT_MAGIC       : UInt16 := 0x020B
 def PE32PLUS_OPT_SIZE        : UInt16 := 240
-def PE32PLUS_TEXT_OFFSET     : Nat    := 64 + 4 + 20 + 240 + 40  -- 368 bytes
+def PE32PLUS_TEXT_OFFSET     : Nat    := 0x200
 
-/-- Emit the minimal 368-byte Windows x64 `PE32+` executable header:
+private def pePadding (n : Nat) : Nat := (512 - n % 512) % 512
+
+/-- Emit the first 336 bytes of the Windows x64 `PE32+` executable header:
 64-byte DOS stub (`"MZ"`, `e_lfanew = 64`) + 4-byte `"PE\0\0"` + 20-byte COFF header (`0x8664`) +
-240-byte `PE32+` Optional Header (`0x020B`) + 40-byte `.text` Section Header (`PointerToRawData = 368`). -/
-def emitPe32PlusHeader (codeLen : Nat) : List UInt8 :=
-  let codeSz32 : UInt32 := UInt32.ofNat codeLen
-  let imgSz32  : UInt32 := UInt32.ofNat (0x1000 + codeLen)
+240-byte `PE32+` Optional Header (`0x020B`) + the `.text` section name. -/
+private def peHeaderPrefix (codeLen : Nat) : List UInt8 :=
+  let codeSz32 : UInt32 := UInt32.ofNat (codeLen + pePadding codeLen)
+  let imgSz32  : UInt32 := UInt32.ofNat (0x1000 + ((codeLen + 4095) / 4096) * 4096)
   -- 64-byte DOS Header: "MZ" + 58 zero bytes + e_lfanew = 0x40 (64)
   let dosHdr : List UInt8 := [0x4D, 0x5A] ++ List.replicate 58 0 ++ u32LE 64
   -- 4-byte PE signature: "PE\0\0"
@@ -2378,7 +2382,7 @@ def emitPe32PlusHeader (codeLen : Nat) : List UInt8 :=
     u16LE 6 ++ u16LE 0 ++              -- 136..139: SubsystemVersion 6.0
     u32LE 0 ++                         -- 140..143: Win32VersionValue
     u32LE imgSz32 ++                   -- 144..147: SizeOfImage
-    u32LE (UInt32.ofNat PE32PLUS_TEXT_OFFSET) ++ -- 148..151: SizeOfHeaders = 368
+    u32LE (UInt32.ofNat PE32PLUS_TEXT_OFFSET) ++ -- 148..151: SizeOfHeaders = 512
     u32LE 0 ++                         -- 152..155: CheckSum
     u16LE 3 ++                         -- 156..157: Subsystem = WINDOWS_CUI
     u16LE 0x0160 ++                    -- 158..159: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
@@ -2387,30 +2391,38 @@ def emitPe32PlusHeader (codeLen : Nat) : List UInt8 :=
     u32LE 0 ++                         -- 192..195: LoaderFlags
     u32LE 16 ++                        -- 196..199: NumberOfRvaAndSizes = 16
     List.replicate 128 0               -- 200..327: 16 × 8-byte zero data directories
-  -- 40-byte `.text` Section Header (offset 328..367)
-  let textSect : List UInt8 :=
-    [0x2E, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00] ++ -- ".text\0\0\0"
-    u32LE codeSz32 ++                                   -- VirtualSize
+  dosHdr ++ peSig ++ coffHdr ++ optHdr ++ [0x2E, 0x74, 0x65, 0x78, 0x74, 0, 0, 0]
+
+/-- VirtualSize excludes file padding. Both the header and raw data use FileAlignment. -/
+def emitPe32PlusHeader (codeLen : Nat) : List UInt8 :=
+  peHeaderPrefix codeLen ++ (
+    encodeNat32 codeLen ++                              -- VirtualSize
     u32LE 0x1000 ++                                     -- VirtualAddress
-    u32LE codeSz32 ++                                   -- SizeOfRawData
-    u32LE (UInt32.ofNat PE32PLUS_TEXT_OFFSET) ++        -- PointerToRawData = 368
+    encodeNat32 (codeLen + pePadding codeLen) ++        -- SizeOfRawData
+    u32LE (UInt32.ofNat PE32PLUS_TEXT_OFFSET) ++        -- PointerToRawData = 512
     u32LE 0 ++ u32LE 0 ++ u16LE 0 ++ u16LE 0 ++         -- Relocs / Linenumbers
-    u32LE 0x60000020                                    -- CNT_CODE | MEM_EXECUTE | MEM_READ
-  dosHdr ++ peSig ++ coffHdr ++ optHdr ++ textSect
+    u32LE 0x60000020 ++                                 -- CNT_CODE | MEM_EXECUTE | MEM_READ
+    List.replicate (PE32PLUS_TEXT_OFFSET - 368) 0)
 
 private theorem u16LE_len (v : UInt16) : (u16LE v).length = 2 := rfl
 private theorem u32LE_len (v : UInt32) : (u32LE v).length = 4 := rfl
 private theorem u64LE_len (v : UInt64) : (u64LE v).length = 8 := rfl
 
-private theorem emitPe32PlusHeader_length (codeLen : Nat) :
-    (emitPe32PlusHeader codeLen).length = PE32PLUS_TEXT_OFFSET := by
-  unfold emitPe32PlusHeader PE32PLUS_TEXT_OFFSET
+private theorem peHeaderPrefix_length (n : Nat) : (peHeaderPrefix n).length = 336 := by
+  unfold peHeaderPrefix
   simp only [List.length_append, List.length_replicate, List.length_cons, List.length_nil,
     u16LE_len, u32LE_len, u64LE_len]
 
-/-- Pure computable Windows x64 `PE32+` executable emitter (`368-byte header ++ codeBytes`). -/
+private theorem emitPe32PlusHeader_length (codeLen : Nat) :
+    (emitPe32PlusHeader codeLen).length = PE32PLUS_TEXT_OFFSET := by
+  unfold emitPe32PlusHeader PE32PLUS_TEXT_OFFSET encodeNat32
+  simp only [List.length_append, List.length_replicate, List.length_cons, List.length_nil,
+    u16LE_len, u32LE_len, u64LE_len, peHeaderPrefix_length]
+
+/-- This is a single-section image model. OS loadability additionally requires
+nonempty code and representable 32-bit sizes and addresses. -/
 def emitPe32PlusX86_64 (codeBytes : List UInt8) : List UInt8 :=
-  emitPe32PlusHeader codeBytes.length ++ codeBytes
+  emitPe32PlusHeader codeBytes.length ++ (codeBytes ++ List.replicate (pePadding codeBytes.length) 0)
 
 /-- Validated `PE32+` header predicate (`"MZ"`, `e_lfanew = 64`, `"PE\0\0"`, `AMD64`, `PE32+`, size). -/
 def Pe32PlusHeaderValid (bytes : List UInt8) (codeLen : Nat) : Prop :=
@@ -2423,132 +2435,81 @@ def Pe32PlusHeaderValid (bytes : List UInt8) (codeLen : Nat) : Prop :=
   readU16At bytes 68 = some IMAGE_FILE_MACHINE_AMD64 ∧
   readU16At bytes 84 = some PE32PLUS_OPT_SIZE ∧
   readU16At bytes 88 = some PE32PLUS_OPT_MAGIC ∧
-  bytes.length = PE32PLUS_TEXT_OFFSET + codeLen
+  bytes.take PE32PLUS_TEXT_OFFSET = emitPe32PlusHeader codeLen ∧
+  bytes.length = PE32PLUS_TEXT_OFFSET + (codeLen + pePadding codeLen)
 
-/-- Validate a `PE32+` x86-64 executable header and extract raw `.text` machine bytes. -/
+/-- Recover the padding from VirtualSize. Its low nine bits determine the
+padding even when reasoning about mathematical lists beyond the PE size limit.
+Require exact agreement with this emitter, including all zero padding. -/
 def decodePe32PlusText (bytes : List UInt8) : Option (List UInt8) :=
-  if bytes.take 2 == [0x4D, 0x5A] &&
-     readU32At bytes 60 == some 64 &&
-     bytes[64]? == some 0x50 &&
-     bytes[65]? == some 0x45 &&
-     bytes[66]? == some 0x00 &&
-     bytes[67]? == some 0x00 &&
-     readU16At bytes 68 == some IMAGE_FILE_MACHINE_AMD64 &&
-     readU16At bytes 84 == some PE32PLUS_OPT_SIZE &&
-     readU16At bytes 88 == some PE32PLUS_OPT_MAGIC &&
-     PE32PLUS_TEXT_OFFSET ≤ bytes.length then
-    some (bytes.drop PE32PLUS_TEXT_OFFSET)
-  else none
+  match decodeNat32 (bytes.drop 336) with
+  | none => none
+  | some (v, _) =>
+    let raw := bytes.drop PE32PLUS_TEXT_OFFSET
+    let code := raw.take (raw.length - pePadding v)
+    if bytes == emitPe32PlusX86_64 code then some code else none
 
+private theorem pe_take (a b : List UInt8) : (a ++ b).take a.length = a := by
+  induction a with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.cons_append, List.length_cons, List.take_succ_cons, ih]
+
+private theorem pe_drop (a b : List UInt8) (n : Nat) (h : a.length = n) :
+    (a ++ b).drop n = b := by
+  rw [List.drop_append, h, Nat.sub_self, List.drop_zero,
+      List.drop_eq_nil_of_le (by rw [h]; exact Nat.le_refl _), List.nil_append]
+
+set_option maxRecDepth 4096 in
 theorem emitPe32Plus_header_valid (codeBytes : List UInt8) :
     Pe32PlusHeaderValid (emitPe32PlusX86_64 codeBytes) codeBytes.length := by
   unfold Pe32PlusHeaderValid emitPe32PlusX86_64
-  have hget : ∀ i, i < 90 →
-      (emitPe32PlusHeader codeBytes.length ++ codeBytes)[i]? =
-      (emitPe32PlusHeader codeBytes.length)[i]? := by
-    intro i hi
-    rw [List.getElem?_append_left (by rw [emitPe32PlusHeader_length]; unfold PE32PLUS_TEXT_OFFSET; omega)]
-  have hdos : ([0x4D, 0x5A] ++ List.replicate 58 (0 : UInt8) ++ u32LE 64).length = 64 := by
-    simp only [List.length_append, List.length_replicate, List.length_cons, List.length_nil, u32LE_len]
-  have hpre60 : ([0x4D, 0x5A] ++ List.replicate 58 (0 : UInt8)).length = 60 := by
-    simp only [List.length_append, List.length_replicate, List.length_cons, List.length_nil]
-  have hget_dos : ∀ j, j < 4 →
-      (emitPe32PlusHeader codeBytes.length)[60 + j]? = (u32LE 64)[j]? := by
-    intro j hj
-    unfold emitPe32PlusHeader; dsimp only
-    rw [List.append_assoc, List.append_assoc, List.append_assoc, List.append_assoc,
-        List.getElem?_append_right (by rw [hpre60]; omega), hpre60,
-        show 60 + j - 60 = j by omega,
-        List.getElem?_append_left (by rw [u32LE_len]; exact hj)]
-  have hget_pe : ∀ j, j < 26 →
-      (emitPe32PlusHeader codeBytes.length)[64 + j]? =
-      (([0x50, 0x45, 0x00, 0x00] ++
-        (u16LE IMAGE_FILE_MACHINE_AMD64 ++ u16LE 1 ++ u32LE 0 ++ u32LE 0 ++ u32LE 0 ++
-         u16LE PE32PLUS_OPT_SIZE ++ u16LE 0x0022) ++
-        u16LE PE32PLUS_OPT_MAGIC))[j]? := by
-    intro j hj
-    unfold emitPe32PlusHeader; dsimp only
-    have hsplit : ([0x4D, 0x5A] ++ List.replicate 58 (0 : UInt8) ++ u32LE 64) ++
-        [0x50, 0x45, 0x00, 0x00] ++
-        (u16LE IMAGE_FILE_MACHINE_AMD64 ++ u16LE 1 ++ u32LE 0 ++ u32LE 0 ++ u32LE 0 ++
-         u16LE PE32PLUS_OPT_SIZE ++ u16LE 0x0022) ++
-        (u16LE PE32PLUS_OPT_MAGIC ++ [0, 0] ++ u32LE (UInt32.ofNat codeBytes.length) ++
-         u32LE 0 ++ u32LE 0 ++ u32LE 0x1000 ++ u32LE 0x1000 ++ u64LE 0x140000000 ++
-         u32LE 0x1000 ++ u32LE 0x200 ++ u16LE 6 ++ u16LE 0 ++ u16LE 0 ++ u16LE 0 ++
-         u16LE 6 ++ u16LE 0 ++ u32LE 0 ++ u32LE (UInt32.ofNat (0x1000 + codeBytes.length)) ++
-         u32LE (UInt32.ofNat PE32PLUS_TEXT_OFFSET) ++ u32LE 0 ++ u16LE 3 ++ u16LE 0x0160 ++
-         u64LE 0x100000 ++ u64LE 0x1000 ++ u64LE 0x100000 ++ u64LE 0x1000 ++
-         u32LE 0 ++ u32LE 16 ++ List.replicate 128 0) ++
-        ([0x2E, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00] ++
-         u32LE (UInt32.ofNat codeBytes.length) ++ u32LE 0x1000 ++
-         u32LE (UInt32.ofNat codeBytes.length) ++ u32LE (UInt32.ofNat PE32PLUS_TEXT_OFFSET) ++
-         u32LE 0 ++ u32LE 0 ++ u16LE 0 ++ u16LE 0 ++ u32LE 0x60000020) =
-        ([0x4D, 0x5A] ++ List.replicate 58 (0 : UInt8) ++ u32LE 64) ++
-        (([0x50, 0x45, 0x00, 0x00] ++
-          (u16LE IMAGE_FILE_MACHINE_AMD64 ++ u16LE 1 ++ u32LE 0 ++ u32LE 0 ++ u32LE 0 ++
-           u16LE PE32PLUS_OPT_SIZE ++ u16LE 0x0022) ++
-          u16LE PE32PLUS_OPT_MAGIC) ++
-         ([0, 0] ++ u32LE (UInt32.ofNat codeBytes.length) ++
-          u32LE 0 ++ u32LE 0 ++ u32LE 0x1000 ++ u32LE 0x1000 ++ u64LE 0x140000000 ++
-          u32LE 0x1000 ++ u32LE 0x200 ++ u16LE 6 ++ u16LE 0 ++ u16LE 0 ++ u16LE 0 ++
-          u16LE 6 ++ u16LE 0 ++ u32LE 0 ++ u32LE (UInt32.ofNat (0x1000 + codeBytes.length)) ++
-          u32LE (UInt32.ofNat PE32PLUS_TEXT_OFFSET) ++ u32LE 0 ++ u16LE 3 ++ u16LE 0x0160 ++
-          u64LE 0x100000 ++ u64LE 0x1000 ++ u64LE 0x100000 ++ u64LE 0x1000 ++
-          u32LE 0 ++ u32LE 16 ++ List.replicate 128 0 ++
-          ([0x2E, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00] ++
-           u32LE (UInt32.ofNat codeBytes.length) ++ u32LE 0x1000 ++
-           u32LE (UInt32.ofNat codeBytes.length) ++ u32LE (UInt32.ofNat PE32PLUS_TEXT_OFFSET) ++
-           u32LE 0 ++ u32LE 0 ++ u16LE 0 ++ u16LE 0 ++ u32LE 0x60000020))) := by
-      simp only [List.append_assoc]
-    rw [hsplit, List.getElem?_append_right (by rw [hdos]; omega), hdos, show 64 + j - 64 = j by omega,
-        List.getElem?_append_left (by
-          simp only [List.length_append, List.length_cons, List.length_nil, u16LE_len, u32LE_len]
-          exact hj)]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, by rw [List.length_append, emitPe32PlusHeader_length]⟩
-  · rw [List.take_append_of_le_length (by rw [emitPe32PlusHeader_length]; unfold PE32PLUS_TEXT_OFFSET; omega)]
-    unfold emitPe32PlusHeader; dsimp only
-    simp only [List.cons_append, List.take_succ_cons, List.take_zero]
-  · simp only [readU32At, hget 60 (by omega), hget 61 (by omega), hget 62 (by omega), hget 63 (by omega),
-      hget_dos 0 (by omega), hget_dos 1 (by omega), hget_dos 2 (by omega), hget_dos 3 (by omega)]; rfl
-  · rw [hget 64 (by omega), hget_pe 0 (by omega)]; rfl
-  · rw [hget 65 (by omega), hget_pe 1 (by omega)]; rfl
-  · rw [hget 66 (by omega), hget_pe 2 (by omega)]; rfl
-  · rw [hget 67 (by omega), hget_pe 3 (by omega)]; rfl
-  · simp only [readU16At, hget 68 (by omega), hget 69 (by omega),
-      hget_pe 4 (by omega), hget_pe 5 (by omega)]; rfl
-  · simp only [readU16At, hget 84 (by omega), hget 85 (by omega),
-      hget_pe 20 (by omega), hget_pe 21 (by omega)]; rfl
-  · simp only [readU16At, hget 88 (by omega), hget 89 (by omega),
-      hget_pe 24 (by omega), hget_pe 25 (by omega)]; rfl
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
+  · rw [← emitPe32PlusHeader_length codeBytes.length]
+    exact pe_take _ _
+  · rw [List.length_append, emitPe32PlusHeader_length, List.length_append, List.length_replicate]
+
+private theorem pe_virtual_size (n : Nat) (payload : List UInt8) :
+    (decodeNat32 ((emitPe32PlusHeader n ++ payload).drop 336)).map Prod.fst =
+      some (UInt32.ofNat n).toNat := by
+  unfold emitPe32PlusHeader
+  rw [List.append_assoc, pe_drop _ _ _ (peHeaderPrefix_length n)]
+  simp only [List.append_assoc, encodeNat32, u32LE, List.cons_append, List.nil_append, decodeNat32,
+    readU32LE_u32LE, Option.map_some]
 
 theorem emitPe32Plus_decodes_exact_code (codeBytes : List UInt8) :
     decodePe32PlusText (emitPe32PlusX86_64 codeBytes) = some codeBytes := by
-  rcases emitPe32Plus_header_valid codeBytes with ⟨hmz, hlfa, hp, he, hz1, hz2, hmach, hopt, hmag, hlen⟩
+  have hv : (decodeNat32 ((emitPe32PlusX86_64 codeBytes).drop 336)).map Prod.fst =
+      some (UInt32.ofNat codeBytes.length).toNat := pe_virtual_size _ _
+  have hraw : (emitPe32PlusX86_64 codeBytes).drop PE32PLUS_TEXT_OFFSET =
+      codeBytes ++ List.replicate (pePadding codeBytes.length) 0 :=
+    pe_drop _ _ _ (emitPe32PlusHeader_length codeBytes.length)
   unfold decodePe32PlusText
-  have hcond :
-      ((emitPe32PlusX86_64 codeBytes).take 2 == [0x4D, 0x5A] &&
-       readU32At (emitPe32PlusX86_64 codeBytes) 60 == some 64 &&
-       (emitPe32PlusX86_64 codeBytes)[64]? == some 0x50 &&
-       (emitPe32PlusX86_64 codeBytes)[65]? == some 0x45 &&
-       (emitPe32PlusX86_64 codeBytes)[66]? == some 0x00 &&
-       (emitPe32PlusX86_64 codeBytes)[67]? == some 0x00 &&
-       readU16At (emitPe32PlusX86_64 codeBytes) 68 == some IMAGE_FILE_MACHINE_AMD64 &&
-       readU16At (emitPe32PlusX86_64 codeBytes) 84 == some PE32PLUS_OPT_SIZE &&
-       readU16At (emitPe32PlusX86_64 codeBytes) 88 == some PE32PLUS_OPT_MAGIC &&
-       decide (PE32PLUS_TEXT_OFFSET ≤ (emitPe32PlusX86_64 codeBytes).length)) = true := by
-    simp only [hmz, hlfa, hp, he, hz1, hz2, hmach, hopt, hmag, hlen, beq_self_eq_true, Bool.true_and,
-      decide_eq_true_eq]
-    omega
-  simp only [hcond, ↓reduceIte]
-  unfold emitPe32PlusX86_64
-  rw [List.drop_append, emitPe32PlusHeader_length, Nat.sub_self, List.drop_zero,
-      List.drop_eq_nil_of_le (by rw [emitPe32PlusHeader_length]; exact Nat.le_refl _), List.nil_append]
+  cases h : decodeNat32 ((emitPe32PlusX86_64 codeBytes).drop 336) with
+  | none => rw [h] at hv; cases hv
+  | some p =>
+    rcases p with ⟨v, rest⟩
+    rw [h] at hv
+    have heq : v = (UInt32.ofNat codeBytes.length).toNat := by
+      simpa only [Option.map_some, Option.some.injEq] using hv
+    have hpad : pePadding v = pePadding codeBytes.length := by
+      rw [heq, UInt32.toNat_ofNat']
+      unfold pePadding
+      have hm : (codeBytes.length % (2 ^ 32) + 2 ^ 32 * (codeBytes.length / (2 ^ 32))) % 512 =
+          codeBytes.length % 512 :=
+        congrArg (fun k : Nat => k % 512) (Nat.mod_add_div codeBytes.length (2 ^ 32))
+      rw [Nat.add_mod, Nat.mul_mod, show 2 ^ 32 % 512 = 0 by decide,
+        Nat.zero_mul, Nat.zero_mod, Nat.add_zero, Nat.mod_mod] at hm
+      rw [hm]
+    simp only [hraw, List.length_append, List.length_replicate, hpad,
+      Nat.add_sub_cancel, pe_take, beq_self_eq_true, ↓reduceIte]
 
 /--
 **Dual-Arch End-to-End Composition Theorem (`dualArch_miniBlaze_end_to_end`)**:
 Compiling a single `MiniBlaze.Program` `p` to **BOTH** ARM64 (`ELF64` + `Mach-O` + `.strict` SFI)
-**AND** x86-64 (`ELF64_x86_64` + `PE32+`) produces valid, decodable binaries across all 4 OS/ISA
-formats whose raw machine bytes execute to the **EXACT SAME `(retVal, memEnd)`**!
+**AND** x86-64 (`ELF64_x86_64` + `PE32+`) produces decodable containers across all four modeled
+formats. The raw machine bytes execute to the same `(retVal, memEnd)` under the stated
+initial-state assumptions. This does not establish acceptance by an OS loader.
 -/
 theorem dualArch_miniBlaze_end_to_end
     (cfg : SliceConfig) (fuel : Nat) (mem0 : BlazeAarch64.Mem)

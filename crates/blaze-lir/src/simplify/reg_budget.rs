@@ -1,19 +1,13 @@
 //! Chordal-SSA Register Pressure Planner & Opportunistic Inline Site Scoring (`reg_budget`).
 //!
-//! Computes exact SSA liveness and chordal-graph register pressure in `O(N log B + E)` time
-//! (Hack 2006 / Braun-Hack), hardware instruction latency estimates, and PGO + loop-depth +
-//! register-headroom guided opportunistic JIT inline site budgets.
+//! Estimates register pressure from SSA live intervals in `O(N log B + E)` time.
+//! Uses instruction latency, PGO, loop depth and register headroom to plan JIT inlining.
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic, explicit allocator only.
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
-
-use super::{
-    dce::{Item, NONE, each, filled},
-    set_at,
-};
+use super::dce::{Item, each};
 use crate::{Block, Op, Ty, View, cfg::CfgAnalysis};
 
 /// One PGO + loop + register-pressure guided opportunistic JIT inline decision.
@@ -58,7 +52,7 @@ pub struct SsaRegPlan {
     pub peak_fprs: u16,
     pub estimated_gpr_spills: u16,
     pub estimated_fpr_spills: u16,
-    /// Estimated total instruction cycle latency under an out-of-order 4-wide core model.
+    /// Sum of instruction latencies in reachable blocks.
     pub estimated_cycles: u32,
 }
 
@@ -85,54 +79,11 @@ fn get_u16(s: &[u16], i: usize) -> Option<u16> {
 /// Estimates instruction execution latency (cycles) for cost-guided extraction & scheduling.
 #[inline]
 pub const fn op_latency_cycles(op: Op) -> u32 {
-    match op {
-        Op::Param
-        | Op::Iconst
-        | Op::IconstWide
-        | Op::Fconst
-        | Op::FconstWide
-        | Op::Null
-        | Op::Uninit => 0,
-        Op::Add
-        | Op::Sub
-        | Op::Neg
-        | Op::And
-        | Op::Or
-        | Op::Xor
-        | Op::Not
-        | Op::Shl
-        | Op::Lshr
-        | Op::Ashr
-        | Op::Rotl
-        | Op::Rotr
-        | Op::Icmp => 1,
-        // `Select` needs flags + `csel` on AArch64, so `Select(And/Or(c1, c2), a, b)` (cost 3)
-        // is strictly cheaper than nested `Select(c1, Select(c2, a, b), b)` (cost 4).
-        Op::Select => 2,
-        Op::Mul | Op::Umulhi | Op::Smulhi => 3,
-        Op::Fneg | Op::Fabs | Op::Fcopysign | Op::Fcmp => 1,
-        Op::Fadd
-        | Op::Fsub
-        | Op::Fmul
-        | Op::Fma
-        | Op::Fmuladd
-        | Op::Floor
-        | Op::Ceil
-        | Op::Ftrunc
-        | Op::Nearest
-        | Op::Fround
-        | Op::FminNum
-        | Op::FmaxNum
-        | Op::Fminimum
-        | Op::Fmaximum => 3,
-        Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::Fdiv | Op::Sqrt => 12,
-        Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => 10,
-        _ => 2,
-    }
+    op.estimated_latency()
 }
 
-/// Computes exact SSA liveness and chordal-graph register pressure across `view` in `O(N log B + E)`
-/// time using a reverse-block monotone interval stack for transitive back-edge extension.
+/// Estimates register pressure using SSA intervals in reverse postorder. A single
+/// interval per value may span holes where the value is dead on another path.
 pub fn plan_ssa_regalloc<A: Allocator + Copy>(
     view: View<'_>,
     budget: RegBudget,
@@ -144,137 +95,97 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
         return SsaRegPlan::default();
     }
 
-    // Pass 1 (`O(N + E)`): compute direct `last_use[v]`, accumulate instruction latency, and
-    // record the maximum backward-edge latch instruction targeting each block header `tb`.
-    let mut last_use: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
-    for i in 0..len {
-        last_use.push(i);
-    }
-    let mut max_latch = filled(blocks, NONE, &alloc);
-
+    // Value IDs index the original instruction columns. Only positions in the
+    // reachable RPO traversal can be compared as interval endpoints, since a
+    // dominating definition can be physically laid out after its uses.
+    let cfg = CfgAnalysis::build(&view, alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut last_use = crate::simplify::scratch_filled(len, 0usize, wave_alloc);
+    let mut max_latch = crate::simplify::scratch_filled(blocks, None::<usize>, wave_alloc);
+    let mut pos = 0usize;
     let mut total_cycles = 0u32;
-    for b in 0..blocks {
-        let range = view.block(Block(usize_u32(b)));
-        for inst in range.start..range.end {
+    for &b in cfg.rpo.iter() {
+        let rank = cfg.rpo_num(b);
+        for inst in view.block(Block(b)) {
             total_cycles = total_cycles.saturating_add(op_latency_cycles(view.op(inst)));
-            each(&view, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = u32_ix(v);
-                    if let Some(lu) = last_use.get_mut(vi)
-                        && inst > *lu
-                    {
-                        *lu = inst;
-                    }
+            // RPO positions increase, so each visit overwrites an earlier use.
+            let mut record_use = |v: u32| {
+                if let Some(slot) = last_use.get_mut(u32_ix(v)) {
+                    *slot = pos;
                 }
+            };
+            each(&view, inst, |item| match item {
+                Item::Value(v) => record_use(v),
                 Item::Edge(edge) => {
                     if let Some((start, count)) = edge.args {
                         for k in 0..count {
                             if let Some(v) = get_u32(view.extra, start.saturating_add(k)) {
-                                let vi = u32_ix(v);
-                                if let Some(lu) = last_use.get_mut(vi)
-                                    && inst > *lu
-                                {
-                                    *lu = inst;
-                                }
+                                record_use(v);
                             }
                         }
                     }
-                    let tb = u32_ix(edge.block);
-                    if tb < blocks {
-                        let target_start = view.block(Block(edge.block)).start;
-                        if target_start <= inst {
-                            let inst_u32 = usize_u32(inst);
-                            if let Some(slot) = max_latch.get_mut(tb)
-                                && (*slot == NONE || inst_u32 > *slot)
-                            {
-                                *slot = inst_u32;
-                            }
+                    if cfg.rpo_num(edge.block) <= rank {
+                        if let Some(slot) = max_latch.get_mut(u32_ix(edge.block)) {
+                            *slot = Some(pos);
                         }
                     }
                 }
             });
+            pos += 1;
         }
     }
 
-    // Pass 2 (`O(N log B)`): sweep blocks from `blocks - 1` down to `0`, maintaining a monotone
-    // stack of disjoint merged back-edge intervals `(header_start, latch_end)` in strictly
-    // descending `header_start` order (`s_0 > s_1 > ...` and `e_{i+1} < s_i`).
-    // Every value `v` in block `b` satisfies `v < block_start[tb]` iff `tb > b`, so binary
-    // searching the active stack applies the exact transitive back-edge extension in `O(log B)`.
-    let mut stack: Vec<(usize, usize), A> = Vec::new_in(alloc);
-    for b in (0..blocks).rev() {
-        if let Some(tb) = b.checked_add(1)
-            && tb < blocks
-        {
-            let ml = get_u32(&max_latch, tb).unwrap_or(NONE);
-            if ml != NONE {
-                let h = view.block(Block(usize_u32(tb))).start;
-                let mut l = u32_ix(ml);
-                while let Some(&(s, e)) = stack.last() {
-                    if s <= l {
-                        if e > l {
-                            l = e;
-                        }
-                        stack.pop();
-                    } else {
-                        break;
-                    }
-                }
-                stack.push((h, l));
+    // In reverse RPO the stack contains merged back-edge intervals whose
+    // headers follow the current definition. Extend a use inside one of these
+    // intervals to its last latch, then charge pressure over [def, end).
+    let mut stack = super::scratch_vec::<(usize, usize)>(0, wave_alloc);
+    let mut gpr_delta = crate::simplify::scratch_filled(pos, 0i32, wave_alloc);
+    let mut fpr_delta = crate::simplify::scratch_filled(pos, 0i32, wave_alloc);
+    for &b in cfg.rpo.iter().rev() {
+        for inst in view.block(Block(b)).rev() {
+            pos -= 1;
+            let Some(ty_bits) = get_u16(view.tys, inst) else {
+                continue;
+            };
+            let ty = Ty(ty_bits);
+            let Some(mut end) = last_use.get(inst).copied() else {
+                continue;
+            };
+            if ty == Ty::NONE || end <= pos {
+                continue;
             }
-        }
-        if !stack.is_empty() {
-            let range = view.block(Block(usize_u32(b)));
-            for v in range.start..range.end {
-                let Some(lu) = last_use.get(v).copied() else {
-                    continue;
-                };
-                let idx = stack.partition_point(|&(s, _)| s > lu);
-                if let Some(&(_s, e)) = stack.get(idx)
-                    && e > lu
-                {
-                    set_at(&mut last_use, v, e);
-                }
+            let idx = stack.partition_point(|&(start, _)| start > end);
+            if let Some(&(_, latch)) = stack.get(idx) {
+                end = end.max(latch);
             }
-        }
-    }
-
-    // Pass 3 (`O(N)`): sweep-line over `[def, last_use]` intervals for peak GPR and FPR pressure.
-    let mut gpr_delta = filled(len.saturating_add(1), 0i32, &alloc);
-    let mut fpr_delta = filled(len.saturating_add(1), 0i32, &alloc);
-    for inst in 0..len {
-        let Some(ty_bits) = get_u16(view.tys, inst) else {
-            continue;
-        };
-        let ty = Ty(ty_bits);
-        let Some(lu) = last_use.get(inst).copied() else {
-            continue;
-        };
-        if ty == Ty::NONE || lu <= inst {
-            continue;
-        }
-        if ty.is_float() {
-            if let Some(d) = fpr_delta.get_mut(inst) {
+            let delta = if ty.is_float() { &mut fpr_delta } else { &mut gpr_delta };
+            if let Some(d) = delta.get_mut(pos) {
                 *d = d.saturating_add(1);
             }
-            if let Some(d) = fpr_delta.get_mut(lu) {
+            if let Some(d) = delta.get_mut(end) {
                 *d = d.saturating_sub(1);
             }
-        } else {
-            if let Some(d) = gpr_delta.get_mut(inst) {
-                *d = d.saturating_add(1);
+        }
+        // Definitions in the header itself are recreated on every iteration.
+        // Only earlier blocks can define values live through this back edge.
+        if let Some(mut latch) = max_latch.get(u32_ix(b)).copied().flatten() {
+            while let Some(&(start, end)) = stack.last() {
+                if start > latch {
+                    break;
+                }
+                latch = latch.max(end);
+                let _ = stack.pop();
             }
-            if let Some(d) = gpr_delta.get_mut(lu) {
-                *d = d.saturating_sub(1);
-            }
+            with alloc = wave_alloc { stack.push((pos, latch)) };
         }
     }
 
     let (mut cur_gpr, mut cur_fpr) = (0i32, 0i32);
     let (mut peak_gpr, mut peak_fpr) = (0u16, 0u16);
-    for i in 0..len {
-        cur_gpr = cur_gpr.saturating_add(gpr_delta.get(i).copied().unwrap_or(0));
-        cur_fpr = cur_fpr.saturating_add(fpr_delta.get(i).copied().unwrap_or(0));
+    for (&gpr, &fpr) in gpr_delta.iter().zip(fpr_delta.iter()) {
+        cur_gpr = cur_gpr.saturating_add(gpr);
+        cur_fpr = cur_fpr.saturating_add(fpr);
         if cur_gpr > i32::from(peak_gpr) {
             peak_gpr = u16::try_from(cur_gpr).unwrap_or(u16::MAX);
         }
@@ -292,22 +203,23 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
     }
 }
 
-/// Scores every call site in `view` for opportunistic JIT inlining & speculative devirtualization:
+/// Visits each reachable call site in block order with its inlining and devirtualization score.
+/// Callers that need a priority queue can rank by descending hotness, then ascending call index.
 /// - `site_pgo_weight`: caller-supplied closure returning the dynamic profile count (`PgoSiteTable`)
 ///   for instruction index `inst`, or `1` when cold/unprofiled.
 /// - `reg_plan` + `budget`: feeds back remaining GPR headroom so we aggressively inline inside hot
 ///   loops when registers are available, and throttle back before introducing hot-loop spills.
-pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
+pub fn visit_opportunistic_inline_sites<A: Allocator + Copy>(
     view: View<'_>,
     reg_plan: SsaRegPlan,
     budget: RegBudget,
     mut site_pgo_weight: impl FnMut(usize) -> u64,
     alloc: A,
-) -> Vec<OpportunisticInlineSite, A> {
+    mut visit: impl FnMut(OpportunisticInlineSite),
+) {
     let blocks = view.blocks();
-    let mut sites = Vec::new_in(alloc);
     if blocks == 0 {
-        return sites;
+        return;
     }
 
     let dom = CfgAnalysis::build(&view, alloc);
@@ -320,7 +232,7 @@ pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
         0 => 25,
         1..=2 => 50,
         3..=5 => 75,
-        _ => 100,
+        6..=u16::MAX => 100,
     };
 
     for b in 0..blocks {
@@ -354,7 +266,7 @@ pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
             let speculative_devirt =
                 matches!(op, Op::CallIndirect | Op::InvokeIndirect) && (depth > 0 || pgo_w >= 16);
 
-            sites.push(OpportunisticInlineSite {
+            visit(OpportunisticInlineSite {
                 call_inst: usize_u32(inst),
                 loop_depth: depth,
                 hotness_score: hotness,
@@ -363,36 +275,54 @@ pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
             });
         }
     }
-
-    // Prioritize hottest loop/PGO sites first for the JIT tier-up queue.
-    sites.sort_unstable_by(|a, b| {
-        b.hotness_score.cmp(&a.hotness_score).then_with(|| a.call_inst.cmp(&b.call_inst))
-    });
-    sites
 }
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Vec, testing::TestHeap};
+    use blaze_own::testing::TestHeap;
 
     use super::{RegBudget, SsaRegPlan, op_latency_cycles, plan_ssa_regalloc, u32_ix, usize_u32};
+    use crate::simplify::sound_tests::{must_ok, must_ok_msg};
     use crate::{
         Block, BlockKind, Flags, IntCond, Op, Ty, View,
         builder::{Builder, Full, Param, Variadic},
         func::Conv,
-        simplify::dce::{Item, each, filled},
+        simplify::dce::{Item, each},
     };
 
-    /// Reference `O(E_back * N)` `plan_ssa_regalloc` oracle matching the original quadratic scan.
+    #[test]
+    fn pressure_counts_dominating_values_laid_out_after_their_use() {
+        let src = "\
+func ptr64 sig s0 attrs [] features \"\"
+sig s0 = c () -> (i1)
+block0 normal:
+  jump block2()
+block1 normal:
+  v1 = icmp i1 ult, v3, v4
+  return (v1)
+block2 normal:
+  v3 = iconst i64 3
+  v4 = iconst i64 4
+  jump block1()
+";
+        let func = must_ok_msg(crate::parse::parse_in(src, TestHeap), "parses non-RPO LIR");
+        must_ok_msg(crate::verify(func.view()), "block2 dominates block1");
+        let plan = plan_ssa_regalloc(func.view(), RegBudget::AARCH64, TestHeap);
+        assert_eq!(plan.peak_gprs, 2);
+    }
+
+    /// Reference `O(E_back * N)` scan for fixtures already in RPO.
     fn ref_plan_ssa_regalloc(view: View<'_>, budget: RegBudget) -> SsaRegPlan {
         let alloc = TestHeap;
         let len = view.len();
         if len == 0 {
             return SsaRegPlan::default();
         }
-        let mut last_use: Vec<usize, TestHeap> = Vec::with_capacity_in(len, alloc);
+        let wave_allocator = blaze_own::Erased::new(alloc);
+        let wave_alloc = wave_allocator.handle();
+        let mut last_use = crate::simplify::scratch_vec(len, wave_alloc);
         for i in 0..len {
-            last_use.push(i);
+            with alloc = wave_alloc { last_use.push(i) };
         }
         let mut total_cycles = 0u32;
         for b in 0..view.blocks() {
@@ -427,8 +357,8 @@ mod tests {
                 });
             }
         }
-        let mut gpr_delta = filled(len + 1, 0i32, &alloc);
-        let mut fpr_delta = filled(len + 1, 0i32, &alloc);
+        let mut gpr_delta = crate::simplify::scratch_filled(len + 1, 0i32, wave_alloc);
+        let mut fpr_delta = crate::simplify::scratch_filled(len + 1, 0i32, wave_alloc);
         for inst in 0..len {
             let ty = Ty(view.tys[inst]);
             if ty == Ty::NONE || last_use[inst] <= inst {
@@ -519,7 +449,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let fast = plan_ssa_regalloc(func.view(), RegBudget::AARCH64, alloc);
         let oracle = ref_plan_ssa_regalloc(func.view(), RegBudget::AARCH64);
         assert_eq!(fast, oracle);

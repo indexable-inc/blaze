@@ -19,6 +19,7 @@ use blaze_sim::{Config, Tape};
 
 use blaze_deflate::{Crc32 as Crc, Level, MAX_RATIO, ZlibInto};
 
+use crate::int::Int;
 use crate::image::{Color, Depth, Image, ImageError, Limits, decode, decode_bytes, encode};
 
 /// What a frame may round its first allocation up by: the decode limit is checked against the
@@ -28,19 +29,19 @@ const ALIGN_SLACK: usize = 64;
 /// `len` bytes drawn from the tape: random, in runs, or a ramp.
 fn content(tape: &Tape, len: usize, mode: u64) -> Vec<u8> {
     match mode {
-        0 => (0..len).map(|_| tape.next_u64("byte") as u8).collect(),
+        0 => (0..len).map(|_| tape.next_u64("byte").truncate_to::<u8>()).collect(),
         1 => {
             let mut out = Vec::with_capacity(len);
             while out.len() < len {
-                let byte = tape.next_u64("run byte") as u8;
-                let run = 1 + tape.below(300, "run len") as usize;
+                let byte = tape.next_u64("run byte").truncate_to::<u8>();
+                let run = 1 + tape.index(300, "run len");
                 out.extend(std::iter::repeat_n(byte, run.min(len - out.len())));
             }
             out
         }
         _ => {
-            let step = tape.below(7, "ramp step") as usize + 1;
-            (0..len).map(|i| (i * step) as u8).collect()
+            let step = tape.index(7, "ramp step") + 1;
+            (0..len).map(|i| (i * step).truncate_to::<u8>()).collect()
         }
     }
 }
@@ -53,9 +54,9 @@ fn alloc() -> Alloc<'static> {
 fn draw_image(tape: &Tape) -> Image<Alloc<'static>> {
     let color = *tape.one_of(&Color::ALL, "color");
     let depth = *tape.one_of(&Depth::ALL, "depth");
-    let width = tape.int_in(1..=24u64, "width") as u32;
-    let height = tape.int_in(1..=24u64, "height") as u32;
-    let len = (width * height * color.channels() * depth.bytes()) as usize;
+    let width = tape.int_in(1..=24u32, "width");
+    let height = tape.int_in(1..=24u32, "height");
+    let len = crate::int::idx(width * height * color.channels() * depth.bytes());
     let mode = tape.int_in(0..=2u64, "content mode");
     let pixels = OwnVec::from_slice_in(&content(tape, len, mode), alloc());
     Image::new(width, height, color, depth, pixels).expect("a drawn image's pixels are its size")
@@ -76,17 +77,17 @@ fn decode_of_encode_is_the_image() {
 #[test]
 fn deflate_round_trips_through_inflate() {
     blaze_sim::check(Config::cases(60), |tape| {
-        let len = tape.int_in(0..=100_000u64, "len") as usize;
+        let len = tape.int_in(0..=100_000usize, "len");
         let mode = tape.int_in(0..=2u64, "content mode");
         let data = content(tape, len, mode);
         let mut z = OwnVec::new_in(alloc());
         blaze_deflate::zlib(&data, Level::Fast, alloc(), &mut z).unwrap_or_else(|e| panic!("compress {len} bytes: {e}"));
         let mut out = vec![0u8; len];
-        let limits = blaze_deflate::Limits { most_out: len as u64, most_ratio: MAX_RATIO, most_header: 0 };
+        let limits = blaze_deflate::Limits { most_out: len.widen_to::<u64>(), most_ratio: MAX_RATIO, most_header: 0 };
         let mut inflate = ZlibInto::new(limits);
         inflate.feed(&z, &mut out).unwrap_or_else(|e| panic!("inflate {len} bytes: {e}"));
         inflate.finish().unwrap_or_else(|e| panic!("the stream of {len} bytes did not end: {e}"));
-        assert_eq!(inflate.written(), len as u64, "the stream of {len} bytes inflated to {}", inflate.written());
+        assert_eq!(inflate.written(), len.widen_to::<u64>(), "the stream of {len} bytes inflated to {}", inflate.written());
         assert!(out[..] == data[..], "the stream of {len} bytes inflated to other bytes");
     });
 }
@@ -95,7 +96,7 @@ fn deflate_round_trips_through_inflate() {
 fn fix_crcs(bytes: &mut [u8]) {
     let mut at = 8;
     while at + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+        let len = crate::int::idx(u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]));
         let Some(end) = (at + 8).checked_add(len) else { return };
         if end + 4 > bytes.len() {
             return;
@@ -110,12 +111,12 @@ fn fix_crcs(bytes: &mut [u8]) {
 fn hostile(tape: &Tape) -> Vec<u8> {
     match tape.int_in(0..=2u64, "hostile kind") {
         0 => {
-            let len = tape.int_in(0..=600u64, "len") as usize;
+            let len = tape.int_in(0..=600usize, "len");
             content(tape, len, 0)
         }
         1 => {
             let mut bytes = crate::image::png::SIGNATURE.to_vec();
-            let len = tape.int_in(0..=600u64, "len") as usize;
+            let len = tape.int_in(0..=600usize, "len");
             let mode = tape.int_in(0..=1u64, "content mode");
             bytes.extend(content(tape, len, mode));
             bytes
@@ -127,12 +128,12 @@ fn hostile(tape: &Tape) -> Vec<u8> {
                 if bytes.is_empty() {
                     break;
                 }
-                let at = tape.int_in(0..=bytes.len() as u64 - 1, "at") as usize;
+                let at = tape.int_in(0..=bytes.len() - 1, "at");
                 match tape.int_in(0..=3u64, "mutation") {
                     0 => bytes[at] ^= 1 << tape.int_in(0..=7u64, "bit"),
-                    1 => bytes[at] = tape.int_in(0..=255u64, "byte") as u8,
+                    1 => bytes[at] = tape.int_in(0..=255u8, "byte"),
                     2 => bytes.truncate(at),
-                    _ => bytes.insert(at, tape.int_in(0..=255u64, "byte") as u8),
+                    _ => bytes.insert(at, tape.int_in(0..=255u8, "byte")),
                 }
             }
             if tape.coin("fix crcs") {
@@ -148,9 +149,9 @@ fn decode_of_any_bytes_never_panics_nor_passes_its_limit() {
     blaze_sim::check(Config::cases(1000), |tape| {
         let bytes = hostile(tape);
         let limits = Limits {
-            width: tape.int_in(1..=64u64, "width limit") as u32,
-            height: tape.int_in(1..=64u64, "height limit") as u32,
-            bytes: tape.int_in(1..=20_000u64, "bytes limit") as usize,
+            width: tape.int_in(1..=64u32, "width limit"),
+            height: tape.int_in(1..=64u32, "height limit"),
+            bytes: tape.int_in(1..=20_000usize, "bytes limit"),
         };
         let frame = Frame::with_reserve(4 * limits.bytes + (1 << 16), Tag::Other).expect("a test frame is made");
         match decode(&bytes, &frame, limits) {
@@ -290,13 +291,14 @@ fn refusals_name_what_they_refuse() {
 
 #[test]
 fn the_byte_limit_is_exact() {
-    let need = decode_bytes(2, 4, Color::Rgb, Depth::Eight) as usize;
+    let asked = decode_bytes(2, 4, Color::Rgb, Depth::Eight);
+    let need = usize::try_from(asked).expect("tiny image");
     let exact = Limits { bytes: need, ..Limits::DEFAULT };
     assert!(decode(&RGB_2X4, alloc(),exact).is_ok(), "RGB_2X4 does not decode within exactly the {need} bytes it needs");
     let short = Limits { bytes: need - 1, ..Limits::DEFAULT };
     assert_eq!(
         decode(&RGB_2X4, alloc(),short).map(|_| ()),
-        Err(ImageError::Limit { limit: "bytes", asked: need as u64, most: need as u64 - 1 })
+        Err(ImageError::Limit { limit: "bytes", asked, most: asked - 1 })
     );
     let narrow = Limits { width: 1, ..Limits::DEFAULT };
     assert_eq!(

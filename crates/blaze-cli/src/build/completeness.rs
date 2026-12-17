@@ -1,16 +1,120 @@
-//! The target package's type and borrow coverage, independent of export reachability.
+//! Coverage independent of call prediction, for JIT programs and export targets.
 
 use blaze_ladder::front2::program::lazy::SharedLazyFront;
 use blaze_ladder::front2::program::lazy::shared::{SingleflightClaim, TYPED_SINGLEFLIGHT_WAIT};
 use blaze_ladder::front2::program::lazy::typed::is_local;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld, Refused};
 use blaze_ladder::front2::project_records::{Listing, list_crate_with};
+use blaze_ladder::front2::source::NamesSource;
+use blaze_ladder::run::make_one::NamesRecords;
 use blaze_text::{PutDisplay as _, Show, Writes as _, show_with};
 use bstd::{Cx, fs::{Dir, ReadWrite}, out::Out};
 
 use crate::{body_types::TreesSeen, job_texts::Procs, run_names::{RunCrates, names_in}};
+use crate::engine_start::StartError;
+use crate::run_ids::{Checked, NotRunnable, ReadableRunIds, Runnable};
+use crate::CliError;
 
 use super::error::{ErrorText, Ignore};
+
+#[derive(Default)]
+pub(super) struct JitAuditReport {
+    runnable: usize,
+}
+
+impl JitAuditReport {
+    fn require(
+        &mut self,
+        item: blaze_typeck::ItemKey,
+        checked: Result<Checked, NotRunnable>,
+        proof: impl FnOnce() -> Result<Runnable, NotRunnable>,
+    ) -> Result<(), NotRunnable> {
+        // Even a coarse dependency proof cannot substitute for a workspace row.
+        checked?.runs(item)?;
+        proof()?;
+        self.runnable += 1;
+        Ok(())
+    }
+}
+
+/// Enumerate functions from the program's names, independently of the RunIds
+/// table. Iterating the table itself would make a missing row invisible.
+/// Require a workspace check and the parent's proof for each listed function.
+pub(super) fn audit_jit_runnability(
+    names: NamesRecords<'_>,
+    found: &crate::run_names::Found<'_>,
+    ids: ReadableRunIds<'_>,
+    alloc: blaze_own::Alloc<'static>,
+) -> Result<JitAuditReport, CliError> {
+    let mut report = JitAuditReport::default();
+    let program = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
+    let frame = names.frame;
+    let records = names.records;
+    for (krate, unit) in program.closure_in(alloc).iter().enumerate() {
+        if !unit.member || unit.toolchain {
+            continue;
+        }
+        // Listing::Fns excludes declarations without a body, including
+        // required trait methods, just as the whole-program walk does.
+        let listed = list_crate_with(records, krate, Listing::Fns, alloc);
+        for entry in listed.iter() {
+            crate::check_cancelled()?;
+            let Some(key) = crate::body_types::covered::body_key(records, entry.body) else {
+                let shown = blaze_own::text::format(frame, core::format_args!("JIT audit cannot resolve listed body {:?}", entry.body));
+                return Err(CliError::Start(StartError::BodyIds { shown: shown.as_str().into() }));
+            };
+            let item = blaze_ladder::front2::keys::checker_of(key);
+            let checked = ids.checked(item).ok_or_else(|| NotRunnable::NoRow(ids.no_row(item)));
+            if let Err(why) = report.require(item, checked, || ids.runnable(item)) {
+                let (owner, name) = match entry.body {
+                    BodyRef::Free(key) => (key, records.name_of(key).unwrap_or("<unnamed>")),
+                    BodyRef::Member { container, name, .. } => (container, name),
+                };
+                let module = records.home_of(owner).and_then(|home| records.module_path(home)).unwrap_or("");
+                let shown = blaze_own::text::format(
+                    frame,
+                    core::format_args!(
+                        "JIT audit after {} runnable bodies: fn `{}::{}` ({:#x}): {why}",
+                        report.runnable, module, name, item.0,
+                    ),
+                );
+                return Err(CliError::Start(StartError::BodyIds { shown: shown.as_str().into() }));
+            }
+        }
+        if let Some(why) = records.errors().first() {
+            let shown = blaze_own::text::format(frame, core::format_args!("JIT audit could not list workspace functions: {why}"));
+            return Err(CliError::Start(StartError::BodyIds { shown: shown.as_str().into() }));
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod jit_tests {
+    use super::JitAuditReport;
+    use crate::run_ids::{Checked, Missing, NotRunnable, RunIds};
+    use blaze_typeck::ItemKey;
+
+    #[test]
+    fn listed_body_without_a_row_stops_the_audit() {
+        let mut report = JitAuditReport::default();
+        let ids = RunIds::empty_for_tests();
+        let item = ItemKey(1);
+        let absent = NotRunnable::NoRow(ids.no_row(item));
+        assert_eq!(report.require(item, ids.checked(item).ok_or(absent), || Checked::Clean.runs(item)), Err(absent));
+        assert_eq!(report.runnable, 0);
+    }
+
+    #[test]
+    fn a_deferred_check_cannot_count_as_runnable() {
+        let mut report = JitAuditReport::default();
+        let proof = || Checked::Clean.runs(ItemKey(1));
+        assert_eq!(report.require(ItemKey(1), Ok(Checked::Clean), proof), Ok(()));
+        let deferred = Checked::Absent(Missing::NoRecord);
+        assert_eq!(report.require(ItemKey(1), Ok(deferred), proof), Err(NotRunnable::Checked(deferred)));
+        assert_eq!(report.runnable, 1);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Stats {
@@ -122,7 +226,10 @@ fn drain_records<'n>(
                 check_one_body(world, body, shared, alloc, &mut stats)
             });
             for one in reached.iter() {
-                report_verdicts(cx, err, one.listed, &one.got.0, &one.got.1, alloc, &mut stats)?;
+                let (types, borrows) = one.got.as_ref().map_err(|(key, why)| {
+                    ErrorText::format(format_args!("decoding shared typed body {key:?}: {why}"), alloc)
+                })?;
+                report_verdicts(cx, err, one.listed, types, borrows, alloc, &mut stats)?;
             }
         }
     }
@@ -135,17 +242,21 @@ fn check_one_body<'n>(
     shared: &SharedLazyFront,
     alloc: blaze_own::Alloc<'static>,
     stats: &mut Stats,
-) -> (blaze_ladder::front2::project::BodyVerdict<'static>, blaze_ladder::front2::borrows::BorrowVerdict<'static>) {
+) -> Result<
+    (blaze_ladder::front2::project::BodyVerdict<'static>, blaze_ladder::front2::borrows::BorrowVerdict<'static>),
+    (blaze_typeck::ItemKey, blaze_typeck::checked_record::CheckedRecordError),
+> {
     let key = world.body_key(body).filter(|&key| !is_local(key));
     let mut claim = None;
     if let Some(key) = key {
         match shared.claim_or_wait_typed(key, TYPED_SINGLEFLIGHT_WAIT) {
             SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => {
-                if let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), alloc)
-                    && let Some(pair) = world.check_borrows_from_checked(body, &checked, alloc)
-                {
+                let checked = blaze_typeck::checked_record::decode(bytes.as_slice(), alloc)
+                    .map_err(|why| (key, why))?;
+                // A valid record can still require fresh type-driven lowering.
+                if let Some(pair) = world.check_borrows_from_checked(body, &checked, alloc) {
                     stats.reused += 1;
-                    return pair;
+                    return Ok(pair);
                 }
             }
             SingleflightClaim::Claimed => {
@@ -156,14 +267,15 @@ fn check_one_body<'n>(
     }
     let pair = world.check_borrows(body, alloc);
     if let Some(claim) = claim {
-        if let Some(Ok(bytes)) = &pair.0.typed
-            && pair.0.is_clean() && pair.0.undecided.is_empty() && pair.1.is_clean()
-        {
-            stats.claimed_and_typed += 1;
-            let _ = shared.put_typed_bytes(claim.key, bytes.as_slice());
+        if pair.0.is_clean() && pair.0.undecided.is_empty() && pair.1.is_clean() {
+            if let Some(Ok(bytes)) = &pair.0.typed {
+                stats.claimed_and_typed += 1;
+                // A concurrent publisher may already have inserted this body.
+                let _first = shared.put_typed_bytes(claim.key, bytes.as_slice());
+            }
         }
     }
-    pair
+    Ok(pair)
 }
 
 fn emit_line(cx: &Cx, err: &Out, message: impl Show, alloc: blaze_own::Alloc<'static>) -> Result<(), ErrorText> {

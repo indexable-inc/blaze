@@ -29,11 +29,11 @@
 //! error: it is kept apart from the diagnostics ([`crate::Checked::findings`]), the body still
 //! lowers and builds, and its level is the configuration's, decided when printed (rule 81).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
 
 use crate::body::{Expr, Pat};
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, PatId, Range};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyView, TypeCtx};
@@ -80,6 +80,8 @@ pub enum PodAttrKind {
 pub enum TypedFinding {
     /// `args-inline`: `adt`, an options struct (`#[blaze::args]`), written as `misuse` says.
     ArgsInline { misuse: ArgsMisuse, adt: ItemKey, at: Range },
+    /// The first catch-all in a source match arm over an exhaustively matchable enum.
+    WildcardEnumMatch { enum_adt: ItemKey, at: Range },
     /// `unsafe-op-in-unsafe-fn` (rustc's `unsafe_op_in_unsafe_fn`): `op`, in an `unsafe fn`'s
     /// body of edition 2024 outside any `unsafe` block (rules/unsafety.rs).
     UnsafeOpInUnsafeFn { op: crate::diag::UnsafeOp, at: Range },
@@ -148,6 +150,7 @@ impl TypedFinding {
     pub const fn lint(&self) -> &'static str {
         match self {
             TypedFinding::ArgsInline { .. } => "args-inline",
+            TypedFinding::WildcardEnumMatch { .. } => "wildcard-enum-match",
             TypedFinding::UnsafeOpInUnsafeFn { .. } => "unsafe-op-in-unsafe-fn",
             TypedFinding::Cost { .. } => "cost-contract",
             TypedFinding::CapabilityInSansIo { .. } => "capability-in-sans-io",
@@ -163,6 +166,7 @@ impl TypedFinding {
     pub const fn at(&self) -> Range {
         match *self {
             TypedFinding::ArgsInline { at, .. }
+            | TypedFinding::WildcardEnumMatch { at, .. }
             | TypedFinding::UnsafeOpInUnsafeFn { at, .. }
             | TypedFinding::Cost { at, .. }
             | TypedFinding::CapabilityInSansIo { at, .. }
@@ -177,23 +181,29 @@ impl TypedFinding {
     /// expression or pattern is one unsafe operation, so no two of that lint share a place.
     pub const fn order(&self) -> (u32, u32, u8, u8) {
         match *self {
-            TypedFinding::ArgsInline { misuse, at, .. } => (at.start, at.end, 0, misuse as u8),
+            TypedFinding::ArgsInline { misuse, at, .. } => (at.start, at.end, 0, match misuse {
+                ArgsMisuse::Literal => 0,
+                ArgsMisuse::Bound => 1,
+                ArgsMisuse::Forwarded => 2,
+                ArgsMisuse::Result => 3,
+            }),
             TypedFinding::UnsafeOpInUnsafeFn { at, .. } => (at.start, at.end, 1, 0),
-            TypedFinding::Cost { violation, at, .. } => (at.start, at.end, 2, violation as u8),
+            TypedFinding::Cost { violation, at, .. } => (at.start, at.end, 2, violation.order()),
             TypedFinding::CapabilityInSansIo { borrowed, at, .. } => (at.start, at.end, 3, if borrowed { 1 } else { 0 }),
             TypedFinding::LocalBorrowAcrossDo { at, .. } => (at.start, at.end, 4, 0),
             TypedFinding::SuspendInSansIo { at, .. } => (at.start, at.end, 5, 0),
             TypedFinding::CoarseKeyInItemQuery { param_index, at, .. } => {
-                let sub = if param_index > u8::MAX as u32 { u8::MAX } else { param_index as u8 };
+                let sub = blaze_own::blaze_int::Cast::<u32, u8>::saturate(param_index);
                 (at.start, at.end, 6, sub)
             }
-            TypedFinding::PodInvariant { kind, at, .. } => (at.start, at.end, 7, kind as u8),
+            TypedFinding::PodInvariant { kind, at, .. } => (at.start, at.end, 7, match kind {
+                PodAttrKind::Pod => 0,
+                PodAttrKind::Zeroable => 1,
+            }),
+            TypedFinding::WildcardEnumMatch { at, .. } => (at.start, at.end, 8, 0),
         }
     }
 }
-
-/// The most parentheses looked through around one argument (rule 18).
-const MOST_PARENS: u32 = 64;
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The `args-inline` pass, after the end sequence; `output` is the body's result type as
@@ -203,65 +213,56 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let alloc = self.alloc;
         // Which expressions are directly an argument of a call or method call, and which
         // patterns are parameters (the fn's, and each closure's).
-        let mut is_arg: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(body.exprs.len(), alloc);
-        is_arg.resize(body.exprs.len(), false);
-        let mut is_param: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(body.pats.len(), alloc);
-        is_param.resize(body.pats.len(), false);
+        let mut is_arg = crate::scratch_vec::<bool>(alloc);
+        with alloc = alloc { is_arg.try_resize(body.exprs.len(), false) }.map_err(table_alloc)?;
+        let mut is_param = crate::scratch_vec::<bool>(alloc);
+        with alloc = alloc { is_param.try_resize(body.pats.len(), false) }.map_err(table_alloc)?;
         for &p in body.params {
-            if let Some(slot) = is_param.get_mut(p.ix()) {
-                *slot = true;
-            }
+            *is_param.get_mut(p.ix()).ok_or(CheckError::Malformed(crate::error::Malformed::Pat(p)))? = true;
         }
         use crate::expr_buckets::ExprArchetype;
-        let mut args: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        let mut call_ids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        let _ = self.expr_buckets.try_for_each_pair_sorted(
+        let mut args = crate::scratch_vec::<ExprId>(alloc);
+        let mut candidates = crate::scratch_vec::<ExprId>(alloc);
+        self.expr_buckets.try_for_each_pair_sorted(
             ExprArchetype::Call,
             ExprArchetype::MethodCall,
-            |e| -> Result<(), core::convert::Infallible> {
-                call_ids.push(e);
+            |e| -> Result<(), Stop> {
+                with alloc = alloc { candidates.try_push(e) }.map_err(|r| table_alloc(r.why))?;
                 Ok(())
             },
-        );
-        for &e in call_ids.iter() {
-            match body.exprs[e.ix()] {
-                Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } => {
-                    for &a in body.expr_list(list)? {
-                        let a = self.unparen(a)?;
-                        if let Some(slot) = is_arg.get_mut(a.ix()) {
-                            *slot = true;
-                        }
-                        args.push(a);
-                    }
+        )?;
+        for &e in candidates.iter() {
+            if let Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } = body.expr(e)? {
+                for &a in body.expr_list(list)? {
+                    let a = self.unparen(a)?;
+                    *is_arg.get_mut(a.ix()).ok_or(CheckError::Malformed(crate::error::Malformed::Expr(a)))? = true;
+                    with alloc = alloc { args.try_push(a) }.map_err(|r| table_alloc(r.why))?;
                 }
-                _ => {}
             }
         }
         for &e in self.expr_buckets.of(ExprArchetype::Closure) {
-            if let Expr::Closure { params, .. } = body.exprs[e.ix()] {
+            if let Expr::Closure { params, .. } = body.expr(e)? {
                 for &p in body.pat_list(params)? {
-                    if let Some(slot) = is_param.get_mut(p.ix()) {
-                        *slot = true;
-                    }
+                    *is_param.get_mut(p.ix()).ok_or(CheckError::Malformed(crate::error::Malformed::Pat(p)))? = true;
                 }
             }
         }
         // Each ADT's mark, asked once; sweep only `Struct` and `Record` archetypes in ascending `ExprId` order.
-        let mut marks: Vec<(ItemKey, bool), Alloc<'a>> = Vec::new_in(alloc);
-        let mut struct_ids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        let _ = self.expr_buckets.try_for_each_pair_sorted(
+        let mut marks = crate::scratch_vec::<(ItemKey, bool)>(alloc);
+        candidates.clear();
+        self.expr_buckets.try_for_each_pair_sorted(
             ExprArchetype::Struct,
             ExprArchetype::Record,
-            |e| -> Result<(), core::convert::Infallible> {
-                struct_ids.push(e);
+            |e| -> Result<(), Stop> {
+                with alloc = alloc { candidates.try_push(e) }.map_err(|r| table_alloc(r.why))?;
                 Ok(())
             },
-        );
-        for &e in struct_ids.iter() {
+        )?;
+        for &e in candidates.iter() {
             if is_arg.get(e.ix()).copied().unwrap_or(false) {
                 continue;
             }
-            let t = self.expr_ty[e.ix()];
+            let t = self.checked_expr_ty(e)?;
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Literal, adt, At::Expr(e));
             }
@@ -272,7 +273,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // A non-parameter binding of the type is found where it is bound.
                 continue;
             }
-            let t = self.local_ty[p.ix()];
+            let t = self.checked_local_ty(p)?;
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Forwarded, adt, At::Expr(a));
             }
@@ -281,8 +282,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if !matches!(pat, Pat::Bind { .. }) || is_param.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            let p = PatId(i as u32);
-            let t = self.local_ty[p.ix()];
+            let p = PatId(crate::table_index(i)?);
+            let t = self.checked_local_ty(p)?;
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Bound, adt, At::Pat(p));
             }
@@ -293,12 +294,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// `e` with the parentheses around it looked through; past [`MOST_PARENS`], refused.
-    fn unparen(&self, mut e: ExprId) -> Result<ExprId, Stop> {
-        for _ in 0..MOST_PARENS {
-            match self.body.expr(e)? {
-                Expr::Paren(inner) => e = inner,
-                _ => return Ok(e),
+    /// A valid chain must terminate within the body's expression table.
+    pub(super) fn unparen(&self, mut e: ExprId) -> Result<ExprId, Stop> {
+        for _ in 0..self.body.exprs.len() {
+            if let Expr::Paren(inner) = self.body.expr(e)? {
+                e = inner;
+            } else {
+                return Ok(e);
             }
         }
         Err(CheckError::Limit(Limit::Table).into())
@@ -306,13 +308,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// The ADT `t` is when it is an options struct (`#[blaze::args]`): its mark read once per
     /// ADT through the world's recorded `attrs`.
-    fn args_adt(&mut self, t: Ty, marks: &mut Vec<(ItemKey, bool), Alloc<'a>>) -> Result<Option<ItemKey>, Stop> {
+    fn args_adt(&mut self, t: Ty, marks: &mut Vec<(ItemKey, bool)>) -> Result<Option<ItemKey>, Stop> {
         let TyView::Adt(k, _) = self.view(t) else { return Ok(None) };
         if let Some(&(_, marked)) = marks.iter().find(|(m, _)| *m == k) {
             return Ok(marked.then_some(k));
         }
         let marked = self.reads.attrs(k)?.0 & TypeAttrs::ARGS != 0;
-        marks.push((k, marked));
+        with alloc = self.alloc { marks.try_push((k, marked)) }.map_err(|r| table_alloc(r.why))?;
         Ok(marked.then_some(k))
     }
 

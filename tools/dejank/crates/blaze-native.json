@@ -1,0 +1,307 @@
+{
+  "crate": "blaze-native",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4187,
+  "fixed": [
+    {
+      "pr": 3873,
+      "lane": "H10",
+      "severity": "P0",
+      "summary": "Fix 5 native linker/unwind bugs including branch/unwind bounds enforcement and O(N^2) COMDAT scans",
+      "mechanism": "Enforced branch and unwind range bounds in layout.rs/unwind.rs and eliminated quadratic COMDAT scans in resolve.rs.",
+      "files": [
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "crates/blaze-native/src/unwind.rs"
+      ]
+    },
+    {
+      "pr": 3897,
+      "lane": "H21",
+      "severity": "P0",
+      "summary": "Eliminate layout/table arithmetic overflow and replace finite-enum wildcards including RelocKind::width",
+      "mechanism": "Converted offset, size, alignment, and table arithmetic across layout, ELF/Mach-O/COFF/ar/descriptor/object/unwind paths to fail-closed checked math (LayoutError::Overflow / typed errors) and replaced finite-enum wildcards with exhaustive matches.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/coff.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/object.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "crates/blaze-native/src/synthetic.rs",
+        "crates/blaze-native/src/tbd.rs",
+        "crates/blaze-native/src/unwind.rs"
+      ]
+    },
+    {
+      "pr": 3897,
+      "lane": "H21",
+      "severity": "P1",
+      "summary": "Eliminate O(N^2) section-group placement, CIE deduplication, and free-hole splitting/coalescing cliffs",
+      "mechanism": "Replaced quadratic section-group placement, CIE deduplication, and free-hole management with linear/indexed algorithms preserving deterministic ordering.",
+      "files": [
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/unwind.rs"
+      ]
+    },
+    {
+      "pr": 3933,
+      "lane": "H81",
+      "severity": "P1",
+      "summary": "Extract COFF parsing and relocation into blaze-coff",
+      "mechanism": "Re-export blaze-coff as blaze_native::coff and share its AR_GLOBAL_HEADER with the native archive reader.",
+      "files": [
+        "crates/blaze-native/Cargo.toml",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/coff.rs",
+        "crates/blaze-coff/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3984,
+      "lane": "H126",
+      "severity": "P1",
+      "summary": "Extract Mach-O and ELF unwind indexing into blaze-unwind",
+      "mechanism": "Re-export blaze-unwind as blaze_native::unwind and move the blaze-leb128 dependency to the shared indexer.",
+      "files": [
+        "crates/blaze-native/Cargo.toml",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/unwind.rs",
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4007,
+      "lane": "H151",
+      "severity": "P1",
+      "summary": "Extract the macOS TAPI v4 stub reader into blaze-tbd",
+      "mechanism": "Move the install-name parser and its unit tests together and re-export blaze-tbd as blaze_native::tbd.",
+      "files": [
+        "crates/blaze-native/Cargo.toml",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/tbd.rs",
+        "crates/blaze-tbd/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4041,
+      "lane": "H174",
+      "severity": "P1",
+      "summary": "Harden native object parsing and image layout while isolating archive and format readers.",
+      "mechanism": "Check archive splits, table indices, field conversions, segment ranges and image accesses. Translate shared string-table errors at the object boundary. Keep Platform available at the crate root.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/image.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/object.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "crates/blaze-native/src/synthetic.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
+    },
+    {
+      "pr": 4067,
+      "lane": "H208",
+      "severity": "P1",
+      "summary": "Bound native image growth, validate object and descriptor mappings, and check relocation arithmetic.",
+      "mechanism": "Check archive name lengths, ELF header and section extents, Mach-O segment, section, relocation and symbol ranges, and the full BNL2 table order and bounds. Limit initialized bytes to 16 MiB plus four times input bytes, excluding virtual zero-fill. Check signed PC32 bias, symbol addends, ARM64 branch opcodes, page sites and ADD encodings while retaining tagged Abs64. Bump the layout cache version to 8.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
+    },
+    {
+      "pr": 4084,
+      "lane": "H233",
+      "severity": "P1",
+      "summary": "Reject competing definitions of the native image descriptor. Review symbol resolution, layout, workspace signatures and Stage-0 compatibility.",
+      "mechanism": "Resolution reports Duplicate for a pulled definition of the platform descriptor. Layout version 9 invalidates cached images with conflicting exports. Added an ELF regression fixture.",
+      "files": [
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
+    },
+    {
+      "pr": 4128,
+      "lane": "H250",
+      "severity": "P1",
+      "summary": "Fix ELF common versus weak resolution, TLS classification, symbol extents and Mach-O TLV packing.",
+      "mechanism": "ELF global commons win over weak definitions in either order. Honor SHF_TLS on named PROGBITS sections and reject symbol extents past their section while allowing zero-sized endpoints. Require packed 24-byte Mach-O TLV descriptors with bootstrap and offset relocations. Bump LAYOUT_VERSION to 10 and replace unsupported option predicates in the Mach-O reader.",
+      "files": [
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
+    },
+    {
+      "pr": 4157,
+      "lane": "H294",
+      "severity": "P1",
+      "summary": "Complete the Stage-0 resolver sweep after H250 and check native dependency and reader boundaries.",
+      "mechanism": "Deduplicate sorted backing names and active nonshared stubs before iteration, retaining the first element of each run. Forbid unsafe code in the archive, ELF and Mach-O readers. The object readers import the sibling object model directly.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
+    },
+    {
+      "pr": 4187,
+      "lane": "H324",
+      "severity": "P1",
+      "summary": "Remove unchecked production indexing and integer casts, and replace ten Stage-0-incompatible Option calls.",
+      "mechanism": "Use checked ranges and typed errors for archive members, object tables, COMDAT runs and image layout. Encode and decode fixed-width fields with arrays. Preserve sorted symbol output, the BNL2 wire format and the H294 reader boundaries.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/image.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/object.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
+    },
+    {
+      "lane": "H379",
+      "severity": "P1",
+      "summary": "Preserve native allocation, index, relocation and descriptor failures and isolate the archive reader.",
+      "mechanism": "Propagate AllocFailure and Refused.why, distinguish plan overflow and missing rows, keep both Mach-O relocation offsets, preserve ADRP errors and forward address failures other than Unplaced. Scope the archive test directly in ar.rs.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/object.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H454",
+      "severity": "P1",
+      "summary": "Remove the test dependency on Rust std from native source.",
+      "mechanism": "Keep descriptor assertions without printing and propagate mangling allocation failures with guarded cleanup.",
+      "files": [
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/resolve.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H481",
+      "severity": "P1",
+      "summary": "Reject malformed native descriptors and incomplete relocation runs.",
+      "mechanism": "Check name padding, pointer order and word indices, ELF table boundaries and decoded entry widths. Bound descriptor tables at mapped metadata while permitting disjoint data in the same segment. Require section runs to cover every relocation.",
+      "files": [
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/tests/layout.rs",
+        "crates/blaze-native/tests/resolve.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "blaze-native resolves symbols, lays out images and links libraries. blaze-ar reads archives and blaze-native-object reads ELF and Mach-O objects. blaze-coff, blaze-unwind and blaze-tbd own COFF, unwind indexes and SDK stubs."
+  },
+  "conclusions": [
+    "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873).",
+    "Checked arithmetic, exhaustive finite-enum matching, and linear/indexed layout/unwind placement completed across all 12 blaze-native files in H21 (#3897, 42 files across blaze-native + blaze-export).",
+    "H81 (#3933) preserves the blaze_native::coff API through a re-export of the standalone blaze-coff crate.",
+    "H126 preserves the blaze_native::unwind path for existing callers.",
+    "H151 preserves blaze_native::tbd::{read, Stub, TbdError} for existing callers.",
+    "H174 found no unsafe code. The crate already enforces no_std and forbid(unsafe_code). COFF remains an external re-export.",
+    "H174 checked offset and size conversions, relocation and symbol lookups, descriptor mappings and image writes. Archive and descriptor boundary tests were added but not run in this lane.",
+    "H174 static scans found no allow attributes, let-chains or precise captures in src. Existing public entry points remain available.",
+    "H208 verified forbid(unsafe_code), no unsafe code in src and no listed Stage-0 constructs. Reviewed all source files and allocation sites. Added descriptor, relocation and excessive alignment regressions. Static verification only. COFF is re-exported from blaze-coff outside this lane.",
+    "H233 reviewed sorted resolver output, relocation checks and zero-filled padding. Static signature review and Stage-0 scans found no additional issues. No build, test or stage comparison ran.",
+    "H250 added inline regressions for resolver precedence, ELF TLS flags and symbol bounds, and incomplete or misaligned TLV descriptors. Static review only. No builds or tests ran.",
+    "H294 reviewed all 12 source files against origin/main. No API mismatch found for blaze-own, blaze-hash, blaze-code, blaze-coff, blaze-tbd or blaze-unwind. The archive reader has no local dependencies. ELF and Mach-O use the object model without root re-exports. No unsafe code found in src. Static review only, without compilation or tests.",
+    "H324 audited production code in all 12 source files and included inline tests in the Stage-0 scan. Allocation sizes are bounded by validated tables, input lengths or the initialized-image budget. Map iteration does not determine symbol indices. Remaining wildcard arms handle numeric fields or byte strings. Static review only, without compilation or tests.",
+    "H354 removed the remaining integer casts from descriptor tests. Production vectors already use cap::Vec with explicit allocator teardown. Public APIs and the archive, ELF and Mach-O reader boundaries are unchanged. No compilation or tests ran.",
+    "H379 audited 130 wildcard map_err sites and corrected 82 lossy mappings, including 65 allocation paths. One let _ binding held a u32 symbol index and was removed. There were no ignored Results, macro definitions, macro exports or allow/expect attributes. Workspace source searches found no external uses of the four formerly unit Alloc variants or exhaustive matches requiring changes. No builds or tests ran.",
+    "H403 preserved integer conversion causes and field context. DescriptorError retains its existing variants and fields because blaze-launch-rt matches it exhaustively and blaze-export tests construct exact truncation errors.",
+    "H426 preserved the ar, object, elf, macho and Platform paths through re-exports. Native layout uses the relocation width from blaze-native-object. Static review only.",
+    "H454 static audit only. Library and descriptor tests use no_std. Archive and object re-exports preserve existing paths.",
+    "H481 static review only. Added tests for malformed descriptors, relocation and alignment bounds, weak archive selection and common symbol size and alignment. No builds or tests ran."
+  ],
+  "h403_audit": {
+    "wildcard_map_err": 58,
+    "wildcard_map_err_after": 0,
+    "wildcard_map_err_by_file": {
+      "ar.rs": 2,
+      "descriptor.rs": 8,
+      "descriptor/so.rs": 3,
+      "elf.rs": 5,
+      "layout.rs": 23,
+      "macho.rs": 3,
+      "object.rs": 4,
+      "resolve.rs": 10
+    },
+    "legacy_production_vec": 0,
+    "layout_test_fixture": {
+      "std_vec_references_before": 27,
+      "std_string_references_before": 2,
+      "std_vec_references_after": 0,
+      "std_string_references_after": 0,
+      "migration": "The ELF fixture uses cap::Vec with LinearGuard cleanup and borrows symbol names."
+    },
+    "extraction_crate_or_super_refs_added": 0,
+    "verification": "static only"
+  },
+  "h379_audit": {
+    "wildcard_map_err": 130,
+    "wildcard_map_err_after": 58,
+    "context_restored_with_wildcard": {
+      "descriptor": 1,
+      "resolve": 9
+    },
+    "lossy_fixed": {
+      "ar": 4,
+      "descriptor": 1,
+      "elf": 5,
+      "layout": 35,
+      "macho": 5,
+      "object": 1,
+      "resolve": 31
+    },
+    "let_discards": 1,
+    "let_discards_after": 0,
+    "ignored_results": 0,
+    "ignored_results_fixed": 0,
+    "macro_definitions": 0,
+    "macro_exports": 0,
+    "allow": 0,
+    "expect": 0
+  }
+}

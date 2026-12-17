@@ -1283,7 +1283,96 @@ static void test_diagnostics_fuel_and_errors(void) {
     mb_arena_free_all(&arena);
 }
 
+static bool cval_bytes_eq(const MbConstVal *val, const char *expected) {
+    size_t len = strlen(expected);
+    size_t i;
+    if (val == NULL || val->kind != MB_CVAL_ARRAY || val->v.arr.len != len) {
+        return false;
+    }
+    for (i = 0u; i < len; ++i) {
+        uint64_t byte = 0u;
+        const MbConstVal *elem = &val->v.arr.elems[i];
+        if (elem->int_prim != MB_PRIM_U8 || !mb_cval_as_u64(elem, &byte) ||
+            byte != (uint64_t)(unsigned char)expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_const_text_views(void) {
+    MbArena arena;
+    MbConstEnv env;
+    MbConstVal out;
+    MbExpr *text;
+    MbExpr *args[1];
+    MbExpr *trim;
+    uint64_t offset;
+    mb_arena_init(&arena, 65536u);
+    mb_const_env_init(&env, &arena, NULL);
+    text = ex_str(&arena, "a\xe2\x82\xacz");
+    args[0] = ex_int(&arena, 2u, MB_PRIM_USIZE);
+    CHECK(mb_const_eval_expr(&env, ex_method(&arena, text, "floor_char_boundary", args, 1u), &out) &&
+          mb_cval_as_u64(&out, &offset) && offset == 1u, "UTF-8 floor inside a three-byte scalar");
+    CHECK(mb_const_eval_expr(&env, ex_method(&arena, text, "ceil_char_boundary", args, 1u), &out) &&
+          mb_cval_as_u64(&out, &offset) && offset == 4u, "UTF-8 ceiling inside a three-byte scalar");
+    text = ex_str(&arena, "\f\v\n");
+    trim = ex_method(&arena, text, "trim_ascii", NULL, 0u);
+    CHECK(mb_const_eval_expr(&env, trim, &out) && out.kind == MB_CVAL_STR &&
+          mb_str_eq_cstr(out.v.str, "\v"), "trim_ascii preserves vertical tab");
+    trim = ex_method(&arena, ex_method(&arena, text, "as_bytes", NULL, 0u), "trim_ascii_end", NULL, 0u);
+    CHECK(mb_const_eval_expr(&env, trim, &out) && cval_bytes_eq(&out, "\f\v"),
+          "byte trim_ascii_end preserves leading form feed");
+    mb_const_env_free(&env);
+    mb_arena_free_all(&arena);
+}
+
+static void test_reverse_chunks(void) {
+    MbArena arena;
+    MbConstEnv env;
+    MbConstVal out;
+    MbExpr *bytes;
+    MbExpr *split;
+    mb_arena_init(&arena, 65536u);
+    mb_const_env_init(&env, &arena, NULL);
+    bytes = ex_method(&arena, ex_str(&arena, "abcde"), "as_bytes", NULL, 0u);
+    split = ex_method(&arena, bytes, "as_rchunks", NULL, 0u);
+    split->rt_method = MB_RT_SLICE_AS_CHUNKS;
+    split->resolved_array_len = 2u;
+    if (mb_const_eval_expr(&env, split, &out) && out.kind == MB_CVAL_STRUCT &&
+        out.v.st.is_tuple && out.v.st.field_count == 2u) {
+        const MbConstVal *prefix = out.v.st.fields[0].val;
+        const MbConstVal *chunks = out.v.st.fields[1].val;
+        CHECK(cval_bytes_eq(prefix, "a"),
+              "as_rchunks leaves the short prefix at the front");
+        CHECK(chunks->kind == MB_CVAL_ARRAY && chunks->v.arr.len == 2u &&
+              cval_bytes_eq(&chunks->v.arr.elems[0], "bc") &&
+              cval_bytes_eq(&chunks->v.arr.elems[1], "de"),
+              "as_rchunks preserves the order of complete chunks");
+    } else {
+        CHECK(false, "as_rchunks produces a pair");
+    }
+    split->resolved_array_len = 0u;
+    mb_const_env_clear_err(&env);
+    CHECK(!mb_const_eval_expr(&env, split, &out) && env.last_err.kind == MB_CERR_INDEX_OUT_OF_BOUNDS,
+          "as_rchunks rejects zero width before division");
+    env.max_array_elems = 1u;
+    split->resolved_array_len = 2u;
+    mb_const_env_clear_err(&env);
+    CHECK(!mb_const_eval_expr(&env, split, &out) && env.last_err.kind == MB_CERR_LIMIT_EXCEEDED,
+          "as_rchunks bounds materialized chunks even for byte strings");
+    mb_const_env_clear_err(&env);
+    bytes = ex_str(&arena, "ab");
+    bytes->kind = MB_EXPR_BYTE_STR;
+    CHECK(!mb_const_eval_expr(&env, ex_method(&arena, bytes, "each_ref", NULL, 0u), &out) &&
+          env.last_err.kind == MB_CERR_LIMIT_EXCEEDED, "each_ref bounds materialized byte references");
+    mb_const_env_free(&env);
+    mb_arena_free_all(&arena);
+}
+
 int main(void) {
+    test_const_text_views();
+    test_reverse_chunks();
     test_multilevel_const_and_align_up();
     test_const_fn_loops_recursion_match();
     test_i128_u128_casts_and_arith();

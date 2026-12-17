@@ -311,7 +311,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OverflowChecks::Off, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "2024 is an edition"),
     }
 }
 
@@ -356,7 +356,7 @@ struct Fixture {
 fn fixture(frame: &'static Frame, a: Alloc<'static>, text: &str) -> Fixture {
     // `UserCrate` takes its files as std strings.
     let files = [(String::from(ROOT), String::from(text))];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -413,7 +413,7 @@ fn fn_named(records: &'static Records<'static>, name: &str) -> ItemKey {
         "the program's items record lists its items"
     );
     assert_eq!(count, 1, "fns named `{name}` (one wanted)");
-    checker_of(found.expect("one fn of the name"))
+    checker_of(crate::must_some(found, "one fn of the name"))
 }
 
 /// Each row's program walked from `main` over a fresh reader and a fresh `Maker`: every body
@@ -423,7 +423,7 @@ fn written_types_through_block_imports_check_over_records() {
     // The test's one allocator, made at its top: a frame, its memory from the OS. The record
     // walk takes `Alloc<'static>` (run/make_one.rs `walk_records`), so the frame is kept for
     // the process.
-    let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let b = builder();
@@ -461,7 +461,7 @@ fn written_types_through_block_imports_check_over_records() {
 /// Looking up either scalar constant must make progress while both array heads are pending.
 #[test]
 fn associated_const_array_length() {
-    let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let text = [HEAD, "
@@ -499,7 +499,7 @@ fn f() -> i32 {
 /// Prints "block use types not imported: <the refusal>".
 #[test]
 fn a_local_fn_signature_naming_an_unimported_type_is_refused() {
-    let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let b = builder();

@@ -4,13 +4,14 @@
 //! Reuses [`blaze_sql`] directly for lexing, parsing, and schema type-checking
 //! ([`blaze_sql::Checked`]), backed by a power-loss-safe Copy-on-Write (CoW) 4 KiB pager,
 //! BLAKE3-verified 4 KiB B+Trees, a persistent schema/index catalog, a cost-aware physical query
-//! planner, and a strict typed SQL executor.
+//! planner, and a strict typed SQL executor. Format v2 binds each page reference to its block
+//! address, transaction generation, and BLAKE3 tag. Tree pages are verified on traversal.
 //!
 //! Strictly `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, single-owner `&mut`
-//! actor-native (zero `Arc<Mutex>`), and zero `as` casts.
+//! actor-native (zero `Arc<Mutex>`).
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -18,9 +19,6 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
-
-#[cfg(test)]
-extern crate std;
 
 pub mod btree;
 pub mod catalog;
@@ -33,6 +31,33 @@ pub mod record;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 use core::alloc::Allocator;
 
 use blaze_own::planted::{NoPlant, Planted};
@@ -40,14 +65,15 @@ use blaze_sql::Checked;
 use blaze_sql::ast::Statement;
 use blaze_sql::schema::{Schema, Table};
 use bstd::storage::BlockDriver;
+use bstd::safety::ScopeGuard;
 
 pub use crate::catalog::{Catalog, CatalogColumn, CatalogIndex, CatalogTable};
 pub use crate::error::DbError;
 pub use crate::exec::{NullsOrder, ParamBind, ParamValue, ResultSet, Row};
 pub use crate::pager::{
-    BlockIoDriver, DEFAULT_CACHE_SLOTS, DriverRef, MAX_BITMAP_BLOCKS, MIN_VOLUME_BLOCKS, Pager,
-    PagerCommitPhase, PagerPlant, PagerStats, PreparedPagerCommit, ReadOnlySnapshot,
-    SUPERBLOCK_MAGIC, SUPERBLOCK_VERSION, SnapId, Superblock, TimeTravelVolume,
+    BlockIoDriver, DEFAULT_CACHE_SLOTS, DriverRef, MAX_BITMAP_BLOCKS, MIN_VOLUME_BLOCKS, PageRef,
+    Pager, PagerCommitPhase, PagerPlant, PagerStats, PreparedPagerCommit, ReadOnlySnapshot,
+    SUPERBLOCK_MAGIC, SUPERBLOCK_VERSION, SnapId, Superblock, TimeTravelVolume, TxState,
 };
 pub use crate::plan::{AccessKind, ExecStats, JoinStrategy, QueryPlan};
 pub use crate::record::{MAX_KEY_BYTES, MAX_ROW_BYTES, ROW_MAGIC, Value};
@@ -108,7 +134,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     ///
     /// Never overwrites a non-zero corrupt volume: propagates superblock corruption errors loudly.
     pub fn open_or_create(driver: D, alloc: A) -> Result<Self, DbError> {
-        if Pager::is_uninitialized(&driver)? {
+        if Pager::<D, A>::is_uninitialized(&driver)? {
             Self::create(driver, alloc)
         } else {
             Self::open(driver, alloc)
@@ -126,14 +152,14 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     #[inline]
     #[must_use]
     pub fn schema_hash(&self) -> [u8; 32] {
-        self.pager.schema_hash()
+        self.pager.committed_superblock().schema_hash
     }
 
-    /// Borrows the current persisted catalog.
+    /// Borrows the effective catalog (tentative while active, committed otherwise).
     #[inline]
     #[must_use]
     pub const fn catalog(&self) -> &Catalog<A> {
-        &self.catalog
+        if self.pager.is_in_tx() { &self.catalog } else { &self.committed_catalog }
     }
 
     /// Returns pager I/O and cache statistics.
@@ -164,17 +190,15 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
 
     /// Verifies that the persisted catalog matches `schema` strictly.
     pub fn verify_schema(&self, schema: &Schema<'_>) -> Result<(), DbError> {
+        self.pager.require_readable()?;
         self.catalog.verify_schema(schema)
     }
 
     /// Registers a single table from [`blaze_sql::schema::Table`] and commits atomically.
     pub fn create_table(&mut self, table: &Table<'_>) -> Result<(), DbError> {
-        self.with_auto_tx(|db| {
-            let _ = db.catalog.create_table(table, db.alloc)?;
-            let old_root = db.pager.catalog_root_pba();
-            let _ = db.catalog.save(&mut db.pager, old_root)?;
-            Ok(())
-        })
+        let mut tx = self.begin()?;
+        tx.create_table(table)?;
+        tx.commit().map(|_| ())
     }
 
     /// Registers every table in `schema` and commits atomically.
@@ -182,7 +206,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         self.with_auto_tx(|db| {
             db.catalog.create_schema(schema, db.alloc)?;
             let old_root = db.pager.catalog_root_pba();
-            let _ = db.catalog.save(&mut db.pager, old_root)?;
+            db.catalog.save(&mut db.pager, old_root)?;
             Ok(())
         })
     }
@@ -195,19 +219,9 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         column_name: &str,
         unique: bool,
     ) -> Result<(), DbError> {
-        self.with_auto_tx(|db| {
-            let idx_id = db.catalog.create_index(
-                index_name,
-                table_name,
-                column_name,
-                unique,
-                db.alloc,
-            )?;
-            exec::backfill_index(&mut db.pager, &mut db.catalog, idx_id)?;
-            let old_root = db.pager.catalog_root_pba();
-            let _ = db.catalog.save(&mut db.pager, old_root)?;
-            Ok(())
-        })
+        let mut tx = self.begin()?;
+        tx.create_index(index_name, table_name, column_name, unique)?;
+        tx.commit().map(|_| ())
     }
 
     /// Executes a pre-checked [`blaze_sql::Checked`] statement directly (zero re-parsing!).
@@ -220,13 +234,14 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         checked: &Checked<'_, B>,
         params: &[ParamBind<'_>],
     ) -> Result<ResultSet<A>, DbError> {
+        self.pager.require_readable()?;
         match checked.statement() {
             Statement::Select(_) => {
-                exec::execute_checked(&mut self.pager, &mut self.catalog, checked, params)
+                exec::execute_statement(&mut self.pager, &mut self.catalog, checked, params)
             }
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
                 self.with_auto_tx(|db| {
-                    exec::execute_checked(&mut db.pager, &mut db.catalog, checked, params)
+                    exec::execute_statement(&mut db.pager, &mut db.catalog, checked, params)
                 })
             }
         }
@@ -240,6 +255,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         sql: &str,
         params: &[ParamBind<'_>],
     ) -> Result<ResultSet<A>, DbError> {
+        self.pager.require_readable()?;
         let checked = check_sql(schema, sql, self.alloc)?;
         self.execute_checked(&checked, params)
     }
@@ -250,27 +266,28 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     /// uncommitted writes and catalog edits!
     pub fn begin(&mut self) -> Result<Tx<'_, D, A>, DbError> {
         self.begin_raw()?;
-        Ok(Tx { db: self, active: true })
+        Ok(Tx { db: self })
     }
 
     /// Low-level transaction start (paired with [`Self::commit_planted`] / [`Self::prepare_commit`]
     /// for step-by-step crash DST).
     pub fn begin_raw(&mut self) -> Result<(), DbError> {
-        self.pager.begin_tx()?;
-        self.committed_catalog = self.catalog.clone_in(self.alloc);
-        Ok(())
+        self.pager.begin_tx()
     }
 
     /// Executes a checked statement inside an already-active raw transaction without committing.
+    /// Failed writes abort the entire transaction, including earlier statements.
     pub fn execute_in_raw_tx<B: Allocator>(
         &mut self,
         checked: &Checked<'_, B>,
         params: &[ParamBind<'_>],
     ) -> Result<ResultSet<A>, DbError> {
-        if !self.pager.is_in_tx() {
-            return Err(DbError::NoActiveTransaction);
+        self.pager.require_active()?;
+        let result = exec::execute_statement(&mut self.pager, &mut self.catalog, checked, params);
+        if result.is_err() && !matches!(checked.statement(), Statement::Select(_)) {
+            self.rollback_raw()?;
         }
-        exec::execute_checked(&mut self.pager, &mut self.catalog, checked, params)
+        result
     }
 
     /// Convenience SQL execution inside an active raw transaction without committing.
@@ -280,33 +297,42 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         sql: &str,
         params: &[ParamBind<'_>],
     ) -> Result<ResultSet<A>, DbError> {
+        self.pager.require_active()?;
         let checked = check_sql(schema, sql, self.alloc)?;
         self.execute_in_raw_tx(&checked, params)
     }
 
     /// Prepares the active raw transaction for step-by-step crash DST commit execution.
-    pub fn prepare_commit(&mut self) -> Result<PreparedPagerCommit<A>, DbError> {
+    pub fn prepare_commit(&mut self) -> Result<&PreparedPagerCommit<A>, DbError> {
         self.pager.prepare_commit()
     }
 
     /// Advances a prepared commit by one phase through the [`Planted<PagerPlant>`] seam.
     pub fn step_commit_phase<P: Planted<PagerPlant>>(
         &mut self,
-        prepared: &mut PreparedPagerCommit<A>,
         plant: P,
     ) -> Result<PagerCommitPhase, DbError> {
-        let phase = self.pager.step_commit_phase(prepared, plant)?;
-        if phase == PagerCommitPhase::Done {
-            self.committed_catalog = self.catalog.clone_in(self.alloc);
+        // Trim can fail only on the step after TrimRetired has published this catalog.
+        let phase = self.pager.step_commit_phase(plant)?;
+        match phase {
+            PagerCommitPhase::WriteDataPages
+            | PagerCommitPhase::SyncDataBarrier
+            | PagerCommitPhase::WriteSuperblock
+            | PagerCommitPhase::SyncSuperblock => {}
+            PagerCommitPhase::TrimRetired | PagerCommitPhase::Done => {
+                self.committed_catalog = self.catalog.clone_in(self.alloc);
+            }
         }
         Ok(phase)
     }
 
     /// Commits the active raw transaction through the [`Planted<PagerPlant>`] seam.
     pub fn commit_planted<P: Planted<PagerPlant>>(&mut self, plant: P) -> Result<u64, DbError> {
-        let txg = self.pager.commit_tx_planted(plant)?;
-        self.committed_catalog = self.catalog.clone_in(self.alloc);
-        Ok(txg)
+        let result = self.pager.commit_tx_planted(plant);
+        if let Ok(_) | Err(DbError::CommittedWithTrimError { .. }) = result {
+            self.committed_catalog = self.catalog.clone_in(self.alloc);
+        }
+        result
     }
 
     /// Rolls back the active raw transaction and restores the committed catalog.
@@ -316,35 +342,31 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         Ok(())
     }
 
+    fn rollback_if_possible(&mut self) {
+        if self.pager.rollback_if_possible() {
+            self.catalog = self.committed_catalog.clone_in(self.alloc);
+        }
+    }
+
     fn with_auto_tx<R>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<R, DbError>,
     ) -> Result<R, DbError> {
         self.begin_raw()?;
-        match f(self) {
-            Ok(res) => match self.commit_planted(NoPlant) {
-                Ok(_) => Ok(res),
-                Err(err) => {
-                    if self.pager.is_in_tx() {
-                        let _ = self.rollback_raw();
-                    }
-                    Err(err)
-                }
-            },
-            Err(err) => {
-                let _ = self.rollback_raw();
-                Err(err)
-            }
-        }
+        let mut db = ScopeGuard::new(self, Self::rollback_if_possible);
+        let result = f(&mut **db)?;
+        db.commit_planted(NoPlant)?;
+        db.defuse();
+        Ok(result)
     }
 }
 
 /// Explicit CoW database transaction borrowing [`Database`].
 ///
-/// Automatically rolls back on [`Drop`] if neither [`Tx::commit`] nor [`Tx::rollback`] was called.
+/// A failed mutation aborts the transaction. Subsequent writes and commit return
+/// [`DbError::NoActiveTransaction`]. Automatically rolls back on [`Drop`] if neither [`Tx::commit`] nor [`Tx::rollback`] was called.
 pub struct Tx<'a, D: BlockDriver, A: Allocator + Copy> {
     db: &'a mut Database<D, A>,
-    active: bool,
 }
 
 impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
@@ -354,9 +376,6 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
         checked: &Checked<'_, B>,
         params: &[ParamBind<'_>],
     ) -> Result<ResultSet<A>, DbError> {
-        if !self.active {
-            return Err(DbError::NoActiveTransaction);
-        }
         self.db.execute_in_raw_tx(checked, params)
     }
 
@@ -367,35 +386,29 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
         sql: &str,
         params: &[ParamBind<'_>],
     ) -> Result<ResultSet<A>, DbError> {
-        if !self.active {
-            return Err(DbError::NoActiveTransaction);
-        }
         self.db.query_sql_in_raw_tx(schema, sql, params)
     }
 
     /// Creates a table inside this transaction (durable only upon [`Tx::commit`]).
     ///
-    /// Restores the in-memory catalog if persisting the updated catalog page fails.
+    /// Failure aborts the transaction, including earlier statements.
     pub fn create_table(&mut self, table: &Table<'_>) -> Result<(), DbError> {
-        if !self.active {
-            return Err(DbError::NoActiveTransaction);
-        }
-        let prev_catalog = self.db.catalog.clone_in(self.db.alloc);
+        self.db.pager.require_active()?;
         let res = (|| {
-            let _ = self.db.catalog.create_table(table, self.db.alloc)?;
+            self.db.catalog.create_table(table, self.db.alloc)?;
             let old_root = self.db.pager.catalog_root_pba();
-            let _ = self.db.catalog.save(&mut self.db.pager, old_root)?;
+            self.db.catalog.save(&mut self.db.pager, old_root)?;
             Ok(())
         })();
         if res.is_err() {
-            self.db.catalog = prev_catalog;
+            self.db.rollback_raw()?;
         }
         res
     }
 
     /// Creates and backfills a secondary index inside this transaction.
     ///
-    /// Restores the in-memory catalog if backfill or catalog persistence fails.
+    /// Failure aborts the transaction, including earlier statements.
     pub fn create_index(
         &mut self,
         index_name: &str,
@@ -403,10 +416,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
         column_name: &str,
         unique: bool,
     ) -> Result<(), DbError> {
-        if !self.active {
-            return Err(DbError::NoActiveTransaction);
-        }
-        let prev_catalog = self.db.catalog.clone_in(self.db.alloc);
+        self.db.pager.require_active()?;
         let res = (|| {
             let idx_id = self.db.catalog.create_index(
                 index_name,
@@ -417,56 +427,37 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
             )?;
             exec::backfill_index(&mut self.db.pager, &mut self.db.catalog, idx_id)?;
             let old_root = self.db.pager.catalog_root_pba();
-            let _ = self.db.catalog.save(&mut self.db.pager, old_root)?;
+            self.db.catalog.save(&mut self.db.pager, old_root)?;
             Ok(())
         })();
         if res.is_err() {
-            self.db.catalog = prev_catalog;
+            self.db.rollback_raw()?;
         }
         res
     }
 
     /// Atomically commits this transaction with full 2-phase durability barriers.
+    ///
+    /// [`DbError::CommittedWithTrimError`] means the writes are durable. Do not replay them.
+    /// If superblock publication failed, reopen the database to determine the outcome.
     pub fn commit(self) -> Result<u64, DbError> {
         self.commit_planted(NoPlant)
     }
 
     /// Atomically commits this transaction through the [`Planted<PagerPlant>`] seam.
-    pub fn commit_planted<P: Planted<PagerPlant>>(mut self, plant: P) -> Result<u64, DbError> {
-        if !self.active {
-            return Err(DbError::NoActiveTransaction);
-        }
-        match self.db.commit_planted(plant) {
-            Ok(txg) => {
-                self.active = false;
-                Ok(txg)
-            }
-            Err(err) => {
-                if self.db.pager.is_in_tx() {
-                    let _ = self.db.rollback_raw();
-                }
-                self.active = false;
-                Err(err)
-            }
-        }
+    pub fn commit_planted<P: Planted<PagerPlant>>(self, plant: P) -> Result<u64, DbError> {
+        self.db.commit_planted(plant)
     }
 
     /// Explicitly rolls back all uncommitted mutations in O(dirty_pages).
-    pub fn rollback(mut self) -> Result<(), DbError> {
-        if !self.active {
-            return Err(DbError::NoActiveTransaction);
-        }
-        self.active = false;
+    pub fn rollback(self) -> Result<(), DbError> {
         self.db.rollback_raw()
     }
 }
 
 impl<D: BlockDriver, A: Allocator + Copy> Drop for Tx<'_, D, A> {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            let _ = self.db.rollback_raw();
-        }
+        self.db.rollback_if_possible();
     }
 }
 

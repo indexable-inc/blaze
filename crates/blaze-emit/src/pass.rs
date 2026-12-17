@@ -3,18 +3,18 @@
 //! of patches the pass kept (no second walk of the input).
 
 use core::alloc::Allocator;
-use alloc::vec::Vec;
-use blaze_own::{Alloc, LinearGuard, cap};
+use blaze_own::{Int, LinearGuard, blaze_int::{Cast, idx}, cap};
 
 use blaze_lir::{
     Block, Flags, IntCond, Op, Scalar, Ty, Value, View,
     func::{Conv, DataId, Ext, NONE, ParamKind, ParamRec, RefId, RefKind, SigId, SigRec, SlotId},
-    op::Target,
+    op::{Operands, Target},
 };
 
 use crate::{
-    EmitError, Fixup, Isa, PositionFix, Reloc, RelocTo, Via,
+    Code, EmitError, Fixup, Isa, PositionFix, Reloc, RelocTo, Via,
     enc::{self, Cond, FP, Field, LR, Reg, SP, Size, X8, X9, X10, X11, X16, ZR},
+    scalar::{align_u32, align_u64},
 };
 
 /// `asm!` blocks: operands placed in registers around the template's words (asm.rs).
@@ -39,10 +39,100 @@ pub(crate) mod unwind;
 pub(crate) mod variadic;
 mod wide;
 
+pub(super) use crate::scratch_vec;
 pub(crate) use float_width::FloatWidth;
 pub(crate) use reach::Reach;
 #[cfg(test)]
 pub(crate) use atomic::WIDE_OFF;
+
+// The exhaustive router narrows each operation before handing it to a lowering helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatOp {
+    Fconst,
+    FconstWide,
+    Fneg,
+    Fcmp,
+    Fpext,
+    Fptrunc,
+    FptoUi,
+    FptoSi,
+    UitoFp,
+    SitoFp,
+    Bitcast,
+    Load,
+    Store,
+    Frem,
+    Math(FloatMathOp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatMathOp {
+    Fabs,
+    Sqrt,
+    Nearest,
+    Ceil,
+    Floor,
+    Ftrunc,
+    Fround,
+    Fmul,
+    Fdiv,
+    Fadd,
+    Fsub,
+    Fmaximum,
+    Fminimum,
+    FmaxNum,
+    FminNum,
+    Fma,
+    Fmuladd,
+    Fcopysign,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideOp {
+    Load,
+    Iconst,
+    IconstWide,
+    Neg,
+    Not,
+    Zext,
+    Sext,
+    Freeze,
+    Select,
+    Store,
+    Trunc,
+    Icmp,
+    Alu(WideAlu),
+    Shift(WideShift),
+    Sat(WideSat),
+    Div(Div128Op),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideAlu { Add, Sub, Mul, And, Or, Xor }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideShift { Shl, Lshr, Ashr }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideSat { Uadd, Usub, Sadd, Ssub }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Div128Op { Udiv, Sdiv, Urem, Srem }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntBinary { Rotl, Rotr, Umulhi, Smulhi, UaddSat, SaddSat, UsubSat, SsubSat, MinMax(Cond) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverflowOp { Uadd, Sadd, Usub, Ssub, Umul, Smul }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BitOp { Clz, Ctz, Popcnt, Bswap, Bitrev }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtomicOp { Load, Store, Rmw, Cmpxchg, Fence }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkOp { Memcpy, Memmove, Memset }
 
 /// `brk` immediates of the traps the pass makes itself; a LIR `trap`'s code is its own `brk`
 /// immediate, so codes from here up are refused. Their one home is blaze-code trap.rs, which
@@ -70,20 +160,13 @@ pub(crate) const FAR: Reg = X16;
 /// The most alignment a stack slot may ask: a page.
 const MOST_SLOT_ALIGN: u8 = 12;
 
-/// Keeps capability-owned scratch alive until its last use, including error paths.
-pub(super) fn scratch_vec<'a, T>(
-    #[blaze::consumes] vec: cap::Vec<T>,
-) -> crate::ScratchVecGuard<'a, T>
-using alloc: Alloc<'a> {
-    crate::guard_scratch(vec, alloc)
-}
 /// The most alignment a data row may ask, as log2: a 4 KiB page, the most a code record's part
 /// may ask of its placement (blaze-code record.rs `MOST_PART_ALIGN`). A row is placed at a
 /// multiple of its alignment from its part's first byte, and the part asks the most of its
 /// rows' alignments of placement: [`crate::Code::align`] in the literal-word form, the
 /// record's `code_align` and `relro_align` in the record form (pass/sites.rs, and the Fast
 /// tier's compose/emit.rs `place_rows`).
-pub(crate) const MOST_DATA_ALIGN: u32 = blaze_code::record::MOST_PART_ALIGN as u32;
+pub(crate) const MOST_DATA_ALIGN: u32 = Cast::<u8, u32>::widen(blaze_code::record::MOST_PART_ALIGN);
 /// The refusal of a row aligned past [`MOST_DATA_ALIGN`].
 pub(crate) const DATA_ALIGN_PAST: &str = "data aligned past a 4 KiB page (the most a code record's part asks of its placement)";
 
@@ -120,20 +203,64 @@ pub(super) enum VaStart {
     Aapcs64 { stack_off: u32, save_at: u32, gr_offs: i32, vr_offs: i32 },
 }
 
+/// Digital search tree over (place, kind). Each descent consumes one bit of
+/// the key, so even adversarial sparse places take at most 36 branches. Node
+/// zero is the root and never a child. Each node reserves an eight-byte word
+/// in code addressed by u32 byte offsets, so child indices fit in u32.
+struct PoolNode {
+    key: u64,
+    index: u32,
+    children: [u32; 2],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PoolNode>() == 24);
+
+/// Tag zero is reserved for function fixups, a different pool from relocations.
+fn word_key(to: RelocTo) -> u64 {
+    let (tag, place) = match to {
+        RelocTo::Static(p) => (1u64, p),
+        RelocTo::Vtable(p) => (2, p),
+        RelocTo::Code(p) => (3, p),
+        RelocTo::Func(p) => (4, p),
+        RelocTo::SlotStub(p) => (5, p),
+        RelocTo::Routine(r) => (6, match r {
+            crate::Routine::Memcpy => 0,
+            crate::Routine::Memmove => 1,
+            crate::Routine::Memset => 2,
+            crate::Routine::Memcmp => 3,
+            crate::Routine::Fmod => 4,
+            crate::Routine::Fmodf => 5,
+            crate::Routine::Udivti3 => 6,
+            crate::Routine::Umodti3 => 7,
+            crate::Routine::Divti3 => 8,
+            crate::Routine::Modti3 => 9,
+            crate::Routine::Floattidf => 10,
+            crate::Routine::Floatuntidf => 11,
+            crate::Routine::Floattisf => 12,
+            crate::Routine::Floatuntisf => 13,
+            crate::Routine::Fixdfti => 14,
+            crate::Routine::Fixunsdfti => 15,
+            crate::Routine::Fixsfti => 16,
+            crate::Routine::Fixunssfti => 17,
+            crate::Routine::UnwindResume => 18,
+        }),
+        RelocTo::TlsDesc => (7, 0),
+        RelocTo::TlsGetter => (8, 0),
+        RelocTo::TlsIndex(p) => (9, p),
+    };
+    (tag << 32) | u64::from(place)
+}
+
 struct Pass<'a, 'c, A: Allocator> {
     view: View<'a>,
+    deferred: core::cell::Cell<Option<EmitError>>,
     scratch: blaze_own::Alloc<'c>,
     via: &'a [Via],
     isa: Isa,
     /// The most bytes a bulk operation of a constant length is inline.
     inline_most: u64,
-    code: &'c mut Vec<u8, A>,
-    /// One per literal word, in order; `at` is filled when the words are placed.
-    fixups: &'c mut Vec<Fixup, A>,
-    /// The absolute address words, filled as the literal words and data are placed.
-    relocs: &'c mut Vec<Reloc, A>,
-    /// The source position fields of the placed data rows, filled as the data is placed.
-    positions: &'c mut Vec<PositionFix, A>,
+    out: &'c mut Code<A>,
     /// The literal words placement fills, other than the fixups': each once, in order.
     words: cap::Vec<RelocTo>,
     /// The `add`s that make an address in the stretch of the frame where a call's `byval`
@@ -147,8 +274,9 @@ struct Pass<'a, 'c, A: Allocator> {
     patches: cap::Vec<Patch>,
     /// Per block, its first byte (`NONE` until placed).
     block_at: cap::Vec<u32>,
-    /// Per reference row, its literal's index (`NONE` until asked).
-    ref_literal: cap::Vec<u32>,
+    pool: cap::Vec<PoolNode>,
+    /// One bit per cell word, cleared only at destinations of the current edge.
+    edge_writes: cap::Vec<u64>,
     /// Per data row, its index among `placed` (`NONE` until asked).
     data_index: cap::Vec<u32>,
     /// The data rows `data_addr` reaches, in the order they are placed.
@@ -196,13 +324,14 @@ fn integer_constant(view: View<'_>, value: Value) -> Option<u64> {
         return None;
     }
     let mut o = view.operands(value.index());
-    match view.op(value.index()) {
-        Op::Iconst => Some(i64::from(o.imm().cast_signed()).cast_unsigned()),
-        Op::IconstWide => {
-            let words = o.constant();
-            Some(u64::from(words[0]) | (u64::from(*words.get(1).unwrap_or(&0)) << 32))
-        }
-        _ => None,
+    let op = view.op(value.index());
+    if op == Op::Iconst {
+        Some(i64::from(o.imm().cast_signed()).cast_unsigned())
+    } else if op == Op::IconstWide {
+        let words = o.constant();
+        Some(u64::from(*words.first()?) | (u64::from(*words.get(1).unwrap_or(&0)) << 32))
+    } else {
+        None
     }
 }
 
@@ -210,10 +339,11 @@ fn integer_constant(view: View<'_>, value: Value) -> Option<u64> {
 /// above cannot affect the low 56 address bits, even when adding a signed displacement.
 fn tbi_mem_operand(view: View<'_>, inst: usize) -> Option<(Value, Value, i32)> {
     let mut o = view.operands(inst);
-    match view.op(inst) {
-        Op::Load => {}
-        Op::Store => { o.value(); }
-        _ => return None,
+    let op = view.op(inst);
+    if op == Op::Store {
+        o.value();
+    } else if op != Op::Load {
+        return None;
     }
     let ptr = o.value();
     let mut off = o.offset();
@@ -223,8 +353,9 @@ fn tbi_mem_operand(view: View<'_>, inst: usize) -> Option<(Value, Value, i32)> {
         base = add.value();
         let by = add.value();
         let shift = 64u32.checked_sub(view.ty(by).bits(64))?;
-        let delta = ((integer_constant(view, by)? << shift).cast_signed()) >> shift;
-        off = i32::try_from(i64::from(off).checked_add(delta)?).ok()?;
+        let delta = (integer_constant(view, by)? << shift).cast_signed() >> shift;
+        let Ok(combined) = i32::try_from(i64::from(off).checked_add(delta)?) else { return None };
+        off = combined;
     }
     if view.op(base.index()) != Op::FromExposed {
         return None;
@@ -253,9 +384,20 @@ fn tbi_mem_operand(view: View<'_>, inst: usize) -> Option<(Value, Value, i32)> {
 /// selectors consume these same operand columns so their liveness analysis sees the raw base.
 /// This view is internal to machine lowering and is never published as verified LIR.
 pub(crate) struct A64MemOperands<'a> {
-    ops: Vec<u8, blaze_own::Alloc<'a>>,
-    data: Vec<u32, blaze_own::Alloc<'a>>,
-    extra: Vec<u32, blaze_own::Alloc<'a>>,
+    ops: cap::Vec<u8>,
+    data: cap::Vec<u32>,
+    extra: cap::Vec<u32>,
+    alloc: blaze_own::Alloc<'a>,
+}
+
+impl Drop for A64MemOperands<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.ops.clear_and_free();
+            self.data.clear_and_free();
+            self.extra.clear_and_free();
+        }
+    }
 }
 
 impl<'a> A64MemOperands<'a> {
@@ -265,49 +407,62 @@ impl<'a> A64MemOperands<'a> {
         });
         let first = matches.next()?;
         let mut rewrites = Self {
-            ops: Vec::new_in(alloc),
-            data: Vec::new_in(alloc),
-            extra: Vec::new_in(alloc),
+            ops: cap::Vec::new(),
+            data: cap::Vec::new(),
+            extra: cap::Vec::new(),
+            alloc,
         };
-        rewrites.ops.extend_from_slice(view.ops);
-        rewrites.data.extend_from_slice(view.data);
-        rewrites.extra.extend_from_slice(view.extra);
-        let mut uses = Vec::new_in(alloc);
-        uses.resize(view.len(), 0usize);
+        with alloc = alloc {
+            rewrites.ops.extend_from_slice(view.ops);
+            rewrites.data.extend_from_slice(view.data);
+            rewrites.extra.extend_from_slice(view.extra);
+        }
+        let mut uses = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0usize, view.len())) };
         for inst in 0..view.len() {
-            view.each_value(inst, |v| uses[v as usize] += 1);
+            let mut counted = Some(());
+            view.try_each_value(inst, |v| {
+                counted = counted.and_then(|()| {
+                    *uses.as_mut_slice().get_mut(idx(v))? += 1;
+                    Some(())
+                });
+            })?;
+            counted?;
         }
         for &v in kept_values {
-            if let Some(uses) = uses.get_mut(v as usize) {
+            if let Some(uses) = uses.as_mut_slice().get_mut(idx(v)) {
                 *uses += 1;
             }
         }
+        let mut pending = with alloc = alloc { scratch_vec(cap::Vec::new()) };
         for (inst, (old, raw, off)) in core::iter::once(first).chain(matches) {
             let Ok(start) = u32::try_from(rewrites.extra.len()) else { break };
-            rewrites.data[inst] = start;
-            if view.op(inst) == Op::Store {
-                rewrites.extra.push(view.operands(inst).value().0);
+            *rewrites.data.get_mut(inst)? = start;
+            with alloc = alloc {
+                if view.op(inst) == Op::Store {
+                    rewrites.extra.push(view.operands(inst).value().0);
+                }
+                rewrites.extra.push(raw.0);
+                rewrites.extra.push(off.cast_unsigned());
             }
-            rewrites.extra.push(raw.0);
-            rewrites.extra.push(off.cast_unsigned());
-            uses[raw.index()] += 1;
-            rewrites.remove_use(view, &mut uses, old);
+            *uses.as_mut_slice().get_mut(raw.index())? += 1;
+            // A long chain of dead pointer arithmetic must not recurse on the host stack.
+            with alloc = alloc { pending.0.push(old); }
+            while let Some(value) = (with alloc = alloc { pending.0.pop() }) {
+                let index = value.index();
+                let count = uses.as_mut_slice().get_mut(index)?;
+                *count = count.checked_sub(1)?;
+                if *count == 0 && matches!(
+                    view.op(index),
+                    Op::PtrAdd | Op::FromExposed | Op::And | Op::PtrAddr | Op::Iconst | Op::IconstWide
+                ) {
+                    *rewrites.ops.get_mut(index)? = Op::Uninit.to_byte();
+                    view.try_each_value(index, |v| {
+                        with alloc = alloc { pending.0.push(Value(v)); }
+                    })?;
+                }
+            }
         }
         Some(rewrites)
-    }
-
-    fn remove_use(&mut self, view: View<'_>, uses: &mut [usize], value: Value) {
-        let inst = value.index();
-        uses[inst] -= 1;
-        if uses[inst] == 0
-            && matches!(
-                view.op(inst),
-                Op::PtrAdd | Op::FromExposed | Op::And | Op::PtrAddr | Op::Iconst | Op::IconstWide
-            )
-        {
-            self.ops[inst] = Op::Uninit as u8;
-            view.each_value(inst, |v| self.remove_use(view, uses, Value(v)));
-        }
     }
 
     pub(crate) fn view<'v>(&'v self, view: View<'v>) -> View<'v> {
@@ -323,7 +478,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.byval_fixes.free();
             self.patches.free();
             self.block_at.free();
-            self.ref_literal.free();
+            self.pool.free();
+            self.edge_writes.free();
             self.data_index.free();
             self.placed.free();
             self.sp_fixes.free();
@@ -338,18 +494,16 @@ pub(crate) fn run<A: Allocator>(
     via: &[Via],
     isa: Isa,
     inline_most: u64,
-    bytes: &mut Vec<u8, A>,
-    fixups: &mut Vec<Fixup, A>,
-    relocs: &mut Vec<Reloc, A>,
-    positions: &mut Vec<PositionFix, A>,
+    out: &mut Code<A>,
     record: Option<&mut sites::Form<A>>,
     reach: Reach,
     scratch: blaze_own::Alloc<'_>,
 ) -> Result<(), EmitError> {
+    crate::record::check_arch(isa.arch)?;
     if view.head.ptr_bits != 64 {
         return Err(EmitError::Signature { why: "a target whose pointers are not 64 bits" });
     }
-    let Some(&sig_rec) = usize::try_from(view.head.sig).ok().and_then(|i| view.sigs.get(i)) else {
+    let Some(&sig_rec) = view.sigs.get(idx(view.head.sig)) else {
         return Err(EmitError::Signature { why: "no signature row" });
     };
     let sig = view.sig(SigId(view.head.sig));
@@ -358,6 +512,16 @@ pub(crate) fn run<A: Allocator>(
     if !is_naked {
         check_sig(view, isa, sig_rec, sig.params, sig.rets)
             .map_err(|why| EmitError::Signature { why })?;
+        if let Err(why) = check_return_widths(sig.rets) {
+            // A non-returning body has no instruction to blame for its signature.
+            for inst in 0..view.len() {
+                let op = view.op(inst);
+                if matches!(op, Op::Return | Op::TailCall | Op::TailCallIndirect) {
+                    return Err(unsupported(inst, op, why));
+                }
+            }
+            return Err(EmitError::Signature { why });
+        }
     }
 
     let original = view;
@@ -374,51 +538,52 @@ pub(crate) fn run<A: Allocator>(
     // the most any slot asks (pass/frame.rs).
     let cells = frame::layout_cells(view, scratch)?;
     let slots = frame::pack_slots(view, cells.end, FRAME_LIMIT, scratch)?;
+    let frame_error = EmitError::TooLarge { what: "the frame (16 MiB)" };
     let va_save_at = if !is_naked && is_variadic && isa.os == crate::Os::Linux {
-        Some(slots.end.next_multiple_of(16))
+        Some(align_u64(slots.end, 16).ok_or(frame_error)?)
     } else {
         None
     };
     let after_va = match va_save_at {
-        Some(at) => at + 192,
+        Some(at) => at.checked_add(192).ok_or(frame_error)?,
         None => slots.end,
     };
-    let staging_at = after_va.next_multiple_of(8);
+    let staging_at = align_u64(after_va, 8).ok_or(frame_error)?;
     if staging_at >= FRAME_LIMIT {
-        return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
+        return Err(frame_error);
     }
+    let staging_at = staging_at.truncate_to::<u32>();
     let most_align = slots.most_align;
     let sole_switch_default = frame::sole_switch_defaults(view, scratch);
 
     let mut guarded_pass = LinearGuard::new(Pass {
         view,
+        deferred: core::cell::Cell::new(None),
         scratch,
         via,
         isa,
         inline_most,
-        code: bytes,
-        fixups,
-        relocs,
-        positions,
+        out,
         words: cap::Vec::new(),
         byval_fixes: cap::Vec::new(),
         byval_most: 0,
         rets: sig.rets,
         patches: cap::Vec::new(),
         block_at: cap::Vec::new(),
-        ref_literal: cap::Vec::new(),
+        pool: cap::Vec::new(),
+        edge_writes: cap::Vec::new(),
         data_index: cap::Vec::new(),
-        cell_at: &cells.cell_at,
+        cell_at: cells.cell_at.as_slice(),
         cells_end: cells.end,
         placed: cap::Vec::new(),
-        slot_at: &slots.slot_at,
-        wide_pair_at: &cells.wide_pair_at,
-        staging_at: staging_at as u32,
+        slot_at: slots.slot_at.as_slice(),
+        wide_pair_at: cells.wide_pair_at.as_slice(),
+        staging_at,
         staging: 0,
         record,
         most_align,
         sp_fixes: cap::Vec::new(),
-        sole_switch_default: &sole_switch_default,
+        sole_switch_default: sole_switch_default.as_slice(),
         block: Block(0),
         far: reach::Far::new(reach, view, scratch),
         va_start: None,
@@ -427,7 +592,6 @@ pub(crate) fn run<A: Allocator>(
     let pass = &mut *guarded_pass;
     with alloc = scratch {
         pass.block_at.resize(view.blocks(), NONE);
-        pass.ref_literal.resize(view.refs.len(), NONE);
         pass.data_index.resize(view.datas.len(), NONE);
     }
 
@@ -437,24 +601,23 @@ pub(crate) fn run<A: Allocator>(
         // for the `noreturn` LIR terminator, and no unreachable post-`noreturn` dead blocks
         // (`dead_block()` in `blaze-build` may place a dummy `uninit` coercion value there).
         pass.reach_point()?;
-        pass.block_at[0] = pass.here();
+        *pass.block_at.first_mut().ok_or(EmitError::Signature { why: "a naked function without an entry block" })? = pass.here();
         pass.block = Block(0);
         let range = view.block(Block(0));
         for inst in view.params(Block(0)).end..range.end {
-            match view.op(inst) {
-                Op::Asm => {
-                    pass.reach_point()?;
-                    pass.asm(inst, Op::Asm)?;
-                }
-                Op::Unreachable => break,
-                op => {
-                    return Err(unsupported(
-                        inst,
-                        op,
-                        "an instruction other than `naked_asm!` in a `#[unsafe(naked)]` function",
-                    ));
-                }
+            let op = view.op(inst);
+            if op == Op::Unreachable {
+                break;
             }
+            if op != Op::Asm {
+                return Err(unsupported(
+                    inst,
+                    op,
+                    "an instruction other than `naked_asm!` in a `#[unsafe(naked)]` function",
+                ));
+            }
+            pass.reach_point()?;
+            pass.asm(inst, op)?;
         }
         return pass.finish(None, most_align);
     }
@@ -475,7 +638,7 @@ pub(crate) fn run<A: Allocator>(
     // Linux AAPCS64 C-variadic definition: save incoming `x0..x7` (64 B) and `q0..q7` (128 B)
     // before the parameter loop so `blaze.va_start_aapcs64` can point `gr_top`/`vr_top` at them.
     if let Some(save_at) = va_save_at {
-        let off = save_at as u32;
+        let off = save_at.truncate_to::<u32>();
         let (hi, lo) = (off >> 12, off & 0xfff);
         match hi {
             0 => pass.put(enc::add_imm(X10, SP, lo, false)),
@@ -502,8 +665,8 @@ pub(crate) fn run<A: Allocator>(
     let mut regs = Regs::new(isa.os);
     let mut nsaa = stack::Nsaa::new(isa.os);
     for (inst, param) in view.params(Block(0)).zip(sig.params) {
-        let ty = view.ty(Value(inst as u32));
-        let reg = match param.kind == ParamKind::Sret as u8 {
+        let ty = view.ty(inst_value(inst)?);
+        let reg = match ParamKind::from_byte(param.kind) == Some(ParamKind::Sret) {
             true => X8,
             false => match regs.next(ty) {
                 Some(Loc::X(r)) => r,
@@ -535,14 +698,14 @@ pub(crate) fn run<A: Allocator>(
     }
     pass.incoming_stack_bytes = nsaa.end();
     if is_variadic {
-        let stack_off = 16 + nsaa.end().next_multiple_of(8);
+        let stack_off = 16 + variadic::slots_base(nsaa.end());
         pass.va_start = Some(match va_save_at {
             Some(save_at) => {
-                let ngrn = regs.x.min(8) as i32;
-                let nsrn = regs.v.min(8) as i32;
+                let ngrn = regs.x.min(8).cast_signed();
+                let nsrn = regs.v.min(8).cast_signed();
                 VaStart::Aapcs64 {
                     stack_off,
-                    save_at: save_at as u32,
+                    save_at: save_at.truncate_to::<u32>(),
                     gr_offs: -((8 - ngrn) * 8),
                     vr_offs: -((8 - nsrn) * 16),
                 }
@@ -556,13 +719,16 @@ pub(crate) fn run<A: Allocator>(
         // A safe point before each block and each instruction: an island goes here when a
         // short field's reach would lapse before the next one (pass/reach.rs).
         pass.reach_point()?;
-        pass.block_at[block] = pass.here();
-        pass.block = Block(block as u32);
-        pass.block_entry(Block(block as u32));
-        let next = (block + 1 < view.blocks()).then_some(block as u32 + 1);
-        let range = view.block(Block(block as u32));
-        for inst in view.params(Block(block as u32)).end..range.end {
-            if view.ops[inst] != original.ops[inst] {
+        let bounds = EmitError::TooLarge { what: "a block outside the function" };
+        *pass.block_at.get_mut(block).ok_or(bounds)? = pass.here();
+        let Ok(id) = u32::try_from(block) else { return Err(bounds) };
+        let block_id = Block(id);
+        pass.block = block_id;
+        pass.block_entry();
+        let next = if block + 1 < view.blocks() { Some(id.checked_add(1).ok_or(bounds)?) } else { None };
+        let range = view.block(block_id);
+        for inst in view.params(block_id).end..range.end {
+            if view.ops.get(inst).ok_or(bounds)? != original.ops.get(inst).ok_or(bounds)? {
                 continue;
             }
             pass.reach_point()?;
@@ -574,22 +740,39 @@ pub(crate) fn run<A: Allocator>(
     pass.finish(Some(frame_at), most_align)
 }
 
+fn check_return_widths(rets: &[ParamRec]) -> Result<(), &'static str> {
+    // After check_sig, None denotes an integer or pointer. A float aggregate
+    // must occupy only the V registers and have a single element width.
+    let mut widths = rets.iter().map(|ret| FloatWidth::of(Ty(ret.ty)));
+    if let Some(first) = widths.next() {
+        for width in widths {
+            if width.is_some() != first.is_some() {
+                return Err("an integer return mixed with a non-integer return");
+            }
+            if width != first {
+                return Err("a floating-point return with mixed widths");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Why a signature is outside the subset, if it is.
 fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &[ParamRec]) -> Result<(), &'static str> {
-    if rec.conv != Conv::C as u8 {
+    if Conv::from_byte(rec.conv) != Some(Conv::C) {
         return Err("a calling convention other than the target's C one");
     }
     // A variadic signature's `params` are its declared ones, checked below as any; a call's
     // values past them are placed by pass/variadic.rs; a variadic definition is refused in
     // `emit` (`variadic::VARIADIC_DEFINITION`).
-    let srets = params.iter().filter(|it| it.kind == ParamKind::Sret as u8).count();
+    let srets = params.iter().filter(|it| ParamKind::from_byte(it.kind) == Some(ParamKind::Sret)).count();
     if srets > 1 {
         return Err("more than one `sret` parameter");
     }
     // Past the registers, the stacked area (pass/stack.rs), bounded by one `sub sp` pair.
     let mut regs = Regs::new(isa.os);
     let mut nsaa = stack::Nsaa::new(isa.os);
-    for param in params.iter().filter(|it| it.kind != ParamKind::Sret as u8) {
+    for param in params.iter().filter(|it| ParamKind::from_byte(it.kind) != Some(ParamKind::Sret)) {
         if regs.next(Ty(param.ty)).is_none() && nsaa.place(Ty(param.ty)).is_none() {
             return Err("a stacked parameter that is not a scalar");
         }
@@ -603,7 +786,9 @@ fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &
             Some(Loc::X(r)) if r < 2 => {}
             Some(Loc::Pair(0)) => {}
             Some(Loc::V(v, _)) if v < 4 => {}
-            _ => return Err("returns past `x0:x1` and `v0..v3` (a composite past 16 bytes returns through `sret`)"),
+            Some(Loc::X(_) | Loc::Pair(_) | Loc::V(_, _)) | None => {
+                return Err("returns past `x0:x1` and `v0..v3` (a composite past 16 bytes returns through `sret`)");
+            }
         }
     }
     for param in params {
@@ -613,10 +798,13 @@ fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &
             Some(ParamKind::Byval) if Ty(param.ty) == Ty::PTR => {
                 byval_of(view, param)?;
             }
-            _ => return Err("an `sret` or `byval` parameter that is not a pointer"),
+            Some(ParamKind::Sret | ParamKind::Byval) => {
+                return Err("an `sret` or `byval` parameter that is not a pointer");
+            }
+            None => return Err("an unknown parameter kind"),
         }
     }
-    if rets.iter().any(|it| it.kind != ParamKind::Value as u8) {
+    if rets.iter().any(|it| ParamKind::from_byte(it.kind) != Some(ParamKind::Value)) {
         return Err("a return passed other than by value");
     }
     for param in params.iter().chain(rets) {
@@ -644,6 +832,13 @@ pub(crate) enum Loc {
     V(u32, FloatWidth),
 }
 
+/// The one source from which a call loads its branch destination.
+enum Callee {
+    Indirect(Value),
+    Import(u32),
+    Literal(u32, Via),
+}
+
 /// The next general and vector registers of one signature walk.
 #[derive(Clone, Copy)]
 pub(crate) struct Regs {
@@ -668,7 +863,7 @@ impl Regs {
             return (v < 8).then_some(Loc::V(v, w));
         }
         if ty == Ty::I128 {
-            let x = if self.even { self.x.next_multiple_of(2) } else { self.x };
+            let x = if self.even { self.x + (self.x & 1) } else { self.x };
             self.x = x + 2;
             return (x + 1 < 8).then_some(Loc::Pair(x));
         }
@@ -681,6 +876,18 @@ impl Regs {
 /// The most alignment a `byval` copy may ask: what `sp` has.
 const MOST_BYVAL_ALIGN: u8 = 4;
 
+/// Reserve a copy (or the entire copy area) before emitting any access to it.
+fn byval_range(area: u32, size: u32, align: u8) -> Result<core::ops::Range<u32>, EmitError> {
+    let too_large = EmitError::TooLarge { what: "a call's `byval` copies" };
+    let alignment = 1u32.checked_shl(u32::from(align)).ok_or(too_large)?;
+    let start = align_u32(area, alignment).ok_or(too_large)?;
+    let end = start.checked_add(size).ok_or(too_large)?;
+    if u64::from(end) >= FRAME_LIMIT {
+        return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
+    }
+    Ok(start..end)
+}
+
 /// A `byval` parameter's pointee: its size and log2 alignment, from its facts.
 fn byval_of(view: View<'_>, param: &ParamRec) -> Result<(u32, u8), &'static str> {
     let Some(facts) = view.facts(param) else { return Err("a `byval` parameter whose size is not told") };
@@ -690,8 +897,27 @@ fn byval_of(view: View<'_>, param: &ParamRec) -> Result<(u32, u8), &'static str>
     Ok((facts.size, facts.align))
 }
 
+fn inst_value(inst: usize) -> Result<Value, EmitError> {
+    let Ok(id) = u32::try_from(inst) else {
+        return Err(EmitError::TooLarge { what: "an instruction index outside the u32 range" });
+    };
+    Ok(Value(id))
+}
+
+const fn size_bits(size: Size) -> u32 {
+    match size {
+        Size::B => 0,
+        Size::H => 1,
+        Size::W => 2,
+        Size::X => 3,
+    }
+}
+
 fn unsupported(inst: usize, op: Op, why: &'static str) -> EmitError {
-    EmitError::Unsupported { inst: inst as u32, op, why }
+    match inst_value(inst) {
+        Ok(Value(inst)) => EmitError::Unsupported { inst, op, why },
+        Err(error) => error,
+    }
 }
 
 /// The access size of an integer of `width` bits, if it is whole bytes.
@@ -725,27 +951,48 @@ pub(crate) const fn is_signed(cond: IntCond) -> bool {
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
+    // Leaf encoders cannot return errors. Retain the first failure and reject
+    // the entire buffer before either form of the pass can publish its output.
+    fn fail(&self, error: EmitError) {
+        if self.deferred.get().is_none() {
+            self.deferred.set(Some(error));
+        }
+    }
+
+    fn offset(&self, n: usize, what: &'static str) -> u32 {
+        match u32::try_from(n) {
+            Ok(offset) => offset,
+            Err(_) => {
+                self.fail(EmitError::TooLarge { what });
+                0
+            }
+        }
+    }
+
     fn here(&self) -> u32 {
-        self.code.len() as u32
+        self.offset(self.out.bytes.len(), "a code offset outside the u32 range")
     }
 
     fn put(&mut self, word: u32) {
-        self.code.extend_from_slice(&word.to_le_bytes());
+        self.out.bytes.extend_from_slice(&word.to_le_bytes());
     }
 
-    fn word_at(&self, at: u32) -> u32 {
-        let at = at as usize;
-        u32::from_le_bytes([self.code[at], self.code[at + 1], self.code[at + 2], self.code[at + 3]])
+    fn word_at(&self, at: u32) -> Result<u32, EmitError> {
+        let bytes = self.out.bytes.get(idx(at)..).and_then(|tail| tail.first_chunk::<4>())
+            .ok_or(EmitError::TooLarge { what: "an instruction read outside the code buffer" })?;
+        Ok(u32::from_le_bytes(*bytes))
     }
 
-    fn set(&mut self, at: u32, word: u32) {
-        let at = at as usize;
-        self.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    fn set(&mut self, at: u32, word: u32) -> Result<(), EmitError> {
+        let bytes = self.out.bytes.get_mut(idx(at)..).and_then(|tail| tail.first_chunk_mut::<4>())
+            .ok_or(EmitError::TooLarge { what: "an instruction patch outside the code buffer" })?;
+        *bytes = word.to_le_bytes();
+        Ok(())
     }
 
     /// `word`, its `field` patched to reach `to` once that is placed.
     fn put_to(&mut self, word: u32, field: Field, to: Label) {
-        let index = self.patches.len() as u32;
+        let index = self.offset(self.patches.len(), "an index outside the u32 range in patches");
         with alloc = self.scratch { self.patches.push(Patch { at: self.here(), field, to }); }
         // A short field whose target is not placed yet waits for its block or an island.
         self.note_pending(index, field, to);
@@ -755,9 +1002,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Points the forward branch at `at` (an `Imm19` field) here.
     fn land(&mut self, at: u32) -> Result<(), EmitError> {
         let word = Field::Imm19
-            .patch(self.word_at(at), i64::from(self.here()) - i64::from(at))
+            .patch(self.word_at(at)?, i64::from(self.here()) - i64::from(at))
             .ok_or(EmitError::TooLarge { what: "a branch inside one instruction's code (1 MiB)" })?;
-        self.set(at, word);
+        self.set(at, word)?;
         Ok(())
     }
 
@@ -794,12 +1041,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     fn result_width(&self, inst: usize, op: Op) -> Result<u32, EmitError> {
-        self.width_of(inst, op, Value(inst as u32))
+        self.width_of(inst, op, inst_value(inst)?)
     }
 
     /// `rd = value`, in the fewest `movz`/`movn` and `movk`.
     fn mov_imm(&mut self, rd: Reg, value: u64) {
-        let chunk = |hw: u32| ((value >> (16 * hw)) & 0xffff) as u32;
+        let chunk = |hw: u32| ((value >> (16 * hw)) & 0xffff).truncate_to::<u32>();
         let ones = (0..4).filter(|&hw| chunk(hw) == 0xffff).count();
         let zeros = (0..4).filter(|&hw| chunk(hw) == 0).count();
         let (skip, inverted) = match ones > zeros {
@@ -812,10 +1059,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
             if c == skip {
                 continue;
             }
-            let word = match (first, inverted) {
-                (true, true) => enc::movn(rd, !c & 0xffff, hw),
-                (true, false) => enc::movz(rd, c, hw),
-                (false, _) => enc::movk(rd, c, hw),
+            let word = if !first {
+                enc::movk(rd, c, hw)
+            } else if inverted {
+                enc::movn(rd, !c & 0xffff, hw)
+            } else {
+                enc::movz(rd, c, hw)
             };
             self.put(word);
             first = false;
@@ -857,7 +1106,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Stores `rt` (`xzr` for 31) to the 8 bytes at `sp + off` (a multiple of 8); past the
     /// scaled immediate's reach through [`FAR`], which never holds the value stored.
     fn st_sp(&mut self, rt: Reg, off: u32) {
-        debug_assert_ne!(rt, FAR, "a value stored from the far-address register (pass.rs `FAR`)");
+        if rt == FAR {
+            self.fail(EmitError::Record { why: "a stack store uses the reserved address register" });
+            return;
+        }
         match off / 8 < 4096 {
             true => self.put(enc::str(Size::X, rt, SP, off / 8)),
             false => {
@@ -878,7 +1130,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let first = self.view.block(self.block).start == inst;
         let sole = self.sole_switch_default.get(self.block.index()).copied().unwrap_or(NONE);
         match first && sole != NONE {
-            true => blaze_code::record::Held::Reg(X9 as u8),
+            true => blaze_code::record::Held::Reg(X9.truncate_to::<u8>()),
             false => blaze_code::record::Held::Unknown,
         }
     }
@@ -886,9 +1138,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Byte offset from `sp` of value `value`'s cell.
     #[inline]
     pub(super) fn cell_of(&self, value: usize) -> u32 {
-        let off = self.cell_at.get(value).copied().unwrap_or(NONE);
-        debug_assert_ne!(off, NONE, "cell accessed for Ty::NONE instruction {value}");
-        off
+        match self.cell_at.get(value).copied() {
+            Some(NONE) | None => {
+                self.fail(EmitError::Record { why: "a value has no stack cell" });
+                0
+            }
+            Some(off) => off,
+        }
     }
 
     /// Loads `value`'s cell.
@@ -924,20 +1180,20 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// A load (`load`) or store of `size` between `rt` and `rn + off`.
     fn mem(&mut self, load: bool, size: Size, rt: Reg, rn: Reg, off: i32) {
-        let bytes = 1i32 << size as u32;
+        let bytes = 1i32 << size_bits(size);
         if (-256..256).contains(&off) {
             self.put(match load {
                 true => enc::ldur(size, rt, rn, off),
                 false => enc::stur(size, rt, rn, off),
             });
         } else if off >= 0 && off % bytes == 0 && off / bytes < 4096 {
-            let imm = (off / bytes) as u32;
+            let imm = (off / bytes).cast_unsigned();
             self.put(match load {
                 true => enc::ldr(size, rt, rn, imm),
                 false => enc::str(size, rt, rn, imm),
             });
         } else {
-            self.mov_imm(FAR, i64::from(off) as u64);
+            self.mov_imm(FAR, i64::from(off).cast_unsigned());
             self.put(enc::add(FAR, rn, FAR));
             self.put(match load {
                 true => enc::ldr(size, rt, FAR, 0),
@@ -947,38 +1203,67 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     /// Data row `row`'s index among the rows placed after the code, placed once.
-    fn place_data(&mut self, row: u32) -> u32 {
-        match self.data_index[row as usize] {
-            NONE => {
-                with alloc = self.scratch { self.placed.push(row); }
-                let index = self.placed.len() as u32 - 1;
-                self.data_index[row as usize] = index;
-                index
-            }
-            index => index,
+    fn place_data(&mut self, row: u32) -> Result<u32, EmitError> {
+        let entry = self.data_index.get_mut(idx(row))
+            .ok_or(EmitError::Data { row, why: "a row outside the data table" })?;
+        if *entry == NONE {
+            let Ok(index) = u32::try_from(self.placed.len()) else {
+                return Err(EmitError::TooLarge { what: "a data index outside the u32 range" });
+            };
+            with alloc = self.scratch { self.placed.push(row); }
+            *entry = index;
         }
+        Ok(*entry)
+    }
+
+    /// First use reserves the next index in the caller's output vector. Indices
+    /// are stable in encounter order regardless of the shape of the tree.
+    fn pool_index(&mut self, key: u64, next: u32) -> u32 {
+        let fresh = self.pool.len();
+        if fresh != 0 {
+            let mut node = 0;
+            let mut bits = key;
+            loop {
+                let Some(entry) = self.pool.get_mut(node) else {
+                    self.fail(EmitError::Record { why: "a child outside the literal pool" });
+                    return next;
+                };
+                if entry.key == key {
+                    return entry.index;
+                }
+                let [left, right] = &mut entry.children;
+                let child = if bits & 1 == 0 { left } else { right };
+                if *child == 0 {
+                    let Ok(index) = u32::try_from(fresh) else {
+                        self.fail(EmitError::TooLarge { what: "a literal pool index outside the u32 range" });
+                        return next;
+                    };
+                    *child = index;
+                    break;
+                }
+                node = idx(*child);
+                bits >>= 1;
+            }
+        }
+        with alloc = self.scratch {
+            self.pool.push(PoolNode { key, index: next, children: [0; 2] });
+        }
+        next
     }
 
     /// The literal word of function reference `r`, made once per place, and how it is called.
     fn literal(&mut self, inst: usize, op: Op, r: RefId) -> Result<(u32, Via), EmitError> {
         let rec = self.view.reference(r);
-        if rec.kind != RefKind::Func as u32 {
+        if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
             return Err(unsupported(inst, op, "a reference to a static or thread-local (only functions are reached by literal words)"));
         }
         let place = rec.place;
-        let via = *self.via.get(place as usize).ok_or(EmitError::NoVia { place })?;
-        let known = self.ref_literal[r.index()];
-        if known != NONE {
-            return Ok((known, via));
+        let via = *self.via.get(idx(place)).ok_or(EmitError::NoVia { place })?;
+        let next = self.offset(self.out.fixups.len(), "an index outside the u32 range in fixups");
+        let index = self.pool_index(u64::from(place), next);
+        if index == next {
+            self.out.fixups.push(Fixup { at: 0, place });
         }
-        let index = match self.fixups.iter().position(|it| it.place == place) {
-            Some(it) => it as u32,
-            None => {
-                self.fixups.push(Fixup { at: 0, place });
-                self.fixups.len() as u32 - 1
-            }
-        };
-        self.ref_literal[r.index()] = index;
         Ok((index, via))
     }
 
@@ -988,13 +1273,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
             // The record form: the word is `to`'s import word, loaded by a site.
             return self.import_load(rt, to);
         }
-        let index = match self.words.iter().position(|&it| it == to) {
-            Some(it) => it as u32,
-            None => {
-                with alloc = self.scratch { self.words.push(to); }
-                self.words.len() as u32 - 1
-            }
-        };
+        let next = self.offset(self.words.len(), "an index outside the u32 range in words");
+        let index = self.pool_index(word_key(to), next);
+        if index == next {
+            with alloc = self.scratch { self.words.push(to); }
+        }
         self.put_to(enc::ldr_lit(rt, 0), Field::Imm19, Label::Word(index));
     }
 
@@ -1022,7 +1305,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     fn words_of(&self, value: Value) -> u32 {
         let ty = self.view.ty(value);
         match ty.compound_row() {
-            Some(_) if self.wide_pair_at[value.index()] != NONE => 3,
+            Some(_) if self.wide_pair(value.index()).is_some() => 3,
             Some(_) => frame::float_compound_bytes(self.view, ty).map_or(2, |b| b / 8),
             None if Self::is_wide(ty) => 2,
             None => FloatWidth::of(ty).map_or(1, FloatWidth::words),
@@ -1033,62 +1316,94 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// words of a multi-float HFA compound) in its cell; word 2 of a wide pair at
     /// `wide_pair_at[value]`.
     fn value_word_at(&self, value: usize, w: u32) -> u32 {
-        match w {
-            0 | 1 => self.cell_of(value) + 8 * w,
-            _ if self.wide_pair_at[value] != NONE => self.wide_pair_at[value],
-            _ => self.cell_of(value) + 8 * w,
+        if w > 1 {
+            if let Some(off) = self.wide_pair(value) {
+                return off;
+            }
+        }
+        self.cell_of(value) + 8 * w
+    }
+
+    fn wide_pair(&self, value: usize) -> Option<u32> {
+        match self.wide_pair_at.get(value).copied() {
+            None => {
+                self.fail(EmitError::Record { why: "a value outside the wide pair table" });
+                None
+            }
+            Some(NONE) => None,
+            Some(off) => Some(off),
         }
     }
 
     /// Moves `to`'s arguments into its block's parameters (all read before any is written)
     /// and branches there, unless it is `next`, the block placed after this one.
     fn edge(&mut self, to: Target<'_>, next: Option<u32>) -> Result<(), EmitError> {
-        let start = self.view.params(to.block).start;
-        let n = to.args.len();
-        // Parameter `j` is written at step `j`; argument `k` read at step `k` sees it overwritten
-        // whenever parameter `j < k`'s cell overlaps argument `k`'s cell.
-        let clobbered = to.args.iter().enumerate().any(|(k, arg)| {
-            let a_off = self.cell_of(arg.index());
-            let a_end = a_off + 8 * self.words_of(arg);
-            (0..k).any(|j| {
-                let p = start + j;
-                let p_off = self.cell_of(p);
-                let p_end = p_off + 8 * self.words_of(Value(u32::try_from(p).unwrap_or(u32::MAX)));
-                a_off < p_end && p_off < a_end
-            })
-        });
+        let start = self.view.block(to.block).start;
+        // Simulate the exact direct-copy order, including the third word of
+        // wide pairs. A read after a write needs parallel staging. Allocate
+        // once per function, then touch only words named by this edge.
+        if !to.args.is_empty() && self.edge_writes.is_empty() {
+            let bytes_per_chunk = 8 * 64;
+            let Ok(chunks) = usize::try_from(self.cells_end.div_ceil(bytes_per_chunk)) else {
+                return Err(EmitError::TooLarge { what: "an edge bitmap outside the host address space" });
+            };
+            with alloc = self.scratch { self.edge_writes.resize(chunks, 0); }
+        }
+        let bounds = EmitError::TooLarge { what: "an edge copy outside the stack cells" };
+        let mut clobbered = false;
+        for (k, arg) in to.args.iter().enumerate() {
+            for w in 0..self.words_of(arg) {
+                let src = self.value_word_at(arg.index(), w) / 8;
+                let dst = self.value_word_at(start + k, w) / 8;
+                if src != dst {
+                    clobbered |= *self.edge_writes.get(idx(src / 64)).ok_or(bounds)? & (1u64 << (src % 64)) != 0;
+                    *self.edge_writes.get_mut(idx(dst / 64)).ok_or(bounds)? |= 1u64 << (dst % 64);
+                }
+            }
+        }
+        for (k, arg) in to.args.iter().enumerate() {
+            for w in 0..self.words_of(arg) {
+                let dst = self.value_word_at(start + k, w) / 8;
+                *self.edge_writes.get_mut(idx(dst / 64)).ok_or(bounds)? = 0;
+            }
+        }
         // A pair moves both of its words, a wide pair all three; a parameter has its
         // argument's type, so its words are where the argument's are in its own cell.
         match clobbered {
             false => {
                 for (k, arg) in to.args.iter().enumerate() {
-                    if self.cell_of(arg.index()) != self.cell_of(start + k) {
-                        for w in 0..self.words_of(arg) {
-                            self.ld_sp(X9, self.value_word_at(arg.index(), w));
-                            self.st_sp(X9, self.value_word_at(start + k, w));
+                    for w in 0..self.words_of(arg) {
+                        let src = self.value_word_at(arg.index(), w);
+                        let dst = self.value_word_at(start + k, w);
+                        if src != dst {
+                            self.ld_sp(X9, src);
+                            self.st_sp(X9, dst);
                         }
                     }
                 }
             }
             true => {
-                // Each argument's staging stretch holds its most words (two unless a wide pair
-                // is among them).
-                let most = to.args.iter().map(|arg| self.words_of(arg)).max().unwrap_or(2).max(2);
-                let words = u32::try_from(most as usize * n).map_err(|_| EmitError::TooLarge { what: "a block's arguments" })?;
+                // Pack only the words actually moved. The total bounds both cursors.
+                let words = to.args.iter().try_fold(0u32, |n, arg| n.checked_add(self.words_of(arg)))
+                    .ok_or(EmitError::TooLarge { what: "a block's arguments" })?;
                 if u64::from(self.staging_at) + 8 * u64::from(words) >= FRAME_LIMIT {
                     return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
                 }
                 self.staging = self.staging.max(words);
-                for (k, arg) in to.args.iter().enumerate() {
+                let mut at = self.staging_at;
+                for arg in to.args.iter() {
                     for w in 0..self.words_of(arg) {
                         self.ld_sp(X9, self.value_word_at(arg.index(), w));
-                        self.st_sp(X9, self.staging_at + 8 * most * k as u32 + 8 * w);
+                        self.st_sp(X9, at);
+                        at += 8;
                     }
                 }
+                let mut at = self.staging_at;
                 for (k, arg) in to.args.iter().enumerate() {
                     for w in 0..self.words_of(arg) {
-                        self.ld_sp(X9, self.staging_at + 8 * most * k as u32 + 8 * w);
+                        self.ld_sp(X9, at);
                         self.st_sp(X9, self.value_word_at(start + k, w));
+                        at += 8;
                     }
                 }
             }
@@ -1101,6 +1416,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Instruction `inst`, not a parameter. `next` is the block placed after this one.
     fn lower(&mut self, inst: usize, next: Option<u32>) -> Result<(), EmitError> {
+        let value = inst_value(inst)?;
         let view = self.view;
         let op = view.op(inst);
         let flags = view.flags(inst);
@@ -1112,120 +1428,122 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // program order (lib.rs, "Atomics").
         const ORDERING: u8 = 0x7;
         const ORDERINGS: u8 = 0x3f;
-        let honoured = match op {
-            Op::Load | Op::Store => Flags::VOLATILE.0,
-            Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw => ORDERING | Flags::VOLATILE.0,
-            Op::Cmpxchg => ORDERINGS | Flags::WEAK.0 | Flags::VOLATILE.0,
-            Op::Fence => ORDERING | Flags::SINGLE_THREAD.0,
-            _ => 0,
+        let honoured = if matches!(op, Op::Load | Op::Store) {
+            Flags::VOLATILE.0
+        } else if matches!(op, Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw) {
+            ORDERING | Flags::VOLATILE.0
+        } else if op == Op::Cmpxchg {
+            ORDERINGS | Flags::WEAK.0 | Flags::VOLATILE.0
+        } else if op == Op::Fence {
+            ORDERING | Flags::SINGLE_THREAD.0
+        } else {
+            0
         };
         if op.info().flags.meanings_only(flags).0 & !honoured != 0 {
             return Err(unsupported(inst, op, "a flag that is a meaning it does not honour (`volatile` on a bulk operation)"));
         }
         // `f16` and `f128` values, only moved after legalize (pass/float_width.rs).
-        if let Some(w) = float_width::moved_of(view, inst, op) {
-            return self.moved(inst, op, w);
+        if let Some((kind, w)) = float_width::moved_of(view, inst, op) {
+            return self.moved(inst, kind, w);
         }
         // Floats (pass/float.rs) and `i128` (pass/wide.rs), by the type they compute in.
-        let result = view.ty(Value(inst as u32));
+        let result = view.ty(value);
         let first = |view: View<'_>| view.operands(inst).value();
+        let mut o = view.operands(inst);
+        // Keep routing and lowering exhaustive together. A new LIR op needs an emit
+        // or a named refusal here.
         match op {
-            Op::Fconst
-            | Op::FconstWide
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fma
-            | Op::Fmuladd
-            | Op::Fcmp
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::FptoUi
-            | Op::FptoSi
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Bitcast => return self.float(inst, op),
-            Op::Load if Self::float_ty(result).is_some() => return self.float(inst, op),
-            Op::Store if Self::float_ty(view.ty(first(view))).is_some() => return self.float(inst, op),
-            Op::Load
-            | Op::Iconst
-            | Op::IconstWide
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Neg
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Udiv
-            | Op::Sdiv
-            | Op::Urem
-            | Op::Srem
-            | Op::Zext
-            | Op::Sext
-            | Op::Freeze
-            | Op::Select
-            | Op::UaddSat
-            | Op::UsubSat
-            | Op::SaddSat
-            | Op::SsubSat
-                if Self::is_wide(result) =>
-            {
-                return self.wide(inst, op);
-            }
-            Op::Store | Op::Trunc if Self::is_wide(view.ty(first(view))) => return self.wide(inst, op),
-            Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev if Self::is_wide(view.ty(first(view))) => {
-                return self.wide_bits(inst, op);
-            }
-            Op::Icmp => {
-                let mut ops = view.operands(inst);
-                ops.int_cond();
-                if Self::is_wide(view.ty(ops.value())) {
-                    return self.wide(inst, op);
+            Op::Fconst => return self.float(inst, FloatOp::Fconst),
+            Op::FconstWide => return self.float(inst, FloatOp::FconstWide),
+            Op::Fadd => return self.float(inst, FloatOp::Math(FloatMathOp::Fadd)),
+            Op::Fsub => return self.float(inst, FloatOp::Math(FloatMathOp::Fsub)),
+            Op::Fmul => return self.float(inst, FloatOp::Math(FloatMathOp::Fmul)),
+            Op::Fdiv => return self.float(inst, FloatOp::Math(FloatMathOp::Fdiv)),
+            Op::Frem => return self.float(inst, FloatOp::Frem),
+            Op::Fneg => return self.float(inst, FloatOp::Fneg),
+            Op::Fabs => return self.float(inst, FloatOp::Math(FloatMathOp::Fabs)),
+            Op::Sqrt => return self.float(inst, FloatOp::Math(FloatMathOp::Sqrt)),
+            Op::Floor => return self.float(inst, FloatOp::Math(FloatMathOp::Floor)),
+            Op::Ceil => return self.float(inst, FloatOp::Math(FloatMathOp::Ceil)),
+            Op::Ftrunc => return self.float(inst, FloatOp::Math(FloatMathOp::Ftrunc)),
+            Op::Nearest => return self.float(inst, FloatOp::Math(FloatMathOp::Nearest)),
+            Op::Fround => return self.float(inst, FloatOp::Math(FloatMathOp::Fround)),
+            Op::FminNum => return self.float(inst, FloatOp::Math(FloatMathOp::FminNum)),
+            Op::FmaxNum => return self.float(inst, FloatOp::Math(FloatMathOp::FmaxNum)),
+            Op::Fminimum => return self.float(inst, FloatOp::Math(FloatMathOp::Fminimum)),
+            Op::Fmaximum => return self.float(inst, FloatOp::Math(FloatMathOp::Fmaximum)),
+            Op::Fcopysign => return self.float(inst, FloatOp::Math(FloatMathOp::Fcopysign)),
+            Op::Fma => return self.float(inst, FloatOp::Math(FloatMathOp::Fma)),
+            Op::Fmuladd => return self.float(inst, FloatOp::Math(FloatMathOp::Fmuladd)),
+            Op::Fcmp => return self.float(inst, FloatOp::Fcmp),
+            Op::Fpext => return self.float(inst, FloatOp::Fpext),
+            Op::Fptrunc => return self.float(inst, FloatOp::Fptrunc),
+            Op::FptoUi => return self.float(inst, FloatOp::FptoUi),
+            Op::FptoSi => return self.float(inst, FloatOp::FptoSi),
+            Op::UitoFp => return self.float(inst, FloatOp::UitoFp),
+            Op::SitoFp => return self.float(inst, FloatOp::SitoFp),
+            Op::Bitcast => return self.float(inst, FloatOp::Bitcast),
+            Op::Load if Self::float_ty(result).is_some() => return self.float(inst, FloatOp::Load),
+            Op::Store if Self::float_ty(view.ty(first(view))).is_some() => return self.float(inst, FloatOp::Store),
+            Op::Load if Self::is_wide(result) => return self.wide(inst, WideOp::Load),
+            Op::Iconst if Self::is_wide(result) => return self.wide(inst, WideOp::Iconst),
+            Op::IconstWide if Self::is_wide(result) => return self.wide(inst, WideOp::IconstWide),
+            Op::Add if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Add)),
+            Op::Sub if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Sub)),
+            Op::Mul if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Mul)),
+            Op::And if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::And)),
+            Op::Or if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Or)),
+            Op::Xor if Self::is_wide(result) => return self.wide(inst, WideOp::Alu(WideAlu::Xor)),
+            Op::Neg if Self::is_wide(result) => return self.wide(inst, WideOp::Neg),
+            Op::Not if Self::is_wide(result) => return self.wide(inst, WideOp::Not),
+            Op::Shl if Self::is_wide(result) => return self.wide(inst, WideOp::Shift(WideShift::Shl)),
+            Op::Lshr if Self::is_wide(result) => return self.wide(inst, WideOp::Shift(WideShift::Lshr)),
+            Op::Ashr if Self::is_wide(result) => return self.wide(inst, WideOp::Shift(WideShift::Ashr)),
+            Op::Udiv if Self::is_wide(result) => return self.wide(inst, WideOp::Div(Div128Op::Udiv)),
+            Op::Sdiv if Self::is_wide(result) => return self.wide(inst, WideOp::Div(Div128Op::Sdiv)),
+            Op::Urem if Self::is_wide(result) => return self.wide(inst, WideOp::Div(Div128Op::Urem)),
+            Op::Srem if Self::is_wide(result) => return self.wide(inst, WideOp::Div(Div128Op::Srem)),
+            Op::Zext if Self::is_wide(result) => return self.wide(inst, WideOp::Zext),
+            Op::Sext if Self::is_wide(result) => return self.wide(inst, WideOp::Sext),
+            Op::Freeze if Self::is_wide(result) => return self.wide(inst, WideOp::Freeze),
+            Op::Select if Self::is_wide(result) => return self.wide(inst, WideOp::Select),
+            Op::UaddSat if Self::is_wide(result) => return self.wide(inst, WideOp::Sat(WideSat::Uadd)),
+            Op::UsubSat if Self::is_wide(result) => return self.wide(inst, WideOp::Sat(WideSat::Usub)),
+            Op::SaddSat if Self::is_wide(result) => return self.wide(inst, WideOp::Sat(WideSat::Sadd)),
+            Op::SsubSat if Self::is_wide(result) => return self.wide(inst, WideOp::Sat(WideSat::Ssub)),
+            Op::Store if Self::is_wide(view.ty(first(view))) => return self.wide(inst, WideOp::Store),
+            Op::Trunc if Self::is_wide(view.ty(first(view))) => return self.wide(inst, WideOp::Trunc),
+            Op::Clz if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Clz),
+            Op::Ctz if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Ctz),
+            Op::Popcnt if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Popcnt),
+            Op::Bswap if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Bswap),
+            Op::Bitrev if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Bitrev),
+            // Choose zero for unspecified bits so reused cells also have zero padding.
+            Op::Uninit => {
+                for word in 0..self.words_of(value) {
+                    let off = self.value_word_at(inst, word);
+                    self.st_sp(ZR, off);
                 }
             }
-            _ => {}
-        }
-        let mut o = view.operands(inst);
-        match op {
-            // Unspecified bits: the value's cell is left as it is. No code, and correct
-            // whatever the type is: any bits are a valid `uninit`.
-            Op::Uninit => {}
             Op::Iconst => {
                 let width = self.result_width(inst, op)?;
                 let word = o.imm();
                 let value = match width {
                     ..=32 => u64::from(word) & mask(width),
-                    _ => i64::from(word as i32) as u64,
+                    _ => i64::from(word.cast_signed()).cast_unsigned(),
                 };
                 self.constant(inst, value);
             }
             Op::IconstWide => {
                 let width = self.result_width(inst, op)?;
                 let words = o.constant();
-                if width != 64 || words.len() != 2 {
+                let &[lo, hi] = words else {
+                    return Err(unsupported(inst, op, "a wide constant without two words"));
+                };
+                if width != 64 {
                     return Err(unsupported(inst, op, "a wide constant of other than 64 bits"));
                 }
-                self.constant(inst, u64::from(words[0]) | (u64::from(words[1]) << 32));
+                self.constant(inst, u64::from(lo) | (u64::from(hi) << 32));
             }
             Op::Null => {
                 self.result_width(inst, op)?;
@@ -1237,7 +1555,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 if op == Op::And && width == 64 {
                     if let Some((src, nrs)) = [(a, b), (b, a)].into_iter().find_map(|(src, imm)| {
                         enc::logical_imm(integer_constant(view, imm)?, 64)
-                            .map(|nrs| (src, nrs as u32))
+                            .map(|nrs| (src, nrs.truncate_to::<u32>()))
                     }) {
                         self.ld(X9, src);
                         self.put(enc::and_imm_nrs(X9, X9, nrs));
@@ -1247,13 +1565,18 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.ld(X9, a);
                 self.ld(X10, b);
-                self.put(match op {
-                    Op::Add => enc::add(X9, X9, X10),
-                    Op::Sub => enc::sub(X9, X9, X10),
-                    Op::Mul => enc::mul(X9, X9, X10),
-                    Op::And => enc::and(X9, X9, X10),
-                    Op::Or => enc::orr(X9, X9, X10),
-                    _ => enc::eor(X9, X9, X10),
+                self.put(if op == Op::Add {
+                    enc::add(X9, X9, X10)
+                } else if op == Op::Sub {
+                    enc::sub(X9, X9, X10)
+                } else if op == Op::Mul {
+                    enc::mul(X9, X9, X10)
+                } else if op == Op::And {
+                    enc::and(X9, X9, X10)
+                } else if op == Op::Or {
+                    enc::orr(X9, X9, X10)
+                } else {
+                    enc::eor(X9, X9, X10)
                 });
                 if matches!(op, Op::Add | Op::Sub | Op::Mul) {
                     self.narrow(X9, width);
@@ -1263,10 +1586,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::Neg | Op::Not => {
                 let width = self.result_width(inst, op)?;
                 self.ld(X9, o.value());
-                self.put(match op {
-                    Op::Neg => enc::neg(X9, X9),
-                    _ => enc::mvn(X9, X9),
-                });
+                self.put(if op == Op::Neg { enc::neg(X9, X9) } else { enc::mvn(X9, X9) });
                 self.narrow(X9, width);
                 self.st(X9, inst);
             }
@@ -1299,7 +1619,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         64 => i64::MIN,
                         width => -(1i64 << (width - 1)),
                     };
-                    self.mov_imm(X11, min as u64);
+                    self.mov_imm(X11, min.cast_unsigned());
                     self.put(enc::cmp(X9, X11));
                     let not_min = self.here();
                     self.put(enc::b_cond(Cond::Ne, 0));
@@ -1322,27 +1642,27 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 // The amount is taken modulo the width, a power of two; at 1 bit it is 0.
                 if width > 1 {
                     if let Some(shift) = integer_constant(view, b) {
-                        let shift = (shift as u32) & (width - 1);
+                        let shift = shift.truncate_to::<u32>() & (width - 1);
                         if shift != 0 {
-                            match op {
-                                Op::Shl => self.put(enc::lsl_imm(X9, X9, shift)),
-                                Op::Lshr => self.put(enc::lsr_imm(X9, X9, shift)),
-                                _ => {
-                                    self.widen_signed(X9, width);
-                                    self.put(enc::asr_imm(X9, X9, shift));
-                                }
+                            if op == Op::Shl {
+                                self.put(enc::lsl_imm(X9, X9, shift));
+                            } else if op == Op::Lshr {
+                                self.put(enc::lsr_imm(X9, X9, shift));
+                            } else {
+                                self.widen_signed(X9, width);
+                                self.put(enc::asr_imm(X9, X9, shift));
                             }
                         }
                     } else {
                         self.ld(X10, b);
                         self.put(enc::zext(X10, X10, width.trailing_zeros()));
-                        match op {
-                            Op::Shl => self.put(enc::lslv(X9, X9, X10)),
-                            Op::Lshr => self.put(enc::lsrv(X9, X9, X10)),
-                            _ => {
-                                self.widen_signed(X9, width);
-                                self.put(enc::asrv(X9, X9, X10));
-                            }
+                        if op == Op::Shl {
+                            self.put(enc::lslv(X9, X9, X10));
+                        } else if op == Op::Lshr {
+                            self.put(enc::lsrv(X9, X9, X10));
+                        } else {
+                            self.widen_signed(X9, width);
+                            self.put(enc::asrv(X9, X9, X10));
                         }
                     }
                     self.narrow(X9, width);
@@ -1350,9 +1670,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st(X9, inst);
             }
             Op::Icmp => {
-                self.result_width(inst, op)?;
                 let cond = o.int_cond();
                 let (a, b) = (o.value(), o.value());
+                if Self::is_wide(view.ty(a)) {
+                    return self.wide(inst, WideOp::Icmp);
+                }
+                self.result_width(inst, op)?;
                 let width = self.width_of(inst, op, a)?;
                 self.ld(X9, a);
                 self.ld(X10, b);
@@ -1376,10 +1699,15 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st(X9, inst);
             }
             Op::Zext | Op::Freeze | Op::PtrAddr | Op::Expose | Op::FromExposed => {
-                self.result_width(inst, op)?;
+                let width = self.result_width(inst, op)?;
                 let a = o.value();
                 self.width_of(inst, op, a)?;
                 self.ld(X9, a);
+                // Freeze can read an uninitialized cell. Only the low bits
+                // become the value. Later zext relies on zero padding.
+                if op == Op::Freeze {
+                    self.narrow(X9, width);
+                }
                 self.st(X9, inst);
             }
             Op::PtrWithAddr => {
@@ -1390,7 +1718,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             Op::Project => {
                 let (pair, k) = (o.value(), o.imm());
-                if self.wide_pair_at[pair.index()] != NONE {
+                if self.wide_pair(pair.index()).is_some() {
                     return self.wide_project(inst, pair, k);
                 }
                 if let Some((member_off, w)) = frame::float_compound_member(view, view.ty(pair), k) {
@@ -1417,27 +1745,37 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.ld_sp(X9, self.cell_of(pair.index()) + 8 * k);
                 self.st(X9, inst);
             }
-            Op::Rotl
-            | Op::Rotr
-            | Op::Umulhi
-            | Op::Smulhi
-            | Op::UaddSat
-            | Op::SaddSat
-            | Op::UsubSat
-            | Op::SsubSat
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax => self.int_binary(inst, op)?,
-            Op::UaddOverflow
-            | Op::SaddOverflow
-            | Op::UsubOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow => self.overflow(inst, op)?,
-            Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => self.bits(inst, op)?,
-            Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence => self.atomic(inst, op)?,
-            Op::Memcpy | Op::Memmove | Op::Memset => self.bulk(inst, op)?,
+            Op::Rotl => self.int_binary(inst, IntBinary::Rotl)?,
+            Op::Rotr => self.int_binary(inst, IntBinary::Rotr)?,
+            Op::Umulhi => self.int_binary(inst, IntBinary::Umulhi)?,
+            Op::Smulhi => self.int_binary(inst, IntBinary::Smulhi)?,
+            Op::UaddSat => self.int_binary(inst, IntBinary::UaddSat)?,
+            Op::SaddSat => self.int_binary(inst, IntBinary::SaddSat)?,
+            Op::UsubSat => self.int_binary(inst, IntBinary::UsubSat)?,
+            Op::SsubSat => self.int_binary(inst, IntBinary::SsubSat)?,
+            Op::Umin => self.int_binary(inst, IntBinary::MinMax(Cond::Lo))?,
+            Op::Umax => self.int_binary(inst, IntBinary::MinMax(Cond::Hi))?,
+            Op::Smin => self.int_binary(inst, IntBinary::MinMax(Cond::Lt))?,
+            Op::Smax => self.int_binary(inst, IntBinary::MinMax(Cond::Gt))?,
+            Op::UaddOverflow => self.overflow(inst, OverflowOp::Uadd)?,
+            Op::SaddOverflow => self.overflow(inst, OverflowOp::Sadd)?,
+            Op::UsubOverflow => self.overflow(inst, OverflowOp::Usub)?,
+            Op::SsubOverflow => self.overflow(inst, OverflowOp::Ssub)?,
+            Op::UmulOverflow => self.overflow(inst, OverflowOp::Umul)?,
+            Op::SmulOverflow => self.overflow(inst, OverflowOp::Smul)?,
+            Op::Clz => self.bits(inst, BitOp::Clz)?,
+            Op::Ctz => self.bits(inst, BitOp::Ctz)?,
+            Op::Popcnt => self.bits(inst, BitOp::Popcnt)?,
+            Op::Bswap => self.bits(inst, BitOp::Bswap)?,
+            Op::Bitrev => self.bits(inst, BitOp::Bitrev)?,
+            Op::AtomicLoad => self.atomic(inst, AtomicOp::Load)?,
+            Op::AtomicStore => self.atomic(inst, AtomicOp::Store)?,
+            Op::AtomicRmw => self.atomic(inst, AtomicOp::Rmw)?,
+            Op::Cmpxchg => self.atomic(inst, AtomicOp::Cmpxchg)?,
+            Op::Fence => self.atomic(inst, AtomicOp::Fence)?,
+            Op::Memcpy => self.bulk(inst, BulkOp::Memcpy)?,
+            Op::Memmove => self.bulk(inst, BulkOp::Memmove)?,
+            Op::Memset => self.bulk(inst, BulkOp::Memset)?,
             Op::TlsAddr => self.tls_addr_indexed(inst, op)?,
             Op::Sext | Op::Trunc => {
                 let width = self.result_width(inst, op)?;
@@ -1453,7 +1791,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::SlotAddr => {
                 self.result_width(inst, op)?;
                 let slot: SlotId = o.slot();
-                self.sp_addr(X9, self.slot_at[slot.index()]);
+                self.sp_addr(X9, *self.slot_at.get(slot.index()).ok_or(unsupported(inst, op, "an unknown stack slot"))?);
                 self.st(X9, inst);
             }
             // A slot's bytes are its own from the prologue to the epilogue.
@@ -1489,27 +1827,27 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::DataAddr => {
                 self.result_width(inst, op)?;
                 let rec = view.reference(o.reference());
-                if rec.kind == RefKind::Static as u32 {
+                if RefKind::from_word(rec.kind) == Some(RefKind::Static) {
                     // A static's address is a literal word placement fills (`Reloc`).
                     self.ld_word(X9, RelocTo::Static(rec.place));
                     self.st(X9, inst);
                     return Ok(());
                 }
-                if rec.kind == RefKind::Vtable as u32 {
+                if RefKind::from_word(rec.kind) == Some(RefKind::Vtable) {
                     // A vtable's address is a literal word placement fills, as a static's.
                     self.ld_word(X9, RelocTo::Vtable(rec.place));
                     self.st(X9, inst);
                     return Ok(());
                 }
-                if rec.kind != RefKind::Data as u32 {
+                if RefKind::from_word(rec.kind) != Some(RefKind::Data) {
                     return Err(unsupported(inst, op, "`data_addr` of other than a static, a vtable or the function's own data"));
                 }
                 let row = rec.place;
-                let data = view.datas[row as usize];
+                let data = view.datas.get(idx(row)).ok_or(unsupported(inst, op, "an unknown data row"))?;
                 if data.align > MOST_DATA_ALIGN {
                     return Err(unsupported(inst, op, DATA_ALIGN_PAST));
                 }
-                let index = self.place_data(row);
+                let index = self.place_data(row)?;
                 if self.in_record() && !view.data_relocs_of(DataId(row)).is_empty() {
                     // The record form: a row holding an address lives in the relro part.
                     self.relro_addr(X9, index);
@@ -1524,22 +1862,20 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.result_width(inst, op)?;
                 let reference = o.reference();
                 let place = view.reference(reference).place;
-                match (self.in_record(), self.via.get(place as usize)) {
+                if self.in_record() {
                     // The record form: the function's import word holds its address.
-                    (true, _) => {
-                        let place = self.func_place(inst, op, reference)?;
-                        self.import_load(X9, RelocTo::Func(place));
-                    }
+                    let place = self.func_place(inst, op, reference)?;
+                    self.import_load(X9, RelocTo::Func(place));
+                } else if self.via.get(idx(place)) == Some(&Via::Slot) {
                     // A slot function's address is its slot stub's, stable across patches.
-                    (false, Some(Via::Slot)) => self.ld_word(X9, RelocTo::SlotStub(place)),
-                    (false, _) => {
-                        let (literal, _) = self.literal(inst, op, reference)?;
-                        self.put_to(enc::ldr_lit(X9, 0), Field::Imm19, Label::Literal(literal));
-                    }
+                    self.ld_word(X9, RelocTo::SlotStub(place));
+                } else {
+                    let (literal, _) = self.literal(inst, op, reference)?;
+                    self.put_to(enc::ldr_lit(X9, 0), Field::Imm19, Label::Literal(literal));
                 }
                 self.st(X9, inst);
             }
-            Op::Call | Op::CallIndirect => self.call(inst, op)?,
+            Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => self.call(inst, op, result, next)?,
             Op::Jump => self.edge(o.target(), next)?,
             Op::Br => {
                 let cond = o.value();
@@ -1566,11 +1902,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         // A safe point between cases (pass/reach.rs): an island's fall-through
                         // `b` leaves `x9` and `x11`, the scrutinee halves, as they are.
                         self.reach_point()?;
-                        if words.len() != 4 {
+                        let &[a, b, c, d] = words else {
                             return Err(unsupported(inst, op, "a 128-bit switch case of other than four words"));
-                        }
-                        let lo = u64::from(words[0]) | (u64::from(words[1]) << 32);
-                        let hi = u64::from(words[2]) | (u64::from(words[3]) << 32);
+                        };
+                        let lo = u64::from(a) | (u64::from(b) << 32);
+                        let hi = u64::from(c) | (u64::from(d) << 32);
                         let lo_diff = match lo {
                             0 => X9,
                             _ => {
@@ -1610,7 +1946,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         self.reach_point()?;
                         let value = words.iter().rev().fold(0u64, |it, &word| (it << 32) | u64::from(word));
                         match value < 4096 {
-                            true => self.put(enc::cmp_imm(X9, value as u32)),
+                            true => self.put(enc::cmp_imm(X9, value.truncate_to::<u32>())),
                             false => {
                                 self.mov_imm(X10, value);
                                 self.put(enc::cmp(X9, X10));
@@ -1653,7 +1989,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     let width = self.width_of(inst, op, value)?;
                     self.ld(reg, value);
                     // Apple's convention: a sub-32-bit return is extended as the signature says.
-                    if ret.ext == Ext::Sext as u8 {
+                    if Ext::from_byte(ret.ext) == Some(Ext::Sext) {
                         self.widen_signed(reg, width);
                     }
                 }
@@ -1674,46 +2010,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 if self.record.is_some() {
                     let held = self.held_at_unreachable(inst);
                     if let Some(form) = self.record.as_deref_mut() {
-                        form.unreachables.push((at, held));
+                        form.unreachable(at, held);
                     }
                 }
             }
             Op::Param => return Err(unsupported(inst, op, "a parameter after a block's first instruction")),
             // A promise only allows UB, so it is dropped (as `Freeze`'s flags are).
             Op::Assume => {}
-            // Every op is named here, never by `_`, so an op added to LIR is a compile error
-            // in this match until it has an emit or a named refusal (the class: the walk making
-            // an instruction the emitter cannot lower, found three crates up; rule 54).
-            Op::Fconst
-            | Op::FconstWide
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::Fma
-            | Op::Fmuladd
-            | Op::Fcmp
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::FptoUi
-            | Op::FptoSi
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Bitcast => return Err(unsupported(inst, op, "a float operation past the router (pass/float.rs)")),
             Op::Vconst
             | Op::Splat
             | Op::Extract
@@ -1738,7 +2041,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
             | Op::MaskedStore
             | Op::Gather
             | Op::Scatter => return Err(unsupported(inst, op, "a vector operation")),
-            Op::Invoke | Op::InvokeIndirect => self.call(inst, op).map(|()| self.invoke_normal(inst, op, next))?,
             Op::Resume => self.resume(inst),
             Op::TailCall | Op::TailCallIndirect => self.tail_call(inst, op)?,
             Op::Asm => self.asm(inst, op)?,
@@ -1779,99 +2081,118 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
     }
 
+    fn callee(&mut self, inst: usize, op: Op, o: &mut Operands<'_>) -> Result<Callee, EmitError> {
+        if matches!(op, Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect) {
+            return Ok(Callee::Indirect(o.value()));
+        }
+        let reference = o.reference();
+        if self.in_record() {
+            return Ok(Callee::Import(self.func_place(inst, op, reference)?));
+        }
+        let (literal, via) = self.literal(inst, op, reference)?;
+        Ok(Callee::Literal(literal, via))
+    }
+
+    fn load_callee(&mut self, op: Op, callee: Callee, area: u32) {
+        match callee {
+            Callee::Indirect(pointer) => self.ld_sp(X16, self.cell_of(pointer.index()) + area),
+            // A tail call branches after the epilogue. Only a contiguous `blr` completes
+            // an import call site, so the tail form must use a load site.
+            Callee::Import(place) if op == Op::TailCall => self.import_load(X16, RelocTo::Func(place)),
+            Callee::Import(place) => self.import_callee(RelocTo::Func(place)),
+            Callee::Literal(literal, via) => {
+                self.put_to(enc::ldr_lit(X16, 0), Field::Imm19, Label::Literal(literal));
+                if via == Via::Slot {
+                    self.put(enc::ldr(Size::X, X16, X16, 0));
+                }
+            }
+        }
+    }
+
     /// A `call` or `call_indirect`: AAPCS64 with Apple's rule that the caller extends a
     /// sub-32-bit argument as its parameter's `ext` says (a cell's value is already
     /// zero-extended to 64 bits). An `sret` argument goes in x8; a `byval` one is copied into
     /// the frame first (a copy may itself call `memcpy`, so every copy is made before any
     /// argument register is loaded) and its copy's address passed.
-    fn call(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    fn call(&mut self, inst: usize, op: Op, result: Ty, next: Option<u32>) -> Result<(), EmitError> {
         let view = self.view;
         let mut o = view.operands(inst);
-        let (direct, indirect) = match op {
-            Op::Call | Op::Invoke => (Some(o.reference()), None),
-            _ => (None, Some(o.value())),
-        };
+        let callee = self.callee(inst, op, &mut o)?;
         let sig_id = o.sig();
         let blocks = self.invoke_blocks(op, &mut o);
         let args = o.values();
+        let Some(&sig_rec) = view.sigs.get(sig_id.index()) else {
+            return Err(unsupported(inst, op, "a call whose signature index is out of range"));
+        };
         let sig = view.sig(sig_id);
         let isa = self.isa;
-        check_sig(view, isa, view.sigs[sig_id.index()], sig.params, sig.rets).map_err(|why| unsupported(inst, op, why))?;
-        let variadic = view.sigs[sig_id.index()].bits & SigRec::VARIADIC != 0;
+        check_sig(view, isa, sig_rec, sig.params, sig.rets)
+            .and_then(|()| check_return_widths(sig.rets))
+            .map_err(|why| unsupported(inst, op, why))?;
+        let variadic = sig_rec.bits & SigRec::VARIADIC != 0;
         if args.len() < sig.params.len() || (!variadic && args.len() != sig.params.len()) {
             return Err(unsupported(inst, op, "arguments other than the signature's parameters"));
         }
-        // The record form calls through the callee's import word; the literal-word form through
-        // its literal.
-        let imported = match direct {
-            Some(reference) if self.in_record() => Some(self.func_place(inst, op, reference)?),
-            _ => None,
-        };
-        let callee = match direct {
-            Some(reference) if imported.is_none() => Some(self.literal(inst, op, reference)?),
-            _ => None,
-        };
         // The copies, each at its alignment in this call's stretch of the frame.
         let scratch = self.scratch;
         let mut copies = with alloc = scratch { scratch_vec(cap::Vec::<u32>::new()) };
         let mut area = 0u32;
         for (arg, param) in args.iter().zip(sig.params) {
-            if param.kind != ParamKind::Byval as u8 {
+            if ParamKind::from_byte(param.kind) != Some(ParamKind::Byval) {
                 continue;
             }
             let (size, align) = byval_of(view, param).map_err(|why| unsupported(inst, op, why))?;
-            area = area.next_multiple_of(1 << align);
-            with alloc = scratch { copies.push(area); }
-            self.byval_addr(X9, area);
+            let copy = byval_range(area, size, align)?;
+            with alloc = scratch { copies.0.push(copy.start); }
+            self.byval_addr(X9, copy.start);
             self.ld(X10, arg);
             self.copy(X9, X10, u64::from(size));
-            area = area.checked_add(size).ok_or(EmitError::TooLarge { what: "a call's `byval` copies" })?;
+            area = copy.end;
         }
         self.byval_most = self.byval_most.max(area);
         let mut regs = Regs::new(isa.os);
         let mut nsaa = stack::Nsaa::new(isa.os);
         let mut stacked = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
-        let mut copy = copies.iter();
+        let mut copy = copies.as_slice().iter();
         for (arg, param) in args.iter().zip(sig.params) {
-            if param.kind == ParamKind::Sret as u8 {
-                self.ld(X8, arg);
-                continue;
-            }
-            let Some(at) = regs.next(Ty(param.ty)) else {
-                // Past the registers: stored once the area is open (pass/stack.rs).
-                let slot = nsaa.place(Ty(param.ty)).ok_or(unsupported(inst, op, "a stacked argument that is not a scalar"))?;
-                let byval = match ParamKind::from_byte(param.kind) {
-                    Some(ParamKind::Byval) => {
-                        let Some(&at) = copy.next() else {
-                            return Err(unsupported(inst, op, "a `byval` argument without its copy"));
-                        };
-                        Some(at)
-                    }
-                    _ => None,
-                };
-                let sext = match param.ext == Ext::Sext as u8 && byval.is_none() {
-                    true => self.width_of(inst, op, arg)?,
-                    false => 0,
-                };
-                with alloc = scratch { stacked.push(stack::StackedArg { value: arg, slot, sext, byval }); }
-                continue;
-            };
-            match (ParamKind::from_byte(param.kind), at) {
-                (Some(ParamKind::Byval), Loc::X(gpr)) => {
+            let byval = match ParamKind::from_byte(param.kind) {
+                Some(ParamKind::Sret) => {
+                    self.ld(X8, arg);
+                    continue;
+                }
+                Some(ParamKind::Value) => None,
+                Some(ParamKind::Byval) => {
                     let Some(&at) = copy.next() else {
                         return Err(unsupported(inst, op, "a `byval` argument without its copy"));
                     };
-                    self.byval_addr(gpr, at);
+                    Some(at)
                 }
-                (_, Loc::X(gpr)) => {
+                None => return Err(unsupported(inst, op, "an unknown parameter kind")),
+            };
+            let Some(at) = regs.next(Ty(param.ty)) else {
+                // Past the registers: stored once the area is open (pass/stack.rs).
+                let slot = nsaa.place(Ty(param.ty)).ok_or(unsupported(inst, op, "a stacked argument that is not a scalar"))?;
+                let sext = match Ext::from_byte(param.ext) == Some(Ext::Sext) && byval.is_none() {
+                    true => self.width_of(inst, op, arg)?,
+                    false => 0,
+                };
+                with alloc = scratch { stacked.0.push(stack::StackedArg { value: arg, slot, sext, byval }); }
+                continue;
+            };
+            match (byval, at) {
+                (Some(off), Loc::X(gpr)) => self.byval_addr(gpr, off),
+                (Some(_), Loc::Pair(_) | Loc::V(_, _)) => {
+                    return Err(unsupported(inst, op, "a `byval` pointer outside a general register"));
+                }
+                (None, Loc::X(gpr)) => {
                     self.ld(gpr, arg);
-                    if param.ext == Ext::Sext as u8 {
+                    if Ext::from_byte(param.ext) == Some(Ext::Sext) {
                         let width = self.width_of(inst, op, arg)?;
                         self.widen_signed(gpr, width);
                     }
                 }
-                (_, Loc::Pair(gpr)) => self.ld2(gpr, gpr + 1, arg),
-                (_, Loc::V(v, w)) => self.v_out(v, arg, w),
+                (None, Loc::Pair(gpr)) => self.ld2(gpr, gpr + 1, arg),
+                (None, Loc::V(v, w)) => self.v_out(v, arg, w),
             }
         }
         // The `...` values (pass/variadic.rs): on Linux into the registers after the named
@@ -1880,24 +2201,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // has nothing between its words (pass/sites.rs, `import_callee`). While the area is
         // open every cell is `area` bytes higher above `sp`.
         let extra = match variadic {
-            true => &args.0[sig.params.len()..],
-            false => &[][..],
+            true => args.0.get(sig.params.len()..).ok_or(unsupported(inst, op, "missing named call arguments"))?,
+            false => &[],
         };
-        let area = self.place_varargs(inst, op, regs, blaze_lir::op::Values(extra), &stacked, nsaa.end())?;
-        match (callee, indirect) {
-            (Some((literal, via)), _) => {
-                self.put_to(enc::ldr_lit(X16, 0), Field::Imm19, Label::Literal(literal));
-                if via == Via::Slot {
-                    self.put(enc::ldr(Size::X, X16, X16, 0));
-                }
-            }
-            (None, Some(pointer)) => self.ld_sp(X16, self.cell_of(pointer.index()) + area),
-            (None, None) => match imported {
-                // A call site, which the `blr` below completes.
-                Some(place) => self.import_callee(RelocTo::Func(place)),
-                None => return Err(unsupported(inst, op, "a call that names no callee")),
-            },
-        }
+        let area = self.place_varargs(inst, op, regs, blaze_lir::op::Values(extra), stacked.as_slice(), nsaa.end())?;
+        self.load_callee(op, callee, area);
         self.call_row(self.here(), blocks);
         self.put(enc::blr(X16));
         self.close_varargs(area);
@@ -1909,7 +2217,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             let ty = Ty(ret.ty);
             match regs.next(ty).ok_or(unsupported(inst, op, "a return past the registers"))? {
                 Loc::X(reg) => {
-                    if sig.rets.len() > 1 && !self.is_pair(view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))) {
+                    if sig.rets.len() > 1 && !self.is_pair(result) {
                         return Err(unsupported(inst, op, "an integer return mixed with a non-integer return"));
                     }
                     let width = self.width(ty).ok_or(unsupported(inst, op, "a return wider than 64 bits"))?;
@@ -1922,16 +2230,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     off += 16;
                 }
                 Loc::V(v, w) => {
-                    if sig.rets.len() > 1
-                        && frame::float_compound_bytes(view, view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))).is_none()
-                    {
-                        return Err(unsupported(inst, op, "a float return mixed with a non-float return"));
+                    if sig.rets.len() > 1 && frame::float_compound_bytes(view, result).is_none() {
+                        return Err(unsupported(inst, op, "a float return outside a homogeneous float aggregate"));
                     }
                     self.v_in_at(v, self.cell_of(inst) + off, w);
                     off += 8 * w.words();
                 }
-                _ => return Err(unsupported(inst, op, "an `i128` return beside another return")),
+                Loc::Pair(_) => return Err(unsupported(inst, op, "an `i128` return beside another return")),
             }
+        }
+        if let Some((normal, _)) = blocks {
+            self.invoke_normal(normal, next);
         }
         Ok(())
     }
@@ -1939,21 +2248,21 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// A `tail_call` or `tail_call_indirect`: loads all register arguments and the callee address
     /// into `x16` from the current frame, tears down the frame (`add sp, fp, #0; ldp fp, lr,
     /// [sp], #16`), and branches directly to `x16` (`br x16`) in O(1) stack space.
+    /// Rejects `byval` because the outgoing copy would need to survive frame teardown.
     fn tail_call(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
         let view = self.view;
         let mut o = view.operands(inst);
-        let (direct, indirect) = match op {
-            Op::TailCall => (Some(o.reference()), None),
-            _ => (None, Some(o.value())),
-        };
+        let callee = self.callee(inst, op, &mut o)?;
         let sig_id = o.sig();
         let args = o.values();
-        let sig = view.sig(sig_id);
         let isa = self.isa;
         let Some(&sig_rec) = view.sigs.get(sig_id.index()) else {
             return Err(unsupported(inst, op, "a tail call whose signature index is out of range"));
         };
-        check_sig(view, isa, sig_rec, sig.params, sig.rets).map_err(|why| unsupported(inst, op, why))?;
+        let sig = view.sig(sig_id);
+        check_sig(view, isa, sig_rec, sig.params, sig.rets)
+            .and_then(|()| check_return_widths(sig.rets))
+            .map_err(|why| unsupported(inst, op, why))?;
         let variadic = sig_rec.bits & SigRec::VARIADIC != 0;
         if variadic {
             return Err(unsupported(inst, op, "a variadic tail call"));
@@ -1966,14 +2275,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
         {
             return Err(unsupported(inst, op, "a tail call whose return signature differs from the caller"));
         }
-        let imported = match direct {
-            Some(reference) if self.in_record() => Some(self.func_place(inst, op, reference)?),
-            _ => None,
-        };
-        let callee = match direct {
-            Some(reference) if imported.is_none() => Some(self.literal(inst, op, reference)?),
-            _ => None,
-        };
         let mut regs = Regs::new(isa.os);
         let mut nsaa = stack::Nsaa::new(isa.os);
         let mut sret_arg: Option<Value> = None;
@@ -1981,25 +2282,29 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut reg_args = with alloc = scratch { scratch_vec(cap::Vec::<(Value, Loc, u32)>::with_capacity(args.len())) };
         let mut stacked_args = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
         for (arg, param) in args.iter().zip(sig.params) {
-            if ParamKind::from_byte(param.kind) == Some(ParamKind::Sret) {
-                sret_arg = Some(arg);
-                continue;
+            match ParamKind::from_byte(param.kind) {
+                Some(ParamKind::Sret) => {
+                    sret_arg = Some(arg);
+                    continue;
+                }
+                // A caller-owned copy dies when we pop this frame. Forwarding the
+                // source pointer instead would let the callee mutate the original.
+                Some(ParamKind::Byval) => return Err(unsupported(inst, op, "byval tail call argument")),
+                Some(ParamKind::Value) => {}
+                None => return Err(unsupported(inst, op, "an unknown parameter kind")),
             }
-            // Note: on AArch64 AAPCS64, a `ParamKind::Byval` tail-call argument already points
-            // to a surviving grandcaller-owned buffer populated by the builder, so it passes
-            // through the next `x` register (or stacked pointer slot) identically to `Ty::PTR`.
             let sext = if Ext::from_byte(param.ext) == Some(Ext::Sext) {
                 self.width_of(inst, op, arg)?
             } else {
                 0
             };
             match regs.next(Ty(param.ty)) {
-                Some(at) => with alloc = scratch { reg_args.push((arg, at, sext)); },
+                Some(at) => with alloc = scratch { reg_args.0.push((arg, at, sext)); },
                 None => {
                     let Some(slot) = nsaa.place(Ty(param.ty)) else {
                         return Err(unsupported(inst, op, "a stacked tail-call argument"));
                     };
-                    with alloc = scratch { stacked_args.push(stack::StackedArg { value: arg, slot, sext, byval: None }); }
+                    with alloc = scratch { stacked_args.0.push(stack::StackedArg { value: arg, slot, sext, byval: None }); }
                 }
             }
         }
@@ -2010,12 +2315,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // (`[fp + 16 + slot.at]`) BEFORE loading register arguments (`x0..x8`/`v0..v7`) or `x16`,
         // because every caller parameter was copied to its own cell in the prologue (`sp < fp`)
         // and `x9`/`FAR` are free here.
-        for sarg in stacked_args.iter() {
+        for sarg in stacked_args.as_slice().iter() {
             let from_u32 = 16u32
                 .checked_add(sarg.slot.at)
                 .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
-            let from = i32::try_from(from_u32)
-                .map_err(|_| EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
+            let Ok(from) = i32::try_from(from_u32) else {
+                return Err(EmitError::TooLarge { what: "a stacked tail-call argument's offset exceeds i32" });
+            };
             let cell = self.cell_of(sarg.value.index());
             if sarg.slot.bytes == 16 {
                 let from_hi = from
@@ -2042,7 +2348,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         if let Some(arg) = sret_arg {
             self.ld(X8, arg);
         }
-        for &(arg, at, sext) in reg_args.iter() {
+        for &(arg, at, sext) in reg_args.as_slice().iter() {
             match at {
                 Loc::X(gpr) => {
                     self.ld(gpr, arg);
@@ -2054,20 +2360,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 Loc::V(v, w) => self.v_out(v, arg, w),
             }
         }
-        match (callee, indirect) {
-            (Some((literal, via)), _) => {
-                self.put_to(enc::ldr_lit(X16, 0), Field::Imm19, Label::Literal(literal));
-                if via == Via::Slot {
-                    self.put(enc::ldr(Size::X, X16, X16, 0));
-                }
-            }
-            (None, Some(pointer)) => self.ld(X16, pointer),
-            (None, None) => match imported {
-                // Load site (`call: false`): `br x16` follows the epilogue, not `blr x16`.
-                Some(place) => self.import_load(X16, RelocTo::Func(place)),
-                None => return Err(unsupported(inst, op, "a tail call that names no callee")),
-            },
-        }
+        self.load_callee(op, callee, 0);
         self.put(enc::add_imm(SP, FP, 0, false));
         self.put(enc::ldp_post(FP, LR, SP, 16));
         self.put(enc::br(X16));
@@ -2082,56 +2375,69 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.put(enc::add_imm(rd, rd, 0, false));
     }
 
+    /// Bound the whole region before forming any of its 32-bit offsets.
+    fn code_end(&self, extra: usize) -> Result<usize, EmitError> {
+        self.out.bytes.len().checked_add(extra)
+            .filter(|&end| end <= idx(u32::MAX) / 2)
+            .ok_or(EmitError::TooLarge { what: "the code (2 GiB)" })
+    }
+
     /// Writes the frame's size (and its stack-probe tail, right after the last instruction:
     /// pass/probe.rs), then places the literal words and the data after the code and patches
     /// every field.
     fn finish(&mut self, frame_at: Option<u32>, most_align: u64) -> Result<(), EmitError> {
+        self.code_end(0)?;
         if let Some(frame_at) = frame_at {
             // First: the tail is instructions, so it precedes every literal word and data row
             // (the record form counts `insts` from here on).
             self.place_frame(frame_at, most_align)?;
-            let frame = self.frame_bytes(most_align)?;
-            self.patch_restores(frame);
         }
         // The last island, after the last instruction and the tail: the short fields to the
         // literal words and the data after the code, when those may lie past their reach.
         self.reach_end()?;
+        if let Some(error) = self.deferred.get() {
+            return Err(error);
+        }
         if self.in_record() {
             // The record form places no literal word (pass/sites.rs).
             return self.finish_record();
         }
         self.pad_to(8);
+        let pool_bytes = self.out.fixups.len().checked_add(self.words.len())
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(EmitError::TooLarge { what: "the literal pool" })?;
+        let pool_end = self.code_end(pool_bytes)?;
         let literals_at = self.here();
-        for at in 0..self.fixups.len() {
-            self.fixups[at].at = self.here();
-            self.code.extend_from_slice(&[0; 8]);
+        for (offset, fixup) in (literals_at..).step_by(8).zip(self.out.fixups.iter_mut()) {
+            fixup.at = offset;
+            self.out.bytes.extend_from_slice(&[0; 8]);
         }
         // The literal words' copies the islands placed, after the pool's (whose index is a
         // literal's `Label::Literal`).
         for &fixup in self.far.fixups.iter() {
-            self.fixups.push(fixup);
+            self.out.fixups.push(fixup);
         }
         let words_at = self.here();
-        for (i, &to) in self.words.iter().enumerate() {
-            self.relocs.push(Reloc { at: words_at + 8 * i as u32, to, addend: 0 });
+        for (at, &to) in (words_at..).step_by(8).zip(self.words.iter()) {
+            self.out.relocs.push(Reloc { at, to, addend: 0 });
         }
-        self.code.resize(self.code.len() + 8 * self.words.len(), 0);
+        self.out.bytes.resize(pool_end, 0);
         // Data rows, then the rows their relocations reach (the list grows as it is walked).
         let scratch = self.scratch;
         let mut data_at = with alloc = scratch { scratch_vec(cap::Vec::with_capacity(self.placed.len())) };
         // (word, index of the data row it reaches, addend), resolved once every row is placed.
         let mut inner = with alloc = scratch { scratch_vec(cap::Vec::<(u32, u32, i64)>::new()) };
         let mut at = 0;
-        while at < self.placed.len() {
-            let row = self.placed[at];
-            let rec = self.view.datas[row as usize];
+        while let Some(&row) = self.placed.get(at) {
+            let rec = self.view.datas.get(idx(row)).ok_or(EmitError::Data { row, why: "an unknown placed row" })?;
             if rec.align > MOST_DATA_ALIGN {
                 return Err(EmitError::Data { row, why: DATA_ALIGN_PAST });
             }
             self.pad_to(8usize.max(1 << rec.align));
+            self.code_end(idx(rec.bytes_len))?;
             let start = self.here();
-            with alloc = scratch { data_at.push(start); }
-            self.code.extend_from_slice(self.view.data_bytes_of(DataId(row)));
+            with alloc = scratch { data_at.0.push(start); }
+            self.out.bytes.extend_from_slice(self.view.data_bytes_of(DataId(row)));
             for p in self.view.data_positions_of(DataId(row)) {
                 if u64::from(p.offset) + 4 > u64::from(rec.bytes_len) {
                     return Err(EmitError::Data { row, why: "a source position past its row's end" });
@@ -2141,8 +2447,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 };
                 let at = start + p.offset;
                 // Placement writes the field: the code's bytes there are zero whatever the row held.
-                self.code[at as usize..at as usize + 4].fill(0);
-                self.positions.push(PositionFix { at, item: p.item_key(), site: p.site, field });
+                self.set(at, 0)?;
+                self.out.positions.push(PositionFix { at, item: p.item_key(), site: p.site, field });
             }
             for r in self.view.data_relocs_of(DataId(row)) {
                 if u64::from(r.offset) + 8 > u64::from(rec.bytes_len) {
@@ -2154,11 +2460,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Some(RefKind::Static) => RelocTo::Static(target.place),
                     Some(RefKind::Vtable) => RelocTo::Vtable(target.place),
                     Some(RefKind::Data) => {
-                        let index = self.place_data(target.place);
-                        with alloc = scratch { inner.push((word, index, r.addend)); }
+                        let index = self.place_data(target.place)?;
+                        with alloc = scratch { inner.0.push((word, index, r.addend)); }
                         continue;
                     }
-                    Some(RefKind::Func) => match self.via.get(target.place as usize) {
+                    Some(RefKind::Func) => match self.via.get(idx(target.place)) {
                         Some(Via::Address) => RelocTo::Func(target.place),
                         // A function pointer to program code is its slot stub's address.
                         Some(Via::Slot) => RelocTo::SlotStub(target.place),
@@ -2168,14 +2474,16 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         return Err(EmitError::Data { row, why: "the address of a thread-local in data (it differs per thread)" });
                     }
                 };
-                self.relocs.push(Reloc { at: word, to, addend: r.addend });
+                self.out.relocs.push(Reloc { at: word, to, addend: r.addend });
             }
             at += 1;
         }
-        for &(word, index, addend) in inner.iter() {
-            self.relocs.push(Reloc { at: word, to: RelocTo::Code(data_at[index as usize]), addend });
+        for &(word, index, addend) in inner.as_slice().iter() {
+            let &offset = data_at.as_slice().get(idx(index))
+                .ok_or(EmitError::TooLarge { what: "an unknown data relocation target" })?;
+            self.out.relocs.push(Reloc { at: word, to: RelocTo::Code(offset), addend });
         }
-        self.settle(literals_at, words_at, &data_at)
+        self.settle(literals_at, words_at, data_at.as_slice())
     }
 
     /// Patches every field once everything after the instructions is placed: the literal words
@@ -2184,52 +2492,39 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `place_frame`, first in `finish`.
     fn settle(&mut self, literals_at: u32, words_at: u32, data_at: &[u32]) -> Result<(), EmitError> {
         let too_far = EmitError::TooLarge { what: "a branch or PC-relative reference past its reach" };
-        if self.code.len() > u32::MAX as usize / 2 {
-            return Err(EmitError::TooLarge { what: "the code (2 GiB)" });
-        }
+        self.code_end(0)?;
         let scratch = self.scratch;
         let patches = with alloc = scratch {
             scratch_vec(blaze_own::replace_linear(&mut self.patches, cap::Vec::new()))
         };
-        for patch in patches.iter() {
+        for patch in patches.as_slice().iter() {
             let to = match patch.to {
-                Label::Block(block) => self.block_at[block as usize],
+                Label::Block(block) => *self.block_at.get(idx(block)).filter(|&&at| at != NONE).ok_or(too_far)?,
                 Label::Literal(index) => literals_at + 8 * index,
-                Label::Data(index) => data_at[index as usize],
+                Label::Data(index) => *data_at.get(idx(index)).ok_or(too_far)?,
                 Label::Word(index) => words_at + 8 * index,
                 Label::At(at) => at,
             };
             if patch.field == Field::Far32 {
                 // The far own-data form: its two offset words after the `adr` (pass/reach.rs).
                 let (lo, hi) = enc::far32_words(i64::from(to) - i64::from(patch.at)).ok_or(too_far)?;
-                self.set(patch.at + 4, lo);
-                self.set(patch.at + 8, hi);
+                self.set(patch.at + 4, lo)?;
+                self.set(patch.at + 8, hi)?;
                 continue;
             }
             let word = patch
                 .field
-                .patch(self.word_at(patch.at), i64::from(to) - i64::from(patch.at))
+                .patch(self.word_at(patch.at)?, i64::from(to) - i64::from(patch.at))
                 .ok_or(too_far)?;
-            let at = patch.at as usize;
-            self.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        // The `byval` copies' stretch, after the staging words; under 16 MiB with the copies
-        // (`frame_bytes` refused it otherwise, in `place_frame`, before this).
-        let byval_at = self.byval_at();
-        let fixes = with alloc = scratch {
-            scratch_vec(blaze_own::replace_linear(&mut self.byval_fixes, cap::Vec::new()))
-        };
-        for &(at, rd, off) in fixes.iter() {
-            let to = byval_at as u32 + off;
-            self.set(at, enc::add_imm(rd, SP, to >> 12, true));
-            self.set(at + 4, enc::add_imm(rd, rd, to & 0xfff, false));
+            self.set(patch.at, word)?;
         }
         Ok(())
     }
 
     fn pad_to(&mut self, align: usize) {
-        let len = self.code.len().next_multiple_of(align);
-        self.code.resize(len, 0);
+        let len = self.out.bytes.len();
+        let padding = len.wrapping_neg() & (align - 1);
+        self.out.bytes.resize(len + padding, 0);
     }
 }
 
@@ -2237,5 +2532,265 @@ const fn mask(width: u32) -> u64 {
     match width {
         64.. => u64::MAX,
         width => (1 << width) - 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::{must_ok, must_ok_msg};
+
+    fn assert_zeroed_before_load(view: super::View<'_>, inst: usize, reg: super::Reg, bytes: &[u8]) {
+        use super::{SP, Size, ZR, enc, frame};
+
+        let cells = must_ok(frame::layout_cells(view, blaze_own::testing::heap().alloc()));
+        let slot = cells.cell_at.as_slice()[inst] / 8;
+        let mut words = bytes.chunks_exact(4);
+        assert!(words.any(|word| word == enc::str(Size::X, ZR, SP, slot).to_le_bytes()));
+        assert!(words.any(|word| word == enc::ldr(Size::X, reg, SP, slot).to_le_bytes()));
+    }
+
+    #[test]
+    fn uninit_byte_is_zero_padded_before_zext() {
+        use super::{Flags, Op, Ty, X9};
+
+        let func = crate::tests::one(&[], Ty::I64, |b, _| {
+            let raw = b.uninit(Ty::I8);
+            b.convert(Op::Zext, Flags::NONE, Ty::I64, raw)
+        });
+        let code = must_ok(crate::tests::emitted(func.view(), &[]));
+        assert_zeroed_before_load(func.view(), 0, X9, &code.bytes);
+    }
+
+    #[test]
+    fn half_freeze_clears_padding_before_bitcast_and_zext() {
+        use super::{Flags, Op, Ty, X9, enc};
+
+        let func = crate::tests::one(&[], Ty::I64, |b, _| {
+            let raw = b.uninit(Ty::F16);
+            let frozen = b.unary(Op::Freeze, Flags::NONE, raw);
+            let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I16, frozen);
+            b.convert(Op::Zext, Flags::NONE, Ty::I64, bits)
+        });
+        let code = must_ok(crate::tests::emitted(func.view(), &[]));
+        assert_zeroed_before_load(func.view(), 0, X9, &code.bytes);
+        assert!(code.bytes.chunks_exact(4).any(|word| word == enc::zext(X9, X9, 16).to_le_bytes()));
+    }
+
+    #[test]
+    fn inline_memset_replicates_a_zero_padded_uninit_byte() {
+        use super::{Flags, Op, Ty, X10, X11, enc};
+        use blaze_lir::builder::MemAttrs;
+
+        let func = crate::tests::one(&[Ty::PTR], Ty::PTR, |b, args| {
+            let byte = b.uninit(Ty::I8);
+            let len = b.iconst(Ty::I64, 2);
+            b.bulk(Op::Memset, Flags::NONE, args[0], byte, len, MemAttrs::default());
+            args[0]
+        });
+        let code = must_ok(crate::tests::emitted(func.view(), &[]));
+        assert_zeroed_before_load(func.view(), 1, X10, &code.bytes);
+        assert!(code.bytes.chunks_exact(4).any(|word| word == enc::mul(enc::X13, X10, X11).to_le_bytes()));
+    }
+
+    #[test]
+    fn freeze_clears_padding_before_zero_extension() {
+        use super::{Flags, Op, Ty, X9, enc};
+
+        let func = crate::tests::one(&[], Ty::I64, |b, _| {
+            let raw = b.uninit(Ty::I8);
+            let frozen = b.unary(Op::Freeze, Flags::NONE, raw);
+            b.convert(Op::Zext, Flags::NONE, Ty::I64, frozen)
+        });
+        let code = must_ok(crate::tests::emitted(func.view(), &[]));
+        assert!(code.bytes.chunks_exact(4).any(|word| word == enc::zext(X9, X9, 8).to_le_bytes()));
+    }
+
+    #[test]
+    fn byval_refuses_overflow_in_padding_and_payload() {
+        use super::{EmitError, byval_range};
+
+        assert_eq!(byval_range(1, 3, 4), Ok(16..19));
+        assert!(matches!(byval_range(u32::MAX - 7, 1, 4), Err(EmitError::TooLarge { .. })));
+        assert!(matches!(byval_range(u32::MAX - 15, 16, 4), Err(EmitError::TooLarge { .. })));
+    }
+
+    #[test]
+    fn byval_frame_counts_cells_before_the_copy() {
+        use super::{Conv, EmitError, Flags, ParamKind, RefKind, Ty, Via};
+        use blaze_lir::builder::{Facts, Param, Variadic};
+
+        let func = crate::tests::one(&[Ty::PTR], Ty::I64, |b, args| {
+            let size = must_ok(u32::try_from(super::FRAME_LIMIT)) - 16;
+            let copy = Param {
+                kind: ParamKind::Byval,
+                facts: Facts { deref: 0, size, range: None, align: 4, bits: 0 },
+                ..Param::of(Ty::PTR)
+            };
+            let sig = b.sig(Conv::C, Variadic::No, &[copy], &[Param::of(Ty::I64)]);
+            let callee = b.reference(RefKind::Func, 0);
+            b.call(Flags::NONE, callee, sig, args)
+        });
+        assert!(matches!(
+            crate::tests::emitted(func.view(), &[Via::Address]),
+            Err(EmitError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn literal_and_relocation_pools_preserve_first_use_across_alias_rows() {
+        use super::{Flags, Op, RefKind, RelocTo, Ty, Via};
+
+        let mut func = crate::tests::one(&[], Ty::I64, |b, _| {
+            let mut bits = b.iconst(Ty::I64, 0);
+            for place in [1, 0, 2, 0] {
+                let f = b.reference(RefKind::Func, place);
+                let s = b.reference(RefKind::Static, place);
+                let v = b.reference(RefKind::Vtable, place);
+                for ptr in [b.func_addr(f), b.data_addr(s), b.data_addr(v)] {
+                    let addr = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, ptr);
+                    bits = b.binary(Op::Xor, Flags::NONE, bits, addr);
+                }
+            }
+            bits
+        });
+        // The builder interns identical references. A verified view can also have
+        // distinct reference rows for the same place.
+        for row in func.refs.iter_mut() {
+            if row.place == 2 {
+                row.place = 1;
+            }
+        }
+        let code = must_ok(crate::tests::emitted(func.view(), &[Via::Address; 2]));
+        assert!(code.fixups.iter().map(|f| f.place).eq([1, 0]));
+        assert!(code.relocs.iter().map(|r| r.to).eq([
+            RelocTo::Static(1), RelocTo::Vtable(1), RelocTo::Static(0), RelocTo::Vtable(0),
+        ]));
+    }
+
+    #[test]
+    fn back_edge_reads_both_sources_before_overwriting_either() {
+        use super::{Block, Flags, IntCond, Ty, enc::{self, SP, Size, X9}, frame};
+        use blaze_lir::func::BlockKind;
+
+        let func = crate::tests::one(&[Ty::I64, Ty::I64], Ty::I64, |b, args| {
+            let head = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            b.jump((head, args));
+            b.begin(head);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let swap = b.icmp(IntCond::Ult, x, y);
+            b.br(Flags::NONE, swap, (head, &[y, x]), (exit, &[]));
+            b.begin(exit);
+            x
+        });
+        let view = func.view();
+        let cells = must_ok(frame::layout_cells(view, blaze_own::testing::heap().alloc()));
+        let first = view.params(Block(1)).start;
+        let x = cells.cell_at.as_slice()[first] / 8;
+        let y = cells.cell_at.as_slice()[first + 1] / 8;
+        let tmp = must_ok(u32::try_from(cells.end / 8));
+        let load = |i| enc::ldr(Size::X, X9, SP, i);
+        let store = |i| enc::str(Size::X, X9, SP, i);
+        let moves = [
+            load(y), store(tmp), load(x), store(tmp + 1),
+            load(tmp), store(x), load(tmp + 1), store(y),
+        ];
+        let code = must_ok(crate::tests::emitted(view, &[]));
+        assert!(code.bytes.windows(4 * moves.len()).step_by(4).any(|window| {
+            window.chunks_exact(4).zip(moves).all(|(bytes, word)| bytes == word.to_le_bytes())
+        }));
+    }
+
+    #[test]
+    fn x7_padding_keeps_both_pair_words_and_tail_on_the_stack() {
+        use super::{Conv, Flags, Loc, RefKind, Regs, Ty, Via, stack};
+        use blaze_lir::builder::{Param, Variadic};
+        use crate::{Isa, Os, enc::{self, FP, SP, Size, X9}, tests};
+
+        // Forward the lowered C signature so one body exercises entry and call placement.
+        // a0..a6, the explicit x7 pad, Pair.a, Pair.b, tail.
+        let params = [Ty::I64; 11];
+        let func = tests::one(&params, Ty::I64, |b, args| {
+            let sig = b.sig(Conv::C, Variadic::No, &params.map(Param::of), &[Param::of(Ty::I64)]);
+            let callee = b.reference(RefKind::Func, 0);
+            b.call(Flags::NONE, callee, sig, args)
+        });
+        for os in [Os::Linux, Os::MacOs] {
+            let mut regs = Regs::new(os);
+            let mut nsaa = stack::Nsaa::new(os);
+            for x in 0..7 {
+                assert_eq!(regs.next(params[x]), Some(Loc::X(must_ok(u32::try_from(x)))));
+            }
+            assert_eq!(regs.next(params[7]), Some(Loc::X(7)));
+
+            let via = &[Via::Address];
+            let code = must_ok_msg(if os == tests::HOST_OS {
+                tests::emitted(func.view(), via)
+            } else {
+                tests::emitted_for(func.view(), via, Isa { os, ..tests::ISA })
+            }, "emit the padded pair forwarder");
+            let words = code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+            let mut incoming = words.clone();
+            let mut outgoing = words;
+            // Three slots round up to 32 bytes. Ignore stores to local cells before the call area opens.
+            assert!(outgoing.any(|w| w == enc::sub_imm(SP, SP, 32, false)));
+            for (ty, at) in params[8..].iter().zip([0, 8, 16]) {
+                assert_eq!(regs.next(*ty), None);
+                assert_eq!(nsaa.place(*ty), Some(stack::Stacked { at, bytes: 8 }));
+                assert!(incoming.any(|w| w == enc::ldur(Size::X, X9, FP, 16 + at.cast_signed())));
+                assert!(outgoing.any(|w| w == enc::str(Size::X, X9, SP, at / 8)));
+            }
+            assert_eq!(nsaa.end(), 24);
+        }
+    }
+
+    #[test]
+    fn mixed_float_definition_is_refused_at_return() {
+        assert_refused_return(super::Ty::F32, super::Ty::F64);
+    }
+
+    #[test]
+    fn mixed_integer_float_definition_is_refused_at_return() {
+        for ty in [super::Ty::I64, super::Ty::I128, super::Ty::PTR] {
+            assert_refused_return(ty, super::Ty::F64);
+            assert_refused_return(super::Ty::F64, ty);
+        }
+    }
+
+    fn assert_refused_return(first: super::Ty, second: super::Ty) {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = blaze_lir::Builder::<blaze_own::Alloc<'static>, blaze_lir::Full>::new_in(64, alloc);
+        let params = [first, second].map(blaze_lir::builder::Param::of);
+        let sig = b.sig(super::Conv::C, blaze_lir::builder::Variadic::No, &params, &params);
+        b.set_signature(sig);
+        let entry = b.create_block(blaze_lir::func::BlockKind::Normal);
+        b.begin(entry);
+        let a = b.param(first);
+        let other = b.param(second);
+        b.ret(&[a, other]);
+        let func = must_ok_msg(b.finish_checked(), "mixed LIR returns");
+        assert!(matches!(
+            crate::tests::emitted(func.view(), &[]),
+            Err(super::EmitError::Unsupported { inst: 2, op: super::Op::Return, .. })
+        ));
+    }
+
+    #[test]
+    fn mixed_float_call_is_refused_before_quad_store() {
+        let func = crate::tests::one(&[], super::Ty::F128, |b, _| {
+            let rets = [
+                blaze_lir::builder::Param::of(super::Ty::F64),
+                blaze_lir::builder::Param::of(super::Ty::F128),
+            ];
+            let sig = b.sig(super::Conv::C, blaze_lir::builder::Variadic::No, &[], &rets);
+            let callee = b.reference(super::RefKind::Func, 0);
+            let pair = b.call(super::Flags::NONE, callee, sig, &[]);
+            b.project(pair, 1)
+        });
+        assert!(matches!(
+            crate::tests::emitted(func.view(), &[super::Via::Address]),
+            Err(super::EmitError::Unsupported { op: super::Op::Call, .. })
+        ));
     }
 }

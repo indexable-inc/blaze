@@ -25,21 +25,20 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, copy_remapped_with_fixups,
-        dead, each, filled, for_each_use, push_emit_val,
-        push_inst_at,
+        dead, each, for_each_operand_use, for_each_use, push_emit_val,
+        push_inst_at, push_unary_emit,
     },
     propagate,
     at, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
+    func::{ParamFactsRec, SigId},
     verify,
 };
 
@@ -90,23 +89,10 @@ fn flip_br_flags(flags: Flags) -> Flags {
 /// Extracts unsigned scalar integer constant value (masked to width) when `inst` is a flagless
 /// `Op::Iconst` or `Op::IconstWide`.
 fn const_int(view: &View<'_>, inst: usize) -> Option<u128> {
-    if inst >= view.len() || at(view.flags, inst) != 0 {
+    if *view.flags.get(inst)? != 0 {
         return None;
     }
-    let ty = Ty(at(view.tys, inst));
-    if !ty.is_scalar() || !ty.is_int() {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    match view.op(inst) {
-        Op::Iconst => Some(iconst_value(at(view.data, inst), width)),
-        Op::IconstWide => {
-            let start = to_idx(at(view.data, inst));
-            let end = start.checked_add(to_idx(ty.const_words()))?;
-            Some(wide_value(view.extra.get(start..end)?, width))
-        }
-        _ => None,
-    }
+    super::decode::const_int(view, inst).map(|(value, _)| value)
 }
 
 /// Recognizes a 2-valued tag expression `tag_inst` driven by a `Ty::I1` boolean `cond`:
@@ -125,28 +111,26 @@ fn match_bool_tag(view: &View<'_>, tag_inst: u32) -> Option<(u32, u128, u128)> {
     if !ty.is_scalar() || !ty.is_int() {
         return None;
     }
-    match view.op(ti) {
-        Op::Zext => {
-            let src = at(view.data, ti);
-            if Ty(at(view.tys, to_idx(src))) == Ty::I1 {
-                Some((src, 1, 0))
-            } else {
-                None
-            }
+    if view.op(ti) == Op::Zext {
+        let src = at(view.data, ti);
+        if Ty(at(view.tys, to_idx(src))) == Ty::I1 {
+            Some((src, 1, 0))
+        } else {
+            None
         }
-        Op::Select => {
-            let start = to_idx(at(view.data, ti));
-            let cond = *view.extra.get(start)?;
-            let t_val = *view.extra.get(start.checked_add(1)?)?;
-            let f_val = *view.extra.get(start.checked_add(2)?)?;
-            if Ty(at(view.tys, to_idx(cond))) != Ty::I1 {
-                return None;
-            }
-            let kt = const_int(view, to_idx(t_val))?;
-            let kf = const_int(view, to_idx(f_val))?;
-            Some((cond, kt, kf))
+    } else if view.op(ti) == Op::Select {
+        let start = to_idx(at(view.data, ti));
+        let cond = *view.extra.get(start)?;
+        let t_val = *view.extra.get(start.checked_add(1)?)?;
+        let f_val = *view.extra.get(start.checked_add(2)?)?;
+        if Ty(at(view.tys, to_idx(cond))) != Ty::I1 {
+            return None;
         }
-        _ => None,
+        let kt = const_int(view, to_idx(t_val))?;
+        let kf = const_int(view, to_idx(f_val))?;
+        Some((cond, kt, kf))
+    } else {
+        None
     }
 }
 
@@ -156,30 +140,28 @@ fn match_bool_not(view: &View<'_>, val: u32) -> Option<u32> {
     if vi >= view.len() || Ty(at(view.tys, vi)) != Ty::I1 {
         return None;
     }
-    match view.op(vi) {
-        Op::Not => {
-            let inner = at(view.data, vi);
-            (Ty(at(view.tys, to_idx(inner))) == Ty::I1).then_some(inner)
+    if view.op(vi) == Op::Not {
+        let inner = at(view.data, vi);
+        (Ty(at(view.tys, to_idx(inner))) == Ty::I1).then_some(inner)
+    } else if view.op(vi) == Op::Xor {
+        let start = to_idx(at(view.data, vi));
+        let a = *view.extra.get(start)?;
+        let b = *view.extra.get(start.checked_add(1)?)?;
+        if const_int(view, to_idx(b)) == Some(1) && Ty(at(view.tys, to_idx(a))) == Ty::I1 {
+            Some(a)
+        } else if const_int(view, to_idx(a)) == Some(1) && Ty(at(view.tys, to_idx(b))) == Ty::I1
+        {
+            Some(b)
+        } else {
+            None
         }
-        Op::Xor => {
-            let start = to_idx(at(view.data, vi));
-            let a = *view.extra.get(start)?;
-            let b = *view.extra.get(start.checked_add(1)?)?;
-            if const_int(view, to_idx(b)) == Some(1) && Ty(at(view.tys, to_idx(a))) == Ty::I1 {
-                Some(a)
-            } else if const_int(view, to_idx(a)) == Some(1) && Ty(at(view.tys, to_idx(b))) == Ty::I1
-            {
-                Some(b)
-            } else {
-                None
-            }
-        }
-        _ => None,
+    } else {
+        None
     }
 }
 
-/// Strictly pure, deterministic, non-trapping operations safe to speculate across a pure
-/// filter/map branch diamond once promise flags are dropped to `Flags::NONE`.
+/// Pure, deterministic operations safe to speculate with defined strict operands and
+/// promise flags dropped to `Flags::NONE`.
 #[inline]
 const fn is_stream_pure_op(op: Op) -> bool {
     matches!(
@@ -305,104 +287,112 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let blocks = view.blocks();
-    let mut rewrites = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
-        move |v: blaze_own::cap::Vec<TagRewrite>| with alloc = wave_alloc { v.free() },
-    );
+    let mut rewrites = super::scratch_vec::<TagRewrite>(len, wave_alloc);
     for _ in 0..len {
         with alloc = wave_alloc { rewrites.push(TagRewrite::None) };
     }
 
     let mut tag_folds = 0u32;
     let mut br_flips = 0u32;
+    // A tag captures one decision. Substituting a source that can forward
+    // Uninit lets subsequent uses make independent choices. This scan has
+    // no predecessor table, so trust only entry facts for parameters.
+    let mut defined = None;
+    let mut stable = |v: u32| {
+        let i = to_idx(v);
+        let op = view.op(i);
+        strict_op(op) || op == Op::Freeze || at(
+            defined.get_or_insert_with(|| known_defined(&view, |_| false, wave_alloc)),
+            i,
+        )
+    };
 
     for inst in 0..len {
-        match view.op(inst) {
-            Op::Icmp => {
-                let start = to_idx(at(view.data, inst));
-                let Some(cond_word) = view.extra.get(start).copied() else {
-                    continue;
-                };
-                let Some(cc) = IntCond::from_word(cond_word) else {
-                    continue;
-                };
-                if !matches!(cc, IntCond::Eq | IntCond::Ne) {
-                    continue;
-                }
-                let (Some(&lhs), Some(&rhs)) =
-                    (view.extra.get(start + 1), view.extra.get(start + 2))
-                else {
-                    continue;
-                };
-                let matched = if let Some(k) = const_int(&view, to_idx(rhs)) {
-                    match_bool_tag(&view, lhs).map(|(c, kt, kf)| (c, kt, kf, k))
-                } else if let Some(k) = const_int(&view, to_idx(lhs)) {
-                    match_bool_tag(&view, rhs).map(|(c, kt, kf)| (c, kt, kf, k))
-                } else {
-                    None
-                };
-                let Some((cond, kt, kf, k)) = matched else {
-                    continue;
-                };
-                let (t_res, f_res) = match cc {
-                    IntCond::Eq => (kt == k, kf == k),
-                    IntCond::Ne => (kt != k, kf != k),
-                    _ => continue,
-                };
-                let rw = if t_res == f_res {
-                    TagRewrite::ConstBool(t_res)
-                } else if t_res && !f_res {
-                    TagRewrite::Alias(cond)
-                } else {
-                    TagRewrite::Invert(cond)
-                };
-                set_at(&mut rewrites, inst, rw);
-                tag_folds = tag_folds.saturating_add(1);
+        let op = view.op(inst);
+        if op == Op::Icmp {
+            let start = to_idx(at(view.data, inst));
+            let Some(cond_word) = view.extra.get(start).copied() else {
+                continue;
+            };
+            let Some(cc) = IntCond::from_word(cond_word) else {
+                continue;
+            };
+            if !matches!(cc, IntCond::Eq | IntCond::Ne) {
+                continue;
             }
-            Op::Switch => {
-                let start = to_idx(at(view.data, inst));
-                let Some(&scrut) = view.extra.get(start) else {
-                    continue;
-                };
-                let Some((cond, kt, kf)) = match_bool_tag(&view, scrut) else {
-                    continue;
-                };
-                let (
-                    Some((t_blk, t_args_start, t_argc)),
-                    Some((f_blk, f_args_start, f_argc)),
-                ) = (
-                    resolve_switch_target(&view, inst, kt),
-                    resolve_switch_target(&view, inst, kf),
-                )
-                else {
-                    continue;
-                };
-                set_at(
-                    &mut rewrites,
-                    inst,
-                    TagRewrite::SwitchToBr {
-                        cond,
-                        t_blk,
-                        t_args_start,
-                        t_argc,
-                        f_blk,
-                        f_args_start,
-                        f_argc,
-                    },
-                );
-                tag_folds = tag_folds.saturating_add(1);
+            let (Some(&lhs), Some(&rhs)) =
+                (view.extra.get(start + 1), view.extra.get(start + 2))
+            else {
+                continue;
+            };
+            let matched = if let Some(k) = const_int(&view, to_idx(rhs)) {
+                match_bool_tag(&view, lhs).map(|(c, kt, kf)| (c, kt, kf, k))
+            } else if let Some(k) = const_int(&view, to_idx(lhs)) {
+                match_bool_tag(&view, rhs).map(|(c, kt, kf)| (c, kt, kf, k))
+            } else {
+                None
+            };
+            let Some((cond, kt, kf, k)) = matched else {
+                continue;
+            };
+            if !stable(cond) {
+                continue;
             }
-            Op::Br => {
-                let start = to_idx(at(view.data, inst));
-                let Some(&cond) = view.extra.get(start) else {
-                    continue;
-                };
-                if let Some(inner) = match_bool_not(&view, cond) {
-                    set_at(&mut rewrites, inst, TagRewrite::FlipBr { inner });
-                    br_flips = br_flips.saturating_add(1);
-                }
+            let equal = cc == IntCond::Eq;
+            let (t_res, f_res) = ((kt == k) == equal, (kf == k) == equal);
+            let rw = if t_res == f_res {
+                TagRewrite::ConstBool(t_res)
+            } else if t_res && !f_res {
+                TagRewrite::Alias(cond)
+            } else {
+                TagRewrite::Invert(cond)
+            };
+            set_at(&mut rewrites, inst, rw);
+            tag_folds = tag_folds.saturating_add(1);
+        } else if op == Op::Switch {
+            let start = to_idx(at(view.data, inst));
+            let Some(&scrut) = view.extra.get(start) else {
+                continue;
+            };
+            let Some((cond, kt, kf)) = match_bool_tag(&view, scrut) else {
+                continue;
+            };
+            if !stable(cond) {
+                continue;
             }
-            _ => {}
+            let (
+                Some((t_blk, t_args_start, t_argc)),
+                Some((f_blk, f_args_start, f_argc)),
+            ) = (
+                resolve_switch_target(&view, inst, kt),
+                resolve_switch_target(&view, inst, kf),
+            )
+            else {
+                continue;
+            };
+            set_at(
+                &mut rewrites,
+                inst,
+                TagRewrite::SwitchToBr {
+                    cond,
+                    t_blk,
+                    t_args_start,
+                    t_argc,
+                    f_blk,
+                    f_args_start,
+                    f_argc,
+                },
+            );
+            tag_folds = tag_folds.saturating_add(1);
+        } else if op == Op::Br {
+            let start = to_idx(at(view.data, inst));
+            let Some(&cond) = view.extra.get(start) else {
+                continue;
+            };
+            if let Some(inner) = match_bool_not(&view, cond).filter(|&v| stable(v)) {
+                set_at(&mut rewrites, inst, TagRewrite::FlipBr { inner });
+                br_flips = br_flips.saturating_add(1);
+            }
         }
     }
 
@@ -421,8 +411,8 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         func.block_starts.push(to_u32(func.ops.len()));
@@ -543,6 +533,105 @@ struct DiamondPlan {
     argc: usize,
 }
 
+/// These operations produce a defined result on every execution that reaches the
+/// next instruction. Some (such as division) cannot themselves be speculated.
+fn strict_op(op: Op) -> bool {
+    (is_stream_pure_op(op) && op != Op::Select)
+        || matches!(
+            op,
+            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::Fdiv | Op::Frem
+                | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+                | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
+                | Op::FptoUi | Op::FptoSi | Op::Fma | Op::Fmuladd | Op::Sqrt
+                | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
+                | Op::PtrAdd | Op::PtrAddr | Op::PtrWithAddr | Op::FromExposed | Op::Expose
+                | Op::DynAlloca
+        )
+}
+
+pub(crate) fn strict_operands(view: &View<'_>, inst: usize, mut visit: impl FnMut(u32)) {
+    let op = view.op(inst);
+    if op == Op::Select {
+        visit(at(view.extra, to_idx(at(view.data, inst))));
+    } else if matches!(op, Op::Store | Op::AtomicStore) {
+        // Storing Uninit is legal. Only the address needs to be defined.
+        visit(at(view.extra, to_idx(at(view.data, inst)) + 1));
+    } else if strict_op(op) || matches!(op, Op::Assume | Op::Load | Op::AtomicLoad) {
+        for_each_operand_use(view, inst, visit);
+    }
+}
+
+/// Greatest fixed point for values that can forward unspecified bits. Start
+/// optimistic about selects and block parameters, then propagate every unknown
+/// input to its users. A loop-carried value stays defined iff no unknown reaches
+/// it, even through a backedge. Each forwarding edge is visited at most once.
+pub(crate) fn known_defined<'a>(
+    view: &View<'_>,
+    has_pred: impl Fn(usize) -> bool,
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> crate::GuardedVec<'a, bool> {
+    let mut defined = super::scratch_filled(view.len(), true, wave_alloc);
+    let mut work = super::scratch_vec(0, wave_alloc);
+    let mut heads = super::scratch_filled(view.len(), None::<usize>, wave_alloc);
+    let mut links = super::scratch_vec(0, wave_alloc);
+    let mut forwards = |src: u32, dst: usize| {
+        let i = to_idx(src);
+        with alloc = wave_alloc { links.push((dst, at(&heads, i))) };
+        set_at(&mut heads, i, Some(links.len() - 1));
+    };
+    let entry = view.sig(SigId(view.head.sig)).params;
+    for b in 0..view.blocks() {
+        let block = Block(to_u32(b));
+        // Only non-landing block arguments have explicit incoming values.
+        let normal_params = has_pred(b) && !view.block_kind(block).is_landing();
+        for inst in view.block(block) {
+            let op = view.op(inst);
+            // Entry parameters start at instruction zero and may carry Uninit from a caller.
+            let defined_param = op == Op::Param && if b == 0 {
+                view.facts(&at(entry, inst)).is_some_and(|f| f.bits & ParamFactsRec::NOUNDEF != 0)
+            } else {
+                normal_params
+            };
+            if op == Op::Select {
+                let start = to_idx(at(view.data, inst));
+                forwards(at(view.extra, start + 1), inst);
+                forwards(at(view.extra, start + 2), inst);
+            } else if !(strict_op(op)
+                || defined_param
+                || matches!(op, Op::Freeze | Op::Vconst | Op::SlotAddr | Op::FuncAddr
+                    | Op::DataAddr | Op::TlsAddr))
+            {
+                set_at(&mut defined, inst, false);
+                if !Ty(at(view.tys, inst)).is_none() {
+                    with alloc = wave_alloc { work.push(inst) };
+                }
+            }
+        }
+        each(view, view.terminator(block), |item| {
+            if let Item::Edge(edge) = item {
+                if let Some((start, count)) = edge.args {
+                    let first = view.block(Block(edge.block)).start;
+                    for k in 0..count {
+                        forwards(at(view.extra, start + k), first + k);
+                    }
+                }
+            }
+        });
+    }
+    while let Some(src) = work.pop() {
+        let mut next = at(&heads, src);
+        while let Some(i) = next {
+            let (dst, tail) = at(&links, i);
+            if at(&defined, dst) {
+                set_at(&mut defined, dst, false);
+                with alloc = wave_alloc { work.push(dst) };
+            }
+            next = tail;
+        }
+    }
+    defined
+}
+
 /// Checks that `arm_blk` is a pure, trap-free, parameterless single-predecessor block ending in
 /// `Op::Jump(target, args)` with zero values used outside `arm_blk`.
 fn check_pure_arm(
@@ -552,6 +641,8 @@ fn check_pure_arm(
     pred_count: &[u32],
     sole_pred: &[u32],
     used_outside_block: &[bool],
+    defined: &[bool],
+    observed: &mut [u32],
 ) -> Option<(u32, usize, usize, usize)> {
     let ai = to_idx(arm_blk);
     if ai == 0 || ai >= view.blocks() {
@@ -581,6 +672,24 @@ fn check_pure_arm(
     for inst in range.start..term {
         if !is_stream_pure_op(view.op(inst)) || at(used_outside_block, inst) {
             return None;
+        }
+        let known = |v: u32| at(defined, to_idx(v)) || at(observed, to_idx(v)) == expected_pred;
+        let mut safe = true;
+        strict_operands(view, inst, |v| safe &= known(v));
+        if !safe {
+            return None;
+        }
+        // Strict results are already marked globally. For a select, both arms
+        // must also be defined here before a later hoisted op can consume it.
+        if view.op(inst) == Op::Select {
+            let start = to_idx(at(view.data, inst));
+            if known(at(view.extra, start + 1)) && known(at(view.extra, start + 2)) {
+                set_at(observed, inst, expected_pred);
+            } else if Ty(at(view.tys, to_idx(at(view.extra, start)))).is_vector() {
+                // A vector mask reads the selected lanes, even if the result is
+                // discarded. A scalar condition merely forwards the whole value.
+                return None;
+            }
         }
     }
     let j_at = to_idx(at(view.data, term));
@@ -635,7 +744,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     }
 
     // Map each instruction to its owning block & compute exact predecessor counts across ALL blocks.
-    let mut inst_block = filled(len, 0u32, &alloc);
+    let mut inst_block = super::scratch_filled(len, 0u32, wave_alloc);
     for b in 0..blocks {
         let b32 = to_u32(b);
         for inst in view.block(Block(b32)) {
@@ -643,8 +752,8 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         }
     }
 
-    let mut pred_count = filled(blocks, 0u32, &alloc);
-    let mut sole_pred = filled(blocks, NONE, &alloc);
+    let mut pred_count = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut sole_pred = super::scratch_filled(blocks, NONE, wave_alloc);
     for b in 0..blocks {
         let b32 = to_u32(b);
         let term = view.terminator(Block(b32));
@@ -661,7 +770,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     }
 
     // Track which instructions have any use in a DIFFERENT block than their defining block.
-    let mut used_outside_block = filled(len, false, &alloc);
+    let mut used_outside_block = super::scratch_filled(len, false, wave_alloc);
     for inst in 0..len {
         let use_blk = at(&inst_block, inst);
         for_each_use(&view, inst, |v| {
@@ -671,6 +780,11 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
             }
         });
     }
+
+    // An earlier strict use proves a value defined only on paths through that
+    // block. Stamp facts with the branch block so they never leak to a sibling.
+    let defined = known_defined(&view, |b| at(&pred_count, b) != 0, wave_alloc);
+    let mut observed = super::scratch_filled(len, NONE, wave_alloc);
 
     // Find the first eligible pure filter/map diamond.
     let mut plan: Option<DiamondPlan> = None;
@@ -684,6 +798,9 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         let Some(&pred) = view.extra.get(br_at) else {
             continue;
         };
+        if view.op(to_idx(pred)) == Op::Uninit {
+            continue;
+        }
         let Some(&t_blk) = view.extra.get(br_at + 1) else {
             continue;
         };
@@ -692,7 +809,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         };
         let t_argc = to_idx(t_argc_u32);
         let t_args_start = br_at + 3;
-        let f_at = t_args_start + t_argc;
+        let Some(f_at) = t_args_start.checked_add(t_argc) else { continue };
         let Some(&f_blk) = view.extra.get(f_at) else {
             continue;
         };
@@ -701,78 +818,80 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         };
         let f_argc = to_idx(f_argc_u32);
         let f_args_start = f_at + 2;
+        let Some(f_end) = f_args_start.checked_add(f_argc) else { continue };
+        if f_end > view.extra.len() {
+            continue;
+        }
 
         if t_blk == f_blk || t_blk == b32 || f_blk == b32 {
             continue;
         }
 
-        // Candidate 1: `T` is a pure arm jumping straight to `F` (`Br(pred, T(), F(f_args))`).
-        let mut candidate: Option<DiamondPlan> = None;
-        if t_argc == 0
-            && let Some((j_blk, j_start, j_argc, _)) =
-                check_pure_arm(&view, t_blk, b32, &pred_count, &sole_pred, &used_outside_block)
-            && j_blk == f_blk
-            && j_argc == f_argc
+        for inst in view.block(Block(b32)).start..term {
+            strict_operands(&view, inst, |v| set_at(&mut observed, to_idx(v), b32));
+        }
+        set_at(&mut observed, to_idx(pred), b32);
+        let mut arm = |blk: u32, argc: usize| {
+            if argc != 0 {
+                return None;
+            }
+            check_pure_arm(
+                &view, blk, b32, &pred_count, &sole_pred, &used_outside_block,
+                &defined, &mut observed,
+            )
+        };
+        let then_arm = arm(t_blk, t_argc);
+        let else_arm = arm(f_blk, f_argc);
+        let cand = if let Some((_, start, argc, _)) =
+            then_arm.filter(|&(dst, _, count, _)| dst == f_blk && count == f_argc)
         {
-            candidate = Some(DiamondPlan {
+            DiamondPlan {
                 br_blk: b32,
                 pred,
                 hoist_then: t_blk,
                 hoist_else: NONE,
                 join_blk: f_blk,
-                t_args_start: j_start,
+                t_args_start: start,
                 f_args_start,
-                argc: j_argc,
-            });
-        }
-        // Candidate 2: `F` is a pure arm jumping straight to `T` (`Br(pred, T(t_args), F())`).
-        if candidate.is_none()
-            && f_argc == 0
-            && let Some((j_blk, j_start, j_argc, _)) =
-                check_pure_arm(&view, f_blk, b32, &pred_count, &sole_pred, &used_outside_block)
-            && j_blk == t_blk
-            && j_argc == t_argc
+                argc,
+            }
+        } else if let Some((_, start, argc, _)) =
+            else_arm.filter(|&(dst, _, count, _)| dst == t_blk && count == t_argc)
         {
-            candidate = Some(DiamondPlan {
+            DiamondPlan {
                 br_blk: b32,
                 pred,
                 hoist_then: NONE,
                 hoist_else: f_blk,
                 join_blk: t_blk,
                 t_args_start,
-                f_args_start: j_start,
-                argc: j_argc,
-            });
-        }
-        // Candidate 3: Two-sided pure diamond `T -> J` and `F -> J`.
-        if candidate.is_none()
-            && t_argc == 0
-            && f_argc == 0
-            && let Some((tj_blk, tj_start, tj_argc, t_cnt)) =
-                check_pure_arm(&view, t_blk, b32, &pred_count, &sole_pred, &used_outside_block)
-            && let Some((fj_blk, fj_start, fj_argc, f_cnt)) =
-                check_pure_arm(&view, f_blk, b32, &pred_count, &sole_pred, &used_outside_block)
-            && tj_blk == fj_blk
-            && tj_blk != b32
-            && tj_argc == fj_argc
-            && t_cnt.saturating_add(f_cnt) <= MAX_DIAMOND_INSTS
-        {
-            candidate = Some(DiamondPlan {
+                f_args_start: start,
+                argc,
+            }
+        } else {
+            let (Some((tj, ts, tc, tn)), Some((fj, fs, fc, fn_count))) = (then_arm, else_arm)
+            else {
+                continue;
+            };
+            if tj != fj || tj == b32 || tc != fc
+                || tn.saturating_add(fn_count) > MAX_DIAMOND_INSTS
+            {
+                continue;
+            }
+            DiamondPlan {
                 br_blk: b32,
                 pred,
                 hoist_then: t_blk,
                 hoist_else: f_blk,
-                join_blk: tj_blk,
-                t_args_start: tj_start,
-                f_args_start: fj_start,
-                argc: tj_argc,
-            });
-        }
-
-        let Some(cand) = candidate else {
-            continue;
+                join_blk: tj,
+                t_args_start: ts,
+                f_args_start: fs,
+                argc: tc,
+            }
         };
-        if view.block_kind(Block(cand.join_blk)) != BlockKind::Normal {
+        if view.block_kind(Block(cand.join_blk)) != BlockKind::Normal
+            || cand.argc != view.params(Block(cand.join_blk)).len()
+        {
             continue;
         }
         // Verify every differing argument has a scalar type (`Op::Select` requires scalar/vector,
@@ -814,14 +933,14 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     let copy_pure_stripped = |v: &View<'_>,
                               inst: usize,
                               vmap: &[u32],
                               f: &mut Func<A>,
-                              fx: &mut Vec<ValFixup, A>|
+                              fx: &mut crate::GuardedVec<'_, ValFixup>|
      -> u32 {
         let mapped = copy_remapped_with_fixups(v, inst, vmap, None, f, fx);
         // Drop any UB promise flags (`nsw`/`nuw`/`exact`/`in_range`/fast-math) when speculating!
@@ -875,11 +994,13 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
             }
         }
 
-        let pred_emit = EmitVal::resolve(&val_map, dp.pred);
-        let mut merged_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(dp.argc) },
-            move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
-        );
+        let mut pred_emit = EmitVal::resolve(&val_map, dp.pred);
+        // All join values must follow the same edge even when a parameter
+        // or select forwarded unspecified bits into the branch.
+        if dp.argc > 1 && !at(&defined, to_idx(dp.pred)) {
+            pred_emit = EmitVal::New(push_unary_emit(&mut func, Op::Freeze, Ty::I1, pred_emit, &mut fixups));
+        }
+        let mut merged_args = super::scratch_vec::<EmitVal>(dp.argc, wave_alloc);
         for k in 0..dp.argc {
             let tv = at(view.extra, dp.t_args_start + k);
             let fv = at(view.extra, dp.f_args_start + k);
@@ -948,6 +1069,7 @@ pub fn fuse_streams<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<StreamFusionOutput<A>, SimplifyError> {
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     let init_blocks = view.blocks();
     if init_blocks == 0
         || view.len() == 0
@@ -1000,4 +1122,218 @@ pub fn fuse_streams<A: Allocator + Copy>(
     }
 
     Ok(StreamFusionOutput { func: cur, stats })
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::TestHeap;
+
+    use super::fuse_streams;
+    use crate::simplify::sound_tests::{must_ok, must_some};
+    use crate::{
+        BlockKind, Flags, Op, Ty,
+        builder::{Builder, Full, Param, Variadic},
+        eval::{self, Outcome, Val},
+        func::{Conv, ParamFactsRec},
+    };
+
+    #[test]
+    fn tag_alias_requires_a_stable_condition() {
+        for noundef in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let mut input = Param::of(Ty::I1);
+            if noundef {
+                input.facts.bits = ParamFactsRec::NOUNDEF;
+            }
+            let sig = b.sig(Conv::C, Variadic::No, &[input], &[Param::of(Ty::I1)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let cond = b.param(Ty::I1);
+            let some = b.iconst(Ty::I8, 3);
+            let none = b.iconst(Ty::I8, 8);
+            let tag = b.select(Flags::NONE, cond, some, none);
+            let matched = b.icmp(crate::IntCond::Eq, tag, some);
+            let diff = b.binary(Op::Xor, Flags::NONE, matched, matched);
+            b.ret(&[diff]);
+            let original = must_ok(b.finish_checked());
+            let (_, folds, _, _) = must_ok(super::fold_option_tags_and_branches(original.view(), TestHeap));
+            assert_eq!(folds, u32::from(noundef));
+        }
+    }
+
+    #[test]
+    fn diamond_join_shares_one_branch_decision() {
+        for direct in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, take, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let input = b.param(Ty::I1);
+            let cond = if direct { b.uninit(Ty::I1) } else { input };
+            let x = b.iconst(Ty::I32, 5);
+            let y = b.iconst(Ty::I32, 9);
+            b.br(Flags::NONE, cond, (take, &[]), (join, &[x, y]));
+            b.begin(take);
+            b.jump((join, &[y, x]));
+            b.begin(join);
+            let a = b.param(Ty::I32);
+            let c = b.param(Ty::I32);
+            let sum = b.binary(Op::Add, Flags::NONE, a, c);
+            b.ret(&[sum]);
+            let original = must_ok(b.finish_checked());
+            let (folded, changed) = must_ok(super::fold_one_pure_filter_diamond(original.view(), TestHeap));
+            assert_eq!(changed, !direct);
+            if changed {
+                let v = folded.view();
+                let frozen = must_some((0..v.len()).find(|&i| v.op(i) == Op::Freeze));
+                let mut selects = 0;
+                for i in (0..v.len()).filter(|&i| v.op(i) == Op::Select) {
+                    let pos = super::to_idx(super::at(v.data, i));
+                    assert_eq!(super::to_idx(super::at(v.extra, pos)), frozen);
+                    selects += 1;
+                }
+                assert_eq!(selects, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn fusion_rejects_a_dangling_edge_before_analysis() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let [entry, exit] = [(); 2].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        b.jump((exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+        let mut original = must_ok(b.finish_checked());
+        *must_some(original.extra.first_mut()) = u32::MAX;
+        assert!(matches!(fuse_streams(original.view(), TestHeap), Err(super::SimplifyError::Verify(_))));
+    }
+
+    #[test]
+    fn never_speculate_not_of_a_possibly_uninitialized_select() {
+        for select_in_arm in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let mut input_param = Param::of(Ty::I32);
+            input_param.facts.bits = ParamFactsRec::NOUNDEF;
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I1), input_param],
+                &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let [entry, take, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let c = b.param(Ty::I1);
+            let x = b.param(Ty::I32);
+            let unknown = b.uninit(Ty::I32);
+            let input = if select_in_arm {
+                x
+            } else {
+                b.select(Flags::NONE, c, x, unknown)
+            };
+            b.br(Flags::NONE, c, (take, &[]), (join, &[x]));
+
+            b.begin(take);
+            let value = if select_in_arm {
+                b.select(Flags::NONE, c, x, unknown)
+            } else {
+                input
+            };
+            let inverted = b.unary(Op::Not, Flags::NONE, value);
+            b.jump((join, &[inverted]));
+
+            b.begin(join);
+            let result = b.param(Ty::I32);
+            b.ret(&[result]);
+
+            let original = must_ok(b.finish_checked());
+            let fused = must_ok(fuse_streams(original.view(), TestHeap));
+            assert_eq!(fused.stats.filter_diamonds_folded, 0);
+            for (cond, want) in [(0, 7u32), (1, !7u32)] {
+                let args = [Val::Int(cond), Val::Int(7)];
+                for view in [original.view(), fused.func.view()] {
+                    let outcome = must_ok(eval::run_in(view, &args, 64, TestHeap));
+                    assert!(matches!(outcome, Outcome::Returned(vals)
+                        if vals.as_slice() == [Val::Int(u128::from(want))]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entry_argument_may_forward_uninit_unless_noundef() {
+        for noundef in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let mut input = Param::of(Ty::I32);
+            if noundef {
+                input.facts.bits = ParamFactsRec::NOUNDEF;
+            }
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1), input], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, take, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let cond = b.param(Ty::I1);
+            let x = b.param(Ty::I32);
+            let zero = b.iconst(Ty::I32, 0);
+            b.br(Flags::NONE, cond, (take, &[]), (join, &[zero]));
+            b.begin(take);
+            let inverted = b.unary(Op::Not, Flags::NONE, x);
+            b.jump((join, &[inverted]));
+            b.begin(join);
+            let result = b.param(Ty::I32);
+            b.ret(&[result]);
+            let original = must_ok(b.finish_checked());
+            let fused = must_ok(fuse_streams(original.view(), TestHeap));
+            assert_eq!(fused.stats.filter_diamonds_folded, u32::from(noundef));
+            let arg = if noundef { Val::Int(7) } else { Val::Uninit };
+            let outcome = must_ok(eval::run_in(fused.func.view(), &[Val::Int(0), arg], 64, TestHeap));
+            assert!(matches!(outcome, Outcome::Returned(vals) if vals.as_slice() == [Val::Int(0)]));
+        }
+    }
+
+    #[test]
+    fn only_speculate_not_when_the_backedge_preserves_definedness() {
+        for pass_uninit in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, header, take, join, exit] =
+                [(); 5].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let yes = b.iconst(Ty::I1, 1);
+            let no = b.iconst(Ty::I1, 0);
+            let x = b.iconst(Ty::I32, 7);
+            let unknown = b.uninit(Ty::I32);
+            b.jump((header, &[yes, x]));
+
+            b.begin(header);
+            let first = b.param(Ty::I1);
+            let carried = b.param(Ty::I32);
+            b.br(Flags::NONE, first, (take, &[]), (join, &[x]));
+
+            b.begin(take);
+            let inverted = b.unary(Op::Not, Flags::NONE, carried);
+            b.jump((join, &[inverted]));
+
+            b.begin(join);
+            let result = b.param(Ty::I32);
+            let next = if pass_uninit { unknown } else { carried };
+            b.br(Flags::NONE, first, (header, &[no, next]), (exit, &[result]));
+
+            b.begin(exit);
+            let value = b.param(Ty::I32);
+            b.ret(&[value]);
+            let original = must_ok(b.finish_checked());
+            let fused = must_ok(fuse_streams(original.view(), TestHeap));
+            assert_eq!(fused.stats.filter_diamonds_folded, u32::from(!pass_uninit));
+            let outcome = must_ok(eval::run_in(fused.func.view(), &[], 64, TestHeap));
+            assert!(matches!(outcome, Outcome::Returned(vals) if vals.as_slice() == [Val::Int(7)]));
+        }
+    }
 }

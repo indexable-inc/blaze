@@ -289,8 +289,8 @@ impl TermiosGuard {
         &self.saved
     }
 
-    /// Restores the saved `termios` settings immediately; subsequent calls and [`Drop`] become
-    /// no-ops.
+    /// Restores the saved settings immediately, retrying one interrupted ioctl.
+    /// Subsequent calls and Drop are no-ops.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn restore(&mut self) -> Result<(), TtyError> {
@@ -298,15 +298,17 @@ impl TermiosGuard {
             return Ok(());
         }
         self.restored = true;
-        set_termios(self.fd, &self.saved)
+        match set_termios(self.fd, &self.saved) {
+            Err(TtyError::Os { errno: Errno::Intr, .. }) => set_termios(self.fd, &self.saved),
+            result => result,
+        }
     }
 }
 
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
-        if !self.restored {
-            self.restored = true;
-            let _ = set_termios(self.fd, &self.saved);
+        if let Err(_error) = self.restore() {
+            // restore already retries EINTR. Only explicit restore can report a failure.
         }
     }
 }
@@ -392,7 +394,7 @@ pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
             y_pixels: 0,
         };
         // SAFETY: `TIOCSWINSZ` reads one live `struct winsize` and retains no pointer.
-        let said = unsafe { crate::macos::ffi::ioctl(fd.raw(), TIOCSWINSZ, &raw mut ws) };
+        let said = unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), TIOCSWINSZ, core::ptr::addr_of_mut!(ws).cast()) };
         if said != 0 {
             return Err(TtyError::Os { op: "TIOCSWINSZ", errno: crate::posix::signal::errno() });
         }
@@ -409,7 +411,7 @@ pub fn set_winsize(fd: Fd, size: WindowSize) -> Result<(), TtyError> {
             y_pixels: 0,
         };
         // SAFETY: `TIOCSWINSZ` reads one live `struct winsize` and retains no pointer.
-        unsafe { crate::linux::fdctl::ioctl(fd, TIOCSWINSZ, (&raw mut ws).cast()) }
+        unsafe { crate::linux::fdctl::ioctl(fd, TIOCSWINSZ, core::ptr::addr_of_mut!(ws).cast()) }
             .map(|_| ())
             .map_err(|errno| TtyError::Os { op: "TIOCSWINSZ", errno })
     }
@@ -433,7 +435,7 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
         const TIOCGETA: core::ffi::c_ulong = 0x4048_7413;
         let mut t = Termios::ZEROED;
         // SAFETY: `TIOCGETA` writes one 72-byte Darwin `struct termios` into `t`.
-        let said = unsafe { crate::macos::ffi::ioctl(fd.raw(), TIOCGETA, &raw mut t) };
+        let said = unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), TIOCGETA, core::ptr::addr_of_mut!(t).cast()) };
         if said != 0 {
             return Err(TtyError::Os { op: "TIOCGETA", errno: crate::posix::signal::errno() });
         }
@@ -445,7 +447,7 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
         const TCGETS: core::ffi::c_ulong = 0x5401;
         let mut t = Termios::ZEROED;
         // SAFETY: `TCGETS` writes one 36-byte Linux kernel `struct termios` into `t`.
-        unsafe { crate::linux::fdctl::ioctl(fd, TCGETS, (&raw mut t).cast()) }
+        unsafe { crate::linux::fdctl::ioctl(fd, TCGETS, core::ptr::addr_of_mut!(t).cast()) }
             .map(|_| t)
             .map_err(|errno| TtyError::Os { op: "TCGETS", errno })
     }
@@ -454,7 +456,7 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
         let handle = win_std_handle(fd)?;
         let mut mode: crate::windows::console::CONSOLE_MODE = 0;
         // SAFETY: `mode` is a live `u32` written by `GetConsoleMode`.
-        if !unsafe { crate::windows::console::GetConsoleMode(handle, &raw mut mode) }.is_true() {
+        if !unsafe { crate::windows::console::GetConsoleMode(handle, core::ptr::addr_of_mut!(mode)) }.is_true() {
             let err = crate::windows::WinError::last();
             let code = err.code();
             let errno = if code == crate::windows::foundation::ERROR_INVALID_HANDLE
@@ -480,7 +482,7 @@ pub fn get_termios(fd: Fd) -> Result<Termios, TtyError> {
 }
 
 /// Applies `termios` immediately to `fd` (`TCSANOW` on Unix, `SetConsoleMode` on Windows).
-/// Async-signal-safe (`ioctl` only on Unix).
+/// On macOS, warm `crate::macos::cold::ioctl()` before using this in a signal handler.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
@@ -490,7 +492,7 @@ pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
         const TIOCSETA: core::ffi::c_ulong = 0x8048_7414;
         let mut copy = *termios;
         // SAFETY: `TIOCSETA` reads one 72-byte Darwin `struct termios` and retains no pointer.
-        let said = unsafe { crate::macos::ffi::ioctl(fd.raw(), TIOCSETA, &raw mut copy) };
+        let said = unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), TIOCSETA, core::ptr::addr_of_mut!(copy).cast()) };
         if said != 0 {
             return Err(TtyError::Os { op: "TIOCSETA", errno: crate::posix::signal::errno() });
         }
@@ -502,7 +504,7 @@ pub fn set_termios(fd: Fd, termios: &Termios) -> Result<(), TtyError> {
         const TCSETS: core::ffi::c_ulong = 0x5402;
         let mut copy = *termios;
         // SAFETY: `TCSETS` reads one 36-byte Linux kernel `struct termios` and retains no pointer.
-        unsafe { crate::linux::fdctl::ioctl(fd, TCSETS, (&raw mut copy).cast()) }
+        unsafe { crate::linux::fdctl::ioctl(fd, TCSETS, core::ptr::addr_of_mut!(copy).cast()) }
             .map(|_| ())
             .map_err(|errno| TtyError::Os { op: "TCSETS", errno })
     }
@@ -547,20 +549,20 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
         let open_flags = OpenFlags::READ_WRITE
             .with(OpenFlags::NO_CONTROLLING_TTY)
             .with(OpenFlags::CLOSE_ON_EXEC);
-        let master = openat(CWD, crate::Path::new(c"/dev/ptmx"), open_flags, 0)
+        let master = openat(CWD, crate::Path::new(const { crate::cstr_from_nul(b"/dev/ptmx\0") }), open_flags, 0)
             .map_err(|errno| TtyError::Os { op: "open(/dev/ptmx)", errno })?;
 
         // SAFETY: `TIOCPTYGRANT` takes no argument pointer on a valid ptmx master fd.
-        if unsafe { crate::macos::ffi::ioctl(master.fd().raw(), TIOCPTYGRANT, 0usize) } != 0 {
+        if unsafe { crate::macos::cold::ioctl_ptr(master.fd().raw(), TIOCPTYGRANT, core::ptr::null_mut()) } != 0 {
             return Err(TtyError::Os { op: "TIOCPTYGRANT", errno: crate::posix::signal::errno() });
         }
         // SAFETY: `TIOCPTYUNLK` takes no argument pointer on a valid ptmx master fd.
-        if unsafe { crate::macos::ffi::ioctl(master.fd().raw(), TIOCPTYUNLK, 0usize) } != 0 {
+        if unsafe { crate::macos::cold::ioctl_ptr(master.fd().raw(), TIOCPTYUNLK, core::ptr::null_mut()) } != 0 {
             return Err(TtyError::Os { op: "TIOCPTYUNLK", errno: crate::posix::signal::errno() });
         }
         let mut raw_name = [0u8; 128];
         // SAFETY: `TIOCPTYGNAME` writes at most 128 bytes (NUL-terminated slave path) into `raw_name`.
-        if unsafe { crate::macos::ffi::ioctl(master.fd().raw(), TIOCPTYGNAME, raw_name.as_mut_ptr()) } != 0 {
+        if unsafe { crate::macos::cold::ioctl_ptr(master.fd().raw(), TIOCPTYGNAME, raw_name.as_mut_ptr().cast()) } != 0 {
             return Err(TtyError::Os { op: "TIOCPTYGNAME", errno: crate::posix::signal::errno() });
         }
         let mut nul_at = 0usize;
@@ -598,18 +600,19 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
         let open_flags = OpenFlags::READ_WRITE
             .with(OpenFlags::NO_CONTROLLING_TTY)
             .with(OpenFlags::CLOSE_ON_EXEC);
-        let master = openat(CWD, crate::Path::new(c"/dev/ptmx"), open_flags, 0)
+        let master = openat(CWD, crate::Path::new(const { crate::cstr_from_nul(b"/dev/ptmx\0") }), open_flags, 0)
             .map_err(|errno| TtyError::Os { op: "open(/dev/ptmx)", errno })?;
 
         let mut unlock: core::ffi::c_int = 0;
         // SAFETY: `TIOCSPTLCK` reads one live `c_int` (`0` = unlock slave) and retains no pointer.
-        unsafe { fdctl::ioctl(master.fd(), TIOCSPTLCK, (&raw mut unlock).cast()) }
+        unsafe { fdctl::ioctl(master.fd(), TIOCSPTLCK, core::ptr::addr_of_mut!(unlock).cast()) }
             .map_err(|errno| TtyError::Os { op: "TIOCSPTLCK", errno })?;
 
         // SAFETY: `TIOCGPTPEER` interprets its third argument as `open(2)` flags (an integer,
         // not a pointer) and returns a newly opened slave file descriptor.
         let slave_raw = unsafe {
-            fdctl::ioctl(master.fd(), TIOCGPTPEER, open_flags.bits() as usize as *mut core::ffi::c_void)
+            let flags = crate::u32_to_usize(open_flags.bits());
+            fdctl::ioctl(master.fd(), TIOCGPTPEER, core::ptr::without_provenance_mut::<core::ffi::c_void>(flags))
         }
         .map_err(|errno| TtyError::Os { op: "TIOCGPTPEER", errno })?;
         // SAFETY: `TIOCGPTPEER` returned a newly opened owned descriptor.
@@ -632,48 +635,51 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::*;
-    use crate::posix::io::{close_on_exec, read, status_flags, write, OpenFlags};
+    use super::Termios;
 
     #[test]
     fn darwin_termios_layout_and_ioctls_match_libc() {
         assert_eq!(core::mem::size_of::<Termios>(), core::mem::size_of::<libc::termios>());
-        assert_eq!(0x8008_7467u64, u64::from(libc::TIOCSWINSZ as u32));
-        assert_eq!(0x4048_7413u64, u64::from(libc::TIOCGETA as u32));
-        assert_eq!(0x8048_7414u64, u64::from(libc::TIOCSETA as u32));
-        assert_eq!(0x2000_7452u64, u64::from(libc::TIOCPTYUNLK as u32));
-        assert_eq!(0x4080_7453u64, u64::from(libc::TIOCPTYGNAME as u32));
-        assert_eq!(0x2000_7454u64, u64::from(libc::TIOCPTYGRANT as u32));
+        assert_eq!(0x8008_7467u64, u64::from(libc::TIOCSWINSZ));
+        assert_eq!(0x4048_7413u64, u64::from(libc::TIOCGETA));
+        assert_eq!(0x8048_7414u64, u64::from(libc::TIOCSETA));
+        assert_eq!(0x2000_7452u64, u64::from(libc::TIOCPTYUNLK));
+        assert_eq!(0x4080_7453u64, u64::from(libc::TIOCPTYGNAME));
+        assert_eq!(0x2000_7454u64, u64::from(libc::TIOCPTYGRANT));
     }
 
     /// Real OS PTY allocation (`/dev/ptmx`) requires device access outside the default Seatbelt
     /// test profile; using the canonical `blaze_sim::Kind::Process` leaf (`kind_process`) runs
     /// this OS-level round-trip test without widening the sandbox for normal unit tests (Rule 9).
     mod openpty_and_set_winsize_round_trip {
-        use super::*;
+        use super::super::{
+            Errno, RawMode, TermiosGuard, WindowSize, get_termios, get_winsize, openpty, set_winsize,
+        };
+        use crate::posix::io::{OpenFlags, close_on_exec, read, status_flags, write};
+        use crate::test_support::ok;
 
         #[test]
         fn kind_process() {
             let initial = WindowSize { cols: 112, rows: 34 };
-            let pty = openpty(initial).expect("openpty must succeed on macOS");
+            let pty = ok(openpty(initial));
 
             assert!(crate::macos::is_terminal(pty.master.fd()));
             assert!(crate::macos::is_terminal(pty.slave.fd()));
-            assert!(close_on_exec(pty.master.fd()).expect("cloexec master"));
-            assert!(close_on_exec(pty.slave.fd()).expect("cloexec slave"));
-            let master_flags = status_flags(pty.master.fd()).expect("master status_flags");
+            assert!(ok(close_on_exec(pty.master.fd())));
+            assert!(ok(close_on_exec(pty.slave.fd())));
+            let master_flags = ok(status_flags(pty.master.fd()));
             assert_ne!(master_flags.bits() & OpenFlags::NONBLOCK.bits(), 0, "master PTY must be non-blocking");
 
-            assert_eq!(get_winsize(pty.master.fd()).expect("master winsize"), initial);
-            assert_eq!(get_winsize(pty.slave.fd()).expect("slave winsize"), initial);
+            assert_eq!(ok(get_winsize(pty.master.fd())), initial);
+            assert_eq!(ok(get_winsize(pty.slave.fd())), initial);
 
             let resized = WindowSize { cols: 88, rows: 20 };
-            set_winsize(pty.master.fd(), resized).expect("set_winsize");
-            assert_eq!(get_winsize(pty.slave.fd()).expect("slave resized winsize"), resized);
+            ok(set_winsize(pty.master.fd(), resized));
+            assert_eq!(ok(get_winsize(pty.slave.fd())), resized);
 
             // Verify slave -> master non-blocking byte transport works cleanly.
             let payload = b"hello split-pane\n";
-            let wrote = write(pty.slave.fd(), payload).expect("write to slave");
+            let wrote = ok(write(pty.slave.fd(), payload));
             assert_eq!(wrote, payload.len());
             let mut buf = [0u8; 64];
             let mut got = std::vec::Vec::new();
@@ -688,18 +694,17 @@ mod tests {
             assert_eq!(got.as_slice(), b"hello split-pane\r\n");
 
             // Verify TermiosGuard enters raw mode and restores original termios on drop.
-            let orig = get_termios(pty.slave.fd()).expect("get_termios");
+            let orig = ok(get_termios(pty.slave.fd()));
             {
-                let guard = TermiosGuard::enter_raw(pty.slave.fd(), RawMode::PassThrough)
-                    .expect("enter_raw");
-                let cur = get_termios(pty.slave.fd()).expect("get_termios raw");
+                let guard = ok(TermiosGuard::enter_raw(pty.slave.fd(), RawMode::PassThrough));
+                let cur = ok(get_termios(pty.slave.fd()));
                 assert_eq!(cur.c_lflag & 0x0100, 0, "ICANON must be cleared in raw mode");
                 assert_eq!(cur.c_lflag & 0x0008, 0, "ECHO must be cleared in raw mode");
                 assert_eq!(cur.c_lflag & 0x0080, 0, "ISIG must be cleared in PassThrough");
                 assert_eq!(cur.c_oflag, orig.c_oflag, "c_oflag must be preserved");
                 assert_eq!(*guard.saved(), orig);
             }
-            let after = get_termios(pty.slave.fd()).expect("get_termios after drop");
+            let after = ok(get_termios(pty.slave.fd()));
             // XNU sets transient `PENDIN` (`0x2000_0000`) when transitioning `ICANON` back on.
             const DARWIN_PENDIN: u64 = 0x2000_0000;
             assert_eq!(after.c_iflag, orig.c_iflag);

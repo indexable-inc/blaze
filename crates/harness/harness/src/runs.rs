@@ -16,32 +16,48 @@
 //! were written (`run_read` with stream "ordered"). Runs from before the index have no .idx and read as before.
 //! The caller-visible stdout ("final") is the last stage of each executed pipeline, in order;
 //! the caller-visible stderr is final.err (every stage's stderr, as it arrived).
-use crate::err::{Context, Result, bail, err};
+use crate::err::{Context, Error, Result};
 use crate::json::{self, J};
 use crate::proto::{self, H, Map, RunReq, Value};
 use crate::sync::Mutex;
 use crate::{archive, db, paths};
 use blaze_data::{ToValue, value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 struct Live {
-    pid: u32,
+    // Signalling and polling wait share the lock. Only the unreaped leader pins the group ID.
+    pid: Mutex<Option<u32>>,
     done: watch::Receiver<bool>,
     /// Unique among running objects (get-or-create spawn finds the run by it).
     name: Option<String>,
     /// The write end of a live stdin pipe, kept open until `close` or exit.
-    stdin: Mutex<Option<std::io::PipeWriter>>,
+    stdin: Mutex<Option<RunInput>>,
+}
+
+struct RunInput {
+    pipe: std::io::PipeWriter,
+    initial: Option<String>,
+}
+
+impl RunInput {
+    // Either the background sender or a racing first request drains this prefix.
+    // Both hold the same lock so later writes and EOF cannot overtake it.
+    fn send_initial(&mut self) -> std::io::Result<()> {
+        if let Some(text) = self.initial.take() {
+            std::io::Write::write_all(&mut self.pipe, text.as_bytes())?;
+        }
+        Ok(())
+    }
 }
 
 struct Store {
-    next: AtomicU64,
-    live: Mutex<HashMap<String, Arc<Live>>>,
+    last: Mutex<Option<u64>>,
+    live: Mutex<BTreeMap<String, Arc<Live>>>,
 }
 
 fn dir() -> PathBuf { paths::home().join("runs") }
@@ -51,28 +67,67 @@ pub fn any_live() -> bool { !store().live.lock().is_empty() }
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
-    S.get_or_init(|| {
-        // Ids stay unique across daemon restarts: continue after the highest one on disk.
-        let max = std::fs::read_dir(dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.strip_prefix('r')?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
-        Store { next: AtomicU64::new(max + 1), live: Mutex::new(HashMap::new()) }
-    })
+    S.get_or_init(|| Store { last: Mutex::new(None), live: Mutex::new(BTreeMap::new()) })
 }
 
-pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 }
+fn visit_run_ids(root: &Path, mut visit: impl FnMut(u64)) -> Result<()> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::msg(format!("list runs in {}: {e}", root.display()))),
+    };
+    for entry in entries {
+        let name = entry.with_context(|| format!("read entry in {}", root.display()))?.file_name();
+        let Some(digits) = name.to_str().and_then(|s| s.strip_prefix('r')) else { continue };
+        if digits.starts_with('0') || digits.starts_with('+') {
+            continue;
+        }
+        if let Ok(n) = digits.parse::<u64>() {
+            visit(n);
+        }
+    }
+    Ok(())
+}
+
+fn create_run_dir(st: &Store) -> Result<(String, PathBuf)> {
+    let root = dir();
+    std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+    let mut last = st.last.lock();
+    let mut n = match *last {
+        Some(n) => n,
+        None => {
+            let mut max = 0u64;
+            visit_run_ids(&root, |id| max = max.max(id))?;
+            max
+        }
+    };
+    loop {
+        n = n.checked_add(1).context("run IDs exhausted")?;
+        let id = format!("r{n}");
+        let d = root.join(&id);
+        match std::fs::create_dir(&d) {
+            Ok(()) => {
+                *last = Some(n);
+                return Ok((id, d));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::msg(format!("create {}: {e}", d.display()))),
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
+}
 
 fn run_dir(id: &str) -> Result<PathBuf> {
-    if !id.starts_with('r') || id.len() < 2 || !id[1..].bytes().all(|b| b.is_ascii_digit()) {
-        bail!("bad run id {id:?} (want r<N>)");
+    if !id.strip_prefix('r').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(Error::msg(format!("bad run id {id:?} (want r<N>)")));
     }
     let d = dir().join(id);
-    if !d.join("meta.json").exists() {
-        bail!("no run {id}");
+    let path = d.join("meta.json");
+    if !path.try_exists().with_context(|| format!("inspect {}", path.display()))? {
+        return Err(Error::msg(format!("no run {id}")));
     }
     Ok(d)
 }
@@ -120,14 +175,13 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
         stages.push(t.to_string());
         Some(())
     };
-    while i < b.len() {
-        let c = b[i];
+    while let Some(&c) = b.get(i) {
         let next = b.get(i + 1).copied();
         match stack.last() {
             Some(Ctx::Dq) => {
                 match (c, next) {
-                    (b'\\', _) => i += 1,
-                    (b'"', _) => {
+                    (b'\\', Some(_) | None) => i += 1,
+                    (b'"', Some(_) | None) => {
                         stack.pop();
                     }
                     (b'$', Some(b'(')) => {
@@ -138,8 +192,8 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                         stack.push(Ctx::Brace);
                         i += 1;
                     }
-                    (b'`', _) => stack.push(Ctx::Bt),
-                    _ => {}
+                    (b'`', Some(_) | None) => stack.push(Ctx::Bt),
+                    (_, Some(_) | None) => {}
                 }
                 i += 1;
                 continue;
@@ -155,16 +209,16 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                 i += 1;
                 continue;
             }
-            _ => {}
+            Some(Ctx::Paren | Ctx::Brace) | None => {}
         }
-        let word_start = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')');
+        let word_start = i == 0 || matches!(*b.get(i - 1)?, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')');
         match c {
             b'\\' => {
                 i += 2;
                 continue;
             }
             b'\'' => {
-                i = i + 1 + cmd[i + 1..].find('\'')?;
+                i = i + 1 + cmd.get(i + 1..)?.find('\'')?;
             }
             b'"' => stack.push(Ctx::Dq),
             b'`' => stack.push(Ctx::Bt),
@@ -187,21 +241,21 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                 let (kind, len) = match (c, next) {
                     (b'|', Some(b'|')) => (Some(Op::Or), 2),
                     (b'|', Some(b'&')) => return None,
-                    (b'|', _) => (None, 1),
+                    (b'|', Some(_) | None) => (None, 1),
                     (b'&', Some(b'&')) => (Some(Op::And), 2),
                     (b'&', Some(b'>')) => {
                         i += 1;
                         continue;
                     }
-                    (b'&', _) if i > 0 && matches!(b[i - 1], b'>' | b'<') => {
+                    (b'&', Some(_) | None) if i > 0 && matches!(*b.get(i - 1)?, b'>' | b'<') => {
                         i += 1;
                         continue;
                     }
-                    (b'&', _) => return None, // background job
+                    (b'&', Some(_) | None) => return None, // background job
                     (b';', Some(b';' | b'&')) => return None, // case
-                    _ => (Some(Op::Seq), 1),
+                    (_, Some(_) | None) => (Some(Op::Seq), 1),
                 };
-                let text = &cmd[start..i];
+                let text = cmd.get(start..i)?;
                 if c == b'\n' && text.trim().is_empty() {
                     // newline right after `|`, `&&`, `||` or another separator continues the command
                     i += 1;
@@ -234,7 +288,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
     if !stack.is_empty() {
         return None;
     }
-    let rest = &cmd[start..];
+    let rest = cmd.get(start..)?;
     if rest.trim().is_empty() {
         if !stages.is_empty() || op != Op::Seq {
             return None; // dangling `|`, `&&` or `||`
@@ -297,12 +351,11 @@ fn script(parts: &[(Op, Vec<String>)], dir: &Path, exe: &Path) -> String {
 
 /// Start a run as an object (object.rs): optional unique `name`, and with `live_stdin` a pipe the
 /// caller writes through `run_stdin` (else `stdin` text, or /dev/null). Call inside the runtime.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
     parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
 ) -> Result<Value> {
-    let _g = tokio::runtime::Handle::current().enter();
+    tokio::runtime::Handle::try_current().context("run spawn requires a Tokio runtime")?;
     start(cmd, cwd, env, clear_env, session, parent, stdin, name, live_stdin, a)
 }
 
@@ -315,10 +368,17 @@ pub fn live_named(name: &str) -> Option<String> {
 fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value> {
     use std::io::Write;
     let d = run_dir(id)?;
-    let l = store().live.lock().get(id).cloned().ok_or_else(|| err!("run {id} is not running"))?;
+    let l = store().live.lock().get(id).cloned().ok_or_else(|| Error::msg(format!("run {id} is not running")))?;
     let mut w = l.stdin.lock();
+    if let Some(input) = w.as_mut() {
+        if let Err(e) = input.send_initial() {
+            *w = None;
+            return Err(Error::msg(format!("write initial stdin of {id}: {e}")));
+        }
+    }
     if let Some(data) = data.filter(|s| !s.is_empty()) {
-        let pipe = w.as_mut().ok_or_else(|| err!("run {id} has no open stdin (spawn it with live stdin; closed already?)"))?;
+        let input = w.as_mut().ok_or_else(|| Error::msg(format!("run {id} has no open stdin (spawn it with live stdin; closed already?)")))?;
+        let pipe = &mut input.pipe;
         pipe.write_all(data.as_bytes()).with_context(|| format!("write stdin of {id}"))?;
         pipe.flush()?;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(d.join("stdin"))?;
@@ -330,24 +390,31 @@ fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value>
     Ok(value!(in a; { "ok": true, "open": w.is_some() }))
 }
 
+// The group can exit before the daemon removes its live entry.
+fn signal_group(live: &Live, sig: i32) -> std::io::Result<bool> {
+    let pid = live.pid.lock();
+    let Some(group) = *pid else { return Ok(false) };
+    match crate::daemon::SignalTarget::Group(group).send(sig) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Send a signal to a live run's process group.
 pub fn signal(id: &str, sig: i32, a: H) -> Result<Value> {
     run_dir(id)?;
     let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
-    unsafe { libc::kill(-(l.pid as i32), sig) };
-    Ok(value!(in a; { "ok": true, "running": true }))
+    let running = signal_group(&l, sig).with_context(|| format!("signal run {id}"))?;
+    Ok(value!(in a; { "ok": true, "running": running }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
     parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
 ) -> Result<Value> {
     let st = store();
-    let n = st.next.fetch_add(1, Ordering::Relaxed);
-    let id = format!("r{n}");
-    let d = dir().join(&id);
-    std::fs::create_dir_all(&d)?;
+    let (id, d) = create_run_dir(st)?;
     let cwd = cwd.unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
     let parts = split(&cmd).unwrap_or_else(|| vec![(Op::Seq, vec![cmd.clone()])]);
     let mut stages = vec![];
@@ -391,74 +458,135 @@ fn start(
     if let Some(s) = session {
         c.env("HARNESS_SESSION", s.to_string());
     }
-    c.process_group(0).kill_on_drop(false);
-    let mut child = c.spawn().with_context(|| format!("spawn {bash}"))?;
-    let pid = child.id().unwrap_or(0);
-    if let (Some(w), Some(text)) = (stdin_pipe.as_mut(), stdin.as_deref().filter(|_| live_stdin)) {
-        // After spawn, so text past the pipe buffer drains into the child instead of blocking.
-        let _ = std::io::Write::write_all(w, text.as_bytes());
-    }
-    let split_flag = parts.len() > 1 || parts[0].1.len() > 1;
+    c.process_group(0).kill_on_drop(true);
+    // A failed capture setup must not leave an unwatched child in the live registry.
+    let stderr_path = d.join("final.err");
+    let stderr_file = std::fs::File::create(&stderr_path).with_context(|| format!("create {}", stderr_path.display()))?;
+    let mut child = {
+        let _exec = crate::daemon::PTY_EXEC.lock();
+        c.spawn().with_context(|| format!("spawn {bash}"))?
+    };
+    // Command retains its configured Stdio. Close our read end before writing to the pipe.
+    drop(c);
+    let pid = child.id().context("spawned run has no process ID")?;
+    let mut err = child.stderr.take().ok_or_else(|| Error::msg("no stderr pipe"))?;
+    let split_flag = parts.len() > 1 || parts.first().is_some_and(|(_, stages)| stages.len() > 1);
     let meta = value!(in a; {
         "id": id, "cmd": cmd, "name": name, "cwd": cwd, "session": session, "parent": parent, "repl": env.get("HARNESS_REPL"), "pid": pid, "start_ms": now_ms(),
         "end_ms": null, "exit_code": null, "signal": null, "split": split_flag,
         "pipelines": pipelines, "stages": stages,
     });
-    write_meta(&d, &meta, a)?;
-    let (tx, rx) = watch::channel(false);
-    st.live.lock().insert(id.clone(), Arc::new(Live { pid, done: rx, name, stdin: Mutex::new(stdin_pipe) }));
-    index(&id, a);
-    crate::daemon::changed();
-    let mut err = child.stderr.take().ok_or_else(|| err!("no stderr pipe"))?;
-    let id2 = id.clone();
-    tokio::spawn(async move {
-        let mut f = match tokio::fs::File::create(d.join("final.err")).await {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("run {id2}: final.err: {e}");
-                return;
-            }
-        };
-        let (eof_tx, mut eof_rx) = watch::channel(false);
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match err.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tokio::io::AsyncWriteExt::write_all(&mut f, &buf[..n]).await.is_err() {
-                            break;
-                        }
+    if let Err(e) = write_meta(&d, &meta, a) {
+        if let Err(kill) = crate::daemon::SignalTarget::Group(pid).send(libc::SIGKILL) {
+            eprintln!("stop unregistered run {id}: {kill}");
+        }
+        return Err(e);
+    }
+    // Drain stderr before sending input: a child may fill its output pipe before reading stdin.
+    let mut capture = tokio::spawn(async move {
+        let mut f = tokio::fs::File::from_std(stderr_file);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match err.read(&mut buf).await {
+                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("read run {pid} stderr: {e}");
+                    break;
+                }
+                Ok(n) => {
+                    let Some(chunk) = buf.get(..n) else {
+                        eprintln!("read run {pid} stderr exceeded buffer");
+                        break;
+                    };
+                    if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut f, chunk).await {
+                        eprintln!("write {}: {e}", stderr_path.display());
+                        break;
                     }
                 }
             }
-            let _ = eof_tx.send(true);
+        }
+        if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut f).await {
+            eprintln!("flush {}: {e}", stderr_path.display());
+        }
+    });
+    let send_initial = stdin_pipe.is_some() && stdin.as_ref().is_some_and(|text| !text.is_empty());
+    let input = stdin_pipe.map(|pipe| RunInput { pipe, initial: stdin });
+    let (tx, rx) = watch::channel(false);
+    let live = Arc::new(Live { pid: Mutex::new(Some(pid)), done: rx, name, stdin: Mutex::new(input) });
+    st.live.lock().insert(id.clone(), live.clone());
+    if send_initial {
+        let run = live.clone();
+        let key = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut w = run.stdin.lock();
+            if let Some(input) = w.as_mut() {
+                if let Err(e) = input.send_initial() {
+                    eprintln!("write initial stdin of {key}: {e}");
+                    *w = None;
+                }
+            }
         });
-        let status = child.wait().await;
+    }
+    index(&id, a);
+    crate::daemon::changed();
+    let id2 = id.clone();
+    tokio::spawn(async move {
+        let mut wait = std::pin::pin!(child.wait());
+        let status = std::future::poll_fn(|cx| {
+            let mut group = live.pid.lock();
+            let result = std::future::Future::poll(wait.as_mut(), cx);
+            if result.is_ready() {
+                *group = None;
+            }
+            result
+        }).await;
+        drop(live);
         // Stage tees finish when their stage does; a stray background process holding stderr
         // shouldn't keep the run open forever.
-        let _ = tokio::time::timeout(Duration::from_secs(2), eof_rx.wait_for(|e| *e)).await;
+        match tokio::time::timeout(Duration::from_secs(2), &mut capture).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("capture run {id2} stderr: {e}"),
+            Err(_) => {
+                capture.abort();
+                if let Err(e) = capture.await {
+                    if !e.is_cancelled() {
+                        eprintln!("capture run {id2} stderr during cancellation: {e}");
+                    }
+                }
+            }
+        }
         use std::os::unix::process::ExitStatusExt;
         let (code, sig) = match status {
             Ok(s) => (s.code(), s.signal()),
-            Err(_) => (None, None),
+            Err(e) => {
+                eprintln!("wait for run {id2}: {e}");
+                (None, None)
+            }
         };
-        if let Ok(mut m) = read_meta(&d, a) {
+        let finalized = read_meta(&d, a).and_then(|m| {
+            let mut m = m.context("missing meta.json")?;
             json::set(&mut m, "end_ms", &now_ms(), a);
             json::set(&mut m, "exit_code", &code, a);
             json::set(&mut m, "signal", &sig.map(sig_name), a);
             overlay(&d, &mut m, false, a);
-            let _ = write_meta(&d, &m, a);
+            write_meta(&d, &m, a)
+        });
+        if let Err(e) = finalized {
+            eprintln!("finalize run {id2}: {e:#}");
         }
         store().live.lock().remove(&id2);
         let id3 = id2.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
             index(&id3, a);
             archive::compact_bg(id3);
         })
-        .await;
+        .await
+        {
+            eprintln!("index and compact run {id2}: {e}");
+        }
         crate::daemon::changed();
-        let _ = tx.send(true);
+        tx.send_replace(true);
     });
     Ok(value!(in a; { "id": id, "pid": pid }))
 }
@@ -482,12 +610,19 @@ fn write_meta(d: &Path, m: &Value, a: H) -> Result<()> {
     Ok(())
 }
 
-fn read_meta(d: &Path, a: H) -> Result<Value> {
-    Ok(json::read_bytes(&std::fs::read(d.join("meta.json"))?, a)?)
+fn read_meta(d: &Path, a: H) -> Result<Option<Value>> {
+    let path = d.join("meta.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::msg(format!("read {}: {e}", path.display()))),
+    };
+    Ok(Some(json::read_bytes(&bytes, a).with_context(|| format!("decode {}", path.display()))?))
 }
 
 fn mtime_ms(p: &Path) -> Option<u64> {
-    Some(std::fs::metadata(p).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+    let age = std::fs::metadata(p).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(age.as_millis()).ok()
 }
 
 fn size(p: &Path) -> u64 { std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) }
@@ -535,8 +670,7 @@ fn overlay(d: &Path, m: &mut Value, live: bool, a: H) {
 fn index(id: &str, a: H) {
     match (run_dir(id), status(id, false, a)) {
         (Ok(d), Ok(m)) => db::upsert_run(&m, &d, a),
-        (_, Err(e)) => eprintln!("index {id}: {e:#}"),
-        _ => {}
+        (Ok(_) | Err(_), Err(e)) | (Err(e), Ok(_)) => eprintln!("index {id}: {e:#}"),
     }
 }
 
@@ -557,22 +691,31 @@ pub fn backfill(a: H) {
 }
 
 fn status(id: &str, with_procs: bool, a: H) -> Result<Value> {
-    let d = run_dir(id)?;
-    let mut m = read_meta(&d, a)?;
+    status_at(id, &run_dir(id)?, with_procs, a)?.with_context(|| format!("no run {id}"))
+}
+
+fn status_at(id: &str, d: &Path, with_procs: bool, a: H) -> Result<Option<Value>> {
+    let Some(mut m) = read_meta(d, a)? else { return Ok(None) };
     let live = store().live.lock().get(id).cloned();
-    overlay(&d, &mut m, live.is_some(), a);
-    let final_out: u64 = terminal_files(&m, &d).iter().map(|p| size(p)).sum();
+    overlay(d, &mut m, live.is_some(), a);
+    let final_out = terminal_files(&m, d).iter().map(|p| size(p)).fold(0u64, u64::saturating_add);
     json::set(&mut m, "final_out_bytes", &final_out, a);
     json::set(&mut m, "final_err_bytes", &size(&d.join("final.err")), a);
     if let (Some(l), true) = (live, with_procs) {
-        json::set(&mut m, "procs", &descendants(l.pid, a), a);
+        let pid = *l.pid.lock();
+        json::set(&mut m, "procs", &pid.map(|p| descendants(p, a)).unwrap_or_default(), a);
     }
-    Ok(m)
+    Ok(Some(m))
 }
 
 /// Live processes under `root` (inclusive), from ps.
 fn descendants(root: u32, a: H) -> Vec<Value> {
-    let Ok(o) = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,stat=,etime=,command="]).output() else { return vec![] };
+    let ps = {
+        let _exec = crate::daemon::PTY_EXEC.lock();
+        std::process::Command::new("ps").args(["-axo", "pid=,ppid=,stat=,etime=,command="])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
+    };
+    let Ok(o) = ps.and_then(std::process::Child::wait_with_output) else { return vec![] };
     let text = String::from_utf8_lossy(&o.stdout);
     let mut rows = vec![];
     for line in text.lines() {
@@ -599,30 +742,30 @@ fn descendants(root: u32, a: H) -> Vec<Value> {
 /// were posted under, when the index knows one.
 fn list(session: Option<u64>, limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> Result<Value> {
     let q = q.map(str::trim).filter(|q| !q.is_empty()).map(str::to_lowercase);
-    let mut ids: Vec<u64> = std::fs::read_dir(dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_prefix('r')?.parse().ok())
-        .filter(|&n: &u64| before.is_none_or(|b| n < b))
-        .collect();
+    let root = dir();
+    let mut out: Vec<Value> = vec![];
+    let mut ids = vec![];
+    visit_run_ids(&root, |n| {
+        if before.map_or(true, |b| n < b) {
+            ids.push(n);
+        }
+    })?;
     ids.sort_unstable_by(|a, b| b.cmp(a));
-    let mut out = vec![];
     let mut owners: BTreeMap<String, Option<u64>> = BTreeMap::new();
     for n in ids {
         if out.len() >= limit {
             break;
         }
         let id = format!("r{n}");
-        let Ok(mut m) = status(&id, false, a) else { continue };
+        // A run may be awaiting its first metadata write or have been removed since the scan.
+        let Some(mut m) = status_at(&id, &root.join(&id), false, a)? else { continue };
         if session.is_some() && J::of(&m).k("session").u64() != session {
             continue;
         }
-        if let Some(q) = &q
-            && id != *q
-            && !J::of(&m).k("cmd").str().is_some_and(|c| c.to_lowercase().contains(q.as_str()))
-        {
-            continue;
+        if let Some(q) = &q {
+            if id != *q && !J::of(&m).k("cmd").str().is_some_and(|c| c.to_lowercase().contains(q.as_str())) {
+                continue;
+            }
         }
         let repl = J::of(&m)
             .k("session")
@@ -652,10 +795,10 @@ fn terminal_files(m: &Value, d: &Path) -> Vec<PathBuf> {
 fn read_concat(files: &[PathBuf], mut offset: u64, max: usize) -> Result<(Vec<u8>, u64)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut data = vec![];
-    let mut total = 0;
+    let mut total = 0u64;
     for f in files {
         let len = size(f);
-        total += len;
+        total = total.checked_add(len).context("run output length overflow")?;
         if data.len() >= max {
             continue;
         }
@@ -665,10 +808,18 @@ fn read_concat(files: &[PathBuf], mut offset: u64, max: usize) -> Result<(Vec<u8
         }
         let mut fh = std::fs::File::open(f)?;
         fh.seek(SeekFrom::Start(offset))?;
-        let want = (max - data.len()).min((len - offset) as usize);
-        let mut buf = vec![0u8; want];
-        let n = fh.read(&mut buf)?;
-        data.extend_from_slice(&buf[..n]);
+        let want = (max - data.len()).min(usize::try_from(len - offset).unwrap_or(usize::MAX));
+        let start = data.len();
+        data.try_reserve(want).context("reserve run output buffer")?;
+        // want is bounded by max - start, and read returns at most want.
+        data.resize(start + want, 0);
+        let n = loop {
+            match fh.read(data.get_mut(start..).context("invalid run output buffer offset")?) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
+        data.truncate(start + n);
         offset = 0;
     }
     Ok((data, total))
@@ -700,16 +851,16 @@ fn idx_of(path: &Path) -> Option<(PathBuf, u8)> {
 /// A stage's chunk index, in write order; None when it has none (a run from before the index).
 pub fn chunks(idx: &Path) -> Option<Vec<Chunk>> {
     let b = std::fs::read(idx).ok()?;
-    Some(
-        b.chunks_exact(IDX_REC)
-            .map(|r| Chunk {
-                ts_ms: u64::from_le_bytes(r[0..8].try_into().unwrap()),
-                offset: u64::from_le_bytes(r[8..16].try_into().unwrap()),
-                len: u32::from_le_bytes(r[16..20].try_into().unwrap()),
-                err: r[20] == 1,
+    b.chunks_exact(IDX_REC)
+        .map(|r| {
+            Some(Chunk {
+                ts_ms: u64::from_le_bytes(r.get(..8)?.try_into().ok()?),
+                offset: u64::from_le_bytes(r.get(8..16)?.try_into().ok()?),
+                len: u32::from_le_bytes(r.get(16..20)?.try_into().ok()?),
+                err: *r.get(20)? == 1,
             })
-            .collect(),
-    )
+        })
+        .collect()
 }
 
 /// For a stage stream file: (offset, ts_ms) of each of its chunks, by offset (the archive's line timestamps).
@@ -724,17 +875,18 @@ pub fn chunk_times(path: &Path) -> Option<Vec<(u64, u64)>> {
 /// stdout and every stage's stderr), as `chunks` of `{err, data}`; `offset` counts bytes of that merged sequence.
 fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms: u64, a: H) -> Result<Value> {
     let d = run_dir(id)?;
-    let m = read_meta(&d, a)?;
+    let m = read_meta(&d, a)?.with_context(|| format!("no run {id}"))?;
     let jm = J::of(&m);
     let n = jm.k("stages").list().len();
     let terminal: Vec<usize> = match stage {
-        Some(k) if k >= n => bail!("run {id} has {n} stages (0..{})", n.saturating_sub(1)),
+        Some(k) if k >= n => return Err(Error::msg(format!("run {id} has {n} stages (0..{})", n.saturating_sub(1)))),
         Some(k) => vec![k],
-        None => jm.k("pipelines").items().filter_map(|p| p.k("stages").list().last()?.as_u64()).map(|k| k as usize).collect(),
+        None => jm.k("pipelines").items().filter_map(|p| p.k("stages").list().last()?.as_u64())
+            .map(usize::try_from).collect::<Result<Vec<_>, _>>()?,
     };
     let stages: Vec<usize> = stage.map_or_else(|| (0..n).collect(), |k| vec![k]);
     if !stages.iter().any(|k| d.join(format!("s{k}.idx")).exists()) && jm.k("end_ms").u64().is_some() {
-        bail!("run {id} has no chunk index (it ran before the index existed): read out and err");
+        return Err(Error::msg(format!("run {id} has no chunk index (it ran before the index existed): read out and err")));
     }
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     loop {
@@ -750,7 +902,8 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
             }
         }
         segs.sort_unstable_by_key(|s| (s.0, s.1, s.2));
-        let total: u64 = segs.iter().map(|s| u64::from(s.3.len)).sum();
+        let total = segs.iter().try_fold(0u64, |sum, s| sum.checked_add(u64::from(s.3.len)))
+            .context("merged run output length overflow")?;
         let mut out: Vec<(bool, Vec<u8>)> = vec![];
         let (mut pos, mut taken) = (0u64, 0usize);
         for (_, k, _, c) in &segs {
@@ -763,21 +916,23 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
                 break;
             }
             let skip = offset.saturating_sub(pos);
-            let want = ((len - skip) as usize).min(max - taken);
+            let want = usize::try_from(len - skip).unwrap_or(usize::MAX).min(max - taken);
             let path = d.join(format!("s{k}.{}", if c.err { "err" } else { "out" }));
-            let (bytes, _) = read_concat(&[path], c.offset + skip, want)?;
-            let short = (bytes.len() as u64) < len - skip;
+            let start = c.offset.checked_add(skip).context("run chunk offset overflow")?;
+            let (bytes, _) = read_concat(&[path], start, want)?;
+            let count = u64::try_from(bytes.len())?;
+            let short = count < len - skip;
             taken += bytes.len();
-            pos += skip + bytes.len() as u64;
+            pos += skip + count;
             match out.last_mut() {
                 Some((e, b)) if *e == c.err => b.extend_from_slice(&bytes),
-                _ => out.push((c.err, bytes)),
+                Some(_) | None => out.push((c.err, bytes)),
             }
             if short {
                 break; // the file is shorter than its index says (still being written): read the rest next time
             }
         }
-        let next = offset + taken as u64;
+        let next = offset.checked_add(u64::try_from(taken)?).context("merged output offset overflow")?;
         let eof = next >= total;
         if taken > 0 || done || Instant::now() >= deadline {
             let chunks: Vec<Value> = out
@@ -798,18 +953,18 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         return read_ordered(id, stage, offset, max, wait_ms, a);
     }
     let d = run_dir(id)?;
-    let m = read_meta(&d, a)?;
+    let m = read_meta(&d, a)?.with_context(|| format!("no run {id}"))?;
     let files = match (stage, stream) {
         (Some(k), "out" | "stdout") => vec![d.join(format!("s{k}.out"))],
         (Some(k), "err" | "stderr") => vec![d.join(format!("s{k}.err"))],
         (None, "out" | "stdout" | "final") => terminal_files(&m, &d),
         (None, "err" | "stderr") => vec![d.join("final.err")],
-        (_, s) => bail!("bad stream {s:?} (out | err | final)"),
+        (Some(_) | None, s) => return Err(Error::msg(format!("bad stream {s:?} (out | err | final)"))),
     };
     if let Some(k) = stage {
         let n = J::of(&m).k("stages").list().len();
         if k >= n {
-            bail!("run {id} has {n} stages (0..{})", n.saturating_sub(1));
+            return Err(Error::msg(format!("run {id} has {n} stages (0..{})", n.saturating_sub(1))));
         }
     }
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -818,13 +973,14 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         let done = !store().live.lock().contains_key(id);
         let (mut data, total) = read_concat(&files, offset, max)?;
         // Don't split a UTF-8 character across reads.
+        let end = offset.checked_add(u64::try_from(data.len())?).context("run output offset overflow")?;
         let keep = match core::str::from_utf8(&data) {
             Ok(_) => data.len(),
-            Err(e) if e.error_len().is_none() && !(done && offset + data.len() as u64 >= total) => e.valid_up_to(),
+            Err(e) if e.error_len().is_none() && !(done && end >= total) => e.valid_up_to(),
             Err(_) => data.len(),
         };
         data.truncate(keep);
-        let next = offset + data.len() as u64;
+        let next = offset.checked_add(u64::try_from(keep)?).context("run output offset overflow")?;
         let eof = next >= total;
         if !data.is_empty() || done || Instant::now() >= deadline {
             let text: &str = &String::from_utf8_lossy(&data);
@@ -840,12 +996,17 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
 fn kill(id: &str, a: H) -> Result<Value> {
     run_dir(id)?;
     let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
-    let pg = l.pid as i32;
-    unsafe { libc::kill(-pg, libc::SIGTERM) };
+    if !signal_group(&l, libc::SIGTERM).with_context(|| format!("terminate run {id}"))? {
+        return Ok(value!(in a; { "ok": true, "running": false }));
+    }
     let mut done = l.done.clone();
+    let live = Arc::downgrade(&l);
     tokio::spawn(async move {
         if tokio::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d)).await.is_err() {
-            unsafe { libc::kill(-pg, libc::SIGKILL) };
+            let Some(l) = live.upgrade() else { return };
+            if let Err(e) = signal_group(&l, libc::SIGKILL) {
+                eprintln!("kill run group: {e}");
+            }
         }
     });
     Ok(value!(in a; { "ok": true, "running": true }))
@@ -857,14 +1018,14 @@ async fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
     if let Some(l) = live {
         let mut done = l.done.clone();
         let fut = done.wait_for(|d| *d);
-        match timeout_ms {
-            Some(t) => {
-                let _ = tokio::time::timeout(Duration::from_millis(t), fut).await;
-            }
-            None => {
-                let _ = fut.await;
-            }
-        }
+        let completed = match timeout_ms {
+            Some(t) => match tokio::time::timeout(Duration::from_millis(t), fut).await {
+                Ok(completed) => completed,
+                Err(_) => return status(id, false, a),
+            },
+            None => fut.await,
+        };
+        drop(completed.with_context(|| format!("waiting for run {id} to finish"))?);
     }
     status(id, false, a)
 }
@@ -884,8 +1045,7 @@ fn handle_value(req: RunReq, a: H) -> Result<Value> {
             if let Some(r) = repl {
                 env.insert("HARNESS_REPL".into(), proto::owned(&r));
             }
-            let _g = tokio::runtime::Handle::current().enter();
-            start(
+            spawn(
                 proto::owned(&cmd),
                 cwd.as_ref().map(proto::owned),
                 env,
@@ -917,14 +1077,14 @@ pub fn run_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Valu
 
 /// `run_kill`: TERM the run's process group, KILL it 3 s later if it still runs. Call inside the runtime's blocking pool.
 pub fn run_kill(id: &str, a: H) -> Result<Value> {
-    let _g = tokio::runtime::Handle::current().enter();
+    tokio::runtime::Handle::try_current().context("run kill requires a Tokio runtime")?;
     kill(id, a)
 }
 
 /// `run_wait`: block until the run ends (or `timeout_ms` passes), then its status. Call inside the runtime's blocking
 /// pool.
 pub fn run_wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
-    tokio::runtime::Handle::current().block_on(wait(id, timeout_ms, a))
+    tokio::runtime::Handle::try_current().context("run wait requires a Tokio runtime")?.block_on(wait(id, timeout_ms, a))
 }
 
 /// `run_read`: up to `max_bytes` (1 MiB when None, at most 16 MiB) of a stream at `offset`, waiting up to `wait_ms`
@@ -953,17 +1113,19 @@ pub fn tee(path: &str) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };
-        f.write_all(&buf[..n])?;
+        let chunk = buf.get(..n).context("tee read exceeded buffer")?;
+        f.write_all(chunk)?;
         if let Some((ix, stream)) = idx.as_mut() {
             let mut rec = [0u8; IDX_REC];
-            rec[0..8].copy_from_slice(&now_ms().to_le_bytes());
-            rec[8..16].copy_from_slice(&at.to_le_bytes());
-            rec[16..20].copy_from_slice(&(n as u32).to_le_bytes());
-            rec[20] = *stream;
+            let mut record = rec.as_mut_slice();
+            record.write_all(&now_ms().to_le_bytes())?;
+            record.write_all(&at.to_le_bytes())?;
+            record.write_all(&u32::try_from(n)?.to_le_bytes())?;
+            record.write_all(&[*stream])?;
             ix.write_all(&rec)?;
         }
-        at += n as u64;
-        if pass && (stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err()) {
+        at = at.checked_add(u64::try_from(n)?).context("tee offset overflow")?;
+        if pass && (stdout.write_all(chunk).is_err() || stdout.flush().is_err()) {
             pass = false;
         }
     }
@@ -981,13 +1143,13 @@ mod tests {
     #[test]
     fn splits() {
         assert_eq!(sp("seq 1 9 | head -n3"), Some(vec![(";".into(), vec!["seq 1 9".into(), "head -n3".into()])]));
-        assert_eq!(sp("false && echo no || echo yes").unwrap().len(), 3);
-        assert_eq!(sp("echo 'a|b' \"$(x | y)\" | wc 2>&1").unwrap()[0].1.len(), 2);
-        assert_eq!(sp("cd x && { a; b; } | c").unwrap()[1].1, vec!["{ a; b; }".to_string(), "c".into()]);
+        assert_eq!(sp("false && echo no || echo yes").map(|stages| stages.len()), Some(3));
+        assert_eq!(sp("echo 'a|b' \"$(x | y)\" | wc 2>&1").as_deref().and_then(|v| v.first()).map(|s| s.1.len()), Some(2));
+        assert_eq!(sp("cd x && { a; b; } | c").and_then(|v| v.into_iter().nth(1)).map(|s| s.1), Some(vec!["{ a; b; }".to_string(), "c".into()]));
         assert!(sp("sleep 1 &").is_none());
         assert!(sp("for i in 1 2; do echo $i; done").is_none());
         assert!(sp("cat <<EOF\nx\nEOF").is_none());
         assert!(sp("a |").is_none());
-        assert_eq!(sp("a &> f; b").unwrap().len(), 2);
+        assert_eq!(sp("a &> f; b").map(|stages| stages.len()), Some(2));
     }
 }

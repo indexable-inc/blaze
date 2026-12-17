@@ -110,15 +110,22 @@ fn the_genuine_ones_are_accepted() {
 
 #[test]
 fn a_byte_flipped_in_the_message_is_refused() {
-    // A key list's serial (byte 16), a statement's record count, a head's generation (byte 16):
-    // each covered by the signature and checked by nothing before it.
+    // The builder key covers both issue times, so the changed timestamp reaches
+    // signature verification just like the list serial and head generation.
     let ledger = Ledger::new(alloc());
     let list = KeyList::decode("keys", &flipped(fixture("key_list"), 16), NS, &[key("anchor")], alloc(), &ledger).expect_err("refused");
     assert_eq!(list.why, Why::Signature(Ed::Mismatch));
     let mut changed = statement("statement");
-    changed.records ^= 1;
+    changed.issued ^= 1;
     assert_eq!(statement_refused(&changed), Refused::Signature { signer: key("builder").0 });
     assert_eq!(head_refused(&flipped(fixture("head"), 16)), SignatureWhy::Invalid(Ed::Mismatch));
+}
+
+#[test]
+fn a_record_count_mismatch_is_refused_before_signature_verification() {
+    let mut changed = statement("statement");
+    changed.records ^= 1;
+    assert_eq!(statement_refused(&changed), Refused::Untrusted { signer: changed.signer });
 }
 
 #[test]

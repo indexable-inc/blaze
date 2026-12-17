@@ -3,12 +3,24 @@
 
 use core::cmp::Ordering;
 
-use blaze_manifest::layout::{ArtifactSpec, DepKind, Member, PackageMeta, Source};
+use blaze_manifest::layout::{ArtifactSpec, DepKind, GitRef, Member, PackageMeta, Source};
 use blaze_own::{Alloc, String};
 use edition::PackageEdition;
 
 use crate::{Scratch, Text, scratch_capacity};
 use crate::extra::Extra;
+
+/// Target requirements and (possibly inherited) dependency requests are sets.
+/// Canonicalize once before scheduling edges and hashing the package facts.
+pub(crate) fn feature_names<'a>(names: &[Text<'_>], alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
+    let mut out = scratch_capacity(names.len(), alloc);
+    for name in names {
+        out.push(String::from_str_in(name, alloc));
+    }
+    out.as_mut_slice().sort_unstable();
+    out.dedup();
+    out
+}
 
 /// One value of a feature's list, as the Cargo Book's "Features" chapter spells them.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -56,11 +68,9 @@ pub enum Platform<'a> {
 
 impl<'a> Platform<'a> {
     pub fn parse(key: &str, alloc: Alloc<'a>) -> Platform<'a> {
-        let trimmed = key.trim();
-        // An unclosed `cfg(` stays a predicate, so its parse names the error.
-        match trimmed.strip_prefix("cfg(") {
-            Some(rest) => Platform::Cfg(String::from_str_in(rest.strip_suffix(')').unwrap_or(rest), alloc)),
-            None => Platform::Triple(String::from_str_in(trimmed, alloc)),
+        match blaze_manifest::rustflags::platform_predicate(key) {
+            Some(predicate) => Platform::Cfg(String::from_str_in(predicate, alloc)),
+            None => Platform::Triple(String::from_str_in(key.trim(), alloc)),
         }
     }
 }
@@ -80,6 +90,7 @@ pub enum DepSource<'a> {
     OutsideAnchor { path: Text<'a> },
     /// From a registry, with its requirement (`None`: `*`).
     Registry { req: Option<Text<'a>> },
+    /// Repository and optional ?branch=, ?tag= or ?rev= with the manifest's literal value.
     Git { url: Text<'a> },
 }
 
@@ -180,21 +191,19 @@ impl<'a> Package<'a> {
         let own = |s: &str| String::from_str_in(s, alloc);
         let relative = |root: &str| {
             let dir = member.dir.as_str();
-            match dir.is_empty() {
-                true => own(root),
-                false => own(root.strip_prefix(dir).and_then(|r| r.strip_prefix('/')).unwrap_or(root)),
+            if dir.is_empty() {
+                return own(root);
+            }
+            match root.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
+                Some(local) => own(local),
+                // A shared target can be outside the package but inside the layout anchor.
+                None => blaze_manifest::layout::meta::relative_to(root, dir, alloc),
             }
         };
         let lib = member.lib.as_ref().map(|lib| Lib { crate_name: own(&lib.name), root: relative(&lib.root), proc_macro: lib.proc_macro });
         let mut bins = scratch_capacity(member.bins.len(), alloc);
         for bin in member.bins.iter() {
-            let mut required_features = scratch_capacity(bin.required_features.len(), alloc);
-            for feature in bin.required_features.iter() {
-                required_features.push(own(feature));
-            }
-            // Sorted at the boundary, as an extra's are: the written order means nothing.
-            required_features.sort_unstable_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
-            required_features.dedup();
+            let required_features = feature_names(bin.required_features.as_slice(), alloc);
             bins.push(Bin { name: own(&bin.name), root: relative(&bin.root), required_features });
         }
         // The layout keeps every such root under the package's directory, so `relative` never
@@ -211,18 +220,32 @@ impl<'a> Package<'a> {
             }
             features.push(FeatureDef { name: own(&feature.name), values });
         }
-        features.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        features.as_mut_slice().sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         let mut deps = scratch_capacity(member.dependencies.len(), alloc);
         for dep in member.dependencies.iter() {
-            let mut wanted = scratch_capacity(dep.features.len(), alloc);
-            for feature in dep.features.iter() {
-                wanted.push(own(feature));
-            }
             let source = match &dep.source {
                 Source::Member(_) | Source::Path(_) => DepSource::Path,
                 Source::Outside(path) => DepSource::OutsideAnchor { path: own(path) },
                 Source::Registry { req, .. } => DepSource::Registry { req: req.as_ref().map(|r| own(r)) },
-                Source::Git { url, .. } => DepSource::Git { url: own(url) },
+                Source::Git { url, reference } => {
+                    // Keep the reference in the source identity that resolution and its digest share.
+                    let url = match reference {
+                        GitRef::DefaultBranch => own(url),
+                        GitRef::Branch(value) => blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{url}?branch={value}"),
+                        ),
+                        GitRef::Tag(value) => blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{url}?tag={value}"),
+                        ),
+                        GitRef::Rev(value) => blaze_own::text::format(
+                            alloc,
+                            core::format_args!("{url}?rev={value}"),
+                        ),
+                    };
+                    DepSource::Git { url }
+                }
             };
             deps.push(Dep {
                 key: own(&dep.name),
@@ -231,7 +254,7 @@ impl<'a> Package<'a> {
                 platform: dep.target.as_ref().map(|t| Platform::parse(t, alloc)),
                 optional: dep.optional,
                 default_features: dep.default_features,
-                features: wanted,
+                features: feature_names(dep.features.as_slice(), alloc),
                 source,
                 artifact: dep.artifact.as_ref().map(|a| a.clone_in(alloc)),
             });
@@ -257,7 +280,7 @@ impl<'a> Package<'a> {
 
     /// The index of the feature `name`.
     pub fn feature(&self, name: &str) -> Option<usize> {
-        self.features.binary_search_by(|f| f.name.as_str().cmp(name)).ok()
+        self.features.as_slice().binary_search_by(|f| f.name.as_str().cmp(name)).ok()
     }
 
     pub fn is_proc_macro(&self) -> bool {
@@ -311,13 +334,13 @@ pub struct TargetDesc<'a> {
 impl<'a> TargetDesc<'a> {
     pub fn new(triple: &str, atoms: impl IntoIterator<Item = CfgAtom<'a>>, alloc: Alloc<'a>) -> TargetDesc<'a> {
         let mut cfg = with alloc = alloc { Scratch::from_iter(atoms) };
-        cfg.sort_unstable();
+        cfg.as_mut_slice().sort_unstable();
         cfg.dedup();
         TargetDesc { triple: String::from_str_in(triple, alloc), cfg }
     }
 
     fn has(&self, name: &str, value: Option<&str>) -> bool {
-        self.cfg.binary_search_by(|atom| atom.key().cmp(&(name, value))).is_ok()
+        self.cfg.as_slice().binary_search_by(|atom| atom.key().cmp(&(name, value))).is_ok()
     }
 
     /// Whether `platform` holds here; a predicate that does not parse is an error naming it.
@@ -326,7 +349,7 @@ impl<'a> TargetDesc<'a> {
             Platform::Triple(triple) => return Ok(*triple == self.triple),
             Platform::Cfg(predicate) => predicate.as_str(),
         };
-        blaze_cond::cfg::holds(predicate, |atom| self.has(atom.name, atom.value))
+        crate::cfg_matrix::holds(predicate, |atom| self.has(atom.name, atom.value))
     }
 }
 

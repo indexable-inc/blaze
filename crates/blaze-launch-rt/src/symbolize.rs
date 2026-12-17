@@ -52,7 +52,7 @@ impl<const CAP: usize> InlineText<CAP> {
             len -= 1;
         }
         let mut bytes = [0u8; CAP];
-        bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
+        bytes.split_at_mut(len).0.copy_from_slice(text.as_bytes().split_at(len).0);
         Self {
             bytes,
             len: u16::try_from(len).unwrap_or(u16::MAX),
@@ -62,7 +62,7 @@ impl<const CAP: usize> InlineText<CAP> {
     /// Returns the stored UTF-8 slice.
     pub fn as_str(&self) -> &str {
         let len = usize::from(self.len).min(CAP);
-        core::str::from_utf8(&self.bytes[..len]).unwrap_or("")
+        core::str::from_utf8(self.bytes.split_at(len).0).unwrap_or("")
     }
 
     /// Returns the raw UTF-8 bytes.
@@ -260,7 +260,7 @@ impl<const N: usize> JitCodeTable<N> {
 
     /// Active sorted slice of entries.
     pub fn entries(&self) -> &[JitCodeEntry] {
-        &self.entries[..self.len]
+        self.entries.split_at(self.len).0
     }
 
     /// Inserts `entry`, maintaining strict ascending non-overlapping order by `pc_start`.
@@ -272,40 +272,32 @@ impl<const N: usize> JitCodeTable<N> {
             return Err(CodeTableError::Full { capacity: N });
         }
         // Fast path: monotonic ascending append (common case for bump-allocated code arenas).
-        if self.len == 0 || self.entries[self.len - 1].pc_end <= entry.pc_start {
-            self.entries[self.len] = *entry;
-            self.len += 1;
-            return Ok(());
-        }
-        let active = &self.entries[..self.len];
-        let pos = active.partition_point(|existing| existing.pc_start < entry.pc_start);
-        if let Some(prev_idx) = pos.checked_sub(1)
-            && self.entries[prev_idx].pc_end > entry.pc_start
+        let active = self.entries();
+        let pos = if active.last().is_none_or(|last| last.pc_end <= entry.pc_start) {
+            self.len
+        } else {
+            active.partition_point(|existing| existing.pc_start < entry.pc_start)
+        };
+        let (before, after) = active.split_at(pos);
+        if before.last().is_some_and(|prev| prev.pc_end > entry.pc_start)
+            || after.first().is_some_and(|next| entry.pc_end > next.pc_start)
         {
             return Err(CodeTableError::Overlap {
                 pc_start: entry.pc_start,
                 pc_end: entry.pc_end,
             });
         }
-        if pos < self.len && entry.pc_end > self.entries[pos].pc_start {
-            return Err(CodeTableError::Overlap {
-                pc_start: entry.pc_start,
-                pc_end: entry.pc_end,
-            });
+        let mut carry = *entry;
+        for slot in self.entries.iter_mut().take(self.len + 1).skip(pos) {
+            core::mem::swap(slot, &mut carry);
         }
-        let mut idx = self.len;
-        while idx > pos {
-            self.entries[idx] = self.entries[idx - 1];
-            idx -= 1;
-        }
-        self.entries[pos] = *entry;
         self.len += 1;
         Ok(())
     }
 
     /// `O(log N)` binary search for the entry covering `pc`.
     pub fn lookup(&self, pc: usize) -> Option<&JitCodeEntry> {
-        binary_search_sorted(&self.entries[..self.len], pc)
+        binary_search_sorted(self.entries(), pc)
     }
 }
 
@@ -496,38 +488,35 @@ impl GlobalJitCodeTable {
         }
 
         let mut stored = false;
-        let mut chosen_lane: Option<usize> = None;
-        for lane in 0..GLOBAL_LANES {
-            let len = storage.lane_lens[lane].load(Ordering::Relaxed);
-            if len >= GLOBAL_LANE_CAP {
-                continue;
-            }
+        let mut chosen_lane = None;
+        for ((slots, count), end) in storage.lanes.iter()
+            .zip(&storage.lane_lens)
+            .zip(&storage.lane_max_end)
+        {
+            let len = count.load(Ordering::Relaxed);
+            let Some(slot) = slots.get(len) else { continue };
             if len == 0 {
                 if chosen_lane.is_none() {
-                    chosen_lane = Some(lane);
+                    chosen_lane = Some((slot, len, count, end));
                 }
-                continue;
-            }
-            let max_end = storage.lane_max_end[lane].load(Ordering::Relaxed);
-            if max_end <= entry.pc_start {
-                chosen_lane = Some(lane);
+            } else if end.load(Ordering::Relaxed) <= entry.pc_start {
+                chosen_lane = Some((slot, len, count, end));
                 break;
             }
         }
 
-        if let Some(lane) = chosen_lane {
-            let len = storage.lane_lens[lane].load(Ordering::Relaxed);
-            let slot_ptr = storage.lanes[lane][len].get();
+        if let Some((slot, len, count, end)) = chosen_lane {
+            let slot_ptr = slot.get();
             // SAFETY: `writer_busy` serializes all writes; `len` is at or above `lane_lens[lane]`,
             // so no concurrent reader observes this slot until the `Release` store below.
             unsafe { slot_ptr.write(*entry) };
-            storage.lane_max_end[lane].store(entry.pc_end, Ordering::Relaxed);
-            storage.lane_lens[lane].store(len + 1, Ordering::Release);
+            end.store(entry.pc_end, Ordering::Relaxed);
+            count.store(len + 1, Ordering::Release);
             stored = true;
         } else {
             let ov_len = storage.overflow_len.load(Ordering::Relaxed);
-            if ov_len < GLOBAL_OVERFLOW_CAP {
-                let slot_ptr = storage.overflow[ov_len].get();
+            if let Some(slot) = storage.overflow.get(ov_len) {
+                let slot_ptr = slot.get();
                 // SAFETY: `writer_busy` serializes all writes; `ov_len` is unpublished until
                 // the `Release` store below.
                 unsafe { slot_ptr.write(*entry) };
@@ -555,8 +544,8 @@ impl GlobalJitCodeTable {
             return false;
         }
         let len = storage.evicted_len.load(Ordering::Relaxed);
-        let stored = if len < GLOBAL_EVICTED_CAP {
-            let slot_ptr = storage.evicted[len].get();
+        let stored = if let Some(slot) = storage.evicted.get(len) {
+            let slot_ptr = slot.get();
             // SAFETY: `writer_busy` serializes all writes; slot `len` is unpublished until the
             // `Release` store below.
             unsafe { slot_ptr.write((pc_start, pc_end)) };
@@ -583,7 +572,7 @@ impl GlobalJitCodeTable {
             .evicted_len
             .load(Ordering::Acquire)
             .min(GLOBAL_EVICTED_CAP);
-        for slot in &storage.evicted[..len] {
+        for slot in storage.evicted.iter().take(len) {
             // SAFETY: slot index `< len` was written before `evicted_len` Release-published it
             // and is never modified again.
             let (lo, hi) = unsafe { *slot.get() };
@@ -609,30 +598,31 @@ impl GlobalJitCodeTable {
             .overflow_len
             .load(Ordering::Acquire)
             .min(GLOBAL_OVERFLOW_CAP);
-        for slot in storage.overflow[..ov_len].iter().rev() {
+        for slot in storage.overflow.iter().take(ov_len).rev() {
             // SAFETY: published slot `< ov_len` is immutable.
             let entry = unsafe { &*slot.get() };
             if entry.contains(pc) {
                 return Some(*entry);
             }
         }
-        for lane in (0..GLOBAL_LANES).rev() {
-            let len = storage.lane_lens[lane]
+        for (slots, count) in storage.lanes.iter().zip(&storage.lane_lens).rev() {
+            let len = count
                 .load(Ordering::Acquire)
                 .min(GLOBAL_LANE_CAP);
             if len == 0 {
                 continue;
             }
-            let base = storage.lanes[lane][..len]
-                .as_ptr()
-                .cast::<JitCodeEntry>();
-            // SAFETY: `UnsafeCell<JitCodeEntry>` is `#[repr(transparent)]` over `JitCodeEntry`,
-            // `base` carries provenance over all `len` elements of `lanes[lane][..len]`, and
-            // slots `0..len` were fully written before `lane_lens[lane]` Release-published them
-            // and are never written again.
-            let slice = unsafe { core::slice::from_raw_parts(base, len) };
-            if let Some(found) = binary_search_sorted(slice, pc) {
-                return Some(*found);
+            let published = slots.get(..len)?;
+            let end = published.partition_point(|slot| {
+                // SAFETY: the acquired length covers only initialized, immutable entries.
+                unsafe { (*slot.get()).pc_start <= pc }
+            });
+            if let Some(slot) = published.get(..end)?.last() {
+                // SAFETY: this slot is in the same immutable published prefix.
+                let entry = unsafe { &*slot.get() };
+                if entry.contains(pc) {
+                    return Some(*entry);
+                }
             }
         }
         None
@@ -768,10 +758,8 @@ pub fn walk_jit_frames(
     }
 
     let mut n = 0usize;
-    if let Some(pc) = fault_pc
-        && pc != 0
-    {
-        out[n] = WalkedFrame {
+    if let (Some(pc), Some(first)) = (fault_pc.filter(|&pc| pc != 0), out.first_mut()) {
+        *first = WalkedFrame {
             pc,
             fp: initial_fp,
             observed_frame_bytes: 0,
@@ -830,15 +818,16 @@ pub fn walk_jit_frames(
         } else {
             0
         };
-        if n > 0 && out[n - 1].observed_frame_bytes == 0 {
-            out[n - 1].observed_frame_bytes = observed_delta;
+        if let Some(prev) = out.get_mut(..n).and_then(|frames| frames.last_mut()).filter(|prev| prev.observed_frame_bytes == 0) {
+            prev.observed_frame_bytes = observed_delta;
         }
 
         if ret_pc == 0 {
             break FrameWalkStop::Top;
         }
 
-        out[n] = WalkedFrame {
+        let Some(slot) = out.get_mut(n) else { break FrameWalkStop::FrameCap };
+        *slot = WalkedFrame {
             pc: ret_pc,
             fp: next_fp,
             observed_frame_bytes: 0,
@@ -1021,7 +1010,7 @@ pub fn analyze_crash_frames(
         total_frame_bytes = total_frame_bytes.saturating_add(u64::from(eff_bytes));
 
         let mut matched = false;
-        for slot in &mut buckets[..bucket_len] {
+        for slot in buckets.iter_mut().take(bucket_len) {
             let same_key = key != [0; 16] && slot.item_key == key;
             let same_zero_key_sym =
                 key == [0; 16] && slot.item_key == [0; 16] && slot.sym_hash == sym_hash;
@@ -1032,8 +1021,8 @@ pub fn analyze_crash_frames(
                 break;
             }
         }
-        if !matched && bucket_len < MAX_BLAME_BUCKETS {
-            buckets[bucket_len] = BlameSlot {
+        if let Some(slot) = buckets.get_mut(bucket_len).filter(|_| !matched) {
+            *slot = BlameSlot {
                 item_key: key,
                 sym_hash,
                 total_bytes: u64::from(eff_bytes),
@@ -1046,7 +1035,7 @@ pub fn analyze_crash_frames(
     }
 
     let mut winner: Option<&BlameSlot> = None;
-    for slot in &buckets[..bucket_len] {
+    for slot in buckets.iter().take(bucket_len) {
         if !slot.occupied || slot.total_bytes == 0 {
             continue;
         }
@@ -1106,7 +1095,7 @@ pub fn analyze_crash_frames(
         (Some((lo, hi)), None) if fault_class == FaultClass::StackGuardPage && hi > lo => {
             u64::try_from(hi - lo).unwrap_or(u64::MAX)
         }
-        _ => total_frame_bytes,
+        (None, _) | (Some(_), Some(_)) | (Some(_), None) => total_frame_bytes,
     };
 
     CrashAnalysis {
@@ -1149,18 +1138,17 @@ impl<'a> BufWriter<'a> {
     fn dec(&mut self, mut value: u64) {
         let mut digits = [0u8; 20];
         let mut n = 0usize;
-        loop {
+        for digit in &mut digits {
             let rem = u8::try_from(value % 10).unwrap_or(0);
-            digits[n] = b'0' + rem;
+            *digit = b'0' + rem;
             n += 1;
             value /= 10;
             if value == 0 {
                 break;
             }
         }
-        while n > 0 {
-            n -= 1;
-            self.bytes(&[digits[n]]);
+        for digit in digits.iter().take(n).rev() {
+            self.bytes(core::slice::from_ref(digit));
         }
     }
 
@@ -1233,8 +1221,8 @@ pub fn format_crash_report(
     w.str(analysis.fault_class.hint());
     w.str(")\n");
 
-    if analysis.fault_class == FaultClass::StackGuardPage
-        && let Some(ref offender) = analysis.top_offender
+    if let (FaultClass::StackGuardPage, Some(offender)) =
+        (analysis.fault_class, analysis.top_offender.as_ref())
     {
         w.str("stack overflow: ");
         w.human_bytes(analysis.stack_used_bytes);
@@ -1305,14 +1293,9 @@ pub fn format_crash_report(
 /// Formats a compact fallback symbol name `fn_<16 hex chars>` for runtime rows that only carry a
 /// 32-byte symbol hash.
 pub fn fallback_symbol_name(symbol_hash: &[u8; 32]) -> InlineText<SYMBOL_TEXT_CAP> {
-    let mut buf = [0u8; 3 + 16];
-    buf[0] = b'f';
-    buf[1] = b'n';
-    buf[2] = b'_';
-    for (i, &byte) in symbol_hash[..8].iter().enumerate() {
-        let pair = blaze_hex::byte(byte);
-        buf[3 + i * 2] = pair[0];
-        buf[3 + i * 2 + 1] = pair[1];
+    let mut buf = *b"fn_0000000000000000";
+    for (dest, byte) in buf.iter_mut().skip(3).zip(symbol_hash.iter().flat_map(|&b| blaze_hex::byte(b))) {
+        *dest = byte;
     }
     let text = core::str::from_utf8(&buf).unwrap_or("fn_unknown");
     InlineText::from_str(text)

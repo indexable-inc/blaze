@@ -15,13 +15,10 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::cmp::Ordering;
 
-use blaze_own::cap::{String, Vec};
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, replace_linear};
+use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 /// Per-core cumulative CPU tick counters from the OS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +27,18 @@ pub struct CoreTicks {
     pub system: u64,
     pub idle: u64,
     pub nice: u64,
+}
+
+// Shell widens Mach's u32 scheduler ticks to u64. On a decrease, only accept
+// a wrap if forward progress is less than half the source counter's range.
+// A small backwards step is a reset and contributes no ticks.
+#[blaze::pure]
+fn tick_delta(current: u64, previous: u64, range: u128) -> u128 {
+    if current >= previous {
+        return u128::from(current - previous);
+    }
+    let delta = range - u128::from(previous) + u128::from(current);
+    if delta < range / 2 { delta } else { 0 }
 }
 
 /// Raw GPU utilization and memory counters for one sample.
@@ -103,11 +112,39 @@ impl RawMemSample {
     /// Percentage of total physical memory currently in use (`0.0..=100.0`).
     #[inline]
     pub fn used_pct(self) -> f32 {
-        if self.total_bytes == 0 {
-            return 0.0;
-        }
-        ((self.used_bytes() as f64 / self.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+        counter_pct(u128::from(self.used_bytes()), u128::from(self.total_bytes), 100.0)
     }
+}
+
+// Keep the leading 64 bits and a sticky low bit so discarding the tail
+// cannot turn a value above a rounding midpoint into an exact tie.
+#[blaze::pure]
+fn u128_to_f64(value: u128) -> f64 {
+    let shift = 64u32.saturating_sub(value.leading_zeros());
+    let top = value >> shift;
+    let sticky = u128::from((top << shift) != value);
+    let high = u32::try_from(top >> 32).unwrap_or(u32::MAX);
+    let low = u32::try_from((top | sticky) & u128::from(u32::MAX)).unwrap_or(u32::MAX);
+    let scale = f64::from_bits((1023 + u64::from(shift)) << 52);
+    (f64::from(high) * 4_294_967_296.0 + f64::from(low)) * scale
+}
+
+// Round once after division. A process can consume more than one core.
+#[blaze::pure]
+fn counter_pct(active: u128, total: u128, ceiling: f32) -> f32 {
+    if total == 0 || active == 0 {
+        return 0.0;
+    }
+    let pct = (u128_to_f64(active) / u128_to_f64(total)) * 100.0;
+    if pct >= f64::from(ceiling) {
+        return ceiling;
+    }
+    // 100 / 2^128 exceeds f32::MIN_POSITIVE, so the result is normal.
+    // Rebase the exponent and round away 29 fraction bits, ties to even.
+    let bits = pct.to_bits() - ((1023u64 - 127) << 52);
+    let odd = (bits >> 29) & 1;
+    let rounded = (bits + (1 << 28) - 1 + odd) >> 29;
+    f32::from_bits(u32::try_from(rounded).unwrap_or(f32::MAX.to_bits()))
 }
 
 /// Raw per-process counters collected by the host driver for one snapshot.
@@ -236,7 +273,8 @@ impl<const N: usize> HistoryRing<N> {
             let c = v.clamp(0.0, 100.0);
             if c == 0.0 { 0.0 } else { c }
         };
-        self.buf[self.head] = clamped;
+        let Some(slot) = self.buf.get_mut(self.head) else { return };
+        *slot = clamped;
         self.head = (self.head + 1) % N;
         if self.len < N {
             self.len += 1;
@@ -262,7 +300,7 @@ impl<const N: usize> HistoryRing<N> {
             return 0.0;
         }
         let start = if self.len < N { 0 } else { self.head };
-        self.buf[(start + chronological_idx) % N]
+        self.buf.get((start + chronological_idx) % N).map_or(0.0, |&v| v)
     }
 
     /// Returns the most recently pushed sample, or `0.0` when empty.
@@ -271,7 +309,7 @@ impl<const N: usize> HistoryRing<N> {
         if N == 0 || self.len == 0 {
             return 0.0;
         }
-        self.buf[(self.head + N - 1) % N]
+        self.get(self.len - 1)
     }
 }
 
@@ -316,21 +354,24 @@ impl<'a> DropWith<Alloc<'a>> for ProcessRow {
     }
 }
 
+#[blaze::pure]
+fn app_stem(component: &str) -> Option<&str> {
+    match component.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case("app") => Some(stem),
+        Some(_) | None => None,
+    }
+}
+
 /// Finds the outermost `.app` bundle directory containing `exe_path`, so nested helper apps
 /// (such as `Google Chrome Helper (GPU).app`) inherit their parent app's icon.
 pub fn extract_app_bundle_path(exe_path: &str) -> Option<&str> {
-    let bytes = exe_path.as_bytes();
-    let mut seg_start = 0usize;
-    while seg_start < bytes.len() {
-        let seg_end = match bytes[seg_start..].iter().position(|&b| b == b'/') {
-            Some(rel) => seg_start + rel,
-            None => bytes.len(),
-        };
-        let seg_len = seg_end - seg_start;
-        if seg_len > 4 && bytes[seg_end - 4..seg_end].eq_ignore_ascii_case(b".app") {
-            return Some(&exe_path[..seg_end]);
+    let mut start = 0;
+    for segment in exe_path.split_inclusive('/') {
+        let component = segment.trim_end_matches('/');
+        if app_stem(component).is_some() {
+            return exe_path.get(..start + component.len());
         }
-        seg_start = seg_end.saturating_add(1);
+        start += segment.len();
     }
     None
 }
@@ -343,11 +384,7 @@ pub fn app_display_name(bundle_path: &str) -> &str {
         Some((_, name)) => name,
         None => trimmed,
     };
-    if last.len() > 4 && last.as_bytes()[last.len() - 4..].eq_ignore_ascii_case(b".app") {
-        &last[..last.len() - 4]
-    } else {
-        last
-    }
+    app_stem(last).unwrap_or(last)
 }
 
 #[inline]
@@ -372,10 +409,7 @@ pub fn path_is_within(path: &str, folder: &str) -> bool {
     if folder == "/" {
         return path.starts_with('/');
     }
-    path == folder
-        || (path.len() > folder.len()
-            && path.starts_with(folder)
-            && path.as_bytes()[folder.len()] == b'/')
+    path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Returns `"."` if `path` equals `folder`, the relative subpath (e.g. `"crates/blaze-shell"`)
@@ -396,11 +430,11 @@ pub fn relative_subpath<'a>(path: &'a str, folder: &str) -> &'a str {
         }
         return path;
     }
-    if trimmed_path.len() > trimmed_folder.len()
-        && trimmed_path.starts_with(trimmed_folder)
-        && trimmed_path.as_bytes()[trimmed_folder.len()] == b'/'
+    if let Some(rest) = trimmed_path
+        .strip_prefix(trimmed_folder)
+        .and_then(|suffix| suffix.strip_prefix('/'))
     {
-        let rest = trimmed_path[trimmed_folder.len() + 1..].trim_start_matches('/');
+        let rest = rest.trim_start_matches('/');
         return if rest.is_empty() { "." } else { rest };
     }
     path
@@ -485,9 +519,12 @@ impl<'a> DropWith<Alloc<'a>> for FolderProcSummary {
 
 #[derive(Clone, Copy, Debug)]
 struct PrevProcCounters {
+    first_index: usize,
+    start_time_secs: u64,
     cpu_time_ns: u64,
     gpu_time_ns: u64,
-    disk_bytes: u64,
+    disk_read_bytes: u64,
+    disk_write_bytes: u64,
 }
 
 struct ComputedProc {
@@ -519,21 +556,21 @@ impl<'a> DropWith<Alloc<'a>> for ComputedProc {
 /// Pure sans-IO system & process monitor state machine.
 pub struct SysMonEngine<'a> {
     // The shell stores the engine in ordinary containers with no ambient allocator.
-    state: LinearGuard<MonitorState<'a>, for<'b> fn(MonitorState<'b>)>,
+    owner: LinearGuard<(MonitorState, Alloc<'a>), for<'b> fn((MonitorState, Alloc<'b>))>,
 }
 
-struct MonitorState<'a> {
+struct MonitorState {
     tree_mode: bool,
     sort: SortColumn,
     ascending: bool,
     paused: bool,
     filter: String,
-    collapsed: ABTreeSet<'a, u32>,
+    collapsed: BTreeSet<u32>,
     sample_count: u64,
     prev_timestamp_ns: Option<u64>,
     wall_time_secs: u64,
     prev_cores: Vec<CoreTicks>,
-    prev_procs: ABTreeMap<'a, u32, PrevProcCounters>,
+    prev_procs: BTreeMap<u32, PrevProcCounters>,
     core_utils: Vec<f32>,
     total_cpu_pct: f32,
     gpu: RawGpuSample,
@@ -562,12 +599,12 @@ impl<'a> SysMonEngine<'a> {
             ascending: false,
             paused: false,
             filter: String::new(),
-            collapsed: BTreeSet::new_in(alloc),
+            collapsed: BTreeSet::new(),
             sample_count: 0,
             prev_timestamp_ns: None,
             wall_time_secs: 0,
             prev_cores: Vec::new(),
-            prev_procs: BTreeMap::new_in(alloc),
+            prev_procs: BTreeMap::new(),
             core_utils: Vec::new(),
             total_cpu_pct: 0.0,
             gpu: RawGpuSample::empty(),
@@ -584,7 +621,7 @@ impl<'a> SysMonEngine<'a> {
             computed_procs: Vec::new(),
             rows: Vec::new(),
         };
-        Self { state: LinearGuard::new(state, release_monitor) }
+        Self { owner: LinearGuard::new((state, alloc), release_monitor) }
     }
 
     /// Ingests a new raw system snapshot, updating deltas, history rings, and rendered rows.
@@ -592,155 +629,163 @@ impl<'a> SysMonEngine<'a> {
     /// When `paused()` is `true`, snapshots are ignored except for the very first snapshot so the
     /// initial view is never blank.
     ///
+    /// Ignore repeated or stale timestamps so they cannot replace the delta baseline.
+    /// For duplicate PIDs the first observation supplies both counters and display data.
     /// Construct the snapshot with the same allocator used for this engine.
     pub fn ingest(&mut self, #[blaze::consumes] snap: RawSnapshot) {
-        let alloc = *self.state.prev_procs.allocator();
-        with alloc = alloc { self.state.apply_snapshot(snap) }
+        with alloc = self.owner.1 { self.owner.0.apply_snapshot(snap) }
     }
 
     /// Sets the active sort column. Clicking the same column toggles ascending/descending;
     /// switching to a new column defaults to ascending for `Pid`/`Name` and descending for
     /// `Cpu`/`Gpu`/`Mem`.
     pub fn set_sort(&mut self, col: SortColumn) {
-        if self.state.sort == col {
-            self.state.ascending = !self.state.ascending;
+        let (state, alloc) = &mut *self.owner;
+        if state.sort == col {
+            state.ascending = !state.ascending;
         } else {
-            self.state.sort = col;
-            self.state.ascending = matches!(col, SortColumn::Pid | SortColumn::Name);
+            state.sort = col;
+            state.ascending = matches!(col, SortColumn::Pid | SortColumn::Name);
         }
-        self.state.rebuild_rows();
+        state.rebuild_rows(*alloc);
     }
 
     /// Toggles between process tree mode and flat list mode, rebuilding rows immediately.
     pub fn toggle_tree_mode(&mut self) {
-        self.state.tree_mode = !self.state.tree_mode;
-        self.state.rebuild_rows();
+        let (state, alloc) = &mut *self.owner;
+        state.tree_mode = !state.tree_mode;
+        state.rebuild_rows(*alloc);
     }
 
     /// Toggles pause state for future snapshots.
     pub fn toggle_pause(&mut self) {
-        self.state.paused = !self.state.paused;
+        self.owner.0.paused = !self.owner.0.paused;
     }
 
     /// Toggles collapse state for `pid` in tree mode, rebuilding rows immediately.
     pub fn toggle_collapse(&mut self, pid: u32) {
-        if !self.state.collapsed.remove(&pid) {
-            self.state.collapsed.insert(pid);
+        let (state, alloc) = &mut *self.owner;
+        with alloc = *alloc {
+            if !state.collapsed.remove(&pid) {
+                state.collapsed.insert(pid);
+            }
         }
-        self.state.rebuild_rows();
+        state.rebuild_rows(*alloc);
     }
 
     /// Updates the case-insensitive filter query and rebuilds rows immediately.
     pub fn set_filter(&mut self, query: &str) {
-        self.state.filter.clear();
-        let alloc = *self.state.prev_procs.allocator();
-        with alloc = alloc { self.state.filter.push_str(query); }
-        self.state.rebuild_rows();
+        let (state, alloc) = &mut *self.owner;
+        with alloc = *alloc {
+            state.filter.clear();
+            state.filter.push_str(query);
+        }
+        state.rebuild_rows(*alloc);
     }
 
     #[inline]
     pub fn filter(&self) -> &str {
-        self.state.filter.as_str()
+        self.owner.0.filter.as_str()
     }
 
     #[inline]
     pub fn tree_mode(&self) -> bool {
-        self.state.tree_mode
+        self.owner.0.tree_mode
     }
 
     #[inline]
     pub fn paused(&self) -> bool {
-        self.state.paused
+        self.owner.0.paused
     }
 
     #[inline]
     pub fn sort(&self) -> SortColumn {
-        self.state.sort
+        self.owner.0.sort
     }
 
     #[inline]
     pub fn ascending(&self) -> bool {
-        self.state.ascending
+        self.owner.0.ascending
     }
 
     #[inline]
     pub fn rows(&self) -> &[ProcessRow] {
-        self.state.rows.as_slice()
+        self.owner.0.rows.as_slice()
     }
 
     #[inline]
     pub fn core_utils(&self) -> &[f32] {
-        self.state.core_utils.as_slice()
+        self.owner.0.core_utils.as_slice()
     }
 
     #[inline]
     pub fn total_cpu_pct(&self) -> f32 {
-        self.state.total_cpu_pct
+        self.owner.0.total_cpu_pct
     }
 
     #[inline]
     pub fn gpu(&self) -> &RawGpuSample {
-        &self.state.gpu
+        &self.owner.0.gpu
     }
 
     #[inline]
     pub fn mem(&self) -> RawMemSample {
-        self.state.mem
+        self.owner.0.mem
     }
 
     #[inline]
     pub fn cpu_history(&self) -> &HistoryRing<64> {
-        &self.state.cpu_history
+        &self.owner.0.cpu_history
     }
 
     #[inline]
     pub fn gpu_history(&self) -> &HistoryRing<64> {
-        &self.state.gpu_history
+        &self.owner.0.gpu_history
     }
 
     #[inline]
     pub fn gpu_renderer_history(&self) -> &HistoryRing<64> {
-        &self.state.gpu_renderer_history
+        &self.owner.0.gpu_renderer_history
     }
 
     #[inline]
     pub fn gpu_tiler_history(&self) -> &HistoryRing<64> {
-        &self.state.gpu_tiler_history
+        &self.owner.0.gpu_tiler_history
     }
 
     #[inline]
     pub fn mem_history(&self) -> &HistoryRing<64> {
-        &self.state.mem_history
+        &self.owner.0.mem_history
     }
 
     #[inline]
     pub fn process_count(&self) -> usize {
-        self.state.process_count
+        self.owner.0.process_count
     }
 
     #[inline]
     pub fn thread_count(&self) -> u32 {
-        self.state.thread_count
+        self.owner.0.thread_count
     }
 
     #[inline]
     pub fn load_avg(&self) -> [f32; 3] {
-        self.state.load_avg
+        self.owner.0.load_avg
     }
 
     #[inline]
     pub fn uptime_secs(&self) -> u64 {
-        self.state.uptime_secs
+        self.owner.0.uptime_secs
     }
 
     #[inline]
     pub fn wall_time_secs(&self) -> u64 {
-        self.state.wall_time_secs
+        self.owner.0.wall_time_secs
     }
 
     #[inline]
     pub fn sample_count(&self) -> u64 {
-        self.state.sample_count
+        self.owner.0.sample_count
     }
 
     /// Computes all live running processes scoped to `folder` (including subfolders,
@@ -753,7 +798,8 @@ impl<'a> SysMonEngine<'a> {
         pane_roots: &[ShellPanePid],
     ) -> FolderProcSummary using alloc: Alloc<'b> {
         let mut entries: Vec<FolderProcEntry> = Vec::new();
-        if folder.is_empty() || self.state.computed_procs.is_empty() {
+        let state = &self.owner.0;
+        if folder.is_empty() || state.computed_procs.is_empty() {
             return FolderProcSummary {
                 folder: String::from_str(folder),
                 entries,
@@ -765,29 +811,24 @@ impl<'a> SysMonEngine<'a> {
             };
         }
 
-        // Index PID -> computed_procs index (first occurrence wins).
-        let mut pid_to_idx: ABTreeMap<'b, u32, usize> = BTreeMap::new_in(alloc);
-        for (i, proc) in self.state.computed_procs.iter().enumerate() {
-            if !pid_to_idx.contains_key(&proc.pid) {
-                pid_to_idx.insert(proc.pid, i);
-            }
+        let mut by_pid = BTreeMap::new();
+        for proc in state.computed_procs.iter() {
+            by_pid.insert(proc.pid, proc);
         }
 
         // Index pane root PID -> ShellPanePid and identify panes whose root cwd is in `folder`.
-        let mut pane_by_pid: ABTreeMap<'b, u32, ShellPanePid> = BTreeMap::new_in(alloc);
-        let mut panes_in_folder: ABTreeSet<'b, u64> = BTreeSet::new_in(alloc);
-        for &root in pane_roots {
-            if !pane_by_pid.contains_key(&root.pid) {
-                pane_by_pid.insert(root.pid, root);
-            }
-            if let Some(&idx) = pid_to_idx.get(&root.pid)
-                && path_is_within(self.state.computed_procs[idx].cwd.as_str(), folder)
-            {
-                panes_in_folder.insert(root.pane_id);
+        let mut pane_by_pid = BTreeMap::new();
+        let mut panes_in_folder = BTreeSet::new();
+        for &root in pane_roots.iter().rev() {
+            pane_by_pid.insert(root.pid, root);
+            if let Some(root_proc) = by_pid.get(&root.pid) {
+                if path_is_within(root_proc.cwd.as_str(), folder) {
+                    panes_in_folder.insert(root.pane_id);
+                }
             }
         }
 
-        for proc in self.state.computed_procs.iter() {
+        for proc in state.computed_procs.iter() {
             if proc.pid == own_pid {
                 continue;
             }
@@ -798,129 +839,67 @@ impl<'a> SysMonEngine<'a> {
                         .get(&proc.pid)
                         .is_some_and(|sp| panes_in_folder.contains(&sp.pane_id)));
 
-            let via_descendant = if direct_match {
-                false
-            } else {
-                let mut matched_ancestor = false;
-                let mut visited = [0u32; MAX_ANCESTOR_DEPTH + 1];
-                visited[0] = proc.pid;
-                let mut visited_len = 1usize;
-                let mut cur = proc.ppid;
-
-                for _ in 0..MAX_ANCESTOR_DEPTH {
-                    if cur == 0 || cur == 1 || cur == own_pid {
-                        break;
-                    }
-                    if visited[..visited_len].contains(&cur) {
-                        break;
-                    }
-                    visited[visited_len] = cur;
-                    visited_len += 1;
-
-                    match pid_to_idx.get(&cur) {
-                        Some(&anc_idx) => {
-                            let anc = &self.state.computed_procs[anc_idx];
-                            if path_is_within(anc.cwd.as_str(), folder) {
-                                matched_ancestor = true;
-                                break;
-                            }
-                            if anc.cwd.is_empty()
-                                && pane_by_pid
-                                    .get(&anc.pid)
-                                    .is_some_and(|sp| panes_in_folder.contains(&sp.pane_id))
-                            {
-                                matched_ancestor = true;
-                                break;
-                            }
-                            cur = anc.ppid;
-                        }
-                        None => {
-                            if pane_by_pid
-                                .get(&cur)
-                                .is_some_and(|sp| panes_in_folder.contains(&sp.pane_id))
-                            {
-                                matched_ancestor = true;
-                            }
-                            break;
-                        }
-                    }
+            // A missing process can still be a known pane root. Keep that final PID
+            // in the walk, and never cross the shell when attributing folder membership.
+            let mut lineage = [proc; MAX_ANCESTOR_DEPTH];
+            let mut count = 0;
+            let mut cur = proc.ppid;
+            let mut below_shell = true;
+            let mut matched = direct_match;
+            for depth in 0..MAX_ANCESTOR_DEPTH {
+                if cur <= 1 || cur == proc.pid || lineage.iter().take(count).any(|p| p.pid == cur) {
+                    break;
                 }
-                if !matched_ancestor {
-                    continue;
+                below_shell &= cur != own_pid;
+                let ancestor = by_pid.get(&cur).copied();
+                if below_shell && !matched {
+                    matched = match ancestor {
+                        Some(p) if !p.cwd.is_empty() => path_is_within(p.cwd.as_str(), folder),
+                        Some(_) | None => pane_by_pid
+                            .get(&cur)
+                            .is_some_and(|sp| panes_in_folder.contains(&sp.pane_id)),
+                    };
                 }
-                true
-            };
+                let (Some(p), Some(slot)) = (ancestor, lineage.get_mut(depth)) else { break };
+                *slot = p;
+                count += 1;
+                cur = p.ppid;
+            }
+            if !matched {
+                continue;
+            }
+            let via_descendant = !direct_match;
+            let ancestors = lineage.iter().copied().take(count);
 
-            // Attribute nearest matching ShellPanePid across self -> ancestors (up to depth 32).
-            let shell_pane = if pane_by_pid.is_empty() {
-                None
-            } else {
-                let mut found = None;
-                let mut visited = [0u32; MAX_ANCESTOR_DEPTH + 1];
-                let mut visited_len = 0usize;
+            // Pane attribution includes the process itself.
+            let mut shell_pane = None;
+            if !pane_by_pid.is_empty() {
                 let mut cur = proc.pid;
                 for _ in 0..=MAX_ANCESTOR_DEPTH {
-                    if cur == 0 || cur == 1 || cur == own_pid {
+                    if cur <= 1 || cur == own_pid {
                         break;
                     }
-                    if visited[..visited_len].contains(&cur) {
-                        break;
-                    }
-                    visited[visited_len] = cur;
-                    visited_len += 1;
-
                     if let Some(&sp) = pane_by_pid.get(&cur) {
-                        found = Some(sp);
+                        shell_pane = Some(sp);
                         break;
                     }
-                    match pid_to_idx.get(&cur) {
-                        Some(&idx) => cur = self.state.computed_procs[idx].ppid,
-                        None => break,
-                    }
+                    let Some(p) = by_pid.get(&cur) else { break };
+                    cur = p.ppid;
                 }
-                found
-            };
+            }
 
             let is_hot = proc.cpu_pct >= HOT_CPU_PCT || proc.gpu_pct >= HOT_GPU_PCT;
-            let uptime_secs = if self.state.wall_time_secs > 0 && proc.start_time_secs > 0 {
-                self.state.wall_time_secs.saturating_sub(proc.start_time_secs)
+            let uptime_secs = if state.wall_time_secs > 0 && proc.start_time_secs > 0 {
+                state.wall_time_secs.saturating_sub(proc.start_time_secs)
             } else {
                 0
             };
-            let parent_name = match pid_to_idx.get(&proc.ppid) {
-                Some(&parent_idx) => {
-                    String::from_str(self.state.computed_procs[parent_idx].name.as_str())
+            let parent_name = match by_pid.get(&proc.ppid) {
+                Some(parent) if proc.ppid != 0 && proc.ppid != proc.pid => {
+                    String::from_str(parent.name.as_str())
                 }
-                None => String::new(),
+                Some(_) | None => String::new(),
             };
-
-            // Walk ancestors `[parent, grandparent, ...]` (up to MAX_ANCESTOR_DEPTH, cycle-guarded,
-            // stopping at 0, 1, or missing PID) to discover host `.app` origin & clean ancestor chain.
-            let mut ancestor_indices = [0usize; MAX_ANCESTOR_DEPTH];
-            let mut ancestor_len = 0usize;
-            {
-                let mut visited = [0u32; MAX_ANCESTOR_DEPTH + 1];
-                visited[0] = proc.pid;
-                let mut visited_len = 1usize;
-                let mut cur = proc.ppid;
-                for _ in 0..MAX_ANCESTOR_DEPTH {
-                    if cur == 0 || cur == 1 {
-                        break;
-                    }
-                    if visited[..visited_len].contains(&cur) {
-                        break;
-                    }
-                    visited[visited_len] = cur;
-                    visited_len += 1;
-                    let Some(&anc_idx) = pid_to_idx.get(&cur) else {
-                        break;
-                    };
-                    ancestor_indices[ancestor_len] = anc_idx;
-                    ancestor_len += 1;
-                    cur = self.state.computed_procs[anc_idx].ppid;
-                }
-            }
-            let ancestors = &ancestor_indices[..ancestor_len];
 
             let mut origin_app_pos: Option<usize> = None;
             let mut origin_app_bundle_path: Option<&str> = None;
@@ -928,35 +907,17 @@ impl<'a> SysMonEngine<'a> {
 
             if shell_pane.is_some() {
                 origin_app_name.push_str("blaze-shell");
-                if let Some(&own_idx) = pid_to_idx.get(&own_pid) {
-                    origin_app_bundle_path = self.state.computed_procs[own_idx].app_bundle_path.as_deref();
-                }
-                origin_app_pos = ancestors
-                    .iter()
-                    .position(|&idx| self.state.computed_procs[idx].pid == own_pid);
+                origin_app_bundle_path = by_pid.get(&own_pid).and_then(|p| p.app_bundle_path.as_deref());
+                origin_app_pos = ancestors.clone().position(|p| p.pid == own_pid);
             } else {
-                let mut found_app_pos = None;
-                for (pos, &anc_idx) in ancestors.iter().enumerate() {
-                    let anc = &self.state.computed_procs[anc_idx];
-                    if anc.pid == own_pid {
-                        continue;
-                    }
-                    if anc.app_bundle_path.is_some() {
-                        found_app_pos = Some(pos);
-                        break;
-                    }
-                }
-                if let Some(mut app_pos) = found_app_pos {
-                    let bundle = self.state.computed_procs[ancestors[app_pos]]
-                        .app_bundle_path
-                        .as_ref()
-                        .map(|p| p.as_str())
-                        .unwrap_or("");
+                let found_app = ancestors.clone().enumerate()
+                    .filter(|(_, p)| p.pid != own_pid)
+                    .find_map(|(pos, p)| p.app_bundle_path.as_deref().map(|bundle| (pos, bundle)));
+                if let Some((mut app_pos, bundle)) = found_app {
                     // Walk up through contiguous ancestors belonging to the same `.app` bundle
                     // so helper binaries inside the bundle (e.g. `Antigravity.app -> language_server`)
                     // stay visible in `origin_chain` underneath the host app.
-                    while app_pos + 1 < ancestors.len() {
-                        let next = &self.state.computed_procs[ancestors[app_pos + 1]];
+                    for next in ancestors.clone().skip(app_pos + 1) {
                         if next.pid == own_pid {
                             break;
                         }
@@ -973,8 +934,7 @@ impl<'a> SysMonEngine<'a> {
                     origin_app_bundle_path = Some(bundle.as_str());
                     origin_app_name.push_str(app_display_name(bundle.as_str()));
                 } else {
-                    for &anc_idx in ancestors.iter() {
-                        let anc = &self.state.computed_procs[anc_idx];
+                    for anc in ancestors.clone() {
                         if anc.pid == own_pid {
                             continue;
                         }
@@ -989,51 +949,39 @@ impl<'a> SysMonEngine<'a> {
 
             let mut hop_buf = [""; MAX_ANCESTOR_DEPTH];
             let mut hop_len = 0usize;
-            if !ancestors.is_empty() {
-                let start_pos = origin_app_pos.unwrap_or(ancestors.len() - 1);
-                for pos in (0..=start_pos).rev() {
-                    let is_origin_hop = origin_app_pos == Some(pos);
-                    let hop_name = if is_origin_hop {
-                        origin_app_name.as_str()
-                    } else {
-                        self.state.computed_procs[ancestors[pos]].name.as_str()
-                    };
-                    if hop_name.is_empty() || (!is_origin_hop && is_noisy_chain_wrapper(hop_name)) {
+            let mut prev = "";
+            let limit = origin_app_pos.map_or(count, |pos| pos + 1);
+            for (pos, ancestor) in ancestors.take(limit).enumerate().rev() {
+                let hop = if origin_app_pos == Some(pos) {
+                    origin_app_name.as_str()
+                } else {
+                    let name = ancestor.name.as_str();
+                    if is_noisy_chain_wrapper(name) {
                         continue;
                     }
-                    if hop_len > 0 && hop_buf[hop_len - 1].eq_ignore_ascii_case(hop_name) {
-                        continue;
+                    name
+                };
+                if !hop.is_empty() && !prev.eq_ignore_ascii_case(hop) {
+                    if let Some(slot) = hop_buf.get_mut(hop_len) {
+                        *slot = hop;
+                        hop_len += 1;
+                        prev = hop;
                     }
-                    hop_buf[hop_len] = hop_name;
-                    hop_len += 1;
                 }
             }
 
             const MAX_CHAIN_HOPS: usize = 4;
             let mut origin_chain = String::new();
-            if hop_len <= MAX_CHAIN_HOPS {
-                for (i, &hop) in hop_buf[..hop_len].iter().enumerate() {
-                    if i > 0 {
+            let keep_origin = origin_app_pos.is_some() && hop_len > MAX_CHAIN_HOPS;
+            let tail = hop_len.saturating_sub(MAX_CHAIN_HOPS - usize::from(keep_origin));
+            let mut last = "";
+            for (i, &hop) in hop_buf.iter().take(hop_len).enumerate() {
+                if (i >= tail || (i == 0 && keep_origin)) && !last.eq_ignore_ascii_case(hop) {
+                    if !origin_chain.is_empty() {
                         origin_chain.push_str(" › ");
                     }
                     origin_chain.push_str(hop);
-                }
-            } else if origin_app_pos.is_some() {
-                origin_chain.push_str(hop_buf[0]);
-                let mut prev = hop_buf[0];
-                for &hop in &hop_buf[hop_len - (MAX_CHAIN_HOPS - 1)..hop_len] {
-                    if !prev.eq_ignore_ascii_case(hop) {
-                        origin_chain.push_str(" › ");
-                        origin_chain.push_str(hop);
-                        prev = hop;
-                    }
-                }
-            } else {
-                for (i, &hop) in hop_buf[hop_len - MAX_CHAIN_HOPS..hop_len].iter().enumerate() {
-                    if i > 0 {
-                        origin_chain.push_str(" › ");
-                    }
-                    origin_chain.push_str(hop);
+                    last = hop;
                 }
             }
 
@@ -1063,10 +1011,10 @@ impl<'a> SysMonEngine<'a> {
             });
         }
 
-        // Slice sorting permutes the owners and never discards one.
-        fn sort_entries<T>(#[blaze::consumes] rows: &mut [T], compare: impl FnMut(&T, &T) -> Ordering) {
-            rows.sort_unstable_by(compare);
-        }
+        panes_in_folder.drop_with(alloc);
+        pane_by_pid.drop_with(alloc);
+        by_pid.drop_with(alloc);
+
         sort_entries(entries.as_mut_slice(), |a, b| {
             b.is_hot
                 .cmp(&a.is_hot)
@@ -1103,22 +1051,55 @@ impl<'a> SysMonEngine<'a> {
     }
 }
 
-fn release_monitor(#[blaze::consumes] state: MonitorState<'_>) {
-    let alloc = *state.prev_procs.allocator();
+// Slice sorting permutes the owners and never discards one.
+fn sort_entries<T>(#[blaze::consumes] rows: &mut [T], compare: impl FnMut(&T, &T) -> Ordering) {
+    rows.sort_unstable_by(compare);
+}
+
+fn release_monitor(#[blaze::consumes] (state, alloc): (MonitorState, Alloc<'_>)) {
+    state.prev_procs.drop_with(alloc);
     state.rows.drop_with_alloc_elems(alloc);
     state.computed_procs.drop_with_alloc_elems(alloc);
     state.gpu.drop_with(alloc);
     state.core_utils.drop_with(alloc);
     state.prev_cores.drop_with(alloc);
+    state.collapsed.drop_with(alloc);
     state.filter.drop_with(alloc);
 }
 
-impl<'a> MonitorState<'a> {
-    fn apply_snapshot(&mut self, #[blaze::consumes] mut snap: RawSnapshot) using alloc: Alloc<'a> {
-        if self.paused && self.sample_count > 0 {
-            snap.drop_with(alloc);
+impl MonitorState {
+    fn apply_snapshot(&mut self, #[blaze::consumes] snap: RawSnapshot) using alloc: Alloc<'_> {
+        let mut snap = LinearGuard::new(snap, |s| s.drop_with(alloc));
+        if (self.paused && self.sample_count > 0)
+            || self.prev_timestamp_ns.is_some_and(|prev| snap.timestamp_ns <= prev)
+        {
             return;
         }
+
+        // Keep both owners guarded until all allocations for the new baseline
+        // have succeeded. Reverse insertion makes the first PID win.
+        let mut next_prev_procs = LinearGuard::new(BTreeMap::new(), |map| map.drop_with(alloc));
+        for (first_index, proc) in snap.processes.as_mut_slice().iter_mut().enumerate().rev() {
+            next_prev_procs.insert(proc.pid, PrevProcCounters {
+                first_index,
+                start_time_secs: proc.start_time_secs,
+                cpu_time_ns: proc.cpu_time_ns,
+                gpu_time_ns: proc.gpu_time_ns,
+                disk_read_bytes: proc.disk_read_bytes,
+                disk_write_bytes: proc.disk_write_bytes,
+            });
+            if proc.app_bundle_path.is_none() {
+                if let Some(bundle) = extract_app_bundle_path(proc.exe_path.as_str()) {
+                    let path = String::from_str(bundle);
+                    replace_linear(&mut proc.app_bundle_path, Some(path)).drop_with(alloc);
+                }
+            }
+        }
+        let additional = next_prev_procs.len().saturating_sub(self.computed_procs.len());
+        self.computed_procs.reserve(additional);
+        let additional = snap.cores.len().saturating_sub(self.core_utils.len());
+        self.core_utils.reserve(additional);
+        let mut snap = LinearGuard::dismiss(snap);
 
         // 1. Per-core and aggregate CPU delta utilization.
         self.core_utils.clear();
@@ -1126,26 +1107,21 @@ impl<'a> MonitorState<'a> {
             let mut sum_active: u128 = 0;
             let mut sum_total: u128 = 0;
             for (cur, prev) in snap.cores.iter().zip(self.prev_cores.iter()) {
-                let d_user = cur.user.saturating_sub(prev.user);
-                let d_sys = cur.system.saturating_sub(prev.system);
-                let d_nice = cur.nice.saturating_sub(prev.nice);
-                let d_idle = cur.idle.saturating_sub(prev.idle);
-                let d_active = d_user.saturating_add(d_sys).saturating_add(d_nice);
-                let d_total = d_active.saturating_add(d_idle);
-                let pct = if d_total == 0 {
-                    0.0
-                } else {
-                    ((d_active as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0) as f32
-                };
-                self.core_utils.push(pct);
-                sum_active += u128::from(d_active);
-                sum_total += u128::from(d_total);
+                // A high bit in either sample establishes the width for the entire core.
+                let bits = cur.user | cur.system | cur.nice | cur.idle
+                    | prev.user | prev.system | prev.nice | prev.idle;
+                let range = if bits <= u64::from(u32::MAX) { 1u128 << 32 } else { 1u128 << 64 };
+                let d_user = tick_delta(cur.user, prev.user, range);
+                let d_sys = tick_delta(cur.system, prev.system, range);
+                let d_nice = tick_delta(cur.nice, prev.nice, range);
+                let d_idle = tick_delta(cur.idle, prev.idle, range);
+                let d_active = d_user + d_sys + d_nice;
+                let d_total = d_active + d_idle;
+                self.core_utils.push(counter_pct(d_active, d_total, 100.0));
+                sum_active += d_active;
+                sum_total += d_total;
             }
-            self.total_cpu_pct = if sum_total == 0 {
-                0.0
-            } else {
-                ((sum_active as f64 / sum_total as f64) * 100.0).clamp(0.0, 100.0) as f32
-            };
+            self.total_cpu_pct = counter_pct(sum_active, sum_total, 100.0);
         } else {
             for _ in 0..snap.cores.len() {
                 self.core_utils.push(0.0);
@@ -1159,46 +1135,44 @@ impl<'a> MonitorState<'a> {
             .prev_timestamp_ns
             .map(|prev| snap.timestamp_ns.saturating_sub(prev))
             .unwrap_or(0);
-        let mut next_prev_procs: ABTreeMap<'a, u32, PrevProcCounters> = BTreeMap::new_in(alloc);
         while let Some(proc) = self.computed_procs.pop() {
             proc.drop_with(alloc);
         }
 
         let mut total_threads: u32 = 0;
-        // Reverse once so popping preserves first-PID-wins ordering.
-        let mut remaining = snap.processes.as_mut_slice();
-        while let [first, middle @ .., last] = remaining {
-            blaze_own::swap_linear(first, last);
-            remaining = middle;
-        }
+        let duplicates = next_prev_procs.len() != snap.processes.len();
         while let Some(proc) = snap.processes.pop() {
+            if duplicates && next_prev_procs.get(&proc.pid)
+                .is_some_and(|p| p.first_index != snap.processes.len())
+            {
+                proc.drop_with(alloc);
+                continue;
+            }
             total_threads = total_threads.saturating_add(proc.threads);
-            let disk_total = proc.disk_read_bytes.saturating_add(proc.disk_write_bytes);
+            // Zero means unknown. Distinct known start times prove PID reuse.
             let (cpu_pct, gpu_pct, disk_bps) = match self.prev_procs.get(&proc.pid) {
-                Some(prev) if dt_ns > 0 => {
-                    let d_cpu = proc.cpu_time_ns.saturating_sub(prev.cpu_time_ns);
-                    let d_gpu = proc.gpu_time_ns.saturating_sub(prev.gpu_time_ns);
-                    let d_disk = disk_total.saturating_sub(prev.disk_bytes);
-                    let cpu = ((d_cpu as f64 / dt_ns as f64) * 100.0) as f32;
-                    let gpu = ((d_gpu as f64 / dt_ns as f64) * 100.0) as f32;
-                    let bps = ((u128::from(d_disk) * 1_000_000_000u128) / u128::from(dt_ns))
-                        .min(u128::from(u64::MAX)) as u64;
+                Some(prev)
+                    if dt_ns > 0
+                        && (prev.start_time_secs == 0
+                            || proc.start_time_secs == 0
+                            || prev.start_time_secs == proc.start_time_secs) =>
+                {
+                    let range = 1u128 << 64;
+                    let d_cpu = tick_delta(proc.cpu_time_ns, prev.cpu_time_ns, range);
+                    let d_gpu = tick_delta(proc.gpu_time_ns, prev.gpu_time_ns, range);
+                    // A reset in one direction must not cancel progress in the other.
+                    let reads = tick_delta(proc.disk_read_bytes, prev.disk_read_bytes, range);
+                    let writes = tick_delta(proc.disk_write_bytes, prev.disk_write_bytes, range);
+                    let d_disk = reads + writes;
+                    // dt_ns >= 1 bounds both percentages by u64::MAX * 100,
+                    // well within finite f32 range even for multi-core usage.
+                    let cpu = counter_pct(d_cpu, u128::from(dt_ns), f32::MAX);
+                    let gpu = counter_pct(d_gpu, u128::from(dt_ns), f32::MAX);
+                    let bps = u64::try_from((d_disk * 1_000_000_000u128) / u128::from(dt_ns))
+                        .unwrap_or(u64::MAX);
                     (cpu, gpu, bps)
                 }
-                _ => (0.0, 0.0, 0),
-            };
-            next_prev_procs.insert(
-                proc.pid,
-                PrevProcCounters {
-                    cpu_time_ns: proc.cpu_time_ns,
-                    gpu_time_ns: proc.gpu_time_ns,
-                    disk_bytes: disk_total,
-                },
-            );
-            let app_bundle_path = match proc.app_bundle_path {
-                Some(path) => Some(path),
-                None => extract_app_bundle_path(proc.exe_path.as_str())
-                    .map(|bundle| String::from_str(bundle)),
+                Some(_) | None => (0.0, 0.0, 0),
             };
             self.computed_procs.push(ComputedProc {
                 pid: proc.pid,
@@ -1206,7 +1180,7 @@ impl<'a> MonitorState<'a> {
                 name: proc.name,
                 cwd: proc.cwd,
                 exe_path: proc.exe_path,
-                app_bundle_path,
+                app_bundle_path: proc.app_bundle_path,
                 cpu_pct,
                 gpu_pct,
                 gpu_queues: proc.gpu_queues,
@@ -1218,14 +1192,19 @@ impl<'a> MonitorState<'a> {
         }
 
         snap.processes.drop_with(alloc);
-        self.prev_procs = next_prev_procs;
+        // Canonical traversal makes cycle breaks and floating-point rollups
+        // independent of the host's process enumeration order.
+        sort_entries(self.computed_procs.as_mut_slice(), |a, b| a.pid.cmp(&b.pid));
+        replace_linear(&mut self.prev_procs, LinearGuard::dismiss(next_prev_procs)).drop_with(alloc);
         self.prev_timestamp_ns = Some(snap.timestamp_ns);
         self.wall_time_secs = snap.wall_time_secs;
         self.process_count = self.computed_procs.len();
         self.thread_count = total_threads;
         self.mem = snap.mem;
         replace_linear(&mut self.gpu, snap.gpu).drop_with(alloc);
-        self.load_avg = snap.load_avg;
+        self.load_avg = snap.load_avg.map(|load| {
+            if load.is_finite() && load > 0.0 { load } else { 0.0 }
+        });
         self.uptime_secs = snap.uptime_secs;
         self.sample_count = self.sample_count.saturating_add(1);
 
@@ -1234,14 +1213,18 @@ impl<'a> MonitorState<'a> {
         self.gpu_history.push(self.gpu.device_util_pct);
         self.gpu_renderer_history.push(self.gpu.renderer_util_pct);
         self.gpu_tiler_history.push(self.gpu.tiler_util_pct);
+        // Shell renders the current readings alongside the plots. Publish the
+        // same sanitized values even when the driver supplied NaN or infinity.
+        self.gpu.device_util_pct = self.gpu_history.latest();
+        self.gpu.renderer_util_pct = self.gpu_renderer_history.latest();
+        self.gpu.tiler_util_pct = self.gpu_tiler_history.latest();
         self.mem_history.push(self.mem.used_pct());
 
         // 4. Rebuild display rows.
-        self.rebuild_rows();
+        self.rebuild_rows(alloc);
     }
 
-    fn rebuild_rows(&mut self) {
-        let alloc = *self.prev_procs.allocator();
+    fn rebuild_rows(&mut self, alloc: Alloc<'_>) {
         while let Some(row) = self.rows.pop() {
             row.drop_with(alloc);
         }
@@ -1256,21 +1239,18 @@ impl<'a> MonitorState<'a> {
         }
     }
 
-    fn rebuild_flat_rows(&mut self) using alloc: Alloc<'a> {
+    fn rebuild_flat_rows(&mut self) using alloc: Alloc<'_> {
         let query = self.filter.as_str();
-        let mut indices: Vec<usize> = Vec::new();
-        for (i, proc) in self.computed_procs.iter().enumerate() {
+        let mut matching: Vec<&ComputedProc> = Vec::new();
+        for proc in self.computed_procs.iter() {
             if matches_filter(proc, query) {
-                indices.push(i);
+                matching.push(proc);
             }
         }
 
         let sort = self.sort;
         let ascending = self.ascending;
-        let procs = self.computed_procs.as_slice();
-        indices.as_mut_slice().sort_unstable_by(|&a, &b| {
-            let pa = &procs[a];
-            let pb = &procs[b];
+        matching.as_mut_slice().sort_unstable_by(|&pa, &pb| {
             compare_rows(
                 sort,
                 ascending,
@@ -1291,9 +1271,8 @@ impl<'a> MonitorState<'a> {
             )
         });
 
-        let total = indices.len();
-        for (pos, idx) in indices.iter().copied().enumerate() {
-            let proc = &self.computed_procs[idx];
+        let total = matching.len();
+        for (pos, &proc) in matching.iter().enumerate() {
             self.rows.push(ProcessRow {
                 pid: proc.pid,
                 ppid: proc.ppid,
@@ -1325,163 +1304,178 @@ impl<'a> MonitorState<'a> {
                 start_time_secs: proc.start_time_secs,
             });
         }
-        indices.drop_with(alloc);
+        matching.drop_with(alloc);
     }
 
-    fn rebuild_tree_rows(&mut self) using alloc: Alloc<'a> {
+    fn rebuild_tree_rows(&mut self) using alloc: Alloc<'_> {
         let n = self.computed_procs.len();
         let query = self.filter.as_str();
         let filtering = !query.is_empty();
 
-        // 1. Map PID -> index (first occurrence wins if duplicates exist).
-        let mut pid_to_idx: ABTreeMap<'a, u32, usize> = BTreeMap::new_in(alloc);
+        // 1. Map each unique PID to its index.
+        let mut pid_to_idx = BTreeMap::new();
         for (i, proc) in self.computed_procs.iter().enumerate() {
-            if !pid_to_idx.contains_key(&proc.pid) {
-                pid_to_idx.insert(proc.pid, i);
-            }
+            pid_to_idx.insert(proc.pid, i);
         }
 
         // 2. Resolve parent index per node, treating ppid == 0 or self-parent as root.
-        let mut parent_idx: Vec<Option<usize>> = Vec::with_capacity(n);
-        for (i, proc) in self.computed_procs.iter().enumerate() {
+        let initial = n.min(4096);
+        let mut parent_idx: Vec<Option<usize>> = Vec::with_capacity(initial);
+        for proc in self.computed_procs.iter() {
             let parent = if proc.ppid == 0 || proc.ppid == proc.pid {
                 None
             } else {
-                match pid_to_idx.get(&proc.ppid).copied() {
-                    Some(pidx) if pidx != i => Some(pidx),
-                    _ => None,
-                }
+                pid_to_idx.get(&proc.ppid).copied()
             };
             parent_idx.push(parent);
         }
+        pid_to_idx.drop_with(alloc);
 
         // 3. Break any multi-node parent cycles defensively so the graph is a strict forest.
         // state: 0 = unvisited, 1 = on current path, 2 = verified acyclic.
-        let mut state: Vec<u8> = Vec::with_capacity(n);
+        let mut state: Vec<u8> = Vec::with_capacity(initial);
         for _ in 0..n {
             state.push(0);
         }
         let mut path: Vec<usize> = Vec::new();
         for start in 0..n {
-            if state[start] != 0 {
+            if state.as_slice().get(start) != Some(&0) {
                 continue;
             }
             path.clear();
             let mut cur = start;
-            loop {
-                state[cur] = 1;
+            while let Some(mark) = state.get_mut_at(cur) {
+                *mark = 1;
                 path.push(cur);
-                match parent_idx[cur] {
-                    Some(p) if state[p] == 0 => cur = p,
-                    Some(p) if state[p] == 1 => {
-                        // Cycle detected: detach `cur` as a root.
-                        parent_idx[cur] = None;
+                let Some(parent) = parent_idx.get_mut_at(cur) else { break };
+                let Some(p) = *parent else { break };
+                match state.as_slice().get(p) {
+                    Some(0) => cur = p,
+                    Some(1) => {
+                        // Cycle detected: detach the current node as a root.
+                        *parent = None;
                         break;
                     }
-                    _ => break,
+                    Some(_) | None => break,
                 }
             }
             for &node in path.iter() {
-                state[node] = 2;
+                if let Some(mark) = state.get_mut_at(node) {
+                    *mark = 2;
+                }
             }
         }
 
+        path.clear();
+        state.drop_with(alloc);
+
         // 4. Build parent -> children adjacency lists and roots list.
-        let mut children: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut children: Vec<Vec<usize>> = Vec::with_capacity(initial);
         for _ in 0..n {
             children.push(Vec::new());
         }
         let mut roots: Vec<usize> = Vec::new();
-        for i in 0..n {
-            if let Some(p) = parent_idx[i] {
-                children.get_mut_at(p).expect("parent index comes from the PID map").push(i);
-            } else {
-                roots.push(i);
+        for (i, parent) in parent_idx.as_mut_slice().iter_mut().enumerate() {
+            if let Some(p) = *parent {
+                if let Some(list) = children.get_mut_at(p) {
+                    list.push(i);
+                    continue;
+                }
+                // Keep traversal and bottom-up aggregation consistent for orphan nodes.
+                *parent = None;
             }
+            roots.push(i);
         }
 
         // 5. Compute top-down order iteratively so its reverse is a valid bottom-up post-order.
-        let mut order: Vec<usize> = Vec::with_capacity(n);
-        let mut bfs_stack: Vec<usize> = Vec::with_capacity(n);
+        let mut order: Vec<usize> = Vec::with_capacity(initial);
+        // Reuse the cycle walk's scratch space. Each process in the
+        // cycle-free forest enters the stack exactly once.
         for &r in roots.iter() {
-            bfs_stack.push(r);
+            path.push(r);
         }
-        while let Some(node) = bfs_stack.pop() {
+        while let Some(node) = path.pop() {
             order.push(node);
-            for &child in children[node].iter() {
-                bfs_stack.push(child);
+            if let Some(list) = children.as_slice().get(node) {
+                for &child in list.iter() {
+                    path.push(child);
+                }
             }
         }
+        path.drop_with(alloc);
 
         // 6. Bottom-up rollup of subtree CPU, GPU, memory, disk, threads, descendant counts, and filter visibility.
-        let mut subtree_cpu: Vec<f32> = Vec::with_capacity(n);
-        let mut subtree_gpu: Vec<f32> = Vec::with_capacity(n);
-        let mut subtree_mem: Vec<u64> = Vec::with_capacity(n);
-        let mut subtree_disk: Vec<u64> = Vec::with_capacity(n);
-        let mut subtree_threads: Vec<u32> = Vec::with_capacity(n);
-        let mut child_count: Vec<u32> = Vec::with_capacity(n);
-        let mut visible: Vec<bool> = Vec::with_capacity(n);
+        #[derive(Clone, Copy)]
+        struct Subtree<'p> {
+            proc: &'p ComputedProc,
+            cpu: f32,
+            gpu: f32,
+            mem: u64,
+            disk: u64,
+            threads: u32,
+            descendants: u32,
+            visible: bool,
+        }
+        let mut totals: Vec<Subtree<'_>> = Vec::with_capacity(initial);
         for proc in self.computed_procs.iter() {
-            subtree_cpu.push(proc.cpu_pct);
-            subtree_gpu.push(proc.gpu_pct);
-            subtree_mem.push(proc.mem_bytes);
-            subtree_disk.push(proc.disk_bps);
-            subtree_threads.push(proc.threads);
-            child_count.push(0);
-            visible.push(!filtering || matches_filter(proc, query));
+            totals.push(Subtree {
+                proc,
+                cpu: proc.cpu_pct,
+                gpu: proc.gpu_pct,
+                mem: proc.mem_bytes,
+                disk: proc.disk_bps,
+                threads: proc.threads,
+                descendants: 0,
+                visible: !filtering || matches_filter(proc, query),
+            });
         }
 
         for &idx in order.iter().rev() {
-            if let Some(p) = parent_idx[idx] {
-                subtree_cpu[p] = subtree_cpu[p] + subtree_cpu[idx];
-                subtree_gpu[p] = subtree_gpu[p] + subtree_gpu[idx];
-                subtree_mem[p] = subtree_mem[p].saturating_add(subtree_mem[idx]);
-                subtree_disk[p] = subtree_disk[p].saturating_add(subtree_disk[idx]);
-                subtree_threads[p] = subtree_threads[p].saturating_add(subtree_threads[idx]);
-                child_count[p] = child_count[p]
-                    .saturating_add(1)
-                    .saturating_add(child_count[idx]);
-                if visible[idx] {
-                    visible[p] = true;
+            if let (Some(&Some(p)), Some(&child)) =
+                (parent_idx.as_slice().get(idx), totals.as_slice().get(idx))
+            {
+                if let Some(parent) = totals.get_mut_at(p) {
+                    parent.cpu += child.cpu;
+                    parent.gpu += child.gpu;
+                    parent.mem = parent.mem.saturating_add(child.mem);
+                    parent.disk = parent.disk.saturating_add(child.disk);
+                    parent.threads = parent.threads.saturating_add(child.threads);
+                    parent.descendants = parent.descendants.saturating_add(1)
+                        .saturating_add(child.descendants);
+                    parent.visible |= child.visible;
                 }
             }
         }
 
+        order.drop_with(alloc);
+        parent_idx.drop_with(alloc);
+
         // 7. Filter roots and child lists to visible nodes, and sort each sibling list by subtree values.
         let sort = self.sort;
         let ascending = self.ascending;
-        let procs = self.computed_procs.as_slice();
-        let scpu = subtree_cpu.as_slice();
-        let sgpu = subtree_gpu.as_slice();
-        let smem = subtree_mem.as_slice();
-        let vis = visible.as_slice();
-
+        let nodes = totals.as_slice();
+        let key = |idx: usize| nodes.get(idx).map(|node| SortKey {
+            cpu: node.cpu,
+            gpu: node.gpu,
+            mem: node.mem,
+            pid: node.proc.pid,
+            name: node.proc.name.as_str(),
+        });
         let cmp_nodes = |&a: &usize, &b: &usize| -> Ordering {
-            compare_rows(
-                sort,
-                ascending,
-                SortKey {
-                    cpu: scpu[a],
-                    gpu: sgpu[a],
-                    mem: smem[a],
-                    pid: procs[a].pid,
-                    name: procs[a].name.as_str(),
-                },
-                SortKey {
-                    cpu: scpu[b],
-                    gpu: sgpu[b],
-                    mem: smem[b],
-                    pid: procs[b].pid,
-                    name: procs[b].name.as_str(),
-                },
-            )
+            match (key(a), key(b)) {
+                (Some(left), Some(right)) => compare_rows(sort, ascending, left, right)
+                    .then_with(|| a.cmp(&b)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => a.cmp(&b),
+            }
         };
 
         let sort_siblings = |list: &mut Vec<usize>| {
             if filtering {
                 // The order before sorting is irrelevant. Each swap removes one invisible PID.
                 for pos in (0..list.len()).rev() {
-                    if !vis[list[pos]] {
+                    if list.as_slice().get(pos).and_then(|&i| nodes.get(i)).is_some_and(|node| !node.visible) {
                         list.remove_swap(pos);
                     }
                 }
@@ -1498,12 +1492,12 @@ impl<'a> MonitorState<'a> {
         // 8. Iterative DFS emission with clean box-drawing prefixes.
         struct DfsFrame {
             node: usize,
-            depth: usize,
+            depth: u16,
             is_last: bool,
             ancestor_mask: u64,
         }
 
-        let mut stack: Vec<DfsFrame> = Vec::with_capacity(n);
+        let mut stack: Vec<DfsFrame> = Vec::with_capacity(initial);
         let root_count = roots.len();
         for (pos, &r) in roots.iter().enumerate().rev() {
             stack.push(DfsFrame {
@@ -1515,11 +1509,16 @@ impl<'a> MonitorState<'a> {
         }
 
         while let Some(frame) = stack.pop() {
+            let (Some(node), Some(list)) = (nodes.get(frame.node), children.as_slice().get(frame.node)) else {
+                break;
+            };
+            let proc = node.proc;
+            let node_children = list.as_slice();
             let ancestor_mask = frame.ancestor_mask;
             let mut tree_prefix = String::new();
             if frame.depth > 0 {
                 // Match the 64 guide levels representable in the display mask, even for
-                // arbitrarily deep chains. Keep the full logical depth for navigation.
+                // arbitrarily deep chains. Keep depth up to the row's u16 limit.
                 for level in 0..(frame.depth - 1).min(64) {
                     if ancestor_mask & (1u64 << level) != 0 {
                         tree_prefix.push_str("│  ");
@@ -1534,8 +1533,6 @@ impl<'a> MonitorState<'a> {
                 }
             }
 
-            let proc = &self.computed_procs[frame.node];
-            let node_children = children[frame.node].as_slice();
             let has_children = !node_children.is_empty();
             // Auto-expand filtered branches so matching descendants stay visible.
             let collapsed = has_children && !filtering && self.collapsed.contains(&proc.pid);
@@ -1543,12 +1540,12 @@ impl<'a> MonitorState<'a> {
             self.rows.push(ProcessRow {
                 pid: proc.pid,
                 ppid: proc.ppid,
-                depth: frame.depth.min(usize::from(u16::MAX)) as u16,
+                depth: frame.depth,
                 has_children,
                 collapsed,
                 is_last_sibling: frame.is_last,
                 ancestor_mask,
-                child_count: child_count[frame.node],
+                child_count: node.descendants,
                 tree_prefix,
                 name: String::from_str(proc.name.as_str()),
                 cwd: String::from_str(proc.cwd.as_str()),
@@ -1558,16 +1555,16 @@ impl<'a> MonitorState<'a> {
                     .as_ref()
                     .map(|p| String::from_str(p.as_str())),
                 cpu_pct: proc.cpu_pct,
-                subtree_cpu_pct: subtree_cpu[frame.node],
+                subtree_cpu_pct: node.cpu,
                 gpu_pct: proc.gpu_pct,
-                subtree_gpu_pct: subtree_gpu[frame.node],
+                subtree_gpu_pct: node.gpu,
                 gpu_queues: proc.gpu_queues,
                 mem_bytes: proc.mem_bytes,
-                subtree_mem_bytes: subtree_mem[frame.node],
+                subtree_mem_bytes: node.mem,
                 disk_bps: proc.disk_bps,
-                subtree_disk_bps: subtree_disk[frame.node],
+                subtree_disk_bps: node.disk,
                 threads: proc.threads,
-                subtree_threads: subtree_threads[frame.node],
+                subtree_threads: node.threads,
                 start_time_secs: proc.start_time_secs,
             });
 
@@ -1581,7 +1578,7 @@ impl<'a> MonitorState<'a> {
                 for (pos, &child) in node_children.iter().enumerate().rev() {
                     stack.push(DfsFrame {
                         node: child,
-                        depth: frame.depth + 1,
+                        depth: frame.depth.saturating_add(1),
                         is_last: pos + 1 == count,
                         ancestor_mask: child_mask,
                     });
@@ -1591,18 +1588,7 @@ impl<'a> MonitorState<'a> {
         stack.drop_with(alloc);
         roots.drop_with(alloc);
         children.drop_with_alloc_elems(alloc);
-        visible.drop_with(alloc);
-        child_count.drop_with(alloc);
-        subtree_threads.drop_with(alloc);
-        subtree_disk.drop_with(alloc);
-        subtree_mem.drop_with(alloc);
-        subtree_gpu.drop_with(alloc);
-        subtree_cpu.drop_with(alloc);
-        bfs_stack.drop_with(alloc);
-        order.drop_with(alloc);
-        path.drop_with(alloc);
-        state.drop_with(alloc);
-        parent_idx.drop_with(alloc);
+        totals.drop_with(alloc);
     }
 }
 
@@ -1658,18 +1644,19 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 fn format_u32_decimal(mut v: u32, buf: &mut [u8; 10]) -> &str {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
+    let mut digits = buf.len();
+    for slot in buf.iter_mut().rev() {
+        let Ok(digit) = u8::try_from(v % 10) else { return "" };
+        *slot = b'0' + digit;
+        digits -= 1;
         v /= 10;
         if v == 0 {
             break;
         }
     }
-    match core::str::from_utf8(&buf[i..]) {
-        Ok(s) => s,
-        Err(_) => "",
+    match buf.get(digits..).map(core::str::from_utf8) {
+        Some(Ok(s)) => s,
+        Some(Err(_)) | None => "",
     }
 }
 
@@ -1905,6 +1892,70 @@ mod tests {
         assert!((engine.gpu_renderer_history().latest() - 35.0).abs() < 1e-4);
         assert!((engine.gpu_tiler_history().latest() - 18.0).abs() < 1e-4);
         assert!((engine.mem_history().latest() - 70.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scheduler_ticks_preserve_wrap_and_wide_totals() {
+        let arena = Inline::<131_072>::new();
+        let erased = Erased::new(&arena);
+        let alloc = erased.handle();
+        let mut engine = SysMonEngine::new_in(alloc);
+        let snapshot = |timestamp_ns, user, idle| with alloc = alloc {
+            RawSnapshot {
+                timestamp_ns,
+                wall_time_secs: 0,
+                cores: Vec::from_slice(&[CoreTicks { user, system: 0, idle, nice: 0 }]),
+                mem: RawMemSample::default(),
+                gpu: RawGpuSample::empty(),
+                processes: Vec::new(),
+                load_avg: [0.0; 3],
+                uptime_secs: 0,
+            }
+        };
+        engine.ingest(snapshot(1, u64::from(u32::MAX) - 1, 0));
+        engine.ingest(snapshot(2, 2, 12)); // Four active ticks across the Mach wrap.
+        assert_eq!(engine.core_utils(), &[25.0]);
+        assert_eq!(engine.total_cpu_pct(), 25.0);
+        engine.ingest(snapshot(3, 1, 13)); // Small regression.
+        assert_eq!(engine.total_cpu_pct(), 0.0);
+        engine.ingest(snapshot(4, u64::MAX, u64::MAX));
+        assert_eq!(engine.total_cpu_pct(), 50.0);
+        engine.ingest(snapshot(5, 2, 0));
+        assert_eq!(engine.total_cpu_pct(), 75.0);
+
+        // Wide idle ticks rule out a Mach wrap when the user counter resets.
+        engine.ingest(snapshot(6, 3_000_000_000, 5_000_000_000));
+        engine.ingest(snapshot(7, 0, 5_000_000_001));
+        assert_eq!(engine.core_utils(), &[0.0]);
+        assert_eq!(engine.total_cpu_pct(), 0.0);
+    }
+
+    #[test]
+    fn shell_readings_are_finite_and_match_history() {
+        let arena = Inline::<131_072>::new();
+        let erased = Erased::new(&arena);
+        let alloc = erased.handle();
+        let mut engine = SysMonEngine::new_in(alloc);
+        with alloc = alloc {
+            engine.ingest(RawSnapshot {
+                timestamp_ns: 1,
+                wall_time_secs: 0,
+                cores: Vec::new(),
+                mem: RawMemSample::default(),
+                gpu: make_gpu("GPU", f32::NAN, f32::INFINITY, -1.0),
+                processes: Vec::new(),
+                load_avg: [f32::NAN, f32::INFINITY, 123.0],
+                uptime_secs: 0,
+            });
+        }
+        assert_eq!(engine.load_avg(), [0.0, 0.0, 123.0]);
+        let gpu = engine.gpu();
+        assert_eq!(gpu.device_util_pct, 0.0);
+        assert_eq!(gpu.renderer_util_pct, 100.0);
+        assert_eq!(gpu.tiler_util_pct, 0.0);
+        assert_eq!(gpu.device_util_pct, engine.gpu_history().latest());
+        assert_eq!(gpu.renderer_util_pct, engine.gpu_renderer_history().latest());
+        assert_eq!(gpu.tiler_util_pct, engine.gpu_tiler_history().latest());
     }
 
     #[test]
@@ -2200,19 +2251,15 @@ mod tests {
         assert_eq!(engine.rows()[2].pid, 11);
 
         // Verify SortColumn u8 conversions.
-        for (i, col) in [
+        for (i, col) in (0u8..).zip([
             SortColumn::Cpu,
             SortColumn::Gpu,
             SortColumn::Mem,
             SortColumn::Pid,
             SortColumn::Name,
-        ]
-        .iter()
-        .copied()
-        .enumerate()
-        {
-            assert_eq!(col.as_u8(), i as u8);
-            assert_eq!(SortColumn::from_u8(i as u8), col);
+        ]) {
+            assert_eq!(col.as_u8(), i);
+            assert_eq!(SortColumn::from_u8(i), col);
         }
         assert_eq!(SortColumn::from_u8(99), SortColumn::Name);
     }
@@ -2900,6 +2947,107 @@ mod tests {
         assert_eq!(helper.subtree_mem_bytes, 3_000);
         assert_eq!(helper.subtree_threads, 9);
         assert_eq!(helper.subtree_disk_bps, 1_750);
+    }
+
+    #[test]
+    fn stale_snapshots_preserve_wrapping_process_counters() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        let snapshot = |timestamp_ns, value, writes| with alloc = alloc {
+            let mut processes = Vec::new();
+            processes.push(make_proc(u32::MAX, 8, "orphan", "", value, value, 1, value, writes, 1));
+            RawSnapshot {
+                timestamp_ns,
+                wall_time_secs: 0,
+                cores: Vec::new(),
+                mem: RawMemSample::default(),
+                gpu: RawGpuSample::empty(),
+                processes,
+                load_avg: [0.0; 3],
+                uptime_secs: 0,
+            }
+        };
+        {
+            let mut engine = SysMonEngine::new_in(alloc);
+            engine.ingest(snapshot(10, u64::MAX, 20));
+            engine.ingest(snapshot(10, 200, 0));
+            engine.ingest(snapshot(9, 500, 0));
+            engine.ingest(snapshot(14, 1, 10));
+            assert_eq!(engine.sample_count(), 2);
+            assert_eq!(engine.cpu_history().len(), 2);
+            assert!(matches!(engine.rows(), [r] if r.pid == u32::MAX && r.depth == 0
+                && r.cpu_pct == 50.0 && r.gpu_pct == 50.0 && r.disk_bps == 500_000_000));
+            engine.ingest(snapshot(15, u64::MAX, u64::MAX));
+            assert!(matches!(engine.rows(), [r] if r.disk_bps == u64::MAX && r.cpu_pct.is_finite()));
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn pid_cycles_and_duplicate_totals_are_order_independent_for_unique_rows() {
+        let arena = Inline::<131_072>::new();
+        let erased = Erased::new(&arena);
+        let alloc = erased.handle();
+        let mut engine = SysMonEngine::new_in(alloc);
+        for (timestamp_ns, ids) in [(1, [2, 3]), (2, [3, 2])] {
+            with alloc = alloc {
+                let mut processes = Vec::new();
+                for pid in ids {
+                    let parent = if pid == 2 { 3 } else { 2 };
+                    processes.push(make_proc(pid, parent, "worker", "", 0, 0, 5, 0, 0, 1));
+                }
+                processes.push(make_proc(2, 2, "duplicate", "", 0, 0, u64::MAX, 0, 0, u32::MAX));
+                engine.ingest(RawSnapshot {
+                    timestamp_ns,
+                    wall_time_secs: 0,
+                    cores: Vec::new(),
+                    mem: RawMemSample::default(),
+                    gpu: RawGpuSample::empty(),
+                    processes,
+                    load_avg: [0.0; 3],
+                    uptime_secs: 0,
+                });
+            }
+            assert_eq!(engine.process_count(), 2);
+            assert_eq!(engine.thread_count(), 2);
+            assert!(matches!(engine.rows(), [root, child] if root.pid == 3
+                && root.subtree_mem_bytes == 10 && child.pid == 2 && child.depth == 1));
+        }
+    }
+
+    #[test]
+    fn first_pid_supplies_the_baseline_until_an_empty_snapshot() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        let snapshot = |timestamp_ns, reads: &[u64]| with alloc = alloc {
+            let mut processes = Vec::new();
+            for &bytes in reads {
+                processes.push(make_proc(7, 0, "worker", "", 0, 0, 0, bytes, 0, 1));
+            }
+            RawSnapshot {
+                timestamp_ns,
+                wall_time_secs: 0,
+                cores: Vec::new(),
+                mem: RawMemSample::default(),
+                gpu: RawGpuSample::empty(),
+                processes,
+                load_avg: [0.0; 3],
+                uptime_secs: 0,
+            }
+        };
+        {
+            let mut engine = SysMonEngine::new_in(alloc);
+            engine.ingest(snapshot(0, &[10, 90]));
+            engine.ingest(snapshot(1_000_000_000, &[100]));
+            assert!(matches!(engine.rows(), [row] if row.disk_bps == 90));
+            engine.ingest(snapshot(2_000_000_000, &[]));
+            assert!(engine.rows().is_empty());
+            engine.ingest(snapshot(3_000_000_000, &[130]));
+            assert!(matches!(engine.rows(), [row] if row.disk_bps == 0));
+        }
+        counting.assert_empty();
     }
 
     #[test]

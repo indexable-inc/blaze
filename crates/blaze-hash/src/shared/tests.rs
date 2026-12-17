@@ -5,14 +5,15 @@ use super::ShardLock;
 
 /// The tests' shard lock (D64): std's on real threads, blaze-check's under the model, as
 /// blaze-core (above this crate) gives the build its named lock.
-pub(super) enum TestLock {}
+pub(crate) enum TestLock {}
 
 #[cfg(not(blaze_check))]
 #[expect(
     clippy::disallowed_types,
     reason = "a test below blaze-core, whose named lock gives the build's instantiation"
 )]
-// SAFETY: std's mutex: one guard at a time, each lock's writes before its next guard.
+// SAFETY: std's mutex is Send + Sync for Send T, lends only its own value exclusively,
+// and orders each unlock before the next acquisition even during poison recovery.
 unsafe impl ShardLock for TestLock {
     type Lock<T> = std::sync::Mutex<T>;
     type Guard<'a, T: 'a> = std::sync::MutexGuard<'a, T>;
@@ -27,7 +28,8 @@ unsafe impl ShardLock for TestLock {
 }
 
 #[cfg(blaze_check)]
-// SAFETY: the model checker's mutex, which it explores as a mutex.
+// SAFETY: the model mutex supports Send T across threads and serializes guards of
+// the stored value, ordering each unlock before the next acquisition.
 unsafe impl ShardLock for TestLock {
     type Lock<T> = blaze_check::sync::Mutex<T>;
     type Guard<'a, T: 'a> = blaze_check::sync::MutexGuard<'a, T>;
@@ -48,7 +50,8 @@ type SharedSet<K, A> = crate::SharedSet<K, A, TestLock>;
 #[cfg(not(blaze_check))]
 mod threads {
     use std::{
-        alloc::Global,
+        alloc::{AllocError, Allocator, Global, Layout},
+        ptr::NonNull,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -66,7 +69,10 @@ mod threads {
         name: &str,
         work: impl FnOnce() -> R + Send + 'static,
     ) -> thread::JoinHandle<R> {
-        thread::Builder::new().name(name.into()).spawn(work).expect("a test thread")
+        match thread::Builder::new().name(name.into()).spawn(work) {
+            Ok(handle) => handle,
+            Err(error) => panic!("cannot spawn {name}: {error}"),
+        }
     }
 
     /// Counts its drops, so a test sees every value dropped exactly once.
@@ -75,6 +81,110 @@ mod threads {
     impl Drop for Counted {
         fn drop(&mut self) {
             self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Each clone has its own balance. Forwarding to Global keeps even a mismatched
+    // deallocation safe while the test records the offending allocator's drop.
+    struct Pool {
+        live: AtomicUsize,
+        unbalanced: Arc<AtomicUsize>,
+    }
+
+    impl Clone for Pool {
+        fn clone(&self) -> Self {
+            Self { live: AtomicUsize::new(0), unbalanced: Arc::clone(&self.unbalanced) }
+        }
+    }
+
+    // SAFETY: all blocks come from Global and go back unchanged.
+    unsafe impl Allocator for Pool {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            let block = Global.allocate(layout)?;
+            self.live.fetch_add(1, Ordering::Relaxed);
+            Ok(block)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            // SAFETY: Pool forwards Global's block unchanged, and the caller supplies
+            // a fitting layout and exclusive ownership of that live block.
+            unsafe { Global.deallocate(ptr, layout) }
+        }
+    }
+
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            if self.live.load(Ordering::Relaxed) != 0 {
+                self.unbalanced.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn clear_keeps_pinned_entries_and_their_allocators_alive() {
+        let unbalanced = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let map: crate::SharedByHash<u64, Counted, Pool, super::TestLock> =
+                crate::SharedByHash::new(crate::SharedMapOpts {
+                    name: "test.pool",
+                    hasher: crate::BuildKeyHasher::default(),
+                    alloc: Pool { live: AtomicUsize::new(0), unbalanced: Arc::clone(&unbalanced) },
+                    capacity: Some(1),
+                });
+            let pin = map.pin();
+            // Identical high bits force several growths of the same preallocated shard.
+            for key in 0..32 {
+                pin.insert(key, Counted(1, Arc::clone(&drops)));
+            }
+            pin.insert(0, Counted(2, Arc::clone(&drops)));
+            pin.remove(&1u64);
+            let Some(held) = pin.get(&0u64) else { panic!("missing key 0") };
+            pin.clear();
+            assert!(pin.is_empty());
+            assert_eq!(pin.approx_len(), 0);
+            assert!(pin.get(&0u64).is_none());
+            pin.insert(0, Counted(3, Arc::clone(&drops)));
+            assert_eq!(held.0, 2);
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 34);
+        assert_eq!(unbalanced.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&unbalanced), 1);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panicking_drop_drains_live_and_detached_tables() {
+        struct PanicOnce(Arc<AtomicUsize>);
+
+        impl Drop for PanicOnce {
+            fn drop(&mut self) {
+                assert_ne!(self.0.fetch_add(1, Ordering::Relaxed), 0, "first value dropped");
+            }
+        }
+
+        for detached in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let unbalanced = Arc::new(AtomicUsize::new(0));
+            let alloc = Pool { live: AtomicUsize::new(0), unbalanced: Arc::clone(&unbalanced) };
+            let map: crate::SharedByHash<u64, PanicOnce, Pool, super::TestLock> =
+                crate::SharedByHash::new_in("test.unwind", alloc);
+            {
+                let pin = map.pin();
+                for key in [0, 1, 2, u64::MAX] {
+                    pin.insert(key, PanicOnce(Arc::clone(&drops)));
+                }
+                if detached {
+                    pin.clear();
+                }
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(map)));
+            assert!(result.is_err());
+            assert_eq!(drops.load(Ordering::Relaxed), 4);
+            assert_eq!(unbalanced.load(Ordering::Relaxed), 0);
+            assert_eq!(Arc::strong_count(&unbalanced), 1);
         }
     }
 
@@ -159,8 +269,9 @@ mod threads {
             let first: [&u64; 1] = [&asked[0]];
             assert_eq!(pinned.get_many(first), [pinned.get(&asked[0])]);
             if let Ok(eight) = <[u64; 8]>::try_from(&asked[..asked.len().min(8)]) {
-                let many = pinned.get_many(eight.each_ref());
-                let keys = pinned_set.get_many(eight.each_ref());
+                let probes: [&u64; 8] = core::array::from_fn(|at| &eight[at]);
+                let many = pinned.get_many(probes);
+                let keys = pinned_set.get_many(probes);
                 for (at, key) in eight.iter().enumerate() {
                     assert_eq!(many[at], pinned.get(key), "array: key {key} of {eight:?}");
                     assert_eq!(keys[at], pinned_set.get(key), "set: key {key} of {eight:?}");
@@ -223,7 +334,9 @@ mod threads {
             })
             .collect();
         for worker in workers {
-            worker.join().expect("a writer ended");
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
         let pinned = map.pin();
         assert_eq!(map.len(), THREADS * EACH / 2);
@@ -270,7 +383,10 @@ mod threads {
                 spawn("shared map test racer", move || *map.pin().get_or_insert(7, t))
             })
             .collect();
-        let got: Vec<usize> = workers.into_iter().map(|it| it.join().expect("a racer ended")).collect();
+        let got: Vec<usize> = workers.into_iter().map(|it| match it.join() {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }).collect();
         assert!(got.iter().all(|it| *it == got[0]), "{got:?}");
         assert_eq!(map.pin().get(&7), Some(&got[0]));
     }
@@ -284,6 +400,27 @@ mod checked {
 
     use super::SharedMap;
     use crate::shared::Plant;
+
+    /// The model isolates the epoch domain. Once the first pin ends, even an
+    /// empty clear must collect the detached table below the usual threshold.
+    #[test]
+    fn model_clear_collects_a_previous_detachment() {
+        model(|| {
+            let map: SharedMap<u32, u32, Global> = SharedMap::new_in("test.clear", Global);
+            let shard = map.shard_of(map.hash_of(&1u32));
+            {
+                let pin = map.pin();
+                pin.insert(1, 10);
+                pin.insert(2, 20);
+                let Some(value) = pin.get(&1u32) else { panic!("missing key 1") };
+                pin.clear();
+                assert_eq!(*value, 10);
+                assert_eq!(crate::shared::lock(shard).limbo.len(), 1);
+            }
+            map.pin().clear();
+            assert!(crate::shared::lock(shard).limbo.is_empty());
+        });
+    }
 
     /// A writer replaces a key a reader reads: the reader meets the old value or the new,
     /// whole. Relaxed publish: the reader's read of the new entry is unordered with its write.
@@ -299,14 +436,16 @@ mod checked {
                 })
             };
             let pinned = map.pin();
-            let lent = pinned.get(&1).expect("the key is always held");
+            let Some(lent) = pinned.get(&1) else { panic!("the key is always held") };
             // The reader's use of the lent value, later than its lookup: what a free under the
             // pin would leave it reading.
             blaze_check::cell::read(core::ptr::from_ref(lent).cast(), size_of::<u64>());
             let seen = *lent;
             drop(pinned);
             assert!(seen == 10 || seen == 20, "{seen}");
-            writer.join().expect("the writer ended");
+            if let Err(error) = writer.join() {
+                panic!("writer failed: {error:?}");
+            }
             assert_eq!(map.pin().get(&1), Some(&20));
         });
     }
@@ -341,7 +480,9 @@ mod checked {
             };
             map.pin().insert(2, 2);
             let found = map.pin().get(&1).copied();
-            other.join().expect("the other writer ended");
+            if let Err(error) = other.join() {
+                panic!("other writer failed: {error:?}");
+            }
             assert!(found.is_none() || found == Some(1));
             assert_eq!(map.pin().get(&1), Some(&1));
             assert_eq!(map.pin().get(&2), Some(&2));

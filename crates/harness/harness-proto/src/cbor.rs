@@ -18,10 +18,12 @@
 
 use core::alloc::Allocator;
 
-use blaze_cbor::{Limits, write};
+use blaze_cbor::{Head, Limits, major, write};
 use blaze_data::{Cursor, FromValue, Int, Order, ShapeError, ToValue, Value, Visit, Walk};
-use blaze_own::Vec;
+use blaze_own::Int as _;
 use blaze_text::{Put, PutDisplay, Show, Writes};
+
+use crate::frame::Bytes;
 
 /// Why bytes are not the value asked for: not one deterministic-CBOR item (where, and why), or an item that is not
 /// the type (the path in it, and why).
@@ -57,33 +59,57 @@ impl<A: Allocator> core::error::Error for Error<A> {}
 
 /// `v` as deterministic CBOR in `alloc` (its value and the walk's stack in `alloc` too, freed before it returns).
 #[must_use]
-pub fn encode<T: ToValue<A> + ?Sized, A: Allocator + Clone>(v: &T, alloc: A) -> Vec<u8, A> {
+pub fn encode<T: ToValue<A> + ?Sized, A: Allocator + Clone>(v: &T, alloc: A) -> Bytes<A> {
     let value = v.to_value(alloc.clone());
-    let mut out = Vec::new_in(alloc.clone());
+    let mut out = Bytes::new_in(alloc.clone());
     write_value(&value, &mut out, alloc);
     out
 }
 
 /// `value` as deterministic CBOR appended to `out`, the walk's stack and each map's key order in `scratch`.
-pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Value<A>, out: &mut Vec<u8, B>, scratch: S) {
+pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Value<A>, out: &mut Bytes<B>, scratch: S) {
+    let start = out.len();
+    // Only blaze-cbor's shortest-float writer still requires its own Vec sink.
+    // Reuse at most nine bytes for every non-integral float in this walk.
+    let mut float = blaze_own::Vec::new_in(scratch.clone());
     for visit in Walk::new_in(value, Order::LengthFirst, scratch) {
         match visit {
-            Visit::Leaf(Value::Null) => write::null(out),
-            Visit::Leaf(Value::Bool(b)) => write::boolean(out, *b),
-            Visit::Leaf(Value::Int(n)) => write::int(out, *n),
+            Visit::Leaf(Value::Null) => out.push(0xf6),
+            Visit::Leaf(Value::Bool(b)) => out.push(if *b { 0xf5 } else { 0xf4 }),
+            Visit::Leaf(Value::Int(n)) => integer(out, *n),
             Visit::Leaf(Value::Float(x)) => match reduce(*x) {
-                Some(n) => write::int(out, n),
-                None => write::float(out, *x),
+                Some(n) => integer(out, n),
+                None => {
+                    float.clear();
+                    write::float(&mut float, *x);
+                    out.extend_from_slice(&float);
+                }
             },
-            Visit::Leaf(Value::Text(text)) => write::text(out, text.as_str()),
-            Visit::Leaf(Value::Bytes(bytes)) => write::bytes(out, bytes.as_slice()),
-            Visit::Leaf(Value::List(_) | Value::Map(_)) => unreachable!("a walk visits containers as starts"),
-            Visit::StartList(list) => write::array(out, wide(list.len())),
-            Visit::StartMap(map) => write::map(out, wide(map.len())),
-            Visit::Key(_, key) => write::text(out, key),
+            Visit::Leaf(Value::Text(text)) => string(out, major::TEXT, text.as_str().as_bytes()),
+            Visit::Leaf(Value::Bytes(bytes)) => string(out, major::BYTES, bytes.as_slice()),
+            // A container must have a start and children. Never leave a partial item if the walk violates this.
+            Visit::Leaf(Value::List(_) | Value::Map(_)) => {
+                out.truncate(start);
+                return;
+            }
+            Visit::StartList(list) => out.extend_from_slice(Head::new(major::ARRAY, list.len().widen_to::<u64>()).as_bytes()),
+            Visit::StartMap(map) => out.extend_from_slice(Head::new(major::MAP, map.len().widen_to::<u64>()).as_bytes()),
+            Visit::Key(_, key) => string(out, major::TEXT, key.as_bytes()),
             Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => {}
         }
     }
+}
+
+fn integer<A: Allocator>(out: &mut Bytes<A>, n: Int) {
+    // CBOR stores -1 - n for negatives. Int spans i64::MIN through u64::MAX.
+    let v = n.as_i128();
+    let (kind, magnitude) = if v < 0 { (major::NEGATIVE, !v) } else { (major::UINT, v) };
+    out.extend_from_slice(Head::new(kind, magnitude.truncate_to::<u64>()).as_bytes());
+}
+
+fn string<A: Allocator>(out: &mut Bytes<A>, kind: u8, bytes: &[u8]) {
+    out.extend_from_slice(Head::new(kind, bytes.len().widen_to::<u64>()).as_bytes());
+    out.extend_from_slice(bytes);
 }
 
 /// One whole CBOR item as a `T` in `alloc`, with nothing after it.
@@ -95,37 +121,45 @@ pub fn decode<T: FromValue<A>, A: Allocator + Copy>(bytes: &[u8], alloc: A) -> R
     Cursor::root(&value, alloc).get::<T>().map_err(Error::Shape)
 }
 
+/// Limits for decoding one harness CBOR item: bounded by [`crate::frame::MAX_FRAME`] bytes and
+/// [`Limits::SHIPPED`]'s nesting and value caps.
+pub const LIMITS: Limits = Limits { most_bytes: crate::frame::MAX_FRAME, ..Limits::SHIPPED };
+
 /// One whole CBOR item as a [`Value`] in `alloc`: what [`decode`] reads before the type does.
 ///
 /// # Errors
 /// Bytes that are not one well-formed deterministic item.
 pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Value<A>, Error<A>> {
-    blaze_cbor::read_in(bytes, Limits::SHIPPED, alloc).map_err(Error::Cbor)
+    blaze_cbor::read_in(bytes, LIMITS, alloc).map_err(Error::Cbor)
 }
 
 /// dCBOR's numeric reduction: a float with an integral value a 64-bit integer holds is that integer (`-0.0` is `0`).
 fn reduce(f: f64) -> Option<Int> {
-    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
-    const TWO_64: f64 = 18_446_744_073_709_551_616.0;
-    if !f.is_finite() {
+    if f == 0.0 {
+        return Some(Int::from_u64(0));
+    }
+    // Only normal binary64 values with exponents 0..=63 can be nonzero 64-bit integers.
+    let bits = f.to_bits();
+    let biased = (bits >> 52) & 0x7ff;
+    if !(1023..=1086).contains(&biased) {
         return None;
     }
-    if (0.0..TWO_64).contains(&f) {
-        // In range, so the cast truncates toward zero exactly; integral when it comes back equal.
-        let n = f as u64;
-        return (n as f64 == f).then(|| Int::from_u64(n));
-    }
-    if (-TWO_63..0.0).contains(&f) {
-        let n = f as i64;
-        return (n as f64 == f).then(|| Int::from_i64(n));
-    }
-    None
-}
-
-fn wide(n: usize) -> u64 {
-    match u64::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("harness's targets have a 64-bit `usize`"),
+    let exp = biased - 1023;
+    let significand = (1 << 52) | (bits & ((1 << 52) - 1));
+    let magnitude = if exp < 52 {
+        let shift = 52 - exp;
+        if significand & ((1 << shift) - 1) != 0 {
+            return None;
+        }
+        significand >> shift
+    } else {
+        significand << (exp - 52)
+    };
+    if f.is_sign_negative() {
+        let Ok(n) = i64::try_from(-i128::from(magnitude)) else { return None };
+        Some(Int::from_i64(n))
+    } else {
+        Some(Int::from_u64(magnitude))
     }
 }
 
@@ -135,6 +169,24 @@ mod tests {
     use blaze_data::Map;
     use blaze_own::String;
     use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn reduction_requires_exact_in_range_integers() {
+        for (x, expected) in [
+            (-0.0, Some(0)),
+            (-1.0, Some(-1)),
+            (-9_223_372_036_854_775_808.0, Some(i128::from(i64::MIN))),
+            (-9_223_372_036_854_777_856.0, None),
+            (18_446_744_073_709_549_568.0, Some(18_446_744_073_709_549_568)),
+            (18_446_744_073_709_551_616.0, None),
+            (1.5, None),
+            (f64::from_bits(1), None),
+            (f64::INFINITY, None),
+            (f64::NAN, None),
+        ] {
+            assert_eq!(reduce(x).map(|n| n.as_i128()), expected);
+        }
+    }
 
     /// The canonical form, by example: keys shorter-first then bytewise (not the fields' order, not alphabetical),
     /// shortest ints, floats reduced to integers or the shortest exact width.
@@ -158,5 +210,46 @@ mod tests {
         assert_eq!(encode(&Value::Map(m), a).as_slice(), [0xa1, 0x62, b'-', b'0', 0x00]);
         assert!(decode::<u64, _>(&[0x01, 0x02], a).is_err(), "trailing bytes are refused");
         assert!(decode::<u64, _>(&[0x18, 0x01], a).is_err(), "a head not in its shortest form is refused");
+    }
+
+    #[test]
+    fn malformed_deep_and_corrupt_cbor_is_refused_without_over_allocating() {
+        use blaze_own::testing::{Counting, FailAt};
+
+        // Nesting past LIMITS.most_depth is refused without stack overflow.
+        let mut deep = crate::OwnedVec::new_in(TestHeap);
+        for _ in 0..=LIMITS.most_depth {
+            deep.push(0x81); // array(1)
+        }
+        deep.push(0x00);
+        assert!(matches!(read(deep.as_slice(), TestHeap), Err(Error::Cbor(e)) if e.why == blaze_cbor::why::TOO_DEEP));
+
+        // Untrusted huge length prefixes are refused before allocating.
+        let counting = Counting::new(TestHeap);
+        let failing = FailAt::at(&counting, 0);
+        assert!(matches!(
+            read(&[0x9a, 0xff, 0xff, 0xff, 0xff], &failing),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::ARRAY_PAST_INPUT
+        ));
+        assert!(matches!(
+            read(&[0x5a, 0xff, 0xff, 0xff, 0xff], &failing),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::BYTES_PAST_INPUT
+        ));
+        assert!(matches!(
+            read(&[0x7a, 0xff, 0xff, 0xff, 0xff], &failing),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::TEXT_PAST_INPUT
+        ));
+        assert_eq!(failing.seen(), 0);
+        counting.assert_empty();
+
+        // Invalid UTF-8 and indefinite lengths are refused.
+        assert!(matches!(
+            read(&[0x62, 0xff, 0xfe], TestHeap),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::NOT_UTF8
+        ));
+        assert!(matches!(
+            read(&[0x9f, 0xff], TestHeap),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::INDEFINITE
+        ));
     }
 }

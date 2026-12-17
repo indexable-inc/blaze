@@ -281,12 +281,12 @@ fn each_limit_passed_is_a_typed_error_naming_the_folder() {
 /// ```
 #[test]
 fn a_tree_ten_thousand_levels_deep_does_not_overflow_the_stack() {
-    const LEVELS: usize = 10_000;
-    let deepest = vec!["d"; LEVELS].join("/");
+    const LEVELS: u32 = 10_000;
+    let deepest = vec!["d"; crate::int::idx(LEVELS)].join("/");
     let file = format!("{deepest}/f");
     let (io, top) = tree(13, std::slice::from_ref(&file));
     let cx = root(&io);
-    let limits = WalkLimits { folders: LEVELS as u32 + 1, entries: LEVELS as u64 + 1, depth: LEVELS as u32 };
+    let limits = WalkLimits { folders: LEVELS + 1, entries: u64::from(LEVELS) + 1, depth: LEVELS };
     let mut found = Vec::new();
     let walked = top
         .walk(&cx, None, limits, cx.frame(), |entries, enter| {
@@ -300,13 +300,13 @@ fn a_tree_ten_thousand_levels_deep_does_not_overflow_the_stack() {
         })
         .expect("the deep walk");
     println!("walked {} folders, {} entries, {LEVELS} levels deep", walked.folders, walked.entries);
-    assert_eq!(walked, Walked { folders: LEVELS as u32 + 1, entries: LEVELS as u64 + 1 });
+    assert_eq!(walked, Walked { folders: LEVELS + 1, entries: u64::from(LEVELS) + 1 });
     assert_eq!(found, [file]);
-    let short = WalkLimits { depth: LEVELS as u32 - 1, ..limits };
+    let short = WalkLimits { depth: LEVELS - 1, ..limits };
     let refused = top.walk(&cx, None, short, cx.frame(), |_, enter| {
         enter.enter_all();
         Ok::<(), core::convert::Infallible>(())
     });
     let named = DirName::Named(blaze_core::FileName::new(&deepest).expect("a name"));
-    assert_eq!(refused, Err(WalkError::Limit { folder: named, limit: WalkLimit::Depth(LEVELS as u32 - 1) }));
+    assert_eq!(refused, Err(WalkError::Limit { folder: named, limit: WalkLimit::Depth(LEVELS - 1) }));
 }

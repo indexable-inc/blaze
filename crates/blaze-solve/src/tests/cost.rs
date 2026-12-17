@@ -13,9 +13,10 @@
 //! Each fixture's answers are all `yes`; the counters are bounded so a change that brings the
 //! cost back fails here with the counters in its message.
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use blaze_own::Int as _;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 
@@ -254,7 +255,7 @@ fn run_with(text: &str, fresh: bool, off: Off, feed: Feed) -> Result<Run, String
             let mut a = Arena { tys: &mut tys, vars: &mut vars };
             world.names.pred(&mut a, sc, g.line, p, &mut cl).map_err(|e| format!("line {}: {e}", g.line))?;
         }
-        let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+        let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
         let snap = tys.snapshot();
         let a = eval_fed(feed, &mut solver, &mut tys, &mut shy, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
             .map_err(|s| format!("line {}: the solver stopped: {s:?}", g.line))?;
@@ -402,8 +403,8 @@ fn cost_seglog_matches_model() {
             let lo = *opens.last().unwrap_or(&0);
             match next(10) {
                 0..=5 => {
-                    let id = next(12) as u32;
-                    if let Err(e) = log.push(lo as u32, id) {
+                    let id = next(12).truncate_to::<u32>();
+                    if let Err(e) = log.push(lo.truncate_to::<u32>(), id) {
                         panic!("push: {e:?}");
                     }
                     if !model[lo..].contains(&id) {
@@ -414,7 +415,7 @@ fn cost_seglog_matches_model() {
                 8 if opens.len() > 1 => {
                     let child = opens.pop().unwrap_or(0);
                     let parent = *opens.last().unwrap_or(&0);
-                    log.close(parent as u32, child as u32);
+                    log.close(parent.truncate_to::<u32>(), child.truncate_to::<u32>());
                     let tail: Vec<u32> = model.split_off(child);
                     for id in tail {
                         if !model[parent..].contains(&id) {
@@ -1226,27 +1227,29 @@ fn hmac_sha2_text(goal_line: &str) -> String {
 /// already-recorded `No` subgoals in `why_no`, both warm and cold `why_no` stay tiny and hit
 /// the global cache (Rule 23).
 #[test]
-fn cost_hmac_sha2_why_no_uses_global_cache() {
+fn cost_hmac_sha2_why_no_uses_global_cache() -> Result<(), String> {
     let u32_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>";
     let hmac_sha2 = format!("CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, {u32_ty}>>>>");
     let text = hmac_sha2_text(&format!("goal {hmac_sha2}: Mac => yes\ngoal {hmac_sha2}: Digest => no\n"));
 
-    let prelude = parse_file(PRELUDE).expect("prelude");
-    let f = parse_file(&text).expect("fixture");
+    let prelude = parse_file(PRELUDE).map_err(|e| format!("prelude: {e:?}"))?;
+    let f = parse_file(&text).map_err(|e| format!("fixture: {e:?}"))?;
     let [case] = f.cases.as_slice() else { panic!("expected one case") };
     let mut decls: Vec<(u32, &DeclA)> = Vec::new();
     decls.extend(prelude.decls.iter().map(|(l, d)| (*l, d)));
     decls.extend(f.decls.iter().map(|(l, d)| (*l, d)));
     decls.extend(case.decls.iter().map(|(l, d)| (*l, d)));
-    let world = World::build(&decls).expect("world");
+    let world = World::build(&decls).map_err(|e| format!("world: {e:?}"))?;
     let alloc = blaze_own::testing::heap().alloc();
 
-    let parse_goal = |tys: &mut TestTys, vars: &mut std::collections::HashMap<String, crate::term::Ty>, idx: usize| -> Clause {
+    let parse_goal = |tys: &mut TestTys, vars: &mut std::collections::HashMap<String, crate::term::Ty>, idx: usize|
+        -> Result<Clause, String> {
         let CheckA::Goal(p) = &case.goals[idx].check else { panic!("goal") };
         let mut out = Vec::new();
         let mut a = Arena { tys, vars };
-        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[idx].line, p, &mut out).expect("pred");
-        out.remove(0)
+        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[idx].line, p, &mut out)
+            .map_err(|e| format!("pred: {e:?}"))?;
+        out.into_iter().next().ok_or_else(|| format!("goal {idx} produced no clause"))
     };
 
     // Warm solver: normal `evaluate` for `Mac` (Yes) and `Digest` (No), followed by `why_no` on `Digest`.
@@ -1254,19 +1257,26 @@ fn cost_hmac_sha2_why_no_uses_global_cache() {
     let mut vars = std::collections::HashMap::new();
     let mut solver = Solver::new_in(alloc);
     let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
-    let mac_cl = parse_goal(&mut tys, &mut vars, 0);
-    let digest_cl = parse_goal(&mut tys, &mut vars, 1);
+    let env = solver.env(&mut tys, &world, &[], &mut reads).map_err(|e| format!("env: {e:?}"))?;
+    let mac_cl = parse_goal(&mut tys, &mut vars, 0)?;
+    let digest_cl = parse_goal(&mut tys, &mut vars, 1)?;
 
-    let mac_ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: mac_cl.pred, bound: mac_cl.bound }, &mut reads).expect("Mac");
+    let mac_ans = solver
+        .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: mac_cl.pred, bound: mac_cl.bound }, &mut reads)
+        .map_err(|e| format!("Mac: {e:?}"))?;
     assert_eq!(mac_ans, Answer::Yes, "Hmac<Sha256>: Mac must hold");
-    let digest_ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads).expect("Digest");
+    let digest_ans = solver
+        .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads)
+        .map_err(|e| format!("Digest: {e:?}"))?;
     assert_eq!(digest_ans, Answer::No, "Hmac<Sha256>: Digest must not hold");
 
     let before_warm = solver.stats();
     let warm_why = solver
-        .why_no(&mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads)
-        .expect("warm why_no must not exhaust MAX_STEPS");
+        .why_no(
+            &mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis,
+            Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads,
+        )
+        .map_err(|e| format!("warm why_no must not exhaust MAX_STEPS: {e:?}"))?;
     let after_warm = solver.stats();
     let warm_steps = (after_warm.frames - before_warm.frames)
         + (after_warm.candidates - before_warm.candidates)
@@ -1282,61 +1292,72 @@ fn cost_hmac_sha2_why_no_uses_global_cache() {
     let mut cold_vars = std::collections::HashMap::new();
     let mut cold_solver = Solver::new_in(alloc);
     let mut cold_reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let cold_env = cold_solver.env(&mut cold_tys, &world, &[], &mut cold_reads).expect("cold env");
-    let cold_digest = parse_goal(&mut cold_tys, &mut cold_vars, 1);
+    let cold_env = cold_solver.env(&mut cold_tys, &world, &[], &mut cold_reads).map_err(|e| format!("cold env: {e:?}"))?;
+    let cold_digest = parse_goal(&mut cold_tys, &mut cold_vars, 1)?;
     let cold_why = cold_solver
-        .why_no(&mut cold_tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env: cold_env, pred: cold_digest.pred, bound: cold_digest.bound }, &mut cold_reads)
-        .expect("cold why_no must not exhaust MAX_STEPS");
+        .why_no(
+            &mut cold_tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis,
+            Goal { env: cold_env, pred: cold_digest.pred, bound: cold_digest.bound }, &mut cold_reads,
+        )
+        .map_err(|e| format!("cold why_no must not exhaust MAX_STEPS: {e:?}"))?;
     let cold_st = cold_solver.stats();
     let cold_steps = cold_st.frames + cold_st.candidates + cold_st.reruns;
     assert_eq!(cold_why.leaf, crate::why_no::Leaf::NoImpl, "cold why_no leaf: {:?}", cold_why.leaf);
     assert_eq!(cold_why.steps.len(), warm_why.steps.len(), "cold and warm why_no chains must agree");
     assert!(cold_st.cache_hits > 0, "cold why_no must hit global cache on repeated Yes subgoals (Rule 23)");
     assert!(cold_steps < 5_000, "cold why_no expected < 5,000 steps, got {cold_steps}");
+    Ok(())
 }
 
 /// Companion regression for `why_maybe`: an ambiguous `Hmac<Sha256>` goal with an unresolved
 /// output size reuses cached decided (`Yes`/`No`) subgoals instead of re-solving the `typenum`
 /// and `CoreWrapper` DAG exponentially.
 #[test]
-fn cost_hmac_sha2_why_maybe_uses_global_cache() {
+fn cost_hmac_sha2_why_maybe_uses_global_cache() -> Result<(), String> {
     let hmac_ambig = "CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, ?0>>>>";
     let text = hmac_sha2_text(&format!("goal {hmac_ambig}: Mac => maybe\n"));
 
-    let prelude = parse_file(PRELUDE).expect("prelude");
-    let f = parse_file(&text).expect("fixture");
+    let prelude = parse_file(PRELUDE).map_err(|e| format!("prelude: {e:?}"))?;
+    let f = parse_file(&text).map_err(|e| format!("fixture: {e:?}"))?;
     let [case] = f.cases.as_slice() else { panic!("expected one case") };
     let mut decls: Vec<(u32, &DeclA)> = Vec::new();
     decls.extend(prelude.decls.iter().map(|(l, d)| (*l, d)));
     decls.extend(f.decls.iter().map(|(l, d)| (*l, d)));
     decls.extend(case.decls.iter().map(|(l, d)| (*l, d)));
-    let world = World::build(&decls).expect("world");
+    let world = World::build(&decls).map_err(|e| format!("world: {e:?}"))?;
     let alloc = blaze_own::testing::heap().alloc();
 
     let mut tys = TestTys::new();
     let mut vars = std::collections::HashMap::new();
     let mut solver = Solver::new_in(alloc);
     let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
+    let env = solver.env(&mut tys, &world, &[], &mut reads).map_err(|e| format!("env: {e:?}"))?;
     let CheckA::Goal(p) = &case.goals[0].check else { panic!("goal") };
     let mut out = Vec::new();
     {
         let mut a = Arena { tys: &mut tys, vars: &mut vars };
-        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[0].line, p, &mut out).expect("pred");
+        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[0].line, p, &mut out)
+            .map_err(|e| format!("pred: {e:?}"))?;
     }
-    let cl = out.remove(0);
+    let cl = out.into_iter().next().ok_or_else(|| String::from("goal produced no clause"))?;
 
-    let ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads).expect("eval");
+    let ans = solver
+        .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads)
+        .map_err(|e| format!("eval: {e:?}"))?;
     assert!(matches!(ans, Answer::Maybe(_)), "expected Maybe, got {ans:?}");
 
     let before = solver.stats();
     let why = solver
-        .why_maybe(&mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads)
-        .expect("why_maybe must not exhaust MAX_STEPS");
+        .why_maybe(
+            &mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis,
+            Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads,
+        )
+        .map_err(|e| format!("why_maybe must not exhaust MAX_STEPS: {e:?}"))?;
     let after = solver.stats();
     let steps = (after.frames - before.frames) + (after.candidates - before.candidates) + (after.reruns - before.reruns);
     let hits = after.cache_hits - before.cache_hits;
     assert!(!matches!(why.leaf, crate::why_maybe::Leaf::NotMaybe), "expected ambiguous leaf, got {:?}", why.leaf);
     assert!(hits > 0, "why_maybe must reuse cached decided subgoals (Rule 23), got 0 hits");
     assert!(steps < 2_000, "why_maybe expected < 2,000 steps, got {steps}");
+    Ok(())
 }

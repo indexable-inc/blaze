@@ -1,13 +1,16 @@
 //! cef: package harness's macOS apps and fetch the pinned Chromium Embedded Framework (CEF).
 //!
-//! Pure Blaze Rust replacement for `crates/harness/scripts/cef.py`.
-//!
 //!     blaze run -q -p scripts --bin cef -- '{"op": "fetch"}'
 //!     blaze run -q -p scripts --bin cef -- '{"op": "bundle", "profile": "release"}'
 //!     blaze run -q -p scripts --bin cef -- '{"op": "install"}'
 //!     blaze run -q -p scripts --bin cef -- selftest
 
 #![forbid(unsafe_code)]
+
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+#[path = "thirdparty/file_chunks.rs"]
+mod file_chunks;
 
 const DOC: &str = r#"cef: package harness's macOS apps and fetch the pinned CEF.
 
@@ -24,16 +27,20 @@ The input is one JSON object:
     cache        CEF cache root (default: "~/Library/Caches/inc.indexable.harness/cef")
     destination  install destination .app (default: "/Applications/blaze.app")
     root         repository root (default: ".")
+
+Install uses HARNESS_ROOT for the Bun kernel directory containing src/mcp.ts.
+When unset it looks under <root>/crates/harness/mcp, as the harness daemon does.
 "#;
 
 use std::{
     collections::BTreeSet,
     fs,
-    io::{Read as _, Write as _},
+    io::Write as _,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
 
+use blaze_own::Int;
 use blaze_script::{
     TempDir, expect, fail,
     input::{self, Fields, Input, InputError},
@@ -95,9 +102,13 @@ impl Input for Args {
     const FIELDS: &'static [&'static str] = &["op", "profile", "target_dir", "cache", "destination", "root"];
 
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
+        let profile = f.str("profile", Some("release"))?;
+        if Path::new(&profile).file_name() != Some(std::ffi::OsStr::new(&profile)) {
+            return Err(InputError(format!("{} must be one directory name under target", f.at("profile"))));
+        }
         Ok(Args {
             op: f.one_of("op", &["fetch", "bundle", "install"], None)?,
-            profile: f.str("profile", Some("release"))?,
+            profile,
             target_dir: f.str_or_null("target_dir")?,
             cache: f.str_or_null("cache")?,
             destination: f.str("destination", Some("/Applications/blaze.app"))?,
@@ -135,7 +146,7 @@ struct Sha1 {
     state: [u32; 5],
     pending: [u8; 64],
     pending_len: usize,
-    len: u64,
+    bit_len: u64,
 }
 
 impl Sha1 {
@@ -144,20 +155,21 @@ impl Sha1 {
             state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0],
             pending: [0; 64],
             pending_len: 0,
-            len: 0,
+            bit_len: 0,
         }
     }
 
-    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) -> Result<(), &'static str> {
         let mut w = [0u32; 80];
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let base = i * 4;
-            *slot = u32::from_be_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
+        for (slot, &bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(bytes);
         }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        for i in 16..w.len() {
+            let word = |index: usize| w.get(index).copied().ok_or("invalid SHA-1 schedule offset");
+            let next = (word(i - 3)? ^ word(i - 8)? ^ word(i - 14)? ^ word(i - 16)?).rotate_left(1);
+            *w.get_mut(i).ok_or("invalid SHA-1 schedule index")? = next;
         }
-        let (mut a, mut b, mut c, mut d, mut e) = (state[0], state[1], state[2], state[3], state[4]);
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
         for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
@@ -177,97 +189,86 @@ impl Sha1 {
             b = a;
             a = temp;
         }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(delta);
+        }
+        Ok(())
     }
 
-    fn update(&mut self, mut data: &[u8]) {
-        self.len = self.len.wrapping_add(data.len() as u64);
+    fn update(&mut self, mut data: &[u8]) -> Result<(), &'static str> {
+        let bytes = data.len().widen_to::<u64>();
+        self.bit_len = bytes.checked_mul(8)
+            .and_then(|bits| self.bit_len.checked_add(bits))
+            .ok_or("SHA-1 input exceeds the 64-bit bit count")?;
         if self.pending_len > 0 {
-            let take = (64 - self.pending_len).min(data.len());
-            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&data[..take]);
+            let free = self.pending.get_mut(self.pending_len..).ok_or("invalid SHA-1 pending length")?;
+            let take = free.len().min(data.len());
+            let (prefix, rest) = data.split_at(take);
+            free.get_mut(..take).ok_or("invalid SHA-1 prefix length")?.copy_from_slice(prefix);
             self.pending_len += take;
-            data = &data[take..];
-            if self.pending_len == 64 {
-                let block = self.pending;
-                Self::compress(&mut self.state, &block);
-                self.pending_len = 0;
+            if self.pending_len < 64 {
+                return Ok(());
             }
+            Self::compress(&mut self.state, &self.pending)?;
+            data = rest;
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block)?;
         }
-        if !data.is_empty() {
-            self.pending[..data.len()].copy_from_slice(data);
-            self.pending_len = data.len();
-        }
+        self.pending.get_mut(..rest.len()).ok_or("invalid SHA-1 remainder")?.copy_from_slice(rest);
+        self.pending_len = rest.len();
+        Ok(())
     }
 
-    fn finish(mut self) -> [u8; 20] {
-        let bit_len = self.len.wrapping_mul(8);
-        self.pending[self.pending_len] = 0x80;
-        self.pending_len += 1;
-        if self.pending_len > 56 {
-            self.pending[self.pending_len..64].fill(0);
-            let block = self.pending;
-            Self::compress(&mut self.state, &block);
-            self.pending_len = 0;
+    fn finish(mut self) -> Result<[u8; 20], &'static str> {
+        let (marker, padding) = self.pending.get_mut(self.pending_len..)
+            .and_then(|tail| tail.split_first_mut())
+            .ok_or("invalid SHA-1 padding offset")?;
+        *marker = 0x80;
+        padding.fill(0);
+        if padding.len() < 8 {
+            Self::compress(&mut self.state, &self.pending)?;
+            self.pending.fill(0);
         }
-        self.pending[self.pending_len..56].fill(0);
-        self.pending[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.pending;
-        Self::compress(&mut self.state, &block);
+        self.pending.get_mut(56..).ok_or("invalid SHA-1 length offset")?
+            .copy_from_slice(&self.bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &self.pending)?;
         let mut digest = [0u8; 20];
-        for (i, word) in self.state.into_iter().enumerate() {
-            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        for (bytes, word) in digest.chunks_exact_mut(4).zip(self.state) {
+            bytes.copy_from_slice(&word.to_be_bytes());
         }
-        digest
+        Ok(digest)
     }
 }
 
 fn sha1_hex(data: &[u8]) -> String {
     let mut hasher = Sha1::new();
-    hasher.update(data);
-    blaze_hex::Hex(&hasher.finish()).to_string()
+    hasher.update(data).unwrap_or_else(|why| fail(SCRIPT, why));
+    blaze_hex::Hex(&hasher.finish().unwrap_or_else(|why| fail(SCRIPT, why))).to_string()
 }
 
 fn hash_file_sha1_sha256(path: &Path) -> Result<(String, String), String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     let mut sha1 = Sha1::new();
     let mut sha256 = blaze_sha256::Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("reading {}: {e}", path.display())),
-        };
-        sha1.update(&buf[..n]);
-        sha256.update(&buf[..n]);
-    }
+    file_chunks::visit(path, |chunk| {
+        sha1.update(chunk).map_err(|why| format!("hashing {}: {why}", path.display()))?;
+        sha256.update(chunk);
+        Ok(())
+    })?;
     Ok((
-        blaze_hex::Hex(&sha1.finish()).to_string(),
+        blaze_hex::Hex(&sha1.finish().map_err(|why| format!("hashing {}: {why}", path.display()))?).to_string(),
         blaze_hex::Hex(&sha256.finish()).to_string(),
     ))
 }
 
 fn percent_encode_path_segment(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(b));
         } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+            out.push_str(&format!("%{b:02X}"));
         }
     }
     out
@@ -285,7 +286,7 @@ fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
         return home_dir();
     }
     if let Some(rest) = raw.strip_prefix("~/") {
-        return Ok(home_dir()?.join(rest));
+        return Ok(home_dir()?.join(rest.trim_start_matches('/')));
     }
     Ok(PathBuf::from(raw))
 }
@@ -318,13 +319,15 @@ fn verified_line() -> String {
     format!("sha256 {PIN_SHA256}")
 }
 
-fn is_verified(dist: &Path) -> bool {
+fn is_verified(dist: &Path) -> Result<bool, String> {
     let marker = dist.join(".verified");
-    let Ok(text) = fs::read_to_string(marker) else {
-        return false;
+    let text = match fs::read_to_string(&marker) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("reading {}: {e}", marker.display())),
     };
     let want = verified_line();
-    text.lines().any(|line| line == want)
+    Ok(text.lines().any(|line| line == want))
 }
 
 fn run_step(step: &str, cmd: &[&str], cwd: &Path, timeout: Duration) -> Result<String, String> {
@@ -332,9 +335,9 @@ fn run_step(step: &str, cmd: &[&str], cwd: &Path, timeout: Duration) -> Result<S
         .ok_or_else(|| format!("{step}: `{}` still running after {} s", cmd.join(" "), timeout.as_secs()))?;
     if ran.status != 0 {
         let stderr = ran.err();
-        let lines: Vec<&str> = stderr.trim().lines().collect();
-        let start = lines.len().saturating_sub(15);
-        let tail = lines[start..].join("\n");
+        let mut lines: Vec<&str> = stderr.trim().lines().rev().take(15).collect();
+        lines.reverse();
+        let tail = lines.join("\n");
         return Err(format!("{step}: `{}` exited {}:\n{tail}", cmd.join(" "), ran.status));
     }
     Ok(ran.out())
@@ -470,12 +473,11 @@ fn native_info_plist(version: &str, icon_file: &str) -> String {
 
 fn plist_has_bundle_id(plist_text: &str, expected_id: &str) -> bool {
     let key_tag = "<key>CFBundleIdentifier</key>";
-    let Some(pos) = plist_text.find(key_tag) else {
+    let Some((_, rest)) = plist_text.split_once(key_tag) else {
         return false;
     };
-    let rest = plist_text[pos + key_tag.len()..].trim_start();
     let expected_tag = format!("<string>{}</string>", xml_escape(expected_id));
-    rest.starts_with(&expected_tag)
+    rest.trim_start().starts_with(&expected_tag)
 }
 
 fn read_toml_package_version(path: &Path) -> Result<Option<String>, String> {
@@ -503,23 +505,12 @@ fn read_toml_package_version(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn resolve_native_version(harness: &Path, root: &Path) -> Result<String, String> {
-    for candidate in [
-        harness.join("harness-native/Cargo.toml"),
-        harness.join("Cargo.toml"),
-        root.join("Cargo.toml"),
-    ] {
-        if candidate.is_file()
-            && let Some(ver) = read_toml_package_version(&candidate)?
-        {
-            return Ok(ver);
-        }
+    let native = harness.join("harness-native/Cargo.toml");
+    if let Some(ver) = read_toml_package_version(&native)? {
+        return Ok(ver);
     }
-    Err(format!(
-        "could not resolve package.version from {}, {}, or {}",
-        harness.join("harness-native/Cargo.toml").display(),
-        harness.join("Cargo.toml").display(),
-        root.join("Cargo.toml").display()
-    ))
+    let workspace = root.join("apps/Cargo.toml");
+    read_toml_package_version(&workspace)?.ok_or_else(|| format!("missing workspace.package.version in {}", workspace.display()))
 }
 
 #[cfg(unix)]
@@ -558,24 +549,39 @@ fn make_app(app: &Path, name: &str, ident: &str, binary: &Path) -> Result<(), St
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
-    if path.exists() || fs::symlink_metadata(path).is_ok() {
-        fs::remove_dir_all(path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("removing {}: {e}", path.display())),
     }
-    Ok(())
 }
 
-/// Atomically swaps `staging` into `dest`, backing up any existing `dest` into `backup` and
-/// restoring `backup` if the replacement rename fails. Returns `Ok(true)` if `work` is safe to
-/// remove, or `Err` (leaving `backup` intact if rollback also failed).
+fn finish_staging(result: Result<(), String>, work: &Path, backup: &Path) -> Result<(), String> {
+    if let Err(why) = &result {
+        match fs::symlink_metadata(backup) {
+            Ok(_) => return result,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{why}; inspecting {}: {e}", backup.display())),
+        }
+    }
+    if let Err(cleanup) = remove_dir_if_exists(work) {
+        return Err(match result {
+            Ok(()) => cleanup,
+            Err(why) => format!("{why}; {cleanup}"),
+        });
+    }
+    result
+}
+
+/// Back up the destination before replacement. Preserve the backup on failed rollback.
 fn swap_bundle(staging: &Path, dest: &Path, backup: &Path) -> Result<(), String> {
-    let had_existing = dest.exists();
+    let had_existing = dest.try_exists().map_err(|e| format!("inspecting {}: {e}", dest.display()))?;
     if had_existing {
-        remove_dir_if_exists(backup)?;
         fs::rename(dest, backup)
             .map_err(|e| format!("backup {} -> {}: {e}", dest.display(), backup.display()))?;
     }
     if let Err(err) = fs::rename(staging, dest) {
-        if had_existing && backup.exists() {
+        if had_existing {
             if let Err(restore_err) = fs::rename(backup, dest) {
                 return Err(format!(
                     "swap {} -> {} failed ({err}); rollback from {} also failed ({restore_err}); previous app preserved at {}",
@@ -594,13 +600,12 @@ fn swap_bundle(staging: &Path, dest: &Path, backup: &Path) -> Result<(), String>
 fn fetch(args: &Args, root: &Path) -> Result<(), String> {
     let version_dir = cache_root(args.cache.as_deref())?.join(PIN_VERSION);
     let dist = version_dir.join("cef_macos_aarch64");
-    if is_verified(&dist) {
+    if is_verified(&dist)? {
         write_stdout_line(&format!("cef: {PIN_VERSION} already at {}", dist.display()));
         return Ok(());
     }
     fs::create_dir_all(&version_dir).map_err(|e| format!("mkdir {}: {e}", version_dir.display()))?;
     let work = version_dir.join(format!(".fetch-{}", std::process::id()));
-    remove_dir_if_exists(&work)?;
     fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
 
     let result = (|| -> Result<(), String> {
@@ -639,23 +644,19 @@ fn fetch(args: &Args, root: &Path) -> Result<(), String> {
         )?;
 
         let top = work.join(&top_name);
-        if !top.join("Release").join(FRAMEWORK).is_dir() {
+        let framework = top.join("Release").join(FRAMEWORK);
+        if !framework.metadata().map_err(|e| format!("inspecting {}: {e}", framework.display()))?.is_dir() {
             return Err(format!("extract {}: no Release/{FRAMEWORK} in {}", archive.display(), top.display()));
         }
-        let backup = work.join("previous-dist");
-        swap_bundle(&top, &dist, &backup)?;
         fs::write(
-            dist.join(".verified"),
+            top.join(".verified"),
             format!("{}\nsha1 {PIN_SHA1}\nversion {PIN_VERSION}\n", verified_line()),
         )
         .map_err(|e| format!("writing .verified: {e}"))?;
-        Ok(())
+        swap_bundle(&top, &dist, &work.join("previous-dist"))
     })();
 
-    if result.is_ok() {
-        remove_dir_if_exists(&work)?;
-    }
-    result?;
+    finish_staging(result, &work, &work.join("previous-dist"))?;
     write_stdout_line(&format!("cef: {PIN_VERSION} verified at {}", dist.display()));
     Ok(())
 }
@@ -664,7 +665,7 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
     let target = resolve_target_dir(args.target_dir.as_deref(), root)?;
     let out = target.join(&args.profile);
     let binary = out.join("harness-browser");
-    if !binary.is_file() {
+    if !binary.metadata().map_err(|e| format!("bundle: inspecting {}: {e}", binary.display()))?.is_file() {
         return Err(format!(
             "bundle: no {}; build it first, from the repository root: blaze build --profile {} -p harness-browser",
             binary.display(),
@@ -674,18 +675,25 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
     let dist = cache_root(args.cache.as_deref())?
         .join(PIN_VERSION)
         .join("cef_macos_aarch64");
-    if !is_verified(&dist) {
+    if !is_verified(&dist)? {
         return Err(format!(
             "bundle: CEF {PIN_VERSION} is not fetched at {}; run `blaze run -q -p scripts --bin cef -- '{{\"op\": \"fetch\"}}'`",
             dist.display()
         ));
     }
     let app = out.join(format!("{APP}.app"));
-    let pid = std::process::id();
-    let staging = out.join(format!(".{APP}.app.new-{pid}"));
-    let backup = out.join(format!(".{APP}.app.prev-{pid}"));
-    remove_dir_if_exists(&staging)?;
-    make_app(&staging, APP, BUNDLE_ID, &binary)?;
+    let work = out.join(format!(".{APP}.bundle-{}", std::process::id()));
+    fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+    let staging = work.join(format!("{APP}.app"));
+    let backup = work.join("previous");
+    let result = stage_browser(root, &staging, &binary, &dist).and_then(|()| swap_bundle(&staging, &app, &backup));
+    finish_staging(result, &work, &backup)?;
+    write_stdout_line(&format!("cef: bundled {}", app.display()));
+    Ok(())
+}
+
+fn stage_browser(root: &Path, staging: &Path, binary: &Path, dist: &Path) -> Result<(), String> {
+    make_app(staging, APP, BUNDLE_ID, binary)?;
 
     let frameworks = staging.join("Contents/Frameworks");
     fs::create_dir(&frameworks).map_err(|e| format!("mkdir {}: {e}", frameworks.display()))?;
@@ -699,7 +707,7 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
     for (suffix, ident) in HELPERS {
         let name = format!("{APP} Helper{suffix}");
         let helper = frameworks.join(format!("{name}.app"));
-        make_app(&helper, &name, &format!("{BUNDLE_ID}.helper{ident}"), &binary)?;
+        make_app(&helper, &name, &format!("{BUNDLE_ID}.helper{ident}"), binary)?;
         helpers.push(helper);
     }
 
@@ -716,7 +724,7 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
             .map(|helper| {
                 let path_s = helper.to_string_lossy().into_owned();
                 let label = format!("sign {}", helper.file_name().unwrap_or_default().to_string_lossy());
-                s.spawn(move || {
+                std::thread::Builder::new().spawn_scoped(s, move || {
                     run_step(
                         &label,
                         &["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", &path_s],
@@ -725,13 +733,17 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
                     )
                     .err()
                 })
+                .map_err(|why| format!("starting signing thread for {}: {why}", helper.display()))
             })
             .collect();
         handles
             .into_iter()
-            .filter_map(|h| match h.join() {
-                Ok(err) => err,
-                Err(_) => Some("helper signing thread panicked".to_owned()),
+            .filter_map(|spawned| match spawned {
+                Err(why) => Some(why),
+                Ok(handle) => match handle.join() {
+                    Ok(err) => err,
+                    Err(_) => Some("helper signing thread panicked".to_owned()),
+                },
             })
             .collect()
     });
@@ -753,9 +765,6 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
         DEFAULT_CMD_TIMEOUT,
     )?;
 
-    swap_bundle(&staging, &app, &backup)?;
-    remove_dir_if_exists(&backup)?;
-    write_stdout_line(&format!("cef: bundled {}", app.display()));
     Ok(())
 }
 
@@ -767,33 +776,38 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
     if app.extension().and_then(|s| s.to_str()) != Some("app") {
         return Err(format!("install: destination {} must end in .app", app.display()));
     }
-    if app.exists() {
+    if app.try_exists().map_err(|e| format!("inspecting {}: {e}", app.display()))? {
         let plist = app.join("Contents/Info.plist");
-        let plist_s = plist.to_string_lossy().into_owned();
-        let ok = run_within(
-            &["plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", &plist_s],
+        let plist_s = plist.to_str().ok_or_else(|| format!("non-UTF-8 plist path {plist:?}"))?;
+        let ident = run_step(
+            "read installed bundle ID",
+            &["plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", plist_s],
             root,
             Duration::from_secs(10),
-        )
-        .is_ok_and(|ran| ran.status == 0 && ran.out().trim() == NATIVE_BUNDLE_ID);
-        if !ok {
+        )?;
+        if ident.trim() != NATIVE_BUNDLE_ID {
             return Err(format!("install: {} is not a harness app; refusing to replace it", app.display()));
         }
     }
 
     let bun = which("bun")
         .ok_or_else(|| "install: bun is not on PATH; install Bun before packaging harness".to_owned())?;
+    let kernel_src = match std::env::var_os("HARNESS_ROOT") {
+        Some(path) if path.is_empty() => return Err("install: HARNESS_ROOT is empty".to_owned()),
+        Some(path) => absolutize(PathBuf::from(path))?,
+        None => harness.join("mcp"),
+    };
     let required = [
         out.join("harness-native"),
         out.join("harness"),
         out.join(format!("{APP}.app")),
-        harness.join("mcp/src/mcp.ts"),
-        harness.join("mcp/node_modules"),
+        kernel_src.join("src/mcp.ts"),
+        kernel_src.join("node_modules"),
     ];
     for path in &required {
-        if !path.exists() {
+        if !path.try_exists().map_err(|e| format!("inspecting {}: {e}", path.display()))? {
             return Err(format!(
-                "install: missing {}; build the release binaries, bundle the browser, and bun install in mcp first",
+                "install: missing {}; build the release binaries, bundle the browser, set HARNESS_ROOT to the kernel directory and run bun install there",
                 path.display()
             ));
         }
@@ -806,10 +820,9 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
 
     let version = resolve_native_version(&harness, root)?;
     let work = parent.join(format!(".harness-install-{}", std::process::id()));
-    remove_dir_if_exists(&work)?;
     fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
 
-    let backup = work.join("previous.app");
+    let backup = work.join("previous");
     let install_result = (|| -> Result<(), String> {
         let app_name = app
             .file_name()
@@ -826,11 +839,11 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
             .map_err(|e| format!("writing Info.plist: {e}"))?;
         fs::write(contents.join("PkgInfo"), b"APPL????")
             .map_err(|e| format!("writing PkgInfo: {e}"))?;
-        let path_env = std::env::var("PATH").unwrap_or_default();
+        let path_env = std::env::var("PATH").map_err(|e| format!("reading PATH: {e}"))?;
         fs::write(resources.join("tool-path"), &path_env)
             .map_err(|e| format!("writing tool-path: {e}"))?;
 
-        let bun_resolved = fs::canonicalize(&bun).unwrap_or(bun);
+        let bun_resolved = fs::canonicalize(&bun).map_err(|e| format!("resolving {}: {e}", bun.display()))?;
         let binaries = [
             ("harness-native", out.join("harness-native")),
             ("harness", out.join("harness")),
@@ -853,9 +866,10 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
         let kernel = resources.join("mcp");
         fs::create_dir(&kernel).map_err(|e| format!("mkdir {}: {e}", kernel.display()))?;
         for name in ["src", "skills", "node_modules", "package.json", "bun.lock", "bunfig.toml"] {
-            let src_s = harness.join("mcp").join(name).to_string_lossy().into_owned();
+            let src = kernel_src.join(name);
+            let src_s = src.to_str().ok_or_else(|| format!("non-UTF-8 kernel path {src:?}"))?;
             let dst_s = kernel.join(name).to_string_lossy().into_owned();
-            run_step(&format!("copy kernel {name}"), &["/bin/cp", "-cR", &src_s, &dst_s], root, Duration::from_secs(60))?;
+            run_step(&format!("copy kernel {name}"), &["/bin/cp", "-cR", src_s, &dst_s], root, Duration::from_secs(60))?;
         }
         let prov_json = format!("{}\n", json::to_string_pretty(&json::object(provenance)));
         fs::write(resources.join("binaries.json"), prov_json)
@@ -924,13 +938,7 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
         swap_bundle(&staging, &app, &backup)
     })();
 
-    // Clean up staging workdir ONLY when it does not hold an un-restored backup.
-    if install_result.is_ok() || !backup.exists() {
-        match remove_dir_if_exists(&work) {
-            Ok(()) | Err(_) => {}
-        }
-    }
-    install_result?;
+    finish_staging(install_result, &work, &backup)?;
 
     let app_s = app.to_string_lossy().into_owned();
     run_step(
@@ -960,11 +968,11 @@ fn selftest() {
     );
     let mut streamed = Sha1::new();
     for chunk in b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".chunks(7) {
-        streamed.update(chunk);
+        streamed.update(chunk).unwrap_or_else(|why| fail(SCRIPT, why));
     }
     expect(
         SCRIPT,
-        blaze_hex::Hex(&streamed.finish()).to_string() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+        blaze_hex::Hex(&streamed.finish().unwrap_or_else(|why| fail(SCRIPT, why))).to_string() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
         "streaming SHA-1 matches RFC 3174 multi-block vector across chunk boundaries",
     );
     expect(
@@ -1006,11 +1014,15 @@ fn selftest() {
     if let Err(e) = fs::create_dir(&dist) {
         fail(SCRIPT, &format!("mkdir failed: {e}"));
     }
-    expect(SCRIPT, !is_verified(&dist), "missing .verified is unverified");
+    expect(SCRIPT, is_verified(&dist) == Ok(false), "missing .verified is unverified");
     if let Err(e) = fs::write(dist.join(".verified"), format!("{}\n", verified_line())) {
         fail(SCRIPT, &format!("write .verified failed: {e}"));
     }
-    expect(SCRIPT, is_verified(&dist), "matching .verified marker is verified");
+    expect(SCRIPT, is_verified(&dist) == Ok(true), "matching .verified marker is verified");
+    if let Err(e) = fs::write(dist.join(".verified"), [0xff_u8]) {
+        fail(SCRIPT, &format!("write .verified failed: {e}"));
+    }
+    expect(SCRIPT, is_verified(&dist).is_err(), "an unreadable marker cannot authorize cache replacement");
     let pkg_toml = tmp.path().join("Cargo.toml");
     if let Err(e) = fs::write(&pkg_toml, "[workspace.package]\nversion = \"0.9.1\"\n") {
         fail(SCRIPT, &format!("write Cargo.toml failed: {e}"));
@@ -1024,7 +1036,9 @@ fn selftest() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))).collect();
     match args.first().map(String::as_str) {
         Some("selftest") if args.len() == 1 => {
             selftest();
@@ -1034,11 +1048,11 @@ fn main() {
             write_stdout_line(DOC);
             return;
         }
-        _ if args.len() > 1 => {
+        Some(_) if args.len() > 1 => {
             write_stderr_line(DOC);
             fail(SCRIPT, "expected at most one JSON argument or `selftest`");
         }
-        _ => {}
+        Some(_) | None => {}
     }
     let raw = args.first().map_or("{}", String::as_str);
     let parsed: Args = input::parse(raw, SCRIPT);
@@ -1052,8 +1066,7 @@ fn main() {
             ),
         );
     }
-    let root = fs::canonicalize(&parsed.root)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("canonicalizing root {}: {e}", parsed.root)));
+    let (root, _) = checkout::resolve(SCRIPT, &parsed.root, None);
     let res = match parsed.op.as_str() {
         "fetch" => fetch(&parsed, &root),
         "bundle" => bundle(&parsed, &root),
@@ -1067,7 +1080,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     #[test]
     fn selftest_passes() {

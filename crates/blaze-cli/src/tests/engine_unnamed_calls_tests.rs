@@ -12,7 +12,7 @@
 //! `engine_from`, `entries` and `error_lines`.
 
 use super::engine_check_tests::{engine_from, entries, error_lines};
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, stdout, write};
 
 /// Two macros, each writing one fn, called side by side. `p_wrong` and `q_wrong` choose which
 /// written fn returns its `u8` argument as a `u16` (one type error each).

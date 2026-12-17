@@ -28,11 +28,11 @@
 //!
 //! [`tail_call_signatures`]: Machine::tail_call_signatures
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::body::Expr;
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{Abi, ExprId, FnPtrHeader, ItemKey};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
@@ -146,7 +146,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         operand = OPERAND_METHOD;
                         f.c = x.0;
                     }
-                    _ => self.diag(
+                    Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                    | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+                    | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+                    | Expr::Become { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+                    | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                    | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                    | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                    | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                    | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                    | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => self.diag(
                         DiagCode::BecomeNotACall,
                         At::Expr(value),
                         About::Rule { rule: "rfc3407.operand-is-a-call", says: "`become` requires a function call." },
@@ -184,7 +193,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let (inputs, output) = self.fn_ptr_sig(l)?;
                         Some((inputs, output, h.abi))
                     }
-                    _ => {
+                    TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..)
+                    | TyView::Str | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..)
+                    | TyView::Ref(..) | TyView::OutRef(..) | TyView::Ptr(..) | TyView::Array(..)
+                    | TyView::Slice(..) | TyView::Pat(..) | TyView::Adt(..) | TyView::Closure(..)
+                    | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..)
+                    | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..)
+                    | TyView::Error | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
+                    | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
+                    | TyView::Foreign(..) => {
                         self.diag(DiagCode::BecomeCallee, At::Expr(c), About::found(t));
                         None
                     }
@@ -199,7 +216,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         };
         if let Some((inputs, output, abi)) = noted {
-            self.tail_calls.push(PendingTailCall { at: e, inputs, output, abi });
+            with alloc = self.alloc { self.deferred.value_mut().tail_calls.try_push(PendingTailCall { at: e, inputs, output, abi }) }.map_err(|r| table_alloc(r.why))?;
         }
         Ok(())
     }
@@ -225,10 +242,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// the inputs and the output, regions erased (rustc compares `inputs_and_output` after
     /// `normalize_erasing_late_bound_regions`). Runs after the end sequence, before writeback.
     pub(crate) fn tail_call_signatures(&mut self) -> Result<(), Stop> {
-        if self.errors > 0 || self.tail_calls.is_empty() {
+        if self.errors > 0 {
             return Ok(());
         }
-        let first = self.tail_calls[0].at;
+        let Some(first) = self.deferred.tail_calls.first().map(|call| call.at) else { return Ok(()) };
         let Some((own_inputs, own_output)) = self.own_sig else {
             return Err(CheckError::Malformed(Malformed::TailCallee(first)).into());
         };
@@ -236,7 +253,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Some(sig) => sig.header.abi,
             None => return Err(CheckError::Malformed(Malformed::TailCallee(first)).into()),
         };
-        let calls = core::mem::replace(&mut self.tail_calls, Vec::new_in(self.alloc));
+        let mut calls = crate::scratch_vec(self.alloc);
+        blaze_own::swap_linear(&mut *calls, &mut self.deferred.value_mut().tail_calls);
         for c in calls.iter() {
             let code = if c.abi != own_abi {
                 DiagCode::BecomeAbi
@@ -249,26 +267,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let found = self.sig_as_fn_ptr(c.inputs, c.output, c.abi)?;
             self.diag(code, At::Expr(c.at), About::types(expected, found));
         }
-        self.tail_calls = calls;
+        blaze_own::swap_linear(&mut *calls, &mut self.deferred.value_mut().tail_calls);
         Ok(())
     }
 
     /// A signature as the fn pointer type a finding shows.
     fn sig_as_fn_ptr(&mut self, inputs: TyList, output: Ty, abi: Abi) -> Result<Ty, Stop> {
-        let mut all = self.list(inputs);
-        all.push(output);
+        let mut all = crate::scratch_vec::<Ty>(self.alloc);
+        let n = self.ty.list_len(inputs);
+        with alloc = self.alloc {
+            for i in 0..n {
+                all.try_push(self.ty.list_get(inputs, i)).map_err(|r| table_alloc(r.why))?;
+            }
+            all.try_push(output).map_err(|r| table_alloc(r.why))?;
+        }
         let l = self.mk_list(&all)?;
         self.mk(TyView::FnPtr(l, FnPtrHeader { abi, ..FnPtrHeader::RUST }))
     }
 
     /// Whether two signatures are the same types, input by input and then the output.
     fn same_sig(&mut self, a_inputs: TyList, a_output: Ty, b_inputs: TyList, b_output: Ty) -> Result<bool, Stop> {
-        let a = self.list(a_inputs);
-        let b = self.list(b_inputs);
-        if a.len() != b.len() {
+        let n = self.ty.list_len(a_inputs);
+        if n != self.ty.list_len(b_inputs) {
             return Ok(false);
         }
-        for (&x, &y) in a.iter().zip(b.iter()) {
+        for i in 0..n {
+            let x = self.ty.list_get(a_inputs, i);
+            let y = self.ty.list_get(b_inputs, i);
             if !self.same_erased(x, y)? {
                 return Ok(false);
             }
@@ -280,10 +305,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// regions: typeck erases them), each variable resolved as it is met.
     fn same_erased(&mut self, a: Ty, b: Ty) -> Result<bool, Stop> {
         let alloc: Alloc<'a> = self.alloc;
-        let mut work: Vec<(Ty, Ty), Alloc<'a>> = Vec::new_in(alloc);
-        let mut xs: Vec<Ty, Alloc<'a>> = Vec::new_in(alloc);
-        let mut ys: Vec<Ty, Alloc<'a>> = Vec::new_in(alloc);
-        work.push((a, b));
+        let mut work = crate::scratch_vec::<(Ty, Ty)>(alloc);
+        let mut xs = crate::scratch_vec::<Ty>(alloc);
+        let mut ys = crate::scratch_vec::<Ty>(alloc);
+        with alloc = alloc { work.try_push((a, b)) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0u32;
         while let Some((x, y)) = work.pop() {
             steps += 1;
@@ -296,12 +321,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             xs.clear();
             ys.clear();
-            self.ty_children(vx, &mut xs);
-            self.ty_children(vy, &mut ys);
+            let remaining = blaze_own::blaze_int::idx(MOST_SIG_STEPS - steps).saturating_sub(work.len());
+            self.bounded_ty_children(vx, &mut xs, remaining)?;
+            self.bounded_ty_children(vy, &mut ys, remaining)?;
             if xs.len() != ys.len() {
                 return Ok(false);
             }
-            work.extend(xs.iter().copied().zip(ys.iter().copied()));
+            with alloc = alloc { work.try_extend_from_iter(xs.iter().copied().zip(ys.iter().copied())) }
+                .map_err(table_alloc)?;
         }
         Ok(true)
     }

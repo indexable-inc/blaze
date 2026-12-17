@@ -114,54 +114,37 @@ impl ScriptKind {
     /// Classifies a Unicode scalar value into its coarse script.
     #[inline]
     pub const fn classify_char(ch: char) -> Self {
-        let cp = ch as u32;
-        if cp <= 0x007F {
-            if (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A) {
-                return ScriptKind::Latin;
-            }
-            return ScriptKind::Other;
-        }
-        if (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7)
-            || (cp >= 0x1E00 && cp <= 0x1EFF)
-            || (cp >= 0xFB00 && cp <= 0xFB06)
-            || (cp >= 0xFF21 && cp <= 0xFF3A)
-            || (cp >= 0xFF41 && cp <= 0xFF5A)
-        {
-            ScriptKind::Latin
-        } else if (cp >= 0x4E00 && cp <= 0x9FFF)
-            || (cp >= 0x3400 && cp <= 0x4DBF)
-            || (cp >= 0xF900 && cp <= 0xFAFF)
-            || (cp >= 0x20000 && cp <= 0x2FA1F)
-        {
-            ScriptKind::Han
-        } else if (cp >= 0x3040 && cp <= 0x30FF)
-            || (cp >= 0x31F0 && cp <= 0x31FF)
-            || (cp >= 0xFF65 && cp <= 0xFF9F)
-        {
-            ScriptKind::Kana
-        } else if (cp >= 0xAC00 && cp <= 0xD7AF)
-            || (cp >= 0x1100 && cp <= 0x11FF)
-            || (cp >= 0x3130 && cp <= 0x318F)
-        {
-            ScriptKind::Hangul
-        } else if (cp >= 0x0400 && cp <= 0x052F)
-            || (cp >= 0x2DE0 && cp <= 0x2DFF)
-            || (cp >= 0xA640 && cp <= 0xA69F)
-        {
-            ScriptKind::Cyrillic
-        } else if (cp >= 0x0600 && cp <= 0x06FF)
-            || (cp >= 0x0750 && cp <= 0x077F)
-            || (cp >= 0x08A0 && cp <= 0x08FF)
-            || (cp >= 0xFB50 && cp <= 0xFDFF)
-            || (cp >= 0xFE70 && cp <= 0xFEFF)
-        {
-            ScriptKind::Arabic
-        } else if (cp >= 0x0370 && cp <= 0x03FF) || (cp >= 0x1F00 && cp <= 0x1FFF) {
-            ScriptKind::Greek
-        } else if (cp >= 0x0900 && cp <= 0x097F) || (cp >= 0xA8E0 && cp <= 0xA8FF) {
-            ScriptKind::Devanagari
-        } else {
-            ScriptKind::Other
+        match ch {
+            '\u{00D7}' | '\u{00F7}' => Self::Other,
+            'A'..='Z' | 'a'..='z'
+            | '\u{00C0}'..='\u{024F}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{FB00}'..='\u{FB06}'
+            | '\u{FF21}'..='\u{FF3A}'
+            | '\u{FF41}'..='\u{FF5A}' => Self::Latin,
+            '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+            | '\u{30000}'..='\u{3134F}'
+            | '\u{31350}'..='\u{323AF}' => Self::Han,
+            '\u{3040}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF65}'..='\u{FF9F}' => Self::Kana,
+            '\u{AC00}'..='\u{D7AF}'
+            | '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}' => Self::Hangul,
+            '\u{0400}'..='\u{052F}'
+            | '\u{2DE0}'..='\u{2DFF}'
+            | '\u{A640}'..='\u{A69F}' => Self::Cyrillic,
+            '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}' => Self::Arabic,
+            '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => Self::Greek,
+            '\u{0900}'..='\u{097F}' | '\u{A8E0}'..='\u{A8FF}' => Self::Devanagari,
+            _ => Self::Other,
         }
     }
 }
@@ -395,7 +378,7 @@ pub(crate) fn fold_hanzi(ch: char) -> char {
 /// Folds Japanese Katakana (`U+30A1..=U+30F6`, `ヽ`, `ヾ`) to Hiragana (`U+3041..=U+3096`, `ゝ`, `ゞ`).
 #[inline]
 pub(crate) fn fold_kana(ch: char) -> char {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     if (0x30A1..=0x30F6).contains(&cp) {
         char::from_u32(cp - 0x60).unwrap_or(ch)
     } else if cp == 0x30FD {
@@ -410,7 +393,7 @@ pub(crate) fn fold_kana(ch: char) -> char {
 /// Returns true if `ch` is a Unicode combining diacritical mark stripped during Latin/Greek/Cyrillic folding.
 #[inline]
 fn is_combining_mark(ch: char) -> bool {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     blaze_unicode::combining_class(ch) != 0
         || (0x0300..=0x036F).contains(&cp)
         || (0x1AB0..=0x1AFF).contains(&cp)
@@ -422,7 +405,7 @@ fn is_combining_mark(ch: char) -> bool {
 /// Normalizes fullwidth ASCII (`U+FF01..=U+FF5E`) and compatibility spaces into ASCII.
 #[inline]
 fn fold_nfkc_compat(ch: char) -> char {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     if (0xFF01..=0xFF5E).contains(&cp) {
         char::from_u32(cp - 0xFEE0).unwrap_or(ch)
     } else if cp == 0x3000 || cp == 0x00A0 {
@@ -453,7 +436,12 @@ fn fold_char_into(raw: char, mut push: impl FnMut(char)) {
             push(ch);
             return;
         }
-        _ => {}
+        ScriptKind::Latin
+        | ScriptKind::Cyrillic
+        | ScriptKind::Arabic
+        | ScriptKind::Greek
+        | ScriptKind::Devanagari
+        | ScriptKind::Other => {}
     }
 
     // Special European ligatures and non-NFD-decomposing Latin/Greek letters.
@@ -551,7 +539,7 @@ fn fold_char_into(raw: char, mut push: impl FnMut(char)) {
 /// Folds `input` into a normalized lowercase, diacritic-free, Katakana->Hiragana,
 /// Traditional->Simplified Hanzi UTF-8 string in `alloc`.
 pub fn fold_text_in<A: Allocator>(input: &str, alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(input.len(), alloc);
+    let mut out = String::with_capacity_in(input.len().min(4096), alloc);
     for ch in input.chars() {
         fold_char_into(ch, |c| out.push(c));
     }
@@ -562,17 +550,19 @@ pub fn fold_text_in<A: Allocator>(input: &str, alloc: A) -> String<A> {
 struct StackToken {
     buf: [u8; MAX_TOKEN_BYTES],
     len: usize,
+    truncated: bool,
 }
 
 impl StackToken {
     #[inline]
     const fn new() -> Self {
-        Self { buf: [0; MAX_TOKEN_BYTES], len: 0 }
+        Self { buf: [0; MAX_TOKEN_BYTES], len: 0, truncated: false }
     }
 
     #[inline]
     fn clear(&mut self) {
         self.len = 0;
+        self.truncated = false;
     }
 
     #[inline]
@@ -582,14 +572,18 @@ impl StackToken {
 
     #[inline]
     fn push_char(&mut self, ch: char) {
+        // Once a scalar doesn't fit, a shorter tail must not fill the gap.
+        if self.truncated {
+            return;
+        }
         let mut enc = [0u8; 4];
         let s = ch.encode_utf8(&mut enc);
         let bytes = s.as_bytes();
-        if self.len + bytes.len() <= MAX_TOKEN_BYTES {
-            if let Some(dst) = self.buf.get_mut(self.len..self.len + bytes.len()) {
-                dst.copy_from_slice(bytes);
-                self.len += bytes.len();
-            }
+        if let Some(dst) = self.buf.get_mut(self.len..self.len + bytes.len()) {
+            dst.copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            self.truncated = true;
         }
     }
 
@@ -610,13 +604,13 @@ enum RawRunKind {
 
 #[inline]
 fn is_hiragana(ch: char) -> bool {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     (0x3040..=0x309F).contains(&cp)
 }
 
 #[inline]
 fn is_katakana(ch: char) -> bool {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     (0x30A0..=0x30FF).contains(&cp)
         || (0x31F0..=0x31FF).contains(&cp)
         || (0xFF65..=0xFF9F).contains(&cp)
@@ -627,6 +621,10 @@ fn classify_raw_run(ch: char) -> Option<RawRunKind> {
     let norm = fold_nfkc_compat(ch);
     if norm.is_ascii_alphanumeric() {
         return Some(RawRunKind::Word);
+    }
+    // Script blocks also contain punctuation such as the Arabic comma.
+    if !norm.is_ascii() && blaze_unicode::is_other_punctuation(norm) {
+        return None;
     }
     match ScriptKind::classify_char(norm) {
         ScriptKind::Han => Some(RawRunKind::Han),
@@ -659,7 +657,7 @@ fn classify_raw_run(ch: char) -> Option<RawRunKind> {
 
 #[inline]
 fn is_compound_sep(ch: char) -> bool {
-    matches!(ch, '_' | '-' | '/')
+    matches!(fold_nfkc_compat(ch), '_' | '-' | '/')
 }
 
 /// Emits folded sub-tokens for a single alphanumeric word segment, splitting `CamelCase`
@@ -678,7 +676,11 @@ where
     let mut tok = StackToken::new();
     let mut sub_start = byte_base;
 
-    let mut chars_iter = seg.char_indices().peekable();
+    // Filter before peeking so acronym lookahead sees the next base letter.
+    // char_indices still measures boundaries in the original UTF-8 segment.
+    let mut chars_iter = seg.char_indices()
+        .filter(|&(_, ch)| !is_ignored_word_mark(ch))
+        .peekable();
     let mut prev_is_lower_or_digit = false;
     let mut prev_is_upper = false;
 
@@ -703,7 +705,7 @@ where
         }
 
         fold_char_into(ch, |c| tok.push_char(c));
-        prev_is_lower_or_digit = is_lower || ch.is_ascii_digit();
+        prev_is_lower_or_digit = is_lower || fold_nfkc_compat(ch).is_ascii_digit();
         prev_is_upper = is_upper;
     }
 
@@ -727,7 +729,7 @@ where
 
 /// Emits folded tokens for a contiguous compound identifier (`snake_case`, `kebab-case`,
 /// `path/to/item`, `CamelCase`) as sub-tokens PLUS the full folded compound token when split.
-fn emit_compound_word<F>(compound: &str, byte_base: usize, emit: &mut F)
+fn emit_compound_word<F>(compound: &str, byte_base: usize, full_words: bool, emit: &mut F)
 where
     F: FnMut(&str, usize, usize, ScriptKind),
 {
@@ -739,7 +741,7 @@ where
         if is_compound_sep(ch) {
             if let Some(start) = seg_start.take() {
                 if let Some(seg) = compound.get(start..off) {
-                    let (_, sc) = emit_word_segment(seg, byte_base + start, true, emit);
+                    let (_, sc) = emit_word_segment(seg, byte_base + start, full_words, emit);
                     if dominant == ScriptKind::Other && sc != ScriptKind::Other {
                         dominant = sc;
                     }
@@ -753,7 +755,7 @@ where
 
     if let Some(start) = seg_start {
         if let Some(seg) = compound.get(start..) {
-            let (_, sc) = emit_word_segment(seg, byte_base + start, true, emit);
+            let (_, sc) = emit_word_segment(seg, byte_base + start, full_words, emit);
             if dominant == ScriptKind::Other && sc != ScriptKind::Other {
                 dominant = sc;
             }
@@ -761,11 +763,11 @@ where
         }
     }
 
-    if seg_count >= 2 {
+    if full_words && seg_count >= 2 {
         let mut full = StackToken::new();
         for ch in compound.chars() {
             if is_compound_sep(ch) {
-                full.push_char(ch);
+                full.push_char(fold_nfkc_compat(ch));
             } else {
                 fold_char_into(ch, |c| full.push_char(c));
             }
@@ -779,6 +781,7 @@ where
 /// Emits folded single-char, bigram, and short-run tokens for a CJK / Kana / Hangul run.
 fn emit_cjk_run<F>(
     run_kind: RawRunKind,
+    run_start: usize,
     chars: &[(char, usize, usize)],
     emit: &mut F,
 ) where
@@ -826,7 +829,9 @@ fn emit_cjk_run<F>(
             tok.push_char(ch);
         }
         if let (Some(&(_, start, _)), Some(&(_, _, end))) = (chars.first(), chars.last()) {
-            emit(tok.as_str(), start, end, script);
+            if start == run_start {
+                emit(tok.as_str(), start, end, script);
+            }
         }
     }
 }
@@ -834,13 +839,34 @@ fn emit_cjk_run<F>(
 /// Zero-allocation streaming cross-script tokenizer.
 ///
 /// Calls `emit(folded_token, byte_start, byte_end, script)` for each normalized token in `text`.
-pub fn for_each_token<F>(text: &str, mut emit: F)
+pub fn for_each_token<F>(text: &str, emit: F)
+where
+    F: FnMut(&str, usize, usize, ScriptKind),
+{
+    tokenize(text, true, emit);
+}
+
+/// Emit identifier parts without also counting their enclosing compound.
+/// CJK runs retain the same overlapping bigrams and short phrases as search.
+pub fn for_each_token_part<F>(text: &str, emit: F)
+where
+    F: FnMut(&str, usize, usize, ScriptKind),
+{
+    tokenize(text, false, emit);
+}
+
+#[inline]
+fn is_ignored_word_mark(ch: char) -> bool {
+    !ch.is_ascii() && is_combining_mark(ch) && ScriptKind::classify_char(ch) == ScriptKind::Other
+}
+
+fn tokenize<F>(text: &str, full_words: bool, mut emit: F)
 where
     F: FnMut(&str, usize, usize, ScriptKind),
 {
     let mut cjk_buf: [(char, usize, usize); MAX_CJK_RUN_CHARS] = [('\0', 0, 0); MAX_CJK_RUN_CHARS];
     let mut cjk_len: usize = 0;
-    let mut active_cjk: Option<RawRunKind> = None;
+    let mut active_cjk: Option<(RawRunKind, usize)> = None;
 
     let mut word_start: Option<usize> = None;
     let mut word_end: usize = 0;
@@ -851,18 +877,18 @@ where
                       emit: &mut F| {
         if let Some(start) = word_start.take() {
             if let Some(slice) = text.get(start..word_end) {
-                emit_compound_word(slice, start, emit);
+                emit_compound_word(slice, start, full_words, emit);
             }
         }
     };
 
-    let flush_cjk = |active_cjk: &mut Option<RawRunKind>,
+    let flush_cjk = |active_cjk: &mut Option<(RawRunKind, usize)>,
                      cjk_buf: &[(char, usize, usize); MAX_CJK_RUN_CHARS],
                      cjk_len: &mut usize,
                      emit: &mut F| {
-        if let Some(kind) = active_cjk.take() {
+        if let Some((kind, start)) = active_cjk.take() {
             if let Some(slice) = cjk_buf.get(..*cjk_len) {
-                emit_cjk_run(kind, slice, emit);
+                emit_cjk_run(kind, start, slice, emit);
             }
             *cjk_len = 0;
         }
@@ -871,6 +897,13 @@ where
     let mut iter = text.char_indices().peekable();
     while let Some((off, ch)) = iter.next() {
         let ch_end = off + ch.len_utf8();
+
+        // A decomposed accent belongs to the preceding word. Splitting here
+        // would make "nai\u{308}ve" index differently from "naïve".
+        if word_start.is_some() && is_ignored_word_mark(ch) {
+            word_end = ch_end;
+            continue;
+        }
 
         // Allow `_`, `-`, `/` inside compound word tokens when immediately followed by a Word char.
         if word_start.is_some()
@@ -900,19 +933,29 @@ where
                     RawRunKind::Hangul => ch,
                     RawRunKind::Word => ch,
                 };
-                let same_run = active_cjk == Some(kind)
+                let active_kind = active_cjk.map(|(k, _)| k);
+                let same_run = active_kind == Some(kind)
                     || (ch == 'ー'
                         && matches!(
-                            active_cjk,
+                            active_kind,
                             Some(RawRunKind::Hiragana | RawRunKind::Katakana)
                         ));
                 if !same_run {
                     flush_cjk(&mut active_cjk, &cjk_buf, &mut cjk_len, &mut emit);
-                    active_cjk = Some(kind);
+                    active_cjk = Some((kind, off));
                 }
                 if cjk_len == MAX_CJK_RUN_CHARS {
-                    flush_cjk(&mut active_cjk, &cjk_buf, &mut cjk_len, &mut emit);
-                    active_cjk = Some(kind);
+                    // Carry one scalar across chunks so every adjacent pair appears once.
+                    // Keep the original run start so the tail isn't emitted as a short word.
+                    if let Some((run_kind, start)) = active_cjk {
+                        emit_cjk_run(run_kind, start, &cjk_buf, &mut emit);
+                    }
+                    if let Some((last, prefix)) = cjk_buf.split_last_mut() {
+                        if let Some(first) = prefix.first_mut() {
+                            *first = *last;
+                            cjk_len = 1;
+                        }
+                    }
                 }
                 if let Some(slot) = cjk_buf.get_mut(cjk_len) {
                     *slot = (folded, off, ch_end);

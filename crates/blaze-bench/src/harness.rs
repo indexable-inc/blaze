@@ -104,7 +104,7 @@ pub enum BenchError {
     InvalidConfig { reason: &'static str },
     /// Underlying [`ClockSource`] returned an OS/target error.
     Clock(ClockError),
-    /// Clock failed to advance even at `max_batch_iters` (frozen timer or zero-cost loop).
+    /// Clock moved backwards or failed to advance at the required batch size.
     ClockFrozen { batch_iters: u64, clock_name: &'static str },
     /// Baseline and candidate silicon costs did not match the same microarchitecture.
     Silicon(SiliconError),
@@ -166,9 +166,11 @@ impl PairSchedule {
         if index >= self.len {
             return None;
         }
-        let word = index / 64;
+        let Some((_, [word, ..])) = self.bits.split_at_checked(index / 64) else {
+            return None;
+        };
         let bit = index % 64;
-        if ((self.bits[word] >> bit) & 1) == 1 {
+        if ((*word >> bit) & 1) == 1 {
             Some(PairOrder::Ba)
         } else {
             Some(PairOrder::Ab)
@@ -196,7 +198,9 @@ impl PairSchedule {
 fn set_bit(bits: &mut [u64; SCHEDULE_WORDS], index: usize) {
     let word = index / 64;
     let bit = index % 64;
-    bits[word] |= 1u64 << bit;
+    if let Some(slot) = bits.get_mut(word) {
+        *slot |= 1u64 << bit;
+    }
 }
 
 /// Complete output of one [`InterleavedBench::run`] execution.
@@ -253,7 +257,10 @@ impl InterleavedBench {
         B: FnMut(&mut C) -> OB,
     {
         let res_ns = clock.resolution_ns().max(1);
-        let target_sample_ns = res_ns.saturating_mul(self.config.min_resolution_multiple);
+        let target_sample_ns = res_ns.checked_mul(self.config.min_resolution_multiple)
+            .ok_or(BenchError::InvalidConfig {
+                reason: "minimum sample duration exceeds u64 nanoseconds",
+            })?;
 
         // Phase 1: Auto-batching calibration so every timed sample exceeds >= 50x timer resolution.
         let mut batch_iters = 1u64;
@@ -271,14 +278,18 @@ impl InterleavedBench {
                         clock_name: clock.name(),
                     });
                 }
-                break;
+                // Quantized timings below the requested floor can hide real regressions.
+                return Err(BenchError::InvalidConfig {
+                    reason: "max_batch_iters reached below the configured timer resolution multiple",
+                });
             }
             if min_dt == 0 {
                 batch_iters = batch_iters.saturating_mul(4).min(self.config.max_batch_iters);
             } else {
                 // Scale proportionally with 25% safety headroom, always at least doubling.
-                let needed = target_sample_ns.saturating_mul(5).div_ceil(min_dt.saturating_mul(4));
-                let factor = if needed < 2 { 2 } else { needed };
+                // Here 0 < min_dt < target_sample_ns, so both operands are positive.
+                let needed = 1 + (u128::from(target_sample_ns) * 5 - 1) / (u128::from(min_dt) * 4);
+                let factor = u64::try_from(needed).unwrap_or(u64::MAX).max(2);
                 batch_iters = batch_iters.saturating_mul(factor).min(self.config.max_batch_iters);
             }
         }
@@ -299,12 +310,13 @@ impl InterleavedBench {
             order: PairOrder::Ab,
         }; MAX_PAIRS];
 
-        let mut i = 0usize;
-        while i < schedule.len() {
-            let order = match schedule.order_at(i) {
-                Some(o) => o,
-                None => PairOrder::Ab,
-            };
+        let samples = samples.get_mut(..schedule.len()).ok_or(BenchError::InvalidConfig {
+            reason: "schedule exceeds sample capacity",
+        })?;
+        for (i, sample) in samples.iter_mut().enumerate() {
+            let order = schedule.order_at(i).ok_or(BenchError::InvalidConfig {
+                reason: "missing pair order in schedule",
+            })?;
             let (baseline_ns, candidate_ns) = match order {
                 PairOrder::Ab => {
                     let a = measure_batch(clock, &mut baseline, batch_iters)?;
@@ -324,23 +336,22 @@ impl InterleavedBench {
                     clock_name: clock.name(),
                 });
             }
-            samples[i] = PairedSample {
+            *sample = PairedSample {
                 baseline_ns,
                 candidate_ns,
                 order,
             };
-            i += 1;
         }
 
         let silicon_delta = match (baseline_silicon, candidate_silicon) {
             (Some(base_s), Some(cand_s)) => {
                 Some(SiliconCost::diff(&base_s, &cand_s).map_err(BenchError::Silicon)?)
             }
-            _ => None,
+            (None, None) | (Some(_), None) | (None, Some(_)) => None,
         };
 
         let stats = analyze_paired_scaled(
-            &samples[..schedule.len()],
+            samples,
             batch_iters,
             self.config.seed,
             &self.config.policy,
@@ -410,7 +421,10 @@ impl InterleavedBench {
             done = done.saturating_add(iters);
 
             if dt_a > 0 && dt_b > 0 {
-                window_ratios[window_pos] = u64_to_f64(dt_b) / u64_to_f64(dt_a);
+                let slot = window_ratios.get_mut(window_pos).ok_or(BenchError::InvalidConfig {
+                    reason: "warmup position exceeds window",
+                })?;
+                *slot = u64_to_f64(dt_b) / u64_to_f64(dt_a);
                 window_pos = (window_pos + 1) % WINDOW;
                 if window_fill < WINDOW {
                     window_fill += 1;
@@ -422,12 +436,7 @@ impl InterleavedBench {
                 sort_f64(&mut sorted);
                 let med = median_sorted(&sorted);
                 if med > 0.0 {
-                    let mut devs = [0.0f64; WINDOW];
-                    let mut k = 0usize;
-                    while k < WINDOW {
-                        devs[k] = fabs(sorted[k] - med);
-                        k += 1;
-                    }
+                    let mut devs = sorted.map(|value| fabs(value - med));
                     sort_f64(&mut devs);
                     let rel_mad_pct = (median_sorted(&devs) / med) * 100.0;
                     if rel_mad_pct <= self.config.warmup_stability_pct {
@@ -454,10 +463,12 @@ where
     let start = clock.now_ns().map_err(BenchError::Clock)?;
     let mut i = 0u64;
     while i < batch_iters {
-        let out = f(clock);
-        let _ = black_box(out);
+        drop(black_box(f(clock)));
         i += 1;
     }
     let end = clock.now_ns().map_err(BenchError::Clock)?;
-    Ok(end.saturating_sub(start))
+    end.checked_sub(start).ok_or_else(|| BenchError::ClockFrozen {
+        batch_iters,
+        clock_name: clock.name(),
+    })
 }

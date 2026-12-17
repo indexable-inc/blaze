@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use blaze_expand::{Delim, LitKind, Raw, TokenKind, TokenStream, decode_str_literal};
 
 use crate::comptime_patch::{
-    Declined, is_any_ident, is_ident, is_punct, parse_attrs, parse_visibility, render_tokens,
+    Declined, is_any_ident, is_ident, is_pair, is_punct, parse_attrs, parse_visibility, render_tokens,
 };
 
 use super::tracing_attrs::passive_function_attr;
@@ -56,7 +56,7 @@ fn runtime(args: Option<&TokenStream<'_>>, is_test: bool, multithread: bool) -> 
     let mut at = 0;
     while let Some(args) = args.filter(|args| at < args.len()) {
         let tokens = args.tokens();
-        if !matches!(tokens[at].kind, TokenKind::Ident { raw: Raw::No, .. })
+        if !matches!(tokens.get(at).map(|token| token.kind), Some(TokenKind::Ident { raw: Raw::No, .. }))
             || !is_punct(args, at + 1, '=')
         {
             return Err(Declined::Attribute);
@@ -110,7 +110,7 @@ fn runtime(args: Option<&TokenStream<'_>>, is_test: bool, multithread: bool) -> 
     match flavor {
         Flavor::CurrentThread if worker_threads.is_some() => return Err(Declined::Attribute),
         Flavor::MultiThread if !multithread || start_paused.is_some() => return Err(Declined::Attribute),
-        _ => {}
+        Flavor::CurrentThread | Flavor::MultiThread => {}
     }
     Ok(Runtime { flavor, worker_threads, start_paused })
 }
@@ -128,6 +128,7 @@ pub(crate) fn plan_tokio(
         _ => return Err(Declined::NotPatched),
     };
     let runtime = runtime(args, is_test, multithread)?;
+    super::check_attribute_spans(stream)?;
     let tokens = stream.tokens();
     let end = tokens.len();
     let mut at = 0;
@@ -137,7 +138,7 @@ pub(crate) fn plan_tokio(
         let prelude = path.strip_prefix("core::prelude::").or_else(|| path.strip_prefix("std::prelude::"));
         let builtin_test = attr.args.is_none()
             && (attr.path == "test"
-                || prelude.and_then(|path| path.split_once("::")).is_some_and(|(_, name)| name == "test"));
+                || prelude.and_then(|path| path.split_once("::")).map_or(false, |(_, name)| name == "test"));
         if builtin_test { is_test } else { !passive_function_attr(&attr.path) }
     }) {
         return Err(Declined::Attribute);
@@ -158,7 +159,7 @@ pub(crate) fn plan_tokio(
         return Err(Declined::Shape);
     }
     at += 2;
-    let output_start = if is_punct(stream, at, '-') && is_punct(stream, at + 1, '>') {
+    let output_start = if is_pair(stream, at, '-', '>') {
         at += 2;
         Some(at)
     } else {
@@ -221,6 +222,7 @@ pub(crate) fn emit_tokio(plan: &TokioPlan) -> String {
     if let Some(paused) = plan.runtime.start_paused {
         let _ = write!(out, ".start_paused({paused})");
     }
+    // Preserve Tokio’s caller-side startup failure for arbitrary function return types.
     out.push_str(".enable_all().build().expect(\"Failed building the Runtime\").block_on(body); } }");
     out
 }

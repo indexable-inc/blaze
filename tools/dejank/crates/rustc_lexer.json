@@ -1,0 +1,63 @@
+{
+  "crate": "rustc_lexer",
+  "status": "clean",
+  "lane": "H506",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
+  "wave": 3,
+  "last_pr": 4060,
+  "fixed": [
+    {
+      "lane": "H506",
+      "severity": "P2",
+      "summary": "Migrate all nine lexer snapshots to test_utils::expect_text.",
+      "mechanism": "Return the formatted token stream from token_text and compare it at each literal's call site so UPDATE_EXPECT can locate the snapshot.",
+      "files": [
+        "crates/rustc_lexer/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free untrusted-source sweep in rustc_lexer (H178)",
+      "mechanism": "Removed production debug assertions, guarded UTF-8 slicing and offset arithmetic, handled oversized tokens and raw-string delimiters completely without panicking, and made all finite-enum matches exhaustive.",
+      "files": [
+        "crates/rustc_lexer/src/lib.rs",
+        "crates/rustc_lexer/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H458",
+      "severity": "P2",
+      "summary": "Remove direct test std usage and two raw delimiter count casts.",
+      "mechanism": "Use test-only alloc for String and fmt::format with format_args!, and widen u8::MAX with usize::from for the 255 and 256 hash fixtures.",
+      "files": [
+        "crates/rustc_lexer/src/lib.rs",
+        "crates/rustc_lexer/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Vendored pinned-nightly upstream rustc_lexer (#![no_std] sans-IO with minimal blaze-unicode and zero-alloc frontmatter markers) kept verbatim as the ground-truth lexer for parser and proc_macro TokenStream::from_str."
+  },
+  "conclusions": [
+    "H506 static comparison confirmed identical input literals, frontmatter modes and raw snapshot text in all nine cases. No macro_rules! definitions or expect! calls remain. No builds or tests ran.",
+    "H495 static review found no new production defect. Nested comment depth is bounded by input bytes, raw delimiter scans consume input iteratively and oversized lexemes split into UTF-8-aligned Unknown tokens. Added tests for raw diagnostic byte offsets, invalid multibyte prefixes and 4096 nested comments containing Unicode and NUL with and without a final closing delimiter. Zero .unwrap() or .expect() calls in lib.rs and tests.rs before and after. The nine expect! snapshot macros still block readiness. No compilation or test execution.",
+    "H458 static audit/refactor only. No local builds, checks or tests ran. Production remains allocation-free. The 2024 manifest has only test-utils as a dev-dependency. No direct std or bstd paths, casts, macro definitions, allow attributes or unsafe code remain under src. Retained the nine expect! calls for snapshot diagnostics and updates.",
+    "Audited in Wave-2 (#3927 H32) and Wave-3 cross-crate tuple (#3952 H93): zero concrete P0/P1 defects or cross-crate tokenization divergences found against blaze-lex and parser within representable u32 token lengths.",
+    "Token kinds, literal kinds, raw delimiter counting, guarded strings, c-strings, raw lifetimes, nested block comments, doc comments, frontmatter fences, and Unicode XID/whitespace rules align 100% across rustc_lexer, blaze-lex, and parser (#3952).",
+    "Downstream follow-ups noted during tuple audit (outside H93 scope): crates/blaze-cli/src/print.rs (FileTokens::item_range + edition slot table), crates/blaze-zir/src/{split,chunk_split}.rs (edition-aware skip_body_with), and crates/blaze-zir/src/body/fmt.rs (nested f-string/raw-regex interpolation scanning).",
+    "Wave-3 H178 (#4060) hardened rustc_lexer against hostile/oversized UTF-8 and raw-string inputs with zero production panics, #![forbid(unsafe_code)], zero Stage-0 traps, and exhaustive enum matches.",
+    "H227: Restricted raw validation to ASCII r/br/cr prefixes so diagnostic byte offsets stay UTF-8 aligned. Reviewed allocation-free scanning and preserved parser-owned CRLF handling for comments, literals, shebangs and frontmatter.",
+    "H251 static audit against origin/main confirmed both blaze-memchr calls, blaze-unicode version and char predicates, and test-utils expect! and Expect::assert_eq signatures. No listed Stage-0 constructs or new bounds issues found in UTF-8 token splitting, nested comments or raw delimiter counting.",
+    "H299 safe-by-default sweep of production src/lib.rs found no violations. UTF-8 slices and narrowing conversions are checked, nested comments scan iteratively, and wildcard arms cover only characters or character pairs. No panic sites, unbounded reservations, unordered collection output, partial sorts or listed Stage-0 traps. The no_std root forbids unsafe code. Source review only, with no compilation or tests.",
+    "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. All 25 occurrences are in comments. No source changes, compilation or tests.",
+    "H344 static audit. Raw string scanning checks delimiter count overflow explicitly and still consumes the literal before reporting TooManyDelimiters. No allocator-backed vectors. No compilation or tests.",
+    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests.",
+    "H412 static audit. The cursor borrows UTF-8 input and splits oversized tokens on character boundaries. Raw string validation returns RawStrError. No vectors or reachable production panic sites found. No API changes or caller-blocked migrations. No builds or tests."
+  ]
+}

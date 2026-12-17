@@ -37,7 +37,7 @@ impl<I: Iterator> Iterator for Hidden<I> {
 }
 
 fn values(tape: &Tape, most: usize) -> StdVec<u32> {
-    (0..tape.index(most, "len")).map(|_| tape.below(8, "value") as u32).collect()
+    (0..tape.index(most, "len")).map(|_| u32::try_from(tape.below(8, "value")).unwrap()).collect()
 }
 
 fn plain(values: &[u32]) -> StdVec<Plain<u32>> {
@@ -54,18 +54,14 @@ fn unwrap(values: &[Plain<u32>]) -> StdVec<u32> {
 
 /// A ring holding `values`, its head moved `turn` slots in so the values may wrap.
 fn ring<'a, T: Clone>(values: &[T], turn: usize, filler: T, alloc: &'a Counting) -> VecDeque<T, &'a Counting> {
-    let mut ring = VecDeque::with_capacity_in(values.len() + turn + 1, alloc);
+    // Advance the head without reserving extra slots that would prevent the wrap.
+    let mut ring = VecDeque::with_capacity_in(values.len().max(1), alloc);
     for _ in 0..turn {
         ring.push_back(filler.clone());
+        let _filler = ring.pop_front();
     }
     for value in values {
         ring.push_back(value.clone());
-        if ring.len() > values.len() {
-            let _filler = ring.pop_front();
-        }
-    }
-    while ring.len() > values.len() {
-        let _filler = ring.pop_front();
     }
     ring
 }
@@ -124,19 +120,20 @@ fn specialized_case_in(tape: &Tape, alloc: &Counting) -> Result<(), Broke> {
     equal("extend(&[T])", &by_block, &by_value)?;
 
     // `collect_in`.
-    let n = tape.index(50, "n");
-    let scale = tape.below(7, "scale") as u32;
-    let trusted = (0..n as u32).map(|i| i * scale).collect_in(alloc);
-    let counted = (0..n as u32).map(|i| i * scale).collect::<StdVec<_>>();
-    let untrusted = Hidden((0..n as u32).map(|i| i * scale)).collect_in(alloc);
+    let n = u32::try_from(tape.index(50, "n")).unwrap();
+    let scale = u32::try_from(tape.below(7, "scale")).unwrap();
+    let trusted = (0..n).map(|i| i * scale).collect_in(alloc);
+    let counted = (0..n).map(|i| i * scale).collect::<StdVec<_>>();
+    let untrusted = Hidden((0..n).map(|i| i * scale)).collect_in(alloc);
     equal("collect_in", &trusted, &untrusted)?;
     equal("collect_in, the model", &trusted, &counted)?;
 
     // `contains`, `position`, over bytes, signed bytes and bools.
-    let bytes: StdVec<u8> = (0..tape.index(80, "bytes")).map(|_| tape.below(6, "byte") as u8).collect();
-    let needle = tape.below(7, "needle") as u8;
+    let bytes: StdVec<u8> = (0..tape.index(80, "bytes")).map(|_| u8::try_from(tape.below(6, "byte")).unwrap()).collect();
+    let needle = u8::try_from(tape.below(7, "needle")).unwrap();
     let (fast_bytes, plain_bytes) = (Vec::from_slice_in(&bytes, alloc), Vec::from_iter_in(bytes.iter().copied().map(Plain), alloc));
-    let signed: StdVec<i8> = bytes.iter().map(|b| (*b as i8) - 3).collect();
+    let signed: StdVec<i8> = bytes.iter().map(|b| i8::try_from(*b).unwrap() - 3).collect();
+    let signed_needle = i8::try_from(needle).unwrap() - 3;
     let fast_signed = Vec::from_slice_in(&signed, alloc);
     let plain_signed = Vec::from_iter_in(signed.iter().copied().map(Plain), alloc);
     let flags: StdVec<bool> = bytes.iter().map(|b| b % 2 == 0).collect();
@@ -144,7 +141,7 @@ fn specialized_case_in(tape: &Tape, alloc: &Counting) -> Result<(), Broke> {
     let plain_flags = Vec::from_iter_in(flags.iter().copied().map(Plain), alloc);
     let found = [
         (fast_bytes.scan_for(&needle), plain_bytes.scan_for(&Plain(needle))),
-        (fast_signed.scan_for(&((needle as i8) - 3)), plain_signed.scan_for(&Plain((needle as i8) - 3))),
+        (fast_signed.scan_for(&signed_needle), plain_signed.scan_for(&Plain(signed_needle))),
         (fast_flags.scan_for(&(needle % 2 == 0)), plain_flags.scan_for(&Plain(needle % 2 == 0))),
     ];
     for (k, (fast, generic)) in found.iter().enumerate() {
@@ -176,8 +173,9 @@ fn specialized_case_in(tape: &Tape, alloc: &Counting) -> Result<(), Broke> {
     let mut fast_rows: Soa<(u8, u32), &Counting> = Soa::new_in(alloc);
     let mut plain_rows: Soa<(Plain<u8>, u32), &Counting> = Soa::new_in(alloc);
     for (k, value) in rest.iter().enumerate() {
-        fast_rows.push((k as u8, *value));
-        plain_rows.push((Plain(k as u8), *value));
+        let k = u8::try_from(k).unwrap();
+        fast_rows.push((k, *value));
+        plain_rows.push((Plain(k), *value));
     }
     let fast_copy = fast_rows.clone();
     let plain_copy = plain_rows.clone_in(alloc);

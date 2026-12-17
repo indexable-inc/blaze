@@ -24,6 +24,7 @@
 //! digest by the caller.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![cfg_attr(test, feature(allocator_api))]
 // `#![blaze::sans_io]` in the modules names blaze's tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
@@ -33,12 +34,17 @@
 #![deny(blaze::std_use)]
 
 #[cfg(test)]
-extern crate std;
-
-use core::ops::{Deref, DerefMut};
+extern crate alloc;
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
+
+fn wire_len(what: &'static str, additional: usize) -> Result<u32, AllocFailure> {
+    let Ok(len) = u32::try_from(additional) else {
+        return Err(AllocFailure::CapacityOverflow { what, len: 0, additional });
+    };
+    Ok(len)
+}
 
 // Connection state and queued events outlive individual calls. Keep the originating grant
 // for teardown, including when a stream is removed or a partially built event is discarded.
@@ -53,35 +59,40 @@ impl<'a, T> Buffer<'a, T> {
         fn release<T>(#[blaze::consumes] (buf, alloc): (Vec<T>, Alloc<'_>)) {
             buf.drop_with(alloc);
         }
-        Self {
-            inner: LinearGuard::new((Vec::new(), alloc), release::<T> as for<'b> fn((Vec<T>, Alloc<'b>))),
-        }
+        Self { inner: LinearGuard::new((Vec::new(), alloc), release::<T>) }
     }
 
     fn alloc(&self) -> Alloc<'a> {
         self.inner.1
     }
+
+    fn as_slice(&self) -> &[T] {
+        self.inner.0.as_slice()
+    }
+
+    fn capacity(&self) -> usize {
+        self.inner.0.capacity()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.inner.0.as_mut_slice()
+    }
+
+    fn vec_mut(&mut self) -> &mut Vec<T> {
+        &mut self.inner.0
+    }
 }
 
 impl Buffer<'_, u8> {
     fn discard_prefix(&mut self, count: usize) {
-        let live = self.len() - count;
-        self.as_mut_slice().copy_within(count.., 0);
-        self.truncate(live);
-    }
-}
-
-impl<T> Deref for Buffer<'_, T> {
-    type Target = Vec<T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner.0
-    }
-}
-
-impl<T> DerefMut for Buffer<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner.0
+        let bytes = self.vec_mut();
+        if count >= bytes.len() {
+            bytes.clear();
+            return;
+        }
+        let live = bytes.len().saturating_sub(count);
+        bytes.as_mut_slice().copy_within(count.., 0);
+        bytes.truncate(live);
     }
 }
 

@@ -70,24 +70,32 @@ unsafe impl Allocator for TestHeap {
         heap().shared().allocate_zeroed(layout)
     }
 
+    /// # Safety
+    /// Relinquish a live block from this allocator with a layout that fits it.
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: the caller's contract for `deallocate`, passed on; the block is the heap's.
         unsafe { heap().shared().deallocate(ptr, layout) }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size at least as large.
     #[inline]
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's contract for `grow`, passed on.
         unsafe { heap().shared().grow(ptr, old, new) }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size at least as large.
     #[inline]
     unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's contract for `grow_zeroed`, passed on.
         unsafe { heap().shared().grow_zeroed(ptr, old, new) }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size no larger.
     #[inline]
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's contract for `shrink`, passed on.
@@ -118,6 +126,8 @@ unsafe impl Allocator for TestBump {
         heap().shared().allocate_zeroed(layout)
     }
 
+    /// # Safety
+    /// Relinquish a live block from this allocator with a layout that fits it.
     #[inline]
     unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
 }
@@ -148,7 +158,7 @@ pub fn with_arena<R>(body: impl for<'a> FnOnce(crate::Arena<'a>) -> R) -> R {
     body(arena.arena())
 }
 
-pub use crate::heap_arena::{HEAP_ARENA_CHUNKS as TEST_ARENA_CHUNKS, HeapArenaOpts as TestArenaOpts};
+pub use crate::heap_arena::HeapArenaOpts as TestArenaOpts;
 
 /// A test arena with an options-taking constructor.
 #[repr(C)]
@@ -192,6 +202,8 @@ unsafe impl Allocator for TestArena {
         self.inner.allocate(layout)
     }
 
+    /// # Safety
+    /// Relinquish a live block from this allocator with a layout that fits it.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: the block belongs to the inner arena and the caller supplies its layout.
         unsafe { self.inner.deallocate(ptr, layout) }
@@ -205,8 +217,12 @@ unsafe impl crate::Headed for TestArena {}
 unsafe impl crate::BumpAlloc for TestArena {}
 
 impl crate::ExtendTop for TestArena {
+    /// # Safety
+    /// As required by `ExtendTop`, exclusively own a live, nonempty bump block for the borrow.
+    /// Keep its alignment and request at least its current size.
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::Extension {
-        // SAFETY: allocations come from the inner arena and the caller supplies their layouts.
+        // SAFETY: the caller supplies an exclusive live block and compatible layouts.
+        // The inner arena also accepts blocks from other arenas under ExtendTop.
         unsafe { crate::ExtendTop::extend_top(&self.inner, ptr, old, new) }
     }
 }
@@ -299,17 +315,23 @@ unsafe impl<A: Allocator> Allocator for CountingBump<A> {
         self.inner.allocate(layout)
     }
 
+    /// # Safety
+    /// Relinquish a live block from this allocator with a layout that fits it.
     #[inline]
     unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
         self.frees.fetch_add(1, Relaxed);
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size at least as large.
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.grows.fetch_add(1, Relaxed);
         // SAFETY: the caller's contract for `grow`: `new` is at least `old`.
         unsafe { self.moved(ptr, old.size(), new) }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size at least as large.
     unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.grows.fetch_add(1, Relaxed);
         // SAFETY: as `grow`.
@@ -319,6 +341,8 @@ unsafe impl<A: Allocator> Allocator for CountingBump<A> {
         Ok(block)
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size no larger.
     unsafe fn shrink(&self, ptr: NonNull<u8>, _old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.shrinks.fetch_add(1, Relaxed);
         // SAFETY: the caller's contract for `shrink`: `new` is at most `old`, so its size of
@@ -335,6 +359,9 @@ unsafe impl<A: crate::BumpAlloc> crate::BumpAlloc for CountingBump<A> {}
 // Sound under `min_specialization`: a concrete type (a generic `CountingBump<A: Allocator>`
 // would add a bound the struct does not have). The one inner arena the tests count over.
 impl<const BYTES: usize> crate::ExtendTop for CountingBump<&crate::Inline<BYTES>> {
+    /// # Safety
+    /// As required by `ExtendTop`, exclusively own a live, nonempty bump block for the borrow.
+    /// Keep its alignment and request at least its current size.
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::Extension {
         // SAFETY: the caller's contract, passed on.
         let grown = unsafe { crate::ExtendTop::extend_top(&self.inner, ptr, old, new) };
@@ -388,6 +415,17 @@ pub enum Wrong {
     TableFull = 4,
 }
 
+impl From<Wrong> for u8 {
+    fn from(wrong: Wrong) -> Self {
+        match wrong {
+            Wrong::NotLive => 1,
+            Wrong::OtherLayout => 2,
+            Wrong::ZeroSize => 3,
+            Wrong::TableFull => 4,
+        }
+    }
+}
+
 impl Wrong {
     fn from_code(code: u8) -> Option<Wrong> {
         match code {
@@ -417,7 +455,7 @@ pub struct Leaked {
     pub live_bytes: usize,
     /// The live blocks of lowest sequence number, up to four.
     pub first: [Option<Block>; 4],
-    /// How many wrong things were seen, and the first.
+    /// How many wrong things were seen (saturating at `usize::MAX`), and the first.
     pub wrong: usize,
     pub first_wrong: Option<Wrong>,
 }
@@ -489,7 +527,7 @@ impl<A: Allocator> Counting<A> {
 
     /// Calls `each` with every live block's address and layout, in table order.
     pub fn live_blocks(&self, mut each: impl FnMut(usize, Layout)) {
-        for slot in &self.slots[..self.high.load(Acquire)] {
+        for slot in self.slots.iter().take(self.high.load(Acquire)) {
             let addr = slot.addr.load(Acquire);
             if addr > CLAIMED {
                 let (size, align) = (slot.size.load(Relaxed), slot.align.load(Relaxed));
@@ -508,7 +546,7 @@ impl<A: Allocator> Counting<A> {
             return Ok(());
         }
         let mut first = [None; 4];
-        for slot in &self.slots[..self.high.load(Acquire)] {
+        for slot in self.slots.iter().take(self.high.load(Acquire)) {
             if slot.addr.load(Acquire) <= CLAIMED {
                 continue;
             }
@@ -526,7 +564,7 @@ impl<A: Allocator> Counting<A> {
                         *kept = Some(new);
                         carried = Some(old);
                     }
-                    _ => {}
+                    (Some(_), Some(_)) | (None, None) | (Some(_), None) => {}
                 }
             }
         }
@@ -535,7 +573,7 @@ impl<A: Allocator> Counting<A> {
             live_bytes: self.live_bytes(),
             first,
             wrong,
-            first_wrong: Wrong::from_code(self.first_wrong.load(Acquire)),
+            first_wrong: if wrong == 0 { None } else { Wrong::from_code(self.first_wrong.load(Acquire)) },
         })
     }
 
@@ -548,8 +586,17 @@ impl<A: Allocator> Counting<A> {
     }
 
     fn record(&self, wrong: Wrong) {
-        self.wrong.fetch_add(1, AcqRel);
-        let _ = self.first_wrong.compare_exchange(0, wrong as u8, AcqRel, Acquire);
+        // Publish the cause before the count. Even a losing writer acquires the
+        // winner's cause before releasing its count to an acquiring check().
+        let _ = self.first_wrong.compare_exchange(0, u8::from(wrong), AcqRel, Acquire);
+        // Zero means no errors. Never wrap back to it and hide the first cause.
+        let mut count = self.wrong.load(Acquire);
+        while count < usize::MAX {
+            match self.wrong.compare_exchange_weak(count, count + 1, AcqRel, Acquire) {
+                Ok(_) => return,
+                Err(actual) => count = actual,
+            }
+        }
     }
 
     /// Writes a claimed slot's fields, then publishes `addr` (a block's, or [`FREE`]).
@@ -584,7 +631,7 @@ impl<A: Allocator> Counting<A> {
         if addr <= CLAIMED {
             return None;
         }
-        for slot in &self.slots[..self.high.load(Acquire)] {
+        for slot in self.slots.iter().take(self.high.load(Acquire)) {
             // Acquire: pairs with `publish`'s release store, so the fields read are the block's.
             if slot.addr.compare_exchange(addr, CLAIMED, Acquire, Relaxed).is_err() {
                 continue;
@@ -615,24 +662,29 @@ impl<A: Allocator> Counting<A> {
         grew: bool,
         resize: impl FnOnce(&A, Layout) -> Result<NonNull<[u8]>, AllocError>,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        let Some((slot, made, seq)) = self.claim(ptr.addr().get()) else {
+        if new.size() == 0 {
+            self.record(Wrong::ZeroSize);
+            return Err(AllocError);
+        }
+        let addr = ptr.as_ptr() as usize;
+        let Some((slot, made, seq)) = self.claim(addr) else {
             self.record(Wrong::NotLive);
             return Err(AllocError);
         };
         if made != old {
             self.record(Wrong::OtherLayout);
-            Counting::<A>::publish(slot, ptr.addr().get(), made, seq);
+            Counting::<A>::publish(slot, addr, made, seq);
             return Err(AllocError);
         }
         match resize(&self.inner, made) {
             Err(refused) => {
-                Counting::<A>::publish(slot, ptr.addr().get(), made, seq);
+                Counting::<A>::publish(slot, addr, made, seq);
                 Err(refused)
             }
             Ok(block) => {
                 let seq = if grew { self.allocations.fetch_add(1, AcqRel) } else { seq };
                 let start = block.cast::<u8>();
-                Counting::<A>::publish(slot, start.addr().get(), new, seq);
+                Counting::<A>::publish(slot, start.as_ptr() as usize, new, seq);
                 self.live_bytes.fetch_sub(made.size(), AcqRel);
                 self.live_bytes.fetch_add(new.size(), AcqRel);
                 if grew {
@@ -655,7 +707,7 @@ unsafe impl<A: Allocator> Allocator for Counting<A> {
             return Err(AllocError);
         }
         let block = self.inner.allocate(layout)?;
-        let addr = block.cast::<u8>().addr().get();
+        let addr = block.cast::<u8>().as_ptr() as usize;
         let seq = self.allocations.fetch_add(1, AcqRel);
         if !self.enter(addr, layout, seq) {
             self.record(Wrong::TableFull);
@@ -668,8 +720,10 @@ unsafe impl<A: Allocator> Allocator for Counting<A> {
         Ok(NonNull::slice_from_raw_parts(block.cast(), layout.size()))
     }
 
+    /// # Safety
+    /// Relinquish a live block from this allocator with a layout that fits it.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        match self.claim(ptr.addr().get()) {
+        match self.claim(ptr.as_ptr() as usize) {
             None => self.record(Wrong::NotLive),
             Some((slot, made, _seq)) => {
                 if made != layout {
@@ -684,12 +738,16 @@ unsafe impl<A: Allocator> Allocator for Counting<A> {
         }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size at least as large.
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: `ptr` is a live block of `inner` made with `made` (checked by `resize`), and
         // `new` is at least as large (the caller's contract).
         self.resize(ptr, old, new, true, |inner, made| unsafe { inner.grow(ptr, made, new) })
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size no larger.
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: `ptr` is a live block of `inner` made with `made` (checked by `resize`), and
         // `new` is at most as large (the caller's contract).
@@ -753,11 +811,15 @@ unsafe impl<A: Allocator> Allocator for FailAt<A> {
         self.inner.allocate_zeroed(layout)
     }
 
+    /// # Safety
+    /// Relinquish a live block from this allocator with a layout that fits it.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.inner.deallocate(ptr, layout) }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size at least as large.
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if self.refuses() {
             return Err(AllocError);
@@ -766,6 +828,8 @@ unsafe impl<A: Allocator> Allocator for FailAt<A> {
         unsafe { self.inner.grow(ptr, old, new) }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size at least as large.
     unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if self.refuses() {
             return Err(AllocError);
@@ -774,6 +838,8 @@ unsafe impl<A: Allocator> Allocator for FailAt<A> {
         unsafe { self.inner.grow_zeroed(ptr, old, new) }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size no larger.
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.inner.shrink(ptr, old, new) }
@@ -823,7 +889,16 @@ pub const MIRI_FAILURE_POINTS: usize = 24;
 /// middle and the last allocation are each still refused once.
 fn failure_points(events: usize) -> impl Iterator<Item = usize> {
     let tried = if cfg!(miri) { events.min(MIRI_FAILURE_POINTS) } else { events };
-    (0..tried).map(move |i| if tried == events { i } else { i * (events - 1) / (tried - 1) })
+    (0..tried).map(move |i| {
+        if tried == events {
+            return i;
+        }
+        // Only the sampled path reaches here. Divide before scaling so even
+        // usize::MAX events fit. The remainder product is bounded by 23².
+        let span = events - 1;
+        let steps = tried - 1;
+        i * (span / steps) + i * (span % steps) / steps
+    })
 }
 
 /// Runs `run` once with nothing refused, counting its allocations and growths, then once per
@@ -857,4 +932,62 @@ pub fn every_failure<'b, B: Allocator, T, E>(
         }
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod counting_tests {
+    use core::alloc::{Allocator, Layout};
+
+    use super::{Counting, TestHeap, Wrong};
+
+    #[test]
+    fn first_wrong_is_visible_with_its_count() {
+        let counting = Counting::new(TestHeap);
+        let layout = Layout::new::<u32>();
+        let block = counting.allocate(layout).unwrap();
+
+        // Pause the first writer after it claimed the cause, before it publishes
+        // a count. The live block makes check() return the diagnostic either way.
+        counting.first_wrong.store(u8::from(Wrong::ZeroSize), super::Release);
+        let pending = counting.check().unwrap_err();
+        assert_eq!((pending.wrong, pending.first_wrong), (0, None));
+
+        // Another writer loses the cause CAS and publishes the first count.
+        counting.record(Wrong::OtherLayout);
+        let seen = counting.check().unwrap_err();
+        assert_eq!((seen.wrong, seen.first_wrong), (1, Some(Wrong::ZeroSize)));
+        // SAFETY: the live block was allocated above with this layout.
+        unsafe { counting.deallocate(block.cast(), layout) };
+
+        counting.wrong.store(usize::MAX - 1, super::Release);
+        counting.record(Wrong::OtherLayout);
+        counting.record(Wrong::OtherLayout);
+        let saturated = counting.check().unwrap_err();
+        assert_eq!((saturated.wrong, saturated.first_wrong), (usize::MAX, Some(Wrong::ZeroSize)));
+    }
+
+    #[cfg(miri)]
+    #[test]
+    fn sampled_failure_points_reach_the_last_event_without_overflow() {
+        assert_eq!(super::failure_points(usize::MAX).last(), Some(usize::MAX - 1));
+    }
+
+    #[test]
+    fn counting_shrink_to_zero_records_zero_size_and_keeps_block_live() {
+        let counting = Counting::new(TestHeap);
+        let l16 = Layout::from_size_align(16, 1).unwrap();
+        let l0 = Layout::from_size_align(0, 1).unwrap();
+        let block = counting.allocate(l16).unwrap();
+
+        // SAFETY: `block` is live with layout `l16` and `l0.size() <= l16.size()`.
+        assert!(unsafe { counting.shrink(block.cast(), l16, l0) }.is_err());
+        assert_eq!(counting.live(), 1);
+        assert_eq!(counting.live_bytes(), 16);
+
+        // SAFETY: `block` was left intact when `shrink` returned `Err`.
+        unsafe { counting.deallocate(block.cast(), l16) };
+        let leaked = counting.check().unwrap_err();
+        assert_eq!(leaked.live, 0);
+        assert_eq!(leaked.first_wrong, Some(Wrong::ZeroSize));
+    }
 }

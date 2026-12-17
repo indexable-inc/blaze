@@ -144,76 +144,72 @@ pub fn register(world: &World) {
     world.component::<Sweep>().writable();
 }
 
-/// The theme's `role` (`hn.Theme.<role>`, scene/10-harness.flecs). The scene is compiled in, so a role it lacks is a bug.
+/// The theme's `role` (`hn.Theme.<role>`), or the world's null view if absent.
 pub fn role<'a>(w: WorldRef<'a>, role: &str) -> EntityView<'a> {
-    view::prefab(w, &format!("hn.Theme.{role}"))
-        .unwrap_or_else(|| panic!("the scene's hn.Theme has no {role}"))
+    w.lookup(&format!("hn::Theme::{role}"))
+}
+
+fn theme<T: ComponentId + Clone + Default>(w: WorldRef<'_>, name: &str) -> T {
+    role(w, name).try_cloned::<&T>().unwrap_or_else(|| {
+        eprintln!("harness-native: hn.Theme.{name} lacks {}, using its default", core::any::type_name::<T>());
+        T::default()
+    })
 }
 
 /// A role's fill (`card`, `ink_muted`, `kind_claude`): the theme's colour roles are scene/00-tokens.flecs's `tone_<role>`.
 pub fn tone(w: WorldRef<'_>, name: &str) -> Fill {
-    role(w, name).try_cloned::<&Fill>().unwrap_or_else(|| panic!("hn.Theme.{name} has no Fill"))
+    theme(w, name)
 }
 
 /// A role's spring (`breath`, `pill`).
 pub fn tune(w: WorldRef<'_>, name: &str) -> Tune {
-    let m = role(w, name)
-        .try_cloned::<&Motion>()
-        .unwrap_or_else(|| panic!("hn.Theme.{name} has no Motion"));
+    let m = theme::<Motion>(w, name);
     Tune { omega: m.omega, zeta: m.zeta }
 }
 
 /// A role's fixed width (`indent`).
 pub fn width(w: WorldRef<'_>, name: &str) -> f32 {
-    role(w, name)
-        .try_cloned::<&Size>()
-        .unwrap_or_else(|| panic!("hn.Theme.{name} has no Size"))
-        .w
-        .value
+    theme::<Size>(w, name).w.value
 }
 
 /// A role's glyph arrival (`chat_stream`: how words streaming in fade in).
 pub fn arrive(w: WorldRef<'_>, name: &str) -> GlyphsArrive {
-    role(w, name)
-        .try_cloned::<&GlyphsArrive>()
-        .unwrap_or_else(|| panic!("hn.Theme.{name} has no GlyphsArrive"))
+    theme(w, name)
 }
 
 /// A role's pace (`chat_stream`: how fast words that came in a burst show).
 pub fn pace(w: WorldRef<'_>, name: &str) -> Pace {
-    role(w, name).try_cloned::<&Pace>().unwrap_or_else(|| panic!("hn.Theme.{name} has no Pace"))
+    theme(w, name)
 }
 
 /// The sidebar drag's numbers (`hn.Theme.side_drag`).
 pub fn side_drag(w: WorldRef<'_>) -> SideDrag {
-    role(w, "side_drag").try_cloned::<&SideDrag>().unwrap_or_else(|| panic!("hn.Theme.side_drag has no SideDrag"))
+    theme(w, "side_drag")
 }
 
 /// The browser pane drag's numbers (`hn.Theme.web_drag`).
 pub fn web_drag(w: WorldRef<'_>) -> PaneDrag {
-    role(w, "web_drag").try_cloned::<&PaneDrag>().unwrap_or_else(|| panic!("hn.Theme.web_drag has no PaneDrag"))
+    theme(w, "web_drag")
 }
 
 /// The chat effort's swipe and commit timings (`hn.Theme.chat_pick`).
 pub fn pick_feel(w: WorldRef<'_>) -> PickFeel {
-    role(w, "chat_pick").try_cloned::<&PickFeel>().unwrap_or_else(|| panic!("hn.Theme.chat_pick has no PickFeel"))
+    theme(w, "chat_pick")
 }
 
 /// The `@` mention preview's look (`hn.Theme.chat_mention`).
 pub fn mention_look(w: WorldRef<'_>) -> MentionLook {
-    role(w, "chat_mention").try_cloned::<&MentionLook>().unwrap_or_else(|| panic!("hn.Theme.chat_mention has no MentionLook"))
+    theme(w, "chat_mention")
 }
 
 /// How a sidebar row's content folds in and away (`hn.Theme.tree_fold`).
 pub fn fold_in(w: WorldRef<'_>) -> FoldIn {
-    role(w, "tree_fold").try_cloned::<&FoldIn>().unwrap_or_else(|| panic!("hn.Theme.tree_fold has no FoldIn"))
+    theme(w, "tree_fold")
 }
 
 /// A role's padding (`badge_on`).
 pub fn padding(w: WorldRef<'_>, name: &str) -> Padding {
-    role(w, name)
-        .try_cloned::<&Padding>()
-        .unwrap_or_else(|| panic!("hn.Theme.{name} has no Padding"))
+    theme(w, name)
 }
 
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
@@ -323,14 +319,14 @@ pub fn turn(e: EntityView<'_>) -> Option<f32> {
 /// Mark `part` shown only while `row` is hovered, unless `keep`.
 pub fn hover_show(part: EntityView<'_>, row: u64, keep: bool) {
     let want = HoverShow { row, keep, away: false };
-    if part.try_cloned::<&HoverShow>().is_none_or(|h| h.row != row || h.keep != keep || h.away) {
+    if part.try_cloned::<&HoverShow>().map_or(true, |h| h.row != row || h.keep != keep || h.away) {
         part.set(want);
     }
 }
 
 /// Set disclosure chevron `part` open or closed (its spring turns it).
 pub fn disclose(part: EntityView<'_>, open: bool) {
-    if part.try_cloned::<&Disclose>().is_none_or(|d| d.open != open) {
+    if part.try_cloned::<&Disclose>().map_or(true, |d| d.open != open) {
         if !part.has(Fold::id()) {
             part.set(Fold(Spring::at(f32::from(u8::from(open)))));
         }
@@ -392,7 +388,7 @@ pub fn show_glyph(part: EntityView<'_>, glyph: &str) {
     if part.has(Mark::id()) {
         part.remove(Mark::id());
     }
-    if part.try_cloned::<&Icon>().is_none_or(|i| i.glyph.as_str() != glyph) {
+    if part.try_cloned::<&Icon>().map_or(true, |i| i.glyph.as_str() != glyph) {
         part.set(Icon { glyph: glyph.into() });
     }
 }

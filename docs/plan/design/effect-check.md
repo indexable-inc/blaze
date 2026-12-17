@@ -214,8 +214,9 @@ tests.rs). The removal named for each is what flips it:
    `state`. Removing the load makes it pass.
 4. `memo.get_or_compute(k, || { c.set(1); v })` against `#[blaze::pure] F` is refused at the
    call. Removing the capture of `c` makes it pass.
-5. `#[blaze::expect(alloc)] fn f() {}` is refused as stale. Adding `Vec::new_in(a).push(1)` to
-   the body makes it pass. Removing `alloc` from the list then refuses it as missing.
+5. `#[blaze::expect(alloc)] fn f() {}` is refused as stale. In a Rust-edition fixture,
+   growing a `std::vec::Vec<u8>` on the global heap supplies the effect. Removing `alloc`
+   from the list then refuses it as missing.
 6. `#[blaze::pure] fn f(n: u64) -> u64 { if n == 0 { 0 } else { f(n - 1) } }` passes: the
    recursion adds only `diverge`, which `pure` allows. Adding `#[blaze::nopanic]`, plus a
    `panic!()` in the body, makes it refused.

@@ -18,6 +18,7 @@ use blaze_mem::Frame;
 
 use super::io::{BlockIo, BlockIoExt, PAGE_BYTES, PageBuf, StoragePlant, core_error};
 use super::{AlignedMut, BlockError, BlockKind, BlockOp, BlockSize, Blocks, Lba, Range};
+use crate::int::Int;
 
 /// Byte offset relative to the start of the content slab (always 8-byte aligned).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -53,7 +54,7 @@ impl SlabConfig {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub const fn max_bytes(self) -> Option<u64> {
-        self.max_blocks.0.checked_mul(PAGE_BYTES as u64)
+        self.max_blocks.0.checked_mul(BlockSize::PAGE.bytes())
     }
 
     fn validate(self, op: BlockOp) -> Result<u64, BlockError> {
@@ -69,7 +70,7 @@ impl SlabConfig {
 
 #[inline]
 const fn align8(n: u64) -> Option<u64> {
-    n.checked_next_multiple_of(8)
+    blaze_mem::align::checked_align_up_u64(n, 8)
 }
 
 /// Append-only 8-byte-aligned content slab with 4 KiB page-tail buffering.
@@ -104,7 +105,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         plant: P,
     ) -> Result<Self, BlockError> {
         let max_bytes = config.validate(BlockOp::Open)?;
-        if !committed_cursor.is_multiple_of(8) || committed_cursor > max_bytes {
+        if committed_cursor % 8 != 0 || committed_cursor > max_bytes {
             return Err(core_error(
                 BlockOp::Open,
                 None,
@@ -117,13 +118,13 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
             max_bytes,
             write_cursor: committed_cursor,
             tail_page: PageBuf::zeroed(),
-            tail_page_idx: committed_cursor / PAGE_BYTES as u64,
+            tail_page_idx: committed_cursor / BlockSize::PAGE.bytes(),
             tail_loaded: false,
             tail_dirty: false,
             _plant: plant,
         };
 
-        let in_page = (committed_cursor % PAGE_BYTES as u64) as usize;
+        let in_page = (committed_cursor % BlockSize::PAGE.bytes()).truncate_to::<usize>();
         if in_page != 0 {
             let lba = Lba(config.base_lba.0 + slab.tail_page_idx);
             io.read_blocks(lba, slab.tail_page.as_aligned_mut())?;
@@ -167,7 +168,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
     /// Full 4 KiB pages are written immediately via [`BlockIo::write_blocks`]; any partial tail
     /// page stays buffered until filled or flushed with [`AppendSlab::flush_tail`].
     pub fn append<B: BlockIo>(&mut self, io: &mut B, data: &[u8]) -> Result<SlabOffset, BlockError> {
-        let Some(aligned_len) = align8(data.len() as u64) else {
+        let Some(aligned_len) = align8(data.len().widen_to::<u64>()) else {
             return Err(core_error(BlockOp::Write, None, BlockKind::Past { size: self.config.max_blocks }));
         };
         let Some(new_cursor) = self.write_cursor.checked_add(aligned_len) else {
@@ -177,15 +178,17 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
             return Err(core_error(
                 BlockOp::Write,
                 Some(Range {
-                    at: Lba(self.config.base_lba.0 + self.write_cursor / PAGE_BYTES as u64),
-                    len: Blocks(aligned_len.div_ceil(PAGE_BYTES as u64)),
+                    at: Lba(self.config.base_lba.0 + self.write_cursor / BlockSize::PAGE.bytes()),
+                    len: Blocks(
+                        aligned_len / BlockSize::PAGE.bytes() + u64::from(aligned_len % BlockSize::PAGE.bytes() != 0),
+                    ),
                 }),
                 BlockKind::Past { size: self.config.max_blocks },
             ));
         }
 
         let offset = SlabOffset(self.write_cursor);
-        let pad_len = (aligned_len - data.len() as u64) as usize;
+        let pad_len = (aligned_len - data.len().widen_to::<u64>()).truncate_to::<usize>();
         let pad = [0u8; 8];
 
         let mut cursor = self.write_cursor;
@@ -220,12 +223,12 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         offset: SlabOffset,
         len: usize,
     ) -> Option<&'a [u8]> {
-        let end = offset.0.checked_add(len as u64)?;
+        let end = offset.0.checked_add(len.widen_to::<u64>())?;
         if end > self.write_cursor {
             return None;
         }
         if self.tail_dirty {
-            let dirty_start = self.tail_page_idx.checked_mul(PAGE_BYTES as u64)?;
+            let dirty_start = self.tail_page_idx.checked_mul(BlockSize::PAGE.bytes())?;
             if end > dirty_start {
                 return None;
             }
@@ -243,7 +246,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         offset: SlabOffset,
         len: usize,
     ) -> Result<&'a [u8], BlockError> {
-        let Some(end) = offset.0.checked_add(len as u64) else {
+        let Some(end) = offset.0.checked_add(len.widen_to::<u64>()) else {
             return Err(core_error(BlockOp::Read, None, BlockKind::Past { size: self.config.max_blocks }));
         };
         if end > self.write_cursor {
@@ -253,10 +256,10 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
             return Ok(&[]);
         }
 
-        let first_page = offset.0 / PAGE_BYTES as u64;
-        let last_page = (end - 1) / PAGE_BYTES as u64;
+        let first_page = offset.0 / BlockSize::PAGE.bytes();
+        let last_page = (end - 1) / BlockSize::PAGE.bytes();
         let page_count = last_page - first_page + 1;
-        let in_first_page = (offset.0 % PAGE_BYTES as u64) as usize;
+        let in_first_page = (offset.0 % BlockSize::PAGE.bytes()).truncate_to::<usize>();
 
         let mut buf = AlignedMut::in_frame(frame, Blocks(page_count), BlockSize::PAGE, "bstd::block::slab")
             .map_err(|stopped| core_error(BlockOp::Read, None, BlockKind::Stopped(stopped)))?;
@@ -269,16 +272,16 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         } else {
             // Read prefix pages before the dirty tail page, then copy the dirty tail page.
             let prefix_pages = self.tail_page_idx - first_page;
-            if prefix_pages > 0 {
-                let prefix_bytes = (prefix_pages as usize) * PAGE_BYTES;
+            // The frame already holds all page_count pages, including this tail.
+            let prefix_bytes = prefix_pages.truncate_to::<usize>() * PAGE_BYTES;
+            if prefix_bytes > 0 {
                 let prefix_aligned = AlignedMut {
                     bytes: &mut buf.bytes_mut()[..prefix_bytes],
                     size: BlockSize::PAGE,
                 };
                 io.read_blocks(Lba(self.config.base_lba.0 + first_page), prefix_aligned)?;
             }
-            let dst_off = (prefix_pages as usize) * PAGE_BYTES;
-            buf.bytes_mut()[dst_off..dst_off + PAGE_BYTES].copy_from_slice(self.tail_page.as_slice());
+            buf.bytes_mut()[prefix_bytes..prefix_bytes + PAGE_BYTES].copy_from_slice(self.tail_page.as_slice());
         }
 
         let slice = buf.into_bytes();
@@ -293,7 +296,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         offset: SlabOffset,
         mut out: &mut [u8],
     ) -> Result<(), BlockError> {
-        let Some(end) = offset.0.checked_add(out.len() as u64) else {
+        let Some(end) = offset.0.checked_add(out.len().widen_to::<u64>()) else {
             return Err(core_error(BlockOp::Read, None, BlockKind::Past { size: self.config.max_blocks }));
         };
         if end > self.write_cursor {
@@ -310,8 +313,8 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         let mut page_buf = PageBuf::zeroed();
         let mut cursor = offset.0;
         while !out.is_empty() {
-            let page_idx = cursor / PAGE_BYTES as u64;
-            let in_page = (cursor % PAGE_BYTES as u64) as usize;
+            let page_idx = cursor / BlockSize::PAGE.bytes();
+            let in_page = (cursor % BlockSize::PAGE.bytes()).truncate_to::<usize>();
             let take = out.len().min(PAGE_BYTES - in_page);
 
             if self.tail_dirty && self.tail_loaded && page_idx == self.tail_page_idx {
@@ -323,7 +326,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
             }
 
             out = &mut out[take..];
-            cursor = cursor.saturating_add(take as u64);
+            cursor = cursor.saturating_add(take.widen_to::<u64>());
         }
         Ok(())
     }
@@ -335,8 +338,8 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         mut data: &[u8],
     ) -> Result<(), BlockError> {
         while !data.is_empty() {
-            let page_idx = *cursor / PAGE_BYTES as u64;
-            let in_page = (*cursor % PAGE_BYTES as u64) as usize;
+            let page_idx = *cursor / BlockSize::PAGE.bytes();
+            let in_page = (*cursor % BlockSize::PAGE.bytes()).truncate_to::<usize>();
 
             if !self.tail_loaded || self.tail_page_idx != page_idx {
                 self.tail_page.clear();
@@ -350,7 +353,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
             self.tail_page.as_mut_slice()[in_page..in_page + take].copy_from_slice(&data[..take]);
             self.tail_dirty = true;
             data = &data[take..];
-            *cursor = cursor.saturating_add(take as u64);
+            *cursor = cursor.saturating_add(take.widen_to::<u64>());
 
             if in_page + take == PAGE_BYTES {
                 let lba = Lba(self.config.base_lba.0 + page_idx);

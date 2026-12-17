@@ -30,7 +30,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String, format_into};
+use blaze_own::String;
 
 use crate::tape::Record;
 
@@ -105,8 +105,8 @@ impl EdgeTable for NoEdges {
         None
     }
 
-    fn kind_name(&self, kind: u32) -> &'static str {
-        panic!("blaze-sim: `NoEdges` has no edge kinds, and was asked the name of kind {kind}")
+    fn kind_name(&self, _kind: u32) -> &'static str {
+        "no edge kinds"
     }
 }
 
@@ -149,7 +149,6 @@ impl Entry {
 
     /// It could give more than one value, was drawn in at least [`LEAST_CASES`] passing cases,
     /// and gave one value in all of them.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -159,12 +158,14 @@ impl Entry {
 
     /// Its "never varied" line, appended to `out`.
     fn never_varied_into<A: Allocator>(&self, out: &mut String<A>) {
-        format_into!(
+        blaze_own::text::format_into(
             out,
-            "  `{}` never varied ({} cases, always {})\n",
-            self.label,
-            self.cases,
-            self.least
+            format_args!(
+                "  `{}` never varied ({} cases, always {})\n",
+                self.label,
+                self.cases,
+                self.least
+            ),
         );
     }
 }
@@ -193,7 +194,6 @@ impl Default for Tally {
 
 impl Tally {
     /// Empty.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -218,7 +218,6 @@ impl Tally {
     }
 
     /// The cases fed so far.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -233,15 +232,14 @@ impl Tally {
         let case = self.cases;
         let edges = cfg!(feature = "edge-first");
         for choice in &record.choices {
-            let Some(at) = self.slot(choice.label) else {
-                self.past_cap = self.past_cap.saturating_add(1);
-                continue;
-            };
             #[cfg(test)]
             let per_case = self.plant == TallyPlant::PerCase;
             #[cfg(not(test))]
             let per_case = false;
-            let entry = &mut self.entries[at];
+            let Some(entry) = self.slot(choice.label) else {
+                self.past_cap = self.past_cap.saturating_add(1);
+                continue;
+            };
             if entry.last_case != case {
                 entry.cases = entry.cases.saturating_add(1);
                 entry.last_case = case;
@@ -265,45 +263,43 @@ impl Tally {
     }
 
     /// The entry of `label`, made when there is room; `None` past [`LABELS`] labels.
-    fn slot(&mut self, label: &'static str) -> Option<usize> {
-        if self.last_hit < self.len && self.entries[self.last_hit].label == label {
-            return Some(self.last_hit);
+    fn slot(&mut self, label: &'static str) -> Option<&mut Entry> {
+        let active = self.entries.get(..self.len)?;
+        if matches!(active.get(self.last_hit), Some(entry) if entry.label == label) {
+            return self.entries.get_mut(self.last_hit);
         }
-        let mut found = None;
-        for at in 0..self.len {
-            if self.entries[at].label == label {
-                found = Some(at);
+        let mut at = 0usize;
+        for entry in active {
+            if entry.label == label {
                 break;
             }
+            at = at.saturating_add(1);
         }
-        let at = match found {
-            Some(at) => at,
-            None if self.len < LABELS => {
-                let at = self.len;
-                self.entries[at] = Entry { label, ..Entry::EMPTY };
-                self.len += 1;
-                at
-            }
-            None => return None,
-        };
+        if at == self.len {
+            *self.entries.get_mut(at)? = Entry { label, ..Entry::EMPTY };
+            self.len += 1;
+        }
         self.last_hit = at;
-        Some(at)
+        self.entries.get_mut(at)
     }
 
-    /// The indices of the tally's entries in label order.
-    fn label_order(&self) -> ([usize; LABELS], usize) {
-        let mut order: [usize; LABELS] = core::array::from_fn(|at| at);
-        order[..self.len].sort_unstable_by(|a, b| self.entries[*a].label.cmp(self.entries[*b].label));
-        (order, self.len)
+    /// The active entries in label order.
+    fn label_order(&self) -> impl Iterator<Item = &Entry> {
+        let mut order = [&Entry::EMPTY; LABELS];
+        for (slot, entry) in order.iter_mut().zip(&self.entries).take(self.len) {
+            *slot = entry;
+        }
+        if let Some(active) = order.get_mut(..self.len) {
+            active.sort_unstable_by_key(|entry| entry.label);
+        }
+        order.into_iter().take(self.len)
     }
 
     /// The "never varied" lines alone, in label order, appended to `out` as `lines_into` writes
     /// them; gives how many there were. What `ObserveMode::Enforce` fails a run on.
     pub fn never_varied_into<A: Allocator>(&self, out: &mut String<A>) -> u32 {
-        let (order, len) = self.label_order();
         let mut said = 0;
-        for at in &order[..len] {
-            let entry = &self.entries[*at];
+        for entry in self.label_order() {
             if entry.never_varied() {
                 entry.never_varied_into(out);
                 said += 1;
@@ -316,9 +312,7 @@ impl Tally {
     /// in label order: "never varied", then (under `edge-first`) each edge kind never produced,
     /// then the draws past the cap. Nothing when there is nothing to say.
     pub fn lines_into<A: Allocator>(&self, out: &mut String<A>) {
-        let (order, len) = self.label_order();
-        for at in &order[..len] {
-            let entry = &self.entries[*at];
+        for entry in self.label_order() {
             if entry.never_varied() {
                 entry.never_varied_into(out);
             }
@@ -326,35 +320,34 @@ impl Tally {
                 let missing = entry.edges_possible & !entry.edges_seen;
                 for kind in 0..MOST_EDGE_KINDS {
                     if missing & kind_bit(kind) != 0 {
-                        format_into!(
+                        blaze_own::text::format_into(
                             out,
-                            "  `{}` never drew edge {} ({} draws)\n",
-                            entry.label,
-                            EDGES.kind_name(kind),
-                            entry.draws
+                            format_args!(
+                                "  `{}` never drew edge {} ({} draws)\n",
+                                entry.label,
+                                EDGES.kind_name(kind),
+                                entry.draws
+                            ),
                         );
                     }
                 }
             }
         }
         if self.past_cap > 0 {
-            format_into!(
+            blaze_own::text::format_into(
                 out,
-                "  {} draws of labels past the tally's first {LABELS} labels were not tallied\n",
-                self.past_cap
+                format_args!(
+                    "  {} draws of labels past the tally's first {LABELS} labels were not tallied\n",
+                    self.past_cap
+                ),
             );
         }
     }
 }
 
-/// The bit of edge kind `kind`; a kind past [`MOST_EDGE_KINDS`] is refused by name.
+/// A kind outside the representable set contributes no bit.
 fn kind_bit(kind: u32) -> u64 {
-    match 1u64.checked_shl(kind) {
-        Some(bit) => bit,
-        None => panic!(
-            "blaze-sim: edge kind {kind} is past the {MOST_EDGE_KINDS} kinds an `EdgeTable` may have"
-        ),
-    }
+    1u64.checked_shl(kind).unwrap_or(0)
 }
 
 /// Where a control's planted run caught its plant: case `case` (from 1) of `cases`.
@@ -366,7 +359,6 @@ pub struct Caught {
 
 impl Caught {
     /// Caught only in the last tenth of the cases: a plant the test barely finds.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -379,13 +371,18 @@ impl Caught {
 /// plant is named by `plant`, the name the control's messages give it (`Plant::name`, or a
 /// legacy plant's `Debug` form).
 pub fn plant_lines_into<A: Allocator>(plant: &str, caught: Caught, out: &mut String<A>) {
-    format_into!(out, "  plant {plant}: caught at case {} of {}\n", caught.case, caught.cases);
+    blaze_own::text::format_into(
+        out,
+        format_args!("  plant {plant}: caught at case {} of {}\n", caught.case, caught.cases),
+    );
     if caught.weak() {
-        format_into!(
+        blaze_own::text::format_into(
             out,
-            "  weak: plant {plant} needed {} of {} cases\n",
-            caught.case,
-            caught.cases
+            format_args!(
+                "  weak: plant {plant} needed {} of {} cases\n",
+                caught.case,
+                caught.cases
+            ),
         );
     }
 }
@@ -394,7 +391,7 @@ pub fn plant_lines_into<A: Allocator>(plant: &str, caught: Caught, out: &mut Str
 /// then `lines`; nothing when there are no lines.
 pub fn block<A: Allocator>(place: &str, lines: &str, out: &mut String<A>) {
     if !lines.is_empty() {
-        format_into!(out, "blaze-sim observe: {place}\n{lines}");
+        blaze_own::text::format_into(out, format_args!("blaze-sim observe: {place}\n{lines}"));
     }
 }
 

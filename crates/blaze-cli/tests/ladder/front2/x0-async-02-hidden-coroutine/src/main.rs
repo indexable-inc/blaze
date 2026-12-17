@@ -30,8 +30,7 @@
 
 mod future;
 mod prelude;
-use future::*;
-use prelude::*;
+use future::{Context, Future, Pin, Poll};
 
 async fn add(a: u8, b: u8) -> u8 {
     a + b

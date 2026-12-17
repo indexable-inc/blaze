@@ -30,6 +30,8 @@
 //!   (replace call "{e}?"))
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod corpus;
 mod error;
 mod eval;
@@ -56,6 +58,18 @@ pub use crate::scan::{Finding, SuppressedFinding, one_line};
 pub type Database = astlog_engine::Database<NodeRef>;
 pub type Relation = astlog_engine::Relation<NodeRef>;
 pub type Row = astlog_engine::Row<NodeRef>;
+
+/// Read a regular rules file within the parser's byte limit.
+///
+/// # Errors
+///
+/// Returns an I/O error for invalid paths, oversized input or invalid UTF-8.
+pub fn read_rules(path: &std::path::Path) -> std::io::Result<String> {
+    let (bytes, _) = walk::read_regular(path, astlog_engine::MAX_RULE_BYTES)?;
+    String::from_utf8(bytes).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
+    })
+}
 
 /// A finished run: the checked program, the loaded corpus, every derived
 /// relation, and the edits every `(rewrite ...)` produced.
@@ -110,13 +124,14 @@ impl Analysis {
 ///
 /// Fails on a malformed rules file, an unloadable or unparseable source path,
 /// an invalid tree-sitter query, an unbound variable at evaluation, or
-/// overlapping rewrites.
+/// overlapping rewrites. Resource limits include 64 MiB of unique replacement text.
 pub fn analyze(rules: &str, paths: &[PathBuf]) -> Result<Analysis, Error> {
+    const MAX_REPLACEMENT_BYTES: usize = 64 << 20;
     let program = Program::parse(rules)?;
     let corpus = Corpus::load(paths)?;
     let facts = eval::TreeFacts::new(&program, &corpus)?;
     let (database, planned) = astlog_engine::run(&program, &facts)?;
-    let edits = rewrite::collect(&corpus, &planned)?;
+    let edits = rewrite::collect(&corpus, &planned, MAX_REPLACEMENT_BYTES)?;
     drop(planned);
     drop(facts);
     Ok(Analysis { program, corpus, database, edits })

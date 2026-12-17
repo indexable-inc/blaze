@@ -6,10 +6,19 @@ use core::fmt;
 use crate::ast::{self, ErrorGuaranteed};
 use crate::span::edition::Edition;
 use crate::span::{self as sp, DUMMY_SP, Span, Symbol, kw, sym};
-pub use LitKind::*;
-pub use NtExprKind::*;
-pub use NtPatKind::*;
-pub use TokenKind::*;
+pub use LitKind::{
+    Bool, Byte, ByteStr, ByteStrRaw, CStr, CStrRaw, Char, Err, Float, Integer, Str, StrRaw,
+};
+pub use NtExprKind::{Expr, Expr2021};
+pub use NtPatKind::{PatParam, PatWithOr};
+pub use TokenKind::{
+    And, AndAnd, AndEq, At, Bang, Caret, CaretEq, CloseBrace, CloseBracket, CloseInvisible,
+    CloseParen, Colon, Comma, DocComment, Dollar, Dot, DotDot, DotDotDot, DotDotEq, Eof, Eq, EqEq,
+    FatArrow, Ge, Gt, Ident, LArrow, Le, Lifetime, Literal, Lt, Minus, MinusEq, Ne, NtIdent,
+    NtLifetime, OpenBrace, OpenBracket, OpenInvisible, OpenParen, Or, OrEq, OrOr, PathSep, Percent,
+    PercentEq, Plus, PlusEq, Pound, Question, RArrow, Semi, Shl, ShlEq, Shr, ShrEq, SingleQuote,
+    Slash, SlashEq, Star, StarEq, Tilde,
+};
 
 /// Represents the kind of doc comment it is, ie `///` or `#[doc = ""]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -161,45 +170,54 @@ impl Delimiter {
     }
 }
 
-macro_rules! delimiters {
-    ($($delim:ident $(($origin:ident))? => $open:ident, $close:ident;)+) => {
-        impl Delimiter {
-            pub fn as_open_token_kind(&self) -> TokenKind {
-                match *self {
-                    $(Self::$delim $(($origin))? => $open $(($origin))?,)+
-                }
-            }
-
-            pub fn as_close_token_kind(&self) -> TokenKind {
-                match *self {
-                    $(Self::$delim $(($origin))? => $close $(($origin))?,)+
-                }
-            }
+impl Delimiter {
+    pub fn as_open_token_kind(&self) -> TokenKind {
+        match *self {
+            Self::Parenthesis => OpenParen,
+            Self::Brace => OpenBrace,
+            Self::Bracket => OpenBracket,
+            Self::Invisible(origin) => OpenInvisible(origin),
         }
+    }
 
-        impl TokenKind {
-            pub fn open_delim(&self) -> Option<Delimiter> {
-                match *self {
-                    $($open $(($origin))? => Some(Delimiter::$delim $(($origin))?),)+
-                    _ => None,
-                }
-            }
-
-            pub fn close_delim(&self) -> Option<Delimiter> {
-                match *self {
-                    $($close $(($origin))? => Some(Delimiter::$delim $(($origin))?),)+
-                    _ => None,
-                }
-            }
+    pub fn as_close_token_kind(&self) -> TokenKind {
+        match *self {
+            Self::Parenthesis => CloseParen,
+            Self::Brace => CloseBrace,
+            Self::Bracket => CloseBracket,
+            Self::Invisible(origin) => CloseInvisible(origin),
         }
-    };
+    }
 }
 
-delimiters! {
-    Parenthesis => OpenParen, CloseParen;
-    Brace => OpenBrace, CloseBrace;
-    Bracket => OpenBracket, CloseBracket;
-    Invisible(origin) => OpenInvisible, CloseInvisible;
+impl TokenKind {
+    pub fn open_delim(&self) -> Option<Delimiter> {
+        if let OpenInvisible(origin) = *self {
+            Some(Delimiter::Invisible(origin))
+        } else if matches!(self, OpenParen) {
+            Some(Delimiter::Parenthesis)
+        } else if matches!(self, OpenBrace) {
+            Some(Delimiter::Brace)
+        } else if matches!(self, OpenBracket) {
+            Some(Delimiter::Bracket)
+        } else {
+            None
+        }
+    }
+
+    pub fn close_delim(&self) -> Option<Delimiter> {
+        if let CloseInvisible(origin) = *self {
+            Some(Delimiter::Invisible(origin))
+        } else if matches!(self, CloseParen) {
+            Some(Delimiter::Parenthesis)
+        } else if matches!(self, CloseBrace) {
+            Some(Delimiter::Brace)
+        } else if matches!(self, CloseBracket) {
+            Some(Delimiter::Bracket)
+        } else {
+            None
+        }
+    }
 }
 
 // Note that the suffix is *not* considered when deciding the `LitKind` in this
@@ -242,32 +260,21 @@ impl Lit {
     /// Returns `true` if this is semantically a float literal. This includes
     /// ones like `1f32` that have an `Integer` kind but a float suffix.
     pub fn is_semantic_float(&self) -> bool {
-        match self.kind {
-            LitKind::Float => true,
-            LitKind::Integer => match self.suffix {
-                Some(sym) => sym == sym::f32 || sym == sym::f64,
-                None => false,
-            },
-            _ => false,
-        }
+        self.kind == LitKind::Float
+            || (self.kind == LitKind::Integer
+                && self.suffix.is_some_and(|s| s == sym::f32 || s == sym::f64))
     }
 
     /// Keep this in sync with `Token::can_begin_literal_maybe_minus` and
     /// `Parser::eat_token_lit` (excluding unary negation).
     pub fn from_token(token: &Token) -> Option<Lit> {
-        match token.uninterpolate().kind {
-            Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword) if name.is_bool_lit() => {
-                Some(Lit::new(Bool, name, None))
-            }
-            Literal(token_lit) => Some(token_lit),
-            OpenInvisible(InvisibleOrigin::MetaVar(
-                MetaVarKind::Literal | MetaVarKind::Expr { .. },
-            )) => {
-                // Unreachable with the current test suite.
-                panic!("from_token metavar");
-            }
-            _ => None,
+        let token = token.uninterpolate();
+        if let Literal(lit) = token.kind {
+            return Some(lit);
         }
+        token.non_raw_ident().filter(|id| id.name.is_bool_lit()).map(|id| {
+            Lit::new(LitKind::Bool, id.name, None)
+        })
     }
 }
 
@@ -311,10 +318,7 @@ impl fmt::Display for Lit {
 impl LitKind {
     /// An English article for the literal token kind.
     pub fn article(self) -> &'static str {
-        match self {
-            Integer | Err(_) => "an",
-            _ => "a",
-        }
+        if matches!(self, Integer | Err(_)) { "an" } else { "a" }
     }
 
     pub fn descr(self) -> &'static str {
@@ -559,55 +563,49 @@ pub struct Token {
 
 // An operator can have two valid splits (e.g. `<<=`). Use the same
 // spelling table in both directions, indexed by the left token's width.
-macro_rules! operators {
-    ($(($op:ident, $width:literal) => ($left:ident, $right:ident),)+) => {
-        impl TokenKind {
-            fn split_operator(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
-                match (self, n) {
-                    $(($op, $width) => Some(($left, $right)),)+
-                    _ => None,
-                }
-            }
+const OPERATOR_SPLITS: &[(TokenKind, u32, TokenKind, TokenKind)] = &[
+    (Le, 1, Lt, Eq),
+    (EqEq, 1, Eq, Eq),
+    (Ne, 1, Bang, Eq),
+    (Ge, 1, Gt, Eq),
+    (AndAnd, 1, And, And),
+    (OrOr, 1, Or, Or),
+    (Shl, 1, Lt, Lt),
+    (Shr, 1, Gt, Gt),
+    (PlusEq, 1, Plus, Eq),
+    (MinusEq, 1, Minus, Eq),
+    (StarEq, 1, Star, Eq),
+    (SlashEq, 1, Slash, Eq),
+    (PercentEq, 1, Percent, Eq),
+    (CaretEq, 1, Caret, Eq),
+    (AndEq, 1, And, Eq),
+    (OrEq, 1, Or, Eq),
+    (ShlEq, 1, Lt, Le),
+    (ShlEq, 2, Shl, Eq),
+    (ShrEq, 1, Gt, Ge),
+    (ShrEq, 2, Shr, Eq),
+    (DotDot, 1, Dot, Dot),
+    (DotDotDot, 1, Dot, DotDot),
+    (DotDotDot, 2, DotDot, Dot),
+    (DotDotEq, 2, DotDot, Eq),
+    (PathSep, 1, Colon, Colon),
+    (RArrow, 1, Minus, Gt),
+    (LArrow, 1, Lt, Minus),
+    (FatArrow, 1, Eq, Gt),
+];
 
-            fn glue_operator(&self, joint: &TokenKind) -> Option<TokenKind> {
-                match (self, joint) {
-                    $(($left, $right) => Some($op),)+
-                    _ => None,
-                }
-            }
-        }
-    };
-}
+impl TokenKind {
+    fn split_operator(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
+        OPERATOR_SPLITS.iter().find_map(|(op, width, left, right)| {
+            (*width == n && op == self).then_some((*left, *right))
+        })
+    }
 
-operators! {
-    (Le, 1) => (Lt, Eq),
-    (EqEq, 1) => (Eq, Eq),
-    (Ne, 1) => (Bang, Eq),
-    (Ge, 1) => (Gt, Eq),
-    (AndAnd, 1) => (And, And),
-    (OrOr, 1) => (Or, Or),
-    (Shl, 1) => (Lt, Lt),
-    (Shr, 1) => (Gt, Gt),
-    (PlusEq, 1) => (Plus, Eq),
-    (MinusEq, 1) => (Minus, Eq),
-    (StarEq, 1) => (Star, Eq),
-    (SlashEq, 1) => (Slash, Eq),
-    (PercentEq, 1) => (Percent, Eq),
-    (CaretEq, 1) => (Caret, Eq),
-    (AndEq, 1) => (And, Eq),
-    (OrEq, 1) => (Or, Eq),
-    (ShlEq, 1) => (Lt, Le),
-    (ShlEq, 2) => (Shl, Eq),
-    (ShrEq, 1) => (Gt, Ge),
-    (ShrEq, 2) => (Shr, Eq),
-    (DotDot, 1) => (Dot, Dot),
-    (DotDotDot, 1) => (Dot, DotDot),
-    (DotDotDot, 2) => (DotDot, Dot),
-    (DotDotEq, 2) => (DotDot, Eq),
-    (PathSep, 1) => (Colon, Colon),
-    (RArrow, 1) => (Minus, Gt),
-    (LArrow, 1) => (Lt, Minus),
-    (FatArrow, 1) => (Eq, Gt),
+    fn glue_operator(&self, joint: &TokenKind) -> Option<TokenKind> {
+        OPERATOR_SPLITS.iter().find_map(|(op, _, left, right)| {
+            (left == self && right == joint).then_some(*op)
+        })
+    }
 }
 
 impl TokenKind {
@@ -620,19 +618,22 @@ impl TokenKind {
     /// first of which has `n` (1 or 2) chars, then this function performs that
     /// operation, otherwise it returns `None`.
     pub fn break_two_token_op(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
-        assert!(n == 1 || n == 2);
         self.split_operator(n)
     }
 
     /// Returns tokens that are likely to be typed accidentally instead of the current token.
     /// Enables better error recovery when the wrong token is found.
     pub fn similar_tokens(&self) -> &[TokenKind] {
-        match self {
-            Comma => &[Dot, Lt, Semi],
-            Semi => &[Colon, Comma],
-            Colon => &[Semi],
-            FatArrow => &[Eq, RArrow, Ge, Gt],
-            _ => &[],
+        if matches!(self, Comma) {
+            &[Dot, Lt, Semi]
+        } else if matches!(self, Semi) {
+            &[Colon, Comma]
+        } else if matches!(self, Colon) {
+            &[Semi]
+        } else if matches!(self, FatArrow) {
+            &[Eq, RArrow, Ge, Gt]
+        } else {
+            &[]
         }
     }
 
@@ -699,9 +700,12 @@ impl Token {
         // WARNING: Take care when modifying this function! It will change the stable(!) set of
         //          tokens that are allowed to match an `expr` nonterminal which is user observable.
 
-        match self.uninterpolate().kind {
-            Ident(name, kind)                 =>
-                ident_can_begin_expr(name, self.span, kind), // value name or keyword
+        let token = self.uninterpolate();
+        if let Ident(name, kind) = token.kind {
+            return ident_can_begin_expr(name, self.span, kind);
+        }
+        matches!(
+            token.kind,
             OpenParen                         | // tuple
             OpenBrace                         | // block
             OpenBracket                       | // array
@@ -717,15 +721,14 @@ impl Token {
             Lt | Shl                          | // associated path
             PathSep                           | // global path
             Lifetime(..)                      | // labeled loop
-            Pound                             => true, // expression attributes
+            Pound                             | // expression attributes
             OpenInvisible(InvisibleOrigin::MetaVar(
                 MetaVarKind::Block
                 | MetaVarKind::Expr { .. }
                 | MetaVarKind::Literal
                 | MetaVarKind::Path,
-            )) => true,
-            _ => false,
-        }
+            ))
+        )
     }
 
     /// Returns `true` if the token can appear at the start of a pattern.
@@ -733,7 +736,12 @@ impl Token {
         // WARNING: Take care when modifying this function! It will change the stable(!) set of
         //          tokens that are allowed to match an `pat` nonterminal which is user observable.
 
-        match &self.uninterpolate().kind {
+        let token = self.uninterpolate();
+        if matches!(token.kind, Or) {
+            return matches!(pat_kind, PatWithOr);
+        }
+        matches!(
+            token.kind,
             // box, ref, mut, and other identifiers (can stricten)
             Ident(..) | NtIdent(..) |
             OpenParen |                          // tuple pattern
@@ -746,8 +754,7 @@ impl Token {
             DotDotDot |                          // range pattern (future compat)
             PathSep |                            // path
             Lt |                                 // path (UFCS constant)
-            Shl => true,                         // path (double UFCS)
-            Or => matches!(pat_kind, PatWithOr), // leading vert `|` or-pattern
+            Shl |                                // path (double UFCS)
             OpenInvisible(InvisibleOrigin::MetaVar(
                 MetaVarKind::Expr { .. }
                 | MetaVarKind::Literal
@@ -755,9 +762,8 @@ impl Token {
                 | MetaVarKind::Pat(_)
                 | MetaVarKind::Path
                 | MetaVarKind::Ty { .. },
-            )) => true,
-            _ => false,
-        }
+            ))
+        )
     }
 
     /// Returns `true` if the token can appear at the start of a type.
@@ -768,9 +774,12 @@ impl Token {
         // FIXME: Arguably, `use` should be included in this list since it can begin bare trait
         //        object types (consider `use<>+` and `use<T> + Trait` for example).
 
-        match self.uninterpolate().kind {
-            Ident(name, kind) =>
-                ident_can_begin_type(name, self.span, kind), // type name or keyword
+        let token = self.uninterpolate();
+        if let Ident(name, kind) = token.kind {
+            return ident_can_begin_type(name, self.span, kind);
+        }
+        matches!(
+            token.kind,
             OpenParen          // tuple
             | OpenBracket      // array
             | Bang             // never
@@ -780,50 +789,43 @@ impl Token {
             | Question         // maybe bound in trait object
             | Lifetime(..)     // lifetime bound in trait object
             | Lt | Shl         // associated path
-            | PathSep => true, // global path
-            OpenInvisible(InvisibleOrigin::MetaVar(MetaVarKind::Ty { .. } | MetaVarKind::Path)) => {
-                true
-            }
-            _ => false,
-        }
+            | PathSep             // global path
+            | OpenInvisible(InvisibleOrigin::MetaVar(MetaVarKind::Ty { .. } | MetaVarKind::Path))
+        )
     }
 
     /// Returns `true` if the token can appear at the start of a const param.
     pub fn can_begin_const_arg(&self) -> bool {
-        match self.kind {
-            OpenBrace | Literal(..) | Minus => true,
-            Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword) if name.is_bool_lit() => true,
-            OpenInvisible(InvisibleOrigin::MetaVar(
+        matches!(
+            self.kind,
+            OpenBrace | Literal(..) | Minus | OpenInvisible(InvisibleOrigin::MetaVar(
                 MetaVarKind::Expr { .. } | MetaVarKind::Block | MetaVarKind::Literal,
-            )) => true,
-            _ => false,
-        }
+            ))
+        ) || matches!(self.kind, Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword) if name.is_bool_lit())
     }
 
     /// Returns `true` if the token can appear at the start of an item.
     pub fn can_begin_item(&self) -> bool {
-        match self.kind {
-            Ident(name, _) => [
-                kw::Fn,
-                kw::Use,
-                kw::Struct,
-                kw::Enum,
-                kw::Pub,
-                kw::Trait,
-                kw::Extern,
-                kw::Impl,
-                kw::Unsafe,
-                kw::Const,
-                kw::Safe,
-                kw::Static,
-                kw::Union,
-                kw::Macro,
-                kw::Mod,
-                kw::Type,
-            ]
-            .contains(&name),
-            _ => false,
-        }
+        let Ident(name, _) = self.kind else { return false };
+        [
+            kw::Fn,
+            kw::Use,
+            kw::Struct,
+            kw::Enum,
+            kw::Pub,
+            kw::Trait,
+            kw::Extern,
+            kw::Impl,
+            kw::Unsafe,
+            kw::Const,
+            kw::Safe,
+            kw::Static,
+            kw::Union,
+            kw::Macro,
+            kw::Mod,
+            kw::Type,
+        ]
+        .contains(&name)
     }
 
     /// Returns `true` if the token is any literal.
@@ -839,34 +841,21 @@ impl Token {
     /// Keep this in sync with `Lit::from_token` and `Parser::eat_token_lit`
     /// (excluding unary negation).
     pub fn can_begin_literal_maybe_minus(&self) -> bool {
-        match self.uninterpolate().kind {
-            Literal(..) | Minus => true,
-            Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword) if name.is_bool_lit() => true,
-            OpenInvisible(InvisibleOrigin::MetaVar(mv_kind)) => match mv_kind {
-                MetaVarKind::Literal => true,
-                MetaVarKind::Expr {
-                    can_begin_literal_maybe_minus,
-                    ..
-                } => can_begin_literal_maybe_minus,
-                _ => false,
-            },
-            _ => false,
-        }
+        matches!(
+            self.uninterpolate().kind,
+            Literal(..) | Minus | OpenInvisible(InvisibleOrigin::MetaVar(
+                MetaVarKind::Literal | MetaVarKind::Expr { can_begin_literal_maybe_minus: true, .. },
+            ))
+        ) || self.is_bool_lit()
     }
 
     pub fn can_begin_string_literal(&self) -> bool {
-        match self.uninterpolate().kind {
-            Literal(..) => true,
-            OpenInvisible(InvisibleOrigin::MetaVar(mv_kind)) => match mv_kind {
-                MetaVarKind::Literal => true,
-                MetaVarKind::Expr {
-                    can_begin_string_literal,
-                    ..
-                } => can_begin_string_literal,
-                _ => false,
-            },
-            _ => false,
-        }
+        matches!(
+            self.uninterpolate().kind,
+            Literal(..) | OpenInvisible(InvisibleOrigin::MetaVar(
+                MetaVarKind::Literal | MetaVarKind::Expr { can_begin_string_literal: true, .. },
+            ))
+        )
     }
 
     /// A convenience function for matching on identifiers during parsing.
@@ -874,12 +863,12 @@ impl Token {
     /// into the regular identifier or lifetime token it refers to,
     /// otherwise returns the original token.
     pub fn uninterpolate(&self) -> Cow<'_, Token> {
-        match self.kind {
-            NtIdent(ident, kind) => Cow::Owned(Token::new(Ident(ident.name, kind), ident.span)),
-            NtLifetime(ident, kind) => {
-                Cow::Owned(Token::new(Lifetime(ident.name, kind), ident.span))
-            }
-            _ => Cow::Borrowed(self),
+        if let NtIdent(ident, kind) = self.kind {
+            Cow::Owned(Token::new(Ident(ident.name, kind), ident.span))
+        } else if let NtLifetime(ident, kind) = self.kind {
+            Cow::Owned(Token::new(Lifetime(ident.name, kind), ident.span))
+        } else {
+            Cow::Borrowed(self)
         }
     }
 
@@ -887,10 +876,12 @@ impl Token {
     #[inline]
     pub fn ident(&self) -> Option<(sp::Ident, IdentKind)> {
         // We avoid using `Token::uninterpolate` here because it's slow.
-        match self.kind {
-            Ident(name, kind) => Some((sp::Ident::new(name, self.span), kind)),
-            NtIdent(ident, kind) => Some((ident, kind)),
-            _ => None,
+        if let Ident(name, kind) = self.kind {
+            Some((sp::Ident::new(name, self.span), kind))
+        } else if let NtIdent(ident, kind) = self.kind {
+            Some((ident, kind))
+        } else {
+            None
         }
     }
 
@@ -898,10 +889,12 @@ impl Token {
     #[inline]
     pub fn lifetime(&self) -> Option<(sp::Ident, IdentKind)> {
         // We avoid using `Token::uninterpolate` here because it's slow.
-        match self.kind {
-            Lifetime(name, kind) => Some((sp::Ident::new(name, self.span), kind)),
-            NtLifetime(ident, kind) => Some((ident, kind)),
-            _ => None,
+        if let Lifetime(name, kind) = self.kind {
+            Some((sp::Ident::new(name, self.span), kind))
+        } else if let NtLifetime(ident, kind) = self.kind {
+            Some((ident, kind))
+        } else {
+            None
         }
     }
 
@@ -1004,7 +997,7 @@ impl Token {
     pub fn non_raw_ident(&self) -> Option<sp::Ident> {
         match self.ident() {
             Some((id, IdentKind::Normal | IdentKind::ForcedKeyword)) => Some(id),
-            _ => None,
+            Some((_, IdentKind::Raw)) | None => None,
         }
     }
 
@@ -1037,9 +1030,10 @@ impl Token {
     /// Is this an invisible open delimiter at the start of a token sequence
     /// from an expanded metavar?
     pub fn is_metavar_seq(&self) -> Option<MetaVarKind> {
-        match self.kind {
-            OpenInvisible(InvisibleOrigin::MetaVar(kind)) => Some(kind),
-            _ => None,
+        if let OpenInvisible(InvisibleOrigin::MetaVar(kind)) = self.kind {
+            Some(kind)
+        } else {
+            None
         }
     }
 

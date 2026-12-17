@@ -19,14 +19,15 @@
 #![blaze::host_glue]
 
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::{path::{Path, PathBuf}, process::ExitCode};
 use std::time::Instant;
 
 use blaze_pack::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
-use blaze_manifest::lock::{Lock, LockId, LockSource};
+use blaze_manifest::lock::{Lock, LockSource};
 use blaze_own::Alloc;
-use blaze_scope::resolve::{CrateNames, SourceTexts, resolve_crates};
+use blaze_scope::resolve::{CrateNames, Found, SourceTexts, Unread, resolve_crates};
 use blaze_scope::task::{Loc, Serial};
 use blaze_scope::units::{Member, Origin, unit_crates};
 use blaze_surface::{BuiltinDerive, CallShape, PathKind, ScopeError};
@@ -114,18 +115,28 @@ fn layout(anchor: &Path, alloc: Alloc<'static>) -> Result<blaze_manifest::layout
         for need in needs.iter() {
             match need {
                 Need::Manifest(path) => {
-                    let text = std::fs::read_to_string(anchor.join(path.as_str())).ok();
+                    let text = match std::fs::read_to_string(anchor.join(path.as_str())) {
+                        Ok(text) => Some(text),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(format!("{path}: {e}")),
+                    };
                     reader.manifest(path, text.as_deref()).map_err(|e| format!("{}: {e}", path.as_str()))?;
                 }
                 Need::Listing(dir) => {
-                    let listed: Option<Vec<(String, bool)>> = std::fs::read_dir(anchor.join(dir.as_str())).ok().map(|listed| {
-                        let mut entries: Vec<(String, bool)> = listed
-                            .flatten()
-                            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
-                            .collect();
-                        entries.sort();
-                        entries
-                    });
+                    let listed = match std::fs::read_dir(anchor.join(dir.as_str())) {
+                        Ok(listing) => {
+                            let mut entries = Vec::new();
+                            for entry in listing {
+                                let entry = entry.map_err(|e| format!("{dir}: {e}"))?;
+                                let kind = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
+                                entries.push((entry.file_name().to_string_lossy().into_owned(), kind.is_dir()));
+                            }
+                            entries.sort();
+                            Some(entries)
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(format!("{dir}: {e}")),
+                    };
                     let entries: Option<Vec<Entry<'_>>> = listed.as_ref().map(|l| l.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect());
                     reader.listing(dir, entries.as_deref());
                 }
@@ -135,48 +146,28 @@ fn layout(anchor: &Path, alloc: Alloc<'static>) -> Result<blaze_manifest::layout
     Err("no layout after 64 passes".to_string())
 }
 
-/// A file mapped read-only and private, for the rest of the run (never unmapped).
-fn map(path: &Path) -> std::io::Result<&'static [u8]> {
-    use std::os::fd::AsRawFd as _;
-    let file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len() as usize;
-    if len == 0 {
-        return Ok(&[]);
-    }
-    // SAFETY: a read-only private mapping of `len` bytes of an open file, which the store only
-    // ever replaces by a rename (the bytes under it never change); never unmapped, so the
-    // slice lives as long as the process.
-    let ptr = unsafe { mmap(core::ptr::null_mut(), len, 1, 2, file.as_raw_fd(), 0) };
-    if ptr as isize == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: mapped above, `len` bytes, readable for the rest of the process.
-    Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
-}
-
-unsafe extern "C" {
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-}
-
 /// The lifetime peak `phys_footprint` (`rusage_info_v4`'s `ri_lifetime_max_phys_footprint`).
 #[cfg(target_os = "macos")]
-fn max_footprint() -> u64 {
+fn max_footprint() -> io::Result<u64> {
+    // SAFETY: libproc.h declares the output as rusage_info_t *, where rusage_info_t is void *.
     unsafe extern "C" {
-        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut *mut core::ffi::c_void) -> i32;
     }
+    let pid = i32::try_from(std::process::id()).map_err(io::Error::other)?;
     let mut info = [0u64; 40];
-    // SAFETY: flavor 4 writes one rusage_info_v4 (296 bytes), which the buffer outsizes.
-    let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) };
+    // SAFETY: flavor 4 writes one rusage_info_v4 (296 bytes, aligned to 8)
+    // into the exclusive 320-byte buffer and does not retain the pointer.
+    let ok = unsafe { proc_pid_rusage(pid, 4, info.as_mut_ptr().cast()) };
     if ok != 0 {
-        panic!("proc_pid_rusage of this process: {}", std::io::Error::last_os_error());
+        return Err(io::Error::last_os_error());
     }
-    info[2 + 28]
+    Ok(info[2 + 28])
 }
 
 /// The lifetime peak resident set, in bytes: `getrusage(RUSAGE_SELF)`'s `ru_maxrss`, which
 /// Linux counts in kibibytes (as `blaze_core::process` reads a child's).
-#[cfg(target_os = "linux")]
-fn max_footprint() -> u64 {
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn max_footprint() -> io::Result<u64> {
     /// `struct rusage` on 64-bit Linux: two 16-byte `timeval`s, then fourteen `long`s,
     /// `ru_maxrss` first.
     #[repr(C)]
@@ -185,6 +176,7 @@ fn max_footprint() -> u64 {
         maxrss: i64,
         _rest: [i64; 13],
     }
+    // SAFETY: getrusage takes an int and an output pointer to the LP64 layout above.
     unsafe extern "C" {
         fn getrusage(who: i32, usage: *mut Rusage) -> i32;
     }
@@ -192,9 +184,10 @@ fn max_footprint() -> u64 {
     // SAFETY: `Rusage` has `struct rusage`'s layout; `RUSAGE_SELF` is 0. The call writes it
     // and does not keep it.
     if unsafe { getrusage(0, &mut usage) } != 0 {
-        panic!("getrusage of this process: {}", std::io::Error::last_os_error());
+        return Err(io::Error::last_os_error());
     }
-    usage.maxrss as u64 * 1024
+    u64::try_from(usage.maxrss).map_err(io::Error::other)?
+        .checked_mul(1024).ok_or_else(|| io::Error::other("peak RSS exceeds u64 bytes"))
 }
 
 /// blaze-fetch's store folder: one file a record, `records/<hex of the key>`.
@@ -205,10 +198,14 @@ struct Folder {
 impl Records<'static> for Folder {
     fn record(&mut self, source: &SourceId<'_>) -> Option<&'static [u8]> {
         let path = self.records.join(blaze_hex::Hex(&source.key().0).to_string());
-        match map(&path) {
-            Ok(bytes) => Some(bytes),
+        // Keep an owned snapshot even if another process rewrites the store.
+        match std::fs::read(&path) {
+            Ok(bytes) => Some(Box::leak(bytes.into_boxed_slice())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => panic!("{}: {e}", path.display()),
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                std::process::exit(2);
+            }
         }
     }
 }
@@ -234,8 +231,11 @@ impl Shelf for DirShelf {
         }
     }
 
-    fn read(&mut self, name: &str, _size: u64) -> Result<Vec<u8>, std::io::Error> {
-        std::fs::read(format!("{}/{name}", self.place))
+    fn read(&mut self, name: &str, size: u64) -> Result<Vec<u8>, std::io::Error> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(size).map_err(io::Error::other)?).map_err(io::Error::other)?;
+        std::fs::File::open(format!("{}/{name}", self.place))?.take(size).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 }
 
@@ -255,19 +255,56 @@ struct Texts {
 
 impl<'a> SourceTexts<'a> for Texts {
     fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
-        let (prefix, place) = self.places.get(krate)?;
-        let rest = path.strip_prefix(prefix.as_str())?;
+        match self.source(krate, path) {
+            Found::Known(text) => Some(text),
+            Found::Absent => None,
+            Found::Unknown(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    fn source(&self, krate: usize, path: &str) -> Found<&'a str, Unread<'a>> {
+        match self.source_data(krate, path, path) {
+            Found::Known(bytes) => match core::str::from_utf8(bytes) {
+                Ok(text) => Found::Known(text),
+                Err(e) => Found::Unknown(Unread { path: leak_str(path.to_owned()), why: leak(e.to_string()) }),
+            },
+            Found::Absent => Found::Absent,
+            Found::Unknown(e) => Found::Unknown(e),
+        }
+    }
+
+    fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&'a [u8]> {
+        self.source_data(krate, from, path).known().unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+    }
+
+    fn source_data(&self, krate: usize, _from: &str, path: &str) -> Found<&'a [u8], Unread<'a>> {
+        let Some((prefix, place)) = self.places.get(krate) else { return Found::Absent };
+        let Some(rest) = path.strip_prefix(prefix.as_str()) else { return Found::Absent };
+        let unread = |why: String| Found::Unknown(Unread { path: leak_str(path.to_owned()), why: leak(why) });
         match place {
-            Place::Disk(dir) => std::fs::read_to_string(dir.join(rest)).ok().map(leak_str),
+            Place::Disk(dir) => match std::fs::read(dir.join(rest)) {
+                Ok(bytes) => Found::Known(bytes.leak()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Found::Absent,
+                Err(e) => unread(e.to_string()),
+            },
             Place::Pack(view, dir) => {
-                let mut full = blaze_own::String::with_capacity_in(dir.len() + rest.len(), self.alloc);
-                full.push_str(dir);
-                full.push_str(rest);
-                let file = view.read(full.as_str(), self.alloc).ok()??;
-                match file.bytes {
-                    blaze_pack::FileBytes::Borrowed(b) => core::str::from_utf8(b).ok(),
-                    blaze_pack::FileBytes::Owned(v) => core::str::from_utf8(v.leak_static()).ok(),
-                }
+                let full = format!("{dir}{rest}");
+                let file = match view.read(&full, self.alloc) {
+                    Ok(Some(file)) => file,
+                    Ok(None) => return Found::Absent,
+                    Err(e) => return unread(format!("{e:?}")),
+                };
+                let bytes: &'static [u8] = match file.bytes {
+                    blaze_pack::FileBytes::Borrowed(b) => b,
+                    blaze_pack::FileBytes::Owned(v) => v.leak_static(),
+                };
+                Found::Known(bytes)
             }
         }
     }
@@ -306,7 +343,7 @@ fn print_top(title: &str, map: &BTreeMap<String, (usize, String)>, n: usize) {
     }
 }
 
-fn main() -> ExitCode {
+fn main() -> Result<ExitCode, String> {
     let args: Vec<String> = std::env::args().collect();
     let (Some(root), Some(store)) = (args.get(1).map(PathBuf::from), args.get(2).map(PathBuf::from)) else {
         eprintln!("usage: workspace <workspace dir> <blaze-fetch store folder>");
@@ -316,13 +353,14 @@ fn main() -> ExitCode {
 
     // Phase 1: the unit graph.
     let t_graph = Instant::now();
-    let bytes: &'static [u8] = Box::leak(std::fs::read(root.join("Cargo.lock")).unwrap_or_else(|e| panic!("{}: {e}", root.join("Cargo.lock").display())).into_boxed_slice());
-    let lock: &'static Lock<'static> = leak(Lock::read(bytes, alloc).unwrap_or_else(|e| panic!("Cargo.lock: {e}")));
-    let ws = layout(&root, alloc).unwrap_or_else(|e| panic!("workspace layout: {e}"));
+    let lock_path = root.join("Cargo.lock");
+    let bytes = std::fs::read(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let lock = leak(Lock::read(&bytes, alloc).map_err(|e| format!("Cargo.lock: {e}"))?);
+    drop(bytes);
+    let ws = layout(&root, alloc).map_err(|e| format!("workspace layout: {e}"))?;
     let written = ws.resolver.as_ref().map(|(r, _)| r.as_str());
-    let resolver = Resolver::of(written, ws.root_edition).unwrap_or_else(|_| panic!("unknown resolver {written:?}"));
-    let mut roots = blaze_own::Vec::new_in(alloc);
-    let mut member_ids: Vec<LockId> = Vec::new();
+    let resolver = Resolver::of(written, ws.root_edition).map_err(|_| format!("unknown resolver {written:?}"))?;
+    let mut roots = blaze_unit_graph::scratch(alloc);
     let mut members: Vec<Member<'static>> = Vec::new();
     let mut member_dirs: BTreeMap<u32, PathBuf> = BTreeMap::new();
     let mut facts = Vec::new();
@@ -332,31 +370,32 @@ fn main() -> ExitCode {
             continue;
         };
         roots.push(id);
-        member_ids.push(id);
         let dir: &'static str = Box::leak(m.dir.as_str().to_owned().into_boxed_str());
-        members.push(Member::new(id, dir).unwrap_or_else(|e| panic!("{e}")));
+        members.push(Member::new(id, dir).map_err(|e| e.to_string())?);
         member_dirs.insert(id.0, root.join(m.dir.as_str()));
         facts.push((id, Package::from_member(m, alloc)));
     }
-    let ask: &'static Ask<'static> = leak(Ask { roots, features: blaze_own::Vec::new_in(alloc), all_features: false, no_default_features: false, tests: false });
+    let ask: &'static Ask<'static> = leak(Ask { roots, features: blaze_unit_graph::scratch(alloc), all_features: false, no_default_features: false, tests: false });
     let target: &'static TargetDesc<'static> = leak(mac(alloc));
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);
     for (id, p) in facts {
-        res.member(id, p).unwrap_or_else(|e| panic!("{e}"));
+        res.member(id, p).map_err(|e| e.to_string())?;
     }
     let folder = Folder { records: store.join("records") };
-    let mut sources = StoreSources::new(lock, folder, PackView::open_source_put, alloc).unwrap_or_else(|e| panic!("{e}"));
+    let mut sources = StoreSources::new(lock, folder, PackView::open_source_put, alloc).map_err(|e| e.to_string())?;
     let mut passes = 0;
     let graph = loop {
         passes += 1;
-        assert!(passes <= 64, "no graph after 64 passes");
-        match res.pass().unwrap_or_else(|e| panic!("{e}")) {
+        if passes > 64 {
+            return Err("no graph after 64 passes".to_string());
+        }
+        match res.pass().map_err(|e| e.to_string())? {
             Pass::Done(graph) => break graph,
-            Pass::Partial(partial) => panic!("no unit graph: the manifests of {:?} are missing", partial.missing()),
+            Pass::Partial(partial) => return Err(format!("no unit graph: the manifests of {:?} are missing", partial.missing())),
             Pass::Need(needs) => {
                 for id in needs.iter() {
-                    let facts = sources.package(*id).unwrap_or_else(|e| panic!("{e}"));
-                    res.package(*id, Some(facts)).unwrap_or_else(|e| panic!("{e}"));
+                    let facts = sources.package(*id).map_err(|e| e.to_string())?;
+                    res.package(*id, Some(facts)).map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -364,17 +403,17 @@ fn main() -> ExitCode {
     let graph = leak(graph);
     let graph_ms = t_graph.elapsed().as_secs_f64() * 1e3;
     println!("workspace     {}", root.display());
-    println!("unit graph    {} units, {} members, {passes} passes", graph.units.len(), member_ids.len());
+    println!("unit graph    {} units, {} members, {passes} passes", graph.units.len(), members.len());
 
     // Phase 2: the toolchain and the crate list.
     let t_tc = Instant::now();
-    let home = std::env::var("HOME").unwrap_or_else(|_| panic!("HOME is not set"));
+    let home = std::env::var("HOME").map_err(|e| format!("HOME: {e}"))?;
     let mut shelf = DirShelf { place: format!("{home}/{}", blaze_paths::home::TOOLCHAIN) };
     let id = blaze_toolchain::PINNED;
     let manifest: &'static [u8] = Box::leak(
-        blaze_toolchain::shelf::open_manifest(&mut shelf, id).unwrap_or_else(|e| panic!("the toolchain at {}: {e}", shelf.place)).into_boxed_slice(),
+        blaze_toolchain::shelf::open_manifest(&mut shelf, id).map_err(|e| format!("the toolchain at {}: {e}", shelf.place))?.into_boxed_slice(),
     );
-    let view = ToolchainView::open(manifest, id).unwrap_or_else(|e| panic!("the toolchain manifest: {e}"));
+    let view = ToolchainView::open(manifest, id).map_err(|e| format!("the toolchain manifest: {e}"))?;
     let crates = leak(unit_crates(graph, lock, &members, view, TRIPLE, alloc).unwrap_or_else(|e| {
         eprintln!("the workspace's crates: {e}");
         std::process::exit(2);
@@ -384,20 +423,24 @@ fn main() -> ExitCode {
     for c in crates.crates.iter() {
         let place = match c.origin {
             Origin::Toolchain { krate, .. } => {
-                let view = *packs.entry(krate).or_insert_with(|| {
-                    let row = view.krate(krate);
-                    let bytes: &'static [u8] =
-                        Box::leak(blaze_toolchain::shelf::open_pack(&mut shelf, id, &row).unwrap_or_else(|e| panic!("{e}")).into_boxed_slice());
-                    PackView::open_verified(bytes).unwrap_or_else(|_| panic!("the toolchain's pack of `{}` is no pack", row.name))
-                });
-                Place::Pack(view, String::new())
+                let pack = match packs.entry(krate) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let row = view.krate(krate);
+                        let bytes = blaze_toolchain::shelf::open_pack(&mut shelf, id, &row).map_err(|e| e.to_string())?;
+                        let pack = PackView::open_verified(Box::leak(bytes.into_boxed_slice()))
+                            .map_err(|e| format!("toolchain pack of `{}`: {e:?}", row.name))?;
+                        *entry.insert(pack)
+                    }
+                };
+                Place::Pack(pack, String::new())
             }
             Origin::Unit(u) => {
                 let package = graph.units[u.index()].package;
                 match member_dirs.get(&package.0) {
                     Some(dir) => Place::Disk(dir.clone()),
                     None => {
-                        let (view, dir) = sources.files(package).unwrap_or_else(|e| panic!("{e}"));
+                        let (view, dir) = sources.files(package).map_err(|e| e.to_string())?;
                         let dir = if dir.is_empty() { String::new() } else { format!("{}/", dir.as_str()) };
                         Place::Pack(view, dir)
                     }
@@ -413,7 +456,7 @@ fn main() -> ExitCode {
         Ok(inputs) => inputs,
         Err(refused) => {
             eprintln!("the workspace's crates: {}", refused.why);
-            return ExitCode::from(2);
+            return Ok(ExitCode::from(2));
         }
     };
     let tc_ms = t_tc.elapsed().as_secs_f64() * 1e3;
@@ -427,9 +470,7 @@ fn main() -> ExitCode {
     );
 
     // Phase 3: the names.
-    let Ok(frame) = blaze_mem::Frame::new(blaze_mem::Tag::Nameres) else {
-        return ExitCode::from(2);
-    };
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).map_err(|e| format!("name resolution frame: {e}"))?;
     let erased = blaze_own::Erased::new(&frame);
     let t_res = Instant::now();
     let names = resolve_crates(&inputs, crates.sysroot, &texts, &Serial, erased.bump()).unwrap_or_else(|e| {
@@ -440,7 +481,7 @@ fn main() -> ExitCode {
     println!("time          graph {graph_ms:.0} ms, toolchain {tc_ms:.0} ms, resolve {res_ms:.0} ms (1 thread)");
 
     // What it came to, from each finished module's scope errors.
-    let (mut modules, mut items, mut imports_bad, mut macros_bad, mut notes, mut externs_bad) = (0, 0, 0, 0, 0, 0);
+    let (mut modules, mut items, mut imports_bad, mut macros_bad, mut notes, mut externs_bad) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut ws_imports_bad = 0;
     let mut ws_macros_bad = 0;
     let mut causes: BTreeMap<String, (usize, String)> = BTreeMap::new();
@@ -517,7 +558,13 @@ fn main() -> ExitCode {
                         externs_bad += 1;
                         add(causes, format!("extern crate `{name}` not found"), || format!("{}: {mpath}", c.name));
                     }
-                    _ => {}
+                    ScopeError::RestrictedNotAncestor { .. }
+                    | ScopeError::Duplicate { .. }
+                    | ScopeError::WiderReexport { .. }
+                    | ScopeError::Ambiguous { .. }
+                    | ScopeError::Inconsistent { .. }
+                    | ScopeError::RecursionLimit { .. }
+                    | ScopeError::Refused { .. } => {}
                 }
             }
         }
@@ -535,6 +582,10 @@ fn main() -> ExitCode {
     print_top("\nthe ten most common causes, outside proc-macro crates", &causes, 10);
     print_top("\nwhere the unresolved paths point (by first segment), outside proc-macro crates", &into, 20);
     print_top("\nin proc-macro crates, the five most common causes", &pm_causes, 5);
-    println!("\nmemory        lifetime peak phys_footprint {:.1} MiB", max_footprint() as f64 / (1 << 20) as f64);
-    ExitCode::SUCCESS
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let bytes = max_footprint().map_err(|e| format!("peak memory: {e}"))?;
+        println!("\nmemory        lifetime peak footprint {:.1} MiB", bytes as f64 / (1 << 20) as f64);
+    }
+    Ok(ExitCode::SUCCESS)
 }

@@ -6,10 +6,13 @@
 //!
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
+#![forbid(unsafe_code)]
+
+use crate::{u32_from_u8, u64_from_u32, u64_from_usize};
 use crate::layout::{
     BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdgeKind,
     LayoutGraph, LayoutInferError, LayoutNode, LayoutSolution, SpaceKind, Swizzle, TvLayout,
-    infer_tile_layouts,
+    const_get, infer_tile_layouts,
 };
 
 /// Hardware vendor family for a compute target.
@@ -293,12 +296,11 @@ fn partition_2d_threads(tile_m: u32, tile_n: u32, max_threads: u32) -> (u32, u32
     let mut best_prod = 1u32;
 
     let tn_limit = tile_n.min(cap);
-    let mut tn = 1u32;
-    while tn <= tn_limit {
-        if tile_n.is_multiple_of(tn) {
+    for tn in 1..=tn_limit {
+        if tile_n % tn == 0 {
             let tm_cap = tile_m.min(cap / tn);
             let mut tm = tm_cap;
-            while tm > 1 && !tile_m.is_multiple_of(tm) {
+            while tm > 1 && tile_m % tm != 0 {
                 tm -= 1;
             }
             let tm = tm.max(1);
@@ -311,7 +313,6 @@ fn partition_2d_threads(tile_m: u32, tile_n: u32, max_threads: u32) -> (u32, u32
                 best_prod = prod;
             }
         }
-        tn += 1;
     }
     (best_tm, best_tn, tile_m / best_tm, tile_n / best_tn)
 }
@@ -328,8 +329,7 @@ const WARPS_PER_WARPGROUP: u32 = 4;
 /// 3. Hardware support for `async_copy` and warp specialization (`producer_warpgroups > 0`).
 /// 4. Non-zero consumer warpgroups, vector width, and warp alignment of tile/thread geometry.
 /// 5. Total thread count `<= target.max_threads_per_group`.
-/// 6. Multi-stage SRAM footprint `(tile_m * tile_k + tile_k * tile_n) * elem_bytes * pipeline_stages
-///    <= target.shared_mem_bytes`.
+/// 6. Both independently padded tile spans across all stages fit in shared memory.
 /// 7. Bank-conflict-free shared-memory access (both row and column) whenever the target has SRAM
 ///    banks and shared memory is used or a swizzle is configured.
 pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<VerifiedSchedule, ScheduleError> {
@@ -349,9 +349,13 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         return Err(ScheduleError::UnalignedToWarp);
     }
 
-    let warpgroups = (s.producer_warpgroups as u32).saturating_add(s.consumer_warpgroups as u32);
-    let threads_per_warpgroup = target.warp_size.saturating_mul(WARPS_PER_WARPGROUP);
-    let total_threads = warpgroups.saturating_mul(threads_per_warpgroup);
+    let warpgroups = u32_from_u8(s.producer_warpgroups).saturating_add(u32_from_u8(s.consumer_warpgroups));
+    let Some(total_threads) = target.warp_size.checked_mul(warpgroups * WARPS_PER_WARPGROUP) else {
+        return Err(ScheduleError::ExceedsMaxThreads {
+            requested: u32::MAX,
+            max: target.max_threads_per_group,
+        });
+    };
     if total_threads > target.max_threads_per_group {
         return Err(ScheduleError::ExceedsMaxThreads {
             requested: total_threads,
@@ -359,33 +363,39 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         });
     }
 
-    let warp = target.warp_size as u64;
-    let mn = (s.tile_m as u64).saturating_mul(s.tile_n as u64);
-    let mk = (s.tile_m as u64).saturating_mul(s.tile_k as u64);
-    let kn = (s.tile_k as u64).saturating_mul(s.tile_n as u64);
-    if !mn.is_multiple_of(warp)
-        || !mk.is_multiple_of(warp)
-        || !kn.is_multiple_of(warp)
-        || !total_threads.is_multiple_of(target.warp_size)
-    {
+    let warp = u64_from_u32(target.warp_size);
+    let mn = u64_from_u32(s.tile_m).saturating_mul(u64_from_u32(s.tile_n));
+    let mk = u64_from_u32(s.tile_m).saturating_mul(u64_from_u32(s.tile_k));
+    let kn = u64_from_u32(s.tile_k).saturating_mul(u64_from_u32(s.tile_n));
+    if mn % warp != 0 || mk % warp != 0 || kn % warp != 0 {
         return Err(ScheduleError::UnalignedToWarp);
     }
 
-    let stage_elems = mk.saturating_add(kn);
+    let tile_a = CuteLayout::row_major(s.tile_m, s.tile_k).with_swizzle(s.swizzle);
+    let tile_b = CuteLayout::row_major(s.tile_n, s.tile_k).with_swizzle(s.swizzle);
+    // Preserve exact u64 diagnostics for dense tiles larger than the u32 layout domain.
+    let stage_elems = if s.swizzle.is_none() {
+        mk.saturating_add(kn)
+    } else {
+        u64_from_usize(tile_a.span_elems()).saturating_add(u64_from_usize(tile_b.span_elems()))
+    };
     let required = stage_elems
-        .saturating_mul(s.elem_bytes as u64)
-        .saturating_mul(s.pipeline_stages as u64);
-    if required > target.shared_mem_bytes as u64 {
+        .saturating_mul(u64_from_u32(s.elem_bytes))
+        .saturating_mul(u64_from_u32(u32_from_u8(s.pipeline_stages)));
+    // TryFrom is not const. Reject any nonzero upper bytes before decoding the low word.
+    let [a, b, c, d, 0, 0, 0, 0] = required.to_le_bytes() else {
+        return Err(ScheduleError::SharedMemExceeded { required, available: target.shared_mem_bytes });
+    };
+    let shared_bytes_used = u32::from_le_bytes([a, b, c, d]);
+    if shared_bytes_used > target.shared_mem_bytes {
         return Err(ScheduleError::SharedMemExceeded { required, available: target.shared_mem_bytes });
     }
 
-    if target.banks > 0 && (!s.swizzle.is_none() || required > 0) {
+    if target.banks > 0 {
         let bank_cfg = target.bank_config();
-        let tile_a = CuteLayout::row_major(s.tile_m, s.tile_k).with_swizzle(s.swizzle);
         if let Err(conflict) = tile_a.check_bank_conflicts(s.elem_bytes, bank_cfg) {
             return Err(ScheduleError::BankConflict(conflict));
         }
-        let tile_b = CuteLayout::row_major(s.tile_n, s.tile_k).with_swizzle(s.swizzle);
         if let Err(conflict) = tile_b.check_bank_conflicts(s.elem_bytes, bank_cfg) {
             return Err(ScheduleError::BankConflict(conflict));
         }
@@ -394,9 +404,51 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
     Ok(VerifiedSchedule {
         schedule: s,
         target: target.name,
-        shared_bytes_used: required as u32,
+        shared_bytes_used,
         total_threads,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn schedule_reserves_each_swizzled_operand_in_every_stage() -> Result<(), RewriteError> {
+    // Two 32-element tiles each occupy a separate 64-element swizzle block.
+    let schedule = Schedule {
+        tile_m: 16,
+        tile_n: 16,
+        tile_k: 2,
+        elem_bytes: 4,
+        pipeline_stages: 2,
+        async_copy: false,
+        producer_warpgroups: 0,
+        consumer_warpgroups: 1,
+        vector_width: 1,
+        swizzle: Swizzle::xor(6, 0, 6),
+        goal: OptGoal::MinLatency,
+    };
+    let mut target = TargetModel::APPLE_M4;
+    target.shared_mem_bytes = 1024;
+    assert_eq!(verify_schedule(schedule, &target).map(|s| s.shared_bytes_used()), Ok(1024));
+    let nest = LoopNest::matmul_canonical(16, 16, 2)?;
+    let config = LateConfig::from_schedule(Schedule { consumer_warpgroups: 3, ..schedule });
+    assert_eq!(bind_config(&nest, config, &target).map(|k| k.workgroup_size()), Ok([128, 3, 1]));
+    target.shared_mem_bytes -= 1;
+    assert_eq!(
+        verify_schedule(schedule, &target),
+        Err(ScheduleError::SharedMemExceeded { required: 1024, available: 1023 })
+    );
+    let huge = Schedule {
+        tile_m: 65536,
+        tile_n: 65536,
+        tile_k: 65536,
+        swizzle: Swizzle::NONE,
+        ..schedule
+    };
+    assert_eq!(
+        verify_schedule(huge, &target),
+        Err(ScheduleError::SharedMemExceeded { required: 1u64 << 36, available: 1023 })
+    );
+    Ok(())
 }
 
 // ===========================================================================
@@ -462,13 +514,47 @@ pub struct StagedBuf {
 }
 
 impl StagedBuf {
-    /// Total byte footprint across all pipeline stages.
+    /// Total bytes across all stages, or u64::MAX for an invalid span or overflow.
     #[inline]
     pub const fn footprint_bytes(&self) -> u64 {
-        (self.layout.span_elems() as u64)
-            .saturating_mul(self.elem_bytes as u64)
-            .saturating_mul(self.stages as u64)
+        let Some(span) = self.layout.checked_span_elems() else { return u64::MAX };
+        if span == 0 || self.elem_bytes == 0 || self.stages == 0 {
+            return u64::MAX;
+        }
+        u64_from_usize(span)
+            .saturating_mul(u64_from_u32(self.elem_bytes))
+            .saturating_mul(u64_from_u32(u32_from_u8(self.stages)))
     }
+
+    fn end_offset(&self, start: u64) -> u64 {
+        // Every power-of-two alignment compatible with the array stride
+        // divides its lowest set bit. Reserve padding before this buffer.
+        let stride = u64::from(self.elem_bytes);
+        let align = stride & stride.wrapping_neg();
+        if align == 0 {
+            return u64::MAX;
+        }
+        let blocks = start / align + if start % align == 0 { 0 } else { 1 };
+        blocks.saturating_mul(align).saturating_add(self.footprint_bytes())
+    }
+}
+
+#[test]
+fn staged_capacity_includes_alignment_and_preceding_buffers() -> Result<(), RewriteError> {
+    let mut target = TargetModel::CPU_NEON_SME;
+    target.shared_mem_bytes = 7;
+    target.tensor_mem_bytes = 7;
+    let layout = CuteLayout::row_major(1, 1);
+    for space in [SpaceKind::Shared, SpaceKind::TensorMem] {
+        let mut nest = LoopNest::new();
+        nest.stage_mem("byte", space, layout, 1, 1, &target)?;
+        assert_eq!(
+            nest.stage_mem("word", space, layout, 4, 1, &target),
+            Err(RewriteError::SharedMemExceeded { required: 8, available: 7 })
+        );
+        assert_eq!(nest.num_buffers, 1);
+    }
+    Ok(())
 }
 
 /// Dense cursor addressing one loop level inside a [`LoopNest`].
@@ -478,7 +564,7 @@ pub struct LoopCursor(pub u8);
 impl LoopCursor {
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        crate::usize_from_u8(self.0)
     }
 }
 
@@ -486,6 +572,8 @@ impl LoopCursor {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RewriteError {
     InvalidCursor(LoopCursor),
+    StepOverflow,
+    ExtentOverflow,
     TooManyLoops,
     TooManyBuffers,
     ZeroFactor,
@@ -541,13 +629,10 @@ impl LoopNest {
         if axis.extent == 0 || axis.step == 0 || axis.vector_width == 0 {
             return Err(RewriteError::ZeroFactor);
         }
-        let idx = self.num_loops as usize;
-        if idx >= MAX_LOOPS {
-            return Err(RewriteError::TooManyLoops);
-        }
-        self.loops[idx] = Some(axis);
+        let cursor = LoopCursor(self.num_loops);
+        *self.loops.get_mut(cursor.index()).ok_or(RewriteError::TooManyLoops)? = Some(axis);
         self.num_loops += 1;
-        Ok(LoopCursor(idx as u8))
+        Ok(cursor)
     }
 
     /// Constructs the canonical 3-loop GEMM nest `(m, n, k)` where `m` and `n` are parallel
@@ -563,34 +648,38 @@ impl LoopNest {
     /// Reads the [`LoopAxis`] at `cursor`, if in bounds.
     #[inline]
     pub const fn get(&self, cursor: LoopCursor) -> Option<LoopAxis> {
-        let idx = cursor.0 as usize;
-        if idx < self.num_loops as usize && idx < MAX_LOOPS {
-            self.loops[idx]
-        } else {
-            None
+        if cursor.0 >= self.num_loops {
+            return None;
+        }
+        match const_get(&self.loops, cursor.index()) {
+            Some(slot) => *slot,
+            None => None,
         }
     }
 
     /// Finds the first loop matching `name`.
     pub fn cursor_by_name(&self, name: &str) -> Option<LoopCursor> {
-        for i in 0..(self.num_loops as usize) {
-            if let Some(axis) = self.loops[i]
-                && axis.name == name
-            {
-                return Some(LoopCursor(i as u8));
-            }
-        }
-        None
+        let active = self.loops.get(..usize::from(self.num_loops))?;
+        (0..self.num_loops).zip(active)
+            .find(|(_, slot)| slot.is_some_and(|axis| axis.name == name))
+            .map(|(i, _)| LoopCursor(i))
     }
 
-    /// Total staged workgroup-shared SRAM footprint across all [`SpaceKind::Shared`] buffers.
+    /// Total staged workgroup-shared SRAM footprint, or `u64::MAX` for overflow or an
+    /// invalid public buffer count.
     pub fn total_shared_bytes(&self) -> u64 {
+        self.staged_bytes(SpaceKind::Shared)
+    }
+
+    fn staged_bytes(&self, space: SpaceKind) -> u64 {
         let mut total = 0u64;
-        for i in 0..(self.num_buffers as usize) {
-            if let Some(buf) = self.buffers[i]
-                && buf.space == SpaceKind::Shared
-            {
-                total = total.saturating_add(buf.footprint_bytes());
+        let Some(active) = self.buffers.get(..usize::from(self.num_buffers)) else {
+            return u64::MAX;
+        };
+        for slot in active {
+            let Some(buf) = slot else { return u64::MAX };
+            if buf.space == space {
+                total = buf.end_offset(total);
             }
         }
         total
@@ -608,28 +697,23 @@ impl LoopNest {
         if factor == 0 {
             return Err(RewriteError::ZeroFactor);
         }
-        let idx = cursor.0 as usize;
-        let len = self.num_loops as usize;
+        let len = usize::from(self.num_loops);
         let Some(axis) = self.get(cursor) else {
             return Err(RewriteError::InvalidCursor(cursor));
         };
-        if !axis.extent.is_multiple_of(factor) {
+        if axis.extent % factor != 0 {
             return Err(RewriteError::NonDivisibleSplit { extent: axis.extent, factor });
         }
-        if len >= MAX_LOOPS {
-            return Err(RewriteError::TooManyLoops);
-        }
-
-        // Shift inner loops right by 1 to insert `(outer, inner)` in place.
-        let mut i = len;
-        while i > idx + 1 {
-            self.loops[i] = self.loops[i - 1];
-            i -= 1;
-        }
+        let slots = self.loops.get_mut(cursor.index()..=len).ok_or(RewriteError::TooManyLoops)?;
+        let Some((first, rest)) = slots.split_first_mut() else {
+            return Err(RewriteError::InvalidCursor(cursor));
+        };
+        let next = cursor.0.checked_add(1).ok_or(RewriteError::TooManyLoops)?;
+        let step = axis.step.checked_mul(factor).ok_or(RewriteError::StepOverflow)?;
         let outer = LoopAxis {
             name: outer_name,
             extent: axis.extent / factor,
-            step: axis.step.saturating_mul(factor),
+            step,
             binding: axis.binding,
             vector_width: 1,
             carries_dep: axis.carries_dep,
@@ -642,10 +726,13 @@ impl LoopNest {
             vector_width: axis.vector_width,
             carries_dep: axis.carries_dep,
         };
-        self.loops[idx] = Some(outer);
-        self.loops[idx + 1] = Some(inner);
+        *first = Some(outer);
+        let mut carry = Some(inner);
+        for slot in rest {
+            core::mem::swap(slot, &mut carry);
+        }
         self.num_loops += 1;
-        Ok((LoopCursor(idx as u8), LoopCursor((idx + 1) as u8)))
+        Ok((cursor, LoopCursor(next)))
     }
 
     /// Swaps two loop levels `a` and `b`.
@@ -653,27 +740,22 @@ impl LoopNest {
     /// Refuses loudly with [`RewriteError::LoopCarriedDependency`] if either loop (or any loop
     /// between them) carries a loop-carried dependency.
     pub fn reorder(&mut self, a: LoopCursor, b: LoopCursor) -> Result<(), RewriteError> {
-        let Some(la) = self.get(a) else {
+        if self.get(a).is_none() {
             return Err(RewriteError::InvalidCursor(a));
-        };
-        let Some(lb) = self.get(b) else {
+        }
+        if self.get(b).is_none() {
             return Err(RewriteError::InvalidCursor(b));
-        };
+        }
         if a == b {
             return Ok(());
         }
         let (lo, hi) = if a.0 < b.0 { (a, b) } else { (b, a) };
-        if la.carries_dep || lb.carries_dep {
+        let span = self.loops.get_mut(lo.index()..=hi.index()).ok_or(RewriteError::InvalidCursor(hi))?;
+        if span.iter().flatten().any(|mid| mid.carries_dep) {
             return Err(RewriteError::LoopCarriedDependency { outer: lo, inner: hi });
         }
-        for i in (lo.0 as usize)..=(hi.0 as usize) {
-            if let Some(mid) = self.loops[i]
-                && mid.carries_dep
-            {
-                return Err(RewriteError::LoopCarriedDependency { outer: lo, inner: hi });
-            }
-        }
-        self.loops.swap(a.0 as usize, b.0 as usize);
+        let [first, .., last] = span else { return Err(RewriteError::InvalidCursor(hi)) };
+        core::mem::swap(first, last);
         Ok(())
     }
 
@@ -700,19 +782,22 @@ impl LoopNest {
 
         let fused = LoopAxis {
             name: fused_name,
-            extent: a.extent.saturating_mul(b.extent),
+            extent: a.extent.checked_mul(b.extent).ok_or(RewriteError::ExtentOverflow)?,
             step: b.step,
             binding: a.binding,
             vector_width: b.vector_width,
             carries_dep: a.carries_dep || b.carries_dep,
         };
-        let idx = first.0 as usize;
-        let len = self.num_loops as usize;
-        self.loops[idx] = Some(fused);
-        for i in (idx + 1)..(len - 1) {
-            self.loops[i] = self.loops[i + 1];
+        let slots = self.loops.get_mut(first.index()..usize::from(self.num_loops))
+            .ok_or(RewriteError::TooManyLoops)?;
+        let Some((head, rest)) = slots.split_first_mut() else {
+            return Err(RewriteError::InvalidCursor(first));
+        };
+        *head = Some(fused);
+        let mut carry = None;
+        for slot in rest.iter_mut().rev() {
+            core::mem::swap(slot, &mut carry);
         }
-        self.loops[len - 1] = None;
         self.num_loops -= 1;
         Ok(first)
     }
@@ -732,8 +817,8 @@ impl LoopNest {
         if elem_bytes == 0 || stages == 0 || layout.size() == 0 {
             return Err(RewriteError::ZeroFactor);
         }
-        let idx = self.num_buffers as usize;
-        if idx >= MAX_BUFFERS {
+        let idx = self.num_buffers;
+        if usize::from(idx) >= MAX_BUFFERS {
             return Err(RewriteError::TooManyBuffers);
         }
 
@@ -745,7 +830,7 @@ impl LoopNest {
                         .check_bank_conflicts(elem_bytes, target.bank_config())
                         .map_err(RewriteError::BankConflict)?;
                 }
-                let required = self.total_shared_bytes().saturating_add(buf.footprint_bytes());
+                let required = buf.end_offset(self.total_shared_bytes());
                 if required > u64::from(target.shared_mem_bytes) {
                     return Err(RewriteError::SharedMemExceeded {
                         required,
@@ -754,7 +839,7 @@ impl LoopNest {
                 }
             }
             SpaceKind::TensorMem => {
-                let required = buf.footprint_bytes();
+                let required = buf.end_offset(self.staged_bytes(SpaceKind::TensorMem));
                 if required > u64::from(target.tensor_mem_bytes) {
                     return Err(RewriteError::SharedMemExceeded {
                         required,
@@ -765,9 +850,9 @@ impl LoopNest {
             SpaceKind::Global | SpaceKind::Reg => {}
         }
 
-        self.buffers[idx] = Some(buf);
+        *self.buffers.get_mut(usize::from(idx)).ok_or(RewriteError::TooManyBuffers)? = Some(buf);
         self.num_buffers += 1;
-        Ok(idx as u8)
+        Ok(idx)
     }
 
     /// Vectorizes the loop at `cursor` to SIMD/vector width `width` (must be power of two dividing
@@ -776,17 +861,14 @@ impl LoopNest {
         let Some(mut axis) = self.get(cursor) else {
             return Err(RewriteError::InvalidCursor(cursor));
         };
-        if width == 0
-            || !width.is_power_of_two()
-            || !axis.extent.is_multiple_of(u32::from(width))
-        {
+        if width == 0 || !width.is_power_of_two() || axis.extent % u32::from(width) != 0 {
             return Err(RewriteError::InvalidVectorWidth { width, extent: axis.extent });
         }
         if width > 1 && axis.carries_dep {
             return Err(RewriteError::LoopCarriedDependency { outer: cursor, inner: cursor });
         }
         axis.vector_width = width;
-        self.loops[cursor.0 as usize] = Some(axis);
+        *self.loops.get_mut(cursor.index()).ok_or(RewriteError::InvalidCursor(cursor))? = Some(axis);
         Ok(())
     }
 
@@ -802,17 +884,15 @@ impl LoopNest {
             if axis.carries_dep {
                 return Err(RewriteError::LoopCarriedDependency { outer: cursor, inner: cursor });
             }
-            for i in 0..(self.num_loops as usize) {
-                if i != cursor.0 as usize
-                    && let Some(other) = self.loops[i]
-                    && other.binding == binding
-                {
+            let active = self.loops.get(..usize::from(self.num_loops)).ok_or(RewriteError::TooManyLoops)?;
+            for (i, slot) in active.iter().enumerate() {
+                if i != cursor.index() && slot.is_some_and(|other| other.binding == binding) {
                     return Err(RewriteError::DuplicateAxisBinding(binding));
                 }
             }
         }
         axis.binding = binding;
-        self.loops[cursor.0 as usize] = Some(axis);
+        *self.loops.get_mut(cursor.index()).ok_or(RewriteError::InvalidCursor(cursor))? = Some(axis);
         Ok(())
     }
 }
@@ -849,9 +929,9 @@ fn synthesize_ab_swizzle(
     }
 
     let elems_per_word = (cfg.word_bytes / elem_bytes.max(1)).max(1);
-    let default_base = elems_per_word.trailing_zeros().min(3) as u8;
+    let Ok(default_base) = u8::try_from(elems_per_word.trailing_zeros().min(3)) else { return None };
     let bases = [default_base, 0u8, 1u8, 2u8, 3u8];
-    let max_bits = cfg.banks.trailing_zeros().min(6) as u8;
+    let Ok(max_bits) = u8::try_from(cfg.banks.trailing_zeros().min(6)) else { return None };
 
     for &base in &bases {
         let mut bits = max_bits;
@@ -944,12 +1024,9 @@ impl LateConfig {
                     Swizzle::NONE
                 }
             });
-        let producer_warpgroups = if synth.producer_warps == 0 {
-            0
-        } else {
-            synth.producer_warps.div_ceil(4)
-        };
-        let consumer_warpgroups = synth.consumer_warps.div_ceil(4).max(1);
+        let warpgroups = |warps: u8| warps / 4 + u8::from(warps % 4 != 0);
+        let producer_warpgroups = warpgroups(synth.producer_warps);
+        let consumer_warpgroups = warpgroups(synth.consumer_warps).max(1);
         Self {
             tile_m: synth.tile_m,
             tile_n: synth.tile_n,
@@ -1012,8 +1089,8 @@ impl ConfigSpace {
                     for stages in 1u8..=max_stages {
                         let async_copy = target.has_async_copy && stages >= 2;
                         let producer_wg = if target.has_warp_specialization && async_copy { 1 } else { 0 };
-                        let vec_w = if (tk * elem_bytes).is_multiple_of(16) {
-                            (16 / elem_bytes).clamp(1, 8) as u8
+                        let vec_w = if (u64::from(tk) * u64::from(elem_bytes)) % 16 == 0 {
+                            u8::try_from(16 / elem_bytes).unwrap_or(u8::MAX).clamp(1, 8)
                         } else {
                             1
                         };
@@ -1031,10 +1108,10 @@ impl ConfigSpace {
                             goal,
                         };
                         if verify_schedule(cfg.to_schedule(), target).is_ok() {
-                            if (space.len as usize) >= MAX_CONFIG_CANDIDATES {
+                            let Some(slot) = space.configs.get_mut(usize::from(space.len)) else {
                                 return space;
-                            }
-                            space.configs[space.len as usize] = Some(cfg);
+                            };
+                            *slot = Some(cfg);
                             space.len += 1;
                         }
                     }
@@ -1046,7 +1123,7 @@ impl ConfigSpace {
 
     #[inline]
     pub const fn len(&self) -> usize {
-        self.len as usize
+        crate::usize_from_u8(self.len)
     }
 
     #[inline]
@@ -1056,10 +1133,12 @@ impl ConfigSpace {
 
     #[inline]
     pub const fn get(&self, idx: usize) -> Option<LateConfig> {
-        if idx < self.len as usize && idx < MAX_CONFIG_CANDIDATES {
-            self.configs[idx]
-        } else {
-            None
+        if idx >= self.len() {
+            return None;
+        }
+        match const_get(&self.configs, idx) {
+            Some(slot) => *slot,
+            None => None,
         }
     }
 
@@ -1067,10 +1146,7 @@ impl ConfigSpace {
     pub fn best(&self) -> Option<LateConfig> {
         let mut best_cfg: Option<LateConfig> = None;
         let mut best_score = 0u64;
-        for i in 0..self.len() {
-            let Some(cfg) = self.configs[i] else {
-                continue;
-            };
+        for &cfg in self.configs.get(..self.len())?.iter().flatten() {
             let area = u64::from(cfg.tile_m).saturating_mul(u64::from(cfg.tile_n));
             let sram_elems = u64::from(cfg.tile_m)
                 .saturating_mul(u64::from(cfg.tile_k))
@@ -1156,11 +1232,16 @@ impl BoundKernel {
     #[inline]
     pub const fn workgroup_size(&self) -> [u32; 3] {
         let total = self.verified.total_threads();
-        if total > 256 && total.is_multiple_of(256) {
-            [256, total / 256, 1]
-        } else {
-            [total, 1, 1]
+        if total <= 256 {
+            return [total, 1, 1];
         }
+        // Use the largest power-of-two divisor that fits X, including
+        // schedules with odd numbers of 128-thread warpgroups.
+        let mut x = 256;
+        while total % x != 0 {
+            x /= 2;
+        }
+        [x, total / x, 1]
     }
 }
 
@@ -1174,30 +1255,40 @@ pub fn bind_config(
     if nest.num_loops == 0 {
         return Err(ScheduleError::ZeroTileDim);
     }
+    for (required, actual) in [
+        (usize::from(nest.num_loops), nest.loops.len()),
+        (usize::from(nest.num_buffers), nest.buffers.len()),
+    ] {
+        if required > actual {
+            return Err(ScheduleError::BufferTooSmall { required, actual });
+        }
+    }
     let verified = verify_schedule(cfg.to_schedule(), target)?;
 
-    let staged_shared = nest.total_shared_bytes();
-    if staged_shared > u64::from(target.shared_mem_bytes) {
-        return Err(ScheduleError::SharedMemExceeded {
-            required: staged_shared,
-            available: target.shared_mem_bytes,
-        });
+    for (space, available) in [
+        (SpaceKind::Shared, target.shared_mem_bytes),
+        (SpaceKind::TensorMem, target.tensor_mem_bytes),
+    ] {
+        let required = nest.staged_bytes(space);
+        if required > u64::from(available) {
+            return Err(ScheduleError::SharedMemExceeded { required, available });
+        }
     }
     if target.banks > 0 {
         let bank_cfg = target.bank_config();
-        for i in 0..(nest.num_buffers as usize) {
-            if let Some(buf) = nest.buffers[i]
-                && buf.space == SpaceKind::Shared
-                && let Err(conflict) = buf.layout.check_bank_conflicts(buf.elem_bytes, bank_cfg)
-            {
-                return Err(ScheduleError::BankConflict(conflict));
+        for buf in nest.buffers.iter().take(usize::from(nest.num_buffers)).flatten() {
+            if buf.space == SpaceKind::Shared {
+                buf.layout.check_bank_conflicts(buf.elem_bytes, bank_cfg)
+                    .map_err(ScheduleError::BankConflict)?;
             }
         }
     }
 
     let tile_a = verified.tile_a_layout();
     let tile_b = verified.tile_b_layout();
-    let tv = verified.tv_layout().map_err(|_| ScheduleError::UnalignedToWarp)?;
+    let Ok(tv) = verified.tv_layout() else {
+        return Err(ScheduleError::UnalignedToWarp);
+    };
 
     Ok(BoundKernel {
         nest: *nest,

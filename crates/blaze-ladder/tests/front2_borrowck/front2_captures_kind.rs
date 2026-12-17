@@ -74,23 +74,23 @@ struct Said {
 
 fn verdicts(wanted: &[&str], borrows: bool) -> Vec<Said> {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/kinds/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
         name: "kinds", dir: "/kinds/", root, files: &files,
-        edition: edition::PackageEdition::of_manifest("2021").expect("Rust 2021"), panic: blaze_build::Panic::Unwind,
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2021"), "Rust 2021"), panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
     let mut out = Vec::new();
     for &name in wanted {
-        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect(name);
+        let key = crate::must_some(names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)), name);
         let said = if borrows {
             let (v, b) = world.check_borrows(BodyRef::Free(key), alloc);
             Said {
@@ -120,7 +120,7 @@ fn verdicts(wanted: &[&str], borrows: bool) -> Vec<Said> {
 }
 
 fn of<'r>(rows: &'r [Said], name: &str) -> &'r Said {
-    rows.iter().find(|s| s.name == name).expect("checked above")
+    crate::must_some(rows.iter().find(|s| s.name == name), "checked above")
 }
 
 #[test]

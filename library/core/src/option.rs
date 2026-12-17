@@ -2250,7 +2250,8 @@ impl<T> Option<&mut T> {
     }
 }
 
-impl<T, E> Option<Result<T, E>> {
+// blaze: transpose transfers both payloads to the caller (library/UPSTREAM).
+impl<#[blaze::linear] T, #[blaze::linear] E> Option<Result<T, E>> {
     /// Transposes an `Option` of a [`Result`] into a [`Result`] of an `Option`.
     ///
     /// <code>[Some]\([Ok]\(\_))</code> is mapped to <code>[Ok]\([Some]\(\_))</code>,

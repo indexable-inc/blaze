@@ -4,17 +4,15 @@
 
 mod block;
 
-use parser::unescape::{
-    EscapeError, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char, unescape_str,
-};
+use parser::unescape::{EscapeError, Mode, check_for_errors};
 use syntax_tree::Direction;
 
 use crate::{
     SyntaxError,
-    SyntaxKind::{BLOCK_EXPR, CONST, FN, INT_NUMBER, TYPE_ALIAS},
-    T, TextRange, TextSize, WalkEvent, match_ast,
+    SyntaxKind::{self, BLOCK_EXPR, CONST, FN, INT_NUMBER, TYPE_ALIAS},
+    TextRange, TextSize, WalkEvent,
     view::{
-        self as ast, AstNode, HasAttrs as _, HasVisibility as _, IsString as _, Node,
+        self as ast, AstNode, HasAttrs as _, HasVisibility as _, IsString as _, LiteralKind, Node,
         RangeItem as _, Token,
     },
 };
@@ -22,11 +20,12 @@ use crate::{
 pub(crate) fn validate(root: Node<'_>, errors: &mut Vec<SyntaxError>) {
     let _p = blaze_trace::info_span!(target: "blaze", "parser::validate").entered();
     // FIXME:
-    // * Add unescape validation of raw string literals and raw byte string literals
     // * Add validation of doc comments are being attached to nodes
 
+    let mut chains = Vec::new();
+    let mut prefixes = Vec::new();
     for node in root.descendants() {
-        validate_node(node, errors);
+        validate_node(node, errors, &mut chains, &mut prefixes);
     }
 }
 
@@ -41,57 +40,65 @@ pub(crate) fn validate_outline(
 ) {
     let _p = blaze_trace::info_span!(target: "blaze", "parser::validate_outline").entered();
     let mut lazies = lazies.iter().peekable();
+    let mut chains = Vec::new();
+    let mut prefixes = Vec::new();
     let mut preorder = root.preorder();
     while let Some(event) = preorder.next() {
         let WalkEvent::Enter(node) = event else { continue };
-        if let Some(&&(range, at)) = lazies.peek()
-            && node.kind() == BLOCK_EXPR
-            && node.text_range() == range
-        {
-            lazies.next();
-            preorder.skip_subtree();
-            if body(at, errors) {
-                validate(node, errors);
+        if let Some(&&(range, at)) = lazies.peek() {
+            if node.kind() == BLOCK_EXPR && node.text_range() == range {
+                lazies.next();
+                preorder.skip_subtree();
+                if body(at, errors) {
+                    validate(node, errors);
+                }
+                continue;
             }
-            continue;
         }
-        validate_node(node, errors);
+        validate_node(node, errors, &mut chains, &mut prefixes);
     }
 }
 
-/// Runs on every node of a validated tree: one `match` on the kind, so a node no check is for
-/// (most nodes) costs one jump, and the node is cast only for its check. Each type is a single
-/// kind.
-fn validate_node(node: Node<'_>, errors: &mut Vec<SyntaxError>) {
-    use crate::SyntaxKind as K;
-    macro_rules! dispatch {
-        ($($kind:ident => $ty:ident($it:ident) => $res:expr,)*) => {
-            match node.kind() {
-                $(K::$kind => {
-                    debug_assert_eq!(<ast::$ty<'_> as AstNode<'_>>::kind(), K::$kind);
-                    let $it = ast::$ty::cast(node).expect("the kind casts");
-                    $res;
-                })*
-                _ => {}
-            }
-        };
-    }
-    dispatch! {
-        LITERAL => Literal(it) => validate_literal(it, errors),
-        CONST => Const(it) => validate_const(it, errors),
-        BLOCK_EXPR => BlockExpr(it) => block::validate_block_expr(it, errors),
-        FIELD_EXPR => FieldExpr(it) => validate_numeric_name(it.name_ref(), errors),
-        RECORD_EXPR_FIELD => RecordExprField(it) => validate_numeric_name(it.name_ref(), errors),
-        VISIBILITY => Visibility(it) => validate_visibility(it, errors),
-        RANGE_EXPR => RangeExpr(it) => validate_range_expr(it, errors),
-        PATH_SEGMENT => PathSegment(it) => validate_path_keywords(it, errors),
-        REF_TYPE => RefType(it) => validate_trait_object_ref_ty(it, errors),
-        PTR_TYPE => PtrType(it) => validate_trait_object_ptr_ty(it, errors),
-        FN_PTR_TYPE => FnPtrType(it) => validate_trait_object_fn_ptr_ret_ty(it, errors),
-        MACRO_RULES => MacroRules(it) => validate_macro_rules(it, errors),
-        LET_EXPR => LetExpr(it) => validate_let_expr(it, errors),
-        DYN_TRAIT_TYPE => DynTraitType(it) => errors.extend(validate_trait_object_ty(it)),
-        IMPL_TRAIT_TYPE => ImplTraitType(it) => errors.extend(validate_impl_object_ty(it)),
+/// Dispatch only the kinds with a check. Each checked type is a single kind.
+fn validate_node<'t>(
+    node: Node<'t>,
+    errors: &mut Vec<SyntaxError>,
+    chains: &mut Vec<(Node<'t>, bool)>,
+    prefixes: &mut Vec<(Node<'t>, bool)>,
+) {
+    // Read the flat tree once per descendant, including kinds stored in its side table.
+    let kind = node.kind();
+    if ast::Literal::can_cast(kind) {
+        validate_literal(ast::Literal { syntax: node }, errors);
+    } else if ast::Const::can_cast(kind) {
+        validate_const(ast::Const { syntax: node }, errors);
+    } else if ast::BlockExpr::can_cast(kind) {
+        block::validate_block_expr(ast::BlockExpr { syntax: node }, errors);
+    } else if ast::FieldExpr::can_cast(kind) {
+        validate_numeric_name(ast::FieldExpr { syntax: node }.name_ref(), errors);
+    } else if ast::RecordExprField::can_cast(kind) {
+        validate_numeric_name(ast::RecordExprField { syntax: node }.name_ref(), errors);
+    } else if ast::Visibility::can_cast(kind) {
+        validate_visibility(ast::Visibility { syntax: node }, errors);
+    } else if ast::RangeExpr::can_cast(kind) {
+        validate_range_expr(ast::RangeExpr { syntax: node }, errors);
+    } else if ast::PathSegment::can_cast(kind) {
+        validate_path_keywords(ast::PathSegment { syntax: node }, errors, prefixes);
+    } else if ast::RefType::can_cast(kind) {
+        validate_object_bounds(ast::RefType { syntax: node }.ty(), errors);
+    } else if ast::PtrType::can_cast(kind) {
+        validate_object_bounds(ast::PtrType { syntax: node }.ty(), errors);
+    } else if ast::FnPtrType::can_cast(kind) {
+        let ret = ast::FnPtrType { syntax: node }.ret_type();
+        validate_object_bounds(ret.and_then(|ret| ret.ty()), errors);
+    } else if ast::MacroRules::can_cast(kind) {
+        validate_macro_rules(ast::MacroRules { syntax: node }, errors);
+    } else if ast::LetExpr::can_cast(kind) {
+        validate_let_expr(ast::LetExpr { syntax: node }, errors, chains);
+    } else if ast::DynTraitType::can_cast(kind) {
+        errors.extend(validate_trait_object_ty(ast::DynTraitType { syntax: node }));
+    } else if ast::ImplTraitType::can_cast(kind) {
+        errors.extend(validate_impl_object_ty(ast::ImplTraitType { syntax: node }));
     }
 }
 
@@ -169,111 +176,97 @@ fn rustc_unescape_error_to_string(err: &EscapeError) -> (&'static str, bool) {
 }
 
 fn validate_literal(literal: ast::Literal<'_>, acc: &mut Vec<SyntaxError>) {
-    // FIXME: move this function to outer scope (https://github.com/rust-lang/rust-analyzer/pull/2834#discussion_r366196658)
-    fn unquote(text: &str, prefix_len: usize, end_delimiter: char) -> Option<&str> {
-        text.rfind(end_delimiter).and_then(|end| text.get(prefix_len..end))
-    }
-
-    let token = literal.token();
-    let text = token.text();
-
-    // FIXME: lift this lambda refactor to `fn` (https://github.com/rust-lang/rust-analyzer/pull/2834#discussion_r366199205)
-    let mut push_err = |prefix_len, off, err: EscapeError| {
-        let off = token.text_range().start() + TextSize::try_from(off + prefix_len).unwrap();
-        let (message, is_err) = rustc_unescape_error_to_string(&err);
-        // FIXME: Emit lexer warnings
-        if is_err {
-            acc.push(SyntaxError::new_at_offset(message, off));
+    // Public tree builders may supply nodes without the parser's shape guarantees.
+    let (token, kind) = match literal.literal_details() {
+        Ok(details) => details,
+        Err(error) => {
+            acc.push(error);
+            return;
         }
     };
+    let mode = match kind {
+        LiteralKind::String(s) if s.is_raw() => Mode::RawStr,
+        LiteralKind::ByteString(s) if s.is_raw() => Mode::RawByteStr,
+        LiteralKind::CString(s) if s.is_raw() => Mode::RawCStr,
+        LiteralKind::String(_) => Mode::Str,
+        LiteralKind::ByteString(_) => Mode::ByteStr,
+        LiteralKind::CString(_) => Mode::CStr,
+        LiteralKind::Char(_) => Mode::Char,
+        LiteralKind::Byte(_) => Mode::Byte,
+        LiteralKind::FString(_)
+        | LiteralKind::RegexString(_)
+        | LiteralKind::IntNumber(_)
+        | LiteralKind::FloatNumber(_)
+        | LiteralKind::Bool(_) => return,
+    };
 
-    match literal.kind() {
-        ast::LiteralKind::String(s) => {
-            if !s.is_raw()
-                && let Some(without_quotes) = unquote(text, 1, '"')
-            {
-                unescape_str(without_quotes, |range, char| {
-                    if let Err(err) = char {
-                        push_err(1, range.start, err);
-                    }
-                });
-            }
+    // Use the value decoder's delimiters. An escaped quote or a partial raw
+    // terminator is still content, and the lexer already reports the missing end.
+    let text = token.text();
+    let (start, contents) = if mode.in_double_quotes() {
+        let Some(offsets) = crate::ast::QuoteOffsets::new(text) else { return };
+        let Some(contents) = offsets.contents.checked_slice(text) else { return };
+        (usize::from(offsets.contents.start()), contents)
+    } else {
+        let prefix = if mode == Mode::Byte { "b'" } else { "'" };
+        let Ok(contents) = crate::ast::token_ext::character_contents(text, prefix) else { return };
+        (prefix.len(), contents)
+    };
+    check_for_errors(contents, mode, |range, err| {
+        let (message, is_err) = rustc_unescape_error_to_string(&err);
+        if is_err {
+            let span = token.text_range();
+            let off = start.checked_add(range.start).and_then(|n| {
+                let Ok(relative) = TextSize::try_from(n) else { return None };
+                span.start().checked_add(relative)
+            });
+            // Keep the diagnostic on the whole literal if its precise location is invalid.
+            let location = off.filter(|&at| at <= span.end()).map_or(span, TextRange::empty);
+            acc.push(SyntaxError::new(message, location));
         }
-        ast::LiteralKind::ByteString(s) => {
-            if !s.is_raw()
-                && let Some(without_quotes) = unquote(text, 2, '"')
-            {
-                unescape_byte_str(without_quotes, |range, char| {
-                    if let Err(err) = char {
-                        push_err(1, range.start, err);
-                    }
-                });
-            }
-        }
-        ast::LiteralKind::CString(s) => {
-            if !s.is_raw()
-                && let Some(without_quotes) = unquote(text, 2, '"')
-            {
-                unescape_c_str(without_quotes, |range, char| {
-                    if let Err(err) = char {
-                        push_err(1, range.start, err);
-                    }
-                });
-            }
-        }
-        ast::LiteralKind::Char(_) => {
-            if let Some(without_quotes) = unquote(text, 1, '\'')
-                && let Err(err) = unescape_char(without_quotes)
-            {
-                push_err(1, 0, err);
-            }
-        }
-        ast::LiteralKind::Byte(_) => {
-            if let Some(without_quotes) = unquote(text, 2, '\'')
-                && let Err(err) = unescape_byte(without_quotes)
-            {
-                push_err(2, 0, err);
-            }
-        }
-        ast::LiteralKind::IntNumber(_)
-        | ast::LiteralKind::FloatNumber(_)
-        | ast::LiteralKind::Bool(_) => {}
-    }
+    });
 }
 
 pub(crate) fn validate_block_structure(root: Node<'_>) {
-    // alloc: a debug-only structure check, switched off in `syntax_node.rs`
+    // alloc: a structure check for the fuzz harness
     let mut stack = Vec::new();
     for node in root.descendants_with_tokens() {
-        match node.kind() {
-            T!['{'] => stack.push(node),
-            T!['}'] => {
-                if let Some(pair) = stack.pop() {
-                    assert_eq!(
-                        node.parent(),
-                        pair.parent(),
-                        "\nunpaired curlies:\n{}\n{:#?}\n",
-                        root.text(),
-                        root,
-                    );
-                    assert!(
-                        node.next_sibling_or_token().is_none()
-                            && pair.prev_sibling_or_token().is_none(),
-                        "\nfloating curlies at {:?}\nfile:\n{}\nerror:\n{}\n",
-                        node,
-                        root.text(),
-                        node,
-                    );
-                }
+        if node.kind() == SyntaxKind::L_CURLY {
+            stack.push(node);
+        } else if node.kind() == SyntaxKind::R_CURLY {
+            if let Some(pair) = stack.pop() {
+                assert_eq!(
+                    node.parent(),
+                    pair.parent(),
+                    "\nunpaired curlies:\n{}\n{:#?}\n",
+                    root.text(),
+                    root,
+                );
+                let valid_prefix = pair.prev_sibling_or_token().is_none_or(|prev| {
+                    if !pair.parent().is_some_and(|p| p.kind() == SyntaxKind::EFFECT_ROW) {
+                        return false;
+                    }
+                    let mut prefix = core::iter::successors(Some(prev), |s| s.prev_sibling_or_token())
+                        .filter(|s| !s.kind().is_trivia());
+                    prefix.next().and_then(|s| s.into_token()).is_some_and(|token| {
+                        matches!(token.kind(), SyntaxKind::SLASH | SyntaxKind::BANG)
+                    }) && prefix.next().is_none()
+                });
+                assert!(
+                    node.next_sibling_or_token().is_none() && valid_prefix,
+                    "\nfloating curlies at {:?}\nfile:\n{}\nerror:\n{}\n",
+                    node,
+                    root.text(),
+                    node,
+                );
             }
-            _ => (),
         }
     }
 }
 
 fn validate_numeric_name(name_ref: Option<ast::NameRef<'_>>, errors: &mut Vec<SyntaxError>) {
-    if let Some(int_token) = int_token(name_ref)
-        && int_token.text().chars().any(|c| !c.is_ascii_digit())
+    if let Some(int_token) =
+        int_token(name_ref).filter(|t| t.text().chars().any(|c| !c.is_ascii_digit()))
     {
         errors.push(SyntaxError::new(
             "Tuple (struct) field access is only allowed through \
@@ -306,9 +299,8 @@ fn validate_visibility(vis: ast::Visibility<'_>, errors: &mut Vec<SyntaxError>) 
         Some(it) => it,
         None => return,
     };
-    match parent.kind() {
-        FN | CONST | TYPE_ALIAS => (),
-        _ => return,
+    if !matches!(parent.kind(), FN | CONST | TYPE_ALIAS) {
+        return;
     }
 
     let impl_def = match parent.parent().and_then(|it| it.parent()).and_then(ast::Impl::cast) {
@@ -332,8 +324,15 @@ fn validate_range_expr(expr: ast::RangeExpr<'_>, errors: &mut Vec<SyntaxError>) 
     }
 }
 
-fn validate_path_keywords(segment: ast::PathSegment<'_>, errors: &mut Vec<SyntaxError>) {
-    let path = segment.parent_path();
+fn validate_path_keywords<'t>(
+    segment: ast::PathSegment<'t>,
+    errors: &mut Vec<SyntaxError>,
+    prefixes: &mut Vec<(Node<'t>, bool)>,
+) {
+    let Some(path) = segment.syntax().parent().and_then(ast::Path::cast) else {
+        errors.push(SyntaxError::new("Path segment outside a path", segment.syntax().text_range()));
+        return;
+    };
     let is_path_start = segment.coloncolon_token().is_none() && path.qualifier().is_none();
     if let Some(token) = segment.self_token() {
         let is_last_segment = path.parent_path().is_none();
@@ -343,8 +342,8 @@ fn validate_path_keywords(segment: ast::PathSegment<'_>, errors: &mut Vec<Syntax
                 token.text_range(),
             ));
         }
-    } else if let Some(token) = segment.crate_token()
-        && (!is_path_start || use_prefix(path).is_some())
+    } else if let Some(token) =
+        segment.crate_token().filter(|_| !is_path_start || has_use_prefix(path, prefixes))
     {
         errors.push(SyntaxError::new(
             "The `crate` keyword is only allowed as the first segment of a path",
@@ -352,72 +351,50 @@ fn validate_path_keywords(segment: ast::PathSegment<'_>, errors: &mut Vec<Syntax
         ));
     }
 
-    fn use_prefix(mut path: ast::Path<'_>) -> Option<ast::Path<'_>> {
+    fn has_use_prefix<'a>(mut path: ast::Path<'a>, prefixes: &mut Vec<(Node<'a>, bool)>) -> bool {
+        // Siblings in nested pathless lists share the same prefix search. Keep only
+        // enclosing lists in preorder, with the innermost shared list on top.
+        let range = path.syntax().text_range();
+        while prefixes.last().map_or(false, |(list, _)| !list.text_range().contains_range(range)) {
+            prefixes.pop();
+        }
+        let cached = prefixes.last().copied();
+        let start = prefixes.len();
+        let mut found = false;
         for node in path.syntax().ancestors().skip(1) {
-            match_ast! {
-                match node {
-                    ast::UseTree(it) => if let Some(tree_path) = it.path() {
-                        // Even a top-level path exists within a `UseTree` so we must explicitly
-                        // allow our path but disallow anything else
-                        if tree_path != path {
-                            return Some(tree_path);
-                        }
-                    },
-                    ast::UseTreeList(_) => continue,
-                    ast::Path(parent) => path = parent,
-                    _ => return None,
+            if let Some(tree) = ast::UseTree::cast(node) {
+                // A top-level path is itself inside a UseTree. Only a different path is a prefix.
+                if tree.path().is_some_and(|tree_path| tree_path != path) {
+                    found = true;
+                    break;
                 }
-            };
+            } else if ast::UseTreeList::can_cast(node.kind()) {
+                if let Some((list, result)) = cached {
+                    if node == list {
+                        found = result;
+                        break;
+                    }
+                }
+                prefixes.push((node, false));
+            } else if let Some(parent) = ast::Path::cast(node) {
+                path = parent;
+            } else {
+                break;
+            }
         }
-        None
+        prefixes[start..].reverse();
+        for (_, result) in &mut prefixes[start..] {
+            *result = found;
+        }
+        found
     }
 }
 
-fn validate_trait_object_ref_ty(ty: ast::RefType<'_>, errors: &mut Vec<SyntaxError>) {
-    match ty.ty() {
-        Some(ast::Type::DynTraitType(ty)) => {
-            if let Some(err) = validate_trait_object_ty_plus(ty) {
-                errors.push(err);
-            }
-        }
-        Some(ast::Type::ImplTraitType(ty)) => {
-            if let Some(err) = validate_impl_object_ty_plus(ty) {
-                errors.push(err);
-            }
-        }
-        _ => (),
-    }
-}
-
-fn validate_trait_object_ptr_ty(ty: ast::PtrType<'_>, errors: &mut Vec<SyntaxError>) {
-    match ty.ty() {
-        Some(ast::Type::DynTraitType(ty)) => {
-            if let Some(err) = validate_trait_object_ty_plus(ty) {
-                errors.push(err);
-            }
-        }
-        Some(ast::Type::ImplTraitType(ty)) => {
-            if let Some(err) = validate_impl_object_ty_plus(ty) {
-                errors.push(err);
-            }
-        }
-        _ => (),
-    }
-}
-
-fn validate_trait_object_fn_ptr_ret_ty(ty: ast::FnPtrType<'_>, errors: &mut Vec<SyntaxError>) {
-    match ty.ret_type().and_then(|ty| ty.ty()) {
-        Some(ast::Type::DynTraitType(ty)) => {
-            if let Some(err) = validate_trait_object_ty_plus(ty) {
-                errors.push(err);
-            }
-        }
-        Some(ast::Type::ImplTraitType(ty)) => {
-            if let Some(err) = validate_impl_object_ty_plus(ty) {
-                errors.push(err);
-            }
-        }
-        _ => (),
+fn validate_object_bounds(ty: Option<ast::Type<'_>>, errors: &mut Vec<SyntaxError>) {
+    if let Some(ast::Type::DynTraitType(ty)) = ty {
+        errors.extend(validate_trait_object_ty_plus(ty));
+    } else if let Some(ast::Type::ImplTraitType(ty)) = ty {
+        errors.extend(validate_impl_object_ty_plus(ty));
     }
 }
 
@@ -465,7 +442,7 @@ fn validate_trait_object_ty_plus(ty: ast::DynTraitType<'_>) -> Option<SyntaxErro
     let tbl = ty.type_bound_list()?;
     let more_than_one_bound = tbl.bounds().nth(1).is_some();
 
-    if more_than_one_bound && !matches!(preceding_token.kind(), T!['('] | T![<] | T![=]) {
+    if more_than_one_bound && !matches!(preceding_token.kind(), SyntaxKind::L_PAREN | SyntaxKind::L_ANGLE | SyntaxKind::EQ) {
         Some(SyntaxError::new("ambiguous `+` in a type", ty.syntax().text_range()))
     } else {
         None
@@ -479,7 +456,7 @@ fn validate_impl_object_ty_plus(ty: ast::ImplTraitType<'_>) -> Option<SyntaxErro
     let tbl = ty.type_bound_list()?;
     let more_than_one_bound = tbl.bounds().nth(1).is_some();
 
-    if more_than_one_bound && !matches!(preceding_token.kind(), T!['('] | T![<] | T![=]) {
+    if more_than_one_bound && !matches!(preceding_token.kind(), SyntaxKind::L_PAREN | SyntaxKind::L_ANGLE | SyntaxKind::EQ) {
         Some(SyntaxError::new("ambiguous `+` in a type", ty.syntax().text_range()))
     } else {
         None
@@ -500,35 +477,55 @@ fn validate_const(const_: ast::Const<'_>, errors: &mut Vec<SyntaxError>) {
         .const_token()
         .and_then(|t| t.next_token())
         .and_then(|t| skip_trivia_token(t, Direction::Next))
-        .filter(|t| t.kind() == T![mut])
+        .filter(|t| t.kind() == SyntaxKind::MUT_KW)
     {
         errors.push(SyntaxError::new("const globals cannot be mutable", mut_token.text_range()));
     }
 }
 
-fn validate_let_expr(let_: ast::LetExpr<'_>, errors: &mut Vec<SyntaxError>) {
-    let mut ancestor = let_.syntax().parent();
-    while let Some(node) = ancestor {
-        let kind = node.kind();
-        if ast::ParenExpr::can_cast(kind) {
-            ancestor = node.parent();
-        } else if let Some(it) = ast::BinExpr::cast(node) {
-            if it.op_kind() != Some(ast::BinaryOp::LogicOp(ast::LogicOp::And)) {
+fn validate_let_expr<'t>(
+    let_: ast::LetExpr<'t>,
+    errors: &mut Vec<SyntaxError>,
+    chains: &mut Vec<(Node<'t>, bool)>,
+) {
+    // A left-associated chain of N lets otherwise checks N + (N-1) + ... parents.
+    // In preorder, a binary ancestor left behind can never be visited again.
+    let range = let_.syntax().text_range();
+    while chains.last().map_or(false, |(node, _)| !node.text_range().contains_range(range)) {
+        chains.pop();
+    }
+    let cached = chains.last().copied();
+    let start = chains.len();
+    let mut allowed = false;
+    for node in let_.syntax().ancestors().skip(1) {
+        if let Some((parent, result)) = cached {
+            if parent == node {
+                allowed = result;
                 break;
             }
-            ancestor = it.syntax().parent();
-        } else if ast::IfExpr::can_cast(kind)
-            || ast::WhileExpr::can_cast(kind)
-            || ast::MatchGuard::can_cast(kind)
-        {
-            // It must be part of the condition since the expressions are inside a block.
-            return;
-        } else {
+        }
+        let kind = node.kind();
+        if ast::ParenExpr::can_cast(kind) {
+            continue;
+        }
+        if let Some(it) = ast::BinExpr::cast(node) {
+            chains.push((node, false));
+            if it.op_kind() == Some(ast::BinaryOp::LogicOp(ast::LogicOp::And)) {
+                continue;
+            }
             break;
         }
+        allowed = ast::IfExpr::can_cast(kind)
+            || ast::WhileExpr::can_cast(kind)
+            || ast::MatchGuard::can_cast(kind);
+        break;
     }
-    errors.push(SyntaxError::new(
-        "`let` expressions are not supported here",
-        let_.syntax().text_range(),
-    ));
+    // Store outermost first so the next let can stop at its closest shared ancestor.
+    chains[start..].reverse();
+    for (_, result) in &mut chains[start..] {
+        *result = allowed;
+    }
+    if !allowed {
+        errors.push(SyntaxError::new("`let` expressions are not supported here", range));
+    }
 }

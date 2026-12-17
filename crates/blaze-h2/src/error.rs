@@ -105,7 +105,7 @@ pub enum Rule {
     ContinuationUnexpected,
     /// A setting's value outside the RFC's range.
     SettingsValue { id: u16, value: u32 },
-    /// A SETTINGS ACK when no SETTINGS of ours waited for one.
+    /// A SETTINGS ACK before transmission completed or after an earlier ACK.
     SettingsAckUnasked,
     /// A PUSH_PROMISE, which we refused by sending SETTINGS_ENABLE_PUSH = 0.
     PushRefused,
@@ -136,7 +136,7 @@ pub enum Rule {
     GoAwayLastIncreased { before: u32, now: u32 },
     /// A stream past the SETTINGS_MAX_CONCURRENT_STREAMS we sent.
     StreamsOverCap { most: u32 },
-    /// A decoded field list past our cap (RFC 7541 accounting: name, value and 32 per field).
+    /// A decoded field list past the byte, field count or individual field size cap.
     HeaderListOverCap { most: u32 },
     /// A field block (HEADERS and its CONTINUATIONs) past our cap on encoded bytes.
     HeaderBlockOverCap { most: u32 },
@@ -144,8 +144,12 @@ pub enum Rule {
     ContinuationsOverCap { most: u16 },
     /// More RST_STREAM frames from the peer than our budget allows: the rapid reset.
     RapidReset { most: u16 },
+    /// Control or empty DATA frames exhausted the connection's rate budget.
+    ControlFlood { most: u16 },
     /// More SETTINGS and PING acknowledgements owed and not yet transmitted than our cap.
     AcksOverCap { most: u16 },
+    /// Queuing a control frame would exceed the outgoing byte budget.
+    OutputOverCap { most: u64 },
     /// More RST_STREAM frames owed to the peer and not yet transmitted than our cap.
     ResetsOverCap { most: u16 },
     /// More informational (1xx) responses on one stream than our cap.
@@ -182,7 +186,9 @@ impl Rule {
             Rule::HeaderBlockOverCap { .. }
             | Rule::ContinuationsOverCap { .. }
             | Rule::RapidReset { .. }
+            | Rule::ControlFlood { .. }
             | Rule::AcksOverCap { .. }
+            | Rule::OutputOverCap { .. }
             | Rule::ResetsOverCap { .. }
             | Rule::InformationalOverCap { .. } => "RFC 9113 section 10.5",
             Rule::SettingsTimeout => "RFC 9113 section 6.5.3",
@@ -204,7 +210,7 @@ impl fmt::Display for Rule {
             Rule::ContinuationExpected => f.write_str("a frame other than CONTINUATION inside a field block"),
             Rule::ContinuationUnexpected => f.write_str("a CONTINUATION with no field block open"),
             Rule::SettingsValue { id, value } => write!(f, "setting {id:#x} = {value}, outside its range"),
-            Rule::SettingsAckUnasked => f.write_str("a SETTINGS ACK with no SETTINGS of ours unacknowledged"),
+            Rule::SettingsAckUnasked => f.write_str("a SETTINGS ACK without a fully transmitted SETTINGS awaiting acknowledgment"),
             Rule::PushRefused => f.write_str("a PUSH_PROMISE after we sent SETTINGS_ENABLE_PUSH = 0"),
             Rule::WindowIncrementZero => f.write_str("a WINDOW_UPDATE of 0"),
             Rule::WindowOverflow => f.write_str("a WINDOW_UPDATE that takes the window past 2^31-1"),
@@ -219,11 +225,16 @@ impl fmt::Display for Rule {
             Rule::ContentLength { said, got } => write!(f, "content-length {said}, body of {got} bytes"),
             Rule::GoAwayLastIncreased { before, now } => write!(f, "GOAWAY's last stream rose from {before} to {now}"),
             Rule::StreamsOverCap { most } => write!(f, "past the {most} concurrent streams we allow"),
-            Rule::HeaderListOverCap { most } => write!(f, "a field list past the {most} bytes we allow"),
+            Rule::HeaderListOverCap { most } => write!(
+                f, "field list exceeds {most} bytes, {} fields or {} bytes per field including 32 bytes of overhead",
+                crate::hpack::MAX_FIELDS, crate::hpack::MAX_FIELD_SIZE,
+            ),
             Rule::HeaderBlockOverCap { most } => write!(f, "a field block past the {most} encoded bytes we allow"),
             Rule::ContinuationsOverCap { most } => write!(f, "more than {most} CONTINUATION frames in one block"),
             Rule::RapidReset { most } => write!(f, "more than {most} RST_STREAM frames from the peer in the window"),
+            Rule::ControlFlood { most } => write!(f, "control or empty DATA frames exhausted the {most}-frame budget"),
             Rule::AcksOverCap { most } => write!(f, "more than {most} SETTINGS or PING acknowledgements owed"),
+            Rule::OutputOverCap { most } => write!(f, "a control frame would exceed the {most}-byte output limit"),
             Rule::ResetsOverCap { most } => write!(f, "more than {most} RST_STREAM frames owed to the peer"),
             Rule::InformationalOverCap { most } => write!(f, "more than {most} informational responses"),
             Rule::SettingsTimeout => f.write_str("our SETTINGS were not acknowledged in time"),
@@ -259,8 +270,8 @@ impl fmt::Display for Fault {
 pub enum Refusal {
     /// A call only the other role makes (a request on a server, a response on a client).
     WrongRole { needs: Role },
-    /// As many streams open as the peer's SETTINGS_MAX_CONCURRENT_STREAMS allows: wait for one
-    /// to end.
+    /// The peer's concurrent stream limit or the local limit on retained streams was reached.
+    /// A closed stream with unread data still occupies a local slot.
     StreamsFull { most: u32 },
     /// Every stream identifier of this role is used (2^31 - 1 is the last).
     IdsExhausted,
@@ -287,7 +298,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Refusal::WrongRole { needs } => write!(f, "only the {needs:?} role may do this"),
-            Refusal::StreamsFull { most } => write!(f, "the peer allows {most} concurrent streams, all open"),
+            Refusal::StreamsFull { most } => write!(f, "all {most} stream slots are in use"),
             Refusal::IdsExhausted => f.write_str("every stream identifier is used"),
             Refusal::GoingAway => f.write_str("the connection is going away: no new stream"),
             Refusal::NoSuchStream { stream } => write!(f, "no stream {} is open", stream.0),

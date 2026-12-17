@@ -233,7 +233,7 @@ The command reads records through blaze-cli's `PackStore`. The design:
 - **An expansion is its token record** (D122). The record is built (`crates/blaze-tokens`:
   per-token word, joined bit, lexeme, hygiene context and origin; `TokenRange`; one digest; one
   rendering, `shown`, for a person). Not switched: item-position expansions in blaze-scope still
-  render tokens to text (`render_with`) and lex it, and `outline_tokens` in blaze-file-items has
+  render tokens to text (`render_with`) and lex it, and `outline_tokens` in `crates/blaze-zir/src/file_items.rs` has
   no production caller. End state: expansions' items are outlined and lowered from token ranges,
   digests of expansion-made things are over tokens, and nothing lexes a rendering.
 - The certificate's read list (files are in its key: a changed file is a miss, then forward); to

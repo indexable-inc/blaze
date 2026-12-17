@@ -2372,10 +2372,10 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             match tag {
                 DELTA_TAG_DATA_BLOCK => {
                     let logical_lba = read_u64_le(stream, off + 8).unwrap_or(0);
-                    if let Some(dst_blk) = chunk_bufs.get_mut(chunk_len)
-                        && let Some(src) = stream.get(off + 32..off + DELTA_DATA_RECORD_BYTES)
-                    {
-                        dst_blk.as_bytes_mut().copy_from_slice(src);
+                    if let Some(dst_blk) = chunk_bufs.get_mut(chunk_len) {
+                        if let Some(src) = stream.get(off + 32..off + DELTA_DATA_RECORD_BYTES) {
+                            dst_blk.as_bytes_mut().copy_from_slice(src);
+                        }
                     }
                     if let Some(slot) = chunk.get_mut(chunk_len) {
                         *slot = LogicalMutation::Write { lba: Lba(logical_lba), slot: chunk_len };
@@ -2418,10 +2418,10 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             }
         }
 
-        if chunk_len > 0
-            && let Some(slice) = chunk.get(..chunk_len)
-        {
-            let _ = self.commit_mutations(slice, &chunk_bufs, |_, _| Ok(()))?;
+        if chunk_len > 0 {
+            if let Some(slice) = chunk.get(..chunk_len) {
+                let _ = self.commit_mutations(slice, &chunk_bufs, |_, _| Ok(()))?;
+            }
         }
 
         if let Some((ts_ns, lock_until, label, label_len)) = endpoint_snap {
@@ -3240,10 +3240,10 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             } else {
                 let mut shift = del_idx;
                 while shift + 1 < self.snap_count {
-                    if let Some(next_s) = next_snaps.get(shift + 1).copied()
-                        && let Some(dst) = next_snaps.get_mut(shift)
-                    {
-                        *dst = next_s;
+                    if let Some(next_s) = next_snaps.get(shift + 1).copied() {
+                        if let Some(dst) = next_snaps.get_mut(shift) {
+                            *dst = next_s;
+                        }
                     }
                     shift += 1;
                 }
@@ -3858,12 +3858,12 @@ impl<D: BlockDriver> BlockDriver for TimeTravelVolume<D> {
             completed = completed.saturating_add(1);
         }
 
-        if pending_len > 0
-            && let Some(slice) = pending.get(..pending_len)
-        {
-            let _ = self
-                .commit_mutations(slice, slots, |_, _| Ok(()))
-                .map_err(time_travel_err_to_storage)?;
+        if pending_len > 0 {
+            if let Some(slice) = pending.get(..pending_len) {
+                let _ = self
+                    .commit_mutations(slice, slots, |_, _| Ok(()))
+                    .map_err(time_travel_err_to_storage)?;
+            }
         }
 
         Ok(BatchDone { completed })
@@ -4535,11 +4535,11 @@ fn leaf_count_ones_in_range(leaf: &Block4K, valid_bits: u64) -> u64 {
     for &b in raw.get(..full_bytes).unwrap_or(&[]) {
         ones += u64::from(b.count_ones());
     }
-    if rem_bits > 0
-        && let Some(&last) = raw.get(full_bytes)
-    {
-        let mask = (1u8 << rem_bits).wrapping_sub(1);
-        ones += u64::from((last & mask).count_ones());
+    if rem_bits > 0 {
+        if let Some(&last) = raw.get(full_bytes) {
+            let mask = (1u8 << rem_bits).wrapping_sub(1);
+            ones += u64::from((last & mask).count_ones());
+        }
     }
     ones
 }
@@ -4622,12 +4622,12 @@ fn alloc_free_pba<D: BlockDriver>(
             *alloc_hint = if found + 1 < physical_blocks { found + 1 } else { 2 };
             return Ok(found);
         }
-        if first_bit > min_bit
-            && let Some(found) = scan_leaf_range(&leaf_blk, shard_base, min_bit, first_bit.min(valid_bits), tx)
-        {
-            tx.push_alloc(found)?;
-            *alloc_hint = if found + 1 < physical_blocks { found + 1 } else { 2 };
-            return Ok(found);
+        if first_bit > min_bit {
+            if let Some(found) = scan_leaf_range(&leaf_blk, shard_base, min_bit, first_bit.min(valid_bits), tx) {
+                tx.push_alloc(found)?;
+                *alloc_hint = if found + 1 < physical_blocks { found + 1 } else { 2 };
+                return Ok(found);
+            }
         }
     }
 
@@ -5236,10 +5236,10 @@ mod tests {
     }
 
     fn mark_pba(reachable: &mut [bool], pba: u64) {
-        if let Ok(idx) = usize::try_from(pba)
-            && let Some(slot) = reachable.get_mut(idx)
-        {
-            *slot = true;
+        if let Ok(idx) = usize::try_from(pba) {
+            if let Some(slot) = reachable.get_mut(idx) {
+                *slot = true;
+            }
         }
     }
 

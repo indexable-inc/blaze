@@ -8,7 +8,7 @@
 pub fn open(target: &str, reveal: bool) {
     let (path, line) = match target.split_once(':') {
         Some((n, rest)) if rest.starts_with('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (rest, n.parse::<u32>().ok()),
-        _ => (target, None),
+        Some(_) | None => (target, None),
     };
     let cmd = if path.starts_with("https://") || path.starts_with("http://") {
         Some(Launch::Open(vec![path.to_owned()]))
@@ -80,10 +80,10 @@ fn at_line(app: &str, path: &str, line: u32) -> Option<Launch> {
 
 /// `s` percent-encoded for a URL, keeping `/` and the unreserved characters.
 fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(4096));
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => out.push(char::from(b)),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }

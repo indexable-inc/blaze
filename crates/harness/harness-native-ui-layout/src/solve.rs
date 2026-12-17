@@ -29,8 +29,8 @@
 //! `Layout::wrap`); `ViewThatFits` shows the first variant that fits; `SafeAreaPadding` pads a node out of the root's
 //! `SafeAreaInset` (a second pass, once the first has said where the node is); a `GrowLimit` caps a growing height at a
 //! share of its pane's (`grow_limits`, a second height pass once the first has said how tall the pane is).
-use harness_native_ui_layout_api::{Align, FlexAxis, Flex, Justify, Opens, Side, SizeKind, Sizing};
-use harness_native_ui_node_api::Laid;
+use harness_native_ui_layout_api::{count_f32, floor_u32, Align, Flex, FlexAxis, Justify, Opens, Side, SizeKind, Sizing};
+use harness_native_ui_node_api::{narrow_f32, trunc_i64, Laid};
 
 /// Whether a child is in its parent's flow or laid over the parent's whole frame, behind or in front.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -125,13 +125,21 @@ pub struct Item {
     pub bl: [Option<f32>; 2],
     /// `ViewThatFits`: which of its flow children shows.
     pub chosen: usize,
-    /// A `Grid`'s column widths; `GridColumns`' columns (each as wide).
+    /// A `Grid`'s column widths. Adaptive grids derive their uniform columns from the assigned width.
     pub cols: Vec<f32>,
     pub out: Laid,
     /// Left out by its `ViewThatFits` parent this pass.
     pub hidden: bool,
     /// A `Lazy` container's rows in view, `first..last`.
     pub range: Option<(u32, u32)>,
+}
+
+fn axis<T: Copy>([x, y]: [T; 2], a: usize) -> T {
+    if a == 0 { x } else { y }
+}
+
+fn axis_mut<T>([x, y]: &mut [T; 2], a: usize) -> &mut T {
+    if a == 0 { x } else { y }
 }
 
 impl Item {
@@ -144,7 +152,8 @@ impl Item {
     }
 
     fn pads(&self, a: usize) -> f32 {
-        self.pad[a * 2] + self.pad[a * 2 + 1]
+        let [left, right, top, bottom] = self.pad;
+        if a == 0 { left + right } else { top + bottom }
     }
 
     fn main(&self, a: usize) -> bool {
@@ -160,26 +169,38 @@ impl Item {
     }
 
     fn baseline_row(&self) -> Option<usize> {
-        match (self.flex.axis, self.flex.align) {
-            (FlexAxis::Row, Align::FirstBaseline) => Some(0),
-            (FlexAxis::Row, Align::LastBaseline) => Some(1),
-            _ => None,
+        if self.flex.axis != FlexAxis::Row {
+            return None;
+        }
+        match self.flex.align {
+            Align::FirstBaseline => Some(0),
+            Align::LastBaseline => Some(1),
+            Align::Start | Align::Center | Align::End | Align::Stretch => None,
         }
     }
 }
 
 /// The children of `i` in its flow (not its background or overlay).
 fn flow(items: &[Item], i: usize) -> Vec<usize> {
-    items[i].children.iter().copied().filter(|&c| items[c].role == Role::Flow).collect()
+    items.get(i).into_iter().flat_map(|it| it.children.iter().copied())
+        .filter(|&c| matches!(items.get(c), Some(ch) if ch.role == Role::Flow)).collect()
 }
 
 /// The children of `i` laid over its frame.
 fn layered(items: &[Item], i: usize) -> Vec<usize> {
-    items[i].children.iter().copied().filter(|&c| items[c].role != Role::Flow).collect()
+    items.get(i).into_iter().flat_map(|it| it.children.iter().copied())
+        .filter(|&c| matches!(items.get(c), Some(ch) if ch.role != Role::Flow)).collect()
+}
+
+fn children<'a>(items: &'a [Item], kids: &'a [usize]) -> impl DoubleEndedIterator<Item = &'a Item> {
+    kids.iter().filter_map(|&c| items.get(c))
 }
 
 /// Lay out the tree under `root` into `items[..].out`. `root_room` is the room the root may fill (the viewport).
 pub fn solve(items: &mut [Item], root: usize, root_room: [f32; 2]) {
+    if root >= items.len() {
+        return;
+    }
     pass(items, root, root_room);
     if items.iter().any(|it| it.safe_pad.contains(&true)) {
         // Where a node is depends on how much the nodes before it padded: pad from the last pass's places until the pads
@@ -197,23 +218,28 @@ pub fn solve(items: &mut [Item], root: usize, root_room: [f32; 2]) {
 }
 
 fn pass(items: &mut [Item], root: usize, room: [f32; 2]) {
+    let [width, height] = room;
     for it in items.iter_mut() {
         it.hidden = false;
         it.range = None;
         it.cols.clear();
     }
     natural(items, root, 0);
-    let w = root_size(&items[root], 0, room[0]);
+    let Some(it) = items.get(root) else { return };
+    let w = root_size(it, 0, width);
     assign(items, root, 0, w);
     natural(items, root, 1);
-    let h = root_size(&items[root], 1, room[1]);
+    let Some(it) = items.get(root) else { return };
+    let h = root_size(it, 1, height);
     assign(items, root, 1, h);
     if grow_limits(items) {
         natural(items, root, 1);
-        let h = root_size(&items[root], 1, room[1]);
+        let Some(it) = items.get(root) else { return };
+        let h = root_size(it, 1, height);
         assign(items, root, 1, h);
     }
-    let view = [items[root].out.x, items[root].out.y, items[root].out.x + room[0].max(w), items[root].out.y + room[1].max(h)];
+    let Some(it) = items.get(root) else { return };
+    let view = [it.out.x, it.out.y, it.out.x + width.max(w), it.out.y + height.max(h)];
     place(items, root, view);
 }
 
@@ -224,27 +250,29 @@ fn grow_limits(items: &mut [Item]) -> bool {
     if items.iter().all(|it| it.limit.is_none()) {
         return false;
     }
-    let mut parent = vec![usize::MAX; items.len()];
+    let mut parent = vec![None; items.len()];
     for (i, it) in items.iter().enumerate() {
         for &c in &it.children {
-            parent[c] = i;
+            if let Some(slot) = parent.get_mut(c) {
+                *slot = Some(i);
+            }
         }
     }
     let mut moved = false;
-    for i in 0..items.len() {
-        let Some(l) = items[i].limit else { continue };
-        let mut p = parent[i];
-        while p != usize::MAX && items[p].size[1].kind == SizeKind::Fit {
-            p = parent[p];
-        }
-        let cap = if p == usize::MAX {
-            l.max
-        } else {
-            let c = (l.share * items[p].out.h - l.keep).max(items[i].size[1].min).max(1.0);
+    for (i, &p) in parent.iter().enumerate() {
+        let Some(it) = items.get(i) else { break };
+        let Some(l) = it.limit else { continue };
+        let [_, height] = it.size;
+        let ancestor = core::iter::successors(p, |&j| parent.get(j).copied().flatten())
+            .take(items.len()).filter_map(|j| items.get(j))
+            .find(|ancestor| axis(ancestor.size, 1).kind != SizeKind::Fit);
+        let cap = ancestor.map_or(l.max, |ancestor| {
+            let c = (l.share * ancestor.out.h - l.keep).max(height.min).max(1.0);
             if l.max > 0.0 { c.min(l.max) } else { c }
-        };
-        if (items[i].size[1].max - cap).abs() > 0.01 {
-            items[i].size[1].max = cap;
+        });
+        if (height.max - cap).abs() > 0.01 {
+            let Some(it) = items.get_mut(i) else { break };
+            axis_mut(&mut it.size, 1).max = cap;
             moved = true;
         }
     }
@@ -255,45 +283,49 @@ fn grow_limits(items: &mut [Item]) -> bool {
 /// the rectangle that is safe: x0, y0, x1, y1), from where the first pass put it. Its children are then inside the safe
 /// area, so none of them pads again.
 fn safe_area(items: &mut [Item], i: usize, safe: Option<[f32; 4]>, base: &[[f32; 4]]) {
-    let o = items[i].out;
+    let Some(it) = items.get_mut(i) else { return };
+    let o = it.out;
     let mut safe = safe;
-    let s = items[i].safe;
-    if s != [0.0; 4] {
-        let mine = [o.x + s[0], o.y + s[2], o.x + o.w - s[1], o.y + o.h - s[3]];
-        safe = Some(safe.map_or(mine, |r| [r[0].max(mine[0]), r[1].max(mine[1]), r[2].min(mine[2]), r[3].min(mine[3])]));
+    if it.safe != [0.0; 4] {
+        let [left, right, top, bottom] = it.safe;
+        let mine = [o.x + left, o.y + top, o.x + o.w - right, o.y + o.h - bottom];
+        let [x0, y0, x1, y1] = mine;
+        safe = Some(safe.map_or(mine, |[l, t, r, b]| [l.max(x0), t.max(y0), r.min(x1), b.min(y1)]));
     }
-    let flags = items[i].safe_pad;
-    if let Some(r) = safe.filter(|_| flags.contains(&true)) {
-        let extra = [r[0] - o.x, o.x + o.w - r[2], r[1] - o.y, o.y + o.h - r[3]];
-        for k in 0..4 {
-            items[i].pad[k] = base[i][k] + if flags[k] { extra[k].max(0.0) } else { 0.0 };
+    if let Some([l, t, r, b]) = safe.filter(|_| it.safe_pad.contains(&true)) {
+        let extra = [l - o.x, o.x + o.w - r, t - o.y, o.y + o.h - b];
+        let Some(original) = base.get(i) else { return };
+        for ((pad, &start), (flag, delta)) in it.pad.iter_mut().zip(original).zip(it.safe_pad.into_iter().zip(extra)) {
+            *pad = start + if flag { delta.max(0.0) } else { 0.0 };
         }
         safe = None;
     }
-    for c in items[i].children.clone() {
+    for c in it.children.clone() {
         safe_area(items, c, safe, base);
     }
 }
 
 fn root_size(it: &Item, a: usize, room: f32) -> f32 {
-    let s = it.size[a];
+    let s = axis(it.size, a);
     match s.kind {
         SizeKind::Fixed => s.value,
         SizeKind::Percent => s.clamp(s.value * room),
         SizeKind::Grow => s.clamp(room),
-        SizeKind::Fit => it.nat[a],
+        SizeKind::Fit => axis(it.nat, a),
     }
 }
 
 /// What a child adds to its parent's fit size on axis `a`: Percent adds nothing (it is a share of an unknown).
 fn contribution(it: &Item, a: usize) -> f32 {
-    if it.size[a].kind == SizeKind::Percent { 0.0 } else { it.nat[a] }
+    if axis(it.size, a).kind == SizeKind::Percent { 0.0 } else { axis(it.nat, a) }
 }
 
 /// How many rows a `Lazy` container's `count` makes in `cols` columns, and how long they run with `gap` between.
 fn lazy_extent(l: LazySpec, cols: usize, gap: f32) -> f32 {
-    let rows = l.count.div_ceil(cols.max(1) as u32);
-    rows as f32 * l.row + gap * rows.saturating_sub(1) as f32
+    let cols = u32::try_from(cols.max(1)).unwrap_or(u32::MAX);
+    let rows = l.count / cols + u32::from(l.count % cols != 0);
+    let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+    count_f32(rows) * l.row + gap * count_f32(rows.saturating_sub(1))
 }
 
 /// The rows in view of a `Lazy` container: `lo..hi` is the stretch of its content in view (points from its content's start,
@@ -302,187 +334,204 @@ fn lazy_extent(l: LazySpec, cols: usize, gap: f32) -> f32 {
 #[must_use]
 pub fn lazy_range(lo: f32, hi: f32, row: f32, gap: f32, count: u32, cols: u32, overscan: u32) -> (u32, u32) {
     let cols = cols.max(1);
-    let rows = count.div_ceil(cols);
+    let rows = count / cols + u32::from(count % cols != 0);
     let stride = (row + gap).max(1.0);
     if hi <= lo || rows == 0 {
         return (0, 0);
     }
     // The first row whose far edge is past `lo`, the last whose near edge is before `hi`.
-    let first = ((lo - row) / stride).floor().max(-1.0) as i64 + 1;
-    let last = (hi / stride).ceil().max(0.0) as i64;
-    let first = (first - i64::from(overscan)).clamp(0, i64::from(rows)) as u32;
-    let last = (last + i64::from(overscan)).clamp(0, i64::from(rows)) as u32;
+    let edge = (lo - row) / stride;
+    // Keep offscreen rows beyond u32::MAX until after overscan, even on 32-bit hosts.
+    let first = if edge >= 0.0 { trunc_i64(f64::from(edge)).saturating_add(1) } else { 0 };
+    let first = u32::try_from((first - i64::from(overscan)).max(0)).unwrap_or(u32::MAX).min(rows);
+    let last = floor_u32((hi / stride).ceil()).saturating_add(overscan).min(rows);
     if last <= first {
         return (0, 0);
     }
-    (first * cols, (last * cols).min(count))
+    (first * cols, last.saturating_mul(cols).min(count))
 }
 
 /// Columns of a `GridColumns` container `inner` wide with `gap` between: how many and how wide.
-fn adaptive_cols(inner: f32, gap: f32, min: f32, max: f32) -> (usize, f32) {
-    let n = (((inner + gap) / (min.max(1.0) + gap)).floor() as usize).max(1);
-    let w = ((inner - gap * (n - 1) as f32) / n as f32).max(0.0);
+fn adaptive_cols(it: &Item) -> (usize, f32) {
+    let inner = (axis(it.rest_room, 0).filter(|_| it.at_rest).unwrap_or(it.out.w) - it.pads(0)).max(0.0);
+    let Some([min, max]) = it.adaptive else { return (1, inner) };
+    let gap = it.flex.gap;
+    let stride = min.max(1.0) + gap;
+    // A nonpositive stride admits no meaningful column count. Lazy indices are u32.
+    let n = if stride > 0.0 { usize::try_from(floor_u32((inner + gap) / stride)).unwrap_or(usize::MAX).max(1) } else { 1 };
+    let w = ((inner - gap * count_f32(n - 1)) / count_f32(n)).max(0.0);
     (n, if max > 0.0 { w.min(max) } else { w })
 }
 
 fn natural(items: &mut [Item], i: usize, a: usize) {
-    let kids = items[i].children.clone();
+    let Some(parent) = items.get(i) else { return };
+    let kids = parent.children.clone();
     for &c in &kids {
         natural(items, c, a);
     }
     let flow = flow(items, i);
-    let it = &items[i];
+    let Some(it) = items.get(i) else { return };
     // A `Lazy` container is as long as all its rows whether or not any are made: its rows come from the range this
     // length puts in view, so measuring only the made ones would let a container with none stay empty for good.
-    let content = if let Some(l) = it.lazy.filter(|_| it.main(a) || (it.adaptive.is_some() && a == 1)) {
-        lazy_extent(l, it.cols.len(), it.flex.gap)
+    let content = if let Some(l) = it.lazy.filter(|_| if it.adaptive.is_some() { a == 1 } else { it.main(a) }) {
+        lazy_extent(l, adaptive_cols(it).0, it.flex.gap)
     } else if flow.is_empty() {
-        it.intrinsic[a]
+        axis(it.intrinsic, a)
     } else if it.fits {
         // As wide as its widest variant would like; as tall as the one chosen (width runs first).
-        if a == 0 { items[flow[0]].nat[0] } else { items[flow[it.chosen.min(flow.len() - 1)]].nat[1] }
+        let variant = if a == 0 { flow.first() } else { flow.get(it.chosen).or_else(|| flow.last()) };
+        let Some(child) = variant.and_then(|&c| items.get(c)) else { return };
+        axis(child.nat, a)
     } else if let Some(g) = &it.grid {
         grid_natural(items, i, g, a)
     } else if let Some([min, _]) = it.adaptive {
         if a == 0 {
-            flow.iter().map(|&c| contribution(&items[c], 0)).fold(min, f32::max)
+            children(items, &flow).map(|ch| contribution(ch, 0)).fold(min, f32::max)
         } else {
-            let n = it.cols.len().max(1);
-            let rows: Vec<f32> = flow.chunks(n).map(|r| r.iter().map(|&c| items[c].nat[1]).fold(0.0, f32::max)).collect();
-            rows.iter().sum::<f32>() + it.flex.gap * rows.len().saturating_sub(1) as f32
+            let n = adaptive_cols(it).0;
+            let rows = flow.chunks(n);
+            let gaps = count_f32(rows.len().saturating_sub(1));
+            rows.map(|r| children(items, r).map(|ch| axis(ch.nat, 1)).fold(0.0, f32::max)).sum::<f32>() + it.flex.gap * gaps
         }
     } else if it.flex.axis == FlexAxis::Z {
-        flow.iter().map(|&c| contribution(&items[c], a)).fold(0.0, f32::max)
+        children(items, &flow).map(|ch| contribution(ch, a)).fold(0.0, f32::max)
     } else if it.main(a) {
-        let sum: f32 = flow.iter().map(|&c| contribution(&items[c], a)).sum();
-        sum + it.flex.gap * (flow.len() - 1) as f32
+        let sum: f32 = children(items, &flow).map(|ch| contribution(ch, a)).sum();
+        sum + it.flex.gap * count_f32(flow.len() - 1)
     } else if it.wrapping() {
         let lines = lines(items, i);
-        let heights: f32 = lines.iter().map(|l| l.iter().map(|&c| items[c].nat[1]).fold(0.0, f32::max)).sum();
-        heights + it.flex.gap * lines.len().saturating_sub(1) as f32
+        let heights: f32 = lines.iter().map(|l| children(items, l).map(|ch| axis(ch.nat, 1)).fold(0.0, f32::max)).sum();
+        heights + it.flex.gap * count_f32(lines.len().saturating_sub(1))
     } else if let Some(k) = it.baseline_row().filter(|_| a == 1) {
         // Baselines on one line: the most any child reaches above it plus the most any reaches below.
-        let (up, down) = flow.iter().fold((0.0f32, 0.0f32), |(u, d), &c| {
-            let ch = &items[c];
-            let b = ch.bl[k].unwrap_or(ch.nat[1]);
-            (u.max(b), d.max(ch.nat[1] - b))
+        let (up, down) = children(items, &flow).fold((0.0f32, 0.0f32), |(u, d), ch| {
+            let height = axis(ch.nat, 1);
+            let b = axis(ch.bl, k).unwrap_or(height);
+            (u.max(b), d.max(height - b))
         });
         up + down
     } else {
-        flow.iter().map(|&c| contribution(&items[c], a)).fold(0.0, f32::max)
+        children(items, &flow).map(|ch| contribution(ch, a)).fold(0.0, f32::max)
     };
-    let it = &mut items[i];
+    let last_variant = children(items, &flow).next_back().map_or(0.0, |ch| axis(ch.nat, 0));
+    let Some(it) = items.get_mut(i) else { return };
     let mut n = content + it.pads(a);
-    if a == 0 && it.aspect > 0.0 && it.size[0].kind == SizeKind::Fit && it.size[1].kind == SizeKind::Fixed {
-        n = it.size[1].value * it.aspect;
+    let [width, height] = it.size;
+    if a == 0 && it.aspect > 0.0 && width.kind == SizeKind::Fit && height.kind == SizeKind::Fixed {
+        n = height.value * it.aspect;
     }
-    if a == 1 && it.aspect > 0.0 && it.size[1].kind == SizeKind::Fit {
+    if a == 1 && it.aspect > 0.0 && height.kind == SizeKind::Fit {
         n = it.out.w / it.aspect;
     }
-    it.nat[a] = if it.size[a].kind == SizeKind::Fixed { it.size[a].value } else { it.size[a].clamp(n) };
-    let last_variant = flow.last().map_or(0.0, |&c| items[c].nat[0]);
-    let it = &mut items[i];
-    it.floor[a] = if it.fixed[a] {
-        it.nat[a]
+    let sizing = axis(it.size, a);
+    let natural = if sizing.kind == SizeKind::Fixed { sizing.value } else { sizing.clamp(n) };
+    *axis_mut(&mut it.nat, a) = natural;
+    *axis_mut(&mut it.floor, a) = if axis(it.fixed, a) {
+        natural
     } else if it.fits && a == 0 {
-        it.size[0].min.max(last_variant)
+        width.min.max(last_variant)
     } else {
-        it.size[a].min
+        sizing.min
     };
     if a == 1 {
         let bl = baselines(items, i, &flow);
-        items[i].bl = bl;
+        if let Some(it) = items.get_mut(i) {
+            it.bl = bl;
+        }
     }
 }
 
 /// The first and last baselines of `i` from its top at its natural size, from its text or its children's.
 fn baselines(items: &[Item], i: usize, flow: &[usize]) -> [Option<f32>; 2] {
-    let it = &items[i];
+    let Some(it) = items.get(i) else { return [None; 2] };
+    let [_, _, pad_top, pad_bottom] = it.pad;
     if flow.is_empty() {
-        return [0, 1].map(|k| (it.baseline[k] > 0.0).then(|| it.pad[2] + it.baseline[k]));
+        return it.baseline.map(|b| (b > 0.0).then(|| pad_top + b));
     }
     let column = it.flex.axis == FlexAxis::Column && it.grid.is_none() && it.adaptive.is_none() && it.lazy.is_none() && !it.fits;
     if column {
         // Down a column: the first child's first baseline, the last child's last, with what lies before and after them.
-        let first = flow.iter().scan(it.pad[2], |top, &c| {
+        let first = children(items, flow).scan(pad_top, |top, ch| {
             let at = *top;
-            *top += items[c].nat[1] + it.flex.gap;
-            Some(items[c].bl[0].map(|b| at + b))
+            *top += axis(ch.nat, 1) + it.flex.gap;
+            Some(axis(ch.bl, 0).map(|b| at + b))
         });
-        let last = flow.iter().rev().scan(it.nat[1] - it.pad[3], |bottom, &c| {
-            let ch = &items[c];
-            *bottom -= ch.nat[1];
+        let last = children(items, flow).rev().scan(axis(it.nat, 1) - pad_bottom, |bottom, ch| {
+            *bottom -= axis(ch.nat, 1);
             let at = *bottom;
             *bottom -= it.flex.gap;
-            Some(ch.bl[1].map(|b| at + b))
+            Some(axis(ch.bl, 1).map(|b| at + b))
         });
         return [first.flatten().next(), last.flatten().next()];
     }
     if let Some(k) = it.baseline_row() {
-        let up = flow.iter().map(|&c| items[c].bl[k].unwrap_or(items[c].nat[1])).fold(0.0, f32::max);
-        return [Some(it.pad[2] + up), Some(it.pad[2] + up)];
+        let up = children(items, flow).map(|ch| axis(ch.bl, k).unwrap_or(axis(ch.nat, 1))).fold(0.0, f32::max);
+        return [Some(pad_top + up); 2];
     }
-    let visible: Vec<usize> = if it.fits { flow.get(it.chosen).copied().into_iter().collect() } else { flow.to_vec() };
+    let visible = if it.fits { flow.get(it.chosen).map(core::slice::from_ref).unwrap_or_default() } else { flow };
     [
-        visible.iter().find_map(|&c| items[c].bl[0]).map(|b| it.pad[2] + b),
-        visible.iter().rev().find_map(|&c| items[c].bl[1]).map(|b| it.pad[2] + b),
+        children(items, visible).find_map(|ch| axis(ch.bl, 0)).map(|b| pad_top + b),
+        children(items, visible).rev().find_map(|ch| axis(ch.bl, 1)).map(|b| pad_top + b),
     ]
 }
 
 /// A `Grid`'s rows (its flow children) and each row's cells (a `GridRow`'s flow children; any other child is one cell
 /// spanning every column, `None`).
 fn grid_rows(items: &[Item], i: usize) -> Vec<(usize, Option<Vec<usize>>)> {
-    flow(items, i).into_iter().map(|r| (r, items[r].grid_row.then(|| flow(items, r)))).collect()
+    flow(items, i).into_iter().filter_map(|r| Some((r, items.get(r)?.grid_row.then(|| flow(items, r))))).collect()
 }
 
 /// The natural widths of a `Grid`'s columns: a `Fixed` column's own, else its widest cell (within its min and max).
 fn grid_cols(items: &[Item], g: &GridSpec, rows: &[(usize, Option<Vec<usize>>)]) -> Vec<f32> {
     let n = rows.iter().filter_map(|(_, c)| c.as_ref().map(Vec::len)).max().unwrap_or(0).max(g.cols.len());
-    (0..n)
-        .map(|j| {
-            let widest = rows.iter().filter_map(|(_, c)| c.as_ref()?.get(j)).map(|&c| contribution(&items[c], 0)).fold(0.0, f32::max);
-            match g.cols.get(j) {
-                Some((_, s)) if s.kind == SizeKind::Fixed => s.value,
-                Some((_, s)) => s.clamp(widest),
-                None => widest,
-            }
-        })
-        .collect()
+    let mut widths = vec![0.0f32; n];
+    for cells in rows.iter().filter_map(|(_, cells)| cells.as_ref()) {
+        for (width, ch) in widths.iter_mut().zip(children(items, cells)) {
+            *width = (*width).max(contribution(ch, 0));
+        }
+    }
+    for (width, (_, s)) in widths.iter_mut().zip(&g.cols) {
+        *width = if s.kind == SizeKind::Fixed { s.value } else { s.clamp(*width) };
+    }
+    widths
 }
 
 fn grid_natural(items: &[Item], i: usize, g: &GridSpec, a: usize) -> f32 {
     let rows = grid_rows(items, i);
     if a == 0 {
         let cols = grid_cols(items, g, &rows);
-        let spans = rows.iter().filter(|(_, c)| c.is_none()).map(|(r, _)| contribution(&items[*r], 0)).fold(0.0, f32::max);
-        (cols.iter().sum::<f32>() + g.hgap * cols.len().saturating_sub(1) as f32).max(spans)
+        let spans = rows.iter().filter(|(_, c)| c.is_none()).filter_map(|(r, _)| items.get(*r))
+            .map(|ch| contribution(ch, 0)).fold(0.0, f32::max);
+        (cols.iter().sum::<f32>() + g.hgap * count_f32(cols.len().saturating_sub(1))).max(spans)
     } else {
         let hs: f32 = rows.iter().map(|(r, c)| grid_row_height(items, *r, c.as_deref())).sum();
-        hs + g.vgap * rows.len().saturating_sub(1) as f32
+        hs + g.vgap * count_f32(rows.len().saturating_sub(1))
     }
 }
 
 fn grid_row_height(items: &[Item], row: usize, cells: Option<&[usize]>) -> f32 {
+    let Some(it) = items.get(row) else { return 0.0 };
     match cells {
-        Some(cells) => cells.iter().map(|&c| contribution(&items[c], 1)).fold(0.0, f32::max) + items[row].pads(1),
-        None => items[row].nat[1],
+        Some(cells) => children(items, cells).map(|ch| contribution(ch, 1)).fold(0.0, f32::max) + it.pads(1),
+        None => axis(it.nat, 1),
     }
 }
 
 /// Break a wrapping Row's children into lines by their assigned widths.
 fn lines(items: &[Item], i: usize) -> Vec<Vec<usize>> {
-    let it = &items[i];
+    let Some(it) = items.get(i) else { return Vec::new() };
     let inner = (it.out.w - it.pads(0)).max(0.0);
     let mut out: Vec<Vec<usize>> = Vec::new();
     let mut used = 0.0;
     for c in flow(items, i) {
-        let w = items[c].out.w;
+        let Some(ch) = items.get(c) else { return out };
+        let w = ch.out.w;
         match out.last_mut() {
             Some(line) if used + it.flex.gap + w <= inner + 0.01 => {
                 line.push(c);
                 used += it.flex.gap + w;
             }
-            _ => {
+            Some(_) | None => {
                 out.push(vec![c]);
                 used = w;
             }
@@ -497,24 +546,28 @@ fn lines(items: &[Item], i: usize) -> Vec<Vec<usize>> {
 /// scroll keeps its content's natural length along its main axis only, so this holds across it too. Heights across are
 /// left alone (a node is as tall as its content at its width; the parent clips).
 fn across_size(ch: &Item, a: usize, inner: f32, align: Align, stretch_fit: bool, grow: bool) -> f32 {
-    let s = ch.size[a];
+    let s = axis(ch.size, a);
+    let fixed = axis(ch.fixed, a);
+    let natural = axis(ch.nat, a);
     let align = ch.align_self.unwrap_or(align);
     match s.kind {
         SizeKind::Fixed => s.value,
         SizeKind::Percent => s.clamp(s.value * inner),
-        SizeKind::Grow if grow && !ch.fixed[a] => s.clamp(inner),
-        SizeKind::Fit if align == Align::Stretch && (stretch_fit || ch.align_self == Some(Align::Stretch)) && !ch.fixed[a] => s.clamp(inner),
-        SizeKind::Fit if a == 0 && !ch.fixed[0] => ch.nat[0].min(inner.max(ch.floor[0])),
-        _ => ch.nat[a],
+        SizeKind::Grow if grow && !fixed => s.clamp(inner),
+        SizeKind::Fit if align == Align::Stretch && (stretch_fit || ch.align_self == Some(Align::Stretch)) && !fixed => s.clamp(inner),
+        SizeKind::Fit if a == 0 && !fixed => natural.min(inner.max(axis(ch.floor, 0))),
+        SizeKind::Fit | SizeKind::Grow => natural,
     }
 }
 
 fn assign(items: &mut [Item], i: usize, a: usize, size: f32) {
-    items[i].set_dim(a, size);
+    let Some(it) = items.get_mut(i) else { return };
+    it.set_dim(a, size);
     // Layered children take its frame, now and at rest.
-    let rest = items[i].rest_room[a];
+    let rest = axis(it.rest_room, a);
     for c in layered(items, i) {
-        items[c].rest_room[a] = rest;
+        let Some(ch) = items.get_mut(c) else { return };
+        *axis_mut(&mut ch.rest_room, a) = rest;
         assign(items, c, a, size);
     }
     let kids = flow(items, i);
@@ -523,32 +576,37 @@ fn assign(items: &mut [Item], i: usize, a: usize, size: f32) {
     }
     // Only a flex container says what its children get at rest (below); inside any other they lay out as they are.
     for &c in &kids {
-        items[c].rest_room[a] = None;
+        let Some(ch) = items.get_mut(c) else { return };
+        *axis_mut(&mut ch.rest_room, a) = None;
     }
-    let it = &items[i];
+    let Some(it) = items.get(i) else { return };
     // A `LaysAtRest` node lays its flow children in the room it will have at rest; its own frame (and its layered
     // children, above) is the room it has now, and `place` puts the children in that frame by its own alignment.
-    let inner = (it.rest_room[a].filter(|_| it.at_rest).unwrap_or(size) - it.pads(a)).max(0.0);
+    let inner = (rest.filter(|_| it.at_rest).unwrap_or(size) - it.pads(a)).max(0.0);
     // The room its children get at rest, where that differs from `inner` (inside a `LaysAtRest` node it does not).
-    let rest_inner = it.rest_room[a].filter(|_| !it.at_rest).map(|r| (r - it.pads(a)).max(0.0));
+    let rest_inner = rest.filter(|_| !it.at_rest).map(|r| (r - it.pads(a)).max(0.0));
     if it.fits {
-        if a == 0 {
-            let k = kids.iter().position(|&c| items[c].nat[0] <= inner + 0.5).unwrap_or(kids.len() - 1);
-            items[i].chosen = k;
-        }
-        let k = items[i].chosen;
+        let k = if a == 0 {
+            let chosen = children(items, &kids).position(|ch| axis(ch.nat, 0) <= inner + 0.5).unwrap_or(kids.len() - 1);
+            let Some(parent) = items.get_mut(i) else { return };
+            parent.chosen = chosen;
+            chosen
+        } else {
+            it.chosen
+        };
         for (j, &c) in kids.iter().enumerate() {
+            let Some(ch) = items.get_mut(c) else { return };
             if j == k {
-                let ch = &items[c];
-                let s = match ch.size[a].kind {
-                    SizeKind::Fixed => ch.size[a].value,
-                    SizeKind::Grow | SizeKind::Percent => ch.size[a].clamp(inner),
-                    SizeKind::Fit if a == 0 => ch.nat[0].min(inner),
-                    SizeKind::Fit => ch.nat[1],
+                let sizing = axis(ch.size, a);
+                let s = match sizing.kind {
+                    SizeKind::Fixed => sizing.value,
+                    SizeKind::Grow | SizeKind::Percent => sizing.clamp(inner),
+                    SizeKind::Fit if a == 0 => axis(ch.nat, 0).min(inner),
+                    SizeKind::Fit => axis(ch.nat, 1),
                 };
                 assign(items, c, a, s);
             } else {
-                items[c].hidden = true;
+                ch.hidden = true;
                 assign(items, c, a, 0.0);
             }
         }
@@ -558,21 +616,18 @@ fn assign(items: &mut [Item], i: usize, a: usize, size: f32) {
         grid_assign(items, i, &g, a, inner);
         return;
     }
-    if let Some([min, max]) = it.adaptive {
-        let (gap, align, lazy) = (it.flex.gap, it.flex.align, it.lazy);
-        let cw = if a == 0 {
-            let (n, cw) = adaptive_cols(inner, gap, min, max);
-            items[i].cols = vec![cw; n];
-            cw
-        } else {
-            0.0
-        };
+    if it.adaptive.is_some() {
+        let (align, lazy) = (it.flex.align, it.lazy);
+        let cw = adaptive_cols(it).1;
         for c in kids {
-            let ch = &items[c];
-            let s = match (a, lazy) {
-                (0, _) => across_size(ch, 0, cw, align, true, true).min(if ch.size[0].kind == SizeKind::Fixed { f32::MAX } else { cw }),
-                (_, Some(l)) => l.row,
-                _ => across_size(ch, 1, ch.nat[1], align, false, false),
+            let Some(ch) = items.get(c) else { return };
+            let s = if a == 0 {
+                let width = across_size(ch, 0, cw, align, true, true);
+                width.min(if axis(ch.size, 0).kind == SizeKind::Fixed { f32::MAX } else { cw })
+            } else if let Some(l) = lazy {
+                l.row
+            } else {
+                across_size(ch, 1, axis(ch.nat, 1), align, false, false)
             };
             assign(items, c, a, s);
         }
@@ -587,18 +642,24 @@ fn assign(items: &mut [Item], i: usize, a: usize, size: f32) {
     let main = it.main(a) && !(it.wrapping() && a == 0);
     let (align, z, grow) = (it.flex.align, it.flex.axis == FlexAxis::Z, !(it.wrapping() && a == 1));
     let sizes: Vec<f32> = if main {
-        distribute(items, i, &kids, a, inner)
+        distribute(items, it, &kids, a, inner, false)
     } else {
-        kids.iter().map(|&c| across_size(&items[c], a, inner, align, !z, grow)).collect()
+        children(items, &kids).map(|ch| across_size(ch, a, inner, align, !z, grow)).collect()
     };
     if let Some(rest) = rest_sizes(items, i, &kids, a, main, rest_inner.unwrap_or(inner), rest_inner.is_some()) {
         for ((&c, &now), r) in kids.iter().zip(&sizes).zip(rest) {
-            items[c].rest_room[a] = ((r - now).abs() > 0.01).then_some(r);
+            let Some(ch) = items.get_mut(c) else { return };
+            *axis_mut(&mut ch.rest_room, a) = ((r - now).abs() > 0.01).then_some(r);
         }
     }
     for (&c, s) in kids.iter().zip(sizes) {
         assign(items, c, a, s);
     }
+}
+
+/// Invalid weights count as the default unit share. Sum in f64 so even f32::MAX shares stay proportional.
+fn grow_weight(s: Sizing) -> f64 {
+    if s.value.is_finite() && s.value > 0.0 { f64::from(s.value) } else { 1.0 }
 }
 
 /// A `Grid`'s columns on the width pass (Grow columns share what is spare; too little shrinks the rest), then each row and
@@ -607,43 +668,47 @@ fn grid_assign(items: &mut [Item], i: usize, g: &GridSpec, a: usize, inner: f32)
     let rows = grid_rows(items, i);
     if a == 0 {
         let mut cols = grid_cols(items, g, &rows);
-        let gaps = g.hgap * cols.len().saturating_sub(1) as f32;
+        let gaps = g.hgap * count_f32(cols.len().saturating_sub(1));
         let free = inner - gaps - cols.iter().sum::<f32>();
-        let kind = |j: usize| g.cols.get(j).map_or(SizeKind::Fit, |(_, s)| s.kind);
         if free > 0.0 {
-            let grow: Vec<usize> = (0..cols.len()).filter(|&j| kind(j) == SizeKind::Grow).collect();
-            let total: f32 = grow.iter().map(|&j| g.cols[j].1.value.max(f32::from(g.cols[j].1.value <= 0.0))).sum();
-            for &j in &grow {
-                let s = g.cols[j].1;
-                cols[j] = s.clamp(cols[j] + free * s.value.max(f32::from(s.value <= 0.0)) / total);
+            let grow = g.cols.iter().take(cols.len()).filter(|(_, s)| s.kind == SizeKind::Grow);
+            let total: f64 = grow.map(|(_, s)| grow_weight(*s)).sum();
+            for (width, &(_, s)) in cols.iter_mut().zip(&g.cols) {
+                if s.kind == SizeKind::Grow {
+                    *width = s.clamp(*width + narrow_f32(f64::from(free) * grow_weight(s) / total));
+                }
             }
         } else if free < 0.0 {
-            let soft: Vec<usize> = (0..cols.len()).filter(|&j| kind(j) != SizeKind::Fixed).collect();
-            let total: f32 = soft.iter().map(|&j| cols[j]).sum();
+            let soft = |j: usize| g.cols.get(j).map_or(true, |(_, s)| s.kind != SizeKind::Fixed);
+            let total: f32 = cols.iter().enumerate().filter(|(j, _)| soft(*j)).map(|(_, &w)| w).sum();
             if total > 0.0 {
-                for &j in &soft {
-                    let min = g.cols.get(j).map_or(0.0, |(_, s)| s.min);
-                    cols[j] = (cols[j] + free * cols[j] / total).max(min);
+                for (j, width) in cols.iter_mut().enumerate() {
+                    if soft(j) {
+                        let min = g.cols.get(j).map_or(0.0, |(_, s)| s.min);
+                        *width = (*width + free * *width / total).max(min);
+                    }
                 }
             }
         }
-        items[i].cols.clone_from(&cols);
+        let Some(parent) = items.get_mut(i) else { return };
+        parent.cols.clone_from(&cols);
         for (r, cells) in rows {
+            let Some(row) = items.get_mut(r) else { return };
             let Some(cells) = cells else {
-                let s = across_size(&items[r], 0, inner, Align::Stretch, true, true);
+                let s = across_size(row, 0, inner, Align::Stretch, true, true);
                 assign(items, r, 0, s);
                 continue;
             };
-            items[r].set_dim(0, inner);
+            row.set_dim(0, inner);
             for c in layered(items, r) {
                 assign(items, c, 0, inner);
             }
             for (j, &c) in cells.iter().enumerate() {
                 let col = cols.get(j).copied().unwrap_or(0.0);
                 let align = g.cols.get(j).map_or(g.align, |(al, _)| *al);
-                let ch = &items[c];
+                let Some(ch) = items.get(c) else { return };
                 let s = across_size(ch, 0, col, align, true, true);
-                let s = if ch.size[0].kind == SizeKind::Fixed { s } else { s.min(col) };
+                let s = if axis(ch.size, 0).kind == SizeKind::Fixed { s } else { s.min(col) };
                 assign(items, c, 0, s);
             }
         }
@@ -654,13 +719,15 @@ fn grid_assign(items: &mut [Item], i: usize, g: &GridSpec, a: usize, inner: f32)
                 assign(items, r, 1, h);
                 continue;
             };
-            items[r].set_dim(1, h);
+            let Some(row) = items.get_mut(r) else { return };
+            row.set_dim(1, h);
+            let inner_h = h - row.pads(1);
             for c in layered(items, r) {
                 assign(items, c, 1, h);
             }
-            let inner_h = h - items[r].pads(1);
             for c in cells {
-                let s = across_size(&items[c], 1, inner_h, g.valign, true, true);
+                let Some(ch) = items.get(c) else { return };
+                let s = across_size(ch, 1, inner_h, g.valign, true, true);
                 assign(items, c, 1, s);
             }
         }
@@ -671,101 +738,99 @@ fn grid_assign(items: &mut [Item], i: usize, g: &GridSpec, a: usize, inner: f32)
 /// `inner`, the container's room at rest (`moved`: it differs from its room now), with each of `kids` whose `RestSize`
 /// is along this main axis held at it ([`distribute`] with those as fixed lengths). None when nothing moves here or above,
 /// so the sizes they have now are their sizes at rest.
-fn rest_sizes(items: &mut [Item], i: usize, kids: &[usize], a: usize, main: bool, inner: f32, moved: bool) -> Option<Vec<f32>> {
-    let moving: Vec<(usize, f32)> = kids
-        .iter()
-        .filter(|_| main)
-        .filter_map(|&c| items[c].rest.map(|r| (c, r)))
-        .filter(|&(c, r)| items[c].size[a].kind != SizeKind::Fixed || (items[c].size[a].value - r).abs() > 0.01)
-        .collect();
-    if moving.is_empty() && !moved {
+fn rest_sizes(items: &[Item], i: usize, kids: &[usize], a: usize, main: bool, inner: f32, moved: bool) -> Option<Vec<f32>> {
+    let it = items.get(i)?;
+    if !moved && !(main && children(items, kids).any(|ch| moving_size(ch, a).is_some())) {
         return None;
     }
-    if !main {
-        let it = &items[i];
-        let (align, z, grow) = (it.flex.align, it.flex.axis == FlexAxis::Z, !(it.wrapping() && a == 1));
-        return Some(kids.iter().map(|&c| across_size(&items[c], a, inner, align, !z, grow)).collect());
+    if main {
+        return Some(distribute(items, it, kids, a, inner, true));
     }
-    let held: Vec<(usize, Sizing)> = moving.iter().map(|&(c, _)| (c, items[c].size[a])).collect();
-    for &(c, r) in &moving {
-        items[c].size[a] = Sizing::fixed(r);
-    }
-    let sizes = distribute(items, i, kids, a, inner);
-    for (c, s) in held {
-        items[c].size[a] = s;
-    }
-    Some(sizes)
+    let (align, z, grow) = (it.flex.align, it.flex.axis == FlexAxis::Z, !(it.wrapping() && a == 1));
+    Some(children(items, kids).map(|ch| across_size(ch, a, inner, align, !z, grow)).collect())
 }
 
-/// Main-axis sizes of `kids` (the flow children of `i`): bases, then free room to Grow by weight, or a deficit shrunk off
+/// A moving child's fixed size for the at-rest pass, without temporarily overwriting its sizing.
+fn moving_size(ch: &Item, a: usize) -> Option<Sizing> {
+    let s = axis(ch.size, a);
+    ch.rest.filter(|&r| s.kind != SizeKind::Fixed || (s.value - r).abs() > 0.01).map(Sizing::fixed)
+}
+
+/// Main-axis sizes of the flow children: bases, then free room to Grow by weight, or a deficit shrunk off
 /// the rest, the lowest `LayoutPriority` first, each down to its floor before the next gives any.
-fn distribute(items: &[Item], i: usize, kids: &[usize], a: usize, inner: f32) -> Vec<f32> {
-    let it = &items[i];
-    let gaps = it.flex.gap * kids.len().saturating_sub(1) as f32;
-    let mut sizes: Vec<f32> = kids
-        .iter()
-        .map(|&c| {
-            let ch = &items[c];
-            let s = ch.size[a];
+fn distribute(items: &[Item], it: &Item, kids: &[usize], a: usize, inner: f32, at_rest: bool) -> Vec<f32> {
+    let gaps = it.flex.gap * count_f32(kids.len().saturating_sub(1));
+    let sizing = |ch: &Item| {
+        let size = axis(ch.size, a);
+        if at_rest { moving_size(ch, a).unwrap_or(size) } else { size }
+    };
+    let mut sizes: Vec<f32> = children(items, kids)
+        .map(|ch| {
+            let s = sizing(ch);
             match s.kind {
                 SizeKind::Fixed => s.value,
                 SizeKind::Percent => s.clamp(s.value * inner),
-                SizeKind::Fit => ch.nat[a],
-                SizeKind::Grow if ch.fixed[a] => ch.nat[a],
+                SizeKind::Fit => axis(ch.nat, a),
+                SizeKind::Grow if axis(ch.fixed, a) => axis(ch.nat, a),
                 SizeKind::Grow => s.min,
             }
         })
         .collect();
     let mut free = inner - gaps - sizes.iter().sum::<f32>();
     if free > 0.0 {
-        let mut open: Vec<usize> = (0..kids.len()).filter(|&k| items[kids[k]].size[a].kind == SizeKind::Grow && !items[kids[k]].fixed[a]).collect();
+        let mut open: Vec<_> = children(items, kids).zip(&mut sizes)
+            .filter_map(|(ch, size)| {
+                let s = sizing(ch);
+                (s.kind == SizeKind::Grow && !axis(ch.fixed, a)).then_some((s, size))
+            })
+            .collect();
         while free > 0.01 && !open.is_empty() {
-            let weight = |k: usize| items[kids[k]].size[a].value.max(0.0).max(f32::from(items[kids[k]].size[a].value <= 0.0));
-            let total: f32 = open.iter().map(|&k| weight(k)).sum();
+            let total: f64 = open.iter().map(|(s, _)| grow_weight(*s)).sum();
             let mut spent = 0.0;
-            let mut capped = Vec::new();
-            for &k in &open {
-                let s = items[kids[k]].size[a];
-                let want = sizes[k] + free * weight(k) / total;
+            let before = open.len();
+            open.retain_mut(|(s, size)| {
+                let want = **size + narrow_f32(f64::from(free) * grow_weight(*s) / total);
                 let got = if s.max > 0.0 { want.min(s.max) } else { want };
-                if s.max > 0.0 && want >= s.max {
-                    capped.push(k);
-                }
-                spent += got - sizes[k];
-                sizes[k] = got;
-            }
+                spent += got - **size;
+                **size = got;
+                !(s.max > 0.0 && want >= s.max)
+            });
             free -= spent;
-            open.retain(|k| !capped.contains(k));
-            if capped.is_empty() {
+            if before == open.len() {
                 break;
             }
         }
     } else if free < -0.01 && !it.scrolls {
-        let soft = |k: usize| matches!(items[kids[k]].size[a].kind, SizeKind::Fit | SizeKind::Grow) && !items[kids[k]].fixed[a];
-        let mut levels: Vec<f32> = (0..kids.len()).filter(|&k| soft(k)).map(|k| items[kids[k]].priority).collect();
-        levels.sort_by(f32::total_cmp);
-        levels.dedup();
-        for level in levels {
-            let mut shrinkable: Vec<usize> = (0..kids.len()).filter(|&k| soft(k) && items[kids[k]].priority == level).collect();
+        let mut order: Vec<_> = children(items, kids).zip(&mut sizes)
+            .filter(|(ch, _)| matches!(sizing(ch).kind, SizeKind::Fit | SizeKind::Grow) && !axis(ch.fixed, a))
+            .collect();
+        order.sort_by(|(a, _), (b, _)| a.priority.total_cmp(&b.priority));
+        let mut remaining = order.into_iter().peekable();
+        let mut shrinkable = Vec::new();
+        while let Some((ch, size)) = remaining.next() {
+            shrinkable.clear();
+            shrinkable.push((ch, size));
+            while remaining.peek().is_some_and(|(next, _)| ch.priority == next.priority) {
+                if let Some(entry) = remaining.next() {
+                    shrinkable.push(entry);
+                }
+            }
             while free < -0.01 && !shrinkable.is_empty() {
-                let total: f32 = shrinkable.iter().map(|&k| sizes[k]).sum();
+                let total: f32 = shrinkable.iter().map(|(_, size)| **size).sum();
                 if total <= 0.0 {
                     break;
                 }
-                let mut floored = Vec::new();
+                let before = shrinkable.len();
                 let deficit = -free;
-                for &k in &shrinkable {
-                    let min = items[kids[k]].floor[a];
-                    let want = sizes[k] - deficit * sizes[k] / total;
-                    if want <= min {
-                        floored.push(k);
-                    }
-                    let got = want.max(min).min(sizes[k]);
-                    free += sizes[k] - got;
-                    sizes[k] = got;
-                }
-                shrinkable.retain(|k| !floored.contains(k));
-                if floored.is_empty() {
+                shrinkable.retain_mut(|(child, size)| {
+                    let min = axis(child.floor, a);
+                    let want = **size - deficit * **size / total;
+                    let got = want.max(min).min(**size);
+                    free += **size - got;
+                    **size = got;
+                    want > min
+                });
+                if before == shrinkable.len() {
                     break;
                 }
             }
@@ -788,46 +853,52 @@ fn across(align: Align, room: f32, size: f32) -> f32 {
 
 /// The first (`k` 0) or last (`k` 1) baseline of the placed subtree under `i`, in window points.
 fn placed_baseline(items: &[Item], i: usize, k: usize) -> Option<f32> {
-    let it = &items[i];
-    let kids: Vec<usize> = flow(items, i).into_iter().filter(|&c| !items[c].hidden).collect();
+    let it = items.get(i)?;
+    let kids: Vec<usize> = flow(items, i).into_iter().filter(|&c| items.get(c).is_some_and(|ch| !ch.hidden)).collect();
     if kids.is_empty() {
-        return (it.baseline[k] > 0.0).then(|| it.out.y + it.pad[2] + it.baseline[k]);
+        let [_, _, top, _] = it.pad;
+        let baseline = axis(it.baseline, k);
+        return (baseline > 0.0).then(|| it.out.y + top + baseline);
     }
     if k == 0 { kids.iter().find_map(|&c| placed_baseline(items, c, 0)) } else { kids.iter().rev().find_map(|&c| placed_baseline(items, c, 1)) }
 }
 
 fn place(items: &mut [Item], i: usize, view: [f32; 4]) {
-    let (flex, pad, scroll, centre, x0, y0, w, h) = {
-        let it = &items[i];
-        (it.flex, it.pad, it.scroll, it.centre, it.out.x, it.out.y, it.out.w, it.out.h)
-    };
-    let view = if items[i].clip { [view[0].max(x0), view[1].max(y0), view[2].min(x0 + w), view[3].min(y0 + h)] } else { view };
+    let Some(it) = items.get(i) else { return };
+    let (flex, centre) = (it.flex, it.centre);
+    let [left, right, top, bottom] = it.pad;
+    let [sx, sy] = it.scroll;
+    let (x0, y0, w, h) = (it.out.x, it.out.y, it.out.w, it.out.h);
+    let [x1, y1, x2, y2] = view;
+    let view = if it.clip { [x1.max(x0), y1.max(y0), x2.min(x0 + w), y2.min(y0 + h)] } else { view };
     for c in layered(items, i) {
-        items[c].out.x = x0;
-        items[c].out.y = y0;
+        let Some(child) = items.get_mut(c) else { return };
+        child.out.x = x0;
+        child.out.y = y0;
         place(items, c, view);
     }
     let kids = flow(items, i);
-    let (ox, oy) = (x0 + pad[0] - scroll[0], y0 + pad[2] - scroll[1]);
-    let (iw, ih) = ((w - pad[0] - pad[1]).max(0.0), (h - pad[2] - pad[3]).max(0.0));
+    let (ox, oy) = (x0 + left - sx, y0 + top - sy);
+    let (iw, ih) = ((w - left - right).max(0.0), (h - top - bottom).max(0.0));
+    let Some(it) = items.get(i) else { return };
     if kids.is_empty() {
         // A `Lazy` container with no rows made yet still says which are in view, or none would ever be made.
-        if items[i].lazy.is_some() {
+        if it.lazy.is_some() {
             lazy_place(items, i, &kids, [ox, oy, iw, ih], view);
         }
         return;
     }
     let mut done = vec![false; kids.len()];
-    if items[i].fits {
+    if it.fits {
         for &c in &kids {
-            let (cw, ch) = (items[c].out.w, items[c].out.h);
-            items[c].out.x = ox + across(flex.align, iw, cw);
-            items[c].out.y = oy + across(flex.align, ih, ch);
+            let Some(child) = items.get_mut(c) else { return };
+            child.out.x = ox + across(flex.align, iw, child.out.w);
+            child.out.y = oy + across(flex.align, ih, child.out.h);
         }
-    } else if let Some(g) = items[i].grid.clone() {
+    } else if let Some(g) = it.grid.clone() {
         grid_place(items, i, &g, [ox, oy], view);
         return;
-    } else if items[i].adaptive.is_some() || items[i].lazy.is_some() {
+    } else if it.adaptive.is_some() || it.lazy.is_some() {
         lazy_place(items, i, &kids, [ox, oy, iw, ih], view);
     } else {
         match flex.axis {
@@ -840,54 +911,60 @@ fn place(items: &mut [Item], i: usize, view: [f32; 4]) {
                     Justify::Start | Justify::SpaceBetween => Align::Start,
                 };
                 for &c in &kids {
-                    let (cw, ch, g) = (items[c].out.w, items[c].out.h, items[c].guide);
-                    let (ax, ay) = items[c].align_self.map_or((flex.align, down), |a| (a, a));
-                    items[c].out.x = ox + across(ax, iw, cw) - g[0];
-                    items[c].out.y = oy + across(ay, ih, ch) - g[1];
+                    let Some(child) = items.get_mut(c) else { return };
+                    let [gx, gy] = child.guide;
+                    let (ax, ay) = child.align_self.map_or((flex.align, down), |a| (a, a));
+                    child.out.x = ox + across(ax, iw, child.out.w) - gx;
+                    child.out.y = oy + across(ay, ih, child.out.h) - gy;
                 }
             }
             FlexAxis::Row if flex.wrap => {
                 let mut y = oy;
                 let ls = lines(items, i);
                 for line in ls {
-                    let lh = line.iter().map(|&c| items[c].out.h).fold(0.0, f32::max);
+                    let lh = children(items, &line).map(|child| child.out.h).fold(0.0, f32::max);
                     let mut x = ox;
                     for c in line {
-                        let al = items[c].align_self.unwrap_or(flex.align);
-                        items[c].out.x = x;
-                        items[c].out.y = y + across(al, lh, items[c].out.h) - items[c].guide[1];
-                        x += items[c].out.w + flex.gap;
+                        let Some(child) = items.get_mut(c) else { return };
+                        let al = child.align_self.unwrap_or(flex.align);
+                        let [_, gy] = child.guide;
+                        child.out.x = x;
+                        child.out.y = y + across(al, lh, child.out.h) - gy;
+                        x += child.out.w + flex.gap;
                     }
                     y += lh + flex.gap;
                 }
             }
-            axis => {
-                let a = usize::from(axis == FlexAxis::Column);
-                let sizes: Vec<f32> = kids.iter().map(|&c| items[c].dim(a)).collect();
-                let used: f32 = sizes.iter().sum::<f32>() + flex.gap * (kids.len() - 1) as f32;
+            FlexAxis::Row | FlexAxis::Column => {
+                let a = usize::from(flex.axis == FlexAxis::Column);
+                let gaps = count_f32(kids.len().saturating_sub(1));
+                let used = children(items, &kids).map(|child| child.dim(a)).sum::<f32>() + flex.gap * gaps;
                 let room = if a == 0 { iw } else { ih };
                 let free = (room - used).max(0.0);
-                let lead = if a == 0 { pad[0] } else { pad[2] };
-                let (mut at, step) = match (centre, flex.justify) {
-                    (Some(c), _) => ((c * if a == 0 { w } else { h } - used / 2.0 - lead).clamp(0.0, free), flex.gap),
-                    (None, Justify::Start) => (0.0, flex.gap),
-                    (None, Justify::Center) => (free / 2.0, flex.gap),
-                    (None, Justify::End) => (free, flex.gap),
-                    (None, Justify::SpaceBetween) if kids.len() > 1 => (0.0, flex.gap + free / (kids.len() - 1) as f32),
-                    (None, Justify::SpaceBetween) => (0.0, flex.gap),
+                let lead = if a == 0 { left } else { top };
+                let (mut at, step) = if let Some(c) = centre {
+                    ((c * if a == 0 { w } else { h } - used / 2.0 - lead).clamp(0.0, free), flex.gap)
+                } else {
+                    match flex.justify {
+                        Justify::Center => (free / 2.0, flex.gap),
+                        Justify::End => (free, flex.gap),
+                        Justify::SpaceBetween if gaps > 0.0 => (0.0, flex.gap + free / gaps),
+                        Justify::Start | Justify::SpaceBetween => (0.0, flex.gap),
+                    }
                 };
                 let cross_room = if a == 0 { ih } else { iw };
-                for (&c, s) in kids.iter().zip(sizes) {
-                    let al = items[c].align_self.unwrap_or(flex.align);
-                    let cross = across(al, cross_room, items[c].dim(1 - a)) - items[c].guide[1 - a];
+                for &c in &kids {
+                    let Some(child) = items.get_mut(c) else { return };
+                    let al = child.align_self.unwrap_or(flex.align);
+                    let cross = across(al, cross_room, child.dim(1 - a)) - axis(child.guide, 1 - a);
                     if a == 0 {
-                        items[c].out.x = ox + at;
-                        items[c].out.y = oy + cross;
+                        child.out.x = ox + at;
+                        child.out.y = oy + cross;
                     } else {
-                        items[c].out.x = ox + cross;
-                        items[c].out.y = oy + at;
+                        child.out.x = ox + cross;
+                        child.out.y = oy + at;
                     }
-                    at += s + step;
+                    at += child.dim(a) + step;
                 }
                 if a == 0 {
                     baseline_align(items, &kids, flex.align, oy, view, &mut done);
@@ -908,20 +985,22 @@ fn baseline_align(items: &mut [Item], kids: &[usize], align: Align, oy: f32, vie
     let which = |al: Align| match al {
         Align::FirstBaseline => Some(0),
         Align::LastBaseline => Some(1),
-        _ => None,
+        Align::Start | Align::Center | Align::End | Align::Stretch => None,
     };
-    let mut on: Vec<(usize, usize, f32)> = Vec::new();
-    for (n, &c) in kids.iter().enumerate() {
-        let Some(k) = which(items[c].align_self.unwrap_or(align)) else { continue };
+    let mut on: Vec<(usize, f32)> = Vec::new();
+    for (&c, placed) in kids.iter().zip(done) {
+        let Some(child) = items.get(c) else { return };
+        let Some(k) = which(child.align_self.unwrap_or(align)) else { continue };
         place(items, c, view);
-        done[n] = true;
-        let top = items[c].out.y;
-        let b = placed_baseline(items, c, k).map_or(items[c].out.h, |b| b - top);
-        on.push((c, k, b));
+        *placed = true;
+        let Some(child) = items.get(c) else { return };
+        let b = placed_baseline(items, c, k).map_or(child.out.h, |b| b - child.out.y);
+        on.push((c, b));
     }
-    let line = on.iter().map(|&(_, _, b)| b).fold(0.0, f32::max);
-    for (c, _, b) in on {
-        let dy = oy + line - b - items[c].out.y;
+    let line = on.iter().map(|&(_, b)| b).fold(0.0, f32::max);
+    for (c, b) in on {
+        let Some(child) = items.get(c) else { return };
+        let dy = oy + line - b - child.out.y;
         if dy != 0.0 {
             shift(items, c, 0.0, dy);
         }
@@ -930,33 +1009,39 @@ fn baseline_align(items: &mut [Item], kids: &[usize], align: Align, oy: f32, vie
 
 /// A `Grid`'s rows down its column and cells across, each cell aligned in its column (`ox`, `oy` its content's corner).
 fn grid_place(items: &mut [Item], i: usize, g: &GridSpec, [ox, oy]: [f32; 2], view: [f32; 4]) {
-    let cols = items[i].cols.clone();
+    let Some(it) = items.get(i) else { return };
+    let cols = it.cols.clone();
+    let rows = grid_rows(items, i);
     let mut y = oy;
-    for (r, cells) in grid_rows(items, i) {
-        items[r].out.x = ox;
-        items[r].out.y = y;
-        let rh = items[r].out.h;
+    for &(r, ref cells) in &rows {
+        let Some(row) = items.get_mut(r) else { return };
+        row.out.x = ox;
+        row.out.y = y;
+        let rh = row.out.h;
         if let Some(cells) = cells {
-            let (rx, ry) = (ox + items[r].pad[0], y + items[r].pad[2]);
-            let inner_h = rh - items[r].pads(1);
-            let mut x = rx;
+            let [left, _, top, _] = row.pad;
+            let ry = y + top;
+            let inner_h = rh - row.pads(1);
+            let mut x = ox + left;
             for (j, &c) in cells.iter().enumerate() {
+                let Some(child) = items.get_mut(c) else { return };
                 let col = cols.get(j).copied().unwrap_or(0.0);
-                let al = items[c].align_self.unwrap_or(g.cols.get(j).map_or(g.align, |(al, _)| *al));
-                let (cw, ch, gd) = (items[c].out.w, items[c].out.h, items[c].guide);
-                items[c].out.x = x + across(al, col, cw) - gd[0];
-                items[c].out.y = ry + across(g.valign, inner_h, ch) - gd[1];
+                let al = child.align_self.unwrap_or(g.cols.get(j).map_or(g.align, |(al, _)| *al));
+                let [gx, gy] = child.guide;
+                child.out.x = x + across(al, col, child.out.w) - gx;
+                child.out.y = ry + across(g.valign, inner_h, child.out.h) - gy;
                 x += col + g.hgap;
             }
             for c in layered(items, r) {
-                items[c].out.x = ox;
-                items[c].out.y = y;
+                let Some(child) = items.get_mut(c) else { return };
+                child.out.x = ox;
+                child.out.y = y;
             }
         }
         y += rh + g.vgap;
     }
     // Rows that are GridRows hold cells placed above; place their subtrees (a spanning row lays itself out).
-    for (r, cells) in grid_rows(items, i) {
+    for (r, cells) in rows {
         match cells {
             Some(cells) => {
                 for c in layered(items, r).into_iter().chain(cells) {
@@ -971,39 +1056,44 @@ fn grid_place(items: &mut [Item], i: usize, g: &GridSpec, [ox, oy]: [f32; 2], vi
 /// The children of a `GridColumns` or `Lazy` container: row by row in its columns (one column for a plain lazy stack), a
 /// lazy child at the row its `LazyIndex` says. A lazy container also says which rows are in `view`.
 fn lazy_place(items: &mut [Item], i: usize, kids: &[usize], [ox, oy, iw, ih]: [f32; 4], view: [f32; 4]) {
-    let (flex, lazy) = (items[i].flex, items[i].lazy);
-    let a = if items[i].adaptive.is_some() { 1 } else { items[i].main_axis() };
-    let n = items[i].cols.len().max(1);
-    let cw = items[i].cols.first().copied().unwrap_or(if a == 1 { iw } else { ih });
-    if let Some(l) = lazy {
-        let start = if a == 0 { ox } else { oy };
-        let (lo, hi) = if a == 0 { (view[0] - start, view[2] - start) } else { (view[1] - start, view[3] - start) };
-        items[i].range = Some(lazy_range(lo, hi, l.row, flex.gap, l.count, n as u32, l.overscan));
+    let Some(it) = items.get_mut(i) else { return };
+    let flex = it.flex;
+    let adaptive = it.adaptive.is_some();
+    let a = if adaptive { 1 } else { it.main_axis() };
+    let (n, cw) = adaptive_cols(it);
+    if let Some(l) = it.lazy {
+        let [x1, y1, x2, y2] = view;
+        let (lo, hi) = if a == 0 { (x1 - ox, x2 - ox) } else { (y1 - oy, y2 - oy) };
+        let cols = u32::try_from(n).unwrap_or(u32::MAX);
+        it.range = Some(lazy_range(lo, hi, l.row, flex.gap, l.count, cols, l.overscan));
+        let room = if adaptive { cw } else if a == 1 { iw } else { ih };
         for (k, &c) in kids.iter().enumerate() {
-            let idx = items[c].lazy_index.unwrap_or(k as u32) as usize;
+            let Some(child) = items.get_mut(c) else { return };
+            let idx = child.lazy_index.map_or(k, |idx| usize::try_from(idx).unwrap_or(usize::MAX));
             let (r, col) = (idx / n, idx % n);
-            let main = r as f32 * (l.row + flex.gap);
-            let cross = if items[i].adaptive.is_some() { col as f32 * (cw + flex.gap) } else { 0.0 };
-            let al = items[c].align_self.unwrap_or(flex.align);
-            let room = if items[i].adaptive.is_some() { cw } else if a == 1 { iw } else { ih };
-            let off = cross + across(al, room, items[c].dim(1 - a)) - items[c].guide[1 - a];
+            let main = count_f32(r) * (l.row + flex.gap);
+            let cross = if adaptive { count_f32(col) * (cw + flex.gap) } else { 0.0 };
+            let al = child.align_self.unwrap_or(flex.align);
+            let off = cross + across(al, room, child.dim(1 - a)) - axis(child.guide, 1 - a);
             if a == 1 {
-                items[c].out.x = ox + off;
-                items[c].out.y = oy + main;
+                child.out.x = ox + off;
+                child.out.y = oy + main;
             } else {
-                items[c].out.x = ox + main;
-                items[c].out.y = oy + off;
+                child.out.x = ox + main;
+                child.out.y = oy + off;
             }
         }
         return;
     }
     let mut y = oy;
     for row in kids.chunks(n) {
-        let rh = row.iter().map(|&c| items[c].out.h).fold(0.0, f32::max);
+        let rh = children(items, row).map(|child| child.out.h).fold(0.0, f32::max);
         for (col, &c) in row.iter().enumerate() {
-            let al = items[c].align_self.unwrap_or(flex.align);
-            items[c].out.x = ox + col as f32 * (cw + flex.gap) + across(al, cw, items[c].out.w) - items[c].guide[0];
-            items[c].out.y = y - items[c].guide[1];
+            let Some(child) = items.get_mut(c) else { return };
+            let [gx, gy] = child.guide;
+            let al = child.align_self.unwrap_or(flex.align);
+            child.out.x = ox + count_f32(col) * (cw + flex.gap) + across(al, cw, child.out.w) - gx;
+            child.out.y = y - gy;
         }
         y += rh + flex.gap;
     }
@@ -1015,22 +1105,23 @@ fn lazy_place(items: &mut [Item], i: usize, kids: &[usize], [ox, oy, iw, ih]: [f
 /// NSMenu flip and shift against the screen.
 #[must_use]
 pub fn anchored(anchor: Laid, size: [f32; 2], side: Side, room: [f32; 4]) -> [f32; 2] {
-    let (edge, nudge) = (side.edge, [side.dx, side.dy]);
+    let (edge, dx, dy) = (side.edge, side.dx, side.dy);
+    let [w, h] = size;
     let [rx, ry, rw, rh] = room;
     // Along the edge: from the anchor's start, by how much the overlay's start sits past it.
     let along = |room: f32, len: f32| match side.align {
         Align::Center => (room - len) / 2.0,
         Align::End => room - len,
-        _ => 0.0,
+        Align::Start | Align::Stretch | Align::FirstBaseline | Align::LastBaseline => 0.0,
     };
-    let (ax, ay) = (anchor.x + along(anchor.w, size[0]), anchor.y + along(anchor.h, size[1]));
+    let (ax, ay) = (anchor.x + along(anchor.w, w), anchor.y + along(anchor.h, h));
     let at = |e: Opens| match e {
-        Opens::Bottom => [ax + nudge[0], anchor.y + anchor.h + nudge[1]],
-        Opens::Top => [ax + nudge[0], anchor.y - size[1] - nudge[1]],
-        Opens::Right => [anchor.x + anchor.w + nudge[0], ay + nudge[1]],
-        Opens::Left => [anchor.x - size[0] - nudge[0], ay + nudge[1]],
+        Opens::Bottom => [ax + dx, anchor.y + anchor.h + dy],
+        Opens::Top => [ax + dx, anchor.y - h - dy],
+        Opens::Right => [anchor.x + anchor.w + dx, ay + dy],
+        Opens::Left => [anchor.x - w - dx, ay + dy],
     };
-    let fits = |p: [f32; 2]| p[0] >= rx && p[1] >= ry && p[0] + size[0] <= rx + rw && p[1] + size[1] <= ry + rh;
+    let fits = |[x, y]: [f32; 2]| x >= rx && y >= ry && x + w <= rx + rw && y + h <= ry + rh;
     let flipped = match edge {
         Opens::Bottom => Opens::Top,
         Opens::Top => Opens::Bottom,
@@ -1041,14 +1132,16 @@ pub fn anchored(anchor: Laid, size: [f32; 2], side: Side, room: [f32; 4]) -> [f3
     if !fits(p) && fits(at(flipped)) {
         p = at(flipped);
     }
-    [p[0].min(rx + rw - size[0]).max(rx), p[1].min(ry + rh - size[1]).max(ry)]
+    let [x, y] = p;
+    [x.min(rx + rw - w).max(rx), y.min(ry + rh - h).max(ry)]
 }
 
 /// Move the subtree under `i` by `(dx, dy)` (an overlay root placed after its own pass).
 pub fn shift(items: &mut [Item], i: usize, dx: f32, dy: f32) {
-    items[i].out.x += dx;
-    items[i].out.y += dy;
-    for c in items[i].children.clone() {
+    let Some(it) = items.get_mut(i) else { return };
+    it.out.x += dx;
+    it.out.y += dy;
+    for c in it.children.clone() {
         shift(items, c, dx, dy);
     }
 }
@@ -1293,6 +1386,7 @@ mod tests {
         assert_eq!(lazy_range(23_000.0, 30_000.0, 20.0, 4.0, 1000, 1, 1), (957, 1000));
         assert_eq!(lazy_range(0.0, 100.0, 20.0, 4.0, 0, 1, 1), (0, 0));
         assert_eq!(lazy_range(100.0, 50.0, 20.0, 4.0, 10, 1, 1), (0, 0));
+        assert_eq!(lazy_range(5_000_000_000.0, 6_000_000_000.0, 1.0, 0.0, u32::MAX, 1, 1), (0, 0));
     }
 
     /// A lazy column of 10 000 rows inside a 100-point scroll clip, scrolled 2 400 points: the container is as tall as all

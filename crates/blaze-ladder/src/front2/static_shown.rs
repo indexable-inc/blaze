@@ -57,25 +57,27 @@ pub(super) fn static_name(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut at = 0usize;
     let mut after_static = false;
-    while at < bytes.len() {
-        let c = bytes[at];
+    while let Some(&c) = bytes.get(at) {
         if c == b'"' {
             at += 1;
-            while at < bytes.len() && bytes[at] != b'"' {
-                at += if bytes[at] == b'\\' { 2 } else { 1 };
+            while let Some(&byte) = bytes.get(at) {
+                if byte == b'"' {
+                    break;
+                }
+                at += if byte == b'\\' { 2 } else { 1 };
             }
             at += 1;
             continue;
         }
         if c == b'/' && bytes.get(at + 1) == Some(&b'/') {
-            while at < bytes.len() && bytes[at] != b'\n' {
+            while bytes.get(at).is_some_and(|&byte| byte != b'\n') {
                 at += 1;
             }
             continue;
         }
         if c.is_ascii_alphanumeric() || c == b'_' {
             let start = at;
-            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' || bytes[at] >= 0x80) {
+            while bytes.get(at).is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80) {
                 at += 1;
             }
             let word = text.get(start..at)?;

@@ -52,6 +52,7 @@ pub enum ShelfPinError<'t> {
     /// A row is there but `field` is missing or not of its form (`names` unsorted, a `member`
     /// with no top folder or outside [`SHELF_MEMBERS`], a `sha256` not 64 hex digits).
     Malformed { target: &'t str, program: &'t str, field: &'static str },
+    BadDigest { target: &'t str, program: &'t str, error: blaze_hex::DecodeError },
     /// The extracted member's SHA-256 is not its row's: it is not placed.
     Differs { target: &'t str, member: &'t str, want: [u8; 32], got: [u8; 32] },
 }
@@ -71,6 +72,7 @@ impl core::fmt::Display for ShelfPinError<'_> {
             ShelfPinError::Malformed { target, program, field } => {
                 write!(f, "{CLANG_PATH}: {target}'s shelf program `{program}` has no `{field}` of its form (shelf-pins)")
             }
+            ShelfPinError::BadDigest { target, program, error } => write!(f, "{CLANG_PATH}: {target} shelf program {program} sha256: {error}"),
             ShelfPinError::Differs { target, member, want, got } => write!(
                 f,
                 "{member}: sha256 {} after extraction, but {CLANG_PATH}'s `shelf_programs` for {target} pins {}: it is not placed on the shelf (shelf-pins)",
@@ -89,7 +91,29 @@ fn table<'t>(text: &'t str, target: &'t str) -> Result<(&'t str, &'t str), Shelf
         return Err(ShelfPinError::NoTable { target });
     }
     let names = scalar(row, "names").ok_or(ShelfPinError::Malformed { target, program: "", field: "names" })?;
+    // Every lookup (including single-program grants and placement) needs the same
+    // unambiguous index. Its size is bounded by the fixed shelf member lists.
+    let mut last = "";
+    for (index, name) in names.split(' ').enumerate() {
+        if name <= last || index >= SHELF_MEMBERS.len() + SHELF_MEMBERS_LINUX.len() {
+            return Err(ShelfPinError::Malformed { target, program: name, field: "names" });
+        }
+        last = name;
+    }
     Ok((row, names))
+}
+
+fn member_path<'t>(member: &'t str, program: &str) -> Option<&'t str> {
+    let (top, rest) = member.split_once('/')?;
+    if matches!(top, "" | "." | "..")
+        || top.contains(['\\', ':'])
+        || top.chars().any(char::is_control)
+        || rest.rsplit('/').next() != Some(program)
+        || !(SHELF_MEMBERS.contains(&rest) || SHELF_MEMBERS_LINUX.contains(&rest))
+    {
+        return None;
+    }
+    Some(rest)
 }
 
 /// The row `program` of `target`'s table in `row` (one name of `names`).
@@ -100,19 +124,9 @@ fn program_row<'t>(row: &'t str, target: &'t str, program: &'t str) -> Result<Sh
         return Err(malformed("object"));
     }
     let member = scalar(body, "member").ok_or(malformed("member"))?;
-    let shelf_path = match member.split_once('/') {
-        Some((top, rest))
-            if !top.is_empty()
-                && (SHELF_MEMBERS.iter().any(|m| *m == rest)
-                    || SHELF_MEMBERS_LINUX.iter().any(|m| *m == rest)) =>
-        {
-            rest
-        }
-        _ => return Err(malformed("member")),
-    };
-    let sha256 = scalar(body, "sha256")
-        .and_then(|s| blaze_hex::decode_array::<32>(s.as_bytes()).ok())
-        .ok_or(malformed("sha256"))?;
+    let shelf_path = member_path(member, program).ok_or(malformed("member"))?;
+    let hex = scalar(body, "sha256").ok_or(malformed("sha256"))?;
+    let sha256 = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|error| ShelfPinError::BadDigest { target, program, error })?;
     Ok(ShelfProgram { name: program, member, shelf_path, sha256 })
 }
 
@@ -127,12 +141,7 @@ pub fn shelf_programs<'t, 'a>(text: &'t str, target: &'t str, alloc: Alloc<'a>) 
 fn read_programs<'t, 'a>(text: &'t str, target: &'t str) -> Result<GuardedVec<'a, ShelfProgram<'t>>, ShelfPinError<'t>> using alloc: Alloc<'a> {
     let (row, names) = table(text, target)?;
     let mut out = GuardedVec::new();
-    let mut last: Option<&str> = None;
-    for name in names.split(' ').filter(|n| !n.is_empty()) {
-        if last.is_some_and(|l| l >= name) {
-            return Err(ShelfPinError::Malformed { target, program: name, field: "names" });
-        }
-        last = Some(name);
+    for name in names.split(' ') {
         out.push(program_row(row, target, name)?);
     }
     Ok(out)
@@ -166,6 +175,10 @@ impl<'t> PinnedMember<'t> {
 /// Checks `got`, the SHA-256 of an extracted member, against its row: the proof, or
 /// [`ShelfPinError::Differs`] naming the member and both digests.
 pub fn check_member<'t>(target: &'t str, row: ShelfProgram<'t>, got: [u8; 32]) -> Result<PinnedMember<'t>, ShelfPinError<'t>> {
+    // ShelfProgram is public and can be edited after lookup.
+    if member_path(row.member, row.name) != Some(row.shelf_path) {
+        return Err(ShelfPinError::Malformed { target, program: row.name, field: "member" });
+    }
     if got != row.sha256 {
         return Err(ShelfPinError::Differs { target, member: row.member, want: row.sha256, got });
     }
@@ -201,7 +214,7 @@ pub fn place_member<'t, P: ShelfPlacer>(
 ) -> Result<PinnedMember<'t>, PlaceError<'t, P::Error>> {
     let (row, names) = table(text, target).map_err(PlaceError::Pin)?;
     let mut found: Option<ShelfProgram<'t>> = None;
-    for name in names.split(' ').filter(|n| !n.is_empty()) {
+    for name in names.split(' ') {
         let program = program_row(row, target, name).map_err(PlaceError::Pin)?;
         if program.member == member {
             found = Some(program);

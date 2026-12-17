@@ -43,6 +43,12 @@ impl<T: fmt::Debug> fmt::Debug for Guarded<'_, T> {
     }
 }
 
+impl<T: fmt::Display> fmt::Display for Guarded<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.inner.0, f)
+    }
+}
+
 impl<T: PartialEq> PartialEq for Guarded<'_, T> {
     fn eq(&self, other: &Self) -> bool {
         self.inner.0 == other.inner.0
@@ -77,6 +83,15 @@ impl Guarded<'_, String> {
     }
 }
 
+impl fmt::Write for Guarded<'_, String> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        with alloc = self.1 {
+            self.0.push_str(text);
+        }
+        Ok(())
+    }
+}
+
 impl AsRef<str> for Guarded<'_, String> {
     fn as_ref(&self) -> &str {
         self.as_str()
@@ -96,7 +111,8 @@ pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    Guarded { inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))) }
+    let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    Guarded { inner: LinearGuard::new((value, alloc), cleanup) }
 }
 
 /// A scratch vector whose guard releases the allocation on every exit path.
@@ -107,8 +123,9 @@ impl<'a, T> Scratch<'a, T> {
         Self(guard(Vec::new(), alloc))
     }
 
+    /// Bound the initial reservation. Longer inputs grow the vector as items arrive.
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        Self(guard(Vec::with_capacity(capacity.min(1024)), alloc))
     }
 
     pub fn into_inner(self) -> Guarded<'a, Vec<T>> {
@@ -194,13 +211,26 @@ pub fn format_scratch<'a>(
 
 /// Keep the first of each equal run in an already sorted vector.
 pub fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
-            values[kept] = value;
+    dedup_sorted_by_key(values, |value| *value);
+}
+
+/// Keep the first row of each run of equal keys. Skip writes until the first duplicate.
+pub fn dedup_sorted_by_key<T, K: PartialEq>(rows: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut kept = 1;
+    for read in 1..rows.len() {
+        let slice = rows.as_slice();
+        let Some((previous, current)) = slice.get(kept - 1).zip(slice.get(read)) else {
+            return;
+        };
+        if key(previous) != key(current) {
+            if read != kept {
+                rows.swap(kept, read);
+            }
             kept += 1;
         }
     }
-    values.truncate(kept);
+    rows.truncate(kept);
 }

@@ -23,7 +23,7 @@ typedef struct MbDmArenaChunk {
     struct MbDmArenaChunk *next;
     size_t used;
     size_t cap;
-    MbDmAlign data[1];
+    MbDmAlign data[];
 } MbDmArenaChunk;
 
 typedef struct MbDmArena {
@@ -63,6 +63,10 @@ static void *arena_alloc(MbDmArena *a, size_t size) {
     if (size == 0u) {
         size = 1u;
     }
+    if (size > SIZE_MAX - (MB_DM_ALIGN_SIZE - 1u) - sizeof(MbDmArenaChunk)) {
+        a->oom = true;
+        return NULL;
+    }
     aligned = align_up(size);
     c = a->head;
     if (c == NULL || aligned > c->cap - c->used) {
@@ -87,9 +91,29 @@ static void *arena_alloc(MbDmArena *a, size_t size) {
     return res;
 }
 
+static void *arena_array(MbDmArena *a, size_t count, size_t width) {
+    if (count > SIZE_MAX / width) {
+        a->oom = true;
+        return NULL;
+    }
+    return arena_alloc(a, count * width);
+}
+
+/* Return zero on overflow so callers never pass a wrapped size to realloc. */
+static size_t grow_capacity(size_t cap, size_t initial, size_t width) {
+    if (cap == 0u) {
+        return initial;
+    }
+    return cap > SIZE_MAX / width / 2u ? 0u : cap * 2u;
+}
+
 static char *arena_strndup(MbDmArena *a, const char *s, size_t n) {
     char *copy;
     if (s == NULL) {
+        return NULL;
+    }
+    if (n == SIZE_MAX) {
+        a->oom = true;
         return NULL;
     }
     copy = (char *)arena_alloc(a, n + 1u);
@@ -183,59 +207,51 @@ void mb_dm_buf_clear(MbDmBuf *buf) {
     }
 }
 
-static bool buf_reserve(MbDmBuf *buf, size_t extra) {
-    size_t need;
+void mb_dm_buf_putn(MbDmBuf *buf, const char *s, size_t n) {
+    size_t needed;
     size_t new_cap;
     char *new_data;
-
-    if (buf->oom) {
-        return false;
+    if (buf == NULL || buf->oom || s == NULL || n == 0u) {
+        return;
     }
-    if (extra > SIZE_MAX - buf->len - 1u) {
+    if (n >= SIZE_MAX - buf->len) {
         buf->oom = true;
-        return false;
+        return;
     }
-    need = buf->len + extra + 1u;
-    if (need <= buf->cap) {
-        return true;
+    needed = buf->len + n + 1u;
+    if (needed <= buf->cap) {
+        memmove(buf->data + buf->len, s, n);
+        buf->len += n;
+        buf->data[buf->len] = '\0';
+        return;
     }
-    new_cap = buf->cap == 0u ? 256u : buf->cap;
-    while (new_cap < need) {
+    new_cap = (buf->cap == 0u) ? 256u : buf->cap;
+    while (new_cap < needed) {
         if (new_cap > SIZE_MAX / 2u) {
-            new_cap = need;
+            new_cap = needed;
             break;
         }
         new_cap *= 2u;
     }
-    new_data = (char *)realloc(buf->data, new_cap);
+    /* The appended slice may point into the old buffer. */
+    new_data = (char *)malloc(new_cap);
     if (new_data == NULL) {
         buf->oom = true;
-        return false;
+        return;
     }
+    if (buf->len != 0u) {
+        memcpy(new_data, buf->data, buf->len);
+    }
+    memcpy(new_data + buf->len, s, n);
+    free(buf->data);
     buf->data = new_data;
     buf->cap = new_cap;
-    return true;
+    buf->len += n;
+    buf->data[buf->len] = '\0';
 }
 
 void mb_dm_buf_putc(MbDmBuf *buf, char c) {
-    if (!buf_reserve(buf, 1u)) {
-        return;
-    }
-    buf->data[buf->len] = c;
-    buf->len += 1u;
-    buf->data[buf->len] = '\0';
-}
-
-void mb_dm_buf_putn(MbDmBuf *buf, const char *s, size_t n) {
-    if (s == NULL || n == 0u) {
-        return;
-    }
-    if (!buf_reserve(buf, n)) {
-        return;
-    }
-    memcpy(buf->data + buf->len, s, n);
-    buf->len += n;
-    buf->data[buf->len] = '\0';
+    mb_dm_buf_putn(buf, &c, 1u);
 }
 
 void mb_dm_buf_puts(MbDmBuf *buf, const char *s) {
@@ -295,6 +311,7 @@ static void buf_put_c_escaped_str(MbDmBuf *buf, const char *s, size_t len) {
     for (i = 0u; i < len; i += 1u) {
         unsigned char c = (unsigned char)s[i];
         switch (c) {
+            case (unsigned char)'?':  mb_dm_buf_puts(buf, "\\?"); break;
             case (unsigned char)'\\': mb_dm_buf_puts(buf, "\\\\"); break;
             case (unsigned char)'"':  mb_dm_buf_puts(buf, "\\\""); break;
             case (unsigned char)'\n': mb_dm_buf_puts(buf, "\\n"); break;
@@ -433,9 +450,11 @@ MbMatchCompiler *mb_match_compiler_new(void) {
     }
     arena_init(&mc->arena);
     mc->wildcard_singleton = (MbDmPat *)arena_alloc(&mc->arena, sizeof(MbDmPat));
-    if (mc->wildcard_singleton != NULL) {
-        mc->wildcard_singleton->kind = MB_DM_PAT_WILDCARD;
+    if (mc->wildcard_singleton == NULL) {
+        mb_match_compiler_free(mc);
+        return NULL;
     }
+    mc->wildcard_singleton->kind = MB_DM_PAT_WILDCARD;
     return mc;
 }
 
@@ -457,8 +476,8 @@ void mb_match_register_enum(MbMatchCompiler *mc, const MbDmEnumDesc *desc) {
         return;
     }
     if (mc->enum_count >= mc->enum_cap) {
-        new_cap = mc->enum_cap == 0u ? 8u : mc->enum_cap * 2u;
-        arr = (DmEnumEntry *)realloc(mc->enums, new_cap * sizeof(DmEnumEntry));
+        new_cap = grow_capacity(mc->enum_cap, 8u, sizeof(*arr));
+        arr = new_cap == 0u ? NULL : (DmEnumEntry *)realloc(mc->enums, new_cap * sizeof(DmEnumEntry));
         if (arr == NULL) {
             mc->arena.oom = true;
             return;
@@ -487,8 +506,8 @@ static void add_diag(MbMatchCompiler *mc, MbDmDiagKind kind, uint32_t arm_idx, c
     size_t new_cap;
     MbDmDiag *arr;
     if (mc->diag_count >= mc->diag_cap) {
-        new_cap = mc->diag_cap == 0u ? 16u : mc->diag_cap * 2u;
-        arr = (MbDmDiag *)realloc(mc->diags, new_cap * sizeof(MbDmDiag));
+        new_cap = grow_capacity(mc->diag_cap, 16u, sizeof(*arr));
+        arr = new_cap == 0u ? NULL : (MbDmDiag *)realloc(mc->diags, new_cap * sizeof(MbDmDiag));
         if (arr == NULL) {
             mc->arena.oom = true;
             return;
@@ -505,6 +524,9 @@ static void add_diag(MbMatchCompiler *mc, MbDmDiagKind kind, uint32_t arm_idx, c
 /* --- Pattern Constructors --- */
 
 static MbDmPat *alloc_pat(MbMatchCompiler *mc, MbDmPatKind kind) {
+    if (mc == NULL || mc->arena.oom) {
+        return NULL;
+    }
     MbDmPat *p = (MbDmPat *)arena_alloc(&mc->arena, sizeof(MbDmPat));
     if (p != NULL) {
         p->kind = kind;
@@ -513,7 +535,7 @@ static MbDmPat *alloc_pat(MbMatchCompiler *mc, MbDmPatKind kind) {
 }
 
 MbDmPat *mb_pat_wildcard(MbMatchCompiler *mc) {
-    return mc->wildcard_singleton;
+    return mc != NULL ? mc->wildcard_singleton : NULL;
 }
 
 MbDmPat *mb_pat_bind(MbMatchCompiler *mc, const char *name, const char *c_type,
@@ -526,7 +548,7 @@ MbDmPat *mb_pat_bind(MbMatchCompiler *mc, const char *name, const char *c_type,
     p->bind_c_type = arena_strdup(&mc->arena, c_type);
     p->bind_mode = mode;
     p->subpat = subpat;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 MbDmPat *mb_pat_int(MbMatchCompiler *mc, int64_t val) {
@@ -572,9 +594,10 @@ MbDmPat *mb_pat_str(MbMatchCompiler *mc, const char *s, size_t len) {
     if (p == NULL) {
         return NULL;
     }
+    if (s == NULL && len != 0u) { return NULL; }
     p->str_val = arena_strndup(&mc->arena, s != NULL ? s : "", len);
     p->str_len = len;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 MbDmPat *mb_pat_range_i64(MbMatchCompiler *mc, int64_t lo, int64_t hi, bool inclusive) {
@@ -623,7 +646,7 @@ static const MbDmPat *const *copy_pat_array(MbMatchCompiler *mc,
     if (count == 0u || src == NULL) {
         return NULL;
     }
-    dst = (const MbDmPat **)arena_alloc(&mc->arena, count * sizeof(const MbDmPat *));
+    dst = (const MbDmPat **)arena_array(&mc->arena, count, sizeof(const MbDmPat *));
     if (dst == NULL) {
         return NULL;
     }
@@ -639,7 +662,7 @@ static const MbDmFieldPat *copy_field_array(MbMatchCompiler *mc,
     if (count == 0u || src == NULL) {
         return NULL;
     }
-    dst = (MbDmFieldPat *)arena_alloc(&mc->arena, count * sizeof(MbDmFieldPat));
+    dst = (MbDmFieldPat *)arena_array(&mc->arena, count, sizeof(MbDmFieldPat));
     if (dst == NULL) {
         return NULL;
     }
@@ -663,7 +686,7 @@ MbDmPat *mb_pat_variant_unit(MbMatchCompiler *mc, const char *enum_name,
     p->total_variants = total_variants;
     p->tag_c_expr = arena_strdup(&mc->arena, tag_c_expr);
     p->variant_kind = MB_DM_VAR_UNIT;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 MbDmPat *mb_pat_variant_tuple(MbMatchCompiler *mc, const char *enum_name,
@@ -681,8 +704,9 @@ MbDmPat *mb_pat_variant_tuple(MbMatchCompiler *mc, const char *enum_name,
     p->tag_c_expr = arena_strdup(&mc->arena, tag_c_expr);
     p->variant_kind = MB_DM_VAR_TUPLE;
     p->sub_pats = copy_pat_array(mc, subs, sub_count);
+    if (sub_count != 0u && p->sub_pats == NULL) { return NULL; }
     p->sub_pat_count = sub_count;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 MbDmPat *mb_pat_variant_struct(MbMatchCompiler *mc, const char *enum_name,
@@ -700,8 +724,9 @@ MbDmPat *mb_pat_variant_struct(MbMatchCompiler *mc, const char *enum_name,
     p->tag_c_expr = arena_strdup(&mc->arena, tag_c_expr);
     p->variant_kind = MB_DM_VAR_STRUCT;
     p->field_pats = copy_field_array(mc, fields, field_count);
+    if (field_count != 0u && p->field_pats == NULL) { return NULL; }
     p->field_pat_count = field_count;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 MbDmPat *mb_pat_struct(MbMatchCompiler *mc, const char *struct_name,
@@ -712,9 +737,10 @@ MbDmPat *mb_pat_struct(MbMatchCompiler *mc, const char *struct_name,
     }
     p->struct_name = arena_strdup(&mc->arena, struct_name);
     p->field_pats = copy_field_array(mc, fields, field_count);
+    if (field_count != 0u && p->field_pats == NULL) { return NULL; }
     p->field_pat_count = field_count;
     p->struct_has_rest = has_rest;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 MbDmPat *mb_pat_tuple(MbMatchCompiler *mc, const MbDmPat *const *subs, size_t sub_count) {
@@ -723,8 +749,9 @@ MbDmPat *mb_pat_tuple(MbMatchCompiler *mc, const MbDmPat *const *subs, size_t su
         return NULL;
     }
     p->sub_pats = copy_pat_array(mc, subs, sub_count);
+    if (sub_count != 0u && p->sub_pats == NULL) { return NULL; }
     p->sub_pat_count = sub_count;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 MbDmPat *mb_pat_slice(MbMatchCompiler *mc,
@@ -737,14 +764,16 @@ MbDmPat *mb_pat_slice(MbMatchCompiler *mc,
         return NULL;
     }
     p->slice_prefix = copy_pat_array(mc, prefix, prefix_count);
+    if (prefix_count != 0u && p->slice_prefix == NULL) { return NULL; }
     p->slice_prefix_count = prefix_count;
     p->slice_has_rest = has_rest;
     p->slice_rest_name = arena_strdup(&mc->arena, rest_name);
     p->slice_rest_c_type = arena_strdup(&mc->arena, rest_c_type);
     p->slice_rest_mode = rest_mode;
     p->slice_suffix = copy_pat_array(mc, suffix, suffix_count);
+    if (suffix_count != 0u && p->slice_suffix == NULL) { return NULL; }
     p->slice_suffix_count = suffix_count;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 MbDmPat *mb_pat_or(MbMatchCompiler *mc, const MbDmPat *const *alts, size_t alt_count) {
@@ -753,8 +782,9 @@ MbDmPat *mb_pat_or(MbMatchCompiler *mc, const MbDmPat *const *alts, size_t alt_c
         return NULL;
     }
     p->sub_pats = copy_pat_array(mc, alts, alt_count);
+    if (alt_count != 0u && p->sub_pats == NULL) { return NULL; }
     p->sub_pat_count = alt_count;
-    return p;
+    return mc->arena.oom ? NULL : p;
 }
 
 /* --- Or-pattern binding consistency validator --- */
@@ -782,16 +812,17 @@ static bool nameset_contains(const DmNameSet *ns, const char *name) {
     return false;
 }
 
-static void nameset_add(DmNameSet *ns, const char *name) {
+static void nameset_add(MbMatchCompiler *mc, DmNameSet *ns, const char *name) {
     size_t new_cap;
     const char **arr;
     if (name == NULL || nameset_contains(ns, name)) {
         return;
     }
     if (ns->count >= ns->cap) {
-        new_cap = ns->cap == 0u ? 8u : ns->cap * 2u;
-        arr = (const char **)realloc(ns->names, new_cap * sizeof(const char *));
+        new_cap = grow_capacity(ns->cap, 8u, sizeof(*arr));
+        arr = new_cap == 0u ? NULL : (const char **)realloc(ns->names, new_cap * sizeof(const char *));
         if (arr == NULL) {
+            mc->arena.oom = true;
             return;
         }
         ns->names = arr;
@@ -834,7 +865,7 @@ static bool collect_and_validate_bindings(MbMatchCompiler *mc,
             return true;
         case MB_DM_PAT_BIND:
             if (pat->bind_name != NULL && !cstr_eq(pat->bind_name, "_")) {
-                nameset_add(out_names, pat->bind_name);
+                nameset_add(mc, out_names, pat->bind_name);
             }
             if (pat->subpat != NULL) {
                 return collect_and_validate_bindings(mc, arm_idx, pat->subpat, out_names);
@@ -877,7 +908,7 @@ static bool collect_and_validate_bindings(MbMatchCompiler *mc,
             }
             if (pat->slice_has_rest && pat->slice_rest_name != NULL &&
                 !cstr_eq(pat->slice_rest_name, "_")) {
-                nameset_add(out_names, pat->slice_rest_name);
+                nameset_add(mc, out_names, pat->slice_rest_name);
             }
             for (i = 0u; i < pat->slice_suffix_count; i += 1u) {
                 if (!collect_and_validate_bindings(mc, arm_idx, pat->slice_suffix[i], out_names)) {
@@ -907,7 +938,7 @@ static bool collect_and_validate_bindings(MbMatchCompiler *mc,
                 nameset_free(&alt);
             }
             for (i = 0u; i < first.count; i += 1u) {
-                nameset_add(out_names, first.names[i]);
+                nameset_add(mc, out_names, first.names[i]);
             }
             nameset_free(&first);
             return ok;
@@ -958,8 +989,8 @@ static MbDmBinding *append_binding(MbMatchCompiler *mc,
                                    const MbDmBinding *old_bindings,
                                    size_t old_count,
                                    const MbDmBinding *b) {
-    MbDmBinding *nb = (MbDmBinding *)arena_alloc(&mc->arena,
-                                                 (old_count + 1u) * sizeof(MbDmBinding));
+    MbDmBinding *nb = (MbDmBinding *)arena_array(&mc->arena,
+                                                 (old_count + 1u), sizeof(MbDmBinding));
     if (nb == NULL) {
         return NULL;
     }
@@ -984,6 +1015,7 @@ static void peel_row_binds(MbMatchCompiler *mc, DmRow *row, const DmCol *cols, s
                 b.mode = cell->bind_mode;
                 b.is_subslice = false;
                 row->bindings = append_binding(mc, row->bindings, row->binding_count, &b);
+                if (row->bindings == NULL) { return; }
                 row->binding_count += 1u;
             }
             cell = (cell->subpat != NULL) ? cell->subpat : mc->wildcard_singleton;
@@ -1004,6 +1036,7 @@ static const char *fmt_member_expr(MbMatchCompiler *mc, const char *base,
         mb_dm_buf_puts(&sb, mid);
     }
     mb_dm_buf_puts(&sb, field);
+    if (sb.oom) { mc->arena.oom = true; }
     res = arena_strndup(&mc->arena, mb_dm_buf_cstr(&sb), sb.len);
     mb_dm_buf_free(&sb);
     return res;
@@ -1022,6 +1055,7 @@ static const char *fmt_tuple_elem_expr(MbMatchCompiler *mc, const char *base,
     }
     mb_dm_buf_puts(&sb, "._");
     mb_dm_buf_put_u64(&sb, (uint64_t)idx);
+    if (sb.oom) { mc->arena.oom = true; }
     res = arena_strndup(&mc->arena, mb_dm_buf_cstr(&sb), sb.len);
     mb_dm_buf_free(&sb);
     return res;
@@ -1036,6 +1070,7 @@ static const char *fmt_slice_prefix_expr(MbMatchCompiler *mc, const char *base, 
     mb_dm_buf_puts(&sb, ").ptr[");
     mb_dm_buf_put_u64(&sb, (uint64_t)idx);
     mb_dm_buf_puts(&sb, "u]");
+    if (sb.oom) { mc->arena.oom = true; }
     res = arena_strndup(&mc->arena, mb_dm_buf_cstr(&sb), sb.len);
     mb_dm_buf_free(&sb);
     return res;
@@ -1061,6 +1096,7 @@ static const char *fmt_slice_suffix_expr(MbMatchCompiler *mc, const char *base,
         mb_dm_buf_putc(&sb, 'u');
     }
     mb_dm_buf_putc(&sb, ']');
+    if (sb.oom) { mc->arena.oom = true; }
     res = arena_strndup(&mc->arena, mb_dm_buf_cstr(&sb), sb.len);
     mb_dm_buf_free(&sb);
     return res;
@@ -1092,13 +1128,13 @@ static DmMatrix clone_matrix_arena(MbMatchCompiler *mc, const DmMatrix *m) {
     dst.after_guard_fail = m->after_guard_fail;
     dst.last_guard_arm = m->last_guard_arm;
     if (m->col_count > 0u) {
-        dst.cols = (DmCol *)arena_alloc(&mc->arena, m->col_count * sizeof(DmCol));
+        dst.cols = (DmCol *)arena_array(&mc->arena, m->col_count, sizeof(DmCol));
         if (dst.cols != NULL) {
             memcpy(dst.cols, m->cols, m->col_count * sizeof(DmCol));
             for (i = 0u; i < m->col_count; i += 1u) {
                 if (m->cols[i].excluded_len_count > 0u) {
-                    dst.cols[i].excluded_lens = (size_t *)arena_alloc(
-                        &mc->arena, m->cols[i].excluded_len_count * sizeof(size_t));
+                    dst.cols[i].excluded_lens = (size_t *)arena_array(
+                        &mc->arena, m->cols[i].excluded_len_count, sizeof(size_t));
                     if (dst.cols[i].excluded_lens != NULL) {
                         memcpy(dst.cols[i].excluded_lens, m->cols[i].excluded_lens,
                                m->cols[i].excluded_len_count * sizeof(size_t));
@@ -1108,21 +1144,21 @@ static DmMatrix clone_matrix_arena(MbMatchCompiler *mc, const DmMatrix *m) {
         }
     }
     if (m->row_count > 0u) {
-        dst.rows = (DmRow *)arena_alloc(&mc->arena, m->row_count * sizeof(DmRow));
+        dst.rows = (DmRow *)arena_array(&mc->arena, m->row_count, sizeof(DmRow));
         if (dst.rows != NULL) {
             for (i = 0u; i < m->row_count; i += 1u) {
                 dst.rows[i] = m->rows[i];
                 if (m->col_count > 0u) {
-                    dst.rows[i].cells = (const MbDmPat **)arena_alloc(
-                        &mc->arena, m->col_count * sizeof(const MbDmPat *));
+                    dst.rows[i].cells = (const MbDmPat **)arena_array(
+                        &mc->arena, m->col_count, sizeof(const MbDmPat *));
                     if (dst.rows[i].cells != NULL) {
                         memcpy(dst.rows[i].cells, m->rows[i].cells,
                                m->col_count * sizeof(const MbDmPat *));
                     }
                 }
                 if (m->rows[i].binding_count > 0u) {
-                    dst.rows[i].bindings = (MbDmBinding *)arena_alloc(
-                        &mc->arena, m->rows[i].binding_count * sizeof(MbDmBinding));
+                    dst.rows[i].bindings = (MbDmBinding *)arena_array(
+                        &mc->arena, m->rows[i].binding_count, sizeof(MbDmBinding));
                     if (dst.rows[i].bindings != NULL) {
                         memcpy(dst.rows[i].bindings, m->rows[i].bindings,
                                m->rows[i].binding_count * sizeof(MbDmBinding));
@@ -1458,8 +1494,8 @@ static MbDecisionNode *make_leaf_node(MbMatchCompiler *mc, const DmRow *r) {
     }
     n->arm_idx = r->arm_idx;
     if (r->binding_count > 0u) {
-        n->bindings = (MbDmBinding *)arena_alloc(&mc->arena,
-                                                 r->binding_count * sizeof(MbDmBinding));
+        n->bindings = (MbDmBinding *)arena_array(&mc->arena,
+                                                 r->binding_count, sizeof(MbDmBinding));
         if (n->bindings != NULL) {
             memcpy(n->bindings, r->bindings, r->binding_count * sizeof(MbDmBinding));
             n->binding_count = r->binding_count;
@@ -1480,7 +1516,7 @@ static DmMatrix prune_dead_cols(MbMatchCompiler *mc, const DmMatrix *m) {
     if (m->col_count == 0u || m->row_count == 0u) {
         return *m;
     }
-    keep = (bool *)arena_alloc(&mc->arena, m->col_count * sizeof(bool));
+    keep = (bool *)arena_array(&mc->arena, m->col_count, sizeof(bool));
     if (keep == NULL) {
         return *m;
     }
@@ -1507,7 +1543,8 @@ static DmMatrix prune_dead_cols(MbMatchCompiler *mc, const DmMatrix *m) {
     out.last_guard_arm = m->last_guard_arm;
     if (keep_count > 0u) {
         size_t idx = 0u;
-        out.cols = (DmCol *)arena_alloc(&mc->arena, keep_count * sizeof(DmCol));
+        out.cols = (DmCol *)arena_array(&mc->arena, keep_count, sizeof(DmCol));
+        if (out.cols == NULL) { return *m; }
         for (c = 0u; c < m->col_count; c += 1u) {
             if (keep[c]) {
                 out.cols[idx] = m->cols[c];
@@ -1515,13 +1552,15 @@ static DmMatrix prune_dead_cols(MbMatchCompiler *mc, const DmMatrix *m) {
             }
         }
     }
-    out.rows = (DmRow *)arena_alloc(&mc->arena, m->row_count * sizeof(DmRow));
+    out.rows = (DmRow *)arena_array(&mc->arena, m->row_count, sizeof(DmRow));
+    if (out.rows == NULL) { return *m; }
     for (r = 0u; r < m->row_count; r += 1u) {
         out.rows[r] = m->rows[r];
         if (keep_count > 0u) {
             size_t idx = 0u;
-            out.rows[r].cells = (const MbDmPat **)arena_alloc(
-                &mc->arena, keep_count * sizeof(const MbDmPat *));
+            out.rows[r].cells = (const MbDmPat **)arena_array(
+                &mc->arena, keep_count, sizeof(const MbDmPat *));
+            if (out.rows[r].cells == NULL) { return *m; }
             for (c = 0u; c < m->col_count; c += 1u) {
                 if (keep[c]) {
                     out.rows[r].cells[idx] = m->rows[r].cells[c];
@@ -1546,7 +1585,9 @@ static size_t count_or_alts(const MbDmPat *p) {
     }
     if (p->kind == MB_DM_PAT_OR) {
         for (i = 0u; i < p->sub_pat_count; i += 1u) {
-            total += count_or_alts(p->sub_pats[i]);
+            size_t count = count_or_alts(p->sub_pats[i]);
+            if (count > SIZE_MAX - total) { return SIZE_MAX; }
+            total += count;
         }
         return total;
     }
@@ -1570,6 +1611,7 @@ static void emit_expanded_or_rows(MbMatchCompiler *mc, const DmMatrix *m,
             b.access_expr = m->cols[col_idx].expr;
             b.mode = pat->bind_mode;
             next_binds = append_binding(mc, cur_binds, cur_bind_count, &b);
+            if (next_binds == NULL) { return; }
             next_count = cur_bind_count + 1u;
         }
         emit_expanded_or_rows(mc, m, r_idx, col_idx,
@@ -1590,8 +1632,9 @@ static void emit_expanded_or_rows(MbMatchCompiler *mc, const DmMatrix *m,
         nr.guard_expr = m->rows[r_idx].guard_expr;
         nr.bindings = cur_binds;
         nr.binding_count = cur_bind_count;
-        nr.cells = (const MbDmPat **)arena_alloc(&mc->arena,
-                                                 m->col_count * sizeof(const MbDmPat *));
+        nr.cells = (const MbDmPat **)arena_array(&mc->arena,
+                                                 m->col_count, sizeof(const MbDmPat *));
+        if (nr.cells == NULL) { return; }
         memcpy(nr.cells, m->rows[r_idx].cells, m->col_count * sizeof(const MbDmPat *));
         nr.cells[col_idx] = (pat != NULL) ? pat : mc->wildcard_singleton;
         peel_row_binds(mc, &nr, m->cols, m->col_count);
@@ -1611,14 +1654,20 @@ static DmMatrix expand_or_in_col(MbMatchCompiler *mc, const DmMatrix *m, size_t 
         if (m->rows[r].cells[col_idx]->kind == MB_DM_PAT_OR) {
             has_or = true;
         }
-        total_rows += count_or_alts(m->rows[r].cells[col_idx]);
+        size_t count = count_or_alts(m->rows[r].cells[col_idx]);
+        if (count > SIZE_MAX - total_rows) {
+            mc->arena.oom = true;
+            return *m;
+        }
+        total_rows += count;
     }
     if (!has_or) {
         return *m;
     }
     out = *m;
     out.row_count = total_rows;
-    out.rows = (DmRow *)arena_alloc(&mc->arena, total_rows * sizeof(DmRow));
+    out.rows = (DmRow *)arena_array(&mc->arena, total_rows, sizeof(DmRow));
+    if (out.rows == NULL) { return *m; }
     for (r = 0u; r < m->row_count; r += 1u) {
         emit_expanded_or_rows(mc, m, r, col_idx, m->rows[r].cells[col_idx],
                               m->rows[r].bindings, m->rows[r].binding_count,
@@ -1688,6 +1737,7 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             mb_dm_buf_puts(&sb, "non-exhaustive match: guard on arm ");
             mb_dm_buf_put_u64(&sb, (uint64_t)m->last_guard_arm);
             mb_dm_buf_puts(&sb, " may evaluate to false with no fallback");
+            if (sb.oom) { mc->arena.oom = true; }
             msg = arena_strndup(&mc->arena, mb_dm_buf_cstr(&sb), sb.len);
             mb_dm_buf_free(&sb);
             return make_fail_node(mc, msg);
@@ -1717,8 +1767,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             gn->arm_idx = r0->arm_idx;
             gn->guard_expr = r0->guard_expr;
             if (r0->binding_count > 0u) {
-                gn->bindings = (MbDmBinding *)arena_alloc(
-                    &mc->arena, r0->binding_count * sizeof(MbDmBinding));
+                gn->bindings = (MbDmBinding *)arena_array(
+                    &mc->arena, r0->binding_count, sizeof(MbDmBinding));
+                if (gn->bindings == NULL) { return NULL; }
                 memcpy(gn->bindings, r0->bindings, r0->binding_count * sizeof(MbDmBinding));
                 gn->binding_count = r0->binding_count;
             }
@@ -1737,6 +1788,7 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
     c = select_column(m);
     {
         DmMatrix em = expand_or_in_col(mc, m, c);
+        if (mc->arena.oom) { return NULL; }
         if (em.row_count == 0u) {
             return make_fail_node(mc, "non-exhaustive match: empty or-pattern");
         }
@@ -1756,7 +1808,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             sub.row_count = em.row_count;
             sub.after_guard_fail = em.after_guard_fail;
             sub.last_guard_arm = em.last_guard_arm;
-            sub.cols = (DmCol *)arena_alloc(&mc->arena, sub.col_count * sizeof(DmCol));
+            sub.cols = (DmCol *)arena_array(&mc->arena, sub.col_count, sizeof(DmCol));
+            if (sub.cols == NULL) { return NULL; }
             for (k = 0u; k < arity; k += 1u) {
                 memset(&sub.cols[k], 0, sizeof(DmCol));
                 sub.cols[k].expr = fmt_tuple_elem_expr(mc, em.cols[c].expr, NULL, k);
@@ -1771,14 +1824,16 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                 }
             }
-            sub.rows = (DmRow *)arena_alloc(&mc->arena, em.row_count * sizeof(DmRow));
+            sub.rows = (DmRow *)arena_array(&mc->arena, em.row_count, sizeof(DmRow));
+            if (sub.rows == NULL) { return NULL; }
             for (r = 0u; r < em.row_count; r += 1u) {
                 const MbDmPat *cell = em.rows[r].cells[c];
                 size_t dst_c = arity;
                 size_t src_c;
                 sub.rows[r] = em.rows[r];
-                sub.rows[r].cells = (const MbDmPat **)arena_alloc(
-                    &mc->arena, sub.col_count * sizeof(const MbDmPat *));
+                sub.rows[r].cells = (const MbDmPat **)arena_array(
+                    &mc->arena, sub.col_count, sizeof(const MbDmPat *));
+                if (sub.rows[r].cells == NULL) { return NULL; }
                 for (k = 0u; k < arity; k += 1u) {
                     if (cell->kind == MB_DM_PAT_TUPLE && k < cell->sub_pat_count) {
                         sub.rows[r].cells[k] = cell->sub_pats[k];
@@ -1819,8 +1874,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                     if (!seen) {
                         if (fname_count >= fname_cap) {
-                            size_t ncap = fname_cap == 0u ? 8u : fname_cap * 2u;
-                            const char **arr = (const char **)realloc(
+                            size_t ncap = grow_capacity(fname_cap, 8u, sizeof(const char *));
+                            const char **arr = ncap == 0u ? NULL : (const char **)realloc(
                                 fnames, ncap * sizeof(const char *));
                             if (arr == NULL) {
                                 free(fnames);
@@ -1841,7 +1896,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             sub.row_count = em.row_count;
             sub.after_guard_fail = em.after_guard_fail;
             sub.last_guard_arm = em.last_guard_arm;
-            sub.cols = (DmCol *)arena_alloc(&mc->arena, sub.col_count * sizeof(DmCol));
+            sub.cols = (DmCol *)arena_array(&mc->arena, sub.col_count, sizeof(DmCol));
+            if (sub.cols == NULL) { free(fnames); return NULL; }
             for (i = 0u; i < fname_count; i += 1u) {
                 memset(&sub.cols[i], 0, sizeof(DmCol));
                 sub.cols[i].expr = fmt_member_expr(mc, em.cols[c].expr, ".", fnames[i]);
@@ -1856,14 +1912,16 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                 }
             }
-            sub.rows = (DmRow *)arena_alloc(&mc->arena, em.row_count * sizeof(DmRow));
+            sub.rows = (DmRow *)arena_array(&mc->arena, em.row_count, sizeof(DmRow));
+            if (sub.rows == NULL) { free(fnames); return NULL; }
             for (r = 0u; r < em.row_count; r += 1u) {
                 const MbDmPat *cell = em.rows[r].cells[c];
                 size_t dst_c = fname_count;
                 size_t src_c;
                 sub.rows[r] = em.rows[r];
-                sub.rows[r].cells = (const MbDmPat **)arena_alloc(
-                    &mc->arena, sub.col_count * sizeof(const MbDmPat *));
+                sub.rows[r].cells = (const MbDmPat **)arena_array(
+                    &mc->arena, sub.col_count, sizeof(const MbDmPat *));
+                if (sub.rows[r].cells == NULL) { free(fnames); return NULL; }
                 for (i = 0u; i < fname_count; i += 1u) {
                     const MbDmPat *fp = mc->wildcard_singleton;
                     if (cell->kind == MB_DM_PAT_STRUCT) {
@@ -1909,6 +1967,10 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             if (edesc == NULL && enum_name != NULL) {
                 edesc = lookup_enum_desc(mc, enum_name);
             }
+            if (edesc != NULL && edesc->variant_count != 0u && edesc->variants == NULL) {
+                mc->has_error = true;
+                return NULL;
+            }
             if (edesc != NULL && edesc->variant_count > 0u) {
                 total_variants = (uint32_t)edesc->variant_count;
             }
@@ -1934,8 +1996,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 }
                 if (!seen) {
                     if (var_count >= var_cap) {
-                        size_t ncap = var_cap == 0u ? 8u : var_cap * 2u;
-                        VarInfo *arr = (VarInfo *)realloc(vars, ncap * sizeof(VarInfo));
+                        size_t ncap = grow_capacity(var_cap, 8u, sizeof(VarInfo));
+                        VarInfo *arr = ncap == 0u ? NULL : (VarInfo *)realloc(vars, ncap * sizeof(VarInfo));
                         if (arr == NULL) {
                             free(vars);
                             mc->arena.oom = true;
@@ -1954,11 +2016,13 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             }
 
             sw = alloc_node(mc, MB_DN_SWITCH_TAG);
+            if (sw == NULL) { free(vars); return NULL; }
             sw->scrut_expr = em.cols[c].expr;
             sw->enum_name = enum_name;
             sw->tag_case_count = var_count;
-            sw->tag_cases = (MbDnTagCase *)arena_alloc(&mc->arena,
-                                                       var_count * sizeof(MbDnTagCase));
+            sw->tag_cases = (MbDnTagCase *)arena_array(&mc->arena,
+                                                       var_count, sizeof(MbDnTagCase));
+            if (sw->tag_cases == NULL) { free(vars); return NULL; }
 
             for (v_idx = 0u; v_idx < var_count; v_idx += 1u) {
                 const VarInfo *vi = &vars[v_idx];
@@ -1988,8 +2052,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             }
                             if (!fseen) {
                                 if (fname_count >= fname_cap) {
-                                    size_t ncap = fname_cap == 0u ? 8u : fname_cap * 2u;
-                                    const char **arr = (const char **)realloc(
+                                    size_t ncap = grow_capacity(fname_cap, 8u, sizeof(const char *));
+                                    const char **arr = ncap == 0u ? NULL : (const char **)realloc(
                                         fnames, ncap * sizeof(const char *));
                                     if (arr == NULL) {
                                         free(fnames);
@@ -2013,6 +2077,7 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 mb_dm_buf_init(&mid_sb);
                 mb_dm_buf_puts(&mid_sb, ".data.");
                 mb_dm_buf_puts(&mid_sb, vi->variant_name != NULL ? vi->variant_name : "v");
+                if (mid_sb.oom) { mc->arena.oom = true; }
                 mid_str = arena_strndup(&mc->arena, mb_dm_buf_cstr(&mid_sb), mid_sb.len);
                 mb_dm_buf_free(&mid_sb);
 
@@ -2032,7 +2097,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 if (sub.col_count > 0u) {
                     size_t dst_c = sub_arity;
                     size_t src_c;
-                    sub.cols = (DmCol *)arena_alloc(&mc->arena, sub.col_count * sizeof(DmCol));
+                    sub.cols = (DmCol *)arena_array(&mc->arena, sub.col_count, sizeof(DmCol));
+                    if (sub.cols == NULL) { free(fnames); free(vars); return NULL; }
                     for (i = 0u; i < sub_arity; i += 1u) {
                         memset(&sub.cols[i], 0, sizeof(DmCol));
                         if (vi->vkind == MB_DM_VAR_TUPLE) {
@@ -2044,6 +2110,7 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             mb_dm_buf_init(&fsb);
                             mb_dm_buf_puts(&fsb, mid_str);
                             mb_dm_buf_putc(&fsb, '.');
+                            if (fsb.oom) { mc->arena.oom = true; }
                             dot_mid = arena_strndup(&mc->arena, mb_dm_buf_cstr(&fsb), fsb.len);
                             mb_dm_buf_free(&fsb);
                             sub.cols[i].expr = fmt_member_expr(
@@ -2058,7 +2125,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                 }
 
-                sub.rows = (DmRow *)arena_alloc(&mc->arena, match_rows * sizeof(DmRow));
+                sub.rows = (DmRow *)arena_array(&mc->arena, match_rows, sizeof(DmRow));
+                if (sub.rows == NULL) { free(fnames); free(vars); return NULL; }
                 for (r = 0u; r < em.row_count; r += 1u) {
                     const MbDmPat *cell = em.rows[r].cells[c];
                     size_t dst_c = sub_arity;
@@ -2069,8 +2137,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                     sub.rows[dst_r] = em.rows[r];
                     if (sub.col_count > 0u) {
-                        sub.rows[dst_r].cells = (const MbDmPat **)arena_alloc(
-                            &mc->arena, sub.col_count * sizeof(const MbDmPat *));
+                        sub.rows[dst_r].cells = (const MbDmPat **)arena_array(
+                            &mc->arena, sub.col_count, sizeof(const MbDmPat *));
+                        if (sub.rows[dst_r].cells == NULL) { free(fnames); free(vars); return NULL; }
                         for (i = 0u; i < sub_arity; i += 1u) {
                             const MbDmPat *sp = mc->wildcard_singleton;
                             if (cell->kind == MB_DM_PAT_VARIANT) {
@@ -2168,6 +2237,7 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     } else {
                         mb_dm_buf_puts(&wsb, " (wildcard '_' required)");
                     }
+                    if (wsb.oom) { mc->arena.oom = true; }
                     wmsg = arena_strndup(&mc->arena, mb_dm_buf_cstr(&wsb), wsb.len);
                     mb_dm_buf_free(&wsb);
                     sw->default_target = make_fail_node(mc, wmsg);
@@ -2180,8 +2250,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     defm.after_guard_fail = em.after_guard_fail;
                     defm.last_guard_arm = em.last_guard_arm;
                     if (defm.col_count > 0u) {
-                        defm.cols = (DmCol *)arena_alloc(&mc->arena,
-                                                         defm.col_count * sizeof(DmCol));
+                        defm.cols = (DmCol *)arena_array(&mc->arena,
+                                                         defm.col_count, sizeof(DmCol));
+                        if (defm.cols == NULL) { free(vars); return NULL; }
                         dst_c = 0u;
                         for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                             if (src_c != c) {
@@ -2190,15 +2261,17 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             }
                         }
                     }
-                    defm.rows = (DmRow *)arena_alloc(&mc->arena, wild_rows * sizeof(DmRow));
+                    defm.rows = (DmRow *)arena_array(&mc->arena, wild_rows, sizeof(DmRow));
+                    if (defm.rows == NULL) { free(vars); return NULL; }
                     for (r = 0u; r < em.row_count; r += 1u) {
                         if (em.rows[r].cells[c]->kind != MB_DM_PAT_WILDCARD) {
                             continue;
                         }
                         defm.rows[dst_r] = em.rows[r];
                         if (defm.col_count > 0u) {
-                            defm.rows[dst_r].cells = (const MbDmPat **)arena_alloc(
-                                &mc->arena, defm.col_count * sizeof(const MbDmPat *));
+                            defm.rows[dst_r].cells = (const MbDmPat **)arena_array(
+                                &mc->arena, defm.col_count, sizeof(const MbDmPat *));
+                            if (defm.rows[dst_r].cells == NULL) { free(vars); return NULL; }
                             dst_c = 0u;
                             for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                                 if (src_c != c) {
@@ -2240,10 +2313,12 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             }
 
             sw = alloc_node(mc, MB_DN_SWITCH_INT);
+            if (sw == NULL) { return NULL; }
             sw->scrut_expr = em.cols[c].expr;
             sw->int_is_bool = true;
             sw->int_case_count = cnt;
-            sw->int_cases = (MbDnIntCase *)arena_alloc(&mc->arena, cnt * sizeof(MbDnIntCase));
+            sw->int_cases = (MbDnIntCase *)arena_array(&mc->arena, cnt, sizeof(MbDnIntCase));
+            if (sw->int_cases == NULL) { return NULL; }
 
             for (ci = 0u; ci < cnt; ci += 1u) {
                 bool bv = order[ci];
@@ -2262,7 +2337,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 sub.after_guard_fail = em.after_guard_fail;
                 sub.last_guard_arm = em.last_guard_arm;
                 if (sub.col_count > 0u) {
-                    sub.cols = (DmCol *)arena_alloc(&mc->arena, sub.col_count * sizeof(DmCol));
+                    sub.cols = (DmCol *)arena_array(&mc->arena, sub.col_count, sizeof(DmCol));
+                    if (sub.cols == NULL) { return NULL; }
                     dst_c = 0u;
                     for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                         if (src_c != c) {
@@ -2270,7 +2346,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                         }
                     }
                 }
-                sub.rows = (DmRow *)arena_alloc(&mc->arena, match_rows * sizeof(DmRow));
+                sub.rows = (DmRow *)arena_array(&mc->arena, match_rows, sizeof(DmRow));
+                if (sub.rows == NULL) { return NULL; }
                 for (r = 0u; r < em.row_count; r += 1u) {
                     const MbDmPat *cell = em.rows[r].cells[c];
                     if (cell->kind != MB_DM_PAT_WILDCARD &&
@@ -2279,8 +2356,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                     sub.rows[dst_r] = em.rows[r];
                     if (sub.col_count > 0u) {
-                        sub.rows[dst_r].cells = (const MbDmPat **)arena_alloc(
-                            &mc->arena, sub.col_count * sizeof(const MbDmPat *));
+                        sub.rows[dst_r].cells = (const MbDmPat **)arena_array(
+                            &mc->arena, sub.col_count, sizeof(const MbDmPat *));
+                        if (sub.rows[dst_r].cells == NULL) { return NULL; }
                         dst_c = 0u;
                         for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                             if (src_c != c) {
@@ -2320,8 +2398,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     defm.after_guard_fail = em.after_guard_fail;
                     defm.last_guard_arm = em.last_guard_arm;
                     if (defm.col_count > 0u) {
-                        defm.cols = (DmCol *)arena_alloc(&mc->arena,
-                                                         defm.col_count * sizeof(DmCol));
+                        defm.cols = (DmCol *)arena_array(&mc->arena,
+                                                         defm.col_count, sizeof(DmCol));
+                        if (defm.cols == NULL) { return NULL; }
                         dst_c = 0u;
                         for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                             if (src_c != c) {
@@ -2329,15 +2408,17 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             }
                         }
                     }
-                    defm.rows = (DmRow *)arena_alloc(&mc->arena, wild_rows * sizeof(DmRow));
+                    defm.rows = (DmRow *)arena_array(&mc->arena, wild_rows, sizeof(DmRow));
+                    if (defm.rows == NULL) { return NULL; }
                     for (r = 0u; r < em.row_count; r += 1u) {
                         if (em.rows[r].cells[c]->kind != MB_DM_PAT_WILDCARD) {
                             continue;
                         }
                         defm.rows[dst_r] = em.rows[r];
                         if (defm.col_count > 0u) {
-                            defm.rows[dst_r].cells = (const MbDmPat **)arena_alloc(
-                                &mc->arena, defm.col_count * sizeof(const MbDmPat *));
+                            defm.rows[dst_r].cells = (const MbDmPat **)arena_array(
+                                &mc->arena, defm.col_count, sizeof(const MbDmPat *));
+                            if (defm.rows[dst_r].cells == NULL) { return NULL; }
                             dst_c = 0u;
                             for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                                 if (src_c != c) {
@@ -2386,6 +2467,7 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 if (covers_all) {
                     /* Unconditionally matches row 0 on column `c`! */
                     DmMatrix uncond = clone_matrix_arena(mc, &em);
+                    if (mc->arena.oom) { return NULL; }
                     uncond.rows[0].cells[c] = mc->wildcard_singleton;
                     return compile_matrix(mc, &uncond, depth + 1u);
                 }
@@ -2413,12 +2495,15 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
 
             {
                 MbDecisionNode *rc = alloc_node(mc, MB_DN_RANGE_CHECK);
+                if (rc == NULL) { return NULL; }
                 DmMatrix in_m, out_m;
-                DmRow *in_rows = (DmRow *)arena_alloc(&mc->arena, em.row_count * sizeof(DmRow));
+                DmRow *in_rows = (DmRow *)arena_array(&mc->arena, em.row_count, sizeof(DmRow));
+                if (in_rows == NULL) { return NULL; }
                 size_t in_cnt = 0u;
                 /* out_rows can have up to 2*row_count if a range splits around a hole */
-                DmRow *out_rows = (DmRow *)arena_alloc(&mc->arena,
-                                                       (em.row_count * 2u) * sizeof(DmRow));
+                DmRow *out_rows = (DmRow *)arena_array(&mc->arena,
+                                                       em.row_count, sizeof(DmRow[2]));
+                if (out_rows == NULL) { return NULL; }
                 size_t out_cnt = 0u;
 
                 rc->scrut_expr = em.cols[c].expr;
@@ -2451,8 +2536,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             DmRow nr = em.rows[r];
                             bool single = is_u ? (lo_u == hi_u) : (lo_i == hi_i);
                             if (single) {
-                                nr.cells = (const MbDmPat **)arena_alloc(
-                                    &mc->arena, em.col_count * sizeof(const MbDmPat *));
+                                nr.cells = (const MbDmPat **)arena_array(
+                                    &mc->arena, em.col_count, sizeof(const MbDmPat *));
+                                if (nr.cells == NULL) { return NULL; }
                                 memcpy(nr.cells, em.rows[r].cells,
                                        em.col_count * sizeof(const MbDmPat *));
                                 nr.cells[c] = mc->wildcard_singleton;
@@ -2472,8 +2558,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                                 uint64_t ilo = rlo > lo_u ? rlo : lo_u;
                                 uint64_t ihi = rhi < hi_u ? rhi : hi_u;
                                 DmRow nr = em.rows[r];
-                                nr.cells = (const MbDmPat **)arena_alloc(
-                                    &mc->arena, em.col_count * sizeof(const MbDmPat *));
+                                nr.cells = (const MbDmPat **)arena_array(
+                                    &mc->arena, em.col_count, sizeof(const MbDmPat *));
+                                if (nr.cells == NULL) { return NULL; }
                                 memcpy(nr.cells, em.rows[r].cells,
                                        em.col_count * sizeof(const MbDmPat *));
                                 if (ilo == lo_u && ihi == hi_u) {
@@ -2489,8 +2576,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             if (rlo < lo_u) {
                                 uint64_t lhi = (rhi < lo_u) ? rhi : (lo_u - 1u);
                                 DmRow nr = em.rows[r];
-                                nr.cells = (const MbDmPat **)arena_alloc(
-                                    &mc->arena, em.col_count * sizeof(const MbDmPat *));
+                                nr.cells = (const MbDmPat **)arena_array(
+                                    &mc->arena, em.col_count, sizeof(const MbDmPat *));
+                                if (nr.cells == NULL) { return NULL; }
                                 memcpy(nr.cells, em.rows[r].cells,
                                        em.col_count * sizeof(const MbDmPat *));
                                 nr.cells[c] = is_ch
@@ -2501,8 +2589,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             if (rhi > hi_u) {
                                 uint64_t rlo2 = (rlo > hi_u) ? rlo : (hi_u + 1u);
                                 DmRow nr = em.rows[r];
-                                nr.cells = (const MbDmPat **)arena_alloc(
-                                    &mc->arena, em.col_count * sizeof(const MbDmPat *));
+                                nr.cells = (const MbDmPat **)arena_array(
+                                    &mc->arena, em.col_count, sizeof(const MbDmPat *));
+                                if (nr.cells == NULL) { return NULL; }
                                 memcpy(nr.cells, em.rows[r].cells,
                                        em.col_count * sizeof(const MbDmPat *));
                                 nr.cells[c] = is_ch
@@ -2519,8 +2608,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                                 int64_t ilo = rlo > lo_i ? rlo : lo_i;
                                 int64_t ihi = rhi < hi_i ? rhi : hi_i;
                                 DmRow nr = em.rows[r];
-                                nr.cells = (const MbDmPat **)arena_alloc(
-                                    &mc->arena, em.col_count * sizeof(const MbDmPat *));
+                                nr.cells = (const MbDmPat **)arena_array(
+                                    &mc->arena, em.col_count, sizeof(const MbDmPat *));
+                                if (nr.cells == NULL) { return NULL; }
                                 memcpy(nr.cells, em.rows[r].cells,
                                        em.col_count * sizeof(const MbDmPat *));
                                 if (ilo == lo_i && ihi == hi_i) {
@@ -2533,8 +2623,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             if (rlo < lo_i) {
                                 int64_t lhi = (rhi < lo_i) ? rhi : (lo_i - 1);
                                 DmRow nr = em.rows[r];
-                                nr.cells = (const MbDmPat **)arena_alloc(
-                                    &mc->arena, em.col_count * sizeof(const MbDmPat *));
+                                nr.cells = (const MbDmPat **)arena_array(
+                                    &mc->arena, em.col_count, sizeof(const MbDmPat *));
+                                if (nr.cells == NULL) { return NULL; }
                                 memcpy(nr.cells, em.rows[r].cells,
                                        em.col_count * sizeof(const MbDmPat *));
                                 nr.cells[c] = mb_pat_range_i64(mc, rlo, lhi, true);
@@ -2543,8 +2634,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             if (rhi > hi_i) {
                                 int64_t rlo2 = (rlo > hi_i) ? rlo : (hi_i + 1);
                                 DmRow nr = em.rows[r];
-                                nr.cells = (const MbDmPat **)arena_alloc(
-                                    &mc->arena, em.col_count * sizeof(const MbDmPat *));
+                                nr.cells = (const MbDmPat **)arena_array(
+                                    &mc->arena, em.col_count, sizeof(const MbDmPat *));
+                                if (nr.cells == NULL) { return NULL; }
                                 memcpy(nr.cells, em.rows[r].cells,
                                        em.col_count * sizeof(const MbDmPat *));
                                 nr.cells[c] = mb_pat_range_i64(mc, rlo2, rhi, true);
@@ -2556,7 +2648,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
 
                 /* Build in_range matrix with tightened finite bounds */
                 in_m = em;
-                in_m.cols = (DmCol *)arena_alloc(&mc->arena, em.col_count * sizeof(DmCol));
+                in_m.cols = (DmCol *)arena_array(&mc->arena, em.col_count, sizeof(DmCol));
+                if (in_m.cols == NULL) { return NULL; }
                 memcpy(in_m.cols, em.cols, em.col_count * sizeof(DmCol));
                 in_m.cols[c].has_bounds = true;
                 in_m.cols[c].is_unsigned = is_u;
@@ -2570,7 +2663,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
 
                 /* Build out_of_range matrix, narrowing finite bounds if range touches an edge */
                 out_m = em;
-                out_m.cols = (DmCol *)arena_alloc(&mc->arena, em.col_count * sizeof(DmCol));
+                out_m.cols = (DmCol *)arena_array(&mc->arena, em.col_count, sizeof(DmCol));
+                if (out_m.cols == NULL) { return NULL; }
                 memcpy(out_m.cols, em.cols, em.col_count * sizeof(DmCol));
                 if (out_m.cols[c].has_bounds && out_m.cols[c].is_unsigned == is_u) {
                     if (is_u) {
@@ -2636,8 +2730,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                     if (!seen) {
                         if (key_count >= key_cap) {
-                            size_t ncap = key_cap == 0u ? 8u : key_cap * 2u;
-                            IntKey *arr = (IntKey *)realloc(keys, ncap * sizeof(IntKey));
+                            size_t ncap = grow_capacity(key_cap, 8u, sizeof(IntKey));
+                            IntKey *arr = ncap == 0u ? NULL : (IntKey *)realloc(keys, ncap * sizeof(IntKey));
                             if (arr == NULL) {
                                 free(keys);
                                 mc->arena.oom = true;
@@ -2654,12 +2748,14 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             }
 
             sw = alloc_node(mc, MB_DN_SWITCH_INT);
+            if (sw == NULL) { free(keys); return NULL; }
             sw->scrut_expr = em.cols[c].expr;
             sw->int_is_unsigned = is_u;
             sw->int_is_char = is_ch;
             sw->int_case_count = key_count;
-            sw->int_cases = (MbDnIntCase *)arena_alloc(&mc->arena,
-                                                       key_count * sizeof(MbDnIntCase));
+            sw->int_cases = (MbDnIntCase *)arena_array(&mc->arena,
+                                                       key_count, sizeof(MbDnIntCase));
+            if (sw->int_cases == NULL) { free(keys); return NULL; }
 
             for (ki = 0u; ki < key_count; ki += 1u) {
                 size_t match_rows = 0u, dst_r = 0u, src_c, dst_c;
@@ -2704,7 +2800,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 sub.after_guard_fail = em.after_guard_fail;
                 sub.last_guard_arm = em.last_guard_arm;
                 if (sub.col_count > 0u) {
-                    sub.cols = (DmCol *)arena_alloc(&mc->arena, sub.col_count * sizeof(DmCol));
+                    sub.cols = (DmCol *)arena_array(&mc->arena, sub.col_count, sizeof(DmCol));
+                    if (sub.cols == NULL) { free(keys); return NULL; }
                     dst_c = 0u;
                     for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                         if (src_c != c) {
@@ -2712,7 +2809,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                         }
                     }
                 }
-                sub.rows = (DmRow *)arena_alloc(&mc->arena, match_rows * sizeof(DmRow));
+                sub.rows = (DmRow *)arena_array(&mc->arena, match_rows, sizeof(DmRow));
+                if (sub.rows == NULL) { free(keys); return NULL; }
                 for (r = 0u; r < em.row_count; r += 1u) {
                     const MbDmPat *cell = em.rows[r].cells[c];
                     bool hit = false;
@@ -2747,8 +2845,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                     sub.rows[dst_r] = em.rows[r];
                     if (sub.col_count > 0u) {
-                        sub.rows[dst_r].cells = (const MbDmPat **)arena_alloc(
-                            &mc->arena, sub.col_count * sizeof(const MbDmPat *));
+                        sub.rows[dst_r].cells = (const MbDmPat **)arena_array(
+                            &mc->arena, sub.col_count, sizeof(const MbDmPat *));
+                        if (sub.rows[dst_r].cells == NULL) { free(keys); return NULL; }
                         dst_c = 0u;
                         for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                             if (src_c != c) {
@@ -2823,8 +2922,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 if (domain_covered) {
                     sw->default_target = NULL;
                 } else {
-                    DmRow *def_rows = (DmRow *)arena_alloc(&mc->arena,
-                                                           em.row_count * sizeof(DmRow));
+                    DmRow *def_rows = (DmRow *)arena_array(&mc->arena,
+                                                           em.row_count, sizeof(DmRow));
+                    if (def_rows == NULL) { free(keys); return NULL; }
                     size_t def_cnt = 0u;
                     for (r = 0u; r < em.row_count; r += 1u) {
                         const MbDmPat *cell = em.rows[r].cells[c];
@@ -2857,7 +2957,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                                     : "non-exhaustive match: uncovered integer values (wildcard '_' required)");
                     } else {
                         DmMatrix defm = em;
-                        defm.cols = (DmCol *)arena_alloc(&mc->arena, em.col_count * sizeof(DmCol));
+                        defm.cols = (DmCol *)arena_array(&mc->arena, em.col_count, sizeof(DmCol));
+                        if (defm.cols == NULL) { free(keys); return NULL; }
                         memcpy(defm.cols, em.cols, em.col_count * sizeof(DmCol));
                         if (defm.cols[c].has_bounds && defm.cols[c].is_unsigned == is_u) {
                             bool shrunk;
@@ -2923,8 +3024,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 }
                 if (!seen) {
                     if (key_count >= key_cap) {
-                        size_t ncap = key_cap == 0u ? 8u : key_cap * 2u;
-                        StrKey *arr = (StrKey *)realloc(keys, ncap * sizeof(StrKey));
+                        size_t ncap = grow_capacity(key_cap, 8u, sizeof(StrKey));
+                        StrKey *arr = ncap == 0u ? NULL : (StrKey *)realloc(keys, ncap * sizeof(StrKey));
                         if (arr == NULL) {
                             free(keys);
                             mc->arena.oom = true;
@@ -2940,10 +3041,12 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             }
 
             sw = alloc_node(mc, MB_DN_SWITCH_STR);
+            if (sw == NULL) { free(keys); return NULL; }
             sw->scrut_expr = em.cols[c].expr;
             sw->str_case_count = key_count;
-            sw->str_cases = (MbDnStrCase *)arena_alloc(&mc->arena,
-                                                       key_count * sizeof(MbDnStrCase));
+            sw->str_cases = (MbDnStrCase *)arena_array(&mc->arena,
+                                                       key_count, sizeof(MbDnStrCase));
+            if (sw->str_cases == NULL) { free(keys); return NULL; }
 
             for (ki = 0u; ki < key_count; ki += 1u) {
                 size_t match_rows = 0u, dst_r = 0u, src_c, dst_c;
@@ -2963,7 +3066,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 sub.after_guard_fail = em.after_guard_fail;
                 sub.last_guard_arm = em.last_guard_arm;
                 if (sub.col_count > 0u) {
-                    sub.cols = (DmCol *)arena_alloc(&mc->arena, sub.col_count * sizeof(DmCol));
+                    sub.cols = (DmCol *)arena_array(&mc->arena, sub.col_count, sizeof(DmCol));
+                    if (sub.cols == NULL) { free(keys); return NULL; }
                     dst_c = 0u;
                     for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                         if (src_c != c) {
@@ -2971,7 +3075,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                         }
                     }
                 }
-                sub.rows = (DmRow *)arena_alloc(&mc->arena, match_rows * sizeof(DmRow));
+                sub.rows = (DmRow *)arena_array(&mc->arena, match_rows, sizeof(DmRow));
+                if (sub.rows == NULL) { free(keys); return NULL; }
                 for (r = 0u; r < em.row_count; r += 1u) {
                     const MbDmPat *cell = em.rows[r].cells[c];
                     if (cell->kind != MB_DM_PAT_WILDCARD &&
@@ -2982,8 +3087,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                     sub.rows[dst_r] = em.rows[r];
                     if (sub.col_count > 0u) {
-                        sub.rows[dst_r].cells = (const MbDmPat **)arena_alloc(
-                            &mc->arena, sub.col_count * sizeof(const MbDmPat *));
+                        sub.rows[dst_r].cells = (const MbDmPat **)arena_array(
+                            &mc->arena, sub.col_count, sizeof(const MbDmPat *));
+                        if (sub.rows[dst_r].cells == NULL) { free(keys); return NULL; }
                         dst_c = 0u;
                         for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                             if (src_c != c) {
@@ -3020,8 +3126,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     defm.after_guard_fail = em.after_guard_fail;
                     defm.last_guard_arm = em.last_guard_arm;
                     if (defm.col_count > 0u) {
-                        defm.cols = (DmCol *)arena_alloc(&mc->arena,
-                                                         defm.col_count * sizeof(DmCol));
+                        defm.cols = (DmCol *)arena_array(&mc->arena,
+                                                         defm.col_count, sizeof(DmCol));
+                        if (defm.cols == NULL) { free(keys); return NULL; }
                         dst_c = 0u;
                         for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                             if (src_c != c) {
@@ -3029,15 +3136,17 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             }
                         }
                     }
-                    defm.rows = (DmRow *)arena_alloc(&mc->arena, wild_rows * sizeof(DmRow));
+                    defm.rows = (DmRow *)arena_array(&mc->arena, wild_rows, sizeof(DmRow));
+                    if (defm.rows == NULL) { free(keys); return NULL; }
                     for (r = 0u; r < em.row_count; r += 1u) {
                         if (em.rows[r].cells[c]->kind != MB_DM_PAT_WILDCARD) {
                             continue;
                         }
                         defm.rows[dst_r] = em.rows[r];
                         if (defm.col_count > 0u) {
-                            defm.rows[dst_r].cells = (const MbDmPat **)arena_alloc(
-                                &mc->arena, defm.col_count * sizeof(const MbDmPat *));
+                            defm.rows[dst_r].cells = (const MbDmPat **)arena_array(
+                                &mc->arena, defm.col_count, sizeof(const MbDmPat *));
+                            if (defm.rows[dst_r].cells == NULL) { free(keys); return NULL; }
                             dst_c = 0u;
                             for (src_c = 0u; src_c < em.col_count; src_c += 1u) {
                                 if (src_c != c) {
@@ -3097,7 +3206,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 sub.row_count = em.row_count;
                 sub.after_guard_fail = em.after_guard_fail;
                 sub.last_guard_arm = em.last_guard_arm;
-                sub.cols = (DmCol *)arena_alloc(&mc->arena, sub.col_count * sizeof(DmCol));
+                sub.cols = (DmCol *)arena_array(&mc->arena, sub.col_count, sizeof(DmCol));
+                if (sub.cols == NULL) { return NULL; }
 
                 for (k = 0u; k < p0->slice_prefix_count; k += 1u) {
                     memset(&sub.cols[k], 0, sizeof(DmCol));
@@ -3113,11 +3223,13 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     sub.cols[extra_cols + k] = em.cols[k];
                 }
 
-                sub.rows = (DmRow *)arena_alloc(&mc->arena, em.row_count * sizeof(DmRow));
+                sub.rows = (DmRow *)arena_array(&mc->arena, em.row_count, sizeof(DmRow));
+                if (sub.rows == NULL) { return NULL; }
                 for (r = 0u; r < em.row_count; r += 1u) {
                     sub.rows[r] = em.rows[r];
-                    sub.rows[r].cells = (const MbDmPat **)arena_alloc(
-                        &mc->arena, sub.col_count * sizeof(const MbDmPat *));
+                    sub.rows[r].cells = (const MbDmPat **)arena_array(
+                        &mc->arena, sub.col_count, sizeof(const MbDmPat *));
+                    if (sub.rows[r].cells == NULL) { return NULL; }
                     if (r == 0u) {
                         for (k = 0u; k < p0->slice_prefix_count; k += 1u) {
                             sub.rows[r].cells[k] = p0->slice_prefix[k];
@@ -3142,6 +3254,7 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             b.subslice_suffix = p0->slice_suffix_count;
                             sub.rows[r].bindings = append_binding(
                                 mc, sub.rows[r].bindings, sub.rows[r].binding_count, &b);
+                            if (sub.rows[r].bindings == NULL) { return NULL; }
                             sub.rows[r].binding_count += 1u;
                         }
                     } else {
@@ -3160,9 +3273,12 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
             if (p0->slice_has_rest) {
                 /* Emit SLICE_LEN >= min_req */
                 MbDecisionNode *sn = alloc_node(mc, MB_DN_SLICE_LEN);
+                if (sn == NULL) { return NULL; }
                 DmMatrix ge_m, lt_m;
-                DmRow *ge_rows = (DmRow *)arena_alloc(&mc->arena, em.row_count * sizeof(DmRow));
-                DmRow *lt_rows = (DmRow *)arena_alloc(&mc->arena, em.row_count * sizeof(DmRow));
+                DmRow *ge_rows = (DmRow *)arena_array(&mc->arena, em.row_count, sizeof(DmRow));
+                if (ge_rows == NULL) { return NULL; }
+                DmRow *lt_rows = (DmRow *)arena_array(&mc->arena, em.row_count, sizeof(DmRow));
+                if (lt_rows == NULL) { return NULL; }
                 size_t ge_cnt = 0u, lt_cnt = 0u;
 
                 sn->scrut_expr = scol->expr;
@@ -3192,7 +3308,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 }
 
                 ge_m = em;
-                ge_m.cols = (DmCol *)arena_alloc(&mc->arena, em.col_count * sizeof(DmCol));
+                ge_m.cols = (DmCol *)arena_array(&mc->arena, em.col_count, sizeof(DmCol));
+                if (ge_m.cols == NULL) { return NULL; }
                 memcpy(ge_m.cols, em.cols, em.col_count * sizeof(DmCol));
                 ge_m.cols[c].slice_min_len = min_req;
                 ge_m.rows = ge_rows;
@@ -3219,12 +3336,14 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                         mb_dm_buf_init(&wsb);
                         mb_dm_buf_puts(&wsb, "non-exhaustive match: missing slice length ");
                         mb_dm_buf_put_u64(&wsb, (uint64_t)first_uncovered);
+                        if (wsb.oom) { mc->arena.oom = true; }
                         wmsg = arena_strndup(&mc->arena, mb_dm_buf_cstr(&wsb), wsb.len);
                         mb_dm_buf_free(&wsb);
                         sn->slice_lt_target = make_fail_node(mc, wmsg);
                     } else {
                         lt_m = em;
-                        lt_m.cols = (DmCol *)arena_alloc(&mc->arena, em.col_count * sizeof(DmCol));
+                        lt_m.cols = (DmCol *)arena_array(&mc->arena, em.col_count, sizeof(DmCol));
+                        if (lt_m.cols == NULL) { return NULL; }
                         memcpy(lt_m.cols, em.cols, em.col_count * sizeof(DmCol));
                         lt_m.cols[c].slice_has_max = true;
                         lt_m.cols[c].slice_max_len = min_req - 1u;
@@ -3264,8 +3383,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                     }
                     if (!seen) {
                         if (len_count >= len_cap) {
-                            size_t ncap = len_cap == 0u ? 8u : len_cap * 2u;
-                            size_t *arr = (size_t *)realloc(lens, ncap * sizeof(size_t));
+                            size_t ncap = grow_capacity(len_cap, 8u, sizeof(size_t));
+                            size_t *arr = ncap == 0u ? NULL : (size_t *)realloc(lens, ncap * sizeof(size_t));
                             if (arr == NULL) {
                                 free(lens);
                                 mc->arena.oom = true;
@@ -3279,16 +3398,19 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 }
 
                 sn = alloc_node(mc, MB_DN_SLICE_LEN);
+                if (sn == NULL) { free(lens); return NULL; }
                 sn->scrut_expr = scol->expr;
                 sn->slice_is_ge = false;
                 sn->slice_case_count = len_count;
-                sn->slice_cases = (MbDnSliceCase *)arena_alloc(
-                    &mc->arena, len_count * sizeof(MbDnSliceCase));
+                sn->slice_cases = (MbDnSliceCase *)arena_array(
+                    &mc->arena, len_count, sizeof(MbDnSliceCase));
+                if (sn->slice_cases == NULL) { free(lens); return NULL; }
 
                 for (li = 0u; li < len_count; li += 1u) {
                     size_t klen = lens[li];
                     DmMatrix sub = em;
-                    DmRow *sub_rows = (DmRow *)arena_alloc(&mc->arena, em.row_count * sizeof(DmRow));
+                    DmRow *sub_rows = (DmRow *)arena_array(&mc->arena, em.row_count, sizeof(DmRow));
+                    if (sub_rows == NULL) { free(lens); return NULL; }
                     size_t sub_cnt = 0u;
 
                     for (r = 0u; r < em.row_count; r += 1u) {
@@ -3302,7 +3424,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             }
                         }
                     }
-                    sub.cols = (DmCol *)arena_alloc(&mc->arena, em.col_count * sizeof(DmCol));
+                    sub.cols = (DmCol *)arena_array(&mc->arena, em.col_count, sizeof(DmCol));
+                    if (sub.cols == NULL) { free(lens); return NULL; }
                     memcpy(sub.cols, em.cols, em.col_count * sizeof(DmCol));
                     sub.cols[c].slice_min_len = klen;
                     sub.cols[c].slice_has_max = true;
@@ -3316,11 +3439,13 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                 /* Default branch: add switched lens to excluded_lens & advance slice_min_len */
                 {
                     DmMatrix defm = em;
-                    DmRow *def_rows = (DmRow *)arena_alloc(&mc->arena, em.row_count * sizeof(DmRow));
+                    DmRow *def_rows = (DmRow *)arena_array(&mc->arena, em.row_count, sizeof(DmRow));
+                    if (def_rows == NULL) { free(lens); return NULL; }
                     size_t def_cnt = 0u;
                     size_t new_excl_cnt = scol->excluded_len_count + len_count;
-                    size_t *new_excl = (size_t *)arena_alloc(&mc->arena,
-                                                             new_excl_cnt * sizeof(size_t));
+                    size_t *new_excl = (size_t *)arena_array(&mc->arena,
+                                                             new_excl_cnt, sizeof(size_t));
+                    if (new_excl == NULL) { free(lens); return NULL; }
                     size_t new_min = scol->slice_min_len;
                     bool advanced;
 
@@ -3343,7 +3468,8 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                         }
                     } while (advanced);
 
-                    defm.cols = (DmCol *)arena_alloc(&mc->arena, em.col_count * sizeof(DmCol));
+                    defm.cols = (DmCol *)arena_array(&mc->arena, em.col_count, sizeof(DmCol));
+                    if (defm.cols == NULL) { free(lens); return NULL; }
                     memcpy(defm.cols, em.cols, em.col_count * sizeof(DmCol));
                     defm.cols[c].slice_min_len = new_min;
                     defm.cols[c].excluded_lens = new_excl;
@@ -3366,6 +3492,7 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
                             mb_dm_buf_init(&wsb);
                             mb_dm_buf_puts(&wsb, "non-exhaustive match: missing slice length ");
                             mb_dm_buf_put_u64(&wsb, (uint64_t)new_min);
+                            if (wsb.oom) { mc->arena.oom = true; }
                             wmsg = arena_strndup(&mc->arena, mb_dm_buf_cstr(&wsb), wsb.len);
                             mb_dm_buf_free(&wsb);
                             sn->default_target = make_fail_node(mc, wmsg);
@@ -3386,7 +3513,9 @@ static MbDecisionNode *compile_matrix_uncached(MbMatchCompiler *mc,
 }
 
 static MbDecisionNode *compile_matrix(MbMatchCompiler *mc, const DmMatrix *in_m, uint32_t depth) {
+    if (mc->arena.oom) { return NULL; }
     DmMatrix pruned = prune_dead_cols(mc, in_m);
+    if (mc->arena.oom) { return NULL; }
     uint64_t h;
     size_t bucket;
     DmMemoEntry *ent;
@@ -3416,6 +3545,7 @@ static MbDecisionNode *compile_matrix(MbMatchCompiler *mc, const DmMatrix *in_m,
         if (ent != NULL) {
             ent->hash = h;
             ent->key = clone_matrix_arena(mc, &pruned);
+            if (mc->arena.oom) { return NULL; }
             ent->node = node;
             ent->next = mc->memo[bucket];
             mc->memo[bucket] = ent;
@@ -3434,7 +3564,8 @@ MbMatchResult mb_match_compile(MbMatchCompiler *mc,
     size_t i;
 
     memset(&res, 0, sizeof(res));
-    if (mc == NULL) {
+    if (mc == NULL || mc->arena.oom || (arm_count > 0u && arms == NULL) ||
+        arm_count > SIZE_MAX / sizeof(DmRow)) {
         res.has_error = true;
         return res;
     }
@@ -3451,6 +3582,10 @@ MbMatchResult mb_match_compile(MbMatchCompiler *mc,
     mc->arm_reached_count = arm_count;
     if (arm_count > 0u) {
         mc->arm_reached = (bool *)calloc(arm_count, sizeof(bool));
+        if (mc->arm_reached == NULL) {
+            res.has_error = true;
+            return res;
+        }
     }
 
     /* Validate or-pattern binding consistency on every arm */
@@ -3464,6 +3599,7 @@ MbMatchResult mb_match_compile(MbMatchCompiler *mc,
     init_m.col_count = 1u;
     init_m.row_count = arm_count;
     init_m.cols = (DmCol *)arena_alloc(&mc->arena, sizeof(DmCol));
+    if (init_m.cols == NULL) { res.has_error = true; return res; }
     memset(&init_m.cols[0], 0, sizeof(DmCol));
     init_m.cols[0].expr = arena_strdup(&mc->arena, scrut_expr != NULL ? scrut_expr : "__scrut");
     if (scrut_desc != NULL) {
@@ -3484,7 +3620,8 @@ MbMatchResult mb_match_compile(MbMatchCompiler *mc,
     }
 
     if (arm_count > 0u) {
-        init_m.rows = (DmRow *)arena_alloc(&mc->arena, arm_count * sizeof(DmRow));
+        init_m.rows = (DmRow *)arena_array(&mc->arena, arm_count, sizeof(DmRow));
+        if (init_m.rows == NULL) { res.has_error = true; return res; }
         for (i = 0u; i < arm_count; i += 1u) {
             init_m.rows[i].arm_idx = arms[i].arm_idx;
             init_m.rows[i].guard_expr = arena_strdup(&mc->arena, arms[i].guard_expr);
@@ -3492,12 +3629,14 @@ MbMatchResult mb_match_compile(MbMatchCompiler *mc,
             init_m.rows[i].binding_count = 0u;
             init_m.rows[i].cells = (const MbDmPat **)arena_alloc(&mc->arena,
                                                                  sizeof(const MbDmPat *));
+            if (init_m.rows[i].cells == NULL) { res.has_error = true; return res; }
             init_m.rows[i].cells[0] = (arms[i].pat != NULL) ? arms[i].pat : mc->wildcard_singleton;
             peel_row_binds(mc, &init_m.rows[i], init_m.cols, 1u);
         }
     }
 
     res.root = compile_matrix(mc, &init_m, 0u);
+    if (mc->arena.oom) { res.has_error = true; res.root = NULL; return res; }
 
     /* Report unreachable arms */
     for (i = 0u; i < arm_count; i += 1u) {
@@ -3553,10 +3692,11 @@ static void enqueue_shared_node(DmEmitState *es, const MbDecisionNode *n) {
         }
     }
     if (es->shared_len >= es->shared_cap) {
-        size_t ncap = es->shared_cap == 0u ? 16u : es->shared_cap * 2u;
-        const MbDecisionNode **arr = (const MbDecisionNode **)realloc(
+        size_t ncap = grow_capacity(es->shared_cap, 16u, sizeof(const MbDecisionNode *));
+        const MbDecisionNode **arr = ncap == 0u ? NULL : (const MbDecisionNode **)realloc(
             es->shared_queue, ncap * sizeof(const MbDecisionNode *));
         if (arr == NULL) {
+            es->out->oom = true;
             return;
         }
         es->shared_queue = arr;
@@ -3584,20 +3724,25 @@ static void emit_bindings(DmEmitState *es, const MbDmBinding *bindings,
         const char *cty = (b->c_type != NULL && b->c_type[0] != '\0') ? b->c_type : "int64_t";
         mb_dm_buf_put_indent(es->out, indent);
         if (b->is_subslice) {
-            if (b->mode == MB_DM_BIND_REF || b->mode == MB_DM_BIND_REF_MUT) {
-                /* Materialize subslice lvalue first so we can take its address */
-                mb_dm_buf_puts(es->out, cty);
-                mb_dm_buf_puts(es->out, " __mb_ss_");
-                mb_dm_buf_puts(es->out, b->name);
-                mb_dm_buf_puts(es->out, " = { (");
-                mb_dm_buf_puts(es->out, b->access_expr);
-                mb_dm_buf_puts(es->out, ").ptr + (size_t)");
+            bool by_ref = b->mode == MB_DM_BIND_REF || b->mode == MB_DM_BIND_REF_MUT;
+            /* Empty slices can have a null pointer. Even adding zero would be undefined. */
+            mb_dm_buf_puts(es->out, cty);
+            mb_dm_buf_puts(es->out, by_ref ? " __mb_ss_" : " ");
+            mb_dm_buf_puts(es->out, b->name);
+            mb_dm_buf_puts(es->out, " = { (");
+            mb_dm_buf_puts(es->out, b->access_expr);
+            mb_dm_buf_puts(es->out, ").ptr");
+            if (b->subslice_prefix != 0u) {
+                mb_dm_buf_puts(es->out, " + (size_t)");
                 mb_dm_buf_put_u64(es->out, (uint64_t)b->subslice_prefix);
-                mb_dm_buf_puts(es->out, "u, (");
-                mb_dm_buf_puts(es->out, b->access_expr);
-                mb_dm_buf_puts(es->out, ").len - (size_t)");
-                mb_dm_buf_put_u64(es->out, (uint64_t)(b->subslice_prefix + b->subslice_suffix));
-                mb_dm_buf_puts(es->out, "u };\n");
+                mb_dm_buf_putc(es->out, 'u');
+            }
+            mb_dm_buf_puts(es->out, ", (");
+            mb_dm_buf_puts(es->out, b->access_expr);
+            mb_dm_buf_puts(es->out, ").len - (size_t)");
+            mb_dm_buf_put_u64(es->out, (uint64_t)(b->subslice_prefix + b->subslice_suffix));
+            mb_dm_buf_puts(es->out, "u };\n");
+            if (by_ref) {
                 mb_dm_buf_put_indent(es->out, indent);
                 if (b->mode == MB_DM_BIND_REF) {
                     mb_dm_buf_puts(es->out, "const ");
@@ -3608,19 +3753,6 @@ static void emit_bindings(DmEmitState *es, const MbDmBinding *bindings,
                 mb_dm_buf_puts(es->out, " = &__mb_ss_");
                 mb_dm_buf_puts(es->out, b->name);
                 mb_dm_buf_puts(es->out, ";\n");
-            } else {
-                mb_dm_buf_puts(es->out, cty);
-                mb_dm_buf_putc(es->out, ' ');
-                mb_dm_buf_puts(es->out, b->name);
-                mb_dm_buf_puts(es->out, " = { (");
-                mb_dm_buf_puts(es->out, b->access_expr);
-                mb_dm_buf_puts(es->out, ").ptr + (size_t)");
-                mb_dm_buf_put_u64(es->out, (uint64_t)b->subslice_prefix);
-                mb_dm_buf_puts(es->out, "u, (");
-                mb_dm_buf_puts(es->out, b->access_expr);
-                mb_dm_buf_puts(es->out, ").len - (size_t)");
-                mb_dm_buf_put_u64(es->out, (uint64_t)(b->subslice_prefix + b->subslice_suffix));
-                mb_dm_buf_puts(es->out, "u };\n");
             }
         } else {
             if (b->mode == MB_DM_BIND_REF) {
@@ -4029,7 +4161,7 @@ bool mb_match_emit_c99(const MbMatchResult *res,
     DmEmitState es;
     size_t q_idx;
 
-    if (res == NULL || res->root == NULL || out == NULL) {
+    if (res == NULL || res->root == NULL || out == NULL || (arm_count > 0u && arms == NULL)) {
         return false;
     }
 

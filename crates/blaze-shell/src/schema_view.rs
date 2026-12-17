@@ -8,14 +8,18 @@
 //! - Native 8-bar GPU numeric histograms (`num:...`) and stacked cardinality bars (`cat:...`),
 //! - Clickable field paths that insert `.package.version` directly into the prompt!
 
+use blaze_sh::schema::{MAX_DEPTH, MAX_FIELDS, SCHEMA_MARKER_KEY, SCHEMA_SUBJECT_KEY};
 use blaze_sh::{Record, Table, Value};
 
-use crate::theme;
+use crate::{count_f32, finite_f32, pixel_count, theme};
 use crate::view::{CellMetrics, HitAction, HitRect, Scene, TextFace, truncate_chars};
 
 /// Returns `true` if `rec` is a structured schema record emitted by `blaze-sh`'s `schema`/`describe`.
 pub fn is_schema_record(rec: &Record<'_>) -> bool {
-    matches!(rec.get(blaze_sh::schema::SCHEMA_MARKER_KEY), Some(Value::Bool(true)))
+    // The shell also uses this decision to bind `$_` to the inspected subject.
+    matches!(rec.get(SCHEMA_MARKER_KEY), Some(Value::Bool(true)))
+        && rec.contains_key(SCHEMA_SUBJECT_KEY)
+        && matches!(rec.get("fields"), Some(Value::Table(_)))
 }
 
 struct ParsedSchemaRow<'a> {
@@ -30,25 +34,30 @@ struct ParsedSchemaRow<'a> {
     hist: &'a str,
 }
 
-fn extract_rows<'a>(tbl: &'a Table<'a>) -> Vec<ParsedSchemaRow<'a>> {
-    let mut out = Vec::with_capacity(tbl.nrows());
-    for i in 0..tbl.nrows() {
+fn extract_rows<'a>(tbl: &'a Table<'_>) -> Vec<ParsedSchemaRow<'a>> {
+    // Ordinary structured input can carry the same marker. Bound both the
+    // sibling scans and the connector loop by the producer's schema limits.
+    let nrows = tbl.nrows().min(MAX_FIELDS);
+    let mut out = Vec::with_capacity(nrows);
+    for i in 0..nrows {
         let path = tbl.get_by_name(i, "path").and_then(Value::as_str).unwrap_or(".");
         let name = tbl.get_by_name(i, "name").and_then(Value::as_str).unwrap_or(path);
-        let depth = match tbl.get_by_name(i, "depth") {
-            Some(Value::Int(d)) if *d >= 0 => *d as usize,
-            _ => 0,
-        };
+        let depth = tbl
+            .get_by_name(i, "depth")
+            .and_then(Value::as_int)
+            .map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0)
+            .min(MAX_DEPTH.saturating_sub(1));
         let ty = tbl.get_by_name(i, "type").and_then(Value::as_str).unwrap_or("any");
         let pattern = tbl.get_by_name(i, "pattern").and_then(Value::as_str).unwrap_or("");
-        let present = match tbl.get_by_name(i, "present") {
-            Some(Value::Int(n)) if *n >= 0 => *n as u64,
-            _ => 0,
+        let count = |key| {
+            tbl.get_by_name(i, key)
+                .and_then(Value::as_int)
+                .filter(|&n| n >= 0)
+                .map(i64::unsigned_abs)
         };
-        let total = match tbl.get_by_name(i, "total") {
-            Some(Value::Int(n)) if *n >= 0 => *n as u64,
-            _ => 1,
-        };
+        let present = count("present").unwrap_or(0);
+        let total = count("total").unwrap_or(1);
         let sample = tbl.get_by_name(i, "sample").and_then(Value::as_str).unwrap_or("");
         let hist = tbl.get_by_name(i, "hist").and_then(Value::as_str).unwrap_or("");
         out.push(ParsedSchemaRow { path, name, depth, ty, pattern, present, total, sample, hist });
@@ -57,7 +66,6 @@ fn extract_rows<'a>(tbl: &'a Table<'a>) -> Vec<ParsedSchemaRow<'a>> {
 }
 
 /// Lay out a rich native GPU schema & data-profile card and return its total logical height.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_schema_card(
     scene: &mut Scene,
     rec: &Record<'_>,
@@ -69,9 +77,10 @@ pub fn layout_schema_card(
 ) -> f32 {
     let kind = rec.get("kind").and_then(Value::as_str).unwrap_or("value");
     let summary = rec.get("summary").and_then(Value::as_str).unwrap_or(kind);
-    let rows = match rec.get("fields") {
-        Some(Value::Table(tbl)) => extract_rows(tbl),
-        _ => Vec::new(),
+    let rows = if let Some(Value::Table(tbl)) = rec.get("fields") {
+        extract_rows(tbl)
+    } else {
+        Vec::new()
     };
 
     let card_w = width.max(280.0);
@@ -80,7 +89,7 @@ pub fn layout_schema_card(
     let header_h = m.ch + 12.0;
     let col_hdr_h = if rows.is_empty() { 0.0 } else { m.ch + 4.0 };
     let row_h = m.ch + 8.0;
-    let body_h = rows.len() as f32 * row_h;
+    let body_h = count_f32(rows.len()) * row_h;
     let total_h = header_h + col_hdr_h + body_h + 8.0;
 
     // Card frame
@@ -147,7 +156,7 @@ pub fn layout_schema_card(
 
     let max_name_w = rows
         .iter()
-        .map(|r| (r.depth as f32 * 16.0) + (r.name.chars().count() as f32 * m.cw))
+        .map(|r| (count_f32(r.depth) * 16.0) + (count_f32(r.name.chars().count()) * m.cw))
         .fold(0.0f32, f32::max)
         .clamp(92.0, (inner_w * 0.28).max(110.0).min(210.0));
 
@@ -220,10 +229,9 @@ pub fn layout_schema_card(
         if row.depth > 0 {
             let line_col = theme::rgba(0xff, 0xff, 0xff, 0.14);
             for d in 1..=row.depth {
-                let cx = col_name_x + (d - 1) as f32 * 16.0 + 6.0;
+                let cx = col_name_x + count_f32(d - 1) * 16.0 + 6.0;
                 // Does any subsequent row before leaving depth `d` exist at depth `d`?
-                let has_next_sibling = rows[idx + 1..]
-                    .iter()
+                let has_next_sibling = rows.iter().skip(idx + 1)
                     .take_while(|next| next.depth >= d)
                     .any(|next| next.depth == d);
                 if d < row.depth {
@@ -239,8 +247,8 @@ pub fn layout_schema_card(
         }
 
         let ty = ry + (row_h - m.ch) * 0.5;
-        let name_x = col_name_x + row.depth as f32 * 16.0;
-        let max_name_ch = ((col_type_x - 8.0 - name_x) / m.cw).floor().max(4.0) as usize;
+        let name_x = col_name_x + count_f32(row.depth) * 16.0;
+        let max_name_ch = pixel_count(((col_type_x - 8.0 - name_x) / m.cw).floor().max(4.0));
         let name_txt = truncate_chars(row.name, max_name_ch);
         let name_col = if is_container { theme::INK_1 } else { theme::INK_2 };
         scene.text(name_x, ty, name_txt, name_col, is_container, false, clip_id);
@@ -258,7 +266,7 @@ pub fn layout_schema_card(
             let pat_x = col_type_x + ty_w + 5.0;
             let pat_budget = (col_fill_x - 8.0 - pat_x).max(0.0);
             if pat_budget >= 28.0 {
-                let max_pat_ch = ((pat_budget - 10.0) / (m.cw * 0.84)).floor().max(4.0) as usize;
+                let max_pat_ch = pixel_count(((pat_budget - 10.0) / (m.cw * 0.84)).floor().max(4.0));
                 let pat_txt = truncate_chars(row.pattern, max_pat_ch.min(20));
                 let pw = m.measure_styled(&pat_txt, TextFace::MonoSmall, false) + 10.0;
                 let (pfg, pbg, pbd) = pattern_badge_colors(row.pattern);
@@ -269,8 +277,8 @@ pub fn layout_schema_card(
 
         // Visual non-null presence / fill bar
         if show_fill && row.total > 0 {
-            let frac = (row.present as f32 / row.total as f32).clamp(0.0, 1.0);
-            let pct = (frac * 100.0).round() as u32;
+            let frac = fraction(row.present, row.total);
+            let pct = pixel_count((frac * 100.0).round());
             let bar_w = 34.0;
             let bar_y0 = row_cy - 2.0;
             let bar_y1 = row_cy + 2.0;
@@ -333,6 +341,14 @@ pub fn layout_schema_card(
     total_h
 }
 
+/// Divide before narrowing so large counts retain their relative weights.
+fn fraction(part: u64, total: u64) -> f32 {
+    let total = u128::from(total.max(1));
+    let scaled = (u128::from(part) * u128::from(u32::MAX) + total / 2) / total;
+    let weight = u32::try_from(scaled).unwrap_or(u32::MAX);
+    finite_f32(f64::from(weight) / f64::from(u32::MAX))
+}
+
 /// Draw either an 8-bin native Metal GPU histogram (`num:b0,b1,...`) or a proportional
 /// stacked categorical distribution bar (`cat:c0,c1,...`).
 fn draw_dist_spark(
@@ -347,9 +363,9 @@ fn draw_dist_spark(
     if let Some(rest) = hist.strip_prefix("num:") {
         let mut bins = [0u32; 8];
         let mut max_v = 0u32;
-        for (i, tok) in rest.split(',').take(8).enumerate() {
+        for (bin, tok) in bins.iter_mut().zip(rest.split(',')) {
             let v = tok.parse::<u32>().unwrap_or(0);
-            bins[i] = v;
+            *bin = v;
             max_v = max_v.max(v);
         }
         if max_v == 0 {
@@ -364,9 +380,9 @@ fn draw_dist_spark(
             if v == 0 {
                 continue;
             }
-            let frac = v as f32 / max_v as f32;
+            let frac = finite_f32(f64::from(v) / f64::from(max_v));
             let bh = (h * frac).max(2.0);
-            let bx = x0 + i as f32 * (bw + gap);
+            let bx = x0 + count_f32(i) * (bw + gap);
             scene.round_rect(
                 bx,
                 base_y - bh,
@@ -380,11 +396,6 @@ fn draw_dist_spark(
             );
         }
     } else if let Some(rest) = hist.strip_prefix("cat:") {
-        let counts: Vec<u32> = rest.split(',').filter_map(|t| t.parse::<u32>().ok()).collect();
-        let total: u32 = counts.iter().sum();
-        if total == 0 {
-            return;
-        }
         const PALETTE: [[f32; 4]; 6] = [
             theme::rgb(0x56, 0xb6, 0xc2), // teal
             theme::rgb(0x58, 0x9d, 0xf6), // blue
@@ -393,17 +404,30 @@ fn draw_dist_spark(
             theme::rgb(0x6a, 0xab, 0x73), // sage
             theme::rgba(0x88, 0x90, 0x9e, 0.45), // other tail
         ];
+        // The producer emits five categories at most and an optional tail.
+        let mut counts = [0u32; PALETTE.len()];
+        let mut total = 0u64;
+        let mut len = 0;
+        for token in rest.split(',') {
+            let Some(slot) = counts.get_mut(len) else { return };
+            let Ok(count) = token.parse::<u32>() else { return };
+            *slot = count;
+            total += u64::from(count);
+            len += 1;
+        }
+        if total == 0 {
+            return;
+        }
         let bar_h = 5.0;
         let by0 = y0 + (h - bar_h) * 0.5;
         let by1 = by0 + bar_h;
         scene.round_rect(x0, by0, x0 + w, by1, 2.5, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
         let mut cx = x0;
-        for (i, &c) in counts.iter().enumerate() {
-            let seg_w = (w * (c as f32 / total as f32)).max(2.0).min(x0 + w - cx);
+        for (&c, col) in counts.iter().take(len).zip(PALETTE) {
+            let seg_w = (w * fraction(u64::from(c), total)).max(2.0).min(x0 + w - cx);
             if seg_w <= 0.5 {
                 break;
             }
-            let col = PALETTE[i.min(PALETTE.len() - 1)];
             scene.round_rect(cx, by0, cx + seg_w, by1, 2.0, col, 0.0, [0.0; 4], clip_id);
             cx += seg_w + 0.75;
             if cx >= x0 + w {
@@ -514,9 +538,59 @@ fn pattern_badge_colors(pat: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CellMetrics, HitAction, MAX_DEPTH, MAX_FIELDS, Record, SCHEMA_MARKER_KEY, Scene, Table,
+        Value, draw_dist_spark, extract_rows, is_schema_record, layout_schema_card,
+    };
     use blaze_own::Rc;
     use blaze_sh::PVec;
+
+    #[test]
+    fn marker_without_a_subject_does_not_override_last_output() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut record = Record::new(alloc);
+        record.insert_str(SCHEMA_MARKER_KEY, Value::Bool(true));
+        record.insert_str("fields", Value::Table(Table::from_col_names(&["depth"], alloc)));
+        assert!(!is_schema_record(&record));
+    }
+
+    #[test]
+    fn schema_card_bounds_imported_depth_rows_and_histogram_counts() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fields = Table::from_col_names(&["depth"], alloc);
+        for _ in 0..=MAX_FIELDS {
+            fields.push_row_values(&[Value::Int(i64::MAX)]);
+        }
+        let rows = extract_rows(&fields);
+        assert_eq!(rows.len(), MAX_FIELDS);
+        assert!(rows.iter().all(|row| row.depth == MAX_DEPTH - 1));
+
+        let mut scene = Scene::new();
+        draw_dist_spark(&mut scene, "cat:4294967295,4294967295", 0.0, 0.0, 60.0, 10.0, 0);
+        assert_eq!(scene.rects.len(), 3);
+        draw_dist_spark(&mut scene, "cat:1,2,3,4,5,6,7", 0.0, 0.0, 60.0, 10.0, 0);
+        assert_eq!(scene.rects.len(), 3);
+    }
+
+    #[test]
+    fn nested_output_respects_schema_card_field_limit() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut record = Record::new(alloc);
+        for i in 0..MAX_FIELDS - 1 {
+            record.insert_str(&format!("key{i}"), Value::Nothing);
+        }
+        let output = blaze_sh::CommandOutput {
+            exit_code: 0,
+            duration: blaze_sh::Nanos(0),
+            chunks: PVec::new(alloc),
+        };
+        record.insert_str("output", Value::Output(Rc::new_in(output, alloc)));
+        let Value::Record(card) = blaze_sh::schema::infer_schema_value(&Value::Record(record), alloc) else {
+            panic!("expected schema record");
+        };
+        let Some(Value::Table(fields)) = card.get("fields") else { panic!("expected field table") };
+        assert_eq!(fields.nrows(), MAX_FIELDS);
+    }
 
     #[test]
     fn renders_schema_card_with_histograms_and_clickable_paths() {

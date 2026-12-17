@@ -73,33 +73,38 @@ pub enum Sha2Fn {
     Sha512su1,
 }
 
-/// The set: every function and its link name (one home for the spelling).
-const NAMES: [(Sha2Fn, &str); 8] = [
-    (Sha2Fn::Sha256h, "llvm.aarch64.crypto.sha256h"),
-    (Sha2Fn::Sha256h2, "llvm.aarch64.crypto.sha256h2"),
-    (Sha2Fn::Sha256su0, "llvm.aarch64.crypto.sha256su0"),
-    (Sha2Fn::Sha256su1, "llvm.aarch64.crypto.sha256su1"),
-    (Sha2Fn::Sha512h, "llvm.aarch64.crypto.sha512h"),
-    (Sha2Fn::Sha512h2, "llvm.aarch64.crypto.sha512h2"),
-    (Sha2Fn::Sha512su0, "llvm.aarch64.crypto.sha512su0"),
-    (Sha2Fn::Sha512su1, "llvm.aarch64.crypto.sha512su1"),
-];
-
-/// Every function of the set, in [`NAMES`]' order.
+/// Every function of the set, in declaration order.
 pub fn all() -> impl Iterator<Item = Sha2Fn> {
-    NAMES.iter().map(|&(f, _)| f)
+    [
+        Sha2Fn::Sha256h,
+        Sha2Fn::Sha256h2,
+        Sha2Fn::Sha256su0,
+        Sha2Fn::Sha256su1,
+        Sha2Fn::Sha512h,
+        Sha2Fn::Sha512h2,
+        Sha2Fn::Sha512su0,
+        Sha2Fn::Sha512su1,
+    ].into_iter()
 }
 
 /// The SHA-2 intrinsic whose link name is exactly `link_name`, if any.
 pub fn named(link_name: &str) -> Option<Sha2Fn> {
-    NAMES.iter().find(|&&(_, name)| name == link_name).map(|&(f, _)| f)
+    all().find(|f| f.link_name() == link_name)
 }
 
 impl Sha2Fn {
     /// The `link_name` the library declares it by.
     pub fn link_name(self) -> &'static str {
-        // Every variant has its row (tested by `every_sha2_name_round_trips`).
-        NAMES.iter().find(|&&(f, _)| f == self).map(|&(_, name)| name).expect("every function is a row of `NAMES`")
+        match self {
+            Sha2Fn::Sha256h => "llvm.aarch64.crypto.sha256h",
+            Sha2Fn::Sha256h2 => "llvm.aarch64.crypto.sha256h2",
+            Sha2Fn::Sha256su0 => "llvm.aarch64.crypto.sha256su0",
+            Sha2Fn::Sha256su1 => "llvm.aarch64.crypto.sha256su1",
+            Sha2Fn::Sha512h => "llvm.aarch64.crypto.sha512h",
+            Sha2Fn::Sha512h2 => "llvm.aarch64.crypto.sha512h2",
+            Sha2Fn::Sha512su0 => "llvm.aarch64.crypto.sha512su0",
+            Sha2Fn::Sha512su1 => "llvm.aarch64.crypto.sha512su1",
+        }
     }
 
     /// The shape of every operand and of the result: four 32-bit lanes for SHA-256, two 64-bit
@@ -115,7 +120,8 @@ impl Sha2Fn {
     pub fn vectors(self) -> usize {
         match self {
             Sha2Fn::Sha256su0 | Sha2Fn::Sha512su0 => 2,
-            _ => 3,
+            Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su1
+            | Sha2Fn::Sha512h | Sha2Fn::Sha512h2 | Sha2Fn::Sha512su1 => 3,
         }
     }
 }
@@ -176,17 +182,14 @@ impl<A: Allocator + Clone, S: Sink<A>> Lanes<'_, A, S> {
     }
 
     /// The lanes of vector `v`.
-    fn lanes<const N: usize>(&mut self, v: Value) -> [Value; N] {
-        core::array::from_fn(|i| self.b.extract(v, i as u32))
+    fn lanes(&mut self, v: Value) -> [Value; 2] {
+        [self.b.extract(v, 0), self.b.extract(v, 1)]
     }
 
-    /// A vector of `like`'s type whose lanes are `lanes`.
-    fn vector<const N: usize>(&mut self, like: Value, lanes: [Value; N]) -> Value {
-        let mut v = like;
-        for (i, lane) in lanes.into_iter().enumerate() {
-            v = self.b.insert(v, lane, i as u32);
-        }
-        v
+    /// A vector of `like`'s type whose lanes are `lo` and `hi`.
+    fn vector(&mut self, like: Value, [lo, hi]: [Value; 2]) -> Value {
+        let v = self.b.insert(like, lo, 0);
+        self.b.insert(v, hi, 1)
     }
 }
 
@@ -200,17 +203,18 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
     if matches!(f, Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su0 | Sha2Fn::Sha256su1) {
         let vty = f.shape().ty();
         let params = [Param::of(vty); 3];
-        let sig = b.sig(Conv::C, Variadic::No, &params[..f.vectors()], &[Param::of(vty)]);
+        let sig = b.sig(Conv::C, Variadic::No, params.get(..f.vectors())?, &[Param::of(vty)]);
         let id = b.intrinsic(f.link_name(), sig);
         return Some(b.target_intrinsic(id, ops));
     }
     let ty = Ty::scalar(f.shape().elem());
     let mut l = Lanes { b, ty };
-    Some(match (f, ops) {
-        (Sha2Fn::Sha512h, &[w, x, y]) => {
-            let [w0, w1] = l.lanes::<2>(w);
-            let [x0, x1] = l.lanes::<2>(x);
-            let [y0, y1] = l.lanes::<2>(y);
+    Some(match f {
+        Sha2Fn::Sha512h => {
+            let &[w, x, y] = ops else { return None };
+            let [w0, w1] = l.lanes(w);
+            let [x0, x1] = l.lanes(x);
+            let [y0, y1] = l.lanes(y);
             let s1 = l.three_rotations(y1, [14, 18, 41]);
             let yx = l.and(y1, x0);
             let not_y = l.not(y1);
@@ -226,10 +230,11 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
             let lo = l.add3(ch, s1, w0);
             l.vector(w, [lo, hi])
         }
-        (Sha2Fn::Sha512h2, &[w, x, y]) => {
-            let [w0, w1] = l.lanes::<2>(w);
-            let [x0, _] = l.lanes::<2>(x);
-            let [y0, y1] = l.lanes::<2>(y);
+        Sha2Fn::Sha512h2 => {
+            let &[w, x, y] = ops else { return None };
+            let [w0, w1] = l.lanes(w);
+            let [x0, _] = l.lanes(x);
+            let [y0, y1] = l.lanes(y);
             let y1y0 = l.and(y1, y0);
             let s0 = l.three_rotations(y0, [28, 34, 39]);
             let (p, q) = (l.and(x0, y1), l.and(x0, y0));
@@ -243,26 +248,27 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
             let lo = l.add3(maj, s0, w0);
             l.vector(w, [lo, hi])
         }
-        (Sha2Fn::Sha512su0, &[w, x]) => {
-            let [w0, w1] = l.lanes::<2>(w);
-            let [x0, _] = l.lanes::<2>(x);
+        Sha2Fn::Sha512su0 => {
+            let &[w, x] = ops else { return None };
+            let [w0, w1] = l.lanes(w);
+            let [x0, _] = l.lanes(x);
             let s = l.small_sigma(w1, 1, 8, 7);
             let lo = l.add(w0, s);
             let s = l.small_sigma(x0, 1, 8, 7);
             let hi = l.add(w1, s);
             l.vector(w, [lo, hi])
         }
-        (Sha2Fn::Sha512su1, &[w, x, y]) => {
-            let [w0, w1] = l.lanes::<2>(w);
-            let [x0, x1] = l.lanes::<2>(x);
-            let [y0, y1] = l.lanes::<2>(y);
+        Sha2Fn::Sha512su1 => {
+            let &[w, x, y] = ops else { return None };
+            let [w0, w1] = l.lanes(w);
+            let [x0, x1] = l.lanes(x);
+            let [y0, y1] = l.lanes(y);
             let s = l.small_sigma(x1, 19, 61, 6);
             let hi = l.add3(w1, s, y1);
             let s = l.small_sigma(x0, 19, 61, 6);
             let lo = l.add3(w0, s, y0);
             l.vector(w, [lo, hi])
         }
-        // The count was checked above: every function's arm takes its `vectors()` operands.
-        _ => return None,
+        Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su0 | Sha2Fn::Sha256su1 => return None,
     })
 }

@@ -138,15 +138,15 @@ impl Fs {
     /// The driver's answer: the folders above, cut to the granted top.
     fn asked(&self, cx: &Cx) -> Result<Ancestors, AncestorError> {
         let io = &self.io;
-        let most = match io.plant() {
-            Plant::AncestorsUnbounded => u8::MAX,
-            _ => io.above_most(),
-        };
+        let most = if io.plant() == Plant::AncestorsUnbounded { u8::MAX } else { io.above_most() };
         let failed = |kind| AncestorError { path: AboveShown::FOLDERS, kind };
-        match io.call(cx, |tag| Effect::Ancestors { most, tag }).map_err(|it| failed(AncestorKind::Stopped(it)))? {
-            Done::Ancestors(ancestors) => Ok(ancestors),
-            Done::Failed(error) => Err(failed(AncestorKind::Driver(error.0))),
-            _ => Err(failed(AncestorKind::Answered { asked: "Ancestors" })),
+        let done = io.call(cx, |tag| Effect::Ancestors { most, tag }).map_err(|it| failed(AncestorKind::Stopped(it)))?;
+        if let Done::Ancestors(ancestors) = done {
+            Ok(ancestors)
+        } else if let Done::Failed(error) = done {
+            Err(failed(AncestorKind::Driver(error.0)))
+        } else {
+            Err(failed(AncestorKind::Answered { asked: "Ancestors" }))
         }
     }
 }
@@ -188,10 +188,10 @@ impl Ancestor {
 
     /// What is at `path` beneath this folder, or `None`.
     pub fn stat(&self, cx: &Cx, path: &Path) -> Result<Option<Meta>, AncestorError> {
-        match self.read(cx, AboveOp::Stat, Some(path))? {
-            Done::Stat(meta) => Ok(meta.as_ref().map(Meta::of)),
-            _ => Err(AncestorError { path: self.shown(Some(path)), kind: AncestorKind::Answered { asked: "Above Stat" } }),
-        }
+        let Done::Stat(meta) = self.read(cx, AboveOp::Stat, Some(path))? else {
+            return Err(AncestorError { path: self.shown(Some(path)), kind: AncestorKind::Answered { asked: "Above Stat" } });
+        };
+        Ok(meta.as_ref().map(Meta::of))
     }
 
     /// The whole file at `path` beneath this folder added to `into`; how many bytes it added.
@@ -202,22 +202,19 @@ impl Ancestor {
             Some(Meta { dir: true, .. }) => return Err(failed(AncestorKind::IsADirectory)),
             Some(_) => {}
         }
-        match self.read(cx, AboveOp::Read, Some(path))? {
-            Done::Read(bytes) => {
-                into.try_extend(&bytes).map_err(|it| failed(AncestorKind::Stopped(it)))?;
-                Ok(bytes.len())
-            }
-            _ => Err(failed(AncestorKind::Answered { asked: "Above Read" })),
-        }
+        let Done::Read(bytes) = self.read(cx, AboveOp::Read, Some(path))? else {
+            return Err(failed(AncestorKind::Answered { asked: "Above Read" }));
+        };
+        into.try_extend(&bytes).map_err(|it| failed(AncestorKind::Stopped(it)))?;
+        Ok(bytes.len())
     }
 
     /// The names directly in this folder, sorted, each with its [`Meta`]. The folder on the
     /// way down to the start is among them, as a folder; reading beneath it is refused.
     pub fn list<'a>(&self, cx: &Cx, frame: &'a Frame) -> Result<OwnVec<(Path, Meta), &'a Frame>, AncestorError> {
         let failed = |kind| AncestorError { path: self.shown(None), kind };
-        let listed = match self.read(cx, AboveOp::List, None)? {
-            Done::Listed(listed) => listed,
-            _ => return Err(failed(AncestorKind::Answered { asked: "Above List" })),
+        let Done::Listed(listed) = self.read(cx, AboveOp::List, None)? else {
+            return Err(failed(AncestorKind::Answered { asked: "Above List" }));
         };
         let mut found = OwnVec::new_in(frame);
         found

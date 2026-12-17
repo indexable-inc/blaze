@@ -78,11 +78,23 @@ impl<K: DigestKey + ?Sized> KeyHash<K> for DigestState {
 /// `DigestState` and `FixedState`. A digest of fewer than eight bytes does not compile.
 #[inline(always)]
 pub const fn digest_word<const N: usize>(digest: &[u8; N]) -> u64 {
-    const { assert!(N >= 8, "a digest's word is read from its first eight bytes") };
-    match digest.first_chunk::<8>() {
-        Some(word) => u64::from_le_bytes(*word),
-        None => unreachable!(),
+    struct Width<const M: usize>;
+    impl<const M: usize> Width<M> {
+        const CHECK: () = assert!(M >= 8, "a digest's word is read from its first eight bytes");
     }
+    let () = Width::<N>::CHECK;
+    let mut remaining: &[u8] = digest;
+    let mut word = 0u64;
+    let mut shift = 0;
+    while let [byte, rest @ ..] = remaining {
+        word |= u64::from_le_bytes([*byte, 0, 0, 0, 0, 0, 0, 0]) << shift;
+        shift += 8;
+        if shift == 64 {
+            break;
+        }
+        remaining = rest;
+    }
+    word
 }
 
 /// `word` with `part`, a field of the key beside its digest, folded in by one 64 by 64-bit
@@ -97,6 +109,7 @@ pub const fn fold_part(word: u64, part: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::bounded;
     use core::fmt;
     use std::{collections::BTreeMap, vec::Vec};
 
@@ -244,7 +257,7 @@ mod tests {
             Family::High => Id { kind: 1, subject, cell: cell_of(0, at) },
             Family::Subjects => Id { kind: 1, subject: digest_of(seed, at), cell: cell_of(7, 0) },
             Family::Kinds => Id {
-                kind: u8::try_from(at % 256).expect("a remainder of 256 fits a byte"),
+                kind: at.to_le_bytes()[0],
                 subject,
                 cell: cell_of(at / 256, 0),
             },
@@ -296,8 +309,8 @@ mod tests {
         let mut tags = [0usize; 128];
         for at in 0..IDS {
             let word = id_word(&family_id(family, seed, at), plant);
-            buckets[(word & (BUCKETS as u64 - 1)) as usize] += 1;
-            tags[(word >> 57) as usize] += 1;
+            buckets[bounded::<usize>(word & (crate::word64(BUCKETS) - 1))] += 1;
+            tags[bounded::<usize>(word >> 57)] += 1;
         }
         let most = buckets.iter().copied().max().unwrap_or(0);
         if most > MOST_IN_BUCKET {

@@ -3,6 +3,7 @@
 //! cache-tree pruning, `.gitignore` stack, binary `commit-graph` ahead/behind, stash &
 //! rebase/merge state, and a single coalesced background status worker.
 
+use crate::{CaptureLimit, capture_command};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,37 @@ use blaze_git::{
     ChangeKind, Divergence, Head, PromptStyle, RepoState, StatusOpts, WorktreeKind, format_status,
 };
 use blaze_own::planted::NoPlant;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
+
+const GIT_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_REF_BYTES: u64 = 64 * 1024;
+const MAX_REF_LIST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Reject oversized files instead of parsing a partial record. Limit the read
+/// itself too, since a file can grow after the metadata check.
+pub(crate) fn read_limited(path: impl AsRef<Path>, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(path.as_ref())?;
+    let too_large = || std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{} exceeds {limit} bytes", path.as_ref().display()),
+    );
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.by_ref().take(limit).read_to_end(&mut bytes)?;
+    if crate::usize_to_u64(bytes.len()) == limit && file.read(&mut [0u8; 1])? != 0 {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_text_limited(path: impl AsRef<Path>, limit: u64) -> std::io::Result<String> {
+    String::from_utf8(read_limited(path, limit)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
 
 /// Parsed git HEAD reference for the enclosing repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,14 +388,10 @@ pub fn short_dir_display(cwd: &str, home: &str, work_tree: Option<&Path>) -> Str
                 return root_name.to_owned();
             }
             let comps: Vec<&str> = rel_str.split('/').filter(|s| !s.is_empty()).collect();
-            if comps.len() <= 2 {
-                return format!("{root_name}/{}", comps.join("/"));
-            }
-            return format!(
-                "{root_name}/…/{}/{}",
-                comps[comps.len() - 2],
-                comps[comps.len() - 1]
-            );
+            return match comps.as_slice() {
+                [_, .., parent, leaf] => format!("{root_name}/…/{parent}/{leaf}"),
+                _ => format!("{root_name}/{}", comps.join("/")),
+            };
         }
     }
     let abbr = abbreviate_home(cwd, home);
@@ -372,18 +399,10 @@ pub fn short_dir_display(cwd: &str, home: &str, work_tree: Option<&Path>) -> Str
         return abbr;
     }
     let parts: Vec<&str> = abbr.split('/').filter(|s| !s.is_empty()).collect();
-    if abbr.starts_with("~/") {
-        // `parts[0]` is `"~"`, so `parts.len() <= 3` (e.g. `~/Downloads/foo`) has ZERO omitted
-        // segments — never emit a spurious `~/…/` ellipsis!
-        if parts.len() <= 3 {
-            abbr
-        } else {
-            format!("~/…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
-        }
-    } else if parts.len() <= 2 {
-        abbr
-    } else {
-        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    match parts.as_slice() {
+        [_, _, .., parent, leaf] if abbr.starts_with("~/") => format!("~/…/{parent}/{leaf}"),
+        [_, .., parent, leaf] if !abbr.starts_with("~/") => format!("{parent}/{leaf}"),
+        _ => abbr,
     }
 }
 
@@ -396,9 +415,7 @@ pub fn abbreviate_home(cwd: &str, home: &str) -> String {
     if cwd == home_trimmed {
         return "~".to_owned();
     }
-    if let Some(rest) = cwd.strip_prefix(home_trimmed)
-        && rest.starts_with('/')
-    {
+    if let Some(rest) = cwd.strip_prefix(home_trimmed).filter(|s| s.starts_with('/')) {
         return format!("~{rest}");
     }
     cwd.to_owned()
@@ -421,7 +438,7 @@ pub fn read_git_head(cwd: &str) -> Option<GitHead> {
                 return None;
             };
             let head_path = git_dir.join("HEAD");
-            let head_text = fs::read_to_string(&head_path).ok()?;
+            let head_text = read_text_limited(&head_path, MAX_REF_BYTES).ok()?;
             let (label, detached) = parse_head_contents(&head_text)?;
             return Some(GitHead {
                 label,
@@ -440,7 +457,7 @@ pub fn read_git_head(cwd: &str) -> Option<GitHead> {
 }
 
 fn parse_gitdir_file(dot_git_file: &Path, work_tree: &Path) -> Option<PathBuf> {
-    let content = fs::read_to_string(dot_git_file).ok()?;
+    let content = read_text_limited(dot_git_file, MAX_REF_BYTES).ok()?;
     let line = content.lines().next()?.trim();
     let raw = line.strip_prefix("gitdir:")?.trim();
     if raw.is_empty() {
@@ -452,7 +469,7 @@ fn parse_gitdir_file(dot_git_file: &Path, work_tree: &Path) -> Option<PathBuf> {
 
 fn resolve_common_dir(git_dir: &Path) -> PathBuf {
     let cd_file = git_dir.join("commondir");
-    if let Ok(raw) = fs::read_to_string(&cd_file) {
+    if let Ok(raw) = read_text_limited(&cd_file, MAX_REF_BYTES) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
@@ -514,7 +531,9 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
                     | RepoState::AmOrRebase { step: Some(s), total: Some(t) } => {
                         format!("{lbl} {s}/{t}")
                     }
-                    _ => lbl.to_owned(),
+                    RepoState::Clean | RepoState::Merge | RepoState::CherryPick
+                    | RepoState::Revert | RepoState::Bisect | RepoState::Rebase { .. }
+                    | RepoState::Am { .. } | RepoState::AmOrRebase { .. } => lbl.to_owned(),
                 });
                 let c = status.counts;
                 let staged = c.staged();
@@ -527,7 +546,8 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
                 let _ = format_status(&status, &PromptStyle::STARSHIP, &mut full_fmt);
                 let status_badge = full_fmt
                     .rfind(" [")
-                    .map(|idx| full_fmt[idx + 1..].to_owned())
+                    .and_then(|idx| full_fmt.get(idx + 1..))
+                    .map(str::to_owned)
                     .unwrap_or_default();
 
                 // Collect distinct IntelliJ SVG icons and representative file paths for uncommitted files.
@@ -549,7 +569,7 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
                     };
                     changed_files.push((p.to_owned(), icon, tag));
                     if let Some(slot) = changed_icons.iter_mut().find(|(n, _)| *n == icon) {
-                        slot.1 += 1;
+                        slot.1 = slot.1.saturating_add(1);
                     } else {
                         changed_icons.push((icon, 1));
                     }
@@ -579,17 +599,18 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
 
                 if !tracked_diff_paths.is_empty() {
                     let diff_stats = read_git_diff_numstat(&head.work_tree, &tracked_diff_paths);
-                    for detail in &mut changed_details {
-                        if detail.tag != "?"
-                            && let Some(&(added, deleted)) = diff_stats.get(detail.path.as_str())
-                        {
+                    for detail in changed_details.iter_mut().filter(|d| d.tag != "?") {
+                        if let Some(&(added, deleted)) = diff_stats.get(detail.path.as_str()) {
                             detail.added_lines = Some(added);
                             detail.deleted_lines = Some(deleted);
                         }
                     }
                 }
 
-                let stashes = read_git_stashes(&head.common_dir, 8);
+                let stashes = read_git_stashes(&head.common_dir, 8).unwrap_or_else(|error| {
+                    eprintln!("blaze-shell: cannot read stash log in {}: {error}", head.common_dir.display());
+                    Vec::new()
+                });
                 let stash_entries = if stashes.is_empty() {
                     Vec::new()
                 } else {
@@ -664,11 +685,9 @@ fn classify_changed_file_kind(abs: &Path, leaf: &str) -> &'static str {
     } else {
         0
     };
-    let res = blaze_sniff::sniff_file(leaf, &head_buf[..n]);
+    let res = blaze_sniff::sniff_file(leaf, head_buf.get(..n).unwrap_or_default());
     if matches!(res.label, "Plain text" | "Empty") {
-        if let Some((_, ext)) = leaf.rsplit_once('.')
-            && ext.eq_ignore_ascii_case("env")
-        {
+        if leaf.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("env")) {
             return "Env";
         }
         if sym_meta.is_none() && res.label == "Empty" {
@@ -681,10 +700,14 @@ fn classify_changed_file_kind(abs: &Path, leaf: &str) -> &'static str {
 /// Parse `git diff --numstat` lines (`<added>\t<deleted>\t<path>`) into `path -> (added, deleted)`
 /// via the pure `#![no_std]` parser in `blaze-git-meta`.
 fn parse_git_diff_numstat(stdout: &str) -> std::collections::HashMap<String, (u32, u32)> {
-    blaze_git_meta::parse_git_diff_numstat_in(stdout, Alloc::global())
-        .into_iter()
-        .map(|(path, added, deleted)| (path.as_str().to_owned(), (added, deleted)))
-        .collect()
+    let alloc = Alloc::global();
+    let rows = with alloc = alloc { blaze_git_meta::parse_git_diff_numstat_in(stdout) };
+    let stats = rows.as_slice()
+        .iter()
+        .map(|(path, added, deleted)| (path.as_str().to_owned(), (*added, *deleted)))
+        .collect();
+    rows.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
+    stats
 }
 
 /// Run one fast bounded `git -C <work_tree> diff --numstat HEAD` for up to 32 tracked paths.
@@ -705,11 +728,8 @@ fn read_git_diff_numstat(
     for p in tracked_paths.iter().take(32) {
         cmd.arg(p);
     }
-    let Ok(out) = cmd
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    cmd.stdin(Stdio::null());
+    let Ok(out) = capture_command(cmd, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(1024 * 1024)) else {
         return std::collections::HashMap::new();
     };
     if !out.status.success() {
@@ -731,11 +751,11 @@ fn path_from_cwd(work_tree: &Path, cwd: &Path, tree_rel: &str) -> PathBuf {
     // The last part names the entry itself, so it is never a folder shared with `cwd`.
     let shared = cwd_parts
         .iter()
-        .zip(&parts[..parts.len() - 1])
+        .zip(parts.iter().take(parts.len().saturating_sub(1)))
         .take_while(|(dir, part)| dir.to_str() == Some(**part))
         .count();
     let mut out = "../".repeat(cwd_parts.len() - shared);
-    out.push_str(&parts[shared..].join("/"));
+    out.push_str(&parts.get(shared..).unwrap_or_default().join("/"));
     if out.is_empty() {
         // `tree_rel` is `cwd` itself (an untracked folder listed as `dir/`).
         out.push_str("./");
@@ -769,11 +789,13 @@ pub fn read_local_branches_for_cwd(cwd: &str, limit: usize) -> Vec<String> {
     read_local_branches(&head.common_dir, &head.label, limit)
 }
 
-fn read_git_stashes(common_dir: &Path, limit: usize) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(common_dir.join("logs/refs/stash")) else {
-        return Vec::new();
+fn read_git_stashes(common_dir: &Path, limit: usize) -> std::io::Result<Vec<String>> {
+    let raw = match read_text_limited(common_dir.join("logs/refs/stash"), MAX_REF_LIST_BYTES) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    raw.lines()
+    Ok(raw.lines()
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(limit)
@@ -782,7 +804,7 @@ fn read_git_stashes(common_dir: &Path, limit: usize) -> Vec<String> {
                 .map(|(_, msg)| msg.trim().to_owned())
                 .unwrap_or_else(|| line.trim().to_owned())
         })
-        .collect()
+        .collect())
 }
 
 /// Split `"WIP on main: c54fc93e6 Merge..."` or `"On main: pre-pull-backup"` into `(branch, summary)`.
@@ -824,12 +846,10 @@ fn read_git_stash_entries(
         .unwrap_or((0, 0));
 
     let map = STASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock()
-        && let Some(hit) = guard.get(common_dir)
-        && hit.mtime_ns == mtime_ns
-        && hit.len == len
-    {
-        return hit.entries.clone();
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(common_dir).filter(|h| h.mtime_ns == mtime_ns && h.len == len) {
+            return hit.entries.clone();
+        }
     }
 
     let mut entries = Vec::new();
@@ -841,48 +861,47 @@ fn read_git_stash_entries(
         let mut total_added = 0u32;
         let mut total_removed = 0u32;
 
-        if let Ok(out) = Command::new("git")
-            .args(["stash", "show", "--numstat", "--include-untracked", &stash_ref])
+        let mut command = Command::new("git");
+        command.args(["stash", "show", "--numstat", "--include-untracked", &stash_ref])
             .current_dir(work_tree)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let mut parts = line.splitn(3, '\t');
-                let (Some(a_s), Some(r_s), Some(path)) = (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                if path.trim().is_empty() {
-                    continue;
+            .stdin(Stdio::null());
+        if let Ok(out) = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(4 * 1024 * 1024)) {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let mut parts = line.splitn(3, '\t');
+                    let (Some(a_s), Some(r_s), Some(path)) = (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    if path.trim().is_empty() {
+                        continue;
+                    }
+                    total_files = total_files.saturating_add(1);
+                    let is_binary = a_s == "-" || r_s == "-";
+                    let added = a_s.parse::<u32>().unwrap_or(0);
+                    let removed = r_s.parse::<u32>().unwrap_or(0);
+                    total_added = total_added.saturating_add(added);
+                    total_removed = total_removed.saturating_add(removed);
+                    if files.len() < 8 {
+                        let leaf = path.rsplit('/').next().unwrap_or(path);
+                        let icon = crate::svg_icons::icon_name_for_file(leaf, Some("file"));
+                        files.push(GitStashFileStat {
+                            path: path.to_owned(),
+                            icon,
+                            added,
+                            removed,
+                            is_binary,
+                        });
+                    }
                 }
-                total_files += 1;
-                let is_binary = a_s == "-" || r_s == "-";
-                let added = a_s.parse::<u32>().unwrap_or(0);
-                let removed = r_s.parse::<u32>().unwrap_or(0);
-                total_added = total_added.saturating_add(added);
-                total_removed = total_removed.saturating_add(removed);
-                if files.len() < 8 {
-                    let leaf = path.rsplit('/').next().unwrap_or(path);
-                    let icon = crate::svg_icons::icon_name_for_file(leaf, Some("file"));
-                    files.push(GitStashFileStat {
-                        path: path.to_owned(),
-                        icon,
-                        added,
-                        removed,
-                        is_binary,
-                    });
-                }
+                // Sort by largest churn first so the most meaningful files show at the top.
+                files.sort_by_key(|f| core::cmp::Reverse(u64::from(f.added) + u64::from(f.removed)));
             }
-            // Sort by largest churn first so the most meaningful files show at the top.
-            files.sort_by(|a, b| (b.added + b.removed).cmp(&(a.added + a.removed)));
         }
 
         entries.push(GitStashEntry {
-            index: idx as u32,
+            index: u32::try_from(idx).unwrap_or(u32::MAX),
             branch,
             summary,
             files,
@@ -910,33 +929,39 @@ fn read_git_stash_entries(
 
 fn read_local_branches(common_dir: &Path, current: &str, limit: usize) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    fn walk_heads(dir: &Path, prefix: &str, out: &mut Vec<String>, depth: usize) {
-        if depth > 6 || out.len() >= 128 {
+    fn walk_heads(dir: &Path, prefix: &str, out: &mut Vec<String>, depth: usize, remaining: &mut usize) {
+        if depth > 6 || out.len() >= 128 || *remaining == 0 {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else { return };
         for ent in rd.flatten() {
+            if out.len() >= 128 || *remaining == 0 {
+                break;
+            }
+            *remaining -= 1;
             let name = ent.file_name().to_string_lossy().into_owned();
             let full = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             if let Ok(ft) = ent.file_type() {
                 if ft.is_dir() {
-                    walk_heads(&ent.path(), &full, out, depth + 1);
+                    walk_heads(&ent.path(), &full, out, depth + 1, remaining);
                 } else {
                     out.push(full);
                 }
             }
         }
     }
-    walk_heads(&common_dir.join("refs/heads"), "", &mut names, 0);
-    if let Ok(packed) = fs::read_to_string(common_dir.join("packed-refs")) {
+    let mut remaining = 4096;
+    walk_heads(&common_dir.join("refs/heads"), "", &mut names, 0, &mut remaining);
+    if let Ok(packed) = read_text_limited(common_dir.join("packed-refs"), MAX_REF_LIST_BYTES) {
         for line in packed.lines() {
+            if names.len() >= 4096 {
+                break;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
                 continue;
             }
-            if let Some((_, refname)) = line.split_once(' ')
-                && let Some(branch) = refname.strip_prefix("refs/heads/")
-            {
+            if let Some(branch) = line.split_once(' ').and_then(|(_, name)| name.strip_prefix("refs/heads/")) {
                 names.push(branch.to_owned());
             }
         }
@@ -970,7 +995,13 @@ fn resolve_git_ref_oid(git_dir: &Path, common_dir: &Path, refname: &str) -> Opti
         } else {
             common_dir.join(&current)
         };
-        if let Ok(raw) = fs::read_to_string(&loose) {
+        let loose_ref = match read_text_limited(&loose, MAX_REF_BYTES) {
+            Ok(raw) => Some(raw),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // Even an unreadable or oversized loose ref shadows a packed value.
+            Err(_) => return None,
+        };
+        if let Some(raw) = loose_ref {
             let line = raw.lines().next().unwrap_or("").trim();
             if let Some(target) = line.strip_prefix("ref:") {
                 let next = target.trim();
@@ -986,17 +1017,16 @@ fn resolve_git_ref_oid(git_dir: &Path, common_dir: &Path, refname: &str) -> Opti
             return None;
         }
         // Loose ref absent: fall back to `packed-refs` in `common_dir`.
-        let packed = fs::read_to_string(common_dir.join("packed-refs")).ok()?;
+        let packed = read_text_limited(common_dir.join("packed-refs"), MAX_REF_LIST_BYTES).ok()?;
         for line in packed.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
                 continue;
             }
-            if let Some((oid, name)) = line.split_once(' ')
-                && name == current
-                && is_git_oid_hex(oid)
-            {
-                return Some(oid.to_owned());
+            if let Some((oid, name)) = line.split_once(' ') {
+                if name == current && is_git_oid_hex(oid) {
+                    return Some(oid.to_owned());
+                }
             }
         }
         return None;
@@ -1011,7 +1041,7 @@ fn is_git_oid_hex(s: &str) -> bool {
 
 /// Read the remote default branch name from `refs/remotes/origin/HEAD` (e.g. `"main"` or `"master"`).
 fn read_origin_default_branch(common_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(common_dir.join("refs/remotes/origin/HEAD")).ok()?;
+    let raw = read_text_limited(common_dir.join("refs/remotes/origin/HEAD"), MAX_REF_BYTES).ok()?;
     let line = raw.lines().next()?.trim();
     let target = line.strip_prefix("ref:")?.trim();
     let name = target.strip_prefix("refs/remotes/origin/")?;
@@ -1051,7 +1081,7 @@ fn pick_base_branch_ref(
         candidates.push(("origin/master".to_owned(), "refs/remotes/origin/master".to_owned()));
     }
 
-    let mut seen: Vec<String> = Vec::with_capacity(candidates.len());
+    let mut seen: Vec<String> = Vec::with_capacity(8);
     for (display, full_ref) in candidates {
         if (!detached && display == current_branch) || seen.contains(&full_ref) {
             continue;
@@ -1088,26 +1118,24 @@ fn read_branch_relation(
         pick_base_branch_ref(&head.common_dir, current_branch, detached)?;
 
     let cache = BRANCH_REL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&head.work_tree)
-        && hit.head_oid == head_oid
-        && hit.base_ref == base_ref
-        && hit.base_oid == base_oid
-    {
-        return hit.relation.clone();
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&head.work_tree) {
+            if hit.head_oid == head_oid && hit.base_ref == base_ref && hit.base_oid == base_oid {
+                return hit.relation.clone();
+            }
+        }
     }
 
     let (ahead, behind, merge_base_oid) = if head_oid == base_oid {
         (0u32, 0u32, Some(head_oid.clone()))
     } else {
         let range = format!("{full_ref}...HEAD");
-        let count_out = Command::new("git")
-            .arg("-C")
+        let mut command = Command::new("git");
+        command.arg("-C")
             .arg(&head.work_tree)
             .args(["rev-list", "--left-right", "--count", &range])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+            .stdin(Stdio::null());
+        let count_out = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(64 * 1024))
             .ok()?;
         if !count_out.status.success() {
             return None;
@@ -1117,13 +1145,12 @@ fn read_branch_relation(
         let behind = parts.next()?.parse::<u32>().ok()?;
         let ahead = parts.next()?.parse::<u32>().ok()?;
 
-        let mb_oid = Command::new("git")
-            .arg("-C")
+        let mut command = Command::new("git");
+        command.arg("-C")
             .arg(&head.work_tree)
             .args(["merge-base", &full_ref, "HEAD"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+            .stdin(Stdio::null());
+        let mb_oid = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(64 * 1024))
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
@@ -1134,13 +1161,12 @@ fn read_branch_relation(
 
     let (merge_base_short, merge_base_time_secs, merge_base_subject) =
         if let Some(mb) = merge_base_oid {
-            Command::new("git")
-                .arg("-C")
+            let mut command = Command::new("git");
+            command.arg("-C")
                 .arg(&head.work_tree)
                 .args(["show", "-s", "--format=%h\x1f%ct\x1f%s", &mb])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
+                .stdin(Stdio::null());
+            capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(1024 * 1024))
                 .ok()
                 .filter(|o| o.status.success())
                 .and_then(|o| {
@@ -1158,13 +1184,12 @@ fn read_branch_relation(
 
     let (total_files, total_added, total_deleted) = if ahead > 0 {
         let range = format!("{full_ref}...HEAD");
-        Command::new("git")
-            .arg("-C")
+        let mut command = Command::new("git");
+        command.arg("-C")
             .arg(&head.work_tree)
             .args(["diff", "--shortstat", &range])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+            .stdin(Stdio::null());
+        capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(64 * 1024))
             .ok()
             .filter(|o| o.status.success())
             .map(|o| parse_git_shortstat(&String::from_utf8_lossy(&o.stdout)))
@@ -1233,8 +1258,8 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
     use std::process::{Command, Stdio};
 
     let max_flag = format!("-n{limit}");
-    let Ok(out) = Command::new("git")
-        .arg("-C")
+    let mut command = Command::new("git");
+    command.arg("-C")
         .arg(work_tree)
         .args([
             "log",
@@ -1243,18 +1268,18 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
             "--format=\x1e%h\x1f%ct%x1f%s",
             rev_range,
         ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+        .stdin(Stdio::null());
+    let Ok(out) = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(4 * 1024 * 1024)) else {
         return Vec::new();
     };
     if !out.status.success() {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    blaze_git_meta::parse_git_log_commits_in(&text, limit, Alloc::global())
-        .into_iter()
+    let alloc = Alloc::global();
+    let commits = with alloc = alloc { blaze_git_meta::parse_git_log_commits_in(&text, limit) };
+    let history = commits.as_slice()
+        .iter()
         .map(|c| BranchCommit {
             short_sha: c.short_sha.as_str().to_owned(),
             time_secs: c.time_secs,
@@ -1263,7 +1288,9 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
             deleted_lines: c.stat.deleted_lines,
             files_changed: c.stat.files_changed,
         })
-        .collect()
+        .collect();
+    commits.drop_with_alloc_elems(alloc);
+    history
 }
 
 
@@ -1308,7 +1335,7 @@ impl GitStatusWorker {
         let res_bg = Arc::clone(&result);
         let flag_bg = Arc::clone(&has_update);
 
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("blaze-git-status".to_owned())
             .spawn(move || {
                 loop {
@@ -1336,8 +1363,14 @@ impl GitStatusWorker {
                         }
                     }
                 }
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: cannot start git status worker: {error}");
+                None
+            }
+        };
 
         Self { req, result, has_update, handle }
     }
@@ -1368,7 +1401,10 @@ impl Drop for GitStatusWorker {
             cvar.notify_all();
         }
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            if h.join().is_err() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: git status worker panicked");
+            }
         }
     }
 }
@@ -1397,12 +1433,14 @@ fn commit_authors(cwd: &str) -> impl FnMut(&str, &str, i64) -> blaze_sh::Value<'
 /// are passed). Returns structured typed `blaze_sh::Value` tables with IntelliJ SVG file icons,
 /// proportional byte size bars, hover file previews, and clickable header sorting!
 pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'static>> {
-    let trimmed = src.trim();
-    // Respect `^git ...` explicit external escape hatch and pipelines/redirections handled by blaze-sh.
-    if trimmed.starts_with('^') || trimmed.contains('|') || trimmed.contains(';') || trimmed.contains('>') {
+    // Only plain words can be split here. Leave quoting, expansion, redirections,
+    // comments and statement boundaries to blaze-sh, including for `git blame`.
+    if !src.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'-' | b'_' | b'.' | b'/')
+    }) {
         return None;
     }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let parts: Vec<&str> = src.split_ascii_whitespace().collect();
     let cmd = parts.first().copied()?;
     if cmd != "git" && cmd != "bgit" {
         return None;
@@ -1415,7 +1453,7 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
     {
         return None;
     }
-    let rest = &parts[2..];
+    let rest = parts.get(2..)?;
     let alloc = Alloc::global();
 
     match sub {
@@ -1447,14 +1485,14 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
                 let abs = head.work_tree.join(rel_path);
                 let (size_val, mod_val) = match fs::metadata(&abs) {
                     Ok(meta) => {
-                        let sz = blaze_sh::Value::Size(blaze_sh::Bytes(meta.len() as i64));
+                        let sz = blaze_sh::Value::Size(blaze_sh::Bytes(i64::try_from(meta.len()).unwrap_or(i64::MAX)));
                         let dt = meta
                             .modified()
                             .ok()
                             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                             .map(|d| {
                                 blaze_sh::Value::Date(blaze_sh::DateTime {
-                                    utc_ns: d.as_nanos() as i64,
+                                    utc_ns: i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
                                     offset_secs: 0,
                                 })
                             })
@@ -1491,7 +1529,9 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
         }
         "stash" if rest == ["list"] => {
             let head = read_git_head(cwd)?;
-            let stashes = read_git_stashes(&head.common_dir, 32);
+            let Ok(stashes) = read_git_stashes(&head.common_dir, 32) else {
+                return None;
+            };
             let mut tbl = blaze_sh::Table::from_col_names(&["stash", "message"], alloc);
             for (i, msg) in stashes.iter().enumerate() {
                 tbl.push_row_values(&[
@@ -1511,21 +1551,21 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             }) {
                 return None;
             }
-            let out = std::process::Command::new("git")
-                .arg("-C")
+            let mut command = std::process::Command::new("git");
+            command.arg("-C")
                 .arg(cwd)
                 .arg("blame")
                 .arg("--porcelain")
                 .args(rest)
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
+                .stdin(std::process::Stdio::null());
+            let out = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(16 * 1024 * 1024))
                 .ok()?;
             if !out.status.success() {
                 return None;
             }
             let raw = String::from_utf8_lossy(&out.stdout);
-            let lines = blaze_git_meta::parse_blame_porcelain_in(&raw, 2000, alloc);
+            let lines = with alloc = alloc { blaze_git_meta::parse_blame_porcelain_in(&raw, 2000) };
+            let lines = LinearGuard::new(lines, |v| v.drop_with_alloc_elems(alloc));
             if lines.is_empty() {
                 return None;
             }
@@ -1542,7 +1582,7 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             tbl.default_grid = false;
 
             let mut author_date = commit_authors(cwd);
-            for bl in &lines {
+            for bl in lines.as_slice() {
                 let email = bl.author_email.as_str();
                 let dt_val = author_date(email, bl.full_sha.as_str(), bl.author_time_secs);
                 tbl.push_row_values(&[
@@ -1566,16 +1606,16 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
                 [] => {}
                 ["-n", n] => limit = n.parse().ok()?,
                 [tok] => {
-                    if let Some(d) = tok.strip_prefix("-n").or_else(|| tok.strip_prefix('-'))
-                        && !d.is_empty()
-                        && d.bytes().all(|b| b.is_ascii_digit())
-                    {
-                        limit = d.parse().ok()?;
-                    } else {
+                    let d = tok.strip_prefix("-n").or_else(|| tok.strip_prefix('-'))?;
+                    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
                         return None;
                     }
+                    limit = d.parse().ok()?;
                 }
                 _ => return None,
+            }
+            if limit > 4096 {
+                return None;
             }
             let entries = bgit::query_log_entries(Path::new(cwd), "HEAD", limit, alloc).ok()??;
             if entries.is_empty() {
@@ -1699,18 +1739,21 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             tbl.set_col_display("path", blaze_sh::ColDisplay::FileEntry);
             tbl.default_grid = false;
             for r in &rows {
-                let st_buf = [r.status as u8];
-                let st_str = core::str::from_utf8(&st_buf).unwrap_or("M");
-                let total = r.insertions + r.deletions;
-                let scale = if total > 24 { 24.0 / total as f32 } else { 1.0 };
-                let plus_n = ((r.insertions as f32 * scale).round() as usize).min(24);
-                let minus_n = ((r.deletions as f32 * scale).round() as usize).min(24 - plus_n);
+                let mut st_buf = [0; 4];
+                let st_str = r.status.encode_utf8(&mut st_buf);
+                // Round to the nearest cell without losing precision on large diffs.
+                let added = u128::from(crate::usize_to_u64(r.insertions));
+                let removed = u128::from(crate::usize_to_u64(r.deletions));
+                let scale = (added + removed).max(24);
+                let cells = |count: u128| usize::try_from((count * 24 + scale / 2) / scale).unwrap_or(24);
+                let plus_n = cells(added).min(24);
+                let minus_n = cells(removed).min(24 - plus_n);
                 let bar = format!("{}{}", "+".repeat(plus_n), "-".repeat(minus_n));
                 tbl.push_row_values(&[
                     blaze_sh::Value::string(st_str, alloc),
                     blaze_sh::Value::string(&r.path, alloc),
-                    blaze_sh::Value::Int(r.insertions as i64),
-                    blaze_sh::Value::Int(r.deletions as i64),
+                    blaze_sh::Value::Int(i64::try_from(r.insertions).unwrap_or(i64::MAX)),
+                    blaze_sh::Value::Int(i64::try_from(r.deletions).unwrap_or(i64::MAX)),
                     blaze_sh::Value::string(&bar, alloc),
                 ]);
             }
@@ -1792,17 +1835,15 @@ fn load_cached_index_paths(git_dir: &Path) -> Option<Arc<Vec<String>>> {
         .map_or(0, |d| d.as_nanos());
 
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock()
-        && let Some(hit) = guard.get(git_dir)
-        && hit.mtime_ns == mtime_ns
-        && hit.len == len
-    {
-        return Some(Arc::clone(&hit.paths));
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(git_dir).filter(|h| h.mtime_ns == mtime_ns && h.len == len) {
+            return Some(Arc::clone(&hit.paths));
+        }
     }
 
-    let bytes = fs::read(&index_path).ok()?;
+    let bytes = read_limited(&index_path, MAX_INDEX_BYTES).ok()?;
     let parsed = blaze_git::index::parse_index(&bytes, blaze_git::Limits::SHIPPED, Alloc::global(), NoPlant).ok()?;
-    let mut paths = Vec::with_capacity(parsed.entries.len());
+    let mut paths = Vec::with_capacity(parsed.entries.len().min(65_536));
     for entry in parsed.entries.iter() {
         if let Some(p) = parsed.path_str(entry) {
             paths.push(p.to_owned());
@@ -1839,21 +1880,12 @@ fn paths_dir_range(paths: &[String], dir: &str) -> core::ops::Range<usize> {
     if dir.is_empty() {
         return 0..paths.len();
     }
-    let db = dir.as_bytes();
     let start = paths.partition_point(|p| {
-        let pb = p.as_bytes();
-        let n = pb.len().min(db.len());
-        match pb[..n].cmp(&db[..n]) {
-            core::cmp::Ordering::Less => true,
-            core::cmp::Ordering::Greater => false,
-            core::cmp::Ordering::Equal if pb.len() <= db.len() => true,
-            core::cmp::Ordering::Equal => pb[db.len()] < b'/',
-        }
+        p.bytes().cmp(dir.bytes().chain(std::iter::once(b'/'))).is_lt()
     });
     let end = start
-        + paths[start..].partition_point(|p| {
-            let pb = p.as_bytes();
-            pb.len() > db.len() && pb.starts_with(db) && pb[db.len()] == b'/'
+        + paths.get(start..).unwrap_or_default().partition_point(|p| {
+            p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
         });
     start..end
 }
@@ -1861,35 +1893,35 @@ fn paths_dir_range(paths: &[String], dir: &str) -> core::ops::Range<usize> {
 /// Return git-tracked subfolder paths strictly beneath `search_dir` (e.g. `src/main.rs`) for
 /// lower-priority recursive fuzzy file completion inside git repositories (zero subprocesses!).
 pub fn git_tracked_subpaths(search_dir: &Path, dirs_only: bool, max_results: usize) -> Option<Vec<String>> {
+    if max_results == 0 {
+        return Some(Vec::new());
+    }
     let dir_str = search_dir.to_str()?;
     let head = read_git_head(dir_str)?;
     let paths = load_cached_index_paths(&head.git_dir)?;
     let rel_dir = repo_relative_dir(&head.work_tree, search_dir)?;
-    let range = paths_dir_range(&paths, &rel_dir);
+    let entries = paths.get(paths_dir_range(&paths, &rel_dir))?;
     let strip_len = if rel_dir.is_empty() { 0 } else { rel_dir.len() + 1 };
 
     let mut out = Vec::new();
     if dirs_only {
         let mut seen = std::collections::HashSet::new();
-        for p in &paths[range] {
-            let rel = &p[strip_len..];
+        for p in entries {
+            let rel = p.get(strip_len..)?;
             // Collect nested directories (`a/b/`, `a/b/c/`), skipping top-level dirs already from read_dir.
-            let mut search = 0usize;
-            while let Some(slash) = rel[search..].find('/') {
-                let end = search + slash;
-                let sub = &rel[..end];
-                if sub.contains('/') && seen.insert(sub.to_owned()) {
+            for (end, _) in rel.match_indices('/').skip(1) {
+                let sub = rel.get(..end)?;
+                if seen.insert(sub.to_owned()) {
                     out.push(format!("{sub}/"));
                     if out.len() >= max_results {
                         return Some(out);
                     }
                 }
-                search = end + 1;
             }
         }
     } else {
-        for p in &paths[range] {
-            let rel = &p[strip_len..];
+        for p in entries {
+            let rel = p.get(strip_len..)?;
             if rel.contains('/') {
                 out.push(rel.to_owned());
                 if out.len() >= max_results {
@@ -1949,15 +1981,15 @@ pub fn git_ls_entry_statuses(
     // Build IgnoreStack from global ignore, `.git/info/exclude`, and `.gitignore` chain down to `dir`.
     let alloc = Alloc::global();
     let mut ignore = blaze_git::ignore::IgnoreStack::new(blaze_git::Limits::SHIPPED, alloc);
-    if let Ok(home) = std::env::var("HOME")
-        && let Ok(bytes) = fs::read(Path::new(&home).join(".config/git/ignore"))
-    {
-        ignore.set_global_exclude(&bytes, NoPlant);
+    if let Ok(home) = std::env::var("HOME") {
+        if let Ok(bytes) = read_limited(Path::new(&home).join(".config/git/ignore"), MAX_IGNORE_BYTES) {
+            ignore.set_global_exclude(&bytes, NoPlant);
+        }
     }
-    if let Ok(bytes) = fs::read(head.common_dir.join("info/exclude")) {
+    if let Ok(bytes) = read_limited(head.common_dir.join("info/exclude"), MAX_IGNORE_BYTES) {
         ignore.set_info_exclude(&bytes, NoPlant);
     }
-    if let Ok(bytes) = fs::read(head.work_tree.join(".gitignore")) {
+    if let Ok(bytes) = read_limited(head.work_tree.join(".gitignore"), MAX_IGNORE_BYTES) {
         ignore.add_folder_gitignore("", &bytes, NoPlant);
     }
     if !rel_dir.is_empty() {
@@ -1967,14 +1999,14 @@ pub fn git_ls_entry_statuses(
                 accum.push('/');
             }
             accum.push_str(part);
-            if let Ok(bytes) = fs::read(head.work_tree.join(&accum).join(".gitignore")) {
+            if let Ok(bytes) = read_limited(head.work_tree.join(&accum).join(".gitignore"), MAX_IGNORE_BYTES) {
                 ignore.add_folder_gitignore(&accum, &bytes, NoPlant);
             }
         }
     }
 
     let changed = status_ref.map(|s| s.changed_files.as_slice()).unwrap_or(&[]);
-    let mut out = Vec::with_capacity(entries.len());
+    let mut out = Vec::with_capacity(entries.len().min(65_536));
 
     for (raw_name, is_dir) in entries {
         let name = raw_name.trim_end_matches('/');
@@ -1995,7 +2027,7 @@ pub fn git_ls_entry_statuses(
             for (p, _, tag) in changed {
                 if p == &repo_rel || p.starts_with(&prefix) {
                     let st = GitFileStatus::from_tag(tag);
-                    if best_dirty.is_none_or(|cur| st.severity() > cur.severity()) {
+                    if best_dirty.map_or(true, |cur| st.severity() > cur.severity()) {
                         best_dirty = Some(st);
                     }
                 }
@@ -2004,7 +2036,7 @@ pub fn git_ls_entry_statuses(
             for (p, _, tag) in changed {
                 if p == &repo_rel {
                     let st = GitFileStatus::from_tag(tag);
-                    if best_dirty.is_none_or(|cur| st.severity() > cur.severity()) {
+                    if best_dirty.map_or(true, |cur| st.severity() > cur.severity()) {
                         best_dirty = Some(st);
                     }
                 }
@@ -2043,7 +2075,12 @@ pub fn git_ls_entry_statuses(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        classify_changed_file_kind, parse_git_diff_numstat, path_from_cwd, query_blaze_git_status,
+        status_label_for_tag,
+    };
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2062,7 +2099,7 @@ mod tests {
         assert_eq!(shown("/elsewhere", "a.rs"), "/repo/a.rs");
     }
 
-    fn make_temp_repo(tag: &str) -> PathBuf {
+    fn make_temp_repo(tag: &str) -> std::io::Result<PathBuf> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -2070,11 +2107,11 @@ mod tests {
             "blaze-shell-prompt-{tag}-{}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    fn run_git(dir: &Path, args: &[&str]) {
+    fn run_git(dir: &Path, args: &[&str]) -> std::io::Result<()> {
         let st = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -2082,9 +2119,9 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .expect("spawn git");
+            .status()?;
         assert!(st.success(), "git {args:?} failed");
+        Ok(())
     }
 
     #[test]
@@ -2102,29 +2139,33 @@ mod tests {
     }
 
     #[test]
-    fn changed_details_populates_status_kind_size_and_diff_stats() {
-        let dir = make_temp_repo("changed-details");
-        run_git(&dir, &["init", "-q", "-b", "main"]);
-        run_git(&dir, &["config", "user.email", "test@blaze.dev"]);
-        run_git(&dir, &["config", "user.name", "Blaze Test"]);
+    fn changed_details_populates_status_kind_size_and_diff_stats() -> std::io::Result<()> {
+        let dir = make_temp_repo("changed-details")?;
+        run_git(&dir, &["init", "-q", "-b", "main"])?;
+        run_git(&dir, &["config", "user.email", "test@blaze.dev"])?;
+        run_git(&dir, &["config", "user.name", "Blaze Test"])?;
 
-        fs::create_dir_all(dir.join("src")).expect("mkdir src");
-        fs::write(dir.join("src/lib.rs"), "pub fn a() {}\npub fn b() {}\n").expect("write lib.rs");
-        fs::write(dir.join("config.toml"), "mode = \"slow\"\n").expect("write toml");
-        fs::write(dir.join("old.md"), "# old doc\n").expect("write old.md");
-        run_git(&dir, &["add", "."]);
-        run_git(&dir, &["commit", "-q", "-m", "init"]);
+        fs::create_dir_all(dir.join("src"))?;
+        fs::write(dir.join("src/lib.rs"), "pub fn a() {}\npub fn b() {}\n")?;
+        fs::write(dir.join("config.toml"), "mode = \"slow\"\n")?;
+        fs::write(dir.join("old.md"), "# old doc\n")?;
+        run_git(&dir, &["add", "."])?;
+        run_git(&dir, &["commit", "-q", "-m", "init"])?;
 
         // 1. Untracked-only snapshot first (verifies 0ms no-git-diff path too).
-        fs::write(dir.join("k3-meta.install.lock"), "v1\n").expect("write lock");
-        fs::write(dir.join("local-bf16.env"), "MODEL=bf16\n").expect("write env");
-        let untracked_only = query_blaze_git_status(dir.to_str().unwrap()).expect("git status");
+        fs::write(dir.join("k3-meta.install.lock"), "v1\n")?;
+        fs::write(dir.join("local-bf16.env"), "MODEL=bf16\n")?;
+        let Some(cwd) = dir.to_str() else { panic!("non-UTF-8 fixture path {dir:?}") };
+        let Some(untracked_only) = query_blaze_git_status(cwd) else {
+            panic!("missing git status");
+        };
         assert_eq!(untracked_only.changed_details.len(), 2);
-        let lock = untracked_only
+        let Some(lock) = untracked_only
             .changed_details
             .iter()
-            .find(|d| d.path == "k3-meta.install.lock")
-            .expect("lock detail");
+            .find(|d| d.path == "k3-meta.install.lock") else {
+            panic!("missing lock detail");
+        };
         assert_eq!(lock.tag, "?");
         assert_eq!(lock.status_label, "untracked");
         assert_eq!(lock.kind_label, "Lockfile");
@@ -2132,11 +2173,12 @@ mod tests {
         assert_eq!(lock.added_lines, None);
         assert_eq!(lock.deleted_lines, None);
 
-        let env = untracked_only
+        let Some(env) = untracked_only
             .changed_details
             .iter()
-            .find(|d| d.path == "local-bf16.env")
-            .expect("env detail");
+            .find(|d| d.path == "local-bf16.env") else {
+            panic!("missing env detail");
+        };
         assert_eq!(env.tag, "?");
         assert_eq!(env.status_label, "untracked");
         assert_eq!(env.kind_label, "Env");
@@ -2148,19 +2190,21 @@ mod tests {
         fs::write(
             dir.join("src/lib.rs"),
             "pub fn a() {}\npub fn c() {}\npub fn d() {}\n",
-        )
-        .expect("modify lib.rs");
-        fs::write(dir.join("config.toml"), "mode = \"fast\"\nworkers = 8\n").expect("modify toml");
-        fs::remove_file(dir.join("old.md")).expect("remove old.md");
+        )?;
+        fs::write(dir.join("config.toml"), "mode = \"fast\"\nworkers = 8\n")?;
+        fs::remove_file(dir.join("old.md"))?;
 
-        let mixed = query_blaze_git_status(dir.to_str().unwrap()).expect("mixed git status");
+        let Some(mixed) = query_blaze_git_status(cwd) else {
+            panic!("missing mixed git status");
+        };
         assert_eq!(mixed.changed_details.len(), mixed.changed_files.len());
 
-        let modified = mixed
+        let Some(modified) = mixed
             .changed_details
             .iter()
-            .find(|d| d.path == "src/lib.rs")
-            .expect("modified lib.rs");
+            .find(|d| d.path == "src/lib.rs") else {
+            panic!("missing modified lib.rs");
+        };
         assert_eq!(modified.tag, "M");
         assert_eq!(modified.status_label, "modified");
         assert_eq!(modified.kind_label, "Rust");
@@ -2168,11 +2212,12 @@ mod tests {
         assert_eq!(modified.added_lines, Some(2));
         assert_eq!(modified.deleted_lines, Some(1));
 
-        let toml = mixed
+        let Some(toml) = mixed
             .changed_details
             .iter()
-            .find(|d| d.path == "config.toml")
-            .expect("modified config.toml");
+            .find(|d| d.path == "config.toml") else {
+            panic!("missing modified config.toml");
+        };
         assert_eq!(toml.tag, "M");
         assert_eq!(toml.status_label, "modified");
         assert_eq!(toml.kind_label, "TOML");
@@ -2190,21 +2235,19 @@ mod tests {
             "File"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)
     }
 
     #[test]
-    fn branch_relation_reports_divergence_and_common_ancestor() {
-        use std::process::Command;
-
+    fn branch_relation_reports_divergence_and_common_ancestor() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "blaze_shell_branch_rel_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp repo");
+        fs::create_dir_all(&dir)?;
 
-        let run_git = |args: &[&str]| {
+        let run_git = |args: &[&str]| -> std::io::Result<()> {
             let status = Command::new("git")
                 .current_dir(&dir)
                 .env("GIT_AUTHOR_NAME", "Blaze")
@@ -2212,35 +2255,40 @@ mod tests {
                 .env("GIT_COMMITTER_NAME", "Blaze")
                 .env("GIT_COMMITTER_EMAIL", "blaze@example.com")
                 .args(args)
-                .status()
-                .expect("spawn git");
+                .status()?;
             assert!(status.success(), "git {args:?} failed");
+            Ok(())
         };
 
-        run_git(&["init", "-q", "-b", "main"]);
-        fs::write(dir.join("a.txt"), "base\n").expect("write base");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "common base commit"]);
+        run_git(&["init", "-q", "-b", "main"])?;
+        fs::write(dir.join("a.txt"), "base\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "common base commit"])?;
 
         // Create feature branch with 2 commits ahead of common base.
-        run_git(&["switch", "-q", "-c", "feat/demo"]);
-        fs::write(dir.join("feat1.txt"), "1\n2\n3\n").expect("write feat1");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "feat commit one"]);
-        fs::write(dir.join("a.txt"), "updated\nmore\n").expect("modify a");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "feat commit two"]);
+        run_git(&["switch", "-q", "-c", "feat/demo"])?;
+        fs::write(dir.join("feat1.txt"), "1\n2\n3\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "feat commit one"])?;
+        fs::write(dir.join("a.txt"), "updated\nmore\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "feat commit two"])?;
 
         // Advance `main` by 1 commit so `feat/demo` is 2 ahead, 1 behind `main`.
-        run_git(&["switch", "-q", "main"]);
-        fs::write(dir.join("main2.txt"), "m\n").expect("write main2");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "main moved ahead"]);
+        run_git(&["switch", "-q", "main"])?;
+        fs::write(dir.join("main2.txt"), "m\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "main moved ahead"])?;
 
         // Switch back to `feat/demo` and verify `query_blaze_git_status` populates `branch_relation`.
-        run_git(&["switch", "-q", "feat/demo"]);
-        let st = query_blaze_git_status(dir.to_str().unwrap()).expect("git status");
-        let rel = st.branch_relation.expect("expected branch relation vs main");
+        run_git(&["switch", "-q", "feat/demo"])?;
+        let Some(cwd) = dir.to_str() else { panic!("non-UTF-8 fixture path {dir:?}") };
+        let Some(st) = query_blaze_git_status(cwd) else {
+            panic!("missing git status");
+        };
+        let Some(rel) = st.branch_relation else {
+            panic!("missing branch relation vs main");
+        };
         assert_eq!(rel.base_ref, "main");
         assert_eq!(rel.ahead, 2);
         assert_eq!(rel.behind, 1);
@@ -2263,9 +2311,11 @@ mod tests {
         assert_eq!(rel.behind_commits[0].deleted_lines, 0);
 
         // Second call hits the in-process OID cache and returns the exact same relation.
-        let st2 = query_blaze_git_status(dir.to_str().unwrap()).expect("cached git status");
+        let Some(st2) = query_blaze_git_status(cwd) else {
+            panic!("missing cached git status");
+        };
         assert_eq!(st2.branch_relation, Some(rel));
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)
     }
 }

@@ -3,8 +3,8 @@
 //!
 //! [`Soa<C, A>`] is the vector over a tuple `C` of up to [`MOST_FIELDS`] field types; the
 //! [`soa!`] macro names it: a row struct, the vector, a row of references and one slice
-//! accessor per field, every one of them safe code over [`Soa`]. All the unsafe code is here,
-//! once, for every row type.
+//! accessor per field. Reflected rows can use [`SoaSlab`] directly with any number of
+//! [`Field`] descriptors in declaration order.
 //!
 //! ```ignore
 //! soa! {
@@ -21,12 +21,11 @@
 //!
 //! # Layout
 //!
-//! For capacity `n` the block is `n * row_size` bytes, aligned to the most aligned field:
-//! the columns one after another, ordered by alignment from most to least (ties in declaration
-//! order), so each column starts aligned with no padding anywhere (every size is a multiple of
-//! its alignment, and alignments are powers of two). A column's start is its prefix (the sizes
-//! of the fields before it in that order) times `n`; the starts are kept, recomputed only when
-//! the block moves. Fields sized 0 take no bytes; a row of only such fields never allocates.
+//! For capacity `n`, each dense column stores exactly `n` elements. Each packed bit
+//! column of a [`SoaSlab`] stores [`bit_words_for`] words, with row zero in the low
+//! bit of the first word. Columns follow descending alignment, breaking ties by
+//! declaration order. Each storage unit's size is a multiple of its alignment, so
+//! no padding is needed between columns. An all-zero-sized row never allocates.
 //!
 //! Growth doubles: a new block, each column copied to its new start, the old block freed, so
 //! growing moves every column.
@@ -41,6 +40,7 @@
 //!
 //! Not here yet: `extend`, `drain`.
 
+pub use crate::raw_soa::SoaSlab;
 pub use core::alloc::Allocator;
 use core::{
     alloc::Layout,
@@ -49,7 +49,6 @@ use core::{
     iter::FusedIterator,
     marker::PhantomData,
     mem::{DropGuard, align_of, size_of},
-    num::NonZero,
     ptr::{self, NonNull},
     slice,
 };
@@ -61,56 +60,170 @@ use crate::{
     vec::{Refused, Vec, out_of_bounds},
 };
 
-/// The most fields a row may have.
+/// Maximum arity of the sealed tuple adapter. [`SoaSlab`] has no arity limit.
 pub const MOST_FIELDS: usize = 12;
 
-/// A field's size and alignment.
+/// Logical rows per word of a packed bit column.
+pub const BIT_PACK_WORD_BITS: usize = 64;
+
+/// Words covering `rows` bits, including a possible partial final word.
+pub const fn bit_words_for(rows: usize) -> usize {
+    if rows == 0 { 0 } else { (rows - 1) / BIT_PACK_WORD_BITS + 1 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Dense,
+    BitPacked1,
+}
+
+/// Size and alignment describe one storage unit, either an element or a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
     pub size: usize,
     pub align: usize,
+    pub kind: FieldKind,
 }
 
 impl Field {
+    /// The element stride must be a multiple of its power-of-two alignment.
+    pub const fn new(size: usize, align: usize) -> Field {
+        Field { size, align, kind: FieldKind::Dense }
+    }
+
     pub const fn of<T>() -> Field {
-        Field { size: size_of::<T>(), align: align_of::<T>() }
+        Field::new(size_of::<T>(), align_of::<T>())
     }
-}
 
-/// Each field's prefix: the sizes of the fields laid out before it (more aligned, or as aligned
-/// and declared earlier).
-const fn prefix_of(fields: &[Field]) -> [usize; MOST_FIELDS] {
-    assert!(fields.len() <= MOST_FIELDS, "a struct-of-arrays row has at most MOST_FIELDS fields");
-    let mut prefix = [0; MOST_FIELDS];
-    let mut i = 0;
-    while i < fields.len() {
-        let mut sum = 0;
-        let mut j = 0;
-        while j < fields.len() {
-            let more = fields[j].align > fields[i].align;
-            let same_earlier = fields[j].align == fields[i].align && j < i;
-            if more || same_earlier {
-                sum += fields[j].size;
-            }
-            j += 1;
+    pub const fn bit_packed1() -> Field {
+        Field { size: size_of::<u64>(), align: align_of::<u64>(), kind: FieldKind::BitPacked1 }
+    }
+
+    pub const fn is_bit_packed(self) -> bool {
+        matches!(self.kind, FieldKind::BitPacked1)
+    }
+
+    /// Checks that the storage unit has a valid stride and alignment for its kind.
+    pub const fn is_valid(self) -> bool {
+        match self.kind {
+            FieldKind::Dense => self.align.is_power_of_two() && self.size % self.align == 0,
+            FieldKind::BitPacked1 => self.size == size_of::<u64>() && self.align == align_of::<u64>(),
         }
-        prefix[i] = sum;
-        i += 1;
     }
-    prefix
+
+    pub const fn is_zst(self) -> bool {
+        matches!(self.kind, FieldKind::Dense) && self.size == 0
+    }
+
+    pub const fn units_for(self, rows: usize) -> usize {
+        match self.kind {
+            FieldKind::Dense => rows,
+            FieldKind::BitPacked1 => bit_words_for(rows),
+        }
+    }
 }
 
-const fn row_size(fields: &[Field]) -> usize {
-    let mut sum = 0;
+/// Dense bytes per row before `field` in descending alignment order, breaking ties by
+/// declaration order. Requires `field < fields.len()`. Saturates on overflow.
+pub const fn col_prefix(fields: &[Field], field: usize) -> usize {
+    let align = fields[field].align;
+    let mut sum = 0usize;
     let mut i = 0;
     while i < fields.len() {
-        sum += fields[i].size;
+        let f = fields[i];
+        if !f.is_bit_packed() && (f.align > align || (f.align == align && i < field)) {
+            sum = sum.saturating_add(f.size);
+        }
         i += 1;
     }
     sum
 }
 
-const fn row_align(fields: &[Field]) -> usize {
+/// Packed bit columns before `field` in the same order as [`col_prefix`].
+pub const fn col_bit_prefix(fields: &[Field], field: usize) -> usize {
+    let align = fields[field].align;
+    let mut count = 0;
+    let mut i = 0;
+    while i < fields.len() {
+        let f = fields[i];
+        if f.is_bit_packed() && (f.align > align || (f.align == align && i < field)) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Byte offset within an already validated slab.
+pub(crate) const fn col_offset_wrapping(fields: &[Field], cap: usize, field: usize) -> usize {
+    col_prefix(fields, field).wrapping_mul(cap).wrapping_add(
+        col_bit_prefix(fields, field).wrapping_mul(size_of::<u64>()).wrapping_mul(bit_words_for(cap)),
+    )
+}
+
+/// Cache all prefixes at compile time for the fixed-arity tuple adapter.
+const fn prefix_of(fields: &[Field]) -> [usize; MOST_FIELDS] {
+    assert!(fields.len() <= MOST_FIELDS, "a struct-of-arrays row has at most MOST_FIELDS fields");
+    let mut prefix = [0; MOST_FIELDS];
+    let mut i = 0;
+    while i < fields.len() {
+        prefix[i] = col_prefix(fields, i);
+        i += 1;
+    }
+    prefix
+}
+
+/// Validate storage units and count dense bytes per row and packed columns.
+pub(crate) const fn checked_field_totals(fields: &[Field]) -> Option<(usize, usize)> {
+    let mut dense = 0usize;
+    let mut bits = 0;
+    let mut i = 0;
+    while i < fields.len() {
+        let f = fields[i];
+        if !f.is_valid() {
+            return None;
+        }
+        match f.kind {
+            FieldKind::Dense => {
+                let Some(next) = dense.checked_add(f.size) else { return None };
+                dense = next;
+            }
+            FieldKind::BitPacked1 => bits += 1,
+        }
+        i += 1;
+    }
+    Some((dense, bits))
+}
+
+/// Only dense rows have an integer byte stride. Use [`slab_bytes`] for packed bits.
+pub const fn checked_row_size(fields: &[Field]) -> Option<usize> {
+    let Some((dense, bits)) = checked_field_totals(fields) else { return None };
+    if bits == 0 { Some(dense) } else { None }
+}
+
+const fn checked_column_bytes(dense: usize, bits: usize, capacity: usize) -> Option<usize> {
+    let Some(dense_bytes) = dense.checked_mul(capacity) else { return None };
+    let Some(word_bytes) = bits.checked_mul(size_of::<u64>()) else { return None };
+    let Some(bit_bytes) = word_bytes.checked_mul(bit_words_for(capacity)) else { return None };
+    dense_bytes.checked_add(bit_bytes)
+}
+
+/// Combined column sizes, checked for arithmetic overflow before allocation limits.
+pub const fn checked_slab_bytes(fields: &[Field], capacity: usize) -> Option<usize> {
+    let Some((dense, bits)) = checked_field_totals(fields) else { return None };
+    checked_column_bytes(dense, bits, capacity)
+}
+
+/// Dense byte count per row, or `usize::MAX` for bit-packed, invalid or overflowing rows.
+pub const fn row_size(fields: &[Field]) -> usize {
+    match checked_row_size(fields) {
+        Some(bytes) => bytes,
+        None => usize::MAX,
+    }
+}
+
+/// Maximum alignment, including zero-sized fields. Empty rows have alignment one.
+pub const fn row_align(fields: &[Field]) -> usize {
     let mut most = 1;
     let mut i = 0;
     while i < fields.len() {
@@ -122,7 +235,8 @@ const fn row_align(fields: &[Field]) -> usize {
     most
 }
 
-const fn most_size(fields: &[Field]) -> usize {
+/// Largest field stride, or zero for an empty row.
+pub const fn most_size(fields: &[Field]) -> usize {
     let mut most = 0;
     let mut i = 0;
     while i < fields.len() {
@@ -152,7 +266,7 @@ pub const fn index_of(names: &[&str], name: &str) -> usize {
         }
         i += 1;
     }
-    panic!("soa!: no field of that name");
+    panic!("no field or variant of that name");
 }
 
 /// Where each column starts, in declaration order.
@@ -163,15 +277,26 @@ pub struct Cols {
 }
 
 impl Cols {
+    #[inline]
+    fn start(&self, field: usize) -> *mut u8 {
+        let Some(&start) = self.starts.get(field) else {
+            out_of_bounds("Cols::start", field, MOST_FIELDS);
+        };
+        start
+    }
+
     /// Row `row` of column `field`, as a `T`.
     ///
     /// # Safety
     ///
-    /// Column `field` holds `T`s and `row` is below the capacity.
+    /// `field` names a column of `T` with a non-null, aligned start. `row` may
+    /// equal capacity only to form an end pointer. At zero capacity the aligned
+    /// sentinel permits a zero offset and an empty slice.
     #[inline]
     unsafe fn at<T>(self, field: usize, row: usize) -> *mut T {
-        // SAFETY: the column has room for the capacity's rows (the caller's promise).
-        unsafe { self.starts[field].cast::<T>().add(row) }
+        // SAFETY: a nonzero byte offset stays within the slab or one past it.
+        // Zero offsets, including every ZST offset, need no allocation.
+        unsafe { self.start(field).cast::<T>().add(row) }
     }
 }
 
@@ -267,8 +392,7 @@ pub trait Columns: Sized + sealed::Sealed {
     where
         Self: 'a;
 
-    /// Drops rows `from..to` of every column; every column is dropped, a panic in one among
-    /// the ways.
+    /// Drops rows `from..to` of every column, including the remaining columns on unwind.
     ///
     /// # Safety
     ///
@@ -307,11 +431,17 @@ pub trait CloneColumns: Columns {
 /// column when every field is `TrivialClone`, else a row at a time (a panicking clone leaves
 /// `out` holding the rows made).
 fn clone_rows<C: CloneColumns, A: Allocator, B: Allocator>(src: &Soa<C, A>, out: &mut Soa<C, B>) {
+    if src.len == 0 {
+        return;
+    }
     if C::trivial() {
         for (field, info) in C::FIELDS.iter().enumerate() {
-            // SAFETY: column `field` of `src` holds `len` values; `out`'s has room for them and
-            // is empty, in another block. Each field's clone is its bitwise copy
-            // (`TrivialClone`, which `trivial` says of every field).
+            if info.size == 0 {
+                continue;
+            }
+            // SAFETY: `src.len > 0` and `info.size > 0`, so `src` and `out` hold distinct live
+            // blocks (`out` is empty with `cap >= src.len`). Each field's clone is its bitwise
+            // copy (`TrivialClone`, which `trivial` says of every field).
             unsafe { ptr::copy_nonoverlapping(src.col_start(field), out.col_start(field), info.size * src.len) };
         }
         out.len = src.len;
@@ -335,6 +465,9 @@ pub trait DebugColumns: Columns {
 ///
 /// As [`Columns::permute`], for this one column.
 unsafe fn permute_one<T>(column: *mut T, order: &[usize], scratch: *mut T) {
+    if size_of::<T>() == 0 {
+        return;
+    }
     for (k, &from) in order.iter().enumerate() {
         // SAFETY: `from` is a row holding a value, read once (a permutation); slot `k` of the
         // scratch is in it and empty. Bitwise moves: nothing is dropped or duplicated.
@@ -350,40 +483,214 @@ unsafe fn permute_one<T>(column: *mut T, order: &[usize], scratch: *mut T) {
 ///
 /// # Safety
 ///
-/// Both ranges are below the capacity of the block `cols` is in; the source holds values, which
-/// the caller then counts at the destination.
+/// Both ranges fit in the exclusively held columns of `C`. Retire overwritten
+/// values and transfer ownership of initialized source rows to the destination.
 pub(crate) unsafe fn shift<C: Columns>(cols: Cols, from: usize, to: usize, rows: usize) {
-    for (field, info) in C::FIELDS.iter().enumerate() {
-        let start = cols.starts[field];
-        // SAFETY: both ranges are in the column (the caller's promise); `copy` allows the
-        // overlap. A field sized 0 copies no bytes.
-        unsafe { ptr::copy(start.add(from * info.size), start.add(to * info.size), rows * info.size) };
+    // SAFETY: cached starts are in declaration order. Both ranges satisfy the
+    // caller's contract for every column.
+    unsafe { shift_columns(C::FIELDS, |field| cols.start(field), from, to, rows) };
+}
+
+/// # Safety
+/// For each nonzero field, `start` must yield its exclusive column base without
+/// unwinding. Both ranges must fit, with initialized source rows. Retire overwritten
+/// values and treat the source as moved to the destination. Packed columns
+/// must have initialized words throughout both ranges.
+#[inline]
+pub(crate) unsafe fn shift_columns(
+    fields: &[Field],
+    start: impl Fn(usize) -> *mut u8,
+    from: usize,
+    to: usize,
+    rows: usize,
+) {
+    if rows == 0 || from == to {
+        return;
+    }
+    for (field, info) in fields.iter().enumerate() {
+        match info.kind {
+            FieldKind::Dense => {
+                if info.size != 0 {
+                    let column = start(field);
+                    // SAFETY: both byte ranges fit by contract and copy permits overlap.
+                    unsafe {
+                        ptr::copy(
+                            column.add(from * info.size),
+                            column.add(to * info.size),
+                            rows * info.size,
+                        );
+                    }
+                }
+            }
+            FieldKind::BitPacked1 => {
+                // SAFETY: both ranges lie in initialized words of this exclusive column.
+                unsafe { shift_bits(start(field).cast::<u64>(), from, to, rows) };
+            }
+        }
     }
 }
 
-/// Dangling non-null base pointer aligned to `C::ALIGN`, used for empty or ZST-only SoA slabs.
+/// # Safety
+/// Both logical ranges must fit in the exclusive, initialized word array.
+unsafe fn shift_bits(words: *mut u64, from: usize, to: usize, count: usize) {
+    if from == to || count == 0 {
+        return;
+    }
+    for i in 0..count {
+        // Moving right consumes the high bits first so unread bits survive overlap.
+        let offset = if to < from { i } else { count - 1 - i };
+        let src = from + offset;
+        let dst = to + offset;
+        // SAFETY: both word indices are in bounds. Read before writing even
+        // when both bits occupy the same word, preserving all other bits.
+        unsafe {
+            let word = words.add(src / BIT_PACK_WORD_BITS).read();
+            let bit = (word >> (src % BIT_PACK_WORD_BITS)) & 1;
+            let target = words.add(dst / BIT_PACK_WORD_BITS);
+            let shift = dst % BIT_PACK_WORD_BITS;
+            target.write((target.read() & !(1u64 << shift)) | (bit << shift));
+        }
+    }
+}
+
+/// Aligned sentinel for empty slabs and zero-sized columns.
+pub const fn dangling_slab(fields: &[Field]) -> NonNull<u8> {
+    // SAFETY: row_align starts at one, even for empty or malformed descriptors.
+    unsafe { NonNull::new_unchecked(ptr::without_provenance_mut::<u8>(row_align(fields))) }
+}
+
 #[inline(always)]
 pub(crate) const fn dangling_for<C: Columns>() -> NonNull<u8> {
-    // `C::ALIGN` is a power of two, so never 0.
-    match NonZero::new(C::ALIGN) {
-        Some(align) => NonNull::without_provenance(align),
-        None => panic!("an alignment is not 0"),
+    dangling_slab(C::FIELDS)
+}
+
+/// A valid zero-byte layout still defines column offsets, but needs no allocation.
+const fn checked_layout(fields: &[Field], capacity: usize) -> Option<Layout> {
+    let Some(bytes) = checked_slab_bytes(fields, capacity) else { return None };
+    match Layout::from_size_align(bytes, row_align(fields)) {
+        Ok(layout) => Some(layout),
+        Err(_) => None,
     }
 }
 
-/// Single-slab [`Layout`] for `cap` rows of `C`, or `None` on size/layout overflow.
+/// Allocation size, including zero for empty capacity and all-zero-sized rows.
+pub const fn slab_bytes(fields: &[Field], capacity: usize) -> Option<usize> {
+    let Some(layout) = checked_layout(fields, capacity) else { return None };
+    Some(layout.size())
+}
+
+/// Single allocation for all columns, or `None` for no bytes, bad strides or overflow.
+pub const fn slab_layout(fields: &[Field], capacity: usize) -> Option<Layout> {
+    let Some(layout) = checked_layout(fields, capacity) else { return None };
+    if layout.size() == 0 { None } else { Some(layout) }
+}
+
+/// Physical byte offset, or `None` for an invalid column or unrepresentable layout.
+pub const fn col_offset(fields: &[Field], capacity: usize, field: usize) -> Option<usize> {
+    if field >= fields.len() || checked_layout(fields, capacity).is_none() {
+        return None;
+    }
+    checked_column_bytes(col_prefix(fields, field), col_bit_prefix(fields, field), capacity)
+}
+
 #[inline(always)]
-pub(crate) fn layout_for<C: Columns>(cap: usize) -> Option<Layout> {
-    let size = C::ROW_SIZE.checked_mul(cap)?;
-    Layout::from_size_align(size, C::ALIGN).ok()
+pub(crate) const fn layout_for<C: Columns>(cap: usize) -> Option<Layout> {
+    slab_layout(C::FIELDS, cap)
+}
+
+/// A permutation moves one column at a time through this scratch allocation.
+pub(crate) fn scratch_layout<C: Columns>(len: usize) -> Layout {
+    let overflow = AllocFailure::CapacityOverflow { what: type_name::<C>(), len: 0, additional: len };
+    let Some(bytes) = C::MOST_SIZE.checked_mul(len) else { fail(overflow) };
+    Layout::from_size_align(bytes, C::ALIGN).unwrap_or_else(|_| fail(overflow))
+}
+
+/// Double capacity with a four-row minimum. Clamp speculative growth to the byte
+/// limit while preserving oversized requests for [`slab_layout`] to reject.
+pub const fn growth_capacity_for(row_size: usize, current: usize, needed: usize) -> usize {
+    growth_capacity_aligned(row_size, 1, current, needed)
+}
+
+/// Layout also requires the size rounded up to slab alignment to fit in isize.
+pub(crate) const fn growth_capacity_aligned(
+    row_size: usize,
+    align: usize,
+    current: usize,
+    needed: usize,
+) -> usize {
+    let max_bytes = crate::error::MOST_COUNT & !(align - 1);
+    let max_rows = if row_size == 0 { usize::MAX } else { max_bytes / row_size };
+    let doubled = current.saturating_mul(2);
+    let target = if doubled < 4 { 4 } else { doubled };
+    let capped = if target > max_rows { max_rows } else { target };
+    if capped < needed { needed } else { capped }
+}
+
+/// Double logical capacity, limiting speculative growth to a representable layout.
+/// Keep oversized requests intact so the allocation path reports overflow.
+pub(crate) const fn growth_capacity_fields(
+    fields: &[Field],
+    current: usize,
+    needed: usize,
+) -> Option<usize> {
+    let Some((dense, bits)) = checked_field_totals(fields) else { return None };
+    let align = row_align(fields);
+    if bits == 0 {
+        return Some(growth_capacity_aligned(dense, align, current, needed));
+    }
+    let max_bytes = crate::error::MOST_COUNT & !(align - 1);
+    let doubled = current.saturating_mul(2);
+    if dense == 0 {
+        let Some(word_bytes) = bits.checked_mul(size_of::<u64>()) else { return None };
+        let max_rows = (max_bytes / word_bytes).saturating_mul(BIT_PACK_WORD_BITS);
+        let target = if doubled < BIT_PACK_WORD_BITS { BIT_PACK_WORD_BITS } else { doubled };
+        let capped = if target > max_rows { max_rows } else { target };
+        return Some(if capped < needed { needed } else { capped });
+    }
+    let target = if doubled < 4 { 4 } else { doubled };
+    let capped = if matches!(checked_column_bytes(dense, bits, target), Some(n) if n <= max_bytes) {
+        target
+    } else {
+        // Size increases monotonically, with an extra word per packed column
+        // at each word boundary. Zero always fits and dense bytes bound hi.
+        let mut lo = 0;
+        let limit = max_bytes / dense;
+        let mut hi = if limit < target { limit } else { target };
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2;
+            if matches!(checked_column_bytes(dense, bits, mid), Some(n) if n <= max_bytes) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+    Some(if capped < needed { needed } else { capped })
+}
+
+#[inline]
+pub(crate) fn growth_capacity<C: Columns>(cap: usize, needed: usize) -> usize {
+    growth_capacity_aligned(C::ROW_SIZE, C::ALIGN, cap, needed)
 }
 
 /// Start pointer of column `field` inside a slab at `base` of capacity `cap`.
 #[inline(always)]
 pub(crate) fn col_start_in<C: Columns>(base: NonNull<u8>, cap: usize, field: usize) -> *mut u8 {
+    let Some(&prefix) = C::PREFIX.get(field) else {
+        out_of_bounds("Soa::col_start_in", field, MOST_FIELDS);
+    };
+    column_start(base, cap, prefix)
+}
+
+#[inline(always)]
+pub(crate) fn column_start(base: NonNull<u8>, cap: usize, prefix: usize) -> *mut u8 {
+    // Every preceding field has at least this alignment, so its size and hence
+    // the entire prefix are multiples of this alignment. Offset the slab pointer
+    // directly to preserve its provenance across all disjoint columns.
     // A row of fields sized 0 has every prefix 0, so its capacity of `usize::MAX` / `u32::MAX`
     // multiplies to 0; otherwise `prefix * cap <= row_size * cap`, the block's size.
-    base.as_ptr().wrapping_add(C::PREFIX[field].wrapping_mul(cap))
+    base.as_ptr().wrapping_add(prefix.wrapping_mul(cap))
 }
 
 /// Computes all column start pointers for a slab at `base` of capacity `cap`.
@@ -412,8 +719,9 @@ impl<C: Columns> Compact<'_, C> {
     /// compaction, or its unwinding.
     fn finish(c: Compact<'_, C>) {
         let unseen = c.total - c.read;
-        if c.read != c.write {
-            // SAFETY: rows `read..total` hold values; `write..` below them are empty.
+        if unseen > 0 && c.read != c.write {
+            // SAFETY: write..read is empty and read..total is live. The destination
+            // ends at write + unseen <= total and shift permits overlap.
             unsafe { shift::<C>(c.cols, c.read, c.write, unseen) };
         }
         *c.len = c.write + unseen;
@@ -458,6 +766,8 @@ macro_rules! tuple_columns {
             type Slices<'a> = ($(&'a [$t],)+) where Self: 'a;
             type SlicesMut<'a> = ($(&'a mut [$t],)+) where Self: 'a;
 
+            /// # Safety
+            /// Each field has an exclusively writable empty slot at `row`.
             #[inline]
             unsafe fn write(self, cols: Cols, row: usize) {
                 // SAFETY: row `row` of each column is in the block and empty (the caller's
@@ -465,6 +775,8 @@ macro_rules! tuple_columns {
                 $( unsafe { cols.at::<$t>($i, row).write(self.$i) }; )+
             }
 
+            /// # Safety
+            /// `from <= to` and every column has exclusive empty slots in `from..to`.
             #[inline]
             unsafe fn fill(self, cols: Cols, from: usize, to: usize)
             where
@@ -484,7 +796,8 @@ macro_rules! tuple_columns {
                         let src: *const $t = &self.$i;
                         let mut offset = 0;
                         while offset < count {
-                            // SAFETY: as above.
+                            // SAFETY: src points into the Copy tuple. Each offset
+                            // selects a fresh, disjoint slot before the end of the column.
                             unsafe { ptr::copy_nonoverlapping(src, start.add(offset), 1) };
                             offset += 1;
                         }
@@ -492,12 +805,16 @@ macro_rules! tuple_columns {
                 )+
             }
 
+            /// # Safety
+            /// The caller relinquishes ownership of every initialized field at `row`.
             #[inline]
             unsafe fn read(cols: Cols, row: usize) -> Self {
                 // SAFETY: row `row` of each column holds a value (the caller's promise).
                 ($( unsafe { cols.at::<$t>($i, row).read() }, )+)
             }
 
+            /// # Safety
+            /// Every field at `row` remains valid for shared access throughout `'a`.
             #[inline]
             unsafe fn get<'a>(cols: Cols, row: usize) -> Self::Ref<'a>
             where
@@ -507,15 +824,20 @@ macro_rules! tuple_columns {
                 ($( unsafe { &*cols.at::<$t>($i, row) }, )+)
             }
 
+            /// # Safety
+            /// Every initialized field at `row` is exclusively borrowed for `'a`.
             #[inline]
             unsafe fn get_mut<'a>(cols: Cols, row: usize) -> Self::Mut<'a>
             where
                 Self: 'a,
             {
-                // SAFETY: as `get`, with no other access for `'a`; the columns are disjoint.
+                // SAFETY: the caller grants exclusive access to this initialized
+                // row for 'a. Only zero-byte fields can coincide with another field.
                 ($( unsafe { &mut *cols.at::<$t>($i, row) }, )+)
             }
 
+            /// # Safety
+            /// Each aligned column has `len` initialized elements shared for `'a`.
             #[inline]
             unsafe fn slices<'a>(cols: Cols, len: usize) -> Self::Slices<'a>
             where
@@ -526,6 +848,9 @@ macro_rules! tuple_columns {
                 ($( unsafe { slice::from_raw_parts(cols.at::<$t>($i, 0), len) }, )+)
             }
 
+            /// # Safety
+            /// Each disjoint aligned column grants exclusive access to its first
+            /// `len` initialized elements for `'a`.
             #[inline]
             unsafe fn slices_mut<'a>(cols: Cols, len: usize) -> Self::SlicesMut<'a>
             where
@@ -539,7 +864,13 @@ macro_rules! tuple_columns {
                 ($( unsafe { slice::from_raw_parts_mut(cols.at::<$t>($i, 0), len) }, )+)
             }
 
+            /// # Safety
+            /// The caller transfers the initialized range `from..to` in every
+            /// column to the guards, including on unwind.
             unsafe fn drop_rows(cols: Cols, from: usize, to: usize) {
+                if from == to {
+                    return;
+                }
                 // One guard per column, all dropped at the end of the scope: a panicking drop in
                 // one column still drops the others.
                 $(
@@ -547,12 +878,17 @@ macro_rules! tuple_columns {
                         // SAFETY: rows `from..to` of column `$i` hold `$t`s (the caller's
                         // promise), each dropped once.
                         let run = unsafe { cols.at::<$t>($i, from) };
-                        // SAFETY: as above.
+                        // SAFETY: this guard owns the entire initialized run. Slice
+                        // drop glue visits its remaining elements even on unwind.
                         unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(run, to - from)) };
                     });
                 )+
             }
 
+            /// # Safety
+            /// `order` permutes the exclusively owned initialized prefix of its
+            /// length. Disjoint scratch fits that many elements of any column
+            /// and meets every column's alignment.
             unsafe fn permute(cols: Cols, order: &[usize], scratch: *mut u8) {
                 // SAFETY: as the trait's contract, one column at a time; the scratch is aligned
                 // to the most aligned field and holds `order.len()` of the largest.
@@ -725,9 +1061,7 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         if needed <= self.cap {
             return Ok(());
         }
-        // `cap <= isize::MAX` (a block's size bounds it), so doubling cannot overflow.
-        let new_cap = needed.max(self.cap * 2).max(4);
-        self.grow_to(new_cap)
+        self.grow_to(growth_capacity::<C>(self.cap, needed))
     }
 
     #[cold]
@@ -736,31 +1070,44 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         let additional = new_cap - self.len;
         let overflow = AllocFailure::CapacityOverflow { what, len: self.len, additional };
         let layout = Soa::<C, A>::layout(new_cap).ok_or(overflow)?;
+        let old = if self.cap == 0 {
+            None
+        } else {
+            Some(Soa::<C, A>::layout(self.cap).ok_or(overflow)?)
+        };
         let block = self.alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
         let base = block.cast::<u8>();
-        for (field, info) in C::FIELDS.iter().enumerate() {
-            #[cfg(test)]
-            if plant::on(Plant::SoaGrowSkipsColumn) && field + 1 == C::FIELDS.len() {
-                continue;
+        if self.len != 0 {
+            for (field, info) in C::FIELDS.iter().enumerate() {
+                if info.size == 0 {
+                    continue;
+                }
+                #[cfg(test)]
+                if plant::on(Plant::SoaGrowSkipsColumn) && field + 1 == C::FIELDS.len() {
+                    continue;
+                }
+                // SAFETY: `self.len > 0` and `info.size > 0`, so the old column holds `len` values
+                // of `info.size` bytes and the new slab has room for `new_cap >= len` in a distinct
+                // allocation. The bytes move: the old block is freed below without a drop.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        self.col_start(field),
+                        Soa::<C, A>::col_start_in(base, new_cap, field),
+                        info.size * self.len,
+                    )
+                };
             }
-            // SAFETY: the old column holds `len` values of `info.size` bytes; the new one has
-            // room for `new_cap >= len`; distinct blocks. The bytes move: the old block is freed
-            // below without a drop.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.col_start(field),
-                    Soa::<C, A>::col_start_in(base, new_cap, field),
-                    info.size * self.len,
-                )
-            };
         }
-        if self.cap != 0 {
-            let Some(old) = Soa::<C, A>::layout(self.cap) else { unreachable!("the block was made with it") };
-            // SAFETY: the old block is `alloc`'s for that layout (the invariant), freed once.
-            unsafe { self.alloc.deallocate(self.base, old) };
-        }
+        // All rows now belong to the new block, even if freeing the old one unwinds.
+        let old_base = self.base;
         self.base = base;
         self.cap = new_cap;
+        if let Some(old) = old {
+            // SAFETY: the old block is `alloc`'s for that layout (the invariant), freed once.
+            unsafe { self.alloc.deallocate(old_base, old) };
+            #[cfg(test)]
+            crate::plant::after_free();
+        }
         Ok(())
     }
 
@@ -782,7 +1129,8 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
                 return Err(Refused { value: row, why });
             }
         }
-        // SAFETY: as `push`.
+        // SAFETY: successful reservation or existing spare capacity gives
+        // len < cap, with an empty slot at len in each column.
         unsafe { row.write(self.cols(), self.len) };
         self.len += 1;
         Ok(())
@@ -812,7 +1160,7 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         if row >= self.len {
             return None;
         }
-        // SAFETY: as `get`, `&mut self` the only access.
+        // SAFETY: row < len selects initialized fields, exclusively held by &mut self.
         Some(unsafe { C::get_mut(self.cols(), row) })
     }
 
@@ -962,11 +1310,10 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         self.len = 0;
         let compact = Compact::<C> { len: &mut self.len, cols, read: 0, write: 0, total: len, _rows: PhantomData };
         let mut at = DropGuard::new(compact, Compact::finish);
-        while at.read < len {
-            let read = at.read;
+        for (read, &keep_row) in kept.iter().enumerate() {
             // Counted as gone before its drop, so a panic there does not drop it again.
             at.read += 1;
-            if !kept[read] {
+            if !keep_row {
                 // SAFETY: row `read` holds values no longer counted, read out once; dropping the
                 // tuple drops every field, a panic in one among the ways.
                 drop(unsafe { C::read(cols, read) });
@@ -995,7 +1342,8 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
     where
         C: ColumnAt<I>,
     {
-        // SAFETY: as `column`, `&mut self` the only access.
+        // SAFETY: column I starts aligned for its tuple field, holds len initialized
+        // elements and is exclusively accessible through &mut self.
         unsafe { slice::from_raw_parts_mut(self.col_start(I).cast::<<C as ColumnAt<I>>::T>(), self.len) }
     }
 
@@ -1033,51 +1381,53 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         if len < 2 || C::ROW_SIZE == 0 {
             return;
         }
-        let this: &Soa<C, A> = self;
-        let mut keyed = Vec::with_capacity_in(len, &this.alloc);
+        let mut keyed = Vec::with_capacity_in(len, &self.alloc);
         for row in 0..len {
-            keyed.push((key(this, row), row));
+            keyed.push((key(self, row), row));
         }
         // By key, then by row: stable, and an unstable sort needs no buffer.
         keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let mut order = Vec::with_capacity_in(len, &this.alloc);
+        let mut order = Vec::with_capacity_in(len, &self.alloc);
         order.extend(keyed.iter().map(|&(_, row)| row));
         drop(keyed);
-        let bytes = C::MOST_SIZE * len;
-        let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
-            unreachable!("no larger than the block, whose layout was made")
-        };
-        let Ok(scratch) = this.alloc.allocate(layout) else {
+        let layout = scratch_layout::<C>(len);
+        let Ok(scratch) = self.alloc.allocate(layout) else {
             fail(AllocFailure::Refused { what: type_name::<C>(), layout });
         };
         let scratch = scratch.cast::<u8>();
-        let alloc = &this.alloc;
+        let alloc = &self.alloc;
         let _free = DropGuard::new(scratch, move |scratch| {
             // SAFETY: the scratch is `alloc`'s for `layout`, freed once.
             unsafe { alloc.deallocate(scratch, layout) };
         });
+        let cols = starts_in::<C>(self.base, self.cap);
         // SAFETY: `order` is a permutation of `0..len` (each row once, sorted), rows `0..len`
-        // hold values, and the scratch is sized and aligned as `permute` asks. The writes go
-        // through the block's pointers, no reference to a row being alive.
-        unsafe { C::permute(this.cols(), &order, scratch.as_ptr()) };
+        // hold values, and the scratch is sized and aligned as `permute` asks. No `&Soa` or row
+        // reference is live while permuting.
+        unsafe { C::permute(cols, &order, scratch.as_ptr()) };
     }
 }
 
-// SAFETY (`may_dangle`): the drop drops the `C`s it owns (`PhantomData<C>` says so) and reads
-// nothing else of them.
+// SAFETY: `_owns: PhantomData<C>` keeps dropck's transitive ownership checks for
+// fields with drop glue. Apart from running that glue, Drop uses only layout
+// metadata and the allocator, whose lifetime requirements remain in force.
 unsafe impl<#[may_dangle] C: Columns, A: Allocator> Drop for Soa<C, A> {
     fn drop(&mut self) {
         let (base, cap, len, cols) = (self.base, self.cap, self.len, self.cols());
         // The block is freed after the rows, a panicking drop among the ways.
         let _free = DropGuard::new(&self.alloc, move |alloc: &A| {
             if C::ROW_SIZE != 0 && cap != 0 {
-                let Some(layout) = Soa::<C, A>::layout(cap) else { unreachable!("the block was made with it") };
+                let layout = Soa::<C, A>::layout(cap).unwrap_or_else(|| {
+                    fail(AllocFailure::CapacityOverflow { what: type_name::<C>(), len: 0, additional: cap })
+                });
                 // SAFETY: the block is `alloc`'s for that layout (the invariant), freed once.
                 unsafe { alloc.deallocate(base, layout) };
             }
         });
-        // SAFETY: rows `0..len` hold values, dropped once; nothing reads them after.
-        unsafe { C::drop_rows(cols, 0, len) };
+        if len > 0 {
+            // SAFETY: rows `0..len` hold values, dropped once; nothing reads them after.
+            unsafe { C::drop_rows(cols, 0, len) };
+        }
     }
 }
 
@@ -1134,7 +1484,8 @@ pub struct Iter<'a, C: Columns> {
 
 // SAFETY: as `slice::Iter<'a, C>`'s: it gives `&` to rows.
 unsafe impl<C: Columns + Sync> Send for Iter<'_, C> {}
-// SAFETY: as `Send`.
+// SAFETY: shared iterator access cannot modify the rows, and C: Sync permits
+// shared access to each tuple field from any thread.
 unsafe impl<C: Columns + Sync> Sync for Iter<'_, C> {}
 
 impl<'a, C: Columns + 'a> Iterator for Iter<'a, C> {
@@ -1162,7 +1513,8 @@ impl<'a, C: Columns + 'a> DoubleEndedIterator for Iter<'a, C> {
             return None;
         }
         self.end -= 1;
-        // SAFETY: as `next`.
+        // SAFETY: at < old end <= len, so the decremented end is a live row
+        // in the table shared for 'a.
         Some(unsafe { C::get(self.cols, self.end) })
     }
 }
@@ -1946,371 +2298,6 @@ macro_rules! soa {
         }
     };
     (
-        frame
-        $(#[$meta:meta])*
-        $vis:vis struct $Row:ident, $Vec:ident, $Ref:ident {
-            $(
-                $(#[$fmeta:meta])*
-                $fvis:vis $field:ident : $ty:ty => $cols:ident / $cols_mut:ident
-            ),+ $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        $vis struct $Row {
-            $( $(#[$fmeta])* $fvis $field: $ty, )+
-        }
-
-        #[doc = concat!("One row of a `", stringify!($Vec), "`, by reference.")]
-        #[derive(Clone, Copy)]
-        $vis struct $Ref<'a> {
-            $( $fvis $field: &'a $ty, )+
-        }
-
-        #[doc = concat!("Zero-stored-allocator arena `", stringify!($Row), "`s, one packed column per field (16 B).")]
-        $vis struct $Vec<'a> {
-            raw: $crate::FrameSoa<'a, ($($ty,)+)>,
-        }
-
-        impl $Row {
-            #[doc(hidden)]
-            const __SOA_FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
-
-            #[doc(hidden)]
-            #[inline]
-            fn __from_columns(($($field,)+): ($($ty,)+)) -> $Row {
-                $Row { $($field),+ }
-            }
-
-            #[doc(hidden)]
-            #[inline]
-            fn __into_columns(self) -> ($($ty,)+) {
-                let $Row { $($field),+ } = self;
-                ($($field,)+)
-            }
-        }
-
-        impl<'a> $Ref<'a> {
-            #[doc(hidden)]
-            #[inline]
-            fn __from_columns(($($field,)+): ($(&'a $ty,)+)) -> $Ref<'a> {
-                $Ref { $($field),+ }
-            }
-        }
-
-        impl<'a> $Vec<'a> {
-            #[inline]
-            pub const fn new() -> $Vec<'a> {
-                $Vec { raw: $crate::FrameSoa::new() }
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn with_capacity_in<A: $crate::soa::Allocator>(
-                arena: &$crate::BrandedBump<'a, A>,
-                capacity: usize,
-            ) -> $Vec<'a> {
-                $Vec { raw: $crate::FrameSoa::with_capacity_in(arena, capacity) }
-            }
-
-            #[inline]
-            pub fn try_with_capacity_in<A: $crate::soa::Allocator>(
-                arena: &$crate::BrandedBump<'a, A>,
-                capacity: usize,
-            ) -> ::core::result::Result<$Vec<'a>, $crate::AllocFailure> {
-                ::core::result::Result::Ok($Vec {
-                    raw: $crate::FrameSoa::try_with_capacity_in(arena, capacity)?,
-                })
-            }
-
-            #[inline]
-            pub fn len(&self) -> usize {
-                self.raw.len()
-            }
-
-            #[inline]
-            pub fn is_empty(&self) -> bool {
-                self.raw.is_empty()
-            }
-
-            #[inline]
-            pub fn capacity(&self) -> usize {
-                self.raw.capacity()
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn reserve<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                additional: usize,
-            ) {
-                self.raw.reserve(arena, additional);
-            }
-
-            #[inline]
-            pub fn try_reserve<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                additional: usize,
-            ) -> ::core::result::Result<(), $crate::AllocFailure> {
-                self.raw.try_reserve(arena, additional)
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn push<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                row: $Row,
-            ) {
-                self.raw.push(arena, row.__into_columns());
-            }
-
-            #[inline]
-            pub fn try_push<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                row: $Row,
-            ) -> ::core::result::Result<(), $crate::Refused<$Row>> {
-                self.raw.try_push(arena, row.__into_columns()).map_err(|refused| $crate::Refused {
-                    value: $Row::__from_columns(refused.value),
-                    why: refused.why,
-                })
-            }
-
-            #[inline]
-            pub fn pop(&mut self) -> ::core::option::Option<$Row> {
-                self.raw.pop().map($Row::__from_columns)
-            }
-
-            #[inline]
-            pub fn get(&self, row: usize) -> ::core::option::Option<$Ref<'_>> {
-                self.raw.get(row).map($Ref::__from_columns)
-            }
-
-            #[track_caller]
-            pub fn replace(&mut self, row: usize, new: $Row) -> $Row {
-                $Row::__from_columns(self.raw.replace(row, new.__into_columns()))
-            }
-
-            #[track_caller]
-            pub fn set(&mut self, row: usize, new: $Row) {
-                self.raw.set(row, new.__into_columns());
-            }
-
-            #[track_caller]
-            pub fn remove_swap(&mut self, row: usize) -> $Row {
-                $Row::__from_columns(self.raw.remove_swap(row))
-            }
-
-            #[track_caller]
-            pub fn insert_shift<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                row: usize,
-                new: $Row,
-            ) {
-                self.raw.insert_shift(arena, row, new.__into_columns());
-            }
-
-            #[track_caller]
-            pub fn remove_shift(&mut self, row: usize) -> $Row {
-                $Row::__from_columns(self.raw.remove_shift(row))
-            }
-
-            pub fn truncate(&mut self, len: usize) {
-                self.raw.truncate(len);
-            }
-
-            pub fn clear(&mut self) {
-                self.raw.clear();
-            }
-
-            pub fn drop_elements(&mut self) {
-                self.raw.drop_elements();
-            }
-
-            pub fn retain<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                mut keep: impl FnMut($Ref<'_>) -> bool,
-            ) {
-                self.raw.retain(arena, |rows, row| {
-                    rows.get(row).is_some_and(|columns| keep($Ref::__from_columns(columns)))
-                });
-            }
-
-            pub fn sort_by_key<K: Ord, A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                mut key: impl FnMut($Ref<'_>) -> K,
-            ) {
-                self.raw.sort_by_key(arena, |rows, row| {
-                    rows.get(row).map(|columns| key($Ref::__from_columns(columns)))
-                });
-            }
-
-            pub fn iter(
-                &self,
-            ) -> impl ::core::iter::DoubleEndedIterator<Item = $Ref<'_>> + ::core::iter::ExactSizeIterator {
-                self.raw.iter().map($Ref::__from_columns)
-            }
-
-            #[inline]
-            pub fn columns(&self) -> ($(&[$ty],)+) {
-                self.raw.columns()
-            }
-
-            #[inline]
-            pub fn columns_mut(&mut self) -> ($(&mut [$ty],)+) {
-                self.raw.columns_mut()
-            }
-
-            #[inline]
-            pub fn as_soa(&self) -> &$crate::FrameSoa<'a, ($($ty,)+)> {
-                &self.raw
-            }
-
-            #[inline]
-            pub fn as_soa_mut(&mut self) -> &mut $crate::FrameSoa<'a, ($($ty,)+)> {
-                &mut self.raw
-            }
-
-            #[track_caller]
-            pub fn from_elem_in<A: $crate::soa::Allocator>(
-                arena: &$crate::BrandedBump<'a, A>,
-                row: $Row,
-                len: usize,
-            ) -> $Vec<'a>
-            where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
-            {
-                $Vec {
-                    raw: <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::from_elem_in(
-                        arena,
-                        row.__into_columns(),
-                        len,
-                    ),
-                }
-            }
-
-            pub fn try_from_elem_in<A: $crate::soa::Allocator>(
-                arena: &$crate::BrandedBump<'a, A>,
-                row: $Row,
-                len: usize,
-            ) -> ::core::result::Result<$Vec<'a>, $crate::AllocFailure>
-            where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
-            {
-                ::core::result::Result::Ok($Vec {
-                    raw: <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_from_elem_in(
-                        arena,
-                        row.__into_columns(),
-                        len,
-                    )?,
-                })
-            }
-
-            #[track_caller]
-            pub fn resize<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                new_len: usize,
-                row: $Row,
-            )
-            where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
-            {
-                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::resize(
-                    &mut self.raw,
-                    arena,
-                    new_len,
-                    row.__into_columns(),
-                );
-            }
-
-            pub fn try_resize<A: $crate::soa::Allocator>(
-                &mut self,
-                arena: &$crate::BrandedBump<'a, A>,
-                new_len: usize,
-                row: $Row,
-            ) -> ::core::result::Result<(), $crate::AllocFailure>
-            where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
-            {
-                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_resize(
-                    &mut self.raw,
-                    arena,
-                    new_len,
-                    row.__into_columns(),
-                )
-            }
-
-            $(
-                #[doc = concat!("Every row's `", stringify!($field), "`, as one slice.")]
-                #[inline]
-                pub fn $cols(&self) -> &[$ty] {
-                    self.raw.column::<{ $crate::soa::index_of($Row::__SOA_FIELDS, stringify!($field)) }>()
-                }
-
-                #[inline]
-                pub fn $cols_mut(&mut self) -> &mut [$ty] {
-                    self.raw.column_mut::<{ $crate::soa::index_of($Row::__SOA_FIELDS, stringify!($field)) }>()
-                }
-            )+
-        }
-
-        impl Default for $Vec<'_> {
-            #[inline]
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl<'a> core::fmt::Debug for $Vec<'a>
-        where
-            $crate::FrameSoa<'a, ($($ty,)+)>: core::fmt::Debug,
-        {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                core::fmt::Debug::fmt(&self.raw, f)
-            }
-        }
-
-        impl<'__soa, '__arena, '__id> $crate::indexed_soa::BindCol<'__id> for &'__soa $Vec<'__arena> {
-            type Output = $crate::indexed_soa::BrandedSoa<'__soa, '__id, ($($ty,)+)>;
-
-            #[inline(always)]
-            fn col_len(&self) -> usize {
-                self.raw.len()
-            }
-
-            #[inline(always)]
-            fn bind_to(
-                self,
-                len: $crate::indexed_soa::BrandedLen<'__id>,
-            ) -> ::core::result::Result<Self::Output, $crate::indexed_soa::LenMismatch> {
-                len.bind_soa(&self.raw)
-            }
-        }
-
-        impl<'__soa, '__arena, '__id> $crate::indexed_soa::BindCol<'__id> for &'__soa mut $Vec<'__arena> {
-            type Output = $crate::indexed_soa::BrandedSoaMut<'__soa, '__id, ($($ty,)+)>;
-
-            #[inline(always)]
-            fn col_len(&self) -> usize {
-                self.raw.len()
-            }
-
-            #[inline(always)]
-            fn bind_to(
-                self,
-                len: $crate::indexed_soa::BrandedLen<'__id>,
-            ) -> ::core::result::Result<Self::Output, $crate::indexed_soa::LenMismatch> {
-                len.bind_soa_mut(&mut self.raw)
-            }
-        }
-    };
-    (
         $(#[$meta:meta])*
         $vis:vis struct $Row:ident < $lt:lifetime > , $Vec:ident < $lt_vec:lifetime > , $Ref:ident < $lt_ref:lifetime > {
             $(
@@ -2655,8 +2642,262 @@ macro_rules! soa {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{Inline, testing::Counting};
+    use core::{
+        mem::{align_of, size_of},
+        ptr::NonNull,
+    };
+
+    use super::{
+        Field, FieldKind, Soa, SoaSlab, bit_words_for, checked_row_size, checked_slab_bytes,
+        col_bit_prefix, col_offset, col_prefix, dangling_slab, growth_capacity_fields,
+        growth_capacity_for, most_size, row_align, row_size, slab_bytes, slab_layout,
+    };
+    use crate::{
+        AllocFailure, Inline,
+        testing::{Counting, FailAt, TestHeap},
+    };
+
+    #[test]
+    fn bit_packed_layout_rejects_invalid_fields_and_caps_growth_at_last_valid_row() {
+        const BIT: Field = Field::bit_packed1();
+        const MIXED: &[Field] = &[BIT, Field::of::<u8>()];
+        for bad in [
+            Field::new(0, 0),
+            Field::new(6, 3),
+            Field::new(3, 2),
+            Field { size: 0, align: align_of::<u64>(), kind: FieldKind::BitPacked1 },
+            Field { size: 1, align: 1, kind: FieldKind::BitPacked1 },
+            Field { align: 1, ..BIT },
+        ] {
+            assert_eq!(checked_slab_bytes(&[bad], 0), None);
+            assert_eq!(col_offset(&[bad], 1, 0), None);
+            assert_eq!(growth_capacity_fields(&[bad], 0, 1), None);
+            let fields = [bad];
+            let mut slab = SoaSlab::new(&fields);
+            assert_eq!(slab.capacity(), 0);
+            for exact in [false, true] {
+                // SAFETY: the slab is empty and retains its original fields and allocator.
+                assert!(matches!(
+                    unsafe { slab.try_grow_in(&TestHeap, &fields, 1, exact) },
+                    Err(AllocFailure::CapacityOverflow { .. })
+                ));
+                assert_eq!(slab.capacity(), 0);
+            }
+        }
+        assert_eq!(bit_words_for(usize::MAX), usize::MAX / 64 + 1);
+        assert_eq!(checked_row_size(MIXED), None);
+        assert_eq!(checked_slab_bytes(MIXED, usize::MAX), None);
+        assert_eq!(slab_bytes(MIXED, 0), Some(0));
+        assert_eq!(slab_bytes(&[Field::of::<()>()], usize::MAX), Some(0));
+        assert_eq!(growth_capacity_fields(MIXED, 0, 1), Some(4));
+        let Some(limit) = growth_capacity_fields(MIXED, crate::error::MOST_COUNT, 1) else {
+            panic!("valid mixed layout rejected");
+        };
+        assert!(slab_bytes(MIXED, limit).is_some());
+        assert_eq!(slab_bytes(MIXED, limit + 1), None);
+        assert_eq!(growth_capacity_fields(MIXED, limit, limit + 1), Some(limit + 1));
+    }
+
+    #[test]
+    fn bit_packed_slab_layout_growth_shift_and_shrink() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<SoaSlab>(), 2 * size_of::<usize>());
+            assert_eq!(size_of::<Option<SoaSlab>>(), size_of::<SoaSlab>());
+        }
+        const BIT: Field = Field::bit_packed1();
+        const FLAGS: &[Field] = &[BIT, BIT];
+        const MIXED: &[Field] = &[
+            Field::of::<u64>(), BIT, Field::of::<[u64; 0]>(), Field::of::<u8>(),
+        ];
+        assert_eq!(col_prefix(MIXED, 3), 8);
+        assert_eq!(col_bit_prefix(MIXED, 3), 1);
+        for (cap, bit_start, byte_start, bytes) in [
+            (1, 8, 16, 17), (65, 520, 536, 601), (130, 1040, 1064, 1194),
+        ] {
+            assert_eq!(col_offset(MIXED, cap, 0), Some(0));
+            assert_eq!(col_offset(MIXED, cap, 1), Some(bit_start));
+            assert_eq!(col_offset(MIXED, cap, 2), Some(byte_start));
+            assert_eq!(col_offset(MIXED, cap, 3), Some(byte_start));
+            assert_eq!(slab_bytes(MIXED, cap), Some(bytes));
+        }
+
+        let counting = Counting::new(TestHeap);
+        let alloc = FailAt::never(&counting);
+        let mut flags = SoaSlab::new(FLAGS);
+        assert_eq!(flags.capacity(), 0);
+        assert_eq!(growth_capacity_fields(FLAGS, 0, 1), Some(64));
+        // SAFETY: each allocation initializes all packed words. Both columns are
+        // Copy and we keep the original schema and allocator until teardown.
+        unsafe {
+            assert_eq!(flags.try_grow_in(&alloc, FLAGS, 1, true), Ok(()));
+            assert_eq!(flags.capacity(), 1);
+            assert_eq!(counting.live_bytes(), 16);
+            flags.set_len(1);
+            assert_eq!(flags.col_bit_words(FLAGS, 0), &[0]);
+            assert_eq!(flags.col_bit_words(FLAGS, 1), &[0]);
+            flags.col_bit_words_mut(FLAGS, 0).fill(1);
+            assert_eq!(flags.try_grow_in(&alloc, FLAGS, 64, false), Ok(()));
+            flags.set_len(65);
+            assert_eq!(flags.col_bit_words(FLAGS, 0), &[1, 0]);
+            assert_eq!(flags.col_bit_words(FLAGS, 1), &[0, 0]);
+            flags.col_bit_words_mut(FLAGS, 1).copy_from_slice(&[1u64 << 63, 1]);
+            assert_eq!(flags.try_grow_in(&alloc, FLAGS, 1, false), Ok(()));
+            assert_eq!(flags.capacity(), 130);
+            assert_eq!(flags.col_bit_words(FLAGS, 1), &[1u64 << 63, 1]);
+            flags.set_len(64);
+            assert_eq!(flags.try_shrink_to_in(&alloc, FLAGS, 0), Ok(()));
+            assert_eq!(flags.capacity(), 64);
+            assert_eq!(flags.col_bit_words(FLAGS, 1), &[1u64 << 63]);
+            flags.set_len(0);
+            assert_eq!(flags.try_shrink_to_in(&alloc, FLAGS, 0), Ok(()));
+            assert_eq!(flags.capacity(), 0);
+            flags.free_slab_in(&alloc, FLAGS);
+        }
+        counting.assert_empty();
+
+        let mut slab = SoaSlab::new(MIXED);
+        let clean = [(1u64 << 63) | 1, (1u64 << 62) | 1, 2];
+        let [first, second, _] = clean;
+        let dirty = [first, second, u64::MAX - 1];
+        // SAFETY: both dense columns are initialized before publishing the prefix.
+        // All fields are Copy, shifts fit in capacity, and the vacated first
+        // row is initialized before reading the expanded prefix.
+        unsafe {
+            assert_eq!(slab.try_grow_in(&alloc, MIXED, 130, true), Ok(()));
+            for i in 0u8..130 {
+                slab.col_ptr(MIXED, 0).cast::<u64>().add(usize::from(i)).write(u64::from(i));
+                slab.col_ptr(MIXED, 3).add(usize::from(i)).write(130 - i);
+            }
+            slab.set_len(130);
+            slab.col_bit_words_mut(MIXED, 1).copy_from_slice(&dirty);
+            let old = slab.base();
+            alloc.fail_at(alloc.seen());
+            assert!(matches!(
+                slab.try_grow_in(&alloc, MIXED, 1, false),
+                Err(AllocFailure::Refused { .. })
+            ));
+            assert_eq!((slab.base(), slab.len(), slab.capacity()), (old, 130, 130));
+            assert_eq!(slab.col_bit_words(MIXED, 1), &dirty);
+            assert_eq!(slab.try_grow_in(&alloc, MIXED, 1, false), Ok(()));
+            assert_eq!((slab.len(), slab.capacity()), (130, 260));
+            assert_eq!(slab.col_bit_words(MIXED, 1), &clean);
+            let words = slab.col_ptr(MIXED, 1).cast::<u64>();
+            assert_eq!((words.add(3).read(), words.add(4).read()), (0, 0));
+            slab.shift_all(MIXED, 0, 1, 130);
+            slab.col_ptr(MIXED, 0).cast::<u64>().write(0);
+            slab.col_ptr(MIXED, 3).write(0);
+            words.write(words.read() & !1);
+            slab.set_len(131);
+            assert_eq!(slab.col_bit_words(MIXED, 1), &[2, (1u64 << 63) | 3, 4]);
+            slab.shift_all(MIXED, 1, 0, 130);
+            slab.set_len(130);
+            assert_eq!(slab.try_shrink_to_in(&alloc, MIXED, 0), Ok(()));
+            assert_eq!(slab.capacity(), 130);
+            assert_eq!(slab.col_bit_words(MIXED, 1), &clean);
+            assert!(slab.col_slice::<u64>(MIXED, 0).iter().copied().eq(0u64..130));
+            assert!(slab.col_slice::<u8>(MIXED, 3).iter().copied().eq((1u8..=130).rev()));
+            assert_eq!(counting.live_bytes(), 1194);
+            slab.set_len(0);
+            slab.free_slab_in(&alloc, MIXED);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn reflected_slab_packs_and_moves_more_than_twelve_columns() {
+        const BYTE: Field = Field::new(1, 1);
+        const FIELDS: &[Field] = &[
+            BYTE, Field::of::<u64>(), Field::of::<[u64; 0]>(), Field::of::<u16>(),
+            BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, Field::of::<u64>(),
+        ];
+        const EMPTY: SoaSlab = SoaSlab::new(FIELDS);
+        assert_eq!(size_of::<SoaSlab>(), size_of::<NonNull<u8>>() + 8);
+        assert_eq!(row_size(FIELDS), 27);
+        assert_eq!(row_align(FIELDS), align_of::<u64>());
+        assert_eq!(most_size(FIELDS), 8);
+        assert_eq!(col_prefix(FIELDS, 12), 8);
+        assert_eq!(col_prefix(FIELDS, 0), 18);
+        assert_eq!(col_offset(FIELDS, 3, 11), Some(78));
+        assert_eq!(col_offset(FIELDS, 3, 13), None);
+        assert_eq!(slab_layout(FIELDS, 3).map(|layout| layout.size()), Some(81));
+        assert_eq!(slab_layout(FIELDS, 0), None);
+        assert_eq!(slab_layout(FIELDS, usize::MAX), None);
+        assert_eq!(slab_layout(&[Field::new(usize::MAX, 1), BYTE], 1), None);
+
+        let counting = Counting::new(crate::testing::TestHeap);
+        let alloc = crate::testing::FailAt::never(&counting);
+        let mut slab = EMPTY;
+        assert!(slab.is_empty());
+        assert!(slab.needs_to_grow(3));
+        // SAFETY: the schema and allocator stay fixed. All fields accept zero bits
+        // and are Copy. Initialize the entire slab before publishing three rows.
+        unsafe {
+            assert_eq!(slab.try_grow_in(&alloc, FIELDS, 3, true), Ok(()));
+            assert_eq!(slab.capacity(), 3);
+            slab.base().as_ptr().write_bytes(0, row_size(FIELDS) * slab.capacity());
+            slab.set_len(3);
+            slab.col_slice_mut::<u8>(FIELDS, 0).copy_from_slice(&[1, 2, 3]);
+            slab.col_slice_mut::<u64>(FIELDS, 12).copy_from_slice(&[10, 20, 30]);
+            let old = slab.base();
+            alloc.fail_at(alloc.seen());
+            assert!(matches!(
+                slab.try_grow_in(&alloc, FIELDS, 1, false),
+                Err(AllocFailure::Refused { .. })
+            ));
+            assert_eq!(slab.base(), old);
+            assert_eq!(slab.capacity(), 3);
+            assert_eq!(slab.try_grow_in(&alloc, FIELDS, 1, false), Ok(()));
+            assert_eq!(slab.capacity(), growth_capacity_for(27, 3, 4));
+            slab.shift_all(FIELDS, 1, 0, 2);
+            slab.set_len(2);
+            alloc.fail_at(alloc.seen());
+            assert!(matches!(
+                slab.try_shrink_to_in(&alloc, FIELDS, 0),
+                Err(AllocFailure::Refused { .. })
+            ));
+            assert_eq!(slab.len(), 2);
+            assert_eq!(slab.try_shrink_to_in(&alloc, FIELDS, 0), Ok(()));
+            assert_eq!(slab.capacity(), 2);
+            assert_eq!(slab.col_slice::<u8>(FIELDS, 0), &[2, 3]);
+            assert_eq!(slab.col_slice::<u64>(FIELDS, 1), &[0, 0]);
+            assert_eq!(slab.col_slice::<u64>(FIELDS, 12), &[20, 30]);
+            assert_eq!(slab.col_slice::<[u64; 0]>(FIELDS, 2).len(), 2);
+            assert_eq!(counting.live(), 1);
+            slab.set_len(0);
+            slab.free_slab_in(&alloc, FIELDS);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn aligned_zst_slab_never_allocates() {
+        const FIELDS: &[Field] = &[Field::of::<[u64; 0]>()];
+        let counting = Counting::new(crate::testing::TestHeap);
+        let erased = crate::Erased::new(&counting);
+        let mut slab = SoaSlab::new(FIELDS);
+        assert_eq!(slab.base(), dangling_slab(FIELDS));
+        assert_eq!(slab.col_ptr(FIELDS, 0).cast::<u8>().align_offset(align_of::<[u64; 0]>()), 0);
+        assert_eq!(slab_layout(FIELDS, 4), None);
+        with alloc = erased.handle() {
+            // SAFETY: [u64; 0] is inhabited, needs no writes or drops, and every
+            // operation uses the same allocator and schema.
+            unsafe {
+                assert_eq!(slab.try_grow(FIELDS, 4, false), Ok(()));
+                slab.set_len(4);
+                assert_eq!(slab.col_slice::<[u64; 0]>(FIELDS, 0).len(), 4);
+                assert!(matches!(
+                    slab.try_grow(FIELDS, usize::MAX, true),
+                    Err(AllocFailure::CapacityOverflow { .. })
+                ));
+                slab.set_len(0);
+                assert_eq!(slab.try_shrink_to(FIELDS, 0), Ok(()));
+                slab.free_slab(FIELDS);
+            }
+        }
+        assert_eq!(counting.allocations(), 0);
+        counting.assert_empty();
+    }
 
     soa! {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2673,6 +2914,23 @@ mod tests {
             name: &'a str => names / names_mut,
             weight: u32 => weights / weights_mut,
         }
+    }
+
+    #[test]
+    fn growth_keeps_moved_rows_when_freeing_the_old_block_panics() {
+        let alloc = Counting::new(crate::testing::TestHeap);
+        let mut rows = Soa::new_in(&alloc);
+        rows.push((11u64, 3u8));
+        rows.push((22, 4));
+        let old_cap = rows.capacity();
+        crate::plant::expect_unwind_after_free(|| rows.try_reserve(old_cap));
+        assert!(rows.capacity() > old_cap);
+        assert_eq!(rows.column::<0>(), &[11, 22]);
+        assert_eq!(rows.column::<1>(), &[3, 4]);
+        rows.push((33, 5));
+        assert_eq!(rows.pop(), Some((33, 5)));
+        drop(rows);
+        alloc.assert_empty();
     }
 
     #[test]
@@ -2757,6 +3015,32 @@ mod tests {
     }
 
     #[test]
+    fn aligned_zst_columns_stay_aligned_across_growth() {
+        #[repr(align(256))]
+        struct Marker;
+
+        let mut owned: Soa<(u8, Marker, u64), _> = Soa::new_in(crate::testing::heap().alloc());
+        crate::testing::with_arena(|arena| {
+            let mut rows = crate::cap::Soa::<(u8, Marker, u64)>::new();
+            for len in 0..=9 {
+                for (bytes, markers, words) in [owned.columns_mut(), rows.columns_mut()] {
+                    assert_eq!(markers.as_ptr().cast::<u8>().align_offset(align_of::<Marker>()), 0);
+                    assert_eq!(markers.len(), len);
+                    if len > 0 {
+                        bytes[len - 1] += 1;
+                        words[len - 1] += 2;
+                        assert_eq!(bytes[0], 4);
+                        assert_eq!(words[0], 7);
+                    }
+                }
+                owned.push((3, Marker, 5));
+                with alloc = arena.alloc() { rows.push((3, Marker, 5)); }
+            }
+            crate::DropWith::drop_with(rows, arena);
+        });
+    }
+
+    #[test]
     fn soa_columns_and_columns_mut_simultaneous_disjoint_borrows() {
         let arena = Inline::<1024>::new();
         let mut soa: Soa<(u8, u64, (), u16), _> = Soa::from_elem_in((1, 10, (), 100), 5, &arena);
@@ -2823,67 +3107,192 @@ mod tests {
     }
 
     #[test]
-    fn soa_macro_binds_directly_in_with_soa_cols_with_bit_col() {
+    fn named_tables_bind_directly_with_bit_col() {
+        use crate::indexed_soa::{BindCol, LenMismatch, with_shared_len};
         let inline = Inline::<2048>::new();
         let erased = crate::Erased::new(&inline);
         let arena = crate::Arena::of_frame(&erased);
         let mut entries = Entries::from_elem_in(Entry { big: 10, tag: 2, unit: () }, 5, &inline);
-        let mut active = crate::FrameBitCol::from_elem_in(&arena, false, 5);
+        let mut active = with alloc = arena.alloc() { crate::cap::BitCol::from_elem(false, 5) };
 
-        let updated = with_soa_cols!(
-            |len|
-            mut es = &mut entries,
-            mut act = &mut active
-            => {
-                let (mut bigs, mut tags, _units) = es.columns_mut();
-                for i in len.iter() {
-                    let is_odd = (i.raw() & 1) == 1;
-                    act.set(i, is_odd);
-                    if act.get(i) {
-                        bigs[i] += u64::from(i.raw());
-                        tags[i] = u8::try_from(i.raw()).unwrap_or(0);
-                    }
+        let updated: Result<usize, LenMismatch> = with_shared_len(entries.len(), |len| {
+            let mut es = (&mut entries).bind_to(len)?;
+            let mut act = (&mut active).bind_to(len)?;
+            let (mut bigs, mut tags, _units) = es.columns_mut();
+            for (tag, i) in (0u8..).zip(len.iter()) {
+                act.set(i, (i.raw() & 1) == 1);
+                if act.get(i) {
+                    bigs[i] += u64::from(i.raw());
+                    tags[i] = tag;
                 }
-                len.len()
             }
-        );
+            Ok(len.len())
+        });
         assert_eq!(updated, Ok(5));
         assert_eq!(entries.bigs(), &[10, 11, 10, 13, 10]);
         assert_eq!(entries.tags(), &[2, 1, 2, 3, 2]);
 
-        let active_sum = with_soa_cols!(
-            |len|
-            es = &entries,
-            act = &active
-            => {
-                let (bigs, tags, _units) = es.columns();
-                let mut sum = 0u64;
-                for i in act.iter_ones() {
-                    sum += bigs[i] + u64::from(tags[i]);
-                }
-                let _ = len;
-                sum
+        let active_sum: Result<u64, LenMismatch> = with_shared_len(entries.len(), |len| {
+            let es = (&entries).bind_to(len)?;
+            let act = (&active).bind_to(len)?;
+            let (bigs, tags, _units) = es.columns();
+            let mut sum = 0u64;
+            for i in act.iter_ones() {
+                sum += bigs[i] + u64::from(tags[i]);
             }
-        );
+            Ok(sum)
+        });
         // Active rows: 1 (11 + 1 = 12) and 3 (13 + 3 = 16) => 28.
         assert_eq!(active_sum, Ok(28));
+        crate::DropWith::drop_with(active, arena);
 
-        // Lifetime-parameterized `soa!` also binds directly in `with_soa_cols!`.
+        // Lifetime-parameterized tables implement BindCol too.
         let mut named = Nameds::from_elem_in(Named { name: "x", weight: 5 }, 3, &inline);
-        let total_w = with_soa_cols!(
-            |len|
-            mut ns = &mut named
-            => {
-                let (_names, mut weights) = ns.columns_mut();
-                let mut acc = 0u32;
-                for i in len.iter() {
-                    weights[i] += i.raw();
-                    acc += weights[i];
-                }
-                acc
+        let total_w: Result<u32, LenMismatch> = with_shared_len(named.len(), |len| {
+            let mut ns = (&mut named).bind_to(len)?;
+            let (_names, mut weights) = ns.columns_mut();
+            let mut acc = 0u32;
+            for i in len.iter() {
+                weights[i] += i.raw();
+                acc += weights[i];
             }
-        );
+            Ok(acc)
+        });
         assert_eq!(total_w, Ok(5 + 6 + 7));
         assert_eq!(named.weights(), &[5, 6, 7]);
+    }
+
+    #[test]
+    fn empty_zst_and_aligned_zst_clone_sort_and_drop_soundness() {
+        #[repr(align(256))]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct AlignedZst;
+
+        let counting = Counting::new(crate::testing::heap().alloc());
+        {
+            // Empty non-ZST clone must not pass aliased dangling pointers or allocate.
+            let empty: Soa<(u64, u8), _> = Soa::new_in(&counting);
+            let empty_copy = empty.clone();
+            assert!(empty_copy.is_empty());
+            assert_eq!(counting.allocations(), 0);
+
+            // All-ZST clone preserves length with zero allocations.
+            let mut all_zst: Soa<(AlignedZst, ()), _> = Soa::new_in(&counting);
+            all_zst.push((AlignedZst, ()));
+            all_zst.push((AlignedZst, ()));
+            let zst_copy = all_zst.clone();
+            assert_eq!(zst_copy.len(), 2);
+            assert_eq!(
+                zst_copy.column::<0>().as_ptr().cast::<u8>().align_offset(align_of::<AlignedZst>()),
+                0
+            );
+            assert_eq!(counting.allocations(), 0);
+
+            // Mixed over-aligned ZST + non-ZST grow, clone, sort_by_key, and retain.
+            let mut mixed: Soa<(u8, AlignedZst, u64), _> = Soa::new_in(&counting);
+            mixed.push((3, AlignedZst, 30));
+            mixed.push((1, AlignedZst, 10));
+            mixed.push((2, AlignedZst, 20));
+            let mut cloned = mixed.clone();
+            cloned.sort_by_key(|table, row| table.column::<0>()[row]);
+            assert_eq!(cloned.column::<0>(), &[1, 2, 3]);
+            assert_eq!(cloned.column::<2>(), &[10, 20, 30]);
+            assert_eq!(
+                cloned.column::<1>().as_ptr().cast::<u8>().align_offset(align_of::<AlignedZst>()),
+                0
+            );
+            cloned.retain(|table, row| table.column::<0>()[row] != 2);
+            assert_eq!(cloned.column::<0>(), &[1, 3]);
+            assert_eq!(cloned.column::<2>(), &[10, 30]);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn multi_column_drop_and_retain_panic_unwind_cleanly() {
+        use core::cell::Cell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct CountDrop<'a> {
+            drops: &'a Cell<usize>,
+            panic: bool,
+        }
+
+        impl Drop for CountDrop<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+                if self.panic {
+                    panic!("injected column drop panic");
+                }
+            }
+        }
+
+        let counting = Counting::new(crate::testing::heap().alloc());
+        let col0_drops = Cell::new(0usize);
+        let col1_drops = Cell::new(0usize);
+
+        // Panic in one column's Drop during Soa::drop still drops sibling columns and frees slab.
+        {
+            let mut soa = Soa::new_in(&counting);
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: true },
+            ));
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            assert!(catch_unwind(AssertUnwindSafe(move || drop(soa))).is_err());
+        }
+        assert_eq!(col0_drops.get(), 3);
+        assert_eq!(col1_drops.get(), 3);
+        counting.assert_empty();
+
+        // Panic during retain compacts unseen rows and drops every row exactly once.
+        col0_drops.set(0);
+        col1_drops.set(0);
+        {
+            let mut soa = Soa::new_in(&counting);
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: true },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            assert!(catch_unwind(AssertUnwindSafe(|| {
+                soa.retain(|_, row| row != 1);
+            }))
+            .is_err());
+            assert_eq!(soa.len(), 2);
+            assert_eq!(col0_drops.get(), 1);
+            assert_eq!(col1_drops.get(), 1);
+            drop(soa);
+        }
+        assert_eq!(col0_drops.get(), 3);
+        assert_eq!(col1_drops.get(), 3);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn may_dangle_allows_non_drop_ref_rows_to_drop_after_referent() {
+        let counting = Counting::new(crate::testing::heap().alloc());
+        {
+            let mut soa: Soa<(&u32, u8), _> = Soa::new_in(&counting);
+            let value = 42u32;
+            soa.push((&value, 7));
+            assert_eq!(soa.column::<0>()[0], &42);
+            // `value` drops before `soa`; `#[may_dangle]` permits `Soa::drop` since `&u32` has no drop glue.
+        }
+        counting.assert_empty();
     }
 }

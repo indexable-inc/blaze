@@ -31,7 +31,7 @@
 //!   made inside the closure with `io.cx` that comes back to the same cell, or two threads that
 //!   were handed one simulated world) is refused, the task panics naming the worker and the
 //!   rule (rule 20: one job fails), never two `&mut` of one cell.
-//! - [`Worker::slot`] checks the key is this `Workers`' (a pointer compare) and then indexes:
+//! - [`Worker::slot`] checks the key is this `Workers`' (a registration ID compare) and then indexes:
 //!   the column by the key, the cell by the worker. A key is made only by registration with its
 //!   `T`, so a cell is never read as another type.
 //! - What the closure returns cannot borrow the cell (`R` is chosen outside it).
@@ -163,6 +163,7 @@ use blaze_own::{
 use blaze_rng::SplitMix64;
 
 use crate::{
+    int::idx,
     task::threads::LINE,
     trace::{Record, RecordKind},
 };
@@ -195,6 +196,7 @@ pub const MAKER_MOST: usize = 64;
 
 /// How many trace rows a worker keeps before the oldest is overwritten (and counted).
 pub const TRACE_ROWS: usize = 32;
+const _: () = assert!(TRACE_ROWS.is_power_of_two());
 
 /// Which worker: a pool worker's index, then the simulated workers', then the callers'. Only
 /// a `Workers` makes one; it is meaningful only with the `Workers` it came from.
@@ -384,8 +386,9 @@ impl Plants for WorkersPlant {}
 /// [`WorkersOpts::slot`].
 pub struct Slot<T> {
     index: u32,
-    core: NonNull<Core>,
-    ty: PhantomData<fn() -> T>,
+    registration: u64,
+    // A key permits both reading and writing T, so it must be invariant in T.
+    ty: PhantomData<fn(T) -> T>,
 }
 
 impl<T> Clone for Slot<T> {
@@ -401,12 +404,6 @@ impl<T> core::fmt::Debug for Slot<T> {
         f.debug_struct("Slot").field("index", &self.index).finish()
     }
 }
-
-// SAFETY: a key is an index and the address of the `Workers` it names, compared and never
-// dereferenced by itself; a cell is reached through it only inside `on_worker`, which holds it.
-unsafe impl<T> Send for Slot<T> {}
-// SAFETY: as for `Send`.
-unsafe impl<T> Sync for Slot<T> {}
 
 /// What a slot is made with: its name (in errors), the allocator its cells' values keep their
 /// bulk in, and how each worker's value is made.
@@ -499,6 +496,7 @@ const OWN_STRIDE: usize = round_up(size_of::<OwnCell>(), LINE);
 #[repr(C)]
 struct Core {
     refs: AtomicUsize,
+    registration: u64,
     /// The reservation this header is in: moved out and dropped last.
     region: ManuallyDrop<Region>,
     setup: WorkersSetup,
@@ -512,14 +510,14 @@ struct Core {
     callers: [AtomicU64; CALLER_WORDS],
     /// Each worker's telemetry cell is made at this level in this allocator; `None`: no cells.
     telemetry: Option<(crate::telemetry::Level, SharedAlloc<'static>)>,
-    columns: [MaybeUninit<Column>; MOST_SLOTS as usize],
+    columns: [MaybeUninit<Column>; idx(MOST_SLOTS)],
 }
 
 /// Where the own cells start.
 const HEADER: usize = round_up(size_of::<Core>(), LINE);
 
 const fn round_up(bytes: usize, to: usize) -> usize {
-    bytes.div_ceil(to) * to
+    crate::chunks_for(bytes, to) * to
 }
 
 const _: () = assert!(align_of::<Core>() <= LINE && align_of::<OwnCell>() <= LINE);
@@ -535,13 +533,13 @@ impl Core {
         assert!(id.0 < self.cells, "bstd::workers: worker {} is past the {} cells", id.0, self.cells);
         // SAFETY: inside the reservation (the bound above, `reserved_bytes`); a sparse region
         // reads zero until written, a valid unmade cell (`UNMADE`, `made` 0).
-        unsafe { &*self.base().as_ptr().add(HEADER + id.0 as usize * OWN_STRIDE).cast::<OwnCell>() }
+        unsafe { &*self.base().as_ptr().add(HEADER + idx(id.0) * OWN_STRIDE).cast::<OwnCell>() }
     }
 
     fn column(&self, index: u32) -> &Column {
         debug_assert!(index < self.slots);
         // SAFETY: the first `slots` columns are written at registration and never again.
-        unsafe { self.columns[index as usize].assume_init_ref() }
+        unsafe { self.columns[idx(index)].assume_init_ref() }
     }
 
     /// The cell of slot `index` for worker `id`.
@@ -549,7 +547,7 @@ impl Core {
         let column = self.column(index);
         // SAFETY: inside the reservation: the column's start and `cells` strides of at most
         // `CELL_MOST` were reserved for it.
-        unsafe { self.base().as_ptr().add(column.at + id.0 as usize * column.stride) }
+        unsafe { self.base().as_ptr().add(column.at + idx(id.0) * column.stride) }
     }
 
     /// The first caller cell.
@@ -632,7 +630,7 @@ impl Core {
 /// registry): slots are added one by one by the crates that own them.
 pub struct WorkersOpts {
     /// The reservation being filled, made at [`WorkersOpts::new`] so a key can name it.
-    core: Option<NonNull<Core>>,
+    core: NonNull<Core>,
     /// The first registration refused: [`Workers::new`] returns it.
     refused: Option<WorkersError>,
 }
@@ -659,10 +657,21 @@ impl WorkersOpts {
             what: "a Workers' cells",
             wanted: usize::MAX,
         }))?;
+        // A Copy key can outlive the mapping, whose address the OS can reuse for
+        // a different slot type. Only uniqueness matters, no data is published here.
+        static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(0);
+        let registration = NEXT_REGISTRATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| WorkersError::Reserve(MemError::TooLarge {
+                tag: Tag::Plane,
+                what: "worker registration IDs",
+                wanted: usize::MAX,
+            }))?;
         let region = Region::reserve_sparse(bytes, Tag::Plane).map_err(WorkersError::Reserve)?;
         let base = region.base().cast::<Core>();
         let core = Core {
             refs: AtomicUsize::new(1),
+            registration,
             region: ManuallyDrop::new(region),
             setup,
             cells,
@@ -670,12 +679,12 @@ impl WorkersOpts {
             leased: AtomicU32::new(0),
             callers: [const { AtomicU64::new(0) }; CALLER_WORDS],
             telemetry: None,
-            columns: [const { MaybeUninit::uninit() }; MOST_SLOTS as usize],
+            columns: [const { MaybeUninit::uninit() }; idx(MOST_SLOTS)],
         };
         // SAFETY: the base of a fresh reservation, readable and writable (sparse), aligned to
         // a page, at least `HEADER` long.
         unsafe { base.write(core) };
-        Ok(WorkersOpts { core: Some(base), refused: None })
+        Ok(WorkersOpts { core: base, refused: None })
     }
 
     /// Registers a slot: each worker's cell of it is `slot.make(worker, alloc)`, made at the
@@ -694,7 +703,7 @@ impl WorkersOpts {
     /// runtime registers it, before the pool starts, at the level the program chose from its
     /// arguments (the entry's `level`); a `Workers` registered without it has no cells.
     pub fn telemetry(&mut self, level: crate::telemetry::Level, alloc: SharedAlloc<'static>) {
-        let core = self.core.expect("a registration not yet sealed has its reservation");
+        let core = self.core;
         // SAFETY: the registration owns the header until it is sealed; nothing else reads it.
         unsafe { (*core.as_ptr()).telemetry = Some((level, alloc)) };
     }
@@ -705,7 +714,7 @@ impl WorkersOpts {
         T: Send + 'static,
         F: Fn(WorkerId, Alloc<'_>) -> T + Copy + Send + Sync + 'static,
     {
-        let core = self.core.expect("a registration not yet sealed has its reservation");
+        let core = self.core;
         // SAFETY: the registration owns the header until it is sealed; nothing else reads it.
         let this = unsafe { &mut *core.as_ptr() };
         let index = this.slots;
@@ -725,14 +734,15 @@ impl WorkersOpts {
                 self.refused = Some(refused);
             }
             // A key that is never used: `Workers::new` refuses the registration it came from.
-            return Slot { index: 0, core, ty: PhantomData };
+            return Slot { index: 0, registration: this.registration, ty: PhantomData };
         }
         let mut maker = Maker([MaybeUninit::uninit(); MAKER_MOST]);
         // SAFETY: `F` fits and is aligned (checked above); `Maker` is aligned to 16. `F` is
         // `Copy`: its bytes are the value, and it has no drop.
         unsafe { maker.0.as_mut_ptr().cast::<F>().write(slot.make) };
-        let at = HEADER + this.cells as usize * OWN_STRIDE + index as usize * this.cells as usize * CELL_MOST;
-        this.columns[index as usize].write(Column {
+        let cells = idx(this.cells);
+        let at = HEADER + cells * OWN_STRIDE + idx(index) * cells * CELL_MOST;
+        this.columns[idx(index)].write(Column {
             name: slot.name,
             alloc: slot.alloc,
             stride: round_up(size_of::<T>().max(1), LINE),
@@ -746,26 +756,24 @@ impl WorkersOpts {
             true => index - 1,
             false => index,
         };
-        Slot { index, core, ty: PhantomData }
+        Slot { index, registration: this.registration, ty: PhantomData }
     }
 }
 
 impl Drop for WorkersOpts {
     fn drop(&mut self) {
-        if let Some(core) = self.core.take() {
-            // SAFETY: never sealed, so no handle, key in use or lease names it (a key from it
-            // reaches nothing without a `Workers`).
-            unsafe { Core::destroy(core) };
-        }
+        // SAFETY: never sealed, so no handle, key in use or lease names it (a key from it
+        // reaches nothing without a `Workers`).
+        unsafe { Core::destroy(self.core) };
     }
 }
 
 /// The bytes a `Workers` of `cells` cells and `slots` slots reserves.
 fn reserved_bytes(cells: u32, slots: u32) -> Option<usize> {
-    let cells = cells as usize;
+    let cells = idx(cells);
     let own = cells.checked_mul(OWN_STRIDE)?;
-    let columns = (slots as usize).checked_mul(cells)?.checked_mul(CELL_MOST)?;
-    HEADER.checked_add(own)?.checked_add(columns)
+    let columns = idx(slots).checked_mul(cells)?.checked_mul(CELL_MOST)?;
+    HEADER.checked_add(own)?.checked_add(columns).filter(|&bytes| isize::try_from(bytes).is_ok())
 }
 
 /// Every worker's state: bstd's own fields and the registered slots, one column each. A handle:
@@ -788,8 +796,9 @@ impl Workers {
         if let Some(refused) = opts.refused.take() {
             return Err(refused);
         }
-        let core = opts.core.take().expect("a registration not yet sealed has its reservation");
-        Ok(Workers { core })
+        // Transfer the sole reservation to the first handle without running WorkersOpts::drop.
+        let opts = ManuallyDrop::new(opts);
+        Ok(Workers { core: opts.core })
     }
 
     /// A `Workers` of `setup` with no slots: bstd's own fields only.
@@ -948,7 +957,7 @@ impl Workers {
     /// and hands its cells out only inside `with(&self, ..)`, so its `&mut self` is this proof.
     pub(crate) unsafe fn each_made<T>(&self, key: Slot<T>, mut f: impl FnMut(&mut T)) {
         let core = self.core();
-        if key.core.as_ptr().cast_const() != core::ptr::from_ref(core) {
+        if key.registration != core.registration {
             other_workers(key.index);
         }
         for at in 0..core.cells {
@@ -1017,10 +1026,19 @@ fn refused(busy: Busy) -> ! {
     }
 }
 
+#[cold]
+#[blaze::nopanic(trusted = "abort_immediate traps on refcount overflow without invoking a panic handler or unwinding")]
+fn refcount_overflow() -> ! {
+    core::intrinsics::abort_immediate()
+}
+
 impl Workers {
     /// Another handle to the same cells: an O(1) reference-count increment.
     fn share(&self) -> Workers {
-        self.core().refs.fetch_add(1, Ordering::Relaxed);
+        // A leaked clone still counts. Never let the counter wrap and free a live mapping.
+        if self.core().refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).is_err() {
+            refcount_overflow();
+        }
         Workers { core: self.core }
     }
 }
@@ -1128,7 +1146,7 @@ impl Worker<'_> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn slot<T>(&mut self, key: Slot<T>) -> &mut T {
-        if key.core.as_ptr().cast_const() != core::ptr::from_ref(self.core) {
+        if key.registration != self.core.registration {
             other_workers(key.index);
         }
         // SAFETY: the key is this `Workers`' and was made by registering a `T` at its index
@@ -1192,10 +1210,9 @@ fn other_workers(index: u32) -> ! {
 /// counted in [`TraceSink::dropped`].
 pub struct TraceSink {
     rows: [Option<Record>; TRACE_ROWS],
-    /// Rows recorded, ever: the next is at `next % TRACE_ROWS`.
-    next: u64,
-    /// Rows taken out by [`TraceSink::take`].
-    taken: u64,
+    /// Wrapping cursors, at most TRACE_ROWS apart. TRACE_ROWS divides 2^N.
+    next: usize,
+    taken: usize,
     dropped: u64,
 }
 
@@ -1208,21 +1225,21 @@ impl TraceSink {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn record(&mut self, at: Duration, span: &'static str, kind: RecordKind) {
-        if self.next - self.taken == TRACE_ROWS as u64 {
-            self.dropped += 1;
-            self.taken += 1;
+        if self.next.wrapping_sub(self.taken) == TRACE_ROWS {
+            self.dropped = self.dropped.saturating_add(1);
+            self.taken = self.taken.wrapping_add(1);
         }
-        self.rows[(self.next % TRACE_ROWS as u64) as usize] = Some(Record { at, span, kind });
-        self.next += 1;
+        self.rows[self.next % TRACE_ROWS] = Some(Record { at, span, kind });
+        self.next = self.next.wrapping_add(1);
     }
 
     /// Hands each kept row to `into`, oldest first, and forgets them.
     pub fn take(&mut self, mut into: impl FnMut(Record)) {
-        while self.taken < self.next {
-            if let Some(row) = self.rows[(self.taken % TRACE_ROWS as u64) as usize].take() {
+        while self.taken != self.next {
+            if let Some(row) = self.rows[self.taken % TRACE_ROWS].take() {
                 into(row);
             }
-            self.taken += 1;
+            self.taken = self.taken.wrapping_add(1);
         }
     }
 

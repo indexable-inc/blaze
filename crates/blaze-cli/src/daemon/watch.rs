@@ -1,11 +1,16 @@
-//! Disposable filesystem hints. Only a verified scan can acknowledge lost coverage.
-//! Watch the directory before listing it so edits during registration remain queued.
+//! A flushed OS watch can vouch only for the interval starting at the
+//! persisted answer’s cursor. A new stream starts with a full sweep.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use super::server::identity;
+use crate::journal_driver::{HelperStart, Me, ReplayPolicy};
+use crate::journal_sweep::{ChangedSince, JournalPlant, Stored, Taken, Where, judge};
+use bstd::fs::{Cursor, Dir, Fs, Lost, ReadWrite};
+use bstd::mem::Frame;
 
 pub(super) const MAX_TRACKED_DIRTY_PATHS: usize = 4096;
 const MAX_ROOTS: usize = 16;
@@ -30,11 +35,11 @@ enum WatchState {
 #[derive(Debug)]
 pub(super) enum WatchEvent {
     PathModified(PathBuf),
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     PathCreated(PathBuf),
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     PathRemoved(PathBuf),
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     PathRenamed { from: PathBuf, to: PathBuf },
     QueueOverflow { root: Option<PathBuf> },
     WatcherError { root: Option<PathBuf>, detail: String },
@@ -66,7 +71,7 @@ impl WorkspaceWatch {
             return;
         }
         // Even a repeated write during a scan must invalidate its completion.
-        self.epoch += 1;
+        self.epoch = self.epoch.saturating_add(1);
         if self.state != WatchState::Exact || self.paths.contains(relative) {
             return;
         }
@@ -103,7 +108,7 @@ impl DirtyWatchSet {
 
     fn invalidate(&mut self, root: Option<&Path>, reason: &RescanReason) {
         for (name, watch) in &mut self.roots {
-            if root.is_none_or(|r| r == name.as_path()) {
+            if root.map_or(true, |r| r == name.as_path()) {
                 watch.invalidate(reason.clone());
             }
         }
@@ -125,11 +130,11 @@ impl DirtyWatchSet {
 
     pub(super) fn apply_event(&mut self, event: WatchEvent) {
         match event {
-            #[cfg(not(any(test, target_os = "linux")))]
+            #[cfg(not(test))]
             WatchEvent::PathModified(path) => self.changed(&path),
-            #[cfg(any(test, target_os = "linux"))]
+            #[cfg(test)]
             WatchEvent::PathModified(path) | WatchEvent::PathCreated(path) | WatchEvent::PathRemoved(path) => self.changed(&path),
-            #[cfg(any(test, target_os = "linux"))]
+            #[cfg(test)]
             WatchEvent::PathRenamed { from, to } => {
                 self.changed(&from);
                 self.changed(&to);
@@ -161,8 +166,8 @@ impl DirtyWatchSet {
 
     /// A saturated epoch can no longer distinguish concurrent edits. Keep it invalid forever.
     pub(super) fn mark_rescan_complete(&mut self, root: &Path, scanned_epoch: u64) {
-        if let Some(watch) = self.roots.get_mut(root)
-            && scanned_epoch != u64::MAX && scanned_epoch == watch.epoch
+        let Some(watch) = self.roots.get_mut(root) else { return };
+        if scanned_epoch != u64::MAX && scanned_epoch == watch.epoch
             && matches!(watch.state, WatchState::FullRescanNeeded { .. })
         {
             watch.state = WatchState::Exact;
@@ -181,17 +186,19 @@ impl DirtyWatchSet {
 }
 
 pub(super) struct OsWatcher {
+    os: &'static bstd::entry::Os,
     trees: BTreeMap<PathBuf, RegisteredTree>,
 }
 
 struct RegisteredTree {
     root_id: (u64, u64),
     native: Native,
+    consumed: Cursor,
 }
 
 impl OsWatcher {
-    pub(super) fn new() -> Self {
-        Self { trees: BTreeMap::new() }
+    pub(super) fn new(os: &'static bstd::entry::Os) -> Self {
+        Self { os, trees: BTreeMap::new() }
     }
 
     pub(super) fn register(&mut self, set: &mut DirtyWatchSet, root: &Path) -> io::Result<()> {
@@ -200,14 +207,17 @@ impl OsWatcher {
         if watch.state == WatchState::Exact && self.trees.contains_key(root) {
             return Ok(());
         }
-        // A complete walk rebuilds only watch coverage. Content verification
-        // belongs to the command. Drain edits made during the walk before
-        // acknowledging the epoch, even if the previous tree was discarded.
+        // Rebuilding coverage cannot certify the preceding gap. The caller
+        // already took that full-sweep decision before registration.
         let epoch = watch.epoch;
         drop(self.trees.remove(root));
-        match arm(root) {
+        match arm(self.os, root) {
             Ok(mut tree) => {
                 if poll_tree(set, root, &mut tree.native) {
+                    if !root.symlink_metadata().is_ok_and(|meta| meta.is_dir() && identity(&meta) == tree.root_id) {
+                        set.invalidate(Some(root), &RescanReason::CoverageLost);
+                        return Ok(());
+                    }
                     drop(self.trees.insert(root.to_path_buf(), tree));
                     set.mark_rescan_complete(root, epoch);
                 }
@@ -215,6 +225,14 @@ impl OsWatcher {
             Err(error) => report(set, root, &error),
         }
         Ok(())
+    }
+
+    // A cursor names the lower bound of the dirty set until take_dirty
+    // consumes it. A status poll must never advance that lower bound.
+    pub(super) fn checkpoint(&mut self, root: &Path) -> (Cursor, Cursor) {
+        let Some(tree) = self.trees.get_mut(root) else { return (Cursor::None, Cursor::None) };
+        let now = tree.native.cursor;
+        (core::mem::replace(&mut tree.consumed, now), now)
     }
 
     pub(super) fn poll(&mut self, set: &mut DirtyWatchSet) {
@@ -228,7 +246,10 @@ impl OsWatcher {
         match root.symlink_metadata() {
             Ok(meta) if meta.is_dir() && identity(&meta) == tree.root_id => {
                 if poll_tree(set, root, &mut tree.native) {
-                    return;
+                    if root.symlink_metadata().is_ok_and(|meta| meta.is_dir() && identity(&meta) == tree.root_id) {
+                        return;
+                    }
+                    set.invalidate(Some(root), &RescanReason::CoverageLost);
                 }
             }
             Ok(_) => set.invalidate(Some(root), &RescanReason::CoverageLost),
@@ -264,168 +285,257 @@ fn report(set: &mut DirtyWatchSet, root: &Path, error: &io::Error) {
     }
 }
 
-// A partial walk never counts as exact. Drop all its descriptors on error and
-// retry registration at the next request. Refuse symlink entries during the walk.
-fn arm(root: &Path) -> io::Result<RegisteredTree> {
+// Start from a canonical directory and recheck its identity after the flush.
+fn arm(os: &'static bstd::entry::Os, root: &Path) -> io::Result<RegisteredTree> {
     let meta = root.symlink_metadata()?;
     if !meta.is_dir() {
         return Err(io::Error::other("workspace watch root must be a directory"));
     }
     let root_id = identity(&meta);
-    let mut tree = Native::new()?;
-    let mut dirs = vec![root.to_path_buf()];
-    let mut remaining = 16_384;
-    while let Some(dir) = dirs.pop() {
-        tree.add(&dir, true)?;
-        for entry in std::fs::read_dir(dir)? {
-            if remaining == 0 {
-                return Err(io::Error::other("workspace watch walk limit reached"));
-            }
-            remaining -= 1;
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            let path = entry.path();
-            if kind.is_dir() {
-                if dirs.len() >= blaze_sys::fs_watch::MAX_WATCHED_FDS {
-                    return Err(io::Error::other("workspace directory watch limit reached"));
-                }
-                dirs.push(path);
-            } else if kind.is_file() {
-                tree.add(&path, false)?;
-            } else {
-                return Err(io::Error::other(format!("non-regular watch entry {}", path.display())));
-            }
-        }
-    }
+    let tree = Native::new(os, root)?;
     if identity(&root.symlink_metadata()?) != root_id {
         return Err(io::Error::other("workspace root changed during watch registration"));
     }
-    Ok(RegisteredTree { root_id, native: tree })
+    Ok(RegisteredTree { root_id, native: tree, consumed: Cursor::None })
 }
 
-#[cfg(target_os = "macos")]
+// The native driver owns FSEvents or fanotify (inotify on unprivileged
+// Linux). Wait for history AND a flush barrier before trusting a batch.
 struct Native {
-    watcher: blaze_sys::fs_watch::FsWatcher,
-    paths: Vec<(PathBuf, bool)>,
+    driver: blaze_core::Native,
+    base: PathBuf,
+    root: PathBuf,
+    caught_up: bool,
+    cursor: Cursor,
 }
 
-#[cfg(target_os = "macos")]
 impl Native {
-    fn new() -> io::Result<Self> {
-        let watcher = blaze_sys::fs_watch::FsWatcher::new().map_err(io::Error::other)?;
-        Ok(Self { watcher, paths: Vec::new() })
-    }
-
-    fn add(&mut self, path: &Path, directory: bool) -> io::Result<()> {
-        let mut buf = [0; MAX_PATH + 1];
-        let name = blaze_sys::Path::in_buffer(path.as_os_str().as_encoded_bytes(), &mut buf).map_err(io::Error::other)?;
-        let token = blaze_sys::fs_watch::WatchToken(u32::try_from(self.paths.len()).map_err(io::Error::other)?);
-        self.watcher.watch_path(name, token).map_err(io::Error::other)?;
-        self.paths.push((path.to_path_buf(), directory));
-        Ok(())
+    fn new(os: &bstd::entry::Os, root: &Path) -> io::Result<Self> {
+        use blaze_core::{DirName, Driver, Effect, Tag};
+        #[cfg(target_os = "macos")]
+        let (base, dir, cursor) = (root, DirName::Root, Cursor::None);
+        #[cfg(target_os = "linux")]
+        let (base, dir, cursor) = {
+            // Linux journals named directories only. A new stream gets
+            // a fresh sequence domain, never continued after a restart.
+            let base = root.parent().ok_or(io::ErrorKind::Unsupported)?;
+            let name = root.file_name().and_then(|s| s.to_str()).and_then(blaze_core::FileName::new)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let mut bytes = [0; 8];
+            use blaze_sys::linux::{RandomFlags, getrandom};
+            if getrandom(&mut bytes, RandomFlags::NONE).map_err(io::Error::other)? != bytes.len() {
+                return Err(io::Error::other("short blazed journal identifier"));
+            }
+            // The existing cursor codec calls its (journal ID, sequence)
+            // representation Sim. Only this live stream can vouch for it.
+            let cursor = Cursor::Sim { journal: u64::from_le_bytes(bytes), next: 0 };
+            (base, DirName::Named(name), cursor)
+        };
+        let mut driver = blaze_core::native_in(os, base, 1)?;
+        driver.submit(&mut vec![Effect::Journal { dir, since: Cursor::None, tag: Tag(1) }]);
+        Ok(Self { driver, base: base.to_owned(), root: root.to_owned(), caught_up: false, cursor })
     }
 
     fn poll(&mut self, set: &mut DirtyWatchSet) -> io::Result<Option<RescanReason>> {
-        let mut events = [blaze_sys::fs_watch::WatchEvent::EMPTY; 64];
-        let n = self.watcher.wait(blaze_sys::Timespec::ZERO, &mut events).map_err(io::Error::other)?;
-        for event in &events[..n] {
-            let index = usize::try_from(event.token.0).map_err(io::Error::other)?;
-            let Some((path, directory)) = self.paths.get(index) else {
-                return Ok(Some(RescanReason::CoverageLost));
-            };
-            // kqueue reports the directory inode without naming changed children.
-            if *directory || event.needs_rearm {
+        use blaze_core::{Done, Driver, Effect, Tag, wait::Deadline};
+        let deadline = Deadline::after(self.driver.now(), crate::journal_sweep::JOURNAL_WAIT);
+        let mut completions = Vec::new();
+        let mut flushing = false;
+        let mut flushed = false;
+        while !flushed {
+            if deadline.passed(self.driver.now()) {
                 return Ok(Some(RescanReason::CoverageLost));
             }
-            set.apply_event(WatchEvent::PathModified(path.clone()));
-        }
-        Ok((n == events.len()).then_some(RescanReason::QueueOverflow))
-    }
-}
-
-// Use the named events from blaze-sys on Linux. FsWatcher's token-only view
-// discards IN_Q_OVERFLOW (wd = -1) and the two sides of a directory rename.
-#[cfg(target_os = "linux")]
-struct Native {
-    fd: blaze_sys::linux::OwnedFd,
-    dirs: BTreeMap<i32, PathBuf>,
-}
-
-#[cfg(target_os = "linux")]
-impl Native {
-    fn new() -> io::Result<Self> {
-        use blaze_sys::linux::{InotifyFlags, inotify_init1};
-        let fd = inotify_init1(InotifyFlags::NONBLOCK.with(InotifyFlags::CLOSE_ON_EXEC)).map_err(io::Error::other)?;
-        Ok(Self { fd, dirs: BTreeMap::new() })
-    }
-
-    fn add(&mut self, path: &Path, directory: bool) -> io::Result<()> {
-        use blaze_sys::linux::{InotifyMask as M, inotify_add_watch};
-        if !directory {
-            return Ok(());
-        }
-        if self.dirs.len() >= blaze_sys::fs_watch::MAX_WATCHED_FDS {
-            return Err(io::Error::other("workspace inotify limit reached"));
-        }
-        let mut buf = [0; MAX_PATH + 1];
-        let name = blaze_sys::Path::in_buffer(path.as_os_str().as_encoded_bytes(), &mut buf).map_err(io::Error::other)?;
-        let mask = M::ONLY_DIR.with(M::NO_FOLLOW).with(M::CREATE).with(M::DELETE)
-            .with(M::MODIFY).with(M::ATTRIB).with(M::CLOSE_WRITE).with(M::MOVED_FROM)
-            .with(M::MOVED_TO).with(M::DELETE_SELF).with(M::MOVE_SELF);
-        let wd = inotify_add_watch(self.fd.fd(), name, mask).map_err(io::Error::other)?;
-        if self.dirs.insert(wd.0, path.to_path_buf()).is_some() {
-            return Err(io::Error::other("workspace contains aliased inotify directories"));
-        }
-        Ok(())
-    }
-
-    fn poll(&mut self, set: &mut DirtyWatchSet) -> io::Result<Option<RescanReason>> {
-        use blaze_sys::linux::{InotifyEvents, InotifyMask as M, read};
-        use std::os::unix::ffi::OsStrExt;
-        let mut buf = [0; 8192];
-        // A short read can leave a longer record queued. Drain through EAGAIN,
-        // with a bounded work budget so a busy writer cannot stall the server.
-        for _ in 0..16 {
-            let n = match read(self.fd.fd(), &mut buf) {
-                Ok(0) => return Ok(Some(RescanReason::CoverageLost)),
-                Ok(n) => n,
-                Err(blaze_sys::Errno::Again) => return Ok(None),
-                Err(error) => return Err(io::Error::other(error)),
-            };
-            let mut moved = None;
-            for event in InotifyEvents::new(&buf[..n]) {
-                if event.mask.contains(M::OVERFLOW) {
-                    return Ok(Some(RescanReason::QueueOverflow));
-                }
-                if event.name.is_empty() || event.mask.contains(M::IS_DIR) {
-                    return Ok(Some(RescanReason::CoverageLost));
-                }
-                let Some(dir) = self.dirs.get(&event.watch.0) else {
-                    return Ok(Some(RescanReason::CoverageLost));
-                };
-                let path = dir.join(std::ffi::OsStr::from_bytes(event.name));
-                if let Some((cookie, from)) = moved.take() {
-                    if event.mask.contains(M::MOVED_TO) && cookie == event.cookie {
-                        set.apply_event(WatchEvent::PathRenamed { from, to: path });
-                        continue;
+            if self.caught_up && !flushing {
+                self.driver.submit(&mut vec![Effect::Flush { watch: Tag(1), tag: Tag(2) }]);
+                flushing = true;
+            }
+            if self.driver.poll(&mut completions, deadline) == 0 {
+                return Ok(Some(RescanReason::CoverageLost));
+            }
+            for reply in completions.drain(..) {
+                match reply.done {
+                    Done::Journaled(batch) if reply.tag == Tag(1) => {
+                        if batch.whole == Some(Lost::Dropped) || batch.lost.iter().any(|(_, why)| *why == Lost::Dropped) {
+                            return Ok(Some(RescanReason::QueueOverflow));
+                        }
+                        if batch.whole.is_some() || !batch.lost.is_empty() || batch.itself
+                            || (self.caught_up && !batch.caught_up)
+                        {
+                            return Ok(Some(RescanReason::CoverageLost));
+                        }
+                        self.caught_up = batch.caught_up;
+                        #[cfg(target_os = "macos")]
+                        {
+                            // Check every transition, including status polls. A dirty
+                            // batch must advance the cursor. Otherwise a command that
+                            // fails after draining it could leave a matching old answer.
+                            if !matches!(batch.cursor, Cursor::FsEvents { .. })
+                                || (!batch.files.is_empty() && batch.cursor == self.cursor)
+                                || (self.cursor != Cursor::None
+                                    && judge(Some(self.cursor), batch.cursor, None, JournalPlant::None).is_some())
+                            {
+                                return Ok(Some(RescanReason::CoverageLost));
+                            }
+                            self.cursor = batch.cursor;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if batch.cursor != Cursor::None {
+                            return Ok(Some(RescanReason::CoverageLost));
+                        }
+                        #[cfg(target_os = "linux")]
+                        if !batch.files.is_empty() {
+                            let Cursor::Sim { next, .. } = &mut self.cursor else {
+                                return Ok(Some(RescanReason::CoverageLost));
+                            };
+                            *next = next.checked_add(1).ok_or_else(|| io::Error::other("watch sequence exhausted"))?;
+                        }
+                        for name in &batch.files {
+                            let path = self.base.join(name.as_str());
+                            if !path.starts_with(&self.root) {
+                                return Ok(Some(RescanReason::CoverageLost));
+                            }
+                            set.apply_event(WatchEvent::PathModified(path));
+                        }
                     }
-                    set.apply_event(WatchEvent::PathRemoved(from));
+                    Done::Flushed if flushing && !flushed && reply.tag == Tag(2) => flushed = true,
+                    Done::Failed(error) => return Err(io::Error::other(error.0)),
+                    unexpected => return Err(io::Error::other(format!("unexpected watch reply {}", unexpected.kind().name()))),
                 }
-                if event.mask.contains(M::MOVED_FROM) {
-                    moved = Some((event.cookie, path));
-                } else if event.mask.contains(M::DELETE) {
-                    set.apply_event(WatchEvent::PathRemoved(path));
-                } else if event.mask.contains(M::MOVED_TO) || event.mask.contains(M::CREATE) {
-                    set.apply_event(WatchEvent::PathCreated(path));
-                } else {
-                    set.apply_event(WatchEvent::PathModified(path));
-                }
-            }
-            // The destination may arrive in a later read or lie outside this tree.
-            if let Some((_, from)) = moved {
-                set.apply_event(WatchEvent::PathRemoved(from));
             }
         }
-        Ok(Some(RescanReason::QueueOverflow))
+        Ok(None)
+    }
+}
+
+pub(super) struct Coverage {
+    pub(super) watcher: OsWatcher,
+    pub(super) dirty: DirtyWatchSet,
+}
+
+impl Coverage {
+    pub(super) fn take(&mut self, root: &Path) -> Batch {
+        // Remember any gap before rearming. A new stream only certifies
+        // future intervals, even if its first flush succeeds.
+        self.watcher.poll_root(&mut self.dirty, root);
+        let dirty = self.dirty.take_dirty(root);
+        if let Err(error) = self.watcher.register(&mut self.dirty, root) {
+            return Batch {
+                root: root.to_path_buf(),
+                dirty: DirtySnapshot::FullRescan {
+                    epoch: 0, reason: RescanReason::WatcherError(error.to_string()),
+                },
+                cursors: (Cursor::None, Cursor::None),
+            };
+        }
+        Batch { root: root.to_path_buf(), dirty, cursors: self.watcher.checkpoint(root) }
+    }
+}
+
+pub(super) struct Batch {
+    pub(super) root: PathBuf,
+    pub(super) dirty: DirtySnapshot,
+    pub(super) cursors: (Cursor, Cursor),
+}
+
+// Only the serialized command and its scoped threads may consult these
+// watches. Each query takes a fresh batch after its own marker probes.
+#[derive(Clone)]
+struct Active {
+    cwd: PathBuf,
+    coverage: Option<Arc<Mutex<Coverage>>>,
+}
+
+static CURRENT: Mutex<Option<Active>> = Mutex::new(None);
+
+pub(super) fn in_request<T>(request: super::Request, execute: impl FnOnce() -> T) -> io::Result<T> {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            drop(CURRENT.lock().unwrap_or_else(|error| error.into_inner()).take());
+        }
+    }
+    let mut slot = CURRENT.lock().map_err(|_| io::Error::other("blazed watch batch poisoned"))?;
+    if slot.is_some() {
+        return Err(io::Error::other("overlapping blazed requests"));
+    }
+    *slot = Some(Active { cwd: request.cwd, coverage: request.coverage });
+    drop(slot);
+    let _clear = Clear;
+    Ok(execute())
+}
+
+pub(crate) struct Shipped<'a> {
+    pub(crate) me: Me,
+    pub(crate) start: HelperStart<'a>,
+    pub(crate) replay: ReplayPolicy,
+}
+
+impl ChangedSince for Shipped<'_> {
+    const NAME: &'static str = "blazed";
+
+    fn changed_since<'f>(
+        &self, cx: &bstd::Cx, fs: &Fs, root: &Dir<ReadWrite>, home: &Dir<ReadWrite>,
+        clock: &bstd::clock::Clock, stored: Stored<'_>, frame: &'f Frame,
+    ) -> Result<Taken<'f>, crate::CliError> {
+        let current = CURRENT.lock().map_err(|_| crate::CliError::Text { what: "blazed watch batch poisoned" })?.clone();
+        let Some(Active { cwd, coverage }) = current else {
+            let start = match &self.start {
+                HelperStart::None => HelperStart::None,
+                HelperStart::Detached { spawner, exe, root, home } => HelperStart::Detached {
+                    spawner: spawner.clone(), exe, root, home: *home,
+                },
+            };
+            return crate::journal_driver::Shipped { me: self.me, start, replay: self.replay }
+                .changed_since(cx, fs, root, home, clock, stored, frame);
+        };
+        // A remote command still owns the caller's cwd for guest paths. It
+        // cannot certify the checkout with that directory's journal.
+        let Some(coverage) = coverage else {
+            return Ok(Taken::direct_sweep(clock, frame));
+        };
+        if cwd.to_str().map(crate::journal_driver::checkout_key_of) != Some(self.me.checkout) {
+            return Ok(Taken::direct_sweep(clock, frame));
+        }
+        // The ignore and target marker reads must fall inside the interval
+        // certified by the flush, including when a request asks twice.
+        let cx = cx.until(clock.after(crate::journal_sweep::JOURNAL_WAIT));
+        let mut taken = Taken::begin_for(&cx, fs, root, clock, stored, frame)?;
+        let batch = coverage.lock().map_err(|_| crate::CliError::Text { what: "blazed watch coverage poisoned" })?.take(&cwd);
+        let now = batch.cursors.1;
+        if now == Cursor::None || batch.root != cwd {
+            return Ok(Taken::direct_sweep(clock, frame));
+        }
+        let exact = batch.covers(stored);
+        let mut names: &[&str] = &[];
+        if exact {
+            if let DirtySnapshot::Dirty { paths, .. } = &batch.dirty {
+                let slots = frame.alloc_slice_fill_with(paths.len(), |_| "");
+                for (slot, path) in slots.iter_mut().zip(paths) {
+                    let Some(name) = path.to_str() else { return Ok(Taken::direct_sweep(clock, frame)) };
+                    *slot = frame.alloc_str(name);
+                }
+                names = slots;
+            }
+        }
+        // A cold/overflowed stream can issue a fresh cursor, but never
+        // vouch for the interval preceding it. NoCursor marks every row.
+        let since = if exact { stored } else { Stored::NONE };
+        taken.vouched(since, names, now);
+        Ok(taken)
+    }
+}
+
+impl Batch {
+    pub(super) fn covers(&self, stored: Stored<'_>) -> bool {
+        let (before, now) = self.cursors;
+        // Taken::vouched reads the first checkout unit. An ambiguous stored
+        // answer must never select a different start from the one it reads.
+        let mut checkout = stored.units().filter(|(kind, name, _)| *kind == Where::Checkout.byte() && name.is_empty());
+        !matches!(self.dirty, DirtySnapshot::FullRescan { .. })
+            && (before != now || matches!(self.dirty, DirtySnapshot::Clean { .. }))
+            && judge(Some(before), now, None, JournalPlant::None).is_none()
+            && checkout.next().map_or(false, |(_, _, cursor)| cursor == before)
+            && checkout.next().is_none()
     }
 }

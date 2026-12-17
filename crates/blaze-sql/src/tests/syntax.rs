@@ -2,14 +2,11 @@
 //! text of any kind refused without a panic, spans that slice the source, and each refusal by
 //! its own kind with a message that quotes the token.
 
-extern crate std;
-
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use blaze_own::testing::TestHeap;
-use std::boxed::Box;
-use std::string::String;
-use std::string::ToString;
-use std::vec::Vec;
-use std::{eprintln, format};
 
 use blaze_sim::{Broke, Config, Tape};
 
@@ -20,9 +17,13 @@ use crate::ast::{
 };
 use crate::desc::Storage;
 use crate::lex::keyword;
-use crate::parse::{MAX_DEPTH, STACK_MOST, SyntaxErrorKind, TEXT_MOST, parse};
+use crate::parse::{
+    MAX_DEPTH, MAX_STATEMENTS, MAX_TOKENS, SyntaxErrorKind, TEXT_MOST, parse, parse_query,
+    parse_script,
+};
 use crate::print;
 use crate::same::same;
+#[cfg(target_thread_local)]
 use crate::tests::stack;
 
 // Generated trees. Every string is leaked so the tree can borrow it for `'static`; a test
@@ -87,9 +88,10 @@ fn real(tape: &Tape) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
-/// The source of a text literal: any text with each `'` doubled.
+/// The source of a text literal excludes NUL and doubles each `'`.
 fn text_literal(tape: &Tape) -> &'static str {
-    let raw = tape.text(0..=8, "text literal");
+    let mut raw = tape.text(0..=8, "text literal");
+    raw.retain(|ch| ch != '\0');
     leak(raw.replace('\'', "''"))
 }
 
@@ -149,11 +151,11 @@ fn expr_kind(tape: &Tape, depth: u32) -> Ex {
         }
         9 => {
             // 1 to 4 links of one level; operands of any kind, nested chains among them.
-            let ops = CHAIN_LEVELS[below(tape, 5) as usize];
+            let ops = *tape.one_of(&CHAIN_LEVELS, "chain level");
             let first = sub(tape, depth);
             let mut rest = Vec::new_in(TestHeap);
             for _ in 0..1 + below(tape, 4) {
-                let op = ops[below(tape, ops.len() as u32) as usize];
+                let op = *tape.one_of(ops, "chain operator");
                 rest.push(ChainLink { op, operand: expr(tape, depth + 1) });
             }
             ExprKind::Chain { first, rest }
@@ -187,9 +189,9 @@ fn expr_kind(tape: &Tape, depth: u32) -> Ex {
             let otherwise = if coin(tape) { Some(sub(tape, depth)) } else { None };
             ExprKind::Case { operand, arms, otherwise }
         }
-        16 => ExprKind::Cast { operand: sub(tape, depth), to: TYPES[below(tape, 5) as usize] },
+        16 => ExprKind::Cast { operand: sub(tape, depth), to: *tape.one_of(&TYPES, "cast type") },
         17 => {
-            let op = COMPARE[below(tape, 8) as usize];
+            let op = *tape.one_of(&COMPARE, "comparison");
             ExprKind::Compare { op, left: sub(tape, depth), right: sub(tape, depth) }
         }
         _ => {
@@ -320,7 +322,9 @@ struct Spans<'t> {
 
 impl Spans<'_> {
     fn slice(&mut self, span: Span, want: &str) {
-        let got = self.text.get(span.start as usize..span.end as usize);
+        let start = usize::try_from(span.start).unwrap();
+        let end = usize::try_from(span.end).unwrap();
+        let got = self.text.get(start..end);
         if got != Some(want) {
             self.wrong.push(format!("{want:?}: span {span:?} slices {got:?}"));
         }
@@ -452,7 +456,7 @@ impl Spans<'_> {
     }
 
     fn statement(&mut self, statement: &Statement<'_, TestHeap>) {
-        let whole = Span { start: 0, end: self.text.len() as u32 };
+        let whole = Span { start: 0, end: u32::try_from(self.text.len()).unwrap() };
         match statement {
             Statement::Select(select) => {
                 self.result_columns(&select.columns, whole);
@@ -522,7 +526,7 @@ fn printed(tree: &Statement<'_, TestHeap>, planted: bool) -> Result<String, Stri
     } else {
         print::print(tree, &mut text)
     };
-    done.map_err(|_| format!("the printer refused {tree:#?}"))?;
+    done.map_err(|error| format!("the printer refused {tree:#?}: {error}"))?;
     Ok(text)
 }
 
@@ -576,7 +580,7 @@ fn parses_or_is_refused(text: &str) {
             assert!(!message.is_empty(), "`{text}`: an empty message for {error:?}");
             let span = error.span;
             assert!(
-                span.start <= span.end && span.end as usize <= text.len(),
+                text.get(span.range()).is_some(),
                 "`{text}`: span {span:?} of {error:?} is outside the text"
             );
         }
@@ -691,39 +695,127 @@ fn refused(text: &str) -> (SyntaxErrorKind<'_>, String) {
     }
 }
 
-macro_rules! refuses {
-    ($text:expr, $kind:pat, $token:expr) => {{
-        let text: &str = $text;
-        let (kind, message) = refused(text);
-        assert!(matches!(kind, $kind), "`{text}` was refused as {kind:?}");
-        assert!(
-            message.contains($token),
-            "`{text}`: the message `{message}` does not quote {}",
-            $token
-        );
-    }};
+#[track_caller]
+fn refuses(text: &str, expected: fn(&SyntaxErrorKind<'_>) -> bool, token: &str) {
+    let (kind, message) = refused(text);
+    assert!(expected(&kind), "`{text}` was refused as {kind:?}");
+    assert!(
+        message.contains(token),
+        "`{text}`: the message `{message}` does not quote {token}"
+    );
+}
+
+#[test]
+fn rejected_source_spans_cover_whole_characters() {
+    for (sql, bad) in [("select 'é\0a'", "\0"), ("select \"a\0b\"", "\0"), ("select 𠀀", "𠀀")] {
+        let Err(error) = parse(sql, TestHeap) else {
+            panic!("accepted {sql:?}");
+        };
+        assert!(matches!(error.kind, SyntaxErrorKind::UnexpectedByte(_)));
+        assert_eq!(sql.get(error.span.range()), Some(bad));
+    }
+}
+
+#[test]
+fn the_printer_refuses_nul_in_hand_built_literals_and_names() {
+    for in_alias in [false, true] {
+        let Ok(Statement::Select(mut select)) = parse("select 'x' as \"y\"", TestHeap) else {
+            panic!("expected a select");
+        };
+        let Some(ResultColumn::Expr { expr, alias: Some(alias) }) = select.columns.first_mut() else {
+            panic!("expected an aliased expression");
+        };
+        if in_alias {
+            alias.text = "a\0b";
+        } else {
+            expr.kind = ExprKind::Text("a\0b");
+        }
+        assert!(print::print(&Statement::Select(select), &mut String::new()).is_err());
+    }
+}
+
+#[test]
+fn nested_ctes_and_exists_share_the_query_and_expression_budget() {
+    // The innermost SELECT 1 costs two units for the query and one for its expression.
+    // A WITH wrapper adds a query, EXISTS adds both a query and an expression.
+    let remaining = 2 * MAX_DEPTH + 1 - 3;
+    for (prefix, suffix, cost) in [
+        ("with t as (", ") select 1", 2),
+        ("select exists (", ")", 3),
+    ] {
+        let mut sql = String::from("select 1");
+        for _ in 0..remaining / cost {
+            sql = format!("{prefix}{sql}{suffix}");
+        }
+        assert!(parse_query(&sql, TestHeap).is_ok());
+        let over = format!("{prefix}{sql}{suffix}");
+        assert!(matches!(
+            parse_query(&over, TestHeap),
+            Err(error) if matches!(error.kind, SyntaxErrorKind::NestedTooDeeply)
+        ));
+    }
+}
+
+#[test]
+fn analytic_joins_and_set_operations_share_a_depth_bound() {
+    for suffix in [" cross join t", " union select 1"] {
+        let mut sql = String::from("select 1 from t");
+        for _ in 0..MAX_DEPTH {
+            sql.push_str(suffix);
+        }
+        assert!(parse_query(&sql, TestHeap).is_ok());
+        sql.push_str(" union select 1");
+        let Err(error) = parse_query(&sql, TestHeap) else {
+            panic!("accepted an excessively deep set tree");
+        };
+        assert!(matches!(error.kind, SyntaxErrorKind::NestedTooDeeply));
+    }
 }
 
 #[test]
 fn comments_are_refused() {
-    refuses!("select 1 -- and the rest", SyntaxErrorKind::Comment("--"), "`--`");
-    refuses!("select /* a */ 1", SyntaxErrorKind::Comment("/*"), "`/*`");
+    refuses(
+        "select 1 -- and the rest",
+        |kind| matches!(kind, SyntaxErrorKind::Comment("--")),
+        "`--`",
+    );
+    refuses("select /* a */ 1", |kind| matches!(kind, SyntaxErrorKind::Comment("/*")), "`/*`");
 }
 
 #[test]
 fn a_keyword_as_a_name_is_refused_and_told_to_quote() {
-    refuses!("select order from t", SyntaxErrorKind::ReservedWord("order"), "`\"order\"`");
-    refuses!("select a from Select", SyntaxErrorKind::ReservedWord("Select"), "`Select`");
-    refuses!("select a as from from t", SyntaxErrorKind::ReservedWord("from"), "`from`");
-    refuses!("insert into t (a, end) values (1, 2)", SyntaxErrorKind::ReservedWord("end"), "`end`");
+    refuses(
+        "select order from t",
+        |kind| matches!(kind, SyntaxErrorKind::ReservedWord("order")),
+        "`\"order\"`",
+    );
+    refuses(
+        "select a from Select",
+        |kind| matches!(kind, SyntaxErrorKind::ReservedWord("Select")),
+        "`Select`",
+    );
+    refuses(
+        "select a as from from t",
+        |kind| matches!(kind, SyntaxErrorKind::ReservedWord("from")),
+        "`from`",
+    );
+    refuses(
+        "insert into t (a, end) values (1, 2)",
+        |kind| matches!(kind, SyntaxErrorKind::ReservedWord("end")),
+        "`end`",
+    );
     assert!(parse("select \"order\" from \"select\"", TestHeap).is_ok());
 }
 
 #[test]
 fn bad_quoted_names_are_refused() {
-    refuses!("select \"a\"\"b\" from t", SyntaxErrorKind::QuoteInName(_), "\"a\"\"b\"");
-    refuses!("select \"\" from t", SyntaxErrorKind::EmptyName, "`\"\"`");
-    refuses!("select \"abc", SyntaxErrorKind::UnterminatedName(_), "\"abc");
+    refuses(
+        "select \"a\"\"b\" from t",
+        |kind| matches!(kind, SyntaxErrorKind::QuoteInName(_)),
+        "\"a\"\"b\"",
+    );
+    refuses("select \"\" from t", |kind| matches!(kind, SyntaxErrorKind::EmptyName), "`\"\"`");
+    refuses("select \"abc", |kind| matches!(kind, SyntaxErrorKind::UnterminatedName(_)), "\"abc");
 }
 
 #[test]
@@ -734,24 +826,44 @@ fn positional_and_foreign_parameters_are_refused_by_name() {
         message,
         "positional parameter `$1` at byte 32: parameters are named, write `$name`"
     );
-    refuses!("select ?", SyntaxErrorKind::AnonymousParameter("?"), "`?`");
-    refuses!("select ?1", SyntaxErrorKind::NumberedQuestionParameter("?1"), "`?1`");
-    refuses!("select :name", SyntaxErrorKind::ColonParameter(":name"), "`:name`");
-    refuses!("select @name", SyntaxErrorKind::AtParameter("@name"), "`@name`");
-    refuses!("select $", SyntaxErrorKind::NamelessParameter, "`$`");
+    refuses("select ?", |kind| matches!(kind, SyntaxErrorKind::AnonymousParameter("?")), "`?`");
+    refuses(
+        "select ?1",
+        |kind| matches!(kind, SyntaxErrorKind::NumberedQuestionParameter("?1")),
+        "`?1`",
+    );
+    refuses(
+        "select :name",
+        |kind| matches!(kind, SyntaxErrorKind::ColonParameter(":name")),
+        "`:name`",
+    );
+    refuses(
+        "select @name",
+        |kind| matches!(kind, SyntaxErrorKind::AtParameter("@name")),
+        "`@name`",
+    );
+    refuses("select $", |kind| matches!(kind, SyntaxErrorKind::NamelessParameter), "`$`");
 }
 
 #[test]
 fn numbers_out_of_range_or_malformed_are_refused() {
-    refuses!(
+    refuses(
         "select 18446744073709551616",
-        SyntaxErrorKind::IntegerTooLarge("18446744073709551616"),
-        "18446744073709551616"
+        |kind| matches!(kind, SyntaxErrorKind::IntegerTooLarge("18446744073709551616")),
+        "18446744073709551616",
     );
-    refuses!("select 1e400", SyntaxErrorKind::RealNotFinite("1e400"), "1e400");
-    refuses!("select 12ab", SyntaxErrorKind::MalformedNumber("12ab"), "12ab");
-    refuses!("select 1e", SyntaxErrorKind::MalformedNumber("1e"), "1e");
-    refuses!("select 1.2.3", SyntaxErrorKind::MalformedNumber("1.2.3"), "1.2.3");
+    refuses(
+        "select 1e400",
+        |kind| matches!(kind, SyntaxErrorKind::RealNotFinite("1e400")),
+        "1e400",
+    );
+    refuses("select 12ab", |kind| matches!(kind, SyntaxErrorKind::MalformedNumber("12ab")), "12ab");
+    refuses("select 1e", |kind| matches!(kind, SyntaxErrorKind::MalformedNumber("1e")), "1e");
+    refuses(
+        "select 1.2.3",
+        |kind| matches!(kind, SyntaxErrorKind::MalformedNumber("1.2.3")),
+        "1.2.3",
+    );
 
     let Ok(Statement::Select(select)) =
         parse("select 18446744073709551615, 1.5, 1e300, 2.5e-3", TestHeap)
@@ -774,10 +886,10 @@ fn numbers_out_of_range_or_malformed_are_refused() {
 
 #[test]
 fn bad_text_and_blob_literals_are_refused() {
-    refuses!("select 'abc", SyntaxErrorKind::UnterminatedText(_), "'abc");
-    refuses!("select x'abc'", SyntaxErrorKind::BlobOddDigits(_), "x'abc'");
-    refuses!("select x'zz'", SyntaxErrorKind::BlobNotHex(_), "x'zz'");
-    refuses!("select x'ab", SyntaxErrorKind::UnterminatedBlob(_), "x'ab");
+    refuses("select 'abc", |kind| matches!(kind, SyntaxErrorKind::UnterminatedText(_)), "'abc");
+    refuses("select x'abc'", |kind| matches!(kind, SyntaxErrorKind::BlobOddDigits(_)), "x'abc'");
+    refuses("select x'zz'", |kind| matches!(kind, SyntaxErrorKind::BlobNotHex(_)), "x'zz'");
+    refuses("select x'ab", |kind| matches!(kind, SyntaxErrorKind::UnterminatedBlob(_)), "x'ab");
 
     let Ok(Statement::Select(select)) = parse("select 'it''s', X'0aFF'", TestHeap) else {
         panic!("the literals did not parse");
@@ -795,44 +907,64 @@ fn bad_text_and_blob_literals_are_refused() {
 
 #[test]
 fn a_byte_outside_the_subset_is_refused_by_name() {
-    refuses!("select #", SyntaxErrorKind::UnexpectedByte(b'#'), "`#`");
-    refuses!("select a | b", SyntaxErrorKind::UnexpectedByte(b'|'), "`|`");
-    refuses!("select é", SyntaxErrorKind::UnexpectedByte(0xC3), "\\xC3");
-    refuses!("select \u{1}", SyntaxErrorKind::UnexpectedByte(1), "\\x01");
+    refuses("select #", |kind| matches!(kind, SyntaxErrorKind::UnexpectedByte(b'#')), "`#`");
+    refuses("select a | b", |kind| matches!(kind, SyntaxErrorKind::UnexpectedByte(b'|')), "`|`");
+    refuses("select é", |kind| matches!(kind, SyntaxErrorKind::UnexpectedByte(0xC3)), "\\xC3");
+    refuses("select \u{1}", |kind| matches!(kind, SyntaxErrorKind::UnexpectedByte(1)), "\\x01");
 }
 
 #[test]
 fn a_second_statement_is_refused() {
-    refuses!("select 1; select 2", SyntaxErrorKind::SecondStatement("select"), "second statement");
-    refuses!("select 1;;", SyntaxErrorKind::SecondStatement(";"), "`;`");
+    refuses(
+        "select 1; select 2",
+        |kind| matches!(kind, SyntaxErrorKind::SecondStatement("select")),
+        "second statement",
+    );
+    refuses("select 1;;", |kind| matches!(kind, SyntaxErrorKind::SecondStatement(";")), "`;`");
     assert!(parse("select 1;", TestHeap).is_ok());
     assert!(parse("select 1 ; ", TestHeap).is_ok());
 }
 
 #[test]
 fn comparisons_do_not_chain() {
-    refuses!("select a = b = c", SyntaxErrorKind::ChainedComparison("="), "parenthesize");
-    refuses!("select a < b is null", SyntaxErrorKind::ChainedComparison("is"), "`is`");
-    refuses!("select a like b not in (1)", SyntaxErrorKind::ChainedComparison("not"), "`not`");
+    refuses(
+        "select a = b = c",
+        |kind| matches!(kind, SyntaxErrorKind::ChainedComparison("=")),
+        "parenthesize",
+    );
+    refuses(
+        "select a < b is null",
+        |kind| matches!(kind, SyntaxErrorKind::ChainedComparison("is")),
+        "`is`",
+    );
+    refuses(
+        "select a like b not in (1)",
+        |kind| matches!(kind, SyntaxErrorKind::ChainedComparison("not")),
+        "`not`",
+    );
     assert!(parse("select (a = b) = c", TestHeap).is_ok());
 }
 
 #[test]
 fn parentheses_past_the_bound_are_refused() {
     let parens = format!("select {}1{}", "(".repeat(300), ")".repeat(300));
-    refuses!(&parens, SyntaxErrorKind::NestedTooDeeply, "nested too deeply");
+    refuses(&parens, |kind| matches!(kind, SyntaxErrorKind::NestedTooDeeply), "nested too deeply");
 }
 
 #[test]
 fn a_long_run_of_not_is_refused() {
     let nots = format!("select {}a", "not ".repeat(100_000));
-    refuses!(&nots, SyntaxErrorKind::NestedTooDeeply, "nested too deeply");
+    refuses(&nots, |kind| matches!(kind, SyntaxErrorKind::NestedTooDeeply), "nested too deeply");
 }
 
 #[test]
 fn a_long_run_of_negation_is_refused() {
     let negations = format!("select {}1", "- ".repeat(100_000));
-    refuses!(&negations, SyntaxErrorKind::NestedTooDeeply, "nested too deeply");
+    refuses(
+        &negations,
+        |kind| matches!(kind, SyntaxErrorKind::NestedTooDeeply),
+        "nested too deeply",
+    );
 }
 
 /// The texts of the long chains: 20,000 `and`-ed comparisons, and 20,000 additions.
@@ -909,13 +1041,47 @@ fn text_over_text_most_is_refused() {
     let most = TEXT_MOST.to_string();
     assert!(message.contains(&bytes) && message.contains(&most), "{message}");
     assert!(parse(&long[..TEXT_MOST], TestHeap).is_ok());
+    assert!(parse_query(&long[..TEXT_MOST], TestHeap).is_ok());
+    assert!(parse_script(&long[..TEXT_MOST], TestHeap).is_ok());
+    assert!(matches!(
+        parse_query(&long, TestHeap),
+        Err(error) if matches!(error.kind, SyntaxErrorKind::TextTooLong { .. })
+    ));
+    assert!(matches!(
+        parse_script(&long, TestHeap),
+        Err(error) if matches!(error.kind, SyntaxErrorKind::TextTooLong { .. })
+    ));
+}
+
+#[test]
+fn script_token_limit_counts_separators_but_skips_comments_and_eof() {
+    let mut text = format!("select 1{} /* done */", ";".repeat(MAX_TOKENS - 2));
+    assert!(parse_script(&text, TestHeap).is_ok());
+    text.push(';');
+    assert!(matches!(
+        parse_script(&text, TestHeap),
+        Err(error) if matches!(error.kind, SyntaxErrorKind::TooManyTokens)
+            && text.get(error.span.range()) == Some(";")
+    ));
+}
+
+#[test]
+fn script_statement_limit_counts_only_nonempty_statements() {
+    let mut text = "select 1;;".repeat(MAX_STATEMENTS);
+    assert!(matches!(parse_script(&text, TestHeap), Ok(items) if items.len() == MAX_STATEMENTS));
+    text.push_str("select 2");
+    assert!(matches!(
+        parse_script(&text, TestHeap),
+        Err(error) if matches!(error.kind, SyntaxErrorKind::TooManyStatements)
+            && text.get(error.span.range()) == Some("select")
+    ));
 }
 
 /// Texts of trees exactly [`MAX_DEPTH`] deep, one of each way of nesting: chains inside
 /// parentheses inside chains, prefix runs, `-(` (two calls of the parser's recursion per
 /// level, its worst case) and `case` inside `case`.
 fn texts_at_the_bound() -> [String; 5] {
-    let depth = MAX_DEPTH as usize - 1;
+    let depth = usize::try_from(MAX_DEPTH).unwrap() - 1;
     let mut cases = String::from("1");
     let mut sums = String::from("1");
     for _ in 0..depth {
@@ -943,94 +1109,66 @@ fn a_tree_as_deep_as_the_bound_round_trips() {
     }
 }
 
-/// What the stack table measures: a name, the text, and the levels of its tree (for bytes
-/// per level). The texts at the bound, then the long chains, whose bytes show that a chain's
-/// length costs no stack.
-fn measured_texts() -> Vec<(&'static str, String, usize)> {
-    let at_the_bound = ["nested-sums", "negations", "nots", "neg-parens", "cases"];
-    let depth = MAX_DEPTH as usize;
-    let mut texts: Vec<(&'static str, String, usize)> = at_the_bound
-        .into_iter()
-        .zip(texts_at_the_bound())
-        .map(|(name, text)| (name, text, depth))
-        .collect();
-    let [ands, sums] = long_chains();
-    // `a = 1 and ..` is a chain over comparisons over leaves: 3 levels; `1 + ..` is 2.
-    texts.push(("long-and", ands, 3));
-    texts.push(("long-sum", sums, 2));
-    texts
-}
-
-/// The invariant: parsing, printing, reparsing and comparing ([`same`]) each statement at
-/// [`MAX_DEPTH`], and each long chain, use at most [`STACK_MOST`] bytes of stack, as the
-/// probe in `tests::stack` measures from the recursive functions' `touch` calls. It runs on
-/// a 32 MiB thread so a wrong bound fails this test, naming each phase over it, instead of
-/// aborting the process. Prints `name phase bytes bytes_per_level` per measurement. Dropping
-/// a tree is not measured by the probe (drop glue calls no `touch`); the drops run on the
-/// same big thread, so they are exercised but not bounded here.
+#[cfg(target_thread_local)]
+/// Parsing, printing, reparsing and comparing each statement at [`MAX_DEPTH`] and each
+/// long chain must fit [`crate::parse::STACK_MOST`]. Drop glue does not call the probe.
 #[test]
 fn a_tree_at_the_bound_uses_at_most_stack_most() {
-    let worker = std::thread::Builder::new()
-        .name(String::from("stack-measure"))
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| -> Result<Vec<String>, String> {
-            let mut over = Vec::new();
-            for (name, text, levels) in measured_texts() {
-                let mut record = |phase: &str, bytes: usize| {
-                    let per_level = bytes / levels;
-                    eprintln!("{name} {phase} {bytes} {per_level}");
-                    if bytes > STACK_MOST {
-                        over.push(format!("{name} {phase}: {bytes} bytes, over {STACK_MOST}"));
-                    }
-                };
-                let (tree, bytes) = stack::used(|| parse(&text, TestHeap));
-                record("parse", bytes);
-                let Ok(tree) = tree else {
-                    return Err(format!("{name}: the text did not parse"));
-                };
-                let mut printed = String::new();
-                let (done, bytes) = stack::used(|| print::print(&tree, &mut printed));
-                record("print", bytes);
-                if done.is_err() {
-                    return Err(format!("{name}: the tree did not print"));
-                }
-                let (back, bytes) = stack::used(|| parse(&printed, TestHeap));
-                record("reparse", bytes);
-                let Ok(back) = back else {
-                    return Err(format!("{name}: the printed text did not parse"));
-                };
-                let (equal, bytes) = stack::used(|| same(&back, &tree));
-                record("same", bytes);
-                if !equal {
-                    return Err(format!("{name}: the printed text reads back as another tree"));
-                }
-                drop(back);
-                drop(tree);
-            }
-            Ok(over)
-        })
-        .unwrap_or_else(|error| panic!("the measuring thread did not start: {error}"));
-    match worker.join() {
-        Ok(Ok(over)) => assert!(over.is_empty(), "over STACK_MOST: {}", over.join("; ")),
-        Ok(Err(why)) => panic!("{why}"),
-        Err(_) => panic!("the measuring thread panicked"),
+    let nested = ["nested-sums", "negations", "nots", "neg-parens", "cases"]
+        .into_iter()
+        .zip(texts_at_the_bound());
+    let flat = ["long-and", "long-sum"].into_iter().zip(long_chains());
+    let mut failures = Vec::new();
+    for (name, text) in nested.chain(flat) {
+        let tree = stack::measure(&mut failures, name, "parse", || parse(&text, TestHeap))
+            .unwrap_or_else(|error| panic!("{name}: the text did not parse: {error}"));
+        let mut printed = String::new();
+        stack::measure(&mut failures, name, "print", || print::print(&tree, &mut printed))
+            .unwrap_or_else(|error| panic!("{name}: the tree did not print: {error}"));
+        let back = stack::measure(&mut failures, name, "reparse", || parse(&printed, TestHeap))
+            .unwrap_or_else(|error| panic!("{name}: the printed text did not parse: {error}"));
+        assert!(
+            stack::measure(&mut failures, name, "same", || same(&back, &tree)),
+            "{name}: the printed text reads back as another tree"
+        );
     }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
 #[test]
 fn other_refusals_name_the_token() {
-    refuses!("select a in ()", SyntaxErrorKind::EmptyInList, "`in ()`");
-    refuses!("select cast(a as varchar)", SyntaxErrorKind::UnknownCastType("varchar"), "`varchar`");
-    refuses!("select a from t offset 1", SyntaxErrorKind::OffsetWithoutLimit, "`offset`");
-    refuses!("select a b from t", SyntaxErrorKind::Expected { found: "b", .. }, "`b`");
-    refuses!(
-        "insert into t values (1)",
-        SyntaxErrorKind::Expected { found: "values", .. },
-        "`values`"
+    refuses("select a in ()", |kind| matches!(kind, SyntaxErrorKind::EmptyInList), "`in ()`");
+    refuses(
+        "select cast(a as varchar)",
+        |kind| matches!(kind, SyntaxErrorKind::UnknownCastType("varchar")),
+        "`varchar`",
     );
-    refuses!("select", SyntaxErrorKind::Expected { found: "", .. }, "the end of the text");
-    refuses!("", SyntaxErrorKind::Expected { found: "", .. }, "a statement");
-    refuses!("select case end", SyntaxErrorKind::Expected { found: "end", .. }, "`when`");
+    refuses(
+        "select a from t offset 1",
+        |kind| matches!(kind, SyntaxErrorKind::OffsetWithoutLimit),
+        "`offset`",
+    );
+    refuses(
+        "select a b from t",
+        |kind| matches!(kind, SyntaxErrorKind::Expected { found: "b", .. }),
+        "`b`",
+    );
+    refuses(
+        "insert into t values (1)",
+        |kind| matches!(kind, SyntaxErrorKind::Expected { found: "values", .. }),
+        "`values`",
+    );
+    refuses(
+        "select",
+        |kind| matches!(kind, SyntaxErrorKind::Expected { found: "", .. }),
+        "the end of the text",
+    );
+    refuses("", |kind| matches!(kind, SyntaxErrorKind::Expected { found: "", .. }), "a statement");
+    refuses(
+        "select case end",
+        |kind| matches!(kind, SyntaxErrorKind::Expected { found: "end", .. }),
+        "`when`",
+    );
 }
 
 // Accepted spellings and precedence.

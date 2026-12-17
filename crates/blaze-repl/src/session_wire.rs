@@ -15,18 +15,73 @@ use core::fmt;
 
 use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
 use blaze_json::{
-    Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
+    Event, FromJsonError, Limits as JsonLimits, Reader, WriteOptions as JsonWriteOptions, read_in,
+    to_string_in,
 };
 use blaze_own::cap::CompactString;
 use blaze_own::{Alloc, DropWith, String as WireString, replace_linear};
 
-use crate::{EvalResponse, OutputFormat, ReplEdition, decode_eval_response_json};
+use crate::pipeline::charge_text;
+use crate::{EvalResponse, OutputFormat, ReplEdition, decode_eval_response};
 
 /// Folder beneath `<HOME>/.blaze` holding `.blzrepl` snapshots and private `0600` `.sock` files.
 pub const REPL_SESSION_FOLDER: &str = "repl";
 
 /// Maximum single session IPC frame size (4 MiB, Rule 18).
 pub const MAX_SESSION_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) const MAX_SESSION_DIAGNOSTICS: usize = 16_384;
+
+// Only diagnostics can repeat. Bound container widths before allocating a Value tree,
+// including for unknown fields that the strict cursor would otherwise reject too late.
+pub(crate) fn read_frame<'a>(
+    frame: &[u8],
+    most_depth: usize,
+) -> Result<Value<Alloc<'a>>, FromJsonError<Alloc<'a>>> using alloc: Alloc<'a> {
+    let limits = JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, most_depth, ..JsonLimits::SHIPPED };
+    let invalid = |reason: &str| {
+        FromJsonError::Shape(Cursor::root(&Value::Null, alloc).invalid("session frame", &reason))
+    };
+    // The diagnostics list is one level above its objects, both for a bare
+    // EvalResponse (depth 3) and a SessionReply wrapping it (depth 4).
+    let mut reader = Reader::new_in(frame, limits, alloc)?;
+    let mut keys = [0usize; 5];
+    let mut diagnostics = 0;
+    while let Some(item) = reader.next()? {
+        let depth = reader.depth();
+        let fields = keys.get_mut(depth)
+            .ok_or_else(|| invalid("session frame nesting too deep"))?;
+        match item.event {
+            Event::StartMap => {
+                if most_depth >= 3 && depth == most_depth {
+                    diagnostics += 1;
+                    if diagnostics > MAX_SESSION_DIAGNOSTICS {
+                        return Err(invalid("too many session diagnostics"));
+                    }
+                }
+                *fields = 0;
+            }
+            Event::Key(_) => {
+                *fields += 1;
+                if *fields > 7 {
+                    return Err(invalid("too many session fields"));
+                }
+            }
+            Event::StartList => {
+                if most_depth < 3 || depth + 1 != most_depth {
+                    return Err(invalid("unexpected session list"));
+                }
+            }
+            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                if most_depth >= 3 && depth + 1 == most_depth {
+                    return Err(invalid("expected session diagnostic object"));
+                }
+            }
+            Event::EndList | Event::EndMap => {}
+        }
+    }
+    Ok(read_in(frame, limits, alloc)?)
+}
 
 /// Maximum length of a user-provided session name (keeps Unix `sun_path` well below 104 bytes).
 pub const MAX_SESSION_NAME_LEN: usize = 32;
@@ -65,15 +120,30 @@ pub fn workspace_hash_hex(workspace_root: &str) -> [u8; WORKSPACE_HASH_HEX_LEN] 
     let digest = hasher.finalize();
     let full_hex = blaze_hex::encode_array::<32, 64>(&digest);
     let mut out = [0u8; WORKSPACE_HASH_HEX_LEN];
-    out.copy_from_slice(&full_hex[..WORKSPACE_HASH_HEX_LEN]);
+    for (dst, src) in out.iter_mut().zip(full_hex.iter()) {
+        *dst = *src;
+    }
     out
 }
 
-fn validate_workspace_hash_hex(ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN]) -> Result<&str, &'static str> {
+fn session_path(
+    ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN],
+    name: &str,
+    suffix: &str,
+) -> Result<CompactString, &'static str> using alloc: Alloc<'_> {
     if !ws_hex.iter().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
         return Err("workspace hash must be 12 lowercase ASCII hex characters");
     }
-    core::str::from_utf8(ws_hex).map_err(|_| "workspace hash must be valid ASCII")
+    validate_session_name(name)?;
+    let mut out = CompactString::from_str(REPL_SESSION_FOLDER);
+    out.push('/');
+    for &digit in ws_hex {
+        out.push(char::from(digit));
+    }
+    out.push('-');
+    out.push_str(name);
+    out.push_str(suffix);
+    Ok(out)
 }
 
 /// Relative path beneath `~/.blaze/` for the file-backed `.blzrepl` snapshot:
@@ -82,15 +152,7 @@ pub fn session_snapshot_rel(
     ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN],
     name: &str,
 ) -> Result<CompactString, &'static str> using alloc: Alloc<'_> {
-    let ws = validate_workspace_hash_hex(ws_hex)?;
-    validate_session_name(name)?;
-    let mut out = CompactString::from_str(REPL_SESSION_FOLDER);
-    out.push('/');
-    out.push_str(ws);
-    out.push('-');
-    out.push_str(name);
-    out.push_str(".blzrepl");
-    Ok(out)
+    session_path(ws_hex, name, ".blzrepl")
 }
 
 /// Relative path beneath `~/.blaze/` for the optional private `0600` Unix socket:
@@ -99,15 +161,31 @@ pub fn session_socket_rel(
     ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN],
     name: &str,
 ) -> Result<CompactString, &'static str> using alloc: Alloc<'_> {
-    let ws = validate_workspace_hash_hex(ws_hex)?;
-    validate_session_name(name)?;
-    let mut out = CompactString::from_str(REPL_SESSION_FOLDER);
-    out.push('/');
-    out.push_str(ws);
-    out.push('-');
-    out.push_str(name);
-    out.push_str(".sock");
-    Ok(out)
+    session_path(ws_hex, name, ".sock")
+}
+
+/// Validate decoded source before dispatching an eval that may reset the session.
+/// Preserve multiline source and indentation, including CRLF.
+pub fn validate_session_code(code: &str) -> Result<(), &'static str> {
+    if code.chars().any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n')) {
+        return Err("session code contains a control character");
+    }
+    Ok(())
+}
+
+fn session_line<'a>(frame: &'a [u8]) -> Result<&'a [u8], CompactString> using alloc: Alloc<'_> {
+    // The socket reader strips LF itself. Accept its residual CR, but discount
+    // the terminator from the byte budget only when LF proves it is complete.
+    let line = frame.strip_suffix(b"\n").unwrap_or(frame);
+    let payload = line.strip_suffix(b"\r").unwrap_or(line);
+    let charged = if frame.ends_with(b"\n") { payload.len() } else { frame.len() };
+    if charged > MAX_SESSION_FRAME_BYTES {
+        return Err(CompactString::from_str("session frame exceeds MAX_SESSION_FRAME_BYTES"));
+    }
+    if payload.contains(&b'\n') || payload.contains(&b'\r') {
+        return Err(CompactString::from_str("unexpected line break in session frame"));
+    }
+    Ok(payload)
 }
 
 /// Client-to-worker request over the private `0600` Unix domain socket.
@@ -199,6 +277,11 @@ pub fn encode_session_request(
     let mut map = Map::new_in(alloc);
     match req {
         SessionRequest::Eval { code, reset, edition, format } => {
+            let mut left = MAX_SESSION_FRAME_BYTES;
+            if !charge_text(code.as_str(), &mut left) {
+                return Err(CompactString::from_str("session code exceeds MAX_SESSION_FRAME_BYTES"));
+            }
+            validate_session_code(code.as_str()).map_err(|msg| CompactString::from_str(msg))?;
             put_str(&mut map, "op", "eval", &alloc);
             put_str(&mut map, "code", code.as_str(), &alloc);
             map.insert(WireString::from_str_in("reset", alloc), Value::Bool(*reset));
@@ -220,7 +303,9 @@ pub fn encode_session_request(
             }
             Ok(CompactString::from_str(s.as_str()))
         }
-        Err(_) => unreachable!("SessionRequest contains only JSON-safe values"),
+        Err(err) => Err(CompactString::from_str(
+            blaze_own::text::format(alloc, core::format_args!("cannot encode session request: {err}")).as_str(),
+        )),
     }
 }
 
@@ -228,17 +313,18 @@ pub fn encode_session_request(
 pub fn decode_session_request(
     frame: &[u8],
 ) -> Result<SessionRequest, CompactString> using alloc: Alloc<'_> {
-    if frame.len() > MAX_SESSION_FRAME_BYTES {
-        return Err(CompactString::from_str("session frame exceeds MAX_SESSION_FRAME_BYTES"));
-    }
-    let val = read_in(frame, JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, ..JsonLimits::SHIPPED }, alloc)
-        .map_err(|_| CompactString::from_str("invalid JSON in session request"))?;
+    let frame = session_line(frame)?;
+    let val = read_frame(frame, 1).map_err(|err| {
+        CompactString::from_str(blaze_own::text::format(alloc, core::format_args!("{err}")).as_str())
+    })?;
     let cursor = Cursor::root(&val, alloc);
     let mut built: Option<SessionRequest> = None;
     let parsed: Result<(), ShapeError<Alloc<'_>>> = cursor.fields(|f| {
         let req = match f.cursor("op")?.one_of(&["eval", "reset", "close", "ping"])? {
             0 => {
-                let code = f.cursor("code")?.text()?;
+                let source = f.cursor("code")?;
+                let code = source.text()?;
+                validate_session_code(code).map_err(|msg| source.invalid("code", &msg))?;
                 let reset = match f.cursor_opt("reset")? {
                     Some(c) => c.bool()?,
                     None => false,
@@ -251,7 +337,7 @@ pub fn decode_session_request(
                     Some(c) => match c.one_of(&["tab", "tty"])? {
                         0 => OutputFormat::Tab,
                         1 => OutputFormat::Tty,
-                        _ => unreachable!(),
+                        _ => return Err(c.invalid("format", &"unknown output format")),
                     },
                     None => OutputFormat::Tab,
                 };
@@ -265,7 +351,7 @@ pub fn decode_session_request(
             1 => SessionRequest::Reset,
             2 => SessionRequest::Close,
             3 => SessionRequest::Ping,
-            _ => unreachable!(),
+            _ => return Err(cursor.invalid("op", &"unknown session operation")),
         };
         if let Some(old) = replace_linear(&mut built, Some(req)) {
             old.free();
@@ -273,12 +359,12 @@ pub fn decode_session_request(
         Ok(())
     });
     match parsed {
-        Ok(()) => Ok(built.expect("fields callback populated SessionRequest")),
+        Ok(()) => built.ok_or_else(|| CompactString::from_str("session request was not decoded")),
         Err(err) => {
             if let Some(req) = built {
                 req.free();
             }
-            let rendered = blaze_own::format_in!(alloc, "{err}");
+            let rendered = blaze_own::text::format(alloc, core::format_args!("{err}"));
             Err(CompactString::from_str(rendered.as_str()))
         }
     }
@@ -292,6 +378,31 @@ pub fn encode_session_reply(
     let mut map = Map::new_in(alloc);
     match reply {
         SessionReply::Eval(resp) => {
+            if resp.diagnostics.len() > MAX_SESSION_DIAGNOSTICS {
+                return Err(CompactString::from_str("too many session diagnostics"));
+            }
+            // Budget escaped payloads before serialization. The final check also counts keys.
+            let mut left = MAX_SESSION_FRAME_BYTES;
+            let mut charge = |s: &CompactString| {
+                if !charge_text(s.as_str(), &mut left) {
+                    return Err(CompactString::from_str("session response exceeds MAX_SESSION_FRAME_BYTES"));
+                }
+                Ok::<(), CompactString>(())
+            };
+            charge(&resp.stdout)?;
+            charge(&resp.stderr)?;
+            if let Some(value) = &resp.value {
+                charge(value)?;
+            }
+            for diag in resp.diagnostics.iter() {
+                charge(&diag.message)?;
+                if let Some(code) = &diag.code {
+                    charge(code)?;
+                }
+                if let Some(file) = &diag.file {
+                    charge(file)?;
+                }
+            }
             put_str(&mut map, "kind", "eval", &alloc);
             map.insert(WireString::from_str_in("response", alloc), resp.to_value(alloc));
         }
@@ -310,6 +421,10 @@ pub fn encode_session_reply(
         }
         SessionReply::Closed => put_str(&mut map, "kind", "closed", &alloc),
         SessionReply::Error(msg) => {
+            let mut left = MAX_SESSION_FRAME_BYTES;
+            if !charge_text(msg.as_str(), &mut left) {
+                return Err(CompactString::from_str("session error exceeds MAX_SESSION_FRAME_BYTES"));
+            }
             put_str(&mut map, "kind", "error", &alloc);
             put_str(&mut map, "message", msg.as_str(), &alloc);
         }
@@ -323,7 +438,9 @@ pub fn encode_session_reply(
             }
             Ok(CompactString::from_str(s.as_str()))
         }
-        Err(_) => unreachable!("SessionReply contains only JSON-safe values"),
+        Err(err) => Err(CompactString::from_str(
+            blaze_own::text::format(alloc, core::format_args!("cannot encode session reply: {err}")).as_str(),
+        )),
     }
 }
 
@@ -331,22 +448,17 @@ pub fn encode_session_reply(
 pub fn decode_session_reply(
     frame: &[u8],
 ) -> Result<SessionReply, CompactString> using alloc: Alloc<'_> {
-    if frame.len() > MAX_SESSION_FRAME_BYTES {
-        return Err(CompactString::from_str("session reply exceeds MAX_SESSION_FRAME_BYTES"));
-    }
-    let val = read_in(frame, JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, ..JsonLimits::SHIPPED }, alloc)
-        .map_err(|_| CompactString::from_str("invalid JSON in session reply"))?;
+    let frame = session_line(frame)?;
+    let val = read_frame(frame, 4).map_err(|err| {
+        CompactString::from_str(blaze_own::text::format(alloc, core::format_args!("{err}")).as_str())
+    })?;
     let cursor = Cursor::root(&val, alloc);
     let mut built: Option<SessionReply> = None;
     let parsed: Result<(), ShapeError<Alloc<'_>>> = cursor.fields(|f| {
         let reply = match f.cursor("kind")?.one_of(&["eval", "pong", "closed", "error"])? {
             0 => {
                 let rc = f.cursor("response")?;
-                let resp_json = to_string_in(rc.value(), JsonWriteOptions::COMPACT, alloc)
-                    .map_err(|_| rc.invalid("response", &"cannot re-encode response"))?;
-                let resp = decode_eval_response_json(resp_json.as_str())
-                    .map_err(|_| rc.invalid("response", &"invalid EvalResponse payload"))?;
-                SessionReply::Eval(resp)
+                SessionReply::Eval(decode_eval_response(&rc)?)
             }
             1 => SessionReply::Pong {
                 turn: f.take("turn")?,
@@ -359,7 +471,7 @@ pub fn decode_session_reply(
                 let msg = f.cursor("message")?.text()?;
                 SessionReply::Error(CompactString::from_str(msg))
             }
-            _ => unreachable!(),
+            _ => return Err(cursor.invalid("kind", &"unknown session reply kind")),
         };
         if let Some(old) = replace_linear(&mut built, Some(reply)) {
             old.free();
@@ -367,12 +479,12 @@ pub fn decode_session_reply(
         Ok(())
     });
     match parsed {
-        Ok(()) => Ok(built.expect("fields callback populated SessionReply")),
+        Ok(()) => built.ok_or_else(|| CompactString::from_str("session reply was not decoded")),
         Err(err) => {
             if let Some(reply) = built {
                 reply.free();
             }
-            let rendered = blaze_own::format_in!(alloc, "{err}");
+            let rendered = blaze_own::text::format(alloc, core::format_args!("{err}"));
             Err(CompactString::from_str(rendered.as_str()))
         }
     }

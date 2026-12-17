@@ -15,7 +15,7 @@ use crate::crate_scope::{Ready, resolve_by_records};
 use crate::graph::Sysroot;
 use crate::task::Serial;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// A crate that defines the macro as core does (so its `$crate` is this crate) and declares its
 /// own allocator.

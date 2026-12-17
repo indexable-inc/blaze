@@ -216,9 +216,9 @@ No compiler's source or output is a source; every test expectation below is stat
   judges it (rule 4). Open: whether tier two's rules as stated already accept these five, and if
   they do, which tier keeps the default verdict equal to rustc's. The five tests are fixtures either way.
 
-## 10. The lowering (crates/blaze-flow-lower)
+## 10. The lowering (`crates/blaze-borrow/src/lower`)
 
-`lower(body: &BodyView, ck: &Checked, facts: &impl Facts, alloc) -> Result<Lowered, Refusal>`:
+`lower(body: &BodyView, ck: &Checked, facts: &impl LowerFacts, alloc) -> Result<Lowered, Refusal>`:
 one type-checked body in, its flow out, or one typed refusal naming the form and its
 item-relative range. A body is lowered whole or not at all.
 
@@ -235,10 +235,8 @@ What it reads from the type checker (crates/blaze-typeck, lifetime-erased; read 
   `{ writes_lifetimes, self_ref }`; field index by name and field count per variant; whether a type
   parameter is bounded by `Copy`.
 
-What it reads from crates/blaze-build/src/walk.rs: nothing; walk.rs is the code builder's walk of
-the same body, and it duplicates the flow's move analysis: E0382 at `moved()`, per-field init
-bits (`field_bit`) and drop flags, and `needs_drop` by the layout's repr. After the switch the
-builder takes the flow's `Checked` proof and its `drop_kind` per `Drop`, and its own copies go.
+The lowering reads no builder state. The design calls for the builder to consume the flow's
+`Checked` proof and its `drop_kind` per `Drop` so move and initialization analysis run once.
 
 Refused by name (`Form`): closures, async blocks, `.await`, coroutines, unions, `static mut`,
 struct update `..base`, destructuring assignment, bindings under or- and slice patterns, a
@@ -283,17 +281,15 @@ Named questions (their answers' shapes):
 - Not yet: may_dangle, union fields, the per-place `Copy` and `Drop` facts from the type checker;
   tier two is dense (bits per point); a sparse form for large bodies when one is measured.
 
-- crates/blaze-flow-lower (section 10): the lowering. Four fixtures go through the real type
-  checker (moved twice, moved once, move while borrowed, move after last use). Each has a control
-  with a planted bug (`AllCopy`, `NoRelate`) that hides the finding, and each prints the findings
-  it gets. Both crates use blaze-own (no `alloc`).
+- `crates/blaze-borrow/src/lower/mod.rs` (section 10) lowers checked bodies and defines the
+  `AllCopy` and `NoRelate` controls for move and borrow findings.
 - The census over bstd's bodies: crates/blaze-ladder/tests/flow_census.rs. Tier two is dense
   (tens of ms a body sent, debug build): the floor's problem.
 
 ## What the signature must say (H1)
 
-Per fn head, beside its erased types (crates/blaze-flow-lower/src/sig.rs, `SigLife`, is this
-shape and the lowering takes nothing else):
+The signature carries `SigLife` beside the erased types of each function head
+(`crates/blaze-typeck/src/borrow_air/facts.rs`).
 
 - `regions: [Region]`: one per ORIGIN POSITION of each input in order, then of the output. A
   type's positions are counted in pre-order, a node's own before its children's: one per
@@ -313,7 +309,7 @@ field projection relate each field exactly). Per impl head: the regions of its s
 
 The head lowering produces this once, as region columns beside the erased types
 (crates/blaze-typeck/src/regions.rs, region_facts.rs); nothing reads a signature's text for
-lifetimes (`read_signature` is banned: crates/blaze-flow-lower/src/text_reader_ban_tests.rs).
+lifetimes (`read_signature` is banned by `crates/blaze-borrow/src/lower/tests/text_reader_ban_tests.rs`).
 Regions moving into the types themselves, and the one call rule, are end-state.md D156; the
 old call paths are frozen (D190).
 
@@ -334,9 +330,8 @@ old call paths are frozen (D190).
 - Fixtures: crates/blaze-flow/src/tests.rs `signature_*` (ten, by hand-built flows: accept by
   the same lifetime, elision, a declared bound, an implied bound, `&self`, a reborrow through
   `&mut`; refuse the other argument's lifetime, a local's reference, the implied bound reversed;
-  controls `Plant::KnownIgnored` and `Plant::AllKnown`); crates/blaze-flow-lower/src/tests.rs
-  (nine through the real type checker: the reader's rules, each fix with the nearest wrong
-  program, controls `NoKnown`, `TupleUnified`, `HubBothWays`).
+  controls `Plant::KnownIgnored` and `Plant::AllKnown`). The lowering fixtures declare heads in
+  `crates/blaze-borrow/src/lower/tests/region_fixture.rs`.
 
 ## Open
 

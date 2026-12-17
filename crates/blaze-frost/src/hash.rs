@@ -77,7 +77,7 @@ pub fn h3(input: &[u8]) -> Scalar {
     hasher.update(CONTEXT_STRING);
     hasher.update(b"nonce");
     hasher.update(input);
-    let mut digest = hasher.finalize();
+    let mut digest = hasher.finalize_and_clear();
     let scalar = Scalar::reduce_wide(&digest);
     zeroize_bytes(&mut digest);
     scalar
@@ -94,7 +94,7 @@ pub(crate) fn h3_nonce(random_bytes: &[u8; 32], secret: &Scalar) -> Scalar {
     hasher.update(random_bytes);
     hasher.update(&secret_bytes);
     zeroize_bytes(&mut secret_bytes);
-    let mut digest = hasher.finalize();
+    let mut digest = hasher.finalize_and_clear();
     let scalar = Scalar::reduce_wide(&digest);
     zeroize_bytes(&mut digest);
     scalar
@@ -181,7 +181,7 @@ pub(crate) fn derive_nonzero_scalar(
         hasher.update(&participant.to_le_bytes());
         hasher.update(&index.to_le_bytes());
         hasher.update(&counter.to_le_bytes());
-        let mut digest = hasher.finalize();
+        let mut digest = hasher.finalize_and_clear();
         let candidate = Scalar::reduce_wide(&digest);
         zeroize_bytes(&mut digest);
         if !candidate.is_zero() {

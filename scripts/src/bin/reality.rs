@@ -29,7 +29,7 @@ The input is one JSON object (unknown fields refused, Rule 42):
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Write as _},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_cli_spec::blaze_app::{BLAZE_APP, find_subcommand};
@@ -42,6 +42,9 @@ use blaze_script::{
     regex::Regex,
     toml, universal_newlines,
 };
+
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
 
 const SCRIPT: &str = "scripts/src/bin/reality.rs";
 const OUTPUT_PATH: &str = "agents/LIVE_REALITY.md";
@@ -89,7 +92,7 @@ fn read_utf8(root: &Path, rel: &str) -> Result<String, String> {
     let bytes = std::fs::read(&full).map_err(|e| format!("{rel} could not be read: {e}"))?;
     String::from_utf8(bytes)
         .map(universal_newlines)
-        .map_err(|_| format!("{rel} is not valid UTF-8"))
+        .map_err(|e| format!("{rel} is not valid UTF-8: {e}"))
 }
 
 fn push_fmt(out: &mut String, args: fmt::Arguments<'_>) {
@@ -121,68 +124,41 @@ fn compile_regex(pattern: &str) -> Regex {
 
 /// Blanks Rust comments and string/char literals with ASCII spaces while preserving `\n` bytes,
 /// keeping exact byte offsets and line numbers intact for regex and bracket scans.
-fn blank_comments_and_strings(text: &str) -> String {
+fn blank_comments_and_strings(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
-        match byte {
+        let (end, blank) = match byte {
             b'/' if next == Some(b'/') => {
-                let end = text[at..].find('\n').map_or(bytes.len(), |n| at + n);
-                for slot in &mut out[at..end] {
-                    *slot = b' ';
-                }
-                at = end;
+                let tail = bytes.get(at..).ok_or_else(|| format!("invalid line comment offset {at}"))?;
+                (at + tail.iter().position(|&b| b == b'\n').unwrap_or(tail.len()), true)
             }
-            b'/' if next == Some(b'*') => {
-                let end = comment_end(bytes, at);
-                for slot in &mut out[at..end] {
-                    if *slot != b'\n' {
-                        *slot = b' ';
-                    }
-                }
-                at = end.max(at + 2);
-            }
-            b'"' => {
-                let end = string_end(bytes, at + 1);
-                for slot in &mut out[at..end] {
-                    if *slot != b'\n' {
-                        *slot = b' ';
-                    }
-                }
-                at = end.max(at + 1);
-            }
+            b'/' if next == Some(b'*') => (comment_end(bytes, at), true),
+            b'"' => (string_end(bytes, at + 1), true),
             b'\'' => {
                 let end = quote_end(text, at);
-                if end > at + 1 {
-                    for slot in &mut out[at..end] {
-                        if *slot != b'\n' {
-                            *slot = b' ';
-                        }
-                    }
-                }
-                at = end.max(at + 1);
+                (end, end > at + 1)
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
-                let ident_end = at + ident_len(&bytes[at..]);
                 let end = word_end(text, at);
-                if end > ident_end
-                    && bytes[ident_end..end].iter().any(|&b| b == b'"' || b == b'\'')
-                {
-                    for slot in &mut out[at..end] {
-                        if *slot != b'\n' {
-                            *slot = b' ';
-                        }
-                    }
-                }
-                at = end.max(at + 1);
+                let word = bytes.get(at..end).ok_or_else(|| format!("invalid word span {at}..{end}"))?;
+                (end, word.iter().any(|&b| b == b'"' || b == b'\''))
             }
-            _ => at += 1,
+            _ => (at + 1, false),
+        };
+        if blank {
+            let span = out.get_mut(at..end).ok_or_else(|| format!("invalid literal or comment span {at}..{end}"))?;
+            for slot in span {
+                if *slot != b'\n' {
+                    *slot = b' ';
+                }
+            }
         }
+        at = end.max(at + 1);
     }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+    String::from_utf8(out).map_err(|e| format!("blanking comments and literals produced invalid UTF-8: {e}"))
 }
 
 fn is_test_filename(name: &str) -> bool {
@@ -192,54 +168,56 @@ fn is_test_filename(name: &str) -> bool {
         || name.ends_with("_test.rs")
 }
 
-/// Bounded iterative walk of non-test `.rs` files under `base`, sorted deterministically.
-fn collect_rs_files(
+/// Bounded deterministic inventory for both tier sources and Markdown rollups.
+fn collect_files(
     root: &Path,
     base_rel: &str,
-    skip_dirs: &[&str],
+    skip_dir: impl Fn(&str, &str) -> bool,
+    include: impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<String>, String> {
-    let base = root.join(base_rel);
-    if !base.is_dir() {
-        return Err(format!("{base_rel} directory is missing"));
+    let mut base = root.to_path_buf();
+    for component in base_rel.split('/') {
+        base.push(component);
+        let meta = base.symlink_metadata().map_err(|e| format!("{}: {e}", base.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{}: expected a directory, not a link or file", base.display()));
+        }
     }
-    let mut stack: Vec<(PathBuf, String, usize)> = vec![(base, base_rel.to_owned(), 0)];
+    let mut stack = vec![(base_rel.to_owned(), 0)];
     let mut files = Vec::new();
-    while let Some((dir, rel, depth)) = stack.pop() {
+    while let Some((rel, depth)) = stack.pop() {
         if depth > MAX_SCAN_DEPTH {
             return Err(format!("{rel} exceeds max scan depth of {MAX_SCAN_DEPTH}"));
         }
-        let entries =
-            std::fs::read_dir(&dir).map_err(|e| format!("{rel} could not be read: {e}"))?;
-        let mut child_dirs = Vec::new();
-        let mut child_files = Vec::new();
+        let entries = std::fs::read_dir(root.join(&rel)).map_err(|e| format!("{rel}: {e}"))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("{rel}: {e}"))?;
-            let Ok(ft) = entry.file_type() else { continue };
+            let ft = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
             if ft.is_symlink() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if ft.is_dir() {
-                if !skip_dirs.contains(&name.as_str()) {
-                    child_dirs.push((entry.path(), format!("{rel}/{name}")));
-                }
-            } else if ft.is_file() && name.ends_with(".rs") && !is_test_filename(&name) {
-                child_files.push(format!("{rel}/{name}"));
+            let name = entry.file_name().into_string().map_err(|bad| format!("{rel}: non-UTF-8 name {bad:?}"))?;
+            if ft.is_dir() && !skip_dir(&rel, &name) {
+                stack.push((format!("{rel}/{name}"), depth + 1));
+            } else if ft.is_file() && include(&rel, &name) {
+                files.push(format!("{rel}/{name}"));
             }
-        }
-        child_files.sort();
-        files.extend(child_files);
-        child_dirs.sort_by(|a, b| b.1.cmp(&a.1));
-        for (path, child_rel) in child_dirs {
-            stack.push((path, child_rel, depth + 1));
         }
     }
     files.sort();
     Ok(files)
 }
 
+fn collect_rs_files(root: &Path, base_rel: &str, skip_dirs: &[&str]) -> Result<Vec<String>, String> {
+    collect_files(
+        root, base_rel,
+        |_, name| skip_dirs.contains(&name),
+        |_, name| name.ends_with(".rs") && !is_test_filename(name),
+    )
+}
+
 fn line_index_at(text: &str, byte_offset: usize) -> usize {
-    text[..byte_offset].bytes().filter(|&b| b == b'\n').count()
+    text.bytes().take(byte_offset).filter(|&b| b == b'\n').count()
 }
 
 // ---------------------------------------------------------------------------
@@ -347,7 +325,7 @@ fn collect_inventory(root: &Path) -> Result<Inventory, String> {
         format!("Cargo.toml:{line}:{col}: {}", e.what)
     })??;
 
-    let w2_members = if root.join(APPS_MANIFEST).is_file() {
+    let w2_members = if root.join(APPS_MANIFEST).try_exists().map_err(|e| format!("{APPS_MANIFEST}: {e}"))? {
         let apps_text = read_utf8(root, APPS_MANIFEST)?;
         let w2_dirs = expand_member_dirs(root, "apps", &apps_text)?;
         let count = w2_dirs.len();
@@ -389,7 +367,7 @@ fn collect_inventory(root: &Path) -> Result<Inventory, String> {
             inv.other += 1;
         }
     }
-    inv.bstd_clean = inv.total_members.saturating_sub(inv.std_allow_rust + inv.std_vendored);
+    inv.bstd_clean = inv.total_members.saturating_sub(inv.std_allow_rust).saturating_sub(inv.std_vendored);
     inv.homes = count_ledger_rows(root, HOMES_PATH)?;
     inv.switches = count_ledger_rows(root, SWITCHES_PATH)?;
     inv.orphans = count_ledger_rows(root, ORPHANS_PATH)?;
@@ -408,27 +386,28 @@ struct TierRow {
 }
 
 fn parse_tier_names(seam_text: &str) -> Result<Vec<String>, String> {
-    let code = blank_comments_and_strings(seam_text);
+    let code = blank_comments_and_strings(seam_text).map_err(|e| format!("{TIER_SEAM_PATH}: {e}"))?;
     let enum_re = compile_regex(r"\bpub\s+enum\s+TierName\b");
     let Some(found) = enum_re.find(&code) else {
         return Err(format!("{TIER_SEAM_PATH}: `pub enum TierName` not found"));
     };
-    let Some(rel_open) = code[found.end()..].find('{') else {
+    let Some(rel_open) = code.get(found.end()..).and_then(|tail| tail.find('{')) else {
         return Err(format!("{TIER_SEAM_PATH}: `pub enum TierName` has no opening `{{`"));
     };
     let open = found.end() + rel_open;
     let Some(close) = close_of(&code, open) else {
         return Err(format!("{TIER_SEAM_PATH}: `pub enum TierName` has no closing `}}`"));
     };
-    let body = &code[open + 1..close];
+    let body = code.get(open + 1..close)
+        .ok_or_else(|| format!("{TIER_SEAM_PATH}: invalid TierName body offsets"))?;
     let mut variants = Vec::new();
     for part in body.split(',') {
         let mut rest = part.trim();
         while rest.starts_with('#') {
-            if let Some(bracket) = rest.find('[')
-                && let Some(end) = close_of(rest, bracket)
-            {
-                rest = rest[end + 1..].trim();
+            if let Some(end) = rest.find('[').and_then(|bracket| close_of(rest, bracket)) {
+                rest = rest.get(end + 1..)
+                    .ok_or_else(|| format!("{TIER_SEAM_PATH}: invalid TierName attribute offset"))?
+                    .trim();
             } else {
                 break;
             }
@@ -438,7 +417,8 @@ fn parse_tier_names(seam_text: &str) -> Result<Vec<String>, String> {
         }
         let len = ident_len(rest.as_bytes());
         if len > 0 {
-            variants.push(rest[..len].to_owned());
+            let name = rest.get(..len).ok_or_else(|| format!("{TIER_SEAM_PATH}: invalid TierName identifier length"))?;
+            variants.push(name.to_owned());
         }
     }
     if variants.is_empty() {
@@ -463,22 +443,24 @@ fn scan_tier_impls(root: &Path, tests: &Tests) -> Result<BTreeMap<String, Vec<St
         if file_tests.whole {
             continue;
         }
-        let code = blank_comments_and_strings(&text);
+        let code = blank_comments_and_strings(&text).map_err(|e| format!("{rel}: {e}"))?;
         for m in impl_re.find_iter(&code) {
             let line = line_index_at(&code, m.start());
             if file_tests.test.get(line).copied().unwrap_or(false) {
                 continue;
             }
-            let Some(rel_open) = code[m.end()..].find('{') else { continue };
-            if code[m.end()..m.end() + rel_open].contains(';') {
+            let tail = code.get(m.end()..).ok_or_else(|| format!("{rel}: invalid Tier impl offset"))?;
+            let Some((header, _)) = tail.split_once('{') else { continue };
+            if header.contains(';') {
                 continue;
             }
-            let open = m.end() + rel_open;
+            let open = m.end() + header.len();
             let Some(close) = close_of(&code, open) else { continue };
-            if let Some(cap) = name_re.captures(&code[open + 1..close])
-                && let Some(variant) = cap.get(1)
-            {
-                found.entry(variant.as_str().to_owned()).or_default().insert(rel.clone());
+            let body = code.get(open + 1..close).ok_or_else(|| format!("{rel}: invalid Tier impl body offsets"))?;
+            if let Some(cap) = name_re.captures(body) {
+                if let Some(variant) = cap.get(1) {
+                    found.entry(variant.as_str().to_owned()).or_default().insert(rel.clone());
+                }
             }
         }
     }
@@ -506,7 +488,7 @@ fn scan_cli_tiers(
         if file_tests.whole {
             continue;
         }
-        let code = blank_comments_and_strings(&text);
+        let code = blank_comments_and_strings(&text).map_err(|e| format!("{rel}: {e}"))?;
         let short = rel.strip_prefix("crates/blaze-cli/src/").unwrap_or(&rel);
         for cap in tier_dispatch_re.captures_iter(&code) {
             let Some(whole) = cap.get(0) else { continue };
@@ -637,7 +619,9 @@ fn inspect_pin_json(path: &str, value: &Value) -> Result<PinInfo, String> {
                 reasons.insert("targets empty");
             }
             Value::List(l) => live_targets = l.len(),
-            _ => {}
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
+                return Err(format!("{path}: targets must be an object or list"));
+            }
         }
     } else if let Some(Value::Map(platforms)) = value.get("platforms") {
         if platforms.is_empty() {
@@ -679,7 +663,7 @@ fn inspect_pin_json(path: &str, value: &Value) -> Result<PinInfo, String> {
                     stack.push(item);
                 }
             }
-            _ => {}
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {}
         }
     }
 
@@ -717,8 +701,7 @@ struct DocsRollup {
 
 fn parse_doc_front_matter(text: &str) -> Option<(&str, bool)> {
     let rest = text.strip_prefix("---\n")?;
-    let end = rest.find("\n---\n")?;
-    let fm = &rest[..end];
+    let (fm, _) = rest.split_once("\n---\n")?;
     let mut status: Option<&str> = None;
     let mut has_unbuilt = false;
     for line in fm.split('\n') {
@@ -735,65 +718,25 @@ fn parse_doc_front_matter(text: &str) -> Option<(&str, bool)> {
 }
 
 fn collect_docs_rollup(root: &Path) -> Result<DocsRollup, String> {
-    let docs_root = root.join("docs");
-    if !docs_root.is_dir() {
-        return Err("docs directory is missing".to_owned());
-    }
-    let index_path = docs_root.join("README.md");
-    let upstream_path = docs_root.join("upstream");
-    let mut stack: Vec<(PathBuf, usize)> = vec![(docs_root, 0)];
+    let files = collect_files(
+        root, "docs",
+        |dir, name| dir == "docs" && name == "upstream",
+        |dir, name| name.ends_with(".md") && !(dir == "docs" && name == "README.md"),
+    )?;
     let mut rollup = DocsRollup::default();
-
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_SCAN_DEPTH {
-            return Err(format!("docs walk exceeds max depth of {MAX_SCAN_DEPTH}"));
-        }
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| format!("{} could not be read: {e}", dir.display()))?;
-        let mut child_dirs = Vec::new();
-        let mut child_files = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
-                if path != upstream_path {
-                    child_dirs.push(path);
+    for rel in files {
+        let text = read_utf8(root, &rel)?;
+        match parse_doc_front_matter(&text) {
+            Some(("current", _)) => rollup.current += 1,
+            Some(("plan", has_unbuilt)) => {
+                rollup.plan += 1;
+                if has_unbuilt {
+                    rollup.plan_with_unbuilt += 1;
                 }
-            } else if ft.is_file()
-                && path != index_path
-                && path.extension().is_some_and(|ext| ext == "md")
-            {
-                child_files.push(path);
             }
-        }
-        child_files.sort();
-        for path in child_files {
-            let bytes = std::fs::read(&path)
-                .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
-            let text = universal_newlines(
-                String::from_utf8(bytes)
-                    .map_err(|_| format!("{} is not valid UTF-8", path.display()))?,
-            );
-            match parse_doc_front_matter(&text) {
-                Some(("current", _)) => rollup.current += 1,
-                Some(("plan", has_unbuilt)) => {
-                    rollup.plan += 1;
-                    if has_unbuilt {
-                        rollup.plan_with_unbuilt += 1;
-                    }
-                }
-                Some(("record", _)) => rollup.record += 1,
-                Some(("superseded", _)) => rollup.superseded += 1,
-                _ => rollup.other += 1,
-            }
-        }
-        child_dirs.sort();
-        for path in child_dirs.into_iter().rev() {
-            stack.push((path, depth + 1));
+            Some(("record", _)) => rollup.record += 1,
+            Some(("superseded", _)) => rollup.superseded += 1,
+            Some(_) | None => rollup.other += 1,
         }
     }
     Ok(rollup)
@@ -924,7 +867,7 @@ fn render_reality(root: &Path) -> Result<String, String> {
     out.push('\n');
 
     // (d) Active Pins
-    let short_llvm = &LLVM_COMMIT[..LLVM_COMMIT.len().min(SHORT_COMMIT_LEN)];
+    let short_llvm: String = LLVM_COMMIT.chars().take(SHORT_COMMIT_LEN).collect();
     push_fmt(&mut out, format_args!("## Active Pins (`blaze_pins` & `pins/*.json`)\n"));
     push_fmt(
         &mut out,
@@ -1050,7 +993,7 @@ fn write_reality(root: &Path) -> Result<usize, String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating directory {}: {e}", parent.display()))?;
     }
-    std::fs::write(&out_path, content.as_bytes())
+    atomic::write(&out_path, content.as_bytes())
         .map_err(|e| format!("{OUTPUT_PATH} could not be written: {e}"))?;
     Ok(lines)
 }
@@ -1114,10 +1057,10 @@ fn main_with(args: &Args) {
 
 fn put_file(root: &Path, rel: &str, content: &str) {
     let full = root.join(rel);
-    if let Some(parent) = full.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        fail(SCRIPT, &format!("selftest mkdir {}: {e}", parent.display()));
+    if let Some(parent) = full.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            fail(SCRIPT, &format!("selftest mkdir {}: {e}", parent.display()));
+        }
     }
     if let Err(e) = std::fs::write(&full, content) {
         fail(SCRIPT, &format!("selftest write {rel}: {e}"));
@@ -1318,21 +1261,23 @@ fn selftest() {
     build_fixture_repo(tmp.path());
 
     let tiers = collect_tiers(tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));
-    expect(SCRIPT, tiers.len() == 3, &format!("expected 3 tiers, got {}", tiers.len()));
+    let [reference, fast, optimizer] = tiers.as_slice() else {
+        fail(SCRIPT, &format!("expected 3 tiers, got {}", tiers.len()));
+    };
     expect(
         SCRIPT,
-        tiers[0].name == "Reference" && tiers[0].impl_files == ["crates/blaze-emit/src/tier.rs"] && tiers[0].cli_files == ["run_parent.rs"],
-        &format!("Reference row mismatch: {:?}", tiers[0]),
+        reference.name == "Reference" && reference.impl_files == ["crates/blaze-emit/src/tier.rs"] && reference.cli_files == ["run_parent.rs"],
+        &format!("Reference row mismatch: {:?}", reference),
     );
     expect(
         SCRIPT,
-        tiers[1].name == "Fast" && tiers[1].impl_files == ["crates/blaze-emit/src/compose/fast.rs"] && tiers[1].cli_files.is_empty(),
-        &format!("Fast row mismatch: {:?}", tiers[1]),
+        fast.name == "Fast" && fast.impl_files == ["crates/blaze-emit/src/compose/fast.rs"] && fast.cli_files.is_empty(),
+        &format!("Fast row mismatch: {:?}", fast),
     );
     expect(
         SCRIPT,
-        tiers[2].name == "Optimizer" && tiers[2].impl_files == ["crates/blaze-emit/src/opt/mod.rs"] && tiers[2].cli_files == ["run_parent.rs"],
-        &format!("Optimizer row mismatch: {:?}", tiers[2]),
+        optimizer.name == "Optimizer" && optimizer.impl_files == ["crates/blaze-emit/src/opt/mod.rs"] && optimizer.cli_files == ["run_parent.rs"],
+        &format!("Optimizer row mismatch: {:?}", optimizer),
     );
 
     let written_lines = write_reality(tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));
@@ -1454,9 +1399,7 @@ std-allow-rust = ["h-app"]
         "crates/apps/harness/vendor/Cargo.toml",
         "crates/poc/blaze-cad/Cargo.toml",
     ] {
-        let full = nested_tmp.path().join(rel);
-        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        std::fs::write(&full, "[package]\nname = \"x\"\n").unwrap();
+        put_file(nested_tmp.path(), rel, "[package]\nname = \"x\"\n");
     }
     let w1_expanded = expand_member_dirs(nested_tmp.path(), "", w1_nested).unwrap_or_else(|e| fail(SCRIPT, &e));
     let w2_expanded = expand_member_dirs(nested_tmp.path(), "apps", w2_nested).unwrap_or_else(|e| fail(SCRIPT, &e));
@@ -1484,9 +1427,10 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("non-UTF-8 argument {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

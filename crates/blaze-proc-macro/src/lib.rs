@@ -23,9 +23,52 @@
 #[doc(hidden)]
 pub use bstd;
 
+#[cfg(test)]
+trait TestValue {
+    type Value;
+
+    #[track_caller]
+    fn required(self, message: &str) -> Self::Value;
+}
+
+#[cfg(test)]
+impl<T> TestValue for Option<T> {
+    type Value = T;
+
+    fn required(self, message: &str) -> T {
+        match self {
+            Some(value) => value,
+            None => panic!("{message}"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<T, E: core::fmt::Debug> TestValue for Result<T, E> {
+    type Value = T;
+
+    fn required(self, message: &str) -> T {
+        match self {
+            Ok(value) => value,
+            Err(error) => panic!("{message}: {error:?}"),
+        }
+    }
+}
+
+/// A wire offset that cannot fit the host lies beyond every valid slice.
+pub(crate) fn wide(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Host lengths saturate above every supported record limit.
+pub(crate) fn wire_len(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
 // Without `runtime`: a module's identity and key, the module store's lookup, the expansion
 // record's key and lookup.
 pub mod comptime_patch;
+pub mod include_reads;
 pub mod machine;
 pub mod module;
 pub mod package_env;

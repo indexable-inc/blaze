@@ -99,7 +99,18 @@ EOF
     "$work/$2-bin$suffix" || status=$?
     test "$status" -eq "$((${3:-0} + ${4:-0}))"
 }
+: > "$work/first"  # Older Stage-0 prerequisite for the freshness probe below.
 program 4 first
+# With all shard outputs present, changing only the embedded toolchain pin
+# must make the emission stale. Simulate the change without editing the pin.
+emission_current() {
+    "$make_cmd" -q OUT="$work/first" SHARDS=2 -o "$work/first" \
+        -o "$work/first.stage1/graph.mk" "$@" "$work/first.stage1/shards-2/shards.list"
+}
+emission_current
+pin_status=0
+emission_current -W ../../crates/blaze-toolchain/PINNED || pin_status=$?
+test "$pin_status" -eq 1
 program 0 second
 cmp "$work/first-bin" "$work/second-bin"
 set -- "$work"/cache/bin/*.sha256

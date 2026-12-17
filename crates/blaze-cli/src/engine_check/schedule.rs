@@ -1,9 +1,12 @@
 //! The scheduler owns priority and producer completion. The engine alone decides whether a
 //! released row stands, needs revalidation, or must run. All tables here are request-local.
+use bstd::int::{Int as _, idx};
 use blaze_build::compiled_world::{DagBuilder, KahnLptScheduler, NodeId, PriorityMode, ScheduleMode};
 use blaze_drive::view::{UnitView, ViewKey, at_view};
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::mem::Frame;
 
@@ -23,8 +26,8 @@ fn private_function(view: blaze_surface::FileItemsView<'_>, entry: blaze_surface
         // A root main can expand implicitly (work::may_expand_view).
         && !(item.parent.is_none() && entry.name == "main")
         && view.attrs(item).len() == 0
-        && item.parent.is_none_or(|parent| {
-            view.item(parent).is_some_and(|entry| entry.item.kind() == blaze_surface::ItemKind::Module)
+        && item.parent.map_or(true, |parent| {
+            view.item(parent).map_or(false, |entry| entry.item.kind() == blaze_surface::ItemKind::Module)
         })
 }
 
@@ -64,7 +67,7 @@ pub(crate) fn private_heads<'a>(
 }
 
 #[test]
-fn only_unattributed_private_free_functions_yield_to_api_heads() {
+fn only_unattributed_private_free_functions_yield_to_api_heads() -> Result<(), std::string::String> {
     let text = "fn hidden() {} pub(crate) fn local() {} pub fn api() {} type Alias = u8;
                 pub use api as exported; impl S { fn method() {} } #[expand] fn entry() {}
                 fn nested() { struct Local; } fn main() {}
@@ -73,11 +76,12 @@ fn only_unattributed_private_free_functions_yield_to_api_heads() {
     let alloc = blaze_own::testing::heap().alloc();
     let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, alloc);
     let bytes = outline.to_file_items(text, blaze_ids::ContentId::of("head tiers", text.as_bytes()), alloc)
-        .expect("serialize outline");
-    let view = blaze_surface::FileItemsView::read(&bytes).expect("open outline");
+        .map_err(|err| std::format!("serialize outline: {err:?}"))?;
+    let view = blaze_surface::FileItemsView::read(&bytes).map_err(|err| std::format!("open outline: {err:?}"))?;
     let private: std::vec::Vec<_> = view.items().filter(|entry| private_function(view, *entry))
         .map(|entry| entry.name).collect();
     assert_eq!(private.as_slice(), &["hidden", "local", "restricted"]);
+    Ok(())
 }
 
 struct Row {
@@ -92,14 +96,14 @@ struct Row {
 
 struct Tasks {
     ids: HashMap<Name, NodeId, Heap>,
-    rows: Vec<Row, Heap>,
+    rows: Guarded<'static, CapVec<Row>>,
     // Each file's scope and impl producers, including shared files. A newly discovered
     // module inherits its unit root's producers without walking the workspace again.
     owners: HashMap<Name, core::ops::Range<usize>, Heap>,
-    producers: Vec<(NodeId, NodeId, usize), Heap>,
+    producers: Guarded<'static, CapVec<(NodeId, NodeId, usize)>>,
     list: CrateList<'static>,
     view_index: Option<UnitViews<'static>>,
-    views: Vec<Option<ViewKey>, Heap>,
+    views: Guarded<'static, CapVec<Option<ViewKey>>>,
 }
 
 // Reuse the maps across the initial file walk. A Frame retains every allocation until
@@ -126,16 +130,19 @@ pub(super) struct Schedule {
     scheduler: KahnLptScheduler<Heap>,
     tasks: Tasks,
     added_body_owners: HashMap<Name, Name, Heap>,
-    claimed: Vec<NodeId, Heap>,
+    claimed: Guarded<'static, CapVec<NodeId>>,
     next: u32,
     selective: bool,
 }
 
 impl Tasks {
-    fn record(&mut self, id: NodeId, name: Name, stage: Stage, bytes: u64) {
-        debug_assert_eq!(id.0 as usize, self.rows.len());
+    fn record(&mut self, id: NodeId, name: Name, stage: Stage, bytes: u64) -> Result<(), CliError> {
+        if idx(id.0) != self.rows.0.len() {
+            return Err(CliError::Text { what: "non-contiguous check schedule node" });
+        }
         self.ids.insert(name, id);
-        self.rows.push(Row { name, stage, bytes, longest_body: 0, order: None });
+        with alloc = self.rows.1 { self.rows.0.push(Row { name, stage, bytes, longest_body: 0, order: None }); }
+        Ok(())
     }
 
     /// Read item spans once per file. The persisted part's place is the corresponding
@@ -161,36 +168,38 @@ impl Tasks {
         spans.clear();
         heads.clear();
         let mut mean = 1;
-        if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name)
-            && let Ok(record) = &outlined[at].made
-        {
-            let view = crate::engine_tasks::outline_items(record)?;
-            let mut total = 0u64;
-            for entry in view.items() {
-                let item = entry.item;
-                let body = u64::from(item.body.unwrap_or(item.range).len()).max(1);
-                total += body;
-                spans.insert(item.range.start, (u64::from(item.signature.len()).max(1), body));
-            }
-            mean = (total / (view.len() as u64).max(1)).max(1);
-            for part in record.parts.iter().filter(|p| matches!(p.name.kind, Kind::Signature | Kind::BodyCheck)) {
-                parts.insert(part.name, part.place);
-            }
-            // The first cfg holder keeps the base name. Only additional holders need
-            // view hashing. Build one collision index only if an extra view is needed.
-            if plan.iter().any(|p| p.name.kind == Kind::BodyCheck && !parts.contains_key(&p.name)) {
-                let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, *self.views.allocator()));
-                for &(_, _, c) in &self.producers[producers.clone()] {
-                    let view = *self.views[c].get_or_insert_with(|| index.view(c));
-                    for part in record.parts.iter().filter(|p| p.name.kind == Kind::BodyCheck) {
-                        parts.insert(at_view(part.name, UnitView::At(view)), part.place);
+        if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name) {
+            if let Ok(record) = &outlined[at].made {
+                let view = crate::engine_tasks::outline_items(record)?;
+                let mut total = 0u64;
+                for entry in view.items() {
+                    let item = entry.item;
+                    let body = u64::from(item.body.unwrap_or(item.range).len()).max(1);
+                    total = total.checked_add(body).ok_or(CliError::Text { what: "outline body size overflow" })?;
+                    spans.insert(item.range.start, (u64::from(item.signature.len()).max(1), body));
+                }
+                mean = (total / view.len().widen_to::<u64>().max(1)).max(1);
+                for part in record.parts.iter().filter(|p| matches!(p.name.kind, Kind::Signature | Kind::BodyCheck)) {
+                    parts.insert(part.name, part.place);
+                }
+                // The first cfg holder keeps the base name. Only additional holders need
+                // view hashing. Build one collision index only if an extra view is needed.
+                if plan.iter().any(|p| p.name.kind == Kind::BodyCheck && !parts.contains_key(&p.name)) {
+                    let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, self.views.1));
+                    for &(_, _, c) in self.producers.0.get(producers.clone()).ok_or(CliError::Text { what: "invalid view producers" })? {
+                        let slot = self.views.0.get_mut(c).ok_or(CliError::Text { what: "invalid check schedule view" })?;
+                        let view = *slot.get_or_insert_with(|| index.view(c));
+                        for part in record.parts.iter().filter(|p| p.name.kind == Kind::BodyCheck) {
+                            parts.insert(at_view(part.name, UnitView::At(view)), part.place);
+                        }
                     }
                 }
             }
         }
         for kind in [Kind::Signature, Kind::BodyCheck] {
             deps.clear();
-            deps.extend(self.producers[producers.clone()].iter().map(|&(scope, table, _)| {
+            let sources = self.producers.0.get(producers.clone()).ok_or(CliError::Text { what: "invalid task producers" })?;
+            deps.extend(sources.iter().map(|&(scope, table, _)| {
                 if kind == Kind::Signature { scope } else { table }
             }));
             for task in plan.iter().filter(|p| p.name.kind == kind) {
@@ -201,26 +210,30 @@ impl Tasks {
                     let (head, body) = place.and_then(|at| spans.get(at)).copied().unwrap_or((mean, mean));
                     let bytes = if kind == Kind::Signature { head } else { body };
                     let initial = deps.len();
-                    if kind == Kind::BodyCheck && let Some(&sig) = place.and_then(|at| heads.get(at)) {
-                        deps.push(sig);
+                    if kind == Kind::BodyCheck {
+                        if let Some(&sig) = place.and_then(|at| heads.get(at)) {
+                            deps.push(sig);
+                        }
                     }
                     // Calls establish demand, not execution order. Even mutually recursive
                     // bodies are independent roots with their own producer prerequisites.
                     let root = kind == Kind::BodyCheck
-                        && reachable.is_some_and(|names| names.binary_search(&task.name).is_ok());
+                        && reachable.map_or(false, |names| names.binary_search(&task.name).is_ok());
                     let id = add(bytes, deps, root)?;
                     if kind == Kind::BodyCheck {
                         for dep in deps.iter() {
-                            let row = &mut self.rows[dep.0 as usize];
+                            let row = self.rows.0.get_mut(idx(dep.0)).ok_or(CliError::Text { what: "invalid schedule dependency" })?;
                             row.longest_body = row.longest_body.max(bytes);
                         }
                     }
                     deps.truncate(initial);
-                    self.record(id, task.name, task.phase.stage, bytes);
+                    self.record(id, task.name, task.phase.stage, bytes)?;
                     id
                 };
-                if kind == Kind::Signature && let Some(&at) = place {
-                    heads.insert(at, id);
+                if kind == Kind::Signature {
+                    if let Some(&at) = place {
+                        heads.insert(at, id);
+                    }
                 }
             }
         }
@@ -244,22 +257,23 @@ impl Schedule {
         let mut roots = Vec::new_in(frame);
         let mut tasks = Tasks {
             ids: HashMap::with_capacity_in(planned.len(), alloc),
-            rows: Vec::with_capacity_in(planned.len(), alloc),
+            rows: with alloc = alloc { guard(CapVec::with_capacity(planned.len()), alloc) },
             owners: HashMap::with_capacity_in(index.file_members_index.len(), alloc),
-            producers: Vec::with_capacity_in(index.file_members_flat.len(), alloc),
+            producers: with alloc = alloc { guard(CapVec::with_capacity(index.file_members_flat.len()), alloc) },
             list: *list,
             view_index: None,
-            views: Vec::from_elem_in(None, index.scope_names.len(), alloc),
+            views: with alloc = alloc { guard(CapVec::from_elem(None, index.scope_names.len()), alloc) },
         };
         let count = index.scope_names.len();
         let mut bytes = Vec::from_elem_in(1u64, count, frame);
         for (fi, &(file, _, _)) in index.file_members_index.iter().enumerate() {
-            if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name)
-                && let Ok(record) = &outlined[at].made
-            {
-                let size = record.payload_bytes()?.len() as u64;
-                for &owner in index.file_members_at(fi) {
-                    bytes[owner as usize] += size;
+            if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name) {
+                if let Ok(record) = &outlined[at].made {
+                    let size = record.payload_bytes()?.len().widen_to::<u64>();
+                    for &owner in index.file_members_at(fi) {
+                        let total = bytes.get_mut(idx(owner)).ok_or(CliError::Text { what: "invalid outline owner" })?;
+                        *total = total.checked_add(size).ok_or(CliError::Text { what: "outline payload size overflow" })?;
+                    }
                 }
             }
         }
@@ -268,51 +282,55 @@ impl Schedule {
         let mut active = Vec::from_elem_in(false, count, frame);
         for task in planned.iter().filter(|p| p.phase.stage == Stage::Names) {
             if let Ok(at) = index.scope_by_name.binary_search_by_key(&task.name, |&(name, _)| name) {
-                active[index.scope_by_name[at].1 as usize] = true;
+                *active.get_mut(idx(index.scope_by_name[at].1))
+                    .ok_or(CliError::Text { what: "invalid active scope index" })? = true;
             }
         }
         let mut units = Vec::with_capacity_in(count, frame);
-        for (c, &cost) in bytes.iter().enumerate() {
+        for (c, (&cost, &name)) in bytes.iter().zip(index.scope_names.iter()).enumerate() {
             let scope = builder.add_node(cost);
-            tasks.record(scope, index.scope_names[c], Stage::Names, cost);
+            tasks.record(scope, name, Stage::Names, cost)?;
             let table = builder.add_node(cost);
-            tasks.record(table, index.impl_names[c], Stage::Heads, cost);
+            let &table_name = index.impl_names.get(c).ok_or(CliError::Text { what: "missing check schedule impl table" })?;
+            tasks.record(table, table_name, Stage::Heads, cost)?;
             units.push((scope, table));
         }
         let mut direct = Vec::new_in(frame);
-        for (c, &(scope, table)) in units.iter().enumerate() {
+        for (c, (&(scope, table), &is_active)) in units.iter().zip(active.iter()).enumerate() {
             builder.add_edge(scope, table).map_err(EngineCheckError::Schedule)?;
-            if active[c] {
+            if is_active {
                 direct.clear();
                 direct.extend(crate::engine_names::edges_listed(list, c));
                 direct.sort_unstable();
                 direct.dedup();
                 for &dep in &direct {
-                    builder.add_edge(units[dep].0, scope).map_err(EngineCheckError::Schedule)?;
+                    let producer = units.get(dep).ok_or(CliError::Text { what: "invalid direct dependency in check schedule" })?;
+                    builder.add_edge(producer.0, scope).map_err(EngineCheckError::Schedule)?;
                 }
             }
             // Ordinary complete closures now reach the table through the owner's scope.
             // Target toolchain tables additionally read implicit sysroot scopes. For a
             // partial edit, a standing scope can cut the path to another planned producer.
             let closure = index.closure_slice(c);
-            if list.toolchain(c) || !active[c] || closure.iter().any(|&dep| !active[dep as usize]) {
+            if list.toolchain(c) || !is_active || closure.iter().any(|&dep| active.get(idx(dep)) != Some(&true)) {
                 for &dep in closure {
-                    if dep as usize != c {
-                        builder.add_edge(units[dep as usize].0, table).map_err(EngineCheckError::Schedule)?;
+                    if idx(dep) != c {
+                        let unit = units.get(idx(dep)).ok_or(CliError::Text { what: "invalid check schedule closure" })?;
+                        builder.add_edge(unit.0, table).map_err(EngineCheckError::Schedule)?;
                     }
                 }
             }
         }
         for (fi, &(file, _, _)) in index.file_members_index.iter().enumerate() {
-            let start = tasks.producers.len();
-            tasks.producers.extend(index.file_members_at(fi).iter().map(|&c| {
-                let (scope, table) = units[c as usize];
-                (scope, table, c as usize)
-            }));
-            tasks.owners.insert(file, start..tasks.producers.len());
+            let start = tasks.producers.0.len();
+            for &c in index.file_members_at(fi) {
+                let &(scope, table) = units.get(idx(c)).ok_or(CliError::Text { what: "invalid schedule file member" })?;
+                with alloc = tasks.producers.1 { tasks.producers.0.push((scope, table, idx(c))); }
+            }
+            tasks.owners.insert(file, start..tasks.producers.0.len());
         }
         let mut scratch = FileScratch::new(frame);
-        for group in planned.chunk_by(|a, b| a.file == b.file) {
+        for group in crate::adjacent_runs(planned, |a, b| a.file == b.file) {
             tasks.file(group, outlined, reachable, None, &mut scratch, |weight, deps, root| {
                 let id = builder.add_node(weight);
                 for &dep in deps {
@@ -332,11 +350,11 @@ impl Schedule {
             scheduler,
             tasks,
             added_body_owners: HashMap::new_in(alloc),
-            claimed: Vec::new_in(alloc),
+            claimed: guard(CapVec::new(), alloc),
             next: 0,
             selective: reachable.is_some(),
         };
-        schedule.poll();
+        schedule.poll()?;
         #[cfg(test)]
         super::r4_tests::reachability::observe_schedule(&schedule, planned);
         Ok(schedule)
@@ -364,14 +382,16 @@ impl Schedule {
         owner: Option<Name>,
         frame: &Frame,
     ) -> Result<(), CliError> {
-        debug_assert!(now.iter().all(|p| p.file == file));
-        let first = self.tasks.rows.len();
+        if now.iter().any(|p| p.file != file) {
+            return Err(CliError::Text { what: "mixed files in check schedule admission" });
+        }
+        let first = self.tasks.rows.0.len();
         self.tasks.file(now, outlined, reachable, owner, &mut FileScratch::new(frame), |weight, deps, root| {
             self.scheduler.add_node_with_deps(weight, deps, root).map_err(EngineCheckError::Schedule)
         })?;
         let owner = if self.tasks.owners.contains_key(&file) { Some(file) } else { owner };
         if let Some(owner) = owner {
-            for row in &self.tasks.rows[first..] {
+            for row in self.tasks.rows.0.iter().skip(first) {
                 if row.stage == Stage::Bodies {
                     self.added_body_owners.insert(row.name, owner);
                 }
@@ -384,12 +404,13 @@ impl Schedule {
         self.added_body_owners.get(&name).copied()
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self) -> Result<(), CliError> {
         while let Some(id) = self.scheduler.poll_ready() {
-            self.tasks.rows[id.0 as usize].order = Some(self.next);
-            self.next += 1;
-            self.claimed.push(id);
+            self.tasks.rows.0.get_mut(idx(id.0)).ok_or(CliError::Text { what: "invalid ready schedule node" })?.order = Some(self.next);
+            self.next = self.next.checked_add(1).ok_or(CliError::Text { what: "schedule order exceeds u32" })?;
+            with alloc = self.claimed.1 { self.claimed.0.push(id); }
         }
+        Ok(())
     }
 
     /// A poll claims a row for the coordinator, not a worker slot. Retire it only when
@@ -398,12 +419,13 @@ impl Schedule {
         let mut read = 0;
         let mut kept = 0;
         loop {
-            self.poll();
-            while read < self.claimed.len() {
-                let id = self.claimed[read];
+            self.poll()?;
+            while read < self.claimed.0.len() {
+                let id = self.claimed.0[read];
                 read += 1;
-                if unsettled(self.tasks.rows[id.0 as usize].name) {
-                    self.claimed[kept] = id;
+                let row = self.tasks.rows.0.get(idx(id.0)).ok_or(CliError::Text { what: "invalid claimed schedule node" })?;
+                if unsettled(row.name) {
+                    self.claimed.0[kept] = id;
                     kept += 1;
                 } else {
                     self.scheduler.complete(id).map_err(EngineCheckError::Schedule)?;
@@ -411,17 +433,17 @@ impl Schedule {
             }
             if self.scheduler.ready_count() == 0 { break; }
         }
-        self.claimed.truncate(kept);
+        self.claimed.0.truncate(kept);
         self.scheduler.check_progress().map_err(EngineCheckError::Schedule)?;
         Ok(())
     }
 
     pub(super) fn preferred(&self) -> Option<Stage> {
-        self.claimed.iter().filter_map(|&id| {
-            let row = &self.tasks.rows[id.0 as usize];
+        self.claimed.0.iter().filter_map(|&id| {
+            let row = self.tasks.rows.0.get(idx(id.0))?;
             (row.stage != Stage::Names).then_some((
                 self.scheduler.is_reachable(id),
-                row.bytes + row.longest_body,
+                row.bytes.saturating_add(row.longest_body),
                 core::cmp::Reverse(id),
                 row.stage,
             ))
@@ -430,18 +452,18 @@ impl Schedule {
 
     pub(super) fn ready(&self, name: Name) -> bool {
         // Made rows admitted during engine revalidation are absent from the input plan.
-        self.tasks.ids.get(&name).is_none_or(|id| self.tasks.rows[id.0 as usize].order.is_some())
+        self.tasks.ids.get(&name).map_or(true, |id| self.tasks.rows.0.get(idx(id.0)).and_then(|row| row.order).is_some())
     }
 
     pub(super) fn reachable(&self, name: Name) -> bool {
-        self.selective && self.tasks.ids.get(&name).is_some_and(|&id| self.scheduler.is_reachable(id))
+        self.selective && self.tasks.ids.get(&name).map_or(false, |&id| self.scheduler.is_reachable(id))
     }
 
     pub(super) fn name_rank(&self, name: Name) -> Option<u64> {
         let id = self.tasks.ids.get(&name)?;
         // The pipeline may settle standing names inside its first admit(). Delayed
         // scopes still get the demand bit and retain their measured preparse priority.
-        let priority = self.tasks.rows[id.0 as usize].order.map_or(0, |order| u32::MAX - order);
+        let priority = self.tasks.rows.0.get(idx(id.0))?.order.map_or(0, |order| u32::MAX - order);
         let reachable = self.selective && self.scheduler.is_reachable(*id);
         Some((u64::from(reachable) << 63) | u64::from(priority))
     }
@@ -547,36 +569,58 @@ pub(crate) struct BodyEmitScheduler<T> {
     through: usize,
     width: usize,
     dirty: bool,
-    jobs: Vec<(bool, usize, core::cmp::Reverse<usize>, T), Heap>,
+    jobs: Guarded<'static, CapVec<(bool, usize, core::cmp::Reverse<usize>, T)>>,
 }
 
 impl<T> BodyEmitScheduler<T> {
     pub(crate) fn new(first: usize, workers: usize, alloc: Heap) -> Self {
-        Self { through: first, width: workers.clamp(1, 16), dirty: false, jobs: Vec::new_in(alloc) }
+        Self { through: first, width: workers.clamp(1, 16), dirty: false, jobs: guard(CapVec::new(), alloc) }
     }
 
-    pub(crate) fn admit(&mut self, row: usize, limit: usize) -> core::ops::Range<usize> {
+    pub(crate) fn try_admit(&mut self, row: usize, limit: usize) -> Result<core::ops::Range<usize>, CliError> {
         let start = self.through;
-        assert!(row <= start && start <= limit);
+        if row > start || start > limit {
+            return Err(CliError::Text { what: "invalid body emission window" });
+        }
         if row == start {
-            assert!(self.jobs.is_empty());
+            if !self.jobs.0.is_empty() {
+                return Err(CliError::Text { what: "body emission window still has pending jobs" });
+            }
             self.through = limit.min(start.saturating_add(self.width));
         }
-        start..self.through
+        Ok(start..self.through)
     }
 
-    pub(crate) fn push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) {
-        assert!(self.jobs.len() < self.width && row < self.through);
-        self.jobs.push((needs_body, weight, core::cmp::Reverse(row), job));
+    pub(crate) fn try_push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) -> Result<(), CliError> {
+        if self.jobs.0.len() >= self.width || row >= self.through {
+            return Err(CliError::Text { what: "job outside body emission window" });
+        }
+        with alloc = self.jobs.1 { self.jobs.0.push((needs_body, weight, core::cmp::Reverse(row), job)); }
         self.dirty = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit(&mut self, row: usize, limit: usize) -> core::ops::Range<usize> {
+        match self.try_admit(row, limit) {
+            Ok(range) => range,
+            Err(err) => panic!("invalid body emission window: {err:?}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) {
+        if let Err(err) = self.try_push(row, needs_body, weight, job) {
+            panic!("invalid body emission job: {err:?}");
+        }
     }
 
     pub(crate) fn dispatch(&mut self) -> Option<T> {
         if self.dirty {
-            self.jobs.sort_unstable_by_key(|job| (job.0, job.1, job.2));
+            self.jobs.0.sort_unstable_by_key(|job| (job.0, job.1, job.2));
             self.dirty = false;
         }
-        self.jobs.pop().map(|job| job.3)
+        self.jobs.0.pop().map(|job| job.3)
     }
 }
 
@@ -588,70 +632,79 @@ mod stream_tests {
     use blaze_typeck::ItemKey;
     use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COLS, HEADER_LEN};
 
-    fn columns() -> [u8; HEADER_LEN] {
+    fn columns() -> Result<[u8; HEADER_LEN], std::string::String> {
         let mut raw = [0; HEADER_LEN];
         let start = CHECKED_RECORD_MAGIC.len();
         raw[..start].copy_from_slice(&CHECKED_RECORD_MAGIC);
-        raw[start..start + 4].copy_from_slice(&u32::try_from(COLS.len()).expect("column count").to_le_bytes());
-        raw
+        let count = u32::try_from(COLS.len()).map_err(|err| std::format!("column count: {err}"))?;
+        raw[start..start + 4].copy_from_slice(&count.to_le_bytes());
+        Ok(raw)
     }
 
     #[test]
-    fn cancellation_discards_prior_and_late_checked_columns() {
+    fn cancellation_discards_prior_and_late_checked_columns() -> Result<(), std::string::String> {
+        let columns = columns()?;
         let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
         let key = Key(ContentId([1; 32]));
         let check = Name::new(Kind::BodyCheck, key.0);
-        let pending = stream.stage(ItemKey(1), check, &columns()).expect("first producer");
-        let bytes = stream.front.get_typed_bytes(ItemKey(1)).expect("visible before facts and join");
-        assert_eq!(bytes.as_slice(), columns().as_slice());
+        let pending = stream.stage(ItemKey(1), check, &columns).ok_or("missing first producer")?;
+        let bytes = stream.front.get_typed_bytes(ItemKey(1))
+            .ok_or("columns missing before facts and join")?;
+        assert_eq!(bytes.as_slice(), columns.as_slice());
         assert_eq!(stream.front.typed_len(), 1);
         stream.cancel();
         pending.confirm(key);
         assert!(stream.witnesses.lock().is_empty());
-        assert!(stream.stage(ItemKey(2), check, &columns()).is_none());
+        assert!(stream.stage(ItemKey(2), check, &columns).is_none());
         assert_eq!(stream.front.typed_len(), 1);
         let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("cancelled front escaped"));
-        assert!(matches!(result, Ok(None)));
+        assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
+        Ok(())
     }
 
     #[test]
-    fn duplicate_producers_discard_the_front_in_both_orders() {
+    fn duplicate_producers_discard_the_front_in_both_orders() -> Result<(), std::string::String> {
+        let columns = columns()?;
         let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
         for confirm_first in [false, true] {
             let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
-            let pending = stream.stage(ItemKey(1), check, &columns()).expect("first producer");
+            let pending = stream.stage(ItemKey(1), check, &columns).ok_or("missing first producer")?;
             let facts = Key(ContentId([1; 32]));
             if confirm_first {
                 pending.confirm(facts);
-                assert!(stream.stage(ItemKey(1), check, &columns()).is_none());
+                assert!(stream.stage(ItemKey(1), check, &columns).is_none());
             } else {
-                assert!(stream.stage(ItemKey(1), check, &columns()).is_none());
+                assert!(stream.stage(ItemKey(1), check, &columns).is_none());
                 pending.confirm(facts);
             }
             let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("ambiguous item escaped"));
-            assert!(matches!(result, Ok(None)));
+            assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
         }
+        Ok(())
     }
 
     #[test]
-    fn insertion_without_a_witness_cannot_escape() {
+    fn insertion_without_a_witness_cannot_escape() -> Result<(), std::string::String> {
+        let columns = columns()?;
         let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
         let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
-        assert!(stream.stage(ItemKey(1), check, &columns()).is_some());
+        assert!(stream.stage(ItemKey(1), check, &columns).is_some());
         let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("unwitnessed item escaped"));
-        assert!(matches!(result, Ok(None)));
+        assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
+        Ok(())
     }
 
     #[test]
-    fn checked_columns_require_the_winning_facts_in_item_order() {
+    fn checked_columns_require_the_winning_facts_in_item_order() -> Result<(), std::string::String> {
+        let columns = columns()?;
         let heap = blaze_own::testing::heap();
         for order in [[1u8, 2], [2, 1]] {
             for superseded in [false, true] {
                 let stream = BodyReadyStream::new(heap.shared());
                 for id in order {
                     let key = Key(ContentId([id; 32]));
-                    stream.stage(ItemKey(u128::from(id)), Name::new(Kind::BodyCheck, key.0), &columns())
-                        .expect("unique producer").confirm(key);
+                    stream.stage(ItemKey(u128::from(id)), Name::new(Kind::BodyCheck, key.0), &columns)
+                        .ok_or("expected a unique producer")?.confirm(key);
                 }
                 let mut next = 0u8;
                 let front = blaze_own::Box::into_inner(stream).finish(|item, name, facts| {
@@ -659,16 +712,18 @@ mod stream_tests {
                     assert_eq!(item, ItemKey(u128::from(next)));
                     assert_eq!(name.subject, facts.0);
                     Ok(facts == Key(ContentId([next; 32])) && !(superseded && next == 2))
-                }).expect("validate");
+                }).map_err(|err| std::format!("validate: {err:?}"))?;
                 assert_eq!(next, 2);
                 assert_eq!(front.is_none(), superseded);
                 if let Some(front) = front {
                     for id in order {
-                        let bytes = front.get_typed_bytes(ItemKey(u128::from(id))).expect("staged");
-                        blaze_typeck::checked_record::decode(bytes.as_slice(), heap.alloc()).expect("walk input");
+                        let bytes = front.get_typed_bytes(ItemKey(u128::from(id))).ok_or("missing staged columns")?;
+                        blaze_typeck::checked_record::decode(bytes.as_slice(), heap.alloc())
+                            .map_err(|err| std::format!("walk input: {err:?}"))?;
                     }
                 }
             }
         }
+        Ok(())
     }
 }

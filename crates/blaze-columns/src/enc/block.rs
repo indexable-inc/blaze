@@ -130,7 +130,7 @@ impl Entry {
     /// The value at `j` of a `For` or `Linear` block, its body in `bodies`.
     #[inline(always)]
     pub(crate) fn line(&self, bodies: &[u8], j: usize) -> u64 {
-        let packed = bits::get_bit(bodies, (self.at << 3) + j * usize::from(self.w), self.w);
+        let packed = bits::get_at(bodies, self.at, j * usize::from(self.w), self.w);
         self.base.wrapping_add(self.slope.wrapping_mul(j.widen_to::<u64>())).wrapping_add(packed)
     }
 }
@@ -147,7 +147,8 @@ pub(crate) enum Plan {
 
 /// The least of `values` as signed numbers, and the width of every value's distance above it.
 fn signed_frame(values: impl Iterator<Item = u64> + Clone) -> (u64, u8) {
-    let least = values.clone().map(u64::cast_signed).min().unwrap_or(0).cast_unsigned();
+    let signed = values.clone().map(|v| i64::from_ne_bytes(v.to_ne_bytes())).min().unwrap_or(0);
+    let least = u64::from_ne_bytes(signed.to_ne_bytes());
     let spread = values.map(|v| v.wrapping_sub(least)).max().unwrap_or(0);
     (least, bits::width_of(spread))
 }
@@ -251,38 +252,36 @@ impl Plan {
 
     /// Writes the body of `values`' block under this plan (made by [`Plan::of`] of the same
     /// values).
-    pub(crate) fn write_body(&self, values: &[u64], out: &mut [u8]) {
+    pub(crate) fn write_body(&self, values: &[u64], out: &mut [u8]) -> Result<(), EncError> {
         let n = values.len();
-        debug_assert_eq!(out.len(), self.body_size(n));
+        if n == 0 || n > BLOCK || out.len() != self.body_size(n) {
+            return Err(EncError::Corrupt { what: "invalid block size", at: out.len() });
+        }
+        let pairs = values.iter().zip(values.iter().skip(1));
         match *self {
-            Plan::For { w, min } => bits::pack_into(n, w, out, |j| values[j] - min),
-            Plan::Linear { w, base, slope } => bits::pack_into(n, w, out, |j| {
-                values[j].wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>())).wrapping_sub(base)
-            }),
+            Plan::For { w, min } => bits::pack_into(n, w, out, values.iter().map(|&v| v - min)),
+            Plan::Linear { w, base, slope } => bits::pack_into(n, w, out, values.iter().enumerate().map(|(j, &v)| {
+                v.wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>())).wrapping_sub(base)
+            })),
             Plan::Rle { ws, wv, runs, vmin } => {
-                // Run `r` starts at `starts[r]`; the runs are where the value changes.
-                let mut starts = [0u16; BLOCK];
-                let mut r = 1;
-                for j in 1..n {
-                    if values[j] != values[j - 1] {
-                        starts[r] = j.truncate_to::<u16>();
-                        r += 1;
-                    }
-                }
+                let starts = values.first().map(|&v| (0usize, v)).into_iter().chain(
+                    pairs.enumerate().filter_map(|(j, (&a, &b))| (a != b).then_some((j + 1, b))),
+                );
                 let (positions, out) = out.split_at_mut(bits::packed_len(runs, ws));
-                bits::pack_into(runs, ws, positions, |r| u64::from(starts[r]));
-                bits::pack_into(runs, wv, out, |r| values[usize::from(starts[r])] - vmin)
+                bits::pack_into(runs, ws, positions, starts.clone().map(|(j, _)| j.widen_to::<u64>()))?;
+                bits::pack_into(runs, wv, out, starts.map(|(_, v)| v - vmin))
             }
             Plan::Delta { w, least, .. } => {
-                bits::pack_into(n.saturating_sub(1), w, out, |k| values[k + 1].wrapping_sub(values[k]).wrapping_sub(least))
+                let deltas = pairs.map(|(&a, &b)| b.wrapping_sub(a).wrapping_sub(least));
+                bits::pack_into(n.saturating_sub(1), w, out, deltas)
             }
             Plan::Delta2 { w, least, .. } => {
                 let (prefix, out) = out.split_at_mut(8);
                 prefix.copy_from_slice(&least.to_le_bytes());
-                bits::pack_into(n.saturating_sub(2), w, out, |k| {
-                    let (a, b, c) = (values[k], values[k + 1], values[k + 2]);
+                let deltas = pairs.zip(values.iter().skip(2)).map(|((&a, &b), &c)| {
                     c.wrapping_sub(b).wrapping_sub(b.wrapping_sub(a)).wrapping_sub(least)
-                })
+                });
+                bits::pack_into(n.saturating_sub(2), w, out, deltas)
             }
         }
     }
@@ -291,14 +290,13 @@ impl Plan {
 /// One line through a block: the slope from its first value to its last, rounded toward zero,
 /// as a wrapping `u64`.
 fn linear_slope(values: &[u64]) -> u64 {
-    match (values.first(), values.last()) {
-        (Some(&first), Some(&last)) if values.len() > 1 => {
-            let rise = last.widen_to::<i128>() - first.widen_to::<i128>();
-            let run = (values.len() - 1).widen_to::<u64>().widen_to::<i128>();
-            (rise / run).truncate_to::<i64>().cast_unsigned()
-        }
-        _ => 0,
+    if values.len() < 2 {
+        return 0;
     }
+    let last = values.len() - 1;
+    let rise = values[last].widen_to::<i128>() - values[0].widen_to::<i128>();
+    let run = last.widen_to::<u64>().widen_to::<i128>();
+    u64::from_ne_bytes((rise / run).truncate_to::<i64>().to_ne_bytes())
 }
 
 /// Checks the entry `e` of a block of `n` values, its body in `bodies` (which runs to the
@@ -322,14 +320,27 @@ pub(crate) fn check(e: &Entry, bodies: &[u8], n: usize, at: usize) -> Result<usi
     let runs = if scheme == Scheme::Rle { blaze_int::idx(e.slope.truncate_to::<u32>()) } else { 0 };
     let size = body_len(scheme, n, e.w, e.w2, runs);
     // The packed values and the padding their last load reads.
-    if e.at + size + bits::PAD > bodies.len() {
+    if size + bits::PAD > bodies.len().saturating_sub(e.at) {
         return Err(corrupt("a block past the column's end"));
+    }
+    // IdView validates codes by bulk decode, then reads them by binary
+    // search. Both must see exactly the same partition of the rows.
+    if scheme == Scheme::Rle {
+        let body = &bodies[e.at..];
+        let mut previous = 0;
+        for r in 0..runs {
+            let start = bits::get(body, r, e.w);
+            if (r == 0 && start != 0) || (r > 0 && start <= previous) || start >= n.widen_to::<u64>() {
+                return Err(corrupt("invalid run starts"));
+            }
+            previous = start;
+        }
     }
     Ok(size)
 }
 
 /// Value `j` of the block whose entry `check` accepted, its body in `bodies`.
-#[inline]
+#[inline(always)]
 pub(crate) fn get(e: &Entry, bodies: &[u8], j: usize) -> u64 {
     if e.scheme <= LINE_MAX { e.line(bodies, j) } else { get_searched(e, bodies, j) }
 }
@@ -361,6 +372,9 @@ fn get_searched(e: &Entry, bodies: &[u8], j: usize) -> u64 {
         }
         Some(Scheme::Delta) => {
             let (first, least) = (e.base, e.slope);
+            if w == 0 {
+                return first.wrapping_add(least.wrapping_mul(j.widen_to::<u64>()));
+            }
             let mut sum = 0u64;
             let take = if plant::on(Plant::DeltaGetSumsShort) { j.saturating_sub(1) } else { j };
             each_of_first(body, w, take, |d| sum = sum.wrapping_add(d));
@@ -370,6 +384,13 @@ fn get_searched(e: &Entry, bodies: &[u8], j: usize) -> u64 {
             let (first, d1, least) = (e.base, e.slope, least_of(body));
             if j == 0 {
                 return first;
+            }
+            if w == 0 {
+                // A constant second difference contributes 1 + ... + (j - 1).
+                // j < BLOCK, so the triangular count fits before wrapping.
+                let steps = j.widen_to::<u64>();
+                let triangle = steps * (steps - 1) / 2;
+                return first.wrapping_add(d1.wrapping_mul(steps)).wrapping_add(least.wrapping_mul(triangle));
             }
             let (mut x, mut d) = (first.wrapping_add(d1), d1);
             each_of_first(&body[8..], w, j - 1, |p| {
@@ -384,7 +405,7 @@ fn get_searched(e: &Entry, bodies: &[u8], j: usize) -> u64 {
 
 /// A `Delta2` body's least second delta, its first 8 bytes (`check` saw them).
 fn least_of(body: &[u8]) -> u64 {
-    body.first_chunk::<8>().map_or(0, |b| u64::from_le_bytes(*b))
+    super::array_at::<8>(body, 0).map_or(0, |b| u64::from_le_bytes(*b))
 }
 
 /// Calls `each` on the first `take` values of width `w` packed at the start of `data`, in
@@ -433,11 +454,9 @@ pub(crate) fn decode(e: &Entry, bodies: &[u8], out: &mut [u64], vector: bool) {
             let (ws, wv) = (e.w, e.w2);
             let runs = blaze_int::idx(e.slope.truncate_to::<u32>());
             let values = &body[bits::packed_len(runs, ws)..];
-            // Starts out of order (bytes `check` cannot see into) fill nothing twice and
-            // nothing past the block.
             let mut from = 0usize;
             for r in 0..runs {
-                let end = if r + 1 < runs { usize::try_from(bits::get(body, r + 1, ws)).unwrap_or(n).clamp(from, n) } else { n };
+                let end = if r + 1 < runs { bits::get(body, r + 1, ws).truncate_to::<usize>() } else { n };
                 out[from..end].fill(e.base.wrapping_add(bits::get(values, r, wv)));
                 from = end;
             }
@@ -493,9 +512,11 @@ pub fn pfor_estimate(values: &[u64]) -> (usize, usize) {
     let mut above = 0usize;
     for b in (0..=usize::from(full)).rev() {
         // Values wider than `b`: the exceptions at this width.
-        let bits = n * b + above * (10 + usize::from(full) - b);
+        let bits = n.widen_to::<u128>() * b.widen_to::<u128>()
+            + above.widen_to::<u128>() * (10 + usize::from(full) - b).widen_to::<u128>();
         // Two bytes for the exception count beside `For`'s entry.
-        best = best.min(ENTRY + 2 + bits.div_ceil(8));
+        // At most 74 bits per input u64, so the byte count fits usize.
+        best = best.min(ENTRY + 2 + ((bits + 7) / 8).truncate_to::<usize>());
         above += by_width[b];
     }
     (best, plain)

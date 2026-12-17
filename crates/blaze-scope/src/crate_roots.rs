@@ -37,6 +37,15 @@ mod tests {
     use blaze_expand::origin_column::TextMark;
     use blaze_id::{ContentId, CrateItemKey};
 
+    #[test]
+    fn refuses_overflowing_copy_even_without_marks() {
+        let (column, _) = super::OriginsRef::open(&[0; 8]).expect("empty origin column");
+        for (from, to) in [(u32::MAX, 0), (0, u32::MAX)] {
+            let copy = super::Copied { from, to, len: 1 };
+            assert!(matches!(super::remap(column, &[copy], super::Alloc::global()), Err(super::ColumnError::TooLarge { .. })));
+        }
+    }
+
     /// The Reference, "Paths", "`$crate`" and "Macros By Example", "Hygiene": `$crate` names the
     /// defining crate; a `macro_rules!`'s plain `crate` the call's; the renderer's `crate` for
     /// another crate's `$crate` carries [`root_mark`] and reads as that crate. CONTROL: with a
@@ -46,14 +55,14 @@ mod tests {
     fn a_root_by_its_mark() {
         let dep = CrateItemKey(ContentId([7; 32]));
         let rules = TextMark { site: DefSite { krate: dep, module: None }, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: 0 };
-        let transparent = TextMark { site: DefSite { krate: dep, module: None }, transparency: Transparency::Transparent, edition: Edition::E2024, local_inner: false, hygiene: 0 };
         assert_eq!(root_by_mark("$crate", Some(rules)), Root::Crate(dep));
-        let transparent = TextMark { site: DefSite { krate: dep, module: None }, transparency: Transparency::Transparent, edition: Edition::E2021, local_inner: false, hygiene: 0 };
-        assert_eq!(root_by_mark("$crate", Some(transparent)), Root::Here);
         assert_eq!(root_by_mark("crate", Some(rules)), Root::Here);
         assert_eq!(root_by_mark("crate", Some(root_mark(dep, Edition::E2021))), Root::Crate(dep));
-        assert_eq!(root_by_mark("$crate", Some(transparent)), Root::Here);
-        assert_eq!(root_by_mark("crate", Some(transparent)), Root::Here);
+        for edition in [Edition::E2021, Edition::E2024] {
+            let transparent = TextMark { transparency: Transparency::Transparent, edition, ..rules };
+            assert_eq!(root_by_mark("$crate", Some(transparent)), Root::Here);
+            assert_eq!(root_by_mark("crate", Some(transparent)), Root::Here);
+        }
         assert_eq!(root_by_mark("$crate", None), Root::Here);
         assert_eq!(root_by_mark("inner", Some(rules)), Root::NotARoot);
     }
@@ -180,7 +189,11 @@ pub struct Copied {
 pub fn remap<'a>(column: OriginsRef<'_>, copies: &[Copied], alloc: Alloc<'a>) -> Result<OriginColumn<'a>, ColumnError> {
     let mut out = OriginColumn::new_in(alloc);
     for copy in copies {
-        let end = copy.from.saturating_add(copy.len);
+        let copy_end = |start: u32| start.checked_add(copy.len).ok_or_else(|| ColumnError::TooLarge {
+            at: usize::try_from(u64::from(start) + u64::from(copy.len)).unwrap_or(usize::MAX),
+        });
+        let end = copy_end(copy.from)?;
+        copy_end(copy.to)?;
         // The first row at or after the slice's start.
         let (mut lo, mut hi) = (0usize, column.len());
         while lo < hi {
@@ -197,8 +210,10 @@ pub fn remap<'a>(column: OriginsRef<'_>, copies: &[Copied], alloc: Alloc<'a>) ->
             if row.end > end {
                 break;
             }
-            let shift = |at: u32| (at - copy.from + copy.to) as usize;
-            out.push(shift(row.start), shift(row.end), row.origin, row.mark)?;
+            // Both row endpoints lie in the copy and both copy ends fit u32.
+            let shift = |at: u32| usize::try_from(at - copy.from + copy.to)
+                .map_err(|_| ColumnError::TooLarge { at: usize::MAX });
+            out.push(shift(row.start)?, shift(row.end)?, row.origin, row.mark)?;
             i += 1;
         }
     }

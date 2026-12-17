@@ -95,6 +95,8 @@ mod failed;
 mod frame;
 mod guarded;
 pub use guarded::GuardedVec;
+pub use blaze_id::CrateItemKey;
+pub use parser::BlazeEdition;
 mod global_allocator;
 mod item;
 pub mod kept;
@@ -142,10 +144,13 @@ pub use crate::{
         BuiltinAttr, BuiltinDerive, BuiltinFn, DefAt, DefinitionError, DefinitionRecords, Export,
         LocalInner, MacroContent, MacroDefinition, MacroKind, ProcKind,
     },
-    error::{ExpandError, LexError, RulesLimit, Stream, StreamError, Table, Unbuilt},
+    error::{ExpandError, ForbiddenMacroKind, LexError, RulesLimit, Stream, StreamError, Table, Unbuilt},
     failed::Failed,
     extent::{Extent, ExtentError, ExtentWhy, Words as SyntaxExtents},
-    expand::{Prepared, expand, expand_prepared, prepare},
+    expand::{
+        Prepared, check_macro_allowed, check_macro_allowed_for_cx, check_macro_allowed_in,
+        denies_rust_macros, expand, expand_prepared, prepare, prepare_for_edition,
+    },
     expansion::{
         Diagnostic, Expanded, Expansion, Held, Hole, HoleOf, IncludeFailure, NestedCall, NestedKind,
         PathScope, ProcLevel, Range, Read, ReadAnswer, ReadKind, Reads, TokenOrigin,
@@ -166,3 +171,21 @@ pub use crate::{
         Token, TokenHygiene, TokenKind, TokenStream, Transparency, lex, lex_inside, lex_marked,
     },
 };
+
+#[cfg(test)]
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected success, got {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn some<T>(value: Option<T>) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("expected a value"),
+    }
+}

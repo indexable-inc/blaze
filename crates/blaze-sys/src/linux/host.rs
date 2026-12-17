@@ -13,6 +13,8 @@
 //! Layouts are the kernel's (`include/uapi/linux/utsname.h`, `include/uapi/linux/resource.h`,
 //! `include/uapi/asm-generic/resource.h`); x86-64 and aarch64 agree on all of them.
 
+use core::mem::{align_of, size_of};
+
 use super::{nr, raw};
 use crate::Errno;
 
@@ -27,7 +29,8 @@ use crate::Errno;
 #[blaze::nopanic]
 pub fn getuid() -> u32 {
     // SAFETY: the call takes nothing and cannot fail.
-    (unsafe { raw::syscall0(nr::GETUID) }) as u32
+    let [a, b, c, d, ..] = unsafe { raw::syscall0(nr::GETUID) }.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 /// `geteuid`: this process's effective user id. Cannot fail.
@@ -37,7 +40,8 @@ pub fn getuid() -> u32 {
 #[blaze::nopanic]
 pub fn geteuid() -> u32 {
     // SAFETY: the call takes nothing and cannot fail.
-    (unsafe { raw::syscall0(nr::GETEUID) }) as u32
+    let [a, b, c, d, ..] = unsafe { raw::syscall0(nr::GETEUID) }.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 /// `getegid`: this process's effective group id. Cannot fail.
@@ -58,7 +62,8 @@ pub fn getegid() -> u32 {
 #[blaze::nopanic]
 pub fn getppid() -> i32 {
     // SAFETY: the call takes nothing and cannot fail.
-    (unsafe { raw::syscall0(nr::GETPPID) }) as i32
+    let [a, b, c, d, ..] = unsafe { raw::syscall0(nr::GETPPID) }.to_le_bytes();
+    i32::from_le_bytes([a, b, c, d])
 }
 
 /// `getpgid(pid)`: the process group of `pid` (0: this process). [`Errno::Srch`] where there is
@@ -69,7 +74,8 @@ pub fn getppid() -> i32 {
 #[blaze::nopanic]
 pub fn getpgid(pid: i32) -> Result<i32, Errno> {
     // SAFETY: the call takes a number and no memory.
-    raw::check(unsafe { raw::syscall1(nr::GETPGID, pid as isize as usize) }).map(|group| group as i32)
+    let group = raw::check(unsafe { raw::syscall1(nr::GETPGID, raw::signed(pid)) })?;
+    i32::try_from(group).map_err(raw::overflow)
 }
 
 /// `setpgid(pid, group)`: `pid` (0: this process) moved to the process group `group` (0: a new
@@ -82,7 +88,7 @@ pub fn getpgid(pid: i32) -> Result<i32, Errno> {
 #[blaze::nopanic]
 pub fn setpgid(pid: i32, group: i32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::SETPGID, pid as isize as usize, group as isize as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::SETPGID, raw::signed(pid), raw::signed(group)) }).map(|_| ())
 }
 
 /// `setsid`: a new session and group led by this process, with no controlling terminal; its
@@ -93,7 +99,8 @@ pub fn setpgid(pid: i32, group: i32) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn setsid() -> Result<i32, Errno> {
     // SAFETY: the call takes nothing.
-    raw::check(unsafe { raw::syscall0(nr::SETSID) }).map(|session| session as i32)
+    let session = raw::check(unsafe { raw::syscall0(nr::SETSID) })?;
+    i32::try_from(session).map_err(raw::overflow)
 }
 
 /// `getsid(pid)`: the session id of `pid` (0: this process). [`Errno::Srch`] where there is no
@@ -104,7 +111,8 @@ pub fn setsid() -> Result<i32, Errno> {
 #[blaze::nopanic]
 pub fn getsid(pid: crate::posix::types::pid_t) -> Result<crate::posix::types::pid_t, Errno> {
     // SAFETY: the call takes a number and no memory.
-    raw::check(unsafe { raw::syscall1(nr::GETSID, pid as isize as usize) }).map(|session| session as i32)
+    let session = raw::check(unsafe { raw::syscall1(nr::GETSID, raw::signed(pid)) })?;
+    i32::try_from(session).map_err(raw::overflow)
 }
 
 /// `getcpu`: the CPU number and NUMA node the calling thread is running on, as `(cpu, node)`.
@@ -117,7 +125,14 @@ pub fn getcpu() -> Result<(u32, u32), Errno> {
     let mut node = 0u32;
     // SAFETY: `cpu` and `node` are live `u32` locals the kernel writes once; the third argument
     // (`tcache`, unused since Linux 2.6.24) is null; the kernel keeps no pointers.
-    raw::check(unsafe { raw::syscall3(nr::GETCPU, (&raw mut cpu).addr(), (&raw mut node).addr(), 0) })?;
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::GETCPU,
+            core::ptr::addr_of_mut!(cpu).expose_provenance(),
+            core::ptr::addr_of_mut!(node).expose_provenance(),
+            0,
+        )
+    })?;
     Ok((cpu, node))
 }
 
@@ -184,7 +199,7 @@ pub fn uname() -> Result<Utsname, Errno> {
     let mut name = Utsname::ZERO;
     // SAFETY: the kernel writes one `struct new_utsname` (390 bytes, the layout asserted
     // above) into the live local given, and keeps no pointer to it.
-    raw::check(unsafe { raw::syscall1(nr::UNAME, (&raw mut name).addr()) })?;
+    raw::check(unsafe { raw::syscall1(nr::UNAME, core::ptr::addr_of_mut!(name).expose_provenance()) })?;
     Ok(name)
 }
 
@@ -273,13 +288,19 @@ const _: () = {
 pub fn prlimit64(pid: i32, resource: Resource, new: Option<&Rlimit>) -> Result<Rlimit, Errno> {
     let mut old = Rlimit::default();
     let new = match new {
-        Some(limit) => core::ptr::from_ref(limit).addr(),
+        Some(limit) => core::ptr::from_ref(limit).expose_provenance(),
         None => 0,
     };
     // SAFETY: `new` is null or a live `struct rlimit64` the kernel reads once; `old` is a live
     // local it writes once; neither is kept.
     raw::check(unsafe {
-        raw::syscall4(nr::PRLIMIT64, pid as isize as usize, resource.0 as usize, new, (&raw mut old).addr())
+        raw::syscall4(
+            nr::PRLIMIT64,
+            raw::signed(pid),
+            raw::unsigned(resource.0),
+            new,
+            core::ptr::addr_of_mut!(old).expose_provenance(),
+        )
     })?;
     Ok(old)
 }
@@ -322,8 +343,8 @@ impl CpuSet {
     #[blaze::nopanic]
     pub fn insert(&mut self, cpu: usize) -> bool {
         let Some(word) = self.bits.get_mut(cpu / 64) else { return false };
-        // `rotate_left` by `cpu % 64` (below 64) is the shift, with no check in it.
-        *word |= 1u64.rotate_left((cpu % 64) as u32);
+        let [bit, ..] = (cpu % 64).to_le_bytes();
+        *word |= 1u64.rotate_left(u32::from(bit));
         true
     }
 
@@ -333,7 +354,8 @@ impl CpuSet {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn contains(&self, cpu: usize) -> bool {
-        self.bits.get(cpu / 64).is_some_and(|word| word & 1u64.rotate_left((cpu % 64) as u32) != 0)
+        let [bit, ..] = (cpu % 64).to_le_bytes();
+        self.bits.get(cpu / 64).is_some_and(|word| word & 1u64.rotate_left(u32::from(bit)) != 0)
     }
 
     /// How many CPUs are in it (`CPU_COUNT`).
@@ -361,7 +383,12 @@ pub fn sched_setaffinity(thread: i32, set: &CpuSet) -> Result<(), Errno> {
     // SAFETY: `set` is a live `CpuSet` of the size given, which the kernel reads and does not
     // keep.
     raw::check(unsafe {
-        raw::syscall3(nr::SCHED_SETAFFINITY, thread as isize as usize, size_of::<CpuSet>(), core::ptr::from_ref(set).addr())
+        raw::syscall3(
+            nr::SCHED_SETAFFINITY,
+            raw::signed(thread),
+            size_of::<CpuSet>(),
+            core::ptr::from_ref(set).expose_provenance(),
+        )
     })
     .map(|_| ())
 }
@@ -379,7 +406,12 @@ pub fn sched_getaffinity(thread: i32) -> Result<CpuSet, Errno> {
     // SAFETY: `set` is a live `CpuSet` of the size given, which the kernel writes at most that
     // many bytes of and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::SCHED_GETAFFINITY, thread as isize as usize, size_of::<CpuSet>(), (&raw mut set).addr())
+        raw::syscall3(
+            nr::SCHED_GETAFFINITY,
+            raw::signed(thread),
+            size_of::<CpuSet>(),
+            core::ptr::addr_of_mut!(set).expose_provenance(),
+        )
     })?;
     Ok(set)
 }

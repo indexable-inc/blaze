@@ -11,7 +11,10 @@
 //! and A2's start reads its checkout's `Cargo.lock` (engine_answer.rs `load_base`), written
 //! here as cargo writes one for these members.
 
-use super::*;
+use super::{
+    BUDGET, Checked, Checkout, Frame, Io, Limits, Path, SimWorld, TASK_FRAME, View, check_in, engine_check_tests,
+    fix, lang_shelf, planted, try_encode_fixture, write_in,
+};
 use crate::engine_answer::{BASE_PLANT, BasePlant};
 
 const A1: Checkout = Checkout { dir: "a1", shown: "/a1" };
@@ -232,9 +235,8 @@ fn stale_older_format_answer_in_worktree_falls_back_to_current_base_and_control_
         let a2_cold = at(&io, A2);
         assert_eq!(a2_cold.errors, 0);
 
-        // Overwrite A2's own answer pointer root (`engine.<hex>`) with a sealed older-format
-        // (`BEL7`) pointer record, simulating an existing 2nd worktree whose last check ran on an
-        // older binary format.
+        // Change only the pointer magic. A BELA answer can have live roots and a
+        // valid certificate even after GC has collected its typed body records.
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other).expect("frame");
         let opts = engine_check_tests::opts(&io, 1, false);
@@ -246,15 +248,23 @@ fn stale_older_format_answer_in_worktree_falls_back_to_current_base_and_control_
         let mut rng = io.need_rng().expect("rng");
         let opened = crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home_root(), None, &root_dir, A2.dir, &clock, &err, opts.heap).expect("open store");
         let answer_root_name = crate::engine_answer::root_name(A2.dir, &frame);
-        assert!(opened.lent.has_root(answer_root_name.as_str()), "A2 must have its own pointer root");
-        let mut stale_ptr = [0u8; 40];
-        stale_ptr[..4].copy_from_slice(b"BEL7");
-        let sealed = crate::seal::seal(&stale_ptr, &[], &frame).expect("seal stale ptr");
+        let current_key = crate::engine_answer::load_pointer_from_lent(&opened.lent, answer_root_name.as_str())
+            .expect("store").expect("A2 pointer").expect("current answer").key;
+        let held = opened.lent.get(&CasKey(current_key.0)).expect("store").expect("sealed pointer");
+        let (pointer, leaves) = crate::seal::open(held.bytes, crate::seal::Plant::None).expect("valid seal");
+        let mut stale_ptr = blaze_run::guarded::GuardedVec::from_slice_in(pointer, frame.arena().alloc());
+        stale_ptr[..4].copy_from_slice(b"BELA");
+        let sealed = crate::seal::seal(&stale_ptr, leaves, &frame).expect("seal stale ptr");
+        drop(stale_ptr);
         let stale_key = CasKey(blaze_ids::ContentId::of("blaze-cli engine-check pointer", &sealed));
         opened.lent.put(&stale_key, Namespace::LOCAL, Tag(1), &sealed).expect("put stale ptr");
         opened.lent.root_for(answer_root_name.as_str(), &[stale_key], blaze_cas::plain::ROOT_LIFE_NS).expect("root stale ptr");
         opened.lent.release_lease();
         opened.lent.commit().expect("commit stale ptr");
+        assert!(matches!(
+            crate::engine_answer::load_pointer_from_lent(&opened.lent, answer_root_name.as_str()).expect("store"),
+            Some(Err(crate::engine_answer::Unreadable::Older))
+        ));
         drop(opened);
         drop(sealed);
         drop(answer_root_name);
@@ -266,9 +276,9 @@ fn stale_older_format_answer_in_worktree_falls_back_to_current_base_and_control_
     };
 
     let fixed = run_case(BasePlant::None);
-    assert!(fixed.engine().from_last, "stale BEL7 own answer must fall back to A1's current base:\n{}", fixed.profile);
-    assert_eq!(fixed.entered(blaze_engine::Stage::Bodies), 0, "stale BEL7 fallback enters 0 bodies:\n{}", fixed.profile);
-    assert_eq!(fixed.entered(blaze_engine::Stage::Names), 0, "stale BEL7 fallback enters 0 names:\n{}", fixed.profile);
+    assert!(fixed.engine().from_last, "stale BELA own answer must fall back to A1's current base:\n{}", fixed.profile);
+    assert_eq!(fixed.entered(blaze_engine::Stage::Bodies), 0, "stale BELA fallback enters 0 bodies:\n{}", fixed.profile);
+    assert_eq!(fixed.entered(blaze_engine::Stage::Names), 0, "stale BELA fallback enters 0 names:\n{}", fixed.profile);
     assert_eq!(fixed.errors, 0);
     // The adopted base is said, with why A2's own answer was not read: never a silent swap.
     assert!(
@@ -470,13 +480,13 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         decoded.causes.insert(ghost_scope, (decoded.answer.serial, Cause::New));
 
         // Rewrite `tool-base` with `ghost_scope` present and properly owned in `root.files`.
-        let encoded = blaze_engine::pages::encode(&decoded, None, opts.heap.shared());
+        let encoded = try_encode_fixture(&decoded, opts.heap.shared()).expect("encode tool base with ghost scope");
         for (k, b) in encoded.puts.iter() {
             store.put(&cx, *k, b).expect("put updated tool-base page");
         }
-        let mut page_idx = blaze_own::Vec::new_in(opts.heap.shared());
+        let mut page_idx = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
         for (page, page_rows) in encoded.page_records() {
-            let mut keys = blaze_own::Vec::new_in(opts.heap.shared());
+            let mut keys = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
             keys.push(blaze_cas::Key(page.0));
             for &(_, rec) in page_rows {
                 keys.push(blaze_cas::Key(rec.0));
@@ -507,14 +517,20 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         let sealed = crate::seal::seal(&pointer, &leaves, &frame).expect("seal");
         let ptr_key = blaze_drive::Key(blaze_ids::ContentId::of("blaze-cli engine-check pointer", &sealed));
         store.put(&cx, ptr_key, &sealed).expect("put ptr");
-        let mut direct = blaze_own::Vec::new_in(opts.heap.shared());
+        let mut direct = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
         direct.push(blaze_cas::Key(encoded.root.0));
         direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(empty_lines_key.0));
         let ans_idx = opened.lent.index(&direct).expect("answer index");
         let tc_root = crate::engine_answer::toolchain_base_root(shelf, opts.place.target, &opts.tools, &frame);
-        let reach_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT);
-        let answer_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT);
+        let reach_name = blaze_own::text::format(
+            &frame,
+            core::format_args!("{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT),
+        );
+        let answer_name = blaze_own::text::format(
+            &frame,
+            core::format_args!("{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT),
+        );
         let life = crate::store::roots::TOOLCHAIN_LIFE_NS;
         opened.lent.root_through(reach_name.as_str(), &page_idx, life).expect("pin reach");
         opened.lent.root_through(answer_name.as_str(), &[ans_idx], life).expect("pin answer");
@@ -564,9 +580,9 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         for (k, b) in encoded.puts.iter() {
             store.put(&cx, *k, b).expect("put legacy page");
         }
-        let mut page_idx = blaze_own::Vec::new_in(opts.heap.shared());
+        let mut page_idx = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
         for (page, page_rows) in encoded.page_records() {
-            let mut keys = blaze_own::Vec::new_in(opts.heap.shared());
+            let mut keys = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
             keys.push(blaze_cas::Key(page.0));
             for &(_, rec) in page_rows {
                 keys.push(blaze_cas::Key(rec.0));
@@ -596,14 +612,20 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         let sealed = crate::seal::seal(&pointer, &leaves, &frame).expect("seal");
         let ptr_key = blaze_drive::Key(blaze_ids::ContentId::of("blaze-cli engine-check pointer", &sealed));
         store.put(&cx, ptr_key, &sealed).expect("put ptr");
-        let mut direct = blaze_own::Vec::new_in(opts.heap.shared());
+        let mut direct = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
         direct.push(blaze_cas::Key(encoded.root.0));
         direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(empty_lines_key.0));
         let ans_idx = opened.lent.index(&direct).expect("answer index");
         let tc_root = crate::engine_answer::toolchain_base_root(shelf, opts.place.target, &opts.tools, &frame);
-        let reach_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT);
-        let answer_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT);
+        let reach_name = blaze_own::text::format(
+            &frame,
+            core::format_args!("{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT),
+        );
+        let answer_name = blaze_own::text::format(
+            &frame,
+            core::format_args!("{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT),
+        );
         let life = crate::store::roots::TOOLCHAIN_LIFE_NS;
         opened.lent.root_through(reach_name.as_str(), &page_idx, life).expect("pin reach");
         opened.lent.root_through(answer_name.as_str(), &[ans_idx], life).expect("pin answer");

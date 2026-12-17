@@ -4,9 +4,8 @@
 //! Updating a single prefab entity immediately cascades to every widget inheriting from it,
 //! while individual widgets may override `PaintStyle` or `LayoutStyle` locally.
 
-use core::alloc::Allocator;
-
 use blaze_ecs::{Entity, World};
+use blaze_own::Alloc;
 
 use crate::error::UiError;
 use crate::types::{Edges, Rgba, Theme, Vec2};
@@ -104,6 +103,29 @@ impl Default for LayoutStyle {
 }
 
 impl LayoutStyle {
+    /// Check raw inputs before min/max, padding and flex arithmetic can hide a NaN.
+    pub(crate) fn is_valid(&self) -> bool {
+        for size in [self.width, self.height] {
+            match size {
+                Sizing::Auto => {}
+                Sizing::Fixed(v) | Sizing::Flex(v) => {
+                    if !v.is_finite() || v < 0.0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(p) = self.abs_pos {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return false;
+            }
+        }
+        self.min_w >= 0.0 && self.min_w <= self.max_w && self.max_w.is_finite()
+            && self.min_h >= 0.0 && self.min_h <= self.max_h && self.max_h.is_finite()
+            && self.gap.is_finite()
+            && self.padding.horizontal().is_finite() && self.padding.vertical().is_finite()
+    }
+
     #[inline]
     pub const fn row() -> Self {
         Self {
@@ -232,6 +254,16 @@ impl Default for PaintStyle {
 }
 
 impl PaintStyle {
+    pub(crate) fn is_finite(&self) -> bool {
+        let colors = [
+            self.bg, self.bg_hover, self.bg_active, self.bg_selected, self.border,
+            self.border_hover, self.border_focus, self.shadow_color, self.text, self.text_muted,
+        ];
+        self.text_size.is_finite() && self.radius.is_finite() && self.border_width.is_finite()
+            && self.shadow_blur.is_finite() && self.shadow_offset_y.is_finite()
+            && colors.iter().all(|color| color.0.iter().all(|v| v.is_finite()))
+    }
+
     pub const fn transparent(t: &Theme) -> Self {
         Self {
             bg: Rgba::TRANSPARENT,
@@ -432,10 +464,11 @@ pub struct StylePrefabs {
 
 impl StylePrefabs {
     /// Spawn all canonical `Style::*` `Prefab` entities into `world` using `theme`.
-    pub fn spawn_in<A: Allocator + Copy + 'static>(
-        world: &mut World<A>,
+    pub fn spawn_in<'a>(
+        world: &mut World<'a>,
         theme: &Theme,
-    ) -> Result<Self, UiError> {
+    ) -> Result<Self, UiError>
+    using alloc: Alloc<'a> {
         let root = world.spawn_prefab("Style::Root")?;
         let panel = world.spawn_prefab("Style::Panel")?;
         let card = world.spawn_prefab("Style::Card")?;
@@ -462,11 +495,12 @@ impl StylePrefabs {
     }
 
     /// Update every prefab entity's [`PaintStyle`] from `theme` (cascades live via `IsA`).
-    pub fn apply_theme<A: Allocator + Copy + 'static>(
+    pub fn apply_theme<'a>(
         &self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         theme: &Theme,
-    ) -> Result<(), UiError> {
+    ) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         let mut root_style = PaintStyle::transparent(theme);
         root_style.bg = theme.bg;
         world.set_copy(self.root, root_style)?;

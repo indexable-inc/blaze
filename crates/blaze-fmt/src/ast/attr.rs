@@ -6,7 +6,7 @@
 
 use core::fmt::Debug;
 
-use crate::ast::token::{self, Delimiter, DocFragmentKind, InvisibleOrigin, Token};
+use crate::ast::token::{self, Delimiter, DocFragmentKind, Token};
 use crate::ast::tokenstream::{TokenStream, TokenStreamIter, TokenTree};
 use crate::ast::{
     AttrArgs, AttrItem, AttrKind, AttrStyle, Attribute, DelimArgs, ExprKind, LitKind, MetaItem,
@@ -22,8 +22,15 @@ impl Attribute {
         }
     }
 
+    /// Non-normal attributes have no parsed item. Their empty path has no name.
     pub fn get_normal_item(&self) -> &AttrItem {
-        self.normal_item().unwrap_or_else(|| unreachable!())
+        static MISSING: AttrItem = AttrItem {
+            unsafety: Safety::Default,
+            path: Path { span: crate::span::DUMMY_SP, segments: Vec::new() },
+            args: AttrArgs::Empty,
+            span: crate::span::DUMMY_SP,
+        };
+        self.normal_item().unwrap_or(&MISSING)
     }
 }
 
@@ -53,11 +60,7 @@ impl AttributeExt for Attribute {
     }
 
     fn path_span(&self) -> Option<Span> {
-        match &self.kind {
-            AttrKind::Normal(attr) => Some(attr.item.path.span),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(_, _) => None,
-        }
+        Some(self.normal_item()?.path.span)
     }
 
     fn path_matches(&self, name: &[Symbol]) -> bool {
@@ -65,11 +68,7 @@ impl AttributeExt for Attribute {
     }
 
     fn is_word(&self) -> bool {
-        match &self.kind {
-            AttrKind::Normal(normal) => matches!(normal.item.args, AttrArgs::Empty),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(..) => false,
-        }
+        self.normal_item().is_some_and(|item| matches!(item.args, AttrArgs::Empty))
     }
 
     /// Returns a list of meta items if the attribute is delimited with parenthesis:
@@ -99,11 +98,7 @@ impl AttributeExt for Attribute {
     /// #[attr("value")]
     /// ```
     fn value_str(&self) -> Option<Symbol> {
-        match &self.kind {
-            AttrKind::Normal(normal) => normal.item.value_str(),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(..) => None,
-        }
+        self.normal_item()?.value_str()
     }
 
     /// Returns the documentation, its kind if this is a doc comment or a sugared doc comment
@@ -118,11 +113,9 @@ impl AttributeExt for Attribute {
             AttrKind::DocComment(kind, data) => {
                 Some((*data, DocFragmentKind::Sugared(*kind), self.span))
             }
-            AttrKind::Normal(normal)
-                if normal.item.path == sym::doc
-                    && let Some(value) = normal.item.value_str()
-                    && let Some(value_span) = normal.item.value_span() =>
-            {
+            AttrKind::Normal(normal) if normal.item.path == sym::doc => {
+                let value = normal.item.value_str()?;
+                let value_span = normal.item.value_span()?;
                 Some((value, DocFragmentKind::Raw(value_span), self.span))
             }
             AttrKind::Normal(..) | AttrKind::Synthetic(..) => None,
@@ -153,16 +146,9 @@ impl AttributeExt for Attribute {
     }
 
     fn is_doc_keyword_or_attribute(&self) -> bool {
-        if self.has_name(sym::doc)
-            && let Some(items) = self.meta_item_list()
-        {
-            for item in items {
-                if item.has_name(sym::keyword) || item.has_name(sym::attribute) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.has_name(sym::doc) && self.meta_item_list().is_some_and(|items| {
+            items.iter().any(|item| item.has_name(sym::keyword) || item.has_name(sym::attribute))
+        })
     }
 
     fn is_rustc_doc_primitive(&self) -> bool {
@@ -187,11 +173,7 @@ impl Attribute {
     }
 
     pub fn meta_kind(&self) -> Option<MetaItemKind> {
-        match &self.kind {
-            AttrKind::Normal(normal) => normal.item.meta_kind(),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(..) => None,
-        }
+        self.normal_item()?.meta_kind()
     }
 }
 
@@ -227,12 +209,11 @@ impl AttrItem {
     /// ```
     fn value_str(&self) -> Option<Symbol> {
         match &self.args {
-            AttrArgs::Eq { expr, .. } => match expr.kind {
-                ExprKind::Lit(token_lit) => LitKind::from_token_lit(token_lit)
-                    .ok()
-                    .and_then(|lit| lit.str()),
-                _ => None,
-            },
+            AttrArgs::Eq { expr, .. } => {
+                let ExprKind::Lit(token_lit) = expr.kind else { return None };
+                let Ok(lit) = LitKind::from_token_lit(token_lit) else { return None };
+                lit.str()
+            }
             AttrArgs::Delimited(_) | AttrArgs::Empty => None,
         }
     }
@@ -273,8 +254,8 @@ impl AttrItem {
 impl MetaItem {
     /// For a single-segment meta item, returns its name; otherwise, returns `None`.
     pub fn ident(&self) -> Option<Ident> {
-        if let [PathSegment { ident, .. }] = self.path.segments[..] {
-            Some(ident)
+        if let [PathSegment { ident, .. }] = self.path.segments.as_slice() {
+            Some(*ident)
         } else {
             None
         }
@@ -295,7 +276,7 @@ impl MetaItem {
     pub fn meta_item_list(&self) -> Option<&[MetaItemInner]> {
         match &self.kind {
             MetaItemKind::List(l) => Some(&**l),
-            _ => None,
+            MetaItemKind::Word | MetaItemKind::NameValue(_) => None,
         }
     }
 
@@ -307,7 +288,7 @@ impl MetaItem {
     pub fn name_value_literal(&self) -> Option<&MetaItemLit> {
         match &self.kind {
             MetaItemKind::NameValue(v) => Some(v),
-            _ => None,
+            MetaItemKind::Word | MetaItemKind::List(_) => None,
         }
     }
 
@@ -393,34 +374,17 @@ impl MetaItem {
                     };
                     iter.next();
                 }
-                let span = span.with_hi(segments.last().unwrap().ident.span.hi());
+                let span = span.with_hi(segments.last()?.ident.span.hi());
                 Path { span, segments }
             }
-            Some(TokenTree::Delimited(
-                _span,
-                _spacing,
-                Delimiter::Invisible(InvisibleOrigin::MetaVar(
-                    token::MetaVarKind::Meta { .. } | token::MetaVarKind::Path,
-                )),
-                _stream,
-            )) => {
-                // This path is currently unreachable in the test suite.
-                unreachable!()
-            }
-            Some(TokenTree::Token(Token { kind, .. }, _)) if kind.is_delim() => {
-                panic!(
-                    "Should be `AttrTokenTree::Delimited`, not delim tokens: {:?}",
-                    tt
-                );
-            }
-            _ => return None,
+            Some(TokenTree::Delimited(..) | TokenTree::Token(..)) | None => return None,
         };
         let list_closing_paren_pos = iter.peek().map(|tt| tt.span().hi());
         let kind = MetaItemKind::from_tokens(iter)?;
         let hi = match &kind {
             MetaItemKind::NameValue(lit) => lit.span.hi(),
             MetaItemKind::List(..) => list_closing_paren_pos.unwrap_or(path.span.hi()),
-            _ => path.span.hi(),
+            MetaItemKind::Word => path.span.hi(),
         };
         let span = path.span.with_hi(hi);
         // FIXME: This parses `unsafe()` not as unsafe attribute syntax in `MetaItem`,
@@ -451,7 +415,7 @@ impl MetaItemKind {
                     },
                     _,
                 )) => {}
-                _ => return None,
+                Some(TokenTree::Token(..) | TokenTree::Delimited(..)) => return None,
             }
         }
         Some(result)
@@ -465,7 +429,7 @@ impl MetaItemKind {
             Some(TokenTree::Token(token, _)) => {
                 MetaItemLit::from_token(token).map(MetaItemKind::NameValue)
             }
-            _ => None,
+            Some(TokenTree::Delimited(..)) | None => None,
         }
     }
 
@@ -485,7 +449,7 @@ impl MetaItemKind {
                 iter.next();
                 MetaItemKind::name_value_from_tokens(iter)
             }
-            _ => Some(MetaItemKind::Word),
+            Some(TokenTree::Token(..)) | None => Some(MetaItemKind::Word),
         }
     }
 
@@ -498,15 +462,14 @@ impl MetaItemKind {
                 tokens,
             }) => MetaItemKind::list_from_tokens(tokens).map(MetaItemKind::List),
             AttrArgs::Delimited(..) => None,
-            AttrArgs::Eq { expr, .. } => match expr.kind {
-                ExprKind::Lit(token_lit) => {
-                    // Turn failures to `None`, we'll get parse errors elsewhere.
-                    MetaItemLit::from_token_lit(token_lit, expr.span)
-                        .ok()
-                        .map(|lit| MetaItemKind::NameValue(lit))
-                }
-                _ => None,
-            },
+            AttrArgs::Eq { expr, .. } => {
+                let ExprKind::Lit(token_lit) = expr.kind else { return None };
+                // Malformed literals are diagnosed by the parser.
+                let Ok(lit) = MetaItemLit::from_token_lit(token_lit, expr.span) else {
+                    return None;
+                };
+                Some(MetaItemKind::NameValue(lit))
+            }
         }
     }
 }
@@ -570,19 +533,14 @@ impl MetaItemInner {
     pub fn lit(&self) -> Option<&MetaItemLit> {
         match self {
             MetaItemInner::Lit(lit) => Some(lit),
-            _ => None,
+            MetaItemInner::MetaItem(_) => None,
         }
     }
 
     /// Returns the bool if `self` is a boolean `MetaItemInner::Literal`.
     pub fn boolean_literal(&self) -> Option<bool> {
-        match self {
-            MetaItemInner::Lit(MetaItemLit {
-                kind: LitKind::Bool(b),
-                ..
-            }) => Some(*b),
-            _ => None,
-        }
+        let LitKind::Bool(b) = &self.lit()?.kind else { return None };
+        Some(*b)
     }
 
     /// Returns the `MetaItem` if `self` is a `MetaItemInner::MetaItem` or if it's
@@ -595,7 +553,7 @@ impl MetaItemInner {
     pub fn meta_item(&self) -> Option<&MetaItem> {
         match self {
             MetaItemInner::MetaItem(item) => Some(item),
-            _ => None,
+            MetaItemInner::Lit(_) => None,
         }
     }
 
@@ -606,15 +564,17 @@ impl MetaItemInner {
 
     fn from_tokens(iter: &mut TokenStreamIter<'_>) -> Option<MetaItemInner> {
         match iter.peek() {
-            Some(TokenTree::Token(token, _)) if let Some(lit) = MetaItemLit::from_token(token) => {
-                iter.next();
-                return Some(MetaItemInner::Lit(lit));
+            Some(TokenTree::Token(token, _)) => {
+                if let Some(lit) = MetaItemLit::from_token(token) {
+                    iter.next();
+                    return Some(MetaItemInner::Lit(lit));
+                }
             }
             Some(TokenTree::Delimited(.., Delimiter::Invisible(_), inner_tokens)) => {
                 iter.next();
                 return MetaItemInner::from_tokens(&mut inner_tokens.iter());
             }
-            _ => {}
+            Some(TokenTree::Delimited(..)) | None => {}
         }
         MetaItem::from_tokens(iter).map(MetaItemInner::MetaItem)
     }
@@ -737,31 +697,55 @@ pub trait AttributeExt: Debug + 'static {
 }
 
 // The inherent API mirrors AttributeExt except for the boolean doc comment query.
-macro_rules! forward_attribute {
-    ($($(#[$attr:meta])* $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
-        $(
-            $(#[$attr])*
-            pub fn $name(&self, $($arg: $ty),*) -> $ret {
-                AttributeExt::$name(self, $($arg),*)
-            }
-        )+
-    };
-}
-
 impl Attribute {
-    forward_attribute! {
-        name() -> Option<Symbol>;
-        meta_item_list() -> Option<ThinVec<MetaItemInner>>;
-        value_str() -> Option<Symbol>;
-        value_span() -> Option<Span>;
-        path_matches(name: &[Symbol]) -> bool;
-        #[inline] has_name(name: Symbol) -> bool;
-        #[inline] has_any_name(names: &[Symbol]) -> bool;
-        is_word() -> bool;
-        path() -> Vec<Symbol>;
-        doc_str() -> Option<Symbol>;
-        is_proc_macro_attr() -> bool;
-        doc_str_and_fragment_kind() -> Option<(Symbol, DocFragmentKind, Span)>;
+    pub fn name(&self) -> Option<Symbol> {
+        AttributeExt::name(self)
+    }
+
+    pub fn meta_item_list(&self) -> Option<ThinVec<MetaItemInner>> {
+        AttributeExt::meta_item_list(self)
+    }
+
+    pub fn value_str(&self) -> Option<Symbol> {
+        AttributeExt::value_str(self)
+    }
+
+    pub fn value_span(&self) -> Option<Span> {
+        AttributeExt::value_span(self)
+    }
+
+    pub fn path_matches(&self, name: &[Symbol]) -> bool {
+        AttributeExt::path_matches(self, name)
+    }
+
+    #[inline]
+    pub fn has_name(&self, name: Symbol) -> bool {
+        AttributeExt::has_name(self, name)
+    }
+
+    #[inline]
+    pub fn has_any_name(&self, names: &[Symbol]) -> bool {
+        AttributeExt::has_any_name(self, names)
+    }
+
+    pub fn is_word(&self) -> bool {
+        AttributeExt::is_word(self)
+    }
+
+    pub fn path(&self) -> Vec<Symbol> {
+        AttributeExt::path(self)
+    }
+
+    pub fn doc_str(&self) -> Option<Symbol> {
+        AttributeExt::doc_str(self)
+    }
+
+    pub fn is_proc_macro_attr(&self) -> bool {
+        AttributeExt::is_proc_macro_attr(self)
+    }
+
+    pub fn doc_str_and_fragment_kind(&self) -> Option<(Symbol, DocFragmentKind, Span)> {
+        AttributeExt::doc_str_and_fragment_kind(self)
     }
 
     pub fn is_doc_comment(&self) -> bool {

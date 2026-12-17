@@ -25,7 +25,6 @@
 //! (rule 25).
 
 use core::fmt;
-use core::mem::offset_of;
 use core::ops::Deref;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
@@ -35,12 +34,11 @@ use blaze_own::{Alloc, DropWith, cap::Vec};
 use crate::scratch::ScratchVec;
 
 use crate::column::{
-    Column, RecordBytes, Strings, Text, at_of, at_of_record, check_text, count, finish_with,
-    index_of, index_word, text_of, wide,
+    Column, RecordBytes, Strings, Text, at_of, at_of_record, check_text, count,
+    finish_with, index_of, index_word, text_of, wide,
 };
 use crate::error::BuildError;
-// `byte_enum!` names `fmt`, `Portable`, `FormatError` and `at_of` where it is called.
-use crate::kind::{ItemIndex, ItemKind, Range, WrittenVis, WrittenVisTag, byte_enum};
+use crate::kind::{ItemIndex, ItemKind, Range, WrittenVis, WrittenVisTag, check_byte_enum};
 use crate::path::Rename;
 
 /// What an entry is, and what each kind has that the others have not. Every range is relative
@@ -228,12 +226,13 @@ impl AttrSpan {
 /// nested items are the `fn`'s, as they are no entries); [`FileItemsView::flags`] answers for
 /// a file, [`flags_of_files`] for a list of them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(transparent)]
 pub struct ItemFlags(u8);
 
 // SAFETY: a value is its one byte, the same on every host and in every snapshot.
 unsafe impl Portable for ItemFlags {}
 
-// SAFETY: `#[repr(Rust)]` around one `u8`, a byte with no padding and no reference. `check`
+// SAFETY: `#[repr(transparent)]` over `u8`, one byte with no padding or reference. `check`
 // accepts exactly the bytes with no bit but the declared ones, so every byte it accepts is a
 // value; `PLAIN` stays false, so no byte is read unchecked.
 unsafe impl blaze_format::Record for ItemFlags {
@@ -401,8 +400,7 @@ impl Item {
         self.detail.kind()
     }
 
-    /// `range`, one of this entry's entry-relative ranges, as a range of the file. Panics past
-    /// `u32::MAX`, which no outline of a file under 4 GiB reaches.
+    /// An entry-relative range as a file range, saturating at `u32::MAX`.
     pub const fn in_file(&self, range: Range) -> Range {
         range.shifted(self.range.start)
     }
@@ -414,7 +412,7 @@ impl Item {
 
     /// The text of `range`, one of this entry's entry-relative ranges, in the file's `text`.
     pub fn text<'t>(&self, text: &'t str, range: Range) -> &'t str {
-        self.in_file(range).of(text)
+        self.checked_in_file(range).and_then(|r| r.get(text)).unwrap_or("")
     }
 
     /// Every entry-relative range it holds that a record checks lies inside it.
@@ -422,7 +420,7 @@ impl Item {
         let [first, second] = self.detail.ranges();
         let path = match self.visibility {
             WrittenVis::In(path) | WrittenVis::WithoutIn(path) => Some(path),
-            _ => None,
+            WrittenVis::Private | WrittenVis::Pub | WrittenVis::Crate | WrittenVis::Super | WrittenVis::SelfOnly => None,
         };
         [self.name, Some(self.signature), self.body, first, second, path]
     }
@@ -456,23 +454,166 @@ pub enum AttrKind {
     Other,
 }
 
-byte_enum! {
-    /// [`AttrKind`]'s byte in a record; a `#[path]`'s literal is a field beside it.
-    pub(crate) enum AttrTag, refused as "a byte that is no attribute kind" {
-        Doc = 0 => "doc",
-        Cfg = 1 => "cfg",
-        CfgAttr = 2 => "cfg_attr",
-        Path = 3 => "path",
-        MacroExport = 4 => "macro_export",
-        Other = 5 => "other",
+/// [`AttrKind`]'s byte in a record; a `#[path]`'s literal is a field beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum AttrTag {
+    Doc = 0,
+    Cfg = 1,
+    CfgAttr = 2,
+    Path = 3,
+    MacroExport = 4,
+    Other = 5,
+}
+
+impl AttrTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Doc,
+        Self::Cfg,
+        Self::CfgAttr,
+        Self::Path,
+        Self::MacroExport,
+        Self::Other,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Doc),
+            1 => Some(Self::Cfg),
+            2 => Some(Self::CfgAttr),
+            3 => Some(Self::Path),
+            4 => Some(Self::MacroExport),
+            5 => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Doc => 0,
+            Self::Cfg => 1,
+            Self::CfgAttr => 2,
+            Self::Path => 3,
+            Self::MacroExport => 4,
+            Self::Other => 5,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Doc => "doc",
+            Self::Cfg => "cfg",
+            Self::CfgAttr => "cfg_attr",
+            Self::Path => "path",
+            Self::MacroExport => "macro_export",
+            Self::Other => "other",
+        }
     }
 }
 
-byte_enum! {
-    /// Which stage found a syntax error.
-    pub enum ErrorOrigin, refused as "a byte that is no syntax error's origin" {
-        Lexer = 0 => "lexer",
-        Parser = 1 => "parser",
+impl fmt::Display for AttrTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for AttrTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for AttrTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("AttrTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Doc"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Cfg"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("CfgAttr"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("Path"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("MacroExport"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("Other"),
+        blaze_format::Part::U64(5),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no attribute kind")
+    }
+}
+
+/// Which stage found a syntax error.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum ErrorOrigin {
+    Lexer = 0,
+    Parser = 1,
+}
+
+impl ErrorOrigin {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub const ALL: [Self; 2] = [Self::Lexer, Self::Parser];
+
+    /// The value whose byte is `byte`, if any.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Lexer),
+            1 => Some(Self::Parser),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Lexer => 0,
+            Self::Parser => 1,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Lexer => "lexer",
+            Self::Parser => "parser",
+        }
+    }
+}
+
+impl fmt::Display for ErrorOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for ErrorOrigin {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for ErrorOrigin {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("ErrorOrigin"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Lexer"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Parser"),
+        blaze_format::Part::U64(1),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no syntax error's origin")
     }
 }
 
@@ -575,6 +716,10 @@ blaze_format::record! {
     }
 }
 
+type FileItemsRootOffsets = crate::RecordOffsets<
+    FileItemsRoot, { blaze_format::declared::Reflected::<FileItemsRoot>::COUNT },
+>;
+
 fn row_of(item: &Item, name_text: Text) -> ItemRow {
     let (kind, payload) = item.detail.split();
     let (vis, vis_path) = item.visibility.split();
@@ -653,7 +798,7 @@ fn attr_row_of(attr: &Attr, text: Range) -> AttrRow {
 fn kept_text(row: &AttrRow) -> Range {
     match row.kind {
         AttrTag::Cfg | AttrTag::CfgAttr => row.literal,
-        _ => Range::default(),
+        AttrTag::Doc | AttrTag::Path | AttrTag::MacroExport | AttrTag::Other => Range::default(),
     }
 }
 
@@ -697,7 +842,7 @@ impl Fault {
             Fault::Parent => "an entry whose parent is not before it or does not hold it",
             Fault::End => "an entry whose descendants end before it or past the file's entries",
             Fault::Range => "an entry with a range past itself",
-            Fault::Attrs => "an entry whose attributes run past the file's",
+            Fault::Attrs => "an invalid attribute range or partition",
         }
     }
 
@@ -715,44 +860,93 @@ const fn forwards(range: Range) -> bool {
     range.start <= range.end
 }
 
-/// What is wrong with the entry at `index` of `items` entries and `attrs` attributes, whose
-/// parent's [`Item::end`] is `parent_end` (when it has a parent before it).
+/// Check the two edges of each preorder subtree. Its next row must be its first
+/// child if it has one, and the row after the subtree must be its next sibling
+/// unless it also ends the enclosing subtree. No ancestor walk or stack needed.
 fn fault_of(
     index: u32,
     item: &Item,
-    parent_end: Option<u32>,
     items: usize,
-    attrs: usize,
+    entry: impl Fn(usize) -> Item,
 ) -> Option<Fault> {
-    if let Some(parent) = item.parent {
-        let holds = parent_end.is_some_and(|end| index < end && item.end.0 <= end);
-        if parent.0 >= index || !holds {
-            return Some(Fault::Parent);
-        }
-    }
     if item.end.0 <= index || wide(item.end.0) > items {
         return Some(Fault::End);
     }
-    if !forwards(item.range) {
-        return Some(Fault::Range);
+    let enclosing_end = match item.parent {
+        None => items,
+        Some(parent) if parent.0 >= index => return Some(Fault::Parent),
+        Some(parent) => {
+            let owner = entry(parent.at());
+            if item.end > owner.end || item.range.start < owner.range.start || item.range.end > owner.range.end {
+                return Some(Fault::Parent);
+            }
+            owner.end.at()
+        }
+    };
+    // index < end, so the successor is representable.
+    let Some(next) = index.checked_add(1) else { return Some(Fault::End) };
+    if next < item.end.0 && entry(wide(next)).parent != Some(ItemIndex(index)) {
+        return Some(Fault::Parent);
     }
-    let len = item.range.len();
+    if item.end.at() < enclosing_end {
+        let sibling = entry(item.end.at());
+        if sibling.parent != item.parent || sibling.range.start < item.range.end {
+            return Some(Fault::Parent);
+        }
+    }
+    let Some(len) = item.range.end.checked_sub(item.range.start) else { return Some(Fault::Range) };
     let inside = |range: Range| forwards(range) && range.end <= len;
-    if !item.own_ranges().into_iter().flatten().all(inside) {
+    if !item.own_ranges().into_iter().flatten().all(inside)
+        || item.signature.start != 0
+        || item.body.map_or(false, |body| body.start < item.signature.end)
+    {
         return Some(Fault::Range);
     }
-    if item.attrs.start > item.attrs.end || wide(item.attrs.end) > attrs {
-        return Some(Fault::Attrs);
+    if let [Some(first), Some(second)] = item.detail.ranges() {
+        if second.start < first.end {
+            return Some(Fault::Range);
+        }
     }
     None
 }
 
-/// Whether an attribute's ranges run forwards.
-fn attr_is_sound(attr: &Attr) -> bool {
-    match attr.kind {
-        AttrKind::Path { literal } => forwards(attr.range) && forwards(literal),
-        _ => forwards(attr.range),
+/// ZIR writes file attributes first. A caller may also append them after the
+/// items. Either way each attribute belongs to exactly one contiguous run.
+fn check_attrs(
+    file: AttrSpan,
+    items: impl Iterator<Item = (AttrSpan, Range)>,
+    count: usize,
+    attr_at: impl Fn(usize) -> Attr,
+) -> Result<(), u32> {
+    let file_run = (file, u32::MAX, true);
+    let items = items.map(|(span, range)| (span, range.len(), false));
+    let first = (file.start == 0).then_some(file_run);
+    let last = (file.start != 0).then_some(file_run);
+    let mut cursor = 0;
+    for (span, len, mut inner) in first.into_iter().chain(items).chain(last) {
+        if span.start != cursor || span.start > span.end || wide(span.end) > count {
+            return Err(span.start);
+        }
+        cursor = span.end;
+        let mut end = 0;
+        for index in span.start..span.end {
+            let attr = attr_at(wide(index));
+            if attr.range.start < end || !forwards(attr.range) || attr.range.end > len || (inner && !attr.inner) {
+                return Err(index);
+            }
+            if let AttrKind::Path { literal } = attr.kind {
+                if !forwards(literal) || literal.start < attr.range.start || literal.end > attr.range.end {
+                    return Err(index);
+                }
+            }
+            inner = attr.inner;
+            end = attr.range.end;
+        }
     }
+    if wide(cursor) != count {
+        return Err(cursor);
+    }
+    Ok(())
 }
 
 /// A file's entries as a record is written from them: what an outline holds, and the file's
@@ -765,7 +959,7 @@ pub struct FileItems<'p> {
     pub text: &'p str,
     /// Every entry, in the file's order: an entry comes before the entries written inside it.
     pub items: &'p [Item],
-    /// Every entry's attributes, then the file's own, as the entries' and
+    /// Every entry's attributes in order, the file's own first or last, as the entries' and
     /// [`FileItems::file_attrs`]'s spans name them.
     pub attrs: &'p [Attr],
     /// The file's own inner attributes and doc comments, in [`FileItems::attrs`].
@@ -798,8 +992,7 @@ impl FileItems<'_> {
         for (at, item) in self.items.iter().enumerate() {
             let index = count(at, "FileItems items")?;
             flags |= item.flags;
-            let parent_end = item.parent.and_then(|parent| self.items.get(parent.at())).map(|parent| parent.end.0);
-            if let Some(fault) = fault_of(index, item, parent_end, self.items.len(), self.attrs.len()) {
+            if let Some(fault) = fault_of(index, item, self.items.len(), |i| self.items[i]) {
                 return Err(fault.error(index));
             }
             let name = match item.name {
@@ -811,9 +1004,8 @@ impl FileItems<'_> {
             };
             rows.push(row_of(item, names.push(name, "FileItems names")?));
         }
-        if self.file_attrs.start > self.file_attrs.end || wide(self.file_attrs.end) > self.attrs.len() {
-            return Err(BuildError::BadIndex { table: "FileItems attrs", index: self.file_attrs.end });
-        }
+        check_attrs(self.file_attrs, self.items.iter().map(|item| (item.attrs, item.range)),
+            self.attrs.len(), |i| self.attrs[i]).map_err(|index| Fault::Attrs.error(index))?;
         // Where each attribute's range counts from (its entry's start, the file's for the file's
         // own): asked only of a cfg attribute, whose own bytes go into the names table after
         // every name, in the attributes' order (rule 25). A file with none makes no list.
@@ -828,9 +1020,6 @@ impl FileItems<'_> {
         let mut attrs = ScratchVec::with_capacity_in(self.attrs.len(), alloc);
         for (at, attr) in self.attrs.iter().enumerate() {
             let index = count(at, "FileItems attrs")?;
-            if !attr_is_sound(attr) {
-                return Err(BuildError::BadIndex { table: "FileItems attrs", index });
-            }
             let text = match keeps_text(attr.kind) {
                 false => Range::default(),
                 true => {
@@ -838,7 +1027,8 @@ impl FileItems<'_> {
                     let base = bases.get(at).copied().filter(|base| *base != u32::MAX).ok_or(BuildError::BadIndex { table: "FileItems attrs", index })?;
                     let written = attr.range.checked_shifted(base).and_then(|range| range.get(self.text)).ok_or(BuildError::BadIndex { table: "FileItems attrs", index })?;
                     let kept = names.push(written, "FileItems names")?;
-                    Range::new(kept.at, kept.at + kept.len)
+                    let end = kept.at.checked_add(kept.len).ok_or(BuildError::TooLarge { table: "FileItems names" })?;
+                    Range::new(kept.at, end)
                 }
             };
             attrs.push(attr_row_of(attr, text));
@@ -846,11 +1036,16 @@ impl FileItems<'_> {
         let messages = core::str::from_utf8(self.messages)
             .map_err(|_| BuildError::BadIndex { table: "FileItems messages", index: 0 })?;
         let mut errors = ScratchVec::with_capacity_in(self.errors.len(), alloc);
+        let mut message_end = 0;
         for (at, error) in self.errors.iter().enumerate() {
-            if !forwards(error.range) || error.message.get(messages).is_none() {
+            if !forwards(error.range) || error.message.start != message_end || error.message.get(messages).is_none() {
                 return Err(BuildError::BadIndex { table: "FileItems errors", index: count(at, "FileItems errors")? });
             }
             errors.push(error_row_of(error));
+            message_end = error.message.end;
+        }
+        if wide(message_end) != messages.len() {
+            return Err(BuildError::BadIndex { table: "FileItems messages", index: message_end });
         }
         let mut out = Writer::new(WriterOpts { schema: <FileItemsRoot as blaze_format::Record>::SCHEMA, alloc: alloc, capacity: None });
         let names = Column::push(&mut out, names.bytes());
@@ -861,13 +1056,13 @@ impl FileItems<'_> {
         let file = self.file;
         let file_attrs = self.file_attrs;
         let own_flags = self.file_flags;
-        Ok(finish_with(out, |at| FileItemsRoot {
+        finish_with(out, "FileItems column offset", |at| Ok(FileItemsRoot {
             file,
-            items: items.slice(at, offset_of!(FileItemsRoot, items)),
-            attrs: attrs.slice(at, offset_of!(FileItemsRoot, attrs)),
-            errors: errors.slice(at, offset_of!(FileItemsRoot, errors)),
-            names: names.slice(at, offset_of!(FileItemsRoot, names)),
-            messages: messages.slice(at, offset_of!(FileItemsRoot, messages)),
+            items: items.try_slice(at, const { FileItemsRootOffsets::field("items") })?,
+            attrs: attrs.try_slice(at, const { FileItemsRootOffsets::field("attrs") })?,
+            errors: errors.try_slice(at, const { FileItemsRootOffsets::field("errors") })?,
+            names: names.try_slice(at, const { FileItemsRootOffsets::field("names") })?,
+            messages: messages.try_slice(at, const { FileItemsRootOffsets::field("messages") })?,
             file_attrs,
             own_flags,
             flags,
@@ -913,12 +1108,15 @@ pub struct OwnedFileItems(Vec<u128>);
 
 impl OwnedFileItems {
     pub fn copy_from(bytes: &[u8]) -> Result<Self, FormatError> using alloc: Alloc<'_> {
-        if bytes.len() % blaze_format::ALIGN != 0 {
+        let chunks = bytes.chunks_exact(16);
+        if !chunks.remainder().is_empty() || bytes.len() % blaze_format::ALIGN != 0 {
             return Err(FormatError::Header("a FileItems buffer length that is not aligned"));
         }
         let mut blocks = Vec::new();
-        blocks.extend_from_iter(bytes.chunks_exact(16).map(|block| {
-            u128::from_ne_bytes(block.try_into().expect("a 16-byte record block"))
+        blocks.extend_from_iter(chunks.map(|chunk| {
+            let mut block = [0; 16];
+            block.copy_from_slice(chunk);
+            u128::from_ne_bytes(block)
         }));
         let owned = Self(blocks);
         if let Err(error) = FileItemsView::read(owned.as_bytes()) {
@@ -933,7 +1131,7 @@ impl OwnedFileItems {
     }
 
     pub fn view(&self) -> FileItemsView<'_> {
-        // SAFETY: copy_from ran FileItemsView::read (open_as for FileItemsRoot and
+        // SAFETY: copy_from ran FileItemsView::read (open for FileItemsRoot and
         // its schema) on this exact immutable range. Moving the owner never moves the allocation.
         unsafe { FileItemsView::reopen(self.as_bytes()) }
     }
@@ -945,8 +1143,9 @@ impl<'a> FileItemsView<'a> {
     /// # Safety
     /// [Self::read] must have succeeded on this exact slice at the same address,
     /// without intervening writes, relocation, or remapping.
+    // SAFETY: the caller preserves read's layout, alignment and UTF-8 checks.
     pub unsafe fn reopen(bytes: &'a [u8]) -> Self {
-        // SAFETY: read called open_as for FileItemsRoot with FileItemsRoot::SCHEMA
+        // SAFETY: read called open for FileItemsRoot with FileItemsRoot::SCHEMA
         // on this identical immutable byte range at this address, as required above.
         let root = unsafe { blaze_format::reopen::<FileItemsRoot>(bytes) };
         let names = blaze_format::field!(root, FileItemsRoot, names).items().as_slice();
@@ -979,60 +1178,78 @@ impl<'a> FileItemsView<'a> {
     /// every attribute span.
     pub fn read(buffer: &'a [u8]) -> Result<FileItemsView<'a>, FormatError> {
         let root = blaze_format::open::<FileItemsRoot>(buffer)?;
+        let mut layout = crate::column::Layout::new(buffer);
+        let invalid = |row_at: u64, what: &'static str| FormatError::Invalid { at: row_at, what };
         let view = FileItemsView {
             file: root.file,
-            items: root.items.follow(buffer)?,
-            attrs: root.attrs.follow(buffer)?,
+            names: core::str::from_utf8(layout.column(&root.names)?)
+                .map_err(|_| invalid(0, "invalid UTF-8 in file names"))?,
+            messages: core::str::from_utf8(layout.column(&root.messages)?)
+                .map_err(|_| invalid(0, "invalid UTF-8 in file messages"))?,
+            items: layout.column(&root.items)?,
+            attrs: layout.column(&root.attrs)?,
             file_attrs: root.file_attrs,
-            errors: root.errors.follow(buffer)?,
-            names: root.names.as_str(buffer)?,
-            messages: root.messages.as_str(buffer)?,
+            errors: layout.column(&root.errors)?,
             own_flags: root.own_flags,
             flags: root.flags,
         };
-        let invalid = |row_at: u64, what: &'static str| FormatError::Invalid { at: row_at, what };
+        layout.finish::<FileItemsRoot>()?;
         if root.pad != [0; 2] {
             return Err(invalid(0, "a file's root whose padding is not zero"));
         }
         let mut flags = view.own_flags;
+        let mut names_end = 0;
         for (at, row) in view.items.iter().enumerate() {
             flags |= row.flags;
-            let index = u32::try_from(at).expect("a slice's length is a u32");
-            let row_at = at_of_record(row, buffer);
+            let bad = |what| invalid(at_of_record(row, buffer), what);
+            let index = u32::try_from(at).map_err(|_| bad("file item index overflow"))?;
             check_text(view.names, row.name_text, row, buffer)?;
             let item = item_of(row);
             if row_of(&item, row.name_text) != *row {
-                return Err(invalid(row_at, "an entry whose bytes are not its value's one encoding"));
+                return Err(bad("an entry whose bytes are not its value's one encoding"));
             }
-            if row.name_text.len != item.name.map_or(0, Range::len) {
-                return Err(invalid(row_at, "an entry whose name's text is not its name's length"));
+            if let Some(fault) = fault_of(index, &item, view.items.len(), |i| item_of(&view.items[i])) {
+                return Err(bad(fault.what()));
             }
-            let parent_end = item.parent.and_then(|parent| view.items.get(parent.at())).map(|parent| parent.end);
-            if let Some(fault) = fault_of(index, &item, parent_end, view.items.len(), view.attrs.len()) {
-                return Err(invalid(row_at, fault.what()));
+            // Only take the length after rejecting reversed ranges.
+            if row.name_text.at != names_end || row.name_text.len != item.name.map_or(0, Range::len) {
+                return Err(bad("an entry's name is out of order or has the wrong length"));
             }
+            names_end = names_end.checked_add(row.name_text.len).ok_or_else(|| bad("name offset overflow"))?;
         }
+        check_attrs(view.file_attrs, view.items.iter().map(|item| (item.attrs, item.range)),
+            view.attrs.len(), |i| attr_of(&view.attrs[i])).map_err(|index| {
+                let at = view.attrs.get(wide(index)).map_or(0, |row| at_of_record(row, buffer));
+                invalid(at, Fault::Attrs.what())
+            })?;
         for row in view.attrs {
             let attr = attr_of(row);
             let text = kept_text(row);
-            if attr_row_of(&attr, text) != *row || !attr_is_sound(&attr) {
+            if attr_row_of(&attr, text) != *row {
                 return Err(invalid(at_of_record(row, buffer), "an attribute that is not its value's one sound encoding"));
             }
             // A cfg attribute's text is its own bytes: in the names table, as long as its range.
-            if keeps_text(attr.kind) && (!forwards(text) || text.get(view.names).is_none() || text.len() != attr.range.len()) {
-                return Err(invalid(at_of_record(row, buffer), "a cfg attribute whose text is not in the names table at its range's length"));
+            if keeps_text(attr.kind) {
+                if text.start != names_end || text.get(view.names).is_none() || text.len() != attr.range.len() {
+                    return Err(invalid(at_of_record(row, buffer), "a cfg attribute with misplaced text or the wrong length"));
+                }
+                names_end = text.end;
             }
         }
-        let span = view.file_attrs;
-        if span.start > span.end || wide(span.end) > view.attrs.len() {
-            return Err(invalid(0, "the file's attributes run past the record's"));
+        if wide(names_end) != view.names.len() {
+            return Err(invalid(0, "unused bytes in the names table"));
         }
+        let mut message_end = 0;
         for row in view.errors {
             let error = error_of(row);
-            let sound = forwards(error.range) && error.message.get(view.messages).is_some();
+            let sound = forwards(error.range) && error.message.start == message_end && error.message.get(view.messages).is_some();
             if error_row_of(&error) != *row || !sound {
                 return Err(invalid(at_of_record(row, buffer), "a syntax error that is not its value's one sound encoding"));
             }
+            message_end = error.message.end;
+        }
+        if wide(message_end) != view.messages.len() {
+            return Err(invalid(0, "unused bytes in the messages table"));
         }
         if flags != view.flags {
             return Err(invalid(0, "a file's flags that are not its own and its entries' together"));
@@ -1060,9 +1277,7 @@ impl<'a> FileItemsView<'a> {
     /// the file sets none.
     pub fn flagged(&self) -> impl Iterator<Item = (ItemIndex, ItemFlags)> + 'a {
         let rows: &'a [ItemRow] = if self.flags.is_empty() { &[] } else { self.items };
-        rows.iter().enumerate().filter(|(_, row)| !row.flags.is_empty()).map(|(at, row)| {
-            (ItemIndex(u32::try_from(at).expect("a record's entries are counted in u32")), row.flags)
-        })
+        rows.iter().zip(0u32..).filter(|(row, _)| !row.flags.is_empty()).map(|(row, at)| (ItemIndex(at), row.flags))
     }
 
     /// How many entries the file has.
@@ -1092,24 +1307,25 @@ impl<'a> FileItemsView<'a> {
     }
 
     /// The entries written directly in `parent` (in the file itself, for `None`), in order.
-    /// Panics when `parent` is not an entry of this file.
+    /// An out-of-range parent has no children.
     pub fn children(&self, parent: Option<ItemIndex>) -> ChildItems<'a> {
         let (at, end) = match parent {
             None => (0, self.items.len()),
-            Some(parent) => (parent.at() + 1, wide(self.items[parent.at()].end)),
+            Some(parent) => match self.items.get(parent.at()) {
+                Some(row) => (parent.0.saturating_add(1), wide(row.end)),
+                None => (0, 0),
+            },
         };
         ChildItems { view: *self, at, end }
     }
 
-    fn span(&self, span: AttrSpan) -> impl ExactSizeIterator<Item = Attr> + 'a {
-        let attrs: &'a [AttrRow] = self.attrs;
-        attrs[span.to_usize()].iter().map(attr_of)
+    fn span(&self, span: AttrSpan) -> &'a [AttrRow] {
+        self.attrs.get(span.to_usize()).unwrap_or(&[])
     }
 
-    /// The attributes and doc comments of `item`, an entry of this file. Panics when its span
-    /// is past this file's attributes, as it is for no entry of this view.
+    /// The attributes and doc comments of `item`. An invalid span yields no attributes.
     pub fn attrs(&self, item: &Item) -> impl ExactSizeIterator<Item = Attr> + 'a {
-        self.span(item.attrs)
+        self.span(item.attrs).iter().map(attr_of)
     }
 
     /// The bytes of `item`'s outer attributes and doc comments, relative to its start; empty
@@ -1124,7 +1340,7 @@ impl<'a> FileItemsView<'a> {
 
     /// The file's own inner attributes and doc comments (`#![..]`, `//!`).
     pub fn file_attrs(&self) -> impl ExactSizeIterator<Item = Attr> + 'a {
-        self.span(self.file_attrs)
+        self.span(self.file_attrs).iter().map(attr_of)
     }
 
     /// Each `#[cfg(..)]` and `#[cfg_attr(..)]` of `item` (of the file itself, its `#![..]`, for
@@ -1133,11 +1349,10 @@ impl<'a> FileItemsView<'a> {
     pub fn cfgs(&self, item: Option<&Item>) -> impl Iterator<Item = (AttrKind, &'a str)> + 'a {
         let span = item.map_or(self.file_attrs, |item| item.attrs);
         let names = self.names;
-        let attrs: &'a [AttrRow] = self.attrs;
-        attrs[span.to_usize()].iter().filter_map(move |row| {
+        self.span(span).iter().filter_map(move |row| {
             let attr = attr_of(row);
             match keeps_text(attr.kind) {
-                true => Some((attr.kind, kept_text(row).get(names).expect("a cfg attribute's text is checked when its view is read"))),
+                true => Some((attr.kind, kept_text(row).get(names)?)),
                 false => None,
             }
         })
@@ -1155,10 +1370,10 @@ impl<'a> FileItemsView<'a> {
         errors.iter().map(error_of)
     }
 
-    /// What `error`, one of [`FileItemsView::errors`], says. Panics for an error of another
-    /// record whose message is past this one's.
+    /// What `error`, one of [`FileItemsView::errors`], says. Reports an invalid range
+    /// when a foreign error points outside the message table or splits a character.
     pub fn message(&self, error: &SyntaxError) -> &'a str {
-        error.message.get(self.messages).expect("an error of this record, its message checked when read")
+        error.message.get(self.messages).unwrap_or("invalid syntax error message range in FileItems")
     }
 }
 
@@ -1166,7 +1381,7 @@ impl<'a> FileItemsView<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct ChildItems<'a> {
     view: FileItemsView<'a>,
-    at: usize,
+    at: u32,
     end: usize,
 }
 
@@ -1174,14 +1389,14 @@ impl<'a> Iterator for ChildItems<'a> {
     type Item = (ItemIndex, FileItem<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.at >= self.end {
+        if wide(self.at) >= self.end {
             return None;
         }
-        let entry = self.view.entry(self.at);
-        let index = ItemIndex(u32::try_from(self.at).expect("a record's entries are counted in u32"));
+        let index = ItemIndex(self.at);
+        let entry = self.view.entry(index.at());
         // A child's descendants follow it: the next child is past them. The view checked that
         // every entry's end is past it, so this always moves on.
-        self.at = entry.end.at();
+        self.at = entry.end.0;
         Some((index, entry))
     }
 }

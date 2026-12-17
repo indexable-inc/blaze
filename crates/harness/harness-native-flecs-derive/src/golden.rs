@@ -115,15 +115,20 @@ fn module_of(file: &str) -> String {
     parts.join("::")
 }
 
-pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
+pub(super) fn emit(di: &DeriveInput, file: &str, enum_tags: Vec<(String, T2)>) -> syn::Result<T2> {
     let name = &di.ident;
+    let p = quote!(::harness_native_flecs::__private);
+    let offset = |field: T2| quote! {
+        #p::Cast::<::core::primitive::usize, ::core::primitive::i64>::narrow_or_stop(::core::mem::offset_of!(#name, #field))
+    };
     let n = name.to_string();
     let version: u32 = match parse_den(&di.attrs, "version")? {
         Some(Lit::Int(i)) => i.base10_parse()?,
         Some(other) => return Err(syn::Error::new_spanned(other, "version must be an integer")),
         None => 1,
     };
-    // (name, type text, offset-or-value expression, field tokens for offset_of)
+    // These are const expressions. Field offsets are bounded by isize::MAX
+    // and enum tags fit in a 64-bit slot (checked in layout).
     let (kind, items): (&str, Vec<(String, String, T2)>) = match &di.data {
         Data::Struct(s) => (
             "struct",
@@ -131,25 +136,24 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
                 Fields::Named(f) => f
                     .named
                     .iter()
-                    .map(|f| {
-                        let id = f.ident.as_ref().expect("named");
-                        (id.to_string(), ty_text(&f.ty), quote!(::core::mem::offset_of!(#name, #id) as i64))
-                    })
-                    .collect(),
+                    .map(|f| f.ident.as_ref().map(|id| {
+                        (id.to_string(), ty_text(&f.ty), offset(quote!(#id)))
+                    }).ok_or_else(|| syn::Error::new_spanned(f, "missing field name")))
+                    .collect::<syn::Result<_>>()?,
                 Fields::Unnamed(f) => f
                     .unnamed
                     .iter()
                     .enumerate()
                     .map(|(i, f)| {
                         let idx = syn::Index::from(i);
-                        (i.to_string(), ty_text(&f.ty), quote!(::core::mem::offset_of!(#name, #idx) as i64))
+                        (i.to_string(), ty_text(&f.ty), offset(quote!(#idx)))
                     })
                     .collect(),
                 Fields::Unit => Vec::new(),
             },
         ),
         Data::Enum(e) if e.variants.iter().all(|v| matches!(v.fields, Fields::Unit)) => {
-            ("enum", e.variants.iter().map(|v| { let vi = &v.ident; (vi.to_string(), String::new(), quote!(#name::#vi as i64)) }).collect())
+            ("enum", enum_tags.into_iter().map(|(name, tag)| (name, String::new(), tag)).collect())
         }
         Data::Enum(e) => (
             "choice",
@@ -173,7 +177,6 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
             }
         }
     }
-    let p = quote!(::harness_native_flecs::__private);
     // The golden's key is `crate::Name`: without the crate's name two crates' types would share keys, so its absence stops here.
     let Ok(krate) = std::env::var("CARGO_PKG_NAME") else {
         return Err(syn::Error::new_spanned(&di.ident, "den layout: CARGO_PKG_NAME is not set, so the layout's golden has no crate to key by"));
@@ -196,9 +199,9 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
         return Ok(submit);
     }
     let fix = format!(
-        "If the change is intended: bump #[den(version = {version})] on {n} to {}, add a migration for {n} {version} -> {} (harness_native_flecs::migration!), then run `uv run tools/layouts.py` to update layouts.lock",
-        version + 1,
-        version + 1
+        "If the change is intended: bump #[den(version = {version})] on {n} to {}, add a migration for {n} {version} -> {} (submit harness_native_flecs::migrate::Migration with inventory::submit!), then run `uv run tools/layouts.py` to update layouts.lock",
+        u64::from(version) + 1,
+        u64::from(version) + 1
     );
     let g = match golden_of(&key) {
         Ok(g) => g,

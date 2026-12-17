@@ -25,11 +25,11 @@
 //! blaze-toolchain (blaze-toolchain -> blaze-fetch -> blaze-manifest), so the facts cannot live
 //! in blaze-toolchain itself.
 //!
-//! The one stop (`panic!`) is [`Msg::fail`]'s, the build error: every caller of it is a `const`
-//! item's evaluation, so it stops a build, never a program. Bytes are read through [`at`] and
-//! written through [`put`], which cannot index out of range.
+//! Only embedded pins assert validity at compile time. Public parsers return
+//! the first diagnostic for malformed input.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
@@ -111,8 +111,20 @@ pub struct Rust {
     pub manifest: FilePin,
 }
 
+// Called only from const initializers. Copy keeps the result free of
+// destructors during Stage-0 constant evaluation.
+const fn embedded<T: Copy>(result: Result<T, PinError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{}", error.as_str()),
+    }
+}
+
+const EMPTY_FILE: FilePin = FilePin { sha256: "", bytes: 0 };
+const EMPTY_ARCHIVE: Archive = Archive { host: "", package: "", target: "", file: EMPTY_FILE };
+
 /// `pins/rust.txt`, read at compile time.
-pub const RUST: Rust = parse_rust(RUST_PATH, RUST_TXT);
+pub const RUST: Rust = embedded(try_parse_rust(RUST_PATH, RUST_TXT));
 /// The pinned nightly's name, `nightly-YYYY-MM-DD`.
 pub const TOOLCHAIN: &str = RUST.toolchain;
 /// The nightly's date.
@@ -126,7 +138,7 @@ pub const RUSTC_VERSION: &str = RUST.rustc_version;
 /// `release:` of `rustc -vV`.
 pub const RELEASE: &str = RUST.release;
 /// The pinned rustc's `(major, minor, patch)` release triple, parsed from [`RELEASE`] at compile time.
-pub const RUSTC_RELEASE_TRIPLE: (u16, u16, u16) = parse_release_triple(RUST_PATH, RUST.release);
+pub const RUSTC_RELEASE_TRIPLE: (u16, u16, u16) = embedded(parse_release_triple(RUST_PATH, RUST.release));
 /// `commit-hash:` of `rustc -vV`.
 pub const COMMIT_HASH: &str = RUST.commit;
 /// `commit-date:` of `rustc -vV`.
@@ -138,42 +150,61 @@ pub const CARGO_VERSION: &str = RUST.cargo_version;
 
 /// How many archive rows `pins/rust.txt` has.
 pub const ARCHIVE_COUNT: usize = count_archives(RUST_TXT);
+const TABLE: ([Archive; ARCHIVE_COUNT], [Archive; ARCHIVE_COUNT]) =
+    embedded(archive_table::<ARCHIVE_COUNT>(RUST_PATH, RUST_TXT));
 /// Every archive row of `pins/rust.txt`, in the file's order.
-pub const ARCHIVES: [Archive; ARCHIVE_COUNT] = archives::<ARCHIVE_COUNT>(RUST_PATH, RUST_TXT);
+pub const ARCHIVES: [Archive; ARCHIVE_COUNT] = TABLE.0;
 
 /// The archive of `package` for `target` that `host` downloads, if `pins/rust.txt` pins one.
 pub const fn archive(host: &str, package: &str, target: &str) -> Option<Archive> {
-    let mut rest: &[Archive] = &ARCHIVES;
-    while let Some((row, tail)) = rest.split_first() {
-        if eq(row.host, host) && eq(row.package, package) && eq(row.target, target) {
+    let mut rest: &[Archive] = &TABLE.1;
+    while !rest.is_empty() {
+        let (left, right) = rest.split_at(rest.len() / 2);
+        let Some((row, tail)) = right.split_first() else { return None };
+        let order = key_order(row, host, package, target);
+        if order == 0 {
             return Some(*row);
         }
-        rest = tail;
+        rest = if order < 0 { tail } else { left };
     }
     None
 }
 
 /// `version` of `pins/llvm.json`.
-pub const LLVM_VERSION: &str = json_str(LLVM_PATH, LLVM_JSON, 2, "version", false);
+pub const LLVM_VERSION: &str = embedded(try_json_str(LLVM_PATH, LLVM_JSON, 2, "version", false));
 /// `commit` of `pins/llvm.json`: the fork's commit.
-pub const LLVM_COMMIT: &str = json_str(LLVM_PATH, LLVM_JSON, 2, "commit", false);
+pub const LLVM_COMMIT: &str = embedded(try_json_str(LLVM_PATH, LLVM_JSON, 2, "commit", false));
 /// `version` of `pins/clang.json`.
-pub const CLANG_VERSION: &str = json_str(CLANG_PATH, CLANG_JSON, 2, "version", false);
+pub const CLANG_VERSION: &str = embedded(try_json_str(CLANG_PATH, CLANG_JSON, 2, "version", false));
 
 /// The answers' top-level `version` and `verbose` (raw JSON string bodies, escapes kept): they
-/// are the two last keys, so they are found from the end.
-const ANSWERED_VERSION: &str = json_str(ANSWERS_PATH, ANSWERS_JSON, 1, "version", true);
-const ANSWERED_VERBOSE: &str = json_str(ANSWERS_PATH, ANSWERS_JSON, 1, "verbose", true);
-const RUSTC_LLVM_BYTES: Small = Small::of(ANSWERS_PATH, verbose_field(ANSWERED_VERBOSE, "LLVM version: "));
+/// are the two last keys. The remainder is scanned for shadowing keys.
+const ANSWERED_VERSION: &str = embedded(try_json_str(ANSWERS_PATH, ANSWERS_JSON, 1, "version", true));
+const ANSWERED_VERBOSE: &str = embedded(try_json_str(ANSWERS_PATH, ANSWERS_JSON, 1, "verbose", true));
+const RUSTC_LLVM_BYTES: Small = embedded(llvm_bytes());
+
+const fn llvm_bytes() -> Result<Small, PinError> {
+    let version = match try_verbose_field(ANSWERED_VERBOSE, "LLVM version: ") {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    Small::of(ANSWERS_PATH, version)
+}
+
 /// `LLVM version:` of `rustc -vV` of the pinned nightly, as the recorded answers hold it.
-pub const RUSTC_LLVM: &str = Small::as_str(&RUSTC_LLVM_BYTES);
+pub const RUSTC_LLVM: &str = embedded(Small::as_str(&RUSTC_LLVM_BYTES));
 
 // The facts two files state agree, or the build stops naming both.
-const _: () = {
+const _: () = embedded(check_facts());
+
+const fn check_facts() -> Result<(), PinError> {
+    if !is_hex(LLVM_COMMIT, 40) {
+        return Err(PinError::new().s(LLVM_PATH).s(": expected a 40-digit lower-case commit hash"));
+    }
     let text = TOOLCHAIN_TEXT.as_bytes();
     let name = RUST.toolchain.as_bytes();
     if !(text.len() == name.len() + 1 && at(text, name.len()) == b'\n' && starts(text, 0, name)) {
-        Msg::new()
+        return Err(PinError::new()
             .s(TOOLCHAIN_PATH)
             .s(":1: is not `")
             .s(RUST.toolchain)
@@ -182,11 +213,10 @@ const _: () = {
             .s("'s `release` line names: harness/toolchain_pins.py '{\"write\": true}' writes ")
             .s(RUST_PATH)
             .s(" from ")
-            .s(TOOLCHAIN_PATH)
-            .fail();
+            .s(TOOLCHAIN_PATH));
     }
     if !eq(ANSWERED_VERSION, RUST.rustc_version) {
-        Msg::new()
+        return Err(PinError::new()
             .s(ANSWERS_PATH)
             .s(": `version` is `")
             .s(ANSWERED_VERSION)
@@ -194,12 +224,27 @@ const _: () = {
             .s(RUST_PATH)
             .s(" pins rustc `")
             .s(RUST.rustc_version)
-            .s("`: the answers are of another nightly; run harness/answers.py --write on each host")
-            .fail();
+            .s("`: the answers are of another nightly; run harness/answers.py --write on each host"));
     }
-    let commit = verbose_field(ANSWERED_VERBOSE, "commit-hash: ");
+    let commit = match try_verbose_field(ANSWERED_VERBOSE, "commit-hash: ") {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let fields = [
+        ("rustc ", RUST.rustc_version),
+        ("commit-date: ", RUST.commit_date),
+        ("release: ", RUST.release),
+    ];
+    let mut rest = fields.as_slice();
+    while let Some(((name, expected), tail)) = rest.split_first() {
+        match try_verbose_field(ANSWERED_VERBOSE, name) {
+            Ok(value) if eq(value, expected) => rest = tail,
+            Ok(_) => return Err(PinError::new().s(ANSWERS_PATH).s(": verbose version, date or release disagrees with ").s(RUST_PATH)),
+            Err(error) => return Err(error),
+        }
+    }
     if !eq(commit, RUST.commit) {
-        Msg::new()
+        return Err(PinError::new()
             .s(ANSWERS_PATH)
             .s(": `verbose` says commit-hash ")
             .s(commit)
@@ -207,16 +252,16 @@ const _: () = {
             .s(RUST_PATH)
             .s(" pins commit ")
             .s(RUST.commit)
-            .s(": run harness/answers.py --write on each host")
-            .fail();
+            .s(": run harness/answers.py --write on each host"));
     }
-};
+    Ok(())
+}
 
 /// `pins/rust.txt`'s form: `#` lines and empty lines are comments; `release <toolchain> <date>
 /// <channel>`, `rustc <rustc -V>`, `cargo <cargo -V>`, `commit <40 hex>` and `manifest <sha256>
 /// <bytes>` each once; every other line an archive row `<host> <package> <target> <sha256>
-/// <bytes>`. A line of no form stops the build, naming `path` and the line.
-pub const fn parse_rust(path: &str, text: &'static str) -> Rust {
+/// <bytes>`. Retains the first diagnostic, including archive row syntax errors.
+pub const fn try_parse_rust(path: &str, text: &'static str) -> Result<Rust, PinError> {
     let bytes = text.as_bytes();
     let mut toolchain: Option<&'static str> = None;
     let mut date = "";
@@ -230,23 +275,38 @@ pub const fn parse_rust(path: &str, text: &'static str) -> Rust {
     while start < bytes.len() {
         let end = line_end(bytes, start);
         if end > start && at(bytes, start) != b'#' {
-            let Some((key_start, key_end)) = word(bytes, start, end) else { bad(path, line, "a line of spaces") };
-            let key = slice(path, text, key_start, key_end);
+            let Some((key_start, key_end)) = word(bytes, start, end) else { return Err(bad(path, line, "a line of spaces")) };
+            let key = match slice(path, text, key_start, key_end) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
             if eq(key, "release") {
                 if toolchain.is_some() {
-                    bad(path, line, "a second `release` line")
+                    return Err(bad(path, line, "a second `release` line"));
                 }
                 if words(bytes, start, end) != 4 {
-                    bad(path, line, "`release` takes <toolchain> <date> <channel>")
+                    return Err(bad(path, line, "`release` takes <toolchain> <date> <channel>"));
                 }
-                let Some((a, b)) = word(bytes, key_end, end) else { bad(path, line, "no toolchain") };
-                let Some((c, d)) = word(bytes, b, end) else { bad(path, line, "no date") };
-                let Some((e, f)) = word(bytes, d, end) else { bad(path, line, "no channel") };
-                let name = slice(path, text, a, b);
-                date = slice(path, text, c, d);
-                channel = slice(path, text, e, f);
+                let Some((a, b)) = word(bytes, key_end, end) else { return Err(bad(path, line, "no toolchain")) };
+                let Some((c, d)) = word(bytes, b, end) else { return Err(bad(path, line, "no date")) };
+                let Some((e, f)) = word(bytes, d, end) else { return Err(bad(path, line, "no channel")) };
+                let name = match slice(path, text, a, b) {
+                    Ok(value) => value,
+                    Err(error) => return Err(error),
+                };
+                date = match slice(path, text, c, d) {
+                    Ok(value) => value,
+                    Err(error) => return Err(error),
+                };
+                channel = match slice(path, text, e, f) {
+                    Ok(value) => value,
+                    Err(error) => return Err(error),
+                };
+                if !pin_component(channel) {
+                    return Err(bad(path, line, "invalid channel name"));
+                }
                 if !is_date(date) {
-                    bad(path, line, "the date is not YYYY-MM-DD")
+                    return Err(bad(path, line, "the date is not YYYY-MM-DD"));
                 }
                 // The toolchain is `<channel>-<date>`.
                 let named = name.as_bytes();
@@ -255,81 +315,124 @@ pub const fn parse_rust(path: &str, text: &'static str) -> Rust {
                     && at(named, channel.len()) == b'-'
                     && starts(named, channel.len() + 1, date.as_bytes()))
                 {
-                    bad(path, line, "the toolchain is not `<channel>-<date>`")
+                    return Err(bad(path, line, "the toolchain is not `<channel>-<date>`"));
                 }
                 toolchain = Some(name);
             } else if eq(key, "rustc") {
                 if rustc_v.is_some() {
-                    bad(path, line, "a second `rustc` line")
+                    return Err(bad(path, line, "a second `rustc` line"));
                 }
-                rustc_v = Some(slice(path, text, start, end));
+                rustc_v = Some(match slice(path, text, start, end) {
+                    Ok(value) => value,
+                    Err(error) => return Err(error),
+                });
             } else if eq(key, "cargo") {
                 if cargo_v.is_some() {
-                    bad(path, line, "a second `cargo` line")
+                    return Err(bad(path, line, "a second `cargo` line"));
                 }
-                cargo_v = Some(slice(path, text, start, end));
+                cargo_v = Some(match slice(path, text, start, end) {
+                    Ok(value) => value,
+                    Err(error) => return Err(error),
+                });
             } else if eq(key, "commit") {
                 if commit.is_some() {
-                    bad(path, line, "a second `commit` line")
+                    return Err(bad(path, line, "a second `commit` line"));
                 }
-                let Some((a, b)) = word(bytes, key_end, end) else { bad(path, line, "no commit") };
-                let hash = slice(path, text, a, b);
+                let Some((a, b)) = word(bytes, key_end, end) else { return Err(bad(path, line, "no commit")) };
+                let hash = match slice(path, text, a, b) {
+                    Ok(value) => value,
+                    Err(error) => return Err(error),
+                };
                 if words(bytes, start, end) != 2 || !is_hex(hash, 40) {
-                    bad(path, line, "`commit` takes 40 lower-case hex digits")
+                    return Err(bad(path, line, "`commit` takes 40 lower-case hex digits"));
                 }
                 commit = Some(hash);
             } else if eq(key, "manifest") {
                 if manifest.is_some() {
-                    bad(path, line, "a second `manifest` line")
+                    return Err(bad(path, line, "a second `manifest` line"));
                 }
                 if words(bytes, start, end) != 3 {
-                    bad(path, line, "`manifest` takes <sha256> <bytes>")
+                    return Err(bad(path, line, "`manifest` takes <sha256> <bytes>"));
                 }
-                manifest = Some(file_pin(path, line, text, key_end, end));
+                manifest = Some(match file_pin(path, line, text, key_end, end) {
+                    Ok(value) => value,
+                    Err(error) => return Err(error),
+                });
             } else {
-                // An archive row, read whole by `archives`; here its form is checked.
-                archive_row(path, line, text, start, end);
+                // An archive row, read whole by `try_archives`; here its form is checked.
+                if let Err(error) = archive_row(path, line, text, start, end) {
+                    return Err(error);
+                }
             }
         }
         start = end + 1;
         line += 1;
     }
-    let Some(toolchain) = toolchain else { missing(path, "release") };
-    let Some(rustc_v) = rustc_v else { missing(path, "rustc") };
-    let Some(cargo_v) = cargo_v else { missing(path, "cargo") };
-    let Some(commit) = commit else { missing(path, "commit") };
-    let Some(manifest) = manifest else { missing(path, "manifest") };
-    let rustc_version = version_after(path, rustc_v, "rustc ");
-    let cargo_version = version_after(path, cargo_v, "cargo ");
-    // `<release> (<short commit> <date>)`, as `rustc -V` prints it.
-    let rb = rustc_version.as_bytes();
-    let Some((r0, r1)) = word(rb, 0, rb.len()) else { missing(path, "rustc") };
-    let release = slice(path, rustc_version, r0, r1);
-    let Some((s0, s1)) = word(rb, r1, rb.len()) else { missing(path, "rustc") };
-    let Some((d0, d1)) = word(rb, s1, rb.len()) else { missing(path, "rustc") };
-    if !(at(rb, s0) == b'(' && at(rb, d1 - 1) == b')' && d1 == rb.len()) {
-        Msg::new().s(path).s(": the `rustc` line is not `rustc <release> (<commit> <date>)`").fail()
+    let Some(toolchain) = toolchain else { return Err(missing(path, "release")) };
+    let Some(rustc_v) = rustc_v else { return Err(missing(path, "rustc")) };
+    let Some(cargo_v) = cargo_v else { return Err(missing(path, "cargo")) };
+    let Some(commit) = commit else { return Err(missing(path, "commit")) };
+    let Some(manifest) = manifest else { return Err(missing(path, "manifest")) };
+    let rustc_version = match version_after(path, rustc_v, "rustc ") {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let cargo_version = match version_after(path, cargo_v, "cargo ") {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let (release, short, commit_date) = match version_parts(path, rustc_version) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let (cargo_release, _, _) = match version_parts(path, cargo_version) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = parse_release_triple(path, release) {
+        return Err(error);
     }
-    let short = slice(path, rustc_version, s0 + 1, s1);
-    let commit_date = slice(path, rustc_version, d0, d1 - 1);
-    if short.is_empty() || !starts(commit.as_bytes(), 0, short.as_bytes()) || !is_date(commit_date) {
-        Msg::new()
-            .s(path)
-            .s(": the `rustc` line's `(")
-            .s(short)
-            .s(" ")
-            .s(commit_date)
-            .s(")` is not a prefix of the `commit` line's ")
-            .s(commit)
-            .s(" and a date")
-            .fail()
+    let Some(suffix) = find(release.as_bytes(), 0, b"-") else {
+        return Err(PinError::new().s(path).s(": no release channel in ").s(release));
+    };
+    let release_channel = match slice(path, release, suffix + 1, release.len()) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    if !eq(release_channel, channel) || !eq(cargo_release, release) {
+        return Err(PinError::new().s(path).s(": inconsistent channel or release across release, rustc and cargo lines"));
     }
-    // cargo is built with the tree's release: `cargo -V` names it first.
-    let cb = cargo_version.as_bytes();
-    if !(cb.len() > release.len() && starts(cb, 0, release.as_bytes()) && at(cb, release.len()) == b' ') {
-        Msg::new().s(path).s(": `cargo -V` says `").s(cargo_version).s("`, not rustc's release `").s(release).s("` first").fail()
+    if !starts(commit.as_bytes(), 0, short.as_bytes()) {
+        return Err(PinError::new().s(path).s(": rustc commit ").s(short).s(" is not a prefix of ").s(commit));
     }
-    Rust { toolchain, date, channel, rustc_v, rustc_version, release, commit_date, cargo_v, cargo_version, commit, manifest }
+    Ok(Rust { toolchain, date, channel, rustc_v, rustc_version, release, commit_date, cargo_v, cargo_version, commit, manifest })
+}
+
+/// Both version lines carry a release, an abbreviated commit and a date.
+const fn version_parts(path: &str, version: &'static str) -> Result<(&'static str, &'static str, &'static str), PinError> {
+    let rb = version.as_bytes();
+    let Some((r0, r1)) = word(rb, 0, rb.len()) else { return Err(PinError::new().s(path).s(": empty version")) };
+    let release = match slice(path, version, r0, r1) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let Some((s0, s1)) = word(rb, r1, rb.len()) else { return Err(PinError::new().s(path).s(": missing commit in ").s(version)) };
+    let Some((d0, d1)) = word(rb, s1, rb.len()) else { return Err(PinError::new().s(path).s(": missing date in ").s(version)) };
+    if !(r0 == 0 && s0 == r1 + 1 && d0 == s1 + 1 && at(rb, s0) == b'(' && at(rb, d1 - 1) == b')' && d1 == rb.len()) {
+        return Err(PinError::new().s(path).s(": expected <release> (<commit> <date>), got ").s(version));
+    }
+    let short = match slice(path, version, s0 + 1, s1) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let commit_date = match slice(path, version, d0, d1 - 1) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    if short.is_empty() || short.len() > 40 || !is_hex(short, short.len()) || !is_date(commit_date) {
+        return Err(PinError::new().s(path).s(": invalid commit or date in ").s(version));
+    }
+    Ok((release, short, commit_date))
 }
 
 /// How many archive rows `text` (`pins/rust.txt`'s form) has.
@@ -346,18 +449,34 @@ pub const fn count_archives(text: &str) -> usize {
     count
 }
 
-/// The `N` archive rows of `text`, in order; a row of no form stops the build naming the line.
-pub const fn archives<const N: usize>(path: &str, text: &'static str) -> [Archive; N] {
-    const NONE: Archive = Archive { host: "", package: "", target: "", file: FilePin { sha256: "", bytes: 0 } };
+/// The `N` archive rows in file order. Check syntax, count and uniqueness,
+/// retaining the first diagnostic.
+pub const fn try_archives<const N: usize>(path: &str, text: &'static str) -> Result<[Archive; N], PinError> {
+    match archive_table::<N>(path, text) {
+        Ok((rows, _)) => Ok(rows),
+        Err(error) => Err(error),
+    }
+}
+
+// Keep the heap walk's error representation to a single index.
+const fn heap_error(index: usize) -> PinError {
+    PinError::new().s("invalid archive heap index ").n(index)
+}
+
+/// Build the lookup order separately so iteration retains the writer's order.
+const fn archive_table<const N: usize>(path: &str, text: &'static str) -> Result<([Archive; N], [Archive; N]), PinError> {
     let bytes = text.as_bytes();
-    let mut out = [NONE; N];
+    let mut out = [EMPTY_ARCHIVE; N];
     let (mut start, mut line, mut filled) = (0, 1, 0);
     while start < bytes.len() {
         let end = line_end(bytes, start);
         if end > start && at(bytes, start) != b'#' && is_archive_line(bytes, start, end) {
-            let row = archive_row(path, line, text, start, end);
-            let (_, rest) = out.as_mut_slice().split_at_mut(if filled < N { filled } else { N });
-            let Some(slot) = rest.first_mut() else { bad(path, line, "more archive rows than counted") };
+            let row = match archive_row(path, line, text, start, end) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            let (_, rest) = out.split_at_mut(if filled < N { filled } else { N });
+            let Some(slot) = rest.first_mut() else { return Err(bad(path, line, "more archive rows than counted")) };
             *slot = row;
             filled += 1;
         }
@@ -365,9 +484,101 @@ pub const fn archives<const N: usize>(path: &str, text: &'static str) -> [Archiv
         line += 1;
     }
     if filled != N {
-        Msg::new().s(path).s(": fewer archive rows than counted").fail()
+        return Err(PinError::new().s(path).s(": fewer archive rows than counted"));
     }
-    out
+    let mut sorted = out;
+    let mut root = N / 2;
+    while root > 0 {
+        root -= 1;
+        if let Err(index) = sift(&mut sorted, root, N) {
+            return Err(heap_error(index));
+        }
+    }
+    let mut end = N;
+    while end > 1 {
+        end -= 1;
+        sorted.swap(0, end);
+        if let Err(index) = sift(&mut sorted, 0, end) {
+            return Err(heap_error(index));
+        }
+        let row = match archive_at(&sorted, end) {
+            Ok(value) => value,
+            Err(index) => return Err(heap_error(index)),
+        };
+        let maximum = match archive_at(&sorted, 0) {
+            Ok(value) => value,
+            Err(index) => return Err(heap_error(index)),
+        };
+        if key_order(maximum, row.host, row.package, row.target) == 0 {
+            return Err(PinError::new().s(path).s(": duplicate archive ").s(row.host).s(" ").s(row.package).s(" ").s(row.target));
+        }
+    }
+    Ok((out, sorted))
+}
+
+const fn archive_at(rows: &[Archive], index: usize) -> Result<&Archive, usize> {
+    if index < rows.len() {
+        if let Some(row) = rows.split_at(index).1.first() {
+            return Ok(row);
+        }
+    }
+    Err(index)
+}
+
+/// Restore the max heap after removing the largest key. Its new maximum
+/// is the next key in descending order, so equality proves a duplicate.
+const fn sift(rows: &mut [Archive], mut root: usize, end: usize) -> Result<(), usize> {
+    while root < end / 2 {
+        let mut child = root * 2 + 1;
+        if child + 1 < end {
+            let right = match archive_at(rows, child + 1) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            let left = match archive_at(rows, child) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            if key_order(left, right.host, right.package, right.target) < 0 {
+                child += 1;
+            }
+        }
+        let larger = match archive_at(rows, child) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let parent = match archive_at(rows, root) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        if key_order(parent, larger.host, larger.package, larger.target) >= 0 {
+            break;
+        }
+        rows.swap(root, child);
+        root = child;
+    }
+    Ok(())
+}
+
+const fn key_order(row: &Archive, host: &str, package: &str, target: &str) -> i8 {
+    let pairs = [(row.host, host), (row.package, package), (row.target, target)];
+    let mut fields = pairs.as_slice();
+    while let Some(((a, b), tail)) = fields.split_first() {
+        let mut k = 0;
+        while k < a.len() && k < b.len() {
+            let x = at(a.as_bytes(), k);
+            let y = at(b.as_bytes(), k);
+            if x != y {
+                return if x < y { -1 } else { 1 };
+            }
+            k += 1;
+        }
+        if a.len() != b.len() {
+            return if a.len() < b.len() { -1 } else { 1 };
+        }
+        fields = tail;
+    }
+    0
 }
 
 /// Whether the line `[start, end)` is an archive row: its first word is none of the keys.
@@ -377,93 +588,230 @@ const fn is_archive_line(bytes: &[u8], start: usize, end: usize) -> bool {
     !(eq_bytes(key, b"release") || eq_bytes(key, b"rustc") || eq_bytes(key, b"cargo") || eq_bytes(key, b"commit") || eq_bytes(key, b"manifest"))
 }
 
-const fn archive_row(path: &str, line: usize, text: &'static str, start: usize, end: usize) -> Archive {
+const fn archive_row(path: &str, line: usize, text: &'static str, start: usize, end: usize) -> Result<Archive, PinError> {
     let bytes = text.as_bytes();
     if words(bytes, start, end) != 5 {
-        bad(path, line, "an archive row is `<host> <package> <target> <sha256> <bytes>`")
+        return Err(bad(path, line, "an archive row is `<host> <package> <target> <sha256> <bytes>`"));
     }
-    let Some((a, b)) = word(bytes, start, end) else { bad(path, line, "no host") };
-    let Some((c, d)) = word(bytes, b, end) else { bad(path, line, "no package") };
-    let Some((e, f)) = word(bytes, d, end) else { bad(path, line, "no target") };
-    Archive {
-        host: slice(path, text, a, b),
-        package: slice(path, text, c, d),
-        target: slice(path, text, e, f),
-        file: file_pin(path, line, text, f, end),
+    let Some((a, b)) = word(bytes, start, end) else { return Err(bad(path, line, "no host")) };
+    let Some((c, d)) = word(bytes, b, end) else { return Err(bad(path, line, "no package")) };
+    let Some((e, f)) = word(bytes, d, end) else { return Err(bad(path, line, "no target")) };
+    let host = match slice(path, text, a, b) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let package = match slice(path, text, c, d) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let target = match slice(path, text, e, f) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    if !pin_component(host) || !pin_component(package) || !pin_component(target) {
+        return Err(bad(path, line, "invalid archive host, package or target"));
     }
+    Ok(Archive {
+        host,
+        package,
+        target,
+        file: match file_pin(path, line, text, f, end) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        },
+    })
+}
+
+/// A single toolchain or archive name component, including dotted targets.
+const fn pin_component(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !at(bytes, 0).is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut k = 1;
+    while k < bytes.len() {
+        let byte = at(bytes, k);
+        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'-' | b'_' | b'.') {
+            return false;
+        }
+        k += 1;
+    }
+    true
 }
 
 /// `<sha256> <bytes>` from `from` to `end`.
-const fn file_pin(path: &str, line: usize, text: &'static str, from: usize, end: usize) -> FilePin {
+const fn file_pin(path: &str, line: usize, text: &'static str, from: usize, end: usize) -> Result<FilePin, PinError> {
     let bytes = text.as_bytes();
-    let Some((a, b)) = word(bytes, from, end) else { bad(path, line, "no sha256") };
-    let Some((c, d)) = word(bytes, b, end) else { bad(path, line, "no size") };
-    let sha256 = slice(path, text, a, b);
+    let Some((a, b)) = word(bytes, from, end) else { return Err(bad(path, line, "no sha256")) };
+    let Some((c, d)) = word(bytes, b, end) else { return Err(bad(path, line, "no size")) };
+    let sha256 = match slice(path, text, a, b) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
     if !is_hex(sha256, 64) {
-        bad(path, line, "the sha256 is not 64 lower-case hex digits")
+        return Err(bad(path, line, "the sha256 is not 64 lower-case hex digits"));
     }
-    let Some(size) = decimal(slice(path, text, c, d)) else { bad(path, line, "the size is not a decimal number of bytes") };
-    FilePin { sha256, bytes: size }
+    let size_text = match slice(path, text, c, d) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let Some(size) = decimal(size_text) else { return Err(bad(path, line, "the size is not a decimal number of bytes")) };
+    Ok(FilePin { sha256, bytes: size })
 }
 
 /// `line` after `prefix`, which it must start with.
-const fn version_after(path: &str, line: &'static str, prefix: &str) -> &'static str {
+const fn version_after(path: &str, line: &'static str, prefix: &str) -> Result<&'static str, PinError> {
     if !starts(line.as_bytes(), 0, prefix.as_bytes()) || line.len() == prefix.len() {
-        Msg::new().s(path).s(": the line `").s(line).s("` is not `").s(prefix).s("<version>`").fail()
+        return Err(PinError::new().s(path).s(": the line `").s(line).s("` is not `").s(prefix).s("<version>`"));
     }
     slice(path, line, prefix.len(), line.len())
 }
 
+/// Widen a byte in const evaluation, where From is unavailable.
+const fn skip_slot(skip: &mut [usize; 256], byte: u8) -> Option<&mut usize> {
+    let mut index = 0usize.to_le_bytes();
+    let [low, ..] = &mut index;
+    *low = byte;
+    let (_, rest) = skip.split_at_mut(usize::from_le_bytes(index));
+    rest.first_mut()
+}
+
 /// The string value of the top-level `key` of the JSON `text`, written as its writers write it
 /// (one key a line, `indent` spaces before a top-level key: `\n<indent>"key": "`), as its raw
-/// body (escapes kept). Found from the end when `from_end` (for keys near the end of a large
-/// file). A file without it stops the build naming `path`.
-pub const fn json_str(path: &str, text: &'static str, indent: usize, key: &str, from_end: bool) -> &'static str {
-    let mut needle = Small::EMPTY.push(path, b'\n');
+/// body (escapes kept). Search starts at the end when `from_end`. Reject repeated
+/// keys even when one occurrence has a non-string value.
+/// Retains the first diagnostic.
+pub const fn try_json_str(
+    path: &str, text: &'static str, indent: usize, key: &str, from_end: bool,
+) -> Result<&'static str, PinError> {
+    let mut needle = Small::EMPTY;
+    if !needle.push(b'\n') {
+        return Err(too_long(path));
+    }
     let mut spaces = 0;
     while spaces < indent {
-        needle = needle.push(path, b' ');
+        if !needle.push(b' ') {
+            return Err(too_long(path));
+        }
         spaces += 1;
     }
-    needle = needle.push(path, b'"');
-    let key_bytes = key.as_bytes();
-    let mut k = 0;
-    while k < key_bytes.len() {
-        needle = needle.push(path, at(key_bytes, k));
-        k += 1;
+    if !needle.push(b'"') || !needle.append(key) || !needle.append("\":") {
+        return Err(too_long(path));
     }
-    needle = needle.push(path, b'"').push(path, b':').push(path, b' ').push(path, b'"');
     let needle = part(needle.bytes.as_slice(), 0, needle.len);
     let bytes = text.as_bytes();
-    let found = if from_end { rfind(bytes, needle) } else { find(bytes, 0, needle) };
-    let Some(found) = found else { Msg::new().s(path).s(": no top-level string `").s(key).s("`").fail() };
-    let start = found + needle.len();
+    let mut found = None;
+    // Sunday search. The byte just beyond the window must align with
+    // its nearest occurrence in the needle, or the whole window can
+    // move past it. Reverse both the needle and the probe for a backward scan.
+    let width = needle.len();
+    let size = bytes.len();
+    let mut skip = [width + 1; 256];
+    let mut i = 0;
+    while i < width {
+        let pos = if from_end { width - 1 - i } else { i };
+        let Some(slot) = skip_slot(&mut skip, at(needle, pos)) else {
+            return Err(PinError::new().s("invalid JSON skip table index"));
+        };
+        *slot = width - i;
+        i += 1;
+    }
+    let mut offset = 0;
+    while offset + width <= size {
+        let k = if from_end { size - width - offset } else { offset };
+        if at(bytes, k) == b'\n' && at(bytes, k + indent + 1) == b'"' && starts(bytes, k, needle) {
+            if found.is_some() {
+                return Err(PinError::new().s(path).s(": duplicate top-level key `").s(key).s("`"));
+            }
+            found = Some(k);
+        }
+        if offset + width == size {
+            break;
+        }
+        let probe = if from_end { k - 1 } else { k + width };
+        let Some(shift) = skip_slot(&mut skip, at(bytes, probe)) else {
+            return Err(PinError::new().s("invalid JSON skip table index"));
+        };
+        offset += *shift;
+    }
+    let Some(found) = found else { return Err(PinError::new().s(path).s(": no top-level string `").s(key).s("`")) };
+    let value = found + needle.len();
+    if !starts(bytes, value, b" \"") {
+        return Err(PinError::new().s(path).s(": expected a string for `").s(key).s("`"));
+    }
+    let start = value + 2;
     let mut end = start;
     while end < bytes.len() && at(bytes, end) != b'"' {
-        if at(bytes, end) == b'\n' {
-            Msg::new().s(path).s(":").n(line_of(bytes, end)).s(": `").s(key).s("` ends at the line's end, not at a quote").fail()
+        if at(bytes, end) < 0x20 {
+            return Err(bad(path, line_of(bytes, end), "control character in JSON pin"));
         }
-        end += if at(bytes, end) == b'\\' { 2 } else { 1 };
+        if at(bytes, end) == b'\\' {
+            end += 1;
+            match at(bytes, end) {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                b'u' => {
+                    let stop = end + 5;
+                    while end + 1 < stop {
+                        end += 1;
+                        if !at(bytes, end).is_ascii_hexdigit() {
+                            return Err(bad(path, line_of(bytes, end), "invalid JSON unicode escape"));
+                        }
+                    }
+                }
+                _ => return Err(bad(path, line_of(bytes, end), "invalid JSON escape")),
+            }
+        }
+        end += 1;
     }
     if end >= bytes.len() {
-        Msg::new().s(path).s(": `").s(key).s("` has no closing quote").fail()
+        return Err(PinError::new().s(path).s(": `").s(key).s("` has no closing quote"));
+    }
+    // The key search only sees one member per line. Reject a second
+    // member on this line instead of silently returning the first value.
+    let mut next = end + 1;
+    let mut comma = false;
+    loop {
+        match at(bytes, next) {
+            b'\n' if comma => break,
+            b'}' if !comma => break,
+            b',' if !comma => comma = true,
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            _ => return Err(bad(path, line_of(bytes, end), "unexpected text after JSON pin")),
+        }
+        next += 1;
     }
     slice(path, text, start, end)
 }
 
 /// In the raw JSON body of rustc's `-vV` answer, the value of the line starting `name` (up to
 /// the escaped line feed `\n`).
-const fn verbose_field(verbose: &'static str, name: &str) -> &'static str {
+const fn try_verbose_field(verbose: &'static str, name: &str) -> Result<&'static str, PinError> {
     let bytes = verbose.as_bytes();
-    let Some(found) = find(bytes, 0, name.as_bytes()) else {
-        Msg::new().s(ANSWERS_PATH).s(": `verbose` has no `").s(name).s("` line").fail()
-    };
-    let start = found + name.len();
-    let mut end = start;
-    while end < bytes.len() && at(bytes, end) != b'\\' {
-        end += 1;
+    let mut result = None;
+    let mut line = 0;
+    while line < bytes.len() {
+        let mut end = line;
+        while end < bytes.len() && at(bytes, end) != b'\\' {
+            end += 1;
+        }
+        if end < bytes.len() && at(bytes, end + 1) != b'n' {
+            return Err(PinError::new().s(ANSWERS_PATH).s(": unexpected escape in `verbose`"));
+        }
+        if starts(bytes, line, name.as_bytes()) {
+            if result.is_some() || line + name.len() >= end {
+                return Err(PinError::new().s(ANSWERS_PATH).s(": duplicate or empty `verbose` field ").s(name));
+            }
+            result = Some(match slice(ANSWERS_PATH, verbose, line + name.len(), end) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            });
+        }
+        line = end + 2;
     }
-    slice(ANSWERS_PATH, verbose, start, end)
+    let Some(value) = result else {
+        return Err(PinError::new().s(ANSWERS_PATH).s(": `verbose` has no `").s(name).s("` line"));
+    };
+    Ok(value)
 }
 
 /// A short text held by value, so a fact read from a large file keeps only its own bytes.
@@ -476,45 +824,55 @@ struct Small {
 impl Small {
     const EMPTY: Small = Small { bytes: [0; 64], len: 0 };
 
-    const fn of(path: &str, text: &str) -> Small {
-        let text = text.as_bytes();
+    const fn of(path: &str, text: &str) -> Result<Small, PinError> {
         let mut out = Small::EMPTY;
-        let mut k = 0;
-        while k < text.len() {
-            out = out.push(path, at(text, k));
-            k += 1;
-        }
-        out
+        if out.append(text) { Ok(out) } else { Err(too_long(path)) }
     }
 
-    const fn push(mut self, path: &str, byte: u8) -> Small {
+    const fn append(&mut self, text: &str) -> bool {
+        let mut rest = text.as_bytes();
+        while let Some((&byte, tail)) = rest.split_first() {
+            if !self.push(byte) {
+                return false;
+            }
+            rest = tail;
+        }
+        true
+    }
+
+    const fn push(&mut self, byte: u8) -> bool {
         if !put(&mut self.bytes, self.len, byte) {
-            Msg::new().s(path).s(": a fact over 64 bytes").fail()
+            return false;
         }
         self.len += 1;
-        self
+        true
     }
 
-    const fn as_str(&self) -> &str {
+    const fn as_str(&self) -> Result<&str, PinError> {
         match core::str::from_utf8(part(self.bytes.as_slice(), 0, self.len)) {
-            Ok(text) => text,
-            Err(_) => Msg::new().s("a pin's fact is not UTF-8").fail(),
+            Ok(text) => Ok(text),
+            Err(_) => Err(PinError::new().s("a pin's fact is not UTF-8")),
         }
     }
 }
 
-/// A build error's text, made at compile time (a `const` panic takes one `&str`).
-struct Msg {
+const fn too_long(path: &str) -> PinError {
+    PinError::new().s(path).s(": a fact over 64 bytes")
+}
+
+/// A pin diagnostic with space for up to 512 UTF-8 bytes.
+#[derive(Debug)]
+pub struct PinError {
     bytes: [u8; 512],
     len: usize,
 }
 
-impl Msg {
-    const fn new() -> Msg {
-        Msg { bytes: [0; 512], len: 0 }
+impl PinError {
+    const fn new() -> PinError {
+        PinError { bytes: [0; 512], len: 0 }
     }
 
-    const fn s(mut self, text: &str) -> Msg {
+    const fn s(mut self, text: &str) -> PinError {
         let text = text.as_bytes();
         let mut k = 0;
         while k < text.len() && put(&mut self.bytes, self.len, at(text, k)) {
@@ -524,7 +882,7 @@ impl Msg {
         self
     }
 
-    const fn n(mut self, mut value: usize) -> Msg {
+    const fn n(mut self, mut value: usize) -> PinError {
         let mut digits = [0u8; 20];
         let mut count = 0;
         loop {
@@ -542,28 +900,26 @@ impl Msg {
         self
     }
 
-    /// The build error. A message cut inside a character (a value over the buffer) is cut back
-    /// to the last whole one.
-    const fn fail(self) -> ! {
+    /// A truncated diagnostic ends at the last complete UTF-8 character.
+    pub const fn as_str(&self) -> &str {
         let mut len = self.len;
-        let text = loop {
+        loop {
             match core::str::from_utf8(part(self.bytes.as_slice(), 0, len)) {
-                Ok(text) => break text,
+                Ok(text) => return text,
                 Err(_) => len -= 1,
             }
-        };
-        panic!("{}", text)
+        }
     }
 }
 
-/// Stops the build: `path:line: what`.
-const fn bad(path: &str, line: usize, what: &str) -> ! {
-    Msg::new().s(path).s(":").n(line).s(": ").s(what).fail()
+/// Report: `path:line: what`.
+const fn bad(path: &str, line: usize, what: &str) -> PinError {
+    PinError::new().s(path).s(":").n(line).s(": ").s(what)
 }
 
-/// Stops the build: `path` has no `key` line.
-const fn missing(path: &str, key: &str) -> ! {
-    Msg::new().s(path).s(": no `").s(key).s("` line").fail()
+/// Report: `path` has no `key` line.
+const fn missing(path: &str, key: &str) -> PinError {
+    PinError::new().s(path).s(": no `").s(key).s("` line")
 }
 
 /// The byte at `k`, or 0 past the end (every caller has checked `k` against the length; 0 is
@@ -604,10 +960,10 @@ const fn part(bytes: &[u8], start: usize, end: usize) -> &[u8] {
 }
 
 /// `text[start..end]` (at ASCII boundaries: every field ends at a space, a quote or a line).
-const fn slice(path: &str, text: &'static str, start: usize, end: usize) -> &'static str {
+const fn slice(path: &str, text: &'static str, start: usize, end: usize) -> Result<&'static str, PinError> {
     match core::str::from_utf8(part(text.as_bytes(), start, end)) {
-        Ok(part) => part,
-        Err(_) => Msg::new().s(path).s(":").n(line_of(text.as_bytes(), start)).s(": a field cut inside a character").fail(),
+        Ok(part) => Ok(part),
+        Err(_) => Err(PinError::new().s(path).s(":").n(line_of(text.as_bytes(), start)).s(": a field cut inside a character")),
     }
 }
 
@@ -680,22 +1036,6 @@ const fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     None
 }
 
-const fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.len() > hay.len() {
-        return None;
-    }
-    let mut k = hay.len() - needle.len();
-    loop {
-        if starts(hay, k, needle) {
-            return Some(k);
-        }
-        if k == 0 {
-            return None;
-        }
-        k -= 1;
-    }
-}
-
 const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && starts(a, 0, b)
 }
@@ -725,14 +1065,17 @@ const fn is_date(text: &str) -> bool {
     if bytes.len() != 10 || at(bytes, 4) != b'-' || at(bytes, 7) != b'-' {
         return false;
     }
-    let mut k = 0;
-    while k < 10 {
-        if k != 4 && k != 7 && !at(bytes, k).is_ascii_digit() {
-            return false;
-        }
-        k += 1;
-    }
-    true
+    let Some(year) = decimal_u16(bytes, 0, 4) else { return false };
+    let Some(month) = decimal_u16(bytes, 5, 7) else { return false };
+    let Some(day) = decimal_u16(bytes, 8, 10) else { return false };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year > 0 && day > 0 && day <= last
 }
 
 const fn decimal(text: &str) -> Option<u64> {
@@ -832,7 +1175,7 @@ pub const fn cfg_version_holds(spec: &str) -> bool {
 }
 
 /// Parses `RUST.release` (e.g. `"1.101.0-nightly"`) at compile time into `(major, minor, patch)`.
-const fn parse_release_triple(path: &str, release: &str) -> (u16, u16, u16) {
+const fn parse_release_triple(path: &str, release: &str) -> Result<(u16, u16, u16), PinError> {
     let bytes = release.as_bytes();
     let mut end = 0;
     while end < bytes.len() && at(bytes, end) != b'-' {
@@ -850,15 +1193,164 @@ const fn parse_release_triple(path: &str, release: &str) -> (u16, u16, u16) {
         if let (Some(major), Some(minor), Some(patch)) =
             (decimal_u16(bytes, 0, dot1), decimal_u16(bytes, dot1 + 1, dot2), decimal_u16(bytes, dot2 + 1, end))
         {
-            return (major, minor, patch);
+            return Ok((major, minor, patch));
         }
     }
-    Msg::new().s(path).s(": release `").s(release).s("` is not `MAJOR.MINOR.PATCH[-channel]`").fail()
+    Err(PinError::new().s(path).s(": release `").s(release).s("` is not `MAJOR.MINOR.PATCH[-channel]`"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_lookup_uses_all_three_fields_without_reordering_rows() -> Result<(), PinError> {
+        for row in ARCHIVES {
+            assert_eq!(archive(row.host, row.package, row.target), Some(row));
+            assert_eq!(archive(row.host, row.package, ""), None);
+        }
+        let rows = try_archives::<2>("pins", concat!(
+            "z pkg t aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1\n",
+            "a pkg t bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2",
+        ))?;
+        let [first, second] = rows;
+        assert_eq!((first.host, second.host), ("z", "a"));
+        assert_eq!(try_archives::<0>("pins", "")?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_nonadjacent_archive_pins_fail() {
+        let error = match try_archives::<3>("pins", concat!(
+            "h pkg t aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1\n",
+            "h pkg tt aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1\n",
+            "h pkg t bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2",
+        )) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
+        assert!(error.as_str().contains("duplicate archive h pkg t"));
+    }
+
+    #[test]
+    fn pin_names_and_dates_are_unambiguous() {
+        assert!(pin_component("thumbv8m.main-none-eabihf"));
+        assert!(pin_component("x86_64-unknown-linux-gnu"));
+        for name in ["", "..", "../x", "x/y", "x\\y", "x\ty", "x\0", "x#y"] {
+            assert!(!pin_component(name));
+        }
+        assert!(is_date("2000-02-29"));
+        assert!(is_date("2024-02-29"));
+        for date in ["1900-02-29", "2026-02-29", "2026-04-31", "2026-00-12", "2026-01-00"] {
+            assert!(!is_date(date));
+        }
+    }
+
+    #[test]
+    fn release_channel_must_agree_across_versions() {
+        let error = match try_parse_rust("pins", concat!(
+            "release nightly-2026-01-01 2026-01-01 nightly\n",
+            "rustc 1.90.0-beta (aaaaaaaaa 2025-12-31)\n",
+            "cargo 1.90.0-beta (bbbbbbbbb 2025-12-30)\n",
+            "commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "manifest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1",
+        )) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
+        assert!(error.as_str().contains("inconsistent channel"));
+    }
+
+    #[test]
+    fn cargo_release_with_arbitrary_tail_is_rejected() {
+        let error = match version_parts("pins", "1.90.0-nightly ") {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
+        assert!(error.as_str().contains("missing commit"));
+    }
+
+    #[test]
+    fn verbose_fields_are_anchored_to_lines() -> Result<(), PinError> {
+        assert_eq!(try_verbose_field("other: commit-hash: bogus\\ncommit-hash: actual", "commit-hash: ")?, "actual");
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_verbose_fields_fail() {
+        let error = match try_verbose_field("release: one\\nrelease: two\\n", "release: ") {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
+        assert!(error.as_str().contains("duplicate or empty"));
+    }
+
+    #[test]
+    fn json_pin_ignores_nested_keys_and_preserves_escapes() -> Result<(), PinError> {
+        let text = "{\n \"version\": \"a\\\"b\\u00Fa\",\n \"nested\": {\n  \"version\": \"other\"\n }\n}";
+        for reverse in [false, true] {
+            assert_eq!(try_json_str("pins", text, 1, "version", reverse)?, "a\\\"b\\u00Fa");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_empty_value_and_oversized_needle_are_distinct() -> Result<(), PinError> {
+        // One newline, two quotes, 60 key bytes and a colon.
+        let text = "{\n\"012345678901234567890123456789012345678901234567890123456789\": \"\"\n}";
+        let key = "012345678901234567890123456789012345678901234567890123456789";
+        for reverse in [false, true] {
+            assert_eq!(try_json_str("pins", text, 0, key, reverse)?, "");
+            let error = match try_json_str("pins", text, 1, key, reverse) {
+                Err(error) => error,
+                Ok(value) => panic!("expected Err, got Ok({value:?})"),
+            };
+            assert_eq!(error.as_str(), "pins: a fact over 64 bytes");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_search_retains_near_matches_in_both_directions() -> Result<(), PinError> {
+        let text = concat!(
+            "{\n  \"ababab\": \"first\",\n  \"abababaX\": \"near\",",
+            "\n  \"abababa\": \"exact\",\n  \"Xabababa\": \"near\",",
+            "\n  \"bababa\": \"last\"\n}",
+        );
+        for reverse in [false, true] {
+            assert_eq!(try_json_str("pins", text, 2, "ababab", reverse)?, "first");
+            assert_eq!(try_json_str("pins", text, 2, "abababa", reverse)?, "exact");
+            assert_eq!(try_json_str("pins", text, 2, "bababa", reverse)?, "last");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forward_search_rejects_duplicates_across_near_misses() {
+        let error = match try_json_str("pins", "{\n \"aa\": \"a\",\n \"aaa\": \"b\",\n \"aa\": \"c\"\n}", 1, "aa", false) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
+        assert!(error.as_str().contains("duplicate top-level key"));
+    }
+
+    #[test]
+    fn shadowed_json_pin_is_rejected() {
+        let error = match try_json_str("pins", "{\n \"version\": null,\n \"version\": \"other\"\n}", 1, "version", true) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
+        assert!(error.as_str().contains("duplicate top-level key"));
+    }
+
+    #[test]
+    fn invalid_json_escape_is_rejected() {
+        let error = match try_json_str("pins", "{\n \"version\": \"\\x\"\n}", 1, "version", false) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
+        assert!(error.as_str().contains("invalid JSON escape"));
+    }
 
     #[test]
     fn cfg_version_parses_and_compares_against_pinned_release() {

@@ -1,8 +1,8 @@
 //! Compiler-enforced constant-time secrets and guaranteed volatile zeroize-on-drop.
 //!
-//! [`Secret<T>`] and [`SecretBytes<N>`] intentionally do **not** implement `Debug`, `Display`,
+//! [`Secret<T>`] and [`SecretBytes<N>`] intentionally do **not** implement `Display`,
 //! `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Clone`, `Copy`, or `Hash`:
-//! - Accidental formatting/logging (`format!("{secret:?}")`) is a compile error.
+//! - Only [`SecretBytes<N>`] implements `Debug`, always printing `[REDACTED]`.
 //! - Accidental short-circuiting comparison (`a == b`) is a compile error; callers must use
 //!   [`Secret::ct_eq`] or [`ct_eq_bytes`].
 //! - Accidental silent duplication (`secret.clone()`) is a compile error.
@@ -16,9 +16,12 @@
 )]
 #![blaze::sans_io]
 
+use core::fmt;
 use core::mem::{ManuallyDrop, size_of};
 use core::ptr;
 use core::sync::atomic::{Ordering, compiler_fence};
+
+use crate::pod::{Pod, as_bytes, as_bytes_mut};
 
 // ---------------------------------------------------------------------------
 // Non-eliminable volatile zeroization
@@ -124,17 +127,16 @@ pub fn ct_eq_u64(a: u64, b: u64) -> bool {
 /// Constant-time byte-slice equality using branchless XOR accumulation and a volatile
 /// optimization barrier.
 ///
-/// Slice lengths are treated as public metadata; unequal lengths return `false` immediately.
-/// Equal-length slices always visit every byte without early exit.
+/// Lengths are public. Visit every byte of both inputs, padding the shorter
+/// with zeros and folding the length mismatch into the result separately.
 #[inline(never)]
 #[must_use]
 pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let mut diff = u8::from(a.len() != b.len());
+    let padded = short.iter().copied().chain(core::iter::repeat(0));
+    for (&x, y) in long.iter().zip(padded) {
+        diff |= core::hint::black_box(x ^ y);
     }
     let opaque = u16::from(ct_barrier_u8(diff));
     // `opaque == 0` => `0u16.wrapping_sub(1) == 0xFFFF` => `>> 8 == 0xFF` (nonzero).
@@ -204,24 +206,30 @@ pub trait Zeroize {
     fn zeroize(&mut self);
 }
 
-macro_rules! impl_zeroize_prim {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl Zeroize for $ty {
-                #[inline(never)]
-                fn zeroize(&mut self) {
-                    // SAFETY: `self` is a valid, aligned, exclusively borrowed primitive value.
-                    unsafe {
-                        ptr::write_volatile(self, 0 as $ty);
-                    }
-                    compiler_fence(Ordering::SeqCst);
-                }
-            }
-        )*
-    };
-}
+// Restrict the shared implementations to integers. Other Pod types (e.g.
+// floats) need not have a unique byte representation for equal values.
+trait SecretInteger: Pod + Default {}
+impl SecretInteger for u8 {}
+impl SecretInteger for u16 {}
+impl SecretInteger for u32 {}
+impl SecretInteger for u64 {}
+impl SecretInteger for u128 {}
+impl SecretInteger for usize {}
+impl SecretInteger for i8 {}
+impl SecretInteger for i16 {}
+impl SecretInteger for i32 {}
+impl SecretInteger for i64 {}
+impl SecretInteger for i128 {}
+impl SecretInteger for isize {}
 
-impl_zeroize_prim!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+impl<T: SecretInteger> Zeroize for T {
+    #[inline(never)]
+    fn zeroize(&mut self) {
+        // SAFETY: The integer is aligned and exclusively borrowed. Its default is zero.
+        unsafe { ptr::write_volatile(self, T::default()) }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
 
 impl Zeroize for [u8] {
     #[inline]
@@ -238,24 +246,16 @@ impl<const N: usize> Zeroize for [u8; N] {
 }
 
 impl<const N: usize> Zeroize for [u32; N] {
-    #[inline(never)]
+    #[inline]
     fn zeroize(&mut self) {
-        // SAFETY: `[u32; N]` is a single contiguous, exclusively borrowed array of
-        // `N * size_of::<u32>()` bytes with no drop invariants.
-        unsafe {
-            zeroize_raw_volatile(self.as_mut_ptr().cast::<u8>(), size_of::<Self>());
-        }
+        zeroize_slice_volatile(as_bytes_mut(self));
     }
 }
 
 impl<const N: usize> Zeroize for [u64; N] {
-    #[inline(never)]
+    #[inline]
     fn zeroize(&mut self) {
-        // SAFETY: `[u64; N]` is a single contiguous, exclusively borrowed array of
-        // `N * size_of::<u64>()` bytes with no drop invariants.
-        unsafe {
-            zeroize_raw_volatile(self.as_mut_ptr().cast::<u8>(), size_of::<Self>());
-        }
+        zeroize_slice_volatile(as_bytes_mut(self));
     }
 }
 
@@ -267,20 +267,12 @@ pub trait CtEq {
     fn ct_eq(&self, other: &Self) -> bool;
 }
 
-macro_rules! impl_ct_eq_int {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl CtEq for $ty {
-                #[inline]
-                fn ct_eq(&self, other: &Self) -> bool {
-                    ct_eq_bytes(&self.to_le_bytes(), &other.to_le_bytes())
-                }
-            }
-        )*
-    };
+impl<T: SecretInteger> CtEq for T {
+    #[inline]
+    fn ct_eq(&self, other: &Self) -> bool {
+        ct_eq_bytes(as_bytes(self), as_bytes(other))
+    }
 }
-
-impl_ct_eq_int!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 impl CtEq for [u8] {
     #[inline]
@@ -360,19 +352,36 @@ impl<T: Zeroize> Secret<T> {
 impl<T> Drop for Secret<T> {
     #[inline(never)]
     fn drop(&mut self) {
-        // SAFETY:
-        // 1. `Secret::drop` runs at most once, and `self.inner` is never accessed as a `T`
-        //    afterward, so dropping `self.inner` in place is sound and preserves `T`'s drop
-        //    invariants even when `T` has niche values (e.g. `NonZero*`, `bool`, references)
-        //    or a custom `Drop` impl.
-        // 2. Immediately after `ManuallyDrop::drop`, the backing storage of `self.inner` is
-        //    still uniquely owned and live for `size_of::<T>()` contiguous bytes, so wiping
-        //    every byte (including padding) via `zeroize_raw_volatile` is sound and cannot
-        //    be eliminated by dead-store elimination.
+        /// Drop guard ensuring the inline secret footprint is volatile-wiped even if `T::drop`
+        /// panics and unwinds.
+        struct WipeOnDrop {
+            ptr: *mut u8,
+            len: usize,
+        }
+
+        impl Drop for WipeOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: `self.ptr..self.ptr + self.len` is the inline backing storage of
+                // `Secret<T>`'s `ManuallyDrop<T>`, derived from the same raw pointer passed to
+                // `ptr::drop_in_place` below so no intermediate `&mut` reborrow invalidates it
+                // under Stacked/Tree Borrows.
+                unsafe {
+                    zeroize_raw_volatile(self.ptr, self.len);
+                }
+            }
+        }
+
+        let inner_ptr: *mut T = (&raw mut self.inner).cast::<T>();
+        let _wipe: WipeOnDrop = WipeOnDrop {
+            ptr: inner_ptr.cast::<u8>(),
+            len: size_of::<T>(),
+        };
+        // SAFETY: `Secret::drop` runs at most once, `ManuallyDrop<T>` is `#[repr(transparent)]`,
+        // and `self.inner` is never accessed as a `T` afterward. Dropping through `inner_ptr`
+        // shares provenance with `_wipe.ptr` and preserves `T`'s drop invariants; `_wipe` runs
+        // unconditionally afterward, even if `T::drop` panics and unwinds.
         unsafe {
-            ManuallyDrop::drop(&mut self.inner);
-            let ptr = (&raw mut self.inner).cast::<u8>();
-            zeroize_raw_volatile(ptr, size_of::<T>());
+            ptr::drop_in_place(inner_ptr);
         }
     }
 }
@@ -380,11 +389,17 @@ impl<T> Drop for Secret<T> {
 /// Fixed-size stack-allocated secret byte array (`[u8; N]`) with constant-time equality,
 /// constant-time selection, and guaranteed volatile zeroize-on-drop.
 ///
-/// Intentionally does **not** implement `Debug`, `Display`, `PartialEq`, `Eq`, `PartialOrd`,
-/// `Ord`, `Clone`, `Copy`, or `Hash`.
+/// `Debug` always prints `[REDACTED]`. Intentionally omits `Display`, `PartialEq`, `Eq`,
+/// `PartialOrd`, `Ord`, `Clone`, `Copy`, and `Hash`.
 #[repr(transparent)]
 pub struct SecretBytes<const N: usize> {
     inner: Secret<[u8; N]>,
+}
+
+impl<const N: usize> fmt::Debug for SecretBytes<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 impl<const N: usize> SecretBytes<N> {
@@ -424,10 +439,16 @@ impl<const N: usize> SecretBytes<N> {
         N == 0
     }
 
+    /// Borrows the secret bytes. The caller must wipe any copies it makes.
+    #[inline]
+    pub fn expose(&self) -> &[u8; N] {
+        &self.inner.inner
+    }
+
     /// Explicitly scopes read-only access to the underlying secret bytes.
     #[inline]
     pub fn expose_with<R>(&self, f: impl FnOnce(&[u8; N]) -> R) -> R {
-        self.inner.expose_with(f)
+        f(self.expose())
     }
 
     /// Explicitly scopes mutable access to the underlying secret bytes.
@@ -472,6 +493,34 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn zero_padding_never_hides_length_mismatch() {
+        let mut empty = SecretBytes::<0>::from_slice(&[]).expect("empty key");
+        empty.zeroize_now();
+        assert!(empty.is_empty());
+        assert!(empty.ct_eq(&SecretBytes::zeroed()));
+        assert!(!empty.ct_eq_bytes(&[0; 256]));
+
+        let key = SecretBytes::new([0x80, 0]);
+        for other in [&[0x80][..], &[0x80, 0, 0]] {
+            assert!(!key.ct_eq_bytes(other));
+            assert!(!other.ct_eq(key.expose()));
+        }
+    }
+
+    #[test]
+    fn signed_and_wide_secrets_compare_every_bit_and_wipe() {
+        let mut signed = Secret::new(i128::MIN);
+        assert!(!signed.ct_eq(&Secret::new(0)));
+        assert!(!signed.ct_eq(&Secret::new(i128::MIN + 1)));
+        signed.zeroize_now();
+        assert!(signed.ct_eq(&Secret::new(0)));
+
+        let mut words = Secret::new([u64::MAX; 3]);
+        words.zeroize_now();
+        words.expose_with(|key| assert_eq!(*key, [0; 3]));
+    }
 
     #[test]
     fn ct_eq_bytes_handles_equal_diff_at_every_position_and_length_mismatch() {
@@ -571,12 +620,13 @@ mod tests {
         // SAFETY: `slot` is initialized and uniquely owned on this stack frame; `drop_in_place`
         // runs `Secret::drop` while `slot`'s stack bytes remain live, allowing volatile readback.
         unsafe {
-            let raw = slot.as_ptr().cast::<u8>();
+            let value = slot.as_mut_ptr();
+            let raw = value.cast::<u8>();
             // Verify secret bytes are genuinely present before drop.
             assert_eq!(ptr::read_volatile(raw), 0xA5);
             assert_eq!(ptr::read_volatile(raw.add(63)), 0xA5);
 
-            ptr::drop_in_place(slot.as_mut_ptr());
+            ptr::drop_in_place(value);
 
             for i in 0..64 {
                 assert_eq!(
@@ -591,10 +641,11 @@ mod tests {
         let mut scalar_slot = MaybeUninit::new(Secret::new(0xDEAD_BEEF_CAFE_BABEu64));
         // SAFETY: Same live-stack `MaybeUninit` contract as above.
         unsafe {
-            let raw = scalar_slot.as_ptr().cast::<u8>();
+            let value = scalar_slot.as_mut_ptr();
+            let raw = value.cast::<u8>();
             assert_ne!(ptr::read_volatile(raw), 0x00);
 
-            ptr::drop_in_place(scalar_slot.as_mut_ptr());
+            ptr::drop_in_place(value);
 
             for i in 0..size_of::<u64>() {
                 assert_eq!(
@@ -636,6 +687,44 @@ mod tests {
                     ptr::read_volatile(raw.add(i)),
                     0x00,
                     "struct byte {i} was not zeroized after inner drop"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drop_still_wipes_secret_bytes_when_inner_drop_panics() {
+        struct PanickingSecret {
+            key: [u8; 32],
+        }
+        impl Drop for PanickingSecret {
+            fn drop(&mut self) {
+                assert_eq!(self.key, [0xEEu8; 32]);
+                panic!("simulated inner destructor panic");
+            }
+        }
+
+        let mut slot: MaybeUninit<Secret<PanickingSecret>> =
+            MaybeUninit::new(Secret::new(PanickingSecret { key: [0xEEu8; 32] }));
+        let ptr_to_slot: *mut Secret<PanickingSecret> = slot.as_mut_ptr();
+        let panicked: bool = crate::rt::catch_unwind(core::panic::AssertUnwindSafe(move || {
+            // SAFETY: `ptr_to_slot` points to initialized stack storage dropped once here.
+            unsafe {
+                ptr::drop_in_place(ptr_to_slot);
+            }
+        }))
+        .is_err();
+        assert!(panicked, "inner drop must panic");
+
+        // SAFETY: `slot` remains live on this stack frame; verify every secret byte was zeroized
+        // despite the inner `Drop` unwinding.
+        unsafe {
+            let raw: *const u8 = slot.as_ptr().cast::<u8>();
+            for i in 0..size_of::<PanickingSecret>() {
+                assert_eq!(
+                    ptr::read_volatile(raw.add(i)),
+                    0x00,
+                    "secret byte {i} was not zeroized when inner drop panicked"
                 );
             }
         }

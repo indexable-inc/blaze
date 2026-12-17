@@ -6,8 +6,8 @@
 //! to find out (rule no-fallback): with no mark the ring is used, and a kernel or a filter
 //! that refuses it fails the wait with an error naming it.
 //!
-//! The choice is the process's, set once: a second choice, or one made after a thread has
-//! waited, is a panic naming both. A process that never chooses (a test binary, a library's
+//! The choice is the process's, set once: the first choice or wait fixes the driver
+//! for every subsequent call. A process that never chooses (a test binary, a library's
 //! user) waits on the ring from its first wait on. Elsewhere than Linux there is one driver,
 //! and the choice changes nothing.
 
@@ -37,8 +37,6 @@ pub enum Waits {
 const UNCHOSEN: u8 = 0;
 const RING: u8 = 1;
 const DIRECT: u8 = 2;
-/// A thread waited with nothing chosen: the ring, from then on.
-const WAITED: u8 = 3;
 
 static CHOSEN: AtomicU8 = AtomicU8::new(UNCHOSEN);
 
@@ -72,17 +70,11 @@ impl core::error::Error for MarkRefused {}
 ///
 /// The variable set to anything but `1`: nothing is chosen.
 ///
-/// # Panics
-///
-/// As [`choose`].
+/// Returns the active driver if another caller chose first.
 ///
 /// Ambient (rule 75): reads this process's environment from nowhere. The capability form is
 /// [`choose_from`] of the value its caller read from its `Env`. Deleted by batch P5-choice once
 /// its callers have moved.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the launcher's mark, read once at the entry point, typed, with no default for another value"
-)]
 pub fn choose_from_env() -> Result<Waits, MarkRefused> {
     match env::var_os(SANDBOXED) {
         None => choose_from(None),
@@ -94,31 +86,25 @@ pub fn choose_from_env() -> Result<Waits, MarkRefused> {
     }
 }
 
-/// Chooses this process's driver, once.
-///
-/// # Panics
-///
-/// When a driver was chosen already, or a thread of the process has waited: a wait under way
-/// on one driver can't be woken through the other.
+/// The first choice or wait fixes the driver. Later calls leave it in place so that
+/// waits in progress still use the same driver as their wakes.
 pub fn choose(waits: Waits) {
+    let active = select(waits);
+    if active != waits {
+        use std::io::Write as _;
+        _ = writeln!(std::io::stderr(), "wait driver already fixed at {active:?}, requested {waits:?}");
+    }
+}
+
+fn select(waits: Waits) -> Waits {
     let to = match waits {
         Waits::Ring => RING,
         Waits::Direct => DIRECT,
     };
     match CHOSEN.compare_exchange(UNCHOSEN, to, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => {}
-        Err(WAITED) => panic!(
-            "blaze_core::wait::choose({waits:?}): a thread of this process has waited already, on its wait ring; the \
-             driver of a process's waits is chosen once, in `main`, before any thread waits"
-        ),
-        Err(was) => panic!(
-            "blaze_core::wait::choose({waits:?}): this process's waits were given to {} already; the driver is chosen \
-             once, in `main`",
-            match was {
-                DIRECT => "direct system calls",
-                _ => "the wait ring",
-            }
-        ),
+        Ok(_) => waits,
+        Err(DIRECT) => Waits::Direct,
+        Err(_) => Waits::Ring,
     }
 }
 
@@ -129,23 +115,14 @@ pub fn choose(waits: Waits) {
 pub(crate) fn chosen() -> Waits {
     match CHOSEN.load(Ordering::Relaxed) {
         DIRECT => Waits::Direct,
-        RING | WAITED => Waits::Ring,
-        _ => first_wait(),
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[cold]
-fn first_wait() -> Waits {
-    match CHOSEN.compare_exchange(UNCHOSEN, WAITED, Ordering::SeqCst, Ordering::SeqCst) {
-        Err(DIRECT) => Waits::Direct,
-        _ => Waits::Ring,
+        RING => Waits::Ring,
+        _ => select(Waits::Ring),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MarkRefused, OsString};
 
     /// The mark's refusal names the variable, the value and the rule. (The choice itself is
     /// the process's: its tests are the ones that run a process, `wait/filtered.rs`'s

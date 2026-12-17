@@ -19,14 +19,15 @@
 //! records and the digest of (`T`, the new type) differs from the empty bucket's.
 //!
 //! PLANTED BUGS, on copies of the record's bytes: (1) the bucket table's count one less (its
-//! last row withheld: the negative impl's, kind 2 sorts last): the negative impls of `T` must
-//! now be none; (2) an unfiled row's why set to a byte that is no reason: the reader must
+//! last row withheld: the negative impl's, kind 2 sorts last) must fail at open before the
+//! index can report no negative impls of `T`; (2) an invalid unfiled reason must cause the reader to
 //! refuse it by name.
 //!
 //! Expected, from `LANECHECK_WAIT=540 bash /Volumes/Projects/blaze-int-1112-notes/lanecheck.sh
 //! blaze-scope test an_impl_question_is_one_search`:
 //! `test tests::items_buckets::an_impl_question_is_one_search ... ok`.
 
+use blaze_own::blaze_int::idx;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use crate::guarded::GuardedVec;
 use blaze_own::Alloc;
@@ -104,7 +105,7 @@ fn record_of(texts: &'static Texts) -> (&'static [u8], ItemsRecord<'static>) {
 /// The key of the item of `kind` named `name`.
 fn key_of(record: &ItemsRecord<'static>, kind: ItemKind, name: &str) -> ItemKey {
     (0..record.items())
-        .filter_map(|i| record.identity_at(i).ok().flatten())
+        .filter_map(|i| record.identity_at(i).expect("read item identity"))
         .find(|row| row.kind == kind && row.name == Some(name))
         .unwrap_or_else(|| panic!("no item row for the {kind:?} `{name}`"))
         .key
@@ -163,7 +164,7 @@ fn an_impl_question_is_one_search() {
         unfiled.push((row.trait_path, why));
         i += 1;
     }
-    unfiled.sort_by_key(|u| u.1 as u8);
+    unfiled.sort_by_key(|u| u.1.byte());
     assert!(
         unfiled[..] == [(Some("Missing"), NotFiled::TraitNotFound), (Some("T"), NotFiled::SelfOther)],
         "`impl Missing for S` (its trait names nothing) and `impl T for dyn T` (no head read) are the unfiled list: {unfiled:?}"
@@ -196,15 +197,20 @@ fn an_impl_question_is_one_search() {
     assert!(more.impls() == record.impls() + 1, "the second crate writes one more impl");
     assert!(digest(&more, BucketKey::of_trait(t, Head::Named(s))) == digest(&record, BucketKey::of_trait(t, Head::Named(s))), "an impl added for `H` moved the bucket (`T`, `S`)");
     assert!(digest(&more, BucketKey::of_trait(t, Head::Named(h2))) != digest(&record, BucketKey::of_trait(t, Head::Named(h2))), "an impl added for `H` did not move the bucket (`T`, `H`)");
-    assert!(more.unfiled_digest(g).ok() == record.unfiled_digest(g).ok(), "an impl filed under a bucket moved the unfiled list's digest");
+    assert_eq!(
+        more.unfiled_digest(g).expect("edited unfiled digest"),
+        record.unfiled_digest(g).expect("base unfiled digest"),
+        "an impl filed under a bucket moved the unfiled list's digest"
+    );
 
     // PLANTED BUG 1: the bucket table's last row withheld.
     let count = u32::try_from(record.bucket_rows()).expect("a count");
-    let planted = ItemsRecord::open(with_u32(bytes, 8 + 4 * F_BUCKETS_COUNT, count - 1), g).unwrap_or_else(|e| panic!("open the planted record: {e:?}"));
-    assert!(asked(&planted, &BucketKey::negatives(t)).is_empty(), "planted bug 1 (the last bucket row withheld) was not caught: the negative impls of `T` are still {:?}", asked(&planted, &BucketKey::negatives(t)));
+    let planted = ItemsRecord::open(with_u32(bytes, 8 + 4 * F_BUCKETS_COUNT, count - 1), g);
+    assert!(matches!(planted, Err(ItemsRecordError::Short { what: "impl filings", .. })),
+        "a missing negative impl must invalidate the record");
 
     // PLANTED BUG 2: an unfiled row's why is no reason.
-    let at = u32::from_le_bytes(bytes[8 + 4 * F_UNFILED_AT..][..4].try_into().expect("four bytes")) as usize;
+    let at = idx(u32::from_le_bytes(bytes[8 + 4 * F_UNFILED_AT..][..4].try_into().expect("four bytes")));
     let planted = ItemsRecord::open(with_u32(bytes, at + 4, 200), g).unwrap_or_else(|e| panic!("open the second planted record: {e:?}"));
     assert!(
         matches!(planted.unfiled_at(0), Err(ItemsRecordError::Byte { what: "why an impl is unfiled", byte: 200 })),

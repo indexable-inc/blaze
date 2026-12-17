@@ -395,7 +395,7 @@ fn each_case_of_no_image_is_refused_by_its_name() {
     assert_eq!(refused.why(), Why::ThreadLocal);
     assert_eq!(refused.record(), Some("app::LOCAL"), "{refused}");
     let refused =
-        of_one_static(Arch::X86_64, zeroes(Arch::X86_64, 8, LONGEST as u64 + 1, false, "app::LONG")).unwrap_err();
+        of_one_static(Arch::X86_64, zeroes(Arch::X86_64, 8, crate::wide(LONGEST) + 1, false, "app::LONG")).unwrap_err();
     assert_eq!(refused.why(), Why::Long);
     // And a static a page wide, of a page: an image.
     assert!(of_one_static(Arch::X86_64, zeroes(Arch::X86_64, 4096, 4096, false, "app::PAGE")).is_ok());
@@ -412,4 +412,109 @@ fn each_case_of_no_image_is_refused_by_its_name() {
     };
     let none = |_: &RecordId| -> Option<Record<'static>> { None };
     assert_eq!(lay(&input, &none, &Bases::NONE).unwrap_err().why(), Why::Input);
+}
+
+#[test]
+fn placement_refuses_impossible_ranges_before_growth() {
+    let area = crate::area::Area::new(8192, 4096, blaze_own::testing::heap().alloc()).unwrap();
+    assert_eq!(area.plan(1, 4096, 4096), Some((4096, 8192)));
+    for (len, align) in [(0, 1), (1, 0), (1, 3), (1, 8192), (u64::MAX, 8)] {
+        assert_eq!(area.plan(1, len, align), None);
+    }
+    let mut p = program(0);
+    p.records[1].1.size = u64::MAX;
+    let records = |id: &RecordId| p.records.iter().find(|it| it.0 == *id).map(|it| it.1);
+    let why = lay(&p.input(), &records, &Bases::NONE).unwrap_err();
+    assert!(matches!(why, ImageError::PastAddressSpace { of: "app::ZEROES", .. }));
+    let local = zeroes(Arch::Aarch64, 8, u64::try_from(isize::MAX).expect("positive limit"), true, "app::LOCAL");
+    assert!(matches!(of_one_static(Arch::Aarch64, local), Err(ImageError::PastAddressSpace { .. })));
+}
+
+#[test]
+fn decoded_addresses_and_thread_local_layouts_must_be_usable() {
+    let mut image = program(0).lay(&Bases::NONE);
+    image.datums[0].1 = crate::wide(image.data.len());
+    let mut bytes = Vec::new();
+    image.encode(&mut bytes);
+    assert!(matches!(Image::decode(&bytes), Err(ImageError::OutOfRange { what: "a datum", .. })));
+
+    let local = zeroes(Arch::Aarch64, 8, 8, true, "app::LOCAL");
+    let mut image = of_one_static(Arch::Aarch64, local).unwrap();
+    image.tls[0].size = u64::MAX;
+    bytes.clear();
+    image.encode(&mut bytes);
+    assert_eq!(Image::decode(&bytes), Err(ImageError::TlsShape));
+}
+
+#[test]
+fn concrete_bases_must_supply_every_outside_symbol() {
+    let p = program(0);
+    let records = |id: &RecordId| p.records.iter().find(|it| it.0 == *id).map(|it| it.1);
+    let bases = Bases { code: 0x5000_0000, ..Bases::NONE };
+    let why = ImageError::BasesDiffer { outside: 1, tls: 0, given_outside: 0, given_tls: 0 };
+    assert_eq!(lay(&p.input(), &records, &bases).unwrap_err(), why);
+    let mut image = p.lay(&Bases::NONE);
+    assert_eq!(image.rebase(&bases), Err(why));
+}
+
+#[test]
+fn bad_geometry_and_mapping_addresses_are_refused() {
+    let mut image = program(0).lay(&Bases::NONE);
+    let mut bytes = Vec::new();
+    image.page = 3;
+    image.encode(&mut bytes);
+    assert_eq!(Image::decode(&bytes), Err(ImageError::Geometry));
+    image.page = 4096;
+    for code in [1, u64::MAX - 4095] {
+        let bases = Bases { code, outside: &[0], ..Bases::NONE };
+        assert!(matches!(image.rebase(&bases), Err(ImageError::Mapping { .. })));
+    }
+    image.fixes.last_mut().unwrap().at = u64::MAX;
+    let before = (image.area.clone(), image.data.clone()); // clone: compare both buffers after refusal
+    let bases = Bases { code: 0x5000_0000, data: 0x9000_0000, outside: &[0x7000_1000], ..Bases::NONE };
+    assert_eq!(image.rebase(&bases), Err(ImageError::FixPastBytes { at: u64::MAX }));
+    assert_eq!((image.area, image.data), before);
+}
+
+#[test]
+fn fixups_must_fit_the_code_before_its_padding() {
+    let mut p = program(0);
+    p.records[3].1.fixups = List::of(leak(vec![fixup(12, Kind::Abs64, To::Own, 0)]));
+    let records = |id: &RecordId| p.records.iter().find(|it| it.0 == *id).map(|it| it.1);
+    let why = lay(&p.input(), &records, &Bases::NONE).unwrap_err();
+    assert!(matches!(why, ImageError::Place { of: "app::small", .. }));
+}
+
+#[test]
+fn static_initializers_must_match_their_declared_sizes() {
+    for thread_local in [false, true] {
+        for size in [1, u64::MAX] {
+            let mut record = zeroes(Arch::Aarch64, 8, size, thread_local, "app::BAD");
+            record.bytes = &[1, 2];
+            let why = of_one_static(Arch::Aarch64, record).unwrap_err();
+            assert!(matches!(why, ImageError::Static { of: "app::BAD", .. }));
+        }
+    }
+}
+
+#[test]
+fn flags_and_unused_image_fields_have_one_encoding() {
+    let mut image = program(0).lay(&Bases::NONE);
+    image.statics.push(None);
+    let mut bytes = Vec::new();
+    image.encode(&mut bytes);
+    assert_eq!(Image::decode(&bytes).unwrap(), image);
+    // Fixed header, initializers, code, data and the fix count.
+    let fixes = 54 + 8 + image.inits.len() * 4 + 8 + image.area.len() + 8 + image.data.len() + 8;
+    let code = image.fixes.iter().position(|fix| fix.base == Base::Code).unwrap();
+    let weak = fixes + 14 * image.fixes.len() + 8;
+    // The last body has no frame. Its flag and offsets precede the name.
+    let frame = bytes.len() - image.bodies.last().unwrap().name.len() - 8 - 13;
+    let hole = weak + 1 + 8 + "write".len() + 8 + 8 + 2 * 9;
+    for at in [fixes, fixes + 14 * code + 2, weak, hole + 1, frame, frame + 1, frame + 9] {
+        let old = bytes[at];
+        bytes[at] = 2;
+        assert_eq!(Image::decode(&bytes).unwrap_err().why(), Why::Layout, "byte {at}");
+        bytes[at] = old;
+    }
 }

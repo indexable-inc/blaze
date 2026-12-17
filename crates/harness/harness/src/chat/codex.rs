@@ -39,8 +39,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A message's `turn/start` input: each picture as a `localImage` (Codex reads the file), then the words; in `a`.
 fn input_items(text: &str, images: &[String], a: H) -> Value {
-    let mut items = List::with_capacity_in(images.len() + 1, a);
-    items.extend(images.iter().map(|p| value!(in a; {"type": "localImage", "path": p})));
+    let mut items = blaze_own::Vec::with_capacity_in(images.len().min(super::MAX_PICTURES) + 1, a);
+    for path in images {
+        items.push(value!(in a; {"type": "localImage", "path": path}));
+    }
     if !text.is_empty() || items.is_empty() {
         items.push(value!(in a; {"type": "text", "text": text, "text_elements": []}));
     }
@@ -473,7 +475,7 @@ impl Codex {
                 ("shell".to_owned(), value!(in a; {"command": item.k("command").owned(a), "cwd": item.k("cwd").owned(a)}))
             }
             "fileChange" => {
-                let mut paths = List::new_in(a);
+                let mut paths = blaze_own::Vec::new_in(a);
                 paths.extend(item.k("changes").items().map(|c| c.k("path").owned(a)));
                 let paths = Value::List(paths);
                 ("apply_patch".to_owned(), value!(in a; {"paths": paths}))
@@ -749,9 +751,10 @@ impl super::Adapter for Codex {
         };
         // The ledger sees each event in order, so a `context` event's parts are the messages before it.
         for b in &mut out {
-            match b {
-                Body::Context(c) => c.parts = self.ledger.parts(c.used, "Codex's prompt and tools", a),
-                b => self.ledger.see(b, a),
+            if let Body::Context(c) = b {
+                c.parts = self.ledger.parts(c.used, "Codex's prompt and tools", a);
+            } else {
+                self.ledger.see(b, a);
             }
         }
         out
@@ -759,6 +762,22 @@ impl super::Adapter for Codex {
 
     fn replies(&mut self) -> Vec<String> {
         core::mem::take(&mut self.out)
+    }
+
+    fn check_turn(&self, text: &str, images: &[String]) -> Result<(), &'static str> {
+        if self.dead {
+            return Err("codex thread failed to start");
+        }
+        // Only paths are retained for pictures. Bound both tiny turns and large pastes.
+        let bytes = |s: &str, paths: &[String]| {
+            paths.iter().fold(s.len(), |n, path| n.saturating_add(path.len()))
+        };
+        if self.queue.len() >= 64 || self.queue.iter().fold(bytes(text, images), |n, (s, paths)| {
+            n.saturating_add(bytes(s, paths))
+        }) > harness_proto::frame::MAX_FRAME {
+            return Err("turn queue full");
+        }
+        Ok(())
     }
 
     fn user(&mut self, text: &str, images: &[String]) -> Vec<String> {
@@ -798,28 +817,42 @@ mod tests {
         blaze_own::testing::heap().shared()
     }
 
+    #[test]
+    fn queue_admission_requires_a_live_thread_and_space() {
+        let mut codex = Codex::new("/tmp", h());
+        for _ in 0..64 {
+            assert_eq!(codex.check_turn("next", &[]), Ok(()));
+            assert!(codex.user("next", &[]).is_empty());
+        }
+        assert_eq!(codex.check_turn("next", &[]), Err("turn queue full"));
+        codex.queue.clear();
+        codex.dead = true;
+        assert_eq!(codex.check_turn("next", &[]), Err("codex thread failed to start"));
+    }
+
     /// The windows of the one `plan` event a line came to, field by field (SharedAlloc has no `PartialEq`, so the events
     /// do not compare).
-    fn windows(out: &[Body]) -> Vec<(String, f64, Option<u64>, bool, bool)> {
-        let [Body::Plan { windows }] = out else { panic!("not one plan event: {}", out.len()) };
-        windows.iter().map(|w| (w.name.as_str().to_owned(), w.used, w.resets_at, w.warn, w.limited)).collect()
+    fn windows(out: &[Body]) -> Result<Vec<(String, f64, Option<u64>, bool, bool)>, String> {
+        let [Body::Plan { windows }] = out else { return Err(format!("not one plan event: {}", out.len())) };
+        Ok(windows.iter().map(|w| (w.name.as_str().to_owned(), w.used, w.resets_at, w.warn, w.limited)).collect())
     }
 
     /// `account/rateLimits/updated` (asked for: not opted out) is the `plan` event: the five-hour window then the weekly
     /// one, `usedPercent` as a share, the weekly one warned past [`PlanWindow::WARN`]; the core protocol's snake_case and
     /// a window with nothing used read too, and a snapshot that says no use is none.
     #[test]
-    fn rate_limits_are_the_plan() {
+    fn rate_limits_are_the_plan() -> Result<(), String> {
         assert!(!OPT_OUT.contains(&"account/rateLimits/updated"));
         let line = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1794253800},"secondary":{"usedPercent":81.5,"windowDurationMins":10080,"resetsAt":1794470400},"credits":{"hasCredits":false,"unlimited":false,"balance":null},"planType":"plus","someFutureField":1}}}"#;
         assert_eq!(
-            windows(&Codex::new("/tmp", h()).events(line, h())),
+            windows(&Codex::new("/tmp", h()).events(line, h()))?,
             [("5h".to_owned(), 0.42, Some(1_794_253_800), false, false), ("week".to_owned(), 0.815, Some(1_794_470_400), true, false)]
         );
         let snake = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"used_percent":100.0,"window_minutes":1440,"resets_at":null},"secondary":null}}}"#;
-        assert_eq!(windows(&Codex::new("/tmp", h()).events(snake, h())), [("day".to_owned(), 1.0, None, true, true)]);
+        assert_eq!(windows(&Codex::new("/tmp", h()).events(snake, h()))?, [("day".to_owned(), 1.0, None, true, true)]);
         let none = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":null,"secondary":null,"planType":"free"}}}"#;
         assert!(Codex::new("/tmp", h()).events(none, h()).is_empty());
         assert_eq!((span_name(300), span_name(10_080), span_name(4_320), span_name(90)), ("5h".into(), "week".into(), "3d".into(), "90m".into()));
+        Ok(())
     }
 }

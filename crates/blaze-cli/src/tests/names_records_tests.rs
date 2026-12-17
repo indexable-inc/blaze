@@ -7,7 +7,7 @@ use blaze_scope::names_record::{LoadNames, RecordNames, Verified};
 use blaze_scope::resolve::aligned;
 use blaze_surface::{DefKind, ItemKind, ItemKey, Namespace, PathKind};
 
-use super::*;
+use super::{Io, Limits, SimWorld, check, stdout, write};
 use crate::names::sections::{HEAD, Section, SectionsError, WATCHED, sections};
 
 /// The one crate's names record, 16-aligned.
@@ -111,10 +111,9 @@ fn a_crate_scope_record_files_its_names_and_items() {
     assert_eq!((row.name, row.kind, row.module), (Some("f"), ItemKind::Function, m.def.key), "`f`'s row: {row:?}");
 
     // 3. Cut short at every section boundary: a typed refusal.
-    let start = payload.as_ptr().addr();
     let mut cuts = std::vec::Vec::from([0, HEAD - 1, HEAD]);
     for part in [parts.exports, parts.inner, parts.names, parts.items, parts.tests, parts.expansions, parts.links, parts.cells] {
-        let at = part.as_ptr().addr() - start;
+        let at = payload.partition_point(|byte| core::ptr::addr_of!(*byte) < part.as_ptr());
         cuts.extend([at, at + part.len()]);
     }
     for cut in cuts.into_iter().filter(|cut| *cut < payload.len()) {
@@ -213,5 +212,5 @@ fn a_test_units_payload_files_its_tests_record() {
 
     // The round trip: the payload written again from its own sections is the same bytes.
     let again = write_payload(parts.unresolved, [parts.exports, parts.inner, parts.names, parts.items, parts.tests, parts.expansions, parts.links, parts.cells]);
-    assert_eq!(again.as_slice(), payload.as_slice(), "the payload written from its eight sections differs from the one filed");
+    assert_eq!(&again[..], payload.as_slice(), "the payload written from its eight sections differs from the one filed");
 }

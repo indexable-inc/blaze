@@ -14,7 +14,7 @@ fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Gl
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check did not finish: {:?}", other.err()),
     };
-    let unexpected: std::vec::Vec<_> = checked
+    let unexpected: alloc::vec::Vec<_> = checked
         .diags
         .iter()
         .filter(|d| {
@@ -31,7 +31,7 @@ fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Gl
     // (`blaze-emit/src/pass.rs`) directly across differing input arities and `become <non-call>`
     // shapes; clear RFC 3407 front-end become findings so `crate::build` reaches `walk/tail_call`.
     checked.diags.clear();
-    let sig = w.sig(MAIN).expect("a signature for main");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature for main") };
     let mut ground = PortableTys::new_in(heap);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap };
     crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global)
@@ -69,7 +69,7 @@ fn a_rust_call_become_is_a_tail_call_of_its_spread_tuple() {
         w.rust_call.0.extend_from_iter([ItemKey(3)]);
     }
     let mut b = BodyBuf::new();
-    let n: [ExprId; 3] = core::array::from_fn(|i| b.int(i as u128 + 1, None));
+    let n: [ExprId; 3] = core::array::from_fn(|i| b.int(fixture_ok(u128::try_from(i), "fixture index") + 1, None));
     let tuple_e = b.tuple(&[n[1], n[2]]);
     let call = b.call("f", &[n[0], tuple_e]);
     let root = b.e(Expr::Become { value: call });
@@ -117,7 +117,7 @@ fn become_with_int_args<const N: usize>() -> Built<Global> {
 
 /// The aarch64 baseline emitter's answer for `built` (AAPCS64: eight `x` argument registers).
 fn emit_aarch64(built: &Built<Global>) -> Result<(), blaze_emit::EmitError> {
-    let mut vias = std::vec::Vec::new_in(Global);
+    let mut vias = alloc::vec::Vec::new_in(Global);
     vias.resize(built.refs.len(), blaze_emit::Via::Address);
     let mut code = blaze_emit::Code::new_in(Global);
     let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::Linux };
@@ -241,12 +241,12 @@ fn reordered_ref_arg_forwarding_succeeds_with_best_fit() {
 fn stacked_tail_call_args_reuse_caller_incoming_stack_area_and_refuse_overflow() {
     let build_n_to_m = |n_in: usize, m_out: usize| -> Built<Global> {
         let mut w = TestWorld::new();
-        let in_tys: std::vec::Vec<PNode> = (0..n_in).map(|_| I32).collect();
-        let out_tys: std::vec::Vec<PNode> = (0..m_out).map(|_| I32).collect();
+        let in_tys: alloc::vec::Vec<PNode> = (0..n_in).map(|_| I32).collect();
+        let out_tys: alloc::vec::Vec<PNode> = (0..m_out).map(|_| I32).collect();
         w.func(1, "main", &in_tys, I32);
         w.func(7, "f", &out_tys, I32);
         let mut b = BodyBuf::new();
-        let mut params = std::vec::Vec::new();
+        let mut params = alloc::vec::Vec::new();
         for _ in 0..n_in {
             let p = b.bind("a");
             with alloc = blaze_own::testing::heap().alloc() {
@@ -254,7 +254,7 @@ fn stacked_tail_call_args_reuse_caller_incoming_stack_area_and_refuse_overflow()
             }
             params.push(p);
         }
-        let mut call_args = std::vec::Vec::new();
+        let mut call_args = alloc::vec::Vec::new();
         for i in 0..m_out {
             if let Some(&p) = params.get(i % n_in) {
                 call_args.push(b.local(p));

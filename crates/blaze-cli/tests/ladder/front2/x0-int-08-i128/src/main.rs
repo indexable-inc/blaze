@@ -10,7 +10,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn check(m1: i128, five: i128, small: i64) -> i32 {
     if m1 as u128 != !0u128 {

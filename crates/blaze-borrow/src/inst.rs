@@ -26,13 +26,14 @@
 
 use core::alloc::Allocator;
 
-use blaze_flow::flow::Origin;
-use blaze_own::{FixedVec, Vec};
+use blaze_flow::{ScratchVec, flow::Origin};
+use blaze_own::FixedVec;
 use blaze_query::Answer;
 use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView, RegionsUnread};
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ItemKey, Name, PTy};
 
+use crate::relate::MOST_WALK_STEPS;
 use crate::types::{RegionTypes, SlotCount, SlotRange};
 use crate::{Bad, Refused, Reg};
 
@@ -191,25 +192,17 @@ impl<'c> Slots<'c> {
         match self {
             Slots::Caller(r) => r.split(n).map(|(a, b)| (Slots::Caller(a), Slots::Caller(b))),
             Slots::Sig { col, env } => {
-                if n.len() > col.len() {
-                    return None;
-                }
-                let (a, b) = col.split_at(n.len());
+                let (a, b) = (col.get(..n.len())?, col.get(n.len()..)?);
                 Some((Slots::Sig { col: a, env }, Slots::Sig { col: b, env }))
             }
             Slots::CallerEnv { col, env } => {
-                if n.len() > col.len() {
-                    return None;
-                }
-                let (a, b) = col.split_at(n.len());
+                let (a, b) = (col.get(..n.len())?, col.get(n.len()..)?);
                 Some((Slots::CallerEnv { col: a, env }, Slots::CallerEnv { col: b, env }))
             }
             Slots::CallerFresh { env, start, len } => {
-                if n.get() > len.get() {
-                    return None;
-                }
+                start.checked_add(len.get())?;
                 let mid = start.checked_add(n.get())?;
-                let rem = SlotCount::new(len.get() - n.get());
+                let rem = len.checked_sub(n)?;
                 Some((Slots::CallerFresh { env, start, len: n }, Slots::CallerFresh { env, start: mid, len: rem }))
             }
         }
@@ -258,12 +251,62 @@ enum Mode {
 }
 
 #[derive(Clone, Copy)]
+enum Binding<'c> {
+    Region(u32, Reg),
+    Type(u32, Side<'c>),
+}
+
+impl Binding<'_> {
+    fn key(self) -> u64 {
+        match self {
+            Self::Region(i, _) => u64::from(i) << 1,
+            Self::Type(i, _) => (u64::from(i) << 1) | 1,
+        }
+    }
+}
+
+// One node per newly bound slot. Search by successive low bits of the
+// 33-bit (parameter, kind) key, so even adversarial insertion orders take
+// at most 33 branches. The separate list visits only this frame's writes.
+const END_CHANGE: usize = usize::MAX;
+
+#[derive(Clone, Copy)]
+struct Change<'c> {
+    binding: Binding<'c>,
+    epoch: u64,
+    child: [usize; 2],
+    previous: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Delta {
+    root: usize,
+    last: usize,
+    // A fork sees only parent writes strictly before its creation epoch.
+    parent: Option<(EnvId, u64)>,
+}
+
+impl Delta {
+    const EMPTY: Self = Self { root: END_CHANGE, last: END_CHANGE, parent: None };
+}
+
+#[derive(Clone, Copy)]
 struct EnvMeta {
     mode: Mode,
+    // A dense root starts recording writes only once a clause shares it.
+    delta: Option<Delta>,
+    // A clause can share an older substitution. Rewind to its own pool marks,
+    // never to the borrowed ranges.
+    regs_mark: u32,
+    types_mark: u32,
+    // Slots change only from None to Some. Zero proves a range immutable.
+    open_regs: u32,
+    open_types: u32,
     regs_start: u32,
     regs_len: u32,
     late_start: u32,
     late_len: u32,
+    inherited_late: Option<EnvId>,
     types_start: u32,
     types_len: u32,
 }
@@ -287,10 +330,10 @@ pub(crate) enum TypeAt<'c> {
 }
 
 /// Contiguous inline-first buffer: zero heap allocation up to `N` items, spilling to a single
-/// `Vec<T, A>` only past `N`. Always exposes a contiguous slice for `env_types`, inputs, clauses.
+/// `ScratchVec<T, A>` only past `N`. Always exposes a contiguous slice for `env_types`, inputs, clauses.
 pub(crate) enum SmallBuf<T, const N: usize, A: Allocator> {
     Inline { buf: FixedVec<T, N>, alloc: A },
-    Heap(Vec<T, A>),
+    Heap(ScratchVec<T, A>),
 }
 
 impl<T, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
@@ -347,8 +390,8 @@ impl<T, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
     fn spill(&mut self, extra: usize) {
         let Self::Inline { buf, alloc } = self else { return };
         let alloc = *alloc;
-        let cap = (N * 2).max(buf.len().saturating_add(extra));
-        let mut v = Vec::with_capacity_in(cap, alloc);
+        let cap = N.saturating_mul(2).max(buf.len().saturating_add(extra));
+        let mut v = ScratchVec::with_capacity_in(cap, alloc);
         while !buf.is_empty() {
             v.push(buf.remove_shift(0));
         }
@@ -386,11 +429,6 @@ impl<T, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
     pub(crate) fn get<I: core::slice::SliceIndex<[T]>>(&self, index: I) -> Option<&I::Output> {
         self.as_slice().get(index)
     }
-
-    #[inline]
-    pub(crate) fn get_mut<I: core::slice::SliceIndex<[T]>>(&mut self, index: I) -> Option<&mut I::Output> {
-        self.as_mut_slice().get_mut(index)
-    }
 }
 
 impl<T: Copy, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
@@ -404,9 +442,9 @@ impl<T: Copy, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
         let add = new_len - cur;
         self.reserve(add);
         match self {
-            Self::Inline { buf, .. } => {
+            Self::Inline { .. } => {
                 for _ in 0..add {
-                    let _ = buf.push(value);
+                    self.push(value);
                 }
             }
             Self::Heap(v) => v.resize(new_len, value),
@@ -417,28 +455,31 @@ impl<T: Copy, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
 /// The environments of one call: the callee's, and one per impl a normalization or a bound
 /// read (most a handful).
 ///
-/// Flattened into four LIFO pools (`envs`, `regs`, `late`, `types`) so `truncate` and `clear`
-/// reclaim pool capacity without leaking per-`Env` `Vec` allocations into a bump frame.
+/// Four LIFO pools (`envs`, `regs`, `late`, `types`) and a shared change pool let
+/// `truncate` and `clear` reclaim space without per-environment allocation.
 /// `types` stays inline up to 16 entries so typical calls never allocate on the heap for it.
 pub struct Envs<'c, A: Allocator> {
-    envs: Vec<EnvMeta, A>,
-    regs: Vec<Option<Reg>, A>,
-    late: Vec<(u32, u32, Origin), A>,
+    envs: ScratchVec<EnvMeta, A>,
+    regs: ScratchVec<Option<Reg>, A>,
+    late: ScratchVec<(u32, u32, Origin), A>,
     types: SmallBuf<Option<Side<'c>>, 16, A>,
+    changes: SmallBuf<Change<'c>, 4, A>,
+    free_change: usize,
+    epoch: u64,
     owner: Option<EnvId>,
     alloc: A,
 }
 
 /// Lifetime-free storage pools of [`Envs`], moved in and out of [`crate::CallScratch`].
 pub(crate) struct EnvPools<A: Allocator> {
-    envs: Vec<EnvMeta, A>,
-    regs: Vec<Option<Reg>, A>,
-    late: Vec<(u32, u32, Origin), A>,
+    envs: ScratchVec<EnvMeta, A>,
+    regs: ScratchVec<Option<Reg>, A>,
+    late: ScratchVec<(u32, u32, Origin), A>,
 }
 
 impl<A: Allocator + Copy> EnvPools<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
-        Self { envs: Vec::new_in(alloc), regs: Vec::new_in(alloc), late: Vec::new_in(alloc) }
+        Self { envs: ScratchVec::new_in(alloc), regs: ScratchVec::new_in(alloc), late: ScratchVec::new_in(alloc) }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -453,25 +494,44 @@ impl<A: Allocator + Copy> EnvPools<A> {
 pub const MOST_ENVS: usize = 65536;
 
 #[inline]
-fn range_of(start: u32, len: u32) -> core::ops::Range<usize> {
-    let lo = start as usize;
-    lo..lo + (len as usize)
+fn range_of(start: u32, len: u32) -> Option<core::ops::Range<usize>> {
+    Some(usize::try_from(start).ok()?..usize::try_from(start.checked_add(len)?).ok()?)
 }
 
-/// Dense binders store variable i at i. Sparse columns and cloned environments
-/// can put it elsewhere, and a different binder may use the same variable number.
+// A single scalar in malformed IR must not allocate billions of slots before
+// the relation walk gets to charge any steps. Bound each live pool by its fuel.
+fn pool_end(start: u32, len: u32) -> Option<usize> {
+    let end = start.checked_add(len)?;
+    if end > MOST_WALK_STEPS {
+        return None;
+    }
+    usize::try_from(end).ok()
+}
+
+/// Each environment's slice is sorted by (binder, variable). Dense binders also
+/// store variable i at i, so the common case needs just one probe.
 fn late_origin(late: &[(u32, u32, Origin)], binder: u32, var: u32) -> Option<Origin> {
-    let origin = |&(b, v, o): &(u32, u32, Origin)| (b == binder && v == var).then_some(o);
-    late.get(var as usize).and_then(origin).or_else(|| late.iter().find_map(origin))
+    if let Some(&(b, v, o)) = late.get(usize::try_from(var).ok()?) {
+        if (b, v) == (binder, var) {
+            return Some(o);
+        }
+    }
+    match late.binary_search_by_key(&(binder, var), |&(b, v, _)| (b, v)) {
+        Ok(i) => late.get(i).map(|entry| entry.2),
+        Err(_) => None,
+    }
 }
 
 impl<'c, A: Allocator + Copy> Envs<'c, A> {
     pub fn new_in(alloc: A) -> Envs<'c, A> {
         Envs {
-            envs: Vec::new_in(alloc),
-            regs: Vec::new_in(alloc),
-            late: Vec::new_in(alloc),
+            envs: ScratchVec::new_in(alloc),
+            regs: ScratchVec::new_in(alloc),
+            late: ScratchVec::new_in(alloc),
             types: SmallBuf::new_in(alloc),
+            changes: SmallBuf::new_in(alloc),
+            free_change: END_CHANGE,
+            epoch: 0,
             owner: None,
             alloc,
         }
@@ -479,7 +539,17 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
 
     pub(crate) fn from_pools(mut pools: EnvPools<A>, alloc: A) -> Envs<'c, A> {
         pools.clear();
-        Envs { envs: pools.envs, regs: pools.regs, late: pools.late, types: SmallBuf::new_in(alloc), owner: None, alloc }
+        Envs {
+            envs: pools.envs,
+            regs: pools.regs,
+            late: pools.late,
+            types: SmallBuf::new_in(alloc),
+            changes: SmallBuf::new_in(alloc),
+            free_change: END_CHANGE,
+            epoch: 0,
+            owner: None,
+            alloc,
+        }
     }
 
     pub(crate) fn into_pools(self) -> EnvPools<A> {
@@ -492,6 +562,9 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         self.regs.clear();
         self.late.clear();
         self.types.clear();
+        self.changes.clear();
+        self.free_change = END_CHANGE;
+        self.epoch = 0;
         self.owner = None;
     }
 
@@ -505,32 +578,59 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
 
     pub(crate) fn env_regs(&self, env: EnvId) -> Option<&[Option<Reg>]> {
         let meta = self.envs.get(env.index())?;
-        self.regs.get(range_of(meta.regs_start, meta.regs_len))
+        // Only impl roots have contiguous cache keys. Never compare forks
+        // using their underlying root's (possibly newer) substitution.
+        if meta.delta.map_or(false, |d| d.parent.is_some()) {
+            return None;
+        }
+        self.regs.get(range_of(meta.regs_start, meta.regs_len)?)
     }
 
     pub(crate) fn env_types(&self, env: EnvId) -> Option<&[Option<Side<'c>>]> {
         let meta = self.envs.get(env.index())?;
-        self.types.get(range_of(meta.types_start, meta.types_len))
+        if meta.delta.map_or(false, |d| d.parent.is_some()) {
+            return None;
+        }
+        self.types.get(range_of(meta.types_start, meta.types_len)?)
     }
 
     pub(crate) fn all_types_bound(&self, env: EnvId) -> bool {
-        self.env_types(env).is_some_and(|ts| ts.iter().all(Option::is_some))
+        self.envs.get(env.index()).map_or(false, |meta| meta.open_types == 0)
     }
 
     pub(crate) fn all_impl_bound(&self, env: EnvId, lifetimes: u32) -> bool {
-        let Ok(n) = usize::try_from(lifetimes) else { return false };
-        let Some(rs) = self.env_regs(env) else { return false };
-        let Some(ts) = self.env_types(env) else { return false };
-        rs.get(..n).is_some_and(|prefix| prefix.iter().all(Option::is_some)) && ts.iter().all(Option::is_some)
+        let Some(meta) = self.envs.get(env.index()) else { return false };
+        if meta.open_types != 0 || lifetimes > meta.regs_len {
+            return false;
+        }
+        if meta.open_regs == 0 {
+            return true;
+        }
+        // GAT lifetimes may still be unbound beyond the requested impl prefix.
+        lifetimes < meta.regs_len && (0..lifetimes).all(|i| matches!(self.region_binding(meta, i), Ok(Some(_))))
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
         if let Some(first_dropped) = self.envs.get(len) {
-            self.regs.truncate(first_dropped.regs_start as usize);
-            self.late.truncate(first_dropped.late_start as usize);
-            self.types.truncate(first_dropped.types_start as usize);
+            self.regs.truncate(crate::index32(first_dropped.regs_mark));
+            self.late.truncate(crate::index32(first_dropped.late_start));
+            self.types.truncate(crate::index32(first_dropped.types_mark));
+            // A committed parent write may follow a discarded child write
+            // in the pool. Reclaim by ownership, never by allocation time.
+            for env in self.envs.iter().skip(len) {
+                if let Some(delta) = env.delta {
+                    let mut at = delta.last;
+                    while at != END_CHANGE {
+                        let change = &mut self.changes.as_mut_slice()[at];
+                        let previous = change.previous;
+                        change.previous = self.free_change;
+                        self.free_change = at;
+                        at = previous;
+                    }
+                }
+            }
         }
-        if self.owner.is_some_and(|id| (id.0 as usize) >= len) {
+        if self.owner.map_or(false, |id| id.index() >= len) {
             self.owner = None;
         }
         self.envs.truncate(len);
@@ -553,12 +653,18 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         let regs_start = u32::try_from(self.regs.len()).ok()?;
         let late_start = u32::try_from(self.late.len()).ok()?;
         let types_start = u32::try_from(self.types.len()).ok()?;
-        let regs_end = regs_start.checked_add(total)?;
-        let types_end = types_start.checked_add(types)?;
-        self.regs.resize(regs_end as usize, None);
-        self.types.resize(types_end as usize, None);
+        let regs_end = pool_end(regs_start, total)?;
+        let types_end = pool_end(types_start, types)?;
+        self.regs.resize(regs_end, None);
+        self.types.resize(types_end, None);
         self.envs.push(EnvMeta {
             mode: Mode::Item { bindable: true, gat_base: impl_lifetimes },
+            delta: None,
+            inherited_late: None,
+            open_regs: total,
+            open_types: types,
+            regs_mark: regs_start,
+            types_mark: types_start,
             regs_start,
             regs_len: total,
             late_start,
@@ -584,6 +690,12 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         let types_start = u32::try_from(self.types.len()).ok()?;
         self.envs.push(EnvMeta {
             mode: Mode::Owner { binder: None },
+            delta: None,
+            inherited_late: None,
+            open_regs: 0,
+            open_types: 0,
+            regs_mark: regs_start,
+            types_mark: types_start,
             regs_start,
             regs_len: 0,
             late_start,
@@ -595,9 +707,9 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         Some(id)
     }
 
-    /// Clones `base` with its clause-level `for<..>` binder (`binder: 0`, variables `0..binders`)
-    /// Skolemized to fresh origins produced by `make`. Inner binders (`binder >= 1`, e.g. `fn(..)`
-    /// or `dyn`) remain `Reg::Bound`.
+    /// Forks a snapshot of `base` and instantiates the clause's `for<..>` binder
+    /// (`binder: 0`, variables `0..binders`) with fresh origins produced by `make`.
+    /// Higher binders retain the original environment's interpretation.
     pub(crate) fn skolemize_clause(&mut self, base: EnvId, binders: u32, mut make: impl FnMut() -> Origin) -> Option<EnvId> {
         if binders == 0 {
             return Some(base);
@@ -611,176 +723,237 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
             Mode::Owner { binder } => Mode::Owner { binder: binder.or(Some(0)) },
         };
         let id = EnvId(u32::try_from(self.envs.len()).ok()?);
-        let regs_start = u32::try_from(self.regs.len()).ok()?;
+        let regs_mark = u32::try_from(self.regs.len()).ok()?;
         let late_start = u32::try_from(self.late.len()).ok()?;
-        let types_start = u32::try_from(self.types.len()).ok()?;
-        let _ = regs_start.checked_add(src.regs_len)?;
-        let _ = types_start.checked_add(src.types_len)?;
-        let _ = late_start.checked_add(src.late_len)?.checked_add(binders)?;
-
-        let src_regs = range_of(src.regs_start, src.regs_len);
-        self.regs.reserve(src.regs_len as usize);
-        for i in src_regs {
-            let v = self.regs[i];
-            self.regs.push(v);
-        }
-
-        let src_types = range_of(src.types_start, src.types_len);
-        self.types.reserve(src.types_len as usize);
-        for i in src_types {
-            let v = self.types.as_slice()[i];
-            self.types.push(v);
-        }
-
-        let src_late = range_of(src.late_start, src.late_len);
-        self.late.reserve((src.late_len as usize) + (binders as usize));
-        for i in src_late {
-            let entry = self.late[i];
-            if entry.0 != 0 {
-                self.late.push(entry);
-            }
-        }
+        let types_mark = u32::try_from(self.types.len()).ok()?;
+        let additional = pool_end(late_start, binders)?.checked_sub(self.late.len())?;
+        let delta = if src.open_regs != 0 || src.open_types != 0 || src.delta.is_some() {
+            self.epoch = self.epoch.checked_add(1)?;
+            self.envs.get_mut(base.index())?.delta.get_or_insert(Delta::EMPTY);
+            Some(Delta { parent: Some((base, self.epoch)), ..Delta::EMPTY })
+        } else {
+            None
+        };
+        // Binder zero is local. Any other binder is read directly from the
+        // original environment, even when this is a fork of another fork.
+        self.late.reserve(additional);
         for var in 0..binders {
             self.late.push((0, var, make()));
         }
-        let late_len = u32::try_from(self.late.len() - (late_start as usize)).ok()?;
         self.envs.push(EnvMeta {
             mode,
-            regs_start,
-            regs_len: src.regs_len,
+            delta,
+            regs_mark,
+            types_mark,
             late_start,
-            late_len,
-            types_start,
-            types_len: src.types_len,
+            late_len: binders,
+            inherited_late: Some(src.inherited_late.unwrap_or(base)),
+            ..src
         });
         Some(id)
     }
 
-    /// Copies any type or region bindings newly made in a cloned environment `from` (e.g. a
-    /// higher-ranked `skolemize_clause` clone) back into `None` slots of its source environment
-    /// `to`, so an impl parameter constrained by a higher-ranked projection where-clause (such as
-    /// `impl<P, R> World for Program<'_, P> where P: Fn(&Cx, Io) -> R`) stays bound for the
-    /// remaining clauses and associated-type values of the impl.
+    /// Commit a successful clause's writes into still-empty slots in its parent.
+    /// This keeps impl parameters constrained by a higher-ranked projection
+    /// bound for the remaining clauses and associated-type values.
     pub(crate) fn propagate_bindings(&mut self, from: EnvId, to: EnvId) {
-        if from == to {
+        let Some(delta) = self.envs.get(from.index()).and_then(|src| src.delta) else { return };
+        let Some((parent, _)) = delta.parent else { return };
+        if parent != to {
             return;
         }
-        let (Ok(src), Ok(dst)) = (self.meta(from), self.meta(to)) else {
-            return;
-        };
-        let n_types = src.types_len.min(dst.types_len) as usize;
-        for i in 0..n_types {
-            let s_idx = (src.types_start as usize) + i;
-            let d_idx = (dst.types_start as usize) + i;
-            if let Some(Some(bound)) = self.types.get(s_idx).copied()
-                && let Some(slot @ None) = self.types.get_mut(d_idx)
-            {
-                *slot = Some(bound);
+        let mut at = delta.last;
+        while at != END_CHANGE {
+            let change = self.changes.as_slice()[at];
+            // This slot was empty in the parent at fork time. Only a new
+            // local write to the parent can have filled it since then.
+            if self.local_change(&self.envs[to.index()], change.binding.key()).is_none() {
+                self.record(to, change.binding);
+            }
+            at = change.previous;
+        }
+    }
+
+    fn local_change(&self, env: &EnvMeta, key: u64) -> Option<Change<'c>> {
+        let mut at = env.delta?.root;
+        let mut bits = key;
+        while at != END_CHANGE {
+            let change = &self.changes.as_slice()[at];
+            if change.binding.key() == key {
+                return Some(*change);
+            }
+            at = change.child[usize::from(bits & 1 != 0)];
+            bits >>= 1;
+        }
+        None
+    }
+
+    // Every slot is written at most once per environment. A write newer
+    // than the snapshot therefore proves the slot was empty at fork time,
+    // even when the dense root now holds a value.
+    fn lookup(&self, env: &EnvMeta, key: u64, dense: Option<Binding<'c>>) -> Option<Binding<'c>> {
+        let Some((mut parent, mut cutoff)) = env.delta.and_then(|d| d.parent) else { return dense };
+        if let Some(change) = self.local_change(env, key) {
+            return Some(change.binding);
+        }
+        loop {
+            let ancestor = &self.envs[parent.index()];
+            if let Some(change) = self.local_change(ancestor, key) {
+                return (change.epoch < cutoff).then_some(change.binding);
+            }
+            let Some(snapshot) = ancestor.delta.and_then(|d| d.parent) else { return dense };
+            (parent, cutoff) = snapshot;
+        }
+    }
+
+    fn region_binding(&self, env: &EnvMeta, i: u32) -> Result<Option<Reg>, Bad> {
+        let slot = pool_end(env.regs_start, i).ok_or(Bad::StepBound)?;
+        let dense = self.regs.get(slot).copied().ok_or(Bad::LifetimePast { index: i })?.map(|r| Binding::Region(i, r));
+        match self.lookup(env, u64::from(i) << 1, dense) {
+            Some(Binding::Region(_, r)) => Ok(Some(r)),
+            Some(Binding::Type(..)) => Err(Bad::NotOfKind),
+            None => Ok(None),
+        }
+    }
+
+    fn type_binding(&self, env: &EnvMeta, i: u32) -> Result<Option<Side<'c>>, Bad> {
+        let slot = pool_end(env.types_start, i).ok_or(Bad::StepBound)?;
+        let dense = self.types.get(slot).copied().ok_or(Bad::TypeArg { index: i })?.map(|t| Binding::Type(i, t));
+        match self.lookup(env, (u64::from(i) << 1) | 1, dense) {
+            Some(Binding::Type(_, t)) => Ok(Some(t)),
+            Some(Binding::Region(..)) => Err(Bad::NotOfKind),
+            None => Ok(None),
+        }
+    }
+
+    /// Record a proved-empty slot. Root writes also update the contiguous
+    /// impl cache key. Child writes stay private until propagation.
+    fn record(&mut self, e: EnvId, binding: Binding<'c>) {
+        let env = &mut self.envs[e.index()];
+        let dense = env.delta.and_then(|d| d.parent).is_none();
+        match binding {
+            Binding::Region(i, r) => {
+                env.open_regs -= 1;
+                if dense {
+                    self.regs[crate::index32(env.regs_start) + crate::index32(i)] = Some(r);
+                }
+            }
+            Binding::Type(i, t) => {
+                env.open_types -= 1;
+                if dense {
+                    self.types.as_mut_slice()[crate::index32(env.types_start) + crate::index32(i)] = Some(t);
+                }
             }
         }
-        let n_regs = src.regs_len.min(dst.regs_len) as usize;
-        for i in 0..n_regs {
-            let s_idx = (src.regs_start as usize) + i;
-            let d_idx = (dst.regs_start as usize) + i;
-            if let Some(Some(bound)) = self.regs.get(s_idx).copied()
-                && let Some(slot @ None) = self.regs.get_mut(d_idx)
-            {
-                *slot = Some(bound);
+        let Some(delta) = &mut env.delta else { return };
+        let change = Change { binding, epoch: self.epoch, child: [END_CHANGE; 2], previous: delta.last };
+        let index = self.free_change;
+        if index == END_CHANGE {
+            delta.last = self.changes.len();
+            self.changes.push(change);
+        } else {
+            delta.last = index;
+            let slot = &mut self.changes.as_mut_slice()[index];
+            self.free_change = slot.previous;
+            *slot = change;
+        }
+        let mut at = delta.root;
+        if at == END_CHANGE {
+            delta.root = delta.last;
+            return;
+        }
+        let mut bits = binding.key();
+        let changes = self.changes.as_mut_slice();
+        loop {
+            let branch = usize::from(bits & 1 != 0);
+            let next = changes[at].child[branch];
+            if next == END_CHANGE {
+                changes[at].child[branch] = delta.last;
+                return;
             }
+            at = next;
+            bits >>= 1;
         }
     }
 
     fn meta(&self, e: EnvId) -> Result<EnvMeta, Bad> {
-        self.envs.get(e.0 as usize).copied().ok_or(Bad::StepBound)
+        self.envs.get(e.index()).copied().ok_or(Bad::StepBound)
     }
 
     /// Region `r` of a column read in `env`.
     pub(crate) fn reg(&self, e: EnvId, r: Region) -> Result<RegAt, Bad> {
         let env = self.meta(e)?;
-        let regs = self.regs.get(range_of(env.regs_start, env.regs_len)).ok_or(Bad::StepBound)?;
-        let late = self.late.get(range_of(env.late_start, env.late_len)).ok_or(Bad::StepBound)?;
-        Ok(match (env.mode, r) {
-            (_, Region::Static) => RegAt::Known(Reg::Static),
-            (Mode::Item { .. }, Region::Param(i)) => match regs.get(i as usize) {
-                Some(Some(reg)) => RegAt::Known(*reg),
-                Some(None) => RegAt::Unbound { env: e, param: i },
-                None => return Err(Bad::LifetimePast { index: i }),
-            },
-            (Mode::Item { gat_base, .. }, Region::Late { binder: u32::MAX, var }) => {
-                let Some(idx) = gat_base.checked_add(var) else {
-                    return Err(Bad::LifetimePast { index: u32::MAX });
-                };
-                match regs.get(idx as usize) {
-                    Some(Some(reg)) => RegAt::Known(*reg),
-                    Some(None) => RegAt::Unbound { env: e, param: idx },
-                    None => return Err(Bad::LifetimePast { index: idx }),
-                }
+        let read = |i: u32| {
+            if i >= env.regs_len {
+                return Err(Bad::LifetimePast { index: i });
             }
-            (Mode::Item { .. }, Region::Late { binder, var }) => {
-                if let Some(o) = late_origin(late, binder, var) {
-                    RegAt::Known(Reg::Origin(o))
-                } else {
-                    RegAt::Known(Reg::Bound { binder, var })
-                }
+            Ok(match self.region_binding(&env, i)? {
+                Some(reg) => RegAt::Known(reg),
+                None => RegAt::Unbound { env: e, param: i },
+            })
+        };
+        Ok(match (env.mode, r) {
+            (Mode::Item { .. } | Mode::Owner { .. }, Region::Static) => RegAt::Known(Reg::Static),
+            (Mode::Item { .. }, Region::Param(i)) => read(i)?,
+            (Mode::Item { gat_base, .. }, Region::Late { binder: u32::MAX, var }) => {
+                read(gat_base.checked_add(var).ok_or(Bad::LifetimePast { index: u32::MAX })?)?
             }
             (Mode::Owner { .. }, Region::Param(i)) => RegAt::Known(Reg::Owner(Region::Param(i))),
-            (Mode::Owner { binder: Some(b) }, Region::Late { binder, var }) if binder == b => {
+            (Mode::Item { .. } | Mode::Owner { .. }, Region::Late { binder, var }) => {
+                let source = match env.inherited_late {
+                    Some(parent) if binder != 0 => self.meta(parent)?,
+                    Some(_) | None => env,
+                };
+                let range = range_of(source.late_start, source.late_len).ok_or(Bad::StepBound)?;
+                let late = self.late.get(range).ok_or(Bad::StepBound)?;
                 match late_origin(late, binder, var) {
                     Some(o) => RegAt::Known(Reg::Origin(o)),
-                    None => return Err(Bad::LateUnmade { binder, var }),
+                    None if matches!(env.mode, Mode::Owner { binder: Some(b) } if b == binder)
+                        || (binder == 0 && matches!(late.first(), Some((0, _, _)))) =>
+                    {
+                        return Err(Bad::LateUnmade { binder, var });
+                    }
+                    None => RegAt::Known(Reg::Bound { binder, var }),
                 }
             }
-            (Mode::Owner { .. }, Region::Late { binder, var }) => RegAt::Known(Reg::Bound { binder, var }),
         })
     }
 
     /// Type parameter `t` read in `env`.
     pub(crate) fn type_of(&self, e: EnvId, t: u32) -> Result<TypeAt<'c>, Bad> {
         let env = self.meta(e)?;
-        let types = self.types.get(range_of(env.types_start, env.types_len)).ok_or(Bad::StepBound)?;
-        Ok(match env.mode {
-            Mode::Owner { .. } if env.types_len == 0 => TypeAt::Rigid,
-            Mode::Owner { .. } => match usize::try_from(t).ok().and_then(|i| types.get(i)) {
-                Some(Some(side)) => TypeAt::Bound(*side),
-                _ => return Err(Bad::TypeArg { index: t }),
-            },
-            Mode::Item { bindable, .. } => match types.get(t as usize) {
-                Some(Some(side)) => TypeAt::Bound(*side),
-                Some(None) if bindable => TypeAt::Unbound { env: e, param: t },
-                _ => return Err(Bad::TypeArg { index: t }),
-            },
-        })
+        if env.types_len == 0 && matches!(env.mode, Mode::Owner { .. }) {
+            return Ok(TypeAt::Rigid);
+        }
+        if t >= env.types_len {
+            return Err(Bad::TypeArg { index: t });
+        }
+        match self.type_binding(&env, t)? {
+            Some(side) => Ok(TypeAt::Bound(side)),
+            None if matches!(env.mode, Mode::Item { bindable: true, .. }) => Ok(TypeAt::Unbound { env: e, param: t }),
+            None => Err(Bad::TypeArg { index: t }),
+        }
     }
 
     pub(crate) fn bind_reg(&mut self, e: EnvId, param: u32, to: Reg) -> Result<(), Bad> {
-        let env = self.meta(e)?;
+        let env = self.envs.get(e.index()).ok_or(Bad::StepBound)?;
         if param >= env.regs_len {
             return Err(Bad::LifetimePast { index: param });
         }
-        let idx = (env.regs_start as usize) + (param as usize);
-        match self.regs.get_mut(idx) {
-            Some(slot @ None) => {
-                *slot = Some(to);
-                Ok(())
-            }
-            Some(Some(_)) => Err(Bad::Unconstrained { index: param }),
-            None => Err(Bad::LifetimePast { index: param }),
+        if self.region_binding(env, param)?.is_some() {
+            return Err(Bad::Unconstrained { index: param });
         }
+        self.record(e, Binding::Region(param, to));
+        Ok(())
     }
 
     pub(crate) fn bind_type(&mut self, e: EnvId, param: u32, to: Side<'c>) -> Result<(), Bad> {
-        let env = self.meta(e)?;
-        if param >= env.types_len {
+        let env = self.envs.get(e.index()).ok_or(Bad::StepBound)?;
+        if param >= env.types_len || self.type_binding(env, param)?.is_some() {
             return Err(Bad::TypeArg { index: param });
         }
-        let idx = (env.types_start as usize) + (param as usize);
-        match self.types.get_mut(idx) {
-            Some(slot @ None) => {
-                *slot = Some(to);
-                Ok(())
-            }
-            _ => Err(Bad::TypeArg { index: param }),
-        }
+        self.record(e, Binding::Type(param, to));
+        Ok(())
     }
 }
 
@@ -788,9 +961,9 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
 /// clauses, over its environments.
 pub struct Inst<'c, A: Allocator> {
     pub item: ItemKey,
-    pub inputs: Vec<Side<'c>, A>,
+    pub inputs: ScratchVec<Side<'c>, A>,
     pub output: Side<'c>,
-    pub clauses: Vec<Clause<'c>, A>,
+    pub clauses: ScratchVec<Clause<'c>, A>,
     pub envs: Envs<'c, A>,
 }
 
@@ -803,14 +976,14 @@ enum Lifetimes<'c> {
     Early(u32),
 }
 
-/// Push/clear/reserve sink shared by `Vec` (`instantiate_into`) and `SmallBuf` (`call_in`).
+/// Shared sink for lowering scratch and inline call buffers.
 pub(crate) trait PushBuf<T> {
     fn clear_buf(&mut self);
     fn reserve_buf(&mut self, additional: usize);
     fn push_buf(&mut self, value: T);
 }
 
-impl<T, A: Allocator> PushBuf<T> for Vec<T, A> {
+impl<T, A: Allocator> PushBuf<T> for ScratchVec<T, A> {
     #[inline]
     fn clear_buf(&mut self) {
         self.clear();
@@ -847,8 +1020,8 @@ pub fn instantiate_into<'c, A: Allocator + Copy>(
     generics: GenericArgs<'_>,
     fresh: &mut impl FnMut(Late) -> Origin,
     envs: &mut Envs<'c, A>,
-    inputs_out: &mut Vec<Side<'c>, A>,
-    clauses_out: &mut Vec<Clause<'c>, A>,
+    inputs_out: &mut ScratchVec<Side<'c>, A>,
+    clauses_out: &mut ScratchVec<Clause<'c>, A>,
 ) -> Result<Side<'c>, Refused> {
     instantiate_into_buf(callee, generics, fresh, envs, inputs_out, clauses_out)
 }
@@ -873,17 +1046,24 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
         Callee::Closure { inputs, output, .. } | Callee::Value { inputs, output, .. } => (inputs, output, &[], None),
     };
     let malformed = |node: PTy, what: Bad| Refused::Malformed { item, node, what };
+    let step_bound = || malformed(output.ty, Bad::StepBound);
+    let types_len = u32::try_from(generics.types.len()).map_err(|_| step_bound())?;
+    pool_end(0, types_len).ok_or_else(step_bound)?;
+    // This is the first environment after clear. No pool has a prefix.
+    let (regs_start, late_start, types_start) = (0, 0, 0);
     let e0 = match lifetimes {
         Some(l) => {
             let count = match l {
                 Lifetimes::Params(p) => p.count(),
-                Lifetimes::Early(n) => n,
+                Lifetimes::Early(n) => {
+                    let got = generics.lifetimes.count().get();
+                    if n != got {
+                        return Err(malformed(output.ty, Bad::LifetimeArgs { want: n, got }));
+                    }
+                    n
+                }
             };
-            let regs_start = u32::try_from(envs.regs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let late_start = u32::try_from(envs.late.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let types_start = u32::try_from(envs.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let types_len = u32::try_from(generics.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            envs.regs.reserve(count as usize);
+            envs.regs.reserve(pool_end(0, count).ok_or_else(step_bound)?);
             let mut early = 0u32;
             for i in 0..count {
                 let late = match l {
@@ -893,9 +1073,10 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
                 if late {
                     envs.regs.push(Some(Reg::Origin(fresh(Late::Param(i)))));
                 } else {
-                    let slot = generics.lifetimes.nth(early).ok_or(malformed(output.ty, Bad::LifetimeArgs { want: early + 1, got: generics.lifetimes.count().get() }))?;
+                    let next = early.checked_add(1).ok_or_else(step_bound)?;
+                    let slot = generics.lifetimes.nth(early).ok_or(malformed(output.ty, Bad::LifetimeArgs { want: next, got: generics.lifetimes.count().get() }))?;
                     envs.regs.push(Some(Reg::Slot(slot)));
-                    early += 1;
+                    early = next;
                 }
             }
             if early != generics.lifetimes.count().get() {
@@ -908,6 +1089,12 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             let id = EnvId(u32::try_from(envs.envs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?);
             envs.envs.push(EnvMeta {
                 mode: Mode::Item { bindable: false, gat_base: count },
+                delta: None,
+                inherited_late: None,
+                open_regs: 0,
+                open_types: 0,
+                regs_mark: regs_start,
+                types_mark: types_start,
                 regs_start,
                 regs_len: count,
                 late_start,
@@ -920,39 +1107,53 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
         None => {
             let binder = match callee {
                 Callee::Closure { binder, .. } | Callee::Value { binder, .. } => binder,
-                _ => return Err(malformed(output.ty, Bad::NotOfKind)),
+                Callee::Fn(_) | Callee::Method { .. } | Callee::Operator { .. } | Callee::Ctor { .. } => {
+                    return Err(malformed(output.ty, Bad::NotOfKind));
+                }
             };
-            let regs_start = u32::try_from(envs.regs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let late_start = u32::try_from(envs.late.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let types_start = u32::try_from(envs.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let types_len = u32::try_from(generics.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
             envs.types.reserve(generics.types.len());
             for a in generics.types {
                 envs.types.push(Some(Side::caller(*a)));
             }
             // The binder's variables, fresh once each, in column order (inputs, then output).
-            // While first occurrences are 0, 1, ... the length alone decides membership.
-            let mut dense = true;
+            // Freeze the dense prefix on the first gap. Allocate fresh origins on first
+            // encounter, but append the sparse suffix in key order for binary search.
+            let mut sparse = blaze_own::BTreeMap::new_in(envs.alloc);
             for t in inputs.iter().chain(core::iter::once(&output)) {
                 for r in t.col {
-                    if let Region::Late { binder: b, var } = *r && b == binder {
-                        let late = &envs.late[late_start as usize..];
-                        if dense {
-                            if (var as usize) < late.len() {
-                                continue;
-                            }
-                            dense = var as usize == late.len();
-                        } else if late_origin(late, b, var).is_some() {
+                    if let Region::Late { binder: b, var } = *r {
+                        let dense = u32::try_from(envs.late.len()).map_err(|_| step_bound())?;
+                        if b != binder || var < dense {
                             continue;
                         }
-                        envs.late.push((b, var, fresh(Late::Bound { binder: b, var })));
+                        let suffix = u32::try_from(sparse.len()).map_err(|_| step_bound())?;
+                        if dense.saturating_add(suffix) >= MOST_WALK_STEPS {
+                            if sparse.contains_key(&var) {
+                                continue;
+                            }
+                            return Err(step_bound());
+                        }
+                        if sparse.is_empty() && var == dense {
+                            envs.late.push((binder, var, fresh(Late::Bound { binder, var })));
+                        } else {
+                            sparse.entry(var).or_insert_with(|| fresh(Late::Bound { binder, var }));
+                        }
                     }
                 }
             }
-            let late_len = u32::try_from(envs.late.len() - (late_start as usize)).map_err(|_| malformed(output.ty, Bad::StepBound))?;
+            for (var, origin) in sparse {
+                envs.late.push((binder, var, origin));
+            }
+            let late_len = u32::try_from(envs.late.len()).map_err(|_| step_bound())?;
             let id = EnvId(u32::try_from(envs.envs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?);
             envs.envs.push(EnvMeta {
                 mode: Mode::Owner { binder: Some(binder) },
+                delta: None,
+                inherited_late: None,
+                open_regs: 0,
+                open_types: 0,
+                regs_mark: regs_start,
+                types_mark: types_start,
                 regs_start,
                 regs_len: 0,
                 late_start,
@@ -1003,8 +1204,8 @@ pub fn instantiate<'c, A: Allocator + Copy>(
 ) -> Result<Inst<'c, A>, Refused> {
     let item = callee.item();
     let mut envs: Envs<'c, A> = Envs::new_in(alloc);
-    let mut inputs: Vec<Side<'c>, A> = Vec::new_in(alloc);
-    let mut clauses: Vec<Clause<'c>, A> = Vec::new_in(alloc);
+    let mut inputs = ScratchVec::new_in(alloc);
+    let mut clauses = ScratchVec::new_in(alloc);
     let output = instantiate_into(callee, generics, fresh, &mut envs, &mut inputs, &mut clauses)?;
     Ok(Inst { item, inputs, output, clauses, envs })
 }
@@ -1014,7 +1215,7 @@ pub fn split_fn_col_into<'c, A: Allocator>(
     types: &dyn RegionTypes,
     item: ItemKey,
     col: ColView<'c>,
-    inputs_out: &mut Vec<Typed<'c>, A>,
+    inputs_out: &mut ScratchVec<Typed<'c>, A>,
 ) -> Result<Typed<'c>, Refused> {
     inputs_out.clear();
     let root = col.ty();
@@ -1030,11 +1231,13 @@ pub fn split_fn_col_into<'c, A: Allocator>(
         let slots = col.child(k).ok_or(Refused::Malformed { item, node: root, what: Bad::NotOfKind })?;
         Ok(Typed { ty, col: slots })
     };
-    inputs_out.reserve((n - 1) as usize);
-    for k in 0..n - 1 {
+    let output = n - 1;
+    let capacity = pool_end(0, output).ok_or(Refused::Malformed { item, node: root, what: Bad::StepBound })?;
+    inputs_out.reserve(capacity);
+    for k in 0..output {
         inputs_out.push(typed(k)?);
     }
-    typed(n - 1)
+    typed(output)
 }
 
 /// A fn's signature column (laid over `fn(inputs..) -> output`, D148) split into its inputs and
@@ -1044,8 +1247,8 @@ pub fn split_fn_col<'c, A: Allocator>(
     item: ItemKey,
     col: ColView<'c>,
     alloc: A,
-) -> Result<(Vec<Typed<'c>, A>, Typed<'c>), Refused> {
-    let mut inputs: Vec<Typed<'c>, A> = Vec::new_in(alloc);
+) -> Result<(ScratchVec<Typed<'c>, A>, Typed<'c>), Refused> {
+    let mut inputs = ScratchVec::new_in(alloc);
     let output = split_fn_col_into(types, item, col, &mut inputs)?;
     Ok((inputs, output))
 }
@@ -1174,8 +1377,16 @@ pub use blaze_typeck::borrow_air::SelfShape;
 pub trait AskArgs {
     /// How many arguments; `None` where the asked node's children were not read.
     fn count(&self) -> Option<u32>;
+    /// Start a fresh structural comparison budget for one row or prefix.
+    /// All its arguments share the bound. Ask-wide faults stay recorded.
+    fn begin_row(&self) {}
     /// The `k`-th argument against `ty`, a type of the CALLER's table (a row's argument).
     fn compare(&self, k: u32, ty: PTy) -> Keyed;
+    /// Hash of the first `n` erased arguments, and whether a different
+    /// structure could still compare Unknown. Only filters candidates.
+    fn prefix_key(&self, _n: u32) -> Option<(u64, bool)> {
+        None
+    }
     /// If argument 0 (`Self`) resolves to an `Adt`, `Ref`, or `Tuple`, its outer shape.
     fn self_shape(&self) -> Option<SelfShape> {
         None

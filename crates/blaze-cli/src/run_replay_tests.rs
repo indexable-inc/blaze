@@ -14,7 +14,11 @@ use bstd::mem::TASK_FRAME;
 use bstd::test::BUDGET;
 
 use super::tests::{ECHO, HUB, LEAF, S, SHOUT, T, ToyFolder, ToyFront, builder, need, static_of, statics_before_publish, symbol_of};
-use super::*;
+use super::{
+    Alloc, Built, CapScratch, CodeKey, CodeSymbol, Datum, Down, Lazy, ListHeld, Needed, Needs,
+    ParentError, RecordId, Resolve, Resolved, Row, Sent, Slot, StartHead, Symbol, TodayGroup,
+    ahead_of, split, start_list,
+};
 use crate::start_list::Line;
 
 /// The statics of the fake run.

@@ -6,9 +6,10 @@
 //!
 //! The API is typed per operation, never a `syscall(n, a, b, c)` passthrough: a function takes
 //! an [`Fd`], a [`Path`] (a NUL-terminated view, never allocated here), flags as typed sets and
-//! a [`Timespec`], and returns `Result<T, Errno>`. No function here allocates or panics; each
-//! is marked `#[blaze::noalloc]` and `#[blaze::nopanic]`, and its doc comment says which effect
-//! or wait uses it.
+//! a [`Timespec`], and returns `Result<T, Errno>`. System calls are marked
+//! `#[blaze::noalloc]` and `#[blaze::nopanic]`. Each documents its effect or wait. On macOS,
+//! `fork_atomic_swap` guarantees both properties only for the child code after `fork` returns
+//! because libSystem runs application-defined `pthread_atfork` handlers during `fork`.
 //!
 //! | target | how | built in slice 1 |
 //! |---|---|---|
@@ -51,10 +52,6 @@
     unsafe,
     reason = "the one home of system calls: raw `asm!` system calls on Linux and libSystem's declared symbols on macOS, each `unsafe` block stating the kernel contract it relies on"
 )]
-#![allow(
-    unsafe_code,
-    reason = "the one home of system calls: each `unsafe` block states the kernel contract it relies on"
-)]
 #![deny(blaze::std_use)]
 
 // Tests compare against std and libc (files, threads, processes, clocks) and print what they
@@ -62,6 +59,25 @@
 #[cfg(test)]
 #[macro_use]
 extern crate std;
+
+#[cfg(test)]
+mod test_support {
+    #[track_caller]
+    pub(crate) fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("expected Ok, got Err({error:?})"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn some<T>(option: Option<T>) -> T {
+        match option {
+            Some(value) => value,
+            None => panic!("expected Some, got None"),
+        }
+    }
+}
 
 /// Implementation source bytes of OS process-launch and confinement syscalls, hashed into
 /// content-addressed runner keys (AGENTS.md rule 69).
@@ -97,12 +113,22 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("hv_pure.rs"),
     include_bytes!("hv_guest_ram.rs"),
     include_bytes!("hv_macos.rs"),
+    include_bytes!("power.rs"),
     include_bytes!("hv_linux_kvm.rs"),
     include_bytes!("hv_windows_whpx.rs"),
 ];
 
+// Validate literals at compile time on Stage-0. An interior NUL rejects the
+// build and cannot introduce a runtime panic or a truncated OS argument.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const fn cstr_from_nul(bytes: &[u8]) -> &core::ffi::CStr {
+    match core::ffi::CStr::from_bytes_with_nul(bytes) {
+        Ok(value) => value,
+        Err(_) => panic!("invalid NUL termination in C string literal"),
+    }
+}
+
 mod errno;
-#[macro_use]
 mod flags;
 pub mod bulk_io;
 pub mod cpu;
@@ -129,6 +155,9 @@ pub use proc_telemetry::{
     ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, sample_proc_telemetry,
 };
 pub use types::{Fd, Path, Timespec, WindowSize};
+#[cfg(unix)]
+pub(crate) use types::overflow;
+pub(crate) use types::{u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod linux;
@@ -169,7 +198,7 @@ pub mod seatbelt;
 pub mod sample;
 
 /// The calling thread's return addresses by its frame-pointer chain, the sampler's walk into
-/// the caller's slice: no allocation, no system call.
+/// the caller's slice using allocation-free kernel snapshots.
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod backtrace;
 
@@ -204,7 +233,7 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
     }
     #[cfg(windows)]
     {
-        windows::random(into).map_err(|_| Errno::Io)
+        windows::random(into).map_err(windows::WinError::to_errno)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -236,27 +265,6 @@ impl core::fmt::Display for Unbuilt {
 
 impl core::error::Error for Unbuilt {}
 
-/// The operations of sys.md's table that a target with no layer yet refuses, each as a
-/// function named for it.
-#[cfg(target_os = "macos")]
-macro_rules! unbuilt {
-    ($target:literal: $($operation:ident),* $(,)?) => {
-        /// Every operation this target refuses, by name.
-        pub const UNBUILT: &[&str] = &[$(stringify!($operation)),*];
-
-        $(
-            #[doc = concat!("`", stringify!($operation), "`: specified, not built on ", $target, ".")]
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn $operation() -> $crate::Unbuilt {
-                $crate::Unbuilt { operation: stringify!($operation), target: $target }
-            }
-        )*
-    };
-}
-#[cfg(target_os = "macos")]
-pub(crate) use unbuilt;
-
 /// Sets the calling process's OS-visible name so system monitors (macOS Activity Monitor,
 /// `top`/`htop`/`ps`, crash reports, and profilers) identify the exact binary version.
 ///
@@ -274,7 +282,9 @@ pub fn set_process_name(name: &'static core::ffi::CStr) {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = linux::prctl(linux::Prctl::Name(name));
+        if let Err(_errno) = linux::retry_intr(|| linux::prctl(linux::Prctl::Name(name))) {
+            // Naming is advisory. Callers requiring confirmation use linux::prctl directly.
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -331,7 +341,9 @@ pub mod host {
         (HostOs::Linux, HostArch::X86_64) => "x86_64-unknown-linux-gnu",
         (HostOs::Windows, HostArch::X86_64) => "x86_64-pc-windows-msvc",
         (HostOs::Windows, HostArch::Aarch64) => "aarch64-pc-windows-msvc",
-        _ => "unknown-unknown-unknown",
+        (HostOs::MacOs, HostArch::X86_64)
+        | (HostOs::MacOs | HostOs::Linux | HostOs::Windows, HostArch::Other)
+        | (HostOs::Other, HostArch::Aarch64 | HostArch::X86_64 | HostArch::Other) => "unknown-unknown-unknown",
     };
 
     /// Calling thread's OS-assigned identifier on the host.
@@ -359,10 +371,10 @@ pub mod host {
                 matches!(crate::macos::sysctl_u32(name), Ok(Some(v)) if v != 0)
             };
             (
-                has(c"hw.optional.arm.FEAT_SME"),
-                has(c"hw.optional.arm.FEAT_SME2"),
-                has(c"hw.optional.arm.FEAT_CSSC"),
-                has(c"hw.optional.arm.FEAT_SHA3"),
+                has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_SME\0") }),
+                has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_SME2\0") }),
+                has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_CSSC\0") }),
+                has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_SHA3\0") }),
             )
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]

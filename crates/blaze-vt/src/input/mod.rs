@@ -70,17 +70,16 @@ impl<'o> Out<'o> {
     /// `n` in decimal, as zig's `{d}` prints it.
     pub(crate) fn dec(&mut self, n: u32) -> Result<(), BufferFull> {
         let mut digits = [0u8; 10];
-        let mut at = digits.len();
         let mut n = n;
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
+        for (at, digit) in digits.iter_mut().enumerate().rev() {
+            let [units, ..] = (n % 10).to_le_bytes();
+            *digit = b'0' + units;
             n /= 10;
             if n == 0 {
-                break;
+                return self.bytes(digits.get(at..).ok_or_else(|| self.full())?);
             }
         }
-        self.bytes(&digits[at..])
+        Err(self.full())
     }
 
     /// A signed decimal (SGR-pixels coordinates may be negative).
@@ -97,6 +96,6 @@ impl<'o> Out<'o> {
     }
 
     pub(crate) fn finish(self) -> &'o [u8] {
-        &self.buf[..self.len]
+        self.buf.get(..self.len).unwrap_or_default()
     }
 }

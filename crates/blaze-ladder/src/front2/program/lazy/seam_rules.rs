@@ -19,13 +19,21 @@
 //! An item is found by `Keys::library_in` (never `Keys::library`): over records the keys map
 //! files no item (keys.rs), the names source finds it; over solved names both answer alike.
 
-use super::*;
+use super::super::{
+    Abi, Alloc, Body, Box, ExprId, FnKind, Front2Refusal, Intrinsic, ItemKey, LibKey, MemberKind, Store,
+    checker_of, symbols_of,
+};
+use super::{CapVec, Covariant, Map};
 
 use crate::front2::keys::Keys;
 use crate::front2::program::head_abi::BuildAbi;
 use crate::front2::source::NamesSource;
 use crate::seam::PositionGap;
 use blaze_build::SiteGap;
+
+fn text_span(text: &str, start: u32, end: u32) -> Option<&str> {
+    text.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+}
 
 mod local_position;
 mod position_source;
@@ -63,49 +71,6 @@ pub(in crate::front2::program) fn llvm_row(
         symbol: "",
         intrinsic: Intrinsic::Target(target),
     }))
-}
-
-/// Recognizes an IEEE-754 C `libm` ties-to-even rounding declaration (`roundevenf`/`roundeven`,
-/// `rintf`/`rint`, `nearbyintf`/`nearbyint`) with its exact scalar float signature and lowers
-/// direct calls in place to LIR `Op::Nearest` (`frintn` on ARM64) instead of linking a C symbol
-/// (macOS libSystem lacks C23 `roundevenf`/`roundeven`). The row keeps `FnKind::Foreign` and its
-/// C symbol so indirect uses keep their original ABI/symbol contract.
-pub(in crate::front2::program) fn libm_float_intrinsic(
-    abi: Abi,
-    symbol: &str,
-    head: &crate::front2::heads::FnHead<'_>,
-    tys: blaze_typeck::PTys<'_>,
-) -> Option<Intrinsic> {
-    use blaze_build::intrinsics::target::{
-        Target,
-        float::{FloatCall, FloatFn, Shape},
-    };
-    use blaze_typeck::{FloatTy, PNode};
-
-    if abi != Abi::C
-        || head.parent != 0
-        || head.own != 0
-        || head.c_variadic
-        || head.inputs.len() != 1
-    {
-        return None;
-    }
-    let name = symbol.strip_prefix('_').unwrap_or(symbol);
-    let (func, shape, want) = match name {
-        "roundevenf" => (FloatFn::Roundeven, Shape::F32, FloatTy::F32),
-        "roundeven" => (FloatFn::Roundeven, Shape::F64, FloatTy::F64),
-        "rintf" => (FloatFn::Rint, Shape::F32, FloatTy::F32),
-        "rint" => (FloatFn::Rint, Shape::F64, FloatTy::F64),
-        "nearbyintf" => (FloatFn::Nearbyint, Shape::F32, FloatTy::F32),
-        "nearbyint" => (FloatFn::Nearbyint, Shape::F64, FloatTy::F64),
-        _ => return None,
-    };
-    let input = tys.node(head.inputs[0]).ok()?;
-    let output = tys.node(head.output).ok()?;
-    if input != PNode::Float(want) || output != PNode::Float(want) {
-        return None;
-    }
-    Some(Intrinsic::Target(Target::Float(FloatCall { func, shape })))
 }
 
 /// A panic entry, allocator shim, std-internal declaration, or same-program exported Rust fn
@@ -235,11 +200,12 @@ pub(in crate::front2::program) fn track_caller<'n, S: NamesSource<'n>>(
         if crate::front2::heads::is_trait_container(names, keys, store, *container) {
             return Some(false);
         }
-        if let Some(head) = store.fns.get(&key)
-            && (store.maps.traits.contains_key(&head.lib)
-                || names.kind_of_item(head.lib) == Some(blaze_surface::ItemKind::Trait))
-        {
-            return Some(false);
+        if let Some(head) = store.fns.get(&key) {
+            if store.maps.traits.contains_key(&head.lib)
+                || names.kind_of_item(head.lib) == Some(blaze_surface::ItemKind::Trait)
+            {
+                return Some(false);
+            }
         }
         return None;
     };
@@ -448,7 +414,7 @@ fn caller_site_base<'n, S: PositionSource<'n>>(
     let (krate, file, first) = anchor
         .placement_cached(names, store.tys.alloc(), cache)
         .map_err(|gap| SiteGap::Placement { item: owner, gap })?;
-    let (item, sub) = if !first.is_invocation() && let Some((live, relative)) = local {
+    let (item, sub) = if let Some((live, relative)) = local.filter(|_| !first.is_invocation()) {
         let declaration = base_add.checked_sub(relative).ok_or(SiteGap::BeforeDeclaration {
             item: owner, offset: base_add, first: relative,
         })?;
@@ -611,7 +577,7 @@ fn past_outer_attributes(
 ) -> Option<u32> {
     use blaze_expand::origin_column::{InputShape, input_places};
     use blaze_expand::{Delim, TokenKind};
-    let rest = text.get(from as usize..)?;
+    let rest = text.get(usize::try_from(from).ok()?..)?;
     let tokens = blaze_expand::lex(rest, edition, alloc).ok()?;
     let places = input_places(rest, InputShape::Whole, edition, alloc).ok()?;
     let list = tokens.tokens();
@@ -719,7 +685,7 @@ impl<'n> Anchor<'n> {
             }
             let fn_like = shape == InputShape::Inside;
             let entry =
-                origin.text.get(start as usize..end as usize).ok_or(PositionGap::PastText)?;
+                text_span(origin.text, start, end).ok_or(PositionGap::PastText)?;
             let tokens =
                 blaze_expand::lex(entry, origin.edition, alloc).map_err(|_| PositionGap::NoItem)?;
             let places = input_places(entry, InputShape::Whole, origin.edition, alloc)
@@ -739,7 +705,8 @@ impl<'n> Anchor<'n> {
                     let word = match kind(j) {
                         Some(TokenKind::Ident { .. }) => tokens.text_at(j),
                         Some(TokenKind::Punct { char: ':', .. }) => ":",
-                        _ => break,
+                        Some(TokenKind::Punct { .. } | TokenKind::Literal { .. }
+                            | TokenKind::Open(_) | TokenKind::Close(_)) | None => break,
                     };
                     rest = rest.trim_start().strip_prefix(word)?;
                     j += 1;
@@ -754,7 +721,8 @@ impl<'n> Anchor<'n> {
                     match kind(j) {
                         Some(TokenKind::Ident { .. })
                         | Some(TokenKind::Punct { char: ':', .. }) => j += 1,
-                        _ => break,
+                        Some(TokenKind::Punct { .. } | TokenKind::Literal { .. }
+                            | TokenKind::Open(_) | TokenKind::Close(_)) | None => break,
                     }
                 }
                 (j > i).then_some(j)
@@ -788,7 +756,9 @@ impl<'n> Anchor<'n> {
                 while i < end && !punct(i, ',') {
                     i = match kind(i) {
                         Some(TokenKind::Open(_)) => tokens.close_of(i).ok_or(PositionGap::NoItem)? + 1,
-                        _ => i + 1,
+                        Some(TokenKind::Ident { .. } | TokenKind::Punct { .. }
+                            | TokenKind::Literal { .. } | TokenKind::Close(_)) => i + 1,
+                        None => return Err(PositionGap::NoItem),
                     };
                 }
                 Ok(i)
@@ -812,11 +782,9 @@ impl<'n> Anchor<'n> {
                     }
                     // `#[path]`, `#[path(..)]` or `#[path = ..]` (direct or inside `cfg_attr`):
                     // the attribute macro's own call.
-                    if let Some(after) = path_end(m_start, m_end)
-                        && (after == m_end
-                            || punct(after, '=')
-                            || matches!(kind(after), Some(TokenKind::Open(_))))
-                    {
+                    if path_end(m_start, m_end).is_some_and(|after| {
+                        after == m_end || punct(after, '=') || matches!(kind(after), Some(TokenKind::Open(_)))
+                    }) {
                         return first_byte(direct_hash.unwrap_or(m_start));
                     }
                     let Some(p_end) = any_path_end(m_start, m_end) else { continue };
@@ -832,9 +800,7 @@ impl<'n> Anchor<'n> {
                         "derive" | "derive_const" => {
                             let mut k = p_end + 1;
                             while k < group {
-                                if let Some(after) = path_end(k, group)
-                                    && (after == group || punct(after, ','))
-                                {
+                                if path_end(k, group).is_some_and(|after| after == group || punct(after, ',')) {
                                     return first_byte(k);
                                 }
                                 k = comma(k, group)? + 1;
@@ -911,8 +877,7 @@ impl<'n> Anchor<'n> {
                         while let Some(chain) = copied.pop() {
                             let range = local_position::written_range(body, chain, edition, alloc)?;
                             first = first.checked_add(range.start).ok_or(PositionGap::PastText)?;
-                            body = body
-                                .get(range.start as usize..range.end as usize)
+                            body = text_span(body, range.start, range.end)
                                 .ok_or(PositionGap::PastText)?;
                         }
                         Start::Copied(first, body)
@@ -934,25 +899,34 @@ impl<'n> Anchor<'n> {
                 }
                 TextAt::Expansion(call) => call,
             };
-            if let Self::Member { container, .. } = anchor
-                && let Some(row) = names.position_member(container, call)
-            {
-                anchor = Self::Member { container, row };
+            let member = match anchor {
+                Self::Member { container, .. } => names.position_member(container, call)
+                    .map(|row| Self::Member { container, row }),
+                Self::Item(_) => None,
+            };
+            if let Some(parent) = member {
+                anchor = parent;
             } else if names.has_text(call) {
                 anchor = Self::Item(call);
-            } else if let Some((parent, chain)) =
-                local_position::copied_declaration(names, krate, anchor, call, alloc)?
-            {
-                with alloc = alloc { copied.push(chain); }
-                anchor = parent;
-                continue;
             } else {
                 let resolved = if let Some(&hit) =
                     cache.as_ref().and_then(|c| c.call_placements.get(&(krate, call)))
                 {
                     hit
                 } else {
-                    let mut cur_call = call;
+                    // Follow recorded calls directly, including origins inherited by
+                    // a macro-written body. Only an unplaced fragment needs the
+                    // enclosing-body search, and its exact key must still match.
+                    let mut origin = match names.call_origin(krate, call) {
+                        Ok(origin) => origin,
+                        Err(_) => {
+                            let (parent, chain) =
+                                local_position::copied_declaration(names, krate, anchor, call, alloc)?;
+                            with alloc = alloc { copied.push(chain); }
+                            anchor = parent;
+                            continue;
+                        }
+                    };
                     let mut found = None;
                     // A keep call (`resolve.rs keep_item`, `macro_name == "derive"`) stages a
                     // derived item verbatim across helper-attribute checks and is not itself a
@@ -966,8 +940,6 @@ impl<'n> Anchor<'n> {
                         &'n str,
                     )> = None;
                     for _ in 0..crate::front2::expansion_origin::MOST_LEVELS {
-                        let origin =
-                            names.call_origin(krate, cur_call).map_err(|_| PositionGap::NoFile)?;
                         let is_keep = !origin.view.implicit
                             && origin.view.shape == blaze_expand::origin_column::InputShape::Whole
                             && origin.view.macro_name == "derive"
@@ -982,7 +954,8 @@ impl<'n> Anchor<'n> {
                             (true, Some((macro_name, shape, implicit, _))) => {
                                 (macro_name, shape, implicit)
                             }
-                            _ => (origin.view.macro_name, origin.view.shape, origin.view.implicit),
+                            (true, None) | (false, _) =>
+                                (origin.view.macro_name, origin.view.shape, origin.view.implicit),
                         };
                         match origin.view.text {
                             TextAt::File(file) => {
@@ -990,24 +963,22 @@ impl<'n> Anchor<'n> {
                                 found = Some(CallPlacement::FileInvocation { file, byte });
                                 break;
                             }
-                            // A call written in a block of a body is in the module text of the
-                            // body's blocks, which no call wrote (it has no origins): its site is
-                            // placed in the body's own text, and the body is placed as any item.
-                            TextAt::Expansion(parent) => match local_position::block_call_site(
-                                names,
-                                krate,
-                                parent,
-                                origin.text,
-                                || invoked_at(names, krate, &origin, target, alloc),
-                                alloc,
-                            )? {
-                                Some((body, at)) => {
+                            TextAt::Expansion(parent) => match names.call_origin(krate, parent) {
+                                Ok(next) => {
+                                    carried = Some((target.0, target.1, target.2, origin.text));
+                                    origin = next;
+                                }
+                                Err(_) => {
+                                    let (body, at) = local_position::block_call_site(
+                                        names,
+                                        krate,
+                                        parent,
+                                        origin.text,
+                                        || invoked_at(names, krate, &origin, target, alloc),
+                                        alloc,
+                                    )?;
                                     found = Some(CallPlacement::InBody { body, at });
                                     break;
-                                }
-                                None => {
-                                    carried = Some((target.0, target.1, target.2, origin.text));
-                                    cur_call = parent;
                                 }
                             },
                         }
@@ -1076,7 +1047,7 @@ impl<'n> Start<'n> {
             Self::Byte(at) => Self::CallItem(at, lib),
             Self::Copied(at, body) => Self::CopiedCall(at, body),
             Self::Entry(i, text) => Self::MemberInvocation(i, text),
-            other => other,
+            Self::Invocation(_) | Self::CallItem(..) | Self::CopiedCall(..) | Self::MemberInvocation(..) => self,
         }
     }
 }
@@ -1145,7 +1116,7 @@ fn body_anchor<'n, S: NamesSource<'n>>(
                     keys.source_member(names, owner, text).ok_or(SiteGap::NoMemberRow { owner })?;
                 Anchor::Member { container, row }
             }
-            _ => {
+            Some(crate::front2::keys::Origin::Item(_)) | None => {
                 let lib = keys.library_in(names, owner).ok_or(SiteGap::NoLibrary { owner })?;
                 Anchor::from_lib(names, lib).ok_or(SiteGap::NoAnchor { item: owner })?
             }
@@ -1246,7 +1217,12 @@ impl<'n> crate::front2::source::Records<'n> {
                         return Err(Unmapped::NoText { call });
                     }
                     let entry = self.text_of(row.key).ok_or(Unmapped::NoText { call })?;
-                    let current = blaze_zir::file_items::outline_item(entry.text, edition, alloc);
+                    // Match the file's original syntax when checking this isolated entry's digest.
+                    let text = self.file_text(krate, file).ok_or(Unmapped::NoText { call })?;
+                    let (extensions, verification) = blaze_zir::syntax_settings(text);
+                    let current = blaze_zir::file_items::outline_with_syntax(
+                        entry.text, edition, blaze_zir::Bodies::Skipped, extensions, verification, alloc,
+                    );
                     let item = current.items().first().ok_or(Unmapped::Input { call })?;
                     let body_hash = record
                         .file_body_hash(file, row.outline)
@@ -1275,14 +1251,13 @@ impl<'n> crate::front2::source::Records<'n> {
                     let len =
                         u32::try_from(entry.text.len()).map_err(|_| Unmapped::NoText { call })?;
                     let end = first.checked_add(len).ok_or(Unmapped::NoText { call })?;
-                    let text = self.file_text(krate, file).ok_or(Unmapped::NoText { call })?;
                     return Ok(CallOrigin { view, text, shown, entry: (first, end), edition });
                 }
             }
         }
         let text = self.whole_text(krate, view.text).ok_or(Unmapped::NoText { call })?;
         let outline = blaze_zir::file_items::outline(text, edition, alloc);
-        let entry = outline.items().get(view.item.0 as usize).ok_or(Unmapped::NoText { call })?.range;
+        let entry = outline.items().get(usize::try_from(view.item.0).map_err(|_| Unmapped::NoText { call })?).ok_or(Unmapped::NoText { call })?.range;
         Ok(CallOrigin { view, text, shown, entry: (entry.start, entry.end), edition })
     }
 
@@ -1318,7 +1293,7 @@ fn position_of_source_key<'n, S: PositionSource<'n>>(
     if let Some(lib) = names.member_beginning(krate, item)? {
         return position(lib);
     }
-    if first[8] & LibKey::INNER == 0 {
+    if *first.get(8).ok_or(PositionGap::NoItem)? & LibKey::INNER == 0 {
         return Err(PositionGap::NoItem);
     }
     local_position::in_source(names, krate, item, site, alloc)
@@ -1420,11 +1395,11 @@ fn position_at<'n, S: NamesSource<'n>>(
 /// Byte `start + site` of `text` as a line and a column, each from 1, the column in chars.
 /// [`PositionGap::PastText`]: past the end, or not on a char's first byte.
 fn line_and_column(text: &str, start: u32, site: u32) -> Result<(u32, u32), PositionGap> {
-    let byte = start.checked_add(site).ok_or(PositionGap::PastText)? as usize;
+    let byte = start.checked_add(site).and_then(|at| usize::try_from(at).ok()).ok_or(PositionGap::PastText)?;
     let before = text.get(..byte).ok_or(PositionGap::PastText)?;
     let line_start = before.rfind('\n').map_or(0, |n| n + 1);
     let lines = before.bytes().filter(|&b| b == b'\n').count();
-    let chars = before[line_start..].chars().count();
+    let chars = before.get(line_start..).ok_or(PositionGap::PastText)?.chars().count();
     let line = u32::try_from(lines + 1).map_err(|_| PositionGap::PastText)?;
     let col = u32::try_from(chars + 1).map_err(|_| PositionGap::PastText)?;
     Ok((line, col))
@@ -1432,8 +1407,79 @@ fn line_and_column(text: &str, start: u32, site: u32) -> Result<(u32, u32), Posi
 
 #[cfg(test)]
 mod tests {
-    use super::line_and_column;
-    use crate::seam::PositionGap;
+    use super::{Intrinsic, line_and_column};
+    use crate::seam::{FrontEnd, PositionGap};
+
+    #[test]
+    fn only_the_llvm_abi_selects_a_rounding_intrinsic() {
+        use crate::crates::{Inputs, UserCrate};
+        use crate::front2::keys::checker_of;
+        use crate::front2::program::lazy::LazyProgram;
+        use crate::front2::stalled_goals::tests::fixture_toolchain;
+        use crate::front_words::FnKind;
+        use crate::refusal::SourceFile;
+        use blaze_build::intrinsics::target::{
+            Target,
+            float::{FloatCall, FloatFn, Shape},
+        };
+
+        const SOURCE: &str = r#"
+extern "C" {
+    fn roundeven(x: f64) -> f64;
+    fn roundevenf(x: f32) -> f32;
+    #[link_name = "_roundeven"] fn u_roundeven(x: f64) -> f64;
+    fn rint(x: f64) -> f64;
+    fn nearbyint(x: f64) -> f64;
+    #[link_name = "llvm.roundeven.f64"] fn c_llvm_name(x: f64) -> f64;
+}
+extern "llvm-intrinsic" {
+    #[link_name = "llvm.roundeven.f64"] fn llvm_roundeven(x: f64) -> f64;
+}
+fn main() {}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let toolchain = fixture_toolchain();
+        let files = [("/rounding/src/main.rs".into(), SOURCE.into())];
+        let user = UserCrate {
+            name: "rounding", dir: "/rounding/", root: "/rounding/src/main.rs", files: &files,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2021"), "Rust 2021"),
+            panic: blaze_build::Panic::Unwind,
+        };
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = crate::must_ok(Inputs::new(&user, &toolchain), "fixture crate");
+        let crates = inputs.crates();
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, None, alloc), "lazy program");
+        let key = |name: &str| {
+            names.items(0)
+                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item)))
+                .unwrap_or_else(|| panic!("missing declaration {name}"))
+        };
+        for (name, symbol) in [
+            ("roundeven", "roundeven"),
+            ("roundevenf", "roundevenf"),
+            ("u_roundeven", "_roundeven"),
+            ("rint", "rint"),
+            ("nearbyint", "nearbyint"),
+            ("c_llvm_name", "llvm.roundeven.f64"),
+        ] {
+            let item = key(name);
+            let row = crate::must_some(crate::must_ok(lazy.head_row(item), "C declaration"), "C row");
+            let facts = crate::must_some(lazy.function(row), "filed declaration");
+            assert_eq!(facts.kind, FnKind::Foreign, "{name}");
+            assert_eq!(facts.symbol, symbol, "{name}");
+            assert!(lazy.intrinsic(item).is_none(), "{name}");
+        }
+        let llvm = key("llvm_roundeven");
+        let row = crate::must_some(crate::must_ok(lazy.head_row(llvm), "LLVM declaration"), "LLVM row");
+        assert_eq!(crate::must_some(lazy.function(row), "filed declaration").kind, FnKind::Free);
+        assert!(matches!(
+            lazy.intrinsic(llvm),
+            Some(Intrinsic::Target(Target::Float(FloatCall { func: FloatFn::Roundeven, shape: Shape::F64 })))
+        ));
+    }
 
     /// Lines and columns from 1, the column in chars: a 'é' (two bytes) before the site counts
     /// once; a site inside a char, or past the text, is `PastText`.

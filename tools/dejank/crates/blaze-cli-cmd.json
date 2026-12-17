@@ -1,0 +1,18 @@
+{
+  "crate": "blaze-cli-cmd",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Command parsing and RPC planning can run independently of the CLI execution engine."
+  },
+  "conclusions": [
+    "H526 moved argument and JSON parsing, RPC planning and tool dispatch into blaze-cli-cmd.",
+    "H526 used static review only. No builds or tests ran.",
+    "H544 burned the remaining 2 unwrap/expect calls to 0, shrunk CoreLoadSampler (4192->4184 B), verified 0 finite-enum wildcards, and added 5 guarded 64-bit size pins. Static review only."
+  ]
+}

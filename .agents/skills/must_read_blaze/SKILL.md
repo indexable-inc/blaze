@@ -5,7 +5,7 @@ description: "Mandatory orientation guide for blaze. Load BEFORE doing anything 
 
 # Must-Read Orientation: `blaze`
 
-Read this before touching Rust, Cargo, or tooling in this repo. Also check [`agents/howto/`](../../../agents/howto/) and [`agents/kb/`](../../../agents/kb/) for your area (rule 63).
+Read this before touching Rust, Cargo, or tooling in this repo. Also check [`agents/kb/`](../../../agents/kb/) for your area (rule 63).
 
 > **Live Reality ledger:** Read [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md) for live generated ground truth on tiers, CLI commands, pins, and workspace counts; regenerate with `blaze run -q -p scripts --bin reality -- '{"command": "write"}'`.
 
@@ -22,17 +22,25 @@ Read this before touching Rust, Cargo, or tooling in this repo. Also check [`age
 Blaze's `#![no_std]` sans-IO, explicit-allocator, capability-based standard library replacing `std`, `alloc`, and third-party crates ([`docs/plan/design/std.md`](../../../docs/plan/design/std.md), [`crates/blaze-std/src/lib.rs`](../../../crates/blaze-std/src/lib.rs)):
 
 - **Core primitives**:
-  - **Unified 0-byte-stored-allocator containers (`using alloc: Alloc<'_>` — rule 11, [`docs/plan/design/using-alloc-unification.md`](../../../docs/plan/design/using-alloc-unification.md)):**
-    - One canonical container per family (`Vec<T>`, `String`, `Soa<C>`, `Map<K, V>`, `Set<K>`, `OrderMap`, `OrderSet`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `Box<T>`, `VecDeque`/`FlatMap`/`BTreeMap`) taking `using alloc: Alloc<'_>` (via `Provide<Alloc<'_>>`) on growing methods, paired with lexical `region tmp = Arena::new();` / `T in r` and automatic `DropWith<Alloc<'_>>` (**0-instruction drop elision** for `BumpAlloc` when `!needs_drop::<T>()`).
-    - **NEVER introduce new `Unmanaged*`, `Frame*`, `A*`/`B*`, or `<..., A: Allocator>` container duplicates** (`Vec<T, A>`, `String<A>`, `AVec`, `AString`, `ABox`, `BVec`, `FrameVec`, `UnmanagedVec`, `Alloc<'a>` ADT fields) — migrate existing ones toward the unified `using alloc` types and delete duplicates (rules 11, 24, 30; enforced by `stored_alloc_adts` in `scripts/src/bin/ambient/sansio.rs`).
-  - Explicit allocator handles & grants (for function args/entries, never stored in sans-IO ADTs): `bstd::mem::{Alloc, Frame, Heap, format_in}` — never implicit `Vec::new()`/`format!()` (rule 11).
+  - **[Capability containers](../../../docs/plan/design/using-alloc-unification.md).** Today, use `bstd::cap::{Vec, Box, Soa}`, re-exported from `blaze_own::cap::{Vec, Box, Soa}`. A vector stores a pointer, length and capacity, with **0 bytes for the allocator**. Supply `using alloc: Alloc<'_>` for growth and keep the provider alive through `DropWith`.
+  - When helpers could mix allocators, use `bstd::brand::BrandedAlloc::scope` to bind growth and teardown to the same branded capability.
+  - Break public APIs freely across `bstd`, compiler, runtime and tools. Port all callers in one change and delete duplicate containers, compatibility shims and deprecated wrappers.
   - Task context: `bstd::cx::Cx` (monotonic deadline, cancellation, span, frame); capabilities narrowed from `bstd::io::Io` (`Fs`/`Dir`, `Net`, `Clock`, `Rng`, `Env`, `Args`, `Out`, ...).
   - Linear handles (`#[blaze::linear]` / `#[blaze::consumes]`: `Scope`, `Task`, `Pending`, writable `File`, `Conn`) and `#[blaze::args]` options structs (`T::new(TOpts { .. })` with `default_field_values`, rule 83).
 - **Re-exported batteries (`bstd::*`)**:
   - Collections & concurrency: `vec`, `boxed`, `rows`, `soa` (`blaze-own`/`blaze-kit`), `map`/`set`/`hash` (`blaze-hash`/`blaze-hashcons`), `id`, `bits`, `paths`, `sync` (named `RankedLock`, `Swap`, `Flight`, `Chan`), `par`, `sort` (`blaze-radix`/`blaze-sort`), `phf`.
   - Data & formats: `bstd::data` ([`crates/blaze-data`](../../../crates/blaze-data)), `bstd::cbor` ([`crates/blaze-cbor`](../../../crates/blaze-cbor)), `bstd::json` ([`crates/blaze-json`](../../../crates/blaze-json)), `bstd::toml` ([`crates/blaze-toml`](../../../crates/blaze-toml)), `bstd::tab` ([`crates/blaze-tab`](../../../crates/blaze-tab)), `bstd::record` ([`crates/blaze-format`](../../../crates/blaze-format)), `bstd::columns` / `bstd::arrow`.
   - Domain & type-level batteries: `bstd::cli` ([`crates/blaze-std/src/cli/mod.rs`](../../../crates/blaze-std/src/cli/mod.rs) — in-house `#![no_std]` `clap` replacement: const `CommandSpec` with `default_field_values`, nested subcommands, aliases, hidden flags/cmds, `default_missing_value`, typo hints, ANSI `--help`/`--version`; **always use for CLI binaries — never hand-roll `env::args` loops or add `clap`**; pair with `blaze-cli-spec` for `blaze-shell` completion specs), `bstd::ecs` ([`crates/blaze-ecs`](../../../crates/blaze-ecs)), `bstd::git` ([`crates/blaze-git`](../../../crates/blaze-git), feature `git`), `bstd::algebra` ([`crates/blaze-algebra`](../../../crates/blaze-algebra)), `bstd::pat_ty` ([`crates/blaze-std/src/pat_ty.rs`](../../../crates/blaze-std/src/pat_ty.rs)), `bstd::record_ty`, `bstd::union_ty`, `bstd::view`, `bstd::type_set`, `bstd::comptime`, `bstd::reflect`, `bstd::test` (`blaze-core::sim::Sim`, `blaze-check`, `blaze-alloc-count`, plus [`crates/blaze-sim`](../../../crates/blaze-sim) under `sim-draws`).
-- **Companion crates beside `bstd`**: [`crates/blaze-vt`](../../../crates/blaze-vt) (sans-IO Ghostty-grade terminal core; [`docs/plan/design/vt.md`](../../../docs/plan/design/vt.md)), [`crates/blaze-ui`](../../../crates/blaze-ui) (ECS UI + SDF/glyph renderer), [`crates/blaze-ty/src/pat_ty.rs`](../../../crates/blaze-ty/src/pat_ty.rs) (pattern-type algebra), and planned `blaze-sh` / `blaze-shell` ([`docs/plan/design/sh.md`](../../../docs/plan/design/sh.md)).
+- **Companion crates.** [`blaze-vt`](../../../crates/blaze-vt) provides the [terminal core](../../../docs/plan/design/vt.md), [`blaze-ui`](../../../crates/blaze-ui) the ECS UI and renderer, and [`blaze-sh` / `blaze-shell`](../../../docs/plan/design/sh.md) the shell.
+
+### Safety Packs 1–4
+
+Use [`bstd::safety`](../../../crates/blaze-std/src/safety.rs) for the following APIs unless qualified.
+
+- Validate layout with `Align` and numeric keys with `FiniteF32` or `FiniteF64`. Build an item-relative `RelSpan` from `FileOffset` endpoints before hashing.
+- Bound recursion with `Depth<MAX>`, reservations with `WireSlice::checked_reserve_count` and LEB128 decoding with `CheckedLeb128`. Group adjacent equal keys with `KeyRuns`.
+- Today, parse extraction names with `SafeRelPath` and site links with `SafeUrl`. The canonical safe names are `RelPath`, `Url` and `EnvVar`. Reserve `Raw*` for untrusted variants. Use `Secret<N>` for fixed-size secret bytes.
+- Use `ScopeGuard` for cleanup, `eintr_retry` for retryable interruptions (never `close`) and `bstd::fs::write_atomic` for file replacement. Directory sync can fail after publication.
 
 ### Persistence, Evolving Schemas & Portable VT Snapshots
 
@@ -47,78 +55,54 @@ Blaze's `#![no_std]` sans-IO, explicit-allocator, capability-based standard libr
 
 ## 3. Instead of Standard Rust → Use Blaze (`edition = "blaze-2026.11"`)
 
-> **Rollout status (check your binary before assuming syntax):**
-> - **`main` (live):** `bstd` explicit-alloc containers, `Cx`/grants, `bstd::{actors,ecs,cli,data,wire,regex,pat_ty,record_ty,union_ty,view,comptime,reflect,test}`, `crates/{blaze-sim,blaze-verify}`, `edition = "blaze-2026.11"` prelude, `where const { COND }`, `A | B` error unions, `#[blaze::{linear,must_handle,drop_with,sans_io,pure,trust}]`, `#[repr(wire)]`/`#[repr(soa)]`, `requires`/`ensures` parsing, `blaze-lint` (`as_cast`).
-> - **`Wave 3` (landing on `edition = "blaze-2026.11"`):** `using`/`with` DI, `region`/`'self`/`'module`/`'program`/`Owned`, union smartcasts & literal unions, structural record spread/omission/defaults, `.Variant`/`u1..u127`/`bstd::enum_int`/denied `as`, comptime `Type` synthesis + item-level `comptime for` + `PureIr`/`bstd::autodiff`, `by`/`?:`/`|>`/`errdefer`/`f""`/`become`/view borrows, `unsafe fn ... requires` + `#[blaze::proof]`/`blaze::unproven_unsafe`/`blaze prove --tcb-audit`, `law`/`proof`, `PatternDomain<T>`, `re"..."`, `.do`/`machine`/`Cx::scope`/`supervisor_scope`/`with_timeout`/`CancelToken`/`race`/`actors::scope`, `TimeTravelVolume<D>`, `crates/blaze-db`, `bstd::{vfs,program,alloc_stacks,frame,graphql}`.
-> - Item-layer & refinement ledgers: [`docs/plan/design/extensions.md`](../../../docs/plan/design/extensions.md), [`docs/plan/design/refined-values.md`](../../../docs/plan/design/refined-values.md).
+[Blaze editions](../../../docs/plan/design/edition.md#safe-by-default) are safe by default from `blaze-2026.11` onward. Default to `#![forbid(unsafe_code)]`. Deny production panics, `unwrap`, `expect`, unchecked indexing and narrowing casts.
 
-| Instead of Standard Rust | Use Blaze (`edition = "blaze-2026.11"`) | Status |
-|---|---|---|
-| Globals, thread-locals, `Arc<Mutex>`, extra `<A>`/`<C>` generic params | **Capabilities & Scoped DI (`using` / `with`)**: `using alloc: Alloc<'_>`, `using clock: Clock`, `using ord: Ord<T>` + `with ord = ReverseOrd` | `Wave 3` (`Cx`/grants on `main`) |
-| `ouroboros`, `Pin` self-refs, fake `'static` on dylibs/JIT | **Unified Regions & Lifetimes**: `region tmp = Arena::new()`, `T in r`, `'self`, `'module`, `'program`, `Owned`, `with_loaded_module` | `Wave 3` |
-| Wrapper error enums, lossy `map_err`, nested `match` pyramids, string flags | **Structural Unions, Smartcasts & Literal Unions**: `A \| B`, `if x is Err { return x; }`, `"GET" \| "POST"` (1-byte `u8` tag + `Option` niche) | `A \| B` `main`; smartcast/lit `Wave 3` |
-| Builder boilerplate, duplicate DTO structs | **Structural Records, Multi-Spread, Omission & Defaults**: `{ ..A, ..B, -b }`, `.{ ..a, ..b, port: 443 }`, `port: u16 = 443` | `Wave 3` (`bstd::record_ty` `main`) |
-| `MyLongEnum::Variant`, `as` casts (denied on `blaze-2026.11`), `num_enum`/`strum` | **Inferred Enums & Zero-`as` Ints/Enums**: `.Variant`, `u1..u127`, `bstd::enum_int::{to_int, from_int}` | `Wave 3` (`as_cast` lint `main`) |
-| `macro_rules!` / proc-macros, `rkyv`, manual `Partial`/DTO/AD codegen | **Comptime Type Synthesis & Item-Level `comptime for`**: `comptime fn(T: Type) -> Type`, `Type::struct_from`/`enum_from`, `Partial<T>`/`Pick<T, ...>`/`Omit<T, ...>`/`Required<T>`, `KeyOf<T>` + `T[K]` (`bstd::keyof`), `Borrowed<'a, T>`/`BorrowedExcept`, `Archived<T>` (`bstd::archive` verify-once), `comptime for`, `PureIr` (`bstd::autodiff`) | `Wave 3` (`bstd::{comptime,reflect}` `main`) |
-| Manual forwarding impls, `.unwrap_or_else`, nested calls, RAII rollback guards, `format!`, recursion/loop hacks, split-struct borrows | **Ergonomic Sugar (100% Rust-superset)**: `impl T for W by self.inner`, `try { a?.b?.c } ?: def` (keeps `?.`/`??` untouched), `\|>` pipe, `errdefer`, `f"..."`, `become` tail calls, views `&mut self.{a, b}` / `&self.{.. - cache}` | `Wave 3` (`bstd::view` `main`) |
-| Unaudited `unsafe`, doc-only trait laws, runtime regex compilation | **Safety, Contracts & Patterns**: `unsafe fn ... requires(idx < len)` + `#[blaze::proof(...)]` / `#[blaze::trust(unsafe, reason = "...")]` (`blaze::unproven_unsafe` warns; `blaze prove --tcb-audit`), `law`/`proof` Lawful Traits, `PatternDomain<T>`, compile-time DFA `re"..."` | `Wave 3` (`trust`/`requires` parse `main`) |
-| `tokio`/`select!`, `libsqlite3`, ad-hoc fs/pipes/heaps, hand-rolled framing/ECS/GraphQL | **Direct-Style Concurrency & Composable `bstd`**: `.do` + `machine` + `#[blaze::linear]` + `Cx::{scope,supervisor_scope}`/`with_timeout`/`CancelToken`/`race` + `bstd::actors` (`Inbox` + passive `wait_any` + `actors::scope`); `TimeTravelVolume<D>` + `crates/blaze-db` (pure SQL, 0 `libsqlite3`) + `bstd::vfs` (`BlockFs`/`MountTable`/`WorldFork`); `bstd::program` (`TypedProgram`/`.pipe()`/`run_edge`); `bstd::alloc_stacks` (`SizeClassAlloc`/`DualStackAlloc`/`VirtualStackAlloc`); `#[repr(wire)]`/`#[repr(soa)]` + `bstd::{frame,ecs,graphql}` | `actors`/`ecs`/`linear`/`repr` `main`; rest `Wave 3` |
+### Edition defaults
 
-```rust
-// Capabilities & Scoped DI (zero globals / Arc<Mutex> / allocator generics)
-fn sort_now<T>(xs: &mut [T]) using (alloc: Alloc<'_>, clock: Clock, ord: Ord<T>) { /* ... */ }
-with ord = ReverseOrd { sort_now(&mut items); }
+Enforce these 11 defaults in [`crates/edition/src/lib.rs`](../../../crates/edition/src/lib.rs) per the [edition plan](../../../docs/edition-force-good-way.md).
 
-// Unified Regions & Lifetimes (zero ouroboros / Pin / fake 'static)
-region tmp = Arena::new();
-let scratch: Vec<u8> in tmp = Vec::new();
-struct Parsed { buf: Box<[u8]>, toks: Vec<&'self str> }
-with_loaded_module(so, |m: &'module Mod| -> Owned<Summary> { m.run() });
+| Edition rule | Default |
+| --- | --- |
+| `forces_cap_prelude` | Prelude containers use `using alloc` with zero bytes of allocator storage. |
+| `forces_auto_drop_with` | The compiler inserts `DropWith<Alloc<'_>>` for linear values at scope exit. |
+| `forces_native_entry_and_test` | Lower `fn main() using ...` and `#[blaze::test]` directly. |
+| `forces_comptime_type_position` | Evaluate `comptime fn(...) -> type` directly in type position. |
+| `forces_safe_defaults` | Check conversions, match finite enums exhaustively and ban `.unwrap()` and `.expect()` even in tests. |
+| `forces_explicit_effects` | Omit both `using` and `/` for pure functions (`/ {}`, zero external capabilities). |
+| `forces_single_canonical_syntax` | Use one spelling per concept and one container family, as specified below. |
+| `forces_checked_arith` | In debug and release, integer `+`, `-` and `*` require a `T is lo..=hi` proof or a runtime overflow check that traps. Request wrapping or saturation explicitly with `.wrapping_*` or `.saturating_*`. |
+| `forces_named_ambiguous_args` | Name arguments when two or more adjacent parameters share a type. |
+| `denies_glob_imports` | Never use glob imports (`use foo::*`) outside the edition prelude. |
+| `forces_witness_diagnostics` | Include a typed witness and a machine-applicable fix in diagnostics by default. |
 
-// Structural Unions, Smartcasts & Literal Unions (1-byte u8 tag + Option niche)
-type Method = "GET" | "POST";
-fn load(p: &Path) -> Data | IoErr | ParseErr { let r = read(p); if r is IoErr { return r; } parse(r) }
+### One canonical way per concept
 
-// Structural Records, Multi-Spread, Omission & Defaults
-type Endpoint = { ..BaseCfg, ..TlsCfg, -legacy_flag, port: u16 = 443 };
-let ep: Endpoint = .{ ..base, ..tls, port: 443 };
+- **Three verification primitives (`blaze-2026.11`+).** State contracts with `requires(...)` and `ensures(...)`. Use erased `proof fn` for lemmas and trait/quotient laws. Replace `law ...: ...;` with `proof fn assoc(...) ensures(...);` in the trait and `proof name(...) {}` with `proof fn assoc(...) {}` in the impl. Migrate `spec fn` to pure `fn` or erased `ghost fn`. Keep erased values and computations in `ghost let` and `ghost { ... }`.
+- **Syntax.** Do not use inferred `.Variant`, Elvis `?:` or interpolated `f"..."` strings. Write `Enum::Variant`, use `Option`/`Result` combinators or `match`, and format with the single macro-free `bstd::fmt::format`/`println` API. Keep `|>` and postfix `.match`.
+- **Effects.** Once `/` and pure-by-default functions are wired, remove and never introduce `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]` or `! {..}`.
+- **General PL primitives.** Never add duplicate `const_*` constructors (`const_parse`, `const_new`), `::lit()` special cases or `Safe*` prefixes. Reserve `Raw*` for untrusted types. In `const`, a failure propagated by `?` is a compile error. Discharge `requires(...)` at consteval. The `.unwrap()` ban includes `const`.
+- **Compile-time evaluation.** In `blaze-2026.11`+, pure functions (`using () / {}` or `using alloc / {}`) are compile-time evaluable without `const fn`, `const trait` or `~const` coloring. Reserve `const` for values and blocks (`const P: RelPath = "...".parse()?;`).
+- **Concurrency.** In `blaze-2026.11`+, deny `async fn`, `async { ... }`, `async move` and `.await`. Use `/ {suspend}` (or `/ e`) + `.do` + `machine`/`Cx::scope`/passive `wait_any`. No `Pin`/`Future` or destructive `select!`.
+- **Containers.** Track 2 will expose today’s `bstd::cap::{Vec, Box, Soa}` as `bstd::{Vec, Box, Soa}` and as `Vec`, `Box` and `Soa` in the edition prelude. Port all callers and delete `ABox`, `CapVec` and `blaze_own::Vec<T, A>`. Track 1B then removes `LinearGuard`.
 
-// Inferred Enums & Zero-`as` Ints/Enums (`as` denied on blaze-2026.11)
-let mode: Mode = .Fast; let bits: u7 = u7::try_from(n)?;
-let tag: u8 = bstd::enum_int::to_int(mode); let back = bstd::enum_int::from_int::<Mode>(tag)?;
+### Language cheatsheet
 
-// Comptime Type Synthesis, Item-Level `comptime for` & PureIr (zero macro_rules! / proc-macros)
-comptime fn Patch(T: Type) -> Type { Type::struct_from(Partial::<Omit<T, "id">>::fields()) }
-type UserView<'a> = BorrowedExcept<'a, Pick<User, "id" | "name">, "id">;
-type WireUser = bstd::archive::Archived<Required<User>>; // verify-once zero-copy rkyv
-fn field<K: bstd::keyof::KeyOf<User>>(u: &User) -> &User[K] { &u[K] }
-comptime for T in PRIM_TYPES { impl Marker for T {} }
-const DF: PureIr = bstd::autodiff::grad(loss_ir);
+- **Seven orthogonal primitives (`blaze-2026.11`+).** Capabilities use `using`/`with`, intrinsic effects and suspension use `/` + `.do`, and resource obligations use `linear` + automatic `DropWith`. Refine and validate with `T is PAT`, `requires`/`ensures` and `?` in `const`. Generate types with `comptime fn(...) -> type` + `reflect`. Verify with `requires`/`ensures`, `proof fn` and `ghost`. Combine errors or values with `A | B`.
+- **No Rust macros.** `BlazeEdition::denies_macros()` bans `macro_rules!`, `macro` and user procedural macros. Pack 3 ships `blaze::no_macros_in_blaze_edition`. When `ExpandCx` supplies a Blaze edition, `blaze-proc-macro` forwards it and `blaze-expand` rejects user macros before dispatch. Compiler built-ins remain available.
+- **Typed generation.** Use `#[blaze::reflect]` and `inline for` over fields or variants. `BlazeEdition::enables_comptime_type_fns()` sets policy for `comptime fn(...) -> type`. See [type synthesis](../../../docs/plan/design/comptime.md) for parser and evaluator support.
+- **Preserve results.** Pack 3 also ships `blaze::lossy_map_err`, `blaze::ignored_fallible_result` and `blaze::unused_non_unit_return`. Keep the cause, handle failures and consume returned values.
+- **[Pipes and postfix match](../../../docs/plan/design/edition.md#pipes-and-postfix-match)** ship in the parser and ZIR. The formatter still rejects pipe tokens.
 
-// Ergonomic Sugar (100% Rust-superset; Elvis `?:` leaves `?.` and `??` untouched)
-impl Read for BufWrap by self.inner { fn flush(&mut self) -> Result<()> { self.inner.flush() } }
-let host = try { cfg?.net?.host } ?: "127.0.0.1";
-let out = raw |> parse |> filter(|r| r.ok);
-errdefer { txn.rollback(); }
-let msg = f"user {u.name}: {xs.len()}";
-fn step(s: State) -> Out { become next_step(s) }
-fn sync(&mut self.{a, b}, ro: &Self.{.. - cache}) { /* disjoint field borrows */ }
+- `x |> f(a)` calls `f(x, a)`.
+- `x |> f(a, _)` calls `f(a, x)`. Use one direct placeholder.
+- `x |> match { ... }` lowers to `match x { ... }`.
+- `x.match { ... }` lowers to `match x { ... }`.
+- Take `using alloc: Alloc<'_>` and bind `with alloc = frame.provide() { ... }` at the caller.
+- Preserve distinct causes with `ErrA | ErrB` and widen with `?`.
+- Refine a single value with `usize is 1..`. Express relations with `requires(idx < len)` and `ensures`.
 
-// Safety, Contracts, Lawful Traits & Compile-Time Patterns
-unsafe fn get_at(p: *const u8, len: usize, idx: usize) -> u8 requires(idx < len) { *p.add(idx) }
-#[blaze::proof(idx < buf.len())] let b = unsafe { get_at(buf.as_ptr(), buf.len(), idx) };
-#[blaze::trust(unsafe, reason = "FFI ABI invariant")] extern "C" { fn ffi_tick(); } // `blaze prove --tcb-audit`
-trait Monoid { fn id() -> Self; fn op(self, r: Self) -> Self; law assoc(a, b, c) { op(op(a,b),c) == op(a,op(b,c)) } }
-impl Monoid for u64 { fn id() -> u64 { 0 } fn op(self, r: u64) -> u64 { self + r } proof assoc(a, b, c) {} }
-const EMAIL: PatternDomain<&str> = re"^[a-z0-9._+-]+@[a-z0-9.-]+$";
-
-// Direct-Style Concurrency & Composable bstd Storage / Allocators / Pipelines
-let res = Cx::scope(|s| race(with_timeout(ms(50), fetch.do), fallback.do)); // machine, CancelToken, supervisor_scope, actors::scope
-let vol = TimeTravelVolume::new(disk); let fs = BlockFs::mount(vol); // + MountTable, WorldFork, crates/blaze-db
-let pipe = TypedProgram::new(parse).pipe(eval).run_edge(input); // + bstd::alloc_stacks, #[repr(wire/soa)], bstd::{frame,ecs,graphql}
-```
-
-- **Effects & verification summary**: `#![blaze::sans_io]`, `#![blaze::pure]`, effect rows `expect(panic, alloc, block, diverge)` ([`crates/blaze-ty/src/effect_ty.rs`](../../../crates/blaze-ty/src/effect_ty.rs)), linear handles (`#[blaze::linear]`, `#[blaze::consumes]`), and Lean theorems (`#[blaze::theorem]`) as extra evidence alongside a DST (rule 43).
+- **Capabilities and effects.** Use `using (...)` only for runtime capabilities (`alloc`, `fs`, `net`, `clock`, `out`, `env`, `rand`, `cx`, trait witnesses). Use `/ { ... }` only for intrinsic compile-time effect rows (`panic`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent`). Keep the sets disjoint and exclude `ALLOC`/`FS`/`NET` bits from [`EffectSet`](../../../crates/blaze-ty/src/effect_ty.rs).
+- **Verification.** Use `#![blaze::sans_io]`, linear handles (`#[blaze::linear]`, `#[blaze::consumes]`) and Lean theorems (`#[blaze::theorem]`) as extra evidence alongside a DST (rule 43).
 
 ### Pattern & Refinement Types (`T is PAT`)
 
@@ -127,13 +111,7 @@ Unified single-value refinement surface in [`crates/blaze-ty/src/pat_ty.rs`](../
 - **`IntPatTy`** (`u32 is 0..=100`, `usize is 1..`): zero-cost same-layout canonical sorted disjoint intervals, free widening (`T is 1..=10 <: T is 1.. <: T`), niche optimization (`Option<u8 is 0..=100>` = 1 byte), exact bridge to packed `u1..u128`.
 - **`VariantPatTy`** (`Conn is Conn::Open { .. } | Conn::Draining { .. }`): bitset enum narrowing (`<= 64` variants), direct single-variant field access (`sole_variant`), flow-sensitive `match` exclusion, and `&uniq` whole-write guard preventing escapes from `PAT`.
 - **`ConstSetPatTy`** (`SemVer is in VERSIONS`, `&str is in ["1.1.1", "1.2.2"]`): canonical sorted/deduped finite sets of `StructuralPartialEq` compile-time constants; free subset subtyping (`OLD <: ALL <: T`), flow-sensitive `match` exhaustiveness (`narrow_exclude` + `missing_members` witnesses), and strict `&uniq` field + whole write guards.
-- **Portable `bstd::pat_ty` today (`#![no_std]`, zero `unsafe`)**: `ValueSet<T>`, `FinitePat`, `#[repr(transparent)] InSet<T, S>` (exposes `Deref<Target = T>`, never `DerefMut`), and `bstd::define_value_set!`:
-  ```rust
-  const VERSIONS: [SemVer; 3] = [SemVer(1, 1, 1), SemVer(1, 2, 2), SemVer(3, 4, 5)];
-  bstd::define_value_set! { pub struct KnownVersions: SemVer = &VERSIONS; }
-  let v = bstd::pat_ty::InSet::<SemVer, KnownVersions>::refine(VERSIONS[1]).unwrap();
-  // `v` derefs to `&SemVer` with zero wrapper overhead; `v.widen()` returns `SemVer`.
-  ```
+- **Portable `bstd::pat_ty`** provides `ValueSet<T>`, `FinitePat` and transparent `InSet<T, S>`. Refine once with `InSet::refine`, borrow through `Deref` and recover the value with `widen()`.
 
 ## 4. Codegen Tiers, LIR & Execution
 

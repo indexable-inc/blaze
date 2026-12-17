@@ -1,8 +1,8 @@
 //! Request-local body demand. The outline walk operates on base names. Only production
 //! tasks, with their concrete views and source keys, enter the final partition.
-use super::{Frame, Kind, Name, Planned, SVec, SharedAlloc};
+use super::{CheckScope, Frame, Kind, Name, Planned, SVec, ScopedUnits, SharedAlloc};
+use blaze_build_script::guarded::GuardedVec;
 use blaze_ids::ContentId;
-use crate::lazy_demand::is_rust_keyword;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DeferredReason {
@@ -12,60 +12,187 @@ pub(super) enum DeferredReason {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DeferredBody {
+pub(super) enum DemandPolicy {
+    RunnableProgram,
+    ExportWalk,
+    ScopedCheck,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BodySlotState {
+    EagerRoot,
+    PredictedReachable,
+    ColdRetained,
+    Deferred(DeferredReason),
+}
+
+impl DemandPolicy {
+    pub(super) fn select(scope: CheckScope<'_>, program: bool) -> Self {
+        if matches!(scope, CheckScope::Export { .. }) {
+            Self::ExportWalk
+        } else if program {
+            Self::RunnableProgram
+        } else {
+            Self::ScopedCheck
+        }
+    }
+
+    pub(super) fn eager_units<'a>(
+        self,
+        scoped: Option<&'a ScopedUnits>,
+        target: Option<&'a ScopedUnits>,
+        eager: Option<&'a ScopedUnits>,
+    ) -> Option<&'a ScopedUnits> {
+        match self {
+            Self::RunnableProgram => scoped,
+            Self::ExportWalk => target.or(eager),
+            Self::ScopedCheck => eager,
+        }
+    }
+
+    pub(super) fn predicts_entry(self) -> bool {
+        self != Self::ExportWalk
+    }
+
+    pub(super) fn filter_tasks<'a>(
+        self,
+        planned: &mut SVec<'a, Planned>,
+        prediction: Option<(&[Name], &[Name])>,
+        dependency: impl Fn(Name) -> bool,
+    ) -> DemandPlan<'a> {
+        let plan = DemandPlan::from_tasks(planned, *planned.allocator(), self, prediction, dependency);
+        debug_assert!(plan.roots.iter().all(|name| plan.reachable.binary_search(name).is_ok()));
+        #[cfg(test)]
+        super::r4_tests::reachability::observe_plan(&plan, planned);
+        planned.retain(|task| task.name.kind != Kind::BodyCheck || plan.reachable.binary_search(&task.name).is_ok());
+        plan
+    }
+
+    fn classify(self, name: Name, dependency: bool, prediction: Option<(&[Name], &[Name])>) -> BodySlotState {
+        if dependency {
+            return BodySlotState::Deferred(DeferredReason::Dependency);
+        }
+        let unvisited = match self {
+            Self::RunnableProgram => BodySlotState::ColdRetained,
+            Self::ScopedCheck => BodySlotState::Deferred(DeferredReason::ColdTarget),
+            Self::ExportWalk => return BodySlotState::Deferred(DeferredReason::ExportWalk),
+        };
+        let Some((roots, cold)) = prediction else {
+            return BodySlotState::ColdRetained;
+        };
+        if roots.binary_search(&name).is_ok() {
+            BodySlotState::EagerRoot
+        } else if cold.binary_search(&name).is_err() {
+            BodySlotState::PredictedReachable
+        } else {
+            unvisited
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BodySlot {
     pub(super) name: Name,
     pub(super) file: Name,
     pub(super) source: ContentId,
-    pub(super) reason: DeferredReason,
+    pub(super) state: BodySlotState,
+}
+
+pub(super) struct BodyCatalog<'a> {
+    pub(super) slots: SVec<'a, BodySlot>,
 }
 
 pub(super) struct DemandPlan<'a> {
-    /// The entry and soundness seeds, before following references.
+    pub(super) catalog: BodyCatalog<'a>,
+    /// Sorted projections of the catalog. Only reachable controls membership.
     pub(super) roots: SVec<'a, Name>,
-    /// Every retained body is a direct scheduler root, including transitive callees.
+    pub(super) priority: SVec<'a, Name>,
     pub(super) reachable: SVec<'a, Name>,
-    pub(super) deferred: SVec<'a, DeferredBody>,
 }
 
 impl<'a> DemandPlan<'a> {
-    pub(super) fn from_tasks(
+    fn from_tasks(
         planned: &[Planned],
         alloc: SharedAlloc<'a>,
-        classify: impl Fn(&Planned) -> (bool, Option<DeferredReason>),
+        policy: DemandPolicy,
+        prediction: Option<(&[Name], &[Name])>,
+        dependency: impl Fn(Name) -> bool,
     ) -> Self {
-        let mut roots = SVec::new_in(alloc);
-        let mut reachable = SVec::new_in(alloc);
-        let mut deferred = SVec::new_in(alloc);
+        let mut slots = SVec::new_in(alloc);
         for task in planned.iter().filter(|task| task.name.kind == Kind::BodyCheck) {
-            let (root, reason) = classify(task);
-            if let Some(reason) = reason {
-                deferred.push(DeferredBody { name: task.name, file: task.file, source: task.source, reason });
-            } else {
-                reachable.push(task.name);
-                if root {
-                    roots.push(task.name);
-                }
-            }
+            slots.push(BodySlot {
+                name: task.name,
+                file: task.file,
+                source: task.source,
+                state: policy.classify(task.name, dependency(task.file), prediction),
+            });
         }
-        roots.sort_unstable();
-        roots.dedup();
-        reachable.sort_unstable();
-        reachable.dedup();
-        deferred.sort_unstable_by_key(|body| body.name);
-        deferred.dedup_by_key(|body| body.name);
-        Self { roots, reachable, deferred }
+        slots.sort_unstable_by_key(|slot| slot.name);
+        slots.dedup_by_key(|slot| slot.name);
+        let mut roots = SVec::new_in(alloc);
+        let mut priority = SVec::new_in(alloc);
+        let mut reachable = SVec::new_in(alloc);
+        for slot in &slots {
+            match slot.state {
+                BodySlotState::EagerRoot => {
+                    roots.push(slot.name);
+                    priority.push(slot.name);
+                }
+                BodySlotState::PredictedReachable => priority.push(slot.name),
+                BodySlotState::ColdRetained => {}
+                BodySlotState::Deferred(_) => continue,
+            }
+            reachable.push(slot.name);
+        }
+        Self { catalog: BodyCatalog { slots }, roots, priority, reachable }
     }
 
     pub(super) fn skipped(&self) -> (u32, u32) {
         let mut deps = 0u32;
         let mut target = 0u32;
-        for body in &self.deferred {
-            match body.reason {
-                DeferredReason::Dependency => deps = deps.saturating_add(1),
-                DeferredReason::ColdTarget | DeferredReason::ExportWalk => target = target.saturating_add(1),
+        for slot in &self.catalog.slots {
+            if let BodySlotState::Deferred(reason) = slot.state {
+                match reason {
+                    DeferredReason::Dependency => deps = deps.saturating_add(1),
+                    DeferredReason::ColdTarget | DeferredReason::ExportWalk => target = target.saturating_add(1),
+                }
             }
         }
         (deps, target)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runnable_membership_is_independent_of_prediction() {
+    let tasks = [1, 2, 3, 4].map(|byte| Planned {
+        name: Name::new(Kind::BodyCheck, ContentId([byte; 32])),
+        phase: blaze_engine::Phase::new(blaze_engine::Stage::Bodies, 0),
+        file: Name::file(&[byte]),
+        source: ContentId([byte; 32]),
+    });
+    let plan = |prediction: Option<(&[Name], &[Name])>| DemandPlan::from_tasks(
+        &tasks, blaze_own::testing::heap().shared(), DemandPolicy::RunnableProgram,
+        prediction, |file| file == tasks[3].file,
+    );
+    let names = [tasks[0].name, tasks[1].name, tasks[2].name];
+    let full = plan(Some((&names[..1], &[])));
+    assert_eq!(full.reachable.as_slice(), &names);
+    assert_eq!(full.priority.as_slice(), &names);
+    assert_eq!(full.roots.as_slice(), &names[..1]);
+    for empty in [plan(None), plan(Some((&[], &names)))] {
+        assert_eq!(empty.reachable.as_slice(), full.reachable.as_slice());
+        assert!(empty.priority.is_empty());
+        assert_eq!(empty.skipped(), (1, 0));
+        assert_eq!(empty.catalog.slots.len(), tasks.len());
+        for (slot, task) in empty.catalog.slots.iter().zip(tasks) {
+            assert_eq!((slot.name, slot.file, slot.source), (task.name, task.file, task.source));
+            assert_eq!(slot.state, if task.file == tasks[3].file {
+                BodySlotState::Deferred(DeferredReason::Dependency)
+            } else {
+                BodySlotState::ColdRetained
+            });
+        }
     }
 }
 
@@ -82,13 +209,13 @@ pub(super) struct ReachableSourceFile<'a> {
 
 /// Pure sans-IO result of [`compute_reachable_body_names`].
 pub(super) struct ReachablePlan<'a> {
-    pub(super) root_bases: blaze_own::Vec<Name, &'a Frame>,
+    pub(super) root_bases: GuardedVec<'a, Name>,
     /// Sorted, deduplicated base `Kind::BodyCheck` names reachable from entry + soundness roots.
-    pub(super) reachable_bases: blaze_own::Vec<Name, &'a Frame>,
+    pub(super) reachable_bases: GuardedVec<'a, Name>,
     /// Sorted, deduplicated set of ALL base `Kind::BodyCheck` names positively mapped to an
     /// outline item. Any planned task whose base name is absent from `mapped_bases` is retained
     /// conservatively (fail-closed — only positively-mapped unreachable items are pruned).
-    pub(super) mapped_bases: blaze_own::Vec<Name, &'a Frame>,
+    pub(super) mapped_bases: GuardedVec<'a, Name>,
 }
 
 /// Traits whose methods can be invoked implicitly by the compiler (drop glue, operators,
@@ -116,159 +243,9 @@ fn is_implicit_trait(name: &str) -> bool {
     )
 }
 
-#[inline]
-fn is_soundness_attr_name(name: &str, multi_segment: bool) -> bool {
-    matches!(
-        name,
-        "start" | "no_mangle" | "export_name" | "used" | "link_section" | "linkage"
-            | "global_allocator" | "panic_handler" | "alloc_error_handler"
-            | "lang" | "rustc_std_internal_symbol" | "ctor" | "dtor"
-    ) || (multi_segment && matches!(name, "main" | "entry"))
-}
-
-/// Recursively walks comma-separated attribute meta items inside `#[...]`, `unsafe(...)`, and
-/// `cfg_attr(<pred>, ...)` (to arbitrary nesting depth) to detect linker/runtime soundness roots.
-fn attr_meta_list_has_soundness_root(tokens: &[(blaze_lex::TokenKind, &str)]) -> bool {
-    use blaze_lex::TokenKind;
-    let mut start = 0usize;
-    let mut depth = 0u32;
-    let mut idx = 0usize;
-    while idx <= tokens.len() {
-        let at_split = if idx == tokens.len() {
-            true
-        } else {
-            match tokens[idx].0 {
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                    depth += 1;
-                    false
-                }
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                    depth = depth.saturating_sub(1);
-                    false
-                }
-                TokenKind::Comma if depth == 0 => true,
-                _ => false,
-            }
-        };
-        if at_split {
-            let item = &tokens[start..idx];
-            if attr_meta_item_has_soundness_root(item) {
-                return true;
-            }
-            start = idx + 1;
-        }
-        idx += 1;
-    }
-    false
-}
-
-fn attr_meta_item_has_soundness_root(item: &[(blaze_lex::TokenKind, &str)]) -> bool {
-    use blaze_lex::TokenKind;
-    if item.is_empty() {
-        return false;
-    }
-    let mut pos = 0usize;
-    let mut last_seg: Option<&str> = None;
-    let mut multi_seg = false;
-    while pos < item.len() {
-        match item[pos] {
-            (TokenKind::Ident | TokenKind::RawIdent, word) => {
-                let ident = word.strip_prefix("r#").unwrap_or(word);
-                last_seg = Some(ident);
-                pos += 1;
-            }
-            (TokenKind::Colon, _) => {
-                if last_seg.is_some() {
-                    multi_seg = true;
-                }
-                pos += 1;
-            }
-            _ => break,
-        }
-    }
-    let Some(seg) = last_seg else {
-        return false;
-    };
-    if is_soundness_attr_name(seg, multi_seg) {
-        return true;
-    }
-    if multi_seg || !matches!(seg, "unsafe" | "cfg_attr") {
-        return false;
-    }
-    if !matches!(item.get(pos), Some((TokenKind::OpenParen, _))) {
-        return false;
-    }
-    let inner_start = pos + 1;
-    let mut depth = 1u32;
-    let mut scan = inner_start;
-    let mut inner_end = item.len();
-    while scan < item.len() {
-        match item[scan].0 {
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    inner_end = scan;
-                    break;
-                }
-            }
-            _ => {}
-        }
-        scan += 1;
-    }
-    let inner = &item[inner_start..inner_end];
-    if seg == "unsafe" {
-        return attr_meta_list_has_soundness_root(inner);
-    }
-    // `cfg_attr(<predicate>, <attr1>, <attr2>, ...)`: skip the predicate up to the first depth-0 comma.
-    let mut pdepth = 0u32;
-    for (at, &(kind, _)) in inner.iter().enumerate() {
-        match kind {
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => pdepth += 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                pdepth = pdepth.saturating_sub(1);
-            }
-            TokenKind::Comma if pdepth == 0 => {
-                return attr_meta_list_has_soundness_root(&inner[at + 1..]);
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Returns `true` when an outer attribute marks a linker/runtime soundness root (`#[start]`,
-/// `#[no_mangle]`, `#[export_name]`, `#[used]`, `#[link_section]`, `#[global_allocator]`,
-/// `#[panic_handler]`, `#[alloc_error_handler]`, `#[lang]`, `#[ctor]`, `#[dtor]`,
-/// `#[unsafe(no_mangle)]`, arbitrarily nested `#[cfg_attr(..., cfg_attr(..., unsafe(no_mangle)))]`,
-/// or `#[tokio::main]` / `#[blaze::entry]`).
-pub(super) fn is_soundness_root_attr(attr_text: &str, frame: &Frame) -> bool {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-    let mut tokens: blaze_own::Vec<(TokenKind, &str), &Frame> = blaze_own::Vec::new_in(frame);
-    let mut pos = 0usize;
-    for tok in tokenize(attr_text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
-        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
-            continue;
-        }
-        if let Some(word) = attr_text.get(start..pos) {
-            tokens.push((tok.kind, word));
-        }
-    }
-    let slice = tokens.as_slice();
-    let Some(open) = slice.iter().position(|&(k, _)| k == TokenKind::OpenBracket) else {
-        return attr_meta_list_has_soundness_root(slice);
-    };
-    let Some(close) = slice.iter().rposition(|&(k, _)| k == TokenKind::CloseBracket) else {
-        return attr_meta_list_has_soundness_root(&slice[open + 1..]);
-    };
-    if close <= open {
-        return false;
-    }
-    attr_meta_list_has_soundness_root(&slice[open + 1..close])
-}
+// A custom derive or attribute can register a callback just like a linker attribute.
+// Use the same conservative classification as module demand.
+pub(super) use blaze_lazy_demand::attr_requires_eager_pull as is_soundness_root_attr;
 
 #[inline]
 fn is_ident_start_char(c: char) -> bool {
@@ -297,19 +274,14 @@ pub(super) fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a s
             while end < bytes.len() && bytes[end] != b'}' {
                 end += 1;
             }
-            if end < bytes.len()
-                && let Some(inner) = lit.get(inner_start..end)
-            {
-                let (arg_part, spec_part) = match inner.find(':') {
-                    Some(colon) => (&inner[..colon], Some(&inner[colon + 1..])),
+            if let Some(inner) = lit.get(inner_start..end).filter(|_| end < bytes.len()) {
+                let (arg_part, spec_part) = match inner.split_once(':') {
+                    Some((arg, spec)) => (arg, Some(spec)),
                     None => (inner, None),
                 };
                 // Format captures spell raw identifiers without their r# prefix.
                 let mut arg_chars = arg_part.chars();
-                if let Some(first) = arg_chars.next()
-                    && is_ident_start_char(first)
-                    && arg_chars.all(is_ident_continue_char)
-                {
+                if arg_chars.next().map_or(false, is_ident_start_char) && arg_chars.all(is_ident_continue_char) {
                     emit(arg_part);
                 }
                 if let Some(spec) = spec_part {
@@ -326,10 +298,10 @@ pub(super) fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a s
                                     break;
                                 }
                             }
-                            if matches!(chars.peek(), Some(&(_, '$')))
-                                && let Some(ident) = spec.get(start_idx..stop_idx)
-                            {
-                                emit(ident);
+                            if matches!(chars.peek(), Some(&(_, '$'))) {
+                                if let Some(ident) = spec.get(start_idx..stop_idx) {
+                                    emit(ident);
+                                }
                             }
                         }
                     }
@@ -351,67 +323,72 @@ fn scan_idents_in_slice<'a>(slice: &'a str, emit: &mut impl FnMut(&'a str)) {
         let start = pos;
         let len = usize::try_from(tok.len).unwrap_or(0);
         pos = pos.saturating_add(len);
-        match tok.kind {
-            TokenKind::Ident => {
-                if let Some(word) = slice.get(start..pos)
-                    && !is_rust_keyword(word)
-                {
-                    emit(word);
+        if let Some(word) = slice.get(start..pos) {
+            if tok.kind == TokenKind::Ident {
+                emit(word);
+            } else if tok.kind == TokenKind::RawIdent {
+                let unraw = word.strip_prefix("r#").unwrap_or(word);
+                if !unraw.is_empty() {
+                    emit(unraw);
                 }
+            } else if matches!(tok.kind, TokenKind::Literal { kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. }, .. }) {
+                scan_format_captures(word, emit);
             }
-            TokenKind::RawIdent => {
-                if let Some(word) = slice.get(start..pos) {
-                    let unraw = word.strip_prefix("r#").unwrap_or(word);
-                    if !unraw.is_empty() {
-                        emit(unraw);
-                    }
-                }
-            }
-            TokenKind::Literal { kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. }, .. } => {
-                if let Some(word) = slice.get(start..pos) {
-                    scan_format_captures(word, emit);
-                }
-            }
-            _ => {}
         }
     }
 }
 
 /// Extracts `orig as alias` rename edges from a `use` item's text into `aliases` as `(alias, orig)`.
-fn extract_use_aliases<'a>(use_text: &'a str, aliases: &mut blaze_own::Vec<(&'a str, &'a str), &Frame>) {
+fn extract_use_aliases<'a>(
+    use_text: &'a str,
+    aliases: &mut GuardedVec<'_, (&'a str, &'a str)>,
+    frame: &Frame,
+    mut imported: impl FnMut(&'a str),
+) {
     use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
     let mut pos = 0usize;
     let mut prev_ident: Option<&'a str> = None;
+    let mut prefixes: GuardedVec<'_, Option<&'a str>> = GuardedVec::new_in(frame.arena().alloc());
     let mut saw_as = false;
+    let mut in_path = false;
     for tok in tokenize(use_text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
         let len = usize::try_from(tok.len).unwrap_or(0);
         pos = pos.saturating_add(len);
-        match tok.kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
-            TokenKind::Ident | TokenKind::RawIdent => {
-                let Some(word) = use_text.get(start..pos) else { continue };
-                if saw_as {
-                    if let Some(orig) = prev_ident.take()
-                        && word != "_"
-                        && !is_rust_keyword(word)
-                        && !is_rust_keyword(orig)
-                    {
-                        // Check keywords before stripping r# so raw names remain valid on either side.
-                        aliases.push((blaze_scope::task::unraw(word), blaze_scope::task::unraw(orig)));
-                    }
-                    saw_as = false;
-                } else if word == "as" {
-                    saw_as = true;
-                } else {
-                    prev_ident = Some(word);
-                }
+        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            continue;
+        }
+        if matches!(tok.kind, TokenKind::Ident | TokenKind::RawIdent) {
+            let Some(word) = use_text.get(start..pos) else { continue };
+            if !in_path {
+                in_path = word == "use";
+                continue;
             }
-            _ => {
-                saw_as = false;
-                if matches!(tok.kind, TokenKind::Comma | TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace) {
-                    prev_ident = None;
+            let ident = blaze_scope::task::unraw(word);
+            imported(ident);
+            if saw_as {
+                if let Some(orig) = prev_ident.take().filter(|_| word != "_") {
+                    aliases.push((ident, orig));
                 }
+                saw_as = false;
+            } else if word == "as" {
+                saw_as = true;
+            } else if word == "self" {
+                // Each nested use tree inherits its enclosing path's last segment.
+                prev_ident = prefixes.last().copied().flatten().or(Some(ident));
+            } else {
+                prev_ident = Some(ident);
+            }
+        } else {
+            saw_as = false;
+            if tok.kind == TokenKind::OpenBrace {
+                let prefix = prev_ident.take().or_else(|| prefixes.last().copied().flatten());
+                prefixes.push(prefix);
+            } else if tok.kind == TokenKind::CloseBrace {
+                let _ = prefixes.pop();
+                prev_ident = None;
+            } else if matches!(tok.kind, TokenKind::Comma | TokenKind::Semi) {
+                prev_ident = None;
             }
         }
     }
@@ -419,12 +396,13 @@ fn extract_use_aliases<'a>(use_text: &'a str, aliases: &mut blaze_own::Vec<(&'a 
 
 pub(super) struct ParsedImplHeader<'a> {
     pub(super) trait_name: Option<&'a str>,
+    pub(super) explicit_foreign: bool,
     pub(super) uncertain: bool,
 }
 
 #[inline]
 fn is_arrow_gt(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
-    at > 0 && matches!(tokens[at - 1].0, blaze_lex::TokenKind::Minus | blaze_lex::TokenKind::Eq)
+    matches!(at.checked_sub(1).and_then(|i| tokens.get(i)), Some((blaze_lex::TokenKind::Minus | blaze_lex::TokenKind::Eq, _)))
 }
 
 #[inline]
@@ -439,11 +417,11 @@ fn is_path_prefix(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
 /// `Self` type or trait generic arguments into `header_types`.
 pub(super) fn parse_impl_header<'a>(
     sig: &'a str,
-    header_types: &mut blaze_own::Vec<&'a str, &Frame>,
+    header_types: &mut GuardedVec<'_, &'a str>,
     frame: &Frame,
 ) -> ParsedImplHeader<'a> {
     use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-    let mut tokens: blaze_own::Vec<(TokenKind, &'a str), &Frame> = blaze_own::Vec::new_in(frame);
+    let mut tokens: GuardedVec<'_, (TokenKind, &'a str)> = GuardedVec::new_in(frame.arena().alloc());
     let mut pos = 0usize;
     for tok in tokenize(sig, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
@@ -461,59 +439,53 @@ pub(super) fn parse_impl_header<'a>(
     let mut bracket_depth = 0u32;
     let mut found_impl = false;
     while idx < slice.len() {
-        match slice[idx] {
-            (TokenKind::OpenBracket, _) => bracket_depth += 1,
-            (TokenKind::CloseBracket, _) => bracket_depth = bracket_depth.saturating_sub(1),
-            (TokenKind::Ident, "impl") if bracket_depth == 0 => {
-                found_impl = true;
-                idx += 1;
-                break;
-            }
-            _ => {}
+        let (kind, word) = slice[idx];
+        if kind == TokenKind::OpenBracket {
+            bracket_depth += 1;
+        } else if kind == TokenKind::CloseBracket {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if kind == TokenKind::Ident && word == "impl" && bracket_depth == 0 {
+            found_impl = true;
+            idx += 1;
+            break;
         }
         idx += 1;
     }
     if !found_impl {
-        return ParsedImplHeader { trait_name: None, uncertain: true };
+        return ParsedImplHeader { trait_name: None, explicit_foreign: false, uncertain: true };
     }
-    let mut generic_params: blaze_own::Vec<&'a str, &Frame> = blaze_own::Vec::new_in(frame);
+    let mut generic_params: GuardedVec<'_, &'a str> = GuardedVec::new_in(frame.arena().alloc());
     let mut uncertain = false;
     if matches!(slice.get(idx), Some((TokenKind::Lt, _))) {
         let mut depth = 0u32;
         let mut paren_depth = 0u32;
         let mut expect_param = true;
         while idx < slice.len() {
-            match slice[idx] {
-                (TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => paren_depth += 1,
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                }
-                (TokenKind::Lt, _) if paren_depth == 0 => {
-                    depth += 1;
-                    if depth == 1 {
-                        expect_param = true;
-                    }
-                }
-                (TokenKind::Gt, _) if paren_depth == 0 && !is_arrow_gt(slice, idx) => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        idx += 1;
-                        break;
-                    }
-                }
-                (TokenKind::Comma, _) if depth == 1 && paren_depth == 0 => {
+            let (kind, word) = slice[idx];
+            if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                paren_depth += 1;
+            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+                paren_depth = paren_depth.saturating_sub(1);
+            } else if kind == TokenKind::Lt && paren_depth == 0 {
+                depth += 1;
+                if depth == 1 {
                     expect_param = true;
                 }
-                (TokenKind::Colon | TokenKind::Eq, _) if depth == 1 && paren_depth == 0 => {
+            } else if kind == TokenKind::Gt && paren_depth == 0 && !is_arrow_gt(slice, idx) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    idx += 1;
+                    break;
+                }
+            } else if kind == TokenKind::Comma && depth == 1 && paren_depth == 0 {
+                expect_param = true;
+            } else if matches!(kind, TokenKind::Colon | TokenKind::Eq) && depth == 1 && paren_depth == 0 {
+                expect_param = false;
+            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && depth == 1 && paren_depth == 0 && expect_param {
+                if word != "const" {
+                    generic_params.push(blaze_scope::task::unraw(word));
                     expect_param = false;
                 }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if depth == 1 && paren_depth == 0 && expect_param => {
-                    if word != "const" {
-                        generic_params.push(blaze_scope::task::unraw(word));
-                        expect_param = false;
-                    }
-                }
-                _ => {}
             }
             idx += 1;
         }
@@ -526,41 +498,40 @@ pub(super) fn parse_impl_header<'a>(
     let mut for_at: Option<usize> = None;
     let mut depth = 0u32;
     for at in head_start..slice.len() {
-        match slice[at] {
-            (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => depth += 1,
-            (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => depth = depth.saturating_sub(1),
-            (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                depth = depth.saturating_sub(1);
-            }
-            (TokenKind::Ident, "where") if depth == 0 => {
-                head_end = at;
-                break;
-            }
-            (TokenKind::Ident, "for") if depth == 0 && for_at.is_none() => {
-                for_at = Some(at);
-            }
-            _ => {}
+        let (kind, word) = slice[at];
+        if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+            depth += 1;
+        } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
+            depth = depth.saturating_sub(1);
+        } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+            depth = depth.saturating_sub(1);
+        } else if kind == TokenKind::Ident && word == "where" && depth == 0 {
+            head_end = at;
+            break;
+        } else if kind == TokenKind::Ident && word == "for" && depth == 0 && for_at.is_none() {
+            for_at = Some(at);
         }
     }
     if depth != 0 {
         uncertain = true;
     }
+    // Only inspect the outer path. A qualified argument in Local<dep::T>
+    // says nothing about the origin of Local itself.
+    let mut explicit_foreign = false;
     let trait_name = for_at.and_then(|for_idx| {
         let mut d = 0u32;
         let mut last = None;
-        for at in head_start..for_idx {
-            match slice[at] {
-                (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => d += 1,
-                (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => d = d.saturating_sub(1),
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    d = d.saturating_sub(1);
-                }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if d == 0 => {
-                    if !is_rust_keyword(word) {
-                        last = Some(blaze_scope::task::unraw(word));
-                    }
-                }
-                _ => {}
+        for (at, &(kind, word)) in slice.iter().enumerate().take(for_idx).skip(head_start) {
+            if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                d += 1;
+            } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
+                d = d.saturating_sub(1);
+            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+                d = d.saturating_sub(1);
+            } else if kind == TokenKind::Colon && d == 0 {
+                explicit_foreign = !matches!(slice.get(head_start), Some((_, "crate" | "self" | "super")));
+            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && d == 0 {
+                last = Some(blaze_scope::task::unraw(word));
             }
         }
         last
@@ -570,9 +541,7 @@ pub(super) fn parse_impl_header<'a>(
             return;
         }
         let ident = blaze_scope::task::unraw(word);
-        if !is_rust_keyword(word)
-            && !generic_params.iter().any(|&p| p == ident)
-            && trait_name != Some(ident)
+        if !generic_params.iter().any(|&p| p == ident)
             && !header_types.iter().any(|&t| t == ident)
         {
             header_types.push(ident);
@@ -581,31 +550,26 @@ pub(super) fn parse_impl_header<'a>(
     if let Some(for_idx) = for_at {
         // Collect concrete type arguments inside trait `<...>` (never module prefixes like `std::fmt`).
         let mut d = 0u32;
-        for at in head_start..for_idx {
-            match slice[at] {
-                (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => d += 1,
-                (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => d = d.saturating_sub(1),
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    d = d.saturating_sub(1);
-                }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if d > 0 => push_type_ident(at, word),
-                _ => {}
-            }
-        }
-        // Collect concrete type identifiers in the `Self` type (`for_idx + 1 .. head_end`).
-        for at in (for_idx + 1)..head_end {
-            if matches!(slice[at].0, TokenKind::Ident | TokenKind::RawIdent) {
-                push_type_ident(at, slice[at].1);
-            }
-        }
-    } else {
-        for at in head_start..head_end {
-            if matches!(slice[at].0, TokenKind::Ident | TokenKind::RawIdent) {
-                push_type_ident(at, slice[at].1);
+        for (at, &(kind, word)) in slice.iter().enumerate().take(for_idx).skip(head_start) {
+            if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                d += 1;
+            } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
+                d = d.saturating_sub(1);
+            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+                d = d.saturating_sub(1);
+            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && d > 0 {
+                push_type_ident(at, word);
             }
         }
     }
-    ParsedImplHeader { trait_name, uncertain }
+    let self_start = for_at.map_or(head_start, |at| at + 1);
+    for (at, &(kind, word)) in slice.iter().enumerate().take(head_end).skip(self_start) {
+        if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
+            push_type_ident(at, word);
+        }
+    }
+    uncertain |= for_at.is_some() && trait_name.is_none();
+    ParsedImplHeader { trait_name, explicit_foreign, uncertain }
 }
 
 #[inline]
@@ -618,7 +582,7 @@ fn range_in_sorted_by_key<'index, 'src, V>(
     &slice[lo..hi]
 }
 
-/// Pure sans-IO demand-driven BFS/Kahn reachability core (Rule 14): computes the exact set of
+/// Pure sans-IO demand-driven BFS/Kahn reachability core (Rule 14): computes a conservative set of
 /// base `Kind::BodyCheck` names in `files` transitively reachable from `entry_root` + `entry_items`
 /// and all runtime/linker soundness roots (`#[start]`, `#[no_mangle]`, `#[export_name]`,
 /// `#[used]`, `#[link_section]`, `#[global_allocator]`, `#[panic_handler]`,
@@ -633,6 +597,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     entry_items: &[&str],
     frame: &'f Frame,
 ) -> Option<ReachablePlan<'f>> {
+    use blaze_hash::{HashMap, HashSet};
     use blaze_surface::{Item, ItemIndex, ItemKind};
 
     struct Node<'a> {
@@ -644,32 +609,42 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         base_body_name: Option<Name>,
     }
 
-    struct ImplInfo<'a> {
+    struct ImplInfo {
         node_id: usize,
-        trait_name: Option<&'a str>,
-        implicit_trait: bool,
-        has_local_type: bool,
-        has_member_macro: bool,
+        trait_ready: bool,
+        type_ready: bool,
     }
 
     let entry_file_name = Name::file(entry_root.as_bytes());
-    let total_entries: usize = files.iter().map(|f| f.view.len()).sum();
-    let mut nodes: blaze_own::Vec<Node<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
-    let mut by_ident: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
-    let mut defined_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut use_aliases: blaze_own::Vec<(&'a str, &'a str), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut impl_nodes: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut mapped_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let total_entries = files.iter().try_fold(0usize, |sum, file| sum.checked_add(file.view.len()))?;
+    let alloc = frame.arena().alloc();
+    let mut nodes: GuardedVec<'f, Node<'a>> = GuardedVec::with_capacity_in(total_entries, alloc);
+    let mut by_ident: GuardedVec<'f, (&'a str, usize)> = GuardedVec::with_capacity_in(total_entries, alloc);
+    let mut defined_types: HashSet<&'a str, &'f Frame> = HashSet::new_in(frame);
+    let mut defined_traits = blaze_own::BTreeSet::new_in(frame);
+    let mut imported = blaze_own::BTreeSet::new_in(frame);
+    let mut aliases_by_target: HashMap<&'a str, GuardedVec<'f, &'a str>, &'f Frame> = HashMap::new_in(frame);
+    let mut use_aliases: GuardedVec<'f, (&'a str, &'a str)> = GuardedVec::new_in(alloc);
+    let mut impl_nodes: GuardedVec<'f, usize> = GuardedVec::with_capacity_in(total_entries, alloc);
+    let mut mapped_bases: GuardedVec<'f, Name> = GuardedVec::with_capacity_in(total_entries, alloc);
 
     // Step A: Build item table & symbol indexes from `FileItemsView` headers (0 body lexing!).
     for (fi, file) in files.iter().enumerate() {
         let base_node = nodes.len();
         for (raw_idx, entry) in file.view.items().enumerate() {
-            let item_idx = ItemIndex(u32::try_from(raw_idx).unwrap_or(u32::MAX));
+            let Ok(index) = u32::try_from(raw_idx) else { return None };
+            let item_idx = ItemIndex(index);
             let item = entry.item;
             let unraw = blaze_scope::task::unraw(entry.name);
-            let parent = item.parent.map(|p| base_node + p.at());
-            let end_node = base_node + item.end.at();
+            let parent = match item.parent {
+                Some(p) => {
+                    let id = base_node.checked_add(p.at())?;
+                    if id >= nodes.len() { return None; }
+                    Some(id)
+                }
+                None => None,
+            };
+            let end_node = base_node.checked_add(item.end.at())?;
             let base_body_name = if !file.body_parts.is_empty()
                 && (crate::work::checked_body_view(file.view, &item).is_some()
                     || crate::work::expansion_entry_view(file.view, &item, file.text))
@@ -708,19 +683,31 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                 | ItemKind::TraitAlias
                 | ItemKind::MacroRules
                 | ItemKind::Macro2 => {
-                    if !unraw.is_empty() {
-                        by_ident.push((unraw, node_id));
+                    if unraw.is_empty() {
+                        continue;
                     }
-                    if matches!(item.kind(), ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias)
-                        && !unraw.is_empty()
-                    {
+                    by_ident.push((unraw, node_id));
+                    if matches!(item.kind(), ItemKind::Struct | ItemKind::Enum | ItemKind::Union) {
                         defined_types.insert(unraw);
+                    } else if matches!(item.kind(), ItemKind::Trait | ItemKind::TraitAlias) {
+                        defined_traits.insert(unraw);
+                    } else if item.kind() == ItemKind::TypeAlias
+                        && parent.map_or(true, |p| nodes[p].item.kind() == ItemKind::Module)
+                    {
+                        // Keep every possible target of an ambiguous spelling.
+                        if let Some(full) = item.range.get(file.text) {
+                            scan_idents_in_slice(full, &mut |name| {
+                                if name != unraw {
+                                    aliases_by_target.entry(name)
+                                        .or_insert_with(|| GuardedVec::new_in(alloc))
+                                        .push(unraw);
+                                }
+                            });
+                        }
                     }
                 }
                 ItemKind::Variant => {
-                    if !unraw.is_empty()
-                        && let Some(enum_node) = parent
-                    {
+                    if let Some(enum_node) = parent.filter(|_| !unraw.is_empty()) {
                         by_ident.push((unraw, enum_node));
                     }
                 }
@@ -729,10 +716,15 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                 }
                 ItemKind::Use => {
                     if let Some(use_slice) = item.range.get(file.text) {
-                        extract_use_aliases(use_slice, &mut use_aliases);
+                        // Program demand can span crates. A same-named trait elsewhere
+                        // in the input doesn't prove an imported trait is local.
+                        extract_use_aliases(use_slice, &mut use_aliases, frame, |name| {
+                            imported.insert((fi, name));
+                        });
                     }
                 }
-                _ => {}
+                ItemKind::Module | ItemKind::ExternCrate | ItemKind::Field | ItemKind::ExternBlock
+                | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => {}
             }
         }
     }
@@ -740,8 +732,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     mapped_bases.dedup();
     if mapped_bases.is_empty() {
         return Some(ReachablePlan {
-            root_bases: blaze_own::Vec::new_in(frame),
-            reachable_bases: blaze_own::Vec::new_in(frame),
+            root_bases: GuardedVec::new_in(alloc),
+            reachable_bases: GuardedVec::new_in(alloc),
             mapped_bases,
         });
     }
@@ -750,37 +742,54 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     by_ident.dedup();
     use_aliases.sort_unstable();
     use_aliases.dedup();
+    for &(alias, target) in &use_aliases {
+        aliases_by_target.entry(target).or_insert_with(|| GuardedVec::new_in(alloc)).push(alias);
+    }
+
+    // A header can wait for a type event iff it names a concrete local type
+    // or an alias leading to one. Compute this once, even for cyclic renames.
+    let mut pending_types: GuardedVec<'f, &'a str> = GuardedVec::new_in(alloc);
+    pending_types.extend_from_iter(defined_types.iter().copied());
+    let mut local_types = HashSet::new_in(frame);
+    while let Some(name) = pending_types.pop() {
+        if local_types.insert(name) {
+            if let Some(aliases) = aliases_by_target.get(name) {
+                pending_types.extend_from_slice(aliases.as_slice());
+            }
+        }
+    }
 
     // Index `impl` blocks by header type/trait names (lexing ONLY the tiny impl signature!),
     // resolving trait aliases through `use_aliases` so `use core::ops::Drop as Cleanup; impl Cleanup for Guard`
     // is still classified as an implicit trait.
-    let mut impl_infos: blaze_own::Vec<ImplInfo<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
-    let mut impls_by_type: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut impls_by_trait: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut header_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut alias_stack: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut alias_seen: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    let mut impl_infos: GuardedVec<'f, ImplInfo> = GuardedVec::with_capacity_in(impl_nodes.len(), alloc);
+    let mut impls_by_type: HashMap<&'a str, GuardedVec<'f, usize>, &'f Frame> = HashMap::new_in(frame);
+    let mut impls_by_trait: GuardedVec<'f, (&'a str, usize)> = GuardedVec::with_capacity_in(impl_nodes.len(), alloc);
+    let mut header_types: GuardedVec<'f, &'a str> = GuardedVec::new_in(frame.arena().alloc());
+    let mut alias_stack: GuardedVec<'f, &'a str> = GuardedVec::with_capacity_in(use_aliases.len() + 1, alloc);
+    let mut alias_seen = blaze_own::BTreeSet::new_in(frame);
     for &node_id in impl_nodes.iter() {
-        let node = &nodes[node_id];
-        let file = &files[node.file_idx];
-        let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
+        let node = nodes.get(node_id)?;
+        let file = files.get(node.file_idx)?;
+        let sig_slice = node.item.in_file(node.item.signature).get(file.text)?;
         header_types.clear();
         let parsed = parse_impl_header(sig_slice, &mut header_types, frame);
         let trait_name = parsed.trait_name;
         let impl_idx = impl_infos.len();
-        let mut implicit_trait = parsed.uncertain;
+        // A dependency can call these methods without any local call-site token.
+        // Only a positively local trait can wait for the trait side of the join.
+        let mut external_trait = parsed.uncertain || parsed.explicit_foreign;
         if let Some(tr) = trait_name {
-            alias_stack.clear();
             alias_seen.clear();
             alias_stack.push(tr);
             while let Some(cur) = alias_stack.pop() {
                 if !alias_seen.insert(cur) {
                     continue;
                 }
-                impls_by_trait.push((cur, impl_idx));
-                if is_implicit_trait(cur) {
-                    implicit_trait = true;
+                if !defined_traits.contains(cur) || imported.contains(&(node.file_idx, cur)) || is_implicit_trait(cur) {
+                    external_trait = true;
                 }
+                impls_by_trait.push((cur, impl_idx));
                 for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), cur) {
                     alias_stack.push(orig);
                 }
@@ -788,74 +797,62 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         }
         let has_member_macro = (node_id + 1..node.end_node.min(nodes.len()))
             .any(|child| nodes[child].item.kind() == ItemKind::MacroCall && nodes[child].base_body_name.is_some());
+        // Store only direct edges. Many impls can share the same alias.
         let mut has_local_type = false;
-        for &ty_ident in header_types.iter() {
-            if defined_types.contains(ty_ident) {
+        for &ident in &header_types {
+            if local_types.contains(ident) {
                 has_local_type = true;
+                impls_by_type.entry(ident).or_insert_with(|| GuardedVec::new_in(alloc)).push(impl_idx);
             }
-            impls_by_type.push((ty_ident, impl_idx));
         }
         impl_infos.push(ImplInfo {
             node_id,
-            trait_name,
-            implicit_trait,
-            has_local_type,
-            has_member_macro,
+            trait_ready: external_trait || has_member_macro,
+            type_ready: !has_local_type,
         });
     }
 
-    impls_by_type.sort_unstable();
-    impls_by_type.dedup();
     impls_by_trait.sort_unstable();
     impls_by_trait.dedup();
 
     // Step B: Seed Wave 0 (entry points + linker/runtime soundness roots).
-    let mut visited_nodes = blaze_own::Vec::from_elem_in(false, nodes.len(), frame);
-    let mut activated_impls = blaze_own::Vec::from_elem_in(false, impl_infos.len(), frame);
+    let mut visited_nodes = GuardedVec::with_capacity_in(nodes.len(), alloc);
+    visited_nodes.resize(nodes.len(), false);
     let mut visited_idents: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut reached_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut reached_traits: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut next_frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut pending_idents: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
+    // Now the local closure doubles as the set of type events still to fire.
+    let mut unreached_types = local_types;
+    let mut frontier: GuardedVec<'f, usize> = GuardedVec::with_capacity_in(nodes.len(), alloc);
+    let mut next_frontier: GuardedVec<'f, usize> = GuardedVec::with_capacity_in(nodes.len(), alloc);
+    let mut pending_idents: GuardedVec<'f, &'a str> = GuardedVec::new_in(alloc);
 
-    let seed_node = |node_id: usize, visited_nodes: &mut [bool], frontier: &mut blaze_own::Vec<usize, &'f Frame>| {
-        if let Some(slot) = visited_nodes.get_mut(node_id)
-            && !*slot
-        {
+    let seed_node = |node_id: usize, visited_nodes: &mut [bool], frontier: &mut GuardedVec<'f, usize>| {
+        if let Some(slot) = visited_nodes.get_mut(node_id).filter(|slot| !**slot) {
             *slot = true;
             frontier.push(node_id);
         }
     };
 
-    let activate_impl = |impl_idx: usize,
-                         impl_infos: &[ImplInfo<'a>],
-                         nodes: &[Node<'a>],
-                         activated_impls: &mut [bool],
-                         visited_nodes: &mut [bool],
-                         target_frontier: &mut blaze_own::Vec<usize, &'f Frame>| {
-        if activated_impls[impl_idx] {
-            return;
-        }
-        activated_impls[impl_idx] = true;
-        let impl_node = impl_infos[impl_idx].node_id;
-        let end = nodes[impl_node].end_node.min(nodes.len());
-        if !visited_nodes[impl_node] {
-            visited_nodes[impl_node] = true;
-            target_frontier.push(impl_node);
-        }
-        for child in (impl_node + 1)..end {
-            if nodes[child].base_body_name.is_some() && !visited_nodes[child] {
-                visited_nodes[child] = true;
-                target_frontier.push(child);
+    // Each side becomes ready at most once. An impl with no concrete local
+    // type (including a blanket impl) has no type event to wait for.
+    let activate_impl = |info: &ImplInfo, visited: &mut [bool], wave: &mut GuardedVec<'f, usize>| -> Option<()> {
+        if info.trait_ready && info.type_ready {
+            let id = info.node_id;
+            seed_node(id, visited, wave);
+            for child in (id + 1)..nodes.get(id)?.end_node.min(nodes.len()) {
+                if nodes[child].base_body_name.is_some() || nodes[child].item.kind() == ItemKind::TypeAlias {
+                    seed_node(child, visited, wave);
+                }
             }
         }
+        Some(())
     };
 
+    let mut entry_items = GuardedVec::from_slice_in(entry_items, alloc);
+    entry_items.sort_unstable();
     let mut entry_file_has_bodies = false;
     let mut entry_fn_seeded = false;
     for (node_id, node) in nodes.iter().enumerate() {
-        let file = &files[node.file_idx];
+        let file = files.get(node.file_idx)?;
         let is_entry_file = file.name == entry_file_name || file.path == entry_root;
         if is_entry_file && node.base_body_name.is_some() {
             entry_file_has_bodies = true;
@@ -863,8 +860,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         let mut is_root = false;
         if is_entry_file
             && node.item.kind() == ItemKind::Function
-            && entry_items.contains(&node.name)
-            && node.parent.is_none_or(|p| nodes[p].item.kind() == ItemKind::Module)
+            && entry_items.binary_search(&node.name).is_ok()
+            && node.parent.map_or(true, |p| nodes[p].item.kind() == ItemKind::Module)
         {
             is_root = true;
             entry_fn_seeded = true;
@@ -886,61 +883,37 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         }
     }
 
-    // Handle re-exported entry point in `entry_root` independently of attribute roots
-    // (e.g. `mod inner; pub use inner::entry as alias; pub use alias as main;`), following
-    // alias chains to a fixed point.
+    // A glob re-export need not spell the entry name anywhere in the root.
+    // Follow the requested names and all their renames even if other roots exist.
     if !entry_fn_seeded {
-        for node in nodes.iter() {
-            let file = &files[node.file_idx];
-            if (file.name == entry_file_name || file.path == entry_root)
-                && node.item.kind() == ItemKind::Use
-                && let Some(use_slice) = node.item.range.get(file.text)
-            {
-                scan_idents_in_slice(use_slice, &mut |ident| {
-                    if entry_items.contains(&ident) {
-                        pending_idents.push(ident);
-                    }
-                });
-            }
-        }
         alias_seen.clear();
-        for &seed_ident in pending_idents.iter() {
-            alias_stack.clear();
-            alias_stack.push(seed_ident);
-            while let Some(ident) = alias_stack.pop() {
-                if !alias_seen.insert(ident) {
-                    continue;
-                }
-                for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), ident) {
-                    alias_stack.push(orig);
-                }
-                for &(_, target) in range_in_sorted_by_key(by_ident.as_slice(), ident) {
-                    seed_node(target, visited_nodes.as_mut_slice(), &mut frontier);
-                }
+        while let Some(ident) = entry_items.pop() {
+            if !alias_seen.insert(ident) {
+                continue;
+            }
+            for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), ident) {
+                entry_items.push(orig);
+            }
+            for &(_, target) in range_in_sorted_by_key(by_ident.as_slice(), ident) {
+                seed_node(target, visited_nodes.as_mut_slice(), &mut frontier);
             }
         }
-        pending_idents.clear();
     }
 
-    for (impl_idx, info) in impl_infos.iter().enumerate() {
-        if info.implicit_trait && !info.has_local_type {
-            activate_impl(
-                impl_idx,
-                impl_infos.as_slice(),
-                nodes.as_slice(),
-                activated_impls.as_mut_slice(),
-                visited_nodes.as_mut_slice(),
-                &mut frontier,
-            );
-        }
+    for info in &impl_infos {
+        activate_impl(info, visited_nodes.as_mut_slice(), &mut frontier)?;
     }
 
     if frontier.is_empty() && entry_file_has_bodies {
         return None;
     }
 
-    let mut root_bases = blaze_own::Vec::new_in(frame);
-    root_bases.extend(frontier.iter().filter_map(|&id| nodes[id].base_body_name));
+    let mut root_bases = GuardedVec::new_in(alloc);
+    for &id in &frontier {
+        if let Some(name) = nodes.get(id)?.base_body_name {
+            root_bases.push(name);
+        }
+    }
     root_bases.sort_unstable();
     root_bases.dedup();
 
@@ -950,78 +923,31 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         pending_idents.clear();
 
         for &node_id in frontier.iter() {
-            let node = &nodes[node_id];
-            let file = &files[node.file_idx];
+            let node = nodes.get(node_id)?;
+            let file = files.get(node.file_idx)?;
 
-            if let Some(parent_id) = node.parent
-                && nodes[parent_id].item.kind() == ItemKind::Impl
-                && !visited_nodes[parent_id]
-            {
-                visited_nodes[parent_id] = true;
-                next_frontier.push(parent_id);
+            if let Some(parent_id) = node.parent.filter(|&id| {
+                matches!(nodes[id].item.kind(), ItemKind::Impl | ItemKind::Trait)
+            }) {
+                seed_node(parent_id, visited_nodes.as_mut_slice(), &mut next_frontier);
             }
 
             match node.item.kind() {
-                ItemKind::Impl => {
-                    let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
-                    scan_idents_in_slice(sig_slice, &mut |ident| pending_idents.push(ident));
-                }
-                ItemKind::Trait | ItemKind::TraitAlias => {
-                    // Activate default-method / associated-const bodies on any reached trait.
-                    let end = node.end_node.min(nodes.len());
-                    for child in (node_id + 1)..end {
-                        if nodes[child].base_body_name.is_some() && !visited_nodes[child] {
-                            visited_nodes[child] = true;
-                            next_frontier.push(child);
-                        }
-                    }
-                    if !node.name.is_empty() && reached_traits.insert(node.name) {
-                        for &(_, impl_idx) in range_in_sorted_by_key(impls_by_trait.as_slice(), node.name) {
-                            let info = &impl_infos[impl_idx];
-                            if !info.has_local_type
-                                || info.implicit_trait
-                                || impls_by_type
-                                    .iter()
-                                    .any(|&(ty, idx)| idx == impl_idx && reached_types.contains(ty))
-                            {
-                                activate_impl(
-                                    impl_idx,
-                                    impl_infos.as_slice(),
-                                    nodes.as_slice(),
-                                    activated_impls.as_mut_slice(),
-                                    visited_nodes.as_mut_slice(),
-                                    &mut next_frontier,
-                                );
+                ItemKind::Impl | ItemKind::Trait | ItemKind::TraitAlias => {
+                    // Include required method signatures and associated types, even
+                    // when they have no body task. The trait header names supertraits.
+                    if node.item.kind() == ItemKind::Trait {
+                        for child in (node_id + 1)..node.end_node.min(nodes.len()) {
+                            if nodes[child].parent == Some(node_id) {
+                                seed_node(child, visited_nodes.as_mut_slice(), &mut next_frontier);
                             }
                         }
                     }
-                    let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
+                    let sig_slice = node.item.in_file(node.item.signature).get(file.text)?;
                     scan_idents_in_slice(sig_slice, &mut |ident| pending_idents.push(ident));
                 }
-                ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias => {
-                    if !node.name.is_empty() && reached_types.insert(node.name) {
-                        for &(_, impl_idx) in range_in_sorted_by_key(impls_by_type.as_slice(), node.name) {
-                            let info = &impl_infos[impl_idx];
-                            if info.implicit_trait
-                                || info.has_member_macro
-                                || info.trait_name.is_some_and(|tr| reached_traits.contains(tr))
-                            {
-                                activate_impl(
-                                    impl_idx,
-                                    impl_infos.as_slice(),
-                                    nodes.as_slice(),
-                                    activated_impls.as_mut_slice(),
-                                    visited_nodes.as_mut_slice(),
-                                    &mut next_frontier,
-                                );
-                            }
-                        }
-                    }
-                    if let Some(full) = node.item.range.get(file.text) {
-                        scan_idents_in_slice(full, &mut |ident| pending_idents.push(ident));
-                    }
-                }
-                ItemKind::Function
+                ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias
+                | ItemKind::Function
                 | ItemKind::Const
                 | ItemKind::Static
                 | ItemKind::MacroCall
@@ -1031,7 +957,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                         scan_idents_in_slice(full, &mut |ident| pending_idents.push(ident));
                     }
                 }
-                _ => {}
+                ItemKind::Module | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant
+                | ItemKind::Field | ItemKind::ExternBlock | ItemKind::Error | ItemKind::Unhandled => {}
             }
         }
 
@@ -1046,51 +973,36 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                     alias_stack.push(orig);
                 }
                 for &(_, target) in range_in_sorted_by_key(by_ident.as_slice(), ident) {
-                    if !visited_nodes[target] {
-                        visited_nodes[target] = true;
-                        next_frontier.push(target);
+                    seed_node(target, visited_nodes.as_mut_slice(), &mut next_frontier);
+                }
+                for &(_, idx) in range_in_sorted_by_key(impls_by_trait.as_slice(), ident) {
+                    let info = impl_infos.get_mut(idx)?;
+                    if !info.trait_ready {
+                        info.trait_ready = true;
+                        activate_impl(info, visited_nodes.as_mut_slice(), &mut next_frontier)?;
                     }
                 }
-                if !range_in_sorted_by_key(impls_by_trait.as_slice(), ident).is_empty()
-                    && reached_traits.insert(ident)
-                {
-                    for &(_, impl_idx) in range_in_sorted_by_key(impls_by_trait.as_slice(), ident) {
-                        let info = &impl_infos[impl_idx];
-                        if !info.has_local_type
-                            || info.implicit_trait
-                            || impls_by_type
-                                .iter()
-                                .any(|&(ty, idx)| idx == impl_idx && reached_types.contains(ty))
-                        {
-                            activate_impl(
-                                impl_idx,
-                                impl_infos.as_slice(),
-                                nodes.as_slice(),
-                                activated_impls.as_mut_slice(),
-                                visited_nodes.as_mut_slice(),
-                                &mut next_frontier,
-                            );
-                        }
-                    }
+                if defined_types.contains(ident) {
+                    pending_types.push(ident);
                 }
-                if !range_in_sorted_by_key(impls_by_type.as_slice(), ident).is_empty()
-                    && reached_types.insert(ident)
-                {
-                    for &(_, impl_idx) in range_in_sorted_by_key(impls_by_type.as_slice(), ident) {
-                        let info = &impl_infos[impl_idx];
-                        if info.implicit_trait
-                            || info.has_member_macro
-                            || info.trait_name.is_some_and(|tr| reached_traits.contains(tr))
-                        {
-                            activate_impl(
-                                impl_idx,
-                                impl_infos.as_slice(),
-                                nodes.as_slice(),
-                                activated_impls.as_mut_slice(),
-                                visited_nodes.as_mut_slice(),
-                                &mut next_frontier,
-                            );
-                        }
+            }
+        }
+
+        // Reverse aliases unlock impls only. Treating them as lexical uses
+        // would also pull in unrelated functions and traits of the same name.
+        while let Some(name) = pending_types.pop() {
+            if !unreached_types.remove(name) {
+                continue;
+            }
+            if let Some(aliases) = aliases_by_target.get(name) {
+                pending_types.extend_from_slice(aliases.as_slice());
+            }
+            if let Some(indices) = impls_by_type.get(name) {
+                for &idx in indices {
+                    let info = impl_infos.get_mut(idx)?;
+                    if !info.type_ready {
+                        info.type_ready = true;
+                        activate_impl(info, visited_nodes.as_mut_slice(), &mut next_frontier)?;
                     }
                 }
             }
@@ -1100,11 +1012,9 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     }
 
     // Step D: Collect sorted base `Kind::BodyCheck` names for every reached body-bearing node.
-    let mut reachable_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
-    for (node_id, node) in nodes.iter().enumerate() {
-        if visited_nodes[node_id]
-            && let Some(base_name) = node.base_body_name
-        {
+    let mut reachable_bases: GuardedVec<'f, Name> = GuardedVec::new_in(alloc);
+    for (node, &visited) in nodes.iter().zip(visited_nodes.iter()) {
+        if let Some(base_name) = node.base_body_name.filter(|_| visited) {
             reachable_bases.push(base_name);
         }
     }
@@ -1122,12 +1032,34 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
 
 #[cfg(test)]
 #[test]
-fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
-    let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
-    let mut aliases = blaze_own::Vec::new_in(&frame);
-    extract_use_aliases("use crate::{r#as as r#type, r#match as invoke};", &mut aliases);
+fn impl_paths_distinguish_trait_qualification_from_nested_types() -> Result<(), bstd::mem::MemError> {
+    let frame = Frame::new(bstd::mem::Tag::Query)?;
+    let mut types = GuardedVec::new_in(frame.arena().alloc());
+    for (sig, foreign) in [
+        ("impl ::dep::Callback for &Local", true),
+        ("impl dep::Callback for [Local]", true),
+        ("impl crate::Callback for [Local; N]", false),
+        ("impl self::Callback for (Local, u32)", false),
+        ("impl super::Callback for fn() -> Local", false),
+        ("impl Callback<dep::Arg> for Local", false),
+        ("impl dep::Local for Local", true),
+    ] {
+        types.clear();
+        let parsed = parse_impl_header(sig, &mut types, &frame);
+        assert_eq!(parsed.explicit_foreign, foreign, "{sig}");
+        assert!(!parsed.uncertain && types.contains(&"Local"), "{sig}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn raw_keywords_survive_alias_lookup_and_impl_indexing() -> Result<(), bstd::mem::MemError> {
+    let frame = Frame::new(bstd::mem::Tag::Query)?;
+    let mut aliases = GuardedVec::new_in(frame.arena().alloc());
+    extract_use_aliases("use crate::{r#as as r#type, r#match as invoke};", &mut aliases, &frame, |_| {});
     aliases.sort_unstable();
-    let mut called = blaze_own::Vec::new_in(&frame);
+    let mut called = GuardedVec::new_in(frame.arena().alloc());
     scan_idents_in_slice("r#type(); invoke();", &mut |ident| {
         for &(_, original) in range_in_sorted_by_key(aliases.as_slice(), ident) {
             called.push(original);
@@ -1135,13 +1067,24 @@ fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
     });
     assert_eq!(called.as_slice(), &["as", "match"]);
 
-    let mut types = blaze_own::Vec::new_in(&frame);
+    let mut types = GuardedVec::new_in(frame.arena().alloc());
     let parsed = parse_impl_header("impl<r#const> r#trait for r#struct<r#const>", &mut types, &frame);
     assert_eq!(parsed.trait_name, Some("trait"));
     assert!(!parsed.uncertain);
     assert_eq!(types.as_slice(), &["struct"]);
 
-    let mut captures = blaze_own::Vec::new_in(&frame);
+    let mut captures = GuardedVec::new_in(frame.arena().alloc());
     scan_format_captures("{type:match$.loop$}", &mut |name| captures.push(name));
     assert_eq!(captures.as_slice(), &["type", "match", "loop"]);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn self_aliases_follow_nested_use_prefixes() -> Result<(), bstd::mem::MemError> {
+    let frame = Frame::new(bstd::mem::Tag::Query)?;
+    let mut aliases = GuardedVec::new_in(frame.arena().alloc());
+    extract_use_aliases("use foo::{Bar::{self as Baz, union as call}, self as parent};", &mut aliases, &frame, |_| {});
+    assert_eq!(aliases.as_slice(), &[("Baz", "Bar"), ("call", "union"), ("parent", "foo")]);
+    Ok(())
 }

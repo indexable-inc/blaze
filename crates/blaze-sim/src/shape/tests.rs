@@ -3,7 +3,7 @@
 
 #[cfg(feature = "edge-first")]
 mod edge_first {
-    use blaze_own::testing::TestHeap;
+    use blaze_own::{DropWith, testing::heap};
     use blaze_rng::SplitMix64;
 
     use crate::search::{Broke, Config, Origin, Verdict};
@@ -16,6 +16,30 @@ mod edge_first {
     /// A recorded tape on `seed`'s stream.
     fn seeded(seed: u64) -> Tape {
         Tape::new(&[], Tail::Seeded(SplitMix64::new(seed)), Tape::MOST_CHOICES)
+    }
+
+    #[test]
+    fn ordered_lists_and_swarms_refuse_invalid_bounds() {
+        let alloc = crate::root_alloc();
+        let tape = Tape::calm();
+        let list = with alloc = alloc {
+            let Some(list) = tape.vec_ordered(2..=2, "list", |_| 7u8, u8::cmp) else {
+                panic!("fixed length");
+            };
+            list
+        };
+        let matches_draw = list.as_slice() == &[7, 7];
+        list.drop_with(alloc);
+        assert!(matches_draw, "the ordered list must contain both draws");
+        let empty = core::ops::RangeInclusive::new(2, 1);
+        with alloc = alloc {
+            if let Some(list) = tape.vec_ordered(empty, "empty", |_| 7u8, u8::cmp) {
+                list.drop_with(alloc);
+                panic!("an empty range cannot produce a list");
+            }
+        }
+        assert!(tape.swarm(&[], "empty").is_none());
+        assert!(tape.swarm(&["kind"; 65], "too many").is_none());
     }
 
     fn has_equal_pair(keys: &[u64]) -> bool {
@@ -82,7 +106,7 @@ mod edge_first {
         let lists = subject.vec(0..=32, "keys", |tape| {
             (tape.next_u64("key"), tape.vec(0..=3, "inner", |tape| tape.below(4, "small")))
         });
-        let swarm = subject.swarm(&KINDS, "kinds");
+        let Some(swarm) = subject.swarm(&KINDS, "kinds") else { panic!("three kinds") };
         let ops = subject.vec(0..=16, "ops", |tape| tape.op(&swarm, "op"));
         Drawn { lists, on: [swarm.is_on(0), swarm.is_on(1), swarm.is_on(2)], ops }
     }
@@ -104,9 +128,8 @@ mod edge_first {
             }
             let mut record = Record::new();
             subject.finish(&mut record);
-            let mut values = blaze_own::Vec::new_in(TestHeap);
-            record.values_in(&mut values);
-            let again = draw_all(&Tape::replay(&values));
+            let replay = crate::tests::with_replay_values(&record, Tape::replay);
+            let again = draw_all(&replay);
             if again == first {
                 Ok(())
             } else {
@@ -135,15 +158,16 @@ mod edge_first {
         let Verdict::Failed(failed) = &verdict else {
             panic!("no case of {} repeated a key: {verdict:?}", Config::DEFAULT.cases)
         };
-        let mut values = blaze_own::Vec::new_in(TestHeap);
-        failed.least.values_in(&mut values);
-        let keys = keys_of(&Tape::replay(&values));
-        let first = usize::try_from(failed.first_len).expect("a `u32` fits a 64-bit `usize`");
+        let replay = crate::tests::with_replay_values(&failed.least, Tape::replay);
+        let keys = keys_of(&replay);
+        let Ok(first) = usize::try_from(failed.first_len) else {
+            panic!("a u32 fits a 64-bit usize");
+        };
         println!(
             "shrunk from {first} to {} choices: keys {keys:?}",
             failed.least.choices.len()
         );
-        assert!(has_equal_pair(&keys), "the least tape {values:?} lost the repeat: {keys:?}");
+        assert!(has_equal_pair(&keys), "the least tape {:?} lost the repeat: {keys:?}", failed.least);
         assert!(
             failed.least.choices.len() < first,
             "the least tape ({} choices) is not smaller than the first failure ({first})",
@@ -183,7 +207,7 @@ mod edge_first {
     /// Operations drawn key first, kind last, so a neighbour replay of an insert is a remove of
     /// the same key. The oracle: after each operation the map holds the key iff the model does.
     fn map_case(tape: &Tape, repetition: Repetition) -> Result<(), Broke> {
-        let swarm = tape.swarm(&KINDS, "map ops");
+        let Some(swarm) = tape.swarm(&KINDS, "map ops") else { panic!("three kinds") };
         let ops = vec_shaped(
             tape,
             0..=64,
@@ -196,22 +220,27 @@ mod edge_first {
             repetition,
         );
         let mut map = CountingMap::default();
-        let mut model: Vec<u64, TestHeap> = Vec::new_in(TestHeap);
+        let alloc = heap().alloc();
+        let mut model = blaze_own::cap::Vec::new();
         for (at, &(kind, key)) in ops.iter().enumerate() {
             match kind {
                 0 => {
                     map.insert(key);
                     if !model.contains(&key) {
-                        model.push(key);
+                        with alloc = alloc {
+                            model.push(key);
+                        }
                     }
                 }
                 1 => {
                     map.remove(key);
-                    model.retain(|held| *held != key);
+                    model.retain_mut(|held| *held != key);
                 }
                 _ => {}
             }
-            if map.contains(key) != model.contains(&key) {
+            let held = model.contains(&key);
+            if map.contains(key) != held {
+                model.drop_with(alloc);
                 let names: Vec<String> = ops[..=at]
                     .iter()
                     .map(|&(kind, key)| format!("{} {key}", KINDS[kind]))
@@ -219,11 +248,12 @@ mod edge_first {
                 return Err(Broke::Oracle(format!(
                     "key {key} is in the map: {}, in the model: {}, after [{}]",
                     map.contains(key),
-                    model.contains(&key),
+                    held,
                     names.join(", ")
                 )));
             }
         }
+        model.drop_with(alloc);
         Ok(())
     }
 
@@ -261,10 +291,11 @@ mod edge_first {
         let mut seen = [0u32; 8];
         for seed in 0..u64::from(CASES) {
             let tape = seeded(seed);
-            let swarm = tape.swarm(&KINDS, "kinds");
+            let Some(swarm) = tape.swarm(&KINDS, "kinds") else { panic!("three kinds") };
             let mask = mask(&swarm);
             assert_ne!(mask, 0, "seed {seed}: the swarm has no kind on");
-            assert_eq!(swarm.on_count(), usize::try_from(mask.count_ones()).expect("fits"));
+            let Ok(on) = usize::try_from(mask.count_ones()) else { panic!("bit count fits usize") };
+            assert_eq!(swarm.on_count(), on);
             seen[mask] += 1;
             for _ in 0..8 {
                 let kind = tape.op(&swarm, "op");
@@ -290,7 +321,7 @@ mod edge_first {
         }
         assert!(seen[7] > 0, "the full set never came: {seen:?}");
         let calm = Tape::calm();
-        let swarm = calm.swarm(&KINDS, "kinds");
+        let Some(swarm) = calm.swarm(&KINDS, "kinds") else { panic!("three kinds") };
         assert_eq!(mask(&swarm), 7, "the calm swarm is not all on");
         assert_eq!(calm.op(&swarm, "op"), 0, "the calm operation is not the first kind");
     }

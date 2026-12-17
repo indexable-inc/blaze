@@ -2,19 +2,19 @@
 //! ([`crate::blocks`]) must read what the real derives write.
 //!
 //! The texts are the shapes of serde_derive 1.0.229 (the version tempo's lock file names),
-//! src/dummy.rs `wrap_in_const`:
+//! src/dummy.rs `wrap_in_const`, with the lint level set to `warn` in the fixtures:
 //!
 //! ```text
 //! let use_serde = match serde_path {
 //!     Some(path) => quote! { use #path as _serde; },
 //!     None => quote! {
-//!         #[allow(unused_extern_crates, clippy::useless_attribute)]
+//!         #[warn(unused_extern_crates, clippy::useless_attribute)]
 //!         extern crate serde as _serde;
 //!     },
 //! };
 //! quote! {
 //!     #[doc(hidden)]
-//!     #[allow(non_upper_case_globals, unused_attributes, unused_qualifications, clippy::absolute_paths)]
+//!     #[warn(non_upper_case_globals, unused_attributes, unused_qualifications, clippy::absolute_paths)]
 //!     const _: () = {
 //!         #use_serde
 //!         _serde::__require_serde_not_serde_core!();
@@ -24,7 +24,7 @@
 //! ```
 //!
 //! and of what `#code` is for `Deserialize` (src/de.rs): the impl's `fn deserialize` holds
-//! `#[allow(non_camel_case_types)] #[doc(hidden)] enum __Field { .. }`, `#[doc(hidden)] struct
+//! `#[warn(non_camel_case_types)] #[doc(hidden)] enum __Field { .. }`, `#[doc(hidden)] struct
 //! __FieldVisitor;` and `#[automatically_derived] impl<'de> _serde::de::Visitor<'de> for
 //! __FieldVisitor` / `impl<'de> _serde::Deserialize<'de> for __Field`.
 //!
@@ -65,9 +65,9 @@ pub mod private { pub use crate as serde; }
 const DERIVED: &str = "#![no_core]
 pub struct Burn;
 #[doc(hidden)]
-#[allow(non_upper_case_globals, unused_attributes, unused_qualifications, clippy::absolute_paths)]
+#[warn(non_upper_case_globals, unused_attributes, unused_qualifications, clippy::absolute_paths)]
 const _: () = {
-    #[allow(unused_extern_crates, clippy::useless_attribute)]
+    #[warn(unused_extern_crates, clippy::useless_attribute)]
     extern crate serde as _serde;
     _serde::__require_serde_not_serde_core!();
     #[automatically_derived]
@@ -76,15 +76,15 @@ const _: () = {
     }
 };
 #[doc(hidden)]
-#[allow(non_upper_case_globals, unused_attributes, unused_qualifications, clippy::absolute_paths)]
+#[warn(non_upper_case_globals, unused_attributes, unused_qualifications, clippy::absolute_paths)]
 const _: () = {
-    #[allow(unused_extern_crates, clippy::useless_attribute)]
+    #[warn(unused_extern_crates, clippy::useless_attribute)]
     extern crate serde as _serde;
     _serde::__require_serde_not_serde_core!();
     #[automatically_derived]
     impl<'de> _serde::Deserialize<'de> for Burn {
         fn deserialize() {
-            #[allow(non_camel_case_types)]
+            #[warn(non_camel_case_types)]
             #[doc(hidden)]
             enum __Field { __field0, __ignore }
             #[doc(hidden)]
@@ -125,7 +125,7 @@ fn named_in(names: &Names<'static>, imp: &ImplSrc<'static>, segments: &'static [
 /// The Reference, "Extern crate declarations": "An extern crate declaration specifies a
 /// dependency on an external crate. The external crate is then bound into the declaring scope
 /// as the identifier provided in the extern crate declaration"; "Attributes": an attribute's
-/// input is a delimited token tree, so the item after `#[allow(a, b)]` is the `extern crate`.
+/// input is a delimited token tree, so the item after `#[warn(a, b)]` is the `extern crate`.
 /// Every derived impl's trait path must name serde's trait in the block's module, and the
 /// local types of `fn deserialize`'s block (`__Field`, `__FieldVisitor`, written after
 /// attributes with arguments) and the type outside both blocks (`Burn`) must be found there.
@@ -161,7 +161,7 @@ fn blocks_read_what_serde_s_derive_writes() {
 const BY_PATH: &str = "#![no_core]
 pub struct Mint;
 #[doc(hidden)]
-#[allow(non_upper_case_globals, unused_attributes, unused_qualifications, clippy::absolute_paths)]
+#[warn(non_upper_case_globals, unused_attributes, unused_qualifications, clippy::absolute_paths)]
 const _: () = {
     use serde::private::serde as _serde;
     _serde::__require_serde_not_serde_core!();
@@ -472,7 +472,7 @@ fn a_dependency_s_call_whose_expansion_writes_a_block_is_expanded() {
         .krate(0)
         .made
         .values()
-        .filter(|m| m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
+        .filter(|m| m.origin.is_block() && m.info.name.map_or(false, |n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
         .count();
     assert_eq!(expansion_blocks, BODIES, "one module per `shown!` expansion's block holding a call: {notes:?}");
     std::println!("BLOCK a dependency's format!-shaped call: expanded in {BODIES} bodies, {expansion_blocks} expansion block modules; flat! not expanded");
@@ -509,7 +509,7 @@ fn a_call_in_a_statement_under_a_false_cfg_names_nothing() {
             .done
             .values()
             .flat_map(|r| r.scope.0.errors.iter())
-            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().is_some_and(|s| *s == first)))
+            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().map_or(false, |s| *s == first)))
             .count()
     };
     assert_eq!(refused("serde_json"), 0, "a call under a false `cfg` is resolved");
@@ -673,7 +673,7 @@ fn builtin_assert_with_message_files_its_expansion_block_modules() {
         .krate(0)
         .made
         .values()
-        .filter(|m| m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
+        .filter(|m| m.origin.is_block() && m.info.name.map_or(false, |n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
         .count();
     // `with_msg`'s `assert!(x > K, ..)` writes two nested expansion block modules:
     // 1. `assert!`'s `if !(..) { $crate::panic::panic_2021!(..) }`
@@ -1063,7 +1063,7 @@ fn all_item_heads_with_const_blocks_create_block_modules() {
             .any(|m| {
                 names
                     .item_at(m, Namespace::Types, Written { kind: PathKind::Plain, segments: &[enum_name] }, alloc)
-                    .is_ok_and(|res| res.def.kind == DefKind::Enum)
+                    .map_or(false, |res| res.def.kind == DefKind::Enum)
             });
         assert!(found, "`{enum_name}` must resolve in a block module of `{item_name}`");
     };
@@ -1385,7 +1385,7 @@ fn cfg_off_match_arm_with_struct_pattern_strips_body_macro_calls() {
             .done
             .values()
             .flat_map(|r| r.scope.0.errors.iter())
-            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().is_some_and(|s| *s == first)))
+            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().map_or(false, |s| *s == first)))
             .count()
     };
     assert_eq!(refused("ready"), 0, "calls inside cfg-off struct-pattern match arms must not be resolved");

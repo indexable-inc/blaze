@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, zero-`unsafe`, sans-IO post-quantum and hybrid cryptography for blaze.
+//! Pure `#![no_std]`, sans-IO post-quantum and hybrid cryptography for blaze.
 //!
 //! # Modules
 //!
@@ -20,72 +20,24 @@
 //!
 //! # Design invariants
 //!
-//! - `#![forbid(unsafe_code)]`, zero implicit allocations in core algorithms, zero panicking slice
+//! - Unsafe code is confined to volatile secret erasure in `ct`.
+//! - Zero implicit allocations in core algorithms, zero panicking slice
 //!   indexing, zero narrowing `as` casts, and no ambient RNG: every keygen, encapsulation, and
 //!   randomized signing call takes explicit caller-supplied seed or entropy bytes.
 //! - Secret keys and shared secrets redact themselves in `Debug` and zeroize their backing storage
 //!   on `Drop`.
 
 #![cfg_attr(not(test), no_std)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![feature(const_convert, const_trait_impl, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
-// Only for types where every bit pattern of the specified length is valid.
-macro_rules! wire_codec {
-    ($len:ident, $error:ident) => {
-        wire_codec!($len, $error, from_bytes);
-    };
-    ($len:ident, $error:ident, $decode:ident) => {
-        /// Decode the fixed-size wire representation, rejecting any other length.
-        pub fn $decode(bytes: &[u8]) -> Result<Self, $error> {
-            let bytes = bytes.try_into().map_err(|_| $error::InvalidLength {
-                expected: $len,
-                got: bytes.len(),
-            })?;
-            Ok(Self { bytes })
-        }
-
-        /// Borrow the wire representation.
-        #[inline]
-        #[must_use]
-        pub const fn as_bytes(&self) -> &[u8; $len] {
-            &self.bytes
-        }
-    };
-}
-
-// Never format secret contents. For byte-backed secrets, list each field to wipe on drop.
-macro_rules! redacted_debug {
-    ($name:ident $(, wipe $($field:tt),+)?) => {
-        impl core::fmt::Debug for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(concat!(stringify!($name), "([REDACTED])"))
-            }
-        }
-
-        $(
-            impl Drop for $name {
-                fn drop(&mut self) {
-                    $($crate::zeroize_bytes(&mut self.$field);)+
-                }
-            }
-        )?
-    };
-}
-
-// Only the public field is read. The secret label need not name a field.
-macro_rules! keypair_debug {
-    ($name:ident, $public:ident, $secret:ident) => {
-        impl core::fmt::Debug for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.debug_struct(stringify!($name))
-                    .field(stringify!($public), &self.$public)
-                    .field(stringify!($secret), &"[REDACTED]")
-                    .finish()
-            }
-        }
-    };
+// Used only by wire types for which every bit pattern of the right length is valid.
+fn wire_bytes<const N: usize, E>(
+    bytes: &[u8],
+    invalid_length: impl FnOnce(usize, usize) -> E,
+) -> Result<[u8; N], E> {
+    bytes.try_into().map_err(|_| invalid_length(N, bytes.len()))
 }
 
 pub mod aes_gcm;
@@ -119,8 +71,8 @@ pub(crate) fn ct_eq_mask(a: &[u8], b: &[u8]) -> u8 {
 }
 
 /// Constant-time conditional select into `out`: when `mask == 0xFF`, copies `when_ff`; when
-/// `mask == 0x00`, copies `when_00`. Uses an optimization barrier on `mask` so LLVM cannot lower
-/// the selection back into a secret-dependent branch.
+/// `mask == 0x00`, copies `when_00`. Separate optimization barriers obscure the relationship
+/// between the masks to discourage lowering the selection to a branch.
 #[inline(never)]
 pub(crate) fn ct_select_bytes(mask: u8, when_ff: &[u8], when_00: &[u8], out: &mut [u8]) {
     let m = core::hint::black_box(mask);
@@ -135,6 +87,24 @@ pub(crate) fn ct_select_bytes(mask: u8, when_ff: &[u8], when_00: &[u8], out: &mu
 #[must_use]
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     ct::ct_eq_bytes(a, b).declassify_bool()
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn some<T>(value: Option<T>, context: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{context}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn ok<T, E: core::fmt::Debug>(value: Result<T, E>, context: &str) -> T {
+    match value {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
 }
 
 /// Constant-time hex decode helper shared across unit tests.

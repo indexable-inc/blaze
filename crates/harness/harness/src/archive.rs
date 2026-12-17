@@ -6,13 +6,13 @@
 //! Lines follow one rule shared with the REPL's live reader (src/sql.ts): split on '\n' (dropped),
 //! a trailing piece without '\n' is a line when non-empty, bytes decoded as lossy UTF-8.
 use crate::db;
-use crate::err::{Context, Result};
+use crate::err::{Context, Error, Result};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::sync::Arc;
 
 const SCHEMA: &str = "message line {
@@ -27,6 +27,7 @@ const GROUP_ROWS: usize = 128 * 1024;
 
 #[derive(Default)]
 struct Rows {
+    text_bytes: usize,
     object: Vec<ByteArray>,
     stream: Vec<ByteArray>,
     line_no: Vec<i64>,
@@ -49,7 +50,9 @@ fn flush(w: &mut SerializedFileWriter<std::fs::File>, rows: &mut Rows) -> Result
             3 => {
                 let vals: Vec<i64> = rows.ts_ms.iter().flatten().copied().collect();
                 let defs: Vec<i16> = rows.ts_ms.iter().map(|t| i16::from(t.is_some())).collect();
-                debug_assert_eq!(defs.len(), n);
+                if defs.len() != n {
+                    return Err(Error::msg(format!("archive: expected {n} timestamps, got {}", defs.len())));
+                }
                 col.typed::<Int64Type>().write_batch(&vals, Some(&defs), None)?;
             }
             _ => { col.typed::<ByteArrayType>().write_batch(&rows.text, None, None)?; }
@@ -64,18 +67,18 @@ fn flush(w: &mut SerializedFileWriter<std::fs::File>, rows: &mut Rows) -> Result
 
 /// Write `root`'s streams to its parquet file and mark them compacted. Idempotent.
 pub fn compact(root: &str) -> Result<()> {
-    let streams = db::tree_streams(root);
+    let streams = db::tree_streams(root).with_context(|| format!("list streams for {root}"))?;
     if streams.is_empty() {
         return Ok(());
     }
     let out = db::archive_path(root);
-    std::fs::create_dir_all(out.parent().unwrap())?;
+    std::fs::create_dir_all(out.parent().context("archive path has no parent")?)?;
     let tmp = out.with_extension("tmp");
     let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?)).build();
     let mut w = SerializedFileWriter::new(std::fs::File::create(&tmp)?, Arc::new(parse_message_type(SCHEMA)?), Arc::new(props))?;
     let mut rows = Rows::default();
     for (object, stream, path) in &streams {
-        let Ok(f) = std::fs::File::open(path) else { continue };
+        let f = std::fs::File::open(path).with_context(|| format!("open stream {}", path.display()))?;
         let mut r = std::io::BufReader::with_capacity(1 << 20, f);
         let mut buf = vec![];
         let mut n = 0i64;
@@ -83,26 +86,33 @@ pub fn compact(root: &str) -> Result<()> {
         let (mut at, mut ti) = (0u64, 0usize);
         loop {
             buf.clear();
-            let got = r.read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
+            let limit = harness_proto::frame::MAX_FRAME;
+            let got = (&mut r).take(u64::try_from(limit)? + 1).read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
+            if got > limit {
+                return Err(Error::msg(format!("{} at byte {at}: stream line exceeds {limit} bytes", path.display())));
+            }
             if got == 0 {
                 break;
             }
             // The last chunk starting at or before this line's first byte.
-            while ti + 1 < times.len() && times[ti + 1].0 <= at {
+            while times.get(ti + 1).is_some_and(|t| t.0 <= at) {
                 ti += 1;
             }
-            let ts = times.get(ti).filter(|t| t.0 <= at).map(|t| t.1 as i64);
-            at += got as u64;
+            let ts = times.get(ti).filter(|t| t.0 <= at).map(|t| i64::try_from(t.1)).transpose()
+                .with_context(|| format!("{} at byte {at}: invalid chunk timestamp", path.display()))?;
+            at = at.checked_add(u64::try_from(got)?).context("archive stream offset overflow")?;
             if buf.last() == Some(&b'\n') {
                 buf.pop();
             }
-            n += 1;
+            n = n.checked_add(1).context("archive line number overflow")?;
             rows.object.push(ByteArray::from(object.as_str()));
             rows.stream.push(ByteArray::from(stream.as_str()));
             rows.line_no.push(n);
             rows.ts_ms.push(ts);
-            rows.text.push(ByteArray::from(String::from_utf8_lossy(&buf).as_bytes().to_vec()));
-            if rows.line_no.len() >= GROUP_ROWS {
+            let text = String::from_utf8_lossy(&buf);
+            rows.text_bytes += text.len();
+            rows.text.push(ByteArray::from(text.as_bytes().to_vec()));
+            if rows.line_no.len() >= GROUP_ROWS || rows.text_bytes >= limit {
                 flush(&mut w, &mut rows)?;
             }
         }
@@ -111,8 +121,7 @@ pub fn compact(root: &str) -> Result<()> {
     w.close()?;
     // The rename makes the file visible to readers; until the index says compacted they skip it.
     std::fs::rename(&tmp, &out)?;
-    db::set_compacted(root, &out, crate::runs::now_ms());
-    Ok(())
+    db::set_compacted(root, &out, crate::runs::now_ms()).with_context(|| format!("index archive for {root}"))
 }
 
 /// Compact in the background, logging failures.

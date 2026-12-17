@@ -5,6 +5,8 @@
 //! and comes out as [`Attribute::Unknown`], which [`apply`] ignores. An empty list means 0.
 //! Values a colour takes are truncated to `u8` as ghostty's `@truncate` does.
 
+use blaze_own::Int;
+
 use crate::parser::Csi;
 use crate::style::{Color, Rgb, Style, Underline};
 
@@ -112,26 +114,23 @@ impl<'a> Parser<'a> {
         if slice.len() < 5 {
             return None;
         }
-        let rgb = |s: &[u16]| Rgb { r: s[0] as u8, g: s[1] as u8, b: s[2] as u8 };
-        if !colon {
-            self.idx += 4;
-            return Some(rgb(&slice[2..5]));
-        }
-        match self.count_colon() {
-            3 => {
-                self.idx += 4;
-                Some(rgb(&slice[2..5]))
+        let start = if !colon {
+            2
+        } else {
+            match self.count_colon() {
+                3 => 2,
+                // Skip the colorspace id in `38:2:cs:r:g:b`, as xterm does.
+                4 => 3,
+                _ => {
+                    self.consume_unknown_colon();
+                    return None;
+                }
             }
-            // The colorspace id (`38:2:cs:r:g:b`) is skipped, as xterm does.
-            4 => {
-                self.idx += 5;
-                Some(rgb(&slice[3..6]))
-            }
-            _ => {
-                self.consume_unknown_colon();
-                None
-            }
-        }
+        };
+        let &[r, g, b, ..] = slice.get(start..)? else { return None };
+        self.idx += start + 2;
+        // Ghostty uses the low byte of each SGR colour parameter.
+        Some(Rgb { r: r.truncate_to(), g: g.truncate_to(), b: b.truncate_to() })
     }
 
     /// 38, 48 or 58 with the sub-parameter in `slice[1]`.
@@ -142,19 +141,17 @@ impl<'a> Parser<'a> {
         rgb: fn(Rgb) -> Attribute<'a>,
         idx: fn(u8) -> Attribute<'a>,
     ) -> Attribute<'a> {
-        if slice.len() >= 2 {
-            match slice[1] {
-                2 => {
-                    if let Some(c) = self.direct(slice, colon) {
-                        return rgb(c);
-                    }
+        match slice {
+            [_, 2, ..] => {
+                if let Some(c) = self.direct(slice, colon) {
+                    return rgb(c);
                 }
-                5 if slice.len() >= 3 => {
-                    self.idx += 2;
-                    return idx(slice[2] as u8);
-                }
-                _ => {}
             }
+            [_, 5, index, ..] => {
+                self.idx += 2;
+                return idx(index.truncate_to());
+            }
+            _ => {}
         }
         self.unknown(slice)
     }
@@ -170,22 +167,23 @@ impl<'a> Iterator for Parser<'a> {
             self.idx = self.idx.saturating_add(1);
             return first.then_some(Attribute::Unset);
         }
-        let slice = &self.params[self.idx..];
+        let slice = self.params.get(self.idx..)?;
+        let code = *slice.first()?;
         let colon = self.sep(self.idx);
         self.idx += 1;
 
-        if colon && !matches!(slice[0], 4 | 38 | 48 | 58) {
+        if colon && !matches!(code, 4 | 38 | 48 | 58) {
             let start = self.idx;
             while self.sep(self.idx) {
                 self.idx += 1;
             }
             self.idx += 1;
             let n = (self.idx - start + 1).min(slice.len());
-            return Some(self.unknown(&slice[..n]));
+            return Some(self.unknown(slice.get(..n)?));
         }
 
         use Attribute as A;
-        Some(match slice[0] {
+        Some(match code {
             0 => A::Unset,
             1 => A::Bold,
             2 => A::Faint,
@@ -194,15 +192,15 @@ impl<'a> Iterator for Parser<'a> {
             4 => {
                 // A trailing colon with nothing after it (`58:4:m`) leaves a colon on the last
                 // parameter: malformed.
-                if slice.len() < 2 {
+                let Some(&style) = slice.get(1) else {
                     return Some(self.unknown(slice));
-                }
+                };
                 if self.sep(self.idx) {
                     self.consume_unknown_colon();
                     return Some(self.unknown(slice));
                 }
                 self.idx += 1;
-                A::Underline(match slice[1] {
+                A::Underline(match style {
                     0 => Underline::None,
                     2 => Underline::Double,
                     3 => Underline::Curly,
@@ -224,18 +222,18 @@ impl<'a> Iterator for Parser<'a> {
             27 => A::ResetInverse,
             28 => A::ResetInvisible,
             29 => A::ResetStrikethrough,
-            n @ 30..=37 => A::Fg8((n - 30) as u8),
+            n @ 30..=37 => A::Fg8(n.truncate_to::<u8>() - 30),
             38 => self.extended(slice, colon, A::DirectColorFg, A::Fg256),
             39 => A::ResetFg,
-            n @ 40..=47 => A::Bg8((n - 40) as u8),
+            n @ 40..=47 => A::Bg8(n.truncate_to::<u8>() - 40),
             48 => self.extended(slice, colon, A::DirectColorBg, A::Bg256),
             49 => A::ResetBg,
             53 => A::Overline,
             55 => A::ResetOverline,
             58 => self.extended(slice, colon, A::UnderlineColor, A::UnderlineColor256),
             59 => A::ResetUnderlineColor,
-            n @ 90..=97 => A::BrightFg8((n - 82) as u8),
-            n @ 100..=107 => A::BrightBg8((n - 92) as u8),
+            n @ 90..=97 => A::BrightFg8(n.truncate_to::<u8>() - 82),
+            n @ 100..=107 => A::BrightBg8(n.truncate_to::<u8>() - 92),
             _ => self.unknown(slice),
         })
     }
@@ -684,11 +682,12 @@ mod tests {
         assert!(!off(&[27]).flags.inverse);
         assert!(!off(&[28]).flags.invisible);
         assert!(!off(&[29]).flags.strikethrough);
-        for n in 0..8u16 {
-            assert_eq!(styled(&[30 + n], &[]).fg, Color::Palette(n as u8));
-            assert_eq!(styled(&[40 + n], &[]).bg, Color::Palette(n as u8));
-            assert_eq!(styled(&[90 + n], &[]).fg, Color::Palette(8 + n as u8));
-            assert_eq!(styled(&[100 + n], &[]).bg, Color::Palette(8 + n as u8));
+        for index in 0..8u8 {
+            let n = u16::from(index);
+            assert_eq!(styled(&[30 + n], &[]).fg, Color::Palette(index));
+            assert_eq!(styled(&[40 + n], &[]).bg, Color::Palette(index));
+            assert_eq!(styled(&[90 + n], &[]).fg, Color::Palette(8 + index));
+            assert_eq!(styled(&[100 + n], &[]).bg, Color::Palette(8 + index));
         }
         // 38;5;n / 38:5:n, n truncated to u8.
         assert_eq!(styled(&[38, 5, 200], &[]).fg, Color::Palette(200));
@@ -755,17 +754,17 @@ mod tests {
     #[test]
     fn parser_terminates() {
         blaze_sim::check(blaze_sim::Config::cases(2000), |tape| {
-            let n = tape.int_in(0..=24, "len") as usize;
+            let n = tape.int_in(0..=24i32, "len");
             let mut params = Vec::new();
             for _ in 0..n {
                 let v = if tape.coin("small") {
                     *tape.pick(&[0u16, 2, 4, 5, 38, 48, 58, 1, 3, 21, 255, 256], "code").unwrap()
                 } else {
-                    tape.int_in(0..=65535, "v") as u16
+                    u16::try_from(tape.int_in(0..=65535i32, "v")).expect("16-bit parameter")
                 };
                 params.push(v);
             }
-            let mask = tape.int_in(0..=0xFF_FFFF, "colons") as u32;
+            let mask = u32::try_from(tape.int_in(0..=0xFF_FFFFi32, "colons")).expect("24-bit mask");
             let mut count = 0;
             for a in Parser::from_parts(&params, mask) {
                 count += 1;

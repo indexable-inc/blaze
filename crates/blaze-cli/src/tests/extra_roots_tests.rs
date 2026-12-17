@@ -3,7 +3,7 @@
 //! `mod` files found beside them as for any crate root. A child of main.rs's tests: its helpers
 //! are theirs.
 
-use super::*;
+use super::{Io, Limits, SimWorld, check, stdout, write};
 
 /// One member `a` with `src/lib.rs`, an integration test `tests/a.rs` that declares `mod common;`
 /// whose file is `tests/common/mod.rs`, an example `examples/e.rs` and a bench `benches/x.rs`

@@ -120,7 +120,7 @@ impl World {
     }
 
     fn total_bytes(&self) -> u64 {
-        self.records.public.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+        self.records.public.iter().map(|(_, bytes)| bstd::int::Cast::<usize, u64>::widen(bytes.len())).sum()
     }
 }
 
@@ -177,13 +177,13 @@ fn a_fresh_home_takes_the_set_whole_once_and_its_next_command_asks_nothing() {
         assert_eq!((taken.how, taken.records, taken.already, taken.bytes, taken.generation, taken.head_reads), (How::Took, N, 0, total, 1, 0));
         // Fresh home fetches the prefix directly in 1 RTT (its leading HEAD_LEN bytes hold the
         // head), then each segment whole in one read (each under 8 MiB).
-        assert_eq!(taken.reads as usize, 1 + segments, "reads of the origin");
+        assert_eq!(bstd::int::idx(taken.reads), 1 + segments, "reads of the origin");
         let line = taken.to_string();
         assert!(line.starts_with("published: set "), "{line}");
         assert!(line.contains(&format!(" generation 1: {N} records, {total} bytes taken in ")), "{line}");
         assert!(line.contains(" ms (verify ") && line.ends_with(" ms); 0 already here; peer: off (not tried: a folder origin, a simulated command or no network)"), "{line}");
         assert_eq!(taken.peer, super::PeerUse::NotTried, "a folder origin asks no peer");
-        assert_eq!(named_by_root(&lent, &world.records), Ok(Some(N as usize)), "the root names the set whole");
+        assert_eq!(named_by_root(&lent, &world.records), Ok(Some(bstd::int::idx(N))), "the root names the set whole");
         for (key, _) in &world.records.private {
             assert!(lent.get(&CasKey(*key)).expect("a get").is_none(), "a private record reached B");
         }
@@ -195,7 +195,7 @@ fn a_fresh_home_takes_the_set_whole_once_and_its_next_command_asks_nothing() {
         let taken = world.take(&cx, &lent, TakePlant::NONE).expect("the next command");
         assert!(matches!(taken.how, How::Fresh { .. }), "{taken:?}");
         assert_eq!((taken.reads, taken.head_reads, taken.records, taken.already), (0, 0, 0, 0), "the next command read the origin");
-        assert_eq!(named_by_root(&lent, &world.records), Ok(Some(N as usize)));
+        assert_eq!(named_by_root(&lent, &world.records), Ok(Some(bstd::int::idx(N))));
     }
     // 3. Past the window: the head asked once, nothing else; then the window starts again.
     let clock = world.io.need_clock().expect("a clock");
@@ -242,15 +242,16 @@ fn said<E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> std::
 fn forge_wire_with_flipped_payload(raw_segment: &[u8], value: &[u8], byte_idx: usize) -> Result<blaze_own::Vec<u8, super::StoreAlloc>, Broke> {
     let alloc = blaze_own::testing::heap().alloc();
     let orig = blaze_cas::plain::check_segment(raw_segment).map_err(|e| harness("check original segment", e))?;
-    let count = orig.count as usize;
-    let index_at = orig.index_at as usize;
-    let mut records: blaze_own::Vec<(blaze_keyed::exec::RecordRef, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::with_capacity_in(count, alloc);
+    let count = bstd::int::idx(orig.count);
+    let index_at = usize::try_from(orig.index_at).expect("fixture offset");
+    use blaze_run::guarded::GuardedVec;
+    let mut records = GuardedVec::with_capacity_in(count, alloc);
     let mut flipped_one = false;
     for i in 0..count {
         let off = index_at + i * blaze_cas::plain::ENTRY;
         let entry = blaze_cas::plain::Entry::decode(&raw_segment[off..off + blaze_cas::plain::ENTRY]).map_err(|e| Broke::Harness(e.into()))?;
-        let mut payload = blaze_own::Vec::new_in(alloc);
-        payload.extend_from_slice(&raw_segment[entry.at as usize..entry.at as usize + entry.len as usize]);
+        let start = usize::try_from(entry.at).expect("record offset");
+        let mut payload = GuardedVec::from_slice_in(&raw_segment[start..start + bstd::int::idx(entry.len)], alloc);
         if !flipped_one && payload.as_slice() == value {
             payload.as_mut_slice()[byte_idx] ^= 0x40;
             flipped_one = true;
@@ -260,7 +261,7 @@ fn forge_wire_with_flipped_payload(raw_segment: &[u8], value: &[u8], byte_idx: u
     if !flipped_one {
         return Err(Broke::Harness("target record not found in segment".into()));
     }
-    let mut refs: blaze_own::Vec<(blaze_keyed::exec::RecordRef, &[u8]), _> = blaze_own::Vec::with_capacity_in(records.len(), alloc);
+    let mut refs = GuardedVec::with_capacity_in(records.len(), alloc);
     for (r, b) in records.as_slice() {
         refs.push((*r, b.as_slice()));
     }
@@ -278,12 +279,12 @@ fn forge_wire_with_flipped_payload(raw_segment: &[u8], value: &[u8], byte_idx: u
 fn flipped(tape: &Tape, unverified: bool) -> Result<(), Broke> {
     let world = world(tape.below(1 << 32, "sim seed"));
     let cx = world.cx();
-    let i = tape.below(u64::from(N), "the record flipped") as usize;
+    let i = usize::try_from(tape.below(u64::from(N), "the record flipped")).expect("bounded draw");
     let (_, value) = &world.records.public[i];
     let (seg_name, segment) = world.objects.iter().find(|(name, bytes)| name.starts_with("seg-") && contains(bytes, value)).ok_or(Broke::Harness("the record in no segment".into()))?;
     let wire_name = format!("segz-{}", seg_name.strip_prefix("seg-").expect("seg- prefix"));
     let orig_wire_len = world.objects.iter().find(|(n, _)| *n == wire_name).ok_or(Broke::Harness("no wire object for segment".into()))?.1.len();
-    let byte_idx = tape.below(value.len() as u64, "the byte flipped") as usize;
+    let byte_idx = usize::try_from(tape.below(bstd::int::Cast::<usize, u64>::widen(value.len()), "the byte flipped")).expect("bounded draw");
     let mut forged_wire = forge_wire_with_flipped_payload(segment, value, byte_idx)?;
     // If re-encoding changed compressed length slightly, only use forged_wire when it matches the
     // manifest's declared `wire_len` (else flip a byte directly in the original `segz-` file so
@@ -401,7 +402,7 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
     let stop = if tape.one_in(3, "no mid-take stop") {
         None
     } else {
-        Some(tape.below(u64::from(N) + 1, "records put before the crash") as u32)
+        Some(u32::try_from(tape.below(u64::from(N) + 1, "records put before the crash")).expect("bounded draw"))
     };
     let fail_syncs = tape.one_in(3, "the home's syncs fail");
 
@@ -496,8 +497,8 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
         // drops (blaze-cas D200: a root reaching a record the power cut took) cannot hide a half
         // root here, where nothing was lost.
         match named_by_root(&lent, &world.records)? {
-            Some(n) if n != N as usize => return Err(Broke::Oracle(format!("half a root: before the crash the toolchain's root names {n} of the set's {N} records"))),
-            _ => {}
+            Some(n) if n != bstd::int::idx(N) => return Err(Broke::Oracle(format!("half a root: before the crash the toolchain's root names {n} of the set's {N} records"))),
+            Some(_) | None => {}
         }
     }
     if !world.io.crash() {
@@ -506,15 +507,15 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
     let cx = world.cx();
     let (_b, lent) = developer_home(&world.io, &cx, "/b", 7);
     match named_by_root(&lent, &world.records)? {
-        Some(n) if n != N as usize => return Err(Broke::Oracle(format!("half a root: the toolchain's root names {n} of the set's {N} records"))),
-        _ => {}
+        Some(n) if n != bstd::int::idx(N) => return Err(Broke::Oracle(format!("half a root: the toolchain's root names {n} of the set's {N} records"))),
+        Some(_) | None => {}
     }
     let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| {
         let finding = format!("the next command did not finish the take: {why}");
         bstd::error::ignored(why, TestIgnore::InOracleText);
         Broke::Oracle(finding)
     })?;
-    if named_by_root(&lent, &world.records)? != Some(N as usize) {
+    if named_by_root(&lent, &world.records)? != Some(bstd::int::idx(N)) {
         return Err(Broke::Oracle("after the next command the set is not whole".into()));
     }
     if taken.how == How::Took && taken.records + taken.already != N {
@@ -552,6 +553,11 @@ fn the_oracle_catches_a_take_that_maps_after_prefix() {
     );
 }
 
+fn fetch_lock<'a>(io: &Io, home: &'a super::Home, nonce: u64, config: super::SingleflightConfig) -> super::FetchLock<'a> {
+    let boot = super::super::boot_fact(&io.boot().expect("simulation boot"));
+    super::FetchLock { home, facts: super::super::plain_place::Facts { boot: Some(boot), nonce }, pid: 0, config }
+}
+
 #[test]
 fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
     use blaze_cas::plain::ExclusiveLock;
@@ -568,8 +574,8 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
     let dir = world.dir(&cx);
 
     // Open two worktrees against the SAME shared developer home `/b` BEFORE any take commits.
-    let (home_b, lent_wt1) = developer_home(&world.io, &cx, "/b", 101);
-    let (_home_b2, lent_wt2) = developer_home(&world.io, &cx, "/b", 102);
+    let (home_b, mut lent_wt1) = developer_home(&world.io, &cx, "/b", 101);
+    let (home_b2, mut lent_wt2) = developer_home(&world.io, &cx, "/b", 102);
 
     // 1. Hold `fetch.<set_hex16>.lock` externally to simulate an active peer; waiter must time out
     //    cleanly under bounded wait (Rule 18) with 0 origin reads!
@@ -578,7 +584,7 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
     let leaf_bytes = lock_file_name(&set);
     let leaf = core::str::from_utf8(&leaf_bytes).expect("ascii lock leaf");
     let frame = cx.frame();
-    let lock_path = bstd::mem::format_in!(frame, "{}/{leaf}", lock_driver.dir().as_str());
+    let lock_path = blaze_own::text::format(frame, core::format_args!("{}/{leaf}", lock_driver.dir().as_str()));
     let lock_file = FileName::new(lock_path.as_str()).expect("valid lock file name");
     let held_peer_lock = ExclusiveLock::try_acquire(lock_driver, lock_file)
         .expect("acquire peer lock")
@@ -595,11 +601,10 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pub_key],
         set,
-        &lent_wt2,
+        &mut lent_wt2,
         TOOLCHAIN,
         &clock,
-        &home_b,
-        fast_cfg,
+        fetch_lock(&world.io, &home_b2, 103, fast_cfg),
         TakePlant::NONE,
     );
     match bstd::test::expect_err(timed) {
@@ -616,11 +621,10 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pub_key],
         set,
-        &lent_wt1,
+        &mut lent_wt1,
         TOOLCHAIN,
         &clock,
-        &home_b,
-        fast_cfg,
+        fetch_lock(&world.io, &home_b, 104, fast_cfg),
         TakePlant::NONE,
     )
     .expect("worktree 1 take");
@@ -629,22 +633,25 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
 
     // 3. Worktree 2 (whose `lent_wt2` still had stale pre-commit gen 0 in memory!) runs singleflight:
     //    acquires lock, runs `ReloadLocal -> CheckLocal`, sees worktree 1's commit -> How::Fresh, 0 origin reads!
+    assert!(!rooted(&lent_wt2));
+    lent_wt2.set_cap(1 << 30);
     let t2 = take_from_with_singleflight(
         &cx,
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pub_key],
         set,
-        &lent_wt2,
+        &mut lent_wt2,
         TOOLCHAIN,
         &clock,
-        &home_b,
-        fast_cfg,
+        fetch_lock(&world.io, &home_b2, 105, fast_cfg),
         TakePlant::NONE,
     )
     .expect("worktree 2 take");
     assert!(matches!(t2.how, How::Fresh { .. }), "stale worktree 2 must reload peer commit as Fresh, got {:?}", t2.how);
     assert_eq!(t2.reads, 0, "worktree 2 must make 0 origin reads after ReloadLocal hit");
     assert_eq!(t2.head_reads, 0);
+    assert_eq!(lent_wt2.cap_bytes(), 1 << 30);
+    assert_eq!(named_by_root(&lent_wt2, &world.records), Ok(Some(world.records.public.len())));
 }
 
 #[test]
@@ -677,35 +684,34 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
     // Emit a second overlapping pack index over the exact same sealed segments under a distinct closure id.
     let closure2 = ContentId::of("pack test closure", b"c2");
     let pack2_obj = folder::seal_pack_index(closure2, &plan, heap.alloc()).expect("seal pack 2");
-    let pack2 = match pack2_obj.object {
-        blaze_remote::read::Object::PackIndex(id) => id,
-        _ => panic!("expected PackIndex"),
+    let blaze_remote::read::Object::PackIndex(pack2) = pack2_obj.object else {
+        panic!("expected PackIndex");
     };
     folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX).expect("write plan with pack1");
     let pack2_name = pack2_obj.object.name();
     dir.publish_synced(&cx, &path(pack2_name.as_str()), Content::bytes(&pack2_obj.bytes)).expect("write pack2");
 
-    let unique_segs = plan
+    let unique_segs = u32::try_from(plan
         .objects
         .iter()
         .filter(|o| matches!(o.object, blaze_remote::read::Object::Segment(_)))
-        .count() as u32;
+        .count()).expect("fixture segment count");
     assert!(unique_segs >= 2, "expected multiple segments for pack test, got {unique_segs}");
 
     // 2. Dense fetch of BOTH overlapping packs into fresh developer home `/dev1`:
     //    overlapping segments deduplicated once; whole BZS1 wire segments selected!
-    let (home1, lent1) = developer_home(&io, &cx, "/dev1", 201);
+    let (home1, mut lent1) = developer_home(&io, &cx, "/dev1", 201);
+    let (waiter_home, mut waiter) = developer_home(&io, &cx, "/dev1", 203);
     let dense = take_packs_from(
         Some(&cx),
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pack1, pack2],
         None,
         PackFetchLimits::DEFAULT,
-        &lent1,
+        &mut lent1,
         &clock,
         None,
-        Some(&home1),
-        SingleflightConfig::USUAL,
+        Some(fetch_lock(&io, &home1, 204, SingleflightConfig::USUAL)),
     )
     .expect("dense pack fetch");
     assert_eq!(dense.plan.unique_segments, unique_segs, "overlapping packs must dedup to exact unique segment count");
@@ -717,9 +723,29 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
         assert_eq!(got.bytes, expected.as_slice());
     }
 
+    // A waiter opened before the dense commit must retain the reloaded bytes after returning.
+    let (key, expected) = &records.public[0];
+    let hit = take_packs_from(
+        Some(&cx),
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pack1, pack2],
+        Some(&[*key]),
+        PackFetchLimits::DEFAULT,
+        &mut waiter,
+        &clock,
+        None,
+        Some(fetch_lock(&io, &waiter_home, 205, SingleflightConfig::USUAL)),
+    )
+    .expect("waiter observes dense pack commit");
+    assert_eq!(hit.singleflight, Some(super::super::singleflight::SingleflightOutcome::LocalHit));
+    assert_eq!(hit.already, 1);
+    let got = waiter.get(&CasKey(*key)).expect("get").expect("waiter retained record");
+    assert_eq!(got.bytes, expected.as_slice());
+
     // 3. Sparse fetch of 1 single key into fresh developer home `/dev2` with high whole-segment density threshold:
     //    selects coalesced BLPS range read instead of whole BZS1 wire segment!
-    let (_home2, lent2) = developer_home(&io, &cx, "/dev2", 202);
+    let (_home2, mut lent2) = developer_home(&io, &cx, "/dev2", 202);
+    let (partial_home, mut partial) = developer_home(&io, &cx, "/dev2", 206);
     let one_key = records.public[0].0;
     let mut sparse_limits = PackFetchLimits::DEFAULT;
     sparse_limits.whole_density_num = 10;
@@ -730,11 +756,10 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
         &[pack1],
         Some(&[one_key]),
         sparse_limits,
-        &lent2,
+        &mut lent2,
         &clock,
         None,
         None,
-        SingleflightConfig::USUAL,
     )
     .expect("sparse pack fetch");
     assert_eq!(sparse.records, 1, "only the 1 requested record stored");
@@ -742,12 +767,29 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
     assert_eq!(sparse.stats.origin_wire_fetches, 0, "sparse fetch avoids whole wire download");
     let got = lent2.get(&CasKey(one_key)).expect("get").expect("present");
     assert_eq!(got.bytes, records.public[0].1.as_slice());
+
+    let both = [one_key, records.public[1].0];
+    let no_context = take_packs_from(
+        None, &mut FolderOrigin { cx: &cx, folder: &dir }, &[pack1], Some(&both),
+        sparse_limits, &mut partial, &clock, None,
+        Some(fetch_lock(&io, &partial_home, 207, SingleflightConfig::USUAL)),
+    );
+    assert!(matches!(no_context, Err(TakeError::SingleflightMissingContext)));
+    let mixed = take_packs_from(
+        Some(&cx), &mut FolderOrigin { cx: &cx, folder: &dir }, &[pack1], Some(&both),
+        sparse_limits, &mut partial, &clock, None,
+        Some(fetch_lock(&io, &partial_home, 208, SingleflightConfig::USUAL)),
+    ).expect("refresh the first key and fetch the second");
+    assert_eq!((mixed.already, mixed.records), (1, 1));
+    for (index, key) in both.iter().enumerate() {
+        let got = partial.get(&CasKey(*key)).expect("get").expect("retained after partial hit");
+        assert_eq!(got.bytes, records.public[index].1.as_slice());
+    }
 }
 
 #[test]
 fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
     use blaze_remote::pack::PackFetchLimits;
-    use super::super::singleflight::SingleflightConfig;
     use super::take_packs_from;
 
     let io = Io::simulated(SimWorld::new(83, Limits::USUAL));
@@ -779,18 +821,17 @@ fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
     let last = bad_pack.len() - 1;
     bad_pack[last] ^= 0x80;
     dir.publish_synced(&cx, &path(pack_name.as_str()), Content::bytes(&bad_pack)).expect("corrupt pack");
-    let (_h1, lent1) = developer_home(&io, &cx, "/dev1", 301);
+    let (_h1, mut lent1) = developer_home(&io, &cx, "/dev1", 301);
     let res1 = take_packs_from(
         Some(&cx),
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pack_id],
         None,
         PackFetchLimits::DEFAULT,
-        &lent1,
+        &mut lent1,
         &clock,
         None,
         None,
-        SingleflightConfig::USUAL,
     );
     match bstd::test::expect_err(res1) {
         TakeError::Read(Unfetched::Refused(Refused::Digest { .. })) => {}
@@ -805,18 +846,17 @@ fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
     bad_wire[wlast] ^= 0x40;
     let wire_name = wire_sealed.object.name();
     dir.publish_synced(&cx, &path(wire_name.as_str()), Content::bytes(&bad_wire)).expect("corrupt wire");
-    let (_h2, lent2) = developer_home(&io, &cx, "/dev2", 302);
+    let (_h2, mut lent2) = developer_home(&io, &cx, "/dev2", 302);
     let res2 = take_packs_from(
         Some(&cx),
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pack_id],
         None,
         PackFetchLimits::DEFAULT,
-        &lent2,
+        &mut lent2,
         &clock,
         None,
         None,
-        SingleflightConfig::USUAL,
     );
     match bstd::test::expect_err(res2) {
         TakeError::Pack(_) => {}

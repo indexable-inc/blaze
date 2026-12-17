@@ -20,12 +20,14 @@ use blaze_cad_field::{
 };
 use blaze_math::Vec3;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, FixedVec, Vec};
+use crate::VecGuard;
+use blaze_own::{Alloc, FixedVec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
 
-use crate::check::put_point;
-use crate::place::{ContactKind, ContactOpts, contact_graph, exact_bounds};
+use crate::check::{put_point, spatial_index, visit_parts};
+use crate::region::checked_point;
+use crate::place::{ContactKind, ContactOpts, contact_pair, exact_bounds, uf_find, validate_contact_opts};
 use crate::{ModelError, Part, placed_tape};
 
 /// Maximum findings stored inline in a [`LintReport`] (bounded, zero stored allocators).
@@ -85,6 +87,7 @@ pub struct LintFinding {
     pub other: Option<Name>,
     pub at: [Length; 3],
     /// Measured value (mm for distances/thicknesses, dimensionless ratio for aspect).
+    /// A collapsed extent saturates the ratio at `f64::MAX`.
     pub measured: f64,
     /// Configured threshold that was violated.
     pub limit: f64,
@@ -178,17 +181,26 @@ impl Show for LintReport {
     }
 }
 
-/// Inspects a part's unplaced root node (peeling any `Placed`/`Scale` wrappers up to 16 hops)
+/// Inspects a part's unplaced root node (peeling any `Placed`/`Scale` wrappers down the graph)
 /// to see whether it is a bare unbeveled `Shape::Box { round: 0, .. }`.
-fn is_raw_unbeveled_box<P: Planted<CadPlant>>(g: &Graph<'_, P>, mut id: NodeId) -> bool {
-    for _ in 0..16 {
-        match *g.node(id) {
-            Node::Primitive { shape: Shape::Box { round: 0, .. }, .. } => return true,
+fn is_raw_unbeveled_box<P: Planted<CadPlant>>(g: &Graph<'_, P>, mut id: NodeId) -> Result<bool, ModelError> {
+    for _ in 0..g.len() {
+        let node = g.get_node(id).ok_or(ModelError::Argument {
+            function: "lint_model", arg: "part.solid", accepted: "a valid node in this graph",
+        })?;
+        match *node {
+            Node::Primitive { shape: Shape::Box { round: 0, .. }, .. } => return Ok(true),
             Node::Placed { inner, .. } | Node::Scale { inner, .. } => id = inner,
-            _ => return false,
+            Node::Primitive { .. } | Node::Empty | Node::Extrude { .. } | Node::Revolve { .. }
+            | Node::Loft { .. } | Node::GuidedLoft { .. } | Node::Affine { .. } | Node::MirrorFold { .. }
+            | Node::Repeat { .. } | Node::Boolean { .. } | Node::VariableBoolean { .. } | Node::Grow { .. }
+            | Node::Erode { .. } | Node::VariableOffset { .. } | Node::Shell { .. } | Node::Twist { .. }
+            | Node::Bend { .. } | Node::Taper { .. } | Node::Detail { .. } | Node::Redistance { .. } => return Ok(false),
         }
     }
-    false
+    Err(ModelError::Argument {
+        function: "lint_model", arg: "part.solid", accepted: "an acyclic chain of valid graph nodes",
+    })
 }
 
 /// Probes inward opposing-face wall thickness on `tape` across a deterministic 3×3 grid on each
@@ -200,8 +212,15 @@ fn probe_thin_wall(
     min_wall_m: f64,
     sc: &mut Scratch<'_>,
 ) -> Result<Option<(Vec3, f64)>, ModelError> {
-    let diag = (bounds.hi - bounds.lo).length();
-    if !(diag > 0.0 && diag.is_finite()) {
+    let finite = |value: f64| {
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(ModelError::Argument { function: "probe_thin_wall", arg: "field", accepted: "finite samples" })
+        }
+    };
+    let diag = finite((bounds.hi - bounds.lo).length())?;
+    if diag <= 0.0 {
         return Ok(None);
     }
     let ext = bounds.hi - bounds.lo;
@@ -223,14 +242,8 @@ fn probe_thin_wall(
     ];
 
     for (axis, sign) in faces {
-        let (u_ax, v_ax) = match axis {
-            0 => (1usize, 2usize),
-            1 => (0usize, 2usize),
-            _ => (0usize, 1usize),
-        };
-        let lo_a = bounds.lo.to_array();
-        let hi_a = bounds.hi.to_array();
-        let ext_a = ext.to_array();
+        let lo = bounds.lo;
+        let face = |low, high| if sign > 0.0 { high + margin } else { low - margin };
         let dir = match axis {
             0 => Vec3::new(-sign, 0.0, 0.0),
             1 => Vec3::new(0.0, -sign, 0.0),
@@ -239,23 +252,11 @@ fn probe_thin_wall(
 
         for &fu in &fracs {
             for &fv in &fracs {
-                let mut o_arr = [0.0f64; 3];
-                if let Some(s) = o_arr.get_mut(axis) {
-                    *s = if sign > 0.0 {
-                        hi_a.get(axis).copied().unwrap_or(0.0) + margin
-                    } else {
-                        lo_a.get(axis).copied().unwrap_or(0.0) - margin
-                    };
-                }
-                if let Some(s) = o_arr.get_mut(u_ax) {
-                    *s = lo_a.get(u_ax).copied().unwrap_or(0.0)
-                        + ext_a.get(u_ax).copied().unwrap_or(0.0) * fu;
-                }
-                if let Some(s) = o_arr.get_mut(v_ax) {
-                    *s = lo_a.get(v_ax).copied().unwrap_or(0.0)
-                        + ext_a.get(v_ax).copied().unwrap_or(0.0) * fv;
-                }
-                let origin = Vec3::from_array(o_arr);
+                let origin = match axis {
+                    0 => Vec3::new(face(lo.x, bounds.hi.x), lo.y + ext.y * fu, lo.z + ext.z * fv),
+                    1 => Vec3::new(lo.x + ext.x * fu, face(lo.y, bounds.hi.y), lo.z + ext.z * fv),
+                    _ => Vec3::new(lo.x + ext.x * fu, lo.y + ext.y * fv, face(lo.z, bounds.hi.z)),
+                };
                 let Some(hit) = ray(
                     tape,
                     RayOpts { origin, dir, max_t, min_step, most_steps: 4096 },
@@ -268,7 +269,7 @@ fn probe_thin_wall(
                 let Some(n_out) = hit.normal else {
                     continue;
                 };
-                let p_surf = origin + dir * hit.t;
+                let p_surf = origin + dir * finite(hit.t)?;
                 let inward = -n_out;
 
                 // March inward along `inward = -n_out` up to `min_wall_m` to see if the solid
@@ -281,14 +282,14 @@ fn probe_thin_wall(
                         break;
                     }
                     let q = p_surf + inward * t;
-                    let v = eval_point(tape, q, sc);
+                    let v = finite(eval_point(tape, q, sc)?)?;
                     if v > 0.0 {
                         // Bisect the exit crossing inside `[t_prev, t]`.
                         let mut lo_t = (t - min_step).max(0.0);
                         let mut hi_t = t;
                         for _ in 0..24 {
                             let mid = 0.5 * (lo_t + hi_t);
-                            if eval_point(tape, p_surf + inward * mid, sc) > 0.0 {
+                            if finite(eval_point(tape, p_surf + inward * mid, sc)?)? > 0.0 {
                                 hi_t = mid;
                             } else {
                                 lo_t = mid;
@@ -300,14 +301,10 @@ fn probe_thin_wall(
                     let step = (-v).max(min_step);
                     t += step;
                 }
-                if let Some(thick) = exited_at
-                    && thick < min_wall_m
-                {
+                if let Some(thick) = exited_at.filter(|&t| t < min_wall_m) {
                     let exit_p = p_surf + inward * thick;
-                    let (_, g_exit) = eval_grad(tape, exit_p, sc);
-                    if let Some(n_exit) = g_exit.normalized()
-                        && n_exit.dot(inward) > 0.5
-                    {
+                    let (_, g_exit) = eval_grad(tape, exit_p, sc)?;
+                    if g_exit.normalized().is_some_and(|n| n.dot(inward) > 0.5) {
                         let better = match worst {
                             None => true,
                             Some((_, prev_t)) => thick < prev_t,
@@ -369,32 +366,31 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         findings: FixedVec::new(),
         total_found: 0,
         truncated: false,
-        parts_checked: u32::try_from(n).unwrap_or(u32::MAX),
+        parts_checked: crate::part_number(n)?,
     };
     if n == 0 {
         return Ok(report);
     }
 
     let mut sc = Scratch::new(scratch);
-    let mut bounds_list: Vec<blaze_math::Aabb3, Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)
-        .map_err(|_| ModelError::Alloc { what: "lint bounds" })?;
+    let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::new(scratch);
+    let mut bounds_list: VecGuard<'_, blaze_math::Aabb3> = VecGuard::new(scratch);
 
     for part in parts {
         let tape = placed_tape(g, part, Detail::Shape, scratch)?;
         let b = exact_bounds(&tape, Length::nm(1_000), o.most_boxes, &mut sc)?;
         bounds_list
             .try_push(b)
-            .map_err(|_| ModelError::Alloc { what: "lint bounds" })?;
+            .map_err(crate::push_failure("lint bounds"))?;
 
         let center = if b.is_empty() {
             [Length::ZERO; 3]
         } else {
-            let c = b.center();
-            [Length::m(c.x), Length::m(c.y), Length::m(c.z)]
+            checked_point(b.center())?
         };
 
         // 1. RawUnbeveledBox
-        if o.flag_raw_boxes && !plant.has(LintPlant::SkipRawUnbeveledBox) && is_raw_unbeveled_box(g, part.solid.id()) {
+        if o.flag_raw_boxes && !plant.has(LintPlant::SkipRawUnbeveledBox) && is_raw_unbeveled_box(g, part.solid.id())? {
             report.push(LintFinding {
                 kind: LintKind::RawUnbeveledBox,
                 part: part.name,
@@ -410,7 +406,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
             let ext = b.hi - b.lo;
             let mx = ext.x.max(ext.y).max(ext.z);
             let mn = ext.x.min(ext.y).min(ext.z);
-            let aspect = if mn <= 1e-12 { f64::INFINITY } else { mx / mn };
+            let aspect = if mn <= 1e-12 { f64::MAX } else { (mx / mn).min(f64::MAX) };
             if aspect > o.max_aspect_ratio {
                 report.push(LintFinding {
                     kind: LintKind::ExtremeAspect,
@@ -424,137 +420,118 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         }
 
         // 3. ThinWall
-        if !b.is_empty()
-            && !plant.has(LintPlant::SkipThinWall)
-            && let Some((pos, thick_m)) = probe_thin_wall(&tape, &b, o.min_wall.as_m(), &mut sc)?
-        {
-            report.push(LintFinding {
-                kind: LintKind::ThinWall,
-                part: part.name,
-                other: None,
-                at: [Length::m(pos.x), Length::m(pos.y), Length::m(pos.z)],
-                measured: thick_m * 1_000.0,
-                limit: o.min_wall.as_mm(),
-            });
+        if !b.is_empty() && !plant.has(LintPlant::SkipThinWall) {
+            if let Some((pos, thick_m)) = probe_thin_wall(&tape, &b, o.min_wall.as_m(), &mut sc)? {
+                report.push(LintFinding {
+                    kind: LintKind::ThinWall,
+                    part: part.name,
+                    other: None,
+                    at: checked_point(pos)?,
+                    measured: thick_m * 1_000.0,
+                    limit: o.min_wall.as_mm(),
+                });
+            }
         }
+        tapes.try_push(tape).map_err(crate::push_failure("lint tapes"))?;
     }
 
-    // 4. SelfOverlap & 5. FloatingShell across multi-part assemblies.
-    if n >= 2 {
-        let pairs = contact_graph(
-            g,
-            parts,
-            ContactOpts {
-                contact_tol: o.max_float_gap,
-                near_gap_tol: o.max_float_gap,
-                overlap_tol: o.overlap_tol,
-                most_boxes: o.most_boxes,
-            },
-            scratch,
-            scratch,
-        )?;
-
-        let mut min_gap_m: Vec<f64, Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)
-            .map_err(|_| ModelError::Alloc { what: "lint min gap" })?;
-        for _ in 0..n {
-            min_gap_m
-                .try_push(f64::INFINITY)
-                .map_err(|_| ModelError::Alloc { what: "lint min gap" })?;
-        }
-
-        for cp in pairs.iter() {
-            let ia = usize::try_from(cp.pair[0]).unwrap_or(0);
-            let ib = usize::try_from(cp.pair[1]).unwrap_or(0);
-            let d_m = cp.distance.as_m();
-            if let Some(slot) = min_gap_m.get_mut(ia)
-                && d_m < *slot
-            {
-                *slot = d_m;
+    if n < 2 {
+        return Ok(report);
+    }
+    let opts = ContactOpts {
+        contact_tol: o.max_float_gap,
+        near_gap_tol: o.max_float_gap,
+        overlap_tol: o.overlap_tol,
+        most_boxes: o.most_boxes,
+    };
+    validate_contact_opts(opts)?;
+    let tree = spatial_index(tapes.as_slice().iter().map(|t| t.aabb()), scratch)?;
+    let mut comp = VecGuard::new(scratch);
+    let mut nearest = VecGuard::new(scratch);
+    for i in 0..n {
+        comp.try_push(i).map_err(crate::push_failure("lint components"))?;
+        nearest.try_push(f64::INFINITY).map_err(crate::push_failure("lint distances"))?;
+    }
+    let mut pair = |a: usize, b: usize| {
+        let (i, j) = (a.min(b), a.max(b));
+        let first = crate::part_number(i)?;
+        let second = crate::part_number(j)?;
+        contact_pair(
+            parts.get(i).ok_or(ModelError::NoPart { id: first })?,
+            parts.get(j).ok_or(ModelError::NoPart { id: second })?,
+            tapes.as_slice().get(i).ok_or(ModelError::NoPart { id: first })?,
+            tapes.as_slice().get(j).ok_or(ModelError::NoPart { id: second })?,
+            [first, second], opts, &mut sc,
+        )
+    };
+    // Round outwards by one grid unit because contact distances are reported in nm.
+    let limit = o.max_float_gap.as_m() + 1e-9;
+    let mut candidates = VecGuard::new(scratch);
+    let invalid_index = || ModelError::Argument {
+        function: "lint_model", arg: "parts", accepted: "valid contact component indices",
+    };
+    for (i, tape) in tapes.as_slice().iter().enumerate() {
+        candidates.clear();
+        let mut radius = limit;
+        visit_parts(tree.as_slice(), &tape.aabb(), &mut radius, &mut |j, _| {
+            if j > i {
+                candidates.try_push(j).map_err(crate::push_failure("lint contact candidates"))?;
             }
-            if let Some(slot) = min_gap_m.get_mut(ib)
-                && d_m < *slot
-            {
-                *slot = d_m;
+            Ok(())
+        })?;
+        candidates.as_mut_slice().sort_unstable();
+        for &j in candidates.as_slice() {
+            let cp = pair(i, j)?;
+            let d = cp.distance.as_m();
+            for index in [i, j] {
+                let distance = nearest.as_mut_slice().get_mut(index).ok_or_else(invalid_index)?;
+                *distance = (*distance).min(d);
+            }
+            if cp.distance <= o.max_float_gap {
+                let a = uf_find(comp.as_mut_slice(), i)?;
+                let b = uf_find(comp.as_mut_slice(), j)?;
+                *comp.as_mut_slice().get_mut(a.max(b)).ok_or_else(invalid_index)? = a.min(b);
             }
             if cp.kind == ContactKind::Intersecting && !plant.has(LintPlant::SkipSelfOverlap) {
+                let [part, other] = cp.names;
                 report.push(LintFinding {
                     kind: LintKind::SelfOverlap,
-                    part: cp.names[0],
-                    other: Some(cp.names[1]),
+                    part,
+                    other: Some(other),
                     at: cp.closest_a,
                     measured: 0.0,
                     limit: o.overlap_tol.as_mm(),
                 });
             }
         }
-
-        if !plant.has(LintPlant::SkipFloatingShell) {
-            let max_gap_m = o.max_float_gap.as_m();
-            // Build iterative connected components where edge exists if `distance <= max_float_gap`.
-            let mut comp: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)
-                .map_err(|_| ModelError::Alloc { what: "lint components" })?;
-            for k in 0..n {
-                comp.try_push(u32::try_from(k).unwrap_or(u32::MAX))
-                    .map_err(|_| ModelError::Alloc { what: "lint components" })?;
+    }
+    if !plant.has(LintPlant::SkipFloatingShell) {
+        let root = uf_find(comp.as_mut_slice(), 0)?;
+        for (i, part) in parts.iter().enumerate() {
+            if uf_find(comp.as_mut_slice(), i)? == root {
+                continue;
             }
-            let find = |p: &mut [u32], mut x: u32| -> u32 {
-                let mut r = x;
-                for _ in 0..64 {
-                    let parent = p.get(usize::try_from(r).unwrap_or(0)).copied().unwrap_or(r);
-                    if parent == r {
-                        break;
+            let mut best = *nearest.as_slice().get(i).ok_or_else(invalid_index)?;
+            if best > o.max_float_gap.as_m() {
+                let mut radius = best + 1e-9;
+                let tape = tapes.as_slice().get(i).ok_or_else(invalid_index)?;
+                visit_parts(tree.as_slice(), &tape.aabb(), &mut radius, &mut |j, bound| {
+                    if j != i {
+                        best = best.min(pair(i, j)?.distance.as_m());
+                        *bound = best + 1e-9;
                     }
-                    r = parent;
-                }
-                for _ in 0..64 {
-                    let idx = usize::try_from(x).unwrap_or(0);
-                    let parent = p.get(idx).copied().unwrap_or(r);
-                    if parent == r {
-                        break;
-                    }
-                    if let Some(s) = p.get_mut(idx) {
-                        *s = r;
-                    }
-                    x = parent;
-                }
-                r
-            };
-            for cp in pairs.iter() {
-                if cp.distance.as_m() <= max_gap_m {
-                    let ra = find(&mut comp, cp.pair[0]);
-                    let rb = find(&mut comp, cp.pair[1]);
-                    if ra != rb {
-                        let (lo_r, hi_r) = if ra < rb { (ra, rb) } else { (rb, ra) };
-                        if let Some(s) = comp.get_mut(usize::try_from(hi_r).unwrap_or(0)) {
-                            *s = lo_r;
-                        }
-                    }
-                }
+                    Ok(())
+                })?;
             }
-            let root0 = find(&mut comp, 0);
-            for (idx, part) in parts.iter().enumerate() {
-                let id_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-                if find(&mut comp, id_u32) != root0 {
-                    let gap_m = min_gap_m.get(idx).copied().unwrap_or(f64::INFINITY);
-                    let center = bounds_list
-                        .get(idx)
-                        .map(|b| {
-                            let c = b.center();
-                            [Length::m(c.x), Length::m(c.y), Length::m(c.z)]
-                        })
-                        .unwrap_or([Length::ZERO; 3]);
-                    report.push(LintFinding {
-                        kind: LintKind::FloatingShell,
-                        part: part.name,
-                        other: None,
-                        at: center,
-                        measured: gap_m * 1_000.0,
-                        limit: o.max_float_gap.as_mm(),
-                    });
-                }
-            }
+            report.push(LintFinding {
+                kind: LintKind::FloatingShell,
+                part: part.name,
+                other: None,
+                at: checked_point(bounds_list.as_slice().get(i).ok_or_else(invalid_index)?.center())?,
+                measured: best * 1_000.0,
+                limit: o.max_float_gap.as_mm(),
+            });
         }
     }
-
     Ok(report)
 }

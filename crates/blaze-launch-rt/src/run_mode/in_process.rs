@@ -45,8 +45,8 @@ use crate::table::{Event as Queued, Shared};
 
 use super::{
     Act, Bind, EagerOpenGate, EntryExit, Event, Handed, HostTableAt, JIT_ENTRY_STACK_BYTES,
-    MOST_SLOTS, Memory as _, NATIVE_WAIT_MS, NativeError, NativeExpect, NativeMemory, NativeStart,
-    Plant, Ready, RecordSource, RunMode, RunModeError, Stop, TICK_MS, WhyText, boot_image_rt,
+    MOST_SLOTS, Memory as _, NativeExpect, NativeMemory, NativeStart,
+    Plant, Ready, ReadyGuard, RecordSource, RunMode, RunModeError, Stop, TICK_MS, WhyText, boot_image_rt,
     call_entry_with, load_eager_native, load_lazy_native, now, open_native_for_boot_image, personality,
 };
 
@@ -63,15 +63,16 @@ pub enum InProcessExit {
 
 /// Safe entry-form handoff for [`run_in_process`].
 ///
-/// Keeps `unsafe { HostTableAt::new(...) }` inside `blaze-launch-rt` so `#![deny(unsafe_code)]`
-/// callers (such as `blaze-cli`) can launch `Unit`, `CMain`, and `Hosted` programs safely.
+/// The launcher must pair each trusted entry with its matching ABI. This crate
+/// erases the hosted table type to avoid a dependency on bstd.
 pub enum InProcessHanded<F> {
     /// `fn main()` (unit entry, exit status 0).
     Unit,
     /// `extern "C-unwind" fn(argc, argv) -> i32` receiving explicit guest arguments.
     CMain,
-    /// Hosted bstd entry: `make` runs on the guest thread right before entering the program and
-    /// returns `(owner, table)` pinned on that thread's stack until guest execution finishes.
+    /// For bstd's hosted entry, `make` runs on the guest thread and must return
+    /// a stable owner of the host (the CLI uses `Box<Hosting>`) and that host's
+    /// `bstd::wire::HostTable`. Moving the pair must preserve the table's pointers.
     Hosted(F),
 }
 
@@ -93,7 +94,7 @@ struct ParentInbox {
 
 struct GuestLink {
     shared: Option<Arc<Shared>>,
-    pending_down: VecDeque<std::vec::Vec<u8, blaze_launch::Kept>>,
+    pending_down: VecDeque<Box<[u8]>>,
     parent_closed: bool,
     guest_closed: bool,
 }
@@ -174,8 +175,7 @@ impl InProcessBridge {
         if bytes.is_empty() {
             return true;
         }
-        let mut chunk = std::vec::Vec::with_capacity_in(bytes.len(), blaze_launch::KEPT);
-        chunk.extend_from_slice(bytes);
+        let chunk = Box::<[u8]>::from(bytes);
         let Ok(mut link) = self.guest_link.lock() else {
             return false;
         };
@@ -201,18 +201,11 @@ impl InProcessBridge {
         }
     }
 
-    /// Returns whether the lock-free [`ShmPromoteRing`] currently has unpopped promotion requests.
-    #[inline]
-    fn has_pending_promote_reqs(&self) -> bool {
-        let stats = self.promote_ring.stats();
-        stats.req_enqueued_total > stats.req_popped_total
-    }
-
     /// Returns whether the guest side has unread bytes, queued [`ShmPromoteRing`] requests, or has
     /// closed (so a caller should call [`Self::recv_into`] without blocking).
     #[must_use]
     pub fn has_parent_readable(&self) -> bool {
-        if self.has_pending_promote_reqs() {
+        if self.promote_ring.has_ready_request() {
             return true;
         }
         match self.parent_inbox.lock() {
@@ -229,29 +222,25 @@ impl InProcessBridge {
 
     /// Drains any pending [`PromoteReq`] entries from [`Self::promote_ring`] and appends their
     /// in-memory `TierUpUp::Request` frames directly into `out`, returning the number of bytes
-    /// appended.
-    fn drain_promote_reqs_into(&self, out: &mut impl blaze_launch::sink::Bytes) -> usize {
+    /// appended. On encoding failure, roll back this batch, record the fault and stop the guest.
+    fn drain_promote_reqs_into(&self, out: &mut impl blaze_launch::sink::Bytes) -> Option<usize> {
         let mut popped: [Option<PromoteReq>; 32] = [None; 32];
         let mut count = 0usize;
-        while count < popped.len() {
+        for dest in &mut popped {
             let Some(req) = self.promote_ring.try_pop_request() else {
                 break;
             };
-            popped[count] = Some(req);
+            *dest = Some(req);
             count += 1;
         }
         if count == 0 {
-            return 0;
+            return Some(0);
         }
         // Look up full 32-byte symbols under `slot_symbols` (never nested with `parent_inbox`).
         let mut resolved: [Option<(u32, [u8; 32])>; 32] = [None; 32];
         if let Ok(map) = self.slot_symbols.lock() {
-            for idx in 0..count {
-                if let Some(req) = popped[idx]
-                    && let Some(&sym) = map.get(&req.slot_idx)
-                {
-                    resolved[idx] = Some((req.slot_idx, sym));
-                }
+            for (dest, req) in resolved.iter_mut().zip(popped.iter().flatten()) {
+                *dest = map.get(&req.slot_idx).map(|&sym| (req.slot_idx, sym));
             }
         }
         let before = out.as_mut_slice().len();
@@ -264,9 +253,14 @@ impl InProcessBridge {
                 slot: Slot(slot_idx),
                 symbol: WireSymbol(sym),
             });
-            req_msg.encode_into(msg_id, out).expect("a fixed-size tier-up request fits one frame");
+            if let Err(why) = req_msg.encode_into(msg_id, out) {
+                out.truncate(before);
+                self.record_runtime_error(format!("encoding tier-up request for slot {slot_idx} failed: {why:?}"));
+                self.request_stop();
+                return None;
+            }
         }
-        out.as_mut_slice().len() - before
+        Some(out.as_mut_slice().len() - before)
     }
 
     /// Waits up to `timeout` until guest bytes, a [`ShmPromoteRing`] hot-promotion request, or
@@ -280,7 +274,7 @@ impl InProcessBridge {
     }
 
     fn recv_into_sink(&self, into: &mut impl blaze_launch::sink::Bytes, timeout: Duration) -> InProcessRecv {
-        let promoted_bytes = self.drain_promote_reqs_into(into);
+        let Some(promoted_bytes) = self.drain_promote_reqs_into(into) else { return InProcessRecv::Closed };
         if promoted_bytes > 0 {
             // Also sweep any immediately queued inbox bytes so a single turn sees both.
             if let Ok(mut inbox) = self.parent_inbox.lock() {
@@ -300,9 +294,9 @@ impl InProcessBridge {
         // Re-check `ShmPromoteRing` under `parent_inbox` BEFORE sleeping: `notify_parent_promote`
         // acquires and releases `parent_inbox` AFTER `try_enqueue_nonblocking`, preventing any
         // lost wakeup between the initial drain and entering `wait_timeout`.
-        if self.has_pending_promote_reqs() {
+        if self.promote_ring.has_ready_request() {
             drop(inbox);
-            let extra = self.drain_promote_reqs_into(into);
+            let Some(extra) = self.drain_promote_reqs_into(into) else { return InProcessRecv::Closed };
             if extra > 0 {
                 return InProcessRecv::Bytes(extra);
             }
@@ -323,7 +317,9 @@ impl InProcessBridge {
         drop(inbox);
 
         // Drain any `ShmPromoteRing` requests that triggered the wakeup (strict lock hierarchy).
-        let promoted_after = self.drain_promote_reqs_into(into);
+        let Some(promoted_after) = self.drain_promote_reqs_into(into) else {
+            return if from_inbox == 0 { InProcessRecv::Closed } else { InProcessRecv::Bytes(from_inbox) };
+        };
         let total = from_inbox + promoted_after;
         if total > 0 {
             InProcessRecv::Bytes(total)
@@ -347,15 +343,15 @@ impl InProcessBridge {
         let Ok(inbox) = self.parent_inbox.lock() else {
             return true;
         };
-        // Re-check `has_pending_promote_reqs()` under `parent_inbox` so a `notify_parent_promote`
+        // Re-check the head cell under `parent_inbox` so a `notify_parent_promote`
         // racing with lock acquisition can never be missed.
-        if !inbox.bytes.is_empty() || inbox.guest_closed || self.has_pending_promote_reqs() {
+        if !inbox.bytes.is_empty() || inbox.guest_closed || self.promote_ring.has_ready_request() {
             return true;
         }
         let wait_res = self.parent_wake.wait_timeout(inbox, timeout);
         match wait_res {
             Ok((inbox, _)) => {
-                !inbox.bytes.is_empty() || inbox.guest_closed || self.has_pending_promote_reqs()
+                !inbox.bytes.is_empty() || inbox.guest_closed || self.promote_ring.has_ready_request()
             }
             Err(_) => true,
         }
@@ -405,10 +401,8 @@ impl InProcessBridge {
     }
 
     fn record_runtime_error(&self, msg: String) {
-        if let Ok(mut slot) = self.runtime_error.lock()
-            && slot.is_none()
-        {
-            *slot = Some(msg);
+        if let Ok(mut slot) = self.runtime_error.lock() {
+            slot.get_or_insert(msg);
         }
     }
 }
@@ -440,15 +434,35 @@ impl Drop for GuestCloseGuard<'_> {
 pub(super) fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *const c_char), RunModeError> {
     let argc = c_int::try_from(guest_args.len())
         .map_err(|_| RunModeError::BootImage { why: "guest argument count exceeds C int" })?;
-    let mut args: std::vec::Vec<*const c_char, _> = std::vec::Vec::new_in(blaze_launch::KEPT);
+    // No process-lifetime allocation until even the last argument is valid.
+    if guest_args.iter().any(|arg| arg.as_bytes().contains(&0)) {
+        return Err(RunModeError::BootImage { why: "guest argument contains a NUL byte" });
+    }
+    let alloc = super::PROCESS_ALLOC.handle();
+    let mut args = guard(with alloc = alloc { cap::Vec::with_capacity(guest_args.len() + 1) }, alloc);
     for arg in guest_args {
         let cstr = CString::new(arg.as_bytes())
             .map_err(|_| RunModeError::BootImage { why: "guest argument contains a NUL byte" })?;
-        args.push(cstr.into_raw().cast_const());
+        with alloc = alloc { args.get_mut().0.push(cstr.into_raw().cast_const()); }
     }
-    args.push(core::ptr::null());
-    let argv = args.leak().as_mut_ptr().cast_const();
-    Ok((argc, argv))
+    with alloc = alloc { args.get_mut().0.push(core::ptr::null()); }
+    let (args, _) = args.dismiss();
+    let (argv, _, _) = args.into_raw_parts();
+    Ok((argc, argv.as_ptr().cast_const()))
+}
+
+/// Native initializers may have armed guest TLS before hosted setup fails.
+/// Transfer the registration on every exit, including host unwinding.
+#[cfg(unix)]
+struct EntryAdoption(Option<crate::threads::AdoptedMain>);
+
+#[cfg(unix)]
+impl Drop for EntryAdoption {
+    fn drop(&mut self) {
+        if let Some(adopted) = self.0.take() {
+            adopted.defer_until_thread_exit();
+        }
+    }
 }
 
 /// Runs a JIT program directly inside the current process with **zero Unix sockets** (`0`
@@ -511,11 +525,15 @@ where
     let ready: crate::sys::Handoff<Ready> = crate::sys::Handoff::new();
     let open_bridge = eager_native.then_some((&open_ask, &open_ans));
 
+    // A stop request or control failure can precede the guest's last frame. Keep its
+    // entries until the scope has joined both threads, including guest TLS destruction.
+    let registry = personality::run_registry(alloc)?;
     thread::scope(|scope| {
         let control = thread::Builder::new()
             .name("blaze-run-inproc-control".to_owned())
             .spawn_scoped(scope, || {
                 control_in_process(
+                    &registry,
                     bridge,
                     source,
                     entry,
@@ -533,10 +551,10 @@ where
             return Err(RunModeError::Thread { what: "in-process control" });
         };
 
-        if eager_native
-            && let Some(record) = open_ask.take()
-        {
-            open_ans.put(crate::native_lib::DlNatives::open_record(source.folder(), record));
+        if eager_native {
+            if let Some(record) = open_ask.take() {
+                open_ans.put(crate::native_lib::DlNatives::open_record(source.folder(), record));
+            }
         }
 
         let (thunk, shared, loaded) = ready.take()?;
@@ -545,11 +563,15 @@ where
             handed: InProcessHanded<F>,
             argv: *const *const c_char,
         }
-        // SAFETY: `argv` points to process-lifetime `KEPT` memory and `F: Send`; the enclosing
-        // `thread::scope` joins the entry thread before returning.
+        // SAFETY: the only construction below transfers F: Send and either a null
+        // sentinel for native setup or build_guest_args' retained array and strings.
+        // The spawning thread never accesses them again. Darwin publishes the
+        // same addresses to guest accessors before entry.
         unsafe impl<F: Send> Send for SendEntry<F> {}
 
         let shared_ref = &shared;
+        #[cfg(unix)]
+        let entry_registry = std::sync::Arc::clone(&registry);
         let run_entry = move |entry_args: SendEntry<F>| -> Result<EntryExit, RunModeError> {
             let adopted = match crate::threads::adopt_scoped(shared_ref) {
                 Ok(adopted) => adopted,
@@ -559,15 +581,14 @@ where
                     });
                 }
             };
+            // Transfer adoption while the exit guard is still armed, including on setup errors.
             let _exit_quiesce = shared_ref.arm_exit_quiesce();
-            if let Some(loaded) = loaded
-                && let Err(why) = crate::native_lib::run_inits_with(loaded, argc, entry_args.argv)
-            {
-                #[cfg(unix)]
-                adopted.defer_until_thread_exit();
-                #[cfg(not(unix))]
-                drop(adopted);
-                return Err(why);
+            #[cfg(unix)]
+            let _adoption = EntryAdoption(Some(adopted.with_run(entry_registry)));
+            #[cfg(not(unix))]
+            let _adoption = adopted;
+            if let Some(loaded) = loaded {
+                crate::native_lib::run_inits_with(loaded, argc, entry_args.argv)?;
             }
 
             let mut host_owner: Option<O> = None;
@@ -579,8 +600,10 @@ where
                     let (owner, table) = make().map_err(|what| RunModeError::Thread { what })?;
                     host_owner = Some(owner);
                     let table_ref = host_table.insert(table);
-                    // SAFETY: `host_owner` and `host_table` stay pinned on this stack frame and
-                    // are never moved or dropped until `call_entry_with` returns.
+                    // SAFETY: the trusted Hosted factory supplies the matching bstd
+                    // table and stable host. Both locals remain in place through
+                    // call_entry_with. bstd's guest::Entered clears the thread's Run
+                    // on return or unwind, before either local is dropped.
                     let at = unsafe { HostTableAt::new(core::ptr::NonNull::from(table_ref).cast()) };
                     Handed::Hosted(at)
                 }
@@ -590,15 +613,7 @@ where
             drop(host_table);
             drop(host_owner);
 
-            // Keep this dedicated guest entry thread registered as a `Mutator` across its
-            // pthread TLS destructor rounds (including the indexed-TLS `ender` stub) while
-            // `blaze-run-inproc-control` is still alive. PGO exit counters are flushed
-            // strictly AFTER `entry_thread::run` joins below.
-            #[cfg(unix)]
-            adopted.defer_until_thread_exit();
-            #[cfg(not(unix))]
-            drop(adopted);
-            Ok(exit)
+            exit
         };
 
         let entry_args = SendEntry { handed, argv };
@@ -632,36 +647,10 @@ fn run_entry_and_stop(
     outcome
 }
 
-struct ReadyGuard<'a> {
-    ready: Option<&'a crate::sys::Handoff<Ready>>,
-}
-
-impl<'a> ReadyGuard<'a> {
-    fn new(ready: &'a crate::sys::Handoff<Ready>) -> Self {
-        Self { ready: Some(ready) }
-    }
-
-    fn send(&mut self, value: Ready) {
-        if let Some(slot) = self.ready.take() {
-            slot.put(value);
-        }
-    }
-}
-
-impl Drop for ReadyGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(slot) = self.ready.take() {
-            slot.put(Err(RunModeError::Thread {
-                what: "in-process control (exited before ready)",
-            }));
-        }
-    }
-}
-
 fn fail_in_process_control(
     bridge: &InProcessBridge,
     shared: &Shared,
-    waiting: &mut cap::Vec<(SlotId, blaze_launch::Thread, u32)>,
+    waiting: &mut super::WaitRows,
     ready: &mut ReadyGuard<'_>,
     why: String,
 ) {
@@ -677,15 +666,13 @@ fn fail_in_process_control(
     ready.send(Err(RunModeError::Thread {
         what: "in-process control (stopped before entry became ready)",
     }));
-    for &(_, _, row) in waiting.iter() {
-        shared.waiters.answer(row, Answer::Lost);
-    }
-    waiting.clear();
+    waiting.lose_all(shared);
     shared.stop();
 }
 
 #[expect(clippy::too_many_arguments, reason = "zero-socket control loop receives handoffs, bridge, optional boot image, and eager native bridge")]
 fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
+    registry: &Arc<crate::unwind_reg::RunRegistry>,
     bridge: &InProcessBridge,
     source: &S,
     entry: CodeSymbol,
@@ -704,9 +691,9 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     let mut open_gate = EagerOpenGate { bridge: open_bridge };
     let mut ready = ReadyGuard::new(ready);
 
-    let unwind = match personality::run_registry(alloc) {
+    let unwind = match registry.writer() {
         Ok(unwind) => unwind,
-        Err(why) => return ready.send(Err(why)),
+        Err(why) => return ready.send(Err(RunModeError::Unwinder(why))),
     };
     let queue = alloc;
     let alloc = alloc.local();
@@ -732,7 +719,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         Err(why) => return ready.send(Err(why)),
     };
     if let Some((image_path, image_digest)) = boot_image {
-        acts.clear();
+        acts.get_mut().0.clear();
         if let Err(why) = boot_image_rt::load_repeated_boot_image(
             source, image_path, image_digest, entry_symbol, &mut mode, &mut memory, |memory| {
                 if let Some(start) = native {
@@ -745,8 +732,8 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         }
     } else {
         memory.begin_code_batch();
-        for index in 0..acts.len() {
-            let Act::Stub { slot } = acts[index] else { continue };
+        for &act in acts.as_slice() {
+            let Act::Stub { slot } = act else { continue };
             if let Err(why) = memory.stub(slot) {
                 drop(memory.finish_code_batch());
                 return ready.send(Err(why));
@@ -755,7 +742,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         if let Err(why) = memory.finish_code_batch() {
             return ready.send(Err(why));
         }
-        acts.clear();
+        acts.get_mut().0.clear();
     }
 
     let mut expect = match native {
@@ -778,14 +765,14 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     }
 
     let tick = Duration::from_millis(u64::try_from(TICK_MS).unwrap_or(5));
-    let mut waiting = guard(cap::Vec::new(), alloc);
+    let mut waiting = super::WaitRows::default();
     loop {
         if shared.is_stopping() {
             return;
         }
         let event = match shared.wait_timeout(tick) {
             Some(ev) => ev,
-            None => Queued::Frame(std::vec::Vec::new_in(blaze_launch::KEPT)),
+            None => Queued::Frame(Box::default()),
         };
         if shared.is_stopping() {
             return;
@@ -793,7 +780,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         let now = now();
         let told = match event {
             Queued::Need { slot, thread, row } => {
-                with alloc = alloc { waiting.get_mut().0.push((SlotId(slot.0), thread, row)); }
+                waiting.push(SlotId(slot.0), thread, row);
                 mode.on(Event::Tick(now), &mut acts)
                     .and_then(|()| mode.on(Event::Fired { thread, slot: SlotId(slot.0) }, &mut acts))
             }
@@ -818,31 +805,23 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         if let Err(why) = told {
             let mut msg = String::new();
             drop(write!(&mut msg, "in-process JIT runtime stopped: its code could not come: {why}"));
-            fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+            fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
             return;
         }
+        mode.drain_cleared_promote_slots(|wire| bridge.promote_ring().clear_pending(wire.0));
 
         let mut next = 0;
-        while next < acts.len() {
+        while let Some(&act) = acts.as_slice().get(next) {
             if shared.is_stopping() {
                 return;
             }
-            let act = acts[next];
             next += 1;
             let carried = match act {
                 Act::Stub { slot } => memory.stub(slot),
                 Act::Place { slot, record } => {
                     mode.place(slot, record, source, &mut memory, Plant::None, &mut acts)
                 }
-                Act::Promote { slot, record } => {
-                    let res = mode.promote(slot, record, source, &mut memory, Plant::None);
-                    if res.is_ok()
-                        && let Some(wire_slot) = mode.slots.wire(slot)
-                    {
-                        bridge.promote_ring().clear_pending(wire_slot.0);
-                    }
-                    res
-                }
+                Act::Promote { slot, record } => mode.promote(slot, record, source, &mut memory, Plant::None),
                 Act::InstallOsr { slot, header, record } => {
                     mode.install_osr(slot, header, record, source, &mut memory)
                 }
@@ -852,26 +831,15 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                 Act::HotPatch => mode.apply_hot_patch(source, &mut memory, Plant::None),
                 Act::UpdateBlob => mode.apply_update_blob(&mut memory),
                 Act::Wake { thread, slot } => {
-                    match waiting
-                        .get()
-                        .0
-                        .iter()
-                        .position(|(at, who, _)| *at == slot && *who == thread)
-                    {
-                        Some(index) => {
-                            let (_, _, row) = waiting.get_mut().0.remove_shift(index);
-                            shared.waiters.answer(row, Answer::Bound);
-                        }
-                        None => {
-                            let mut msg = String::new();
-                            drop(write!(
-                                &mut msg,
-                                "in-process run mode woke thread {} in slot {}, which waits there no more",
-                                thread.0, slot.0
-                            ));
-                            fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
-                            return;
-                        }
+                    if !waiting.wake(slot, thread, |row| shared.waiters.answer(row, Answer::Bound)) {
+                        let mut msg = String::new();
+                        drop(write!(
+                            &mut msg,
+                            "in-process run mode woke thread {} in slot {}, which waits there no more",
+                            thread.0, slot.0
+                        ));
+                        fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
+                        return;
                     }
                     Ok(())
                 }
@@ -886,7 +854,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                                 mode.parent_said()
                             ));
                         }
-                        _ => {
+                        Why::Refused(_) | Why::Panicked | Why::Overran { .. } | Why::Unresolved { .. } => {
                             drop(write!(
                                 &mut msg,
                                 "the program called function {symbol} (slot {}), which has no code: {}",
@@ -895,7 +863,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                             ));
                         }
                     }
-                    fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                    fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
                     return;
                 }
                 Act::Stop(Stop::ParentGone { waiting: count }) => {
@@ -904,7 +872,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                         &mut msg,
                         "in-process JIT coordinator closed while {count} thread(s) waited for code"
                     ));
-                    fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                    fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
                     return;
                 }
                 Act::Native { record } => match core::mem::replace(&mut expect, NativeExpect::None) {
@@ -922,21 +890,16 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                         }
                     }
                     NativeExpect::Lazy { record: named } if named == record => {
-                        match load_lazy_native(&mut mode, source, &mut memory) {
-                            Ok(loaded) => {
-                                shared.publish_lazy_inits(loaded);
-                                Ok(())
-                            }
-                            Err(why) => Err(why),
-                        }
+                        load_lazy_native(&mut mode, source, &mut memory)
+                            .and_then(|loaded| shared.publish_lazy_inits(loaded).map_err(RunModeError::Native))
                     }
-                    _ => {
+                    NativeExpect::None | NativeExpect::Eager { .. } | NativeExpect::Lazy { .. } => {
                         let mut msg = String::new();
                         drop(write!(
                             &mut msg,
                             "in-process parent sent unexpected native library {record:?}"
                         ));
-                        fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                        fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
                         return;
                     }
                 },
@@ -947,23 +910,23 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                     &mut msg,
                     "in-process JIT runtime stopped: its code could not come: {why}"
                 ));
-                fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
                 return;
+            }
+            if matches!(act, Act::Promote { .. } | Act::HotPatch) {
+                mode.drain_cleared_promote_slots(|wire| bridge.promote_ring().clear_pending(wire.0));
             }
         }
 
-        if let NativeExpect::Eager { since, .. } = &expect
-            && now.0.saturating_sub(since.0) > NATIVE_WAIT_MS * 1_000_000
-        {
-            return ready.send(Err(RunModeError::Native(NativeError::NotSent {
-                bound_ms: NATIVE_WAIT_MS,
-            })));
+        if let Err(why) = expect.check_ready(now, mode.closed) {
+            return ready.send(Err(why));
         }
-        acts.clear();
+        acts.get_mut().0.clear();
         if shared.is_stopping() {
             return;
         }
         // Push hot-function promotion requests lock-free into `ShmPromoteRing` (zero socket I/O).
+        mode.drain_cleared_promote_slots(|wire| bridge.promote_ring().clear_pending(wire.0));
         match mode.poll_hot_counters_into_ring(&mut memory, bridge.promote_ring(), |wire_slot, sym| {
             bridge.record_slot_symbol(wire_slot.0, sym.0);
         }) {
@@ -972,7 +935,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             Err(why) => {
                 let mut msg = String::new();
                 drop(write!(&mut msg, "in-process tier-up counter poll failed: {why}"));
-                fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
                 return;
             }
         }
@@ -987,6 +950,43 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
 mod tests {
     use super::*;
     use crate::shm_jit_ring::PromoteKind;
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn invalid_last_guest_arg_aborts_before_handoff() {
+        assert!(blaze_alloc_count::installed());
+        let result = blaze_alloc_count::assert_at_most(0, "invalid guest arguments", || {
+            build_guest_args(&["guest", "first", "bad\0last"])
+        });
+        assert!(matches!(
+            result,
+            Err(RunModeError::BootImage { why: "guest argument contains a NUL byte" })
+        ));
+    }
+
+    #[cfg(all(unix, not(blaze_check)))]
+    #[test]
+    fn hosted_setup_error_defers_mutator_end_until_tls_cleanup() {
+        use crate::table::Told;
+        crate::stub_wait::tests::direct();
+        let heap = blaze_own::testing::heap();
+        let waiters = crate::stub_wait::Waiters::reserve(core::num::NonZeroU32::MIN).expect("reserve");
+        let shared = Arc::new(Shared::new(0, 0, 0, 0, 0..0, waiters, heap.shared()));
+        let thread = entry_thread::run(JIT_ENTRY_STACK_BYTES, || {
+            let setup = || -> Result<(), &'static str> {
+                let adopted = crate::threads::adopt_scoped(&shared).expect("adopt");
+                let _adoption = EntryAdoption(Some(adopted));
+                Err("host setup failed")
+            };
+            assert_eq!(setup(), Err("host setup failed"));
+            let Some(Queued::Thread(Told::Began { thread, .. })) = shared.wait_timeout(Duration::from_millis(1)) else {
+                panic!("missing guest adoption");
+            };
+            assert!(shared.wait_timeout(Duration::from_millis(1)).is_none(), "mutator ended before guest TLS teardown");
+            thread
+        }).expect("joined guest");
+        assert!(matches!(shared.wait_timeout(Duration::from_millis(1)), Some(Queued::Thread(Told::Ended { thread: id })) if id == thread));
+    }
 
     #[cfg(not(blaze_check))]
     #[test]
@@ -1079,12 +1079,12 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut inbox = guard(cap::Vec::new(), alloc);
-        let recv = bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(50));
+        let recv = bridge.recv_into_sink(&mut (&mut inbox.get_mut().0, alloc), Duration::from_millis(50));
         assert!(matches!(recv, InProcessRecv::Bytes(n) if n > 0));
         let (item, consumed) = blaze_launch::wire::split(inbox.as_slice())
             .expect("valid frame")
             .expect("whole frame");
-        assert_eq!(consumed, inbox.len());
+        assert_eq!(consumed, inbox.as_slice().len());
         let (_, up) = TierUpUp::decode(item).expect("decode TierUpUp");
         assert_eq!(
             up,
@@ -1104,11 +1104,11 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut inbox = guard(cap::Vec::new(), alloc);
-        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::ZERO), InProcessRecv::TimedOut);
+        assert_eq!(bridge.recv_into_sink(&mut (&mut inbox.get_mut().0, alloc), Duration::ZERO), InProcessRecv::TimedOut);
 
         bridge.close_guest();
         assert!(!bridge.send_to_guest(b"after-close"));
-        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(50)), InProcessRecv::Closed);
+        assert_eq!(bridge.recv_into_sink(&mut (&mut inbox.get_mut().0, alloc), Duration::from_millis(50)), InProcessRecv::Closed);
     }
 
     #[test]
@@ -1130,7 +1130,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut inbox = guard(cap::Vec::new(), alloc);
-        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(10)), InProcessRecv::Bytes(4));
+        assert_eq!(bridge.recv_into_sink(&mut (&mut inbox.get_mut().0, alloc), Duration::from_millis(10)), InProcessRecv::Bytes(4));
         assert_eq!(inbox.as_slice(), b"ping");
         assert!(!bridge.has_parent_readable());
 
@@ -1171,7 +1171,7 @@ mod tests {
                         break;
                     }
                     Some(Queued::Stop) => break,
-                    _ => {}
+                    None | Some(Queued::Thread(_) | Queued::Frame(_) | Queued::Closed(_)) => {}
                 }
             }
             saw_need_before_flush

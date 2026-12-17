@@ -1,6 +1,6 @@
 //! The file system's conformance suite: each case one function over [`Service`], run on the
 //! simulated disk ([`Model`], a `unit` test) and on this host's native driver in a scratch
-//! directory ([`Real`], a `process` test), by [`suite!`], which declares both from one line.
+//! directory ([`Real`], a `process` test). Each case has its own test module.
 //!
 //! What the model allowed that the real disk does not, each found by a case here and fixed in
 //! the model on 2026-11-20 (`sim/host.rs`, `sim.rs`):
@@ -141,7 +141,7 @@ impl Real {
 
     fn parent_of(&self, file: &str) -> PathBuf {
         let path = self.path(file);
-        path.parent().expect("a name under the root").to_path_buf()
+        crate::some(path.parent()).to_path_buf()
     }
 }
 
@@ -177,12 +177,11 @@ impl Service for Real {
 fn ended(driver: &mut impl Driver, effect: Effect) -> Done {
     let mut effects = vec![effect];
     let mut seen = None;
-    run_until_idle(driver, &mut effects, |done, _| {
+    crate::ok(run_until_idle(driver, &mut effects, |done, _| {
         assert!(seen.is_none(), "one effect, two completions: {:?} and {:?}", seen, done.done);
         seen = Some(done.done);
-    })
-    .expect("the effect ends");
-    seen.expect("the effect completed")
+    }));
+    crate::some(seen)
 }
 
 fn name(it: &str) -> FileName {
@@ -394,40 +393,196 @@ fn a_name_spelled_two_ways(s: &mut dyn Service) -> (Vec<Answer>, Expect) {
     (seen, expect)
 }
 
-/// Declares each case twice from one line: `<case>::model::kind_unit` on [`Model`] and
-/// `<case>::disk::kind_process` on [`Real`].
-macro_rules! suite {
-    ($($case:ident),* $(,)?) => {$(
-        mod $case {
-            blaze_sim::kind_test! {
-                unit fn model() {
-                    super::held(super::$case, &mut super::Model::new());
-                }
-            }
-
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            blaze_sim::kind_test! {
-                process fn disk() {
-                    super::held(super::$case, &mut super::Real::new(stringify!($case)));
-                }
-            }
+mod a_write_into_a_missing_folder {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_write_into_a_missing_folder, &mut super::Model::new());
         }
-    )*};
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_write_into_a_missing_folder");
+            super::held(super::a_write_into_a_missing_folder, &mut disk);
+        }
+    }
 }
 
-suite! {
-    a_write_into_a_missing_folder,
-    a_folder_made_then_written,
-    folders_removed,
-    a_folder_outlives_its_last_file,
-    a_rename_over_a_file,
-    a_rename_across_folders,
-    a_rename_of_nothing,
-    listings,
-    a_name_under_a_file,
-    a_file_where_a_folder_is,
-    a_link_is_followed_by_stat_alone,
-    a_name_spelled_two_ways,
+mod a_folder_made_then_written {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_folder_made_then_written, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_folder_made_then_written");
+            super::held(super::a_folder_made_then_written, &mut disk);
+        }
+    }
+}
+
+mod folders_removed {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::folders_removed, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("folders_removed");
+            super::held(super::folders_removed, &mut disk);
+        }
+    }
+}
+
+mod a_folder_outlives_its_last_file {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_folder_outlives_its_last_file, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_folder_outlives_its_last_file");
+            super::held(super::a_folder_outlives_its_last_file, &mut disk);
+        }
+    }
+}
+
+mod a_rename_over_a_file {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_rename_over_a_file, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_rename_over_a_file");
+            super::held(super::a_rename_over_a_file, &mut disk);
+        }
+    }
+}
+
+mod a_rename_across_folders {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_rename_across_folders, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_rename_across_folders");
+            super::held(super::a_rename_across_folders, &mut disk);
+        }
+    }
+}
+
+mod a_rename_of_nothing {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_rename_of_nothing, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_rename_of_nothing");
+            super::held(super::a_rename_of_nothing, &mut disk);
+        }
+    }
+}
+
+mod listings {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::listings, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("listings");
+            super::held(super::listings, &mut disk);
+        }
+    }
+}
+
+mod a_name_under_a_file {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_name_under_a_file, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_name_under_a_file");
+            super::held(super::a_name_under_a_file, &mut disk);
+        }
+    }
+}
+
+mod a_file_where_a_folder_is {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_file_where_a_folder_is, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_file_where_a_folder_is");
+            super::held(super::a_file_where_a_folder_is, &mut disk);
+        }
+    }
+}
+
+mod a_link_is_followed_by_stat_alone {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_link_is_followed_by_stat_alone, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_link_is_followed_by_stat_alone");
+            super::held(super::a_link_is_followed_by_stat_alone, &mut disk);
+        }
+    }
+}
+
+mod a_name_spelled_two_ways {
+    blaze_sim::kind_test! {
+        unit fn model() {
+            super::held(super::a_name_spelled_two_ways, &mut super::Model::new());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    blaze_sim::kind_test! {
+        process fn disk() {
+            let mut disk = super::Real::new("a_name_spelled_two_ways");
+            super::held(super::a_name_spelled_two_ways, &mut disk);
+        }
+    }
 }
 
 /// A sync's promise across a crash, on the model only. [`Effect::Write`] promises that once

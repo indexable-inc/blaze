@@ -3,6 +3,7 @@
 //! `parser -> blaze-zir -> front2/heads -> blaze-typeck -> front2/view_infer -> blaze-borrow
 //! -> blaze-flow` pipeline.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::program_texts::ProgramTexts;
@@ -262,13 +263,13 @@ fn view_types_end_to_end_parse_typeck_infer_and_borrowck() {
         overflow: blaze_build::OverflowChecks::Off,
     };
     let texts = ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind)
-        .expect("fixture texts");
+        .must("fixture texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = Inputs::new(&user, &tc).must("fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("body checker");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("fixture names");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).must("body checker");
     let bodies = world.bodies(alloc);
 
     let free_ref = |name: &'static str| -> BodyRef<'_> {

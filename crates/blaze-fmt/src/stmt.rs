@@ -8,7 +8,6 @@ use crate::config::StyleEdition;
 use crate::expr::{ExprType, format_expr, is_simple_block};
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteResult};
 use crate::shape::Shape;
-use crate::source_map::LineRangeUtils;
 use crate::spanned::Spanned;
 use crate::utils::{semicolon_for_expr, semicolon_for_stmt};
 
@@ -31,7 +30,11 @@ impl<'a> Stmt<'a> {
     pub(crate) fn to_item(&self) -> Option<&ast::Item> {
         match self.inner.kind {
             ast::StmtKind::Item(ref item) => Some(&**item),
-            _ => None,
+            ast::StmtKind::Let(..)
+            | ast::StmtKind::Expr(..)
+            | ast::StmtKind::Semi(..)
+            | ast::StmtKind::Empty
+            | ast::StmtKind::MacCall(..) => None,
         }
     }
 
@@ -41,7 +44,7 @@ impl<'a> Stmt<'a> {
         attrs: Option<&[ast::Attribute]>,
     ) -> Option<Self> {
         if is_simple_block(context, block, attrs) {
-            let inner = &block.stmts[0];
+            let inner = block.stmts.first()?;
             // Simple blocks only contain one expr and no stmts
             let is_last = true;
             Some(Stmt { inner, is_last })
@@ -60,9 +63,9 @@ impl<'a> Stmt<'a> {
     {
         let mut result = vec![];
         let mut iter = iter.peekable();
-        while iter.peek().is_some() {
+        while let Some(inner) = iter.next() {
             result.push(Stmt {
-                inner: iter.next().unwrap(),
+                inner,
                 is_last: iter.peek().is_none(),
             });
         }
@@ -79,13 +82,15 @@ impl<'a> Stmt<'a> {
         }
 
         match self.as_ast_node().kind {
-            ast::StmtKind::Expr(ref expr) => match expr.kind {
-                ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..) => {
-                    false
-                }
-                _ => true,
-            },
-            _ => false,
+            ast::StmtKind::Expr(ref expr) => !matches!(
+                expr.kind,
+                ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..)
+            ),
+            ast::StmtKind::Let(..)
+            | ast::StmtKind::Item(..)
+            | ast::StmtKind::Semi(..)
+            | ast::StmtKind::Empty
+            | ast::StmtKind::MacCall(..) => false,
         }
     }
 }
@@ -119,7 +124,7 @@ fn format_stmt(
     expr_type: ExprType,
     is_last_expr: bool,
 ) -> RewriteResult {
-    skip_out_of_file_lines_range_err!(context, stmt.span());
+    context.check_file_lines(stmt.span())?;
 
     let result = match stmt.kind {
         ast::StmtKind::Let(ref local) => local.rewrite_result(context, shape),

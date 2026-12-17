@@ -26,7 +26,7 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
         Err(err) => {
             return fail(Why::Status {
                 call: "CertOpenStore",
-                status: err.code().cast_signed(),
+                status: i32::from_ne_bytes(err.code().to_ne_bytes()),
             });
         }
     };
@@ -43,7 +43,7 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
             Err(err) => {
                 return fail(Why::Status {
                     call: "CertEnumCertificatesInStore",
-                    status: err.code().cast_signed(),
+                    status: i32::from_ne_bytes(err.code().to_ne_bytes()),
                 });
             }
         };

@@ -28,6 +28,7 @@
 
 #![blaze::sans_io]
 
+#[cfg(any(test, feature = "edge-first"))]
 use crate::tape::Tape;
 #[cfg(feature = "edge-first")]
 use crate::tape::{Int, SIGN};
@@ -107,7 +108,6 @@ pub(crate) struct Width {
 #[cfg(feature = "edge-first")]
 impl Width {
     /// `T`'s width.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -116,7 +116,6 @@ impl Width {
     }
 
     /// Where 0 sits on the ordered line: [`SIGN`] for a signed type, 0 for an unsigned one.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -125,7 +124,6 @@ impl Width {
     }
 
     /// The type's least value, ordered.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -134,7 +132,6 @@ impl Width {
     }
 
     /// The type's greatest value, ordered.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -148,7 +145,6 @@ impl Width {
 
     /// The number `-magnitude` (when `negative`) or `magnitude`, ordered; `None` when it lies
     /// past the ordered line, where it is outside every type.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -219,7 +215,6 @@ struct IntAt {
 #[cfg(feature = "edge-first")]
 impl Row {
     /// How many values the row lists before the range filters them.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -234,7 +229,6 @@ impl Row {
 
     /// The row's `index`th value, ordered, if it exists on the line (`None` past it, or dropped
     /// by a planted bug). Not yet filtered by the range.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -301,7 +295,6 @@ impl Row {
     }
 
     /// The row's `index`th value if it lies in the range.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -315,7 +308,6 @@ impl Row {
     }
 
     /// How many of the row's values lie in the range.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -331,7 +323,6 @@ impl Row {
 
     /// Whether some value of the row lies in the range: stops at the first, so a choice tests
     /// every row this way and counts only the row it picks.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -340,7 +331,6 @@ impl Row {
     }
 
     /// The `slot`th value of the row inside the range, counting round; `None` when none is.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -374,7 +364,6 @@ fn edge_slot(tape: &Tape, slots: u64, label: &'static str) -> Option<u64> {
 /// that hold a value inside the range (`holds`, in the order of `rows`), round. `None` when no
 /// row holds one.
 #[cfg(feature = "edge-first")]
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -479,7 +468,6 @@ const SIZE_ROWS: [(SizeRow, u64); 4] =
 #[cfg(feature = "edge-first")]
 impl SizeRow {
     /// How many sizes the row lists before `min..=max` filters them.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -492,7 +480,6 @@ impl SizeRow {
     }
 
     /// The row's `index`th size if it lies in `min..=max`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -526,7 +513,6 @@ impl SizeRow {
     }
 
     /// How many of the row's sizes lie in `min..=max`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -541,7 +527,6 @@ impl SizeRow {
     }
 
     /// The `slot`th size of the row inside `min..=max`, counting round; `None` when none is.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -570,15 +555,10 @@ impl SizeRow {
 /// kind first, one choice whose calm part means `None`. `Tape::vec` (piece S2) calls it.
 ///
 /// With the feature off: `None`, and nothing is drawn.
-#[cfg(not(feature = "edge-first"))]
-#[blaze::pure]
+#[cfg(all(test, not(feature = "edge-first")))]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-#[allow(
-    dead_code,
-    reason = "piece S2's `Tape::vec` is its caller; until that call is written nothing else is"
-)]
 pub(crate) fn size(_tape: &Tape, _min: usize, _max: usize, _label: &'static str) -> Option<usize> {
     None
 }
@@ -587,12 +567,10 @@ pub(crate) fn size(_tape: &Tape, _min: usize, _max: usize, _label: &'static str)
 /// list in four, else `None`. One choice drawn.
 #[cfg(feature = "edge-first")]
 #[blaze::nonblocking]
-#[allow(
-    dead_code,
-    reason = "piece S2's `Tape::vec` is its caller; until that call is written only the tests call it"
-)]
 pub(crate) fn size(tape: &Tape, min: usize, max: usize, label: &'static str) -> Option<usize> {
-    assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
+    if min > max {
+        return None;
+    }
     let slot = edge_slot(tape, SIZE_EDGE_SLOTS, label)?;
     let member = slot & ((1 << SIZE_MEMBER_BITS) - 1);
     let pick = slot >> SIZE_MEMBER_BITS;

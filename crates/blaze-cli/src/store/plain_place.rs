@@ -1,6 +1,6 @@
 //! The command's store on blaze-cas's plain store (D114 piece (b); drive.md,
 //! "The store under the command"): ONE store a user of each form, at `<home>/.blaze/`
-//! [`STORE_DIR`] ([`PlaceName::THIS`], D160), read and written by every checkout and worktree;
+//! [`STORE_DIR`] ([`blaze_cas::plain::PlaceName::THIS`], D160), read and written by every checkout and worktree;
 //! records read IN PLACE.
 //!
 //! Apart from immutable records lent directly by the request's world, bytes are owned by
@@ -24,72 +24,22 @@ use core::marker::PhantomData;
 use core::alloc::Allocator;
 
 use blaze_cas::Key as CasKey;
-use blaze_own::Alloc;
-use blaze_cas::plain::{Committed, Driven, Lent, LentCounts, LentError, Liveness, Par, PlaceName, PlainConfig, Probes, ROOT_LIFE_NS, Serial, Settings, Snapshot, SnapshotError, Visibility};
+use blaze_cas::plain::{Committed, Driven, Lent, LentCounts, LentError, Liveness, Par, PlainConfig, Probes, ROOT_LIFE_NS, Serial, Settings, Snapshot, SnapshotError, Visibility};
 use blaze_core::{Driver, FileName};
 use blaze_drive::Key;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
 use blaze_keyed::store::StoreError;
 use bstd::cx::Cx;
 
+use crate::guarded::Scratch;
 use super::roots::{Answer, Rooted};
 
-/// The allocator the command's store lives in: the process's heap, as the handle `main` was
-/// handed (`heap.alloc()` of its `&'static blaze_own::Heap`, D120), passed down to [`open`].
-/// The `Lent`'s arena and every scratch list about the store are made in it.
-pub type StoreAlloc = Alloc<'static>;
+pub use blaze_cli_core::store_consts::StoreAlloc;
+pub(crate) use blaze_cli_core::store_consts::{COMMIT_BYTES, STORE_DIR, STORE_ROOT};
 
 /// Stores of other forms beside this blaze's: the note said once, and what cleanup removes.
 #[path = "forms.rs"]
 pub(crate) mod forms;
-
-/// The root of every store's folder under blaze's folder in the home (drive.md): it
-/// holds blaze's cache directory tag, the store of each form a blaze on this machine made
-/// ([`STORE_DIR`]), and, from format 4 and before, that store's files directly (the legacy
-/// layout, [`forms`]).
-pub(crate) const STORE_ROOT: &str = blaze_paths::home::names::STORE;
-
-/// THE PLACE OF THIS BLAZE'S STORE (D160): `v2/store/<forms>`, the forms every blaze must agree
-/// on to read it, named by blaze-cas alone ([`PlaceName::THIS`] from [`blaze_cas::plain::FORMS`]).
-/// Nothing else names the store's folder: every reader of it
-/// goes through this constant, and a bump of either form moves it, so a blaze of a new form
-/// makes its own folder beside the old, and none stops because another wrote a store.
-//
-// Stable const code, no unsafe: `STORE_DIR_JOINED.bytes` is a constant of a type with no
-// `Drop` and no interior mutability, so a borrow of it is promoted to `'static` (RFC 1414);
-// `split_at` and `str::from_utf8` are `const fn`, and a name that is not UTF-8 fails the build.
-pub(crate) const STORE_DIR: &str = match core::str::from_utf8(STORE_DIR_JOINED.bytes.split_at(STORE_DIR_JOINED.len).0) {
-    Ok(it) => it,
-    Err(_) => panic!("the store's place is UTF-8"),
-};
-
-const STORE_DIR_JOINED: Joined = Joined::of(STORE_ROOT, PlaceName::THIS.as_str());
-
-/// Two names joined by a `/`, made at compile time (no allocator: rule 11).
-struct Joined {
-    bytes: [u8; 64],
-    len: usize,
-}
-
-impl Joined {
-    const fn of(root: &str, leaf: &str) -> Joined {
-        let (root, leaf) = (root.as_bytes(), leaf.as_bytes());
-        assert!(root.len() + 1 + leaf.len() <= 64, "a store's place is short");
-        let mut bytes = [0u8; 64];
-        let mut i = 0;
-        while i < root.len() {
-            bytes[i] = root[i];
-            i += 1;
-        }
-        bytes[i] = b'/';
-        let mut j = 0;
-        while j < leaf.len() {
-            bytes[i + 1 + j] = leaf[j];
-            j += 1;
-        }
-        Joined { bytes, len: root.len() + 1 + leaf.len() }
-    }
-}
 
 // Every drive record is filed under [`ReservedTag::Drive`] in the plain store's index (the
 // drive record's own head says which drive kind it is), and an expansion record (blaze-scope
@@ -100,11 +50,6 @@ impl Joined {
 
 /// The store's effect tags on the lent driver (`PlainConfig::tags`).
 const STORE_TAGS: u64 = 1 << 50;
-
-/// Past this many uncommitted bytes in the arena, a put stages the previous payloads first.
-/// 32 MiB bounds the transient `Arena + lay_out` spike to ~64 MiB on large cold builds
-/// while incremental edits (a few KB to a few MB) still commit once after the answer.
-pub(crate) const COMMIT_BYTES: u64 = 32 << 20;
 
 /// Answer-save batches stage at this watermark.
 pub(crate) const ANSWER_BATCH_COMMIT_BYTES: u64 = 512 << 20;
@@ -597,11 +542,13 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
             return Ok(0);
         }
         let tag = ReservedTag::Drive.tag();
-        let mut with_crc: blaze_own::Vec<(CasKey, Tag, &[u8], u32), StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
+        let alloc = *lent.alloc();
+        let mut with_crc = with alloc = alloc { Scratch::with_capacity(items.len()) };
         if items.len() >= 32 && par.workers() > 1 {
-            let mut crcs: blaze_own::Vec<u32, StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
-            crcs.resize(items.len(), 0);
-            let grain = items.len().div_ceil(par.workers().saturating_mul(2)).max(8);
+            let mut crcs = with alloc = alloc { Scratch::with_capacity(items.len()) };
+            with alloc = alloc { crcs.resize(items.len(), 0); }
+            let partitions = par.workers().saturating_mul(2);
+            let grain = (1 + (items.len() - 1) / partitions).max(8);
             par.for_each_mut_chunks(crcs.as_mut_slice(), grain, |start, chunk| {
                 for (offset, dst) in chunk.iter_mut().enumerate() {
                     if let Some(&(key, bytes)) = items.get(start.saturating_add(offset)) {
@@ -609,14 +556,14 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
                     }
                 }
             });
-            for (&(key, bytes), crc) in items.iter().zip(crcs.into_iter()) {
-                with_crc.push((CasKey(key.0), tag, bytes, crc));
+            for (&(key, bytes), crc) in items.iter().zip(crcs.as_slice().iter().copied()) {
+                with alloc = alloc { with_crc.push((CasKey(key.0), tag, bytes, crc)); }
             }
         } else {
             for &(key, bytes) in items {
                 let cas_key = CasKey(key.0);
                 let crc = blaze_cas::plain::record_crc(&cas_key.0, tag, bytes);
-                with_crc.push((cas_key, tag, bytes, crc));
+                with alloc = alloc { with_crc.push((cas_key, tag, bytes, crc)); }
             }
         }
         Self::put_local_batch_with_crc_par(lent, with_crc.as_slice(), par)
@@ -651,7 +598,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
             let mut bytes = lent.uncommitted_bytes();
             let mut end = start;
             while end < items.len() && bytes <= watermark {
-                bytes = bytes.saturating_add(items[end].2.len() as u64);
+                bytes = bytes.saturating_add(bstd::int::Cast::<usize, u64>::widen(items[end].2.len()));
                 end += 1;
             }
             lent.put_batch_with_crc(Namespace::LOCAL, &items[start..end], par)
@@ -705,9 +652,10 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         if self.plant == PlacePlant::ForgetsPin {
             return Ok(Rooted::new(CasKey(blaze_ids::ContentId([0; 32]))));
         }
-        let mut cas = Vec::with_capacity_in(keys.len(), *self.lent.alloc());
-        cas.extend(keys.iter().map(|key| CasKey(key.0)));
-        Ok(Rooted::new(self.lent.root_for(name, &cas, ROOT_LIFE_NS)?))
+        let alloc = *self.lent.alloc();
+        let mut cas = with alloc = alloc { Scratch::with_capacity(keys.len()) };
+        with alloc = alloc { cas.extend_from_iter(keys.iter().map(|key| CasKey(key.0))); }
+        Ok(Rooted::new(self.lent.root_for(name, cas.as_slice(), ROOT_LIFE_NS)?))
     }
 
     /// [`PlainPlace::pin`] through index records: the root `name` names one index of `keys`
@@ -719,16 +667,17 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         if self.plant == PlacePlant::ForgetsPin {
             return Ok(Rooted::new(CasKey(blaze_ids::ContentId([0; 32]))));
         }
-        let mut cas = Vec::with_capacity_in(keys.len(), *self.lent.alloc());
-        cas.extend(keys.iter().map(|key| CasKey(key.0)));
-        let mut indexes = Vec::with_capacity_in(owners.len() + 1, *self.lent.alloc());
-        indexes.push(self.lent.index(&cas)?);
+        let alloc = *self.lent.alloc();
+        let mut cas = with alloc = alloc { Scratch::with_capacity(keys.len()) };
+        with alloc = alloc { cas.extend_from_iter(keys.iter().map(|key| CasKey(key.0))); }
+        let mut indexes = with alloc = alloc { Scratch::with_capacity(owners.len().saturating_add(1)) };
+        with alloc = alloc { indexes.push(self.lent.index(cas.as_slice())?); }
         for owner in owners {
             if let Some(beside) = self.beside(*owner)? {
-                indexes.push(beside);
+                with alloc = alloc { indexes.push(beside); }
             }
         }
-        Ok(Rooted::new(self.lent.root_through(name, &indexes, ROOT_LIFE_NS)?))
+        Ok(Rooted::new(self.lent.root_through(name, indexes.as_slice(), ROOT_LIFE_NS)?))
     }
 
     /// The unexpired root `name` renewed in O(1) for `life_ns` from the next commit without
@@ -751,19 +700,13 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// The index of the records `owner` was put with, filed beside it (blaze-cas
     /// `Plain::index_beside`): put with its owner, before any root names it.
     pub(crate) fn index_beside(&self, owner: Key, keys: &[Key]) -> Result<CasKey, PlaceError> {
-        let mut cas = Vec::with_capacity_in(keys.len(), *self.lent.alloc());
-        cas.extend(keys.iter().map(|key| CasKey(key.0)));
-        Ok(self.lent.index_beside(CasKey(owner.0), &cas)?)
+        let alloc = *self.lent.alloc();
+        let mut cas = with alloc = alloc { Scratch::with_capacity(keys.len()) };
+        with alloc = alloc { cas.extend_from_iter(keys.iter().map(|key| CasKey(key.0))); }
+        Ok(self.lent.index_beside(CasKey(owner.0), cas.as_slice())?)
     }
 
-    /// Pre-sorted, pre-hashed, pre-CRC'd twin of [`PlainPlace::index_beside`]
-    /// (`Lent::index_beside_presorted`).
-    #[allow(dead_code)]
-    pub(crate) fn index_beside_presorted(&self, owner_beside: CasKey, bytes: &[u8], crc: u32) -> Result<CasKey, PlaceError> {
-        Ok(self.lent.index_beside_presorted(owner_beside, bytes, crc)?)
-    }
-
-    /// Batched twin of [`PlainPlace::index_beside_presorted`] (`Lent::index_beside_presorted_batch_par`).
+    /// Batch [`PlainPlace::index_beside`] for pre-sorted, pre-hashed inputs with known CRCs.
     pub(crate) fn index_beside_presorted_batch_par<P: Par>(
         lent: &Lent<D, StoreAlloc>,
         items: &[(CasKey, &[u8], u32)],

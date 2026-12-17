@@ -10,7 +10,7 @@
 //! Sources: glibc's `bits/types.h` and `bits/typesizes.h`; macOS's `sys/_types.h`,
 //! `sys/_types/*.h`, `arm/_types.h` and `i386/_types.h`.
 
-#![allow(non_camel_case_types, reason = "the C library's own names, so a port from `libc::` changes only the path")]
+#![expect(non_camel_case_types, reason = "the C library's own names, so a port from `libc::` changes only the path")]
 
 /// C's `int` (32 bits on every target): core's own.
 /// replaces libc::c_int (blaze_sys::posix::types::c_int, which is core::ffi::c_int)
@@ -154,7 +154,11 @@ pub type mode_t = u16;
 /// coerce. Deleted with the `libc` dev-dependency (D180).
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void, clockid_t, dev_t, gid_t, id_t,
+        mode_t, nfds_t, off_t, pid_t, sa_family_t, sighandler_t, size_t, socklen_t, ssize_t,
+        suseconds_t, time_t, uid_t, uintptr_t,
+    };
 
     /// Each typedef is the same type as `libc`'s: a function from one to the other is the
     /// identity, which type-checks only when they are equal.

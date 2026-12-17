@@ -1,9 +1,9 @@
 //! The tests of export at the optimized tier (optimized.rs): `bzcode10` records written to
 //! Mach-O and ELF executables (whose file the smoke example runs: exit status 42); a `bzcode10`
 //! record whose calls are `Branch26` placed with direct `bl`s and one stub for a C name; a poll
-//! removed with its page left unbound. Each test prints the line its doc comment names.
+//! removed with its page left unbound.
 
-use blaze_code::a64::{adrp_ldr_target, bl_target, read32};
+use blaze_code::a64::{adrp_ldr_target, bl_target, branch_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
 #[cfg(feature = "native")]
 use blaze_native::Platform as NativePlatform;
@@ -25,7 +25,7 @@ use crate::check::{self, CheckError};
 use crate::error::ExportError;
 use crate::icf;
 use crate::export::{
-    DeltaResult, export_records, export_records_par, export_records_par_macho_delta,
+    DeltaResult, export_records, export_records_par, export_records_par_macho_delta, export_with_plant,
     export_records_par_with_slots,
 };
 use crate::input::{
@@ -38,7 +38,7 @@ use crate::par::SequentialExportRunner;
 use crate::elf;
 #[cfg(feature = "native")]
 use crate::native_so;
-use crate::plant::{self, Plant};
+use crate::plant::{NoPlant, Plant};
 use crate::tests::ThreadExportRunner;
 
 const STP: u32 = 0xA9BF_7BFD;
@@ -74,15 +74,17 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> Record
     let alloc = blaze_own::testing::heap().alloc();
     let mut e = Emitted::new_in(alloc);
     code_of(&mut e, code);
-    for &(at, target) in sites {
-        let index = e.target(target);
-        e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
-        e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
-    }
-    for &(at, name) in outside {
-        let index = e.outside(name);
-        e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
-        e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+    with alloc = alloc {
+        for &(at, target) in sites {
+            let index = e.target(target);
+            e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+            e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+        }
+        for &(at, name) in outside {
+            let index = e.outside(name);
+            e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+            e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+        }
     }
     sealed(e)
 }
@@ -112,8 +114,10 @@ fn sealed(e: Emitted<'static>) -> RecordBytes<'static> {
 }
 
 fn code_of(e: &mut Emitted<'_>, code: &[u32]) {
-    for &inst in code {
-        e.code.extend_from_slice(&inst.to_le_bytes());
+    with alloc = e.allocator() {
+        for &inst in code {
+            e.code.extend_from_slice(&inst.to_le_bytes());
+        }
     }
 }
 
@@ -175,7 +179,7 @@ fn optimized_equals_export_for_converted_records() {
         &[(20, "exit")],
     );
     let second = rec(&[MOV_W0_42, RET], &[], &[]);
-    let tiny: [(&str, &[u8]); 2] = [("main", &main), ("second", &second)];
+    let tiny: [(&str, &[u8]); 2] = [("main", main.as_slice()), ("second", second.as_slice())];
     let (a, b) = export_seq_and_par(&tiny, &[], Platform::MacosArm64);
     assert_eq!(&a[..], &b[..], "the Mach-O files differ");
     check::macho(&b).unwrap();
@@ -193,40 +197,35 @@ fn optimized_equals_export_for_converted_records() {
         Data { target: st, bytes: &answer, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
-    let (e, f) = export_seq_and_par(&[("main", &reader)], &data, Platform::MacosArm64);
+    let (e, f) = export_seq_and_par(&[("main", reader.as_slice())], &data, Platform::MacosArm64);
     assert_eq!(&e[..], &f[..], "the Mach-O files with data differ");
     check::macho(&f).unwrap();
-    println!(
-        "optimized: today's programs from bzcode10 records: macho {} bytes, elf {} bytes, data {} bytes",
-        b.len(),
-        d.len(),
-        f.len()
-    );
 }
 
 /// A `bzcode02` record as the optimized tier makes it: `main` calls `second` and the C library's
 /// `exit` by `bl` (`Branch26`). `second` is reached by a direct `bl`; `exit` by a `bl` to its one
 /// stub, whose GOT pair reads `exit`'s word; the file passes the Mach-O checker with one bind.
-/// Without the stub the `bl` would have no address to reach. Prints
-/// `optimized: main calls second by bl, exit by bl to its stub at <S>, which reads the GOT word at <G>; 1 bind`.
+/// Without the stub the `bl` would have no address to reach.
 #[test]
 fn branch_calls_are_direct_and_c_names_get_one_stub() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
     code_of(&mut m, &[STP, MOV_FP, BL_0, BL_0, LDP, RET]);
-    m.targets.push(func("second"));
-    m.targets.push(Target { space: Space::Outside, symbol: sym("exit") });
-    m.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
-    m.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: 1, addend: 0 });
-    m.text.extend_from_slice(b"exit");
-    m.names.push((sym("exit"), 0, 4));
+    with alloc = alloc {
+        m.targets.push(func("second"));
+        m.targets.push(Target { space: Space::Outside, symbol: sym("exit") });
+        m.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
+        m.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: 1, addend: 0 });
+        m.text.extend_from_slice(b"exit");
+        m.names.push((sym("exit"), 0, 4));
+    }
     let main = sealed(m);
     let mut s = Emitted::new_in(alloc);
     code_of(&mut s, &[MOV_W0_42, RET]);
     let second = sealed(s);
     let members = [
-        Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("second"), record: read(&second).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("second"), record: read(second.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
     ];
     let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
@@ -241,8 +240,8 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
     assert_eq!(laid.imports[0].name, "exit");
 
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("second"), record: read(&second).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("second"), record: read(second.as_slice()).unwrap(), tier: Tier::Optimized },
     ];
     let program = records_prog("tiny", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
     let mut file = guard_bytes(CapVec::new());
@@ -257,36 +256,32 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
     with alloc = alloc { export_records_par(&program, Platform::MacosArm64, &mut file_par, &runner) }.unwrap();
     assert_eq!(file.as_slice(), file_par.as_slice());
 
-    println!(
-        "optimized: main calls second by bl, exit by bl to its stub at {stub:#x}, which reads the GOT word at {:#x}; {} bind",
-        laid.got_at, facts.binds
-    );
     with alloc = alloc { laid.free() };
 }
 
 /// A loop's poll (`adrp x16, poll@PAGE; ldr xzr, [x16, poll@PAGEOFF]`, its relocations naming
 /// the runtime's poll page as a C name) becomes two `nop`s and the page is not bound: an exported
-/// file never tiers up. Kept, the poll would name a page no loader can bind. Prints
-/// `optimized: the poll is two nops and its page is not bound (0 imports)`.
+/// file never tiers up. Kept, the poll would name a page no loader can bind.
 #[test]
 fn polls_are_removed_and_their_page_is_not_bound() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
     code_of(&mut m, &[MOV_W0_42, ADRP_X16, LDR_XZR_X16, RET]);
-    m.targets.push(Target { space: Space::Outside, symbol: sym("blaze_poll_page") });
-    m.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::Page21, target: 0, addend: 0 });
-    m.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::PageOff12 { scale: 3 }, target: 0, addend: 0 });
-    m.loops.push(LoopHeader { at: 0, first: 0, count: 0 });
-    m.polls.push(Poll { at: 4, header: 0 });
-    m.text.extend_from_slice(b"blaze_poll_page");
-    m.names.push((sym("blaze_poll_page"), 0, 15));
+    with alloc = alloc {
+        m.targets.push(Target { space: Space::Outside, symbol: sym("blaze_poll_page") });
+        m.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::Page21, target: 0, addend: 0 });
+        m.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::PageOff12 { scale: 3 }, target: 0, addend: 0 });
+        m.loops.push(LoopHeader { at: 0, first: 0, count: 0 });
+        m.polls.push(Poll { at: 4, header: 0 });
+        m.text.extend_from_slice(b"blaze_poll_page");
+        m.names.push((sym("blaze_poll_page"), 0, 15));
+    }
     let main = sealed(m);
-    let members = [Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) }];
+    let members = [Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) }];
     let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
     let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
     assert_eq!((at(laid.entry + 4), at(laid.entry + 8)), (NOP, NOP));
     assert_eq!(laid.imports.len(), 0);
-    println!("optimized: the poll is two nops and its page is not bound ({} imports)", laid.imports.len());
     with alloc = alloc { laid.free() };
 }
 
@@ -300,7 +295,7 @@ fn optimized_equals_export_with_rust_tls() {
     let desc_target = Target { space: Space::Static, symbol: desc_sym };
     let tls_init = Target { space: Space::Tls, symbol: sym("TLS_INIT") };
     let tls_zero = Target { space: Space::Tls, symbol: sym("TLS_ZERO") };
-    let main_v2 = {
+    let main_v2 = with alloc = alloc {
         let mut e = Emitted::new_in(alloc);
         code_of(&mut e, &[ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, MOV_W0_42, RET]);
         e.relro.resize(8, 0);
@@ -322,8 +317,8 @@ fn optimized_equals_export_with_rust_tls() {
     ];
     let tls = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
     let v2_funcs = [
-        RecordFunction { symbol: sym("main"), record: read(&main_v2).unwrap(), tier: Tier::Fast },
-        RecordFunction { symbol: ender_sym, record: read(&ender_v2).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read(main_v2.as_slice()).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: ender_sym, record: read(ender_v2.as_slice()).unwrap(), tier: Tier::Fast },
     ];
     let prog_v2 = records_prog("tls-opt", &v2_funcs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, tls, None);
     let runner = ThreadExportRunner::new_forced(4);
@@ -359,39 +354,20 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     let alloc = blaze_own::testing::heap().alloc();
 
     // `main` (cold entry) calls `hot_a` and `cold_err`.
-    let mut main_e = Emitted::new_in(alloc);
-    code_of(&mut main_e, &[STP, MOV_FP, BL_0, BL_0, LDP, RET]);
-    main_e.targets.push(func("hot_a"));
-    main_e.targets.push(func("cold_err"));
-    main_e.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
-    main_e.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: 1, addend: 0 });
-    let main = sealed(main_e);
+    let main = icf_branches(&[STP, MOV_FP, BL_0, BL_0, LDP, RET], &[(8, func("hot_a")), (12, func("cold_err"))]);
 
     // `hot_a` tail-calls `hot_c` via direct `b` (`Branch26`).
-    let mut hot_a_e = Emitted::new_in(alloc);
-    code_of(&mut hot_a_e, &[B_0]);
-    hot_a_e.targets.push(func("hot_c"));
-    hot_a_e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
-    let hot_a = sealed(hot_a_e);
-
-    let mut hot_b_e = Emitted::new_in(alloc);
-    code_of(&mut hot_b_e, &[MOV_W0_1, RET]);
-    let hot_b = sealed(hot_b_e);
-
-    let mut hot_c_e = Emitted::new_in(alloc);
-    code_of(&mut hot_c_e, &[MOV_W0_2, RET]);
-    let hot_c = sealed(hot_c_e);
-
-    let mut cold_e = Emitted::new_in(alloc);
-    code_of(&mut cold_e, &[MOV_W0_3, RET]);
-    let cold_err = sealed(cold_e);
+    let hot_a = icf_branches(&[B_0], &[(0, func("hot_c"))]);
+    let hot_b = rec(&[MOV_W0_1, RET], &[], &[]);
+    let hot_c = rec(&[MOV_W0_2, RET], &[], &[]);
+    let cold_err = rec(&[MOV_W0_3, RET], &[], &[]);
 
     let members = [
-        Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_a"), record: read(&hot_a).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_b"), record: read(&hot_b).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_c"), record: read(&hot_c).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_a"), record: read(hot_a.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_b"), record: read(hot_b.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_c"), record: read(hot_c.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("cold_err"), record: read(cold_err.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
     ];
     let hot = [sym("hot_a"), sym("hot_b"), sym("hot_c")];
     let profile = Profile { digest: [0x5A; 32], hot: &hot };
@@ -418,17 +394,16 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     let hc_at = laid.placed[1].at;
     let b_word = read32(&laid.text, ha_at - laid.text_at);
     assert_eq!(b_word >> 26, 0b000101, "tail call must remain an unconditional `b` (not `bl`)");
-    let imm26 = (((b_word & 0x03FF_FFFF) as i32) << 6) >> 6;
-    assert_eq!((ha_at as i64 + i64::from(imm26) * 4) as u64, hc_at);
+    assert_eq!(branch_target(b_word, ha_at), Some(hc_at));
     with alloc = alloc { laid.free() };
 
     // Export both Mach-O and ELF images with this PGO profile and check both!
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_a"), record: read(&hot_a).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_b"), record: read(&hot_b).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_c"), record: read(&hot_c).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_a"), record: read(hot_a.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_b"), record: read(hot_b.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_c"), record: read(hot_c.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("cold_err"), record: read(cold_err.as_slice()).unwrap(), tier: Tier::Optimized },
     ];
     let program = records_prog("pgo_c3", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, Some(profile));
     let mut macho_out = guard_bytes(CapVec::new());
@@ -444,14 +419,12 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     let (_, _, slots) = with alloc = alloc { export_records_par_with_slots(&program, Platform::MacosArm64, &mut base_out, &runner) }.unwrap();
     let slots = slots.expect("macOS slot table");
     assert_eq!(base_out.as_slice(), macho_out.as_slice());
-    let mut hot_c_new = Emitted::new_in(alloc);
-    code_of(&mut hot_c_new, &[MOV_W0_42, RET]);
-    let hot_c_new_bytes = sealed(hot_c_new);
+    let hot_c_new_bytes = rec(&[MOV_W0_42, RET], &[], &[]);
     let delta = with alloc = alloc {
         export_records_par_macho_delta(
             base_out.as_slice(),
             &slots,
-            &[(sym("hot_c"), read(&hot_c_new_bytes).unwrap())],
+            &[(sym("hot_c"), read(hot_c_new_bytes.as_slice()).unwrap())],
             &runner,
         ).unwrap()
     };
@@ -481,36 +454,43 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     let ext_stdout = Target { space: Space::Outside, symbol: sym("stdout") };
 
     let mut m = Emitted::new_in(alloc);
-    m.code.extend_from_slice(&[
-        0x55, // 0: push rbp
-        0x48, 0x89, 0xE5, // 1: mov rbp, rsp
-        0xE8, 0, 0, 0, 0, // 4: call helper (Pc32 disp at 5)
-        0xFF, 0x15, 0, 0, 0, 0, // 9: call [rip + tail_fn@GOTPCREL] (GotPc32 disp at 11 -> relax 90 E8)
-        0x48, 0x8B, 0x05, 0, 0, 0, 0, // 15: mov rax, [rip + ANSWER@GOTPCREL] (GotPc32 disp at 18 -> relax 48 8D)
-        0xE8, 0, 0, 0, 0, // 22: call exit (Pc32 disp at 23 -> PLT stub)
-        0x5D, // 27: pop rbp
-        0xC3, // 28: ret
-    ]);
-    m.targets.push(func("helper"));
-    m.targets.push(func("tail_fn"));
-    m.targets.push(st);
-    m.targets.push(ext_exit);
-    m.relocs.push(Reloc { at: 5, in_relro: false, kind: RelocKind::Pc32, target: 0, addend: -4 });
-    m.relocs.push(Reloc { at: 11, in_relro: false, kind: RelocKind::GotPc32, target: 1, addend: -4 });
-    m.relocs.push(Reloc { at: 18, in_relro: false, kind: RelocKind::GotPc32, target: 2, addend: -4 });
-    m.relocs.push(Reloc { at: 23, in_relro: false, kind: RelocKind::Pc32, target: 3, addend: -4 });
-    m.text.extend_from_slice(b"exit");
-    m.names.push((sym("exit"), 0, 4));
+    with alloc = alloc {
+        m.code.extend_from_slice(&[
+            0x55, // 0: push rbp
+            0x48, 0x89, 0xE5, // 1: mov rbp, rsp
+            0xE8, 0, 0, 0, 0, // 4: call helper (Pc32 disp at 5)
+            0xFF, 0x15, 0, 0, 0, 0, // 9: call [rip + tail_fn@GOTPCREL] (GotPc32 disp at 11 -> relax 90 E8)
+            0x48, 0x8B, 0x05, 0, 0, 0, 0, // 15: mov rax, [rip + ANSWER@GOTPCREL] (GotPc32 disp at 18 -> relax 48 8D)
+            0xE8, 0, 0, 0, 0, // 22: call exit (Pc32 disp at 23 -> PLT stub)
+            0x5D, // 27: pop rbp
+            0xC3, // 28: ret
+        ]);
+        m.targets.push(func("helper"));
+        m.targets.push(func("tail_fn"));
+        m.targets.push(st);
+        m.targets.push(ext_exit);
+        m.relocs.push(Reloc { at: 5, in_relro: false, kind: RelocKind::Pc32, target: 0, addend: -4 });
+        m.relocs.push(Reloc { at: 11, in_relro: false, kind: RelocKind::GotPc32, target: 1, addend: -4 });
+        m.relocs.push(Reloc { at: 18, in_relro: false, kind: RelocKind::GotPc32, target: 2, addend: -4 });
+        m.relocs.push(Reloc { at: 23, in_relro: false, kind: RelocKind::Pc32, target: 3, addend: -4 });
+        m.text.extend_from_slice(b"exit");
+        m.names.push((sym("exit"), 0, 4));
+    }
     let main_rec = sealed(m);
 
     let mut h = Emitted::new_in(alloc);
-    h.code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0xC3]); // mov eax, 42; ret
+    with alloc = alloc {
+        h.is_x86_64 = true;
+        h.code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0xC3]); // mov eax, 42; ret
+    }
     let helper_rec = sealed(h);
 
     let mut tf = Emitted::new_in(alloc);
-    tf.code.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip + helper@GOTPCREL] -> relax 90 E9
-    tf.targets.push(func("helper"));
-    tf.relocs.push(Reloc { at: 2, in_relro: false, kind: RelocKind::GotPc32, target: 0, addend: -4 });
+    with alloc = alloc {
+        tf.code.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip + helper@GOTPCREL] -> relax 90 E9
+        tf.targets.push(func("helper"));
+        tf.relocs.push(Reloc { at: 2, in_relro: false, kind: RelocKind::GotPc32, target: 0, addend: -4 });
+    }
     let tail_rec = sealed(tf);
 
     let answer_bytes = 42u64.to_le_bytes();
@@ -526,9 +506,9 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     ];
 
     let members = [
-        Member { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("helper"), record: read(helper_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("tail_fn"), record: read(tail_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
     ];
     let laid = lay_out(&members, &data, sym("main"), None, elf::plan_x86_64(), 0, alloc).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
@@ -563,9 +543,9 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
 
     // Full ELF64 export: determinism across repeat + reversed input order + parallel runner.
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("helper"), record: read(helper_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("tail_fn"), record: read(tail_rec.as_slice()).unwrap(), tier: Tier::Optimized },
     ];
     let fs_rev = [fs[2], fs[1], fs[0]];
     let prog = records_prog("tiny_x64", &fs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
@@ -588,15 +568,21 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
 
     // Exercise RustMain, LangStart, and Variant II PT_TLS + tls_init on x86-64.
     let mut ls = Emitted::new_in(alloc);
-    ls.code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+    with alloc = alloc {
+        ls.is_x86_64 = true;
+        ls.code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+    }
     let ls_rec = sealed(ls);
     let mut ender = Emitted::new_in(alloc);
-    ender.code.extend_from_slice(&[0xC3]);
+    with alloc = alloc {
+        ender.is_x86_64 = true;
+        ender.code.extend_from_slice(&[0xC3]);
+    }
     let ender_rec = sealed(ender);
     let tls_fs = [
-        RecordFunction { symbol: sym("main"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("lang_start"), record: read(&ls_rec).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("tls_ender"), record: read(&ender_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(helper_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("lang_start"), record: read(ls_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("tls_ender"), record: read(ender_rec.as_slice()).unwrap(), tier: Tier::Optimized },
     ];
     let tls_data = [Data {
         target: Target { space: Space::Tls, symbol: sym("MY_TLS") },
@@ -628,9 +614,12 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
 fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
-    m.code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+    with alloc = alloc {
+        m.is_x86_64 = true;
+        m.code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+    }
     let main_rec = sealed(m);
-    let fs = [RecordFunction { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized }];
+    let fs = [RecordFunction { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Tier::Optimized }];
     let prog = records_prog("plant_x64", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, None);
 
     // Baseline clean x86-64 ELF passes.
@@ -640,17 +629,17 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
 
     // Control 1: Wrong `e_machine`.
     let mut wrong_machine = guard_bytes(CapVec::new());
-    plant::with(Plant::WrongElfMachine, || {
-        with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut wrong_machine) }.unwrap();
-    });
+    with alloc = alloc {
+        export_with_plant(&prog, Platform::LinuxX86_64, &mut wrong_machine, Plant::WrongElfMachine)
+    }.unwrap();
     assert!(check::elf_x86_64(&wrong_machine).is_err(), "WrongElfMachine must be caught by elf_x86_64");
     assert!(check::elf(&wrong_machine).is_err(), "WrongElfMachine with x86-64 PT_INTERP/relocs must fail check::elf");
 
     // Control 2: Wrong relocation architecture codes inside EM_X86_64.
     let mut wrong_reloc = guard_bytes(CapVec::new());
-    plant::with(Plant::WrongElfRelocArch, || {
-        with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut wrong_reloc) }.unwrap();
-    });
+    with alloc = alloc {
+        export_with_plant(&prog, Platform::LinuxX86_64, &mut wrong_reloc, Plant::WrongElfRelocArch)
+    }.unwrap();
     assert!(
         matches!(check::elf_x86_64(&wrong_reloc), Err(CheckError::Field { what: "a relocation's type", .. })),
         "WrongElfRelocArch must be caught by elf_x86_64"
@@ -672,12 +661,8 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     }
 
     // Control 4: AArch64 `Branch26` relocation rejected on `Platform::LinuxX86_64`.
-    let mut arm_fn = Emitted::new_in(alloc);
-    code_of(&mut arm_fn, &[BL_0, RET]);
-    arm_fn.targets.push(func("main"));
-    arm_fn.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
-    let arm_rec = sealed(arm_fn);
-    let bad_fs = [RecordFunction { symbol: sym("main"), record: read(&arm_rec).unwrap(), tier: Tier::Optimized }];
+    let arm_rec = icf_branches(&[BL_0, RET], &[(0, func("main"))]);
+    let bad_fs = [RecordFunction { symbol: sym("main"), record: read(arm_rec.as_slice()).unwrap(), tier: Tier::Optimized }];
     let bad_prog = RecordsProgramIn { functions: &bad_fs, ..prog };
     let mut out = guard_bytes(CapVec::new());
     assert!(matches!(with alloc = alloc { export_records(&bad_prog, Platform::LinuxX86_64, &mut out) }, Err(ExportError::Place(_))));
@@ -697,8 +682,7 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     let tdata_at = data_at + 0x40;
     let init_end = tdata_at + 8;
 
-    let mut bytes = blaze_own::Vec::new_in(alloc);
-    bytes.resize(usize::try_from(init_end - page).unwrap(), 0u8);
+    use blaze_own::DropWith;
     // Write BNL2 descriptor at `data_at`.
     let desc = Descriptor {
         magic: MAGIC,
@@ -710,58 +694,63 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
         pointer_at: data_at + 0x30,
         name_at: data_at + 48,
     };
-    let d_off = usize::try_from(data_at - page).unwrap();
-    bytes[d_off..d_off + 48].copy_from_slice(&desc.to_bytes());
+    let img = with alloc = alloc {
+        let mut bytes = CapVec::new();
+        bytes.resize(usize::try_from(init_end - page).unwrap(), 0u8);
+        let d_off = usize::try_from(data_at - page).unwrap();
+        bytes[d_off..d_off + 48].copy_from_slice(&desc.to_bytes());
 
-    let mut regions = blaze_own::Vec::new_in(alloc);
-    for r in [
-        Placed { region: Region::Text, at: text_at, len: 16, align_log2: 4 },
-        Placed { region: Region::Const, at: text_at + 16, len: 0, align_log2: 0 },
-        Placed { region: Region::EhFrame, at: text_at + 16, len: 0, align_log2: 0 },
-        Placed { region: Region::UnwindInfo, at: text_at + 16, len: 0, align_log2: 0 },
-        Placed { region: Region::Got, at: got_at, len: 24, align_log2: 3 },
-        Placed { region: Region::Data, at: data_at, len: 0x40, align_log2: 3 },
-        Placed { region: Region::Words, at: data_at + 0x40, len: 0, align_log2: 3 },
-        Placed { region: Region::Inits, at: data_at + 0x40, len: 0, align_log2: 3 },
-        Placed { region: Region::ThreadVars, at: data_at + 0x40, len: 0, align_log2: 0 },
-        Placed { region: Region::ThreadData, at: tdata_at, len: 8, align_log2: 3 },
-        Placed { region: Region::ThreadZero, at: tdata_at + 8, len: 0, align_log2: 3 },
-        Placed { region: Region::Zero, at: init_end, len: 0, align_log2: 0 },
-    ] {
-        regions.push(r);
-    }
-    let mut imports = blaze_own::Vec::new_in(alloc);
-    imports.push(NativeImport { name: b"puts", weak: false });
-    let mut exports = blaze_own::Vec::new_in(alloc);
-    exports.push((b"__blaze_native_v1".as_slice().as_slice(), data_at));
-    let mut fixups = blaze_own::Vec::new_in(alloc);
-    fixups.push(NativeFixup { at: got_at, to: NativeFixTo::Rebase { address: Addr56::new(text_at).unwrap(), high8: 0 } });
-    fixups.push(NativeFixup { at: got_at + 8, to: NativeFixTo::Import { index: 0, addend: 0 } });
-    fixups.push(NativeFixup { at: data_at + 0x30, to: NativeFixTo::Import { index: 0, addend: 4 } });
-    let mut tls = blaze_own::Vec::new_in(alloc);
-    tls.push(TlsReloc::TpRel { got_at: got_at + 16, offset: 0 });
+        let mut regions = CapVec::new();
+        for r in [
+            Placed { region: Region::Text, at: text_at, len: 16, align_log2: 4 },
+            Placed { region: Region::Const, at: text_at + 16, len: 0, align_log2: 0 },
+            Placed { region: Region::EhFrame, at: text_at + 16, len: 0, align_log2: 0 },
+            Placed { region: Region::UnwindInfo, at: text_at + 16, len: 0, align_log2: 0 },
+            Placed { region: Region::Got, at: got_at, len: 24, align_log2: 3 },
+            Placed { region: Region::Data, at: data_at, len: 0x40, align_log2: 3 },
+            Placed { region: Region::Words, at: data_at + 0x40, len: 0, align_log2: 3 },
+            Placed { region: Region::Inits, at: data_at + 0x40, len: 0, align_log2: 3 },
+            Placed { region: Region::ThreadVars, at: data_at + 0x40, len: 0, align_log2: 0 },
+            Placed { region: Region::ThreadData, at: tdata_at, len: 8, align_log2: 3 },
+            Placed { region: Region::ThreadZero, at: tdata_at + 8, len: 0, align_log2: 3 },
+            Placed { region: Region::Zero, at: init_end, len: 0, align_log2: 0 },
+        ] {
+            regions.push(r);
+        }
+        let mut imports = CapVec::new();
+        imports.push(NativeImport { name: b"puts", weak: false });
+        let mut exports = CapVec::new();
+        exports.push((b"__blaze_native_v1".as_slice(), data_at));
+        let mut fixups = CapVec::new();
+        fixups.push(NativeFixup { at: got_at, to: NativeFixTo::Rebase { address: Addr56::new(text_at).unwrap(), high8: 0 } });
+        fixups.push(NativeFixup { at: got_at + 8, to: NativeFixTo::Import { index: 0, addend: 0 } });
+        fixups.push(NativeFixup { at: data_at + 0x30, to: NativeFixTo::Import { index: 0, addend: 4 } });
+        let mut tls = CapVec::new();
+        tls.push(TlsReloc::TpRel { got_at: got_at + 16, offset: 0 });
 
-    let img = Image {
-        platform: NativePlatform::LinuxX86_64,
-        regions,
-        bytes,
-        file_start: page,
-        end: init_end,
-        fixups,
-        tls,
-        imports,
-        exports,
-        words: blaze_own::Vec::new_in(alloc),
-        inits: 0,
-        descriptor_at: data_at,
-        libraries: blaze_own::Vec::new_in(alloc),
-        unwind: blaze_own::Vec::new_in(alloc),
-        frames: blaze_own::Vec::new_in(alloc),
-        eh_pointers: blaze_own::Vec::new_in(alloc),
+        Image {
+            platform: NativePlatform::LinuxX86_64,
+            regions,
+            bytes,
+            file_start: page,
+            end: init_end,
+            fixups,
+            tls,
+            imports,
+            exports,
+            words: CapVec::new(),
+            inits: 0,
+            descriptor_at: data_at,
+            libraries: CapVec::new(),
+            unwind: CapVec::new(),
+            frames: CapVec::new(),
+            eh_pointers: CapVec::new(),
+        }
     };
 
     let mut so = guard_bytes(CapVec::new());
     with alloc = alloc { native_so::write(&img, "libx64test.so", &mut so) }.expect("x86-64 native_so::write");
+    img.drop_with(alloc);
     assert_eq!(u16::from_le_bytes([so[18], so[19]]), elf::EM_X86_64, "native .so must stamp EM_X86_64");
 
     // Round-trip BNL2 descriptor through `blaze_native::descriptor::read`.
@@ -802,11 +791,13 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
 fn icf_branches(code: &[u32], sites: &[(u32, Target)]) -> RecordBytes<'static> {
     let mut emitted = Emitted::new_in(blaze_own::testing::heap().alloc());
     code_of(&mut emitted, code);
-    for &(at, target) in sites {
-        let target = emitted.target(target);
-        emitted.relocs.push(Reloc {
-            at, in_relro: false, kind: RelocKind::Branch26, target, addend: 0,
-        });
+    with alloc = emitted.allocator() {
+        for &(at, target) in sites {
+            let target = emitted.target(target);
+            emitted.relocs.push(Reloc {
+                at, in_relro: false, kind: RelocKind::Branch26, target, addend: 0,
+            });
+        }
     }
     sealed(emitted)
 }
@@ -815,9 +806,11 @@ fn icf_thunk(code: &[u32], target: Target) -> RecordBytes<'static> {
     let mut emitted = Emitted::new_in(blaze_own::testing::heap().alloc());
     code_of(&mut emitted, code);
     let target = emitted.target(target);
-    emitted.relocs.push(Reloc {
-        at: 0, in_relro: false, kind: RelocKind::Page21, target, addend: 0,
-    });
+    with alloc = emitted.allocator() {
+        emitted.relocs.push(Reloc {
+            at: 0, in_relro: false, kind: RelocKind::Page21, target, addend: 0,
+        });
+    }
     sealed(emitted)
 }
 
@@ -880,24 +873,24 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             icf_thunk(&thunk, distinct),
         ];
         let functions = core::array::from_fn::<_, 12, _>(|i| RecordFunction {
-            symbol: sym(names[i]), record: read(&records[i]).unwrap(), tier: Tier::Optimized,
+            symbol: sym(names[i]), record: read(records[i].as_slice()).unwrap(), tier: Tier::Optimized,
         });
         let members = functions.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
         let order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let mut by_symbol = order;
-        by_symbol.sort_unstable_by_key(|&i| members[i as usize].symbol);
+        by_symbol.sort_unstable_by_key(|&i| members[usize::try_from(i).expect("fixture index")].symbol);
         let mut by_target = [0, 1, 2, 3];
-        by_target.sort_unstable_by_key(|&i| data[i as usize].target);
+        by_target.sort_unstable_by_key(|&i| data[usize::try_from(i).expect("fixture index")].target);
         let runner = ThreadExportRunner::new_forced(2 + tape.index(3, "export worker count"));
         with alloc = alloc {
             let dedup = LinearGuard::new(
-                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[]),
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[]).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             let plan = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
-                    &members, &order, &by_symbol, &data, &by_target, Some(&dedup), &[], false, &runner,
-                ),
+                    &members, &order, &by_symbol, &data, &by_target, Some(&dedup), &[], false, &runner, NoPlant,
+                ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(icf::verify_icf_soundness(
@@ -913,15 +906,15 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             assert_eq!(plan.stats.rodata_deduped_bytes, 16);
 
             let pinned_dedup = LinearGuard::new(
-                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[r_b.symbol]),
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[r_b.symbol]).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_ne!(pinned_dedup.rep[0], pinned_dedup.rep[1]);
             let pinned_plan = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &data, &by_target, Some(&pinned_dedup),
-                    &[sym("leaf_b")], false, &runner,
-                ),
+                    &[sym("leaf_b")], false, &runner, NoPlant,
+                ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(pinned_plan.rep[2], 2);
@@ -930,8 +923,8 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
 
             let recursive_only = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
-                    &members, &[5, 6], &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
-                ),
+                    &members, &[5, 6], &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner, NoPlant,
+                ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(recursive_only.rep.as_slice(), &[0, 0]);
@@ -993,19 +986,19 @@ fn the_oracle_catches_merge_non_identical_icf() {
         let g1 = rec(&[MOV_W0_1, RET], &[], &[]);
         let g2 = rec(&[MOV_W0_2, RET], &[], &[]);
         let members = [
-            Member { symbol: sym("a"), record: read(&a).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("b"), record: read(&b).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("g1"), record: read(&g1).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("g2"), record: read(&g2).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("a"), record: read(a.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("b"), record: read(b.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("g1"), record: read(g1.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("g2"), record: read(g2.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
         ];
         let order = [0, 1, 2, 3];
         let mut by_symbol = order;
-        by_symbol.sort_unstable_by_key(|&i| members[i as usize].symbol);
+        by_symbol.sort_unstable_by_key(|&i| members[usize::try_from(i).expect("fixture index")].symbol);
         with alloc = alloc {
-            let fold = || LinearGuard::new(
+            let clean = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
-                    &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
-                ),
+                    &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner, NoPlant,
+                ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             let verify = |plan: &icf::IcfPlan| {
@@ -1013,13 +1006,18 @@ fn the_oracle_catches_merge_non_identical_icf() {
                     &members, &order, &by_symbol, &[], &[], None, plan.rep.as_slice(),
                 )
             };
-            let clean = fold();
             assert_eq!(clean.rep.as_slice(), &[0, 1, 2, 3]);
             assert_eq!(verify(&clean), Ok(()));
 
-            let planted = plant::with(Plant::MergeNonIdenticalIcf, fold);
+            let planted = LinearGuard::new(
+                icf::fold_records_fixed_point_par(
+                    &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
+                    Plant::MergeNonIdenticalIcf,
+                ).unwrap(),
+                move |v| with alloc = alloc { v.free() },
+            );
             assert_eq!(planted.rep.as_slice(), &[0, 0, 2, 3]);
-            assert_eq!(verify(&planted), Err((0, 1)));
+            assert_eq!(verify(&planted), Err(icf::VerifyError::InvalidFold { canonical: 0, member: 1 }));
         }
     });
 }

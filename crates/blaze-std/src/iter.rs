@@ -253,135 +253,186 @@ pub fn zip_exact_mut_left<'a, 'b, A, B>(
     }
 }
 
-// Preserve the shared slices' end pointers on a failed next/next_back.
-// Exclusive iterators must move the slices out before yielding references.
-#[inline]
-fn copy_slice<'a, T>(slice: &mut &'a [T]) -> &'a [T] {
-    *slice
+impl<'a, 'b, A, B> Iterator for ZipExact<'a, 'b, A, B> {
+    type Item = (&'a A, &'b B);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.nth(0)
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        // Preserve the end pointers when probing an exhausted shared iterator.
+        if n > self.len() {
+            self.left = &[];
+            self.right = &[];
+            return None;
+        }
+        self.left = self.left.get(n..)?;
+        self.right = self.right.get(n..)?;
+        let (a, left) = self.left.split_first()?;
+        let (b, right) = self.right.split_first()?;
+        self.left = left;
+        self.right = right;
+        Some((a, b))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len(), Some(self.len()))
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
-// Skips always take both slices so an out-of-range skip leaves both empty.
-macro_rules! zip_iterators {
-    (
-        $zip:ident, $extract:path,
-        [$($lm:ident)?] $left_first:ident, $left_last:ident, $left_at:ident,
-        [$($rm:ident)?] $right_first:ident, $right_last:ident, $right_at:ident
-    ) => {
-        impl<'a, 'b, A, B> Iterator for $zip<'a, 'b, A, B> {
-            type Item = (&'a $($lm)? A, &'b $($rm)? B);
+impl<A, B> DoubleEndedIterator for ZipExact<'_, '_, A, B> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.nth_back(0)
+    }
 
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                let left = $extract(&mut self.left);
-                let right = $extract(&mut self.right);
-                let (a, left_rest) = left.$left_first()?;
-                let (b, right_rest) = right.$right_first()?;
-                self.left = left_rest;
-                self.right = right_rest;
-                Some((a, b))
-            }
-
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                let n = self.left.len();
-                (n, Some(n))
-            }
-
-            #[inline]
-            fn count(self) -> usize {
-                self.left.len()
-            }
-
-            #[inline]
-            fn last(mut self) -> Option<Self::Item> {
-                self.next_back()
-            }
-
-            #[inline]
-            fn nth(&mut self, n: usize) -> Option<Self::Item> {
-                let left = core::mem::take(&mut self.left);
-                let right = core::mem::take(&mut self.right);
-                let (_, left_tail) = left.$left_at(n)?;
-                let (_, right_tail) = right.$right_at(n)?;
-                self.left = left_tail;
-                self.right = right_tail;
-                self.next()
-            }
-
-            #[inline]
-            fn fold<Acc, F>(mut self, mut init: Acc, mut f: F) -> Acc
-            where
-                F: FnMut(Acc, Self::Item) -> Acc,
-            {
-                while let Some(pair) = self.next() {
-                    init = f(init, pair);
-                }
-                init
-            }
-        }
-
-        impl<A, B> DoubleEndedIterator for $zip<'_, '_, A, B> {
-            #[inline]
-            fn next_back(&mut self) -> Option<Self::Item> {
-                let left = $extract(&mut self.left);
-                let right = $extract(&mut self.right);
-                let (a, left_init) = left.$left_last()?;
-                let (b, right_init) = right.$right_last()?;
-                self.left = left_init;
-                self.right = right_init;
-                Some((a, b))
-            }
-
-            #[inline]
-            fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-                let left = core::mem::take(&mut self.left);
-                let right = core::mem::take(&mut self.right);
-                let keep = left.len().checked_sub(n)?;
-                let (left_head, _) = left.$left_at(keep)?;
-                let (right_head, _) = right.$right_at(keep)?;
-                self.left = left_head;
-                self.right = right_head;
-                self.next_back()
-            }
-
-            #[inline]
-            fn rfold<Acc, F>(mut self, mut init: Acc, mut f: F) -> Acc
-            where
-                F: FnMut(Acc, Self::Item) -> Acc,
-            {
-                while let Some(pair) = self.next_back() {
-                    init = f(init, pair);
-                }
-                init
-            }
-        }
-
-        impl<A, B> ExactSizeIterator for $zip<'_, '_, A, B> {
-            #[inline]
-            fn len(&self) -> usize {
-                self.left.len()
-            }
-        }
-
-        impl<A, B> FusedIterator for $zip<'_, '_, A, B> {}
-    };
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(keep) = self.len().checked_sub(n) else {
+            self.left = &[];
+            self.right = &[];
+            return None;
+        };
+        self.left = self.left.get(..keep)?;
+        self.right = self.right.get(..keep)?;
+        let (a, left) = self.left.split_last()?;
+        let (b, right) = self.right.split_last()?;
+        self.left = left;
+        self.right = right;
+        Some((a, b))
+    }
 }
 
-zip_iterators!(
-    ZipExact, copy_slice,
-    [] split_first, split_last, split_at_checked,
-    [] split_first, split_last, split_at_checked
-);
-zip_iterators!(
-    ZipExactMut, core::mem::take,
-    [mut] split_first_mut, split_last_mut, split_at_mut_checked,
-    [mut] split_first_mut, split_last_mut, split_at_mut_checked
-);
-zip_iterators!(
-    ZipExactMutLeft, core::mem::take,
-    [mut] split_first_mut, split_last_mut, split_at_mut_checked,
-    [] split_first, split_last, split_at_checked
-);
+impl<A, B> ExactSizeIterator for ZipExact<'_, '_, A, B> {}
+impl<A, B> FusedIterator for ZipExact<'_, '_, A, B> {}
+
+impl<'a, 'b, A, B> Iterator for ZipExactMut<'a, 'b, A, B> {
+    type Item = (&'a mut A, &'b mut B);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.nth(0)
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let left = core::mem::take(&mut self.left);
+        let right = core::mem::take(&mut self.right);
+        let (a, left) = left.get_mut(n..)?.split_first_mut()?;
+        let (b, right) = right.get_mut(n..)?.split_first_mut()?;
+        self.left = left;
+        self.right = right;
+        Some((a, b))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len(), Some(self.len()))
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
+}
+
+impl<A, B> DoubleEndedIterator for ZipExactMut<'_, '_, A, B> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.nth_back(0)
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let left = core::mem::take(&mut self.left);
+        let right = core::mem::take(&mut self.right);
+        let keep = left.len().checked_sub(n)?;
+        let (a, left) = left.get_mut(..keep)?.split_last_mut()?;
+        let (b, right) = right.get_mut(..keep)?.split_last_mut()?;
+        self.left = left;
+        self.right = right;
+        Some((a, b))
+    }
+}
+
+impl<A, B> ExactSizeIterator for ZipExactMut<'_, '_, A, B> {}
+impl<A, B> FusedIterator for ZipExactMut<'_, '_, A, B> {}
+
+impl<'a, 'b, A, B> Iterator for ZipExactMutLeft<'a, 'b, A, B> {
+    type Item = (&'a mut A, &'b B);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.nth(0)
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let left = core::mem::take(&mut self.left);
+        let right = core::mem::take(&mut self.right);
+        let (a, left) = left.get_mut(n..)?.split_first_mut()?;
+        let (b, right) = right.get(n..)?.split_first()?;
+        self.left = left;
+        self.right = right;
+        Some((a, b))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len(), Some(self.len()))
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
+}
+
+impl<A, B> DoubleEndedIterator for ZipExactMutLeft<'_, '_, A, B> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.nth_back(0)
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let left = core::mem::take(&mut self.left);
+        let right = core::mem::take(&mut self.right);
+        let keep = left.len().checked_sub(n)?;
+        let (a, left) = left.get_mut(..keep)?.split_last_mut()?;
+        let (b, right) = right.get(..keep)?.split_last()?;
+        self.left = left;
+        self.right = right;
+        Some((a, b))
+    }
+}
+
+impl<A, B> ExactSizeIterator for ZipExactMutLeft<'_, '_, A, B> {}
+impl<A, B> FusedIterator for ZipExactMutLeft<'_, '_, A, B> {}
 
 #[cfg(test)]
 mod tests {

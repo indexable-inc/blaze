@@ -6,7 +6,7 @@
 //! The Reference, "Static items": "The static initializer is a constant expression evaluated
 //! at compile time"; a value is laid out by its type, field by field ("Type layout").
 //!
-//! Line it prints (and asserts): `constant 0x9: field 1 (name 0x1) of ADT 0x1000 has no ground
+//! Expected diagnostic: `constant 0x9: field 1 (name 0x1) of ADT 0x1000 has no ground
 //! form: the projection `<_ as 0x77>::0x5` is not normalized`.
 
 use blaze_build::BuildError;
@@ -24,8 +24,7 @@ fn a_field_with_no_ground_form_is_named() {
     };
     let Stop::Refused(refusal) = stop(&e) else { panic!("a field's grounding is a refusal, not a need") };
     assert_eq!(refusal, Refusal::FieldGround { adt: ItemKey(0x1000), field: 1, name: Name(1), projection: Some((ItemKey(0x77), Name(5))) });
-    let shown = std::format!("{}", ConstError { constant: ItemKey(9), at: None, refusal });
-    std::eprintln!("{shown}");
+    let shown = alloc::format!("{}", ConstError { constant: ItemKey(9), at: None, refusal });
     assert_eq!(shown, "constant 0x9: field 1 (name 0x1) of ADT 0x1000 has no ground form: the projection `<_ as 0x77>::0x5` is not normalized");
 }
 

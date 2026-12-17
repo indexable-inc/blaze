@@ -12,7 +12,7 @@
 //! with the engine's explicit stack in place of the walk (no recursion on a term's depth).
 //!
 //! Not ported: coroutines (`try_stall_coroutine`, the coroutine and coroutine-witness arms of
-//! the constituent types, `Unpin` for coroutines), pattern types and unsafe binders (no
+//! the constituent types, `Unpin` for coroutines), unsafe binders (no
 //! `TyKind`), the unsafe-fields check of unsafe auto traits (`has_unsafe_fields`: `AdtDef` does
 //! not carry it), `experimental_default_bounds` (`is_default_trait`), and in well-formedness:
 //! the where-clauses of fn items (`FnSigDef` does not carry them), of a closure's parent, and of
@@ -27,18 +27,19 @@
 //! self type is the alias itself or a projection whose self chain reaches it; an own
 //! clause's is not ([`is_item_bound`]).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, cap};
+use crate::guarded::guard;
 
 use crate::assembly::{BuiltinSource, Cand, Cx, Rule as CandRule, Step};
 use crate::builtin::{
-    adt_fields, cand, certain, is_ty_var, malformed, require_lang, seeded, trait_pred, usize_ty,
+    adt_fields, assoc_bounds, cand, certain, malformed, require_lang, seeded, trait_pred, usize_ty,
 };
 use crate::why_no::Reach;
 use crate::error::{ParamHead, Stop};
-use crate::facts::{AdtFlags, Facts, TraitDef};
+use crate::facts::{AdtFlags, Facts, ImplFlags, TraitDef};
 use crate::term::{
-    AliasKind, Certainty, Children, Def, Flags, GoalSource, Lang, Polarity, Pred, Shape, Ty, TyKind, TypingMode, UintTy, Var, VarKind,
-    children, is_region,
+    AliasKind, Certainty, Def, Flags, GoalSource, Lang, Polarity, Pred, Shape, Ty, TyKind, TypingMode, UintTy, Var, VarKind,
+    Mutbl, is_region,
 };
 use crate::trait_goals::TraitGoal;
 use crate::tys::Tys;
@@ -46,10 +47,30 @@ use crate::tys::Tys;
 /// The rules of this module's candidates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rule {
-    /// `consider_auto_trait_candidate`: `a` is the self type, `d` the auto trait.
+    /// `consider_auto_trait_candidate`: `a` is the self type, `d` its constituents' trait.
     Auto,
     /// `compute_well_formed_goal`: `a` is the term.
     WellFormed,
+}
+
+/// Pointer rules where decomposing to the same trait on the pointee is wrong.
+/// Summaries leave these goals intact, including when core has explicit impls.
+pub(crate) enum PointerRule {
+    Excluded,
+    PointeeSync,
+    Unconditional,
+}
+
+pub(crate) fn pointer_rule(k: TyKind, lang: Option<Lang>) -> Option<PointerRule> {
+    if matches!(k, TyKind::RawPtr(..)) && matches!(lang, Some(Lang::Send | Lang::Sync)) {
+        Some(PointerRule::Excluded)
+    } else if matches!(k, TyKind::Ref(_, _, Mutbl::Not)) && lang == Some(Lang::Send) {
+        Some(PointerRule::PointeeSync)
+    } else if matches!(k, TyKind::RawPtr(..) | TyKind::Ref(..) | TyKind::OutRef(..)) && lang == Some(Lang::Unpin) {
+        Some(PointerRule::Unconditional)
+    } else {
+        None
+    }
 }
 
 /// `consider_auto_trait_candidate` (trait_goals.rs): for a positive goal of an auto trait, one
@@ -60,10 +81,14 @@ pub fn assemble_auto<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
     def: TraitDef<'_>,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut cap::Vec<Cand>,
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive {
         return Ok(());
+    }
+    // The structural rule has exactly one argument, Self. Never erase extra constraints.
+    if g.args.len != 1 {
+        return Err(malformed());
     }
     let self_ty = cx.resolve(g.self_ty);
     let k = cx.tys.kind(self_ty);
@@ -77,13 +102,13 @@ pub fn assemble_auto<T: Tys, F: Facts>(
     match k {
         // "Stall int and float vars until they are resolved to a concrete numerical type."
         TyKind::Infer(Var { kind: VarKind::Int | VarKind::Float, .. }) => {
-            out.push(certain(Certainty::Ambiguous));
+            cx.push_candidate(out, certain(Certainty::Ambiguous))?;
             return Ok(());
         }
         // The reference never reaches here with a type variable (its assembly answers a
         // variable self type with `forced_ambiguity` first); the same answer here.
-        _ if is_ty_var(k) => {
-            out.push(certain(Certainty::Ambiguous));
+        TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Const, .. }) => {
+            cx.push_candidate(out, certain(Certainty::Ambiguous))?;
             return Ok(());
         }
         // "These types cannot be structurally decomposed into constituent types, and therefore
@@ -94,19 +119,24 @@ pub fn assemble_auto<T: Tys, F: Facts>(
             // unless the opaque's own bounds name the trait.
             let op = cx.opaque(d)?;
             for p in op.bounds {
-                if let Pred::Trait { trait_, .. } = *p
-                    && trait_ == g.trait_
-                {
+                if matches!(*p, Pred::Trait { trait_, .. } if trait_ == g.trait_) {
                     return Ok(());
                 }
             }
-            out.push(row());
+            cx.push_candidate(out, row())?;
             return Ok(());
         }
         // A rigid projection, inherent or free alias: nothing to look into.
         TyKind::Alias(..) => return Ok(()),
-        TyKind::Bound(..) | TyKind::Canonical(_) => return Err(malformed()),
-        _ => {}
+        TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(Var { kind: VarKind::Region, .. })
+        | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => return Err(malformed()),
+        TyKind::Uint(_) | TyKind::Int(_) | TyKind::Bool | TyKind::Float(_) | TyKind::Never
+        | TyKind::Char | TyKind::Str | TyKind::Error | TyKind::Tuple(_) | TyKind::Record(..)
+        | TyKind::Union(_) | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..)
+        | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..)
+        | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..) => {}
     }
     // "For rigid types, any possible implementation that could apply to the type (even if
     // after unification and processing nested goals it does not hold) will disqualify the
@@ -119,17 +149,34 @@ pub fn assemble_auto<T: Tys, F: Facts>(
     // simplify_type(cx, ty, treat_params)"): core's `impl<T> Unpin for pattern_type!(*const T
     // is !null)` (core/src/pat.rs) is relevant to a `*const _` pattern type only, never to
     // `usize is 0..=isize::MAX` (alloc's `Cap`), whose structural candidate stays.
-    let goal_base = match k {
-        TyKind::Pat(b, _) => {
-            let bk = cx.tys.kind(b);
-            crate::object_shape::shape_with_principal(bk, |l| if l.len > 0 { Some(cx.tys.kind(cx.tys.list_get(l, 0))) } else { None })
-        }
-        _ => None,
+    let goal_base = if let TyKind::Pat(b, _) = k {
+        crate::object_shape::shape_of_ty(&*cx.tys, b)
+    } else {
+        None
     };
     if possible_impl(cx, g.trait_, shape, goal_base)? {
         return Ok(());
     }
-    out.push(row());
+    // A minimal Facts world can lack core's pointer impls. Only after excluding
+    // explicit impls can the language rules below supply their obligations.
+    if let TyKind::Adt(d, _) = k {
+        if def.lang == Some(Lang::Unpin) && cx.adt(d)?.flags.has(AdtFlags::IMMOVABLE) {
+            return Ok(());
+        }
+    }
+    match pointer_rule(k, def.lang) {
+        Some(PointerRule::Excluded) => {}
+        Some(PointerRule::Unconditional) => cx.push_candidate(out, certain(Certainty::Yes))?,
+        Some(PointerRule::PointeeSync) => {
+            // Moving a shared borrow across threads exposes the pointee concurrently.
+            let Some(sync) = cx.lang(Lang::Sync)? else {
+                cx.push_candidate(out, certain(Certainty::Ambiguous))?;
+                return Ok(());
+            };
+            cx.push_candidate(out, Cand { d: sync, ..row() })?;
+        }
+        None => cx.push_candidate(out, row())?,
+    }
     Ok(())
 }
 
@@ -141,15 +188,19 @@ pub fn assemble_auto<T: Tys, F: Facts>(
 pub(crate) fn possible_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, trait_: Def, shape: Shape, goal_base: Option<Shape>) -> Result<bool, Stop> {
     let set = cx.impls(trait_, shape)?;
     for &i in set.impls {
-        let h = cx.impl_header(i)?;
-        if h.args.len == 0 {
+        let h = cx.impl_header(i)?.for_trait(trait_)?;
+        // A scoped impl cannot compete with the ambient structural candidate.
+        if h.flags.has(ImplFlags::SCOPED) {
+            continue;
+        }
+        if h.args.len != 1 {
             return Err(malformed());
         }
-        let Some(&s) = h.portable.lists.get(h.args.start as usize) else { return Err(malformed()) };
-        let Some(&sk) = h.portable.nodes.get(s.0 as usize) else { return Err(malformed()) };
+        let Some(&s) = h.portable.lists.get(crate::index(h.args.start)) else { return Err(malformed()) };
+        let Some(&sk) = h.portable.nodes.get(crate::index(s.0)) else { return Err(malformed()) };
         // The header's self type in its portable nodes: an object's principal is the node of
         // its list's first entry.
-        let first = |l: crate::term::List| if l.len > 0 { h.portable.lists.get(l.start as usize).and_then(|p| h.portable.nodes.get(p.0 as usize)).copied() } else { None };
+        let first = |l: crate::term::List| if l.len > 0 { h.portable.lists.get(crate::index(l.start)).and_then(|p| h.portable.nodes.get(crate::index(p.0))).copied() } else { None };
         match crate::object_shape::shape_with_principal(sk, first) {
             Some(Shape::Blanket) => return Ok(true),
             Some(Shape::Pat) if shape == Shape::Pat => {
@@ -157,16 +208,23 @@ pub(crate) fn possible_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, trait_:
                 // base, or one not read, is relevant to every base: it may be any).
                 let Some(goal_base) = goal_base else { return Ok(true) };
                 let TyKind::Pat(hb, _) = sk else { return Err(malformed()) };
-                let Some(&hbk) = h.portable.nodes.get(hb.0 as usize) else { return Err(malformed()) };
-                let first = |l: crate::term::List| if l.len > 0 { h.portable.lists.get(l.start as usize).and_then(|p| h.portable.nodes.get(p.0 as usize)).copied() } else { None };
+                let Some(&hbk) = h.portable.nodes.get(crate::index(hb.0)) else { return Err(malformed()) };
+                let first = |l: crate::term::List| if l.len > 0 { h.portable.lists.get(crate::index(l.start)).and_then(|p| h.portable.nodes.get(crate::index(p.0))).copied() } else { None };
                 match crate::object_shape::shape_with_principal(hbk, first) {
                     Some(Shape::Blanket) | None => return Ok(true),
-                    Some(x) if x == goal_base => return Ok(true),
-                    _ => {}
+                    Some(x) => {
+                        if x == goal_base || goal_base == Shape::Blanket {
+                            return Ok(true);
+                        }
+                    }
                 }
             }
-            Some(x) if x == shape => return Ok(true),
-            _ => {}
+            Some(x) => {
+                if x == shape {
+                    return Ok(true);
+                }
+            }
+            None => return Err(malformed()),
         }
     }
     Ok(false)
@@ -174,9 +232,9 @@ pub(crate) fn possible_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, trait_:
 
 /// `compute_well_formed_goal` (eval_ctxt/mod.rs): one candidate whose step adds the term's
 /// well-formedness obligations as `Misc` goals.
-pub fn assemble_wf<T: Tys, F: Facts>(_cx: &mut Cx<'_, '_, T, F>, t: Ty, out: &mut Vec<Cand, Alloc<'_>>) -> Result<(), Stop> {
+pub fn assemble_wf<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, t: Ty, out: &mut cap::Vec<Cand>) -> Result<(), Stop> {
     let c = cand(BuiltinSource::Misc, CandRule::Structural(Rule::WellFormed));
-    out.push(Cand { a: t, ..c });
+    cx.push_candidate(out, Cand { a: t, ..c })?;
     Ok(())
 }
 
@@ -191,35 +249,63 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
     }
 }
 
+#[blaze::linear]
+pub(crate) struct Buffers {
+    tys: cap::Vec<Ty>,
+    reach: cap::Vec<Reach>,
+    params: cap::Vec<u32>,
+    opaque: cap::Vec<u32>,
+    preds: cap::Vec<Pred>,
+    kids: cap::Vec<Ty>,
+}
+
+impl Buffers {
+    pub(crate) fn new() -> Self {
+        Self {
+            tys: cap::Vec::new(),
+            reach: cap::Vec::new(),
+            params: cap::Vec::new(),
+            opaque: cap::Vec::new(),
+            preds: cap::Vec::new(),
+            kids: cap::Vec::new(),
+        }
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Buffers {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { tys, reach, params, opaque, preds, kids } = self;
+        tys.drop_with(alloc);
+        reach.drop_with(alloc);
+        params.drop_with(alloc);
+        opaque.drop_with(alloc);
+        preds.drop_with(alloc);
+        kids.drop_with(alloc);
+    }
+}
+
 /// `instantiate_constituent_tys_for_auto_trait` (structural_traits.rs), then
 /// `probe_and_evaluate_goal_for_constituent_tys`: `ty: Auto` for each constituent, as
 /// `ImplWhereBound` goals. A cycle through them is coinductive (auto traits are), which the
 /// search graph answers.
 fn step_auto<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Result<Step, Stop> {
-    let mut tys = core::mem::replace(&mut cx.scratch.auto_tys, Vec::new_in(cx.alloc));
-    let mut reach = core::mem::replace(&mut cx.scratch.auto_reach, Vec::new_in(cx.alloc));
-    let mut params = core::mem::replace(&mut cx.scratch.auto_params, Vec::new_in(cx.alloc));
-    let mut opaque = core::mem::replace(&mut cx.scratch.auto_opaque, Vec::new_in(cx.alloc));
-    tys.clear();
-    reach.clear();
-    params.clear();
-    opaque.clear();
-    let res = step_auto_in(cx, cand, &mut tys, &mut reach, &mut params, &mut opaque);
-    cx.scratch.auto_tys = tys;
-    cx.scratch.auto_reach = reach;
-    cx.scratch.auto_params = params;
-    cx.scratch.auto_opaque = opaque;
+    let mut buffers = core::mem::replace(&mut cx.scratch.structural, guard(Buffers::new(), cx.alloc));
+    let res = with alloc = buffers.1 { step_auto_in(cx, cand, &mut buffers.0) };
+    cx.scratch.structural = buffers;
     res
 }
 
 fn step_auto_in<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     cand: &Cand,
-    tys: &mut Vec<Ty, Alloc<'_>>,
-    reach: &mut Vec<Reach, Alloc<'_>>,
-    params: &mut Vec<u32, Alloc<'_>>,
-    opaque: &mut Vec<u32, Alloc<'_>>,
-) -> Result<Step, Stop> {
+    buffers: &mut Buffers,
+) -> Result<Step, Stop> using alloc: Alloc<'_> {
+    let Buffers { tys, reach, params, opaque, .. } = buffers;
+    tys.clear();
+    reach.clear();
+    params.clear();
+    opaque.clear();
     match cx.kind(cand.a) {
         TyKind::Uint(_)
         | TyKind::Int(_)
@@ -265,29 +351,33 @@ fn step_auto_in<T: Tys, F: Facts>(
         TyKind::Adt(d, args) => {
             let adt = cx.adt(d)?;
             if adt.flags.has(AdtFlags::PHANTOM_DATA) {
-                if args.len == 0 {
+                if args.len != 1 {
                     return Err(malformed());
                 }
+                // PhantomData models ownership of T for auto traits, including Unpin.
                 tys.push(cx.arg(args, 0));
                 reach.push(Reach::Phantom);
             } else if let Some(row) = adt_summary(cx, d, cand.d)? {
                 // The fields by the ADT's summary (auto_summary.rs): its parameters' goals,
                 // and the goals of the fields it does not see through.
                 {
-                    let s = cx.scratch.auto.get(row);
+                    let s = cx.scratch.auto.get(row).ok_or_else(malformed)?;
                     params.extend_from_slice(s.params);
                     opaque.extend_from_slice(s.opaque);
                 }
+                // Summary parameters are type/const ordinals, not physical argument slots.
+                let start = crate::fold::region_prefix(args.len, |i| Some(cx.kind(cx.arg(args, i))))?;
                 for &i in params.iter() {
+                    let i = start.checked_add(i).ok_or_else(malformed)?;
                     if i >= args.len {
                         return Err(malformed());
                     }
                     tys.push(cx.arg(args, i));
                     reach.push(Reach::AdtArg(i));
                 }
-                cx.scratch.stats.adt_fields += opaque.len() as u64;
+                cx.scratch.stats.adt_fields += crate::len64(opaque.len());
                 for &j in opaque.iter() {
-                    let Some(&f) = adt.fields.get(j as usize) else { return Err(malformed()) };
+                    let Some(&f) = adt.fields.get(crate::index(j)) else { return Err(malformed()) };
                     tys.push(cx.import_head(ParamHead::Field { adt: d, field: j }, adt.portable, f, args)?);
                     reach.push(Reach::Field(j));
                 }
@@ -295,8 +385,9 @@ fn step_auto_in<T: Tys, F: Facts>(
                 // Every field, in the ADT's order (`adt_fields`).
                 let lo = tys.len();
                 adt_fields(cx, d, args, tys)?;
-                for j in 0..(tys.len() - lo) {
-                    reach.push(Reach::Field(j as u32));
+                let added = tys.len().checked_sub(lo).ok_or_else(malformed)?;
+                for j in 0..crate::error::row(added)? {
+                    reach.push(Reach::Field(j));
                 }
             }
         }
@@ -309,7 +400,13 @@ fn step_auto_in<T: Tys, F: Facts>(
             reach.push(Reach::Hidden);
         }
         // Disqualified in assembly ("panic!(unexpected type)").
-        _ => return Err(malformed()),
+        TyKind::Alias(_, AliasKind::Const | AliasKind::Free | AliasKind::Inherent | AliasKind::Projection, ..)
+        | TyKind::Dynamic(..) | TyKind::Param(_) | TyKind::Foreign(_) | TyKind::Placeholder(..)
+        | TyKind::Bound(..) | TyKind::Canonical(_)
+        | TyKind::Infer(Var { kind: VarKind::Region | VarKind::Ty | VarKind::Const, .. })
+        | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => return Err(malformed()),
     }
     // One reach per type by construction above; a mismatch is the rule's own bug.
     if reach.len() != tys.len() {
@@ -318,7 +415,7 @@ fn step_auto_in<T: Tys, F: Facts>(
     // `add_constituent_goals`, each goal with what it is of the self type.
     for (&t, &r) in tys.iter().zip(reach.iter()) {
         let p = trait_pred(cx, cand.d, &[t])?;
-        cx.add_from(GoalSource::ImplWhereBound, p, r);
+        cx.add_from(GoalSource::ImplWhereBound, p, r)?;
     }
     Ok(Step::Done(Certainty::Yes))
 }
@@ -371,13 +468,9 @@ fn step_wf<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Result<S
     if matches!(k, TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Int | VarKind::Float | VarKind::Const, .. })) {
         return Ok(Step::Done(Certainty::Ambiguous));
     }
-    let mut preds = core::mem::replace(&mut cx.scratch.wf_preds, Vec::new_in(cx.alloc));
-    let mut kids = core::mem::replace(&mut cx.scratch.wf_kids, Vec::new_in(cx.alloc));
-    preds.clear();
-    kids.clear();
-    let res = step_wf_in(cx, t, k, &mut preds, &mut kids);
-    cx.scratch.wf_preds = preds;
-    cx.scratch.wf_kids = kids;
+    let mut buffers = core::mem::replace(&mut cx.scratch.structural, guard(Buffers::new(), cx.alloc));
+    let res = with alloc = buffers.1 { step_wf_in(cx, t, k, &mut buffers.0) };
+    cx.scratch.structural = buffers;
     res
 }
 
@@ -385,11 +478,23 @@ fn step_wf_in<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     t: Ty,
     k: TyKind,
-    preds: &mut Vec<Pred, Alloc<'_>>,
-    kids: &mut Vec<Ty, Alloc<'_>>,
-) -> Result<Step, Stop> {
+    buffers: &mut Buffers,
+) -> Result<Step, Stop> using alloc: Alloc<'_> {
+    let Buffers { preds, kids, .. } = buffers;
+    preds.clear();
+    kids.clear();
+    let mut signature_width = 0;
     match k {
-        _ if is_wf_leaf(k) => {}
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+        | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
+        | TyKind::Infer(_) | TyKind::Error | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased
+        | TyKind::ReBound(..) | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_) => {}
+        TyKind::Pat(base, ranges) => {
+            // LenRefinedIdx uses symbolic u32 endpoints even when the base is usize.
+            kids.push(base);
+            kids.extend_from_slice(cx.list_small(ranges)?.as_slice());
+        }
         // wf.rs: "ty::Slice(subty) => self.require_sized(subty, SliceOrArrayElem)".
         TyKind::Slice(e) => {
             let sized = require_lang(cx, Lang::Sized)?;
@@ -441,13 +546,16 @@ fn step_wf_in<T: Tys, F: Facts>(
             for &p in adt.where_clauses {
                 preds.push(cx.import_pred(adt.portable, p, args)?);
             }
-            kids.extend_from_slice(&cx.list_small(args));
+            kids.extend_from_slice(cx.list_small(args)?.as_slice());
         }
         // wf.rs: "ty::FnDef(did, args) => { .. nominal_obligations(did, args) .. }": the fn's
         // where-clauses are not in `FnSigDef` (module doc); its arguments are checked.
-        TyKind::FnDef(_, args) => kids.extend_from_slice(&cx.list_small(args)),
+        TyKind::FnDef(_, args) => kids.extend_from_slice(cx.list_small(args)?.as_slice()),
         // wf.rs: "ty::FnPtr(..) => {}", then its inputs and output are visited.
-        TyKind::FnPtr(l, _) => kids.extend_from_slice(&cx.list_small(l)),
+        TyKind::FnPtr(l, _) => {
+            signature_width = crate::builtin::signature_width(cx, t, l)?;
+            kids.extend_from_slice(cx.list_small(l)?.as_slice());
+        }
         // wf.rs: "ty::Closure(did, args) => { .. Only check the upvar types for WF, not the
         // rest of the types (#93611) .. }".
         TyKind::Closure(_, args) => {
@@ -468,17 +576,15 @@ fn step_wf_in<T: Tys, F: Facts>(
         // { ClauseKind::DynCompatible(principal) } .. }", then the predicates' terms.
         TyKind::Dynamic(l, _) => {
             for i in 0..l.len {
-                match cx.tys.kind(cx.arg(l, i)) {
-                    TyKind::ExTrait(d, a) => {
-                        preds.push(Pred::DynCompatible(d));
-                        kids.extend_from_slice(&cx.list_small(a));
-                    }
-                    TyKind::ExProj(_, a, term) => {
-                        kids.extend_from_slice(&cx.list_small(a));
-                        kids.push(term);
-                    }
-                    TyKind::ExAuto(_) => {}
-                    _ => return Err(malformed()),
+                let existential = cx.tys.kind(cx.arg(l, i));
+                if let TyKind::ExTrait(d, a) = existential {
+                    preds.push(Pred::DynCompatible(d));
+                    kids.extend_from_slice(cx.list_small(a)?.as_slice());
+                } else if let TyKind::ExProj(_, a, term) = existential {
+                    kids.extend_from_slice(cx.list_small(a)?.as_slice());
+                    kids.push(term);
+                } else if !matches!(existential, TyKind::ExAuto(_)) {
+                    return Err(malformed());
                 }
             }
         }
@@ -488,52 +594,82 @@ fn step_wf_in<T: Tys, F: Facts>(
         // alias's own item", D89 (b)): each own clause of the associated type with the
         // projection's whole list substituted (the trait's arguments, then the item's own).
         TyKind::Alias(_, AliasKind::Projection, d, args) => {
-            let a = cx.assoc(d)?;
-            let Some(tr) = a.trait_ else { return Err(malformed()) };
-            if a.parent_generics > args.len || a.parent_generics == 0 {
-                return Err(malformed());
-            }
-            let all = cx.list_small(args);
-            let trait_args = cx.mk_list(&all[..a.parent_generics as usize])?;
+            let (tr, parent, assoc) = crate::alias::checked_projection(cx, d, AliasKind::Projection, args)?;
+            let all = cx.list_small(args)?;
+            let trait_args = cx.mk_list(all.as_slice().get(..crate::index(parent)).ok_or_else(malformed)?)?;
             preds.push(Pred::Trait { trait_: tr, args: trait_args, polarity: Polarity::Positive });
             let td = cx.trait_def(tr)?;
+            let at = crate::alias::checked_member(tr, d, assoc, td)?;
             for &p in td.where_clauses {
                 preds.push(cx.import_pred(td.portable, p, trait_args)?);
             }
-            let Some(at) = td.assoc.iter().find(|x| x.def == d) else { return Err(crate::alias::member_not_filed(tr, d)) };
-            let (start, len) = (at.bounds_start as usize, at.bounds_len as usize);
-            let Some(bounds) = td.item_bounds.get(start..start + len) else { return Err(malformed()) };
-            for &p in bounds {
+            for &p in assoc_bounds(td.item_bounds, at)? {
                 let p = cx.import_pred(td.portable, p, args)?;
                 if !is_item_bound(cx, p, t)? {
                     preds.push(p);
                 }
             }
-            kids.extend_from_slice(&all);
+            kids.extend_from_slice(all.as_slice());
         }
         // wf.rs: an unevaluated const is `ConstEvaluatable`, then its arguments.
         TyKind::Alias(_, AliasKind::Const, _, args) => {
             preds.push(Pred::ConstEvaluatable(t));
-            kids.extend_from_slice(&cx.list_small(args));
+            kids.extend_from_slice(cx.list_small(args)?.as_slice());
         }
         // Inherent, free and opaque aliases: their arguments (module doc).
-        TyKind::Alias(_, _, _, args) => kids.extend_from_slice(&cx.list_small(args)),
-        TyKind::Bound(..) | TyKind::Canonical(_) => return Err(malformed()),
-        _ => match children(k) {
-            Children::None => {}
-            _ => return Err(malformed()),
-        },
+        TyKind::Alias(_, AliasKind::Inherent | AliasKind::Free | AliasKind::Opaque, _, args) => {
+            kids.extend_from_slice(cx.list_small(args)?.as_slice());
+        }
+        TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => return Err(malformed()),
     }
     for &p in preds.iter() {
-        cx.add(GoalSource::Misc, p);
+        cx.add(GoalSource::Misc, p)?;
     }
     for &c in kids.iter() {
         let ck = cx.kind(c);
         if !is_wf_leaf(ck) {
-            cx.add(GoalSource::Misc, Pred::WellFormed(c));
+            // Signature children and existential predicate operands have just
+            // crossed one binder. Open it in the nested goal's fresh universe.
+            // The object's own lifetime is outside those binders and is not
+            // among the children queued above.
+            let bound = if matches!(k, TyKind::Dynamic(..)) {
+                crate::fold::bound_width(cx.tys, cx.scratch, c)?
+            } else {
+                signature_width
+            };
+            cx.add_bound(GoalSource::Misc, Pred::WellFormed(c), bound)?;
         }
     }
     Ok(Step::Done(Certainty::Yes))
+}
+
+#[cfg(test)]
+#[test]
+fn wf_opens_signature_and_existential_binders() -> Result<(), Stop> {
+    use crate::assembly::Goal;
+    use crate::eval::{Answer, Solver};
+    use crate::term::{FnPtrHeader, List};
+    use crate::testing::{tys::TestTys, world::World};
+    use crate::tys::FnBinder;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut solver = Solver::new_in(alloc);
+    let mut tys = TestTys::new();
+    let Ok(world) = World::build(&[]) else { panic!("invalid empty world") };
+    let mut reads = blaze_own::Vec::new_in(alloc);
+    let env = solver.env(&mut tys, &world, &[], &mut reads)?;
+    let slot = tys.mk(TyKind::Bound(0, 0))?;
+    let io = tys.mk_list(&[slot])?;
+    let ptr = tys.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder { bound_vars: 1, effects: None })?;
+    let projection = tys.mk(TyKind::ExProj(Def(1), List::EMPTY, slot))?;
+    let predicates = tys.mk_list(&[projection])?;
+    let region = tys.mk(TyKind::ReStatic)?;
+    let object = tys.mk(TyKind::Dynamic(predicates, region))?;
+    for ty in [ptr, object] {
+        let goal = Goal { env, pred: Pred::WellFormed(ty), bound: 0 };
+        assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads)?, Answer::Yes);
+    }
+    Ok(())
 }
 
 /// Whether the clause `p` of the projection `alias`'s item-bounds range (imported with the
@@ -545,14 +681,22 @@ fn step_wf_in<T: Tys, F: Facts>(
 /// taken as an own clause: proving it is never unsound.
 fn is_item_bound<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, p: Pred, alias: Ty) -> Result<bool, Stop> {
     let first = match p {
-        Pred::Trait { args, .. } | Pred::HostEffect { args, .. } if args.len > 0 => Some(cx.arg(args, 0)),
+        Pred::Trait { args, .. } | Pred::HostEffect { args, .. } => {
+            if args.len == 0 {
+                return Err(malformed());
+            }
+            Some(cx.arg(args, 0))
+        }
         Pred::ForFields { container, .. } => Some(container),
-        Pred::Projection { alias: a, .. } => match cx.kind(a) {
-            TyKind::Alias(_, _, _, l) if l.len > 0 => Some(cx.arg(l, 0)),
-            _ => None,
+        Pred::Projection { alias: a, .. } => {
+            let TyKind::Alias(_, _, _, l) = cx.kind(a) else { return Err(malformed()) };
+            if l.len == 0 { None } else { Some(cx.arg(l, 0)) }
         },
         Pred::TypeOutlives { ty, .. } => Some(ty),
-        _ => None,
+        Pred::NormalizesTo { .. } | Pred::RegionOutlives { .. } | Pred::WellFormed(_)
+        | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
+        | Pred::DynCompatible(_) | Pred::ConstHolds { .. } | Pred::ConstArgHasType { .. }
+        | Pred::Eq { .. } => None,
     };
     let Some(mut s) = first else { return Ok(false) };
     // Each round moves to a strict subterm, so the rounds are at most the term's size.
@@ -560,10 +704,11 @@ fn is_item_bound<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, p: Pred, alias: Ty) ->
         if same_projection(cx, s, alias) {
             return Ok(true);
         }
-        match cx.kind(s) {
-            TyKind::Alias(_, AliasKind::Projection, _, l) if l.len > 0 => s = cx.arg(l, 0),
-            _ => return Ok(false),
+        let TyKind::Alias(_, AliasKind::Projection, _, l) = cx.kind(s) else { return Ok(false) };
+        if l.len == 0 {
+            return Err(malformed());
         }
+        s = cx.arg(l, 0);
     }
     Err(Stop::Error(crate::error::SolveError::Limit(crate::error::Limit::Walk)))
 }

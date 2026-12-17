@@ -15,12 +15,12 @@ mod arena;
 mod concat;
 mod intern;
 mod intern_slice;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "space owns raw region accesses and published pointer reads")]
 mod space;
 mod symbol;
 mod sync;
 mod table;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "typed initializes and reads the arena's typed records")]
 mod typed;
 
 /// Counts allocations so the read paths' tests hold them to a budget.

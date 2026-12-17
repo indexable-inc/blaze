@@ -72,9 +72,9 @@ impl Settings {
         match entry.id {
             setting::HEADER_TABLE_SIZE => self.header_table_size = entry.value,
             setting::ENABLE_PUSH => match (entry.value, receiver) {
-                (0, _) => self.enable_push = false,
+                (0, Role::Client | Role::Server) => self.enable_push = false,
                 (1, Role::Server) => self.enable_push = true,
-                _ => return Err(bad(ErrorCode::PROTOCOL_ERROR)),
+                (1, Role::Client) | (2.., Role::Client | Role::Server) => return Err(bad(ErrorCode::PROTOCOL_ERROR)),
             },
             setting::MAX_CONCURRENT_STREAMS => self.max_concurrent_streams = Some(entry.value),
             setting::INITIAL_WINDOW_SIZE => {
@@ -104,8 +104,10 @@ impl Settings {
 /// SETTINGS_MAX_HEADER_LIST_SIZE = `header_list`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
-    /// The most bytes of a decoded field list (RFC 7541 section 4.1 accounting). Past it: a
-    /// stream error ENHANCE_YOUR_CALM, the connection kept (HPACK stays in step).
+    /// The most bytes of a decoded field list (name + value + 32 per field, RFC 7541
+    /// section 4.1). Independent caps of 256 fields and 64 KiB per field include pseudo-fields
+    /// and the same overhead. Exceeding any cap resets the stream with ENHANCE_YOUR_CALM
+    /// while keeping HPACK in step.
     pub header_list: u32,
     /// The most encoded bytes of one field block (HEADERS and its CONTINUATIONs). Past it: a
     /// connection error ENHANCE_YOUR_CALM (the block cannot be decoded, so HPACK would part
@@ -139,6 +141,7 @@ pub struct Limits {
     /// refills evenly over the window). Past it: a connection error ENHANCE_YOUR_CALM (the
     /// rapid reset).
     pub peer_resets: u16,
+    /// Nonzero refill interval. The burst size times its nanoseconds must fit in u64.
     pub peer_resets_window: Duration,
     /// The most informational (1xx) responses on one stream. Past it: a stream error
     /// ENHANCE_YOUR_CALM.
@@ -189,12 +192,31 @@ impl Limits {
         within("conn_window", u64::from(self.conn_window), u64::from(DEFAULT_WINDOW), u64::from(MAX_31))?;
         within("frame_size", u64::from(self.frame_size), u64::from(DEFAULT_FRAME), u64::from(MOST_FRAME))?;
         within("header_block", u64::from(self.header_block), 1, u64::from(u32::MAX))?;
+        let table_cap = u64::from(crate::hpack::MAX_TABLE_SIZE);
+        within("hpack_table", u64::from(self.hpack_table), 0, table_cap)?;
+        within("hpack_encoder_table", u64::from(self.hpack_encoder_table), 0, table_cap)?;
         within("continuations", u64::from(self.continuations), 1, u64::from(u16::MAX))?;
         within("pending_acks", u64::from(self.pending_acks), 1, u64::from(u16::MAX))?;
         within("pending_resets", u64::from(self.pending_resets), 1, u64::from(u16::MAX))?;
         within("peer_resets", u64::from(self.peer_resets), 1, u64::from(u16::MAX))?;
+        self.reset_window_nanos()?;
         within("out_buffer", u64::from(self.out_buffer), 1, u64::from(u32::MAX))?;
         Ok(())
+    }
+
+    /// The token bucket holds one window's worth of nanoseconds per permitted reset.
+    pub(crate) fn reset_window_nanos(&self) -> Result<u64, LimitsFault> {
+        let most = u64::MAX / u64::from(self.peer_resets.max(1));
+        let value = u64::try_from(self.peer_resets_window.as_nanos()).map_err(|_| LimitsFault {
+            what: "peer_resets_window (seconds rounded up)",
+            value: self.peer_resets_window.as_secs().saturating_add(u64::from(self.peer_resets_window.subsec_nanos() != 0)),
+            least: 0,
+            most: most / 1_000_000_000,
+        })?;
+        if !(1..=most).contains(&value) {
+            return Err(LimitsFault { what: "peer_resets_window (ns)", value, least: 1, most });
+        }
+        Ok(value)
     }
 
     /// The SETTINGS entries we send.

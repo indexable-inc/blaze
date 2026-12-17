@@ -79,7 +79,7 @@ impl core::error::Error for NameError<'_> {}
 
 #[cfg(test)]
 mod tests {
-    use std::string::ToString;
+    use alloc::string::ToString;
 
     use super::*;
 

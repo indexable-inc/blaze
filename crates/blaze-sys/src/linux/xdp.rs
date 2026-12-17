@@ -45,9 +45,9 @@ pub enum XdpSockOpt<'a> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn socket_xdp(flags: SockFlags) -> Result<OwnedFd, Errno> {
-    let sock_type = (SOCK_RAW as u32) | flags.bits();
+    let sock_type = u32::try_from(SOCK_RAW).map_err(raw::invalid)? | flags.bits();
     // SAFETY: `socket` takes integer domain/type/protocol arguments and dereferences no user memory.
-    owned(unsafe { raw::syscall3(nr::SOCKET, AF_XDP as usize, sock_type as usize, 0) })
+    owned(unsafe { raw::syscall3(nr::SOCKET, raw::signed(AF_XDP), raw::unsigned(sock_type), 0) })
 }
 
 /// `setsockopt(socket, SOL_XDP, ...)`: configures an `AF_XDP` socket option or registers UMEM.
@@ -55,42 +55,43 @@ pub fn socket_xdp(flags: SockFlags) -> Result<OwnedFd, Errno> {
 /// # Safety
 ///
 /// For [`XdpSockOpt::UmemReg`], `reg.addr..reg.addr + reg.len` must name a live, page-aligned
-/// readable/writable mapping that remains valid until the `AF_XDP` socket is closed and all
-/// associated rings are unmapped.
+/// readable/writable mapping until all sharing sockets, mappings and outstanding DMA are
+/// released. Access frames only while user-owned, initializing TX data before publication.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: callers retain UMEM and transfer frame ownership through the rings.
 pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errno> {
     let count_word: u32;
     let (name, ptr, len): (i32, usize, usize) = match opt {
         XdpSockOpt::RxRing(n) => {
             count_word = n;
-            (XDP_RX_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+            (XDP_RX_RING, core::ptr::addr_of!(count_word).expose_provenance(), size_of::<u32>())
         }
         XdpSockOpt::TxRing(n) => {
             count_word = n;
-            (XDP_TX_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+            (XDP_TX_RING, core::ptr::addr_of!(count_word).expose_provenance(), size_of::<u32>())
         }
         XdpSockOpt::UmemReg(reg) => {
-            (XDP_UMEM_REG, core::ptr::from_ref(reg) as usize, size_of::<XdpUmemReg>())
+            (XDP_UMEM_REG, core::ptr::from_ref(reg).expose_provenance(), size_of::<XdpUmemReg>())
         }
         XdpSockOpt::UmemFillRing(n) => {
             count_word = n;
-            (XDP_UMEM_FILL_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+            (XDP_UMEM_FILL_RING, core::ptr::addr_of!(count_word).expose_provenance(), size_of::<u32>())
         }
         XdpSockOpt::UmemCompletionRing(n) => {
             count_word = n;
             (
                 XDP_UMEM_COMPLETION_RING,
-                core::ptr::from_ref(&count_word) as usize,
+                core::ptr::addr_of!(count_word).expose_provenance(),
                 size_of::<u32>(),
             )
         }
     };
-    // SAFETY: `ptr` points to `len` live initialized bytes (`u32` or `XdpUmemReg`) for the
+    // SAFETY: `ptr` names exactly `len` initialized bytes (u32 or padding-free XdpUmemReg) for the
     // duration of the syscall; for `UmemReg`, the caller guarantees the registered UMEM slab
-    // stays mapped while the socket owns it.
+    // remains live and synchronized through the last kernel or device access.
     raw::check(unsafe {
-        raw::syscall5(nr::SETSOCKOPT, arg(socket), SOL_XDP as usize, name as usize, ptr, len)
+        raw::syscall5(nr::SETSOCKOPT, arg(socket), raw::signed(SOL_XDP), raw::signed(name), ptr, len)
     })
     .map(|_| ())
 }
@@ -101,19 +102,23 @@ pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errn
 #[blaze::nopanic]
 pub fn getsockopt_xdp_mmap_offsets(socket: Fd) -> Result<XdpMmapOffsets, Errno> {
     let mut offsets = XdpMmapOffsets::default();
-    let mut len = size_of::<XdpMmapOffsets>() as u32;
+    let mut len = u32::try_from(size_of::<XdpMmapOffsets>()).map_err(raw::overflow)?;
     // SAFETY: `offsets` is a live writable `XdpMmapOffsets` of `len` bytes and `len` is a live
     // writable `socklen_t` (`u32`); the kernel writes at most `len` bytes and retains neither pointer.
     raw::check(unsafe {
         raw::syscall5(
             nr::GETSOCKOPT,
             arg(socket),
-            SOL_XDP as usize,
-            XDP_MMAP_OFFSETS as usize,
-            core::ptr::from_mut(&mut offsets) as usize,
-            core::ptr::from_mut(&mut len) as usize,
+            raw::signed(SOL_XDP),
+            raw::signed(XDP_MMAP_OFFSETS),
+            core::ptr::addr_of_mut!(offsets).expose_provenance(),
+            core::ptr::addr_of_mut!(len).expose_provenance(),
         )
     })?;
+    // The legacy layout omits each ring's flags word, shifting all later offsets.
+    if raw::unsigned(len) != size_of::<XdpMmapOffsets>() {
+        return Err(Errno::Inval);
+    }
     Ok(offsets)
 }
 
@@ -127,7 +132,7 @@ pub fn bind_xdp(socket: Fd, addr: &SockaddrXdp) -> Result<(), Errno> {
         raw::syscall3(
             nr::BIND,
             arg(socket),
-            core::ptr::from_ref(addr) as usize,
+            core::ptr::from_ref(addr).expose_provenance(),
             size_of::<SockaddrXdp>(),
         )
     })
@@ -144,10 +149,13 @@ pub fn bind_xdp(socket: Fd, addr: &SockaddrXdp) -> Result<(), Errno> {
 /// [`setsockopt_xdp`]. The returned mapping is shared with the kernel and must only be accessed
 /// using the SPSC atomic producer/consumer protocol at offsets reported by
 /// [`getsockopt_xdp_mmap_offsets`], and must be unmapped with `munmap` before releasing ownership.
+/// Check every offset, alignment and descriptor extent against `len` before access. Never
+/// borrow the whole ring exclusively while the kernel can access it.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller owns the configured ring's mapping, synchronization and teardown.
 pub unsafe fn mmap_xdp_ring(socket: Fd, len: usize, pgoff: u64) -> Result<NonNull<u8>, Errno> {
-    if len == 0 {
+    if len == 0 || len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
         return Err(Errno::Inval);
     }
     // SAFETY: `hint` is `None` so the kernel chooses a fresh non-overlapping mapping of `socket`

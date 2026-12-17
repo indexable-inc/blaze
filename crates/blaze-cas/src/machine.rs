@@ -2,9 +2,10 @@
 //! segment/object file durably over [`blaze_core::request::FsRequest`]
 //! (`docs/plan/design/sans-io-machines.md`).
 //!
-//! Durability sequence:
+//! Durability sequence for direct children of the supplied directory:
 //! `OpenWrite(tmp)` -> `WriteFrom(tmp, record_buf)` -> `Flush(tmp)` -> `Close(tmp)` ->
 //! `RenameFlushed(tmp -> final_name)` -> `SyncDir` -> `Turn::Done(CasPublished { key, bytes })`.
+//! Nested paths use `WriteDurable`, whose driver owns the temporary file and syncs each parent.
 //!
 //! Invariants:
 //! - Typestate durability: `RenameFlushed` requires a [`FlushedProof`] minted only by [`Flush`],
@@ -23,7 +24,7 @@ use blaze_core::FileName;
 use blaze_core::handle::{Dir, File, ReadWrite, Unflushed};
 use blaze_core::request::{
     ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, LockOutcome, OpenOpts,
-    RenameFlushedOpts, RenameUnsyncedOpts, WriteFromOpts,
+    RenameFlushedOpts, RenameUnsyncedOpts, WriteDurableOpts, WriteFromOpts,
 };
 use blaze_machine::{
     CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph,
@@ -57,7 +58,7 @@ pub struct CasPublishOpts<'io, 'a> {
     pub dir: Dir<'io, ReadWrite>,
     /// Content key of the CAS record being published.
     pub key: Key,
-    /// Temporary file name written and flushed before atomic rename.
+    /// Private temporary file name, distinct from the final name and other writers' files.
     pub tmp: FileName,
     /// Final immutable CAS segment/object file name.
     pub final_name: FileName,
@@ -105,6 +106,7 @@ enum State<'io, 'a> {
         final_name: FileName,
         record_buf: DmaBuf<'a>,
     },
+    WritingDurable,
     Opening {
         tmp: FileName,
         final_name: FileName,
@@ -116,6 +118,7 @@ enum State<'io, 'a> {
         file: File<'io, Unflushed>,
     },
     Flushing {
+        tmp: FileName,
         final_name: FileName,
     },
     ClosingBeforeRename {
@@ -248,6 +251,22 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
         let Self { dir, key, bytes, state, plant } = self;
         match state {
             State::Init { tmp, final_name, record_buf } => {
+                // Opening truncates immediately, before we have any durable replacement.
+                if tmp == final_name {
+                    record_buf.release();
+                    return Turn::Fail(CasPublishError::UnexpectedState(
+                        "temporary and published file names must differ",
+                    ));
+                }
+                // SyncDir can only sync dir itself. With nested paths it would acknowledge
+                // a rename without syncing the directory containing the changed entry.
+                if tmp.as_str().contains('/') || final_name.as_str().contains('/') {
+                    let req = dir.write_durable(WriteDurableOpts { path: final_name, buf: record_buf });
+                    return Turn::Ask {
+                        request: FsRequest::WriteDurable(req),
+                        next: Self { dir, key, bytes, state: State::WritingDurable, plant },
+                    };
+                }
                 let req = dir.open_write(OpenOpts {
                     path: tmp.share(),
                     create: true,
@@ -293,7 +312,8 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                     plant,
                 },
             },
-            State::Flushing { .. }
+            State::WritingDurable
+            | State::Flushing { .. }
             | State::ClosingBeforeRename { .. }
             | State::ClosingOnError { .. }
             | State::Renaming { .. }
@@ -315,6 +335,14 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
     ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         let Self { dir, key, bytes, state, plant } = self;
         match (state, answer) {
+            (State::WritingDurable, FsAnswer::WrittenDurable(Ok(buf))) => {
+                buf.release();
+                Turn::Done(CasPublished { key, bytes })
+            }
+            (State::WritingDurable, FsAnswer::WrittenDurable(Err(err))) => {
+                err.buf.release();
+                Turn::Fail(CasPublishError::Fs(err.error))
+            }
             (
                 State::Opening { tmp, final_name, record_buf },
                 FsAnswer::OpenedWrite(Ok(file)),
@@ -359,7 +387,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                             dir,
                             key,
                             bytes,
-                            state: State::Flushing { final_name },
+                            state: State::Flushing { tmp, final_name },
                             plant,
                         },
                     }
@@ -383,8 +411,8 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                     }
                 }
             }
-            (State::Flushing { final_name }, FsAnswer::Flushed(Ok((file, proof)))) => {
-                let tmp = proof.path().share();
+            (State::Flushing { tmp, final_name }, FsAnswer::Flushed(Ok((file, proof)))) => {
+                // Remove resolves tmp under dir. The proof already includes the directory.
                 Turn::Ask {
                     request: FsRequest::Close(file.close()),
                     next: Self {
@@ -502,7 +530,8 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                     }
                     State::Writing { file, .. } => Some(FsRequest::Close(file.close())),
                     State::ClosingUnexpected { extra, .. } => extra,
-                    State::Flushing { .. }
+                    State::WritingDurable
+                    | State::Flushing { .. }
                     | State::ClosingBeforeRename { .. }
                     | State::ClosingOnError { .. }
                     | State::Renaming { .. }
@@ -545,18 +574,10 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
     ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
         let Self { dir, key, bytes, state, plant } = self;
         match state {
-            State::Opening { tmp, record_buf, .. } => {
+            State::Opening { record_buf, .. } => {
+                // A cancelled open gives us no evidence that we created the file.
                 record_buf.release();
-                CancelAction::Cleanup(Turn::Ask {
-                    request: FsRequest::Remove(dir.remove(tmp)),
-                    next: Self {
-                        dir,
-                        key,
-                        bytes,
-                        state: State::RemovingOnCancel { reason: stopped.reason },
-                        plant,
-                    },
-                })
+                CancelAction::Abandon
             }
             State::Writing { tmp, file, .. } => CancelAction::Cleanup(Turn::Ask {
                 request: FsRequest::Close(file.close()),
@@ -594,7 +615,8 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                     },
                 })
             }
-            State::Flushing { .. }
+            State::WritingDurable
+            | State::Flushing { .. }
             | State::ClosingOnError { .. }
             | State::Renaming { .. }
             | State::SyncingDir
@@ -618,9 +640,10 @@ pub fn cas_publish_graph() -> MachineGraph<'static> {
     const SYNCING_DIR: StateId = StateId(7);
     const CLOSING_ON_CANCEL: StateId = StateId(8);
     const REMOVING_ON_CANCEL: StateId = StateId(9);
+    const WRITING_DURABLE: StateId = StateId(10);
     const TMP_FILE: HandleSlot = HandleSlot(0);
 
-    static STATES: [StateNode; 10] = [
+    static STATES: [StateNode; 11] = [
         StateNode { id: INIT, name: "Init", loop_state: false, initial_handles: 0 },
         StateNode { id: OPENING, name: "Opening", loop_state: false, initial_handles: 0 },
         StateNode { id: WRITING, name: "Writing", loop_state: false, initial_handles: 0 },
@@ -651,9 +674,40 @@ pub fn cas_publish_graph() -> MachineGraph<'static> {
             loop_state: false,
             initial_handles: 0,
         },
+        StateNode { id: WRITING_DURABLE, name: "WritingDurable", loop_state: false, initial_handles: 0 },
     ];
 
-    static EDGES: [GraphEdge; 25] = [
+    static EDGES: [GraphEdge; 30] = [
+        GraphEdge {
+            from: INIT,
+            kind: EdgeKind::Ask { to: WRITING_DURABLE },
+            handle_op: HandleOp::None,
+            label: "publish_nested",
+        },
+        GraphEdge {
+            from: WRITING_DURABLE,
+            kind: EdgeKind::Done,
+            handle_op: HandleOp::None,
+            label: "nested_ok",
+        },
+        GraphEdge {
+            from: WRITING_DURABLE,
+            kind: EdgeKind::Fail,
+            handle_op: HandleOp::None,
+            label: "nested_err",
+        },
+        GraphEdge {
+            from: WRITING_DURABLE,
+            kind: EdgeKind::Abandon,
+            handle_op: HandleOp::None,
+            label: "nested_cancel_abandon",
+        },
+        GraphEdge {
+            from: INIT,
+            kind: EdgeKind::Fail,
+            handle_op: HandleOp::None,
+            label: "invalid_names",
+        },
         GraphEdge {
             from: INIT,
             kind: EdgeKind::Ask { to: OPENING },
@@ -674,9 +728,9 @@ pub fn cas_publish_graph() -> MachineGraph<'static> {
         },
         GraphEdge {
             from: OPENING,
-            kind: EdgeKind::CancelCleanup { to: REMOVING_ON_CANCEL },
+            kind: EdgeKind::Abandon,
             handle_op: HandleOp::None,
-            label: "open_cancel_remove",
+            label: "open_cancel_abandon",
         },
         GraphEdge {
             from: WRITING,
@@ -822,14 +876,17 @@ mod tests {
     use blaze_core::request::{DmaBuf, DriverHandlerError, FsError, SimHandler};
     use blaze_core::sim::{Faults, Sim};
     use blaze_ids::Hasher;
-    use blaze_machine::{DriveError, DriveOpts, drive, emit_lean, verify_graph};
-    use blaze_own::{FixedString, Vec as OwnVec, testing::heap, with_brand};
+    use blaze_machine::{
+        CancelAction, DriveError, DriveOpts, GraceBudget, Machine, Stopped, drive, emit_lean,
+        verify_graph,
+    };
+    use blaze_own::{FixedString, testing::heap, with_brand};
 
     use super::{
         CasPublishError, CasPublishOpts, CasPublishPlant, CasPublished, CasRecordPublishMachine,
         cas_publish_graph,
     };
-    use crate::Key;
+    use crate::{Key, must_ok, must_some};
 
     #[test]
     fn cas_publish_graph_verifies_and_emits_lean() {
@@ -838,7 +895,7 @@ mod tests {
 
         let mut lean = FixedString::<8192>::new();
         assert_eq!(emit_lean(&graph, &mut lean), Ok(()));
-        let text = lean.text().expect("Lean output fits in 8192 bytes");
+        let text = must_ok(lean.text(), "Lean output fits in 8192 bytes");
         assert!(text.contains("namespace CasRecordPublish"), "missing namespace:\n{text}");
         assert!(text.contains("inductive State where"), "missing State:\n{text}");
         assert!(
@@ -854,18 +911,92 @@ mod tests {
     }
 
     #[test]
+    fn cas_publish_preserves_the_destination_and_unopened_files() {
+        let h = heap();
+        let alloc = h.alloc();
+        let key = Key(Hasher::new("cas name test").update(b"new").finish());
+        let file = must_some(FileName::new("record"), "valid record path");
+        let mut sim = Sim::new(12, Faults::default());
+        sim.change(&file, b"old");
+        with_brand(|brand| {
+            let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, alloc);
+            let machine = CasRecordPublishMachine::new(CasPublishOpts {
+                dir: handler.root(),
+                key,
+                tmp: file.clone(),
+                final_name: file.clone(),
+                record_buf: DmaBuf::from_slice_in(b"new", alloc),
+            });
+            let result = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
+            assert!(matches!(result, Err(DriveError::Machine(CasPublishError::UnexpectedState(_)))));
+
+            let waiting = CasRecordPublishMachine {
+                dir: handler.root(),
+                key,
+                bytes: 3,
+                state: super::State::Opening {
+                    tmp: file.clone(),
+                    final_name: must_some(FileName::new("other"), "valid record path"),
+                    record_buf: DmaBuf::from_slice_in(b"new", alloc),
+                },
+                plant: super::NoPlant,
+            };
+            let cancelled = waiting.on_cancel(Stopped::cancelled(GraceBudget::DEFAULT), &mut ());
+            assert!(matches!(cancelled, CancelAction::Abandon));
+
+            let tmp = must_some(FileName::new("record.tmp"), "valid record path");
+            handler.sim_mut().fail_syncs(tmp.clone());
+            let machine = CasRecordPublishMachine::new(CasPublishOpts {
+                dir: handler.root(),
+                key,
+                tmp,
+                final_name: file.clone(),
+                record_buf: DmaBuf::from_slice_in(b"new", alloc),
+            });
+            let result = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
+            assert!(matches!(result, Err(DriveError::Machine(CasPublishError::Fs(FsError::Io { .. })))));
+            assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
+        });
+        assert_eq!(sim.contents(&file).as_slice(), b"old");
+    }
+
+    #[test]
+    fn cas_publish_nested_record_syncs_its_parents() {
+        let h = heap();
+        let alloc = h.alloc();
+        let key = Key(Hasher::new("cas nested test").update(b"new").finish());
+        let file = must_some(FileName::new("cas/segments/record"), "valid record path");
+        let mut sim = Sim::new(13, Faults::default());
+        with_brand(|brand| {
+            let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, alloc);
+            let machine = CasRecordPublishMachine::new(CasPublishOpts {
+                dir: handler.root(),
+                key,
+                tmp: must_some(FileName::new("cas/segments/record.tmp"), "valid record path"),
+                final_name: file.clone(),
+                record_buf: DmaBuf::from_slice_in(b"new", alloc),
+            });
+            let result = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 1 });
+            assert_eq!(result, Ok(CasPublished { key, bytes: 3 }));
+            assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
+        });
+        sim.crash();
+        assert_eq!(sim.contents(&file).as_slice(), b"new");
+    }
+
+    #[test]
     fn cas_publish_machine_commits_durably_over_sim_handler_with_zero_leaks() {
         let h = heap();
         let alloc = h.alloc();
 
         // Multi-sector payload (2048 bytes = 4 sectors) so an unflushed crash tears visibly.
-        let mut payload = OwnVec::with_capacity_in(2048, alloc);
-        for i in 0..2048usize {
-            payload.push(((i.wrapping_mul(37)) ^ 0xA5) as u8);
-        }
+        let payload: [u8; 2048] = core::array::from_fn(|i| {
+            let [byte, ..] = (i.wrapping_mul(37) ^ 0xA5).to_le_bytes();
+            byte
+        });
         let key = Key(Hasher::new("cas publish test").update(payload.as_slice()).finish());
-        let tmp = FileName::new("cas/seg-0001.tmp").expect("valid tmp name");
-        let final_name = FileName::new("cas/seg-0001.obj").expect("valid final name");
+        let tmp = must_some(FileName::new("seg-0001.tmp"), "valid tmp name");
+        let final_name = must_some(FileName::new("seg-0001.obj"), "valid final name");
 
         let mut sim = Sim::new(42, Faults::default());
         with_brand(|brand| {
@@ -880,7 +1011,7 @@ mod tests {
                 record_buf,
             });
             let outcome = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
-            assert_eq!(outcome, Ok(CasPublished { key, bytes: payload.len() as u64 }));
+            assert_eq!(outcome, Ok(CasPublished { key, bytes: blaze_int::Cast::<usize, u64>::widen(payload.len()) }));
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
 
@@ -909,7 +1040,7 @@ mod tests {
                     CasPublishPlant::SkipFlushBeforeRename,
                 );
                 let outcome = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
-                assert_eq!(outcome, Ok(CasPublished { key, bytes: payload.len() as u64 }));
+                assert_eq!(outcome, Ok(CasPublished { key, bytes: blaze_int::Cast::<usize, u64>::widen(payload.len()) }));
                 assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
             });
             planted_sim.crash();
@@ -931,15 +1062,14 @@ mod tests {
 
         let payload = [0x5Au8; 1024];
         let key = Key(Hasher::new("cas fault test").update(&payload).finish());
-        let dir_name = FileName::new("cas").expect("valid dir name");
-        let tmp = FileName::new("cas/seg-fault.tmp").expect("valid tmp name");
-        let final_name = FileName::new("cas/seg-fault.obj").expect("valid final name");
+        let tmp = must_some(FileName::new("seg-fault.tmp"), "valid tmp name");
+        let final_name = must_some(FileName::new("seg-fault.obj"), "valid final name");
 
-        // 1. Normal machine: `Sim::fill(cas, 0)` lets `OpenWrite` succeed (Truncate) and faults
+        // 1. Normal machine: `Sim::fill(tmp, 0)` lets `OpenWrite` succeed (Truncate) and faults
         //    `WriteFrom` with `NoSpace`. The machine closes its linear `File` via `ClosingOnError`
         //    before failing, so `finish_task(ExitKind::Normal)` reports zero leaked handles.
         let mut sim = Sim::new(7, Faults::default());
-        sim.fill(dir_name.clone(), 0);
+        sim.fill(tmp.clone(), 0);
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(10), brand, alloc);
             let root = handler.root();
@@ -965,7 +1095,7 @@ mod tests {
         // 2. Planted-bug control: `CasPublishPlant::SkipCloseOnError` drops the open handle
         //    without emitting `Close`, so `finish_task(ExitKind::Normal)` catches the leak!
         let mut planted_sim = Sim::new(7, Faults::default());
-        planted_sim.fill(dir_name, 0);
+        planted_sim.fill(tmp.clone(), 0);
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut planted_sim, TaskId(11), brand, alloc);
             let root = handler.root();

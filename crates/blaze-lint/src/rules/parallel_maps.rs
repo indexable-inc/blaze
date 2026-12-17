@@ -1,11 +1,11 @@
 //! `parallel-same-key-maps` (`blaze::parallel_same_key_maps`): detects structs or functions
-//! holding/taking `>= 3` map/set fields or parameters (`ByHash`, `HashMap`, `BTreeMap`,
+//! holding/taking `>= 3` map/set fields or parameters (`Map`, `Set`, `OrderMap`, `OrderSet`, `ByHash`, `HashMap`, `BTreeMap`,
 //! `UnmanagedMap`, `FrameMap`, `HashSet`, `UnmanagedSet`, `FrameSet`) that share the exact same
 //! normalized key type (e.g. `[u8; 32]`, `ItemKey`, `SymbolId`).
 //!
 //! Parallel hash tables keyed by the same key multiply hash probes, cache misses, allocator
 //! bookkeeping, and invariant drift. Consolidate into 1 `blaze_hash::cap::Map<K, u32>` index +
-//! 1 `blaze_own::cap::Soa<Cols>` (and `bstd::packed_flags!` for boolean sets).
+//! 1 `blaze_own::cap::Soa<Cols>` (and `bstd::bitflags` for boolean sets).
 //!
 //! Also exports the shared zero-alloc struct-field scanning and type-normalization helpers used by
 //! `rules/parallel_buckets.rs` (one concept, one home).
@@ -15,6 +15,7 @@
 use blaze_hash::fnv::{FNV64_OFFSET, Fnv1a64};
 
 use crate::engine::K;
+use crate::rules::scope_track::matching_angle_close;
 use crate::rules::{Kind, Module, Sink, View};
 use crate::{Rule, Span, Template, TestBits};
 
@@ -23,16 +24,16 @@ pub(crate) const RULE: Module = Module {
     template: Template::ParallelSameKeyMaps,
     name: "parallel-same-key-maps",
     lint: "parallel_same_key_maps",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "struct-fields",
-            message: "3 or more map/set fields share the same key type: consolidate into 1 `blaze_hash::cap::Map<K, u32>` index + 1 `blaze_own::cap::Soa<Cols>` (and `bstd::packed_flags!` for boolean sets)",
+            message: "3 or more map/set fields share the same key type: consolidate into 1 `blaze_hash::cap::Map<K, u32>` index + 1 `blaze_own::cap::Soa<Cols>` (and `bstd::bitflags` for boolean sets)",
         },
         Kind {
             name: "fn-params",
-            message: "3 or more map/set parameters share the same key type: consolidate into 1 `blaze_hash::cap::Map<K, u32>` index + 1 `blaze_own::cap::Soa<Cols>` (and `bstd::packed_flags!` for boolean sets)",
+            message: "3 or more map/set parameters share the same key type: consolidate into 1 `blaze_hash::cap::Map<K, u32>` index + 1 `blaze_own::cap::Soa<Cols>` (and `bstd::bitflags` for boolean sets)",
         },
     ],
 };
@@ -49,7 +50,12 @@ pub(crate) const MAX_ENTRIES: usize = 64;
 /// Maximum wrapper unwrapping depth (e.g. `Option<RefCell<Box<ByHash<...>>>>`).
 const MAX_WRAPPER_DEPTH: usize = 4;
 
-const MAP_SET_TYPES: &[&str] = &[
+pub(crate) const MAP_SET_TYPES: &[&str] = &[
+    "Map",
+    "Set",
+    "OrderMap",
+    "OrderSet",
+    "BTreeSet",
     "ByHash",
     "HashMap",
     "BTreeMap",
@@ -119,9 +125,11 @@ pub(crate) fn scan_struct_header(view: &View<'_, '_>, struct_kw: usize) -> Optio
     let mut k = name_at + 1;
     // Skip optional `<...>` generics.
     if k < n && view.punct(k, b'<') {
-        k = skip_angle_group(view, k, n)?;
+        k = matching_angle_close(view, k)? + 1;
     }
-    // Bounded: moves `k` forward until `{`, `(`, or `;`.
+    // Only an immediate group can be a tuple struct. Parentheses in a
+    // `where F: Fn(...)` bound must not terminate a named-field header.
+    let tuple_start = k;
     while k < n {
         if view.punct(k, b'{') {
             let close = view.closing(k)?;
@@ -129,13 +137,19 @@ pub(crate) fn scan_struct_header(view: &View<'_, '_>, struct_kw: usize) -> Optio
         }
         if view.punct(k, b'(') {
             let close = view.closing(k)?;
-            return Some((view.span(struct_kw, name_at), k, close, false));
+            if k == tuple_start {
+                return Some((view.span(struct_kw, name_at), k, close, false));
+            }
+            k = close + 1;
+            continue;
         }
-        if view.punct(k, b';') {
+        if matches!(view.kind(k), Some(K::P(b';' | b'}' | b']' | b')') | K::Hole))
+            || matches!(view.ident(k), Some("struct" | "enum" | "mod" | "trait"))
+        {
             return None;
         }
         if view.punct(k, b'<') {
-            k = skip_angle_group(view, k, n)?;
+            k = matching_angle_close(view, k)? + 1;
             continue;
         }
         if view.punct(k, b'[') {
@@ -155,7 +169,7 @@ fn scan_fn_params_header(view: &View<'_, '_>, fn_kw: usize) -> Option<(Span, usi
     let n = view.len();
     let mut k = name_at + 1;
     if k < n && view.punct(k, b'<') {
-        k = skip_angle_group(view, k, n)?;
+        k = matching_angle_close(view, k)? + 1;
     }
     if k < n && view.punct(k, b'(') {
         let close = view.closing(k)?;
@@ -181,8 +195,7 @@ pub(crate) fn for_each_struct_field_type(
         if p < field_end {
             if braced {
                 // Expect `<field_name> : <type>` where `:` is not `::`.
-                if let Some(t) = view.tok(p)
-                    && matches!(t.k, K::Ident | K::Raw)
+                if matches!(view.kind(p), Some(K::Ident | K::Raw))
                     && p + 1 < field_end
                     && view.punct(p + 1, b':')
                     && !view.colons(p + 1)
@@ -201,7 +214,7 @@ pub(crate) fn for_each_struct_field_type(
 }
 
 /// Invokes `f(ty_from, ty_to)` for each typed parameter in a `fn` parameter list `( ... )`.
-fn for_each_fn_param_type(view: &View<'_, '_>, open: usize, close: usize, mut f: impl FnMut(usize, usize)) {
+pub(super) fn for_each_fn_param_type(view: &View<'_, '_>, open: usize, close: usize, mut f: impl FnMut(usize, usize)) {
     let mut k = open + 1;
     // Bounded: each turn advances `k` strictly past one parameter.
     while k < close {
@@ -235,7 +248,7 @@ pub(crate) fn extract_container_first_type_arg(
         if after_path >= to || !view.punct(after_path, b'<') {
             return None;
         }
-        let close_angle = find_matching_angle(view, after_path, to)?;
+        let close_angle = matching_angle_close(view, after_path).filter(|&close| close < to)?;
         let inner_arg = first_non_lifetime_generic_arg(view, after_path + 1, close_angle)?;
         if containers.contains(&last_ident) {
             // Skip inferred `_` placeholder key/element types.
@@ -344,37 +357,6 @@ fn skip_visibility(view: &View<'_, '_>, mut k: usize, to: usize) -> usize {
     k
 }
 
-/// Skips a balanced `<...>` group starting at `open` within `open..limit`, returning `close + 1`.
-fn skip_angle_group(view: &View<'_, '_>, open: usize, limit: usize) -> Option<usize> {
-    find_matching_angle(view, open, limit).map(|close| close + 1)
-}
-
-/// Finds the matching `>` for `<` at `open` within `open..limit`, ignoring `->` and `=>` arrows
-/// and jumping over balanced `()`, `[]`, `{}`.
-fn find_matching_angle(view: &View<'_, '_>, open: usize, limit: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut k = open;
-    // Bounded: each turn moves `k` strictly forward.
-    while k < limit {
-        if view.punct(k, b'<') {
-            depth += 1;
-        } else if view.punct(k, b'>') && !is_arrow_gt(view, k) {
-            depth = depth.checked_sub(1)?;
-            if depth == 0 {
-                return Some(k);
-            }
-        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
-            let close = view.closing(k)?;
-            if close >= limit {
-                return None;
-            }
-            k = close;
-        }
-        k += 1;
-    }
-    None
-}
-
 /// Finds the first `,` in `from..to` outside balanced `()`, `[]`, `{}`, and `<>`.
 fn find_top_level_comma(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut angle = 0usize;
@@ -429,10 +411,10 @@ fn find_top_level_single_colon(view: &View<'_, '_>, from: usize, to: usize) -> O
     None
 }
 
-/// Returns `true` if the `>` at `k` is the second half of `->` or `=>`.
+/// Returns `true` if the `>` at `k` is the second half of `->`, `=>` or `|>`.
 #[inline]
 fn is_arrow_gt(view: &View<'_, '_>, k: usize) -> bool {
-    k > 0 && (view.pair(k - 1, b'-', b'>') || view.pair(k - 1, b'=', b'>'))
+    view.after_pipe(k + 1) || (k > 0 && (view.pair(k - 1, b'-', b'>') || view.pair(k - 1, b'=', b'>')))
 }
 
 /// One normalized token slice (`from..to`) plus its FNV-1a hash for fast grouping.
@@ -461,7 +443,7 @@ impl TypeGroupCollector {
             return;
         }
         let hash = hash_normalized_type(view, from, to);
-        self.entries[self.len] = TypeSlice { from: from as u32, to: to as u32, hash };
+        self.entries[self.len] = TypeSlice { from: crate::low_u32(from), to: crate::low_u32(to), hash };
         self.len += 1;
     }
 
@@ -487,8 +469,8 @@ impl TypeGroupCollector {
                 if a.hash == b.hash
                     && normalized_types_eq(
                         view,
-                        (a.from as usize, a.to as usize),
-                        (b.from as usize, b.to as usize),
+                        (crate::index(a.from), crate::index(a.to)),
+                        (crate::index(b.from), crate::index(b.to)),
                     )
                 {
                     visited |= 1u64 << j;
@@ -587,7 +569,7 @@ fn normalized_types_eq(view: &View<'_, '_>, a: (usize, usize), b: (usize, usize)
         match (ia.next_tok(), ib.next_tok()) {
             (Some(ta), Some(tb)) if ta == tb => {}
             (None, None) => return true,
-            _ => return false,
+            (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => return false,
         }
     }
 }
@@ -600,6 +582,17 @@ mod tests {
     const R: Rule = Rule::ParallelSameKeyMaps;
 
     #[test]
+    fn reflected_struct_skips_callable_bounds_and_nested_attributes() {
+        let src = "#[blaze::reflect] struct S<F> where F: Fn(u8) -> u8 {
+            #[hint(a(b(c)))] a: Map<K, F>, b: Set<K>, c: Map<K, u8> }";
+        assert_eq!(found(R, src, FILE), [("struct-fields", "struct S")]);
+        none(R, &[
+            "#[blaze::reflect] struct S<F> where F: Fn(Set<K>, Set<K>, Set<K>) { f: F }",
+            "struct Broken struct Good { x: Map<K, A>, y: Set<K> }",
+        ]);
+    }
+
+    #[test]
     fn registration_and_metadata() {
         assert_eq!(R.name(), "parallel-same-key-maps");
         assert_eq!(Rule::from_lint("parallel_same_key_maps"), Some(R));
@@ -608,6 +601,8 @@ mod tests {
 
     #[test]
     fn flags_own_process_six_by_hash_pattern_and_struct_maps() {
+        let cap = "struct Index { ids: bstd::cap::Map<K, u32>, flags: blaze_hash::cap::Set<K>, names: OrderMap<K, Name> }";
+        assert_eq!(found(R, cap, FILE), [("struct-fields", "struct Index")]);
         // Exact `own_process.rs` 6x ByHash<[u8; 32], ...> struct pattern (including RefCell wrappers).
         let own_process_struct = r#"
 pub struct OwnTierState<'a, 'l> {

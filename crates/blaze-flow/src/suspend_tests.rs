@@ -10,13 +10,14 @@
 use std::format;
 use std::string::String;
 
+use crate::must_ok;
 use crate::flow::{Block, BorrowKind, Flow, FlowBuilder, Local, Operand, Place, Span, Stmt, StmtKind};
 use crate::suspend::{SavedPlant, saved, saved_planted};
 
 const S: Span = Span { lo: 0, hi: 0 };
 
 fn finish(b: FlowBuilder<blaze_own::Alloc<'static>>) -> Flow<blaze_own::Alloc<'static>> {
-    let flow = b.finish().expect("a well-formed suspend fixture");
+    let flow = must_ok(b.finish(), "a well-formed suspend fixture");
     crate::loans::assert_tiers_equal_for_fixture(&flow);
     flow
 }
@@ -24,7 +25,7 @@ fn finish(b: FlowBuilder<blaze_own::Alloc<'static>>) -> Flow<blaze_own::Alloc<'s
 /// The first `Suspend` statement of the flow.
 fn first_suspend(flow: &Flow<blaze_own::Alloc<'static>>) -> Stmt {
     match flow.stmts.iter().position(|r| matches!(r.kind, StmtKind::Suspend { .. })) {
-        Some(s) => Stmt(s as u32),
+        Some(s) => Stmt(crate::low32(s)),
         None => panic!("the flow has no suspend"),
     }
 }
@@ -62,6 +63,29 @@ fn a_local_used_after_the_suspension_is_saved() {
     assert!(got.is_saved(Local(1)), "local _1 must be saved: it is read after suspend {s}");
     assert!(!got.is_saved(Local(2)), "local _2 must not be saved: nothing reads it");
     assert!(!got.is_saved(Local(0)), "local _0, the return place, is never saved");
+}
+
+#[test]
+fn activation_after_resume_keeps_the_reservation_until_storage_dead() {
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
+    let o = b.origin(false);
+    b.mentions(2, o);
+    let (entry, resume, cancel) = (b.block(), b.block(), b.block());
+    b.start(entry);
+    b.assign(Place(1), Operand::Const, S);
+    let loan = b.borrow(Place(2), BorrowKind::TwoPhase, Place(1), o, S);
+    b.suspend(resume, cancel);
+    b.start(resume);
+    b.stmt(StmtKind::Activate(loan), S);
+    b.stmt(StmtKind::StorageDead(Local(2)), S);
+    b.ret(S);
+    b.start(cancel);
+    b.stmt(StmtKind::StorageDead(Local(2)), S);
+    b.ret(S);
+    let flow = finish(b);
+    let got = must_ok(saved(&flow, crate::test_alloc()), "saved reservation");
+    assert!(got.is_saved(Local(1)));
+    assert!(got.is_saved(Local(2)));
 }
 
 /// `_1 = const; _2 = &_1; StorageDead(_1); suspend; return`.
@@ -220,6 +244,54 @@ fn a_local_used_only_on_the_cancel_path_is_saved() {
 }
 
 #[test]
+fn unreachable_storage_and_borrows_do_not_change_a_reachable_suspend() {
+    let mut b = FlowBuilder::new_in(4, 0, crate::test_alloc());
+    let o = b.origin(false);
+    b.mentions(3, o);
+    let (entry, dead, park, resume, cancel) = (b.block(), b.block(), b.block(), b.block(), b.block());
+    b.start(entry);
+    b.assign(Place(1), Operand::Const, S);
+    b.assign(Place(2), Operand::Const, S);
+    b.goto(park, S);
+    b.start(dead);
+    b.stmt(StmtKind::StorageLive(Local(1)), S);
+    b.stmt(StmtKind::StorageDead(Local(1)), S);
+    b.assign(Place(2), Operand::Const, S);
+    b.borrow(Place(3), BorrowKind::Shared, Place(2), o, S);
+    b.goto(park, S);
+    b.start(park);
+    b.suspend(resume, cancel);
+    b.start(resume);
+    b.assign(Place(0), Operand::Copy(Place(1)), S);
+    b.ret(S);
+    b.start(cancel);
+    b.ret(S);
+    let flow = finish(b);
+    let got = must_ok(saved(&flow, crate::test_alloc()), "reachable suspend");
+    assert!(got.is_saved(Local(1)), "the reachable lifetime starts at entry");
+    assert!(!got.is_saved(Local(2)), "only a dead predecessor borrows _2");
+}
+
+#[test]
+fn disconnected_suspend_counts_but_saves_no_locals() {
+    let mut b = FlowBuilder::new_in(2, 0, crate::test_alloc());
+    let (entry, dead, resume) = (b.block(), b.block(), b.block());
+    b.start(entry);
+    b.ret(S);
+    b.start(dead);
+    b.stmt(StmtKind::StorageLive(Local(1)), S);
+    b.assign(Place(1), Operand::Const, S);
+    b.suspend(resume, dead);
+    b.start(resume);
+    b.assign(Place(0), Operand::Copy(Place(1)), S);
+    b.ret(S);
+    let flow = finish(b);
+    let got = must_ok(saved(&flow, crate::test_alloc()), "disconnected suspend");
+    assert_eq!(got.suspends, 1);
+    assert!(!got.is_saved(Local(1)));
+}
+
+#[test]
 fn saved_plan_disjoint_suspends_have_no_storage_conflict() {
     // `_3` lives across both suspends; `_1` lives only across suspend 0; `_2` lives only across
     // suspend 1 after `StorageDead(_1)`. `_1` and `_2` must NOT conflict, while `_3` conflicts
@@ -257,8 +329,15 @@ fn saved_plan_disjoint_suspends_have_no_storage_conflict() {
     b.stmt(StmtKind::StorageDead(Local(3)), S);
     b.ret(S);
 
+    // Only an unreachable block has both locals live together.
+    let dead = b.block();
+    b.start(dead);
+    b.stmt(StmtKind::StorageLive(Local(1)), S);
+    b.stmt(StmtKind::StorageLive(Local(2)), S);
+    b.ret(S);
+
     let flow = finish(b);
-    let plan = crate::suspend::saved_plan(&flow, crate::test_alloc()).expect("saved_plan");
+    let plan = must_ok(crate::suspend::saved_plan(&flow, crate::test_alloc()), "saved_plan");
     assert_eq!(plan.locals.as_slice(), &[Local(1), Local(2), Local(3)]);
     let conflicts = |i: usize, j: usize| plan.conflicts[i] & (1u64 << j) != 0;
     assert!(!conflicts(0, 1) && !conflicts(1, 0), "_1 and _2 are storage-disjoint and must not conflict");

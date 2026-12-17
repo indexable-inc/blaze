@@ -31,11 +31,14 @@ unsafe impl Sync for Executable {}
 
 impl Drop for Executable {
     fn drop(&mut self) {
+        // Drop cannot return an OS release error. Retrying risks unmapping a reused address.
         // SAFETY: `at..at + len` is this `Executable`'s own private mapping; every slice borrowed
         // `self` or ended when `written`'s closure returned.
         #[cfg(unix)]
         let _ = unsafe { munmap(self.at, self.len) };
         #[cfg(windows)]
+        // SAFETY: Release takes the original reservation base. Drop owns it
+        // exclusively and callers of as_fn must have finished executing it.
         let _ = unsafe {
             blaze_sys::windows::memory::virtual_free(
                 self.at.cast(),
@@ -60,8 +63,18 @@ impl Executable {
         write: impl FnOnce(&mut [u8], &mut [u8]),
     ) -> Result<Executable, SysError> {
         let pg = page()?;
-        let code_pages = code_len.max(1).next_multiple_of(pg);
-        let len = code_pages + data_len.next_multiple_of(pg);
+        // The entire reservation must fit the pointer offsets and slices below.
+        let invalid = SysError {
+            call: "executable layout",
+            errno: i32::from(blaze_sys::Errno::Inval.raw()),
+            at: code_len,
+            len: data_len,
+        };
+        let code_pages = code_len.max(1).checked_next_multiple_of(pg).ok_or(invalid)?;
+        let len = data_len.checked_next_multiple_of(pg)
+            .and_then(|data_pages| code_pages.checked_add(data_pages))
+            .filter(|&total| total <= isize::MAX.cast_unsigned())
+            .ok_or(invalid)?;
         #[cfg(unix)]
         let at = {
             // SAFETY: anonymous private mapping with no fixed address hint; replaces no existing map.
@@ -113,6 +126,8 @@ impl Executable {
             len: code_pages,
         })?;
         #[cfg(windows)]
+        // SAFETY: the committed reservation starts at exec.at and covers the
+        // page-rounded code prefix. The write closure's borrows have ended.
         unsafe {
             blaze_sys::windows::memory::virtual_protect(
                 exec.at.cast(),
@@ -134,12 +149,13 @@ impl Executable {
 
     /// Virtual address of the first byte of executable code.
     pub fn code_address(&self) -> u64 {
-        self.at.addr().get() as u64
+        // Relocations and callers reconstruct executable pointers from this integer.
+        crate::wide(self.at.as_ptr().expose_provenance())
     }
 
     /// Virtual address of the first byte of adjacent writable data.
     pub fn data_address(&self) -> u64 {
-        self.at.addr().get() as u64 + self.code_pages as u64
+        self.code_address() + crate::wide(self.code_pages)
     }
 
     /// Reinterprets the sealed executable entry point at `code_address()` as a typed function
@@ -150,6 +166,10 @@ impl Executable {
     ///   alignment.
     /// - The sealed code inside this `Executable` must match `F`'s ABI and remain live while
     ///   called.
+    /// - Every call must respect Rust's aliasing rules for the adjacent data,
+    ///   including any outstanding borrow from `data()`. A safe function pointer
+    ///   must be valid for every input permitted by its signature.
+    // SAFETY: only the caller can establish the entry's signature and lifetime.
     #[inline]
     pub unsafe fn as_fn<F: Copy>(&self) -> F {
         const {
@@ -189,7 +209,7 @@ pub enum InProcessExecOutcome {
     WorkLimitExceeded,
 }
 
-const HOSTCALL_TABLE_LEN: u16 = 64;
+const HOSTCALL_TABLE_LEN: usize = 64;
 
 /// Run a verified stackless, hostcall-free unit entry on AArch64. General SFI entries require
 /// additional confinement for stack-relative memory, hostcalls and synchronous CPU exceptions.
@@ -199,8 +219,10 @@ pub fn execute_verified_sfi_unit(
 ) -> InProcessExecOutcome {
     for &word in verified.words() {
         if word & AARCH64_HOSTCALL_LDR_MASK == AARCH64_HOSTCALL_LDR_BITS {
-            let index = u16::try_from((word >> 10) & 0x0fff).expect("12-bit hostcall index");
-            if index >= HOSTCALL_TABLE_LEN {
+            let Ok(index) = u16::try_from((word >> 10) & 0x0fff) else {
+                return InProcessExecOutcome::UnsupportedHostEntry;
+            };
+            if usize::from(index) >= HOSTCALL_TABLE_LEN {
                 return InProcessExecOutcome::HostcallOutOfBounds { index };
             }
         }
@@ -226,9 +248,9 @@ mod host_unit {
     };
 
     const SLICE_LEN: usize = 1 << 16;
-    const TABLE_LEN: usize = HOSTCALL_TABLE_LEN as usize;
     const MAX_UNIT_INSTRUCTIONS: u64 = 1 << 20;
-    const FUEL_SUBS: u32 = AARCH64_SUBS_IMM_BITS | ((FUEL_REG as u32) << 5) | FUEL_REG as u32;
+    const FUEL: u32 = u32::from_le_bytes([FUEL_REG, 0, 0, 0]);
+    const FUEL_SUBS: u32 = AARCH64_SUBS_IMM_BITS | (FUEL << 5) | FUEL;
     const FUEL_SUBS_MASK: u32 = !(0xfff << 10);
     const LE_TO_EXIT: u32 = AARCH64_BCOND_BITS | (2 << 5) | 13;
     const BACK_TWO_WORDS: u32 = 0x17ff_fffe;
@@ -261,15 +283,17 @@ mod host_unit {
         let Some(unit) = HostStackUnit::admit(verified) else {
             return InProcessExecOutcome::UnsupportedHostEntry;
         };
-        if fuel < 0 {
+        let Ok(budget) = u64::try_from(fuel) else {
             return InProcessExecOutcome::FuelExhausted;
-        }
+        };
         let instructions = match &unit {
             HostStackUnit::StraightLine(body) => u64::try_from(body.len()).unwrap_or(u64::MAX),
             HostStackUnit::FuelLoop(subs) => {
                 let charge = u64::from((subs >> 10) & 0x0fff);
-                // Verification of this exact decrement/guard pair proves a nonzero charge.
-                u64::try_from(fuel).expect("nonnegative fuel").div_ceil(charge).max(1).saturating_mul(3)
+                if charge == 0 {
+                    return InProcessExecOutcome::UnsupportedHostEntry;
+                }
+                budget.div_ceil(charge).max(1).saturating_mul(3)
             }
         };
         if instructions > MAX_UNIT_INSTRUCTIONS {
@@ -296,13 +320,15 @@ mod host_unit {
             }
         });
         let entry = match mapping {
-            Ok(ref code) => code.code_address(),
+            Ok(ref code) => code.at.as_ptr(),
             Err(error) => return InProcessExecOutcome::MapFailed(error),
         };
 
-        // Overflow is impossible: both constants are 64 KiB.
-        let layout = core::alloc::Layout::from_size_align(SLICE_LEN, SLICE_LEN)
-            .expect("64 KiB tenant layout");
+        let Ok(layout) = core::alloc::Layout::from_size_align(SLICE_LEN, SLICE_LEN) else {
+            return InProcessExecOutcome::MapFailed(SysError {
+                call: "SFI tenant layout", errno: blaze_sys::Errno::Inval.raw().into(), at: 0, len: SLICE_LEN,
+            });
+        };
         // SAFETY: layout has nonzero size and valid alignment. The allocation remains live
         // through the entry call and is reclaimed below with the same layout.
         let Some(slice) = core::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }) else {
@@ -313,7 +339,7 @@ mod host_unit {
         extern "C-unwind" fn refused_hostcall() {
             crate::observe::abort_process()
         }
-        let hostcalls = [refused_hostcall as extern "C-unwind" fn(); TABLE_LEN];
+        let hostcalls: [extern "C-unwind" fn(); HOSTCALL_TABLE_LEN] = [refused_hostcall; HOSTCALL_TABLE_LEN];
 
         // SAFETY: HostStackUnit admits only NOP/RET or the exact verified fuel loop.
         // The loop only writes x27 and NZCV and reaches RET after a bounded number
@@ -401,6 +427,18 @@ mod host_unit {
 #[cfg(test)]
 mod tests {
     use super::Executable;
+
+    #[test]
+    fn executable_rejects_unrepresentable_layouts_before_writing() {
+        let half = 1usize << (usize::BITS - 1);
+        for (code, data) in [(usize::MAX, 1), (1, usize::MAX), (half, half), (1, half)] {
+            let Err(error) = Executable::written(code, data, |_, _| panic!("invalid layout reached writer")) else {
+                panic!("accepted invalid executable layout");
+            };
+            assert_eq!(error.call, "executable layout");
+            assert_eq!((error.at, error.len), (code, data));
+        }
+    }
 
     #[test]
     fn executable_wx_runs_sealed_code_and_keeps_adjacent_data() {

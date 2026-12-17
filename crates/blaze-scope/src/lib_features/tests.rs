@@ -9,7 +9,7 @@ use std::vec::Vec as StdVec;
 use crate::resolve::SourceTexts;
 use crate::task::Cfg;
 
-use super::{LibFeatures, LibFeaturesOpts, Listed, ScanError};
+use super::{LibFeatures, LibFeaturesOpts, Listed, Scalar, ScanError, Vector};
 
 /// A crate's files by absolute path.
 struct Files(&'static [(&'static str, &'static str)]);
@@ -22,7 +22,7 @@ impl SourceTexts<'static> for Files {
 
 const LIB: &str = r##"//! A std in small.
 #![stable(feature = "rust1", since = "1.0.0")]
-#![allow(dead_code)]
+#![warn(dead_code)]
 
 pub mod os;
 
@@ -165,7 +165,11 @@ struct Disk;
 
 impl SourceTexts<'static> for Disk {
     fn read(&self, _krate: usize, path: &str) -> Option<&'static str> {
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("read {path}: {error}"),
+        };
         Some(StdString::leak(text))
     }
 }
@@ -207,4 +211,23 @@ fn lib_features_of_the_pinned_library() {
         }
         println!("lib_features: {name}: {} declared, {} mentioned only, {} files", listed.declared.len(), listed.mentioned.len(), listed.files);
     }
+}
+
+/// The tree's own `library/` (core, alloc, std and the crates of `staged_api` std reaches)
+/// under the host's cfg lists the same by both searches. Prints the files.
+#[test]
+fn vector_scans_the_library_as_scalar() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let library = StdString::leak(std::format!("{}/../../library", env!("CARGO_MANIFEST_DIR")));
+    let atoms: &[(&str, Option<&str>)] = &[("target_arch", Some("aarch64")), ("target_os", Some("macos")), ("target_family", Some("unix")), ("unix", None), ("target_pointer_width", Some("64")), ("target_endian", Some("little")), ("panic", Some("unwind"))];
+    let cfg = Cfg::from_atoms(atoms, alloc);
+    let mut by_scalar = LibFeatures::new(LibFeaturesOpts { alloc });
+    let mut by_vector = LibFeatures::new(LibFeaturesOpts { alloc });
+    for krate in ["core", "alloc", "std", "std_detect", "unwind", "panic_unwind", "panic_abort"] {
+        let root = StdString::leak(std::format!("{library}/{krate}/src/lib.rs"));
+        let scalar = by_scalar.scan_by::<Scalar, _>(&Disk, 0, root, &cfg);
+        let vector = by_vector.scan_by::<Vector, _>(&Disk, 0, root, &cfg);
+        assert_eq!(vector.map(|()| by_vector.listed(alloc)), scalar.map(|()| by_scalar.listed(alloc)), "{krate}");
+    }
+    println!("lib_features: library/ lists the same by both searches, {} files", by_vector.listed(alloc).files);
 }

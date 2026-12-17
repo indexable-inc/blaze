@@ -6,8 +6,8 @@
 //! Pure: [`detect`] takes the variables as a function and whether the stream is a terminal,
 //! so a test gives each terminal's environment; the caller reads the file and the process's
 //! environment. Nothing is emitted that is not a terminal, under CI or with `TERM=dumb`; inside
-//! tmux or screen, a progress bar or notification goes through tmux's passthrough only when
-//! `[terminal] tmux_passthrough = true` says tmux allows it, else not at all.
+//! tmux, progress and notifications require `[terminal] tmux_passthrough = true`.
+//! GNU screen does not understand tmux's passthrough envelope.
 //!
 //! ```toml
 //! [terminal]
@@ -95,7 +95,7 @@ impl Config {
                     ConfigError::Takes {
                         key: Buffer::from_str_in(key, alloc),
                         wants,
-                        found: Buffer::from_str_in(&text[value.span()], alloc),
+                        found: Buffer::from_str_in(text.get(value.span()).unwrap_or("<invalid TOML span>"), alloc),
                         line,
                         col,
                     }
@@ -107,14 +107,14 @@ impl Config {
                             Some("auto") => Color::Auto,
                             Some("always") => Color::Always,
                             Some("never") => Color::Never,
-                            _ => return Err(bad("\"auto\", \"always\" or \"never\"")),
+                            Some(_) | None => return Err(bad("\"auto\", \"always\" or \"never\"")),
                         }
                     }
                     "hyperlinks" | "progress" => {
                         let it = match word() {
                             Some("auto") => Auto::Auto,
                             Some("off") => Auto::Off,
-                            _ => return Err(bad("\"auto\" or \"off\"")),
+                            Some(_) | None => return Err(bad("\"auto\" or \"off\"")),
                         };
                         match key {
                             "hyperlinks" => config.hyperlinks = it,
@@ -126,7 +126,7 @@ impl Config {
                             Some("failure") => Notify::Failure,
                             Some("always") => Notify::Always,
                             Some("off") => Notify::Off,
-                            _ => return Err(bad("\"failure\", \"always\" or \"off\"")),
+                            Some(_) | None => return Err(bad("\"failure\", \"always\" or \"off\"")),
                         }
                     }
                     "notify_after_secs" => {
@@ -140,7 +140,7 @@ impl Config {
                             Some("dark") => Some(Ground::Dark),
                             Some("light") => Some(Ground::Light),
                             Some("auto") => None,
-                            _ => return Err(bad("\"auto\", \"dark\" or \"light\"")),
+                            Some(_) | None => return Err(bad("\"auto\", \"dark\" or \"light\"")),
                         }
                     }
                     "tmux_passthrough" => {
@@ -186,12 +186,14 @@ impl core::fmt::Display for ConfigError<'_> {
             }
             ConfigError::Takes { key, wants, found, line, col } => write!(
                 f,
-                "config.toml's `terminal.{key}` (line {line}, column {col}) takes {wants}, not `{found}`"
+                "config.toml's `terminal.{}` (line {line}, column {col}) takes {wants}, not `{}`",
+                crate::render::safe(key.as_str()), crate::render::safe(found.as_str())
             ),
             ConfigError::Unknown { key, line, col } => write!(
                 f,
-                "config.toml's `terminal` has no `{key}` (line {line}, column {col}): it takes color, background, \
-                 hyperlinks, progress, notify, notify_after_secs and tmux_passthrough"
+                "config.toml's `terminal` has no `{}` (line {line}, column {col}): it takes color, background, \
+                 hyperlinks, progress, notify, notify_after_secs and tmux_passthrough",
+                crate::render::safe(key.as_str())
             ),
         }
     }
@@ -261,6 +263,11 @@ impl Default for Terminal {
     }
 }
 
+/// Match the live screen's CI gates even when a worker has a pseudo-terminal.
+pub fn in_ci(ci: Option<&str>, tf_build: Option<&str>) -> bool {
+    [ci, tf_build].into_iter().flatten().any(|s| !matches!(s, "" | "0" | "false"))
+}
+
 /// What the terminal of a stream does, from `config`, the variables `var` gives, whether the
 /// stream is a terminal, and its width.
 pub fn detect(
@@ -273,13 +280,13 @@ pub fn detect(
     let term = var("TERM").unwrap_or_default();
     let program = var("TERM_PROGRAM").unwrap_or_default();
     let dumb = term == "dumb";
-    let ci = set("CI");
+    let ci = in_ci(var("CI").as_deref(), var("TF_BUILD").as_deref());
     let color = match config.color {
         Color::Always => true,
         Color::Never => false,
         Color::Auto if set("NO_COLOR") => false,
-        Color::Auto if var("CLICOLOR_FORCE").is_some_and(|it| it != "0") => true,
-        Color::Auto => terminal && !dumb,
+        Color::Auto if var("CLICOLOR_FORCE").is_some_and(|it| !it.is_empty() && it != "0") => true,
+        Color::Auto => terminal && !dumb && !ci,
     };
     // 24-bit where the terminal says so, 256 where its name does, else the basic colours.
     let colorterm = var("COLORTERM").unwrap_or_default();
@@ -290,12 +297,10 @@ pub fn detect(
         () if term.contains("256color") => Depth::Ansi256,
         () => Depth::Ansi16,
     };
-    // `COLORFGBG` is `foreground;background` in the basic colours (rxvt, Konsole, iTerm2):
-    // white or bright white behind is a light terminal.
     let ground = config.background.unwrap_or_else(|| {
-        match var("COLORFGBG").as_deref().and_then(|it| it.rsplit(';').next()) {
-            Some("7" | "15") => Ground::Light,
-            _ => Ground::Dark,
+        match crate::frame::background(var("COLORFGBG").as_deref()) {
+            crate::frame::Background::Light => Ground::Light,
+            crate::frame::Background::Dark | crate::frame::Background::Unknown => Ground::Dark,
         }
     });
     let none = Terminal {
@@ -311,7 +316,11 @@ pub fn detect(
     if !terminal || ci || dumb {
         return none;
     }
-    let muxed = set("TMUX") || term.starts_with("screen") || term.starts_with("tmux");
+    // tmux can advertise screen-256color. Only TMUX distinguishes that case.
+    let tmux = set("TMUX") || term.starts_with("tmux");
+    if set("STY") || (!tmux && term.starts_with("screen")) {
+        return none;
+    }
     let kind = Kind::of(
         &program,
         &term,
@@ -331,16 +340,16 @@ pub fn detect(
         Kind::VsCode | Kind::WindowsTerminal | Kind::ConEmu | Kind::Other => None,
     };
     let links = !matches!(kind, Kind::ConEmu | Kind::Other) && config.hyperlinks == Auto::Auto;
-    let through = !muxed || config.tmux_passthrough;
+    let through = !tmux || config.tmux_passthrough;
     Terminal {
         colors,
         ground,
-        caps: Caps { color, links: links && !muxed, width },
+        caps: Caps { color, links: links && !tmux, width },
         progress: shows_progress && config.progress == Auto::Auto && through,
         notifier: notifier.filter(|_| through && config.notify != Notify::Off),
         notify: config.notify,
         notify_after_secs: config.notify_after_secs,
-        tmux: muxed && config.tmux_passthrough,
+        tmux: tmux && config.tmux_passthrough,
     }
 }
 
@@ -381,7 +390,7 @@ fn at_least(version: &str, major: u32, minor: u32) -> bool {
     match (parts.next().flatten(), parts.next().flatten()) {
         (Some(a), Some(b)) => (a, b) >= (major, minor),
         (Some(a), None) => a > major,
-        _ => false,
+        (None, Some(_) | None) => false,
     }
 }
 
@@ -399,25 +408,49 @@ pub enum Progress {
     Paused(u8),
 }
 
+/// Encode OSC 9;4 without allocation, doubling the inner ESC for tmux passthrough.
+/// Clear and indeterminate states have no percentage field.
+pub fn write_osc_progress(
+    out: &mut dyn core::fmt::Write,
+    progress: Progress,
+    enabled: bool,
+    tmux: bool,
+) -> core::fmt::Result {
+    if !enabled {
+        return Ok(());
+    }
+    out.write_str(progress_sequence(progress, tmux).as_str())
+}
+
+// At most 12 bytes for OSC 9;4 and 10 more for the tmux envelope.
+fn progress_sequence(progress: Progress, tmux: bool) -> blaze_own::FixedString<22> {
+    use blaze_text::Writes;
+    let mut out = blaze_own::FixedString::<22>::new();
+    if tmux {
+        out.str("\x1bPtmux;\x1b");
+    }
+    out.str("\x1b]9;4;");
+    match progress {
+        Progress::Clear => out.str("0"),
+        Progress::Normal(pct) => out.str("1;").int(pct.min(100)),
+        Progress::Error(pct) => out.str("2;").int(pct.min(100)),
+        Progress::Indeterminate => out.str("3"),
+        Progress::Paused(pct) => out.str("4;").int(pct.min(100)),
+    };
+    out.str("\x07");
+    if tmux {
+        out.str("\x1b\\");
+    }
+    out
+}
+
 impl Terminal {
     /// The sequence that shows `progress`, at the end of `out`; nothing where the terminal shows
     /// no bar. The caller limits how often (a few a second at most).
     pub fn progress_into(&self, out: &mut String, progress: Progress) {
-        if !self.progress {
-            return;
+        if self.progress {
+            out.push_str(progress_sequence(progress, self.tmux).as_str());
         }
-        use core::fmt::Write as _;
-        let (state, percent) = match progress {
-            Progress::Clear => (0, 0),
-            Progress::Normal(it) => (1, it.min(100)),
-            Progress::Error(it) => (2, it.min(100)),
-            Progress::Indeterminate => (3, 0),
-            Progress::Paused(it) => (4, it.min(100)),
-        };
-        self.wrapped(out, |out| {
-            // Writing to a String cannot fail.
-            let _ = write!(out, "\x1b]9;4;{state};{percent}\x07");
-        });
     }
 
     /// Whether a command that ended (`failed`, after `took_secs`) says so as a notification.
@@ -437,7 +470,7 @@ impl Terminal {
         self.wrapped(out, |out| match notifier {
             Notifier::Osc9 => {
                 out.push_str("\x1b]9;");
-                clean(out, title, false);
+                clean(out, title, true);
                 out.push_str(": ");
                 clean(out, body, false);
                 out.push('\x07');
@@ -480,5 +513,5 @@ impl Terminal {
 
 /// `text` with control characters, and `;` when `field`, as spaces.
 fn clean(out: &mut String, text: &str, field: bool) {
-    out.extend(text.chars().map(|c| if c.is_control() || (field && c == ';') { ' ' } else { c }));
+    out.extend(text.chars().map(|c| if crate::frame::text::needs_escape(c) || (field && c == ';') { ' ' } else { c }));
 }

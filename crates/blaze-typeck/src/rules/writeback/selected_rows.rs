@@ -4,19 +4,22 @@
 //! the bound when the arguments are ground (crate::selected's module doc); then each selected
 //! impl's own where-clauses at its arguments, as further bound rows at the same call.
 
-use blaze_hash::{HashMap, HashSet};
+use blaze_hash::{HashMap, HashSet, IndexSet};
 use blaze_own::{Alloc, Vec};
 
-use super::Export;
+use super::super::MAX_INITIAL_CAPACITY;
+use super::{Export, writeback_row};
+use blaze_own::blaze_int::idx;
 use crate::body::Expr;
 use crate::columns::{AdjustKind, Adjusts, Closures};
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Malformed, ParamSite, Stop};
+use crate::error::{CheckError, Limit, Malformed, ParamSite, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, List, Name};
 use crate::instance::{OwnClosures, ResolveError};
-use crate::machine::{Machine, children};
+use crate::machine::Machine;
+use crate::rules::async_fn::bounded_portable_children;
 use crate::portable::{PNode, PTy, PTys, PortableTys};
-use crate::selected::{MOST_NODES, MOST_PROJECTED, MOST_ROW_NESTING, Projected, Selected, holds_alias, may_relate};
+use crate::selected::{MOST_NODES, MOST_PROJECTED, MOST_ROW_NESTING, Projected, Selected, TypeStack, holds_alias, may_relate};
 use crate::ty::TypeCtx;
 use crate::world::{Def, PClause, Predicates, World};
 
@@ -57,11 +60,11 @@ struct CallEnv<'a> {
     /// projection (it normalizes to what this does not compute), and every supertrait the
     /// caller's parameter-free clauses elaborate to (the Reference, "Supertraits"; their
     /// arguments are not substituted here).
-    traits: Vec<ItemKey, Alloc<'a>>,
+    traits: IndexSet<ItemKey, Alloc<'a>>,
     /// The traits of the caller's ground clauses (no type parameter, no projection): such a
     /// clause answers a ground row only where its erased types may equal the row's
     /// ([`may_equal`]).
-    exact: Vec<ItemKey, Alloc<'a>>,
+    exact: IndexSet<ItemKey, Alloc<'a>>,
     /// Complete projection equalities of this owner, shared only within a hole-free run.
     proj_eqs: Option<ProjEqs<'a>>,
 }
@@ -105,15 +108,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Err(CheckError::Limit(Limit::Solver));
         }
         let has_unsize = adjusts.column::<1>().iter().any(|&k| k == AdjustKind::Unsize);
-        let has_fn_path = self.defs.iter().any(|&(at, def)| {
-            let (At::Expr(e), Def::Fn(_)) = (at, def) else { return false };
-            matches!(self.body.exprs.get(e.ix()), Some(Expr::Path(_)))
-                && expr_ty
-                    .get(e.ix())
-                    .and_then(|&t| ex.out.view().node(t).ok())
-                    .is_some_and(|n| matches!(n, PNode::FnDef(_, args) if args.len > 0))
-        });
-        let mut out: Vec<Projected, Alloc<'a>> = Vec::with_capacity_in(self.projected.len(), alloc);
+        let mut has_fn_path = false;
+        for &(at, def) in self.defs.iter() {
+            let (At::Expr(e), Def::Fn(_)) = (at, def) else { continue };
+            if matches!(self.body.exprs.get(e.ix()), Some(Expr::Path(_))) {
+                let &t = expr_ty.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
+                if matches!(ex.out.view().node(t)?, PNode::FnDef(_, args) if args.len > 0) {
+                    has_fn_path = true;
+                    break;
+                }
+            }
+        }
+        let mut out: Vec<Projected, Alloc<'a>> = Vec::try_with_capacity_in(self.projected.len().min(MAX_INITIAL_CAPACITY), alloc).map_err(table_alloc)?;
         if self.projected.is_empty() && !has_unsize && !has_fn_path {
             return Ok(out);
         }
@@ -139,17 +145,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut rows = Rows { own, env, memo: HashMap::new_in(alloc) };
         // Each row once per call: the call's own, then an impl's where-clauses and nested aliases.
         let mut seen: HashMap<(ExprId, ItemKey, Option<Name>, List), (), Alloc<'a>> = HashMap::new_in(alloc);
-        let mut ps: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+        let mut ps = crate::scratch_vec::<PTy>(alloc);
         for i in 0..self.projected.len() {
-            let (e, trait_, name, args) = self.projected[i];
+            let (e, trait_, name, args) = writeback_row(&self.projected, i, "projected")?;
             if name.is_none() && inert.has(trait_) {
                 continue;
             }
             ps.clear();
             let n = self.diags.len();
-            for j in 0..self.ty.list_len(args) {
+            for j in 0..self.writeback_list_len(args)? {
                 let t = self.ty.list_get(args, j);
-                ps.push(self.export(ex, t, At::Expr(e))?);
+                with alloc = alloc { ps.try_push(self.export(ex, t, At::Expr(e))?) }.map_err(|r| table_alloc(r.why))?;
             }
             if self.diags.len() != n {
                 self.diags.truncate(n);
@@ -172,7 +178,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if self.reads.stopped() {
                 return Ok(out);
             }
-            out.push(Projected { expr: e, at: 0, trait_, name, args: list, global_env: rows.env.global, selected });
+            out.try_push(Projected { expr: e, at: 0, trait_, name, args: list, global_env: rows.env.global, selected }).map_err(|r| table_alloc(r.why))?;
         }
         if has_fn_path {
             self.fn_path_rows(ex, &mut rows, inert, expr_ty, &mut seen, &mut out)?;
@@ -191,9 +197,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // (pushed last) after the call's own.
         out.sort_by_key(|r| (r.expr, r.name.is_none()));
         let mut at = 0u32;
-        for i in 0..out.len() {
-            at = if i > 0 && out[i - 1].expr == out[i].expr { at + 1 } else { 0 };
-            out[i].at = at;
+        let mut previous = None;
+        for row in out.iter_mut() {
+            at = if previous == Some(row.expr) {
+                at.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?
+            } else {
+                0
+            };
+            row.at = at;
+            previous = Some(row.expr);
         }
         Ok(out)
     }
@@ -213,33 +225,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         out: &mut Vec<Projected, Alloc<'a>>,
     ) -> Result<(), CheckError> {
         let alloc = self.alloc;
-        let mut direct_callee: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.exprs.len(), alloc);
-        direct_callee.resize(self.body.exprs.len(), false);
+        let mut direct_callee = crate::scratch_vec::<bool>(alloc);
+        with alloc = alloc { direct_callee.try_resize(self.body.exprs.len(), false) }.map_err(table_alloc)?;
         for expr in self.body.exprs {
-            if let Expr::Call { callee, .. } = *expr
-                && let Some(slot) = direct_callee.get_mut(callee.ix())
-            {
-                *slot = true;
+            if let Expr::Call { callee, .. } = *expr {
+                *direct_callee.get_mut(callee.ix()).ok_or(CheckError::Malformed(Malformed::Expr(callee)))? = true;
             }
         }
-        let mut fargs: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-        let mut ps: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+        let mut fargs = crate::scratch_vec::<PTy>(alloc);
+        let mut ps = crate::scratch_vec::<PTy>(alloc);
         for di in 0..self.defs.len() {
-            let (At::Expr(e), Def::Fn(k)) = self.defs[di] else { continue };
-            if direct_callee.get(e.ix()).copied().unwrap_or(false) {
+            let (At::Expr(e), Def::Fn(k)) = writeback_row(&self.defs, di, "defs")? else { continue };
+            if *direct_callee.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))? {
                 continue;
             }
             if !matches!(self.body.exprs.get(e.ix()), Some(Expr::Path(_))) {
                 continue;
             }
-            let Some(&ty) = expr_ty.get(e.ix()) else { continue };
+            let &ty = expr_ty.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
             let PNode::FnDef(fk, fargs_list) = ex.out.view().node(ty)? else { continue };
             if fk != k || fargs_list.len == 0 {
                 continue;
             }
             fargs.clear();
-            fargs.extend_from_slice(ex.out.view().list(fargs_list)?);
-            let fargs_len = u32::try_from(fargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+            with alloc = alloc { fargs.try_extend_from_slice(ex.out.view().list(fargs_list)?) }.map_err(table_alloc)?;
+            let fargs_len = crate::table_index(fargs.len())?;
             let wc = match self.reads.predicates(k) {
                 Ok(wc) => wc,
                 // A `Need` is the run's hole, already recorded (world.rs `record_with`): the
@@ -252,7 +262,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let (trait_, cname, formal) = match clause {
                     PClause::Trait { trait_, args: formal } => (trait_, None, formal),
                     PClause::Projection { trait_, args: formal, name, .. } => (trait_, Some(name), formal),
-                    _ => continue,
+                    PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                    | PClause::ForFields { .. } | PClause::RowLacks { .. } => continue,
                 };
                 if cname.is_none() && inert.has(trait_) {
                     continue;
@@ -263,7 +274,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 ps.clear();
                 for &t in formal_list {
-                    ps.push(copy_into(wc.types, t, Params::Substitute(&fargs), &mut ex.out, alloc)?);
+                    with alloc = alloc { ps.try_push(copy_into(wc.types, t, Params::Substitute(&fargs), &mut ex.out, alloc)?) }.map_err(|r| table_alloc(r.why))?;
                 }
                 if cname.is_none() && !may_relate(ex.out.view(), &ps, alloc)? && !self.trait_has_lifetimes(trait_)? {
                     if self.reads.stopped() {
@@ -285,7 +296,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if self.reads.stopped() {
                     return Ok(());
                 }
-                out.push(Projected { expr: e, at: 0, trait_, name: cname, args: list, global_env: rows.env.global, selected });
+                out.try_push(Projected { expr: e, at: 0, trait_, name: cname, args: list, global_env: rows.env.global, selected }).map_err(|r| table_alloc(r.why))?;
             }
         }
         Ok(())
@@ -296,7 +307,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `Box<T> -> Box<dyn Trait<Args>>`): records `T: Trait<Args>` (and any object `ExProj`
     /// projections) at the coerced expression `e` so borrow lowering (`unsize_to_object`) can
     /// read the exact selected impl.
-    #[allow(clippy::too_many_arguments)]
     fn unsize_rows(
         &mut self,
         ex: &mut Export<'a>,
@@ -311,37 +321,40 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let exprs = adjusts.column::<0>();
         let kinds = adjusts.column::<1>();
         let targets = adjusts.column::<2>();
-        let mut pred_list: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-        let mut ps: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-        for r in 0..adjusts.len() {
-            if kinds[r] != AdjustKind::Unsize {
+        let mut pred_list = crate::scratch_vec::<PTy>(alloc);
+        let mut ps = crate::scratch_vec::<PTy>(alloc);
+        let mut previous = None;
+        for ((&e, &kind), &to_ty) in exprs.iter().zip(kinds).zip(targets) {
+            let prior = previous.replace((e, to_ty));
+            if kind != AdjustKind::Unsize {
                 continue;
             }
-            let e = exprs[r];
-            let to_ty = targets[r];
-            let from_ty = if r > 0 && exprs[r - 1] == e {
-                targets[r - 1]
-            } else {
-                let Some(&t) = expr_ty.get(e.ix()) else { continue };
-                t
+            let from_ty = match prior {
+                Some((prev, target)) if prev == e => target,
+                Some(_) | None => *expr_ty.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))?,
             };
             let Some((src, preds)) = portable_unsize_dyn_pair(ex.out.view(), from_ty, to_ty, alloc)? else {
                 continue;
             };
             pred_list.clear();
-            pred_list.extend_from_slice(ex.out.view().list(preds)?);
-            for &pred in &pred_list {
+            with alloc = alloc { pred_list.try_extend_from_slice(ex.out.view().list(preds)?) }.map_err(table_alloc)?;
+            for &pred in pred_list.iter() {
                 let (trait_, cname, ex_args) = match ex.out.view().node(pred)? {
                     PNode::ExTrait(trait_, args) => (trait_, None, args),
                     PNode::ExProj { trait_, name, args, .. } => (trait_, Some(name), args),
-                    _ => continue,
+                    PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+                    | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+                    | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                    | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                    | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+                    | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExAuto(..) | PNode::Foreign(..) => continue,
                 };
                 if cname.is_none() && inert.has(trait_) {
                     continue;
                 }
                 ps.clear();
-                ps.push(src);
-                ps.extend_from_slice(ex.out.view().list(ex_args)?);
+                with alloc = alloc { ps.try_push(src) }.map_err(|r| table_alloc(r.why))?;
+                with alloc = alloc { ps.try_extend_from_slice(ex.out.view().list(ex_args)?) }.map_err(table_alloc)?;
                 if cname.is_none() && !may_relate(ex.out.view(), &ps, alloc)? && !self.trait_has_lifetimes(trait_)? {
                     if self.reads.stopped() {
                         return Ok(());
@@ -362,7 +375,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if self.reads.stopped() {
                     return Ok(());
                 }
-                out.push(Projected { expr: e, at: 0, trait_, name: cname, args: list, global_env: rows.env.global, selected });
+                out.try_push(Projected { expr: e, at: 0, trait_, name: cname, args: list, global_env: rows.env.global, selected }).map_err(|r| table_alloc(r.why))?;
             }
         }
         Ok(())
@@ -386,15 +399,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<(), CheckError> {
         let alloc = self.alloc;
         // `(row, depth)`: a row selected `Impl` whose impl's clauses and nested assoc aliases are still to file.
-        let mut nest: Vec<(usize, u32), Alloc<'a>> = Vec::new_in(alloc);
+        let mut nest = crate::scratch_vec::<(usize, u32)>(alloc);
         let initial_len = out.len();
         for (i, r) in out.iter().enumerate() {
             if matches!(r.selected, Selected::Impl { .. }) {
-                nest.push((i, 0));
+                with alloc = alloc { nest.try_push((i, 0)) }.map_err(|r| table_alloc(r.why))?;
             }
         }
-        let mut iargs: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-        let mut ps: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+        let mut iargs = crate::scratch_vec::<PTy>(alloc);
+        let mut ps = crate::scratch_vec::<PTy>(alloc);
         // Normalize any concrete or caller-bound aliases inside initial call rows (e.g.
         // `<N as FullNodeTypes>::Types: NodeTypes` under `where N: FullNodeTypes<Types = TempoNode>`,
         // or `<Self::ReturnTuple<'_> as SolType>::abi_decode_sequence`) and file the normalized
@@ -407,11 +420,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             iargs.clear();
-            iargs.extend_from_slice(ex.out.view().list(rargs)?);
+            with alloc = alloc { iargs.try_extend_from_slice(ex.out.view().list(rargs)?) }.map_err(table_alloc)?;
             ps.clear();
             let mut changed = false;
             if has_alias {
-                for &t in &iargs {
+                for &t in iargs.iter() {
                     let norm = self.normalize_portable(ex, rows, inert, seen, out, &mut nest, e, 0, t, 0)?;
                     if self.reads.stopped() {
                         return Ok(());
@@ -419,10 +432,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if norm != t {
                         changed = true;
                     }
-                    ps.push(norm);
+                    with alloc = alloc { ps.try_push(norm) }.map_err(|r| table_alloc(r.why))?;
                 }
             } else {
-                ps.extend_from_slice(&iargs);
+                with alloc = alloc { ps.try_extend_from_slice(&iargs) }.map_err(table_alloc)?;
             }
             let mut final_sel = rsel;
             if changed {
@@ -435,9 +448,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if self.reads.stopped() {
                         return Ok(());
                     }
-                    out.push(Projected { expr: e, at: 0, trait_, name: cname, args: list, global_env: rows.env.global, selected });
+                    out.try_push(Projected { expr: e, at: 0, trait_, name: cname, args: list, global_env: rows.env.global, selected }).map_err(|r| table_alloc(r.why))?;
                     if matches!(selected, Selected::Impl { .. }) {
-                        nest.push((out.len() - 1, 0));
+                        with alloc = alloc { nest.try_push((out.len() - 1, 0)) }.map_err(|r| table_alloc(r.why))?;
                     }
                     final_sel = selected;
                 }
@@ -447,29 +460,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // environment / assoc-type bounds / supertraits and normalize its RHS so downstream
             // impl projection rows (e.g. `NodeTypes` for `NodeTypesWithDBAdapter` & `TempoNode`)
             // are filed at `e` for `blaze-borrow`.
-            if let Some(an) = cname
-                && !matches!(final_sel, Selected::Impl { .. })
-                && let Some(rhs) = self.normalize_from_env_or_assoc(ex, inert, trait_, an, &ps)?
-            {
-                if self.reads.stopped() {
-                    return Ok(());
-                }
-                let _ = self.normalize_portable(ex, rows, inert, seen, out, &mut nest, e, 0, rhs, 0)?;
-                if self.reads.stopped() {
-                    return Ok(());
+            if let Some(an) = cname.filter(|_| !matches!(final_sel, Selected::Impl { .. })) {
+                if let Some(rhs) = self.normalize_from_env_or_assoc(ex, inert, trait_, an, &ps)? {
+                    if self.reads.stopped() {
+                        return Ok(());
+                    }
+                    let _ = self.normalize_portable(ex, rows, inert, seen, out, &mut nest, e, 0, rhs, 0)?;
+                    if self.reads.stopped() {
+                        return Ok(());
+                    }
                 }
             }
         }
         let mut next = 0usize;
-        while next < nest.len() {
-            let (row, depth) = nest[next];
+        while let Some(&(row, depth)) = nest.get(next) {
             next += 1;
-            let Projected { expr: e, name: row_name, selected: Selected::Impl { imp, args }, .. } = out[row] else { continue };
+            let Projected { expr: e, name: row_name, selected: Selected::Impl { imp, args }, .. } = writeback_row(out, row, "projected")? else { continue };
             if depth >= MOST_ROW_NESTING {
                 continue;
             }
             iargs.clear();
-            iargs.extend_from_slice(ex.out.view().list(args)?);
+            with alloc = alloc { iargs.try_extend_from_slice(ex.out.view().list(args)?) }.map_err(table_alloc)?;
             // Scan the selected impl's header (`self_ty` and `trait_args`, e.g.
             // `impl<'a, T: AsContextMut> From<&'a mut T> for StoreContextMut<'a, <T as AsContext>::Data>`)
             // and, for a projection row, its `type Assoc = V;` value (e.g.
@@ -483,15 +494,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Err(Stop::Error(err)) => return Err(err),
             };
             if let Some(h) = hdr {
-                let mut aliases: Vec<(ItemKey, Name, List), Alloc<'a>> = Vec::new_in(alloc);
-                let mut astack: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-                let mut akids: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-                astack.push(h.self_ty);
-                astack.extend_from_slice(h.types.list(h.trait_args.list())?);
-                if let Some(assoc_name) = row_name
-                    && let Some(&(_, val_ty)) = h.assoc_types.iter().find(|&&(n, _)| n == assoc_name)
-                {
-                    astack.push(val_ty);
+                let mut aliases = crate::scratch_vec::<(ItemKey, Name, List)>(alloc);
+                let mut astack = crate::scratch_vec::<PTy>(alloc);
+                with alloc = alloc { astack.try_push(h.self_ty) }.map_err(|r| table_alloc(r.why))?;
+                let args = h.types.list(h.trait_args.list())?;
+                if args.len() >= idx(MOST_NODES) {
+                    return Err(CheckError::Limit(Limit::Solver));
+                }
+                with alloc = alloc { astack.try_extend_from_slice(args) }.map_err(table_alloc)?;
+                if let Some(assoc_name) = row_name {
+                    if let Some(&(_, val_ty)) = h.assoc_types.iter().find(|&&(n, _)| n == assoc_name) {
+                        with alloc = alloc { astack.try_push(val_ty) }.map_err(|r| table_alloc(r.why))?;
+                    }
                 }
                 let mut asteps = 0u32;
                 while let Some(t) = astack.pop() {
@@ -501,14 +515,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     let node = h.types.node(t)?;
                     if let PNode::Alias { trait_: nt, name: nn, args: na } = node {
-                        aliases.push((nt, nn, na));
+                        with alloc = alloc { aliases.try_push((nt, nn, na)) }.map_err(|r| table_alloc(r.why))?;
                     }
-                    akids.clear();
-                    h.types.children_of(node, &mut akids)?;
-                    astack.extend_from_slice(&akids);
+                    let remaining = idx(MOST_NODES - asteps).saturating_sub(astack.len());
+                    bounded_portable_children(h.types, node, &mut astack, remaining, Limit::Solver, alloc)?;
                 }
-                let iargs_u32 = u32::try_from(iargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
-                for (nt, nn, na) in aliases {
+                let iargs_u32 = crate::table_index(iargs.len())?;
+                for &(nt, nn, na) in aliases.iter() {
                     let formal_list = h.types.list(na)?;
                     if !params_in_bounds(h.types, formal_list, iargs_u32, alloc)? {
                         continue;
@@ -520,7 +533,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if self.reads.stopped() {
                             return Ok(());
                         }
-                        ps.push(norm);
+                        with alloc = alloc { ps.try_push(norm) }.map_err(|r| table_alloc(r.why))?;
                     }
                     let list = ex.out.intern_list(&ps)?;
                     if seen.insert((e, nt, Some(nn), list), ()).is_some() {
@@ -534,8 +547,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Ok(());
                     }
                     if matches!(selected, Selected::Impl { .. }) {
-                        out.push(Projected { expr: e, at: 0, trait_: nt, name: Some(nn), args: list, global_env: rows.env.global, selected });
-                        nest.push((out.len() - 1, depth + 1));
+                        out.try_push(Projected { expr: e, at: 0, trait_: nt, name: Some(nn), args: list, global_env: rows.env.global, selected }).map_err(|r| table_alloc(r.why))?;
+                        with alloc = alloc { nest.try_push((out.len() - 1, depth + 1)) }.map_err(|r| table_alloc(r.why))?;
                     } else if let Some(rhs) = self.normalize_from_env_or_assoc(ex, inert, nt, nn, &ps)? {
                         if self.reads.stopped() {
                             return Ok(());
@@ -556,12 +569,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Err(Stop::Need(_)) => return Ok(()),
                 Err(Stop::Error(err)) => return Err(err),
             };
-            let iargs_len = u32::try_from(iargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let iargs_len = crate::table_index(iargs.len())?;
             for &clause in wc.clauses {
                 let (trait_, cname, formal, proj_term) = match clause {
                     PClause::Trait { trait_, args: formal } => (trait_, None, formal, None),
                     PClause::Projection { trait_, args: formal, name, term } => (trait_, Some(name), formal, Some(term)),
-                    _ => continue,
+                    PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                    | PClause::ForFields { .. } | PClause::RowLacks { .. } => continue,
                 };
                 if cname.is_none() && inert.has(trait_) {
                     continue;
@@ -577,18 +591,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if self.reads.stopped() {
                         return Ok(());
                     }
-                    ps.push(norm);
+                    with alloc = alloc { ps.try_push(norm) }.map_err(|r| table_alloc(r.why))?;
                 }
                 // Normalize any alias on the RHS `term` of an impl where-clause projection
                 // equality (e.g. `PoolTransaction<Consensus = TxTy<Node::Types>>`) so downstream
                 // impl projection rows are filed for `blaze-borrow`.
-                if let Some(term) = proj_term
-                    && params_in_bounds(wc.types, &[term], iargs_len, alloc)?
-                {
-                    let sub_term = copy_into(wc.types, term, Params::Substitute(&iargs), &mut ex.out, alloc)?;
-                    let _ = self.normalize_portable(ex, rows, inert, seen, out, &mut nest, e, depth, sub_term, 0)?;
-                    if self.reads.stopped() {
-                        return Ok(());
+                if let Some(term) = proj_term {
+                    if params_in_bounds(wc.types, &[term], iargs_len, alloc)? {
+                        let sub_term = copy_into(wc.types, term, Params::Substitute(&iargs), &mut ex.out, alloc)?;
+                        let _ = self.normalize_portable(ex, rows, inert, seen, out, &mut nest, e, depth, sub_term, 0)?;
+                        if self.reads.stopped() {
+                            return Ok(());
+                        }
                     }
                 }
                 if cname.is_none() && !may_relate(ex.out.view(), &ps, alloc)? && !self.trait_has_lifetimes(trait_)? {
@@ -611,7 +625,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if self.reads.stopped() {
                     return Ok(());
                 }
-                if let Some(an) = cname && !matches!(selected, Selected::Impl { .. }) {
+                if let Some(an) = cname.filter(|_| !matches!(selected, Selected::Impl { .. })) {
                     if let Some(rhs) = self.normalize_from_env_or_assoc(ex, inert, trait_, an, &ps)? {
                         if self.reads.stopped() {
                             return Ok(());
@@ -623,9 +637,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     continue;
                 }
-                out.push(Projected { expr: e, at: 0, trait_, name: cname, args: list, global_env: rows.env.global, selected });
+                out.try_push(Projected { expr: e, at: 0, trait_, name: cname, args: list, global_env: rows.env.global, selected }).map_err(|r| table_alloc(r.why))?;
                 if matches!(selected, Selected::Impl { .. }) {
-                    nest.push((out.len() - 1, depth + 1));
+                    with alloc = alloc { nest.try_push((out.len() - 1, depth + 1)) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }
@@ -636,7 +650,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// normalized alias row into `out` and enqueueing its selected impl into `nest` so chained
     /// associated-type bounds like `I::Item: IntoIterator` and
     /// `<I::Item as IntoIterator>::IntoIter: DoubleEndedIterator` in `Flatten<I>` are answered.
-    #[allow(clippy::too_many_arguments)]
     fn normalize_portable(
         &mut self,
         ex: &mut Export<'a>,
@@ -644,35 +657,39 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         inert: Inert,
         seen: &mut HashMap<(ExprId, ItemKey, Option<Name>, List), (), Alloc<'a>>,
         out: &mut Vec<Projected, Alloc<'a>>,
-        nest: &mut Vec<(usize, u32), Alloc<'a>>,
+        nest: &mut blaze_own::cap::Vec<(usize, u32)>,
         e: ExprId,
         depth: u32,
         ty: PTy,
         norm_depth: u32,
     ) -> Result<PTy, CheckError> {
-        struct NormFrame<'a> {
+        struct NormFrame {
             orig: PTy,
             node: PNode,
-            kids: Vec<PTy, Alloc<'a>>,
+            base: usize,
             next: usize,
             changed: bool,
             norm_depth: u32,
         }
         let alloc = self.alloc;
-        let mut stack: Vec<NormFrame<'a>, Alloc<'a>> = Vec::new_in(alloc);
+        let mut stack = crate::scratch_vec::<NormFrame>(alloc);
+        // Each frame owns the suffix of the child stack starting at its base.
+        let mut kids = crate::scratch_vec::<PTy>(alloc);
         let mut cur_ty = ty;
         let mut cur_depth = norm_depth;
+        let mut fuel = MOST_NODES;
         loop {
+            fuel = fuel.checked_sub(1).ok_or(CheckError::Limit(Limit::Solver))?;
             // Descend into `cur_ty` at `cur_depth`.
             let mut res = if cur_depth >= 16 {
                 cur_ty
             } else {
                 let node = ex.out.view().node(cur_ty)?;
-                let mut kids: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-                ex.out.view().children_of(node, &mut kids)?;
-                if let Some(&first_kid) = kids.first() {
+                let base = kids.len();
+                bounded_portable_children(ex.out.view(), node, &mut kids, idx(fuel), Limit::Solver, alloc)?;
+                if let Some(&first_kid) = kids.get(base) {
                     let next_depth = cur_depth + 1;
-                    stack.push(NormFrame { orig: cur_ty, node, kids, next: 0, changed: false, norm_depth: cur_depth });
+                    with alloc = alloc { stack.try_push(NormFrame { orig: cur_ty, node, base, next: base, changed: false, norm_depth: cur_depth }) }.map_err(|r| table_alloc(r.why))?;
                     cur_ty = first_kid;
                     cur_depth = next_depth;
                     continue;
@@ -692,25 +709,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // the stack empties.
             let mut descend: Option<(PTy, u32)> = None;
             while let Some(mut frame) = stack.pop() {
-                if let Some(slot) = frame.kids.get_mut(frame.next)
-                    && *slot != res
-                {
+                let slot = kids.get_mut(frame.next).ok_or(CheckError::Limit(Limit::Solver))?;
+                if *slot != res {
                     *slot = res;
                     frame.changed = true;
                 }
                 frame.next += 1;
-                if let Some(&next_kid) = frame.kids.get(frame.next) {
+                if let Some(&next_kid) = kids.get(frame.next) {
                     let next_depth = frame.norm_depth + 1;
-                    stack.push(frame);
+                    with alloc = alloc { stack.try_push(frame) }.map_err(|r| table_alloc(r.why))?;
                     descend = Some((next_kid, next_depth));
                     break;
                 }
                 let rebuilt = if frame.changed {
                     let dtag = ex.out.view().record_defaults_tag(frame.orig);
-                    rebuild_in(&mut ex.out, frame.node, dtag, &frame.kids)?
+                    ex.out.rebuild(frame.node, kids.get(frame.base..).ok_or(CheckError::Limit(Limit::Solver))?, dtag)?
                 } else {
                     frame.orig
                 };
+                kids.truncate(frame.base);
                 if let Some(sub) = self.normalize_portable_alias(ex, rows, inert, seen, out, nest, e, depth, rebuilt)? {
                     descend = Some((sub, frame.norm_depth + 1));
                     break;
@@ -729,7 +746,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn normalize_portable_alias(
         &mut self,
         ex: &mut Export<'a>,
@@ -737,7 +753,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         inert: Inert,
         seen: &mut HashMap<(ExprId, ItemKey, Option<Name>, List), (), Alloc<'a>>,
         out: &mut Vec<Projected, Alloc<'a>>,
-        nest: &mut Vec<(usize, u32), Alloc<'a>>,
+        nest: &mut blaze_own::cap::Vec<(usize, u32)>,
         e: ExprId,
         depth: u32,
         cur: PTy,
@@ -746,8 +762,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let PNode::Alias { trait_: at, name: an, args: al } = ex.out.view().node(cur)? else {
             return Ok(None);
         };
-        let mut aps: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-        aps.extend_from_slice(ex.out.view().list(al)?);
+        let mut aps = crate::scratch_vec::<PTy>(alloc);
+        with alloc = alloc { aps.try_extend_from_slice(ex.out.view().list(al)?) }.map_err(table_alloc)?;
         let selected = self.select_row(ex, rows, inert, &aps, (at, al, Some(an)), e)?;
         if self.reads.stopped() {
             return Ok(None);
@@ -756,9 +772,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if out.len() >= MOST_PROJECTED {
                 return Err(CheckError::Limit(Limit::Solver));
             }
-            out.push(Projected { expr: e, at: 0, trait_: at, name: Some(an), args: al, global_env: rows.env.global, selected });
+            out.try_push(Projected { expr: e, at: 0, trait_: at, name: Some(an), args: al, global_env: rows.env.global, selected }).map_err(|r| table_alloc(r.why))?;
             if matches!(selected, Selected::Impl { .. }) && depth < MOST_ROW_NESTING {
-                nest.push((out.len() - 1, depth + 1));
+                with alloc = alloc { nest.try_push((out.len() - 1, depth + 1)) }.map_err(|r| table_alloc(r.why))?;
             }
         }
         let Selected::Impl { imp, args: imp_args } = selected else {
@@ -781,8 +797,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(&(_, val_ty)) = h.assoc_types.iter().find(|&&(n, _)| n == an) else {
             return Ok(None);
         };
-        let mut ia: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-        ia.extend_from_slice(ex.out.view().list(imp_args)?);
+        let mut ia = crate::scratch_vec::<PTy>(alloc);
+        with alloc = alloc { ia.try_extend_from_slice(ex.out.view().list(imp_args)?) }.map_err(table_alloc)?;
         let Ok(ia_len) = u32::try_from(ia.len()) else {
             return Ok(None);
         };
@@ -809,27 +825,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(&self_ty) = aps.first() else { return Ok(None) };
 
         // Walk the `Self` alias chain of `aps[0]` (e.g. `[<Node as FullNodeTypes>::Provider, Node]`).
-        let mut chain: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+        let mut chain = [None; 8];
         let mut cur = self_ty;
-        for _ in 0..8usize {
-            if chain.scan_for(&cur).is_none() {
-                chain.push(cur);
+        for i in 0..chain.len() {
+            if chain.contains(&Some(cur)) {
+                break;
             }
-            match ex.out.view().node(cur)? {
-                PNode::Alias { args, .. } => {
-                    if let Some(&first) = ex.out.view().list(args)?.first() {
-                        cur = first;
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
-            }
+            *chain.get_mut(i).ok_or(CheckError::Limit(Limit::Solver))? = Some(cur);
+            let PNode::Alias { args, .. } = ex.out.view().node(cur)? else { break };
+            let Some(&first) = ex.out.view().list(args)?.first() else { break };
+            cur = first;
         }
 
-        let mut work: Vec<(ItemKey, List), Alloc<'a>> = Vec::new_in(alloc);
+        let mut work = crate::scratch_vec::<(ItemKey, List)>(alloc);
         let mut visited: HashMap<(ItemKey, List), (), Alloc<'a>> = HashMap::new_in(alloc);
-        let mut scratch: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+        let mut scratch = crate::scratch_vec::<PTy>(alloc);
 
         // Seed 1: caller's own `where`-clauses (no substitution).
         let own = match self.reads.predicates(self.body.owner) {
@@ -838,40 +848,40 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Err(Stop::Need(_)) => None,
             Err(Stop::Error(err)) => return Err(err),
         };
-        if let Some(own) = own
-            && let Some(rhs) = scan_proj_clauses(
+        if let Some(own) = own {
+            if let Some(rhs) = scan_proj_clauses(
                 own.types, own.clauses, None, at, an, aps, &chain, inert,
                 &mut ex.out, &mut work, &mut visited, &mut scratch, MOST_PROJ_WORK, alloc,
-            )?
-        {
-            return Ok(Some(rhs));
+            )? {
+                return Ok(Some(rhs));
+            }
         }
 
         // Seed 2: associated-type item bounds, opaque type bounds, and trait predicates along `chain`.
-        let mut sub_args: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-        for &anc in &chain {
+        let mut sub_args = crate::scratch_vec::<PTy>(alloc);
+        for &anc in chain.iter().flatten() {
             match ex.out.view().node(anc)? {
                 PNode::Opaque(op, op_list) => {
                     sub_args.clear();
-                    sub_args.extend_from_slice(ex.out.view().list(op_list)?);
+                    with alloc = alloc { sub_args.try_extend_from_slice(ex.out.view().list(op_list)?) }.map_err(table_alloc)?;
                     let op_wc = match self.reads.predicates(op) {
                         Ok(wc) => Some(wc),
                         Err(Stop::Need(_)) if self.reads.stopped() => return Ok(None),
                         Err(Stop::Need(_)) => None,
                         Err(Stop::Error(err)) => return Err(err),
                     };
-                    if let Some(wc) = op_wc
-                        && let Some(rhs) = scan_proj_clauses(
+                    if let Some(wc) = op_wc {
+                        if let Some(rhs) = scan_proj_clauses(
                             wc.types, wc.clauses, Some(&sub_args), at, an, aps, &chain, inert,
                             &mut ex.out, &mut work, &mut visited, &mut scratch, MOST_PROJ_WORK, alloc,
-                        )?
-                    {
-                        return Ok(Some(rhs));
+                        )? {
+                            return Ok(Some(rhs));
+                        }
                     }
                 }
                 PNode::Alias { trait_: sub_tr, name: sub_name, args: sub_list } => {
                     sub_args.clear();
-                    sub_args.extend_from_slice(ex.out.view().list(sub_list)?);
+                    with alloc = alloc { sub_args.try_extend_from_slice(ex.out.view().list(sub_list)?) }.map_err(table_alloc)?;
                     let def = match self.reads.trait_def(sub_tr) {
                         Ok(def) => def,
                         Err(Stop::Need(_)) if self.reads.stopped() => return Ok(None),
@@ -892,13 +902,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 Err(Stop::Need(_)) => None,
                                 Err(Stop::Error(err)) => return Err(err),
                             };
-                            if let Some(wc) = assoc_wc
-                                && let Some(rhs) = scan_proj_clauses(
+                            if let Some(wc) = assoc_wc {
+                                if let Some(rhs) = scan_proj_clauses(
                                     wc.types, wc.clauses, Some(&sub_args), at, an, aps, &chain, inert,
                                     &mut ex.out, &mut work, &mut visited, &mut scratch, MOST_PROJ_WORK, alloc,
-                                )?
-                            {
-                                return Ok(Some(rhs));
+                                )? {
+                                    return Ok(Some(rhs));
+                                }
                             }
                         }
                     }
@@ -908,39 +918,44 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Err(Stop::Need(_)) => None,
                         Err(Stop::Error(err)) => return Err(err),
                     };
-                    if let Some(wc) = tr_wc
-                        && let Some(rhs) = scan_proj_clauses(
+                    if let Some(wc) = tr_wc {
+                        if let Some(rhs) = scan_proj_clauses(
                             wc.types, wc.clauses, Some(&sub_args), at, an, aps, &chain, inert,
                             &mut ex.out, &mut work, &mut visited, &mut scratch, MOST_PROJ_WORK, alloc,
-                        )?
-                    {
-                        return Ok(Some(rhs));
+                        )? {
+                            return Ok(Some(rhs));
+                        }
                     }
                 }
-                _ => continue,
+                PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+                | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+                | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => continue,
             }
         }
 
         // Transitive supertrait & trait-predicate elaboration.
         let mut next = 0usize;
-        let mut cur_args: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+        let mut cur_args = crate::scratch_vec::<PTy>(alloc);
         while let Some(&(cur_tr, cur_list)) = work.get(next) {
             next += 1;
             cur_args.clear();
-            cur_args.extend_from_slice(ex.out.view().list(cur_list)?);
+            with alloc = alloc { cur_args.try_extend_from_slice(ex.out.view().list(cur_list)?) }.map_err(table_alloc)?;
             let def = match self.reads.trait_def(cur_tr) {
                 Ok(def) => def,
                 Err(Stop::Need(_)) if self.reads.stopped() => return Ok(None),
                 Err(Stop::Need(_)) => None,
                 Err(Stop::Error(err)) => return Err(err),
             };
-            if let Some(def) = def
-                && let Some(rhs) = scan_proj_clauses(
+            if let Some(def) = def {
+                if let Some(rhs) = scan_proj_clauses(
                     def.types, def.supertraits, Some(&cur_args), at, an, aps, &chain, inert,
                     &mut ex.out, &mut work, &mut visited, &mut scratch, MOST_PROJ_WORK, alloc,
-                )?
-            {
-                return Ok(Some(rhs));
+                )? {
+                    return Ok(Some(rhs));
+                }
             }
             let tr_wc = match self.reads.predicates(cur_tr) {
                 Ok(wc) => Some(wc),
@@ -948,13 +963,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Err(Stop::Need(_)) => None,
                 Err(Stop::Error(err)) => return Err(err),
             };
-            if let Some(wc) = tr_wc
-                && let Some(rhs) = scan_proj_clauses(
+            if let Some(wc) = tr_wc {
+                if let Some(rhs) = scan_proj_clauses(
                     wc.types, wc.clauses, Some(&cur_args), at, an, aps, &chain, inert,
                     &mut ex.out, &mut work, &mut visited, &mut scratch, MOST_PROJ_WORK, alloc,
-                )?
-            {
-                return Ok(Some(rhs));
+                )? {
+                    return Ok(Some(rhs));
+                }
             }
         }
         Ok(None)
@@ -975,16 +990,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.reads.stopped() {
             return Ok(Selected::Unanswered);
         }
-        let sel_ps = match trait_arity.and_then(|n| usize::try_from(n).ok()) {
+        let sel_ps = match trait_arity.map(idx) {
             Some(n) if n > 0 && n < ps.len() => ps.get(..n).unwrap_or(ps),
-            _ => ps,
+            Some(_) | None => ps,
         };
         let selected = if !ground(ex.out.view(), sel_ps, name.is_none(), alloc)? {
             // Even when `sel_ps` contains the body's own type parameters (e.g. `RChunksMut<'a, T>:
             // ExactSizeIterator`, `(A, B): Default`, `Foo<E>: DiscriminantKind`, `E: ToString`
             // via blanket impl), select the owning impl or builtin rule whenever no caller
             // where-clause can match `sel_ps`.
-            let self_node = sel_ps.first().and_then(|&s| ex.out.view().node(s).ok());
+            let self_node = sel_ps.first().map(|&s| ex.out.view().node(s)).transpose()?;
             let try_impl = self_node.is_some_and(|n| !matches!(n, PNode::Infer | PNode::Error));
             let self_is_abstract = matches!(
                 self_node,
@@ -998,7 +1013,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Ok(None) | Err(ResolveError::NoImpl { .. }) if !self_is_abstract => {
                         decided = Some(Selected::Builtin);
                     }
-                    _ => {}
+                    Ok(None) | Err(ResolveError::NoImpl { .. } | ResolveError::NotGround { .. }
+                    | ResolveError::Missing(_) | ResolveError::Overlap { .. } | ResolveError::Check(_)) => {}
                 }
             }
             match decided {
@@ -1008,8 +1024,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         } else {
             // A where-clause of the caller may be the candidate that applies (`CallEnv`).
             let env = rows.env.all
-                || rows.env.traits.scan_for(&trait_).is_some()
-                || (rows.env.exact.scan_for(&trait_).is_some() && self.ground_clause_may_equal(ex.out.view(), sel_ps, trait_, inert)?);
+                || rows.env.traits.contains(&trait_)
+                || (rows.env.exact.contains(&trait_) && self.ground_clause_may_equal(ex.out.view(), sel_ps, trait_, inert)?);
             // Part of the body's own check, recorded for its borrow check: analysis.
             let res = self.ty.select_writeback_impl(&mut self.reads, rows.own, trait_, sel_ps, &mut ex.out, false);
             match res {
@@ -1080,7 +1096,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// answer, with their supertraits (a bounded work list).
     fn call_env(&mut self, inert: Inert) -> Result<CallEnv<'a>, CheckError> {
         let alloc = self.alloc;
-        let mut env = CallEnv { global: false, all: false, traits: Vec::new_in(alloc), exact: Vec::new_in(alloc), proj_eqs: None };
+        let mut env = CallEnv { global: false, all: false, traits: IndexSet::new_in(alloc), exact: IndexSet::new_in(alloc), proj_eqs: None };
         let own = match self.reads.predicates(self.body.owner) {
             Ok(own) => own,
             Err(Stop::Need(_)) => {
@@ -1089,7 +1105,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Err(Stop::Error(err)) => return Err(err),
         };
-        let sized = inert.0[0];
+        let [sized, ..] = inert.0;
         let global = own.clauses.iter().all(|c| matches!(c, PClause::Trait { trait_, .. } if Some(*trait_) == sized));
         env.global = global;
         let mut fresh = None;
@@ -1097,20 +1113,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for c in own.clauses {
             let (trait_, args) = match *c {
                 PClause::Trait { trait_, args } | PClause::Projection { trait_, args, .. } => (trait_, args),
-                _ => continue,
+                PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                | PClause::ForFields { .. } | PClause::RowLacks { .. } => continue,
             };
             if inert.has(trait_) || env.traits.contains(&trait_) || names_param(own.types, args, alloc)? {
                 continue;
             }
             if holds_alias(own.types, args, alloc)? {
-                if let Some(ctx) = rigid_ctx
-                    && has_rigid_param_alias(own.types, args, ctx, alloc)?
-                {
-                    continue;
+                if let Some(ctx) = rigid_ctx {
+                    if has_rigid_param_alias(own.types, args, ctx, alloc)? {
+                        continue;
+                    }
                 }
-                env.traits.push(trait_);
-            } else if !env.exact.contains(&trait_) {
-                env.exact.push(trait_);
+                env.traits.insert(trait_);
+            } else {
+                env.exact.insert(trait_);
             }
         }
         // A missing predicate or supertrait can supply an ordinary-looking stand-in.
@@ -1126,17 +1143,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         //   supertrait stays in `env.exact` so `ground_clause_may_equal` matches it ONLY against
         //   rows whose `Self` may equal `Signed<TxLegacy>` (never shadowing `u32: Deserialize` or
         //   `Value: Deserialize`).
-        let mut work: Vec<(ItemKey, bool), Alloc<'a>> = Vec::new_in(alloc);
+        let mut work = IndexSet::new_in(alloc);
         for &t in env.traits.iter() {
-            work.push((t, false));
+            work.insert((t, false));
         }
         for &t in env.exact.iter() {
-            if env.traits.scan_for(&t).is_none() {
-                work.push((t, true));
+            if !env.traits.contains(&t) {
+                work.insert((t, true));
             }
         }
         let mut next = 0usize;
-        while let Some(&(t, exact_self)) = work.get(next) {
+        while let Some(&(t, exact_self)) = work.get_index(next) {
             if work.len() > MOST_ENV_TRAITS * 2 {
                 return Err(CheckError::Limit(Limit::Solver));
             }
@@ -1157,22 +1174,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 let self_is_param0 = def
                     .types
-                    .list(sargs)
-                    .ok()
-                    .and_then(|l| l.first())
-                    .and_then(|&a| def.types.node(a).ok())
+                    .list(sargs)?
+                    .first()
+                    .map(|&a| def.types.node(a))
+                    .transpose()?
                     .is_some_and(|n| matches!(n, PNode::Param(0)));
                 let st_exact = exact_self && self_is_param0;
                 if st_exact {
-                    if env.traits.scan_for(&st).is_none() && env.exact.scan_for(&st).is_none() {
-                        env.exact.push(st);
+                    if !env.traits.contains(&st) {
+                        env.exact.insert(st);
                     }
-                } else if env.traits.scan_for(&st).is_none() {
-                    env.traits.push(st);
+                } else {
+                    env.traits.insert(st);
                 }
-                if work.scan_for(&(st, st_exact)).is_none() {
-                    work.push((st, st_exact));
-                }
+                work.insert((st, st_exact));
             }
         }
         Ok(env)
@@ -1194,7 +1209,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for c in own.clauses {
             let (t, args) = match *c {
                 PClause::Trait { trait_, args } | PClause::Projection { trait_, args, .. } => (trait_, args),
-                _ => continue,
+                PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                | PClause::ForFields { .. } | PClause::RowLacks { .. } => continue,
             };
             if names_param(own.types, args, alloc)? || holds_alias(own.types, args, alloc)? {
                 continue;
@@ -1214,11 +1230,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if equal {
                     return Ok(true);
                 }
-            } else if let Some(&a0) = l.first()
-                && may_equal(own.types, a0, tys, ps0, alloc)?
-                && self.trait_has_self_super(t, trait_, inert)?
-            {
-                return Ok(true);
+            } else if let Some(&a0) = l.first() {
+                if may_equal(own.types, a0, tys, ps0, alloc)? && self.trait_has_self_super(t, trait_, inert)? {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -1227,10 +1242,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether `target` is reachable from `start` via `Self: Super` (`Param(0)`) supertrait edges.
     fn trait_has_self_super(&mut self, start: ItemKey, target: ItemKey, inert: Inert) -> Result<bool, CheckError> {
         let alloc = self.alloc;
-        let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
-        work.push(start);
+        let mut work = IndexSet::new_in(alloc);
+        work.insert(start);
         let mut next = 0usize;
-        while let Some(&t) = work.get(next) {
+        while let Some(&t) = work.get_index(next) {
             if work.len() > MOST_ENV_TRAITS {
                 return Err(CheckError::Limit(Limit::Solver));
             }
@@ -1248,10 +1263,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 let self_is_param0 = def
                     .types
-                    .list(sargs)
-                    .ok()
-                    .and_then(|l| l.first())
-                    .and_then(|&a| def.types.node(a).ok())
+                    .list(sargs)?
+                    .first()
+                    .map(|&a| def.types.node(a))
+                    .transpose()?
                     .is_some_and(|n| matches!(n, PNode::Param(0)));
                 if !self_is_param0 {
                     continue;
@@ -1259,9 +1274,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if st == target {
                     return Ok(true);
                 }
-                if work.scan_for(&st).is_none() {
-                    work.push(st);
-                }
+                work.insert(st);
             }
         }
         Ok(false)
@@ -1286,7 +1299,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for c in own.clauses {
             let (ct, args) = match *c {
                 PClause::Trait { trait_: ct, args } | PClause::Projection { trait_: ct, args, .. } => (ct, args),
-                _ => continue,
+                PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                | PClause::ForFields { .. } | PClause::RowLacks { .. } => continue,
             };
             if inert.has(ct) {
                 continue;
@@ -1329,7 +1343,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Option<RigidAliasCtx<'s, 'a>>, CheckError> {
         let eqs = match cached {
             Some(eqs) if self.reads.hole_count() == 0 => Some(eqs),
-            _ => {
+            Some(_) | None => {
                 *fresh = self.owner_proj_eqs(own.types, own.clauses, inert)?;
                 fresh.as_ref()
             }
@@ -1354,32 +1368,34 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Option<ProjEqs<'a>>, CheckError> {
         let alloc = self.alloc;
         let mut eqs = HashSet::new_in(alloc);
-        let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+        let mut work = IndexSet::new_in(alloc);
         for c in own_clauses {
             match *c {
                 PClause::Projection { trait_, name, args, .. } => {
                     let subj = match own_tys.list(args)?.first() {
-                        Some(&s) => match own_tys.node(s)? {
-                            PNode::Param(p) => ProjEqSubject::Param(p),
-                            _ => ProjEqSubject::NonParam,
+                        Some(&s) => if let PNode::Param(p) = own_tys.node(s)? {
+                            ProjEqSubject::Param(p)
+                        } else {
+                            ProjEqSubject::NonParam
                         },
                         None => ProjEqSubject::Any,
                     };
                     eqs.insert((subj, trait_, name));
-                    if !inert.has(trait_) && work.scan_for(&trait_).is_none() {
-                        work.push(trait_);
+                    if !inert.has(trait_) {
+                        work.insert(trait_);
                     }
                 }
                 PClause::Trait { trait_, .. } => {
-                    if !inert.has(trait_) && work.scan_for(&trait_).is_none() {
-                        work.push(trait_);
+                    if !inert.has(trait_) {
+                        work.insert(trait_);
                     }
                 }
-                _ => {}
+                PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                | PClause::ForFields { .. } | PClause::RowLacks { .. } => {}
             }
         }
         let mut next = 0usize;
-        while let Some(&t) = work.get(next) {
+        while let Some(&t) = work.get_index(next) {
             if work.len() > MOST_ENV_TRAITS * 2 {
                 return Ok(None);
             }
@@ -1394,16 +1410,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 match *s {
                     PClause::Projection { trait_: st, name, .. } => {
                         eqs.insert((ProjEqSubject::Any, st, name));
-                        if !inert.has(st) && work.scan_for(&st).is_none() {
-                            work.push(st);
+                        if !inert.has(st) {
+                            work.insert(st);
                         }
                     }
                     PClause::Trait { trait_: st, .. } => {
-                        if !inert.has(st) && work.scan_for(&st).is_none() {
-                            work.push(st);
+                        if !inert.has(st) {
+                            work.insert(st);
                         }
                     }
-                    _ => {}
+                    PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                    | PClause::ForFields { .. } | PClause::RowLacks { .. } => {}
                 }
             }
         }
@@ -1413,10 +1430,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether `target` is a transitive supertrait of `start` (bounded BFS).
     fn trait_has_super(&mut self, start: ItemKey, target: ItemKey, inert: Inert) -> Result<bool, CheckError> {
         let alloc = self.alloc;
-        let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
-        work.push(start);
+        let mut work = IndexSet::new_in(alloc);
+        work.insert(start);
         let mut next = 0usize;
-        while let Some(&t) = work.get(next) {
+        while let Some(&t) = work.get_index(next) {
             if work.len() > MOST_ENV_TRAITS {
                 return Err(CheckError::Limit(Limit::Solver));
             }
@@ -1435,9 +1452,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if st == target {
                     return Ok(true);
                 }
-                if !work.contains(&st) {
-                    work.push(st);
-                }
+                work.insert(st);
             }
         }
         Ok(false)
@@ -1461,7 +1476,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             PNode::Opaque(..) => return Ok(Selected::OpaqueBound),
             PNode::Dynamic(_) => return Ok(Selected::ObjectBound),
             PNode::Param(p) => p,
-            _ => return Ok(Selected::Generic),
+            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+            | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+            | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+            | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+            | PNode::Alias { .. } | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => return Ok(Selected::Generic),
         };
         // The owner's predicates were read for its param env before the walk; a question not
         // answered here names no source (never a wait at writeback).
@@ -1494,42 +1514,37 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut tr: Option<u32> = None;
         let mut tr_n = 0u32;
         for (i, c) in own.clauses.iter().enumerate() {
-            let nth = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Solver))?;
+            let nth = crate::table_index(i)?;
             match *c {
                 PClause::Projection { trait_: t, args, name: n, .. } if t == trait_ && Some(n) == name && on_p(args)? => {
                     proj = Some(nth);
-                    proj_n += 1;
+                    proj_n = proj_n.saturating_add(1);
                 }
                 PClause::Trait { trait_: t, args } if t == trait_ && on_p(args)? => {
                     tr = Some(nth);
-                    tr_n += 1;
+                    tr_n = tr_n.saturating_add(1);
                 }
-                _ => {}
+                PClause::Trait { .. } | PClause::Projection { .. }
+                | PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                | PClause::ForFields { .. } | PClause::RowLacks { .. } => {}
             }
         }
-        Ok(match (proj, proj_n, tr, tr_n) {
-            (Some(clause), 1, _, _) => Selected::ParamEnv { clause },
-            (None, 0, Some(clause), 1) => Selected::ParamEnv { clause },
-            _ => Selected::Generic,
-        })
+        if let (Some(clause), 1, _, _) | (None, 0, Some(clause), 1) = (proj, proj_n, tr, tr_n) {
+            return Ok(Selected::ParamEnv { clause });
+        }
+        Ok(Selected::Generic)
     }
 }
 
 /// Whether every `Param`/`ConstParam` inside `roots` has index `< len`.
 fn params_in_bounds(tys: PTys<'_>, roots: &[PTy], len: u32, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.extend_from_slice(roots);
-    let mut steps = 0u32;
+    let mut stack = TypeStack::new(roots, alloc)?;
     while let Some(t) = stack.pop() {
-        steps += 1;
-        if steps > MOST_NODES {
-            return Err(CheckError::Limit(Limit::Solver));
-        }
         let node = tys.node(t)?;
-        match node {
-            PNode::Param(i) | PNode::ConstParam(i) if i >= len => return Ok(false),
-            _ => children(node, tys, &mut stack)?,
+        if matches!(node, PNode::Param(i) | PNode::ConstParam(i) if i >= len) {
+            return Ok(false);
         }
+        stack.children(tys, t, node)?;
     }
     Ok(true)
 }
@@ -1537,22 +1552,18 @@ fn params_in_bounds(tys: PTys<'_>, roots: &[PTy], len: u32, alloc: Alloc<'_>) ->
 /// Whether `roots` name nothing the call does not fix: no type parameter, inference variable,
 /// projection or opaque type (a bounded work list, no recursion).
 fn ground(tys: PTys<'_>, roots: &[PTy], bound: bool, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.extend_from_slice(roots);
-    let mut steps = 0u32;
+    let mut stack = TypeStack::new(roots, alloc)?;
     while let Some(t) = stack.pop() {
-        steps += 1;
-        if steps > MOST_NODES {
-            return Err(CheckError::Limit(Limit::Solver));
-        }
         let node = tys.node(t)?;
-        match node {
-            // A bound-only row is evidence about a written impl. A closure, coroutine or
-            // dynamic type can instead depend on a builtin witness or the caller's environment.
-            PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Dynamic(_) if bound => return Ok(false),
-            PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Alias { .. } | PNode::Opaque(..) => return Ok(false),
-            _ => children(node, tys, &mut stack)?,
+        // A bound-only row is evidence about a written impl. A closure, coroutine or
+        // dynamic type can instead depend on a builtin witness or the caller's environment.
+        if bound && matches!(node, PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Dynamic(_)) {
+            return Ok(false);
         }
+        if matches!(node, PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Error | PNode::Alias { .. } | PNode::Opaque(..)) {
+            return Ok(false);
+        }
+        stack.children(tys, t, node)?;
     }
     Ok(true)
 }
@@ -1562,20 +1573,16 @@ fn ground(tys: PTys<'_>, roots: &[PTy], bound: bool, alloc: Alloc<'_>) -> Result
 /// parameter inside a projection does not count (the param env normalizes
 /// `<T as Tr>::Out: Marker` under `T: Tr<Out = &'a u8>` to `&'a u8: Marker`).
 fn names_param(tys: PTys<'_>, l: List, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.extend_from_slice(tys.list(l)?);
-    let mut steps = 0u32;
+    let mut stack = TypeStack::new(tys.list(l)?, alloc)?;
     while let Some(t) = stack.pop() {
-        steps += 1;
-        if steps > MOST_NODES {
-            return Err(CheckError::Limit(Limit::Solver));
-        }
         let node = tys.node(t)?;
-        match node {
-            PNode::Param(_) | PNode::ConstParam(_) => return Ok(true),
-            PNode::Alias { .. } => {}
-            _ => children(node, tys, &mut stack)?,
+        if matches!(node, PNode::Param(_) | PNode::ConstParam(_)) {
+            return Ok(true);
         }
+        if matches!(node, PNode::Alias { .. }) {
+            continue;
+        }
+        stack.children(tys, t, node)?;
     }
     Ok(false)
 }
@@ -1604,19 +1611,13 @@ struct RigidAliasCtx<'s, 'a> {
 
 /// Whether `t` contains any type or const parameter anywhere in its tree.
 fn type_has_param(tys: PTys<'_>, t: PTy, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.push(t);
-    let mut steps = 0u32;
-    while let Some(cur) = stack.pop() {
-        steps += 1;
-        if steps > MOST_NODES {
-            return Err(CheckError::Limit(Limit::Solver));
+    let mut stack = TypeStack::new(&[t], alloc)?;
+    while let Some(t) = stack.pop() {
+        let node = tys.node(t)?;
+        if matches!(node, PNode::Param(_) | PNode::ConstParam(_)) {
+            return Ok(true);
         }
-        let node = tys.node(cur)?;
-        match node {
-            PNode::Param(_) | PNode::ConstParam(_) => return Ok(true),
-            _ => children(node, tys, &mut stack)?,
-        }
+        stack.children(tys, t, node)?;
     }
     Ok(false)
 }
@@ -1624,10 +1625,10 @@ fn type_has_param(tys: PTys<'_>, t: PTy, alloc: Alloc<'_>) -> Result<bool, Check
 /// Strict erased structural equality between `a` (in `at`) and `b` (in `bt`) sharing the caller's
 /// generic parameter numbering (no wildcard matching for `Alias`, `Infer`, or `Error`).
 fn erased_exact_in_env(at: PTys<'_>, a: PTy, bt: PTys<'_>, b: PTy, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
-    let mut ka: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    let mut kb: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.push((a, b));
+    let mut stack = crate::scratch_vec::<(PTy, PTy)>(alloc);
+    let mut ka = crate::scratch_vec::<PTy>(alloc);
+    let mut kb = crate::scratch_vec::<PTy>(alloc);
+    with alloc = alloc { stack.try_push((a, b)) }.map_err(|r| table_alloc(r.why))?;
     let mut steps = 0u32;
     while let Some((x, y)) = stack.pop() {
         steps += 1;
@@ -1654,20 +1655,26 @@ fn erased_exact_in_env(at: PTys<'_>, a: PTy, bt: PTys<'_>, b: PTy, alloc: Alloc<
             }
             (PNode::Alias { .. } | PNode::Infer | PNode::Error, _)
             | (_, PNode::Alias { .. } | PNode::Infer | PNode::Error) => return Ok(false),
-            _ => match (head(nx), head(ny)) {
+            (PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+                | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+                | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                | PNode::Opaque(..) | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..), _) => match (head(nx), head(ny)) {
                 (Some(hx), Some(hy)) if hx == hy => {}
-                _ => return Ok(false),
+                (Some(_), Some(_)) | (None, _) | (_, None) => return Ok(false),
             },
         }
         ka.clear();
         kb.clear();
-        at.children_of(nx, &mut ka)?;
-        bt.children_of(ny, &mut kb)?;
+        let remaining = idx(MOST_NODES - steps).saturating_sub(stack.len());
+        bounded_portable_children(at, nx, &mut ka, remaining, Limit::Solver, alloc)?;
+        bounded_portable_children(bt, ny, &mut kb, remaining, Limit::Solver, alloc)?;
         if ka.len() != kb.len() {
             return Ok(false);
         }
         for (&cx, &cy) in ka.iter().zip(kb.iter()) {
-            stack.push((cx, cy));
+            with alloc = alloc { stack.try_push((cx, cy)) }.map_err(|r| table_alloc(r.why))?;
         }
     }
     Ok(true)
@@ -1686,9 +1693,10 @@ fn is_rigid_param_alias(tys: PTys<'_>, mut t: PTy, ctx: RigidAliasCtx<'_, '_>, a
                 let Some(&self_ty) = tys.list(args)?.first() else {
                     return Ok(false);
                 };
-                let subject = match tys.node(self_ty)? {
-                    PNode::Param(p) => ProjEqSubject::Param(p),
-                    _ => ProjEqSubject::NonParam,
+                let subject = if let PNode::Param(p) = tys.node(self_ty)? {
+                    ProjEqSubject::Param(p)
+                } else {
+                    ProjEqSubject::NonParam
                 };
                 if ctx.proj_eqs.contains(&(subject, trait_, name)) || ctx.proj_eqs.contains(&(ProjEqSubject::Any, trait_, name)) {
                     return Ok(false);
@@ -1697,7 +1705,12 @@ fn is_rigid_param_alias(tys: PTys<'_>, mut t: PTy, ctx: RigidAliasCtx<'_, '_>, a
                 t = self_ty;
             }
             PNode::Param(_) => return Ok(true),
-            _ => {
+            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+            | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+            | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+            | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+            | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => {
                 let Some(tr) = inner_trait else { return Ok(false) };
                 if !type_has_param(tys, t, alloc)? {
                     return Ok(false);
@@ -1722,22 +1735,15 @@ fn is_rigid_param_alias(tys: PTys<'_>, mut t: PTy, ctx: RigidAliasCtx<'_, '_>, a
 /// Whether `l` contains any rigid parameter alias outside projections that have a matching
 /// projection equality in `ctx.proj_eqs` (bounded work list, no recursion).
 fn has_rigid_param_alias(tys: PTys<'_>, l: List, ctx: RigidAliasCtx<'_, '_>, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.extend_from_slice(tys.list(l)?);
-    let mut steps = 0u32;
+    let mut stack = TypeStack::new(tys.list(l)?, alloc)?;
     while let Some(t) = stack.pop() {
-        steps += 1;
-        if steps > MOST_NODES {
-            return Err(CheckError::Limit(Limit::Solver));
-        }
         let node = tys.node(t)?;
-        match node {
-            PNode::Alias { .. } => {
-                if is_rigid_param_alias(tys, t, ctx, alloc)? {
-                    return Ok(true);
-                }
+        if let PNode::Alias { .. } = node {
+            if is_rigid_param_alias(tys, t, ctx, alloc)? {
+                return Ok(true);
             }
-            _ => children(node, tys, &mut stack)?,
+        } else {
+            stack.children(tys, t, node)?;
         }
     }
     Ok(false)
@@ -1749,30 +1755,40 @@ fn has_rigid_param_alias(tys: PTys<'_>, l: List, ctx: RigidAliasCtx<'_, '_>, all
 /// `None` for slice unsizing (`&[T; N] -> &[T]`) or object-to-object upcasting (`dyn Sub -> dyn Sup`).
 fn portable_unsize_dyn_pair(tys: PTys<'_>, from: PTy, to: PTy, alloc: Alloc<'_>) -> Result<Option<(PTy, List)>, CheckError> {
     const MAX_PAIRS: u32 = 256;
-    let mut work: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
-    work.push((from, to));
+    let mut work = crate::scratch_vec::<(PTy, PTy)>(alloc);
+    with alloc = alloc { work.try_push((from, to)) }.map_err(|r| table_alloc(r.why))?;
     let mut seen = 0u32;
     while let Some((x, y)) = work.pop() {
         seen += 1;
         if seen > MAX_PAIRS {
-            return Ok(None);
+            return Err(CheckError::Limit(Limit::Solver));
         }
         match (tys.node(x)?, tys.node(y)?) {
             (PNode::Dynamic(_) | PNode::Infer | PNode::Error, _) => {}
             (_, PNode::Dynamic(preds)) => return Ok(Some((x, preds))),
             (PNode::Adt(kx, lx), PNode::Adt(ky, ly)) if kx == ky => {
                 let (ax, ay) = (tys.list(lx)?, tys.list(ly)?);
-                let n = ax.len().min(ay.len());
-                for i in (0..n).rev() {
-                    if ax[i] != ay[i] {
-                        work.push((ax[i], ay[i]));
+                if ax.len() != ay.len() {
+                    return Ok(None);
+                }
+                for (&a, &b) in ax.iter().zip(ay).rev() {
+                    if a != b {
+                        if work.len() >= idx(MAX_PAIRS) {
+                            return Err(CheckError::Limit(Limit::Solver));
+                        }
+                        with alloc = alloc { work.try_push((a, b)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
             (PNode::Ref(_, px) | PNode::OutRef(px) | PNode::Ptr(_, px), PNode::Ref(_, py) | PNode::OutRef(py) | PNode::Ptr(_, py)) => {
-                work.push((px, py));
+                with alloc = alloc { work.try_push((px, py)) }.map_err(|r| table_alloc(r.why))?;
             }
-            _ => {}
+            (PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+                | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+                | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..), _) => {}
         }
     }
     Ok(None)
@@ -1792,10 +1808,10 @@ fn may_equal_in_env(
     rigid_ctx: Option<RigidAliasCtx<'_, '_>>,
     alloc: Alloc<'_>,
 ) -> Result<bool, CheckError> {
-    let mut stack: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
-    let mut ka: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    let mut kb: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.push((a, b));
+    let mut stack = crate::scratch_vec::<(PTy, PTy)>(alloc);
+    let mut ka = crate::scratch_vec::<PTy>(alloc);
+    let mut kb = crate::scratch_vec::<PTy>(alloc);
+    with alloc = alloc { stack.try_push((a, b)) }.map_err(|r| table_alloc(r.why))?;
     let mut steps = 0u32;
     while let Some((x, y)) = stack.pop() {
         steps += 1;
@@ -1828,18 +1844,18 @@ fn may_equal_in_env(
                 }
             }
             (PNode::Alias { .. }, _) => {
-                if let Some(ctx) = rigid_ctx
-                    && is_rigid_param_alias(at, x, ctx, alloc)?
-                {
-                    return Ok(false);
+                if let Some(ctx) = rigid_ctx {
+                    if is_rigid_param_alias(at, x, ctx, alloc)? {
+                        return Ok(false);
+                    }
                 }
                 continue;
             }
             (_, PNode::Alias { .. }) => {
-                if let Some(ctx) = rigid_ctx
-                    && is_rigid_param_alias(bt, y, ctx, alloc)?
-                {
-                    return Ok(false);
+                if let Some(ctx) = rigid_ctx {
+                    if is_rigid_param_alias(bt, y, ctx, alloc)? {
+                        return Ok(false);
+                    }
                 }
                 continue;
             }
@@ -1857,20 +1873,25 @@ fn may_equal_in_env(
                 }
             }
             (PNode::Closure { .. }, _) | (_, PNode::Closure { .. }) => return Ok(false),
-            _ => match (head(nx), head(ny)) {
+            (PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+                | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+                | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Future(..) | PNode::Coroutine { .. } | PNode::ConstValue { .. }
+                | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..), _) => match (head(nx), head(ny)) {
                 (Some(hx), Some(hy)) if hx == hy => {}
                 (Some(_), Some(_)) => return Ok(false),
-                _ => continue,
+                (None, _) | (_, None) => continue,
             },
         }
         ka.clear();
         kb.clear();
-        at.children_of(nx, &mut ka)?;
-        bt.children_of(ny, &mut kb)?;
+        let remaining = idx(MOST_NODES - steps).saturating_sub(stack.len());
+        bounded_portable_children(at, nx, &mut ka, remaining, Limit::Solver, alloc)?;
+        bounded_portable_children(bt, ny, &mut kb, remaining, Limit::Solver, alloc)?;
         if ka.len() != kb.len() {
             return Ok(false);
         }
-        stack.extend(ka.iter().copied().zip(kb.iter().copied()));
+        with alloc = alloc { stack.try_extend_from_iter(ka.iter().copied().zip(kb.iter().copied())) }.map_err(table_alloc)?;
     }
     Ok(true)
 }
@@ -1882,10 +1903,10 @@ fn may_equal_in_env(
 /// or opaque type, a parameter, a hole, the error type) may equal anything, so the clause is
 /// kept as a candidate. A bounded work list of pairs, no recursion (rule 18).
 fn may_equal(at: PTys<'_>, a: PTy, bt: PTys<'_>, b: PTy, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
-    let mut ka: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    let mut kb: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.push((a, b));
+    let mut stack = crate::scratch_vec::<(PTy, PTy)>(alloc);
+    let mut ka = crate::scratch_vec::<PTy>(alloc);
+    let mut kb = crate::scratch_vec::<PTy>(alloc);
+    with alloc = alloc { stack.try_push((a, b)) }.map_err(|r| table_alloc(r.why))?;
     let mut steps = 0u32;
     while let Some((x, y)) = stack.pop() {
         steps += 1;
@@ -1896,16 +1917,17 @@ fn may_equal(at: PTys<'_>, a: PTy, bt: PTys<'_>, b: PTy, alloc: Alloc<'_>) -> Re
         match (head(nx), head(ny)) {
             (Some(hx), Some(hy)) if hx == hy => {}
             (Some(_), Some(_)) => return Ok(false),
-            _ => return Ok(true),
+            (None, _) | (_, None) => continue,
         }
         ka.clear();
         kb.clear();
-        at.children_of(nx, &mut ka)?;
-        bt.children_of(ny, &mut kb)?;
+        let remaining = idx(MOST_NODES - steps).saturating_sub(stack.len());
+        bounded_portable_children(at, nx, &mut ka, remaining, Limit::Solver, alloc)?;
+        bounded_portable_children(bt, ny, &mut kb, remaining, Limit::Solver, alloc)?;
         if ka.len() != kb.len() {
             return Ok(false);
         }
-        stack.extend(ka.iter().copied().zip(kb.iter().copied()));
+        with alloc = alloc { stack.try_extend_from_iter(ka.iter().copied().zip(kb.iter().copied())) }.map_err(table_alloc)?;
     }
     Ok(true)
 }
@@ -1959,10 +1981,10 @@ enum Params<'s> {
 fn copy_into(src: PTys<'_>, root: PTy, params: Params<'_>, out: &mut PortableTys<'_>, alloc: Alloc<'_>) -> Result<PTy, CheckError> {
     let order = |node: PTy, child: PTy| CheckError::Malformed(Malformed::TypeOrder { node: node.0, child: child.0 });
     let mut mapped: HashMap<PTy, PTy, Alloc<'_>> = HashMap::new_in(alloc);
-    let mut stack: Vec<(PTy, bool), Alloc<'_>> = Vec::new_in(alloc);
-    let mut kids: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut stack = crate::scratch_vec::<(PTy, bool)>(alloc);
+    let mut kids = crate::scratch_vec::<PTy>(alloc);
     let mut steps = 0u32;
-    stack.push((root, false));
+    with alloc = alloc { stack.try_push((root, false)) }.map_err(|r| table_alloc(r.why))?;
     while let Some((at, expanded)) = stack.pop() {
         if mapped.contains_key(&at) {
             continue;
@@ -1972,84 +1994,46 @@ fn copy_into(src: PTys<'_>, root: PTy, params: Params<'_>, out: &mut PortableTys
             return Err(CheckError::Limit(Limit::Solver));
         }
         let node = src.node(at)?;
-        if let Params::Substitute(args) = params
-            && let PNode::Param(index) | PNode::ConstParam(index) = node
-        {
-            let site = ParamSite::PortableSubstitution { root, node: at };
-            let &arg = args.get(index as usize).ok_or(CheckError::Malformed(Malformed::Param { index, args: args.len() as u32, site }))?;
-            mapped.insert(at, arg);
-            continue;
+        if let Params::Substitute(args) = params {
+            if let PNode::Param(index) | PNode::ConstParam(index) = node {
+                let site = ParamSite::PortableSubstitution { root, node: at };
+                let arity = crate::table_index(args.len())?;
+                let &arg = args.get(idx(index)).ok_or(CheckError::Malformed(Malformed::Param { index, args: arity, site }))?;
+                mapped.insert(at, arg);
+                continue;
+            }
         }
         kids.clear();
-        src.children_of(node, &mut kids)?;
+        // A shared child can already be pending. Limit the pending work as well as
+        // the number of distinct nodes expanded, before copying a wide argument list.
+        let remaining = if expanded { idx(MOST_NODES) } else { idx(MOST_NODES).saturating_sub(stack.len()).saturating_sub(1) };
+        bounded_portable_children(src, node, &mut kids, remaining, Limit::Solver, alloc)?;
         if !expanded && !kids.is_empty() {
-            stack.push((at, true));
+            with alloc = alloc { stack.try_push((at, true)) }.map_err(|r| table_alloc(r.why))?;
             for &child in kids.iter().rev() {
                 if child.0 >= at.0 {
                     return Err(order(at, child));
                 }
-                stack.push((child, false));
+                with alloc = alloc { stack.try_push((child, false)) }.map_err(|r| table_alloc(r.why))?;
             }
             continue;
         }
         for child in kids.iter_mut() {
             *child = *mapped.get(&*child).ok_or(order(at, *child))?;
         }
-        let made = rebuild_in(out, node, src.record_defaults_tag(at), &kids)?;
+        let made = out.rebuild(node, &kids, src.record_defaults_tag(at))?;
         mapped.insert(at, made);
     }
     mapped.get(&root).copied().ok_or(order(root, root))
 }
 
-/// `node` of another table reassembled in `out` from its children there, given in
-/// `PTys::children_of`'s order.
-fn rebuild_in(out: &mut PortableTys<'_>, node: PNode, record_defaults_tag: u64, kids: &[PTy]) -> Result<PTy, CheckError> {
-    if let PNode::Record(s, _) = node
-        && record_defaults_tag != 0
-    {
-        let list = out.intern_list(kids)?;
-        return out.intern_record_with_defaults(s, list, record_defaults_tag);
-    }
-    let node = match node {
-        PNode::ConstValue { bits, .. } => PNode::ConstValue { ty: kids[0], bits },
-        PNode::Tuple(_) => PNode::Tuple(out.intern_list(kids)?),
-        PNode::Record(s, _) => PNode::Record(s, out.intern_list(kids)?),
-        PNode::Union(_) => PNode::Union(out.intern_list(kids)?),
-        PNode::Ref(m, _) => PNode::Ref(m, kids[0]),
-        PNode::OutRef(_) => PNode::OutRef(kids[0]),
-        PNode::Ptr(m, _) => PNode::Ptr(m, kids[0]),
-        PNode::Array(..) => PNode::Array(kids[0], kids[1]),
-        PNode::Slice(_) => PNode::Slice(kids[0]),
-        PNode::Pat(..) => PNode::Pat(kids[0], out.intern_list(&kids[1..])?),
-        PNode::Adt(k, _) => PNode::Adt(k, out.intern_list(kids)?),
-        PNode::FnDef(k, _) => PNode::FnDef(k, out.intern_list(kids)?),
-        PNode::FnPtr(_, h) => PNode::FnPtr(out.intern_list(kids)?, h),
-        PNode::Closure { owner, ordinal, .. } => PNode::Closure { owner, ordinal, args: out.intern_list(kids)? },
-        PNode::Future(e, ..) => PNode::Future(e, kids[0], kids[1]),
-        PNode::Coroutine { owner, ordinal, .. } => PNode::Coroutine { owner, ordinal, args: out.intern_list(kids)? },
-        PNode::Alias { trait_, name, .. } => PNode::Alias { trait_, name, args: out.intern_list(kids)? },
-        PNode::Opaque(k, _) => PNode::Opaque(k, out.intern_list(kids)?),
-        // A trait object's rows keep their order: substitution changes no sort key.
-        PNode::Dynamic(_) => PNode::Dynamic(out.intern_list(kids)?),
-        PNode::ExTrait(k, _) => PNode::ExTrait(k, out.intern_list(kids)?),
-        PNode::ExProj { trait_, name, args, .. } => {
-            let n = args.len as usize;
-            PNode::ExProj { trait_, name, args: out.intern_list(&kids[..n])?, term: kids[n] }
-        }
-        PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
-        | PNode::Never | PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Error | PNode::ExAuto(_)
-        | PNode::Foreign(_) => node,
-    };
-    out.intern(node)
-}
-
 /// Exact structural equality of two erased portable types across two tables (including `Param`,
 /// `ConstParam`, `Opaque`, `Alias`; never equating `Infer`/`Error`). Bounded by `MOST_NODES`.
 fn exact_equal(at: PTys<'_>, a: PTy, bt: PTys<'_>, b: PTy, alloc: Alloc<'_>) -> Result<bool, CheckError> {
-    let mut stack: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
-    let mut ka: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    let mut kb: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    stack.push((a, b));
+    let mut stack = crate::scratch_vec::<(PTy, PTy)>(alloc);
+    let mut ka = crate::scratch_vec::<PTy>(alloc);
+    let mut kb = crate::scratch_vec::<PTy>(alloc);
+    with alloc = alloc { stack.try_push((a, b)) }.map_err(|r| table_alloc(r.why))?;
     let mut steps = 0u32;
     while let Some((x, y)) = stack.pop() {
         steps += 1;
@@ -2067,19 +2051,25 @@ fn exact_equal(at: PTys<'_>, a: PTy, bt: PTys<'_>, b: PTy, alloc: Alloc<'_>) -> 
             (PNode::ExTrait(t1, _), PNode::ExTrait(t2, _)) => t1 == t2,
             (PNode::ExProj { trait_: t1, name: n1, .. }, PNode::ExProj { trait_: t2, name: n2, .. }) => t1 == t2 && n1 == n2,
             (PNode::ExAuto(t1), PNode::ExAuto(t2)) => t1 == t2,
-            _ => matches!((head(nx), head(ny)), (Some(hx), Some(hy)) if hx == hy),
+            (PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+                | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+                | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..), _) => matches!((head(nx), head(ny)), (Some(hx), Some(hy)) if hx == hy),
         };
         if !same_head {
             return Ok(false);
         }
         ka.clear();
         kb.clear();
-        at.children_of(nx, &mut ka)?;
-        bt.children_of(ny, &mut kb)?;
+        let remaining = idx(MOST_NODES - steps).saturating_sub(stack.len());
+        bounded_portable_children(at, nx, &mut ka, remaining, Limit::Solver, alloc)?;
+        bounded_portable_children(bt, ny, &mut kb, remaining, Limit::Solver, alloc)?;
         if ka.len() != kb.len() {
             return Ok(false);
         }
-        stack.extend(ka.iter().copied().zip(kb.iter().copied()));
+        with alloc = alloc { stack.try_extend_from_iter(ka.iter().copied().zip(kb.iter().copied())) }.map_err(table_alloc)?;
     }
     Ok(true)
 }
@@ -2087,7 +2077,6 @@ fn exact_equal(at: PTys<'_>, a: PTy, bt: PTys<'_>, b: PTy, alloc: Alloc<'_>) -> 
 /// Scan `clauses` (in `src`, optionally substituting `Param(i)` from `subst`) for either a
 /// projection equality matching `(at, an, aps)` (returning its instantiated RHS in `out`), or
 /// trait bounds whose `Self` argument belongs to `chain` (enqueueing them onto `work`).
-#[allow(clippy::too_many_arguments)]
 fn scan_proj_clauses<'a>(
     src: PTys<'_>,
     clauses: &[PClause],
@@ -2095,17 +2084,17 @@ fn scan_proj_clauses<'a>(
     at: ItemKey,
     an: Name,
     aps: &[PTy],
-    chain: &[PTy],
+    chain: &[Option<PTy>; 8],
     inert: Inert,
     out: &mut PortableTys<'a>,
-    work: &mut Vec<(ItemKey, List), Alloc<'a>>,
+    work: &mut blaze_own::cap::Vec<(ItemKey, List)>,
     visited: &mut HashMap<(ItemKey, List), (), Alloc<'a>>,
-    scratch: &mut Vec<PTy, Alloc<'a>>,
+    scratch: &mut blaze_own::cap::Vec<PTy>,
     limit: usize,
     alloc: Alloc<'a>,
 ) -> Result<Option<PTy>, CheckError> {
     let sub_len = match subst {
-        Some(s) => u32::try_from(s.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
+        Some(s) => crate::table_index(s.len())?,
         None => 0,
     };
     for &clause in clauses {
@@ -2119,14 +2108,14 @@ fn scan_proj_clauses<'a>(
                     }
                     let c0 = copy_into(src, p0, Params::Substitute(sub_args), out, alloc)?;
                     let want_proj = pt == at && pn == an && plist.len() == aps.len() && Some(&c0) == aps.first();
-                    let want_work = !inert.has(pt) && work.len() < limit && chain.contains(&c0);
+                    let want_work = !inert.has(pt) && work.len() < limit && chain.contains(&Some(c0));
                     if !want_proj && !want_work {
                         continue;
                     }
                     scratch.clear();
-                    scratch.push(c0);
+                    with alloc = alloc { scratch.try_push(c0) }.map_err(|r| table_alloc(r.why))?;
                     for &p in plist.iter().skip(1) {
-                        scratch.push(copy_into(src, p, Params::Substitute(sub_args), out, alloc)?);
+                        with alloc = alloc { scratch.try_push(copy_into(src, p, Params::Substitute(sub_args), out, alloc)?) }.map_err(|r| table_alloc(r.why))?;
                     }
                     if want_proj && scratch.as_slice() == aps && params_in_bounds(src, &[term], sub_len, alloc)? {
                         return Ok(Some(copy_into(src, term, Params::Substitute(sub_args), out, alloc)?));
@@ -2134,7 +2123,7 @@ fn scan_proj_clauses<'a>(
                     if want_work {
                         let list = out.intern_list(scratch)?;
                         if visited.insert((pt, list), ()).is_none() {
-                            work.push((pt, list));
+                            with alloc = alloc { work.try_push((pt, list)) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                 } else {
@@ -2152,7 +2141,7 @@ fn scan_proj_clauses<'a>(
                     }
                     if !inert.has(pt) && work.len() < limit {
                         let mut in_chain = false;
-                        for &ch in chain {
+                        for &ch in chain.iter().flatten() {
                             if exact_equal(src, p0, out.view(), ch, alloc)? {
                                 in_chain = true;
                                 break;
@@ -2161,11 +2150,11 @@ fn scan_proj_clauses<'a>(
                         if in_chain {
                             scratch.clear();
                             for &p in plist {
-                                scratch.push(copy_into(src, p, Params::Preserve, out, alloc)?);
+                                with alloc = alloc { scratch.try_push(copy_into(src, p, Params::Preserve, out, alloc)?) }.map_err(|r| table_alloc(r.why))?;
                             }
                             let list = out.intern_list(scratch)?;
                             if visited.insert((pt, list), ()).is_none() {
-                                work.push((pt, list));
+                                with alloc = alloc { work.try_push((pt, list)) }.map_err(|r| table_alloc(r.why))?;
                             }
                         }
                     }
@@ -2182,21 +2171,21 @@ fn scan_proj_clauses<'a>(
                         continue;
                     }
                     let c0 = copy_into(src, c0_raw, Params::Substitute(sub_args), out, alloc)?;
-                    if !chain.contains(&c0) {
+                    if !chain.contains(&Some(c0)) {
                         continue;
                     }
                     scratch.clear();
-                    scratch.push(c0);
+                    with alloc = alloc { scratch.try_push(c0) }.map_err(|r| table_alloc(r.why))?;
                     for &p in clist.iter().skip(1) {
-                        scratch.push(copy_into(src, p, Params::Substitute(sub_args), out, alloc)?);
+                        with alloc = alloc { scratch.try_push(copy_into(src, p, Params::Substitute(sub_args), out, alloc)?) }.map_err(|r| table_alloc(r.why))?;
                     }
                     let list = out.intern_list(scratch)?;
                     if visited.insert((ct, list), ()).is_none() {
-                        work.push((ct, list));
+                        with alloc = alloc { work.try_push((ct, list)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 } else {
                     let mut in_chain = false;
-                    for &ch in chain {
+                    for &ch in chain.iter().flatten() {
                         if exact_equal(src, c0_raw, out.view(), ch, alloc)? {
                             in_chain = true;
                             break;
@@ -2205,16 +2194,17 @@ fn scan_proj_clauses<'a>(
                     if in_chain {
                         scratch.clear();
                         for &p in clist {
-                            scratch.push(copy_into(src, p, Params::Preserve, out, alloc)?);
+                            with alloc = alloc { scratch.try_push(copy_into(src, p, Params::Preserve, out, alloc)?) }.map_err(|r| table_alloc(r.why))?;
                         }
                         let list = out.intern_list(scratch)?;
                         if visited.insert((ct, list), ()).is_none() {
-                            work.push((ct, list));
+                            with alloc = alloc { work.try_push((ct, list)) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                 }
             }
-            _ => {}
+            PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+            | PClause::ForFields { .. } | PClause::RowLacks { .. } => {}
         }
     }
     Ok(None)

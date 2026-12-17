@@ -8,7 +8,7 @@ use blaze_cad_mesh::MeshView;
 use blaze_int::idx;
 use blaze_math::{Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Area, Length};
 
@@ -17,7 +17,7 @@ use crate::dfm::{
     detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m, validate_opts, with_tri_geom,
     with_triangle_adjacency,
 };
-use crate::{PrintError, len_u32, push};
+use crate::{PrintError, len_u32, push, work_vec};
 
 /// Planted-bug controls for [`auto_orient`] testing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,17 +124,26 @@ pub fn auto_orient_planted(
     plant: impl Planted<OrientPlant>,
 ) -> Result<OrientResult, PrintError> {
     validate_opts("auto_orient", &view, &opts.dfm)?;
+    let w = opts.weights;
+    let weights = [
+        w.floating_island, w.unsupported_ceiling, w.out_of_volume, w.overhang_area_cm2,
+        w.z_height_mm, w.bed_contact_cm2, w.stability, w.ams_swap,
+    ];
+    if !weights.iter().all(|value| value.is_finite()) {
+        return Err(PrintError::Argument { function: "auto_orient", arg: "weights", accepted: "finite weights" });
+    }
+    let max_cands = idx(opts.dfm.limits.most_orient_candidates);
+    if max_cands == 0 {
+        return Err(PrintError::LimitExceeded { what: "orientation candidates", got: 1, most: 0 });
+    }
 
     with_triangle_adjacency(&view, scratch, |adj| {
-        let max_cands = idx(opts.dfm.limits.most_orient_candidates.max(1));
-
         // Build deterministic candidate up-axes: 6 axis-aligned first (index 0 = +Z identity), then
         // area-weighted principal face normals (putting each major flat face down on the build plate).
-        let mut up_axes: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
-        up_axes.try_reserve_exact(max_cands)?;
+        let mut up_axes = work_vec::<Vec3>(0, scratch)?;
 
-        let axis_defaults = [
-            Vec3::new(0.0, 0.0, 1.0),
+        let identity_up = Vec3::new(0.0, 0.0, 1.0);
+        let other_axes = [
             Vec3::new(0.0, 0.0, -1.0),
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(-1.0, 0.0, 0.0),
@@ -142,41 +151,30 @@ pub fn auto_orient_planted(
             Vec3::new(0.0, -1.0, 0.0),
         ];
 
-        if plant.has(OrientPlant::IdentityOnly) {
-            push(&mut up_axes, axis_defaults[0])?;
-        } else {
-            for &ax in &axis_defaults {
+        push(scratch, &mut up_axes, identity_up)?;
+        if !plant.has(OrientPlant::IdentityOnly) {
+            for ax in other_axes {
                 if up_axes.len() < max_cands {
-                    push(&mut up_axes, ax)?;
+                    push(scratch, &mut up_axes, ax)?;
                 }
             }
             collect_principal_face_up_axes(&view, opts.principal_normals, max_cands, &mut up_axes, scratch)?;
         }
 
-        let mut orig_eval: Option<CandidateEval> = None;
-        let mut best_eval: Option<CandidateEval> = None;
+        let orig = evaluate_candidate(&view, &adj, Mat3::IDENTITY, &opts, scratch)?;
+        let mut best = orig;
         let mut best_rot = Mat3::IDENTITY;
-        let mut best_up = Vec3::new(0.0, 0.0, 1.0);
+        let mut best_up = identity_up;
 
-        for (ci, &up) in up_axes.iter().enumerate() {
-            let rot = if ci == 0 { Mat3::IDENTITY } else { rotation_align_to_plus_z(up) };
+        for &up in up_axes.iter().skip(1) {
+            let rot = rotation_align_to_plus_z(up);
             let eval = evaluate_candidate(&view, &adj, rot, &opts, scratch)?;
-            if ci == 0 {
-                orig_eval = Some(eval);
-                best_eval = Some(eval);
+            if eval.score + 1e-9 < best.score {
+                best = eval;
                 best_rot = rot;
                 best_up = up;
-            } else if let Some(prev) = best_eval {
-                if eval.score + 1e-9 < prev.score {
-                    best_eval = Some(eval);
-                    best_rot = rot;
-                    best_up = up;
-                }
             }
         }
-
-        let orig = orig_eval.unwrap_or(CandidateEval::ZERO);
-        let best = best_eval.unwrap_or(orig);
 
         Ok(OrientResult {
             best_rotation: best_rot,
@@ -211,19 +209,6 @@ struct CandidateEval {
     filament_swaps: u32,
 }
 
-impl CandidateEval {
-    const ZERO: CandidateEval = CandidateEval {
-        score: 0.0,
-        overhang_area: Area::ZERO,
-        islands: 0,
-        unsupported_ceilings: 0,
-        height: Length::ZERO,
-        bed_contact: Area::ZERO,
-        tip_over_ratio: 0.0,
-        filament_swaps: 0,
-    };
-}
-
 fn evaluate_candidate(
     view: &MeshView<'_>,
     adj: &TriAdjacencyView<'_>,
@@ -233,12 +218,12 @@ fn evaluate_candidate(
 ) -> Result<CandidateEval, PrintError> {
     let dfm = &opts.dfm;
     let w = &opts.weights;
-    with_tri_geom(view, rot, dfm.bed_placement, dfm.printer, scratch, |geom| {
+    with_tri_geom(view, rot, dfm.bed_placement, dfm.printer, false, scratch, |geom| {
         let layer_h_m = effective_layer_height_m(dfm);
         let plate_tol_m = dfm.plate_tolerance.as_m().max(0.0);
 
         // Use the audit's span tolerance and keep-out zones after rotation and placement.
-        let volume = check_build_volume(&geom, dfm.printer);
+        let volume = check_build_volume(&geom, dfm.printer)?;
         let fits = volume.fits_volume && volume.exclusion_hits == 0;
 
         let ovh = check_overhangs(&geom, dfm.material, plate_tol_m);
@@ -280,6 +265,13 @@ fn evaluate_candidate(
             + stability_pen
             + swap_pen
             - contact_cm2 * w.bed_contact_cm2;
+        if !score.is_finite() {
+            return Err(PrintError::Argument {
+                function: "auto_orient",
+                arg: "weights",
+                accepted: "weights yielding a finite objective score for every candidate",
+            });
+        }
 
         Ok(CandidateEval {
             score,
@@ -306,7 +298,7 @@ fn collect_principal_face_up_axes(
     view: &MeshView<'_>,
     max_principal: u32,
     max_total: usize,
-    out_up_axes: &mut Vec<Vec3, Alloc<'_>>,
+    out_up_axes: &mut Vec<Vec3>,
     scratch: Alloc<'_>,
 ) -> Result<(), PrintError> {
     if max_principal == 0 || out_up_axes.len() >= max_total {
@@ -316,11 +308,10 @@ fn collect_principal_face_up_axes(
     const CLUSTER_COS: f64 = 0.996_194_698_091_745_5;
     const MAX_CLUSTERS: usize = 64;
 
-    let mut clusters: Vec<NormalCluster, Alloc<'_>> = Vec::new_in(scratch);
-    clusters.try_reserve_exact(MAX_CLUSTERS)?;
+    let mut clusters = work_vec::<NormalCluster>(MAX_CLUSTERS, scratch)?;
 
     for t in 0..view.triangle_count() {
-        let [p0, p1, p2] = view.corners(blaze_cad_mesh::TriId(t)).map(crate::dfm::mesh_point);
+        let [p0, p1, p2] = crate::dfm::mesh_corners(view, t)?;
         let cr = (p1 - p0).cross(p2 - p0);
         let len = cr.length();
         if !(len > 1e-12 && len.is_finite()) {
@@ -342,7 +333,7 @@ fn collect_principal_face_up_axes(
             }
         }
         if !merged && clusters.len() < MAX_CLUSTERS {
-            push(&mut clusters, NormalCluster { dir: n, area })?;
+            push(scratch, &mut clusters, NormalCluster { dir: n, area })?;
         }
     }
 
@@ -364,7 +355,7 @@ fn collect_principal_face_up_axes(
         let cand_up = -cl.dir;
         let dup = out_up_axes.iter().any(|existing| existing.dot(cand_up) >= CLUSTER_COS);
         if !dup {
-            push(out_up_axes, cand_up)?;
+            push(scratch, out_up_axes, cand_up)?;
             added += 1;
         }
     }

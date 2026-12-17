@@ -10,9 +10,10 @@
 //! `#[allow(blaze::compile_in_loop)]` / `#[expect(blaze::compile_in_loop)]` /
 //! `#![allow(blaze::compile_in_loop)]`.
 
-use crate::rules::scope_track::{is_locally_allowed, matching_angle_close, path_start};
+use crate::loop_tokens::constructor_target;
+use crate::rules::scope_track::{is_locally_allowed, path_start};
 use crate::rules::{Kind, Module, Sink, View};
-use crate::sequences::{W_NEW, W_NEW_IN};
+use crate::sequences::W_NEW_IN;
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -20,13 +21,13 @@ pub(crate) const RULE: Module = Module {
     template: Template::CompileInLoop,
     name: "compile-in-loop",
     lint: "compile_in_loop",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "compile-in-loop",
         message: "compiling a pattern/automaton inside a loop rebuilds the state machine every \
                   iteration: hoist pattern compilation outside the loop (or use a compile-time \
-                  `bstd::automaton` DFA; `#[allow(blaze::compile_in_loop)]` to silence)",
+                  `bstd::automaton` DFA)",
     }],
 };
 
@@ -40,7 +41,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if tok.after_dot() || tok.is_decl_name() {
         return;
     }
-    let Some(method_idx) = ctor_call_end(view, i) else {
+    let Some(method_idx) = constructor_target(view, i, W_NEW_IN) else {
         return;
     };
     if is_locally_allowed(view, i, "compile_in_loop") {
@@ -48,31 +49,6 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     }
     let start = path_start(view, i);
     sink.report(view.span(start, method_idx), COMPILE_IN_LOOP);
-}
-
-/// If token `i` (`Pattern`, `Regex`, `RegexSet`, `Glob`, `Finder`, `AhoCorasick`) is followed by
-/// `::new(` or `::new_in(` (with optional turbofish `::<...>::new(` / `::new_in(`), returns the
-/// token index of `new`/`new_in`.
-fn ctor_call_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
-    if !view.colons(i + 1) {
-        return None;
-    }
-    let method_idx = if view.punct(i + 3, b'<') {
-        let gt = matching_angle_close(view, i + 3)?;
-        if !view.colons(gt + 1) {
-            return None;
-        }
-        gt + 3
-    } else {
-        i + 3
-    };
-    if view.tok(method_idx).is_some_and(|t| matches!(t.word(), W_NEW | W_NEW_IN))
-        && view.punct(method_idx + 1, b'(')
-    {
-        Some(method_idx)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -102,14 +78,21 @@ mod tests {
     }
 
     #[test]
+    fn pipe_invokes_constructor_but_a_path_alone_does_not() {
+        let text = "fn f() { loop { s |> ::regex::Regex::new; let p = Pattern::new;
+            comptime { s |> Finder::new; } s |> Glob::new::other; } }";
+        assert_eq!(found(R, text, FILE), [("compile-in-loop", "regex::Regex::new")]);
+    }
+
+    #[test]
     fn flags_pattern_compilation_inside_all_loop_kinds() {
         assert!(
             found(R, "fn f(xs: &[&str]) { for s in xs { let p = Pattern::new(\"foo*\"); let _ = p.matches(s); } }", FILE)
                 == [("compile-in-loop", "Pattern::new")]
         );
         assert!(
-            found(R, "fn f(xs: &[&str], a: Alloc<'_>) { for s in xs { let _ = bstd::pat::Pattern::new_in(\"a*\", a); } }", FILE)
-                == [("compile-in-loop", "bstd::pat::Pattern::new_in")]
+            found(R, "fn f(xs: &[&str], a: Alloc<'_>) { for s in xs { let _ = bstd::glob::Pattern::new_in(\"a*\", a); } }", FILE)
+                == [("compile-in-loop", "bstd::glob::Pattern::new_in")]
         );
         assert!(
             found(R, "fn f(xs: &[&str]) { while next() { let _ = regex::Regex::new(\"[a-z]+\"); } }", FILE)
@@ -140,7 +123,7 @@ mod tests {
         assert!(out.list.len() == 1);
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("hoist"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("#[allow(blaze::compile_in_loop)]"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("bstd::automaton"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -154,6 +137,7 @@ mod tests {
                 "fn f() { let _ = Pattern::new(\"*\"); let _ = RegexSet::new([\"a\"]); let _ = Glob::new(\"*.rs\"); let _ = AhoCorasick::new([\"a\"]); }",
                 // `for` iterator expression runs once before the loop body.
                 "fn f(s: &str) { for m in Regex::new(\"a\").unwrap().find_iter(s) { let _ = m; } }",
+                "fn unroll() { inline for f in fields { let _ = Regex::new(f.name); } }",
                 // `impl Trait for Type`, `for<'a>`, `for const` are not runtime loops.
                 "impl Foo for Bar { fn f() { let _ = Regex::new(\"a\"); } }",
                 "fn f<F: for<'a> Fn(&'a str)>() { let _ = Glob::new(\"*.rs\"); }",

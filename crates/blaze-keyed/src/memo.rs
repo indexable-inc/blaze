@@ -26,15 +26,17 @@
 
 use alloc::vec::Vec;
 use alloc::alloc::Global;
+use alloc::collections::BTreeMap;
+use core::any::TypeId;
 
 use blaze_format::Aligned;
 use blaze_ids::ContentId;
 
 use crate::{
     Plant,
-    kind::{Keep, Key, Kind, Mark, Tag},
+    kind::{Keep, Key, Kind, Mark},
     planted,
-    proof::Holds,
+    proof::Hit,
 };
 
 /// A crate's arena: the unit index of the request's plan.
@@ -54,10 +56,9 @@ pub trait Memo {
     /// The record of kind `K` under `key`, 16-aligned, if this memo holds it.
     fn get<K: Kind>(&self, arena: Arena, key: &Key<K>) -> Option<&[u8]>;
 
-    /// Offers `record`, proved in the asking request (`holds`: read under its key, verified, or
-    /// written), so nothing unproved is kept. What `get` answers in a later request is checked
-    /// once there, by its key ([`crate::proof::hit`]).
-    fn keep<K: Kind>(&mut self, arena: Arena, holds: &Holds<'_, K>, record: &[u8]);
+    /// Keep exactly the bytes proved in the asking request. A detached proof
+    /// cannot authorize a different buffer. A later request checks its own hit.
+    fn keep<K: Kind>(&mut self, arena: Arena, hit: &Hit<'_, '_, K>);
 
     /// Drops everything of `arena`, wholesale: a crate whose files changed, or a dependent whose
     /// imported digests changed. Always safe.
@@ -81,7 +82,7 @@ impl Memo for RecordsOnly {
     }
 
     #[inline(always)]
-    fn keep<K: Kind>(&mut self, _arena: Arena, _holds: &Holds<'_, K>, _record: &[u8]) {}
+    fn keep<K: Kind>(&mut self, _arena: Arena, _hit: &Hit<'_, '_, K>) {}
 
     #[inline(always)]
     fn drop_arena(&mut self, _arena: Arena) {}
@@ -95,8 +96,8 @@ impl Memo for RecordsOnly {
 }
 
 struct Table {
-    /// Sorted by (tag, key).
-    entries: Vec<(Tag, ContentId, Aligned), Global>,
+    /// Private to this process. Distinct kinds can declare the same wire tag.
+    entries: Vec<(TypeId, ContentId, Aligned), Global>,
     bytes: u64,
     /// The planted bug's route: the last mark kept, by arena rather than by key.
     last_manifest: Option<usize>,
@@ -104,22 +105,21 @@ struct Table {
 
 /// A bounded table per arena.
 pub struct Resident {
-    arenas: Vec<Table, Global>,
+    // Arena IDs can be sparse, even when the record budget is tiny.
+    arenas: BTreeMap<Arena, Table>,
     cap_bytes: u64,
     bytes: u64,
 }
 
 impl Resident {
     pub fn new(cap_bytes: u64) -> Resident {
-        Resident { arenas: Vec::new_in(Global), cap_bytes, bytes: 0 }
+        Resident { arenas: BTreeMap::new(), cap_bytes, bytes: 0 }
     }
 
     fn table(&mut self, arena: Arena) -> &mut Table {
-        let at = arena as usize;
-        while self.arenas.len() <= at {
-            self.arenas.push(Table { entries: Vec::new_in(Global), bytes: 0, last_manifest: None });
-        }
-        &mut self.arenas[at]
+        self.arenas.entry(arena).or_insert_with(|| Table {
+            entries: Vec::new_in(Global), bytes: 0, last_manifest: None,
+        })
     }
 }
 
@@ -127,24 +127,25 @@ impl Memo for Resident {
     const NAME: &'static str = "resident";
 
     fn get<K: Kind>(&self, arena: Arena, key: &Key<K>) -> Option<&[u8]> {
-        let table = self.arenas.get(arena as usize)?;
-        let wanted = (K::TAG, key.id());
-        match table.entries.binary_search_by(|(tag, id, _)| (*tag, *id).cmp(&wanted)) {
-            Ok(at) => Some(&*table.entries[at].2),
-            Err(_) if planted(Plant::StaleResident) && K::TAG == Mark::TAG => {
-                table.last_manifest.map(|at| &*table.entries[at].2)
+        let table = self.arenas.get(&arena)?;
+        let wanted = (TypeId::of::<K>(), key.id());
+        match table.entries.binary_search_by(|(kind, id, _)| (*kind, *id).cmp(&wanted)) {
+            Ok(at) => Some(&*table.entries.get(at)?.2),
+            Err(_) if planted(Plant::StaleResident) && wanted.0 == TypeId::of::<Mark>() => {
+                Some(&*table.entries.get(table.last_manifest?)?.2)
             }
             Err(_) => None,
         }
     }
 
-    fn keep<K: Kind>(&mut self, arena: Arena, holds: &Holds<'_, K>, record: &[u8]) {
-        let key = holds.key();
+    fn keep<K: Kind>(&mut self, arena: Arena, hit: &Hit<'_, '_, K>) {
         if K::KEEP == Keep::Disk {
             return;
         }
-        let len = record.len() as u64;
-        if self.bytes + len > self.cap_bytes {
+        let key = hit.holds().key();
+        let record = hit.bytes();
+        let len = crate::wide(record.len());
+        if len > self.cap_bytes - self.bytes {
             // Over the bound: every arena goes, wholesale; they refill from the store.
             self.arenas.clear();
             self.bytes = 0;
@@ -153,15 +154,15 @@ impl Memo for Resident {
             }
         }
         let table = self.table(arena);
-        let wanted = (K::TAG, key.id());
-        let Err(at) = table.entries.binary_search_by(|(tag, id, _)| (*tag, *id).cmp(&wanted)) else {
+        let wanted = (TypeId::of::<K>(), key.id());
+        let Err(at) = table.entries.binary_search_by(|(kind, id, _)| (*kind, *id).cmp(&wanted)) else {
             return;
         };
-        table.entries.insert(at, (K::TAG, key.id(), Aligned::copy_from(record)));
+        table.entries.insert(at, (wanted.0, wanted.1, Aligned::copy_from(record)));
         if let Some(last) = table.last_manifest.as_mut().filter(|last| **last >= at) {
             *last += 1;
         }
-        if K::TAG == Mark::TAG {
+        if wanted.0 == TypeId::of::<Mark>() {
             table.last_manifest = Some(at);
         }
         table.bytes += len;
@@ -169,11 +170,8 @@ impl Memo for Resident {
     }
 
     fn drop_arena(&mut self, arena: Arena) {
-        if let Some(table) = self.arenas.get_mut(arena as usize) {
+        if let Some(table) = self.arenas.remove(&arena) {
             self.bytes -= table.bytes;
-            table.entries.clear();
-            table.bytes = 0;
-            table.last_manifest = None;
         }
     }
 
@@ -202,7 +200,7 @@ impl Memo for Audit {
     }
 
     #[inline(always)]
-    fn keep<K: Kind>(&mut self, _arena: Arena, _holds: &Holds<'_, K>, _record: &[u8]) {}
+    fn keep<K: Kind>(&mut self, _arena: Arena, _hit: &Hit<'_, '_, K>) {}
 
     #[inline(always)]
     fn drop_arena(&mut self, _arena: Arena) {}
@@ -236,5 +234,33 @@ pub fn with_policy<W: WithMemo>(policy: Policy, work: W) -> W::Out {
         Policy::RecordsOnly => work.run(RecordsOnly),
         Policy::Resident { cap_bytes } => work.run(Resident::new(cap_bytes)),
         Policy::Audit => work.run(Audit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{proof, record};
+
+    #[test]
+    fn sparse_arenas_allocate_only_live_tables() {
+        let key = Key::<Mark>::from_id(ContentId([1; 32]));
+        let bytes = Aligned::copy_from(&record::write_mark(
+            &key, ContentId([2; 32]), ContentId([3; 32]), ContentId([4; 32]), Global,
+        ));
+        let len = crate::wide(bytes.len());
+        let mut memo = Resident::new(2 * len);
+        proof::scope(|snap| {
+            let hit = proof::hit(snap, key, &bytes).unwrap();
+            memo.keep(0, &hit);
+            memo.keep(u32::MAX, &hit);
+            assert_eq!(memo.arenas.len(), 2);
+            assert_eq!(memo.get(u32::MAX, &key), Some(&*bytes));
+            memo.drop_arena(u32::MAX);
+            assert_eq!(memo.arenas.len(), 1);
+            assert_eq!(memo.resident_bytes(), len);
+            assert_eq!(memo.get(0, &key), Some(&*bytes));
+            assert!(memo.get(u32::MAX, &key).is_none());
+        });
     }
 }

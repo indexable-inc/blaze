@@ -3,26 +3,58 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit `SharedAlloc`.
 
-use core::fmt::Write as _;
+use core::fmt;
 
 use bfind_expr::{
     DEFAULT_RRF_K, FieldKind, FileKind, LeafPred, NumRange, ParsedQuery, PositiveTerms,
-    QueryBranch, QueryExpr, QueryHints, RangeFilter, TimeRange, eval_bool_expr, explain_ast,
+    QueryBranch, QueryExpr, QueryHints, RangeFilter, TimeRange, ValidatedExpr, write_explain_ast,
     extract_positive_terms, parse_query_json, parse_query_str, parse_query_tab,
 };
 use bfind_extract::{CodeLang, CodeSymbol, ImageMetadata, MediaMetadata, PdfDoc, SymbolKind};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use bfind_expr::GuardedVec;
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 use blaze_search::signals::query_signature;
 
+use crate::format::{Output, RenderError};
 use crate::ignore::FileClass;
-use crate::query::{MAX_TERMS, Query, QueryTerm, TypeFilter};
+use crate::query::{MAX_EXT_FILTERS, MAX_TERMS, Query, QueryTerm, TypeFilter};
 use crate::tokenize::{
-    TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, find_token_sequence_span,
-    fold_ascii, is_compound_identifier, to_ascii_lowercase_in,
+    TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, find_literal, find_token_sequence_span,
+    fold_ascii, is_compound_identifier,
 };
 
-/// Maximum regex matching steps before aborting backtracking cleanly (rule 18: bounded progress).
-const MAX_REGEX_STEPS: usize = 50_000;
+/// Bound the aggregate work per document, including all alternations and predicates.
+const MAX_REGEX_BYTES: usize = 1024;
+
+/// The parser bounds nesting, but AND/OR and structured queries can introduce
+/// additional levels. Bound the resulting tree before DNF expansion and evaluation.
+fn check_expr(
+    expr: &QueryExpr<'_>,
+    depth: usize,
+    nodes: &mut usize,
+    regex_bytes: &mut usize,
+) -> Result<(), &'static str> {
+    if depth > 2 * bfind_expr::MAX_PARSE_DEPTH {
+        return Err("query expression is too deeply nested");
+    }
+    *nodes = nodes.checked_sub(1).ok_or("query has too many expressions")?;
+    match expr {
+        QueryExpr::And(items) | QueryExpr::Or(items) => {
+            for item in items.iter() {
+                check_expr(item, depth + 1, nodes, regex_bytes)?;
+            }
+        }
+        QueryExpr::Not(inner) | QueryExpr::Field { inner, .. } => {
+            check_expr(inner, depth + 1, nodes, regex_bytes)?;
+        }
+        QueryExpr::Regex { pattern, .. } => {
+            *regex_bytes = regex_bytes.checked_sub(pattern.len()).ok_or("regex byte limit exceeded")?;
+        }
+        QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Range(_)
+        | QueryExpr::SimilarTo { .. } => {}
+    }
+    Ok(())
+}
 
 /// Maximum words scanned during sloppy proximity phrase matching (`"a b"~5`).
 const MAX_PROX_WORDS: usize = 65_536;
@@ -31,6 +63,27 @@ const MAX_PROX_WORDS: usize = 65_536;
 #[derive(Debug)]
 pub struct QueryCompileError<'a> {
     pub message: OwnString<SharedAlloc<'a>>,
+}
+
+impl<'a> QueryCompileError<'a> {
+    fn new(alloc: SharedAlloc<'a>, reason: fmt::Arguments<'_>) -> Self {
+        let mut message = Output(OwnString::new_in(alloc));
+        // Never report a cut diagnostic as complete. An empty message lets
+        // Display explain the refusal without another allocation.
+        if message.write_fmt(reason).is_err() {
+            return Self { message: OwnString::new_in(alloc) };
+        }
+        Self { message: message.0 }
+    }
+}
+
+impl fmt::Display for QueryCompileError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.message.is_empty() {
+            return f.write_str("query compilation failed and its diagnostic could not be allocated");
+        }
+        f.write_str(self.message.as_str())
+    }
 }
 
 /// One compiled branch of a multi-branch cross-language RRF query.
@@ -49,8 +102,8 @@ pub struct CompiledBranch<'a> {
 pub struct CompiledQuery<'a> {
     /// Display/canonical query label for headers and spill files.
     pub display_query: OwnString<SharedAlloc<'a>>,
-    /// Full `bfind-expr` AST.
-    pub expr: QueryExpr<'a>,
+    /// Only the compiler may install a tree after checking its size and depth.
+    expr: ValidatedExpr<'a>,
     /// Boost weights and case-sensitivity hints.
     pub hints: QueryHints,
     /// Positive literals, sorted unique trigrams, and bounded DNF clauses.
@@ -58,7 +111,7 @@ pub struct CompiledQuery<'a> {
     /// Bridged `bfind::query::Query` feeding BM25F, trigram lookup, and NEON/SSE2 SIMD scan.
     pub legacy: Query<'a>,
     /// Optional weighted cross-language RRF branches decoded from `--query-tab` / `--query-json`.
-    pub branches: OwnVec<CompiledBranch<'a>, SharedAlloc<'a>>,
+    pub branches: GuardedVec<'a, CompiledBranch<'a>>,
     /// Reciprocal Rank Fusion smoothing constant `k` (default `60.0`).
     pub rrf_k: f32,
     /// True if every candidate must strictly satisfy `eval_bool_expr(&self.expr, ...)`.
@@ -85,7 +138,7 @@ pub struct CompiledQuery<'a> {
     /// Top-level ANDed depth range filter.
     pub depth_filter: Option<NumRange<u32>>,
     /// Top-level ANDed `lang:` filters (lowercased).
-    pub lang_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    pub lang_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     /// True if the query has any predicate that can match a file purely by metadata/range/kind
     /// even when `legacy.terms` is empty (e.g. `kind:video duration:10s..2m`, `size:>1mb`, `similar:a.png`).
     pub allows_termless_match: bool,
@@ -103,18 +156,16 @@ impl<'a> CompiledQuery<'a> {
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
         let expr = parse_query_str(input, alloc).map_err(|err| {
-            let mut message = OwnString::new_in(alloc);
-            let _ = write!(message, "query syntax error: {err}");
-            QueryCompileError { message }
+            QueryCompileError::new(alloc, format_args!("query syntax error: {err}"))
         })?;
         let hints = QueryHints { case_sensitive, ..QueryHints::DEFAULT };
-        Ok(Self::from_parsed(
+        Self::from_parsed(
             Some(input),
             ParsedQuery::single(expr, hints, alloc),
             case_sensitive,
             extra_exts,
             alloc,
-        ))
+        )
     }
 
     /// Compiles an LLM-first `--query-tab` structured query via `bfind_expr::parse_query_tab`.
@@ -125,11 +176,9 @@ impl<'a> CompiledQuery<'a> {
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
         let parsed = parse_query_tab(tab_text.as_bytes(), alloc).map_err(|err| {
-            let mut message = OwnString::new_in(alloc);
-            let _ = write!(message, "--query-tab error: {err}");
-            QueryCompileError { message }
+            QueryCompileError::new(alloc, format_args!("--query-tab error: {err}"))
         })?;
-        Ok(Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc))
+        Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc)
     }
 
     /// Compiles an LLM-first `--query-json` structured query via `bfind_expr::parse_query_json`.
@@ -140,11 +189,9 @@ impl<'a> CompiledQuery<'a> {
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
         let parsed = parse_query_json(json_text.as_bytes(), alloc).map_err(|err| {
-            let mut message = OwnString::new_in(alloc);
-            let _ = write!(message, "--query-json error: {err}");
-            QueryCompileError { message }
+            QueryCompileError::new(alloc, format_args!("--query-json error: {err}"))
         })?;
-        Ok(Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc))
+        Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc)
     }
 
     fn from_parsed(
@@ -153,7 +200,29 @@ impl<'a> CompiledQuery<'a> {
         cli_case_sensitive: bool,
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
-    ) -> Self {
+    ) -> Result<Self, QueryCompileError<'a>> {
+        let mut nodes = 4 * MAX_TERMS;
+        let mut regex_bytes = MAX_REGEX_BYTES;
+        let compile_error = |reason: &'static str| QueryCompileError::new(alloc, format_args!("{reason}"));
+        if extra_exts.len() > MAX_EXT_FILTERS {
+            return Err(compile_error("too many extension filters"));
+        }
+        let mut filter_bytes = bfind_expr::MAX_QUERY_BYTES;
+        for ext in extra_exts {
+            filter_bytes = filter_bytes.checked_sub(ext.len())
+                .ok_or_else(|| compile_error("extension filters exceed 64 KiB"))?;
+            if ext.as_str().contains('\0') {
+                return Err(compile_error("extension filter contains NUL"));
+            }
+        }
+        // Every branch is searched. Charge their combined work before extracting
+        // positive terms or copying inherited filters into any branch.
+        for expr in core::iter::once(&parsed.expr).chain(parsed.branches.iter().map(|b| &b.expr)) {
+            check_expr(expr, 1, &mut nodes, &mut regex_bytes).map_err(compile_error)?;
+        }
+        let allocation_error = |err: AllocFailure| {
+            QueryCompileError::new(alloc, format_args!("insufficient memory compiling query: {err}"))
+        };
         let case_sensitive = cli_case_sensitive || parsed.hints.case_sensitive;
         let hints = QueryHints { case_sensitive, ..parsed.hints };
         let rrf_k = if parsed.rrf_k.is_finite() && parsed.rrf_k > 0.0 {
@@ -161,47 +230,54 @@ impl<'a> CompiledQuery<'a> {
         } else {
             DEFAULT_RRF_K
         };
-        let positive = extract_positive_terms(&parsed.expr, alloc);
+        let expression_error = |err: bfind_expr::ParseError| {
+            QueryCompileError::new(alloc, format_args!("query expression: {err}"))
+        };
+        let positive = extract_positive_terms(&parsed.expr, alloc).map_err(expression_error)?;
 
         let (display_query, force_strict) = match raw_input {
             Some(input) => {
                 let mut display = OwnString::new_in(alloc);
-                let _ = display.try_push_str(input);
+                display.try_push_str(input).map_err(allocation_error)?;
                 (display, raw_uses_strict_boolean_syntax(input))
             }
-            None => (format_parsed_display(&parsed, alloc), parsed.branches.is_empty()),
+            None => {
+                let display = format_parsed_display(&parsed, alloc).map_err(|err| {
+                    QueryCompileError::new(alloc, format_args!("formatting query: {err}"))
+                })?;
+                (display, parsed.branches.is_empty())
+            }
         };
-        let display_str = raw_input.unwrap_or(display_query.as_str());
-        let mut acc = BridgeAcc::new(display_str, case_sensitive, hints, alloc);
+        let raw = OwnString::try_from_str_in(display_query.as_str(), alloc)
+            .map_err(allocation_error)?;
+        let mut acc = BridgeAcc::new(alloc, case_sensitive);
         for ext in extra_exts {
             let mut s = OwnString::new_in(alloc);
-            let _ = s.try_push_str(ext.as_str());
-            let _ = acc.ext_filters.try_push(s);
+            s.try_push_str(ext.as_str()).map_err(allocation_error)?;
+            acc.ext_filters.try_push(s).map_err(|err| allocation_error(err.why))?;
         }
 
-        acc.scan_ast(&parsed.expr, None, false, true);
+        let expr = ValidatedExpr::new(parsed.expr).map_err(expression_error)?;
+        acc.scan_ast(&expr, None, false, true).map_err(allocation_error)?;
+        if acc.ext_filters.len() > MAX_EXT_FILTERS {
+            return Err(compile_error("too many extension filters"));
+        }
 
         // Compile each weighted RRF branch cleanly, inheriting top-level extension & path filters.
-        let mut compiled_branches = OwnVec::new_in(alloc);
+        let mut compiled_branches = GuardedVec::new_in(alloc);
         for QueryBranch { terms, expr, lang, weight } in parsed.branches.into_iter() {
-            let mut branch_exts = OwnVec::new_in(alloc);
-            for ext in acc.ext_filters.iter() {
-                let mut copy = OwnString::new_in(alloc);
-                let _ = copy.try_push_str(ext.as_str());
-                let _ = branch_exts.try_push(copy);
-            }
             let mut b_compiled = Self::from_parsed(
                 Some(terms.as_str()),
                 ParsedQuery::single(expr, hints, alloc),
                 case_sensitive,
-                branch_exts.as_slice(),
+                acc.ext_filters.as_slice(),
                 alloc,
-            );
+            )?;
             // Propagate top-level path/kind/size/mtime/depth filters onto every branch.
             for pf in acc.path_filters.iter() {
                 let mut copy = OwnString::new_in(alloc);
-                let _ = copy.try_push_str(pf.as_str());
-                let _ = b_compiled.legacy.path_filters.try_push(copy);
+                copy.try_push_str(pf.as_str()).map_err(allocation_error)?;
+                b_compiled.legacy.path_filters.try_push(copy).map_err(|err| allocation_error(err.why))?;
             }
             if b_compiled.required_kinds_mask == 0 {
                 b_compiled.required_kinds_mask = acc.required_kinds_mask;
@@ -215,12 +291,12 @@ impl<'a> CompiledQuery<'a> {
             if b_compiled.depth_filter.is_none() {
                 b_compiled.depth_filter = acc.depth_filter;
             }
-            let _ = compiled_branches.try_push(CompiledBranch {
+            compiled_branches.try_push(CompiledBranch {
                 terms,
                 lang,
                 weight,
                 compiled: b_compiled,
-            });
+            }).map_err(|err| allocation_error(err.why))?;
         }
 
         // If ALL terms were stopwords, un-mark them so literal stopword searches work!
@@ -234,7 +310,7 @@ impl<'a> CompiledQuery<'a> {
             && (!acc.ext_filters.is_empty()
                 || !acc.path_filters.is_empty()
                 || acc.type_filter != TypeFilter::Any);
-        let has_termless_branch = expr_satisfiable_without_positive_terms(&parsed.expr);
+        let has_termless_branch = expr_satisfiable_without_positive_terms(&expr);
         let strict_boolean = force_strict || acc.requires_strict_eval || filter_only;
         let allows_termless_match = acc.has_metadata_or_range_filter
             || acc.similar_target.is_some()
@@ -242,7 +318,7 @@ impl<'a> CompiledQuery<'a> {
             || has_termless_branch;
 
         let legacy = Query {
-            raw: acc.raw,
+            raw,
             terms: acc.terms,
             clause_count: acc.clause_count,
             phrases: acc.phrases,
@@ -255,9 +331,9 @@ impl<'a> CompiledQuery<'a> {
             hints,
         };
 
-        Self {
+        Ok(Self {
             display_query,
-            expr: parsed.expr,
+            expr,
             hints,
             positive,
             legacy,
@@ -277,7 +353,7 @@ impl<'a> CompiledQuery<'a> {
             lang_filters: acc.lang_filters,
             allows_termless_match,
             has_termless_branch,
-        }
+        })
     }
 
     /// True if the query has no terms AND no filters/predicates/branches.
@@ -290,23 +366,26 @@ impl<'a> CompiledQuery<'a> {
     }
 
     /// Collects all unique order-independent Navboost query signatures (main query + any RRF branches).
-    pub fn query_signatures(&self, alloc: SharedAlloc<'a>) -> OwnVec<u64, SharedAlloc<'a>> {
-        let mut sigs = OwnVec::new_in(alloc);
+    pub fn try_query_signatures(
+        &self,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<GuardedVec<'a, u64>, AllocFailure> {
+        let mut sigs = GuardedVec::new_in(alloc);
         let main_sig = query_signature(self.display_query.as_str());
         if main_sig != 0 {
-            let _ = sigs.try_push(main_sig);
+            sigs.try_push(main_sig).map_err(|err| err.why)?;
         }
         let raw_sig = query_signature(self.legacy.raw.as_str());
         if raw_sig != 0 && !sigs.as_slice().contains(&raw_sig) {
-            let _ = sigs.try_push(raw_sig);
+            sigs.try_push(raw_sig).map_err(|err| err.why)?;
         }
         for b in self.branches.iter() {
             let bsig = query_signature(b.terms.as_str());
             if bsig != 0 && !sigs.as_slice().contains(&bsig) {
-                let _ = sigs.try_push(bsig);
+                sigs.try_push(bsig).map_err(|err| err.why)?;
             }
         }
-        sigs
+        Ok(sigs)
     }
 
     /// Fast zero-I/O metadata precheck (size, mtime, depth, kind, lang) before reading any file!
@@ -315,7 +394,7 @@ impl<'a> CompiledQuery<'a> {
         &self,
         is_dir: bool,
         rel_path: &str,
-        basename: &str,
+        _basename: &str,
         ext: Option<&str>,
         depth: u32,
         file_size: u64,
@@ -356,141 +435,145 @@ impl<'a> CompiledQuery<'a> {
         if !self.legacy.matches_path_filters(rel_path) {
             return false;
         }
-        let _ = basename;
         true
     }
 
     /// Formats a crisp human- and LLM-readable `--explain` plan for this compiled query.
-    pub fn format_explain(&self, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-        let mut out = OwnString::new_in(alloc);
-        let ast_str = explain_ast(&self.expr, alloc);
-        let _ = writeln!(out, "AST:        {}", ast_str.as_str());
+    pub fn try_format_explain(
+        &self,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<OwnString<SharedAlloc<'a>>, RenderError<'a>> {
+        let mut out = Output(OwnString::new_in(alloc));
+        out.write_str("AST:        ")?;
+        out.write_with(|sink| write_explain_ast(&self.expr, sink))?;
+        writeln!(out)?;
         if !self.branches.is_empty() {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "Mode:       multi-branch-rrf (k={:.0}, {} branches)",
                 self.rrf_k,
                 self.branches.len()
-            );
+            )?;
             for (bi, b) in self.branches.iter().enumerate() {
                 let lang = b.lang.as_ref().map(|l| l.as_str()).unwrap_or("any");
-                let _ = writeln!(
+                writeln!(
                     out,
                     "Branch #{}:  [lang={} weight={:.2}] {}",
                     bi + 1,
                     lang,
                     b.weight,
                     b.terms.as_str()
-                );
+                )?;
             }
         } else {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "Mode:       {}",
                 if self.strict_boolean { "strict-boolean (eval_bool_expr)" } else { "google-quorum (BM25F)" }
-            );
+            )?;
         }
 
-        let _ = write!(out, "Literals:   ");
+        write!(out, "Literals:   ")?;
         if self.positive.literals.is_empty() {
-            let _ = writeln!(out, "(none)");
+            writeln!(out, "(none)")?;
         } else {
             for (i, lit) in self.positive.literals.iter().enumerate() {
                 if i > 0 {
-                    let _ = write!(out, ", ");
+                    write!(out, ", ")?;
                 }
                 if let Some(f) = lit.field {
-                    let _ = write!(out, "{}:", f.as_str());
+                    write!(out, "{}:", f.as_str())?;
                 }
-                let _ = write!(out, "{}", lit.lower.as_str());
+                write!(out, "{}", lit.lower.as_str())?;
                 if lit.fuzzy_max_dist > 0 {
-                    let _ = write!(out, "~{}", lit.fuzzy_max_dist);
+                    write!(out, "~{}", lit.fuzzy_max_dist)?;
                 }
                 if (lit.boost - 1.0).abs() > f32::EPSILON {
-                    let _ = write!(out, "^{}", lit.boost);
+                    write!(out, "^{}", lit.boost)?;
                 }
                 if lit.required {
-                    let _ = write!(out, " [req]");
+                    write!(out, " [req]")?;
                 }
             }
-            let _ = writeln!(out);
+            writeln!(out)?;
         }
 
-        let _ = write!(out, "Trigrams:   {} (", self.positive.trigrams.len());
+        write!(out, "Trigrams:   {} (", self.positive.trigrams.len())?;
         let show = self.positive.trigrams.len().min(16);
         for (i, tri) in self.positive.trigrams.iter().take(show).enumerate() {
             if i > 0 {
-                let _ = write!(out, ", ");
+                write!(out, ", ")?;
             }
             if let Ok(s) = core::str::from_utf8(tri) {
-                let _ = write!(out, "{s:?}");
+                write!(out, "{s:?}")?;
             }
         }
         if self.positive.trigrams.len() > show {
-            let _ = write!(out, ", +{} more", self.positive.trigrams.len() - show);
+            write!(out, ", +{} more", self.positive.trigrams.len() - show)?;
         }
-        let _ = writeln!(out, ")");
+        writeln!(out, ")")?;
 
-        let _ = write!(out, "Filters:    ");
+        write!(out, "Filters:    ")?;
         let mut any_f = false;
-        let mut push_f = |label: &str, out: &mut OwnString<SharedAlloc<'a>>| {
+        let mut push_f = |label: &str, out: &mut Output<'_>| -> Result<(), AllocFailure> {
             if any_f {
-                let _ = out.try_push_str(" · ");
+                out.write_str(" · ")?;
             }
-            let _ = out.try_push_str(label);
+            out.write_str(label)?;
             any_f = true;
+            Ok(())
         };
         if !self.legacy.ext_filters.is_empty() {
-            push_f("ext", &mut out);
+            push_f("ext", &mut out)?;
         }
         if !self.legacy.path_filters.is_empty() {
-            push_f("path", &mut out);
+            push_f("path", &mut out)?;
         }
         if !self.lang_filters.is_empty() {
-            push_f("lang", &mut out);
+            push_f("lang", &mut out)?;
         }
         if self.required_kinds_mask != 0 {
-            push_f("kind", &mut out);
+            push_f("kind", &mut out)?;
         }
         if !self.legacy.excludes.is_empty() {
-            push_f("exclude", &mut out);
+            push_f("exclude", &mut out)?;
         }
         if self.size_filter.is_some() {
-            push_f("size", &mut out);
+            push_f("size", &mut out)?;
         }
         if self.mtime_filter.is_some() {
-            push_f("mtime", &mut out);
+            push_f("mtime", &mut out)?;
         }
         if self.depth_filter.is_some() {
-            push_f("depth", &mut out);
+            push_f("depth", &mut out)?;
         }
         if self.needs_code_symbols {
-            push_f("code-symbols(bfind-extract)", &mut out);
+            push_f("code-symbols(bfind-extract)", &mut out)?;
         }
         if self.needs_pdf {
-            push_f("pdf(bfind-extract)", &mut out);
+            push_f("pdf(bfind-extract)", &mut out)?;
         }
         if self.needs_video_meta {
-            push_f("video-meta(bfind-extract)", &mut out);
+            push_f("video-meta(bfind-extract)", &mut out)?;
         }
         if self.needs_image_meta {
-            push_f("image-meta(bfind-extract)", &mut out);
+            push_f("image-meta(bfind-extract)", &mut out)?;
         }
         if self.needs_subtitles {
-            push_f("subtitles(bfind-extract)", &mut out);
+            push_f("subtitles(bfind-extract)", &mut out)?;
         }
         if let Some(ref target) = self.similar_target {
             if any_f {
-                let _ = out.try_push_str(" · ");
+                out.write_str(" · ")?;
             }
-            let _ = write!(out, "similar:{} (bfind-gpu:cosine_similarity_64)", target.as_str());
+            write!(out, "similar:{} (bfind-gpu:cosine_similarity_64)", target.as_str())?;
             any_f = true;
         }
         if !any_f {
-            let _ = out.try_push_str("(none)");
+            out.write_str("(none)")?;
         }
-        let _ = writeln!(out);
-        out
+        writeln!(out)?;
+        Ok(out.0)
     }
 }
 
@@ -498,22 +581,23 @@ impl<'a> CompiledQuery<'a> {
 fn format_parsed_display<'a>(
     parsed: &ParsedQuery<'_>,
     alloc: SharedAlloc<'a>,
-) -> OwnString<SharedAlloc<'a>> {
+) -> Result<OwnString<SharedAlloc<'a>>, RenderError<'a>> {
+    let mut out = Output(OwnString::new_in(alloc));
     if parsed.branches.is_empty() {
-        return explain_ast(&parsed.expr, alloc);
+        out.write_with(|sink| write_explain_ast(&parsed.expr, sink))?;
+        return Ok(out.0);
     }
-    let mut out = OwnString::new_in(alloc);
     for (i, b) in parsed.branches.iter().enumerate() {
         if i > 0 {
-            let _ = out.try_push_str(" | ");
+            out.write_str(" | ")?;
         }
         if let Some(ref lang) = b.lang {
-            let _ = out.try_push_str(lang.as_str());
-            let _ = out.try_push(':');
+            out.write_str(lang.as_str())?;
+            out.write_char(':')?;
         }
-        let _ = out.try_push_str(b.terms.as_str());
+        out.write_str(b.terms.as_str())?;
     }
-    out
+    Ok(out.0)
 }
 
 /// Detects whether raw human CLI syntax explicitly used boolean/expressive operators.
@@ -534,13 +618,13 @@ fn raw_uses_strict_boolean_syntax(input: &str) -> bool {
 }
 
 struct BridgeAcc<'a> {
-    raw: OwnString<SharedAlloc<'a>>,
-    terms: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
+    case_sensitive: bool,
+    terms: GuardedVec<'a, QueryTerm<'a>>,
     clause_count: u16,
-    phrases: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
-    excludes: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
-    ext_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
-    path_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    phrases: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
+    excludes: GuardedVec<'a, QueryTerm<'a>>,
+    ext_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
+    path_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     type_filter: TypeFilter,
     inline_max_depth: Option<u32>,
     requires_strict_eval: bool,
@@ -554,30 +638,31 @@ struct BridgeAcc<'a> {
     size_filter: Option<NumRange<u64>>,
     mtime_filter: Option<TimeRange>,
     depth_filter: Option<NumRange<u32>>,
-    lang_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    lang_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     has_metadata_or_range_filter: bool,
     alloc: SharedAlloc<'a>,
-    _case_sensitive: bool,
-    _hints: QueryHints,
+}
+
+fn push_filter<'a>(
+    filters: &mut GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
+    text: &str,
+    alloc: SharedAlloc<'a>,
+) -> Result<(), AllocFailure> {
+    let mut filter = OwnString::try_from_str_in(text, alloc)?;
+    filter.as_mut_str().make_ascii_lowercase();
+    filters.try_push(filter).map_err(|err| err.why)
 }
 
 impl<'a> BridgeAcc<'a> {
-    fn new(
-        raw_str: &str,
-        case_sensitive: bool,
-        hints: QueryHints,
-        alloc: SharedAlloc<'a>,
-    ) -> Self {
-        let mut raw = OwnString::new_in(alloc);
-        let _ = raw.try_push_str(raw_str);
+    fn new(alloc: SharedAlloc<'a>, case_sensitive: bool) -> Self {
         Self {
-            raw,
-            terms: OwnVec::new_in(alloc),
+            case_sensitive,
+            terms: GuardedVec::new_in(alloc),
             clause_count: 0,
-            phrases: OwnVec::new_in(alloc),
-            excludes: OwnVec::new_in(alloc),
-            ext_filters: OwnVec::new_in(alloc),
-            path_filters: OwnVec::new_in(alloc),
+            phrases: GuardedVec::new_in(alloc),
+            excludes: GuardedVec::new_in(alloc),
+            ext_filters: GuardedVec::new_in(alloc),
+            path_filters: GuardedVec::new_in(alloc),
             type_filter: TypeFilter::Any,
             inline_max_depth: None,
             requires_strict_eval: false,
@@ -591,25 +676,29 @@ impl<'a> BridgeAcc<'a> {
             size_filter: None,
             mtime_filter: None,
             depth_filter: None,
-            lang_filters: OwnVec::new_in(alloc),
+            lang_filters: GuardedVec::new_in(alloc),
             has_metadata_or_range_filter: false,
             alloc,
-            _case_sensitive: case_sensitive,
-            _hints: hints,
         }
     }
 
-    fn push_term(&mut self, raw: &str, clause_id: u16, boost: f32, fuzzy_max_dist: u8) -> bool {
+    fn push_term(
+        &mut self,
+        raw: &str,
+        clause_id: u16,
+        boost: f32,
+        fuzzy_max_dist: u8,
+    ) -> Result<bool, AllocFailure> {
         if self.terms.len() >= MAX_TERMS {
-            return false;
+            return Ok(false);
         }
         if let Some(qt) =
-            QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)
+            QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)?
         {
-            let _ = self.terms.try_push(qt);
-            return true;
+            self.terms.try_push(qt).map_err(|err| err.why)?;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     fn scan_ast(
@@ -618,14 +707,14 @@ impl<'a> BridgeAcc<'a> {
         field: Option<FieldKind>,
         negated: bool,
         on_top_and: bool,
-    ) {
+    ) -> Result<(), AllocFailure> {
         match expr {
             QueryExpr::And(items) => {
                 if negated {
                     self.requires_strict_eval = true;
                 }
                 for item in items.iter() {
-                    self.scan_ast(item, field, negated, on_top_and && !negated);
+                    self.scan_ast(item, field, negated, on_top_and && !negated)?;
                 }
             }
             QueryExpr::Or(items) => {
@@ -647,7 +736,7 @@ impl<'a> BridgeAcc<'a> {
                         self.merge_required_kinds(mask);
                         self.has_metadata_or_range_filter = true;
                         self.requires_strict_eval = true;
-                        return;
+                        return Ok(());
                     }
                 }
                 if !negated && on_top_and && field == Some(FieldKind::Ext) {
@@ -655,21 +744,21 @@ impl<'a> BridgeAcc<'a> {
                         if let QueryExpr::Term { lower, .. } = item {
                             let ext = lower.as_str().trim_start_matches('.');
                             if !ext.is_empty() {
-                                let _ = self.ext_filters.try_push(to_ascii_lowercase_in(ext, self.alloc));
+                                push_filter(&mut self.ext_filters, ext, self.alloc)?;
                             }
                         }
                     }
-                    return;
+                    return Ok(());
                 }
                 if !negated && on_top_and && field == Some(FieldKind::Lang) {
                     for item in items.iter() {
                         if let QueryExpr::Term { lower, .. } = item {
-                            let _ = self.lang_filters.try_push(to_ascii_lowercase_in(lower.as_str(), self.alloc));
+                            push_filter(&mut self.lang_filters, lower.as_str(), self.alloc)?;
                         }
                     }
                     self.has_metadata_or_range_filter = true;
                     self.requires_strict_eval = true;
-                    return;
+                    return Ok(());
                 }
 
                 // Regular OR branches share one `clause_id` so BM25F + trigram index take their union!
@@ -681,15 +770,21 @@ impl<'a> BridgeAcc<'a> {
                             if *fuzzy_max_dist > 0 {
                                 self.requires_strict_eval = true;
                             }
-                            if self.push_term(raw.as_str(), cid, *boost, *fuzzy_max_dist) {
+                            if self.push_term(raw.as_str(), cid, *boost, *fuzzy_max_dist)? {
                                 added_any = true;
                             }
                         }
-                        other => {
-                            if !matches!(other, QueryExpr::Term { .. }) {
-                                self.requires_strict_eval = true;
-                            }
-                            self.scan_ast(other, field, negated, false);
+                        QueryExpr::Term { .. } => self.scan_ast(item, field, negated, false)?,
+                        QueryExpr::And(_)
+                        | QueryExpr::Or(_)
+                        | QueryExpr::Not(_)
+                        | QueryExpr::Field { .. }
+                        | QueryExpr::Phrase { .. }
+                        | QueryExpr::Regex { .. }
+                        | QueryExpr::Range(_)
+                        | QueryExpr::SimilarTo { .. } => {
+                            self.requires_strict_eval = true;
+                            self.scan_ast(item, field, negated, false)?;
                         }
                     }
                 }
@@ -700,14 +795,14 @@ impl<'a> BridgeAcc<'a> {
             QueryExpr::Not(inner) => {
                 if !negated && on_top_and && field.is_none() {
                     if let QueryExpr::Term { raw, fuzzy_max_dist: 0, .. } = inner.as_ref() {
-                        if let Some(qt) = QueryTerm::new(raw.as_str(), 0, self.alloc) {
-                            let _ = self.excludes.try_push(qt);
+                        if let Some(qt) = QueryTerm::new(raw.as_str(), 0, self.alloc)? {
+                            self.excludes.try_push(qt).map_err(|err| err.why)?;
                         }
-                        return;
+                        return Ok(());
                     }
                 }
                 self.requires_strict_eval = true;
-                self.scan_ast(inner, field, !negated, false);
+                self.scan_ast(inner, field, !negated, false)?;
             }
             QueryExpr::Field { field: f, inner } => {
                 match f {
@@ -755,11 +850,11 @@ impl<'a> BridgeAcc<'a> {
                         }
                     }
                 }
-                self.scan_ast(inner, Some(*f), negated, on_top_and);
+                self.scan_ast(inner, Some(*f), negated, on_top_and)?;
             }
             QueryExpr::Term { raw, lower, fuzzy_max_dist, boost, .. } => {
                 if negated {
-                    return;
+                    return Ok(());
                 }
                 if *fuzzy_max_dist > 0 {
                     self.requires_strict_eval = true;
@@ -769,26 +864,20 @@ impl<'a> BridgeAcc<'a> {
                         for part in lower.as_str().split(',') {
                             let e = part.trim().trim_start_matches('.');
                             if !e.is_empty() {
-                                let _ = self.ext_filters.try_push(to_ascii_lowercase_in(e, self.alloc));
+                                push_filter(&mut self.ext_filters, e, self.alloc)?;
                             }
                         }
                     }
-                    Some(FieldKind::Path) if on_top_and => {
+                    Some(FieldKind::Path | FieldKind::Dir) if on_top_and => {
                         let p = lower.as_str().trim();
                         if !p.is_empty() {
-                            let _ = self.path_filters.try_push(to_ascii_lowercase_in(p, self.alloc));
-                        }
-                    }
-                    Some(FieldKind::Dir) if on_top_and => {
-                        let p = lower.as_str().trim();
-                        if !p.is_empty() {
-                            let _ = self.path_filters.try_push(to_ascii_lowercase_in(p, self.alloc));
+                            push_filter(&mut self.path_filters, p, self.alloc)?;
                         }
                     }
                     Some(FieldKind::Lang) if on_top_and => {
                         let l = lower.as_str().trim();
                         if !l.is_empty() {
-                            let _ = self.lang_filters.try_push(to_ascii_lowercase_in(l, self.alloc));
+                            push_filter(&mut self.lang_filters, l, self.alloc)?;
                         }
                     }
                     Some(FieldKind::Kind) if on_top_and => {
@@ -797,9 +886,15 @@ impl<'a> BridgeAcc<'a> {
                             match fk {
                                 FileKind::Dir => self.type_filter = TypeFilter::DirsOnly,
                                 FileKind::File => self.type_filter = TypeFilter::FilesOnly,
-                                other => {
+                                FileKind::Code
+                                | FileKind::Doc
+                                | FileKind::Pdf
+                                | FileKind::Video
+                                | FileKind::Image
+                                | FileKind::Audio
+                                | FileKind::Config => {
                                     self.type_filter = TypeFilter::FilesOnly;
-                                    self.merge_required_kinds(file_kind_bit(other));
+                                    self.merge_required_kinds(file_kind_bit(fk));
                                     self.requires_strict_eval = true;
                                 }
                             }
@@ -811,32 +906,51 @@ impl<'a> BridgeAcc<'a> {
                         // Codec names (e.g. `h264`, `hevc`, `vp9`) are metadata, not file text terms.
                         self.requires_strict_eval = true;
                     }
-                    _ => {
+                    None
+                    | Some(
+                        FieldKind::Name
+                        | FieldKind::Dir
+                        | FieldKind::Path
+                        | FieldKind::Ext
+                        | FieldKind::Lang
+                        | FieldKind::Kind
+                        | FieldKind::Sym
+                        | FieldKind::Fn
+                        | FieldKind::Struct
+                        | FieldKind::Enum
+                        | FieldKind::Trait
+                        | FieldKind::Impl
+                        | FieldKind::Import
+                        | FieldKind::Def
+                        | FieldKind::Title
+                        | FieldKind::Author
+                        | FieldKind::Transcript,
+                    ) => {
                         // Positive term (free text, code symbol name, name, title, transcript, etc.)
                         // goes into `legacy.terms` so trigram lookup & BM25F score & prune at hardware speed!
                         let cid = self.clause_count;
-                        if self.push_term(raw.as_str(), cid, *boost, *fuzzy_max_dist) {
+                        if self.push_term(raw.as_str(), cid, *boost, *fuzzy_max_dist)? {
                             self.clause_count = self.clause_count.saturating_add(1);
                         }
                     }
                 }
             }
-            QueryExpr::Phrase { words, raw_lower, max_slop, boost } => {
+            QueryExpr::Phrase { raw, raw_lower, max_slop, boost, .. } => {
                 if negated {
-                    return;
+                    return Ok(());
                 }
+                let text = if self.case_sensitive { raw } else { raw_lower };
                 if *max_slop > 0 {
                     self.requires_strict_eval = true;
-                } else if !raw_lower.is_empty() {
-                    let mut p = OwnString::new_in(self.alloc);
-                    let _ = p.try_push_str(raw_lower.as_str());
-                    let _ = self.phrases.try_push(p);
+                } else if !text.is_empty() {
+                    let p = text.try_clone_in(self.alloc)?;
+                    self.phrases.try_push(p).map_err(|err| err.why)?;
                 }
-                for w in words.iter() {
+                for w in text.as_str().split_ascii_whitespace() {
                     for span in TokenIter::new(w.as_bytes()) {
                         if let Ok(tok_str) = core::str::from_utf8(span.slice(w.as_bytes())) {
                             let cid = self.clause_count;
-                            if self.push_term(tok_str, cid, *boost, 0) {
+                            if self.push_term(tok_str, cid, *boost, 0)? {
                                 self.clause_count = self.clause_count.saturating_add(1);
                             }
                         }
@@ -895,10 +1009,11 @@ impl<'a> BridgeAcc<'a> {
                 self.needs_image_meta = true;
                 self.has_metadata_or_range_filter = true;
                 let mut s = OwnString::new_in(self.alloc);
-                let _ = s.try_push_str(path.as_str());
+                s.try_push_str(path.as_str())?;
                 self.similar_target = Some(s);
             }
         }
+        Ok(())
     }
 
     fn mark_kind_needs(&mut self, fk: FileKind) {
@@ -909,7 +1024,12 @@ impl<'a> BridgeAcc<'a> {
                 self.needs_subtitles = true;
             }
             FileKind::Image => self.needs_image_meta = true,
-            _ => {}
+            FileKind::Code
+            | FileKind::Doc
+            | FileKind::Audio
+            | FileKind::Config
+            | FileKind::Dir
+            | FileKind::File => {}
         }
     }
 
@@ -1089,7 +1209,18 @@ fn expr_satisfiable_without_positive_terms(expr: &QueryExpr<'_>) -> bool {
             | FieldKind::Lang
             | FieldKind::Kind
             | FieldKind::Codec => true,
-            _ => expr_satisfiable_without_positive_terms(inner),
+            FieldKind::Name
+            | FieldKind::Sym
+            | FieldKind::Fn
+            | FieldKind::Struct
+            | FieldKind::Enum
+            | FieldKind::Trait
+            | FieldKind::Impl
+            | FieldKind::Import
+            | FieldKind::Def
+            | FieldKind::Title
+            | FieldKind::Author
+            | FieldKind::Transcript => expr_satisfiable_without_positive_terms(inner),
         },
         QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Regex { .. } => false,
     }
@@ -1122,7 +1253,7 @@ pub struct DocEvalContext<'d, 'a> {
 
 /// Evaluates `compiled.expr` strictly against `ctx` using `bfind_expr::eval_bool_expr`.
 pub fn eval_query_on_doc(compiled: &CompiledQuery<'_>, ctx: &DocEvalContext<'_, '_>) -> bool {
-    eval_bool_expr(&compiled.expr, |leaf| eval_leaf(leaf, ctx))
+    compiled.expr.eval_bool_expr(|leaf| eval_leaf(leaf, ctx))
 }
 
 fn eval_leaf(leaf: &LeafPred<'_, '_>, ctx: &DocEvalContext<'_, '_>) -> bool {
@@ -1130,8 +1261,9 @@ fn eval_leaf(leaf: &LeafPred<'_, '_>, ctx: &DocEvalContext<'_, '_>) -> bool {
         LeafPred::Term { field, raw, lower, fuzzy_max_dist, .. } => {
             eval_term_leaf(*field, raw, lower, *fuzzy_max_dist, ctx)
         }
-        LeafPred::Phrase { field, words, raw_lower, max_slop, .. } => {
-            eval_phrase_leaf(*field, words, raw_lower, *max_slop, ctx)
+        LeafPred::Phrase { field, raw, raw_lower, max_slop, .. } => {
+            let text = if ctx.case_sensitive { *raw } else { *raw_lower };
+            eval_phrase_leaf(*field, text, *max_slop, ctx)
         }
         LeafPred::Regex { field, pattern, case_insensitive } => {
             eval_regex_leaf(*field, pattern, *case_insensitive, ctx)
@@ -1269,19 +1401,18 @@ fn eval_term_leaf(
 
 fn eval_phrase_leaf(
     field: Option<FieldKind>,
-    words: &[OwnString<SharedAlloc<'_>>],
-    raw_lower: &str,
+    text: &str,
     max_slop: u16,
     ctx: &DocEvalContext<'_, '_>,
 ) -> bool {
     let check_hay = |hay: &[u8]| -> bool {
         if max_slop == 0 {
-            contains_ignore_ascii_case(hay, raw_lower.as_bytes())
+            find_literal(hay, text.as_bytes(), ctx.case_sensitive).is_some()
                 || (!ctx.case_sensitive
-                    && (find_token_sequence_span(hay, raw_lower.as_bytes()).is_some()
-                        || phrase_words_within_slop(hay, words, 0)))
+                    && (find_token_sequence_span(hay, text.as_bytes()).is_some()
+                        || phrase_words_within_slop(hay, text, 0, false)))
         } else {
-            phrase_words_within_slop(hay, words, max_slop as usize)
+            phrase_words_within_slop(hay, text, usize::from(max_slop), ctx.case_sensitive)
         }
     };
     match field {
@@ -1302,7 +1433,22 @@ fn eval_phrase_leaf(
             ctx.pdf.and_then(|p| p.author.as_ref()).is_some_and(|a| check_hay(a.as_bytes()))
                 || ctx.video.and_then(|v| v.artist.as_ref()).is_some_and(|a| check_hay(a.as_bytes()))
         }
-        _ => {
+        None
+        | Some(
+            FieldKind::Dir
+            | FieldKind::Ext
+            | FieldKind::Lang
+            | FieldKind::Kind
+            | FieldKind::Sym
+            | FieldKind::Fn
+            | FieldKind::Struct
+            | FieldKind::Enum
+            | FieldKind::Trait
+            | FieldKind::Impl
+            | FieldKind::Import
+            | FieldKind::Def
+            | FieldKind::Codec,
+        ) => {
             if check_hay(ctx.rel_path.as_bytes()) {
                 return true;
             }
@@ -1339,7 +1485,22 @@ fn eval_regex_leaf(
             ctx.pdf.and_then(|p| p.author.as_ref()).is_some_and(|a| check(a.as_bytes()))
                 || ctx.video.and_then(|v| v.artist.as_ref()).is_some_and(|a| check(a.as_bytes()))
         }
-        _ => {
+        None
+        | Some(
+            FieldKind::Dir
+            | FieldKind::Ext
+            | FieldKind::Lang
+            | FieldKind::Kind
+            | FieldKind::Sym
+            | FieldKind::Fn
+            | FieldKind::Struct
+            | FieldKind::Enum
+            | FieldKind::Trait
+            | FieldKind::Impl
+            | FieldKind::Import
+            | FieldKind::Def
+            | FieldKind::Codec,
+        ) => {
             check(ctx.rel_path.as_bytes())
                 || ctx.content_bytes.is_some_and(check)
                 || ctx.subtitle_text.is_some_and(|s| check(s.as_bytes()))
@@ -1356,7 +1517,8 @@ fn eval_range_leaf(rf: RangeFilter, ctx: &DocEvalContext<'_, '_>) -> bool {
         RangeFilter::Duration(r) => {
             ctx.video
                 .and_then(|v| v.duration_secs)
-                .is_some_and(|secs| r.matches(secs.max(0.0) as u64))
+                .is_some_and(|secs| (0.0..18_446_744_073_709_551_616.0).contains(&secs)
+                    && r.matches(crate::whole_units(secs)))
         }
         RangeFilter::Resolution(r) => {
             let h = ctx.video.and_then(|v| v.height).or_else(|| ctx.image.map(|i| i.height));
@@ -1386,7 +1548,16 @@ pub const fn symbol_matches_field(sym_kind: SymbolKind, field: FieldKind) -> boo
         FieldKind::Import => matches!(sym_kind, SymbolKind::Import),
         FieldKind::Def => !matches!(sym_kind, SymbolKind::Import),
         FieldKind::Sym => true,
-        _ => false,
+        FieldKind::Name
+        | FieldKind::Dir
+        | FieldKind::Path
+        | FieldKind::Ext
+        | FieldKind::Lang
+        | FieldKind::Kind
+        | FieldKind::Title
+        | FieldKind::Author
+        | FieldKind::Codec
+        | FieldKind::Transcript => false,
     }
 }
 
@@ -1397,10 +1568,10 @@ pub fn find_matching_symbols<'s, 'a>(
     symbols: &'s [CodeSymbol<'a>],
     max_out: usize,
     alloc: SharedAlloc<'a>,
-) -> OwnVec<&'s CodeSymbol<'a>, SharedAlloc<'a>> {
-    let mut out = OwnVec::new_in(alloc);
+) -> Result<GuardedVec<'a, &'s CodeSymbol<'a>>, AllocFailure> {
+    let mut out = GuardedVec::new_in(alloc);
     if max_out == 0 || symbols.is_empty() {
-        return out;
+        return Ok(out);
     }
     collect_matching_symbols_from_expr(
         &compiled.expr,
@@ -1410,8 +1581,8 @@ pub fn find_matching_symbols<'s, 'a>(
         symbols,
         max_out,
         &mut out,
-    );
-    out
+    )?;
+    Ok(out)
 }
 
 fn collect_matching_symbols_from_expr<'s, 'a>(
@@ -1421,25 +1592,25 @@ fn collect_matching_symbols_from_expr<'s, 'a>(
     case_sensitive: bool,
     symbols: &'s [CodeSymbol<'a>],
     max_out: usize,
-    out: &mut OwnVec<&'s CodeSymbol<'a>, SharedAlloc<'a>>,
-) {
+    out: &mut GuardedVec<'a, &'s CodeSymbol<'a>>,
+) -> Result<(), AllocFailure> {
     if out.len() >= max_out {
-        return;
+        return Ok(());
     }
     match expr {
         QueryExpr::And(items) | QueryExpr::Or(items) => {
             for item in items.iter() {
-                collect_matching_symbols_from_expr(item, field, negated, case_sensitive, symbols, max_out, out);
+                collect_matching_symbols_from_expr(item, field, negated, case_sensitive, symbols, max_out, out)?;
             }
         }
         QueryExpr::Not(inner) => {
-            collect_matching_symbols_from_expr(inner, field, !negated, case_sensitive, symbols, max_out, out);
+            collect_matching_symbols_from_expr(inner, field, !negated, case_sensitive, symbols, max_out, out)?;
         }
         QueryExpr::Field { field: f, inner } => {
-            collect_matching_symbols_from_expr(inner, Some(*f), negated, case_sensitive, symbols, max_out, out);
+            collect_matching_symbols_from_expr(inner, Some(*f), negated, case_sensitive, symbols, max_out, out)?;
         }
         QueryExpr::Term { raw, lower, fuzzy_max_dist, .. } if !negated => {
-            let Some(f) = field else { return };
+            let Some(f) = field else { return Ok(()) };
             if !matches!(
                 f,
                 FieldKind::Sym
@@ -1451,11 +1622,11 @@ fn collect_matching_symbols_from_expr<'s, 'a>(
                     | FieldKind::Import
                     | FieldKind::Def
             ) {
-                return;
+                return Ok(());
             }
             for sym in symbols.iter() {
                 if out.len() >= max_out {
-                    return;
+                    return Ok(());
                 }
                 if symbol_matches_field(sym.kind, f)
                     && match_text_bytes(
@@ -1467,13 +1638,18 @@ fn collect_matching_symbols_from_expr<'s, 'a>(
                     )
                 {
                     if !out.iter().any(|existing| existing.line_no == sym.line_no) {
-                        let _ = out.try_push(sym);
+                        out.try_push(sym).map_err(|err| err.why)?;
                     }
                 }
             }
         }
-        _ => {}
+        QueryExpr::Term { .. }
+        | QueryExpr::Phrase { .. }
+        | QueryExpr::Regex { .. }
+        | QueryExpr::Range(_)
+        | QueryExpr::SimilarTo { .. } => {}
     }
+    Ok(())
 }
 
 /// Extracts the exact 1-based line `line_no` from UTF-8/byte source `bytes`, trimmed to `<= 160` bytes.
@@ -1481,44 +1657,26 @@ pub fn extract_source_line<'a>(
     bytes: &[u8],
     line_no: u32,
     alloc: SharedAlloc<'a>,
-) -> OwnString<SharedAlloc<'a>> {
+) -> Result<OwnString<SharedAlloc<'a>>, AllocFailure> {
     let mut out = OwnString::new_in(alloc);
     if line_no == 0 || bytes.is_empty() {
-        return out;
+        return Ok(out);
     }
-    let mut cur_line = 1u32;
-    let mut start = 0usize;
-    if line_no > 1 {
-        let mut found = false;
-        for nl in blaze_memchr::memchr_iter(b'\n', bytes) {
-            cur_line += 1;
-            if cur_line == line_no {
-                start = nl + 1;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return out;
-        }
-    }
-    let rest = bytes.get(start..).unwrap_or(&[]);
-    let end = blaze_memchr::memchr(b'\n', rest).unwrap_or(rest.len());
-    let mut line = &rest[..end];
-    if line.last() == Some(&b'\r') {
-        line = &line[..line.len() - 1];
-    }
-    let trimmed = core::str::from_utf8(line).unwrap_or("").trim();
+    let Ok(index) = usize::try_from(line_no - 1) else { return Ok(out) };
+    let Some(line) = bytes.split(|&b| b == b'\n').nth(index) else { return Ok(out) };
+    let Ok(text) = core::str::from_utf8(line) else { return Ok(out) };
+    let trimmed = text.trim();
+    let limit = if trimmed.len() > 160 { 157 } else { 160 };
     let mut taken = 0usize;
     for ch in trimmed.chars() {
-        if taken + ch.len_utf8() > 160 {
-            let _ = out.try_push_str("...");
+        if taken + ch.len_utf8() > limit {
+            out.try_push_str("...")?;
             break;
         }
-        let _ = out.try_push(ch);
+        out.try_push(ch)?;
         taken += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 // ============================================================================
@@ -1537,7 +1695,7 @@ fn match_text_bytes(
     }
     if fuzzy_max_dist == 0 {
         if case_sensitive {
-            return blaze_memchr::memmem::find(haystack, raw.as_bytes()).is_some();
+            return find_literal(haystack, raw.as_bytes(), true).is_some();
         }
         if contains_ignore_ascii_case(haystack, lower.as_bytes()) {
             return true;
@@ -1554,13 +1712,8 @@ fn match_text_bytes(
         return true;
     }
     let needle = lower.as_bytes();
-    let max_d = fuzzy_max_dist.min(2) as usize;
-    let mut scanned = 0usize;
-    for span in TokenIter::new(haystack) {
-        scanned += 1;
-        if scanned > MAX_PROX_WORDS {
-            break;
-        }
+    let max_d = usize::from(fuzzy_max_dist.min(2));
+    for span in TokenIter::new(haystack).take(MAX_PROX_WORDS) {
         let tok = span.slice(haystack);
         if tok.len().abs_diff(needle.len()) <= max_d && levenshtein_ascii_ci(tok, needle, max_d) <= max_d {
             return true;
@@ -1571,330 +1724,275 @@ fn match_text_bytes(
 
 /// Bounded Myers/Wagner-Fischer Levenshtein distance (case-insensitive ASCII, early-exits > `max_dist`).
 fn levenshtein_ascii_ci(a: &[u8], b: &[u8], max_dist: usize) -> usize {
-    if a.len() > 64 || b.len() > 64 {
-        return max_dist + 1;
+    let miss = max_dist.saturating_add(1);
+    if a.len() > 64 || b.len() > 64 || a.len().abs_diff(b.len()) > max_dist {
+        return miss;
     }
-    let m = a.len();
-    let n = b.len();
-    if m.abs_diff(n) > max_dist {
-        return max_dist + 1;
+    // Keep the preceding row in place, saving the old diagonal before each write.
+    let mut row = [0u8; 64];
+    for (cell, index) in row.iter_mut().zip(1u8..) {
+        *cell = index;
     }
-    let mut prev = [0u8; 65];
-    let mut curr = [0u8; 65];
-    for j in 0..=n {
-        prev[j] = j as u8;
-    }
-    for i in 1..=m {
-        curr[0] = i as u8;
-        let mut row_min = curr[0] as usize;
-        let ca = fold_ascii(a[i - 1]);
-        for j in 1..=n {
-            let cost = u8::from(ca != fold_ascii(b[j - 1]));
-            let del = prev[j].saturating_add(1);
-            let ins = curr[j - 1].saturating_add(1);
-            let sub = prev[j - 1].saturating_add(cost);
-            let v = del.min(ins).min(sub);
-            curr[j] = v;
-            if (v as usize) < row_min {
-                row_min = v as usize;
-            }
+    let mut last = b.len();
+    for (&byte, index) in a.iter().zip(1u8..) {
+        let mut diagonal = index - 1;
+        let mut left = index;
+        let mut row_min = index;
+        for (cell, &other) in row.iter_mut().zip(b) {
+            let cost = u8::from(fold_ascii(byte) != fold_ascii(other));
+            left = left.min(*cell).saturating_add(1).min(diagonal.saturating_add(cost));
+            diagonal = *cell;
+            *cell = left;
+            row_min = row_min.min(left);
         }
-        if row_min > max_dist {
-            return max_dist + 1;
+        if usize::from(row_min) > max_dist {
+            return miss;
         }
-        prev[..=n].copy_from_slice(&curr[..=n]);
+        last = usize::from(left);
     }
-    prev[n] as usize
+    last
 }
 
-/// Checks if all phrase `words` appear in `haystack` within `max_slop` intervening words (in order).
+/// Checks if all words in `text` appear in `haystack` within `max_slop` intervening words (in order).
 fn phrase_words_within_slop(
     haystack: &[u8],
-    words: &[OwnString<SharedAlloc<'_>>],
+    text: &str,
     max_slop: usize,
+    case_sensitive: bool,
 ) -> bool {
     let mut flat: [&[u8]; 16] = [&[]; 16];
-    let mut k = 0usize;
-    for w in words.iter() {
-        let wb = w.as_bytes();
-        let mut pushed_any = false;
-        for sp in TokenIter::new(wb) {
-            if k >= flat.len() {
-                break;
-            }
-            flat[k] = sp.slice(wb);
-            k += 1;
-            pushed_any = true;
+    let mut count = 0;
+    for word in text.split_ascii_whitespace() {
+        let bytes = word.as_bytes();
+        let mut tokens = TokenIter::new(bytes).peekable();
+        if tokens.peek().is_none() && !bytes.is_empty() {
+            let Some(slot) = flat.get_mut(count) else { return false };
+            *slot = bytes;
+            count += 1;
         }
-        if !pushed_any && !wb.is_empty() && k < flat.len() {
-            flat[k] = wb;
-            k += 1;
+        for span in tokens {
+            let Some(slot) = flat.get_mut(count) else { return false };
+            *slot = span.slice(bytes);
+            count += 1;
         }
     }
-    if k == 0 {
-        return true;
+    let Some(phrase) = flat.get(..count) else { return false };
+    match phrase {
+        [] => return true,
+        [word] => return find_literal(haystack, word, case_sensitive).is_some(),
+        [_, _, ..] => {}
     }
-    if k == 1 {
-        return contains_ignore_ascii_case(haystack, flat[0]);
-    }
-    // Track the latest token index where prefix `0..=k` was matched cleanly (up to 16 phrase tokens).
-    let mut best_pos = [usize::MAX; 16];
-    let mut tok_idx = 0usize;
-
-    for span in TokenIter::new(haystack) {
-        if tok_idx >= MAX_PROX_WORDS {
-            break;
-        }
-        let tok = span.slice(haystack);
-        // Update backwards so one token doesn't advance two slots at once.
-        let mut wi = k;
-        while wi > 0 {
-            wi -= 1;
-            let wanted = flat[wi];
-            let matched = eq_ignore_ascii_case(tok, wanted)
-                || (wanted.len() >= 3 && contains_ignore_ascii_case(tok, wanted));
-            if matched {
-                if wi == 0 {
-                    best_pos[0] = tok_idx;
-                } else {
-                    let prev = best_pos[wi - 1];
-                    if prev != usize::MAX && tok_idx > prev && (tok_idx - prev - 1) <= max_slop {
-                        best_pos[wi] = tok_idx;
-                        if wi == k - 1 {
-                            return true;
-                        }
-                    }
+    // Carry the old prefix position forward so a token cannot satisfy two words.
+    let mut positions = [None; 16];
+    for (index, span) in TokenIter::new(haystack).take(MAX_PROX_WORDS).enumerate() {
+        let token = span.slice(haystack);
+        let mut preceding = None;
+        for (i, (&wanted, slot)) in phrase.iter().zip(&mut positions).enumerate() {
+            let adjacent = i == 0 || preceding.is_some_and(|prev: usize| {
+                index.checked_sub(prev).is_some_and(|distance| distance > 0 && distance - 1 <= max_slop)
+            });
+            preceding = *slot;
+            let equal = if case_sensitive { token == wanted } else { eq_ignore_ascii_case(token, wanted) };
+            if adjacent && (equal
+                || (wanted.len() >= 3 && find_literal(token, wanted, case_sensitive).is_some()))
+            {
+                if i + 1 == count {
+                    return true;
                 }
+                *slot = Some(index);
             }
         }
-        tok_idx += 1;
     }
     false
 }
 
-/// Bounded pure `#![no_std]` regex matcher over line-split UTF-8/byte text.
-/// Supports `.`, `*`, `+`, `?`, `^`, `$`, `\d`, `\w`, `\s`, escaped literals, `[abc]`/`[^a-z]`, and `|`.
+/// Byte-oriented regex matcher. Each atom has one active bit for its entire
+/// prefix, independent of how many paths reached it. The total pattern size
+/// bounds the work per byte, including character classes and alternation.
 pub fn regex_matches_any_line(pattern: &str, haystack: &[u8], case_insensitive: bool) -> bool {
-    if pattern.is_empty() {
-        return true;
-    }
-    // Handle top-level `|` alternation cleanly.
-    let mut start = 0usize;
-    let pbytes = pattern.as_bytes();
-    let mut in_class = false;
-    let mut escaped = false;
-    for (i, &b) in pbytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-        } else if b == b'[' {
-            in_class = true;
-        } else if b == b']' {
-            in_class = false;
-        } else if b == b'|' && !in_class {
-            if regex_branch_matches_lines(&pbytes[start..i], haystack, case_insensitive) {
-                return true;
-            }
-            start = i + 1;
-        }
-    }
-    regex_branch_matches_lines(&pbytes[start..], haystack, case_insensitive)
-}
-
-fn regex_branch_matches_lines(pat: &[u8], haystack: &[u8], ci: bool) -> bool {
-    let mut steps = 0usize;
-    let mut line_start = 0usize;
-    while line_start <= haystack.len() {
-        let rest = &haystack[line_start..];
-        let nl = blaze_memchr::memchr(b'\n', rest);
-        let line = match nl {
-            Some(pos) => &rest[..pos],
-            None => rest,
-        };
-        if regex_match_line(pat, line, ci, &mut steps) {
-            return true;
-        }
-        if steps >= MAX_REGEX_STEPS {
-            return false;
-        }
-        match nl {
-            Some(pos) => line_start += pos + 1,
-            None => break,
-        }
-    }
-    false
-}
-
-fn regex_match_line(pat: &[u8], line: &[u8], ci: bool, steps: &mut usize) -> bool {
-    if pat.first() == Some(&b'^') {
-        return regex_here(&pat[1..], line, ci, steps);
-    }
-    for i in 0..=line.len() {
-        if *steps >= MAX_REGEX_STEPS {
-            return false;
-        }
-        if regex_here(pat, &line[i..], ci, steps) {
-            return true;
-        }
-    }
-    false
-}
-
-fn regex_here(pat: &[u8], text: &[u8], ci: bool, steps: &mut usize) -> bool {
-    *steps += 1;
-    if *steps >= MAX_REGEX_STEPS {
+    if pattern.len() > MAX_REGEX_BYTES {
         return false;
     }
-    if pat.is_empty() {
-        return true;
-    }
-    if pat == b"$" {
-        return text.is_empty();
-    }
-    let (atom_len, atom_kind) = parse_regex_atom(pat);
-    let after_atom = &pat[atom_len..];
-    match after_atom.first() {
-        Some(&b'*') => {
-            let rest_pat = &after_atom[1..];
-            // Greedy-with-bounded-backtrack: try matching 0..=max atoms.
-            let mut max_n = 0usize;
-            while max_n < text.len() && atom_matches(atom_kind, pat, text[max_n], ci) {
-                max_n += 1;
+    let mut states = [RegexState {
+        atom: AtomKind::Any,
+        optional: false,
+        repeat: false,
+        active: false,
+    }; MAX_REGEX_BYTES];
+    let mut pat = pattern.as_bytes();
+    let mut classes_exhausted = false;
+    loop {
+        let anchored = pat.starts_with(b"^");
+        pat = pat.strip_prefix(b"^").unwrap_or(pat);
+        let mut count = 0;
+        // Consume complete atoms so escaped pipes and pipes in []|] stay literal.
+        while !pat.is_empty() && !pat.starts_with(b"|") && pat != b"$" && !pat.starts_with(b"$|") {
+            let Some((atom, tail)) = parse_regex_atom(pat, &mut classes_exhausted) else { return false };
+            let (rest, optional, repeat) = match tail {
+                [b'*', rest @ ..] => (rest, true, true),
+                [b'+', rest @ ..] => (rest, false, true),
+                [b'?', rest @ ..] => (rest, true, false),
+                rest => (rest, false, false),
+            };
+            let Some(slot) = states.get_mut(count) else { return false };
+            *slot = RegexState { atom, optional, repeat, active: false };
+            count += 1;
+            pat = rest;
+        }
+        let end_anchor = pat.starts_with(b"$");
+        pat = pat.strip_prefix(b"$").unwrap_or(pat);
+        let Some(branch) = states.get_mut(..count) else { return false };
+        for line in haystack.split(|&b| b == b'\n') {
+            let mut matched = true;
+            for state in branch.iter_mut() {
+                matched &= state.optional;
+                state.active = matched;
             }
-            let mut n = max_n;
-            loop {
-                if regex_here(rest_pat, &text[n..], ci, steps) {
+            if matched && (!end_anchor || line.is_empty()) {
+                return true;
+            }
+            let mut start = true;
+            for &byte in line {
+                // Carry the old diagonal for consumption and the new left
+                // neighbor for a zero-length transition over '?' or '*'.
+                let mut prev = start;
+                start = !anchored;
+                matched = start;
+                for state in branch.iter_mut() {
+                    let consume = prev || (state.repeat && state.active);
+                    prev = state.active;
+                    matched = (matched && state.optional)
+                        || (consume && atom_matches(state.atom, byte, case_insensitive));
+                    state.active = matched;
+                }
+                if matched && !end_anchor {
                     return true;
                 }
-                if n == 0 || *steps >= MAX_REGEX_STEPS {
-                    return false;
-                }
-                n -= 1;
+            }
+            if matched {
+                return true;
             }
         }
-        Some(&b'+') => {
-            let rest_pat = &after_atom[1..];
-            let mut max_n = 0usize;
-            while max_n < text.len() && atom_matches(atom_kind, pat, text[max_n], ci) {
-                max_n += 1;
-            }
-            let mut n = max_n;
-            while n >= 1 {
-                if regex_here(rest_pat, &text[n..], ci, steps) {
-                    return true;
-                }
-                if *steps >= MAX_REGEX_STEPS {
-                    return false;
-                }
-                n -= 1;
-            }
-            false
-        }
-        Some(&b'?') => {
-            let rest_pat = &after_atom[1..];
-            if !text.is_empty() && atom_matches(atom_kind, pat, text[0], ci) {
-                if regex_here(rest_pat, &text[1..], ci, steps) {
-                    return true;
-                }
-            }
-            regex_here(rest_pat, text, ci, steps)
-        }
-        _ => {
-            if !text.is_empty() && atom_matches(atom_kind, pat, text[0], ci) {
-                regex_here(after_atom, &text[1..], ci, steps)
-            } else {
-                false
-            }
-        }
+        let Some(next) = pat.strip_prefix(b"|") else { return false };
+        pat = next;
     }
 }
 
 #[derive(Clone, Copy)]
-enum AtomKind {
+struct RegexState<'a> {
+    atom: AtomKind<'a>,
+    optional: bool,
+    repeat: bool,
+    active: bool,
+}
+
+#[test]
+fn regex_alternation_respects_class_and_escape_boundaries() {
+    assert!(regex_matches_any_line(r"^[]|]+x$|^a\|b$", b"]|x", false));
+    assert!(regex_matches_any_line(r"^[]|]+x$|^a\|b$", b"a|b", false));
+    assert!(!regex_matches_any_line(r"^[]|]+x$|^a\|b$", b"a", false));
+}
+
+#[test]
+fn regex_keeps_all_reachable_prefixes_without_backtracking() {
+    let pattern = "^a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*ab?$";
+    assert!(!regex_matches_any_line(pattern, b"aaaaaaaaaaaaaaaaaaaaac", false));
+    assert!(regex_matches_any_line(pattern, b"aaaaaaaaaaaaaaaaaaaaac\nAAB", true));
+    assert!(!regex_matches_any_line("^a+b?$", b"b", false));
+    assert!(regex_matches_any_line(r"\d+\$$", b"a12$", false));
+    assert!(regex_matches_any_line("^a?$", b"ab\n\ncd", false));
+    let mut late = [b'x'; 60_000];
+    if let Some(last) = late.last_mut() {
+        *last = b'y';
+    }
+    assert!(regex_matches_any_line("y$", &late, false));
+}
+
+#[test]
+fn query_limits_are_checked_before_evaluation() {
+    let alloc = blaze_own::Heap::process().shared();
+    let deeply_nested = std::format!("{}x{}", "(".repeat(1000), ")".repeat(1000));
+    assert!(CompiledQuery::from_cli_str(&deeply_nested, false, &[], alloc).is_err());
+    let containers = std::format!("{}0{}", "[".repeat(1000), "]".repeat(1000));
+    assert!(CompiledQuery::from_json(&containers, false, &[], alloc).is_err());
+    assert!(CompiledQuery::from_tab(&containers, false, &[], alloc).is_err());
+    let pattern = std::format!("/{}/", "a".repeat(MAX_REGEX_BYTES + 1));
+    assert!(CompiledQuery::from_cli_str(&pattern, false, &[], alloc).is_err());
+    let half = "a".repeat(MAX_REGEX_BYTES / 2 + 1);
+    let branches = std::format!(r#"{{branches: [{{terms: "/{half}/"}}, {{terms: "/{half}/"}}]}}"#);
+    assert!(CompiledQuery::from_tab(&branches, false, &[], alloc).is_err());
+    let wide = "x ".repeat(4 * MAX_TERMS + 1);
+    assert!(CompiledQuery::from_cli_str(&wide, false, &[], alloc).is_err());
+}
+
+#[derive(Clone, Copy)]
+enum AtomKind<'a> {
     Any,
     Lit(u8),
     Digit,
     Word,
     Space,
-    Class(usize), // closing `]` index in `pat`
+    Class(&'a [u8]),
 }
 
-fn parse_regex_atom(pat: &[u8]) -> (usize, AtomKind) {
-    match pat[0] {
-        b'.' => (1, AtomKind::Any),
-        b'\\' if pat.len() >= 2 => match pat[1] {
-            b'd' => (2, AtomKind::Digit),
-            b'w' => (2, AtomKind::Word),
-            b's' => (2, AtomKind::Space),
-            other => (2, AtomKind::Lit(other)),
-        },
-        b'[' => {
-            let mut i = 1usize;
-            if i < pat.len() && pat[i] == b'^' {
-                i += 1;
-            }
-            if i < pat.len() && pat[i] == b']' {
-                i += 1;
-            }
-            while i < pat.len() && pat[i] != b']' {
-                i += 1;
-            }
-            if i < pat.len() {
-                (i + 1, AtomKind::Class(i))
-            } else {
-                (1, AtomKind::Lit(b'['))
-            }
+fn parse_regex_atom<'a>(
+    pat: &'a [u8],
+    classes_exhausted: &mut bool,
+) -> Option<(AtomKind<'a>, &'a [u8])> {
+    let (&byte, tail) = pat.split_first()?;
+    match (byte, tail) {
+        (b'.', _) => Some((AtomKind::Any, tail)),
+        (b'\\', [escaped, rest @ ..]) => {
+            let atom = match *escaped {
+                b'd' => AtomKind::Digit,
+                b'w' => AtomKind::Word,
+                b's' => AtomKind::Space,
+                other => AtomKind::Lit(other),
+            };
+            Some((atom, rest))
         }
-        other => (1, AtomKind::Lit(other)),
+        (b'[', _) if !*classes_exhausted => {
+            let body = tail.strip_prefix(b"^").unwrap_or(tail);
+            let scan = body.strip_prefix(b"]").unwrap_or(body);
+            if let Some(end) = scan.iter().position(|&b| b == b']') {
+                let rest = scan.get(end..)?.strip_prefix(b"]")?;
+                let class = tail.get(..tail.len().checked_sub(rest.len())?.checked_sub(1)?)?;
+                return Some((AtomKind::Class(class), rest));
+            }
+            // The entire remaining suffix has no closing bracket.
+            *classes_exhausted = true;
+            Some((AtomKind::Lit(byte), tail))
+        }
+        (other, _) => Some((AtomKind::Lit(other), tail)),
     }
 }
 
-fn atom_matches(kind: AtomKind, pat: &[u8], ch: u8, ci: bool) -> bool {
+fn atom_matches(kind: AtomKind<'_>, ch: u8, ci: bool) -> bool {
+    let fold = |b| if ci { fold_ascii(b) } else { b };
     match kind {
         AtomKind::Any => ch != b'\n' && ch != b'\r',
-        AtomKind::Lit(b) => {
-            if ci {
-                fold_ascii(ch) == fold_ascii(b)
-            } else {
-                ch == b
-            }
-        }
+        AtomKind::Lit(b) => fold(ch) == fold(b),
         AtomKind::Digit => ch.is_ascii_digit(),
         AtomKind::Word => ch.is_ascii_alphanumeric() || ch == b'_',
         AtomKind::Space => ch.is_ascii_whitespace(),
-        AtomKind::Class(end) => {
-            let mut body = &pat[1..end];
-            let neg = if body.first() == Some(&b'^') {
-                body = &body[1..];
-                true
-            } else {
-                false
-            };
-            let target = if ci { fold_ascii(ch) } else { ch };
-            let mut matched = false;
-            let mut i = 0usize;
-            while i < body.len() {
-                if i + 2 < body.len() && body[i + 1] == b'-' {
-                    let lo = if ci { fold_ascii(body[i]) } else { body[i] };
-                    let hi = if ci { fold_ascii(body[i + 2]) } else { body[i + 2] };
-                    if target >= lo && target <= hi {
-                        matched = true;
-                        break;
+        AtomKind::Class(class) => {
+            let negated = class.strip_prefix(b"^");
+            let mut body = negated.unwrap_or(class);
+            let target = fold(ch);
+            while let Some((&lo, rest)) = body.split_first() {
+                if let [b'-', hi, tail @ ..] = rest {
+                    if (fold(lo)..=fold(*hi)).contains(&target) {
+                        return negated.is_none();
                     }
-                    i += 3;
+                    body = tail;
                 } else {
-                    let b = if ci { fold_ascii(body[i]) } else { body[i] };
-                    if target == b {
-                        matched = true;
-                        break;
+                    if target == fold(lo) {
+                        return negated.is_none();
                     }
-                    i += 1;
+                    body = rest;
                 }
             }
-            if neg { !matched } else { matched }
+            negated.is_some()
         }
     }
 }

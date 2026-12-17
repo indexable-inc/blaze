@@ -133,15 +133,19 @@ pub(crate) struct Checkpoint<'m> {
 }
 
 /// The record of a checkpoint extending `answer` at `places`: its key and bytes.
-pub(crate) fn encode<'f>(answer: Key, places: Stored<'_>, frame: &'f Frame) -> (Key, Vec<u8, &'f Frame>) {
+pub(crate) fn encode<'f>(answer: Key, places: Stored<'_>, frame: &'f Frame) -> Result<(Key, crate::guarded::Scratch<'f, u8>), &'static str> {
     let places = places.bytes();
-    let mut bytes = Vec::with_capacity_in(HEADER + places.len(), frame);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&answer.0.0);
-    // Places are at most two places' units of under 64 KiB names each: under 4 GiB.
-    bytes.extend_from_slice(&u32::try_from(places.len()).unwrap_or(u32::MAX).to_le_bytes());
-    bytes.extend_from_slice(places);
-    (Key(ContentId::of(DOMAIN, &bytes)), bytes)
+    let len = u32::try_from(places.len()).map_err(|_| "journal checkpoint exceeds the 32-bit length field")?;
+    let capacity = HEADER.checked_add(places.len()).ok_or("journal checkpoint length overflow")?;
+    with alloc = frame.arena().alloc() {
+        let mut bytes = crate::guarded::Scratch::new();
+        bytes.try_reserve_exact(capacity).map_err(|_| "cannot allocate journal checkpoint bytes")?;
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&answer.0.0);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(places);
+        Ok((Key(ContentId::of(DOMAIN, &bytes)), bytes))
+    }
 }
 
 /// The checkpoint in `bytes`, used only when it extends `answer` (the module's first rule).
@@ -186,7 +190,7 @@ impl<'f> Places<'f> {
 
     /// Per unit the later of `older`'s place and `newer`'s ([`later`]), in `older`'s order,
     /// then `newer`'s units `older` has not.
-    pub(crate) fn merged<'s>(older: Stored<'s>, newer: Stored<'s>, frame: &'f Frame) -> Places<'f> {
+    pub(crate) fn merged<'s>(older: Stored<'s>, newer: Stored<'s>, frame: &'f Frame) -> Result<Places<'f>, &'static str> {
         let mut bytes = Vec::new_in(frame);
         let kept = older.units().map(|(at, name, cursor)| {
             let place = match newer.units().find(|(it, its, _)| *it == at && *its == name) {
@@ -195,22 +199,33 @@ impl<'f> Places<'f> {
             };
             (at, name, place)
         });
-        let added = newer.units().filter(|(at, name, _)| !older.units().any(|(it, its, _)| it == *at && its == *name));
+        let added = || newer.units().filter(|(at, name, _)| !older.units().any(|(it, its, _)| it == *at && its == *name));
+        // Each input fits a u16, but a checkpoint can add units absent from the answer.
+        let limit = usize::from(u16::MAX);
+        if older.unit_count() + newer.unit_count() > limit && older.unit_count() + added().count() > limit {
+            return Err("merged journal unit count exceeds the 16-bit field");
+        }
         // The later places' time where kept: what the `replays:` line reads the age from.
         let taken = newer.taken_wall_ns().or(older.taken_wall_ns());
-        Stored::encode_units(kept.chain(added), taken, &mut bytes);
+        if !Stored::encode_units(kept.chain(added()), taken, &mut bytes) {
+            return Err("merged journal places exceed the 16-bit fields");
+        }
         // The helper's place is one moment with ITS side's checkout place (journal_sweep.rs
         // `Stored`'s `helper`): kept only from the side whose checkout place was kept, so the
         // pair is never split. A helper's place is kept only after a `taken`, so `taken` is
         // here wherever a helper's place is.
         if let (Some(helper), Some(_)) = (helper_of_kept(older, newer), taken) {
-            Stored::encode_helper(helper, &mut bytes);
+            bytes.extend_from_slice(&helper);
         }
-        Places { bytes }
+        Ok(Places { bytes })
+    }
+
+    pub(crate) fn encoded(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub(crate) fn stored(&self) -> Stored<'_> {
-        Stored::of(&self.bytes).expect("places made by Stored::encode_units or copied whole are whole")
+        Stored::from_places(self)
     }
 }
 
@@ -252,12 +267,12 @@ impl<'f> Chosen<'f> {
 
 /// The places to replay from: the pointer's (`answer`), each made later by the checkpoint
 /// `found` where it is used.
-pub(crate) fn choose<'f>(answer: Stored<'_>, found: Option<Result<Checkpoint<'_>, Ignored>>, frame: &'f Frame) -> Chosen<'f> {
-    match found {
+pub(crate) fn choose<'f>(answer: Stored<'_>, found: Option<Result<Checkpoint<'_>, Ignored>>, frame: &'f Frame) -> Result<Chosen<'f>, &'static str> {
+    Ok(match found {
         None => Chosen { places: Places::copy(answer, frame), status: Status::Absent },
         Some(Err(why)) => Chosen { places: Places::copy(answer, frame), status: Status::Ignored(why) },
-        Some(Ok(checkpoint)) => Chosen { places: Places::merged(answer, checkpoint.places, frame), status: Status::Used },
-    }
+        Some(Ok(checkpoint)) => Chosen { places: Places::merged(answer, checkpoint.places, frame)?, status: Status::Used },
+    })
 }
 
 /// A cursor's journal: two places compare only on one.
@@ -284,7 +299,7 @@ fn position(cursor: Cursor) -> Option<(Journal, u64)> {
 fn distance(from: Cursor, to: Cursor) -> Option<u64> {
     match (position(from), position(to)) {
         (Some((a, from)), Some((b, to))) if a == b => to.checked_sub(from),
-        _ => None,
+        (Some(_), Some(_)) | (None, _) | (Some(_), None) => None,
     }
 }
 
@@ -292,7 +307,7 @@ fn distance(from: Cursor, to: Cursor) -> Option<u64> {
 /// unit's place `merged` keeps ([`later`]), and none where that side kept none. Where the two
 /// checkout places are equal, either pair is one moment with it: the newer's is taken.
 fn helper_of_kept(older: Stored<'_>, newer: Stored<'_>) -> Option<[u8; crate::journal_sweep::HELPER_PLACE]> {
-    let checkout = |stored: Stored<'_>| stored.units().find(|(at, name, _)| *at == crate::journal_sweep::Where::Checkout as u8 && name.is_empty()).map(|(_, _, cursor)| cursor);
+    let checkout = |stored: Stored<'_>| stored.units().find(|(at, name, _)| *at == crate::journal_sweep::Where::Checkout.byte() && name.is_empty()).map(|(_, _, cursor)| cursor);
     match (checkout(older), checkout(newer)) {
         (_, None) => older.helper_place(),
         (None, Some(_)) => newer.helper_place(),
@@ -311,7 +326,7 @@ fn later(answer: Cursor, checkpoint: Cursor) -> Cursor {
     match (position(answer), position(checkpoint)) {
         (_, None) => answer,
         (Some((a, at)), Some((c, ct))) if a == c && ct < at => answer,
-        _ => checkpoint,
+        (Some(_), Some(_)) | (None, Some(_)) => checkpoint,
     }
 }
 
@@ -447,7 +462,7 @@ pub(crate) fn read<'f, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<
             }
         }
     };
-    Ok(choose(stored, found, frame))
+    choose(stored, found, frame).map_err(|what| CliError::Text { what })
 }
 
 /// After a certificate stood on the pointer `answer`: when [`due`] (with `every`), the
@@ -464,8 +479,8 @@ pub(crate) fn after_certificate<D: Driver, S: Sharing>(cx: &Cx, store: &mut Comm
         }
         return Ok(None);
     };
-    let places = Places::merged(chosen.places(), now, frame);
-    let (key, bytes) = encode(answer, places.stored(), frame);
+    let places = Places::merged(chosen.places(), now, frame).map_err(|what| CliError::Text { what })?;
+    let (key, bytes) = encode(answer, places.stored(), frame).map_err(|what| CliError::Text { what })?;
     store.put(cx, key, &bytes)?;
     store.pin(name(answer_root, frame).as_str(), &[key])?;
     Ok(Some(why))

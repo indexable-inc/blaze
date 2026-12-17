@@ -4,16 +4,33 @@
 //! The pairs are walked twice and never stored: once to count each row (prefix-summed into
 //! `starts`), once to place each item at its row's cursor. Nothing is initialised before it is
 //! placed, and a rebuild in a [`Csr`] and a cursor buffer that have the room allocates nothing.
-//! A second walk that yields other rows than the first stops with a panic, never leaving an
-//! item unplaced.
+//! If the second walk changes the row counts, discard the partial result.
 //!
 //! Cost: two reads of each pair, one write of each item and two of each row's counter; it is
 //! the radix sort's single pass with the digit as wide as the rows.
 
+#![expect(
+    unsafe_code,
+    reason = "CSR publishes only fully initialized rows and drops only completed prefixes on error"
+)]
+
 use core::{alloc::Allocator, fmt};
+
+use super::Count;
 
 #[cfg(test)]
 mod tests;
+
+/// Failure while validating or building compressed sparse rows.
+#[derive(Debug)]
+pub enum CsrError {
+    InvalidParts,
+    RowCountOverflow,
+    InvalidRow { row: u32, rows: usize },
+    ItemCountOverflow,
+    ChangedRows,
+    Reserve(std::collections::TryReserveError),
+}
 
 /// Lists of items by row, in compressed sparse row form, both columns in `A` (a query's frame,
 /// say). `A` has no default: each use names where the columns live.
@@ -33,7 +50,9 @@ impl<T, A: Allocator + Clone + Default> Default for Csr<T, A> {
 /// Equal when the rows are, wherever either is allocated.
 impl<T: PartialEq, A: Allocator, B: Allocator> PartialEq<Csr<T, B>> for Csr<T, A> {
     fn eq(&self, other: &Csr<T, B>) -> bool {
-        self.starts == other.starts && self.items == other.items
+        // A fresh CSR has no boundaries, while building zero rows emits [0].
+        (self.rows() == 0 && other.rows() == 0)
+            || (self.starts == other.starts && self.items == other.items)
     }
 }
 
@@ -55,43 +74,44 @@ impl<T, A: Allocator + Clone> Csr<T, A> {
 impl<T, A: Allocator + Clone> Csr<T, A> {
     /// The lists of `rows` rows from `(row, item)` pairs, each row's items in the order of their
     /// pairs, both columns in `alloc` and the walk's cursors in `scratch` (a query's frame,
-    /// say). Allocates the two columns exactly. A row at or past `rows`, or more than
-    /// `u32::MAX` pairs, is a bug and panics.
-    pub fn build_in<I, S>(rows: usize, pairs: I, alloc: A, scratch: S) -> Csr<T, A>
+    /// say). Allocates the two columns exactly.
+    pub fn build_in<I, S>(rows: usize, pairs: I, alloc: A, scratch: S) -> Result<Self, CsrError>
     where
         I: IntoIterator<Item = (u32, T)>,
         I::IntoIter: Clone,
         S: Allocator,
     {
         let mut csr = Csr::new_in(alloc);
-        csr.rebuild(rows, pairs, &mut Vec::with_capacity_in(rows, scratch));
-        csr
+        group_into(rows, pairs, &mut csr.starts, &mut csr.items, &mut Vec::new_in(scratch))?;
+        Ok(csr)
     }
 }
 
 impl<T, A: Allocator> Csr<T, A> {
     /// [`Csr::build_in`] in place, its columns and `cursors` (left unspecified, in any allocator)
-    /// reused: no allocation once they have the room.
+    /// reused: no allocation once they have the room. Panics on [`group_into`] errors.
     pub fn rebuild<I, B>(&mut self, rows: usize, pairs: I, cursors: &mut Vec<u32, B>)
     where
         I: IntoIterator<Item = (u32, T)>,
         I::IntoIter: Clone,
         B: Allocator,
     {
-        group_into(rows, pairs, &mut self.starts, &mut self.items, cursors);
+        if let Err(error) = group_into(rows, pairs, &mut self.starts, &mut self.items, cursors) {
+            panic!("CSR rebuild failed: {error:?}");
+        }
     }
 
-    /// From columns of the form [`Csr::into_parts`] gives; panics when they are not one.
-    pub fn from_parts(starts: Vec<u32, A>, items: Vec<T, A>) -> Csr<T, A> {
-        let ends = starts.last().map_or(0, |&it| it as usize);
-        assert!(
-            starts.first().is_none_or(|&it| it == 0)
-                && starts.windows(2).all(|it| it[0] <= it[1])
-                && ends == items.len(),
-            "CSR starts that are not a prefix sum over {} items",
-            items.len()
-        );
-        Csr { starts, items }
+    /// From columns of the form [`Csr::into_parts`] gives. Rejects invalid prefix sums.
+    pub fn from_parts(starts: Vec<u32, A>, items: Vec<T, A>) -> Result<Self, CsrError> {
+        let csr = Csr { starts, items };
+        let end = csr.starts.last().copied().unwrap_or(0);
+        if csr.starts.first().is_some_and(|&it| it != 0)
+            || csr.starts.iter().zip(csr.starts.iter().skip(1)).any(|(a, b)| a > b)
+            || usize::try_from(end) != Ok(csr.items.len())
+        {
+            return Err(CsrError::InvalidParts);
+        }
+        Ok(csr)
     }
 
     pub fn rows(&self) -> usize {
@@ -122,23 +142,25 @@ impl<T, A: Allocator> Csr<T, A> {
         &mut self.items
     }
 
-    /// Row `row`'s items; panics past the rows.
+    /// Row `row`'s items, panics past the rows.
     #[inline]
     pub fn row(&self, row: usize) -> &[T] {
-        &self.items[self.starts[row] as usize..self.starts[row + 1] as usize]
+        let Some(items) = self.get(row) else { panic!("invalid CSR row {row}") };
+        items
     }
 
     /// Row `row`'s items, `None` past the rows.
     #[inline]
     pub fn get(&self, row: usize) -> Option<&[T]> {
-        let (&start, &end) = (self.starts.get(row)?, self.starts.get(row + 1)?);
-        Some(&self.items[start as usize..end as usize])
+        self.items.get(self.range(row)?)
     }
 
-    /// Where row `row`'s items are in [`Csr::items`].
+    /// Where row `row`'s items are in [`Csr::items`], or `None` past the rows.
     #[inline]
-    pub fn range(&self, row: usize) -> core::ops::Range<usize> {
-        self.starts[row] as usize..self.starts[row + 1] as usize
+    pub fn range(&self, row: usize) -> Option<core::ops::Range<usize>> {
+        let [start, end, ..] = self.starts.get(row..)? else { return None };
+        // Monotone boundaries end at items.len(), so both fit usize.
+        Some(start.get()..end.get())
     }
 
     /// The starts and the items, as [`Csr::from_parts`] takes them back.
@@ -152,22 +174,56 @@ impl<T, A: Allocator> Csr<T, A> {
     where
         T: PartialEq,
     {
-        let rows = self.rows();
-        let mut write = 0usize;
-        for row in 0..rows {
-            let (start, end) = (self.starts[row] as usize, self.starts[row + 1] as usize);
-            self.starts[row] = write as u32;
-            for read in start..end {
-                if read == start || self.items[read] != self.items[write - 1] {
-                    self.items.swap(write, read);
-                    write += 1;
+        let mut compact = Compact { csr: self, read: 0, write: 0, next: 0 };
+        let Some((mut start_offset, rest)) = compact.csr.starts.split_first_mut() else {
+            return;
+        };
+        for boundary in rest {
+            compact.next += 1;
+            let end = *boundary;
+            *start_offset = compact.write;
+            start_offset = boundary;
+            let start = compact.read;
+            let items = &mut compact.csr.items;
+            while compact.read < end {
+                // write <= read < end <= items.len(). After the first item
+                // of this row there is always a retained predecessor.
+                let read = compact.read.get();
+                let write = compact.write.get();
+                if compact.read == start || items.get(read) != items.get(write - 1) {
+                    items.swap(write, read);
+                    compact.write += 1;
                 }
+                compact.read += 1;
             }
         }
-        if rows > 0 {
-            self.starts[rows] = write as u32;
+    }
+}
+
+/// `write..read` holds discarded duplicates. If equality panics, the current item
+/// still belongs to the unread suffix, along with every following row.
+struct Compact<'a, T, A: Allocator> {
+    csr: &'a mut Csr<T, A>,
+    read: u32,
+    write: u32,
+    next: usize,
+}
+
+impl<T, A: Allocator> Drop for Compact<'_, T, A> {
+    fn drop(&mut self) {
+        let removed = self.read - self.write;
+        if removed == 0 {
+            return;
         }
-        self.items.truncate(write);
+        for boundary in self.csr.starts.iter_mut().skip(self.next) {
+            *boundary -= removed;
+        }
+        let items = &mut self.csr.items;
+        let removed = removed.get();
+        for at in self.read.get()..items.len() {
+            items.swap(at - removed, at);
+        }
+        items.truncate(items.len() - removed);
     }
 }
 
@@ -176,7 +232,7 @@ impl<A: Allocator + Clone> Csr<u32, A> {
     /// sources by target and the walks' cursors in `scratch`: row `s` holds the targets of `s`
     /// ascending, repeats kept, which is the order a sort of the edges by `(source, target)`
     /// gives. Two counting passes, by target and then stably by source, with no comparison.
-    pub fn graph_in<I, S>(nodes: usize, edges: I, alloc: A, scratch: S) -> Csr<u32, A>
+    pub fn graph_in<I, S>(nodes: usize, edges: I, alloc: A, scratch: S) -> Result<Self, CsrError>
     where
         I: IntoIterator<Item = (u32, u32)>,
         I::IntoIter: Clone,
@@ -184,8 +240,8 @@ impl<A: Allocator + Clone> Csr<u32, A> {
     {
         let mut graph = Csr::new_in(alloc);
         let mut cursors = Vec::new_in(scratch.clone());
-        graph.rebuild_graph(nodes, edges, &mut Csr::new_in(scratch), &mut cursors);
-        graph
+        graph.rebuild_graph(nodes, edges, &mut Csr::new_in(scratch), &mut cursors)?;
+        Ok(graph)
     }
 }
 
@@ -198,80 +254,137 @@ impl<A: Allocator> Csr<u32, A> {
         edges: I,
         by_target: &mut Csr<u32, S>,
         cursors: &mut Vec<u32, B>,
-    ) where
+    ) -> Result<(), CsrError>
+    where
         I: IntoIterator<Item = (u32, u32)>,
         I::IntoIter: Clone,
     {
-        by_target.rebuild(
+        group_into(
             nodes,
             edges.into_iter().map(|(source, target)| (target, source)),
+            &mut by_target.starts,
+            &mut by_target.items,
             cursors,
-        );
+        )?;
         let by_target = &*by_target;
-        let sources = (0..nodes as u32).flat_map(move |target| {
-            by_target.row(target as usize).iter().map(move |&source| (source, target))
+        let sources = targets(nodes).flat_map(move |target| {
+            by_target.row(target.get()).iter().map(move |&source| (source, target))
         });
-        self.rebuild(nodes, sources, cursors);
+        group_into(nodes, sources, &mut self.starts, &mut self.items, cursors)
     }
+}
+
+// The number of nodes can exceed the largest representable target.
+fn targets(nodes: usize) -> impl Iterator<Item = u32> + Clone {
+    (0..=u32::MAX).take(nodes)
 }
 
 /// The counting sort under [`Csr::rebuild`], into bare columns: `starts` gets `rows + 1`
 /// entries, `items` the items in row order, `cursors` is scratch; each in any allocator (a
-/// query's frame, say).
+/// query's frame, say). Invalid rows, count overflow or allocation failure leave the
+/// previous columns intact. An inconsistent second walk clears both columns.
 pub fn group_into<T, I, S, V, B>(
     rows: usize,
     pairs: I,
     starts: &mut Vec<u32, S>,
     items: &mut Vec<T, V>,
     cursors: &mut Vec<u32, B>,
-) where
+) -> Result<(), CsrError>
+where
     S: Allocator,
     V: Allocator,
     B: Allocator,
     I: IntoIterator<Item = (u32, T)>,
     I::IntoIter: Clone,
 {
+    let boundaries = rows.checked_add(1).ok_or(CsrError::RowCountOverflow)?;
     let pairs = pairs.into_iter();
-    starts.clear();
-    starts.reserve_exact(rows + 1);
-    starts.resize(rows + 1, 0);
-    let mut total = 0usize;
-    for (row, _) in pairs.clone() {
-        assert!((row as usize) < rows, "a CSR pair's row {row} is not below its {rows} rows");
-        starts[row as usize + 1] += 1;
-        total += 1;
-    }
-    assert!(u32::try_from(total).is_ok(), "a CSR of {total} items: at most 2^32 - 1");
-    for at in 1..starts.len() {
-        starts[at] += starts[at - 1];
-    }
     cursors.clear();
-    cursors.extend_from_slice(&starts[..rows]);
+    starts.try_reserve_exact(boundaries.saturating_sub(starts.len())).map_err(CsrError::Reserve)?;
+    cursors.try_reserve_exact(rows).map_err(CsrError::Reserve)?;
+    cursors.resize(rows, 0);
+    let mut total = 0u32;
+    for (row, _) in pairs.clone() {
+        let Ok(at) = usize::try_from(row) else {
+            return Err(CsrError::InvalidRow { row, rows });
+        };
+        let count = cursors.get_mut(at).ok_or(CsrError::InvalidRow { row, rows })?;
+        total = total.checked_add(1).ok_or(CsrError::ItemCountOverflow)?;
+        *count += 1;
+    }
+    let Ok(total) = usize::try_from(total) else {
+        return Err(CsrError::ItemCountOverflow);
+    };
+    items.try_reserve_exact(total.saturating_sub(items.len())).map_err(CsrError::Reserve)?;
+    starts.clear();
     items.clear();
-    items.reserve_exact(total);
-    let room = &mut items.spare_capacity_mut()[..total];
+    let mut offset = 0u32;
+    for count in cursors.iter_mut() {
+        starts.push(offset);
+        let size = core::mem::replace(count, offset);
+        offset += size;
+    }
+    starts.push(offset);
+    let pending = Pending { starts, items, cursors };
+    let room = pending.items.spare_capacity_mut();
     let mut placed = 0usize;
     for (row, item) in pairs {
-        let row = row as usize;
-        let at = cursors[row];
-        if at >= starts[row + 1] {
-            changed();
+        let Ok(row) = usize::try_from(row) else {
+            return Err(CsrError::ChangedRows);
+        };
+        let cursor = pending.cursors.get_mut(row).ok_or(CsrError::ChangedRows)?;
+        let at = *cursor;
+        // The cursor lookup proves row < rows and starts has rows + 1 entries.
+        let end = pending.starts.get(row + 1).ok_or(CsrError::ChangedRows)?;
+        if at >= *end {
+            return Err(CsrError::ChangedRows);
         }
-        room[at as usize].write(item);
-        cursors[row] = at + 1;
+        let slot = room.get_mut(at.get()).ok_or(CsrError::ChangedRows)?;
+        let _initialized = slot.write(item);
+        *cursor = at + 1;
         placed += 1;
     }
     if placed != total {
-        changed();
+        return Err(CsrError::ChangedRows);
     }
     // SAFETY: every write was at a row's cursor, below that row's end, and each cursor only
     // moved up from its row's start, so the writes were at distinct places of `0..total`;
     // `placed == total` of them means every place holds an initialised item.
-    unsafe { items.set_len(total) };
+    unsafe { pending.items.set_len(total) };
+    // Ownership passed to the vector. Only a failed walk drops row prefixes.
+    let _published = core::mem::ManuallyDrop::new(pending);
+    Ok(())
 }
 
-#[cold]
-#[inline(never)]
-fn changed() -> ! {
-    panic!("a CSR's pairs gave other rows in their second walk than in their first");
+/// Until the length is published, each row owns just its initialised prefix.
+struct Pending<'a, T, S: Allocator, V: Allocator> {
+    starts: &'a mut Vec<u32, S>,
+    items: &'a mut Vec<T, V>,
+    cursors: &'a mut [u32],
+}
+
+impl<T, S: Allocator, V: Allocator> Drop for Pending<'_, T, S, V> {
+    fn drop(&mut self) {
+        if core::mem::needs_drop::<T>() {
+            let room = self.items.spare_capacity_mut();
+            // Compact the initialized prefixes before invoking any destructor.
+            // Vec::clear then drops the rest even if one destructor unwinds.
+            let mut filled = 0;
+            for (&start, &end) in self.starts.iter().zip(self.cursors.iter()) {
+                for at in start.get()..end.get() {
+                    room.swap(filled, at);
+                    filled += 1;
+                }
+            }
+            self.starts.clear();
+            // SAFETY: cursors advance only after successful writes. The disjoint
+            // prefixes are visited in increasing order, so filled <= at and each
+            // swap moves one initialized value into the next slot without
+            // disturbing any unread value. The vector previously had length zero.
+            unsafe { self.items.set_len(filled) };
+            self.items.clear();
+        } else {
+            self.starts.clear();
+        }
+    }
 }

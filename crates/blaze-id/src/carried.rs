@@ -1,8 +1,10 @@
 //! [`Carried`]: a table that outlives a snapshot.
 
+#![forbid(unsafe_code)]
+
 use core::{alloc::Allocator, fmt, hash::Hash};
 
-use blaze_hash::{FixedState, Map, MapOpts, hash_map};
+use blaze_hash::{AllocFailure, FixedState, Map, MapOpts, hash_map};
 
 use crate::Portable;
 
@@ -24,9 +26,10 @@ impl<K: Portable + Eq + Hash, V, A: Allocator + Clone> Carried<K, V, A> {
         Carried { map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }) }
     }
 
-    /// An empty table in `alloc` with room for `capacity` entries.
-    pub fn with_capacity_in(capacity: usize, alloc: A) -> Carried<K, V, A> {
-        Carried { map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: Some(capacity) }) }
+    /// An empty table with room for `capacity` entries, or the allocation failure.
+    pub fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<Self, AllocFailure> {
+        let map = Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(capacity) })?;
+        Ok(Self { map })
     }
 
     /// Puts `value` under `key`, giving back the value it held before, if any.
@@ -87,6 +90,7 @@ impl<'a, K: Portable, V, A: Allocator + Clone> IntoIterator for &'a Carried<K, V
 
 impl<K: Portable + fmt::Debug, V: fmt::Debug, A: Allocator + Clone> fmt::Debug for Carried<K, V, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.map, f)
+        // Bucket order depends on insertion history and keys need not implement Ord.
+        f.debug_struct("Carried").field("len", &self.map.len()).finish_non_exhaustive()
     }
 }

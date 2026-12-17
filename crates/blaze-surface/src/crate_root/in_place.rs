@@ -7,10 +7,10 @@
 //! crate_root.rs by the wiring.
 
 use blaze_format::field;
-use blaze_id::{CrateItemKey, ItemKey};
+use blaze_id::ItemKey;
 
-use super::{CrateRootHead, CrateRootRoot, CrateRootView};
-use crate::column::{key_of_word, text_of};
+use super::{CrateRootRoot, CrateRootView};
+use crate::column::text_of;
 use crate::kind::MacroShapes;
 use crate::path::NameListView;
 
@@ -23,6 +23,7 @@ impl<'a> CrateRootView<'a> {
     /// earlier in this process, and they have not changed since. The one caller is
     /// blaze-scope's names record, whose `Verified` proof is made only by running `read` on the
     /// crate root it holds.
+    // SAFETY: the caller preserves the checked root, columns and UTF-8 strings in place.
     pub unsafe fn trusted(buffer: &'a [u8]) -> CrateRootView<'a> {
         // SAFETY: `read` began with `blaze_format::open::<CrateRootRoot>(buffer)`, which
         // returned `Ok` for these unchanged bytes at this address (the caller's promise).
@@ -31,44 +32,22 @@ impl<'a> CrateRootView<'a> {
         // SAFETY: `read` took the strings column with `Slice::as_str`, which refuses bytes that
         // are not UTF-8; the bytes are the same.
         let strings = unsafe { core::str::from_utf8_unchecked(text) };
-        CrateRootView {
-            head: CrateRootHead {
-                krate: CrateItemKey(root.krate),
-                root_module: ItemKey(root.root_module),
-                root_file: root.root_file,
-                edition: root.edition,
-                no_std: root.no_std,
-                no_core: root.no_core,
-                arbitrary_ints: root.arbitrary_ints,
-                recursion_limit: root.recursion_limit,
-                prelude: key_of_word(root.prelude),
-            },
-            externs: field!(root, CrateRootRoot, externs).items().as_slice(),
-            deps: field!(root, CrateRootRoot, deps).items().as_slice(),
-            macro_use: field!(root, CrateRootRoot, macro_use).items().as_slice(),
-            macro_use_names: field!(root, CrateRootRoot, macro_use_names).items().as_slice(),
-            macro_exports: field!(root, CrateRootRoot, macro_exports).items().as_slice(),
-            tools: field!(root, CrateRootRoot, tools).items().as_slice(),
-            builtin_attrs: field!(root, CrateRootRoot, builtin_attrs).items().as_slice(),
-            features: field!(root, CrateRootRoot, features).items().as_slice(),
-            strings,
-        }
+        CrateRootView { root, strings }
     }
 
     /// Number of entries in the `#[macro_use]` prelude.
     pub fn macro_use_len(&self) -> usize {
-        self.macro_use.len()
+        field!(self.root, CrateRootRoot, macro_use).items().as_slice().len()
     }
 
     /// The `i`th entry of the `#[macro_use]` prelude: its crate root and whether its allowlist
     /// admits `name`.
     pub fn macro_use_at(&self, i: usize, name: &str) -> Option<(ItemKey, bool)> {
-        let row = self.macro_use.get(i)?;
+        let row = field!(self.root, CrateRootRoot, macro_use).items().as_slice().get(i)?;
         let allowed = row.all
-            || self
-                .macro_use_names
+            || field!(self.root, CrateRootRoot, macro_use_names).items().as_slice()
                 .get(row.names.to_usize())
-                .is_some_and(|slice| NameListView::new(slice, self.strings).contains(name));
+                .map_or(false, |slice| NameListView::new(slice, self.strings).contains(name));
         Some((ItemKey(row.root), allowed))
     }
 
@@ -76,8 +55,9 @@ impl<'a> CrateRootView<'a> {
     /// two are, by one search of the rows (sorted by name, then key).
     pub fn macro_export(&self, name: &str) -> Option<(ItemKey, MacroShapes)> {
         let strings = self.strings;
-        let at = self.macro_exports.partition_point(|row| text_of(strings, row.name) < name);
-        let row = self.macro_exports.get(at).filter(|row| text_of(strings, row.name) == name)?;
+        let exports = field!(self.root, CrateRootRoot, macro_exports).items().as_slice();
+        let at = exports.partition_point(|row| text_of(strings, row.name) < name);
+        let row = exports.get(at).filter(|row| text_of(strings, row.name) == name)?;
         Some((ItemKey(row.key), row.shapes))
     }
 }

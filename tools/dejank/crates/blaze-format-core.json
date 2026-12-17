@@ -1,0 +1,237 @@
+{
+  "crate": "blaze-format-core",
+  "lane": "H555",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/declared.rs exports record! and __record_fields! and src/verified.rs exports field!.",
+    "src/lib.rs Record and check_ctx::CheckSlot, src/declared.rs Layout and FieldList, src/raw.rs view and initialize_blocks, and src/verified.rs Verified::assume rely on unsafe code.",
+    "src/writer.rs AlignedIn and Aligned and src/verified.rs Verified expose Deref used by external readers.",
+    "src/lib.rs imports std for tests. src/planted.rs uses thread_local!, src/rows.rs uses BTreeSet, Vec and println!, and src/verified_tests.rs uses std collections, scoped threads and catch_unwind.",
+    "src/writer.rs retains the alloc feature's Global-backed Aligned and allocator-parameterized alloc::vec::Vec adapter."
+  ],
+  "zero_as_cast": true,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3906,
+  "fixed": [
+    {
+      "lane": "H555",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Share checked field offsets and the capability writer fixture with blaze-format.",
+      "mechanism": "Expose Reflected::checked_offset and reuse the same test heap buffer in both crates. Bind each cursor, derived record and column test buffer to its allocator through scope exit, removing four guard constructors.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/test_writer.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
+    },
+    {
+      "lane": "H546",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove internal record and field macro calls and shrink validation, cursor and row state.",
+      "mechanism": "Spell out the original C layouts, ordered schema parts and field type lists. Use checked reflected offsets for schemas and projections. TypeId determines the record schema, and the reference kind doubles as the occupancy marker. Keep the buffer lifetime in PhantomData. Store one cursor offset, derive row counts from validated byte lengths and advance the iterator by consuming whole rows.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
+    },
+    {
+      "lane": "H460",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove casts and implicit test buffer coercions and gate the optional allocator API for Stage-0",
+      "mechanism": "Use checked offset and count conversions, byte-preserving sign extension, bounded probe totals and explicit TestBytes slices. Use arrays for raw and schema fixtures. Enable allocator_api only with the alloc writer.",
+      "files": [
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
+    },
+    {
+      "pr": 3878,
+      "lane": "H6",
+      "severity": "P1",
+      "summary": "Make [T; 0]/ZST slice checks O(1), add 64-slot #![no_std] DAG checker, and cache UTF-8 subslice intervals",
+      "mechanism": "Marked [T; 0] PLAIN/SHALLOW_PLAIN and ZST Slice columns O(1), added exclusive 64-slot #![no_std] memoized/budgeted Rel/Slice DAG checker with zero stale leakage, and cached exact UTF-8 boundary intervals to eliminate O(N^2) Slice<Text> rescanning.",
+      "files": [
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs"
+      ]
+    },
+    {
+      "pr": 3895,
+      "lane": "H29",
+      "severity": "P1",
+      "summary": "Prevent recursive validation deadlocks/pool saturation/stack overflow, diagnostic offset overflow, Placed arithmetic/iterator bugs, trailing digest bytes, quadratic append copies, and LEB128 10th-byte overflow skipping",
+      "mechanism": "Hardened check_ctx slot reentrancy/depth bounds and offset calculations in lib.rs, checked reservation arithmetic and ExactSizeIterator invariants in placed.rs, rejected trailing bytes in standalone digest decode and eliminated quadratic append copying in derive_record.rs, and rejected overflowing 10th LEB128 bytes during skip in leb.rs.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/placed.rs",
+        "crates/blaze-format-core/src/verified_tests.rs"
+      ]
+    },
+    {
+      "pr": 3906,
+      "lane": "H61",
+      "severity": "P1",
+      "summary": "Add fallible AlignedIn::try_copy_from, unify ZST array/record handling, and make Record::columns DAG traversal bounded and fallible",
+      "mechanism": "Added raw::try_copy_into_blocks and AlignedIn::try_copy_from returning Result<AlignedIn<A>, AllocFailure> with checked block-layout arithmetic while preserving AlignedIn::copy_from signature and allocator refusal diagnostics; unified nonplain ZST array/slice validation and reserved one position byte for standalone ZST Writer::push records while keeping packed ZST slices; introduced ColumnError, fallible WordTables::push_table, and a shared per-walk visit budget across declared sibling fields and inline arrays without charging extra reference-depth slots on inline containers.",
+      "files": [
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/placed.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Check root offsets even for zero-sized values",
+      "mechanism": "Require roots after the header and strictly before the buffer end. Check lengths before splitting and restore the cursor on failed length-prefixed reads.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/verified_tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Port record decoding and alignment arithmetic to Stage-0",
+      "mechanism": "Use checked slices for cursor, row and LEB reads, preserve signed bit patterns with integer conversions and compute alignment and rounded counts with integer arithmetic. Use pointer casts for byte offsets and map_or for optional bounds.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Harden record offsets, schema hashing, integer codecs, verification and writer bounds",
+      "mechanism": "Stream BLAKE3 parts with fixed array destructuring, reflect field offsets, check header and memo ranges, bound direct and indirect initial writer allocations and derive column lengths from actual values. Use checked modular slot lookup for Stage-0. Unrepresentable references fail verification. Short LEB outputs return zero. Invalid cursor writes return PutError and leave bytes unchanged. Keep compile-time layout rejection and test-only iterator assertions.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/offset.rs",
+        "crates/blaze-format-core/src/placed.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/writer.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Move internal record and aligned buffers to capability vectors",
+      "mechanism": "Guard writer and column tests, preserve the public Own buffer for callers, and use capability allocation for cursor, LEB and derived records. Replace scalar and offset macros, preserve allocation causes and locate invalid UTF-8. Source review only.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/offset.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H493",
+      "severity": "P1",
+      "summary": "Validate direct row views and digest bounds, classify 32-bit LEB overflow and prevent partial record and cursor writes",
+      "mechanism": "Check row layout, exact extent, row validity and sorted key order before exposing direct views. Reject truncated or length-mismatched digest trailers. Restore the output length on failed record appends with or without a digest. Report overflow at the fifth 32-bit LEB continuation byte and reserve entire length-prefixed and NUL-terminated fields before writing. Correct the Text documentation and add regression coverage for invalid references. Source review only.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs"
+      ]
+    },
+    {
+      "lane": "H522",
+      "severity": "P2",
+      "summary": "Remove three glob imports, 66 unwrap-family calls, 24 numeric casts and the unused blaze_record macro.",
+      "mechanism": "Use explicit test fixtures for FieldSpec, schema, preamble and digest checks. Check benchmark conversions and use caller-tracked assertions in tests. Keep field, record and __record_fields for external use. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-format-core/examples/cost.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Schema-part framing distinguishes part lengths without encoding explicit variant tags",
+      "files": [
+        "crates/blaze-format-core/src/schema.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 P0/P1 audit (#3895) and cross-crate format tuple hardening (#3906) complete. H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
+  },
+  "conclusions": [
+    "H555 static review only. Keep the public Own writer adapter and the record and field macros for workspace callers. No builds or tests ran.",
+    "H546 static review only. On 64-bit targets MemoKey goes from 72 to 32 bytes, saving 5 MiB across 64 slots of 2048 entries. ScopeGuard goes from 32 to 16 bytes, cursor::Reader from 32 to 24, RowSlice and SortedRowSlice each from 24 to 16, and RowIter from 32 to 16. Items stays at 24 bytes because a verified prefix cannot determine the item count, especially for zero-sized records. FormatError and DeriveRecordError retain both 32-byte IDs in public mismatch variants. Internal record! calls fell from 7 to 0 and field! calls from 14 to 0. Exported macros, persisted layouts and schema inputs are unchanged. No builds or tests ran.",
+    "H460 static audit and edits only. No local builds, checks or tests ran. No broken workspace callers found for #4292's cursor, LEB, derived record or WordTables changes.",
+    "ZST slice validation is O(1), standalone ZST records reserve a valid position byte, and Rel/Slice DAG verification uses a 64-slot #![no_std] pool with interval-cached UTF-8 checking (#3878, #3895, #3906).",
+    "AlignedIn::try_copy_from provides fallible 16-byte-aligned block copying for untrusted wire decoders while preserving infallible copy_from refusal diagnostics (#3906).",
+    "Record::columns, Layout::columns, and FieldList::columns share one bounded visit budget without charging inline containers against reference depth and report allocation failures via ColumnError (#3906).",
+    "H316 static audit of all six production rules. No build or test run. Schema-part framing still encodes lengths without separate variant tags, a wire-format design consideration outside this audit."
+  ]
+}

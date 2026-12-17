@@ -2,15 +2,15 @@
 //! `std::main`). Its own test target: each `#[bstd::main]` exports the hosted start
 //! `bstd_hosted_start`, so one test crate holds one.
 //!
-//! The `main` it makes ends the process when the body returns (rt.rs `run_io` exits), so it is
-//! run in a child: this test binary again, asked for the one test that calls it.
+//! Run the generated `main` in a child so the parent can check both its returned status
+//! and the error written to standard error.
 
 #![feature(macro_attr)]
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bstd::entry::{Error, Status};
+use bstd::entry::{Error, Exit, Status};
 
 /// A `main` that takes nothing.
 mod bare {
@@ -28,14 +28,14 @@ const CHILD: &str = "BSTD_ATTRIBUTES_BARE_CHILD";
 /// How long the child may take: it runs one body that returns at once.
 const CHILD_MOST: Duration = Duration::from_secs(60);
 
-/// The child's side: the process's `main` that `#[bstd::main]` made, which never returns.
+/// The test harness owns the process entry point, so forward the launcher's status here.
 #[test]
 fn the_bare_main_in_a_child() {
     if std::env::var_os(CHILD).is_none() {
         return;
     }
-    let _ = bare::main();
-    panic!("the launcher returned instead of ending the process");
+    let Exit(Status(code)) = bare::main();
+    std::process::exit(i32::from(code));
 }
 
 /// The no-parameter arm: the launcher runs the written body, and its error is the run's

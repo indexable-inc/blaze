@@ -19,8 +19,8 @@
 use core::fmt;
 
 use blaze_id::ContentId;
-use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::Alloc;
+use blaze_manifest::lock::{Lock, LockId, LockSource};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_unit_graph::record::{self, NotItsCfg, Source};
 use blaze_unit_graph::{
     Ask, ExternalRecords, LeftOut, Open, OutsidePatch, Package, Pass, Records, Resolution, Resolver, Scratch, SourceError, StoreSources, TargetDesc, Text, UnitError,
@@ -67,11 +67,14 @@ pub fn source(inputs: &UnitGraphInputs<'_, '_>) -> ContentId {
 /// Why the task failed: each names the thing.
 #[derive(Debug)]
 pub enum UnitGraphTaskError<'a> {
+    InvalidLockId { id: LockId },
+    SessionClosed,
     /// The lock's plan (blaze-fetch's) refused it.
     Source(SourceError<'a>),
     Resolve(UnitError<'a>),
     Cfg(NotItsCfg),
     Passes,
+    TooManyNotFetched,
     /// The graph reached packages whose sources are refused for good (a checksum that is not
     /// the lock's, an archive that does not unpack, no manifest): no graph is made from the
     /// rest (blaze-unit-graph's `Pass::Partial`; states.md 35). Each `name version`, sorted
@@ -82,10 +85,13 @@ pub enum UnitGraphTaskError<'a> {
 impl fmt::Display for UnitGraphTaskError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UnitGraphTaskError::InvalidLockId { id } => write!(f, "package {} is absent, mismatched or bound twice in the supplied lock", id.0),
+            UnitGraphTaskError::SessionClosed => write!(f, "only a unit graph session waiting for sources can be resumed"),
             UnitGraphTaskError::Source(e) => write!(f, "{e}"),
             UnitGraphTaskError::Resolve(e) => write!(f, "{e}"),
             UnitGraphTaskError::Cfg(e) => write!(f, "{e}"),
             UnitGraphTaskError::Passes => write!(f, "the unit graph did not settle in {MOST_PASSES} passes"),
+            UnitGraphTaskError::TooManyNotFetched => write!(f, "the count of unfetched packages exceeded u32::MAX"),
             UnitGraphTaskError::Missing { packages, findings } => {
                 write!(f, "the unit graph reached {} package(s) whose sources could not be read, so no graph is made (rule 3):", packages.len())?;
                 for (i, package) in packages.iter().enumerate() {
@@ -164,7 +170,8 @@ pub struct UnitGraphSession<'l, 'b, 'a> {
     host: &'l TargetDesc<'a>,
     sources: StoreSources<'l, 'b, 'a, ExternalRecords>,
     res: Resolution<'l, 'a>,
-    /// Packages requested via `SessionEntry::Need` that have not yet been fed into the resolution.
+    /// Empty on the first step, then packages requested via `SessionEntry::Need`.
+    /// Taking the wave closes the session until a new wave is ready, including on unwind.
     /// Preserving them across cold fetch handoffs lets re-entry load newly fetched packages
     /// without burning an extra resolution pass.
     /// The guard releases IDs in the session allocator even if the caller abandons a wave.
@@ -183,6 +190,33 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         open: Open<'b>,
         alloc: Alloc<'a>,
     ) -> Result<UnitGraphSession<'l, 'b, 'a>, UnitGraphTaskError<'a>> {
+        for &id in inputs.ask.roots.iter() {
+            if id.index() >= lock.packages.len() {
+                return Err(UnitGraphTaskError::InvalidLockId { id });
+            }
+        }
+        // Resolution replaces an existing answer. A second binding could overwrite a
+        // member's facts while retaining its member flag, or bypass a pinned fetch.
+        let bindings = inputs.members.iter().chain(inputs.path_packages.iter());
+        for (id, package) in bindings.clone() {
+            let locked = lock.packages.get(id.index()).ok_or(UnitGraphTaskError::InvalidLockId { id: *id })?;
+            if !matches!(locked.source, LockSource::Path) || package.name.as_str() != locked.name.as_str() {
+                return Err(UnitGraphTaskError::InvalidLockId { id: *id });
+            }
+        }
+        // The two slices give an exact size hint. Reserve once before copying the IDs.
+        let mut ids = Vec::new();
+        let copied = with alloc = alloc { ids.try_extend_from_iter(bindings.map(|(id, _)| *id)) };
+        if let Err(error) = copied {
+            ids.drop_with(alloc);
+            return Err(UnitGraphTaskError::Resolve(UnitError::Allocation(error)));
+        }
+        ids.sort_unstable();
+        let duplicate = ids.iter().zip(ids.iter().skip(1)).find_map(|(left, right)| (left == right).then_some(*left));
+        ids.drop_with(alloc);
+        if let Some(id) = duplicate {
+            return Err(UnitGraphTaskError::InvalidLockId { id });
+        }
         let sources = StoreSources::new(lock, ExternalRecords, open, alloc).map_err(UnitGraphTaskError::Source)?;
         let mut res = Resolution::new(lock, inputs.target, inputs.host, inputs.ask, inputs.resolver, alloc);
         for (is_member, (id, package)) in inputs
@@ -207,7 +241,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             host: inputs.host,
             sources,
             res,
-            pending: None,
+            pending: Some(with alloc = alloc { Scratch::from_iter([]) }),
             findings: with alloc = alloc { Scratch::from_iter([]) },
             not_fetched: 0,
             passes: 0,
@@ -231,21 +265,17 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         }
     }
 
-    fn finish_missing(&mut self, missing: &[LockId]) -> Result<SessionEntry<'a, 'static>, UnitGraphTaskError<'a>> {
+    fn finish_missing(&mut self, missing: &[LockId]) -> UnitGraphTaskError<'a> {
         let alloc = self.alloc;
-        if self.not_fetched > 0 {
-            return Ok(SessionEntry::NotFetched { count: self.not_fetched });
+        let mut packages = with alloc = alloc { Scratch::from_iter([]) };
+        for &id in missing {
+            let Some(locked) = self.lock.packages.get(id.index()) else {
+                return UnitGraphTaskError::InvalidLockId { id };
+            };
+            packages.push(blaze_own::text::format(alloc, format_args!("{} {}", locked.name, locked.version)));
         }
-        let packages = with alloc = alloc {
-            Scratch::from_iter(missing.iter().map(|id| {
-                let locked = self.lock.package(*id);
-                let mut named = Text::new_in(alloc);
-                fmt::Write::write_fmt(&mut named, format_args!("{} {}", locked.name, locked.version)).expect("write package name");
-                named
-            }))
-        };
         let findings = core::mem::replace(&mut self.findings, with alloc = alloc { Scratch::from_iter([]) });
-        Err(UnitGraphTaskError::Missing { packages, findings })
+        UnitGraphTaskError::Missing { packages, findings }
     }
 
     /// Loads `needs` from `records` into the resolution.
@@ -261,10 +291,13 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         let mut asks = with alloc = alloc { Scratch::from_iter([]) };
         let mut still_pending = with alloc = alloc { Scratch::from_iter([]) };
         for &id in needs {
+            if id.index() >= self.lock.packages.len() {
+                return Err(UnitGraphTaskError::InvalidLockId { id });
+            }
             let package = match self.sources.package_with(id, records) {
                 Ok(package) => Some(package),
                 Err(SourceError::NotFetched { key, .. }) if unheld.failed.binary_search(&ContentId(key)).is_ok() => {
-                    self.not_fetched += 1;
+                    self.not_fetched = self.not_fetched.checked_add(1).ok_or(UnitGraphTaskError::TooManyNotFetched)?;
                     None
                 }
                 Err(SourceError::NotFetched { key, .. }) if unheld.refused.binary_search(&ContentId(key)).is_err() => {
@@ -279,12 +312,12 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             };
             self.res.package(id, package).map_err(UnitGraphTaskError::Resolve)?;
         }
+        asks.as_mut_slice().sort_unstable();
+        asks.dedup();
         if !still_pending.is_empty() {
-            debug_assert!(self.pending.is_none());
+            // step_encoded takes the previous wave before feeding any needs.
             self.pending = Some(still_pending);
         }
-        asks.sort_unstable();
-        asks.dedup();
         Ok(asks)
     }
 
@@ -298,7 +331,8 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         record_alloc: Alloc<'r>,
     ) -> Result<SessionEntry<'a, 'r>, UnitGraphTaskError<'a>> {
         let alloc = self.alloc;
-        if let Some(pending) = self.pending.take() {
+        let pending = self.pending.take().ok_or(UnitGraphTaskError::SessionClosed)?;
+        if !pending.is_empty() {
             let asks = self.feed_needs(pending.as_slice(), records, unheld)?;
             if !asks.is_empty() {
                 return Ok(SessionEntry::Need(asks));
@@ -308,7 +342,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             if self.passes >= MOST_PASSES {
                 return Err(UnitGraphTaskError::Passes);
             }
-            self.passes += 1;
+            self.passes = self.passes.checked_add(1).ok_or(UnitGraphTaskError::Passes)?;
             match self.res.pass().map_err(UnitGraphTaskError::Resolve)? {
                 Pass::Done(graph) => {
                     if self.not_fetched > 0 {
@@ -324,11 +358,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
                         return Ok(SessionEntry::NotFetched { count: self.not_fetched });
                     }
                     // Refused for good: no graph is made without them (states.md 35), each named.
-                    return match self.finish_missing(partial.missing()) {
-                        Ok(SessionEntry::NotFetched { count }) => Ok(SessionEntry::NotFetched { count }),
-                        Err(err) => Err(err),
-                        Ok(_) => Err(UnitGraphTaskError::Passes),
-                    };
+                    return Err(self.finish_missing(partial.missing()));
                 }
                 Pass::Need(needs) => {
                     let asks = self.feed_needs(needs.as_slice(), records, unheld)?;
@@ -364,43 +394,41 @@ pub fn run<'b, 'a, R: Records<'b>>(
 
 #[cfg(test)]
 mod session_tests {
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
-    use super::*;
+    use super::{
+        Alloc, ContentId, Entry, ExternalRecords, LockId, OutsidePatch,
+        Records, Scratch, Text, Unheld, UnitGraphInputs, UnitGraphSession, UnitGraphTaskError,
+        run, source,
+    };
     use blaze_fetch::SourceId;
     use blaze_fetch::pack::{Builder, FOOTER, Fixed, HEADER, Kind as PackKind, Limits, Mode, PackView, ROW};
     use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need as LayoutNeed, Pass as LayoutPass};
     use blaze_manifest::lock::Lock;
+    use blaze_own::FixedVec;
     use blaze_unit_graph::{Ask, CfgAtom, Package, Resolver, TargetDesc};
 
-    fn make_pack(sha256: [u8; 32], files: &[(&str, &[u8])]) -> Vec<u8> using alloc: Alloc<'_> {
+    fn make_pack<'a>(bytes: &'a mut [u8], sha256: [u8; 32], files: &[(&str, &[u8])]) -> &'a [u8] using alloc: Alloc<'_> {
         let total: usize = files.iter().map(|(_, b)| b.len()).sum();
-        // Compression can only shorten a file, so the raw files and listing bound the sink.
-        let listing: usize = files.iter().map(|(path, _)| path.len() + ROW).sum();
-        let mut bytes = LinearGuard::new(
-            Vec::from_elem(0, HEADER + total + listing + FOOTER),
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
         let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-        let sink = Fixed::new(bytes.as_mut_slice());
-        let mut b = Builder::with_sink(PackKind::Crate, sha256, limits, total as u64, sink, alloc).expect("pack builder");
+        let sink = Fixed::new(bytes);
+        let total = crate::ok(u64::try_from(total));
+        let mut b = crate::ok(Builder::with_sink(PackKind::Crate, sha256, limits, total, sink, alloc));
         for &(path, bytes) in files {
-            b.file(path, Mode::File, bytes).expect("pack file");
+            crate::ok(b.file(path, Mode::File, bytes));
         }
-        let written = b.finish().expect("pack finish").written();
-        bytes.truncate(written as usize);
-        LinearGuard::dismiss(bytes)
+        let written = crate::ok(b.finish()).written();
+        bytes.split_at(crate::ok(usize::try_from(written))).0
     }
 
     fn member_from_toml<'a>(toml_text: &str, alloc: Alloc<'a>) -> Package<'a> {
-        let mut layout = Layout::new("", alloc).expect("layout");
+        let mut layout = crate::ok(Layout::new("", alloc));
         loop {
-            match layout.pass().expect("layout pass") {
+            match crate::ok(layout.pass()) {
                 LayoutPass::Done(units) => return Package::from_member(&units.members[0], alloc),
                 LayoutPass::Need(needs) => {
                     for need in needs.iter() {
                         match need {
-                            LayoutNeed::Manifest(path) if path == "Cargo.toml" => layout.manifest(path, Some(toml_text)).expect("manifest"),
-                            LayoutNeed::Manifest(path) => layout.manifest(path, None).expect("manifest"),
+                            LayoutNeed::Manifest(path) if path == "Cargo.toml" => crate::ok(layout.manifest(path, Some(toml_text))),
+                            LayoutNeed::Manifest(path) => crate::ok(layout.manifest(path, None)),
                             LayoutNeed::Listing(dir) if dir == "src" => {
                                 let entries = [LayoutEntry { name: "lib.rs", is_dir: false }];
                                 layout.listing(dir, Some(&entries));
@@ -425,8 +453,8 @@ mod session_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let text = |s: &str| Text::from_str_in(s, alloc);
         let lock_bytes = b"version = 4\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\n";
-        let lock = Lock::read(lock_bytes, alloc).expect("lock");
-        let id = lock.named("app").next().expect("app");
+        let lock = crate::ok(Lock::read(lock_bytes, alloc));
+        let Some(id) = lock.named("app").next() else { panic!("missing app in fixture lock") };
         let app = member_from_toml("[package]\nname = \"app\"\nversion = \"1.0.0\"\n[features]\nfast = []\n", alloc);
         let members = [(id, app)];
         let atom = CfgAtom::pair("target_os", "macos", alloc);
@@ -450,12 +478,29 @@ mod session_tests {
             ask: &ask,
         };
         let encode = |i: &UnitGraphInputs<'_, 'static>| {
-            match run(i, &lock, ExternalRecords, PackView::open_source_put, Unheld { failed: &[], refused: &[] }, alloc).expect("resolve") {
+            match crate::ok(run(i, &lock, ExternalRecords, PackView::open_source_put, Unheld { failed: &[], refused: &[] }, alloc)) {
                 Entry::Made(made) => made.record,
                 Entry::Need(_) | Entry::NotFetched { .. } => panic!("checkout-only fixture must settle"),
             }
         };
         let first = encode(&inputs);
+        let [(_, mut wrong)] = members.clone();
+        wrong.name = text("wrong");
+        let mismatched = [(id, wrong)];
+        for bad in [
+            UnitGraphInputs { path_packages: &members, ..inputs },
+            UnitGraphInputs { members: &mismatched, ..inputs },
+        ] {
+            assert!(matches!(
+                UnitGraphSession::new(&bad, &lock, PackView::open_source_put, alloc),
+                Err(UnitGraphTaskError::InvalidLockId { id: rejected }) if rejected == id
+            ));
+        }
+        let invalid = [(LockId(1), members[0].1.clone())];
+        assert!(matches!(
+            UnitGraphSession::new(&UnitGraphInputs { members: &invalid, ..inputs }, &lock, PackView::open_source_put, alloc),
+            Err(UnitGraphTaskError::InvalidLockId { id: LockId(1) })
+        ));
         let mut expanded = members.clone();
         for name in ["one", "two", "three", "four", "five"] {
             expanded[0].1.bins.push(blaze_unit_graph::Bin { name: text(name), root: text("src/main.rs"), required_features: with alloc = alloc { Scratch::from_iter([]) } });
@@ -468,11 +513,12 @@ mod session_tests {
         assert_eq!(source(&inputs), source(&replay));
         assert_eq!(first.as_slice(), encode(&replay).as_slice());
 
-        let mut seen = LinearGuard::new(Vec::new(), |v: Vec<ContentId>| v.drop_with(alloc));
+        // Baseline and variants, four patches, five platforms in both roles, six requests.
+        let mut seen = FixedVec::<ContentId, { 11 + 4 + 5 * 2 + 6 }>::new();
         let mut distinct = |i: &UnitGraphInputs<'_, '_>, field: &'static str| {
             let key = source(i);
-            assert!(!seen.contains(&key), "source collision changing {field}");
-            with alloc = alloc { seen.push(key); }
+            assert!(!seen.as_slice().contains(&key), "source collision changing {field}");
+            assert!(seen.try_push(key).is_ok(), "missing fixture capacity for {field}");
         };
         distinct(&inputs, "baseline");
         distinct(&larger, "member targets");
@@ -521,24 +567,26 @@ mod session_tests {
              [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"mid\"]\n\n\
              [[package]]\nname = \"mid\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndependencies = [\"leaf\"]\n\n\
              [[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n";
-        let lock = Lock::read(LOCK_TEXT.as_bytes(), alloc).expect("lock");
-        let app_id = lock.named("app").next().expect("app");
+        let lock = crate::ok(Lock::read(LOCK_TEXT.as_bytes(), alloc));
+        let Some(app_id) = lock.named("app").next() else { panic!("missing app in fixture lock") };
         let app_pkg = member_from_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmid = \"1\"\n", alloc);
 
-        let mid_toml = b"[package]\nname = \"mid\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[dependencies]\nleaf = \"1\"\n";
+        let mid_toml = "[package]\nname = \"mid\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[dependencies]\nleaf = \"1\"\n";
         let leaf_toml = b"[package]\nname = \"leaf\"\nversion = \"1.0.0\"\nedition = \"2021\"\n";
         let mid_sha = [0xAA; 32];
         let leaf_sha = [0xBB; 32];
         let mid_src = SourceId::Crate { name: "mid", version: "1.0.0", sha256: mid_sha };
         let leaf_src = SourceId::Crate { name: "leaf", version: "1.0.0", sha256: leaf_sha };
-        let mid_pack = LinearGuard::new(
-            with alloc = alloc { make_pack(mid_sha, &[("Cargo.toml", mid_toml), ("src/lib.rs", b"pub fn m() {}\n")]) },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
-        let leaf_pack = LinearGuard::new(
-            with alloc = alloc { make_pack(leaf_sha, &[("Cargo.toml", leaf_toml), ("src/lib.rs", b"pub fn l() {}\n")]) },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
+        // Each fixture contains two files with fewer than 256 bytes of paths and contents.
+        const PACK_BYTES: usize = HEADER + 2 * ROW + 256 + FOOTER;
+        let mut mid_bytes = [0; PACK_BYTES];
+        let mut leaf_bytes = [0; PACK_BYTES];
+        let mid_pack = with alloc = alloc {
+            make_pack(&mut mid_bytes, mid_sha, &[("Cargo.toml", mid_toml.as_bytes()), ("src/lib.rs", b"pub fn m() {}\n")])
+        };
+        let leaf_pack = with alloc = alloc {
+            make_pack(&mut leaf_bytes, leaf_sha, &[("Cargo.toml", leaf_toml), ("src/lib.rs", b"pub fn l() {}\n")])
+        };
 
         let target = TargetDesc::new("aarch64-apple-darwin", [CfgAtom::flag("unix", alloc)], alloc);
         let roots = with alloc = alloc { Scratch::from_iter([app_id]) };
@@ -556,48 +604,59 @@ mod session_tests {
             ask: &ask,
         };
 
-        struct Counting<'p, 'a> {
-            handed: &'a mut Vec<(ContentId, &'p [u8])>,
-            reads: &'a mut Vec<ContentId>,
-            alloc: Alloc<'a>,
+        let Some(mid_id) = lock.named("mid").next() else { panic!("missing mid in fixture lock") };
+        let injected = [(mid_id, member_from_toml(mid_toml, alloc))];
+        assert!(matches!(
+            UnitGraphSession::new(&UnitGraphInputs { path_packages: &injected, ..inputs }, &lock, PackView::open_source_put, alloc),
+            Err(UnitGraphTaskError::InvalidLockId { id }) if id == mid_id
+        ));
+
+        struct Counting<'p> {
+            handed: [Option<(ContentId, &'p [u8])>; 2],
+            reads: [usize; 2],
         }
-        impl<'p> Records<'p> for Counting<'p, '_> {
+        impl<'p> Records<'p> for Counting<'p> {
             fn record(&mut self, source: &SourceId<'_>) -> Option<&'p [u8]> {
                 let key = source.key();
-                let bytes = self.handed.iter().find(|(k, _)| *k == key).map(|(_, b)| *b)?;
-                with alloc = self.alloc { self.reads.push(key); }
-                Some(bytes)
+                for (slot, reads) in self.handed.iter().zip(self.reads.iter_mut()) {
+                    if let Some((id, bytes)) = slot {
+                        if *id == key {
+                            *reads += 1;
+                            return Some(*bytes);
+                        }
+                    }
+                }
+                None
             }
         }
 
         let unheld = Unheld { failed: &[], refused: &[] };
-        let mut session = UnitGraphSession::new(&inputs, &lock, PackView::open_source_put, alloc).expect("session");
-        let mut handed = LinearGuard::new(Vec::new(), |v: Vec<(ContentId, &[u8])>| v.drop_with(alloc));
-        let mut reads = LinearGuard::new(Vec::new(), |v: Vec<ContentId>| v.drop_with(alloc));
-        let mut recs = Counting { handed: &mut handed, reads: &mut reads, alloc };
+        let mut session = crate::ok(UnitGraphSession::new(&inputs, &lock, PackView::open_source_put, alloc));
+        let mut recs = Counting { handed: [None; 2], reads: [0; 2] };
         // Wave 1: needs `mid`.
-        match session.step(&mut recs, unheld).expect("wave 1") {
+        match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[mid_src.key()]),
             Entry::Made(_) | Entry::NotFetched { .. } => panic!("expected wave 1 Need(mid)"),
         }
         // Wave 2: hand `mid`, needs `leaf`.
-        with alloc = alloc { recs.handed.push((mid_src.key(), mid_pack.as_slice())); }
-        match session.step(&mut recs, unheld).expect("wave 2") {
+        recs.handed[0] = Some((mid_src.key(), mid_pack));
+        match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[leaf_src.key()]),
             Entry::Made(_) | Entry::NotFetched { .. } => panic!("expected wave 2 Need(leaf)"),
         }
         // Wave 3: hand `leaf`, finishes.
-        with alloc = alloc { recs.handed.push((leaf_src.key(), leaf_pack.as_slice())); }
-        let session_bytes = match session.step(&mut recs, unheld).expect("wave 3") {
+        recs.handed[1] = Some((leaf_src.key(), leaf_pack));
+        let session_bytes = match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Made(made) => made.record,
             Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected wave 3 Made"),
         };
+        assert!(matches!(session.step(&mut recs, unheld), Err(UnitGraphTaskError::SessionClosed)));
         // Each record was opened/parsed exactly once across all 3 waves.
-        assert_eq!(recs.reads.len(), 2, "each pack read once across 3 waves: {:?}", recs.reads);
+        assert_eq!(recs.reads, [1, 1], "each pack read once across 3 waves");
 
         // Byte-identical to stateless `run` handed all records up front.
-        recs.reads.clear();
-        let stateless_bytes = match run(&inputs, &lock, recs, PackView::open_source_put, unheld, alloc).expect("stateless") {
+        recs.reads = [0; 2];
+        let stateless_bytes = match crate::ok(run(&inputs, &lock, recs, PackView::open_source_put, unheld, alloc)) {
             Entry::Made(made) => made.record,
             Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected stateless Made"),
         };

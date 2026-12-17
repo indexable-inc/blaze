@@ -18,6 +18,7 @@
 //! ```
 //! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::buckets::{BucketRead, Buckets, Seen, Unseen};
 use blaze_ladder::front2::source::NamesSource;
@@ -46,22 +47,22 @@ fn id(key: blaze_id::CrateItemKey) -> u128 {
 
 #[test]
 fn a_read_list_keeps_the_buckets_of_the_crates_its_body_sees() {
-    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/probe/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "probe", dir: "/probe/", root: "/probe/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let core = crates.iter().position(|c| c.name == "core").expect("the toolchain's `core`");
+    let core = crates.iter().position(|c| c.name == "core").must("the toolchain's `core`");
     let program = 0usize;
-    let core_id = id((&names).crate_key(core).expect("core's key"));
-    let program_id = id((&names).crate_key(program).expect("the program's key"));
+    let core_id = id((&names).crate_key(core).must("core's key"));
+    let program_id = id((&names).crate_key(program).must("the program's key"));
     // One read of each: the whole graph's fact, a bucket of core, a bucket of the program's crate.
     let rows = [BucketRead { krate: 0, bucket: 2, answer: 7 }, BucketRead { krate: core_id, bucket: 11, answer: 7 }, BucketRead { krate: program_id, bucket: 11, answer: 7 }];
     let kept = |b: &Buckets, seen: Seen| -> usize {

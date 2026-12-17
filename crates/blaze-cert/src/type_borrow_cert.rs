@@ -401,7 +401,7 @@ impl TypeBorrowCert {
 /// typing, move/drop liveness, and field-view aliasing verification all succeed.
 ///
 /// Private fields prevent forging outside this module.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct CertProofToken {
     digest: [u8; 32],
     body_blake3: [u8; 32],
@@ -409,6 +409,18 @@ pub struct CertProofToken {
     verified_loans: u32,
     verified_locals: u16,
     verified_regions: u16,
+}
+
+impl PartialEq for CertProofToken {
+    fn eq(&self, other: &Self) -> bool {
+        // Check both bindings in full even when the certificate digest differs.
+        crate::pcc::digests_equal_ct(&self.digest, &other.digest)
+            & crate::pcc::digests_equal_ct(&self.body_blake3, &other.body_blake3)
+            & (self.verified_steps == other.verified_steps)
+            & (self.verified_loans == other.verified_loans)
+            & (self.verified_locals == other.verified_locals)
+            & (self.verified_regions == other.verified_regions)
+    }
 }
 
 impl CertProofToken {
@@ -461,6 +473,10 @@ pub enum CertViolation {
     MalformedLocalTable { local: LocalId },
     /// Step references an out-of-bounds local, region, or loan ID.
     OutOfBoundsId { step: u32 },
+    /// No simultaneous active loans matched the declared edge.
+    UnwitnessedAliasEdge { edge: u32 },
+    /// A lexical region was exited twice or used as a destination after exit.
+    InactiveRegion { step: u32, region: RegionId },
     /// Statement or operation expected `expected`, but `local` has declared type `actual`.
     TypeMismatch { step: u32, local: LocalId, expected: TypeId, actual: TypeId },
     /// Read, borrow, or typing check on a local after it was moved.
@@ -535,6 +551,12 @@ impl fmt::Display for CertViolation {
             }
             Self::OutOfBoundsId { step } => {
                 write!(f, "BZTC01 out-of-bounds id at step {step}")
+            }
+            Self::UnwitnessedAliasEdge { edge } => {
+                write!(f, "BZTC01 alias edge {edge} has no matching concurrent loans")
+            }
+            Self::InactiveRegion { step, region } => {
+                write!(f, "BZTC01 inactive region {} at step {step}", region.0)
             }
             Self::TypeMismatch { step, local, expected, actual } => write!(
                 f,
@@ -724,16 +746,6 @@ fn hash_step(h: &mut blaze_blake3::Hasher, step: CertStep) {
     }
 }
 
-fn digests_equal_ct(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalState {
     Uninitialized,
@@ -742,6 +754,12 @@ enum LocalState {
     Dropped,
     ExpiredRef(LoanId),
     OutOfScope,
+}
+
+#[derive(Clone, Copy)]
+struct LocalSlot {
+    state: LocalState,
+    held_loan: Option<LoanId>,
 }
 
 #[derive(Clone, Copy)]
@@ -835,7 +853,7 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
     }
 
     let expected_digest = compute_type_borrow_cert_digest(cert);
-    if !digests_equal_ct(&expected_digest, &cert.blake3_digest) {
+    if !crate::pcc::digests_equal_ct(&expected_digest, &cert.blake3_digest) {
         return Err(CertViolation::DigestMismatch);
     }
 
@@ -864,23 +882,26 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
             if p == r.id || hops >= regions.len() {
                 return Err(CertViolation::MalformedRegionTree { region: r.id });
             }
-            cur = regions[usize::from(p.0)].parent;
+            cur = regions
+                .get(usize::from(p.0))
+                .ok_or(CertViolation::MalformedRegionTree { region: r.id })?
+                .parent;
             hops += 1;
         }
     }
 
     // 2. Validate local table & initialize liveness state.
-    let mut local_state = [LocalState::Uninitialized; MAX_CERT_LOCALS];
-    let mut held_loan: [Option<LoanId>; MAX_CERT_LOCALS] = [None; MAX_CERT_LOCALS];
-    for (idx, l) in locals.iter().enumerate() {
+    let mut slots = [LocalSlot {
+        state: LocalState::Uninitialized,
+        held_loan: None,
+    }; MAX_CERT_LOCALS];
+    for (idx, (l, slot)) in locals.iter().zip(slots.iter_mut()).enumerate() {
         if usize::from(l.id.0) != idx || usize::from(l.region.0) >= regions.len() {
             return Err(CertViolation::MalformedLocalTable { local: l.id });
         }
-        local_state[idx] = if l.initially_live {
-            LocalState::Live
-        } else {
-            LocalState::Uninitialized
-        };
+        if l.initially_live {
+            slot.state = LocalState::Live;
+        }
     }
 
     // 3. Validate explicit disjointness / aliasing edges declared in the certificate.
@@ -906,15 +927,19 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
 
     // 4. Linearly verify every step in program order.
     let mut loans = [ActiveLoan::INACTIVE; MAX_CERT_LOANS];
+    let mut witnessed = [false; MAX_CERT_ALIAS_EDGES];
+    let mut exited = [false; MAX_CERT_REGIONS];
     let mut verified_loans: u32 = 0;
 
     for (step_idx, &step) in cert.steps.iter().enumerate() {
         let step_u32 = step_idx.narrow_or_stop::<u32>();
+        let bad_id = CertViolation::OutOfBoundsId { step: step_u32 };
         match step {
             CertStep::TypingCheck { local, expected_ty, rule } => {
                 let decl = get_local(locals, local, step_u32)?;
                 check_type(decl, expected_ty, step_u32)?;
-                require_live(local_state[usize::from(local.0)], local, step_u32)?;
+                let slot = slots.get(usize::from(local.0)).ok_or(bad_id)?;
+                require_live(slot.state, local, step_u32)?;
                 match rule {
                     TypingRule::CopyRead | TypingRule::BorrowShared => {
                         if let Some((loan_id, overlap)) =
@@ -929,7 +954,7 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                             });
                         }
                     }
-                    TypingRule::Assign => {
+                    TypingRule::Assign | TypingRule::BorrowMut => {
                         if let Some((loan_id, overlap)) =
                             find_conflicting_loan(&loans, local, BorrowKind::Mut, FieldViewMask::ALL)
                         {
@@ -961,7 +986,6 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                         }
                     }
                     TypingRule::FieldProject
-                    | TypingRule::BorrowMut
                     | TypingRule::CallArg
                     | TypingRule::ReturnValue => {}
                 }
@@ -969,7 +993,8 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
             CertStep::UseCopy { local, expected_ty, field_mask } => {
                 let decl = get_local(locals, local, step_u32)?;
                 check_type(decl, expected_ty, step_u32)?;
-                require_live(local_state[usize::from(local.0)], local, step_u32)?;
+                let slot = slots.get(usize::from(local.0)).ok_or(bad_id)?;
+                require_live(slot.state, local, step_u32)?;
                 // Reading a local while an overlapping `&mut` loan is active is an aliasing bug.
                 if let Some((loan_id, overlap)) =
                     find_conflicting_loan(&loans, local, BorrowKind::Shared, field_mask)
@@ -986,8 +1011,8 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
             CertStep::Move { local, expected_ty } => {
                 let decl = get_local(locals, local, step_u32)?;
                 check_type(decl, expected_ty, step_u32)?;
-                let idx = usize::from(local.0);
-                match local_state[idx] {
+                let slot = slots.get_mut(usize::from(local.0)).ok_or(bad_id)?;
+                match slot.state {
                     LocalState::Live => {}
                     LocalState::Moved => {
                         return Err(CertViolation::DoubleMove { step: step_u32, local });
@@ -1017,15 +1042,15 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                     });
                 }
                 if decl.ownership != OwnershipKind::Copy {
-                    local_state[idx] = LocalState::Moved;
-                    held_loan[idx] = None;
+                    slot.state = LocalState::Moved;
+                    slot.held_loan = None;
                 }
             }
             CertStep::Write { local, value_ty, field_mask } => {
                 let decl = get_local(locals, local, step_u32)?;
                 check_type(decl, value_ty, step_u32)?;
-                let idx = usize::from(local.0);
-                if local_state[idx] == LocalState::OutOfScope {
+                let slot = slots.get_mut(usize::from(local.0)).ok_or(bad_id)?;
+                if slot.state == LocalState::OutOfScope {
                     return Err(CertViolation::UseAfterRegionExit { step: step_u32, local });
                 }
                 if let Some((loan_id, overlap)) =
@@ -1041,14 +1066,14 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                 }
                 if field_mask == FieldViewMask::ALL {
                     if decl.ownership == OwnershipKind::Linear
-                        && local_state[idx] == LocalState::Live
+                        && slot.state == LocalState::Live
                     {
                         return Err(CertViolation::UnconsumedLinearLocal { step: step_u32, local });
                     }
-                    local_state[idx] = LocalState::Live;
-                    held_loan[idx] = None;
+                    slot.state = LocalState::Live;
+                    slot.held_loan = None;
                 } else {
-                    require_live(local_state[idx], local, step_u32)?;
+                    require_live(slot.state, local, step_u32)?;
                 }
             }
             CertStep::Borrow {
@@ -1079,14 +1104,16 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                         overlap_mask: field_mask,
                     });
                 }
-                if local_state[dst_idx] == LocalState::OutOfScope {
+                let owner_state = slots.get(owner_idx).ok_or(bad_id)?.state;
+                let slot = slots.get_mut(dst_idx).ok_or(bad_id)?;
+                if slot.state == LocalState::OutOfScope {
                     return Err(CertViolation::UseAfterRegionExit {
                         step: step_u32,
                         local: dst_ref,
                     });
                 }
                 if dst_decl.ownership == OwnershipKind::Linear
-                    && local_state[dst_idx] == LocalState::Live
+                    && slot.state == LocalState::Live
                 {
                     return Err(CertViolation::UnconsumedLinearLocal {
                         step: step_u32,
@@ -1104,8 +1131,8 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                         overlap_mask: overlap,
                     });
                 }
-                require_live(local_state[owner_idx], owner, step_u32)?;
-                if loans[loan_idx].active {
+                require_live(owner_state, owner, step_u32)?;
+                if loans.get(loan_idx).ok_or(bad_id)?.active {
                     return Err(CertViolation::DuplicateLoan { step: step_u32, loan });
                 }
 
@@ -1142,7 +1169,7 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                     });
                 }
 
-                loans[loan_idx] = ActiveLoan {
+                *loans.get_mut(loan_idx).ok_or(bad_id)? = ActiveLoan {
                     active: true,
                     owner,
                     owner_region: owner_decl.region,
@@ -1150,33 +1177,53 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                     kind,
                     field_mask,
                 };
-                local_state[dst_idx] = LocalState::Live;
-                held_loan[dst_idx] = Some(loan);
+                // A nonconflicting pair of masks alone says nothing about the actual loans.
+                // Witness the edge when the second of its two loans becomes active.
+                for (edge, seen) in cert.alias_edges.iter().zip(witnessed.iter_mut()) {
+                    if loan == edge.loan_a || loan == edge.loan_b {
+                        let a = loans.get(usize::from(edge.loan_a.0)).ok_or(bad_id)?;
+                        let b = loans.get(usize::from(edge.loan_b.0)).ok_or(bad_id)?;
+                        *seen |= a.active && b.active
+                            && a.owner == edge.owner && b.owner == edge.owner
+                            && a.kind == edge.kind_a && b.kind == edge.kind_b
+                            && a.field_mask == edge.mask_a && b.field_mask == edge.mask_b;
+                    }
+                }
+                slot.state = LocalState::Live;
+                slot.held_loan = Some(loan);
                 verified_loans = verified_loans.saturating_add(1);
             }
             CertStep::EndLoan { loan } => {
                 let loan_idx = usize::from(loan.0);
-                if loan_idx >= MAX_CERT_LOANS {
-                    return Err(CertViolation::OutOfBoundsId { step: step_u32 });
-                }
-                if !loans[loan_idx].active {
+                if !loans.get(loan_idx).ok_or(bad_id)?.active {
                     return Err(CertViolation::UnknownOrInactiveLoan { step: step_u32, loan });
                 }
-                loans[loan_idx].active = false;
-                for loc_idx in 0..locals.len() {
-                    if held_loan[loc_idx] == Some(loan) {
-                        held_loan[loc_idx] = None;
-                        if local_state[loc_idx] == LocalState::Live {
-                            local_state[loc_idx] = LocalState::ExpiredRef(loan);
+                for (decl, slot) in locals.iter().zip(slots.iter_mut()) {
+                    if slot.held_loan == Some(loan) {
+                        let local = decl.id;
+                        if let Some(active_loan) = find_any_loan_on(&loans, local) {
+                            return Err(CertViolation::DropWhileBorrowed {
+                                step: step_u32,
+                                local,
+                                active_loan,
+                            });
+                        }
+                        if decl.ownership == OwnershipKind::Linear {
+                            return Err(CertViolation::UnconsumedLinearLocal { step: step_u32, local });
+                        }
+                        slot.held_loan = None;
+                        if slot.state == LocalState::Live {
+                            slot.state = LocalState::ExpiredRef(loan);
                         }
                     }
                 }
+                loans.get_mut(loan_idx).ok_or(bad_id)?.active = false;
             }
             CertStep::Drop { local, expected_ty } => {
                 let decl = get_local(locals, local, step_u32)?;
                 check_type(decl, expected_ty, step_u32)?;
-                let idx = usize::from(local.0);
-                match local_state[idx] {
+                let slot = slots.get_mut(usize::from(local.0)).ok_or(bad_id)?;
+                match slot.state {
                     LocalState::Live => {}
                     LocalState::Dropped => {
                         return Err(CertViolation::DoubleFree { step: step_u32, local });
@@ -1198,19 +1245,22 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                         active_loan,
                     });
                 }
-                local_state[idx] = LocalState::Dropped;
-                held_loan[idx] = None;
+                slot.state = LocalState::Dropped;
+                slot.held_loan = None;
             }
             CertStep::ReturnRef { ref_local, target_region, expected_ty } => {
                 if usize::from(target_region.0) >= regions.len() {
                     return Err(CertViolation::OutOfBoundsId { step: step_u32 });
                 }
+                if *exited.get(usize::from(target_region.0)).ok_or(bad_id)? {
+                    return Err(CertViolation::InactiveRegion { step: step_u32, region: target_region });
+                }
                 let decl = get_local(locals, ref_local, step_u32)?;
                 check_type(decl, expected_ty, step_u32)?;
-                let idx = usize::from(ref_local.0);
-                require_live(local_state[idx], ref_local, step_u32)?;
-                if let Some(loan_id) = held_loan[idx] {
-                    let loan = loans[usize::from(loan_id.0)];
+                let slot = slots.get(usize::from(ref_local.0)).ok_or(bad_id)?;
+                require_live(slot.state, ref_local, step_u32)?;
+                if let Some(loan_id) = slot.held_loan {
+                    let loan = loans.get(usize::from(loan_id.0)).ok_or(bad_id)?;
                     if !loan.active {
                         return Err(CertViolation::UnknownOrInactiveLoan {
                             step: step_u32,
@@ -1246,9 +1296,17 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                 if usize::from(region.0) >= regions.len() {
                     return Err(CertViolation::OutOfBoundsId { step: step_u32 });
                 }
-                // Reject if any active loan targets a local owned by `region` or a nested child.
+                if *exited.get(usize::from(region.0)).ok_or(bad_id)? {
+                    return Err(CertViolation::InactiveRegion { step: step_u32, region });
+                }
+                for (r, done) in regions.iter().zip(exited.iter_mut()) {
+                    if region_outlives(regions, region, r.id) {
+                        *done = true;
+                    }
+                }
+                // A loan may expire before its owner, including a loan on caller storage.
                 for (loan_idx, loan) in loans.iter().enumerate() {
-                    if loan.active && region_outlives(regions, region, loan.owner_region) {
+                    if loan.active && *exited.get(usize::from(loan.loan_region.0)).ok_or(bad_id)? {
                         return Err(CertViolation::DanglingLoanAtRegionExit {
                             step: step_u32,
                             region,
@@ -1257,40 +1315,47 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
                     }
                 }
                 // Check linear consumption and kill all locals in `region` (and sub-regions).
-                for (loc_idx, l) in locals.iter().enumerate() {
-                    if region_outlives(regions, region, l.region) {
+                for (l, slot) in locals.iter().zip(slots.iter_mut()) {
+                    if *exited.get(usize::from(l.region.0)).ok_or(bad_id)? {
                         if l.ownership == OwnershipKind::Linear
-                            && local_state[loc_idx] == LocalState::Live
+                            && slot.state == LocalState::Live
                         {
                             return Err(CertViolation::UnconsumedLinearLocal {
                                 step: step_u32,
                                 local: l.id,
                             });
                         }
-                        local_state[loc_idx] = LocalState::OutOfScope;
-                        held_loan[loc_idx] = None;
+                        slot.state = LocalState::OutOfScope;
+                        slot.held_loan = None;
                     }
                 }
             }
         }
     }
 
-    // 5. End-of-function audit: no active loan to a local stack frame and no unconsumed local
+    for (i, &seen) in witnessed.iter().take(cert.alias_edges.len()).enumerate() {
+        if !seen {
+            return Err(CertViolation::UnwitnessedAliasEdge { edge: i.narrow_or_stop::<u32>() });
+        }
+    }
+
+    // 5. End-of-function audit: no active loan scoped to a local stack frame and no unconsumed local
     //    `#[blaze::linear]` binding may survive function exit.
     let end_step = cert.steps.len().narrow_or_stop::<u32>();
+    let bad_region = CertViolation::OutOfBoundsId { step: end_step };
     for (loan_idx, loan) in loans.iter().enumerate() {
-        if loan.active && regions[usize::from(loan.owner_region.0)].is_local_frame {
+        if loan.active && regions.get(usize::from(loan.loan_region.0)).ok_or(bad_region)?.is_local_frame {
             return Err(CertViolation::DanglingLoanAtRegionExit {
                 step: end_step,
-                region: loan.owner_region,
+                region: loan.loan_region,
                 active_loan: LoanId(loan_idx.narrow_or_stop::<u16>()),
             });
         }
     }
-    for (loc_idx, l) in locals.iter().enumerate() {
+    for (l, slot) in locals.iter().zip(slots.iter()) {
         if l.ownership == OwnershipKind::Linear
-            && regions[usize::from(l.region.0)].is_local_frame
-            && local_state[loc_idx] == LocalState::Live
+            && regions.get(usize::from(l.region.0)).ok_or(bad_region)?.is_local_frame
+            && slot.state == LocalState::Live
         {
             return Err(CertViolation::UnconsumedLinearLocal { step: end_step, local: l.id });
         }
@@ -1484,6 +1549,27 @@ mod tests {
         assert_eq!(token.verified_steps(), 7);
         assert_eq!(token.verified_loans(), 2);
         assert_eq!(token.verified_locals(), 3);
+    }
+
+    #[test]
+    fn proof_token_equality_binds_both_digests_and_all_counts() {
+        let regions = standard_regions();
+        let cert = sealed_cert("empty", &regions, &[], &[], &[]);
+        let token = verify_type_borrow_cert(&cert).expect("empty body with valid regions");
+        assert_eq!(token, token);
+        for index in [0, 31] {
+            let mut changed = token;
+            changed.digest[index] ^= 1;
+            assert_ne!(changed, token);
+            changed.body_blake3[index] ^= 1;
+            assert_ne!(changed, token);
+            changed.digest[index] ^= 1;
+            assert_ne!(changed, token);
+        }
+        assert_ne!(CertProofToken { verified_steps: 1, ..token }, token);
+        assert_ne!(CertProofToken { verified_loans: 1, ..token }, token);
+        assert_ne!(CertProofToken { verified_locals: 1, ..token }, token);
+        assert_ne!(CertProofToken { verified_regions: 0, ..token }, token);
     }
 
     #[test]

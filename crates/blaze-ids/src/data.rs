@@ -40,7 +40,10 @@ fn exact<A: Allocator + Clone, const N: usize>(
     ty: &'static str,
 ) -> Result<[u8; N], ShapeError<A>> {
     match c.value() {
-        Value::Bytes(bytes) => <[u8; N]>::try_from(bytes.as_slice()).map_err(|_| c.error(Shape::OutOfRange { ty })),
+        Value::Bytes(bytes) => match crate::split_prefix::<N>(bytes.as_slice()) {
+            Some((value, [])) => Ok(*value),
+            Some((_, [_, ..])) | None => Err(c.error(Shape::OutOfRange { ty })),
+        },
         Value::List(list) => {
             if list.len() != N {
                 return Err(c.error(Shape::OutOfRange { ty }));
@@ -51,7 +54,8 @@ fn exact<A: Allocator + Clone, const N: usize>(
             }
             Ok(bytes)
         }
-        _ => Err(c.expected(Kind::Bytes)),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_)
+        | Value::Map(_) => Err(c.expected(Kind::Bytes)),
     }
 }
 

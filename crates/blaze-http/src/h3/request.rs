@@ -101,21 +101,33 @@ pub const RANGE_FIELD: usize = 6 + 20 + 1 + 20;
 
 impl Range {
     /// The `range` field's value, inline: `bytes=at-last`.
+    /// Returns an empty value if the inclusive end or the field cannot be represented.
     pub fn header(self) -> FixedString<RANGE_FIELD> {
         let mut out = FixedString::new();
-        match write!(out, "bytes={}-{}", self.at, self.at + self.len - 1) {
+        let Some(last) = self.last() else { return out };
+        match write!(out, "bytes={}-{}", self.at, last) {
             Ok(()) => out,
-            Err(fmt::Error) => {
-                unreachable!("`bytes=` and two u64s are at most {RANGE_FIELD} bytes, its capacity")
-            }
+            Err(fmt::Error) => FixedString::new(),
         }
+    }
+
+    pub(super) fn last(self) -> Option<u64> {
+        self.at.checked_add(self.len.checked_sub(1)?)
     }
 
     /// The range a `range` field names, if it is one closed byte range (`bytes=a-b`, `a <= b`).
     pub fn parse(text: &str) -> Option<Range> {
-        let (first, last) = text.strip_prefix("bytes=")?.split_once('-')?;
-        let (at, last): (u64, u64) = (first.parse().ok()?, last.parse().ok()?);
-        (at <= last).then_some(Range { at, len: last - at + 1 })
+        let (unit, bounds) = text.split_once('=')?;
+        let (first, last) = bounds.split_once('-')?;
+        if !unit.eq_ignore_ascii_case("bytes")
+            || !first.bytes().chain(last.bytes()).all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let (Ok(at), Ok(last)) = (first.parse::<u64>(), last.parse::<u64>()) else {
+            return None;
+        };
+        Some(Range { at, len: last.checked_sub(at)?.checked_add(1)? })
     }
 }
 

@@ -110,6 +110,14 @@ pub enum NativeArtifactKind {
 }
 
 impl NativeArtifactKind {
+    const fn tag(self) -> u32 {
+        match self {
+            Self::Bnl2Dylib => 0,
+            Self::DynamicLib => 1,
+            Self::StaticArchive => 2,
+        }
+    }
+
     fn from_u32(raw: u32) -> Option<NativeArtifactKind> {
         match raw {
             0 => Some(NativeArtifactKind::Bnl2Dylib),
@@ -252,28 +260,39 @@ pub fn validate_target_triple(target: &str) -> bool {
             return false;
         }
     }
-    saw_dash && bytes[0] != b'-' && bytes[bytes.len() - 1] != b'-'
+    saw_dash && bytes.first() != Some(&b'-') && bytes.last() != Some(&b'-')
 }
 
-fn push_zero_pad(out: &mut impl Bytes, start: usize) {
-    let rem = (out.as_mut_slice().len() - start) & 7;
-    if rem != 0 {
-        let pad = 8 - rem;
-        out.extend_from_slice(&[0u8; 8][..pad]);
+/// Round a byte length up to the next eight-byte boundary without wrapping.
+pub(crate) fn padded_len(len: usize) -> Option<usize> {
+    len.checked_add(7).map(|n| n & !7)
+}
+
+fn push_zero_pad(out: &mut impl Bytes, start: usize) -> Result<(), BundleArchiveError> {
+    let len = out.as_mut_slice().len().checked_sub(start).ok_or(BundleArchiveError::SizeBounds)?;
+    let padded = padded_len(len).ok_or(BundleArchiveError::SizeBounds)?;
+    let pad = padded.checked_sub(len).ok_or(BundleArchiveError::SizeBounds)?;
+    if pad != 0 {
+        out.extend_from_slice([0u8; 8].get(..pad).ok_or(BundleArchiveError::SizeBounds)?);
     }
+    Ok(())
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Result<u32, BundleArchiveError> {
     let end = at.checked_add(4).ok_or(BundleArchiveError::SectionLayout { what: "u32 overflow" })?;
     let slice = bytes.get(at..end).ok_or(BundleArchiveError::SectionLayout { what: "truncated u32" })?;
-    let raw: [u8; 4] = slice.try_into().map_err(|_| BundleArchiveError::SectionLayout { what: "truncated u32" })?;
+    let Ok(raw) = <[u8; 4]>::try_from(slice) else {
+        return Err(BundleArchiveError::SectionLayout { what: "truncated u32" });
+    };
     Ok(u32::from_le_bytes(raw))
 }
 
 fn read_u64(bytes: &[u8], at: usize) -> Result<u64, BundleArchiveError> {
     let end = at.checked_add(8).ok_or(BundleArchiveError::SectionLayout { what: "u64 overflow" })?;
     let slice = bytes.get(at..end).ok_or(BundleArchiveError::SectionLayout { what: "truncated u64" })?;
-    let raw: [u8; 8] = slice.try_into().map_err(|_| BundleArchiveError::SectionLayout { what: "truncated u64" })?;
+    let Ok(raw) = <[u8; 8]>::try_from(slice) else {
+        return Err(BundleArchiveError::SectionLayout { what: "truncated u64" });
+    };
     Ok(u64::from_le_bytes(raw))
 }
 
@@ -326,26 +345,19 @@ pub fn encode_into(
             .checked_add(entry.name.len())
             .and_then(|n| n.checked_add(entry.target.len()))
             .ok_or(BundleArchiveError::SectionLayout { what: "strings_len overflow" })?;
-        let padded_payload = entry
-            .payload
-            .len()
-            .checked_next_multiple_of(8)
+        let padded_payload = padded_len(entry.payload.len())
             .ok_or(BundleArchiveError::SectionLayout { what: "payload padding overflow" })?;
         total_payload_padded = total_payload_padded
             .checked_add(padded_payload)
             .ok_or(BundleArchiveError::SizeBounds)?;
     }
 
-    let boot_padded = boot_image
-        .len()
-        .checked_next_multiple_of(8)
-        .ok_or(BundleArchiveError::BootImageBounds)?;
+    let boot_padded = padded_len(boot_image.len()).ok_or(BundleArchiveError::BootImageBounds)?;
     let entries_bytes = natives
         .len()
         .checked_mul(NATIVE_ROW_LEN)
         .ok_or(BundleArchiveError::SectionLayout { what: "entries size overflow" })?;
-    let strings_padded = strings_len
-        .checked_next_multiple_of(8)
+    let strings_padded = padded_len(strings_len)
         .ok_or(BundleArchiveError::SectionLayout { what: "strings padding overflow" })?;
     let words_bytes = total_words
         .checked_mul(32)
@@ -371,10 +383,16 @@ pub fn encode_into(
         return Err(BundleArchiveError::SizeBounds);
     }
 
-    let to_u64 = |v: usize, what: &'static str| u64::try_from(v).map_err(|_| BundleArchiveError::SectionLayout { what });
-    let to_u32 = |v: usize, what: &'static str| u32::try_from(v).map_err(|_| BundleArchiveError::SectionLayout { what });
+    let to_u32 = |v: usize, what: &'static str| {
+        let Ok(value) = u32::try_from(v) else { return Err(BundleArchiveError::SectionLayout { what }) };
+        Ok(value)
+    };
 
     let start = out.as_mut_slice().len();
+    let end = start.checked_add(total_len).ok_or(BundleArchiveError::SizeBounds)?;
+    if isize::try_from(end).is_err() {
+        return Err(BundleArchiveError::SizeBounds);
+    }
     let res = (|| -> Result<(), BundleArchiveError> {
         out.reserve(total_len);
 
@@ -382,19 +400,19 @@ pub fn encode_into(
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // flags
-        out.extend_from_slice(&to_u64(boot_image_offset, "boot_image_offset")?.to_le_bytes());
-        out.extend_from_slice(&to_u64(boot_image.len(), "boot_image_len")?.to_le_bytes());
-        out.extend_from_slice(&to_u64(entries_offset, "entries_offset")?.to_le_bytes());
+        out.extend_from_slice(&crate::wide(boot_image_offset).to_le_bytes());
+        out.extend_from_slice(&crate::wide(boot_image.len()).to_le_bytes());
+        out.extend_from_slice(&crate::wide(entries_offset).to_le_bytes());
         out.extend_from_slice(&to_u32(natives.len(), "entry_count")?.to_le_bytes());
         out.extend_from_slice(&to_u32(total_words, "words_count")?.to_le_bytes());
-        out.extend_from_slice(&to_u64(strings_offset, "strings_offset")?.to_le_bytes());
-        out.extend_from_slice(&to_u64(strings_len, "strings_len")?.to_le_bytes());
-        out.extend_from_slice(&to_u64(words_offset, "words_offset")?.to_le_bytes());
+        out.extend_from_slice(&crate::wide(strings_offset).to_le_bytes());
+        out.extend_from_slice(&crate::wide(strings_len).to_le_bytes());
+        out.extend_from_slice(&crate::wide(words_offset).to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes()); // reserved
 
         // 2. Boot image (8-byte zero-padded relative to `start`).
         out.extend_from_slice(boot_image);
-        push_zero_pad(out, start);
+        push_zero_pad(out, start)?;
 
         // 3. Native entry directory rows (112 bytes each).
         let mut str_cursor: usize = 0;
@@ -404,21 +422,24 @@ pub fn encode_into(
             let digest = blaze_blake3::hash(entry.payload);
             let name_off = to_u32(str_cursor, "name_off")?;
             let name_len = to_u32(entry.name.len(), "name_len")?;
-            str_cursor += entry.name.len();
+            str_cursor = str_cursor.checked_add(entry.name.len()).ok_or(BundleArchiveError::SizeBounds)?;
             let target_off = to_u32(str_cursor, "target_off")?;
             let target_len = to_u32(entry.target.len(), "target_len")?;
-            str_cursor += entry.target.len();
+            str_cursor = str_cursor.checked_add(entry.target.len()).ok_or(BundleArchiveError::SizeBounds)?;
             let words_start = to_u32(word_cursor, "words_start")?;
             let words_count = to_u32(entry.words.len(), "words_count")?;
-            word_cursor += entry.words.len();
-            let payload_off = to_u64(payload_cursor, "payload_offset")?;
-            let payload_len = to_u64(entry.payload.len(), "payload_len")?;
-            payload_cursor += entry.payload.len().next_multiple_of(8);
+            word_cursor = word_cursor.checked_add(entry.words.len()).ok_or(BundleArchiveError::SizeBounds)?;
+            let payload_off = crate::wide(payload_cursor);
+            let payload_len = crate::wide(entry.payload.len());
+            payload_cursor = payload_cursor
+                .checked_add(entry.payload.len())
+                .and_then(padded_len)
+                .ok_or(BundleArchiveError::SizeBounds)?;
             let flags = if entry.eager { NATIVE_FLAG_EAGER } else { 0 };
 
             out.extend_from_slice(&entry.record_id);
             out.extend_from_slice(&digest);
-            out.extend_from_slice(&(entry.kind as u32).to_le_bytes());
+            out.extend_from_slice(&entry.kind.tag().to_le_bytes());
             out.extend_from_slice(&flags.to_le_bytes());
             out.extend_from_slice(&name_off.to_le_bytes());
             out.extend_from_slice(&name_len.to_le_bytes());
@@ -435,7 +456,7 @@ pub fn encode_into(
             out.extend_from_slice(entry.name.as_bytes());
             out.extend_from_slice(entry.target.as_bytes());
         }
-        push_zero_pad(out, start);
+        push_zero_pad(out, start)?;
 
         // 5. Flat Rust C-export words table.
         for entry in natives {
@@ -447,10 +468,10 @@ pub fn encode_into(
         // 6. Native library payloads (each 8-byte zero-padded relative to `start`).
         for entry in natives {
             out.extend_from_slice(entry.payload);
-            push_zero_pad(out, start);
+            push_zero_pad(out, start)?;
         }
 
-        if out.as_mut_slice().len() - start != total_len {
+        if out.as_mut_slice().len() != end {
             return Err(BundleArchiveError::SectionLayout { what: "encoded archive length mismatch" });
         }
         Ok(())
@@ -558,7 +579,7 @@ impl<'a> BundleArchiveView<'a> {
         if bytes.len() < HEADER_LEN || bytes.len() > MOST_ARCHIVE_BYTES {
             return Err(BundleArchiveError::SizeBounds);
         }
-        if bytes[..8] != MAGIC {
+        if !bytes.starts_with(&MAGIC) {
             return Err(BundleArchiveError::BadMagic);
         }
         let version = read_u32(bytes, 8)?;
@@ -571,22 +592,26 @@ impl<'a> BundleArchiveView<'a> {
             return Err(BundleArchiveError::ReservedHeader);
         }
 
-        let boot_image_offset = usize::try_from(read_u64(bytes, 16)?)
-            .map_err(|_| BundleArchiveError::SectionLayout { what: "boot_image_offset" })?;
-        let boot_image_len = usize::try_from(read_u64(bytes, 24)?)
-            .map_err(|_| BundleArchiveError::BootImageBounds)?;
-        let entries_offset = usize::try_from(read_u64(bytes, 32)?)
-            .map_err(|_| BundleArchiveError::SectionLayout { what: "entries_offset" })?;
-        let entry_count = usize::try_from(read_u32(bytes, 40)?)
-            .map_err(|_| BundleArchiveError::SectionLayout { what: "entry_count" })?;
-        let words_count = usize::try_from(read_u32(bytes, 44)?)
-            .map_err(|_| BundleArchiveError::SectionLayout { what: "words_count" })?;
-        let strings_offset = usize::try_from(read_u64(bytes, 48)?)
-            .map_err(|_| BundleArchiveError::SectionLayout { what: "strings_offset" })?;
-        let strings_len = usize::try_from(read_u64(bytes, 56)?)
-            .map_err(|_| BundleArchiveError::SectionLayout { what: "strings_len" })?;
-        let words_offset = usize::try_from(read_u64(bytes, 64)?)
-            .map_err(|_| BundleArchiveError::SectionLayout { what: "words_offset" })?;
+        let Ok(boot_image_offset) = usize::try_from(read_u64(bytes, 16)?) else {
+            return Err(BundleArchiveError::SectionLayout { what: "boot_image_offset" });
+        };
+        let Ok(boot_image_len) = usize::try_from(read_u64(bytes, 24)?) else {
+            return Err(BundleArchiveError::BootImageBounds);
+        };
+        let Ok(entries_offset) = usize::try_from(read_u64(bytes, 32)?) else {
+            return Err(BundleArchiveError::SectionLayout { what: "entries_offset" });
+        };
+        let entry_count = crate::index(read_u32(bytes, 40)?);
+        let words_count = crate::index(read_u32(bytes, 44)?);
+        let Ok(strings_offset) = usize::try_from(read_u64(bytes, 48)?) else {
+            return Err(BundleArchiveError::SectionLayout { what: "strings_offset" });
+        };
+        let Ok(strings_len) = usize::try_from(read_u64(bytes, 56)?) else {
+            return Err(BundleArchiveError::SectionLayout { what: "strings_len" });
+        };
+        let Ok(words_offset) = usize::try_from(read_u64(bytes, 64)?) else {
+            return Err(BundleArchiveError::SectionLayout { what: "words_offset" });
+        };
 
         if boot_image_offset != HEADER_LEN {
             return Err(BundleArchiveError::SectionLayout { what: "boot_image_offset != HEADER_LEN" });
@@ -603,7 +628,7 @@ impl<'a> BundleArchiveView<'a> {
 
         let take_padded = |start: usize, len: usize, what: &'static str| -> Result<(&'a [u8], usize), BundleArchiveError> {
             let end = start.checked_add(len).ok_or(BundleArchiveError::SectionLayout { what })?;
-            let padded = end.checked_next_multiple_of(8).ok_or(BundleArchiveError::SectionLayout { what })?;
+            let padded = padded_len(end).ok_or(BundleArchiveError::SectionLayout { what })?;
             let slice = bytes.get(start..end).ok_or(BundleArchiveError::SectionLayout { what })?;
             let pad = bytes.get(end..padded).ok_or(BundleArchiveError::SectionLayout { what })?;
             if pad.iter().any(|&b| b != 0) {
@@ -633,11 +658,10 @@ impl<'a> BundleArchiveView<'a> {
         let (words, mut cursor) = take_padded(words_offset, words_len, "words")?;
 
         let mut primary_bnl2 = false;
+        let mut string_cursor = 0;
         let mut expected_word_cursor: usize = 0;
 
-        for index in 0..entry_count {
-            let row_start = index * NATIVE_ROW_LEN;
-            let row = &entries[row_start..row_start + NATIVE_ROW_LEN];
+        for (index, row) in entries.chunks_exact(NATIVE_ROW_LEN).enumerate() {
             let kind_raw = read_u32(row, 64)?;
             let kind = NativeArtifactKind::from_u32(kind_raw)
                 .ok_or(BundleArchiveError::UnknownKind { index, raw: kind_raw })?;
@@ -652,40 +676,51 @@ impl<'a> BundleArchiveView<'a> {
                 return Err(BundleArchiveError::UnknownEntryFlags { index, flags: entry_flags });
             }
 
-            let name_off = usize::try_from(read_u32(row, 72)?)
-                .map_err(|_| BundleArchiveError::InvalidName { index })?;
-            let name_len = usize::try_from(read_u32(row, 76)?)
-                .map_err(|_| BundleArchiveError::InvalidName { index })?;
+            let name_off = crate::index(read_u32(row, 72)?);
+            let name_len = crate::index(read_u32(row, 76)?);
+            if name_off != string_cursor {
+                return Err(BundleArchiveError::SectionLayout { what: "name not contiguous" });
+            }
+            if name_len == 0 || name_len > MOST_NAME_BYTES {
+                return Err(BundleArchiveError::InvalidName { index });
+            }
             let name_end = name_off
                 .checked_add(name_len)
                 .ok_or(BundleArchiveError::InvalidName { index })?;
             let name_bytes = strings
                 .get(name_off..name_end)
                 .ok_or(BundleArchiveError::SectionLayout { what: "entry name out of strings" })?;
-            let name = core::str::from_utf8(name_bytes).map_err(|_| BundleArchiveError::InvalidUtf8 { index })?;
+            let Ok(name) = core::str::from_utf8(name_bytes) else {
+                return Err(BundleArchiveError::InvalidUtf8 { index });
+            };
             if !validate_archive_name(name) {
                 return Err(BundleArchiveError::InvalidName { index });
             }
 
-            let target_off = usize::try_from(read_u32(row, 80)?)
-                .map_err(|_| BundleArchiveError::InvalidTarget { index })?;
-            let target_len = usize::try_from(read_u32(row, 84)?)
-                .map_err(|_| BundleArchiveError::InvalidTarget { index })?;
+            let target_off = crate::index(read_u32(row, 80)?);
+            let target_len = crate::index(read_u32(row, 84)?);
+            if target_off != name_end {
+                return Err(BundleArchiveError::SectionLayout { what: "target not contiguous" });
+            }
+            if target_len == 0 || target_len > MOST_TARGET_BYTES {
+                return Err(BundleArchiveError::InvalidTarget { index });
+            }
             let target_end = target_off
                 .checked_add(target_len)
                 .ok_or(BundleArchiveError::InvalidTarget { index })?;
             let target_bytes = strings
                 .get(target_off..target_end)
                 .ok_or(BundleArchiveError::SectionLayout { what: "entry target out of strings" })?;
-            let target = core::str::from_utf8(target_bytes).map_err(|_| BundleArchiveError::InvalidUtf8 { index })?;
+            let Ok(target) = core::str::from_utf8(target_bytes) else {
+                return Err(BundleArchiveError::InvalidUtf8 { index });
+            };
             if !validate_target_triple(target) {
                 return Err(BundleArchiveError::InvalidTarget { index });
             }
+            string_cursor = target_end;
 
-            let row_words_start = usize::try_from(read_u32(row, 88)?)
-                .map_err(|_| BundleArchiveError::SectionLayout { what: "words_start" })?;
-            let row_words_count = usize::try_from(read_u32(row, 92)?)
-                .map_err(|_| BundleArchiveError::SectionLayout { what: "words_count" })?;
+            let row_words_start = crate::index(read_u32(row, 88)?);
+            let row_words_count = crate::index(read_u32(row, 92)?);
             if kind != NativeArtifactKind::Bnl2Dylib && row_words_count != 0 {
                 return Err(BundleArchiveError::UnexpectedWords { index });
             }
@@ -699,10 +734,12 @@ impl<'a> BundleArchiveView<'a> {
                 return Err(BundleArchiveError::SectionLayout { what: "entry words exceed header words_count" });
             }
 
-            let payload_off = usize::try_from(read_u64(row, 96)?)
-                .map_err(|_| BundleArchiveError::InvalidPayloadBounds { index })?;
-            let payload_len = usize::try_from(read_u64(row, 104)?)
-                .map_err(|_| BundleArchiveError::InvalidPayloadBounds { index })?;
+            let Ok(payload_off) = usize::try_from(read_u64(row, 96)?) else {
+                return Err(BundleArchiveError::InvalidPayloadBounds { index });
+            };
+            let Ok(payload_len) = usize::try_from(read_u64(row, 104)?) else {
+                return Err(BundleArchiveError::InvalidPayloadBounds { index });
+            };
             if payload_len == 0 || payload_len > MOST_EMBEDDED_NATIVE_BYTES {
                 return Err(BundleArchiveError::InvalidPayloadBounds { index });
             }
@@ -713,6 +750,9 @@ impl<'a> BundleArchiveView<'a> {
             cursor = next_cursor;
         }
 
+        if string_cursor != strings_len {
+            return Err(BundleArchiveError::SectionLayout { what: "unreferenced trailing strings" });
+        }
         if expected_word_cursor != words_count {
             return Err(BundleArchiveError::SectionLayout { what: "unreferenced trailing words" });
         }
@@ -745,26 +785,24 @@ impl<'a> BundleArchiveView<'a> {
         if index >= self.entry_count {
             return None;
         }
-        let row_start = index * NATIVE_ROW_LEN;
-        let row = &self.entries[row_start..row_start + NATIVE_ROW_LEN];
-        let mut record_id = [0u8; 32];
-        record_id.copy_from_slice(&row[0..32]);
-        let mut content_digest = [0u8; 32];
-        content_digest.copy_from_slice(&row[32..64]);
+        let row = self.entries.chunks_exact(NATIVE_ROW_LEN).nth(index)?;
+        let record_id = row.get(..32)?.try_into().ok()?;
+        let content_digest = row.get(32..64)?.try_into().ok()?;
         let kind = NativeArtifactKind::from_u32(read_u32(row, 64).ok()?)?;
         let flags = read_u32(row, 68).ok()?;
         let name_off = usize::try_from(read_u32(row, 72).ok()?).ok()?;
         let name_len = usize::try_from(read_u32(row, 76).ok()?).ok()?;
-        let name = core::str::from_utf8(self.strings.get(name_off..name_off + name_len)?).ok()?;
+        let name = core::str::from_utf8(self.strings.get(name_off..name_off.checked_add(name_len)?)?).ok()?;
         let target_off = usize::try_from(read_u32(row, 80).ok()?).ok()?;
         let target_len = usize::try_from(read_u32(row, 84).ok()?).ok()?;
-        let target = core::str::from_utf8(self.strings.get(target_off..target_off + target_len)?).ok()?;
+        let target = core::str::from_utf8(self.strings.get(target_off..target_off.checked_add(target_len)?)?).ok()?;
         let words_start = usize::try_from(read_u32(row, 88).ok()?).ok()?;
         let words_count = usize::try_from(read_u32(row, 92).ok()?).ok()?;
-        let words = self.words.get(words_start * 32..(words_start + words_count) * 32)?;
+        let words_end = words_start.checked_add(words_count)?.checked_mul(32)?;
+        let words = self.words.get(words_start.checked_mul(32)?..words_end)?;
         let payload_off = usize::try_from(read_u64(row, 96).ok()?).ok()?;
         let payload_len = usize::try_from(read_u64(row, 104).ok()?).ok()?;
-        let payload = self.bytes.get(payload_off..payload_off + payload_len)?;
+        let payload = self.bytes.get(payload_off..payload_off.checked_add(payload_len)?)?;
         Some(NativeArtifactView {
             index,
             record_id,
@@ -976,6 +1014,22 @@ mod tests {
         // Trailing bytes and non-zero padding refused on decode.
         let mut good = buffer(alloc);
         encode_into(boot, &dup_bnl2[..1], &mut (&mut *good, alloc)).expect("encode valid");
+        // A shorter but still valid triple leaves a byte inside the string table.
+        let row = usize::try_from(read_u64(good.as_slice(), 32).expect("entries offset"))
+            .expect("fixture offset fits usize");
+        good[row + 84] -= 1;
+        assert_eq!(
+            BundleArchiveView::decode(good.as_slice()).err(),
+            Some(BundleArchiveError::SectionLayout { what: "unreferenced trailing strings" })
+        );
+        good[row + 84] += 1;
+        // A shorter filename leaves a gap before the triple.
+        good[row + 76] -= 1;
+        assert_eq!(
+            BundleArchiveView::decode(good.as_slice()).err(),
+            Some(BundleArchiveError::SectionLayout { what: "target not contiguous" })
+        );
+        good[row + 76] += 1;
         let mut with_trailing = buffer(alloc);
         with alloc = alloc {
             with_trailing.reserve(good.len() + 1);

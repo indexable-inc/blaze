@@ -15,10 +15,9 @@
 use core::cell::{Cell, RefCell};
 use core::fmt::Write as _;
 
-use blaze_id::ItemKey;
 use blaze_mem::{Frame, Tag};
 use crate::guarded::{GuardedString, GuardedVec};
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, Erased, Int};
 
 use super::entry::input;
 use crate::graph::Sysroot;
@@ -102,19 +101,20 @@ fn run<'o>(mode: Scratch, text: &str, out: Alloc<'o>) -> Ran<'o> {
     let krate = names.krate(0);
     let record = crate::names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let record = GuardedVec::from_slice_in(&record[..], out);
-    let mut made: GuardedVec<'_, (ItemKey, &str, Option<&[u8]>)> = GuardedVec::with_capacity_in(krate.expansions.len(), g);
-    made.extend(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins.ok()))));
+    let mut made = GuardedVec::with_capacity_in(krate.expansions.len(), g);
+    made.extend(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins))));
     made.sort_unstable_by_key(|(call, _, _)| *call);
     let mut texts = GuardedVec::new_in(out);
     for (call, text, origins) in made.iter() {
         texts.extend_from_slice(&call.0.0);
         texts.extend_from_slice(text.as_bytes());
         match origins {
-            Some(bytes) => {
+            Ok(bytes) => {
                 texts.push(1);
                 texts.extend_from_slice(bytes);
             }
-            None => texts.push(0),
+            Err(crate::expansion_origins::OriginsError::Rewritten { .. } | crate::expansion_origins::OriginsError::Unplaced { .. }) => texts.push(0),
+            Err(error) => panic!("fixture expansion {call:?}: {error}"),
         }
     }
     let scratch_peak = par.frame.borrow().peak();
@@ -153,12 +153,13 @@ macro_rules! named {
     let reset = run(Scratch::Reset, text.as_str(), out);
     // The control ran no call in a scratch; the piece ran every call in one.
     assert_eq!(kept.scratch_calls, 0, "the control's Par runs no work");
-    assert!(reset.scratch_calls >= CALLS as u64, "every call ran in the scratch ({} of {CALLS})", reset.scratch_calls);
+    assert!(reset.scratch_calls >= CALLS.widen_to::<u64>(), "every call ran in the scratch ({} of {CALLS})", reset.scratch_calls);
     assert!(kept.expansions >= CALLS, "every call expanded ({} of {CALLS})", kept.expansions);
     // Same bytes out (rule 25).
     let record_equal = kept.record[..] == reset.record[..];
     let texts_equal = kept.texts[..] == reset.texts[..];
-    let ratio = (reset.peak + reset.scratch_peak) as f64 / kept.peak as f64;
+    let reset_peak = reset.peak + reset.scratch_peak;
+    let ratio = super::count_f64(reset_peak.widen_to::<u64>()) / super::count_f64(kept.peak.widen_to::<u64>());
     std::println!(
         "CALL SCRATCH: calls {CALLS}, expansions {} / {}, frame peak kept {} B, reset {} B + scratch {} B, ratio (R+S)/K = {ratio:.3}, abandoned kept {} B reset {} B (floor 0), record bytes equal {record_equal}, texts equal {texts_equal}",
         kept.expansions, reset.expansions, kept.peak, reset.peak, reset.scratch_peak, kept.abandoned, reset.abandoned,
@@ -166,6 +167,6 @@ macro_rules! named {
     assert!(record_equal, "the names record is byte-equal under both scratches");
     assert!(texts_equal, "every expansion's text and origins are byte-equal under both scratches");
     assert_eq!(kept.expansions, reset.expansions);
-    assert!(ratio < 1.0, "the call's work is gone from the crate's frame: ratio {ratio:.3}");
+    assert!(reset_peak < kept.peak, "the call's work is gone from the crate's frame: ratio {ratio:.3}");
     assert!(reset.abandoned <= kept.abandoned, "no growth is left behind that the control did not leave ({} > {})", reset.abandoned, kept.abandoned);
 }

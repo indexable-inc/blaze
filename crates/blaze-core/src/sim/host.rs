@@ -287,7 +287,7 @@ fn seen_from(local: SocketAddr) -> SocketAddr {
         IpAddr::V6(ip) if ip.is_unspecified() => {
             SocketAddr::new(Ipv6Addr::LOCALHOST.into(), local.port())
         }
-        _ => local,
+        IpAddr::V4(_) | IpAddr::V6(_) => local,
     }
 }
 
@@ -313,7 +313,7 @@ impl Sim {
     /// makes it a name that has no address.
     pub fn name(&mut self, name: &str, addresses: &[IpAddr]) {
         self.host.names.retain(|(it, _)| it != name);
-        let mut kept = Vec::with_capacity_in(addresses.len(), std::alloc::Global);
+        let mut kept = Vec::with_capacity_in(addresses.len().min(4096), std::alloc::Global);
         kept.extend_from_slice(addresses);
         self.host.names.push((name.to_owned(), kept));
     }
@@ -360,8 +360,8 @@ impl Sim {
     /// [`Plant::WallLags`] control). One home for [`Effect::Now`] and [`Sim::wall_ns`].
     pub(super) fn wall_now(&self) -> Duration {
         match self.planted(Plant::WallLags) {
-            true => self.host.wall + self.now / 2,
-            false => self.host.wall + self.now,
+            true => self.host.wall.saturating_add(self.now / 2),
+            false => self.host.wall.saturating_add(self.now),
         }
     }
 
@@ -436,7 +436,7 @@ impl Sim {
                 self.tell(tag, done, Of::Op);
             }
             Effect::Roots { tag, .. } => {
-                self.host.roots_read += 1;
+                self.host.roots_read = self.host.roots_read.saturating_add(1);
                 let done = match &self.host.roots {
                     // clone: the world's roots, once per ask; alloc: the completion's box.
                     Some(roots) => Done::Roots(Box::new(roots.clone())),
@@ -450,7 +450,28 @@ impl Sim {
                 };
                 self.tell(tag, done, Of::Op);
             }
-            _ => unreachable!("only the host's effects are handed here"),
+            Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. }
+            | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. }
+            | Effect::Append { .. } | Effect::Sync { .. } | Effect::Barrier { .. }
+            | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::Truncate { .. }
+            | Effect::Write { .. } | Effect::WriteUnsynced { .. } | Effect::List { .. }
+            | Effect::WriteAt { .. } | Effect::Rename { .. } | Effect::RenameUnsynced { .. }
+            | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. }
+            | Effect::Times { .. } | Effect::Clone { .. } | Effect::CopyData { .. }
+            | Effect::Prewarm { .. } | Effect::Link { .. } | Effect::Stat { .. }
+            | Effect::Lstat { .. } | Effect::Remove { .. } | Effect::Lock { .. }
+            | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. }
+            | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. }
+            | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. }
+            | Effect::MapWrite { .. } | Effect::Spawn { .. } | Effect::Kill { .. }
+            | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. }
+            | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. }
+            | Effect::Pressure { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. }
+            | Effect::Ancestors { .. } | Effect::Above { .. } | Effect::Allocate { .. }
+            | Effect::Discard { .. } | Effect::ReadAdvise { .. } | Effect::Swap { .. }
+            | Effect::WriteMany { .. } | Effect::TruncateExisting { .. } | Effect::SyncExisting { .. } => {
+                self.tell(effect.tag(), Done::Failed(IoError("unexpected simulated host effect".into())), Of::Op);
+            }
         }
     }
 
@@ -468,7 +489,7 @@ impl Sim {
         let found = self.host.names.iter().find(|(it, _)| *it == name).map(|(_, ips)| ips);
         match found {
             Some(ips) if !ips.is_empty() => {
-                let mut addresses = Vec::with_capacity_in(ips.len(), std::alloc::Global);
+                let mut addresses = Vec::with_capacity_in(ips.len().min(4096), std::alloc::Global);
                 addresses.extend(ips.iter().map(|&ip| SocketAddr::new(ip, port)));
                 Done::Resolved(addresses)
             }
@@ -513,7 +534,10 @@ impl Sim {
             )));
         }
         let id = self.host.next_sock;
-        self.host.next_sock += 1;
+        let Some(next) = id.checked_add(1) else {
+            return Done::Failed(IoError(format!("{local}: no socket identifiers left")));
+        };
+        self.host.next_sock = next;
         // alloc: none until a datagram lands.
         self.host.socks.push(Bound { id, local, options, inbox: VecDeque::new() });
         let buffers = crate::sockopt::Buffers::simulated(options.tuning.recv_buffer, options.tuning.send_buffer);
@@ -567,7 +591,7 @@ impl Sim {
         if self.rng.one_in(u64::from(self.faults.fail_one_in)) {
             // A failure part way: the datagrams before a drawn one were sent, as a system call
             // that took some of a batch and refused the rest.
-            let taken = self.rng.below(batch.datagrams() as u64) as usize;
+            let taken = self.rng.index(batch.datagrams());
             self.fly(sock.0, local, multicast_loop, &batch, taken);
             let why = "injected by the simulation";
             return Done::dgram_failed(batch, false, sock, Some(local), peer, None, why);
@@ -597,10 +621,9 @@ impl Sim {
                 copies += 1;
             }
             for _ in 0..copies {
-                let delay =
-                    Duration::from_nanos(self.rng.below(net.max_delay.as_nanos() as u64 + 1));
-                let at = self.now + delay;
-                let mut copy = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
+                let delay = super::latency(&mut self.rng, net.max_delay);
+                let at = self.now.saturating_add(delay);
+                let mut copy = Vec::with_capacity_in(bytes.len().min(4096), std::alloc::Global);
                 copy.extend_from_slice(bytes);
                 self.host.flying.push(Flying { at, from_sock, from, to, ecn: head.ecn, multicast_loop, bytes: copy });
             }
@@ -614,8 +637,8 @@ impl Sim {
         };
         let local = self.host.socks.remove(at).local;
         let mut at = 0;
-        while at < self.host.receiving.len() {
-            if self.host.receiving[at].sock != sock.0 {
+        while let Some(request) = self.host.receiving.get(at) {
+            if request.sock != sock.0 {
                 at += 1;
                 continue;
             }
@@ -632,26 +655,21 @@ impl Sim {
     /// call takes what has arrived by then.
     fn serve_datagrams(&mut self) {
         let mut at = 0;
-        while at < self.host.receiving.len() {
-            let sock = self.host.receiving[at].sock;
-            let Some(index) = self.host.socks.iter().position(|it| it.id == sock) else {
+        while let Some(request) = self.host.receiving.get(at) {
+            let sock = request.sock;
+            let Some(bound) = self.host.socks.iter_mut().find(|it| it.id == sock && !it.inbox.is_empty()) else {
                 at += 1;
                 continue;
             };
-            if self.host.socks[index].inbox.is_empty() {
-                at += 1;
-                continue;
-            }
             let Receiving { tag, mut into, slots, .. } = self.host.receiving.remove(at);
-            let waiting = self.host.socks[index].inbox.len();
-            let most = (slots.most as usize).min(waiting);
-            let runs = 1 + self.rng.below(most as u64) as usize;
+            let waiting = bound.inbox.len();
+            let most = usize::from(slots.most).min(waiting);
+            let runs = 1 + self.rng.index(most);
             into.clear();
-            let bound = &mut self.host.socks[index];
             let options = bound.options;
             for _ in 0..runs {
                 let Some(first) = bound.inbox.pop_front() else { break };
-                let size = slots.size as usize;
+                let size = usize::try_from(slots.size).unwrap_or(usize::MAX);
                 let mut run = Head {
                     peer: first.from,
                     local: options.local_address.then_some(first.to.ip()),
@@ -661,9 +679,10 @@ impl Sim {
                     truncated: first.bytes.len() > size,
                 };
                 let kept = first.bytes.len().min(size);
-                into.bytes.extend_from_slice(&first.bytes[..kept]);
-                run.len = kept as u32;
-                run.segment = kept as u32;
+                into.bytes.extend(first.bytes.iter().take(kept).copied());
+                // The retained length is capped by the u32 slot size.
+                run.len = u32::try_from(kept).unwrap_or(slots.size);
+                run.segment = run.len;
                 // A coalescing socket takes the datagrams after it of the same length, from
                 // the same peer with the same codepoint, into the run, as UDP_GRO does; the
                 // last may be shorter, and ends it.
@@ -672,16 +691,23 @@ impl Sim {
                     && run.segment > 0
                     && run.len % run.segment == 0
                     && run.datagrams() < dgram::SEGMENTS_MOST
-                    && let Some(next) = bound.inbox.front()
-                    && next.from == first.from
-                    && next.ecn == first.ecn
-                    && next.bytes.len() <= kept
-                    && !next.bytes.is_empty()
-                    && run.len as usize + next.bytes.len() <= size
                 {
-                    let next = bound.inbox.pop_front().expect("looked at above");
+                    let Some(next) = bound.inbox.front() else { break };
+                    if next.from != first.from
+                        || next.ecn != first.ecn
+                        || next.bytes.len() > kept
+                        || next.bytes.is_empty()
+                    {
+                        break;
+                    }
+                    let Ok(len) = u32::try_from(next.bytes.len()) else { break };
+                    let Some(total) = run.len.checked_add(len) else { break };
+                    if total > slots.size {
+                        break;
+                    }
+                    let Some(next) = bound.inbox.pop_front() else { break };
                     into.bytes.extend_from_slice(&next.bytes);
-                    run.len += next.bytes.len() as u32;
+                    run.len = total;
                 }
                 into.heads.push(run);
             }
@@ -712,7 +738,7 @@ impl Sim {
             let is_broadcast = to.ip() == IpAddr::V4(Ipv4Addr::BROADCAST);
             let multicast_v4 = match to.ip() {
                 IpAddr::V4(ip) if ip.is_multicast() => Some(ip),
-                _ => None,
+                IpAddr::V4(_) | IpAddr::V6(_) => None,
             };
             if is_broadcast || multicast_v4.is_some() {
                 for sock in &mut self.host.socks {
@@ -746,22 +772,22 @@ impl Sim {
     /// number of them, as a pipe gives what it holds; with nothing once it ended.
     fn serve_input(&mut self) {
         while let Some(first) = self.host.reading.first() {
-            let left = self.host.input.len() - self.host.input_at;
+            let left = self.host.input.len().saturating_sub(self.host.input_at);
             let most = first.most.min(RECV_MOST);
             if left == 0 && most > 0 && !self.host.input_ended {
                 break;
             }
             let n = match most.min(left) {
                 0 => 0,
-                can => 1 + self.rng.below(can as u64) as usize,
+                can => 1 + self.rng.index(can),
             };
             let skip = usize::from(n < left && self.planted(Plant::InputSkips));
             let Reading { tag, mut into, .. } = self.host.reading.remove(0);
             let start = self.host.input_at + skip;
             // alloc: none once the asker's buffer has room for what came.
-            into.extend_from_slice(&self.host.input[start..start + n]);
+            into.extend(self.host.input.iter().skip(start).take(n).copied());
             self.host.input_at = start + n;
-            let at = (self.now + self.delay()).max(self.host.read_told);
+            let at = self.now.saturating_add(self.delay()).max(self.host.read_told);
             self.host.read_told = at;
             let completion = Completion { tag, done: Done::Read(into) };
             self.told.push(Told { at, completion, of: Of::Op });
@@ -844,11 +870,11 @@ impl Sim {
     pub(super) fn make_parents(&mut self, file: &FileName, maker: Maker) -> usize {
         let mut made = 0;
         for (at, _) in file.as_str().match_indices('/') {
-            let dir = &file.as_str()[..at];
-            let Err(slot) = self.host.made.binary_search_by(|it| it.as_str().cmp(dir)) else {
+            let Some(prefix) = file.as_str().get(..at) else { break };
+            let Err(slot) = self.host.made.binary_search_by(|it| it.as_str().cmp(prefix)) else {
                 continue;
             };
-            let dir = FileName::new(dir).expect("a part of a name is a name");
+            let Some(dir) = FileName::new(prefix) else { break };
             // clone: the journal's own name of it, a refcount.
             self.host.made.insert(slot, dir.share());
             match maker {
@@ -856,7 +882,7 @@ impl Sim {
                     self.dir_named(super::Named::MadeDir { dir });
                     if !self.planted(Plant::MadeParentsNotSynced) {
                         // The parent's names synced: the folder's own name with them.
-                        self.sync_names(file.as_str()[..at].rsplit_once('/').map_or("", |(up, _)| up));
+                        self.sync_names(prefix.rsplit_once('/').map_or("", |(up, _)| up));
                     }
                 }
                 Maker::Outside => self.names.retain(|change| !change.named.touches(&dir)),
@@ -886,11 +912,13 @@ impl Sim {
         let made = match effect {
             Effect::Append { file, .. }
             | Effect::Truncate { file, .. }
+            | Effect::TruncateExisting { file, .. }
             | Effect::Allocate { file, .. }
             | Effect::MapWrite { file, .. }
             | Effect::Write { file, .. }
             | Effect::WriteUnsynced { file, .. }
             | Effect::Sync { file, .. }
+            | Effect::SyncExisting { file, .. }
             | Effect::Barrier { file, .. }
             | Effect::Lock { file, .. } => file,
             Effect::Rename { to, .. }
@@ -898,7 +926,24 @@ impl Sim {
             | Effect::CopyData { to, .. }
             | Effect::Clone { to, .. }
             | Effect::Link { to, .. } => to,
-            _ => return None,
+            Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. }
+            | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. }
+            | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::List { .. }
+            | Effect::WriteAt { .. } | Effect::Mode { .. } | Effect::Seal { .. }
+            | Effect::Private { .. } | Effect::Times { .. } | Effect::Prewarm { .. }
+            | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Remove { .. }
+            | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. }
+            | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. }
+            | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. }
+            | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. }
+            | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. }
+            | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. }
+            | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. }
+            | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. }
+            | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. }
+            | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. }
+            | Effect::Ancestors { .. } | Effect::Above { .. } | Effect::Discard { .. }
+            | Effect::ReadAdvise { .. } | Effect::Swap { .. } | Effect::WriteMany { .. } => return None,
         };
         if self.is_dir(made) {
             // alloc: an error's message.
@@ -913,10 +958,10 @@ impl Sim {
         }
         let other = self.folds_onto(made)?;
         // A rename that changes only a name's case is one name on both kinds of disk.
-        if let Effect::Rename { from, .. } | Effect::RenameUnsynced { from, .. } = effect
-            && from == other
-        {
-            return None;
+        if let Effect::Rename { from, .. } | Effect::RenameUnsynced { from, .. } = effect {
+            if from == other {
+                return None;
+            }
         }
         // alloc: an error's message.
         Some(Done::Failed(IoError(format!("{made}: {other} {ONE_NAME_FOLDED}"))))
@@ -927,7 +972,7 @@ impl Sim {
     pub(super) fn file_above(&self, name: &FileName) -> Option<FileName> {
         let name = name.as_str();
         name.match_indices('/')
-            .map(|(at, _)| FileName::new(&name[..at]).expect("a part of a name is a name"))
+            .filter_map(|(at, _)| FileName::new(name.get(..at)?))
             .filter(|above| self.files.contains_key(above))
             .last()
     }
@@ -941,9 +986,9 @@ impl Sim {
         let made = made.as_str();
         let ends = made.match_indices('/').map(|(at, _)| at).chain([made.len()]);
         for end in ends {
-            let part = &made[..end];
-            let mut names = self.files.keys().chain(self.host.made.iter());
-            if let Some(other) = names.find(|it| it.as_str() != part && folded_one(it.as_str(), part)) {
+            let part = made.get(..end)?;
+            let names = self.files.keys().chain(self.host.made.iter());
+            if let Some(other) = names.filter(|it| it.as_str() != part && folded_one(it.as_str(), part)).min() {
                 return Some(other);
             }
         }
@@ -966,16 +1011,18 @@ impl Sim {
 
     /// [`Effect::MakeDir`] on the simulated disk.
     pub(super) fn make_dir(&mut self, dir: FileName) -> Done {
-        if self.files.contains_key(&dir) || self.is_dir(&dir) {
-            // alloc: an error's message.
-            return Done::Failed(IoError(format!("{dir}: it is there already")));
-        }
+        let at = match self.host.made.binary_search(&dir) {
+            Err(at) if !self.files.contains_key(&dir) => at,
+            Ok(_) | Err(_) => return Done::Failed(IoError(format!("{dir}: it is there already"))),
+        };
         if let Some(other) = self.folds_onto(&dir) {
             // alloc: an error's message.
             return Done::Failed(IoError(format!("{dir}: {other} {ONE_NAME_FOLDED}")));
         }
         if let Some((parent, _)) = dir.as_str().rsplit_once('/') {
-            let parent = FileName::new(parent).expect("a part of a name is a name");
+            let Some(parent) = FileName::new(parent) else {
+                return Done::Failed(IoError(format!("{dir}: invalid parent {parent}")));
+            };
             if self.files.contains_key(&parent) {
                 // alloc: an error's message.
                 return Done::Failed(IoError(format!(
@@ -987,7 +1034,6 @@ impl Sim {
                 return Done::Failed(IoError(format!("{dir}: its parent {parent} is not there")));
             }
         }
-        let at = self.host.made.binary_search(&dir).expect_err("not made, looked up above");
         // clone: the journal's own name of it, a refcount.
         self.host.made.insert(at, dir.share());
         self.dir_named(super::Named::MadeDir { dir });
@@ -1006,12 +1052,13 @@ impl Sim {
                 return Done::Failed(IoError(format!("{dir}: the directory is not empty")));
             }
             // alloc: a planted bug's, the names it removes.
-            let under: Vec<FileName> = self
+            let mut under: Vec<FileName> = self
                 .files
                 .keys()
                 .filter(|it| it.is_under(dir))
                 .cloned() // clone: a name removed below, out of the table it is a key of.
                 .collect();
+            under.sort_unstable();
             for file in under {
                 self.files.remove(&file);
                 self.unlink_locks(&file);

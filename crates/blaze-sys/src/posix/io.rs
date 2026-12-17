@@ -26,12 +26,60 @@ mod random;
 mod real;
 mod time;
 
-pub use event::*;
-pub use fd::*;
-pub use mem::*;
-pub use random::*;
-pub use real::*;
-pub use time::*;
+pub use event::{PollEvents, PollFd, poll};
+#[cfg(target_os = "linux")]
+pub use event::{
+    EventFlags, FUTEX_ANY, InotifyEvent, InotifyEvents, InotifyFlags, InotifyMask, Watch, eventfd2,
+    futex_wait_bitset, futex_wake, inotify_add_watch, inotify_init1, inotify_rm_watch,
+};
+#[cfg(target_os = "macos")]
+pub use event::{
+    Filter, Kevent, KeventFlags, KeventFlagsDomain, NoteFlags, NoteFlagsDomain, PollEventsDomain,
+    kevent, kevent_uninit, kqueue,
+};
+pub use fd::{
+    CWD, FIONBIO, IoSlice, IoSliceMut, LockOp, O_ACCMODE, OpenFlags, OwnedFd, Whence, close,
+    close_on_exec, dup, dup2, dup_at_least, fflush, fionbio, flock, fsync, ftruncate, ioctl, lseek,
+    mkdirat, open, openat, pipe, pread, pread_uninit, preadv, pwrite, pwritev, read, readlink,
+    set_close_on_exec, set_nonblocking, set_status_flags, status_flags, write,
+};
+#[cfg(target_os = "linux")]
+pub use fd::{
+    FallocateFlags, MemfdExec, MemfdFlags, PipeFlags, Seals, add_seals, dup3, fallocate, ficlone,
+    memfd_create, pipe2, probe_memfd_exec,
+};
+#[cfg(target_os = "macos")]
+pub use fd::{
+    AllocateFlags, AllocateFlagsDomain, F_GETPATH, Fstore, IoPolicy, IoScope, LockOpDomain,
+    OpenFlagsDomain, PosMode, Radvisory, barrier_fsync, fcntl_getpath, full_fsync, get_io_policy,
+    preallocate, punch_hole, read_advise, set_global_no_cache, set_io_policy, set_no_cache,
+    set_read_ahead,
+};
+pub use mem::{
+    Advice, MapFlags, MsyncFlags, Prot, madvise, mincore, mmap, mmap_anonymous, mprotect, msync,
+    munmap,
+};
+#[cfg(target_os = "macos")]
+pub use mem::{MapFlagsDomain, MsyncFlagsDomain, ProtDomain};
+pub use random::{GETENTROPY_MAX, fill_os_random, getentropy};
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub use random::{RandomFlags, getrandom};
+#[cfg(target_os = "macos")]
+pub use real::{DlsymFn, ErrnoCellFn, MmapFn, MprotectFn, Real, real};
+pub use time::{
+    CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+    CLOCK_THREAD_CPUTIME_ID, ClockId, Timespec, Timeval, clock_gettime, nanosleep,
+};
+#[cfg(target_os = "linux")]
+pub use time::{
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC_COARSE, TimerId, clock_nanosleep_until,
+    timer_create_thread_cpu, timer_delete, timer_settime,
+};
+#[cfg(target_os = "macos")]
+pub use time::{
+    CLOCK_MONOTONIC_RAW_APPROX, CLOCK_UPTIME_RAW, CLOCK_UPTIME_RAW_APPROX, TimeValue, Tm,
+    localtime,
+};
 
 #[cfg(target_os = "macos")]
 use core::ffi::c_int;
@@ -53,7 +101,7 @@ pub(super) fn said(result: c_int) -> Result<c_int, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub(super) fn counted(result: isize) -> Result<usize, Errno> {
-    if result < 0 { Err(super::signal::errno()) } else { Ok(result as usize) }
+    if result < 0 { Err(super::signal::errno()) } else { Ok(result.unsigned_abs()) }
 }
 
 /// A count of items passed to a C call as its `int`: [`Errno::Inval`] past `c_int::MAX`, which
@@ -62,7 +110,10 @@ pub(super) fn counted(result: isize) -> Result<usize, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn c_count(len: usize) -> Result<c_int, Errno> {
-    c_int::try_from(len).map_err(|_| Errno::Inval)
+    match c_int::try_from(len) {
+        Ok(count) => Ok(count),
+        Err(_) => Err(Errno::Inval),
+    }
 }
 
 #[cfg(test)]

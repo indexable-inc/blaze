@@ -16,6 +16,7 @@
 //! driver). It reads every effect as it is handed to the driver and every completion as it is
 //! polled, so no file call can forget to tell it.
 
+use crate::int::Int;
 use alloc::vec::Vec;
 use blaze_core::{Completion, Done, Effect, FileName, Tag};
 
@@ -96,7 +97,7 @@ impl Disk {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn waited(&mut self) {
-        self.counts.device_waits += 1;
+        self.counts.device_waits = self.counts.device_waits.saturating_add(1);
     }
 
     fn dirty_of(&self, file: &FileName) -> u64 {
@@ -105,6 +106,8 @@ impl Disk {
 
     /// The dirty bytes of `file`, which it no longer has.
     fn take_dirty(&mut self, file: &FileName) -> u64 {
+        // No outstanding flush of these bytes can cover a later write at this name.
+        self.flushing.retain(|(_, name, _)| name != file);
         match self.dirty.iter().position(|(it, _)| it == file) {
             Some(at) => self.dirty.swap_remove(at).1,
             None => 0,
@@ -112,9 +115,9 @@ impl Disk {
     }
 
     fn wrote(&mut self, file: &FileName, bytes: u64) {
-        self.counts.written += bytes;
+        self.counts.written = self.counts.written.saturating_add(bytes);
         match self.dirty.iter_mut().find(|(it, _)| it == file) {
-            Some((_, dirty)) => *dirty += bytes,
+            Some((_, dirty)) => *dirty = dirty.saturating_add(bytes),
             // clone: the ledger's name of the file, a refcount.
             None => self.dirty.push((file.clone(), bytes)),
         }
@@ -123,12 +126,12 @@ impl Disk {
     /// `from` renamed over `to`: a file's unflushed bytes go where it goes, and what `to`
     /// held unflushed is gone with it.
     fn moved(&mut self, from: &FileName, to: &FileName) {
-        let moved = self.take_dirty(from);
-        self.take_dirty(to);
-        if moved > 0 {
-            // clone: the ledger's name of the file, a refcount.
-            self.dirty.push((to.clone(), moved));
+        if from == to {
+            return;
         }
+        self.take_dirty(to);
+        // With the destination cleared, swapping moves the source and its pending flushes.
+        self.swapped(from, to);
     }
 
     /// `a` and `b` atomically exchanged: each file's unflushed bytes move with its inode.
@@ -136,15 +139,14 @@ impl Disk {
         if a == b {
             return;
         }
-        let dirty_a = self.take_dirty(a);
-        let dirty_b = self.take_dirty(b);
-        if dirty_a > 0 {
-            // clone: the ledger's name of the file, a refcount.
-            self.dirty.push((b.clone(), dirty_a));
-        }
-        if dirty_b > 0 {
-            // clone: the ledger's name of the file, a refcount.
-            self.dirty.push((a.clone(), dirty_b));
+        let dirty = self.dirty.iter_mut().map(|(name, _)| name);
+        let flushing = self.flushing.iter_mut().map(|(_, name, _)| name);
+        for name in dirty.chain(flushing) {
+            if *name == *a {
+                *name = b.clone();
+            } else if *name == *b {
+                *name = a.clone();
+            }
         }
     }
 
@@ -152,31 +154,32 @@ impl Disk {
     pub(crate) fn submitted(&mut self, effect: &Effect) {
         match effect {
             Effect::Append { file, bytes, .. } | Effect::WriteAt { file, bytes, .. } => {
-                self.wrote(file, bytes.len() as u64);
+                self.wrote(file, bytes.len().widen_to::<u64>());
             }
             Effect::WriteMany { file, chunks, .. } => {
-                let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+                let total = chunks.iter().fold(0u64, |sum, c| sum.saturating_add(c.len().widen_to::<u64>()));
                 self.wrote(file, total);
             }
             // Cut, preallocated, hole-punched, or mapped write: metadata/block change with no
             // user payload bytes counted here.
             Effect::Truncate { file, .. }
+            | Effect::TruncateExisting { file, .. }
             | Effect::Allocate { file, .. }
             | Effect::Discard { file, .. }
             | Effect::MapWrite { file, .. } => self.wrote(file, 0),
             // blaze-core's whole-file write is durable when it completes.
             Effect::Write { file, bytes, .. } => {
-                self.counts.written += bytes.len() as u64;
+                self.counts.written = self.counts.written.saturating_add(bytes.len().widen_to::<u64>());
                 self.take_dirty(file);
             }
             // Atomic whole-file replacement without sync: old unflushed bytes of `file` are gone
             // with the replaced file, and the new bytes stay dirty until flushed.
             Effect::WriteUnsynced { file, bytes, .. } => {
                 self.take_dirty(file);
-                self.wrote(file, bytes.len() as u64);
+                self.wrote(file, bytes.len().widen_to::<u64>());
             }
-            Effect::Sync { file, tag } => {
-                self.counts.flushes += 1;
+            Effect::Sync { file, tag } | Effect::SyncExisting { file, tag } => {
+                self.counts.flushes = self.counts.flushes.saturating_add(1);
                 let covered = self.dirty_of(file);
                 // clone: the ledger's name of the file, a refcount.
                 self.flushing.push((*tag, file.clone(), covered));
@@ -184,7 +187,7 @@ impl Disk {
             // A barrier writes out what a flush writes out and makes nothing durable by
             // itself: the simulation orders it before what is written after.
             Effect::Barrier { file, tag } => {
-                self.counts.writebacks += 1;
+                self.counts.writebacks = self.counts.writebacks.saturating_add(1);
                 let covered = self.dirty_of(file);
                 // clone: the ledger's name of the file, a refcount.
                 self.flushing.push((*tag, file.clone(), covered));
@@ -192,7 +195,7 @@ impl Disk {
             // A write-back cleans what a flush cleans (a clone after it forces nothing out)
             // and makes nothing durable: the simulation still tears the file at a crash.
             Effect::WriteBack { file, tag } => {
-                self.counts.writebacks += 1;
+                self.counts.writebacks = self.counts.writebacks.saturating_add(1);
                 let covered = self.dirty_of(file);
                 // clone: the ledger's name of the file, a refcount.
                 self.flushing.push((*tag, file.clone(), covered));
@@ -209,10 +212,10 @@ impl Disk {
                 self.take_dirty(file);
             }
             Effect::Clone { from, .. } => {
-                self.counts.clones += 1;
+                self.counts.clones = self.counts.clones.saturating_add(1);
                 // The kernel writes a source's unflushed bytes out before it shares its blocks.
                 let forced = self.take_dirty(from);
-                self.counts.forced_writeback += forced;
+                self.counts.forced_writeback = self.counts.forced_writeback.saturating_add(forced);
             }
             // A copy of the data reads the source's pages where they are, written back or
             // not: it forces nothing out, as a clone does.
@@ -235,13 +238,20 @@ impl Disk {
                     // What was written after the flush was asked is still unflushed.
                     *dirty = dirty.saturating_sub(covered);
                 }
+                // Concurrent flushes cover overlapping prefixes. Even an abandoned
+                // flush can complete later, so debit this prefix only once.
+                for (_, name, remaining) in &mut self.flushing {
+                    if *name == file {
+                        *remaining = remaining.saturating_sub(covered);
+                    }
+                }
                 self.dirty.retain(|(_, dirty)| *dirty > 0);
             }
         }
         if let Some(at) = self.reading.iter().position(|it| *it == tag) {
             self.reading.swap_remove(at);
             if let Done::Read(bytes) = &completion.done {
-                self.counts.read += bytes.len() as u64;
+                self.counts.read = self.counts.read.saturating_add(bytes.len().widen_to::<u64>());
             }
         }
     }
@@ -250,7 +260,7 @@ impl Disk {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn names_synced(&mut self) {
-        self.counts.name_syncs += 1;
+        self.counts.name_syncs = self.counts.name_syncs.saturating_add(1);
     }
 
     /// The machine lost power, after the simulation tore each file's unflushed bytes and

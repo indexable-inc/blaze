@@ -1,0 +1,109 @@
+{
+  "crate": "blaze-blake3",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Enforce BLAKE3 streaming/subtree/XOF counter bounds and zeroize keyed hasher and output-reader state on Drop",
+      "mechanism": "Added checked chunk/subtree/XOF position bounds across streaming BLAKE3 hashing and output reading, and added Drop zeroization for owned keyed chaining values, stacks, and output-reader buffers.",
+      "files": [
+        "crates/blaze-blake3/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P1",
+      "summary": "Replace all bare #[allow(unsafe_code)] with target-gated #[expect(unsafe_code)] and remove redundant CPUID unsafe block",
+      "mechanism": "Replaced #[allow(unsafe_code)] across cpu.rs, engine.rs, and lib.rs with justified, cfg-matched #[expect(unsafe_code, reason = ...)]; removed redundant unsafe block and #[allow(unused_unsafe)] around safe __cpuid/__cpuid_count in cpu.rs; tightened internal chunk splitting in lib.rs while preserving all #3912 fail-closed chunk/subtree/XOF/batch/padding guards and #4020 conditional #![forbid(unsafe_code)]; verified all 8 files clean of Stage-0 traps and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-blake3/src/cpu.rs",
+        "crates/blaze-blake3/src/engine.rs",
+        "crates/blaze-blake3/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H223",
+      "severity": "P1",
+      "summary": "Add checked SIMD lane counters, CT key comparisons, and safe keyed-mode scratch scrubbing while preserving conditional #![forbid(unsafe_code)]",
+      "mechanism": "Added checked lane counter arithmetic in many.rs/tree.rs, black_box key comparison for Mode in many.rs, and safe KeyWords/Output/keyed-mode scratch scrubbing (fill + black_box + compiler_fence) with zero new unsafe blocks and conditional #![forbid(unsafe_code)] intact.",
+      "files": [
+        "crates/blaze-blake3/src/lib.rs",
+        "crates/blaze-blake3/src/many.rs",
+        "crates/blaze-blake3/src/tree.rs"
+      ]
+    },
+    {
+      "lane": "H248",
+      "severity": "P1",
+      "summary": "Align Stage-0 slice and test code with the H234 compatibility sweep",
+      "mechanism": "Use chunks_exact and checked array references for borrowed SIMD batches and full blocks, with exact word and tile iteration. Preserve partial tails and first/last block flags.",
+      "files": [
+        "crates/blaze-blake3/src/lanes.rs",
+        "crates/blaze-blake3/src/lib.rs",
+        "crates/blaze-blake3/src/tree.rs"
+      ]
+    },
+    {
+      "lane": "H304",
+      "severity": "P1",
+      "summary": "Bound tree recursion and remove runtime panic paths from streaming, batch and SIMD code",
+      "mechanism": "Limit recursion to MAX_DEPTH, check stack and lane access, and expose stream rejection and checked stripe finalization. Oversized padded_words input uses the first block.",
+      "files": [
+        "crates/blaze-blake3/src/lanes.rs",
+        "crates/blaze-blake3/src/lib.rs",
+        "crates/blaze-blake3/src/many.rs",
+        "crates/blaze-blake3/src/tree.rs"
+      ]
+    },
+    {
+      "lane": "H430",
+      "severity": "P1",
+      "summary": "Remove test casts and production array indexing",
+      "mechanism": "Widen counters, select pattern bytes explicitly and destructure fixed compression and tree arrays. Horde static mode. No local compilation or tests ran.",
+      "files": [
+        "crates/blaze-blake3/src/lib.rs",
+        "crates/blaze-blake3/src/tree.rs"
+      ]
+    },
+    {
+      "lane": "H470",
+      "severity": "P1",
+      "summary": "Remove 65 integration-test casts and keep test keys out of mode diagnostics",
+      "mechanism": "Use Tape::index for bounded lengths and offsets, blaze_int::Int for counters and lane words, and explicit byte selection for patterns. Preserve input distributions and official vectors. Print only the test mode name in official.rs and omit the encoded vector from hex errors. Test every single-byte key mismatch, mode separation and Debug redaction in many.rs. Horde static mode. No local build or tests ran.",
+      "files": [
+        "crates/blaze-blake3/tests/engines.rs",
+        "crates/blaze-blake3/tests/many.rs",
+        "crates/blaze-blake3/tests/official.rs",
+        "crates/blaze-blake3/tests/paths.rs",
+        "crates/blaze-blake3/tests/vectors.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![deny(unsafe_code)] (with conditional #![forbid(unsafe_code)]) BLAKE3 primitive crate owning its counters, chaining values, stack, and XOF state; clean after H46 (#3912), H78 (#3936), H143 (#4020), and H187."
+  },
+  "conclusions": [
+    "Streaming chunk/subtree/XOF counter bounds and Drop zeroization of keyed state and output readers are enforced by construction (#3912).",
+    "Cross-crate crypto seam verified (#3936): exposes canonical 32-byte digests (64-byte block / 1024-byte chunk) via hash and streaming Hasher, consumed consistently by blaze-security and blaze-pqc.",
+    "Unconditional #![no_std] and #![deny(unsafe_code)] / conditional #![forbid(unsafe_code)] hygiene verified (#3936, #4020).",
+    "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, cfg-matched #[expect(unsafe_code)] on all unsafe sites, and intact #3912 fail-closed crypto bounds across all 8 files (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187).",
+    "H223 static audit verified checked SIMD counter bounds, safe keyed-mode erasure, conditional #![forbid(unsafe_code)], and zero Stage-0 traps.",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. The as_array call in lanes.rs is on Simd. deny(unsafe_code), conditional forbid(unsafe_code), Mode key comparison and keyed state and output scrubbing are unchanged.",
+    "H304 static review of all six production safety rules found no remaining violations. Nine in-source tests now check sticky stream rejection, unchanged XOF and batch buffers, checked stripe errors and first-block truncation. No compilation or tests run.",
+    "H350 static review found no production as casts. No stored-allocator vectors. Numeric casts occur only in the test module. The target and Miri conditions on unsafe code and SIMD dispatch are unchanged. No compilation or tests ran.",
+    "H357 static review of 8 source files found no allow attributes, ignored results, production as casts or legacy containers. Replaced 5 macros with functions sharing round logic across scalar, paired and SIMD paths. No compilation or tests ran.",
+    "H384 static review found no map_err calls or macro definitions. No blaze-std dependency for Secret<N>. No builds or tests ran.",
+    "H430 static review: Remove test casts and production array indexing. No local compilation or tests ran in Horde mode.",
+    "H470 reviewed all eight source and five integration-test files. Mode equality already folds all same-variant key bytes with black_box and XOR/OR. Digests are raw arrays with no production verifier here. Keyed hasher and XOF root Drop scrubbing retains black_box and compiler_fence. Caller-owned Mode copies remain the caller's responsibility. Horde static mode, no local build or tests."
+  ]
+}

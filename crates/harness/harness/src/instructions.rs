@@ -13,7 +13,7 @@
 //! it: a rule file that size is a skill's worth of text, and cutting it short would tell the agent half its rules.
 use std::path::{Path, PathBuf};
 
-use crate::err::{Context, Result, bail};
+use crate::err::{Context, Error, Result};
 
 use crate::paths;
 
@@ -94,11 +94,11 @@ fn read(path: &PathBuf) -> Result<Option<String>> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     if bytes.len() > MAX_BYTES {
-        bail!(
+        return Err(Error::msg(format!(
             "{} is {} bytes, past the {MAX_BYTES} an instructions file may hold: move the detail into skills and keep the file to its rules",
             path.display(),
             bytes.len()
-        );
+        )));
     }
     String::from_utf8(bytes).map(Some).with_context(|| format!("{} is not UTF-8", path.display()))
 }
@@ -107,57 +107,62 @@ fn read(path: &PathBuf) -> Result<Option<String>> {
 mod tests {
     use super::*;
 
-    fn tree(name: &str) -> PathBuf {
+    fn tree(name: &str) -> Result<PathBuf> {
         let d = std::env::temp_dir().join(format!("harness-instructions-{name}-{}", std::process::id()));
         _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("repo/.git")).unwrap();
-        std::fs::create_dir_all(d.join("repo/crates/a/src")).unwrap();
-        std::fs::create_dir_all(d.join("repo/crates/b")).unwrap();
-        std::fs::create_dir_all(d.join("home")).unwrap();
-        d
+        std::fs::create_dir_all(d.join("repo/.git"))?;
+        std::fs::create_dir_all(d.join("repo/crates/a/src"))?;
+        std::fs::create_dir_all(d.join("repo/crates/b"))?;
+        std::fs::create_dir_all(d.join("home"))?;
+        Ok(d)
     }
 
     /// The user's file, then the root's, then each on the way down to cwd; one off the path is left out.
     #[test]
-    fn root_to_cwd_in_order() {
-        let d = tree("order");
-        std::fs::write(d.join("home/AGENTS.md"), "user").unwrap();
-        std::fs::write(d.join("repo/AGENTS.md"), "root").unwrap();
-        std::fs::write(d.join("repo/crates/a/AGENTS.md"), "a").unwrap();
-        std::fs::write(d.join("repo/crates/b/AGENTS.md"), "b, not on the path").unwrap();
-        let got = Instructions::from(&d.join("home"), &d.join("repo/crates/a/src")).unwrap();
+    fn root_to_cwd_in_order() -> Result<()> {
+        let d = tree("order")?;
+        std::fs::write(d.join("home/AGENTS.md"), "user")?;
+        std::fs::write(d.join("repo/AGENTS.md"), "root")?;
+        std::fs::write(d.join("repo/crates/a/AGENTS.md"), "a")?;
+        std::fs::write(d.join("repo/crates/b/AGENTS.md"), "b, not on the path")?;
+        let got = Instructions::from(&d.join("home"), &d.join("repo/crates/a/src"))?;
         let shown: Vec<(&str, &str)> = got.0.iter().map(|f| (f.shown.as_str(), f.text.as_str())).collect();
         assert_eq!(shown, [("~/.harness/AGENTS.md", "user"), ("AGENTS.md", "root"), ("crates/a/AGENTS.md", "a")]);
         let note = got.note();
-        assert!(note.find("# Instructions: AGENTS.md").unwrap() < note.find("# Instructions: crates/a/AGENTS.md").unwrap());
+        assert!(note.find("# Instructions: AGENTS.md").context("missing root instructions")?
+            < note.find("# Instructions: crates/a/AGENTS.md").context("missing nested instructions")?);
         assert!(note.ends_with(NESTED));
+        Ok(())
     }
 
     /// No files: no part at all. Outside a repository only the user's file counts.
     #[test]
-    fn none_and_outside_a_repo() {
-        let d = tree("none");
-        assert_eq!(Instructions::from(&d.join("home"), &d.join("repo")).unwrap().note(), "");
-        std::fs::write(d.join("home/AGENTS.md"), "user").unwrap();
-        std::fs::write(d.join("AGENTS.md"), "above the repo, not loaded").unwrap();
-        let got = Instructions::from(&d.join("home"), &d).unwrap();
+    fn none_and_outside_a_repo() -> Result<()> {
+        let d = tree("none")?;
+        assert_eq!(Instructions::from(&d.join("home"), &d.join("repo"))?.note(), "");
+        std::fs::write(d.join("home/AGENTS.md"), "user")?;
+        std::fs::write(d.join("AGENTS.md"), "above the repo, not loaded")?;
+        let got = Instructions::from(&d.join("home"), &d)?;
         assert_eq!(got.0.len(), 1);
+        Ok(())
     }
 
     /// A file past the cap stops the launch, naming it, instead of being cut.
     #[test]
-    fn too_big_is_an_error() {
-        let d = tree("big");
-        std::fs::write(d.join("repo/AGENTS.md"), "x".repeat(MAX_BYTES + 1)).unwrap();
-        let err = Instructions::from(&d.join("home"), &d.join("repo")).unwrap_err().to_string();
+    fn too_big_is_an_error() -> Result<()> {
+        let d = tree("big")?;
+        std::fs::write(d.join("repo/AGENTS.md"), "x".repeat(MAX_BYTES + 1))?;
+        let err = Instructions::from(&d.join("home"), &d.join("repo")).err().context("oversize file accepted")?.to_string();
         assert!(err.contains("AGENTS.md") && err.contains("past the"), "{err}");
+        Ok(())
     }
 
     /// blaze's own AGENTS.md fits.
     #[test]
-    fn blazes_file_fits() {
+    fn blazes_file_fits() -> Result<()> {
         let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
-        let got = Instructions::from(&std::env::temp_dir().join("harness-no-home"), &root).unwrap();
+        let got = Instructions::from(&std::env::temp_dir().join("harness-no-home"), &root)?;
         assert!(got.0.iter().any(|f| f.shown == "AGENTS.md"), "{:?}", got.0.iter().map(|f| &f.shown).collect::<Vec<_>>());
+        Ok(())
     }
 }

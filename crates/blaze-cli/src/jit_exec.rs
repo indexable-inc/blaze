@@ -8,7 +8,7 @@
 //! only called functions on demand via the shared `HomeCodeStore`, persists the updated start
 //! list and `BPG1` PGO profile on exit, and exits with the program's exact exit code.
 
-use blaze_own::{Erased, Vec};
+use crate::guarded::Scratch;
 use bstd::Cx;
 use bstd::args::Args;
 use bstd::entry::Status;
@@ -36,13 +36,15 @@ pub(crate) fn command(
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let mut argv: Vec<&str, _> = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
-    let erased = Erased::new(frame);
+    let argv = with alloc = frame.arena().alloc() {
+        let mut argv = Scratch::with_capacity(args.len());
+        argv.extend_from_iter(args.each().skip(1));
+        argv
+    };
     let parsed = match bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,
-        argv.as_slice().get(1..).unwrap_or(&[]),
-        erased.handle(),
+        argv.as_slice(),
+        frame.arena().alloc(),
     ) {
         Ok(bstd::cli::ParseOutcome::Matched(parsed)) => parsed,
         Ok(bstd::cli::ParseOutcome::Help { .. } | bstd::cli::ParseOutcome::Version { .. }) => return Ok(Status::OK),
@@ -59,7 +61,7 @@ pub(crate) fn command(
         .ok_or_else(|| CliError::Usage("`blaze jit-exec` requires --manifest <hex>"))?;
     let want_stats = parsed.flag("stats")
         || crate::env_var(env, blaze_paths::env_vars::BLAZE_STATS)?
-            .is_some_and(|v| !v.is_empty() && v != "0");
+            .map_or(false, |v| !v.is_empty() && v != "0");
 
     let manifest = JitBuildManifest::decode_hex(manifest_hex, frame).map_err(|why| {
         CliError::Export(blaze_own::Box::new_in(

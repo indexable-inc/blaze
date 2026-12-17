@@ -1,0 +1,172 @@
+{
+  "crate": "blaze-api",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3989,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Pin the sizes of command specifications, diagnostics and telemetry on 64-bit targets.",
+      "mechanism": "Group owned buffers ahead of optional integers and byte-sized flags. Keep public worker counts, source locations and enum payloads intact for CLI, REPL and MCP callers. The wire codecs select fields explicitly.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Reject empty and duplicate package names without quadratic pairwise comparisons",
+      "mechanism": "Shared validation across BuildSpec and Target::Packages, sorted borrowed names to detect adjacent duplicates without reordering requests, and attached each option error to the field that failed first.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Harden API/REPL/MCP wire validation for test filters, targets, TAB expansion, and debug.plain propagation",
+      "mechanism": "Rejected dash-prefixed test filters, comma-packed or '--' targets, and disproportionate TAB repeated-key expansion; propagated debug.plain across all four spec-to-argv converters.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Enforce the RPC byte budget for direct request decoding.",
+      "mechanism": "Limit canonical JSON and TAB requests to 1 MiB before parsing, including whitespace. Preserve the TAB expansion budget and separate spec and response limits.",
+      "files": [
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Reject decoded controls in request identifiers, filters and paths, and embedded NUL in argv.",
+      "mechanism": "Validate decoded text at the shared schema boundary with field and list paths. Preserve escaped newlines in program arguments and free-form response data.",
+      "files": [
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove stored allocators from package validation and test scratch buffers.",
+      "mechanism": "Guard a scoped BrandedVec for sorting names and cap strings for decoder tests. Compare argv directly, share string-list cloning and use cross-allocator equality.",
+      "files": [
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H361",
+      "severity": "P2",
+      "summary": "Remove the unused reverse compile-mode conversion and duplicate request tags.",
+      "mechanism": "Encode cmd through Request::cmd_str and share the identical Check and Test payload path while preserving field order.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Propagate codec, allocation and field errors through the API and its callers.",
+      "mechanism": "Use guarded cap strings for mode and spec JSON and all TAB results. Return AllocFailure from allocating target constructors and BuildSpec::to_request_in. Preserve field names in BuildSpec::validate and remove seven unused cross-allocator clone methods. Add allocation refusal coverage.",
+      "files": [
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H413",
+      "severity": "P2",
+      "summary": "Distinguish API writer errors from output allocation failures.",
+      "mechanism": "Implement Display and Error for ApiEncodeError. Replay each of the eleven capability encoders with FailAt refusing the final copy, and cover non-finite JSON, compile mode and typed error round-trips.",
+      "files": [
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H465",
+      "severity": "P1",
+      "summary": "Bound command specs and modes to the request budget and reject ambiguous CLI option values.",
+      "mechanism": "Use the 1 MiB input limit for JSON and TAB commands. Reject empty option values and passthrough separators, validate edited BuildSpec fields and enforce distinct package selections in run, test and check specs.",
+      "files": [
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Replace format_in! in build spec output.",
+      "mechanism": "Format the number with blaze_own::text::format and core::format_args! using the same cloned allocator.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs"
+      ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace 120 test expectations and seven formatting macros. Remove four legacy purity attributes.",
+      "mechanism": "Use caller-tracked test helpers and blaze_own::text::format. Leave validator bodies unchanged. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Skip one encoded buffer guard in the allocation failure test helper.",
+      "mechanism": "Release the successful encoding immediately before counting allocation events. Keep the guard helper for buffers used across decoding and assertions. The LinearGuard constructor count is unchanged. Static review only.",
+      "files": [
+        "crates/blaze-api/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Request and BuildSpec package validation belongs with the shared wire types."
+  },
+  "conclusions": [
+    "H546 static review only. On 64-bit targets ABuildSpec stays 208 -> 208 bytes, ATestSpec 80 -> 80, ACheckSpec 80 -> 80, ARunSpec 144 -> 144, ADiagnostic 120 -> 120 and CommandStats 48 -> 48. No redundant private fields or targeted macros found. No builds or tests ran.",
+    "An empty build selection remains valid. Target::Packages still requires at least one name (#3898).",
+    "H108 cross-crate seam audit verified API/MCP/REPL wire parity and added filter/target/TAB-expansion guards (#3989). Out-of-scope follow-up in blaze-cli: preserve expanded inline run/test argv through write_program_error so debug.plain applies to pre-launch diagnostics.",
+    "H190 verified the 128-level JSON and TAB depth limits and preallocations based on materialized data. The audit found no Stage-0 traps or wildcard drift and required no source edits. No P0 or P1 findings remain.",
+    "H217 aligned the canonical request size cap with RPC stdin and tightened decoded text validation. No Stage-0 traps, local enum wildcards, process handling or stream readers were found.",
+    "H244 static review found no signature mismatches in allocator, data, JSON or TAB calls or in blaze-cli consumers. The Stage-0 sweep required no source changes.",
+    "H267 verified deterministic JSON and TAB encoding, ordered argument lists and local decoding state. No unordered output, persistent mutations or targeted Stage-0 traps found.",
+    "H302 capped initial allocations, checked decimal formatting and removed panic paths in JSON and TAB codecs.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static audit preserved public request, response, spec, argv and wire types. Scoped scratch is guarded on success and duplicate-name rejection.",
+    "H361 static audit. No macro definitions, allow attributes or ignored let bindings. Repository search found no callers of EmitMode::from_compile_mode. The forward conversion is still used.",
+    "H392 Six JSON encoders now return capability strings and five TAB encoders propagate errors. Target and query construction, build conversion and validation are fallible. Kept RPC JSON and argv signatures used by blaze-cli, blaze-tool-mcp and blaze-tool-repl, plus allocator-bound wire fields. No blaze-std dependency.",
+    "H413 The refusal tests target cap::String output. The upstream ToValue scratch allocations remain infallible. The RPC wire schema is unchanged.",
+    "H444 Static review. Reviewed #4277 output allocation failures against the JSON and TAB writers. The public codec signatures are unchanged and the refusal tests keep the allocator alive through guard cleanup. No edition regression or source fix identified. No direct blaze-std dependency.",
+    "H465 Static review. JSON and TAB inputs are already UTF-8 strings. Kept response limits and public signatures unchanged. Literal empty strings and separators remain valid program arguments.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 1 -> 0."
+  ]
+}

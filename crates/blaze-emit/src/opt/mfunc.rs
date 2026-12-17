@@ -1,32 +1,25 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
-//! Typed SoA SSA AArch64 Machine IR (`MFunc`), Structural Verifier (`mverify`), and
-//! 1-Pass Binary Encoder (`mencode`) for `TierName::Optimizer` (V3 Phase 2).
+//! AArch64 binary encoding of the machine SSA shared with [`blaze_ra::mfunc`].
 //!
-//! Replaces `u32`-word disassembly (`mach_a64.rs`) with a strongly typed, safety-by-construction
-//! Structure-of-Arrays (SoA) machine IR backed by the caller's explicit [`Alloc`]:
-//! - Separate [`PReg::Gpr`], [`PReg::Sp`], [`PReg::Xzr`], [`PReg::V`], and [`PReg::Nzcv`]
-//!   variants make ARM64 register-31 `SP` vs `XZR` confusion impossible at the type level.
-//! - Explicit virtual flags (`vflag_def`, `vflag_use`) enforce the architectural single-live-NZCV
-//!   invariant both pre-RA (SSA) and post-RA.
 //! - Attached instruction metadata ([`MNote`]) flows directly into [`mencode`], emitting exact
 //!   relocation, trap, unwind, and jump-table offsets in one pass with zero manual remapping and
 //!   automatic `Imm14` (`±32 KiB`) / `Imm19` (`±1 MiB`) branch range relaxation.
 //! - All binary encodings delegate directly to [`crate::enc`] (Rule 30: one encoding home).
 
 use core::fmt;
-use core::ops::Range;
 
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
-use blaze_tier::{Os, RelocKind};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+pub use blaze_ra::mfunc::{
+    AddrMode, DEFAULT_RET_LIVE_GPRS, EncodingSize, FpAluOp, FrameOffForm, LocalStubKind,
+    LogicalKind, MBlock, MCond, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MLseOp, MNote,
+    MNoteKind, MOp, MReg, MShift, MVerifyError, MemSize, MovImmPlan, NO_NOTE, NO_VFLAG,
+    OperandRole, PReg, ShiftKind, VReg, VRegClass, VecAluOp, a64_abi, chunk16, frame_off_ops,
+    mov_imm_inst_cost, mov_imm_plan, mverify,
+};
+use blaze_tier::RelocKind;
 
-use crate::enc::{self, Cond, Ftype, Lse, Size};
+use crate::enc::{self, Ftype};
 use crate::scalar::{to_idx, trunc_u32, u32_of};
-
-/// Sentinel `vflag_def` / `vflag_use` value meaning "no virtual flag".
-pub const NO_VFLAG: u32 = u32::MAX;
-
-/// Sentinel `note_idx` / `MNote::next` value meaning "no attached note".
-pub const NO_NOTE: u32 = u32::MAX;
 
 /// Maximum branch relaxation rounds (bounded progress, Rule 18).
 const MAX_RELAX_ROUNDS: usize = 16;
@@ -42,2743 +35,6 @@ const IMM19_MAX_WORDS: i64 = (1 << 18) - 1;
 /// `Imm26` (`b`/`bl`) signed word displacement range (`[-33_554_432, +33_554_431]`, ±128 MiB).
 const IMM26_MIN_WORDS: i64 = -(1 << 25);
 const IMM26_MAX_WORDS: i64 = (1 << 25) - 1;
-
-/// Conservative default GPR bitmask live at `ret`: `X0..=X7`, `X19..=X30`, and `SP`.
-pub const DEFAULT_RET_LIVE_GPRS: u32 = 0xfff8_00ff;
-
-/// Single canonical AAPCS64 register & compact-unwind table shared by `mra`, `mra_fast`,
-/// `misel`, `edge_csel`, and `shrink_wrap` (Rule 30: one concept, one home).
-pub(super) mod a64_abi {
-    /// Callee-saved GPRs (`X19..=X28`; `X29`/`X30` appended only when leaf frame allows).
-    pub(crate) const CALLEE_SAVED_GPRS: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
-
-    /// Callee-saved FP/NEON registers (`V8..=V15`).
-    pub(crate) const CALLEE_SAVED_FPS: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
-
-    /// Canonical ARM64 compact-unwind callee-saved GPR pairs (`(lo, hi)`).
-    pub(crate) const UNWIND_X_PAIRS: [(u8, u8); 5] = [
-        (19, 20),
-        (21, 22),
-        (23, 24),
-        (25, 26),
-        (27, 28),
-    ];
-
-    /// Canonical ARM64 compact-unwind callee-saved FP pairs (`(lo, hi)`).
-    pub(crate) const UNWIND_D_PAIRS: [(u8, u8); 4] = [
-        (8, 9),
-        (10, 11),
-        (12, 13),
-        (14, 15),
-    ];
-
-    /// Bitmask of callee-saved GPRs (`X19..=X29`: bits 19..=29).
-    pub(crate) const CALLEE_SAVED_GPR_MASK: u32 = 0x3ff8_0000;
-
-    /// Bitmask of callee-saved GPRs including `LR` (`X19..=X30`: bits 19..=30) for zero-call leaves.
-    pub(crate) const CALLEE_SAVED_GPR_LEAF_LR_MASK: u32 = 0x7ff8_0000;
-
-    /// Bitmask of callee-saved FP/NEON registers (`V8..=V15`: bits 8..=15).
-    pub(crate) const CALLEE_SAVED_FP_MASK: u32 = 0x0000_ff00;
-
-    /// Bitmask of AAPCS64 call argument / indirect-result physical regs (`X0..=X8`, `V0..=V7`).
-    pub(crate) const CALL_ARG_PHYS_MASK: u64 = 0x0000_01ff | (0x0000_00ffu64 << 32);
-
-    /// Bitmask of AAPCS64 return-value physical regs (`X0..=X7`, `V0..=V7`).
-    pub(crate) const RET_VAL_PHYS_MASK: u64 = 0x0000_00ff | (0x0000_00ffu64 << 32);
-
-    /// Combined 64-bit mask of callee-saved GPRs (`X19..=X30`), `SP` (bit 31), and `V8..=V15`.
-    pub(crate) const CALLEE_SAVED_WITH_SP_MASK: u64 =
-        u32_to_u64(CALLEE_SAVED_GPR_LEAF_LR_MASK)
-            | (1u64 << 31)
-            | (u32_to_u64(CALLEE_SAVED_FP_MASK) << 32);
-
-    #[inline]
-    const fn u32_to_u64(v: u32) -> u64 {
-        let b = v.to_le_bytes();
-        u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0])
-    }
-
-    /// True if GPR hardware number `r` is callee-saved (`X19..=X28`, plus `X29`/`X30` if `include_fp_lr`).
-    #[inline]
-    pub(crate) const fn is_callee_saved_gpr(r: u8, include_fp_lr: bool) -> bool {
-        let mask = if include_fp_lr {
-            CALLEE_SAVED_GPR_LEAF_LR_MASK
-        } else {
-            CALLEE_SAVED_GPR_MASK & !(1u32 << 29)
-        };
-        r < 32 && (mask & (1u32 << r)) != 0
-    }
-
-    /// True if FP/NEON hardware number `v` is callee-saved (`V8..=V15`).
-    #[inline]
-    pub(crate) const fn is_callee_saved_fp(v: u8) -> bool {
-        v < 32 && (CALLEE_SAVED_FP_MASK & (1u32 << v)) != 0
-    }
-
-    /// True if `(hi, lo)` matches one of ARM64's canonical compact-unwind GPR pairs.
-    #[inline]
-    pub(crate) const fn is_canonical_unwind_x_pair(hi: u8, lo: u8) -> bool {
-        let mut i = 0;
-        while i < UNWIND_X_PAIRS.len() {
-            let (p_lo, p_hi) = UNWIND_X_PAIRS[i];
-            if lo == p_lo && hi == p_hi {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    /// True if `(hi, lo)` matches one of ARM64's canonical compact-unwind FP pairs.
-    #[inline]
-    pub(crate) const fn is_canonical_unwind_d_pair(hi: u8, lo: u8) -> bool {
-        let mut i = 0;
-        while i < UNWIND_D_PAIRS.len() {
-            let (p_lo, p_hi) = UNWIND_D_PAIRS[i];
-            if lo == p_lo && hi == p_hi {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    const _: () = {
-        let mut gpr_bits = 0u32;
-        let mut i = 0;
-        while i < CALLEE_SAVED_GPRS.len() {
-            gpr_bits |= 1u32 << CALLEE_SAVED_GPRS[i];
-            i += 1;
-        }
-        assert!(gpr_bits | (1u32 << 29) == CALLEE_SAVED_GPR_MASK);
-        assert!(gpr_bits | (1u32 << 29) | (1u32 << 30) == CALLEE_SAVED_GPR_LEAF_LR_MASK);
-
-        let mut pair_gpr_bits = 0u32;
-        let mut p = 0;
-        while p < UNWIND_X_PAIRS.len() {
-            let (lo, hi) = UNWIND_X_PAIRS[p];
-            assert!(hi == lo + 1);
-            pair_gpr_bits |= (1u32 << lo) | (1u32 << hi);
-            p += 1;
-        }
-        assert!(pair_gpr_bits == gpr_bits);
-
-        let mut fp_bits = 0u32;
-        let mut j = 0;
-        while j < CALLEE_SAVED_FPS.len() {
-            fp_bits |= 1u32 << CALLEE_SAVED_FPS[j];
-            j += 1;
-        }
-        assert!(fp_bits == CALLEE_SAVED_FP_MASK);
-
-        let mut pair_fp_bits = 0u32;
-        let mut q = 0;
-        while q < UNWIND_D_PAIRS.len() {
-            let (lo, hi) = UNWIND_D_PAIRS[q];
-            assert!(hi == lo + 1);
-            pair_fp_bits |= (1u32 << lo) | (1u32 << hi);
-            q += 1;
-        }
-        assert!(pair_fp_bits == fp_bits);
-        assert!((super::DEFAULT_RET_LIVE_GPRS & CALLEE_SAVED_GPR_LEAF_LR_MASK) == CALLEE_SAVED_GPR_LEAF_LR_MASK);
-    };
-}
-
-// -----------------------------------------------------------------------------
-// Zero-`as` numeric conversion helpers
-// -----------------------------------------------------------------------------
-
-#[inline]
-const fn u8_to_u32(v: u8) -> u32 {
-    u32::from_le_bytes([v, 0, 0, 0])
-}
-
-#[inline]
-const fn u16_to_u32(v: u16) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], 0, 0])
-}
-
-#[inline]
-const fn chunk16(v: u64, hw: u32) -> u32 {
-    let shifted = v >> (hw * 16);
-    let b = shifted.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], 0, 0])
-}
-
-// -----------------------------------------------------------------------------
-// Core typed identifiers & operands (Rules 73, 76, 85)
-// -----------------------------------------------------------------------------
-
-/// SSA virtual register identifier (index into [`MFunc::vreg_class`]).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct VReg(pub u32);
-
-/// Register bank and width class of a [`VReg`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum VRegClass {
-    /// 32-bit general-purpose integer (`W` view).
-    Gpr32,
-    /// 64-bit general-purpose integer or pointer (`X` view).
-    Gpr64,
-    /// 32-bit IEEE-754 scalar float (`S` view).
-    Fp32,
-    /// 64-bit IEEE-754 scalar float (`D` view).
-    Fp64,
-    /// 128-bit NEON SIMD vector (`Q`/`V` view).
-    Vec128,
-    /// Explicit virtual NZCV condition flags.
-    Nzcv,
-}
-
-impl VRegClass {
-    #[inline]
-    pub const fn is_gpr(self) -> bool {
-        matches!(self, Self::Gpr32 | Self::Gpr64)
-    }
-
-    #[inline]
-    pub const fn is_fp_or_vec(self) -> bool {
-        matches!(self, Self::Fp32 | Self::Fp64 | Self::Vec128)
-    }
-
-    #[inline]
-    pub const fn is_flags(self) -> bool {
-        matches!(self, Self::Nzcv)
-    }
-}
-
-/// Physical AArch64 register with type-level separation of `SP` vs `XZR` (both hardware reg 31).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum PReg {
-    /// General-purpose register `X0..=X30` (`0..=30`; never 31).
-    Gpr(u8),
-    /// Stack pointer (`SP`). Only legal in `SP`-accepting operand positions.
-    Sp,
-    /// Zero register (`XZR` / `WZR`). Only legal in `ZR`-accepting operand positions.
-    Xzr,
-    /// SIMD / FP register `V0..=V31` (`0..=31`).
-    V(u8),
-    /// Physical `NZCV` condition flags register.
-    Nzcv,
-}
-
-impl PReg {
-    pub const X0: Self = Self::Gpr(0);
-    pub const X1: Self = Self::Gpr(1);
-    pub const X2: Self = Self::Gpr(2);
-    pub const X3: Self = Self::Gpr(3);
-    pub const X4: Self = Self::Gpr(4);
-    pub const X5: Self = Self::Gpr(5);
-    pub const X6: Self = Self::Gpr(6);
-    pub const X7: Self = Self::Gpr(7);
-    pub const X8: Self = Self::Gpr(8);
-    pub const X9: Self = Self::Gpr(9);
-    pub const X10: Self = Self::Gpr(10);
-    pub const X11: Self = Self::Gpr(11);
-    pub const X12: Self = Self::Gpr(12);
-    pub const X13: Self = Self::Gpr(13);
-    pub const X14: Self = Self::Gpr(14);
-    pub const X15: Self = Self::Gpr(15);
-    pub const X16: Self = Self::Gpr(16);
-    pub const X17: Self = Self::Gpr(17);
-    pub const X18: Self = Self::Gpr(18);
-    pub const X19: Self = Self::Gpr(19);
-    pub const X20: Self = Self::Gpr(20);
-    pub const X21: Self = Self::Gpr(21);
-    pub const X22: Self = Self::Gpr(22);
-    pub const X23: Self = Self::Gpr(23);
-    pub const X24: Self = Self::Gpr(24);
-    pub const X25: Self = Self::Gpr(25);
-    pub const X26: Self = Self::Gpr(26);
-    pub const X27: Self = Self::Gpr(27);
-    pub const X28: Self = Self::Gpr(28);
-    pub const FP: Self = Self::Gpr(29);
-    pub const LR: Self = Self::Gpr(30);
-
-    /// Hardware 5-bit register number for a GPR-or-`XZR` operand (`Sp` is rejected).
-    #[inline]
-    pub const fn gpr_or_zr_enc(self) -> Option<u32> {
-        match self {
-            Self::Gpr(r) if r <= 30 => Some(u8_to_u32(r)),
-            Self::Xzr => Some(enc::ZR),
-            Self::Gpr(_) | Self::Sp | Self::V(_) | Self::Nzcv => None,
-        }
-    }
-
-    /// Hardware 5-bit register number for a GPR-or-`SP` operand (`Xzr` is rejected).
-    #[inline]
-    pub const fn gpr_or_sp_enc(self) -> Option<u32> {
-        match self {
-            Self::Gpr(r) if r <= 30 => Some(u8_to_u32(r)),
-            Self::Sp => Some(enc::SP),
-            Self::Gpr(_) | Self::Xzr | Self::V(_) | Self::Nzcv => None,
-        }
-    }
-
-    /// Hardware 5-bit register number for a SIMD/FP `V0..=V31` operand.
-    #[inline]
-    pub const fn vec_enc(self) -> Option<u32> {
-        match self {
-            Self::V(r) if r <= 31 => Some(u8_to_u32(r)),
-            Self::V(_) | Self::Gpr(_) | Self::Sp | Self::Xzr | Self::Nzcv => None,
-        }
-    }
-
-    /// Whether `self` is an architecturally valid register encoding (independent of OS).
-    #[inline]
-    pub const fn is_arch_valid(self) -> bool {
-        match self {
-            Self::Gpr(r) => r <= 30,
-            Self::V(r) => r <= 31,
-            Self::Sp | Self::Xzr | Self::Nzcv => true,
-        }
-    }
-
-    /// Whether `self` is reserved by the target OS platform ABI (`X18` on macOS).
-    #[inline]
-    pub const fn is_os_reserved(self, os: Os) -> bool {
-        matches!((self, os), (Self::Gpr(18), Os::MacOs))
-    }
-}
-
-/// Machine register operand: either an SSA virtual register or a physical AArch64 register.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum MReg {
-    V(VReg),
-    P(PReg),
-}
-
-impl MReg {
-    pub const SP: Self = Self::P(PReg::Sp);
-    pub const XZR: Self = Self::P(PReg::Xzr);
-    pub const NZCV: Self = Self::P(PReg::Nzcv);
-
-    #[inline]
-    pub const fn v(id: u32) -> Self {
-        Self::V(VReg(id))
-    }
-
-    #[inline]
-    pub const fn p(reg: PReg) -> Self {
-        Self::P(reg)
-    }
-
-    #[inline]
-    pub const fn gpr(r: u8) -> Self {
-        Self::P(PReg::Gpr(r))
-    }
-
-    #[inline]
-    pub const fn vec(r: u8) -> Self {
-        Self::P(PReg::V(r))
-    }
-
-    #[inline]
-    pub const fn is_virtual(self) -> bool {
-        matches!(self, Self::V(_))
-    }
-
-    #[inline]
-    pub const fn as_phys(self) -> Option<PReg> {
-        match self {
-            Self::P(p) => Some(p),
-            Self::V(_) => None,
-        }
-    }
-
-    #[inline]
-    pub const fn as_virt(self) -> Option<VReg> {
-        match self {
-            Self::V(v) => Some(v),
-            Self::P(_) => None,
-        }
-    }
-}
-
-/// Basic block index in [`MFunc::block_insts`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct MBlock(pub u32);
-
-/// Instruction index in [`MFunc::ops`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct MInst(pub u32);
-
-/// Shifted-register ALU shift kind and immediate amount.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum MShift {
-    Lsl(u8),
-    Lsr(u8),
-    Asr(u8),
-}
-
-impl MShift {
-    #[inline]
-    pub const fn kind_bits(self) -> u32 {
-        match self {
-            Self::Lsl(_) => 0,
-            Self::Lsr(_) => 1,
-            Self::Asr(_) => 2,
-        }
-    }
-
-    #[inline]
-    pub const fn amount(self) -> u8 {
-        match self {
-            Self::Lsl(n) | Self::Lsr(n) | Self::Asr(n) => n,
-        }
-    }
-}
-
-/// Extended-register operand extension for `AddExt` / `SubExt`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum MExt {
-    Uxtb,
-    Uxth,
-    Uxtw,
-    Sxtw,
-}
-
-/// Memory access width and register file classification.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum MemSize {
-    B8,
-    H16,
-    W32,
-    X64,
-    S32,
-    D64,
-    Q128,
-}
-
-impl MemSize {
-    #[inline]
-    pub const fn is_fp_or_vec(self) -> bool {
-        matches!(self, Self::S32 | Self::D64 | Self::Q128)
-    }
-
-    #[inline]
-    pub const fn byte_size(self) -> u32 {
-        match self {
-            Self::B8 => 1,
-            Self::H16 => 2,
-            Self::W32 | Self::S32 => 4,
-            Self::X64 | Self::D64 => 8,
-            Self::Q128 => 16,
-        }
-    }
-
-    #[inline]
-    pub const fn scale_shift(self) -> u8 {
-        match self {
-            Self::B8 => 0,
-            Self::H16 => 1,
-            Self::W32 | Self::S32 => 2,
-            Self::X64 | Self::D64 => 3,
-            Self::Q128 => 4,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn to_enc_size(self) -> Option<Size> {
-        match self {
-            Self::B8 => Some(Size::B),
-            Self::H16 => Some(Size::H),
-            Self::W32 | Self::S32 => Some(Size::W),
-            Self::X64 | Self::D64 => Some(Size::X),
-            Self::Q128 => None,
-        }
-    }
-}
-
-/// Memory addressing mode for `Ldr` and `Str`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum AddrMode {
-    /// `[base, #off]` (scaled unsigned `imm12` or unscaled signed `simm9` in `-256..=255`).
-    BaseOff { base: MReg, off: i32 },
-    /// `[base, idx{, lsl #shift}]` (`shift` is `0` or `size.scale_shift()`).
-    ScaledIdx { base: MReg, idx: MReg, shift: u8 },
-    /// `[base, w_idx, uxtw{ #shift}]` (zero-extended 32-bit index; `shift` is `0` or `size.scale_shift()`).
-    UxtwIdx { base: MReg, idx: MReg, shift: u8 },
-    /// `[base], #off` (post-index writeback, `off` in `-256..=255`).
-    PostIdx { base: MReg, off: i16 },
-    /// `[base, #off]!` (pre-index writeback, `off` in `-256..=255`).
-    PreIdx { base: MReg, off: i16 },
-}
-
-/// AArch64 condition code (typed wrapper over [`crate::enc::Cond`]).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[repr(u8)]
-pub enum MCond {
-    Eq = 0,
-    Ne = 1,
-    Hs = 2,
-    Lo = 3,
-    Mi = 4,
-    Pl = 5,
-    Vs = 6,
-    Vc = 7,
-    Hi = 8,
-    Ls = 9,
-    Ge = 10,
-    Lt = 11,
-    Gt = 12,
-    Le = 13,
-    Al = 14,
-    Nv = 15,
-}
-
-impl MCond {
-    /// Logically opposite condition code (flips bit 0; note `Al`/`Nv` are both unconditional).
-    #[inline]
-    pub const fn invert(self) -> Self {
-        match self {
-            Self::Eq => Self::Ne,
-            Self::Ne => Self::Eq,
-            Self::Hs => Self::Lo,
-            Self::Lo => Self::Hs,
-            Self::Mi => Self::Pl,
-            Self::Pl => Self::Mi,
-            Self::Vs => Self::Vc,
-            Self::Vc => Self::Vs,
-            Self::Hi => Self::Ls,
-            Self::Ls => Self::Hi,
-            Self::Ge => Self::Lt,
-            Self::Lt => Self::Ge,
-            Self::Gt => Self::Le,
-            Self::Le => Self::Gt,
-            Self::Al => Self::Nv,
-            Self::Nv => Self::Al,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn to_enc(self) -> Cond {
-        match self {
-            Self::Eq => Cond::Eq,
-            Self::Ne => Cond::Ne,
-            Self::Hs => Cond::Hs,
-            Self::Lo => Cond::Lo,
-            Self::Mi => Cond::Mi,
-            Self::Pl => Cond::Pl,
-            Self::Vs => Cond::Vs,
-            Self::Vc => Cond::Vc,
-            Self::Hi => Cond::Hi,
-            Self::Ls => Cond::Ls,
-            Self::Ge => Cond::Ge,
-            Self::Lt => Cond::Lt,
-            Self::Gt => Cond::Gt,
-            Self::Le => Cond::Le,
-            Self::Al => Cond::Al,
-            Self::Nv => Cond::Nv,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn from_enc(c: Cond) -> Self {
-        match c {
-            Cond::Eq => Self::Eq,
-            Cond::Ne => Self::Ne,
-            Cond::Hs => Self::Hs,
-            Cond::Lo => Self::Lo,
-            Cond::Mi => Self::Mi,
-            Cond::Pl => Self::Pl,
-            Cond::Vs => Self::Vs,
-            Cond::Vc => Self::Vc,
-            Cond::Hi => Self::Hi,
-            Cond::Ls => Self::Ls,
-            Cond::Ge => Self::Ge,
-            Cond::Lt => Self::Lt,
-            Cond::Gt => Self::Gt,
-            Cond::Le => Self::Le,
-            Cond::Al => Self::Al,
-            Cond::Nv => Self::Nv,
-        }
-    }
-}
-
-/// Bitwise logical operation family.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum LogicalKind {
-    And,
-    Orr,
-    Eor,
-    Ands,
-}
-
-/// Variable-shift operation family.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum ShiftKind {
-    Lsl,
-    Lsr,
-    Asr,
-    Ror,
-}
-
-/// Typed wrapper over [`crate::enc::Lse`] for [`MOp::LseRmw`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum MLseOp {
-    Add,
-    Clr,
-    Eor,
-    Set,
-    Smax,
-    Smin,
-    Umax,
-    Umin,
-    Swp,
-}
-
-impl MLseOp {
-    #[inline]
-    pub(crate) const fn to_enc(self) -> Lse {
-        match self {
-            Self::Add => Lse::Add,
-            Self::Clr => Lse::Clr,
-            Self::Eor => Lse::Eor,
-            Self::Set => Lse::Set,
-            Self::Smax => Lse::Smax,
-            Self::Smin => Lse::Smin,
-            Self::Umax => Lse::Umax,
-            Self::Umin => Lse::Umin,
-            Self::Swp => Lse::Swp,
-        }
-    }
-}
-
-/// Local PC-relative micro-kernel stub appended once at the end of [`mencode`] for [`MNoteKind::LocalStub`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum LocalStubKind {
-    Sme2GemmF32,
-    Sme2GemmF64,
-    Sme2GemmI8I32,
-    Sme2GemmU8U32,
-    Sme2GemmBf16F32,
-    Sme2GemmF16F32,
-    Sme2EpilogueF32,
-    Sme2EpilogueF32Relu,
-}
-
-/// Scalar floating-point operation selector for [`MOp::FpAlu`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum FpAluOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    FminNm,
-    FmaxNm,
-    Fmin,
-    Fmax,
-    Madd,
-    Msub,
-    Mov,
-    Neg,
-    Abs,
-    Sqrt,
-    RintN,
-    RintP,
-    RintM,
-    RintZ,
-    RintA,
-    /// `fcvt dd, sn` (`f32` -> `f64`).
-    CvtS2D,
-    /// `fcvt sd, dn` (`f64` -> `f32`).
-    CvtD2S,
-    /// `fmov dd/sd, xn/wn` (bitcast GPR -> FP).
-    MovFromGpr,
-    /// `fmov xd/wd, dn/sn` (bitcast FP -> GPR).
-    MovToGpr,
-    /// `scvtf dd/sd, xn/wn`.
-    Scvtf { int_wide: bool },
-    /// `ucvtf dd/sd, xn/wn`.
-    Ucvtf { int_wide: bool },
-    /// `fcvtzs xd/wd, dn/sn`.
-    Fcvtzs { int_wide: bool },
-    /// `fcvtzu xd/wd, dn/sn`.
-    Fcvtzu { int_wide: bool },
-}
-
-/// 128-bit NEON SIMD operation selector for [`MOp::VecAlu`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum VecAluOp {
-    Zero,
-    Mov,
-    Not,
-    And,
-    Orr,
-    Eor,
-    /// `bsl vd.16b, vn.16b, vm.16b` (`vd` is also read).
-    Bsl,
-    /// `bit vd.16b, vn.16b, vm.16b` (`vd` is also read).
-    Bit,
-    /// `bif vd.16b, vn.16b, vm.16b` (`vd` is also read).
-    Bif,
-    Add,
-    Sub,
-    Mul,
-    /// `mla vd.T, vn.T, vm.T` (`vd` is also read).
-    Mla,
-    /// `mls vd.T, vn.T, vm.T` (`vd` is also read).
-    Mls,
-    Smin,
-    Smax,
-    Umin,
-    Umax,
-    Sqadd,
-    Uqadd,
-    Sqsub,
-    Uqsub,
-    Fadd,
-    Fsub,
-    Fmul,
-    Fdiv,
-    Fneg,
-    Fabs,
-    Fsqrt,
-    Fmin,
-    Fmax,
-    FminNm,
-    FmaxNm,
-    /// `fmla vd.T, vn.T, vm.T` (`vd` is also read).
-    Fmla,
-    /// `fmls vd.T, vn.T, vm.T` (`vd` is also read).
-    Fmls,
-    Cmeq,
-    Cmgt,
-    Cmge,
-    Cmhi,
-    Cmhs,
-    /// `dup vd.T, rn` (`rn` is a GPR).
-    DupGen,
-    /// `dup vd.T, vn.Ts[0]`.
-    DupElem0,
-    /// `addv b/h/s, vn.T`.
-    Addv,
-    /// `addp dd, vn.2d`.
-    AddpD,
-    /// `addp vd.T, vn.T, vm.T` (vector pairwise integer add).
-    Addp,
-    /// `faddp sd/dd, vn.2s/2d`.
-    FaddpScalar,
-    /// `faddp vd.4s/2d, vn.4s/2d, vm.4s/2d`.
-    FaddpV,
-    /// `uminv bd, vn.16b`.
-    UminvB,
-    /// `umov wd/xd, vn.Ts[lane]` (`dst` is a GPR).
-    UmovLane { lane: u8 },
-    /// `ext vd.16b, vn.16b, vm.16b, #imm4`.
-    Ext { imm4: u8 },
-    /// `tbl vd.16b, {vn.16b}, vm.16b` (16-byte single-table permute; indices >= 16 yield 0).
-    Tbl1,
-    /// `neg vd.T, vn.T` (`elem_size`: `0=16b, 1=8h, 2=4s, 3=2d`).
-    Neg,
-    /// `ushl vd.T, vn.T, vm.T` (unsigned variable shift left; negative lane count shifts right logically).
-    Ushl,
-    /// `sshl vd.T, vn.T, vm.T` (signed variable shift left; negative lane count shifts right arithmetically).
-    Sshl,
-    /// `shl vd.T, vn.T, #shift` (`shift < (8 << elem_size)`).
-    ShlImm { shift: u8 },
-    /// `ushr vd.T, vn.T, #shift` (`1 <= shift <= (8 << elem_size)`).
-    UshrImm { shift: u8 },
-    /// `sshr vd.T, vn.T, #shift` (`1 <= shift <= (8 << elem_size)`).
-    SshrImm { shift: u8 },
-    /// `rev32 vd.T, vn.T` (`elem_size`: `0=16b, 1=8h`).
-    Rev32,
-    /// `rev16 vd.16b, vn.16b`.
-    Rev16,
-    /// `rev64 vd.T, vn.T` (`elem_size`: `0=16b, 1=8h, 2=4s`).
-    Rev64,
-    /// `ins vd.Ts[lane], rn` (`dst` is RMW vector, `rn` is GPR; `elem_size`: `0=b, 1=h, 2=s, 3=d`).
-    InsGpr { lane: u8 },
-    /// `ins vd.Ts[lane], vn.Ts[0]` (`dst` is RMW vector, `rn` is FP scalar/vector; `elem_size`: `2=s, 3=d`).
-    InsElem0 { lane: u8 },
-    /// `sdot vd.4s, vn.16b, vm.16b` (`dst` is RMW vector).
-    Sdot,
-    /// `udot vd.4s, vn.16b, vm.16b` (`dst` is RMW vector).
-    Udot,
-    /// `fcvtl vd.4s, vn.4h`.
-    Fcvtl4h,
-    /// `fcvtl2 vd.4s, vn.8h`.
-    Fcvtl2_8h,
-    /// `fcvtn vd.4h, vn.4s`.
-    Fcvtn4s,
-    /// `bfcvtn vd.4h, vn.4s`.
-    Bfcvtn4s,
-    /// `shll vd.4s, vn.4h, #16`.
-    Shll4h16,
-    /// `shll2 vd.4s, vn.8h, #16`.
-    Shll2_8h16,
-    /// `movi vd.16b, #imm8` (zero-operand rematerializable constant vector).
-    MoviImm { imm8: u8 },
-    /// `cnt vd.16b, vn.16b` (per-byte population count).
-    Cnt16b,
-    /// `uaddlp vd.T, vn.T` (`elem_size`: `0=16b->8h, 1=8h->4s, 2=4s->2d`).
-    Uaddlp,
-    /// `xtn vd.2s, vn.2d`.
-    Xtn2s,
-    /// `umull vd.2d, vn.2s, vm.2s`.
-    Umull2d,
-    /// `umull2 vd.2d, vn.4s, vm.4s`.
-    Umull2_2d,
-    /// `uzp2 vd.4s, vn.4s, vm.4s`.
-    Uzp2_4s,
-}
-
-impl VecAluOp {
-    /// True if this NEON op reads `dst` in addition to writing it (`bsl`/`bit`/`bif`/`mla`/`mls`/`fmla`/`fmls`/`ins`/`sdot`/`udot`).
-    #[inline]
-    pub const fn is_rmw(self) -> bool {
-        matches!(
-            self,
-            Self::Bsl
-                | Self::Bit
-                | Self::Bif
-                | Self::Mla
-                | Self::Mls
-                | Self::Fmla
-                | Self::Fmls
-                | Self::InsGpr { .. }
-                | Self::InsElem0 { .. }
-                | Self::Sdot
-                | Self::Udot
-        )
-    }
-}
-
-/// Typed AArch64 machine instruction enum.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum MOp {
-    Mov { dst: MReg, src: MReg, wide: bool },
-    MovImm { dst: MReg, imm: u64, wide: bool },
-    MovSp { dst: MReg, src: MReg },
-    AddImm { dst: MReg, rn: MReg, imm12: u16, shift12: bool, wide: bool, sets_flags: bool },
-    SubImm { dst: MReg, rn: MReg, imm12: u16, shift12: bool, wide: bool, sets_flags: bool },
-    AddReg { dst: MReg, rn: MReg, rm: MReg, shift: Option<MShift>, wide: bool, sets_flags: bool },
-    SubReg { dst: MReg, rn: MReg, rm: MReg, shift: Option<MShift>, wide: bool, sets_flags: bool },
-    AddExt { dst: MReg, rn: MReg, rm: MReg, ext: MExt, wide: bool, sets_flags: bool },
-    SubExt { dst: MReg, rn: MReg, rm: MReg, ext: MExt, wide: bool, sets_flags: bool },
-    LogicalImm { dst: MReg, rn: MReg, imm: u64, kind: LogicalKind, wide: bool },
-    LogicalReg { dst: MReg, rn: MReg, rm: MReg, shift: Option<MShift>, invert_rm: bool, kind: LogicalKind, wide: bool },
-    Mvn { dst: MReg, rm: MReg, shift: Option<MShift>, wide: bool },
-    ShiftVar { dst: MReg, rn: MReg, rm: MReg, kind: ShiftKind, wide: bool },
-    Ubfm { dst: MReg, rn: MReg, immr: u8, imms: u8, wide: bool },
-    Sbfm { dst: MReg, rn: MReg, immr: u8, imms: u8, wide: bool },
-    Bfxil { dst: MReg, rn: MReg, lsb: u8, width: u8, wide: bool },
-    Extr { dst: MReg, rn: MReg, rm: MReg, lsb: u8, wide: bool },
-    Rbit { dst: MReg, rn: MReg, wide: bool },
-    Clz { dst: MReg, rn: MReg, wide: bool },
-    Rev { dst: MReg, rn: MReg, wide: bool },
-    Mul { dst: MReg, rn: MReg, rm: MReg, wide: bool },
-    Madd { dst: MReg, rn: MReg, rm: MReg, ra: MReg, wide: bool },
-    Msub { dst: MReg, rn: MReg, rm: MReg, ra: MReg, wide: bool },
-    Umulh { dst: MReg, rn: MReg, rm: MReg },
-    Smulh { dst: MReg, rn: MReg, rm: MReg },
-    /// 64-bit add/sub with carry (`adc` / `adcs` / `sbc` / `sbcs`) for multi-word `i128` ops.
-    CarryAddSub { dst: MReg, rn: MReg, rm: MReg, is_sub: bool, sets_flags: bool },
-    Udiv { dst: MReg, rn: MReg, rm: MReg, wide: bool },
-    Sdiv { dst: MReg, rn: MReg, rm: MReg, wide: bool },
-    Umin { dst: MReg, rn: MReg, rm: MReg, wide: bool },
-    Umax { dst: MReg, rn: MReg, rm: MReg, wide: bool },
-    Smin { dst: MReg, rn: MReg, rm: MReg, wide: bool },
-    Smax { dst: MReg, rn: MReg, rm: MReg, wide: bool },
-    CmpImm { rn: MReg, imm12: u16, shift12: bool, wide: bool },
-    CmpReg { rn: MReg, rm: MReg, shift: Option<MShift>, wide: bool },
-    TstImm { rn: MReg, imm: u64, wide: bool },
-    TstReg { rn: MReg, rm: MReg, wide: bool },
-    CcmpImm { rn: MReg, imm5: u8, nzcv: u8, cond: MCond, wide: bool },
-    CcmpReg { rn: MReg, rm: MReg, nzcv: u8, cond: MCond, wide: bool },
-    Csel { dst: MReg, rn: MReg, rm: MReg, cond: MCond, wide: bool },
-    Csinc { dst: MReg, rn: MReg, rm: MReg, cond: MCond, wide: bool },
-    Csinv { dst: MReg, rn: MReg, rm: MReg, cond: MCond, wide: bool },
-    Csneg { dst: MReg, rn: MReg, rm: MReg, cond: MCond, wide: bool },
-    Ldr { dst: MReg, addr: AddrMode, size: MemSize, signed: bool },
-    Str { src: MReg, addr: AddrMode, size: MemSize },
-    Ldp { dst0: MReg, dst1: MReg, base: MReg, off: i16, size: MemSize, post_idx: bool, pre_idx: bool },
-    Stp { src0: MReg, src1: MReg, base: MReg, off: i16, size: MemSize, post_idx: bool, pre_idx: bool },
-    FpAlu { op: FpAluOp, dst: MReg, rn: MReg, rm: Option<MReg>, ra: Option<MReg>, double: bool },
-    FpCmp { rn: MReg, rm: MReg, double: bool },
-    Fcsel { dst: MReg, rn: MReg, rm: MReg, cond: MCond, double: bool },
-    VecAlu { op: VecAluOp, dst: MReg, rn: MReg, rm: Option<MReg>, elem_size: u8 },
-    Adrp { dst: MReg },
-    AddLo12 { dst: MReg, rn: MReg },
-    AdrTable { dst: MReg, table_id: u32 },
-    Bl,
-    /// External `b <imm26>` tail-call branch (patched via `RelocKind::Branch26` under `CallMode::DirectBl`).
-    BExt,
-    Blr { target: MReg },
-    Br { target: MReg },
-    B { target: MBlock },
-    BCond { cond: MCond, target: MBlock },
-    Cbz { rt: MReg, target: MBlock, wide: bool },
-    Cbnz { rt: MReg, target: MBlock, wide: bool },
-    Tbz { rt: MReg, bit: u8, target: MBlock },
-    Tbnz { rt: MReg, bit: u8, target: MBlock },
-    Ret,
-    Brk { imm: u16 },
-    Prfm { base: MReg, imm12: u16 },
-    /// Hardware CRC32 / CRC32C (`crc32{,c}{b,h,w,x}`): `size` is log2 bytes (`0`=b, `1`=h, `2`=w, `3`=x).
-    Crc32 { dst: MReg, rn: MReg, rm: MReg, castagnoli: bool, size: u8 },
-    /// ARMv8-A Cryptographic Extension `sha256h qd, qn, vm.4s` (`dst` is read and overwritten).
-    Sha256H { dst: MReg, rn: MReg, rm: MReg },
-    /// ARMv8-A Cryptographic Extension `sha256h2 qd, qn, vm.4s` (`dst` is read and overwritten).
-    Sha256H2 { dst: MReg, rn: MReg, rm: MReg },
-    /// ARMv8-A Cryptographic Extension `sha256su0 vd.4s, vn.4s` (`dst` is read and overwritten).
-    Sha256Su0 { dst: MReg, rn: MReg },
-    /// ARMv8-A Cryptographic Extension `sha256su1 vd.4s, vn.4s, vm.4s` (`dst` is read and overwritten).
-    Sha256Su1 { dst: MReg, rn: MReg, rm: MReg },
-    /// Load-acquire (`ldarb`/`ldarh`/`ldar`).
-    Ldar { dst: MReg, base: MReg, size: MemSize },
-    /// Store-release (`stlrb`/`stlrh`/`stlr`).
-    Stlr { src: MReg, base: MReg, size: MemSize },
-    /// FEAT_LSE atomic RMW (`ldadd`/`ldclr`/`ldeor`/`ldset`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`/`swp`).
-    LseRmw { op: MLseOp, dst: MReg, val: MReg, base: MReg, size: MemSize, acq: bool, rel: bool },
-    /// FEAT_LSE compare-and-swap (`cas`/`casa`/`casl`/`casal`): `dst_expected` is read AND overwritten with old memory value.
-    LseCas { dst_expected: MReg, new_val: MReg, base: MReg, size: MemSize, acq: bool, rel: bool },
-    /// Load-exclusive (`ldxr`/`ldaxr`) for LL/SC fallback atomics.
-    Ldxr { dst: MReg, base: MReg, size: MemSize, acq: bool },
-    /// Store-exclusive (`stxr`/`stlxr`) for LL/SC fallback atomics (`status` is early-clobber, distinct from `src`/`base`).
-    Stxr { status: MReg, src: MReg, base: MReg, size: MemSize, rel: bool },
-    Udf,
-    Nop,
-    /// SSA-only parallel register copy referencing `MFunc::copy_pairs[start..start + len]`.
-    ParallelCopy { start: u32, len: u16 },
-    /// Escape hatch for rare LSE/SME2/CRC32/sysreg words with explicit register/flag effects.
-    RawWord {
-        word: u32,
-        defs_gpr: u32,
-        uses_gpr: u32,
-        defs_fp: u32,
-        uses_fp: u32,
-        writes_flags: bool,
-        reads_flags: bool,
-        is_mem_barrier: bool,
-    },
-}
-
-// These are IDs, not instruction or block records.
-const _: () = {
-    assert!(core::mem::size_of::<MInst>() == 4);
-    assert!(core::mem::size_of::<MBlock>() == 4);
-    assert!(core::mem::size_of::<VReg>() == 4);
-    assert!(core::mem::size_of::<MInstFlags>() == 2);
-};
-
-// mblaze uses a separate tag and payload layout for data-carrying enums.
-// In Rust, four MRegs plus the opcode and width round up to five words.
-#[cfg(not(mblaze))]
-const _: () = {
-    assert!(core::mem::size_of::<PReg>() == 2);
-    assert!(core::mem::size_of::<MReg>() == 8);
-    assert!(core::mem::size_of::<Option<MReg>>() == 8);
-    assert!(core::mem::size_of::<AddrMode>() == 20);
-    assert!(core::mem::size_of::<MOp>() <= 40);
-};
-
-/// The size class is independent of fallthrough. Even B.cond AL/NV has the
-/// relaxable encoding, although it is an unconditional terminator.
-enum EncodingSize {
-    One,
-    Relaxable,
-    MovImm { dst: MReg, imm: u64, wide: bool },
-    ParallelCopy,
-}
-
-struct InstFacts {
-    writes_flags: bool,
-    reads_flags: bool,
-    is_unconditional_terminator: bool,
-    is_conditional_branch: bool,
-    branch_target: Option<MBlock>,
-    max_fp_uses: usize,
-    size: EncodingSize,
-}
-
-impl MOp {
-    #[inline]
-    const fn facts(&self) -> InstFacts {
-        let mut facts = InstFacts {
-            writes_flags: false,
-            reads_flags: false,
-            is_unconditional_terminator: false,
-            is_conditional_branch: false,
-            branch_target: None,
-            max_fp_uses: 0,
-            size: EncodingSize::One,
-        };
-        match *self {
-            Self::MovImm { dst, imm, wide } => facts.size = EncodingSize::MovImm { dst, imm, wide },
-            Self::ParallelCopy { .. } => facts.size = EncodingSize::ParallelCopy,
-            Self::AddImm { sets_flags, .. }
-            | Self::SubImm { sets_flags, .. }
-            | Self::AddReg { sets_flags, .. }
-            | Self::SubReg { sets_flags, .. }
-            | Self::AddExt { sets_flags, .. }
-            | Self::SubExt { sets_flags, .. } => facts.writes_flags = sets_flags,
-            Self::CarryAddSub { sets_flags, .. } => {
-                facts.writes_flags = sets_flags;
-                facts.reads_flags = true;
-            }
-            Self::LogicalImm { kind, .. } | Self::LogicalReg { kind, .. } => {
-                facts.writes_flags = matches!(kind, LogicalKind::Ands);
-            }
-            Self::CmpImm { .. }
-            | Self::CmpReg { .. }
-            | Self::TstImm { .. }
-            | Self::TstReg { .. }
-            | Self::Bl
-            | Self::Blr { .. } => facts.writes_flags = true,
-            Self::CcmpImm { .. } | Self::CcmpReg { .. } => {
-                facts.writes_flags = true;
-                facts.reads_flags = true;
-            }
-            Self::Csel { .. } | Self::Csinc { .. } | Self::Csinv { .. } | Self::Csneg { .. } => {
-                facts.reads_flags = true;
-            }
-            Self::BExt => {
-                facts.writes_flags = true;
-                facts.is_unconditional_terminator = true;
-            }
-            Self::Br { .. } | Self::Ret | Self::Brk { .. } | Self::Udf => {
-                facts.is_unconditional_terminator = true;
-            }
-            Self::B { target } => {
-                facts.branch_target = Some(target);
-                facts.is_unconditional_terminator = true;
-            }
-            Self::BCond { cond, target } => {
-                let conditional = !matches!(cond, MCond::Al | MCond::Nv);
-                facts.reads_flags = conditional;
-                facts.is_conditional_branch = conditional;
-                facts.is_unconditional_terminator = !conditional;
-                facts.branch_target = Some(target);
-                facts.size = EncodingSize::Relaxable;
-            }
-            Self::Cbz { target, .. }
-            | Self::Cbnz { target, .. }
-            | Self::Tbz { target, .. }
-            | Self::Tbnz { target, .. } => {
-                facts.is_conditional_branch = true;
-                facts.branch_target = Some(target);
-                facts.size = EncodingSize::Relaxable;
-            }
-            Self::Sha256H { .. } | Self::Sha256H2 { .. } | Self::Sha256Su1 { .. } => {
-                facts.max_fp_uses = 3;
-            }
-            Self::Sha256Su0 { .. } => facts.max_fp_uses = 2,
-            Self::FpCmp { .. } => {
-                facts.writes_flags = true;
-                facts.max_fp_uses = 2;
-            }
-            Self::Fcsel { .. } => {
-                facts.reads_flags = true;
-                facts.max_fp_uses = 2;
-            }
-            Self::FpAlu { rm, ra, .. } => {
-                facts.max_fp_uses = 1 + (rm.is_some() as usize) + (ra.is_some() as usize);
-            }
-            Self::VecAlu { op, rm, .. } => {
-                if !matches!(op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
-                    facts.max_fp_uses = (op.is_rmw() as usize) + 1 + (rm.is_some() as usize);
-                }
-            }
-            Self::Stp { size, .. } => facts.max_fp_uses = if size.is_fp_or_vec() { 2 } else { 0 },
-            Self::Str { size, .. } => facts.max_fp_uses = size.is_fp_or_vec() as usize,
-            Self::RawWord { word, writes_flags, reads_flags, uses_fp, .. } => {
-                facts.writes_flags = writes_flags;
-                facts.reads_flags = reads_flags;
-                facts.is_unconditional_terminator = enc::is_unconditional_terminator(word);
-                facts.max_fp_uses = uses_fp.count_ones() as usize;
-            }
-            Self::Mov { .. }
-            | Self::MovSp { .. }
-            | Self::Mvn { .. }
-            | Self::ShiftVar { .. }
-            | Self::Ubfm { .. }
-            | Self::Sbfm { .. }
-            | Self::Bfxil { .. }
-            | Self::Extr { .. }
-            | Self::Rbit { .. }
-            | Self::Clz { .. }
-            | Self::Rev { .. }
-            | Self::Mul { .. }
-            | Self::Madd { .. }
-            | Self::Msub { .. }
-            | Self::Umulh { .. }
-            | Self::Smulh { .. }
-            | Self::Udiv { .. }
-            | Self::Sdiv { .. }
-            | Self::Umin { .. }
-            | Self::Umax { .. }
-            | Self::Smin { .. }
-            | Self::Smax { .. }
-            | Self::Ldr { .. }
-            | Self::Ldp { .. }
-            | Self::Adrp { .. }
-            | Self::AddLo12 { .. }
-            | Self::AdrTable { .. }
-            | Self::Prfm { .. }
-            | Self::Crc32 { .. }
-            | Self::Ldar { .. }
-            | Self::Stlr { .. }
-            | Self::LseRmw { .. }
-            | Self::LseCas { .. }
-            | Self::Ldxr { .. }
-            | Self::Stxr { .. }
-            | Self::Nop => {}
-        }
-        facts
-    }
-
-    /// True if this instruction writes the architectural `NZCV` flags (including calls).
-    #[inline]
-    pub const fn writes_flags(&self) -> bool {
-        self.facts().writes_flags
-    }
-
-    /// True if this instruction reads the architectural `NZCV` flags.
-    #[inline]
-    pub const fn reads_flags(&self) -> bool {
-        self.facts().reads_flags
-    }
-
-    /// True if this instruction never falls through to the next instruction.
-    #[inline]
-    pub const fn is_unconditional_terminator(&self) -> bool {
-        self.facts().is_unconditional_terminator
-    }
-
-    /// True if this instruction is a conditional branch to an internal [`MBlock`] (exhaustive over
-    /// all `MOp` variants so new branch opcodes cannot silently fall through).
-    #[inline]
-    pub const fn is_conditional_branch(&self) -> bool {
-        self.facts().is_conditional_branch
-    }
-
-    /// Returns the internal [`MBlock`] branch target, if any (exhaustive over all `MOp` variants).
-    #[inline]
-    pub const fn branch_target(&self) -> Option<MBlock> {
-        self.facts().branch_target
-    }
-
-    /// Retargets an internal [`MBlock`] branch in place, returning `true` if `self` had a target
-    /// (exhaustive over all `MOp` variants so new branch opcodes cannot silently keep stale targets).
-    #[inline]
-    pub const fn retarget_branch(&mut self, new_target: MBlock) -> bool {
-        match self {
-            Self::B { target }
-            | Self::BCond { target, .. }
-            | Self::Cbz { target, .. }
-            | Self::Cbnz { target, .. }
-            | Self::Tbz { target, .. }
-            | Self::Tbnz { target, .. } => {
-                *target = new_target;
-                true
-            }
-            Self::Mov { .. }
-            | Self::MovImm { .. }
-            | Self::MovSp { .. }
-            | Self::AddImm { .. }
-            | Self::SubImm { .. }
-            | Self::AddReg { .. }
-            | Self::SubReg { .. }
-            | Self::AddExt { .. }
-            | Self::SubExt { .. }
-            | Self::LogicalImm { .. }
-            | Self::LogicalReg { .. }
-            | Self::Mvn { .. }
-            | Self::ShiftVar { .. }
-            | Self::Ubfm { .. }
-            | Self::Sbfm { .. }
-            | Self::Bfxil { .. }
-            | Self::Extr { .. }
-            | Self::Rbit { .. }
-            | Self::Clz { .. }
-            | Self::Rev { .. }
-            | Self::Mul { .. }
-            | Self::Madd { .. }
-            | Self::Msub { .. }
-            | Self::Umulh { .. }
-            | Self::Smulh { .. }
-            | Self::CarryAddSub { .. }
-            | Self::Udiv { .. }
-            | Self::Sdiv { .. }
-            | Self::Umin { .. }
-            | Self::Umax { .. }
-            | Self::Smin { .. }
-            | Self::Smax { .. }
-            | Self::CmpImm { .. }
-            | Self::CmpReg { .. }
-            | Self::TstImm { .. }
-            | Self::TstReg { .. }
-            | Self::CcmpImm { .. }
-            | Self::CcmpReg { .. }
-            | Self::Csel { .. }
-            | Self::Csinc { .. }
-            | Self::Csinv { .. }
-            | Self::Csneg { .. }
-            | Self::Ldr { .. }
-            | Self::Str { .. }
-            | Self::Ldp { .. }
-            | Self::Stp { .. }
-            | Self::FpAlu { .. }
-            | Self::FpCmp { .. }
-            | Self::Fcsel { .. }
-            | Self::VecAlu { .. }
-            | Self::Adrp { .. }
-            | Self::AddLo12 { .. }
-            | Self::AdrTable { .. }
-            | Self::Bl
-            | Self::BExt
-            | Self::Blr { .. }
-            | Self::Br { .. }
-            | Self::Ret
-            | Self::Brk { .. }
-            | Self::Prfm { .. }
-            | Self::Crc32 { .. }
-            | Self::Sha256H { .. }
-            | Self::Sha256H2 { .. }
-            | Self::Sha256Su0 { .. }
-            | Self::Sha256Su1 { .. }
-            | Self::Ldar { .. }
-            | Self::Stlr { .. }
-            | Self::LseRmw { .. }
-            | Self::LseCas { .. }
-            | Self::Ldxr { .. }
-            | Self::Stxr { .. }
-            | Self::Udf
-            | Self::Nop
-            | Self::RawWord { .. }
-            | Self::ParallelCopy { .. } => false,
-        }
-    }
-
-    /// Maximum distinct FP/NEON register uses of any single non-`ParallelCopy` [`MOp`].
-    ///
-    /// `mra.rs` enforces `const { assert!(MOp::MAX_FP_USES <= FP_SCRATCHES.len()) }` so every
-    /// instruction's spilled FP/NEON operands fit in the reserved FP scratch registers by
-    /// construction.
-    pub const MAX_FP_USES: usize = 3;
-
-    /// Upper bound on distinct FP/NEON register uses read by this single [`MOp`] (exhaustive over
-    /// all variants so any new FP/NEON instruction must declare its scratch demand here).
-    #[inline]
-    pub const fn max_fp_uses(&self) -> usize {
-        self.facts().max_fp_uses
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Instruction flags & attached metadata notes
-// -----------------------------------------------------------------------------
-
-/// Per-instruction attribute bitset stored in [`MFunc::flags`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
-pub struct MInstFlags(pub u16);
-
-impl MInstFlags {
-    pub const NONE: Self = Self(0);
-    pub const PINNED: Self = Self(1 << 0);
-    pub const VOLATILE: Self = Self(1 << 1);
-    pub const MAY_TRAP: Self = Self(1 << 2);
-    pub const CALL: Self = Self(1 << 3);
-    pub const TERMINATOR: Self = Self(1 << 4);
-    pub const MEM_READ: Self = Self(1 << 5);
-    pub const MEM_WRITE: Self = Self(1 << 6);
-    pub const MEM_BARRIER: Self = Self(1 << 7);
-    pub const REMATERIALIZABLE: Self = Self(1 << 8);
-    pub const COLD: Self = Self(1 << 9);
-
-    #[inline]
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    #[inline]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-/// Kind of side-band metadata attached to an instruction via [`MFunc::notes`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum MNoteKind {
-    /// Code relocation at this instruction's exact emitted byte offset.
-    Reloc { kind: RelocKind, target: u32, addend: i64 },
-    /// Trap-table row index anchored at this instruction's exact emitted byte offset.
-    Trap { trap_idx: u32 },
-    /// Unwind row index anchored at this instruction's exact emitted byte offset.
-    Unwind { unwind_idx: u32 },
-    /// Marks a volatile memory access that must not be elided, merged, or reordered.
-    Volatile,
-    /// Anchors an `adr` / jump-table base address site for table `table_id`.
-    JumpTableAnchor { table_id: u32 },
-    /// Per-call-site IPRA clobber bitmask (`0..31` = GPR, `32..63` = FP/SIMD) attached directly
-    /// to each `Bl` / `Blr` instruction so `mopt` block relocations/pruning and `msched`
-    /// instruction reordering can never desynchronize call-site clobbers.
-    CallClobbers { mask: u64 },
-    /// Local PC-relative micro-kernel stub call site (`MOp::Bl` patched in [`mencode`]).
-    LocalStub { kind: LocalStubKind },
-}
-
-/// Linked-list node in [`MFunc::notes`] allowing multiple notes per instruction with zero extra arrays.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct MNote {
-    pub kind: MNoteKind,
-    /// Next note index in [`MFunc::notes`], or [`NO_NOTE`].
-    pub next: u32,
-}
-
-// -----------------------------------------------------------------------------
-// Flat SoA Machine Function (`MFunc<'a>`)
-// -----------------------------------------------------------------------------
-
-/// Construction options for [`MFunc::new`] (Rule 83).
-pub struct MFuncOpts<'a> {
-    pub os: Os,
-    pub is_ssa: bool,
-    pub ret_live_gprs: u32,
-    pub alloc: Alloc<'a>,
-}
-
-/// Flat Structure-of-Arrays (SoA) AArch64 Machine IR function.
-pub struct MFunc<'a> {
-    /// Typed machine operations (index = [`MInst`]).
-    pub ops: Vec<MOp, Alloc<'a>>,
-    /// Per-instruction attribute flags (parallel to `ops`).
-    pub flags: Vec<MInstFlags, Alloc<'a>>,
-    /// Per-instruction defined virtual flag ID, or [`NO_VFLAG`] (parallel to `ops`).
-    pub vflag_def: Vec<u32, Alloc<'a>>,
-    /// Per-instruction consumed virtual flag ID, or [`NO_VFLAG`] (parallel to `ops`).
-    pub vflag_use: Vec<u32, Alloc<'a>>,
-    /// Per-instruction head index into `notes`, or [`NO_NOTE`] (parallel to `ops`).
-    pub note_idx: Vec<u32, Alloc<'a>>,
-    /// Side-band metadata pool (relocs, traps, unwind rows, volatile markers, jump-table anchors).
-    pub notes: Vec<MNote, Alloc<'a>>,
-    /// Register class for each [`VReg`] (index = `VReg.0`).
-    pub vreg_class: Vec<VRegClass, Alloc<'a>>,
-    /// Per-block half-open instruction range `(start, end)` into `ops` (index = [`MBlock`]).
-    pub block_insts: Vec<(u32, u32), Alloc<'a>>,
-    /// Physical layout order of blocks for code emission.
-    pub block_order: Vec<MBlock, Alloc<'a>>,
-    /// Whether each block requires 16-byte instruction alignment (parallel to `block_insts`).
-    pub block_align16: Vec<bool, Alloc<'a>>,
-    /// CSR offsets for CFG predecessors (`block_preds_off[b]..block_preds_off[b + 1]`).
-    pub block_preds_off: Vec<u32, Alloc<'a>>,
-    /// CSR data for CFG predecessors.
-    pub block_preds_data: Vec<MBlock, Alloc<'a>>,
-    /// CSR offsets for CFG successors (`block_succs_off[b]..block_succs_off[b + 1]`).
-    pub block_succs_off: Vec<u32, Alloc<'a>>,
-    /// CSR data for CFG successors.
-    pub block_succs_data: Vec<MBlock, Alloc<'a>>,
-    /// `(dst, src)` register pairs referenced by [`MOp::ParallelCopy`].
-    pub copy_pairs: Vec<(MReg, MReg), Alloc<'a>>,
-    /// Target operating system (controls platform-reserved registers such as `X18` on macOS).
-    pub os: Os,
-    /// `true` prior to register allocation (`VReg` and `ParallelCopy` allowed); `false` post-RA.
-    pub is_ssa: bool,
-    /// Bitmask of GPRs live-out at `ret`.
-    pub ret_live_gprs: u32,
-}
-
-impl<'a> MFunc<'a> {
-    /// Creates an empty [`MFunc`] backed by `opts.alloc`.
-    pub fn new(opts: MFuncOpts<'a>) -> Self {
-        Self::with_capacity(opts, 0, 0, 0)
-    }
-
-    /// Creates an empty [`MFunc`] with pre-sized SoA instruction, block, and note columns so
-    /// lockstep `push_inst` calls on a bump `Frame` avoid interleaved geometric doubling leaks.
-    pub fn with_capacity(opts: MFuncOpts<'a>, inst_cap: usize, block_cap: usize, note_cap: usize) -> Self {
-        Self::with_full_capacity(opts, inst_cap, block_cap, note_cap, 0, 0)
-    }
-
-    /// Creates an empty [`MFunc`] with pre-sized SoA instruction, block, note, `vreg_class`, and
-    /// `copy_pairs` columns so every lockstep push on a bump `Frame` performs zero reallocations.
-    pub fn with_full_capacity(
-        opts: MFuncOpts<'a>,
-        inst_cap: usize,
-        block_cap: usize,
-        note_cap: usize,
-        vreg_cap: usize,
-        copy_pair_cap: usize,
-    ) -> Self {
-        let a = opts.alloc;
-        Self {
-            ops: Vec::with_capacity_in(inst_cap, a),
-            flags: Vec::with_capacity_in(inst_cap, a),
-            vflag_def: Vec::with_capacity_in(inst_cap, a),
-            vflag_use: Vec::with_capacity_in(inst_cap, a),
-            note_idx: Vec::with_capacity_in(inst_cap, a),
-            notes: Vec::with_capacity_in(note_cap, a),
-            vreg_class: Vec::with_capacity_in(vreg_cap, a),
-            block_insts: Vec::with_capacity_in(block_cap, a),
-            block_order: Vec::with_capacity_in(block_cap, a),
-            block_align16: Vec::with_capacity_in(block_cap, a),
-            block_preds_off: Vec::new_in(a),
-            block_preds_data: Vec::new_in(a),
-            block_succs_off: Vec::new_in(a),
-            block_succs_data: Vec::new_in(a),
-            copy_pairs: Vec::with_capacity_in(copy_pair_cap, a),
-            os: opts.os,
-            is_ssa: opts.is_ssa,
-            ret_live_gprs: opts.ret_live_gprs,
-        }
-    }
-
-    /// Creates a pre-sized rebuild target matching `src` plus `extra_insts` / `extra_blocks`,
-    /// preserving `os` and `ret_live_gprs` so rebuilding passes (`insert_prologue_epilogue`,
-    /// `lower_sfi_mfunc`, `edge_csel`, `shrink_wrap`, `direct_isel`) never leak via interleaved
-    /// multi-`Vec` geometric doubling on a bump `Frame`.
-    pub(super) fn with_rebuild_capacity(
-        src: &MFunc<'_>,
-        is_ssa: bool,
-        extra_insts: usize,
-        extra_blocks: usize,
-        alloc: Alloc<'a>,
-    ) -> Self {
-        Self::with_full_capacity(
-            MFuncOpts {
-                os: src.os,
-                is_ssa,
-                ret_live_gprs: src.ret_live_gprs,
-                alloc,
-            },
-            src.ops.len().saturating_add(extra_insts),
-            src.block_align16.len().saturating_add(extra_blocks),
-            src.notes.len(),
-            src.vreg_class.len(),
-            src.copy_pairs.len(),
-        )
-    }
-
-    /// Copies instruction `idx` from `src` into `self` with its flags, virtual-flag links, and
-    /// side-band `note_idx` preserved verbatim.
-    #[inline]
-    pub(super) fn copy_inst_from(&mut self, src: &MFunc<'_>, idx: usize) -> Option<MInst> {
-        let &op = src.ops.get(idx)?;
-        let fl = src.flags.get(idx).copied().unwrap_or(MInstFlags::NONE);
-        let inst = self.push_inst(op, fl);
-        let vdef = src.vflag_def.get(idx).copied().unwrap_or(NO_VFLAG);
-        if vdef != NO_VFLAG {
-            self.set_vflag_def(inst, vdef);
-        }
-        let vuse = src.vflag_use.get(idx).copied().unwrap_or(NO_VFLAG);
-        if vuse != NO_VFLAG {
-            self.set_vflag_use(inst, vuse);
-        }
-        let note = src.note_idx.get(idx).copied().unwrap_or(NO_NOTE);
-        if note != NO_NOTE
-            && let Some(slot) = self.note_idx.get_mut(to_idx(inst.0))
-        {
-            *slot = note;
-        }
-        Some(inst)
-    }
-
-    /// Allocates a new virtual register of `class`.
-    #[inline]
-    pub fn alloc_vreg(&mut self, class: VRegClass) -> VReg {
-        let id = u32_of(self.vreg_class.len())
-            .filter(|&id| id != u32::MAX)
-            .expect("MFunc virtual register IDs exhausted");
-        self.vreg_class.push(class);
-        VReg(id)
-    }
-
-    /// Allocates a new basic block with empty range `(0, 0)` and alignment preference `align16`.
-    #[inline]
-    pub fn new_block(&mut self, align16: bool) -> MBlock {
-        let id = u32_of(self.block_insts.len())
-            .filter(|&id| id != u32::MAX)
-            .expect("MFunc block IDs exhausted");
-        self.block_insts.push((0, 0));
-        self.block_align16.push(align16);
-        MBlock(id)
-    }
-
-    /// Marks the start of `block` at the current instruction cursor and appends it to `block_order`.
-    #[inline]
-    pub fn begin_block(&mut self, block: MBlock) {
-        let cur = u32_of(self.ops.len()).expect("MFunc block start exceeds u32");
-        if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
-            *slot = (cur, cur);
-        }
-        self.block_order.push(block);
-    }
-
-    /// Closes `block` at the current instruction cursor.
-    #[inline]
-    pub fn end_block(&mut self, block: MBlock) {
-        let cur = u32_of(self.ops.len()).expect("MFunc block end exceeds u32");
-        if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
-            slot.1 = cur;
-        }
-    }
-
-    /// Appends one machine instruction to all SoA columns in lockstep.
-    #[inline]
-    pub fn push_inst(&mut self, op: MOp, flags: MInstFlags) -> MInst {
-        let idx = u32_of(self.ops.len())
-            .filter(|&idx| idx != u32::MAX)
-            .expect("MFunc instruction IDs exhausted");
-        self.ops.push(op);
-        self.flags.push(flags);
-        self.vflag_def.push(NO_VFLAG);
-        self.vflag_use.push(NO_VFLAG);
-        self.note_idx.push(NO_NOTE);
-        MInst(idx)
-    }
-
-    /// Records the virtual flag ID defined by `inst`.
-    #[inline]
-    pub fn set_vflag_def(&mut self, inst: MInst, vflag: u32) {
-        if let Some(slot) = self.vflag_def.get_mut(to_idx(inst.0)) {
-            *slot = vflag;
-        }
-    }
-
-    /// Records the virtual flag ID consumed by `inst`.
-    #[inline]
-    pub fn set_vflag_use(&mut self, inst: MInst, vflag: u32) {
-        if let Some(slot) = self.vflag_use.get_mut(to_idx(inst.0)) {
-            *slot = vflag;
-        }
-    }
-
-    /// Attaches a side-band [`MNoteKind`] to `inst` (supports multiple notes per instruction).
-    #[inline]
-    pub fn attach_note(&mut self, inst: MInst, kind: MNoteKind) {
-        let Some(head) = self.note_idx.get_mut(to_idx(inst.0)) else {
-            return;
-        };
-        let next = *head;
-        let idx = u32_of(self.notes.len())
-            .filter(|&idx| idx != NO_NOTE)
-            .expect("MFunc note IDs exhausted");
-        self.notes.push(MNote { kind, next });
-        *head = idx;
-    }
-
-    /// Appends a [`MOp::ParallelCopy`] instruction with `pairs` copied into `copy_pairs`.
-    pub fn push_parallel_copy(&mut self, pairs: &[(MReg, MReg)], flags: MInstFlags) -> MInst {
-        let start = u32_of(self.copy_pairs.len()).expect("MFunc copy offset exceeds u32");
-        let len = u16::try_from(pairs.len()).expect("MFunc parallel copy exceeds u16 pairs");
-        start.checked_add(u32::from(len)).expect("MFunc copy range exceeds u32");
-        for &pair in pairs {
-            self.copy_pairs.push(pair);
-        }
-        self.push_inst(MOp::ParallelCopy { start, len }, flags)
-    }
-
-    /// Returns the instruction range of `block`, or `0..0` if out of bounds.
-    #[inline]
-    pub fn block_inst_range(&self, block: MBlock) -> Range<usize> {
-        match self.block_insts.get(to_idx(block.0)) {
-            Some(&(s, e)) => to_idx(s)..to_idx(e),
-            None => 0..0,
-        }
-    }
-
-    /// Returns the predecessor blocks of `block` from the CSR arrays.
-    #[inline]
-    pub fn block_preds(&self, block: MBlock) -> &[MBlock] {
-        let b = to_idx(block.0);
-        let (Some(&s), Some(&e)) = (self.block_preds_off.get(b), self.block_preds_off.get(b.saturating_add(1))) else {
-            return &[];
-        };
-        self.block_preds_data.get(to_idx(s)..to_idx(e)).unwrap_or(&[])
-    }
-
-    /// Returns the successor blocks of `block` from the CSR arrays.
-    #[inline]
-    pub fn block_succs(&self, block: MBlock) -> &[MBlock] {
-        let b = to_idx(block.0);
-        let (Some(&s), Some(&e)) = (self.block_succs_off.get(b), self.block_succs_off.get(b.saturating_add(1))) else {
-            return &[];
-        };
-        self.block_succs_data.get(to_idx(s)..to_idx(e)).unwrap_or(&[])
-    }
-
-    /// Rebuilds `block_succs_*` and `block_preds_*` CSR arrays from `block_order` and terminators.
-    #[blaze::max_complexity(O(N))]
-    pub fn rebuild_cfg(&mut self, scratch: Alloc<'_>) {
-        let num_blocks = self.block_insts.len();
-        self.block_succs_off.clear();
-        self.block_succs_data.clear();
-        self.block_preds_off.clear();
-        self.block_preds_data.clear();
-
-        if num_blocks == 0 {
-            return;
-        }
-
-        // Single-slab per-block scratch: `(fallthrough, pred_count -> pred_cursor, seen_stamp)`.
-        // `seen_stamp` deduplicates each block's successors in O(1) per edge (no O(S^2) `.contains()`
-        // on large jump-table/switch blocks).
-        let mut blk_scratch = with alloc = scratch {
-            cap::Soa::<(u32, u32, u32)>::from_elem((u32::MAX, 0, u32::MAX), num_blocks)
-        };
-        let (fallthrough, pred_cursor, seen_stamp) = blk_scratch.columns_mut();
-        for pair in self.block_order.windows(2) {
-            if let [cur, next] = *pair {
-                let b = to_idx(cur.0);
-                if let Some(slot) = fallthrough.get_mut(b) {
-                    *slot = next.0;
-                }
-            }
-        }
-
-        // Pass 1: build `block_succs_off` / `block_succs_data` and count predecessors.
-        self.block_succs_off.reserve(num_blocks + 1);
-        self.block_succs_data.reserve(num_blocks.saturating_mul(2));
-        for b in 0..num_blocks {
-            self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
-            let b_stamp = u32_of(b).unwrap_or(u32::MAX);
-            let (start, end) = self.block_insts.get(b).copied().unwrap_or((0, 0));
-            let s = to_idx(start);
-            let e = to_idx(end).min(self.ops.len());
-            let mut has_uncond = false;
-
-            if s < e
-                && let Some(ops_slice) = self.ops.get(s..e)
-            {
-                // complexity-proof: CSR per-block instruction slice visits each instruction once total (O(N))
-                for op in ops_slice {
-                    if let Some(target) = op.branch_target() {
-                        let t_idx = to_idx(target.0);
-                        if let Some(stamp_slot) = seen_stamp.get_mut(t_idx)
-                            && *stamp_slot != b_stamp
-                        {
-                            *stamp_slot = b_stamp;
-                            self.block_succs_data.push(target);
-                            if let Some(c) = pred_cursor.get_mut(t_idx) {
-                                *c = c.saturating_add(1);
-                            }
-                        }
-                    }
-                    if op.is_unconditional_terminator() {
-                        has_uncond = true;
-                    }
-                }
-            }
-            if !has_uncond {
-                let ft = fallthrough.get(b).copied().unwrap_or(u32::MAX);
-                if ft != u32::MAX {
-                    let ft_blk = MBlock(ft);
-                    let ft_idx = to_idx(ft);
-                    if let Some(stamp_slot) = seen_stamp.get_mut(ft_idx)
-                        && *stamp_slot != b_stamp
-                    {
-                        *stamp_slot = b_stamp;
-                        self.block_succs_data.push(ft_blk);
-                        if let Some(c) = pred_cursor.get_mut(ft_idx) {
-                            *c = c.saturating_add(1);
-                        }
-                    }
-                }
-            }
-        }
-        self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
-
-        // Pass 2: prefix-sum `pred_cursor` in place into `block_preds_off` and fill `block_preds_data`.
-        self.block_preds_off.reserve(num_blocks + 1);
-        let mut total: u32 = 0;
-        for slot in pred_cursor.iter_mut() {
-            let c = *slot;
-            self.block_preds_off.push(total);
-            *slot = total;
-            total = total.saturating_add(c);
-        }
-        self.block_preds_off.push(total);
-
-        let total_usize = to_idx(total);
-        self.block_preds_data.reserve(total_usize);
-        for _ in 0..total_usize {
-            self.block_preds_data.push(MBlock(0));
-        }
-        for b in 0..num_blocks {
-            let b_id = MBlock(u32_of(b).unwrap_or(u32::MAX));
-            let ss = to_idx(self.block_succs_off.get(b).copied().unwrap_or(0));
-            let se = to_idx(self.block_succs_off.get(b + 1).copied().unwrap_or(0));
-            // complexity-proof: CSR per-block successor slice visits each CFG edge once total (O(V + E))
-            for &succ_blk in self.block_succs_data.get(ss..se).unwrap_or(&[]) {
-                let succ = to_idx(succ_blk.0);
-                if let Some(cur) = pred_cursor.get_mut(succ) {
-                    let dst = to_idx(*cur);
-                    if let Some(slot) = self.block_preds_data.get_mut(dst) {
-                        *slot = b_id;
-                        *cur = cur.saturating_add(1);
-                    }
-                }
-            }
-        }
-        blk_scratch.drop_with(scratch);
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Structural Verifier (`mverify`)
-// -----------------------------------------------------------------------------
-
-/// Expected operand register class / physical-register role for verification.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OperandRole {
-    /// Physical `Gpr(0..=30)` or `Xzr`; virtual `Gpr32 | Gpr64`.
-    GprOrZr,
-    /// Physical `Gpr(0..=30)` or `Sp`; virtual `Gpr32 | Gpr64`.
-    GprOrSp,
-    /// Physical `V(0..=31)`; virtual `Fp32`.
-    Fp32,
-    /// Physical `V(0..=31)`; virtual `Fp64`.
-    Fp64,
-    /// Physical `V(0..=31)`; virtual `Vec128`.
-    Vec128,
-    /// Physical `V(0..=31)`; virtual `Fp32 | Fp64 | Vec128` (scalar reduction output in `V`).
-    FpOrVec,
-}
-
-/// Typed structural verification error returned by [`mverify`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MVerifyError {
-    /// One of the parallel SoA arrays does not match `ops.len()` or `block_insts.len()`.
-    ColumnLengthMismatch,
-    /// `block_order` is empty.
-    EmptyFunction,
-    /// `block_order` references an out-of-bounds block.
-    BlockOutOfBounds { block: MBlock },
-    /// `block_order` lists the same block more than once.
-    DuplicateBlockInOrder { block: MBlock },
-    /// `block_insts[block]` has `start > end` or `end > ops.len()`.
-    InvalidBlockRange { block: MBlock, start: u32, end: u32 },
-    /// CSR predecessor or successor arrays are malformed.
-    InvalidCfgCsr { block: MBlock },
-    /// A branch references an out-of-bounds target block.
-    InvalidBranchTarget { inst: MInst, target: MBlock },
-    /// An instruction appears after an unconditional terminator, or a non-branch follows a conditional branch.
-    InvalidTerminatorPlacement { block: MBlock, inst: MInst },
-    /// The last block in `block_order` can fall off the end of the function.
-    MissingExitTerminator { block: MBlock },
-    /// An instruction's `note_idx` chain is out of bounds or cyclic.
-    InvalidNoteChain { inst: MInst, note: u32 },
-    /// A `VReg` appears when `func.is_ssa == false`.
-    UnloweredVReg { inst: MInst, vreg: VReg },
-    /// A `ParallelCopy` appears when `func.is_ssa == false`.
-    UnloweredParallelCopy { inst: MInst },
-    /// `ParallelCopy` range exceeds `copy_pairs.len()`.
-    InvalidParallelCopyRange { inst: MInst },
-    /// `VReg` index exceeds `vreg_class.len()`.
-    VRegOutOfBounds { inst: MInst, vreg: VReg },
-    /// `VReg` register class is incompatible with this operand position.
-    VRegClassMismatch { inst: MInst, vreg: VReg, actual: VRegClass, expected: OperandRole },
-    /// `PReg` carries an architecturally invalid register number (`Gpr(>30)` or `V(>31)`).
-    InvalidPReg { inst: MInst, preg: PReg },
-    /// `PReg` is reserved by the target OS (`X18` on `Os::MacOs`).
-    ReservedPlatformReg { inst: MInst, preg: PReg },
-    /// `PReg` is illegal for this operand role (e.g. `Sp` in `GprOrZr`, `Xzr` as memory base).
-    IllegalPRegForOperand { inst: MInst, preg: PReg, expected: OperandRole },
-    /// Instruction immediate, shift, bitfield, or addressing mode violates AArch64 ISA rules.
-    InvalidEncodingOperand { inst: MInst },
-    /// `vflag_def` is set on an instruction that does not write `NZCV`.
-    VFlagDefOnNonFlagWriter { inst: MInst, vflag: u32 },
-    /// `vflag_use` is set on an instruction that does not read `NZCV`.
-    VFlagUseOnNonFlagReader { inst: MInst, vflag: u32 },
-    /// Two live virtual flags overlap (a `vflag` was clobbered before its use).
-    OverlappingLiveVFlags { block: MBlock, inst: MInst, expected: u32, active: Option<u32> },
-    /// A `vflag_use` references a virtual flag not defined earlier in the block.
-    UndefinedVFlagUse { block: MBlock, inst: MInst, vflag: u32 },
-}
-
-impl fmt::Display for MVerifyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-/// Verifies structural, ISA operand, register-class, platform-ABI, and single-live-`VFlag`
-/// invariants of `func` (works both pre-RA `is_ssa == true` and post-RA `is_ssa == false`).
-pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
-    let n_ops = func.ops.len();
-    let n_blocks = func.block_insts.len();
-
-    // 1. Lockstep SoA column lengths.
-    if func.flags.len() != n_ops
-        || func.vflag_def.len() != n_ops
-        || func.vflag_use.len() != n_ops
-        || func.note_idx.len() != n_ops
-        || func.block_align16.len() != n_blocks
-    {
-        return Err(MVerifyError::ColumnLengthMismatch);
-    }
-
-    if func.block_order.is_empty() || n_blocks == 0 {
-        return Err(MVerifyError::EmptyFunction);
-    }
-
-    // 2. Validate every block range.
-    for (b, &(start, end)) in func.block_insts.iter().enumerate() {
-        if start > end || to_idx(end) > n_ops {
-            return Err(MVerifyError::InvalidBlockRange {
-                block: MBlock(u32_of(b).unwrap_or(u32::MAX)),
-                start,
-                end,
-            });
-        }
-    }
-
-    // 3. Validate `block_order` bounds and uniqueness with zero heap allocation (chunked stack bitset).
-    let mut base: usize = 0;
-    while base < n_blocks {
-        let mut seen = [0u64; 64]; // 4096 blocks per chunk
-        let limit = base.saturating_add(4096);
-        for &blk in func.block_order.iter() {
-            let idx = to_idx(blk.0);
-            if idx >= n_blocks {
-                return Err(MVerifyError::BlockOutOfBounds { block: blk });
-            }
-            if idx >= base && idx < limit {
-                let rel = idx - base;
-                let word = rel >> 6;
-                let bit = 1u64 << (rel & 63);
-                if let Some(slot) = seen.get_mut(word) {
-                    if (*slot & bit) != 0 {
-                        return Err(MVerifyError::DuplicateBlockInOrder { block: blk });
-                    }
-                    *slot |= bit;
-                }
-            }
-        }
-        base = limit;
-    }
-
-    // 4. Validate CSR predecessor/successor arrays if populated.
-    verify_csr(&func.block_preds_off, &func.block_preds_data, n_blocks)?;
-    verify_csr(&func.block_succs_off, &func.block_succs_data, n_blocks)?;
-
-    // 5. Validate note chains for all instructions.
-    let n_notes = func.notes.len();
-    for (i, &head) in func.note_idx.iter().enumerate() {
-        let mut cur = head;
-        let mut steps: usize = 0;
-        while cur != NO_NOTE {
-            let ci = to_idx(cur);
-            let Some(note) = func.notes.get(ci).filter(|_| steps < n_notes) else {
-                return Err(MVerifyError::InvalidNoteChain {
-                    inst: MInst(u32_of(i).unwrap_or(u32::MAX)),
-                    note: cur,
-                });
-            };
-            cur = note.next;
-            steps += 1;
-        }
-    }
-
-    // 6. Validate each block in `block_order`: terminators, operands, and single-live-VFlag.
-    let last_order_pos = func.block_order.len() - 1;
-    for (order_pos, &blk) in func.block_order.iter().enumerate() {
-        let Some(&(start, end)) = func.block_insts.get(to_idx(blk.0)) else {
-            return Err(MVerifyError::BlockOutOfBounds { block: blk });
-        };
-        let s = to_idx(start);
-        let e = to_idx(end);
-
-        let mut seen_cond_branch = false;
-        let mut seen_uncond_term = false;
-        let mut active_vflag: Option<u32> = None;
-
-        for i in s..e {
-            let inst = MInst(u32_of(i).unwrap_or(u32::MAX));
-            let Some(op) = func.ops.get(i) else {
-                return Err(MVerifyError::InvalidBlockRange { block: blk, start, end });
-            };
-
-            // Terminator placement checks.
-            if seen_uncond_term {
-                return Err(MVerifyError::InvalidTerminatorPlacement { block: blk, inst });
-            }
-            if seen_cond_branch && !op.is_conditional_branch() && !op.is_unconditional_terminator() {
-                return Err(MVerifyError::InvalidTerminatorPlacement { block: blk, inst });
-            }
-            if let Some(target) = op.branch_target()
-                && to_idx(target.0) >= n_blocks
-            {
-                return Err(MVerifyError::InvalidBranchTarget { inst, target });
-            }
-            if op.is_conditional_branch() {
-                seen_cond_branch = true;
-            }
-            if op.is_unconditional_terminator() {
-                seen_uncond_term = true;
-            }
-
-            // Instruction operand & register legality checks.
-            verify_op(func, inst, op)?;
-
-            // Virtual flag single-live-NZCV check: uses BEFORE defs (e.g. `Ccmp` reads then writes).
-            let vuse = func.vflag_use.get(i).copied().unwrap_or(NO_VFLAG);
-            if vuse != NO_VFLAG {
-                if !op.reads_flags() {
-                    return Err(MVerifyError::VFlagUseOnNonFlagReader { inst, vflag: vuse });
-                }
-                if active_vflag != Some(vuse) {
-                    let was_defined_earlier = func.vflag_def.get(s..i).unwrap_or(&[]).contains(&vuse);
-                    if was_defined_earlier {
-                        return Err(MVerifyError::OverlappingLiveVFlags {
-                            block: blk,
-                            inst,
-                            expected: vuse,
-                            active: active_vflag,
-                        });
-                    }
-                    return Err(MVerifyError::UndefinedVFlagUse {
-                        block: blk,
-                        inst,
-                        vflag: vuse,
-                    });
-                }
-            }
-
-            let vdef = func.vflag_def.get(i).copied().unwrap_or(NO_VFLAG);
-            if vdef != NO_VFLAG {
-                if !op.writes_flags() {
-                    return Err(MVerifyError::VFlagDefOnNonFlagWriter { inst, vflag: vdef });
-                }
-                active_vflag = Some(vdef);
-            } else if op.writes_flags() {
-                // Physical flag clobber (e.g. `Bl`, `Blr`, unannotated `Cmp`, `RawWord { writes_flags }`).
-                active_vflag = None;
-            }
-        }
-
-        if order_pos == last_order_pos && !seen_uncond_term {
-            return Err(MVerifyError::MissingExitTerminator { block: blk });
-        }
-    }
-
-    Ok(())
-}
-
-fn verify_csr(off: &[u32], data: &[MBlock], n_blocks: usize) -> Result<(), MVerifyError> {
-    if off.is_empty() && data.is_empty() {
-        return Ok(());
-    }
-    if off.len() != n_blocks + 1 || off.get(n_blocks).copied().map(to_idx) != Some(data.len()) {
-        return Err(MVerifyError::InvalidCfgCsr { block: MBlock(0) });
-    }
-    for b in 0..n_blocks {
-        let block = MBlock(u32_of(b).unwrap_or(u32::MAX));
-        let (Some(&start_u), Some(&end_u)) = (off.get(b), off.get(b + 1)) else {
-            return Err(MVerifyError::InvalidCfgCsr { block });
-        };
-        if start_u > end_u {
-            return Err(MVerifyError::InvalidCfgCsr { block });
-        }
-        let s = to_idx(start_u);
-        let e = to_idx(end_u);
-        let Some(targets) = data.get(s..e) else {
-            return Err(MVerifyError::InvalidCfgCsr { block });
-        };
-        for &target in targets {
-            if to_idx(target.0) >= n_blocks {
-                return Err(MVerifyError::InvalidCfgCsr { block });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_reg(func: &MFunc<'_>, inst: MInst, reg: MReg, role: OperandRole) -> Result<(), MVerifyError> {
-    match reg {
-        MReg::V(vreg) => {
-            if !func.is_ssa {
-                return Err(MVerifyError::UnloweredVReg { inst, vreg });
-            }
-            let Some(&actual) = func.vreg_class.get(to_idx(vreg.0)) else {
-                return Err(MVerifyError::VRegOutOfBounds { inst, vreg });
-            };
-            let ok = match role {
-                OperandRole::GprOrZr | OperandRole::GprOrSp => actual.is_gpr(),
-                OperandRole::Fp32 => actual == VRegClass::Fp32,
-                OperandRole::Fp64 => actual == VRegClass::Fp64,
-                OperandRole::Vec128 => actual == VRegClass::Vec128,
-                OperandRole::FpOrVec => actual.is_fp_or_vec(),
-            };
-            if !ok {
-                return Err(MVerifyError::VRegClassMismatch {
-                    inst,
-                    vreg,
-                    actual,
-                    expected: role,
-                });
-            }
-            Ok(())
-        }
-        MReg::P(preg) => {
-            if !preg.is_arch_valid() {
-                return Err(MVerifyError::InvalidPReg { inst, preg });
-            }
-            if preg.is_os_reserved(func.os) {
-                return Err(MVerifyError::ReservedPlatformReg { inst, preg });
-            }
-            let ok = match role {
-                OperandRole::GprOrZr => preg.gpr_or_zr_enc().is_some(),
-                OperandRole::GprOrSp => preg.gpr_or_sp_enc().is_some(),
-                OperandRole::Fp32 | OperandRole::Fp64 | OperandRole::Vec128 | OperandRole::FpOrVec => {
-                    preg.vec_enc().is_some()
-                }
-            };
-            if !ok {
-                return Err(MVerifyError::IllegalPRegForOperand {
-                    inst,
-                    preg,
-                    expected: role,
-                });
-            }
-            Ok(())
-        }
-    }
-}
-
-fn mem_value_role(size: MemSize) -> OperandRole {
-    match size {
-        MemSize::B8 | MemSize::H16 | MemSize::W32 | MemSize::X64 => OperandRole::GprOrZr,
-        MemSize::S32 => OperandRole::Fp32,
-        MemSize::D64 => OperandRole::Fp64,
-        MemSize::Q128 => OperandRole::Vec128,
-    }
-}
-
-fn verify_shift(inst: MInst, shift: Option<MShift>, wide: bool) -> Result<(), MVerifyError> {
-    if let Some(sh) = shift {
-        let max = if wide { 63 } else { 31 };
-        if sh.amount() > max {
-            return Err(MVerifyError::InvalidEncodingOperand { inst });
-        }
-    }
-    Ok(())
-}
-
-fn verify_addr_mode(
-    func: &MFunc<'_>,
-    inst: MInst,
-    addr: AddrMode,
-    size: MemSize,
-    is_gpr_load_dst: Option<MReg>,
-) -> Result<(), MVerifyError> {
-    match addr {
-        AddrMode::BaseOff { base, off } => {
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-            let bytes = i32::try_from(size.byte_size()).unwrap_or(16);
-            let scaled_ok = off >= 0 && (off % bytes) == 0 && (off / bytes) <= 4095;
-            let unscaled_ok = (-256..=255).contains(&off);
-            if !scaled_ok && !unscaled_ok {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        AddrMode::ScaledIdx { base, idx, shift } | AddrMode::UxtwIdx { base, idx, shift } => {
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-            verify_reg(func, inst, idx, OperandRole::GprOrZr)?;
-            if shift != 0 && shift != size.scale_shift() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        AddrMode::PostIdx { base, off } | AddrMode::PreIdx { base, off } => {
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-            if !(-256..=255).contains(&off) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            if let (Some(MReg::P(PReg::Gpr(d))), MReg::P(PReg::Gpr(b))) = (is_gpr_load_dst, base)
-                && d == b
-            {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_pair_mem(
-    func: &MFunc<'_>,
-    inst: MInst,
-    r0: MReg,
-    r1: MReg,
-    base: MReg,
-    off: i16,
-    size: MemSize,
-    post_idx: bool,
-    pre_idx: bool,
-    is_load: bool,
-) -> Result<(), MVerifyError> {
-    if matches!(size, MemSize::B8 | MemSize::H16) || (post_idx && pre_idx) {
-        return Err(MVerifyError::InvalidEncodingOperand { inst });
-    }
-    let val_role = mem_value_role(size);
-    verify_reg(func, inst, r0, val_role)?;
-    verify_reg(func, inst, r1, val_role)?;
-    verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-
-    let bytes = i32::try_from(size.byte_size()).unwrap_or(8);
-    let off32 = i32::from(off);
-    if (off32 % bytes) != 0 {
-        return Err(MVerifyError::InvalidEncodingOperand { inst });
-    }
-    let scaled = off32 / bytes;
-    if !(-64..=63).contains(&scaled) {
-        return Err(MVerifyError::InvalidEncodingOperand { inst });
-    }
-    if is_load && !size.is_fp_or_vec() {
-        if let (MReg::P(PReg::Gpr(a)), MReg::P(PReg::Gpr(b))) = (r0, r1)
-            && a == b
-        {
-            return Err(MVerifyError::InvalidEncodingOperand { inst });
-        }
-        if (post_idx || pre_idx)
-            && let MReg::P(PReg::Gpr(b)) = base
-            && (matches!(r0, MReg::P(PReg::Gpr(a)) if a == b)
-                || matches!(r1, MReg::P(PReg::Gpr(a)) if a == b))
-        {
-            return Err(MVerifyError::InvalidEncodingOperand { inst });
-        }
-    }
-    Ok(())
-}
-
-fn verify_op(func: &MFunc<'_>, inst: MInst, op: &MOp) -> Result<(), MVerifyError> {
-    match *op {
-        MOp::Mov { dst: a, src: b, .. }
-        | MOp::Rbit { dst: a, rn: b, .. }
-        | MOp::Clz { dst: a, rn: b, .. }
-        | MOp::Rev { dst: a, rn: b, .. }
-        | MOp::TstReg { rn: a, rm: b, .. } => {
-            verify_reg(func, inst, a, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, b, OperandRole::GprOrZr)?;
-        }
-        MOp::MovImm { dst: reg, .. }
-        | MOp::Adrp { dst: reg }
-        | MOp::AdrTable { dst: reg, .. }
-        | MOp::Blr { target: reg }
-        | MOp::Br { target: reg }
-        | MOp::Cbz { rt: reg, .. }
-        | MOp::Cbnz { rt: reg, .. } => {
-            verify_reg(func, inst, reg, OperandRole::GprOrZr)?;
-        }
-        MOp::MovSp { dst, src } | MOp::AddLo12 { dst, rn: src } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrSp)?;
-            verify_reg(func, inst, src, OperandRole::GprOrSp)?;
-        }
-        MOp::AddImm { dst, rn, imm12, sets_flags, .. }
-        | MOp::SubImm { dst, rn, imm12, sets_flags, .. } => {
-            let dst_role = if sets_flags { OperandRole::GprOrZr } else { OperandRole::GprOrSp };
-            verify_reg(func, inst, dst, dst_role)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrSp)?;
-            if imm12 > 0xfff {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::AddReg { dst, rn, rm, shift, wide, .. }
-        | MOp::SubReg { dst, rn, rm, shift, wide, .. }
-        | MOp::LogicalReg { dst, rn, rm, shift, wide, .. } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-            verify_shift(inst, shift, wide)?;
-        }
-        MOp::AddExt { dst, rn, rm, sets_flags, .. }
-        | MOp::SubExt { dst, rn, rm, sets_flags, .. } => {
-            let dst_role = if sets_flags { OperandRole::GprOrZr } else { OperandRole::GprOrSp };
-            verify_reg(func, inst, dst, dst_role)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrSp)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-        }
-        MOp::LogicalImm { dst, rn, imm, kind, wide } => {
-            let dst_role = match kind {
-                LogicalKind::Ands => OperandRole::GprOrZr,
-                LogicalKind::And | LogicalKind::Orr | LogicalKind::Eor => OperandRole::GprOrSp,
-            };
-            verify_reg(func, inst, dst, dst_role)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            let width = if wide { 64 } else { 32 };
-            if enc::logical_imm(imm, width).is_none() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::Mvn { dst, rm, shift, wide } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-            verify_shift(inst, shift, wide)?;
-        }
-        MOp::ShiftVar { dst, rn, rm, .. }
-        | MOp::Mul { dst, rn, rm, .. }
-        | MOp::Umulh { dst, rn, rm }
-        | MOp::Smulh { dst, rn, rm }
-        | MOp::CarryAddSub { dst, rn, rm, .. }
-        | MOp::Udiv { dst, rn, rm, .. }
-        | MOp::Sdiv { dst, rn, rm, .. }
-        | MOp::Umin { dst, rn, rm, .. }
-        | MOp::Umax { dst, rn, rm, .. }
-        | MOp::Smin { dst, rn, rm, .. }
-        | MOp::Smax { dst, rn, rm, .. }
-        | MOp::Csel { dst, rn, rm, .. }
-        | MOp::Csinc { dst, rn, rm, .. }
-        | MOp::Csinv { dst, rn, rm, .. }
-        | MOp::Csneg { dst, rn, rm, .. } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-        }
-        MOp::Madd { dst, rn, rm, ra, .. } | MOp::Msub { dst, rn, rm, ra, .. } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, ra, OperandRole::GprOrZr)?;
-        }
-        MOp::Ubfm { dst, rn, immr, imms, wide } | MOp::Sbfm { dst, rn, immr, imms, wide } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            let max = if wide { 63 } else { 31 };
-            if immr > max || imms > max {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::Bfxil { dst, rn, lsb, width, wide } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            let max_bits = if wide { 64u16 } else { 32u16 };
-            if width == 0 || u16::from(lsb) + u16::from(width) > max_bits {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::Extr { dst, rn, rm, lsb, wide } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-            let max = if wide { 63 } else { 31 };
-            if lsb > max {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::CmpImm { rn, imm12, .. } => {
-            verify_reg(func, inst, rn, OperandRole::GprOrSp)?;
-            if imm12 > 0xfff {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::CmpReg { rn, rm, shift, wide } => {
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-            verify_shift(inst, shift, wide)?;
-        }
-        MOp::TstImm { rn, imm, wide } => {
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            let width = if wide { 64 } else { 32 };
-            if enc::logical_imm(imm, width).is_none() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::CcmpImm { rn, imm5, nzcv, .. } => {
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            if imm5 > 31 || nzcv > 15 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::CcmpReg { rn, rm, nzcv, .. } => {
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-            if nzcv > 15 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::Ldr { dst, addr, size, signed } => {
-            if signed && (size == MemSize::X64 || size.is_fp_or_vec()) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, mem_value_role(size))?;
-            let gpr_dst = if size.is_fp_or_vec() { None } else { Some(dst) };
-            verify_addr_mode(func, inst, addr, size, gpr_dst)?;
-        }
-        MOp::Str { src, addr, size } => {
-            verify_reg(func, inst, src, mem_value_role(size))?;
-            verify_addr_mode(func, inst, addr, size, None)?;
-        }
-        MOp::Ldp { dst0, dst1, base, off, size, post_idx, pre_idx } => {
-            verify_pair_mem(func, inst, dst0, dst1, base, off, size, post_idx, pre_idx, true)?;
-        }
-        MOp::Stp { src0, src1, base, off, size, post_idx, pre_idx } => {
-            verify_pair_mem(func, inst, src0, src1, base, off, size, post_idx, pre_idx, false)?;
-        }
-        MOp::FpAlu { op: fp_op, dst, rn, rm, ra, double } => {
-            verify_fp_alu(func, inst, fp_op, dst, rn, rm, ra, double)?;
-        }
-        MOp::FpCmp { rn, rm, double } => {
-            let role = if double { OperandRole::Fp64 } else { OperandRole::Fp32 };
-            verify_reg(func, inst, rn, role)?;
-            verify_reg(func, inst, rm, role)?;
-        }
-        MOp::Fcsel { dst, rn, rm, double, .. } => {
-            let role = if double { OperandRole::Fp64 } else { OperandRole::Fp32 };
-            verify_reg(func, inst, dst, role)?;
-            verify_reg(func, inst, rn, role)?;
-            verify_reg(func, inst, rm, role)?;
-        }
-        MOp::VecAlu { op: vec_op, dst, rn, rm, elem_size } => {
-            verify_vec_alu(func, inst, vec_op, dst, rn, rm, elem_size)?;
-        }
-        MOp::Tbz { rt, bit, .. } | MOp::Tbnz { rt, bit, .. } => {
-            verify_reg(func, inst, rt, OperandRole::GprOrZr)?;
-            if bit > 63 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::ParallelCopy { start, len } => {
-            if !func.is_ssa {
-                return Err(MVerifyError::UnloweredParallelCopy { inst });
-            }
-            let s = to_idx(start);
-            let e = s.saturating_add(usize::from(len));
-            let Some(pairs) = func.copy_pairs.get(s..e) else {
-                return Err(MVerifyError::InvalidParallelCopyRange { inst });
-            };
-            for &(dst, src) in pairs {
-                verify_copy_reg(func, inst, dst)?;
-                verify_copy_reg(func, inst, src)?;
-            }
-        }
-        MOp::RawWord { defs_gpr, uses_gpr, .. } => {
-            if func.os == Os::MacOs && (((defs_gpr | uses_gpr) & (1u32 << 18)) != 0) {
-                return Err(MVerifyError::ReservedPlatformReg { inst, preg: PReg::X18 });
-            }
-        }
-        MOp::Prfm { base, imm12 } => {
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-            if imm12 >= 4096 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::Crc32 { dst, rn, rm, size, .. } => {
-            if size > 3 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rm, OperandRole::GprOrZr)?;
-        }
-        MOp::Sha256H { dst, rn, rm }
-        | MOp::Sha256H2 { dst, rn, rm }
-        | MOp::Sha256Su1 { dst, rn, rm } => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-            verify_reg(func, inst, rm, OperandRole::Vec128)?;
-        }
-        MOp::Sha256Su0 { dst, rn } => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        MOp::Ldar { dst, base, size } | MOp::Ldxr { dst, base, size, .. } => {
-            if size.is_fp_or_vec() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-        }
-        MOp::Stlr { src, base, size } => {
-            if size.is_fp_or_vec() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, src, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-        }
-        MOp::LseRmw { dst, val, base, size, .. } => {
-            if size.is_fp_or_vec() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, val, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-        }
-        MOp::LseCas { dst_expected, new_val, base, size, .. } => {
-            if size.is_fp_or_vec() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst_expected, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, new_val, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-        }
-        MOp::Stxr { status, src, base, size, .. } => {
-            if size.is_fp_or_vec() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, status, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, src, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-            if !func.is_ssa && (status == src || status == base) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-        }
-        MOp::Bl | MOp::BExt | MOp::B { .. } | MOp::BCond { .. } | MOp::Ret | MOp::Brk { .. } | MOp::Udf | MOp::Nop => {}
-    }
-    Ok(())
-}
-
-fn verify_copy_reg(func: &MFunc<'_>, inst: MInst, reg: MReg) -> Result<(), MVerifyError> {
-    match reg {
-        MReg::V(vreg) => {
-            if !func.is_ssa {
-                return Err(MVerifyError::UnloweredVReg { inst, vreg });
-            }
-            let Some(&cls) = func.vreg_class.get(to_idx(vreg.0)) else {
-                return Err(MVerifyError::VRegOutOfBounds { inst, vreg });
-            };
-            if cls.is_flags() {
-                return Err(MVerifyError::VRegClassMismatch {
-                    inst,
-                    vreg,
-                    actual: cls,
-                    expected: OperandRole::GprOrZr,
-                });
-            }
-            Ok(())
-        }
-        MReg::P(preg) => {
-            if !preg.is_arch_valid() {
-                return Err(MVerifyError::InvalidPReg { inst, preg });
-            }
-            if preg.is_os_reserved(func.os) {
-                return Err(MVerifyError::ReservedPlatformReg { inst, preg });
-            }
-            if matches!(preg, PReg::Nzcv) {
-                return Err(MVerifyError::IllegalPRegForOperand {
-                    inst,
-                    preg,
-                    expected: OperandRole::GprOrZr,
-                });
-            }
-            Ok(())
-        }
-    }
-}
-
-fn verify_fp_alu(
-    func: &MFunc<'_>,
-    inst: MInst,
-    fp_op: FpAluOp,
-    dst: MReg,
-    rn: MReg,
-    rm: Option<MReg>,
-    ra: Option<MReg>,
-    double: bool,
-) -> Result<(), MVerifyError> {
-    let fp_role = if double { OperandRole::Fp64 } else { OperandRole::Fp32 };
-    match fp_op {
-        FpAluOp::Add
-        | FpAluOp::Sub
-        | FpAluOp::Mul
-        | FpAluOp::Div
-        | FpAluOp::FminNm
-        | FpAluOp::FmaxNm
-        | FpAluOp::Fmin
-        | FpAluOp::Fmax => {
-            verify_reg(func, inst, dst, fp_role)?;
-            verify_reg(func, inst, rn, fp_role)?;
-            let Some(m) = rm else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, fp_role)?;
-        }
-        FpAluOp::Madd | FpAluOp::Msub => {
-            verify_reg(func, inst, dst, fp_role)?;
-            verify_reg(func, inst, rn, fp_role)?;
-            let (Some(m), Some(a)) = (rm, ra) else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, fp_role)?;
-            verify_reg(func, inst, a, fp_role)?;
-        }
-        FpAluOp::Mov
-        | FpAluOp::Neg
-        | FpAluOp::Abs
-        | FpAluOp::Sqrt
-        | FpAluOp::RintN
-        | FpAluOp::RintP
-        | FpAluOp::RintM
-        | FpAluOp::RintZ
-        | FpAluOp::RintA => {
-            verify_reg(func, inst, dst, fp_role)?;
-            verify_reg(func, inst, rn, fp_role)?;
-        }
-        FpAluOp::CvtS2D => {
-            verify_reg(func, inst, dst, OperandRole::Fp64)?;
-            verify_reg(func, inst, rn, OperandRole::Fp32)?;
-        }
-        FpAluOp::CvtD2S => {
-            verify_reg(func, inst, dst, OperandRole::Fp32)?;
-            verify_reg(func, inst, rn, OperandRole::Fp64)?;
-        }
-        FpAluOp::MovFromGpr | FpAluOp::Scvtf { .. } | FpAluOp::Ucvtf { .. } => {
-            verify_reg(func, inst, dst, fp_role)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-        }
-        FpAluOp::MovToGpr | FpAluOp::Fcvtzs { .. } | FpAluOp::Fcvtzu { .. } => {
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, fp_role)?;
-        }
-    }
-    Ok(())
-}
-
-fn verify_vec_alu(
-    func: &MFunc<'_>,
-    inst: MInst,
-    vec_op: VecAluOp,
-    dst: MReg,
-    rn: MReg,
-    rm: Option<MReg>,
-    elem_size: u8,
-) -> Result<(), MVerifyError> {
-    match vec_op {
-        VecAluOp::Zero => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-        }
-        VecAluOp::Mov => {
-            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
-            verify_reg(func, inst, rn, OperandRole::FpOrVec)?;
-        }
-        VecAluOp::Not => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::And | VecAluOp::Orr | VecAluOp::Eor | VecAluOp::Bsl | VecAluOp::Bit | VecAluOp::Bif => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-            let Some(m) = rm else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, OperandRole::Vec128)?;
-        }
-        VecAluOp::Tbl1 => {
-            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
-            verify_reg(func, inst, rn, OperandRole::FpOrVec)?;
-            let Some(m) = rm else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, OperandRole::Vec128)?;
-        }
-        VecAluOp::Add
-        | VecAluOp::Sub
-        | VecAluOp::Addp
-        | VecAluOp::Sqadd
-        | VecAluOp::Uqadd
-        | VecAluOp::Sqsub
-        | VecAluOp::Uqsub
-        | VecAluOp::Cmeq
-        | VecAluOp::Cmgt
-        | VecAluOp::Cmge
-        | VecAluOp::Cmhi
-        | VecAluOp::Cmhs
-        | VecAluOp::Ushl
-        | VecAluOp::Sshl => {
-            if elem_size > 3 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-            let Some(m) = rm else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, OperandRole::Vec128)?;
-        }
-        VecAluOp::Mul
-        | VecAluOp::Mla
-        | VecAluOp::Mls
-        | VecAluOp::Smin
-        | VecAluOp::Smax
-        | VecAluOp::Umin
-        | VecAluOp::Umax => {
-            if elem_size > 2 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-            let Some(m) = rm else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, OperandRole::Vec128)?;
-        }
-        VecAluOp::Fadd
-        | VecAluOp::Fsub
-        | VecAluOp::Fmul
-        | VecAluOp::Fdiv
-        | VecAluOp::Fmin
-        | VecAluOp::Fmax
-        | VecAluOp::FminNm
-        | VecAluOp::FmaxNm
-        | VecAluOp::Fmla
-        | VecAluOp::Fmls
-        | VecAluOp::FaddpV => {
-            if elem_size != 2 && elem_size != 3 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-            let Some(m) = rm else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, OperandRole::Vec128)?;
-        }
-        VecAluOp::Fneg | VecAluOp::Fabs | VecAluOp::Fsqrt => {
-            if (elem_size != 2 && elem_size != 3) || rm.is_some() {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::DupGen => {
-            if elem_size > 3 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-        }
-        VecAluOp::DupElem0 => {
-            if elem_size != 2 && elem_size != 3 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::FpOrVec)?;
-        }
-        VecAluOp::Addv => {
-            if elem_size > 2 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::AddpD | VecAluOp::UminvB => {
-            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::FaddpScalar => {
-            if elem_size != 2 && elem_size != 3 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::UmovLane { lane } => {
-            if elem_size > 3 || u32::from(lane) >= (16u32 >> u32::from(elem_size)) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::GprOrZr)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::Ext { imm4 } => {
-            if imm4 > 15 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-            let Some(m) = rm else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, OperandRole::Vec128)?;
-        }
-        VecAluOp::Neg => {
-            if elem_size > 3 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::ShlImm { shift } => {
-            if elem_size > 3 || u32::from(shift) >= (8u32 << u32::from(elem_size)) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::UshrImm { shift } => {
-            if elem_size > 3 || shift == 0 || u32::from(shift) > (8u32 << u32::from(elem_size)) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::SshrImm { shift } => {
-            if elem_size > 3 || shift == 0 || u32::from(shift) > (8u32 << u32::from(elem_size)) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::Rev32 => {
-            if elem_size > 1 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::Rev16 => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::Rev64 => {
-            if elem_size > 2 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::InsGpr { lane } => {
-            if elem_size > 3 || u32::from(lane) >= (16u32 >> u32::from(elem_size)) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::GprOrZr)?;
-        }
-        VecAluOp::InsElem0 { lane } => {
-            if (elem_size != 2 && elem_size != 3) || u32::from(lane) >= (16u32 >> u32::from(elem_size)) {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::FpOrVec)?;
-        }
-        VecAluOp::Sdot | VecAluOp::Udot | VecAluOp::Umull2d | VecAluOp::Umull2_2d | VecAluOp::Uzp2_4s => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-            let Some(m) = rm else {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            };
-            verify_reg(func, inst, m, OperandRole::Vec128)?;
-        }
-        VecAluOp::Fcvtl4h
-        | VecAluOp::Fcvtl2_8h
-        | VecAluOp::Fcvtn4s
-        | VecAluOp::Bfcvtn4s
-        | VecAluOp::Shll4h16
-        | VecAluOp::Shll2_8h16
-        | VecAluOp::Cnt16b
-        | VecAluOp::Xtn2s => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::Uaddlp => {
-            if elem_size > 2 {
-                return Err(MVerifyError::InvalidEncodingOperand { inst });
-            }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-            verify_reg(func, inst, rn, OperandRole::Vec128)?;
-        }
-        VecAluOp::MoviImm { .. } => {
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
-        }
-    }
-    Ok(())
-}
 
 // -----------------------------------------------------------------------------
 // 1-Pass Binary Encoder (`mencode`) with Branch14 / Branch19 Range Relaxation
@@ -2816,13 +72,34 @@ pub struct TableAdrAt {
 
 /// Binary output of [`mencode`].
 pub struct EncodedMFunc<'a> {
-    pub words: Vec<u32, Alloc<'a>>,
-    pub block_word_off: Vec<u32, Alloc<'a>>,
-    pub reloc_byte_offs: Vec<RelocAt, Alloc<'a>>,
-    pub trap_byte_offs: Vec<TrapAt, Alloc<'a>>,
-    pub unwind_byte_offs: Vec<UnwindAt, Alloc<'a>>,
-    pub table_adr_word_idxs: Vec<TableAdrAt, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    pub words: cap::Vec<u32>,
+    pub block_word_off: cap::Vec<u32>,
+    pub reloc_byte_offs: cap::Vec<RelocAt>,
+    pub trap_byte_offs: cap::Vec<TrapAt>,
+    pub unwind_byte_offs: cap::Vec<UnwindAt>,
+    pub table_adr_word_idxs: cap::Vec<TableAdrAt>,
     pub relaxed_branches: u32,
+}
+
+#[cfg(feature = "sfi")]
+impl<'a> EncodedMFunc<'a> {
+    pub(super) fn allocator(&self) -> Alloc<'a> {
+        self.alloc
+    }
+}
+
+impl Drop for EncodedMFunc<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.words.clear_and_free();
+            self.block_word_off.clear_and_free();
+            self.reloc_byte_offs.clear_and_free();
+            self.trap_byte_offs.clear_and_free();
+            self.unwind_byte_offs.clear_and_free();
+            self.table_adr_word_idxs.clear_and_free();
+        }
+    }
 }
 
 /// Typed encoding error returned by [`mencode`].
@@ -2879,8 +156,7 @@ pub(super) fn block_ends_with_uncond_term(func: &MFunc<'_>, blk: MBlock) -> bool
     false
 }
 
-/// True iff `func.block_order[ord_pos]` should be padded with alignment `NOP`s to a 16-byte
-/// boundary:
+/// Replace each backedge bit with its final alignment decision in layout order.
 /// - Never pad the entry block (`ord_pos == 0`).
 /// - Always align a true loop header (`func.block_align16[blk]` AND `is_backedge_target[blk]`),
 ///   even across a pre-header fallthrough, so hot loop headers land cleanly on Apple Silicon /
@@ -2890,32 +166,19 @@ pub(super) fn block_ends_with_uncond_term(func: &MFunc<'_>, blk: MBlock) -> bool
 ///   non-loop block such as a diamond merge jumped to from a cold tail), pad ONLY if the
 ///   immediately preceding non-empty block ends with an unconditional terminator (zero executed
 ///   fallthrough `NOP`s ever).
-#[inline]
-fn should_align16_block(func: &MFunc<'_>, is_backedge_target: &[bool], ord_pos: usize) -> bool {
-    if ord_pos == 0 {
-        return false;
-    }
-    let Some(&blk) = func.block_order.get(ord_pos) else {
-        return false;
-    };
-    let b = to_idx(blk.0);
-    let is_hdr = func.block_align16.get(b).copied().unwrap_or(false);
-    let is_back = is_backedge_target.get(b).copied().unwrap_or(false);
-    if is_hdr && is_back {
-        return true;
-    }
-    if !is_hdr && !is_back {
-        return false;
-    }
-    for &prev_blk in func.block_order.get(..ord_pos).unwrap_or(&[]).iter().rev() {
-        let Some(&(start_u, end_u)) = func.block_insts.get(to_idx(prev_blk.0)) else {
-            continue;
-        };
-        if start_u < end_u {
-            return block_ends_with_uncond_term(func, prev_blk);
+fn plan_block_alignment(func: &MFunc<'_>, align: &mut [bool]) {
+    let mut prev_terminates = false;
+    for (ord_pos, &blk) in func.block_order.iter().enumerate() {
+        let b = to_idx(blk.0);
+        let is_hdr = func.block_align16.get(b).copied().unwrap_or(false);
+        if let Some(slot) = align.get_mut(b) {
+            let is_back = *slot;
+            *slot = ord_pos != 0 && ((is_hdr && is_back) || (prev_terminates && (is_hdr || is_back)));
+        }
+        if !func.block_inst_range(blk).is_empty() {
+            prev_terminates = block_ends_with_uncond_term(func, blk);
         }
     }
-    false
 }
 
 /// Encodes a post-RA [`MFunc`] into AArch64 instruction words via [`crate::enc`], automatically
@@ -2961,10 +224,17 @@ pub(super) fn mencode_preverified_with_metering<'a>(
         move |v| v.drop_with(alloc),
     );
     let (relaxed, inst_word_off) = inst_enc.columns_mut();
-    let mut block_word_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        block_word_off.push(0);
-    }
+    let mut encoded = EncodedMFunc {
+        alloc,
+        words: cap::Vec::new(),
+        block_word_off: with alloc = alloc { cap::Vec::from_elem(0, n_blocks) },
+        reloc_byte_offs: cap::Vec::new(),
+        trap_byte_offs: cap::Vec::new(),
+        unwind_byte_offs: cap::Vec::new(),
+        table_adr_word_idxs: cap::Vec::new(),
+        relaxed_branches: 0,
+    };
+    let block_word_off = encoded.block_word_off.as_mut_slice();
     let mut blk_enc = LinearGuard::new(
         with alloc = alloc { cap::Soa::<(u32, bool)>::from_elem((u32::MAX, false), n_blocks) },
         move |v| v.drop_with(alloc),
@@ -2982,36 +252,31 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             continue;
         };
         for &op in func.ops.get(to_idx(start)..to_idx(end)).unwrap_or(&[]) {
-            let target = match op {
-                MOp::B { target }
-                | MOp::BCond { target, .. }
-                | MOp::Cbz { target, .. }
-                | MOp::Cbnz { target, .. }
-                | MOp::Tbz { target, .. }
-                | MOp::Tbnz { target, .. } => Some(target),
-                _ => None,
-            };
-            if let Some(t) = target {
+            if let Some(t) = op.branch_target() {
                 let tb = to_idx(t.0);
                 if block_ord_pos
                     .get(tb)
                     .is_some_and(|&pos| usize::try_from(pos).unwrap_or(usize::MAX) <= ord_pos)
-                    && let Some(flag) = is_backedge_target.get_mut(tb)
                 {
-                    *flag = true;
+                    if let Some(flag) = is_backedge_target.get_mut(tb) {
+                        *flag = true;
+                    }
                 }
             }
         }
     }
+
+    let align_blocks = is_backedge_target;
+    plan_block_alignment(func, align_blocks);
 
     // Bounded monotone fixed-point layout + `Imm14`/`Imm19` range relaxation.
     let mut total_words: u32 = 0;
     let mut converged = false;
     for _ in 0..MAX_RELAX_ROUNDS {
         let mut cursor: u32 = 0;
-        for (ord_pos, &blk) in func.block_order.iter().enumerate() {
+        for &blk in func.block_order.iter() {
             let b = to_idx(blk.0);
-            if should_align16_block(func, is_backedge_target, ord_pos) {
+            if align_blocks.get(b).copied().unwrap_or(false) {
                 let pad = (4 - (cursor & 3)) & 3;
                 cursor = cursor.checked_add(pad).ok_or(MEncodeError::CodeTooLarge)?;
             }
@@ -3140,9 +405,11 @@ pub(super) fn mencode_preverified_with_metering<'a>(
                 } else {
                     false
                 };
-                if needs_relax && let Some(slot) = relaxed.get_mut(i) {
-                    *slot = true;
-                    changed = true;
+                if needs_relax {
+                    if let Some(slot) = relaxed.get_mut(i) {
+                        *slot = true;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -3164,7 +431,7 @@ pub(super) fn mencode_preverified_with_metering<'a>(
     let mut n_unwinds = 0usize;
     let mut n_tables = 0usize;
     let mut n_stubs = 0usize;
-    for note in func.notes.iter() {
+    for note in func.notes().iter() {
         match note.kind {
             MNoteKind::Reloc { .. } => n_relocs += 1,
             MNoteKind::Trap { .. } => n_traps += 1,
@@ -3180,22 +447,26 @@ pub(super) fn mencode_preverified_with_metering<'a>(
         }
     }
 
-    let mut words: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(to_idx(total_words), alloc);
-    let mut reloc_byte_offs: Vec<RelocAt, Alloc<'a>> = Vec::with_capacity_in(n_relocs, alloc);
-    let mut trap_byte_offs: Vec<TrapAt, Alloc<'a>> = Vec::with_capacity_in(n_traps, alloc);
-    let mut unwind_byte_offs: Vec<UnwindAt, Alloc<'a>> = Vec::with_capacity_in(n_unwinds, alloc);
-    let mut table_adr_word_idxs: Vec<TableAdrAt, Alloc<'a>> = Vec::with_capacity_in(n_tables, alloc);
-    let mut local_stub_sites: Vec<(LocalStubKind, u32), Alloc<'a>> = Vec::with_capacity_in(n_stubs, alloc);
-    let mut relaxed_branches: u32 = 0;
+    let words = &mut encoded.words;
+    with alloc = alloc {
+        words.reserve_exact(to_idx(total_words));
+        encoded.reloc_byte_offs.reserve_exact(n_relocs);
+        encoded.trap_byte_offs.reserve_exact(n_traps);
+        encoded.unwind_byte_offs.reserve_exact(n_unwinds);
+        encoded.table_adr_word_idxs.reserve_exact(n_tables);
+    }
+    let mut local_stub_sites = with alloc = alloc {
+        crate::scratch_vec(cap::Vec::with_capacity(n_stubs))
+    };
 
     // Final 1-pass emission: every block offset & displacement is exact!
-    for (ord_pos, &blk) in func.block_order.iter().enumerate() {
+    for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
-        if should_align16_block(func, is_backedge_target, ord_pos) {
+        if align_blocks.get(b).copied().unwrap_or(false) {
             let cur = u32_of(words.len()).ok_or(MEncodeError::CodeTooLarge)?;
             let pad = (4 - (cur & 3)) & 3;
             for _ in 0..pad {
-                words.push(enc::nop());
+                with alloc = alloc { words.push(enc::nop()); }
             }
         }
 
@@ -3214,46 +485,43 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             // each instruction's byte offset is exact!).
             let is_adr_table = matches!(op, MOp::AdrTable { .. });
             if let MOp::AdrTable { table_id, .. } = *op {
-                table_adr_word_idxs.push(TableAdrAt { table_id, word_idx });
+                with alloc = alloc { encoded.table_adr_word_idxs.push(TableAdrAt { table_id, word_idx }); }
             }
             let mut cur_note = func.note_idx.get(i).copied().unwrap_or(NO_NOTE);
             while cur_note != NO_NOTE {
-                let Some(&note) = func.notes.get(to_idx(cur_note)) else {
+                let Some(&note) = func.notes().get(to_idx(cur_note)) else {
                     break;
                 };
-                match note.kind {
-                    MNoteKind::Reloc { kind, target, addend } => {
-                        reloc_byte_offs.push(RelocAt {
-                            byte_off,
-                            kind,
-                            target,
-                            addend,
-                        });
-                    }
-                    MNoteKind::Trap { trap_idx } => {
-                        trap_byte_offs.push(TrapAt { byte_off, trap_idx });
-                    }
-                    MNoteKind::Unwind { unwind_idx } => {
-                        unwind_byte_offs.push(UnwindAt { byte_off, unwind_idx });
-                    }
-                    MNoteKind::JumpTableAnchor { table_id } => {
-                        if !is_adr_table {
-                            table_adr_word_idxs.push(TableAdrAt { table_id, word_idx });
+                with alloc = alloc {
+                    match note.kind {
+                        MNoteKind::Reloc { kind, target, addend } => {
+                            encoded.reloc_byte_offs.push(RelocAt { byte_off, kind, target, addend });
                         }
+                        MNoteKind::Trap { trap_idx } => {
+                            encoded.trap_byte_offs.push(TrapAt { byte_off, trap_idx });
+                        }
+                        MNoteKind::Unwind { unwind_idx } => {
+                            encoded.unwind_byte_offs.push(UnwindAt { byte_off, unwind_idx });
+                        }
+                        MNoteKind::JumpTableAnchor { table_id } => {
+                            if !is_adr_table {
+                                encoded.table_adr_word_idxs.push(TableAdrAt { table_id, word_idx });
+                            }
+                        }
+                        MNoteKind::LocalStub { kind } => {
+                            local_stub_sites.0.push((kind, word_idx));
+                        }
+                        MNoteKind::Volatile | MNoteKind::CallClobbers { .. } => {}
                     }
-                    MNoteKind::LocalStub { kind } => {
-                        local_stub_sites.push((kind, word_idx));
-                    }
-                    MNoteKind::Volatile | MNoteKind::CallClobbers { .. } => {}
                 }
                 cur_note = note.next;
             }
 
             let is_relaxed = relaxed.get(i).copied().unwrap_or(false);
             if is_relaxed {
-                relaxed_branches = relaxed_branches.saturating_add(1);
+                encoded.relaxed_branches = encoded.relaxed_branches.saturating_add(1);
             }
-            encode_inst(op, inst, word_idx, is_relaxed, &block_word_off, &mut words)?;
+            with alloc = alloc { encode_inst(op, inst, word_idx, is_relaxed, block_word_off, words)?; }
         }
     }
 
@@ -3269,54 +537,50 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             LocalStubKind::Sme2EpilogueF32,
             LocalStubKind::Sme2EpilogueF32Relu,
         ] {
-            if !local_stub_sites.iter().any(|&(k, _)| k == kind) {
+            if !local_stub_sites.as_slice().iter().any(|&(k, _)| k == kind) {
                 continue;
             }
             while words.len() % 4 != 0 {
-                words.push(enc::nop());
+                with alloc = alloc { words.push(enc::nop()); }
             }
             let stub_w = u32_of(words.len()).ok_or(MEncodeError::CodeTooLarge)?;
-            let stub_words = match kind {
-                LocalStubKind::Sme2GemmF32 => super::sme2::emit_sme2_gemm_f32_words(alloc),
-                LocalStubKind::Sme2GemmF64 => super::sme2::emit_sme2_gemm_f64_words(alloc),
-                LocalStubKind::Sme2GemmI8I32 => super::sme2::emit_sme2_gemm_i8_i32_words(alloc),
-                LocalStubKind::Sme2GemmU8U32 => super::sme2::emit_sme2_gemm_u8_u32_words(alloc),
-                LocalStubKind::Sme2GemmBf16F32 => super::sme2::emit_sme2_gemm_bf16_f32_words(alloc),
-                LocalStubKind::Sme2GemmF16F32 => super::sme2::emit_sme2_gemm_f16_f32_words(alloc),
-                LocalStubKind::Sme2EpilogueF32 => {
-                    super::sme2::emit_sme2_epilogue_f32_kernel_words(false, alloc)
+            with alloc = alloc {
+                let stub_words = match kind {
+                    LocalStubKind::Sme2GemmF32 => super::sme2::emit_sme2_gemm_f32_words(),
+                    LocalStubKind::Sme2GemmF64 => super::sme2::emit_sme2_gemm_f64_words(),
+                    LocalStubKind::Sme2GemmI8I32 => super::sme2::emit_sme2_gemm_i8_i32_words(),
+                    LocalStubKind::Sme2GemmU8U32 => super::sme2::emit_sme2_gemm_u8_u32_words(),
+                    LocalStubKind::Sme2GemmBf16F32 => super::sme2::emit_sme2_gemm_bf16_f32_words(),
+                    LocalStubKind::Sme2GemmF16F32 => super::sme2::emit_sme2_gemm_f16_f32_words(),
+                    LocalStubKind::Sme2EpilogueF32 => {
+                        super::sme2::emit_sme2_epilogue_f32_kernel_words(false)
+                    }
+                    LocalStubKind::Sme2EpilogueF32Relu => {
+                        super::sme2::emit_sme2_epilogue_f32_kernel_words(true)
+                    }
+                };
+                let stub_words = LinearGuard::new(stub_words, |v| v.drop_with(alloc));
+                if stub_words.is_empty() {
+                    return Err(MEncodeError::CodeTooLarge);
                 }
-                LocalStubKind::Sme2EpilogueF32Relu => {
-                    super::sme2::emit_sme2_epilogue_f32_kernel_words(true, alloc)
-                }
-            };
-            words.extend_from_slice(&stub_words);
-            for &(site_kind, bl_w) in local_stub_sites.iter() {
+                words.extend_from_slice(stub_words.as_slice());
+            }
+            for &(site_kind, bl_w) in local_stub_sites.as_slice() {
                 if site_kind == kind {
                     let delta64 = i64::from(stub_w) - i64::from(bl_w);
-                    let delta = i32::try_from(delta64).map_err(|_| MEncodeError::CodeTooLarge)?;
-                    if let Some(slot) = words.get_mut(to_idx(bl_w)) {
-                        *slot = enc::bl(delta);
+                    if !(IMM26_MIN_WORDS..=IMM26_MAX_WORDS).contains(&delta64) {
+                        return Err(MEncodeError::CodeTooLarge);
                     }
+                    let delta = stub_w.wrapping_sub(bl_w).cast_signed();
+                    *words.get_mut(to_idx(bl_w)).ok_or(MEncodeError::CodeTooLarge)? = enc::bl(delta);
                 }
             }
         }
     }
 
-    let encoded = EncodedMFunc {
-        words,
-        block_word_off,
-        reloc_byte_offs,
-        trap_byte_offs,
-        unwind_byte_offs,
-        table_adr_word_idxs,
-        relaxed_branches,
-    };
     #[cfg(feature = "sfi")]
     if let Some(metering) = metering {
-        let mut encoded = encoded;
-        super::sfi_meter::insert(&mut encoded, &func.ops, inst_word_off, metering, alloc)?;
-        return Ok(encoded);
+        super::sfi_meter::insert(&mut encoded, &func.ops, inst_word_off, metering)?;
     }
     Ok(encoded)
 }
@@ -3342,62 +606,12 @@ fn req_vec(inst: MInst, reg: MReg) -> Result<u32, MEncodeError> {
     }
 }
 
-/// Each bit in the move-wide mask selects one halfword to materialize, low first.
-enum MovImmPlan {
-    Logical(u32),
-    MoveWide { invert: bool, mask: u32 },
-}
-
-impl MovImmPlan {
-    #[inline]
-    fn word_count(self) -> u32 {
-        match self {
-            Self::Logical(_) => 1,
-            Self::MoveWide { mask, .. } => mask.count_ones(),
-        }
-    }
-}
-
-/// Prefer MOVZ over MOVN on ties. ORR is only worthwhile for a multiword
-/// sequence, and its destination encoding 31 denotes SP instead of ZR.
-#[inline]
-fn mov_imm_plan(imm: u64, wide: bool, allow_orr: bool) -> MovImmPlan {
-    let mut movz = 0u32;
-    let mut movn = 0u32;
-    let halfwords = if wide { 4 } else { 2 };
-    for hw in 0..halfwords {
-        let half = chunk16(imm, hw);
-        if half != 0 {
-            movz |= 1 << hw;
-        }
-        if half != 0xffff {
-            movn |= 1 << hw;
-        }
-    }
-    let invert = movn.count_ones() < movz.count_ones();
-    let mask = if invert { movn } else { movz };
-    if allow_orr && mask.count_ones() > 1 {
-        let (value, bits) = if wide { (imm, 64) } else { (imm & 0xffff_ffff, 32) };
-        if let Some(nrs) = enc::logical_imm(value, bits) {
-            return MovImmPlan::Logical(trunc_u32(nrs));
-        }
-    }
-    // Even an all-zero or all-one value needs a seed instruction.
-    MovImmPlan::MoveWide { invert, mask: if mask == 0 { 1 } else { mask } }
-}
-
-/// Cost for a general-purpose destination where ORR is legal.
-#[inline]
-pub(super) fn mov_imm_inst_cost(imm: u64, wide: bool) -> u32 {
-    mov_imm_plan(imm, wide, true).word_count()
-}
-
 fn encode_mov_imm_words(rd: u32, imm: u64, wide: bool) -> ([u32; 4], u32) {
     let mut out = [0u32; 4];
     match mov_imm_plan(imm, wide, rd != enc::ZR) {
         MovImmPlan::Logical(nrs) => {
-            out[0] = enc::sf(wide, enc::orr_imm_nrs(rd, enc::ZR, nrs));
-            (out, 1)
+            let word = enc::sf(wide, enc::orr_imm_nrs(rd, enc::ZR, nrs));
+            ([word, 0, 0, 0], 1)
         }
         MovImmPlan::MoveWide { invert, mut mask } => {
             let count = mask.count_ones();
@@ -3423,7 +637,7 @@ fn encode_mov_imm_words(rd: u32, imm: u64, wide: bool) -> ([u32; 4], u32) {
 }
 
 fn inst_word_count(op: &MOp, is_relaxed: bool, inst: MInst) -> Result<u32, MEncodeError> {
-    match op.facts().size {
+    match op.encoding_size() {
         EncodingSize::One => Ok(1),
         EncodingSize::Relaxable => Ok(if is_relaxed { 2 } else { 1 }),
         EncodingSize::MovImm { dst, imm, wide } => {
@@ -3447,23 +661,15 @@ fn branch_delta_i32(
         .copied()
         .ok_or(MEncodeError::InvalidOperand { inst })?;
     let delta = i64::from(target_word) - i64::from(from_word);
-    if !(min_words..=max_words).contains(&delta) {
-        return Err(MEncodeError::BranchOutOfRange {
-            inst,
-            target,
-            word_delta: delta,
-        });
+    match i32::try_from(delta) {
+        Ok(words) if (min_words..=max_words).contains(&delta) => Ok(words),
+        Ok(_) | Err(_) => Err(MEncodeError::BranchOutOfRange { inst, target, word_delta: delta }),
     }
-    i32::try_from(delta).map_err(|_| MEncodeError::BranchOutOfRange {
-        inst,
-        target,
-        word_delta: delta,
-    })
 }
 
 fn shift_bits(shift: Option<MShift>) -> u32 {
     match shift {
-        Some(sh) => (sh.kind_bits() << 22) | (u8_to_u32(sh.amount()) << 10),
+        Some(sh) => (sh.kind_bits() << 22) | (u32::from(sh.amount()) << 10),
         None => 0,
     }
 }
@@ -3488,10 +694,10 @@ fn encode_mem_single(
     match addr {
         AddrMode::BaseOff { base, off } => {
             let rn = req_gpr_or_sp(inst, base)?;
-            let bytes = i32::try_from(size.byte_size()).unwrap_or(16);
+            let bytes = size.byte_size().cast_signed();
             if size == MemSize::Q128 {
                 if off >= 0 && (off % 16) == 0 && (off / 16) <= 4095 {
-                    let imm12 = u32::try_from(off / 16).map_err(|_| MEncodeError::InvalidOperand { inst })?;
+                    let imm12 = (off / 16).cast_unsigned();
                     return Ok(if is_load {
                         enc::ldr_q(rt, rn, imm12)
                     } else {
@@ -3510,7 +716,7 @@ fn encode_mem_single(
 
             let enc_sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
             let mut word = if off >= 0 && (off % bytes) == 0 && (off / bytes) <= 4095 {
-                let imm12 = u32::try_from(off / bytes).map_err(|_| MEncodeError::InvalidOperand { inst })?;
+                let imm12 = (off / bytes).cast_unsigned();
                 if is_load {
                     enc::ldr(enc_sz, rt, rn, imm12)
                 } else {
@@ -3659,6 +865,9 @@ fn encode_pair_mem(
     };
 
     match (size, is_load, post_idx, pre_idx) {
+        (MemSize::B8 | MemSize::H16, _, _, _) | (_, _, true, true) => {
+            Err(MEncodeError::InvalidOperand { inst })
+        }
         (MemSize::X64, true, false, false) => Ok(enc::ldp_off(rt0, rt1, rn, off32)),
         (MemSize::X64, true, true, false) => Ok(enc::ldp_post(rt0, rt1, rn, off32)),
         (MemSize::X64, true, false, true) => Ok(set_pair_mode(enc::ldp_off(rt0, rt1, rn, off32))),
@@ -3686,7 +895,6 @@ fn encode_pair_mem(
         (MemSize::Q128, false, true, false) => Ok(enc::stp_q_post(rt0, rt1, rn, off32 / 16)),
         (MemSize::Q128, false, false, true) => Ok(set_pair_mode(enc::stp_q_off(rt0, rt1, rn, off32 / 16))),
 
-        _ => Err(MEncodeError::InvalidOperand { inst }),
     }
 }
 
@@ -3807,7 +1015,7 @@ fn encode_vec_alu(
     rm: Option<MReg>,
     elem_size: u8,
 ) -> Result<u32, MEncodeError> {
-    let sz = u8_to_u32(elem_size);
+    let sz = u32::from(elem_size);
     let double = elem_size == 3;
     match vec_op {
         VecAluOp::Zero => Ok(enc::movi_zero_v(req_vec(inst, dst)?)),
@@ -3965,11 +1173,11 @@ fn encode_vec_alu(
         }
         VecAluOp::UminvB => Ok(enc::uminv_b(req_vec(inst, dst)?, req_vec(inst, rn)?)),
         VecAluOp::UmovLane { lane } => {
-            Ok(enc::umov_lane(sz, u8_to_u32(lane), req_gpr_or_zr(inst, dst)?, req_vec(inst, rn)?))
+            Ok(enc::umov_lane(sz, u32::from(lane), req_gpr_or_zr(inst, dst)?, req_vec(inst, rn)?))
         }
         VecAluOp::Ext { imm4 } => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
-            Ok(enc::ext_v(req_vec(inst, dst)?, req_vec(inst, rn)?, m, u8_to_u32(imm4)))
+            Ok(enc::ext_v(req_vec(inst, dst)?, req_vec(inst, rn)?, m, u32::from(imm4)))
         }
         VecAluOp::Tbl1 => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
@@ -3985,13 +1193,13 @@ fn encode_vec_alu(
             Ok(enc::sshl_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
         }
         VecAluOp::ShlImm { shift } => {
-            Ok(enc::shl_imm_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, u8_to_u32(shift)))
+            Ok(enc::shl_imm_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, u32::from(shift)))
         }
         VecAluOp::UshrImm { shift } => {
-            Ok(enc::ushr_imm_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, u8_to_u32(shift)))
+            Ok(enc::ushr_imm_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, u32::from(shift)))
         }
         VecAluOp::SshrImm { shift } => {
-            Ok(enc::sshr_imm_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, u8_to_u32(shift)))
+            Ok(enc::sshr_imm_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, u32::from(shift)))
         }
         VecAluOp::Rev32 => Ok(enc::rev32_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?)),
         VecAluOp::Rev16 => Ok(enc::rev16_v(req_vec(inst, dst)?, req_vec(inst, rn)?)),
@@ -3999,13 +1207,13 @@ fn encode_vec_alu(
         VecAluOp::InsGpr { lane } => {
             let rd = req_vec(inst, dst)?;
             let n = req_gpr_or_zr(inst, rn)?;
-            let imm5 = (u8_to_u32(lane) << (sz + 1)) | (1u32 << sz);
+            let imm5 = (u32::from(lane) << (sz + 1)) | (1u32 << sz);
             Ok(0x4e00_1c00 | ((imm5 & 0x1f) << 16) | (n << 5) | rd)
         }
         VecAluOp::InsElem0 { lane } => {
             let rd = req_vec(inst, dst)?;
             let n = req_vec(inst, rn)?;
-            let imm5 = (u8_to_u32(lane) << (sz + 1)) | (1u32 << sz);
+            let imm5 = (u32::from(lane) << (sz + 1)) | (1u32 << sz);
             Ok(0x6e00_0400 | ((imm5 & 0x1f) << 16) | (n << 5) | rd)
         }
         VecAluOp::Sdot => {
@@ -4028,19 +1236,13 @@ fn encode_vec_alu(
             let n = req_vec(inst, rn)?;
             Ok(0x4e20_5800 | (n << 5) | rd)
         }
-        VecAluOp::Uaddlp => {
-            let rd = req_vec(inst, dst)?;
-            let n = req_vec(inst, rn)?;
-            Ok(0x6e20_2800 | (sz << 22) | (n << 5) | rd)
+        VecAluOp::Addlp { signed, accumulate } => {
+            Ok(enc::addlp_v(sz, signed, accumulate, req_vec(inst, dst)?, req_vec(inst, rn)?))
         }
         VecAluOp::Xtn2s => Ok(enc::xtn_2s(req_vec(inst, dst)?, req_vec(inst, rn)?)),
-        VecAluOp::Umull2d => {
+        VecAluOp::Mull { signed, high, accumulate } => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
-            Ok(enc::umull_2d(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
-        }
-        VecAluOp::Umull2_2d => {
-            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
-            Ok(enc::umull2_2d(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+            Ok(enc::mull_v(sz, signed, high, accumulate, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
         }
         VecAluOp::Uzp2_4s => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
@@ -4055,8 +1257,8 @@ fn encode_inst(
     word_idx: u32,
     is_relaxed: bool,
     block_word_off: &[u32],
-    out: &mut Vec<u32, Alloc<'_>>,
-) -> Result<(), MEncodeError> {
+    out: &mut cap::Vec<u32>,
+) -> Result<(), MEncodeError> using alloc: Alloc<'_> {
     match *op {
         MOp::Mov { dst, src, wide } => {
             let rd = req_gpr_or_zr(inst, dst)?;
@@ -4078,7 +1280,7 @@ fn encode_inst(
         MOp::AddImm { dst, rn, imm12, shift12, wide, sets_flags } => {
             let rd = if sets_flags { req_gpr_or_zr(inst, dst)? } else { req_gpr_or_sp(inst, dst)? };
             let n = req_gpr_or_sp(inst, rn)?;
-            let base = enc::add_imm(rd, n, u16_to_u32(imm12), shift12);
+            let base = enc::add_imm(rd, n, u32::from(imm12), shift12);
             let word = if sets_flags { base | (1u32 << 29) } else { base };
             out.push(enc::sf(wide, word));
         }
@@ -4086,9 +1288,9 @@ fn encode_inst(
             let rd = if sets_flags { req_gpr_or_zr(inst, dst)? } else { req_gpr_or_sp(inst, dst)? };
             let n = req_gpr_or_sp(inst, rn)?;
             let word = if sets_flags {
-                enc::subs_imm(rd, n, u16_to_u32(imm12), shift12)
+                enc::subs_imm(rd, n, u32::from(imm12), shift12)
             } else {
-                enc::sub_imm(rd, n, u16_to_u32(imm12), shift12)
+                enc::sub_imm(rd, n, u32::from(imm12), shift12)
             };
             out.push(enc::sf(wide, word));
         }
@@ -4168,7 +1370,7 @@ fn encode_inst(
             let rd = req_gpr_or_zr(inst, dst)?;
             let m = req_gpr_or_zr(inst, rm)?;
             let (sk, amt) = match shift {
-                Some(sh) => (sh.kind_bits(), u8_to_u32(sh.amount())),
+                Some(sh) => (sh.kind_bits(), u32::from(sh.amount())),
                 None => (0, 0),
             };
             out.push(enc::mvn_shifted(wide, rd, m, sk, amt));
@@ -4189,9 +1391,9 @@ fn encode_inst(
             let rd = req_gpr_or_zr(inst, dst)?;
             let n = req_gpr_or_zr(inst, rn)?;
             let word = if wide {
-                enc::ubfm(rd, n, u8_to_u32(immr), u8_to_u32(imms))
+                enc::ubfm(rd, n, u32::from(immr), u32::from(imms))
             } else {
-                enc::ubfm_w(rd, n, u8_to_u32(immr), u8_to_u32(imms))
+                enc::ubfm_w(rd, n, u32::from(immr), u32::from(imms))
             };
             out.push(word);
         }
@@ -4199,25 +1401,25 @@ fn encode_inst(
             let rd = req_gpr_or_zr(inst, dst)?;
             let n = req_gpr_or_zr(inst, rn)?;
             let word = if wide {
-                enc::sbfm(rd, n, u8_to_u32(immr), u8_to_u32(imms))
+                enc::sbfm(rd, n, u32::from(immr), u32::from(imms))
             } else {
-                enc::sbfm_w(rd, n, u8_to_u32(immr), u8_to_u32(imms))
+                enc::sbfm_w(rd, n, u32::from(immr), u32::from(imms))
             };
             out.push(word);
         }
         MOp::Bfxil { dst, rn, lsb, width, wide } => {
             let rd = req_gpr_or_zr(inst, dst)?;
             let n = req_gpr_or_zr(inst, rn)?;
-            out.push(enc::bfxil(wide, rd, n, u8_to_u32(lsb), u8_to_u32(width)));
+            out.push(enc::bfxil(wide, rd, n, u32::from(lsb), u32::from(width)));
         }
         MOp::Extr { dst, rn, rm, lsb, wide } => {
             let rd = req_gpr_or_zr(inst, dst)?;
             let n = req_gpr_or_zr(inst, rn)?;
             let m = req_gpr_or_zr(inst, rm)?;
             let word = if wide {
-                enc::extr(rd, n, m, u8_to_u32(lsb))
+                enc::extr(rd, n, m, u32::from(lsb))
             } else {
-                enc::extr_w(rd, n, m, u8_to_u32(lsb))
+                enc::extr_w(rd, n, m, u32::from(lsb))
             };
             out.push(word);
         }
@@ -4324,7 +1526,7 @@ fn encode_inst(
         }
         MOp::CmpImm { rn, imm12, shift12, wide } => {
             let n = req_gpr_or_sp(inst, rn)?;
-            out.push(enc::sf(wide, enc::subs_imm(enc::ZR, n, u16_to_u32(imm12), shift12)));
+            out.push(enc::sf(wide, enc::subs_imm(enc::ZR, n, u32::from(imm12), shift12)));
         }
         MOp::CmpReg { rn, rm, shift, wide } => {
             let n = req_gpr_or_zr(inst, rn)?;
@@ -4343,7 +1545,7 @@ fn encode_inst(
         MOp::CcmpImm { rn, imm5, nzcv, cond, wide } => {
             out.push(enc::sf(
                 wide,
-                enc::ccmp_imm(req_gpr_or_zr(inst, rn)?, u8_to_u32(imm5), u8_to_u32(nzcv), cond.to_enc()),
+                enc::ccmp_imm(req_gpr_or_zr(inst, rn)?, u32::from(imm5), u32::from(nzcv), cond.to_enc()),
             ));
         }
         MOp::CcmpReg { rn, rm, nzcv, cond, wide } => {
@@ -4352,7 +1554,7 @@ fn encode_inst(
                 enc::ccmp_reg(
                     req_gpr_or_zr(inst, rn)?,
                     req_gpr_or_zr(inst, rm)?,
-                    u8_to_u32(nzcv),
+                    u32::from(nzcv),
                     cond.to_enc(),
                 ),
             ));
@@ -4491,7 +1693,7 @@ fn encode_inst(
         }
         MOp::Tbz { rt, bit, target } => {
             let r = req_gpr_or_zr(inst, rt)?;
-            let b = u8_to_u32(bit);
+            let b = u32::from(bit);
             if is_relaxed {
                 let b_word = word_idx.checked_add(1).ok_or(MEncodeError::CodeTooLarge)?;
                 let delta = branch_delta_i32(inst, target, b_word, block_word_off, IMM26_MIN_WORDS, IMM26_MAX_WORDS)?;
@@ -4504,7 +1706,7 @@ fn encode_inst(
         }
         MOp::Tbnz { rt, bit, target } => {
             let r = req_gpr_or_zr(inst, rt)?;
-            let b = u8_to_u32(bit);
+            let b = u32::from(bit);
             if is_relaxed {
                 let b_word = word_idx.checked_add(1).ok_or(MEncodeError::CodeTooLarge)?;
                 let delta = branch_delta_i32(inst, target, b_word, block_word_off, IMM26_MIN_WORDS, IMM26_MAX_WORDS)?;
@@ -4516,10 +1718,10 @@ fn encode_inst(
             }
         }
         MOp::Ret => out.push(enc::ret()),
-        MOp::Brk { imm } => out.push(enc::brk(u16_to_u32(imm))),
+        MOp::Brk { imm } => out.push(enc::brk(u32::from(imm))),
         MOp::Prfm { base, imm12 } => {
             let b = req_gpr_or_sp(inst, base)?;
-            out.push(enc::prfm_pldl1keep(b, u16_to_u32(imm12)));
+            out.push(enc::prfm_pldl1keep(b, u32::from(imm12)));
         }
         MOp::Crc32 { dst, rn, rm, castagnoli, size } => {
             if size > 3 {
@@ -4606,6 +1808,7 @@ fn encode_inst(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_ok_msg;
     use blaze_own::Alloc;
     use blaze_tier::{Os, RelocKind};
 
@@ -4934,7 +2137,7 @@ mod tests {
         func.attach_note(i_brk, MNoteKind::Trap { trap_idx: 5 });
         func.end_block(b1);
 
-        let enc_out = mencode(&func, alloc).expect("mencode must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed");
         assert_eq!(enc_out.relaxed_branches, 0);
         assert_eq!(enc_out.block_word_off.as_slice(), &[0, 12]);
         assert_eq!(enc_out.words.len(), 13);
@@ -5002,7 +2205,7 @@ mod tests {
         func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         func.end_block(b_far);
 
-        let enc_out = mencode(&func, alloc).expect("mencode must relax out-of-range tbz");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must relax out-of-range tbz");
         assert_eq!(enc_out.relaxed_branches, 1);
         // Word 0: inverted `tbnz x0, #0, +2` (skips the `b` at word 1 to land on `b_sled` at word 2).
         assert_eq!(enc_out.words[0], enc::tbnz(X0, 0, 2));
@@ -5021,7 +2224,7 @@ mod tests {
                     bytes.push(b);
                 }
             }
-            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0), 99, "even input (bit 0 == 0) must take relaxed >32KB branch to b_far");
@@ -5145,7 +2348,7 @@ mod tests {
         assert_eq!(func.block_succs(b_entry), &[b_exit, b_loop]);
         assert_eq!(func.block_succs(b_loop), &[b_loop, b_exit]);
 
-        let enc_out = mencode(&func, alloc).expect("mencode must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed");
         assert_eq!(enc_out.block_word_off[1] % 4, 0, "loop block must be 16-byte aligned");
         assert_eq!(enc_out.words[0], enc::movz(X1, 0, 0));
 
@@ -5155,7 +2358,7 @@ mod tests {
                 bytes.push(b);
             }
         }
-        let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+        let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "W^X exec mapping must succeed");
         // SAFETY: Valid AAPCS64 frameless leaf touching only caller-saved `X0..=X4`.
         let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -5192,7 +2395,7 @@ mod tests {
         uncond.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         uncond.end_block(u_b2);
 
-        let u_enc = mencode(&uncond, alloc).expect("mencode uncond align16 must succeed");
+        let u_enc = must_ok_msg(mencode(&uncond, alloc), "mencode uncond align16 must succeed");
         assert_eq!(u_enc.block_word_off.as_slice(), &[0, 2, 4]);
         assert_eq!(u_enc.words.len(), 5);
         assert_eq!(u_enc.words[1], enc::b(3));
@@ -5262,7 +2465,7 @@ mod tests {
         fall.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         fall.end_block(f_exit);
 
-        let f_enc = mencode(&fall, alloc).expect("mencode backedge align16 must succeed");
+        let f_enc = must_ok_msg(mencode(&fall, alloc), "mencode backedge align16 must succeed");
         assert_eq!(f_enc.block_word_off.as_slice(), &[0, 2, 3, 4, 6]);
         assert_eq!(f_enc.words.len(), 7);
         assert_eq!(f_enc.words[3], enc::nop());
@@ -5273,7 +2476,7 @@ mod tests {
         // Case 4b (`block_align16 = true`, no backward branch, on a fallthrough path): branch
         // targets `f_entry` instead of `f_loop` -> emits ZERO fallthrough `NOP`s!
         fall.ops[super::to_idx(f_blo.0)] = MOp::BCond { cond: MCond::Lo, target: f_entry };
-        let f_no_back = mencode(&fall, alloc).expect("mencode non-backedge fallthrough must succeed");
+        let f_no_back = must_ok_msg(mencode(&fall, alloc), "mencode non-backedge fallthrough must succeed");
         assert_eq!(f_no_back.block_word_off.as_slice(), &[0, 2, 3, 3, 5]);
         assert_eq!(f_no_back.words.len(), 6);
         assert!(
@@ -5321,7 +2524,7 @@ mod tests {
         diamond.push_inst(MOp::B { target: d_merge }, MInstFlags::TERMINATOR);
         diamond.end_block(d_cold);
 
-        let d_enc = mencode(&diamond, alloc).expect("mencode diamond merge must succeed");
+        let d_enc = must_ok_msg(mencode(&diamond, alloc), "mencode diamond merge must succeed");
         assert_eq!(d_enc.block_word_off.as_slice(), &[0, 1, 2, 4]);
         assert_eq!(d_enc.words.len(), 6);
         assert_eq!(d_enc.words[0], enc::sf(true, enc::cbz(X0, 4)));
@@ -5375,7 +2578,7 @@ mod tests {
         back_uncond.push_inst(MOp::B { target: bu_merge }, MInstFlags::TERMINATOR);
         back_uncond.end_block(bu_cold);
 
-        let bu_enc = mencode(&back_uncond, alloc).expect("mencode uncond backedge target must succeed");
+        let bu_enc = must_ok_msg(mencode(&back_uncond, alloc), "mencode uncond backedge target must succeed");
         assert_eq!(bu_enc.block_word_off.as_slice(), &[0, 2, 4, 6]);
         assert_eq!(bu_enc.words.len(), 8);
         assert_eq!(bu_enc.words[0], enc::sf(true, enc::cbz(X0, 6)));
@@ -5513,7 +2716,7 @@ mod tests {
         func.end_block(b0);
 
         assert_eq!(mverify(&func), Ok(()));
-        let encoded = mencode(&func, alloc).expect("ARM64 HW crypto mencode must succeed");
+        let encoded = must_ok_msg(mencode(&func, alloc), "ARM64 HW crypto mencode must succeed");
         assert_eq!(encoded.words.len(), 10);
         // Exact ARM Architecture Reference Manual 32-bit encodings:
         assert_eq!(encoded.words[0], 0x1ac2_5020, "crc32cb w0, w1, w2");
@@ -5551,6 +2754,9 @@ mod tests {
             33,
             33,
         );
+        assert_eq!((src.ret_live_fps, src.entry_live_phys), (0, 0));
+        src.ret_live_fps = 3;
+        src.entry_live_phys = 1 | (1u64 << 33);
         for b in 0..33u32 {
             let blk = src.new_block(b == 0);
             src.begin_block(blk);
@@ -5588,8 +2794,10 @@ mod tests {
             ret_live_gprs: src.ret_live_gprs,
             alloc: leak_alloc,
         });
-        for &note in src.notes.iter() {
-            leaked.notes.push(note);
+        leaked.ret_live_fps = src.ret_live_fps;
+        leaked.entry_live_phys = src.entry_live_phys;
+        for &note in src.notes().iter() {
+            leaked.push_note(note);
         }
         for &align in src.block_align16.iter() {
             leaked.new_block(align);
@@ -5597,7 +2805,7 @@ mod tests {
         for &blk in src.block_order.iter() {
             leaked.begin_block(blk);
             for i in src.block_inst_range(blk) {
-                leaked.copy_inst_from(&src, i);
+                assert!(leaked.copy_inst_from(&src, i).is_some());
             }
             leaked.end_block(blk);
         }
@@ -5607,20 +2815,22 @@ mod tests {
         let clean_arena = TestArena::new(TestArenaOpts { chunk: 1 << 20 });
         let clean_alloc = clean_arena.arena().alloc();
         let mut rebuilt = MFunc::with_rebuild_capacity(&src, false, 0, 0, clean_alloc);
+        assert_eq!(rebuilt.ret_live_fps, src.ret_live_fps);
+        assert_eq!(rebuilt.entry_live_phys, src.entry_live_phys);
         let init_caps = (
             rebuilt.ops.capacity(),
             rebuilt.flags.capacity(),
             rebuilt.vflag_def.capacity(),
             rebuilt.vflag_use.capacity(),
             rebuilt.note_idx.capacity(),
-            rebuilt.notes.capacity(),
+            rebuilt.notes().capacity(),
             rebuilt.block_insts.capacity(),
             rebuilt.block_order.capacity(),
             rebuilt.block_align16.capacity(),
         );
         let bytes_after_reserve = clean_arena.used();
-        for &note in src.notes.iter() {
-            rebuilt.notes.push(note);
+        for &note in src.notes().iter() {
+            rebuilt.push_note(note);
         }
         for &align in src.block_align16.iter() {
             rebuilt.new_block(align);
@@ -5628,7 +2838,7 @@ mod tests {
         for &blk in src.block_order.iter() {
             rebuilt.begin_block(blk);
             for i in src.block_inst_range(blk) {
-                rebuilt.copy_inst_from(&src, i);
+                assert!(rebuilt.copy_inst_from(&src, i).is_some());
             }
             rebuilt.end_block(blk);
         }
@@ -5641,7 +2851,7 @@ mod tests {
                 rebuilt.vflag_def.capacity(),
                 rebuilt.vflag_use.capacity(),
                 rebuilt.note_idx.capacity(),
-                rebuilt.notes.capacity(),
+                rebuilt.notes().capacity(),
                 rebuilt.block_insts.capacity(),
                 rebuilt.block_order.capacity(),
                 rebuilt.block_align16.capacity(),

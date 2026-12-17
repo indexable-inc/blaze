@@ -2,6 +2,8 @@
 //! for the length of a closure on its own thread, and the code it names misbehaves on purpose.
 //! The crate's code reads it through [`on`], which is `false` outside tests and folds away.
 
+#![forbid(unsafe_code)]
+
 #[cfg(test)]
 use core::cell::Cell;
 
@@ -19,7 +21,7 @@ pub(crate) enum Plant {
     HalvingUnlogged,
     /// `SparseSet`'s compaction forgets to move the last live element's position.
     CompactKeepsStalePosition,
-    /// `IntervalSet::insert` merges a range with its right neighbour only when they overlap,
+    /// `IntervalSet::try_insert` merges a range with its right neighbour only when they overlap,
     /// not when they touch.
     IntervalMissesAdjacent,
     /// `ChunkedBitSet::insert` writes into a shared chunk without copying it first.

@@ -60,7 +60,7 @@ pub(super) fn planted(public: core::ops::Range<u32>, private: u32) -> Planted {
         let key = ContentId::of("published e2e test record", &[u8::from(public)].iter().chain(&n.to_le_bytes()).copied().collect::<std::vec::Vec<u8>>());
         let mut bytes = if public { b"public record ".to_vec() } else { MARKER.to_vec() };
         bytes.extend_from_slice(&n.to_le_bytes());
-        bytes.extend((0..64 + (n as usize * 37) % 512).map(|i| (n as usize * 31 + i) as u8));
+        bytes.extend((0..64 + (bstd::int::idx(n) * 37) % 512).map(|i| (bstd::int::idx(n) * 31 + i).to_le_bytes()[0]));
         (key, bytes)
     };
     Planted { public: public.map(|n| record(true, n)).collect(), private: (0..private).map(|n| record(false, n)).collect() }
@@ -81,22 +81,11 @@ pub(super) fn set_path(origin: &str) -> std::string::String {
 /// The home `home` (its store opened with the only test heap there is: UNSURE in the report)
 /// holding `records` under the toolchain's root, put in that order or reversed.
 pub(super) fn plant(io: &Io, cx: &Cx, home: &str, records: &Planted, reversed: bool) -> (Home, CommandLent) {
-    macro_rules! ok_must {
-        ($expr:expr, $msg:expr) => {
-            match $expr {
-                Ok(v) => v,
-                Err(e) => panic!("{}: {:?}", $msg, e),
-            }
-        };
-    }
     let fs = io.need_fs().expect("files");
-    let home = ok_must!(Home::of(cx, &fs, Some(crate::store::HomeRoot::UserHome(home))), "the home");
+    let home = Home::of(cx, &fs, Some(crate::store::HomeRoot::UserHome(home))).expect("the home");
     // CI's settings: a trusted writer, whose puts may name the public namespace.
     let settings = Settings { trusted_writer: true, ..Settings::default() };
-    let lent = ok_must!(
-        home.open_store(&settings, Facts { boot: Some(1), nonce: 5 }, blaze_own::testing::heap().alloc()),
-        "the store opens"
-    );
+    let lent = home.open_store(&settings, Facts { boot: Some(1), nonce: 5 }, blaze_own::testing::heap().alloc()).expect("the store opens");
     {
         // A trusted writer's store: a publishable record is `PUBLIC`, a private one `LOCAL`.
         let mut place = PlainPlace::new(&lent, true);
@@ -106,12 +95,12 @@ pub(super) fn plant(io: &Io, cx: &Cx, home: &str, records: &Planted, reversed: b
         }
         let mut made: std::vec::Vec<CasKey> = std::vec::Vec::new();
         for (public, (key, bytes)) in all {
-            ok_must!(place.put_record(Key(*key), public, ReservedTag::Drive.tag(), bytes), "a put");
+            place.put_record(Key(*key), public, ReservedTag::Drive.tag(), bytes).expect("a put");
             made.push(CasKey(*key));
         }
         made.sort_unstable();
-        ok_must!(super::roots::keep_toolchain(&lent, TOOLCHAIN, &made, &[]), "the toolchain's root");
-        ok_must!(place.commit(), "a commit");
+        super::roots::keep_toolchain(&lent, TOOLCHAIN, &made, &[]).expect("the toolchain's root");
+        place.commit().expect("a commit");
     }
     (home, lent)
 }
@@ -160,21 +149,10 @@ pub(super) fn contains(bytes: &[u8], what: &[u8]) -> bool {
 /// lost by name, not trusted as this boot's (a constant boot here reported a torn segment as
 /// "changed outside blaze" on 2026-11-18, seed 4, tape `0 8`).
 pub(super) fn developer_home(io: &Io, cx: &Cx, home: &str, nonce: u64) -> (Home, CommandLent) {
-    macro_rules! ok_must {
-        ($expr:expr, $msg:expr) => {
-            match $expr {
-                Ok(v) => v,
-                Err(e) => panic!("{}: {:?}", $msg, e),
-            }
-        };
-    }
     let fs = io.need_fs().expect("files");
-    let home = ok_must!(Home::of(cx, &fs, Some(crate::store::HomeRoot::UserHome(home))), "the home");
+    let home = Home::of(cx, &fs, Some(crate::store::HomeRoot::UserHome(home))).expect("the home");
     let boot = super::boot_fact(&io.boot().expect("the simulation's boot"));
-    let lent = ok_must!(
-        home.open_store(&Settings::default(), Facts { boot: Some(boot), nonce }, blaze_own::testing::heap().alloc()),
-        "the store opens"
-    );
+    let lent = home.open_store(&Settings::default(), Facts { boot: Some(boot), nonce }, blaze_own::testing::heap().alloc()).expect("the store opens");
     (home, lent)
 }
 
@@ -431,7 +409,7 @@ fn interrupted(tape: &Tape, order: Order) -> Result<(), Broke> {
         published::walk_toolchain(&lent, TOOLCHAIN, &mut walked).map_err(|e| harness("the walk", e))?;
         let hex = TOOLCHAIN.hex();
         let plan = folder::plan(&cx, &dir, &set_name(&hex), &walked, &signer, erased.handle()).map_err(|e| harness("the plan", e))?;
-        let most = tape.below(plan.objects.len() as u64 + 1, "objects written before the crash") as usize;
+        let most = usize::try_from(tape.below(bstd::int::Cast::<usize, u64>::widen(plan.objects.len()) + 1, "objects written before the crash")).expect("bounded draw");
         if tape.one_in(3, "the folder's syncs fail") {
             // clone: the directory's name, a refcount.
             let name = dir.name().name().expect("the set's folder is named").clone();

@@ -72,7 +72,7 @@
 //! [`BIND_WAIT`], and the spawn to [`START_WAIT`].
 
 use core::{
-    fmt::{self, Write as _},
+    fmt,
     mem,
     net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering},
@@ -80,15 +80,15 @@ use core::{
 };
 
 use blaze_core::{
-    self as effects, Address, Conn, Dgram, Done, Driver, Effect, IoError, Tag,
+    self as effects, Address, Conn, Dgram, Driver, Effect, IoError, Tag,
     chan::{self, Receiver, Sender},
     dgram::{Batch, DgramError, Ecn, Options as DgramOptions, Slots},
     sockopt::{Ask as SockAsk, UdpOptions},
 };
-use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, BTreeSet, DropWith, SharedAlloc, String, Vec, cap, replace_linear};
 
 use crate::{
-    Client, Completion, ConnId, Error, Event, Io, Kind, Request, RequestId,
+    Client, Completion, ConnId, Error, Event, Io, Kind, NetDone, Request, RequestId, Scratch,
     client::Retries,
     mailbox::{self, Unanswered},
 };
@@ -107,6 +107,12 @@ pub const TAGS: u64 = 1 << 40;
 /// How many requests a [`Handle`] made by [`Handle::spawn`] holds in the client at once, each
 /// on a connection of its own (HTTP/1), when its caller says no other bound.
 pub const IN_FLIGHT_MOST: usize = 64;
+
+// Bound pending work separately from the caller's concurrency limit.
+const REQUEST_LIMIT: usize = mailbox::INBOX_LIMIT;
+const EFFECT_LIMIT: usize = 16 * REQUEST_LIMIT;
+const ADDRESS_LIMIT: usize = 256;
+const COLLECT_LIMIT: u64 = 1 << 30;
 
 /// How long [`Handle::spawn`] waits for its thread to make its driver: the native driver is
 /// made in a few milliseconds; past this the thread is stuck and the spawn says so.
@@ -140,7 +146,7 @@ enum Op<'a> {
     Resolve { conn: ConnId, connect: bool },
     /// `conn`'s connect to `at`, then to each of `rest` while they fail; `tried` says how each
     /// tried before failed.
-    Connect { conn: ConnId, at: SocketAddr, rest: VecDeque<SocketAddr, SharedAlloc<'a>>, tried: String<SharedAlloc<'a>> },
+    Connect { conn: ConnId, at: SocketAddr, rest: std::vec::IntoIter<SocketAddr>, tried: String<SharedAlloc<'a>> },
     Send { conn: ConnId },
     Recv { conn: ConnId },
     /// The socket of a connection let go of.
@@ -181,21 +187,23 @@ pub struct Loop<'a> {
     client: Client<'a>,
     /// The client's: every table of the loop's, and every text it tells the client.
     alloc: SharedAlloc<'a>,
-    /// Its tags are `base..base + TAGS`.
+    /// Its tags are `base..base + TAGS`, wrapping at u64::MAX.
     base: u64,
     /// The next tag, from `base`.
     next: u64,
+    failure: Option<IoError>,
     flying: BTreeMap<u64, Op<'a>, SharedAlloc<'a>>,
     conns: BTreeMap<ConnId, Slot, SharedAlloc<'a>>,
     /// What [`Loop::step`] moves to its caller: a `std` vector, as [`Driver::submit`] takes one.
     effects: std::vec::Vec<Effect>,
-    told: VecDeque<Told<'a>, SharedAlloc<'a>>,
+    told: cap::VecDeque<Told<'a>>,
     /// At most this many requests in the client at once.
     most: usize,
     /// The requests in the client, each with its asker's deadline, if it gave one.
     running: BTreeMap<RequestId, Option<Duration>, SharedAlloc<'a>>,
     /// The requests past `most`, in the order asked.
-    queued: VecDeque<(RequestId, Request<'a>, Option<Duration>), SharedAlloc<'a>>,
+    queued: cap::VecDeque<(RequestId, Request<'a>, Option<Duration>)>,
+    queued_ids: BTreeSet<RequestId, SharedAlloc<'a>>,
     /// The deadline of the timer in flight, if one is.
     armed: Option<Duration>,
     now: Duration,
@@ -203,6 +211,14 @@ pub struct Loop<'a> {
     plant: Plant,
     #[cfg(test)]
     reads: u64,
+}
+
+impl Drop for Loop<'_> {
+    fn drop(&mut self) {
+        let told = replace_linear(&mut self.told, cap::VecDeque::new());
+        let queued = replace_linear(&mut self.queued, cap::VecDeque::new());
+        (told, queued).drop_with(self.alloc.local());
+    }
 }
 
 impl<'a> Loop<'a> {
@@ -216,13 +232,15 @@ impl<'a> Loop<'a> {
             alloc,
             base,
             next: 0,
+            failure: None,
             flying: BTreeMap::new_in(alloc),
             conns: BTreeMap::new_in(alloc),
             effects: std::vec::Vec::new(),
-            told: VecDeque::new_in(alloc),
+            told: cap::VecDeque::new(),
             most: most.max(1),
             running: BTreeMap::new_in(alloc),
-            queued: VecDeque::new_in(alloc),
+            queued: cap::VecDeque::new(),
+            queued_ids: BTreeSet::new_in(alloc),
             armed: None,
             now: Duration::ZERO,
             #[cfg(test)]
@@ -239,7 +257,7 @@ impl<'a> Loop<'a> {
 
     /// Whether `tag` is one of this loop's: its completion goes to [`Loop::complete`].
     pub fn owns(&self, tag: Tag) -> bool {
-        tag.0 >= self.base && tag.0 - self.base < TAGS
+        tag.0.wrapping_sub(self.base) < TAGS
     }
 
     /// The client, for what it says (its pool, its config).
@@ -255,32 +273,47 @@ impl<'a> Loop<'a> {
 
     /// Requests in the client or queued.
     pub fn requests(&self) -> usize {
-        self.running.len() + self.queued.len()
+        self.running.len().saturating_add(self.queued.len())
     }
 
-    fn tag(&mut self, op: Op<'a>) -> Tag {
-        assert!(
-            self.next < TAGS,
-            "blaze-http's driver named {TAGS} effects from base {}: its tags are spent",
-            self.base
-        );
-        let tag = self.base + self.next;
-        self.next += 1;
-        self.flying.insert(tag, op);
-        Tag(tag)
+    /// A terminal driver fault. After a fault discard the loop and its outstanding work.
+    pub fn failure(&self) -> Option<&IoError> {
+        self.failure.as_ref()
+    }
+
+    fn fail(&mut self, why: &str) {
+        if self.failure.is_none() {
+            self.failure = Some(IoError(why.into()));
+        }
+    }
+
+    fn report(&mut self, result: Told<'a>) {
+        let pushed = with alloc = self.alloc.local() { self.told.try_push_back(result) };
+        if let Err(refused) = pushed {
+            self.failure = Some(IoError(std::format!("HTTP driver result queue: {}", refused.why)));
+        }
+    }
+
+    fn tag(&mut self, op: Op<'a>) -> Option<Tag> {
+        if self.failure.is_some() {
+            return None;
+        }
+        if self.next >= TAGS || self.flying.len() >= EFFECT_LIMIT || self.effects.len() >= EFFECT_LIMIT {
+            self.fail("HTTP driver exhausted its tags or pending effect budget");
+            return None;
+        }
+        let tag = self.base.wrapping_add(self.next);
+        if let Err(refused) = self.flying.try_insert(tag, op) {
+            self.failure = Some(IoError(std::format!("HTTP driver tracking operation: {}", refused.why)));
+            return None;
+        }
+        self.next = self.next.saturating_add(1);
+        Some(Tag(tag))
     }
 
     /// `what`, in the client's allocator.
     fn text(&self, what: &str) -> String<SharedAlloc<'a>> {
         String::from_str_in(what, self.alloc)
-    }
-
-    /// `what` as it displays, in the client's allocator.
-    fn said(&self, what: impl fmt::Display) -> String<SharedAlloc<'a>> {
-        let mut it = String::new_in(self.alloc);
-        // Writing to a `String` never fails.
-        _ = write!(it, "{what}");
-        it
     }
 
     /// Queues `request` as `id`, unique among this loop's requests; with `until`, a deadline of
@@ -293,20 +326,35 @@ impl<'a> Loop<'a> {
     /// until an asker woke it) would start the request already late by that wait, its timeout
     /// spent before it asked anything.
     pub fn ask(&mut self, id: RequestId, request: Request<'a>, until: Option<Duration>) {
-        if self.running.contains_key(&id) || self.queued.iter().any(|(it, ..)| *it == id) {
-            let error = Error { url: request.url, kind: Kind::InUse };
-            self.told.push_back(Told::Event(Event::Failed { request: id, error }));
+        if self.failure.is_some() || self.told.len() >= EFFECT_LIMIT {
+            self.fail("HTTP driver result queue full");
+            return;
+        }
+        if self.running.contains_key(&id) || self.queued_ids.contains(&id) {
+            let error = Error { url: self.text("(unparsed URL omitted)"), kind: Kind::InUse };
+            self.report(Told::Event(Event::Failed { request: id, error }));
+            return;
+        }
+        if self.requests() >= REQUEST_LIMIT {
+            let error = self.driver_error(self.text("(unparsed URL omitted)"), "HTTP driver request queue full");
+            self.report(Told::Event(Event::Failed { request: id, error }));
             return;
         }
         #[cfg(test)]
         if self.plant == Plant::StaleClock {
-            match self.client.request(id, request) {
-                Ok(()) => _ = self.running.insert(id, until),
-                Err(error) => self.told.push_back(Told::Event(Event::Failed { request: id, error })),
-            }
+            self.start_request(id, request, until);
             return;
         }
-        self.queued.push_back((id, request, until));
+        let pushed = with alloc = self.alloc.local() { self.queued.try_push_back((id, request, until)) };
+        if let Err(refused) = pushed {
+            self.failure = Some(IoError(std::format!("HTTP driver request queue: {}", refused.why)));
+            return;
+        }
+        if let Err(refused) = self.queued_ids.try_insert(id) {
+            // The request and its cancellation index must be published together.
+            drop(self.queued.pop_back());
+            self.failure = Some(IoError(std::format!("HTTP driver indexing request: {}", refused.why)));
+        }
     }
 
     /// The asker of `id` took `bytes` of its body.
@@ -317,31 +365,67 @@ impl<'a> Loop<'a> {
     /// The asker of `id` went away: it tells nothing more. A queued request that takes its
     /// place starts at the next [`Loop::step`] ([`Loop::ask`]).
     pub fn cancel(&mut self, id: RequestId) {
-        self.queued.retain(|(it, ..)| *it != id);
+        if self.queued_ids.contains(&id) {
+            self.remove_queued(Some(id));
+        }
         if self.running.remove(&id).is_some() {
             self.client.cancel(id);
         }
     }
 
+    /// Remove the cancelled request, or all expired requests on a clock advance.
+    /// One turn keeps survivors in FIFO order. Each pop frees the slot for its push.
+    fn remove_queued(&mut self, cancelled: Option<RequestId>) {
+        for _ in 0..self.queued.len() {
+            let Some(entry @ (id, _, until)) = self.queued.pop_front() else {
+                self.fail("HTTP request queue shortened during removal");
+                return;
+            };
+            if cancelled == Some(id) {
+                self.queued_ids.remove(&id);
+            } else if cancelled.is_none() && until.is_some_and(|at| at <= self.now) {
+                self.queued_ids.remove(&id);
+                self.report(Told::TimedOut(id));
+                if self.failure.is_some() {
+                    return;
+                }
+            } else {
+                let pushed = with alloc = self.alloc.local() { self.queued.try_push_back(entry) };
+                if let Err(refused) = pushed {
+                    self.failure = Some(IoError(std::format!("HTTP driver restoring request: {}", refused.why)));
+                    return;
+                }
+            }
+        }
+    }
+
     /// [`Told::Woke`] of `key` once `after` has passed.
     pub fn sleep(&mut self, key: u64, after: Duration) {
-        let tag = self.tag(Op::Sleep { key });
+        let Some(tag) = self.tag(Op::Sleep { key }) else { return };
         self.effects.push(Effect::Timer { after, tag });
+    }
+
+    fn start_request(&mut self, id: RequestId, request: Request<'a>, until: Option<Duration>) {
+        match self.client.request(id, request) {
+            Ok(()) => {
+                if let Err(refused) = self.running.try_insert(id, until) {
+                    self.client.cancel(id);
+                    self.failure = Some(IoError(std::format!("HTTP driver tracking request: {}", refused.why)));
+                }
+            }
+            Err(error) => self.report(Told::Event(Event::Failed { request: id, error })),
+        }
     }
 
     /// Starts queued requests while fewer than `most` are in the client: whether it started any.
     /// Called only from [`Loop::step`], after the client's clock is moved to now.
     fn fill(&mut self) -> bool {
         let mut any = false;
-        while self.running.len() < self.most {
+        while self.failure.is_none() && self.running.len() < self.most && self.told.len() < EFFECT_LIMIT {
             let Some((id, request, until)) = self.queued.pop_front() else { break };
+            self.queued_ids.remove(&id);
             any = true;
-            match self.client.request(id, request) {
-                Ok(()) => {
-                    self.running.insert(id, until);
-                }
-                Err(error) => self.told.push_back(Told::Event(Event::Failed { request: id, error })),
-            }
+            self.start_request(id, request, until);
         }
         any
     }
@@ -352,25 +436,30 @@ impl<'a> Loop<'a> {
     /// what those start (a redirect's hop, a retry, a stall's clock) is timed from now and not
     /// from before the wait; [`Loop::step`] calls it first.
     pub fn advance(&mut self, now: Duration) {
+        if self.failure.is_some() || self.told.len().saturating_add(self.requests()) > EFFECT_LIMIT {
+            self.fail("HTTP driver has no room to report pending timeouts");
+            return;
+        }
         self.now = self.now.max(now);
         self.client.advance_clock(self.now);
         let now = self.now;
-        let (client, told) = (&mut self.client, &mut self.told);
+        let (client, told, failure) = (&mut self.client, &mut self.told, &mut self.failure);
+        let grant = self.alloc.local();
         self.running.retain(|id, until| {
-            let over = until.is_some_and(|at| at <= now);
+            let over = failure.is_none() && until.is_some_and(|at| at <= now);
             if over {
+                let pushed = with alloc = grant { told.try_push_back(Told::TimedOut(*id)) };
+                if let Err(refused) = pushed {
+                    *failure = Some(IoError(std::format!("HTTP driver reporting timeout: {}", refused.why)));
+                    return true;
+                }
                 client.cancel(*id);
-                told.push_back(Told::TimedOut(*id));
             }
             !over
         });
-        self.queued.retain(|(id, _, until)| {
-            let over = until.is_some_and(|at| at <= now);
-            if over {
-                self.told.push_back(Told::TimedOut(*id));
-            }
-            !over
-        });
+        if self.failure.is_none() && self.queued.iter().any(|(_, _, until)| until.is_some_and(|at| at <= now)) {
+            self.remove_queued(None);
+        }
     }
 
     /// The time is `now` on the driver's clock: what was due happens ([`Loop::advance`]),
@@ -378,28 +467,52 @@ impl<'a> Loop<'a> {
     /// into effects and moved to `out` (with this loop's own), and its deadline is armed. `out`
     /// is a `std` vector: [`Driver::submit`] takes one.
     pub fn step(&mut self, now: Duration, out: &mut std::vec::Vec<Effect>) {
+        self.step_with(now, out, |_| {});
+    }
+
+    fn step_with(&mut self, now: Duration, out: &mut std::vec::Vec<Effect>, mut report: impl FnMut(&mut Self)) {
         self.advance(now);
         // Each pass drains what the client asked; doing it may tell the client more (a send on
         // a connection not open is broken at once), and an end lets a queued request start.
-        loop {
+        while self.failure.is_none() {
             let mut any = false;
             while let Some(io) = self.client.next_io() {
                 any = true;
                 self.io(io);
+                if self.failure.is_some() {
+                    return;
+                }
             }
             while let Some(event) = self.client.next_event() {
+                if self.told.len() >= EFFECT_LIMIT {
+                    self.fail("HTTP driver result queue full");
+                    return;
+                }
                 any = true;
                 if event.ends() {
                     self.running.remove(&event.request());
                 }
-                self.told.push_back(Told::Event(event));
+                self.report(Told::Event(event));
+                if self.failure.is_some() {
+                    return;
+                }
+            }
+            // A collector acknowledging a body can reopen its receive window.
+            // Drain those asks before arming the timer and going to sleep.
+            if !self.told.is_empty() {
+                report(self);
             }
             if !self.fill() && !any {
                 break;
             }
         }
+        if self.failure.is_some() {
+            return;
+        }
         self.arm();
-        out.append(&mut self.effects);
+        if self.failure.is_none() {
+            out.append(&mut self.effects);
+        }
     }
 
     /// The first of the client's deadline and the askers' own.
@@ -407,7 +520,8 @@ impl<'a> Loop<'a> {
         let asked = self.running.values().chain(self.queued.iter().map(|(_, _, until)| until)).filter_map(|it| *it).min();
         match (self.client.next_deadline(), asked) {
             (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+            (Some(due), None) | (None, Some(due)) => Some(due),
+            (None, None) => None,
         }
     }
 
@@ -423,7 +537,7 @@ impl<'a> Loop<'a> {
         if self.armed.is_some_and(|armed| armed <= due) {
             return;
         }
-        let tag = self.tag(Op::Timer { due });
+        let Some(tag) = self.tag(Op::Timer { due }) else { return };
         self.effects.push(Effect::Timer { after: due.saturating_sub(self.now), tag });
         self.armed = Some(due);
     }
@@ -443,7 +557,7 @@ impl<'a> Loop<'a> {
     }
 
     fn hangup(&mut self, conn: Conn) {
-        let tag = self.tag(Op::Hangup);
+        let Some(tag) = self.tag(Op::Hangup) else { return };
         self.effects.push(Effect::Hangup { conn, tag });
     }
 
@@ -454,7 +568,7 @@ impl<'a> Loop<'a> {
     fn open(&self, conn: ConnId) -> Option<Conn> {
         match self.conns.get(&conn) {
             Some(Slot::Open { socket, .. }) => Some(*socket),
-            _ => None,
+            Some(Slot::Opening) | None => None,
         }
     }
 
@@ -462,7 +576,7 @@ impl<'a> Loop<'a> {
     fn take_recv(&mut self, conn: ConnId) -> Option<(Conn, std::vec::Vec<u8>)> {
         match self.conns.get_mut(&conn) {
             Some(Slot::Open { socket, recv, .. }) => Some((*socket, mem::take(recv))),
-            _ => None,
+            Some(Slot::Opening) | None => None,
         }
     }
 
@@ -470,12 +584,15 @@ impl<'a> Loop<'a> {
     fn take_send(&mut self, conn: ConnId) -> Option<(Conn, std::vec::Vec<u8>)> {
         match self.conns.get_mut(&conn) {
             Some(Slot::Open { socket, send, .. }) => Some((*socket, mem::take(send))),
-            _ => None,
+            Some(Slot::Opening) | None => None,
         }
     }
 
     /// `buffer`, cleared, back as `conn`'s next receive's; dropped when `conn` is gone.
     fn keep_recv(&mut self, conn: ConnId, mut buffer: std::vec::Vec<u8>) {
+        if buffer.capacity() > RECV_MOST {
+            return;
+        }
         if let Some(Slot::Open { recv, .. }) = self.conns.get_mut(&conn) {
             buffer.clear();
             *recv = buffer;
@@ -484,47 +601,54 @@ impl<'a> Loop<'a> {
 
     /// `buffer`, cleared, back as `conn`'s next send's; dropped when `conn` is gone.
     fn keep_send(&mut self, conn: ConnId, mut buffer: std::vec::Vec<u8>) {
+        if buffer.capacity() > crate::WINDOW {
+            return;
+        }
         if let Some(Slot::Open { send, .. }) = self.conns.get_mut(&conn) {
             buffer.clear();
             *send = buffer;
         }
     }
 
-    /// Connects `conn` to the first of `rest`, the rest after it while it fails; with none
-    /// left, the connect failed, saying how each tried.
-    fn connect(&mut self, conn: ConnId, mut rest: VecDeque<SocketAddr, SharedAlloc<'a>>, tried: String<SharedAlloc<'a>>) {
-        match rest.pop_front() {
-            Some(at) => {
-                let tag = self.tag(Op::Connect { conn, at, rest, tried });
-                self.effects.push(Effect::Connect { at: Address::Tcp(at), options: blaze_core::sockopt::Tcp::DEFAULT, tag });
-            }
-            None => {
-                self.conns.remove(&conn);
-                self.client.complete(Completion::ConnectFailed { conn, why: tried });
-            }
-        }
+    /// The resolver's completion owns the remaining addresses. A literal has none.
+    fn connect(&mut self, conn: ConnId, at: SocketAddr, rest: std::vec::IntoIter<SocketAddr>, tried: String<SharedAlloc<'a>>) {
+        let Some(tag) = self.tag(Op::Connect { conn, at, rest, tried }) else { return };
+        self.effects.push(Effect::Connect { at: Address::Tcp(at), options: blaze_core::sockopt::Tcp::DEFAULT, tag });
     }
 
     /// Why `what` on `conn` was not asked of the system.
     fn not_open(&self, conn: ConnId, what: &str) -> String<SharedAlloc<'a>> {
-        self.said(format_args!(
+        blaze_own::text::format(self.alloc, core::format_args!(
             "{conn:?} is not open in blaze-http's driver: a {what} asked before its connect completed or after its close (the client's driver contract)"
         ))
+    }
+
+    fn driver_error(&self, url: String<SharedAlloc<'a>>, why: &str) -> Error<'a> {
+        Error {
+            url,
+            kind: Kind::Io {
+                step: crate::Step::Head,
+                host: self.text("HTTP driver"),
+                port: 0,
+                why: crate::IoWhy::System(self.text(why)),
+            },
+        }
     }
 
     /// Does `io`, the client's ask.
     fn io(&mut self, io: Io<'a>) {
         match io {
             Io::Connect { conn, host, port } => {
-                self.conns.insert(conn, Slot::Opening);
+                if let Err(refused) = self.conns.try_insert(conn, Slot::Opening) {
+                    self.failure = Some(IoError(std::format!("HTTP driver tracking connection: {}", refused.why)));
+                    return;
+                }
                 match host.parse::<IpAddr>() {
                     Ok(ip) => {
-                        let mut at = VecDeque::new_in(self.alloc);
-                        at.push_back(SocketAddr::new(ip, port));
-                        self.connect(conn, at, String::new_in(self.alloc));
+                        self.connect(conn, SocketAddr::new(ip, port), std::vec::Vec::new().into_iter(), String::new_in(self.alloc));
                     }
                     Err(_) => {
-                        let tag = self.tag(Op::Resolve { conn, connect: true });
+                        let Some(tag) = self.tag(Op::Resolve { conn, connect: true }) else { return };
                         // A copy into the `std` string `Effect::Resolve` carries: it goes when
                         // blaze-core's effects take a named allocator.
                         self.effects.push(Effect::Resolve { name: std::string::String::from(host.as_str()), port, tag });
@@ -532,8 +656,13 @@ impl<'a> Loop<'a> {
                 }
             }
             Io::Resolve { conn, host } => {
-                self.conns.entry(conn).or_insert(Slot::Opening);
-                let tag = self.tag(Op::Resolve { conn, connect: false });
+                if !self.conns.contains_key(&conn)
+                    && let Err(refused) = self.conns.try_insert(conn, Slot::Opening)
+                {
+                    self.failure = Some(IoError(std::format!("HTTP driver tracking resolution: {}", refused.why)));
+                    return;
+                }
+                let Some(tag) = self.tag(Op::Resolve { conn, connect: false }) else { return };
                 // The copy into `std`, as for a connect's name above.
                 self.effects.push(Effect::Resolve { name: std::string::String::from(host.as_str()), port: 0, tag });
             }
@@ -542,8 +671,13 @@ impl<'a> Loop<'a> {
                     // A copy of the client's bytes into the connection's `std` send buffer, which
                     // `Effect::Send` carries (grown once, reused): it goes when blaze-core's
                     // effects take a named allocator.
-                    out.extend_from_slice(&bytes);
-                    let tag = self.tag(Op::Send { conn });
+                    if out.try_reserve(bytes.len()).is_err() {
+                        let why = self.text("HTTP send buffer allocation failed");
+                        self.client.complete(Completion::Broken { conn, why });
+                        return;
+                    }
+                    out.extend_from_slice(bytes.as_slice());
+                    let Some(tag) = self.tag(Op::Send { conn }) else { return };
                     self.effects.push(Effect::Send { conn: socket, bytes: out, tag });
                 }
                 None => {
@@ -553,7 +687,7 @@ impl<'a> Loop<'a> {
             },
             Io::Recv { conn } => match self.take_recv(conn) {
                 Some((socket, into)) => {
-                    let tag = self.tag(Op::Recv { conn });
+                    let Some(tag) = self.tag(Op::Recv { conn }) else { return };
                     self.effects.push(Effect::Recv { conn: socket, most: RECV_MOST, into, tag });
                 }
                 None => {
@@ -572,11 +706,13 @@ impl<'a> Loop<'a> {
 
     /// Takes the completion of one of this loop's effects ([`Loop::owns`]).
     pub fn complete(&mut self, completion: effects::Completion) {
+        if self.failure.is_some() {
+            return;
+        }
         let effects::Completion { tag, done } = completion;
         let Some(op) = self.flying.remove(&tag.0) else {
-            panic!(
-                "blaze-http's driver: {tag:?} names no effect of its in flight (blaze-core told a completion twice, or of an effect never asked)"
-            )
+            self.fail("HTTP driver received an unknown or repeated effect tag");
+            return;
         };
         #[cfg(test)]
         if let (Plant::DropCompletion { nth }, Op::Recv { .. }) = (self.plant, &op) {
@@ -585,22 +721,29 @@ impl<'a> Loop<'a> {
                 return;
             }
         }
-        match (op, done) {
+        match (op, crate::NetDone::classify(done)) {
             (Op::Resolve { conn, connect: true }, done) => {
                 if !self.opening(conn) {
                     // Closed while it resolved.
                     return;
                 }
                 let why = match done {
-                    Done::Resolved(at) if !at.is_empty() => {
-                        let mut rest = VecDeque::with_capacity_in(at.len(), self.alloc);
-                        rest.extend(at);
-                        return self.connect(conn, rest, String::new_in(self.alloc));
+                    NetDone::Resolved(at) if at.len() > ADDRESS_LIMIT => self.text("too many resolved addresses"),
+                    NetDone::Resolved(at) => {
+                        let mut rest = at.into_iter();
+                        if let Some(first) = rest.next() {
+                            return self.connect(conn, first, rest, String::new_in(self.alloc));
+                        }
+                        self.text("the name resolved to no address")
                     }
-                    Done::Resolved(_) => self.text("the name resolved to no address"),
-                    Done::Unresolved(unresolved) => self.said(&unresolved),
-                    Done::Failed(error) => self.text(&error.0),
-                    done => unexpected("a connect's resolve", &done),
+                    NetDone::Unresolved(unresolved) => blaze_own::text::format(self.alloc, core::format_args!("{unresolved}")),
+                    NetDone::Failed(error) => self.text(&error.0),
+                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
+                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp => {
+                        self.text("unexpected completion resolving HTTP connection")
+                    }
                 };
                 self.conns.remove(&conn);
                 self.client.complete(Completion::ConnectFailed { conn, why });
@@ -610,15 +753,33 @@ impl<'a> Loop<'a> {
                     return;
                 }
                 let completion = match done {
-                    Done::Resolved(at) => Completion::Resolved { conn, addresses: at.iter().map(SocketAddr::ip).collect_in(self.alloc) },
-                    Done::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: self.said(&unresolved) },
-                    Done::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
-                    done => unexpected("a proxy's resolve", &done),
+                    NetDone::Resolved(at) if at.len() > ADDRESS_LIMIT => {
+                        Completion::ResolveFailed { conn, why: self.text("too many resolved addresses") }
+                    }
+                    NetDone::Resolved(at) => {
+                        let mut addresses = Scratch::new(self.alloc);
+                        if let Err(why) = addresses.try_extend_from_iter(at.iter().map(SocketAddr::ip)) {
+                            self.failure = Some(IoError(std::format!("HTTP proxy resolution: {why}")));
+                            return;
+                        }
+                        Completion::Resolved { conn, addresses }
+                    }
+                    NetDone::Unresolved(unresolved) => Completion::ResolveFailed {
+                        conn,
+                        why: blaze_own::text::format(self.alloc, core::format_args!("{unresolved}")),
+                    },
+                    NetDone::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
+                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
+                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp => {
+                        Completion::ResolveFailed { conn, why: self.text("unexpected proxy resolve completion") }
+                    }
                 };
                 self.client.complete(completion);
             }
-            (Op::Connect { conn, at, rest, mut tried }, done) => match done {
-                Done::Connected { conn: socket } => {
+            (Op::Connect { conn, at, mut rest, mut tried }, done) => match done {
+                NetDone::Connected(socket) => {
                     if self.opening(conn) {
                         let open = Slot::Open { socket, recv: std::vec::Vec::new(), send: std::vec::Vec::new() };
                         self.conns.insert(conn, open);
@@ -628,30 +789,47 @@ impl<'a> Loop<'a> {
                         self.hangup(socket);
                     }
                 }
-                Done::Failed(error) => {
+                NetDone::Failed(error) => {
                     if !self.opening(conn) {
                         return;
                     }
                     if !tried.is_empty() {
                         tried.push_str("; ");
                     }
-                    // Writing to a `String` never fails.
-                    _ = write!(tried, "{at}: {error}");
-                    self.connect(conn, rest, tried);
+                    // Bound diagnostics per address, including driver-supplied error text.
+                    blaze_own::text::format_into(&mut tried, core::format_args!("{at}: {:.256}", error.0));
+                    if let Some(next) = rest.next() {
+                        self.connect(conn, next, rest, tried);
+                    } else {
+                        self.conns.remove(&conn);
+                        self.client.complete(Completion::ConnectFailed { conn, why: tried });
+                    }
                 }
-                done => unexpected("a connect", &done),
+                NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                    | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Sent(_)
+                    | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                    self.conns.remove(&conn);
+                    let why = self.text("unexpected HTTP connect completion");
+                    self.client.complete(Completion::ConnectFailed { conn, why });
+                }
             },
             (Op::Send { conn }, done) => {
                 if self.open(conn).is_none() {
                     return;
                 }
                 let completion = match done {
-                    Done::Sent(spent) => {
+                    NetDone::Sent(spent) => {
                         self.keep_send(conn, spent);
                         Completion::Sent { conn }
                     }
-                    Done::Broken { error, .. } | Done::Failed(error) => Completion::Broken { conn, why: self.text(&error.0) },
-                    done => unexpected("a send", &done),
+                    NetDone::Broken(error) | NetDone::Failed(error) => Completion::Broken { conn, why: self.text(&error.0) },
+                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
+                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                        Completion::Broken { conn, why: self.text("unexpected HTTP send completion") }
+                    }
                 };
                 self.client.complete(completion);
             }
@@ -662,32 +840,54 @@ impl<'a> Loop<'a> {
                 match done {
                     // Lent to the client, then back as the connection's next receive's buffer:
                     // empty means the peer closed.
-                    Done::Read(bytes) => {
+                    NetDone::Read(bytes) if bytes.len() > RECV_MOST => {
+                        let why = self.text("HTTP receive exceeded the requested size");
+                        self.client.complete(Completion::Broken { conn, why });
+                    }
+                    NetDone::Read(bytes) => {
                         self.client.received(conn, &bytes);
                         self.keep_recv(conn, bytes);
                     }
-                    Done::Broken { error, .. } | Done::Failed(error) => {
+                    NetDone::Broken(error) | NetDone::Failed(error) => {
                         let why = self.text(&error.0);
                         self.client.complete(Completion::Broken { conn, why });
                     }
-                    done => unexpected("a receive", &done),
+                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                        | NetDone::Accepted(_) | NetDone::Sent(_) | NetDone::Connected(_)
+                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                        let why = self.text("unexpected HTTP receive completion");
+                        self.client.complete(Completion::Broken { conn, why });
+                    }
                 }
             }
             // A hangup's one failure is a socket already gone, which is what it asked.
-            (Op::Hangup, Done::HungUp | Done::Failed(_)) => {}
-            (Op::Timer { due }, Done::Fired) => {
+            (Op::Hangup, NetDone::HungUp | NetDone::Failed(_)) => {}
+            (Op::Timer { due }, NetDone::Fired) => {
                 if self.armed == Some(due) {
                     self.armed = None;
                 }
             }
-            (Op::Sleep { key }, Done::Fired) => self.told.push_back(Told::Woke(key)),
-            (op, done) => panic!("blaze-http's driver: {op:?} completed with {done:?}, which blaze-core's effect never gives"),
+            (Op::Sleep { key }, NetDone::Fired) => {
+                if self.told.len() < EFFECT_LIMIT {
+                    self.report(Told::Woke(key));
+                } else {
+                    self.fail("HTTP driver result queue full on wake");
+                }
+            }
+            (Op::Hangup, NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_) | NetDone::Sent(_)
+                | NetDone::Broken(_) | NetDone::Resolved(_) | NetDone::Unresolved(_))
+            | (Op::Timer { .. } | Op::Sleep { .. },
+                NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
+                    | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
+                    | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Failed(_)) => {
+                self.fail("unexpected HTTP timer or hangup completion");
+            }
         }
     }
-}
-
-fn unexpected(what: &str, done: &Done) -> ! {
-    panic!("blaze-http's driver: {what} completed with {done:?}, which blaze-core's effect never gives")
 }
 
 /// Maximum payload size accepted by [`Handle::send_udp`] (fits a `BLZP` `HAVE` datagram).
@@ -705,7 +905,6 @@ const TAG_UDP_SEND_BASE: u64 = UDP_BASE + 2;
 const PROBE_SLOTS: Slots = Slots { most: 16, size: 64 };
 
 /// One request's answer, collected whole on the driver's thread ([`Handle::fetch`]).
-#[derive(Debug)]
 pub enum Fetched<'a> {
     /// `url` answered (after redirects) with `status`, `headers` and all of `body`.
     Answered {
@@ -717,6 +916,17 @@ pub enum Fetched<'a> {
     Failed(Error<'a>),
     /// The asker's deadline passed first.
     TimedOut,
+}
+
+impl fmt::Debug for Fetched<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Answered { status, body, .. } => f.debug_struct("Answered")
+                .field("status", status).field("body_len", &body.len()).finish_non_exhaustive(),
+            Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+            Self::TimedOut => f.write_str("TimedOut"),
+        }
+    }
 }
 
 /// Unified event delivered by a [`Handle`] spawned with [`Handle::spawn_with_peer`].
@@ -832,13 +1042,11 @@ enum CollectTo {
     Unified,
 }
 
-/// The head of a collected answer: its url, status and headers.
-type Head = (String<SharedAlloc<'static>>, u16, Vec<(String<SharedAlloc<'static>>, String<SharedAlloc<'static>>), SharedAlloc<'static>>);
-
 /// What an asker of a [`Handle`] gets its request's events by.
 enum Asker {
     Events(Sender<Event<'static>>),
-    Collect { key: u64, to: CollectTo, head: Option<Head>, body: Vec<u8, SharedAlloc<'static>> },
+    /// Collect directly in the outgoing answer once its head arrives.
+    Collect { key: u64, to: CollectTo, response: Option<Fetched<'static>> },
 }
 
 /// What a [`Handle`]'s askers post to its thread.
@@ -869,8 +1077,6 @@ struct Shared {
 struct Owner {
     shared: Arc<Shared, SharedAlloc<'static>>,
     ids: AtomicU64,
-    /// The client's: what the handle makes for an asker (a collected body) is in it.
-    alloc: SharedAlloc<'static>,
 }
 
 impl Drop for Owner {
@@ -909,26 +1115,18 @@ impl Handle {
         // (`START_WAIT`) and returned its own error.
         let thread = crate::driver_thread("blaze-http h1").spawn(move || {
             // No file effect is asked: the root is never read.
-            let mut driver = match effects::native(std::path::Path::new("/"), 1) {
-                Ok(it) => it,
+            let start = || {
+                let mut driver = effects::native(std::path::Path::new("/"), 1).map_err(SpawnError::Driver)?;
+                let waker = driver.waker().ok_or(SpawnError::NoWaker)?;
+                let peer = peer.map(|cfg| PeerState::new(&mut driver, cfg, most)).transpose()?;
+                Ok((driver, waker, peer))
+            };
+            let (mut driver, waker, peer) = match start() {
+                Ok(started) => started,
                 Err(error) => {
-                    _ = ready_to.send(Err(SpawnError::Driver(error)));
+                    mailbox::deliver(&ready_to, Err(error));
                     return;
                 }
-            };
-            let Some(waker) = driver.waker() else {
-                _ = ready_to.send(Err(SpawnError::NoWaker));
-                return;
-            };
-            let peer = match peer {
-                None => None,
-                Some(cfg) => match PeerState::new(&mut driver, cfg, most) {
-                    Ok(it) => Some(it),
-                    Err(error) => {
-                        _ = ready_to.send(Err(error));
-                        return;
-                    }
-                },
             };
             let shared = Arc::new_in(Shared { inbox: Inbox::new(waker), retries: AtomicU64::new(0) }, alloc);
             if ready_to.send(Ok(Arc::clone(&shared))).is_err() {
@@ -945,7 +1143,7 @@ impl Handle {
             Ok(None) => return Err(SpawnError::Ended),
             Err(unanswered) => return Err(SpawnError::TimedOut(unanswered)),
         };
-        let owner = Owner { shared, ids: AtomicU64::new(0), alloc };
+        let owner = Owner { shared, ids: AtomicU64::new(0) };
         Ok(Handle { owner: Arc::new_in(owner, alloc) })
     }
 
@@ -971,16 +1169,17 @@ impl Handle {
 
     /// Starts `request`, collected whole on the driver's thread and handed to `to` as `key`'s
     /// [`Fetched`], [`Fetched::TimedOut`] once `within` passes first. `to` is an unbounded
-    /// channel (`blaze_core::chan::unbounded`): the driver's thread never waits to hand over.
+    /// channel (`blaze_core::chan::unbounded`). A full bounded channel loses the reply.
+    /// Whole-response collection accepts at most 1 GiB, or the request's smaller limit.
     pub fn fetch(&self, request: Request<'static>, within: Duration, key: u64, to: &Sender<(u64, Fetched<'static>)>) {
         let id = self.id();
-        let asker = Asker::Collect { key, to: CollectTo::Direct(to.clone()), head: None, body: Vec::new_in(self.owner.alloc) };
+        let asker = Asker::Collect { key, to: CollectTo::Direct(to.clone()), response: None };
         self.owner.shared.inbox.post(Message::Ask { id, request, within: Some(within), asker });
     }
 
     /// Starts a WAN or LAN peer request on a [`Handle`] spawned with [`Handle::spawn_with_peer`],
     /// delivering [`FetchEvent::Http`] to the unified event channel and enabling cancellation via
-    /// [`Handle::cancel_fetch`].
+    /// [`Handle::cancel_fetch`]. Collection has the same 1 GiB ceiling as [`Handle::fetch`].
     pub fn fetch_for_race(&self, request: Request<'static>, within: Duration, key: u64, peer: bool) {
         let id = self.id();
         self.owner.shared.inbox.post(Message::AskPeer { id, key, peer, request, within });
@@ -1001,9 +1200,8 @@ impl Handle {
             return;
         }
         let mut bytes = [0u8; MAX_UDP_PAYLOAD];
-        if let Some(dst) = bytes.get_mut(..payload.len()) {
-            dst.copy_from_slice(payload);
-        }
+        let Some(dst) = bytes.get_mut(..payload.len()) else { return };
+        dst.copy_from_slice(payload);
         let t0 = targets.first().copied();
         let t1 = targets.get(1).copied();
         if t0.is_none() {
@@ -1113,7 +1311,11 @@ impl PeerState {
             let mut batch = Batch::new();
             batch.push(dest, Ecn::NotEct, payload);
             let tag = Tag(self.next_send_tag);
-            self.next_send_tag = self.next_send_tag.saturating_add(1);
+            let Some(next) = self.next_send_tag.checked_add(1) else {
+                self.probe_fault(false, "UDP send tags exhausted");
+                return;
+            };
+            self.next_send_tag = next;
             effects.push(Effect::SendTo { sock, batch, tag });
         }
     }
@@ -1123,13 +1325,16 @@ impl PeerState {
     /// probing, told once ([`FetchEvent::ProbeStopped`]).
     fn udp_done(&mut self, completion: effects::Completion, effects: &mut std::vec::Vec<Effect>) {
         let effects::Completion { tag, done } = completion;
-        let why = match (tag == TAG_UDP_RECV, done) {
-            (true, Done::Datagrams(mut batch)) => {
+        let why = match (tag == TAG_UDP_RECV, crate::NetDone::classify(done)) {
+            (true, NetDone::Datagrams(mut batch)) => {
+                if crate::check_batch(&batch, PROBE_SLOTS).is_none() {
+                    self.probe_fault(true, "invalid LAN probe receive batch");
+                    return;
+                }
                 for (head, raw) in batch.each() {
                     // A datagram of another size is no `HAS` reply: not this probe's answer.
                     if let Ok(arr) = <&[u8; MAX_UDP_REPLY]>::try_from(raw) {
-                        // Unbounded: never full; a receiver gone wants nothing more.
-                        _ = self.events.try_send(FetchEvent::Datagram { from: head.peer, bytes: *arr });
+                        mailbox::try_deliver(&self.events, FetchEvent::Datagram { from: head.peer, bytes: *arr });
                     }
                 }
                 batch.clear();
@@ -1138,20 +1343,33 @@ impl PeerState {
                 }
                 return;
             }
-            (true, Done::DatagramsFailed { error, .. }) => ProbeStopped::Recv(*error),
-            (false, Done::SentDatagrams(_)) => return,
-            (false, Done::DatagramsFailed { error, .. }) => ProbeStopped::Send(*error),
-            (_, done) => unexpected("the LAN probe socket's effect", &done),
+            (true, NetDone::DatagramsFailed { error, .. }) => ProbeStopped::Recv(*error),
+            (false, NetDone::SentDatagrams(_)) => return,
+            (false, NetDone::DatagramsFailed { error, .. }) => ProbeStopped::Send(*error),
+            (true, NetDone::SentDatagrams(_))
+            | (false, NetDone::Datagrams(_))
+            | (true | false, NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
+                | NetDone::Connected(_) | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp
+                | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Fired
+                | NetDone::Failed(_)) => {
+                self.probe_fault(tag == TAG_UDP_RECV, "unexpected LAN probe completion");
+                return;
+            }
         };
         self.stop_probing(why);
+    }
+
+    fn probe_fault(&mut self, recv: bool, why: &str) {
+        let UdpState::Ready { sock } = self.udp else { return };
+        let error = DgramError { sock, local: None, peer: None, errno: None, why: why.into() };
+        self.stop_probing(if recv { ProbeStopped::Recv(error) } else { ProbeStopped::Send(error) });
     }
 
     /// Probing stops for `why`, told once on `events`.
     fn stop_probing(&mut self, why: ProbeStopped) {
         if let UdpState::Ready { sock } = self.udp {
             self.udp = UdpState::Stopped { sock };
-            // Unbounded: never full; a receiver gone wants nothing more.
-            _ = self.events.try_send(FetchEvent::ProbeStopped { why });
+            mailbox::try_deliver(&self.events, FetchEvent::ProbeStopped { why });
         }
     }
 }
@@ -1180,14 +1398,18 @@ fn bind_probe(driver: &mut impl Driver, at: SocketAddr) -> Result<Dgram, UdpBind
     loop {
         driver.poll(&mut done, until);
         if let Some(completion) = done.pop() {
-            assert!(
-                done.is_empty() && completion.tag == TAG_UDP_BIND,
-                "blaze-http's driver: {completion:?} came for the probe socket's bind, the one effect asked"
-            );
-            return match completion.done {
-                Done::Bound { sock, .. } => Ok(sock),
-                Done::Failed(error) => Err(UdpBindWhy::Refused(error)),
-                done => unexpected("the LAN probe socket's bind", &done),
+            if !done.is_empty() || completion.tag != TAG_UDP_BIND {
+                return Err(UdpBindWhy::Refused(IoError("unexpected LAN bind effect tag or count".into())));
+            }
+            return match crate::NetDone::classify(completion.done) {
+                NetDone::Bound { sock, .. } => Ok(sock),
+                NetDone::Failed(error) => Err(UdpBindWhy::Refused(error)),
+                NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
+                    | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
+                    | NetDone::Unresolved(_) | NetDone::Fired | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } => {
+                    Err(UdpBindWhy::Refused(IoError("unexpected LAN bind completion".into())))
+                }
             };
         }
         if until.passed(driver.now()) {
@@ -1208,7 +1430,7 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
     let mut askers: BTreeMap<RequestId, Asker, SharedAlloc<'static>> = BTreeMap::new_in(alloc);
     let mut sleeps: BTreeMap<u64, Sender<()>, SharedAlloc<'static>> = BTreeMap::new_in(alloc);
     let mut next_sleep = 0u64;
-    let mut messages = Vec::new_in(alloc);
+    let mut messages = Scratch::new(alloc);
     // `std` vectors: `Driver::submit` and `Driver::poll` take them.
     let mut effects = std::vec::Vec::new();
     let mut done = std::vec::Vec::new();
@@ -1216,16 +1438,23 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
         ps.first_recv(&mut effects);
     }
     loop {
-        shared.inbox.take(&mut messages);
-        for message in messages.drain(..) {
+        shared.inbox.take_batch(&mut messages);
+        if shared.inbox.overloaded() {
+            core.fail("HTTP driver inbox overloaded");
+        }
+        while let Some(message) = messages.pop() {
             match message {
-                Message::Ask { id, request, within, asker } => {
+                Message::Ask { id, mut request, within, asker } => {
+                    if matches!(&asker, Asker::Collect { .. }) {
+                        request.most = request.most.min(COLLECT_LIMIT);
+                    }
                     askers.insert(id, asker);
                     core.ask(id, request, within.map(|it| driver.now().saturating_add(it)));
                 }
-                Message::AskPeer { id, key, peer: is_peer, request, within } => {
+                Message::AskPeer { id, key, peer: is_peer, mut request, within } => {
+                    request.most = request.most.min(COLLECT_LIMIT);
                     let until = Some(driver.now().saturating_add(within));
-                    askers.insert(id, Asker::Collect { key, to: CollectTo::Unified, head: None, body: Vec::new_in(alloc) });
+                    askers.insert(id, Asker::Collect { key, to: CollectTo::Unified, response: None });
                     if let Some(ps) = peer.as_mut() {
                         ps.key_to_req.insert(key, (is_peer, id));
                         if is_peer {
@@ -1243,14 +1472,14 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
                     core.cancel(id);
                 }
                 Message::CancelKey { key } => {
-                    if let Some(ps) = peer.as_mut()
-                        && let Some((is_peer, id)) = ps.key_to_req.remove(&key)
-                    {
-                        askers.remove(&id);
-                        if is_peer {
-                            ps.peer_loop.cancel(id);
-                        } else {
-                            core.cancel(id);
+                    if let Some(ps) = peer.as_mut() {
+                        if let Some((is_peer, id)) = ps.key_to_req.remove(&key) {
+                            askers.remove(&id);
+                            if is_peer {
+                                ps.peer_loop.cancel(id);
+                            } else {
+                                core.cancel(id);
+                            }
                         }
                     }
                 }
@@ -1262,39 +1491,57 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
                     }
                 }
                 Message::Sleep { after, woke } => {
-                    sleeps.insert(next_sleep, woke);
-                    core.sleep(next_sleep, after);
-                    next_sleep += 1;
+                    if let Some(next) = next_sleep.checked_add(1) {
+                        sleeps.insert(next_sleep, woke);
+                        core.sleep(next_sleep, after);
+                        next_sleep = next;
+                    } else {
+                        core.fail("HTTP driver exhausted sleep keys");
+                    }
                 }
                 Message::Stop => {
-                    if let Some(ps) = peer.as_ref()
-                        && let UdpState::Ready { sock } | UdpState::Stopped { sock } = ps.udp
-                    {
-                        effects.push(Effect::Unbind { sock, tag: Tag(ps.next_send_tag) });
-                        driver.submit(&mut effects);
+                    shared.inbox.stop();
+                    if let Some(ps) = peer.as_ref() {
+                        if let UdpState::Ready { sock } | UdpState::Stopped { sock } = ps.udp {
+                            effects.push(Effect::Unbind { sock, tag: Tag(ps.next_send_tag) });
+                            driver.submit(&mut effects);
+                        }
                     }
                     return;
                 }
             }
         }
         let now = driver.now();
-        core.step(now, &mut effects);
-        while let Some(told) = core.next_told() {
-            let (unified, keys) = match peer.as_mut() {
-                Some(ps) => (Some(&ps.events), Some(&mut ps.key_to_req)),
-                None => (None, None),
-            };
-            tell(&mut core, &mut askers, &mut sleeps, unified, keys, told);
-        }
+        core.step_with(now, &mut effects, |core| {
+            while let Some(told) = core.next_told() {
+                let (unified, keys) = match peer.as_mut() {
+                    Some(ps) => (Some(&ps.events), Some(&mut ps.key_to_req)),
+                    None => (None, None),
+                };
+                tell(core, &mut askers, &mut sleeps, unified, keys, told);
+            }
+        });
         let mut retries = core.retries().idempotent;
         if let Some(ps) = peer.as_mut() {
-            ps.peer_loop.step(now, &mut effects);
-            while let Some(told) = ps.peer_loop.next_told() {
-                tell(&mut ps.peer_loop, &mut askers, &mut sleeps, Some(&ps.events), Some(&mut ps.key_to_req), told);
-            }
+            ps.peer_loop.step_with(now, &mut effects, |core| {
+                while let Some(told) = core.next_told() {
+                    tell(core, &mut askers, &mut sleeps, Some(&ps.events), Some(&mut ps.key_to_req), told);
+                }
+            });
             retries = retries.saturating_add(ps.peer_loop.retries().idempotent);
         }
         shared.retries.store(retries, Ordering::Relaxed);
+        if let Some(fault) = core.failure().or_else(|| peer.as_ref().and_then(|ps| ps.peer_loop.failure())) {
+            let why = fault.0.clone();
+            shared.inbox.stop();
+            loop {
+                let Some(id) = askers.keys().next().copied() else { break };
+                let error = core.driver_error(core.text(""), &why);
+                let failed = Told::Event(Event::Failed { request: id, error });
+                tell(&mut core, &mut askers, &mut sleeps, peer.as_ref().map(|ps| &ps.events), None, failed);
+            }
+            return;
+        }
         driver.submit(&mut effects);
         let deadline = match peer.as_ref() {
             Some(ps) => core.deadline().min(ps.peer_loop.deadline()),
@@ -1322,7 +1569,7 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
             match peer.as_mut() {
                 Some(ps) if ps.peer_loop.owns(completion.tag) => ps.peer_loop.complete(completion),
                 Some(ps) if completion.tag.0 >= UDP_BASE => ps.udp_done(completion, &mut effects),
-                _ => panic!("blaze-http's driver thread: {completion:?} names no effect it asked"),
+                Some(_) | None => core.fail("HTTP driver received an unowned completion"),
             }
         }
     }
@@ -1337,7 +1584,8 @@ fn tell(
     key_to_req: Option<&mut BTreeMap<u64, (bool, RequestId), SharedAlloc<'static>>>,
     told: Told<'static>,
 ) {
-    let alloc = core.alloc;
+    // Both loops collect in the handle's allocator, including LAN peer answers.
+    let alloc = *askers.allocator();
     let id = match &told {
         Told::Event(event) => event.request(),
         Told::TimedOut(id) => *id,
@@ -1345,58 +1593,63 @@ fn tell(
             if let Some(woke) = sleeps.remove(key) {
                 // A sleeper that went away has nothing to wake; its one slot is empty, so the
                 // loop's thread never waits here.
-                _ = woke.try_send(());
+                mailbox::try_deliver(&woke, ());
             }
             return;
         }
     };
-    let ends = !matches!(&told, Told::Event(event) if !event.ends());
+    let mut ends = !matches!(&told, Told::Event(event) if !event.ends());
     let Some(asker) = askers.get_mut(&id) else { return };
     let mut ended_key = None;
     match (asker, told) {
         // An asker that went away has posted its cancel, which the loop reads next.
-        (Asker::Events(events), Told::Event(event)) => _ = events.send(event),
-        (Asker::Events(_), _) => {}
-        (Asker::Collect { key, to, head, body }, told) => {
+        (Asker::Events(events), Told::Event(event)) => mailbox::deliver(events, event),
+        (Asker::Events(_), Told::TimedOut(_) | Told::Woke(_)) => {}
+        (Asker::Collect { key, to, response }, told) => {
             let fetched = match told {
                 Told::Event(Event::Head { url, status, headers, .. }) => {
-                    *head = Some((url, status, headers));
+                    *response = Some(Fetched::Answered { url, status, headers, body: Vec::new_in(alloc) });
                     None
                 }
-                Told::Event(Event::Body { mut bytes, .. }) => {
-                    let len = bytes.len();
-                    body.append(&mut bytes);
-                    core.consumed(id, len);
-                    None
-                }
-                Told::Event(Event::Done { .. }) => match head.take() {
-                    Some((url, status, headers)) => {
-                        Some(Fetched::Answered { url, status, headers, body: mem::replace(body, Vec::new_in(alloc)) })
+                Told::Event(Event::Body { bytes, .. }) => match response.as_mut() {
+                    Some(Fetched::Answered { url, body, .. }) => {
+                        let len = bytes.len();
+                        let fits = body.len().checked_add(len)
+                            .is_some_and(|n| u64::try_from(n).is_ok_and(|n| n <= COLLECT_LIMIT));
+                        if fits && body.try_extend_from_slice(&bytes).is_ok() {
+                            core.consumed(id, len);
+                            None
+                        } else {
+                            core.cancel(id);
+                            ends = true;
+                            let url = mem::replace(url, String::new_in(alloc));
+                            Some(Fetched::Failed(core.driver_error(url, "HTTP response collection exceeded available space")))
+                        }
                     }
-                    None => panic!("blaze-http's client ended {id:?} with no head: its event order is Head, Body..., Done"),
+                    None | Some(Fetched::Failed(_) | Fetched::TimedOut) => {
+                        core.cancel(id);
+                        ends = true;
+                        Some(Fetched::Failed(core.driver_error(core.text(""), "HTTP response body arrived before its head")))
+                    }
                 },
+                Told::Event(Event::Done { .. }) => response.take().or_else(|| {
+                    Some(Fetched::Failed(core.driver_error(core.text(""), "HTTP response ended without a head")))
+                }),
                 Told::Event(Event::Failed { error, .. }) => Some(Fetched::Failed(error)),
                 Told::TimedOut(_) => Some(Fetched::TimedOut),
                 Told::Woke(_) => None,
             };
             if let Some(fetched) = fetched {
                 match to {
-                    CollectTo::Direct(to) => match to.try_send((*key, fetched)) {
-                        // A reader that is gone wants nothing more.
-                        Ok(()) | Err(chan::TrySendError::Disconnected(_)) => {}
-                        Err(chan::TrySendError::Full(_)) => panic!(
-                            "blaze-http's driver: the channel {id:?}'s answer goes to is full; `Handle::fetch` takes an unbounded one (`chan::unbounded`), so the driver's thread never waits on an asker"
-                        ),
-                    },
+                    CollectTo::Direct(to) => mailbox::try_deliver(to, (*key, fetched)),
                     CollectTo::Unified => {
                         if let Some(events) = unified {
-                            // Unbounded: never full; a receiver gone wants nothing more.
-                            _ = events.try_send(FetchEvent::Http { key: *key, fetched });
+                            mailbox::try_deliver(events, FetchEvent::Http { key: *key, fetched });
                         }
                     }
                 }
             }
-            if ends {
+            if ends && matches!(to, CollectTo::Unified) {
                 ended_key = Some(*key);
             }
         }
@@ -1404,7 +1657,9 @@ fn tell(
     if ends {
         askers.remove(&id);
         if let (Some(key), Some(map)) = (ended_key, key_to_req) {
-            map.remove(&key);
+            if map.get(&key).is_some_and(|(_, current)| *current == id) {
+                map.remove(&key);
+            }
         }
     }
 }

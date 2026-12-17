@@ -15,20 +15,20 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
-        filled, for_each_use, incoming, push_bin, push_emit_val, push_icmp_emit, push_iconst, push_jump_emit,
-        push_raw_inst, reachable,
+        for_each_use, incoming, push_bin, push_emit_val, push_icmp_emit, push_iconst, push_jump_emit,
+        push_raw_inst, push_unary_emit, reachable, removable, trivial,
     },
+    stream_fusion::{known_defined, strict_operands},
     at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{compare, iconst_value, mask, sext, wide_value},
+    arith::{compare, mask, sext},
     verify,
 };
 
@@ -164,6 +164,7 @@ fn branch_budget(target: IfConvTarget, taken_permille: u16) -> BranchBudget {
 enum FindOutcome {
     Matched {
         pat: IfPattern,
+        freeze_control: bool,
         predictable_preserved: u32,
     },
     Done {
@@ -171,10 +172,10 @@ enum FindOutcome {
     },
 }
 
-struct AppliedPattern<A: Allocator> {
+struct AppliedPattern<'a, A: Allocator> {
     func: Func<A>,
     reductions_canonicalized: u32,
-    taken_by_block: Vec<u16, A>,
+    taken_by_block: crate::GuardedVec<'a, u16>,
 }
 
 #[inline]
@@ -184,7 +185,8 @@ fn is_zero_cost_const(op: Op) -> bool {
 
 #[inline]
 fn is_speculable_pure(op: Op, flags: Flags) -> bool {
-    if op.info().flags.meanings_only(flags).0 != 0 {
+    // Speculation must first satisfy DCE's exhaustive effect classification.
+    if !removable(op) || op.info().flags.meanings_only(flags).0 != 0 {
         return false;
     }
     matches!(
@@ -246,9 +248,29 @@ fn is_speculable_pure(op: Op, flags: Flags) -> bool {
             | Op::PtrAdd
             | Op::PtrAddr
             | Op::PtrWithAddr
-            | Op::Expose
-            | Op::FromExposed
     )
+}
+
+/// Speculates a pure arm instruction unconditionally into `head`, stripping all promise/hint
+/// flags (`INBOUNDS`, `NSW`, `NUW`, `EXACT`, fast-math, etc.) so execution on an untaken path
+/// cannot introduce UB. `is_speculable_pure` guarantees no meaning flags are set.
+#[inline]
+fn speculate_arm_inst<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    val_map: &[u32],
+    func: &mut Func<A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
+) -> Result<u32, SimplifyError> {
+    let Some((op, &flags)) = view.checked_op(inst).zip(view.flags.get(inst)) else {
+        return Err(SimplifyError::Refused { inst, what: "invalid if-conversion arm instruction" });
+    };
+    if !is_speculable_pure(op, Flags(flags)) {
+        return Err(SimplifyError::Refused { inst, what: "unsafe speculation of an if-conversion arm" });
+    }
+    let mapped = copy_remapped_with_fixups(view, inst, val_map, None, func, fixups);
+    set_at(&mut func.flags, to_idx(mapped), Flags::NONE.0);
+    Ok(mapped)
 }
 
 #[inline]
@@ -333,7 +355,7 @@ fn push_select_emit<A: Allocator>(
     cond: EmitVal,
     t_val: EmitVal,
     f_val: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     func: &mut Func<A>,
 ) -> u32 {
     let at = to_u32(func.extra.len());
@@ -343,15 +365,15 @@ fn push_select_emit<A: Allocator>(
     push_raw_inst(func, Op::Select, Flags::NONE, ty, at)
 }
 
-struct SwitchEmitCtx<'a, A: Allocator> {
+struct SwitchEmitCtx<'a, 's, A: Allocator> {
     scrut: EmitVal,
     scrut_ty: Ty,
     cond_cache: [Option<EmitVal>; MAX_SWITCH_CASES],
-    fixups: &'a mut Vec<ValFixup, A>,
+    fixups: &'a mut crate::GuardedVec<'s, ValFixup>,
     func: &'a mut Func<A>,
 }
 
-impl<A: Allocator> SwitchEmitCtx<'_, A> {
+impl<A: Allocator> SwitchEmitCtx<'_, '_, A> {
     /// Emits `Select(icmp(cc, scrut, imm), t_val, f_val)`, skipping when `t_val == f_val` and
     /// caching the comparison in `cond_cache[slot]` across differing join parameters.
     fn sel_cmp(
@@ -396,6 +418,11 @@ fn try_match_switch(
 ) -> Option<SwitchPattern> {
     let at = to_idx(at_u32(view.data, term));
     let scrut = at_u32(view.extra, at);
+    // The select tree may compare the scrutinee repeatedly. Each use of
+    // Uninit may choose different bits, unlike the original single dispatch.
+    if view.op(to_idx(scrut)) == Op::Uninit {
+        return None;
+    }
     let scrut_ty = Ty(at_u16(view.tys, to_idx(scrut)));
     let scrut_bits = scrut_ty.bits(64);
     if !scrut_ty.is_scalar() || !scrut_ty.is_int() || !(8..=64).contains(&scrut_bits) {
@@ -560,34 +587,53 @@ fn find_if_pattern<A: Allocator + Copy>(
     alloc: A,
 ) -> FindOutcome {
     let blocks = view.blocks();
-    let len = view.len();
     if blocks < 2 {
         return FindOutcome::Done { predictable_preserved: 0 };
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let inst_block = super::dce::scratch_owners(view, wave_alloc);
+    let mut escapes = super::scratch_filled(blocks, false, wave_alloc);
+    let mut first_pred = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut multiple_preds = super::scratch_filled(blocks, false, wave_alloc);
+    for (inst, &owner) in inst_block.iter().enumerate() {
+        let mut valid = true;
+        for_each_use(view, inst, |v| {
+            let Some(&def) = inst_block.get(to_idx(v)) else {
+                valid = false;
+                return;
+            };
+            if def != owner {
+                if let Some(slot) = escapes.get_mut(to_idx(def)) {
+                    *slot = true;
+                } else {
+                    valid = false;
+                }
+            }
+        });
+        if !valid {
+            return FindOutcome::Done { predictable_preserved: 0 };
+        }
     }
     for b in 0..blocks {
         let b32 = to_u32(b);
-        for inst in view.block(Block(b32)) {
-            set_at(&mut inst_block, inst, b32);
-        }
         let term = view.terminator(Block(b32));
         each(view, term, |item| {
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb) {
-                    if p.as_slice().last() != Some(&b32) {
-                        p.push(b32);
+                if let Some(pred) = first_pred.get_mut(tb) {
+                    if *pred == NONE {
+                        *pred = b32;
+                    } else if *pred != b32 {
+                        set_at(&mut multiple_preds, tb, true);
                     }
                 }
             }
         });
     }
 
+    let defined = known_defined(view, |b| first_pred.get(b).copied().unwrap_or(NONE) != NONE, wave_alloc);
     let arm_ok = |head: u32,
                   arm: u32,
                   expected_argc: usize,
@@ -597,8 +643,8 @@ fn find_if_pattern<A: Allocator + Copy>(
         if arm == 0 || arm == head || view.block_kind(Block(arm)) != BlockKind::Normal {
             return None;
         }
-        let arm_preds = preds.get(to_idx(arm))?;
-        if arm_preds.len() != 1 || arm_preds.first().copied() != Some(head) {
+        let index = to_idx(arm);
+        if *escapes.get(index)? || *multiple_preds.get(index)? || *first_pred.get(index)? != head {
             return None;
         }
         let arm_params = view.params(Block(arm));
@@ -620,30 +666,25 @@ fn find_if_pattern<A: Allocator + Copy>(
             if !is_speculable_pure(op, Flags(at_u8(view.flags, inst))) {
                 return None;
             }
+            // An untaken arm must not newly observe unspecified bits. A scalar
+            // select forwards a value, but a vector mask reads selected lanes.
+            let mut safe = true;
+            strict_operands(view, inst, |v| safe &= defined.get(to_idx(v)).copied().unwrap_or(false));
+            if !safe {
+                return None;
+            }
+            if op == Op::Select && !defined.get(inst).copied().unwrap_or(false) {
+                let cond = at_u32(view.extra, to_idx(at_u32(view.data, inst)));
+                if Ty(at_u16(view.tys, to_idx(cond))).is_vector() {
+                    return None;
+                }
+            }
             if !is_zero_cost_const(op) {
                 non_const_insts += 1;
             }
         }
         if non_const_insts > max_insts {
             return None;
-        }
-        // Ensure no instruction or parameter defined inside `arm` is used directly in any other block.
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            if b32 == arm {
-                continue;
-            }
-            for inst in view.block(Block(b32)) {
-                let mut escaped = false;
-                for_each_use(view, inst, |v| {
-                    if at_u32(&inst_block, to_idx(v)) == arm {
-                        escaped = true;
-                    }
-                });
-                if escaped {
-                    return None;
-                }
-            }
         }
         let jat = to_idx(at_u32(view.data, term));
         let join = at_u32(view.extra, jat);
@@ -680,6 +721,7 @@ fn find_if_pattern<A: Allocator + Copy>(
         if term_op == Op::Switch {
             if let Some(sw) = try_match_switch(view, head, term, target.max_arm_raw_insts, &arm_ok) {
                 return FindOutcome::Matched {
+                    freeze_control: !defined.get(to_idx(sw.scrut)).copied().unwrap_or(false),
                     pat: IfPattern::Switch(sw),
                     predictable_preserved,
                 };
@@ -697,6 +739,10 @@ fn find_if_pattern<A: Allocator + Copy>(
         let budget = branch_budget(target, taken);
         let at = to_idx(at_u32(view.data, term));
         let cond = at_u32(view.extra, at);
+        // Multiple join parameters must all observe the same branch decision.
+        if view.op(to_idx(cond)) == Op::Uninit {
+            continue;
+        }
         let t_blk = at_u32(view.extra, at + 1);
         let t_argc = to_idx(at_u32(view.extra, at + 2));
         let e_at = at + 3 + t_argc;
@@ -711,6 +757,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                     && join_args_selectable(join, at + 3, e_at + 2)
                 {
                     return FindOutcome::Matched {
+                        freeze_control: !defined.get(to_idx(cond)).copied().unwrap_or(false),
                         pat: IfPattern::DirectSelect { head, cond, join },
                         predictable_preserved,
                     };
@@ -735,6 +782,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
+                        freeze_control: !defined.get(to_idx(cond)).copied().unwrap_or(false),
                         pat: IfPattern::Triangle {
                             head,
                             cond,
@@ -764,6 +812,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
+                        freeze_control: !defined.get(to_idx(cond)).copied().unwrap_or(false),
                         pat: IfPattern::Triangle {
                             head,
                             cond,
@@ -796,6 +845,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
+                        freeze_control: !defined.get(to_idx(cond)).copied().unwrap_or(false),
                         pat: IfPattern::Diamond {
                             head,
                             cond,
@@ -843,11 +893,12 @@ fn match_reduction_on_acc(func: &Func<impl Allocator>, val: u32, acc: u32, ty: T
 fn emit_switch_head<A: Allocator + Copy>(
     view: &View<'_>,
     sw: SwitchPattern,
+    freeze_control: bool,
     val_map: &mut [u32],
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     func: &mut Func<A>,
     alloc: A,
-) {
+) -> Result<(), SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     // Inline each distinct arm's pure body once into `head`, stripping promise/hint flags so
@@ -858,8 +909,7 @@ fn emit_switch_head<A: Allocator + Copy>(
         let a_params = view.params(Block(arm));
         let aterm = ar.end.saturating_sub(1);
         for inst in a_params.end..aterm {
-            let mapped = copy_remapped_with_fixups(view, inst, val_map, None, func, fixups);
-            set_at(&mut func.flags, to_idx(mapped), Flags::NONE.0);
+            let mapped = speculate_arm_inst(view, inst, val_map, func, fixups)?;
             set_at(val_map, inst, mapped);
         }
     }
@@ -885,7 +935,12 @@ fn emit_switch_head<A: Allocator + Copy>(
         set_at(&mut dense_order, slot, i);
     }
 
-    let scrut = resolve_val(val_map, sw.scrut);
+    // A select or block parameter can forward unspecified bits. All comparisons
+    // must observe the same value as the original single dispatch.
+    let mut scrut = resolve_val(val_map, sw.scrut);
+    if freeze_control {
+        scrut = EmitVal::New(push_unary_emit(func, Op::Freeze, sw.scrut_ty, scrut, fixups));
+    }
     let mut ctx = SwitchEmitCtx {
         scrut,
         scrut_ty: sw.scrut_ty,
@@ -969,70 +1024,33 @@ fn emit_switch_head<A: Allocator + Copy>(
     }
 
     push_jump_emit(ctx.func, sw.join, merged.as_slice(), ctx.fixups);
-}
-
-fn trivial_target(view: &View<'_>, inst: usize) -> u32 {
-    match view.op(inst) {
-        Op::Br => {
-            let mut o = view.operands(inst);
-            let cond = o.value();
-            let (then, otherwise) = (o.target(), o.target());
-            match constant_of(view, cond.0) {
-                Some(value) => {
-                    if value != 0 {
-                        0
-                    } else {
-                        1
-                    }
-                }
-                None if then.block == otherwise.block && then.args.0 == otherwise.args.0 => 0,
-                None => NONE,
-            }
-        }
-        Op::Switch => {
-            let mut o = view.operands(inst);
-            let scrutinee = o.value();
-            let Some(value) = constant_of(view, scrutinee.0) else {
-                return NONE;
-            };
-            let width = Ty(at_u16(view.tys, scrutinee.index())).bits(view.head.ptr_bits);
-            let _ = o.target();
-            let found = o
-                .cases(scrutinee)
-                .position(|(words, _)| wide_value(words, width) == value);
-            match found {
-                Some(case) => to_u32(case).saturating_add(1),
-                None => 0,
-            }
-        }
-        _ => NONE,
-    }
+    Ok(())
 }
 
 /// Remaps per-block PGO taken-permille biases across `dead` (`fold_trivial = true`) or
 /// `coalesce_cfg` (`fold_trivial = false`), preserving each surviving block's terminator bias.
-fn remap_taken_for_cleanup<A: Allocator + Copy>(
+fn remap_taken_for_cleanup<'a>(
     view: &View<'_>,
     taken: &[u16],
     fold_trivial: bool,
-    alloc: A,
-) -> Vec<u16, A> {
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> Result<crate::GuardedVec<'a, u16>, SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
-    let mut jump = filled(len, NONE, &alloc);
+    let mut jump = super::scratch_filled(len, NONE, wave_alloc);
     if fold_trivial {
         for b in 0..blocks {
             let end = view.terminator(Block(to_u32(b)));
-            let chosen = trivial_target(view, end);
+            let chosen = trivial(view, end);
             if chosen != NONE {
                 set_at(&mut jump, end, chosen);
             }
         }
     }
-    let reached = reachable(view, &jump, &alloc);
-    let into = incoming(view, &reached, &jump, &alloc);
-    let mut merge_next = filled(blocks, NONE, &alloc);
-    let mut merged_into_pred = filled(blocks, false, &alloc);
+    let reached = reachable(view, &jump, wave_alloc);
+    let into = incoming(view, &reached, &jump, wave_alloc)?;
+    let mut merge_next = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut merged_into_pred = super::scratch_filled(blocks, false, wave_alloc);
     for a in 0..blocks {
         if !reached.get(a).copied().unwrap_or(false) {
             continue;
@@ -1054,7 +1072,7 @@ fn remap_taken_for_cleanup<A: Allocator + Copy>(
             set_at(&mut merged_into_pred, b_idx, true);
         }
     }
-    let mut out: Vec<u16, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut out = super::scratch_vec(blocks, wave_alloc);
     for head in 0..blocks {
         if !reached.get(head).copied().unwrap_or(false)
             || merged_into_pred.get(head).copied().unwrap_or(false)
@@ -1077,17 +1095,17 @@ fn remap_taken_for_cleanup<A: Allocator + Copy>(
         };
         out.push(bias);
     }
-    out
+    Ok(out)
 }
 
-fn apply_if_pattern<A: Allocator + Copy>(
+fn apply_if_pattern<'a, A: Allocator + Copy>(
     view: &View<'_>,
     pat: IfPattern,
+    freeze_control: bool,
     taken_by_block: &[u16],
     alloc: A,
-) -> Result<AppliedPattern<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> Result<AppliedPattern<'a, A>, SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
     let mut func = view.to_func_in(alloc);
@@ -1101,8 +1119,8 @@ fn apply_if_pattern<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     let mut param_aliases = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(usize, u32)>| with alloc = wave_alloc { v.free() },
@@ -1129,9 +1147,14 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 set_at(&mut val_map, inst, mapped);
             }
 
+            let edge_args = |start: usize, count: usize| -> Result<&[u32], SimplifyError> {
+                let args = view.extra.get(start..).and_then(|tail| tail.get(..count))
+                    .ok_or(SimplifyError::Refused { inst: term, what: "truncated if-conversion edge arguments" })?;
+                Ok(args)
+            };
             let (cond_old, join, t_args_old, e_args_old) = match pat {
                 IfPattern::Switch(sw) => {
-                    emit_switch_head(view, sw, &mut val_map, &mut fixups, &mut func, alloc);
+                    emit_switch_head(view, sw, freeze_control, &mut val_map, &mut fixups, &mut func, alloc)?;
                     continue;
                 }
                 IfPattern::DirectSelect { cond, join, .. } => {
@@ -1139,14 +1162,8 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     let t_argc = to_idx(at_u32(view.extra, at + 2));
                     let e_at = at + 3 + t_argc;
                     let e_argc = to_idx(at_u32(view.extra, e_at + 1));
-                    let mut t_args: Vec<u32, A> = Vec::with_capacity_in(t_argc, alloc);
-                    for k in 0..t_argc {
-                        t_args.push(at_u32(view.extra, at + 3 + k));
-                    }
-                    let mut e_args: Vec<u32, A> = Vec::with_capacity_in(e_argc, alloc);
-                    for k in 0..e_argc {
-                        e_args.push(at_u32(view.extra, e_at + 2 + k));
-                    }
+                    let t_args = edge_args(at + 3, t_argc)?;
+                    let e_args = edge_args(e_at + 2, e_argc)?;
                     (cond, join, t_args, e_args)
                 }
                 IfPattern::Triangle { cond, arm, join, arm_is_then, .. } => {
@@ -1167,25 +1184,17 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, a_params.start + k, mapped);
                     }
                     for inst in a_params.end..aterm {
-                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups)?;
                         set_at(&mut val_map, inst, mapped);
                     }
                     let jat = to_idx(at_u32(view.data, aterm));
                     let argc = to_idx(at_u32(view.extra, jat + 1));
-                    let mut arm_args: Vec<u32, A> = Vec::with_capacity_in(argc, alloc);
-                    for k in 0..argc {
-                        arm_args.push(at_u32(view.extra, jat + 2 + k));
-                    }
-                    let mut dir_args: Vec<u32, A> = Vec::with_capacity_in(argc, alloc);
+                    let arm_args = edge_args(jat + 2, argc)?;
                     if arm_is_then {
-                        for k in 0..e_argc {
-                            dir_args.push(at_u32(view.extra, e_at + 2 + k));
-                        }
+                        let dir_args = edge_args(e_at + 2, e_argc)?;
                         (cond, join, arm_args, dir_args)
                     } else {
-                        for k in 0..t_argc {
-                            dir_args.push(at_u32(view.extra, at + 3 + k));
-                        }
+                        let dir_args = edge_args(at + 3, t_argc)?;
                         (cond, join, dir_args, arm_args)
                     }
                 }
@@ -1205,7 +1214,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, t_params.start + k, mapped);
                     }
                     for inst in t_params.end..tterm {
-                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups)?;
                         set_at(&mut val_map, inst, mapped);
                     }
                     let er = view.block(Block(e_arm));
@@ -1220,34 +1229,36 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, e_params.start + k, mapped);
                     }
                     for inst in e_params.end..eterm {
-                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups)?;
                         set_at(&mut val_map, inst, mapped);
                     }
                     let tjat = to_idx(at_u32(view.data, tterm));
                     let tlen = to_idx(at_u32(view.extra, tjat + 1));
-                    let mut t_args: Vec<u32, A> = Vec::with_capacity_in(tlen, alloc);
-                    for k in 0..tlen {
-                        t_args.push(at_u32(view.extra, tjat + 2 + k));
-                    }
+                    let t_args = edge_args(tjat + 2, tlen)?;
                     let ejat = to_idx(at_u32(view.data, eterm));
                     let elen = to_idx(at_u32(view.extra, ejat + 1));
-                    let mut e_args: Vec<u32, A> = Vec::with_capacity_in(elen, alloc);
-                    for k in 0..elen {
-                        e_args.push(at_u32(view.extra, ejat + 2 + k));
-                    }
+                    let e_args = edge_args(ejat + 2, elen)?;
                     (cond, join, t_args, e_args)
                 }
             };
 
-            let cond_new = at_u32(&val_map, to_idx(cond_old));
+            let mut cond = resolve_val(&val_map, cond_old);
+            if freeze_control && t_args_old.len() > 1 {
+                // All join parameters must take the same edge.
+                cond = EmitVal::New(push_unary_emit(&mut func, Op::Freeze, Ty::I1, cond, &mut fixups));
+            }
+            let cond_new = match cond {
+                EmitVal::New(v) => v,
+                EmitVal::Pending(_) => NONE,
+            };
             let j_params = view.params(Block(join));
             let mut merged_vals = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(t_args_old.len()) },
                 move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
             );
             for k in 0..t_args_old.len() {
-                let tv_old = at_u32(&t_args_old, k);
-                let ev_old = at_u32(&e_args_old, k);
+                let tv_old = at_u32(t_args_old, k);
+                let ev_old = at_u32(e_args_old, k);
                 let tv = at_u32(&val_map, to_idx(tv_old));
                 let ev = at_u32(&val_map, to_idx(ev_old));
                 if tv_old == ev_old || (tv != NONE && tv == ev) {
@@ -1258,28 +1269,24 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 // Canonicalize conditional reductions:
                 //   `Select(c, acc + x, acc) -> acc + Select(c, x, 0)`
                 //   `Select(c, acc, acc + x) -> acc + Select(c, 0, x)`
-                if cond_new != NONE
-                    && fixups.is_empty()
-                    && let Some((rop, x, id)) = match_reduction_on_acc(&func, tv, ev, pty)
-                {
+                let reduction = if cond_new != NONE && fixups.is_empty() {
+                    match_reduction_on_acc(&func, tv, ev, pty)
+                        .map(|r| (r, ev, true))
+                        .or_else(|| match_reduction_on_acc(&func, ev, tv, pty).map(|r| (r, tv, false)))
+                } else {
+                    None
+                };
+                if let Some(((rop, x, id), acc, on_true)) = reduction {
                     let id_c = push_iconst(&mut func, pty, id);
-                    let masked_x = push_select(&mut func, pty, cond_new, x, id_c);
-                    let upd = push_bin(&mut func, rop, Flags::NONE, pty, ev, masked_x);
-                    with alloc = wave_alloc { merged_vals.push(EmitVal::New(upd)) };
-                    canonicalized += 1;
-                } else if cond_new != NONE
-                    && fixups.is_empty()
-                    && let Some((rop, x, id)) = match_reduction_on_acc(&func, ev, tv, pty)
-                {
-                    let id_c = push_iconst(&mut func, pty, id);
-                    let masked_x = push_select(&mut func, pty, cond_new, id_c, x);
-                    let upd = push_bin(&mut func, rop, Flags::NONE, pty, tv, masked_x);
+                    let (t, f) = if on_true { (x, id_c) } else { (id_c, x) };
+                    let masked_x = push_select(&mut func, pty, cond_new, t, f);
+                    let upd = push_bin(&mut func, rop, Flags::NONE, pty, acc, masked_x);
                     with alloc = wave_alloc { merged_vals.push(EmitVal::New(upd)) };
                     canonicalized += 1;
                 } else {
                     let sel = push_select_emit(
                         pty,
-                        resolve_val(&val_map, cond_old),
+                        cond,
                         resolve_val(&val_map, tv_old),
                         resolve_val(&val_map, ev_old),
                         &mut fixups,
@@ -1324,7 +1331,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
     apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand during if-conversion")?;
     verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let (d, d_taken) = if taken_by_block.is_empty() {
-        (dead(func.view(), alloc)?, Vec::new_in(alloc))
+        (dead(func.view(), alloc)?, super::scratch_vec(0, wave_alloc))
     } else {
         let mut func_taken = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
@@ -1338,13 +1345,13 @@ fn apply_if_pattern<A: Allocator + Copy>(
             };
             with alloc = wave_alloc { func_taken.push(bias) };
         }
-        let remapped = remap_taken_for_cleanup(&func.view(), &func_taken, true, alloc);
+        let remapped = remap_taken_for_cleanup(&func.view(), &func_taken, true, wave_alloc)?;
         (dead(func.view(), alloc)?, remapped)
     };
     let (c, c_taken) = if d_taken.is_empty() {
-        (coalesce_cfg(d.view(), alloc)?, Vec::new_in(alloc))
+        (coalesce_cfg(d.view(), alloc)?, super::scratch_vec(0, wave_alloc))
     } else {
-        let remapped = remap_taken_for_cleanup(&d.view(), &d_taken, false, alloc);
+        let remapped = remap_taken_for_cleanup(&d.view(), &d_taken, false, wave_alloc)?;
         (coalesce_cfg(d.view(), alloc)?, remapped)
     };
     Ok(AppliedPattern {
@@ -1362,24 +1369,6 @@ struct ConstCmp {
     ty: Ty,
     pred: IntCond,
     rhs: u128,
-}
-
-fn extract_iconst(view: &View<'_>, val: u32, width: u32) -> Option<u128> {
-    let vi = to_idx(val);
-    if vi >= view.len() {
-        return None;
-    }
-    match view.op(vi) {
-        Op::Iconst => Some(iconst_value(at_u32(view.data, vi), width)),
-        Op::IconstWide => {
-            let ty = Ty(at_u16(view.tys, vi));
-            let words = to_idx(ty.const_words());
-            let at = to_idx(at_u32(view.data, vi));
-            let slice = view.extra.get(at..at.checked_add(words)?)?;
-            Some(wide_value(slice, width))
-        }
-        _ => None,
-    }
 }
 
 fn extract_const_cmp(view: &View<'_>, cond_val: u32) -> Option<ConstCmp> {
@@ -1407,13 +1396,13 @@ fn extract_const_cmp(view: &View<'_>, cond_val: u32) -> Option<ConstCmp> {
     if !(1..=128).contains(&width) {
         return None;
     }
-    if let Some(k) = extract_iconst(view, rhs, width) {
+    if let Some(k) = constant_of(view, rhs) {
         if view.op(lhs_idx) == Op::Uninit {
             return None;
         }
         return Some(ConstCmp { lhs, ty, pred, rhs: k });
     }
-    if let Some(k) = extract_iconst(view, lhs, width) {
+    if let Some(k) = constant_of(view, lhs) {
         if view.op(rhs_idx) == Op::Uninit {
             return None;
         }
@@ -1705,7 +1694,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
     let blocks = view.blocks();
     let len = view.len();
 
-    let mut use_count = filled(len, 0u32, &alloc);
+    let mut use_count = super::scratch_filled(len, 0u32, wave_alloc);
     for inst in 0..len {
         for_each_use(view, inst, |v| {
             if let Some(slot) = use_count.get_mut(to_idx(v)) {
@@ -1714,7 +1703,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
         });
     }
 
-    let mut sel_depth = filled(len, 0u32, &alloc);
+    let mut sel_depth = super::scratch_filled(len, 0u32, wave_alloc);
     for b in 0..blocks {
         let range = view.block(Block(to_u32(b)));
         let (start, end) = (range.start, range.end);
@@ -1730,9 +1719,9 @@ fn balance_select_chains_once<A: Allocator + Copy>(
         }
     }
 
-    let mut claimed = filled(len, false, &alloc);
-    let mut skip = filled(len, false, &alloc);
-    let mut rewrite_idx = filled(len, NONE, &alloc);
+    let mut claimed = super::scratch_filled(len, false, wave_alloc);
+    let mut skip = super::scratch_filled(len, false, wave_alloc);
+    let mut rewrite_idx = super::scratch_filled(len, NONE, wave_alloc);
     let mut rewrites = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<BalancedSelect>| with alloc = wave_alloc { v.free() },
@@ -1770,8 +1759,8 @@ fn balance_select_chains_once<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -1782,9 +1771,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
                 continue;
             }
             let ri = at_u32(&rewrite_idx, inst);
-            if ri != NONE
-                && let Some(bs) = rewrites.get(to_idx(ri)).copied()
-            {
+            if let Some(bs) = rewrites.get(to_idx(ri)).copied() {
                 let mapped = |v| resolve_val(&val_map, v);
                 let first = push_select_emit(
                     bs.ty, mapped(bs.first_cond), mapped(bs.first_t), mapped(bs.first_f), &mut fixups, &mut func,
@@ -1840,11 +1827,13 @@ pub fn if_convert_with_opts<A: Allocator + Copy>(
 ) -> Result<IfConvOutput<A>, SimplifyError> {
     let mut cur = view.to_func_in(alloc);
     let mut stats = IfConvStats::default();
-    let mut tracked_taken: Vec<u16, A> = if opts.profile.taken_permille_by_block.is_empty() {
-        Vec::new_in(alloc)
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut tracked_taken = if opts.profile.taken_permille_by_block.is_empty() {
+        super::scratch_vec(0, wave_alloc)
     } else {
         let blocks = cur.view().blocks();
-        let mut buf: Vec<u16, A> = Vec::with_capacity_in(blocks, alloc);
+        let mut buf = super::scratch_vec(blocks, wave_alloc);
         for b in 0..blocks {
             let bias = opts
                 .profile
@@ -1860,17 +1849,17 @@ pub fn if_convert_with_opts<A: Allocator + Copy>(
         let profile = BranchProfile {
             taken_permille_by_block: &tracked_taken,
         };
-        let pat = match find_if_pattern(&cur.view(), opts.target, profile, alloc) {
-            FindOutcome::Matched { pat, predictable_preserved } => {
+        let (pat, freeze_control) = match find_if_pattern(&cur.view(), opts.target, profile, alloc) {
+            FindOutcome::Matched { pat, freeze_control, predictable_preserved } => {
                 stats.predictable_branches_preserved = predictable_preserved;
-                pat
+                (pat, freeze_control)
             }
             FindOutcome::Done { predictable_preserved } => {
                 stats.predictable_branches_preserved = predictable_preserved;
                 break;
             }
         };
-        let applied = apply_if_pattern(&cur.view(), pat, &tracked_taken, alloc)?;
+        let applied = apply_if_pattern(&cur.view(), pat, freeze_control, &tracked_taken, alloc, wave_alloc)?;
         cur = applied.func;
         tracked_taken = applied.taken_by_block;
         stats.branches_converted += 1;
@@ -1902,12 +1891,42 @@ pub fn if_convert<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{
+        Block, BlockKind, BranchProfile, Flags, Func, IfConvOpts, IfConvTarget, IntCond, Op, Ty,
+        at_u32, at_u8, extract_const_cmp, if_convert, if_convert_with_opts, is_zero_cost_const, to_idx, verify,
+    };
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{Conv, RefKind, SlotKind},
+        simplify::defined_param,
+        tests::must_ok,
     };
+
+    #[test]
+    fn if_convert_keeps_not_of_uninit_in_conditional_arm() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I1)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, arm, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let undef = b.uninit(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        b.br(Flags::NONE, cond, (arm, &[]), (join, &[zero]));
+        b.begin(arm);
+        let inverted = b.unary(Op::Not, Flags::NONE, undef);
+        b.jump((join, &[inverted]));
+        b.begin(join);
+        let result = b.param(Ty::I64);
+        b.ret(&[result]);
+        let func = must_ok(b.finish_checked());
+
+        let out = must_ok(if_convert(func.view(), 4, TestHeap));
+        assert_eq!(out.stats.branches_converted, 0);
+        let after = must_ok(eval::run_in(out.func.view(), &[Val::Int(0)], 10_000, TestHeap));
+        assert!(matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]));
+    }
 
     #[test]
     fn if_convert_triangle_canonicalizes_conditional_reduction_and_matches_eval() {
@@ -1940,19 +1959,19 @@ mod tests {
         b.jump((hdr, &[i2, acc_next]));
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 4, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 4, TestHeap));
         assert_eq!(out.stats.branches_converted, 1);
         assert_eq!(out.stats.reductions_canonicalized, 1);
         // Should collapse `body + then_b + join` into ONE block (`entry`, `hdr`, `body`, `exit` = 4 blocks)!
         assert_eq!(out.func.view().blocks(), 4);
 
         for &(nv, tv) in &[(0u128, 0u128), (10, 5), (20, 0), (20, 100), (17, 7)] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv), Val::Int(tv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv), Val::Int(tv)], 10_000, TestHeap)) else {
                 panic!("orig eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &[Val::Int(nv), Val::Int(tv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv), Val::Int(tv)], 10_000, TestHeap)) else {
                 panic!("ifconv eval");
             };
             assert_eq!(a, c, "if_convert mismatch at n={nv}, thresh={tv}");
@@ -1973,9 +1992,9 @@ mod tests {
         b.begin(entry);
         let key = b.param(Ty::I64);
         let arr = b.slot_addr(arr_slot);
-        for k in 0..16u64 {
+        for k in 0..16u16 {
             let v = b.iconst(Ty::I64, u128::from(k * 3 + 5));
-            b.store(Flags::NONE, v, arr, (k * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, arr, i32::from(k * 8), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let n = b.iconst(Ty::I64, 16);
@@ -2009,9 +2028,9 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 8, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 8, TestHeap));
         assert!(out.stats.branches_converted >= 1, "expected bsearch diamond to if-convert: {:?}", out.stats);
         assert!(verify(out.func.view()).is_ok());
         // `lt_blk` and `ge_blk` should both be eliminated (6 -> 4 blocks) and 2 `Op::Select`s emitted!
@@ -2020,10 +2039,10 @@ mod tests {
         assert_eq!(selects, 2);
 
         for &kv in &[0u128, 4, 5, 6, 8, 20, 21, 50, 51, 999] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(kv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(kv)], 10_000, TestHeap)) else {
                 panic!("orig bsearch eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &[Val::Int(kv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &[Val::Int(kv)], 10_000, TestHeap)) else {
                 panic!("ifconv bsearch eval");
             };
             assert_eq!(a, c, "bsearch if_convert mismatch at key={kv}");
@@ -2036,7 +2055,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64); 3],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2064,9 +2083,9 @@ mod tests {
         let r1 = b.param(Ty::I64);
         let sum = b.binary(Op::Add, Flags::NONE, r0, r1);
         b.ret(&[sum]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 4, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 4, TestHeap));
         assert_eq!(out.stats.branches_converted, 1);
         assert_eq!(out.func.view().blocks(), 1);
         // `r1` has identical `z` on both arms -> only 1 `Op::Select` emitted!
@@ -2076,8 +2095,8 @@ mod tests {
         for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 9)] {
             let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
             );
         }
     }
@@ -2089,7 +2108,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I8), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I8), Param::of(Ty::I64), defined_param(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2103,9 +2122,9 @@ mod tests {
         let init_acc = b.param(Ty::I64);
         let ops = b.slot_addr(ops_slot);
         b.store(Flags::NONE, first_op, ops, 0, MemAttrs::aligned(0));
-        for k in 0..13u128 {
-            let opc = b.iconst(Ty::I8, k);
-            b.store(Flags::NONE, opc, ops, (k as i32) + 1, MemAttrs::aligned(0));
+        for k in 0..13u8 {
+            let opc = b.iconst(Ty::I8, u128::from(k));
+            b.store(Flags::NONE, opc, ops, i32::from(k) + 1, MemAttrs::aligned(0));
         }
         let zero = b.iconst(Ty::I64, 0);
         let c1 = b.iconst(Ty::I64, 1);
@@ -2182,9 +2201,9 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 8, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 8, TestHeap));
         assert!(out.stats.branches_converted >= 1, "expected bytecode_vm switch to if-convert: {:?}", out.stats);
         assert!(verify(out.func.view()).is_ok());
         let switches = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Switch).count();
@@ -2198,10 +2217,10 @@ mod tests {
         for opv in 0u128..=12 {
             for &(len_v, acc_v) in &[(1u128, 0x1234_5678u128), (14u128, 42u128)] {
                 let args = [Val::Int(opv), Val::Int(len_v), Val::Int(acc_v)];
-                let Outcome::Returned(orig) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                     panic!("orig bytecode_vm eval failed");
                 };
-                let Outcome::Returned(conv) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(conv) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                     panic!("ifconv bytecode_vm eval failed");
                 };
                 assert_eq!(orig, conv, "bytecode_vm mismatch at op={opv}, len={len_v}");
@@ -2214,7 +2233,7 @@ mod tests {
         // 1. Switch arm with `Op::Load` must NOT be if-converted.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let slot = b.slot(8, 3, SlotKind::Temp);
             let [entry, a0, a1, adef, join] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
@@ -2236,9 +2255,9 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 0);
             let switches = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Switch).count();
             assert_eq!(switches, 1);
@@ -2247,7 +2266,7 @@ mod tests {
         // 2. Switch arm with `Op::Store` must NOT be if-converted.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let slot = b.slot(8, 3, SlotKind::Temp);
             let [entry, a0, a1, adef, join] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
@@ -2268,9 +2287,9 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 0);
             let switches = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Switch).count();
             assert_eq!(switches, 1);
@@ -2279,7 +2298,7 @@ mod tests {
         // 3. Switch arm with `Op::Call` must NOT be if-converted.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             let callee = b.reference(RefKind::Func, 0);
             b.set_signature(sig);
@@ -2300,9 +2319,9 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 0);
             let switches = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Switch).count();
             assert_eq!(switches, 1);
@@ -2314,7 +2333,7 @@ mod tests {
         // 1. Dense `m == 8` (`0..=7` in scrambled order) + distinct default for `>= 8`.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let [entry, join] = [(); 2].map(|_| b.create_block(BlockKind::Normal));
             let arms = [(); 9].map(|_| b.create_block(BlockKind::Normal));
@@ -2338,24 +2357,24 @@ mod tests {
             );
             for (idx, &arm) in arms.iter().enumerate() {
                 b.begin(arm);
-                let k = b.iconst(Ty::I64, (idx as u128 + 1) * 10);
+                let k = b.iconst(Ty::I64, (must_ok(u128::try_from(idx)) + 1) * 10);
                 let v = b.binary(Op::Add, Flags::NONE, x, k);
                 b.jump((join, &[v]));
             }
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 1);
             assert!(verify(out.func.view()).is_ok());
             assert_eq!(out.func.view().blocks(), 1);
             for &ov in &[0u128, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, u128::from(u32::MAX)] {
                 let args = [Val::Int(ov), Val::Int(1000)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
                     "dense m=8 mismatch at op={ov}",
                 );
             }
@@ -2364,7 +2383,7 @@ mod tests {
         // 2. Sparse `I64` switch with wide constant + deduplicated shared arm.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let [entry, a_shared, a_wide, a_def, join] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
             let wide_k = 0x1_0000_0007u128;
@@ -2395,17 +2414,17 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 1);
             assert!(verify(out.func.view()).is_ok());
             assert_eq!(out.func.view().blocks(), 1);
             for &ov in &[0u128, 10, 41, 42, 43, wide_k, wide_k + 1, u128::from(u64::MAX)] {
                 let args = [Val::Int(ov), Val::Int(500)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
                     "sparse I64 mismatch at op={ov}",
                 );
             }
@@ -2499,8 +2518,8 @@ mod tests {
             let out_val = b.binary(Op::Add, Flags::NONE, t4, next_r3);
             b.ret(&[out_val]);
 
-            let func = b.finish_checked().unwrap();
-            let out = if_convert(func.view(), 32, TestHeap).unwrap();
+            let func = must_ok(b.finish_checked());
+            let out = must_ok(if_convert(func.view(), 32, TestHeap));
             assert!(
                 out.stats.branches_converted >= 6,
                 "expected all 6 chained same-target branches converted: {:?}",
@@ -2517,8 +2536,8 @@ mod tests {
                 for &ll_v in &[0u128, 1, 7] {
                     let args = [Val::Int(raw_v), Val::Int(ll_v), Val::Int(11), Val::Int(29), Val::Int(71)];
                     assert_eq!(
-                        eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                        eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                        must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                        must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
                         "DirectSelect chain mismatch at raw_off={raw_v}, ll={ll_v}",
                     );
                 }
@@ -2560,9 +2579,9 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 32, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 32, TestHeap));
             assert_eq!(out.stats.branches_converted, 1);
             assert_eq!(out.stats.reductions_canonicalized, 1);
             assert!(verify(out.func.view()).is_ok());
@@ -2572,8 +2591,8 @@ mod tests {
             for &(nv, tv) in &[(0u128, 0u128), (10, 5), (20, 0), (20, 100), (17, 7)] {
                 let args = [Val::Int(nv), Val::Int(tv)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
                     "loop-latch DirectSelect mismatch at n={nv}, thresh={tv}",
                 );
             }
@@ -2616,9 +2635,9 @@ mod tests {
             let c1 = b.icmp(IntCond::Eq, x, k0);
             let s1 = b.select(Flags::NONE, c1, r0, s2);
             b.ret(&[s1]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             let v = out.func.view();
             assert!(verify(v).is_ok());
             let selects = (0..v.len()).filter(|&i| v.op(i) == Op::Select).count();
@@ -2634,14 +2653,18 @@ mod tests {
             let root_t = to_idx(at_u32(v.extra, root_at + 1));
             let root_f = to_idx(at_u32(v.extra, root_at + 2));
 
-            let root_cmp = extract_const_cmp(&v, root_cond).expect("root select cond should be x <u 2");
+            let Some(root_cmp) = extract_const_cmp(&v, root_cond) else {
+                panic!("root select cond should be x <u 2");
+            };
             assert_eq!(root_cmp.lhs, x.0);
             assert_eq!(root_cmp.pred, IntCond::Ult);
             assert_eq!(root_cmp.rhs, 2);
 
             assert_eq!(v.op(root_t), Op::Select);
             let lo_at = to_idx(at_u32(v.data, root_t));
-            let lo_cmp = extract_const_cmp(&v, at_u32(v.extra, lo_at)).expect("lo select cond should be x == 0");
+            let Some(lo_cmp) = extract_const_cmp(&v, at_u32(v.extra, lo_at)) else {
+                panic!("lo select cond should be x == 0");
+            };
             assert_eq!(lo_cmp.lhs, x.0);
             assert_eq!(lo_cmp.pred, IntCond::Eq);
             assert_eq!(lo_cmp.rhs, 0);
@@ -2650,7 +2673,9 @@ mod tests {
 
             assert_eq!(v.op(root_f), Op::Select);
             let hi_at = to_idx(at_u32(v.data, root_f));
-            let hi_cmp = extract_const_cmp(&v, at_u32(v.extra, hi_at)).expect("hi select cond should be x == 2");
+            let Some(hi_cmp) = extract_const_cmp(&v, at_u32(v.extra, hi_at)) else {
+                panic!("hi select cond should be x == 2");
+            };
             assert_eq!(hi_cmp.lhs, x.0);
             assert_eq!(hi_cmp.pred, IntCond::Eq);
             assert_eq!(hi_cmp.rhs, 2);
@@ -2660,8 +2685,8 @@ mod tests {
             for &xv in &[0u128, 1, 2, 3, 4, 100, u128::from(u64::MAX)] {
                 let args = [Val::Int(xv), Val::Int(11), Val::Int(22), Val::Int(33), Val::Int(44)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                     "balanced select mismatch at x={xv}",
                 );
             }
@@ -2701,9 +2726,9 @@ mod tests {
             let c1 = b.icmp(IntCond::Ne, x, k2);
             let s1 = b.select(Flags::NONE, c1, s2, a);
             b.ret(&[s1]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             let v = out.func.view();
             assert!(verify(v).is_ok());
             let selects = (0..v.len()).filter(|&i| v.op(i) == Op::Select).count();
@@ -2714,7 +2739,9 @@ mod tests {
             let root = to_idx(at_u32(v.extra, ret_at + 1));
             assert_eq!(v.op(root), Op::Select);
             let root_at = to_idx(at_u32(v.data, root));
-            let root_cmp = extract_const_cmp(&v, at_u32(v.extra, root_at)).expect("root cond should be x <u 2");
+            let Some(root_cmp) = extract_const_cmp(&v, at_u32(v.extra, root_at)) else {
+                panic!("root cond should be x <u 2");
+            };
             assert_eq!(root_cmp.lhs, x.0);
             assert_eq!(root_cmp.pred, IntCond::Ult);
             assert_eq!(root_cmp.rhs, 2);
@@ -2722,8 +2749,8 @@ mod tests {
             for &xv in &[0u128, 1, 2, 3, 4, 100, u128::from(u64::MAX)] {
                 let args = [Val::Int(xv), Val::Int(11), Val::Int(22), Val::Int(33), Val::Int(44)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                     "inverted dual balanced select mismatch at x={xv}",
                 );
             }
@@ -2764,9 +2791,9 @@ mod tests {
         let c1 = b.icmp(IntCond::Eq, x, k3);
         let s1 = b.select(Flags::NONE, c1, a, s2);
         b.ret(&[s1]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 4, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 4, TestHeap));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         let selects = (0..v.len()).filter(|&i| v.op(i) == Op::Select).count();
@@ -2777,7 +2804,9 @@ mod tests {
         let root = to_idx(at_u32(v.extra, ret_at + 1));
         assert_eq!(v.op(root), Op::Select);
         let root_at = to_idx(at_u32(v.data, root));
-        let root_cmp = extract_const_cmp(&v, at_u32(v.extra, root_at)).expect("root cond should stay x == 3");
+        let Some(root_cmp) = extract_const_cmp(&v, at_u32(v.extra, root_at)) else {
+            panic!("root cond should stay x == 3");
+        };
         assert_eq!(root_cmp.lhs, x.0);
         assert_eq!(root_cmp.pred, IntCond::Eq);
         assert_eq!(root_cmp.rhs, 3);
@@ -2786,7 +2815,9 @@ mod tests {
         let mid = to_idx(at_u32(v.extra, root_at + 2));
         assert_eq!(v.op(mid), Op::Select);
         let mid_at = to_idx(at_u32(v.data, mid));
-        let mid_cmp = extract_const_cmp(&v, at_u32(v.extra, mid_at)).expect("mid cond should stay x == 2");
+        let Some(mid_cmp) = extract_const_cmp(&v, at_u32(v.extra, mid_at)) else {
+            panic!("mid cond should stay x == 2");
+        };
         assert_eq!(mid_cmp.lhs, x.0);
         assert_eq!(mid_cmp.pred, IntCond::Eq);
         assert_eq!(mid_cmp.rhs, 2);
@@ -2795,7 +2826,9 @@ mod tests {
         let inner = to_idx(at_u32(v.extra, mid_at + 2));
         assert_eq!(v.op(inner), Op::Select);
         let inner_at = to_idx(at_u32(v.data, inner));
-        let inner_cmp = extract_const_cmp(&v, at_u32(v.extra, inner_at)).expect("inner cond should stay x <u 2");
+        let Some(inner_cmp) = extract_const_cmp(&v, at_u32(v.extra, inner_at)) else {
+            panic!("inner cond should stay x <u 2");
+        };
         assert_eq!(inner_cmp.lhs, x.0);
         assert_eq!(inner_cmp.pred, IntCond::Ult);
         assert_eq!(inner_cmp.rhs, 2);
@@ -2805,8 +2838,8 @@ mod tests {
         for &xv in &[0u128, 1, 2, 3, 4, 100] {
             let args = [Val::Int(xv), Val::Int(11), Val::Int(22), Val::Int(33), Val::Int(44)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 "unchanged select chain mismatch at x={xv}",
             );
         }
@@ -2826,12 +2859,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-            ],
+            &[defined_param(Ty::I64); 4],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2889,8 +2917,8 @@ mod tests {
         let res = b.binary(Op::Add, Flags::NONE, x1, nr3);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
-        let out = if_convert(func.view(), 16, TestHeap).unwrap();
+        let func = must_ok(b.finish_checked());
+        let out = must_ok(if_convert(func.view(), 16, TestHeap));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         assert_eq!(out.stats.branches_converted, 3, "expected all 3 ladder branches converted");
@@ -2903,8 +2931,8 @@ mod tests {
         for &off_v in &[10u128, 20, 30, 99, 0] {
             let args = [Val::Int(off_v), Val::Int(10), Val::Int(20), Val::Int(30)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 "repcode ladder mismatch at off={off_v}",
             );
         }
@@ -2923,12 +2951,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-            ],
+            &[defined_param(Ty::I64); 4],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2992,11 +3015,11 @@ mod tests {
         let res = b.binary(Op::Add, Flags::NONE, x2, nr3);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         // After collapsing the inner 2 tiers, verify `t_arm` has 0 non-const ops + 2 consts
         // and the outer `else` arm has 10 non-const ops + 6 consts (16 raw ops).
-        let mid = if_convert(func.view(), 2, TestHeap).unwrap();
+        let mid = must_ok(if_convert(func.view(), 2, TestHeap));
         let mv = mid.func.view();
         assert!(verify(mv).is_ok());
         assert_eq!(mid.stats.branches_converted, 2);
@@ -3020,7 +3043,7 @@ mod tests {
         assert_eq!(count_arm(2), (10, 6), "outer else arm should have 10 non-const ops + 6 consts");
 
         // Full if-conversion collapses all 3 tiers into 1 block with 0 `Op::Br`.
-        let out = if_convert(func.view(), 16, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 16, TestHeap));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         assert_eq!(out.stats.branches_converted, 3, "expected all 3 repcode branches converted");
@@ -3041,8 +3064,8 @@ mod tests {
         ] {
             let args = [Val::Int(off_v), Val::Int(r1_v), Val::Int(r2_v), Val::Int(r3_v)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 "3-tier repcode mismatch at off={off_v}, reps=({r1_v}, {r2_v}, {r3_v})",
             );
         }
@@ -3053,7 +3076,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64); 3],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -3087,7 +3110,7 @@ mod tests {
         b.begin(join);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
@@ -3096,7 +3119,7 @@ mod tests {
 
         // 98/2 predictable guard on Apple M5 stays a branch so TAGE predicts it at 0 speculative cycles.
         let taken_hi = [980u16, u16::MAX, u16::MAX, u16::MAX];
-        let out_hi = if_convert_with_opts(
+        let out_hi = must_ok(if_convert_with_opts(
             func.view(),
             IfConvOpts {
                 max_rounds: 8,
@@ -3104,8 +3127,7 @@ mod tests {
                 profile: BranchProfile { taken_permille_by_block: &taken_hi },
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         let v_hi = out_hi.func.view();
         assert!(verify(v_hi).is_ok());
         assert_eq!(out_hi.stats.branches_converted, 0);
@@ -3115,7 +3137,7 @@ mod tests {
 
         // Symmetric 2/98 predictable guard on Graviton 5 also stays a branch.
         let taken_lo = [20u16, u16::MAX, u16::MAX, u16::MAX];
-        let out_lo = if_convert_with_opts(
+        let out_lo = must_ok(if_convert_with_opts(
             func.view(),
             IfConvOpts {
                 max_rounds: 8,
@@ -3123,8 +3145,7 @@ mod tests {
                 profile: BranchProfile { taken_permille_by_block: &taken_lo },
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         let v_lo = out_lo.func.view();
         assert!(verify(v_lo).is_ok());
         assert_eq!(out_lo.stats.branches_converted, 0);
@@ -3134,9 +3155,9 @@ mod tests {
 
         for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 9)] {
             let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
-            let orig = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap();
-            assert_eq!(orig, eval::run_in(v_hi, &args, 10_000, TestHeap).unwrap());
-            assert_eq!(orig, eval::run_in(v_lo, &args, 10_000, TestHeap).unwrap());
+            let orig = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap));
+            assert_eq!(orig, must_ok(eval::run_in(v_hi, &args, 10_000, TestHeap)));
+            assert_eq!(orig, must_ok(eval::run_in(v_lo, &args, 10_000, TestHeap)));
         }
     }
 
@@ -3144,7 +3165,7 @@ mod tests {
     fn pgo_unpredictable_diamond_converts_branchless() {
         let func = build_six_op_diamond();
         let taken = [500u16, u16::MAX, u16::MAX, u16::MAX];
-        let out = if_convert_with_opts(
+        let out = must_ok(if_convert_with_opts(
             func.view(),
             IfConvOpts {
                 max_rounds: 8,
@@ -3152,8 +3173,7 @@ mod tests {
                 profile: BranchProfile { taken_permille_by_block: &taken },
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         assert_eq!(out.stats.branches_converted, 1);
@@ -3167,8 +3187,8 @@ mod tests {
         for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 9), (0, 1, 99), (100, 50, 17)] {
             let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 "pgo unpredictable diamond mismatch at ({xv}, {yv}, {zv})",
             );
         }
@@ -3183,7 +3203,7 @@ mod tests {
             let sig = b.sig(
                 Conv::C,
                 Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[defined_param(Ty::I64); 3],
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
@@ -3225,13 +3245,13 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let static_out = if_convert(func.view(), 8, TestHeap).unwrap();
+            let static_out = must_ok(if_convert(func.view(), 8, TestHeap));
             assert_eq!(static_out.stats.branches_converted, 0);
 
             let taken = [500u16, u16::MAX, u16::MAX, u16::MAX];
-            let pgo_out = if_convert_with_opts(
+            let pgo_out = must_ok(if_convert_with_opts(
                 func.view(),
                 IfConvOpts {
                     max_rounds: 8,
@@ -3239,8 +3259,7 @@ mod tests {
                     profile: BranchProfile { taken_permille_by_block: &taken },
                 },
                 TestHeap,
-            )
-            .unwrap();
+            ));
             let v = pgo_out.func.view();
             assert!(verify(v).is_ok());
             assert_eq!(pgo_out.stats.branches_converted, 1);
@@ -3250,8 +3269,8 @@ mod tests {
             for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 9)] {
                 let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 );
             }
         }
@@ -3263,7 +3282,7 @@ mod tests {
             let sig = b.sig(
                 Conv::C,
                 Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[defined_param(Ty::I64); 3],
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
@@ -3312,10 +3331,10 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
             let taken = [500u16, u16::MAX, u16::MAX, 980, u16::MAX, u16::MAX, u16::MAX];
-            let out = if_convert_with_opts(
+            let out = must_ok(if_convert_with_opts(
                 func.view(),
                 IfConvOpts {
                     max_rounds: 8,
@@ -3323,8 +3342,7 @@ mod tests {
                     profile: BranchProfile { taken_permille_by_block: &taken },
                 },
                 TestHeap,
-            )
-            .unwrap();
+            ));
             let v = out.func.view();
             assert!(verify(v).is_ok());
             assert_eq!(out.stats.branches_converted, 1);
@@ -3335,10 +3353,129 @@ mod tests {
             for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 1000)] {
                 let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn if_convert_triangle_strips_inbounds_promise_flag() {
+        // Speculating `ptr_add.inbounds(p, n)` out of `if n < 8` must clear `Flags::INBOUNDS`
+        // so `n = 9` (untaken arm) does not trigger UB.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I64)], &[Param::of(Ty::I8)]);
+        b.set_signature(sig);
+        let [entry, arm, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let s = b.slot(8, 3, SlotKind::Named);
+        let p = b.slot_addr(s);
+        let zero64 = b.iconst(Ty::I64, 0);
+        b.store(Flags::NONE, zero64, p, 0, MemAttrs::aligned(3));
+        let eight = b.iconst(Ty::I64, 8);
+        let c = b.icmp(IntCond::Ult, n, eight);
+        b.br(Flags::NONE, c, (arm, &[]), (join, &[p]));
+
+        b.begin(arm);
+        let q = b.ptr_add(Flags::INBOUNDS, p, n);
+        b.jump((join, &[q]));
+
+        b.begin(join);
+        let r = b.param(Ty::PTR);
+        let out_b = b.load(Ty::I8, Flags::NONE, r, 0, MemAttrs::aligned(0));
+        b.ret(&[out_b]);
+        let func = must_ok(b.finish_checked());
+
+        let out = must_ok(if_convert(func.view(), 8, TestHeap));
+        let v = out.func.view();
+        assert!(verify(v).is_ok());
+        assert_eq!(out.stats.branches_converted, 1);
+        for inst in 0..v.len() {
+            if v.op(inst) == Op::PtrAdd {
+                assert_eq!(
+                    Flags(at_u8(v.flags, inst)),
+                    Flags::NONE,
+                    "speculated PtrAdd in triangle arm must not retain INBOUNDS"
+                );
+            }
+        }
+
+        for &nv in &[0u128, 3, 9, 100] {
+            let orig = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap));
+            let after = must_ok(eval::run_in(v, &[Val::Int(nv)], 10_000, TestHeap));
+            assert_eq!(orig, after, "mismatch at n={nv}");
+            assert!(
+                matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]),
+                "expected clean return 0 at n={nv}, got {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn if_convert_diamond_strips_nsw_and_nuw_promise_flags() {
+        // Speculating `add.nsw(x, 1)` and `sub.nuw(x, 1)` across diamond arms must strip
+        // overflow promises so boundary inputs (`i32::MAX`, `0`) never trigger UB.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), defined_param(Ty::I32)],
+            &[Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let [entry, then_b, else_b, join] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let x = b.param(Ty::I32);
+        let one = b.iconst(Ty::I32, 1);
+        b.br(Flags::NONE, cond, (then_b, &[]), (else_b, &[]));
+
+        b.begin(then_b);
+        let inc = b.binary(Op::Add, Flags::NSW, x, one);
+        b.jump((join, &[inc]));
+
+        b.begin(else_b);
+        let dec = b.binary(Op::Sub, Flags::NUW, x, one);
+        b.jump((join, &[dec]));
+
+        b.begin(join);
+        let res = b.param(Ty::I32);
+        b.ret(&[res]);
+        let func = must_ok(b.finish_checked());
+
+        let out = must_ok(if_convert(func.view(), 8, TestHeap));
+        let v = out.func.view();
+        assert!(verify(v).is_ok());
+        assert_eq!(out.stats.branches_converted, 1);
+        for inst in 0..v.len() {
+            if matches!(v.op(inst), Op::Add | Op::Sub) {
+                assert_eq!(
+                    Flags(at_u8(v.flags, inst)),
+                    Flags::NONE,
+                    "speculated diamond arithmetic must not retain NSW/NUW"
+                );
+            }
+        }
+
+        let cases: &[(u128, u128)] = &[
+            (1, 0),
+            (0, u128::from(u32::from_ne_bytes(i32::MAX.to_ne_bytes()))),
+            (1, 10),
+            (0, 10),
+        ];
+        for &(cv, xv) in cases {
+            let args = [Val::Int(cv), Val::Int(xv)];
+            let orig = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap));
+            let after = must_ok(eval::run_in(v, &args, 10_000, TestHeap));
+            assert_eq!(orig, after, "mismatch at cond={cv} x={xv}");
+            assert!(
+                matches!(after, Outcome::Returned(_)),
+                "expected clean return at cond={cv} x={xv}, got {after:?}"
+            );
         }
     }
 }

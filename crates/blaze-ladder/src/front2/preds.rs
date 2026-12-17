@@ -10,13 +10,14 @@
 //! keeps what it was written as ([`Src`]: its `Self`, its bound's path, its `for<..>`
 //! binders), which heads_regions.rs lays the clause's region column from.
 
+use crate::guarded::OwnedVec;
 use std::format;
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
 use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_scope::names::PathError;
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::Alloc;
 use blaze_surface::Range;
 use blaze_typeck::{List, Name, PClause, PNode, PTy, PortableTys};
 
@@ -42,9 +43,9 @@ pub enum Sizing {
 /// evaluate. `sources[i]` is what `clauses[i]` was written as (one each, kept in step by
 /// [`Preds::push`] and [`Preds::remove_clause`]); `scope` names the item's lifetimes.
 pub struct Preds {
-    pub clauses: OwnVec<PClause, Mem>,
-    pub conds: OwnVec<lf::ConstIdx, Mem>,
-    pub sources: OwnVec<Src, Mem>,
+    pub clauses: OwnedVec<'static, PClause>,
+    pub conds: OwnedVec<'static, lf::ConstIdx>,
+    pub sources: OwnedVec<'static, Src>,
     pub scope: Scope,
     /// Why the sources could not all be read as written (a bound's arguments the regions'
     /// reader refuses, bindings that do not line up with them): the clauses are whole and the
@@ -56,7 +57,7 @@ pub struct Preds {
     /// to keep as its own finding (heads.rs `fn_head`, type_miss.rs `TypeMiss::of_trait`).
     /// `None` (every item but a fn, which has no body to say it) keeps such a bound the
     /// head's error, as before.
-    pub trait_misses: Option<OwnVec<(PathError, Range), Mem>>,
+    pub trait_misses: Option<OwnedVec<'static, (PathError, Range)>>,
 }
 
 impl Preds {
@@ -64,14 +65,14 @@ impl Preds {
     /// [`Scope::item`]).
     pub fn new_in(scope: Scope) -> Preds {
         let alloc = scope.alloc();
-        Preds { clauses: OwnVec::new_in(alloc), conds: OwnVec::new_in(alloc), sources: OwnVec::new_in(alloc), scope, regions_gap: None, trait_misses: None }
+        Preds { clauses: OwnedVec::new_in(alloc), conds: OwnedVec::new_in(alloc), sources: OwnedVec::new_in(alloc), scope, regions_gap: None, trait_misses: None }
     }
 
     /// A fn head's: a bound whose trait names nothing is kept in [`Preds::trait_misses`] and
     /// dropped, not the head's error.
     pub fn keep_trait_misses(&mut self) {
         let alloc = self.alloc();
-        self.trait_misses.get_or_insert_with(|| OwnVec::new_in(alloc));
+        self.trait_misses.get_or_insert_with(|| OwnedVec::new_in(alloc));
     }
 
     /// The regions of these clauses cannot be laid, for `why` ([`Preds::regions_gap`]).
@@ -81,23 +82,23 @@ impl Preds {
 
     /// The clauses of a filed head (head_record.rs): their region columns were filed beside
     /// them, so each one's source is [`Src::Derived`] and its scope names nothing.
-    pub fn decoded(clauses: OwnVec<PClause, Mem>, conds: OwnVec<lf::ConstIdx, Mem>, alloc: Mem) -> Preds {
-        let mut sources = OwnVec::with_capacity_in(clauses.len(), alloc);
+    pub fn decoded(clauses: OwnedVec<'static, PClause>, conds: OwnedVec<'static, lf::ConstIdx>, alloc: Mem) -> Preds {
+        let mut sources = OwnedVec::with_capacity_in(clauses.len(), alloc);
         for _ in 0..clauses.len() {
-            sources.push(Src::Derived);
+            sources.push_in(Src::Derived);
         }
         Preds { clauses, conds, sources, scope: Scope::new_in(alloc), regions_gap: None, trait_misses: None }
     }
 
     /// The allocator the sources are kept in.
     pub fn alloc(&self) -> Mem {
-        *self.sources.allocator()
+        self.sources.get().1
     }
 
     /// `c`, written as `src`.
     pub fn push(&mut self, c: PClause, src: Src) {
-        self.clauses.push(c);
-        self.sources.push(src);
+        self.clauses.push_in(c);
+        self.sources.push_in(src);
     }
 
     /// The container's clauses a member inherits (an impl's, a trait's), each the
@@ -125,7 +126,9 @@ impl Preds {
             match s {
                 Src::Binding { of, .. } => down(of),
                 Src::Trait { on: On::Nested { of, .. }, .. } | Src::TypeOutlives { on: On::Nested { of, .. }, .. } => down(of),
-                _ => {}
+                Src::Trait { on: On::Written(_) | On::Made, .. }
+                | Src::TypeOutlives { on: On::Written(_) | On::Made, .. }
+                | Src::RegionOutlives { .. } | Src::Derived | Src::Inherited { .. } => {}
             }
         }
     }
@@ -133,8 +136,8 @@ impl Preds {
     /// `other`'s clauses, conditions and sources after these, its links moved past them.
     pub fn append(&mut self, other: Preds) {
         let by = u32::try_from(self.clauses.len()).unwrap_or(u32::MAX);
-        self.clauses.extend_from_slice(&other.clauses);
-        self.conds.extend_from_slice(&other.conds);
+        self.clauses.extend_from_slice_in(&other.clauses);
+        self.conds.extend_from_slice_in(&other.conds);
         for &s in other.sources.iter() {
             let s = match s {
                 Src::Binding { of, term, gat } => Src::Binding { of: of + by, term, gat },
@@ -142,12 +145,12 @@ impl Preds {
                 Src::TypeOutlives { on: On::Nested { of, gat }, lifetime, binders } => Src::TypeOutlives { on: On::Nested { of: of + by, gat }, lifetime, binders },
                 s => s,
             };
-            self.sources.push(s);
+            self.sources.push_in(s);
         }
         if let Some(theirs) = other.trait_misses {
             self.keep_trait_misses();
             if let Some(mine) = self.trait_misses.as_mut() {
-                mine.extend(theirs.iter().copied());
+                mine.extend_in(theirs.iter().copied());
             }
         }
     }
@@ -226,11 +229,12 @@ pub(super) fn segment_args<'t>(tys: &mut PortableTys<'t>, v: &ZirBodyView<'_>, s
         return Err(Why::Unsupported("return type notation (`Tr(..)`)", r));
     }
     if seg.parenthesized {
-        let mut inputs = OwnVec::new_in(tys.alloc());
+        let mut inputs = OwnedVec::new_in(tys.alloc());
         for &n in v.rows(seg.args)? {
             match lf::GenericArg::decode(n)? {
-                lf::GenericArg::Type(t) => inputs.push(make(tys, t)?),
-                _ => return Err(Why::Program("a parenthesized argument that is no type".into(), r)),
+                lf::GenericArg::Type(t) => inputs.push_in(make(tys, t)?),
+                lf::GenericArg::Lifetime(_) | lf::GenericArg::Const(_) | lf::GenericArg::AssocType { .. }
+                | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => return Err(Why::Program("a parenthesized argument that is no type".into(), r)),
             }
         }
         let l = intern_list(tys, &inputs)?;
@@ -250,7 +254,7 @@ pub(super) fn segment_args<'t>(tys: &mut PortableTys<'t>, v: &ZirBodyView<'_>, s
     super::const_args_in_bounds::angle_args(tys, v, seg, r, None, make)
 }
 
-/// Output sink for [`Builder::param_bounds`], allowing both legacy `Vec` and arena `OwnVec`.
+/// Output sink for [`Builder::param_bounds`], allowing both legacy `Vec` and arena `OwnedVec`.
 trait ParamBoundOut {
     fn slice(&self) -> &[ParamBound];
     fn push_bound(&mut self, b: ParamBound);
@@ -265,12 +269,12 @@ impl<A: core::alloc::Allocator> ParamBoundOut for Vec<ParamBound, A> {
     }
 }
 
-impl<A: core::alloc::Allocator> ParamBoundOut for OwnVec<ParamBound, A> {
+impl ParamBoundOut for OwnedVec<'_, ParamBound> {
     fn slice(&self) -> &[ParamBound] {
         self.as_slice()
     }
     fn push_bound(&mut self, b: ParamBound) {
-        self.push(b);
+        self.push_in(b);
     }
 }
 
@@ -287,15 +291,14 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         // item constraints, RFC 2289): `T: Tr<Assoc: Bounds>` is `T: Tr` and
         // `<T as Tr>::Assoc: Bounds`; core: `R: [const] Try<Output = T, Residual: Residual<..>>`.
         const MOST_NESTED: usize = 256;
-        let mut todo: OwnVec<(lf::Bound, PTy, On, Binders), Mem> = OwnVec::new_in(out.alloc());
+        let mut todo: OwnedVec<'static, (lf::Bound, PTy, On, Binders)> = OwnedVec::new_in(out.alloc());
         let first = self.one_bound(tys, env, v, b, (self_ty, on, binders), sized, out, &mut todo)?;
         let mut i = 0;
-        while i < todo.len() {
+        while let Some(&(nb, nty, non, nbinders)) = todo.as_slice().get(i) {
             if i == MOST_NESTED {
                 let lf::Bound::Trait { ty, .. } = b else { break };
                 return Err(Why::Unsupported("associated type bounds nested past 256", place(v, v.type_range(ty))?));
             }
-            let (nb, nty, non, nbinders) = todo[i];
             if self.one_bound(tys, env, v, nb, (nty, non, nbinders), sized, out, &mut todo)? == Sizing::Relaxed {
                 let lf::Bound::Trait { ty, .. } = nb else { break };
                 return Err(Why::Program("`?Sized` on an associated type bound (`?` relaxes a type parameter's or an associated type's implied `Sized` only where it is declared)".into(), place(v, v.type_range(ty))?));
@@ -317,7 +320,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         (self_ty, on, outer): (PTy, On, Binders),
         sized: Option<LibKey>,
         out: &mut Preds,
-        todo: &mut OwnVec<(lf::Bound, PTy, On, Binders), Mem>,
+        todo: &mut OwnedVec<'static, (lf::Bound, PTy, On, Binders)>,
     ) -> Result<Sizing, Why> {
         let (ty, binder, mods) = match b {
             lf::Bound::Trait { ty, binder, mods } => (ty, binder, mods),
@@ -365,7 +368,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         // the bound dropped (no clause, no sizedness), the head made without it.
         let target = match (self.bound_target(env, v, p, abs, &texts, pr), out.trait_misses.as_mut()) {
             (Err(Why::Resolve(crate::resolve::ResolveError::Path(e), at)), Some(misses)) if super::type_miss::decided(e) => {
-                misses.push((e, at));
+                misses.push_in((e, at));
                 return Ok(Sizing::NoTrait);
             }
             (target, _) => target?,
@@ -391,7 +394,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                 let from = out.clauses.len();
                 self.alias_clauses(tys, alias, pr, self_ty, &given, &mut out.clauses)?;
                 for _ in from..out.clauses.len() {
-                    out.sources.push(Src::Derived);
+                    out.sources.push_in(Src::Derived);
                 }
                 return Ok(Sizing::NoTrait);
             }
@@ -410,7 +413,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         let alloc = out.alloc();
         let read = match segs.last() {
             Some(last) => heads_regions::binding_terms(v, last, alloc).and_then(|t| heads_regions::nested_gats(v, last, alloc).map(|g| (t, g))),
-            None => Ok((OwnVec::new_in(alloc), OwnVec::new_in(alloc))),
+            None => Ok((OwnedVec::new_in(alloc), OwnedVec::new_in(alloc))),
         };
         let read = read.and_then(|(t, g)| if t.len() != binds.len() || g.len() != nested.len() { Err(heads_regions::RegionsRefusal::Unaligned { nth: of }) } else { Ok((t, g)) });
         // What the regions' reader refuses here refuses the head's regions, not its clauses:
@@ -419,10 +422,10 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
             Ok(tg) => tg,
             Err(why) => {
                 out.refuse_regions(why);
-                let mut t = OwnVec::with_capacity_in(binds.len(), alloc);
-                t.resize(binds.len(), (None, List::EMPTY));
-                let mut g = OwnVec::with_capacity_in(nested.len(), alloc);
-                g.resize(nested.len(), List::EMPTY);
+                let mut t = OwnedVec::with_capacity_in(binds.len(), alloc);
+                t.resize_in(binds.len(), (None, List::EMPTY));
+                let mut g = OwnedVec::with_capacity_in(nested.len(), alloc);
+                g.resize_in(nested.len(), List::EMPTY);
                 (t, g)
             }
         };
@@ -442,7 +445,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
             // type or const arguments): each bound on `<self_ty as Owner>::Name<T>`, into the
             // same work list as `Name: Bounds` below (gat_bounds.rs). Its `Self` has type
             // arguments of its own: a column is laid only where it has no regions (`On::Made`).
-            self.gat_bounds(tys, env, v, last, key, args, pr, shown, &mut |b, on_ty| todo.push((b, on_ty, On::Made, binders)))?;
+            self.gat_bounds(tys, env, v, last, key, args, pr, shown, &mut |b, on_ty| todo.push_in((b, on_ty, On::Made, binders)))?;
         }
         // `Name: Bounds`: each bound on `<self_ty as Owner>::Name`, the owner found as for
         // `Name = T`.
@@ -451,7 +454,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
             let (owner, oargs) = self.assoc_owner(tys, key, args, name, pr, shown)?.ok_or_else(|| Why::AssocNotFound(shown.into(), pr))?;
             let proj = intern(tys, PNode::Alias { trait_: self.heads.checker(owner), name, args: oargs })?;
             for &row in v.rows(list)? {
-                todo.push((lf::Bound::decode(row)?, proj, On::Nested { of, gat }, binders));
+                todo.push_in((lf::Bound::decode(row)?, proj, On::Nested { of, gat }, binders));
             }
         }
         Ok(Sizing::Trait(key))
@@ -475,15 +478,15 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     fn sized_super(&self, key: LibKey, sized: Option<LibKey>, alloc: Mem) -> Result<bool, Why> {
         const MOST: usize = 16;
         let Some(s) = sized else { return Ok(false) };
-        let mut todo = OwnVec::new_in(alloc);
-        todo.push(s);
+        let mut todo = OwnedVec::new_in(alloc);
+        todo.push_in(s);
         for _ in 0..MOST {
             let Some(t) = todo.pop() else { return Ok(false) };
             for &(st, _) in self.heads.trait_supers(t).ok_or(Why::Need(t))? {
                 if st == key {
                     return Ok(true);
                 }
-                todo.push(st);
+                todo.push_in(st);
             }
         }
         Ok(false)
@@ -509,7 +512,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         match self.heads.trait_supers(s).ok_or(Why::Need(s))? {
             [] => Ok(None),
             [(meta, _)] => Ok(Some(*meta)),
-            _ => Err(Why::Unsupported("`?Sized` where the `sized` lang trait has more than one supertrait (the sized hierarchy puts one, `MetaSized`, above it)", Range::new(0, 0))),
+            [_, _, ..] => Err(Why::Unsupported("`?Sized` where the `sized` lang trait has more than one supertrait (the sized hierarchy puts one, `MetaSized`, above it)", Range::new(0, 0))),
         }
     }
 
@@ -522,8 +525,8 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         self.param_bounds_out(tys, env, v, base, out, None)
     }
 
-    /// [`Builder::param_bounds`] into an arena-backed [`OwnVec`].
-    pub fn param_bounds_in(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, base: u32, out: &mut OwnVec<ParamBound, Mem>) -> Result<(), Why> {
+    /// [`Builder::param_bounds`] into an arena-backed [`OwnedVec`].
+    pub fn param_bounds_in(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, base: u32, out: &mut OwnedVec<'static, ParamBound>) -> Result<(), Why> {
         self.param_bounds_out(tys, env, v, base, out, None)
     }
 
@@ -536,7 +539,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         v: &ZirBodyView<'n>,
         base: u32,
         out: &mut Vec<ParamBound, Alloc<'_>>,
-        misses: Option<&mut OwnVec<(PathError, Range), Mem>>,
+        misses: Option<&mut OwnedVec<'static, (PathError, Range)>>,
     ) -> Result<(), Why> {
         self.param_bounds_out(tys, env, v, base, out, misses)
     }
@@ -548,7 +551,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         v: &ZirBodyView<'n>,
         base: u32,
         out: &mut O,
-        mut misses: Option<&mut OwnVec<(PathError, Range), Mem>>,
+        mut misses: Option<&mut OwnedVec<'static, (PathError, Range)>>,
     ) -> Result<(), Why> {
         let mut i = base;
         for &n in v.rows(v.list(head::GENERICS))? {
@@ -587,7 +590,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     }
 
     #[expect(clippy::too_many_arguments, reason = "one bound, where it is written, and the out lists")]
-    fn param_bound<O: ParamBoundOut>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, b: lf::Bound, param: u32, out: &mut O, misses: Option<&mut OwnVec<(PathError, Range), Mem>>) -> Result<(), Why> {
+    fn param_bound<O: ParamBoundOut>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, b: lf::Bound, param: u32, out: &mut O, misses: Option<&mut OwnedVec<'static, (PathError, Range)>>) -> Result<(), Why> {
         let lf::Bound::Trait { ty, mods, .. } = b else { return Ok(()) };
         // `?Sized` and `!Trait` declare no associated type of the parameter.
         if mods.maybe || mods.negative {
@@ -600,7 +603,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         // predicates walk keeps the same bound's miss, the head says it once (heads.rs).
         let target = match (self.bound_target(&e, v, p, abs, &texts, pr), misses) {
             (Err(Why::Resolve(crate::resolve::ResolveError::Path(pe), at)), Some(misses)) if super::type_miss::decided(pe) => {
-                misses.push((pe, at));
+                misses.push_in((pe, at));
                 return Ok(());
             }
             (target, _) => target?,
@@ -618,12 +621,12 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
             // `T: Thin` declares through each trait the alias stands for on `Self`.
             Bounded::Alias(alias) => {
                 let head = self.heads.trait_alias(alias).ok_or(Why::Need(alias))?;
-                if given.len() + 1 != head.generics as usize {
+                if usize::try_from(head.generics).ok() != Some(given.len() + 1) {
                     return Err(Why::Program(format!("a trait alias written with {} type arguments; it takes {}", given.len(), head.generics - 1).into_boxed_str(), pr));
                 }
-                let mut args = OwnVec::with_capacity_in(given.len() + 1, tys.alloc());
-                args.push(me);
-                args.extend_from_slice(&given);
+                let mut args = OwnedVec::with_capacity_in(given.len() + 1, tys.alloc());
+                args.push_in(me);
+                args.extend_from_slice_in(&given);
                 for &(trait_, l) in &head.traits {
                     let PClause::Trait { args, .. } = subst_clause(tys, PClause::Trait { trait_: self.heads.checker(trait_), args: l }, &args)? else { continue };
                     out.push_bound(ParamBound { param, trait_, args });
@@ -747,13 +750,13 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                 PClause::RowLacks { row, .. } => Some(row),
                 PClause::Const { .. } => return Err(Why::Unsupported("a `where const` condition on an associated type", Range::new(0, 0))),
             };
-            if let Some(s) = first
-                && reaches_alias(tys, s, me)?
-            {
-                return Err(Why::Unsupported(
-                    "a where clause of a generic associated type on the associated type itself (`type Out<T> where Self::Out<T>: Bound`)",
-                    Range::new(0, 0),
-                ));
+            if let Some(s) = first {
+                if reaches_alias(tys, s, me)? {
+                    return Err(Why::Unsupported(
+                        "a where clause of a generic associated type on the associated type itself (`type Out<T> where Self::Out<T>: Bound`)",
+                        Range::new(0, 0),
+                    ));
+                }
             }
         }
         out.append(mine);
@@ -795,8 +798,8 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         // place) does not take the clause away: it relaxes it to `MetaSized`
         // ([`Self::implied_size`]; `relax`, applied at the end); a written sizedness trait
         // (`Sized`, `MetaSized`, `PointeeSized`) takes it away (`dropped`).
-        let mut own: OwnVec<(PTy, Option<usize>), Mem> = OwnVec::new_in(out.alloc());
-        let mut relax: OwnVec<usize, Mem> = OwnVec::new_in(out.alloc());
+        let mut own: OwnedVec<'static, (PTy, Option<usize>)> = OwnedVec::new_in(out.alloc());
+        let mut relax: OwnedVec<'static, usize> = OwnedVec::new_in(out.alloc());
         let mut i = base;
         for &n in v.rows(v.list(head::GENERICS))? {
             // A const parameter takes an index too (`heads::param_names`) and is never `Sized`.
@@ -822,11 +825,11 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                     let args = intern_list(tys, &[me])?;
                     at = Some(out.clauses.len());
                     if relaxed {
-                        relax.push(out.clauses.len());
+                        relax.push_in(out.clauses.len());
                     }
                     out.push(PClause::Trait { trait_: self.heads.checker(s), args }, Src::Derived);
                 }
-                own.push((me, at));
+                own.push_in((me, at));
                 i += 1;
             }
         }
@@ -845,15 +848,15 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                     let lf::Bound::Trait { ty, .. } = b else { return Err(Why::Program("`?` on a lifetime bound".into(), Range::new(0, 0))) };
                     return Err(Why::Unsupported("`?Sized` on a trait's `Self`", place(v, v.type_range(ty))?));
                 }
-                for &c in &out.clauses[from..] {
+                for &c in out.clauses.iter().skip(from) {
                     implied(c);
                 }
             }
         }
-        let mut dropped = OwnVec::new_in(out.alloc());
+        let mut dropped = OwnedVec::new_in(out.alloc());
         for &n in v.rows(v.list(head::WHERE))? {
             match lf::WherePred::decode(n)? {
-                lf::WherePred::Const { cond } => out.conds.push(cond),
+                lf::WherePred::Const { cond } => out.conds.push_in(cond),
                 lf::WherePred::Lifetime { name, bounds } => self.region_outlives(v, name, bounds, out)?,
                 lf::WherePred::Type { binder, ty, bounds } => {
                     let r = place(v, v.type_range(ty))?;
@@ -865,15 +868,15 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                         let from = out.clauses.len();
                         let s = self.bound(tys, env, v, lf::Bound::decode(b)?, (me, On::Written(ty), Binders::outer(binder)), sized, out)?;
                         if on_self {
-                            for &c in &out.clauses[from..] {
+                            for &c in out.clauses.iter().skip(from) {
                                 implied(c);
                             }
                         }
                         match mine {
                             // `where T: ?Sized` on the item's own parameter relaxes its default
                             // to `MetaSized`; a sizedness trait there takes it away.
-                            Some((_, Some(at))) if s == Sizing::Relaxed => relax.push(at),
-                            Some((_, Some(at))) if self.states_size(s, sized, out.alloc())? => dropped.push(at),
+                            Some((_, Some(at))) if s == Sizing::Relaxed => relax.push_in(at),
+                            Some((_, Some(at))) if self.states_size(s, sized, out.alloc())? => dropped.push_in(at),
                             Some(_) => {}
                             // `?Sized` on what has no implied bound here (an outer item's
                             // parameter, a type that is no parameter) is the language's error.
@@ -894,18 +897,25 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         relax.sort_unstable();
         relax.dedup();
         if !relax.is_empty() {
-            let meta = self.implied_size(false, true, sized)?;
-            for &at in relax.iter() {
-                if dropped.binary_search(&at).is_ok() {
-                    continue;
+            if let Some(m) = self.implied_size(false, true, sized)? {
+                for &at in relax.iter() {
+                    if dropped.binary_search(&at).is_ok() {
+                        continue;
+                    }
+                    let clause = out.clauses.get_mut(at).ok_or(Why::Unsupported("missing implied sizedness clause", Range::new(0, 0)))?;
+                    let PClause::Trait { trait_, .. } = clause else {
+                        return Err(Why::Program("an own parameter's implied `Sized` is no trait clause".into(), Range::new(0, 0)));
+                    };
+                    *trait_ = self.heads.checker(m);
                 }
-                match (meta, &mut out.clauses[at]) {
-                    (Some(m), PClause::Trait { trait_, .. }) => *trait_ = self.heads.checker(m),
-                    (None, _) => dropped.push(at),
-                    (Some(_), _) => return Err(Why::Program("an own parameter's implied `Sized` is no trait clause".into(), Range::new(0, 0))),
+            } else {
+                // Merge before deduplicating: appending during binary search breaks its sorted input.
+                for &at in relax.iter() {
+                    dropped.push_in(at);
                 }
+                dropped.sort_unstable();
+                dropped.dedup();
             }
-            dropped.sort_unstable();
         }
         for &at in dropped.iter().rev() {
             out.remove_clause(at);
@@ -954,15 +964,14 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         let container_ty = self.ty(tys, env, v, container)?;
         let sr = place(v, v.type_range(subject))?;
         let param_text = v.name_text(param)?;
-        let ok_subject = match v.ty(subject)? {
-            lf::TypeRef::Path(p) => {
-                let (abs, texts, segs, _) = path_texts_of(v, p, false)?;
-                !abs
-                    && texts.len() == 1
-                    && texts.first().copied() == Some(param_text)
-                    && segs.first().is_some_and(|s| s.kind == lf::SegKind::Ident && !s.has_args && !s.parenthesized)
-            }
-            _ => false,
+        let ok_subject = if let lf::TypeRef::Path(p) = v.ty(subject)? {
+            let (abs, texts, segs, _) = path_texts_of(v, p, false)?;
+            !abs
+                && texts.len() == 1
+                && texts.first().copied() == Some(param_text)
+                && segs.first().is_some_and(|s| s.kind == lf::SegKind::Ident && !s.has_args && !s.parenthesized)
+        } else {
+            false
         };
         if !ok_subject {
             return Err(Why::Unsupported("a `for<F in fields(..)>` bound whose subject is not the bound field parameter", sr));
@@ -990,7 +999,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
             let (abs, texts, segs, pr) = path_texts_of(v, p, true)?;
             let target = match (self.bound_target(env, v, p, abs, &texts, pr), out.trait_misses.as_mut()) {
                 (Err(Why::Resolve(crate::resolve::ResolveError::Path(e), at)), Some(misses)) if super::type_miss::decided(e) => {
-                    misses.push((e, at));
+                    misses.push_in((e, at));
                     continue;
                 }
                 (target, _) => target?,

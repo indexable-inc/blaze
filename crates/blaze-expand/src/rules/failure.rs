@@ -2,6 +2,7 @@
 //! the furthest any got, the token there and what the arm expected (rustc's
 //! `failed_to_match_macro`). Run only for a call that fails, so a call that expands pays nothing.
 
+use crate::atoms::wide;
 use core::fmt::{self, Write as _};
 
 use super::{
@@ -69,7 +70,7 @@ impl Tracker {
     }
 
     pub(crate) fn before_loc(&mut self, program: &Program<'_>, dot: u32, sep_matched: bool, last: bool) {
-        if self.remaining.is_none() || (last && program.locs[dot as usize] != Loc::Eof) {
+        if self.remaining.is_none() || (last && program.locs.get(wide(dot)) != Some(&Loc::Eof)) {
             self.remaining = Some(Seen { dot, sep_matched });
         }
     }
@@ -79,46 +80,41 @@ impl Tracker {
     }
 
     pub(crate) fn fail(&mut self, view: &View<'_, '_>, src: Option<Level>) {
-        if self.best.as_ref().is_some_and(|best| self.position <= best.position) {
+        if self.best.as_ref().map_or(false, |best| self.position <= best.position) {
             return;
         }
-        let remaining = self.remaining.expect("every step goes through a location");
+        let Some(remaining) = self.remaining else { return };
         let (found, at) = match src {
             None => (None, SITE),
             Some(src) => {
-                let (found, at) = Self::token_at(view, src);
-                (Some(found), at)
+                Self::token_at(view, src).map_or((None, SITE), |(token, at)| (Some(token), at))
             }
         };
         self.best = Some(Best { position: self.position, found, at, remaining, arm: self.arm });
     }
 
-    fn token_at(view: &View<'_, '_>, src: Level) -> (Found, At) {
+    fn token_at(view: &View<'_, '_>, src: Level) -> Option<(Found, At)> {
         if src.is_empty() {
             // Top-level EOF is passed as None. An inner level ends at its checked close.
             let TokenKind::Close(delim) = view.kind(src.end) else {
-                unreachable!("the level ends at its close")
+                return None;
             };
-            return (Found::Delim { delim, closing: true }, view.origin(src.end));
+            return Some((Found::Delim { delim, closing: true }, view.origin(src.end)));
         }
         let at = src.at;
-        match view.kind(at) {
-            TokenKind::Punct { char, .. } => {
+        Some(match view.kind(at) {
+            TokenKind::Punct { .. } => {
                 let len = view.glued(at, src.end);
-                if len == 1
-                    && char == '\''
-                    && at + 1 < src.end
-                    && matches!(view.kind(at + 1), TokenKind::Ident { .. })
-                {
-                    return (Found::Lifetime { name: at + 1 }, view.origin(at));
+                if view.lifetime_at(at, src.end) {
+                    return Some((Found::Lifetime { name: at + 1 }, view.origin(at)));
                 }
                 (Found::Puncts { at, len }, view.origin(at))
             }
             TokenKind::Ident { .. } => (Found::Ident(at), view.origin(at)),
             TokenKind::Literal { .. } => (Found::Literal(at), view.origin(at)),
             TokenKind::Open(delim) => (Found::Delim { delim, closing: false }, view.origin(at)),
-            TokenKind::Close(_) => unreachable!("a level ends before its close"),
-        }
+            TokenKind::Close(delim) => (Found::Delim { delim, closing: true }, view.origin(at)),
+        })
     }
 }
 
@@ -133,7 +129,7 @@ pub(crate) fn tokens(view: &View<'_, '_>, from: u32, to: u32) -> u32 {
                 joined = false;
             }
             TokenKind::Close(_) => {}
-            kind => {
+            kind @ (TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }) => {
                 if !joined {
                     count += 1;
                 }
@@ -179,11 +175,11 @@ fn diagnostic_budget_counts_only_the_exact_pass_twice() {
         let mut budget = Budget { steps: STEP_BOUND - 5 - left };
         let track = Tracker::new(budget.steps);
         for _ in 0..5 {
-            budget.step().unwrap();
+            crate::ok(budget.step());
         }
         let charged = track.charge_replay(&mut budget);
         if left < 5 {
-            assert_eq!(charged, Err(Bound(RulesLimit::Steps)));
+            assert_eq!(charged, Err(Bound::Limit(RulesLimit::Steps)));
             assert_eq!(budget.steps, STEP_BOUND + 1);
         } else {
             assert_eq!(charged, Ok(()));
@@ -255,7 +251,8 @@ fn delimiter_descr(delim: Delim, closing: bool) -> &'static str {
 fn raw_of(kind: TokenKind) -> Raw {
     match kind {
         TokenKind::Ident { raw, .. } => raw,
-        _ => Raw::No,
+        TokenKind::Literal { .. } | TokenKind::Punct { .. }
+        | TokenKind::Open(_) | TokenKind::Close(_) => Raw::No,
     }
 }
 
@@ -276,7 +273,7 @@ impl fmt::Display for FoundText<'_, '_, '_> {
             Found::Puncts { at, len } => {
                 f.write_str("`")?;
                 for i in 0..u32::from(len) {
-                    f.write_char(view.char(at + i).expect("glued punctuation"))?;
+                    f.write_char(view.char(at.checked_add(i).ok_or(fmt::Error)?).ok_or(fmt::Error)?)?;
                 }
                 f.write_str("`")
             }
@@ -284,7 +281,7 @@ impl fmt::Display for FoundText<'_, '_, '_> {
             Found::Ident(at) => write_ident(f, view.text(at), raw_of(view.kind(at)), view.edition(at)),
             Found::Literal(at) => {
                 let TokenKind::Literal { kind, suffix_len, .. } = view.kind(at) else {
-                    unreachable!("found a literal")
+                    return Err(fmt::Error);
                 };
                 f.write_str("`")?;
                 write_literal(f, kind, view.text(at), suffix_len)?;
@@ -304,7 +301,7 @@ struct Describe<'p, 'd> {
 
 fn write_def_literal(f: &mut fmt::Formatter<'_>, def: Def<'_>, tok: DefTok) -> fmt::Result {
     let TokenKind::Literal { kind, suffix_len, .. } = def.kind(tok) else {
-        unreachable!("a literal location is a literal")
+        return Err(fmt::Error);
     };
     f.write_str("`")?;
     write_literal(f, kind, def.text(tok), suffix_len)?;
@@ -314,7 +311,7 @@ fn write_def_literal(f: &mut fmt::Formatter<'_>, def: Def<'_>, tok: DefTok) -> f
 fn write_def_puncts(f: &mut fmt::Formatter<'_>, def: Def<'_>, at: DefTok, len: u8) -> fmt::Result {
     f.write_str("`")?;
     for i in 0..u32::from(len) {
-        f.write_char(def.char(DefTok(at.0 + i)))?;
+        f.write_char(def.char(DefTok(at.0.checked_add(i).ok_or(fmt::Error)?)))?;
     }
     f.write_str("`")
 }
@@ -322,7 +319,7 @@ fn write_def_puncts(f: &mut fmt::Formatter<'_>, def: Def<'_>, at: DefTok, len: u
 impl fmt::Display for Describe<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let def = self.def;
-        match self.program.locs[self.seen.dot as usize] {
+        match *self.program.locs.get(wide(self.seen.dot)).ok_or(fmt::Error)? {
             Loc::Literal(tok) => write_def_literal(f, def, tok),
             Loc::Ident(tok) => write_ident(f, def.text(tok), raw_of(def.kind(tok)), def.edition(tok)),
             Loc::Crate(tok) => write_ident(f, "$crate", Raw::No, def.edition(tok)),
@@ -335,11 +332,11 @@ impl fmt::Display for Describe<'_, '_> {
             Loc::Close(delim) => f.write_str(delimiter_descr(delim, true)),
             Loc::RepStart(_) => f.write_str("sequence start"),
             Loc::RepEnd(rep) => {
-                let rep = self.program.reps[rep as usize];
+                let rep = self.program.reps.get(wide(rep)).ok_or(fmt::Error)?;
                 if rep.sep == NONE || self.seen.sep_matched {
                     return f.write_str("sequence end");
                 }
-                match self.program.seps[rep.sep as usize] {
+                match *self.program.seps.get(wide(rep.sep)).ok_or(fmt::Error)? {
                     Sep::Literal(tok) => write_def_literal(f, def, tok),
                     Sep::Ident(tok) => {
                         write_ident(f, def.text(tok), raw_of(def.kind(tok)), def.edition(tok))

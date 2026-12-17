@@ -3,7 +3,8 @@
 //! reads the files as bytes the driver hands in.
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, HostPath, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, HostPath, cap, replace_linear};
+use crate::OwnedVec;
 
 pub type Rgb = [u8; 3];
 
@@ -59,10 +60,12 @@ impl Colors {
             "selection-background" => &mut self.selection_background,
             "selection-foreground" => &mut self.selection_foreground,
             "palette" => {
-                if let Some((i, c)) = value.split_once('=')
-                    && let Ok(i) = i.trim().parse::<u8>()
-                {
-                    self.palette[usize::from(i)] = parse_rgb(c);
+                if let Some((i, c)) = value.split_once('=') {
+                    if let Ok(i) = i.trim().parse::<u8>() {
+                        if let Some(slot) = self.palette.get_mut(usize::from(i)) {
+                            *slot = parse_rgb(c);
+                        }
+                    }
                 }
                 return true;
             }
@@ -91,13 +94,13 @@ pub struct Theme {
 #[must_use]
 pub fn xterm_256(i: u8) -> Rgb {
     match i {
-        0..=15 => BUILTIN_ANSI[usize::from(i)],
+        0..=15 => BUILTIN_ANSI.get(usize::from(i)).copied().unwrap_or(BUILTIN_FG),
         16..=231 => {
             let i = i - 16;
             let step = |c: u8| if c == 0 { 0 } else { 55 + 40 * c };
             [step(i / 36), step((i / 6) % 6), step(i % 6)]
         }
-        _ => {
+        232..=255 => {
             let v = 8 + 10 * (i - 232);
             [v, v, v]
         }
@@ -130,10 +133,14 @@ pub const BUILTIN_ANSI: [Rgb; 16] = [
 /// The built-in theme as a [`Theme`].
 #[must_use]
 pub fn builtin() -> Theme {
+    let mut palette = [[0; 3]; 256];
+    for (slot, i) in palette.iter_mut().zip(0..=u8::MAX) {
+        *slot = xterm_256(i);
+    }
     Theme {
         fg: BUILTIN_FG,
         bg: BUILTIN_BG,
-        palette: core::array::from_fn(|i| xterm_256(i as u8)),
+        palette,
         cursor: None,
         cursor_text: None,
         selection_bg: None,
@@ -145,15 +152,13 @@ pub fn builtin() -> Theme {
 #[must_use]
 pub fn parse_rgb(v: &str) -> Option<Rgb> {
     let v = v.trim();
-    let h = v.strip_prefix('#').unwrap_or(v);
-    let n = |s: &str| u8::from_str_radix(s, 16).ok();
-    match h.len() {
-        6 => Some([n(h.get(0..2)?)?, n(h.get(2..4)?)?, n(h.get(4..6)?)?]),
-        3 => {
-            let d = |i: usize| n(h.get(i..=i)?).map(|x| x * 17);
-            Some([d(0)?, d(1)?, d(2)?])
-        }
-        _ => None,
+    let h = v.strip_prefix('#').unwrap_or(v).as_bytes();
+    match h {
+        &[r, g, b] => Some([bstd::hex::nibble(r)? * 17, bstd::hex::nibble(g)? * 17, bstd::hex::nibble(b)? * 17]),
+        bytes => match bstd::hex::decode_array::<3>(bytes) {
+            Ok(rgb) => Some(rgb),
+            Err(_) => None,
+        },
     }
 }
 
@@ -162,14 +167,43 @@ fn pair(v: &str) -> Option<(f32, f32)> {
     let mut it = v.split(',').map(|s| s.trim().parse::<f32>());
     let a = it.next()?.ok()?;
     let b = it.next().map_or(Some(a), Result::ok)?;
-    Some((a, b))
+    (a.is_finite() && b.is_finite()).then_some((a, b))
+}
+
+/// A font or theme name that can move independently into a warning or config.
+pub struct Name<'a> {
+    text: cap::String,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> Name<'a> {
+    pub fn try_new(value: &str, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        let text = with alloc = alloc { cap::String::try_from_str(value) }?;
+        Ok(Self { text, alloc })
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl PartialEq for Name<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Drop for Name<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
+    }
 }
 
 /// Font families, in Ghostty's order.
-pub type Families<'a> = Vec<String<Alloc<'a>>, Alloc<'a>>;
+pub type Families<'a> = OwnedVec<'a, Name<'a>>;
 
 /// A host path's bytes, owned (a path as the host spells it: [`HostPath::from_bytes`] reads it).
-pub type PathBytes<'a> = Vec<u8, Alloc<'a>>;
+pub type PathBytes<'a> = OwnedVec<'a, u8>;
 
 /// The user's Ghostty config, as harness reads it.
 #[derive(PartialEq)]
@@ -190,11 +224,11 @@ pub struct Config<'a> {
     pub found: bool,
     /// Every file read or looked for (a theme name's candidates, a missing config), for the
     /// driver's watch.
-    pub watched: Vec<PathBytes<'a>, Alloc<'a>>,
+    pub watched: OwnedVec<'a, PathBytes<'a>>,
 }
 
 /// The theme names a layer's `theme =` line gives: (dark, light).
-pub(crate) type ThemeNames<'a> = (Option<String<Alloc<'a>>>, Option<String<Alloc<'a>>>);
+pub(crate) type ThemeNames<'a> = (Option<Name<'a>>, Option<Name<'a>>);
 
 /// One layer: the main config (with its includes) or the override.
 pub(crate) struct Layer<'a> {
@@ -219,7 +253,7 @@ fn theme_names<'a>(v: &str, alloc: Alloc<'a>) -> Result<ThemeNames<'a>, AllocFai
             both = Some(part);
         }
     }
-    let own = |s: Option<&str>| s.map(|s| String::try_from_str_in(s, alloc)).transpose();
+    let own = |s: Option<&str>| s.map(|s| Name::try_new(s, alloc)).transpose();
     Ok((own(dark.or(both))?, own(light.or(both))?))
 }
 
@@ -230,16 +264,16 @@ impl<'a> Config<'a> {
         Config {
             dark: Colors::UNSET,
             light: Colors::UNSET,
-            font_family: Vec::new_in(alloc),
-            font_family_bold: Vec::new_in(alloc),
-            font_family_italic: Vec::new_in(alloc),
-            font_family_bold_italic: Vec::new_in(alloc),
+            font_family: OwnedVec::new(alloc),
+            font_family_bold: OwnedVec::new(alloc),
+            font_family_italic: OwnedVec::new(alloc),
+            font_family_bold_italic: OwnedVec::new(alloc),
             font_size: None,
             padding_x: None,
             padding_y: None,
             cursor_blink: None,
             found: false,
-            watched: Vec::new_in(alloc),
+            watched: OwnedVec::new(alloc),
         }
     }
 
@@ -250,11 +284,11 @@ impl<'a> Config<'a> {
         }
         let fam = |list: &mut Families<'a>| -> Result<(), AllocFailure> {
             if v.is_empty() {
-                list.clear();
+                list.values.clear();
                 return Ok(());
             }
-            let name = String::try_from_str_in(v, alloc)?;
-            list.try_push(name).map_err(|r| r.why)
+            let name = Name::try_new(v, alloc)?;
+            list.try_push(name)
         };
         match k {
             "theme" => layer.theme = if v.is_empty() { None } else { Some(theme_names(v, alloc)?) },
@@ -262,7 +296,7 @@ impl<'a> Config<'a> {
             "font-family-bold" => fam(&mut self.font_family_bold)?,
             "font-family-italic" => fam(&mut self.font_family_italic)?,
             "font-family-bold-italic" => fam(&mut self.font_family_bold_italic)?,
-            "font-size" => self.font_size = v.parse().ok().filter(|s: &f32| *s > 0.0),
+            "font-size" => self.font_size = v.parse().ok().filter(|s: &f32| s.is_finite() && *s > 0.0),
             "window-padding-x" => self.padding_x = pair(v),
             "window-padding-y" => self.padding_y = pair(v),
             "cursor-style-blink" => self.cursor_blink = v.parse().ok(),
@@ -281,11 +315,16 @@ impl<'a> Config<'a> {
     #[must_use]
     pub fn theme(&self, dark: bool) -> Theme {
         let c = self.colors(dark);
-        let b = builtin();
+        let mut b = builtin();
+        for (slot, color) in b.palette.iter_mut().zip(c.palette) {
+            if let Some(rgb) = color {
+                *slot = rgb;
+            }
+        }
         Theme {
             fg: c.foreground.unwrap_or(b.fg),
             bg: c.background.unwrap_or(b.bg),
-            palette: core::array::from_fn(|i| c.palette[i].unwrap_or(b.palette[i])),
+            palette: b.palette,
             cursor: c.cursor_color,
             cursor_text: c.cursor_text,
             selection_bg: c.selection_background,
@@ -301,7 +340,7 @@ impl<'a> Config<'a> {
 
     /// Every file read or looked for.
     pub fn watched(&self) -> impl Iterator<Item = &HostPath> + '_ {
-        self.watched.iter().map(|p| HostPath::from_bytes(p))
+        self.watched.as_slice().iter().map(|p| HostPath::from_bytes(p.as_slice()))
     }
 }
 
@@ -342,25 +381,26 @@ pub struct Places<'e> {
 /// Where a layer comes from.
 pub struct Sources<'a> {
     /// Config files, in load order (missing ones skipped).
-    pub configs: Vec<PathBytes<'a>, Alloc<'a>>,
+    pub configs: OwnedVec<'a, PathBytes<'a>>,
     /// Directories a theme name is looked up in, in order.
-    pub theme_dirs: Vec<PathBytes<'a>, Alloc<'a>>,
+    pub theme_dirs: OwnedVec<'a, PathBytes<'a>>,
     /// Applied last: `$HARNESS_HOME/theme`.
-    pub overrides: Vec<PathBytes<'a>, Alloc<'a>>,
+    pub overrides: OwnedVec<'a, PathBytes<'a>>,
     /// What `~/` in an include or a theme path stands for.
     pub home: PathBytes<'a>,
 }
 
 /// `base` joined with `rest` as std's `Path::join` does: `rest` alone when it is rooted.
 pub(crate) fn join_in<'a>(base: &[u8], rest: &[u8], alloc: Alloc<'a>) -> Result<PathBytes<'a>, AllocFailure> {
-    let mut out = Vec::try_with_capacity_in(base.len() + 1 + rest.len(), alloc)?;
+    let hint = base.len().saturating_add(1).saturating_add(rest.len()).min(4096);
+    let mut out = OwnedVec::try_with_capacity(hint, alloc)?;
     if rest.first() != Some(&b'/') {
-        out.try_extend_from_slice(base)?;
+        with alloc = alloc { out.values.try_extend_from_slice(base) }?;
         if !base.is_empty() && base.last() != Some(&b'/') {
-            out.try_extend_from_slice(b"/")?;
+            with alloc = alloc { out.values.try_extend_from_slice(b"/") }?;
         }
     }
-    out.try_extend_from_slice(rest)?;
+    with alloc = alloc { out.values.try_extend_from_slice(rest) }?;
     Ok(out)
 }
 
@@ -372,7 +412,7 @@ pub(crate) fn expand<'a>(p: &str, base: Option<&HostPath>, home: &[u8], alloc: A
     }
     match base {
         Some(b) if !p.starts_with('/') => join_in(b.as_bytes(), p.as_bytes(), alloc),
-        _ => join_in(b"", p.as_bytes(), alloc),
+        Some(_) | None => join_in(b"", p.as_bytes(), alloc),
     }
 }
 
@@ -382,26 +422,26 @@ impl<'a> Sources<'a> {
         let home = places.home;
         let xdg = match places.xdg_config_home {
             Some(x) => join_in(x, b"ghostty", alloc)?,
-            None => join_in(&join_in(home, b".config", alloc)?, b"ghostty", alloc)?,
+            None => join_in(join_in(home, b".config", alloc)?.as_slice(), b"ghostty", alloc)?,
         };
         let app = join_in(home, b"Library/Application Support/com.mitchellh.ghostty", alloc)?;
         let harness = match places.harness_home {
             Some(h) => join_in(b"", h, alloc)?,
             None => join_in(home, b".harness", alloc)?,
         };
-        let mut theme_dirs = Vec::try_with_capacity_in(3, alloc)?;
-        theme_dirs.push(join_in(&xdg, b"themes", alloc)?);
+        let mut theme_dirs = OwnedVec::try_with_capacity(3, alloc)?;
+        theme_dirs.try_push(join_in(xdg.as_slice(), b"themes", alloc)?)?;
         if let Some(r) = places.ghostty_resources_dir {
-            theme_dirs.push(join_in(r, b"themes", alloc)?);
+            theme_dirs.try_push(join_in(r, b"themes", alloc)?)?;
         }
-        theme_dirs.push(join_in(b"", b"/Applications/Ghostty.app/Contents/Resources/ghostty/themes", alloc)?);
-        let mut configs = Vec::try_with_capacity_in(4, alloc)?;
-        configs.push(join_in(&xdg, b"config.ghostty", alloc)?);
-        configs.push(join_in(&xdg, b"config", alloc)?);
-        configs.push(join_in(&app, b"config.ghostty", alloc)?);
-        configs.push(join_in(&app, b"config", alloc)?);
-        let mut overrides = Vec::try_with_capacity_in(1, alloc)?;
-        overrides.push(join_in(&harness, b"theme", alloc)?);
+        theme_dirs.try_push(join_in(b"", b"/Applications/Ghostty.app/Contents/Resources/ghostty/themes", alloc)?)?;
+        let mut configs = OwnedVec::try_with_capacity(4, alloc)?;
+        configs.try_push(join_in(xdg.as_slice(), b"config.ghostty", alloc)?)?;
+        configs.try_push(join_in(xdg.as_slice(), b"config", alloc)?)?;
+        configs.try_push(join_in(app.as_slice(), b"config.ghostty", alloc)?)?;
+        configs.try_push(join_in(app.as_slice(), b"config", alloc)?)?;
+        let mut overrides = OwnedVec::try_with_capacity(1, alloc)?;
+        overrides.try_push(join_in(harness.as_slice(), b"theme", alloc)?)?;
         Ok(Sources { configs, theme_dirs, overrides, home: join_in(b"", home, alloc)? })
     }
 }
@@ -422,7 +462,7 @@ impl Forced {
         match value {
             Some(b"light") => Forced::Light,
             Some(b"dark") => Forced::Dark,
-            _ => Forced::System,
+            Some(_) | None => Forced::System,
         }
     }
 }
@@ -442,9 +482,7 @@ impl Cadence {
 
     /// Whether a check is due at `now_ns`; when it is, `now_ns` is the last check.
     pub fn due(&mut self, now_ns: u64) -> bool {
-        if let Some(last) = self.last_ns
-            && now_ns.saturating_sub(last) < self.every_ns
-        {
+        if self.last_ns.is_some_and(|last| now_ns.saturating_sub(last) < self.every_ns) {
             return false;
         }
         self.last_ns = Some(now_ns);

@@ -59,6 +59,8 @@
 //! The words after "the input is not JSON:" are blaze-json's (what, line and column), not
 //! Python's; a key given twice is refused, where Python kept the last.
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -68,14 +70,18 @@ use blaze_script::{
     Value, fail,
     pyjson::dumps,
     pystr::is_word,
-    read_text,
+    universal_newlines,
     regex::{Captures, Regex},
-    run,
 };
 
-/// What the Python called itself in every line it printed; kept so the output stayed the same
-/// bytes through the switch.
-const SAYS: &str = "tools/docs.py";
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+#[path = "thirdparty/lock.rs"]
+mod lock;
+
+const SAYS: &str = "docs";
 const STATUSES: [&str; 4] = ["current", "plan", "record", "superseded"];
 const PHASES: [&str; 3] = ["unstarted", "partial", "unwired"];
 const FRONT_FIELDS: [&str; 8] =
@@ -128,8 +134,8 @@ impl Patterns {
             path: re(&format!(r"^(?:{})/[\w./@+-]*$", tree.join("|"))),
             plan_path: re(&format!(r"^(?:{})/[\w./@+-]*$", plan_roots.join("|"))),
             doc_named: re(r"docs/[\w./-]+\.md\b"),
-            link: re(r#"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)"#),
-            ref_link: re(r"(?m)^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)"),
+            link: re(r#"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*(<[^<>\r\n]+>|[^)\s]+)(?:\s+"[^"]*")?\s*\)"#),
+            ref_link: re(r"(?m)^\s{0,3}\[[^\]]+\]:\s*(<[^<>\r\n]+>|\S+?)(?:\s|$)"),
             html_id: re(r#"<a\s+(?:name|id)="([^"]+)""#),
             fence: re(r"^\s{0,3}(`{3,}|~{3,})"),
             heading: re(r"(?m)^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$"),
@@ -147,22 +153,21 @@ impl Patterns {
     ///
     /// Hand-written, not a regex: it runs over every tracked file, and a substring search for
     /// `BLAZE_` is what makes `check` fast (a Unicode `\b` keeps the regex crate off its DFA).
-    fn settings<'t>(&self, text: &'t str) -> Vec<&'t str> {
+    fn settings<'t>(&self, text: &'t str, quoted_only: bool) -> Vec<&'t str> {
         let mut out = Vec::new();
-        let mut from = 0;
-        while let Some(at) = text[from..].find("BLAZE_").map(|at| from + at) {
-            // `\b` before `B`: what comes before is no word character.
-            let starts = !text[..at].chars().next_back().is_some_and(is_word);
-            let name = |b: &u8| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_';
-            let end = at + text[at..].bytes().take_while(name).count();
-            from = if starts { end } else { at + 1 };
-            if !starts {
+        for (at, _) in text.match_indices("BLAZE_") {
+            let before = text.get(..at).unwrap_or_else(|| fail(SAYS, "invalid setting start"));
+            if before.chars().next_back().is_some_and(is_word) || (quoted_only && !before.ends_with('"')) {
                 continue;
             }
-            let ends = text[..end].chars().next_back().is_some_and(|c| c != '_');
-            let next = text[end..].chars().next();
-            if ends && !next.is_some_and(|c| is_word(c) || c == '*') {
-                out.push(&text[at..end]);
+            let tail = text.get(at..).unwrap_or_else(|| fail(SAYS, "invalid setting start"));
+            let next = tail.trim_start_matches(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            let name = tail.get(..tail.len() - next.len()).unwrap_or_else(|| fail(SAYS, "invalid setting end"));
+            if name.ends_with('_') || (quoted_only && !next.starts_with('"')) {
+                continue;
+            }
+            if !next.chars().next().is_some_and(|c| is_word(c) || c == '*') {
+                out.push(name);
             }
         }
         out
@@ -173,7 +178,8 @@ impl Patterns {
         self.doc_named
             .find_iter(line)
             .filter(|m| {
-                let before = line[..m.start()].chars().next_back();
+                let prefix = line.get(..m.start()).unwrap_or_else(|| fail(SAYS, "invalid document match start"));
+                let before = prefix.chars().next_back();
                 !before.is_some_and(|c| is_word(c) || matches!(c, '.' | '/' | ':' | '-'))
             })
             .map(|m| m.as_str())
@@ -185,30 +191,23 @@ impl Patterns {
 /// next run of as many, on one line. As the backtracking does: at a backtick, the longest run
 /// first, then shorter ones; the first closing run wins; a match is passed over whole.
 fn spans(body: &str) -> Vec<&str> {
-    let bytes = body.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0;
-    'starts: while i < bytes.len() {
-        if bytes[i] != b'`' {
-            i += 1;
-            continue;
-        }
-        let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-        let line_end = bytes[i..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| i + n);
-        for ticks in (1..=run).rev() {
-            // `.+?` is one character or more, none a newline; `\1` is `ticks` backticks.
-            let mut j = i + ticks;
-            while j < line_end {
-                // One character of `.+?`, whole: a backtick is one byte, so a slice is never cut.
-                j += body[j..].chars().next().map_or(1, char::len_utf8);
-                if j + ticks <= line_end && bytes[j..j + ticks].iter().all(|&b| b == b'`') {
-                    out.push(&body[i + ticks..j]);
-                    i = j + ticks;
-                    continue 'starts;
+    for mut line in body.split('\n') {
+        'starts: while let Some((_, rest)) = line.split_once('`') {
+            let run = rest.bytes().take_while(|&b| b == b'`').count() + 1;
+            for ticks in (1..=run).rev() {
+                let content = rest.get(ticks - 1..).unwrap_or_else(|| fail(SAYS, "invalid opening backtick run"));
+                // Require one whole character before looking for a closing run.
+                for (end, c) in content.char_indices().skip(1) {
+                    if c == '`' && content.as_bytes().get(end..end + ticks).is_some_and(|bs| bs.iter().all(|&b| b == b'`')) {
+                        out.push(content.get(..end).unwrap_or_else(|| fail(SAYS, "invalid span end")));
+                        line = content.get(end + ticks..).unwrap_or_else(|| fail(SAYS, "invalid closing backtick run"));
+                        continue 'starts;
+                    }
                 }
             }
+            line = rest;
         }
-        i += 1;
     }
     out
 }
@@ -267,7 +266,7 @@ fn strip_fences(p: &Patterns, text: &str) -> String {
 /// `unicodedata.category(c).startswith("M")` for.
 fn mark(c: char) -> bool {
     matches!(
-        c as u32,
+        u32::from(c),
         0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F
             | 0xE0100..=0xE01EF
     )
@@ -276,7 +275,7 @@ fn mark(c: char) -> bool {
 fn slug(p: &Patterns, heading: &str, seen: &mut BTreeMap<String, usize>) -> String {
     // A link in a heading counts as its text: `m.group(0)[1:m.group(0).index("](")]`.
     let text = p.link.replace_all(heading, |m: &Captures<'_>| {
-        let all = &m[0];
+        let all = m.get(0).unwrap_or_else(|| fail(SAYS, "missing link match")).as_str();
         let end = all.find("](").unwrap_or(all.len());
         all.get(1..end).unwrap_or("").to_owned()
     });
@@ -287,16 +286,40 @@ fn slug(p: &Patterns, heading: &str, seen: &mut BTreeMap<String, usize>) -> Stri
         .filter(|&c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') || mark(c))
         .collect();
     let text = text.replace(' ', "-");
-    let n = seen.get(&text).copied().unwrap_or(0);
-    seen.insert(text.clone(), n + 1);
-    if n == 0 { text } else { format!("{text}-{n}") }
+    // Reserve generated suffixes too: "A", "A-1", "A" produce a, a-1, a-2.
+    let mut candidate = text.clone();
+    let mut n = seen.get(&text).copied().unwrap_or(0);
+    while seen.contains_key(&candidate) {
+        n += 1;
+        candidate = format!("{text}-{n}");
+    }
+    seen.insert(text, n);
+    seen.insert(candidate.clone(), 0);
+    candidate
 }
 
-fn anchors(p: &Patterns, body: &str) -> BTreeSet<String> {
+struct Anchors {
+    headings: BTreeSet<String>,
+    html_ids: BTreeSet<String>,
+}
+
+impl Anchors {
+    fn contains(&self, fragment: &str) -> bool {
+        self.html_ids.contains(fragment) || self.headings.contains(&fragment.to_lowercase())
+    }
+}
+
+fn anchors(p: &Patterns, body: &str) -> Anchors {
     let mut seen = BTreeMap::new();
-    let mut out: BTreeSet<String> = p.heading.captures_iter(body).map(|m| slug(p, &m[1], &mut seen)).collect();
-    out.extend(p.html_id.captures_iter(body).map(|m| m[1].to_owned()));
-    out
+    Anchors {
+        headings: p.heading.captures_iter(body).map(|m| {
+            let heading = m.get(1).unwrap_or_else(|| fail(SAYS, "missing heading text"));
+            slug(p, heading.as_str(), &mut seen)
+        }).collect(),
+        html_ids: p.html_id.captures_iter(body).map(|m| {
+            m.get(1).unwrap_or_else(|| fail(SAYS, "missing HTML id")).as_str().to_owned()
+        }).collect(),
+    }
 }
 
 /// Python's `repr` of a str, for the one message that quotes a line.
@@ -313,7 +336,7 @@ fn py_repr(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
             c => out.push(c),
         }
     }
@@ -334,7 +357,7 @@ fn yaml_scalar(value: &str) -> Result<String, &'static str> {
             match c {
                 '\\' => match chars.next() {
                     Some(c @ ('"' | '\\')) => out.push(c),
-                    _ => return Err("has an escape other than `\\\"` or `\\\\` in double quotes"),
+                    Some(_) | None => return Err("has an escape other than `\\\"` or `\\\\` in double quotes"),
                 },
                 '"' => return Err("has a `\"` in double quotes not written `\\\"`"),
                 c => out.push(c),
@@ -362,24 +385,24 @@ fn yaml_scalar(value: &str) -> Result<String, &'static str> {
 /// The front matter of the doc at `path`, its body after the front matter, and the line of the
 /// file (from 1) the body starts on.
 fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -> (Option<Front>, String, usize) {
-    if !text.starts_with("---\n") {
+    let Some(rest) = text.strip_prefix("---\n") else {
         errors.push(format!(
             "{path}: no front matter (`---`, then status, summary and the rest; scripts/src/bin/docs.rs)"
         ));
         return (None, text.to_owned(), 1);
-    }
-    let Some(end) = text[4..].find("\n---\n").map(|at| at + 4) else {
+    };
+    let Some((header, body)) = rest.split_once("\n---\n") else {
         errors.push(format!("{path}: front matter has no closing `---`"));
         return (None, text.to_owned(), 1);
     };
-    let first_line = text[..end + 5].matches('\n').count() + 1;
+    let first_line = header.matches('\n').count() + 4;
     // In the order written, a later value of a key replacing the earlier, as a dict's.
     let mut fields: Vec<(String, String)> = Vec::new();
-    for (n, line) in text[4..end].split('\n').enumerate() {
+    for (n, line) in header.split('\n').enumerate() {
         let n = n + 2;
         let (key, value) = match line.split_once(": ") {
             Some((key, value)) if !value.trim().is_empty() => (key, value.trim()),
-            _ => {
+            Some(_) | None => {
                 errors.push(format!("{path}:{n}: front matter line is not `key: value`: {}", py_repr(line)));
                 continue;
             }
@@ -388,6 +411,10 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
             value.to_owned()
         } else {
             match yaml_scalar(value) {
+                Ok(value) if value.trim().is_empty() => {
+                    errors.push(format!("{path}:{n}: empty value for {key}"));
+                    continue;
+                }
                 Ok(value) => value,
                 Err(why) => {
                     errors.push(format!("{path}:{n}: `{key}` {why}: {}", py_repr(line)));
@@ -403,7 +430,7 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
             None => fields.push((key.to_owned(), value)),
         }
     }
-    let body = text[end + 5..].to_owned();
+    let body = body.to_owned();
     let unknown: BTreeSet<&str> =
         fields.iter().map(|(k, _)| k.as_str()).filter(|k| !FRONT_FIELDS.contains(k)).collect();
     if !unknown.is_empty() {
@@ -456,10 +483,10 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
     if front.status != "current" && front.date.is_none() {
         errors.push(format!("{path}: a {} doc needs `date: YYYY-MM-DD`", front.status));
     }
-    if let Some(date) = &front.date
-        && !p.date.is_match(date)
-    {
-        errors.push(format!("{path}: date `{date}` is not YYYY-MM-DD"));
+    if let Some(date) = &front.date {
+        if !p.date.is_match(date) {
+            errors.push(format!("{path}: date `{date}` is not YYYY-MM-DD"));
+        }
     }
     if (front.status == "superseded") != front.superseded_by.is_some() {
         errors.push(format!("{path}: `superseded_by` goes with status superseded, and only with it"));
@@ -613,10 +640,8 @@ fn strip_list_marker(trimmed: &str) -> Option<&str> {
         }
     }
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0
-        && let Some(rest) = trimmed[digits..].strip_prefix(". ")
-    {
-        return Some(rest);
+    if digits > 0 {
+        return trimmed.get(digits..)?.strip_prefix(". ");
     }
     None
 }
@@ -629,7 +654,8 @@ fn is_unbuilt_bullet(trimmed: &str) -> bool {
 }
 
 fn line_indent(line: &str) -> usize {
-    line.bytes().take_while(|&b| b == b' ' || b == b'\t').map(|b| if b == b'\t' { 4 } else { 1 }).sum()
+    line.bytes().take_while(|&b| b == b' ' || b == b'\t')
+        .fold(0usize, |width, b| width.saturating_add(if b == b'\t' { 4 } else { 1 }))
 }
 
 /// What a doc's backticked repository paths get wrong, each named by doc, line and path: in a
@@ -783,39 +809,34 @@ fn listed_by(entry: &str, named: &str) -> bool {
 /// not inside a code span, without the empty cell before a leading `|` or after a trailing one.
 fn cells(line: &str) -> Vec<String> {
     let line = line.trim();
-    let chars: Vec<char> = line.chars().collect();
+    let mut chars = line.strip_prefix('|').unwrap_or(line).chars().peekable();
     let mut out = Vec::new();
     let mut cell = String::new();
     // The length of the run of backticks that opened the code span the scan is inside; 0 outside.
     let mut open = 0;
-    let mut at = 0;
-    while at < chars.len() {
-        let c = chars[at];
-        if c == '\\' && chars.get(at + 1) == Some(&'|') {
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.next_if_eq(&'|').is_some() {
             cell.push('|');
-            at += 2;
         } else if c == '`' {
-            let run = chars[at..].iter().take_while(|it| **it == '`').count();
+            let mut run = 1usize;
+            cell.push(c);
+            while chars.next_if_eq(&'`').is_some() {
+                cell.push(c);
+                run += 1;
+            }
             if open == 0 {
                 open = run;
             } else if open == run {
                 open = 0;
             }
-            cell.extend(&chars[at..at + run]);
-            at += run;
         } else if c == '|' && open == 0 {
             out.push(cell.trim().to_owned());
             cell.clear();
-            at += 1;
         } else {
             cell.push(c);
-            at += 1;
         }
     }
     out.push(cell.trim().to_owned());
-    if line.starts_with('|') {
-        out.remove(0);
-    }
     if line.ends_with('|') && !line.ends_with("\\|") {
         out.pop();
     }
@@ -844,20 +865,17 @@ const fn key_cells(columns: usize) -> usize {
 /// equal, named by the table's header and the key. A row whose key cells are all empty goes on
 /// from the row above it and is no key.
 fn duplicate_rows(path: &str, body: &str) -> Vec<String> {
-    let lines: Vec<&str> = body.split('\n').collect();
+    let mut lines = body.split('\n').peekable();
     let mut errors = Vec::new();
-    let mut at = 0;
-    while at + 1 < lines.len() {
-        if !(lines[at].contains('|') && delimits(lines[at + 1])) {
-            at += 1;
+    while let Some(header) = lines.next() {
+        if !header.contains('|') || lines.next_if(|line| delimits(line)).is_none() {
             continue;
         }
-        let head = cells(lines[at]);
+        let head = cells(header);
         let key = key_cells(head.len());
         let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
-        let mut row = at + 2;
-        while row < lines.len() && lines[row].contains('|') && !lines[row].trim().is_empty() {
-            let mut first = cells(lines[row]);
+        while let Some(row) = lines.next_if(|line| line.contains('|')) {
+            let mut first = cells(row);
             first.truncate(key);
             if first.iter().any(|it| !it.is_empty()) && !seen.insert(first.clone()) {
                 errors.push(format!(
@@ -868,11 +886,21 @@ fn duplicate_rows(path: &str, body: &str) -> Vec<String> {
                     first.join("` | `"),
                 ));
             }
-            row += 1;
         }
-        at = row;
     }
     errors
+}
+
+fn read_doc(path: &Path) -> String {
+    let meta = std::fs::symlink_metadata(path).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", path.display())));
+    if !meta.is_file() {
+        fail(SAYS, &format!("{}: expected a regular Markdown file", path.display()));
+    }
+    universal_newlines(std::fs::read_to_string(path).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", path.display()))))
+}
+
+fn target_exists(path: &Path) -> bool {
+    path.try_exists().unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", path.display())))
 }
 
 fn rel(root: &Path, full: &Path) -> String {
@@ -893,10 +921,11 @@ fn walk(root: &Path, dir: &Path, p: &Patterns, docs: &mut Vec<Doc>, errors: &mut
         Err(e) => fail(SAYS, &format!("{} is not read: {e}", dir.display())),
     };
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", dir.display())));
+        let name = entry.file_name().into_string().unwrap_or_else(|bad| fail(SAYS, &format!("{}: non-UTF-8 name {bad:?}", dir.display())));
         // A link to a directory is not walked into, as os.walk does not follow one.
-        match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        match entry.file_type().unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", entry.path().display()))).is_dir() {
             true => dirs.push(name),
             false => files.push(name),
         }
@@ -910,7 +939,7 @@ fn walk(root: &Path, dir: &Path, p: &Patterns, docs: &mut Vec<Doc>, errors: &mut
             continue;
         }
         let path = rel(root, &full);
-        let Some(text) = read_text(&full) else { fail(SAYS, &format!("{path} is not UTF-8 text")) };
+        let text = read_doc(&full);
         let (front, body, first_line) = parse_front(p, &path, &text, errors);
         docs.push(Doc { path, front, body: strip_fences(p, &body), first_line });
     }
@@ -924,24 +953,33 @@ fn walk(root: &Path, dir: &Path, p: &Patterns, docs: &mut Vec<Doc>, errors: &mut
 
 fn load(root: &Path, p: &Patterns) -> (Vec<Doc>, Vec<String>) {
     let (mut docs, mut errors) = (Vec::new(), Vec::new());
-    walk(root, &root.join("docs"), p, &mut docs, &mut errors);
+    let dir = root.join("docs");
+    let meta = std::fs::symlink_metadata(&dir).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", dir.display())));
+    if !meta.is_dir() {
+        fail(SAYS, &format!("{}: expected a directory without a symlink", dir.display()));
+    }
+    walk(root, &dir, p, &mut docs, &mut errors);
     (docs, errors)
 }
 
 fn links(p: &Patterns, body: &str) -> Vec<String> {
-    let mut out: Vec<String> = p.link.captures_iter(body).map(|m| m[1].to_owned()).collect();
-    out.extend(p.ref_link.captures_iter(body).map(|m| m[1].to_owned()));
-    out
+    p.link.captures_iter(body)
+        .chain(p.ref_link.captures_iter(body))
+        .map(|m| {
+            let raw = m.get(1).unwrap_or_else(|| fail(SAYS, "missing link target")).as_str();
+            raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(raw).to_owned()
+        })
+        .collect()
 }
 
 /// Python's `urllib.parse.unquote`: `%XX` as bytes, read as UTF-8 with what is not replaced.
 fn unquote(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         let hex = blaze_hex::nibble;
-        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
+        match (byte, bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
             (b'%', Some(high), Some(low)) => {
                 out.push(high << 4 | low);
                 i += 3;
@@ -965,11 +1003,13 @@ fn join_normal(base: &Path, path: &str) -> PathBuf {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 // `/..` is `/`; a relative path that runs out keeps its `..`.
-                if !out.pop() && !out.has_root() {
+                if out.ends_with("..") || (!out.pop() && !out.has_root()) {
                     out.push("..");
                 }
             }
-            other => out.push(other.as_os_str()),
+            std::path::Component::Prefix(_) | std::path::Component::RootDir | std::path::Component::Normal(_) => {
+                out.push(part.as_os_str());
+            }
         }
     }
     out
@@ -981,7 +1021,7 @@ fn check_link(
     doc: &Doc,
     target: &str,
     anchored: bool,
-    cache: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+    cache: &mut BTreeMap<PathBuf, Anchors>,
     errors: &mut Vec<String>,
 ) {
     if p.scheme.is_match(target) || target.starts_with("//") {
@@ -991,18 +1031,27 @@ fn check_link(
     let path = unquote(path.split('?').next().unwrap_or(""));
     let doc_dir = Path::new(&doc.path).parent().unwrap_or(Path::new(""));
     let full = if path.is_empty() { root.join(&doc.path) } else { join_normal(&root.join(doc_dir), &path) };
-    if !full.exists() {
-        errors.push(format!("{}: links to {target}, which does not exist", doc.path));
-        return;
-    }
+    // The checkout may have another spelling, e.g. /tmp on macOS.
+    let resolved = match std::fs::canonicalize(&full) {
+        Ok(path) if path.starts_with(root) => path,
+        Ok(_) => {
+            errors.push(format!("{}: link {target} resolves outside the checkout", doc.path));
+            return;
+        }
+        Err(e) => {
+            errors.push(format!("{}: cannot resolve link {target}: {e}", doc.path));
+            return;
+        }
+    };
     if anchored && !anchor.is_empty() && full.to_string_lossy().ends_with(".md") {
         if !cache.contains_key(&full) {
-            let Some(text) = read_text(&full) else { fail(SAYS, &format!("{} is not UTF-8 text", full.display())) };
+            let text = read_doc(&resolved);
             cache.insert(full.clone(), anchors(p, &strip_fences(p, &text)));
         }
-        if !cache.get(&full).is_some_and(|found| found.contains(&unquote(anchor).to_lowercase())) {
+        let decoded = unquote(anchor);
+        if !cache.get(&full).is_some_and(|found| found.contains(&decoded)) {
             errors.push(format!(
-                "{}: links to {target}, and {} has no heading #{anchor}",
+                "{}: links to {target}, and {} has no anchor #{anchor}",
                 doc.path,
                 rel(root, &full)
             ));
@@ -1013,19 +1062,20 @@ fn check_link(
 /// `git <args>` in the root, its output split at NULs; the script ends when git fails, as
 /// `subprocess.run(check=True)` raised.
 fn git_z(root: &Path, args: &[&str]) -> Vec<String> {
-    let mut argv = vec!["git"];
-    argv.extend_from_slice(args);
-    match run(&argv, root) {
-        Ok(ran) if ran.status == 0 => {
-            ran.out().split('\0').filter(|it| !it.is_empty()).map(str::to_owned).collect()
-        }
-        Ok(ran) => fail(SAYS, &format!("git {} exited {}: {}", args.join(" "), ran.status, ran.err().trim())),
-        Err(e) => fail(SAYS, &e),
-    }
+    checkout::git(root, args).unwrap_or_else(|e| fail(SAYS, &e))
+        .split_terminator('\0').map(str::to_owned).collect()
 }
 
 fn tracked(root: &Path) -> Vec<String> {
     git_z(root, &["ls-files", "-z"])
+}
+
+fn entry_exists(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => fail(SAYS, &format!("{}: {e}", path.display())),
+    }
 }
 
 /// Every .py file in the tree that git does not ignore, tracked or not (including dangling symlinks).
@@ -1033,7 +1083,7 @@ fn python_files(root: &Path) -> Vec<String> {
     let found = git_z(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"]);
     let found: BTreeSet<String> = found
         .into_iter()
-        .filter(|it| std::fs::symlink_metadata(root.join(it)).is_ok())
+        .filter(|it| entry_exists(&root.join(it)))
         .collect();
     found.into_iter().collect()
 }
@@ -1089,7 +1139,7 @@ fn left(text: &str) -> i64 {
 }
 
 fn has_legacy_python_allowlist(root: &Path) -> bool {
-    std::fs::symlink_metadata(root.join("tools").join("python-allowed.txt")).is_ok()
+    entry_exists(&root.join("tools").join("python-allowed.txt"))
 }
 
 /// Active `(old_path, new_path)` keys from `tools/switches.txt` (non-comment TAB-separated rows).
@@ -1112,7 +1162,7 @@ fn active_switches(text: &str) -> BTreeSet<(String, String)> {
 }
 
 fn switches_now(root: &Path) -> BTreeSet<(String, String)> {
-    active_switches(&read_text(&root.join(SWITCHES_FILE)).unwrap_or_default())
+    active_switches(&std::fs::read_to_string(root.join(SWITCHES_FILE)).unwrap_or_else(|e| fail(SAYS, &format!("{SWITCHES_FILE}: {e}"))))
 }
 
 /// Each `switches:` entry on a plan doc that is no longer active in `tools/switches.txt`.
@@ -1134,7 +1184,7 @@ fn switches_problems(doc: &Doc, front: &Front, active: &BTreeSet<(String, String
 }
 
 fn plan_ratchet_now(root: &Path) -> Vec<String> {
-    allowed(&read_text(&root.join(PLAN_RATCHET)).unwrap_or_default())
+    allowed(&std::fs::read_to_string(root.join(PLAN_RATCHET)).unwrap_or_else(|e| fail(SAYS, &format!("{PLAN_RATCHET}: {e}"))))
 }
 
 /// Shrinking ratchet for legacy `status: plan` docs without `phase:`.
@@ -1215,17 +1265,8 @@ fn own_source(path: &str) -> bool {
 /// file's first `#[cfg(test)]` line, where its test module starts. A name inside a longer
 /// string is a message about a setting, not a read of one.
 fn reads<'t>(p: &Patterns, text: &'t str) -> Vec<&'t str> {
-    let code = match text.find("\n#[cfg(test)]") {
-        Some(at) => &text[..at],
-        None => text,
-    };
-    p.settings(code)
-        .into_iter()
-        .filter(|name| {
-            let at = name.as_ptr() as usize - code.as_ptr() as usize;
-            code[..at].ends_with('"') && code[at + name.len()..].starts_with('"')
-        })
-        .collect()
+    let code = text.split_once("\n#[cfg(test)]").map_or(text, |(code, _)| code);
+    p.settings(code, true)
 }
 
 /// Each setting read in code (with the first file that reads it) that no doc names.
@@ -1236,7 +1277,7 @@ fn undocumented(read: &BTreeMap<String, String>, documented: &BTreeSet<&str>) ->
         .collect()
 }
 
-fn check(root: &Path, p: &Patterns) -> Vec<String> {
+fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
     let (docs, mut errors) = load(root, p);
     // A check of no doc holds nothing (vacuous success, agents/kb/facts.jsonl vac-2): the wrong
     // root, or a tree without docs/, is a failure and never an empty list of problems.
@@ -1252,10 +1293,32 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
         if NOT_OURS.iter().any(|ours| path.starts_with(ours)) {
             continue;
         }
-        let Some(text) = read_text(&root.join(&path)) else { continue };
         let markdown = path.ends_with(".md");
+        // A tracked symlink can point at a directory (e.g. .claude/skills).
+        let full = root.join(&path);
+        if full.is_symlink() && full.is_dir() {
+            continue;
+        }
+        let full = match std::fs::canonicalize(&full) {
+            Ok(full) if full.starts_with(root) => full,
+            Ok(_) => fail(SAYS, &format!("{path}: tracked path resolves outside the checkout")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => fail(SAYS, &format!("{path}: {e}")),
+        };
+        match std::fs::metadata(&full) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => fail(SAYS, &format!("{path}: expected a regular tracked file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => fail(SAYS, &format!("{path}: {e}")),
+        }
+        let text = match std::fs::read_to_string(&full) {
+            Ok(text) => blaze_script::universal_newlines(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && !markdown && !own_source(&path) => continue,
+            Err(e) => fail(SAYS, &format!("{path}: {e}")),
+        };
         if !markdown && text.contains("BLAZE_") {
-            settings.extend(p.settings(&text).into_iter().map(str::to_owned));
+            settings.extend(p.settings(&text, false).into_iter().map(str::to_owned));
             if own_source(&path) {
                 for name in reads(p, &text) {
                     read.entry(name.to_owned()).or_insert_with(|| path.clone());
@@ -1273,7 +1336,7 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
                 continue;
             }
             for named in p.docs_named(line) {
-                if !root.join(named).exists() {
+                if !target_exists(&root.join(named)) {
                     errors.push(format!("{path}:{}: names {named}, which does not exist", n + 1));
                 }
             }
@@ -1281,8 +1344,10 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
     }
     // Any doc, of any status, documents a setting, fenced examples too (`body` has its fences
     // blanked, so each doc is read whole): a plan names the ones it adds.
-    let whole: Vec<String> = docs.iter().filter_map(|doc| read_text(&root.join(&doc.path))).collect();
-    let documented: BTreeSet<&str> = whole.iter().flat_map(|text| p.settings(text)).collect();
+    let whole: Vec<String> = docs.iter().map(|doc| {
+        read_doc(&root.join(&doc.path))
+    }).collect();
+    let documented: BTreeSet<&str> = whole.iter().flat_map(|text| p.settings(text, false)).collect();
     errors.extend(undocumented(&read, &documented));
     let mut cache = BTreeMap::new();
     for doc in &docs {
@@ -1294,32 +1359,32 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
         for target in links(p, &doc.body) {
             check_link(root, p, doc, &target, matches!(status, "current" | "plan"), &mut cache, &mut errors);
         }
-        errors.extend(missing_paths(p, doc, front, &|named: &str| root.join(named).exists()));
+        errors.extend(missing_paths(p, doc, front, &|named: &str| target_exists(&root.join(named))));
         errors.extend(switches_problems(doc, front, &active));
         if status != "current" {
             continue;
         }
         errors.extend(duplicate_rows(&doc.path, &doc.body));
         let prose = p.inline_link.replace_all(&doc.body, "");
-        let named: BTreeSet<&str> = p.settings(&prose).into_iter().collect();
+        let named: BTreeSet<&str> = p.settings(&prose, false).into_iter().collect();
         for name in named {
             if !settings.contains(name) {
                 errors.push(format!("{}: names {name}, which no code reads", doc.path));
             }
         }
     }
-    if errors.is_empty() && read_text(&root.join("docs").join("README.md")).as_deref() != Some(index(&docs).as_str())
+    if errors.is_empty() && read_doc(&root.join("docs").join("README.md")) != index(&docs)
     {
         errors.push("docs/README.md is stale: run `blaze run -q -p scripts --bin docs -- write` and commit it".to_owned());
     }
-    errors
+    (errors, docs.len())
 }
 
 fn index(docs: &[Doc]) -> String {
     fn line(doc: &Doc, front: &Front) -> String {
-        let phase = match (front.status.as_str(), &front.phase) {
-            ("plan", Some(phase)) => format!(" [{phase}]"),
-            _ => String::new(),
+        let phase = match &front.phase {
+            Some(phase) if front.status == "plan" => format!(" [{phase}]"),
+            Some(_) | None => String::new(),
         };
         let when = match (front.status.as_str(), &front.date) {
             ("current", _) | (_, None) => String::new(),
@@ -1370,7 +1435,7 @@ fn index(docs: &[Doc]) -> String {
 }
 
 fn write_file(path: &Path, text: &str) {
-    if let Err(e) = std::fs::write(path, text) {
+    if let Err(e) = atomic::write(path, text.as_bytes()) {
         fail(SAYS, &format!("{} is not written: {e}", path.display()));
     }
 }
@@ -1382,12 +1447,12 @@ fn selftest(p: &Patterns) {
     expect(python_problems(&[], false).is_empty(), "zero Python and no allowlist hold");
     let added = python_problems(&paths(&["new.py"]), false);
     expect(
-        added.len() == 1 && added[0].starts_with("new.py: Python is banned"),
+        matches!(added.as_slice(), [message] if message.starts_with("new.py: Python is banned")),
         "any Python file is refused, by name",
     );
     let legacy = python_problems(&[], true);
     expect(
-        legacy.len() == 1 && legacy[0].starts_with("tools/python-allowed.txt:"),
+        matches!(legacy.as_slice(), [message] if message.starts_with("tools/python-allowed.txt:")),
         "retired python allowlist is refused",
     );
     expect(
@@ -1396,7 +1461,7 @@ fn selftest(p: &Patterns) {
     );
     // The patterns Python wrote with a lookaround or a backreference, one case each way.
     expect(
-        p.settings("BLAZE_HOME, BLAZE_X_ (BLAZE_A_B) BLAZE_*, BLAZE_FOO* xBLAZE_NO BLAZE_lower")
+        p.settings("BLAZE_HOME, BLAZE_X_ (BLAZE_A_B) BLAZE_*, BLAZE_FOO* xBLAZE_NO BLAZE_lower", false)
             == ["BLAZE_HOME", "BLAZE_A_B"],
         "a setting is a whole BLAZE_ name, not a prefix of one or a glob",
     );
@@ -1451,18 +1516,37 @@ fn selftest(p: &Patterns) {
             && slug(p, "The gates checks twice", &mut seen) == "the-gates-checks-twice-1",
         "a heading's anchor is GitHub's, and a second of the same text is numbered",
     );
+    let targets = anchors(p, "# One\n\n## Two words ##\n<a id=\"Three\"></a>\n<a name=\"four\"></a>\n");
     expect(
-        anchors(p, "# One\n\n## Two words ##\n<a id=\"three\"></a>\n")
-            == ["one", "three", "two-words"].iter().map(|it| (*it).to_owned()).collect::<BTreeSet<String>>(),
-        "a doc's anchors are its headings' and its `<a id>`s",
+        targets.contains("one") && targets.contains("Two-Words") && targets.contains("two-words"),
+        "heading fragments match regardless of case",
     );
     expect(
-        links(p, "[a](b.md#c) ![i](<d e.png> \"t\") [n [m]](f.md)\n[r]: g.md\n") == ["b.md#c", "f.md", "g.md"],
+        targets.contains("Three") && !targets.contains("three") && targets.contains("four") && !targets.contains("Four"),
+        "HTML anchor IDs and names match exactly",
+    );
+    expect(
+        !anchors(p, "<a id=\"foo\"></a>").contains("Foo"),
+        "a lowercase HTML ID does not accept a mixed-case fragment",
+    );
+    expect(
+        anchors(p, "# A\n# A-1\n# A\n# A-1\n").contains("a-2"),
+        "numbered headings skip occupied anchors",
+    );
+    expect(
+        links(p, "[a](b.md#c) ![i](<d e.png> \"t\") [n [m]](f.md)\n[r]: g.md\n[s]: <h i.md>\n")
+            == ["b.md#c", "d e.png", "f.md", "g.md", "h i.md"],
         "inline, image and reference links are found",
+    );
+    expect(
+        links(p, "[x](missing<file.md) [y](<open.md)\n[r]: other<file.md\n[s]: close.md>\n")
+            == ["missing<file.md", "<open.md", "other<file.md", "close.md>"],
+        "bare link destinations retain unmatched angle brackets",
     );
     expect(unquote("a%20b%C3%A9%zz") == "a b\u{e9}%zz", "a link's path is unquoted");
     expect(
         join_normal(Path::new("/r/docs/plan"), "../a/./b.md") == Path::new("/r/docs/a/b.md")
+            && join_normal(Path::new("./docs"), "../../../x.md") == Path::new("../../x.md")
             && join_normal(Path::new("/r/docs"), "/abs/x.md") == Path::new("/abs/x.md"),
         "a link is resolved from its doc's directory",
     );
@@ -1566,13 +1650,18 @@ fn selftest(p: &Patterns) {
     let mut errors = Vec::new();
     parse_front(p, "d.md", "---\nstatus: current\nsummary: blaze: fast\n---\n", &mut errors);
     expect(
-        errors.len() == 2
-            && errors[0].starts_with("d.md:3: `summary` holds `: `, ` #` or a leading YAML indicator"),
+        matches!(errors.as_slice(), [first, _]
+            if first.starts_with("d.md:3: `summary` holds `: `, ` #` or a leading YAML indicator")),
         "a plain value YAML would misread is refused, naming the line",
     );
     let mut errors = Vec::new();
     parse_front(p, "d.md", "---\nstatus: current\nsummary: `x` is y\n---\n", &mut errors);
     expect(errors.len() == 2, "a plain value opening with a YAML indicator is refused");
+    for blank in ["\"\"", "\"  \""] {
+        let mut errors = Vec::new();
+        parse_front(p, "d.md", &format!("---\nstatus: current\nsummary: {blank}\n---\n"), &mut errors);
+        expect(matches!(errors.as_slice(), [first, _] if first.ends_with("empty value for summary")), "a quoted summary needs text");
+    }
     for plain in ["- a list", "? a key", "-", "ends with:"] {
         let mut errors = Vec::new();
         parse_front(p, "d.md", &format!("---\nstatus: current\nsummary: {plain}\n---\n"), &mut errors);
@@ -1587,7 +1676,7 @@ fn selftest(p: &Patterns) {
     let mut errors = Vec::new();
     parse_front(p, "d.md", &format!("{plan}phase: complete\nbuilt: [crates/a]\n---\n"), &mut errors);
     expect(
-        errors.len() == 1 && errors[0].contains("promote to `status: current` or delete under Rule 49"),
+        matches!(errors.as_slice(), [message] if message.contains("promote to `status: current` or delete under Rule 49")),
         "phase: complete is refused with promote-or-delete guidance",
     );
     let mut errors = Vec::new();
@@ -1595,10 +1684,10 @@ fn selftest(p: &Patterns) {
     parse_front(p, "d.md", &format!("{plan}phase: partial\nbuilt: []\n---\n"), &mut errors);
     parse_front(p, "d.md", &format!("{plan}phase: unstarted\nbuilt: [crates/a]\n---\n"), &mut errors);
     expect(
-        errors.len() == 3
-            && errors[0].contains("requires a non-empty `built: [...]` list")
-            && errors[1].contains("requires a non-empty `built: [...]` list")
-            && errors[2].contains("must not list `built` paths"),
+        matches!(errors.as_slice(), [first, second, third]
+            if first.contains("requires a non-empty `built: [...]` list")
+                && second.contains("requires a non-empty `built: [...]` list")
+                && third.contains("must not list `built` paths")),
         "phase: partial with empty/absent built and phase: unstarted with built are refused",
     );
     let mut errors = Vec::new();
@@ -1609,28 +1698,28 @@ fn selftest(p: &Patterns) {
         &mut errors,
     );
     expect(
-        errors.len() == 3
-            && errors[0].contains("`phase` goes with status plan")
-            && errors[1].contains("`built` goes with status plan")
-            && errors[2].contains("`switches` goes with status plan"),
+        matches!(errors.as_slice(), [first, second, third]
+            if first.contains("`phase` goes with status plan")
+                && second.contains("`built` goes with status plan")
+                && third.contains("`switches` goes with status plan")),
         "phase, built and switches are refused on non-plan docs",
     );
     let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/missing, crates/a]\n---\n## Today\n- Built: `crates/a`\n"));
     let built_errs = missing_paths(p, &doc, &front, &exists);
     expect(
-        built_errs.len() == 1 && built_errs[0].contains("`built` lists `crates/missing`, which does not exist"),
+        matches!(built_errs.as_slice(), [message] if message.contains("`built` lists `crates/missing`, which does not exist")),
         "a `built` path missing on disk is refused",
     );
     let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/a]\n---\n## Today\nno path here\n"));
     let unnamed_built = missing_paths(p, &doc, &front, &exists);
     expect(
-        unnamed_built.len() == 1 && unnamed_built[0].contains("`built` lists `crates/a`, which the doc does not name"),
+        matches!(unnamed_built.as_slice(), [message] if message.contains("`built` lists `crates/a`, which the doc does not name")),
         "a `built` path not named in the doc body is refused",
     );
     let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/a]\n---\n## One\n## Two\n## Today\n`crates/a`\n"));
     let late_today = missing_paths(p, &doc, &front, &exists);
     expect(
-        late_today.len() == 1 && late_today[0].contains("within the first 2 `## ` headings"),
+        matches!(late_today.as_slice(), [message] if message.contains("within the first 2 `## ` headings")),
         "phase: partial with missing or too-late `## Today` / `## Where it stands` is refused",
     );
     let (doc, front) = doc_of(&format!(
@@ -1656,7 +1745,7 @@ fn selftest(p: &Patterns) {
     ));
     let sw_errs = switches_problems(&doc, &front, &active);
     expect(
-        sw_errs.len() == 1 && sw_errs[0].contains("switch landed; update plan"),
+        matches!(sw_errs.as_slice(), [message] if message.contains("switch landed; update plan")),
         "a landed switch not in tools/switches.txt is refused",
     );
     let legacy_path = format!("{d}/plan/design/legacy.md");
@@ -1720,9 +1809,11 @@ fn selftest(p: &Patterns) {
             && ratchet_errs.iter().any(|e| e.contains("gone.md no longer exists: remove from `tools/ratchets/plan-frontmatter.txt`")),
         "new unphased plan docs and stale ratchet entries are each refused",
     );
+    let [legacy, phased, _] = docs_slice;
+    let rendered = index(&[legacy, phased]);
     expect(
-        index(&docs_slice[..2]).contains("- [plan/design/phased.md](plan/design/phased.md) [partial] (2026-11-27): phased")
-            && index(&docs_slice[..2]).contains("- [plan/design/legacy.md](plan/design/legacy.md) (2026-11-01): legacy"),
+        rendered.contains("- [plan/design/phased.md](plan/design/phased.md) [partial] (2026-11-27): phased")
+            && rendered.contains("- [plan/design/legacy.md](plan/design/legacy.md) (2026-11-01): legacy"),
         "index renders [phase] badges on plan docs that declare phase",
     );
     // A table's key: two rows with one key are refused.
@@ -1731,16 +1822,18 @@ fn selftest(p: &Patterns) {
     let twice = format!("{gate}| `blaze.yaml` (`gate`) | pull request | only the tests reached |\n");
     let found = duplicate_rows("d.md", &twice);
     expect(
-        found.len() == 1 && found[0].starts_with("d.md: the table headed `workflow | event | what` has two rows whose first cells are ``blaze.yaml` (`gate`)` | `pull request`"),
+        matches!(found.as_slice(), [message] if message.starts_with("d.md: the table headed `workflow | event | what` has two rows whose first cells are ``blaze.yaml` (`gate`)` | `pull request`")),
         "two rows of a table with one key are refused, naming the table and the key",
     );
-    println!("docs.py selftest: ok");
+    println!("{SAYS} selftest: ok");
 }
 
 pub(crate) fn run_cli(args: &[String]) {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // The checkout root: current working directory (hermetic builds set virtual CARGO_MANIFEST_DIR=/workspace/scripts).
-    let root = Path::new(".");
+    let (checkout, _) = checkout::resolve(SAYS, ".", None);
+    let checkout = std::fs::canonicalize(&checkout).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", checkout.display())));
+    let root = checkout.as_path();
     let p = Patterns::new();
     let end = |errors: Vec<String>| {
         if !errors.is_empty() {
@@ -1759,33 +1852,42 @@ pub(crate) fn run_cli(args: &[String]) {
         }
         ["selftest"] => selftest(&p),
         ["write"] => {
+            // Serialize the scan and both publications so a stale writer cannot
+            // restore a dropped plan or mix its index with another writer's list.
+            let ratchet = root.join(PLAN_RATCHET);
+            let dir = ratchet.parent().unwrap_or(root);
+            let _guard = lock::directory(dir).unwrap_or_else(|e| fail(SAYS, &format!("locking {}: {e}", dir.display())));
             let (docs, errors) = load(root, &p);
             if !errors.is_empty() {
                 eprintln!("{}", errors.join("\n"));
                 std::process::exit(1);
             }
-            write_file(&root.join("docs").join("README.md"), &index(&docs));
+            if docs.is_empty() {
+                fail(SAYS, "no docs found, refusing to overwrite the index and plan ratchet");
+            }
             let kept_plans = plan_ratchet_after(&docs, &plan_ratchet_now(root));
-            write_file(&root.join(PLAN_RATCHET), &kept_plans);
+            write_file(&root.join("docs").join("README.md"), &index(&docs));
+            write_file(&ratchet, &kept_plans);
         }
         ["check"] => {
-            end(check(root, &p));
-            // Said on success, with the count: the last line is this or an error, never nothing.
-            println!("{SAYS}: {} docs hold", load(root, &p).0.len());
+            let (errors, count) = check(root, &p);
+            end(errors);
+            println!("{SAYS}: {count} docs hold");
         }
         _ => fail(SAYS, "one subcommand: check, write, selftest, or python with its input"),
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SAYS, &format!("non-UTF-8 argument {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Patterns, cells, delimits, duplicate_rows, selftest};
 
     /// Every pattern compiles with the regex features the lock builds (a `(?i)` needs
     /// `unicode-case`), so a missing feature fails `blaze test`, not the script's first run.

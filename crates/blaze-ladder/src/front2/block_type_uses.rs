@@ -82,7 +82,7 @@ pub(super) fn glob_nearer(locals: &Locals<'_>, owner: ItemKey, scope: u32, named
     for _ in 0..MAX_STEPS {
         let (b, here) = match (locals.body(body), at) {
             (Some(b), Some(here)) => (b, here),
-            _ => match locals.head(body) {
+            (None, _) | (Some(_), None) => match locals.head(body) {
                 Some(h) => {
                     body = h.enclosing;
                     at = Some(h.scope);
@@ -99,7 +99,7 @@ pub(super) fn glob_nearer(locals: &Locals<'_>, owner: ItemKey, scope: u32, named
         if b.rows.iter().any(|r| r.scope == here && is_glob(r)) {
             return Err(TYPE_THROUGH_GLOB);
         }
-        at = b.parents.get(here as usize).copied().flatten();
+        at = usize::try_from(here).ok().and_then(|i| b.parents.get(i)).copied().flatten();
     }
     Err(TOO_DEEP)
 }
@@ -142,11 +142,12 @@ pub fn through_use<'n, S: NamesSource<'n>>(
     // that item's block module (super::scope_table).
     let site = super::item_site::written_site(resolver, marks, body.module, v, p, abs, first, r)?;
     let mut at_module = site.module;
-    if let Some(&head) = row.path.first()
-        && !row.abs
-        && let Some(item) = body.locals.find(body.owner, Some(row.scope), head, LocalNs::Type).filter(|i| i.kind.in_block_module())
-    {
-        at_module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), r))?;
+    if let Some(&head) = row.path.first() {
+        if !row.abs {
+            if let Some(item) = body.locals.find(body.owner, Some(row.scope), head, LocalNs::Type).filter(|i| i.kind.in_block_module()) {
+                at_module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), r))?;
+            }
+        }
     }
     let dollar = if row.abs { None } else { dollar_of(row.path.first().copied(), row.first_mark) };
     let mut through = guard(Vec::new(), body.alloc);
@@ -161,7 +162,7 @@ pub fn through_use<'n, S: NamesSource<'n>>(
     };
     // The import's segments stand for the written first one: a resolution that stops inside
     // them names no item by the binding.
-    let lead = (row.path.len() as u32).saturating_sub(1);
+    let lead = u32::try_from(row.path.len().saturating_sub(1)).map_err(|_| Why::Unsupported(NAMED_TYPE_TARGET, r))?;
     let consumed = target.consumed.checked_sub(lead).filter(|c| *c > 0).ok_or(Why::Unsupported(NAMED_TYPE_TARGET, r))?;
     Ok(Some(Target { consumed, ..target }))
 }

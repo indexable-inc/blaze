@@ -61,7 +61,7 @@ impl Item {
         match self {
             Self::Rename => Some("Rename"),
             Self::Close => Some("Archive"),
-            _ => None,
+            Self::Pin | Self::Unpin | Self::Kill | Self::Unarchive => None,
         }
     }
 }
@@ -102,15 +102,14 @@ impl App {
             return false;
         }
         let opens = b == Button::Right || (b == Button::Left && m.ctrl);
-        if opens
-            && self.palette.is_none()
-            && let Some(e) = self.object_at(x, y).filter(|&e| self.is_object(e))
-        {
-            let z = self.zoom();
-            self.chat_pick_close();
-            self.row_menu = Some(RowMenu { obj: e, at: [x / z, y / z], nav: Nav::default(), rows: Vec::new() });
-            self.poke();
-            return true;
+        if opens && self.palette.is_none() {
+            if let Some(e) = self.object_at(x, y).filter(|&e| self.is_object(e)) {
+                let z = self.zoom();
+                self.chat_pick_close();
+                self.row_menu = Some(RowMenu { obj: e, at: [x / z, y / z], nav: Nav::default(), rows: Vec::new() });
+                self.poke();
+                return true;
+            }
         }
         self.row_menu_close()
     }
@@ -151,7 +150,7 @@ impl App {
         match named {
             Some(dir @ ("up" | "down")) => {
                 let rows = &open.rows;
-                open.nav.step(dir == "down", rows.len(), |i| rows[i].is_some());
+                open.nav.step(dir == "down", rows.len(), |i| rows.get(i).is_some_and(Option::is_some));
                 self.poke();
             }
             Some("return" | "enter") => {
@@ -165,7 +164,7 @@ impl App {
             Some("escape") => {
                 self.row_menu_close();
             }
-            _ => {}
+            Some(_) | None => {}
         }
         true
     }
@@ -237,7 +236,8 @@ impl App {
         let w = self.world.world_ref();
         let at = View::of(w.entity_from_id(self.ids.row_menu));
         if let Some(m) = &self.row_menu {
-            let point = Laid { x: m.at[0], y: m.at[1], w: 0.0, h: 0.0 };
+            let [x, y] = m.at;
+            let point = Laid { x, y, w: 0.0, h: 0.0 };
             if at.entity().try_cloned::<&Laid>() != Some(point) {
                 at.set(point);
             }

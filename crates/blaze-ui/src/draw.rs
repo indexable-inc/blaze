@@ -1,18 +1,20 @@
 //! Zero-copy `#![no_std]` WebGPU Draw List & Berkeley Mono OpenType Ligature text shaper.
 //!
 //! Produces flat 16-byte-aligned GPU buffers ready for single-call `queue.writeBuffer`:
-//! - `clips: Vec<ClipRectGpu, A>` (rounded-rect fragment clip table — zero scissor breaks!)
-//! - `rects` / `overlay_rects`: `Vec<RectInst, A>` (80B SDF rounded rects + borders + lines + circles + shadows)
-//! - `glyphs` / `overlay_glyphs`: `Vec<GlyphInst, A>` (64B instanced HiDPI atlas glyphs)
+//! - `clips: Vec<ClipRectGpu>` (rounded-rect fragment clip table — zero scissor breaks!)
+//! - `rects` / `overlay_rects`: `Vec<RectInst>` (80B SDF rounded rects + borders + lines + circles + shadows)
+//! - `glyphs` / `overlay_glyphs`: `Vec<GlyphInst>` (64B instanced HiDPI atlas glyphs)
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec as OwnVec;
+use blaze_own::cap::Vec;
+use blaze_own::Erased;
 
 use crate::components::GpuSlot;
 use crate::error::UiError;
 use crate::shaders::{ClipRectGpu, GlyphInst, RectInst, ViewportUniform, prim_kind};
-use crate::types::{Rect, Rgba};
+use crate::types::{MAX_GPU_VALUE, Rect, Rgba};
+use crate::virtual_list::usize_to_f32;
 
 /// Contiguous instance patch range (`[start .. start + count)`) for partial WebGPU `writeBuffer`.
 #[repr(C)]
@@ -73,13 +75,83 @@ const ROW6_SYMBOLS: [char; 16] = [
 ];
 
 #[inline]
-fn u8_to_f32(v: u8) -> f32 {
-    f32::from(v)
-}
-
-#[inline]
 fn usize_to_u32_sat(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+fn check_gpu_values(values: &[f32]) -> Result<(), UiError> {
+    if values.iter().all(|v| v.abs() <= MAX_GPU_VALUE) {
+        Ok(())
+    } else {
+        Err(UiError::CapacityExceeded)
+    }
+}
+
+pub(crate) fn checked_viewport(width: f32, height: f32, dpr: f32, time: f32) -> Result<ViewportUniform, UiError> {
+    if !time.is_finite() {
+        return Err(UiError::CapacityExceeded);
+    }
+    check_gpu_values(&[width, height, dpr])?;
+    let size = [width.max(1.0), height.max(1.0)];
+    let dpr = dpr.max(1.0);
+    let [w, h] = size;
+    check_gpu_values(&[w * dpr, h * dpr])?;
+    Ok(ViewportUniform { size, dpr, time })
+}
+
+fn slot_slice<T>(slab: &mut [T], start: u32, cap: u32, len: u32) -> Option<&mut [T]> {
+    if len > cap {
+        return None;
+    }
+    slab.get_mut(blaze_int::idx(start)..blaze_int::idx(start.checked_add(cap)?))
+}
+
+// Both old and new spans are bounded by the validated slot. Entries beyond the
+// new length must be explicitly culled or they remain visible on the GPU.
+fn patch_instances<T: Copy + PartialEq>(
+    dst: &mut [T],
+    start: u32,
+    old_len: u32,
+    new: &[T],
+    culled: T,
+) -> Option<GpuPatch> {
+    let span = new.len().max(blaze_int::idx(old_len));
+    let mut lo = span;
+    let mut hi = 0;
+    for (i, cell) in dst.iter_mut().take(span).enumerate() {
+        let next = new.get(i).copied().unwrap_or(culled);
+        if *cell != next {
+            *cell = next;
+            lo = lo.min(i);
+            hi = i + 1;
+        }
+    }
+    if lo < hi {
+        Some(GpuPatch { start: start + usize_to_u32_sat(lo), count: usize_to_u32_sat(hi - lo) })
+    } else {
+        None
+    }
+}
+
+struct ClipStack<A: Allocator + Copy> {
+    ids: Vec<u32>,
+    alloc: A,
+}
+
+impl<A: Allocator + Copy> ClipStack<A> {
+    fn push(&mut self, id: u32) -> Result<(), UiError> {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() { self.ids.try_push(id) }.map_err(|r| UiError::Alloc(r.why))
+    }
+}
+
+impl<A: Allocator + Copy> Drop for ClipStack<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.ids.clear_and_free();
+        }
+    }
 }
 
 /// Draw list frame buffers for base UI (`layer 0`) and floating overlays (`layer 1`), supporting
@@ -88,19 +160,74 @@ pub struct DrawList<A: Allocator + Copy> {
     pub viewport: ViewportUniform,
     /// Monospace advance width as fraction of font height (Berkeley Mono ≈ 0.60).
     pub advance_ratio: f32,
-    pub clips: OwnVec<ClipRectGpu, A>,
-    pub rects: OwnVec<RectInst, A>,
-    pub glyphs: OwnVec<GlyphInst, A>,
-    pub overlay_rects: OwnVec<RectInst, A>,
-    pub overlay_glyphs: OwnVec<GlyphInst, A>,
+    pub(crate) clips: Vec<ClipRectGpu>,
+    pub(crate) rects: Vec<RectInst>,
+    pub(crate) glyphs: Vec<GlyphInst>,
+    pub(crate) overlay_rects: Vec<RectInst>,
+    pub(crate) overlay_glyphs: Vec<GlyphInst>,
     /// When `true`, the host uploads the full buffers; when `false`, only `*_patches` ranges need upload.
     pub full_upload: bool,
-    pub rect_patches: OwnVec<GpuPatch, A>,
-    pub glyph_patches: OwnVec<GpuPatch, A>,
-    pub ov_rect_patches: OwnVec<GpuPatch, A>,
-    pub ov_glyph_patches: OwnVec<GpuPatch, A>,
-    clip_stack: OwnVec<u32, A>,
+    pub(crate) rect_patches: Vec<GpuPatch>,
+    pub(crate) glyph_patches: Vec<GpuPatch>,
+    pub(crate) ov_rect_patches: Vec<GpuPatch>,
+    pub(crate) ov_glyph_patches: Vec<GpuPatch>,
+    clip_stack: ClipStack<A>,
     overlay_mode: bool,
+}
+
+impl<A: Allocator + Copy> Drop for DrawList<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.clip_stack.alloc);
+        with alloc = storage.handle() {
+            self.clips.clear_and_free();
+            self.rects.clear_and_free();
+            self.glyphs.clear_and_free();
+            self.overlay_rects.clear_and_free();
+            self.overlay_glyphs.clear_and_free();
+            self.rect_patches.clear_and_free();
+            self.glyph_patches.clear_and_free();
+            self.ov_rect_patches.clear_and_free();
+            self.ov_glyph_patches.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + Copy> DrawList<A> {
+    pub fn clips(&self) -> &[ClipRectGpu] {
+        self.clips.as_slice()
+    }
+
+    pub fn rects(&self) -> &[RectInst] {
+        self.rects.as_slice()
+    }
+
+    pub fn glyphs(&self) -> &[GlyphInst] {
+        self.glyphs.as_slice()
+    }
+
+    pub fn overlay_rects(&self) -> &[RectInst] {
+        self.overlay_rects.as_slice()
+    }
+
+    pub fn overlay_glyphs(&self) -> &[GlyphInst] {
+        self.overlay_glyphs.as_slice()
+    }
+
+    pub fn rect_patches(&self) -> &[GpuPatch] {
+        self.rect_patches.as_slice()
+    }
+
+    pub fn glyph_patches(&self) -> &[GpuPatch] {
+        self.glyph_patches.as_slice()
+    }
+
+    pub fn ov_rect_patches(&self) -> &[GpuPatch] {
+        self.ov_rect_patches.as_slice()
+    }
+
+    pub fn ov_glyph_patches(&self) -> &[GpuPatch] {
+        self.ov_glyph_patches.as_slice()
+    }
 }
 
 impl<A: Allocator + Copy> DrawList<A> {
@@ -109,26 +236,31 @@ impl<A: Allocator + Copy> DrawList<A> {
         Self {
             viewport: ViewportUniform { size: [1280.0, 800.0], dpr: 1.0, time: 0.0 },
             advance_ratio: 0.60,
-            clips: OwnVec::new_in(alloc),
-            rects: OwnVec::new_in(alloc),
-            glyphs: OwnVec::new_in(alloc),
-            overlay_rects: OwnVec::new_in(alloc),
-            overlay_glyphs: OwnVec::new_in(alloc),
+            clips: Vec::new(),
+            rects: Vec::new(),
+            glyphs: Vec::new(),
+            overlay_rects: Vec::new(),
+            overlay_glyphs: Vec::new(),
             full_upload: true,
-            rect_patches: OwnVec::new_in(alloc),
-            glyph_patches: OwnVec::new_in(alloc),
-            ov_rect_patches: OwnVec::new_in(alloc),
-            ov_glyph_patches: OwnVec::new_in(alloc),
-            clip_stack: OwnVec::new_in(alloc),
+            rect_patches: Vec::new(),
+            glyph_patches: Vec::new(),
+            ov_rect_patches: Vec::new(),
+            ov_glyph_patches: Vec::new(),
+            clip_stack: ClipStack { ids: Vec::new(), alloc },
             overlay_mode: false,
         }
     }
 
     /// Reset buffers for a full-rebuild frame and seed clip slot `0` with the full viewport rect.
     pub fn begin_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError> {
-        let w = width.max(1.0);
-        let h = height.max(1.0);
-        self.viewport = ViewportUniform { size: [w, h], dpr: dpr.max(1.0), time };
+        let viewport = checked_viewport(width, height, dpr, time)?;
+        let storage = Erased::new(self.clip_stack.alloc);
+        with alloc = storage.handle() {
+            self.clips.try_reserve(1usize.saturating_sub(self.clips.len()))?;
+            self.clip_stack.ids.try_reserve(1usize.saturating_sub(self.clip_stack.ids.len()))?;
+        }
+        self.viewport = viewport;
+        let [w, h] = self.viewport.size;
         self.clips.clear();
         self.rects.clear();
         self.glyphs.clear();
@@ -139,24 +271,26 @@ impl<A: Allocator + Copy> DrawList<A> {
         self.ov_rect_patches.clear();
         self.ov_glyph_patches.clear();
         self.full_upload = true;
-        self.clip_stack.clear();
+        self.clip_stack.ids.clear();
         self.overlay_mode = false;
-        self.clips
-            .try_push(ClipRectGpu { rect: [0.0, 0.0, w, h], params: [0.0, 0.0, 0.0, 0.0] })
+        with alloc = storage.handle() {
+            self.clips.try_push(ClipRectGpu { rect: [0.0, 0.0, w, h], params: [0.0, 0.0, 0.0, 0.0] })
+        }
             .map_err(|r| UiError::Alloc(r.why))?;
-        self.clip_stack.try_push(0).map_err(|r| UiError::Alloc(r.why))?;
+        self.clip_stack.push(0)?;
         Ok(())
     }
 
     /// Begin an incremental patch frame preserving existing GPU buffers and clearing patch lists.
-    pub fn begin_incremental_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) {
-        self.viewport = ViewportUniform { size: [width.max(1.0), height.max(1.0)], dpr: dpr.max(1.0), time };
+    pub fn begin_incremental_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError> {
+        self.viewport = checked_viewport(width, height, dpr, time)?;
         self.rect_patches.clear();
         self.glyph_patches.clear();
         self.ov_rect_patches.clear();
         self.ov_glyph_patches.clear();
         self.full_upload = false;
         self.overlay_mode = false;
+        Ok(())
     }
 
     /// Current rect & glyph counts for `layer` (`0` = base, `1` = overlay).
@@ -176,11 +310,16 @@ impl<A: Allocator + Copy> DrawList<A> {
         } else {
             (&mut self.rects, &mut self.glyphs)
         };
-        for _ in 0..rect_slack {
-            rects.try_push(culled_rect_inst()).map_err(|r| UiError::Alloc(r.why))?;
-        }
-        for _ in 0..glyph_slack {
-            glyphs.try_push(culled_glyph_inst()).map_err(|r| UiError::Alloc(r.why))?;
+        let storage = Erased::new(self.clip_stack.alloc);
+        with alloc = storage.handle() {
+            rects.try_reserve(blaze_int::idx(rect_slack))?;
+            glyphs.try_reserve(blaze_int::idx(glyph_slack))?;
+            for _ in 0..rect_slack {
+                rects.try_push(culled_rect_inst()).map_err(|r| UiError::Alloc(r.why))?;
+            }
+            for _ in 0..glyph_slack {
+                glyphs.try_push(culled_glyph_inst()).map_err(|r| UiError::Alloc(r.why))?;
+            }
         }
         Ok(())
     }
@@ -195,10 +334,16 @@ impl<A: Allocator + Copy> DrawList<A> {
         new_rects: &[RectInst],
         new_glyphs: &[GlyphInst],
     ) -> Result<bool, UiError> {
-        let new_r_len = usize_to_u32_sat(new_rects.len());
-        let new_g_len = usize_to_u32_sat(new_glyphs.len());
+        let new_r_len = u32::try_from(new_rects.len())?;
+        let new_g_len = u32::try_from(new_glyphs.len())?;
         if new_r_len > slot.rect_cap || new_g_len > slot.glyph_cap {
             return Ok(false);
+        }
+        for inst in new_rects {
+            self.check_rect_inst(inst)?;
+        }
+        for inst in new_glyphs {
+            self.check_glyph_inst(inst)?;
         }
 
         let (rects, glyphs, r_patches, g_patches) = if slot.layer > 0 {
@@ -217,70 +362,25 @@ impl<A: Allocator + Copy> DrawList<A> {
             )
         };
 
-        let r_start = usize::try_from(slot.rect_start).unwrap_or(0);
-        let r_cap = usize::try_from(slot.rect_cap).unwrap_or(0);
-        let old_r_len = usize::try_from(slot.rect_len).unwrap_or(0);
-        if r_cap > 0 {
-            let r_end = r_start.saturating_add(r_cap);
-            let Some(dst) = rects.as_mut_slice().get_mut(r_start..r_end) else {
-                return Ok(false);
-            };
-            let span = new_rects.len().max(old_r_len).min(r_cap);
-            let mut lo = span;
-            let mut hi = 0usize;
-            for i in 0..span {
-                let next_v = new_rects.get(i).copied().unwrap_or_else(culled_rect_inst);
-                if let Some(cell) = dst.get_mut(i) {
-                    if *cell != next_v {
-                        *cell = next_v;
-                        if i < lo {
-                            lo = i;
-                        }
-                        hi = i + 1;
-                    }
-                }
-            }
-            if lo < hi {
-                r_patches
-                    .try_push(GpuPatch {
-                        start: slot.rect_start.saturating_add(usize_to_u32_sat(lo)),
-                        count: usize_to_u32_sat(hi - lo),
-                    })
-                    .map_err(|r| UiError::Alloc(r.why))?;
-            }
+        // Validate both ranges and reserve journal space before either slab changes.
+        let Some(r_dst) = slot_slice(rects.as_mut_slice(), slot.rect_start, slot.rect_cap, slot.rect_len) else {
+            return Ok(false);
+        };
+        let Some(g_dst) = slot_slice(glyphs.as_mut_slice(), slot.glyph_start, slot.glyph_cap, slot.glyph_len) else {
+            return Ok(false);
+        };
+        let storage = Erased::new(self.clip_stack.alloc);
+        if slot.rect_len.max(new_r_len) > 0 {
+            with alloc = storage.handle() { r_patches.try_reserve(1) }?;
         }
-
-        let g_start = usize::try_from(slot.glyph_start).unwrap_or(0);
-        let g_cap = usize::try_from(slot.glyph_cap).unwrap_or(0);
-        let old_g_len = usize::try_from(slot.glyph_len).unwrap_or(0);
-        if g_cap > 0 {
-            let g_end = g_start.saturating_add(g_cap);
-            let Some(dst) = glyphs.as_mut_slice().get_mut(g_start..g_end) else {
-                return Ok(false);
-            };
-            let span = new_glyphs.len().max(old_g_len).min(g_cap);
-            let mut lo = span;
-            let mut hi = 0usize;
-            for i in 0..span {
-                let next_v = new_glyphs.get(i).copied().unwrap_or_else(culled_glyph_inst);
-                if let Some(cell) = dst.get_mut(i) {
-                    if *cell != next_v {
-                        *cell = next_v;
-                        if i < lo {
-                            lo = i;
-                        }
-                        hi = i + 1;
-                    }
-                }
-            }
-            if lo < hi {
-                g_patches
-                    .try_push(GpuPatch {
-                        start: slot.glyph_start.saturating_add(usize_to_u32_sat(lo)),
-                        count: usize_to_u32_sat(hi - lo),
-                    })
-                    .map_err(|r| UiError::Alloc(r.why))?;
-            }
+        if slot.glyph_len.max(new_g_len) > 0 {
+            with alloc = storage.handle() { g_patches.try_reserve(1) }?;
+        }
+        if let Some(patch) = patch_instances(r_dst, slot.rect_start, slot.rect_len, new_rects, culled_rect_inst()) {
+            with alloc = storage.handle() { r_patches.try_push(patch) }.map_err(|r| UiError::Alloc(r.why))?;
+        }
+        if let Some(patch) = patch_instances(g_dst, slot.glyph_start, slot.glyph_len, new_glyphs, culled_glyph_inst()) {
+            with alloc = storage.handle() { g_patches.try_push(patch) }.map_err(|r| UiError::Alloc(r.why))?;
         }
 
         slot.rect_len = new_r_len;
@@ -313,26 +413,50 @@ impl<A: Allocator + Copy> DrawList<A> {
 
     #[inline]
     pub fn current_clip_id(&self) -> u32 {
-        self.clip_stack.last().copied().unwrap_or(0)
+        self.clip_stack.ids.last().copied().unwrap_or(0)
     }
 
     #[inline]
     pub fn clip_rect(&self, clip_id: u32) -> Rect {
         let idx = usize::try_from(clip_id).unwrap_or(0);
         match self.clips.get(idx) {
-            Some(c) => Rect::from_min_max(c.rect[0], c.rect[1], c.rect[2], c.rect[3]),
-            None => Rect::new(0.0, 0.0, self.viewport.size[0], self.viewport.size[1]),
+            Some(c) => {
+                let [x0, y0, x1, y1] = c.rect;
+                Rect::from_min_max(x0, y0, x1, y1)
+            }
+            None => {
+                let [width, height] = self.viewport.size;
+                Rect::new(0.0, 0.0, width, height)
+            }
         }
     }
 
     /// Register a new GPU clip entry intersected with `parent_clip_id` and return its `clip_id`.
     pub fn add_clip(&mut self, parent_clip_id: u32, rect: Rect, radius: f32) -> Result<u32, UiError> {
+        self.add_or_reuse_clip(parent_clip_id, rect, radius, None)
+    }
+
+    pub(crate) fn add_or_reuse_clip(
+        &mut self,
+        parent_clip_id: u32,
+        rect: Rect,
+        radius: f32,
+        previous: Option<u32>,
+    ) -> Result<u32, UiError> {
+        self.check_clip(parent_clip_id)?;
+        check_gpu_values(&rect.to_min_max())?;
+        check_gpu_values(&[radius])?;
         let parent = self.clip_rect(parent_clip_id);
         let inter = parent.intersect(rect);
-        let id = usize_to_u32_sat(self.clips.len());
-        self.clips
-            .try_push(ClipRectGpu { rect: inter.to_min_max(), params: [radius.max(0.0), 0.0, 0.0, 0.0] })
-            .map_err(|r| UiError::Alloc(r.why))?;
+        let clip = ClipRectGpu { rect: inter.to_min_max(), params: [radius.max(0.0), 0.0, 0.0, 0.0] };
+        if let Some(id) = previous {
+            if self.clips.get(blaze_int::idx(id)) == Some(&clip) {
+                return Ok(id);
+            }
+        }
+        let id = u32::try_from(self.clips.len())?;
+        let storage = Erased::new(self.clip_stack.alloc);
+        with alloc = storage.handle() { self.clips.try_push(clip) }.map_err(|r| UiError::Alloc(r.why))?;
         Ok(id)
     }
 
@@ -340,35 +464,68 @@ impl<A: Allocator + Copy> DrawList<A> {
     pub fn push_clip(&mut self, rect: Rect, radius: f32) -> Result<u32, UiError> {
         let parent_id = self.current_clip_id();
         let id = self.add_clip(parent_id, rect, radius)?;
-        self.clip_stack.try_push(id).map_err(|r| UiError::Alloc(r.why))?;
+        if let Err(err) = self.clip_stack.push(id) {
+            let _ = self.clips.pop();
+            return Err(err);
+        }
         Ok(id)
+    }
+
+    // Both fragment shaders index the uploaded clip table directly.
+    fn check_clip(&self, clip_id: u32) -> Result<(), UiError> {
+        if blaze_int::idx(clip_id) >= self.clips.len() {
+            return Err(UiError::CapacityExceeded);
+        }
+        Ok(())
     }
 
     /// Push an already-registered `clip_id` onto the active clip stack.
     pub fn push_clip_id(&mut self, clip_id: u32) -> Result<(), UiError> {
-        self.clip_stack.try_push(clip_id).map_err(|r| UiError::Alloc(r.why))?;
+        self.check_clip(clip_id)?;
+        self.clip_stack.push(clip_id)?;
         Ok(())
     }
 
     /// Pop the innermost clip region (never pops root clip `0`).
     pub fn pop_clip(&mut self) {
-        if self.clip_stack.len() > 1 {
-            let _ = self.clip_stack.pop();
+        if self.clip_stack.ids.len() > 1 {
+            let _ = self.clip_stack.ids.pop();
         }
+    }
+
+    fn check_rect_inst(&self, inst: &RectInst) -> Result<(), UiError> {
+        let [clip_id, ..] = inst.clip_info;
+        self.check_clip(clip_id)?;
+        check_gpu_values(&inst.rect)?;
+        check_gpu_values(&inst.color)?;
+        check_gpu_values(&inst.border_color)?;
+        check_gpu_values(&inst.params)
+    }
+
+    fn check_glyph_inst(&self, inst: &GlyphInst) -> Result<(), UiError> {
+        let [clip_id, ..] = inst.clip_info;
+        self.check_clip(clip_id)?;
+        check_gpu_values(&inst.rect)?;
+        check_gpu_values(&inst.uv)?;
+        check_gpu_values(&inst.color)
     }
 
     /// Push a raw `RectInst` into the active layer (`base` or `overlay`).
     #[inline]
     pub fn push_rect_inst(&mut self, inst: RectInst) -> Result<(), UiError> {
+        self.check_rect_inst(&inst)?;
         let target = if self.overlay_mode { &mut self.overlay_rects } else { &mut self.rects };
-        target.try_push(inst).map_err(|r| UiError::Alloc(r.why))
+        let storage = Erased::new(self.clip_stack.alloc);
+        with alloc = storage.handle() { target.try_push(inst) }.map_err(|r| UiError::Alloc(r.why))
     }
 
     /// Push a raw `GlyphInst` into the active layer (`base` or `overlay`).
     #[inline]
     pub fn push_glyph_inst(&mut self, inst: GlyphInst) -> Result<(), UiError> {
+        self.check_glyph_inst(&inst)?;
         let target = if self.overlay_mode { &mut self.overlay_glyphs } else { &mut self.glyphs };
-        target.try_push(inst).map_err(|r| UiError::Alloc(r.why))
+        let storage = Erased::new(self.clip_stack.alloc);
+        with alloc = storage.handle() { target.try_push(inst) }.map_err(|r| UiError::Alloc(r.why))
     }
 
     /// Draw a filled SDF rounded rectangle with optional integrated anti-aliased border.
@@ -490,12 +647,11 @@ impl<A: Allocator + Copy> DrawList<A> {
     /// Measure the advance width of `text` at `font_px` using the Berkeley Mono advance ratio.
     #[inline]
     pub fn measure_text(&self, text: &str, font_px: f32) -> f32 {
-        let mut cols: u32 = 0;
-        for _ in text.chars() {
-            cols = cols.saturating_add(1);
+        let advance = font_px * self.advance_ratio;
+        if !advance.is_finite() {
+            return 0.0;
         }
-        let cols_f = u16::try_from(cols).map_or(10_000.0, f32::from);
-        cols_f * font_px * self.advance_ratio
+        (usize_to_f32(text.chars().count()) * advance.max(1.0)).min(f32::MAX)
     }
 
     /// Draw single-line UTF-8 text at `(x, y)` (top-left of line box) with Berkeley Mono ligatures.
@@ -513,6 +669,10 @@ impl<A: Allocator + Copy> DrawList<A> {
         color: Rgba,
         max_w: f32,
     ) -> Result<f32, UiError> {
+        check_gpu_values(&[x, y, font_px, font_px * self.advance_ratio])?;
+        if !max_w.is_finite() {
+            return Err(UiError::CapacityExceeded);
+        }
         if text.is_empty() || color.is_transparent() || max_w <= 2.0 {
             return Ok(0.0);
         }
@@ -524,63 +684,45 @@ impl<A: Allocator + Copy> DrawList<A> {
 
         let total_w = self.measure_text(text, font_px);
         let needs_ellipsis = total_w > max_w + 0.5;
-        let limit_x = if needs_ellipsis { x + (max_w - adv).max(0.0) } else { x + max_w + 1.0 };
-
-        let bytes = text.as_bytes();
-        let mut cx = x;
-        let mut i: usize = 0;
-
-        while i < bytes.len() {
-            if cx + adv > limit_x {
-                if needs_ellipsis && cx + adv <= x + max_w + 0.5 {
+        // Keep advances relative to the line start. Adding a single cell to
+        // a large absolute x can round back to x and disable clipping.
+        let limit = if needs_ellipsis { (max_w - adv).max(0.0) } else { max_w + 0.5 };
+        let mut cols = 0usize;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let cx = x + usize_to_f32(cols) * adv;
+            let next_w = usize_to_f32(cols + 1) * adv;
+            if next_w > limit {
+                if needs_ellipsis && next_w <= max_w + 0.5 {
                     self.emit_atlas_cell(cx, y_off, cell_w, cell_h, 5, 6, 1, color, clip_id)?;
-                    cx += adv;
+                    cols += 1;
                 }
                 break;
             }
-
-            // Check Berkeley Mono double-width OpenType ligatures (row 7) when 2 ASCII bytes fit.
-            if i + 1 < bytes.len() && cx + adv * 2.0 <= limit_x {
-                if let (Some(&b0), Some(&b1)) = (bytes.get(i), bytes.get(i + 1)) {
-                    let mut lig_col: Option<u8> = None;
-                    for (pat, idx) in LIGATURES {
-                        if pat[0] == b0 && pat[1] == b1 {
-                            lig_col = Some(idx * 2);
-                            break;
-                        }
-                    }
-                    if let Some(col) = lig_col {
-                        let x_pad = (cell_w - adv) * 0.5;
-                        self.emit_atlas_cell(cx - x_pad * 2.0, y_off, cell_w * 2.0, cell_h, col, 7, 2, color, clip_id)?;
-                        cx += adv * 2.0;
-                        i += 2;
+            let x_pad = (cell_w - adv) * 0.5;
+            if usize_to_f32(cols + 2) * adv <= limit {
+                if let Some(&next) = chars.peek() {
+                    if let Some((_, idx)) = LIGATURES.iter().find(|(pat, _)| {
+                        let [first, second] = **pat;
+                        char::from(first) == ch && char::from(second) == next
+                    }) {
+                        self.emit_atlas_cell(cx - x_pad * 2.0, y_off, cell_w * 2.0, cell_h, *idx * 2, 7, 2, color, clip_id)?;
+                        let _ = chars.next();
+                        cols += 2;
                         continue;
                     }
                 }
             }
-
-            // Decode next UTF-8 scalar cleanly without panics.
-            let rest = text.get(i..).unwrap_or("");
-            let Some(ch) = rest.chars().next() else { break };
-            let ch_len = ch.len_utf8();
-
-            if ch == ' ' {
-                cx += adv;
-                i += ch_len;
-                continue;
+            if ch != ' ' {
+                if let Some((col, row)) = lookup_glyph_cell(ch) {
+                    self.emit_atlas_cell(cx - x_pad, y_off, cell_w, cell_h, col, row, 1, color, clip_id)?;
+                }
             }
-
-            if let Some((col, row)) = lookup_glyph_cell(ch) {
-                let x_pad = (cell_w - adv) * 0.5;
-                self.emit_atlas_cell(cx - x_pad, y_off, cell_w, cell_h, col, row, 1, color, clip_id)?;
-            }
-            cx += adv;
-            i += ch_len;
+            cols += 1;
         }
-        Ok(cx - x)
+        Ok(usize_to_f32(cols) * adv)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_atlas_cell(
         &mut self,
         x: f32,
@@ -593,10 +735,10 @@ impl<A: Allocator + Copy> DrawList<A> {
         color: Rgba,
         clip_id: u32,
     ) -> Result<(), UiError> {
-        let u0 = u8_to_f32(col) / ATLAS_COLS;
-        let u1 = u8_to_f32(col.saturating_add(col_span)) / ATLAS_COLS;
-        let v0 = u8_to_f32(row) / ATLAS_ROWS;
-        let v1 = u8_to_f32(row.saturating_add(1)) / ATLAS_ROWS;
+        let u0 = f32::from(col) / ATLAS_COLS;
+        let u1 = f32::from(col.saturating_add(col_span)) / ATLAS_COLS;
+        let v0 = f32::from(row) / ATLAS_ROWS;
+        let v1 = f32::from(row.saturating_add(1)) / ATLAS_ROWS;
         self.push_glyph_inst(GlyphInst {
             rect: [x, y, x + w, y + h],
             uv: [u0, v0, u1, v1],
@@ -607,16 +749,65 @@ impl<A: Allocator + Copy> DrawList<A> {
 }
 
 fn lookup_glyph_cell(ch: char) -> Option<(u8, u8)> {
-    let code = u32::from(ch);
-    if (u32::from(ATLAS_FIRST_CHAR)..=u32::from(ATLAS_LAST_CHAR)).contains(&code) {
-        let idx = u8::try_from(code - u32::from(ATLAS_FIRST_CHAR)).ok()?;
-        return Some((idx % 16, idx / 16));
+    if let Ok(code) = u8::try_from(ch) {
+        if (ATLAS_FIRST_CHAR..=ATLAS_LAST_CHAR).contains(&code) {
+            let idx = code - ATLAS_FIRST_CHAR;
+            return Some((idx % 16, idx / 16));
+        }
     }
-    for (i, &sym) in ROW6_SYMBOLS.iter().enumerate() {
+    for (col, &sym) in (0u8..).zip(ROW6_SYMBOLS.iter()) {
         if sym == ch {
-            let col = u8::try_from(i).ok()?;
             return Some((col, 6));
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DrawList, GlyphInst, GpuPatch, GpuSlot, RectInst, Rgba, culled_rect_inst};
+
+    #[test]
+    fn invalid_uploads_preserve_previous_frame_and_slot() {
+        let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
+        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
+        assert_eq!(draw.reserve_slack(0, 1, 1), Ok(()));
+        let before = draw.viewport;
+        assert!(draw.begin_frame(f32::INFINITY, 1.0, 1.0, 0.0).is_err());
+        assert!(draw.begin_incremental_frame(1.0, 1.0, 1.0, f32::NAN).is_err());
+        assert_eq!(draw.viewport, before);
+        assert!(draw.full_upload);
+        let mut slot = GpuSlot { rect_cap: 1, glyph_cap: 1, ..GpuSlot::default() };
+        let invalid = GlyphInst { uv: [f32::NAN; 4], ..GlyphInst::default() };
+        assert!(draw.patch_slot(&mut slot, &[RectInst::default()], &[invalid]).is_err());
+        assert_eq!(draw.rects.as_slice(), &[culled_rect_inst()]);
+        assert!(draw.circle(f32::MAX, 0.0, f32::MAX, 0.0, Rgba::WHITE).is_err());
+        assert!(draw.text(0.0, 0.0, "abc", f32::INFINITY, Rgba::WHITE).is_err());
+    }
+
+    #[test]
+    fn malformed_glyph_range_does_not_partially_patch_rects() {
+        let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
+        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
+        assert_eq!(draw.reserve_slack(0, 1, 0), Ok(()));
+        let mut slot = GpuSlot { rect_cap: 1, glyph_cap: 1, ..GpuSlot::default() };
+        let inst = RectInst::default();
+        assert_eq!(draw.patch_slot(&mut slot, &[inst], &[]), Ok(false));
+        assert_eq!(draw.rects.as_slice(), &[culled_rect_inst()]);
+        assert!(draw.rect_patches.is_empty());
+        slot.glyph_cap = 0;
+        assert_eq!(draw.patch_slot(&mut slot, &[inst], &[]), Ok(true));
+        assert_eq!(draw.rect_patches.as_slice(), &[GpuPatch { start: 0, count: 1 }]);
+        assert_eq!(draw.patch_slot(&mut slot, &[], &[]), Ok(true));
+        assert_eq!(draw.rects.as_slice(), &[culled_rect_inst()]);
+    }
+
+    #[test]
+    fn clipping_uses_local_advances_at_large_origins() {
+        let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
+        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
+        assert_eq!(draw.text_max_width(1.0e10, 0.0, "->abc", 10.0, Rgba::WHITE, 18.0), Ok(18.0));
+        assert_eq!(draw.glyphs.len(), 2); // Ligature and ellipsis.
+        assert_eq!(draw.measure_text("abc", 1.0), 3.0);
+    }
 }

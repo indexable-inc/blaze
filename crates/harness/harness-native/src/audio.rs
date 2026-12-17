@@ -13,11 +13,11 @@
 use crate::music::{self, Band, Rain};
 use harness_native_blaze::sound::{Note, soundtrack};
 use harness_native_flecs::prelude::*;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 mod completion;
 pub use completion::Tracker as CompletionTracker;
@@ -58,7 +58,7 @@ impl Instrument {
             return Err(format!("{at}: an Instrument needs partials as pairs (a ratio and a level each) and a decay over 0"));
         }
         Ok(music::Instrument {
-            partials: flat.chunks_exact(2).map(|c| (c[0], c[1])).collect(),
+            partials: flat.iter().step_by(2).zip(flat.iter().skip(1).step_by(2)).map(|(&ratio, &level)| (ratio, level)).collect(),
             attack: self.attack,
             decay: self.decay,
             hold: self.hold,
@@ -143,7 +143,8 @@ impl Song {
         if scale.is_empty() || chords.is_empty() || self.tempo <= 0.0 || self.bars <= 0 {
             return Err(format!("{at}: a Song needs a tempo and bars over 0, a scale and chords"));
         }
-        Ok(music::Song { name, transpose: self.key, tempo: self.tempo, bars: self.bars as u32, scale, night, chords, bridge, parts })
+        let bars = u32::try_from(self.bars).map_err(|e| format!("{at}: Song bars: {e}"))?;
+        Ok(music::Song { name, transpose: self.key, tempo: self.tempo, bars, scale, night, chords, bridge, parts })
     }
 }
 
@@ -172,9 +173,10 @@ impl Mood {
     }
 }
 
-const SR: u32 = music::SR as u32;
 /// Frames a buffer of the queue holds (about 21 ms).
 const FRAMES: usize = 1024;
+type QueueFrames = [[f32; 2]; FRAMES];
+const BUFFER_BYTES: usize = core::mem::size_of::<QueueFrames>();
 /// Seconds of nothing sounding before the queue pauses.
 const REST: u64 = 3;
 /// Seconds the music plays on without [`scene`] saying so again (the window stopped drawing).
@@ -299,7 +301,7 @@ impl Mixer {
         if seq != self.last_scene_seq {
             self.last_scene_seq = seq;
             if self.music > 0.0 {
-                let mood_tag = packed.to_le_bytes()[0];
+                let [mood_tag, ..] = packed.to_le_bytes();
                 let night = ((packed >> 8) & 1) != 0;
                 self.night = night;
                 let mood = if usize::from(mood_tag) < LADDER.len() {
@@ -310,7 +312,7 @@ impl Mixer {
                 match mood {
                     Some(mood) => {
                         self.band.set(Some(mood), night);
-                        self.until = self.clock + HOLD * u64::from(SR);
+                        self.until = self.clock.saturating_add(HOLD * crate::whole(f64::from(music::SR)));
                     }
                     None => self.until = 0,
                 }
@@ -318,7 +320,7 @@ impl Mixer {
         }
     }
 
-    fn render(&mut self, out: &mut [[f32; 2]]) {
+    fn render(&mut self, out: &mut QueueFrames) {
         if self.clock >= self.until {
             let rest = if self.music > 0.0 {
                 MOOD_SLOTS.get().and_then(|s| s.get(LADDER.len())).and_then(Option::as_ref)
@@ -328,21 +330,20 @@ impl Mixer {
             self.band.set(rest, self.night);
         }
         let mut band = [[0.0f32; 2]; FRAMES];
-        let n = out.len().min(FRAMES);
-        self.band.render(&mut band[..n]);
+        self.band.render(&mut band);
         self.rain.set(self.ambient * self.level * if self.band.playing() { UNDER } else { 1.0 });
         self.rain.render(out);
-        for (o, b) in out.iter_mut().zip(&band[..n]) {
-            o[0] += b[0] * self.music * self.level;
-            o[1] += b[1] * self.music * self.level;
+        for ([left, right], [l, r]) in out.iter_mut().zip(&band) {
+            *left += *l * self.music * self.level;
+            *right += *r * self.music * self.level;
         }
         let mut any_playing = false;
         for slot in &mut self.playing {
             let finished = if let Some(p) = slot.as_mut() {
                 if let Some(rem) = p.buf.get(p.at..) {
-                    for (o, s) in out.iter_mut().zip(rem) {
-                        o[0] += s[0] * self.level;
-                        o[1] += s[1] * self.level;
+                    for ([left, right], [l, r]) in out.iter_mut().zip(rem) {
+                        *left += *l * self.level;
+                        *right += *r * self.level;
                     }
                 }
                 p.at += out.len();
@@ -359,31 +360,29 @@ impl Mixer {
             }
         }
         for o in out.iter_mut() {
-            *o = o.map(f32::tanh);
+            // A malformed scene must never send NaNs to the device.
+            *o = o.map(|sample| if sample.is_finite() { sample.tanh() } else { 0.0 });
         }
         let frames_u64 = match u64::try_from(out.len()) {
             Ok(v) => v,
             Err(_) => u64::MAX,
         };
         self.idle = if !any_playing && !self.band.playing() && !self.rain.playing() {
-            self.idle + frames_u64
+            self.idle.saturating_add(frames_u64)
         } else {
             0
         };
-        self.clock += frames_u64;
+        self.clock = self.clock.saturating_add(frames_u64);
     }
 }
 
-/// Single-owner real-time mixer cell: initialized once in [`start`] (with 3 synchronous priming
-/// calls before `AudioQueueStart`), then exclusively mutated on CoreAudio's serialized `AudioQueue`
-/// callback thread inside [`fill`]. Non-RT threads communicate strictly through lock-free atomics.
-struct RtMixerCell(UnsafeCell<Mixer>);
-
-// SAFETY: `Mixer` is written once during `start()` before the queue starts, and thereafter only
-// accessed by CoreAudio's serialized callback thread inside `fill`.
-unsafe impl Sync for RtMixerCell {}
-
-static MIXER: OnceLock<RtMixerCell> = OnceLock::new();
+/// Only priming and output callbacks take this, always without waiting. Even a
+/// concurrent or reentrant callback cannot obtain a second mutable reference.
+static MIXER: OnceLock<Mutex<Mixer>> = OnceLock::new();
+static OUTPUT_STATUS: AtomicI32 = AtomicI32::new(0);
+// Keep independent failures visible even if pause and enqueue both fail in one callback.
+static PAUSE_STATUS: AtomicI32 = AtomicI32::new(0);
+static RESTART_STATUS: AtomicI32 = AtomicI32::new(0);
 static CUE_BUFS: [OnceLock<Buf>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 static CUE_RING: CueRing = CueRing::new();
 /// Immutable post-`start` mood table: `0..4` = `LADDER` (`calm`/`flow`/`drive`/`battle`), `4` = `rest`.
@@ -391,7 +390,7 @@ static MOOD_SLOTS: OnceLock<[Option<music::Mood>; 5]> = OnceLock::new();
 static QUEUE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static HAS_MUSIC: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
-static WAKE_REQ: AtomicBool = AtomicBool::new(false);
+static WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Packed scene state `(seq << 16) | (night << 8) | mood_tag` written by UI, read lock-free by RT.
 static SCENE_STATE: AtomicU64 = AtomicU64::new(0);
 static SCENE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -425,68 +424,130 @@ struct QueueBuffer {
     packet_count: u32,
 }
 
-type Callback = extern "C" fn(*mut c_void, *mut c_void, *mut QueueBuffer);
+// SAFETY: AudioQueueOutputCallback supplies its context, queue and completed buffer in order.
+type Callback = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut QueueBuffer);
 
 #[link(name = "AudioToolbox", kind = "framework")]
+// SAFETY: AudioQueue.h uses opaque queue pointers, UInt32 sizes, Boolean (u8),
+// OSStatus (i32) and a void output callback. Format and QueueBuffer mirror its C layout.
 unsafe extern "C" {
     fn AudioQueueNewOutput(format: *const Format, callback: Callback, user: *mut c_void, run_loop: *const c_void, mode: *const c_void, flags: u32, out: *mut *mut c_void) -> i32;
     fn AudioQueueAllocateBuffer(queue: *mut c_void, bytes: u32, out: *mut *mut QueueBuffer) -> i32;
     fn AudioQueueEnqueueBuffer(queue: *mut c_void, buffer: *mut QueueBuffer, packets: u32, descriptions: *const c_void) -> i32;
     fn AudioQueueStart(queue: *mut c_void, at: *const c_void) -> i32;
     fn AudioQueuePause(queue: *mut c_void) -> i32;
+    fn AudioQueueDispose(queue: *mut c_void, immediate: u8) -> i32;
 }
 
-/// The queue's callback, on its own hard-RT thread: 0 locks, 0 allocations.
-extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut QueueBuffer) {
-    // SAFETY: the queue hands back a buffer it allocated with room for FRAMES stereo f32 frames (start), aligned as
-    // malloc aligns; nothing else touches it until it is enqueued again below.
-    let (b, out) = unsafe {
-        let b = &mut *buffer;
-        (b as *mut QueueBuffer, core::slice::from_raw_parts_mut(b.data.cast::<[f32; 2]>(), FRAMES))
+/// # Safety
+/// The context is null. The mixer and all shared state live for the process.
+// SAFETY: AudioQueue must supply its own live queue and exclusive completed buffer.
+unsafe extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut QueueBuffer) {
+    // AudioQueueOutputCallback returns void. Record failures without re-enqueuing
+    // partially rendered audio. The UI drains failures in scene().
+    let status = match catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: AudioQueue has finished reading this buffer and returned it to us.
+        unsafe { refill(queue, buffer) }
+    })) {
+        Ok(status) => status,
+        Err(payload) => {
+            // A second panic must not unwind across the callback ABI.
+            if let Err(_second_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::process::abort();
+            }
+            -1
+        }
     };
-    out.fill([0.0; 2]);
-    let mut should_pause = false;
-    if let Some(cell) = MIXER.get() {
-        // Clear pending wake flag BEFORE draining `CUE_RING` and `SCENE_STATE` so a concurrent
-        // `wake_queue()` arriving after we drain will be caught by the Dekker check below.
-        WAKE_REQ.store(false, Ordering::SeqCst);
-        // SAFETY: `fill` runs exclusively on CoreAudio's serialized `AudioQueue` callback thread
-        // (and during synchronous priming in `start()` before `AudioQueueStart`).
-        let m = unsafe { &mut *cell.0.get() };
-        m.apply_rt_commands();
-        m.render(out);
-        RT_CLOCK.store(m.clock, Ordering::Relaxed);
-        RT_BAND_PLAYING.store(m.band.playing(), Ordering::Relaxed);
-        if m.idle > REST * u64::from(SR) && !PAUSED.load(Ordering::Relaxed) {
-            PAUSED.store(true, Ordering::SeqCst);
-            if WAKE_REQ.load(Ordering::SeqCst) {
-                // A non-RT `cue`/`scene` raced with our pause decision: cancel pause!
-                PAUSED.store(false, Ordering::SeqCst);
-            } else {
+    if status != 0 {
+        OUTPUT_STATUS.store(status, Ordering::Release);
+    }
+}
+
+/// # Safety
+/// Use only freshly allocated or completed buffers from this queue.
+// SAFETY: The queue grants exclusive access to this buffer and its storage until enqueue.
+unsafe fn refill(queue: *mut c_void, buffer: *mut QueueBuffer) -> i32 {
+    if queue.is_null() || buffer.is_null() || !buffer.is_aligned() {
+        return -50; // paramErr
+    }
+    // SAFETY: read only initialized fields. Allocation sets byte_size to zero,
+    // and subsequent calls receive the size written when enqueuing.
+    let (capacity, size, frames) = unsafe {
+        ((*buffer).capacity, (*buffer).byte_size, (*buffer).data.cast::<QueueFrames>())
+    };
+    let Ok(bytes) = u32::try_from(BUFFER_BYTES) else { return -50 };
+    if capacity < bytes || (size != 0 && size != bytes) || frames.is_null() || !frames.is_aligned() {
+        return -50;
+    }
+    // SAFETY: one exclusive, aligned stereo array fits in the validated capacity.
+    // Zeroing initializes even a fresh allocation before any float borrow.
+    let out = unsafe {
+        frames.write_bytes(0, 1);
+        &mut *frames
+    };
+    let mut pause_at = None;
+    let Some(cell) = MIXER.get() else {
+        return -1;
+    };
+    match cell.try_lock() {
+        // Keep the zeroed buffer in circulation without touching the busy mixer.
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Poisoned(_)) => return -1,
+        Ok(mut m) => {
+            // Snapshot before draining. Another callback cannot erase a wake
+            // that arrives while this callback is pausing the device.
+            let wake = WAKE_SEQ.load(Ordering::SeqCst);
+            m.apply_rt_commands();
+            m.render(out);
+            RT_CLOCK.store(m.clock, Ordering::Relaxed);
+            RT_BAND_PLAYING.store(m.band.playing(), Ordering::Relaxed);
+            if m.idle > REST * crate::whole(f64::from(music::SR)) && !PAUSED.load(Ordering::Relaxed) {
                 m.idle = 0;
-                should_pause = true;
+                pause_at = Some(wake);
             }
         }
     }
-    if should_pause {
-        // SAFETY: the queue this callback was called for.
-        unsafe { AudioQueuePause(queue) };
+    if let Some(wake) = pause_at {
+        // SAFETY: the callback's queue stays live until this callback returns.
+        let status = unsafe { AudioQueuePause(queue) };
+        if status != 0 {
+            PAUSE_STATUS.store(status, Ordering::Release);
+        } else {
+            // Publish only once paused. Otherwise a racing Start could complete
+            // before Pause and leave the queue asleep with PAUSED cleared.
+            PAUSED.store(true, Ordering::SeqCst);
+            if WAKE_SEQ.load(Ordering::SeqCst) != wake {
+                wake_queue();
+            }
+        }
     }
     // SAFETY: the buffer is this queue's, filled above.
     unsafe {
-        (*b).byte_size = (FRAMES * 8) as u32;
-        AudioQueueEnqueueBuffer(queue, b, 0, core::ptr::null());
+        (*buffer).byte_size = bytes;
+        AudioQueueEnqueueBuffer(queue, buffer, 0, core::ptr::null())
     }
 }
 
-/// One sound of the scene, rendered alone through the soundtrack's room, at `gain`.
-fn render(notes: &[Note], gain: f32, seed: u64) -> Buf {
-    let seconds = notes.iter().map(|n| n.at + n.dur.max(0.1)).fold(0.0, f32::max) + 1.6;
-    soundtrack(SR, seconds, None, &[], notes, seed).into_iter().map(|f| f.map(|s| s * gain)).collect()
+/// One sound of the scene with the room tail included in its validated length.
+fn render(rate: u32, notes: &[Note], gain: f32, seconds: f32, seed: u64) -> Buf {
+    soundtrack(rate, seconds, None, &[], notes, seed).into_iter().map(|f| f.map(|s| s * gain)).collect()
 }
 
 /// A cue of the scene: its name, its level and its notes.
 pub struct Cue(pub String, pub f32, pub Vec<Note>);
+
+/// Drain on the control thread only. Each operation retains its latest failure.
+fn output_errors() -> impl Iterator<Item = String> {
+    [("output or disposal", &OUTPUT_STATUS), ("pause", &PAUSE_STATUS), ("restart", &RESTART_STATUS)]
+        .into_iter()
+        .filter_map(|(operation, pending)| {
+            if pending.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            let status = pending.swap(0, Ordering::AcqRel);
+            (status != 0).then(|| format!("AudioQueue {operation}: status {status}"))
+        })
+}
 
 /// Open the output at `level` (the scene's master) with the music at `music` under it (0: none), render `cues` on a
 /// thread of their own, and keep `moods` for [`scene`]; the band plays `songs` one after another, starting on a
@@ -494,26 +555,64 @@ pub struct Cue(pub String, pub f32, pub Vec<Note>);
 /// places it falls; with rain the output never rests.
 ///
 /// # Errors
-/// The system refused the queue or a buffer (its status, named).
-pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], cues: Vec<Cue>, mut moods: HashMap<String, music::Mood>, songs: Vec<music::Song>) -> Result<(), String> {
-    if MIXER.get().is_some() {
-        return Ok(());
+/// Reports failed initialization or a previously recorded output failure.
+pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], cues: Vec<Cue>, moods: HashMap<String, music::Mood>, songs: Vec<music::Song>) -> Result<(), String> {
+    static START: OnceLock<Result<(), String>> = OnceLock::new();
+    let mut result = START.get_or_init(|| open_output(level, music, ambient, rain, cues, moods, songs)).clone();
+    for error in output_errors() {
+        result = match result {
+            Err(previous) => Err(format!("{previous}; {error}")),
+            Ok(()) => Err(error),
+        };
+    }
+    result
+}
+
+fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], cues: Vec<Cue>, mut moods: HashMap<String, music::Mood>, songs: Vec<music::Song>) -> Result<(), String> {
+    // Limit each cached stereo cue to 8 MiB including its reverb tail. The
+    // soundtrack renderer allocates from seconds and Fire also allocates from
+    // duration, so reject negative offsets and invalid lengths before either.
+    const MAX_SECONDS: f32 = 1_048_576.0 / music::SR; // 8 MiB / 8 bytes per stereo frame
+    let rate = u32::try_from(crate::whole(f64::from(music::SR))).map_err(|e| format!("audio sample rate: {e}"))?;
+    let bytes = u32::try_from(BUFFER_BYTES).map_err(|e| format!("audio queue buffer size: {e}"))?;
+    let mut pending_cues = [const { None }; 3];
+    for (index, Cue(name, gain, notes)) in cues.into_iter().enumerate() {
+        if let Some(slot) = cue_index(&name).and_then(|idx| pending_cues.get_mut(idx)) {
+            let mut end = 0.0f32;
+            for n in &notes {
+                if !n.at.is_finite() || !n.dur.is_finite() || n.at < 0.0 || n.dur < 0.0 {
+                    return Err(format!("audio cue {name}: invalid onset or duration"));
+                }
+                end = end.max(n.at + n.dur.max(0.1));
+            }
+            let seconds = end + 1.6;
+            if seconds > MAX_SECONDS {
+                return Err(format!("audio cue {name}: rendered audio exceeds 8 MiB"));
+            }
+            if slot.is_none() {
+                let index = u64::try_from(index).map_err(|e| format!("audio cue {name}: index: {e}"))?;
+                *slot = Some((notes, gain, seconds, 7_u64.wrapping_add(index)));
+            }
+        }
     }
     let has_rest_mood = music > 0.0 && moods.contains_key("rest");
+    let [calm, flow, drive, battle] = LADDER.map(|name| moods.remove(name));
     let slots = [
-        moods.remove(LADDER[0]),
-        moods.remove(LADDER[1]),
-        moods.remove(LADDER[2]),
-        moods.remove(LADDER[3]),
+        calm,
+        flow,
+        drive,
+        battle,
         if music > 0.0 { moods.remove("rest") } else { None },
     ];
     HAS_MUSIC.store(music > 0.0, Ordering::Release);
     // The first song differs by launch: the band's seed is the time.
-    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| {
+        d.as_secs().wrapping_mul(1_000_000_000).wrapping_add(u64::from(d.subsec_nanos()))
+    });
     let mut band = Band::new(seed);
     band.set_songs(songs);
     if MIXER
-        .set(RtMixerCell(UnsafeCell::new(Mixer {
+        .set(Mutex::new(Mixer {
             level,
             music,
             ambient,
@@ -525,57 +624,69 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
             until: 0,
             clock: 0,
             idle: 0,
-        })))
+        }))
         .is_err()
     {
-        return Ok(());
+        return Err(String::from("audio mixer already initialized"));
     }
     // 32-bit float, interleaved stereo ('lpcm'; float | packed).
-    let format = Format { sample_rate: f64::from(SR), format_id: 0x6C70_636D, format_flags: 1 | 8, bytes_per_packet: 8, frames_per_packet: 1, bytes_per_frame: 8, channels_per_frame: 2, bits_per_channel: 32, reserved: 0 };
+    let format = Format { sample_rate: f64::from(rate), format_id: 0x6C70_636D, format_flags: 1 | 8, bytes_per_packet: 8, frames_per_packet: 1, bytes_per_frame: 8, channels_per_frame: 2, bits_per_channel: 32, reserved: 0 };
     let mut queue = core::ptr::null_mut();
     // SAFETY: a valid format and callback; a null run loop has the queue call back on its own thread.
     let status = unsafe { AudioQueueNewOutput(&format, fill, core::ptr::null_mut(), core::ptr::null(), core::ptr::null(), 0, &mut queue) };
     if status != 0 || queue.is_null() {
         return Err(format!("AudioQueueNewOutput: status {status}"));
     }
+    let pending = blaze_own::LinearGuard::new(queue, |queue| {
+        // SAFETY: the unpublished queue has one owner. Synchronous disposal on
+        // the setup thread stops callbacks and frees all allocated buffers.
+        let status = unsafe { AudioQueueDispose(queue, 1) };
+        if status != 0 {
+            OUTPUT_STATUS.store(status, Ordering::Release);
+        }
+    });
     for _ in 0..3 {
         let mut b = core::ptr::null_mut();
-        // SAFETY: the queue just made; the buffer it allocates is primed by the callback itself.
-        let status = unsafe { AudioQueueAllocateBuffer(queue, (FRAMES * 8) as u32, &mut b) };
+        // SAFETY: the pending queue is live and b is writable for the returned pointer.
+        let status = unsafe { AudioQueueAllocateBuffer(queue, bytes, &mut b) };
         if status != 0 || b.is_null() {
             return Err(format!("AudioQueueAllocateBuffer: status {status}"));
         }
-        fill(core::ptr::null_mut(), queue, b);
+        // SAFETY: newly allocated, exclusively owned buffer of the pending queue.
+        let status = unsafe { refill(queue, b) };
+        if status != 0 {
+            return Err(format!("AudioQueue priming: status {status}"));
+        }
     }
     if MOOD_SLOTS.set(slots).is_err() {
-        return Ok(());
+        return Err(String::from("audio mood slots already initialized"));
     }
-    QUEUE.store(queue, Ordering::Release);
     // Paused until something plays; with rain or a rest mood, something always does.
     if (ambient > 0.0 && !rain.is_empty()) || has_rest_mood {
         PAUSED.store(false, Ordering::Release);
-        // SAFETY: the queue just made.
-        unsafe { AudioQueueStart(queue, core::ptr::null()) };
+        // SAFETY: the pending queue has three primed buffers and static callback state.
+        let status = unsafe { AudioQueueStart(queue, core::ptr::null()) };
+        if status != 0 {
+            return Err(format!("AudioQueueStart: status {status}"));
+        }
     } else {
         PAUSED.store(true, Ordering::Release);
     }
     std::thread::Builder::new()
         .name("harness-sound".to_owned())
         .spawn(move || {
-            let mut seed = 7u64;
-            for Cue(name, gain, notes) in cues {
-                if let Some(idx) = cue_index(&name)
-                    && let Some(slot) = CUE_BUFS.get(idx)
-                {
-                    let buf = render(&notes, gain, seed);
-                    if slot.set(buf).is_err() {
-                        continue;
-                    }
+            for (slot, cue) in CUE_BUFS.iter().zip(pending_cues) {
+                if let Some((notes, gain, seconds, seed)) = cue {
+                    slot.get_or_init(|| render(rate, &notes, gain, seconds, seed));
                 }
-                seed = seed.saturating_add(1);
             }
         })
         .map_err(|e| format!("the sound thread: {e}"))?;
+    if OUTPUT_STATUS.load(Ordering::Acquire) != 0 {
+        return Err(String::from("audio callback failed during startup"));
+    }
+    // Transfer to process-lifetime ownership only after startup succeeds.
+    QUEUE.store(blaze_own::LinearGuard::dismiss(pending), Ordering::Release);
     Ok(())
 }
 
@@ -586,10 +697,14 @@ fn wake_queue() {
     if queue.is_null() {
         return;
     }
-    WAKE_REQ.store(true, Ordering::SeqCst);
+    WAKE_SEQ.fetch_add(1, Ordering::SeqCst);
     if PAUSED.swap(false, Ordering::SeqCst) {
         // SAFETY: the queue start made, never disposed.
-        unsafe { AudioQueueStart(queue, core::ptr::null()) };
+        let status = unsafe { AudioQueueStart(queue, core::ptr::null()) };
+        if status != 0 {
+            PAUSED.store(true, Ordering::Release);
+            RESTART_STATUS.store(status, Ordering::Release);
+        }
     }
 }
 
@@ -639,8 +754,12 @@ fn rung(item: &str, agents: usize) -> usize {
 /// Each frame: how many agents are at work and whether it is night. Optional music follows the work's mood; with no
 /// work it returns to its rest mood. Completion cues are driven separately by [`CompletionTracker`].
 pub fn scene(agents: usize, night: bool) {
-    if MIXER.get().is_none() {
+    if QUEUE.load(Ordering::Acquire).is_null() {
         return;
+    }
+    // Poll even with music muted. Only the UI formats and writes diagnostics.
+    for error in output_errors() {
+        eprintln!("harness-native: {error}");
     }
     let tier = if agents == 0 {
         STEP_TIER.swap(0, Ordering::Relaxed)
@@ -708,12 +827,12 @@ mod live {
     /// By hand (`--ignored`): opens the real output, plays one cue, then the band for a few seconds.
     #[test]
     #[ignore]
-    fn plays_out_loud() {
+    fn plays_out_loud() -> Result<(), String> {
         let n = |at: f32, hz: f32| Note { voice: Voice::Mallet, at, dur: 1.0, freq: hz, amp: 0.05, pan: 0.0, sweep: 0.0 };
         let inst = |hold: bool| Arc::new(music::Instrument { partials: vec![(1.0, 1.0), (2.0, 0.4)], attack: if hold { 1.0 } else { 0.003 }, decay: if hold { 1.4 } else { 3.0 }, hold, damp: 1.2, room: 0.3, ..music::Instrument::default() });
         let part = |name: &str, role, steps: &[u8], level, hold| music::Part { name: name.to_owned(), instrument: inst(hold), role, steps: steps.to_vec(), octave: 1, level, pan: 0.0, chance: 1.0, beats: 4.0, hz: 60.0 };
         let flow = music::Mood { tempo: 84.0, scale: vec![0, 2, 4, 7, 9], night: vec![], chords: vec![0, 3, 2, 4], parts: vec![part("pad", music::Role::Chord, &[0], 0.08, true), part("lead", music::Role::Motif, &[], 0.15, false)] };
-        start(1.0, 0.6, 0.08, &[], vec![Cue("done".into(), 0.3, vec![n(0.0, 440.0), n(0.15, 554.37), n(0.3, 659.25)])], HashMap::from([("flow".to_owned(), flow)]), Vec::new()).unwrap();
+        start(1.0, 0.6, 0.08, &[], vec![Cue("done".into(), 0.3, vec![n(0.0, 440.0), n(0.15, 554.37), n(0.3, 659.25)])], HashMap::from([("flow".to_owned(), flow)]), Vec::new())?;
         std::thread::sleep(core::time::Duration::from_millis(1500));
         cue("done");
         for _ in 0..80 {
@@ -722,5 +841,6 @@ mod live {
             std::thread::sleep(core::time::Duration::from_millis(100));
         }
         println!("clock {} paused {} band {}", RT_CLOCK.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed), RT_BAND_PLAYING.load(Ordering::Relaxed));
+        Ok(())
     }
 }

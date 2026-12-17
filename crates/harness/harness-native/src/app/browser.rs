@@ -106,11 +106,20 @@ const CLOSE_ICON: &str = "\u{EA76}";
 const RECONNECTS: usize = 3;
 const RECONNECT_SECS: u64 = 60;
 
+// Each Mach message can carry 256 KiB and eight send rights. A lost ring or latch
+// would desynchronize the link, so reconnect on overflow instead of skipping it.
+const MAX_PENDING_MESSAGES: usize = 256;
+
 /// What the main-queue handler hands the frame: messages with their port rights, or why the link broke.
 #[derive(Default)]
 struct Inbox {
     downs: Vec<(AppDown, Vec<SendRight>)>, // alloc: the messages between two frames
     broke: Option<String>,
+}
+
+enum Handshake {
+    AwaitingHello,
+    Accepted,
 }
 
 /// The link to the host.
@@ -119,8 +128,8 @@ enum Conn {
     Idle,
     /// The daemon is being asked on its thread: the host's Mach service, or the daemon's refusal.
     Asking(Receiver<Result<String, String>>),
-    /// Hello sent; `_source` drains our port until it drops.
-    Live { _source: Source },
+    /// A receive source and its latch sink share only this connection's inbox.
+    Linked { _source: Source, host: Rc<SendRight>, inbox: Rc<RefCell<Inbox>>, handshake: Handshake },
     /// Why there is no link, naming the harness browser and what refused.
     Failed(String),
 }
@@ -156,11 +165,6 @@ enum UiState {
 
 pub(super) struct Browser {
     conn: Conn,
-    inbox: Rc<RefCell<Inbox>>,
-    /// The host's send right, shared with Media's latch sink.
-    host: Rc<RefCell<Option<SendRight>>>,
-    /// Errors the latch sink met (it has no App to put them on).
-    latch_errors: Rc<RefCell<Vec<String>>>, // alloc: rarely more than one, read each frame
     /// When the link was asked for again after breaking ([`Browser::fail`]), within the last RECONNECT_SECS.
     reconnects: Vec<std::time::Instant>, // alloc: at most RECONNECTS
     /// The host was lost and the link is being made again: the pane's view is the old host's, to let go of.
@@ -210,7 +214,7 @@ pub(super) struct Browser {
     /// The pane's left edge while it is dragged (drag.rs).
     drag: Option<drag::Grab>,
     /// The UI views, by the key the app named each with.
-    ui: HashMap<String, UiView>,
+    ui: BTreeMap<String, UiView>,
     /// What UI views' pages posted (`AppDown::Message`) since the last [`App::ui_messages`].
     ui_inbox: Vec<(u64, String)>, // alloc: the messages between two drains
     /// What the Mach link's buffers and each message's bytes are made in (the app's heap, main thread only).
@@ -223,9 +227,6 @@ impl Browser {
     pub(super) fn new(wake: Wake, clip: u64, pane: u64, alloc: blaze_own::Alloc<'static>, shared: H) -> Self {
         Self {
             conn: Conn::Idle,
-            inbox: Rc::default(),
-            host: Rc::default(),
-            latch_errors: Rc::default(),
             reconnects: Vec::new(),
             lost: false,
             host_pid: None,
@@ -259,7 +260,7 @@ impl Browser {
             popup: None,
             go: None,
             drag: None,
-            ui: HashMap::new(),
+            ui: BTreeMap::new(),
             ui_inbox: Vec::new(),
             alloc,
             shared,
@@ -292,11 +293,8 @@ impl Browser {
 
     /// Send `m` to the host; a refused send breaks the link, naming what was sent and why.
     fn up(&mut self, m: &AppUp) {
-        let sent = match self.host.borrow().as_ref() {
-            Some(h) => h.send(&proto::encode(m, self.shared), &[], self.alloc),
-            None => return,
-        };
-        if let Err(e) = sent {
+        let Conn::Linked { host, handshake: Handshake::Accepted, .. } = &self.conn else { return };
+        if let Err(e) = host.send(proto::encode(m, self.shared).as_slice(), &[], self.alloc) {
             self.fail(format!("the harness browser's link broke sending {}: {e}", what(m)));
         }
     }
@@ -309,9 +307,13 @@ impl Browser {
         let now = std::time::Instant::now();
         self.reconnects.retain(|t| now.duration_since(*t).as_secs() < RECONNECT_SECS);
         let again = self.live() && self.reconnects.len() < RECONNECTS;
-        *self.host.borrow_mut() = None;
-        self.watched.clear();
-        self.sized.clear();
+        if self.live() {
+            if let Some(media) = &self.media {
+                media.borrow_mut().browser_reset();
+            }
+            self.latch_set = false;
+            self.ui_inbox.clear();
+        }
         self.ui_reset();
         if again {
             self.reconnects.push(now);
@@ -326,7 +328,7 @@ impl Browser {
     }
 
     fn live(&self) -> bool {
-        matches!(self.conn, Conn::Live { .. })
+        matches!(self.conn, Conn::Linked { handshake: Handshake::Accepted, .. })
     }
 
     /// Ask the daemon for the host, once, on a thread of its own.
@@ -354,11 +356,21 @@ impl Browser {
         let host = SendRight::look_up(service).map_err(|e| format!("looking up its Mach service {service}: {e}"))?;
         let port = RecvPort::new().map_err(|e| format!("making the app's receive port: {e}"))?;
         let mine = port.make_send().map_err(|e| format!("making a send right to the app's port: {e}"))?;
-        let inbox = self.inbox.clone();
+        let inbox = Rc::new(RefCell::new(Inbox::default()));
+        let receiver = inbox.clone();
         let (wake, alloc, a) = (self.wake.clone(), self.alloc, self.shared);
         let handler: harness_mach::Handler = blaze_own::Box::new_in(
             move |m: Result<Msg<&[u8]>, harness_mach::Error>| {
-                let mut i = inbox.borrow_mut();
+                let mut i = receiver.borrow_mut();
+                if i.broke.is_some() {
+                    return;
+                }
+                if i.downs.len() >= MAX_PENDING_MESSAGES {
+                    i.broke = Some("browser host message queue full".to_owned());
+                    drop(i);
+                    wake();
+                    return;
+                }
                 match m {
                     Ok(Msg { body, ports }) => match proto::decode::<AppDown>(body, a) {
                         Ok(d) => i.downs.push((d, ports.into_iter().collect())),
@@ -377,11 +389,13 @@ impl Browser {
         // would hold the pane (it opens nothing while one is) forever.
         self.opening.clear();
         self.ext_req = None;
+        // Hello resets every host watch, even if a send failed midway through the previous frame's watch list.
+        self.watched.clear();
+        self.sized.clear();
         self.ui_reset();
-        host.send(&proto::encode(&AppUp::Hello { schema: harness_proto::SCHEMA }, a), &[&mine], alloc)
+        host.send(proto::encode(&AppUp::Hello { schema: harness_proto::SCHEMA }, a).as_slice(), &[&mine], alloc)
             .map_err(|e| format!("sending hello to {service}: {e}"))?;
-        *self.host.borrow_mut() = Some(host);
-        self.conn = Conn::Live { _source: source };
+        self.conn = Conn::Linked { _source: source, host: Rc::new(host), inbox, handshake: Handshake::AwaitingHello };
         Ok(())
     }
 }
@@ -456,7 +470,7 @@ fn address(typed: &str) -> String {
         let q: String = t
             .bytes()
             .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
                 b' ' => "+".into(),
                 _ => format!("%{b:02X}"),
             })
@@ -474,7 +488,16 @@ fn set_if<T: ComponentId + PartialEq + Clone>(e: EntityView<'_>, v: T) {
 impl App {
     /// Shown into from `set_media`: Media holds the views' rings.
     pub(in crate::app) fn browser_media(&mut self, media: Rc<RefCell<Media>>) {
-        self.browser.media = Some(media);
+        if let Some(old) = self.browser.media.replace(media.clone()) {
+            if Rc::ptr_eq(&old, &media) {
+                return;
+            }
+            old.borrow_mut().browser_reset();
+        }
+        // A new renderer has none of the old rings. Let the next paint request fresh ones for visible views.
+        for view in core::mem::take(&mut self.browser.watched) {
+            self.browser.up(&AppUp::Watch { view, on: false });
+        }
         self.browser.latch_set = false;
     }
 
@@ -563,7 +586,7 @@ impl App {
         }
         let (line, path) = match target.split_once(':') {
             Some((n, rest)) if rest.starts_with('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (n.parse::<u32>().ok(), rest),
-            _ => (None, target),
+            Some(_) | None => (None, target),
         };
         if target.starts_with("https://") || target.starts_with("http://") || target.starts_with("file://") {
             self.web_open(target);
@@ -677,7 +700,7 @@ impl App {
             let there = !b.closed.contains_key(&v) && (b.views.contains_key(&v) || !b.listed);
             match url {
                 Some(url) if !there => self.web_open(url),
-                _ => self.web_show(v),
+                Some(_) | None => self.web_show(v),
             }
             return;
         }
@@ -760,7 +783,7 @@ impl App {
                 self.poke();
                 None
             }
-            _ => {
+            Some(UiState::Want | UiState::Opening(_) | UiState::Failed(_)) | None => {
                 if new {
                     // Not linked yet: the next frame asks for the link (`browser_frame_start`), and a later call opens it.
                     self.poke();
@@ -774,7 +797,7 @@ impl App {
     pub(super) fn ui_failed(&self, key: &str) -> Option<&str> {
         match &self.browser.ui.get(key)?.state {
             UiState::Failed(why) => Some(why.as_str()),
-            _ => None,
+            UiState::Want | UiState::Opening(_) | UiState::Open(_) => None,
         }
     }
 
@@ -805,7 +828,7 @@ impl App {
     /// ui.Browser node's picture key, pointer shape and plate (and a card's title, address and hairline).
     pub(super) fn browser_frame_start(&mut self, dt: f32) {
         let mut nodes: Vec<(u64, BrowserView)> = Vec::new(); // alloc: this frame's browser nodes
-        self.world.new_query::<&BrowserView>().each_entity(|e, bv| nodes.push((*e.id(), bv.clone())));
+        self.world.new_query::<&BrowserView>().each_entity(|e, bv| nodes.push((e.id().0, bv.clone())));
         if core::mem::take(&mut self.browser.lost) {
             // The host that held the pane's page is gone, and another's views are numbered from one again.
             let s = self.web();
@@ -817,7 +840,7 @@ impl App {
         }
         let answer = match &self.browser.conn {
             Conn::Asking(rx) => Some(rx.try_recv()),
-            _ => None,
+            Conn::Idle | Conn::Linked { .. } | Conn::Failed(_) => None,
         };
         match answer {
             Some(Ok(Ok(service))) => {
@@ -831,8 +854,8 @@ impl App {
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
-        self.browser_latch_sink();
         self.browser_drain();
+        self.browser_latch_sink();
         self.browser_fold(dt);
         // The pane shows its view.
         let s = self.web();
@@ -870,13 +893,17 @@ impl App {
             return;
         }
         let Some(media) = self.browser.media.clone() else { return };
-        let (host, errors) = (self.browser.host.clone(), self.browser.latch_errors.clone());
-        let (alloc, a) = (self.browser.alloc, self.browser.shared);
+        let Conn::Linked { host, inbox, handshake: Handshake::Accepted, .. } = &self.browser.conn else { return };
+        let (host, inbox) = (Rc::downgrade(host), inbox.clone());
+        let (alloc, a, wake) = (self.browser.alloc, self.browser.shared, self.browser.wake.clone());
         media.borrow_mut().set_browser_latch(Box::new(move |view, generation, slot| {
-            if let Some(h) = host.borrow().as_ref()
-                && let Err(e) = h.send(&proto::encode(&AppUp::Latched { view, generation, slot }, a), &[], alloc)
-            {
-                errors.borrow_mut().push(format!("the harness browser's link broke sending latched for view {view}: {e}"));
+            let Some(h) = host.upgrade() else { return };
+            if inbox.borrow().broke.is_some() {
+                return;
+            }
+            if let Err(e) = h.send(proto::encode(&AppUp::Latched { view, generation, slot }, a).as_slice(), &[], alloc) {
+                inbox.borrow_mut().broke = Some(format!("the harness browser's link broke sending latched for view {view}: {e}"));
+                wake();
             }
         }));
         self.browser.latch_set = true;
@@ -884,13 +911,12 @@ impl App {
 
     /// Handle what the host sent since the last frame.
     fn browser_drain(&mut self) {
-        let (downs, broke) = {
-            let mut i = self.browser.inbox.borrow_mut();
-            (core::mem::take(&mut i.downs), i.broke.take())
-        };
-        let latch: Vec<String> = core::mem::take(&mut *self.browser.latch_errors.borrow_mut());
-        if let Some(why) = broke.or_else(|| latch.into_iter().next()) {
+        let Conn::Linked { inbox, .. } = &self.browser.conn else { return };
+        let Inbox { downs, broke } = core::mem::take(&mut *inbox.borrow_mut());
+        if let Some(why) = broke {
             self.browser.fail(why);
+            self.poke_why("browser");
+            return;
         }
         if downs.is_empty() {
             return;
@@ -899,20 +925,17 @@ impl App {
         let media = self.browser.media.clone();
         for (d, ports) in downs {
             self.browser_down(d, ports, media.as_ref());
+            // A reply sent while handling this message may have broken the link.
+            if !self.browser.live() {
+                break;
+            }
         }
     }
 
     /// A host other than the one the app last knew answered (the old one crashed or was restarted, and the daemon
-    /// started another): forget the old host's views, their pictures included, and let the pane go of its page.
-    fn browser_new_host(&mut self, media: Option<&Rc<RefCell<Media>>>) {
+    /// started another): forget its view numbers. The rings were already dropped when the link broke.
+    fn browser_new_host(&mut self) {
         let b = &mut self.browser;
-        let old: BTreeSet<u64> = b.views.keys().chain(b.opened.values()).chain(b.closed.keys()).chain(b.popup.iter()).copied().collect();
-        if let Some(m) = media {
-            let mut m = m.borrow_mut();
-            for v in &old {
-                m.browser_forget(*v);
-            }
-        }
         b.views.clear();
         b.listed = false;
         b.opened.clear();
@@ -946,10 +969,33 @@ impl App {
 
     fn browser_down(&mut self, d: AppDown, ports: Vec<SendRight>, media: Option<&Rc<RefCell<Media>>>) {
         let b = &mut self.browser;
+        if !ports.is_empty() && !matches!(&d, AppDown::Ring { .. }) {
+            b.fail(format!("the harness browser sent {} ports with a message other than a ring", ports.len()));
+            return;
+        }
+        if !b.live() && !matches!(&d, AppDown::Hello { .. }) {
+            let why = if let AppDown::Error { req: None, error } = &d {
+                format!("the harness browser refused hello: {error}")
+            } else {
+                "the harness browser sent a message before hello".into()
+            };
+            b.fail(why);
+            return;
+        }
         match d {
-            AppDown::Hello { pid, .. } => {
+            AppDown::Hello { schema, pid } => {
+                if b.live() {
+                    b.fail("the harness browser sent a second hello".into());
+                    return;
+                }
+                if schema != harness_proto::SCHEMA {
+                    b.fail(format!("the harness browser speaks schema {schema}, expected {}", harness_proto::SCHEMA));
+                    return;
+                }
+                let Conn::Linked { handshake, .. } = &mut b.conn else { return };
+                *handshake = Handshake::Accepted;
                 if b.host_pid.replace(pid).is_some_and(|old| old != pid) {
-                    self.browser_new_host(media);
+                    self.browser_new_host();
                 }
             }
             AppDown::Views { views } => {
@@ -957,7 +1003,7 @@ impl App {
                 b.listed = true;
                 // Whatever the app held that the host no longer lists is gone with it. The host lists a view before it
                 // answers its open (host.rs `open`), so a view just opened is never mistaken for a gone one.
-                let gone: Vec<u64> = b.opened.values().chain(b.popup.iter()).chain(b.watched.iter()).copied().filter(|v| !b.views.contains_key(v)).collect(); // alloc: rarely any
+                let gone: BTreeSet<u64> = b.opened.values().chain(b.popup.iter()).chain(b.watched.iter()).copied().filter(|v| !b.views.contains_key(v)).collect(); // alloc: rarely any
                 b.opened.retain(|_, v| b.views.contains_key(v));
                 if b.popup.is_some_and(|p| !b.views.contains_key(&p)) {
                     b.popup = None;
@@ -998,9 +1044,8 @@ impl App {
                 }
             }
             AppDown::Frame { view, generation, slot, seq } => {
-                if let Some(media) = media
-                    && let Err(e) = media.borrow_mut().browser_frame(view, generation, slot, seq)
-                {
+                let Some(media) = media else { return };
+                if let Err(e) = media.borrow_mut().browser_frame(view, generation, slot, seq) {
                     b.errors.insert(view, format!("the harness browser's frames: {e}"));
                 }
             }
@@ -1025,7 +1070,7 @@ impl App {
                 Some(Opening::Ui(key)) => match b.ui.get_mut(&key) {
                     Some(u) if u.state == UiState::Opening(req) => u.state = UiState::Open(view),
                     // Asked for at a url it no longer has (or no longer asked for at all): a newer open stands in for it.
-                    _ => b.up(&AppUp::Close { view }),
+                    Some(_) | None => b.up(&AppUp::Close { view }),
                 },
                 None => {}
             },
@@ -1051,7 +1096,13 @@ impl App {
                     b.extensions = Some(extensions.into_iter().collect());
                 }
             }
-            AppDown::Message { view, msg } => b.ui_inbox.push((view, owned(&msg))),
+            AppDown::Message { view, msg } => {
+                if b.ui_inbox.len() >= MAX_PENDING_MESSAGES {
+                    b.fail(format!("browser UI message queue full for view {view}"));
+                    return;
+                }
+                b.ui_inbox.push((view, owned(&msg)));
+            }
             AppDown::Link { view, url } => {
                 // A UI view's page went for a link outside it: the link opens where a chat's would.
                 eprintln!("harness-native: browser: UI view {view} opens {url}");
@@ -1069,7 +1120,7 @@ impl App {
                             u.state = UiState::Failed(error);
                         }
                     }
-                    _ => b.note = Some(error),
+                    Some((_, Opening::Pane | Opening::Popup)) | None => b.note = Some(error),
                 }
             }
         }
@@ -1161,7 +1212,7 @@ impl App {
         let v = View::of(e);
         // The pane's page and a UI view's node draw the page at their own box (the page is resized to it, and takes
         // the pointer); a card shows a page at the page's size, scaled to it.
-        let own = Some(*e.id()) == self.web_page() || view.is_some_and(|v| self.browser.is_ui(v));
+        let own = Some(e.id().0) == self.web_page() || view.is_some_and(|v| self.browser.is_ui(v));
         if let Some(pic) = v.part("pic") {
             set_if(pic.entity(), Surface { key: view.map_or(0, mb::key), cover: i32::from(!own) });
             let shape = view.and_then(|v| self.browser.cursors.get(&v).copied()).unwrap_or(Pointer::Arrow);
@@ -1176,8 +1227,11 @@ impl App {
             return;
         }
         // A card (hn.GenBrowser): its shape follows the page's, its press opens the pane on it.
-        if let Some(i) = info.filter(|i| i.size[0] > 0 && i.size[1] > 0) {
-            set_if(e, harness_native_ui_layout_api::Aspect { ratio: i.size[0] as f32 / i.size[1] as f32 });
+        if let Some([width, height]) = info.map(|i| i.size) {
+            if width > 0 && height > 0 {
+                let ratio = crate::app::scalar(f64::from(width) / f64::from(height));
+                set_if(e, harness_native_ui_layout_api::Aspect { ratio });
+            }
         }
         let Some(card) = e.parent().map(View::of).filter(|c| c.part("meta").is_some()) else { return };
         if let Some(v) = view {
@@ -1223,10 +1277,10 @@ impl App {
             } else {
                 bar.entity().try_cloned::<&Size>().map(|s| Size { h: Sizing::fixed(0.0), ..s })
             };
-            if let Some(want) = want
-                && bar.entity().try_cloned::<&Size>() != Some(want)
-            {
-                bar.set(want);
+            if let Some(want) = want {
+                if bar.entity().try_cloned::<&Size>() != Some(want) {
+                    bar.set(want);
+                }
             }
             for (part, glyph) in
                 [("back", BACK_ICON), ("forward", FORWARD_ICON), ("reload", RELOAD_ICON), ("ext", EXT_ICON), ("close", CLOSE_ICON)]
@@ -1256,7 +1310,7 @@ impl App {
         let hovered: Vec<u64> = w
             .entity_named(APP)
             .target(Hovered::id(), 0)
-            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(4).map(|n| *n.id()).collect())
+            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(4).map(|n| n.id().0).collect())
             .unwrap_or_default();
         view::for_each_of(holder, floats, |f, view, _| {
             if view == 0 {
@@ -1323,17 +1377,17 @@ impl App {
         let mut shown: BTreeSet<u64> = BTreeSet::new();
         let mut boxes: Vec<(u64, Laid)> = Vec::new(); // alloc: this frame's sized views, the pane's and the UI views'
         let mut nodes = Vec::new();
-        w.new_query::<&BrowserView>().each_entity(|e, _| nodes.push(*e.id()));
+        w.new_query::<&BrowserView>().each_entity(|e, _| nodes.push(e.id().0));
         for n in nodes {
             let e = w.entity_from_id(n);
             let Some(view) = self.node_view(e).filter(|v| *v != 0) else { continue };
             let pane = Some(n) == pane_page;
             if d.surface_keys.contains(&mb::key(view)) || (pane && open) {
                 shown.insert(view);
-                if (pane || self.browser.is_ui(view))
-                    && let Some(l) = View::of(e).part("pic").and_then(|p| p.entity().try_cloned::<&Laid>())
-                {
-                    boxes.push((view, l));
+                if pane || self.browser.is_ui(view) {
+                    if let Some(l) = View::of(e).part("pic").and_then(|p| p.entity().try_cloned::<&Laid>()) {
+                        boxes.push((view, l));
+                    }
                 }
             }
         }
@@ -1351,7 +1405,8 @@ impl App {
             self.browser.up(&AppUp::Watch { view, on: true });
         }
         for (view, l) in boxes.into_iter().filter(|(_, l)| l.w >= 1.0 && l.h >= 1.0) {
-            let at = (l.w.round() as u32, l.h.round() as u32, scale.to_bits());
+            let pixels = |size: f32| u32::try_from(crate::app::whole(size.round())).unwrap_or(u32::MAX);
+            let at = (pixels(l.w), pixels(l.h), scale.to_bits());
             if self.browser.sized.get(&view) != Some(&at) {
                 self.browser.sized.insert(view, at);
                 self.browser.up(&AppUp::Resize { view, w: at.0, h: at.1, scale });
@@ -1367,7 +1422,7 @@ impl App {
         let w = self.world.world_ref();
         let hit = w.entity_named(APP).target(Hovered::id(), 0)?;
         let node = core::iter::successors(Some(hit), |n| n.parent()).take(4).find(|n| n.has(BrowserView::id()))?;
-        let id = *node.id();
+        let id = node.id().0;
         let live = Some(id) == self.web_page()
             || node.has(BrowserFocus::id())
             || self.node_view(node).is_some_and(|v| self.browser.popup == Some(v) || self.browser.is_ui(v));
@@ -1420,14 +1475,15 @@ impl App {
             Button::Left => 0,
             Button::Middle => 1,
             Button::Right => 2,
-            _ => return false,
+            Button::None | Button::WheelUp | Button::WheelDown => return false,
         };
         if let Some((node, view, l)) = self.browser_under() {
             self.browser.url = None;
             self.browser.menu = false;
             self.browser_focus(Some(node));
             self.browser.grab = Some((node, view));
-            self.browser_pointer(view, l, PointerKind::Down, button, clicks.clamp(1, 255) as u8, m);
+            let clicks = u8::try_from(clicks.max(1)).unwrap_or(u8::MAX);
+            self.browser_pointer(view, l, PointerKind::Down, button, clicks, m);
             return true;
         }
         let w = self.world.world_ref();
@@ -1436,7 +1492,7 @@ impl App {
             let Some(target) = pane.part(part).map(|p| p.id()) else { return false };
             w.entity_named(APP)
                 .target(Hovered::id(), 0)
-                .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(12).any(|n| *n.id() == target))
+                .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(12).any(|n| n.id().0 == target))
         };
         let (on_menu, on_bar) = (on("menu"), on("bar"));
         if !on_menu && !on_bar {
@@ -1455,10 +1511,10 @@ impl App {
         let button = match b {
             Button::Middle => 1,
             Button::Right => 2,
-            _ => 0,
+            Button::Left | Button::None | Button::WheelUp | Button::WheelDown => 0,
         };
         if let Some(l) = self.browser_box(node) {
-            let clicks = self.press.0.clamp(1, 255) as u8;
+            let clicks = u8::try_from(self.press.0.max(1)).unwrap_or(u8::MAX);
             self.browser_pointer(view, l, PointerKind::Up, button, clicks, m);
         }
         true
@@ -1598,7 +1654,10 @@ impl App {
         let Some(view) = self.focused_view() else { return false };
         let ev = match text {
             Some(s) if !s.is_empty() => {
-                let n = s.encode_utf16().count() as u32;
+                let Ok(n) = u32::try_from(s.encode_utf16().count()) else {
+                    eprintln!("harness-native: browser composition exceeds the UTF-16 selection range");
+                    return false;
+                };
                 self.browser.marked = Some(s.to_owned());
                 Ime::Set { text: self.browser.text(s), sel: [n, n], replace: None }
             }
@@ -1629,7 +1688,7 @@ impl App {
         let view = self.focused_view()?;
         let l = self.browser_box(self.browser.focus?)?;
         let z = self.zoom();
-        Some(self.browser.ime_rect.get(&view).map(|r| [(l.x + r[0]) * z, (l.y + r[1]) * z, r[2] * z, r[3] * z]))
+        Some(self.browser.ime_rect.get(&view).map(|&[x, y, w, h]| [(l.x + x) * z, (l.y + y) * z, w * z, h * z]))
     }
 }
 

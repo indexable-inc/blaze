@@ -31,6 +31,7 @@
 
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
+use blaze_own::blaze_int::{Cast, Narrowed, idx, len32};
 use crate::guarded::{GuardedString, GuardedVec};
 
 use crate::{
@@ -90,6 +91,9 @@ const FIELDS: [&str; 3] = ["clang_version_text", "macos_product_version", "macos
 /// Why the pins file, probe RPC frame, or log cannot be read: each names the part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShimError {
+    Utf8 { field: &'static str, at: usize, source: core::str::Utf8Error },
+    Length { field: &'static str, source: Narrowed },
+    PinsLengthOverflow { field: &'static str },
     /// The pins file does not start with either head.
     PinsHead,
     /// A field of the pins file is missing, out of order, or its length is wrong.
@@ -113,6 +117,9 @@ pub enum ShimError {
 impl core::fmt::Display for ShimError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            ShimError::Utf8 { field, at, source } => write!(f, "fact shim {field} at byte {at}: {source}"),
+            ShimError::Length { field, source } => write!(f, "fact shim {field} length: {source}"),
+            ShimError::PinsLengthOverflow { field } => write!(f, "fact shim pin `{field}` length exceeds usize"),
             ShimError::PinsHead => write!(f, "the fact shim's {PINS_FILE} file has no `blaze fact pins` head (D112)"),
             ShimError::PinsField { field } => write!(f, "the fact shim's {PINS_FILE} file: field `{field}` is missing or malformed (D112)"),
             ShimError::PinsTrailing => write!(f, "the fact shim's {PINS_FILE} file has bytes after its last field (D112)"),
@@ -128,15 +135,25 @@ impl core::fmt::Display for ShimError {
 
 const PROBES_HEAD: &[u8] = b"blaze fact probes 1\n";
 
+fn probe_host(host: &str, count: usize) -> bool {
+    // native_facts::prepare uses ("", Table::EMPTY) for a run without probes.
+    (host.is_empty() && count == 0) || facts::valid_target(host)
+}
+
 /// Encodes `host` and `table` (the sorted keyed `rustc` probe table from `ScriptSetup`) for
 /// `blaze-fact-shim` to answer `autocfg` and try-compile probes without host `rustc` (Rule 1).
 pub fn encode_probes(host: &str, table: &Table<'_>, out: &mut GuardedVec<'_, u8>) {
     out.extend_from_slice(PROBES_HEAD);
+    // The infallible writer's invalid frame is the header alone. The decoder
+    // must reject it, never accept a truncated table or a second host line.
+    let Ok(count) = u32::try_from(table.rows.len()) else { return };
+    if !probe_host(host, table.rows.len()) {
+        return;
+    }
     out.extend_from_slice(host.as_bytes());
     out.push(b'\n');
-    let count = u32::try_from(table.rows.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
-    for row in table.rows.iter().take(usize::try_from(count).unwrap_or(0)) {
+    for row in table.rows {
         out.extend_from_slice(&row.key.0);
         out.push(u8::from(row.accepted));
     }
@@ -147,24 +164,29 @@ pub fn decode_probes<'b, 'a>(bytes: &'b [u8]) -> Result<(&'b str, GuardedVec<'a,
     let rest = bytes.strip_prefix(PROBES_HEAD).ok_or(ShimError::Probes)?;
     let nl = rest.iter().position(|&b| b == b'\n').ok_or(ShimError::Probes)?;
     let host_bytes = rest.get(..nl).ok_or(ShimError::Probes)?;
-    let host = core::str::from_utf8(host_bytes).map_err(|_| ShimError::Probes)?;
-    let after_host = rest.get(nl + 1..).ok_or(ShimError::Probes)?;
-    let count_bytes: [u8; 4] = after_host.get(..4).and_then(|s| s.try_into().ok()).ok_or(ShimError::Probes)?;
-    let count = usize::try_from(u32::from_le_bytes(count_bytes)).map_err(|_| ShimError::Probes)?;
-    let body = after_host.get(4..).ok_or(ShimError::Probes)?;
+    let host = core::str::from_utf8(host_bytes)
+        .map_err(|source| ShimError::Utf8 { field: "probe host", at: PROBES_HEAD.len(), source })?;
+    let mut body = rest.get(nl + 1..).ok_or(ShimError::Probes)?;
+    let count = read_u32(&mut body, ShimError::Probes)?;
     let expected = count.checked_mul(33).ok_or(ShimError::Probes)?;
-    if body.len() != expected {
+    if body.len() != expected || !probe_host(host, count) {
         return Err(ShimError::Probes);
     }
-    let mut rows = GuardedVec::with_capacity(count);
-    for chunk in body.chunks_exact(33) {
-        let key: [u8; 32] = chunk.get(..32).and_then(|s| s.try_into().ok()).ok_or(ShimError::Probes)?;
-        let accepted = match chunk.get(32).copied() {
+    let mut rows: GuardedVec<'a, Row> = GuardedVec::with_capacity(count);
+    for mut chunk in body.chunks_exact(33) {
+        let key = read_array(&mut chunk, ShimError::Probes)?;
+        let accepted = match chunk.first().copied() {
             Some(0) => false,
             Some(1) => true,
-            _ => return Err(ShimError::Probes),
+            Some(_) | None => return Err(ShimError::Probes),
         };
-        rows.push(Row { key: ContentId(key), accepted });
+        let key = ContentId(key);
+        // Table::answer binary-searches these rows. Identical repeated pins
+        // are harmless, but a conflicting answer must never depend on position.
+        if rows.last().is_some_and(|prev| prev.key > key || (prev.key == key && prev.accepted != accepted)) {
+            return Err(ShimError::Probes);
+        }
+        rows.push(Row { key, accepted });
     }
     Ok((host, rows))
 }
@@ -255,9 +277,9 @@ pub fn ask_rustc_probe<'a>(
 ) -> Reply<'a> {
     match probe_ask::classify(args, alloc) {
         Err(refused) => {
-            let mut digits = [0; 20];
-            let at = decimal(refused.at, &mut digits);
-            refuse_rustc_probe(args, &["argument ", at, ": ", refused.why.words()], alloc)
+            let mut at = GuardedString::new_in(alloc);
+            decimal(refused.at, &mut at);
+            refuse_rustc_probe(args, &["argument ", at.as_str(), ": ", refused.why.words()], alloc)
         }
         Ok(Ask::Version { verbose }) => {
             let subject = with alloc = alloc { facts::subject(&facts::Fact::RustcVersion { verbose }) };
@@ -333,28 +355,26 @@ pub fn encode_pins(pins: Option<&Pins<'_>>, out: &mut GuardedString<'_>) {
     };
     out.push_str(PINS_HEAD);
     let values = [pins.clang_version_text, pins.macos_product_version, pins.macos_build_version];
-    let mut digits = [0; 20];
     for (name, value) in FIELDS.iter().zip(values) {
         out.push_str(name);
         out.push(' ');
-        out.push_str(decimal(value.len(), &mut digits));
+        decimal(value.len(), out);
         out.push('\n');
         out.push_str(value);
         out.push('\n');
     }
 }
 
-fn decimal(mut n: usize, digits: &mut [u8; 20]) -> &str {
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+fn decimal(n: usize, out: &mut GuardedString<'_>) {
+    let mut place = 1;
+    while place <= n / 10 {
+        place *= 10;
     }
-    core::str::from_utf8(&digits[at..]).expect("decimal digits are ASCII")
+    while place != 0 {
+        // The remainder is a single decimal digit.
+        out.push(char::from(b'0' + Cast::<usize, u8>::truncate(n / place % 10)));
+        place /= 10;
+    }
 }
 
 /// The pins a pins file holds; `None` for the no-pins file.
@@ -371,14 +391,21 @@ pub fn decode_pins(text: &str) -> Result<Option<Pins<'_>>, ShimError> {
         if name != field {
             return Err(bad);
         }
-        let len: usize = len.parse().map_err(|_| bad)?;
+        let len = len.parse::<usize>().map_err(|error| {
+            if error.kind() == &core::num::IntErrorKind::PosOverflow {
+                ShimError::PinsLengthOverflow { field }
+            } else {
+                bad
+            }
+        })?;
         *slot = after.get(..len).ok_or(bad)?;
         rest = after.get(len..).and_then(|r| r.strip_prefix('\n')).ok_or(bad)?;
     }
     if !rest.is_empty() {
         return Err(ShimError::PinsTrailing);
     }
-    Ok(Some(Pins { clang_version_text: values[0], macos_product_version: values[1], macos_build_version: values[2] }))
+    let [clang_version_text, macos_product_version, macos_build_version] = values;
+    Ok(Some(Pins { clang_version_text, macos_product_version, macos_build_version }))
 }
 
 /// What the shim prints and exits with for one question, and the log's subject.
@@ -416,13 +443,18 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
     };
     let refuse = |why: core::fmt::Arguments<'_>, subject| -> Reply<'a> {
         use core::fmt::Write;
-        let mut stderr = GuardedString::new_in(alloc);
-        let _ = write!(stderr, "{SHIM_NAME}: `{name}");
+        let mut stderr = GuardedString::from_str_in(SHIM_NAME, alloc);
+        stderr.push_str(": `");
+        stderr.push_str(name);
         for arg in args {
             stderr.push(' ');
             stderr.push_str(arg);
         }
-        let _ = writeln!(stderr, "` refused (D112 interim, rule 3): {why}");
+        stderr.push_str("` refused (D112 interim, rule 3): ");
+        if stderr.write_fmt(why).is_err() {
+            stderr.push_str(" [could not format refusal]");
+        }
+        stderr.push('\n');
         Reply { code: REFUSED_CODE, stdout: GuardedString::new_in(alloc), stderr, answered: false, subject }
     };
     let Some(fact) = question else {
@@ -462,18 +494,19 @@ pub fn log_entry(reply: &Reply<'_>, out: &mut GuardedVec<'_, u8>) {
 /// The log's entries in the order written: (answered, subject).
 pub fn log_entries<'l, 'a>(log: &'l [u8], alloc: Alloc<'a>) -> Result<GuardedVec<'a, (bool, &'l str)>, ShimError> {
     let mut out = GuardedVec::new_in(alloc);
-    let mut at = 0;
-    while at < log.len() {
-        let bad = ShimError::LogEntry { at };
-        let answered = match log[at] {
+    let mut rest = log;
+    while let Some((&tag, body)) = rest.split_first() {
+        let bad = ShimError::LogEntry { at: log.len() - rest.len() };
+        let answered = match tag {
             b'a' => true,
             b'r' => false,
             _ => return Err(bad),
         };
-        let end = log[at + 1..].iter().position(|b| *b == 0).ok_or(bad)? + at + 1;
-        let subject = core::str::from_utf8(&log[at + 1..end]).map_err(|_| bad)?;
+        let end = body.iter().position(|b| *b == 0).ok_or(bad)?;
+        let subject = core::str::from_utf8(body.get(..end).ok_or(bad)?)
+            .map_err(|source| ShimError::Utf8 { field: "log subject", at: log.len() - body.len(), source })?;
         out.push((answered, subject));
-        at = end + 1;
+        rest = body.get(end + 1..).ok_or(bad)?;
     }
     Ok(out)
 }
@@ -498,19 +531,12 @@ pub fn encode_rpc_ready(ready: &RpcReady, out: &mut GuardedVec<'_, u8>) {
 
 /// Decodes [`RpcReady`] written by [`encode_rpc_ready`].
 pub fn decode_rpc_ready(bytes: &[u8]) -> Result<RpcReady, ShimError> {
-    let rest = bytes.strip_prefix(RPC_READY_HEAD).ok_or(ShimError::RpcReady)?;
+    let mut rest = bytes.strip_prefix(RPC_READY_HEAD).ok_or(ShimError::RpcReady)?;
     if rest.len() != RPC_TOKEN_LEN + 8 {
         return Err(ShimError::RpcReady);
     }
-    let token: [u8; RPC_TOKEN_LEN] = rest
-        .get(..RPC_TOKEN_LEN)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcReady)?;
-    let timeout_bytes: [u8; 8] = rest
-        .get(RPC_TOKEN_LEN..RPC_TOKEN_LEN + 8)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcReady)?;
-    let timeout_ms = u64::from_le_bytes(timeout_bytes);
+    let token = read_array(&mut rest, ShimError::RpcReady)?;
+    let timeout_ms = u64::from_le_bytes(read_array(&mut rest, ShimError::RpcReady)?);
     if timeout_ms == 0 {
         return Err(ShimError::RpcReady);
     }
@@ -536,7 +562,7 @@ pub fn encode_rpc_doorbell(token: &[u8; RPC_TOKEN_LEN], id: &str, out: &mut Guar
     if !valid_rpc_id(id) {
         return Err(ShimError::RpcDoorbell);
     }
-    let id_len = u8::try_from(id.len()).map_err(|_| ShimError::RpcDoorbell)?;
+    let id_len = Cast::<usize, u8>::narrow(id.len()).map_err(|source| ShimError::Length { field: "doorbell id", source })?;
     out.push(DOORBELL_PROBE);
     out.extend_from_slice(token);
     out.push(id_len);
@@ -572,12 +598,10 @@ pub fn decode_rpc_doorbell(buf: &[u8]) -> Result<Option<(RpcDoorbell<'_>, usize)
     if buf.get(total - 1) != Some(&b'\n') {
         return Err(ShimError::RpcDoorbell);
     }
-    let token: [u8; RPC_TOKEN_LEN] = buf
-        .get(1..1 + RPC_TOKEN_LEN)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcDoorbell)?;
+    let mut frame = buf.get(1..).ok_or(ShimError::RpcDoorbell)?;
+    let token = read_array(&mut frame, ShimError::RpcDoorbell)?;
     let id_bytes = buf.get(header_len..header_len + id_len).ok_or(ShimError::RpcDoorbell)?;
-    let id = core::str::from_utf8(id_bytes).map_err(|_| ShimError::RpcDoorbell)?;
+    let id = core::str::from_utf8(id_bytes).map_err(|source| ShimError::Utf8 { field: "doorbell id", at: header_len, source })?;
     if !valid_rpc_id(id) {
         return Err(ShimError::RpcDoorbell);
     }
@@ -595,16 +619,21 @@ pub struct ProbeRpcRequest<'a, 'b> {
 }
 
 fn push_bytes_u32(bytes: &[u8], out: &mut GuardedVec<'_, u8>) -> Result<(), ShimError> {
-    let len = u32::try_from(bytes.len()).map_err(|_| ShimError::RpcRequest)?;
+    let len = len32(bytes.len()).map_err(|source| ShimError::Length { field: "request payload", source })?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(bytes);
     Ok(())
 }
 
-fn read_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<usize, ShimError> {
-    let raw: [u8; 4] = cur.get(..4).and_then(|s| s.try_into().ok()).ok_or(err)?;
-    *cur = cur.get(4..).ok_or(err)?;
-    usize::try_from(u32::from_le_bytes(raw)).map_err(|_| err)
+fn read_array<const N: usize>(cur: &mut &[u8], err: ShimError) -> Result<[u8; N], ShimError> {
+    let mut bytes = [0; N];
+    bytes.copy_from_slice(cur.get(..N).ok_or(err)?);
+    *cur = cur.get(N..).ok_or(err)?;
+    Ok(bytes)
+}
+
+fn read_u32(cur: &mut &[u8], err: ShimError) -> Result<usize, ShimError> {
+    Ok(idx(u32::from_le_bytes(read_array(cur, err)?)))
 }
 
 fn read_bytes_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<&'b [u8], ShimError> {
@@ -614,9 +643,10 @@ fn read_bytes_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<&'b [u8], Sh
     Ok(bytes)
 }
 
-fn read_str_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<&'b str, ShimError> {
-    let bytes = read_bytes_u32(cur, err)?;
-    core::str::from_utf8(bytes).map_err(|_| err)
+fn read_str_u32<'b>(cur: &mut &'b [u8], total: usize, field: &'static str) -> Result<&'b str, ShimError> {
+    let bytes = read_bytes_u32(cur, ShimError::RpcRequest)?;
+    let at = total - cur.len() - bytes.len();
+    core::str::from_utf8(bytes).map_err(|source| ShimError::Utf8 { field, at, source })
 }
 
 /// Encodes a probe RPC request into `out`.
@@ -631,27 +661,33 @@ pub fn encode_probe_rpc_request(
     if args.len() > MAX_RPC_ARGS || env.len() > MAX_RPC_ENV {
         return Err(ShimError::RpcRequest);
     }
-    let start = out.len();
+    // Bound all fields before writing anything, including the two counts and
+    // each length prefix. The frame cap also bounds each field to u32.
+    let mut size = RPC_REQ_MAGIC.len() + RPC_TOKEN_LEN + 1 + 4 + 4;
+    for len in args.iter().map(|arg| arg.len())
+        .chain(env.iter().flat_map(|(k, v)| [k.len(), v.len()]))
+        .chain(core::iter::once(snippet.len()))
+    {
+        size = size.checked_add(4).and_then(|n| n.checked_add(len)).ok_or(ShimError::RpcRequest)?;
+        if size > MAX_RPC_REQ_BYTES {
+            return Err(ShimError::RpcRequest);
+        }
+    }
     out.extend_from_slice(RPC_REQ_MAGIC);
     out.extend_from_slice(token);
     out.push(u8::from(stdout_read));
-    let argc = u32::try_from(args.len()).map_err(|_| ShimError::RpcRequest)?;
+    let argc = len32(args.len()).map_err(|source| ShimError::Length { field: "arguments", source })?;
     out.extend_from_slice(&argc.to_le_bytes());
     for arg in args {
         push_bytes_u32(arg.as_bytes(), out)?;
     }
-    let envc = u32::try_from(env.len()).map_err(|_| ShimError::RpcRequest)?;
+    let envc = len32(env.len()).map_err(|source| ShimError::Length { field: "environment", source })?;
     out.extend_from_slice(&envc.to_le_bytes());
     for (k, v) in env {
         push_bytes_u32(k.as_bytes(), out)?;
         push_bytes_u32(v.as_bytes(), out)?;
     }
-    push_bytes_u32(snippet, out)?;
-    if out.len().saturating_sub(start) > MAX_RPC_REQ_BYTES {
-        out.truncate(start);
-        return Err(ShimError::RpcRequest);
-    }
-    Ok(())
+    push_bytes_u32(snippet, out)
 }
 
 /// Decodes a probe RPC request written by [`encode_probe_rpc_request`].
@@ -663,33 +699,29 @@ pub fn decode_probe_rpc_request<'a, 'b>(
         return Err(ShimError::RpcRequest);
     }
     let mut cur = bytes.strip_prefix(RPC_REQ_MAGIC).ok_or(ShimError::RpcRequest)?;
-    let token: [u8; RPC_TOKEN_LEN] = cur
-        .get(..RPC_TOKEN_LEN)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcRequest)?;
-    cur = cur.get(RPC_TOKEN_LEN..).ok_or(ShimError::RpcRequest)?;
+    let token = read_array(&mut cur, ShimError::RpcRequest)?;
     let stdout_read = match cur.first().copied() {
         Some(0) => false,
         Some(1) => true,
-        _ => return Err(ShimError::RpcRequest),
+        Some(_) | None => return Err(ShimError::RpcRequest),
     };
     cur = cur.get(1..).ok_or(ShimError::RpcRequest)?;
     let argc = read_u32(&mut cur, ShimError::RpcRequest)?;
-    if argc > MAX_RPC_ARGS {
+    if argc > MAX_RPC_ARGS || argc > cur.len().saturating_sub(8) / 4 {
         return Err(ShimError::RpcRequest);
     }
     let mut args = GuardedVec::with_capacity_in(argc, alloc);
     for _ in 0..argc {
-        args.push(read_str_u32(&mut cur, ShimError::RpcRequest)?);
+        args.push(read_str_u32(&mut cur, bytes.len(), "argument")?);
     }
     let envc = read_u32(&mut cur, ShimError::RpcRequest)?;
-    if envc > MAX_RPC_ENV {
+    if envc > MAX_RPC_ENV || envc > cur.len().saturating_sub(4) / 8 {
         return Err(ShimError::RpcRequest);
     }
     let mut env = GuardedVec::with_capacity_in(envc, alloc);
     for _ in 0..envc {
-        let k = read_str_u32(&mut cur, ShimError::RpcRequest)?;
-        let v = read_str_u32(&mut cur, ShimError::RpcRequest)?;
+        let k = read_str_u32(&mut cur, bytes.len(), "environment key")?;
+        let v = read_str_u32(&mut cur, bytes.len(), "environment value")?;
         env.push((k, v));
     }
     let snippet = read_bytes_u32(&mut cur, ShimError::RpcRequest)?;
@@ -712,22 +744,23 @@ pub struct ProbeRpcResponse<'b> {
 
 /// Encodes a [`ProbeRpcResponse`] into `out`.
 pub fn encode_probe_rpc_response(resp: &ProbeRpcResponse<'_>, out: &mut GuardedVec<'_, u8>) -> Result<(), ShimError> {
-    let start = out.len();
+    let header = RPC_RES_MAGIC.len() + 1 + 4 + resp.probe_key.len() + resp.digest.len() + 4 + 4;
+    let size = header.checked_add(resp.stdout.len())
+        .and_then(|n| n.checked_add(resp.stderr.len())).ok_or(ShimError::RpcResponse)?;
+    if size > MAX_RPC_RES_BYTES {
+        return Err(ShimError::RpcResponse);
+    }
+    let out_len = len32(resp.stdout.len()).map_err(|source| ShimError::Length { field: "stdout", source })?;
+    let err_len = len32(resp.stderr.len()).map_err(|source| ShimError::Length { field: "stderr", source })?;
     out.extend_from_slice(RPC_RES_MAGIC);
     out.push(u8::from(resp.answered));
     out.extend_from_slice(&resp.code.to_le_bytes());
     out.extend_from_slice(&resp.probe_key);
     out.extend_from_slice(&resp.digest);
-    let out_len = u32::try_from(resp.stdout.len()).map_err(|_| ShimError::RpcResponse)?;
     out.extend_from_slice(&out_len.to_le_bytes());
     out.extend_from_slice(resp.stdout);
-    let err_len = u32::try_from(resp.stderr.len()).map_err(|_| ShimError::RpcResponse)?;
     out.extend_from_slice(&err_len.to_le_bytes());
     out.extend_from_slice(resp.stderr);
-    if out.len().saturating_sub(start) > MAX_RPC_RES_BYTES {
-        out.truncate(start);
-        return Err(ShimError::RpcResponse);
-    }
     Ok(())
 }
 
@@ -740,25 +773,12 @@ pub fn decode_probe_rpc_response(bytes: &[u8]) -> Result<ProbeRpcResponse<'_>, S
     let answered = match cur.first().copied() {
         Some(0) => false,
         Some(1) => true,
-        _ => return Err(ShimError::RpcResponse),
+        Some(_) | None => return Err(ShimError::RpcResponse),
     };
     cur = cur.get(1..).ok_or(ShimError::RpcResponse)?;
-    let code_bytes: [u8; 4] = cur
-        .get(..4)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcResponse)?;
-    let code = i32::from_le_bytes(code_bytes);
-    cur = cur.get(4..).ok_or(ShimError::RpcResponse)?;
-    let probe_key: [u8; 32] = cur
-        .get(..32)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcResponse)?;
-    cur = cur.get(32..).ok_or(ShimError::RpcResponse)?;
-    let digest: [u8; 32] = cur
-        .get(..32)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ShimError::RpcResponse)?;
-    cur = cur.get(32..).ok_or(ShimError::RpcResponse)?;
+    let code = i32::from_le_bytes(read_array(&mut cur, ShimError::RpcResponse)?);
+    let probe_key = read_array(&mut cur, ShimError::RpcResponse)?;
+    let digest = read_array(&mut cur, ShimError::RpcResponse)?;
     let stdout = read_bytes_u32(&mut cur, ShimError::RpcResponse)?;
     let stderr = read_bytes_u32(&mut cur, ShimError::RpcResponse)?;
     if !cur.is_empty() {
@@ -769,6 +789,7 @@ pub fn decode_probe_rpc_response(bytes: &[u8]) -> Result<ProbeRpcResponse<'_>, S
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::Required;
     use crate::guarded::{GuardedString, GuardedVec};
 
     use super::{PROGRAMS, REFUSED_CODE, ShimError, ask, decode_pins, encode_pins, log_entries, log_entry};
@@ -813,9 +834,13 @@ mod tests {
         let mut log = GuardedVec::new_in(alloc);
         log_entry(&reply, &mut log);
         log_entry(&refused, &mut log);
-        let entries = log_entries(&log, alloc).expect("a whole log");
+        let entries = log_entries(&log, alloc).required("a whole log");
         assert_eq!(&*entries, &[(true, "sw_vers\n-productVersion"), (false, "sw_vers\n-productVersion")]);
         assert_eq!(log_entries(b"xsw_vers\0", alloc).err(), Some(ShimError::LogEntry { at: 0 }));
+        assert!(matches!(
+            log_entries(b"aok\0rbad\xff\0", alloc).err(),
+            Some(ShimError::Utf8 { field: "log subject", at: 5, source }) if source.valid_up_to() == 3
+        ));
         println!("fact shim: sw_vers answered 27.0.1; no pins: 127 by name");
     }
 
@@ -824,7 +849,7 @@ mod tests {
     /// cargo pkg-config pkgconf rustc sw_vers".
     #[test]
     fn every_shim_program_is_a_facts_row() {
-        assert!(PROGRAMS.is_sorted());
+        assert!(PROGRAMS.windows(2).all(|w| w[0] <= w[1]));
         for program in PROGRAMS {
             let asked = question(program, &["--version"]).or(question(program, &["-productVersion"]));
             assert!(asked.is_some(), "{program}: no form of it is a pinned fact");
@@ -916,7 +941,7 @@ mod tests {
         // Round-trip probe table encoding/decoding (and reject truncated/corrupt payloads).
         let mut encoded = GuardedVec::new_in(alloc);
         super::encode_probes(HOST, &table, &mut encoded);
-        let (decoded_host, decoded_rows) = (with alloc = alloc { super::decode_probes(encoded.as_slice()) }).expect("decode probes");
+        let (decoded_host, decoded_rows) = (with alloc = alloc { super::decode_probes(encoded.as_slice()) }).required("decode probes");
         assert_eq!(decoded_host, HOST);
         assert_eq!(decoded_rows.len(), table.rows.len());
         assert_eq!((with alloc = alloc { super::decode_probes(&encoded.as_slice()[..encoded.len() - 1]) }).err(), Some(ShimError::Probes));
@@ -1018,12 +1043,12 @@ mod tests {
 
         // 2. Doorbell round-trip (Probe + Quit) + path-traversal id rejected.
         let mut db_buf = GuardedVec::new_in(alloc);
-        super::encode_rpc_doorbell(&token, "1234-0", &mut db_buf).expect("encode probe doorbell");
+        super::encode_rpc_doorbell(&token, "1234-0", &mut db_buf).required("encode probe doorbell");
         assert!(db_buf.len() < 512, "doorbell must stay strictly under POSIX PIPE_BUF");
         db_buf.push(super::DOORBELL_QUIT);
-        let (msg1, used1) = super::decode_rpc_doorbell(db_buf.as_slice()).expect("decode probe").expect("complete");
+        let (msg1, used1) = super::decode_rpc_doorbell(db_buf.as_slice()).required("decode probe").required("complete");
         assert_eq!(msg1, super::RpcDoorbell::Probe { token, id: "1234-0" });
-        let (msg2, used2) = super::decode_rpc_doorbell(&db_buf.as_slice()[used1..]).expect("decode quit").expect("complete");
+        let (msg2, used2) = super::decode_rpc_doorbell(&db_buf.as_slice()[used1..]).required("decode quit").required("complete");
         assert_eq!(msg2, super::RpcDoorbell::Quit);
         assert_eq!(used1 + used2, db_buf.len());
         assert_eq!(super::decode_rpc_doorbell(&db_buf.as_slice()[..used1 - 1]), Ok(None));
@@ -1035,8 +1060,8 @@ mod tests {
         let env = [("RUSTC_BOOTSTRAP", "-1")];
         let snippet = b"#![feature(error_generic_member_access)]\n";
         let mut req_buf = GuardedVec::new_in(alloc);
-        super::encode_probe_rpc_request(&token, false, &args, &env, snippet, &mut req_buf).expect("encode request");
-        let req = super::decode_probe_rpc_request(req_buf.as_slice(), alloc).expect("decode request");
+        super::encode_probe_rpc_request(&token, false, &args, &env, snippet, &mut req_buf).required("encode request");
+        let req = super::decode_probe_rpc_request(req_buf.as_slice(), alloc).required("decode request");
         assert_eq!(req.token, token);
         assert!(!req.stdout_read);
         assert_eq!(req.args.as_slice(), &args);
@@ -1057,8 +1082,8 @@ mod tests {
             stderr: b"error[E0554]: `#![feature]` may not be used on the stable release channel\n",
         };
         let mut res_buf = GuardedVec::new_in(alloc);
-        super::encode_probe_rpc_response(&resp_in, &mut res_buf).expect("encode response");
-        let resp_out = super::decode_probe_rpc_response(res_buf.as_slice()).expect("decode response");
+        super::encode_probe_rpc_response(&resp_in, &mut res_buf).required("encode response");
+        let resp_out = super::decode_probe_rpc_response(res_buf.as_slice()).required("decode response");
         assert_eq!(resp_out, resp_in);
         assert_eq!(super::decode_probe_rpc_response(&res_buf.as_slice()[..res_buf.len() - 1]), Err(ShimError::RpcResponse));
     }

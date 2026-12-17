@@ -5,7 +5,7 @@
 use blaze_own::{Alloc, Vec};
 
 use crate::error::SolveError;
-use crate::term::{Flags, List, Markers, Ty, TyKind, VarKind};
+use crate::term::{Def, FnPtrHeader, Flags, List, Markers, Ty, TyKind, VarKind};
 
 /// How `Tys::unify` treats an alias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,16 +21,24 @@ pub enum Relate {
     Structural,
 }
 
+/// Signature data independent of ABI and of which slots occur in the body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FnBinder {
+    pub bound_vars: u16,
+    pub effects: Option<u16>,
+}
+
 /// The arena of terms with its inference table.
 ///
 /// Contracts the solver relies on:
-/// - `mk` hash-conses: two equal kinds give one handle, so handle equality is term equality
-///   for terms without inference variables.
+/// - Constructors hash-cons the full term, including function binders and region scopes.
+///   Handle equality is term equality for terms without inference variables. Comparing
+///   `kind` alone can miss those distinctions.
 /// - `kind` is one level, unresolved: a bound variable is still `Infer`; `shallow_resolve`
 ///   follows bindings at the top.
 /// - `unify` is structural: variables bind (with the occurs check; an int variable binds only
-///   to an integer type or int variable, a float one likewise), regions always relate without
-///   binding (solve.md, "Not ported": region equality is not recorded), `Error` relates to
+///   to an integer type or int variable, a float one likewise), region bindings depend on
+///   `REGIONS_BIND`, `Error` relates to
 ///   anything, and with `Relate::Lazy`, where one side is a non-rigid alias and the other is
 ///   not the identical term, the pair (alias first) is pushed to `deferred` and counted as
 ///   related (see [`Relate`]). On `Ok(false)` nothing stays bound (the arena rolls back its
@@ -45,16 +53,55 @@ pub trait Tys {
     type Snapshot: Copy;
 
     /// Whether region inference variables (`VarKind::Region`) can ever be bound in this arena.
-    /// When `false` (as in `blaze-ty`, which has no region unification table), every region
+    /// When `false`, every region
     /// variable forever canonicalizes to `ReErased` with no entry in `Canon::orig`, so goals
     /// with only region variables are eligible for the plain canonical-input memo.
     const REGIONS_BIND: bool = true;
 
     fn kind(&self, t: Ty) -> TyKind;
     fn flags(&self, t: Ty) -> Flags;
+    /// Logical index of a bound or placeholder slot, without its sort or arena-local escape.
+    fn slot_index(&self, _original: Ty, slot: u32) -> u32 {
+        slot & !crate::term::CONST_SLOT
+    }
+
+    /// Construct a non-region variable from its portable index and sort.
+    fn mk_slot(&mut self, bound: bool, level: u32, index: u32, konst: bool) -> Result<Ty, SolveError> {
+        if index >= crate::term::CONST_SLOT {
+            return Err(SolveError::Limit(crate::error::Limit::Arena));
+        }
+        let slot = if konst { index | crate::term::CONST_SLOT } else { index };
+        self.mk(if bound { TyKind::Bound(level, slot) } else { TyKind::Placeholder(level, slot) })
+    }
+
+    /// Canonical parameters must be independent of arena row allocation.
+    fn region_param(&self, _original: Ty, index: u32) -> (Option<Def>, u32) {
+        (None, index)
+    }
+    fn mk_region_param(&mut self, scope: Option<Def>, index: u32) -> Result<Ty, SolveError> {
+        if scope.is_some() {
+            return Err(SolveError::Malformed(crate::error::bad_pred()));
+        }
+        self.mk(TyKind::ReParam(index))
+    }
+
+    fn fn_binder(&self, _ptr: Ty) -> FnBinder {
+        FnBinder::default()
+    }
+    fn mk_fn_ptr(&mut self, io: List, h: FnPtrHeader, binder: FnBinder) -> Result<Ty, SolveError> {
+        if binder != FnBinder::default() {
+            return Err(SolveError::Malformed(crate::error::bad_pred()));
+        }
+        self.mk(TyKind::FnPtr(io, h))
+    }
+
     /// Rebuilds a bound variable at a new De Bruijn index, keeping its original term sort.
-    fn reindex_bound(&mut self, _original: Ty, depth: u32, var: u32) -> Result<Ty, SolveError> {
-        self.mk(TyKind::Bound(depth, var))
+    fn reindex_bound(&mut self, original: Ty, depth: u32, var: u32) -> Result<Ty, SolveError> {
+        if matches!(self.kind(original), TyKind::ReBound(..)) {
+            self.mk(TyKind::ReBound(depth, var))
+        } else {
+            self.mk(TyKind::Bound(depth, var))
+        }
     }
     /// Moves the free bound variables of an argument under `by` new binders.
     /// An arena with separate term sorts can preserve the sort using its own shifter.
@@ -66,13 +113,13 @@ pub trait Tys {
             if !tys.flags(x).has(Flags::HAS_BOUND) {
                 return Ok(Some(x));
             }
-            match tys.kind(x) {
-                TyKind::Bound(d, i) if d >= depth => {
+            if let TyKind::Bound(d, i) | TyKind::ReBound(d, i) = tys.kind(x) {
+                if d >= depth {
                     let d = d.checked_add(by).ok_or(SolveError::Limit(crate::error::Limit::Walk))?;
-                    Ok(Some(tys.reindex_bound(x, d, i)?))
+                    return Ok(Some(tys.reindex_bound(x, d, i)?));
                 }
-                _ => Ok(None),
             }
+            Ok(None)
         })
     }
     /// The marker answers kept on `t` (solve.md (c)).
@@ -102,4 +149,27 @@ pub trait Tys {
     fn binding(&self, i: u32) -> u32;
     /// One past the largest variable index made so far.
     fn var_count(&self) -> u32;
+}
+
+#[cfg(test)]
+#[test]
+fn shifting_free_regions_preserves_sort_and_checks_depth() -> Result<(), SolveError> {
+    let mut tys = crate::testing::tys::TestTys::new();
+    let mut scratch = crate::fold::Scratch::new_in(blaze_own::testing::heap().alloc());
+    let region = tys.mk(TyKind::ReBound(0, 3))?;
+    let shifted = tys.shift_in(&mut scratch, region, 2)?;
+    assert_eq!(tys.kind(shifted), TyKind::ReBound(2, 3));
+    assert_eq!(tys.shift_in(&mut scratch, shifted, u32::MAX), Err(SolveError::Limit(crate::error::Limit::Walk)));
+
+    let ty = tys.mk(TyKind::Bool)?;
+    let local = tys.mk(TyKind::Ref(region, ty, crate::term::Mutbl::Not))?;
+    let outer = tys.mk(TyKind::Ref(shifted, ty, crate::term::Mutbl::Not))?;
+    let sig = tys.mk_list(&[local, outer])?;
+    let ptr = tys.mk(TyKind::FnPtr(sig, crate::term::FnPtrHeader::RUST))?;
+    let moved = tys.shift_in(&mut scratch, ptr, 1)?;
+    let TyKind::FnPtr(list, _) = tys.kind(moved) else { panic!("shift changed the binder") };
+    assert_eq!(tys.list_get(list, 0), local);
+    let TyKind::Ref(r, _, _) = tys.kind(tys.list_get(list, 1)) else { panic!("shift changed the reference") };
+    assert_eq!(tys.kind(r), TyKind::ReBound(3, 3));
+    Ok(())
 }

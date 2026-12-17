@@ -43,7 +43,7 @@ pub const FORM: u64 = 1;
 const ID_DOMAIN: &str = "blaze-build-script clang answers table 1";
 /// Domain for canonical [`ProbeKey`] hashing (answerer id, clang sha256, sdk/sysroot id, program,
 /// canonical args, canonical `CLANG_ENV`, sorted input file sha256s).
-pub const PROBE_KEY_DOMAIN: &str = "blaze-build-script c probe 1";
+pub const PROBE_KEY_DOMAIN: &str = "blaze-build-script c probe 2";
 /// Domain for [`canonical_reply_digest`] (matches `spawn_route::reply_digest` so `fact_now` and
 /// `spawn_probe` agree).
 pub const REPLY_DOMAIN: &str = "blaze build-script spawn reply 1";
@@ -92,11 +92,11 @@ fn name_of(program: &str) -> &str {
 /// resolves to the exact same `OUT_DIR`-relative key (`flag_check.c`) as the sandbox filesystem.
 pub fn normalize_under_out_dir<'a>(path: &str, out_dir: &str, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
     let trimmed_out = out_dir.trim_end_matches('/');
-    if trimmed_out.is_empty() {
+    if !trimmed_out.strip_prefix('/').is_some_and(crate::outputs::valid_output_name) {
         return None;
     }
     let rel = path.strip_prefix(trimmed_out)?.strip_prefix('/')?;
-    if rel.is_empty() || rel.ends_with('/') {
+    if rel.is_empty() || rel.ends_with('/') || rel.ends_with("/.") {
         return None;
     }
     let mut normalized = GuardedString::new_in(alloc);
@@ -112,36 +112,10 @@ pub fn normalize_under_out_dir<'a>(path: &str, out_dir: &str, alloc: Alloc<'a>) 
         }
         normalized.push_str(seg);
     }
-    if normalized.is_empty() {
+    if !crate::outputs::valid_output_name(normalized.as_str()) {
         return None;
     }
     Some(normalized)
-}
-
-/// Whether `path` lies under `out_dir` after collapsing `.` and repeated `/` separators (with no
-/// `..` traversal or trailing slash).
-fn is_under_out_dir(path: &str, out_dir: &str) -> bool {
-    let trimmed_out = out_dir.trim_end_matches('/');
-    if trimmed_out.is_empty() {
-        return false;
-    }
-    let Some(rel) = path.strip_prefix(trimmed_out).and_then(|r| r.strip_prefix('/')) else {
-        return false;
-    };
-    if rel.is_empty() || rel.ends_with('/') {
-        return false;
-    }
-    let mut saw_part = false;
-    for seg in rel.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return false;
-        }
-        saw_part = true;
-    }
-    saw_part
 }
 
 /// Whether `src` is the exact `<dir>/flag_check.<c-ext>` companion to `out_path` (`<dir>/flag_check`)
@@ -165,8 +139,12 @@ fn is_flag_check_companion(out_path: &str, src: &str) -> bool {
     loop {
         match (a.next(), b.next()) {
             (None, None) => return true,
-            (Some(x), Some(y)) if x == y && x != ".." => {}
-            _ => return false,
+            (Some(x), Some(y)) => {
+                if x != y || x == ".." {
+                    return false;
+                }
+            }
+            (None, Some(_)) | (Some(_), None) => return false,
         }
     }
 }
@@ -177,7 +155,7 @@ pub fn implementation_id() -> ContentId {
     ContentId::of("blaze-build-script c_tasks_probe implementation", include_bytes!("c_tasks_probe.rs"))
 }
 
-fn is_header_search_flag(arg: &str) -> bool {
+pub(crate) fn is_header_search_flag(arg: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "-I",
         "-isystem",
@@ -269,7 +247,7 @@ fn is_header_search_flag(arg: &str) -> bool {
 /// Whether `arg` causes the compiler to write additional output files (depfiles, serialized
 /// diagnostics, temporary intermediates, trace/stats/optimization records, module outputs, or
 /// coverage notes) that a probe runner does not return to the build script.
-fn is_extra_output_flag(arg: &str) -> bool {
+pub(crate) fn is_extra_output_flag(arg: &str) -> bool {
     matches!(
         arg,
         "-M" | "-MM"
@@ -362,11 +340,9 @@ fn is_extra_output_flag(arg: &str) -> bool {
 /// in the same directory so custom build scripts that happen to name a real object/binary
 /// `flag_check` stay on the normal compiler route and preserve their output files.
 fn is_flag_check_probe(args: &[&str]) -> bool {
-    if !args.contains(&"-c") {
-        return false;
-    }
-    let mut out_path: Option<&str> = None;
-    let mut saw_flag_src = false;
+    let mut compile_only = false;
+    let mut out_path = None;
+    let mut source = None;
     let mut prev_flag: Option<&str> = None;
     for &arg in args {
         if let Some(prev) = prev_flag.take() {
@@ -378,7 +354,7 @@ fn is_flag_check_probe(args: &[&str]) -> bool {
             }
             continue;
         }
-        if (arg.starts_with("-o") && arg.len() > 2) || is_extra_output_flag(arg) {
+        if (arg.starts_with("-o") && arg.len() > 2) || is_extra_output_flag(arg) || arg == "--" {
             // Attached `-o<path>` or side-effect output flag: not a discardable flag_check probe.
             return false;
         }
@@ -386,47 +362,21 @@ fn is_flag_check_probe(args: &[&str]) -> bool {
             prev_flag = Some(arg);
             continue;
         }
-        if arg.starts_with('-') {
-            continue;
-        }
-        let Some(out) = out_path else {
-            // Check after loop if source preceded `-o`: only record once we know `out_path`.
-            // Actually collect in a second pass below so `-c <src> -o <out>` ordering still works.
-            continue;
-        };
-        let _ = out;
-    }
-    let Some(out_path) = out_path else {
-        return false;
-    };
-    let mut skip_next = false;
-    for &arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if flag_takes_value(arg) {
-            skip_next = true;
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        if !is_flag_check_companion(out_path, arg) {
+        if arg == "-c" {
+            compile_only = true;
+        } else if !arg.starts_with('-') && source.replace(arg).is_some() {
             return false;
         }
-        saw_flag_src = true;
     }
-    saw_flag_src
+    let (Some(out), Some(src)) = (out_path, source) else { return false };
+    compile_only && prev_flag.is_none() && is_flag_check_companion(out, src)
 }
 
 /// Matches the exact `cc-rs` compiler-family detection probe shape: `-E`, no `-o` or extra
 /// output-producing flags, no header-search flags, and ONLY ONE positional source input whose
 /// basename is `<0+ ascii digits>detect_compiler_family.c`.
 fn is_family_probe(args: &[&str]) -> bool {
-    if !args.contains(&"-E") {
-        return false;
-    }
+    let mut preprocess = false;
     let mut family_inputs = 0usize;
     let mut skip_next = false;
     for &arg in args {
@@ -434,7 +384,10 @@ fn is_family_probe(args: &[&str]) -> bool {
             skip_next = false;
             continue;
         }
-        if arg == "-o"
+        if arg == "-E" {
+            preprocess = true;
+        }
+        if arg == "--" || arg == "-o"
             || (arg.starts_with("-o") && arg.len() > 2)
             || is_header_search_flag(arg)
             || is_extra_output_flag(arg)
@@ -457,7 +410,7 @@ fn is_family_probe(args: &[&str]) -> bool {
         }
         family_inputs += 1;
     }
-    family_inputs == 1
+    preprocess && !skip_next && family_inputs == 1
 }
 
 /// Whether the spawn of `program` with `args` is a compiler probe, from its text alone: a C
@@ -469,7 +422,7 @@ pub fn is_probe(program: &str, args: &[&str]) -> bool {
     // Path-qualified compiler paths (e.g. `/opt/gcc/bin/gcc`, `/missing/cc`) may refer to a
     // distinct or absent binary and must stay on the normal compiler route instead of being
     // redirected by basename to the pinned clang-23 probe answerer.
-    if program.contains('/') || !COMPILERS.contains(&program) {
+    if program.contains('/') || !COMPILERS.contains(&program) || args.iter().any(|arg| arg.starts_with('@')) {
         return false;
     }
     args == ["-?"] || is_flag_check_probe(args) || is_family_probe(args)
@@ -529,6 +482,7 @@ pub enum TableWhy {
     Form,
     /// The text is not the shape a table has: what was wanted.
     Shape(&'static str),
+    ExitStatus(i64),
     /// A key a map already had.
     TwoKeys,
     /// A row whose key an earlier row has (rule 21): its index.
@@ -542,6 +496,7 @@ impl fmt::Display for TableError {
             TableWhy::Json(what) => write!(f, "{what}"),
             TableWhy::Form => write!(f, "`form` is not {FORM}"),
             TableWhy::Shape(wanted) => write!(f, "{wanted} was wanted"),
+            TableWhy::ExitStatus(status) => write!(f, "exit status {status} is outside i32"),
             TableWhy::TwoKeys => f.write_str("a key the object already has"),
             TableWhy::TwoRows { row } => write!(f, "rows[{row}] has the key of an earlier row: two answers to one probe (rule 21)"),
         }
@@ -629,7 +584,8 @@ pub enum ProbeDecodeError {
     Truncated,
     BadMagic,
     BadVersion(u32),
-    BadUtf8,
+    StreamLength { stream: &'static str, len: u32 },
+    BadUtf8 { stream: &'static str, error: core::str::Utf8Error },
     Trailing,
 }
 
@@ -639,7 +595,8 @@ impl fmt::Display for ProbeDecodeError {
             ProbeDecodeError::Truncated => f.write_str("truncated c-probe record"),
             ProbeDecodeError::BadMagic => f.write_str("c-probe record magic mismatch"),
             ProbeDecodeError::BadVersion(v) => write!(f, "unsupported c-probe record version {v}"),
-            ProbeDecodeError::BadUtf8 => f.write_str("c-probe record stream is not UTF-8"),
+            ProbeDecodeError::StreamLength { stream, len } => write!(f, "c-probe {stream} length {len} exceeds the address space"),
+            ProbeDecodeError::BadUtf8 { stream, error } => write!(f, "c-probe {stream} is not UTF-8: {error}"),
             ProbeDecodeError::Trailing => f.write_str("trailing bytes in c-probe record"),
         }
     }
@@ -666,28 +623,27 @@ pub fn decode_answer<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<ProbeAnswer<'
         *at = end;
         Ok(slice)
     };
-    let take_u32 = |at: &mut usize| -> Result<u32, ProbeDecodeError> {
-        let b = take(at, 4)?;
-        let arr: [u8; 4] = b.try_into().map_err(|_| ProbeDecodeError::Truncated)?;
-        Ok(u32::from_le_bytes(arr))
+    let word = |at: &mut usize| -> Result<[u8; 4], ProbeDecodeError> {
+        let &[a, b, c, d] = take(at, 4)? else { return Err(ProbeDecodeError::Truncated) };
+        Ok([a, b, c, d])
+    };
+    let stream_text = |at: &mut usize, stream: &'static str| -> Result<&str, ProbeDecodeError> {
+        let len = u32::from_le_bytes(word(at)?);
+        let Ok(size) = usize::try_from(len) else { return Err(ProbeDecodeError::StreamLength { stream, len }) };
+        core::str::from_utf8(take(at, size)?).map_err(|error| ProbeDecodeError::BadUtf8 { stream, error })
     };
     let mut at = 0usize;
     let magic = take(&mut at, 4)?;
     if magic != ANSWER_MAGIC {
         return Err(ProbeDecodeError::BadMagic);
     }
-    let version = take_u32(&mut at)?;
+    let version = u32::from_le_bytes(word(&mut at)?);
     if version != ANSWER_VERSION {
         return Err(ProbeDecodeError::BadVersion(version));
     }
-    let code_bytes: [u8; 4] = take(&mut at, 4)?.try_into().map_err(|_| ProbeDecodeError::Truncated)?;
-    let code = i32::from_le_bytes(code_bytes);
-    let out_len = usize::try_from(take_u32(&mut at)?).map_err(|_| ProbeDecodeError::Truncated)?;
-    let out_raw = take(&mut at, out_len)?;
-    let out_str = core::str::from_utf8(out_raw).map_err(|_| ProbeDecodeError::BadUtf8)?;
-    let err_len = usize::try_from(take_u32(&mut at)?).map_err(|_| ProbeDecodeError::Truncated)?;
-    let err_raw = take(&mut at, err_len)?;
-    let err_str = core::str::from_utf8(err_raw).map_err(|_| ProbeDecodeError::BadUtf8)?;
+    let code = i32::from_le_bytes(word(&mut at)?);
+    let out_str = stream_text(&mut at, "stdout")?;
+    let err_str = stream_text(&mut at, "stderr")?;
     if at != bytes.len() {
         return Err(ProbeDecodeError::Trailing);
     }
@@ -721,7 +677,8 @@ pub enum Segment<'b> {
     Placeholder(GuardedString<'b>),
 }
 
-/// A canonicalized compiler probe ready for cache lookup or execution by a [`ProbeAnswerer`].
+/// A canonicalized compiler probe. [`resolve`] binds the declared input digests to the
+/// exact validated source snapshot before looking up or executing this request.
 pub struct CanonicalProbe<'b, 's> {
     pub key: ProbeKey,
     pub answerer_id: ContentId,
@@ -859,14 +816,18 @@ fn is_unmodeled_clang_control_env(name: &str) -> bool {
 /// input, or nondeterministic compiler timing/stat reports not determined at `Level::Inputs`.
 /// Deterministic instrumentation-generation flags such as `-fprofile-instr-generate` and
 /// `-fprofile-arcs` are allowed in flag-support probes.
-fn is_host_dependent_flag(arg: &str, next: Option<&str>) -> bool {
+pub(crate) fn is_host_dependent_flag(arg: &str, next: Option<&str>) -> bool {
+    // Clang also accepts CPU feature suffixes such as native+crypto.
+    let native = |value: &str| value == "native" || value.starts_with("native+");
+    let cpu_option = |flag: &str| matches!(flag, "-march" | "-mcpu" | "-mtune" | "-target" | "--target");
+    if let Some((flag, value)) = arg.split_once('=') {
+        if cpu_option(flag) && native(value) {
+            return true;
+        }
+    }
     if matches!(
         arg,
-        "-march=native"
-            | "-mcpu=native"
-            | "-mtune=native"
-            | "--target=native"
-            | "-v"
+        "-v"
             | "-###"
             | "--verbose"
             | "-dumpmachine"
@@ -890,10 +851,7 @@ fn is_host_dependent_flag(arg: &str, next: Option<&str>) -> bool {
     {
         return true;
     }
-    if matches!(arg, "-march" | "-mcpu" | "-mtune" | "-target" | "--target") && next == Some("native") {
-        return true;
-    }
-    false
+    cpu_option(arg) && next.is_some_and(native)
 }
 
 /// Whether `text` contains a disallowed preprocessor/macro/filename/assembly token in either
@@ -990,8 +948,9 @@ fn macro_tokens(text: &str) -> (bool, bool) using alloc: Alloc<'_> {
     }
     // Bytes outside a literal are copied whole and every byte inside one becomes an ASCII space,
     // so the output of a `&str` is UTF-8; the unmasked text is never answered in its place.
-    let masked = core::str::from_utf8(out.as_slice())
-        .expect("invariant mask_keeps_utf8: masking a str's literals byte-wise leaves UTF-8");
+    let Ok(masked) = core::str::from_utf8(out.as_slice()) else {
+        return (false, true);
+    };
     (contains_clock_macro(masked), contains_disallowed_probe_token(masked))
 }
 
@@ -1007,19 +966,28 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
     if raw_text.contains("??=") || raw_text.contains("??/") {
         return Some(ProbeWhy::PackageInput);
     }
-    // Phase 2: remove `\\\n` and `\\\r\n` line splices.
+    // Clang skips an initial UTF-8 BOM, recognizes CR and LF (including paired
+    // endings) and splices even when horizontal whitespace follows the slash.
+    let bytes = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text).as_bytes();
     let mut spliced = Scratch::with_capacity(bytes.len());
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
+        let mut end = i;
         if b == b'\\' {
-            if bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-                continue;
+            end += 1;
+            while matches!(bytes.get(end), Some(b' ' | b'\t' | 11 | 12)) {
+                end += 1;
             }
-            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
-                i += 3;
-                continue;
+        }
+        if let Some(newline @ (b'\r' | b'\n')) = bytes.get(end).copied() {
+            i = end + 1;
+            if matches!(bytes.get(i).copied(), Some(next @ (b'\r' | b'\n')) if next != newline) {
+                i += 1;
             }
+            if b != b'\\' {
+                spliced.push(b'\n');
+            }
+            continue;
         }
         spliced.push(b);
         i += 1;
@@ -1101,7 +1069,7 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
             if let Some(after_dot) = s.strip_prefix('.') {
                 for kw in ["include", "incbin"] {
                     if let Some(rest) = after_dot.strip_prefix(kw) {
-                        let boundary = rest.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+                        let boundary = rest.bytes().next().map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_');
                         if boundary {
                             return Some(ProbeWhy::PackageInput);
                         }
@@ -1114,7 +1082,7 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
             let dir = after_hash.trim_start_matches([' ', '\t', '\r', '\x0b', '\x0c']);
             for kw in ["include_next", "include", "import", "embed"] {
                 if let Some(rest) = dir.strip_prefix(kw) {
-                    let boundary = rest.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+                    let boundary = rest.bytes().next().map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_');
                     if boundary {
                         return Some(ProbeWhy::PackageInput);
                     }
@@ -1123,12 +1091,12 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
             // Allow only `#pragma message` (used by `cc`'s `detect_compiler_family.c`); refuse
             // every other `#pragma` (such as `#pragma GCC dependency` or `#pragma include_alias`).
             if let Some(rest) = dir.strip_prefix("pragma")
-                .filter(|rest| rest.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_'))
+                .filter(|rest| rest.bytes().next().map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_'))
             {
                 let after = rest.trim_start_matches([' ', '\t', '\r', '\x0b', '\x0c']);
                 let is_message = after
                     .strip_prefix("message")
-                    .is_some_and(|tail| tail.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_'));
+                    .is_some_and(|tail| tail.bytes().next().map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_'));
                 if !is_message {
                     return Some(ProbeWhy::PackageInput);
                 }
@@ -1169,16 +1137,22 @@ pub fn canonicalize<'b, 's>(
         .env
         .iter()
         .any(|(k, v)| is_path_steering_env(k.as_str()) && !v.as_str().is_empty());
-    let mut has_arg_package_input = false;
+    let mut has_arg_package_input = !COMPILERS.contains(&spawn.program);
     let mut has_host_dep_arg = spawn
         .env
         .iter()
         .any(|(k, v)| is_unmodeled_clang_control_env(k) && !v.is_empty());
     let mut prev_flag: Option<&str> = None;
+    let mut saw_output = false;
     for (idx, &arg) in spawn.args.iter().enumerate() {
         let next = spawn.args.get(idx + 1).copied();
         if is_host_dependent_flag(arg, next) {
             has_host_dep_arg = true;
+            break;
+        }
+        // Response expansion precedes option parsing, including separate -D values.
+        if arg.starts_with('@') || arg.contains(['\0', '\r', '\n']) {
+            has_arg_package_input = true;
             break;
         }
         if let Some(prev) = prev_flag.take() {
@@ -1200,15 +1174,17 @@ pub fn canonicalize<'b, 's>(
             // selection (`-x assembler`). Only `-o` may carry an `OUT_DIR` path; any other flag
             // taking a separate value with a path separator (e.g. `-L /host/lib`) is refused as
             // an unkeyed external input.
-            if arg.starts_with('@') || is_assembler_input_or_lang(arg, Some(prev)) {
+            if is_assembler_input_or_lang(arg, Some(prev)) {
                 has_arg_package_input = true;
                 break;
             }
             if prev == "-o" {
-                if arg != "/dev/null" && !is_under_out_dir(arg, spawn.out_dir) {
+                let segments = asked.exec_args.get(idx).map(|arg| arg.as_slice());
+                if saw_output || (arg != "/dev/null" && !matches!(segments, Some([Segment::Placeholder(_)]))) {
                     has_arg_package_input = true;
                     break;
                 }
+                saw_output = true;
             } else if arg.contains('/') || arg.contains('\\') {
                 has_arg_package_input = true;
                 break;
@@ -1227,7 +1203,9 @@ pub fn canonicalize<'b, 's>(
             }
         }
         if is_header_search_flag(arg)
-            || arg.starts_with('@')
+            || is_extra_output_flag(arg)
+            || (arg.starts_with("-o") && arg.len() > 2)
+            || arg == "--"
             || is_assembler_input_or_lang(arg, None)
             || (!spawn.mount.is_empty() && arg.contains(spawn.mount) && !is_prefix_map_flag(arg))
         {
@@ -1238,19 +1216,23 @@ pub fn canonicalize<'b, 's>(
             prev_flag = Some(arg);
             continue;
         }
-        if !arg.starts_with('-') && arg != "/dev/null" && !is_under_out_dir(arg, spawn.out_dir) {
-            // Relative source path (`probe.c`) or absolute path outside `OUT_DIR`.
-            has_arg_package_input = true;
-            break;
+        if !arg.starts_with('-') && arg != "/dev/null" {
+            // An absent positional input must not be reclassified as a writable output.
+            // Only the value consumed by -o above may denote an absent OUT_DIR path.
+            let segments = asked.exec_args.get(idx).map(|arg| arg.as_slice());
+            if !matches!(segments, Some([Segment::Placeholder(name)]) if name.as_str().starts_with(INPUT)) {
+                has_arg_package_input = true;
+                break;
+            }
         }
     }
-    let uses_unbound_sdk = spawn.sdk_id.is_empty()
-        && (asked.exec_args.iter().flatten().any(|s| matches!(s, Segment::SdkRoot))
-            || asked.exec_env.iter().flat_map(|(_, segs)| segs.iter()).any(|s| matches!(s, Segment::SdkRoot)));
+    // The answerer also supplies an implicit sysroot when no argv segment names it.
+    let uses_unbound_sdk = (!spawn.sdk.is_empty() && spawn.sdk_id.is_empty())
+        || spawn.env.iter().any(|(k, v)| *k == "SDKROOT" && *v != spawn.sdk);
     if has_host_dep_arg {
         return Err(ProbeRefused { why: ProbeWhy::HostDependent, row: with alloc = alloc { row_json(&asked.row) } });
     }
-    if has_env_package_input || has_arg_package_input || uses_unbound_sdk {
+    if has_env_package_input || has_arg_package_input || uses_unbound_sdk || prev_flag.is_some() {
         return Err(ProbeRefused { why: ProbeWhy::PackageInput, row: with alloc = alloc { row_json(&asked.row) } });
     }
     let key = probe_key(answerer_id, clang, spawn.sdk_id, &asked.row, &asked.exec_args, &asked.exec_env);
@@ -1268,7 +1250,7 @@ pub fn canonicalize<'b, 's>(
 }
 
 fn hash_segments(h: &mut Hasher, segs: &[Segment<'_>]) {
-    h.update(&u32::try_from(segs.len()).unwrap_or(u32::MAX).to_le_bytes());
+    h.update(&crate::wire_len(segs.len()).to_le_bytes());
     for seg in segs {
         match seg {
             Segment::Literal(s) => {
@@ -1300,16 +1282,16 @@ fn probe_key(
 ) -> ProbeKey {
     let mut h = Hasher::new(PROBE_KEY_DOMAIN);
     h.id(&answerer_id).part(clang).part(sdk_id.as_bytes()).part(row.program.as_bytes());
-    h.update(&u32::try_from(exec_args.len()).unwrap_or(u32::MAX).to_le_bytes());
+    h.update(&crate::wire_len(exec_args.len()).to_le_bytes());
     for segs in exec_args {
         hash_segments(&mut h, segs.as_slice());
     }
-    h.update(&u32::try_from(exec_env.len()).unwrap_or(u32::MAX).to_le_bytes());
+    h.update(&crate::wire_len(exec_env.len()).to_le_bytes());
     for (k, segs) in exec_env {
         h.part(k.as_bytes());
         hash_segments(&mut h, segs.as_slice());
     }
-    h.update(&u32::try_from(row.files.len()).unwrap_or(u32::MAX).to_le_bytes());
+    h.update(&crate::wire_len(row.files.len()).to_le_bytes());
     for (k, v) in row.files.iter() {
         h.part(k.as_bytes()).part(v.as_bytes());
     }
@@ -1360,24 +1342,51 @@ pub fn resolve<'a, 'b>(
     cache: &impl ProbeCache<'a>,
     clang: &[u8; 32],
     spawn: &Spawn<'_>,
-    file_digest: impl FnMut(&str) -> Option<[u8; 32]>,
+    mut file_digest: impl FnMut(&str) -> Option<[u8; 32]>,
     file_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
     alloc: Alloc<'a>,
 ) -> Result<ResolvedProbe<'a>, GuardedString<'a>> {
     let message = |args: fmt::Arguments<'_>| {
         let mut msg = GuardedString::new_in(alloc);
-        fmt::write(&mut msg, args).expect("writing to a string cannot fail");
+        if fmt::write(&mut msg, args).is_err() {
+            return GuardedString::from_str_in("failed to format c-probe error", alloc);
+        }
         msg
     };
     let answerer_id = answerer.id(alloc)?;
-    let probe = canonicalize(answerer_id, clang, spawn, file_digest, alloc)
-        .map_err(|r| message(format_args!("{r}")))?;
-    for (_, rel) in probe.input_rels.iter() {
-        let Some(bytes) = file_bytes(rel.as_str()) else { continue };
+    // The two callbacks can observe different states. Take the bytes exactly once, even
+    // for a hit, and give the answerer only those immutable slices. A stale digest must
+    // never authorize different bytes or turn an existing input into an output.
+    let mut sources = GuardedVec::new_in(alloc);
+    let mut inconsistent = None;
+    let mut probe = canonicalize(answerer_id, clang, spawn, |rel| {
+        let digest = file_digest(rel);
+        let bytes = file_bytes(rel);
+        if digest.is_some() != bytes.is_some() {
+            inconsistent = Some(GuardedString::from_str_in(rel, alloc));
+        }
+        if let Some(bytes) = bytes {
+            sources.push((GuardedString::from_str_in(rel, alloc), bytes));
+        }
+        digest
+    }, alloc).map_err(|r| message(format_args!("{r}")))?;
+    if let Some(rel) = inconsistent {
+        return Err(message(format_args!("c-probe digest and bytes disagree on presence of OUT_DIR/{rel}")));
+    }
+    let mut snapshot = Hasher::new("blaze-build-script c probe snapshot 1");
+    snapshot.id(&probe.key.0);
+    // Encounter order is the placeholder order. Guest paths are intentionally absent.
+    for (_, bytes) in sources.iter() {
         if let Some(why) = (with alloc = alloc { disallowed_probe_source(bytes) }) {
             let refused = ProbeRefused { why, row: with alloc = alloc { row_json(&probe.row) } };
             return Err(message(format_args!("{refused}")));
         }
+        snapshot.part(bytes);
+    }
+    probe.key = ProbeKey(snapshot.finish());
+    sources.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    if let Some((first, _)) = sources.iter().zip(sources.iter().skip(1)).find(|(a, b)| a.0 == b.0) {
+        return Err(message(format_args!("c-probe input has multiple spellings: OUT_DIR/{}", first.0)));
     }
     let canonical = match cache.get(&probe.key, alloc)? {
         Some(bytes) => {
@@ -1393,7 +1402,20 @@ pub fn resolve<'a, 'b>(
             decode_answer(&bytes, alloc).map_err(|e| message(format_args!("cached c-probe record: {e}")))?
         }
         None => {
-            let ans = answerer.answer(&probe, file_bytes, alloc)?;
+            let mut frozen = |rel: &str| match sources.binary_search_by(|entry| entry.0.as_str().cmp(rel)) {
+                Ok(i) => sources.get(i).map(|entry| entry.1),
+                Err(_) => None,
+            };
+            let ans = answerer.answer(&probe, &mut frozen, alloc)?;
+            if answerer.id(alloc)? != answerer_id {
+                return Err(GuardedString::from_str_in(
+                    "c-probe answerer runtime closure changed during execution (rule 21)",
+                    alloc,
+                ));
+            }
+            if u32::try_from(ans.stdout.len()).is_err() || u32::try_from(ans.stderr.len()).is_err() {
+                return Err(GuardedString::from_str_in("c-probe output exceeds the record stream length limit", alloc));
+            }
             let encoded = with alloc = alloc {
                 let mut encoded = Scratch::new();
                 encode_answer(&ans, &mut encoded);
@@ -1410,32 +1432,6 @@ pub fn resolve<'a, 'b>(
         stderr: probe.unspell(canonical.stderr.as_str(), spawn, alloc),
     };
     Ok(ResolvedProbe { key: probe.key, answerer_id, canonical_digest, answered })
-}
-
-/// Like [`same_key`], also matching legacy `/package` rows against `$MOUNT`-normalized args.
-fn same_key_mount_compat(table_row: &Row<'_>, asked_row: &Row<'_>) -> bool {
-    if same_key(table_row, asked_row) {
-        return true;
-    }
-    let same_set = |x: &[(GuardedString<'_>, GuardedString<'_>)], y: &[(GuardedString<'_>, GuardedString<'_>)]| {
-        x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k.as_str() == k2.as_str() && v.as_str() == v2.as_str()))
-    };
-    let arg_eq = |t: &str, a: &str| {
-        if t == a {
-            return true;
-        }
-        if let Some((prefix, suffix)) = a.split_once(MOUNT) {
-            t.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix)) == Some("/package")
-        } else {
-            false
-        }
-    };
-    table_row.clang.as_str() == asked_row.clang.as_str()
-        && table_row.program.as_str() == asked_row.program.as_str()
-        && table_row.args.len() == asked_row.args.len()
-        && table_row.args.iter().zip(asked_row.args.iter()).all(|(x, y)| arg_eq(x.as_str(), y.as_str()))
-        && same_set(&table_row.env, &asked_row.env)
-        && same_set(&table_row.files, &asked_row.files)
 }
 
 /// The table's answer to a probe.
@@ -1463,14 +1459,16 @@ impl<'a> Table<'a> {
                 "rows" => 4,
                 _ => return Err(parse.shape("a key of comment, form, made_by, sources, rows")),
             };
-            if core::mem::replace(&mut seen[slot], true) {
+            let present = seen.get_mut(slot).ok_or_else(|| parse.shape("a known table key"))?;
+            if core::mem::replace(present, true) {
                 return Err(parse.error(TableWhy::TwoKeys));
             }
             match slot {
-                1 => match parse.next()? {
-                    Event::Int(n) if n.as_u64() == Some(FORM) => {}
-                    _ => return Err(parse.error(TableWhy::Form)),
-                },
+                1 => {
+                    if !matches!(parse.next()?, Event::Int(n) if n.as_u64() == Some(FORM)) {
+                        return Err(parse.error(TableWhy::Form));
+                    }
+                }
                 3 => {
                     parse.want_map()?;
                     while parse.key()?.is_some() {
@@ -1480,10 +1478,18 @@ impl<'a> Table<'a> {
                 4 => {
                     parse.want(Event::StartList, "a list of rows")?;
                     while let Some(row) = (with alloc = alloc { parse.row() })? {
-                        if rows.iter().any(|it| same_key(it, &row)) {
-                            return Err(parse.error(TableWhy::TwoRows { row: rows.len() }));
-                        }
                         with alloc = alloc { rows.push(row); }
+                    }
+                    // Sort references so rows() retains source order and diagnostics
+                    // still identify the first repeated row in the input.
+                    let mut order = with alloc = alloc { GuardedVec::from_iter(rows.iter().enumerate()) };
+                    order.sort_unstable_by(|a, b| compare_keys(a.1, b.1).then(a.0.cmp(&b.0)));
+                    if let Some(row) = order.iter().zip(order.iter().skip(1))
+                        .filter(|(a, b)| compare_keys(a.1, b.1).is_eq())
+                        .map(|(_, b)| b.0)
+                        .min()
+                    {
+                        return Err(parse.error(TableWhy::TwoRows { row }));
                     }
                 }
                 _ => {
@@ -1491,7 +1497,7 @@ impl<'a> Table<'a> {
                 }
             }
         }
-        if !seen[1] || !seen[4] {
+        if !matches!(seen, [_, true, _, _, true]) {
             return Err(parse.shape("`form` and `rows`"));
         }
         if parse.reader.next().map_err(|e| TableError { at: e.at, why: TableWhy::Json(e.what) })?.is_some() {
@@ -1519,11 +1525,31 @@ impl<'a> Table<'a> {
         mut file: impl FnMut(&str) -> Option<[u8; 32]>,
         alloc: Alloc<'b>,
     ) -> Result<Answered<'b>, ProbeRefused<'b>> {
-        let asked = with alloc = alloc { asked(blaze_hex::encode_array_str(clang, &mut [0; 64]), spawn, &mut file) };
+        let mut asked = with alloc = alloc { asked(blaze_hex::encode_array_str(clang, &mut [0; 64]), spawn, &mut file) };
         if !spawn.stdin.is_empty() {
             return Err(ProbeRefused { why: ProbeWhy::Stdin, row: with alloc = alloc { row_json(&asked.row) } });
         }
-        let Some(row) = self.rows.iter().find(|row| same_key_mount_compat(row, &asked.row)) else {
+        // Form 1 has no escaping for literal placeholder names. Never let a literal
+        // macro or prefix-map value impersonate a guest-path substitution.
+        let ambiguous = asked.exec_args.iter().flatten()
+            .chain(asked.exec_env.iter().flat_map(|(_, segments)| segments.iter()))
+            .any(|segment| matches!(segment, Segment::Literal(text) if
+                [MOUNT, OUT_DIR, SDKROOT, INPUT, OUTPUT].iter().any(|token| text.as_str().contains(*token))));
+        if ambiguous {
+            return Err(ProbeRefused { why: ProbeWhy::NoRow, row: with alloc = alloc { row_json(&asked.row) } });
+        }
+        let mut row = self.rows.iter().find(|row| compare_keys(row, &asked.row).is_eq());
+        // The shipped table records the original /package spelling. Only substitute
+        // structural mount segments, and always prefer an exact row regardless of order.
+        if row.is_none() && asked.exec_args.iter().flatten().any(|s| matches!(s, Segment::Mount)) {
+            for arg in asked.row.args.iter_mut() {
+                if arg.as_str().contains(MOUNT) {
+                    *arg = with alloc = alloc { replaced(arg.as_str(), &[(MOUNT, "/package")]) };
+                }
+            }
+            row = self.rows.iter().find(|row| compare_keys(row, &asked.row).is_eq());
+        }
+        let Some(row) = row else {
             return Err(ProbeRefused { why: ProbeWhy::NoRow, row: with alloc = alloc { row_json(&asked.row) } });
         };
         let Answer::Known { code, stdout, stderr } = &row.answer else {
@@ -1556,7 +1582,7 @@ impl<'b> Asked<'b, '_> {
 
 fn spellings<'a, 'p>(paths: &'p [(GuardedString<'_>, &'p str)], spawn: &Spawn<'p>) -> Scratch<'a, (&'p str, &'p str)>
 using alloc: Alloc<'a> {
-    let mut pairs = Scratch::with_capacity(paths.len() + 3);
+    let mut pairs = Scratch::with_capacity(paths.len().saturating_add(3));
     for (spelled, actual) in paths {
         pairs.push((spelled.as_str(), *actual));
     }
@@ -1639,7 +1665,7 @@ fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> 
             exec_env.push((own(name), spelled_segments(value, &roots)));
         }
     }
-    let row = Row { clang: own(clang), program: own(name_of(spawn.program)), args, env, files, answer: Answer::Pending };
+    let row = Row { clang: own(clang), program: own(spawn.program), args, env, files, answer: Answer::Pending };
     Asked { row, exec_args, exec_env, paths, input_rels }
 }
 
@@ -1648,40 +1674,38 @@ fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> 
 /// `[A-Za-z0-9+_-]`).
 fn extension(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
-    match name.rfind('.') {
-        Some(dot) if dot > 0 && dot + 1 < name.len() && name[dot + 1..].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'-')) => &name[dot..],
-        _ => "",
+    let Some(dot) = name.rfind('.') else { return "" };
+    let Some(extension) = name.get(dot..) else { return "" };
+    if dot > 0 && extension.len() > 1 && extension.bytes().skip(1).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'-')) {
+        extension
+    } else {
+        ""
     }
 }
 
 fn push_decimal(out: &mut GuardedString<'_>, value: u32) {
     let mut digits = [0u8; 10];
-    let mut at = digits.len();
     let mut left = value;
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (left % 10) as u8;
+    for digit in digits.iter_mut().rev() {
+        let [units, ..] = (left % 10).to_le_bytes();
+        *digit = b'0' + units;
         left /= 10;
         if left == 0 {
             break;
         }
     }
-    for digit in &digits[at..] {
+    for digit in digits.iter().skip_while(|&&byte| byte == 0) {
         out.push(char::from(*digit));
     }
 }
 
-/// Whether two rows have one key: everything but the answer, `env` and `files` as sets.
-fn same_key(a: &Row<'_>, b: &Row<'_>) -> bool {
-    let same_set = |x: &[(GuardedString<'_>, GuardedString<'_>)], y: &[(GuardedString<'_>, GuardedString<'_>)]| {
-        x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k.as_str() == k2.as_str() && v.as_str() == v2.as_str()))
-    };
-    a.clang.as_str() == b.clang.as_str()
-        && a.program.as_str() == b.program.as_str()
-        && a.args.len() == b.args.len()
-        && a.args.iter().zip(b.args.iter()).all(|(x, y)| x.as_str() == y.as_str())
-        && same_set(&a.env, &b.env)
-        && same_set(&a.files, &b.files)
+/// Compare all inputs except the answer. The parser and `asked` emit both maps in key order.
+fn compare_keys(a: &Row<'_>, b: &Row<'_>) -> core::cmp::Ordering {
+    a.clang.as_str().cmp(b.clang.as_str())
+        .then_with(|| a.program.as_str().cmp(b.program.as_str()))
+        .then_with(|| a.args.iter().map(|s| s.as_str()).cmp(b.args.iter().map(|s| s.as_str())))
+        .then_with(|| a.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).cmp(b.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
+        .then_with(|| a.files.iter().map(|(k, v)| (k.as_str(), v.as_str())).cmp(b.files.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
 }
 
 /// Whether `prev` is a genuine path start boundary immediately before a substituted root directory
@@ -1698,7 +1722,7 @@ fn is_root_end_boundary(next: Option<u8>, allow_eq: bool) -> bool {
     match next {
         None | Some(b'/') => true,
         Some(b'=') => allow_eq,
-        _ => false,
+        Some(_) => false,
     }
 }
 
@@ -1754,24 +1778,24 @@ fn spelled_roots<'b>(text: &str, roots: &[(&str, &str)]) -> GuardedString<'b> us
     let allow_eq = is_prefix_map_flag(text);
     let mut out = GuardedString::new();
     let bytes = text.as_bytes();
-    let mut at = 0;
-    'scan: while at < text.len() {
+    let mut rest = text;
+    'scan: loop {
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else { break };
+        let at = text.len() - rest.len();
         let prev = at.checked_sub(1).and_then(|i| bytes.get(i).copied());
         if is_root_start_boundary(prev) {
             for (root, spelling) in roots.iter().copied() {
-                if !root.is_empty()
-                    && text[at..].starts_with(root)
-                    && is_root_end_boundary(bytes.get(at + root.len()).copied(), allow_eq)
-                {
+                let Some(after) = rest.strip_prefix(root) else { continue };
+                if !root.is_empty() && is_root_end_boundary(after.as_bytes().first().copied(), allow_eq) {
                     out.push_str(spelling);
-                    at += root.len();
+                    rest = after;
                     continue 'scan;
                 }
             }
         }
-        let width = text[at..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&text[at..at + width]);
-        at += width;
+        out.push(ch);
+        rest = chars.as_str();
     }
     out
 }
@@ -1780,18 +1804,19 @@ fn spelled_roots<'b>(text: &str, roots: &[(&str, &str)]) -> GuardedString<'b> us
 /// winning.
 fn replaced<'b>(text: &str, pairs: &[(&str, &str)]) -> GuardedString<'b> using alloc: Alloc<'b> {
     let mut out = GuardedString::new();
-    let mut at = 0;
-    'scan: while at < text.len() {
+    let mut rest = text;
+    'scan: loop {
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else { break };
         for (from, to) in pairs.iter().copied() {
-            if !from.is_empty() && text[at..].starts_with(from) {
+            if let Some(after) = rest.strip_prefix(from).filter(|_| !from.is_empty()) {
                 out.push_str(to);
-                at += from.len();
+                rest = after;
                 continue 'scan;
             }
         }
-        let width = text[at..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&text[at..at + width]);
-        at += width;
+        out.push(ch);
+        rest = chars.as_str();
     }
     out
 }
@@ -1807,7 +1832,8 @@ fn push_json(out: &mut GuardedString<'_>, text: &str) {
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
             c if u32::from(c) < 0x20 => {
-                let [high, low] = blaze_hex::byte(u32::from(c) as u8);
+                let [control, ..] = u32::from(c).to_le_bytes();
+                let [high, low] = blaze_hex::byte(control);
                 out.push_str("\\u00");
                 out.push(char::from(high));
                 out.push(char::from(low));
@@ -1883,11 +1909,12 @@ impl<'t, 'a> Parse<'t, 'a> {
 
     /// The next key of the open map, or `None` at its end. Keys are plain words.
     fn key(&mut self) -> Result<Option<&'t str>, TableError> {
-        match self.next()? {
-            Event::Key(key) => key.as_plain().map(Some).ok_or_else(|| self.shape("a key without escapes")),
-            Event::EndMap => Ok(None),
-            _ => Err(self.shape("a key")),
+        let event = self.next()?;
+        if event == Event::EndMap {
+            return Ok(None);
         }
+        let Event::Key(key) = event else { return Err(self.shape("a key")) };
+        key.as_plain().map(Some).ok_or_else(|| self.shape("a key without escapes"))
     }
 
     fn own(&self, text: Str<'t>) -> GuardedString<'a> using alloc: Alloc<'a> {
@@ -1898,10 +1925,8 @@ impl<'t, 'a> Parse<'t, 'a> {
     }
 
     fn text(&mut self) -> Result<GuardedString<'a>, TableError> using alloc: Alloc<'a> {
-        match self.next()? {
-            Event::Text(text) => Ok(self.own(text)),
-            _ => Err(self.shape("a string")),
-        }
+        let Event::Text(text) = self.next()? else { return Err(self.shape("a string")) };
+        Ok(self.own(text))
     }
 
     /// An object of strings to strings, its keys once each.
@@ -1909,14 +1934,16 @@ impl<'t, 'a> Parse<'t, 'a> {
         self.want_map()?;
         let mut pairs: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> = GuardedVec::new();
         loop {
-            let key = match self.next()? {
-                Event::Key(key) => self.own(key),
-                Event::EndMap => return Ok(pairs),
-                _ => return Err(self.shape("a key")),
-            };
-            if pairs.iter().any(|(have, _)| have.as_str() == key.as_str()) {
-                return Err(self.error(TableWhy::TwoKeys));
+            let event = self.next()?;
+            if event == Event::EndMap {
+                pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if pairs.iter().zip(pairs.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
+                    return Err(self.error(TableWhy::TwoKeys));
+                }
+                return Ok(pairs);
             }
+            let Event::Key(key) = event else { return Err(self.shape("a key")) };
+            let key = self.own(key);
             let value = self.text()?;
             pairs.push((key, value));
         }
@@ -1924,10 +1951,12 @@ impl<'t, 'a> Parse<'t, 'a> {
 
     /// The next row of the open list, or `None` at its end.
     fn row(&mut self) -> Result<Option<Row<'a>>, TableError> using alloc: Alloc<'a> {
-        match self.next()? {
-            Event::StartMap => {}
-            Event::EndList => return Ok(None),
-            _ => return Err(self.shape("a row object")),
+        let event = self.next()?;
+        if event == Event::EndList {
+            return Ok(None);
+        }
+        if event != Event::StartMap {
+            return Err(self.shape("a row object"));
         }
         let (mut clang, mut program, mut args, mut env, mut files, mut answer) = (None, None, None, None, None, None);
         while let Some(key) = self.key()? {
@@ -1938,11 +1967,12 @@ impl<'t, 'a> Parse<'t, 'a> {
                     self.want(Event::StartList, "a list of arguments")?;
                     let mut list = GuardedVec::new();
                     loop {
-                        match self.next()? {
-                            Event::Text(text) => list.push(self.own(text)),
-                            Event::EndList => break,
-                            _ => return Err(self.shape("an argument string")),
+                        let event = self.next()?;
+                        if event == Event::EndList {
+                            break;
                         }
+                        let Event::Text(text) = event else { return Err(self.shape("an argument string")) };
+                        list.push(self.own(text));
                     }
                     args.replace(list).is_none()
                 }
@@ -1955,31 +1985,31 @@ impl<'t, 'a> Parse<'t, 'a> {
                 return Err(self.error(TableWhy::TwoKeys));
             }
         }
-        match (clang, program, args, env, files, answer) {
-            (Some(clang), Some(program), Some(args), Some(env), Some(files), Some(answer)) => {
-                Ok(Some(Row { clang, program, args, env, files, answer }))
-            }
-            _ => Err(self.shape("a row with clang, program, args, env, files and answer")),
-        }
+        let (Some(clang), Some(program), Some(args), Some(env), Some(files), Some(answer)) =
+            (clang, program, args, env, files, answer) else {
+                return Err(self.shape("a row with clang, program, args, env, files and answer"));
+            };
+        Ok(Some(Row { clang, program, args, env, files, answer }))
     }
 
     /// `"PENDING"` or `{code, stdout, stderr}`.
     fn answer(&mut self) -> Result<Answer<'a>, TableError> using alloc: Alloc<'a> {
-        match self.next()? {
-            Event::Text(text) if text.as_plain() == Some("PENDING") => return Ok(Answer::Pending),
-            Event::StartMap => {}
-            _ => return Err(self.shape("\"PENDING\" or {code, stdout, stderr}")),
+        let event = self.next()?;
+        if matches!(event, Event::Text(text) if text.as_plain() == Some("PENDING")) {
+            return Ok(Answer::Pending);
+        }
+        if event != Event::StartMap {
+            return Err(self.shape("\"PENDING\" or {code, stdout, stderr}"));
         }
         let (mut code, mut stdout, mut stderr) = (None, None, None);
         while let Some(key) = self.key()? {
             let fresh = match key {
-                "code" => match self.next()? {
-                    Event::Int(n) => match n.as_i64().and_then(|n| i32::try_from(n).ok()) {
-                        Some(n) => code.replace(n).is_none(),
-                        None => return Err(self.shape("an exit status in i32")),
-                    },
-                    _ => return Err(self.shape("an exit status")),
-                },
+                "code" => {
+                    let Event::Int(n) = self.next()? else { return Err(self.shape("an exit status")) };
+                    let status = n.as_i64().ok_or_else(|| self.shape("an exit status in i32"))?;
+                    let Ok(status) = i32::try_from(status) else { return Err(self.error(TableWhy::ExitStatus(status))) };
+                    code.replace(status).is_none()
+                }
                 "stdout" => stdout.replace(self.text()?).is_none(),
                 "stderr" => stderr.replace(self.text()?).is_none(),
                 _ => return Err(self.shape("an answer key of code, stdout, stderr")),
@@ -1988,9 +2018,9 @@ impl<'t, 'a> Parse<'t, 'a> {
                 return Err(self.error(TableWhy::TwoKeys));
             }
         }
-        match (code, stdout, stderr) {
-            (Some(code), Some(stdout), Some(stderr)) => Ok(Answer::Known { code, stdout, stderr }),
-            _ => Err(self.shape("an answer with code, stdout and stderr")),
-        }
+        let (Some(code), Some(stdout), Some(stderr)) = (code, stdout, stderr) else {
+            return Err(self.shape("an answer with code, stdout and stderr"));
+        };
+        Ok(Answer::Known { code, stdout, stderr })
     }
 }

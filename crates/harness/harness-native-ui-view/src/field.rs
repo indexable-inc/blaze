@@ -15,7 +15,7 @@ use harness_native_api::spring::{Spring, Tune};
 use harness_native_flecs::prelude::*;
 use harness_native_scroll_physics::{Engine, Input, Mutation, Phase, SurfaceConfig, Vec2};
 use harness_native_ui_layout_api::{CaretScroll, ScrollAxis, ScrollExtent, ScrollState, ScrollerGrip, overflows, scroll_quietly};
-use harness_native_ui_node_api::Laid;
+use harness_native_ui_node_api::{Laid, narrow_f32};
 
 /// One growing text area's scroll: its physics, the origin it shows, a glide to the caret, and where the caret's line was.
 pub struct FieldScroll {
@@ -50,9 +50,10 @@ impl Default for FieldScroll {
 
 /// The physics' surface for an area `view` (`[w, h]`) over `content` points of words at `origin`: down only.
 fn config(view: [f32; 2], content: f32, origin: f32, rev: usize, points_per_pixel: f64) -> SurfaceConfig {
+    let [width, height] = view.map(f64::from);
     SurfaceConfig {
-        viewport: Vec2::new(f64::from(view[0]), f64::from(view[1])),
-        content: Vec2::new(f64::from(view[0]), f64::from(content)),
+        viewport: Vec2::new(width, height),
+        content: Vec2::new(width, f64::from(content)),
         axes: [false, true],
         predominant_axis: true,
         origin: Vec2::new(0.0, f64::from(origin)),
@@ -92,10 +93,11 @@ impl FieldScroll {
             return false;
         }
         let t = seconds(now);
+        let [dx, dy] = delta.map(f64::from);
         self.glide = None;
         self.engine.wheel(
             Input {
-                delta: Vec2::new(f64::from(delta[0]), f64::from(delta[1])),
+                delta: Vec2::new(dx, dy),
                 precise,
                 direct: Phase::from_ns(phase),
                 momentum: Phase::from_ns(momentum),
@@ -110,8 +112,7 @@ impl FieldScroll {
     /// None while it has none laid out). A caret that moved out of view starts a glide to it; the glide or the physics
     /// advance and the area's `ScrollState` follows. Whether it still moves (the host keeps drawing frames).
     ///
-    /// # Panics
-    /// When `area` has no `CaretScroll` (`ui.field.GrowingTextArea` gives it one): the area names itself.
+    /// Without `CaretScroll`, wheel physics still run and caret following is disabled.
     pub fn step(&mut self, area: EntityView<'_>, caret: Option<[f32; 2]>, points_per_pixel: f64) -> bool {
         self.step_at(self.since_made(), area, caret, points_per_pixel)
     }
@@ -122,34 +123,30 @@ impl FieldScroll {
     }
 
     /// [`FieldScroll::step`] at `now` (nanoseconds on the host's monotonic clock).
-    ///
-    /// # Panics
-    /// When `area` has no `CaretScroll`, as [`FieldScroll::step`].
     pub fn step_at(&mut self, now: u64, area: EntityView<'_>, caret: Option<[f32; 2]>, points_per_pixel: f64) -> bool {
         let Some(l) = area.try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { return false };
-        let look = area
-            .try_cloned::<&CaretScroll>()
-            .unwrap_or_else(|| panic!("text area {} has no CaretScroll (ui.field.GrowingTextArea sets it)", area.path()));
+        let look = area.try_cloned::<&CaretScroll>();
         let content = area.try_cloned::<&ScrollExtent>().map_or(l.h, |x| x.h);
         let max = (content - l.h).max(0.0);
         let now = seconds(now);
         // The first step has no last one: no time has passed for the glide (the old clock started at 0 with the scroll).
-        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1) as f32;
+        let dt = narrow_f32((now - self.last.unwrap_or(now)).clamp(0.0, 0.1));
         self.last = Some(now);
         // The scroll the last layout placed the words at: the caret's window place less it is a place in the content.
         let shown = area.try_cloned::<&ScrollState>().unwrap_or_default();
-        let line = caret.map(|[top, foot]| [top - l.y + shown.y, foot - l.y + shown.y]);
+        let line = caret.filter(|_| look.is_some()).map(|[top, foot]| [top - l.y + shown.y, foot - l.y + shown.y]);
         let moved = match (line, self.caret) {
-            (Some(a), Some(b)) => (a[0] - b[0]).abs() > 0.5 || (a[1] - b[1]).abs() > 0.5,
-            (a, b) => a.is_some() != b.is_some(),
+            (Some([top, foot]), Some([old_top, old_foot])) => (top - old_top).abs() > 0.5 || (foot - old_foot).abs() > 0.5,
+            (None, None) => false,
+            (None, Some(_)) | (Some(_), None) => true,
         };
         self.caret = line;
         // A drag or a page on the overlay scroller moved it: that is the origin now (and the caret stays where it is put).
         if (shown.y - self.y).abs() > 0.01 && area.try_cloned::<&ScrollerGrip>().is_some_and(|g| g.drag != 0 || g.page != 0) {
             self.y = shown.y;
             self.glide = None;
-            self.rev += 1;
-        } else if moved && let Some(line) = line {
+            self.rev = self.rev.wrapping_add(1);
+        } else if let Some((line, look)) = line.filter(|_| moved).zip(look) {
             let at = self.glide.map_or(self.y, |(_, goal)| goal);
             if let Some(goal) = caret_goal(line, at, l.h, content, look.margin) {
                 let spring = self.glide.map_or(Spring::at(self.y), |(s, _)| s);
@@ -157,23 +154,24 @@ impl FieldScroll {
             }
         }
         let mut origin = self.y;
-        let gliding = self.glide.is_some();
-        if let Some((mut s, goal)) = self.glide.take() {
+        let glide = self.glide.take().zip(look);
+        let gliding = glide.is_some();
+        if let Some(((mut s, goal), look)) = glide {
             let goal = goal.clamp(0.0, max);
             let going = settle(&mut s, goal, Tune { omega: look.omega, zeta: look.zeta }, dt);
             origin = if going { s.x } else { goal };
-            self.rev += 1;
+            self.rev = self.rev.wrapping_add(1);
             if going {
                 self.glide = Some((s, goal));
             }
         } else if self.y > max && !self.engine.needs_frame() {
             // Fewer words under the origin: back inside them.
             origin = max;
-            self.rev += 1;
+            self.rev = self.rev.wrapping_add(1);
         }
         self.engine.configure(config([l.w, l.h], content, origin, self.rev, points_per_pixel));
         self.engine.advance(now);
-        let y = self.engine.report().y as f32;
+        let y = narrow_f32(self.engine.report().y);
         self.y = y;
         if (shown.y - y).abs() > 0.001 || shown.x != 0.0 {
             let s = ScrollState { x: 0.0, y };
@@ -190,7 +188,7 @@ impl FieldScroll {
 
 /// `now` nanoseconds as the physics' seconds.
 fn seconds(now: u64) -> f64 {
-    now as f64 / 1e9
+    core::time::Duration::from_nanos(now).as_secs_f64()
 }
 
 #[cfg(test)]

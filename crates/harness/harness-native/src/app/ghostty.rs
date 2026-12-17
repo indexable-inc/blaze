@@ -21,7 +21,7 @@ pub(super) struct Look {
     /// Left, right, top, bottom, points.
     pub pad: [f32; 4],
     /// The scene's value of each of [`TOKENS`], read before the first tint.
-    scene: Option<Vec<Fill>>,
+    scene: Option<[Fill; TOKENS.len()]>,
     /// The scene's selection plate (`ui.selection`'s Fill), read before the first tint.
     selection: Option<Fill>,
 }
@@ -58,7 +58,8 @@ impl Look {
 }
 
 fn rgba(v: term::Rgba) -> Rgba {
-    Rgba { r: v[0], g: v[1], b: v[2], a: v[3] }
+    let [r, g, b, a] = v;
+    Rgba { r, g, b, a }
 }
 
 /// Each of [`TOKENS`]'s colour from theme `t` in one appearance: the terminal's ground is the theme's background.
@@ -68,15 +69,28 @@ fn derived(t: &term::Theme) -> [term::Rgba; 1] {
 
 /// Token `token`'s value (`export mut`), None when the scene has no such token or it is not a Fill.
 fn token(w: WorldRef<'_>, token: &str, alloc: blaze_own::Alloc<'_>) -> Option<Fill> {
-    let text = w.var_json_in(token, alloc)?;
-    fill_of(&blaze_json::read_in(text.as_str().as_bytes(), super::world::FLECS_JSON, alloc).ok()?)
+    let text = match w.var_json_in(token, alloc)? {
+        Ok(text) => text,
+        Err(cause) => {
+            eprintln!("harness-native: reading scene token {token}: {cause}");
+            return None;
+        }
+    };
+    let text = blaze_own::LinearGuard::new(text, |s| blaze_own::DropWith::drop_with(s, alloc));
+    match blaze_json::read_in(text.as_bytes(), super::world::FLECS_JSON, alloc) {
+        Ok(value) => fill_of(&value),
+        Err(cause) => {
+            eprintln!("harness-native: invalid JSON for scene token {token}: {cause}");
+            None
+        }
+    }
 }
 
 /// `v` as a Fill, when it is one as flecs writes it (`{dark: {r, g, b, a}, light: {...}}`).
 pub(super) fn fill_of<A: core::alloc::Allocator>(v: &blaze_data::Value<A>) -> Option<Fill> {
     let c = |k: &str| {
         let c = v.get(k)?;
-        let n = |m: &str| c.get(m).and_then(blaze_data::Value::as_f64).map(|x| x as f32);
+        let n = |m: &str| c.get(m).and_then(blaze_data::Value::as_f64).filter(|v| v.is_finite()).map(crate::app::scalar);
         Some(Rgba { r: n("r")?, g: n("g")?, b: n("b")?, a: n("a")? })
     };
     Some(Fill { dark: c("dark")?, light: c("light")? })
@@ -85,8 +99,8 @@ pub(super) fn fill_of<A: core::alloc::Allocator>(v: &blaze_data::Value<A>) -> Op
 /// Every entity with a Fill, prefabs too, by id.
 fn fills(w: WorldRef<'_>) -> Vec<(u64, Fill)> {
     let mut all = Vec::new();
-    w.new_query::<&Fill>().each_entity(|e, f| all.push((*e.id(), *f)));
-    w.query::<&Fill>().with(flecs::Prefab::ID).build().each_entity(|e, f| all.push((*e.id(), *f)));
+    w.new_query::<&Fill>().each_entity(|e, f| all.push((e.id().0, *f)));
+    w.query::<&Fill>().with(flecs::Prefab::ID).build().each_entity(|e, f| all.push((e.id().0, *f)));
     all.sort_unstable_by_key(|&(e, _)| e);
     all.dedup_by_key(|&mut (e, _)| e);
     all
@@ -116,12 +130,12 @@ pub(super) fn retint(w: WorldRef<'_>, token: &str, f: Fill) -> bool {
     let mut copies: Vec<(u64, u64)> = Vec::new();
     for &(e, _) in &before {
         let v = w.entity_from_id(e);
-        v.each_target(flecs::IsA::ID, |base| copies.push((*base.id(), e)));
+        v.each_target(flecs::IsA::ID, |base| copies.push((base.id().0, e)));
         if let Some(parent) = v.parent() {
             let name = v.name();
             parent.each_target(flecs::IsA::ID, |base| {
                 if let Some(src) = base.lookup_child(&name) {
-                    copies.push((*src.id(), e));
+                    copies.push((src.id().0, e));
                 }
             });
         }
@@ -129,7 +143,7 @@ pub(super) fn retint(w: WorldRef<'_>, token: &str, f: Fill) -> bool {
     copies.sort_unstable();
     while let Some((base, old, new)) = work.pop() {
         let from = copies.partition_point(|&(b, _)| b < base);
-        for &(_, e) in copies[from..].iter().take_while(|&&(b, _)| b == base) {
+        for &(_, e) in copies.iter().skip(from).take_while(|&&(b, _)| b == base) {
             let copy = w.entity_from_id(e);
             if copy.try_cloned::<&Fill>() == Some(old) {
                 copy.set(new);
@@ -153,14 +167,12 @@ impl App {
         ];
         let size = cfg.font_size.unwrap_or(TERM_SIZE);
         let (px, py) = (cfg.padding_x, cfg.padding_y);
-        let pad = [
-            px.map_or(DEFAULT_PAD[0], |p| p.0),
-            px.map_or(DEFAULT_PAD[1], |p| p.1),
-            py.map_or(DEFAULT_PAD[2], |p| p.0),
-            py.map_or(DEFAULT_PAD[3], |p| p.1),
-        ];
+        let [left, right, top, bottom] = DEFAULT_PAD;
+        let (left, right) = px.unwrap_or((left, right));
+        let (top, bottom) = py.unwrap_or((top, bottom));
+        let pad = [left, right, top, bottom];
         let names = |f: &harness_ghostty_config::config::Families<'static>| {
-            f.iter().map(|s| s.as_str().to_owned()).collect::<Vec<String>>()
+            f.as_slice().iter().map(|s| s.as_str().to_owned()).collect::<Vec<String>>()
         };
         let families = crate::text::TermFamilies {
             regular: names(&cfg.font_family),
@@ -169,7 +181,8 @@ impl App {
             bold_italic: names(&cfg.font_family_bold_italic),
         };
         let (found, first_family) = (cfg.found, families.regular.first().cloned());
-        let themed = [cfg.light.background.is_some(), cfg.dark.background.is_some()];
+        let light = cfg.light.background.is_some();
+        let dark = cfg.dark.background.is_some();
         let refont = self.paint.get_mut().fonts.set_term_families(families) || size != self.look.size;
         self.look.size = size;
         if pad != self.look.pad {
@@ -179,13 +192,13 @@ impl App {
         if refont {
             self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, self.grid.scale, self.alloc);
         }
-        self.tint_tokens(themed);
+        self.tint_tokens([light, dark]);
         self.tint_selection();
         eprintln!(
             "harness-native: ghostty config {} (themed light {} dark {}; font {:?} {size}, cell {}x{} px @{}x, padding {pad:?}, blink {blink})",
             if found { "read" } else { "not found" },
-            themed[0],
-            themed[1],
+            light,
+            dark,
             first_family,
             self.grid.cwp(),
             self.grid.chp(),
@@ -201,14 +214,13 @@ impl App {
         let scene = self
             .look
             .scene
-            .get_or_insert_with(|| TOKENS.map(|t| token(w, t, alloc).unwrap_or_default()).to_vec());
+            .get_or_insert_with(|| TOKENS.map(|t| token(w, t, alloc).unwrap_or_default()));
         let [l, d] = &self.look.themes;
-        let (dl, dd) = (derived(l), derived(d));
-        for (i, name) in TOKENS.iter().enumerate() {
-            let s = scene[i];
+        let [light, dark] = themed;
+        for ((name, s), (dl, dd)) in TOKENS.iter().zip(scene.iter()).zip(derived(l).into_iter().zip(derived(d))) {
             let f = Fill {
-                light: if themed[0] { rgba(dl[i]) } else { s.light },
-                dark: if themed[1] { rgba(dd[i]) } else { s.dark },
+                light: if light { rgba(dl) } else { s.light },
+                dark: if dark { rgba(dd) } else { s.dark },
             };
             if token(w, name, alloc) != Some(f) && !retint(w, name, f) {
                 eprintln!("harness-native: no scene token {name} to tint");

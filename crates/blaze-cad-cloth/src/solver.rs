@@ -14,13 +14,15 @@
 #![blaze::sans_io]
 
 use blaze_cad_field::Scratch;
+use blaze_int::idx;
 use blaze_math::{Vec3, atan2, sqrt};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_units::Length;
 
 use crate::collider::UnifiedCollider;
-use crate::ipc::{IpcOpts, cell_coord, pack_cell, project_ipc_barriers};
-use crate::mesh2d::{ClothMesh, Mesh2DError, rebuild_bending_hinges, recompute_normals};
+use crate::ipc::{IpcOpts, cell_coord, project_ipc_barriers};
+use crate::mesh2d::Mesh2DError::InvalidTopology;
+use crate::mesh2d::{ClothColumns, ClothMesh, Mesh2DError, rebuild_bending_hinges, recompute_normals};
 use crate::pattern::PatternSet;
 use crate::remesh::{RemeshOpts, adaptive_refine_cloth};
 use crate::push;
@@ -104,40 +106,105 @@ pub struct SeamAlignmentFinding {
 
 /// Deterministic check verifying that every seam in `mesh` is uncrossed in its initial 3D wrapped
 /// placement (i.e. endpoint pairing is closer in its authored direction than reversed).
+/// Both gaps are negative for invalid pair order, indices or unrepresentable gaps.
 pub fn seam_alignment_check(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), SeamAlignmentFinding> {
-    for (si, seam) in patterns.seams.iter().enumerate() {
-        let mut count = 0usize;
-        let mut sum_cur = 0.0f64;
-        // Collect pair range for this seam (pairs are stored contiguously in seam order).
-        let mut first = usize::MAX;
-        let mut last = 0usize;
-        for (pi, pair) in mesh.seam_pairs.iter().enumerate() {
-            if pair.seam_idx as usize == si {
-                if first == usize::MAX {
-                    first = pi;
-                }
-                last = pi + 1;
-                sum_cur += (mesh.init_pos[pair.a as usize] - mesh.init_pos[pair.b as usize]).length();
-                count += 1;
-            }
+    // Builders group pairs by seam, skipping seams outside the selected layer.
+    let mut pairs = mesh.get().seam_pairs.as_slice();
+    if pairs.len() > crate::MAX_ELEMENTS {
+        return Err(SeamAlignmentFinding {
+            seam: "seam pair limit exceeded",
+            mean_gap: Length::nm(-1),
+            reversed_mean_gap: Length::nm(-1),
+        });
+    }
+    let mut previous = None;
+    while let Some(first) = pairs.first() {
+        let seam = patterns.get().seams.get(idx(first.seam_idx));
+        // Negative gaps distinguish malformed data from a reversed seam.
+        let invalid = SeamAlignmentFinding {
+            seam: seam.map_or("invalid seam index", |s| s.name),
+            mean_gap: Length::nm(-1),
+            reversed_mean_gap: Length::nm(-1),
+        };
+        let seam = seam.ok_or(invalid)?;
+        if previous.is_some_and(|prev| prev >= first.seam_idx) {
+            return Err(invalid);
         }
-        if count >= 2 {
-            let mut sum_rev = 0.0f64;
-            for k in 0..count {
-                let pa = mesh.seam_pairs[first + k].a as usize;
-                let pb = mesh.seam_pairs[last - 1 - k].b as usize;
-                sum_rev += (mesh.init_pos[pa] - mesh.init_pos[pb]).length();
+        previous = Some(first.seam_idx);
+        let count = pairs.iter().take_while(|p| p.seam_idx == first.seam_idx).count();
+        let group = pairs.get(..count).ok_or(invalid)?;
+        pairs = pairs.get(count..).ok_or(invalid)?;
+        let mut sum_cur = 0.0;
+        let mut sum_rev = 0.0;
+        for (pair, rev) in group.iter().zip(group.iter().rev()) {
+            let a = *mesh.get().init_pos.get(idx(pair.a)).ok_or(invalid)?;
+            let b = *mesh.get().init_pos.get(idx(pair.b)).ok_or(invalid)?;
+            let br = *mesh.get().init_pos.get(idx(rev.b)).ok_or(invalid)?;
+            if !solver_point(a) || !solver_point(b) || !solver_point(br) {
+                return Err(invalid);
             }
-            let mean_cur = sum_cur / (count as f64);
-            let mean_rev = sum_rev / (count as f64);
-            if mean_rev + 0.015 < mean_cur {
-                return Err(SeamAlignmentFinding {
-                    seam: seam.name,
-                    mean_gap: Length::m(mean_cur),
-                    reversed_mean_gap: Length::m(mean_rev),
-                });
-            }
+            sum_cur += (a - b).length();
+            sum_rev += (a - br).length();
         }
+        let count = f64::from(crate::checked_int::<u32, _>(count, invalid)?);
+        let mean_cur = sum_cur / count;
+        let mean_rev = sum_rev / count;
+        if !(mean_cur * 1e9 < 9.223_372_036_854_775e18 && mean_rev * 1e9 < 9.223_372_036_854_775e18) {
+            return Err(invalid);
+        }
+        if mean_rev + 0.015 < mean_cur {
+            return Err(SeamAlignmentFinding {
+                seam: seam.name,
+                mean_gap: Length::m(mean_cur),
+                reversed_mean_gap: Length::m(mean_rev),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn representative(mesh: &ClothColumns, vertex: u32) -> Result<usize, Mesh2DError> {
+    mesh.weld_rep.get(idx(vertex)).copied().map(idx).ok_or(InvalidTopology)
+}
+
+// Leave headroom for products of gradients, squared norms and inverse masses.
+// Coordinates are in metres and the seam-gap output is in i64 nanometres.
+fn solver_point(p: Vec3) -> bool {
+    p.x.abs() <= 1e9 && p.y.abs() <= 1e9 && p.z.abs() <= 1e9
+}
+
+fn validate_constraints(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), Mesh2DError> {
+    let columns = mesh.get();
+    if [columns.pins.len(), columns.internal_stitches.len(), columns.elastics.len(), columns.hinges.len()]
+        .iter().any(|&count| count > crate::MAX_ELEMENTS)
+    {
+        return Err(Mesh2DError::SizeOverflow);
+    }
+    columns.validate_topology(patterns)?;
+    let n = columns.pos.len();
+    if n == 0 || columns.pins.iter().any(|p| idx(p.vertex) >= n)
+        || columns.internal_stitches.iter().any(|s| idx(s.host_vert) >= n || idx(s.sub_vert) >= n)
+        || columns.elastics.iter().any(|e| idx(e.a) >= n || idx(e.b) >= n)
+        || columns.hinges.iter().any(|h| [h.v0, h.v1, h.v2, h.v3].iter().any(|&v| idx(v) >= n))
+    {
+        return Err(InvalidTopology);
+    }
+    let physical = |x: f64| (0.0..=1e20).contains(&x);
+    if columns.pos.iter().chain(columns.init_pos.iter()).any(|&p| !solver_point(p))
+        || columns.rest_uv_m.iter().any(|p| !(p.x.abs() <= 1e9 && p.y.abs() <= 1e9))
+        || columns.inv_mass.iter().any(|&w| w != 0.0 && !(1e-20..=1e20).contains(&w))
+        || columns.pins.iter().any(|p| !p.stiffness.is_finite() || !solver_point(p.target))
+        || columns.internal_stitches.iter().any(|s| !(s.normal_offset_m.abs() <= 1e9))
+        || columns.elastics.iter().any(|e| !physical(e.rest_len))
+        || columns.hinges.iter().any(|h| !physical(h.stiffness) || !physical(h.rest_angle.abs()))
+        || columns.tri_dm_inv.iter().any(|d| d.iter().any(|x| !physical(x.abs())))
+        || columns.tri_rest_area.iter().any(|&a| a <= 0.0 || !physical(a))
+        || patterns.get().fabrics.iter().any(|f| f.thickness.as_nm() < 0
+            || !physical(f.friction) || !physical(f.bending_stiffness)
+            || !physical(f.weft_stiffness) || !physical(f.warp_stiffness) || !physical(f.shear_stiffness))
+    {
+        return Err(Mesh2DError::InvalidInput { what: "cloth material or constraint" });
     }
     Ok(())
 }
@@ -152,51 +219,74 @@ pub fn simulate_garment<'a>(
     scratch: Alloc<'_>,
     cad_scratch: &mut Scratch<'_>,
 ) -> Result<SimReport, Mesh2DError> {
-    let n = mesh.pos.len();
-    let mut prev_pos = Vec::new_in(scratch);
-    let mut vel = Vec::new_in(scratch);
-    for i in 0..n {
-        push(&mut prev_pos, mesh.pos[i])?;
+    // Bound the product too, since individually reasonable counts can multiply
+    // into billions of whole-mesh constraint sweeps.
+    let frames = opts.sewing_frames.saturating_add(opts.settle_frames);
+    let sweeps = frames.saturating_mul(opts.substeps.max(1)).saturating_mul(opts.iterations.max(1));
+    if idx(frames.max(opts.substeps).max(opts.iterations)) > crate::MAX_ITERATIONS
+        || sweeps > 262_144
+        || (opts.adaptive_remesh && idx(opts.remesh_max_splits) > crate::MAX_ELEMENTS)
+    {
+        return Err(Mesh2DError::InvalidInput { what: "cloth solver work budget" });
+    }
+    validate_constraints(mesh, patterns)?;
+    let dt = opts.frame_dt / f64::from(opts.substeps.max(1));
+    if !(1e-9..=1e9).contains(&dt) || !(0.0..=1.0).contains(&opts.velocity_damping)
+        || !opts.chebyshev_omega.is_finite() || !(opts.max_tensile_strain >= 1.0 && opts.max_tensile_strain.is_finite())
+        || !(opts.gravity_y.abs() <= 1e9 && opts.sewing_gravity_scale.abs() <= 1e9)
+        || !(opts.settle_vel_eps.is_finite() && opts.settle_vel_eps >= 0.0)
+        || opts.contact_margin.as_nm() < 0 || opts.max_seam_pull.as_nm() < 0
+        || opts.self_collision_radius.as_nm() < 0 || (opts.use_ipc && opts.ipc_d_hat.as_nm() <= 0)
+        || collider.mesh_offsets.iter().any(|off| !(off.abs() <= 1e9))
+    {
+        return Err(Mesh2DError::InvalidInput { what: "cloth solver options" });
+    }
+    let mut prev_pos = crate::Scratch::new(scratch);
+    let mut vel = crate::Scratch::new(scratch);
+    for &p in mesh.get().pos.iter() {
+        push(&mut prev_pos, p)?;
         push(&mut vel, Vec3::ZERO)?;
     }
 
-    let dt = opts.frame_dt / (opts.substeps.max(1) as f64);
     let margin_m = opts.contact_margin.as_m();
 
     // Ensure initial wrapped positions start strictly outside the body/boots collider.
-    project_collider_initial(mesh, patterns, collider, margin_m, cad_scratch);
-    for i in 0..n {
-        prev_pos[i] = mesh.pos[i];
+    project_collider_initial(mesh, patterns, collider, margin_m, cad_scratch)?;
+    for (prev, &p) in prev_pos.as_mut_slice().iter_mut().zip(mesh.get().pos.iter()) {
+        *prev = p;
     }
 
     // ==================== STAGE 1: PROGRESSIVE SEWING ====================
     for frame in 0..opts.sewing_frames {
-        if !mesh.internal_stitches.is_empty() {
-            recompute_normals(mesh);
+        if !mesh.get().internal_stitches.is_empty() {
+            recompute_normals(mesh)?;
         }
-        let sew_alpha = ((frame + 1) as f64 / (opts.sewing_frames.max(1) as f64)).clamp(0.0, 1.0);
+        let sew_alpha = (f64::from(frame + 1) / f64::from(opts.sewing_frames.max(1))).clamp(0.0, 1.0);
         for _ in 0..opts.substeps.max(1) {
-            integrate_predict(mesh, &mut prev_pos, &mut vel, dt, opts.gravity_y * opts.sewing_gravity_scale);
+            integrate_predict(mesh, prev_pos.as_mut_slice(), vel.as_mut_slice(), dt, opts.gravity_y * opts.sewing_gravity_scale)?;
             for _ in 0..opts.iterations.max(1) {
-                project_pins(mesh, true);
-                project_seams(mesh, sew_alpha, opts.max_seam_pull.as_m());
-                project_internal_stitches(mesh);
-                project_elastics(mesh);
-                project_continuum_membrane(mesh, patterns, dt, 0.75, opts.max_tensile_strain);
-                project_dihedral_bending(mesh, dt, 0.50);
+                project_pins(mesh, true)?;
+                project_seams(mesh, sew_alpha, opts.max_seam_pull.as_m())?;
+                project_internal_stitches(mesh)?;
+                project_elastics(mesh)?;
+                project_continuum_membrane(mesh, patterns, dt, 0.75, opts.max_tensile_strain)?;
+                project_dihedral_bending(mesh, dt, 0.50)?;
             }
-            project_collider(mesh, patterns, collider, &prev_pos, margin_m, true, cad_scratch);
-            update_velocities(mesh, &prev_pos, &mut vel, dt, 0.92);
+            project_collider(mesh, patterns, collider, prev_pos.as_slice(), margin_m, true, cad_scratch)?;
+            update_velocities(mesh, prev_pos.as_slice(), vel.as_mut_slice(), dt, 0.92)?;
         }
     }
 
     // Measure seam closure before topological welding.
     let mut max_gap = 0.0f64;
-    for pair in mesh.seam_pairs.iter() {
+    for pair in mesh.get().seam_pairs.iter() {
         if pair.weld {
-            let ra = mesh.weld_rep[pair.a as usize] as usize;
-            let rb = mesh.weld_rep[pair.b as usize] as usize;
-            let d = (mesh.pos[ra] - mesh.pos[rb]).length();
+            let ra = representative(mesh.get(), pair.a)?;
+            let rb = representative(mesh.get(), pair.b)?;
+            let d = (*mesh.get().pos.get(ra).ok_or(InvalidTopology)? - *mesh.get().pos.get(rb).ok_or(InvalidTopology)?).length();
+            if !(d * 1e9 < 9.223_372_036_854_775e18) {
+                return Err(Mesh2DError::InvalidInput { what: "pre-weld seam gap" });
+            }
             if d > max_gap {
                 max_gap = d;
             }
@@ -204,37 +294,41 @@ pub fn simulate_garment<'a>(
     }
 
     // Topologically weld sewn seams via union-find and rebuild cross-seam bending hinges.
-    let welded_pairs = weld_seams_topologically(mesh, &mut vel, scratch)?;
+    let welded_pairs = weld_seams_topologically(mesh, vel.as_mut_slice(), scratch)?;
     rebuild_bending_hinges(mesh, patterns)?;
+    validate_constraints(mesh, patterns)?;
 
     // Release sewing-only pins, damp velocities smoothly, and seed subtle deterministic
     // Euler-buckling asymmetry (±0.9 mm) on free vertices so compressed vertical/horizontal fabric
     // breaks symmetry cleanly into genuine organic 3D gravity drapery waves!
-    for v in vel.iter_mut() {
+    for v in vel.as_mut_slice().iter_mut() {
         *v = *v * 0.20;
     }
-    recompute_normals(mesh);
-    for i in 0..n {
-        if mesh.weld_rep[i] as usize == i && mesh.inv_mass[i] > 0.0 && !mesh.is_open_border[i] {
-            let uv = mesh.rest_uv_m[i];
+    recompute_normals(mesh)?;
+    let columns = mesh.columns_mut();
+    for (i, &rep) in columns.weld_rep.iter().enumerate() {
+        if idx(rep) == i && *columns.inv_mass.get(i).ok_or(InvalidTopology)? > 0.0
+            && !*columns.is_open_border.get(i).ok_or(InvalidTopology)?
+        {
+            let uv = *columns.rest_uv_m.get(i).ok_or(InvalidTopology)?;
             let wave = blaze_math::sin(uv.x * 29.0 + uv.y * 17.0) * blaze_math::cos(uv.y * 23.0 - uv.x * 13.0);
-            mesh.pos[i] = mesh.pos[i] + mesh.normals[i] * (0.0009 * wave);
-            prev_pos[i] = mesh.pos[i];
+            let p = columns.pos.get_mut(i).ok_or(InvalidTopology)?;
+            *p = *p + *columns.normals.get(i).ok_or(InvalidTopology)? * (0.0009 * wave);
+            *prev_pos.as_mut_slice().get_mut(i).ok_or(InvalidTopology)? = *p;
         }
     }
 
     // Build adjacency / Chebyshev history buffers for Stage 2 settle.
     let self_r = opts.self_collision_radius.as_m();
-    let mut hash_cells = Vec::new_in(scratch);
-    let mut cheb_prev = Vec::new_in(scratch);
-    let mut cheb_cur = Vec::new_in(scratch);
-    for i in 0..n {
-        push(&mut cheb_prev, mesh.pos[i])?;
-        push(&mut cheb_cur, mesh.pos[i])?;
+    let mut hash_cells = crate::Scratch::new(scratch);
+    let mut cheb_prev = crate::Scratch::new(scratch);
+    let mut cheb_cur = crate::Scratch::new(scratch);
+    for &p in mesh.get().pos.iter() {
+        push(&mut cheb_prev, p)?;
+        push(&mut cheb_cur, p)?;
     }
 
     // ==================== STAGE 2: PHYSICAL GRAVITY DRAPE ====================
-    let mut n = mesh.pos.len();
     let mut settle_frames_run = 0u32;
     let mut final_max_speed = 0.0f64;
     let mut ipc_vt_contacts = 0u32;
@@ -245,8 +339,8 @@ pub fn simulate_garment<'a>(
     let substeps = opts.substeps.max(1);
     for frame in 0..opts.settle_frames {
         settle_frames_run = frame + 1;
-        if !mesh.internal_stitches.is_empty() {
-            recompute_normals(mesh);
+        if !mesh.get().internal_stitches.is_empty() {
+            recompute_normals(mesh)?;
         }
 
         // Mid-settle ARCSim curvature/compression adaptive refinement + fold-ridge edge flips
@@ -259,45 +353,42 @@ pub fn simulate_garment<'a>(
                 RemeshOpts { max_splits: opts.remesh_max_splits, .. },
                 scratch,
             )?;
+            validate_constraints(mesh, patterns)?;
             remesh_edges_flipped += rep.edges_flipped;
             remesh_edges_split += rep.edges_split;
-            let new_n = mesh.pos.len();
-            if new_n > n {
-                for i in n..new_n {
-                    push(&mut prev_pos, mesh.pos[i])?;
-                    push(&mut vel, Vec3::ZERO)?;
-                    push(&mut cheb_prev, mesh.pos[i])?;
-                    push(&mut cheb_cur, mesh.pos[i])?;
-                }
-                n = new_n;
+            for &p in mesh.get().pos.iter().skip(prev_pos.len()) {
+                push(&mut prev_pos, p)?;
+                push(&mut vel, Vec3::ZERO)?;
+                push(&mut cheb_prev, p)?;
+                push(&mut cheb_cur, p)?;
             }
         }
 
         // Ramp gravity smoothly over first 10 settle frames to avoid shock bounce.
-        let grav_ramp = ((frame + 1) as f64 / 10.0).min(1.0);
+        let grav_ramp = (f64::from(frame + 1) / 10.0).min(1.0);
         let gy = opts.gravity_y * grav_ramp;
         // Smoothly taper Chebyshev acceleration down to 0 over the final 25 frames and apply
         // stronger final-phase velocity damping so seams & folds settle to true static equilibrium!
         let frames_left = opts.settle_frames.saturating_sub(frame);
-        let cheb_fade = ((frames_left as f64) / 25.0).clamp(0.0, 1.0);
+        let cheb_fade = (f64::from(frames_left) / 25.0).clamp(0.0, 1.0);
         let eff_rho2 = rho2 * cheb_fade * cheb_fade;
         let in_final_polish = frames_left <= 10;
         let eff_damp = if in_final_polish { opts.velocity_damping.min(0.955) } else { opts.velocity_damping };
         for sub in 0..substeps {
-            integrate_predict(mesh, &mut prev_pos, &mut vel, dt, gy);
+            integrate_predict(mesh, prev_pos.as_mut_slice(), vel.as_mut_slice(), dt, gy)?;
             let iters = opts.iterations.max(1);
             let mut omega = 1.0f64;
             for iter in 0..iters {
                 if eff_rho2 > 0.01 {
-                    for i in 0..n {
-                        cheb_cur[i] = mesh.pos[i];
+                    for (cur, &p) in cheb_cur.as_mut_slice().iter_mut().zip(mesh.get().pos.iter()) {
+                        *cur = p;
                     }
                 }
-                project_pins(mesh, false);
-                project_internal_stitches(mesh);
-                project_elastics(mesh);
-                project_continuum_membrane(mesh, patterns, dt, 1.0, opts.max_tensile_strain);
-                project_dihedral_bending(mesh, dt, 1.0);
+                project_pins(mesh, false)?;
+                project_internal_stitches(mesh)?;
+                project_elastics(mesh)?;
+                project_continuum_membrane(mesh, patterns, dt, 1.0, opts.max_tensile_strain)?;
+                project_dihedral_bending(mesh, dt, 1.0)?;
                 // Deterministic Chebyshev acceleration (Wang 2015): boosts global inextensibility
                 // across woven canvas/twill without destabilizing Gauss-Seidel!
                 if eff_rho2 > 0.01 {
@@ -310,17 +401,20 @@ pub fn simulate_garment<'a>(
                     }
                     let w_safe = omega.clamp(1.0, 1.45);
                     if iter >= 2 && w_safe > 1.001 {
-                        for i in 0..n {
-                            if mesh.weld_rep[i] as usize == i && mesh.inv_mass[i] > 0.0 {
-                                let delta = mesh.pos[i] - cheb_prev[i];
+                        let mesh = mesh.columns_mut();
+                        for (i, &rep) in mesh.weld_rep.iter().enumerate() {
+                            if idx(rep) == i && *mesh.inv_mass.get(i).ok_or(InvalidTopology)? > 0.0 {
+                                let prev = *cheb_prev.as_slice().get(i).ok_or(InvalidTopology)?;
+                                let p = mesh.pos.get_mut(i).ok_or(InvalidTopology)?;
+                                let delta = *p - prev;
                                 if delta.dot(delta) < 0.008 * 0.008 {
-                                    mesh.pos[i] = cheb_prev[i] + delta * w_safe;
+                                    *p = prev + delta * w_safe;
                                 }
                             }
                         }
                     }
-                    for i in 0..n {
-                        cheb_prev[i] = cheb_cur[i];
+                    for (prev, &cur) in cheb_prev.as_mut_slice().iter_mut().zip(cheb_cur.as_slice().iter()) {
+                        *prev = cur;
                     }
                 }
             }
@@ -330,22 +424,22 @@ pub fn simulate_garment<'a>(
             if opts.use_ipc && !in_final_polish && sub + 1 == substeps && frame % 2 == 0 {
                 let stats = project_ipc_barriers(
                     mesh,
-                    &prev_pos,
+                    prev_pos.as_slice(),
                     IpcOpts { d_hat: opts.ipc_d_hat, .. },
                     scratch,
                 )?;
                 ipc_vt_contacts = ipc_vt_contacts.saturating_add(stats.vt_contacts);
                 ipc_ee_contacts = ipc_ee_contacts.saturating_add(stats.ee_contacts);
             }
-            project_collider(mesh, patterns, collider, &prev_pos, margin_m, false, cad_scratch);
-            update_velocities(mesh, &prev_pos, &mut vel, dt, eff_damp);
+            project_collider(mesh, patterns, collider, prev_pos.as_slice(), margin_m, false, cad_scratch)?;
+            update_velocities(mesh, prev_pos.as_slice(), vel.as_mut_slice(), dt, eff_damp)?;
         }
 
         // Check equilibrium speed.
         let mut max_spd = 0.0f64;
-        for i in 0..n {
-            if mesh.weld_rep[i] as usize == i && mesh.inv_mass[i] > 0.0 {
-                let s = vel[i].length();
+        for (i, &rep) in mesh.get().weld_rep.iter().enumerate() {
+            if idx(rep) == i && *mesh.get().inv_mass.get(i).ok_or(InvalidTopology)? > 0.0 {
+                let s = vel.as_slice().get(i).ok_or(InvalidTopology)?.length();
                 if s > max_spd {
                     max_spd = s;
                 }
@@ -359,23 +453,24 @@ pub fn simulate_garment<'a>(
 
     // Sync welded slave vertices to their representative positions and measure clearance.
     sync_welded_positions(mesh);
-    let mut min_clearance = f64::INFINITY;
-    for i in 0..n {
-        if mesh.weld_rep[i] as usize == i {
-            let q = collider.query(mesh.pos[i], cad_scratch);
+    // Empty colliders use the same finite absence sentinel as ContactQuery.
+    let mut min_clearance = f64::MAX;
+    for (i, &rep) in mesh.get().weld_rep.iter().enumerate() {
+        if idx(rep) == i {
+            let q = collider.query(*mesh.get().pos.get(i).ok_or(InvalidTopology)?, cad_scratch)?;
             if q.signed_dist < min_clearance {
                 min_clearance = q.signed_dist;
             }
         }
     }
-    recompute_normals(mesh);
+    recompute_normals(mesh)?;
 
     Ok(SimReport {
         max_pre_weld_gap: Length::m(max_gap),
         welded_pairs,
         settle_frames_run,
         final_max_speed,
-        min_clearance_m: if min_clearance.is_finite() { min_clearance } else { 0.0 },
+        min_clearance_m: min_clearance,
         ipc_vt_contacts,
         ipc_ee_contacts,
         remesh_edges_flipped,
@@ -389,20 +484,27 @@ fn project_collider_initial(
     collider: &UnifiedCollider<'_, '_>,
     margin_m: f64,
     cad_scratch: &mut Scratch<'_>,
-) {
+) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for i in 0..mesh.pos.len() {
-        let fab = patterns.fabrics.get(mesh.vert_fabric[i] as usize);
-        let thick = fab.map(|f| f.thickness.as_m() * 0.5).unwrap_or(0.001) + margin_m;
-        let q = collider.query(mesh.pos[i], cad_scratch);
+        let fabric_id = *mesh.vert_fabric.get(i).ok_or(InvalidTopology)?;
+        let fab = patterns.get().fabrics.get(usize::from(fabric_id)).ok_or(InvalidTopology)?;
+        let thick = fab.thickness.as_m() * 0.5 + margin_m;
+        let q = collider.query(*mesh.pos.get(i).ok_or(InvalidTopology)?, cad_scratch)?;
         if q.signed_dist < thick {
-            mesh.pos[i] = q.closest + q.normal * thick;
-            mesh.init_pos[i] = mesh.pos[i];
+            let projected = q.closest + q.normal * thick;
+            if !solver_point(projected) {
+                return Err(Mesh2DError::InvalidInput { what: "initial contact" });
+            }
+            *mesh.pos.get_mut(i).ok_or(InvalidTopology)? = projected;
+            *mesh.init_pos.get_mut(i).ok_or(InvalidTopology)? = projected;
         }
     }
     // Keep pin targets strictly outside the body as well.
     for pin in mesh.pins.iter_mut() {
-        pin.target = mesh.init_pos[pin.vertex as usize];
+        pin.target = *mesh.init_pos.get(idx(pin.vertex)).ok_or(InvalidTopology)?;
     }
+    Ok(())
 }
 
 fn integrate_predict(
@@ -411,20 +513,23 @@ fn integrate_predict(
     vel: &mut [Vec3],
     dt: f64,
     gravity_y: f64,
-) {
+) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     let g = Vec3::new(0.0, gravity_y, 0.0);
-    for i in 0..mesh.pos.len() {
-        if mesh.weld_rep[i] as usize != i {
+    for (i, &rep) in mesh.weld_rep.iter().enumerate() {
+        if idx(rep) != i {
             continue;
         }
-        prev_pos[i] = mesh.pos[i];
-        if mesh.inv_mass[i] <= 0.0 {
+        let p = mesh.pos.get_mut(i).ok_or(InvalidTopology)?;
+        *prev_pos.get_mut(i).ok_or(InvalidTopology)? = *p;
+        if *mesh.inv_mass.get(i).ok_or(InvalidTopology)? <= 0.0 {
             continue;
         }
-        let v = vel[i] + g * dt;
-        vel[i] = v;
-        mesh.pos[i] = mesh.pos[i] + v * dt;
+        let v = vel.get_mut(i).ok_or(InvalidTopology)?;
+        *v = *v + g * dt;
+        *p = *p + *v * dt;
     }
+    Ok(())
 }
 
 fn update_velocities(
@@ -433,115 +538,131 @@ fn update_velocities(
     vel: &mut [Vec3],
     dt: f64,
     damping: f64,
-) {
+) -> Result<(), Mesh2DError> {
+    let mesh = mesh.get();
     let inv_dt = 1.0 / dt.max(1e-9);
-    for i in 0..mesh.pos.len() {
-        if mesh.weld_rep[i] as usize != i || mesh.inv_mass[i] <= 0.0 {
-            vel[i] = Vec3::ZERO;
+    for (i, &rep) in mesh.weld_rep.iter().enumerate() {
+        if idx(rep) != i || *mesh.inv_mass.get(i).ok_or(InvalidTopology)? <= 0.0 {
+            *vel.get_mut(i).ok_or(InvalidTopology)? = Vec3::ZERO;
             continue;
         }
-        let mut v = (mesh.pos[i] - prev_pos[i]) * (inv_dt * damping);
+        let mut v = (*mesh.pos.get(i).ok_or(InvalidTopology)? - *prev_pos.get(i).ok_or(InvalidTopology)?) * (inv_dt * damping);
         // Clamp extreme velocity spikes to guarantee zero spiking / triangle inversion.
         let spd = v.length();
         if spd > 1.8 {
             v = v * (1.8 / spd);
         }
-        vel[i] = v;
+        *vel.get_mut(i).ok_or(InvalidTopology)? = v;
     }
+    Ok(())
 }
 
-fn project_pins(mesh: &mut ClothMesh<'_>, in_sewing: bool) {
+fn project_pins(mesh: &mut ClothMesh<'_>, in_sewing: bool) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for pin in mesh.pins.iter() {
         if pin.sewing_only && !in_sewing {
             continue;
         }
-        let r = mesh.weld_rep[pin.vertex as usize] as usize;
+        let r = representative(mesh, pin.vertex)?;
+        let p = mesh.pos.get_mut(r).ok_or(InvalidTopology)?;
         if pin.stiffness >= 1.0 {
-            mesh.pos[r] = pin.target;
-        } else if mesh.inv_mass[r] > 0.0 {
+            *p = pin.target;
+        } else if *mesh.inv_mass.get(r).ok_or(InvalidTopology)? > 0.0 {
             let s = pin.stiffness.clamp(0.0, 1.0);
-            mesh.pos[r] = mesh.pos[r] * (1.0 - s) + pin.target * s;
+            *p = *p * (1.0 - s) + pin.target * s;
         }
     }
+    Ok(())
 }
 
-fn project_seams(mesh: &mut ClothMesh<'_>, sew_alpha: f64, max_pull: f64) {
+fn project_seams(mesh: &mut ClothMesh<'_>, sew_alpha: f64, max_pull: f64) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     // Progressive pull stiffness ramps from 0.15 to 0.85 over Stage 1.
     let strength = 0.15 + 0.70 * sew_alpha;
     for pair in mesh.seam_pairs.iter() {
-        let ra = mesh.weld_rep[pair.a as usize] as usize;
-        let rb = mesh.weld_rep[pair.b as usize] as usize;
+        let ra = representative(mesh, pair.a)?;
+        let rb = representative(mesh, pair.b)?;
         if ra == rb {
             continue;
         }
-        let wa = mesh.inv_mass[ra];
-        let wb = mesh.inv_mass[rb];
+        let wa = *mesh.inv_mass.get(ra).ok_or(InvalidTopology)?;
+        let wb = *mesh.inv_mass.get(rb).ok_or(InvalidTopology)?;
         let wsum = wa + wb;
         if wsum <= 1e-12 {
             continue;
         }
-        let diff = mesh.pos[rb] - mesh.pos[ra];
+        let pb = *mesh.pos.get(rb).ok_or(InvalidTopology)?;
+        let pa = *mesh.pos.get(ra).ok_or(InvalidTopology)?;
+        let diff = pb - pa;
         let dist = diff.length();
-        if dist <= 1e-7 {
+        if !dist.is_finite() || dist <= 1e-7 {
             continue;
         }
         let pull = (dist * strength).min(max_pull);
         let dir = diff * (pull / dist);
-        mesh.pos[ra] = mesh.pos[ra] + dir * (wa / wsum);
-        mesh.pos[rb] = mesh.pos[rb] - dir * (wb / wsum);
+        *mesh.pos.get_mut(ra).ok_or(InvalidTopology)? = pa + dir * (wa / wsum);
+        *mesh.pos.get_mut(rb).ok_or(InvalidTopology)? = pb - dir * (wb / wsum);
     }
+    Ok(())
 }
 
 /// Anchor internal-seam sub-panel edge vertices (`sub_vert`) cleanly onto their host interior
 /// surface vertex (`host_vert + host_normal * offset`), transferring real sub-panel gravity
 /// weight back onto the host panel while allowing hanging flaps & folded collar leaves to hinge!
-fn project_internal_stitches(mesh: &mut ClothMesh<'_>) {
+fn project_internal_stitches(mesh: &mut ClothMesh<'_>) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for st in mesh.internal_stitches.iter() {
-        let rh = mesh.weld_rep[st.host_vert as usize] as usize;
-        let rs = mesh.weld_rep[st.sub_vert as usize] as usize;
+        let rh = representative(mesh, st.host_vert)?;
+        let rs = representative(mesh, st.sub_vert)?;
         if rh == rs {
             continue;
         }
-        let target = mesh.pos[rh] + mesh.normals[rh] * st.normal_offset_m;
-        let wh = mesh.inv_mass[rh];
-        let ws = mesh.inv_mass[rs];
+        let host = *mesh.pos.get(rh).ok_or(InvalidTopology)?;
+        let sub = *mesh.pos.get(rs).ok_or(InvalidTopology)?;
+        let target = host + *mesh.normals.get(rh).ok_or(InvalidTopology)? * st.normal_offset_m;
+        let wh = *mesh.inv_mass.get(rh).ok_or(InvalidTopology)?;
+        let ws = *mesh.inv_mass.get(rs).ok_or(InvalidTopology)?;
         let wsum = wh * 0.25 + ws;
         if wsum <= 1e-12 {
             continue;
         }
-        let diff = target - mesh.pos[rs];
-        mesh.pos[rs] = mesh.pos[rs] + diff * (ws / wsum);
-        mesh.pos[rh] = mesh.pos[rh] - diff * (wh * 0.25 / wsum);
+        let diff = target - sub;
+        *mesh.pos.get_mut(rs).ok_or(InvalidTopology)? = sub + diff * (ws / wsum);
+        *mesh.pos.get_mut(rh).ok_or(InvalidTopology)? = host - diff * (wh * 0.25 / wsum);
     }
+    Ok(())
 }
 
-fn project_elastics(mesh: &mut ClothMesh<'_>) {
+fn project_elastics(mesh: &mut ClothMesh<'_>) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for el in mesh.elastics.iter() {
-        let ra = mesh.weld_rep[el.a as usize] as usize;
-        let rb = mesh.weld_rep[el.b as usize] as usize;
+        let ra = representative(mesh, el.a)?;
+        let rb = representative(mesh, el.b)?;
         if ra == rb {
             continue;
         }
-        let wa = mesh.inv_mass[ra];
-        let wb = mesh.inv_mass[rb];
+        let wa = *mesh.inv_mass.get(ra).ok_or(InvalidTopology)?;
+        let wb = *mesh.inv_mass.get(rb).ok_or(InvalidTopology)?;
         let wsum = wa + wb;
         if wsum <= 1e-12 {
             continue;
         }
-        let diff = mesh.pos[rb] - mesh.pos[ra];
+        let pb = *mesh.pos.get(rb).ok_or(InvalidTopology)?;
+        let pa = *mesh.pos.get(ra).ok_or(InvalidTopology)?;
+        let diff = pb - pa;
         let len = diff.length();
-        if len <= 1e-9 {
+        if !len.is_finite() || len <= 1e-9 {
             continue;
         }
         let err = len - el.rest_len;
         let corr = diff * (err * 0.65 / len);
-        mesh.pos[ra] = mesh.pos[ra] + corr * (wa / wsum);
-        mesh.pos[rb] = mesh.pos[rb] - corr * (wb / wsum);
+        *mesh.pos.get_mut(ra).ok_or(InvalidTopology)? = pa + corr * (wa / wsum);
+        *mesh.pos.get_mut(rb).ok_or(InvalidTopology)? = pb - corr * (wb / wsum);
     }
+    Ok(())
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn apply_bounded_tri_step(
     pa: &mut Vec3,
     pb: &mut Vec3,
@@ -573,35 +694,36 @@ fn project_continuum_membrane(
     dt: f64,
     stiffness_scale: f64,
     max_tensile_strain: f64,
-) {
+) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     let dt2 = dt * dt;
-    for ti in 0..mesh.triangles.len() {
-        let [ia, ib, ic] = mesh.triangles[ti];
-        let ra = mesh.weld_rep[ia as usize] as usize;
-        let rb = mesh.weld_rep[ib as usize] as usize;
-        let rc = mesh.weld_rep[ic as usize] as usize;
+    for (ti, &[ia, ib, ic]) in mesh.triangles.iter().enumerate() {
+        let ra = representative(mesh, ia)?;
+        let rb = representative(mesh, ib)?;
+        let rc = representative(mesh, ic)?;
         if ra == rb || rb == rc || rc == ra {
             continue;
         }
-        let area = mesh.tri_rest_area[ti];
+        let area = *mesh.tri_rest_area.get(ti).ok_or(InvalidTopology)?;
         if area <= 1e-10 {
             continue;
         }
-        let wa = mesh.inv_mass[ra];
-        let wb = mesh.inv_mass[rb];
-        let wc = mesh.inv_mass[rc];
+        let wa = *mesh.inv_mass.get(ra).ok_or(InvalidTopology)?;
+        let wb = *mesh.inv_mass.get(rb).ok_or(InvalidTopology)?;
+        let wc = *mesh.inv_mass.get(rc).ok_or(InvalidTopology)?;
         if wa + wb + wc <= 1e-12 {
             continue;
         }
-        let [d00, d01, d10, d11] = mesh.tri_dm_inv[ti];
-        let fab = patterns.fabrics.get(mesh.tri_fabric[ti] as usize);
-        let k_weft = fab.map(|f| f.weft_stiffness).unwrap_or(800.0) * stiffness_scale;
-        let k_warp = fab.map(|f| f.warp_stiffness).unwrap_or(900.0) * stiffness_scale;
-        let k_shear = fab.map(|f| f.shear_stiffness).unwrap_or(160.0) * stiffness_scale;
+        let [d00, d01, d10, d11] = *mesh.tri_dm_inv.get(ti).ok_or(InvalidTopology)?;
+        let fabric_id = *mesh.tri_fabric.get(ti).ok_or(InvalidTopology)?;
+        let fab = patterns.get().fabrics.get(usize::from(fabric_id)).ok_or(InvalidTopology)?;
+        let k_weft = fab.weft_stiffness * stiffness_scale;
+        let k_warp = fab.warp_stiffness * stiffness_scale;
+        let k_shear = fab.shear_stiffness * stiffness_scale;
 
-        let mut pa = mesh.pos[ra];
-        let mut pb = mesh.pos[rb];
-        let mut pc = mesh.pos[rc];
+        let mut pa = *mesh.pos.get(ra).ok_or(InvalidTopology)?;
+        let mut pb = *mesh.pos.get(rb).ok_or(InvalidTopology)?;
+        let mut pc = *mesh.pos.get(rc).ok_or(InvalidTopology)?;
 
         // Project weft then warp, recomputing edges after each bounded step.
         for (d0, d1, stiffness) in [(d00, d10, k_weft), (d01, d11, k_warp)] {
@@ -609,7 +731,7 @@ fn project_continuum_membrane(
             let e2 = pc - pa;
             let stretch = e1 * d0 + e2 * d1;
             let len = stretch.length();
-            if len > 1e-9 {
+            if len.is_finite() && len > 1e-9 {
                 let c = len - 1.0;
                 let dir = stretch * (1.0 / len);
                 let gb = dir * d0;
@@ -618,7 +740,7 @@ fn project_continuum_membrane(
                 let k_eff = if len > max_tensile_strain { stiffness * 3.0 } else { stiffness };
                 let alpha = 1.0 / (k_eff * area * dt2).max(1e-9);
                 let denom = wa * ga.dot(ga) + wb * gb.dot(gb) + wc * gc.dot(gc) + alpha;
-                if denom > 1e-12 {
+                if denom.is_finite() && denom > 1e-12 {
                     let lam = -c / denom;
                     apply_bounded_tri_step(&mut pa, &mut pb, &mut pc, ga, gb, gc, wa, wb, wc, lam, 0.0028);
                 }
@@ -637,44 +759,45 @@ fn project_continuum_membrane(
             let ga = -(gb + gc);
             let alpha = 1.0 / (k_shear * area * dt2).max(1e-9);
             let denom = wa * ga.dot(ga) + wb * gb.dot(gb) + wc * gc.dot(gc) + alpha;
-            if denom > 1e-12 {
+            if denom.is_finite() && denom > 1e-12 {
                 let lam = -c / denom;
                 apply_bounded_tri_step(&mut pa, &mut pb, &mut pc, ga, gb, gc, wa, wb, wc, lam, 0.0024);
             }
         }
 
-        mesh.pos[ra] = pa;
-        mesh.pos[rb] = pb;
-        mesh.pos[rc] = pc;
+        *mesh.pos.get_mut(ra).ok_or(InvalidTopology)? = pa;
+        *mesh.pos.get_mut(rb).ok_or(InvalidTopology)? = pb;
+        *mesh.pos.get_mut(rc).ok_or(InvalidTopology)? = pc;
     }
+    Ok(())
 }
 
 /// Exact Bridson / Bergou / XPBD isometric dihedral bending projection.
-fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: f64) {
+fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: f64) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     let dt2 = dt * dt;
-    for hi in 0..mesh.hinges.len() {
-        let h = mesh.hinges[hi];
-        let r0 = mesh.weld_rep[h.v0 as usize] as usize;
-        let r1 = mesh.weld_rep[h.v1 as usize] as usize;
-        let r2 = mesh.weld_rep[h.v2 as usize] as usize;
-        let r3 = mesh.weld_rep[h.v3 as usize] as usize;
+    for h in mesh.hinges.iter() {
+        let r0 = representative(mesh, h.v0)?;
+        let r1 = representative(mesh, h.v1)?;
+        let r2 = representative(mesh, h.v2)?;
+        let r3 = representative(mesh, h.v3)?;
 
-        let w0 = mesh.inv_mass[r0];
-        let w1 = mesh.inv_mass[r1];
-        let w2 = mesh.inv_mass[r2];
-        let w3 = mesh.inv_mass[r3];
+        let w0 = *mesh.inv_mass.get(r0).ok_or(InvalidTopology)?;
+        let w1 = *mesh.inv_mass.get(r1).ok_or(InvalidTopology)?;
+        let w2 = *mesh.inv_mass.get(r2).ok_or(InvalidTopology)?;
+        let w3 = *mesh.inv_mass.get(r3).ok_or(InvalidTopology)?;
         if w0 + w1 + w2 + w3 <= 1e-12 {
             continue;
         }
 
-        let p0 = mesh.pos[r0];
-        let p1 = mesh.pos[r1];
-        let p2 = mesh.pos[r2];
-        let p3 = mesh.pos[r3];
+        let p0 = *mesh.pos.get(r0).ok_or(InvalidTopology)?;
+        let p1 = *mesh.pos.get(r1).ok_or(InvalidTopology)?;
+        let p2 = *mesh.pos.get(r2).ok_or(InvalidTopology)?;
+        let p3 = *mesh.pos.get(r3).ok_or(InvalidTopology)?;
 
         let e = p1 - p0;
         let elen2 = e.dot(e);
-        if elen2 <= 1e-12 {
+        if !elen2.is_finite() || elen2 <= 1e-12 {
             continue;
         }
         let elen = sqrt(elen2);
@@ -684,7 +807,7 @@ fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: 
         let n2 = (p3 - p0).cross(e);
         let n1_len2 = n1.dot(n1);
         let n2_len2 = n2.dot(n2);
-        if n1_len2 <= 1e-14 || n2_len2 <= 1e-14 {
+        if !n1_len2.is_finite() || !n2_len2.is_finite() || n1_len2 <= 1e-14 || n2_len2 <= 1e-14 {
             continue;
         }
         let n1_hat = n1 * (1.0 / sqrt(n1_len2));
@@ -716,7 +839,7 @@ fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: 
         let k_eff = (h.stiffness * geom_factor * stiffness_scale).max(1e-8);
         let alpha = 1.0 / (k_eff * dt2).max(1e-12);
         let denom = w0 * g0.dot(g0) + w1 * g1.dot(g1) + w2 * g2.dot(g2) + w3 * g3.dot(g3) + alpha;
-        if denom <= 1e-12 {
+        if !denom.is_finite() || denom <= 1e-12 {
             continue;
         }
         let lam = -c / denom;
@@ -726,11 +849,12 @@ fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: 
         let d3 = g3 * (w3 * lam);
         let max_d = d0.length().max(d1.length()).max(d2.length()).max(d3.length());
         let scale = if max_d > 0.0020 { 0.0020 / max_d } else { 1.0 };
-        mesh.pos[r0] = p0 + d0 * scale;
-        mesh.pos[r1] = p1 + d1 * scale;
-        mesh.pos[r2] = p2 + d2 * scale;
-        mesh.pos[r3] = p3 + d3 * scale;
+        *mesh.pos.get_mut(r0).ok_or(InvalidTopology)? = p0 + d0 * scale;
+        *mesh.pos.get_mut(r1).ok_or(InvalidTopology)? = p1 + d1 * scale;
+        *mesh.pos.get_mut(r2).ok_or(InvalidTopology)? = p2 + d2 * scale;
+        *mesh.pos.get_mut(r3).ok_or(InvalidTopology)? = p3 + d3 * scale;
     }
+    Ok(())
 }
 
 fn project_collider(
@@ -741,20 +865,25 @@ fn project_collider(
     margin_m: f64,
     sewing: bool,
     cad_scratch: &mut Scratch<'_>,
-) {
-    for i in 0..mesh.pos.len() {
-        if mesh.weld_rep[i] as usize != i || mesh.inv_mass[i] <= 0.0 {
+) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
+    for (i, &rep) in mesh.weld_rep.iter().enumerate() {
+        if idx(rep) != i || *mesh.inv_mass.get(i).ok_or(InvalidTopology)? <= 0.0 {
             continue;
         }
-        let fab = patterns.fabrics.get(mesh.vert_fabric[i] as usize);
-        let thick = fab.map(|f| f.thickness.as_m() * 0.5).unwrap_or(0.001) + margin_m;
-        let mu = if sewing { 0.20 } else { fab.map(|f| f.friction).unwrap_or(0.55) };
-        let q = collider.query(mesh.pos[i], cad_scratch);
+        let fabric_id = *mesh.vert_fabric.get(i).ok_or(InvalidTopology)?;
+        let fab = patterns.get().fabrics.get(usize::from(fabric_id)).ok_or(InvalidTopology)?;
+        let thick = fab.thickness.as_m() * 0.5 + margin_m;
+        if !solver_point(*mesh.pos.get(i).ok_or(InvalidTopology)?) {
+            return Err(Mesh2DError::InvalidInput { what: "cloth displacement" });
+        }
+        let mu = if sewing { 0.20 } else { fab.friction };
+        let q = collider.query(*mesh.pos.get(i).ok_or(InvalidTopology)?, cad_scratch)?;
         if q.signed_dist < thick {
             let pen = thick - q.signed_dist;
             let p_proj = q.closest + q.normal * thick;
             // Apply tangential Coulomb friction relative to previous substep position.
-            let disp = p_proj - prev_pos[i];
+            let disp = p_proj - *prev_pos.get(i).ok_or(InvalidTopology)?;
             let normal_disp = q.normal * disp.dot(q.normal);
             let tang = disp - normal_disp;
             let tang_len = tang.length();
@@ -768,73 +897,96 @@ fn project_collider(
             } else {
                 p_proj
             };
-            mesh.pos[i] = p_final;
+            if !solver_point(p_final) {
+                return Err(Mesh2DError::InvalidInput { what: "collider projection" });
+            }
+            *mesh.pos.get_mut(i).ok_or(InvalidTopology)? = p_final;
         }
     }
+    Ok(())
 }
 
 /// Deterministic spatial-hash cloth self-collision separating non-adjacent vertices within `radius`.
 fn project_self_collision(
     mesh: &mut ClothMesh<'_>,
     radius: f64,
-    cells: &mut Vec<(i64, u32), Alloc<'_>>,
+    cells: &mut crate::Scratch<'_, ([i64; 3], u32)>,
 ) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     cells.clear();
     let inv_cell = 1.0 / (radius * 1.25).max(1e-4);
-    for i in 0..mesh.pos.len() {
-        if mesh.weld_rep[i] as usize != i {
+    for (i, &rep) in mesh.weld_rep.iter().enumerate() {
+        if idx(rep) != i {
             continue;
         }
-        let p = mesh.pos[i];
-        let cx = cell_coord(p.x, inv_cell);
-        let cy = cell_coord(p.y, inv_cell);
-        let cz = cell_coord(p.z, inv_cell);
-        let key = pack_cell(cx, cy, cz);
-        push(cells, (key, i as u32))?;
+        let p = *mesh.pos.get(i).ok_or(InvalidTopology)?;
+        if !solver_point(p) {
+            return Err(Mesh2DError::InvalidInput { what: "self-contact position" });
+        }
+        let cx = cell_coord(p.x, inv_cell)?;
+        let cy = cell_coord(p.y, inv_cell)?;
+        let cz = cell_coord(p.z, inv_cell)?;
+        let key = [cx, cy, cz];
+        push(cells, (key, u32::try_from(i)?))?;
     }
-    cells.sort_unstable();
+    cells.as_mut_slice().sort_unstable();
 
     let r2 = radius * radius;
-    let mut start = 0usize;
-    while start < cells.len() {
-        let key = cells[start].0;
-        let mut end = start + 1;
-        while end < cells.len() && cells[end].0 == key {
-            end += 1;
-        }
-        // Check pairs within the same spatial cell (deterministic index order).
-        let cap = (end - start).min(24);
-        for a_i in 0..cap {
-            let va = cells[start + a_i].1 as usize;
-            let wa = mesh.inv_mass[va];
-            let pa_uv = mesh.rest_uv_m[va];
-            let panel_a = mesh.vert_panel[va];
-            for b_i in (a_i + 1)..cap {
-                let vb = cells[start + b_i].1 as usize;
-                let wb = mesh.inv_mass[vb];
+    // A radius fits in one cell. Visit the forward half of the 27-cell
+    // neighborhood exactly once, using contiguous runs along Z. Reject
+    // collapsed inputs instead of silently truncating dense contact lists.
+    let mut budget = cells.len().saturating_mul(256);
+    for (i, &([x, y, z], a)) in cells.as_slice().iter().enumerate() {
+        let va = idx(a);
+        let wa = *mesh.inv_mass.get(va).ok_or(InvalidTopology)?;
+        let pa_uv = *mesh.rest_uv_m.get(va).ok_or(InvalidTopology)?;
+        let panel_a = *mesh.vert_panel.get(va).ok_or(InvalidTopology)?;
+        for (dx, dy) in [(0, 0), (0, 1), (1, -1), (1, 0), (1, 1)] {
+            let low = [x + dx, y + dy, z - 1];
+            let high = [x + dx, y + dy, z + 1];
+            let start = if dx == 0 && dy == 0 {
+                i + 1
+            } else {
+                cells.as_slice().partition_point(|&(key, _)| key < low)
+            };
+            for &(key, b) in cells.as_slice().get(start..).ok_or(InvalidTopology)? {
+                if key > high {
+                    break;
+                }
+                budget = budget.checked_sub(1).ok_or(Mesh2DError::InvalidInput {
+                    what: "self-contact candidate budget exceeded",
+                })?;
+                let vb = idx(b);
+                let wb = *mesh.inv_mass.get(vb).ok_or(InvalidTopology)?;
                 if wa + wb <= 1e-12 {
                     continue;
                 }
                 // Skip vertices that are neighbours in 2D rest space on the same panel.
-                if panel_a == mesh.vert_panel[vb] {
-                    let duv = mesh.rest_uv_m[vb] - pa_uv;
+                if panel_a == *mesh.vert_panel.get(vb).ok_or(InvalidTopology)? {
+                    let duv = *mesh.rest_uv_m.get(vb).ok_or(InvalidTopology)? - pa_uv;
                     if duv.dot(duv) < (radius * 2.8) * (radius * 2.8) {
                         continue;
                     }
                 }
-                let diff = mesh.pos[vb] - mesh.pos[va];
+                let pb = *mesh.pos.get(vb).ok_or(InvalidTopology)?;
+                let pa = *mesh.pos.get(va).ok_or(InvalidTopology)?;
+                let diff = pb - pa;
                 let d2 = diff.dot(diff);
-                if d2 < r2 && d2 > 1e-12 {
-                    let d = sqrt(d2);
+                if d2 < r2 {
+                    let d = sqrt(d2.max(0.0));
                     let push_dist = (radius - d) * 0.45;
-                    let dir = diff * (push_dist / d);
+                    // Coincident vertices lack a unique separation axis.
+                    let dir = if d > 1e-12 {
+                        diff * (push_dist / d)
+                    } else {
+                        Vec3::new(push_dist, 0.0, 0.0)
+                    };
                     let wsum = wa + wb;
-                    mesh.pos[va] = mesh.pos[va] - dir * (wa / wsum);
-                    mesh.pos[vb] = mesh.pos[vb] + dir * (wb / wsum);
+                    *mesh.pos.get_mut(va).ok_or(InvalidTopology)? = pa - dir * (wa / wsum);
+                    *mesh.pos.get_mut(vb).ok_or(InvalidTopology)? = pb + dir * (wb / wsum);
                 }
             }
         }
-        start = end;
     }
     Ok(())
 }
@@ -843,23 +995,27 @@ fn project_self_collision(
 /// index wins). Sums masses and averages positions/velocities so seams become 100% watertight
 /// while keeping per-panel UV/seam attributes intact!
 fn weld_seams_topologically(
-    mesh: &mut ClothMesh<'_>,
+    owner: &mut ClothMesh<'_>,
     vel: &mut [Vec3],
     scratch: Alloc<'_>,
 ) -> Result<u32, Mesh2DError> {
+    let mesh = owner.columns_mut();
     let n = mesh.pos.len();
-    let mut parent = Vec::new_in(scratch);
+    let mut parent = crate::Scratch::new(scratch);
     for i in 0..n {
-        push(&mut parent, i as u32)?;
+        push(&mut parent, u32::try_from(i)?)?;
     }
 
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
-            let p = parent[x as usize];
-            parent[x as usize] = parent[p as usize];
+    fn find(parent: &mut [u32], mut x: u32) -> Result<u32, Mesh2DError> {
+        for _ in 0..parent.len() {
+            let p = *parent.get(idx(x)).ok_or(InvalidTopology)?;
+            if p == x {
+                return Ok(x);
+            }
+            *parent.get_mut(idx(x)).ok_or(InvalidTopology)? = *parent.get(idx(p)).ok_or(InvalidTopology)?;
             x = p;
         }
-        x
+        Err(InvalidTopology)
     }
 
     let mut welded_pairs = 0u32;
@@ -867,21 +1023,21 @@ fn weld_seams_topologically(
         if !pair.weld {
             continue;
         }
-        let ra = find(&mut parent, pair.a);
-        let rb = find(&mut parent, pair.b);
+        let ra = find(parent.as_mut_slice(), pair.a)?;
+        let rb = find(parent.as_mut_slice(), pair.b)?;
         if ra != rb {
             let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-            parent[hi as usize] = lo;
+            *parent.as_mut_slice().get_mut(idx(hi)).ok_or(InvalidTopology)? = lo;
             welded_pairs += 1;
         }
     }
 
     // Accumulate mass-weighted positions and velocities onto each root.
-    let mut mass_sum = Vec::new_in(scratch);
-    let mut pos_sum = Vec::new_in(scratch);
-    let mut vel_sum = Vec::new_in(scratch);
-    let mut count = Vec::new_in(scratch);
-    let mut pinned = Vec::new_in(scratch);
+    let mut mass_sum = crate::Scratch::new(scratch);
+    let mut pos_sum = crate::Scratch::new(scratch);
+    let mut vel_sum = crate::Scratch::new(scratch);
+    let mut count = crate::Scratch::new(scratch);
+    let mut pinned = crate::Scratch::new(scratch);
     for _ in 0..n {
         push(&mut mass_sum, 0.0f64)?;
         push(&mut pos_sum, Vec3::ZERO)?;
@@ -891,36 +1047,62 @@ fn weld_seams_topologically(
     }
 
     for i in 0..n {
-        let r = find(&mut parent, i as u32) as usize;
-        mesh.weld_rep[i] = r as u32;
-        if mesh.inv_mass[i] <= 0.0 {
-            pinned[r] = true;
-            pos_sum[r] = pos_sum[r] + mesh.pos[i];
-            count[r] += 1;
-        } else {
-            let m = 1.0 / mesh.inv_mass[i];
-            mass_sum[r] += m;
-            pos_sum[r] = pos_sum[r] + mesh.pos[i];
-            vel_sum[r] = vel_sum[r] + vel[i];
-            count[r] += 1;
+        let root = find(parent.as_mut_slice(), u32::try_from(i)?)?;
+        *mesh.weld_rep.get_mut(i).ok_or(InvalidTopology)? = root;
+        let r = idx(root);
+        let fixed = pinned.as_mut_slice().get_mut(r).ok_or(InvalidTopology)?;
+        let sum = pos_sum.as_mut_slice().get_mut(r).ok_or(InvalidTopology)?;
+        let p = *mesh.pos.get(i).ok_or(InvalidTopology)?;
+        let w = *mesh.inv_mass.get(i).ok_or(InvalidTopology)?;
+        if w <= 0.0 {
+            // Hard pins dominate all finite masses. Average only pinned
+            // positions when multiple hard constraints share a weld.
+            if !*fixed {
+                *fixed = true;
+                *sum = Vec3::ZERO;
+            }
+            *sum = *sum + p;
+            *count.as_mut_slice().get_mut(r).ok_or(InvalidTopology)? += 1;
+        } else if !*fixed {
+            let m = 1.0 / w;
+            *mass_sum.as_mut_slice().get_mut(r).ok_or(InvalidTopology)? += m;
+            *sum = *sum + p * m;
+            let speed = vel_sum.as_mut_slice().get_mut(r).ok_or(InvalidTopology)?;
+            *speed = *speed + *vel.get(i).ok_or(InvalidTopology)? * m;
         }
     }
 
-    for i in 0..n {
-        if mesh.weld_rep[i] as usize == i && count[i] > 0 {
-            let inv_c = 1.0 / (count[i] as f64);
-            mesh.pos[i] = pos_sum[i] * inv_c;
-            vel[i] = vel_sum[i] * inv_c;
-            mesh.inv_mass[i] = if pinned[i] || mass_sum[i] <= 1e-12 { 0.0 } else { 1.0 / mass_sum[i] };
+    for (i, &rep) in mesh.weld_rep.iter().enumerate() {
+        if idx(rep) == i {
+            if *pinned.as_slice().get(i).ok_or(InvalidTopology)? {
+                let pins = *count.as_slice().get(i).ok_or(InvalidTopology)?;
+                *mesh.pos.get_mut(i).ok_or(InvalidTopology)? = *pos_sum.as_slice().get(i).ok_or(InvalidTopology)? * (1.0 / f64::from(pins));
+                *vel.get_mut(i).ok_or(InvalidTopology)? = Vec3::ZERO;
+                *mesh.inv_mass.get_mut(i).ok_or(InvalidTopology)? = 0.0;
+            } else {
+                let inv = 1.0 / *mass_sum.as_slice().get(i).ok_or(InvalidTopology)?;
+                *mesh.pos.get_mut(i).ok_or(InvalidTopology)? = *pos_sum.as_slice().get(i).ok_or(InvalidTopology)? * inv;
+                *vel.get_mut(i).ok_or(InvalidTopology)? = *vel_sum.as_slice().get(i).ok_or(InvalidTopology)? * inv;
+                *mesh.inv_mass.get_mut(i).ok_or(InvalidTopology)? = inv;
+            }
         }
     }
-    sync_welded_positions(mesh);
+    sync_welded_positions(owner);
     Ok(welded_pairs)
 }
 
+/// Copy representative positions atomically with respect to malformed weld maps.
+/// A malformed map leaves all positions unchanged.
 pub fn sync_welded_positions(mesh: &mut ClothMesh<'_>) {
-    for i in 0..mesh.pos.len() {
-        let r = mesh.weld_rep[i] as usize;
-        mesh.pos[i] = mesh.pos[r];
+    let mesh = mesh.columns_mut();
+    if mesh.weld_rep.len() != mesh.pos.len()
+        || mesh.weld_rep.iter().any(|&r| mesh.weld_rep.get(idx(r)) != Some(&r))
+    {
+        return;
+    }
+    for (i, &root) in mesh.weld_rep.iter().enumerate() {
+        let Some(&p) = mesh.pos.get(idx(root)) else { return };
+        let Some(dst) = mesh.pos.get_mut(i) else { return };
+        *dst = p;
     }
 }

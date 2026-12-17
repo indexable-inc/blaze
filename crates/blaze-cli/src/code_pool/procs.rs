@@ -340,7 +340,10 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{
+        Frame, MadeProcs, PROCS_HAND_WAIT, PROCS_WAIT, PoolClock, Procs, ProcsByNeed, ProcsSide,
+        WorkerProcsRelay,
+    };
 
     struct CountingFailProcs {
         calls: Cell<usize>,

@@ -21,7 +21,7 @@ use blaze_lir::op::Op;
 use blaze_lir::ty::Ty;
 use blaze_lir::verify::{VerifyError, verify_in};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 
 use crate::compute_gpu::count_live_inputs;
 
@@ -31,7 +31,7 @@ const MAX_LIR_PARAMS: usize = 65;
 const MAX_LOWER_NODES: usize = 256;
 
 /// Output of lowering a [`ComputeGraph`] to verified CPU [`blaze_lir::Func`].
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 pub struct ComputeLirResult<A: Allocator> {
     pub func: Func<A>,
     pub numeric_stats: NumericPassStats,
@@ -53,7 +53,7 @@ pub enum ComputeLirError {
     UnsupportedFft2d { node: ComputeNodeId },
     /// Graph exceeded fixed parameter or node table capacity.
     CapacityExceeded { kind: &'static str, max: usize },
-    /// An intermediate buffer size overflowed 32-bit LIR stack slot size.
+    /// A buffer exceeds the LIR address or stack slot size.
     BufferSizeOverflow { node: ComputeNodeId },
     /// LIR builder failed to construct the function.
     Build(BuildError),
@@ -84,7 +84,7 @@ impl fmt::Display for ComputeLirError {
             Self::BufferSizeOverflow { node } => {
                 write!(
                     f,
-                    "compute LIR lowering failed: intermediate node {node:?} overflows u32 slot"
+                    "compute LIR lowering failed: buffer size overflow at {node:?}"
                 )
             }
             Self::Build(err) => write!(f, "compute LIR lowering failed in LIR builder: {err}"),
@@ -132,8 +132,6 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
     schedule: Option<&SynthesizedSchedule>,
     alloc: A,
 ) -> Result<ComputeLirResult<A>, ComputeLirError> {
-    graph.verify().map_err(ComputeLirError::InvalidGraph)?;
-
     let nodes = graph.nodes();
     if nodes.len() > MAX_LOWER_NODES {
         return Err(ComputeLirError::CapacityExceeded {
@@ -142,12 +140,19 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
         });
     }
 
+    let verified = graph.verify().map_err(ComputeLirError::InvalidGraph)?;
     let &[primary_out] = graph.outputs() else {
         return Err(ComputeLirError::OutputCount { count: graph.outputs().len() });
     };
-    for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"));
-        if !graph.is_dead(id) && node.ty != ScalarTy::F32 {
+    for (id, node) in (0u32..).map(ComputeNodeId).zip(nodes) {
+        if graph.is_dead(id) {
+            continue;
+        }
+        // The generated pointer offsets are 64-bit byte offsets, even for ABI buffers.
+        if node.shape.elem_count().checked_mul(4).is_none() {
+            return Err(ComputeLirError::BufferSizeOverflow { node: id });
+        }
+        if node.ty != ScalarTy::F32 {
             return Err(ComputeLirError::UnsupportedScalar { node: id, ty: node.ty });
         }
     }
@@ -157,28 +162,23 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
 
     // Count input slots needed for the kernel signature.
     let input_slot_count = count_live_inputs(graph);
-    let param_count = input_slot_count + 1; // inputs[0..N] + out_ptr
-    if param_count > MAX_LIR_PARAMS {
-        return Err(ComputeLirError::CapacityExceeded {
-            kind: "kernel params",
-            max: MAX_LIR_PARAMS,
-        });
-    }
-
-    let mut params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
-    for p in &mut params[..param_count] {
-        *p = Param::of(Ty::PTR);
-    }
-
+    let param_limit = ComputeLirError::CapacityExceeded {
+        kind: "kernel params",
+        max: MAX_LIR_PARAMS,
+    };
+    let param_count = input_slot_count.checked_add(1).ok_or(param_limit)?;
+    let params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
+    let sig_params = params.get(..param_count).ok_or(param_limit)?;
     let mut b = Builder::<A, Full>::new_in(64, alloc.clone());
-    let sig = b.sig(Conv::C, Variadic::No, &params[..param_count], &[]);
+    let sig = b.sig(Conv::C, Variadic::No, sig_params, &[]);
     b.set_signature(sig);
 
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
 
     let mut input_ptrs = [Value(0); MAX_LIR_PARAMS];
-    for ptr in &mut input_ptrs[..input_slot_count] {
+    let inputs = input_ptrs.get_mut(..input_slot_count).ok_or(param_limit)?;
+    for ptr in inputs.iter_mut() {
         *ptr = b.param(Ty::PTR);
     }
     let out_ptr = b.param(Ty::PTR);
@@ -194,32 +194,40 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
     };
 
     // Assign a dominating buffer pointer in `entry` for every live node.
-    let mut node_ptrs = [Value(0); MAX_LOWER_NODES];
-    for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"));
+    let mut node_ptrs = [None; MAX_LOWER_NODES];
+    for ((id, node), ptr) in (0u32..).map(ComputeNodeId).zip(nodes).zip(node_ptrs.iter_mut()) {
         if graph.is_dead(id) {
             continue;
         }
-        node_ptrs[idx] = if let ComputeOp::Input { slot, .. } = node.op {
-            input_ptrs[usize::from(slot)]
+        *ptr = Some(if let ComputeOp::Input { slot, .. } = node.op {
+            *inputs.get(usize::from(slot)).ok_or(param_limit)?
         } else if id == primary_out {
             out_ptr
         } else {
-            let bytes = node.shape.elem_count().saturating_mul(4).max(4);
-            let size_u32 = u32::try_from(bytes)
-                .map_err(|_| ComputeLirError::BufferSizeOverflow { node: id })?;
+            let bytes = node.shape.elem_count().max(1).checked_mul(4)
+                .ok_or(ComputeLirError::BufferSizeOverflow { node: id })?;
+            let Ok(size_u32) = u32::try_from(bytes) else {
+                return Err(ComputeLirError::BufferSizeOverflow { node: id });
+            };
             let slot = b.slot(size_u32, 2, SlotKind::Temp);
             b.slot_addr(slot)
-        };
+        });
     }
 
     // Lower every live compute node in topological order.
-    for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"));
+    for (id, node) in (0u32..).map(ComputeNodeId).zip(nodes) {
         if graph.is_dead(id) {
             continue;
         }
-        let dst_ptr = node_ptrs[idx];
+        let invalid_ref = |target| ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
+            consumer: Some(id),
+            target,
+            node_count: verified.node_count(),
+        });
+        let ptr = |target: ComputeNodeId| {
+            node_ptrs.get(target.index()).copied().flatten().ok_or_else(|| invalid_ref(target))
+        };
+        let dst_ptr = ptr(id)?;
         let contract_fma = node.policy.contract_fma;
         match node.op {
             ComputeOp::Input { .. } => {
@@ -242,9 +250,9 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                 let eff_tk = schedule.map_or(op_tile_k, |s| s.tile_k).clamp(1, seq_len.max(1));
                 emit_flash_attention(
                     &mut b,
-                    node_ptrs[q.index()],
-                    node_ptrs[k.index()],
-                    node_ptrs[v.index()],
+                    ptr(q)?,
+                    ptr(k)?,
+                    ptr(v)?,
                     dst_ptr,
                     seq_len,
                     head_dim,
@@ -258,8 +266,8 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
             ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
                 emit_matmul(
                     &mut b,
-                    node_ptrs[lhs.index()],
-                    node_ptrs[rhs.index()],
+                    ptr(lhs)?,
+                    ptr(rhs)?,
                     dst_ptr,
                     m,
                     n,
@@ -272,7 +280,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                 );
             }
             ComputeOp::Map { inputs: [a, b_id], arity, kind, space } => {
-                let cols = if node.shape.rank >= 2 { node.shape.dims[1].max(1) } else { 1 };
+                let cols = node.shape.dim(1).unwrap_or(1).max(1);
                 let looplet = space.to_looplet();
                 let elems = match space {
                     IndexSpace::Dense { .. } => node.shape.elem_count(),
@@ -282,8 +290,8 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                 };
                 emit_map(
                     &mut b,
-                    node_ptrs[a.index()],
-                    if arity == 2 { node_ptrs[b_id.index()] } else { node_ptrs[a.index()] },
+                    ptr(a)?,
+                    if arity == 2 { ptr(b_id)? } else { ptr(a)? },
                     dst_ptr,
                     elems,
                     cols,
@@ -296,7 +304,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                 let columnwise = node.shape.rank == 2 && axis == 0;
                 emit_softmax(
                     &mut b,
-                    node_ptrs[input.index()],
+                    ptr(input)?,
                     dst_ptr,
                     rows,
                     cols,
@@ -306,37 +314,39 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                 );
             }
             ComputeOp::Reduce { input, op, axis } => {
-                let in_shape = nodes[input.index()].shape;
+                let in_shape = graph.node(input).ok_or_else(|| invalid_ref(input))?.shape;
                 emit_reduce(
                     &mut b,
-                    node_ptrs[input.index()],
+                    ptr(input)?,
                     dst_ptr,
+                    input,
                     in_shape,
                     axis,
                     None,
                     op,
                     contract_fma,
                     &consts,
-                );
+                )?;
             }
             ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
-                let in_shape = nodes[input.index()].shape;
+                let in_shape = graph.node(input).ok_or_else(|| invalid_ref(input))?.shape;
                 emit_reduce(
                     &mut b,
-                    node_ptrs[input.index()],
+                    ptr(input)?,
                     dst_ptr,
+                    input,
                     in_shape,
                     axis,
                     Some(map_op),
                     reduce_op,
                     contract_fma,
                     &consts,
-                );
+                )?;
             }
             ComputeOp::Worklist { initial, .. } => {
                 emit_copy_loop(
                     &mut b,
-                    node_ptrs[initial.index()],
+                    ptr(initial)?,
                     dst_ptr,
                     node.shape.elem_count(),
                     &consts,
@@ -348,7 +358,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
             ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
                 emit_stencil2d(
                     &mut b,
-                    node_ptrs[input.index()],
+                    ptr(input)?,
                     dst_ptr,
                     width,
                     height,
@@ -362,7 +372,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
             ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
                 emit_stencil2d(
                     &mut b,
-                    node_ptrs[input.index()],
+                    ptr(input)?,
                     dst_ptr,
                     width,
                     height,
@@ -390,8 +400,8 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
 /// promises are never granted unless every live compute node permits them.
 fn effective_graph_policy(graph: &ComputeGraph, primary_out: ComputeNodeId) -> NumericPolicy {
     let mut acc: Option<NumericPolicy> = None;
-    for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"))) || matches!(node.op, ComputeOp::Input { .. }) {
+    for (id, node) in (0u32..).map(ComputeNodeId).zip(graph.nodes()) {
+        if graph.is_dead(id) || matches!(node.op, ComputeOp::Input { .. }) {
             continue;
         }
         acc = Some(match acc {
@@ -582,6 +592,7 @@ fn emit_flash_attention<A: Allocator + Clone>(
     let d_dot_hdr = b.create_block(BlockKind::Normal);
     let d_dot_body = b.create_block(BlockKind::Normal);
     let online_blk = b.create_block(BlockKind::Normal);
+    let update_blk = b.create_block(BlockKind::Normal);
     let v_hdr = b.create_block(BlockKind::Normal);
     let v_body = b.create_block(BlockKind::Normal);
     let j_latch = b.create_block(BlockKind::Normal);
@@ -653,7 +664,16 @@ fn emit_flash_attention<A: Allocator + Clone>(
     b.begin(online_blk);
     let dot_final = b.param(Ty::F32);
     let score = b.binary(Op::Fmul, Flags::NONE, dot_final, c_scale);
-    let m_new = b.binary(Op::FmaxNum, Flags::NONE, m_j, score);
+    // A masked key contributes neither a score nor a value. Skip it before
+    // subtracting -inf from -inf or multiplying a non-finite V by zero.
+    let j_next = b.binary(Op::Add, Flags::NONE, j, c.i_one);
+    let masked = b.fcmp(FloatCond::Oeq, score, c.f_neg_inf);
+    b.br(Flags::NONE, masked, (j_hdr, &[j_next, m_j, l_j]), (update_blk, &[]));
+
+    b.begin(update_blk);
+    let m_new = crate::lower_lir::emit_monoid_combine(
+        b, MonoidOp::Max, ScalarTy::F32, NumericPolicy::STRICT, m_j, score,
+    );
     let diff_old = b.binary(Op::Fsub, Flags::NONE, m_j, m_new);
     let diff_cur = b.binary(Op::Fsub, Flags::NONE, score, m_new);
     let alpha = emit_rational_exp_neg(b, diff_old, contract_fma, c);
@@ -681,7 +701,6 @@ fn emit_flash_attention<A: Allocator + Clone>(
     b.jump((v_hdr, &[dv_next]));
 
     b.begin(j_latch);
-    let j_next = b.binary(Op::Add, Flags::NONE, j, c.i_one);
     b.jump((j_hdr, &[j_next, m_new, l_new]));
 
     b.begin(kb_latch);
@@ -701,7 +720,10 @@ fn emit_flash_attention<A: Allocator + Clone>(
     let n_idx = b.binary(Op::Add, Flags::NONE, i_row_base, dn);
     let n_p = emit_elem_ptr(b, out_ptr, n_idx, c);
     let n_val = emit_load_f32(b, n_p);
-    let n_norm = b.binary(Op::Fdiv, Flags::NONE, n_val, l_final);
+    // An entirely masked row still contains the zeros written by zero_body.
+    let empty = b.fcmp(FloatCond::Oeq, l_final, c.f_zero);
+    let divisor = b.select(Flags::NONE, empty, c.f_one, l_final);
+    let n_norm = b.binary(Op::Fdiv, Flags::NONE, n_val, divisor);
     emit_store_f32(b, n_norm, n_p);
     let dn_next = b.binary(Op::Add, Flags::NONE, dn, c.i_one);
     b.jump((norm_hdr, &[dn_next, l_final]));
@@ -950,7 +972,10 @@ fn emit_softmax<A: Allocator + Clone>(
     b.begin(max_body);
     let m_idx = elem_index(b, cm);
     let mv = emit_load_at(b, src_ptr, m_idx, c);
-    let rmax_next = b.binary(Op::FmaxNum, Flags::NONE, rmax, mv);
+    // A NaN among masked entries must not be mistaken for an all-masked row.
+    let rmax_next = crate::lower_lir::emit_monoid_combine(
+        b, MonoidOp::Max, ScalarTy::F32, NumericPolicy::STRICT, rmax, mv,
+    );
     let cm_next = b.binary(Op::Add, Flags::NONE, cm, c.i_one);
     b.jump((max_hdr, &[cm_next, rmax_next]));
 
@@ -1003,25 +1028,29 @@ fn emit_reduce<A: Allocator + Clone>(
     b: &mut Builder<A, Full>,
     src_ptr: Value,
     dst_ptr: Value,
+    input: ComputeNodeId,
     in_shape: Shape,
     axis: u8,
     fused_map: Option<ElemOp>,
     reduce_op: MonoidOp,
     contract_fma: bool,
     c: &EntryConsts,
-) {
+) -> Result<(), ComputeLirError> {
     let ax = usize::from(axis);
-    let rank = usize::from(in_shape.rank).min(4);
+    let rank = usize::from(in_shape.rank);
+    let overflow = ComputeLirError::BufferSizeOverflow { node: input };
     let mut outer: u64 = 1;
     let mut inner: u64 = 1;
-    for d in 0..rank {
+    for (d, &extent) in in_shape.dims.iter().take(rank).enumerate() {
         if d < ax {
-            outer = outer.saturating_mul(u64::from(in_shape.dims[d]));
+            outer = outer.checked_mul(u64::from(extent)).ok_or(overflow)?;
         } else if d > ax {
-            inner = inner.saturating_mul(u64::from(in_shape.dims[d]));
+            inner = inner.checked_mul(u64::from(extent)).ok_or(overflow)?;
         }
     }
-    let red_len = u64::from(in_shape.dim(axis).unwrap_or(1));
+    let red_len = u64::from(in_shape.dim(axis).ok_or(ComputeLirError::InvalidGraph(
+        ComputeGraphError::InvalidAxis { node: input, axis, rank: in_shape.rank },
+    ))?);
 
     let c_outer = b.iconst(Ty::I64, u128::from(outer));
     let c_inner = b.iconst(Ty::I64, u128::from(inner));
@@ -1065,12 +1094,10 @@ fn emit_reduce<A: Allocator + Clone>(
         Some(map_op) => emit_elem_op(b, raw, None, map_op, Some(c_red), contract_fma, c),
         None => raw,
     };
-    let acc_next = match reduce_op {
-        MonoidOp::Add => b.binary(Op::Fadd, Flags::NONE, acc, val),
-        MonoidOp::Mul => b.binary(Op::Fmul, Flags::NONE, acc, val),
-        MonoidOp::Min => b.binary(Op::FminNum, Flags::NONE, acc, val),
-        MonoidOp::Max => b.binary(Op::FmaxNum, Flags::NONE, acc, val),
-    };
+    // The graph-wide numeric contract is applied after construction.
+    let acc_next = crate::lower_lir::emit_monoid_combine(
+        b, reduce_op, ScalarTy::F32, NumericPolicy::STRICT, acc, val,
+    );
     let r_next = b.binary(Op::Add, Flags::NONE, r, c.i_one);
     b.jump((r_hdr, &[r_next, acc_next]));
 
@@ -1086,6 +1113,7 @@ fn emit_reduce<A: Allocator + Clone>(
     b.jump((o_hdr, &[o_next]));
 
     b.begin(done);
+    Ok(())
 }
 
 fn emit_boundary_idx<A: Allocator + Clone>(
@@ -1245,9 +1273,9 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
             max: MAX_LOWER_NODES,
         });
     }
-    let nodes_len_u32 = u32::try_from(nodes.len()).map_err(|_| {
-        ComputeLirError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES }
-    })?;
+    let Ok(nodes_len_u32) = u32::try_from(nodes.len()) else {
+        return Err(ComputeLirError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES });
+    };
     if root.index() >= nodes.len() {
         return Err(ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
             consumer: None,
@@ -1257,23 +1285,14 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     }
 
     let input_slot_count = program.input_slot_count();
-    let param_count = input_slot_count + 1; // inputs[0..N] + out_ptr
-    if param_count > MAX_LIR_PARAMS {
-        return Err(ComputeLirError::CapacityExceeded {
-            kind: "looplet params",
-            max: MAX_LIR_PARAMS,
-        });
-    }
-
-    let mut params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
-    if let Some(param_slice) = params.get_mut(..param_count) {
-        for p in param_slice {
-            *p = Param::of(Ty::PTR);
-        }
-    }
-
+    let param_limit = ComputeLirError::CapacityExceeded {
+        kind: "looplet params",
+        max: MAX_LIR_PARAMS,
+    };
+    let param_count = input_slot_count.checked_add(1).ok_or(param_limit)?;
+    let params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
+    let sig_params = params.get(..param_count).ok_or(param_limit)?;
     let mut b = Builder::<A, Full>::new_in(64, alloc);
-    let sig_params = params.get(..param_count).unwrap_or(&[]);
     let sig = b.sig(Conv::C, Variadic::No, sig_params, &[]);
     b.set_signature(sig);
 
@@ -1281,10 +1300,9 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     b.begin(entry);
 
     let mut input_ptrs = [Value(0); MAX_LIR_PARAMS];
-    if let Some(in_slice) = input_ptrs.get_mut(..input_slot_count) {
-        for ptr in in_slice {
-            *ptr = b.param(Ty::PTR);
-        }
+    let inputs = input_ptrs.get_mut(..input_slot_count).ok_or(param_limit)?;
+    for ptr in inputs.iter_mut() {
+        *ptr = b.param(Ty::PTR);
     }
     let out_ptr = b.param(Ty::PTR);
 
@@ -1298,47 +1316,64 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
         f_neg_inf: b.fconst(Ty::F32, u128::from(f32::NEG_INFINITY.to_bits())),
     };
 
-    // Pre-allocate dominating temp stack slots in `entry` for any non-fused `Thunk` children.
-    let mut temp_ptrs = [Value(0); MAX_LOWER_NODES];
-    let mut has_temp = [false; MAX_LOWER_NODES];
-    for (idx, node) in nodes.iter().enumerate() {
-        let idx_u32 = u32::try_from(idx).map_err(|_| ComputeLirError::CapacityExceeded {
-            kind: "Looplet nodes",
-            max: MAX_LOWER_NODES,
-        })?;
-        if let LoopletKind::Thunk { expr_op, lhs, rhs } = node.kind
-            && !is_sparse_coiter_pair(nodes, expr_op, lhs, rhs)
-        {
-            for child_opt in [Some(lhs), rhs] {
-                if let Some(cid) = child_opt
-                    && let Some(cnode) = nodes.get(cid.index())
-                    && let Some(flag) = has_temp.get_mut(cid.index())
-                    && !*flag
-                {
-                    let len = u64::from(cnode.hi.max(node.hi).max(1));
-                    let bytes = len.saturating_mul(4);
-                    let size_u32 = u32::try_from(bytes).map_err(|_| {
-                        ComputeLirError::BufferSizeOverflow { node: ComputeNodeId(idx_u32) }
-                    })?;
-                    let slot = b.slot(size_u32, 2, SlotKind::Temp);
-                    if let Some(tp) = temp_ptrs.get_mut(cid.index()) {
-                        *tp = b.slot_addr(slot);
-                    }
-                    *flag = true;
-                }
+    // A shared child may have several consumers. Size its slot for the largest
+    // request before allocating any slots in the dominating entry block.
+    let mut temp_sizes = [0u32; MAX_LOWER_NODES];
+    for (idx, node) in (0u32..).zip(nodes) {
+        if let LoopletKind::Thunk { expr_op, lhs, rhs } = node.kind {
+            let actual = if rhs.is_some() { 2 } else { 1 };
+            if expr_op.expected_arity() != actual {
+                return Err(ComputeLirError::InvalidGraph(ComputeGraphError::InvalidArity {
+                    node: ComputeNodeId(idx),
+                    expected: expr_op.expected_arity(),
+                    actual,
+                }));
             }
+            if is_sparse_coiter_pair(nodes, expr_op, lhs, rhs) {
+                continue;
+            }
+            for cid in [Some(lhs), rhs].into_iter().flatten() {
+                let (Some(child), Some(size)) =
+                    (nodes.get(cid.index()), temp_sizes.get_mut(cid.index()))
+                else {
+                    return Err(ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
+                        consumer: Some(ComputeNodeId(idx)),
+                        target: ComputeNodeId(cid.0),
+                        node_count: nodes_len_u32,
+                    }));
+                };
+                // FinishThunk reads every index in the parent's interval. A
+                // larger slot alone cannot initialize missing child values.
+                if node.lo < node.hi && (child.lo > node.lo || child.hi < node.hi) {
+                    return Err(ComputeLirError::InvalidGraph(ComputeGraphError::InvalidBound {
+                        node: ComputeNodeId(idx),
+                    }));
+                }
+                let bytes = child.hi.max(1).checked_mul(4)
+                    .ok_or(ComputeLirError::BufferSizeOverflow { node: ComputeNodeId(idx) })?;
+                *size = (*size).max(bytes);
+            }
+        }
+    }
+    let mut temp_ptrs = [None; MAX_LOWER_NODES];
+    for (ptr, &size) in temp_ptrs.iter_mut().zip(temp_sizes.iter()) {
+        if size != 0 {
+            let slot = b.slot(size, 2, SlotKind::Temp);
+            *ptr = Some(b.slot_addr(slot));
         }
     }
 
     let ctx = LoopletLowerCtx {
         nodes,
-        input_ptrs: input_ptrs.get(..input_slot_count).unwrap_or(&[]),
-        temp_ptrs: temp_ptrs.get(..nodes.len()).unwrap_or(&[]),
+        input_ptrs: inputs,
+        temp_ptrs: &temp_ptrs,
+        node_count: nodes_len_u32,
         contract_fma: policy.contract_fma,
         consts: &consts,
     };
     let scratch = Erased::new(alloc);
-    with alloc = scratch.handle() { emit_looplet_iter(&mut b, &ctx, root, out_ptr) };
+    let lowered = with alloc = scratch.handle() { emit_looplet_iter(&mut b, &ctx, root, out_ptr) };
+    lowered?;
 
     b.ret(&[]);
     let mut func = b.finish().map_err(ComputeLirError::Build)?;
@@ -1354,7 +1389,8 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
 struct LoopletLowerCtx<'a> {
     nodes: &'a [LoopletNode],
     input_ptrs: &'a [Value],
-    temp_ptrs: &'a [Value],
+    temp_ptrs: &'a [Option<Value>],
+    node_count: u32,
     contract_fma: bool,
     consts: &'a EntryConsts,
 }
@@ -1401,7 +1437,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
     ctx: &LoopletLowerCtx<'_>,
     root: LoopletId,
     root_dst: Value,
-) using alloc: Alloc<'_> {
+) -> Result<(), ComputeLirError> using alloc: Alloc<'_> {
     enum EmitWork {
         Visit {
             id: LoopletId,
@@ -1431,7 +1467,17 @@ fn emit_looplet_iter<A: Allocator + Copy>(
     }
 
     let c = ctx.consts;
-    let mut stack = Vec::new();
+    let mut stack = LinearGuard::new(Vec::<EmitWork>::new(), |v| v.drop_with(alloc));
+    // A DAG with repeated children can expand exponentially even at bounded depth.
+    const MAX_VISITS: usize = MAX_LOWER_NODES * MAX_LOWER_NODES;
+    let mut visits = 0usize;
+    let invalid_ref = |target: LoopletId| ComputeLirError::InvalidGraph(
+        ComputeGraphError::InvalidNodeRef {
+            consumer: None,
+            target: ComputeNodeId(target.0),
+            node_count: ctx.node_count,
+        },
+    );
     stack.push(EmitWork::Visit { id: root, dst_ptr: root_dst, depth: 0 });
 
     while let Some(step) = stack.pop() {
@@ -1481,11 +1527,19 @@ fn emit_looplet_iter<A: Allocator + Copy>(
             }
             EmitWork::Visit { id, dst_ptr, depth } => {
                 if depth >= 64 {
-                    continue;
+                    return Err(ComputeLirError::CapacityExceeded { kind: "Looplet depth", max: 64 });
                 }
-                let Some(&node) = ctx.nodes.get(id.index()) else {
-                    continue;
-                };
+                if visits >= MAX_VISITS {
+                    return Err(ComputeLirError::CapacityExceeded {
+                        kind: "expanded Looplet nodes",
+                        max: MAX_VISITS,
+                    });
+                }
+                visits += 1;
+                let &node = ctx.nodes.get(id.index()).ok_or_else(|| invalid_ref(id))?;
+                let invalid_bound = ComputeLirError::InvalidGraph(
+                    ComputeGraphError::InvalidBound { node: ComputeNodeId(id.0) },
+                );
                 if node.lo >= node.hi {
                     continue;
                 }
@@ -1515,9 +1569,15 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     }
 
                     LoopletKind::Lookup { buf_slot, stride, offset } => {
-                        let Some(&src_ptr) = ctx.input_ptrs.get(usize::from(buf_slot)) else {
-                            continue;
-                        };
+                        let &src_ptr =
+                            ctx.input_ptrs.get(usize::from(buf_slot)).ok_or(invalid_bound)?;
+                        // The product of two u32 values plus a u32 fits in u64.
+                        let last = u64::from(node.hi - 1) * u64::from(stride) + u64::from(offset);
+                        if last.checked_mul(4).is_none() {
+                            return Err(ComputeLirError::BufferSizeOverflow {
+                                node: ComputeNodeId(id.0),
+                            });
+                        }
                         let c_lo = b.iconst(Ty::I64, u128::from(node.lo));
                         let c_hi = b.iconst(Ty::I64, u128::from(node.hi));
                         let c_stride = b.iconst(Ty::I64, u128::from(stride));
@@ -1561,9 +1621,8 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     }
 
                     LoopletKind::Switch { cond_slot, threshold, then_branch, else_branch } => {
-                        let Some(&cond_ptr) = ctx.input_ptrs.get(usize::from(cond_slot)) else {
-                            continue;
-                        };
+                        let &cond_ptr =
+                            ctx.input_ptrs.get(usize::from(cond_slot)).ok_or(invalid_bound)?;
                         let cond_val = emit_load_u32_as_i64(b, cond_ptr, c.i_zero, c);
                         let c_thresh = b.iconst(Ty::I64, u128::from(threshold));
                         let pred = b.icmp(IntCond::Ult, cond_val, c_thresh);
@@ -1586,7 +1645,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                             ctx.input_ptrs.get(usize::from(idx_slot)),
                             ctx.input_ptrs.get(usize::from(val_slot)),
                         ) else {
-                            continue;
+                            return Err(invalid_bound);
                         };
                         emit_looplet_sparse_scan(
                             b, idx_ptr, val_ptr, dst_ptr, node.lo, node.hi, pos, nnz, 1, c,
@@ -1598,7 +1657,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                             ctx.input_ptrs.get(usize::from(idx_slot)),
                             ctx.input_ptrs.get(usize::from(val_slot)),
                         ) else {
-                            continue;
+                            return Err(invalid_bound);
                         };
                         emit_looplet_sparse_scan(
                             b,
@@ -1615,22 +1674,20 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     }
 
                     LoopletKind::Thunk { expr_op, lhs, rhs } => {
-                        if is_sparse_coiter_pair(ctx.nodes, expr_op, lhs, rhs)
-                            && let Some(rhs_id) = rhs
-                        {
+                        let sparse = is_sparse_coiter_pair(ctx.nodes, expr_op, lhs, rhs);
+                        if let (true, Some(rhs_id)) = (sparse, rhs) {
                             emit_looplet_sparse_coiter_mul(
                                 b, ctx, lhs, rhs_id, dst_ptr, node.lo, node.hi,
                             );
                             continue;
                         }
-                        let Some(&lhs_tmp) = ctx.temp_ptrs.get(lhs.index()) else {
-                            continue;
+                        let temp = |child: LoopletId| {
+                            ctx.temp_ptrs.get(child.index()).copied().flatten()
+                                .ok_or_else(|| invalid_ref(child))
                         };
+                        let lhs_tmp = temp(lhs)?;
                         let rhs_tmp = match rhs {
-                            Some(r) => match ctx.temp_ptrs.get(r.index()) {
-                                Some(&rp) => rp,
-                                None => continue,
-                            },
+                            Some(r) => temp(r)?,
                             None => lhs_tmp,
                         };
 
@@ -1655,7 +1712,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
             }
         }
     }
-    stack.free();
+    Ok(())
 }
 
 fn emit_looplet_sparse_scan<A: Allocator + Copy>(

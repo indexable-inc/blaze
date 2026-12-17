@@ -137,7 +137,7 @@ impl Asks {
     pub fn most_asks_again(&self) -> usize {
         match self {
             Asks::Again => super::world_items::MOST_IMPORTS_A_QUESTION,
-            Asks::Once { board, .. } => board.table().capacity() as usize,
+            Asks::Once { board, .. } => blaze_own::blaze_int::idx(board.table().capacity()),
         }
     }
 
@@ -172,7 +172,9 @@ impl Store<'_> {
     /// An impl or inherent question answered on the spot under `Once` (check.rs
     /// `trait_question` / `inherent_question` filed its answer row): one fact made.
     pub(super) fn answered(&self, fact: Fact) {
-        self.asked.borrow_mut().made[fact.index()] += 1;
+        if let Some(count) = self.asked.borrow_mut().made.get_mut(fact.index()) {
+            *count = count.saturating_add(1);
+        }
     }
 }
 
@@ -199,21 +201,32 @@ impl core::fmt::Write for Feed<'_> {
 /// and no map order, rule 25). An impl question at one shape is a cell of the trait's bucket
 /// (its detail non-zero), so it is late by design and never a gate's gap.
 pub fn need_of_question(q: tc::Question) -> Need {
+    use tc::Question;
+
     let fact = super::tables::cost::fact_of_kind(tc::question_kind(q));
     let mut h = blaze_ids::Hasher::new(QUESTION_DOMAIN);
     // `Feed` never fails and a derived `Debug` fails only when its writer does.
-    if write!(Feed(&mut h), "{q:?}").is_err() {
-        unreachable!("a hasher's `fmt::Write` refused a question's text");
-    }
+    let _ = write!(Feed(&mut h), "{q:?}");
     let subject = h.finish();
     let detail = match q {
-        tc::Question::ImplsOf(..) => {
+        Question::ImplsOf(..) => {
             let mut d = [0u8; 16];
-            d.copy_from_slice(&subject.0[..16]);
-            d[0] |= 1;
+            for (dst, src) in d.iter_mut().zip(subject.0.iter()) {
+                *dst = *src;
+            }
+            if let Some(first) = d.first_mut() {
+                *first |= 1;
+            }
             Detail(d)
         }
-        _ => Detail::WHOLE,
+        Question::FnSig(_) | Question::Predicates(_) | Question::Adt(_) | Question::ImplHeader(_)
+        | Question::Inherent(..) | Question::AssocItem(..) | Question::TraitsInScope(_)
+        | Question::Path(..) | Question::Lang(_) | Question::LangPath(_) | Question::Const(_)
+        | Question::Opaque(_) | Question::Attrs(_) | Question::TraitDef(_) | Question::AssocParent(_)
+        | Question::ConstHolds(..) | Question::ConstParams(_) | Question::Closure(..)
+        | Question::Coroutine(..) | Question::AssocGenerics(..) | Question::TypeAlias(_)
+        | Question::FieldDefaults(_) | Question::MemberVisible(..) | Question::MemberUnstable(..)
+        | Question::AdtHeader(_) | Question::ConstCall(_) | Question::SameCrate(_) => Detail::WHOLE,
     };
     Need::new(fact, Subject(subject), detail)
 }
@@ -252,7 +265,7 @@ pub fn ask_seed<'n>(store: &Store<'n>, keys: &Keys, seeds: &dyn HeadSeed<'n>, wa
     let counts: Counts = *asker.counts();
     store.asked.borrow_mut().add(&counts);
     let out = match got {
-        Ok(Asked::Ready(Given::Made(_))) if counts.made[need.fact.index()] > 0 => match plant {
+        Ok(Asked::Ready(Given::Made(_))) if counts.made.get(need.fact.index()).is_some_and(|&count| count > 0) => match plant {
             AsksPlant::Clean => Ok(Imported::Made),
             AsksPlant::RefuseMade => Err(AskRefused { need, why: "PLANTED (AsksPlant::RefuseMade): a made head answered as refused" }),
         },
@@ -310,19 +323,19 @@ impl Gate {
     /// Round 0's walk is over: stops collecting and defers building the [`GateSet`] until a
     /// round actually inspects the gate (a clean round-0 check hashes nothing).
     pub fn freeze(&mut self, _alloc: Alloc<'static>) {
-        if matches!(self, Gate::Collecting(_))
-            && let Gate::Collecting(qs) = core::mem::replace(self, Gate::Off)
-        {
-            *self = Gate::Deferred(qs);
+        if matches!(self, Gate::Collecting(_)) {
+            if let Gate::Collecting(qs) = core::mem::replace(self, Gate::Off) {
+                *self = Gate::Deferred(qs);
+            }
         }
     }
 
     /// Builds the [`GateSet`] from the deferred round-0 prefetch questions on demand.
     pub fn materialize(&mut self, alloc: Alloc<'static>) {
-        if matches!(self, Gate::Deferred(_))
-            && let Gate::Deferred(qs) = core::mem::replace(self, Gate::Off)
-        {
-            *self = Gate::Set(GateSet::of(qs.iter().copied().map(need_of_question), alloc));
+        if matches!(self, Gate::Deferred(_)) {
+            if let Gate::Deferred(qs) = core::mem::replace(self, Gate::Off) {
+                *self = Gate::Set(GateSet::of(qs.iter().copied().map(need_of_question), alloc));
+            }
         }
     }
 

@@ -26,7 +26,7 @@ fn a_missing_fact_is_a_pending_typed_refusal() {
     let item = w.key("unread");
     assert_eq!(
         refusal(&mut w, "M1"),
-        std::format!("{:?}", Refusal::FnFact { item, fact: Fact::Signature }),
+        alloc::format!("{:?}", Refusal::FnFact { item, fact: Fact::Signature }),
         "the gap names the fact and the callee, never `NotConstFn`"
     );
     // The world reads the fact: `unread` is a `const fn`.
@@ -46,7 +46,7 @@ fn a_read_head_without_const_is_not_const() {
     w.konst("N2", "u8", "h()");
     w.build();
     let item = w.key("not_const");
-    let want = std::format!("{:?}", Refusal::NotConstFn { item });
+    let want = alloc::format!("{:?}", Refusal::NotConstFn { item });
     assert_eq!(refusal(&mut w, "N1"), want, "the first root");
     assert_eq!(refusal(&mut w, "N2"), want, "the second root, from the kept code");
 }

@@ -13,7 +13,16 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>)))
+    let release: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    LinearGuard::new((value, alloc), release)
+}
+
+/// Release a scratch vector with its original allocator on every exit.
+pub(crate) fn scratch<'a, T>(
+    #[blaze::consumes] value: Vec<T>,
+    alloc: Alloc<'a>,
+) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a> {
+    LinearGuard::new(value, move |v| v.drop_with(alloc))
 }
 
 pub(crate) fn format_into(out: &mut String, args: fmt::Arguments<'_>) using alloc: Alloc<'_> {
@@ -41,13 +50,5 @@ pub(crate) fn format_scratch<'a>(alloc: Alloc<'a>, args: fmt::Arguments<'_>) -> 
 
 /// Keep the first of each equal run in an already sorted vector.
 pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
-            values[kept] = value;
-            kept += 1;
-        }
-    }
-    values.truncate(kept);
+    values.dedup();
 }

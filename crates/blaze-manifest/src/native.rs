@@ -33,7 +33,8 @@ use core::ops::Range;
 
 use blaze_c::CDialect;
 use blaze_data::{Cursor, FromValue, ShapeError, Value};
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, LinearGuard, String, Vec};
 use blaze_toml::{Document, Item};
 
 pub use blaze_c::CSafetyMode;
@@ -144,14 +145,15 @@ impl<'a> NativeInputs<'a> {
         };
         let cursor = Cursor::root(&value, alloc);
         let map = cursor.map().map_err(|error| refuse(&table, error))?;
+        let mut variables = BTreeMap::new_in(alloc);
         for (name, _) in map.iter() {
             let item = table.get(name).unwrap_or(table);
             let input = cursor.field(name).map_err(|error| refuse(&item, error))?;
-            let read = read_input(name, &input).map_err(|error| refuse(&item, error))?;
+            let read = read_input(name, &input, item).map_err(|error| refuse(&item, error))?;
             // One variable is set by one input: two would make the script's view depend on
             // which was laid last.
-            if let Some(first) = inputs.iter().find(|other: &&NativeInput<'_>| other.env.as_str() == read.env.as_str()) {
-                let why = Twice { var: read.env.as_str(), first: first.name.as_str() };
+            if let Some(first) = variables.insert(read.env.clone_in(alloc), name) {
+                let why = Twice { var: read.env.as_str(), first };
                 return Err(refuse(&item, input.invalid("variable set by one native input", &why)));
             }
             inputs.push(read);
@@ -162,7 +164,8 @@ impl<'a> NativeInputs<'a> {
 
     /// The input called `name`.
     pub fn get(&self, name: &str) -> Option<&NativeInput<'a>> {
-        self.inputs.iter().find(|input| input.name.as_str() == name)
+        let at = self.inputs.partition_point(|input| input.name.as_str() < name);
+        self.inputs.get(at).filter(|input| input.name.as_str() == name)
     }
 
     /// Each input `package`'s script is given, `on` saying which of its features are on.
@@ -218,13 +221,17 @@ impl fmt::Display for Says {
     }
 }
 
-fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
+fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>, table: Item<'_, '_, '_>) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
     let alloc = *c.alloc();
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         return Err(c.invalid("native input name", &Says("a name is lowercase ASCII letters, digits and `-`")));
     }
     c.fields(|f| {
         let pin = f.cursor("pin")?;
+        // A TOML date becomes text during lowering. Only a quoted string denotes a path.
+        if table.get("pin").is_some_and(|item| item.as_datetime().is_some()) {
+            return Err(pin.invalid("TOML string", &Says("found a datetime")));
+        }
         let pin_text = pin.text()?;
         if let Err(why) = relative_path(pin_text) {
             return Err(pin.invalid("workspace-relative path", &Says(why)));
@@ -264,12 +271,11 @@ fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NativeInp
 
 /// A workspace-relative path without a root, drive prefix, NUL or ambiguous component.
 fn relative_path(path: &str) -> Result<(), &'static str> {
-    let drive_prefixed = matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
-    if path.starts_with('/') || drive_prefixed || path.contains('\\') {
+    if !crate::layout::relative_path(path) {
+        if path.contains('\0') {
+            return Err("a path cannot contain a NUL byte");
+        }
         return Err("a rooted or drive-prefixed path or one with `\\` cannot be used here");
-    }
-    if path.contains('\0') {
-        return Err("a path cannot contain a NUL byte");
     }
     match path.split('/').all(|part| !part.is_empty() && part != "." && part != "..") {
         true => Ok(()),
@@ -372,8 +378,8 @@ impl<'a> FromValue<Alloc<'a>> for Archive<'a> {
         c.fields(|f| {
             let name = f.cursor("name")?;
             let name_text = name.text()?;
-            if name_text.is_empty() || name_text.contains('/') || name_text.contains('\\') || name_text.starts_with('.') {
-                return Err(name.invalid("archive name", &Says("a file name: not empty, no `/` or `\\`, not starting with `.`")));
+            if relative_path(name_text).is_err() || name_text.contains('/') || name_text.starts_with('.') {
+                return Err(name.invalid("archive name", &Says("one relative file name not starting with `.`")));
             }
             let size: u64 = f.take("size")?;
             if size == 0 {
@@ -385,8 +391,8 @@ impl<'a> FromValue<Alloc<'a>> for Archive<'a> {
                 None => None,
                 Some(top) => {
                     let text = top.text()?;
-                    if text.is_empty() || text.contains('/') || text == "." || text == ".." {
-                        return Err(top.invalid("top folder", &Says("one folder name, no `/`, not `.` or `..`")));
+                    if relative_path(text).is_err() || text.contains('/') {
+                        return Err(top.invalid("top folder", &Says("one relative folder name")));
                     }
                     Some(String::from_str_in(text, alloc))
                 }
@@ -414,8 +420,9 @@ fn hex32(text: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut out = [0u8; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        out[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    let mut digits = bytes.iter().copied();
+    for octet in &mut out {
+        *octet = digit(digits.next()?)? << 4 | digit(digits.next()?)?;
     }
     Some(out)
 }
@@ -599,14 +606,20 @@ fn read_c_unit<'a>(
         })
     })?;
     if defines.len() > 1 {
-        let mut names = Vec::with_capacity_in(defines.len(), alloc);
-        names.extend(defines.iter().enumerate().map(|(index, define)| (define.name.as_str(), index)));
-        names.sort_unstable();
-        for pair in names.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(c.field(DEFINES)?.index(pair[1].1)?.invalid("C definition", &Says("name already defined")));
+        BrandedAlloc::scope(alloc, |cx| {
+            let names = BrandedVec::with_capacity_in(cx, defines.len().min(crate::MAX_INITIAL_CAPACITY));
+            let mut names = LinearGuard::new(names, |v| v.free(cx));
+            for (index, define) in defines.iter().enumerate() {
+                names.push(cx, (define.name.as_str(), index));
             }
-        }
+            names.sort_unstable();
+            for (left, right) in names.iter().zip(names.iter().skip(1)) {
+                if left.0 == right.0 {
+                    return Err(c.field(DEFINES)?.index(right.1)?.invalid("C definition", &Says("name already defined")));
+                }
+            }
+            Ok(())
+        })?;
     }
     let link_libs = read_c_list(c, table, LINK_LIBS, |entry, text| {
         if text.is_empty() || !text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-')) {
@@ -621,7 +634,10 @@ fn read_c_unit<'a>(
     };
     let dialect = match c.field_opt(DIALECT)? {
         None => None,
-        Some(dialect) => Some(CDialect::ALL[dialect.one_of(&CDialect::ALL.map(CDialect::as_str))?]),
+        Some(dialect) => {
+            let index = dialect.one_of(&CDialect::ALL.map(CDialect::as_str))?;
+            Some(*CDialect::ALL.get(index).ok_or_else(|| dialect.invalid("C dialect", &Says("unknown dialect")))?)
+        }
     };
     Ok(NativeCUnit { name: String::from_str_in(name, alloc), sources, include_dirs, defines, link_libs, safety, dialect })
 }

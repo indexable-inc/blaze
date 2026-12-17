@@ -117,6 +117,7 @@ pub const ACTOR_BLOCK_VOL_CHECKPOINT_CAP: usize = 64;
 /// diagnostics, and [`SimActorRuntime`] routing tables.
 #[blaze::handle]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct ActorId {
     /// Content-addressed / registered program identifier for this actor's code.
     pub program_id: u64,
@@ -249,6 +250,7 @@ impl<M> From<ActorRef<M>> for ActorId {
 /// dedicated per-player actor or shard without tearing down the peer TCP stream.
 #[blaze::handle]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct ConnHandle {
     /// Host node identifier that owns the underlying OS socket descriptor.
     pub node_id: u32,
@@ -276,6 +278,7 @@ impl Show for ConnHandle {
 
 /// Typed failure returned by actor spawn, send, and receive requests.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ActorError {
     /// Spawn requested a program identifier not registered with the host runtime.
     UnknownProgram { program_id: u64 },
@@ -354,6 +357,7 @@ impl Show for ActorError {
 
 /// Typed failure returned by TCP listen, accept, rebind, and socket I/O requests.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum TcpError {
     /// No incoming connection is currently queued on `port`.
     NoPendingConnection { port: u16 },
@@ -972,6 +976,7 @@ pub fn wait_any3<A: Waitable, B: Waitable, C: Waitable>(
 /// Typed failure returned by [`SimActorContext`] when a passive wait or timer tick has no ready
 /// event yet on the virtual clock.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum WaitError {
     /// None of the waited passive sources is currently ready.
     NoneReady,
@@ -1013,6 +1018,7 @@ impl Show for WaitError {
 
 /// Metadata returned when a live machine-code hot swap completes at a loop-top safepoint.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct HotSwapInfo {
     /// Previous code generation executing before the swap.
     pub from_gen: u64,
@@ -1275,38 +1281,36 @@ impl<M, const CAP: usize> BatchDrain<'_, M, CAP> {
     }
 }
 
-macro_rules! impl_fifo_drain {
-    ($drain:ident, $field:ident, $item:ty) => {
-        impl<M, const CAP: usize> Iterator for $drain<'_, M, CAP> {
-            type Item = $item;
+impl<M, const CAP: usize> Iterator for BatchDrain<'_, M, CAP> {
+    type Item = M;
 
-            #[blaze::max_complexity(O(1))]
-            #[inline]
-            fn next(&mut self) -> Option<$item> {
-                self.$field.pop()
-            }
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    fn next(&mut self) -> Option<M> {
+        self.items.pop()
+    }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                let len = self.$field.len();
-                (len, Some(len))
-            }
-        }
-
-        impl<M, const CAP: usize> ExactSizeIterator for $drain<'_, M, CAP> {}
-
-        impl<M, const CAP: usize> Drop for $drain<'_, M, CAP> {
-            #[inline]
-            fn drop(&mut self) {
-                // Restore original FIFO drop order for any unconsumed tail before clearing.
-                self.$field.as_mut_slice().reverse();
-                self.$field.clear();
-            }
-        }
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining();
+        (len, Some(len))
+    }
 }
 
-impl_fifo_drain!(BatchDrain, items, M);
+impl<M, const CAP: usize> ExactSizeIterator for BatchDrain<'_, M, CAP> {}
+
+// Both drains reverse their storage on entry. Restore FIFO order before dropping the tail.
+fn clear_drain<T, const CAP: usize>(items: &mut FixedVec<T, CAP>) {
+    items.as_mut_slice().reverse();
+    items.clear();
+}
+
+impl<M, const CAP: usize> Drop for BatchDrain<'_, M, CAP> {
+    #[inline]
+    fn drop(&mut self) {
+        clear_drain(self.items);
+    }
+}
 
 /// Bounded, zero-heap, O(1) inline sans-IO event ring buffer (`#![no_std]`,
 /// `#![forbid(unsafe_code)]`, Rule 18 `bounded-progress`).
@@ -1546,8 +1550,8 @@ impl<const CAP: usize> TimerQueue<CAP> {
         for entry in self.entries.iter().flatten() {
             let due = entry.due_ms();
             earliest = Some(match earliest {
-                Some(cur) if cur <= due => cur,
-                _ => due,
+                Some(cur) => cur.min(due),
+                None => due,
             });
         }
         earliest
@@ -1584,11 +1588,11 @@ impl<const CAP: usize> TimerQueue<CAP> {
         for (idx, slot) in self.entries.iter().enumerate() {
             let Some(entry) = slot else { continue };
             let due = entry.due_ms();
-            if now_ms >= due
-                && let Some(dst) = due_list.get_mut(due_count)
-            {
-                *dst = (due, entry.id, idx);
-                due_count += 1;
+            if now_ms >= due {
+                if let Some(dst) = due_list.get_mut(due_count) {
+                    *dst = (due, entry.id, idx);
+                    due_count += 1;
+                }
             }
         }
         let due_slice = &mut due_list[..due_count];
@@ -1910,7 +1914,30 @@ impl<M, const CAP: usize> OutboxDrain<'_, M, CAP> {
     }
 }
 
-impl_fifo_drain!(OutboxDrain, entries, OutboxEntry<M>);
+impl<M, const CAP: usize> Iterator for OutboxDrain<'_, M, CAP> {
+    type Item = OutboxEntry<M>;
+
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.pop()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining();
+        (len, Some(len))
+    }
+}
+
+impl<M, const CAP: usize> ExactSizeIterator for OutboxDrain<'_, M, CAP> {}
+
+impl<M, const CAP: usize> Drop for OutboxDrain<'_, M, CAP> {
+    #[inline]
+    fn drop(&mut self) {
+        clear_drain(self.entries);
+    }
+}
 
 /// Linear request flushing an entire [`Outbox`] in ONE sans-IO batch (`outbox.flush_batch().do` /
 /// `actors.send_batch(&mut outbox).do`).
@@ -2180,6 +2207,7 @@ impl Request for TimerTickReq {
 
 /// Typed reason why an actor exited or transitioned out of active execution.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ExitReason {
     /// Actor completed its workflow normally.
     Normal,
@@ -2231,6 +2259,7 @@ impl Show for ExitReason {
 
 /// Lifecycle exit notification delivered to all monitors watching `actor`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct ActorExit {
     /// Actor whose lifecycle transitioned.
     pub actor: ActorId,
@@ -2258,6 +2287,7 @@ impl Show for ActorExit {
 
 /// Strong newtype identifying an active monitor subscription (Rule 73).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct MonitorId(pub u32);
 
 impl Show for MonitorId {
@@ -2268,6 +2298,7 @@ impl Show for MonitorId {
 
 /// Supervision restart policy governing how a supervisor reacts to [`ActorExit`] events.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum RestartPolicy {
     /// Never restart the child actor on exit.
     Never,
@@ -2311,6 +2342,7 @@ impl Show for RestartPolicy {
 
 /// Pure sans-IO supervision decision returned by [`SupervisorBudget::on_exit`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum RestartDecision {
     /// Restart the child actor; `attempt` is the 1-based restart count inside the active window.
     Restart { attempt: u16 },
@@ -2438,6 +2470,7 @@ impl<const CAP: usize> SupervisorBudget<CAP> {
 
 /// Active lifecycle state of an actor slot inside [`SimActorRuntime`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ActorLifecycle {
     /// Actor is active and holds its live volatile `TenantMemorySlice` RAM.
     Running,
@@ -2539,24 +2572,18 @@ pub struct StopReq {
     pub target: ActorId,
 }
 
-macro_rules! impl_target_request {
-    ($req:ident, $answer:ty) => {
-        impl $req {
-            /// Consumes this request into its target [`ActorId`].
-            #[blaze::consumes]
-            #[inline]
-            pub const fn into_target(self) -> ActorId {
-                self.target
-            }
-        }
-
-        impl Request for $req {
-            type Answer<'s> = Result<$answer, ActorError>;
-        }
-    };
+impl StopReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
 }
 
-impl_target_request!(StopReq, ActorExit);
+impl Request for StopReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
 
 /// Linear request forcefully terminating `target` and reclaiming its RAM (`actors.kill(target).do`).
 #[blaze::linear]
@@ -2566,7 +2593,18 @@ pub struct KillReq {
     pub target: ActorId,
 }
 
-impl_target_request!(KillReq, ActorExit);
+impl KillReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for KillReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
 
 /// Linear request hibernating `target`: reclaims volatile slice RAM while preserving its durable
 /// [`ActorBlockVol`] (`actors.hibernate(target).do`).
@@ -2577,7 +2615,18 @@ pub struct HibernateReq {
     pub target: ActorId,
 }
 
-impl_target_request!(HibernateReq, ActorExit);
+impl HibernateReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for HibernateReq {
+    type Answer<'s> = Result<ActorExit, ActorError>;
+}
 
 /// Linear request subscribing the calling actor to [`ActorExit`] lifecycle notifications for
 /// `target` (`actors.monitor(target).do`).
@@ -2588,7 +2637,18 @@ pub struct MonitorReq {
     pub target: ActorId,
 }
 
-impl_target_request!(MonitorReq, MonitorId);
+impl MonitorReq {
+    /// Consumes this request into its target [`ActorId`].
+    #[blaze::consumes]
+    #[inline]
+    pub const fn into_target(self) -> ActorId {
+        self.target
+    }
+}
+
+impl Request for MonitorReq {
+    type Answer<'s> = Result<MonitorId, ActorError>;
+}
 
 // ---------------------------------------------------------------------------
 // 4c. Compile-Time Linear Request-Reply (`ReplyOnce<R, E>`) & Handoff (`HandoffTicket<T>`)
@@ -2624,6 +2684,7 @@ impl<R, E> Reply<R, E> {
 /// Typed failure returned by [`ReplySlot::complete`] on correlation/caller mismatch or duplicate
 /// completion (Rule 3 `no-fallback`, Rule 19 `errors-name-the-thing`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ReplyError {
     /// Slot already received a reply for `corr_id`.
     AlreadyCompleted { corr_id: u64 },
@@ -2860,6 +2921,7 @@ pub trait Join: Sized {
 
 /// Bounded `u8` max-semilattice (`a ⊔ b = max(a, b)`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct MaxU8(pub u8);
 
 impl Join for MaxU8 {
@@ -2887,6 +2949,7 @@ impl Show for MaxU8 {
 /// so `join` is strictly commutative, associative, and idempotent regardless of message arrival
 /// order across shards.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct SourcePower {
     /// Signal strength (`0..=255`).
     pub power: u8,
@@ -2923,6 +2986,7 @@ impl Show for SourcePower {
 /// Typed bounded-capacity error returned when a [`LatticeTable`] cannot admit a new distinct key
 /// (Rule 18 `bounded-progress`, Rule 3 `no-fallback`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct TableFull {
     /// Compile-time capacity of the full table.
     pub capacity: usize,
@@ -3070,6 +3134,7 @@ impl<K: Eq, V: Eq, const CAP: usize> Eq for LatticeTable<K, V, CAP> {}
 /// Typed error returned when intra-tick BSP superstep convergence hits its hop bound (Rule 18
 /// `bounded-progress`, Rule 19 `errors-name-the-thing`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct SuperstepBudgetExceeded {
     /// Simulation tick whose intra-tick hop budget was exhausted.
     pub tick: u64,
@@ -3094,6 +3159,7 @@ impl Show for SuperstepBudgetExceeded {
 /// `tick` so cyclic or pathological cross-shard cascades terminate with a typed
 /// [`SuperstepBudgetExceeded`] error instead of spinning forever.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct SuperstepClock {
     /// Monotonic simulation tick counter.
     pub tick: u64,
@@ -3272,7 +3338,6 @@ pub struct SimActorRuntime<
     actor_count: usize,
     monitors: [Option<SimMonitorSlot>; SIM_DEFAULT_MAX_MONITORS],
     conns: [Option<SimTcpConn<BUF_CAP>>; MAX_CONNS],
-    conn_count: usize,
     pending_accepts: InlineQueue<ConnHandle, MAX_CONNS>,
     timers: [Option<SimTimerSlot>; SIM_DEFAULT_MAX_TIMERS],
 }
@@ -3297,7 +3362,6 @@ impl<
             actor_count: 0,
             monitors: core::array::from_fn(|_| None),
             conns: core::array::from_fn(|_| None),
-            conn_count: 0,
             pending_accepts: InlineQueue::new(),
             timers: core::array::from_fn(|_| None),
         }
@@ -3342,6 +3406,12 @@ impl<
 
     /// Arms (or re-arms) `timer` for `owner` relative to [`Self::now_ms`].
     pub fn arm_timer(&mut self, owner: ActorId, timer: Timer) -> Result<u64, WaitError> {
+        if !self.actor_is_live(owner) {
+            return Err(WaitError::UnknownActor { actor: owner });
+        }
+        if timer.repeating && timer.period_ms == 0 {
+            return Err(WaitError::ZeroPeriod);
+        }
         let due_ms = self.now_ms.saturating_add(timer.period_ms);
         if let Some(existing) = self
             .timers
@@ -3413,7 +3483,7 @@ impl<
 
     /// Registers a root actor (for example, `main`) directly in the runtime actor table.
     pub fn register_actor<M>(&mut self, program_id: u64) -> Result<ActorRef<M>, ActorError> {
-        self.register_actor_with_scope(program_id, None, CancelToken::never())
+        self.register_actor_with_scope(program_id, None, CancelToken::never(), || None)
     }
 
     fn register_actor_with_scope<M>(
@@ -3421,6 +3491,7 @@ impl<
         program_id: u64,
         deadline: Option<Deadline>,
         cancel: CancelToken,
+        initial: impl FnOnce() -> Option<E>,
     ) -> Result<ActorRef<M>, ActorError> {
         let slot = self
             .actors
@@ -3428,8 +3499,13 @@ impl<
             .find(|s| s.is_none())
             .ok_or(ActorError::ActorTableFull { max_actors: MAX_ACTORS })?;
         let instance_id = self.next_instance_id;
-        self.next_instance_id += 1;
         let id = ActorId::new(program_id, instance_id);
+        // User conversion can unwind. Publish neither the slot nor its ID until it succeeds.
+        let mut inbox = InlineQueue::new();
+        if let Some(msg) = initial() {
+            inbox.push(msg).map_err(|_| ActorError::MailboxFull { actor: id, capacity: MAILBOX_CAP })?;
+        }
+        self.next_instance_id += 1;
         *slot = Some(SimActorSlot {
             id,
             lifecycle: ActorLifecycle::Running,
@@ -3442,7 +3518,7 @@ impl<
             deadline,
             cancel,
             shutdown_reason: None,
-            inbox: InlineQueue::new(),
+            inbox,
             exit_inbox: InlineQueue::new(),
             timer_queue: TimerQueue::new(),
         });
@@ -3456,6 +3532,8 @@ impl<
             .conns
             .iter()
             .position(Option::is_none)
+            // Keep closed connection diagnostics until a new handle needs the slot.
+            .or_else(|| self.conns.iter().position(|c| c.as_ref().is_some_and(|c| c.closed)))
             .ok_or(TcpError::ConnTableFull { max_conns: MAX_CONNS })?;
         let conn_id = self.next_conn_id;
         self.next_conn_id += 1;
@@ -3477,7 +3555,6 @@ impl<
             c2s_pos: 0,
             server_to_client: FixedVec::new(),
         });
-        self.conn_count += 1;
         Ok(handle)
     }
 
@@ -3487,7 +3564,7 @@ impl<
         if slot.closed {
             return Err(TcpError::ConnectionClosed { conn });
         }
-        if slot.client_to_server.len() + bytes.len() > BUF_CAP {
+        if bytes.len() > BUF_CAP.saturating_sub(slot.client_to_server.len()) {
             return Err(TcpError::BufferFull { conn, capacity: BUF_CAP });
         }
         for &b in bytes {
@@ -3584,12 +3661,13 @@ impl<
             Ok(Some(reason))
         } else if slot.cancel.is_cancelled() {
             Ok(Some(ScopeShutdownReason::Cancelled))
-        } else if let Some(deadline) = slot.deadline
-            && deadline.passed(now)
-        {
-            Ok(Some(ScopeShutdownReason::Deadline { at_ms: deadline_to_ms(deadline) }))
         } else {
-            Ok(None)
+            match slot.deadline {
+                Some(deadline) if deadline.passed(now) => {
+                    Ok(Some(ScopeShutdownReason::Deadline { at_ms: deadline_to_ms(deadline) }))
+                }
+                Some(_) | None => Ok(None),
+            }
         }
     }
 
@@ -3611,18 +3689,7 @@ impl<
             let pending_id = ActorId::new(program_id, self.next_instance_id);
             return Err(ActorError::MailboxFull { actor: pending_id, capacity: MAILBOX_CAP });
         }
-        let actor_ref = self.register_actor_with_scope::<M>(program_id, deadline, cancel)?;
-        if let Some(msg) = initial_msg {
-            let slot = self.find_actor_mut(actor_ref.raw_id())?;
-            if slot.inbox.push(E::from(msg)).is_err() {
-                let _stopped: bool = self.stop_if_live(actor_ref.raw_id());
-                return Err(ActorError::MailboxFull {
-                    actor: actor_ref.raw_id(),
-                    capacity: MAILBOX_CAP,
-                });
-            }
-        }
-        Ok(actor_ref)
+        self.register_actor_with_scope(program_id, deadline, cancel, || initial_msg.map(E::from))
     }
 
     fn actor_lifecycle_opt(&self, actor: ActorId) -> Option<ActorLifecycle> {
@@ -3634,21 +3701,24 @@ impl<
     }
 
     fn signal_actor_shutdown(&mut self, actor: ActorId, reason: ScopeShutdownReason) {
-        if let Some(slot) = self.actors.iter_mut().flatten().find(|a| a.id == actor)
-            && slot.shutdown_reason.is_none()
-        {
-            slot.shutdown_reason = Some(reason);
+        if let Some(slot) = self.actors.iter_mut().flatten().find(|a| a.id == actor) {
+            if slot.shutdown_reason.is_none() {
+                slot.shutdown_reason = Some(reason);
+            }
         }
+    }
+
+    fn actor_is_live(&self, actor: ActorId) -> bool {
+        matches!(
+            self.actor_lifecycle_opt(actor),
+            Some(ActorLifecycle::Running | ActorLifecycle::Hibernated)
+        )
     }
 
     /// Stops `actor` cleanly if it exists and is currently `Running` or `Hibernated`, notifying
     /// monitors and reclaiming volatile RAM. Returns `true` if a live actor was transitioned.
     fn stop_if_live(&mut self, actor: ActorId) -> bool {
-        let is_live = matches!(
-            self.actor_lifecycle_opt(actor),
-            Some(ActorLifecycle::Running | ActorLifecycle::Hibernated)
-        );
-        if !is_live {
+        if !self.actor_is_live(actor) {
             return false;
         }
         match self.transition_actor_exit(actor, ExitReason::Stopped) {
@@ -3680,20 +3750,7 @@ impl<
         E: From<M>,
     {
         let (program_id, initial_msg) = req.into_parts();
-        if program_id == 0 {
-            return Err(ActorError::UnknownProgram { program_id });
-        }
-        let actor_ref = self.register_actor::<M>(program_id)?;
-        if let Some(msg) = initial_msg {
-            let slot = self.find_actor_mut(actor_ref.raw_id())?;
-            if slot.inbox.push(E::from(msg)).is_err() {
-                return Err(ActorError::MailboxFull {
-                    actor: actor_ref.raw_id(),
-                    capacity: MAILBOX_CAP,
-                });
-            }
-        }
-        Ok(actor_ref)
+        self.exec_spawn_scoped(program_id, initial_msg, None, CancelToken::never())
     }
 
     /// Executes a [`SendReq<M>`], moving `msg` into `target`'s bounded FIFO mailbox.
@@ -3704,20 +3761,13 @@ impl<
         let (target, msg) = req.into_parts();
         let actor = target.raw_id();
         let slot = self.find_actor_mut(actor)?;
-        match slot.lifecycle {
-            ActorLifecycle::Running => {}
-            ActorLifecycle::Hibernated => {
-                // Message arrival cleanly wakes a hibernated actor, restoring its slice RAM while
-                // preserving its durable `ActorBlockVol` intact.
-                slot.lifecycle = ActorLifecycle::Running;
-                slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
-            }
-            ActorLifecycle::Stopped(_) => {
-                return Err(ActorError::ActorStopped { actor });
-            }
+        if matches!(slot.lifecycle, ActorLifecycle::Stopped(_)) {
+            return Err(ActorError::ActorStopped { actor });
         }
-        if slot.inbox.push(E::from(msg)).is_err() {
-            return Err(ActorError::MailboxFull { actor, capacity: MAILBOX_CAP });
+        slot.inbox.push(E::from(msg)).map_err(|_| ActorError::MailboxFull { actor, capacity: MAILBOX_CAP })?;
+        if slot.lifecycle == ActorLifecycle::Hibernated {
+            slot.lifecycle = ActorLifecycle::Running;
+            slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
         }
         Ok(())
     }
@@ -3753,6 +3803,9 @@ impl<
         #[blaze::consumes] req: AcceptReq<PORT>,
     ) -> Result<ConnHandle, TcpError> {
         req.consume();
+        if !self.actor_is_live(caller) {
+            return Err(TcpError::TargetActorUnknown { target: caller });
+        }
         let pending_len = self.pending_accepts.len();
         let mut matched: Option<ConnHandle> = None;
         for _ in 0..pending_len {
@@ -3779,10 +3832,7 @@ impl<
     ) -> Result<(), TcpError> {
         let (conn, target) = req.into_parts();
         let target_id = target.raw_id();
-        if !self
-            .find_actor(target_id)
-            .is_ok_and(|a| !matches!(a.lifecycle, ActorLifecycle::Stopped(_)))
-        {
+        if !self.actor_is_live(target_id) {
             return Err(TcpError::TargetActorUnknown { target: target_id });
         }
         let slot = self.find_conn_mut(conn)?;
@@ -3792,7 +3842,7 @@ impl<
         match slot.owner {
             Some(owner) if owner == caller => {
                 slot.owner = Some(target_id);
-                slot.rebind_count += 1;
+                slot.rebind_count = slot.rebind_count.saturating_add(1);
                 Ok(())
             }
             Some(owner) => Err(TcpError::NotOwner { conn, caller, owner }),
@@ -3850,7 +3900,7 @@ impl<
             Some(owner) => return Err(TcpError::NotOwner { conn, caller, owner }),
             None => return Err(TcpError::UnknownConnection { conn }),
         }
-        if slot.server_to_client.len() + bytes.len() > BUF_CAP {
+        if bytes.len() > BUF_CAP.saturating_sub(slot.server_to_client.len()) {
             return Err(TcpError::BufferFull { conn, capacity: BUF_CAP });
         }
         for &b in bytes {
@@ -3917,6 +3967,9 @@ impl<
     /// Checks passively whether `source` is ready for `caller` WITHOUT consuming, mutating, or
     /// cancelling any state or linear buffer.
     pub fn is_source_ready(&self, caller: ActorId, source: WaitSource) -> bool {
+        if !self.actor_is_live(caller) {
+            return false;
+        }
         match source {
             WaitSource::TcpAccept { port } => self
                 .conns
@@ -3929,6 +3982,7 @@ impl<
                     && c.client_to_server.len() > c.c2s_pos
             }),
             WaitSource::Inbox => self.find_actor(caller).is_ok_and(|a| a.inbox.len() > 0),
+            WaitSource::Timer { repeating: true, period_ms: 0, .. } => false,
             WaitSource::Timer { timer_id, period_ms, .. } => self
                 .timers
                 .iter()
@@ -3982,6 +4036,12 @@ impl<
         #[blaze::consumes] req: TimerTickReq,
     ) -> Result<u64, WaitError> {
         let (timer_id, period_ms, repeating) = req.into_parts();
+        if !self.actor_is_live(caller) {
+            return Err(WaitError::UnknownActor { actor: caller });
+        }
+        if repeating && period_ms == 0 {
+            return Err(WaitError::ZeroPeriod);
+        }
         if let Some(slot) = self
             .timers
             .iter_mut()
@@ -4023,6 +4083,9 @@ impl<
         deadline_ms: u64,
     ) -> Result<TimerId, TimerError> {
         let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
+        if matches!(slot.lifecycle, ActorLifecycle::Stopped(_)) {
+            return Err(TimerError::UnknownActor(actor));
+        }
         slot.timer_queue.arm_once(deadline_ms)
     }
 
@@ -4035,6 +4098,9 @@ impl<
     ) -> Result<TimerId, TimerError> {
         let now_ms = self.now_ms;
         let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
+        if matches!(slot.lifecycle, ActorLifecycle::Stopped(_)) {
+            return Err(TimerError::UnknownActor(actor));
+        }
         slot.timer_queue.arm_repeating(now_ms, period_ms)
     }
 
@@ -4208,7 +4274,9 @@ impl<
         #[blaze::consumes] req: MonitorReq,
     ) -> Result<MonitorId, ActorError> {
         let target = req.into_target();
-        let _ = self.find_actor(watcher)?;
+        if matches!(self.find_actor(watcher)?.lifecycle, ActorLifecycle::Stopped(_)) {
+            return Err(ActorError::ActorStopped { actor: watcher });
+        }
         let (target_lifecycle, target_gen) = {
             let slot = self.find_actor(target)?;
             (slot.lifecycle, slot.restart_gen)
@@ -4293,11 +4361,14 @@ impl<
     /// Restarts a supervised actor slot: increments `restart_gen`, restores [`ActorLifecycle::Running`]
     /// and volatile slice RAM, clears stale queued messages, and preserves [`ActorBlockVol`].
     pub fn restart_actor(&mut self, target: ActorId) -> Result<u64, ActorError> {
+        self.retire_actor_resources(target)?;
         let slot = self.find_actor_mut(target)?;
         slot.restart_gen = slot.restart_gen.saturating_add(1);
         slot.lifecycle = ActorLifecycle::Running;
         slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
-        slot.inbox = InlineQueue::new();
+        // Notifications queued for the retired watcher belong to its old supervision state.
+        slot.exit_inbox = InlineQueue::new();
+        drop(core::mem::replace(&mut slot.inbox, InlineQueue::new()));
         Ok(slot.restart_gen)
     }
 
@@ -4336,25 +4407,33 @@ impl<
             slot.slice_ram_bytes = 0;
             slot.lifecycle = match reason {
                 ExitReason::Hibernated => ActorLifecycle::Hibernated,
-                other => ActorLifecycle::Stopped(other),
+                ExitReason::Normal
+                | ExitReason::Stopped
+                | ExitReason::Killed
+                | ExitReason::OutOfFuel
+                | ExitReason::Panicked
+                | ExitReason::Migrated => ActorLifecycle::Stopped(reason),
             };
             slot.restart_gen
         };
+        if reason.is_terminal() {
+            self.retire_actor_resources(target)?;
+        }
         let exit = ActorExit { actor: target, reason, generation, at_ms: self.now_ms };
         let mut watchers: [Option<ActorId>; SIM_DEFAULT_MAX_MONITORS] =
             [None; SIM_DEFAULT_MAX_MONITORS];
         let mut watcher_count = 0usize;
         let retire_monitor = reason.is_terminal();
         for slot in &mut self.monitors {
-            if let Some(mon) = slot.as_ref()
-                && mon.target == target
-            {
-                if watcher_count < SIM_DEFAULT_MAX_MONITORS {
-                    watchers[watcher_count] = Some(mon.watcher);
-                    watcher_count += 1;
-                }
-                if retire_monitor {
-                    *slot = None;
+            if let Some(mon) = slot.as_ref() {
+                if mon.target == target {
+                    if watcher_count < SIM_DEFAULT_MAX_MONITORS {
+                        watchers[watcher_count] = Some(mon.watcher);
+                        watcher_count += 1;
+                    }
+                    if retire_monitor {
+                        *slot = None;
+                    }
                 }
             }
         }
@@ -4363,7 +4442,36 @@ impl<
                 let _ = wslot.exit_inbox.push(exit);
             }
         }
+        if reason.is_terminal() {
+            // Drop queued messages after retirement and notifications, even if a destructor panics.
+            let slot = self.find_actor_mut(target)?;
+            drop(core::mem::replace(&mut slot.inbox, InlineQueue::new()));
+        }
         Ok(exit)
+    }
+
+    fn retire_actor_resources(&mut self, target: ActorId) -> Result<(), ActorError> {
+        let queue = &mut self.find_actor_mut(target)?.timer_queue;
+        // Keep next_id so a stale cancellation cannot cancel the restarted actor's first timer.
+        queue.entries.fill(None);
+        queue.len = 0;
+        for conn in self.conns.iter_mut().flatten() {
+            if conn.owner == Some(target) && !conn.closed {
+                conn.closed = true;
+                conn.disconnect_count += 1;
+            }
+        }
+        for timer in &mut self.timers {
+            if timer.as_ref().is_some_and(|t| t.owner == target) {
+                *timer = None;
+            }
+        }
+        for monitor in &mut self.monitors {
+            if monitor.as_ref().is_some_and(|m| m.watcher == target) {
+                *monitor = None;
+            }
+        }
+        Ok(())
     }
 
     fn find_actor(&self, actor: ActorId) -> Result<&SimActorSlot<E, MAILBOX_CAP>, ActorError> {
@@ -4433,141 +4541,398 @@ impl<
     pub const fn caller(&self) -> ActorId {
         self.caller
     }
+
+    fn caller_ref<M>(&self) -> ActorRef<M> {
+        ActorRef::new(self.caller.program_id, self.caller.instance_id)
+    }
 }
 
-// The handler owns the delivery protocol. Each request specifies only its
-// extra generics, envelope conversion, error type and runtime operation.
-macro_rules! sim_handler {
-    ([$($params:tt)*] $req:ty $(where E: $bound:path)? => $err:ty,
-        |$this:ident, $request:ident| $answer:expr) => {
-        impl<
-            'rt,
-            $($params)*,
-            const MAX_ACTORS: usize,
-            const MAILBOX_CAP: usize,
-            const MAX_CONNS: usize,
-            const BUF_CAP: usize,
-        > Handler<$req> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-        $(where E: $bound)?
-        {
-            type Error = $err;
+// Keep this trait unnameable downstream while allowing its Error projection in
+// the public Handler impl. Only the scratch borrow is tied to 'ctx. Requests
+// that lend their own buffers retain their original lifetimes in Answer.
+mod sim_dispatch {
+    use super::{Request, SimActorContext};
 
-            fn perform<Out>(
-                &mut $this,
-                #[blaze::consumes] $request: $req,
-                deliver: impl FnOnce(Perform<<$req as Request>::Answer<'_>>) -> Out,
-            ) -> Result<Out, Self::Error> {
-                let answer = $answer;
-                Ok(deliver(Perform::Answered(answer)))
-            }
-        }
-    };
+    pub trait SimRequest<
+        E,
+        const MAX_ACTORS: usize,
+        const MAILBOX_CAP: usize,
+        const MAX_CONNS: usize,
+        const BUF_CAP: usize,
+    >: Request {
+        type Error;
+
+        #[blaze::consumes]
+        fn execute<'ctx>(
+            self,
+            ctx: &'ctx mut SimActorContext<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        ) -> Result<Self::Answer<'ctx>, Self::Error>;
+    }
 }
 
-sim_handler!([E, M] SpawnReq<M> where E: From<M> => core::convert::Infallible,
-    |self, request| self.runtime.exec_spawn(request));
-
-sim_handler!([E, M] SendReq<M> where E: From<M> => core::convert::Infallible,
-    |self, request| self.runtime.exec_send(request));
-
-sim_handler!([E, M] RecvReq<M> where E: TryInto<M> => core::convert::Infallible,
-    |self, request| {
-        request.consume();
-        self.runtime.exec_recv_by_id::<M>(self.caller)
-    });
-
-sim_handler!([E, const PORT: u16] AcceptReq<PORT> => core::convert::Infallible,
-    |self, request| self.runtime.exec_accept(self.caller, request));
-
-sim_handler!([E, M] RebindConnReq<M> => core::convert::Infallible,
-    |self, request| self.runtime.exec_rebind(self.caller, request));
-
-sim_handler!([E] TcpRecvReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_tcp_recv(self.caller, request, &mut self.recv_scratch));
-
-sim_handler!(['a, E] TcpSendReq<'a> => core::convert::Infallible,
-    |self, request| self.runtime.exec_tcp_send(self.caller, request));
-
-sim_handler!([E] TcpCloseReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_tcp_close(self.caller, request));
-
-sim_handler!([E, M] RecvNeed<M> where E: TryInto<M> => ActorError,
-    |self, request| {
-        request.consume();
-        self.runtime.exec_recv_by_id::<M>(self.caller)?
-    });
-
-sim_handler!([E, M] TryRecvReq<M> where E: TryInto<M> => ActorError,
-    |self, request| {
-        request.consume();
-        match self.runtime.exec_recv_by_id::<M>(self.caller) {
-            Ok(msg) => Some(msg),
-            Err(ActorError::MailboxEmpty { .. }) => None,
-            Err(err) => return Err(err),
-        }
-    });
-
-sim_handler!([E] WaitAny2Req => WaitError,
-    |self, request| self.runtime.exec_wait_any2(self.caller, request)?);
-
-sim_handler!([E] WaitAny3Req => WaitError,
-    |self, request| self.runtime.exec_wait_any3(self.caller, request)?);
-
-sim_handler!([E] TimerTickReq => WaitError,
-    |self, request| self.runtime.exec_timer_tick(self.caller, request)?);
-
-sim_handler!([E] HotSafepoint => ActorError,
-    |self, request| self.runtime.exec_hot_safepoint(self.caller, request)?);
-
-sim_handler!(['a, E, M, const CAP: usize] DrainBatchReq<'a, M, CAP> where E: TryInto<M> => ActorError,
-    |self, request| self.runtime.exec_drain_batch(self.caller, request)?);
-
-sim_handler!(['a, E, const CAP: usize] DrainTimersReq<'a, CAP> => ActorError,
-    |self, request| self.runtime.exec_drain_timers(self.caller, request)?);
+use sim_dispatch::SimRequest;
 
 impl<
     'rt,
-    'ev,
-    'tm,
     E,
-    M,
-    const EV_CAP: usize,
-    const TM_CAP: usize,
+    R,
     const MAX_ACTORS: usize,
     const MAILBOX_CAP: usize,
     const MAX_CONNS: usize,
     const BUF_CAP: usize,
-> Handler<WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>>
-    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+> Handler<R> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
 where
-    E: TryInto<M>,
+    R: SimRequest<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
 {
-    type Error = WaitError;
+    type Error = R::Error;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        #[blaze::consumes] request: WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>,
-        deliver: impl FnOnce(Perform<BatchWake<'ev, 'tm, M>>) -> Out,
+        #[blaze::consumes] request: R,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<R::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
-        let wake = self.runtime.exec_wait_batch(self.caller, request)?;
-        Ok(deliver(Perform::Answered(wake)))
+        let answer = request.execute(self)?;
+        Ok(deliver(Perform::Answered(answer)))
     }
 }
 
-sim_handler!(['a, E, M, const CAP: usize] OutboxBatchReq<'a, M, CAP> where E: From<M> => core::convert::Infallible,
-    |self, request| self.runtime.exec_send_batch(request));
+impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for SpawnReq<M>
+{
+    type Error = core::convert::Infallible;
 
-sim_handler!([E] StopReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_stop(request));
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_spawn(self))
+    }
+}
 
-sim_handler!([E] KillReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_kill(request));
+impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for SendReq<M>
+{
+    type Error = core::convert::Infallible;
 
-sim_handler!([E] HibernateReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_hibernate(request));
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_send(self))
+    }
+}
 
-sim_handler!([E] MonitorReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_monitor(self.caller, request));
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for RecvReq<M>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        let caller = ctx.caller_ref();
+        Ok(ctx.runtime.exec_recv(caller, self))
+    }
+}
+
+impl<E, const PORT: u16, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for AcceptReq<PORT>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_accept(ctx.caller, self))
+    }
+}
+
+impl<E, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for RebindConnReq<M>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_rebind(ctx.caller, self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TcpRecvReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_tcp_recv(ctx.caller, self, &mut ctx.recv_scratch))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TcpSendReq<'_>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_tcp_send(ctx.caller, self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TcpCloseReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_tcp_close(ctx.caller, self))
+    }
+}
+
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for RecvNeed<M>
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        let caller = ctx.caller_ref();
+        ctx.runtime.exec_recv_need(caller, self)
+    }
+}
+
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TryRecvReq<M>
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        let caller = ctx.caller_ref();
+        ctx.runtime.exec_try_recv(caller, self)
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for WaitAny2Req
+{
+    type Error = WaitError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_wait_any2(ctx.caller, self)
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for WaitAny3Req
+{
+    type Error = WaitError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_wait_any3(ctx.caller, self)
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TimerTickReq
+{
+    type Error = WaitError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_timer_tick(ctx.caller, self)
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for HotSafepoint
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_hot_safepoint(ctx.caller, self)
+    }
+}
+
+impl<
+    E: TryInto<M>,
+    M,
+    const CAP: usize,
+    const A: usize,
+    const Q: usize,
+    const C: usize,
+    const B: usize,
+>
+    SimRequest<E, A, Q, C, B> for DrainBatchReq<'_, M, CAP>
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_drain_batch(ctx.caller, self)
+    }
+}
+
+impl<E, const CAP: usize, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for DrainTimersReq<'_, CAP>
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_drain_timers(ctx.caller, self)
+    }
+}
+
+impl<
+    'ev,
+    'tm,
+    E: TryInto<M>,
+    M,
+    const EV_CAP: usize,
+    const TM_CAP: usize,
+    const A: usize,
+    const Q: usize,
+    const C: usize,
+    const B: usize,
+>
+    SimRequest<E, A, Q, C, B> for WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>
+{
+    type Error = WaitError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_wait_batch(ctx.caller, self)
+    }
+}
+
+impl<
+    E: From<M>,
+    M,
+    const CAP: usize,
+    const A: usize,
+    const Q: usize,
+    const C: usize,
+    const B: usize,
+>
+    SimRequest<E, A, Q, C, B> for OutboxBatchReq<'_, M, CAP>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_send_batch(self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for StopReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_stop(self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for KillReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_kill(self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for HibernateReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_hibernate(self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for MonitorReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_monitor(ctx.caller, self))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 5b. Lexical Structured Concurrency for Actors (`ActorScope`, `actors::scope`)
@@ -4580,6 +4945,7 @@ fn deadline_to_ms(deadline: Deadline) -> u64 {
 
 /// Cooperative reason why an [`ActorScope`] or scoped child actor is shutting down.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ScopeShutdownReason {
     /// Lexical scope body returned normally and is draining its scoped children.
     ScopeExit,
@@ -4616,6 +4982,7 @@ pub struct ActorScopeOpts {
 
 /// Deterministic teardown summary produced when a lexical [`ActorScope`] closes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub struct ActorScopeReport {
     /// Total child actors spawned directly within this scope.
     pub spawned: usize,
@@ -5044,7 +5411,7 @@ mod tests {
         ActorScopeOpts, ActorScopeOutcome, ActorScopeReport, Actors, ConnHandle, DueBatch,
         DueTimer, EventBatch, EventQueue, ExitReason, HandoffTicket, HibernateReq, HotSafepoint,
         HotSwapInfo, Inbox, Join, KillReq, LatticeEntry, LatticeMap, LatticeTable, MaxU8,
-        MonitorId, MonitorReq, Outbox, QueueFull, Ready2, Ready3, RebindConnReq, RecvNeed, Reply,
+        MonitorReq, Outbox, QueueFull, Ready2, Ready3, RebindConnReq, RecvNeed, Reply,
         ReplyError, ReplyOnce, ReplySlot, RestartDecision, RestartPolicy,
         SIM_DEFAULT_SLICE_RAM_BYTES, ScopeShutdownReason, SendReq, SimActorRuntime, SourcePower,
         SpawnReq, StopReq, SuperstepBudget, SuperstepBudgetExceeded, SuperstepClock,
@@ -5053,24 +5420,12 @@ mod tests {
         hot_safepoint, scope, scope_with_drain, wait_any2, wait_any3, wait_batch,
     };
 
-    macro_rules! debug_via_show {
-        ($($name:ident $(<$param:ident>)?),+ $(,)?) => {
-            $(
-                impl $(<$param>)? fmt::Debug for $name $(<$param>)? {
-                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        fmt::Display::fmt(&blaze_text::Shown(self), f)
-                    }
-                }
-            )+
-        };
+    // Deriving Debug here would unnecessarily require M: Debug.
+    impl<M> fmt::Debug for ActorRef<M> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
     }
-
-    debug_via_show!(
-        ActorId, ActorRef<M>, ConnHandle, ActorError, TcpError, WaitError, HotSwapInfo,
-        ExitReason, ActorExit, MonitorId, RestartPolicy, RestartDecision, ActorLifecycle,
-        ReplyError, MaxU8, SourcePower, TableFull, SuperstepBudgetExceeded, SuperstepClock,
-        ScopeShutdownReason, ActorScopeReport,
-    );
 
     impl<M> fmt::Debug for Inbox<M> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -5382,6 +5737,7 @@ mod tests {
             tcp: Tcp,
             rt: &mut SimActorRuntime<WorldEnvelope>,
         ) -> bool {
+            let low = crate::int::Cast::<i32, u8>::truncate;
             let Ok(msg) = rt.exec_recv(self_ref, actors.recv::<PlayerMsg>()) else {
                 return false;
             };
@@ -5392,14 +5748,14 @@ mod tests {
                 }
                 PlayerMsg::Ack { shard_coords, x, y } => {
                     let conn = self.conn.expect("attached conn");
-                    let frame = [b'A', shard_coords.0 as u8, shard_coords.1 as u8, x as u8, y as u8];
+                    let frame = [b'A', low(shard_coords.0), low(shard_coords.1), low(x), low(y)];
                     rt.exec_tcp_send(self_ref.raw_id(), tcp.send(conn, &frame))
                         .expect("tcp send ack ok");
                 }
                 PlayerMsg::ShardMigrated { new_shard, shard_coords, x, y } => {
                     self.shard = Some(new_shard);
                     let conn = self.conn.expect("attached conn");
-                    let frame = [b'M', shard_coords.0 as u8, shard_coords.1 as u8, x as u8, y as u8];
+                    let frame = [b'M', low(shard_coords.0), low(shard_coords.1), low(x), low(y)];
                     rt.exec_tcp_send(self_ref.raw_id(), tcp.send(conn, &frame))
                         .expect("tcp send migration ack ok");
                 }
@@ -5421,8 +5777,8 @@ mod tests {
                 return false;
             };
             assert_eq!(bytes.len(), 2);
-            let dx = bytes[0] as i8 as i32;
-            let dy = bytes[1] as i8 as i32;
+            let dx = i32::from(i8::from_ne_bytes([bytes[0]]));
+            let dy = i32::from(i8::from_ne_bytes([bytes[1]]));
             rt.exec_send(shard.send(ShardMsg::Move { entity_id: self.entity_id, dx, dy }))
                 .expect("send move to active shard ok");
             true
@@ -5598,10 +5954,10 @@ mod tests {
         impl Handler<CoordReq> for CoordHandler<'_> {
             type Error = core::convert::Infallible;
 
-            fn perform<Out>(
+            fn perform<#[blaze::linear] Out>(
                 &mut self,
-                request: CoordReq,
-                deliver: impl FnOnce(Perform<CoordAns>) -> Out,
+                #[blaze::consumes] request: CoordReq,
+                #[blaze::consumes] deliver: impl FnOnce(Perform<CoordAns>) -> Out,
             ) -> Result<Out, Self::Error> {
                 match request {
                     CoordReq::Accept(r) => self

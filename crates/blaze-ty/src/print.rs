@@ -5,7 +5,8 @@
 //! needs; item names come from the caller, which knows them, through [`Names`]).
 
 use blaze_id::ItemKey;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use crate::guarded::guard;
+use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 
 use crate::ids::{Arg, Def, List, Mutability, Node, TAG_CONST, TAG_LIST, TAG_REGION, TAG_TY};
@@ -324,14 +325,11 @@ impl Printer<'_, '_> {
     }
 }
 
-fn release_stack(#[blaze::consumes] (stack, alloc): (Vec<Item>, Alloc<'_>)) {
-    stack.drop_with(alloc);
-}
-
 /// Prints `n` (a type, region, const, predicate or list) to `out`.
 pub fn print(tys: &Tys<'_>, n: Node, names: &mut dyn Names, out: &mut dyn Out) {
     let alloc = tys.allocator();
-    let mut stack = LinearGuard::new((Vec::new(), alloc), release_stack as fn(_));
+    // Names and Out are caller callbacks and may unwind during traversal.
+    let mut stack = guard(Vec::new(), alloc);
     with alloc = alloc {
         let mut p = Printer { tys, stack: &mut stack.0 };
         p.push(Item::Node(n));

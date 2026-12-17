@@ -57,10 +57,7 @@ fn invalidate_check_verify_cache(
     dir: Option<&str>,
     manifest_path: Option<&str>,
 ) {
-    if let Some(raw) = dir
-        && (blaze_fetch::remote_spec::is_any_remote_spec(raw)
-            || crate::single_file::is_script_arg(raw))
-    {
+    if dir.map_or(false, |raw| blaze_fetch::remote_spec::is_any_remote_spec(raw) || crate::single_file::is_script_arg(raw)) {
         return;
     }
     let remove_in = |root: &bstd::fs::Dir<bstd::fs::ReadWrite>| match Path::new(blaze_paths::checkout::ANSWER) {
@@ -160,12 +157,14 @@ pub(crate) fn run(
         cx, args, fs, env, net, host, clock, rng, &out_tee, &err_tee, phases, heap,
     )?)?;
     if status == Status::OK
-        && diagnostics.lock().as_ref().is_some_and(|bytes| bytes.is_empty())
-        && let Some(bytes) = output.lock().take()
-        && let Ok(mut receipt) = replay.receipt()
+        && diagnostics.lock().as_ref().map_or(false, |bytes| bytes.is_empty())
     {
-        receipt.check_output = bytes;
-        replay.store(key, &receipt, &[]);
+        if let Some(bytes) = output.lock().take() {
+            if let Ok(mut receipt) = replay.receipt() {
+                receipt.check_output = bytes;
+                replay.store(key, &receipt, &[]);
+            }
+        }
     }
     Ok(status)
 }
@@ -194,7 +193,11 @@ impl CheckTee {
 impl bstd::out::OutSink for CheckTee {
     fn write_chunk(&self, cx: &Cx, bytes: &[u8]) -> Result<(), &'static str> {
         let mut received = self.received.lock();
-        self.stream.write_all(cx, bytes).map_err(|_| "writing check output failed")?;
+        self.stream.write_all(cx, bytes).map_err(|error| match error.why {
+            bstd::out::OutWhy::Sink(why) => why,
+            bstd::out::OutWhy::Stopped(_) => "writing check output stopped",
+            bstd::out::OutWhy::Host(_) => "the host refused the check output",
+        })?;
         if let Some(output) = received.as_mut() {
             if output.len().saturating_add(bytes.len()) <= 16 << 20 {
                 output.extend_from_slice(bytes);
@@ -247,7 +250,7 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CliError, refuse_not_taken};
 
     #[test]
     fn refuse_not_taken_refuses_compile_all_pointing_to_blaze_build() {

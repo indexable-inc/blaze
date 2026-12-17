@@ -7,6 +7,7 @@
 #![feature(allocator_api)]
 
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::Int;
 use blaze_surface::{Edition, Item, ItemIndex, ItemKind};
 use blaze_zir::file_items::{CHAIN_DOMAIN, Outline, OutlineScratch, chain_at, head_of, item_chain};
 
@@ -37,7 +38,7 @@ fn chain_without_parents(item: &Item, text: &str) -> ContentId {
     let mut h = Hasher::new(CHAIN_DOMAIN);
     let name = item.name.map_or("", |range| item.text(text, range));
     h.update(&[item.kind().byte()])
-        .update(&(name.len() as u32).to_le_bytes())
+        .update(&name.len().narrow_or_stop::<u32>().to_le_bytes())
         .update(name.as_bytes())
         .update(&item.disambiguator.to_le_bytes());
     if item.name.is_none() {
@@ -73,7 +74,7 @@ fn every_entry_has_its_own_chain_and_an_edit_elsewhere_moves_none() {
     for (i, a) in now.iter().enumerate() {
         assert_eq!(
             a.2,
-            chain_at(&made, ItemIndex(i as u32), TEXT),
+            chain_at(&made, ItemIndex(i.narrow_or_stop::<u32>()), TEXT),
             "entry {i}: by index and by reference"
         );
         for (j, b) in now.iter().enumerate().skip(i + 1) {

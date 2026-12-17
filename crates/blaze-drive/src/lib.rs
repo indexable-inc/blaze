@@ -25,8 +25,8 @@
 //!
 //! # Collections
 //!
-//! blaze-own's, every one made in the allocator the caller passed; `alloc` is not linked and
-//! no allocator is ambient, tests included (they take `blaze_own::testing::heap()`).
+//! Production collections use blaze-own with the caller's allocator. Test models use
+//! `alloc` collections as independent oracles and `blaze_own::testing::heap()` for the drive.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes, variant_count)]
@@ -37,7 +37,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 pub mod cells;
 pub mod condition;
@@ -66,8 +66,17 @@ pub use crate::wire::{WireError, WireWhy};
 pub const FORMATS: [(&str, &[u8; 4]); 1] = [("record", record::MAGIC)];
 
 #[cfg(test)]
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FORMATS, WireWhy, record};
 
     #[test]
     fn earlier_answer_formats_are_rejected() {

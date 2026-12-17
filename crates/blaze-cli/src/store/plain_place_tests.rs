@@ -52,7 +52,7 @@ fn key(n: u32) -> Key {
 
 /// Record `n`'s one value (rule 21): 1 to 300 bytes, some ending inside a block.
 fn value(n: u32) -> Vec<u8> {
-    (0..1 + (n as usize * 37) % 300).map(|i| (n as usize).wrapping_mul(131).wrapping_add(i) as u8).collect()
+    (0..1 + (bstd::int::idx(n) * 37) % 300).map(|i| bstd::int::idx(n).wrapping_mul(131).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 /// Process `n` of the first boot over `sim`, with the store's cap at `cap_bytes`.
@@ -135,7 +135,7 @@ fn active_form_reopens_a_delta_chain_and_is_excluded_from_cleanup() {
         let head = lent.head_identity_on_disk().expect("read head").expect("committed head");
         assert_eq!(head.generation, u64::from(n));
         if n > 1 {
-            let name = bstd::mem::format_in!(cx.frame(), "{STORE_DIR}/manifests-{:016x}", head.log);
+            let name = blaze_own::text::format(cx.frame(), core::format_args!("{STORE_DIR}/manifests-{:016x}", head.log));
             let path = Path::new(name.as_str()).expect("log path");
             let mut log = Bytes::new_in(cx.frame(), "manifest log");
             home.dir().read_all(&cx, &path, &mut log).expect("read log");
@@ -555,13 +555,14 @@ enum FlushEnd {
 }
 
 const PAYLOAD_BYTES: usize = 257;
+const PAYLOAD_BYTES_U64: u64 = bstd::int::Cast::<usize, u64>::widen(PAYLOAD_BYTES);
 const PAYLOAD_START: u32 = 100;
 const BATCH_START: u32 = 132;
 const PAYLOAD_END: u32 = 164;
-const BATCH_LEN: usize = (PAYLOAD_END - BATCH_START) as usize;
+const BATCH_LEN: usize = bstd::int::idx(PAYLOAD_END - BATCH_START);
 
 fn payload(n: u32) -> [u8; PAYLOAD_BYTES] {
-    [n as u8; PAYLOAD_BYTES]
+    [n.to_le_bytes()[0]; PAYLOAD_BYTES]
 }
 
 fn staged_roots_stay_private(place: &PlainPlace<'_, FlushDisk<'_>>) -> Result<(), Broken<FlushBroken>> {
@@ -581,21 +582,22 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
     for n in PAYLOAD_START..BATCH_START {
         let commits = place.commits();
         place.put(key(n), false, &payload(n)).expect("put and auto-flush");
-        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES_U64, FlushBroken::DirtyBytesOverWatermark)?;
         if place.commits() > commits {
             staged_roots_stay_private(&place)?;
             require(lent.leases_len() == 0, FlushBroken::IntermediateDurability)?;
             // The put that triggered this flush is the only one still in an arena.
-            require(lent.uncommitted_bytes() == PAYLOAD_BYTES as u64, FlushBroken::ArenaRetained)?;
-            require(lent.counts().held_bytes == PAYLOAD_BYTES.next_multiple_of(16) as u64, FlushBroken::ArenaRetained)?;
+            require(lent.uncommitted_bytes() == PAYLOAD_BYTES_U64, FlushBroken::ArenaRetained)?;
+            const ALIGNED_BYTES: u64 = (PAYLOAD_BYTES_U64 + 15) & !15;
+            require(lent.counts().held_bytes == ALIGNED_BYTES, FlushBroken::ArenaRetained)?;
         }
     }
     assert!(place.commits() >= 2, "each history must cross the watermark repeatedly");
     tape.reach(FlushPoint::Incremental);
 
-    let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + i as u32));
+    let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + u32::try_from(i).expect("fixture index")));
     let items: [_; BATCH_LEN] = core::array::from_fn(|i| {
-        let key = CasKey(key(BATCH_START + i as u32).0);
+        let key = CasKey(key(BATCH_START + u32::try_from(i).expect("fixture index")).0);
         let tag = ReservedTag::Drive.tag();
         (key, tag, batch[i].as_slice(), record_crc(&key.0, tag, &batch[i]))
     });
@@ -603,14 +605,14 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
     let written = PlainPlace::put_local_batch_with_watermark(&lent, &items, watermark, &Serial).expect("bounded batch put");
     assert_eq!(written, items.len());
     assert!(lent.counts().commits >= before + 2, "one batch must cross the watermark repeatedly");
-    require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+    require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES_U64, FlushBroken::DirtyBytesOverWatermark)?;
     staged_roots_stay_private(&place)?;
     require(lent.leases_len() == 0, FlushBroken::IntermediateDurability)?;
     tape.reach(FlushPoint::Batch);
 
     // V2 reaches every payload, including payloads from the first intermediate segment.
-    let mut all_reach: [_; 1 + (PAYLOAD_END - PAYLOAD_START) as usize] =
-        core::array::from_fn(|i| key(if i == 0 { 3 } else { PAYLOAD_START + i as u32 - 1 }));
+    let mut all_reach: [_; 1 + bstd::int::idx(PAYLOAD_END - PAYLOAD_START)] =
+        core::array::from_fn(|i| key(if i == 0 { 3 } else { PAYLOAD_START + u32::try_from(i).expect("fixture index") - 1 }));
     all_reach.sort_unstable_by_key(|key| key.0.0);
     place.pin("engine.ws.reach", &all_reach).expect("finish the V2 reach root");
     place.put(key(4), false, &value(4)).expect("put V2 head target");
@@ -636,7 +638,7 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
             disk.borrow_mut().fill(log.share(), room);
             let error = after_answer(&test_cx(), &lent, 0).expect_err("short manifest write must fail the close");
             assert_no_space(error, Some(head.log));
-            assert_eq!(disk.borrow().contents(&log).len(), before + room as usize, "manifest tail must actually tear");
+            assert_eq!(disk.borrow().contents(&log).len(), before + usize::try_from(room).expect("fixture offset"), "manifest tail must actually tear");
             tape.reach(FlushPoint::TornLogOnNoSpace);
             false
         }
@@ -712,23 +714,23 @@ enum FinalCut {
 
 impl FinalCut {
     fn after_first(self, effect: &Effect) -> bool {
-        match (self, effect) {
-            (Self::AfterFirstStagedBarrier, Effect::Barrier { file, .. }) => file.as_str().starts_with(STAGE_PREFIX),
-            (Self::AfterFirstStagedInstall, Effect::RenameUnsynced { from, to, .. }) => {
-                from.as_str().starts_with(STAGE_PREFIX) && to.as_str().starts_with(SEGMENT_PREFIX)
-            }
-            _ => false,
+        match self {
+            Self::AfterFirstStagedBarrier => matches!(effect, Effect::Barrier { file, .. } if file.as_str().starts_with(STAGE_PREFIX)),
+            Self::AfterFirstStagedInstall => matches!(effect, Effect::RenameUnsynced { from, to, .. }
+                if from.as_str().starts_with(STAGE_PREFIX) && to.as_str().starts_with(SEGMENT_PREFIX)),
+            Self::DataBarrier | Self::InstallSegment | Self::LogBarrier | Self::DirectorySync | Self::PublishHead | Self::SyncHead => false,
         }
     }
 
     fn before(self, effect: &Effect) -> bool {
-        match (self, effect) {
-            (Self::DataBarrier, Effect::Barrier { file, .. }) => file.as_str().starts_with(SEGMENT_PREFIX),
-            (Self::InstallSegment, Effect::RenameUnsynced { to, .. }) => to.as_str().starts_with(SEGMENT_PREFIX),
-            (Self::LogBarrier, Effect::Barrier { file, .. }) => file.as_str().starts_with(LOG_PREFIX),
-            (Self::DirectorySync, Effect::SyncDir { .. }) => true,
-            (Self::PublishHead, Effect::WriteAt { file, .. }) | (Self::SyncHead, Effect::Sync { file, .. }) => file.as_str() == HEAD_FILE,
-            _ => false,
+        match self {
+            Self::DataBarrier => matches!(effect, Effect::Barrier { file, .. } if file.as_str().starts_with(SEGMENT_PREFIX)),
+            Self::InstallSegment => matches!(effect, Effect::RenameUnsynced { to, .. } if to.as_str().starts_with(SEGMENT_PREFIX)),
+            Self::LogBarrier => matches!(effect, Effect::Barrier { file, .. } if file.as_str().starts_with(LOG_PREFIX)),
+            Self::DirectorySync => matches!(effect, Effect::SyncDir { .. }),
+            Self::PublishHead => matches!(effect, Effect::WriteAt { file, .. } if file.as_str() == HEAD_FILE),
+            Self::SyncHead => matches!(effect, Effect::Sync { file, .. } if file.as_str() == HEAD_FILE),
+            Self::AfterFirstStagedBarrier | Self::AfterFirstStagedInstall => false,
         }
     }
 }
@@ -754,25 +756,28 @@ struct CoalescedTrace {
 
 impl CoalescedTrace {
     fn observe(&mut self, effect: &Effect) {
-        match effect {
-            Effect::Sync { .. } | Effect::SyncDir { .. } | Effect::Write { .. } | Effect::Rename { .. } => self.syncs += 1,
-            Effect::Barrier { file, .. } => {
-                self.barriers += 1;
-                self.staged_barriers += usize::from(file.as_str().starts_with(STAGE_PREFIX));
-            }
-            Effect::Lock { file, .. } if file.as_str() == "store/flip" => self.flip_locks += 1,
-            Effect::WriteAt { file, .. } if file.as_str() == HEAD_FILE => self.head_writes += 1,
-            Effect::WriteAt { file, .. } | Effect::Append { file, .. } if file.as_str().starts_with(LOG_PREFIX) => self.log_writes += 1,
-            Effect::WriteUnsynced { file, .. } | Effect::Truncate { file, .. } if file.as_str().starts_with(STAGE_PREFIX) => {
+        if matches!(effect, Effect::Sync { .. } | Effect::SyncDir { .. } | Effect::Write { .. } | Effect::Rename { .. }) {
+            self.syncs += 1;
+        } else if let Effect::Barrier { file, .. } = effect {
+            self.barriers += 1;
+            self.staged_barriers += usize::from(file.as_str().starts_with(STAGE_PREFIX));
+        } else if matches!(effect, Effect::Lock { file, .. } if file.as_str() == "store/flip") {
+            self.flip_locks += 1;
+        } else if matches!(effect, Effect::WriteAt { file, .. } if file.as_str() == HEAD_FILE) {
+            self.head_writes += 1;
+        } else if matches!(effect, Effect::WriteAt { file, .. } | Effect::Append { file, .. } if file.as_str().starts_with(LOG_PREFIX)) {
+            self.log_writes += 1;
+        } else if let Effect::WriteUnsynced { file, .. } | Effect::Truncate { file, .. } = effect {
+            if file.as_str().starts_with(STAGE_PREFIX) {
                 self.first_segment.get_or_insert_with(|| file.share());
             }
-            Effect::RenameUnsynced { from, to, .. } if from.as_str().starts_with(STAGE_PREFIX) && to.as_str().starts_with(SEGMENT_PREFIX) => {
+        } else if let Effect::RenameUnsynced { from, to, .. } = effect {
+            if from.as_str().starts_with(STAGE_PREFIX) && to.as_str().starts_with(SEGMENT_PREFIX) {
                 self.staged_installs += 1;
                 if self.unordered_staged.as_ref() == Some(from) {
                     self.unordered_staged = Some(to.share());
                 }
             }
-            _ => {}
         }
     }
 
@@ -807,7 +812,8 @@ impl StorageFaultTarget for CoalescedFault<'_> {
                 require(self.disk.contents(self.file).as_slice() != self.prior_head, FlushBroken::FaultNotReached)?;
                 self.disk.change(self.file, self.prior_head);
             }
-            _ => return Err(Broken::Oracle(FlushBroken::FaultNotReached)),
+            StorageFault::MissingArtifact { .. } | StorageFault::TornTail { .. } | StorageFault::StaleManifestRoot { .. }
+            | StorageFault::ReorderedSync { .. } | StorageFault::CrashMidGc { .. } => return Err(Broken::Oracle(FlushBroken::FaultNotReached)),
         }
         Ok(())
     }
@@ -823,7 +829,7 @@ impl CoalescedFault<'_> {
                 ..StorageFaultState::default()
             },
             StorageFault::StaleManifestRoot { .. } => StorageFaultState { prior_generations: 1, ..StorageFaultState::default() },
-            _ => return Err(Broken::Oracle(FlushBroken::FaultNotReached)),
+            StorageFault::ReorderedSync { .. } | StorageFault::CrashMidGc { .. } => return Err(Broken::Oracle(FlushBroken::FaultNotReached)),
         };
         swarm.with(required.kind()).draw_fault(tape, state)
             .filter(|fault| fault.kind() == required.kind()).unwrap_or(required).apply(self, tape)
@@ -840,7 +846,7 @@ enum CoalescedEnd {
 }
 
 fn phase_payload(n: u32) -> [u8; 1025] {
-    [n as u8; 1025]
+    [n.to_le_bytes()[0]; 1025]
 }
 
 fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, end: CoalescedEnd) -> Result<(), Broken<FlushBroken>> {
@@ -863,9 +869,9 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
     let mut place = PlainPlace::planted(&lent, false, plant);
     place.watermark = watermark;
     stage_v2_reach(&mut place);
-    let phases = match end { CoalescedEnd::Stage(n) => n.min(PHASES), _ => PHASES };
+    let phases = if let CoalescedEnd::Stage(n) = end { n.min(PHASES) } else { PHASES };
     for phase in 0..phases {
-        let n = PAYLOAD_START + phase as u32;
+        let n = PAYLOAD_START + u32::try_from(phase).expect("fixture index");
         let bytes = phase_payload(n);
         place.put(key(n), false, &bytes).expect("put a phase payload");
         require(place.flush_puts_if_large_par(&Serial).expect("phase boundary"), FlushBroken::FaultNotReached)?;
@@ -891,20 +897,20 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
 
     let at_phase_cut = matches!(end, CoalescedEnd::Stage(n) if n <= PHASES);
     if !at_phase_cut {
-        let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + i as u32));
+        let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + u32::try_from(i).expect("fixture index")));
         let items: [_; BATCH_LEN] = core::array::from_fn(|i| {
-            let key = CasKey(key(BATCH_START + i as u32).0);
+            let key = CasKey(key(BATCH_START + u32::try_from(i).expect("fixture index")).0);
             let tag = ReservedTag::Drive.tag();
             (key, tag, batch[i].as_slice(), record_crc(&key.0, tag, &batch[i]))
         });
         let written = PlainPlace::put_local_batch_with_watermark(&lent, &items, watermark, &Serial).expect("stage oversized answer batch");
         require(written == BATCH_LEN && lent.staged_segments_len() >= PHASES + 2, FlushBroken::FaultNotReached)?;
         staged_roots_stay_private(&place)?;
-        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES_U64, FlushBroken::DirtyBytesOverWatermark)?;
         require(trace.borrow().unpublished() && lent.generation() == generation, FlushBroken::IntermediateDurability)?;
     }
 
-    let phase_keys = PAYLOAD_START..PAYLOAD_START + PHASES as u32;
+    let phase_keys = PAYLOAD_START..PAYLOAD_START + u32::try_from(PHASES).expect("fixture index");
     let mut reach: Vec<Key> = core::iter::once(3).chain(phase_keys.clone()).chain(BATCH_START..PAYLOAD_END).map(key).collect();
     reach.sort_unstable_by_key(|key| key.0.0);
     if !matches!(end, CoalescedEnd::Stage(_)) {
@@ -932,7 +938,8 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
                     && trace.partial_tag.is_some(), FlushBroken::FaultNotReached)?,
                 FinalCut::AfterFirstStagedInstall => require(trace.staged_barriers == staged && trace.staged_installs == 1
                     && trace.partial_tag.is_some(), FlushBroken::FaultNotReached)?,
-                _ => {}
+                FinalCut::DataBarrier | FinalCut::InstallSegment | FinalCut::LogBarrier | FinalCut::DirectorySync
+                | FinalCut::PublishHead | FinalCut::SyncHead => {}
             }
         } else {
             after_answer(&test_cx(), &lent, 0).expect("one final durable flip");
@@ -968,7 +975,7 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
                 CoalescedFault { disk: &mut disk, file: &head_file, durable_prefix: 0, prior_head: &prior_head }
                     .apply(swarm, tape, StorageFault::StaleManifestRoot { lag_generations: 1 })?;
             }
-            _ => {}
+            CoalescedEnd::Stage(_) | CoalescedEnd::DuringClose(_) | CoalescedEnd::Completed | CoalescedEnd::UnsyncedStagedSegment => {}
         }
         disk.crash();
     }
@@ -986,7 +993,7 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
     let whole = match end {
         CoalescedEnd::Completed | CoalescedEnd::UnsyncedStagedSegment => v2,
         CoalescedEnd::DuringClose(FinalCut::SyncHead) => v2 || fate_group_is(&place, 1, &[key(2)]),
-        _ => fate_group_is(&place, 1, &[key(2)]),
+        CoalescedEnd::Stage(_) | CoalescedEnd::DuringClose(_) | CoalescedEnd::StaleHead => fate_group_is(&place, 1, &[key(2)]),
     };
     require(whole, FlushBroken::PartialFateGroup)?;
     for n in if v2 { 3..=4 } else { 1..=2 } {

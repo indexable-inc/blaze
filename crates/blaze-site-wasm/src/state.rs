@@ -6,10 +6,12 @@
 
 #![forbid(unsafe_code)]
 
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 
+use blaze_ecs::guarded::{Guarded, GuardedIn, guard, guard_in};
 use blaze_ecs::{EcsError, Entity, World};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, FixedString, String as OwnString};
 
 const INSTALL_UNIX: &str = "curl -fsSL https://ix.dev/blaze | sh";
 const INSTALL_WIN: &str = "irm https://ix.dev/blaze/install.ps1 | iex";
@@ -73,19 +75,52 @@ struct SearchDoc<'a> {
     body: OwnString<Alloc<'a>>,
 }
 
+#[derive(Debug)]
+pub enum SearchError {
+    InvalidIndex,
+    Capacity(AllocFailure),
+}
+
+#[derive(Debug)]
+pub enum PatchError {
+    Ecs(EcsError),
+    Capacity(AllocFailure),
+    Format(fmt::Error),
+}
+
+impl From<EcsError> for PatchError {
+    fn from(error: EcsError) -> Self {
+        Self::Ecs(error)
+    }
+}
+
+impl From<AllocFailure> for PatchError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Capacity(error)
+    }
+}
+
+impl From<fmt::Error> for PatchError {
+    fn from(error: fmt::Error) -> Self {
+        Self::Format(error)
+    }
+}
+
 /// Live client-side state backed by `blaze_ecs::World`.
 pub struct SiteClient<'a> {
-    alloc: Alloc<'a>,
-    world: World<'a>,
+    world: GuardedIn<'a, World<'a>>,
     ui_ent: Entity,
     rows: [Entity; 6],
-    search_docs: OwnVec<SearchDoc<'a>, Alloc<'a>>,
+    // The guard retains the client allocator shared with the ECS world.
+    search_docs: Guarded<'a, Vec<SearchDoc<'a>>>,
 }
 
 impl<'a> SiteClient<'a> {
     pub fn new(alloc: Alloc<'a>) -> Result<Self, EcsError> {
         with alloc = alloc {
-            let mut w = World::new()?;
+            // Every fallible setup step must release the world before the arena goes away.
+            let mut world = guard_in(World::new()?, alloc);
+            let w = &mut world.0;
             let _ = w.register_copy::<ProjectRow>()?;
             let _ = w.register_copy::<UiState>()?;
 
@@ -113,71 +148,64 @@ impl<'a> SiteClient<'a> {
                 ProjectRow { label: "ripgrep", cargo_ms: 1_180, blaze_ms: 62 },
             ];
             let mut rows = [Entity::NULL; 6];
-            for (idx, row) in specs.into_iter().enumerate() {
+            for (slot, row) in rows.iter_mut().zip(specs) {
                 let e = w.spawn()?;
                 w.set_parent(e, board)?;
                 w.set(e, row)?;
-                rows[idx] = e;
+                *slot = e;
             }
 
             Ok(Self {
-                alloc,
-                world: w,
+                world,
                 ui_ent,
                 rows,
-                search_docs: OwnVec::new_in(alloc),
+                search_docs: guard(Vec::new(), alloc),
             })
         }
     }
 
-    pub fn free(self) {
-        let alloc = self.alloc;
-        with alloc = alloc {
-            self.world.free();
-        }
-    }
-
     /// Ingest `search.json` array (`[{"u":"...","t":"...","h":"...","x":"..."}, ...]`).
-    pub fn load_search_json(&mut self, json: &str) {
-        self.search_docs.clear();
-        let mut rest = json;
-        while let Some(obj_start) = rest.find('{') {
-            rest = &rest[obj_start + 1..];
-            let Some(obj_end) = find_json_object_end(rest) else { break };
-            let obj = &rest[..obj_end];
-            rest = &rest[obj_end + 1..];
-
-            let u = extract_json_field(obj, "u", self.alloc);
-            let t = extract_json_field(obj, "t", self.alloc);
-            let h = extract_json_field(obj, "h", self.alloc);
-            let x = extract_json_field(obj, "x", self.alloc);
-            if !u.is_empty() && !t.is_empty() {
-                self.search_docs.push(SearchDoc { url: u, title: t, heading: h, body: x });
+    /// Publish only a complete index. On malformed input, retain the previous one.
+    pub fn load_search_json(&mut self, json: &str) -> Result<(), SearchError> {
+        let mut rest = json.trim_matches(json_space).strip_prefix('[').ok_or(SearchError::InvalidIndex)?;
+        let alloc = self.search_docs.1;
+        let mut docs = guard(Vec::new(), alloc);
+        if rest.trim_start_matches(json_space) != "]" {
+            loop {
+                let doc = read_search_doc(&mut rest, alloc)?;
+                if !doc.url.is_empty() && !doc.title.is_empty() {
+                    with alloc = alloc {
+                        docs.0.try_push(doc).map_err(|err| SearchError::Capacity(err.why))?;
+                    }
+                }
+                rest = rest.trim_start_matches(json_space);
+                if rest == "]" {
+                    break;
+                }
+                rest = rest.strip_prefix(',').ok_or(SearchError::InvalidIndex)?;
             }
         }
+        self.search_docs = docs;
+        Ok(())
     }
 
     /// Rank docs/RFC search results for `query` and emit ready-to-mount `<li>` HTML into `out`.
-    pub fn query_search_html(&self, query: &str, out: &mut OwnString<Alloc<'a>>) {
+    pub fn query_search_html(&self, query: &str, out: &mut OwnString<Alloc<'a>>) -> Result<(), AllocFailure> {
         let q = query.trim();
         if q.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut terms: OwnVec<&str, Alloc<'a>> = OwnVec::new_in(self.alloc);
-        for tok in q.split_whitespace() {
-            if !tok.is_empty() {
-                terms.push(tok);
-            }
-        }
-        if terms.is_empty() {
-            return;
-        }
+        // Clone the iterator per document. A vector of slices can exceed the
+        // arena's largest size class even for a valid host input buffer.
+        let terms = q.split_whitespace();
 
-        let mut scored: OwnVec<(u32, usize), Alloc<'a>> = OwnVec::new_in(self.alloc);
-        for (idx, doc) in self.search_docs.as_slice().iter().enumerate() {
-            let mut score = 0u32;
+        // Native callers can pass queries larger than the WASM arena's buffer limit.
+        let alloc = self.search_docs.1;
+        let mut scored = guard(Vec::new(), alloc);
+        for (idx, doc) in self.search_docs.0.as_slice().iter().enumerate() {
+            let mut score = 0u64;
             let mut matched_all = true;
-            for &term in terms.as_slice() {
+            for term in terms.clone() {
                 let in_t = contains_ascii_icase(doc.title.as_str(), term);
                 let in_h = contains_ascii_icase(doc.heading.as_str(), term);
                 let in_b = contains_ascii_icase(doc.body.as_str(), term);
@@ -186,55 +214,55 @@ impl<'a> SiteClient<'a> {
                     break;
                 }
                 if in_t {
-                    score += 8;
+                    score = score.saturating_add(8);
                 }
                 if in_h {
-                    score += 4;
+                    score = score.saturating_add(4);
                 }
                 if in_b {
-                    score += 1;
+                    score = score.saturating_add(1);
                 }
             }
             if matched_all {
-                scored.push((score, idx));
+                with alloc = alloc {
+                    scored.0.try_push((score, idx)).map_err(|err| err.why)?;
+                }
             }
         }
 
-        scored.as_mut_slice().sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let scored = scored.0.as_mut_slice();
+        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         if scored.is_empty() {
-            out.push_str("<li class=\"none\">No matching pages.</li>");
-            return;
+            return out.try_push_str("<li class=\"none\">No matching pages.</li>");
         }
-        for &(_, doc_idx) in scored.as_slice().iter().take(12) {
-            let doc = &self.search_docs.as_slice()[doc_idx];
-            out.push_str("<li><a href=\"");
-            push_html_esc(out, doc.url.as_str());
-            out.push_str("\"><span class=\"t\">");
-            push_html_esc(out, doc.title.as_str());
+        for &(_, doc_idx) in scored.iter().take(12) {
+            let Some(doc) = self.search_docs.0.as_slice().get(doc_idx) else { break };
+            out.try_push_str("<li><a href=\"")?;
+            push_html_esc(out, crate::href::safe_href(doc.url.as_str()))?;
+            out.try_push_str("\"><span class=\"t\">")?;
+            push_html_esc(out, doc.title.as_str())?;
             if !doc.heading.is_empty() {
-                out.push_str(" &middot; ");
-                push_html_esc(out, doc.heading.as_str());
+                out.try_push_str(" &middot; ")?;
+                push_html_esc(out, doc.heading.as_str())?;
             }
-            out.push_str("</span><span class=\"p\">");
-            let preview_len = doc.body.len().min(120);
-            let mut end = preview_len;
-            while end > 0 && !doc.body.as_str().is_char_boundary(end) {
-                end -= 1;
-            }
-            push_html_esc(out, &doc.body.as_str()[..end]);
-            out.push_str("</span></a></li>");
+            out.try_push_str("</span><span class=\"p\">")?;
+            let body = doc.body.as_str();
+            let end = body.len().min(120);
+            let preview = (end.saturating_sub(3)..=end).rev().find_map(|i| body.get(..i));
+            push_html_esc(out, preview.unwrap_or(body))?;
+            out.try_push_str("</span></a></li>")?;
         }
+        Ok(())
     }
 
     /// Process a UI event from the DOM shim and emit a JSON array of DOM patches into `out`.
-    pub fn dispatch(&mut self, kind: EventKind, arg: &str, out: &mut OwnString<Alloc<'a>>) {
-        let Ok(Some(&cur_ui)) = self.world.get::<UiState>(self.ui_ent) else {
-            out.push_str("[]");
-            return;
+    pub fn dispatch(&mut self, kind: EventKind, arg: &str, out: &mut OwnString<Alloc<'a>>) -> Result<(), PatchError> {
+        let Some(&cur_ui) = self.world.0.get::<UiState>(self.ui_ent)? else {
+            out.try_push_str("[]")?;
+            return Ok(());
         };
         let mut next_ui = cur_ui;
-        out.push('[');
-        let mut first = true;
+        out.try_push('[')?;
 
         match kind {
             EventKind::SelectOs => {
@@ -244,7 +272,7 @@ impl<'a> SiteClient<'a> {
                     (OsKind::Unix, INSTALL_UNIX, "$ ")
                 };
                 next_ui.os = os;
-                push_patch(out, &mut first, "os", if os == OsKind::Windows { "windows" } else { "unix" }, cmd, prompt);
+                push_patch(out, "os", if os == OsKind::Windows { "windows" } else { "unix" }, cmd, prompt)?;
             }
             EventKind::CopyInstall => {
                 let text = if !arg.is_empty() {
@@ -254,16 +282,16 @@ impl<'a> SiteClient<'a> {
                 } else {
                     INSTALL_UNIX
                 };
-                push_patch(out, &mut first, "copy", text, "", "");
+                push_patch(out, "copy", text, "", "")?;
             }
             EventKind::PickProject => {
                 for (i, &ent) in self.rows.iter().enumerate() {
-                    if let Ok(Some(row)) = self.world.get::<ProjectRow>(ent) {
+                    if let Some(row) = self.world.0.get::<ProjectRow>(ent)? {
                         if row.label == arg {
                             next_ui.selected_idx = i;
                             next_ui.running = true;
                             next_ui.need_start_stamp = true;
-                            push_patch(out, &mut first, "pick", row.label, "running", "");
+                            push_patch(out, "pick", row.label, "running", "")?;
                             break;
                         }
                     }
@@ -272,33 +300,29 @@ impl<'a> SiteClient<'a> {
             EventKind::ToggleRun => {
                 next_ui.running = !cur_ui.running;
                 next_ui.need_start_stamp = next_ui.running;
-                let row = self
-                    .world
-                    .get::<ProjectRow>(self.rows[next_ui.selected_idx])
-                    .ok()
-                    .flatten()
-                    .copied();
-                if let Some(r) = row {
+                let Some(&ent) = self.rows.get(next_ui.selected_idx) else {
+                    out.try_push(']')?;
+                    return Ok(());
+                };
+                if let Some(r) = self.world.0.get::<ProjectRow>(ent)? {
                     push_patch(
                         out,
-                        &mut first,
                         "pick",
                         r.label,
                         if next_ui.running { "running" } else { "idle" },
                         "",
-                    );
+                    )?;
                 }
             }
             EventKind::ToggleSidebar => {
                 next_ui.sidebar_shut = !cur_ui.sidebar_shut;
                 push_patch(
                     out,
-                    &mut first,
                     "sidebar",
                     if next_ui.sidebar_shut { "shut" } else { "open" },
                     "",
                     "",
-                );
+                )?;
             }
             EventKind::ToggleDrawer => {
                 next_ui.drawer_open = if arg == "close" {
@@ -310,31 +334,31 @@ impl<'a> SiteClient<'a> {
                 };
                 push_patch(
                     out,
-                    &mut first,
                     "drawer",
                     if next_ui.drawer_open { "open" } else { "closed" },
                     "",
                     "",
-                );
+                )?;
             }
         }
 
-        out.push(']');
-        let alloc = self.alloc;
+        out.try_push(']')?;
+        let alloc = self.search_docs.1;
         with alloc = alloc {
-            let _ = self.world.set(self.ui_ent, next_ui);
+            self.world.0.set(self.ui_ent, next_ui)?;
         }
+        Ok(())
     }
 
-    /// Advance scoreboard animation at `now_ms`. Returns `true` while animation should continue.
-    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> bool {
-        let Ok(Some(&cur_ui)) = self.world.get::<UiState>(self.ui_ent) else {
-            out.push_str("[]");
-            return false;
+    /// Advance scoreboard animation at `now_ms`. Returns `Ok(true)` while animation should continue.
+    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> Result<bool, PatchError> {
+        let Some(&cur_ui) = self.world.0.get::<UiState>(self.ui_ent)? else {
+            out.try_push_str("[]")?;
+            return Ok(false);
         };
         if !cur_ui.running {
-            out.push_str("[]");
-            return false;
+            out.try_push_str("[]")?;
+            return Ok(false);
         }
         let mut ui = cur_ui;
         if ui.need_start_stamp {
@@ -342,15 +366,13 @@ impl<'a> SiteClient<'a> {
             ui.need_start_stamp = false;
         }
         let elapsed = now_ms.saturating_sub(ui.run_start_ms);
-        let Some(row) = self
-            .world
-            .get::<ProjectRow>(self.rows[ui.selected_idx])
-            .ok()
-            .flatten()
-            .copied()
-        else {
-            out.push_str("[]");
-            return false;
+        let Some(&ent) = self.rows.get(ui.selected_idx) else {
+            out.try_push_str("[]")?;
+            return Ok(false);
+        };
+        let Some(&row) = self.world.0.get::<ProjectRow>(ent)? else {
+            out.try_push_str("[]")?;
+            return Ok(false);
         };
         let cargo_cur = elapsed.min(row.cargo_ms);
         let blaze_cur = elapsed.min(row.blaze_ms);
@@ -360,116 +382,83 @@ impl<'a> SiteClient<'a> {
         if done {
             ui.running = false;
         }
-        let alloc = self.alloc;
-        with alloc = alloc {
-            let _ = self.world.set(self.ui_ent, ui);
-        }
-
-        let mut cargo_txt = OwnString::with_capacity_in(16, self.alloc);
-        let mut blaze_txt = OwnString::with_capacity_in(16, self.alloc);
-        fmt_ms_u32(&mut cargo_txt, cargo_cur);
-        fmt_ms_u32(&mut blaze_txt, blaze_cur);
-
-        let _ = write!(
-            out,
-            "[{{\"op\":\"bars\",\"target\":\"{}\",\"cargoPct\":\"{}.{:02}%\",\"blazePct\":\"{}.{:02}%\",\"cargoText\":\"{}\",\"blazeText\":\"{}\",\"done\":{}}}]",
+        let Some(current) = self.world.0.get_mut::<UiState>(self.ui_ent)? else {
+            out.try_push_str("[]")?;
+            return Ok(false);
+        };
+        // Stage the bounded patch so neither formatting nor output growth advances
+        // the replay on failure. Labels are drawn from the six static projects.
+        let mut patch = FixedString::<256>::new();
+        write!(
+            patch,
+            "[{{\"op\":\"bars\",\"target\":\"{}\",\"cargoPct\":\"{}.{:02}%\",\"blazePct\":\"{}.{:02}%\",\"cargoText\":\"",
             row.label,
             cargo_bp / 100,
             cargo_bp % 100,
             blaze_bp / 100,
             blaze_bp % 100,
-            cargo_txt.as_str(),
-            blaze_txt.as_str(),
-            if done { "true" } else { "false" }
-        );
-        !done
+        )?;
+        fmt_ms_u32(&mut patch, cargo_cur)?;
+        patch.write_str("\",\"blazeText\":\"")?;
+        fmt_ms_u32(&mut patch, blaze_cur)?;
+        patch.write_str(if done { "\",\"done\":true}]" } else { "\",\"done\":false}]" })?;
+        out.try_push_str(patch.as_str())?;
+        *current = ui;
+        Ok(!done)
     }
 }
 
 fn push_patch<'a>(
     out: &mut OwnString<Alloc<'a>>,
-    first: &mut bool,
     op: &str,
     a: &str,
     b: &str,
     c: &str,
-) {
-    if !*first {
-        out.push(',');
-    }
-    *first = false;
-    out.push_str("{\"op\":\"");
-    push_json_esc(out, op);
-    out.push_str("\",\"a\":\"");
-    push_json_esc(out, a);
-    out.push_str("\",\"b\":\"");
-    push_json_esc(out, b);
-    out.push_str("\",\"c\":\"");
-    push_json_esc(out, c);
-    out.push_str("\"}");
+) -> Result<(), PatchError> {
+    out.try_push_str("{\"op\":\"")?;
+    push_json_esc(out, op)?;
+    out.try_push_str("\",\"a\":\"")?;
+    push_json_esc(out, a)?;
+    out.try_push_str("\",\"b\":\"")?;
+    push_json_esc(out, b)?;
+    out.try_push_str("\",\"c\":\"")?;
+    push_json_esc(out, c)?;
+    out.try_push_str("\"}")?;
+    Ok(())
 }
 
-fn push_json_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
+fn push_json_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) -> Result<(), PatchError> {
     for ch in s.chars() {
         match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+            '"' => out.try_push_str("\\\"")?,
+            '\\' => out.try_push_str("\\\\")?,
+            '\n' => out.try_push_str("\\n")?,
+            '\r' => out.try_push_str("\\r")?,
+            '\t' => out.try_push_str("\\t")?,
             c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                let mut escape = FixedString::<6>::new();
+                write!(escape, "\\u{:04x}", u32::from(c))?;
+                out.try_push_str(escape.as_str())?;
             }
-            c => out.push(c),
+            c => out.try_push(c)?,
         }
     }
+    Ok(())
 }
 
-/// Find the closing `}` of a JSON object body (after its opening `{`), skipping string literals
-/// and nested `{...}` so Rust code blocks inside `"x"` never truncate an entry.
-fn find_json_object_end(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn push_html_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
+fn push_html_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) -> Result<(), AllocFailure> {
     for ch in s.chars() {
         match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            c => out.push(c),
+            '\0' => out.try_push('\u{fffd}')?,
+            '&' => out.try_push_str("&amp;")?,
+            '<' => out.try_push_str("&lt;")?,
+            '>' => out.try_push_str("&gt;")?,
+            '"' => out.try_push_str("&quot;")?,
+            '\'' => out.try_push_str("&#39;")?,
+            c => out.try_push(c)?,
         }
     }
+    Ok(())
 }
 
 fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
@@ -486,42 +475,108 @@ fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn extract_json_field<'a>(obj: &str, key: &str, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
-    let mut pat = OwnString::with_capacity_in(key.len() + 4, alloc);
-    pat.push('"');
-    pat.push_str(key);
-    pat.push_str("\":\"");
-    let mut out = OwnString::new_in(alloc);
-    let Some(pos) = obj.find(pat.as_str()) else { return out };
-    let rest = &obj[pos + pat.len()..];
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => break,
-            '\\' => {
-                if let Some(esc) = chars.next() {
-                    out.push(match esc {
-                        'n' => '\n',
-                        't' => '\t',
-                        'r' => '\r',
-                        other => other,
-                    });
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
+fn json_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
 }
 
-fn fmt_ms_u32<'a>(out: &mut OwnString<Alloc<'a>>, rounded: u32) {
+// The generated search index contains flat objects with string values.
+fn read_search_doc<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<SearchDoc<'a>, SearchError> {
+    *rest = rest.trim_start_matches(json_space).strip_prefix('{').ok_or(SearchError::InvalidIndex)?;
+    let mut doc = SearchDoc {
+        url: OwnString::new_in(alloc),
+        title: OwnString::new_in(alloc),
+        heading: OwnString::new_in(alloc),
+        body: OwnString::new_in(alloc),
+    };
+    // Let the caller skip an empty record like any other record missing a title or URL.
+    if let Some(tail) = rest.trim_start_matches(json_space).strip_prefix('}') {
+        *rest = tail;
+        return Ok(doc);
+    }
+    loop {
+        let key = read_json_string(rest, alloc)?;
+        *rest = rest.trim_start_matches(json_space).strip_prefix(':').ok_or(SearchError::InvalidIndex)?;
+        let value = read_json_string(rest, alloc)?;
+        match key.as_str() {
+            "u" => doc.url = value,
+            "t" => doc.title = value,
+            "h" => doc.heading = value,
+            "x" => doc.body = value,
+            _ => {}
+        }
+        if let Some(tail) = rest.trim_start_matches(json_space).strip_prefix('}') {
+            *rest = tail;
+            return Ok(doc);
+        }
+        *rest = rest.trim_start_matches(json_space).strip_prefix(',').ok_or(SearchError::InvalidIndex)?;
+    }
+}
+
+fn hex_quad(chars: &mut core::str::Chars<'_>) -> Option<u32> {
+    let mut value = 0;
+    for _ in 0..4 {
+        value = value * 16 + chars.next()?.to_digit(16)?;
+    }
+    Some(value)
+}
+
+fn read_json_string<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<OwnString<Alloc<'a>>, SearchError> {
+    use SearchError::InvalidIndex;
+    let mut chars = rest.trim_start_matches(json_space).strip_prefix('"').ok_or(InvalidIndex)?.chars();
+    let mut out = OwnString::new_in(alloc);
+    loop {
+        let ch = match chars.next().ok_or(InvalidIndex)? {
+            '"' => {
+                *rest = chars.as_str();
+                return Ok(out);
+            }
+            '\\' => match chars.next().ok_or(InvalidIndex)? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                c @ ('"' | '\\' | '/') => c,
+                'u' => {
+                    let mut code = hex_quad(&mut chars).ok_or(InvalidIndex)?;
+                    if (0xd800..=0xdbff).contains(&code) {
+                        if chars.next() != Some('\\') || chars.next() != Some('u') {
+                            return Err(InvalidIndex);
+                        }
+                        let low = hex_quad(&mut chars).ok_or(InvalidIndex)?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return Err(InvalidIndex);
+                        }
+                        code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00);
+                    }
+                    char::from_u32(code).ok_or(InvalidIndex)?
+                }
+                _ => return Err(InvalidIndex),
+            },
+            c if c < ' ' => return Err(InvalidIndex),
+            c => c,
+        };
+        out.try_push(ch).map_err(SearchError::Capacity)?;
+    }
+}
+
+fn fmt_ms_u32(out: &mut impl fmt::Write, rounded: u32) -> fmt::Result {
     if rounded >= 10_000 {
-        let tenths = (rounded + 50) / 100;
-        let _ = write!(out, "{}.{} s", tenths / 10, tenths % 10);
+        let tenths = rounded / 100 + u32::from(rounded % 100 >= 50);
+        write!(out, "{}.{} s", tenths / 10, tenths % 10)
     } else if rounded >= 1_000 {
         let hundredths = (rounded + 5) / 10;
-        let _ = write!(out, "{}.{:02} s", hundredths / 100, hundredths % 100);
+        write!(out, "{}.{:02} s", hundredths / 100, hundredths % 100)
     } else {
-        let _ = write!(out, "{rounded} ms");
+        write!(out, "{rounded} ms")
     }
+}
+
+#[test]
+fn search_html_escapes_both_quotes() {
+    let inline = blaze_own::Inline::<512>::new();
+    let heap = blaze_own::Erased::new(&inline);
+    let mut out = OwnString::new_in(heap.handle());
+    assert!(push_html_esc(&mut out, "α'\"β").is_ok());
+    assert_eq!(out.as_str(), "α&#39;&quot;β");
 }

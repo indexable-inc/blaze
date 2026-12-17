@@ -2,7 +2,7 @@
 //!
 //! - **Round 1 ([`commit`])**: Derives hiding and binding nonces via RFC 9591 `H3`, returning
 //!   single-use [`SigningNonces`] (non-`Copy`, non-`Clone`, zeroize-on-drop, consumed by value in
-//!   [`sign`] so nonce reuse is impossible by construction) and public [`SigningCommitments`].
+//!   [`sign`]) and public [`SigningCommitments`]. Each call requires fresh entropy.
 //! - **Round 2 ([`sign`])**: Consumes [`SigningNonces`] by value, verifies the signer's own
 //!   commitments in [`SigningPackage`], computes RFC 9591 binding factors `rho_i`, group
 //!   commitment `R`, RFC 8032 challenge `c = H2(R || PK || msg)`, Lagrange coefficient `lambda_i`,
@@ -14,12 +14,11 @@
 //!   [`blaze_ed25519::verify`].
 
 use core::fmt;
-use core::mem;
 use core::num::NonZeroU16;
 
 use crate::group::{GroupElement, Point, Scalar, SecretScalar, ct_bytes_eq, lagrange_coefficient};
 use crate::hash::{h1_binding_factor, h2_challenge, h3_nonce, h4_message, h5_commitments};
-use crate::keys::{KeyPackage, PublicKeyPackage, VerifyingShare};
+use crate::keys::{KeyPackage, PublicKeyPackage, VerifyingShare, participant_slots};
 use crate::{FrostError, MAX_PARTICIPANTS, MIN_THRESHOLD, ParticipantId, SCALAR_LEN, SIGNATURE_LEN};
 
 /// Standard 64-byte RFC 8032 Ed25519 signature (`R || z`).
@@ -41,8 +40,8 @@ pub struct SigningNonces {
     identifier: ParticipantId,
     verifying_share: VerifyingShare,
     group_public_key: GroupElement,
-    hiding: Scalar,
-    binding: Scalar,
+    hiding: SecretScalar,
+    binding: SecretScalar,
     commitments: SigningCommitments,
 }
 
@@ -57,26 +56,6 @@ impl SigningNonces {
     #[must_use]
     pub const fn commitments(&self) -> SigningCommitments {
         self.commitments
-    }
-
-    /// Consumes these nonces by value, moving `(hiding, binding)` into RAII zeroizing guards so
-    /// every exit path of [`sign`] clears secret nonces.
-    fn consume(
-        mut self,
-    ) -> (SecretScalar, SecretScalar, SigningCommitments, VerifyingShare, GroupElement) {
-        let hiding = mem::replace(&mut self.hiding, Scalar::ZERO);
-        let binding = mem::replace(&mut self.binding, Scalar::ZERO);
-        let commitments = self.commitments;
-        let verifying_share = self.verifying_share;
-        let group_public_key = self.group_public_key;
-        (SecretScalar::new(hiding), SecretScalar::new(binding), commitments, verifying_share, group_public_key)
-    }
-}
-
-impl Drop for SigningNonces {
-    fn drop(&mut self) {
-        self.hiding.zeroize();
-        self.binding.zeroize();
     }
 }
 
@@ -109,15 +88,12 @@ impl Eq for SigningPackage<'_> {}
 
 impl<'a> SigningPackage<'a> {
     /// Constructs a validated [`SigningPackage`], sorting commitments in ascending order of
-    /// [`ParticipantId`] (RFC 9591 Section 4.3) and rejecting empty lists, oversized lists, and
-    /// duplicate participants.
+    /// [`ParticipantId`] (RFC 9591 Section 4.3). Requires at least [`MIN_THRESHOLD`] distinct
+    /// participants. Signing and aggregation also enforce the group's specific threshold.
     pub fn new(commitments: &[SigningCommitments], message: &'a [u8]) -> Result<Self, FrostError> {
-        if commitments.is_empty() {
-            return Err(FrostError::InsufficientSigners { required: MIN_THRESHOLD, actual: 0 });
-        }
-        if commitments.len() > MAX_PARTICIPANTS {
-            return Err(FrostError::TooManyParticipants {
-                max: MAX_PARTICIPANTS,
+        if commitments.len() < usize::from(MIN_THRESHOLD) {
+            return Err(FrostError::InsufficientSigners {
+                required: MIN_THRESHOLD,
                 actual: commitments.len(),
             });
         }
@@ -127,11 +103,12 @@ impl<'a> SigningPackage<'a> {
             binding: GroupElement::BASEPOINT,
         };
         let mut buf = [placeholder; MAX_PARTICIPANTS];
-        buf[..commitments.len()].copy_from_slice(commitments);
-        buf[..commitments.len()].sort_unstable_by_key(|item| item.identifier);
-        for pair in buf[..commitments.len()].windows(2) {
-            if pair[0].identifier == pair[1].identifier {
-                return Err(FrostError::DuplicateParticipant(pair[0].identifier));
+        let entries = participant_slots(&mut buf, commitments.len())?;
+        entries.copy_from_slice(commitments);
+        entries.sort_unstable_by_key(|item| item.identifier);
+        for (a, b) in entries.iter().zip(entries.iter().skip(1)) {
+            if a.identifier == b.identifier {
+                return Err(FrostError::DuplicateParticipant(a.identifier));
             }
         }
         Ok(Self { commitments: buf, len: commitments.len(), message })
@@ -140,7 +117,7 @@ impl<'a> SigningPackage<'a> {
     /// Sorted slice of Round 1 commitments.
     #[must_use]
     pub fn commitments(&self) -> &[SigningCommitments] {
-        &self.commitments[..self.len]
+        self.commitments.get(..self.len).unwrap_or_default()
     }
 
     /// Message being signed.
@@ -188,44 +165,22 @@ pub fn commit(
     key_package: &KeyPackage,
     entropy: &[u8; 64],
 ) -> Result<(SigningNonces, SigningCommitments), FrostError> {
-    let mut rand_d = [0u8; 32];
-    let mut rand_e = [0u8; 32];
-    rand_d.copy_from_slice(&entropy[..32]);
-    rand_e.copy_from_slice(&entropy[32..]);
-
-    if ct_bytes_eq(&rand_d, &rand_e) {
-        crate::group::zeroize_bytes(&mut rand_d);
-        crate::group::zeroize_bytes(&mut rand_e);
+    let (hiding_bytes, binding_bytes) = entropy.split_at(32);
+    let Ok(rand_d) = <&[u8; 32]>::try_from(hiding_bytes) else { return Err(FrostError::InvalidEntropy) };
+    let Ok(rand_e) = <&[u8; 32]>::try_from(binding_bytes) else { return Err(FrostError::InvalidEntropy) };
+    if ct_bytes_eq(rand_d, rand_e) {
         return Err(FrostError::InvalidEntropy);
     }
 
-    let mut d = h3_nonce(&rand_d, key_package.signing_share().as_scalar());
-    let mut e = h3_nonce(&rand_e, key_package.signing_share().as_scalar());
-    crate::group::zeroize_bytes(&mut rand_d);
-    crate::group::zeroize_bytes(&mut rand_e);
+    let secret = key_package.signing_share().as_scalar();
+    let d = SecretScalar::new(h3_nonce(rand_d, secret));
+    let e = SecretScalar::new(h3_nonce(rand_e, secret));
 
-    if d.is_zero() || e.is_zero() {
-        d.zeroize();
-        e.zeroize();
+    if d.as_scalar().is_zero() | e.as_scalar().is_zero() {
         return Err(FrostError::ZeroNonce);
     }
-
-    let hiding = match GroupElement::mul_base(&d) {
-        Ok(elem) => elem,
-        Err(err) => {
-            d.zeroize();
-            e.zeroize();
-            return Err(err);
-        }
-    };
-    let binding = match GroupElement::mul_base(&e) {
-        Ok(elem) => elem,
-        Err(err) => {
-            d.zeroize();
-            e.zeroize();
-            return Err(err);
-        }
-    };
+    let hiding = GroupElement::mul_base(d.as_scalar())?;
+    let binding = GroupElement::mul_base(e.as_scalar())?;
 
     let commitments =
         SigningCommitments { identifier: key_package.identifier(), hiding, binding };
@@ -249,12 +204,15 @@ pub fn compute_binding_factors(
 ) -> [Scalar; MAX_PARTICIPANTS] {
     let commitments = signing_package.commitments();
     let mut prefix = [0u8; 160];
-    prefix[..32].copy_from_slice(group_public_key.as_bytes());
-    prefix[32..96].copy_from_slice(&h4_message(signing_package.message()));
-    prefix[96..160].copy_from_slice(&h5_commitments(commitments));
+    let bytes = group_public_key.as_bytes().iter().copied()
+        .chain(h4_message(signing_package.message()))
+        .chain(h5_commitments(commitments));
+    for (dst, byte) in prefix.iter_mut().zip(bytes) {
+        *dst = byte;
+    }
 
     let mut factors = [Scalar::ZERO; MAX_PARTICIPANTS];
-    for (dst, item) in factors[..commitments.len()].iter_mut().zip(commitments) {
+    for (dst, item) in factors.iter_mut().zip(commitments) {
         *dst = h1_binding_factor(&prefix, item.identifier);
     }
     factors
@@ -290,12 +248,11 @@ pub fn sign(
     key_package: &KeyPackage,
     signing_package: &SigningPackage<'_>,
 ) -> Result<SignatureShare, FrostError> {
-    let (hiding, binding, own_commitments, nonce_verifying_share, nonce_group_pk) =
-        nonces.consume();
+    let own_commitments = nonces.commitments;
     let my_id = key_package.identifier();
     if own_commitments.identifier != my_id
-        || nonce_verifying_share != key_package.verifying_share()
-        || nonce_group_pk != key_package.group_public_key()
+        || nonces.verifying_share != key_package.verifying_share()
+        || nonces.group_public_key != key_package.group_public_key()
     {
         return Err(FrostError::CommitmentMismatch(my_id));
     }
@@ -318,28 +275,29 @@ pub fn sign(
         Ok(idx) => idx,
         Err(_) => return Err(FrostError::UnknownParticipant(my_id)),
     };
-    if commitments[my_idx] != own_commitments {
+    if commitments.get(my_idx) != Some(&own_commitments) {
         return Err(FrostError::CommitmentMismatch(my_id));
     }
 
     let pk = key_package.group_public_key();
     let binding_factors = compute_binding_factors(&pk, signing_package);
-    let group_commitment =
-        compute_group_commitment(signing_package, &binding_factors[..commitments.len()])?;
+    let group_commitment = compute_group_commitment(signing_package, &binding_factors)?;
     let challenge = h2_challenge(&group_commitment, &pk, signing_package.message());
 
     let mut ids = [my_id; MAX_PARTICIPANTS];
-    for (dst, item) in ids[..commitments.len()].iter_mut().zip(commitments) {
+    let ids = participant_slots(&mut ids, commitments.len())?;
+    for (dst, item) in ids.iter_mut().zip(commitments) {
         *dst = item.identifier;
     }
-    let lambda_i = lagrange_coefficient(my_id, &ids[..commitments.len()])?;
-    let rho_i = binding_factors[my_idx];
+    let lambda_i = lagrange_coefficient(my_id, ids)?;
+    let rho_i = binding_factors.get(my_idx).ok_or(FrostError::UnknownParticipant(my_id))?;
 
-    let secret = SecretScalar::new(*key_package.signing_share().as_scalar());
-    let z_i = hiding
+    let secret = key_package.signing_share().as_scalar();
+    let z_i = nonces
+        .hiding
         .as_scalar()
-        .add(&binding.as_scalar().mul(&rho_i))
-        .add(&lambda_i.mul(secret.as_scalar()).mul(&challenge));
+        .add(&nonces.binding.as_scalar().mul(rho_i))
+        .add(&lambda_i.mul(secret).mul(&challenge));
 
     Ok(SignatureShare { identifier: my_id, share: z_i })
 }
@@ -408,26 +366,28 @@ pub fn aggregate(
             Ok(idx) => idx,
             Err(_) => return Err(FrostError::UnknownParticipant(share.identifier)),
         };
-        if aligned[idx].is_some() {
+        let slot = aligned.get_mut(idx).ok_or(FrostError::UnknownParticipant(share.identifier))?;
+        if slot.is_some() {
             return Err(FrostError::DuplicateParticipant(share.identifier));
         }
-        aligned[idx] = Some(share);
+        *slot = Some(share);
     }
 
     let pk = pubkeys.group_public_key();
     let binding_factors = compute_binding_factors(&pk, signing_package);
-    let group_commitment = compute_group_commitment(signing_package, &binding_factors[..count])?;
+    let group_commitment = compute_group_commitment(signing_package, &binding_factors)?;
     let challenge = h2_challenge(&group_commitment, &pk, signing_package.message());
 
-    let mut ids = [commitments[0].identifier; MAX_PARTICIPANTS];
-    for (dst, item) in ids[..count].iter_mut().zip(commitments) {
+    let mut ids = [ParticipantId::from_non_zero(NonZeroU16::MIN); MAX_PARTICIPANTS];
+    let ids = participant_slots(&mut ids, count)?;
+    for (dst, item) in ids.iter_mut().zip(commitments) {
         *dst = item.identifier;
     }
 
     let mut z_sum = Scalar::ZERO;
-    for idx in 0..count {
-        let id = commitments[idx].identifier;
-        let share = match aligned[idx] {
+    for ((commitment, slot), factor) in commitments.iter().zip(&aligned).zip(&binding_factors) {
+        let id = commitment.identifier;
+        let share = match slot {
             Some(s) => s,
             None => return Err(FrostError::UnknownParticipant(id)),
         };
@@ -435,22 +395,27 @@ pub fn aggregate(
             Some(vs) => vs,
             None => return Err(FrostError::UnknownParticipant(id)),
         };
-        let lambda_i = lagrange_coefficient(id, &ids[..count])?;
+        let lambda_i = lagrange_coefficient(id, ids)?;
         verify_signature_share(
-            &commitments[idx],
-            &binding_factors[idx],
+            commitment,
+            factor,
             &lambda_i,
             &challenge,
             &verifying_share,
-            &share,
+            share,
         )?;
         z_sum = z_sum.add(&share.share);
     }
 
     let mut signature = [0u8; SIGNATURE_LEN];
-    signature[..32].copy_from_slice(group_commitment.as_bytes());
-    signature[32..].copy_from_slice(&z_sum.to_bytes());
+    let bytes = group_commitment.as_bytes().iter().copied().chain(z_sum.to_bytes());
+    for (dst, byte) in signature.iter_mut().zip(bytes) {
+        *dst = byte;
+    }
 
+    // RFC 9591 §6.1 checks [8][z]B = [8]R + [8][c]PK. Here B, R and PK all have
+    // prime order L, so multiplication by 8 is invertible and the strict Ed25519
+    // equation below is equivalent. This relies on both GroupElement invariants.
     if let Err(err) = blaze_ed25519::verify(pk.as_bytes(), signing_package.message(), &signature) {
         return Err(FrostError::Ed25519VerificationFailed(err));
     }

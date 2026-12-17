@@ -13,7 +13,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
 use crate::ast;
 use crate::ast::token::{Delimiter, Token, TokenKind};
@@ -26,8 +27,8 @@ use crate::comment::{
     CharClasses, FindUncommented, FullCodeCharKind, LineClasses, contains_comment,
 };
 use crate::config::StyleEdition;
-use crate::config::lists::*;
-use crate::expr::{RhsAssignKind, rewrite_array, rewrite_assign_rhs};
+use crate::config::lists::SeparatorTactic;
+use crate::expr::{rewrite_array, rewrite_assign_rhs};
 use crate::header::{HeaderPart, format_header};
 use crate::is_nightly_channel;
 use crate::lists::{ListFormatting, itemize_list, write_list};
@@ -68,10 +69,7 @@ pub(crate) enum MacroArg {
 
 impl MacroArg {
     pub(crate) fn is_item(&self) -> bool {
-        match self {
-            MacroArg::Item(..) => true,
-            _ => false,
-        }
+        matches!(self, MacroArg::Item(..))
     }
 }
 
@@ -99,9 +97,9 @@ impl Rewrite for MacroArg {
 
 /// Rewrite macro name without using pretty-printer if possible.
 fn rewrite_macro_name(context: &RewriteContext<'_>, path: &ast::Path) -> String {
-    if path.segments.len() == 1 {
+    if let [segment] = path.segments.as_slice() {
         // Avoid using pretty-printer in the common case.
-        format!("{}!", rewrite_ident(context, path.segments[0].ident))
+        format!("{}!", rewrite_ident(context, segment.ident))
     } else {
         format!("{}!", pprust::path_to_string(path))
     }
@@ -201,7 +199,7 @@ fn rewrite_macro_inner(
     let original_style = macro_style(mac, context);
 
     let macro_name = rewrite_macro_name(context, &mac.path);
-    let is_forced_bracket = FORCED_BRACKET_MACROS.contains(&&macro_name[..]);
+    let is_forced_bracket = FORCED_BRACKET_MACROS.contains(&macro_name.as_str());
 
     let style = if is_forced_bracket && !is_nested_macro {
         Delimiter::Bracket
@@ -220,7 +218,7 @@ fn rewrite_macro_inner(
             Delimiter::Parenthesis => Ok(format!("{macro_name}()")),
             Delimiter::Bracket => Ok(format!("{macro_name}[]")),
             Delimiter::Brace => Ok(format!("{macro_name} {{}}")),
-            _ => unreachable!(),
+            Delimiter::Invisible(_) => Err(RewriteError::Unknown),
         };
     }
     // Format well-known macros which cannot be parsed as a valid AST.
@@ -234,15 +232,21 @@ fn rewrite_macro_inner(
             Err(err) => match err {
                 // We will move on to parsing macro args just like other macros
                 // if we could not parse lazy_static! with known syntax
-                RewriteError::MacroFailure { kind, span: _ }
-                    if kind == MacroErrorKind::ParseFailure => {}
+                RewriteError::MacroFailure {
+                    kind: MacroErrorKind::ParseFailure,
+                    ..
+                } => {}
                 // If formatting fails even though parsing succeeds, return the err early
-                _ => return Err(err),
+                RewriteError::SkipFormatting
+                | RewriteError::ExceedsMaxWidth { .. }
+                | RewriteError::InvalidFloat { .. }
+                | RewriteError::MacroFailure { .. }
+                | RewriteError::Unknown => return Err(err),
             },
         }
     }
 
-    if is_nightly_channel!() && macro_name.ends_with("cfg_select!") {
+    if is_nightly_channel() && macro_name.ends_with("cfg_select!") {
         match format_cfg_select(context, shape, mac.span(), &macro_name, style, ts) {
             Ok(rw) => return Ok(rw),
             Err(err) => match err {
@@ -257,10 +261,9 @@ fn rewrite_macro_inner(
     }
 
     // If we're falling through to default macro handling check that the context is correct
-    debug_assert!(
-        context.inside_macro(),
-        "expect `context.inside_macro() == true`"
-    );
+    if !context.inside_macro() {
+        return Err(RewriteError::Unknown);
+    }
 
     let ParsedMacroArgs {
         args: arg_vec,
@@ -314,7 +317,7 @@ fn rewrite_macro_inner(
                 )
                 .map(|rw| match position {
                     MacroPosition::Item => format!("{};", rw),
-                    _ => rw,
+                    MacroPosition::Statement | MacroPosition::Expression | MacroPosition::Pat => rw,
                 })
             }
         }
@@ -348,7 +351,7 @@ fn rewrite_macro_inner(
                 )?;
                 let comma = match position {
                     MacroPosition::Item => ";",
-                    _ => "",
+                    MacroPosition::Statement | MacroPosition::Expression | MacroPosition::Pat => "",
                 };
 
                 Ok(format!("{rewrite}{comma}"))
@@ -364,7 +367,7 @@ fn rewrite_macro_inner(
                 None => Ok(format!("{macro_name} {snippet}")),
             }
         }
-        _ => unreachable!(),
+        Delimiter::Invisible(_) => Err(RewriteError::Unknown),
     }
 }
 
@@ -379,7 +382,7 @@ fn handle_vec_semi(
     let (left, right) = match delim_token {
         Delimiter::Parenthesis => ("(", ")"),
         Delimiter::Bracket => ("[", "]"),
-        _ => unreachable!(),
+        Delimiter::Brace | Delimiter::Invisible(_) => return Err(RewriteError::Unknown),
     };
 
     // Should we return MaxWidthError, Or Macro failure
@@ -387,8 +390,14 @@ fn handle_vec_semi(
     // 8 = `vec![]` + `; ` or `vec!()` + `; `
     let total_overhead = 8;
     let nested_shape = mac_shape.block_indent(context.config.tab_spaces());
-    let lhs = arg_vec[0].rewrite_result(context, nested_shape)?;
-    let rhs = arg_vec[1].rewrite_result(context, nested_shape)?;
+    let [lhs, rhs] = arg_vec else {
+        return Err(RewriteError::MacroFailure {
+            kind: MacroErrorKind::ParseFailure,
+            span,
+        });
+    };
+    let lhs = lhs.rewrite_result(context, nested_shape)?;
+    let rhs = rhs.rewrite_result(context, nested_shape)?;
     if !lhs.contains('\n')
         && !rhs.contains('\n')
         && lhs.len() + rhs.len() + total_overhead <= shape.width
@@ -452,7 +461,7 @@ pub(crate) fn rewrite_macro_def(
         vec![HeaderPart::new("macro_rules!", span.with_hi(pos))]
     } else {
         let macro_lo = context.snippet_provider.span_before(span, "macro");
-        let macro_hi = macro_lo + BytePos("macro".len() as u32);
+        let Some(macro_hi) = macro_lo.checked_add("macro".len()) else { return snippet };
         vec![
             HeaderPart::visibility(context, vis),
             HeaderPart::new("macro", mk_sp(macro_lo, macro_hi)),
@@ -487,16 +496,8 @@ pub(crate) fn rewrite_macro_def(
         ";",
         |branch| branch.span.lo(),
         |branch| branch.span.hi(),
-        |branch| match branch.rewrite(context, arm_shape, multi_branch_style) {
-            Ok(v) => Ok(v),
-            // if the rewrite returned None because a macro could not be rewritten, then return the
-            // original body
-            // TODO(ding-young) report rewrite error even if we return Ok with original snippet
-            Err(_) if context.macro_rewrite_failure.get() => {
-                Ok(context.snippet(branch.body).trim().to_string())
-            }
-            Err(e) => Err(e),
-        },
+        // A failed arm must preserve the whole definition, including matcher and delimiters.
+        |branch| branch.rewrite(context, arm_shape, multi_branch_style),
         context.snippet_provider.span_after(span, "{"),
         span.hi(),
         false,
@@ -526,62 +527,57 @@ pub(crate) fn rewrite_macro_def(
     Ok(result)
 }
 
-fn register_metavariable(
-    map: &mut HashMap<String, String>,
-    result: &mut String,
-    name: &str,
-    dollar_count: usize,
-) {
-    let mut new_name = "$".repeat(dollar_count - 1);
-    let mut old_name = "$".repeat(dollar_count);
-
-    new_name.push('z');
-    new_name.push_str(name);
-    old_name.push_str(name);
-
-    result.push_str(&new_name);
-    map.insert(old_name, new_name);
-}
-
-// Replaces `$foo` with `zfoo`. We must check for name overlap to ensure we
-// aren't causing problems.
-// This should also work for escaped `$` variables, where we leave earlier `$`s.
-fn replace_names(input: &str) -> Option<(String, HashMap<String, String>)> {
-    // Each substitution will require five or six extra bytes.
-    let mut result = String::with_capacity(input.len() + 64);
-    let mut substs = HashMap::new();
-    let mut dollar_count = 0;
-    let mut cur_name = String::new();
-
-    for (kind, c) in CharClasses::new(input.chars()) {
-        if kind != FullCodeCharKind::Normal {
+// Substitute only complete, contiguous metavariables. Repetitions, escaped dollars and
+// intervening trivia need token-level handling, so leave those definitions intact.
+fn replace_names(input: &str) -> Option<(String, HashMap<&str, usize>)> {
+    let mut result = String::with_capacity(input.len().min(crate::MAX_INITIAL_CAPACITY));
+    let mut names = HashMap::new();
+    for (kind, (i, c)) in CharClasses::new(input.char_indices()) {
+        if kind == FullCodeCharKind::Normal && c == '$' {
+            let rest = input.get(i + 1..)?;
+            let first = rest.chars().next()?;
+            if first != '_' && !blaze_unicode::is_xid_start(first) {
+                return None;
+            }
+            let name = rest.split(|c| !blaze_unicode::is_xid_continue(c)).next()?;
+            *names.entry(name).or_insert(0) += 1;
+            result.push('z');
+        } else {
             result.push(c);
-        } else if c == '$' {
-            dollar_count += 1;
-        } else if dollar_count == 0 {
-            result.push(c);
-        } else if !c.is_alphanumeric() && !cur_name.is_empty() {
-            // Terminates a name following one or more dollars.
-            register_metavariable(&mut substs, &mut result, &cur_name, dollar_count);
-
-            result.push(c);
-            dollar_count = 0;
-            cur_name.clear();
-        } else if c == '(' && cur_name.is_empty() {
-            // FIXME: Support macro def with repeat.
-            return None;
-        } else if c.is_alphanumeric() || c == '_' {
-            cur_name.push(c);
         }
     }
 
-    if !cur_name.is_empty() {
-        register_metavariable(&mut substs, &mut result, &cur_name, dollar_count);
+    // A real identifier must never be mistaken for a placeholder.
+    if !names.is_empty() {
+        for word in input.split(|c| !blaze_unicode::is_xid_continue(c)) {
+            if let Some(name) = word.strip_prefix('z') {
+                if names.contains_key(name) {
+                    return None;
+                }
+            }
+        }
     }
+    Some((result, names))
+}
 
-    debug!("replace_names `{}` {:?}", result, substs);
-
-    Some((result, substs))
+fn restore_names(body: String, mut names: HashMap<&str, usize>) -> Option<String> {
+    if names.is_empty() {
+        return Some(body);
+    }
+    let mut restored = String::with_capacity(body.len().min(crate::MAX_INITIAL_CAPACITY));
+    let separator = |c| !blaze_unicode::is_xid_continue(c);
+    for part in body.split_inclusive(separator) {
+        if let Some(rest) = part.strip_prefix('z') {
+            if let Some(count) = names.get_mut(rest.trim_end_matches(separator)) {
+                *count = count.checked_sub(1)?;
+                restored.push('$');
+                restored.push_str(rest);
+                continue;
+            }
+        }
+        restored.push_str(part);
+    }
+    names.values().all(|&n| n == 0).then_some(restored)
 }
 
 /// The column a macro branch's body is indented from in the source, the source's twin of the
@@ -600,14 +596,14 @@ fn source_body_indent(
         .to_usize()
         .checked_sub(provider.start_pos().to_usize())?;
     let before = provider.entire_snippet().get(..at)?;
-    let line = &before[before.rfind('\n').map_or(0, |newline| newline + 1)..];
+    let line = before.rsplit('\n').next()?;
     if !line.bytes().all(|byte| byte == b' ') {
         return None;
     }
     Some(if has_block_body {
         line.len()
     } else {
-        line.len() + context.config.tab_spaces()
+        line.len().checked_add(context.config.tab_spaces())?
     })
 }
 
@@ -620,17 +616,18 @@ fn dedent_macro_body(body: &str, indent: usize, config: &crate::config::Config) 
     if indent == 0 {
         return None;
     }
-    let mut out = String::with_capacity(body.len());
+    let mut out = String::with_capacity(body.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut need_indent = true;
     for (i, (kind, line)) in LineClasses::new(body).enumerate() {
         let mut kept = line.as_str();
         if i > 0 {
             out.push('\n');
             if need_indent && !is_empty_line(kept) {
-                if kept.len() < indent || !kept.as_bytes()[..indent].iter().all(|&b| b == b' ') {
+                let prefix = kept.get(..indent)?;
+                if !prefix.bytes().all(|b| b == b' ') {
                     return None;
                 }
-                kept = &kept[indent..];
+                kept = kept.get(indent..)?;
             }
         }
         out.push_str(kept);
@@ -669,7 +666,7 @@ fn delim_token_to_str(
     shape: Shape,
     use_multiple_lines: bool,
     inner_is_empty: bool,
-) -> (String, String) {
+) -> Result<(String, String), RewriteError> {
     let (lhs, rhs) = match delim_token {
         Delimiter::Parenthesis => ("(", ")"),
         Delimiter::Bracket => ("[", "]"),
@@ -680,7 +677,7 @@ fn delim_token_to_str(
                 ("{ ", " }")
             }
         }
-        Delimiter::Invisible(_) => unreachable!(),
+        Delimiter::Invisible(_) => return Err(RewriteError::Unknown),
     };
     if use_multiple_lines {
         let indent_str = shape.indent.to_string_with_newline(context.config);
@@ -688,12 +685,12 @@ fn delim_token_to_str(
             .indent
             .block_indent(context.config)
             .to_string_with_newline(context.config);
-        (
+        Ok((
             format!("{lhs}{nested_indent_str}"),
             format!("{indent_str}{rhs}"),
-        )
+        ))
     } else {
-        (lhs.to_owned(), rhs.to_owned())
+        Ok((lhs.to_owned(), rhs.to_owned()))
     }
 }
 
@@ -721,7 +718,9 @@ impl MacroArgKind {
         match *self {
             MacroArgKind::MetaVariable(..) => true,
             MacroArgKind::Repeat(_, ref args, _, _) => args.iter().any(|a| a.kind.has_meta_var()),
-            _ => false,
+            MacroArgKind::Delimited(..)
+            | MacroArgKind::Separator(..)
+            | MacroArgKind::Other(..) => false,
         }
     }
 
@@ -734,12 +733,13 @@ impl MacroArgKind {
         type DelimitedArgsRewrite = Result<(String, String, String), RewriteError>;
         let rewrite_delimited_inner = |delim_tok, args| -> DelimitedArgsRewrite {
             let inner = wrap_macro_args(context, args, shape)?;
-            let (lhs, rhs) = delim_token_to_str(context, delim_tok, shape, false, inner.is_empty());
+            let (lhs, rhs) =
+                delim_token_to_str(context, delim_tok, shape, false, inner.is_empty())?;
             if lhs.len() + inner.len() + rhs.len() <= shape.width {
                 return Ok((lhs, inner, rhs));
             }
 
-            let (lhs, rhs) = delim_token_to_str(context, delim_tok, shape, true, false);
+            let (lhs, rhs) = delim_token_to_str(context, delim_tok, shape, true, false)?;
             let nested_shape = shape
                 .block_indent(context.config.tab_spaces())
                 .with_max_width(context.config);
@@ -751,10 +751,10 @@ impl MacroArgKind {
             MacroArgKind::MetaVariable(ty, ref name) => Ok(format!("${name}:{ty}")),
             MacroArgKind::Repeat(delim_tok, ref args, ref another, ref tok) => {
                 let (lhs, inner, rhs) = rewrite_delimited_inner(delim_tok, args)?;
-                let another = another
-                    .as_ref()
-                    .and_then(|a| a.rewrite(context, shape, use_multiple_lines).ok())
-                    .unwrap_or_else(|| "".to_owned());
+                let another = match another {
+                    Some(arg) => arg.rewrite(context, shape, use_multiple_lines)?,
+                    None => String::new(),
+                };
                 let repeat_tok = pprust::token_to_string(tok);
 
                 Ok(format!("${lhs}{inner}{rhs}{another}{repeat_tok}"))
@@ -852,7 +852,7 @@ impl MacroArgParser {
                 self.is_meta_var = false;
                 Some(())
             }
-            _ => None,
+            Some(TokenTree::Token(..)) | Some(TokenTree::Delimited(..)) | None => None,
         }
     }
 
@@ -884,7 +884,7 @@ impl MacroArgParser {
                 TokenTree::Token(t, _) => {
                     buffer.push_str(&pprust::token_to_string(t));
                 }
-                _ => return None,
+                TokenTree::Delimited(..) => return None,
             }
         }
 
@@ -1047,16 +1047,15 @@ fn format_macro_args(
     token_stream: &TokenStream,
     shape: Shape,
 ) -> RewriteResult {
-    let span = span_for_token_stream(token_stream);
+    let Some(span) = span_for_token_stream(token_stream) else {
+        return Ok(String::new());
+    };
     if !context.config.format_macro_matchers() {
-        return Ok(match span {
-            Some(span) => context.snippet(span).to_owned(),
-            None => String::new(),
-        });
+        return Ok(context.snippet(span).to_owned());
     }
     let parsed_args = MacroArgParser::new()
         .parse(token_stream)
-        .macro_error(MacroErrorKind::ParseFailure, span.unwrap())?;
+        .macro_error(MacroErrorKind::ParseFailure, span)?;
     wrap_macro_args(context, &parsed_args, shape)
 }
 
@@ -1114,7 +1113,31 @@ fn force_space_before(tok: &TokenKind) -> bool {
         | TokenKind::Shr
         | TokenKind::Pound
         | TokenKind::Dollar => true,
-        _ => false,
+        TokenKind::Dot
+        | TokenKind::DotDot
+        | TokenKind::DotDotDot
+        | TokenKind::DotDotEq
+        | TokenKind::Comma
+        | TokenKind::Semi
+        | TokenKind::Colon
+        | TokenKind::PathSep
+        | TokenKind::Question
+        | TokenKind::SingleQuote
+        | TokenKind::OpenParen
+        | TokenKind::CloseParen
+        | TokenKind::OpenBrace
+        | TokenKind::CloseBrace
+        | TokenKind::OpenBracket
+        | TokenKind::CloseBracket
+        | TokenKind::OpenInvisible(..)
+        | TokenKind::CloseInvisible(..)
+        | TokenKind::Literal(..)
+        | TokenKind::Ident(..)
+        | TokenKind::NtIdent(..)
+        | TokenKind::Lifetime(..)
+        | TokenKind::NtLifetime(..)
+        | TokenKind::DocComment(..)
+        | TokenKind::Eof => false,
     }
 }
 
@@ -1156,7 +1179,44 @@ fn next_space(tok: &TokenKind) -> SpaceState {
             SpaceState::Ident
         }
 
-        _ => SpaceState::Always,
+        TokenKind::Eq
+        | TokenKind::Lt
+        | TokenKind::Le
+        | TokenKind::EqEq
+        | TokenKind::Ne
+        | TokenKind::Ge
+        | TokenKind::Gt
+        | TokenKind::AndAnd
+        | TokenKind::OrOr
+        | TokenKind::Plus
+        | TokenKind::Minus
+        | TokenKind::Star
+        | TokenKind::Slash
+        | TokenKind::Percent
+        | TokenKind::Caret
+        | TokenKind::Or
+        | TokenKind::Shl
+        | TokenKind::Shr
+        | TokenKind::PlusEq
+        | TokenKind::MinusEq
+        | TokenKind::StarEq
+        | TokenKind::SlashEq
+        | TokenKind::PercentEq
+        | TokenKind::CaretEq
+        | TokenKind::AndEq
+        | TokenKind::OrEq
+        | TokenKind::ShlEq
+        | TokenKind::ShrEq
+        | TokenKind::Semi
+        | TokenKind::Colon
+        | TokenKind::RArrow
+        | TokenKind::LArrow
+        | TokenKind::FatArrow
+        | TokenKind::SingleQuote
+        | TokenKind::NtIdent(..)
+        | TokenKind::NtLifetime(..)
+        | TokenKind::DocComment(..)
+        | TokenKind::Eof => SpaceState::Always,
     }
 }
 
@@ -1170,6 +1230,7 @@ pub(crate) fn convert_try_mac(
     let path = &pprust::path_to_string(&mac.path);
     if path == "try" || path == "r#try" {
         Some(ast::Expr {
+            label: None,
             id: ast::NodeId::root(), // dummy value
             kind: ast::ExprKind::Try(parse_expr(context, &mac.args.tokens)?),
             span: mac.span(), // incorrect span, but shouldn't matter too much
@@ -1233,7 +1294,7 @@ impl<'a> MacroParser<'a> {
                 },
                 _,
             ) => {}
-            _ => return None,
+            TokenTree::Token(..) | TokenTree::Delimited(..) => return None,
         }
         let (mut hi, body, whole_body) = match self.iter.next()? {
             TokenTree::Token(..) => return None,
@@ -1397,7 +1458,7 @@ impl MacroBranch {
         // A line left unformatted (a macro call the formatter could not parse, a skipped item)
         // goes back to the column it had in the source: what `dedent_macro_body` took off.
         let source_indent_str = " ".repeat(source_indent);
-        let mut new_body = LineClasses::new(new_body_snippet.snippet.trim_end())
+        let new_body = LineClasses::new(new_body_snippet.snippet.trim_end())
             .enumerate()
             .fold(
                 (String::new(), true),
@@ -1414,18 +1475,8 @@ impl MacroBranch {
             )
             .0;
 
-        // Undo our replacement of macro variables.
-        // FIXME: this could be *much* more efficient.
-        for (old, new) in &substs {
-            if old_body.contains(new) {
-                debug!("rewrite_macro_def: bailing matching variable: `{}`", new);
-                return Err(RewriteError::MacroFailure {
-                    kind: MacroErrorKind::ReplaceMacroVariable,
-                    span: self.span,
-                });
-            }
-            new_body = new_body.replace(new, old);
-        }
+        let new_body = restore_names(new_body, substs)
+            .macro_error(MacroErrorKind::ReplaceMacroVariable, self.span)?;
 
         if has_block_body {
             result += new_body.trim();
@@ -1479,7 +1530,6 @@ fn format_lazy_static(
 
     let parsed_elems =
         parse_lazy_static(context, ts).macro_error(MacroErrorKind::ParseFailure, span)?;
-    let last = parsed_elems.len() - 1;
     for (i, (vis, id, ty, expr)) in parsed_elems.iter().enumerate() {
         // Rewrite as a static item.
         let vis = crate::utils::format_visibility(context, vis);
@@ -1494,11 +1544,10 @@ fn format_lazy_static(
             context,
             stmt,
             &*expr,
-            &RhsAssignKind::Expr(&expr.kind, expr.span),
             nested_shape.sub_width(1, expr.span)?,
         )?);
         result.push(';');
-        if i != last {
+        if i + 1 < parsed_elems.len() {
             result.push_str(&nested_shape.indent.to_string_with_newline(context.config));
         }
     }
@@ -1523,14 +1572,14 @@ fn rewrite_macro_with_items(
         Delimiter::Parenthesis => Ok(("(", ")")),
         Delimiter::Bracket => Ok(("[", "]")),
         Delimiter::Brace => Ok((" {", "}")),
-        _ => Err(RewriteError::Unknown),
+        Delimiter::Invisible(_) => Err(RewriteError::Unknown),
     };
 
     let (opener, closer) = style_to_delims(style)?;
     let (original_opener, _) = style_to_delims(original_style)?;
     let trailing_semicolon = match style {
         Delimiter::Parenthesis | Delimiter::Bracket if position == MacroPosition::Item => ";",
-        _ => "",
+        Delimiter::Parenthesis | Delimiter::Bracket | Delimiter::Brace | Delimiter::Invisible(_) => "",
     };
 
     let mut visitor = FmtVisitor::from_context(context);
@@ -1545,7 +1594,9 @@ fn rewrite_macro_with_items(
     for item in items {
         let item = match item {
             MacroArg::Item(item) => item,
-            _ => return Err(RewriteError::Unknown),
+            MacroArg::Expr(_) | MacroArg::Ty(_) | MacroArg::Pat(_) | MacroArg::Keyword(..) => {
+                return Err(RewriteError::Unknown);
+            }
         };
         visitor.visit_item(item);
     }
@@ -1569,16 +1620,14 @@ fn format_cfg_select(
     delim_token: Delimiter,
     ts: &TokenStream,
 ) -> RewriteResult {
-    let mut rewrite = String::with_capacity((span.hi() - span.lo()).to_usize() * 2);
+    let mut rewrite = String::with_capacity(context.snippet(span).len().min(crate::MAX_INITIAL_CAPACITY));
     rewrite.push_str(name);
 
     let (opening_delim, closing_delim) = match delim_token {
         Delimiter::Brace => ("{", "}"),
         Delimiter::Bracket => ("[", "]"),
         Delimiter::Parenthesis => ("(", ")"),
-        Delimiter::Invisible(_) => {
-            unreachable!("cfg_select! macro will always have outer delimiters");
-        }
+        Delimiter::Invisible(_) => return Err(RewriteError::Unknown),
     };
 
     if matches!(delim_token, Delimiter::Brace) {

@@ -42,7 +42,7 @@
 //!   scalar 1,014.9 MB/s.
 //! - `core::str::from_utf8` 47,110 MB/s; [`validate`] 59,872 MB/s (1.27x); scalar 4,131 MB/s.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![feature(portable_simd, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
@@ -52,13 +52,11 @@
     reason = "three kinds, each stated where it is: `vpshufb` called from code that runs only when an `Avx2` value proves the CPU has AVX2; `from_utf8_unchecked` on bytes the validator proved; and `Cpu::avx2_unchecked`, whose caller promises the feature"
 )]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod classify;
 mod cpu;
 pub mod lexer;
 pub mod monoid;
+mod opaque;
 pub mod skip;
 pub mod utf8;
 mod vector;
@@ -70,6 +68,9 @@ pub use blaze_memchr::simd::{count_newlines, for_each_newline, simd_backend_name
 pub use classify::{Masks, classify};
 pub use cpu::Cpu;
 pub use lexer::{Base, DocStyle, FrontmatterAllowed, LiteralKind, Token, TokenKind, Tokens, tokenize};
-pub use monoid::{BracketKind, BracketScanResult, MultiStackMonoid, StackMonoid, scan_brackets};
-pub use skip::{SkipError, skip_body};
+pub use monoid::{
+    BracketKind, BracketScanError, BracketScanResult, CheckedBracketScan, MultiStackMonoid, StackMonoid,
+    scan_brackets, scan_brackets_checked,
+};
+pub use skip::{SkipError, SkipOptions, skip_body, skip_body_with};
 pub use utf8::{Invalid, Utf8, validate};

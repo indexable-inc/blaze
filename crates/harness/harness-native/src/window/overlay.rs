@@ -20,7 +20,7 @@
 //!
 //! Showing: a panel's layer presents with its transaction, and a panel is ordered in only after its first picture is
 //! drawn, so a window is never seen with nothing or with the overlay it showed last (a reused panel's stale picture).
-use super::HarnessView;
+use super::{HarnessView, callback};
 use crate::app::Float;
 use crate::gpu::{self, Dest};
 use objc2::rc::Retained;
@@ -54,98 +54,100 @@ define_class!(
     #[ivars = OverlayIvars]
     pub struct OverlayView;
 
+    // SAFETY: NSView inherits the complete NSObject protocol implementation.
     unsafe impl NSObjectProtocol for OverlayView {}
 
-    // SAFETY (each forward): the main view is a live HarnessView (it lives as long as the app), and each selector is one it
-    // implements, taking one NSEvent and returning nothing.
+    // SAFETY: these overrides match the NSView and NSResponder event signatures.
+    // The ivar retains the main view for every forwarded event.
     impl OverlayView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
-            true
+            callback(|| true)
         }
 
         /// A press on a menu while the app is in the background acts at once, as NSMenu's does.
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-            true
+            callback(|| true)
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseDown: event] }
+            callback(|| self.ivars().main.mouseDown(event))
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, rightMouseDown: event] }
+            callback(|| self.ivars().main.rightMouseDown(event))
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, otherMouseDown: event] }
+            callback(|| self.ivars().main.otherMouseDown(event))
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseUp: event] }
+            callback(|| self.ivars().main.mouseUp(event))
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, rightMouseUp: event] }
+            callback(|| self.ivars().main.rightMouseUp(event))
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, otherMouseUp: event] }
+            callback(|| self.ivars().main.otherMouseUp(event))
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseDragged: event] }
+            callback(|| self.ivars().main.mouseDragged(event))
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, rightMouseDragged: event] }
+            callback(|| self.ivars().main.rightMouseDragged(event))
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, otherMouseDragged: event] }
+            callback(|| self.ivars().main.otherMouseDragged(event))
         }
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseMoved: event] }
+            callback(|| self.ivars().main.mouseMoved(event))
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseEntered: event] }
+            callback(|| self.ivars().main.mouseEntered(event))
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseExited: event] }
+            callback(|| self.ivars().main.mouseExited(event))
         }
 
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, cursorUpdate: event] }
+            callback(|| self.ivars().main.cursorUpdate(event))
         }
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, scrollWheel: event] }
+            callback(|| self.ivars().main.scrollWheel(event))
         }
     }
 );
 
 impl OverlayView {
-    fn new(mtm: MainThreadMarker, main: Retained<HarnessView>, frame: NSRect) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, main: Retained<HarnessView>, frame: NSRect) -> Option<Retained<Self>> {
         let this = Self::alloc(mtm).set_ivars(OverlayIvars { main });
-        // SAFETY: initWithFrame: is NSView's designated initialiser.
+        // SAFETY: the main-thread allocation has its ivars set before NSView's
+        // designated NSRect initializer consumes it. Propagate nil to prepare.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
@@ -164,6 +166,19 @@ struct Panel {
     shown: bool,
     frame: NSRect,
     pixels: CGSize,
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // A parent can retain its child beyond the pool's lifetime, along with
+        // the tracking view and its strong reference to the main view.
+        if let Some(parent) = self.panel.parentWindow() {
+            parent.removeChildWindow(&self.panel);
+        }
+        if self.shown {
+            self.panel.orderOut(None);
+        }
+    }
 }
 
 /// The overlay windows, by the overlay each shows.
@@ -189,30 +204,63 @@ impl Overlays {
                 p.id = 0;
             }
         }
-        let mut out = Vec::with_capacity(floats.len()); // alloc: one drawable per open overlay, a frame
+        let mut out = Vec::with_capacity(floats.len().min(64)); // alloc: one drawable per open overlay, a frame
         for f in floats {
+            let z = f64::from(zoom);
+            let [x, y, width, height] = f.rect;
+            let [_, _, plate_width, plate_height] = f.plate;
+            // Reject invalid layout before giving AppKit a frame.
+            if !zoom.is_finite() || zoom <= 0.0 || !backing.is_finite() || backing <= 0.0
+                || !f.rect.iter().all(|v| v.is_finite())
+                || width <= 0.0 || height <= 0.0
+                || (f.glass && (!f.plate.iter().all(|v| v.is_finite()) || plate_width < 0.0 || plate_height < 0.0
+                    || !f.radius.is_finite() || f.radius < 0.0 || !f.alpha.is_finite()))
+            {
+                eprintln!("harness-native: overlay {}: invalid geometry for Metal layer", f.id);
+                out.push(None);
+                continue;
+            }
             let at = match self.panels.iter().position(|p| p.id == f.id) {
                 Some(i) => i,
                 None => match self.panels.iter().position(|p| p.id == 0 && !p.shown).or_else(|| self.panels.iter().position(|p| p.id == 0)) {
-                    Some(i) => {
-                        self.panels[i].id = f.id;
-                        i
-                    }
+                    Some(i) => i,
                     None => {
-                        let p = self.make(mtm, f.id);
+                        let Some(p) = self.make(mtm, f.id) else {
+                            eprintln!("harness-native: overlay {}: view initialization returned nil", f.id);
+                            out.push(None);
+                            continue;
+                        };
+                        let i = self.panels.len();
                         self.panels.push(p);
-                        self.panels.len() - 1
+                        i
                     }
                 },
             };
-            let z = f64::from(zoom);
             // The rect in the main view's points (window points: view points at the zoom), then on the screen.
             let local = NSRect::new(
-                NSPoint::new(f64::from(f.rect[0]) * z, f64::from(f.rect[1]) * z),
-                NSSize::new(f64::from(f.rect[2]) * z, f64::from(f.rect[3]) * z),
+                NSPoint::new(f64::from(x) * z, f64::from(y) * z),
+                NSSize::new(f64::from(width) * z, f64::from(height) * z),
             );
             let frame = window.convertRectToScreen(self.main.convertRect_toView(local, None));
-            let p = &mut self.panels[at];
+            let pixels = CGSize::new(
+                (frame.size.width * f64::from(backing)).round().max(1.0),
+                (frame.size.height * f64::from(backing)).round().max(1.0),
+            );
+            // Apply the renderer's maximum 2D texture edge to the actual window conversion.
+            if !frame.origin.x.is_finite() || !frame.origin.y.is_finite()
+                || !(frame.size.width > 0.0 && frame.size.height > 0.0)
+                || pixels.width > 16_384.0 || pixels.height > 16_384.0
+            {
+                eprintln!("harness-native: overlay {}: invalid screen frame or drawable size", f.id);
+                out.push(None);
+                continue;
+            }
+            let Some(p) = self.panels.get_mut(at) else {
+                eprintln!("harness-native: overlay {}: missing panel", f.id);
+                out.push(None);
+                continue;
+            };
+            p.id = f.id;
             // Help is visually present but never a native input surface. Reused menu panels restore input here.
             p.panel.setIgnoresMouseEvents(f.ignores_mouse);
             // The glass where the plate is drawn this frame and as faded as it is (a plain container, so up from the bottom).
@@ -223,7 +271,7 @@ impl Overlays {
             if p.corner != corner {
                 p.glass.setHidden(corner.is_none());
                 if let Some((at, r, a)) = corner {
-                    if p.corner.is_none_or(|c| c.0 != at) {
+                    if p.corner.map_or(true, |c| c.0 != at) {
                         p.glass.setFrame(at);
                     }
                     if let Some(l) = p.glass.layer() {
@@ -237,10 +285,6 @@ impl Overlays {
                 p.frame = frame;
                 p.panel.setFrame_display(frame, false);
             }
-            let pixels = CGSize::new(
-                (frame.size.width * f64::from(backing)).round().max(1.0),
-                (frame.size.height * f64::from(backing)).round().max(1.0),
-            );
             if p.pixels != pixels {
                 p.pixels = pixels;
                 p.layer.setContentsScale(f64::from(backing));
@@ -264,6 +308,8 @@ impl Overlays {
         for (f, &drawn) in floats.iter().zip(drawn) {
             let Some(p) = self.panels.iter_mut().find(|p| p.id == f.id) else { continue };
             if !drawn {
+                // A reused panel may still display the previous overlay and intercept its clicks.
+                p.id = 0;
                 continue;
             }
             if !p.shown {
@@ -275,9 +321,9 @@ impl Overlays {
         }
         for p in &mut self.panels {
             if p.id == 0 && p.shown {
-                p.shown = false;
                 window.removeChildWindow(&p.panel);
                 p.panel.orderOut(None);
+                p.shown = false;
             }
         }
         let mut spare = 0;
@@ -298,7 +344,7 @@ impl Overlays {
             || self.panels.iter().any(|p| p.shown && !p.panel.ignoresMouseEvents() && p.panel.windowNumber() == top)
     }
 
-    fn make(&self, mtm: MainThreadMarker, id: u64) -> Panel {
+    fn make(&self, mtm: MainThreadMarker, id: u64) -> Option<Panel> {
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
@@ -324,7 +370,7 @@ impl Overlays {
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
         panel.setAcceptsMouseMovedEvents(true);
-        let view = OverlayView::new(mtm, self.main.clone(), rect);
+        let view = OverlayView::new(mtm, self.main.clone(), rect)?;
         view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&*self.device));
@@ -348,7 +394,8 @@ impl Overlays {
             | NSTrackingAreaOptions::CursorUpdate
             | NSTrackingAreaOptions::ActiveInActiveApp
             | NSTrackingAreaOptions::InVisibleRect;
-        // SAFETY: the view owns the area and outlives it; no user info.
+        // SAFETY: the area is installed only on its owner, which implements all requested
+        // tracking selectors and retains the area while installed. No user info.
         let area = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, options, Some(&view), None)
         };
@@ -371,7 +418,7 @@ impl Overlays {
         content.addSubview(&glass);
         content.addSubview(&view);
         panel.setContentView(Some(&content));
-        Panel {
+        Some(Panel {
             id,
             panel,
             glass,
@@ -380,7 +427,7 @@ impl Overlays {
             shown: false,
             frame: NSRect::ZERO,
             pixels: CGSize::new(0.0, 0.0),
-        }
+        })
     }
 }
 
@@ -393,7 +440,7 @@ pub fn screen_room(window: &NSWindow, view: &NSView) -> Option<[f32; 4]> {
     let vis = if full { screen.frame() } else { screen.visibleFrame() };
     // The view is flipped: the rect comes back from its top-left corner.
     let r = view.convertRect_fromView(window.convertRectFromScreen(vis), None);
-    Some([r.origin.x as f32, r.origin.y as f32, r.size.width as f32, r.size.height as f32])
+    Some([r.origin.x, r.origin.y, r.size.width, r.size.height].map(crate::narrow))
 }
 
 /// A point of `event` (in whichever of the app's windows it came to) in `view`'s own points.
@@ -403,6 +450,6 @@ pub fn local(view: &NSView, event: &NSEvent) -> NSPoint {
         (Some(from), Some(to)) if !core::ptr::eq(&*from, &*to) => {
             view.convertPoint_fromView(to.convertPointFromScreen(from.convertPointToScreen(at)), None)
         }
-        _ => view.convertPoint_fromView(at, None),
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => view.convertPoint_fromView(at, None),
     }
 }

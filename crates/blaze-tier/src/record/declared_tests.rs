@@ -11,6 +11,7 @@ use blaze_own::Alloc;
 
 use super::form::{FormError, MAGIC, RecordBytes, encoded, read, seal};
 use super::{Declare, DeclaredKind, Declares, Emitted, declare};
+use crate::tests::must_ok;
 
 const RET: u32 = 0xD65F_03C0;
 
@@ -43,7 +44,7 @@ impl Declares for Names {
             t if t == vtable => d(DeclaredKind::Vtable, 0x33, b"concrete tree, trait args"),
             t if t == local => d(DeclaredKind::ThreadLocal, 0x44, b""),
             t if t == getter => d(DeclaredKind::TlsGetter, 0, b""),
-            _ => None,
+            Target { .. } => None,
         }
     }
 }
@@ -63,7 +64,7 @@ fn record(order: &[usize], alloc: Alloc<'static>) -> Emitted<'static> {
             e.targets.push(all[i]);
             if !seen[i] {
                 seen[i] = true;
-                e.words.push(Word { at: u32::try_from(8 * i).unwrap(), target: u32::try_from(k).unwrap(), addend: 0 });
+                e.words.push(Word { at: must_ok(u32::try_from(8 * i)), target: must_ok(u32::try_from(k)), addend: 0 });
             }
         }
         e.text.extend_from_slice(b"puts");
@@ -83,6 +84,30 @@ fn bytes_of(e: Emitted<'static>, alloc: Alloc<'static>) -> RecordBytes<'static> 
     encoded(&sealed, alloc)
 }
 
+#[test]
+fn text_append_fits_both_the_wire_count_and_host_slice() {
+    use super::declared::text_range;
+    let limit = must_ok(usize::try_from(isize::MAX)).min(must_ok(usize::try_from(u32::MAX)));
+    let too_large = Err(FormError::TooLarge { what: "names' text" });
+    assert_eq!(text_range(limit - 1, 1), Ok((must_ok(u32::try_from(limit - 1)), 1)));
+    assert_eq!(text_range(limit, 1), too_large);
+    assert_eq!(text_range(usize::MAX, 1), too_large);
+}
+
+#[test]
+fn duplicate_declarations_require_valid_and_equal_name_bytes() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut e = record(&[0, 0, 5], alloc);
+    let symbol = e.declared[0].symbol;
+    e.declared[1].at = u32::MAX;
+    assert_eq!(seal(e).err(), Some(FormError::DeclaredText { symbol }));
+
+    let mut e = record(&[0, 0, 5], alloc);
+    let at = must_ok(usize::try_from(e.declared[1].at));
+    e.text[at] ^= 1;
+    assert_eq!(seal(e).err(), Some(FormError::DeclaredTwice { symbol }));
+}
+
 /// Prints `bzcode03: the declared section round-trips; two insertion orders write equal bytes`.
 /// Fails if the section is not written, read or sealed alike, if the seal keeps the producer's
 /// order (rule 25), or if a row's kind, item or name comes back other than it went in.
@@ -91,9 +116,9 @@ fn declared_section_round_trips_and_is_canonical() {
     let alloc = blaze_own::testing::heap().alloc();
     let first = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
     let second = bytes_of(record(&[5, 4, 3, 2, 1, 0, 0, 2], alloc), alloc);
-    assert_eq!(&first[..], &second[..], "the order of insertion (and a repeated target) does not reach the bytes");
-    assert_eq!(first[..8], MAGIC, "the head is the form's");
-    let view = match read(&first) {
+    assert_eq!(first.as_slice(), second.as_slice(), "the order of insertion (and a repeated target) does not reach the bytes");
+    assert_eq!(first.as_slice()[..8], MAGIC, "the head is the form's");
+    let view = match read(first.as_slice()) {
         Ok(view) => view,
         Err(error) => panic!("a sealed record reads back: {error}"),
     };
@@ -108,7 +133,7 @@ fn declared_section_round_trips_and_is_canonical() {
     assert_eq!(view.declared_of(Symbol::of_name("puts")), None, "an outside name is no declared instance");
     assert_eq!(view.name(Symbol::of_name("puts")), Some("puts"), "the C names keep their place in the text");
     let again = bytes_of(view.to_emitted(alloc), alloc);
-    assert_eq!(&first[..], &again[..], "read, back in memory, sealed again: equal bytes");
+    assert_eq!(first.as_slice(), again.as_slice(), "read, back in memory, sealed again: equal bytes");
 }
 
 /// Prints `bzcode03: every truncation and 4096 seeded bit flips are refused by a typed error`.
@@ -118,8 +143,8 @@ fn declared_section_round_trips_and_is_canonical() {
 fn truncations_and_bit_flips_are_refused() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut bytes = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
-    for len in 0..bytes.len() {
-        assert!(read(&bytes[..len]).is_err(), "the prefix of {len} of {} bytes is refused", bytes.len());
+    for len in 0..bytes.as_slice().len() {
+        assert!(read(&bytes.as_slice()[..len]).is_err(), "the prefix of {len} of {} bytes is refused", bytes.as_slice().len());
     }
     let flipped = bytes.as_mut_slice();
     // xorshift64 from a fixed seed: the sample is the same on every machine and every run.
@@ -128,7 +153,7 @@ fn truncations_and_bit_flips_are_refused() {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let bit = usize::try_from(state % (u64::try_from(flipped.len()).unwrap() * 8)).unwrap();
+        let bit = must_ok(usize::try_from(state % (must_ok(u64::try_from(flipped.len())) * 8)));
         flipped[bit / 8] ^= 1 << (bit % 8);
         assert!(read(flipped).is_err(), "the record with bit {bit} flipped is refused");
         flipped[bit / 8] ^= 1 << (bit % 8);

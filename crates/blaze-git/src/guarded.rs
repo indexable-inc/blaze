@@ -16,12 +16,6 @@ pub(crate) struct Guarded<'a, T> {
     inner: Cleanup<'a, T>,
 }
 
-impl<'a, T> Guarded<'a, T> {
-    pub(crate) fn dismiss(#[blaze::consumes] self) -> (T, Alloc<'a>) {
-        LinearGuard::dismiss(self.inner)
-    }
-}
-
 impl<'a, T> Deref for Guarded<'a, T> {
     type Target = (T, Alloc<'a>);
 
@@ -57,7 +51,8 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    Guarded { inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))) }
+    let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    Guarded { inner: LinearGuard::new((value, alloc), cleanup) }
 }
 
 /// Owned UTF-8 in a Git result. The guard keeps the originating grant for teardown.
@@ -131,7 +126,7 @@ impl<'a, T> Scratch<'a, T> {
         with alloc = alloc { Self::new() }
     }
 
-    /// Reserve room for the given number of elements at a driver boundary.
+    /// Reserve up to 64 MiB initially. Larger hints grow as elements arrive.
     pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
         with alloc = alloc { Self::with_capacity(capacity) }
     }
@@ -158,7 +153,8 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        let max_hint = (64 << 20) / core::mem::size_of::<T>().max(1);
+        Self(guard(Vec::with_capacity(capacity.min(max_hint)), alloc))
     }
 }
 
@@ -225,17 +221,4 @@ pub(crate) fn format_scratch<'a>(
         format_into(&mut buffer.0, args);
     }
     buffer
-}
-
-/// Keep the first of each equal run in an already sorted vector.
-pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
-            values[kept] = value;
-            kept += 1;
-        }
-    }
-    values.truncate(kept);
 }

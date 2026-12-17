@@ -39,14 +39,15 @@ pub(crate) const FIXED_DIST_LENS: [u8; 32] = [5; 32];
 
 const fn fixed_lit_lens() -> [u8; 288] {
     let mut lens = [0u8; 288];
+    let mut slots: &mut [u8] = &mut lens;
     let mut i = 0;
-    while i < 288 {
-        lens[i] = match i {
-            0..=143 => 8,
+    while let [slot, rest @ ..] = slots {
+        *slot = match i {
             144..=255 => 9,
             256..=279 => 7,
             _ => 8,
         };
+        slots = rest;
         i += 1;
     }
     lens
@@ -58,28 +59,32 @@ pub(crate) const LEN_CODE: [u8; 256] = len_codes();
 
 const fn len_codes() -> [u8; 256] {
     let mut table = [0u8; 256];
-    let mut code = 0;
-    while code < 29 {
-        let base = LEN_BASE[code] as usize - MIN_MATCH;
-        let count = 1usize << LEN_EXTRA[code];
-        let mut e = 0;
-        while e < count && base + e < 256 {
-            table[base + e] = code as u8;
-            e += 1;
+    let mut slots: &mut [u8] = &mut table;
+    let [mut length, remaining @ ..] = LEN_BASE;
+    let mut bases: &[u16] = &remaining;
+    let mut code = 0u8;
+    while let [slot, rest @ ..] = slots {
+        if let [base, tail @ ..] = bases {
+            if length == *base {
+                bases = tail;
+                code += 1;
+            }
         }
-        code += 1;
+        *slot = code;
+        length += 1;
+        slots = rest;
     }
     table
 }
 
 /// The distance code of `distance` (1..=32768).
-pub(crate) const fn dist_code(distance: usize) -> usize {
-    let v = distance - 1;
+pub(crate) fn dist_code(distance: usize) -> usize {
+    let v = distance.saturating_sub(1);
     if v < 4 {
         return v;
     }
-    let log = (usize::BITS - 1 - v.leading_zeros()) as usize;
-    2 * log + ((v >> (log - 1)) & 1)
+    let [log, ..] = (usize::BITS - 1 - v.leading_zeros()).to_le_bytes();
+    2 * usize::from(log) + ((v >> (log - 1)) & 1)
 }
 
 /// `code`'s low `len` bits reversed: DEFLATE sends a Huffman code from its first bit, and a

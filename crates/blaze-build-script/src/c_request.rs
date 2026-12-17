@@ -22,6 +22,7 @@
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::ContentId;
 use blaze_own::cap::{String, Vec};
+use blaze_own::blaze_int::{Narrowed, idx, len32};
 use blaze_own::{Alloc, DropWith};
 use blaze_spawn::{Input, MACHINE_V1, Personality, RequestError, SpawnRequest, Tool};
 
@@ -75,7 +76,7 @@ pub struct ArgAt {
 impl ArgAt {
     /// The argument's text in the request text it came from; `None` if `argv_nul` is another text.
     pub fn text<'t>(&self, argv_nul: &'t str) -> Option<&'t str> {
-        argv_nul.get(self.start as usize..self.end as usize)
+        argv_nul.get(idx(self.start)..idx(self.end))
     }
 }
 
@@ -94,6 +95,10 @@ pub enum RequestRule {
 /// Why a C request is not made a spawn request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CRequestError {
+    /// Argument offsets must fit the record's u32 byte ranges.
+    TooLong(Narrowed),
+    /// Response-file contents are not part of the recorded argument list.
+    ResponseFile { arg: ArgAt },
     /// The request text holds no program.
     Empty,
     /// The program is not a C toolchain program (`probe::is_c_tool`).
@@ -123,6 +128,8 @@ impl core::fmt::Display for Shown<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let text = |at: &ArgAt| at.text(self.argv_nul).unwrap_or("<argument of another request>");
         match self.error {
+            CRequestError::TooLong(source) => write!(f, "the deferred C request exceeds the u32 byte limit: {source}"),
+            CRequestError::ResponseFile { arg } => write!(f, "argument {} `{}` requires response-file expansion", arg.index, text(arg)),
             CRequestError::Empty => f.write_str("a deferred C request holds no program (W4)"),
             CRequestError::NotCTool { program } => {
                 write!(f, "`{}` is not a C toolchain program; only those are made C requests (W4)", text(program))
@@ -165,21 +172,30 @@ fn own_input(input: &Input) -> Input using alloc: Alloc<'_> {
 
 /// Flags that take a path joined to them (`-I/x`); the path is checked like a whole argument.
 const JOINED: &[&str] = &[
-    "-isystem", "-iquote", "-idirafter", "-iprefix", "-iwithprefix", "-include", "-imacros", "-isysroot", "-MF",
+    "-isystem", "-iquote", "-idirafter", "-iprefix", "-iwithprefixbefore", "-iwithprefix", "-include-pch", "-include", "-imacros", "-isysroot", "-MF",
+    "-iframework", "-ivfsoverlay", "-resource-dir",
     "-MT", "-MQ", "-I", "-L", "-F", "-B", "-o",
 ];
 
 /// Whether `path` (absolute) is `root` or under it, and climbs nowhere with `..`.
 fn under(path: &str, root: &str) -> bool {
     let inside = path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'));
-    inside && !path.split('/').any(|part| part == "..")
+    inside && path.starts_with('/') && crate::instr::valid_guest_path(path)
 }
 
 /// Whether every absolute path in `arg` is inside the guest's view: the whole argument, the
 /// path joined to a [`JOINED`] flag, and each `=`-separated part (`--sysroot=/x`,
 /// `-ffile-prefix-map=/a=/b`).
 fn in_view(arg: &str, mount: &str, sysroot: &str) -> bool {
-    let ok = |path: &str| !path.starts_with('/') || under(path, mount) || under(path, OUT) || under(path, sysroot);
+    let ok = |path: &str| {
+        if path.starts_with('/') {
+            under(path, mount) || under(path, OUT) || under(path, sysroot)
+        } else {
+            !path.starts_with('\\')
+                && !path.split(['/', '\\']).any(|part| part == "..")
+                && !matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        }
+    };
     if !ok(arg) {
         return false;
     }
@@ -211,13 +227,27 @@ fn rule(error: &RequestError) -> RequestRule {
 /// Makes one `Outputs::c_requests` entry (argv joined by NUL) a spawn request for the
 /// deterministic sandbox. Pure: the same text and context give the same request, so one key.
 pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequestError> using alloc: Alloc<'_> {
+    let offset = |n| len32(n).map_err(CRequestError::TooLong);
+    offset(argv_nul.len())?;
     let mut start = 0usize;
-    let mut argument_count = 0;
+    let mut argument_count = 0usize;
     let mut program: Option<(ArgAt, &str)> = None;
     let sysroot = at.sysroot.path();
+    if !(under(at.cwd, at.seen.mount()) || under(at.cwd, OUT) || under(at.cwd, sysroot))
+        || at.out_present.iter().any(|(path, _)| {
+            !path.strip_prefix(OUT).and_then(|rest| rest.strip_prefix('/')).is_some_and(crate::outputs::valid_output_name)
+        })
+    {
+        return Err(CRequestError::Request(RequestRule::Path));
+    }
     for (index, text) in argv_nul.split('\0').enumerate() {
-        let place = ArgAt { index: index as u32, start: start as u32, end: (start + text.len()) as u32 };
-        start += text.len() + 1;
+        let end = start + text.len();
+        let place = ArgAt {
+            index: offset(index)?,
+            start: offset(start)?,
+            end: offset(end)?,
+        };
+        start = end + 1;
         if index == 0 {
             if text.is_empty() {
                 return Err(CRequestError::Empty);
@@ -226,8 +256,25 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
             continue;
         }
         argument_count += 1;
-        if !in_view(text, at.seen.mount(), sysroot) {
-            return Err(CRequestError::HostPath { arg: place });
+        // Clang splits forwarded lists before invoking the downstream tool. An
+        // argument elsewhere (especially a macro definition) keeps literal commas.
+        let forwarded = ["-Wp,", "-Wa,", "-Wl,"].iter().find_map(|prefix| text.strip_prefix(*prefix));
+        let check = |word: &str| {
+            if word.starts_with('@') {
+                Err(CRequestError::ResponseFile { arg: place })
+            } else if !in_view(word, at.seen.mount(), sysroot) {
+                Err(CRequestError::HostPath { arg: place })
+            } else {
+                Ok(())
+            }
+        };
+        match forwarded {
+            Some(words) => {
+                for word in words.split(',') {
+                    check(word)?;
+                }
+            }
+            None => check(text)?,
         }
     }
     let Some((place, text)) = program else { return Err(CRequestError::Empty) };
@@ -240,11 +287,13 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
     } else {
         at.tools.iter().find(|tool| tool.name.as_str() == name).ok_or(CRequestError::ToolNotPinned { program: place })?
     };
-    let mut tools = Vec::with_capacity(at.tools.len());
+    // Bound speculative allocation while retaining all validated entries.
+    const INITIAL_ENTRIES: usize = 1024;
+    let mut tools = Vec::with_capacity(at.tools.len().min(INITIAL_ENTRIES));
     for tool in at.tools {
         tools.push(own_tool(tool));
     }
-    let mut args = Vec::with_capacity(argument_count);
+    let mut args = Vec::with_capacity(argument_count.min(INITIAL_ENTRIES));
     for arg in argv_nul.split('\0').skip(1) {
         args.push(String::from_str(arg));
     }
@@ -253,7 +302,7 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
     reads.push(own_input(&at.sysroot));
     let mut writes = Vec::with_capacity(1);
     writes.push(String::from_str(OUT));
-    let mut present = Vec::with_capacity(at.out_present.len());
+    let mut present = Vec::with_capacity(at.out_present.len().min(INITIAL_ENTRIES));
     for &(path, digest) in at.out_present {
         present.push((String::from_str(path), digest));
     }

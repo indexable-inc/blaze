@@ -25,7 +25,12 @@ fn rows<T, const N: usize>(array: [T; N]) -> Vec<T> {
 
 macro_rules! le {
     ($($word:expr),+) => {{
-        const BYTES: &[u8] = [$(u32::to_le_bytes($word)),+].as_flattened();
+        const BYTES: &[u8] = &[$(
+            u32::to_le_bytes($word)[0],
+            u32::to_le_bytes($word)[1],
+            u32::to_le_bytes($word)[2],
+            u32::to_le_bytes($word)[3],
+        )+];
         BYTES
     }};
 }
@@ -109,6 +114,35 @@ fn imm12(insn: u32) -> u64 {
 /// A64 "BL": `offset = SignExtend(imm26:'00', 64); BranchTo(PC + offset)`.
 fn bl_dest(insn: u32, place: u64) -> u64 {
     place.wrapping_add((sext(insn & 0x03ff_ffff, 26) << 2) as u64)
+}
+
+#[test]
+fn relocation_must_be_in_its_run_and_fit_its_own_section() {
+    for (run, offset) in [(0..0, 0), (0..1, 1), (0..1, 0)] {
+        let p = plan(
+            object(
+                [
+                    section(b"__DATA", b"__first", SectionKind::Data, 3, &[0; 8], run.clone()),
+                    section(b"__DATA", b"__next", SectionKind::Data, 3, &[0; 8], 1..1),
+                ],
+                [sym(b"value", Def::Absolute(42), Bind::Local)],
+                [reloc(0, offset, RelocKind::Abs64, 0)],
+            ),
+            [], [], [],
+        );
+        let result = lay(&p, &inputs(), Layout::MACOS_ARM64, a());
+        match result {
+            Ok(image) => {
+                image.drop_with(a());
+                assert_eq!((run, offset), (0..1, 0));
+            }
+            Err(error) if run.is_empty() => assert_eq!(error, LayoutError::Overflow),
+            Err(error) => {
+                assert_eq!(offset, 1);
+                assert_eq!(error, LayoutError::Section { from: ORIGIN, segment: b"__DATA", name: b"__first" });
+            }
+        }
+    }
 }
 
 /// ADRP x0 + ADD x0, x0 to a local symbol in data: the Arm ARM's ADRP rule ("the address of
@@ -654,12 +688,12 @@ fn elf_start_stop_merges_multi_object_custom_sections_and_handles_empty() {
 /// array, and an empty 0-element custom section resolves cleanly with `start == end`.
 #[test]
 fn macho_section_start_end_merges_multi_object_custom_sections_and_handles_empty() {
-    let e1: &'static [u8] = Box::leak(0x1122_3344_5566_7788u64.to_le_bytes().to_vec().into_boxed_slice());
-    let e2: &'static [u8] = Box::leak(0x99aa_bbcc_ddee_ff00u64.to_le_bytes().to_vec().into_boxed_slice());
+    const E1: &[u8] = &0x1122_3344_5566_7788u64.to_le_bytes();
+    const E2: &[u8] = &0x99aa_bbcc_ddee_ff00u64.to_le_bytes();
     let obj0 = object(
         [
             section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 48], 0..6),
-            section(b"__DATA", b"__linkme", SectionKind::Data, 3, e1, 6..6),
+            section(b"__DATA", b"__linkme", SectionKind::Data, 3, E1, 6..6),
         ],
         [
             sym(b"\x01section$start$__DATA$__linkme", Def::Undefined, Bind::Global),
@@ -681,7 +715,7 @@ fn macho_section_start_end_merges_multi_object_custom_sections_and_handles_empty
     let obj1 = object(
         [
             section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 24], 0..0),
-            section(b"__DATA", b"__linkme", SectionKind::Data, 3, e2, 0..0),
+            section(b"__DATA", b"__linkme", SectionKind::Data, 3, E2, 0..0),
         ],
         [],
         [],

@@ -4,7 +4,7 @@
 //! (`global().x * ... + ...`, `global().y * ... + ...`, `local().x * ... + ...`,
 //! `thread_id * ...`) and raw `workgroup_barrier()` calls outside `SharedWrite::barrier()`.
 //!
-//! Suggests typed `gpu::Chunks`, `gpu::Tiles`, `gpu::layout::Layout`, and phased
+//! Suggests typed `gpu::Chunks`, `gpu::Tiles`, `gpu::layout::CuteLayout`, and phased
 //! `SharedWrite -> .barrier() -> SharedRead`.
 //!
 //! Exempt in test code (`TestBits::ANY`) and locally suppressible with
@@ -22,20 +22,19 @@ pub(crate) const RULE: Module = Module {
     template: Template::RawThreadMath,
     name: "raw-thread-math",
     lint: "raw_thread_math",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "raw-thread-index",
             message: "raw thread-index stride arithmetic in a GPU kernel is error-prone and hides \
-                      memory layout: use typed `gpu::Chunks`, `gpu::Tiles`, or \
-                      `gpu::layout::Layout` instead (`#[allow(blaze::raw_thread_math)]` to silence)",
+                      memory layout: use typed `gpu::Chunks<N>`, `gpu::Tiles<W, H>`, or \
+                      `gpu::layout::CuteLayout`",
         },
         Kind {
             name: "raw-workgroup-barrier",
             message: "raw `workgroup_barrier()` outside phased shared memory risks data races and \
-                      barrier deadlocks: use phased `SharedWrite -> .barrier() -> SharedRead` \
-                      (`#[allow(blaze::raw_thread_math)]` to silence)",
+                      barrier deadlocks: call `gpu::SharedWrite::barrier` to enter the `gpu::SharedRead` phase",
         },
     ],
 };
@@ -67,10 +66,7 @@ impl Stream {
             self.frames.pop();
         }
         let Some(tok) = view.tok(i) else { return };
-        if let Some(frame) = self.frames.last_mut()
-            && i > frame.open
-            && i >= frame.skip_to
-        {
+        if let Some(frame) = self.frames.last_mut().filter(|f| i > f.open && i >= f.skip_to) {
             if let Some(end) = nested_item_end(view, i) {
                 frame.skip_to = end + 1;
             } else if !tok.in_attr() && !tok.is_decl_name() {
@@ -83,7 +79,7 @@ impl Stream {
                     Some("workgroup_barrier") if !tok.after_dot()
                         && i + 2 < frame.close && view.punct(i + 1, b'(')
                         && view.punct(i + 2, b')') => Some((path_start(view, i), i + 2, RAW_WORKGROUP_BARRIER)),
-                    _ => None,
+                    Some(_) | None => None,
                 };
                 if let Some((start, end, kind)) = found {
                     frame.skip_to = end + 1;
@@ -93,11 +89,11 @@ impl Stream {
                 }
             }
         }
-        if !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
-            && view.is_ident(i, "fn")
-            && let Some((params_open, params_close, open, close)) = find_fn_parts(view, i)
-            && (fn_has_gpu_attr(view, i, &["kernel"]) || params_take_thread(view, params_open + 1, params_close))
-        {
+        if tok.in_attr() || tok.after_dot() || tok.after_colons() || !view.is_ident(i, "fn") {
+            return;
+        }
+        let Some((params_open, params_close, open, close)) = find_fn_parts(view, i) else { return };
+        if fn_has_gpu_attr(view, i, &["kernel"]) || params_take_thread(view, params_open + 1, params_close) {
             with alloc = sink.alloc {
                 self.frames.push(Frame { open, close, skip_to: 0 });
             }
@@ -151,27 +147,20 @@ fn match_coord_stride(view: &View<'_, '_>, k: usize, limit: usize) -> Option<usi
     }
     // Look ahead within the same statement for `+` (outside `+=`).
     let mut j = star + 1;
-    let mut group = 0u32;
-    // Bounded: scans up to `limit` or statement terminator `;` / `}`.
-    while j < limit {
+    // A multiplication chain may contain many coordinate accesses and no sum.
+    // Count balanced groups as a single step, and never borrow a sum from a pipe target.
+    for _ in 0..1024 {
+        if j >= limit || view.pair(j, b'|', b'>') || view.punct(j, b';') || view.punct(j, b',') {
+            return None;
+        }
         if view.punct(j, b'(') || view.punct(j, b'[') || view.punct(j, b'{') {
-            group = group.saturating_add(1);
+            j = view.closing(j)?;
         } else if view.punct(j, b')') || view.punct(j, b']') || view.punct(j, b'}') {
-            if group == 0 {
-                // Allow `(global().y * stride) + x` when the outer paren closes right before `+`.
-                if view.punct(j, b')') && j + 1 < limit && view.punct(j + 1, b'+') && !view.pair(j + 1, b'+', b'=') {
-                    return Some(j + 1);
-                }
-                return None;
-            }
-            group = group.saturating_sub(1);
-        } else if group == 0 {
-            if view.punct(j, b';') || view.punct(j, b',') {
-                return None;
-            }
-            if view.punct(j, b'+') && !view.pair(j, b'+', b'=') {
-                return Some(j);
-            }
+            // Allow `(global().y * stride) + x`.
+            return (view.punct(j, b')') && j + 1 < limit && view.punct(j + 1, b'+')
+                && !view.pair(j + 1, b'+', b'=')).then_some(j + 1);
+        } else if view.punct(j, b'+') && !view.pair(j, b'+', b'=') {
+            return Some(j);
         }
         j += 1;
     }
@@ -204,6 +193,11 @@ mod tests {
 
     #[test]
     fn flags_raw_thread_math_and_raw_barriers_in_kernels() {
+        let scope = FILE.in_blaze_edition();
+        let src = "fn f(t: Thread) { t.global().y * (w + padding) + offset |> convert }";
+        assert_eq!(found(R, src, scope), [("raw-thread-index", "global().y * (w + padding) +")]);
+        let control = "fn f(t: Thread) { t.global().y * (w + padding) |> convert }";
+        assert!(found(R, control, scope).is_empty());
         assert!(
             found(
                 R,
@@ -248,7 +242,7 @@ mod tests {
         assert!(out.list.len() == 2);
         let msg0 = message(&only, src, &out, &out.list[0]);
         assert!(msg0.as_str().contains("gpu::Tiles"), "msg0: {}", msg0.as_str());
-        assert!(msg0.as_str().contains("gpu::layout::Layout"), "msg0: {}", msg0.as_str());
+        assert!(msg0.as_str().contains("gpu::layout::CuteLayout"), "msg0: {}", msg0.as_str());
         let msg1 = message(&only, src, &out, &out.list[1]);
         assert!(msg1.as_str().contains("SharedWrite"), "msg1: {}", msg1.as_str());
         assert!(msg1.as_str().contains("SharedRead"), "msg1: {}", msg1.as_str());
@@ -260,7 +254,7 @@ mod tests {
             R,
             &[
                 // Typed chunks/tiles and phased SharedWrite::barrier().
-                "#[gpu::kernel]\nfn saxpy(t: Thread, xs: gpu::Chunks<f32>, shared: SharedWrite<f32>) { let read = shared.barrier(); let _ = (t, xs, read); }",
+                "#[gpu::kernel]\nfn saxpy(t: Thread, xs: gpu::Chunks<4>, shared: gpu::SharedWrite<'_, f32, 64>) { let read = shared.barrier(); let _ = (t, xs, read); }",
                 // Non-kernel CPU function without `Thread` parameter.
                 "fn cpu_stride(thread_id: usize, stride: usize) -> usize { workgroup_barrier(); thread_id * stride }",
                 // Nested non-kernel helper inside a kernel does not inherit `#[gpu::kernel]`.

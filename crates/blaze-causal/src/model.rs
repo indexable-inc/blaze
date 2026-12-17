@@ -152,13 +152,14 @@ impl fmt::Display for StageKind {
 /// The task's `task_idx` is its dense `0..inputs.len()` index in the input slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskInput<'a> {
+    /// Logical task identifier. Repeated executions may share it, so edges use the slice index.
     pub task_id: u64,
     pub label: &'a str,
     pub crate_name: &'a str,
     pub stage: StageKind,
     pub wave: u32,
     pub cause_kind: CauseKind,
-    /// Causal parent task index in `0..inputs.len()`, or `< 0` (canonically `-1`) for a root.
+    /// Causal parent task index in `0..inputs.len()`, or exactly `-1` for a root.
     pub parent_idx: i32,
     /// Human-readable label of the cell/definer that triggered this task (empty if root/none).
     pub definer_label: &'a str,
@@ -186,7 +187,9 @@ pub struct TaskInput<'a> {
 ///
 /// Mirrors the exact 25-column DuckDB-queryable Parquet schema (`causal.v1`).
 pub struct CausalRow<A: Allocator> {
+    /// Unique execution index, equal to the row's position in the forest.
     pub task_idx: u32,
+    /// Logical task identifier, which may repeat across executions.
     pub task_id: u64,
     pub label: String<A>,
     pub crate_name: String<A>,
@@ -323,7 +326,7 @@ pub struct StageCutoffStats {
     pub total_dur_ns: u64,
 }
 
-/// Attribution summary for one causal root task (a node with `parent_idx < 0`).
+/// Attribution summary for one causal root task (a node with `parent_idx == -1`).
 pub struct RootAttribution<A: Allocator> {
     pub root_idx: u32,
     pub task_id: u64,

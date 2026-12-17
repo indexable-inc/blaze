@@ -8,12 +8,12 @@ use core::ffi::{c_int, c_uint};
 
 /// `kern_return_t` (mach/kern_return.h): a Mach call's result, `KERN_SUCCESS` (0) or an error.
 /// replaces libc::kern_return_t
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type kern_return_t = c_int;
 
 /// `natural_t` (mach/arm/vm_types.h): Mach's 32-bit word, what thread states are counted in.
 /// replaces libc::natural_t
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type natural_t = c_uint;
 
 /// `qos_class_t` (sys/qos.h): a thread's quality-of-service class, as the `unsigned int` the
@@ -21,7 +21,7 @@ pub type natural_t = c_uint;
 /// would make undefined; the classes are the constants below (`QOS_CLASS_UTILITY` for
 /// `libc::qos_class_t::QOS_CLASS_UTILITY`).
 /// replaces libc::qos_class_t
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type qos_class_t = c_uint;
 
 /// `QOS_CLASS_USER_INTERACTIVE` (sys/qos.h).

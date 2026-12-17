@@ -2,14 +2,16 @@
 //! parsed is the same bytes; text written by hand is any function the grammar spells, which
 //! the verifier then judges (`parse` checks the text, not what it means).
 
-use alloc::{borrow::ToOwned, string::String, string::ToString, vec::Vec};
+use alloc::{borrow::ToOwned, string::String, string::ToString};
 use core::{alloc::Allocator, fmt};
 use alloc::alloc::Global;
 
 use blaze_format::SpanRef;
 use blaze_ids::ContentId;
+use blaze_own::{Alloc, Erased, cap::Vec};
 
 use crate::{
+    GuardedVec, guard_vec,
     flags::{self, AtomicRmw, FloatCond, IntCond},
     func::{
         AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, BlockKind, CompoundRec, Conv, DataPositionRec,
@@ -63,25 +65,21 @@ fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+')
 }
 
-fn lex(line: &str, number: usize) -> Result<Vec<Tok<'_>>> {
+fn lex<'a, 's>(line: &'a str, number: usize, scratch: Alloc<'s>) -> Result<GuardedVec<'s, Tok<'a>>> {
     // alloc: one line's tokens, parse being a test and tool path
-    let mut toks = Vec::new();
+    let mut toks = guard_vec(Vec::new(), scratch);
     let mut chars = line.char_indices().peekable();
-    while let Some(&(at, c)) = chars.peek() {
+    while let Some((at, c)) = chars.next() {
         if c.is_whitespace() {
-            chars.next();
+            continue;
         } else if is_word(c) {
-            let mut end = at;
-            while let Some(&(i, c)) = chars.peek() {
-                if !is_word(c) {
-                    break;
-                }
+            let mut end = at + c.len_utf8();
+            while let Some((i, c)) = chars.next_if(|&(_, next)| is_word(next)) {
                 end = i + c.len_utf8();
-                chars.next();
             }
-            toks.push(Tok::Word(&line[at..end]));
+            let word = line.get(at..end).ok_or_else(|| error(number, "a word", line))?;
+            toks.push(Tok::Word(word));
         } else if c == '"' {
-            chars.next();
             // alloc: as above
             let mut text = String::new();
             let mut closed = false;
@@ -100,9 +98,12 @@ fn lex(line: &str, number: usize) -> Result<Vec<Tok<'_>>> {
                             let (Some(hi), Some(lo)) = (hi, lo) else {
                                 return Err(error(number, "two hex digits after \\x", line));
                             };
-                            text.push(char::from((hi * 16 + lo) as u8));
+                            let Ok(byte) = u8::try_from(hi * 16 + lo) else {
+                                return Err(error(number, "a hex byte", line));
+                            };
+                            text.push(char::from(byte));
                         }
-                        _ => return Err(error(number, "an escape (\\\\, \\\" or \\xNN)", line)),
+                        Some(_) | None => return Err(error(number, "an escape (\\\\, \\\" or \\xNN)", line)),
                     },
                     c => text.push(c),
                 }
@@ -112,10 +113,9 @@ fn lex(line: &str, number: usize) -> Result<Vec<Tok<'_>>> {
             }
             toks.push(Tok::Str(text));
         } else if "()[]{},:=<>!@".contains(c) {
-            chars.next();
             toks.push(Tok::Punct(c));
         } else {
-            return Err(error(number, "a word, a string or punctuation", &line[at..]));
+            return Err(error(number, "a word, a string or punctuation", line.get(at..).unwrap_or(line)));
         }
     }
     Ok(toks)
@@ -186,26 +186,24 @@ impl<'t, 'a> Line<'t, 'a> {
     fn number<T: core::str::FromStr>(&mut self, what: &'static str) -> Result<T> {
         let at = self.at;
         let word = self.word(what)?;
-        word.parse().map_err(|_| {
+        let Ok(value) = word.parse() else {
             self.at = at;
-            self.err(what)
-        })
+            return Err(self.err(what));
+        };
+        Ok(value)
     }
 
     /// `prefix` then a decimal: `v3`, `block2`, `ref0`.
     fn id(&mut self, prefix: &str, what: &'static str) -> Result<u32> {
         let at = self.at;
         let word = self.word(what)?;
-        match word.strip_prefix(prefix).filter(|it| !it.is_empty() && it.bytes().all(|b| b.is_ascii_digit())) {
-            Some(digits) => digits.parse().map_err(|_| {
-                self.at = at;
-                self.err(what)
-            }),
-            None => {
-                self.at = at;
-                Err(self.err(what))
+        if let Some(digits) = word.strip_prefix(prefix).filter(|it| !it.is_empty() && it.bytes().all(|b| b.is_ascii_digit())) {
+            if let Ok(id) = digits.parse() {
+                return Ok(id);
             }
         }
+        self.at = at;
+        Err(self.err(what))
     }
 
     /// `none` as [`NONE`], or a decimal.
@@ -223,7 +221,40 @@ impl<'t, 'a> Line<'t, 'a> {
             self.at += 1;
             return Ok(0);
         }
-        Ok(self.id(prefix, what)? + 1)
+        self.one_based_id(prefix, what)
+    }
+
+    fn one_based_id(&mut self, prefix: &str, what: &'static str) -> Result<u32> {
+        let at = self.at;
+        self.id(prefix, what)?.checked_add(1).ok_or_else(|| {
+            self.at = at;
+            self.err("a row index below u32::MAX")
+        })
+    }
+
+    fn column_len(&self, len: usize) -> Result<u32> {
+        let Ok(len) = u32::try_from(len) else {
+            return Err(self.err("a column length that fits in u32"));
+        };
+        Ok(len)
+    }
+
+    /// Fill a list's reserved count word from the actual payload.
+    fn finish_list(&self, words: &mut [u32], count: usize) -> Result<()> {
+        let (slot, items) = words.get_mut(count..)
+            .and_then(|tail| tail.split_first_mut())
+            .ok_or_else(|| self.err("an operand count"))?;
+        *slot = self.column_len(items.len())?;
+        Ok(())
+    }
+
+    /// Check the end before appending, keeping u32::MAX available as the end sentinel.
+    fn column_start(&self, len: usize, additional: usize) -> Result<u32> {
+        let first = self.column_len(len)?;
+        if self.column_len(additional)? > u32::MAX - first {
+            return Err(self.err("a column length that fits in u32"));
+        }
+        Ok(first)
     }
 
     fn opt_addr_space(&mut self) -> Result<crate::ty::AddrSpace> {
@@ -297,21 +328,24 @@ impl<'t, 'a> Line<'t, 'a> {
     }
 
     /// `0x` and hex words, the most significant first: the words little-endian.
-    fn hex_words(&mut self, words: u32) -> Result<Vec<u32>> {
+    fn hex_words<'s>(&mut self, words: u32, scratch: Alloc<'s>) -> Result<GuardedVec<'s, u32>> {
         let at = self.at;
         let word = self.word("a constant in hex")?;
-        let digits = word.strip_prefix("0x").filter(|it| it.len() == 8 * words as usize && it.is_ascii());
+        let words = crate::index(words);
+        let digits = word.strip_prefix("0x").filter(|it| words.checked_mul(8) == Some(it.len()));
         let Some(digits) = digits else {
             self.at = at;
             return Err(self.err("a constant of its type's words in hex"));
         };
-        // alloc: a constant's words, parse being a test and tool path
-        let mut out = Vec::with_capacity(words as usize);
-        for i in (0..words as usize).rev() {
-            let word = blaze_hex::decode_array::<4>(&digits.as_bytes()[8 * i..8 * i + 8]).map_err(|_| {
+        let chunks = digits.as_bytes().rchunks_exact(8);
+        let buffer = with alloc = scratch { Vec::try_with_capacity(chunks.len()) };
+        let Ok(buffer) = buffer else { return Err(self.err("space for constant words")) };
+        let mut out = guard_vec(buffer, scratch);
+        for chunk in chunks {
+            let Ok(word) = blaze_hex::decode_array::<4>(chunk) else {
                 self.at = at;
-                self.err("a constant in hex")
-            })?;
+                return Err(self.err("a constant in hex"));
+            };
             out.push(u32::from_be_bytes(word));
         }
         Ok(out)
@@ -339,7 +373,8 @@ impl<'t, 'a> Line<'t, 'a> {
     }
 
     /// Bit names until the end of the line.
-    fn bits(&mut self, named: &[(u8, &str)]) -> Result<u8> {
+    fn bits<const N: usize>(&mut self, named: &[(u8, &str); N]) -> Result<u8> {
+        const { assert!(N <= 8); }
         let mut bits = 0;
         while self.peek().is_some() {
             let name = self.word("a flag name")?;
@@ -360,6 +395,8 @@ pub fn parse(text: &str) -> Result<Func<Global>> {
 
 /// Reads a function from its text form, its columns in `alloc`.
 pub fn parse_in<A: Allocator + Clone>(text: &str, alloc: A) -> Result<Func<A>> {
+    let arena = Erased::new(alloc.clone());
+    let scratch = arena.handle();
     let mut func = Func::new_in(Head::default(), alloc);
     let mut header = false;
     let mut in_block = false;
@@ -368,8 +405,8 @@ pub fn parse_in<A: Allocator + Clone>(text: &str, alloc: A) -> Result<Func<A>> {
         if raw.trim().is_empty() {
             continue;
         }
-        let toks = lex(raw, number)?;
-        let mut line = Line { toks: &toks, at: 0, line: number };
+        let toks = lex(raw, number, scratch)?;
+        let mut line = Line { toks: toks.as_slice(), at: 0, line: number };
         if !header {
             parse_header(&mut line, &mut func)?;
             header = true;
@@ -379,29 +416,29 @@ pub fn parse_in<A: Allocator + Clone>(text: &str, alloc: A) -> Result<Func<A>> {
             if !in_block {
                 return Err(line.err("a block before its instructions"));
             }
-            instruction(&mut line, &mut func)?;
+            instruction(&mut line, &mut func, scratch)?;
             continue;
         }
         let first = line.word("a table row or a block")?;
-        if first.starts_with("block") && !first["block".len()..].is_empty() && first["block".len()..].bytes().all(|b| b.is_ascii_digit()) {
+        if first.strip_prefix("block").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
             line.at = 0;
             let id = line.id("block", "a block")?;
-            if id as usize != func.block_starts.len() {
+            if id != line.column_start(func.block_starts.len(), 1)? {
                 return Err(line.err("blocks in order"));
             }
             let kind = line.word("a block kind")?;
             let kind = BlockKind::ALL.into_iter().find(|it| it.name() == kind).ok_or_else(|| line.err("a block kind"))?;
             line.punct(':', "`:`")?;
             line.end()?;
-            func.block_starts.push(func.ops.len() as u32);
-            func.block_kinds.push(kind as u8);
+            func.block_starts.push(line.column_start(func.ops.len(), 1)?);
+            func.block_kinds.push(kind.to_byte());
             in_block = true;
             continue;
         }
         if in_block {
             return Err(line.err("an indented instruction: tables come before blocks"));
         }
-        table(first, &mut line, &mut func)?;
+        table(first, &mut line, &mut func, scratch)?;
     }
     if !header {
         return Err(error(1, "a `func` header", ""));
@@ -434,6 +471,7 @@ fn parse_header<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Re
     func.head.attrs = attrs.0;
     line.keyword("features")?;
     let features = line.string()?;
+    line.column_len(features.len())?;
     func.features.extend_from_slice(features.as_bytes());
     line.end()
 }
@@ -441,7 +479,7 @@ fn parse_header<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Re
 /// The row number of a table's line, which must be the table's next.
 fn next_row(line: &mut Line<'_, '_>, prefix: &str, len: usize) -> Result<()> {
     let row = line.id(prefix, "the table's row")?;
-    if row as usize != len {
+    if row != line.column_start(len, 1)? {
         line.at -= 1;
         return Err(line.err("the table's next row"));
     }
@@ -450,15 +488,15 @@ fn next_row(line: &mut Line<'_, '_>, prefix: &str, len: usize) -> Result<()> {
 
 fn param(line: &mut Line<'_, '_>) -> Result<ParamRec> {
     let ty = line.ty()?;
-    let mut rec = ParamRec { facts: 0, ty: ty.0, ext: Ext::None as u8, kind: ParamKind::Value as u8 };
+    let mut rec = ParamRec { facts: 0, ty: ty.0, ext: Ext::None.to_byte(), kind: ParamKind::Value.to_byte() };
     loop {
         match line.peek() {
-            Some(Tok::Word("zext")) => rec.ext = Ext::Zext as u8,
-            Some(Tok::Word("sext")) => rec.ext = Ext::Sext as u8,
-            Some(Tok::Word("sret")) => rec.kind = ParamKind::Sret as u8,
-            Some(Tok::Word("byval")) => rec.kind = ParamKind::Byval as u8,
+            Some(Tok::Word("zext")) => rec.ext = Ext::Zext.to_byte(),
+            Some(Tok::Word("sext")) => rec.ext = Ext::Sext.to_byte(),
+            Some(Tok::Word("sret")) => rec.kind = ParamKind::Sret.to_byte(),
+            Some(Tok::Word("byval")) => rec.kind = ParamKind::Byval.to_byte(),
             Some(Tok::Word(word)) if word.starts_with('f') => {
-                rec.facts = line.id("f", "a parameter's facts")? + 1;
+                rec.facts = line.one_based_id("f", "a parameter's facts")?;
                 continue;
             }
             Some(Tok::Word(_) | Tok::Str(_) | Tok::Punct(_)) | None => return Ok(rec),
@@ -473,17 +511,21 @@ fn span_ref(line: &mut Line<'_, '_>) -> Result<SpanRef> {
     Ok(SpanRef { anchor, index })
 }
 
-fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
+fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A>, scratch: Alloc<'_>) -> Result<()> {
     match keyword {
         "type" => {
             next_row(line, "t", func.compounds.len())?;
-            let first = func.compound_tys.len() as u32;
+            if Ty::compound(line.column_len(func.compounds.len())?).is_none() {
+                return Err(line.err("a compound row below 2^15"));
+            }
+            let first = line.column_len(func.compound_tys.len())?;
             line.list('{', '}', |line| {
                 let ty = line.ty()?;
+                line.column_start(func.compound_tys.len(), 1)?;
                 func.compound_tys.push(ty.0);
                 Ok(())
             })?;
-            let len = func.compound_tys.len() as u32 - first;
+            let len = line.column_len(func.compound_tys.len())? - first;
             func.compounds.push(CompoundRec { first, len });
         }
         "range" => {
@@ -513,21 +555,23 @@ fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A
                 line.at -= 1;
                 line.err("a calling convention")
             })?;
-            let first = func.sig_params.len() as u32;
+            let first = line.column_len(func.sig_params.len())?;
             line.list('(', ')', |line| {
                 let rec = param(line)?;
+                line.column_start(func.sig_params.len(), 1)?;
                 func.sig_params.push(rec);
                 Ok(())
             })?;
-            let params = func.sig_params.len() as u32 - first;
+            let params = line.column_len(func.sig_params.len())? - first;
             line.keyword("-")?;
             line.punct('>', "`->`")?;
             line.list('(', ')', |line| {
                 let rec = param(line)?;
+                line.column_start(func.sig_params.len(), 1)?;
                 func.sig_params.push(rec);
                 Ok(())
             })?;
-            let rets = func.sig_params.len() as u32 - first - params;
+            let rets = line.column_len(func.sig_params.len())? - first - params;
             let bits = match line.is_keyword("variadic") {
                 true => {
                     line.at += 1;
@@ -538,7 +582,7 @@ fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A
             let (Ok(params), Ok(rets)) = (u16::try_from(params), u16::try_from(rets)) else {
                 return Err(line.err("a signature of fewer than 2^16 parameters"));
             };
-            func.sigs.push(SigRec { first, params, rets, conv: conv as u8, bits, pad: [0; 2] });
+            func.sigs.push(SigRec { first, params, rets, conv: conv.to_byte(), bits, pad: [0; 2] });
         }
         "mem" => {
             next_row(line, "m", func.mem_attrs.len())?;
@@ -564,7 +608,7 @@ fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A
                 RefKind::Data => line.id("d", "a data row")?,
                 RefKind::Func | RefKind::Static | RefKind::Tls | RefKind::Vtable => line.number("a place")?,
             };
-            func.refs.push(RefRec { place, kind: kind as u32 });
+            func.refs.push(RefRec { place, kind: kind.to_word() });
         }
         "data" => {
             next_row(line, "d", func.datas.len())?;
@@ -572,28 +616,29 @@ fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A
             let align = line.number("an alignment's log2")?;
             line.keyword("bytes")?;
             let hex = line.string()?;
-            let bytes_first = func.data_bytes.len() as u32;
+            let bytes_first = line.column_start(func.data_bytes.len(), hex.len() / 2)?;
             if hex.len() % 2 != 0 || !hex.is_ascii() {
                 line.at -= 1;
                 return Err(line.err("bytes in hex"));
             }
             for pair in hex.as_bytes().chunks_exact(2) {
-                let [byte] = blaze_hex::decode_array::<1>(pair).map_err(|_| {
+                let Ok([byte]) = blaze_hex::decode_array::<1>(pair) else {
                     line.at -= 1;
-                    line.err("bytes in hex")
-                })?;
+                    return Err(line.err("bytes in hex"));
+                };
                 func.data_bytes.push(byte);
             }
             line.keyword("relocs")?;
-            let relocs_first = func.data_relocs.len() as u32;
+            let relocs_first = line.column_len(func.data_relocs.len())?;
             line.list('[', ']', |line| {
                 let offset = line.number("an address's offset")?;
                 let target = line.id("ref", "an address's reference")?;
                 let addend = line.number("an address's addend")?;
+                line.column_start(func.data_relocs.len(), 1)?;
                 func.data_relocs.push(DataRelocRec { addend, offset, target });
                 Ok(())
             })?;
-            let positions_first = func.data_positions.len() as u32;
+            let positions_first = line.column_len(func.data_positions.len())?;
             if line.is_keyword("positions") {
                 line.at += 1;
                 line.list('[', ']', |line| {
@@ -603,30 +648,32 @@ fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A
                         line.at -= 1;
                         line.err("a source position's field (`line` or `col`)")
                     })?;
-                    let words = line.hex_words(4)?;
+                    let words = line.hex_words(4, scratch)?;
                     let item = words.iter().rev().fold(0u128, |it, &word| (it << 32) | u128::from(word));
                     let site = line.number("a source position's site")?;
-                    func.data_positions.push(DataPositionRec { item: item.to_le_bytes(), offset, site, field: field as u32 });
+                    line.column_start(func.data_positions.len(), 1)?;
+                    func.data_positions.push(DataPositionRec { item: item.to_le_bytes(), offset, site, field: field.to_word() });
                     Ok(())
                 })?;
             }
             func.datas.push(DataRec {
                 bytes_first,
-                bytes_len: func.data_bytes.len() as u32 - bytes_first,
+                bytes_len: line.column_len(func.data_bytes.len())? - bytes_first,
                 relocs_first,
-                relocs_len: func.data_relocs.len() as u32 - relocs_first,
+                relocs_len: line.column_len(func.data_relocs.len())? - relocs_first,
                 align,
                 positions_first,
-                positions_len: func.data_positions.len() as u32 - positions_first,
+                positions_len: line.column_len(func.data_positions.len())? - positions_first,
             });
         }
         "intrinsic" => {
             next_row(line, "i", func.intrinsics.len())?;
             let name = line.string()?;
             let sig = line.id("s", "an intrinsic's signature")?;
-            let name_first = func.names.len() as u32;
+            let name_first = line.column_start(func.names.len(), name.len())?;
             func.names.extend_from_slice(name.as_bytes());
-            func.intrinsics.push(IntrinsicRec { name_first, name_len: name.len() as u32, sig });
+            let name_len = line.column_len(func.names.len())? - name_first;
+            func.intrinsics.push(IntrinsicRec { name_first, name_len, sig });
         }
         "slot" => {
             next_row(line, "ss", func.slots.len())?;
@@ -638,7 +685,7 @@ fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A
                 line.at -= 1;
                 line.err("a slot's kind")
             })?;
-            func.slots.push(SlotRec { size, align, kind: kind as u8, pad: [0; 2] });
+            func.slots.push(SlotRec { size, align, kind: kind.to_byte(), pad: [0; 2] });
         }
         "asm" => asm(line, func)?,
         "span" => {
@@ -713,14 +760,14 @@ fn asm<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> 
     line.keyword("clobbers")?;
     let clobbers = line.string()?;
     line.keyword("pieces")?;
-    let pieces_first = func.asm_pieces.len() as u32;
+    let pieces_first = line.column_len(func.asm_pieces.len())?;
     line.list('[', ']', |line| {
         let piece = match line.peek() {
             Some(Tok::Str(text)) => {
                 line.at += 1;
-                let a = func.asm_text.len() as u32;
+                let a = line.column_start(func.asm_text.len(), text.len())?;
                 func.asm_text.extend_from_slice(text.as_bytes());
-                AsmPieceRec { kind: AsmPieceRec::TEXT, a, b: text.len() as u32 }
+                AsmPieceRec { kind: AsmPieceRec::TEXT, a, b: line.column_len(text.len())? }
             }
             Some(Tok::Word(_) | Tok::Punct(_)) | None => {
                 line.punct('{', "a template's text or `{operand}`")?;
@@ -734,17 +781,18 @@ fn asm<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> 
                         line.at -= 1;
                         return Err(line.err("a modifier of one character"));
                     };
-                    b = c as u32;
+                    b = u32::from(c);
                 }
                 line.punct('}', "`}`")?;
                 AsmPieceRec { kind: AsmPieceRec::OPERAND, a, b }
             }
         };
+        line.column_start(func.asm_pieces.len(), 1)?;
         func.asm_pieces.push(piece);
         Ok(())
     })?;
     line.keyword("operands")?;
-    let operands_first = func.asm_operands.len() as u32;
+    let operands_first = line.column_len(func.asm_operands.len())?;
     line.list('[', ']', |line| {
         let kind = line.word("an operand's kind")?;
         let kind = AsmOperandKind::from_name(kind).ok_or_else(|| {
@@ -761,34 +809,35 @@ fn asm<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> 
         };
         let reg = line.string()?;
         let aux = line.number("an operand's aux word")?;
-        let reg_first = func.asm_text.len() as u32;
+        let reg_first = line.column_start(func.asm_text.len(), reg.len())?;
         func.asm_text.extend_from_slice(reg.as_bytes());
+        line.column_start(func.asm_operands.len(), 1)?;
         func.asm_operands.push(AsmOperandRec {
             reg_first,
-            reg_len: reg.len() as u32,
+            reg_len: line.column_len(reg.len())?,
             aux,
-            kind: kind as u8,
+            kind: kind.to_byte(),
             class,
             pad: [0; 2],
         });
         Ok(())
     })?;
-    let clobbers_first = func.asm_text.len() as u32;
+    let clobbers_first = line.column_start(func.asm_text.len(), clobbers.len())?;
     func.asm_text.extend_from_slice(clobbers.as_bytes());
     func.asms.push(AsmRec {
         pieces_first,
-        pieces_len: func.asm_pieces.len() as u32 - pieces_first,
+        pieces_len: line.column_len(func.asm_pieces.len())? - pieces_first,
         operands_first,
-        operands_len: func.asm_operands.len() as u32 - operands_first,
+        operands_len: line.column_len(func.asm_operands.len())? - operands_first,
         options,
         clobbers_first,
-        clobbers_len: clobbers.len() as u32,
+        clobbers_len: line.column_len(func.asm_text.len())? - clobbers_first,
     });
     Ok(())
 }
 
 /// Reads a target: `blockN(args)`.
-fn target(line: &mut Line<'_, '_>, words: &mut Vec<u32>) -> Result<()> {
+fn target(line: &mut Line<'_, '_>, words: &mut GuardedVec<'_, u32>) -> Result<()> {
     words.push(line.id("block", "a block")?);
     let count = words.len();
     words.push(0);
@@ -796,16 +845,16 @@ fn target(line: &mut Line<'_, '_>, words: &mut Vec<u32>) -> Result<()> {
         words.push(line.id("v", "a value")?);
         Ok(())
     })?;
-    words[count] = (words.len() - count - 1) as u32;
-    Ok(())
+    line.finish_list(words.as_mut_slice(), count)
 }
 
-fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
-    let at = func.ops.len();
+fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>, scratch: Alloc<'_>) -> Result<()> {
+    // All six instruction columns grow together, including for valueless operations.
+    let at = line.column_start(func.ops.len(), 1)?;
     let has_value = matches!(line.toks.get(1), Some(Tok::Punct('=')));
     if has_value {
         let value = line.id("v", "the instruction's value")?;
-        if value as usize != at {
+        if value != at {
             line.at -= 1;
             return Err(line.err("the instruction's own index as its value"));
         }
@@ -819,18 +868,21 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Res
         return Err(line.err("an operation"));
     };
     // alloc: a flag name list, parse being a test and tool path
-    let names: Vec<&str> = parts.collect();
+    let mut names = guard_vec(Vec::new(), scratch);
+    for part in parts {
+        names.push(part);
+    }
     let info = op.info();
-    let flags = flags::parse(info.flags, &names).map_err(|_| {
+    let Ok(flags) = flags::parse(info.flags, names.as_slice()) else {
         line.at -= 1;
-        line.err("flags its operation's class has")
-    })?;
+        return Err(line.err("flags its operation's class has"));
+    };
     let ty = match has_value {
         true => line.ty()?,
         false => Ty::NONE,
     };
     // alloc: one instruction's operand words, parse being a test and tool path
-    let mut words: Vec<u32> = Vec::new();
+    let mut words = guard_vec(Vec::new(), scratch);
     let mut scrutinee = None;
     for (i, &field) in info.layout.fields().iter().enumerate() {
         if i > 0 {
@@ -843,21 +895,24 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Res
                 words.push(value);
             }
             Field::Imm => words.push(line.number("an immediate")?),
-            Field::Offset => words.push(line.number::<i32>("a signed offset")? as u32),
+            Field::Offset => {
+                let offset = line.number::<i32>("a signed offset")?;
+                words.push(u32::from_ne_bytes(offset.to_ne_bytes()));
+            }
             Field::IntCond => {
                 let name = line.word("a comparison")?;
                 let cond = IntCond::from_name(name).ok_or_else(|| line.err("a comparison"))?;
-                words.push(cond as u32);
+                words.push(cond.word());
             }
             Field::FloatCond => {
                 let name = line.word("a float comparison")?;
                 let cond = FloatCond::from_name(name).ok_or_else(|| line.err("a float comparison"))?;
-                words.push(cond as u32);
+                words.push(cond.to_word());
             }
             Field::Rmw => {
                 let name = line.word("an atomic operation")?;
                 let rmw = AtomicRmw::from_name(name).ok_or_else(|| line.err("an atomic operation"))?;
-                words.push(rmw as u32);
+                words.push(rmw.to_word());
             }
             Field::Ref => words.push(line.id("ref", "a reference")?),
             Field::Sig => words.push(line.id("s", "a signature")?),
@@ -881,28 +936,28 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Res
                     words.push(word);
                     Ok(())
                 })?;
-                words[count] = (words.len() - count - 1) as u32;
+                line.finish_list(words.as_mut_slice(), count)?;
             }
             Field::Const => {
-                let constant = line.hex_words(ty.const_words())?;
-                words.extend_from_slice(&constant);
+                let constant = line.hex_words(ty.const_words(), scratch)?;
+                words.extend_from_slice(constant.as_slice());
             }
             Field::Cases => {
                 let width = scrutinee
-                    .and_then(|it| func.tys.get(it as usize))
+                    .and_then(|it| func.tys.get(crate::index(it)))
                     .map_or(0, |&it| Ty(it).const_words());
                 let count = words.len();
                 words.push(0);
                 let mut cases = 0u32;
                 line.list('[', ']', |line| {
-                    let value = line.hex_words(width)?;
-                    words.extend_from_slice(&value);
+                    let constant = line.hex_words(width, scratch)?;
+                    words.extend_from_slice(constant.as_slice());
                     line.punct(':', "`:`")?;
                     target(line, &mut words)?;
-                    cases += 1;
+                    cases = cases.checked_add(1).ok_or_else(|| line.err("at most u32::MAX cases"))?;
                     Ok(())
                 })?;
-                words[count] = cases;
+                *words.get_mut(count).ok_or_else(|| line.err("a case count"))? = cases;
             }
         }
     }
@@ -910,23 +965,23 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Res
     let mut loc = 0;
     if line.is_punct('!') {
         line.at += 1;
-        attrs = line.id("m", "memory attributes")? + 1;
+        attrs = line.one_based_id("m", "memory attributes")?;
     }
     if line.is_punct('@') {
         line.at += 1;
-        loc = line.id("sp", "a span")? + 1;
+        loc = line.one_based_id("sp", "a span")?;
     }
     line.end()?;
     let data = match info.layout {
         Layout::None => 0,
         Layout::Data(_) => words.first().copied().unwrap_or(0),
         Layout::Extra(_) => {
-            let start = func.extra.len() as u32;
-            func.extra.extend_from_slice(&words);
-            start
+            let first = line.column_start(func.extra.len(), words.len())?;
+            func.extra.extend_from_slice(words.as_slice());
+            first
         }
     };
-    func.ops.push(op as u8);
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);

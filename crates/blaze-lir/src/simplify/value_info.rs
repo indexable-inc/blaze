@@ -16,7 +16,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear, soa,
+    BrandedAlloc, DropWith, Erased, LinearGuard, soa,
     swap_linear,
 };
 
@@ -41,8 +41,8 @@ const MAX_ROUNDS: usize = 4;
 const MAX_STABILIZE_ROUNDS: usize = 4;
 /// Maximum sparse refinements stored per block or branch edge.
 const MAX_EDGE_REFS: usize = 8;
-/// Maximum condition conjuncts unpacked on a single branch edge.
-const MAX_COND_WORK: usize = 8;
+/// Maximum nesting of conjunctions on an assumption or branch edge.
+const MAX_COND_DEPTH: usize = 8;
 /// Maximum dominator-tree refinement-bearing hops inspected during analysis.
 const MAX_DOM_WALK: usize = 32;
 /// Maximum expression depth re-evaluated during [`ValueInfo::fact_at`].
@@ -522,8 +522,8 @@ impl ValFact {
             if (cand_zeros & ones) == 0 {
                 zeros = cand_zeros;
             }
-            let u_lo = slo.cast_unsigned() & mask;
-            let u_hi = shi.cast_unsigned() & mask;
+            let u_lo = u128::from_ne_bytes(slo.to_ne_bytes()) & mask;
+            let u_hi = u128::from_ne_bytes(shi.to_ne_bytes()) & mask;
             let nlo = max_u128(lo, u_lo);
             let nhi = min_u128(hi, u_hi);
             if nlo <= nhi {
@@ -535,8 +535,8 @@ impl ValFact {
             if (zeros & cand_ones) == 0 {
                 ones = cand_ones;
             }
-            let u_lo = slo.cast_unsigned() & mask;
-            let u_hi = shi.cast_unsigned() & mask;
+            let u_lo = u128::from_ne_bytes(slo.to_ne_bytes()) & mask;
+            let u_hi = u128::from_ne_bytes(shi.to_ne_bytes()) & mask;
             let nlo = max_u128(lo, u_lo);
             let nhi = min_u128(hi, u_hi);
             if nlo <= nhi {
@@ -595,7 +595,7 @@ impl ValFact {
         }
 
         if slo == shi {
-            let c = slo.cast_unsigned() & mask;
+            let c = u128::from_ne_bytes(slo.to_ne_bytes()) & mask;
             if (c & ones) == ones && (c & zeros) == 0 {
                 lo = c;
                 hi = c;
@@ -707,6 +707,92 @@ impl ValFact {
     }
 }
 
+// Expression decoding and evaluation share the same exhaustive opcode partition.
+enum Transfer {
+    Overflow(ExprKind, ExprKind),
+    Opaque, Count, Project, Freeze, Not, Zext, Sext, Trunc, And, Or, Xor,
+    Shl, Lshr, Ashr, Add, Sub, Mul, Udiv, Urem, Umin, Umax, UaddSat, UsubSat, Select, Icmp,
+}
+
+fn transfer(op: Op) -> Transfer {
+    match op {
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+        | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+        | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax
+        | Op::Bswap | Op::Bitrev
+        | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
+        | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr
+        | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
+        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm
+        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return
+        | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+        | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
+        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+        | Op::DynAlloca | Op::StackSave | Op::StackRestore => Transfer::Opaque,
+        Op::Clz | Op::Ctz | Op::Popcnt => Transfer::Count,
+        Op::SaddOverflow => Transfer::Overflow(ExprKind::Add, ExprKind::SaddOverflowFlag),
+        Op::UaddOverflow => Transfer::Overflow(ExprKind::Add, ExprKind::UaddOverflowFlag),
+        Op::SsubOverflow => Transfer::Overflow(ExprKind::Sub, ExprKind::SsubOverflowFlag),
+        Op::UsubOverflow => Transfer::Overflow(ExprKind::Sub, ExprKind::UsubOverflowFlag),
+        Op::SmulOverflow => Transfer::Overflow(ExprKind::Mul, ExprKind::SmulOverflowFlag),
+        Op::UmulOverflow => Transfer::Overflow(ExprKind::Mul, ExprKind::UmulOverflowFlag),
+        Op::Project => Transfer::Project,
+        Op::Freeze => Transfer::Freeze,
+        Op::Not => Transfer::Not,
+        Op::Zext => Transfer::Zext,
+        Op::Sext => Transfer::Sext,
+        Op::Trunc => Transfer::Trunc,
+        Op::And => Transfer::And,
+        Op::Or => Transfer::Or,
+        Op::Xor => Transfer::Xor,
+        Op::Shl => Transfer::Shl,
+        Op::Lshr => Transfer::Lshr,
+        Op::Ashr => Transfer::Ashr,
+        Op::Add => Transfer::Add,
+        Op::Sub => Transfer::Sub,
+        Op::Mul => Transfer::Mul,
+        Op::Udiv => Transfer::Udiv,
+        Op::Urem => Transfer::Urem,
+        Op::Umin => Transfer::Umin,
+        Op::Umax => Transfer::Umax,
+        Op::UaddSat => Transfer::UaddSat,
+        Op::UsubSat => Transfer::UsubSat,
+        Op::Select => Transfer::Select,
+        Op::Icmp => Transfer::Icmp,
+    }
+}
+
+// Only these transfers participate in backward branch refinement.
+enum Refine {
+    Other, Freeze, Not, Zext, Sext, Trunc, And, Xor, Lshr, Add, Sub, Icmp,
+}
+
+fn refinement(op: Op) -> Refine {
+    match transfer(op) {
+        Transfer::Freeze => Refine::Freeze,
+        Transfer::Not => Refine::Not,
+        Transfer::Zext => Refine::Zext,
+        Transfer::Sext => Refine::Sext,
+        Transfer::Trunc => Refine::Trunc,
+        Transfer::And => Refine::And,
+        Transfer::Xor => Refine::Xor,
+        Transfer::Lshr => Refine::Lshr,
+        Transfer::Add => Refine::Add,
+        Transfer::Sub => Refine::Sub,
+        Transfer::Icmp => Refine::Icmp,
+        Transfer::Overflow(..) | Transfer::Opaque | Transfer::Count | Transfer::Project | Transfer::Shl | Transfer::Ashr
+        | Transfer::Mul | Transfer::Udiv | Transfer::Urem | Transfer::Umin | Transfer::Umax
+        | Transfer::UaddSat | Transfer::UsubSat | Transfer::Select | Transfer::Or => Refine::Other,
+    }
+}
+
 /// Soundly evaluates a scalar integer [`Op`] on already-evaluated operand facts.
 ///
 /// - `width`: bit width of the result (`1..=128`).
@@ -725,31 +811,29 @@ pub fn eval_op_fact(
         return ValFact::UNKNOWN_ANY;
     }
     let m = width_mask(width);
-    match op {
-        Op::Freeze => a.tighten(m),
-        Op::Not => eval_not(a, m),
-        Op::Zext => eval_zext(a, src_width, width),
-        Op::Sext => eval_sext(a, src_width, width),
-        Op::Trunc => eval_trunc(a, width),
-        Op::And => eval_and(a, b, m),
-        Op::Or => eval_or(a, b, m),
-        Op::Xor => eval_xor(a, b, m),
-        Op::Shl => eval_shl(a, b, width, m),
-        Op::Lshr => eval_lshr(a, b, width, m),
-        Op::Ashr => eval_ashr(a, b, width, m),
-        Op::Add => eval_add(a, b, m),
-        Op::Sub => eval_sub(a, b, m),
-        Op::Mul => eval_mul(a, b, width, m),
-        Op::Udiv => eval_udiv(a, b, m),
-        Op::Urem => eval_urem(a, b, m),
-        Op::Umin => eval_umin(a, b, m),
-        Op::Umax => eval_umax(a, b, m),
-        Op::UaddSat => eval_uadd_sat(a, b, m),
-        Op::UsubSat => eval_usub_sat(a, b, m),
-        Op::Select => {
-            if let Some(cf) = cond
-                && let Some(cv) = cf.is_constant()
-            {
+    match transfer(op) {
+        Transfer::Freeze => a.tighten(m),
+        Transfer::Not => eval_not(a, m),
+        Transfer::Zext => eval_zext(a, src_width, width),
+        Transfer::Sext => eval_sext(a, src_width, width),
+        Transfer::Trunc => eval_trunc(a, width),
+        Transfer::And => eval_and(a, b, m),
+        Transfer::Or => eval_or(a, b, m),
+        Transfer::Xor => eval_xor(a, b, m),
+        Transfer::Shl => eval_shl(a, b, width, m),
+        Transfer::Lshr => eval_lshr(a, b, width, m),
+        Transfer::Ashr => eval_ashr(a, b, width, m),
+        Transfer::Add => eval_add(a, b, m),
+        Transfer::Sub => eval_sub(a, b, m),
+        Transfer::Mul => eval_mul(a, b, width, m),
+        Transfer::Udiv => eval_udiv(a, b, m),
+        Transfer::Urem => eval_urem(a, b, m),
+        Transfer::Umin => eval_umin(a, b, m),
+        Transfer::Umax => eval_umax(a, b, m),
+        Transfer::UaddSat => eval_uadd_sat(a, b, m),
+        Transfer::UsubSat => eval_usub_sat(a, b, m),
+        Transfer::Select => {
+            if let Some(cv) = cond.and_then(ValFact::is_constant) {
                 if (cv & 1) != 0 {
                     return a.tighten(m);
                 }
@@ -757,9 +841,9 @@ pub fn eval_op_fact(
             }
             a.meet(b, m)
         }
-        Op::Icmp => ValFact::unknown(1),
-        Op::Clz | Op::Ctz | Op::Popcnt => ValFact::from_range(0, u128::from(width), m),
-        _ => ValFact::unknown(m),
+        Transfer::Icmp => ValFact::unknown(1),
+        Transfer::Count => ValFact::from_range(0, u128::from(width), m),
+        Transfer::Overflow(..) | Transfer::Opaque | Transfer::Project => ValFact::unknown(m),
     }
 }
 
@@ -978,12 +1062,12 @@ const fn eval_add(a: ValFact, b: ValFact, m: u128) -> ValFact {
 
     let range = match a.range.hi.checked_add(b.range.hi) {
         Some(hi_sum) if hi_sum <= m => ConstRange { lo: a.range.lo + b.range.lo, hi: hi_sum },
-        _ => ConstRange::full(m),
+        Some(_) | None => ConstRange::full(m),
     };
     let (smin, smax) = (signed_min(w), signed_max(w));
     let srange = match (a.srange.lo.checked_add(b.srange.lo), a.srange.hi.checked_add(b.srange.hi)) {
         (Some(slo), Some(shi)) if slo >= smin && shi <= smax => SignedRange { lo: slo, hi: shi },
-        _ => SignedRange::full(w),
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => SignedRange::full(w),
     };
     ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }
         .tighten(m)
@@ -1020,7 +1104,7 @@ const fn eval_sub(a: ValFact, b: ValFact, m: u128) -> ValFact {
     let (smin, smax) = (signed_min(w), signed_max(w));
     let srange = match (a.srange.lo.checked_sub(b.srange.hi), a.srange.hi.checked_sub(b.srange.lo)) {
         (Some(slo), Some(shi)) if slo >= smin && shi <= smax => SignedRange { lo: slo, hi: shi },
-        _ => SignedRange::full(w),
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => SignedRange::full(w),
     };
     ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }
         .tighten(m)
@@ -1038,7 +1122,7 @@ const fn eval_mul(a: ValFact, b: ValFact, width: u32, m: u128) -> ValFact {
     let ones = if (a.bits.ones & 1) != 0 && (b.bits.ones & 1) != 0 { 1 } else { 0 };
     let range = match a.range.hi.checked_mul(b.range.hi) {
         Some(hi_prod) if hi_prod <= m => ConstRange { lo: a.range.lo * b.range.lo, hi: hi_prod },
-        _ => ConstRange::full(m),
+        Some(_) | None => ConstRange::full(m),
     };
     ValFact::from_parts(KnownBits { zeros, ones }, range, range.lo > 0, m)
 }
@@ -1095,27 +1179,44 @@ const fn eval_usub_sat(a: ValFact, b: ValFact, m: u128) -> ValFact {
     ValFact::from_range(lo, min_u128(hi, m), m)
 }
 
+/// Tightening can clamp ranges and replace the stored width. Check the original
+/// facts first so that this normalization cannot hide a width mismatch.
+fn overflow_operands(width: u32, a: ValFact, b: ValFact) -> Option<(ValFact, ValFact)> {
+    if !(1..=128).contains(&width) {
+        return None;
+    }
+    let m = width_mask(width);
+    let min = signed_min(width);
+    let max = signed_max(width);
+    let valid = |fact: &ValFact| {
+        fact.width == width
+            && fact.range.lo <= fact.range.hi
+            && fact.range.hi <= m
+            && min <= fact.srange.lo
+            && fact.srange.lo <= fact.srange.hi
+            && fact.srange.hi <= max
+    };
+    if !valid(&a) || !valid(&b) {
+        return None;
+    }
+    let a = a.tighten(m);
+    let b = b.tighten(m);
+    (valid(&a) && valid(&b)).then_some((a, b))
+}
+
 /// Evaluates the overflow bit (`i1`) of `Op::SaddOverflow(a, b)` (`signed == true`) or
 /// `Op::UaddOverflow(a, b)` (`signed == false`) on scalar integer facts of bit width `width`.
 ///
 /// Returns `Some(false)` when `[lo, hi] + step` cannot overflow `[MIN, MAX]`, `Some(true)`
 /// when every concrete pair overflows, and `None` otherwise.
 pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
-    if !(1..=128).contains(&width) {
-        return None;
-    }
-    let m = width_mask(width);
-    let a = a.tighten(m);
-    let b = b.tighten(m);
+    let (a, b) = overflow_operands(width, a, b)?;
     if signed {
         let smin = signed_min(width);
         let smax = signed_max(width);
         let lo_sum = a.srange.lo.checked_add(b.srange.lo);
         let hi_sum = a.srange.hi.checked_add(b.srange.hi);
-        if let (Some(lo), Some(hi)) = (lo_sum, hi_sum)
-            && lo >= smin
-            && hi <= smax
-        {
+        if matches!((lo_sum, hi_sum), (Some(lo), Some(hi)) if lo >= smin && hi <= smax) {
             return Some(false);
         }
         let always_pos_ov = match lo_sum {
@@ -1131,9 +1232,8 @@ pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) 
         }
         None
     } else {
-        if let Some(hi_sum) = a.range.hi.checked_add(b.range.hi)
-            && hi_sum <= m
-        {
+        let m = width_mask(width);
+        if a.range.hi.checked_add(b.range.hi).is_some_and(|hi| hi <= m) {
             return Some(false);
         }
         let always_ov = match a.range.lo.checked_add(b.range.lo) {
@@ -1144,6 +1244,127 @@ pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) 
             return Some(true);
         }
         None
+    }
+}
+
+/// Subtraction is increasing in the left argument and decreasing in the right.
+pub fn eval_sub_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
+    let (a, b) = overflow_operands(width, a, b)?;
+    if !signed {
+        if a.range.lo >= b.range.hi {
+            return Some(false);
+        }
+        return (a.range.hi < b.range.lo).then_some(true);
+    }
+
+    let min = signed_min(width);
+    let max = signed_max(width);
+    let lo = a.srange.lo.checked_sub(b.srange.hi);
+    let hi = a.srange.hi.checked_sub(b.srange.lo);
+    if matches!((lo, hi), (Some(l), Some(h)) if l >= min && h <= max) {
+        return Some(false);
+    }
+    // A failed i128 subtraction can exceed MAX only with a negative subtrahend,
+    // and can fall below MIN only with a positive one.
+    let above = lo.map_or(b.srange.hi < 0, |l| l > max);
+    let below = hi.map_or(b.srange.lo > 0, |h| h < min);
+    (above || below).then_some(true)
+}
+
+/// Multiplication attains both extrema at corners of the operand rectangle.
+pub fn eval_mul_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
+    let (a, b) = overflow_operands(width, a, b)?;
+    if !signed {
+        let m = width_mask(width);
+        if a.range.hi.checked_mul(b.range.hi).is_some_and(|p| p <= m) {
+            return Some(false);
+        }
+        return a.range.lo.checked_mul(b.range.lo).is_none_or(|p| p > m).then_some(true);
+    }
+
+    let min = signed_min(width);
+    let max = signed_max(width);
+    let mut any_fit = false;
+    let mut all_fit = true;
+    for x in [a.srange.lo, a.srange.hi] {
+        for y in [b.srange.lo, b.srange.hi] {
+            let fits = x.checked_mul(y).is_some_and(|p| min <= p && p <= max);
+            any_fit |= fits;
+            all_fit &= fits;
+        }
+    }
+    if all_fit {
+        return Some(false);
+    }
+    // Excluding zero fixes each operand's sign. All out-of-range products
+    // then lie beyond the same endpoint, even if checked_mul returned None.
+    (!any_fit && !a.srange.contains(0) && !b.srange.contains(0)).then_some(true)
+}
+
+/// Returns a constant overflow bit only when all represented pairs agree.
+pub fn eval_overflow_flag(op: Op, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
+    match op {
+        Op::SaddOverflow | Op::UaddOverflow => eval_add_overflow_flag(op == Op::SaddOverflow, width, a, b),
+        Op::SsubOverflow | Op::UsubOverflow => eval_sub_overflow_flag(op == Op::SsubOverflow, width, a, b),
+        Op::SmulOverflow | Op::UmulOverflow => eval_mul_overflow_flag(op == Op::SmulOverflow, width, a, b),
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+        | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+        | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext
+        | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest
+        | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
+        | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat
+        | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
+        | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad
+        | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic
+        | Op::Asm | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
+        | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect
+        | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
+        | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
+        | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore | Op::Clz | Op::Ctz | Op::Popcnt
+        | Op::Project | Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Xor
+        | Op::Shl | Op::Lshr | Op::Ashr | Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Urem | Op::Umin
+        | Op::Umax | Op::UaddSat | Op::UsubSat | Op::Select | Op::Icmp => None,
+    }
+}
+
+/// Scalar bounds implied by a comparison with a constant on the right.
+pub(super) fn constant_refinement(cond: IntCond, c: u128, w: u32) -> Option<ValFact> {
+    if !(1..=128).contains(&w) {
+        return None;
+    }
+    let wmask = width_mask(w);
+    let smin = signed_min(w);
+    let smax = signed_max(w);
+    let sc = sext(c, w);
+    match cond {
+        IntCond::Eq => Some(ValFact::constant(c, wmask)),
+        IntCond::Ne => {
+            if c == 0 {
+                Some(ValFact::from_nonzero(wmask))
+            } else if c == wmask && wmask > 0 {
+                Some(ValFact::from_range(0, wmask - 1, wmask))
+            } else if sc == smin && smin < smax {
+                Some(ValFact::from_signed_range(smin + 1, smax, wmask))
+            } else if sc == smax && smin < smax {
+                Some(ValFact::from_signed_range(smin, smax - 1, wmask))
+            } else {
+                None
+            }
+        }
+        IntCond::Ult if c > 0 => Some(ValFact::from_range(0, c - 1, wmask)),
+        IntCond::Ule => Some(ValFact::from_range(0, c, wmask)),
+        IntCond::Ugt if c < wmask => Some(ValFact::from_range(c + 1, wmask, wmask)),
+        IntCond::Uge => Some(ValFact::from_range(c, wmask, wmask)),
+        IntCond::Slt if sc > smin => Some(ValFact::from_signed_range(smin, sc - 1, wmask)),
+        IntCond::Sle => Some(ValFact::from_signed_range(smin, sc, wmask)),
+        IntCond::Sgt if sc < smax => Some(ValFact::from_signed_range(sc + 1, smax, wmask)),
+        IntCond::Sge => Some(ValFact::from_signed_range(sc, smax, wmask)),
+        IntCond::Ult | IntCond::Ugt | IntCond::Slt | IntCond::Sgt => None,
     }
 }
 
@@ -1247,7 +1468,7 @@ pub fn eval_icmp_facts(cond: IntCond, width: u32, a: ValFact, b: ValFact) -> Opt
                         None
                     }
                 }
-                _ => None,
+                IntCond::Eq | IntCond::Ne | IntCond::Ult | IntCond::Ule | IntCond::Ugt | IntCond::Uge => None,
             }
         }
     }
@@ -1284,6 +1505,10 @@ enum ExprKind {
     SaddOverflowFlag,
     /// Overflow bit (`Project(UaddOverflow(a, b), 1)`).
     UaddOverflowFlag,
+    SsubOverflowFlag,
+    UsubOverflowFlag,
+    SmulOverflowFlag,
+    UmulOverflowFlag,
     /// Acyclic 1- or 2-predecessor block parameter (`op0`, optional `op1`).
     AcyclicParam,
 }
@@ -1316,6 +1541,10 @@ impl ExprKind {
             ExprKind::Icmp(_) => Op::Icmp,
             ExprKind::SaddOverflowFlag => Op::SaddOverflow,
             ExprKind::UaddOverflowFlag => Op::UaddOverflow,
+            ExprKind::SsubOverflowFlag => Op::SsubOverflow,
+            ExprKind::UsubOverflowFlag => Op::UsubOverflow,
+            ExprKind::SmulOverflowFlag => Op::SmulOverflow,
+            ExprKind::UmulOverflowFlag => Op::UmulOverflow,
             ExprKind::None | ExprKind::AcyclicParam => Op::Param,
         }
     }
@@ -1337,11 +1566,15 @@ struct ValRefEntry {
     tin: u32,
     tout: u32,
     parent_rel: u32,
+    jump_rel: u32,
+    jump_len: u32,
     fact: ValFact,
 }
 
 impl ValRefEntry {
-    const EMPTY: Self = Self { tin: NONE, tout: 0, parent_rel: NONE, fact: ValFact::UNKNOWN_ANY };
+    const EMPTY: Self = Self {
+        tin: NONE, tout: 0, parent_rel: NONE, jump_rel: NONE, jump_len: 0, fact: ValFact::UNKNOWN_ANY,
+    };
 }
 
 /// Fixed-capacity stack table of refinements holding along one edge or block entry.
@@ -1374,9 +1607,7 @@ impl EdgeRefinements {
             return;
         }
         for i in 0..self.len {
-            if let Some(slot) = self.items.get_mut(i)
-                && slot.val == val
-            {
+            if let Some(slot) = self.items.get_mut(i).filter(|slot| slot.val == val) {
                 slot.fact = slot.fact.refine(fact, mask);
                 return;
             }
@@ -1444,7 +1675,7 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
                 .get(b)
                 .copied()
                 .and_then(BlockKind::from_byte)
-                .is_none_or(BlockKind::is_landing);
+                .map_or(true, BlockKind::is_landing);
             if is_landing {
                 set_at(targets_only.as_mut_slice(), b, false);
             }
@@ -1467,9 +1698,9 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
                             if to >= blocks {
                                 return;
                             }
-                            if let Some((start, argc)) = edge.args
-                                && argc == view.params(Block(edge.block)).len()
-                            {
+                            if let Some((start, _)) = edge.args.filter(|&(_, argc)| {
+                                argc == view.params(Block(edge.block)).len()
+                            }) {
                                 emit(to, InEdge { pred, ordinal: edge.ordinal, args_start: to_u32(start) });
                             } else {
                                 set_at(targets_only.as_mut_slice(), to, false);
@@ -1564,15 +1795,15 @@ fn read_iconst(view: &View<'_>, inst: usize) -> Option<(u128, u32)> {
     if width == 0 {
         return None;
     }
-    match view.op(inst) {
-        Op::Iconst => Some((iconst_value(at(view.data, inst, 0), width), width)),
-        Op::IconstWide => {
-            let start = to_idx(at(view.data, inst, 0));
-            let n = to_idx(ty.const_words());
-            let words = view.extra.get(start..start.saturating_add(n))?;
-            Some((wide_value(words, width), width))
-        }
-        _ => None,
+    if view.op(inst) == Op::Iconst {
+        Some((iconst_value(at(view.data, inst, 0), width), width))
+    } else if view.op(inst) == Op::IconstWide {
+        let start = to_idx(at(view.data, inst, 0));
+        let n = to_idx(ty.const_words());
+        let words = view.extra.get(start..start.saturating_add(n))?;
+        Some((wide_value(words, width), width))
+    } else {
+        None
     }
 }
 
@@ -1582,63 +1813,40 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
         return (ExprKind::None, NONE, NONE, NONE);
     }
     let op = view.op(inst);
-    match op {
-        Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc => {
-            let src = at(view.data, inst, NONE);
-            let kind = match op {
-                Op::Freeze => ExprKind::Freeze,
-                Op::Not => ExprKind::Not,
-                Op::Zext => ExprKind::Zext,
-                Op::Sext => ExprKind::Sext,
-                _ => ExprKind::Trunc,
-            };
-            (kind, src, NONE, NONE)
-        }
-        Op::And
-        | Op::Or
-        | Op::Xor
-        | Op::Shl
-        | Op::Lshr
-        | Op::Ashr
-        | Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::Udiv
-        | Op::Urem
-        | Op::Umin
-        | Op::Umax
-        | Op::UaddSat
-        | Op::UsubSat => {
-            let pos = to_idx(at(view.data, inst, 0));
-            let a = at(view.extra, pos, NONE);
-            let b = at(view.extra, pos.saturating_add(1), NONE);
-            let kind = match op {
-                Op::And => ExprKind::And,
-                Op::Or => ExprKind::Or,
-                Op::Xor => ExprKind::Xor,
-                Op::Shl => ExprKind::Shl,
-                Op::Lshr => ExprKind::Lshr,
-                Op::Ashr => ExprKind::Ashr,
-                Op::Add => ExprKind::Add,
-                Op::Sub => ExprKind::Sub,
-                Op::Mul => ExprKind::Mul,
-                Op::Udiv => ExprKind::Udiv,
-                Op::Urem => ExprKind::Urem,
-                Op::Umin => ExprKind::Umin,
-                Op::Umax => ExprKind::Umax,
-                Op::UaddSat => ExprKind::UaddSat,
-                _ => ExprKind::UsubSat,
-            };
-            (kind, a, b, NONE)
-        }
-        Op::Select => {
+    let unary = |kind| (kind, at(view.data, inst, NONE), NONE, NONE);
+    let binary = |kind| {
+        let pos = to_idx(at(view.data, inst, 0));
+        (kind, at(view.extra, pos, NONE), at(view.extra, pos.saturating_add(1), NONE), NONE)
+    };
+    match transfer(op) {
+        Transfer::Freeze => unary(ExprKind::Freeze),
+        Transfer::Not => unary(ExprKind::Not),
+        Transfer::Zext => unary(ExprKind::Zext),
+        Transfer::Sext => unary(ExprKind::Sext),
+        Transfer::Trunc => unary(ExprKind::Trunc),
+        Transfer::And => binary(ExprKind::And),
+        Transfer::Or => binary(ExprKind::Or),
+        Transfer::Xor => binary(ExprKind::Xor),
+        Transfer::Shl => binary(ExprKind::Shl),
+        Transfer::Lshr => binary(ExprKind::Lshr),
+        Transfer::Ashr => binary(ExprKind::Ashr),
+        Transfer::Add => binary(ExprKind::Add),
+        Transfer::Sub => binary(ExprKind::Sub),
+        Transfer::Mul => binary(ExprKind::Mul),
+        Transfer::Udiv => binary(ExprKind::Udiv),
+        Transfer::Urem => binary(ExprKind::Urem),
+        Transfer::Umin => binary(ExprKind::Umin),
+        Transfer::Umax => binary(ExprKind::Umax),
+        Transfer::UaddSat => binary(ExprKind::UaddSat),
+        Transfer::UsubSat => binary(ExprKind::UsubSat),
+        Transfer::Select => {
             let pos = to_idx(at(view.data, inst, 0));
             let cond = at(view.extra, pos, NONE);
             let t = at(view.extra, pos.saturating_add(1), NONE);
             let f = at(view.extra, pos.saturating_add(2), NONE);
             (ExprKind::Select, t, f, cond)
         }
-        Op::Icmp if view.flags(inst) == Flags::NONE => {
+        Transfer::Icmp if view.flags(inst) == Flags::NONE => {
             let pos = to_idx(at(view.data, inst, 0));
             let Some(ic) = IntCond::from_word(at(view.extra, pos, u32::MAX)) else {
                 return (ExprKind::None, NONE, NONE, NONE);
@@ -1647,7 +1855,7 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
             let rhs = at(view.extra, pos.saturating_add(2), NONE);
             (ExprKind::Icmp(ic), lhs, rhs, NONE)
         }
-        Op::Project if view.flags(inst) == Flags::NONE => {
+        Transfer::Project if view.flags(inst) == Flags::NONE => {
             let pos = to_idx(at(view.data, inst, 0));
             let pair = at(view.extra, pos, NONE);
             let field = at(view.extra, pos.saturating_add(1), u32::MAX);
@@ -1655,10 +1863,9 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
             if pi >= view.len() || view.flags(pi) != Flags::NONE {
                 return (ExprKind::None, NONE, NONE, NONE);
             }
-            let pop = view.op(pi);
-            if !matches!(pop, Op::SaddOverflow | Op::UaddOverflow) {
+            let Transfer::Overflow(value, flag) = transfer(view.op(pi)) else {
                 return (ExprKind::None, NONE, NONE, NONE);
-            }
+            };
             let ppos = to_idx(at(view.data, pi, 0));
             let a = at(view.extra, ppos, NONE);
             let b = at(view.extra, ppos.saturating_add(1), NONE);
@@ -1668,19 +1875,14 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
                 return (ExprKind::None, NONE, NONE, NONE);
             }
             match field {
-                0 if aw == width => (ExprKind::Add, a, b, NONE),
-                1 if width == 1 => {
-                    let kind = if pop == Op::SaddOverflow {
-                        ExprKind::SaddOverflowFlag
-                    } else {
-                        ExprKind::UaddOverflowFlag
-                    };
-                    (kind, a, b, NONE)
-                }
-                _ => (ExprKind::None, NONE, NONE, NONE),
+                0 if aw == width => (value, a, b, NONE),
+                1 if width == 1 => (flag, a, b, NONE),
+                0 | 1 | 2.. => (ExprKind::None, NONE, NONE, NONE),
             }
         }
-        _ => (ExprKind::None, NONE, NONE, NONE),
+        Transfer::Overflow(..) | Transfer::Opaque | Transfer::Count | Transfer::Icmp | Transfer::Project => {
+            (ExprKind::None, NONE, NONE, NONE)
+        }
     }
 }
 
@@ -1739,6 +1941,7 @@ soa! {
         next_span: (u32, u32) => next_spans / next_spans_mut,
         next_nearest_ref_dom: u32 => next_nearest_ref_doms / next_nearest_ref_doms_mut,
         flags: u8 => flags / flags_mut,
+        assume_span: (u32, u32) => assume_spans / assume_spans_mut,
     }
 }
 
@@ -2037,7 +2240,9 @@ fn eval_expr_at(
                         next_inst = Some(to_idx(lhs));
                     }
                 }
-                ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag => {
+                ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
+                | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
+                | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
                     let lhs = at(op0, v, NONE);
                     let rhs = at(op1, v, NONE);
                     let op_w = u32::from(at(widths, to_idx(lhs), 0));
@@ -2130,19 +2335,20 @@ fn eval_expr_at(
                 Some(truth) => ValFact::constant(u128::from(truth), 1),
                 None => ValFact::unknown(1),
             },
-            ExprKind::SaddOverflowFlag => {
-                match eval_add_overflow_flag(true, frame.src_width, frame.first_val, cur_val) {
+            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
+            | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
+            | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
+                match eval_overflow_flag(frame.kind.to_op(), frame.src_width, frame.first_val, cur_val) {
                     Some(ov) => ValFact::constant(u128::from(ov), 1),
                     None => ValFact::unknown(1),
                 }
             }
-            ExprKind::UaddOverflowFlag => {
-                match eval_add_overflow_flag(false, frame.src_width, frame.first_val, cur_val) {
-                    Some(ov) => ValFact::constant(u128::from(ov), 1),
-                    None => ValFact::unknown(1),
-                }
+            ExprKind::None => ValFact::unknown(frame.mask),
+            ExprKind::And | ExprKind::Or | ExprKind::Xor | ExprKind::Shl | ExprKind::Lshr | ExprKind::Ashr
+            | ExprKind::Add | ExprKind::Sub | ExprKind::Mul | ExprKind::Udiv | ExprKind::Urem | ExprKind::Umin
+            | ExprKind::Umax | ExprKind::UaddSat | ExprKind::UsubSat => {
+                eval_op_fact(frame.kind.to_op(), frame.width, frame.src_width, frame.first_val, cur_val, None)
             }
-            other => eval_op_fact(other.to_op(), frame.width, frame.src_width, frame.first_val, cur_val, None),
         };
         cur_val = frame.cached.refine(computed, frame.mask);
         memo.insert(frame.inst, cur_val);
@@ -2294,9 +2500,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         };
         let v_u32 = to_u32(inst);
         let mut f = base.refine(self.dom_ref(b, v_u32, m, work), m);
-        if let Some(er) = extra_refs
-            && let Some(ef) = er.get(v_u32)
-        {
+        if let Some(ef) = extra_refs.and_then(|er| er.get(v_u32)) {
             f = f.refine(ef, m);
         }
         f
@@ -2346,10 +2550,13 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         let op = self.view.op(inst);
         let kind = at(self.insts.expr_kinds(), inst, ExprKind::None);
         match kind {
-            ExprKind::None | ExprKind::AcyclicParam => match op {
-                Op::Clz | Op::Ctz | Op::Popcnt => ValFact::from_range(0, u128::from(w), m),
-                _ => ValFact::unknown(m),
-            },
+            ExprKind::None | ExprKind::AcyclicParam => {
+                if matches!(op, Op::Clz | Op::Ctz | Op::Popcnt) {
+                    ValFact::from_range(0, u128::from(w), m)
+                } else {
+                    ValFact::unknown(m)
+                }
+            }
             ExprKind::Freeze | ExprKind::Not | ExprKind::Zext | ExprKind::Sext | ExprKind::Trunc => {
                 let src = to_idx(at(self.insts.op0s(), inst, NONE));
                 let src_w = self.width_of(src);
@@ -2389,7 +2596,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None => ValFact::unknown(1),
                 }
             }
-            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag => {
+            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
+            | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
+            | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
                 let lhs = to_idx(at(self.insts.op0s(), inst, NONE));
                 let rhs = to_idx(at(self.insts.op1s(), inst, NONE));
                 let op_w = self.width_of(lhs);
@@ -2398,13 +2607,14 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 }
                 let fl = self.fact_at_block(b, None, lhs, work);
                 let fr = self.fact_at_block(b, None, rhs, work);
-                let signed = kind == ExprKind::SaddOverflowFlag;
-                match eval_add_overflow_flag(signed, op_w, fl, fr) {
+                match eval_overflow_flag(kind.to_op(), op_w, fl, fr) {
                     Some(ov) => ValFact::constant(u128::from(ov), 1),
                     None => ValFact::unknown(1),
                 }
             }
-            _ => {
+            ExprKind::And | ExprKind::Or | ExprKind::Xor | ExprKind::Shl | ExprKind::Lshr | ExprKind::Ashr
+            | ExprKind::Add | ExprKind::Sub | ExprKind::Mul | ExprKind::Udiv | ExprKind::Urem | ExprKind::Umin
+            | ExprKind::Umax | ExprKind::UaddSat | ExprKind::UsubSat => {
                 let lhs = to_idx(at(self.insts.op0s(), inst, NONE));
                 let rhs = to_idx(at(self.insts.op1s(), inst, NONE));
                 let fa = self.fact_at_block(b, None, lhs, work);
@@ -2433,12 +2643,12 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             }
             out.push(v, tightened, m);
 
-            match self.view.op(idx) {
-                Op::Freeze => {
+            match refinement(self.view.op(idx)) {
+                Refine::Freeze => {
                     v = at(self.view.data, idx, NONE);
                     fact = tightened;
                 }
-                Op::Zext => {
+                Refine::Zext => {
                     let src = at(self.view.data, idx, NONE);
                     let src_w = self.width_of(to_idx(src));
                     if src_w == 0 {
@@ -2462,7 +2672,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         src_m,
                     );
                 }
-                Op::Sext => {
+                Refine::Sext => {
                     let src = at(self.view.data, idx, NONE);
                     let src_w = self.width_of(to_idx(src));
                     if src_w == 0 || src_w > w {
@@ -2506,7 +2716,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     }
                     .tighten(src_m);
                 }
-                Op::Trunc => {
+                Refine::Trunc => {
                     let src = at(self.view.data, idx, NONE);
                     let src_w = self.width_of(to_idx(src));
                     if src_w == 0 || src_w < w {
@@ -2523,7 +2733,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         src_m,
                     );
                 }
-                _ => return,
+                Refine::Other
+                | Refine::Not | Refine::And | Refine::Xor | Refine::Lshr | Refine::Add | Refine::Sub | Refine::Icmp => return,
             }
         }
     }
@@ -2538,15 +2749,15 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             }
             let ty = Ty(at(self.view.tys, idx, 0));
             let flagless = self.view.flags(idx) == Flags::NONE;
-            match self.view.op(idx) {
-                Op::Freeze => {
+            match refinement(self.view.op(idx)) {
+                Refine::Freeze => {
                     cond_v = at(self.view.data, idx, NONE);
                 }
-                Op::Not if flagless && ty == Ty::I1 => {
+                Refine::Not if flagless && ty == Ty::I1 => {
                     cond_v = at(self.view.data, idx, NONE);
                     want_true = !want_true;
                 }
-                Op::Xor if flagless && ty == Ty::I1 => {
+                Refine::Xor if flagless && ty == Ty::I1 => {
                     let pos = to_idx(at(self.view.data, idx, 0));
                     let a = at(self.view.extra, pos, NONE);
                     let b = at(self.view.extra, pos.saturating_add(1), NONE);
@@ -2564,7 +2775,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         break;
                     }
                 }
-                Op::Icmp if flagless => {
+                Refine::Icmp if flagless => {
                     let pos = to_idx(at(self.view.data, idx, 0));
                     let Some(ic) = IntCond::from_word(at(self.view.extra, pos, u32::MAX)) else {
                         break;
@@ -2604,7 +2815,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         want_true = !want_true;
                     }
                 }
-                Op::Trunc if flagless && ty == Ty::I1 => {
+                Refine::Trunc if flagless && ty == Ty::I1 => {
                     let src = at(self.view.data, idx, NONE);
                     let si = to_idx(src);
                     if si >= self.view.len() {
@@ -2636,16 +2847,19 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         break;
                     }
                 }
-                _ => break,
+                Refine::Other
+                | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Xor | Refine::Lshr | Refine::Add
+                | Refine::Sub | Refine::Icmp => break,
             }
         }
         (cond_v, want_true)
     }
 
     /// Derives sound [`ValFact`] refinements implied by taking outgoing edge `edge`.
-    fn derive_edge_refinements(&self, edge: &InEdge, work: &mut u64) -> EdgeRefinements {
+    fn derive_edge_refinements(
+        &self, edge: &InEdge, mut out: EdgeRefinements, work: &mut u64,
+    ) -> EdgeRefinements {
         *work += 1;
-        let mut out = EdgeRefinements::empty();
         let pred = edge.pred;
         let ordinal = edge.ordinal;
         let term = self.view.terminator(Block(pred));
@@ -2662,14 +2876,21 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         }
 
         let br_cond = at(self.view.extra, to_idx(at(self.view.data, term, 0)), NONE);
-        let mut work_q = [(NONE, false); MAX_COND_WORK];
-        set_at(&mut work_q, 0, (br_cond, ordinal == 0));
-        let mut wlen: usize = 1;
-        let mut wi: usize = 0;
+        self.derive_condition(pred, br_cond, ordinal == 0, &mut out, work);
+        out
+    }
 
-        while wi < wlen && wi < MAX_COND_WORK {
-            let (raw_c, raw_true) = at(&work_q, wi, (NONE, false));
-            wi += 1;
+    fn derive_condition(
+        &self, pred: u32, cond: u32, truth: bool, out: &mut EdgeRefinements, work: &mut u64,
+    ) {
+        // DFS keeps at most one pending sibling per level.
+        let mut stack = [(NONE, false, 0usize); MAX_COND_DEPTH + 1];
+        set_at(&mut stack, 0, (cond, truth, 0));
+        let mut len = 1usize;
+        while len > 0 {
+            len -= 1;
+            *work += 1;
+            let (raw_c, raw_true, depth) = at(&stack, len, (NONE, false, 0));
             let (cond_v, want_true) = self.unwrap_bool_cond(pred, raw_c, raw_true, work);
             let idx = to_idx(cond_v);
             if idx >= self.view.len() {
@@ -2688,22 +2909,18 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 let pos = to_idx(at(self.view.data, idx, 0));
                 let a = at(self.view.extra, pos, NONE);
                 let b = at(self.view.extra, pos.saturating_add(1), NONE);
-                if wlen < MAX_COND_WORK {
-                    set_at(&mut work_q, wlen, (a, want_true));
-                    wlen += 1;
-                }
-                if wlen < MAX_COND_WORK {
-                    set_at(&mut work_q, wlen, (b, want_true));
-                    wlen += 1;
+                if depth < MAX_COND_DEPTH {
+                    set_at(&mut stack, len, (b, want_true, depth + 1));
+                    set_at(&mut stack, len + 1, (a, want_true, depth + 1));
+                    len += 2;
                 }
                 continue;
             }
             if op != Op::Icmp || !flagless {
                 continue;
             }
-            self.derive_icmp_refinements(pred, idx, want_true, &mut out, work);
+            self.derive_icmp_refinements(pred, idx, want_true, out, work);
         }
-        out
     }
 
     /// O(1) switch-case scrutinee refinement using the case's `edge.args_start` offset in
@@ -2832,40 +3049,12 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     self.push_refined_value(rhs, ValFact::from_signed_range(smin, fl.srange.hi, wmask), out);
                     self.push_refined_value(lhs, ValFact::from_signed_range(fr.srange.lo, smax, wmask), out);
                 }
-                _ => {}
+                IntCond::Ne => {}
             }
             return;
         };
 
-        // Direct comparison against constant `c`.
-        let smin = signed_min(w);
-        let smax = signed_max(w);
-        let sc = sext(c, w);
-        let direct_opt: Option<ValFact> = match rel {
-            IntCond::Eq => Some(ValFact::constant(c, wmask)),
-            IntCond::Ne => {
-                if c == 0 {
-                    Some(ValFact::from_nonzero(wmask))
-                } else if c == wmask && wmask > 0 {
-                    Some(ValFact::from_range(0, wmask - 1, wmask))
-                } else if sc == smin && smin < smax {
-                    Some(ValFact::from_signed_range(smin + 1, smax, wmask))
-                } else if sc == smax && smin < smax {
-                    Some(ValFact::from_signed_range(smin, smax - 1, wmask))
-                } else {
-                    None
-                }
-            }
-            IntCond::Ult if c > 0 => Some(ValFact::from_range(0, c - 1, wmask)),
-            IntCond::Ule => Some(ValFact::from_range(0, c, wmask)),
-            IntCond::Ugt if c < wmask => Some(ValFact::from_range(c + 1, wmask, wmask)),
-            IntCond::Uge => Some(ValFact::from_range(c, wmask, wmask)),
-            IntCond::Slt if sc > smin => Some(ValFact::from_signed_range(smin, sc - 1, wmask)),
-            IntCond::Sle => Some(ValFact::from_signed_range(smin, sc, wmask)),
-            IntCond::Sgt if sc < smax => Some(ValFact::from_signed_range(sc + 1, smax, wmask)),
-            IntCond::Sge => Some(ValFact::from_signed_range(sc, smax, wmask)),
-            _ => None,
-        };
+        let direct_opt = constant_refinement(rel, c, w);
         if let Some(df) = direct_opt {
             self.push_refined_value(expr, df, out);
         }
@@ -2874,26 +3063,26 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         let upper_opt: Option<u128> = match rel {
             IntCond::Ult if c > 0 => Some(c - 1),
             IntCond::Ule | IntCond::Eq => Some(c),
-            _ => None,
+            IntCond::Ult | IntCond::Ne | IntCond::Ugt | IntCond::Uge
+            | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => None,
         };
         let expr_idx = to_idx(expr);
         if expr_idx >= self.view.len() {
             return;
         }
         if let Some(upper) = upper_opt {
-            match self.view.op(expr_idx) {
-                Op::Sub => {
+            match refinement(self.view.op(expr_idx)) {
+                Refine::Sub => {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
                     let sl = at(self.view.extra, epos, NONE);
                     let sr = at(self.view.extra, epos.saturating_add(1), NONE);
-                    if let Some(sub_c) = self.fact_at_block(pred, None, to_idx(sr), work).is_constant()
-                        && let Some(hi) = sub_c.checked_add(upper)
-                        && hi <= wmask
-                    {
-                        self.push_refined_value(sl, ValFact::from_range(sub_c, hi, wmask), out);
+                    if let Some(sub_c) = self.fact_at_block(pred, None, to_idx(sr), work).is_constant() {
+                        if let Some(hi) = sub_c.checked_add(upper).filter(|&hi| hi <= wmask) {
+                            self.push_refined_value(sl, ValFact::from_range(sub_c, hi, wmask), out);
+                        }
                     }
                 }
-                Op::Add => {
+                Refine::Add => {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
                     let al = at(self.view.extra, epos, NONE);
                     let ar = at(self.view.extra, epos.saturating_add(1), NONE);
@@ -2902,32 +3091,30 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     } else {
                         self.fact_at_block(pred, None, to_idx(al), work).is_constant().map(|k| (ar, k))
                     };
-                    if let Some((inner_x, c_neg)) = pair
-                        && c_neg != 0
-                        && c_neg <= wmask
-                    {
+                    if let Some((inner_x, c_neg)) = pair.filter(|&(_, c)| c != 0 && c <= wmask) {
                         let sub_c = (wmask - c_neg).saturating_add(1);
-                        if let Some(hi) = sub_c.checked_add(upper)
-                            && hi <= wmask
-                        {
+                        if let Some(hi) = sub_c.checked_add(upper).filter(|&hi| hi <= wmask) {
                             self.push_refined_value(inner_x, ValFact::from_range(sub_c, hi, wmask), out);
                         }
                     }
                 }
-                _ => {}
+                Refine::Other
+                | Refine::Freeze | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Xor | Refine::Lshr
+                | Refine::Icmp => {}
             }
         }
 
         // XOR-range identity: propagates BOTH known 1-bits and known 0-bits symmetrically between
         // `a` and `b`, and backward through `Freeze`/`Zext`/`Sext`/`Trunc`.
         let implies_zero = matches!((rel, c), (IntCond::Eq | IntCond::Ule, 0) | (IntCond::Ult, 1));
-        let xor_masks: Option<(u32, u32, u128, u128)> = match self.view.op(expr_idx) {
-            Op::Xor => {
+        let xor_masks: Option<(u32, u32, u128, u128)> = match refinement(self.view.op(expr_idx)) {
+            Refine::Xor => {
                 let (eq_mask, flip_mask) = match rel {
                     IntCond::Eq => (!c & wmask, c & wmask),
                     IntCond::Ult if c > 0 => (hi_mask_for_max(c - 1, w, wmask), 0),
                     IntCond::Ule => (hi_mask_for_max(c, w, wmask), 0),
-                    _ => (0, 0),
+                    IntCond::Ult | IntCond::Ne | IntCond::Ugt | IntCond::Uge
+                    | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => (0, 0),
                 };
                 if eq_mask != 0 || flip_mask != 0 {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
@@ -2938,15 +3125,15 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None
                 }
             }
-            Op::Lshr if implies_zero => {
+            Refine::Lshr if implies_zero => {
                 let epos = to_idx(at(self.view.data, expr_idx, 0));
                 let inner = at(self.view.extra, epos, NONE);
                 let shift = at(self.view.extra, epos.saturating_add(1), NONE);
                 let inner_idx = to_idx(inner);
-                if inner_idx < self.view.len()
-                    && self.view.op(inner_idx) == Op::Xor
-                    && let Some(sc) = self.fact_at_block(pred, None, to_idx(shift), work).is_constant()
-                {
+                if inner_idx < self.view.len() && self.view.op(inner_idx) == Op::Xor {
+                    let Some(sc) = self.fact_at_block(pred, None, to_idx(shift), work).is_constant() else {
+                        return;
+                    };
                     let amount = u32::try_from(sc % u128::from(w)).unwrap_or(0);
                     let eq_mask = if amount == 0 { wmask } else { wmask & !width_mask(amount) };
                     let xpos = to_idx(at(self.view.data, inner_idx, 0));
@@ -2957,7 +3144,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None
                 }
             }
-            Op::And if implies_zero => {
+            Refine::And if implies_zero => {
                 let epos = to_idx(at(self.view.data, expr_idx, 0));
                 let x0 = at(self.view.extra, epos, NONE);
                 let x1 = at(self.view.extra, epos.saturating_add(1), NONE);
@@ -2978,7 +3165,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None
                 }
             }
-            _ => None,
+            Refine::Other
+            | Refine::Freeze | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Lshr
+            | Refine::Add | Refine::Sub | Refine::Icmp => None,
         };
 
         if let Some((a, b, eq_mask, flip_mask)) = xor_masks {
@@ -3023,12 +3212,20 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         }
         self.next_entries.clear();
         {
-            let (_, _, next_spans, next_nrds, blk_flags) = self.block_state.columns_mut();
+            let (_, _, next_spans, next_nrds, blk_flags, _) = self.block_state.columns_mut();
             next_spans.fill((0, 0));
             next_nrds.fill(NONE);
             blk_flags.fill(0);
         }
 
+        let has_assumes = self.view.ops.contains(&Op::Assume.to_byte());
+        if has_assumes {
+            self.block_state.assume_spans_mut().fill((NONE, 0));
+        }
+        let mut assumptions = LinearGuard::new(
+            Vec::new(),
+            move |v: Vec<RefEntry>| with alloc = scratch_alloc { v.free() },
+        );
         let mut param_acc = LinearGuard::new(
             Vec::new(),
             move |v: Vec<(ValFact, bool)>| with alloc = scratch_alloc { v.free() },
@@ -3056,8 +3253,35 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 for edge in edges {
                     let er = if edges.len() == 1 && edge.pred == b && !has_params {
                         EdgeRefinements::empty()
+                    } else if !has_assumes {
+                        self.derive_edge_refinements(edge, EdgeRefinements::empty(), &mut work)
                     } else {
-                        self.derive_edge_refinements(edge, &mut work)
+                        // Cache once per predecessor, even for a many-way switch.
+                        // These facts hold at exit only. Never add them to the
+                        // predecessor's entry span or its instruction facts.
+                        let pi = to_idx(edge.pred);
+                        let (start, len) = at(self.block_state.assume_spans(), pi, (NONE, 0));
+                        let mut out = EdgeRefinements::empty();
+                        if start == NONE {
+                            for inst in self.view.block(Block(edge.pred)) {
+                                work += 1;
+                                if self.view.op(inst) == Op::Assume {
+                                    let cond = at(self.view.data, inst, NONE);
+                                    self.derive_condition(edge.pred, cond, true, &mut out, &mut work);
+                                }
+                            }
+                            let span = (to_u32(assumptions.len()), to_u32(out.len));
+                            set_at(self.block_state.assume_spans_mut(), pi, span);
+                            with alloc = scratch_alloc { assumptions.extend_from_slice(out.entries()); }
+                        } else {
+                            let offset = to_idx(start);
+                            if let Some(entries) = assumptions.get(offset..offset + to_idx(len)) {
+                                for entry in entries {
+                                    out.push(entry.val, entry.fact, width_mask(self.width_of(to_idx(entry.val))));
+                                }
+                            }
+                        }
+                        self.derive_edge_refinements(edge, out, &mut work)
                     };
                     with alloc = scratch_alloc { edge_refs_buf.push(er); }
                 }
@@ -3065,12 +3289,10 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
 
             if targets_only_b {
                 if let [sole] = edges {
-                    if sole.pred != b
-                        && let Some(&er) = edge_refs_buf.first()
-                    {
+                    if let Some(&er) = edge_refs_buf.first().filter(|_| sole.pred != b) {
                         refs = er;
                     }
-                } else if do_multi_pred_refs && let Some((&first, rest)) = edges.split_first() {
+                } else if let Some((&first, rest)) = edges.split_first().filter(|_| do_multi_pred_refs) {
                     let first_er_opt = edge_refs_buf.first().filter(|er| !er.is_empty());
                     let mut cands = [NONE; MAX_EDGE_REFS * 2];
                     let mut n_cands: usize = 0;
@@ -3180,7 +3402,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 if idom_b != NONE { self.nearest_ref_dom_of(idom_b) } else { NONE }
             };
             {
-                let (_, _, next_spans, next_nrds, blk_flags) = self.block_state.columns_mut();
+                let (_, _, next_spans, next_nrds, blk_flags, _) = self.block_state.columns_mut();
                 set_at(next_spans, b_idx, (start, rlen));
                 set_at(next_nrds, b_idx, nrd);
                 if let Some(slot) = blk_flags.get_mut(b_idx) {
@@ -3293,7 +3515,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         }
 
         {
-            let (cur_spans, cur_nrds, next_spans, next_nrds, _) = self.block_state.columns_mut();
+            let (cur_spans, cur_nrds, next_spans, next_nrds, _, _) = self.block_state.columns_mut();
             for (dst, &src) in cur_spans.iter_mut().zip(next_spans.iter()) {
                 *dst = src;
             }
@@ -3345,9 +3567,16 @@ impl<'id> ValueInfo<'id> {
 
         {
             let (base_fact, op0, op1, op2, _, expr_kind, widths, stable) = insts.columns_mut();
+            // Unlike a saved SSA value, a poll argument is supplied anew on
+            // resume. Even a dominating condition cannot refine it across polls.
+            let rebound = if blocks > 0 && view.ops.contains(&Op::Suspend.to_byte()) {
+                view.params(Block(0))
+            } else {
+                0..0
+            };
             for inst in 0..len {
                 let op = view.op(inst);
-                if op == Op::Uninit {
+                if op == Op::Uninit || rebound.contains(&inst) {
                     set_at(stable, inst, false);
                 }
                 let ty = Ty(at(view.tys, inst, 0));
@@ -3463,6 +3692,7 @@ impl<'id> ValueInfo<'id> {
                     cur_nearest_ref_dom: NONE,
                     next_span: (0u32, 0u32),
                     next_nearest_ref_dom: NONE,
+                    assume_span: (NONE, 0),
                     flags: 0,
                 },
                 blocks,
@@ -3539,7 +3769,7 @@ impl<'id> ValueInfo<'id> {
                 }
             }
             {
-                let (cur_spans, cur_nrds, _, _, _) = analyzer.block_state.columns_mut();
+                let (cur_spans, cur_nrds, _, _, _, _) = analyzer.block_state.columns_mut();
                 cur_spans.fill((0, 0));
                 cur_nrds.fill(NONE);
             }
@@ -3587,7 +3817,7 @@ impl<'id> ValueInfo<'id> {
             if analyzer.cur_entries.is_empty() {
                 Vec::new()
             } else {
-                with alloc = scratch_alloc { Vec::from_elem(0u64, len.div_ceil(64)) }
+                with alloc = scratch_alloc { Vec::from_elem(0u64, crate::arith::ceil_div_usize(len, 64)) }
             },
             move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
@@ -3667,8 +3897,23 @@ impl<'id> ValueInfo<'id> {
                             p = next_p;
                         }
                         let m = width_mask(u32::from(at(widths, v, 0)));
+                        // Merge two consecutive equal-length jumps plus the new edge.
+                        // This skew binary decomposition costs one link per entry and
+                        // lets queries skip entire expired subtrees in logarithmic time.
+                        let mut jump_rel = p;
+                        let mut jump_len = u32::from(p != NONE);
                         let cum_fact = if p != NONE {
                             let pe = at(val_ref_entries.as_slice(), start + to_idx(p), ValRefEntry::EMPTY);
+                            if pe.jump_rel != NONE {
+                                if let Some(mid) = start.checked_add(to_idx(pe.jump_rel))
+                                    .and_then(|i| val_ref_entries.get(i))
+                                {
+                                    if mid.jump_len == pe.jump_len {
+                                        jump_rel = mid.jump_rel;
+                                        jump_len = 1 + 2 * pe.jump_len;
+                                    }
+                                }
+                            }
                             pe.fact.refine(entry.fact, m)
                         } else {
                             entry.fact.tighten(m)
@@ -3676,7 +3921,7 @@ impl<'id> ValueInfo<'id> {
                         set_at(
                             val_ref_entries.as_mut_slice(),
                             start + count,
-                            ValRefEntry { tin: b_tin, tout: b_tout, parent_rel: p, fact: cum_fact },
+                            ValRefEntry { tin: b_tin, tout: b_tout, parent_rel: p, jump_rel, jump_len, fact: cum_fact },
                         );
                         set_at(val_top, v, to_u32(count));
                         set_at(val_fill, v, to_u32(count + 1));
@@ -3711,14 +3956,7 @@ impl<'id> ValueInfo<'id> {
         view: View<'_>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> &'s Self {
-        if slot.is_none() {
-            let info = Self::analyze(view, alloc);
-            replace_linear(slot, Some(info)).drop_with(alloc);
-        }
-        match slot.as_ref() {
-            Some(info) => info,
-            None => unreachable!("slot was just populated"),
-        }
+        slot.get_or_insert_with(|| Self::analyze(view, alloc))
     }
 
     /// Consumes `self`, freeing all owned SoA and CSR buffers in `alloc` (panic-safe).
@@ -3748,6 +3986,17 @@ impl<'id> ValueInfo<'id> {
     fn value_has_ref(&self, val: usize) -> bool {
         let word = at(&self.has_ref, val >> 6, 0u64);
         (word & (1u64 << (val & 63))) != 0
+    }
+
+    /// Only field one of a checked scalar pair decodes to an overflow flag.
+    pub(super) fn overflow_operands(&self, inst: usize) -> Option<(Op, u32, u32, u32)> {
+        let op = self.insts.expr_kinds().get(inst)?.to_op();
+        let Transfer::Overflow(..) = transfer(op) else {
+            return None;
+        };
+        let lhs = *self.insts.op0s().get(inst)?;
+        let rhs = *self.insts.op1s().get(inst)?;
+        Some((op, self.width_of(to_idx(lhs)), lhs, rhs))
     }
 
     /// `true` when full dominator + abstract-interpretation analysis ran (i.e., `base_fact`
@@ -3800,6 +4049,12 @@ impl<'id> ValueInfo<'id> {
             };
             if entry.tout >= b_tout {
                 return entry.fact;
+            }
+            // A jump is safe only when its endpoint also fails to contain b.
+            let jump = to_idx(entry.jump_rel);
+            if jump < idx && slice.get(jump).is_some_and(|target| target.tout < b_tout) {
+                idx = jump;
+                continue;
             }
             let parent = entry.parent_rel;
             if parent == NONE {
@@ -3971,7 +4226,9 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ValueInfo<'id
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{BrandedAlloc, LinearGuard, testing::TestHeap, with_brand};
+    use crate::simplify::must_ok;
+    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, testing::TestHeap};
+    use crate::{GuardedVec, simplify::scratch_vec};
 
     use super::{ConstRange, KnownBits, ValFact, ValueInfo, eval_icmp_facts, eval_op_fact, width_mask};
     use crate::{
@@ -4020,10 +4277,9 @@ mod tests {
         let mret = b.iconst(Ty::I32, 0);
         b.ret(&[mret]);
 
-        let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        let func = must_ok(b.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
             assert!(info.is_nonzero(hit, a.index()));
             assert_ne!(info.known_bits(hit, a.index()).ones & 0x40_0000, 0);
@@ -4058,10 +4314,9 @@ mod tests {
         bn.begin(mn);
         bn.ret(&[zn]);
 
-        let func_n = bn.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+        let func_n = must_ok(bn.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_nonzero(hn, an.index()));
             assert_eq!(info_n.eval_icmp(hn, IntCond::Eq, an.index(), zn.index()), None);
         });
@@ -4086,10 +4341,9 @@ mod tests {
         bl.begin(ml);
         bl.ret(&[zl]);
 
-        let func_l = bl.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info_l = LinearGuard::new(ValueInfo::analyze(func_l.view(), &balloc), |v| v.free(&balloc));
+        let func_l = must_ok(bl.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info_l = LinearGuard::new(ValueInfo::analyze(func_l.view(), balloc), |v| v.free(balloc));
             assert!(info_l.is_nonzero(hl, al.index()));
             assert_ne!(info_l.known_bits(hl, al.index()).ones & 0x40_0000, 0);
             assert!(!info_l.is_nonzero(ml, al.index()));
@@ -4132,10 +4386,9 @@ mod tests {
         let mret = b.iconst(Ty::I32, 0);
         b.ret(&[mret]);
 
-        let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        let func = must_ok(b.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
             assert!(info.is_nonzero(hit, prev_entry.index()));
             assert_ne!(info.known_bits(hit, prev_entry.index()).ones & 0x40_0000, 0);
             assert_eq!(info.eval_icmp(hit, IntCond::Eq, prev_entry.index(), zero.index()), Some(false));
@@ -4164,10 +4417,9 @@ mod tests {
         let zn = bn.iconst(Ty::I32, 0);
         bn.ret(&[merged]);
 
-        let func_n = bn.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+        let func_n = must_ok(bn.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_nonzero(hn, merged.index()));
             assert_eq!(info_n.eval_icmp(hn, IntCond::Eq, merged.index(), zn.index()), None);
         });
@@ -4200,10 +4452,9 @@ mod tests {
         b.begin(unguarded);
         b.ret(&[sel]);
 
-        let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        let func = must_ok(b.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
             assert_eq!(info.max_u64(guarded, offset.index()), Some(7));
             assert_eq!(info.max_u64(guarded, shl.index()), Some(14));
@@ -4212,8 +4463,8 @@ mod tests {
             assert_eq!(info.known_bits(guarded, offset.index()).zeros, !7u128);
 
             // Negative control on `entry` and `unguarded` (no `< 8` guard): upper bound must exceed 64.
-            assert!(info.max_u64(entry, sel.index()).is_none_or(|m| m > 64));
-            assert!(info.max_u64(unguarded, sel.index()).is_none_or(|m| m > 64));
+            assert!(info.max_u64(entry, sel.index()).map_or(true, |m| m > 64));
+            assert!(info.max_u64(unguarded, sel.index()).map_or(true, |m| m > 64));
             // On `unguarded`, `!(offset < 8)` implies `offset >= 8` (nonzero).
             assert!(info.is_nonzero(unguarded, offset.index()));
             assert_eq!(info.range(unguarded, offset.index()).lo, 8);
@@ -4239,10 +4490,9 @@ mod tests {
         b.begin(out_range);
         b.ret(&[c4]);
 
-        let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        let func = must_ok(b.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
             assert_eq!(info.range(in_range, x.index()), ConstRange { lo: 4, hi: 9 });
             assert!(info.is_nonzero(in_range, x.index()));
             assert_eq!(info.max_u64(in_range, x.index()), Some(9));
@@ -4285,10 +4535,9 @@ mod tests {
         b.begin(exit);
         b.ret(&[was_rep]);
 
-        let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        let func = must_ok(b.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
             assert!(info.is_bool_01(header, was_rep.index()));
             assert!(info.is_bool_01(body, was_rep.index()));
@@ -4329,10 +4578,9 @@ mod tests {
         bn.begin(exitn);
         bn.ret(&[rep_bad]);
 
-        let func_n = bn.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+        let func_n = must_ok(bn.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_bool_01(hn, rep_bad.index()));
             assert!(!info_n.is_bool_01_global(rep_bad.index()));
             assert_eq!(info_n.range(hn, rep_bad.index()), ConstRange { lo: 0, hi: 2 });
@@ -4346,9 +4594,11 @@ mod tests {
 
         // Representative 4-bit abstract facts covering constants, ranges, bitmasks, sign splits,
         // and full unknown.
-        let mut facts = blaze_own::Vec::new_in(TestHeap);
+        let heap = Erased::new(TestHeap);
+        let scratch = heap.handle();
+        let mut facts = scratch_vec(0, scratch);
         for c in 0..16u128 {
-            facts.push(ValFact::constant(c, m));
+            with alloc = scratch { facts.push(ValFact::constant(c, m)) };
         }
         for (lo, hi) in [
             (0u128, 1u128),
@@ -4365,7 +4615,7 @@ mod tests {
             (10, 15),
             (12, 14),
         ] {
-            facts.push(ValFact::from_range(lo, hi, m));
+            with alloc = scratch { facts.push(ValFact::from_range(lo, hi, m)) };
         }
         for (zeros, ones) in [
             (!m | 0b0001, 0u128),        // even
@@ -4376,10 +4626,10 @@ mod tests {
             (!m, 0b0101),                // bits 0 and 2 set
             (!m | 0b1010, 0b0001),       // bits 1,3 clear, bit 0 set
         ] {
-            facts.push(ValFact::from_bits(KnownBits { zeros, ones }, m));
+            with alloc = scratch { facts.push(ValFact::from_bits(KnownBits { zeros, ones }, m)) };
         }
         for (slo, shi) in [(-2i128, 2i128), (-4, 3), (-8, 2), (-8, 6), (-7, 7), (-3, -1)] {
-            facts.push(ValFact::from_signed_range(slo, shi, m));
+            with alloc = scratch { facts.push(ValFact::from_signed_range(slo, shi, m)) };
         }
 
         let check_invariants = |f: ValFact, mask: u128, label: &str| {
@@ -4412,8 +4662,8 @@ mod tests {
         ];
 
         for &op in &bin_ops {
-            for &fa in &facts {
-                for &fb in &facts {
+            for &fa in facts.iter() {
+                for &fb in facts.iter() {
                     let res = eval_op_fact(op, w, w, fa, fb, None);
                     check_invariants(res, m, op.name());
                     for a in 0..16u128 {
@@ -4424,7 +4674,9 @@ mod tests {
                             if !fb.contains(b) {
                                 continue;
                             }
-                            let concrete = binary(op, a, b, w).expect("total 4-bit op");
+                            let Ok(concrete) = binary(op, a, b, w) else {
+                                panic!("missing result for {op:?}({a}, {b})");
+                            };
                             assert!(
                                 res.contains(concrete),
                                 "UNSOUND {op:?}({a:#x}, {b:#x}) = {concrete:#x} not in {res:?} for fa={fa:?}, fb={fb:?}"
@@ -4437,7 +4689,7 @@ mod tests {
 
         // Unary `Not`, `Zext` (4->8), `Sext` (4->8), `Trunc` (8->4).
         let m8 = width_mask(8);
-        for &fa in &facts {
+        for &fa in facts.iter() {
             let not_f = eval_op_fact(Op::Not, w, w, fa, ValFact::UNKNOWN_ANY, None);
             check_invariants(not_f, m, "not");
             let zext_f = eval_op_fact(Op::Zext, 8, w, fa, ValFact::UNKNOWN_ANY, None);
@@ -4448,9 +4700,9 @@ mod tests {
                 if !fa.contains(a) {
                     continue;
                 }
-                assert!(not_f.contains(unary(Op::Not, a, w)));
-                assert!(zext_f.contains(convert(Op::Zext, a, w, 8)));
-                assert!(sext_f.contains(convert(Op::Sext, a, w, 8)));
+                assert!(unary(Op::Not, a, w).is_some_and(|v| not_f.contains(v)));
+                assert!(convert(Op::Zext, a, w, 8).is_some_and(|v| zext_f.contains(v)));
+                assert!(convert(Op::Sext, a, w, 8).is_some_and(|v| sext_f.contains(v)));
             }
         }
 
@@ -4470,14 +4722,14 @@ mod tests {
                 if !fa.contains(a) {
                     continue;
                 }
-                assert!(trunc_f.contains(convert(Op::Trunc, a, 8, w)));
+                assert!(convert(Op::Trunc, a, 8, w).is_some_and(|v| trunc_f.contains(v)));
             }
         }
 
         // Exhaustive soundness check of `eval_icmp_facts` across all 10 `IntCond`s.
         for &cond in &IntCond::ALL {
-            for &fa in &facts {
-                for &fb in &facts {
+            for &fa in facts.iter() {
+                for &fb in facts.iter() {
                     if let Some(expected) = eval_icmp_facts(cond, w, fa, fb) {
                         for a in 0..16u128 {
                             if !fa.contains(a) {
@@ -4499,11 +4751,14 @@ mod tests {
             }
         }
 
-        // Exhaustive soundness check of `eval_add_overflow_flag` for both `SaddOverflow` and `UaddOverflow`.
-        for (signed, ov_op) in [(true, Op::SaddOverflow), (false, Op::UaddOverflow)] {
-            for &fa in &facts {
-                for &fb in &facts {
-                    if let Some(expected) = super::eval_add_overflow_flag(signed, w, fa, fb) {
+        // Compare each proven flag to every concrete pair represented by the input facts.
+        for ov_op in [
+            Op::SaddOverflow, Op::UaddOverflow, Op::SsubOverflow,
+            Op::UsubOverflow, Op::SmulOverflow, Op::UmulOverflow,
+        ] {
+            for &fa in facts.iter() {
+                for &fb in facts.iter() {
+                    if let Some(expected) = super::eval_overflow_flag(ov_op, w, fa, fb) {
                         for a in 0..16u128 {
                             if !fa.contains(a) {
                                 continue;
@@ -4512,11 +4767,11 @@ mod tests {
                                 if !fb.contains(b) {
                                     continue;
                                 }
-                                let (_, concrete_ov) = crate::arith::overflow(ov_op, a, b, w);
+                                let concrete_ov = crate::arith::overflow(ov_op, a, b, w).map(|(_, flag)| flag);
                                 assert_eq!(
                                     concrete_ov,
-                                    expected,
-                                    "UNSOUND {ov_op:?}({a:#x}, {b:#x}) ov={concrete_ov} != {expected} for fa={fa:?}, fb={fb:?}"
+                                    Some(expected),
+                                    "UNSOUND {ov_op:?}({a:#x}, {b:#x}) ov={concrete_ov:?} != {expected} for fa={fa:?}, fb={fb:?}"
                                 );
                             }
                         }
@@ -4533,20 +4788,176 @@ mod tests {
         b.begin(e);
         let c = b.iconst(Ty::I32, 5);
         b.ret(&[c]);
-        let f = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(f.view(), &balloc), |v| v.free(&balloc));
+        let f = must_ok(b.finish_checked());
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(f.view(), balloc), |v| v.free(balloc));
             assert!(info.dominates(Block(0), Block(0)));
             assert_eq!(info.max_u64(Block(0), c.index()), Some(5));
         });
     }
 
     #[test]
+    fn sub_and_mul_flags_cover_every_four_bit_interval_pair() {
+        // Compute in a wider type so the oracle itself never wraps.
+        for signed in [false, true] {
+            let (min, max) = if signed { (-8i128, 7i128) } else { (0, 15) };
+            let interval = |lo: i128, hi: i128| {
+                if signed {
+                    ValFact::from_signed_range(lo, hi, 15)
+                } else {
+                    ValFact::from_range(must_ok(u128::try_from(lo)), must_ok(u128::try_from(hi)), 15)
+                }
+            };
+            for lo in min..=max {
+                for hi in lo..=max {
+                    let a = interval(lo, hi);
+                    for low in min..=max {
+                        for high in low..=max {
+                            let b = interval(low, high);
+                            let sub = super::eval_sub_overflow_flag(signed, 4, a, b);
+                            let mul = super::eval_mul_overflow_flag(signed, 4, a, b);
+                            for x in lo..=hi {
+                                for y in low..=high {
+                                    if let Some(flag) = sub {
+                                        assert_eq!(flag, !(min..=max).contains(&(x - y)), "{a:?} - {b:?}");
+                                    }
+                                    if let Some(flag) = mul {
+                                        assert_eq!(flag, !(min..=max).contains(&(x * y)), "{a:?} * {b:?}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_flags_reject_mismatched_widths_and_invalid_ranges() {
+        use super::{eval_add_overflow_flag, eval_mul_overflow_flag, eval_sub_overflow_flag};
+
+        // Constructors take masks. Both 15 and 8 have a bit length of four.
+        let neg = u128::from((-120i8).cast_unsigned());
+        let narrow = ValFact::unknown(15);
+        assert_eq!(eval_sub_overflow_flag(true, 8, narrow, ValFact::constant(neg, 8)), None);
+        assert_eq!(eval_mul_overflow_flag(true, 8, narrow, ValFact::constant(10, 8)), None);
+
+        let m = width_mask(8);
+        let wide = ValFact::unknown(width_mask(15));
+        let ten = ValFact::constant(10, m);
+        let zero = ValFact::constant(0, m);
+        assert_eq!(eval_add_overflow_flag(true, 8, ValFact::unknown(m), zero), Some(false));
+        assert_eq!(eval_mul_overflow_flag(true, 8, ValFact::from_range(1, 12, m), ten), Some(false));
+        assert_eq!(eval_sub_overflow_flag(true, 8, wide, ValFact::constant(neg, m)), None);
+        assert_eq!(eval_mul_overflow_flag(true, 8, wide, ten), None);
+
+        let mut high = ten;
+        high.range.hi = m + 1;
+        let mut low_signed = ten;
+        low_signed.srange.lo = -129;
+        let mut high_signed = ten;
+        high_signed.srange.hi = 128;
+        let mut empty = ten;
+        empty.range.lo = 11;
+        let mut empty_signed = ten;
+        empty_signed.srange.hi = 9;
+        let wide_ten = ValFact::constant(10, width_mask(15));
+        for signed in [false, true] {
+            for eval in [eval_add_overflow_flag, eval_sub_overflow_flag, eval_mul_overflow_flag] {
+                assert_eq!(eval(signed, 8, ten, ten), Some(false));
+                for bad in [wide_ten, high, low_signed, high_signed, empty, empty_signed] {
+                    assert_eq!(eval(signed, 8, bad, ten), None);
+                    assert_eq!(eval(signed, 8, ten, bad), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_at_host_width_and_one_bit() {
+        use super::{eval_mul_overflow_flag, eval_sub_overflow_flag};
+
+        let signed = |x| ValFact::from_signed_range(x, x, u128::MAX);
+        let min = signed(i128::MIN);
+        let max = signed(i128::MAX);
+        let one = signed(1);
+        let neg = signed(-1);
+        let two = signed(2);
+        let cross = ValFact::from_signed_range(-2, 2, u128::MAX);
+        assert_eq!(eval_sub_overflow_flag(true, 128, min, one), Some(true));
+        assert_eq!(eval_sub_overflow_flag(true, 128, max, neg), Some(true));
+        assert_eq!(eval_sub_overflow_flag(true, 128, min, min), Some(false));
+        assert_eq!(eval_sub_overflow_flag(true, 128, max, cross), None);
+        assert_eq!(eval_mul_overflow_flag(true, 128, min, neg), Some(true));
+        assert_eq!(eval_mul_overflow_flag(true, 128, min, one), Some(false));
+        assert_eq!(eval_mul_overflow_flag(true, 128, min, two), Some(true));
+        assert_eq!(eval_mul_overflow_flag(true, 128, max, cross), None);
+        assert_eq!(eval_mul_overflow_flag(false, 128, neg, two), Some(true));
+        assert_eq!(eval_mul_overflow_flag(false, 128, neg, one), Some(false));
+        let bit = ValFact::constant(1, 1);
+        let zero = ValFact::constant(0, 1);
+        for is_signed in [true, false] {
+            assert_eq!(eval_mul_overflow_flag(is_signed, 1, bit, bit), Some(is_signed));
+            assert_eq!(eval_sub_overflow_flag(is_signed, 1, zero, bit), Some(true));
+        }
+    }
+
+    #[test]
+    fn assume_refines_both_checked_fields_only_in_successors() {
+        for (op, lo, hi) in [
+            (Op::UaddOverflow, 4, 12), (Op::SaddOverflow, 4, 12),
+            (Op::UsubOverflow, 0, 8), (Op::SsubOverflow, 0, 8),
+            (Op::UmulOverflow, 4, 20), (Op::SmulOverflow, 4, 20),
+        ] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let [entry, left, right] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let x = b.param(Ty::I32);
+            let selector = b.param(Ty::I32);
+            let two = b.iconst(Ty::I32, 2);
+            let ten = b.iconst(Ty::I32, 10);
+            let pair = b.overflow(op, x, two);
+            let result = b.project(pair, 0);
+            let flag = b.project(pair, 1);
+            let lower = b.icmp(IntCond::Uge, x, two);
+            let upper = b.icmp(IntCond::Ule, x, ten);
+            let bounds = b.binary(Op::And, Flags::NONE, lower, upper);
+            let frozen = b.unary(Op::Freeze, Flags::NONE, bounds);
+            let inverted = b.unary(Op::Not, Flags::NONE, frozen);
+            let one = b.iconst(Ty::I1, 1);
+            let restored = b.binary(Op::Xor, Flags::NONE, inverted, one);
+            let wide = b.convert(Op::Zext, Flags::NONE, Ty::I32, restored);
+            let zero = b.iconst(Ty::I32, 0);
+            let valid = b.icmp(IntCond::Ne, wide, zero);
+            b.assume(valid);
+            let split = b.icmp(IntCond::Eq, selector, ten);
+            b.br(Flags::NONE, split, (left, &[]), (right, &[]));
+            b.begin(left);
+            b.ret(&[result]);
+            b.begin(right);
+            b.ret(&[result]);
+            let func = must_ok(b.finish_checked());
+            BrandedAlloc::scope(TestHeap, |balloc| {
+                let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
+                assert_eq!(info.fact_at(entry, flag.index()).is_constant(), None, "{op:?}");
+                for block in [left, right] {
+                    assert_eq!(info.fact_at(block, flag.index()).is_constant(), Some(0), "{op:?}");
+                    assert_eq!(info.range(block, result.index()), ConstRange { lo, hi }, "{op:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
     fn linear_work_on_256_way_switch_and_deep_diamond_cfg() {
         use crate::{Func, Value};
 
-        fn build_switch_cfg(k: usize) -> (Func<TestHeap>, Block, blaze_own::Vec<Block, TestHeap>, Value, Value, Value) {
+        fn build_switch_cfg(k: usize, scratch: Alloc<'_>) -> (Func<TestHeap>, Block, GuardedVec<'_, Block>, Value, Value, Value) {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
             let sig = b.sig(
                 Conv::C,
@@ -4556,9 +4967,9 @@ mod tests {
             );
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
-            let mut case_blks = blaze_own::Vec::with_capacity_in(k, TestHeap);
+            let mut case_blks = scratch_vec(k, scratch);
             for _ in 0..k {
-                case_blks.push(b.create_block(BlockKind::Normal));
+                with alloc = scratch { case_blks.push(b.create_block(BlockKind::Normal)) };
             }
             let default_blk = b.create_block(BlockKind::Normal);
             let merge = b.create_block(BlockKind::Normal);
@@ -4575,10 +4986,10 @@ mod tests {
             let d3 = b.binary(Op::Add, Flags::NONE, d2, d1);
             let d4 = b.binary(Op::Add, Flags::NONE, d3, d2);
             let d5 = b.binary(Op::Add, Flags::NONE, d4, d3);
-            let mut cases = blaze_own::Vec::with_capacity_in(k, TestHeap);
+            let mut cases = scratch_vec(k, scratch);
             for (i, &cb) in case_blks.iter().enumerate() {
                 let cv = u128::try_from(i).unwrap_or(0);
-                cases.push((cv, (cb, &[][..])));
+                with alloc = scratch { cases.push((cv, (cb, &[][..]))) };
             }
             b.switch(scrutinee, (default_blk, &[]), &cases);
 
@@ -4614,15 +5025,17 @@ mod tests {
             );
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
-            let mut heads = blaze_own::Vec::with_capacity_in(depth + 1, TestHeap);
-            let mut lefts = blaze_own::Vec::with_capacity_in(depth, TestHeap);
-            let mut rights = blaze_own::Vec::with_capacity_in(depth, TestHeap);
+            let heap = Erased::new(TestHeap);
+            let scratch = heap.handle();
+            let mut heads = scratch_vec(depth + 1, scratch);
+            let mut lefts = scratch_vec(depth, scratch);
+            let mut rights = scratch_vec(depth, scratch);
             for _ in 0..depth {
-                heads.push(b.create_block(BlockKind::Normal));
-                lefts.push(b.create_block(BlockKind::Normal));
-                rights.push(b.create_block(BlockKind::Normal));
+                with alloc = scratch { heads.push(b.create_block(BlockKind::Normal)) };
+                with alloc = scratch { lefts.push(b.create_block(BlockKind::Normal)) };
+                with alloc = scratch { rights.push(b.create_block(BlockKind::Normal)) };
             }
-            heads.push(b.create_block(BlockKind::Normal));
+            with alloc = scratch { heads.push(b.create_block(BlockKind::Normal)) };
             let cold = b.create_block(BlockKind::Normal);
 
             b.begin(entry);
@@ -4690,10 +5103,11 @@ mod tests {
         }
 
         // Measure 64-way vs 256-way switch (4x scale).
-        let (f_sw64, _, _, _, _, _) = build_switch_cfg(64);
-        let work_sw64 = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let vi_sw64 = LinearGuard::new(ValueInfo::analyze(f_sw64.view(), &balloc), |v| v.free(&balloc));
+        let heap = Erased::new(TestHeap);
+        let scratch = heap.handle();
+        let (f_sw64, _, _, _, _, _) = build_switch_cfg(64, scratch);
+        let work_sw64 = BrandedAlloc::scope(TestHeap, |balloc| {
+            let vi_sw64 = LinearGuard::new(ValueInfo::analyze(f_sw64.view(), balloc), |v| v.free(balloc));
             let mut q_sw64 = 0u64;
             for blk in 0..f_sw64.view().blocks() {
                 let block = Block(u32::try_from(blk).unwrap_or(0));
@@ -4704,10 +5118,9 @@ mod tests {
             vi_sw64.analyze_work().saturating_add(q_sw64)
         });
 
-        let (f_sw256, entry_sw, cases_sw, scrut_sw, d5_sw, _) = build_switch_cfg(256);
-        let work_sw256 = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let vi_sw256 = LinearGuard::new(ValueInfo::analyze(f_sw256.view(), &balloc), |v| v.free(&balloc));
+        let (f_sw256, entry_sw, cases_sw, scrut_sw, d5_sw, _) = build_switch_cfg(256, scratch);
+        let work_sw256 = BrandedAlloc::scope(TestHeap, |balloc| {
+            let vi_sw256 = LinearGuard::new(ValueInfo::analyze(f_sw256.view(), balloc), |v| v.free(balloc));
             let mut q_sw256 = 0u64;
             for blk in 0..f_sw256.view().blocks() {
                 let block = Block(u32::try_from(blk).unwrap_or(0));
@@ -4743,9 +5156,8 @@ mod tests {
 
         // Measure 64-deep vs 256-deep diamond CFG (4x scale; 256-deep has ~770 blocks, depth > 256).
         let (f_d64, _, _, _, _, _, _) = build_deep_diamond_cfg(64);
-        let work_d64 = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let vi_d64 = LinearGuard::new(ValueInfo::analyze(f_d64.view(), &balloc), |v| v.free(&balloc));
+        let work_d64 = BrandedAlloc::scope(TestHeap, |balloc| {
+            let vi_d64 = LinearGuard::new(ValueInfo::analyze(f_d64.view(), balloc), |v| v.free(balloc));
             let mut q_d64 = 0u64;
             for blk in 0..f_d64.view().blocks() {
                 let block = Block(u32::try_from(blk).unwrap_or(0));
@@ -4757,9 +5169,8 @@ mod tests {
         });
 
         let (f_d256, h0, l0, h256, x_d, c100_d, g3_d) = build_deep_diamond_cfg(256);
-        let work_d256 = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let vi_d256 = LinearGuard::new(ValueInfo::analyze(f_d256.view(), &balloc), |v| v.free(&balloc));
+        let work_d256 = BrandedAlloc::scope(TestHeap, |balloc| {
+            let vi_d256 = LinearGuard::new(ValueInfo::analyze(f_d256.view(), balloc), |v| v.free(balloc));
             let mut q_d256 = 0u64;
             for blk in 0..f_d256.view().blocks() {
                 let block = Block(u32::try_from(blk).unwrap_or(0));

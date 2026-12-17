@@ -15,16 +15,16 @@
 
 #![blaze::sans_io]
 
-use core::{alloc::Allocator, cell::RefCell, fmt, fmt::Write as _};
+use core::{alloc::Allocator, cell::RefCell, fmt};
 
 use blaze_own::{
-    String, Vec,
+    Erased, String, Vec, cap,
     planted::{NoPlant, Planted, Plants},
 };
 
 use crate::{
     Cursor, FromValue, Map, ShapeError, Step, Value,
-    path::closest,
+    path::Asked,
     write_step,
 };
 
@@ -107,28 +107,33 @@ impl<T, A: Allocator> Decoded<T, A> {
             return out;
         }
         let mut path = String::new_in(alloc.clone());
-        let mut stack: Vec<(&Map<A>, usize, usize), A> = Vec::new_in(alloc.clone());
-        stack.push((&self.unknown, 0, 0));
-        while let Some((map, idx, saved_len)) = stack.last_mut() {
-            if let Some((key, val)) = map.entry_at(*idx) {
-                *idx += 1;
-                let before_len = path.len();
-                let has_prefix = before_len > 0;
-                if write_step(&mut path, Step::Key(key), has_prefix).is_err() {
-                    unreachable!("writing into a `String` does not fail");
-                }
-                if let Value::Map(sub) = val {
-                    if !sub.is_empty() {
-                        stack.push((sub, 0, before_len));
-                        continue;
+        let output = &alloc;
+        let storage = Erased::new(output);
+        with alloc = storage.handle() {
+            let mut stack = cap::Vec::<(&Map<A>, usize, usize)>::new();
+            stack.push((&self.unknown, 0, 0));
+            while let Some((map, idx, saved_len)) = stack.last_mut() {
+                if let Some((key, val)) = map.entry_at(*idx) {
+                    *idx += 1;
+                    let before_len = path.len();
+                    let has_prefix = before_len > 0;
+                    if write_step(&mut path, Step::Key(key), has_prefix).is_err() {
+                        path.truncate(before_len);
+                        path.push_str("<could not format key>");
                     }
+                    if let Value::Map(sub) = val {
+                        if !sub.is_empty() {
+                            stack.push((sub, 0, before_len));
+                            continue;
+                        }
+                    }
+                    out.push(String::from_str_in(path.as_str(), output.clone()));
+                    path.truncate(before_len);
+                } else {
+                    let restore = *saved_len;
+                    stack.pop();
+                    path.truncate(restore);
                 }
-                out.push(String::from_str_in(path.as_str(), alloc.clone()));
-                path.truncate(before_len);
-            } else {
-                let restore = *saved_len;
-                stack.pop();
-                path.truncate(restore);
             }
         }
         out
@@ -176,12 +181,13 @@ pub trait FromValueLossy<A: Allocator + Clone>: Sized {
     fn from_value_lossy(cursor: &Cursor<'_, '_, A>) -> Result<Decoded<Self, A>, ShapeError<A>>;
 }
 
-/// Reads `T` strictly: every unknown key, wrong kind, out-of-range integer, or unknown variant is
-/// refused with a [`ShapeError`] naming the path.
+/// Reads `T` strictly. Struct readers reject unknown keys even in nested calls to
+/// [`Cursor::fields_allowing_extra`] or [`Cursor::fields_lossy`]. A custom [`FromValue`]
+/// reading a raw map directly is responsible for validating its own schema.
 pub fn decode_strict<T: FromValue<A>, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
 ) -> Result<T, ShapeError<A>> {
-    T::from_value(cursor)
+    T::from_value(&cursor.strict())
 }
 
 /// Reads `T` lossily: returns a [`Decoded`] that surfaces every unconsumed key (with its exact
@@ -194,11 +200,9 @@ pub fn decode_lossy<T: FromValueLossy<A>, A: Allocator + Clone>(
 
 struct LossyState<A: Allocator> {
     /// Field names asked for, in order asked.
-    asked: Vec<&'static str, A>,
-    /// Preserved unknown sub-maps merged up from nested lossy struct reads.
-    nested_unknown: Map<A>,
-    /// Dotted paths of defaulted fields (both at this level and from nested structs).
-    defaulted: Vec<String<A>, A>,
+    asked: Asked<A>,
+    /// Accumulate the output metadata while the reader is still constructing its value.
+    metadata: Decoded<(), A>,
 }
 
 /// A map being read as a struct inside [`Cursor::fields_lossy`]: required fields are strict,
@@ -219,23 +223,19 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
             cursor,
             map,
             state: RefCell::new(LossyState {
-                asked: Vec::new_in(alloc.clone()),
-                nested_unknown: Map::new_in(alloc.clone()),
-                defaulted: Vec::new_in(alloc),
+                asked: Asked::new(alloc.clone()),
+                metadata: Decoded::exact((), alloc),
             }),
         })
     }
 
     fn ask(&self, key: &'static str) {
-        let mut state = self.state.borrow_mut();
-        if !state.asked.iter().any(|name| *name == key) {
-            state.asked.push(key);
-        }
+        self.state.borrow_mut().asked.ask(key);
     }
 
     fn record_defaulted(&self, key: &str) {
         let path = self.cursor.at().key(key).render_in(self.cursor.alloc().clone());
-        self.state.borrow_mut().defaulted.push(path);
+        self.state.borrow_mut().metadata.defaulted.push(path);
     }
 
     /// Merges a child [`Decoded`]'s `unknown` and `defaulted` into this struct's accumulator
@@ -245,17 +245,17 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
         let alloc = self.cursor.alloc().clone();
         let mut state = self.state.borrow_mut();
         if !child.unknown.is_empty() {
-            if let Some(Value::Map(existing)) = state.nested_unknown.get_mut(key) {
+            if let Some(Value::Map(existing)) = state.metadata.unknown.get_mut(key) {
                 merge_unknown_into(existing, &child.unknown, alloc.clone());
             } else {
-                state.nested_unknown.insert(
+                state.metadata.unknown.insert(
                     String::from_str_in(key, alloc),
                     Value::Map(child.unknown),
                 );
             }
         }
         for path in child.defaulted {
-            state.defaulted.push(path);
+            state.metadata.defaulted.push(path);
         }
         child.value
     }
@@ -264,19 +264,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     /// [`Shape::Missing`](crate::Shape::Missing) note names it.
     pub fn cursor(&self, key: &'static str) -> Result<Cursor<'v, '_, A>, ShapeError<A>> {
         self.ask(key);
-        self.cursor.field(key).map_err(|mut error| {
-            let near = self
-                .map
-                .iter()
-                .map(|(k, _)| k)
-                .find(|k| closest(k, core::iter::once(key)).is_some());
-            if let Some(near) = near {
-                if write!(error.note, "found unknown field {near:?}").is_err() {
-                    unreachable!("writing into a `String` does not fail");
-                }
-            }
-            error
-        })
+        self.cursor.field(key).map_err(|error| error.with_missing_hint(self.map, key))
     }
 
     /// The field `key`, if present.
@@ -285,18 +273,20 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
         self.cursor.field_opt(key)
     }
 
+    /// Plain `FromValue` readers have no channel to return nested unknowns.
+    /// Reject extras there and use `req_lossy` for preservation.
     /// A required field read strictly as `T`; missing is refused with
     /// [`Shape::Missing`](crate::Shape::Missing).
     pub fn req<T: FromValue<A>>(&self, key: &'static str) -> Result<T, ShapeError<A>> {
-        self.cursor(key)?.get()
+        decode_strict(&self.cursor(key)?)
     }
 
     /// An optional field read as `Option<T>`; returns `Ok(None)` when missing or null without
     /// recording a default.
     pub fn opt<T: FromValue<A>>(&self, key: &'static str) -> Result<Option<T>, ShapeError<A>> {
         match self.cursor_opt(key)? {
-            Some(field) if !field.is_null() => field.get().map(Some),
-            _ => Ok(None),
+            Some(field) if !field.is_null() => decode_strict(&field).map(Some),
+            Some(_) | None => Ok(None),
         }
     }
 
@@ -309,8 +299,8 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
         default_fn: impl FnOnce() -> T,
     ) -> Result<T, ShapeError<A>> {
         match self.cursor_opt(key)? {
-            Some(field) if !field.is_null() => field.get(),
-            _ => {
+            Some(field) if !field.is_null() => decode_strict(&field),
+            Some(_) | None => {
                 self.record_defaulted(key);
                 Ok(default_fn())
             }
@@ -335,7 +325,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     ) -> Result<Option<T>, ShapeError<A>> {
         let child = match self.cursor_opt(key)? {
             Some(field) if !field.is_null() => Some(T::from_value_lossy(&field)?),
-            _ => None,
+            Some(_) | None => None,
         };
         Ok(child.map(|decoded| self.merge_child(key, decoded)))
     }
@@ -350,7 +340,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     ) -> Result<T, ShapeError<A>> {
         let child = match self.cursor_opt(key)? {
             Some(field) if !field.is_null() => Some(T::from_value_lossy(&field)?),
-            _ => None,
+            Some(_) | None => None,
         };
         match child {
             Some(decoded) => Ok(self.merge_child(key, decoded)),
@@ -366,42 +356,45 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     /// unknown versions.
     pub fn version_str(&self, key: &'static str, allowed: &[&str]) -> Result<&'v str, ShapeError<A>> {
         let field = self.cursor(key)?;
-        let _ = field.one_of(allowed)?;
+        field.one_of(allowed)?;
         field.text()
     }
 
     fn finish<T>(self, value: T, plant: impl Planted<LossyPlant>) -> Decoded<T, A> {
-        let alloc = self.cursor.alloc().clone();
+        let output = self.cursor.alloc();
         let mut state = self.state.into_inner();
-        let mut unknown = Map::new_in(alloc.clone());
+        let storage = Erased::new(output);
+        let mut unknown = Map::new_in(output.clone());
+        with alloc = storage.handle() {
+            let mut pending = cap::Vec::new();
 
-        for (key, val) in self.map.iter() {
-            if !state.asked.iter().any(|name| *name == key) {
-                if !plant.has(LossyPlant::DropUnknownFields) {
-                    unknown.insert(
-                        String::from_str_in(key, alloc.clone()),
-                        val.copy_in(alloc.clone()),
-                    );
+            for (key, val) in self.map.iter() {
+                if !state.asked.contains(key) {
+                    if !plant.has(LossyPlant::DropUnknownFields) {
+                        let entry = (String::from_str_in(key, output.clone()), val.copy_in(output.clone()));
+                        pending.push(entry);
+                    }
+                } else if let Some(child) = state.metadata.unknown.get_mut(key) {
+                    let moved = core::mem::replace(child, Value::Null);
+                    let name = String::from_str_in(key, output.clone());
+                    pending.push((name, moved));
                 }
-            } else if let Some(child_unknown) = state.nested_unknown.remove(key) {
-                unknown.insert(String::from_str_in(key, alloc.clone()), child_unknown);
             }
-        }
-        // Preserve any nested unknown entry merged under a key not directly in `self.map`.
-        for (key, val) in state.nested_unknown.iter() {
-            if !unknown.contains_key(key) {
-                unknown.insert(
-                    String::from_str_in(key, alloc.clone()),
-                    val.copy_in(alloc.clone()),
-                );
+            // Preserve any nested unknown entry merged under a key not directly in `self.map`.
+            for (key, val) in state.metadata.unknown.iter() {
+                if !self.map.contains_key(key) {
+                    let entry = (String::from_str_in(key, output.clone()), val.copy_in(output.clone()));
+                    pending.push(entry);
+                }
             }
+            unknown.append_disjoint(&mut pending);
         }
 
         if plant.has(LossyPlant::DropDefaultedPath) {
-            let _ = state.defaulted.pop();
+            drop(state.metadata.defaulted.pop());
         }
 
-        Decoded { value, unknown, defaulted: state.defaulted }
+        Decoded { value, unknown, defaulted: state.metadata.defaulted }
     }
 }
 
@@ -430,6 +423,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<Decoded<T, A>, E> {
         let fields = LossyFields::new(self)?;
         let value = read(&fields)?;
+        self.check_lossy_fields(fields.map, &fields.state.borrow().asked)?;
         Ok(fields.finish(value, plant))
     }
 }
@@ -454,31 +448,36 @@ pub fn merge_unknown_into_planted<A: Allocator + Clone>(
     if unknown.is_empty() {
         return;
     }
-    let mut stack: Vec<(&mut Map<A>, &Map<A>), A> = Vec::new_in(alloc.clone());
-    stack.push((map, unknown));
-    while let Some((dst, src)) = stack.pop() {
-        let existing = dst.len();
-        for (key, src_val) in src.iter() {
-            if !dst.contains_key(key) {
-                dst.insert(
-                    String::from_str_in(key, alloc.clone()),
-                    src_val.copy_in(alloc.clone()),
-                );
-            } else if plant.has(LossyPlant::OverwriteOnMerge)
-                && !matches!((dst.get(key), src_val), (Some(Value::Map(_)), Value::Map(_)))
-            {
-                dst.insert(
-                    String::from_str_in(key, alloc.clone()),
-                    src_val.copy_in(alloc.clone()),
-                );
+    let output = &alloc;
+    let storage = Erased::new(output);
+    with alloc = storage.handle() {
+        let mut stack = cap::Vec::<(&mut Map<A>, &Map<A>)>::new();
+        stack.push((map, unknown));
+        // append_disjoint drains this buffer, so every level can reuse its capacity.
+        let mut pending = cap::Vec::new();
+        while let Some((dst, src)) = stack.pop() {
+            let existing = dst.len();
+            for (key, src_val) in src.iter() {
+                if !dst.contains_key(key) {
+                    let entry = (String::from_str_in(key, output.clone()), src_val.copy_in(output.clone()));
+                    pending.push(entry);
+                } else if plant.has(LossyPlant::OverwriteOnMerge)
+                    && !matches!((dst.get(key), src_val), (Some(Value::Map(_)), Value::Map(_)))
+                {
+                    dst.insert(
+                        String::from_str_in(key, output.clone()),
+                        src_val.copy_in(output.clone()),
+                    );
+                }
             }
-        }
-        // Only descend into entries that already existed in `dst` before the inserts above.
-        for (key, dst_val) in Map::values_mut(dst).take(existing) {
-            if let Value::Map(dst_child) = dst_val {
-                if let Some(Value::Map(src_child)) = src.get(key) {
-                    if !src_child.is_empty() {
-                        stack.push((dst_child, src_child));
+            dst.append_disjoint(&mut pending);
+            // Only descend into entries that already existed in `dst` before the inserts above.
+            for (key, dst_val) in Map::values_mut(dst).take(existing) {
+                if let Value::Map(dst_child) = dst_val {
+                    if let Some(Value::Map(src_child)) = src.get(key) {
+                        if !src_child.is_empty() {
+                            stack.push((dst_child, src_child));
+                        }
                     }
                 }
             }
@@ -498,19 +497,8 @@ pub fn decode_versioned_str<'v, A: Allocator + Clone>(
     allowed: &[&str],
 ) -> Result<&'v str, ShapeError<A>> {
     let map = cursor.map()?;
-    let field = cursor.field(key).map_err(|mut error| {
-        let near = map
-            .iter()
-            .map(|(k, _)| k)
-            .find(|k| closest(k, core::iter::once(key)).is_some());
-        if let Some(near) = near {
-            if write!(error.note, "found unknown field {near:?}").is_err() {
-                unreachable!("writing into a `String` does not fail");
-            }
-        }
-        error
-    })?;
-    let _ = field.one_of(allowed)?;
+    let field = cursor.field(key).map_err(|error| error.with_missing_hint(map, key))?;
+    field.one_of(allowed)?;
     field.text()
 }
 
@@ -589,7 +577,7 @@ impl<T, A: Allocator> IsolatedList<T, A> {
     }
 
     pub fn ok_count(&self) -> usize {
-        self.items.len() - self.degraded_count
+        self.items.len().saturating_sub(self.degraded_count)
     }
 
     pub fn degraded_count(&self) -> usize {
@@ -642,7 +630,7 @@ where
 {
     let list = cursor.list()?;
     let alloc = cursor.alloc().clone();
-    let mut items = Vec::with_capacity_in(list.len(), alloc.clone());
+    let mut items = Vec::with_capacity_in(list.len().min(crate::map::INITIAL_ITEMS), alloc.clone());
     let mut degraded_count = 0usize;
     let mut index = 0usize;
     cursor.each(|item_cursor| {

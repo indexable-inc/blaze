@@ -2,6 +2,7 @@
 //! individual CrateScope and ImplBucket keys for their existing record readers.
 //! Signatures share a constructor/semantic-dependency record within each shard.
 
+use bstd::int::idx;
 use blaze_build::compiled_world::{ItemShardView, ShardId, item_key_from_content_id, shard_count_for_items, shard_index_for_key};
 use blaze_drive::record::{Stored, WholeView};
 use blaze_drive::{Key, Kind, Locate, Name, Part};
@@ -23,7 +24,10 @@ fn item_key(name: Name) -> ItemKey {
     let id = match name.kind {
         Kind::CrateScope => ContentId::of("blaze-cli shard scope", &name.subject.0),
         Kind::ImplBucket => ContentId::of("blaze-cli shard impl tables", &name.subject.0),
-        _ => name.subject,
+        Kind::Signature | Kind::BodyCheck | Kind::Units | Kind::UnitGraph | Kind::Fetch
+        | Kind::FileItems | Kind::ModuleScope | Kind::Group | Kind::Expansion | Kind::Code
+        | Kind::Test | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script
+        | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => name.subject,
     };
     item_key_from_content_id(id)
 }
@@ -89,9 +93,11 @@ impl<'m> Standing<'_, 'm> {
         let frame = match self.frames.get(&shard) {
             Some(frame) => *frame,
             None => {
-                let held = store.get(cx, shard)?.ok_or(super::EngineCheckError::MissingRecord { name })?;
+                let held = store.get(cx, shard)?.ok_or(super::EngineCheckError::MissingAnswerPayload {
+                    name, record: key, key: shard,
+                })?;
                 let frame = ItemShardView::from_bytes(held.bytes)
-                    .map_err(|_| CliError::Text { what: "invalid standing Signature shard" })?;
+                    .map_err(|error| super::EngineCheckError::Shard { what: "invalid standing Signature shard", error })?;
                 if frame_key(held.bytes) != shard {
                     return Err(CliError::Text { what: "standing Signature group names a different shard" });
                 }
@@ -104,39 +110,37 @@ impl<'m> Standing<'_, 'm> {
         // trailer and semantic dependency really belong to the selected group.
         let head = Head::new(name, item.payload, part);
         let (runs, _) = crate::engine_seeds::runs_from(item.payload).map_err(|what| CliError::Text { what })?;
-        if head.hash != item.content_hash || &item.payload[runs.len()..] != record.payload {
+        if head.hash != item.content_hash || item.payload.get(runs.len()..) != Some(record.payload) {
             return Err(CliError::Text { what: "standing Signature group disagrees with its shard item" });
         }
         Ok(Head { previous: Some(shard), ..head })
     }
 }
 
-/// Ready saves carry the preceding beside indexes. If the overlay did not
+/// Paged saves carry the preceding beside indexes. If the overlay did not
 /// touch this partition (including removals), retain it without reading any
 /// task pages, reconstructing the manifest or copying shard payloads.
 pub(super) fn unchanged<'a>(
     answer: &Answer<'_>, records: &RecordKeys<'_>, old: &[&[u8]], alloc: SharedAlloc<'a>,
-) -> Result<Option<SVec<'a, Key>>, CliError> {
-    let Some(work) = answer.work() else { return Ok(None) };
+) -> Result<bool, CliError> {
+    let Some(work) = answer.work() else { return Ok(false) };
     if old.is_empty() || work.rows.keys().chain(records.changes.keys()).any(|name| {
         matches!(name.kind, Kind::Signature | Kind::CrateScope | Kind::ImplBucket)
     }) {
-        return Ok(None);
+        return Ok(false);
     }
     let mut slots = SVec::with_capacity_in(old.len(), alloc);
     slots.resize(old.len(), false);
-    let mut keys = SVec::with_capacity_in(old.len(), alloc);
     for &bytes in old {
         let header = ItemShardView::from_bytes(bytes)
-            .map_err(|_| CliError::Text { what: "invalid retained Names/Heads shard" })?.header();
-        let slot = header.shard_index as usize;
-        if header.shard_count as usize != old.len() || slot >= slots.len() || slots[slot] {
+            .map_err(|error| super::EngineCheckError::Shard { what: "invalid retained Names/Heads shard", error })?.header();
+        let slot = idx(header.shard_index);
+        if idx(header.shard_count) != old.len() || slot >= slots.len() || slots[slot] {
             return Err(CliError::Text { what: "inconsistent retained Names/Heads partition" });
         }
         slots[slot] = true;
-        keys.push(frame_key(bytes));
     }
-    Ok(Some(keys))
+    Ok(true)
 }
 
 pub(super) fn publish<'a>(
@@ -147,7 +151,7 @@ pub(super) fn publish<'a>(
     world: &World<'_, &[u8]>,
     old: &[&[u8]],
     alloc: SharedAlloc<'a>,
-) -> Result<(SVec<'a, Key>, SVec<'a, Key>, SVec<'a, Name>, u32), CliError> {
+) -> Result<(SVec<'a, Key>, SVec<'a, Name>, u32), CliError> {
     // visit_rows applies tombstones before visiting the old pages. A removed
     // row is absent from the updated manifest even when no replacement ran.
     let mut names = SVec::new_in(alloc);
@@ -161,7 +165,7 @@ pub(super) fn publish<'a>(
     for name in names {
         if let Some(key) = records.get(name)? {
             rows.push((name, key));
-        } else if answer.row_facts(name).map_err(EngineError::from)?.is_some_and(|row| {
+        } else if answer.row_facts(name).map_err(EngineError::from)?.map_or(false, |row| {
             !(row.failed || (name.kind == Kind::Signature && row.out == crate::engine_heads::no_units_out(name)))
         }) {
             return Err(super::EngineCheckError::MissingRecord { name }.into());
@@ -176,29 +180,18 @@ pub(super) fn publish<'a>(
     let count = if old.is_empty() {
         shard_count_for_items(rows.len())
     } else {
-        u32::try_from(old.len()).ok().filter(|count| count.is_power_of_two())
-            .ok_or_else(|| CliError::Text { what: "invalid standing Names/Heads shard count" })?
+        let count = u32::try_from(old.len()).map_err(|_| CliError::Text { what: "Names/Heads shard count exceeds u32" })?;
+        if !count.is_power_of_two() {
+            return Err(CliError::Text { what: "invalid standing Names/Heads shard count" });
+        }
+        count
     };
-    let mut partitions = SVec::with_capacity_in(count as usize, alloc);
-    partitions.resize_with(count as usize, || SVec::new_in(alloc));
-    let mut extra = SVec::new_in(alloc);
+    let mut partitions = SVec::with_capacity_in(idx(count), alloc);
+    partitions.resize_with(idx(count), || SVec::new_in(alloc));
     for (name, key) in &rows {
         let item = item_key(*name);
         if name.kind != Kind::Signature {
-            // Scope reach already covers expansions and D189. BSD1 is a
-            // separate listed part and must survive a phases save as well.
-            if name.kind == Kind::CrateScope && !records.changes.contains_key(name) {
-                let held = store.get(cx, *key)?.ok_or(super::EngineCheckError::MissingRecord { name: *name })?;
-                let Ok(Stored::Whole(record)) = blaze_drive::record::open(held.bytes) else {
-                    return Err(CliError::Text { what: "invalid standing CrateScope record at shard commit" });
-                };
-                if record.name != *name {
-                    return Err(CliError::Text { what: "standing CrateScope record belongs to another task" });
-                }
-                if let Some(key) = crate::unused_deps::semantic_deps_key_from_parts(*name, &record) {
-                    extra.push(key);
-                }
-            }
+            // The page validates and roots the scope's listed parts, including BSD1.
             updated.push((item, key.0.fingerprint().0, &key.0.0[..]));
             continue;
         }
@@ -206,15 +199,13 @@ pub(super) fn publish<'a>(
             Some(bytes) => Head::new(*name, bytes, world.part(*key)),
             None => standing.head(cx, store, *name, *key)?,
         };
-        if let Some(part) = part {
-            let Locate::Source(id) = part.locate else {
-                return Err(CliError::Text { what: "Signature semantic dependency is not a content key" });
-            };
-            extra.push(Key(id));
+        if matches!(part, Some(part) if !matches!(part.locate, Locate::Source(_))) {
+            return Err(CliError::Text { what: "Signature semantic dependency is not a content key" });
         }
         updated.push((item, hash, payload));
         let id = shard_index_for_key(item, count);
-        partitions[id.0 as usize].push((*name, payload, part, previous));
+        let partition = partitions.get_mut(idx(id.0)).ok_or(CliError::Text { what: "invalid Names/Heads shard index" })?;
+        partition.push((*name, payload, part, previous));
     }
     let local = Alloc::from(alloc);
     let mut dirty = SMap::new_in(alloc);
@@ -227,7 +218,7 @@ pub(super) fn publish<'a>(
     if count != set.manifest().shard_count() {
         return Err(CliError::Text { what: "Names/Heads partition changed during commit" });
     }
-    let mut keys = SVec::with_capacity_in(count as usize, alloc);
+    let mut keys = SVec::with_capacity_in(idx(count), alloc);
     let mut puts = u32::try_from(dirty.len()).unwrap_or(u32::MAX);
     let mut relocated = SVec::new_in(alloc);
     let mut members = SVec::new_in(alloc);
@@ -257,13 +248,13 @@ pub(super) fn publish<'a>(
                 Some(base) => base.header(name).map_err(crate::engine_answer::page_error)?.and_then(|header| header.record),
                 None => None,
             };
-            if let Some(key) = base
-                && standing.head(cx, store, name, key)?.previous == Some(shard)
-            {
-                records.changes.insert(name, Some(key));
-            } else {
-                rewrite = true;
+            if let Some(key) = base {
+                if standing.head(cx, store, name, key)?.previous == Some(shard) {
+                    records.changes.insert(name, Some(key));
+                    continue;
+                }
             }
+            rewrite = true;
         }
         if rewrite {
             let written = groups::publish(cx, store, shard, &members, local, |name, key| {
@@ -274,7 +265,7 @@ pub(super) fn publish<'a>(
             puts = puts.saturating_add(written);
         }
     }
-    Ok((keys, extra, relocated, puts))
+    Ok((keys, relocated, puts))
 }
 
 pub(super) fn frame_index_key(root: Key) -> Key {
@@ -291,27 +282,54 @@ pub(super) fn reopen<'a, 'm>(
     directory: &str,
     base: Option<Key>,
     alloc: SharedAlloc<'a>,
-) -> Result<SVec<'a, &'m [u8]>, CliError> {
+) -> Result<(SVec<'a, &'m [u8]>, SVec<'a, Key>), CliError> {
     let mut frames = SVec::new_in(alloc);
-    let Some(base) = base else { return Ok(frames) };
-    let Some(keys) = store.named(directory)? else { return Ok(frames) };
-    if !keys.len().is_multiple_of(32) || keys.len() < 64 {
+    let mut verified = SVec::new_in(alloc);
+    let Some(base) = base else { return Ok((frames, verified)) };
+    let Some(keys) = store.named(directory)? else { return Ok((frames, verified)) };
+    let keys = blaze_own::pod::cast_slice::<u8, [u8; 32]>(keys)
+        .map_err(|_| CliError::Text { what: "invalid workspace shard directory" })?;
+    if keys.len() < 2 {
         return Err(CliError::Text { what: "invalid workspace shard directory" });
     }
-    if !keys.chunks_exact(32).any(|key| key == base.0.0) {
-        return Ok(frames);
+    if !keys.contains(&base.0.0) {
+        return Ok((frames, verified));
     }
     // from_existing_shards_in orders validated frames by their shard index.
     let index = frame_index_key(base);
-    for bytes in keys.chunks_exact(32).filter(|key| *key != base.0.0 && *key != index.0.0) {
-        let key = Key(ContentId(bytes.try_into().expect("one content ID")));
+    for &bytes in keys.iter().filter(|key| **key != base.0.0 && **key != index.0.0) {
+        let key = Key(ContentId(bytes));
         let held = store.get(cx, key)?.ok_or_else(|| CliError::Text { what: "workspace shard missing from the standing answer" })?;
         if frame_key(held.bytes) != key {
             return Err(CliError::Text { what: "workspace shard digest disagrees with the standing answer" });
         }
         frames.push(held.bytes);
+        verified.push(key);
     }
-    Ok(frames)
+    Ok((frames, verified))
+}
+
+/// A save can adopt a newer manifest. Renew only when the current directory
+/// still binds this answer and its export index to exactly the verified frames.
+pub(super) fn same_directory(directory: &[u8], root: Key, index: Key, frames: &[Key]) -> bool {
+    let Ok(keys) = blaze_own::pod::cast_slice::<u8, [u8; 32]>(directory) else { return false };
+    keys.len().checked_sub(2) == Some(frames.len())
+        && keys.binary_search(&root.0.0).is_ok() && keys.binary_search(&index.0.0).is_ok()
+        && keys.iter().filter(|key| **key != root.0.0 && **key != index.0.0).eq(frames.iter().map(|key| &key.0.0))
+}
+
+#[cfg(test)]
+#[test]
+fn renewal_requires_the_same_answer_index_and_every_frame() {
+    let [root, index, a, b, other] = [1, 3, 2, 4, 5].map(|n| Key(ContentId([n; 32])));
+    let bytes = [root.0.0, a.0.0, index.0.0, b.0.0];
+    let directory = blaze_own::pod::as_bytes_slice(&bytes);
+    assert!(same_directory(directory, root, index, &[a, b]));
+    assert!(!same_directory(directory, other, index, &[a, b]));
+    assert!(!same_directory(directory, root, other, &[a, b]));
+    assert!(!same_directory(directory, root, index, &[a, other]));
+    assert!(!same_directory(directory, root, index, &[a]));
+    assert!(!same_directory(&directory[..127], root, index, &[a, b]));
 }
 
 /// A sibling's bytes can move without a logical task having run. Include its

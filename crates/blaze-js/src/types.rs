@@ -96,27 +96,34 @@ pub(crate) fn write_js_ident<P: Put + ?Sized>(out: &mut P, raw: &str) {
 pub(crate) fn write_js_string_escaped<P: Put + ?Sized>(out: &mut P, text: &str) {
     out.put_byte(b'"');
     for ch in text.chars() {
-        match ch {
-            '\\' => out.put_str("\\\\"),
-            '"' => out.put_str("\\\""),
-            '\n' => out.put_str("\\n"),
-            '\r' => out.put_str("\\r"),
-            '\t' => out.put_str("\\t"),
-            '\0' => out.put_str("\\0"),
-            c if c.is_control() => {
-                out.put_str("\\u{");
-                let code: u32 = c.into();
-                let _ = out.hex(code);
-                out.put_byte(b'}');
-            }
-            c => {
-                let mut buf = [0u8; 4];
-                let s = c.encode_utf8(&mut buf);
-                out.put_str(s);
-            }
-        }
+        write_js_char(out, ch);
     }
     out.put_byte(b'"');
+}
+
+pub(crate) fn write_js_char<P: Put + ?Sized>(out: &mut P, ch: char) {
+    match ch {
+        '\\' => out.put_str("\\\\"),
+        '"' => out.put_str("\\\""),
+        '\n' => out.put_str("\\n"),
+        '\r' => out.put_str("\\r"),
+        '\t' => out.put_str("\\t"),
+        '\0' => out.put_str("\\x00"),
+        '<' => out.put_str("\\x3c"),
+        '\u{2028}' => out.put_str("\\u2028"),
+        '\u{2029}' => out.put_str("\\u2029"),
+        c if c.is_control() => {
+            out.put_str("\\u{");
+            let code: u32 = c.into();
+            let _ = out.hex(code);
+            out.put_byte(b'}');
+        }
+        c => {
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            out.put_str(s);
+        }
+    }
 }
 
 /// Returns whether `ident` is an ECMAScript 2024 reserved keyword or strict-mode forbidden binding.
@@ -229,172 +236,165 @@ pub(crate) fn emit_ts_type<P: Put + ?Sized>(
         });
     }
 
-    match cst.kind(node) {
-        SyntaxKind::REF_TYPE => {
-            // `&str` / `&'a str` -> `string`; `&[u8]` -> `Uint8Array`; `&T` -> `T`.
-            let inner = last_type_child(cst, node);
-            match inner {
-                Some(inner_id) => emit_ts_type(cst, inner_id, out, usage, depth + 1, max_depth),
-                None => {
-                    out.put_str("unknown");
-                    Ok(())
-                }
+    let next_depth = depth.checked_add(1).ok_or(JsEmitError::DepthExceeded {
+        depth,
+        limit: max_depth,
+    })?;
+    let kind = cst.kind(node);
+    if kind == SyntaxKind::REF_TYPE {
+        // `&str` / `&'a str` -> `string`; `&[u8]` -> `Uint8Array`; `&T` -> `T`.
+        let inner = last_type_child(cst, node);
+        match inner {
+            Some(inner_id) => emit_ts_type(cst, inner_id, out, usage, next_depth, max_depth),
+            None => {
+                out.put_str("unknown");
+                Ok(())
             }
         }
-        SyntaxKind::PAREN_TYPE => {
-            if let Some(inner) = first_type_child(cst, node) {
-                out.put_byte(b'(');
-                emit_ts_type(cst, inner, out, usage, depth + 1, max_depth)?;
-                out.put_byte(b')');
-            } else {
-                out.put_str("void");
-            }
-            Ok(())
+    } else if kind == SyntaxKind::PAREN_TYPE {
+        if let Some(inner) = first_type_child(cst, node) {
+            out.put_byte(b'(');
+            emit_ts_type(cst, inner, out, usage, next_depth, max_depth)?;
+            out.put_byte(b')');
+        } else {
+            out.put_str("void");
         }
-        SyntaxKind::NEVER_TYPE => {
-            out.put_str("never");
-            Ok(())
-        }
-        SyntaxKind::INFER_TYPE => {
+        Ok(())
+    } else if kind == SyntaxKind::NEVER_TYPE {
+        out.put_str("never");
+        Ok(())
+    } else if kind == SyntaxKind::INFER_TYPE {
+        out.put_str("unknown");
+        Ok(())
+    } else if kind == SyntaxKind::IN_REGION_TYPE {
+        if let Some(inner) = first_type_child(cst, node) {
+            emit_ts_type(cst, inner, out, usage, next_depth, max_depth)
+        } else {
             out.put_str("unknown");
             Ok(())
         }
-        SyntaxKind::IN_REGION_TYPE => {
-            if let Some(inner) = first_type_child(cst, node) {
-                emit_ts_type(cst, inner, out, usage, depth + 1, max_depth)
-            } else {
-                out.put_str("unknown");
-                Ok(())
-            }
-        }
-        SyntaxKind::PATTERN_TYPE => {
-            if let Some(inner) = first_type_child(cst, node) {
-                emit_ts_type(cst, inner, out, usage, depth + 1, max_depth)
-            } else {
-                out.put_str("unknown");
-                Ok(())
-            }
-        }
-        SyntaxKind::SLICE_TYPE | SyntaxKind::ARRAY_TYPE => {
-            if let Some(elem) = first_type_child(cst, node) {
-                if cst.trimmed_text(elem) == "u8" {
-                    out.put_str("Uint8Array");
-                } else {
-                    out.put_str("readonly ");
-                    emit_ts_type(cst, elem, out, usage, depth + 1, max_depth)?;
-                    out.put_str("[]");
-                }
-            } else {
-                out.put_str("readonly unknown[]");
-            }
+    } else if kind == SyntaxKind::PATTERN_TYPE {
+        if let Some(inner) = first_type_child(cst, node) {
+            emit_ts_type(cst, inner, out, usage, next_depth, max_depth)
+        } else {
+            out.put_str("unknown");
             Ok(())
         }
-        SyntaxKind::TUPLE_TYPE => {
-            let mut count = 0usize;
-            for child in cst.children(node) {
-                if is_type_node(cst.kind(child)) {
-                    count += 1;
-                }
+    } else if matches!(kind, SyntaxKind::SLICE_TYPE | SyntaxKind::ARRAY_TYPE) {
+        if let Some(elem) = first_type_child(cst, node) {
+            if cst.trimmed_text(elem) == "u8" {
+                out.put_str("Uint8Array");
+            } else {
+                out.put_str("readonly ");
+                emit_ts_type(cst, elem, out, usage, next_depth, max_depth)?;
+                out.put_str("[]");
             }
-            if count == 0 {
-                out.put_str("void");
-                return Ok(());
-            }
-            out.put_str("readonly [");
-            let mut idx = 0usize;
-            for child in cst.children(node) {
-                if is_type_node(cst.kind(child)) {
-                    if idx > 0 {
-                        out.put_str(", ");
-                    }
-                    emit_ts_type(cst, child, out, usage, depth + 1, max_depth)?;
-                    idx += 1;
-                }
-            }
-            out.put_byte(b']');
-            Ok(())
+        } else {
+            out.put_str("readonly unknown[]");
         }
-        SyntaxKind::RECORD_TYPE => {
-            // Structural record `{ ok: bool, count: u32 }` -> `{ readonly ok: boolean; readonly count: number }`
-            out.put_str("{ ");
-            let mut first = true;
-            if let Some(list) = cst.child_of_kind(node, SyntaxKind::RECORD_FIELD_LIST) {
-                for field in cst.children(list) {
-                    if cst.kind(field) != SyntaxKind::RECORD_FIELD {
-                        continue;
-                    }
-                    if let Some(name_node) = cst.child_of_kind(field, SyntaxKind::NAME) {
-                        if !first {
-                            out.put_str("; ");
-                        }
-                        first = false;
-                        out.put_str("readonly ");
-                        write_js_ident(out, cst.trimmed_text(name_node));
-                        out.put_str(": ");
-                        if let Some(ty_node) = first_type_child(cst, field) {
-                            emit_ts_type(cst, ty_node, out, usage, depth + 1, max_depth)?;
-                        } else {
-                            out.put_str("unknown");
-                        }
-                    }
-                }
+        Ok(())
+    } else if kind == SyntaxKind::TUPLE_TYPE {
+        let mut count = 0usize;
+        for child in cst.children(node) {
+            if is_type_node(cst.kind(child)) {
+                count += 1;
             }
-            out.put_str(" }");
-            Ok(())
         }
-        SyntaxKind::UNION_TYPE => {
-            // Structural union `A | B | C` -> `A | B | C`
-            let mut first = true;
-            for child in cst.children(node) {
-                if is_type_node(cst.kind(child)) {
+        if count == 0 {
+            out.put_str("void");
+            return Ok(());
+        }
+        out.put_str("readonly [");
+        let mut idx = 0usize;
+        for child in cst.children(node) {
+            if is_type_node(cst.kind(child)) {
+                if idx > 0 {
+                    out.put_str(", ");
+                }
+                emit_ts_type(cst, child, out, usage, next_depth, max_depth)?;
+                idx += 1;
+            }
+        }
+        out.put_byte(b']');
+        Ok(())
+    } else if kind == SyntaxKind::RECORD_TYPE {
+        // Structural record `{ ok: bool, count: u32 }` -> `{ readonly ok: boolean; readonly count: number }`
+        out.put_str("{ ");
+        let mut first = true;
+        if let Some(list) = cst.child_of_kind(node, SyntaxKind::RECORD_FIELD_LIST) {
+            for field in cst.children(list) {
+                if cst.kind(field) != SyntaxKind::RECORD_FIELD {
+                    continue;
+                }
+                if let Some(name_node) = cst.child_of_kind(field, SyntaxKind::NAME) {
                     if !first {
-                        out.put_str(" | ");
+                        out.put_str("; ");
                     }
                     first = false;
-                    emit_ts_type(cst, child, out, usage, depth + 1, max_depth)?;
-                }
-            }
-            Ok(())
-        }
-        SyntaxKind::PATH_TYPE => emit_path_ts_type(cst, node, out, usage, depth, max_depth),
-        SyntaxKind::FN_PTR_TYPE => {
-            out.put_str("(");
-            if let Some(params) = cst.child_of_kind(node, SyntaxKind::PARAM_LIST) {
-                let mut idx = 0usize;
-                for param in cst.children(params) {
-                    if cst.kind(param) != SyntaxKind::PARAM {
-                        continue;
-                    }
-                    if idx > 0 {
-                        out.put_str(", ");
-                    }
-                    out.put_str("arg");
-                    let _ = out.int(idx);
+                    out.put_str("readonly ");
+                    write_js_ident(out, cst.trimmed_text(name_node));
                     out.put_str(": ");
-                    if let Some(ty) = first_type_child(cst, param) {
-                        emit_ts_type(cst, ty, out, usage, depth + 1, max_depth)?;
+                    if let Some(ty_node) = first_type_child(cst, field) {
+                        emit_ts_type(cst, ty_node, out, usage, next_depth, max_depth)?;
                     } else {
                         out.put_str("unknown");
                     }
-                    idx += 1;
                 }
             }
-            out.put_str(") => ");
-            if let Some(ret) = cst.child_of_kind(node, SyntaxKind::RET_TYPE) {
-                if let Some(ty) = first_type_child(cst, ret) {
-                    emit_ts_type(cst, ty, out, usage, depth + 1, max_depth)?;
-                } else {
-                    out.put_str("void");
+        }
+        out.put_str(" }");
+        Ok(())
+    } else if kind == SyntaxKind::UNION_TYPE {
+        // Structural union `A | B | C` -> `A | B | C`
+        let mut first = true;
+        for child in cst.children(node) {
+            if is_type_node(cst.kind(child)) {
+                if !first {
+                    out.put_str(" | ");
                 }
+                first = false;
+                emit_ts_type(cst, child, out, usage, next_depth, max_depth)?;
+            }
+        }
+        Ok(())
+    } else if kind == SyntaxKind::PATH_TYPE {
+        emit_path_ts_type(cst, node, out, usage, next_depth, max_depth)
+    } else if kind == SyntaxKind::FN_PTR_TYPE {
+        out.put_str("(");
+        if let Some(params) = cst.child_of_kind(node, SyntaxKind::PARAM_LIST) {
+            let mut idx = 0usize;
+            for param in cst.children(params) {
+                if cst.kind(param) != SyntaxKind::PARAM {
+                    continue;
+                }
+                if idx > 0 {
+                    out.put_str(", ");
+                }
+                out.put_str("arg");
+                let _ = out.int(idx);
+                out.put_str(": ");
+                if let Some(ty) = first_type_child(cst, param) {
+                    emit_ts_type(cst, ty, out, usage, next_depth, max_depth)?;
+                } else {
+                    out.put_str("unknown");
+                }
+                idx += 1;
+            }
+        }
+        out.put_str(") => ");
+        if let Some(ret) = cst.child_of_kind(node, SyntaxKind::RET_TYPE) {
+            if let Some(ty) = first_type_child(cst, ret) {
+                emit_ts_type(cst, ty, out, usage, next_depth, max_depth)?;
             } else {
                 out.put_str("void");
             }
-            Ok(())
+        } else {
+            out.put_str("void");
         }
-        _ => {
-            out.put_str("unknown");
-            Ok(())
-        }
+        Ok(())
+    } else {
+        out.put_str("unknown");
+        Ok(())
     }
 }
 
@@ -403,7 +403,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
     node: NodeId,
     out: &mut P,
     usage: &mut TsTypeUsage,
-    depth: u32,
+    next_depth: u32,
     max_depth: u32,
 ) -> Result<(), JsEmitError> {
     let Some(path) = cst.child_of_kind(node, SyntaxKind::PATH) else {
@@ -463,7 +463,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
                         out.put_str("Uint8Array");
                         return Ok(());
                     }
-                    emit_ts_type(cst, first_ty, out, usage, depth + 1, max_depth)?;
+                    emit_ts_type(cst, first_ty, out, usage, next_depth, max_depth)?;
                     out.put_str("[]");
                     return Ok(());
                 }
@@ -476,7 +476,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             out.put_str("Option<");
             if let Some(args) = generic_args {
                 if let Some(first_ty) = first_generic_type_arg(cst, args) {
-                    emit_ts_type(cst, first_ty, out, usage, depth + 1, max_depth)?;
+                    emit_ts_type(cst, first_ty, out, usage, next_depth, max_depth)?;
                 } else {
                     out.put_str("unknown");
                 }
@@ -497,7 +497,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
                             if count > 0 {
                                 out.put_str(", ");
                             }
-                            emit_ts_type(cst, ty, out, usage, depth + 1, max_depth)?;
+                            emit_ts_type(cst, ty, out, usage, next_depth, max_depth)?;
                             count += 1;
                         }
                     }
@@ -529,7 +529,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
                     } else {
                         out.put_str(", ");
                     }
-                    emit_ts_type(cst, ty, out, usage, depth + 1, max_depth)?;
+                    emit_ts_type(cst, ty, out, usage, next_depth, max_depth)?;
                 }
             }
         }
@@ -624,8 +624,8 @@ fn strip_ref_prefix(s: &str) -> &str {
         if let Some(rest) = cur.strip_prefix('&') {
             cur = rest.trim_start();
             if cur.starts_with('\'') {
-                if let Some(space_idx) = cur.find(|c: char| c.is_ascii_whitespace()) {
-                    cur = cur[space_idx..].trim_start();
+                if let Some((_, rest)) = cur.split_once(|c: char| c.is_ascii_whitespace()) {
+                    cur = rest.trim_start();
                 }
             }
             if let Some(rest) = cur.strip_prefix("mut ") {

@@ -23,9 +23,9 @@ const LN_2_LO: f64 = 1.908_214_929_270_587_7e-10;
 /// Converts `u64` to `f64` without `as` casts (exact for all `v < 2^53`).
 #[inline]
 pub fn u64_to_f64(v: u64) -> f64 {
-    let b = v.to_le_bytes();
-    let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    let [a, b, c, d, e, f, g, h] = v.to_le_bytes();
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    let hi = u32::from_le_bytes([e, f, g, h]);
     f64::from(hi) * TWO_POW_32 + f64::from(lo)
 }
 
@@ -170,7 +170,7 @@ pub fn sqrt(mut x: f64) -> f64 {
         scale_back = TWO_POW_NEG_27;
     }
     let bits = x.to_bits();
-    let mut g = f64::from_bits((bits >> 1).wrapping_add(0x1ff8_0000_0000_0000));
+    let mut g = f64::from_bits((bits >> 1).saturating_add(0x1ff8_0000_0000_0000));
     let mut iter = 0u8;
     while iter < 7 {
         g = 0.5 * (g + x / g);
@@ -292,24 +292,31 @@ pub fn sin(x: f64) -> f64 {
         return f64::NAN;
     }
     let two_pi = 2.0 * PI;
-    let turns = i64_to_f64(f64_to_i64_round(x / two_pi));
-    let mut r = x - turns * two_pi;
+    // Reduce before rounding turns. A saturated integer quotient otherwise
+    // leaves an unbounded argument for the drift polynomial.
+    let reduced = x % two_pi;
+    let turns = i64_to_f64(f64_to_i64_round(reduced / two_pi));
+    let mut r = reduced - turns * two_pi;
     if r > FRAC_PI_2 {
         r = PI - r;
     } else if r < -FRAC_PI_2 {
         r = -PI - r;
     }
     let r2 = r * r;
-    r * (1.0
+    let estimate = r * (1.0
         - r2 * (1.0 / 6.0
             - r2 * (1.0 / 120.0
                 - r2 * (1.0 / 5_040.0
                     - r2 * (1.0 / 362_880.0
-                        - r2 * (1.0 / 39_916_800.0 - r2 * (1.0 / 6_227_020_800.0)))))))
+                        - r2 * (1.0 / 39_916_800.0 - r2 * (1.0 / 6_227_020_800.0)))))));
+    estimate.clamp(-1.0, 1.0)
 }
 
 /// Complementary error function `erfc(x)` using Abramowitz & Stegun 7.1.26 (max error `< 1.5e-7`).
 pub fn erfc(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0;
+    }
     if x.is_nan() {
         return f64::NAN;
     }
@@ -365,15 +372,17 @@ fn sift_down(slice: &mut [f64], mut root: usize, end: usize) {
         if left >= end {
             break;
         }
-        let mut largest = root;
-        if slice[largest].total_cmp(&slice[left]) == Ordering::Less {
-            largest = left;
-        }
+        let (Some(parent), Some(left_value)) = (slice.get(root), slice.get(left)) else {
+            break;
+        };
         let right = left + 1;
-        if right < end && slice[largest].total_cmp(&slice[right]) == Ordering::Less {
-            largest = right;
-        }
-        if largest == root {
+        let (largest, child) = match slice.get(right) {
+            Some(value) if right < end && left_value.total_cmp(value) == Ordering::Less => {
+                (right, value)
+            }
+            Some(_) | None => (left, left_value),
+        };
+        if parent.total_cmp(child) != Ordering::Less {
             break;
         }
         slice.swap(root, largest);
@@ -381,29 +390,42 @@ fn sift_down(slice: &mut [f64], mut root: usize, end: usize) {
     }
 }
 
+/// Average without overflowing the sum or prematurely rounding subnormal operands.
+#[blaze::pure]
+#[inline]
+pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
+    let abs_a = fabs(a);
+    let abs_b = fabs(b);
+    if abs_a <= f64::MAX * 0.5 && abs_b <= f64::MAX * 0.5 {
+        (a + b) * 0.5
+    } else if abs_a < MIN_NORMAL_F64 * 2.0 {
+        a + b * 0.5
+    } else if abs_b < MIN_NORMAL_F64 * 2.0 {
+        a * 0.5 + b
+    } else {
+        a * 0.5 + b * 0.5
+    }
+}
+
 /// Median of a non-empty sorted `f64` slice (returns `0.0` if empty).
 #[inline]
 pub fn median_sorted(sorted: &[f64]) -> f64 {
     let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
     let mid = n / 2;
-    if n % 2 == 1 {
-        sorted[mid]
-    } else {
-        0.5 * (sorted[mid - 1] + sorted[mid])
+    match sorted.get(n.saturating_sub(1) / 2..=mid) {
+        Some([value]) => *value,
+        Some([lower, upper]) => midpoint(*lower, *upper),
+        Some(_) | None => 0.0,
     }
 }
 
 /// Quantile `p in [0.0, 1.0]` of a non-empty sorted `f64` slice via linear interpolation.
 pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
-    if n == 0 {
-        return 0.0;
-    }
-    if n == 1 {
-        return sorted[0];
+    match sorted {
+        [] => return 0.0,
+        [only] => return *only,
+        [_, _, ..] => {}
     }
     let p_clamped = p.clamp(0.0, 1.0);
     let pos = p_clamped * usize_to_f64(n - 1);
@@ -412,7 +434,20 @@ pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
         Ok(idx) => idx.min(n - 1),
         Err(_) => 0,
     };
-    let hi = (lo + 1).min(n - 1);
+    let Some(&lower) = sorted.get(lo) else { return 0.0 };
+    let Some(&upper) = sorted.get(lo + 1) else { return lower };
     let frac = pos - usize_to_f64(lo);
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    // At an exact rank the adjacent value has zero weight, even if infinite.
+    if frac == 0.0 {
+        return lower;
+    }
+    if frac == 0.5 {
+        return midpoint(lower, upper);
+    }
+    let span = upper - lower;
+    if !span.is_finite() {
+        (1.0 - frac) * lower + frac * upper
+    } else {
+        lower + frac * span
+    }
 }

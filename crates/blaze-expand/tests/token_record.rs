@@ -4,6 +4,12 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
+mod support;
+
+use support::ScratchText;
+use alloc::{string::String, vec};
 use blaze_expand::{
     Call, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, Expanded, Expansion, Export, HostAsk, HostError,
     HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, OriginMaps, Place, PlaceOf, ProcCall, Produced,
@@ -12,7 +18,7 @@ use blaze_expand::{
 };
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 use blaze_own::cap::String as CapString;
 use blaze_tokens::{MarkOf, Origin, Tokens};
 use parser::SyntaxKind;
@@ -58,11 +64,32 @@ fn rules(body: &str, by: u8) -> MacroDefinition<'static> {
 }
 
 fn tokens(text: &str) -> TokenStream<'static> {
-    lex(text, Edition::E2021, blaze_own::testing::heap().alloc()).expect("the test's text lexes")
+    ok(lex(text, Edition::E2021, blaze_own::testing::heap().alloc()), "the test's text lexes")
 }
 
 fn site() -> CallSite {
     CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) }
+}
+
+#[test]
+fn source_indexes_distinguish_empty_and_absent_sources_and_release_storage() {
+    use blaze_own::{Erased, testing::{Counting, heap}};
+
+    let counting = Counting::new(heap().alloc());
+    let storage = Erased::new(&counting);
+    let def = rules("() => {}", 1);
+    let item = tokens("struct S;");
+    let empty = tokens("");
+    let empty_map = [0u32];
+    for args in [None, Some(&empty)] {
+        let call = Call::attr(args, &item, site());
+        let indexes = SourceIndexes::of(&def, &call, storage.handle());
+        let maps = indexes.maps();
+        assert_eq!(maps.attr_args, args.map(|_| empty_map.as_slice()));
+        assert_eq!(maps.params, None);
+        drop(indexes);
+        counting.assert_empty();
+    }
 }
 
 /// `m!(input)` of `def`, expanded, and its token record, its origins counted in record tokens
@@ -72,12 +99,12 @@ fn expanded(def: &MacroDefinition<'static>, input: &str) -> (Expansion<'static>,
     let alloc = blaze_own::testing::arena().alloc();
     let input = tokens(input);
     let call = Call::fn_like(&input, site());
-    let expansion = match expand(def, &call, &Cx, alloc).expect("the call expands") {
+    let expansion = match ok(expand(def, &call, &Cx, alloc), "the call expands") {
         Expanded::Expansion(expansion) => expansion,
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
     let sources = SourceIndexes::of(def, &call, alloc);
-    let record = expansion.token_record(blaze_own::testing::arena(), &sources.maps()).expect("its tokens make a token record");
+    let record = ok(expansion.token_record(blaze_own::testing::arena(), &sources.maps()), "its tokens make a token record");
     (expansion, Aligned::copy_from(&record))
 }
 
@@ -98,37 +125,30 @@ fn render(stream: &TokenStream<'_>, out: &mut CapString) using alloc: Alloc<'_> 
     }
 }
 
-/// The token record of `text` lexed: every token made, no source.
-fn relexed(text: &str) -> Aligned {
-    let stream = tokens(text);
-    let origins = vec![TokenOrigin::Made(Transparency::Transparent); stream.len()];
-    let record = token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE)
-        .expect("a lexed text makes a token record");
-    Aligned::copy_from(&record)
-}
-
 /// Asserts the token record of `def` called on `input` holds, token for token, what the old
 /// rendered text lexes back to: the same word (but for the `FRAGMENT` bit, which the text has
 /// no group to carry, and `JOINT`, compared where it means something), the same text, and the
 /// same joined flag between two punctuations. Returns the token count.
 fn same_as_rendered(def: &MacroDefinition<'static>, input: &str) -> usize {
     let (expansion, bytes) = expanded(def, input);
-    let record = Tokens::open(&bytes).expect("the record opens");
+    let record = ok(Tokens::open(&bytes), "the record opens");
     let alloc = blaze_own::testing::heap().alloc();
-    let mut rendered = LinearGuard::new(CapString::new(), |out: CapString| out.drop_with(alloc));
+    let mut rendered = ScratchText::new(alloc);
     with alloc = alloc {
-        render(&expansion.tokens, &mut rendered);
+        render(&expansion.tokens, &mut rendered.0);
     }
-    let text = rendered.as_str();
-    let back_bytes = relexed(text);
-    let back = Tokens::open(&back_bytes).expect("the record opens");
-    assert_eq!(record.len(), back.len(), "the record and the text `{text}` have other token counts");
+    let stream = ok(lex(rendered.0.as_str(), Edition::E2021, alloc), "the rendered expansion lexes");
+    let origins = vec![TokenOrigin::Made(Transparency::Transparent); stream.len()];
+    let encoded = ok(token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE), "a lexed text makes a token record");
+    let back_bytes = Aligned::copy_from(encoded);
+    let back = ok(Tokens::open(&back_bytes), "the record opens");
+    assert_eq!(record.len(), back.len(), "token counts differ for input `{input}`");
     let mask = !(parser::FRAGMENT | parser::JOINT);
     for i in 0..record.len() {
-        assert_eq!(record.word(i) & mask, back.word(i) & mask, "token {i} of `{text}`: other words");
-        assert_eq!(record.text(i), back.text(i), "token {i} of `{text}`: other texts");
+        assert_eq!(record.word(i) & mask, back.word(i) & mask, "token {i} for input `{input}`: other words");
+        assert_eq!(record.text(i), back.text(i), "token {i} for input `{input}`: other texts");
         if i + 1 < record.len() && record.kind(i).is_punct() && record.kind(i + 1).is_punct() {
-            assert_eq!(record.is_joined(i), back.is_joined(i), "token {i} of `{text}`: other joins");
+            assert_eq!(record.is_joined(i), back.is_joined(i), "token {i} for input `{input}`: other joins");
         }
     }
     record.len()
@@ -145,7 +165,7 @@ fn a_token_record_holds_what_the_rendered_text_lexes_back_to() {
         (rules("($($x:ident: $t:ty),*) => { $(let $x: $t = Default::default();)* }", 1), "a: u8, b: Vec<u8>"),
         (rules("($e:expr) => { foo!($e); bar! { 1 } }", 1), "1 + 2"),
         (rules("($l:lifetime) => { struct S<$l>(&$l u8); fn f<'b>(x: &'b u8) {} }", 1), "'a"),
-        (rules("() => { const X: u64 = 5u64 + 1.5e3f64 as u64 + 2. as u64; }", 1), ""),
+        (rules("() => { const X: (u64, f64) = (5u64, 1.5e3f64 + 2.); }", 1), ""),
         (rules("() => { /// docs here\n fn f() {} }", 1), ""),
         (rules("($($t:tt)*) => { m! { $($t)* } }", 1), "r#type b\"x\" 'c' r\"raw\" 7i8 ::"),
     ];
@@ -162,13 +182,13 @@ fn a_token_record_holds_what_the_rendered_text_lexes_back_to() {
 #[test]
 fn an_integer_before_a_dot_stays_two_tokens() {
     let (_, bytes) = expanded(&rules("() => { let _ = 999.try_into(); }", 1), "");
-    let record = Tokens::open(&bytes).expect("the record opens");
-    let at = (0..record.len()).find(|&i| record.text(i) == "999").expect("the integer is a token");
+    let record = ok(Tokens::open(&bytes), "the record opens");
+    let at = some((0..record.len()).find(|&i| record.text(i) == "999"), "the integer is a token");
     assert_eq!(record.kind(at), SyntaxKind::INT_NUMBER);
     assert_eq!((record.kind(at + 1), record.text(at + 1)), (SyntaxKind::DOT, "."));
     assert_eq!((record.kind(at + 2), record.text(at + 2)), (SyntaxKind::IDENT, "try_into"));
     let mut shown = String::new();
-    record.shown(record.all(), &mut shown).expect("shown to a string");
+    ok(record.shown(record.all(), &mut shown), "shown to a string");
     println!("999.try_into: {} | {} | {}, shown `{shown}`", record.text(at), record.text(at + 1), record.text(at + 2));
 }
 
@@ -178,11 +198,11 @@ fn an_integer_before_a_dot_stays_two_tokens() {
 #[test]
 fn a_dollar_crate_carries_its_mark_and_spells_no_crate() {
     let (_, bytes) = expanded(&rules("() => { $crate::f() }", 7), "");
-    let record = Tokens::open(&bytes).expect("the record opens");
-    let at = (0..record.len()).find(|&i| record.text(i) == "$crate").expect("`$crate` is one token");
+    let record = ok(Tokens::open(&bytes), "the record opens");
+    let at = some((0..record.len()).find(|&i| record.text(i) == "$crate"), "`$crate` is one token");
     assert_eq!(record.lexeme(at), Some("$crate"));
     assert!((0..record.len()).all(|i| record.text(i) != "crate"), "no `crate` is spelled in its place");
-    let mark = record.mark(at).expect("a token the macro wrote has a mark");
+    let mark = some(record.mark(at), "a token the macro wrote has a mark");
     assert_eq!(mark.site.krate, krate(7));
     assert_eq!(mark.of, MarkOf::This);
     assert!(matches!(record.origin(at), Origin::Def(_)), "{:?}", record.origin(at));
@@ -197,7 +217,7 @@ fn a_dollar_crate_carries_its_mark_and_spells_no_crate() {
 fn spaces_do_not_change_the_token_digest() {
     let digest = |def: &MacroDefinition<'static>, input: &str| {
         let (_, bytes) = expanded(def, input);
-        let record = Tokens::open(&bytes).expect("the record opens");
+        let record = ok(Tokens::open(&bytes), "the record opens");
         record.digest(record.all())
     };
     let echo = rules("($($t:tt)*) => { $($t)* }", 1);
@@ -215,8 +235,24 @@ fn spaces_do_not_change_the_token_digest() {
 #[test]
 fn an_origin_counts_record_tokens_of_its_source() {
     let (_, bytes) = expanded(&rules("($l:lifetime $x:ident) => { $x }", 1), "'a x");
-    let record = Tokens::open(&bytes).expect("the record opens");
-    let at = (0..record.len()).find(|&i| record.text(i) == "x").expect("`x` is a token");
+    let record = ok(Tokens::open(&bytes), "the record opens");
+    let at = some((0..record.len()).find(|&i| record.text(i) == "x"), "`x` is a token");
     assert_eq!(record.origin(at), Origin::Input(1));
     println!("origins: `x` from input token 1");
+}
+
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{message}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
 }

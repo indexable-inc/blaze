@@ -1,0 +1,124 @@
+{
+  "crate": "blaze-meter",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4278,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Eliminate Linux perf fd 0 sentinel collision, lock eviction/re-entry delta corruption, spread overflow, and reporting sum panics",
+      "mechanism": "Cached typed perf descriptor/error state in os.rs, validated lock-counter continuity across eviction and reinsertion before subtraction, saturated spread stretch counts, checked cumulative totals before formatting, and removed Stage-0 let-chains and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/os.rs",
+        "crates/blaze-meter/src/print.rs"
+      ]
+    },
+    {
+      "pr": 4050,
+      "lane": "H190",
+      "severity": "P2",
+      "summary": "Check size-class and decimal-group conversions.",
+      "mechanism": "Use checked conversions for size classes and decimal groups when recording and printing measurements.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/print.rs"
+      ]
+    },
+    {
+      "pr": 4080,
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Close the Linux perf group on a permanent read failure.",
+      "mechanism": "Retain both owned descriptors, retry interrupted opens and reads, and cache the errno while dropping the group on other read failures.",
+      "files": [
+        "crates/blaze-meter/src/os.rs"
+      ]
+    },
+    {
+      "pr": 4135,
+      "lane": "H267",
+      "severity": "P2",
+      "summary": "Make equal-duration wait, lock and holder report rankings deterministic.",
+      "mechanism": "Share the gathered wait order with longest and display, sort tied locks by name, and resolve holder ties by task name and hold completeness.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4175,
+      "lane": "H335",
+      "severity": "P2",
+      "summary": "Remove casts from counter access and reporting.",
+      "mechanism": "Map Count and Call variants to their indices exhaustively, read tally addresses with addr() and zero-extend heap counters to preserve const heap_kept.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/print.rs"
+      ]
+    },
+    {
+      "pr": 4195,
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove numeric casts from meter unit tests.",
+      "mechanism": "Use the counter index methods, typed wait ranges, direct lock iteration and lossless or checked size conversions.",
+      "files": [
+        "crates/blaze-meter/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4242,
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Remove decimal narrowing and use checked counter access.",
+      "mechanism": "Keep up to six trailing thousands groups as u64 so formatting only propagates writer errors. Use split_at_checked in the const counter lookup.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/print.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Live wait/lock tables retain wrapping counter accumulation and already-wrapped single rows cannot be reconstructed during reporting",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/print.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "H446 test_ambient_leak warns on the test-only std import for two TLS isolation tests. This warning does not block the edition.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/tests.rs"
+      ],
+      "blocked_by": "Neither core nor blaze-sys provides safe scoped thread spawning for these tests."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Minimal bottom-layer metering crate depending only on blaze-sys."
+  },
+  "conclusions": [
+    "System counter deltas saturate, percentage divisors are guarded, perf errors remain typed, and Stage-0 compatibility is verified (#3894).",
+    "H190 reviewed narrowing conversions in measurement and reporting. No P0 or P1 findings remain.",
+    "H217 found no targeted Stage-0 constructs or shell execution. Linux perf opens both descriptors with CLOEXEC. Successful groups remain open after thread exit until process exit because native thread locals lack destructors. The earlier P2 limitation remains: live wait and lock rows use modular deltas, so reports cannot reconstruct a full counter wrap within one interval.",
+    "H244 static audit confirmed Linux and macOS counter signatures. Aligned Linux guards with blaze-sys support for x86_64 and aarch64 and replaced pointer addr() for Stage-0 compatibility.",
+    "H267 fixed report ties and reviewed perf error cleanup and Stage-0 calls. Live bounded tallies retain their documented order-dependent eviction policy.",
+    "H302 checked counter, report and OS buffer access and bounded conversions of OS readings.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 removed test casts and found no stored-allocator containers. The formatter's checked conversion to u16 always fits because decimal groups are below 1000.",
+    "H361 static audit. No macro definitions or allow attributes. The testing-only atomic fetch_update closure always returns Some, so contention retries and only the prior state is discarded.",
+    "H392 removed the formatter's lossy map_err and simplified checked counter access. Preserved public meter APIs used by blaze-core and blaze-mem. No legacy containers, trivial macros or blaze-std dependency.",
+    "H414 static audit confirmed blaze-sys counter signatures and telemetry callers. Added unrun tests for const counter lookup, both missing-index cases, decimal padding through u64::MAX and writer errors. No production changes.",
+    "H446 edition_2026_11_ready=true (static review only). Group::FrameTagBytes retains the frame_bytes label. Formatting and collection fixtures use a stack writer and arrays. The std_use rule exempts test code. Two TLS isolation tests use std::thread::scope and retain the test-only std import.",
+    "H466 P2 (lib.rs, print.rs, tests.rs). Preserve wait totals and expose lock saturation across worker merges. Saturate counter cells, detect overflow before lock aggregation and carry fractional averages into the remainder row. Retain count-only and time-only waits in reports.",
+    "H466 edition_2026_11_ready=true (static review only). Added unrun tests for counter saturation, fractional wait averages, zero-time waits and single-slot lock overflow."
+  ]
+}

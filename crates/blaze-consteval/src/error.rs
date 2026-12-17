@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use blaze_air::const_eval_seam::ConstTryFailure;
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{ItemKey, Range};
 
@@ -32,6 +33,8 @@ pub enum Op {
 /// One part of a panic's message, in order: a string argument, or an integer one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanicPart<'a> {
+    /// A discharged `?` stopped evaluation before any runtime conversion.
+    ConstTry(ConstTryFailure),
     Str(Vec<u8, Alloc<'a>>),
     Int(i128),
     Uint(u128),
@@ -58,6 +61,8 @@ pub enum Refusal<'a> {
     Uninit { offset: u64 },
     /// An access outside its allocation.
     OutOfBounds { offset: u64, size: u64, len: u64 },
+    /// A typed access through a pointer with insufficient guaranteed alignment.
+    Misaligned { required_log2: u8, actual_log2: u8 },
     /// A use of a pointer whose allocation has ended.
     Dangling,
     /// A pointer read or used as an integer: a constant has no addresses.
@@ -87,6 +92,9 @@ pub enum Refusal<'a> {
     InvalidBool { value: u128 },
     InvalidChar { value: u128 },
     InvalidTag { bits: u128 },
+    /// A scalar outside its inclusive, possibly wrapping range, including a null
+    /// reference or function pointer.
+    InvalidRange { value: u128, start: u128, end: u128 },
     /// `transmute` between types of different sizes.
     TransmuteSize { from: u64, to: u64 },
     /// `unreachable_unchecked` or an uninhabited value reached.
@@ -97,7 +105,7 @@ pub enum Refusal<'a> {
     NonzeroOnZero { name: &'static str },
     /// The constant panicked: the message's parts.
     Panic { parts: Vec<PanicPart<'a>, Alloc<'a>> },
-    /// An implicit discriminant one past its `repr` type's largest value.
+    /// A discriminant outside the range of its representation.
     DiscriminantOverflow { variant: u32 },
 
     // Bounds (rule 18).
@@ -144,8 +152,19 @@ pub struct ConstError<'a> {
     pub refusal: Refusal<'a>,
 }
 
+impl ConstError<'_> {
+    pub fn as_const_try_failure(&self) -> Option<ConstTryFailure> {
+        let Refusal::Panic { parts } = &self.refusal else { return None };
+        let PanicPart::ConstTry(failure) = parts.first()? else { return None };
+        Some(*failure)
+    }
+}
+
 impl fmt::Display for ConstError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(failure) = self.as_const_try_failure() {
+            return write!(f, "{failure}");
+        }
         write!(f, "constant {:#x}", self.constant.0)?;
         if let Some(at) = self.at {
             write!(f, " (body {:#x}, bytes {}..{})", at.body.0, at.range.start, at.range.end)?;
@@ -161,6 +180,9 @@ impl fmt::Display for ConstError<'_> {
             Refusal::OutOfBounds { offset, size, len } => {
                 write!(f, "an access of {size} bytes at offset {offset} of an allocation of {len} bytes")
             }
+            Refusal::Misaligned { required_log2, actual_log2 } => {
+                write!(f, "pointer requires 2^{required_log2} byte alignment, guaranteed only 2^{actual_log2}")
+            }
             Refusal::Dangling => write!(f, "a use of a dangling pointer"),
             Refusal::PointerAsInt => write!(f, "a pointer used as an integer: a constant has no addresses"),
             Refusal::IntAsPointer => write!(f, "an integer used as a pointer: it points to no allocation"),
@@ -169,54 +191,21 @@ impl fmt::Display for ConstError<'_> {
             Refusal::WriteToImmutable => write!(f, "a write to immutable memory"),
             Refusal::MutableStatic { item } => write!(f, "a constant reads mutable static {:#x}", item.0),
             Refusal::NotConstFn { item } => write!(f, "a call of {:#x}, which is not a `const fn`", item.0),
-            Refusal::UnstableConstFn { item, feature } => {
-                const HEX: [&str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
-                f.write_str("a call of 0x")?;
-                let mut parts = ["0"; 32];
-                let mut n = 0usize;
-                let mut v = item.0;
-                loop {
-                    let nibble = usize::from((v & 0xf).to_le_bytes()[0]);
-                    if let (Some(slot), Some(&digit)) = (parts.get_mut(n), HEX.get(nibble)) {
-                        *slot = digit;
-                        n += 1;
-                    }
-                    v >>= 4;
-                    if v == 0 {
-                        break;
-                    }
-                }
-                if let Some(written) = parts.get(..n) {
-                    for s in written.iter().rev() {
-                        f.write_str(s)?;
-                    }
-                }
-                f.write_str(", which is not yet stable as a `const fn` (feature 0x")?;
-                let mut n = 0usize;
-                let mut v = u128::from(feature.0);
-                loop {
-                    let nibble = usize::from((v & 0xf).to_le_bytes()[0]);
-                    if let (Some(slot), Some(&digit)) = (parts.get_mut(n), HEX.get(nibble)) {
-                        *slot = digit;
-                        n += 1;
-                    }
-                    v >>= 4;
-                    if v == 0 {
-                        break;
-                    }
-                }
-                if let Some(written) = parts.get(..n) {
-                    for s in written.iter().rev() {
-                        f.write_str(s)?;
-                    }
-                }
-                f.write_str(")")
-            }
+            Refusal::UnstableConstFn { item, feature } => write!(
+                f, "a call of {:#x}, which is not yet stable as a `const fn` (feature {:#x})", item.0, feature.0
+            ),
             Refusal::UnknownIntrinsic { item } => write!(f, "a call of {:#x}, an intrinsic blaze's intrinsics table does not hold", item.0),
             Refusal::FnFact { item, fact } => write!(f, "a call of {:#x}: its kind is not known: {fact}", item.0),
             Refusal::InvalidBool { value } => write!(f, "{value} is not a valid `bool`"),
             Refusal::InvalidChar { value } => write!(f, "{value:#x} is not a valid `char`"),
             Refusal::InvalidTag { bits } => write!(f, "{bits:#x} is the tag of no variant"),
+            Refusal::InvalidRange { value, start, end } => {
+                if start > end {
+                    write!(f, "expected a scalar >= {start:#x} or <= {end:#x}, found {value:#x}")
+                } else {
+                    write!(f, "expected a scalar in {start:#x}..={end:#x}, found {value:#x}")
+                }
+            }
             Refusal::TransmuteSize { from, to } => write!(f, "`transmute` from {from} bytes to {to} bytes"),
             Refusal::Unreachable => write!(f, "entered unreachable code"),
             Refusal::NonzeroOnZero { name } => write!(f, "`{name}` called on 0"),
@@ -224,6 +213,7 @@ impl fmt::Display for ConstError<'_> {
                 write!(f, "the constant panicked: ")?;
                 for p in parts.iter() {
                     match p {
+                        PanicPart::ConstTry(failure) => write!(f, "{failure}")?,
                         PanicPart::Str(s) => write!(f, "{}", core::str::from_utf8(s).unwrap_or("<not UTF-8>"))?,
                         PanicPart::Int(v) => write!(f, "{v}")?,
                         PanicPart::Uint(v) => write!(f, "{v}")?,
@@ -233,7 +223,7 @@ impl fmt::Display for ConstError<'_> {
                 Ok(())
             }
             Refusal::DiscriminantOverflow { variant } => {
-                write!(f, "variant {variant}'s implicit discriminant overflows its `repr` type")
+                write!(f, "variant {variant}'s discriminant does not fit its `repr` type")
             }
             Refusal::StepLimit { limit } => write!(f, "more than {limit} steps"),
             Refusal::MemoryLimit { limit } => write!(f, "more than {limit} live bytes"),

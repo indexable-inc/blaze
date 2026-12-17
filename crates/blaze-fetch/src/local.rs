@@ -79,7 +79,7 @@ pub fn git_db_folder(repo: &str, folder: &str) -> bool {
         let stripped = raw.strip_suffix(".git").unwrap_or(raw);
         if stripped.is_empty() { "_empty" } else { stripped }
     };
-    if stem == "." || stem == ".." || stem.contains('/') || stem.contains('\\') {
+    if stem == "." || stem == ".." || stem.contains(['/', '\\', '\0', ':']) {
         return false;
     }
     let Some(hash) = folder.strip_prefix(stem).and_then(|rest| rest.strip_prefix('-')) else {
@@ -120,7 +120,7 @@ pub struct ArchiveName {
 impl ArchiveName {
     pub fn as_str(&self) -> &str {
         // Only ASCII bytes are ever written (`archive_name`).
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        core::str::from_utf8(self.bytes.get(..usize::from(self.len)).unwrap_or_default()).unwrap_or("")
     }
 }
 
@@ -184,11 +184,13 @@ pub fn archive_name(unit: &Unit<'_, '_>) -> Result<ArchiveName, AdoptRefused> {
     let mut out = ArchiveName { bytes: [0; NAME_MOST], len: 0 };
     let mut at = 0;
     for part in [name.as_bytes(), b"-", version.as_bytes(), SUFFIX.as_bytes()] {
-        out.bytes[at..at + part.len()].copy_from_slice(part);
-        at += part.len();
+        let end = at + part.len();
+        out.bytes.get_mut(at..end).ok_or(AdoptRefused::Name)?.copy_from_slice(part);
+        at = end;
     }
     // At most NAME_MOST (135), by the checks above.
-    out.len = u8::try_from(at).map_err(|_| AdoptRefused::Name)?;
+    let Ok(len) = u8::try_from(at) else { return Err(AdoptRefused::Name) };
+    out.len = len;
     Ok(out)
 }
 
@@ -206,11 +208,9 @@ pub fn adopt_in<'a, S: Sink>(
     let Unit::Crate { name, version, sha256, .. } = unit else {
         return Err(AdoptRefused::NotACrate);
     };
-    let got = blaze_sha256::digest(archive);
-    if got != *sha256 {
-        return Err(AdoptRefused::Mismatch { want: *sha256, got });
-    }
-    unpack::crate_record_in(name, version.as_str(), *sha256, archive, limits, out, alloc).map_err(AdoptRefused::Unpack)
+    let verified = unpack::VerifiedCrate::verify(archive, *sha256)
+        .map_err(|got| AdoptRefused::Mismatch { want: *sha256, got })?;
+    unpack::verified_record_in(name, version.as_str(), verified, limits, out, alloc).map_err(AdoptRefused::Unpack)
 }
 
 /// [`adopt_in`], into the heap.
@@ -240,17 +240,6 @@ pub fn adopt_git_db_in<'a, D: blaze_git_fetch::store::ObjectSource<Alloc<'a>>, S
         return Err(AdoptRefused::NotGit);
     };
     unpack::git_db_record_in(*commit, packs, source, limits, out, alloc).map_err(AdoptRefused::Unpack)
-}
-
-/// [`adopt_git_db_in`], into the heap.
-pub fn adopt_git_db<'a, D: blaze_git_fetch::store::ObjectSource<Alloc<'a>>>(
-    unit: &Unit<'_, '_>,
-    packs: &[(&[u8], u64)],
-    source: &mut D,
-    limits: &Limits,
-    alloc: Alloc<'a>,
-) -> Result<(Vec<u8, Alloc<'a>>, Made), AdoptRefused> {
-    adopt_git_db_in(unit, packs, source, limits, Vec::new_in(alloc), alloc)
 }
 
 /// What one place gave for a unit.
@@ -305,11 +294,11 @@ mod tests {
     };
     use blaze_manifest::lock::LockId;
     use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
-    use crate::tests::make_crate;
+    use crate::tests::{TestVec, make_crate, test_bytes, test_vec};
     use blaze_text::Writes as _;
 
     use super::{
-        AdoptRefused, Miss, Tried, Try, adopt, adopt_git_db, archive_name, crates_io_folder, git_db_folder, git_idx_file,
+        AdoptRefused, Miss, Tried, Try, adopt, adopt_git_db_in, archive_name, crates_io_folder, git_db_folder, git_idx_file,
     };
     use crate::pack::PackView;
     use crate::plan::Unit;
@@ -322,21 +311,19 @@ mod tests {
     }
 
     fn git_loose(kind: GitKind, body: &[u8]) -> OwnVec<u8, Alloc<'static>> {
-        let mut raw = OwnVec::new_in(blaze_own::testing::heap().alloc());
         let header = alloc::format!("{} {}\0", kind.name(), body.len());
-        raw.extend_from_slice(header.as_bytes());
-        raw.extend_from_slice(body);
+        let mut raw = test_bytes(header.as_bytes());
+        with alloc = blaze_own::testing::heap().alloc() { raw.extend_from_slice(body); }
         git_zlib(raw.as_slice())
     }
 
     /// Builds a packfile AND its matching version-2 `.idx` file for `objects`.
-    fn git_pack_and_idx(objects: &[(GitKind, &[u8])]) -> (OwnVec<u8, Alloc<'static>>, OwnVec<u8, Alloc<'static>>) {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut pack = OwnVec::new_in(alloc);
-        pack.extend_from_slice(b"PACK");
+    fn git_pack_and_idx(objects: &[(GitKind, &[u8])]) -> (TestVec<u8>, TestVec<u8>)
+    using alloc: Alloc<'static> {
+        let mut pack = test_bytes(b"PACK");
         pack.extend_from_slice(&2u32.to_be_bytes());
         pack.extend_from_slice(&u32::try_from(objects.len()).expect("count").to_be_bytes());
-        let mut entries: std::vec::Vec<(Oid, u32)> = std::vec::Vec::new();
+        let mut entries = test_vec();
         for (kind, bytes) in objects {
             let offset = u32::try_from(pack.len()).expect("offset");
             let oid = oid_of(*kind, bytes);
@@ -363,20 +350,19 @@ mod tests {
         pack.extend_from_slice(&pack_sha);
 
         entries.sort_by(|a, b| a.0.0.cmp(&b.0.0));
-        let mut idx = OwnVec::new_in(alloc);
-        idx.extend_from_slice(&[0xff, b't', b'O', b'c']);
+        let mut idx = test_bytes(&[0xff, b't', b'O', b'c']);
         idx.extend_from_slice(&2u32.to_be_bytes());
         for first in 0u8..=255 {
             let count = entries.iter().filter(|(oid, _)| oid.0[0] <= first).count();
             idx.extend_from_slice(&u32::try_from(count).expect("fanout").to_be_bytes());
         }
-        for (oid, _) in &entries {
+        for (oid, _) in entries.iter() {
             idx.extend_from_slice(&oid.0);
         }
-        for _ in &entries {
+        for _ in entries.iter() {
             idx.extend_from_slice(&0u32.to_be_bytes());
         }
-        for (_, offset) in &entries {
+        for (_, offset) in entries.iter() {
             idx.extend_from_slice(&offset.to_be_bytes());
         }
         idx.extend_from_slice(&pack_sha);
@@ -385,17 +371,17 @@ mod tests {
         (pack, idx)
     }
 
-    struct MemGitDb {
-        loose: std::collections::BTreeMap<[u8; 20], std::vec::Vec<u8>>,
-        packs: std::vec::Vec<std::vec::Vec<u8>>,
+    struct MemGitDb<'a> {
+        loose: std::collections::BTreeMap<[u8; 20], &'a [u8]>,
+        packs: &'a [&'a [u8]],
         pack_bytes_read: u64,
         loose_hits: u32,
     }
 
-    impl ObjectSource<Alloc<'static>> for MemGitDb {
+    impl ObjectSource<Alloc<'static>> for MemGitDb<'_> {
         fn read_loose(&mut self, oid: &Oid, out: &mut OwnVec<u8, Alloc<'static>>) -> Result<bool, StoreWhy> {
             out.clear();
-            let Some(bytes) = self.loose.get(&oid.0) else { return Ok(false) };
+            let Some(&bytes) = self.loose.get(&oid.0) else { return Ok(false) };
             self.loose_hits += 1;
             out.extend_from_slice(bytes);
             Ok(true)
@@ -403,7 +389,7 @@ mod tests {
 
         fn read_pack_range(&mut self, pack_idx: usize, offset: u64, len: u64, out: &mut OwnVec<u8, Alloc<'static>>) -> Result<bool, StoreWhy> {
             out.clear();
-            let Some(pack) = self.packs.get(pack_idx) else { return Ok(false) };
+            let Some(&pack) = self.packs.get(pack_idx) else { return Ok(false) };
             let start = usize::try_from(offset).unwrap_or(usize::MAX);
             let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
             let Some(slice) = pack.get(start..end) else { return Ok(false) };
@@ -413,9 +399,9 @@ mod tests {
         }
     }
 
-    fn git_tree_of(entries: &mut [(&str, u32, Oid)]) -> OwnVec<u8, Alloc<'static>> {
+    fn git_tree_of(entries: &mut [(&str, u32, Oid)]) -> TestVec<u8> using alloc: Alloc<'static> {
         entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut out = OwnVec::new_in(blaze_own::testing::heap().alloc());
+        let mut out = test_vec();
         for (name, mode, oid) in entries.iter() {
             let header = alloc::format!("{mode:o} {name}\0");
             out.extend_from_slice(header.as_bytes());
@@ -424,22 +410,21 @@ mod tests {
         out
     }
 
-    fn git_pkt(payload: &[u8], out: &mut OwnVec<u8, Alloc<'static>>) {
+    fn git_pkt(payload: &[u8], out: &mut TestVec<u8>) using alloc: Alloc<'static> {
         let len = alloc::format!("{:04x}", payload.len() + 4);
         out.extend_from_slice(len.as_bytes());
         out.extend_from_slice(payload);
     }
 
-    fn git_answer_of(commit: Oid, pack: &[u8]) -> OwnVec<u8, Alloc<'static>> {
-        let mut out = OwnVec::new_in(blaze_own::testing::heap().alloc());
+    fn git_answer_of(commit: Oid, pack: &[u8]) -> TestVec<u8> using alloc: Alloc<'static> {
+        let mut out = test_vec();
         git_pkt(b"shallow-info\n", &mut out);
         let shallow = alloc::format!("shallow {commit}\n");
         git_pkt(shallow.as_bytes(), &mut out);
         out.extend_from_slice(b"0001");
         git_pkt(b"packfile\n", &mut out);
         for piece in pack.chunks(4096) {
-            let mut line = OwnVec::new_in(blaze_own::testing::heap().alloc());
-            line.push(1u8);
+            let mut line = test_bytes(&[1]);
             line.extend_from_slice(piece);
             git_pkt(line.as_slice(), &mut out);
         }
@@ -472,10 +457,8 @@ mod tests {
         assert_eq!(record.as_slice(), network.as_slice(), "an adopted record is the network path's, byte for byte");
         assert_eq!(made.files, 2);
         let view = PackView::open_source(&unit.source(), record.as_slice()).expect("it opens under the lock's source id");
-        assert_eq!(
-            view.read("src/lib.rs", blaze_own::testing::heap().alloc()).expect("reads src/lib.rs").map(|file| file.bytes.as_slice().to_vec()),
-            Some(b"pub fn a() {}\n".to_vec())
-        );
+        let file = view.read("src/lib.rs", blaze_own::testing::heap().alloc()).expect("reads src/lib.rs");
+        assert_eq!(file.expect("src/lib.rs present").bytes.as_slice(), b"pub fn a() {}\n");
 
         let got = blaze_sha256::digest(other.as_slice());
         assert_ne!(got, sha256);
@@ -545,10 +528,14 @@ mod tests {
     /// Expected: `test local::tests::a_git_db_on_the_machine_is_adopted_only_by_the_locks_commit ... ok`
     #[test]
     fn a_git_db_on_the_machine_is_adopted_only_by_the_locks_commit() {
-        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = blaze_own::testing::heap().alloc() { check_git_adoption(); }
+    }
+
+    fn check_git_adoption() using alloc: Alloc<'static> {
         let lib = b"pub fn g() -> u32 { 7 }\n";
         let manifest = b"[package]\nname = \"g\"\nversion = \"0.1.0\"\n";
-        let big_unreachable = vec![b'x'; 256 * 1024];
+        let mut big_unreachable = test_vec();
+        big_unreachable.resize(256 * 1024, b'x');
         let lib_oid = oid_of(GitKind::Blob, lib);
         let manifest_oid = oid_of(GitKind::Blob, manifest);
         let src_tree = git_tree_of(&mut [("lib.rs", 0o100644, lib_oid)]);
@@ -574,7 +561,7 @@ mod tests {
             (GitKind::Commit, commit_bytes.as_bytes()),
         ]);
         let answer = git_answer_of(commit, full_pack.as_slice());
-        let (network, _) = unpack::git_record(commit, answer.as_slice(), 1 << 20, &limits, alloc)
+        let (network, _) = unpack::git_record_in(commit, answer.as_slice(), 1 << 20, &limits, OwnVec::new_in(alloc), alloc)
             .expect("the network path's record");
 
         // Split the repository across loose objects + 2 packs (including a large unreachable blob
@@ -588,9 +575,10 @@ mod tests {
             (GitKind::Tree, src_tree.as_slice()),
             (GitKind::Blob, lib),
         ]);
+        let loose = git_loose(GitKind::Commit, commit_bytes.as_bytes());
         let mut db = MemGitDb {
-            loose: std::collections::BTreeMap::from([(commit.0, git_loose(GitKind::Commit, commit_bytes.as_bytes()).as_slice().to_vec())]),
-            packs: vec![pack0.as_slice().to_vec(), pack1.as_slice().to_vec()],
+            loose: std::collections::BTreeMap::from([(commit.0, loose.as_slice())]),
+            packs: &[pack0.as_slice(), pack1.as_slice()],
             pack_bytes_read: 0,
             loose_hits: 0,
         };
@@ -598,17 +586,15 @@ mod tests {
             (idx0.as_slice(), u64::try_from(pack0.len()).expect("len")),
             (idx1.as_slice(), u64::try_from(pack1.len()).expect("len")),
         ];
-        let (record, made) = adopt_git_db(&unit, &pack_tables, &mut db, &limits, alloc)
+        let (record, made) = adopt_git_db_in(&unit, &pack_tables, &mut db, &limits, OwnVec::new_in(alloc), alloc)
             .expect("split loose + multi-pack git db is adopted");
         assert_eq!(record.as_slice(), network.as_slice(), "adopted git db record equals network path byte for byte");
         assert_eq!(made.files, 3);
         assert_eq!(db.loose_hits, 1, "pinned commit must be read and verified exactly once");
         assert!(db.pack_bytes_read < 4096, "must not read unreachable pack objects: read {}", db.pack_bytes_read);
         let view = PackView::open_source(&unit.source(), record.as_slice()).expect("opens under git source id");
-        assert_eq!(
-            view.read("src/lib.rs", alloc).expect("read").map(|file| file.bytes.as_slice().to_vec()),
-            Some(lib.to_vec())
-        );
+        let file = view.read("src/lib.rs", alloc).expect("read").expect("src/lib.rs present");
+        assert_eq!(file.bytes.as_slice(), lib);
         let sub_entry = view.find_entry("sub").expect("submodule entry");
         assert_eq!(sub_entry.mode, crate::Mode::Submodule);
         assert_eq!(sub_entry.submodule_commit(), Some(sub_oid.0));
@@ -617,7 +603,7 @@ mod tests {
         let mut tight = limits;
         tight.git_pack.most_objects = 3;
         assert!(matches!(
-            adopt_git_db(&unit, &pack_tables, &mut db, &tight, alloc),
+            adopt_git_db_in(&unit, &pack_tables, &mut db, &tight, OwnVec::new_in(alloc), alloc),
             Err(AdoptRefused::Unpack(UnpackError::GitStore(StoreWhy::Entry(blaze_git_fetch::PackWhy::ObjectsOver { .. }))))
         ));
 
@@ -625,20 +611,21 @@ mod tests {
         let missing_unit = Unit::Git { repo: "https://github.com/example/g.git", commit: Oid([0x55; 20]), packages: 1 };
         db.pack_bytes_read = 0;
         assert_eq!(
-            adopt_git_db(&missing_unit, &pack_tables, &mut db, &limits, alloc).map(|(_, m)| m),
+            adopt_git_db_in(&missing_unit, &pack_tables, &mut db, &limits, OwnVec::new_in(alloc), alloc).map(|(_, m)| m),
             Err(AdoptRefused::Unpack(UnpackError::NoCommit))
         );
         assert_eq!(db.pack_bytes_read, 0, "missing commit must read zero packfile bytes");
 
         // Tampered loose object is refused by its SHA-1 check.
+        let tampered = git_loose(GitKind::Commit, b"tree 0000000000000000000000000000000000000000\n");
         let mut tampered_db = MemGitDb {
-            loose: std::collections::BTreeMap::from([(commit.0, git_loose(GitKind::Commit, b"tree 0000000000000000000000000000000000000000\n").as_slice().to_vec())]),
-            packs: vec![],
+            loose: std::collections::BTreeMap::from([(commit.0, tampered.as_slice())]),
+            packs: &[],
             pack_bytes_read: 0,
             loose_hits: 0,
         };
         assert!(matches!(
-            adopt_git_db(&unit, &[], &mut tampered_db, &limits, alloc),
+            adopt_git_db_in(&unit, &[], &mut tampered_db, &limits, OwnVec::new_in(alloc), alloc),
             Err(AdoptRefused::Unpack(UnpackError::GitStore(StoreWhy::Id { .. })))
         ));
 
@@ -646,7 +633,7 @@ mod tests {
         version.str("1.0.0");
         let krate = Unit::Crate { package: LockId(0), name: "c", version, sha256: [0; 32] };
         assert_eq!(
-            adopt_git_db(&krate, &pack_tables, &mut db, &limits, alloc).map(|(_, m)| m),
+            adopt_git_db_in(&krate, &pack_tables, &mut db, &limits, OwnVec::new_in(alloc), alloc).map(|(_, m)| m),
             Err(AdoptRefused::NotGit)
         );
     }

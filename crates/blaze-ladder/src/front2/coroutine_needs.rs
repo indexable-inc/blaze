@@ -21,7 +21,8 @@
 use blaze_build::layout::LayoutFacts;
 use blaze_build::{BuildError, CoroutineOf, coroutine_of};
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use crate::guarded::OwnedVec;
 use blaze_typeck::{ItemKey, List, PNode, PTy, PortableTys};
 
 #[inline]
@@ -48,7 +49,7 @@ pub(crate) fn held_coroutines<'a>(
     roots: &[PTy],
     facts: &dyn LayoutFacts,
     alloc: Alloc<'a>,
-) -> Result<Vec<CoroutineOf, Alloc<'a>>, BuildError> {
+) -> Result<OwnedVec<'a, CoroutineOf>, BuildError> {
     collect_coroutines(ground, roots, facts, false, alloc)
 }
 
@@ -65,7 +66,7 @@ pub(crate) fn referenced_coroutines<'a>(
     roots: &[PTy],
     facts: &dyn LayoutFacts,
     alloc: Alloc<'a>,
-) -> Result<Vec<CoroutineOf, Alloc<'a>>, BuildError> {
+) -> Result<OwnedVec<'a, CoroutineOf>, BuildError> {
     collect_coroutines(ground, roots, facts, true, alloc)
 }
 
@@ -98,17 +99,16 @@ fn is_lazy_need(err: &BuildError) -> bool {
         )
 }
 
-/// Fast local check on an ADT's type table: returns `true` only if `ty` (within `types`,
-/// without touching `facts` or the trait solver) directly mentions an `Opaque`, `Coroutine`,
-/// or `Future` node. Used so `Walk::Syntactic` behind `&T`/`*mut T` still catches non-generic
+/// Fast local check on an ADT's type table: returns `true` if `ty` directly mentions an
+/// `Opaque`, `Coroutine`, or `Future` node, or the local stack fills.
+/// Used so `Walk::Syntactic` behind `&T`/`*mut T` still catches non-generic
 /// TAIT coroutine fields without expanding arbitrary `Provider`/`ArcInner`/`BTreeNode` structs.
 fn adt_field_mentions_opaque_or_coro(types: blaze_typeck::PTys<'_>, ty: PTy) -> bool {
-    let mut stack = [PTy(0); 32];
+    let mut stack = [ty; 32];
     let mut len = 1usize;
-    stack[0] = ty;
     while len > 0 {
         len -= 1;
-        let cur = stack[len];
+        let Some(&cur) = stack.get(len) else { return true };
         let Ok(node) = types.node(cur) else { continue };
         match node {
             PNode::Opaque(..) | PNode::Coroutine { .. } | PNode::Future(..) => return true,
@@ -123,20 +123,22 @@ fn adt_field_mentions_opaque_or_coro(types: blaze_typeck::PTys<'_>, ty: PTy) -> 
             | PNode::ExTrait(_, l) => {
                 if let Ok(elems) = types.list(l) {
                     for &e in elems {
-                        if len < stack.len() {
-                            stack[len] = e;
-                            len += 1;
-                        }
+                        // On overflow, let the full walk decide instead of dropping a field.
+                        let Some(slot) = stack.get_mut(len) else { return true };
+                        *slot = e;
+                        len += 1;
                     }
                 }
             }
             PNode::Array(inner, _) | PNode::Pat(inner, _) | PNode::Ref(_, inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) => {
-                if len < stack.len() {
-                    stack[len] = inner;
-                    len += 1;
-                }
+                let Some(slot) = stack.get_mut(len) else { return true };
+                *slot = inner;
+                len += 1;
             }
-            _ => {}
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::OutRef(_) | PNode::Param(_) | PNode::Alias { .. }
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+            | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {}
         }
     }
     false
@@ -148,19 +150,19 @@ fn collect_coroutines<'a>(
     facts: &dyn LayoutFacts,
     through_ptrs: bool,
     alloc: Alloc<'a>,
-) -> Result<Vec<CoroutineOf, Alloc<'a>>, BuildError> {
+) -> Result<OwnedVec<'a, CoroutineOf>, BuildError> {
     let past = |_| BuildError::Malformed { what: "a type past the ground table (held_coroutines)" };
-    let mut out: Vec<CoroutineOf, Alloc<'a>> = Vec::new_in(alloc);
-    let mut todo: Vec<(PTy, Walk), Alloc<'a>> = Vec::with_capacity_in(roots.len(), alloc);
+    let mut out: OwnedVec<'a, CoroutineOf> = OwnedVec::new_in(alloc);
+    let mut todo: OwnedVec<'a, (PTy, Walk)> = OwnedVec::with_capacity_in(roots.len(), alloc);
     for &r in roots {
-        todo.push((r, Walk::Inline));
+        todo.push_in((r, Walk::Inline));
     }
     // Every ground type entered, storing the strongest `Walk` mode already run (O(1) per type).
     let mut seen: Map<PTy, Walk, FixedState, Alloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     let mut out_seen: Set<(ItemKey, List, u32), FixedState, Alloc<'a>> =
         Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-    let mut args: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+    let mut args: OwnedVec<'a, PTy> = OwnedVec::new_in(alloc);
     // Batch all missing ADT / askable needs across the reachable frontier in one traversal so
     // lazy front ends materialize the entire level in a single `make_asked` round (`O(depth)`
     // rounds instead of `O(N_adts)` rounds for wide error enums).
@@ -192,32 +194,32 @@ fn collect_coroutines<'a>(
             | PNode::ConstValue { .. } => {}
             PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) => {
                 if through_ptrs {
-                    todo.push((inner, Walk::Syntactic));
+                    todo.push_in((inner, Walk::Syntactic));
                     // For a direct pointer/reference to a non-generic ADT holding a TAIT
                     // (`Opaque`) coroutine field (e.g. `Pin<&mut ConcreteHolder>`), ground ONLY
                     // fields whose own ADT definition mentions `Opaque`/`Coroutine`/`Future`.
                     // Ordinary data structs (`Provider`, `ArcInner`, `BTreeNode`, `Timeout<F>`)
                     // never pay any `blaze_build::ground` or trait-solver cost here.
-                    if mode == Walk::Inline
-                        && let Ok(PNode::Adt(key, l)) = ground.view().node(inner)
-                    {
-                        let Some(adt) = facts.adt(key) else {
-                            first_askable.get_or_insert(BuildError::NoAdt { adt: key });
-                            continue;
-                        };
-                        args.clear();
-                        args.extend_from_slice(ground.view().list(l).map_err(past)?);
-                        for field in adt.fields {
-                            if !adt_field_mentions_opaque_or_coro(adt.types, field.ty) {
+                    if mode == Walk::Inline {
+                        if let Ok(PNode::Adt(key, l)) = ground.view().node(inner) {
+                            let Some(adt) = facts.adt(key) else {
+                                first_askable.get_or_insert(BuildError::NoAdt { adt: key });
                                 continue;
-                            }
-                            match blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts) {
-                                Ok(g) => todo.push((g, Walk::Syntactic)),
-                                Err(e) if is_askable_need(&e) => {
-                                    first_askable.get_or_insert(e);
+                            };
+                            args.clear();
+                            args.extend_from_slice_in(ground.view().list(l).map_err(past)?);
+                            for field in adt.fields {
+                                if !adt_field_mentions_opaque_or_coro(adt.types, field.ty) {
+                                    continue;
                                 }
-                                Err(e) if !is_lazy_need(&e) => {}
-                                Err(e) => return Err(e),
+                                match blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts) {
+                                    Ok(g) => todo.push_in((g, Walk::Syntactic)),
+                                    Err(e) if is_askable_need(&e) => {
+                                        first_askable.get_or_insert(e);
+                                    }
+                                    Err(e) if !is_lazy_need(&e) => {}
+                                    Err(e) => return Err(e),
+                                }
                             }
                         }
                     }
@@ -226,33 +228,33 @@ fn collect_coroutines<'a>(
             PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Dynamic(l) | PNode::ExTrait(_, l) => {
                 if through_ptrs {
                     for &elem in ground.view().list(l).map_err(past)? {
-                        todo.push((elem, Walk::Syntactic));
+                        todo.push_in((elem, Walk::Syntactic));
                     }
                 }
             }
             PNode::ExProj { args: l, term, .. } => {
                 if through_ptrs {
-                    todo.push((term, Walk::Syntactic));
+                    todo.push_in((term, Walk::Syntactic));
                     for &elem in ground.view().list(l).map_err(past)? {
-                        todo.push((elem, Walk::Syntactic));
+                        todo.push_in((elem, Walk::Syntactic));
                     }
                 }
             }
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                 for &elem in ground.view().list(l).map_err(past)? {
-                    todo.push((elem, mode));
+                    todo.push_in((elem, mode));
                 }
             }
             // The element; the length is a constant.
-            PNode::Array(element, _) => todo.push((element, mode)),
+            PNode::Array(element, _) => todo.push_in((element, mode)),
             // A pattern type is held as its base.
-            PNode::Pat(base, _) => todo.push((base, mode)),
+            PNode::Pat(base, _) => todo.push_in((base, mode)),
             PNode::Adt(key, l) => {
                 args.clear();
-                args.extend_from_slice(ground.view().list(l).map_err(past)?);
+                args.extend_from_slice_in(ground.view().list(l).map_err(past)?);
                 if through_ptrs {
                     for &arg in args.iter() {
-                        todo.push((arg, Walk::Syntactic));
+                        todo.push_in((arg, Walk::Syntactic));
                     }
                 }
                 if mode == Walk::Syntactic {
@@ -284,15 +286,22 @@ fn collect_coroutines<'a>(
                         ) => continue,
                         Ok(PNode::Ref(..) | PNode::Ptr(..) | PNode::Slice(_)) if !through_ptrs => continue,
                         Ok(PNode::Param(idx)) => {
-                            if let Some(&arg) = args.get(idx as usize) {
-                                todo.push((arg, mode));
+                            if let Some(&arg) = usize::try_from(idx).ok().and_then(|i| args.as_slice().get(i)) {
+                                todo.push_in((arg, mode));
                                 continue;
                             }
                         }
-                        _ => {}
+                        Ok(
+                            PNode::Ref(..) | PNode::Ptr(..) | PNode::Slice(_) | PNode::OutRef(_)
+                            | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Array(..)
+                            | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+                            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                            | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. },
+                        ) | Err(_) => {}
                     }
                     match blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts) {
-                        Ok(g) => todo.push((g, mode)),
+                        Ok(g) => todo.push_in((g, mode)),
                         Err(e) if is_askable_need(&e) => {
                             first_askable.get_or_insert(e);
                         }
@@ -302,10 +311,10 @@ fn collect_coroutines<'a>(
             }
             PNode::Closure { owner, ordinal, args: l } => {
                 args.clear();
-                args.extend_from_slice(ground.view().list(l).map_err(past)?);
+                args.extend_from_slice_in(ground.view().list(l).map_err(past)?);
                 if through_ptrs {
                     for &arg in args.iter() {
-                        todo.push((arg, Walk::Syntactic));
+                        todo.push_in((arg, Walk::Syntactic));
                     }
                 }
                 if mode == Walk::Syntactic {
@@ -315,7 +324,7 @@ fn collect_coroutines<'a>(
                     return Err(BuildError::ClosureOwnerUnchecked { owner, ordinal });
                 };
                 match blaze_build::ground(closure.types, closure.env, &args, ground, alloc, facts) {
-                    Ok(env) => todo.push((env, mode)),
+                    Ok(env) => todo.push_in((env, mode)),
                     Err(e) if is_askable_need(&e) => {
                         first_askable.get_or_insert(e);
                     }
@@ -332,11 +341,11 @@ fn collect_coroutines<'a>(
                         return Err(BuildError::UnsupportedSig { what: "a value holding more than 4096 coroutines by value" });
                     }
                     out_seen.insert(key);
-                    out.push(of);
+                    out.push_in(of);
                 }
                 if through_ptrs {
                     for &arg in ground.view().list(l).map_err(past)? {
-                        todo.push((arg, Walk::Syntactic));
+                        todo.push_in((arg, Walk::Syntactic));
                     }
                 }
             }
@@ -366,7 +375,7 @@ fn collect_coroutines<'a>(
 /// visit.
 struct Frame<'a> {
     of: CoroutineOf,
-    held: Vec<CoroutineOf, Alloc<'a>>,
+    held: OwnedVec<'a, CoroutineOf>,
     next: usize,
 }
 
@@ -379,15 +388,15 @@ struct Frame<'a> {
 /// while it is on the stack ([`HOLDS_ITSELF`], E0733), and a chain or a list past [`MOST_HELD`].
 pub(crate) fn layout_order<'a>(
     roots: &[CoroutineOf],
-    held_by: &mut dyn FnMut(CoroutineOf) -> Result<Option<Vec<CoroutineOf, Alloc<'a>>>, BuildError>,
+    held_by: &mut dyn FnMut(CoroutineOf) -> Result<Option<OwnedVec<'a, CoroutineOf>>, BuildError>,
     alloc: Alloc<'a>,
-) -> Result<Vec<CoroutineOf, Alloc<'a>>, OrderError<'a>> {
-    let mut order: Vec<CoroutineOf, Alloc<'a>> = Vec::new_in(alloc);
+) -> Result<OwnedVec<'a, CoroutineOf>, OrderError<'a>> {
+    let mut order: OwnedVec<'a, CoroutineOf> = OwnedVec::new_in(alloc);
     let mut ordered: Set<(ItemKey, List, u32), FixedState, Alloc<'a>> =
         Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut on_stack: Set<(ItemKey, List, u32), FixedState, Alloc<'a>> =
         Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-    let mut stack: Vec<Frame<'a>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut stack: OwnedVec<'a, Frame<'a>> = OwnedVec::new_in(alloc);
     for &root in roots {
         let root_key = coro_key(root);
         if ordered.contains(&root_key) {
@@ -395,9 +404,9 @@ pub(crate) fn layout_order<'a>(
         }
         let Some(held) = held_by(root).map_err(OrderError::Build)? else { continue };
         on_stack.insert(root_key);
-        stack.push(Frame { of: root, held, next: 0 });
+        stack.push_in(Frame { of: root, held, next: 0 });
         while let Some(top) = stack.last_mut() {
-            let Some(&child) = top.held.get(top.next) else {
+            let Some(&child) = top.held.as_slice().get(top.next) else {
                 // Every coroutine its state holds is ordered: this one is next.
                 let of = top.of;
                 stack.pop();
@@ -407,20 +416,20 @@ pub(crate) fn layout_order<'a>(
                     return Err(OrderError::Build(BuildError::UnsupportedSig { what: "more than 4096 coroutine states demanded by one instance" }));
                 }
                 ordered.insert(of_key);
-                order.push(of);
+                order.push_in(of);
                 continue;
             };
             top.next += 1;
             let child_key = coro_key(child);
-            if on_stack.contains(&child_key)
-                && let Some(at) = stack.iter().position(|f| f.of == child)
-            {
-                // The cycle, item by item: from the first frame that is `child` to the top,
-                // then `child` again.
-                let mut cycle: Vec<CoroutineOf, Alloc<'a>> = Vec::with_capacity_in(stack.len() - at + 1, alloc);
-                cycle.extend(stack[at..].iter().map(|f| f.of));
-                cycle.push(child);
-                return Err(OrderError::HoldsItself(cycle));
+            if on_stack.contains(&child_key) {
+                if let Some(at) = stack.iter().position(|f| f.of == child) {
+                    // The cycle, item by item: from the first frame that is `child` to the top,
+                    // then `child` again.
+                    let mut cycle: OwnedVec<'a, CoroutineOf> = OwnedVec::with_capacity_in(stack.len() - at + 1, alloc);
+                    cycle.extend_in(stack.iter().skip(at).map(|f| f.of));
+                    cycle.push_in(child);
+                    return Err(OrderError::HoldsItself(cycle));
+                }
             }
             if ordered.contains(&child_key) {
                 continue;
@@ -430,7 +439,7 @@ pub(crate) fn layout_order<'a>(
             }
             let Some(held) = held_by(child).map_err(OrderError::Build)? else { continue };
             on_stack.insert(child_key);
-            stack.push(Frame { of: child, held, next: 0 });
+            stack.push_in(Frame { of: child, held, next: 0 });
         }
     }
     Ok(order)
@@ -441,7 +450,7 @@ pub(crate) enum OrderError<'a> {
     /// A state holds itself by value ([`HOLDS_ITSELF`], E0733): the coroutines of the cycle in
     /// the order each holds the next, the first repeated last. The caller names each by its
     /// owner fn's path.
-    HoldsItself(Vec<CoroutineOf, Alloc<'a>>),
+    HoldsItself(OwnedVec<'a, CoroutineOf>),
     /// A refusal of `held_by`, or a bound past [`MOST_HELD`].
     Build(BuildError),
 }
@@ -453,7 +462,7 @@ mod tests {
     use blaze_mem::Frame as MemFrame;
     use blaze_typeck::{Adt, ItemKey, Mutbl, Name, PNode, PTy, PTys, PortableTys};
 
-    use super::*;
+    use super::{BuildError, CoroutineOf, OwnedVec, held_coroutines, referenced_coroutines};
 
     struct EmptyFacts;
 
@@ -482,20 +491,20 @@ mod tests {
         let alloc = erased.handle();
         let mut ground = PortableTys::new_in(alloc);
         let owner = ItemKey(42);
-        let empty = ground.intern_list(&[]).ok().unwrap_or_else(|| unreachable!());
-        let coro = ground.intern(PNode::Coroutine { owner, ordinal: 0, args: empty }).ok().unwrap_or_else(|| unreachable!());
-        let raw_ptr = ground.intern(PNode::Ptr(Mutbl::Not, coro)).ok().unwrap_or_else(|| unreachable!());
-        let mut_ref = ground.intern(PNode::Ref(Mutbl::Mut, coro)).ok().unwrap_or_else(|| unreachable!());
-        let fn_args = ground.intern_list(&[coro]).ok().unwrap_or_else(|| unreachable!());
-        let fn_def = ground.intern(PNode::FnDef(ItemKey(7), fn_args)).ok().unwrap_or_else(|| unreachable!());
+        let empty = crate::must_ok(ground.intern_list(&[]), "intern coroutine fixture type");
+        let coro = crate::must_ok(ground.intern(PNode::Coroutine { owner, ordinal: 0, args: empty }), "intern coroutine fixture type");
+        let raw_ptr = crate::must_ok(ground.intern(PNode::Ptr(Mutbl::Not, coro)), "intern coroutine fixture type");
+        let mut_ref = crate::must_ok(ground.intern(PNode::Ref(Mutbl::Mut, coro)), "intern coroutine fixture type");
+        let fn_args = crate::must_ok(ground.intern_list(&[coro]), "intern coroutine fixture type");
+        let fn_def = crate::must_ok(ground.intern(PNode::FnDef(ItemKey(7), fn_args)), "intern coroutine fixture type");
 
         let expected = CoroutineOf { owner, ordinal: 0, owner_args: empty };
         let held = held_coroutines(&mut ground, &[raw_ptr, mut_ref, fn_def], &EmptyFacts, alloc).ok();
-        assert_eq!(held.as_deref(), Some(&[][..]));
+        assert_eq!(held.as_ref().map(|rows| rows.as_slice()), Some(&[][..]));
 
         for root in [raw_ptr, mut_ref, fn_def] {
             let found = referenced_coroutines(&mut ground, &[root], &EmptyFacts, alloc).ok();
-            assert_eq!(found.as_deref(), Some(&[expected][..]));
+            assert_eq!(found.as_ref().map(|rows| rows.as_slice()), Some(&[expected][..]));
         }
     }
 
@@ -506,8 +515,8 @@ mod tests {
         let alloc = erased.handle();
         let mut ground = PortableTys::new_in(alloc);
         let owner = ItemKey(99);
-        let empty = ground.intern_list(&[]).ok().unwrap_or_else(|| unreachable!());
-        let closure = ground.intern(PNode::Closure { owner, ordinal: 2, args: empty }).ok().unwrap_or_else(|| unreachable!());
+        let empty = crate::must_ok(ground.intern_list(&[]), "intern coroutine fixture type");
+        let closure = crate::must_ok(ground.intern(PNode::Closure { owner, ordinal: 2, args: empty }), "intern coroutine fixture type");
         let err = held_coroutines(&mut ground, &[closure], &EmptyFacts, alloc);
         assert!(
             matches!(err, Err(BuildError::ClosureOwnerUnchecked { owner: o, ordinal: 2 }) if o == owner),
@@ -520,12 +529,12 @@ mod tests {
         use core::cell::RefCell;
 
         struct RecordingEmptyFacts<'a> {
-            asked: RefCell<Vec<ItemKey, Alloc<'a>>>,
+            asked: RefCell<OwnedVec<'a, ItemKey>>,
         }
 
         impl LayoutFacts for RecordingEmptyFacts<'_> {
             fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-                self.asked.borrow_mut().push(key);
+                self.asked.borrow_mut().push_in(key);
                 None
             }
             fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> { Err(Missing { item: key }) }
@@ -548,14 +557,14 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let mut ground = PortableTys::new_in(alloc);
-        let empty = ground.intern_list(&[]).ok().unwrap_or_else(|| unreachable!());
-        let a = ground.intern(PNode::Adt(ItemKey(101), empty)).ok().unwrap_or_else(|| unreachable!());
-        let b = ground.intern(PNode::Adt(ItemKey(102), empty)).ok().unwrap_or_else(|| unreachable!());
-        let c = ground.intern(PNode::Adt(ItemKey(103), empty)).ok().unwrap_or_else(|| unreachable!());
-        let tup_list = ground.intern_list(&[a, b, c]).ok().unwrap_or_else(|| unreachable!());
-        let tup = ground.intern(PNode::Tuple(tup_list)).ok().unwrap_or_else(|| unreachable!());
+        let empty = crate::must_ok(ground.intern_list(&[]), "intern coroutine fixture type");
+        let a = crate::must_ok(ground.intern(PNode::Adt(ItemKey(101), empty)), "intern coroutine fixture type");
+        let b = crate::must_ok(ground.intern(PNode::Adt(ItemKey(102), empty)), "intern coroutine fixture type");
+        let c = crate::must_ok(ground.intern(PNode::Adt(ItemKey(103), empty)), "intern coroutine fixture type");
+        let tup_list = crate::must_ok(ground.intern_list(&[a, b, c]), "intern coroutine fixture type");
+        let tup = crate::must_ok(ground.intern(PNode::Tuple(tup_list)), "intern coroutine fixture type");
 
-        let facts = RecordingEmptyFacts { asked: RefCell::new(Vec::new_in(alloc)) };
+        let facts = RecordingEmptyFacts { asked: RefCell::new(OwnedVec::new_in(alloc)) };
         let err = referenced_coroutines(&mut ground, &[tup], &facts, alloc);
         assert!(matches!(err, Err(BuildError::NoAdt { adt: ItemKey(103) })), "expected first-popped missing ADT: {err:?}");
         let mut asked = facts.asked.into_inner();

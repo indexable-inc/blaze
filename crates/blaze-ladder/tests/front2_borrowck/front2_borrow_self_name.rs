@@ -51,8 +51,8 @@ const BODIES: [&str; 5] = ["escapes", "stays", "passes", "escapes_ref", "passes_
 fn a_borrow_returned_through_self_name_is_found_by_the_borrow_check() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/selfname/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
@@ -60,16 +60,16 @@ fn a_borrow_returned_through_self_name_is_found_by_the_borrow_check() {
         dir: "/selfname/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
-    let key_of = |name: &str| names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect("fixture body");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
+    let key_of = |name: &str| crate::must_some(names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)), "fixture body");
 
     // Under the one call rule (production): every verdict printed first.
     let mut got: Vec<(&str, Vec<&str>, Option<BorrowRefused>)> = Vec::new();
@@ -80,7 +80,7 @@ fn a_borrow_returned_through_self_name_is_found_by_the_borrow_check() {
         std::println!("one rule: {name}: codes {codes:?}, refused {:?}", borrows.refused.as_ref().map(|r| std::format!("{r}")));
         got.push((name, codes, borrows.refused));
     }
-    let of = |n: &str| got.iter().find(|r| r.0 == n).expect("checked above");
+    let of = |n: &str| crate::must_some(got.iter().find(|r| r.0 == n), "checked above");
 
     // The oracle: rustc's E0515, checked whole.
     for n in ["escapes", "escapes_ref"] {

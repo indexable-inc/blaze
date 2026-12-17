@@ -4,22 +4,24 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 //! 100% deterministic output: identical tie-breaking independent of parallel walk order.
 
-use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
-use blaze_search::graph::{EntityGraph, authority_boost};
+use bfind_expr::GuardedVec;
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
+use blaze_own::{AllocFailure, DropWith, FixedVec, LinearGuard, SharedAlloc, String as OwnString};
+use blaze_search::graph::{EntityGraph, MAX_COCHANGE_GROUP, authority_boost};
 use blaze_search::model::{DocId, Edge, EdgeKind};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
 use blaze_search::signals::{
     DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, SignalLedger,
 };
 
+use crate::{u32_to_f32, u64_to_f32, usize_to_f32};
 use crate::ignore::FileClass;
 use crate::query::{MAX_TERMS, Query};
 use crate::signals::doc_id_for_rel_path;
-use crate::simd_scan::{ContentScan, Snippet};
+use crate::simd_scan::{ContentScan, Snippet, has_term_simd};
 use crate::tokenize::{
-    MatchKind, TokenMatch, basename_stem, canonical_stem_into, contains_ignore_ascii_case,
-    default_project_bucket, find_token_sequence_span, match_name_term_cased, split_path,
+    MatchKind, TokenMatch, basename_stem, canonical_stem_into, default_project_bucket, find_literal,
+    find_token_sequence_span, match_name_term_cased, split_path,
 };
 
 /// Maximum candidate nodes included in `EntityGraph` PageRank (bounds authority compute to < 0.2 ms).
@@ -117,7 +119,7 @@ impl PathMatchSummary {
             if bm.kind > self.best_basename_kind {
                 self.best_basename_kind = bm.kind;
             }
-            if (term.clause_id as usize) < 64 {
+            if term.clause_id < 64 {
                 self.basename_clause_mask |= 1u64 << term.clause_id;
             }
         }
@@ -134,7 +136,7 @@ impl PathMatchSummary {
             if overall.kind > self.best_path_kind {
                 self.best_path_kind = overall.kind;
             }
-            if (term.clause_id as usize) < 64 {
+            if term.clause_id < 64 {
                 self.path_clause_mask |= 1u64 << term.clause_id;
             }
             if overall.kind >= MatchKind::ExactToken {
@@ -178,7 +180,7 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
             continue;
         }
         let hit = if !allow_fuzzy {
-            has_term_in_path_simd(rel_bytes, term, case_sensitive)
+            has_term_simd(rel_bytes, term, case_sensitive)
         } else if case_sensitive {
             let raw_b = term.bytes_raw();
             raw_b.get(term.anchor_idx).is_some_and(|&b| blaze_memchr::memchr(b, rel_bytes).is_some())
@@ -191,13 +193,10 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
             candidate_term_mask |= 1u64 << ti;
         }
     }
-    if candidate_term_mask == 0 {
-        return summary;
-    }
 
-    // Check `-excluded` terms against path.
+    // Content-only hits must also respect path exclusions.
     for ex in query.excludes.iter() {
-        if has_term_in_path_simd(rel_bytes, ex, case_sensitive) {
+        if has_term_simd(rel_bytes, ex, case_sensitive) {
             let ex_bytes = if case_sensitive || ex.is_compound_ident {
                 ex.bytes_raw()
             } else {
@@ -211,6 +210,9 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
         }
     }
 
+    if candidate_term_mask == 0 && query.phrases.is_empty() {
+        return summary;
+    }
     let (parent, basename) = split_path(rel_path);
 
     for (ti, term) in query.terms.iter().take(term_count).enumerate() {
@@ -233,7 +235,7 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
     // `"this is cool"` matching `ThisIsCool.rs`, `this_is_cool.rs`, `THIS_IS_COOL.rs`, `this-is-cool.rs`).
     for phrase in query.phrases.iter() {
         if path_matches_phrase(rel_bytes, phrase.as_bytes(), case_sensitive) {
-            summary.phrase_hits += 1;
+            summary.phrase_hits = summary.phrase_hits.saturating_add(1);
         }
     }
 
@@ -245,11 +247,8 @@ fn path_matches_phrase(path_bytes: &[u8], phrase: &[u8], case_sensitive: bool) -
     if phrase.is_empty() {
         return false;
     }
-    if case_sensitive {
-        return blaze_memchr::memmem::find(path_bytes, phrase).is_some();
-    }
-    contains_ignore_ascii_case(path_bytes, phrase)
-        || find_token_sequence_span(path_bytes, phrase).is_some()
+    find_literal(path_bytes, phrase, case_sensitive).is_some()
+        || (!case_sensitive && find_token_sequence_span(path_bytes, phrase).is_some())
 }
 
 /// Zero-allocation cross-script path matcher using `blaze_search::normalize::for_each_token`.
@@ -301,7 +300,7 @@ fn score_path_cross_script(rel_path: &str, query: &Query<'_>, term_count: usize)
 
     for phrase in query.phrases.iter() {
         if path_matches_phrase(rel_path.as_bytes(), phrase.as_bytes(), query.case_sensitive) {
-            summary.phrase_hits += 1;
+            summary.phrase_hits = summary.phrase_hits.saturating_add(1);
         }
     }
 
@@ -329,14 +328,14 @@ fn match_segment_cross_script(seg: &str, stem: &str, needle: &str, is_cjk: bool)
                 best = TokenMatch { kind: MatchKind::ExactToken, coverage: 1.0 };
             }
         } else if tok.len() > needle.len() && tok.starts_with(needle) {
-            let cov = (needle.len() as f32 / tok.len() as f32).clamp(0.1, 1.0);
+            let cov = (usize_to_f32(needle.len()) / usize_to_f32(tok.len())).clamp(0.1, 1.0);
             if best.kind < MatchKind::PrefixToken
                 || (best.kind == MatchKind::PrefixToken && cov > best.coverage)
             {
                 best = TokenMatch { kind: MatchKind::PrefixToken, coverage: cov };
             }
         } else if tok.len() > needle.len() && tok.contains(needle) {
-            let cov = (needle.len() as f32 / tok.len() as f32).clamp(0.1, 1.0);
+            let cov = (usize_to_f32(needle.len()) / usize_to_f32(tok.len())).clamp(0.1, 1.0);
             if best.kind < MatchKind::Substring
                 || (best.kind == MatchKind::Substring && cov > best.coverage)
             {
@@ -345,53 +344,6 @@ fn match_segment_cross_script(seg: &str, stem: &str, needle: &str, is_cjk: bool)
         }
     });
     best
-}
-
-/// Fast SIMD rarest-byte-anchored substring check for paths (honoring `case_sensitive`).
-#[inline]
-fn has_term_in_path_simd(
-    haystack: &[u8],
-    term: &crate::query::QueryTerm<'_>,
-    case_sensitive: bool,
-) -> bool {
-    if !case_sensitive && term.is_compound_ident && find_token_sequence_span(haystack, term.bytes_raw()).is_some() {
-        return true;
-    }
-    let needle = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
-    let nlen = needle.len();
-    if nlen == 0 || haystack.len() < nlen {
-        return false;
-    }
-    let anchor_idx = term.anchor_idx.min(nlen - 1);
-    let anchor_exact = needle[anchor_idx];
-    let same_case = case_sensitive || term.anchor_lo == term.anchor_hi;
-    let mut search_from = anchor_idx;
-    let max_anchor_pos = haystack.len() - (nlen - anchor_idx);
-    while search_from <= max_anchor_pos {
-        let slice = &haystack[search_from..=max_anchor_pos];
-        let rel = if case_sensitive {
-            blaze_memchr::memchr(anchor_exact, slice)
-        } else if same_case {
-            blaze_memchr::memchr(term.anchor_lo, slice)
-        } else {
-            blaze_memchr::memchr2(term.anchor_lo, term.anchor_hi, slice)
-        };
-        let Some(rel_pos) = rel else {
-            return false;
-        };
-        let anchor_pos = search_from + rel_pos;
-        let start = anchor_pos - anchor_idx;
-        let matched = if case_sensitive {
-            &haystack[start..start + nlen] == needle
-        } else {
-            haystack[start..start + nlen].eq_ignore_ascii_case(needle)
-        };
-        if matched {
-            return true;
-        }
-        search_from = anchor_pos + 1;
-    }
-    false
 }
 
 /// One raw candidate collected by a worker thread before corpus-wide IDF scoring.
@@ -421,7 +373,7 @@ pub struct Candidate<'a> {
     /// Extra multiplicative boost from symbol definitions / field matches (default `1.0`).
     pub extra_boost: f32,
     /// High-priority snippets (e.g. exact `fn:` definition line, video timestamp cue, PDF meta, GPU similarity).
-    pub meta_snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
+    pub meta_snippets: GuardedVec<'a, Snippet<'a>>,
 }
 
 /// Corpus-wide statistics aggregated across all worker threads for exact BM25F IDF.
@@ -457,14 +409,16 @@ impl Default for CorpusStats {
 
 impl CorpusStats {
     pub fn merge(&mut self, other: &CorpusStats) {
-        self.total_dirs_scanned += other.total_dirs_scanned;
-        self.total_files_scanned += other.total_files_scanned;
-        self.total_files_read += other.total_files_read;
-        self.total_bytes_read += other.total_bytes_read;
-        self.total_doc_len_sum += other.total_doc_len_sum;
-        for i in 0..MAX_TERMS {
-            self.df_exact[i] += other.df_exact[i];
-            self.df_any[i] += other.df_any[i];
+        self.total_dirs_scanned = self.total_dirs_scanned.saturating_add(other.total_dirs_scanned);
+        self.total_files_scanned = self.total_files_scanned.saturating_add(other.total_files_scanned);
+        self.total_files_read = self.total_files_read.saturating_add(other.total_files_read);
+        self.total_bytes_read = self.total_bytes_read.saturating_add(other.total_bytes_read);
+        self.total_doc_len_sum = self.total_doc_len_sum.saturating_add(other.total_doc_len_sum);
+        for (sum, &count) in self.df_exact.iter_mut().zip(&other.df_exact) {
+            *sum = sum.saturating_add(count);
+        }
+        for (sum, &count) in self.df_any.iter_mut().zip(&other.df_any) {
+            *sum = sum.saturating_add(count);
         }
         if self.hit_limit.is_none() {
             self.hit_limit = other.hit_limit;
@@ -528,7 +482,7 @@ pub struct RankedHit<'a> {
     pub breakdown: ScoreBreakdown,
     pub script: ScriptKind,
     pub tags: MatchTags,
-    pub snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
+    pub snippets: GuardedVec<'a, Snippet<'a>>,
     /// Number of similar stem/project hits folded underneath this representative in the top view.
     pub folded_similar: u32,
 }
@@ -586,13 +540,13 @@ impl Default for RankConfig {
 pub struct SearchOutcome<'a> {
     /// Top matching directories (shown first so project/folder names like `andrewgazelka/insta-story/`
     /// are spotted immediately!).
-    pub top_dirs: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
+    pub top_dirs: GuardedVec<'a, RankedHit<'a>>,
     /// Top diversified file/content results.
-    pub top_results: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
+    pub top_results: GuardedVec<'a, RankedHit<'a>>,
     /// Complete ranked list of ALL matches (for overflow spill file or `--all`).
-    pub all_ranked: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
+    pub all_ranked: GuardedVec<'a, RankedHit<'a>>,
     /// Collapsed stem/project clusters omitted from the top view.
-    pub folded_clusters: OwnVec<FoldedCluster<'a>, SharedAlloc<'a>>,
+    pub folded_clusters: GuardedVec<'a, FoldedCluster<'a>>,
     /// Total distinct projects represented across all matches.
     pub total_projects: usize,
 }
@@ -600,12 +554,12 @@ pub struct SearchOutcome<'a> {
 /// Scores every [`Candidate`] with corpus-wide BM25F + structural priors + graph authority,
 /// sorts deterministically, and applies Google-style anti-spam stem folding + project diversification (MMR).
 pub fn rank_and_diversify<'a>(
-    candidates: OwnVec<Candidate<'a>, SharedAlloc<'a>>,
+    candidates: GuardedVec<'a, Candidate<'a>>,
     stats: &CorpusStats,
     query: &Query<'_>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
-) -> SearchOutcome<'a> {
+) -> Result<SearchOutcome<'a>, AllocFailure> {
     rank_and_diversify_with_signals(candidates, stats, query, &RankSignals::default(), cfg, alloc)
 }
 
@@ -616,16 +570,16 @@ pub fn rank_and_diversify<'a>(
 /// 4. `blaze_search::graph::EntityGraph` PageRank authority (directory/project hubs + git co-change)
 /// 5. Optional multi-branch RRF (`rrf`, populated by [`fuse_branches_rrf`])
 pub fn rank_and_diversify_with_signals<'a>(
-    candidates: OwnVec<Candidate<'a>, SharedAlloc<'a>>,
+    candidates: GuardedVec<'a, Candidate<'a>>,
     stats: &CorpusStats,
     query: &Query<'_>,
     signals: &RankSignals<'_>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
-) -> SearchOutcome<'a> {
-    let total_docs = (stats.total_files_scanned + stats.total_dirs_scanned).max(1) as f32;
+) -> Result<SearchOutcome<'a>, AllocFailure> {
+    let total_docs = u64_to_f32(stats.total_files_scanned.saturating_add(stats.total_dirs_scanned).max(1));
     let avg_dl = if stats.total_files_read > 0 {
-        (stats.total_doc_len_sum as f32 / stats.total_files_read as f32).max(20.0)
+        (u64_to_f32(stats.total_doc_len_sum) / u64_to_f32(stats.total_files_read)).max(20.0)
     } else {
         120.0
     };
@@ -636,14 +590,14 @@ pub fn rank_and_diversify_with_signals<'a>(
     let term_count = query.terms.len().min(MAX_TERMS);
     let mut idf_exact = [1.0f32; MAX_TERMS];
     let mut idf_any = [1.0f32; MAX_TERMS];
-    for i in 0..term_count {
-        let de = stats.df_exact[i] as f32;
-        let da = stats.df_any[i] as f32;
-        idf_exact[i] = bm25_idf(total_docs, de);
-        idf_any[i] = bm25_idf(total_docs, da);
+    for (idf, &df) in idf_exact.iter_mut().zip(&stats.df_exact).take(term_count) {
+        *idf = bm25_idf(total_docs, u64_to_f32(df));
+    }
+    for (idf, &df) in idf_any.iter_mut().zip(&stats.df_any).take(term_count) {
+        *idf = bm25_idf(total_docs, u64_to_f32(df));
     }
 
-    let sig_clauses = query.significant_clause_count().max(1) as f32;
+    let sig_clauses = f32::from(query.significant_clause_count().max(1));
     let now_ms = if signals.now_ms > 0 {
         signals.now_ms
     } else {
@@ -652,8 +606,7 @@ pub fn rank_and_diversify_with_signals<'a>(
 
     let has_ledger = signals.ledger.is_some_and(|l| !l.is_empty());
 
-    let mut scored = OwnVec::new_in(alloc);
-    let _ = scored.try_reserve(candidates.len());
+    let mut scored = GuardedVec::try_with_capacity_in(candidates.len().min(4096), alloc)?;
 
     for cand in candidates.into_iter() {
         let mut score_res =
@@ -686,14 +639,12 @@ pub fn rank_and_diversify_with_signals<'a>(
 
         let (_, basename) = split_path(cand.rel_path.as_str());
         let mut stem = OwnString::new_in(alloc);
-        canonical_stem_into(basename, &mut stem);
+        canonical_stem_into(basename, &mut stem)?;
 
         let project_bucket = if !cand.project_bucket.is_empty() {
             cand.project_bucket
         } else {
-            let mut pb = OwnString::new_in(alloc);
-            let _ = pb.try_push_str(default_project_bucket(cand.rel_path.as_str()));
-            pb
+            OwnString::try_from_str_in(default_project_bucket(cand.rel_path.as_str()), alloc)?
         };
 
         let mut snippets = cand.meta_snippets;
@@ -702,7 +653,7 @@ pub fn rank_and_diversify_with_signals<'a>(
                 if snippets.len() >= 3 {
                     break;
                 }
-                let _ = snippets.try_push(snip);
+                snippets.try_push(snip).map_err(|e| e.why)?;
             }
         }
 
@@ -717,7 +668,7 @@ pub fn rank_and_diversify_with_signals<'a>(
             total: prelim_total,
         };
 
-        let _ = scored.try_push(RankedHit {
+        scored.try_push(RankedHit {
             kind: cand.kind,
             rel_path: cand.rel_path,
             project_bucket,
@@ -730,11 +681,11 @@ pub fn rank_and_diversify_with_signals<'a>(
             tags: score_res.tags,
             snippets,
             folded_similar: 0,
-        });
+        }).map_err(|e| e.why)?;
     }
 
     // Fuse `blaze_search::graph::EntityGraph` PageRank authority (directory/project hubs + git co-change)!
-    apply_graph_authority(scored.as_mut_slice(), signals, alloc);
+    apply_graph_authority(scored.as_mut_slice(), signals, alloc)?;
 
     diversify_ranked_hits(scored, cfg, alloc)
 }
@@ -748,7 +699,7 @@ pub fn fuse_branches_rrf<'a>(
     signals: &RankSignals<'_>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
-) -> SearchOutcome<'a> {
+) -> Result<SearchOutcome<'a>, AllocFailure> {
     let k = if rrf_k.is_finite() && rrf_k > 0.0 { rrf_k } else { 60.0 };
     let now_ms = if signals.now_ms > 0 {
         signals.now_ms
@@ -756,28 +707,23 @@ pub fn fuse_branches_rrf<'a>(
         cfg.now_secs.saturating_mul(1000)
     };
 
-    // Deduplicate hits across branches by `(kind_byte, rel_path)` preserving best metadata/snippets.
-    let mut index_by_key: Map<OwnString<SharedAlloc<'a>>, usize, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut fused: OwnVec<RankedHit<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let mut raw_lexical_best: OwnVec<f32, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    // Deduplicate hits across branches by `(is_dir, rel_path)` preserving best metadata/snippets.
+    let mut index_by_key: Map<(bool, &str), usize, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
+    let mut fused: GuardedVec<'a, RankedHit<'a>> = GuardedVec::new_in(alloc);
 
     for (branch_weight, outcome) in branch_results.iter() {
         let w = if branch_weight.is_finite() && *branch_weight > 0.0 { *branch_weight } else { 1.0 };
         for (rank_zero, hit) in outcome.all_ranked.iter().enumerate() {
-            let rank_one = (rank_zero + 1) as f32;
+            let rank_one = usize_to_f32(rank_zero + 1);
             let rrf_contrib = (w / (k + rank_one)) * RRF_SCALE;
 
-            let mut key = OwnString::new_in(alloc);
-            let _ = key.try_push(if hit.kind == EntryKind::Dir { 'D' } else { 'F' });
-            let _ = key.try_push(':');
-            let _ = key.try_push_str(hit.rel_path.as_str());
+            let key = (hit.kind == EntryKind::Dir, hit.rel_path.as_str());
 
-            if let Some(&idx) = index_by_key.get(&key) {
-                let slot = &mut fused.as_mut_slice()[idx];
+            if let Some(slot) = index_by_key.get(&key).and_then(|&idx| fused.as_mut_slice().get_mut(idx)) {
                 slot.breakdown.rrf += rrf_contrib;
-                if hit.breakdown.lexical > raw_lexical_best.as_slice()[idx] {
-                    raw_lexical_best.as_mut_slice()[idx] = hit.breakdown.lexical;
+                if hit.breakdown.lexical > slot.breakdown.lexical {
+                    slot.breakdown.lexical = hit.breakdown.lexical;
                 }
                 if slot.script == ScriptKind::Other && hit.script != ScriptKind::Other {
                     slot.script = hit.script;
@@ -789,31 +735,29 @@ pub fn fuse_branches_rrf<'a>(
                     }
                     let already = slot.snippets.iter().any(|s| s.line_no == snip.line_no);
                     if !already {
-                        let mut text = OwnString::new_in(alloc);
-                        let _ = text.try_push_str(snip.text.as_str());
-                        let _ = slot.snippets.try_push(Snippet {
+                        let text = OwnString::try_from_str_in(snip.text.as_str(), alloc)?;
+                        slot.snippets.try_push(Snippet {
                             line_no: snip.line_no,
                             text,
                             distinct_clauses: snip.distinct_clauses,
                             has_phrase: snip.has_phrase,
-                        });
+                        }).map_err(|e| e.why)?;
                     }
                 }
             } else {
                 let idx = fused.len();
-                let mut cloned = clone_hit(hit, alloc);
+                let mut cloned = clone_hit(hit, alloc)?;
                 cloned.breakdown.rrf = rrf_contrib;
-                let _ = raw_lexical_best.try_push(hit.breakdown.lexical);
-                let _ = fused.try_push(cloned);
-                let _ = index_by_key.insert(key, idx);
+                fused.try_push(cloned).map_err(|e| e.why)?;
+                index_by_key.try_get_or_insert_with(&key, |k| (*k, idx))?;
             }
         }
     }
 
     // Recompute compressed lexical tie-breaker + behavioral signals across all fused candidates so
     // RRF genuinely governs cross-language fusion regardless of per-branch BM25 scale differences!
-    for (idx, hit) in fused.as_mut_slice().iter_mut().enumerate() {
-        let best_lex = raw_lexical_best.as_slice()[idx];
+    for hit in fused.as_mut_slice().iter_mut() {
+        let best_lex = hit.breakdown.lexical;
         let lexical_norm = if best_lex > 0.0 { 0.5 * ln_f32(1.0 + best_lex) } else { 0.0 };
         let doc_id = doc_id_for_rel_path(signals.root_prefix, hit.rel_path.as_str());
         let (frecency, navboost_vote) = compute_behavioral_signals(signals, doc_id, now_ms);
@@ -830,7 +774,7 @@ pub fn fuse_branches_rrf<'a>(
         hit.score = total;
     }
 
-    apply_graph_authority(fused.as_mut_slice(), signals, alloc);
+    apply_graph_authority(fused.as_mut_slice(), signals, alloc)?;
     diversify_ranked_hits(fused, cfg, alloc)
 }
 
@@ -888,9 +832,9 @@ fn apply_graph_authority<'a>(
     scored: &mut [RankedHit<'a>],
     signals: &RankSignals<'_>,
     alloc: SharedAlloc<'a>,
-) {
+) -> Result<(), AllocFailure> {
     if scored.len() < 2 {
-        return;
+        return Ok(());
     }
 
     // Sort preliminarily so if `scored.len() > MAX_GRAPH_NODES`, PageRank runs over the top candidates.
@@ -905,37 +849,32 @@ fn apply_graph_authority<'a>(
     let mut graph = EntityGraph::new_in(alloc);
 
     // Map directory path -> node index, and DocId -> node index (for co-change edges).
-    let mut dir_to_idx: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+    let mut dir_to_idx: Map<&str, u32, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     let mut doc_to_idx: Map<DocId, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n.min(512)) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(n.min(512)) })?;
     // Track first representative per parent directory to form bounded hub cliques without O(N^2).
-    let mut parent_hub: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+    let mut parent_hub: Map<&str, u32, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
 
     let has_cochange = !signals.cochange_groups.is_empty();
-    for (i, hit) in scored.iter().take(n).enumerate() {
-        let idx = i as u32;
+    for (idx, hit) in (0u32..).zip(scored.iter().take(n)) {
         if hit.kind == EntryKind::Dir {
-            let mut k = OwnString::new_in(alloc);
-            let _ = k.try_push_str(hit.rel_path.as_str());
-            let _ = dir_to_idx.insert(k, idx);
+            *dir_to_idx.try_get_or_insert_with(&hit.rel_path.as_str(), |key| (*key, idx))? = idx;
         }
         if has_cochange {
             let doc_id = doc_id_for_rel_path(signals.root_prefix, hit.rel_path.as_str());
-            let _ = doc_to_idx.insert(doc_id, idx);
+            *doc_to_idx.try_get_or_insert_with(&doc_id, |key| (*key, idx))? = idx;
         }
     }
 
     // 1. Directory & project-hub edges (`EdgeKind::Parent` + sibling hub links).
-    for (i, hit) in scored.iter().take(n).enumerate() {
-        let src = DocId(i as u32);
+    for (idx, hit) in (0u32..).zip(scored.iter().take(n)) {
+        let src = DocId(idx);
         let (parent, _) = split_path(hit.rel_path.as_str());
         if !parent.is_empty() {
-            let mut pk = OwnString::new_in(alloc);
-            let _ = pk.try_push_str(parent);
-            if let Some(&dir_idx) = dir_to_idx.get(&pk) {
-                if dir_idx != i as u32 {
+            if let Some(&dir_idx) = dir_to_idx.get(&parent) {
+                if dir_idx != idx {
                     graph.add_edge(Edge {
                         src,
                         dst: DocId(dir_idx),
@@ -944,8 +883,8 @@ fn apply_graph_authority<'a>(
                     });
                 }
             }
-            if let Some(&hub_idx) = parent_hub.get(&pk) {
-                if hub_idx != i as u32 {
+            if let Some(&hub_idx) = parent_hub.get(&parent) {
+                if hub_idx != idx {
                     graph.add_edge(Edge {
                         src,
                         dst: DocId(hub_idx),
@@ -960,14 +899,12 @@ fn apply_graph_authority<'a>(
                     });
                 }
             } else {
-                let _ = parent_hub.insert(pk, i as u32);
+                parent_hub.try_get_or_insert_with(&parent, |key| (*key, idx))?;
             }
         }
         if !hit.project_bucket.is_empty() && hit.project_bucket.as_str() != "." {
-            let mut pb = OwnString::new_in(alloc);
-            let _ = pb.try_push_str(hit.project_bucket.as_str());
-            if let Some(&proj_idx) = dir_to_idx.get(&pb) {
-                if proj_idx != i as u32 {
+            if let Some(&proj_idx) = dir_to_idx.get(&hit.project_bucket.as_str()) {
+                if proj_idx != idx {
                     graph.add_edge(Edge {
                         src,
                         dst: DocId(proj_idx),
@@ -980,29 +917,34 @@ fn apply_graph_authority<'a>(
     }
 
     // 2. Git co-change edges (`EntityGraph::add_cochange_group`).
-    let mut local_group: OwnVec<DocId, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    // EntityGraph uses only the first MAX_COCHANGE_GROUP distinct nodes.
+    let mut local_group = FixedVec::<DocId, MAX_COCHANGE_GROUP>::new();
     for group in signals.cochange_groups.iter() {
         local_group.clear();
         for &doc_id in group.iter() {
             if let Some(&node_idx) = doc_to_idx.get(&doc_id) {
                 let local_id = DocId(node_idx);
-                if !local_group.as_slice().contains(&local_id) {
-                    let _ = local_group.try_push(local_id);
+                if !local_group.as_slice().contains(&local_id) && local_group.push(local_id).is_err() {
+                    break;
                 }
             }
         }
-        if local_group.len() >= 2 {
-            graph.add_cochange_group(local_group.as_slice(), 1.2);
-        }
+        graph.add_cochange_group(local_group.as_slice(), 1.2);
     }
 
+    drop((dir_to_idx, parent_hub, doc_to_idx));
     if graph.edge_count() == 0 {
-        return;
+        return Ok(());
     }
 
-    let pr = graph.compute_pagerank(n, 0.85, 20, 1e-4);
-    for (i, hit) in scored.iter_mut().take(n).enumerate() {
-        let auth = authority_boost(pr.as_slice()[i]) * AUTHORITY_SCALE;
+    // Empty seeds give uniform teleportation across all candidate nodes.
+    let local = alloc.local();
+    let ranks = with alloc = local {
+        graph.personalized_pagerank(n, &[], 0.85, 20, 1e-4)
+    };
+    let pr = LinearGuard::new(ranks, |values| values.drop_with(local));
+    for (hit, &rank) in scored.iter_mut().take(n).zip(pr.as_slice()) {
+        let auth = authority_boost(rank) * AUTHORITY_SCALE;
         hit.breakdown.authority = auth;
         let total = combine_signal_total(
             hit.breakdown.lexical,
@@ -1014,6 +956,7 @@ fn apply_graph_authority<'a>(
         hit.breakdown.total = total;
         hit.score = total;
     }
+    Ok(())
 }
 
 fn merge_tags(a: MatchTags, b: MatchTags) -> MatchTags {
@@ -1031,16 +974,17 @@ fn merge_tags(a: MatchTags, b: MatchTags) -> MatchTags {
 }
 
 fn diversify_ranked_hits<'a>(
-    mut scored: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
+    mut scored: GuardedVec<'a, RankedHit<'a>>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
-) -> SearchOutcome<'a> {
+) -> Result<SearchOutcome<'a>, AllocFailure> {
     // Track distinct projects across all matches.
-    let mut all_projects: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+    let mut all_projects = Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     for hit in scored.iter() {
-        increment_map(&mut all_projects, hit.project_bucket.as_str(), alloc);
+        all_projects.try_get_or_insert_with(&hit.project_bucket.as_str(), |key| *key)?;
     }
+    let total_projects = all_projects.len();
+    drop(all_projects);
 
     // 100% deterministic total order: score desc -> depth asc -> rel_path bytes asc!
     scored.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1051,9 +995,10 @@ fn diversify_ranked_hits<'a>(
     });
 
     // 1. Select top matching directories (dedicated DIRS section) with stem & project diversity!
-    let mut top_dirs = OwnVec::new_in(alloc);
-    let mut dir_stem_counts: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) });
+    let mut top_dirs = GuardedVec::new_in(alloc);
+    let mut dir_stem_counts: Map<&str, u32, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) })?;
+    let mut featured_dirs = Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: None })?;
     for hit in scored.iter() {
         if top_dirs.len() >= cfg.max_top_dirs {
             break;
@@ -1062,127 +1007,120 @@ fn diversify_ranked_hits<'a>(
             continue;
         }
         let stem_cap = if hit.tags.prefix_only { 1 } else { 2 };
-        let sc = dir_stem_counts.get(&hit.canonical_stem).copied().unwrap_or(0);
+        let sc = dir_stem_counts.get(&hit.canonical_stem.as_str()).copied().unwrap_or(0);
         if sc >= stem_cap {
             continue;
         }
-        let mut sk = OwnString::new_in(alloc);
-        let _ = sk.try_push_str(hit.canonical_stem.as_str());
-        let _ = dir_stem_counts.insert(sk, sc + 1);
-        let _ = top_dirs.try_push(clone_hit(hit, alloc));
+        top_dirs.try_push(clone_hit(hit, alloc)?).map_err(|e| e.why)?;
+        let stem = hit.canonical_stem.as_str();
+        *dir_stem_counts.try_get_or_insert_with(&stem, |key| (*key, 0))? = sc + 1;
+        featured_dirs.try_get_or_insert_with(&hit.rel_path.as_str(), |key| *key)?;
     }
 
     // 2. Select diversified top results (files + directories not already shown, or files primarily)
     //    using anti-spam stem folding + per-project cap!
-    let mut top_results: OwnVec<RankedHit<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let mut stem_shown: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut stem_omitted: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut proj_shown: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut proj_omitted: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+    let mut top_results: GuardedVec<'a, RankedHit<'a>> = GuardedVec::new_in(alloc);
+    let mut stem_shown: Map<&str, u32, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
+    let mut stem_omitted: Map<&str, u32, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
+    let mut proj_shown: Map<&str, u32, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
+    let mut proj_omitted: Map<&str, u32, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     // Map stem -> index in `top_results` of its first representative so we can increment `folded_similar`.
-    let mut stem_first_idx: Map<OwnString<SharedAlloc<'a>>, usize, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+    let mut stem_first_idx: Map<&str, usize, FixedState, SharedAlloc<'a>> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
 
-    // Track indices skipped in pass 1 (in case total distinct items < display_limit, we can backfill cleanly).
-    let mut deferred_indices = OwnVec::new_in(alloc);
-
-    for (idx, hit) in scored.iter().enumerate() {
+    for hit in scored.iter() {
         // Don't duplicate directories already featured in `top_dirs`.
-        if hit.kind == EntryKind::Dir
-            && top_dirs.iter().any(|d| d.rel_path.as_str() == hit.rel_path.as_str())
-        {
+        if hit.kind == EntryKind::Dir && featured_dirs.contains(&hit.rel_path.as_str()) {
             continue;
         }
 
-        let sc = stem_shown.get(&hit.canonical_stem).copied().unwrap_or(0);
+        let sc = stem_shown.get(&hit.canonical_stem.as_str()).copied().unwrap_or(0);
         let stem_cap = if hit.tags.prefix_only {
             cfg.max_per_prefix_stem
         } else {
             cfg.max_per_exact_stem
         };
-        let pc = proj_shown.get(&hit.project_bucket).copied().unwrap_or(0);
+        let pc = proj_shown.get(&hit.project_bucket.as_str()).copied().unwrap_or(0);
 
         if top_results.len() < cfg.display_limit {
             if sc >= stem_cap {
-                increment_map(&mut stem_omitted, hit.canonical_stem.as_str(), alloc);
-                if let Some(&first_i) = stem_first_idx.get(&hit.canonical_stem) {
-                    if first_i < top_results.len() {
-                        top_results.as_mut_slice()[first_i].folded_similar += 1;
+                increment_map(&mut stem_omitted, hit.canonical_stem.as_str())?;
+                if let Some(&first_i) = stem_first_idx.get(&hit.canonical_stem.as_str()) {
+                    if let Some(first) = top_results.as_mut_slice().get_mut(first_i) {
+                        first.folded_similar = first.folded_similar.saturating_add(1);
                     }
                 }
-                let _ = deferred_indices.try_push(idx);
                 continue;
             }
             if pc >= cfg.max_per_project {
-                increment_map(&mut proj_omitted, hit.project_bucket.as_str(), alloc);
-                let _ = deferred_indices.try_push(idx);
+                increment_map(&mut proj_omitted, hit.project_bucket.as_str())?;
                 continue;
             }
 
             let pos = top_results.len();
-            let _ = top_results.try_push(clone_hit(hit, alloc));
-            increment_map(&mut stem_shown, hit.canonical_stem.as_str(), alloc);
-            increment_map(&mut proj_shown, hit.project_bucket.as_str(), alloc);
+            top_results.try_push(clone_hit(hit, alloc)?).map_err(|e| e.why)?;
+            increment_map(&mut stem_shown, hit.canonical_stem.as_str())?;
+            increment_map(&mut proj_shown, hit.project_bucket.as_str())?;
             if sc == 0 {
-                let mut sk = OwnString::new_in(alloc);
-                let _ = sk.try_push_str(hit.canonical_stem.as_str());
-                let _ = stem_first_idx.insert(sk, pos);
+                stem_first_idx.try_get_or_insert_with(&hit.canonical_stem.as_str(), |key| (*key, pos))?;
             }
         } else {
             // Past display_limit: record cluster stats so the summary shows why items were folded.
             if sc >= stem_cap {
-                increment_map(&mut stem_omitted, hit.canonical_stem.as_str(), alloc);
+                increment_map(&mut stem_omitted, hit.canonical_stem.as_str())?;
             } else if pc >= cfg.max_per_project {
-                increment_map(&mut proj_omitted, hit.project_bucket.as_str(), alloc);
+                increment_map(&mut proj_omitted, hit.project_bucket.as_str())?;
             }
         }
     }
 
+    drop(featured_dirs);
+
     // Build deterministic sorted list of folded clusters (largest omitted count first).
-    let mut folded_clusters = OwnVec::new_in(alloc);
+    let mut folded_clusters = GuardedVec::new_in(alloc);
     for (stem, &omitted) in stem_omitted.iter() {
         if omitted > 0 {
             let shown = stem_shown.get(stem).copied().unwrap_or(0);
-            let mut label = OwnString::new_in(alloc);
-            let _ = label.try_push_str(stem.as_str());
-            let _ = folded_clusters.try_push(FoldedCluster {
+            let label = OwnString::try_from_str_in(stem, alloc)?;
+            folded_clusters.try_push(FoldedCluster {
                 label,
                 kind: ClusterKind::Stem,
                 omitted_count: omitted,
                 shown_count: shown,
-            });
+            }).map_err(|e| e.why)?;
         }
     }
     for (proj, &omitted) in proj_omitted.iter() {
         if omitted > 0 {
             let shown = proj_shown.get(proj).copied().unwrap_or(0);
-            let mut label = OwnString::new_in(alloc);
-            let _ = label.try_push_str(proj.as_str());
-            let _ = folded_clusters.try_push(FoldedCluster {
+            let label = OwnString::try_from_str_in(proj, alloc)?;
+            folded_clusters.try_push(FoldedCluster {
                 label,
                 kind: ClusterKind::Project,
                 omitted_count: omitted,
                 shown_count: shown,
-            });
+            }).map_err(|e| e.why)?;
         }
     }
     folded_clusters.as_mut_slice().sort_unstable_by(|a, b| {
         b.omitted_count
             .cmp(&a.omitted_count)
             .then_with(|| a.label.as_bytes().cmp(b.label.as_bytes()))
+            .then_with(|| (a.kind == ClusterKind::Project).cmp(&(b.kind == ClusterKind::Project)))
     });
 
-    SearchOutcome {
+    drop((dir_stem_counts, stem_shown, stem_omitted, proj_shown, proj_omitted, stem_first_idx));
+    Ok(SearchOutcome {
         top_dirs,
         top_results,
         all_ranked: scored,
         folded_clusters,
-        total_projects: all_projects.len(),
-    }
+        total_projects,
+    })
 }
 
 struct ScoreResult {
@@ -1223,18 +1161,18 @@ fn score_one(
         // Compute average IDF of matched path terms (exact hits use high `idf_exact`,
         // prefix hits use lower `idf_any`!).
         let mut idf_sum = 0.0f32;
-        let mut idf_cnt = 0u32;
-        for i in 0..term_count {
+        let mut idf_cnt = 0u16;
+        for (i, (&exact, &any)) in idf_exact.iter().zip(idf_any).take(term_count).enumerate() {
             let bit = 1u64 << i;
             if (pm.exact_term_mask & bit) != 0 {
-                idf_sum += idf_exact[i];
+                idf_sum += exact;
                 idf_cnt += 1;
             } else if (pm.non_exact_term_mask & bit) != 0 {
-                idf_sum += idf_any[i] * 0.65;
+                idf_sum += any * 0.65;
                 idf_cnt += 1;
             }
         }
-        let mean_idf = if idf_cnt > 0 { (idf_sum / idf_cnt as f32).max(0.8) } else { 1.0 };
+        let mean_idf = if idf_cnt > 0 { (idf_sum / f32::from(idf_cnt)).max(0.8) } else { 1.0 };
 
         // Basename matches strongly dominate deep parent-only path matches.
         let bh = query.hints.boost;
@@ -1242,7 +1180,7 @@ fn score_one(
         // Multi-term / multi-alternative reinforcement in the same basename (e.g. `insta-story`
         // matching BOTH `insta` and `story` in `insta|story|stories`!).
         let multi_term_bonus = if pm.distinct_basename_terms >= 2 {
-            1.0 + 0.65 * (pm.distinct_basename_terms - 1) as f32
+            1.0 + 0.65 * f32::from(pm.distinct_basename_terms - 1)
         } else {
             1.0
         };
@@ -1251,18 +1189,18 @@ fn score_one(
         // Directory & shallow project prioritization (Andrew's #1 insight!).
         if cand.kind == EntryKind::Dir {
             // Shallow directories (depth 1-3) get a major boost; project roots get an extra 1.65x!
-            let depth_factor = 1.0 / (1.0 + 0.28 * (cand.depth.saturating_sub(1) as f32));
+            let depth_factor = 1.0 / (1.0 + 0.28 * f32::from(cand.depth.saturating_sub(1)));
             let root_boost = if cand.is_project_root { 1.65 } else { 1.0 };
             path_score *= 2.1 * depth_factor * root_boost * bh.dir;
         } else {
             // Files at shallower depth get a gentle tie-breaking boost.
-            let depth_factor = 1.0 / (1.0 + 0.08 * (cand.depth.saturating_sub(1) as f32));
+            let depth_factor = 1.0 / (1.0 + 0.08 * f32::from(cand.depth.saturating_sub(1)));
             path_score *= depth_factor;
         }
 
         if pm.phrase_hits > 0 {
             tags.has_phrase = true;
-            path_score += 25.0 * (pm.phrase_hits as f32) * bh.phrase;
+            path_score += 25.0 * u32_to_f32(pm.phrase_hits) * bh.phrase;
         }
     }
 
@@ -1275,19 +1213,22 @@ fn score_one(
         combined_clause_mask |= c.matched_clause_mask;
         let k1 = 1.2f32;
         let b = 0.75f32;
-        let dl_norm = 1.0 - b + b * (c.doc_len_approx as f32 / avg_dl);
+        let dl_norm = 1.0 - b + b * (u32_to_f32(c.doc_len_approx) / avg_dl);
 
-        for (i, hits) in c.term_hits.iter().take(term_count).enumerate() {
+        for ((hits, term), (&exact, &any)) in c.term_hits.iter()
+            .zip(query.terms.iter())
+            .zip(idf_exact.iter().zip(idf_any))
+        {
             if hits.total() == 0 {
                 continue;
             }
-            let stop_scale = (if query.terms[i].is_stopword { 0.25 } else { 1.0 }) * query.terms[i].boost;
+            let stop_scale = (if term.is_stopword { 0.25 } else { 1.0 }) * term.boost;
             let tf = hits.weighted_tf();
             let idf = if hits.exact_word > 0 {
                 any_content_exact = true;
-                idf_exact[i]
+                exact
             } else {
-                idf_any[i] * 0.65
+                any * 0.65
             };
             let bm25 = idf * (tf * (k1 + 1.0)) / (tf + k1 * dl_norm);
             content_score += bm25 * stop_scale;
@@ -1295,17 +1236,18 @@ fn score_one(
 
         // Line-level multi-term proximity boost (e.g. "Post an Instagram story" all on line 1!).
         if c.best_line_clauses >= 2 {
-            let prox = 1.0 + 0.85 * (c.best_line_clauses - 1) as f32;
+            let prox = 1.0 + 0.85 * f32::from(c.best_line_clauses - 1);
             content_score *= prox;
         }
         // Quoted phrase boost.
         if c.phrase_hits > 0 {
             tags.has_phrase = true;
-            content_score += 25.0 * (c.phrase_hits as f32) * query.hints.boost.phrase;
+            content_score += 25.0 * u32_to_f32(c.phrase_hits) * query.hints.boost.phrase;
         }
         // Early-in-file boost (title / header / docstring in first 20 lines!).
         if c.earliest_line <= 20 {
-            let early = 1.0 + 0.35 * (1.0 - (c.earliest_line.saturating_sub(1) as f32 / 20.0));
+            let offset = u32_to_f32(c.earliest_line.saturating_sub(1));
+            let early = 1.0 + 0.35 * (1.0 - offset / 20.0);
             content_score *= early;
         }
         content_score *= query.hints.boost.content;
@@ -1338,14 +1280,14 @@ fn score_one(
     // Count how many significant (non-stopword) query clauses were satisfied across path + content.
     let mut sig_matched_mask = 0u64;
     for t in query.terms.iter().take(term_count) {
-        if !t.is_stopword && (t.clause_id as usize) < 64 {
+        if !t.is_stopword && t.clause_id < 64 {
             let bit = 1u64 << t.clause_id;
             if (combined_clause_mask & bit) != 0 {
                 sig_matched_mask |= bit;
             }
         }
     }
-    let matched_sig = sig_matched_mask.count_ones() as f32;
+    let matched_sig = u32_to_f32(sig_matched_mask.count_ones());
     let coverage = (matched_sig / sig_clauses).clamp(0.0, 1.0);
     if sig_clauses > 1.0 {
         // Quadratic quorum boost: matching 3/3 terms gives 5.0x vs 1/3 giving 1.44x!
@@ -1357,7 +1299,7 @@ fn score_one(
         total *= cand.file_class.rank_prior();
     }
     if now_secs > 0 && cand.mtime_secs > 0 && now_secs >= cand.mtime_secs {
-        let age_days = (now_secs - cand.mtime_secs) as f32 / 86_400.0;
+        let age_days = u64_to_f32(now_secs - cand.mtime_secs) / 86_400.0;
         let recency = 1.0 + (0.15 * query.hints.boost.recency) / (1.0 + age_days / 30.0);
         total *= recency;
     }
@@ -1373,6 +1315,7 @@ fn score_one(
 /// Standard Okapi BM25 smoothed IDF: `ln(1 + (N - df + 0.5) / (df + 0.5))`.
 #[inline]
 pub fn bm25_idf(total_docs: f32, df: f32) -> f32 {
+    let df = df.max(0.0);
     let ratio = (total_docs - df + 0.5).max(0.5) / (df + 0.5);
     ln_f32(1.0 + ratio).max(0.25)
 }
@@ -1383,50 +1326,48 @@ pub fn ln_f32(x: f32) -> f32 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
-    let bits = x.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    // Shift even the smallest subnormal into the normal range before
+    // reconstructing the implicit leading bit of the significand.
+    let (bits, bias) = if x < f32::MIN_POSITIVE {
+        ((x * 8_388_608.0).to_bits(), 127 + 23)
+    } else {
+        (x.to_bits(), 127)
+    };
+    let [exponent, ..] = (bits >> 23).to_le_bytes();
+    let exp = i16::from(exponent) - bias;
     // Normalize mantissa m into [1.0, 2.0).
     let m = f32::from_bits((bits & 0x007f_ffff) | (127 << 23));
     // Transform t = (m - 1) / (m + 1) in [0, 1/3) so ln(m) = 2 * (t + t^3/3 + t^5/5 + t^7/7).
     let t = (m - 1.0) / (m + 1.0);
     let t2 = t * t;
     let poly = t * (2.0 + t2 * (2.0 / 3.0 + t2 * (2.0 / 5.0 + t2 * (2.0 / 7.0))));
-    (exp as f32) * core::f32::consts::LN_2 + poly
+    f32::from(exp) * core::f32::consts::LN_2 + poly
 }
 
-fn increment_map<'a>(
-    map: &mut Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>>,
-    key: &str,
-    alloc: SharedAlloc<'a>,
-) {
-    let mut probe = OwnString::new_in(alloc);
-    let _ = probe.try_push_str(key);
-    if let Some(v) = map.get_mut(&probe) {
-        *v += 1;
-    } else {
-        let _ = map.insert(probe, 1);
-    }
+fn increment_map<'s>(
+    map: &mut Map<&'s str, u32, FixedState, SharedAlloc<'_>>,
+    key: &'s str,
+) -> Result<(), AllocFailure> {
+    let count = map.try_get_or_insert_with(&key, |key| (*key, 0))?;
+    *count = count.saturating_add(1);
+    Ok(())
 }
 
-fn clone_hit<'a>(hit: &RankedHit<'a>, alloc: SharedAlloc<'a>) -> RankedHit<'a> {
-    let mut rel_path = OwnString::new_in(alloc);
-    let _ = rel_path.try_push_str(hit.rel_path.as_str());
-    let mut project_bucket = OwnString::new_in(alloc);
-    let _ = project_bucket.try_push_str(hit.project_bucket.as_str());
-    let mut canonical_stem = OwnString::new_in(alloc);
-    let _ = canonical_stem.try_push_str(hit.canonical_stem.as_str());
-    let mut snippets = OwnVec::new_in(alloc);
+fn clone_hit<'a>(hit: &RankedHit<'a>, alloc: SharedAlloc<'a>) -> Result<RankedHit<'a>, AllocFailure> {
+    let rel_path = OwnString::try_from_str_in(hit.rel_path.as_str(), alloc)?;
+    let project_bucket = OwnString::try_from_str_in(hit.project_bucket.as_str(), alloc)?;
+    let canonical_stem = OwnString::try_from_str_in(hit.canonical_stem.as_str(), alloc)?;
+    let mut snippets = GuardedVec::new_in(alloc);
     for s in hit.snippets.iter() {
-        let mut t = OwnString::new_in(alloc);
-        let _ = t.try_push_str(s.text.as_str());
-        let _ = snippets.try_push(Snippet {
+        let t = OwnString::try_from_str_in(s.text.as_str(), alloc)?;
+        snippets.try_push(Snippet {
             line_no: s.line_no,
             text: t,
             distinct_clauses: s.distinct_clauses,
             has_phrase: s.has_phrase,
-        });
+        }).map_err(|e| e.why)?;
     }
-    RankedHit {
+    Ok(RankedHit {
         kind: hit.kind,
         rel_path,
         project_bucket,
@@ -1439,5 +1380,5 @@ fn clone_hit<'a>(hit: &RankedHit<'a>, alloc: SharedAlloc<'a>) -> RankedHit<'a> {
         tags: hit.tags,
         snippets,
         folded_similar: hit.folded_similar,
-    }
+    })
 }

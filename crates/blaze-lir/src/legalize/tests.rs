@@ -5,6 +5,7 @@ use blaze_own::testing::{TestHeap, heap};
 
 use super::{LegalizeError, QuadRoutines, SoftFloat, VectorTarget, legalize, legalize_for};
 use crate::{
+    tests::{must_ok, must_ok_msg, must_some, must_some_msg},
     BlockKind, Builder, Flags, Full, Func, Op, Ty, Value, View,
     builder::{Param, Variadic},
     eval::{Outcome, Val, run_in},
@@ -69,24 +70,24 @@ fn mask_stores_pack_lane_zero_lowest_and_preserve_byte_boundaries() {
     use crate::{builder::MemAttrs, func::SlotKind};
 
     for lanes in [4, 8, 16, 32, 64, 128] {
-        let ty = Ty::vector(Scalar::I1, lanes).unwrap();
-        let int = Ty::int(lanes.max(8)).unwrap();
+        let ty = must_some(Ty::vector(Scalar::I1, lanes));
+        let int = must_some(Ty::int(lanes.max(8)));
         let bits = 0xb8e3_016b_8742_f5aa_0321_f0dc_3578_49b5u128 >> (128 - lanes);
-        let words: [u32; 4] = core::array::from_fn(|i| (bits >> (32 * i)) as u32);
+        let words: [u32; 4] = core::array::from_fn(|i| crate::arith::low_u32(bits >> (32 * i)));
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(int)]);
         b.set_signature(sig);
-        let slot = b.slot(1 + lanes.div_ceil(8), 0, SlotKind::Temp);
+        let slot = b.slot(1 + crate::arith::ceil_div_u32(lanes, 8), 0, SlotKind::Temp);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         let ptr = b.slot_addr(slot);
-        let mask = b.vconst(ty, &words[..ty.const_words() as usize]);
+        let mask = b.vconst(ty, &words[..crate::index(ty.const_words())]);
         b.store(Flags::NONE, mask, ptr, 1, MemAttrs::aligned(0));
         let packed = b.load(int, Flags::NONE, ptr, 1, MemAttrs::aligned(0));
         b.ret(&[packed]);
-        let mut func = b.finish_checked().expect("valid mask store");
-        legalize(&mut func, &NoRoutines, heap().alloc()).expect("pack the mask");
-        let outcome = run_in(func.view(), &[], 10_000, TestHeap).expect("evaluate packed store");
+        let mut func = must_ok_msg(b.finish_checked(), "valid mask store");
+        must_ok_msg(legalize(&mut func, &NoRoutines, heap().alloc()), "pack the mask");
+        let outcome = must_ok_msg(run_in(func.view(), &[], 10_000, TestHeap), "evaluate packed store");
         let Outcome::Returned(values) = outcome else {
             panic!("{outcome:?}");
         };
@@ -97,8 +98,8 @@ fn mask_stores_pack_lane_zero_lowest_and_preserve_byte_boundaries() {
 #[test]
 fn only_wide_arguments_split_and_only_reductions_read_lanes() {
     for lanes in [4, 8] {
-        let native = Ty::vector(Scalar::I32, lanes).expect("native width");
-        let wide = Ty::vector(Scalar::I32, lanes * 2).expect("double width");
+        let native = must_some_msg(Ty::vector(Scalar::I32, lanes), "native width");
+        let wide = must_some_msg(Ty::vector(Scalar::I32, lanes * 2), "double width");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
         let sig = b.sig(Conv::C, Variadic::No, &[I32], &[I32; 2]);
         b.set_signature(sig);
@@ -118,8 +119,8 @@ fn only_wide_arguments_split_and_only_reductions_read_lanes() {
         };
         let results = [product(a), product(c)];
         b.ret(&results);
-        let mut func = b.finish_checked().expect("mixed vector widths");
-        legalize_for(&mut func, &|_| None, heap().alloc(), Some(&Registers(native))).expect("split the wide argument");
+        let mut func = must_ok_msg(b.finish_checked(), "mixed vector widths");
+        must_ok_msg(legalize_for(&mut func, &|_| None, heap().alloc(), Some(&Registers(native))), "split the wide argument");
         let view = func.view();
         assert_eq!(view.params(join).len(), 3);
         assert!(view.params(join).all(|i| Ty(view.tys[i]) == native));
@@ -128,7 +129,7 @@ fn only_wide_arguments_split_and_only_reductions_read_lanes() {
         assert_eq!(count(Op::Add), 3);
         assert_eq!(count(Op::Splat), 3);
         assert_eq!(count(Op::ReduceMul), 0);
-        assert_eq!(count(Op::Extract), 3 * lanes as usize);
+        assert_eq!(count(Op::Extract), 3 * crate::index(lanes));
         assert_eq!(count(Op::Insert), 0);
     }
 }
@@ -147,8 +148,8 @@ fn rejected_vector_params_repack_after_the_full_prefix() {
         }
     }
 
-    let native = Ty::vector(Scalar::I32, 4).expect("v4i32");
-    for vector in [native, Ty::vector(Scalar::I32, 8).expect("v8i32")] {
+    let native = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
+    for vector in [native, must_some_msg(Ty::vector(Scalar::I32, 8), "v8i32")] {
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
         let sig = b.sig(Conv::C, Variadic::No, &[I32; 2], &[I32]);
         b.set_signature(sig);
@@ -170,17 +171,17 @@ fn rejected_vector_params_repack_after_the_full_prefix() {
         let result = b.binary(Op::Sub, Flags::NONE, lane, y);
         b.ret(&[result]);
 
-        let mut func = b.finish_checked().expect("two vector parameters and a scalar");
-        legalize_for(&mut func, &|_| None, heap().alloc(), Some(&ScalarParams(Registers(native)))).expect("scalar edges");
+        let mut func = must_ok_msg(b.finish_checked(), "two vector parameters and a scalar");
+        must_ok_msg(legalize_for(&mut func, &|_| None, heap().alloc(), Some(&ScalarParams(Registers(native)))), "scalar edges");
         let view = func.view();
-        let scalars = 2 * vector.lanes() as usize;
+        let scalars = 2 * crate::index(vector.lanes());
         assert_eq!(view.params(join).len(), scalars + 1);
         assert!(view.params(join).all(|i| Ty(view.tys[i]) == Ty::I32));
         assert_eq!(view.block(join).filter(|&i| view.op(i) == Op::Insert).count(), scalars);
         assert!(view.block(join).any(|i| view.op(i) == Op::Add && Ty(view.tys[i]) == native));
 
-        legalize(&mut func, &NoRoutines, heap().alloc()).expect("expand retained vectors");
-        let outcome = run_in(func.view(), &[Val::Int(7), Val::Int(4)], 10_000, TestHeap).expect("evaluate");
+        must_ok_msg(legalize(&mut func, &NoRoutines, heap().alloc()), "expand retained vectors");
+        let outcome = must_ok_msg(run_in(func.view(), &[Val::Int(7), Val::Int(4)], 10_000, TestHeap), "evaluate");
         let Outcome::Returned(values) = outcome else {
             panic!("{outcome:?}");
         };
@@ -190,7 +191,7 @@ fn rejected_vector_params_repack_after_the_full_prefix() {
 
 #[test]
 fn scalarized_producer_feeds_native_add() {
-    let native = Ty::vector(Scalar::I32, 4).expect("v4i32");
+    let native = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
     let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
     let sig = b.sig(Conv::C, Variadic::No, &[I32; 2], &[I32]);
     b.set_signature(sig);
@@ -204,8 +205,8 @@ fn scalarized_producer_feeds_native_add() {
     let sum = b.binary(Op::Add, Flags::NONE, diff, a);
     let result = b.extract(sum, 3);
     b.ret(&[result]);
-    let mut func = b.finish_checked().expect("subtraction followed by addition");
-    legalize_for(&mut func, &|_| None, heap().alloc(), Some(&Registers(native))).expect("repack subtraction");
+    let mut func = must_ok_msg(b.finish_checked(), "subtraction followed by addition");
+    must_ok_msg(legalize_for(&mut func, &|_| None, heap().alloc(), Some(&Registers(native))), "repack subtraction");
     let view = func.view();
     let count = |op, ty| (0..view.len()).filter(|&i| view.op(i) == op && Ty(view.tys[i]) == ty).count();
     assert_eq!(count(Op::Sub, Ty::I32), 4);
@@ -214,8 +215,8 @@ fn scalarized_producer_feeds_native_add() {
     assert_eq!(count(Op::Add, Ty::I32), 0);
 
     // The evaluator takes scalar LIR, so expand the retained vectors before checking the result.
-    legalize(&mut func, &NoRoutines, heap().alloc()).expect("expand retained vectors");
-    let outcome = run_in(func.view(), &[Val::Int(7), Val::Int(4)], 10_000, TestHeap).expect("evaluate");
+    must_ok_msg(legalize(&mut func, &NoRoutines, heap().alloc()), "expand retained vectors");
+    let outcome = must_ok_msg(run_in(func.view(), &[Val::Int(7), Val::Int(4)], 10_000, TestHeap), "evaluate");
     let Outcome::Returned(values) = outcome else {
         panic!("{outcome:?}");
     };
@@ -231,17 +232,17 @@ fn add_v4i32() -> Func<Alloc<'static>> {
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let args: [Value; 8] = core::array::from_fn(|_| b.param(Ty::I32));
-    let v4 = Ty::vector(Scalar::I32, 4).expect("`<4 x i32>` is a LIR type");
+    let v4 = must_some_msg(Ty::vector(Scalar::I32, 4), "`<4 x i32>` is a LIR type");
     let mut a = b.uninit(v4);
     let mut c = b.uninit(v4);
     for k in 0..4 {
-        a = b.insert(a, args[k], k as u32);
-        c = b.insert(c, args[4 + k], k as u32);
+        a = b.insert(a, args[k], must_ok(u32::try_from(k)));
+        c = b.insert(c, args[4 + k], must_ok(u32::try_from(k)));
     }
     let sum = b.binary(Op::Add, Flags::NONE, a, c);
-    let lanes: [Value; 4] = core::array::from_fn(|k| b.extract(sum, k as u32));
+    let lanes: [Value; 4] = core::array::from_fn(|k| b.extract(sum, must_ok(u32::try_from(k))));
     b.ret(&lanes);
-    b.finish_checked().expect("the vector add is valid LIR")
+    must_ok_msg(b.finish_checked(), "the vector add is valid LIR")
 }
 
 /// `fn(x: f128, y: f128) -> f128 { x + y }`, with a reference for `__addtf3` (place 0).
@@ -255,7 +256,7 @@ fn add_f128() -> (Func<Alloc<'static>>, RefId) {
     let (x, y) = (b.param(Ty::F128), b.param(Ty::F128));
     let sum = b.binary(Op::Fadd, Flags::NONE, x, y);
     b.ret(&[sum]);
-    (b.finish_checked().expect("the f128 add is valid LIR"), addtf3)
+    (must_ok_msg(b.finish_checked(), "the f128 add is valid LIR"), addtf3)
 }
 
 /// The next of a splitmix64 sequence: fixed inputs, the same on every run.
@@ -280,17 +281,17 @@ fn next(state: &mut u64) -> u64 {
 #[test]
 fn scalarize_add_v4i32() {
     let mut func = add_v4i32();
-    let stats = legalize(&mut func, &NoRoutines, heap().alloc()).expect("a vector add legalizes");
+    let stats = must_ok_msg(legalize(&mut func, &NoRoutines, heap().alloc()), "a vector add legalizes");
     assert!(stats.scalarized >= 1, "{stats:?}");
     assert!(func.tys.iter().all(|&ty| !Ty(ty).is_vector()), "a vector is left:\n{}", print(func.view()));
     let mut state = 0x5eed_u64;
     for case in 0..8 {
         let inputs: [u32; 8] = core::array::from_fn(|_| match case {
             0 => u32::MAX,
-            _ => next(&mut state) as u32,
+            _ => crate::arith::low_u32(u128::from(next(&mut state))),
         });
         let args: [Val; 8] = core::array::from_fn(|k| Val::Int(u128::from(inputs[k])));
-        let outcome = run_in(func.view(), &args, 10_000, TestHeap).expect("the scalar function runs in the evaluator");
+        let outcome = must_ok_msg(run_in(func.view(), &args, 10_000, TestHeap), "the scalar function runs in the evaluator");
         let Outcome::Returned(values) = outcome else {
             panic!("case {case}: {outcome:?}");
         };
@@ -310,7 +311,7 @@ fn scalarize_add_v4i32() {
 fn f128_add_becomes_call() {
     assert_eq!(SoftFloat::AddTf3.symbol(), "__addtf3");
     let (mut func, addtf3) = add_f128();
-    let stats = legalize(&mut func, &AddOnly(addtf3), heap().alloc()).expect("an f128 add legalizes");
+    let stats = must_ok_msg(legalize(&mut func, &AddOnly(addtf3), heap().alloc()), "an f128 add legalizes");
     assert_eq!((stats.calls, stats.routines), (1, SoftFloat::AddTf3.bit()), "{stats:?}");
     let text = print(func.view());
     let callee = addtf3.to_string();
@@ -325,8 +326,8 @@ fn f128_add_becomes_call() {
 #[test]
 fn targeted_quad_binding_reuses_the_existing_function_reference() {
     let (mut func, addtf3) = add_f128();
-    let target = Registers(Ty::vector(Scalar::I32, 4).unwrap());
-    let stats = legalize_for(&mut func, &|_| Some(0), heap().alloc(), Some(&target)).expect("bind by place");
+    let target = Registers(must_some(Ty::vector(Scalar::I32, 4)));
+    let stats = must_ok_msg(legalize_for(&mut func, &|_| Some(0), heap().alloc(), Some(&target)), "bind by place");
     assert_eq!(stats.routines, SoftFloat::AddTf3.bit());
     assert_eq!(func.refs.len(), 1);
     assert_eq!(func.refs[addtf3.index()].place, 0);

@@ -7,15 +7,16 @@
 //! (front2 index.rs `Index`, built once a job over the job's lang crates) and a set of prepared
 //! definitions (`Prepares`). The names source is a view of the job's records recording into the
 //! evaluation's OWN recorder, apart from the freeze's, so what the evaluation read is known
-//! apart ([`eval_reads`]). The prepared set is made on the first constant a head asks
-//! ([`HeadConsts`]) and is that head's alone: a set shared by two heads would let the second
-//! use a definition the first read, and its read list would miss that text (rule 21). The step
+//! apart ([`eval_reads`]). Head evaluations and body seeds borrow their stretch's preparation
+//! table. Each lookup records the definition text before the cache probe
+//! (front2 scoped.rs and tables/view.rs), preserving the evaluator's read list. The step
 //! cap stays the front end's (`MOST_FREEZE_CONSTS` constants a freeze, check.rs `MOST_STEPS`).
 //!
 //! A names lookup records its metadata. A text operation additionally records which tokens
 //! it consumed. A member file publishes those tokens under the item's stable chain. A macro
 //! or block module publishes its generated text under the expansion that contains the item.
 
+use blaze_ladder::Covariant;
 use blaze_drive::key::crate_scope_name;
 use blaze_engine::CellId;
 use blaze_id::ItemKey as LibKey;
@@ -28,7 +29,8 @@ use blaze_ladder::front2::source::{NamesSource, Records};
 use blaze_ladder::front2::tables::head::{ConstValues, FreezeScratch, StoreConsts};
 use blaze_ladder::front2::tables::recorder::{MOST_READS, ReadSink, ReadsFull, TableRead};
 use blaze_ladder::front2::tables::view::Tables;
-use blaze_own::{Alloc, Bump};
+use blaze_own::Alloc;
+use blaze_scope::expansion_records::StretchBump;
 use blaze_scope::names_cells::NameCell;
 use blaze_scope::prepares::Prepares;
 use blaze_scope::resolve::At;
@@ -37,14 +39,26 @@ use crate::engine_head_notes::leak;
 use crate::engine_heads::Subjects;
 use crate::engine_tasks::WHOLE;
 
-/// One head's constant evaluator: front2's store evaluator over a names view of its own, with
-/// a prepared set made when the head first asks for a constant and a reusable buckets scratch
-/// frame so repeated constant evaluations do not repeatedly reserve/unmap 512 MiB.
+/// The preparation table shared by all constant evaluations in a stretch.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedStretch<'n>(&'n Prepares<'n>);
+
+impl<'n> PreparedStretch<'n> {
+    pub(crate) fn new(stretch: StretchBump<'n>) -> Self {
+        Self(Prepares::new_in(stretch.retained_bump()))
+    }
+
+    pub(crate) fn as_prepares(self) -> &'n Prepares<'n> {
+        self.0
+    }
+}
+
+/// Each head evaluator has its own names view and borrows the stretch's preparation table.
+/// Reusing the buckets scratch frame avoids reserving and unmapping 512 MiB per constant.
 pub(crate) struct HeadConsts<'r, 'n, S> {
     pub(crate) names: S,
     pub(crate) index: &'r Index<'n>,
-    pub(crate) bump: Bump<'n>,
-    prepared: Option<&'n Prepares<'n>>,
+    prepared: PreparedStretch<'n>,
     sources: Option<&'n dyn BodySources>,
     bucket_scratch: Option<FreezeScratch>,
     /// The constants asked of it.
@@ -52,8 +66,12 @@ pub(crate) struct HeadConsts<'r, 'n, S> {
 }
 
 impl<'r, 'n, S> HeadConsts<'r, 'n, S> {
-    pub(crate) fn new(names: S, index: &'r Index<'n>, bump: Bump<'n>) -> HeadConsts<'r, 'n, S> {
-        HeadConsts { names, index, bump, prepared: None, sources: None, bucket_scratch: None, asked: 0 }
+    pub(crate) fn over_prepared(names: S, index: &'r Index<'n>, prepared: PreparedStretch<'n>) -> Self {
+        Self { names, index, prepared, sources: None, bucket_scratch: None, asked: 0 }
+    }
+
+    fn prepares(&self) -> &'n Prepares<'n> {
+        self.prepared.as_prepares()
     }
 
     /// Attaches the body expansion sources (`include_str!`, `include_bytes!`, `env!`) used while
@@ -76,8 +94,7 @@ impl<'r, 'n, S> HeadConsts<'r, 'n, S> {
         S: NamesSource<'n>,
     {
         self.asked = self.asked.saturating_add(1);
-        let bump = self.bump;
-        let prepared = *self.prepared.get_or_insert_with(|| Prepares::new_in(bump));
+        let prepared = self.prepares();
         let prev = store.sources;
         if self.sources.is_some() {
             store.sources = self.sources;
@@ -91,12 +108,7 @@ impl<'r, 'n, S> HeadConsts<'r, 'n, S> {
 impl<'n, S: NamesSource<'n>> ConstValues<'n> for HeadConsts<'_, 'n, S> {
     fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
         self.asked = self.asked.saturating_add(1);
-        let bump = self.bump;
-        let prepared = *self.prepared.get_or_insert_with(|| Prepares::new_in(bump));
-        let prev = store.sources;
-        if self.sources.is_some() {
-            store.sources = self.sources;
-        }
+        let prepared = self.prepares();
         let bucket_scratch = match self.bucket_scratch.as_mut() {
             Some(scratch) => scratch,
             None => {
@@ -105,10 +117,34 @@ impl<'n, S: NamesSource<'n>> ConstValues<'n> for HeadConsts<'_, 'n, S> {
                 self.bucket_scratch.insert(scratch)
             }
         };
+        let prev = store.sources;
+        if self.sources.is_some() {
+            store.sources = self.sources;
+        }
         let res = StoreConsts { names: self.names, index: self.index, prepared }.eval_in_scratch(store, keys, c, bucket_scratch);
         store.sources = prev;
         res
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_body_seeds_reuse_the_stretch_preparations() -> Result<(), std::string::String> {
+    let names = crate::front_load::tests::solved();
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Infer).map_err(|why| std::format!("stretch: {why:?}"))?;
+    let erased = blaze_own::Erased::new(&frame);
+    let bump = erased.bump();
+    let index = Index::from_source_in(&names, &[], bump.alloc()).map_err(|why| std::format!("lang index: {why:?}"))?;
+    let before_table = frame.used();
+    let prepared = PreparedStretch::new(StretchBump::from_stretch(bump));
+    let before = frame.used();
+    assert!(before > before_table, "a fresh preparation table consumes frame space");
+    for _ in 0..256 {
+        let seed = HeadConsts::over_prepared(&names, &index, prepared);
+        assert!(core::ptr::eq(seed.prepares(), prepared.as_prepares()));
+    }
+    assert_eq!(frame.used(), before);
+    Ok(())
 }
 
 /// The lang index a freeze's constant evaluator reads (front2 index.rs `Index`), over the view
@@ -126,7 +162,7 @@ pub(crate) fn lang_index<'n>(tables: Tables<'_, 'n>, reads: &dyn ReadSink, lang:
 /// the evaluator made until then (a superset of its own: never a read missed, rule 21). At
 /// most [`MOST_READS`] reads (rule 18); past it, [`EvalSink::reads`] refuses.
 pub(crate) struct EvalSink<'a> {
-    reads: core::cell::RefCell<blaze_own::Vec<TableRead, Alloc<'a>>>,
+    reads: core::cell::RefCell<Covariant<'a, blaze_own::cap::Vec<TableRead>>>,
     full: core::cell::Cell<bool>,
     /// The binding reads' cell keys, each derived once (front2 recorder.rs `ReadSink::binding`).
     binding_keys: core::cell::RefCell<blaze_scope::cell_key::BindingKeys<'a>>,
@@ -134,7 +170,7 @@ pub(crate) struct EvalSink<'a> {
 
 impl<'a> EvalSink<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> EvalSink<'a> {
-        EvalSink { reads: core::cell::RefCell::new(blaze_own::Vec::new_in(alloc)), full: core::cell::Cell::new(false), binding_keys: core::cell::RefCell::new(blaze_scope::cell_key::BindingKeys::new_in(alloc)) }
+        EvalSink { reads: core::cell::RefCell::new(Covariant::new(blaze_own::cap::Vec::new(), alloc)), full: core::cell::Cell::new(false), binding_keys: core::cell::RefCell::new(blaze_scope::cell_key::BindingKeys::new_in(alloc)) }
     }
 
     /// How many reads it holds.
@@ -165,7 +201,8 @@ impl ReadSink for EvalSink<'_> {
             self.full.set(true);
             return;
         }
-        reads.push(read);
+        let owner = reads.get().1;
+        with alloc = owner { reads.push(read); }
     }
 
     fn binding(&self, module: LibKey, ns: blaze_surface::Namespace, name: &str) {
@@ -243,7 +280,7 @@ pub(crate) fn source_read<'n>(records: &'n Records<'n>, subjects: &Subjects, rea
         TableRead::Text { key } => text_cell(records, subjects, key),
         TableRead::Signature { key } => signature_text_cell(records, subjects, key),
         TableRead::File { krate, file } => file_cell(records, subjects, krate, file),
-        _ => Ok(None),
+        TableRead::Names(_) | TableRead::Head { .. } | TableRead::Impls { .. } => Ok(None),
     }
 }
 
@@ -256,7 +293,7 @@ fn file_cell<'n>(records: &'n Records<'n>, subjects: &Subjects, prefix: [u8; 8],
         return Ok(None);
     }
     let first = subjects.partition_point(|row| row.prefix < prefix);
-    if subjects.get(first).is_some_and(|row| row.prefix == prefix) {
+    if subjects.get(first).map_or(false, |row| row.prefix == prefix) {
         let row = subjects
             .binary_search_by(|row| (row.prefix, row.file).cmp(&(prefix, file)))
             .map_err(|_| {
@@ -300,7 +337,7 @@ fn text_cell_of<'n>(
     let scope = crate_scope_name(&krate);
     let prefix = krate.prefix();
     let first = subjects.partition_point(|row| row.prefix < prefix);
-    if subjects.get(first).is_none_or(|row| row.prefix != prefix) {
+    if subjects.get(first).map_or(true, |row| row.prefix != prefix) {
         return Ok(Some(CellId { of: scope, cell: WHOLE }));
     }
     let bad = |what| Unplaced { key, why: UnplacedWhy::Record { what } };
@@ -316,7 +353,7 @@ fn text_cell_of<'n>(
                 let name = row.name.ok_or_else(|| bad("member owner names an unnamed member"))?;
                 let at = row.text.ok_or_else(|| bad("member has no text span"))?.at;
                 let placement = (at, owner, Some((row.kind, name)));
-                if found.replace(placement).is_some_and(|previous| previous != placement) {
+                if found.replace(placement).map_or(false, |previous| previous != placement) {
                     return Err(bad("the same member key has definitions at different sources"));
                 }
             }
@@ -361,15 +398,15 @@ pub(crate) fn head_label<'n>(records: &'n Records<'n>, want: Want, g: Alloc<'sta
         Want::MemberFn(lib, member) => {
             let mut found = None;
             NamesSource::each_member(records, lib, &mut |m| {
-                if let (blaze_surface::ItemKind::Function, Some(n)) = (m.kind, m.name)
-                    && member_key_of(checker_of(lib), MemberKind::Fn, n) == member
-                {
-                    found = Some(n);
+                if let (blaze_surface::ItemKind::Function, Some(n)) = (m.kind, m.name) {
+                    if member_key_of(checker_of(lib), MemberKind::Fn, n) == member {
+                        found = Some(n);
+                    }
                 }
             });
             Some(found)
         }
-        _ => None,
+        Want::Head(_) | Want::Adt(_) | Want::Impl(_) | Want::Fn(_) | Want::Members(_) => None,
     };
     match (module, name, member) {
         (Some(module), Some(name), None) => leak(g, format_args!("{module}::{name}")),
@@ -380,6 +417,6 @@ pub(crate) fn head_label<'n>(records: &'n Records<'n>, want: Want, g: Alloc<'sta
         _ if key.is_inner() => leak(g, format_args!("an item declared in a body, which the names records hold no row of (its key is its body's lowering's, front2 locals.rs: {})", blaze_ladder::front2::item_shown::ItemShown::of_lib(records, key))),
         // A path-less item the names do hold (an impl): where it is written, by front2
         // item_shown.rs (its module, its file or the macro call that wrote it), then its key.
-        _ => leak(g, format_args!("{}", blaze_ladder::front2::item_shown::ItemShown::of_lib(records, key))),
+        (None, _, _) | (Some(_), None, None) | (Some(_), _, Some(None)) => leak(g, format_args!("{}", blaze_ladder::front2::item_shown::ItemShown::of_lib(records, key))),
     }
 }

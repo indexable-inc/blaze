@@ -130,18 +130,6 @@ impl Deref for StrWrap {
 const MAGIC8: [u8; 8] = *b"BLAZE001";
 const MAGIC4: &[u8; 4] = b"HEAD";
 
-#[repr(C)]
-struct RawMbString {
-    ptr: *const u8,
-    len: usize,
-    cap: usize,
-}
-
-fn make_string(s: &'static str) -> String {
-    let raw = RawMbString { ptr: s.as_ptr(), len: s.len(), cap: s.len() };
-    unsafe { *(&raw as *const RawMbString as *const String) }
-}
-
 fn main() {
     // 1. Custom Index + IndexMut + multiple Index impls (usize, SlotKey, Range<usize>)
     let mut tbl = Table {
@@ -174,6 +162,10 @@ fn main() {
 
     // 2. Two-hop Deref / DerefMut chain (OuterBuf -> InnerBuf -> [u32]) + all 6 range forms
     let mut outer = OuterBuf { inner: InnerBuf { data: [10, 20, 30, 40] } };
+    let borrowed = &outer.inner;
+    assert_eq!(borrowed.len(), 4);
+    let slice = borrowed.deref();
+    assert_eq!((&slice).len(), 4);
     assert!(outer[0] == 10 && outer[3] == 40);
     outer[1] = 25;
     outer[2] += 5;
@@ -206,7 +198,7 @@ fn main() {
     assert!(&sw[1..4] == "bcd");
     let sr = 2usize..5usize;
     assert!(&sw[sr] == "cde");
-    let owned = make_string("hello world");
+    let owned = String::from("hello world");
     assert!(&owned[0..5] == "hello");
     let sr2 = 6usize..11usize;
     assert!(&owned[sr2] == "world");
@@ -279,8 +271,8 @@ fn main() {
     assert!(rows_slice != [[1u32, 2u32], [3u32, 5u32]]);
 
     // String / &str / &String / &&str comparisons (equal AND unequal!)
-    let other_same = make_string("hello world");
-    let other_diff = make_string("hello blaze");
+    let other_same = String::from("hello world");
+    let other_diff = String::from("hello blaze");
     assert!(owned == "hello world");
     assert!("hello world" == owned);
     assert!(&owned == "hello world");
@@ -290,7 +282,7 @@ fn main() {
     assert!(&owned != &other_diff);
     assert!(s2 == "blaze");
     assert!("blaze" == s2);
-    let owned_bang = make_string("hello world!");
+    let owned_bang = String::from("hello world!");
     assert!(owned_bang == "hello world!");
     assert!(owned_bang != other_same);
 }

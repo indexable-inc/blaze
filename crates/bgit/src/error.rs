@@ -30,19 +30,16 @@ pub(crate) enum FsOp {
     WritePackedRefs,
     WriteHead,
     WriteLooseObject,
-    RenameLooseObject,
     ReadGitdirFile,
     ReadCommondirFile,
     ReadConfig,
     ReadCredentials,
     ReadHook,
     WriteHook,
-    SetPermissions,
     RemoveFile,
     CreateSymlink,
     ReadStateFile,
     WriteStateFile,
-    RenameStateFile,
     Canonicalize,
 }
 
@@ -91,7 +88,7 @@ pub(crate) enum BgitError {
     CommitParse { oid: Oid, at: u64, why: CommitWhy },
     LooseParse { oid: Oid, at: u64, why: StoreWhy },
     /// A tree entry whose name is not UTF-8 (bgit's index paths are UTF-8 text).
-    NonUtf8TreeEntry { tree: Oid, name: Vec<u8> },
+    NonUtf8TreeEntry { tree: Oid, name: Box<[u8]> },
     /// A tree entry with an invalid path component or a reserved metadata name.
     UnsafeTreeEntry { tree: Oid, name: String },
     /// A blob that is checked out as a symlink but whose target bytes are not UTF-8.
@@ -201,6 +198,45 @@ impl StdError for BgitError {
     }
 }
 
+/// Preserve the CLI diagnostic and error kind while exposing the original failure.
+#[derive(Debug)]
+struct Context<E> {
+    context: io::Error,
+    cause: E,
+}
+
+impl<E> fmt::Display for Context<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.context, f)
+    }
+}
+
+impl<E: StdError + 'static> StdError for Context<E> {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+pub(crate) fn with_cause<E: StdError + Send + Sync + 'static>(context: io::Error, cause: E) -> io::Error {
+    io::Error::new(context.kind(), Context { context, cause })
+}
+
+/// Some APIs return the rejected value itself instead of an Error.
+#[derive(Debug)]
+struct Rejected<T>(T);
+
+impl<T: fmt::Debug> fmt::Display for Rejected<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl<T: fmt::Debug> StdError for Rejected<T> {}
+
+pub(crate) fn with_detail<T: fmt::Debug + Send + Sync + 'static>(context: io::Error, detail: T) -> io::Error {
+    with_cause(context, Rejected(detail))
+}
+
 /// Keep the decoder's byte offset alongside the tree entry or symlink context.
 #[derive(Debug)]
 struct Utf8Failure {
@@ -244,6 +280,11 @@ pub(crate) fn git_err(op: GitOp) -> impl FnOnce(GitError) -> io::Error {
 
 /// Removes `path`, where "already absent" is the normal answer; every other error propagates.
 pub(crate) fn remove_file_if_present(path: &Path, op: FsOp) -> io::Result<()> {
+    // Unlinking a symlink is safe, following one in a parent directory is not.
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid file path: {}", path.display()))
+    })?;
+    crate::check_dir(parent).map_err(io::Error::other)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

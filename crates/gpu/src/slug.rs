@@ -18,7 +18,10 @@ use core::fmt;
 
 use crate as gpu;
 use crate::emit::{IrEntry, IrTy, ShaderModule, emit_msl, emit_wgsl_pipeline};
-use crate::prelude::*;
+use crate::prelude::{
+    Flat, InstanceIndex, Position, Sampler, Texture2d, UVec4, Vec2, Vec3, Vec4, VertexIndex, abs,
+    at, floor, length, mix, pow, saturate, smoothstep, sqrt, to_f32, to_u32, vec2, vec4,
+};
 
 /// Primitive kind constants packed in [`SiteInst::fx`]`[0]`.
 pub mod site_kind {
@@ -110,26 +113,23 @@ pub fn slug_root_code(y1: f32, y2: f32, y3: f32) -> u32 {
 }
 
 /// Guarded quadratic root solver along `y = 0` (`SolveHorizPoly`) in plain Rust.
-#[allow(unused_assignments, reason = "WGSL var requires initializer before conditional assignment")]
 #[gpu::helper]
 pub fn slug_solve_horiz(p12: Vec4, p3: Vec2) -> Vec2 {
     let a: Vec2 = p12.xy() - p12.zw() * 2.0 + p3;
     let b: Vec2 = p12.xy() - p12.zw();
-    let mut t1: f32 = 0.0;
-    let mut t2: f32 = 0.0;
     if abs(a.y) < 0.000015258789 {
         let mut denom_b: f32 = b.y;
         if denom_b == 0.0 {
             denom_b = 1.0;
         }
-        t1 = (p12.y * 0.5) / denom_b;
-        t2 = t1;
-    } else {
-        let d: f32 = sqrt((b.y * b.y - a.y * p12.y).max(0.0));
-        let ra: f32 = 1.0 / a.y;
-        t1 = (b.y - d) * ra;
-        t2 = (b.y + d) * ra;
+        let t: f32 = (p12.y * 0.5) / denom_b;
+        let root: f32 = (a.x * t - b.x * 2.0) * t + p12.x;
+        return vec2(root, root);
     }
+    let d: f32 = sqrt((b.y * b.y - a.y * p12.y).max(0.0));
+    let ra: f32 = 1.0 / a.y;
+    let t1: f32 = (b.y - d) * ra;
+    let t2: f32 = (b.y + d) * ra;
     vec2(
         (a.x * t1 - b.x * 2.0) * t1 + p12.x,
         (a.x * t2 - b.x * 2.0) * t2 + p12.x,
@@ -137,26 +137,23 @@ pub fn slug_solve_horiz(p12: Vec4, p3: Vec2) -> Vec2 {
 }
 
 /// Guarded quadratic root solver along `x = 0` (`SolveVertPoly`) in plain Rust.
-#[allow(unused_assignments, reason = "WGSL var requires initializer before conditional assignment")]
 #[gpu::helper]
 pub fn slug_solve_vert(p12: Vec4, p3: Vec2) -> Vec2 {
     let a: Vec2 = p12.xy() - p12.zw() * 2.0 + p3;
     let b: Vec2 = p12.xy() - p12.zw();
-    let mut t1: f32 = 0.0;
-    let mut t2: f32 = 0.0;
     if abs(a.x) < 0.000015258789 {
         let mut denom_b: f32 = b.x;
         if denom_b == 0.0 {
             denom_b = 1.0;
         }
-        t1 = (p12.x * 0.5) / denom_b;
-        t2 = t1;
-    } else {
-        let d: f32 = sqrt((b.x * b.x - a.x * p12.x).max(0.0));
-        let ra: f32 = 1.0 / a.x;
-        t1 = (b.x - d) * ra;
-        t2 = (b.x + d) * ra;
+        let t: f32 = (p12.x * 0.5) / denom_b;
+        let root: f32 = (a.y * t - b.y * 2.0) * t + p12.y;
+        return vec2(root, root);
     }
+    let d: f32 = sqrt((b.x * b.x - a.x * p12.x).max(0.0));
+    let ra: f32 = 1.0 / a.x;
+    let t1: f32 = (b.x - d) * ra;
+    let t2: f32 = (b.x + d) * ra;
     vec2(
         (a.y * t1 - b.y * 2.0) * t1 + p12.y,
         (a.y * t2 - b.y * 2.0) * t2 + p12.y,
@@ -203,7 +200,8 @@ pub fn slug_site_vs(
 }
 
 /// Unified fragment stage (`den` Slug Bézier glyphs + per-corner SDF plates + selection fillets +
-/// copy-pulse sweep + inset rings + soft drop shadows + SVG sprite atlas) written in real Rust!
+/// copy-pulse sweep + inset rings + soft drop shadows + SVG sprite atlas).
+/// Malformed glyph ranges produce a transparent fragment.
 #[gpu::fragment(ir)]
 pub fn slug_site_fs(
     v: SlugSiteVaryings,
@@ -224,18 +222,43 @@ pub fn slug_site_fs(
         let max_h: u32 = v.gdata.0.z;
         let bx_f: f32 = floor(render.x * v.band_tf.0.x + v.band_tf.0.z).clamp(0.0, to_f32(max_v));
         let by_f: f32 = floor(render.y * v.band_tf.0.y + v.band_tf.0.w).clamp(0.0, to_f32(max_h));
-        let bx: u32 = to_u32(bx_f);
-        let by: u32 = to_u32(by_f);
+        let bx: u32 = to_u32(bx_f).min(max_v);
+        let by: u32 = to_u32(by_f).min(max_h);
+
+        // Each band header holds two words. Prove that both tables fit before
+        // computing their indices, including the second word of the last pair.
+        let clear: Vec4 = vec4(0.0, 0.0, 0.0, 0.0);
+        if at_off == 0xffffffffu32 {
+            return clear;
+        }
+        let last_pair: u32 = (0xfffffffeu32 - at_off) / 2u32;
+        if max_h >= last_pair || max_v >= last_pair - max_h {
+            return clear;
+        }
+        let hb: u32 = at_off + 2u32 * by;
+        let vb: u32 = at_off + 2u32 * (max_h + 1u32 + bx);
+        if crate::usize_from_u32(vb + 1u32) >= bands.len() {
+            return clear;
+        }
 
         // Horizontal ray pass
         let mut xcov: f32 = 0.0;
         let mut xwgt: f32 = 0.0;
-        let hb: u32 = at_off + 2u32 * by;
         let hcount: u32 = at(bands, hb);
-        let hlist: u32 = at_off + at(bands, hb + 1u32);
+        let hoff: u32 = at(bands, hb + 1u32);
+        if hoff > 0xffffffffu32 - at_off {
+            return clear;
+        }
+        let hlist: u32 = at_off + hoff;
+        if hcount > 0xffffffffu32 - hlist || crate::usize_from_u32(hlist + hcount) > bands.len() {
+            return clear;
+        }
         let mut hi: u32 = 0u32;
         while hi < hcount {
             let slot: u32 = at(bands, hlist + hi);
+            if slot == 0xffffffffu32 || crate::usize_from_u32(slot + 1u32) >= curves.len() {
+                return clear;
+            }
             let c0: Vec4 = at(curves, slot);
             let c1: Vec4 = at(curves, slot + 1u32);
             let p12: Vec4 = c0 - vec4(render.x, render.y, render.x, render.y);
@@ -264,12 +287,21 @@ pub fn slug_site_fs(
         // Vertical ray pass
         let mut ycov: f32 = 0.0;
         let mut ywgt: f32 = 0.0;
-        let vb: u32 = at_off + 2u32 * (max_h + 1u32 + bx);
         let vcount: u32 = at(bands, vb);
-        let vlist: u32 = at_off + at(bands, vb + 1u32);
+        let voff: u32 = at(bands, vb + 1u32);
+        if voff > 0xffffffffu32 - at_off {
+            return clear;
+        }
+        let vlist: u32 = at_off + voff;
+        if vcount > 0xffffffffu32 - vlist || crate::usize_from_u32(vlist + vcount) > bands.len() {
+            return clear;
+        }
         let mut vi_idx: u32 = 0u32;
         while vi_idx < vcount {
             let slot: u32 = at(bands, vlist + vi_idx);
+            if slot == 0xffffffffu32 || crate::usize_from_u32(slot + 1u32) >= curves.len() {
+                return clear;
+            }
             let c0: Vec4 = at(curves, slot);
             let c1: Vec4 = at(curves, slot + 1u32);
             let p12: Vec4 = c0 - vec4(render.x, render.y, render.x, render.y);

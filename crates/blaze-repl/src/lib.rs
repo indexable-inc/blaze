@@ -29,12 +29,9 @@ use core::fmt;
 
 use blaze_api::{Diagnostic, DiagnosticSeverity};
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
-use blaze_json::{
-    FromJsonError, Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in,
-    to_string_in,
-};
+use blaze_json::{FromJsonError, WriteOptions as JsonWriteOptions, to_string_in};
 use blaze_own::cap::{CompactString, CompactVec};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, String as WireString, Vec as WireVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, String as WireString, Vec as WireVec};
 
 pub mod pipeline;
 pub mod pipeline_data;
@@ -47,6 +44,9 @@ mod syntax;
 
 #[cfg(test)]
 mod tests;
+
+// Bound initial reservations from input sizes without truncating accepted data.
+const MAX_PREALLOC: usize = 1024;
 
 pub use pipeline::{
     ActionExecution, CapturedBinding, CompiledClosureRef, PersistedClosure, PipelineBinding,
@@ -73,7 +73,7 @@ pub use session_wire::{
     MAX_SESSION_FRAME_BYTES, MAX_SESSION_NAME_LEN, REPL_SESSION_FOLDER, SESSION_IDLE_TIMEOUT_SECS,
     SessionReply, SessionRequest, WORKSPACE_HASH_HEX_LEN, decode_session_reply,
     decode_session_request, encode_session_reply, encode_session_request, session_snapshot_rel,
-    session_socket_rel, validate_session_name, workspace_hash_hex,
+    session_socket_rel, validate_session_code, validate_session_name, workspace_hash_hex,
 };
 pub use state::{
     DropFnAddr, EvictReason, EvictedSlot, ReplStateTable, SlotAddr, StateError, StateSlot,
@@ -81,7 +81,7 @@ pub use state::{
 };
 pub use syntax::{
     ItemKind, MetaCommand, ReplDefKey, Snippet, VarUseIndex, classify_snippet, infer_rhs_type_hint,
-    infer_var_accesses, split_snippet_units,
+    infer_var_accesses, needs_continuation, split_snippet_units,
 };
 
 /// Edition used when compiling REPL session cells.
@@ -124,7 +124,7 @@ impl<A: Allocator + Clone> FromValue<A> for ReplEdition {
         match c.one_of(&["blaze-2026.11", "2024"])? {
             0 => Ok(Self::Blaze2026_11),
             1 => Ok(Self::Rust2024),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            _ => Err(c.invalid("edition", &"unknown REPL edition")),
         }
     }
 }
@@ -138,6 +138,10 @@ impl<B: Allocator + Clone> ToValue<B> for ReplEdition {
 /// Typed staging error returned by [`ReplSession::stage`] (zero stored allocator).
 #[blaze::linear]
 pub enum ReplError {
+    /// A multi-line cell still needs input before it can be staged.
+    Incomplete,
+    /// The cell or the accumulated session exceeded a staging limit.
+    SessionLimit,
     /// Unknown or malformed `:...` meta-command.
     UnknownMetaCommand(CompactString),
 }
@@ -146,6 +150,7 @@ impl ReplError {
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
         match self {
+            Self::Incomplete | Self::SessionLimit => {}
             Self::UnknownMetaCommand(cmd) => cmd.free(),
         }
     }
@@ -162,6 +167,8 @@ impl<'a> DropWith<Alloc<'a>> for ReplError {
 impl fmt::Display for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Incomplete => f.write_str("incomplete REPL cell, continue on the next line"),
+            Self::SessionLimit => f.write_str("REPL input or session limit exceeded"),
             Self::UnknownMetaCommand(cmd) => write!(
                 f,
                 "unknown REPL meta-command `{}` (expected :help, :reset, :items, :bindings, :edition <blaze-2026.11|2024>, :quit)",
@@ -174,6 +181,8 @@ impl fmt::Display for ReplError {
 impl fmt::Debug for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Incomplete => f.write_str("Incomplete"),
+            Self::SessionLimit => f.write_str("SessionLimit"),
             Self::UnknownMetaCommand(cmd) => {
                 f.debug_tuple("UnknownMetaCommand").field(&cmd.as_str()).finish()
             }
@@ -326,7 +335,7 @@ impl<B: Allocator + Clone> ToValue<B> for EvalResponse {
         put(&mut map, "stdout", self.stdout.as_str(), &alloc);
         put(&mut map, "stderr", self.stderr.as_str(), &alloc);
 
-        let mut diags = WireVec::with_capacity_in(self.diagnostics.len(), alloc.clone());
+        let mut diags = WireVec::with_capacity_in(self.diagnostics.len().min(MAX_PREALLOC), alloc.clone());
         for d in self.diagnostics.iter() {
             diags.push(d.to_value(alloc.clone()));
         }
@@ -343,11 +352,18 @@ impl<B: Allocator + Clone> ToValue<B> for EvalResponse {
 pub fn decode_eval_response_json<'a>(
     json: &str,
 ) -> Result<EvalResponse, FromJsonError<Alloc<'a>>> using alloc: Alloc<'a> {
-    let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, alloc)?;
-    let cursor = Cursor::root(&val, alloc);
-    // Strict field validation can fail after the callback returns. Only construct
-    // linear owners once the cursor has also checked for unknown fields.
-    let (ok, turn, value, stdout, stderr, api_diags, wall_ms) = cursor.fields(|f| {
+    let val = session_wire::read_frame(json.as_bytes(), 3)?;
+    Ok(decode_eval_response(&Cursor::root(&val, alloc))?)
+}
+
+fn decode_eval_response<'a>(
+    cursor: &Cursor<'_, '_, Alloc<'a>>,
+) -> Result<EvalResponse, ShapeError<Alloc<'a>>> using alloc: Alloc<'a> {
+    // Unknown fields can still invalidate the response after the callback.
+    let mut diagnostics = LinearGuard::new(CompactVec::<EvalDiagnostic>::new(), |v| {
+        v.drop_with_alloc_elems(alloc)
+    });
+    let (ok, turn, value, stdout, stderr, wall_ms) = cursor.fields(|f| {
         let ok: bool = f.take("ok")?;
         let turn: u64 = f.take("turn")?;
         let value = match f.cursor_opt("value")? {
@@ -356,24 +372,24 @@ pub fn decode_eval_response_json<'a>(
         };
         let stdout = f.cursor("stdout")?.text()?;
         let stderr = f.cursor("stderr")?.text()?;
-        let api_diags = match f.cursor_opt("diagnostics")? {
-            Some(dc) => dc.get::<WireVec<Diagnostic<Alloc<'a>>, Alloc<'a>>>()?,
-            None => WireVec::new_in(alloc),
-        };
+        if let Some(dc) = f.cursor_opt("diagnostics")? {
+            diagnostics.reserve(dc.list()?.len().min(MAX_PREALLOC));
+            dc.each(|item| {
+                let diag: Diagnostic<Alloc<'a>> = item.get()?;
+                diagnostics.push(EvalDiagnostic::from_api(&diag));
+                Ok::<(), ShapeError<Alloc<'a>>>(())
+            })?;
+        }
         let wall_ms: u64 = f.take("wall_ms")?;
-        Ok::<_, ShapeError<Alloc<'a>>>((ok, turn, value, stdout, stderr, api_diags, wall_ms))
+        Ok::<_, ShapeError<Alloc<'a>>>((ok, turn, value, stdout, stderr, wall_ms))
     })?;
-    let mut diagnostics = CompactVec::with_capacity(api_diags.len());
-    for d in api_diags.iter() {
-        diagnostics.push(EvalDiagnostic::from_api(d));
-    }
     Ok(EvalResponse {
         ok,
         turn,
         value: value.map(|s| CompactString::from_str(s)),
         stdout: CompactString::from_str(stdout),
         stderr: CompactString::from_str(stderr),
-        diagnostics,
+        diagnostics: LinearGuard::dismiss(diagnostics),
         wall_ms,
     })
 }
@@ -383,7 +399,22 @@ pub fn encode_eval_response_json(response: &EvalResponse) -> CompactString using
     let val = response.to_value(alloc);
     match to_string_in(&val, JsonWriteOptions::COMPACT, alloc) {
         Ok(text) => CompactString::from_str(text.as_str()),
-        Err(_) => unreachable!("EvalResponse contains no Value::Bytes or non-finite floats"),
+        Err(err) => {
+            // The infallible wire API must still return a decodable failure for this turn.
+            let reason = match err.what {
+                blaze_json::Unwritable::Bytes => "raw bytes",
+                blaze_json::Unwritable::NonFinite(_) => "a non-finite number",
+            };
+            let failure = blaze_own::text::format(
+                alloc,
+                core::format_args!(
+                    r#"{{"diagnostics":[],"ok":false,"stderr":"cannot encode {reason} in evaluation JSON","stdout":"","turn":{},"wall_ms":{}}}"#,
+                    response.turn,
+                    response.wall_ms,
+                ),
+            );
+            CompactString::from_str(failure.as_str())
+        }
     }
 }
 

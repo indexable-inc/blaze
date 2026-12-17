@@ -10,6 +10,9 @@
 
 use core::fmt;
 
+use blaze_own::AllocFailure;
+use blaze_own::blaze_int::Cast;
+
 use crate::guarded::GuardedVec;
 
 use crate::{Hooks, SlotId};
@@ -60,7 +63,7 @@ impl fmt::Display for Bad {
             }
             Bad::Kind { found } => write!(f, "a viewer request of unknown kind {found}"),
             Bad::TooLarge { at, what, found } => {
-                write!(f, "a viewer request's {what} at byte {at} is {found}, past its type")
+                write!(f, "a viewer request exceeds the limit for {what} at byte {at} (found {found})")
             }
             Bad::NoSuchHook { at, found } => write!(
                 f,
@@ -79,16 +82,17 @@ impl core::error::Error for Bad {}
 
 fn head(major: u8, value: u64, out: &mut GuardedVec<'_, u8>) {
     let major = major << 5;
+    let [_, _, _, _, a, b, c, d] = value.to_be_bytes();
     match value {
-        0..=23 => out.push(major | value as u8),
-        24..=0xff => out.extend_from_slice(&[major | 24, value as u8]),
+        0..=23 => out.push(major | d),
+        24..=0xff => out.extend_from_slice(&[major | 24, d]),
         0x100..=0xffff => {
             out.push(major | 25);
-            out.extend_from_slice(&(value as u16).to_be_bytes());
+            out.extend_from_slice(&[c, d]);
         }
         0x1_0000..=0xffff_ffff => {
             out.push(major | 26);
-            out.extend_from_slice(&(value as u32).to_be_bytes());
+            out.extend_from_slice(&[a, b, c, d]);
         }
         _ => {
             out.push(major | 27);
@@ -104,7 +108,7 @@ pub fn toggle(slots: &[SlotId], hooks: Hooks, on: bool, out: &mut GuardedVec<'_,
     head(UINT, TOGGLE, out);
     head(UINT, u64::from(hooks.0), out);
     out.push(if on { TRUE } else { FALSE });
-    head(ARRAY, slots.len() as u64, out);
+    head(ARRAY, Cast::<usize, u64>::widen(slots.len()), out);
     for slot in slots {
         head(UINT, u64::from(slot.0), out);
     }
@@ -181,11 +185,25 @@ pub fn read(bytes: &[u8], most_slots: usize, slots: &mut GuardedVec<'_, SlotId>)
         FALSE => false,
         _ => return Err(Bad::Unexpected { at, wanted: "bool" }),
     };
+    let at = reader.at;
     let len = reader.head(ARRAY, "array of slots")?;
-    if len > most_slots as u64 {
+    if len > Cast::<usize, u64>::widen(most_slots) {
         return Err(Bad::TooMany { slots: len, most: most_slots });
     }
-    slots.reserve(len as usize);
+    // Even the shortest slot occupies one byte. A length head alone must
+    // never drive an allocation, even with an unrestricted caller cap.
+    if len > Cast::<usize, u64>::widen(bytes.len() - reader.at) {
+        return Err(Bad::Truncated { at: bytes.len() });
+    }
+    let count = usize::try_from(len).map_err(|_| Bad::TooLarge { at, what: "slot count", found: len })?;
+    slots.try_reserve(count).map_err(|cause| Bad::TooLarge {
+        at,
+        what: match cause {
+            AllocFailure::CapacityOverflow { .. } => "slot storage capacity",
+            AllocFailure::Refused { .. } => "slot storage (allocator refused request)",
+        },
+        found: len,
+    })?;
     for _ in 0..len {
         let at = reader.at;
         let found = reader.head(UINT, "slot")?;
@@ -295,7 +313,22 @@ impl ViewerLifecycle {
 
 #[cfg(test)]
 mod presence_tests {
-    use super::*;
+    use blaze_own::blaze_int::Cast;
+
+    use super::{
+        ARRAY, Bad, OpenDecision, OpenExplore, OpenInput, TRUE, ViewerAction, ViewerLifecycle, decide_open, head, read,
+    };
+    use crate::guarded::GuardedVec;
+
+    #[test]
+    fn a_truncated_slot_array_cannot_reserve_its_declared_length() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = GuardedVec::from_slice_in(&[0x85, 1, 0, 1, TRUE], alloc);
+        head(ARRAY, Cast::<usize, u64>::widen(usize::MAX), &mut bytes);
+        let mut slots = GuardedVec::new_in(alloc);
+        assert_eq!(read(&bytes, usize::MAX, &mut slots), Err(Bad::Truncated { at: bytes.len() }));
+        assert!(slots.is_empty());
+    }
 
     #[test]
     fn open_decision_opens_only_when_requested_and_zero_viewers() {

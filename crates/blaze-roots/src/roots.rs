@@ -138,11 +138,8 @@ impl<'g> Roots<'g> {
 
     /// Every root with its [`RootId`], in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (RootId, &'g Root<'g>)> + '_ {
-        self.roots.iter().enumerate().map(|(at, root)| {
-            // `Roots::new` verified `self.roots.len() <= MOST_ROOTS <= u16::MAX as usize`.
-            let id = RootId(u16::try_from(at).unwrap_or(u16::MAX));
-            (id, root)
-        })
+        // The root cap guarantees the ID range covers the entire slice.
+        (0..u16::MAX).zip(self.roots.iter()).map(|(id, root)| (RootId(id), root))
     }
 
     /// The roots' identity, for a key: each root's place, name, kind, tree digest and globs, in
@@ -186,7 +183,10 @@ pub(crate) fn part(h: &mut blaze_blake3::Hasher, bytes: &[u8]) {
 
 /// A length as the 64 bits a digest is fed (blaze's targets have a `usize` of at most 64 bits).
 pub(crate) fn wide(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
+    let bytes = n.to_le_bytes();
+    let mut full = [0; 8];
+    full.split_at_mut(bytes.len()).0.copy_from_slice(&bytes);
+    u64::from_le_bytes(full)
 }
 
 /// Why names are not a listing.
@@ -202,7 +202,7 @@ pub fn listing_digest<'n>(names: impl IntoIterator<Item = &'n str>) -> Result<Di
     let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots listing 1");
     let mut before: Option<&str> = None;
     for (at, name) in names.into_iter().enumerate() {
-        if before.is_some_and(|before| before.as_bytes() >= name.as_bytes()) {
+        if before.map_or(false, |before| before.as_bytes() >= name.as_bytes()) {
             return Err(NotSorted { at });
         }
         part(&mut h, name.as_bytes());

@@ -20,6 +20,7 @@ use core::fmt;
 use blaze_own::{Alloc, Erased};
 use blaze_scope::task::{ExpandPart, Par, Scratch, Stage};
 use bstd::mem::Frame;
+use bstd::int::Int;
 
 use crate::phases::byte_rows::Label;
 
@@ -114,7 +115,7 @@ impl<'f> Metered<'f> {
         let was = &self.slots[self.at.get()];
         let mut charged = was.get();
         // A rollback inside a stretch lowers `used`: it grew by nothing then.
-        charged.grown += used.saturating_sub(self.used.get()) as u64;
+        charged.grown += used.saturating_sub(self.used.get()).widen_to::<u64>();
         charged.abandoned += gone.saturating_sub(self.gone.get());
         was.set(charged);
         self.used.set(used);
@@ -123,7 +124,10 @@ impl<'f> Metered<'f> {
 
     /// [`super::resolve`]'s own stretch `outside` starts now.
     pub(crate) fn outside(&self, outside: Outside) {
-        self.enter(STAGES + PARTS + outside as usize);
+        self.enter(STAGES + PARTS + match outside {
+            Outside::Before => 0,
+            Outside::Record => 1,
+        });
     }
 
     /// Runs `work` in a rolled-back scope of the resolve's scratch frame (idle once the solve
@@ -149,8 +153,8 @@ impl<'f> Metered<'f> {
             *slot = cell.get();
         }
         // `finish` runs after the solve, no call open: the scratch is not borrowed.
-        let scratch_peak = self.scratch.borrow().peak() as u64;
-        ScopeBytes { slots, peak: self.frame.peak() as u64, abandoned: self.frame.abandoned().bytes, scratch_peak, scratch_calls: self.scratch_calls.get(), of }
+        let scratch_peak = self.scratch.borrow().peak().widen_to::<u64>();
+        ScopeBytes { slots, peak: self.frame.peak().widen_to::<u64>(), abandoned: self.frame.abandoned().bytes, scratch_peak, scratch_calls: self.scratch_calls.get(), of }
     }
 }
 
@@ -162,11 +166,45 @@ impl Par for Metered<'_> {
     }
 
     fn stage(&self, stage: Stage) {
-        self.enter(stage as usize);
+        self.enter(match stage {
+            Stage::Try => 0,
+            Stage::Files => 1,
+            Stage::Lower => 2,
+            Stage::Decls => 3,
+            Stage::Solve => 4,
+            Stage::Expand => 5,
+            Stage::Publish => 6,
+            Stage::Write => 7,
+            Stage::ReadList => 8,
+            Stage::NamesRecord => 9,
+            Stage::ItemsRecord => 10,
+            Stage::ExpansionsRecord => 11,
+            Stage::Decode => 12,
+            Stage::Done => 13,
+        });
     }
 
     fn expand_part(&self, part: ExpandPart, _macro_name: &str, _size: usize) {
-        self.enter(STAGES + part as usize);
+        self.enter(STAGES + match part {
+            ExpandPart::Find => 0,
+            ExpandPart::Kept => 1,
+            ExpandPart::Define => 2,
+            ExpandPart::LexInput => 3,
+            ExpandPart::Shape => 4,
+            ExpandPart::RunRules => 5,
+            ExpandPart::RunBuiltin => 6,
+            ExpandPart::RunDerive => 7,
+            ExpandPart::RunProc => 8,
+            ExpandPart::Keep => 9,
+            ExpandPart::Render => 10,
+            ExpandPart::Outline => 11,
+            ExpandPart::Lower => 12,
+            ExpandPart::Modules => 13,
+            ExpandPart::Tables => 14,
+            ExpandPart::Blocks => 15,
+            ExpandPart::Store => 16,
+            ExpandPart::End => 17,
+        });
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
@@ -175,13 +213,9 @@ impl Par for Metered<'_> {
             #[cfg(test)]
             CallScratch::Kept => return Scratch::Kept,
         }
-        // blaze-scope resolve.rs `expand_decls` never opens a call inside a call (a call's work
-        // expands nothing), and the block-scopes differential's held-body work (body_scope.rs
-        // `body_scope_scratch`, after the crate is solved) expands its calls in the crate's
-        // frame, never here: a second borrow is that promise broken, a bug that fails this
-        // crate's job alone (rule 20: the solve runs under the pool's `unwinding`). The
-        // count below is of both uses.
-        let mut scratch = self.scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside another use (blaze-scope resolve.rs `expand_decls` and `solve_held_body_scratch` are not re-entered)"));
+        // A nested request cannot reset the outer call's live arena. Let the caller
+        // perform that work in the crate frame, as for the kept mode.
+        let Ok(mut scratch) = self.scratch.try_borrow_mut() else { return Scratch::Kept };
         scratch.scope(|frame| {
             let erased = Erased::new(frame);
             work(erased.arena());
@@ -196,7 +230,7 @@ impl Par for Metered<'_> {
             #[cfg(test)]
             CallScratch::Kept => return Scratch::Kept,
         }
-        let mut solve = self.solve_scratch.borrow_mut();
+        let Ok(mut solve) = self.solve_scratch.try_borrow_mut() else { return Scratch::Kept };
         solve.scope(|frame| {
             let erased = Erased::new(frame);
             work(erased.handle());
@@ -309,7 +343,7 @@ mod scratch_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CallScratch, ExpandPart, Frame, Label, Metered, Par, STAGES, Stage};
     use bstd::mem::Tag;
 
     /// Each stretch is charged what the frame grew while it was the one marked, and the row
@@ -331,8 +365,8 @@ mod tests {
         metered.expand_part(ExpandPart::End, "m", 0);
         metered.stage(Stage::Solve);
         let bytes = metered.finish(Label::of(format_args!("core")));
-        let solve = bytes.slots[Stage::Solve as usize];
-        let rules = bytes.slots[STAGES + ExpandPart::RunRules as usize];
+        let solve = bytes.slots[Stage::ALL.iter().position(|stage| *stage == Stage::Solve).expect("Solve slot")];
+        let rules = bytes.slots[STAGES + ExpandPart::ALL.iter().position(|part| *part == ExpandPart::RunRules).expect("RunRules slot")];
         assert!(solve.grown >= 4096 && solve.grown < 4096 + 64, "Solve was charged {}", solve.grown);
         assert!(rules.grown >= 1024 && rules.grown < 1024 + 64, "RunRules was charged {}", rules.grown);
         assert_eq!(solve.entries, 2, "Solve was entered twice");

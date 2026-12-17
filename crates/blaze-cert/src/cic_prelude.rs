@@ -299,7 +299,6 @@ impl Prelude {
     /// `Nat` literal iota reduction and `Nat.zero`/`Nat.succ` definitional equality.
     #[inline]
     pub fn mk_nat(&self, env: &mut KernelEnv<'_>, n: u64) -> ExprId {
-        let _ = self.ty_nat;
         env.mk_lit_nat(n)
     }
 
@@ -2757,8 +2756,9 @@ fn install_word<'a>(
         check_def(env, thm_word_lt_irrefl, &[], ty, pf, true)?;
     }
 
-    let (thm_word_eq_symm, thm_word_rem_zero_mul_div) =
-        install_word_div_theorems(env, logic, bools, nats, word_c, word0, word_eq_c, word_mul_c, word_div_c, word_rem_c)?;
+    let (thm_word_eq_symm, thm_word_rem_zero_mul_div) = install_word_div_theorems(
+        env, logic, bools, nats, word_c, word0, [word_eq_c, word_mul_c, word_div_c, word_rem_c],
+    )?;
 
     Ok(WordDecls {
         ty_word,
@@ -3562,7 +3562,6 @@ fn install_word_rem_zero_mul_div<'a>(
 /// Constructive, zero-axiom Euclidean division & `Word.eq` symmetry theorems:
 /// - `Word.eq_symm : ∀ a b, Word.eq a b = true → Word.eq b a = true`
 /// - `Word.rem_zero_mul_div : ∀ a b, Word.eq (Word.rem a b) 0 = true → Word.eq (Word.mul (Word.div a b) b) a = true`
-#[expect(clippy::too_many_arguments, reason = "explicit CIC prelude decl handles passed from install_word")]
 fn install_word_div_theorems<'a>(
     env: &mut KernelEnv<'a>,
     logic: &CoreLogic,
@@ -3570,11 +3569,9 @@ fn install_word_div_theorems<'a>(
     nats: &NatDecls,
     word_c: ExprId,
     word0: ExprId,
-    word_eq_c: ExprId,
-    word_mul_c: ExprId,
-    word_div_c: ExprId,
-    word_rem_c: ExprId,
+    word_ops: [ExprId; 4],
 ) -> Result<(NameId, NameId), KernelError> {
+    let [word_eq_c, word_mul_c, word_div_c, word_rem_c] = word_ops;
     let zero_lvl = env.level_zero();
     let one_lvl = env.mk_level_nat(1);
     let ctx = WordDivCtx {
@@ -4485,7 +4482,7 @@ mod tests {
                 .verify_theorem(thm, &[])
                 .expect("every prelude theorem must verify with zero axioms");
             assert!(
-                report.used_axioms.0.is_empty(),
+                report.used_axioms.is_empty(),
                 "theorem {} unexpectedly used axioms",
                 env.name_str(thm),
             );
@@ -4501,28 +4498,28 @@ mod tests {
         let w0 = prelude.mk_word_lit(&mut env, 0);
 
         let and_6_3 = prelude.mk_app2(&mut env, prelude.word_and, w6, w3);
-        assert!(env.is_def_eq(and_6_3, w2).unwrap());
+        assert!(env.is_def_eq(and_6_3, w2).expect("check definitional equality"));
 
         let or_6_3 = prelude.mk_app2(&mut env, prelude.word_or, w6, w3);
-        assert!(env.is_def_eq(or_6_3, w7).unwrap());
+        assert!(env.is_def_eq(or_6_3, w7).expect("check definitional equality"));
 
         let xor_6_3 = prelude.mk_app2(&mut env, prelude.word_xor, w6, w3);
-        assert!(env.is_def_eq(xor_6_3, w5).unwrap());
+        assert!(env.is_def_eq(xor_6_3, w5).expect("check definitional equality"));
 
         let div_7_2 = prelude.mk_app2(&mut env, prelude.word_div, w7, w2);
-        assert!(env.is_def_eq(div_7_2, w3).unwrap());
+        assert!(env.is_def_eq(div_7_2, w3).expect("check definitional equality"));
 
         let rem_7_2 = prelude.mk_app2(&mut env, prelude.word_rem, w7, w2);
-        assert!(env.is_def_eq(rem_7_2, w1).unwrap());
+        assert!(env.is_def_eq(rem_7_2, w1).expect("check definitional equality"));
 
         let div_7_0 = prelude.mk_app2(&mut env, prelude.word_div, w7, w0);
-        assert!(env.is_def_eq(div_7_0, w0).unwrap());
+        assert!(env.is_def_eq(div_7_0, w0).expect("check definitional equality"));
 
         let shl_3_1 = prelude.mk_app2(&mut env, prelude.word_shl, w3, w1);
-        assert!(env.is_def_eq(shl_3_1, w6).unwrap());
+        assert!(env.is_def_eq(shl_3_1, w6).expect("check definitional equality"));
 
         let shr_6_1 = prelude.mk_app2(&mut env, prelude.word_shr, w6, w1);
-        assert!(env.is_def_eq(shr_6_1, w3).unwrap());
+        assert!(env.is_def_eq(shr_6_1, w3).expect("check definitional equality"));
 
         // Check `Pred.NonZero` and `Pred.InRange` on concrete words.
         let one_lvl = env.mk_level_nat(1);
@@ -4531,15 +4528,15 @@ mod tests {
         let refl_true = prelude.mk_eq_refl(&mut env, one_lvl, bool_c, bt);
         let pred_nz_c = env.mk_const(prelude.pred_non_zero, &[]);
         let nz_5 = env.mk_app(pred_nz_c, w5);
-        let refl_ty = env.infer_type(refl_true).unwrap();
-        assert!(env.is_def_eq(refl_ty, nz_5).unwrap());
+        let refl_ty = env.infer_type(refl_true).expect("infer fixture type");
+        assert!(env.is_def_eq(refl_ty, nz_5).expect("check definitional equality"));
 
         // Check `Outcome.Refines (Outcome.ok 5) Outcome.ub ≡ True`.
         let ok5 = prelude.mk_outcome_ok(&mut env, w5);
         let ub = env.mk_const(prelude.outcome_ub, &[]);
         let ref_ok_ub = prelude.mk_outcome_refines(&mut env, ok5, ub);
         let true_c = env.mk_const(prelude.prop_true, &[]);
-        assert!(env.is_def_eq(ref_ok_ub, true_c).unwrap());
+        assert!(env.is_def_eq(ref_ok_ub, true_c).expect("check definitional equality"));
     }
 
     #[test]
@@ -4549,11 +4546,11 @@ mod tests {
 
         let exported = env.export_env().expect("export_env must succeed");
         let exported_again = env.export_env().expect("second export_env must succeed");
-        assert_eq!(exported.0.as_str(), exported_again.0.as_str());
+        assert_eq!(exported.as_str(), exported_again.as_str());
 
         let mut fresh = KernelEnv::new_in(alloc());
         fresh
-            .load_export(exported.0.as_str())
+            .load_export(exported.as_str())
             .expect("fresh KernelEnv must accept exported prelude");
 
         for thm in prelude.all_theorems() {
@@ -4564,7 +4561,7 @@ mod tests {
             let report = fresh
                 .verify_theorem(fresh_id, &[])
                 .unwrap_or_else(|e| panic!("re-verification of {name} failed: {e:?}"));
-            assert!(report.used_axioms.0.is_empty());
+            assert!(report.used_axioms.is_empty());
         }
 
         // Also test standalone self-contained theorem certificate round-trip for
@@ -4582,7 +4579,7 @@ mod tests {
             let report = cert_env
                 .verify_theorem(fresh_id, &DEFAULT_ALLOWED_AXIOMS)
                 .expect("verify_theorem on standalone cert must succeed");
-            assert!(report.used_axioms.0.is_empty());
+            assert!(report.used_axioms.is_empty());
         }
     }
 }

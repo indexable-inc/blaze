@@ -23,18 +23,17 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled, for_each_use,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, for_each_use,
         push_mapped_extra,
     },
     at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
-    Block, BlockKind, Func, Op, Ty, View,
+    Block, BlockKind, Flags, Func, Op, Ty, View,
     verify,
 };
 
@@ -73,11 +72,11 @@ enum DispatchKind {
     },
 }
 
-struct DispatchPlan<A: Allocator> {
+struct DispatchPlan<'a> {
     kind: DispatchKind,
     /// Flat CSR of promoted dispatch definitions per target block (`prom_off.len() == blocks + 1`).
-    prom_off: Vec<u32, A>,
-    prom_data: Vec<u32, A>,
+    prom_off: crate::GuardedVec<'a, u32>,
+    prom_data: crate::GuardedVec<'a, u32>,
     dup_arms: [u32; MAX_DUPLICATED_ARMS],
     dup_count: usize,
 }
@@ -97,24 +96,14 @@ fn csr_slice<'a>(off: &[u32], data: &'a [u32], idx: usize) -> &'a [u32] {
 }
 
 #[inline]
-fn is_duplicable_dispatch_op(op: Op) -> bool {
-    !matches!(
-        op,
-        Op::Store
-            | Op::Call
-            | Op::CallIndirect
-            | Op::Invoke
-            | Op::InvokeIndirect
-            | Op::AtomicStore
-            | Op::AtomicRmw
-            | Op::Cmpxchg
-            | Op::Fence
-            | Op::Memcpy
-            | Op::Memmove
-            | Op::Memset
-            | Op::Asm
-            | Op::AsmBr
-    )
+fn is_duplicable_dispatch_op(view: &View<'_>, inst: usize) -> bool {
+    // The opcode fetch stays on its original path, after the guard. All other
+    // instructions must be duplicable under the exhaustive loop classifier.
+    let op = view.op(inst);
+    if op == Op::Load {
+        return !view.flags(inst).contains(Flags::VOLATILE);
+    }
+    super::licm::LoopPass::Nest.is_pure(op)
 }
 
 /// Resolves `old_val` through `val_map`, falling back to any active per-block pending param alias
@@ -142,7 +131,7 @@ fn copy_switch_with_promoted<A: Allocator>(
     prom_off: &[u32],
     prom_data: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let src = to_idx(at(view.data, inst));
     let dst = to_u32(func.extra.len());
@@ -212,7 +201,7 @@ fn copy_br_for_guard<A: Allocator>(
     decode_override: Option<u32>,
     force_flags: Option<u8>,
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let hat = to_idx(at(view.data, guard_term));
     let cond_v = at(view.extra, hat);
@@ -295,28 +284,26 @@ fn collect_dup_arms_csr(
     let mut arms = [0u32; MAX_DUPLICATED_ARMS];
     let mut count = 0usize;
     for &arm_u32 in csr_slice(back_jump_off, back_jump_data, header) {
-        if count >= MAX_DUPLICATED_ARMS {
-            break;
-        }
+        let Some(slot) = arms.get_mut(count) else { break };
         let arm = to_idx(arm_u32);
         if arm == skip_a || arm == skip_b {
             continue;
         }
-        arms[count] = arm_u32;
+        *slot = arm_u32;
         count += 1;
     }
     (arms, count)
 }
 
 /// Packs `(target_block, promoted_val)` pairs into canonical sorted, deduplicated flat CSR.
-fn build_promoted_csr<A: Allocator + Copy>(
+fn build_promoted_csr<'a>(
     blocks: usize,
     prom_pairs: &mut [(u32, u32)],
-    alloc: A,
-) -> (Vec<u32, A>, Vec<u32, A>) {
+    alloc: blaze_own::Alloc<'a>,
+) -> (crate::GuardedVec<'a, u32>, crate::GuardedVec<'a, u32>) {
     prom_pairs.sort_unstable();
-    let mut prom_off: Vec<u32, A> = Vec::with_capacity_in(blocks.saturating_add(1), alloc);
-    let mut prom_data: Vec<u32, A> = Vec::with_capacity_in(prom_pairs.len(), alloc);
+    let mut prom_off = super::scratch_vec(blocks.saturating_add(1), alloc);
+    let mut prom_data = super::scratch_vec(prom_pairs.len(), alloc);
     let mut pi = 0usize;
     let mut prev: Option<(u32, u32)> = None;
     prom_off.push(0);
@@ -357,9 +344,9 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
 
     // Pass 1 (`O(N + E)`): map each inst -> block, track unique deduplicated predecessor per
     // block (`NONE` / sole pred / `MULTI_PRED`), and count compact back-edge `Jump` arms per target.
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut unique_pred = filled(blocks, NONE, &alloc);
-    let mut back_jump_deg = filled(blocks, 0u32, &alloc);
+    let mut inst_block = super::scratch_filled(len, 0u32, wave_alloc);
+    let mut unique_pred = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut back_jump_deg = super::scratch_filled(blocks, 0u32, wave_alloc);
     let mut total_back_jumps: usize = 0;
 
     for b in 0..blocks {
@@ -417,7 +404,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         bj_acc = bj_acc.saturating_add(at(&back_jump_deg, b));
         with alloc = wave_alloc { back_jump_off.push(bj_acc) };
     }
-    let mut back_jump_data = filled(total_back_jumps, 0u32, &alloc);
+    let mut back_jump_data = super::scratch_filled(total_back_jumps, 0u32, wave_alloc);
     for b in 1..blocks {
         let b_u32 = to_u32(b);
         if view.block_kind(Block(b_u32)) != BlockKind::Normal {
@@ -431,22 +418,21 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         let jat = to_idx(at(view.data, term));
         let target = to_idx(at(view.extra, jat));
         let argc = to_idx(at(view.extra, jat.saturating_add(1)));
-        if target < b
-            && argc == view.params(Block(to_u32(target))).len()
-            && let Some(cur) = back_jump_cur.get_mut(target)
-        {
-            let pos = to_idx(*cur);
-            *cur = cur.saturating_add(1);
-            set_at(&mut back_jump_data, pos, b_u32);
+        if target < b && argc == view.params(Block(to_u32(target))).len() {
+            if let Some(cur) = back_jump_cur.get_mut(target) {
+                let pos = to_idx(*cur);
+                *cur = cur.saturating_add(1);
+                set_at(&mut back_jump_data, pos, b_u32);
+            }
         }
     }
 
     // Pass 2 (`O(N + E)`): precompute backward cross-block use counts (for O(1) inclusion-exclusion
     // non-dispatch backward-use checks) and flat CSR `ext_use` (cross-block uses keyed by `def_b >= 1`).
     let mut total_bwd: u64 = 0;
-    let mut bwd_by_def = filled(blocks, 0u32, &alloc);
-    let mut bwd_by_use = filled(blocks, 0u32, &alloc);
-    let mut ext_use_deg = filled(blocks, 0u32, &alloc);
+    let mut bwd_by_def = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut bwd_by_use = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut ext_use_deg = super::scratch_filled(blocks, 0u32, wave_alloc);
     let mut total_ext_uses: usize = 0;
 
     for ob in 0..blocks {
@@ -484,22 +470,21 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         eu_acc = eu_acc.saturating_add(at(&ext_use_deg, b));
         with alloc = wave_alloc { ext_use_off.push(eu_acc) };
     }
-    let mut ext_use_val = filled(total_ext_uses, 0u32, &alloc);
-    let mut ext_use_blk = filled(total_ext_uses, 0u32, &alloc);
+    let mut ext_use_val = super::scratch_filled(total_ext_uses, 0u32, wave_alloc);
+    let mut ext_use_blk = super::scratch_filled(total_ext_uses, 0u32, wave_alloc);
     for ob in 0..blocks {
         let ob_u32 = to_u32(ob);
         for inst in view.block(Block(ob_u32)) {
             let mut record_use = |v: u32| {
                 let def_b = at(&inst_block, to_idx(v));
                 let def_bi = to_idx(def_b);
-                if def_b != 0
-                    && def_bi != ob
-                    && let Some(cur) = ext_use_cur.get_mut(def_bi)
-                {
-                    let pos = to_idx(*cur);
-                    *cur = cur.saturating_add(1);
-                    set_at(&mut ext_use_val, pos, v);
-                    set_at(&mut ext_use_blk, pos, ob_u32);
+                if def_b != 0 && def_bi != ob {
+                    if let Some(cur) = ext_use_cur.get_mut(def_bi) {
+                        let pos = to_idx(*cur);
+                        *cur = cur.saturating_add(1);
+                        set_at(&mut ext_use_val, pos, v);
+                        set_at(&mut ext_use_blk, pos, ob_u32);
+                    }
                 }
             };
             for_each_use(&view, inst, |v| record_use(v));
@@ -508,13 +493,13 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
 
     // Pass 3 (`O(N + E)` total across all candidates): find an eligible direct 1-block `Switch`
     // or bounded 2-block `guard(Br) -> decode(Switch)` dispatch using O(1) stamp + CSR lookups.
-    let mut sw_target_stamp = filled(blocks, 0u32, &alloc);
+    let mut sw_target_stamp = super::scratch_filled(blocks, 0u32, wave_alloc);
     let mut sw_stamp: u32 = 0;
     let mut prom_pairs = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
     );
-    let mut plan: Option<DispatchPlan<A>> = None;
+    let mut plan: Option<DispatchPlan<'_>> = None;
 
     for b in 1..blocks {
         let b_u32 = to_u32(b);
@@ -528,7 +513,9 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
 
         if term_op == Op::Switch {
             let body_len = term.saturating_sub(params.end);
-            if body_len > MAX_DISPATCH_INSTS {
+            // Each promoted header def can be appended to every case of a
+            // repeated target. Bound params too, to keep emitted edge data linear.
+            if body_len > MAX_DISPATCH_INSTS || params.len() > MAX_DISPATCH_INSTS {
                 continue;
             }
             let sw_at = to_idx(at(view.data, term));
@@ -537,7 +524,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
             if n_cases < MIN_SWITCH_CASES {
                 continue;
             }
-            if !(params.end..term).all(|i| is_duplicable_dispatch_op(view.op(i))) {
+            if !(params.end..term).all(|i| is_duplicable_dispatch_op(&view, i)) {
                 continue;
             }
 
@@ -603,7 +590,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                 continue;
             }
 
-            let (prom_off, prom_data) = build_promoted_csr(blocks, &mut prom_pairs, alloc);
+            let (prom_off, prom_data) = build_promoted_csr(blocks, &mut prom_pairs, wave_alloc);
             plan = Some(DispatchPlan {
                 kind: DispatchKind::Direct { disp: b },
                 prom_off,
@@ -618,10 +605,10 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
             let guard = b;
             let guard_u32 = b_u32;
             let guard_body_len = term.saturating_sub(params.end);
-            if guard_body_len > MAX_GUARD_INSTS {
+            if guard_body_len > MAX_GUARD_INSTS || params.len() > MAX_DISPATCH_INSTS {
                 continue;
             }
-            if !(params.end..term).all(|i| is_duplicable_dispatch_op(view.op(i))) {
+            if !(params.end..term).all(|i| is_duplicable_dispatch_op(&view, i)) {
                 continue;
             }
             let hat = to_idx(at(view.data, term));
@@ -649,7 +636,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                     continue;
                 }
                 let dec_params = view.params(Block(dec_u32));
-                if dec_params.len() != dec_br_argc {
+                if dec_params.len() != dec_br_argc || dec_params.len() > MAX_DISPATCH_INSTS {
                     continue;
                 }
                 let dec_range = view.block(Block(dec_u32));
@@ -663,7 +650,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                 {
                     continue;
                 }
-                if !(dec_params.end..dec_term).all(|i| is_duplicable_dispatch_op(view.op(i))) {
+                if !(dec_params.end..dec_term).all(|i| is_duplicable_dispatch_op(&view, i)) {
                     continue;
                 }
                 let sw_at = to_idx(at(view.data, dec_term));
@@ -789,7 +776,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                     continue;
                 }
 
-                let (prom_off, prom_data) = build_promoted_csr(blocks, &mut prom_pairs, alloc);
+                let (prom_off, prom_data) = build_promoted_csr(blocks, &mut prom_pairs, wave_alloc);
                 matched_bounded = Some(DispatchPlan {
                     kind: DispatchKind::Bounded { guard, decode: dec, decode_is_then },
                     prom_off,
@@ -810,7 +797,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         return Ok(TailDupOutput { func: view.to_func_in(alloc), stats: TailDupStats::default() });
     };
 
-    let mut dup_arm = filled(blocks, false, &alloc);
+    let mut dup_arm = super::scratch_filled(blocks, false, wave_alloc);
     for &arm in dup_arms.get(..dup_count).unwrap_or(&[]) {
         set_at(&mut dup_arm, to_idx(arm), true);
     }
@@ -819,8 +806,8 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
     // immediately after `arm_k` so live ranges across arms stay disjoint (zero-move coalescing)
     // and hot fallthrough stays contiguous in L1i!
     let is_bounded = matches!(kind, DispatchKind::Bounded { .. });
-    let mut blk_map = filled(blocks, 0u32, &alloc);
-    let mut dup_decode_blk = filled(blocks, NONE, &alloc);
+    let mut blk_map = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut dup_decode_blk = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut next_blk = 0u32;
     for b in 0..blocks {
         set_at(&mut blk_map, b, next_blk);
@@ -843,7 +830,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     // Single `val_map` with O(1) rollback undo log (eliminates O(B * N) full-array clones!).
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut undo = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(usize, u32)>| with alloc = wave_alloc { v.free() },
@@ -856,8 +843,8 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
     );
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
-    let mut local_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+    let mut local_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     let (entry_hdr, switch_blk) = match kind {
         DispatchKind::Direct { disp } => (disp, disp),
@@ -879,9 +866,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         let range = view.block(Block(b_u32));
         let params_end = view.params(Block(b_u32)).end;
 
-        if let DispatchKind::Bounded { guard, decode_is_then, .. } = kind
-            && b == guard
-        {
+        if let (true, DispatchKind::Bounded { decode_is_then, .. }) = (b == entry_hdr, &kind) {
             for inst in range.start..entry_hdr_term {
                 let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
@@ -893,7 +878,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                 &blk_map,
                 &prom_off,
                 &prom_data,
-                decode_is_then,
+                *decode_is_then,
                 None,
                 None,
                 &mut func,
@@ -1063,20 +1048,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         }
 
         // Resolve any per-arm pending param aliases on deferred fixups before rolling back `undo`.
-        for fix in local_fixups.drain(..) {
-            let remap_old = |v: u32| -> u32 {
-                for &(param_old, root_old) in pending_aliases.iter().rev() {
-                    if param_old == v {
-                        return root_old;
-                    }
-                }
-                v
-            };
-            fixups.push(match fix {
-                ValFixup::Data { inst, old_val } => ValFixup::Data { inst, old_val: remap_old(old_val) },
-                ValFixup::Extra { pos, old_val } => ValFixup::Extra { pos, old_val: remap_old(old_val) },
-            });
-        }
+        super::dce::forward_fixups_with_aliases(&mut local_fixups, &pending_aliases, &mut fixups);
         pending_aliases.clear();
 
         // Roll back all per-block promoted/spliced overlays in reverse order.
@@ -1099,7 +1071,8 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{Block, BlockKind, Func, Op, Ty, tail_duplicate_dispatch, verify};
+    use crate::simplify::sound_tests::must_ok;
     use crate::{
         Flags, IntCond,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -1158,17 +1131,17 @@ mod tests {
         b.begin(halt);
         let out = b.param(Ty::I64);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let dup = tail_duplicate_dispatch(func.view(), TestHeap).unwrap();
+        let dup = must_ok(tail_duplicate_dispatch(func.view(), TestHeap));
         assert_eq!(dup.stats.dispatches_found, 1);
         assert_eq!(dup.stats.arms_duplicated, 4);
         let sw_count = (0..dup.func.view().len()).filter(|&i| dup.func.view().op(i) == Op::Switch).count();
         assert_eq!(sw_count, 5, "expected 1 initial + 4 per-arm Switch dispatches!");
 
         for &n in &[0u128, 1, 2, 3, 4, 15, 40] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else { panic!() };
-            let Outcome::Returned(c) = eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else { panic!() };
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap)) else { panic!() };
+            let Outcome::Returned(c) = must_ok(eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, TestHeap)) else { panic!() };
             assert_eq!(a, c, "taildup mismatch at n={n}");
         }
     }
@@ -1270,23 +1243,23 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
     fn tail_duplicate_dispatch_duplicates_bounded_2block_bytecode_vm_and_matches_eval() {
         for decode_in_then in [true, false] {
             let func = build_bounded_bytecode_vm(decode_in_then);
-            let dup = tail_duplicate_dispatch(func.view(), TestHeap).unwrap();
+            let dup = must_ok(tail_duplicate_dispatch(func.view(), TestHeap));
             assert_eq!(dup.stats.dispatches_found, 1);
             assert_eq!(dup.stats.arms_duplicated, 8, "expected all 8 bytecode arms duplicated (decode_in_then={decode_in_then})");
             let sw_count = (0..dup.func.view().len()).filter(|&i| dup.func.view().op(i) == Op::Switch).count();
             assert_eq!(sw_count, 9, "expected 1 initial + 8 per-arm Switch dispatches!");
-            verify(dup.func.view()).unwrap();
+            must_ok(verify(dup.func.view()));
 
             for &n in &[0u128, 1, 2, 3, 7, 16, 32] {
-                let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else { panic!() };
-                let Outcome::Returned(c) = eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else { panic!() };
+                let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap)) else { panic!() };
+                let Outcome::Returned(c) = must_ok(eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, TestHeap)) else { panic!() };
                 assert_eq!(a, c, "bounded 2-block taildup mismatch at n={n}, decode_in_then={decode_in_then}");
             }
         }
@@ -1332,8 +1305,7 @@ mod tests {
             let arg1 = [s];
             let arg3 = [s, z, z];
             let target_args: &[crate::Value] = if i + 1 < 32 { &arg1 } else { &arg3 };
-            let mut cases: Vec<(u128, (Block, &[crate::Value])), TestHeap> =
-                Vec::with_capacity_in(8, alloc);
+            let mut cases = super::super::scratch_vec(8, wave_alloc_decoys);
             for c in 0u128..8 {
                 cases.push((c, (next, target_args)));
             }
@@ -1348,8 +1320,7 @@ mod tests {
         let byte = b.binary(Op::And, Flags::NONE, st, k255);
         let code = b.select(Flags::NONE, is_z, k255, byte);
         let arm_args = [rem, acc];
-        let mut cases: Vec<(u128, (Block, &[crate::Value])), TestHeap> =
-            Vec::with_capacity_in(255, alloc);
+        let mut cases = super::super::scratch_vec(255, wave_alloc_decoys);
         for c in 0u128..255 {
             let target_arm = arms[usize::try_from(c % 4).unwrap_or(0)];
             cases.push((c, (target_arm, arm_args.as_slice())));
@@ -1376,15 +1347,15 @@ mod tests {
         let out = b.param(Ty::I64);
         b.ret(&[out]);
 
-        let func = b.finish_checked().unwrap();
-        let dup = tail_duplicate_dispatch(func.view(), alloc).unwrap();
+        let func = must_ok(b.finish_checked());
+        let dup = must_ok(tail_duplicate_dispatch(func.view(), alloc));
         assert_eq!(dup.stats.dispatches_found, 1);
         assert_eq!(dup.stats.arms_duplicated, 4);
-        verify(dup.func.view()).unwrap();
+        must_ok(verify(dup.func.view()));
 
         for &n in &[0u128, 1, 4, 15, 32] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, alloc).unwrap() else { panic!() };
-            let Outcome::Returned(c) = eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, alloc).unwrap() else { panic!() };
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, alloc)) else { panic!() };
+            let Outcome::Returned(c) = must_ok(eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, alloc)) else { panic!() };
             assert_eq!(a, c, "256-way switch taildup mismatch at n={n}");
         }
     }

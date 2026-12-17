@@ -5,7 +5,7 @@
 //! serial origins inherit the default loop over [`Origin::read`].
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 
 use super::form::Object;
 use super::machine::{Ask, BatchError, OriginError, Poll, Reader};
@@ -57,14 +57,14 @@ pub trait Origin {
 /// completes, a late one not used. Answers are then in `reader`.
 pub fn fetch<O: Origin + ?Sized>(reader: &mut Reader<'_>, origin: &mut O, clock: &mut dyn FnMut() -> u64, keys: &[ContentId], alloc: Alloc<'_>) -> Result<(), BatchError> {
     reader.begin(keys, clock())?;
-    let mut asks: Vec<Ask, Alloc<'_>> = Vec::new_in(alloc);
-    let mut ids: Vec<u32, Alloc<'_>> = Vec::new_in(alloc);
-    let mut outcomes: Vec<BatchOutcome, Alloc<'_>> = Vec::new_in(alloc);
+    let mut asks = LinearGuard::new(cap::Vec::<Ask>::new(), |v| v.drop_with(alloc));
+    let mut ids = LinearGuard::new(cap::Vec::<u32>::new(), |v| v.drop_with(alloc));
+    let mut outcomes = LinearGuard::new(cap::Vec::<BatchOutcome>::new(), |v| v.drop_with(alloc));
     // Each turn makes at least one ask or ends the batch, and a batch makes at most
     // `asks_most` asks: the loop is bounded (rule 18).
     loop {
         asks.clear();
-        match reader.poll(clock(), &mut asks) {
+        match reader.poll(clock(), |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }) {
             Poll::Done => return Ok(()),
             Poll::Waiting { .. } => {}
         }
@@ -77,23 +77,36 @@ pub fn fetch<O: Origin + ?Sized>(reader: &mut Reader<'_>, origin: &mut O, clock:
             }
             continue;
         }
-        ids.clear();
-        for ask in asks.iter() {
-            ids.push(ask.id);
+        with alloc = alloc {
+            ids.clear();
+            outcomes.clear();
+            if let Err(error) = ids.try_reserve(asks.len()) {
+                reader.fail_all(error.into());
+                return Ok(());
+            }
+            if let Err(error) = outcomes.try_reserve(asks.len()) {
+                reader.fail_all(error.into());
+                return Ok(());
+            }
+            ids.extend_from_iter(asks.iter().map(|ask| ask.id));
+            outcomes.resize(
+                ids.len(),
+                BatchOutcome { result: Err(OriginError::Unreadable), at_ns: clock() },
+            );
         }
-        outcomes.clear();
-        let fallback_now = clock();
-        outcomes.resize(
-            ids.len(),
-            BatchOutcome { result: Err(OriginError::Unreadable), at_ns: fallback_now },
-        );
-        let dispatched = reader.with_pending_buffers(ids.as_slice(), alloc, |batch| {
+        let dispatched = match reader.with_pending_buffers(ids.as_slice(), alloc, |batch| {
             let count = batch.len();
             if let Some(out_slice) = outcomes.as_mut_slice().get_mut(..count) {
                 origin.read_batch(batch, clock, out_slice);
             }
             count
-        });
+        }) {
+            Ok(count) => count,
+            Err(error) => {
+                reader.fail_all(error.into());
+                return Ok(());
+            }
+        };
         for i in 0..dispatched {
             if let (Some(&id), Some(&outcome)) = (ids.as_slice().get(i), outcomes.as_slice().get(i)) {
                 reader.replied(id, outcome.result, outcome.at_ns);

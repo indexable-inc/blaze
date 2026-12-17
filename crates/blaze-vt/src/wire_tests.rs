@@ -237,7 +237,7 @@ fn title_not_utf8_is_ignored_and_long_is_cut() {
     assert_eq!(t.title(), b"");
     assert_eq!(effects(&mut t).0, []);
     let mut long = StdVec::from(&b"\x1b]2;"[..]);
-    long.extend(core::iter::repeat_n(b'x', 1500));
+    long.extend(core::iter::repeat(b'x').take(1500));
     long.push(0x07);
     t.feed(&long);
     assert_eq!(t.title().len(), 1024);
@@ -317,7 +317,7 @@ fn osc9_notifications_and_progress() {
 fn osc_bounded_capture_is_invalid_past_max_buf() {
     // A title of more than 2048 bytes never parses (osc.zig MAX_BUF), and the capture stops.
     let mut seq = StdVec::from(&b"\x1b]2;"[..]);
-    seq.extend(core::iter::repeat_n(b'x', crate::osc::MAX_BUF + 100));
+    seq.extend(core::iter::repeat(b'x').take(crate::osc::MAX_BUF + 100));
     seq.push(0x07);
     let mut t = fed(10, 3, &seq);
     assert_eq!(t.title(), b"");
@@ -341,7 +341,7 @@ fn osc_7770_blaze_term_api_effects() {
     assert_eq!(t.stats().0.unsupported, 2);
 
     // Unbounded capture: payloads larger than MAX_BUF (2048) pass through intact.
-    let payload: StdVec<u8> = core::iter::repeat_n(b'z', crate::osc::MAX_BUF + 1024).collect();
+    let payload: StdVec<u8> = core::iter::repeat(b'z').take(crate::osc::MAX_BUF + 1024).collect();
     let mut seq = StdVec::from(&b"\x1b]7770;"[..]);
     seq.extend_from_slice(&payload);
     seq.extend_from_slice(b"\x1b\\");
@@ -779,9 +779,9 @@ fn kitty_placeholder_cells() {
     let t = fed(10, 3, "\x1b[38;5;5m\u{10EEEE}\u{305}\u{305}x".as_bytes());
     let cells = t.kitty_cells();
     let s = t.screen();
-    let r = s.r(0) as u64;
+    let r = u64::try_from(s.r(0)).expect("first row fits u64");
     assert!(cells.row_flagged(r));
-    assert!(!cells.row_flagged(s.r(1) as u64));
+    assert!(!cells.row_flagged(u64::try_from(s.r(1)).expect("second row fits u64")));
     let c = cells.cell(crate::kitty::storage::ScreenPoint { row: r, col: 0 });
     assert_eq!(c.codepoint, '\u{10EEEE}');
     assert_eq!(c.fg, Color::Palette(5));

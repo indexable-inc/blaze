@@ -49,27 +49,30 @@ pub const fn most_probes(n: usize) -> u32 {
 /// only where the words tie.
 #[inline]
 pub fn prefix(key: &[u8]) -> u64 {
-    if let Some(head) = key.first_chunk::<8>() {
-        return u64::from_be_bytes(*head);
+    if let Some(head) = crate::derive_record::read_le_array::<8>(key, 0) {
+        return u64::from_be_bytes(head);
     }
     let mut word = [0u8; 8];
-    word[..key.len()].copy_from_slice(key);
+    for (slot, &byte) in word.iter_mut().zip(key) {
+        *slot = byte;
+    }
     u64::from_be_bytes(word)
 }
 
 /// [`prefix`] of `bytes[start..start + len]`, which lies inside `bytes`: read as one eight-byte
 /// load where `bytes` holds eight bytes from `start` (a short key's bytes past its end masked
-/// off), so a name in a string table costs no byte loop and no call. Panics where the range is
-/// not inside `bytes`, as indexing does.
+/// off), so a name in a string table costs no byte loop and no call. An invalid range has the
+/// empty prefix (zero). Validate the range separately before using the key.
 #[inline]
 pub fn prefix_in(bytes: &[u8], start: usize, len: usize) -> u64 {
-    let key = &bytes[start..start + len];
-    if let Some(head) = key.first_chunk::<8>() {
-        return u64::from_be_bytes(*head);
+    let Some(tail) = bytes.get(start..) else { return 0 };
+    let Some(key) = tail.get(..len) else { return 0 };
+    if let Some(head) = crate::derive_record::read_le_array::<8>(key, 0) {
+        return u64::from_be_bytes(head);
     }
     // `len` is below 8 here: the shift is below 64, and at 0 the mask keeps nothing.
-    match bytes[start..].first_chunk::<8>() {
-        Some(eight) => u64::from_be_bytes(*eight) & !(u64::MAX >> (8 * len)),
+    match crate::derive_record::read_le_array::<8>(tail, 0) {
+        Some(eight) => u64::from_be_bytes(eight) & !(u64::MAX >> (8 * len)),
         None => prefix(key),
     }
 }
@@ -87,30 +90,34 @@ pub fn order_by_prefix(a_prefix: u64, a: &[u8], b_prefix: u64, b: &[u8]) -> Orde
 /// Keeping the span's top 32 bits makes the product fit in a u64. When bits are dropped,
 /// the shifted span is at least 2^31 and each operand loses less than one shifted unit.
 /// The ratio changes by less than 1 / 2^31, so for n < 2^32 the integer estimates differ
-/// by at most ceil(n / 2^32) + 1 rows.
+/// by at most ceil(n / 2^32) + 1 rows. An empty span gives zero and distances beyond
+/// the span give the upper endpoint.
 #[inline]
 pub fn interpolated_offset(distance: u64, span: u64, n: u32) -> u64 {
-    debug_assert!(span != 0 && distance <= span);
+    if span == 0 {
+        return 0;
+    }
+    let distance = distance.min(span);
     let shift = (u64::BITS - span.leading_zeros()).saturating_sub(u32::BITS);
     ((distance >> shift) * u64::from(n)) / (span >> shift)
-}
-
-/// The key of row `i` of `rows`: `key_len` bytes `key_at` bytes into it, rows `width` bytes
-/// each.
-#[inline]
-fn key_in(rows: &[u8], width: usize, key_at: usize, key_len: usize, i: usize) -> &[u8] {
-    let at = i * width + key_at;
-    &rows[at..at + key_len]
 }
 
 /// The row of `rows` whose key is `key` (`Ok`), or where a row of that key would go (`Err`):
 /// rows `width` bytes each, sorted by the `key.len()` bytes at `key_at` in each. `rows.len()` is
 /// a multiple of `width` and `key_at + key.len() <= width`, which the record's one check
-/// established. Two rows of one key: either is found.
+/// established. Two rows of one key: either is found. Invalid layouts return `Err(0)`.
 pub fn find_row(rows: &[u8], width: usize, key_at: usize, key: &[u8]) -> Result<usize, usize> {
-    debug_assert!(width > 0 && rows.len().is_multiple_of(width) && key_at + key.len() <= width);
+    if width == 0 || rows.len() % width != 0
+        || key_at.checked_add(key.len()).map_or(true, |end| end > width)
+    {
+        return Err(0);
+    }
     let n = rows.len() / width;
-    seek_from(0, n, 0, key, |i| key_in(rows, width, key_at, key.len(), i))
+    seek_from(0, n, 0, key, |i| {
+        // Each probe is below n, and the whole key fits its row by the layout check.
+        let at = i * width + key_at;
+        rows.get(at..at + key.len()).unwrap_or(&[])
+    })
 }
 
 /// `key`'s position among rows `lo..n` (`Ok`), or where it would go (`Err`), the `i`th row's key
@@ -126,9 +133,8 @@ pub fn seek_from<'a>(
     mut key_of: impl FnMut(usize) -> &'a [u8],
 ) -> Result<usize, usize> {
     let want = prefix(key);
-    debug_assert!(lo_prefix <= want, "a seek from prefix {lo_prefix:#x} for a key of {want:#x}");
     let (mut lo, mut hi) = (lo, n);
-    // Every row of `lo..hi` has a prefix in `least..=most`, and `least <= want <= most`.
+    // Clamp a stale lower bound so that `least <= want <= most` even for unordered keys.
     let (mut least, mut most) = (lo_prefix.min(want), u64::MAX);
     let mut guesses = 0;
     // The side the last probe moved, `Less` (`lo` moved up to it) or `Greater`.
@@ -141,13 +147,13 @@ pub fn seek_from<'a>(
             // The inclusive span of the whole prefix space is 2^64. Its exact quotient
             // is the high half of the product, including for counts wider than u32.
             let offset = match (most - least).checked_add(1) {
-                None => ((u128::from(distance) * count as u128) >> u64::BITS) as usize,
+                None => (u128::from(distance) * u128::from(crate::wire_size(count))) >> u64::BITS,
                 Some(span) => match u32::try_from(count) {
-                    Ok(n) => interpolated_offset(distance, span, n) as usize,
-                    Err(_) => ((u128::from(distance) * count as u128) / u128::from(span)) as usize,
+                    Ok(n) => u128::from(interpolated_offset(distance, span, n)),
+                    Err(_) => (u128::from(distance) * u128::from(crate::wire_size(count))) / u128::from(span),
                 },
             };
-            lo + offset.min(count - 1)
+            lo + usize::try_from(offset).unwrap_or(count - 1).min(count - 1)
         } else if guesses + 1 == INTERPOLATIONS && hi - lo > 2 * FENCE && moved.is_some() {
             // The last guess's slot is a fence: guesses that all landed on one side of the key
             // leave the other end of the range where it began (the run's end, a whole run
@@ -157,7 +163,7 @@ pub fn seek_from<'a>(
             guesses += 1;
             match moved {
                 Some(Ordering::Less) => lo + FENCE,
-                _ => hi - 1 - FENCE,
+                Some(Ordering::Greater) | Some(Ordering::Equal) | None => hi - 1 - FENCE,
             }
         } else {
             lo + (hi - lo) / 2
@@ -225,7 +231,11 @@ mod tests {
 
     use blaze_sim::Config;
 
-    use super::*;
+    use super::{
+        INTERPOLATIONS, Seeker, find_row, most_probes, order_by_prefix, prefix, prefix_in, seek_from,
+    };
+    use crate::must_ok;
+    use core::cmp::Ordering;
 
     /// SplitMix64's `i`th output from `start`.
     fn mix(start: u64, i: u64) -> u64 {
@@ -244,7 +254,7 @@ mod tests {
         let mut rows = Vec::with_capacity(keys.len() * WIDTH);
         for (i, key) in keys.iter().enumerate() {
             let mut row = [0xa5u8; WIDTH];
-            row[..AT].copy_from_slice(&(i as u32).to_le_bytes());
+            row[..AT].copy_from_slice(&must_ok(u32::try_from(i), "small test table").to_le_bytes());
             row[AT..AT + KEY].copy_from_slice(key);
             rows.extend_from_slice(&row);
         }
@@ -346,7 +356,7 @@ mod tests {
             .map(|i| {
                 let mut key = [0u8; 32];
                 for w in 0..4 {
-                    key[w * 8..w * 8 + 8].copy_from_slice(&mix(w as u64, i).to_be_bytes());
+                    key[w * 8..w * 8 + 8].copy_from_slice(&mix(crate::wire_size(w), i).to_be_bytes());
                 }
                 key
             })
@@ -359,7 +369,8 @@ mod tests {
         }
         let count = keys.len();
         let measure = |sought: &mut dyn Iterator<Item = [u8; 32]>, held: bool| {
-            let (mut probes, mut pages, mut lookups) = (0u64, 0u64, 0u64);
+            // Each batch has 20,000 lookups, each bounded by most_probes(1_000_000).
+            let (mut probes, mut pages, mut lookups) = (0u32, 0u32, 0u32);
             for key in sought {
                 let mut touched = BTreeSet::new();
                 let mut here = 0u32;
@@ -370,18 +381,18 @@ mod tests {
                 });
                 assert_eq!(got.is_ok(), held, "{key:x?}");
                 assert!(here <= most_probes(count), "{here} probes");
-                probes += u64::from(here);
-                pages += touched.len() as u64;
+                probes += here;
+                pages += must_ok(u32::try_from(touched.len()), "pages bounded by probes");
                 lookups += 1;
             }
-            (probes as f64 / lookups as f64, pages as f64 / lookups as f64)
+            (f64::from(probes) / f64::from(lookups), f64::from(pages) / f64::from(lookups))
         };
         let (held_probes, held_pages) = measure(&mut keys.iter().step_by(50).copied(), true);
         let (absent_probes, absent_pages) = measure(
             &mut (0..20_000u64).map(|i| {
                 let mut key = [0u8; 32];
                 for w in 0..4 {
-                    key[w * 8..w * 8 + 8].copy_from_slice(&mix(100 + w as u64, i).to_be_bytes());
+                    key[w * 8..w * 8 + 8].copy_from_slice(&mix(100 + crate::wire_size(w), i).to_be_bytes());
                 }
                 key
             }),

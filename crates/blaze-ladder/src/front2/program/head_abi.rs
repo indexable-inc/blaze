@@ -11,7 +11,7 @@
 //! trait's fn and never its body (the Reference, "Trait objects"), is built with it
 //! (tests/front2_callee_left_out.rs `a_dynamic_call_needs_no_body_of_the_method`).
 
-use super::*;
+use super::{Abi, At, Box, Front2Refusal, ItemKey, LibKey, Store, Unplaced, item_at, placed, tc};
 
 /// A fn's written ABI as the build reads it: blaze-build's calling convention ([`Abi`]) AND
 /// the ABI's unwind category, which blaze-build's one [`Abi::C`] does not carry (it stands for
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn c_and_c_unwind_differ_for_a_definition_and_a_declaration() {
         let r = Range::new(0, 0);
-        let defined = |written: &str| of_head(fn_ptr_abi(written, r).ok().expect("an ABI the head accepts"));
+        let defined = |written: &str| of_head(crate::must_ok(fn_ptr_abi(written, r), "an ABI the head accepts"));
         // A definition: `extern "C" fn f() {}` aborts at its edge; `extern "C-unwind"` unwinds.
         assert_eq!(defined("\"C\""), Some(BuildAbi { abi: Abi::C, nounwind: true }));
         assert_eq!(defined("\"C-unwind\""), Some(BuildAbi { abi: Abi::C, nounwind: false }));

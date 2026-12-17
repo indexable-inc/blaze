@@ -53,9 +53,11 @@ pub(crate) fn lines(
     each: &mut dyn FnMut(&str) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let erased = blaze_own::Erased::new(frame);
-    let groups = by_cause(failures, erased.handle()).map_err(|_| CliError::Text {
+    let alloc = erased.handle();
+    let groups = by_cause(failures, alloc).map_err(|_| CliError::Text {
         what: "the failed tasks wait on each other in a ring: no cause can be named (blaze-drive not_run.rs, rule 3)",
     })?;
+    let groups = blaze_own::LinearGuard::new(groups, move |groups| groups.drop_with_alloc_elems(alloc));
     for group in groups.iter() {
         let mut words = bstd::mem::String::new_in(frame);
         let write = |words: &mut bstd::mem::String<_>, args: core::fmt::Arguments<'_>| {
@@ -71,12 +73,13 @@ pub(crate) fn lines(
         }
         // The crates: each waited `CrateScope` the names step knows, by name and side, sorted
         // and without repeats; every other waited task counted.
-        let mut crates: blaze_own::Vec<(&str, bool), _> = blaze_own::Vec::with_capacity_in(group.waited.len(), erased.handle());
+        let mut crates = with alloc = alloc { crate::guarded::Scratch::with_capacity(group.waited.len()) };
         let mut others = 0usize;
         for &task in group.waited.iter() {
-            match (task.kind, names.and_then(|names| names.crate_at(task.subject).map(|at| names.crate_label(at)))) {
-                (Kind::CrateScope, Some(label)) => crates.push(label),
-                _ => others += 1,
+            if let (Kind::CrateScope, Some(label)) = (task.kind, names.and_then(|names| names.crate_at(task.subject).map(|at| names.crate_label(at)))) {
+                with alloc = alloc { crates.push(label); }
+            } else {
+                others += 1;
             }
         }
         crates.sort_unstable();
@@ -114,9 +117,7 @@ fn cause_words(words: &mut bstd::mem::String<impl core::alloc::Allocator>, cause
             }
         }
         (Kind::Script, Some(names)) => {
-            if let Some(at) = names.script_readers(cause).next()
-                && let Some(file) = names.script_root(at)
-            {
+            if let Some((at, file)) = names.script_readers(cause).next().and_then(|at| names.script_root(at).map(|file| (at, file))) {
                 let (name, macro_side) = names.crate_label(at);
                 let side = if macro_side { " (macro side)" } else { "" };
                 return core::fmt::write(words, format_args!("the build script `{file}` of crate `{name}`{side}")).map_err(text);
@@ -124,15 +125,16 @@ fn cause_words(words: &mut bstd::mem::String<impl core::alloc::Allocator>, cause
         }
         // A build script's module lookup (script_modules.rs): named by the script it is for.
         (Kind::MacroModule, Some(names)) => {
-            if let Some(module) = names.script_module(cause.subject)
-                && let Some(file) = names.script_root(module.crate_at)
-            {
+            if let Some((module, file)) = names.script_module(cause.subject).and_then(|module| names.script_root(module.crate_at).map(|file| (module, file))) {
                 let (name, macro_side) = names.crate_label(module.crate_at);
                 let side = if macro_side { " (macro side)" } else { "" };
                 return core::fmt::write(words, format_args!("the module of the build script `{file}` of crate `{name}`{side}")).map_err(text);
             }
         }
-        _ => {}
+        (_, None) | (Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope
+            | Kind::Group | Kind::Expansion | Kind::Signature | Kind::ImplBucket | Kind::BodyCheck
+            | Kind::Code | Kind::Test | Kind::Surface | Kind::Owners | Kind::Links | Kind::Native
+            | Kind::Given | Kind::Lint, Some(_)) => {}
     }
     match failed.iter().find(|entry| entry.failure.name == cause).and_then(|entry| entry.path) {
         Some(path) => core::fmt::write(words, format_args!("{} of `{path}`", cause.kind.name())).map_err(text),

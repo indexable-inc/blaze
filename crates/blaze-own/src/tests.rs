@@ -71,16 +71,17 @@ use crate::{
 mod handle;
 // The fast paths of `spec` against the generic ones.
 mod spec;
-// Lists, Texts and `get_or_insert_with` against their std forms.
+// B-tree insertion and concurrent SharedSegs readers.
 mod shapes;
 // `Heap4` against a sorted vector, and its plant's typed control.
 mod heap4;
-// Arena placement, branded growth and drop accounting against std models.
+// Arena placement, newest-block extension and capability strings against std.
 mod arena;
-// Zero-stored-allocator data-oriented primitives (`cap::Soa`, `FrameSoa`, `UnmanagedLists`,
-// `UnmanagedBuckets`, `FrameBuckets`, `UnmanagedBitCol`, `UnmanagedSmallTagCol`, branded indexing,
+// Zero-stored-allocator data-oriented primitives (`cap::Soa`, `cap::Buckets`,
+// `cap::BitCol`, `cap::SmallTagCol`, branded indexing,
 // and ergonomics helpers) with zero-leak `Counting::assert_empty()` and `blaze-sim` property tests.
 mod unmanaged_dod;
+mod cap_soundness;
 
 // ---------------------------------------------------------------------------------------------
 // The counting allocator.
@@ -172,14 +173,16 @@ unsafe impl Allocator for Counting {
         let Some(block) = NonNull::new(raw) else { return Err(AllocError) };
         // SAFETY: the block has `layout.size()` bytes, just allocated and unused.
         unsafe { block.as_ptr().write_bytes(POISON, layout.size()) };
-        ledger.live.insert(block.addr().get(), layout);
+        ledger.live.insert(block.as_ptr() as usize, layout);
         ledger.allocs += 1;
         Ok(NonNull::slice_from_raw_parts(block, layout.size()))
     }
 
+    /// # Safety
+    /// Supply a live block from this allocator with its original layout and relinquish it once.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         let mut ledger = self.lock();
-        match ledger.live.remove(&ptr.addr().get()) {
+        match ledger.live.remove(&(ptr.as_ptr() as usize)) {
             None => ledger.wrong.push(format!("a free of {ptr:?}, not live: freed twice, or never ours")),
             Some(made) => {
                 if made != layout {
@@ -348,6 +351,8 @@ const MIRI_TALL: u64 = 200;
 /// (`miri_static_root`): one block, named by the test that leaks it.
 #[cfg(miri)]
 fn miri_leaks_on_purpose(block: *const u8) {
+    // SAFETY: Miri provides this exact Rust ABI hook. The leak control passes
+    // the start of its live System allocation before forgetting its owner.
     unsafe extern "Rust" {
         safe fn miri_static_root(ptr: *const u8);
     }
@@ -429,7 +434,7 @@ fn vec_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke> 
                 }
                 7 => {
                     let k = tape.index(5, "k");
-                    let new: StdVec<Token> = (0..k).map(|i| Token::new(v + i as u64)).collect();
+                    let new: StdVec<Token> = (0..k).map(|i| Token::new(v + u64::try_from(i).unwrap())).collect();
                     ours.extend_from_slice(&new);
                     model.extend(new.iter().map(|t| t.value));
                 }
@@ -483,8 +488,8 @@ fn vec_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke> 
                 }
                 _ => {
                     let k = tape.index(6, "k");
-                    ours.extend((0..k).map(|i| Token::new(v * i as u64)));
-                    model.extend((0..k).map(|i| v * i as u64));
+                    ours.extend((0..k).map(|i| Token::new(v * u64::try_from(i).unwrap())));
+                    model.extend((0..k).map(|i| v * u64::try_from(i).unwrap()));
                 }
             }
             same("the vector", ours.iter().map(|t| t.value), model.iter().copied())?;
@@ -689,7 +694,7 @@ fn over_aligned_values_are_aligned() -> Result<(), Broke> {
         let mut v: Vec<Wide, &Counting> = Vec::new_in(&alloc);
         for i in 0..100 {
             v.push(Wide(i));
-            if v.as_ptr().addr() % 64 != 0 {
+            if v.as_ptr() as usize % 64 != 0 {
                 return Err(Broke::Oracle(String::from("a vector of `Wide` misaligned")));
             }
         }
@@ -699,10 +704,10 @@ fn over_aligned_values_are_aligned() -> Result<(), Broke> {
         let mut ring: VecDeque<Wide, &Counting> = VecDeque::new_in(&alloc);
         ring.push_front(Wide(4));
         let addrs = [
-            Box::as_ptr(&b).addr(),
-            Arc::as_ptr(&a).addr(),
-            Rc::as_ptr(&r).addr(),
-            core::ptr::from_ref(&ring[0]).addr(),
+            Box::as_ptr(&b) as usize,
+            Arc::as_ptr(&a) as usize,
+            Rc::as_ptr(&r) as usize,
+            &ring[0] as *const Wide as usize,
         ];
         if addrs.iter().any(|addr| addr % 64 != 0) {
             return Err(Broke::Oracle(format!("misaligned `Wide`s at {addrs:x?}")));
@@ -779,8 +784,14 @@ fn pinned_box_unsizes_and_drops_its_future_once() -> Result<(), Broke> {
     use core::{
         future::Future,
         pin::Pin,
-        task::{Context, Poll, Waker},
+        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     };
+    unsafe fn noop_clone(data: *const ()) -> RawWaker {
+        RawWaker::new(data, &NOOP_VTABLE)
+    }
+    unsafe fn noop(_data: *const ()) {}
+    static NOOP_VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
+
     tokens::fresh();
     let alloc = Counting::new();
     {
@@ -796,7 +807,9 @@ fn pinned_box_unsizes_and_drops_its_future_once() -> Result<(), Broke> {
         tokens::check(1)?;
         drop(unstarted);
         tokens::check(0)?;
-        let mut cx = Context::from_waker(Waker::noop());
+        // SAFETY: the callbacks never dereference the data or own any state, even across clones.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &NOOP_VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
         if ready.as_mut().poll(&mut cx) != Poll::Ready(7) {
             return Err(Broke::Oracle(String::from("a pinned boxed future did not finish with its value")));
         }
@@ -1025,7 +1038,7 @@ fn new_cyclic_refers_to_itself_and_frees() -> Result<(), Broke> {
         let rc = Rc::new_cyclic_in(|me| RcNode { me: me.clone(), token: Token::new(2) }, &alloc);
         match rc.me.upgrade() {
             Some(itself) if Rc::ptr_eq(&itself, &rc) && itself.token.value == 2 => {}
-            _ => return Err(Broke::Oracle(String::from("the cyclic rc::Weak points elsewhere"))),
+            Some(_) | None => return Err(Broke::Oracle(String::from("the cyclic rc::Weak points elsewhere"))),
         }
         drop(rc);
         tokens::check(0)?;
@@ -1044,7 +1057,7 @@ fn raw_pointers_round_trip() -> Result<(), Broke> {
     {
         // Over-aligned (the value sits 64 bytes in), byte-aligned, and unsized values.
         let (wide, a) = Arc::into_raw_with_allocator(Arc::new_in(Wide(5), &alloc));
-        if wide.addr() % 64 != 0 {
+        if wide as usize % 64 != 0 {
             return Err(Broke::Oracle(String::from("the raw pointer is misaligned")));
         }
         // SAFETY: from `into_raw_with_allocator` of this type and allocator, taken back once.
@@ -1352,13 +1365,14 @@ fn deque_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke
                     let mut other: VecDeque<Token, A> = VecDeque::new_in(alloc);
                     let mut model_other = std::collections::VecDeque::new();
                     for i in 0..tape.index(6, "appended") {
+                        let value = v + u64::try_from(i).unwrap();
                         // Wrapped sometimes, so the copy crosses the other ring's end.
                         if i % 2 == 0 {
-                            other.push_back(Token::new(v + i as u64));
-                            model_other.push_back(v + i as u64);
+                            other.push_back(Token::new(value));
+                            model_other.push_back(value);
                         } else {
-                            other.push_front(Token::new(v + i as u64));
-                            model_other.push_front(v + i as u64);
+                            other.push_front(Token::new(value));
+                            model_other.push_front(value);
                         }
                     }
                     ours.append(&mut other);
@@ -1485,10 +1499,10 @@ fn deque_grows_from_every_wrap() -> Result<(), Broke> {
                     // `head` fillers go in first and out as the values come, so the head ends
                     // at slot `head` without the ring growing.
                     for i in 0..head {
-                        ours.push_back(Token::new(1000 + i as u64));
+                        ours.push_back(Token::new(1000 + u64::try_from(i).unwrap()));
                     }
                     let mut fillers = head;
-                    for i in 0..len as u64 {
+                    for i in 0..u64::try_from(len).unwrap() {
                         if ours.len() == cap {
                             drop(ours.pop_front());
                             fillers -= 1;
@@ -1507,7 +1521,7 @@ fn deque_grows_from_every_wrap() -> Result<(), Broke> {
                         return Err(Broke::Oracle(String::from("reserve left too little room")));
                     }
                     same("a ring just grown", ours.iter().map(|t| t.value), model.iter().copied())?;
-                    for i in 0..(cap + more) as u64 {
+                    for i in 0..u64::try_from(cap + more).unwrap() {
                         if i % 2 == 0 {
                             ours.push_back(Token::new(100 + i));
                             model.push_back(100 + i);
@@ -1663,11 +1677,11 @@ soa! {
 type Model = (u64, u64, u8, Wide);
 
 fn row(id: u64, tag: u8) -> Row {
-    Row { id, token: Token::new(id), tag, unit: (), wide: Wide(id as u32) }
+    Row { id, token: Token::new(id), tag, unit: (), wide: Wide(u32::try_from(id).unwrap()) }
 }
 
 fn model_row(id: u64, tag: u8) -> Model {
-    (id, id, tag, Wide(id as u32))
+    (id, id, tag, Wide(u32::try_from(id).unwrap()))
 }
 
 fn unrow(r: RowRef<'_>) -> Model {
@@ -1690,8 +1704,8 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
         let mut model: StdVec<Model> = StdVec::new();
         for step in 0..tape.index(64, "steps") {
             let len = model.len();
-            let id = 1000 + step as u64;
-            let tag = tape.below(5, "tag") as u8;
+            let id = 1000 + u64::try_from(step).unwrap();
+            let tag = u8::try_from(tape.below(5, "tag")).unwrap();
             let capacity = ours.capacity();
             let allocs = counted.allocs();
             match tape.below(12, "op") {
@@ -1706,7 +1720,7 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
                     same("remove", [(r.id, r.token.value, r.tag, r.wide)].into_iter(), [model.remove(at)].into_iter())?;
                 }
                 10 => {
-                    let tag = tape.below(5, "kept tag") as u8;
+                    let tag = u8::try_from(tape.below(5, "kept tag")).unwrap();
                     ours.retain(|r| *r.tag != tag);
                     model.retain(|m| m.2 != tag);
                 }
@@ -1749,7 +1763,7 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
             if ours.units().len() != model.len() || ours.tokens().len() != model.len() {
                 return Err(Broke::Oracle(String::from("a column's length is off")));
             }
-            if ours.wides().as_ptr().addr() % 64 != 0 {
+            if ours.wides().as_ptr() as usize % 64 != 0 {
                 return Err(Broke::Oracle(String::from("the over-aligned column is misaligned")));
             }
             if counted.live() > 1 {
@@ -1789,10 +1803,10 @@ fn soa_grow_case(tape: &Tape) -> Result<(), Broke> {
         let mut ours = Pairs::new_in(&alloc);
         let n = tape.int_in(1..=100u64, "rows");
         for i in 0..n {
-            ours.push(Pair { big: i, small: i as u32 * 3 });
+            ours.push(Pair { big: i, small: u32::try_from(i).unwrap() * 3 });
         }
         same("the bigs", ours.bigs().iter().copied(), 0..n)?;
-        same("the smalls", ours.smalls().iter().copied(), (0..n).map(|i| i as u32 * 3))?;
+        same("the smalls", ours.smalls().iter().copied(), (0..n).map(|i| u32::try_from(i).unwrap() * 3))?;
     }
     alloc.check()
 }
@@ -1874,7 +1888,7 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
     {
         let mut rows = Mixeds::new_in(&alloc);
         for i in 0..9u16 {
-            rows.push(Mixed { byte: i as u8, word: u64::from(i) << 40, half: i * 3, wide: Wide(u32::from(i)), unit: () });
+            rows.push(Mixed { byte: u8::try_from(i).unwrap(), word: u64::from(i) << 40, half: i * 3, wide: Wide(u32::from(i)), unit: () });
             let cap = rows.capacity();
             let blocks = alloc.live_layouts();
             let [(base, layout)] = blocks.as_slice() else {
@@ -1885,10 +1899,10 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
                 return Err(Broke::Oracle(format!("the block is {layout:?}, not {want:?}, at capacity {cap}")));
             }
             let places = [
-                ("wide", rows.wides().as_ptr().addr(), 0),
-                ("word", rows.words().as_ptr().addr(), 64 * cap),
-                ("half", rows.halves().as_ptr().addr(), 72 * cap),
-                ("byte", rows.bytes().as_ptr().addr(), 74 * cap),
+                ("wide", rows.wides().as_ptr() as usize, 0),
+                ("word", rows.words().as_ptr() as usize, 64 * cap),
+                ("half", rows.halves().as_ptr() as usize, 72 * cap),
+                ("byte", rows.bytes().as_ptr() as usize, 74 * cap),
             ];
             for (name, at, offset) in places {
                 if at != base + offset {
@@ -1902,7 +1916,7 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
     }
     {
         let mut rows = Nothings::new_in(&alloc);
-        if rows.bs().as_ptr().addr() % 8 != 0 || rows.as_().as_ptr().addr() % 8 != 0 {
+        if rows.bs().as_ptr() as usize % 8 != 0 || rows.as_().as_ptr() as usize % 8 != 0 {
             return Err(Broke::Oracle(String::from("the rows sized 0 start misaligned")));
         }
         for _ in 0..5 {
@@ -1914,7 +1928,7 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
         rows.retain(|_| true);
         let _ = rows.pop();
         let copy = rows.clone();
-        if rows.len() != 3 || copy.len() != 3 || rows.iter().count() != 3 || rows.bs().as_ptr().addr() % 8 != 0 {
+        if rows.len() != 3 || copy.len() != 3 || rows.iter().count() != 3 || rows.bs().as_ptr() as usize % 8 != 0 {
             return Err(Broke::Oracle(String::from("rows sized 0 lost count or alignment")));
         }
     }
@@ -2452,7 +2466,7 @@ impl Pack for Op {
 fn op(tape: &Tape) -> Op {
     match tape.below(3, "variant") {
         0 => Op::Nop,
-        1 => Op::Push(tape.below(1 << 16, "push") as u16),
+        1 => Op::Push(u16::try_from(tape.below(1 << 16, "push")).unwrap()),
         _ => Op::Jump(tape.next_u64("jump")),
     }
 }

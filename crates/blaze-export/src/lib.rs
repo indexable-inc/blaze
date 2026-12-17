@@ -6,6 +6,7 @@
 //! | module | what |
 //! |---|---|
 //! | [`input`] | what an export is given: functions (symbol, record, tier), statics and vtables, the entry's form, the panic strategy, the profile earlier runs left |
+//! | [`exttsp`] | deterministic function ordering from code sizes and weighted calls, shared by native exports and boot images |
 //! | [`layout`] | the whole program laid out: equal records folded, ordered by profile then call graph, every call in reach a direct `bl`, C names through one GOT, relro parts and data in their regions, every word the loader fixes |
 //! | [`start`] | the start records the loader enters (dyld's `LC_MAIN` wrapper; Linux's `_start` into glibc's `__libc_start_main`) |
 //! | [`macho`] | the Mach-O writer: `__PAGEZERO`, `__TEXT`, `__DATA_CONST`, `__DATA`, `__LINKEDIT`, chained fixups, `LC_MAIN`, libSystem, `LC_UUID` of the content |
@@ -22,32 +23,42 @@
 //! Sans-IO: records in, bytes out into a vector the caller passes; the command writes the file
 //! and marks it executable.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-#![deny(unsafe_code)]
+#![deny(blaze::std_use)]
+#![forbid(unsafe_code)]
 
 mod bytes;
 pub mod bundle;
 pub mod check;
 mod commands;
+use blaze_dwarf as dwarf_core;
+#[path = "dwarf_adapter.rs"]
 pub mod dwarf;
 pub mod eh_out;
 pub mod elf;
 pub mod error;
 pub mod export;
+/// Function ordering and locality scoring shared by native exports and boot images.
+pub mod exttsp {
+    pub use blaze_exttsp::{
+        CallEdge, MAX_CHAIN_BYTES, exttsp_edge_score, exttsp_score, order_functions,
+    };
+    pub(crate) use blaze_exttsp::{MAX_CHAIN_LEN, order_functions_with_cap};
+}
 /// Headerless flat position-independent image exporter with caller-supplied function layout order.
 pub mod flat_pic;
+use blaze_icf as icf_core;
+#[path = "icf_adapter.rs"]
 pub mod icf;
 pub mod input;
 pub mod layout;
 pub mod linker_diff;
 pub mod macho;
 mod macho_format;
-#[cfg(not(feature = "native"))]
-mod unwind_info;
 mod synthetic;
 #[cfg(feature = "native")]
 pub mod native_dylib;
@@ -60,6 +71,8 @@ pub mod par;
 mod inplace_patch;
 pub mod pe;
 mod plant;
+use blaze_codesign as sign_core;
+#[path = "sign_adapter.rs"]
 pub mod sign;
 pub mod start;
 
@@ -69,7 +82,7 @@ pub use blaze_tier::record::{
     RelocKind as TierRelocKind, declare as declare_record, encoded as encode_record,
     read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
 };
-pub use error::ExportError;
+pub use error::{ExportError, RunnerError, RunnerErrorKind};
 pub use flat_pic::{ENTRY_STUB_LEN, FLAT_PIC_PAGE, FlatPicArch, FlatPicError, FlatPicExported, export_flat_pic};
 pub use dwarf::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow};
 pub use export::{
@@ -116,6 +129,8 @@ pub use input::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod dwarf_export_tests;
 #[cfg(test)]
 mod inplace_patch_tests;
 #[cfg(test)]

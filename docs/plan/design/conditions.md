@@ -125,8 +125,8 @@ section. What changes, exactly:
 3. **The ask.** `--features` and the defaults stay constants in a single-configuration request.
    An all-configurations request leaves each root's features free (their variables are the
    request's choices) and conjoins the clauses into the request's `valid` (above).
-4. **`Unit::features`** becomes `AVec<(Text, Cond)>`: every feature the package defines, with
-   the condition it is on under. A unit whose features are all `Cond(0)`/`Cond(1)` is today's
+4. **`Unit::features`** becomes `cap::Vec<(Text, Cond)>`. Each pair names a package feature
+   and the condition that enables it. A unit whose features are all `Cond(0)`/`Cond(1)` is today's
    unit. **`Unit::cfg`** stays the platform's atoms and flags only; `feature = "f"` atoms are
    not listed, since the variable is the atom.
 5. **Edges.** An optional dependency's edge (`UnitDep`) gains the `Cond` of `x_on`; a

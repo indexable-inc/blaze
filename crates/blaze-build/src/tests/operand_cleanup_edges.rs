@@ -93,15 +93,18 @@ fn build_main_in(w: &TestWorld, b: &BodyBuf, root: ExprId, ground: &mut Portable
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.sig(MAIN).expect("a signature");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
     crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global)
 }
 
 /// The argument list of `drop_in_place::<t>` in `ground`.
 fn glue_args(ground: &mut PortableTys<'static>, t: PNode) -> List {
-    let ty = ground.intern(t).expect("a type interns");
-    ground.intern_list(&[ty]).expect("a list interns")
+    let Ok(ty) = ground.intern(t) else { panic!("a type interns") };
+    match ground.intern_list(&[ty]) {
+        Ok(args) => args,
+        Err(err) => panic!("a list interns: {err:?}"),
+    }
 }
 
 /// [`build_main`], which must build and verify.
@@ -115,7 +118,7 @@ fn built(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Built<Global> {
 fn instance(built: &Built<Global>, view: &View<'_>, r: RefId, text: &str) -> Instance {
     let rec = view.reference(r);
     assert!(matches!(RefKind::from_word(rec.kind), Some(RefKind::Func)), "{r} is not a function reference:\n{text}");
-    *built.refs.get(rec.place as usize).unwrap_or_else(|| panic!("{r} names place {} past `Built::refs`:\n{text}", rec.place))
+    *built.refs.get(crate::u32_to_usize(rec.place)).unwrap_or_else(|| panic!("{r} names place {} past `Built::refs`:\n{text}", rec.place))
 }
 
 /// The item a function reference `r` names, through `Built::refs`.
@@ -165,43 +168,42 @@ fn edges(built: &Built<Global>) -> Edges {
     let mut normal_drops: Vec<u32, Global> = Vec::new_in(Global);
     let mut callees: Vec<ItemKey, Global> = Vec::new_in(Global);
     for n in 0..view.blocks() {
-        let block = Block(n as u32);
+        let Ok(index) = u32::try_from(n) else { panic!("fixture index") };
+        let block = Block(index);
         let kind = view.block_kind(block);
         for at in view.block(block) {
-            match view.op(at) {
-                Op::Invoke => {
-                    assert!(!kind.is_landing(), "an invoke in landing block {block} (a drop there is a plain call: walk/unwind.rs):\n{text}");
-                    let mut o = view.operands(at);
-                    let item = callee(built, &view, o.reference(), &text);
-                    let _sig = o.sig();
-                    let _normal = o.block();
-                    let pad = o.block();
-                    if item == DROP_IN_PLACE {
-                        let p = o.values().get(0);
-                        normal_drops.push(slot_of(&view, p, &text));
-                    } else {
-                        callees.push(item);
-                    }
-                    landings.push(Landing { callee: item, pad, drops: Vec::new_in(Global), parts: Vec::new_in(Global) });
+            let op = view.op(at);
+            if op == Op::Invoke {
+                assert!(!kind.is_landing(), "an invoke in landing block {block} (a drop there is a plain call: walk/unwind.rs):\n{text}");
+                let mut o = view.operands(at);
+                let item = callee(built, &view, o.reference(), &text);
+                let _sig = o.sig();
+                let _normal = o.block();
+                let pad = o.block();
+                if item == DROP_IN_PLACE {
+                    let p = o.values().get(0);
+                    normal_drops.push(slot_of(&view, p, &text));
+                } else {
+                    callees.push(item);
                 }
-                Op::Call => {
-                    let mut o = view.operands(at);
-                    let item = callee(built, &view, o.reference(), &text);
-                    let _sig = o.sig();
-                    if item == DROP_IN_PLACE {
-                        let p = o.values().get(0);
-                        let slot = slot_of(&view, p, &text);
-                        // A landing block's (or shared cold suffix pad's) drops are read below, from its invoke.
-                        if !kind.is_landing() && kind != BlockKind::Cold {
-                            normal_drops.push(slot);
-                        }
-                    } else {
-                        assert!(!kind.is_landing() && kind != BlockKind::Cold, "landing/cold block {block} calls {item:?}, not drop glue:\n{text}");
-                        callees.push(item);
+                landings.push(Landing { callee: item, pad, drops: Vec::new_in(Global), parts: Vec::new_in(Global) });
+            } else if op == Op::Call {
+                let mut o = view.operands(at);
+                let item = callee(built, &view, o.reference(), &text);
+                let _sig = o.sig();
+                if item == DROP_IN_PLACE {
+                    let p = o.values().get(0);
+                    let slot = slot_of(&view, p, &text);
+                    // A landing block's (or shared cold suffix pad's) drops are read below, from its invoke.
+                    if !kind.is_landing() && kind != BlockKind::Cold {
+                        normal_drops.push(slot);
                     }
+                } else {
+                    assert!(!kind.is_landing() && kind != BlockKind::Cold, "landing/cold block {block} calls {item:?}, not drop glue:\n{text}");
+                    callees.push(item);
                 }
-                Op::CallIndirect | Op::InvokeIndirect => panic!("these bodies make no call through a pointer, yet v{at} is one:\n{text}"),
-                _ => {}
+            } else if matches!(op, Op::CallIndirect | Op::InvokeIndirect) {
+                panic!("these bodies make no call through a pointer, yet v{at} is one:\n{text}");
             }
         }
     }
@@ -226,27 +228,26 @@ fn edges(built: &Built<Global>) -> Edges {
                     l.parts.push(PartDrop { slot, off, ty: args });
                 }
             }
-            match view.op(range.end - 1) {
-                Op::Resume => break,
-                Op::Jump => {
-                    let next = view.operands(range.end - 1).target().block;
-                    assert_eq!(
-                        view.block_kind(next),
-                        BlockKind::Cold,
-                        "cleanup {cur} (from {}) jumps to {next}, which is not a shared `cold` suffix pad:\n{text}",
-                        l.pad
-                    );
-                    cur = next;
-                }
-                _ => panic!(
-                    "cleanup {cur} (from {}) does not end in `resume` or unconditional `jump` to shared `cold` pad:\n{text}",
-                    l.pad
-                ),
+            let term = view.op(range.end - 1);
+            if term == Op::Resume {
+                break;
             }
+            if term != Op::Jump {
+                panic!("cleanup {cur} (from {}) does not end in `resume` or unconditional `jump` to shared `cold` pad:\n{text}", l.pad);
+            }
+            let next = view.operands(range.end - 1).target().block;
+            assert_eq!(
+                view.block_kind(next),
+                BlockKind::Cold,
+                "cleanup {cur} (from {}) jumps to {next}, which is not a shared `cold` suffix pad:\n{text}",
+                l.pad
+            );
+            cur = next;
         }
     }
     for n in 0..view.blocks() {
-        let block = Block(n as u32);
+        let Ok(index) = u32::try_from(n) else { panic!("fixture index") };
+        let block = Block(index);
         if view.block_kind(block) == BlockKind::Cleanup {
             let from = landings.iter().filter(|l| l.pad == block).count();
             assert_eq!(from, 1, "cleanup {block} is the landing block of {from} invokes, not one:\n{text}");
@@ -259,7 +260,10 @@ fn edges(built: &Built<Global>) -> Edges {
 fn lands(built: &Built<Global>) -> bool {
     let view = built.func.view();
     let invokes = (0..view.len()).any(|at| matches!(view.op(at), Op::Invoke | Op::InvokeIndirect));
-    let pads = (0..view.blocks()).any(|n| view.block_kind(Block(n as u32)).is_landing());
+    let pads = (0..view.blocks()).any(|n| {
+        let Ok(index) = u32::try_from(n) else { panic!("fixture index") };
+        view.block_kind(Block(index)).is_landing()
+    });
     invokes || pads
 }
 
@@ -439,7 +443,7 @@ fn k_lit(b: &mut BodyBuf, v: u128) -> ExprId {
 /// `name { fields.. }`, with `..base` when given.
 fn struct_lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)], base: Option<ExprId>) -> ExprId {
     let path = b.path(name);
-    let start = b.field_inits.0.len() as u32;
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
     for &(n, expr) in fields {
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of(n), expr });
@@ -449,7 +453,8 @@ fn struct_lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)], base: Opti
         Some(x) => blaze_typeck::StructBase::Expr(x),
         None => blaze_typeck::StructBase::None,
     };
-    b.e(Expr::Struct { path, fields: List { start, len: fields.len() as u32 }, base })
+    let Ok(len) = u32::try_from(fields.len()) else { panic!("fixture index") };
+    b.e(Expr::Struct { path, fields: List { start, len }, base })
 }
 
 /// `main` from `root` in `w`, built and verified, with the ground table it built over.

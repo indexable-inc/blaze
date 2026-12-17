@@ -18,10 +18,13 @@ use core::fmt;
 
 use blaze_own::Alloc;
 
-use crate::guarded::GuardedVec;
+use blaze_own::cap::Vec;
+use crate::guarded::guard;
 
-use crate::ids::{ArgKind, Region, Ty};
-use crate::tys::{PredKind, TyKind, Tys};
+use crate::ids::{Node, Region, Ty, ix};
+use crate::kind::Role;
+use crate::memo::Memo;
+use crate::tys::Tys;
 
 /// Maximum transitive nesting depth walked during type escape analysis (Rule 18).
 pub const MAX_WALK_DEPTH: usize = 32;
@@ -268,19 +271,30 @@ pub enum RegionUseSite {
 /// proving whether values parameterized by a [`LexicalRegionId`] stay strictly within their
 /// lexical scope using an iterative work stack bounded by [`MAX_WALK_DEPTH`] and [`MAX_WALK_STEPS`].
 pub struct RegionAnalysis<'a> {
-    scopes: GuardedVec<'a, RegionScope>,
-    nodes: GuardedVec<'a, RegionTyKind>,
-    pool: GuardedVec<'a, RegionTyId>,
+    scope_rows: Memo<'a>,
+    scopes: Vec<RegionScope>,
+    nodes: Vec<RegionTyKind>,
+    pool: Vec<RegionTyId>,
     alloc: Alloc<'a>,
+}
+
+impl Drop for RegionAnalysis<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        let _pool = crate::GuardedVec::take_from(&mut self.pool, alloc);
+        let _nodes = crate::GuardedVec::take_from(&mut self.nodes, alloc);
+        let _scopes = crate::GuardedVec::take_from(&mut self.scopes, alloc);
+    }
 }
 
 impl<'a> RegionAnalysis<'a> {
     /// Creates an empty [`RegionAnalysis`] backed by `alloc`.
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
-            scopes: GuardedVec::new_in(alloc),
-            nodes: GuardedVec::new_in(alloc),
-            pool: GuardedVec::new_in(alloc),
+            scope_rows: Memo::new_in(alloc),
+            scopes: Vec::new(),
+            nodes: Vec::new(),
+            pool: Vec::new(),
             alloc,
         }
     }
@@ -298,7 +312,9 @@ impl<'a> RegionAnalysis<'a> {
                 return Err(RegionAnalysisError::UnknownRegion(parent));
             }
         }
-        self.scopes.push(scope);
+        let Ok(row) = u32::try_from(self.scopes.len()) else { panic!("region scope table exhausted") };
+        with alloc = self.alloc { self.scopes.push(scope); }
+        self.scope_rows.insert(u64::from(scope.id.0), row);
         Ok(())
     }
 
@@ -309,19 +325,16 @@ impl<'a> RegionAnalysis<'a> {
         max_static_bytes: Option<u32>,
         no_alias: bool,
     ) -> Result<(), RegionAnalysisError> {
-        for scope in self.scopes.as_mut_slice() {
-            if scope.id == id {
-                scope.max_static_bytes = max_static_bytes;
-                scope.no_alias = no_alias;
-                return Ok(());
-            }
-        }
-        Err(RegionAnalysisError::UnknownRegion(id))
+        let row = self.scope_rows.get(u64::from(id.0)).ok_or(RegionAnalysisError::UnknownRegion(id))?;
+        let scope = &mut self.scopes[ix(row)];
+        scope.max_static_bytes = max_static_bytes;
+        scope.no_alias = no_alias;
+        Ok(())
     }
 
     /// Looks up a registered [`RegionScope`] by id.
     pub fn scope(&self, id: LexicalRegionId) -> Option<RegionScope> {
-        self.scopes.iter().copied().find(|s| s.id == id)
+        self.scope_rows.get(u64::from(id.0)).map(|row| self.scopes[ix(row)])
     }
 
     /// Returns `Ok(true)` iff `longer` outlives `shorter` (`longer == shorter` or `longer` is an
@@ -347,7 +360,10 @@ impl<'a> RegionAnalysis<'a> {
             };
             cursor = scope.parent;
         }
-        Err(RegionAnalysisError::ScopeCycle { region: shorter })
+        match cursor {
+            None => Ok(false),
+            Some(_) => Err(RegionAnalysisError::ScopeCycle { region: shorter }),
+        }
     }
 
     /// Interns a region-free scalar type node.
@@ -404,8 +420,8 @@ impl<'a> RegionAnalysis<'a> {
         self.push_node(RegionTyKind::Closure { captures_start, captures_len })
     }
 
-    /// Checks whether `root` directly or transitively mentions any lexical region that ends at or
-    /// inside `boundary` (i.e., `boundary` outlives `r`, so `r` cannot leave `boundary`).
+    /// Checks whether `root` directly or transitively mentions a lexical region other than
+    /// a strict ancestor of `boundary`. A sibling cannot supply a live borrow either.
     ///
     /// Regions strictly enclosing `boundary` (outer regions) return `Ok(false)` because they
     /// outlive `boundary` and may safely cross its exit.
@@ -417,7 +433,9 @@ impl<'a> RegionAnalysis<'a> {
         if self.scope(boundary).is_none() {
             return Err(RegionAnalysisError::UnknownRegion(boundary));
         }
-        self.walk_type_for_region(root, |found| self.outlives(boundary, found))
+        self.walk_type_for_region(root, |found| {
+            Ok(found == boundary || !self.outlives(found, boundary)?)
+        })
     }
 
     /// Checks whether storing or capturing a value of type `root` from `source_region` into
@@ -437,7 +455,10 @@ impl<'a> RegionAnalysis<'a> {
             return Err(RegionAnalysisError::UnknownRegion(source_region));
         }
         match target_scope {
-            None => self.walk_type_for_region(root, |found| self.outlives(source_region, found)),
+            None => self.walk_type_for_region(root, |found| {
+                self.scope(found).ok_or(RegionAnalysisError::UnknownRegion(found))?;
+                Ok(true)
+            }),
             Some(dst) => {
                 if self.scope(dst).is_none() {
                     return Err(RegionAnalysisError::UnknownRegion(dst));
@@ -489,7 +510,7 @@ impl<'a> RegionAnalysis<'a> {
                     }
                 }
                 RegionUseSite::ThreadSend { ty } => {
-                    if self.escapes_scope(ty, region_id)? {
+                    if self.escapes_to_target(ty, region_id, None)? {
                         return Ok(EscapeVerdict::Escapes {
                             reason: EscapeReason::SentAcrossThread,
                         });
@@ -510,8 +531,9 @@ impl<'a> RegionAnalysis<'a> {
         root: RegionTyId,
         mut check_region: impl FnMut(LexicalRegionId) -> Result<bool, RegionAnalysisError>,
     ) -> Result<bool, RegionAnalysisError> {
-        let mut stack: GuardedVec<'a, (RegionTyId, usize)> = GuardedVec::with_capacity_in(16, self.alloc);
-        stack.push((root, 0));
+        let mut owner = guard(with alloc = self.alloc { Vec::with_capacity(16) }, self.alloc);
+        let stack = &mut owner.0;
+        with alloc = self.alloc { stack.push((root, 0usize)); }
         let mut steps: usize = 0;
 
         while let Some((ty_id, depth)) = stack.pop() {
@@ -530,7 +552,7 @@ impl<'a> RegionAnalysis<'a> {
                     if check_region(region)? {
                         return Ok(true);
                     }
-                    stack.push((inner, next_depth));
+                    with alloc = self.alloc { stack.push((inner, next_depth)); }
                 }
                 RegionTyKind::Slice { region, elem, .. } => {
                     if let Some(r) = region {
@@ -538,14 +560,14 @@ impl<'a> RegionAnalysis<'a> {
                             return Ok(true);
                         }
                     }
-                    stack.push((elem, next_depth));
+                    with alloc = self.alloc { stack.push((elem, next_depth)); }
                 }
                 RegionTyKind::Array { elem, .. } => {
-                    stack.push((elem, next_depth));
+                    with alloc = self.alloc { stack.push((elem, next_depth)); }
                 }
                 RegionTyKind::Tuple { start, len }
                 | RegionTyKind::Closure { captures_start: start, captures_len: len } => {
-                    self.push_children(&mut stack, start, len, next_depth)?;
+                    self.push_children(stack, start, len, next_depth)?;
                 }
                 RegionTyKind::Struct { region, start, len }
                 | RegionTyKind::Enum { region, start, len } => {
@@ -554,7 +576,7 @@ impl<'a> RegionAnalysis<'a> {
                             return Ok(true);
                         }
                     }
-                    self.push_children(&mut stack, start, len, next_depth)?;
+                    self.push_children(stack, start, len, next_depth)?;
                 }
             }
         }
@@ -563,40 +585,43 @@ impl<'a> RegionAnalysis<'a> {
 
     fn push_children(
         &self,
-        stack: &mut GuardedVec<'a, (RegionTyId, usize)>,
+        stack: &mut Vec<(RegionTyId, usize)>,
         start: u32,
         len: u32,
         next_depth: usize,
     ) -> Result<(), RegionAnalysisError> {
-        let s = usize::try_from(start).unwrap_or(usize::MAX);
-        let l = usize::try_from(len).unwrap_or(usize::MAX);
+        let s = ix(start);
+        let l = ix(len);
         let Some(end) = s.checked_add(l) else {
             return Err(RegionAnalysisError::InvalidType(RegionTyId(start)));
         };
         let Some(slice) = self.pool.get(s..end) else {
             return Err(RegionAnalysisError::InvalidType(RegionTyId(start)));
         };
+        if slice.len() > MAX_WALK_STEPS - stack.len() {
+            return Err(StepLimitExceeded { max_steps: MAX_WALK_STEPS }.into());
+        }
         for &child in slice.iter().rev() {
-            stack.push((child, next_depth));
+            with alloc = self.alloc { stack.push((child, next_depth)); }
         }
         Ok(())
     }
 
     fn node(&self, id: RegionTyId) -> Result<RegionTyKind, RegionAnalysisError> {
-        let idx = usize::try_from(id.0).unwrap_or(usize::MAX);
+        let idx = ix(id.0);
         self.nodes.get(idx).copied().ok_or(RegionAnalysisError::InvalidType(id))
     }
 
     fn push_node(&mut self, kind: RegionTyKind) -> RegionTyId {
-        let idx = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
-        self.nodes.push(kind);
+        let Ok(idx) = u32::try_from(self.nodes.len()) else { panic!("region type table exhausted") };
+        with alloc = self.alloc { self.nodes.push(kind); }
         RegionTyId(idx)
     }
 
     fn push_pool(&mut self, items: &[RegionTyId]) -> (u32, u32) {
-        let start = u32::try_from(self.pool.len()).unwrap_or(u32::MAX);
-        self.pool.extend_from_slice(items);
-        let len = u32::try_from(items.len()).unwrap_or(u32::MAX);
+        let Ok(start) = u32::try_from(self.pool.len()) else { panic!("region pool exhausted") };
+        let Ok(len) = u32::try_from(items.len()) else { panic!("region field count overflow") };
+        with alloc = self.alloc { self.pool.extend_from_slice(items); }
         (start, len)
     }
 }
@@ -611,114 +636,56 @@ pub fn mentions_region_in_tys(
     target: Region,
     alloc: Alloc<'_>,
 ) -> Result<bool, RegionAnalysisError> {
-    let mut stack: GuardedVec<'_, (Ty, usize)> = GuardedVec::with_capacity_in(16, alloc);
-    stack.push((root, 0));
-    let mut steps: usize = 0;
+    walk_regions(tys, root, alloc, |region| region == target).map_err(|error| match error {
+        WalkLimit::Depth => RegionAnalysisError::DepthLimit(DepthLimitExceeded { max_depth: MAX_WALK_DEPTH }),
+        WalkLimit::Steps => RegionAnalysisError::StepLimit(StepLimitExceeded { max_steps: MAX_WALK_STEPS }),
+    })
+}
 
-    while let Some((ty, depth)) = stack.pop() {
+pub(super) enum WalkLimit {
+    Depth,
+    Steps,
+}
+
+// Follow the arena's authoritative child descriptors, including const types,
+// unevaluated const arguments, pattern bounds and existential predicates.
+pub(super) fn walk_regions(
+    tys: &Tys<'_>,
+    root: Ty,
+    alloc: Alloc<'_>,
+    mut visit: impl FnMut(Region) -> bool,
+) -> Result<bool, WalkLimit> {
+    let mut owner = guard(with alloc = alloc { Vec::with_capacity(16) }, alloc);
+    let stack = &mut owner.0;
+    with alloc = alloc { stack.push((root.node(), 0usize)); }
+    let mut remaining = MAX_WALK_STEPS;
+    while let Some((node, depth)) = stack.pop() {
         if depth > MAX_WALK_DEPTH {
-            return Err(DepthLimitExceeded { max_depth: MAX_WALK_DEPTH }.into());
+            return Err(WalkLimit::Depth);
         }
-        steps += 1;
-        if steps > MAX_WALK_STEPS {
-            return Err(StepLimitExceeded { max_steps: MAX_WALK_STEPS }.into());
-        }
-        let next = depth + 1;
-        match tys.ty_kind(ty) {
-            TyKind::Bool
-            | TyKind::Char
-            | TyKind::Int(_)
-            | TyKind::Uint(_)
-            | TyKind::Float(_)
-            | TyKind::SubByteInt(_)
-            | TyKind::SmallFloat(_)
-            | TyKind::Str
-            | TyKind::Never
-            | TyKind::Foreign(_)
-            | TyKind::Param(_)
-            | TyKind::Bound(_, _)
-            | TyKind::Canonical(_)
-            | TyKind::Placeholder(_, _)
-            | TyKind::TyVar(_)
-            | TyKind::IntVar(_)
-            | TyKind::FloatVar(_)
-            | TyKind::Error
-            | TyKind::NotAType => {}
-            TyKind::Ref(region, inner, _) | TyKind::OutRef(region, inner) => {
-                if region == target {
-                    return Ok(true);
-                }
-                stack.push((inner, next));
+        remaining -= 1;
+        let available = remaining - stack.len();
+        if let Some(region) = node.as_region() {
+            if visit(region) {
+                return Ok(true);
             }
-            TyKind::Dynamic(preds, region) => {
-                if region == target {
-                    return Ok(true);
-                }
-                for &pred_arg in tys.list(preds).iter().rev() {
-                    if let Some(pred) = pred_arg.ty().and_then(|pred_ty| tys.as_pred(pred_ty)) {
-                        match tys.pred_kind(pred) {
-                            PredKind::ExTrait(_, args) | PredKind::ExProjection(_, args) => {
-                                for &arg in tys.list(args).iter().rev() {
-                                    match arg.kind() {
-                                        ArgKind::Region(r) => {
-                                            if r == target {
-                                                return Ok(true);
-                                            }
-                                        }
-                                        ArgKind::Ty(child) => stack.push((child, next)),
-                                        ArgKind::Const(_) => {}
-                                    }
-                                }
-                            }
-                            PredKind::Trait(_, _)
-                            | PredKind::NotTrait(_, _)
-                            | PredKind::Projection(_, _)
-                            | PredKind::RegionOutlives(_, _)
-                            | PredKind::TypeOutlives(_, _)
-                            | PredKind::WellFormed(_)
-                            | PredKind::ConstHasType(_, _)
-                            | PredKind::ConstEvaluatable(_)
-                            | PredKind::Subtype(_, _)
-                            | PredKind::Coerce(_, _)
-                            | PredKind::AliasEq(_, _)
-                            | PredKind::AliasSub(_, _)
-                            | PredKind::DynCompatible(_)
-                            | PredKind::NormalizesTo(_, _)
-                            | PredKind::ConstEquate(_, _)
-                            | PredKind::Ambiguous
-                            | PredKind::ExAuto(_)
-                            | PredKind::NotAPred => {}
-                        }
+        } else if let Some(list) = node.as_list() {
+            let args = tys.list(list);
+            if args.len() > available {
+                return Err(WalkLimit::Steps);
+            }
+            for arg in args.iter().rev() {
+                with alloc = alloc { stack.push((arg.node(), depth)); }
+            }
+        } else {
+            let desc = tys.desc(node);
+            let (_, a, b) = tys.raw(node);
+            for (role, bits) in [(desc.b, b), (desc.a, a)] {
+                if role == Role::Child {
+                    if stack.len() == remaining {
+                        return Err(WalkLimit::Steps);
                     }
-                }
-            }
-            TyKind::Array(inner, _)
-            | TyKind::Slice(inner)
-            | TyKind::Pat(inner, _)
-            | TyKind::RawPtr(inner, _) => {
-                stack.push((inner, next));
-            }
-            TyKind::Adt(_, args)
-            | TyKind::FnDef(_, args)
-            | TyKind::FnPtr(args, _)
-            | TyKind::Closure(_, args)
-            | TyKind::CoroutineClosure(_, args)
-            | TyKind::Coroutine(_, args)
-            | TyKind::CoroutineWitness(_, args)
-            | TyKind::Tuple(args)
-            | TyKind::Record(_, args)
-            | TyKind::Union(args)
-            | TyKind::Alias { args, .. } => {
-                for &arg in tys.list(args).iter().rev() {
-                    match arg.kind() {
-                        ArgKind::Region(r) => {
-                            if r == target {
-                                return Ok(true);
-                            }
-                        }
-                        ArgKind::Ty(child) => stack.push((child, next)),
-                        ArgKind::Const(_) => {}
-                    }
+                    with alloc = alloc { stack.push((Node(bits), depth + 1)); }
                 }
             }
         }
@@ -737,6 +704,60 @@ mod tests {
     };
     use crate::cx::TyCx;
     use crate::ids::{Mutability, Ty, UintTy};
+
+    #[test]
+    fn only_strict_ancestors_can_cross_a_block_and_none_can_leave_all_scopes() {
+        let h = heap();
+        let mut a = RegionAnalysis::new_in(h.alloc());
+        let outer = LexicalRegionId(1);
+        let inner = LexicalRegionId(2);
+        let sibling = LexicalRegionId(3);
+        for (id, parent) in [(outer, None), (inner, Some(outer)), (sibling, Some(outer))] {
+            assert_eq!(a.push_scope(RegionScope::new(id, parent, None)), Ok(()));
+        }
+        let scalar = a.scalar(1);
+        let other = a.region_ref(sibling, scalar, None);
+        let borrowed = a.region_ref(outer, scalar, None);
+        assert_eq!(a.escapes_scope(other, inner), Ok(true));
+        assert_eq!(a.escapes_scope(borrowed, inner), Ok(false));
+        assert_eq!(a.escapes_to_target(borrowed, inner, None), Ok(true));
+        assert_eq!(
+            a.analyze_region(inner, &[RegionUseSite::ThreadSend { ty: borrowed }]),
+            Ok(EscapeVerdict::Escapes { reason: EscapeReason::SentAcrossThread })
+        );
+    }
+
+    #[test]
+    fn exact_chain_budget_and_wide_aggregate() {
+        let h = heap();
+        let mut a = RegionAnalysis::new_in(h.alloc());
+        let sibling = LexicalRegionId(0);
+        assert_eq!(a.push_scope(RegionScope::new(sibling, None, None)), Ok(()));
+        let mut parent = None;
+        for i in 1..=super::MAX_SCOPE_CHAIN {
+            let Ok(index) = u32::try_from(i) else { panic!("scope index overflow") };
+            let id = LexicalRegionId(index);
+            assert_eq!(a.push_scope(RegionScope::new(id, parent, None)), Ok(()));
+            parent = Some(id);
+        }
+        let Some(last) = parent else { panic!("empty scope chain") };
+        assert_eq!(a.outlives(sibling, last), Ok(false));
+        let leaf = a.scalar(1);
+        let wide = a.tuple(&[leaf; super::MAX_WALK_STEPS + 1]);
+        assert!(matches!(a.escapes_scope(wide, sibling), Err(RegionAnalysisError::StepLimit(_))));
+    }
+
+    #[test]
+    fn region_inside_an_unevaluated_length_is_visible() {
+        let h = heap();
+        let mut cx = TyCx::new_in(h.alloc());
+        let r = cx.tys.re_early_param(0);
+        let args = cx.tys.mk_list(&[r.arg()]);
+        let def = cx.tys.def(blaze_id::ItemKey(blaze_id::ContentId([1; 32])));
+        let len = cx.tys.const_unevaluated(def, args);
+        let array = cx.tys.array(Ty::BOOL, len);
+        assert_eq!(mentions_region_in_tys(&cx.tys, array, r, h.alloc()), Ok(true));
+    }
 
     #[test]
     fn non_escaping_small_region_promotes_to_stack() {

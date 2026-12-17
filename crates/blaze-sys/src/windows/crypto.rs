@@ -4,10 +4,11 @@
 //! zero allocation, and zero panics (Rule 87, Rule 99).
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{
     Bool, WinError,
-    foundation::{ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, set_last_error},
+    foundation::{ERROR_INVALID_DATA, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, set_last_error},
     fs::WideCStr,
     u32_to_usize,
 };
@@ -18,7 +19,7 @@ pub type HCERTSTORE = *mut c_void;
 pub type HCRYPTPROV_LEGACY = usize;
 
 /// `CERT_STORE_PROV_SYSTEM_W` (`(LPCSTR)10`, wincrypt.h): open a system certificate store by UTF-16 name.
-pub const CERT_STORE_PROV_SYSTEM_W: *const c_void = core::ptr::without_provenance(10);
+pub const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
 
 /// `X509_ASN_ENCODING` (`0x00000001`, wincrypt.h): X.509 ASN.1 DER certificate encoding.
 pub const X509_ASN_ENCODING: u32 = 0x0000_0001;
@@ -55,15 +56,16 @@ pub struct CERT_CONTEXT {
 // wincrypt.h, x86-64 and arm64 Windows (LLP64, 8-byte pointers).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<CERT_CONTEXT>() == 40 && align_of::<CERT_CONTEXT>() == 8);
-    assert!(offset_of!(CERT_CONTEXT, dwCertEncodingType) == 0);
-    assert!(offset_of!(CERT_CONTEXT, pbCertEncoded) == 8);
-    assert!(offset_of!(CERT_CONTEXT, cbCertEncoded) == 16);
-    assert!(offset_of!(CERT_CONTEXT, pCertInfo) == 24);
-    assert!(offset_of!(CERT_CONTEXT, hCertStore) == 32);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, dwCertEncodingType) == 0);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, pbCertEncoded) == 8);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, cbCertEncoded) == 16);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, pCertInfo) == 24);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, hCertStore) == 32);
 };
 
+// SAFETY: wincrypt.h uses WINAPI, pointer-sized store/provider handles, DWORD
+// flags, 32-bit BOOL/LONG results and pointers to the C layouts above.
 #[link(name = "crypt32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `CertOpenStore` (wincrypt.h): opens a certificate store; returns null on failure.
@@ -121,8 +123,8 @@ impl StoreLocation {
 #[repr(transparent)]
 pub struct CertStore(HCERTSTORE);
 
-// SAFETY: an `HCERTSTORE` opened read-only is safe to move across threads (CryptoAPI serializes
-// store access internally and no unsynchronized interior mutation is exposed).
+// SAFETY: the read-only system store has no thread affinity. Moving the sole
+// owner excludes live cursor borrows and transfers the single close obligation.
 unsafe impl Send for CertStore {}
 
 impl CertStore {
@@ -166,8 +168,8 @@ impl CertStore {
 impl Drop for CertStore {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `CertStore` uniquely owns `self.0`, and every `CertCursor<'_>` borrows
-            // `self` so all enumerated contexts are freed before `self` drops.
+            // SAFETY: this owner closes once. Flags zero preserve any outstanding
+            // context references, including those leaked by a forgotten cursor.
             unsafe { CertCloseStore(self.0, 0) };
         }
     }
@@ -207,9 +209,16 @@ impl<'store> CertCursor<'store> {
                 _ => Err(err),
             };
         }
-        // SAFETY: `next` is a non-null `CERT_CONTEXT` owned by `self` until the next `next_cert`
-        // call or `Drop`, and the returned `CertRef<'_>` borrows `&mut self`.
-        Ok(Some(CertRef { ctx: unsafe { &*next } }))
+        // SAFETY: CryptoAPI returned an aligned, initialized, read-only context.
+        // The cursor owns it and cannot advance or drop during this borrow.
+        let ctx = unsafe { &*next };
+        let len = u32_to_usize(ctx.cbCertEncoded);
+        if len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) || (len != 0 && ctx.pbCertEncoded.is_null()) {
+            self.done = true;
+            // Keep current for Drop, just as for early termination.
+            return Err(WinError(ERROR_INVALID_DATA));
+        }
+        Ok(Some(CertRef { ctx }))
     }
 }
 
@@ -249,11 +258,11 @@ impl<'a> CertRef<'a> {
     #[blaze::nopanic]
     pub fn der(&self) -> &'a [u8] {
         let len = u32_to_usize(self.ctx.cbCertEncoded);
-        if self.ctx.pbCertEncoded.is_null() || len == 0 {
+        if len == 0 {
             return &[];
         }
-        // SAFETY: `CERT_CONTEXT::pbCertEncoded` points to `cbCertEncoded` readable bytes valid for
-        // the lifetime `'a` of this `CERT_CONTEXT`.
+        // SAFETY: next_cert checked non-null and the isize bound. The context
+        // owns one initialized, immutable DER buffer for the cursor borrow 'a.
         unsafe { core::slice::from_raw_parts(self.ctx.pbCertEncoded, len) }
     }
 
@@ -273,14 +282,15 @@ impl<'a> CertRef<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::CertStore;
+    use crate::test_support::ok;
 
     #[test]
     fn windows_root_store_enumerates_valid_x509_certificates() {
-        let store = CertStore::open_system_root_readonly().expect("open Windows ROOT store");
+        let store = ok(CertStore::open_system_root_readonly());
         let mut cursor = store.cursor();
         let mut valid_count = 0usize;
-        while let Some(cert) = cursor.next_cert().expect("enumerate ROOT store") {
+        while let Some(cert) = ok(cursor.next_cert()) {
             if cert.is_x509_asn() && cert.is_time_valid_now() && !cert.der().is_empty() {
                 assert_eq!(cert.der().first(), Some(&0x30), "X.509 DER must begin with ASN.1 SEQUENCE");
                 valid_count += 1;

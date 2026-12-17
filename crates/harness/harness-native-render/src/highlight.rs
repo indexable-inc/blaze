@@ -19,9 +19,9 @@ fn language(file: &str) -> Option<(&'static str, tree_sitter::Language, &'static
             Some(("rust", tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY))
         }
         "ts" | "typescript" | "mts" | "cts" => {
-            Some(("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), TS_QUERY.as_str()))
+            Some(("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query()))
         }
-        "tsx" => Some(("tsx", tree_sitter_typescript::LANGUAGE_TSX.into(), TS_QUERY.as_str())),
+        "tsx" => Some(("tsx", tree_sitter_typescript::LANGUAGE_TSX.into(), ts_query())),
         "js" | "javascript" | "mjs" | "cjs" | "jsx" => Some((
             "javascript",
             tree_sitter_javascript::LANGUAGE.into(),
@@ -38,9 +38,12 @@ fn language(file: &str) -> Option<(&'static str, tree_sitter::Language, &'static
 }
 
 /// TypeScript's highlight query extends JavaScript's: both, JavaScript's first.
-static TS_QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY)
-});
+fn ts_query() -> &'static str {
+    static TS_QUERY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TS_QUERY.get_or_init(|| {
+        format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY)
+    })
+}
 
 /// Whether blaze has a grammar for `file`'s kind (a code card colours only those).
 #[must_use]
@@ -95,7 +98,7 @@ impl Highlighter {
             }
         };
         // UTF-16 index of each byte offset, for the layout's glyph indices.
-        let mut u16_at = Vec::with_capacity(text.len() + 1);
+        let mut u16_at = Vec::with_capacity(text.len().min(64 * 1024) + 1);
         let mut u = 0usize;
         for ch in text.chars() {
             for _ in 0..ch.len_utf8() {
@@ -117,7 +120,10 @@ impl Highlighter {
                 }
                 HighlightEvent::Source { start, end } => {
                     if let Some(&name) = stack.last() {
-                        out.push(Span { start: u16_at[start], end: u16_at[end], name });
+                        let (Some(&start), Some(&end)) = (u16_at.get(start), u16_at.get(end)) else {
+                            return Err(format!("Highlight {file:?}: source span {start}..{end} outside text"));
+                        };
+                        out.push(Span { start, end, name });
                     }
                 }
             }
@@ -138,13 +144,14 @@ mod tests {
     /// A chat's ```rust block (its file `code.rust`) colours its keyword, function name and string by the names asked about;
     /// asked about none, nothing is coloured (a scene with no `code_ink` draws code in one ink).
     #[test]
-    fn a_fenced_rust_block_gets_its_captures() {
+    fn a_fenced_rust_block_gets_its_captures() -> Result<(), String> {
         let mut h = Highlighter::default();
         let names: Vec<String> = ["function", "keyword", "string"].map(str::to_owned).to_vec();
         let text = "fn reverse(s: &str) -> String { \"x\".into() }";
-        let spans = h.spans("code.rust", text, &names).unwrap();
+        let spans = h.spans("code.rust", text, &names)?;
         let named = |n: usize| spans.iter().filter(|s| s.name == n).count();
         assert!(named(0) >= 1 && named(1) >= 1 && named(2) >= 1, "{spans:?}");
-        assert!(h.spans("code.rust", text, &[]).unwrap().is_empty());
+        assert!(h.spans("code.rust", text, &[])?.is_empty());
+        Ok(())
     }
 }

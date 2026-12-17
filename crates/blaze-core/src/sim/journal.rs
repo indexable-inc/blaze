@@ -97,7 +97,7 @@ impl Tree<'_> {
 }
 
 fn parent(name: &FileName) -> Option<FileName> {
-    name.as_str().rfind('/').and_then(|at| FileName::new(&name.as_str()[..at]))
+    name.as_str().rsplit_once('/').and_then(|(parent, _)| FileName::new(parent))
 }
 
 impl Disk {
@@ -111,7 +111,7 @@ impl Disk {
     /// nanosecond apart: change times never repeat here, so the racy rule is exercised by
     /// looks inside the window, not by a second write under an equal stamp.
     fn tick(&mut self) -> u64 {
-        self.clock = self.wall_ns.max(self.clock + 1);
+        self.clock = self.wall_ns.max(self.clock.saturating_add(1));
         self.clock
     }
 
@@ -121,9 +121,18 @@ impl Disk {
         Inode { ino: self.next_ino, mtime: now, ctime: now }
     }
 
+    fn inode_for(&mut self, name: &FileName) -> Inode {
+        if let Some(inode) = self.inodes.get(name) {
+            return *inode;
+        }
+        let inode = self.new_inode();
+        self.inodes.insert(name.share(), inode);
+        inode
+    }
+
     /// The sequence number the next entry gets.
     fn end(&self) -> u64 {
-        self.first + self.log.len() as u64
+        self.first + crate::wide_len(self.log.len())
     }
 
     fn cursor(&self) -> Cursor {
@@ -234,8 +243,10 @@ impl Disk {
     /// of the pair removed leaves the other its inode.
     pub(super) fn linked(&mut self, from: &FileName, to: &FileName, tree: Tree<'_>) {
         // The source's inode, made if it was never looked at.
-        self.stamp(from, tree);
-        let mut inode = self.inodes[from];
+        if self.stamp(from, tree) == Stamp::GONE {
+            return;
+        }
+        let mut inode = self.inode_for(from);
         inode.ctime = self.tick();
         // clone: the simulated disk's second name of the file.
         self.inodes.insert(to.share(), inode);
@@ -275,7 +286,7 @@ impl Disk {
             return false;
         }
         let now = self.tick();
-        let inode = self.inodes.get_mut(name).expect("stamped, so it has an inode");
+        let Some(inode) = self.inodes.get_mut(name) else { return false };
         (inode.mtime, inode.ctime) = (modified_ns, now);
         self.share(name);
         // clone: the simulated journal's entry.
@@ -287,12 +298,7 @@ impl Disk {
     /// if `dir`: its inode (one is given to a name first seen) and both times, which every
     /// change moves, on the one simulated device, [`SIM_DEV`].
     pub(super) fn meta(&mut self, name: &FileName, len: u64, dir: bool) -> crate::Meta {
-        if !self.inodes.contains_key(name) {
-            let inode = self.new_inode();
-            // clone: the simulated disk's name of a file or directory first seen.
-            self.inodes.insert(name.share(), inode);
-        }
-        let inode = self.inodes[name];
+        let inode = self.inode_for(name);
         crate::Meta {
             len,
             dir,
@@ -306,12 +312,7 @@ impl Disk {
     /// What `name` is now.
     pub(super) fn stamp(&mut self, name: &FileName, tree: Tree<'_>) -> Stamp {
         if let Some(file) = tree.files.get(name) {
-            if !self.inodes.contains_key(name) {
-                let inode = self.new_inode();
-                // clone: the simulated disk's name of a file first stamped.
-                self.inodes.insert(name.share(), inode);
-            }
-            let inode = self.inodes[name];
+            let inode = self.inode_for(name);
             return Stamp {
                 ino: inode.ino,
                 size: file.len(),
@@ -322,12 +323,7 @@ impl Disk {
             };
         }
         if tree.is_dir(name) {
-            if !self.inodes.contains_key(name) {
-                let inode = self.new_inode();
-                // clone: the simulated disk's name of a directory first stamped.
-                self.inodes.insert(name.share(), inode);
-            }
-            let inode = self.inodes[name];
+            let inode = self.inode_for(name);
             return Stamp {
                 ino: inode.ino,
                 size: 0,
@@ -340,30 +336,30 @@ impl Disk {
         Stamp::GONE
     }
 
-    /// What is directly in `dir`, sorted; `None` when it is no directory.
-    pub(super) fn entries(&mut self, dir: &crate::DirName, tree: Tree<'_>) -> Option<crate::Listing> {
+    /// What is directly in `dir`, sorted, or the directory or listing error.
+    pub(super) fn entries(&mut self, dir: &crate::DirName, tree: Tree<'_>) -> Result<crate::Listing, crate::IoError> {
         // The root is always there; any other is a directory made and not removed.
         if dir.name().is_some_and(|name| !tree.is_dir(name)) {
-            return None;
+            return Err(crate::IoError(format!("{dir}: no such directory")));
         }
         // Each entry directly in `dir`, once: a file's or a directory's own name, or the first
         // part of a deeper one (a directory).
         let mut firsts: Vec<&str, Global> = Vec::new_in(Global);
         let under = tree.files.keys().chain(tree.dirs.iter());
-        firsts.extend(under.filter(|it| Some(*it) != dir.name() && dir.holds(it)).map(|it| {
-            let rest = &it.as_str()[dir.start()..];
-            rest.split('/').next().expect("a part")
-        }));
+        for it in under.filter(|it| Some(*it) != dir.name() && dir.holds(it)) {
+            let rest = it.as_str().get(dir.start()..).ok_or_else(|| crate::IoError(format!("{dir}: invalid path {it}")))?;
+            firsts.push(rest.split_once('/').map_or(rest, |(part, _)| part));
+        }
         firsts.sort_unstable();
         firsts.dedup();
         // clone: the listing's directory, a refcount.
         let mut listing = crate::ListingBuilder::new(dir.share());
         for first in firsts {
-            let name = dir.child(first).expect("a directory's name and one part are a name");
+            let name = dir.child(first).ok_or_else(|| crate::IoError(format!("{dir}: invalid child {first:?}")))?;
             let stamp = self.stamp(&name, tree);
-            listing.push(first.as_bytes(), stamp).expect("the simulation's names are names, under the caps");
+            listing.push(first.as_bytes(), stamp).map_err(|error| crate::IoError(format!("{dir}: {error}")))?;
         }
-        Some(listing.finish().expect("the simulation's names, sorted, each once"))
+        listing.finish().map_err(|error| crate::IoError(format!("{dir}: {error}")))
     }
 
     /// The batches an [`crate::Effect::Journal`] of `dir` from `since` is told first: the
@@ -388,27 +384,30 @@ impl Disk {
             Cursor::None => return vec![whole(None)],
             Cursor::Sim { journal, next } if journal == self.id && next <= self.end() => next,
             // alloc: the batches' payload.
-            Cursor::Sim { journal, .. } if journal == self.id => {
+            Cursor::Sim { .. } | Cursor::FsEvents { .. } | Cursor::Usn { .. } => {
                 return vec![whole(Some(Lost::Reset))];
             }
-            // alloc: the batches' payload.
-            _ => return vec![whole(Some(Lost::Reset))],
         };
         if next < self.first {
             // alloc: the batches' payload.
             return vec![whole(Some(Lost::Truncated))];
         }
-        let entries = &self.log[(next - self.first) as usize..];
-        let parts = match self.kind {
-            Journal::FsEvents => parts.clamp(1, entries.len().max(1) as u64) as usize,
-            _ => 1,
+        let Ok(offset) = usize::try_from(next - self.first) else {
+            return vec![whole(Some(Lost::Reset))];
         };
-        let each = entries.len().div_ceil(parts).max(1);
+        let Some(entries) = self.log.get(offset..) else {
+            return vec![whole(Some(Lost::Reset))];
+        };
+        let parts = match self.kind {
+            Journal::FsEvents => usize::try_from(parts).unwrap_or(usize::MAX).clamp(1, entries.len().max(1)),
+            Journal::None | Journal::Usn => 1,
+        };
+        let each = crate::chunks_for(entries.len(), parts).max(1);
         // alloc: the batches' payload.
         let mut out = Vec::new();
         let mut at = next;
         for chunk in entries.chunks(each) {
-            at += chunk.len() as u64;
+            at += crate::wide_len(chunk.len());
             let mut batch = Journaled {
                 // alloc: the batch's payload.
                 files: Vec::new(),
@@ -509,14 +508,14 @@ impl Disk {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Cursor, DirName, FileName, Journal, Journaled, Lost, RootPlant, Stamp};
     use crate::{
         Completion, Done, Driver, Effect, Names, Tag,
         sim::{Faults, Sim},
     };
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).unwrap()
+        crate::some(FileName::new(it))
     }
 
     fn stamp(sim: &mut Sim, it: &str) -> Stamp {
@@ -600,9 +599,9 @@ mod tests {
         let src = stamp(&mut sim, "src");
         assert_eq!(done[0].done, Done::Stamped(vec![b, Stamp::GONE, src]));
         let mut listed = crate::ListingBuilder::new(name("src"));
-        listed.push(b"a", empty).unwrap();
-        listed.push(b"b.rs", b).unwrap();
-        assert_eq!(done[1].done, Done::Entries(Box::new(listed.finish().unwrap())));
+        crate::ok(listed.push(b"a", empty));
+        crate::ok(listed.push(b"b.rs", b));
+        assert_eq!(done[1].done, Done::Entries(Box::new(crate::ok(listed.finish()))));
     }
 
     #[test]
@@ -629,11 +628,11 @@ mod tests {
                 }
                 assert!(!files.iter().any(|it| it.starts_with("other")), "{files:?}");
                 assert!(told.iter().all(|it| it.lost.is_empty() && it.whole.is_none()));
-                let last = told.last().unwrap().cursor;
+                let last = crate::some(told.last()).cursor;
                 assert!(journal(&mut sim, last).iter().all(|it| it.files.is_empty()));
                 sim.lose_changes(&name("src/new"), Lost::Rescan);
                 let rescan = journal(&mut sim, last);
-                assert_eq!(rescan.last().unwrap().lost, [(name("src/new"), Lost::Rescan)]);
+                assert_eq!(crate::some(rescan.last()).lost, [(name("src/new"), Lost::Rescan)]);
                 sim.truncate_journal();
                 assert_eq!(journal(&mut sim, last)[0].whole, Some(Lost::Truncated));
                 sim.reset_journal();
@@ -681,10 +680,10 @@ mod tests {
                 model.insert(file, 0);
             }
         }
-        let place = journal_of(&mut sim, DirName::Root, Cursor::None).last().expect("a first batch").cursor;
+        let place = crate::some(journal_of(&mut sim, DirName::Root, Cursor::None).last()).cursor;
         let before = model.clone();
-        let pick = |why: &'static str| ROOT_FILES[tape.below(ROOT_FILES.len() as u64, why) as usize];
-        for step in 1..=tape.below(9, "the history's length") as u8 {
+        let pick = |why: &'static str| ROOT_FILES[tape.index(ROOT_FILES.len(), why)];
+        for step in 1..=tape.below(9, "the history's length").to_le_bytes()[0] {
             let file = pick("the file");
             match tape.below(3, "write, remove or rename") {
                 0 => {
@@ -697,13 +696,11 @@ mod tests {
                 }
                 _ => {
                     let to = pick("the rename's destination");
-                    if let Some(bytes) = model.get(file).copied()
-                        && to != file
-                        && !model.contains_key(to)
-                    {
-                        sim.rename(&name(file), &name(to));
-                        model.remove(file);
-                        model.insert(to, bytes);
+                    if to != file && !model.contains_key(to) {
+                        if let Some(bytes) = model.remove(file) {
+                            sim.rename(&name(file), &name(to));
+                            model.insert(to, bytes);
+                        }
                     }
                 }
             }

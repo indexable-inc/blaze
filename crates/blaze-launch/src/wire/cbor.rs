@@ -45,21 +45,21 @@ impl<'a, O: Bytes> Writer<'a, O> {
     }
 
     pub fn bytes(&mut self, bytes: &[u8]) {
-        self.head(BYTES, bytes.len() as u64);
+        self.head(BYTES, crate::wide(bytes.len()));
         self.out.extend_from_slice(bytes);
     }
 
     pub fn text(&mut self, text: &str) {
-        self.head(TEXT, text.len() as u64);
+        self.head(TEXT, crate::wide(text.len()));
         self.out.extend_from_slice(text.as_bytes());
     }
 
     pub fn array(&mut self, items: usize) {
-        self.head(ARRAY, items as u64);
+        self.head(ARRAY, crate::wide(items));
     }
 
     pub fn map(&mut self, entries: usize) {
-        self.head(MAP, entries as u64);
+        self.head(MAP, crate::wide(entries));
     }
 
     pub fn bool(&mut self, value: bool) {
@@ -75,13 +75,23 @@ impl<'a, O: Bytes> Writer<'a, O> {
 /// offset of the first offence.
 #[derive(Clone)]
 pub struct Reader<'a> {
-    bytes: &'a [u8],
+    bytes: Option<&'a [u8]>,
+    start: usize,
     at: usize,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { bytes, at: 0 }
+        Reader { bytes: Some(bytes), start: 0, at: 0 }
+    }
+
+    /// Direct decoders may receive an item without going through `split`.
+    pub(super) fn frame(item: &'a [u8]) -> Result<Reader<'a>, WireError> {
+        let len = crate::wide(item.len());
+        if len > u64::from(super::LONGEST_FRAME) {
+            return Err(WireError::Long { len });
+        }
+        Ok(Self::new(item))
     }
 
     /// Where the next item begins.
@@ -90,49 +100,54 @@ impl<'a> Reader<'a> {
     }
 
     /// A reader of `bytes[from..to]` whose offsets are those of `bytes`.
+    /// Invalid bounds leave the reader unable to consume anything or finish successfully.
     pub fn within(bytes: &'a [u8], from: usize, to: usize) -> Reader<'a> {
-        Reader { bytes: &bytes[..to], at: from }
+        Reader { bytes: bytes.get(..to).filter(|_| from <= to), start: from, at: from }
     }
 
-    /// The bytes from `from` (an earlier [`Reader::at`]) to here.
+    fn input(&self) -> Result<&'a [u8], WireError> {
+        self.bytes.ok_or(WireError::Range { at: self.at, what: "invalid reader range" })
+    }
+
+    /// `from` must be an earlier [`Reader::at`] of this reader. An invalid range
+    /// yields an empty slice. Decoders that need to distinguish it use `checked_since`.
     pub fn since(&self, from: usize) -> &'a [u8] {
-        &self.bytes[from..self.at]
+        self.checked_since(from).unwrap_or(&[])
+    }
+
+    pub(super) fn checked_since(&self, from: usize) -> Result<&'a [u8], WireError> {
+        self.input()?.get(from..self.at).filter(|_| from >= self.start).ok_or(WireError::Range {
+            at: from,
+            what: "invalid reader range",
+        })
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], WireError> {
-        let end = self.at.checked_add(len).filter(|end| *end <= self.bytes.len());
-        match end {
-            Some(end) => {
-                let taken = &self.bytes[self.at..end];
-                self.at = end;
-                Ok(taken)
-            }
-            None => Err(WireError::Short { at: self.bytes.len() }),
-        }
+        let bytes = self.input()?;
+        let short = WireError::Short { at: bytes.len() };
+        let end = self.at.checked_add(len).ok_or(short)?;
+        let taken = bytes.get(self.at..end).ok_or(short)?;
+        self.at = end;
+        Ok(taken)
+    }
+
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        let at = self.at;
+        let Ok(bytes) = self.take(N)?.try_into() else { return Err(WireError::Short { at }) };
+        Ok(bytes)
     }
 
     /// The next head: its major type and its value, which must be in its shortest form.
     fn head(&mut self) -> Result<(u8, u64), WireError> {
         let start = self.at;
-        let first = self.take(1)?[0];
+        let first = u8::from_be_bytes(self.take_array()?);
         let (major, info) = (first >> 5, first & 0x1f);
         let (value, least) = match info {
             0..=23 => (u64::from(info), 0),
-            24 => (u64::from(self.take(1)?[0]), 24),
-            25 => {
-                let it = self.take(2)?;
-                (u64::from(u16::from_be_bytes([it[0], it[1]])), 0x100)
-            }
-            26 => {
-                let it = self.take(4)?;
-                (u64::from(u32::from_be_bytes([it[0], it[1], it[2], it[3]])), 0x1_0000)
-            }
-            27 => {
-                let it = self.take(8)?;
-                let value =
-                    u64::from_be_bytes([it[0], it[1], it[2], it[3], it[4], it[5], it[6], it[7]]);
-                (value, 0x1_0000_0000)
-            }
+            24 => (u64::from(u8::from_be_bytes(self.take_array()?)), 24),
+            25 => (u64::from(u16::from_be_bytes(self.take_array()?)), 0x100),
+            26 => (u64::from(u32::from_be_bytes(self.take_array()?)), 0x1_0000),
+            27 => (u64::from_be_bytes(self.take_array()?), 0x1_0000_0000),
             _ => return Err(WireError::Type { at: start, want: "a definite length" }),
         };
         if value < least {
@@ -141,7 +156,7 @@ impl<'a> Reader<'a> {
         Ok((major, value))
     }
 
-    fn expect(&mut self, major: u8, want: &'static str) -> Result<u64, WireError> {
+    fn read_major(&mut self, major: u8, want: &'static str) -> Result<u64, WireError> {
         let start = self.at;
         match self.head()? {
             (found, value) if found == major => Ok(value),
@@ -150,45 +165,66 @@ impl<'a> Reader<'a> {
     }
 
     pub fn uint(&mut self) -> Result<u64, WireError> {
-        self.expect(UNSIGNED, "an unsigned integer")
+        self.read_major(UNSIGNED, "an unsigned integer")
     }
 
     /// An unsigned integer that fits a `u32`; `what` names the field for the refusal.
     pub fn uint32(&mut self, what: &'static str) -> Result<u32, WireError> {
         let start = self.at;
-        u32::try_from(self.uint()?).map_err(|_| WireError::Range { at: start, what })
+        let Ok(word) = u32::try_from(self.uint()?) else { return Err(WireError::Range { at: start, what }) };
+        Ok(word)
     }
 
     pub fn bytes(&mut self) -> Result<&'a [u8], WireError> {
         let start = self.at;
-        let len = self.expect(BYTES, "a byte string")?;
-        let len = usize::try_from(len).map_err(|_| WireError::Short { at: start })?;
+        let len = self.read_major(BYTES, "a byte string")?;
+        let Ok(len) = usize::try_from(len) else { return Err(WireError::Short { at: start }) };
         self.take(len)
     }
 
     pub fn text(&mut self) -> Result<&'a str, WireError> {
         let start = self.at;
-        let len = self.expect(TEXT, "text")?;
-        let len = usize::try_from(len).map_err(|_| WireError::Short { at: start })?;
-        core::str::from_utf8(self.take(len)?).map_err(|_| WireError::Utf8 { at: start })
+        let len = self.read_major(TEXT, "text")?;
+        let Ok(len) = usize::try_from(len) else { return Err(WireError::Short { at: start }) };
+        let Ok(text) = core::str::from_utf8(self.take(len)?) else {
+            return Err(WireError::Utf8 { at: start });
+        };
+        Ok(text)
     }
 
     /// An array's head: how many items follow. More items than bytes are left is refused
     /// here, so no count is believed past what the frame can hold.
     pub fn array(&mut self) -> Result<usize, WireError> {
         let start = self.at;
-        let items = self.expect(ARRAY, "an array")?;
-        match usize::try_from(items) {
-            Ok(items) if items <= self.bytes.len() - self.at => Ok(items),
-            _ => Err(WireError::Short { at: start }),
+        let items = self.read_major(ARRAY, "an array")?;
+        self.item_count(start, items)
+    }
+
+    fn item_count(&self, start: usize, items: u64) -> Result<usize, WireError> {
+        let Ok(count) = usize::try_from(items) else { return Err(WireError::Short { at: start }) };
+        if count > self.input()?.len() - self.at {
+            return Err(WireError::Short { at: start });
         }
+        Ok(count)
+    }
+
+    fn map_items(&self, start: usize, pairs: u64) -> Result<usize, WireError> {
+        let items = pairs.checked_mul(2).ok_or(WireError::Short { at: start })?;
+        self.item_count(start, items)
+    }
+
+    pub(super) fn map_len(&mut self, want: &'static str) -> Result<u64, WireError> {
+        let start = self.at;
+        let pairs = self.read_major(MAP, want)?;
+        self.map_items(start, pairs)?;
+        Ok(pairs)
     }
 
     /// A map's head, which must say `entries`.
     pub fn map(&mut self, entries: usize, want: &'static str) -> Result<(), WireError> {
         let start = self.at;
-        match self.expect(MAP, want)? {
-            said if said == entries as u64 => Ok(()),
+        match self.map_len(want)? {
+            said if said == crate::wide(entries) => Ok(()),
             _ => Err(WireError::Type { at: start, want }),
         }
     }
@@ -206,7 +242,7 @@ impl<'a> Reader<'a> {
 
     pub fn bool(&mut self) -> Result<bool, WireError> {
         let start = self.at;
-        match self.take(1)?[0] {
+        match u8::from_be_bytes(self.take_array()?) {
             TRUE => Ok(true),
             FALSE => Ok(false),
             _ => Err(WireError::Type { at: start, want: "true or false" }),
@@ -215,17 +251,18 @@ impl<'a> Reader<'a> {
 
     /// Takes a null when the next item is one.
     pub fn null(&mut self) -> bool {
-        let is = self.bytes.get(self.at) == Some(&NULL);
+        let is = self.bytes.and_then(|bytes| bytes.get(self.at)) == Some(&NULL);
         if is {
             self.at += 1;
         }
         is
     }
 
-    /// Passes over one item of any shape this encoding has, nested at most `depth` deep.
+    /// Passes over one item, limited by both the caller's depth and the wire schema.
     pub fn skip(&mut self, depth: u32) -> Result<(), WireError> {
+        let depth = depth.min(super::DEPTH);
         let start = self.at;
-        if self.bytes.get(start).is_some_and(|it| matches!(*it, FALSE | TRUE | NULL)) {
+        if self.input()?.get(start).is_some_and(|it| matches!(*it, FALSE | TRUE | NULL)) {
             self.at += 1;
             return Ok(());
         }
@@ -233,11 +270,11 @@ impl<'a> Reader<'a> {
         let items = match major {
             UNSIGNED => return Ok(()),
             BYTES | TEXT => {
-                let len = usize::try_from(value).map_err(|_| WireError::Short { at: start })?;
+                let Ok(len) = usize::try_from(value) else { return Err(WireError::Short { at: start }) };
                 return self.take(len).map(|_| ());
             }
-            ARRAY => value,
-            MAP => value.saturating_mul(2),
+            ARRAY => self.item_count(start, value)?,
+            MAP => self.map_items(start, value)?,
             _ => return Err(WireError::Type { at: start, want: "an item of the schema" }),
         };
         if depth == 0 {
@@ -251,7 +288,7 @@ impl<'a> Reader<'a> {
 
     /// Nothing may follow the item.
     pub fn end(&self) -> Result<(), WireError> {
-        match self.at == self.bytes.len() {
+        match self.at == self.input()?.len() {
             true => Ok(()),
             false => Err(WireError::Left { at: self.at }),
         }

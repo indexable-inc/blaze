@@ -23,16 +23,13 @@
 #![feature(allocator_api)]
 #![forbid(unsafe_code)]
 
-// Only `machine`'s record builder names it (blaze-build's data form holds alloc's `Vec`); that
-// compiler is on the switch ledger's old side (tools/switches.txt, row 15) and goes with it.
 extern crate alloc;
-#[cfg(test)]
-extern crate std;
 
 /// The integer and float rules for constant evaluation on bits.
 pub mod arith;
 pub mod code_id;
 pub mod comptime_types;
+pub mod const_requires;
 mod drop_ask;
 mod error;
 pub mod layout;
@@ -54,8 +51,11 @@ use blaze_typeck::{
     AdjustKind, BodyView, Checked, Def, ExprId, Fetch, ItemKey, List, PTy, PTys, PatId, PortableTys, Range, UnionPat,
 };
 
-pub use comptime_types::{
-    COMPTIME_TYPE_RECORD_DOMAIN, ComptimeTypeEvaluator, ConstTypeEvalResult,
+pub use crate::comptime_types::{
+    AirBodyProvider, CachedComptimeType, ConstEvalHost, ConstevalTypeHook, HostBodyAdapter,
+    COMPTIME_TYPE_RECORD_DOMAIN, ComptimeEnumBuilder, ComptimeStructBuilder, ComptimeTypeError,
+    ComptimeTypeEvaluator, ComptimeTypeExpr, ComptimeTypeLimits, ConstEnumEvalResult,
+    ConstTypeEvalResult, ConstVal, StructTransform,
     comptime_type_record_key,
 };
 pub use error::{At, ConstError, Op, PanicPart, Refusal};
@@ -63,6 +63,17 @@ pub use layout::{IntRepr, Layout, LayoutCx, LayoutFacts, Layouts, Missing, ReprA
 pub use lit::LitError;
 pub use machine::{Answer, Codes, Need, NeedKind, Outcome, Settle, eval_discriminant, eval_len, value_of};
 pub use record::{ConstFn, ConstRecord, ConstTypeId, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey, TypeIdTarget, frt_hash};
+
+pub(crate) fn call_kind(world: &impl ConstWorld, caller: ItemKey, item: ItemKey) -> FnKind {
+    let kind = world.fn_kind(item);
+    if matches!(kind, FnKind::Const | FnKind::NotConst) && world.const_purity_denied(caller, item) {
+        FnKind::NotConst
+    } else if kind == FnKind::NotConst && world.is_pure_consteval(caller, item) {
+        FnKind::Const
+    } else {
+        kind
+    }
+}
 
 /// The written text of every literal of a body, read where the literal was written: the item's
 /// own text or a macro expansion's (`ZirBodyView::text_at` of the literal's range). A
@@ -82,15 +93,15 @@ impl<'b> Lits<'b> {
     /// The written text of literal expression `e`.
     pub fn expr(&self, e: ExprId) -> Option<&'b str> {
         let i = self.exprs.0.binary_search(&e).ok()?;
-        let r = self.exprs.1[i];
-        self.text.get(r.start as usize..r.end as usize)
+        let r = self.exprs.1.get(i)?;
+        self.text.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
     }
 
     /// The written text of literal pattern `p`, a leading minus included.
     pub fn pat(&self, p: PatId) -> Option<&'b str> {
         let i = self.pats.0.binary_search(&p).ok()?;
-        let r = self.pats.1[i];
-        self.text.get(r.start as usize..r.end as usize)
+        let r = self.pats.1.get(i)?;
+        self.text.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
     }
 }
 
@@ -128,6 +139,8 @@ pub struct Typed<'b> {
     /// list of `types`; blaze-typeck `Checked::const_args`): `[Self, trait args..]` for
     /// `Self::NAME`, `T::NAME` or `<T as Tr>::NAME`, the impl's for an inherent impl's.
     pub const_args: (&'b [ExprId], &'b [List]),
+    /// Constant pattern arguments in `types`, sorted by pattern, including range bounds.
+    pub pat_const_args: (&'b [PatId], &'b [List]),
     /// Each field a base-less struct expression `S { a: 1, .. }` takes from its default
     /// (RFC 3681; blaze-typeck `Checked::default_fields`), sorted by expression then field:
     /// the expression, the field's index in its variant, the default's key (a constant over
@@ -163,11 +176,26 @@ impl<'b> Typed<'b> {
             expr_defs: (checked.expr_defs.column::<0>(), checked.expr_defs.column::<1>()),
             pat_defs: (checked.pat_defs.column::<0>(), checked.pat_defs.column::<1>()),
             const_args: (checked.const_args.column::<0>(), checked.const_args.column::<1>()),
+            pat_const_args: (checked.pat_const_args.column::<0>(), checked.pat_const_args.column::<1>()),
             default_fields: (checked.default_fields.column::<0>(), checked.default_fields.column::<1>(), checked.default_fields.column::<2>()),
             fru_fields: (checked.fru_fields.column::<0>(), checked.fru_fields.column::<1>(), checked.fru_fields.column::<2>()),
             union_pats: (checked.union_pats.column::<0>(), checked.union_pats.column::<1>()),
             skip_adjusts: None,
         }
+    }
+
+    /// A row found by key must exist in every parallel payload column.
+    fn columns_valid(&self) -> bool {
+        self.adjusts.0.len() == self.adjusts.1.len() && self.adjusts.0.len() == self.adjusts.2.len()
+            && self.callees.0.len() == self.callees.1.len() && self.callees.0.len() == self.callees.2.len()
+            && self.fields.0.len() == self.fields.1.len() && self.fields.0.len() == self.fields.2.len()
+            && self.expr_defs.0.len() == self.expr_defs.1.len()
+            && self.pat_defs.0.len() == self.pat_defs.1.len()
+            && self.const_args.0.len() == self.const_args.1.len()
+            && self.pat_const_args.0.len() == self.pat_const_args.1.len()
+            && self.default_fields.0.len() == self.default_fields.1.len() && self.default_fields.0.len() == self.default_fields.2.len()
+            && self.fru_fields.0.len() == self.fru_fields.1.len() && self.fru_fields.0.len() == self.fru_fields.2.len()
+            && self.union_pats.0.len() == self.union_pats.1.len()
     }
 
     /// The index range of `e`'s rows in `self.adjusts`, empty when `self.skip_adjusts == Some(e)`.
@@ -188,7 +216,7 @@ impl<'b> Typed<'b> {
 pub enum FnKind {
     /// A `const fn` with a body: interpreted.
     Const,
-    /// Not `const`: refused (`NotConstFn`).
+    /// Unmarked. Refused unless [`ConstWorld::is_pure_consteval`] authorizes the call.
     NotConst,
     /// A `#[rustc_intrinsic]` fn whose name blaze's one intrinsic table does not hold: refused
     /// as such (`Refusal::UnknownIntrinsic`), a reason the unit's kept code keeps.
@@ -279,6 +307,27 @@ pub trait ConstWorld: LayoutFacts {
     fn entered_body(&self, _item: ItemKey) {}
     /// What a call of fn item `item` does.
     fn fn_kind(&self, item: ItemKey) -> FnKind;
+    /// In explicit-effect editions, reject impure rows or host authority even for `const fn`.
+    fn const_purity_denied(&self, _caller: ItemKey, _callee: ItemKey) -> bool {
+        false
+    }
+    /// Known `Option` ADT key. Worlds without this lang item fall back to a shape check.
+    fn option_adt(&self) -> Option<ItemKey> {
+        None
+    }
+    /// Known `Result` ADT key. Worlds without this lang item fall back to a shape check.
+    fn result_adt(&self) -> Option<ItemKey> {
+        None
+    }
+    /// In explicit-effect editions, a pure callee with no host authority
+    /// (`using ()` or `using alloc`) is evaluable without a `const fn` qualifier.
+    fn is_pure_consteval(&self, _caller: ItemKey, _callee: ItemKey) -> bool {
+        false
+    }
+    /// Resolve a precondition to its predicate body, never by spelling.
+    fn requires_predicate(&self, _callee: ItemKey, _pred_expr: ExprId) -> Option<const_requires::RequiresPredicate<'_>> {
+        None
+    }
     /// Checks `#[rustc_const_unstable]` stability when `caller` calls `callee` in const-eval.
     /// Returns `Some(feature)` when `callee` is `#[rustc_const_unstable(feature = ..)]` and
     /// `caller` does not enable that feature (via `#![feature(..)]`,
@@ -295,11 +344,17 @@ pub trait ConstWorld: LayoutFacts {
     }
     /// Local identity for record keys, function pointers and vtables.
     fn code_id(&self, item: ItemKey) -> ContentId;
+    /// The resolved function head before substituting the reflected instance's
+    /// arguments. Closures instead carry their signature in `LayoutFacts::closure`.
+    /// A world without a signature for this item must return `None`.
+    fn code_signature(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>>;
     /// Implementation and dependencies of the reflected item. Worlds without
     /// dependency information must refuse reflection, even for a known symbol.
     /// Include the defining units of nominal arguments supplied by the caller.
-    fn transitive_code_id(&self, _item: ItemKey, _dependencies: &[ItemKey]) -> ContentId {
-        ContentId([0; 32])
+    fn transitive_code_id(
+        &self, _item: ItemKey, _dependencies: &[ItemKey],
+    ) -> Result<ContentId, blaze_build::code_hash::FnCodeHashError> {
+        Err(blaze_build::code_hash::FnCodeHashError::MissingWorld)
     }
     /// Whether `item` is a `static` (or `static mut`): its record is then the static's own
     /// memory, and the allocations written through it are marked so (`DataAlloc::mutable`).
@@ -362,7 +417,7 @@ pub trait ConstWorld: LayoutFacts {
 /// The bounds of one evaluation (rule 18): each passed is a typed refusal naming the constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Work-stack steps: about one per expression evaluated.
+    /// Interpreter instructions, bulk operations and validation work.
     pub steps: u64,
     /// Live bytes of compile-time memory.
     pub memory: u64,
@@ -373,4 +428,26 @@ pub struct Limits {
 impl Limits {
     /// The defaults: 20 million steps (about a second), 64 MiB, 512 calls deep.
     pub const DEFAULT: Limits = Limits { steps: 20_000_000, memory: 64 << 20, depth: 512 };
+}
+
+/// Widen host lengths to the fixed-width record format on supported hosts.
+pub(crate) const fn host_count(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
+/// Every 32-bit arena index fits on both supported host widths.
+pub const fn host_index(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
 }

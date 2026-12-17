@@ -103,17 +103,17 @@ enum Want {
 fn closure_signature_regions_from_the_expecting_clause() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/l5/src/main.rs".to_owned(), SOURCE.to_owned())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024");
     let user = UserCrate { name: "l5", dir: "/l5/", root: "/l5/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the checker frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the checker frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
 
     let bodies = world.bodies(alloc);
@@ -151,7 +151,7 @@ fn closure_signature_regions_from_the_expecting_clause() {
                 assert!(verdict.refused.is_none(), "{name}: refused {:?}", verdict.refused);
                 assert!(
                     verdict.findings.iter().any(|d| {
-                        let site = text.get(d.start as usize..d.end as usize);
+                        let site = text.get(crate::must_ok(usize::try_from(d.start), "source offset")..crate::must_ok(usize::try_from(d.end), "source offset"));
                         d.code == code && (name != "control_conflict" || site.is_some_and(|s| s.contains('v')))
                     }),
                     "{name}: expected {code}, got {:?}",

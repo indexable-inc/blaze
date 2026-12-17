@@ -14,17 +14,23 @@ use bstd::{
 };
 use test_utils::expect_file;
 use parser::Edition;
-use crate::util::format_to_acc;
-use test_utils::{bench, bench_fixture, project_root};
+use core::fmt::Write as _;
+use test_utils::{bench, bench_fixture, repo_root};
 
 mod uniq;
 
 use crate::{AstNode, SourceFile, SyntaxError, Text, TextRange, TextSize, ast, fuzz};
 
 /// The test pool's workers: a fixed count, so a test's split does not read the machine.
-const WORKERS: NonZeroU32 = NonZeroU32::new(8).expect("eight workers");
+const WORKERS: NonZeroU32 = match NonZeroU32::new(8) {
+    Some(count) => count,
+    None => panic!("eight workers"),
+};
 /// Items a chunk of a test's loop takes at least: a file each is parsed in whole.
-const GRAIN_ITEMS: NonZeroUsize = NonZeroUsize::new(4).expect("four items");
+const GRAIN_ITEMS: NonZeroUsize = match NonZeroUsize::new(4) {
+    Some(count) => count,
+    None => panic!("four items"),
+};
 /// Each chunk's task's frame: the work allocates nothing in it.
 const CHUNK_FRAME: usize = 1 << 16;
 
@@ -42,7 +48,12 @@ pub(crate) fn par_map<T: Sync, O: Send>(items: &[T], make: impl Fn(&T) -> O + Sy
         let joined = scope.join(cx);
         mapped.unwrap_or_else(|error| panic!("a test's parallel loop: {error}"));
         joined.unwrap_or_else(|error| panic!("a test's parallel loop's scope: {error}"));
-        out.into_iter().map(|it| it.expect("map_into writes every item's result")).collect()
+        out.into_iter()
+            .map(|it| match it {
+                Some(value) => value,
+                None => panic!("map_into must write every item's result"),
+            })
+            .collect()
     })
 }
 
@@ -57,6 +68,68 @@ fn main() {
     let parse = SourceFile::parse(code, Edition::CURRENT);
     // eprintln!("{:#?}", parse.syntax_node());
     assert!(parse.ok().is_ok());
+}
+
+#[test]
+fn match_forms_share_the_scrutinee_and_arms() {
+    for (text, dot, pipe) in [
+        ("match x.foo() { 0 => 1, _ => 2 }", false, false),
+        ("x.foo().match { 0 => 1, _ => 2 }", true, false),
+        ("x.foo() |> match { 0 => 1, _ => 2 }", false, true),
+    ] {
+        let Ok(ast::Expr::MatchExpr(m)) = ast::Expr::parse(text, Edition::CURRENT).ok() else {
+            panic!("{text}")
+        };
+        assert_eq!(m.is_postfix(), dot);
+        assert_eq!(m.dot_token().is_some(), dot);
+        assert_eq!(m.pipe_gt_token().is_some(), pipe);
+        let Some(keyword) = m.match_token() else { panic!("missing match keyword in {text}") };
+        let Some(expr) = m.expr() else { panic!("missing scrutinee in {text}") };
+        let Some(arms) = m.match_arm_list() else { panic!("missing match arms in {text}") };
+        assert_eq!(keyword.text(), "match");
+        assert_eq!(expr.syntax().text(), "x.foo()");
+        assert_eq!(arms.arms().count(), 2);
+        assert_eq!(m.syntax().text(), text);
+    }
+}
+
+#[test]
+fn pipe_placeholder_is_a_direct_argument_of_the_target() {
+    for (text, expected) in [
+        ("x |> f", false),
+        ("x |> f(a)", false),
+        ("x |> f(a, _)", true),
+        ("x |> obj.f(_, a)", true),
+        ("x |> f(g(_))", false),
+        ("x + f(_)", false),
+    ] {
+        let Ok(ast::Expr::BinExpr(bin)) = ast::Expr::parse(text, Edition::CURRENT).ok() else {
+            panic!("{text}")
+        };
+        assert_eq!(bin.has_placeholder(), expected, "{text}");
+    }
+}
+
+#[test]
+fn pipes_group_left_between_assignment_and_logic() {
+    for assignment in ["=", "+="] {
+        let text = format!("out {assignment} a + b < c || d |> f |> g");
+        let Ok(ast::Expr::BinExpr(assign)) = ast::Expr::parse(&text, Edition::CURRENT).ok() else {
+            panic!("{text}")
+        };
+        let Some(op) = assign.op_token() else { panic!("{text}") };
+        assert_eq!(op.text(), assignment);
+        let Some(ast::Expr::BinExpr(outer)) = assign.rhs() else { panic!("{text}") };
+        assert_eq!(outer.op_kind(), Some(ast::BinaryOp::Pipe));
+        let Some(last) = outer.rhs() else { panic!("{text}") };
+        assert_eq!(last.syntax().text(), "g");
+        let Some(ast::Expr::BinExpr(inner)) = outer.lhs() else { panic!("{text}") };
+        assert_eq!(inner.op_kind(), Some(ast::BinaryOp::Pipe));
+        let Some(first) = inner.lhs() else { panic!("{text}") };
+        let Some(middle) = inner.rhs() else { panic!("{text}") };
+        assert_eq!(first.syntax().text(), "a + b < c || d");
+        assert_eq!(middle.syntax().text(), "f");
+    }
 }
 
 #[test]
@@ -91,7 +164,7 @@ fn a_reparse_onto_a_known_edit_is_the_whole_parse() {
 fn a_weak_parse_upgrades_to_the_same_parse_while_the_tree_is_held() {
     let parse = SourceFile::parse("fn f() { 1 + }", Edition::CURRENT);
     let weak = parse.downgrade();
-    let upgraded = weak.upgrade().expect("the parse holds its tree");
+    let Some(upgraded) = weak.upgrade() else { panic!("the parse holds its tree") };
     assert_eq!(upgraded, parse);
     assert_eq!(upgraded.errors(), parse.errors());
 }
@@ -138,8 +211,10 @@ fn parser_fuzz_tests() {
 
 #[test]
 fn reparse_fuzz_tests() {
-    for (_, text) in collect_rust_files(&test_data_dir(), &["reparse/fuzz-failures"]) {
-        let check = fuzz::CheckReparse::from_data(text.as_bytes()).unwrap();
+    for (path, text) in collect_rust_files(&test_data_dir(), &["reparse/fuzz-failures"]) {
+        let Some(check) = fuzz::CheckReparse::from_data(text.as_bytes()) else {
+            panic!("invalid reparse fixture at {}", path.display());
+        };
         check.run();
     }
 }
@@ -162,15 +237,15 @@ fn own_gates(text: &str) -> crate::Extensions {
 
 /// Test that Rust-analyzer can parse and validate the rust-analyzer
 #[test]
-fn self_hosting_parsing() {
-    let crates_dir = project_root().join("crates");
+fn self_hosting_parsing() -> std::io::Result<()> {
+    let crates_dir = repo_root()?.join("crates");
 
     let mut files = Vec::new();
-    let mut work = vec![crates_dir.into_std_path_buf()];
+    let mut work = vec![crates_dir];
     while let Some(dir) = work.pop() {
-        for entry in dir.read_dir().unwrap() {
-            let entry = entry.unwrap();
-            let file_type = entry.file_type().unwrap();
+        for entry in dir.read_dir()? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
             let path = entry.path();
             let file_name = &path.file_name().unwrap_or_default().to_str().unwrap_or_default();
             let is_hidden = file_name.starts_with('.');
@@ -208,24 +283,27 @@ fn self_hosting_parsing() {
 
     if !errors.is_empty() {
         let errors = errors.into_iter().fold(String::new(), |mut acc, (path, err)| {
-            format_to_acc!(acc, "{}: {:?}\n", path.display(), err[0])
+            let Some(first) = err.first() else { panic!("no error for {}", path.display()) };
+            assert!(writeln!(acc, "{}: {first:?}", path.display()).is_ok());
+            acc
         });
         panic!("Parsing errors:\n{errors}\n");
     }
+    Ok(())
 }
 
 /// An outline is the full parse once walked: through the cursor, which parses each lazy body
 /// the first time it walks into it, the same tree, and with its bodies the same errors.
 #[test]
-fn outline_is_the_full_parse() {
-    let root = project_root().into_std_path_buf();
+fn outline_is_the_full_parse() -> std::io::Result<()> {
+    let root = repo_root()?;
     let mut files = collect_rust_files(
         &root.join("crates/parser/test_data"),
         &["parser/ok", "parser/inline/ok"],
     );
     let mut sources = Vec::new();
     for dir in ["crates/syntax/src", "crates/parser/src"] {
-        rust_files_under(&root.join(dir), &mut sources);
+        rust_files_under(&root.join(dir), &mut sources)?;
     }
     files.extend(sources.into_iter().map(|path| {
         let text = read_text(&path);
@@ -236,7 +314,7 @@ fn outline_is_the_full_parse() {
     let lazies: usize = par_map(&files, |(path, text)| {
         let full = SourceFile::parse(&text, Edition::CURRENT);
         let outline = SourceFile::parse_outline(Text::from(text.as_str()), Edition::CURRENT);
-        let tree = outline.tree.as_ref().unwrap().flat().clone();
+        let tree = outline.syntax_tree().flat().clone();
         let _ = outline.errors();
         assert!(
             tree.lazies().all(|at| !tree.is_parsed(at)),
@@ -275,6 +353,7 @@ fn outline_is_the_full_parse() {
     .into_iter()
     .sum();
     assert!(lazies > 1000, "the outlines left {lazies} bodies lazy");
+    Ok(())
 }
 
 #[test]
@@ -289,7 +368,7 @@ fn m() -> u8 { if true { 1 } else { 2 } }
 fn k() { #[a] }
 ";
     let outline = SourceFile::parse_outline(Text::from(text), Edition::CURRENT);
-    let tree = outline.tree.as_ref().unwrap().flat().clone();
+    let tree = outline.syntax_tree().flat().clone();
     let lazy: Vec<&str> = tree.lazies().map(|at| &text[tree.range(at)]).collect();
     assert_eq!(lazy, ["{ 1 }", "{ 2 }", "{}", "{ if true { 1 } else { 2 } }"]);
     let errors = sorted_errors(outline.errors());
@@ -299,23 +378,30 @@ fn k() { #[a] }
     let fns: Vec<ast::Fn> = outline
         .tree()
         .items()
-        .filter_map(|it| match it {
-            ast::Item::Fn(it) => Some(vec![it]),
-            ast::Item::Impl(it) => Some(
+        .filter_map(|it| {
+            if let ast::Item::Fn(it) = it {
+                return Some(vec![it]);
+            }
+            let ast::Item::Impl(it) = it else { return None };
+            Some(
                 it.assoc_item_list()?
                     .assoc_items()
-                    .filter_map(|it| match it {
-                        ast::AssocItem::Fn(it) => Some(it),
-                        _ => None,
+                    .filter_map(|it| {
+                        let ast::AssocItem::Fn(it) = it else { return None };
+                        Some(it)
                     })
                     .collect(),
-            ),
-            _ => None,
+            )
         })
         .flatten()
         .collect();
-    let names: Vec<_> =
-        fns.iter().map(|it| (it.name().unwrap().to_string(), it.body_is_lazy())).collect();
+    let names: Vec<_> = fns
+        .iter()
+        .map(|it| {
+            let Some(name) = it.name() else { panic!("missing function name") };
+            (name.to_string(), it.body_is_lazy())
+        })
+        .collect();
     assert_eq!(
         names,
         [
@@ -329,8 +415,9 @@ fn k() { #[a] }
 
     assert_eq!(sorted_errors(outline.errors_with_bodies()), errors, "the bodies have none");
     assert!(tree.lazies().all(|at| tree.is_parsed(at)));
-    let m = fns[2].body().unwrap();
-    assert!(fns[2].body_is_lazy() && m.tail_expr().is_some());
+    let Some(method) = fns.get(2) else { panic!("missing method m") };
+    let Some(m) = method.body() else { panic!("missing body of m") };
+    assert!(method.body_is_lazy() && m.tail_expr().is_some());
 }
 
 fn sorted_errors(errors: Vec<SyntaxError>) -> Vec<(crate::TextRange, String)> {
@@ -340,14 +427,37 @@ fn sorted_errors(errors: Vec<SyntaxError>) -> Vec<(crate::TextRange, String)> {
 }
 
 /// The `.rs` files under `dir`, at any depth.
-fn rust_files_under(dir: &Path, acc: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
+pub(crate) fn rust_files_under(dir: &Path, acc: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
         if path.is_dir() {
-            rust_files_under(&path, acc);
+            rust_files_under(&path, acc)?;
         } else if path.extension().unwrap_or_default() == "rs" {
             acc.push(path);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn crate_prefix_in_nested_use_lists() {
+    let text = "use {{crate::a, crate::b}, m::{{crate::c, crate::d}}, crate::e};";
+    let errors = SourceFile::parse(text, Edition::CURRENT).errors();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for (error, path) in errors.iter().zip(["crate::c", "crate::d"]) {
+        assert_eq!(error.to_string(), "The `crate` keyword is only allowed as the first segment of a path");
+        assert_eq!(Some(usize::from(error.range().start())), text.find(path));
+    }
+}
+
+#[test]
+fn unfinished_literals_do_not_validate_a_partial_body() {
+    for text in [r#""abc\""#, r#"b"abc\""#, r#"c"abc\""#, r###"br##"é"#"###, r"b'\'"] {
+        let parse = ast::Expr::parse(text, Edition::CURRENT);
+        assert!(parse.has_parser_errors(), "{text:?}");
+        let mut errors = Vec::new();
+        crate::validation::validate(parse.root(), &mut errors);
+        assert!(errors.is_empty(), "{text:?}: {errors:?}");
     }
 }
 
@@ -358,7 +468,10 @@ fn doc_comment_on_literal_expr() {
 }
 
 fn test_data_dir() -> PathBuf {
-    project_root().into_std_path_buf().join("crates/syntax/test_data")
+    match repo_root() {
+        Ok(root) => root.join("crates/syntax/test_data"),
+        Err(error) => panic!("locating workspace root: {error}"),
+    }
 }
 
 fn assert_errors_are_present(errors: &[SyntaxError], path: &Path) {
@@ -402,9 +515,15 @@ fn collect_rust_files(root_dir: &Path, paths: &[&str]) -> Vec<(PathBuf, String)>
 /// Collects paths to all `.rs` files from `dir` in a sorted `Vec<PathBuf>`.
 fn rust_files_in_dir(dir: &Path) -> Vec<PathBuf> {
     let mut acc = Vec::new();
-    for file in fs::read_dir(dir).unwrap() {
-        let file = file.unwrap();
-        let path = file.path();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => panic!("opening {}: {error}", dir.display()),
+    };
+    for file in entries {
+        let path = match file {
+            Ok(file) => file.path(),
+            Err(error) => panic!("reading {}: {error}", dir.display()),
+        };
         if path.extension().unwrap_or_default() == "rs" {
             acc.push(path);
         }
@@ -439,7 +558,8 @@ fn exact_errors_allocate_only_their_box() {
     let want = parse.errors();
     assert!(!want.is_empty());
     assert_eq!(parse.errors_exact().as_deref(), Some(&want[..]));
-    blaze_alloc_count::assert_at_most(1 + want.len() as u64, "exact errors", || {
+    let Ok(count) = u64::try_from(want.len()) else { panic!("error count exceeds u64") };
+    blaze_alloc_count::assert_at_most(1 + count, "exact errors", || {
         core::hint::black_box(parse.errors_exact());
     });
     let clean = SourceFile::parse("fn f() {}", Edition::CURRENT);
@@ -578,18 +698,27 @@ fn direct_flat_tree_sink_matches_output_builder_bit_for_bit() {
             true => parser::TopEntryPoint::SourceFile.parse_outline(&input),
             false => parser::TopEntryPoint::SourceFile.parse(&input),
         };
-        let range = TextRange::up_to(TextSize::of(&**text));
+        let Ok(len) = TextSize::of(&**text) else { panic!("source exceeds TextSize") };
+        let range = TextRange::up_to(len);
         let mut builder = SyntaxTreeBuilder::sourced_range(text.clone(), range);
         lexed.intersperse_trivia_outline(&output, &mut |step| match step {
             OutlineStrStep::Step(StrStep::Token { kind, text }) => builder.token(kind, text),
             OutlineStrStep::Step(StrStep::Enter { kind }) => builder.start_node(kind),
             OutlineStrStep::Step(StrStep::Exit) => builder.finish_node(),
             OutlineStrStep::Step(StrStep::Error { msg, pos }) => {
-                builder.error(msg.to_owned(), TextSize::try_from(pos).unwrap())
+                let Ok(at) = TextSize::try_from(pos) else { panic!("invalid error offset {pos}") };
+                builder.error(msg.to_owned(), at)
             }
-            OutlineStrStep::Lazy { kind, text } => builder.lazy(kind, TextSize::of(text)),
+            OutlineStrStep::Lazy { kind, text } => {
+                let Ok(len) = TextSize::of(text) else { panic!("lazy body exceeds TextSize") };
+                builder.lazy(kind, len)
+            }
         });
-        let (tree, mut errors) = builder.finish_raw(edition, parser::Extensions::NONE);
+        let (tree, mut errors) = builder.finish_raw(
+            edition,
+            parser::Extensions::NONE,
+            crate::VerificationEnabled::Disabled,
+        );
         errors.extend(crate::parsing::lexer_errors(&lexed, TextSize::new(0)));
         (tree, errors)
     };
@@ -633,8 +762,13 @@ default impl T for S {
         for edition in [Edition::Edition2015, Edition::CURRENT] {
             for outline in [false, true] {
                 let (want_tree, want_errors) = reference(&text, edition, outline);
-                let (got_tree, got_errors) =
-                    crate::parsing::parse_text(&text, edition, parser::Extensions::NONE, outline);
+                let (got_tree, got_errors) = crate::parsing::parse_text(
+                    &text,
+                    edition,
+                    parser::Extensions::NONE,
+                    crate::VerificationEnabled::Disabled,
+                    outline,
+                );
                 assert_eq!(
                     &**got_tree.flat(),
                     &want_tree,
@@ -648,4 +782,234 @@ default impl T for S {
             }
         }
     }
+}
+
+#[test]
+fn verification_tokens_match_in_handles_views_and_lazy_bodies() {
+    use crate::{
+        Extensions, VerificationEnabled,
+        view::{self, AstNode as _},
+    };
+
+    let text = "spec fn s() { 1 } proof fn p() { ghost let x = 1; ghost { x } proof { } }";
+    let edition = Edition::CURRENT;
+    let enabled = VerificationEnabled::Enabled;
+    for parse in [
+        SourceFile::parse_with_verification(text, edition, Extensions::NONE, enabled),
+        SourceFile::parse_outline_with_verification(text, edition, Extensions::NONE, enabled),
+    ] {
+        assert_eq!(parse.verification(), enabled);
+        assert_eq!(parse.clone().verification(), enabled);
+        assert_eq!(parse.downgrade().upgrade().map(|it| it.verification()), Some(enabled));
+        if parse.is_outline() {
+            let tree = parse.syntax_tree().flat();
+            assert_eq!(tree.lazies().count(), 2);
+            assert!(tree.lazies().all(|at| !tree.is_parsed(at)));
+        }
+        let root = parse.syntax_node();
+        let handles: Vec<(bool, bool)> = root
+            .descendants()
+            .filter_map(ast::Fn::cast)
+            .map(|f| (f.spec_token().is_some(), f.proof_token().is_some()))
+            .collect();
+        let views: Vec<(bool, bool)> = parse
+            .root()
+            .descendants()
+            .filter_map(view::Fn::cast)
+            .map(|f| (f.spec_token().is_some(), f.proof_token().is_some()))
+            .collect();
+        assert_eq!(handles, [(true, false), (false, true)]);
+        assert_eq!(views, handles);
+
+        let blocks: Vec<(bool, bool)> = root
+            .descendants()
+            .filter_map(ast::BlockExpr::cast)
+            .map(|b| (b.ghost_token().is_some(), b.proof_token().is_some()))
+            .collect();
+        let borrowed: Vec<(bool, bool)> = parse
+            .root()
+            .descendants()
+            .filter_map(view::BlockExpr::cast)
+            .map(|b| (b.ghost_token().is_some(), b.proof_token().is_some()))
+            .collect();
+        assert_eq!(blocks, [(false, false), (false, false), (true, false), (false, true)]);
+        assert_eq!(borrowed, blocks);
+
+        let Some(binding) = root.descendants().find_map(ast::LetStmt::cast) else {
+            panic!("missing owned let statement")
+        };
+        let Some(view) = parse.root().descendants().find_map(view::LetStmt::cast) else {
+            panic!("missing borrowed let statement")
+        };
+        let Some(owned) = binding.ghost_token() else { panic!("missing owned ghost token") };
+        let Some(borrowed) = view.ghost_token() else { panic!("missing borrowed ghost token") };
+        assert_eq!(owned.text_range(), borrowed.text_range());
+        assert!(parse.errors_with_bodies().is_empty());
+    }
+}
+
+#[test]
+fn verification_qualifiers_on_free_and_associated_functions() {
+    use crate::view::{self, AstNode as _};
+
+    let text = r#"
+        pub ghost fn g() {}
+        spec fn s() {}
+        proof fn p() {}
+        trait Canonical {
+            ghost fn encode(&self) -> u64;
+            proof fn canonical_eq(a: Self, b: Self)
+                requires(a == b) ensures(a.encode() == b.encode());
+            spec fn legacy() {}
+            proof fn default_law() {}
+        }
+        impl Canonical for u64 {
+            ghost fn encode(&self) -> u64 { *self }
+            proof fn canonical_eq(a: Self, b: Self) {}
+            spec fn legacy() {}
+        }
+        fn ghost() {}
+    "#;
+    let ghost = (true, false, false);
+    let spec = (false, true, false);
+    let proof = (false, false, true);
+    for parse in [
+        SourceFile::parse(text, Edition::CURRENT),
+        SourceFile::parse_outline(text, Edition::CURRENT),
+    ] {
+        assert!(parse.errors_with_bodies().is_empty());
+        let handles: Vec<_> = parse
+            .syntax_node()
+            .descendants()
+            .filter_map(ast::Fn::cast)
+            .map(|f| {
+                (f.ghost_token().is_some(), f.spec_token().is_some(), f.proof_token().is_some())
+            })
+            .collect();
+        let views: Vec<_> = parse
+            .root()
+            .descendants()
+            .filter_map(view::Fn::cast)
+            .map(|f| {
+                (f.ghost_token().is_some(), f.spec_token().is_some(), f.proof_token().is_some())
+            })
+            .collect();
+        assert_eq!(handles, [
+            ghost, spec, proof,
+            ghost, proof, spec, proof,
+            ghost, proof, spec,
+            (false, false, false),
+        ]);
+        assert_eq!(views, handles);
+    }
+}
+
+#[test]
+fn only_the_first_verification_qualifier_is_a_function_token() {
+    for (prefix, spec) in [("spec const proof", true), ("proof spec", false)] {
+        let text = format!("{prefix} fn f() {{}}");
+        let parse = SourceFile::parse(&text, Edition::CURRENT);
+        assert!(parse.has_parser_errors());
+        let Some(function) = parse.syntax_node().descendants().find_map(ast::Fn::cast) else {
+            panic!("missing function in {text}")
+        };
+        assert_eq!(function.spec_token().is_some(), spec);
+        assert_eq!(function.proof_token().is_some(), !spec);
+    }
+}
+
+#[test]
+fn verification_is_a_parse_choice_even_when_the_tree_is_identical() {
+    use crate::{Extensions, SyntaxKind, VerificationEnabled};
+
+    let edition = Edition::CURRENT;
+    let enabled = VerificationEnabled::Enabled;
+    let disabled = VerificationEnabled::Disabled;
+    let text = "fn f() {}";
+    let plain = SourceFile::parse(text, edition);
+    assert_eq!(plain.verification(), disabled);
+    assert_ne!(
+        plain,
+        SourceFile::parse_with_verification(text, edition, Extensions::NONE, enabled)
+    );
+
+    let file = SourceFile::parse_with_verification(
+        "fn f() { let x = ghost { a: 1 }; }",
+        edition,
+        Extensions::NONE,
+        disabled,
+    );
+    assert!(file.errors().is_empty());
+    assert!(file.syntax_node().descendants().any(|node| node.kind() == SyntaxKind::RECORD_EXPR));
+    for word in ["ghost", "proof"] {
+        let expr = format!("{word} {{}}");
+        let off = ast::Expr::parse(&expr, edition);
+        let on = ast::Expr::parse_with_verification(&expr, edition, Extensions::NONE, enabled);
+        assert!(off.errors().is_empty() && on.errors().is_empty());
+        assert_eq!(off.syntax_node().kind(), SyntaxKind::RECORD_EXPR);
+        assert_eq!(on.syntax_node().kind(), SyntaxKind::BLOCK_EXPR);
+        assert_eq!(on.verification(), enabled);
+    }
+}
+
+#[test]
+fn verification_survives_incremental_body_edits() -> Result<(), core::num::TryFromIntError> {
+    use crate::{Extensions, VerificationEnabled};
+
+    let before = "proof fn f() { let x = 1; ghost { x } }";
+    let at = TextSize::of("proof fn f() { let x = 1; ")?;
+    let insert = "proof { ghost let y = x; } ";
+    let after = "proof fn f() { let x = 1; proof { ghost let y = x; } ghost { x } }";
+    let edition = Edition::CURRENT;
+    let enabled = VerificationEnabled::Enabled;
+    for outline in [false, true] {
+        let parse = |text: &str| match outline {
+            false => {
+                SourceFile::parse_with_verification(text, edition, Extensions::ALL_BLAZE, enabled)
+            }
+            true => SourceFile::parse_outline_with_verification(
+                text,
+                edition,
+                Extensions::ALL_BLAZE,
+                enabled,
+            ),
+        };
+        let old = parse(before);
+        let Some(edited) = old.incremental_reparse(
+            TextRange::empty(at),
+            insert,
+            &Text::from(after),
+            edition,
+        ) else {
+            panic!("the enclosing function body can be reparsed alone")
+        };
+        assert_eq!(edited.verification(), enabled);
+        assert_eq!(edited, parse(after));
+        assert!(edited.errors_with_bodies().is_empty());
+        let inner = TextSize::of("proof fn f() { let x = 1; proof { ghost let y = x; ")?;
+        let expected = "proof fn f() { let x = 1; proof { ghost let y = x; ghost { y } } ghost { x } }";
+        let Some(nested) = edited.incremental_reparse(
+            TextRange::empty(inner),
+            "ghost { y } ",
+            &Text::from(expected),
+            edition,
+        ) else {
+            panic!("editing inside a proof block can reparse the enclosing body")
+        };
+        assert_eq!(nested, parse(expected));
+        assert!(nested.errors_with_bodies().is_empty());
+        assert_eq!(
+            nested.syntax_node().descendants().filter_map(ast::BlockExpr::cast)
+                .filter(|block| block.ghost_token().is_some()).count(),
+            2
+        );
+        assert!(
+            edited
+                .syntax_node()
+                .descendants()
+                .filter_map(ast::BlockExpr::cast)
+                .any(|block| block.proof_token().is_some())
+        );
+    }
+    Ok(())
 }

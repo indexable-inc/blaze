@@ -2,10 +2,10 @@
 //!
 //! Converts closed sets of indirect function/closure calls (`Op::CallIndirect` arising from
 //! closure captures, function-pointer tables, or closed-world `dyn Trait` dispatch) into:
-//! - **1-target devirtualization (`K == 1`):** straight direct `Op::Call` with zero branches and
+//! - **Proven 1-target devirtualization without an explicit tag:** direct `Op::Call` with zero branches and
 //!   zero block splits, preserving instruction and block layout.
-//! - **`K`-target dense `Op::Switch` defunctionalization (`K >= 2`):** a dense tagged `Op::Switch`
-//!   dispatching `enum ClosureTag (0..K)` to `K` direct `Op::Call` arms, eliminating indirect
+//! - **Dense `Op::Switch` defunctionalization:** a dense tagged `Op::Switch`
+//!   dispatching each closure tag to a direct `Op::Call` arm per distinct callee, eliminating indirect
 //!   branch mispredictions, removing indirect-call CFI overhead for Lean SFI, and unlocking
 //!   downstream inlining, SROA, and vectorization across closure boundaries.
 //!
@@ -24,17 +24,18 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_own::{Alloc, Erased};
+use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, Value, View,
     func::{BlockKind, RefId, RefKind, SigId},
-    op::{Field, Layout},
     simplify::{
         SimplifyError,
         dce::{
-            EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled,
-            push_emit_val,
+            EmitVal, Incoming, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups,
+            incoming, push_emit_val,
         },
     },
     verify,
@@ -48,7 +49,7 @@ pub const DEFUNC_INVALID_TAG_TRAP: u32 = 0xfe13;
 /// Default maximum closed candidate set size admitted by [`defunctionalize_auto`].
 pub const DEFAULT_MAX_AUTO_TARGETS: u32 = 32;
 
-/// Policy for the default arm of a `K`-target (`K >= 2`) defunctionalized `Op::Switch`.
+/// Policy for the default arm of a defunctionalized `Op::Switch`.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClosedDefault {
     /// Emit `Op::Trap(DEFUNC_INVALID_TAG_TRAP)` in a cold default block (strict Lean SFI:
@@ -76,7 +77,7 @@ pub struct DefuncSite<'a> {
     /// When `None`, derives a dense `i32` tag from the `CallIndirect` callee pointer via
     /// branchless `FuncAddr` + `Icmp(Eq)` + `Select`.
     pub tag: Option<Value>,
-    /// Policy for the `Switch` default arm when `candidates.len() >= 2`.
+    /// Policy for the `Switch` default arm, including singleton explicit tag sets.
     pub default_policy: ClosedDefault,
 }
 
@@ -153,13 +154,6 @@ fn at<T: Copy>(slice: &[T], idx: usize, default: T) -> T {
 }
 
 #[inline]
-fn set_at<T>(slice: &mut [T], idx: usize, val: T) {
-    if let Some(slot) = slice.get_mut(idx) {
-        *slot = val;
-    }
-}
-
-#[inline]
 fn int_cond_word(c: IntCond) -> u32 {
     IntCond::ALL
         .iter()
@@ -179,8 +173,8 @@ fn is_valid_func_ref(view: &View<'_>, r: RefId) -> bool {
 /// Defunctionalizes every valid site in `sites` over `view`, returning the verified [`Func`]
 /// and [`DefuncStats`].
 ///
-/// Sites are processed in strictly descending `call_inst` order so block splits at higher
-/// instruction indices never disturb lower `call_inst` indices.
+/// Plan splits in input coordinates. A prefix sum determines all original
+/// block destinations before emission, including forward edges and backedges.
 pub fn defunctionalize<A: Allocator + Copy>(
     view: View<'_>,
     sites: &[DefuncSite<'_>],
@@ -190,511 +184,406 @@ pub fn defunctionalize<A: Allocator + Copy>(
         return Ok((view.to_func_in(alloc), DefuncStats::default()));
     }
 
-    // Sort site indices descending by `call_inst`, deduplicating duplicate `call_inst` entries
-    // deterministically (first occurrence wins).
-    let mut order: Vec<usize, A> = Vec::with_capacity_in(sites.len(), alloc);
-    for i in 0..sites.len() {
-        order.push(i);
-    }
-    order.sort_unstable_by(|&a, &b| {
-        sites[b].call_inst.cmp(&sites[a].call_inst).then_with(|| a.cmp(&b))
-    });
-
-    let mut cur = view.to_func_in(alloc);
     let mut stats = DefuncStats::default();
-    let mut last_inst = NONE;
-
-    for idx in order {
-        let site = sites[idx];
-        if site.call_inst == last_inst {
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut by_inst = guard_filled(view.len(), usize::MAX, grant);
+    let mut invalid = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    for (index, site) in sites.iter().enumerate() {
+        // The first occurrence wins even if its proof is invalid.
+        if let Some(slot) = by_inst.get_mut(to_idx(site.call_inst)) {
+            if *slot != usize::MAX {
+                continue;
+            }
+            *slot = index;
+        } else if !invalid.insert(site.call_inst) {
             continue;
         }
-        last_inst = site.call_inst;
         stats.sites_analyzed = stats.sites_analyzed.saturating_add(1);
-
-        let (next, site_stats, changed) = defunc_one(cur.view(), site, alloc)?;
-        if changed {
-            cur = next;
-            stats.sites_devirt_direct =
-                stats.sites_devirt_direct.saturating_add(site_stats.sites_devirt_direct);
-            stats.sites_defunctionalized =
-                stats.sites_defunctionalized.saturating_add(site_stats.sites_defunctionalized);
-            stats.indirect_calls_eliminated = stats
-                .indirect_calls_eliminated
-                .saturating_add(site_stats.indirect_calls_eliminated);
-            stats.direct_calls_emitted =
-                stats.direct_calls_emitted.saturating_add(site_stats.direct_calls_emitted);
-            stats.switch_arms_emitted =
-                stats.switch_arms_emitted.saturating_add(site_stats.switch_arms_emitted);
-        }
     }
 
-    Ok((cur, stats))
+    let mut arm_by_ref = guard_filled(view.refs.len(), (NONE, NONE), grant);
+    let mut plans = scratch_vec(0, grant);
+    let mut blk_map = scratch_vec(view.blocks(), grant);
+    let mut next = 0u32;
+    for b in 0..view.blocks() {
+        blk_map.push(next);
+        next = next.checked_add(1).ok_or(SimplifyError::Refused {
+            inst: 0, what: "defunc block count overflow",
+        })?;
+        for ci in view.block(Block(u32_of(b))) {
+            let Some(&site) = sites.get(*by_inst.get(ci).ok_or(SimplifyError::Refused {
+                inst: ci, what: "invalid defunc block range",
+            })?) else {
+                continue;
+            };
+            let Some(plan) = plan_site(&view, site, &mut arm_by_ref, grant) else {
+                continue;
+            };
+            let count = u32_of(plan.cands.len());
+            if plan.direct {
+                stats.sites_devirt_direct = stats.sites_devirt_direct.saturating_add(1);
+            } else {
+                let default = plan.site.default_policy != ClosedDefault::LastCandidate;
+                next = next
+                    .checked_add(count)
+                    .and_then(|n| n.checked_add(1 + u32::from(default)))
+                    .ok_or(SimplifyError::Refused {
+                        inst: ci, what: "defunc dispatch block count overflow",
+                    })?;
+                stats.sites_defunctionalized = stats.sites_defunctionalized.saturating_add(1);
+                stats.switch_arms_emitted = stats.switch_arms_emitted.saturating_add(count);
+            }
+            if site.default_policy != ClosedDefault::ColdIndirectFallback {
+                stats.indirect_calls_eliminated = stats.indirect_calls_eliminated.saturating_add(1);
+            }
+            stats.direct_calls_emitted = stats.direct_calls_emitted.saturating_add(count);
+            plans.push(plan);
+        }
+    }
+    let mut func = view.to_func_in(alloc);
+    if stats.sites_defunctionalized != 0 {
+        func = emit_batch(view, &plans, &blk_map, func, alloc)?;
+    } else {
+        for plan in plans.iter() {
+            make_direct(&mut func, to_idx(plan.site.call_inst), &plan.cands)?;
+        }
+    }
+    if !plans.is_empty() {
+        verify::verify_in(func.view(), alloc).map_err(SimplifyError::Verify)?;
+    }
+    Ok((func, stats))
 }
 
-/// Automatically discovers all provably closed `Op::CallIndirect` sites in `view` (whose callee
-/// pointer traces purely to `Op::FuncAddr` leaves through `Freeze`, `Select`, and CFG block
-/// `Op::Param`s) and defunctionalizes them into direct `Op::Call` or dense `Op::Switch`.
+/// Automatically discover closed sets on the original graph. No rewrite changes
+/// the inputs to this analysis, since call results are never admissible leaves.
 pub fn defunctionalize_auto<A: Allocator + Copy>(
     view: View<'_>,
     max_targets: u32,
     default_policy: ClosedDefault,
     alloc: A,
 ) -> Result<(Func<A>, DefuncStats), SimplifyError> {
-    let cap = to_idx(max_targets.max(1));
-    let mut cur = view.to_func_in(alloc);
-    let mut total = DefuncStats::default();
-
-    // Collect `CallIndirect` indices descending so rewriting higher indices never shifts lower ones.
-    let mut call_sites: Vec<u32, A> = Vec::new_in(alloc);
-    for inst in (0..view.len()).rev() {
-        if view.op(inst) == Op::CallIndirect {
-            call_sites.push(u32_of(inst));
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut calls = scratch_vec(0, grant);
+    let mut analyzed = 0u32;
+    for ci in 0..view.len() {
+        if view.op(ci) == Op::CallIndirect {
+            analyzed = analyzed.saturating_add(1);
+            if let Some(call) = trace_root(&view, ci) {
+                calls.push(call);
+            }
         }
     }
-    if call_sites.is_empty() {
-        return Ok((cur, total));
-    }
-
-    let mut cands: Vec<RefId, A> = Vec::new_in(alloc);
-    for call_inst in call_sites {
-        total.sites_analyzed = total.sites_analyzed.saturating_add(1);
-        cands.clear();
-        let Some(sig) = discover_closed_callees(&cur.view(), to_idx(call_inst), cap, &mut cands, alloc)
-        else {
-            continue;
-        };
-        let site = DefuncSite {
-            call_inst,
-            sig,
-            candidates: cands.as_slice(),
-            tag: None,
-            default_policy,
-        };
-        let (next, s, changed) = defunc_one(cur.view(), site, alloc)?;
-        if changed {
-            cur = next;
-            total.sites_devirt_direct =
-                total.sites_devirt_direct.saturating_add(s.sites_devirt_direct);
-            total.sites_defunctionalized =
-                total.sites_defunctionalized.saturating_add(s.sites_defunctionalized);
-            total.indirect_calls_eliminated =
-                total.indirect_calls_eliminated.saturating_add(s.indirect_calls_eliminated);
-            total.direct_calls_emitted =
-                total.direct_calls_emitted.saturating_add(s.direct_calls_emitted);
-            total.switch_arms_emitted =
-                total.switch_arms_emitted.saturating_add(s.switch_arms_emitted);
+    let index = TraceIndex::new(&view, &calls, to_idx(max_targets.max(1)), alloc, grant)?;
+    let mut sites = scratch_vec(calls.len(), grant);
+    for &(call_inst, sig, fp) in calls.iter() {
+        let candidates = index.targets(fp).ok_or(SimplifyError::Refused {
+            inst: to_idx(call_inst), what: "invalid defunc trace range",
+        })?;
+        if !candidates.is_empty() {
+            // Discovery proves a singleton always matches, so no trap is reachable.
+            let policy = if candidates.len() == 1 && default_policy == ClosedDefault::Trap {
+                ClosedDefault::LastCandidate
+            } else {
+                default_policy
+            };
+            sites.push(
+                DefuncSite::from_callee_set(call_inst, sig, candidates)
+                    .with_default_policy(policy),
+            );
         }
     }
-
-    Ok((cur, total))
+    let (func, mut stats) = defunctionalize(view, &sites, alloc)?;
+    stats.sites_analyzed = analyzed;
+    Ok((func, stats))
 }
 
-/// Traces the callee pointer of `Op::CallIndirect` at `call_inst` backward through `Op::Freeze`,
-/// `Op::Select`, and CFG block `Op::Param`s. If every reaching leaf is an `Op::FuncAddr` naming a
-/// valid `RefKind::Func` row (and `1 <= unique_callees <= max_targets`), populates `out_callees`
-/// in deterministic ascending `RefId` order and returns `Some(sig_id)`.
-pub fn discover_closed_callees<A: Allocator + Copy>(
-    view: &View<'_>,
-    call_inst: usize,
-    max_targets: usize,
-    out_callees: &mut Vec<RefId, A>,
-    alloc: A,
-) -> Option<SigId> {
-    if call_inst >= view.len() || view.op(call_inst) != Op::CallIndirect {
+fn trace_root(view: &View<'_>, ci: usize) -> Option<(u32, SigId, u32)> {
+    if ci >= view.len() || view.op(ci) != Op::CallIndirect {
         return None;
     }
-    let extra_at = to_idx(at(view.data, call_inst, 0));
-    let fp_val = *view.extra.get(extra_at)?;
-    let sig_id = SigId(*view.extra.get(extra_at.checked_add(1)?)?);
+    let at = to_idx(*view.data.get(ci)?);
+    let fp = *view.extra.get(at)?;
+    let sig = SigId(*view.extra.get(at.checked_add(1)?)?);
+    (to_idx(fp) < view.len()).then_some((u32_of(ci), sig, fp))
+}
 
-    // O(1) zero-allocation fast path: most `CallIndirect` sites load a vtable slot or read an
-    // opaque parameter, or point directly at a single `FuncAddr`.
-    let fp_idx = to_idx(fp_val);
-    if fp_idx >= view.len() || max_targets == 0 {
-        return None;
+/// Build only the graph reachable from call pointers. All members of a loop
+/// have exactly the same reachable leaves. Compute that union once per SCC,
+/// including failures, so no query needs to walk a shared subgraph again.
+struct TraceIndex<'s> {
+    node: GuardedVec<'s, u32>,
+    ranges: GuardedVec<'s, core::ops::Range<usize>>,
+    refs: GuardedVec<'s, RefId>,
+}
+
+impl<'s> TraceIndex<'s> {
+    fn targets(&self, fp: u32) -> Option<&[RefId]> {
+        let node = *self.node.get(to_idx(fp))?;
+        self.refs.get(self.ranges.get(to_idx(node))?.clone())
     }
-    match view.op(fp_idx) {
-        Op::FuncAddr => {
-            let r = RefId(at(view.data, fp_idx, NONE));
-            if !is_valid_func_ref(view, r) {
+
+    fn new<A: Allocator + Copy>(
+        view: &View<'_>,
+        calls: &[(u32, SigId, u32)],
+        cap: usize,
+        alloc: A,
+        grant: Alloc<'s>,
+    ) -> Result<Self, SimplifyError> {
+        let invalid = || SimplifyError::Refused { inst: 0, what: "invalid defunc trace graph" };
+        let mut node = scratch_vec(0, grant);
+        let mut ranges = scratch_vec(0, grant);
+        let mut refs = scratch_vec(0, grant);
+        if calls.is_empty() {
+            return Ok(Self { node, ranges, refs });
+        }
+        node = guard_filled(view.len(), NONE, grant);
+        let mut values = scratch_vec(0, grant);
+        let mut offsets = scratch_vec(0, grant);
+        let mut edges = scratch_vec(0, grant);
+        let mut incoming_index = None;
+        let mut intern = |v: u32, values: &mut GuardedVec<'_, u32>| {
+            let id = node.get_mut(to_idx(v))?;
+            if *id == NONE {
+                *id = u32_of(values.len());
+                values.push(v);
+            }
+            Some(*id)
+        };
+        for &(_, _, fp) in calls {
+            intern(fp, &mut values).ok_or_else(invalid)?;
+        }
+        offsets.push(0);
+        let mut i = 0;
+        while i < values.len() {
+            let v = *values.get(i).ok_or_else(invalid)?;
+            let op = view.op(to_idx(v));
+            if op == Op::Param && incoming_index.is_none()
+                && view.block_starts.get(1).is_some_and(|&start| v >= start)
+            {
+                let all = guard_filled(view.blocks(), true, grant);
+                let choices = guard_filled(view.len(), NONE, grant);
+                incoming_index = Some(incoming(view, &all, &choices, grant)?);
+            }
+            let start = edges.len();
+            if trace_inputs(view, v, op, incoming_index.as_ref(), &mut edges).is_none()
+                || edges.get(start..).ok_or_else(invalid)?.iter().any(|&child| to_idx(child) >= view.len())
+            {
+                // A childless non-FuncAddr node invalidates every dependent proof.
+                edges.truncate(start);
+            }
+            for child in edges.get_mut(start..).ok_or_else(invalid)? {
+                *child = intern(*child, &mut values).ok_or_else(invalid)?;
+            }
+            let Ok(end) = u32::try_from(edges.len()) else {
+                return Err(SimplifyError::Refused { inst: to_idx(v), what: "defunc trace exceeds u32 edge limit" });
+            };
+            offsets.push(end);
+            i += 1;
+        }
+
+        let children = |n: usize| {
+            let start = to_idx(*offsets.get(n)?);
+            let end = to_idx(*offsets.get(n.checked_add(1)?)?);
+            edges.get(start..end)
+        };
+        let order = crate::lto::tarjan_sccs(values.len(), &offsets, &edges, alloc);
+        let mut component = guard_filled(values.len(), NONE, grant);
+        let mut seen = guard_filled(view.refs.len(), NONE, grant);
+        ranges.resize(values.len(), 0..0);
+        for k in 0..order.len() {
+            let members = order.component(k);
+            let stamp = u32_of(k);
+            for &id in members {
+                *component.get_mut(to_idx(id)).ok_or_else(invalid)? = stamp;
+            }
+            // Freeze chains and single-predecessor parameters share their
+            // child's slice, including a failed or over-cap proof.
+            if let &[id] = members {
+                let n = to_idx(id);
+                if let &[child] = children(n).ok_or_else(invalid)? {
+                    let targets = ranges.get(to_idx(child)).ok_or_else(invalid)?.clone();
+                    *ranges.get_mut(n).ok_or_else(invalid)? = targets;
+                    continue;
+                }
+            }
+            let base = refs.len();
+            let mut closed = true;
+            'members: for &id in members {
+                let n = to_idx(id);
+                let vi = to_idx(*values.get(n).ok_or_else(invalid)?);
+                let inputs = children(n).ok_or_else(invalid)?;
+                if inputs.is_empty() {
+                    let r = RefId(at(view.data, vi, NONE));
+                    if view.op(vi) != Op::FuncAddr || !is_valid_func_ref(view, r) {
+                        closed = false;
+                        break;
+                    }
+                    // A leaf is necessarily a singleton SCC.
+                    refs.push(r);
+                }
+                for &input in inputs {
+                    let child = to_idx(input);
+                    if *component.get(child).ok_or_else(invalid)? == stamp {
+                        continue;
+                    }
+                    let targets = ranges.get(child).ok_or_else(invalid)?.clone();
+                    if targets.is_empty() {
+                        closed = false;
+                        break 'members;
+                    }
+                    for pos in targets {
+                        let r = *refs.get(pos).ok_or_else(invalid)?;
+                        let mark = seen.get_mut(r.index()).ok_or_else(invalid)?;
+                        if *mark != stamp {
+                            if refs.len() - base == cap {
+                                closed = false;
+                                break 'members;
+                            }
+                            *mark = stamp;
+                            refs.push(r);
+                        }
+                    }
+                }
+            }
+            if !closed {
+                refs.truncate(base);
+            }
+            refs.get_mut(base..).ok_or_else(invalid)?.sort_unstable();
+            for &id in members {
+                *ranges.get_mut(to_idx(id)).ok_or_else(invalid)? = base..refs.len();
+            }
+        }
+        Ok(Self { node, ranges, refs })
+    }
+}
+
+fn trace_inputs(
+    view: &View<'_>,
+    v: u32,
+    op: Op,
+    incoming_index: Option<&Incoming<'_>>,
+    edges: &mut GuardedVec<'_, u32>,
+) -> Option<()> {
+    let vi = to_idx(v);
+    if op == Op::Freeze {
+        edges.push(*view.data.get(vi)?);
+    } else if op == Op::Select {
+        let start = to_idx(*view.data.get(vi)?);
+        edges.push(*view.extra.get(start.checked_add(1)?)?);
+        edges.push(*view.extra.get(start.checked_add(2)?)?);
+    } else if op == Op::Param {
+        let block = view.block_starts.partition_point(|&start| start <= v).checked_sub(1)?;
+        if block == 0 {
+            return None;
+        }
+        let ordinal = vi.checked_sub(to_idx(*view.block_starts.get(block)?))?;
+        let incoming = incoming_index?;
+        if !*incoming.targets_only.get(block)? {
+            return None;
+        }
+        for &start in incoming.edges_into(block) {
+            let start = to_idx(start);
+            if ordinal >= to_idx(*view.extra.get(start.checked_sub(1)?)?) {
                 return None;
             }
-            if !out_callees.contains(&r) {
-                if out_callees.len() >= max_targets {
-                    return None;
-                }
-                out_callees.push(r);
-            }
-            out_callees.sort_unstable();
-            return Some(sig_id);
-        }
-        Op::Freeze | Op::Select | Op::Param => {}
-        _ => return None,
-    }
-
-    let blocks = view.blocks();
-    // Lazily populated only if the backward trace actually encounters an `Op::Param`.
-    let mut inst_block: Vec<u32, A> = Vec::new_in(alloc);
-    let mut pred_head: Vec<u32, A> = Vec::new_in(alloc);
-    let mut pred_edges: Vec<(u32, u32), A> = Vec::new_in(alloc);
-
-    let mut visited = filled(view.len(), false, &alloc);
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(16, alloc);
-    work.push(fp_val);
-    let mut steps = 0usize;
-    let step_budget = view.len().saturating_mul(2).max(64);
-
-    while let Some(v) = work.pop() {
-        steps = steps.saturating_add(1);
-        if steps > step_budget {
-            return None;
-        }
-        let vi = to_idx(v);
-        if vi >= view.len() {
-            return None;
-        }
-        if at(&visited, vi, false) {
-            continue;
-        }
-        set_at(&mut visited, vi, true);
-
-        match view.op(vi) {
-            Op::FuncAddr => {
-                let r = RefId(at(view.data, vi, NONE));
-                if !is_valid_func_ref(view, r) {
-                    return None;
-                }
-                if !out_callees.contains(&r) {
-                    if out_callees.len() >= max_targets {
-                        return None;
-                    }
-                    out_callees.push(r);
-                }
-            }
-            Op::Freeze => {
-                let inner = at(view.data, vi, NONE);
-                work.push(inner);
-            }
-            Op::Select => {
-                let s_at = to_idx(at(view.data, vi, 0));
-                let t_val = *view.extra.get(s_at.checked_add(1)?)?;
-                let f_val = *view.extra.get(s_at.checked_add(2)?)?;
-                work.push(t_val);
-                work.push(f_val);
-            }
-            Op::Param => {
-                if vi < view.params(Block(0)).end {
-                    // Entry block parameters are unknown external inputs; reject before
-                    // allocating `inst_block` or scanning terminators for predecessor edges.
-                    return None;
-                }
-                if inst_block.is_empty() {
-                    inst_block = filled(view.len(), NONE, &alloc);
-                    for blk in 0..blocks {
-                        let range = view.block(Block(u32_of(blk)));
-                        for inst in range {
-                            set_at(&mut inst_block, inst, u32_of(blk));
-                        }
-                    }
-                    pred_head = filled(blocks, NONE, &alloc);
-                    pred_edges.reserve(blocks.saturating_mul(2));
-                    for pb in (0..blocks).rev() {
-                        let pb_u32 = u32_of(pb);
-                        crate::cfg::for_each_succ(view, pb_u32, |succ| {
-                            let si = to_idx(succ);
-                            if si < blocks {
-                                let prev = at(&pred_head, si, NONE);
-                                if prev == NONE
-                                    || pred_edges.get(to_idx(prev)).is_none_or(|&(p, _)| p != pb_u32)
-                                {
-                                    let edge_idx = u32_of(pred_edges.len());
-                                    pred_edges.push((pb_u32, prev));
-                                    set_at(&mut pred_head, si, edge_idx);
-                                }
-                            }
-                        });
-                    }
-                }
-                let b = at(&inst_block, vi, NONE);
-                if b == NONE || b == 0 {
-                    // Entry block parameters are unknown external inputs.
-                    return None;
-                }
-                let b_range = view.block(Block(b));
-                let param_ordinal = vi.checked_sub(b_range.start)?;
-                let mut found_pred = false;
-                let mut all_targets_ok = true;
-                let mut edge_cur = at(&pred_head, to_idx(b), NONE);
-                while edge_cur != NONE {
-                    let Some(&(pred_b, next_edge)) = pred_edges.get(to_idx(edge_cur)) else {
-                        break;
-                    };
-                    let term = view.terminator(Block(pred_b));
-                    if !collect_incoming_param_args(
-                        view,
-                        term,
-                        b,
-                        param_ordinal,
-                        &mut work,
-                        &mut found_pred,
-                    ) {
-                        all_targets_ok = false;
-                        break;
-                    }
-                    edge_cur = next_edge;
-                }
-                if !all_targets_ok || !found_pred {
-                    return None;
-                }
-            }
-            _ => return None,
+            edges.push(*view.extra.get(start.checked_add(ordinal)?)?);
         }
     }
+    Some(())
+}
 
-    if out_callees.is_empty() {
+struct Plan<'a, 's> {
+    site: DefuncSite<'a>,
+    cands: GuardedVec<'s, RefId>,
+    tag_arms: GuardedVec<'s, u32>,
+    direct: bool,
+}
+
+fn plan_site<'a, 's>(
+    view: &View<'_>,
+    site: DefuncSite<'a>,
+    arm_by_ref: &mut [(u32, u32)],
+    grant: Alloc<'s>,
+) -> Option<Plan<'a, 's>> {
+    let ci = to_idx(site.call_inst);
+    if view.op(ci) != Op::CallIndirect || site.candidates.is_empty() {
         return None;
     }
-    out_callees.sort_unstable();
-    Some(sig_id)
-}
+    let extra_at = to_idx(*view.data.get(ci)?);
+    let fp_val = *view.extra.get(extra_at)?;
+    if SigId(*view.extra.get(extra_at.checked_add(1)?)?) != site.sig {
+        return None;
+    }
+    let argc = to_idx(*view.extra.get(extra_at.checked_add(2)?)?);
+    if extra_at.checked_add(3)?.checked_add(argc)? > view.extra.len() {
+        return None;
+    }
 
-/// Inspects terminator `term` for any edge targeting `dst_blk`: pushes the `param_ordinal`-th
-/// block argument onto `work`. Returns `false` if a non-argument edge targets `dst_blk`.
-fn collect_incoming_param_args<A: Allocator>(
-    view: &View<'_>,
-    term: usize,
-    dst_blk: u32,
-    param_ordinal: usize,
-    work: &mut Vec<u32, A>,
-    found_pred: &mut bool,
-) -> bool {
-    let fields = match view.op(term).info().layout {
-        Layout::Data(Field::Block) => {
-            return at(view.data, term, NONE) != dst_blk;
+    // Explicit tags name positions in the original candidate list, including duplicates.
+    if let Some(tag) = site.tag {
+        if tag.index() >= view.len() || u32::try_from(site.candidates.len()).is_err() {
+            return None;
         }
-        Layout::Extra(fields) => fields,
-        _ => return true,
-    };
-
-    let words = view.extra;
-    let mut cursor = to_idx(at(view.data, term, 0));
-    let mut scrutinee: Option<u32> = None;
-
-    for &field in fields {
-        match field {
-            Field::Value => {
-                scrutinee = words.get(cursor).copied();
-                cursor = cursor.saturating_add(1);
-            }
-            Field::Block => {
-                if at(words, cursor, NONE) == dst_blk {
-                    return false;
-                }
-                cursor = cursor.saturating_add(1);
-            }
-            Field::Imm
-            | Field::Offset
-            | Field::IntCond
-            | Field::FloatCond
-            | Field::Rmw
-            | Field::Ref
-            | Field::Sig
-            | Field::Slot
-            | Field::Intrinsic
-            | Field::Asm => cursor = cursor.saturating_add(1),
-            Field::Target => {
-                let target_blk = at(words, cursor, NONE);
-                let n = to_idx(at(words, cursor.saturating_add(1), 0));
-                if target_blk == dst_blk {
-                    if param_ordinal >= n {
-                        return false;
-                    }
-                    let arg = at(words, cursor.saturating_add(2).saturating_add(param_ordinal), NONE);
-                    work.push(arg);
-                    *found_pred = true;
-                }
-                cursor = cursor.saturating_add(2).saturating_add(n);
-            }
-            Field::Values | Field::Mask => {
-                let n = to_idx(at(words, cursor, 0));
-                cursor = cursor.saturating_add(1).saturating_add(n);
-            }
-            Field::Blocks => {
-                let n = to_idx(at(words, cursor, 0));
-                for k in 0..n {
-                    if at(words, cursor.saturating_add(1).saturating_add(k), NONE) == dst_blk {
-                        return false;
-                    }
-                }
-                cursor = cursor.saturating_add(1).saturating_add(n);
-            }
-            Field::Const => {
-                let w = to_idx(Ty(at(view.tys, term, 0)).const_words());
-                cursor = cursor.saturating_add(w);
-            }
-            Field::Cases => {
-                let width = scrutinee
-                    .map_or(0, |s| to_idx(Ty(at(view.tys, to_idx(s), 0)).const_words()));
-                let count = to_idx(at(words, cursor, 0));
-                cursor = cursor.saturating_add(1);
-                for _ in 0..count {
-                    cursor = cursor.saturating_add(width);
-                    let target_blk = at(words, cursor, NONE);
-                    let n = to_idx(at(words, cursor.saturating_add(1), 0));
-                    if target_blk == dst_blk {
-                        if param_ordinal >= n {
-                            return false;
-                        }
-                        let arg =
-                            at(words, cursor.saturating_add(2).saturating_add(param_ordinal), NONE);
-                        work.push(arg);
-                        *found_pred = true;
-                    }
-                    cursor = cursor.saturating_add(2).saturating_add(n);
-                }
-            }
-        }
-    }
-    true
-}
-
-/// Defunctionalizes a single `Op::CallIndirect` site.
-fn defunc_one<A: Allocator + Copy>(
-    view: View<'_>,
-    site: DefuncSite<'_>,
-    alloc: A,
-) -> Result<(Func<A>, DefuncStats, bool), SimplifyError> {
-    let ci = to_idx(site.call_inst);
-    if ci >= view.len() || view.op(ci) != Op::CallIndirect {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    }
-
-    // Deduplicate valid `RefKind::Func` candidates in O(K) while preserving caller tag order (`0..K`)!
-    // Preserving order is essential when `site.tag = Some(tag_val)` indexes `candidates[tag]`.
-    let mut cands: Vec<RefId, A> = Vec::with_capacity_in(site.candidates.len(), alloc);
-    if let &[only] = site.candidates {
-        if !is_valid_func_ref(&view, only) {
-            return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-        }
-        cands.push(only);
-    } else if !site.candidates.is_empty() {
-        let mut seen_refs = filled(view.refs.len(), false, &alloc);
-        for &r in site.candidates {
-            if !is_valid_func_ref(&view, r) {
-                return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-            }
-            let ri = to_idx(r.0);
-            if !at(&seen_refs, ri, false) {
-                set_at(&mut seen_refs, ri, true);
-                cands.push(r);
-            }
-        }
-    }
-    if cands.is_empty() {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    }
-
-    // Validate signature & argument slice of `CallIndirect`.
-    let extra_at = to_idx(at(view.data, ci, 0));
-    let Some(&fp_val) = view.extra.get(extra_at) else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    };
-    let Some(&sig_word) = view.extra.get(extra_at.saturating_add(1)) else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    };
-    if SigId(sig_word) != site.sig {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    }
-    let Some(&argc_u32) = view.extra.get(extra_at.saturating_add(2)) else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    };
-    let argc = to_idx(argc_u32);
-    let args_start = extra_at.saturating_add(3);
-    let Some(args_end) = args_start.checked_add(argc) else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    };
-    if args_end > view.extra.len() {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    }
-
-    // Fast path 1: `K == 1` -> zero-branch direct `Op::Call` devirtualization in place!
-    // `Op::CallIndirect` and `Op::Call` share identical `extra` layout length
-    // (`[fn_ptr|callee_ref, sig_id, argc, args...]`).
-    if cands.len() == 1 {
-        let mut func = view.to_func_in(alloc);
-        set_at(&mut func.extra, extra_at, cands[0].0);
-        set_at(&mut func.ops, ci, Op::Call.to_byte());
-        verify::verify_in(func.view(), alloc).map_err(SimplifyError::Verify)?;
-        let stats = DefuncStats {
-            sites_analyzed: 0,
-            sites_devirt_direct: 1,
-            sites_defunctionalized: 0,
-            indirect_calls_eliminated: 1,
-            direct_calls_emitted: 1,
-            switch_arms_emitted: 0,
-        };
-        return Ok((func, stats, true));
-    }
-
-    // Validate explicit tag type if supplied.
-    let explicit_tag_ty: Option<(Value, Ty)> = if let Some(tag_v) = site.tag {
-        let ti = to_idx(tag_v.0);
-        if ti >= view.len() {
-            return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-        }
-        let ty = Ty(at(view.tys, ti, 0));
+        let ty = view.ty(tag);
         if !ty.is_scalar() || !ty.is_int() {
-            return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+            return None;
         }
-        Some((tag_v, ty))
-    } else {
-        None
-    };
-
-    // Locate the block containing `ci`.
-    let blocks = view.blocks();
-    let mut split_blk = None;
-    for b in 0..blocks {
-        let r = view.block(Block(u32_of(b)));
-        if ci >= r.start && ci < r.end {
-            split_blk = Some(b);
-            break;
+        let bits = ty.bits(view.head.ptr_bits);
+        if bits < 32 && site.candidates.len() > (1usize << bits) {
+            return None;
         }
     }
-    let Some(split_b) = split_blk else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-    };
-
-    let ret_ty = Ty(at(view.tys, ci, 0));
-    let call_flags = Flags(at(view.flags, ci, 0));
-    let k_count = cands.len();
-    let has_separate_default = !matches!(site.default_policy, ClosedDefault::LastCandidate);
-    // New blocks inserted right after `split_b`:
-    //   `split_b + 1 .. split_b + 1 + k_count`: direct `Op::Call` arms `0..K`
-    //   optional `default_blk` (for `Trap` or `ColdIndirectFallback`)
-    //   `merge_blk` (tail of `split_b` after `ci`)
-    let extra_blks = k_count
-        .saturating_add(usize::from(has_separate_default))
-        .saturating_add(1);
-    let first_arm_blk = u32_of(split_b.saturating_add(1));
-    let default_blk = if has_separate_default {
-        u32_of(split_b.saturating_add(1).saturating_add(k_count))
-    } else {
-        u32_of(split_b.saturating_add(k_count)) // routes directly to `arm_{K-1}`!
-    };
-    let merge_blk = u32_of(split_b.saturating_add(extra_blks));
-
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    for b in 0..blocks {
-        if b <= split_b {
-            blk_map.push(u32_of(b));
-        } else {
-            blk_map.push(u32_of(b.saturating_add(extra_blks)));
+    // Unique instruction stamps avoid clearing a reference-sized map per site.
+    let mut cands = scratch_vec(site.candidates.len().min(view.refs.len()), grant);
+    let mut tag_arms = scratch_vec(0, grant);
+    for &r in site.candidates {
+        if !is_valid_func_ref(view, r) {
+            return None;
+        }
+        let entry = arm_by_ref.get_mut(r.index())?;
+        if entry.0 != site.call_inst {
+            *entry = (site.call_inst, u32_of(cands.len()));
+            cands.push(r);
+        }
+        if site.tag.is_some() {
+            tag_arms.push(entry.1);
         }
     }
+    let unconditional = match site.default_policy {
+        ClosedDefault::LastCandidate => true,
+        ClosedDefault::ColdIndirectFallback => false,
+        ClosedDefault::Trap => {
+            let fp = to_idx(fp_val);
+            fp < view.len() && view.op(fp) == Op::FuncAddr && *view.data.get(fp)? == cands.first()?.0
+        }
+    };
+    let direct = cands.len() == 1 && site.tag.is_none() && unconditional;
+    Some(Plan { site, cands, tag_arms, direct })
+}
 
-    let mut func = view.to_func_in(alloc);
+// Indirect and direct calls have identical extra layouts except for word zero.
+fn make_direct<A: Allocator>(
+    func: &mut Func<A>,
+    inst: usize,
+    candidates: &[RefId],
+) -> Result<(), SimplifyError> {
+    let invalid = || SimplifyError::Refused { inst, what: "invalid direct call plan" };
+    let [callee] = candidates else { return Err(invalid()) };
+    let start = to_idx(*func.data.get(inst).ok_or_else(invalid)?);
+    *func.extra.get_mut(start).ok_or_else(invalid)? = callee.0;
+    *func.ops.get_mut(inst).ok_or_else(invalid)? = Op::Call.to_byte();
+    Ok(())
+}
+
+fn emit_batch<A: Allocator + Copy>(
+    view: View<'_>,
+    plans: &[Plan<'_, '_>],
+    blk_map: &[u32],
+    mut func: Func<A>,
+    alloc: A,
+) -> Result<Func<A>, SimplifyError> {
     func.ops.clear();
     func.flags.clear();
     func.tys.clear();
@@ -705,8 +594,10 @@ fn defunc_one<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(view.len(), NONE, &alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut val_map = guard_filled(view.len(), NONE, grant);
+    let mut fixups: GuardedVec<'_, ValFixup> = scratch_vec(0, grant);
 
     let push_inst = |f: &mut Func<A>, op: Op, fl: Flags, ty: Ty, data: u32, loc: u32| -> u32 {
         let idx = u32_of(f.ops.len());
@@ -719,205 +610,214 @@ fn defunc_one<A: Allocator + Copy>(
         idx
     };
 
-    for b in 0..blocks {
+    let mut pending = plans.iter().peekable();
+    for b in 0..view.blocks() {
         func.block_starts.push(u32_of(func.ops.len()));
         func.block_kinds.push(at(view.block_kinds, b, 0));
-        let range = view.block(Block(u32_of(b)));
-
-        if b != split_b {
-            for inst in range {
+        for ci in view.block(Block(u32_of(b))) {
+            let invalid = || SimplifyError::Refused { inst: ci, what: "invalid defunc call plan" };
+            let split = pending.next_if(|plan| to_idx(plan.site.call_inst) == ci);
+            let Some(plan) = split.filter(|p| !p.direct) else {
                 let mapped = copy_remapped_with_fixups(
                     &view,
-                    inst,
+                    ci,
                     &val_map,
-                    Some(&blk_map),
+                    Some(blk_map),
                     &mut func,
                     &mut fixups,
                 );
-                set_at(&mut val_map, inst, mapped);
-            }
-            continue;
-        }
-
-        // Emit instructions strictly before `ci` in `split_b`.
-        for inst in range.start..ci {
-            let mapped = copy_remapped_with_fixups(
-                &view,
-                inst,
-                &val_map,
-                Some(&blk_map),
-                &mut func,
-                &mut fixups,
-            );
-            set_at(&mut val_map, inst, mapped);
-        }
-
-        let loc = at(view.locs, ci, 0);
-        let fp_emit = EmitVal::resolve(&val_map, fp_val);
-        let mut args_emit: Vec<EmitVal, A> = Vec::with_capacity_in(argc, alloc);
-        for k in 0..argc {
-            let old_arg = at(view.extra, args_start.saturating_add(k), 0);
-            args_emit.push(EmitVal::resolve(&val_map, old_arg));
-        }
-
-        // Determine scrutinee tag value & type for `Op::Switch`.
-        let (scrutinee_emit, scrutinee_ty) = if let Some((tag_v, tag_ty)) = explicit_tag_ty {
-            (EmitVal::resolve(&val_map, tag_v.0), tag_ty)
-        } else {
-            // Derive dense `i32` tag `0..K` (sentinel `K` if unmatched) branchlessly from `fp`!
-            let sentinel = push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I32, u32_of(k_count), loc);
-            let mut cur_tag = sentinel;
-            for (k, &callee) in cands.iter().enumerate() {
-                let addr_k = push_inst(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee.0, loc);
-                let cmp_at = u32_of(func.extra.len());
-                func.extra.push(int_cond_word(IntCond::Eq));
-                push_emit_val(&mut func, fp_emit, &mut fixups);
-                func.extra.push(addr_k);
-                let eq_k = push_inst(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
-                let k_const =
-                    push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I32, u32_of(k), loc);
-                let sel_at = u32_of(func.extra.len());
-                func.extra.push(eq_k);
-                func.extra.push(k_const);
-                func.extra.push(cur_tag);
-                cur_tag = push_inst(&mut func, Op::Select, Flags::NONE, Ty::I32, sel_at, loc);
-            }
-            (EmitVal::New(cur_tag), Ty::I32)
-        };
-
-        // Emit dense `Op::Switch(scrutinee, default_blk(), cases)` terminating `split_b`!
-        let explicit_cases = if has_separate_default {
-            k_count
-        } else {
-            k_count.saturating_sub(1)
-        };
-        let case_words = to_idx(scrutinee_ty.const_words());
-        let sw_extra = u32_of(func.extra.len());
-        push_emit_val(&mut func, scrutinee_emit, &mut fixups);
-        // Default target: `default_blk()` (0 args).
-        func.extra.push(default_blk);
-        func.extra.push(0);
-        // Case list: `count`, then `(case_val_words..., arm_k_blk, 0)` for `k in 0..explicit_cases`.
-        func.extra.push(u32_of(explicit_cases));
-        for k in 0..explicit_cases {
-            // Little-endian words of `k`: low word is `u32_of(k)`, upper words are `0`.
-            func.extra.push(u32_of(k));
-            for _ in 1..case_words {
-                func.extra.push(0);
-            }
-            func.extra.push(first_arm_blk.saturating_add(u32_of(k)));
-            func.extra.push(0);
-        }
-        push_inst(&mut func, Op::Switch, Flags::NONE, Ty::NONE, sw_extra, loc);
-
-        // Emit `K` direct `Op::Call` arms (`arm_0 .. arm_{K-1}`)!
-        for &callee in &cands {
-            func.block_starts.push(u32_of(func.ops.len()));
-            func.block_kinds.push(BlockKind::Normal.to_byte());
-            let call_extra = u32_of(func.extra.len());
-            func.extra.push(callee.0);
-            func.extra.push(site.sig.0);
-            func.extra.push(argc_u32);
-            for &a in &args_emit {
-                push_emit_val(&mut func, a, &mut fixups);
-            }
-            let call_res = push_inst(&mut func, Op::Call, call_flags, ret_ty, call_extra, loc);
-            let j_extra = u32_of(func.extra.len());
-            func.extra.push(merge_blk);
-            if ret_ty != Ty::NONE {
-                func.extra.push(1);
-                func.extra.push(call_res);
+                *val_map.get_mut(ci).ok_or_else(invalid)? = mapped;
+                continue;
+            };
+            let site = plan.site;
+            let cands = plan.cands.as_slice();
+            let k_count = cands.len();
+            let tag_count = if site.tag.is_some() { plan.tag_arms.len() } else { k_count };
+            let last_tag = tag_count.checked_sub(1).ok_or_else(invalid)?;
+            let arm_for = |tag: usize| {
+                if site.tag.is_some() {
+                    plan.tag_arms.get(tag).copied().ok_or_else(invalid)
+                } else {
+                    let Ok(word) = u32::try_from(tag) else { return Err(invalid()) };
+                    Ok(word)
+                }
+            };
+            let has_separate_default = site.default_policy != ClosedDefault::LastCandidate;
+            let first_arm_blk = u32_of(func.block_starts.len());
+            let after_arms = first_arm_blk.saturating_add(u32_of(k_count));
+            let default_blk = if has_separate_default {
+                after_arms
             } else {
+                first_arm_blk.saturating_add(arm_for(last_tag)?)
+            };
+            let merge_blk = after_arms.saturating_add(u32::from(has_separate_default));
+            let explicit_tag_ty = site.tag.map(|tag| (tag, view.ty(tag)));
+            let ret_ty = Ty(*view.tys.get(ci).ok_or_else(invalid)?);
+            let call_flags = Flags(*view.flags.get(ci).ok_or_else(invalid)?);
+            let extra_at = to_idx(*view.data.get(ci).ok_or_else(invalid)?);
+            let call = view.extra.get(extra_at..).ok_or_else(invalid)?;
+            let [fp, _, count, tail @ ..] = call else { return Err(invalid()) };
+            let (fp_val, argc_u32) = (*fp, *count);
+            let args = tail.get(..to_idx(argc_u32)).ok_or_else(invalid)?;
+            let loc = at(view.locs, ci, 0);
+            let fp_emit = EmitVal::resolve(&val_map, fp_val);
+            let mut args_emit = scratch_vec(args.len(), grant);
+            for &old_arg in args {
+                args_emit.push(EmitVal::resolve(&val_map, old_arg));
+            }
+
+            // Determine scrutinee tag value & type for `Op::Switch`.
+            let (scrutinee_emit, scrutinee_ty) = if let Some((tag_v, tag_ty)) = explicit_tag_ty {
+                (EmitVal::resolve(&val_map, tag_v.0), tag_ty)
+            } else {
+                // Derive dense `i32` tag `0..K` (sentinel `K` if unmatched) branchlessly from `fp`!
+                let sentinel = push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I32, u32_of(k_count), loc);
+                let mut cur_tag = sentinel;
+                for (k, &callee) in cands.iter().enumerate() {
+                    let addr_k = push_inst(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee.0, loc);
+                    let cmp_at = u32_of(func.extra.len());
+                    func.extra.push(int_cond_word(IntCond::Eq));
+                    push_emit_val(&mut func, fp_emit, &mut fixups);
+                    func.extra.push(addr_k);
+                    let eq_k = push_inst(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
+                    let k_const =
+                        push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I32, u32_of(k), loc);
+                    let sel_at = u32_of(func.extra.len());
+                    func.extra.push(eq_k);
+                    func.extra.push(k_const);
+                    func.extra.push(cur_tag);
+                    cur_tag = push_inst(&mut func, Op::Select, Flags::NONE, Ty::I32, sel_at, loc);
+                }
+                (EmitVal::New(cur_tag), Ty::I32)
+            };
+
+            // Emit dense `Op::Switch(scrutinee, default_blk(), cases)` terminating the current block.
+            let explicit_cases = if has_separate_default {
+                tag_count
+            } else {
+                last_tag
+            };
+            let case_words = to_idx(scrutinee_ty.const_words());
+            let sw_extra = u32_of(func.extra.len());
+            push_emit_val(&mut func, scrutinee_emit, &mut fixups);
+            // Default target: `default_blk()` (0 args).
+            func.extra.push(default_blk);
+            func.extra.push(0);
+            // Case list: `count`, then `(case_val_words..., arm_k_blk, 0)` for `k in 0..explicit_cases`.
+            func.extra.push(u32_of(explicit_cases));
+            for k in 0..explicit_cases {
+                // Little-endian words of `k`: low word is `u32_of(k)`, upper words are `0`.
+                func.extra.push(u32_of(k));
+                for _ in 1..case_words {
+                    func.extra.push(0);
+                }
+                func.extra.push(first_arm_blk.saturating_add(arm_for(k)?));
                 func.extra.push(0);
             }
-            push_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, j_extra, loc);
-        }
+            push_inst(&mut func, Op::Switch, Flags::NONE, Ty::NONE, sw_extra, loc);
 
-        // Emit optional default block (`Trap` or `ColdIndirectFallback`).
-        match site.default_policy {
-            ClosedDefault::Trap => {
+            // Emit `K` direct `Op::Call` arms (`arm_0 .. arm_{K-1}`)!
+            for &callee in cands {
                 func.block_starts.push(u32_of(func.ops.len()));
-                func.block_kinds.push(BlockKind::Cold.to_byte());
-                push_inst(
-                    &mut func,
-                    Op::Trap,
-                    Flags::NONE,
-                    Ty::NONE,
-                    DEFUNC_INVALID_TAG_TRAP,
-                    loc,
-                );
-            }
-            ClosedDefault::ColdIndirectFallback => {
-                func.block_starts.push(u32_of(func.ops.len()));
-                func.block_kinds.push(BlockKind::Cold.to_byte());
-                let slow_extra = u32_of(func.extra.len());
-                push_emit_val(&mut func, fp_emit, &mut fixups);
+                func.block_kinds.push(BlockKind::Normal.to_byte());
+                let call_extra = u32_of(func.extra.len());
+                func.extra.push(callee.0);
                 func.extra.push(site.sig.0);
                 func.extra.push(argc_u32);
-                for &a in &args_emit {
+                for &a in args_emit.iter() {
                     push_emit_val(&mut func, a, &mut fixups);
                 }
-                let slow_res = push_inst(
-                    &mut func,
-                    Op::CallIndirect,
-                    Flags(call_flags.0 | Flags::COLD.0),
-                    ret_ty,
-                    slow_extra,
-                    loc,
-                );
+                let call_res = push_inst(&mut func, Op::Call, call_flags, ret_ty, call_extra, loc);
                 let j_extra = u32_of(func.extra.len());
                 func.extra.push(merge_blk);
                 if ret_ty != Ty::NONE {
                     func.extra.push(1);
-                    func.extra.push(slow_res);
+                    func.extra.push(call_res);
                 } else {
                     func.extra.push(0);
                 }
                 push_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, j_extra, loc);
             }
-            ClosedDefault::LastCandidate => {}
-        }
 
-        // Emit `merge_blk`: receives the call result via `Op::Param` and runs the rest of `split_b`.
-        func.block_starts.push(u32_of(func.ops.len()));
-        func.block_kinds.push(BlockKind::Normal.to_byte());
-        if ret_ty != Ty::NONE {
-            let merged_val = push_inst(&mut func, Op::Param, Flags::NONE, ret_ty, 0, loc);
-            set_at(&mut val_map, ci, merged_val);
-        }
-        for inst in ci.saturating_add(1)..range.end {
-            let mapped = copy_remapped_with_fixups(
-                &view,
-                inst,
-                &val_map,
-                Some(&blk_map),
-                &mut func,
-                &mut fixups,
-            );
-            set_at(&mut val_map, inst, mapped);
+            // Emit optional default block (`Trap` or `ColdIndirectFallback`).
+            match site.default_policy {
+                ClosedDefault::Trap => {
+                    func.block_starts.push(u32_of(func.ops.len()));
+                    func.block_kinds.push(BlockKind::Cold.to_byte());
+                    push_inst(
+                        &mut func,
+                        Op::Trap,
+                        Flags::NONE,
+                        Ty::NONE,
+                        DEFUNC_INVALID_TAG_TRAP,
+                        loc,
+                    );
+                }
+                ClosedDefault::ColdIndirectFallback => {
+                    func.block_starts.push(u32_of(func.ops.len()));
+                    func.block_kinds.push(BlockKind::Cold.to_byte());
+                    let slow_extra = u32_of(func.extra.len());
+                    push_emit_val(&mut func, fp_emit, &mut fixups);
+                    func.extra.push(site.sig.0);
+                    func.extra.push(argc_u32);
+                    for &a in args_emit.iter() {
+                        push_emit_val(&mut func, a, &mut fixups);
+                    }
+                    let slow_res = push_inst(
+                        &mut func,
+                        Op::CallIndirect,
+                        Flags(call_flags.0 | Flags::COLD.0),
+                        ret_ty,
+                        slow_extra,
+                        loc,
+                    );
+                    let j_extra = u32_of(func.extra.len());
+                    func.extra.push(merge_blk);
+                    if ret_ty != Ty::NONE {
+                        func.extra.push(1);
+                        func.extra.push(slow_res);
+                    } else {
+                        func.extra.push(0);
+                    }
+                    push_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, j_extra, loc);
+                }
+                ClosedDefault::LastCandidate => {}
+            }
+
+            // Emit `merge_blk`: receives the call result via `Op::Param` and continues the original block.
+            func.block_starts.push(u32_of(func.ops.len()));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
+            if ret_ty != Ty::NONE {
+                let merged_val = push_inst(&mut func, Op::Param, Flags::NONE, ret_ty, 0, loc);
+                *val_map.get_mut(ci).ok_or_else(invalid)? = merged_val;
+            }
         }
     }
-
     apply_val_fixups(&mut func, &val_map, &fixups, "an unresolved defunc value fixup")?;
-    verify::verify_in(func.view(), alloc).map_err(SimplifyError::Verify)?;
-
-    let eliminated_indirect = !matches!(site.default_policy, ClosedDefault::ColdIndirectFallback);
-    let stats = DefuncStats {
-        sites_analyzed: 0,
-        sites_devirt_direct: 0,
-        sites_defunctionalized: 1,
-        indirect_calls_eliminated: u32::from(eliminated_indirect),
-        direct_calls_emitted: u32_of(k_count),
-        switch_arms_emitted: u32_of(k_count),
-    };
-    Ok((func, stats, true))
+    // A later block may define the pointer. Replace it only after all pending
+    // operand fixups have written their final value numbers.
+    for plan in plans {
+        if plan.direct {
+            let inst = to_idx(plan.site.call_inst);
+            let mapped = *val_map.get(inst).ok_or(SimplifyError::Refused {
+                inst, what: "missing defunc call mapping",
+            })?;
+            make_direct(&mut func, to_idx(mapped), &plan.cands)?;
+        }
+    }
+    Ok(func)
 }
 
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
 
-    use super::*;
+    use super::{
+        Allocator, BlockKind, ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DEFUNC_INVALID_TAG_TRAP,
+        DefuncSite, Flags, Func, Op, RefId, RefKind, Ty, View, defunctionalize,
+        defunctionalize_auto,
+    };
+    use crate::tests::must_ok;
     use crate::{
         body::{Bodies, BodyId, Datum, DatumId, Target},
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -949,7 +849,7 @@ mod tests {
         let prod = b.binary(Op::Mul, Flags::NONE, x, km);
         let res = b.binary(Op::Add, Flags::NONE, prod, ka);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     /// Builds a void closure body `fn(dst: ptr, x: i64) { *dst = x + delta }`.
@@ -970,7 +870,7 @@ mod tests {
         let v = b.binary(Op::Add, Flags::NONE, x, d);
         b.store(Flags::NONE, v, dst, 0, MemAttrs::aligned(3));
         b.ret(&[]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     struct ClosureProg<A: Allocator> {
@@ -1032,7 +932,7 @@ mod tests {
         let fp = b.func_addr(r0);
         let call_v = b.call_indirect(Flags::NONE, fp, sig, &[x]);
         b.ret(&[call_v]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
         let prog = ClosureProg {
             refs: [(r0, C0_ID), (RefId(99), C1_ID), (RefId(98), C2_ID), (RefId(97), C3_ID)],
@@ -1046,7 +946,7 @@ mod tests {
 
         let cands = [r0];
         let site = DefuncSite::from_callee_set(call_v.0, sig, &cands);
-        let (opt, stats) = defunctionalize(orig.view(), &[site], alloc).unwrap();
+        let (opt, stats) = must_ok(defunctionalize(orig.view(), &[site], alloc));
 
         assert_eq!(stats.sites_devirt_direct, 1);
         assert_eq!(stats.sites_defunctionalized, 0);
@@ -1058,13 +958,11 @@ mod tests {
 
         for xv in [0u128, 1, 17, 1000] {
             let before =
-                eval::run_calls_in(orig.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc)
-                    .unwrap();
+                must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc));
             let after =
-                eval::run_calls_in(opt.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc)
-                    .unwrap();
+                must_ok(eval::run_calls_in(opt.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc));
             assert_eq!(before, after);
-            assert_eq!(after, Outcome::<TestHeap>::Returned(vals![Val::Int(xv * 3 + 7)]));
+            assert_eq!(after, Outcome::<TestHeap>::Returned([Val::Int(xv * 3 + 7)].to_vec_in(blaze_own::testing::TestHeap)));
         }
     }
 
@@ -1126,7 +1024,7 @@ mod tests {
         let final_v = b.binary(Op::Add, Flags::NONE, call_v, one);
         b.ret(&[final_v]);
 
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
         let prog = ClosureProg {
             refs: [(r0, C0_ID), (r1, C1_ID), (r2, C2_ID), (r3, C3_ID)],
             bodies: [
@@ -1139,8 +1037,7 @@ mod tests {
 
         // 1. Automatic closed-set discovery (`defunctionalize_auto`) traces through `Op::Param`!
         let (opt_auto, stats_auto) =
-            defunctionalize_auto(orig.view(), DEFAULT_MAX_AUTO_TARGETS, ClosedDefault::Trap, alloc)
-                .unwrap();
+            must_ok(defunctionalize_auto(orig.view(), DEFAULT_MAX_AUTO_TARGETS, ClosedDefault::Trap, alloc));
         assert_eq!(stats_auto.sites_defunctionalized, 1);
         assert_eq!(stats_auto.indirect_calls_eliminated, 1);
         assert_eq!(stats_auto.direct_calls_emitted, 4);
@@ -1152,7 +1049,7 @@ mod tests {
         let cands4 = [r0, r1, r2, r3];
         let site_last = DefuncSite::from_callee_set(call_v.0, callee_sig, &cands4)
             .with_default_policy(ClosedDefault::LastCandidate);
-        let (opt_last, stats_last) = defunctionalize(orig.view(), &[site_last], alloc).unwrap();
+        let (opt_last, stats_last) = must_ok(defunctionalize(orig.view(), &[site_last], alloc));
         assert_eq!(stats_last.sites_defunctionalized, 1);
         assert_eq!(count_op(opt_last.view(), Op::CallIndirect), 0);
         assert_eq!(count_op(opt_last.view(), Op::Trap), 0);
@@ -1162,13 +1059,11 @@ mod tests {
             for xv in [0u128, 4, 25] {
                 let args = [Val::Int(tag_v), Val::Int(xv)];
                 let before =
-                    eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, alloc).unwrap();
+                    must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, alloc));
                 let after_auto =
-                    eval::run_calls_in(opt_auto.view(), CALLER_ID, &args, FUEL, &prog, alloc)
-                        .unwrap();
+                    must_ok(eval::run_calls_in(opt_auto.view(), CALLER_ID, &args, FUEL, &prog, alloc));
                 let after_last =
-                    eval::run_calls_in(opt_last.view(), CALLER_ID, &args, FUEL, &prog, alloc)
-                        .unwrap();
+                    must_ok(eval::run_calls_in(opt_last.view(), CALLER_ID, &args, FUEL, &prog, alloc));
                 assert_eq!(before, after_auto);
                 assert_eq!(before, after_last);
             }
@@ -1200,7 +1095,7 @@ mod tests {
         let r2 = b.reference(RefKind::Func, 2);
         let call_v = b.call_indirect(Flags::NONE, fp, callee_sig, &[x]);
         b.ret(&[call_v]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
         let prog = ClosureProg {
             refs: [(r0, C0_ID), (r1, C1_ID), (r2, C2_ID), (RefId(99), C3_ID)],
@@ -1214,7 +1109,7 @@ mod tests {
 
         let cands = [r0, r1, r2];
         let site = DefuncSite::with_tag(call_v.0, callee_sig, &cands, tag);
-        let (opt, stats) = defunctionalize(orig.view(), &[site], alloc).unwrap();
+        let (opt, stats) = must_ok(defunctionalize(orig.view(), &[site], alloc));
 
         assert_eq!(stats.sites_defunctionalized, 1);
         assert_eq!(count_op(opt.view(), Op::CallIndirect), 0);
@@ -1224,28 +1119,165 @@ mod tests {
 
         let dummy_ptr = Val::Ptr { slot: Val::NO_SLOT, offset: 0 };
         for (t, expected) in [(0u128, 107u128), (1, 207), (2, 307)] {
-            let res = eval::run_calls_in(
+            let res = must_ok(eval::run_calls_in(
                 opt.view(),
                 CALLER_ID,
                 &[Val::Int(t), dummy_ptr, Val::Int(7)],
                 FUEL,
                 &prog,
                 alloc,
-            )
-            .unwrap();
-            assert_eq!(res, Outcome::<TestHeap>::Returned(vals![Val::Int(expected)]));
+            ));
+            assert_eq!(res, Outcome::<TestHeap>::Returned([Val::Int(expected)].to_vec_in(blaze_own::testing::TestHeap)));
         }
         // Out-of-range tag `3` MUST trap deterministically with `DEFUNC_INVALID_TAG_TRAP`.
-        let trapped = eval::run_calls_in(
+        let trapped = must_ok(eval::run_calls_in(
             opt.view(),
             CALLER_ID,
             &[Val::Int(3), dummy_ptr, Val::Int(7)],
             FUEL,
             &prog,
             alloc,
-        )
-        .unwrap();
+        ));
         assert_eq!(trapped, Outcome::<TestHeap>::Trapped(Trap::Code(DEFUNC_INVALID_TAG_TRAP)));
+
+        // Two tags share one call arm without renumbering the third tag.
+        let dispatch = |candidates: &[RefId], policy| {
+            let site = DefuncSite::with_tag(call_v.0, callee_sig, candidates, tag)
+                .with_default_policy(policy);
+            must_ok(defunctionalize(orig.view(), &[site], alloc)).0
+        };
+        let run = |func: &Func<TestHeap>, t| {
+            let args = [Val::Int(t), dummy_ptr, Val::Int(7)];
+            must_ok(eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc))
+        };
+        let dup = dispatch(&[r0, r0, r1], ClosedDefault::Trap);
+        assert_eq!(count_op(dup.view(), Op::Call), 2);
+        for (t, expected) in [(0, 107), (1, 107), (2, 207)] {
+            assert_eq!(run(&dup, t), Outcome::Returned([Val::Int(expected)].to_vec_in(blaze_own::testing::TestHeap)));
+        }
+        assert_eq!(run(&dup, 3), trapped);
+        let last = dispatch(&[r0, r1, r0], ClosedDefault::LastCandidate);
+        assert_eq!(run(&last, 2), Outcome::Returned([Val::Int(107)].to_vec_in(blaze_own::testing::TestHeap)));
+        let single = dispatch(&[r0, r0], ClosedDefault::Trap);
+        assert_eq!(run(&single, 2), trapped);
+        let fallback = dispatch(&[r0], ClosedDefault::ColdIndirectFallback);
+        assert_eq!(count_op(fallback.view(), Op::Switch), 1);
+        assert_eq!(count_op(fallback.view(), Op::CallIndirect), 1);
+
+        // i8 can encode exactly 256 distinct tag indices, even with a single unique arm.
+        let full = dispatch(&[r0; 256], ClosedDefault::Trap);
+        assert_eq!(run(&full, 255), Outcome::Returned([Val::Int(107)].to_vec_in(blaze_own::testing::TestHeap)));
+        let refused = dispatch(&[r0; 257], ClosedDefault::Trap);
+        assert_eq!(count_op(refused.view(), Op::CallIndirect), 1);
+        assert_eq!(count_op(refused.view(), Op::Switch), 0);
+    }
+
+    #[test]
+    fn defunc_batches_two_splits_and_a_direct_call_in_one_block() {
+        let alloc = TestHeap;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+        let caller = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(caller);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let x = b.param(Ty::I64);
+        let r0 = b.reference(RefKind::Func, 0);
+        let r1 = b.reference(RefKind::Func, 1);
+        let f0 = b.func_addr(r0);
+        let f1 = b.func_addr(r1);
+        let fp = b.select(Flags::NONE, cond, f0, f1);
+        let first = b.call_indirect(Flags::NONE, fp, sig, &[x]);
+        let middle = b.call_indirect(Flags::NONE, f0, sig, &[first]);
+        let last = b.call_indirect(Flags::NONE, fp, sig, &[middle]);
+        b.ret(&[last]);
+        let orig = must_ok(b.finish_checked());
+        let (opt, stats) = must_ok(defunctionalize_auto(orig.view(), 2, ClosedDefault::Trap, alloc));
+        assert_eq!(stats.sites_defunctionalized, 2);
+        assert_eq!(stats.sites_devirt_direct, 1);
+        assert_eq!(count_op(opt.view(), Op::CallIndirect), 0);
+        let prog = ClosureProg {
+            refs: [(r0, C0_ID), (r1, C1_ID), (RefId(98), C2_ID), (RefId(99), C3_ID)],
+            bodies: [
+                build_affine_callee(2, 1, alloc),
+                build_affine_callee(3, 5, alloc),
+                build_affine_callee(7, 2, alloc),
+                build_affine_callee(11, 3, alloc),
+            ],
+        };
+        for cond in [0u128, 1] {
+            let args = [Val::Int(cond), Val::Int(7)];
+            let run = |func: &Func<TestHeap>| {
+                must_ok(eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc))
+            };
+            assert_eq!(run(&orig), run(&opt));
+        }
+        let (limited, _) = must_ok(defunctionalize_auto(orig.view(), 1, ClosedDefault::Trap, alloc));
+        assert_eq!(count_op(limited.view(), Op::CallIndirect), 2);
+    }
+
+    #[test]
+    fn defunc_remaps_explicit_tag_defined_after_another_split_in_layout_order() {
+        let alloc = TestHeap;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let consumer = b.create_block(BlockKind::Normal);
+        let producer = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let r0 = b.reference(RefKind::Func, 0);
+        let r1 = b.reference(RefKind::Func, 1);
+        let f0 = b.func_addr(r0);
+        let f1 = b.func_addr(r1);
+        let zero = b.iconst(Ty::I32, 0);
+        b.jump((producer, &[]));
+        b.begin(consumer);
+        let result = b.call_indirect(Flags::NONE, f1, sig, &[x]);
+        b.ret(&[result]);
+        b.begin(producer);
+        let first = b.call_indirect(Flags::NONE, f0, sig, &[x]);
+        let one = b.iconst(Ty::I32, 1);
+        b.jump((consumer, &[]));
+        let orig = must_ok(b.finish_checked());
+        assert!(result.0 < first.0 && first.0 < one.0);
+        let cands = [r0, r1];
+        let sites = [
+            DefuncSite::with_tag(result.0, sig, &cands, one),
+            DefuncSite::with_tag(first.0, sig, &cands, zero),
+        ];
+        let (opt, stats) = must_ok(defunctionalize(orig.view(), &sites, alloc));
+        assert_eq!(stats.sites_defunctionalized, 2);
+        let prog = ClosureProg {
+            refs: [(r0, C0_ID), (r1, C1_ID), (RefId(98), C2_ID), (RefId(99), C3_ID)],
+            bodies: [
+                build_affine_callee(1, 100, alloc),
+                build_affine_callee(1, 200, alloc),
+                build_affine_callee(1, 300, alloc),
+                build_affine_callee(1, 400, alloc),
+            ],
+        };
+        // Tag 1 is outside the singleton set. Only the original indirect call reaches r1.
+        let singleton = [r0];
+        let fallback_sites = [
+            DefuncSite::with_tag(result.0, sig, &singleton, one)
+                .with_default_policy(ClosedDefault::ColdIndirectFallback),
+            sites[1],
+        ];
+        let (fallback, _) = must_ok(defunctionalize(orig.view(), &fallback_sites, alloc));
+        assert_eq!(count_op(fallback.view(), Op::Switch), 2);
+        assert_eq!(count_op(fallback.view(), Op::CallIndirect), 1);
+        for func in [&orig, &opt, &fallback] {
+            let out = must_ok(eval::run_calls_in(func.view(), CALLER_ID, &[Val::Int(7)], FUEL, &prog, alloc));
+            assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(207)].to_vec_in(blaze_own::testing::TestHeap)));
+        }
     }
 
     /// Void-return `CallIndirect` (`ret_ty == Ty::NONE`) + zero-leak `Counting` verification!
@@ -1281,7 +1313,7 @@ mod tests {
             b.call_indirect(Flags::NONE, fp, callee_sig, &[ptr, x]);
             let loaded = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
             b.ret(&[loaded]);
-            let orig = b.finish_checked().unwrap();
+            let orig = must_ok(b.finish_checked());
 
             let prog = ClosureProg {
                 refs: [(r0, C0_ID), (r1, C1_ID), (RefId(98), C2_ID), (RefId(97), C3_ID)],
@@ -1293,13 +1325,12 @@ mod tests {
                 ],
             };
 
-            let (opt, stats) = defunctionalize_auto(
+            let (opt, stats) = must_ok(defunctionalize_auto(
                 orig.view(),
                 DEFAULT_MAX_AUTO_TARGETS,
                 ClosedDefault::Trap,
                 &counting,
-            )
-            .unwrap();
+            ));
             assert_eq!(stats.sites_defunctionalized, 1);
             assert_eq!(count_op(opt.view(), Op::CallIndirect), 0);
             assert_eq!(count_op(opt.view(), Op::Call), 2);
@@ -1308,11 +1339,9 @@ mod tests {
                 for xv in [0u128, 5, 100] {
                     let args = [Val::Int(c), Val::Int(xv)];
                     let before =
-                        eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, &counting)
-                            .unwrap();
+                        must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, &counting));
                     let after =
-                        eval::run_calls_in(opt.view(), CALLER_ID, &args, FUEL, &prog, &counting)
-                            .unwrap();
+                        must_ok(eval::run_calls_in(opt.view(), CALLER_ID, &args, FUEL, &prog, &counting));
                     assert!(before == after);
                 }
             }

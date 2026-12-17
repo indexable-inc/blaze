@@ -19,9 +19,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod blaze_app;
 pub mod codec;
 pub mod explain;
@@ -35,6 +32,35 @@ use core::fmt;
 
 use blaze_own::cap::{BTreeMap, String, Vec};
 use blaze_own::{Alloc, DropWith, replace_linear};
+
+#[cfg(test)]
+mod test_support {
+    use core::fmt::Debug;
+
+    #[track_caller]
+    pub(crate) fn must_some<#[blaze::linear] T>(value: Option<T>) -> T {
+        match value {
+            Some(value) => value,
+            None => panic!("expected Some, got None"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn must_ok<#[blaze::linear] T, #[blaze::linear] E: Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("expected Ok, got Err({error:?})"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn must_err<#[blaze::linear] T: Debug, #[blaze::linear] E>(result: Result<T, E>) -> E {
+        match result {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        }
+    }
+}
 
 /// Canonical CLI flag selecting all workspace members (`--workspace`, rule 30).
 pub const FLAG_WORKSPACE: &str = "--workspace";
@@ -64,6 +90,9 @@ pub struct FlagSpec {
     pub value_hint: Option<String>,
     pub description: String,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FlagSpec>() == 96);
 
 impl FlagSpec {
     pub fn primary(&self) -> &str {
@@ -107,6 +136,9 @@ pub struct SubcommandSpec {
     pub description: String,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SubcommandSpec>() == 48);
+
 impl SubcommandSpec {
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
         Self {
@@ -141,6 +173,9 @@ pub struct CliSpec<'a> {
     pub source: SpecSource,
     alloc: Alloc<'a>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CliSpec<'static>>() == 88);
 
 impl fmt::Debug for CliSpec<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -191,7 +226,8 @@ impl<'a> CliSpec<'a> {
         if other.is_empty() {
             return;
         }
-        assert!(self.alloc.same(alloc), "merge must use the destination allocator");
+        // Temporary indexes use the caller's allocator. Destination rows
+        // must grow in the same allocator that will drop them.
         with alloc = alloc {
             let mut longs = BTreeMap::<&str, Option<usize>>::new();
             let mut shorts = BTreeMap::<&str, Option<usize>>::new();
@@ -217,27 +253,35 @@ impl<'a> CliSpec<'a> {
                 } else {
                     flag.short.as_deref().and_then(|key| shorts.get_mut(key))
                 };
-                let i = if let Some(i) = slot.as_deref().copied().flatten() {
-                    let existing = &mut self.flags[i];
-                    if existing.description.is_empty() {
-                        existing.description.push_str(&flag.description);
-                    }
-                    if let Some(h) = flag.value_hint.as_deref() {
-                        fill_missing(&mut existing.value_hint, || String::from_str(h));
-                    }
-                    if let Some(s) = flag.short.as_deref() {
-                        fill_missing(&mut existing.short, || String::from_str(s));
+                let i = if let Some(i) = slot.as_deref().copied().flatten()
+                    && let Some(existing) = self.flags.get_mut(i)
+                {
+                    with alloc = self.alloc {
+                        if existing.description.is_empty() {
+                            existing.description.push_str(&flag.description);
+                        }
+                        if let Some(h) = flag.value_hint.as_deref() {
+                            fill_missing(&mut existing.value_hint, || String::from_str(h));
+                        }
+                        if let Some(s) = flag.short.as_deref() {
+                            fill_missing(&mut existing.short, || String::from_str(s));
+                        }
                     }
                     i
                 } else {
                     let i = self.flags.len();
-                    self.flags.push(flag.clone_in());
+                    with alloc = self.alloc {
+                        self.flags.push(flag.clone_in());
+                    }
                     if let Some(slot) = slot {
                         *slot = Some(i);
                     }
                     i
                 };
-                if let Some(slot) = self.flags[i].short.as_deref().and_then(|key| shorts.get_mut(key)) {
+                if let Some(slot) = self.flags.get(i)
+                    .and_then(|row| row.short.as_deref())
+                    .and_then(|key| shorts.get_mut(key))
+                {
                     *slot = Some(slot.map_or(i, |old| old.min(i)));
                 }
             }
@@ -254,15 +298,20 @@ impl<'a> CliSpec<'a> {
                 }
             }
             for sub in other.subcommands.iter() {
-                let slot = names.get_mut(sub.name.as_str()).expect("indexed incoming subcommand");
-                if let Some(i) = *slot {
-                    let existing = &mut self.subcommands[i];
+                let key = sub.name.as_str();
+                if let Some(existing) = names.get(key).copied().flatten()
+                    .and_then(|i| self.subcommands.get_mut(i))
+                {
                     if existing.description.is_empty() {
-                        existing.description.push_str(&sub.description);
+                        with alloc = self.alloc {
+                            existing.description.push_str(&sub.description);
+                        }
                     }
                 } else {
-                    *slot = Some(self.subcommands.len());
-                    self.subcommands.push(sub.clone_in());
+                    let _previous = names.insert(key, Some(self.subcommands.len()));
+                    with alloc = self.alloc {
+                        self.subcommands.push(sub.clone_in());
+                    }
                 }
             }
             names.free();
@@ -273,12 +322,21 @@ impl<'a> CliSpec<'a> {
     }
 }
 
+// Completion names are inserted as a single unquoted word.
+fn literal_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':'))
+}
+
 /// Binaries a thin host driver must NEVER execute with `--help` (destructive, privileged, or TUI);
 /// they still get completion from fish completions, `man`, and curated manual specs.
 pub fn is_unsafe_to_exec_help(cmd: &str) -> bool {
+    if cmd.chars().any(char::is_control) {
+        return true;
+    }
+    let cmd = cmd.rsplit(['/', '\\']).next().unwrap_or("");
     matches!(
         cmd,
-        "rm" | "rmdir"
+        "" | "." | ".." | "rm" | "rmdir"
             | "dd"
             | "mkfs"
             | "fdisk"

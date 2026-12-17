@@ -19,6 +19,8 @@
 //!   arguments, and `6381956970095103 * 2^797` (the double closest to a multiple of pi/2).
 //!   Controls: the tail `y1` dropped (caught as `Reduced`), `n` off by one (`Quadrant`).
 
+use core::simd::Simd;
+use core::simd::num::{SimdFloat, SimdInt, SimdUint};
 use core::{cmp::Ordering, f64::consts::FRAC_PI_2, fmt};
 
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
@@ -87,7 +89,7 @@ fn sl_bit(a: &[u64], i: usize) -> u64 {
 fn sl_bit_len(a: &[u64]) -> u32 {
     for (i, &w) in a.iter().enumerate().rev() {
         if w != 0 {
-            return 64 * i as u32 + 64 - w.leading_zeros();
+            return 64 * u32::try_from(i).unwrap() + 64 - w.leading_zeros();
         }
     }
     0
@@ -99,7 +101,7 @@ fn sl_is_zero(a: &[u64]) -> bool {
 
 /// `out = a >> by` (as many words as `out` holds).
 fn sl_shr_into(a: &[u64], by: u32, out: &mut [u64]) {
-    let (w, b) = ((by / 64) as usize, by % 64);
+    let (w, b) = (usize::try_from(by / 64).unwrap(), by % 64);
     for (i, o) in out.iter_mut().enumerate() {
         let lo = a.get(i + w).copied().unwrap_or(0);
         let hi = if b == 0 { 0 } else { a.get(i + w + 1).copied().unwrap_or(0) << (64 - b) };
@@ -109,8 +111,8 @@ fn sl_shr_into(a: &[u64], by: u32, out: &mut [u64]) {
 
 /// `out = a << by`; asserts nothing set is lost past `out`'s end.
 fn sl_shl_into(a: &[u64], by: u32, out: &mut [u64]) {
-    assert!(sl_bit_len(a) + by <= 64 * out.len() as u32, "a left shift overflows its words");
-    let (w, b) = ((by / 64) as usize, by % 64);
+    assert!(sl_bit_len(a) + by <= 64 * u32::try_from(out.len()).unwrap(), "a left shift overflows its words");
+    let (w, b) = (usize::try_from(by / 64).unwrap(), by % 64);
     for (i, o) in out.iter_mut().enumerate() {
         *o = if i < w {
             0
@@ -128,10 +130,10 @@ fn sl_div_small(a: &mut [u64], d: u64) -> u64 {
     let mut r = 0u128;
     for w in a.iter_mut().rev() {
         let cur = (r << 64) | u128::from(*w);
-        *w = (cur / d) as u64;
+        *w = u64::try_from(cur / d).unwrap();
         r = cur % d;
     }
-    r as u64
+    u64::try_from(r).unwrap()
 }
 
 /// `a *= k`; asserts no carry out.
@@ -139,7 +141,7 @@ fn sl_mul_small(a: &mut [u64], k: u64) {
     let mut carry = 0u128;
     for w in a.iter_mut() {
         let t = u128::from(*w) * u128::from(k) + carry;
-        *w = t as u64;
+        *w = u64::try_from(t & u128::from(u64::MAX)).unwrap();
         carry = t >> 64;
     }
     assert_eq!(carry, 0, "a product overflows its words");
@@ -150,21 +152,21 @@ fn sl_mul_small(a: &mut [u64], k: u64) {
 /// `|x| = m 2^e`, `m` the integer significand (subnormals too).
 fn parts(x: f64) -> (u64, i32) {
     let b = x.to_bits() & !(1u64 << 63);
-    let field = (b >> 52) as i32;
+    let field = i32::try_from(b >> 52).unwrap();
     let frac = b & ((1u64 << 52) - 1);
     if field == 0 { (frac, -1074) } else { (frac | (1u64 << 52), field - 1075) }
 }
 
 /// `ulp(x) = 2^ulp_exp(x)` for finite `x`.
 fn ulp_exp(x: f64) -> i32 {
-    let field = ((x.to_bits() >> 52) & 0x7ff) as i32;
+    let field = i32::try_from((x.to_bits() >> 52) & 0x7ff).unwrap();
     if field == 0 { -1074 } else { field - 1075 }
 }
 
 /// 2^k exactly, `k` in -1022..=1023.
 fn pow2(k: i32) -> f64 {
     assert!((-1022..=1023).contains(&k), "2^{k} is not a normal double");
-    f64::from_bits(((k + 1023) as u64) << 52)
+    f64::from_bits(u64::try_from(k + 1023).unwrap() << 52)
 }
 
 // ---- 1664-bit integers: Machin's pi and ln 2, and long division --------------------------------
@@ -176,7 +178,7 @@ const N: u32 = 1536;
 
 fn wide_pow2(k: u32) -> Wide {
     let mut w = [0u64; WL];
-    w[(k / 64) as usize] = 1u64 << (k % 64);
+    w[usize::try_from(k / 64).unwrap()] = 1u64 << (k % 64);
     w
 }
 
@@ -226,7 +228,7 @@ fn div_pow2(k: u32, d: &Wide) -> Wide {
         assert_eq!(sl_shl1(&mut r, u64::from(i == k)), 0);
         if sl_cmp(&r, d) != Ordering::Less {
             sl_sub(&mut r, d);
-            let i = i as usize;
+            let i = usize::try_from(i).unwrap();
             assert!(i < 64 * WL, "the quotient overflows its words");
             q[i / 64] |= 1u64 << (i % 64);
         }
@@ -243,10 +245,10 @@ fn two_over_pi_from(pi: &Wide) -> Wide {
 /// `|x| 2^scale` exactly (asserts it is an integer).
 fn wide_of_f64(x: f64, scale: u32) -> Wide {
     let (m, e) = parts(x);
-    let sh = e + scale as i32;
+    let sh = e + i32::try_from(scale).unwrap();
     assert!(sh >= 0, "{x:e} is not a whole number at scale 2^{scale}");
     let mut out = [0u64; WL];
-    sl_shl_into(&[m], sh as u32, &mut out);
+    sl_shl_into(&[m], u32::try_from(sh).unwrap(), &mut out);
     out
 }
 
@@ -267,9 +269,9 @@ fn abs_diff(a: &Wide, b: &Wide) -> Wide {
 
 /// `|a - b| < 2^log2` for two values at scale `2^scale`.
 fn within_pow2(a: &Wide, b: &Wide, scale: u32, log2: i32) -> bool {
-    let bound = scale as i32 + log2;
+    let bound = i32::try_from(scale).unwrap() + log2;
     assert!(bound > 8, "the scale is too coarse for 2^{log2}");
-    sl_bit_len(&abs_diff(a, b)) <= bound as u32
+    sl_bit_len(&abs_diff(a, b)) <= u32::try_from(bound).unwrap()
 }
 
 /// `x` within half an ulp of `exact / 2^scale` (`exact` floored, so within one unit).
@@ -348,19 +350,19 @@ impl Fx {
 
     /// 2^k (`k` in -256..128).
     fn pow2(k: i32) -> Fx {
-        let b = (FB as i32 + k) as u32;
+        let b = FB.checked_add_signed(k).unwrap();
         let mut mag = [0u64; FL];
-        mag[(b / 64) as usize] = 1u64 << (b % 64);
+        mag[usize::try_from(b / 64).unwrap()] = 1u64 << (b % 64);
         Fx { neg: false, mag }
     }
 
     /// `x 2^shift`, exact when its lowest bit is at or above 2^-256 (else truncated).
     fn of_f64_shift(x: f64, shift: i32) -> Fx {
         let (m, e) = parts(x);
-        let e2 = e + shift + FB as i32;
+        let e2 = e + shift + i32::try_from(FB).unwrap();
         let mut mag = [0u64; FL];
         if e2 >= 0 {
-            sl_shl_into(&[m], e2 as u32, &mut mag);
+            sl_shl_into(&[m], u32::try_from(e2).unwrap(), &mut mag);
         } else if e2 > -64 {
             mag[0] = m >> -e2;
         }
@@ -425,10 +427,10 @@ impl Fx {
             let mut carry = 0u128;
             for (j, &b) in o.mag.iter().enumerate() {
                 let t = u128::from(a) * u128::from(b) + u128::from(p[i + j]) + carry;
-                p[i + j] = t as u64;
+                p[i + j] = u64::try_from(t & u128::from(u64::MAX)).unwrap();
                 carry = t >> 64;
             }
-            p[i + FL] = carry as u64;
+            p[i + FL] = u64::try_from(carry).unwrap();
         }
         assert!(sl_is_zero(&p[4 + FL..]), "fixed point overflow");
         let mut mag = [0u64; FL];
@@ -462,7 +464,7 @@ impl Fx {
         num[4..4 + FL].copy_from_slice(&self.mag);
         let mut r = [0u64; FL + 1];
         let mut q = [0u64; 2 * FL];
-        for i in (0..sl_bit_len(&num) as usize).rev() {
+        for i in (0..usize::try_from(sl_bit_len(&num)).unwrap()).rev() {
             assert_eq!(sl_shl1(&mut r, sl_bit(&num, i)), 0);
             if sl_cmp(&r, &o.mag) != Ordering::Less {
                 sl_sub(&mut r, &o.mag);
@@ -482,7 +484,8 @@ impl Fx {
         num[4..4 + FL].copy_from_slice(&self.mag);
         let mut rem = [0u64; FL + 2];
         let mut root = [0u64; FL + 2];
-        let pairs = sl_bit_len(&num).div_ceil(2) as usize;
+        let bits = sl_bit_len(&num);
+        let pairs = usize::try_from(bits / 2 + bits % 2).unwrap();
         for p in (0..pairs).rev() {
             assert_eq!(sl_shl1(&mut rem, sl_bit(&num, 2 * p + 1)), 0);
             assert_eq!(sl_shl1(&mut rem, sl_bit(&num, 2 * p)), 0);
@@ -506,7 +509,8 @@ impl Fx {
     fn to_f64(self) -> f64 {
         let mut v = 0.0;
         for (i, &w) in self.mag.iter().enumerate().rev() {
-            v += w as f64 * pow2(64 * i as i32 - FB as i32);
+            let [word] = Simd::from_array([w]).cast::<f64>().to_array();
+            v += word * pow2(64 * i32::try_from(i).unwrap() - i32::try_from(FB).unwrap());
         }
         if self.neg { -v } else { v }
     }
@@ -537,7 +541,7 @@ impl Exact {
         assert!(m != 0 && (-152..=971).contains(&s), "{x:e} is outside the oracle's range");
         let mut p = self.two_over_pi;
         sl_mul_small(&mut p, m);
-        let fb = (1344 - s) as u32;
+        let fb = u32::try_from(1344 - s).unwrap();
         let mut whole = [0u64; 1];
         sl_shr_into(&p, fb, &mut whole);
         let mut n = whole[0] & 3;
@@ -583,7 +587,7 @@ impl Exact {
 
     /// `e^x = 2^k e^r`, `r = x - k ln2`: `(e^r, k)`.
     fn exp(&self, x: f64) -> (Fx, i32) {
-        let k = crate::round(x * core::f64::consts::LOG2_E) as i32;
+        let [k] = Simd::from_array([crate::round(x * core::f64::consts::LOG2_E)]).cast::<i32>().to_array();
         let kl = self.ln2.mul_small(u64::from(k.unsigned_abs()));
         let r = Fx::of_f64(x).minus(if k < 0 { kl.negated() } else { kl });
         let (mut s, mut t, mut i) = (Fx::ONE, Fx::ONE, 1u64);
@@ -597,7 +601,7 @@ impl Exact {
 
     /// `ln x = e ln2 + 2 atanh((m - 1)/(m + 1))`, `x = m 2^e`, `m` in `[1, 2)`, positive normal `x`.
     fn ln(&self, x: f64) -> Fx {
-        let field = ((x.to_bits() >> 52) & 0x7ff) as i32;
+        let field = i32::try_from((x.to_bits() >> 52) & 0x7ff).unwrap();
         assert!(x > 0.0 && field != 0 && field != 0x7ff, "{x:e} is not a positive normal");
         let m = f64::from_bits((x.to_bits() & ((1u64 << 52) - 1)) | (1023u64 << 52));
         let e = field - 1023;
@@ -747,7 +751,8 @@ fn near_multiple(tape: &Tape) -> f64 {
         tape.int_in(1i64..=1_000_000, "multiple of pi/2")
     };
     let n = tape.int_in(-4i64..=4, "ulps away");
-    f64::from_bits((k as f64 * FRAC_PI_2).to_bits().wrapping_add_signed(n))
+    let [k] = Simd::from_array([k]).cast::<f64>().to_array();
+    f64::from_bits((k * FRAC_PI_2).to_bits().wrapping_add_signed(n))
 }
 
 /// An argument in the oracle's exact range for `g`.
@@ -784,8 +789,8 @@ fn draw_for(tape: &Tape, g: G) -> f64 {
 }
 
 /// The crate's stated bound: under 1 ulp, tan under 2.5 (taken as 3).
-fn stated(g: G) -> f64 {
-    if g == G::Tan { 3.0 } else { 1.0 }
+fn stated(g: G) -> u32 {
+    if g == G::Tan { 3 } else { 1 }
 }
 
 fn function_case(tape: &Tape, ex: &Exact, plant: impl Planted<FnPlant>) -> Result<(), Broken<PreciseBroken>> {
@@ -810,11 +815,12 @@ fn function_case(tape: &Tape, ex: &Exact, plant: impl Planted<FnPlant>) -> Resul
     let bound = stated(f);
     if plant.has(FnPlant::Nudge) && got.is_finite() && got != 0.0 && ulp_exp(got) + 52 + shift <= 120 {
         let low = Fx::of_f64_shift(got, shift).minus(want).neg;
-        for _ in 0..(2 * bound as u32 + 2) {
+        for _ in 0..(2 * bound + 2) {
             got = if low { next_down(got) } else { next_up(got) };
         }
     }
     let ulps = ulps_off(got, shift, want);
+    let bound = f64::from(bound);
     if !(ulps <= bound) {
         return Err(Broken::Oracle(PreciseBroken::Ulps { f, x, got, ulps, bound }));
     }

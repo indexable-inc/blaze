@@ -3,8 +3,8 @@
 
 use core::fmt;
 
-use blaze_own::cap::{FlatSet as CapFlatSet, Vec as CapVec};
-use blaze_own::{ABox, Alloc, Arena, Bump, DropWith};
+use blaze_own::cap::{self, BTreeSet};
+use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
 use super::id::{Entity, Id};
@@ -13,8 +13,8 @@ use super::query::QueryTerm;
 /// Default per-observer bounded event buffer capacity (`bounded-progress`).
 pub const DEFAULT_OBSERVER_CAP: usize = 4096;
 
-/// Lifecycle event kind observed by an [`Observer`] or [`Monitor`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+/// Lifecycle event kind observed by an [observer](ObserverId) or [monitor](MonitorId).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum EventKind {
     /// Fired when a component, tag, or pair is newly added to an entity.
     OnAdd,
@@ -29,7 +29,7 @@ pub enum EventKind {
 }
 
 /// One reactive lifecycle notification emitted by a `World`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct Event {
     pub kind: EventKind,
     pub entity: Entity,
@@ -37,7 +37,8 @@ pub struct Event {
 }
 
 /// Typed observer handle returned by `World::observe*`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct ObserverId(pub u32);
 
@@ -48,7 +49,8 @@ impl fmt::Debug for ObserverId {
 }
 
 /// Typed multi-term Flecs 4.2 monitor handle returned by `World::monitor*`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct MonitorId(pub u32);
 
@@ -59,23 +61,25 @@ impl fmt::Debug for MonitorId {
 }
 
 /// Non-reentrant observer callback invoked synchronously with the matching [`Event`].
-pub type ObserverCallback<'a> = ABox<'a, dyn FnMut(Event) + 'a>;
+pub(crate) type ObserverCallback<'a> = OwnBox<dyn FnMut(Event) + 'a, Alloc<'a>>;
 
 // Full buffers still deliver callbacks. Allocation failures abort delivery.
-macro_rules! event_delivery {
-    () => {
-        fn emit(&mut self, event: Event) -> Result<(), EcsError> using alloc: Alloc<'_> {
-            if self.records.len() < self.max_events {
-                self.records.try_push(event).map_err(|r| EcsError::Alloc(r.why))?;
-            } else {
-                self.dropped_events = self.dropped_events.saturating_add(1);
-            }
-            if let Some(cb) = self.callback.as_mut() {
-                cb(event);
-            }
-            Ok(())
-        }
-    };
+fn deliver(
+    records: &mut cap::Vec<Event>,
+    max_events: usize,
+    dropped: &mut usize,
+    callback: &mut Option<ObserverCallback<'_>>,
+    event: Event,
+) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    if records.len() < max_events {
+        records.try_push(event).map_err(|r| EcsError::Alloc(r.why))?;
+    } else {
+        *dropped = dropped.saturating_add(1);
+    }
+    if let Some(cb) = callback.as_mut() {
+        cb(event);
+    }
+    Ok(())
 }
 
 /// Registered observer matching a specific `(EventKind, Id)` pattern (with wildcard/`Any` pair support).
@@ -85,13 +89,11 @@ pub(crate) struct Observer<'a> {
     pub(crate) filter: Id,
     pub(crate) max_events: usize,
     pub(crate) dropped_events: usize,
-    pub(crate) records: CapVec<Event>,
+    pub(crate) records: cap::Vec<Event>,
     pub(crate) callback: Option<ObserverCallback<'a>>,
 }
 
 impl<'a> Observer<'a> {
-    event_delivery!();
-
     #[inline]
     pub(crate) const fn new(
         kind: EventKind,
@@ -104,7 +106,7 @@ impl<'a> Observer<'a> {
             filter,
             max_events,
             dropped_events: 0,
-            records: CapVec::new(),
+            records: cap::Vec::new(),
             callback,
         }
     }
@@ -121,31 +123,43 @@ impl<'a> Observer<'a> {
         {
             return Ok(());
         }
-        self.emit(event)
+        deliver(
+            &mut self.records,
+            self.max_events,
+            &mut self.dropped_events,
+            &mut self.callback,
+            event,
+        )
     }
 }
 
-drop_fields!(['a] Observer<'a> { callback: plain, records });
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Observer<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { callback, records, .. } = self;
+        drop(callback);
+        cx.buffer(records);
+    }
+}
 
 /// Flecs 4.2 multi-term `Monitor` observer firing [`EventKind::OnEnter`] when an entity begins
 /// matching all terms and [`EventKind::OnLeave`] when it stops matching.
 #[blaze::linear]
 pub(crate) struct Monitor<'a> {
-    pub(crate) terms: CapVec<QueryTerm>,
+    pub(crate) terms: cap::Vec<QueryTerm>,
     pub(crate) include_prefabs: bool,
-    pub(crate) matched: CapFlatSet<Entity>,
+    pub(crate) matched: BTreeSet<Entity>,
     pub(crate) max_events: usize,
     pub(crate) dropped_events: usize,
-    pub(crate) records: CapVec<Event>,
+    pub(crate) records: cap::Vec<Event>,
     pub(crate) callback: Option<ObserverCallback<'a>>,
 }
 
 impl<'a> Monitor<'a> {
-    event_delivery!();
-
     #[inline]
     pub(crate) const fn new(
-        #[blaze::consumes] terms: CapVec<QueryTerm>,
+        #[blaze::consumes] terms: cap::Vec<QueryTerm>,
         include_prefabs: bool,
         max_events: usize,
         callback: Option<ObserverCallback<'a>>,
@@ -153,10 +167,10 @@ impl<'a> Monitor<'a> {
         Self {
             terms,
             include_prefabs,
-            matched: CapFlatSet::new(),
+            matched: BTreeSet::new(),
             max_events,
             dropped_events: 0,
-            records: CapVec::new(),
+            records: cap::Vec::new(),
             callback,
         }
     }
@@ -170,15 +184,35 @@ impl<'a> Monitor<'a> {
         if self.matched.contains(&entity) == now_matches {
             return Ok(());
         }
+        // A failed allocation must leave membership unchanged for retries.
+        if self.records.len() < self.max_events {
+            self.records.try_reserve(1)?;
+        }
         let kind = if now_matches {
             let _ = self.matched.try_insert(entity).map_err(|r| EcsError::Alloc(r.why))?;
             EventKind::OnEnter
         } else {
-            let _ = self.matched.remove(&entity);
+            let _: bool = self.matched.remove(&entity);
             EventKind::OnLeave
         };
-        self.emit(Event { kind, entity, id: Id::Tag(entity) })
+        deliver(
+            &mut self.records,
+            self.max_events,
+            &mut self.dropped_events,
+            &mut self.callback,
+            Event { kind, entity, id: Id::Tag(entity) },
+        )
     }
 }
 
-drop_fields!(['a] Monitor<'a> { callback: plain, terms, matched, records });
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Monitor<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { callback, terms, matched, records, .. } = self;
+        drop(callback);
+        cx.buffer(terms);
+        cx.set(matched);
+        cx.buffer(records);
+    }
+}

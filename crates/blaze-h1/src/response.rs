@@ -5,14 +5,14 @@
 //! bounded by [`Limits::most_body`] before a byte past it is written, and a chunk-size line by
 //! [`Limits::most_chunk_line`].
 //!
-//! Its state is one enum ([`State`]): the head being read, the body being read as its framing
-//! says, or the response ended; the head's facts (status, version, `Content-Length`) exist only
-//! once the head is whole, so nothing stands for "not yet known" by a zero.
+//! [`State`] records progress through the head, framed body and end. The first error from
+//! feeding or closing is terminal. The parser retains its progress for diagnostics, including
+//! the status and headers of a response that exceeded the body limit.
 //!
 //! **Framing** (RFC 9112 section 6.3): no body for a HEAD request, a 204 or a 304; `chunked`
 //! when `Transfer-Encoding` says so; `Content-Length` bytes when it says so; else the body ends
 //! when the connection does ([`Response::closed`]). A response with both `Content-Length` and
-//! `Transfer-Encoding`, two `Content-Length`s that differ, or a coding other than `chunked` is
+//! `Transfer-Encoding`, repeated `Content-Length`, or a body coding other than `chunked` is
 //! refused, never guessed at. Interim responses (1xx but 101) are read past.
 
 #![blaze::sans_io]
@@ -20,8 +20,9 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Vec,
+    Alloc, DropWith, Erased, cap::Vec,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
 
 use crate::{
@@ -35,9 +36,9 @@ use crate::{
 /// the caller's choice, and [`Limits::SHIPPED`] is what blaze's own clients ship with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
-    /// The most bytes of the head (status line and headers), and of a chunked body's trailer.
+    /// The most bytes across interim and final heads, and separately across the trailer section.
     pub most_head: u32,
-    /// The most header lines.
+    /// The most header lines per head, and separately in the trailer section.
     pub most_headers: u16,
     /// The most bytes of the body.
     pub most_body: u64,
@@ -49,7 +50,7 @@ impl Limits {
     /// The values blaze's clients ship with: a 64 KiB head of at most 100 lines, a chunk-size
     /// line of at most 4096 bytes, and a body bounded by the caller alone.
     pub const SHIPPED: Limits =
-        Limits { most_head: 64 << 10, most_headers: 100, most_body: u64::MAX, most_chunk_line: 4096 };
+        Limits { most_head: 65_536, most_headers: 100, most_body: u64::MAX, most_chunk_line: 4096 };
 }
 
 /// The method of the request a response answers, as far as its framing cares (RFC 9112 section
@@ -72,7 +73,7 @@ pub struct ResponseOpts<A> {
     pub limits: Limits,
     /// The method of the request it answers.
     pub method: Method,
-    /// The allocator the head and its header index are kept in.
+    /// The allocator for the head, header index and chunk metadata line.
     pub alloc: A,
 }
 
@@ -100,6 +101,50 @@ struct Field {
     value: (u32, u32),
 }
 
+impl Field {
+    fn parts(self, head: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (Ok(start), Ok(end), Ok(first), Ok(last)) = (
+            usize::try_from(self.name.0),
+            usize::try_from(self.name.1),
+            usize::try_from(self.value.0),
+            usize::try_from(self.value.1),
+        ) else {
+            return None;
+        };
+        Some((head.get(start..end)?, head.get(first..last)?))
+    }
+}
+
+/// Non-framing singletons in one head. Only ETag may appear in a trailer.
+const SINGLETONS: [(&[u8], Why); 9] = [
+    (b"host", Why::HeaderLine),
+    (b"range", Why::HeaderLine),
+    (b"etag", Why::HeaderLine),
+    (b"location", Why::Location),
+    (b"content-range", Why::ContentRange),
+    (b"content-type", Why::HeaderLine),
+    (b"content-location", Why::HeaderLine),
+    (b"authorization", Why::HeaderLine),
+    (b"proxy-authorization", Why::HeaderLine),
+];
+
+#[derive(Default)]
+pub(crate) struct Singletons {
+    seen: [bool; SINGLETONS.len()],
+}
+
+impl Singletons {
+    /// Record a header, identifying the repeated singleton on a duplicate.
+    pub(crate) fn record(&mut self, name: &[u8]) -> Option<Why> {
+        for (&(field, why), slot) in SINGLETONS.iter().zip(self.seen.iter_mut()) {
+            if name.eq_ignore_ascii_case(field) {
+                return core::mem::replace(slot, true).then_some(why);
+            }
+        }
+        None
+    }
+}
+
 /// The `x` of a status line's `HTTP/1.x`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Version {
@@ -116,34 +161,13 @@ struct Whole {
     length: Option<u64>,
 }
 
-/// Where a chunk-size line's reader is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SizeAt {
-    /// In the hex digits.
-    Digits,
-    /// In the extensions, after a `;`.
-    Extension,
-    /// After the CR: the LF ends the line.
-    Cr,
-}
-
-/// Where a trailer's reader is in its line.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LineAt {
-    /// At a line's start (or after its CR only): an LF here is the blank line that ends it.
-    Start,
-    /// Inside a line.
-    Inside,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Chunk {
-    /// A chunk-size line: the size so far, its digits, where its reader is and its bytes so far.
-    Size { value: u64, digits: u8, at: SizeAt, line: u32 },
+    Size,
     Data { left: u64 },
     DataCr,
     DataLf,
-    Trailer { at: LineAt, bytes: u32 },
+    Trailer { fields: u16, bytes: u32, etag: bool },
 }
 
 /// How a whole head says its body is read.
@@ -166,17 +190,31 @@ enum State {
     Ended { whole: Whole, framing: Framing },
 }
 
-const NEW_CHUNK: Chunk = Chunk::Size { value: 0, digits: 0, at: SizeAt::Digits, line: 0 };
-
 /// The response parser: see the module.
 pub struct Response<A: Allocator> {
     limits: Limits,
     method: Method,
-    head: Vec<u8, A>,
-    fields: Vec<Field, A>,
+    /// One allocator for all three buffers, borrowed only during growth and teardown.
+    alloc: Erased<A>,
+    head: Vec<u8>,
+    interim_bytes: usize,
+    /// One size or trailer line, reused across chunks. Never contains body data.
+    line: Vec<u8>,
+    fields: Vec<Field>,
     state: State,
+    failure: Option<Error>,
     body: u64,
     taken: u64,
+}
+
+impl<A: Allocator> Drop for Response<A> {
+    fn drop(&mut self) {
+        // Pair teardown guards the remaining buffers even if a release unwinds.
+        let head = replace_linear(&mut self.head, Vec::new());
+        let line = replace_linear(&mut self.line, Vec::new());
+        let fields = replace_linear(&mut self.fields, Vec::new());
+        (head, (line, fields)).drop_with(self.alloc.handle());
+    }
 }
 
 impl<A: Allocator + Clone> Response<A> {
@@ -186,9 +224,13 @@ impl<A: Allocator + Clone> Response<A> {
         Response {
             limits: opts.limits,
             method: opts.method,
-            head: Vec::new_in(opts.alloc.clone()),
-            fields: Vec::new_in(opts.alloc),
+            alloc: Erased::new(opts.alloc),
+            head: Vec::new(),
+            interim_bytes: 0,
+            line: Vec::new(),
+            fields: Vec::new(),
             state: State::Head { line_start: 0 },
+            failure: None,
             body: 0,
             taken: 0,
         }
@@ -218,18 +260,21 @@ impl<A: Allocator> Response<A> {
         out: &mut O,
         plant: impl Planted<H1Plant>,
     ) -> Result<Fed, Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
         let mut at = 0;
         let ran = self.run(input, &mut at, out, plant);
-        let error_at = self.taken + at as u64;
-        self.taken += at as u64;
-        ran.map_err(|why| Error { at: error_at, why })?;
-        Ok(Fed { consumed: at, done: self.is_done() })
+        self.progress(at, ran)
     }
 
     /// Takes the head alone from `input`, interim heads read past, stopping where the body
     /// starts: for a client that reads a body only as fast as its asker takes it. `consumed`
     /// is all of `input` until the head is whole.
     pub fn feed_head(&mut self, input: &[u8]) -> Result<Fed, Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
         let mut at = 0;
         let mut ran = Ok(());
         while let State::Head { line_start } = self.state {
@@ -242,10 +287,22 @@ impl<A: Allocator> Response<A> {
                 }
             }
         }
-        let error_at = self.taken + at as u64;
-        self.taken += at as u64;
-        ran.map_err(|why| Error { at: error_at, why })?;
+        self.progress(at, ran)
+    }
+
+    fn progress(&mut self, at: usize, ran: Result<(), Why>) -> Result<Fed, Error> {
+        // Only the diagnostic wire offset saturates. Body counts are checked before output.
+        self.taken = self.taken.saturating_add(u64::try_from(at).unwrap_or(u64::MAX));
+        if let Err(why) = ran {
+            return Err(self.fail(why));
+        }
         Ok(Fed { consumed: at, done: self.is_done() })
+    }
+
+    fn fail(&mut self, why: Why) -> Error {
+        let error = Error { at: self.taken, why };
+        self.failure = Some(error);
+        error
     }
 
     /// The head's facts and the body's framing, once the head is whole.
@@ -261,7 +318,7 @@ impl<A: Allocator> Response<A> {
     pub fn content_length(&self) -> Option<u64> {
         match self.framed() {
             Some((whole, Framing::Length { .. })) => whole.length,
-            _ => None,
+            None | Some((_, Framing::Empty | Framing::Close | Framing::Chunked(_))) => None,
         }
     }
 
@@ -269,6 +326,9 @@ impl<A: Allocator> Response<A> {
     /// with no `Connection: close`, or HTTP/1.0 with `Connection: keep-alive`, and a body not
     /// ended by the close (RFC 9112 section 9.3).
     pub fn reusable(&self) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
         let Some((whole, framing)) = self.framed() else {
             return false;
         };
@@ -276,7 +336,7 @@ impl<A: Allocator> Response<A> {
         for (name, value) in self.headers() {
             if name.eq_ignore_ascii_case(b"connection") {
                 for token in value.split(|&b| b == b',') {
-                    let token = token.trim_ascii();
+                    let token = strip_trailing_ows(skip_ows(token));
                     close |= token.eq_ignore_ascii_case(b"close");
                     keep_alive |= token.eq_ignore_ascii_case(b"keep-alive");
                 }
@@ -292,14 +352,18 @@ impl<A: Allocator> Response<A> {
     /// The connection ended (the codec's finish): the body ends with it when nothing else
     /// frames it, and is cut short otherwise.
     pub fn closed(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
         match self.state {
             State::Ended { .. } => Ok(()),
             State::Body { whole, framing: Framing::Close } => {
                 self.state = State::Ended { whole, framing: Framing::Close };
                 Ok(())
             }
-            State::Head { .. } | State::Body { .. } => {
-                Err(Error { at: self.taken, why: Why::Truncated { body: self.body } })
+            State::Head { .. }
+            | State::Body { framing: Framing::Empty | Framing::Length { .. } | Framing::Chunked(_), .. } => {
+                Err(self.fail(Why::Truncated { body: self.body }))
             }
         }
     }
@@ -326,10 +390,8 @@ impl<A: Allocator> Response<A> {
 
     /// Every header, in order.
     pub fn headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let head = &self.head[..];
-        self.fields.iter().map(move |f| {
-            (&head[f.name.0 as usize..f.name.1 as usize], &head[f.value.0 as usize..f.value.1 as usize])
-        })
+        let head: &[u8] = &self.head;
+        self.fields.iter().map_while(move |f| f.parts(head))
     }
 
     /// Bytes of body so far.
@@ -346,19 +408,24 @@ impl<A: Allocator> Response<A> {
         if status != 206 {
             return Err(fail(Why::RangeStatus { status }));
         }
-        let got = self.header("content-range").and_then(content_range).ok_or(fail(Why::ContentRange))?;
+        let value = self.header("content-range").ok_or(fail(Why::ContentRange))?;
+        let got = content_range(value).ok_or(fail(Why::ContentRange))?;
         let mismatch = fail(Why::RangeMismatch { first: got.first, last: got.last });
         let ends_right = match (asked.last, got.complete) {
-            (Some(last), _) if got.last == last => true,
-            (Some(last), Some(complete)) => got.last < last && got.last + 1 == complete,
-            (Some(_), None) => false,
-            (None, Some(complete)) => got.last + 1 == complete,
+            (Some(last), Some(complete)) => {
+                got.last == last || (got.last < last && got.last.checked_add(1) == Some(complete))
+            }
+            (Some(last), None) => got.last == last,
+            (None, Some(complete)) => got.last.checked_add(1) == Some(complete),
             (None, None) => true,
         };
         if got.first != asked.first || !ends_right {
             return Err(mismatch);
         }
-        if length.is_some_and(|len| len != got.last - got.first + 1) {
+        let span = got.last.checked_sub(got.first).and_then(|n| n.checked_add(1)).ok_or(fail(Why::ContentRange))?;
+        if length.is_some_and(|len| len != span)
+            || (self.method == Method::Other && (self.body > span || (self.is_done() && self.body != span)))
+        {
             return Err(mismatch);
         }
         Ok(got)
@@ -368,16 +435,18 @@ impl<A: Allocator> Response<A> {
     /// of the head's bytes, the head parsed at its blank line: false when the input ran out
     /// before the line's end.
     fn head_line(&mut self, line_start: usize, input: &[u8], at: &mut usize) -> Result<bool, Why> {
-        let rest = &input[*at..];
-        let Some(end) = rest.iter().position(|&b| b == b'\n') else {
-            self.head_bytes(rest)?;
-            *at += rest.len();
+        let most = self.limits.most_head;
+        let malformed = if line_start == 0 { Why::StatusLine } else { Why::HeaderLine };
+        let limit = usize::try_from(most).map_err(Why::Size)?
+            .checked_sub(self.interim_bytes).ok_or(Why::HeadOver { most })?;
+        let complete = with alloc = self.alloc.handle() {
+            read_line(&mut self.head, input, at, limit, Why::HeadOver { most }, malformed)
+        }?;
+        if !complete {
             return Ok(false);
-        };
-        self.head_bytes(&rest[..=end])?;
-        *at += end + 1;
-        let line = &self.head[line_start..];
-        if line == b"\n" || line == b"\r\n" {
+        }
+        let line = self.head.get(line_start..).ok_or(malformed)?;
+        if line == b"\r\n" {
             self.parse_head()?;
         } else {
             self.state = State::Head { line_start: self.head.len() };
@@ -393,7 +462,7 @@ impl<A: Allocator> Response<A> {
         plant: impl Planted<H1Plant>,
     ) -> Result<(), Why> {
         loop {
-            let rest = &input[*at..];
+            let rest = input.get(*at..).ok_or(Why::AfterEnd)?;
             match self.state {
                 State::Ended { .. } => return Ok(()),
                 State::Head { line_start } => {
@@ -408,258 +477,459 @@ impl<A: Allocator> Response<A> {
                     if rest.is_empty() {
                         return Ok(());
                     }
-                    let n = left.min(rest.len() as u64) as usize;
-                    self.emit(&rest[..n], out)?;
-                    *at += n;
-                    let framing = Framing::Length { left: left - n as u64 };
-                    self.state = match n as u64 == left {
+                    let left = self.emit_part(rest, at, left, out)?;
+                    let framing = Framing::Length { left };
+                    self.state = match left == 0 {
                         true => State::Ended { whole, framing },
                         false => State::Body { whole, framing },
                     };
                 }
-                State::Body { framing: Framing::Close, .. } => {
+                State::Body { whole, framing: Framing::Close } => {
+                    if whole.status == 205 && !rest.is_empty() {
+                        return Err(Why::BodyOver { most: 0 });
+                    }
                     self.emit(rest, out)?;
-                    *at += rest.len();
+                    *at = input.len();
                     return Ok(());
                 }
                 State::Body { whole, framing: Framing::Chunked(chunk) } => {
                     if rest.is_empty() {
                         return Ok(());
                     }
-                    let fresh = *at == 0;
-                    *at += self.chunk(whole, chunk, rest, fresh, out, plant)?;
+                    self.chunk(whole, chunk, input, at, out, plant)?;
                 }
             }
         }
     }
 
-    fn head_bytes(&mut self, bytes: &[u8]) -> Result<(), Why> {
-        if self.head.len() + bytes.len() > self.limits.most_head as usize {
-            return Err(Why::HeadOver { most: self.limits.most_head });
-        }
-        self.head.try_extend_from_slice(bytes).map_err(Why::Alloc)
+    /// Consume at most the remaining length of a fixed body or a data chunk.
+    fn emit_part<O: Out + ?Sized>(
+        &mut self,
+        rest: &[u8],
+        at: &mut usize,
+        left: u64,
+        out: &mut O,
+    ) -> Result<u64, Why> {
+        let n = rest.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let bytes = rest.get(..n).ok_or(Why::AfterEnd)?;
+        let end = at.checked_add(n).ok_or(Why::AfterEnd)?;
+        let remaining = left.checked_sub(u64::try_from(n).map_err(Why::Size)?).ok_or(Why::AfterEnd)?;
+        self.emit(bytes, out)?;
+        *at = end;
+        Ok(remaining)
+    }
+
+    fn body_after(&self, amount: u64) -> Result<u64, Why> {
+        let most = self.limits.most_body;
+        self.body.checked_add(amount).filter(|&n| n <= most).ok_or(Why::BodyOver { most })
     }
 
     fn emit<O: Out + ?Sized>(&mut self, bytes: &[u8], out: &mut O) -> Result<(), Why> {
-        if self.body + bytes.len() as u64 > self.limits.most_body {
-            return Err(Why::BodyOver { most: self.limits.most_body });
-        }
+        let amount = u64::try_from(bytes.len()).map_err(Why::Size)?;
+        let body = self.body_after(amount)?;
         out.try_put(bytes).map_err(Why::Alloc)?;
-        self.body += bytes.len() as u64;
+        self.body = body;
         Ok(())
     }
 
-    /// One step of a chunked body over `rest`, the head being `whole`; returns the bytes it took.
+    /// Advance over chunk data or a single metadata line. The caller guarantees nonempty input.
     fn chunk<O: Out + ?Sized>(
         &mut self,
         whole: Whole,
         chunk: Chunk,
-        rest: &[u8],
-        fresh: bool,
+        input: &[u8],
+        at: &mut usize,
         out: &mut O,
         plant: impl Planted<H1Plant>,
-    ) -> Result<usize, Why> {
-        let b = rest[0];
-        let chunk = match chunk {
-            Chunk::Size { .. } if fresh && plant.has(H1Plant::SizeLineRestarts) => NEW_CHUNK,
-            other => other,
-        };
-        let mut ended = false;
+    ) -> Result<(), Why> {
+        let rest = input.get(*at..).ok_or(Why::AfterEnd)?;
         let next = match chunk {
             Chunk::Data { left } => {
-                let n = left.min(rest.len() as u64) as usize;
-                self.emit(&rest[..n], out)?;
-                let next = match n as u64 == left {
+                let left = self.emit_part(rest, at, left, out)?;
+                match left == 0 {
                     true => Chunk::DataCr,
-                    false => Chunk::Data { left: left - n as u64 },
-                };
-                self.state = State::Body { whole, framing: Framing::Chunked(next) };
-                return Ok(n);
-            }
-            Chunk::Size { value, digits, at, line } => {
-                let line = line + 1;
-                if line > u32::from(self.limits.most_chunk_line) {
-                    return Err(Why::ChunkLineOver { most: self.limits.most_chunk_line });
-                }
-                match (at, b) {
-                    (SizeAt::Cr, b'\n') => match (digits, value) {
-                        (0, _) => return Err(Why::ChunkSize),
-                        (_, 0) => Chunk::Trailer { at: LineAt::Start, bytes: 0 },
-                        (_, value) => Chunk::Data { left: value },
-                    },
-                    (SizeAt::Cr, _) => return Err(Why::ChunkSize),
-                    (_, b'\r') => Chunk::Size { value, digits, at: SizeAt::Cr, line },
-                    (SizeAt::Extension, _) => {
-                        if b < b' ' && b != b'\t' {
-                            return Err(Why::ChunkSize);
-                        }
-                        Chunk::Size { value, digits, at: SizeAt::Extension, line }
-                    }
-                    (SizeAt::Digits, b';') => Chunk::Size { value, digits, at: SizeAt::Extension, line },
-                    (SizeAt::Digits, _) => {
-                        let d = (b as char).to_digit(16).ok_or(Why::ChunkSize)?;
-                        let value =
-                            value.checked_mul(16).and_then(|v| v.checked_add(u64::from(d))).ok_or(Why::ChunkSize)?;
-                        Chunk::Size { value, digits: digits.saturating_add(1), at: SizeAt::Digits, line }
-                    }
+                    false => Chunk::Data { left },
                 }
             }
-            Chunk::DataCr if b == b'\r' => Chunk::DataLf,
-            Chunk::DataLf if b == b'\n' => NEW_CHUNK,
+            Chunk::Size => {
+                if *at == 0 && plant.has(H1Plant::SizeLineRestarts) {
+                    self.line.clear();
+                }
+                let most = self.limits.most_chunk_line;
+                let over = Why::ChunkLineOver { most };
+                let complete = with alloc = self.alloc.handle() {
+                    read_line(&mut self.line, input, at, usize::from(most), over, Why::ChunkSize)
+                }?;
+                if !complete {
+                    return Ok(());
+                }
+                let left = chunk_size(self.line.strip_suffix(b"\r\n").ok_or(Why::ChunkSize)?)?;
+                if whole.status == 205 && left != 0 {
+                    return Err(Why::BodyOver { most: 0 });
+                }
+                self.body_after(left)?;
+                self.line.clear();
+                if left == 0 {
+                    Chunk::Trailer { fields: 0, bytes: 0, etag: self.header("etag").is_some() }
+                } else {
+                    Chunk::Data { left }
+                }
+            }
+            Chunk::DataCr if rest.first() == Some(&b'\r') => {
+                *at = at.checked_add(1).ok_or(Why::ChunkEnd)?;
+                Chunk::DataLf
+            }
+            Chunk::DataLf if rest.first() == Some(&b'\n') => {
+                *at = at.checked_add(1).ok_or(Why::ChunkEnd)?;
+                Chunk::Size
+            }
             Chunk::DataCr | Chunk::DataLf => return Err(Why::ChunkEnd),
-            Chunk::Trailer { at, bytes } => {
-                let bytes = bytes + 1;
-                if bytes > self.limits.most_head {
-                    return Err(Why::HeadOver { most: self.limits.most_head });
+            Chunk::Trailer { fields, bytes, etag } => {
+                let most = self.limits.most_head;
+                let room = most.checked_sub(bytes).ok_or(Why::HeadOver { most })?;
+                let limit = usize::try_from(room).map_err(Why::Size)?;
+                let complete = with alloc = self.alloc.handle() {
+                    read_line(&mut self.line, input, at, limit, Why::HeadOver { most }, Why::HeaderLine)
+                }?;
+                if !complete {
+                    return Ok(());
                 }
-                match (at, b) {
-                    (LineAt::Start, b'\n') => {
-                        ended = true;
-                        Chunk::Trailer { at, bytes }
-                    }
-                    (LineAt::Inside, b'\n') => Chunk::Trailer { at: LineAt::Start, bytes },
-                    (_, b'\r') => Chunk::Trailer { at, bytes },
-                    _ => Chunk::Trailer { at: LineAt::Inside, bytes },
+                if self.line.len() == 2 {
+                    self.state = State::Ended { whole, framing: Framing::Chunked(chunk) };
+                    return Ok(());
                 }
+                if fields >= self.limits.most_headers {
+                    return Err(Why::HeadersOver { most: self.limits.most_headers });
+                }
+                let (name, _) = field_parts(self.line.strip_suffix(b"\r\n").ok_or(Why::HeaderLine)?)?;
+                let is_etag = name.eq_ignore_ascii_case(b"etag");
+                let forbidden: &[&[u8]] = &[
+                    b"content-length", b"transfer-encoding", b"connection", b"trailer", b"upgrade",
+                    b"content-encoding", b"te", b"expect", b"if-match", b"if-none-match",
+                    b"if-modified-since", b"if-unmodified-since", b"if-range",
+                ];
+                if (is_etag && etag)
+                    || (!is_etag && SINGLETONS.iter().any(|(field, _)| name.eq_ignore_ascii_case(field)))
+                    || forbidden.iter().any(|field| name.eq_ignore_ascii_case(field))
+                {
+                    return Err(Why::HeaderLine);
+                }
+                let line_len = u32::try_from(self.line.len()).map_err(Why::Size)?;
+                let bytes = bytes.checked_add(line_len).ok_or(Why::HeadOver { most })?;
+                self.line.clear();
+                let fields = fields.checked_add(1).ok_or(Why::HeadersOver { most: self.limits.most_headers })?;
+                Chunk::Trailer { fields, bytes, etag: etag || is_etag }
             }
         };
-        let framing = Framing::Chunked(next);
-        self.state = match ended {
-            true => State::Ended { whole, framing },
-            false => State::Body { whole, framing },
-        };
-        Ok(1)
+        self.state = State::Body { whole, framing: Framing::Chunked(next) };
+        Ok(())
     }
 
     /// The whole head parsed, and the body's framing chosen.
     fn parse_head(&mut self) -> Result<(), Why> {
         self.fields.clear();
-        let head = &self.head[..];
-        let mut lines = head.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
-        let (version, status) = status_line(lines.next().unwrap_or(b""))?;
-        let mut offset = head.iter().position(|&b| b == b'\n').map_or(head.len(), |i| i + 1);
-        for line in lines {
+        let head: &[u8] = &self.head;
+        let mut lines = head.split_inclusive(|&b| b == b'\n');
+        let first = lines.next().ok_or(Why::StatusLine)?;
+        let (version, status) = status_line(first.strip_suffix(b"\r\n").ok_or(Why::StatusLine)?)?;
+        let most = self.limits.most_head;
+        let field_offset = |n: usize| u32::try_from(n).map_err(Why::Size);
+        let mut offset = first.len();
+        for raw_line in lines {
             let start = offset;
-            offset += line.len() + 1;
-            if head.get(start + line.len()) == Some(&b'\r') {
-                offset += 1;
-            }
+            offset = offset.checked_add(raw_line.len()).ok_or(Why::HeadOver { most })?;
+            let line = raw_line.strip_suffix(b"\r\n").ok_or(Why::HeaderLine)?;
             if line.is_empty() {
                 break;
             }
             if self.fields.len() >= usize::from(self.limits.most_headers) {
                 return Err(Why::HeadersOver { most: self.limits.most_headers });
             }
-            let colon = line.iter().position(|&b| b == b':').ok_or(Why::HeaderLine)?;
-            let name = &line[..colon];
-            if !core::str::from_utf8(name).is_ok_and(is_token) {
-                return Err(Why::HeaderLine);
+            let (name, raw) = field_parts(line)?;
+            let colon = start.checked_add(name.len()).ok_or(Why::HeaderLine)?;
+            // read_line permits only SP and HTAB among ASCII whitespace in the value.
+            let trimmed = skip_ows(raw);
+            let lead = raw.len().checked_sub(trimmed.len()).ok_or(Why::HeaderLine)?;
+            let v0 = colon.checked_add(1).and_then(|n| n.checked_add(lead)).ok_or(Why::HeaderLine)?;
+            let v1 = v0.checked_add(strip_trailing_ows(trimmed).len()).ok_or(Why::HeaderLine)?;
+            let field = Field {
+                name: (field_offset(start)?, field_offset(colon)?),
+                value: (field_offset(v0)?, field_offset(v1)?),
+            };
+            with alloc = self.alloc.handle() {
+                self.fields.try_push(field).map_err(|refused| Why::Alloc(refused.why))?;
             }
-            let raw = &line[colon + 1..];
-            if raw.iter().any(|&b| (b < b' ' && b != b'\t') || b == 0x7f) {
-                return Err(Why::HeaderLine);
-            }
-            let lead = raw.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
-            let trail = raw[lead..].iter().rev().take_while(|&&b| b == b' ' || b == b'\t').count();
-            let v0 = start + colon + 1 + lead;
-            let v1 = start + colon + 1 + raw.len() - trail;
-            self.fields
-                .try_push(Field { name: (start as u32, (start + colon) as u32), value: (v0 as u32, v1 as u32) })
-                .map_err(|refused| Why::Alloc(refused.why))?;
         }
         if status == 101 {
             return Err(Why::Switching);
         }
-        if (100..200).contains(&status) {
+        let (framing, length) = self.framing(version, status)?;
+        if status < 200 {
             // An interim response: the real one follows.
+            self.interim_bytes = self.interim_bytes.checked_add(self.head.len()).ok_or(Why::HeadOver { most })?;
             self.head.clear();
             self.fields.clear();
             self.state = State::Head { line_start: 0 };
             return Ok(());
         }
-        let (framing, length) = self.framing(status)?;
         let whole = Whole { status, version, length };
         self.state = match framing {
             Framing::Empty | Framing::Length { left: 0 } => State::Ended { whole, framing },
-            _ => State::Body { whole, framing },
+            Framing::Length { .. } | Framing::Chunked(_) | Framing::Close => State::Body { whole, framing },
         };
         // The bound is told after the head is recorded, so a refused head still says what it
         // answered (`status`, the headers): a ranged request's 404 with a body longer than the
-        // range is named by its status (bstd requests.rs `read_answer`), not by a zero. No byte of
-        // its body is taken: `emit` holds the same bound if it is fed again.
-        if let Framing::Length { left } = framing
-            && left > self.limits.most_body
-        {
-            return Err(Why::BodyOver { most: self.limits.most_body });
+        // range is named by its status (bstd requests.rs `read_answer`), not by a zero.
+        if let Framing::Length { left } = framing {
+            if left > self.limits.most_body {
+                return Err(Why::BodyOver { most: self.limits.most_body });
+            }
         }
         Ok(())
     }
 
     /// How the body of a response of `status` is framed, and the `Content-Length` its head gave.
-    fn framing(&self, status: u16) -> Result<(Framing, Option<u64>), Why> {
+    fn framing(&self, version: Version, status: u16) -> Result<(Framing, Option<u64>), Why> {
+        let forbidden = status < 200 || status == 204;
+        let empty = self.method == Method::Head || forbidden || status == 304;
+        let mut metadata_chunked = None;
         let mut coding: Option<&[u8]> = None;
         let mut length: Option<u64> = None;
-        for (name, value) in self.headers() {
+        let mut seen = Singletons::default();
+        for field in self.fields.iter() {
+            let (name, value) = field.parts(&self.head).ok_or(Why::HeaderLine)?;
             if name.eq_ignore_ascii_case(b"transfer-encoding") {
-                if coding.is_some() {
+                if empty {
+                    metadata_chunked = check_coding_metadata(value, metadata_chunked)?;
+                } else if coding.is_some() {
                     return Err(Why::TransferEncoding);
                 }
                 coding = Some(value);
             } else if name.eq_ignore_ascii_case(b"content-length") {
                 let n = digits(value).ok_or(Why::ContentLength)?;
-                if length.is_some_and(|l| l != n) {
+                if length.is_some() || (status == 205 && n != 0) {
                     return Err(Why::ContentLength);
                 }
                 length = Some(n);
+            } else if let Some(why) = seen.record(name) {
+                return Err(why);
             }
         }
-        let empty = self.method == Method::Head || status == 204 || status == 304;
-        let framing = match (coding, length) {
-            (Some(_), Some(_)) => return Err(Why::LengthAndChunked),
-            _ if empty => Framing::Empty,
-            (Some(coding), None) if coding.eq_ignore_ascii_case(b"chunked") => Framing::Chunked(NEW_CHUNK),
-            (Some(_), None) => return Err(Why::TransferEncoding),
-            (None, Some(n)) => Framing::Length { left: n },
-            (None, None) => Framing::Close,
+        if let Some(coding) = coding {
+            if length.is_some() {
+                return Err(Why::LengthAndChunked);
+            }
+            // On HEAD and 304 the coding describes a hypothetical GET body (RFC 9112 §6.1).
+            // No decoder is needed, but conflicting framing remains an error.
+            if forbidden || version == Version::Http10
+                || (empty && metadata_chunked.is_none())
+                || (!empty && !coding.eq_ignore_ascii_case(b"chunked"))
+            {
+                return Err(Why::TransferEncoding);
+            }
+        }
+        if forbidden && length.is_some() {
+            return Err(Why::ContentLength);
+        }
+        let framing = if empty {
+            Framing::Empty
+        } else if coding.is_some() {
+            Framing::Chunked(Chunk::Size)
+        } else if let Some(left) = length {
+            Framing::Length { left }
+        } else {
+            Framing::Close
         };
         Ok((framing, length))
     }
 }
 
-/// `HTTP/1.x NNN reason`: the version, and the status.
-fn status_line(line: &[u8]) -> Result<(Version, u16), Why> {
-    let rest = line.strip_prefix(b"HTTP/1.").ok_or(Why::StatusLine)?;
-    match rest {
-        [minor @ (b'0' | b'1'), b' ', a, b, c, tail @ ..] if [a, b, c].iter().all(|d| d.is_ascii_digit()) => {
-            if !(tail.is_empty() || tail[0] == b' ') || tail.iter().any(|&b| b < b' ' && b != b'\t') {
-                return Err(Why::StatusLine);
-            }
-            let version = if *minor == b'1' { Version::Http11 } else { Version::Http10 };
-            Ok((version, u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0')))
+/// Append through the first CRLF. Only HTAB is allowed among ASCII controls within a line.
+/// Inspect only new bytes and at most one saved CR.
+/// Never search the rest of a large input after the section budget runs out.
+fn read_line(
+    buf: &mut Vec<u8>,
+    input: &[u8],
+    at: &mut usize,
+    limit: usize,
+    over: Why,
+    malformed: Why,
+) -> Result<bool, Why> using alloc: Alloc<'_> {
+    let input = input.get(*at..).ok_or(malformed)?;
+    let room = limit.checked_sub(buf.len()).ok_or(over)?;
+    let mut cr = buf.last() == Some(&b'\r');
+    for (i, &byte) in input.iter().take(room).enumerate() {
+        if cr != (byte == b'\n') {
+            *at = at.checked_add(i).ok_or(over)?;
+            return Err(malformed);
         }
-        _ => Err(Why::StatusLine),
+        if cr {
+            let line = input.get(..=i).ok_or(malformed)?;
+            let end = at.checked_add(line.len()).ok_or(over)?;
+            buf.try_extend_from_slice(line).map_err(Why::Alloc)?;
+            *at = end;
+            return Ok(true);
+        }
+        cr = byte == b'\r';
+        if !cr && !field_byte(byte) {
+            *at = at.checked_add(i).ok_or(over)?;
+            return Err(malformed);
+        }
+    }
+    if input.len() > room {
+        *at = at.checked_add(room).ok_or(over)?;
+        return Err(over);
+    }
+    let end = at.checked_add(input.len()).ok_or(over)?;
+    buf.try_extend_from_slice(input).map_err(Why::Alloc)?;
+    *at = end;
+    Ok(false)
+}
+
+pub(crate) fn field_byte(byte: u8) -> bool {
+    byte == b'\t' || (byte >= b' ' && byte != 0x7f)
+}
+
+fn field_parts(line: &[u8]) -> Result<(&[u8], &[u8]), Why> {
+    let colon = line.iter().position(|&b| b == b':').ok_or(Why::HeaderLine)?;
+    let name = line.get(..colon).ok_or(Why::HeaderLine)?;
+    let raw = line.get(colon..).and_then(|s| s.strip_prefix(b":")).ok_or(Why::HeaderLine)?;
+    if !is_token(name) {
+        return Err(Why::HeaderLine);
+    }
+    Ok((name, raw))
+}
+
+fn skip_ows(mut rest: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', tail @ ..] = rest {
+        rest = tail;
+    }
+    rest
+}
+
+fn strip_trailing_ows(mut rest: &[u8]) -> &[u8] {
+    while let [prefix @ .., b' ' | b'\t'] = rest {
+        rest = prefix;
+    }
+    rest
+}
+
+fn take_token(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = rest.iter().position(|&b| matches!(b, b',' | b';' | b'=' | b' ' | b'\t')).unwrap_or(rest.len());
+    let (token, tail) = rest.get(..end).zip(rest.get(end..))?;
+    is_token(token).then_some((token, tail))
+}
+
+/// Both chunk extensions and transfer parameters allow a token or quoted-string.
+/// read_line already excluded controls other than HTAB, including in quoted-pairs.
+fn after_value(input: &[u8]) -> Option<&[u8]> {
+    let Some(mut quoted) = input.strip_prefix(b"\"") else {
+        return take_token(input).map(|(_, tail)| tail);
+    };
+    loop {
+        if let Some(tail) = quoted.strip_prefix(b"\"") {
+            return Some(tail);
+        }
+        let pair = quoted.strip_prefix(b"\\").unwrap_or(quoted);
+        quoted = pair.get(1..)?;
     }
 }
 
-/// Decimal digits, at least one and at most 19 (so no overflow), none else.
+/// HEAD and 304 can describe codings we cannot decode. A comma inside a quoted
+/// parameter is data. Across field lines, None means no coding yet and Some(true)
+/// means chunked ended the list. The head limit bounds ignored empty elements.
+fn check_coding_metadata(mut rest: &[u8], mut chunked: Option<bool>) -> Result<Option<bool>, Why> {
+    loop {
+        rest = skip_ows(rest);
+        while let Some(tail) = rest.strip_prefix(b",") {
+            rest = skip_ows(tail);
+        }
+        if rest.is_empty() {
+            return Ok(chunked);
+        }
+        if chunked == Some(true) {
+            return Err(Why::TransferEncoding);
+        }
+        let (coding, tail) = take_token(rest).ok_or(Why::TransferEncoding)?;
+        rest = skip_ows(tail);
+        chunked = Some(coding.eq_ignore_ascii_case(b"chunked"));
+        if chunked == Some(true) && rest.starts_with(b";") {
+            return Err(Why::TransferEncoding);
+        }
+        while let Some(param) = rest.strip_prefix(b";") {
+            let (_, tail) = take_token(skip_ows(param)).ok_or(Why::TransferEncoding)?;
+            let raw = skip_ows(tail).strip_prefix(b"=").ok_or(Why::TransferEncoding)?;
+            rest = skip_ows(after_value(skip_ows(raw)).ok_or(Why::TransferEncoding)?);
+        }
+        if rest.is_empty() {
+            return Ok(chunked);
+        }
+        rest = rest.strip_prefix(b",").ok_or(Why::TransferEncoding)?;
+    }
+}
+
+/// RFC 9112 §7.1.1 permits whitespace around separators, not after the last extension.
+fn chunk_size(line: &[u8]) -> Result<u64, Why> {
+    let mut value = 0u64;
+    let mut rest = line;
+    // The line budget bounds leading zeroes. Checked arithmetic bounds the value.
+    while let [byte, tail @ ..] = rest {
+        let Some(digit) = char::from(*byte).to_digit(16) else {
+            break;
+        };
+        value = value.checked_mul(16).and_then(|n| n.checked_add(u64::from(digit))).ok_or(Why::ChunkSize)?;
+        rest = tail;
+    }
+    if rest.len() == line.len() {
+        return Err(Why::ChunkSize);
+    }
+    while !rest.is_empty() {
+        let name = skip_ows(rest).strip_prefix(b";").ok_or(Why::ChunkSize)?;
+        let (_, tail) = take_token(skip_ows(name)).ok_or(Why::ChunkSize)?;
+        rest = tail;
+        if let Some(raw) = skip_ows(rest).strip_prefix(b"=") {
+            rest = after_value(skip_ows(raw)).ok_or(Why::ChunkSize)?;
+        }
+    }
+    Ok(value)
+}
+
+/// `HTTP/1.x NNN reason`: the version, and the status.
+fn status_line(line: &[u8]) -> Result<(Version, u16), Why> {
+    let rest = line.strip_prefix(b"HTTP/1.").ok_or(Why::StatusLine)?;
+    let [minor @ (b'0' | b'1'), b' ', a @ b'1'..=b'5', b, c, b' ', ..] = rest else {
+        return Err(Why::StatusLine);
+    };
+    let code = digits(&[*a, *b, *c]).ok_or(Why::StatusLine)?;
+    let version = if *minor == b'1' { Version::Http11 } else { Version::Http10 };
+    Ok((version, u16::try_from(code).map_err(Why::Size)?))
+}
+
+/// Decimal digits only, including all representable 20-digit lengths.
 fn digits(value: &[u8]) -> Option<u64> {
-    if value.is_empty() || value.len() > 19 || !value.iter().all(u8::is_ascii_digit) {
+    if value.is_empty() {
         return None;
     }
-    Some(value.iter().fold(0u64, |n, &b| n * 10 + u64::from(b - b'0')))
+    let mut n = 0u64;
+    for &byte in value {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u64::from(byte.checked_sub(b'0')?))?;
+    }
+    Some(n)
 }
 
 /// `bytes first-last/complete` (or `/*`).
 fn content_range(value: &[u8]) -> Option<ContentRange> {
-    let rest = value.strip_prefix(b"bytes ")?;
-    let dash = rest.iter().position(|&b| b == b'-')?;
-    let slash = rest.iter().position(|&b| b == b'/')?;
-    if slash < dash {
+    if !value.get(..6)?.eq_ignore_ascii_case(b"bytes ") {
         return None;
     }
-    let first = digits(&rest[..dash])?;
-    let last = digits(&rest[dash + 1..slash])?;
-    let complete = match &rest[slash + 1..] {
+    let mut parts = value.get(6..)?.splitn(2, |&b| b == b'/');
+    let mut span = parts.next()?.splitn(2, |&b| b == b'-');
+    let first = digits(span.next()?)?;
+    let last = digits(span.next()?)?;
+    let complete = match parts.next()? {
         b"*" => None,
         n => Some(digits(n)?),
     };

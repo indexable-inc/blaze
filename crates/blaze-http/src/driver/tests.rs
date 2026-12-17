@@ -18,21 +18,23 @@ use core::{
 
 use blaze_core::{
     Address, Completion as Finished, Conn, Done, Driver, Effect, Tag, Waker,
-    chan::{self, Receiver},
+    chan::{self, Receiver, TryRecvError},
     dgram::{Batch, Ecn},
     // The server is locked: a simulated process's step is `Send` (`Sim::other_process`).
     lock::Lock,
     sim::{Faults, Sim},
     wait::Deadline,
 };
-use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque, format_in, testing::heap};
+use blaze_own::{
+    Alloc, Arc, BTreeMap, DropWith, SharedAlloc, String, VecDeque, cap::Vec, replace_linear, testing::heap, text::format,
+};
 use blaze_sim::{Broke, Config as SimConfig, Tape};
 
 use super::{
     Answer, Asker, FetchEvent, Fetched, IN_FLIGHT_MOST, Inbox, Loop, Message, NEXT_EVENT, PeerDriver, PeerState, Plant,
     ProbeStopped, Shared, SpawnError, TAG_UDP_RECV, Told, UDP_BASE, UdpBindWhy, UdpOut, UdpState, serve,
 };
-use crate::{Client, Config, Event, Kind, Request, RequestId, Step, client::ConfigOpts, mailbox::Unanswered};
+use crate::{Client, Config, Event, Kind, NetDone, Request, RequestId, Step, client::ConfigOpts, mailbox::Unanswered, must_ok, must_some};
 
 /// Every request's timeout: the client's deadline for an answer that does not come.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,17 +62,17 @@ fn at() -> SocketAddr {
 }
 
 fn client() -> Client<'static> {
-    let tls = crate::roots::with_roots(crate::roots::empty_roots()).unwrap();
+    let tls = must_ok(crate::roots::with_roots(crate::roots::empty_roots()), "configure test TLS");
     Client::new(Config::new(ConfigOpts { tls, user_agent: "blaze-test", timeout: TIMEOUT, alloc: a() }))
 }
 
 /// Exercise TLS construction on the driver's stack, independent of the test harness's stack.
 #[test]
 fn https_client_hello_fits_driver_stack() {
-    crate::driver_thread("blaze-http h1")
+    let driver = crate::driver_thread("blaze-http h1")
         .spawn(|| {
             let mut client = client();
-            client.request(RequestId(1), Request::get("https://example.test/", a())).unwrap();
+            must_ok(client.request(RequestId(1), Request::get("https://example.test/", a())), "queue HTTPS request");
             let Some(crate::Io::Connect { conn, port: 443, .. }) = client.next_io() else {
                 panic!("expected an HTTPS connection");
             };
@@ -79,18 +81,17 @@ fn https_client_hello_fits_driver_stack() {
                 panic!("expected a TLS ClientHello");
             };
             assert_eq!(on, conn);
-            assert_eq!(bytes.first(), Some(&0x16), "TLS handshake record");
-            assert_eq!(bytes.get(5), Some(&1), "ClientHello after the five-byte record header");
-        })
-        .expect("start the HTTP driver thread")
-        .join()
-        .expect("construct and send the ClientHello");
+            assert_eq!(bytes.as_slice().first(), Some(&0x16), "TLS handshake record");
+            assert_eq!(bytes.as_slice().get(5), Some(&1), "ClientHello after the five-byte record header");
+        });
+    let thread = must_ok(driver, "start the HTTP driver thread");
+    must_ok(thread.join(), "construct and send the ClientHello");
 }
 
 /// What `it` displays as, in the test heap: a reason is matched by its words whether the
 /// client carries it as text or typed.
 fn said(it: impl core::fmt::Display) -> Text {
-    format_in!(a(), "{it}")
+    format(a(), core::format_args!("{it}"))
 }
 
 /// What `serve` and its handles share, its inbox waking `waker`.
@@ -99,8 +100,13 @@ fn shared(waker: Waker) -> Arc<Shared, SharedAlloc<'static>> {
 }
 
 /// The body the scripted server answers a path of `len` with.
-fn body_of(len: usize) -> Vec<u8, SharedAlloc<'static>> {
-    (0..len).map(|i| (i.wrapping_mul(31) ^ len) as u8).collect_in(a())
+fn body_of(len: usize) -> Vec<u8> using alloc: Alloc<'_> {
+    let mut body = Vec::with_capacity(len);
+    for i in 0..len {
+        let [low, ..] = (i.wrapping_mul(31) ^ len).to_le_bytes();
+        body.push(low);
+    }
+    body
 }
 
 /// What one of the server's effects was.
@@ -113,7 +119,7 @@ enum Did {
 
 /// One connection the server accepted.
 struct Peer {
-    asked: Vec<u8, SharedAlloc<'static>>,
+    asked: Vec<u8>,
     sending: bool,
     /// Each a `std` vector: what `Effect::Send` carries.
     queue: VecDeque<std::vec::Vec<u8>, SharedAlloc<'static>>,
@@ -121,9 +127,15 @@ struct Peer {
     hang: bool,
 }
 
+impl Drop for Peer {
+    fn drop(&mut self) {
+        replace_linear(&mut self.asked, Vec::new()).drop_with(a().local());
+    }
+}
+
 impl Peer {
     fn new() -> Peer {
-        Peer { asked: Vec::new_in(a()), sending: false, queue: VecDeque::new_in(a()), hang: false }
+        Peer { asked: Vec::new(), sending: false, queue: VecDeque::new_in(a()), hang: false }
     }
 }
 
@@ -135,7 +147,15 @@ struct Server {
     tags: BTreeMap<u64, Did, SharedAlloc<'static>>,
     peers: BTreeMap<Conn, Peer, SharedAlloc<'static>>,
     /// Each path answered, with the body sent for it.
-    sent: BTreeMap<Text, Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+    sent: BTreeMap<Text, Vec<u8>, SharedAlloc<'static>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        while let Some((_, body)) = self.sent.pop_first() {
+            body.drop_with(a().local());
+        }
+    }
 }
 
 impl Server {
@@ -180,52 +200,61 @@ impl Server {
             _ => return None,
         };
         let len: usize = parts.next()?.parse().ok()?;
-        let body = body_of(len);
-        let head = format_in!(a(), "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
-        let sent = if cut { &body[..len / 2] } else { &body[..] };
-        let mut bytes = std::vec::Vec::new();
-        bytes.extend_from_slice(head.as_bytes());
-        bytes.extend_from_slice(sent);
-        self.sent.insert(String::from_str_in(path, a()), Vec::from_slice_in(sent, a()));
-        Some((bytes, cut))
+        with alloc = a().local() {
+            let mut sent = body_of(len);
+            if cut {
+                sent.truncate(len / 2);
+            }
+            let head = format(a(), core::format_args!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"));
+            let mut bytes = std::vec::Vec::new();
+            bytes.extend_from_slice(head.as_bytes());
+            bytes.extend_from_slice(&sent);
+            if let Some(previous) = self.sent.insert(String::from_str_in(path, a()), sent) {
+                previous.drop_with(a().local());
+            }
+            Some((bytes, cut))
+        }
     }
 
     fn complete(&mut self, completion: Finished, effects: &mut std::vec::Vec<Effect>) {
         let Some(did) = self.tags.remove(&completion.tag.0) else { panic!("the server's {:?} was never asked", completion.tag) };
-        match (did, completion.done) {
-            (Did::Listen, Done::Accepted { conn }) => {
+        match (did, crate::NetDone::classify(completion.done)) {
+            (Did::Listen, NetDone::Accepted(conn)) => {
                 // The listen stays in flight: its tag is kept for the next.
                 self.tags.insert(completion.tag.0, Did::Listen);
                 self.peers.insert(conn, Peer::new());
                 self.recv(conn, effects);
             }
-            (Did::Recv(conn), Done::Read(bytes)) if bytes.is_empty() => {
+            (Did::Recv(conn), NetDone::Read(bytes)) if bytes.is_empty() => {
                 self.peers.remove(&conn);
                 let tag = self.tag(Did::Hangup);
                 effects.push(Effect::Hangup { conn, tag });
             }
-            (Did::Recv(conn), Done::Read(bytes)) => {
-                let mut answers: Vec<Text, SharedAlloc<'static>> = Vec::new_in(a());
+            (Did::Recv(conn), NetDone::Read(bytes)) => with alloc = a().local() {
+                let mut answers = Vec::new();
                 if let Some(peer) = self.peers.get_mut(&conn) {
                     peer.asked.extend_from_slice(&bytes);
                     while let Some(end) = peer.asked.windows(4).position(|it| it == b"\r\n\r\n") {
-                        let head: Vec<u8, SharedAlloc<'static>> = peer.asked.drain(..end + 4).collect_in(a());
-                        let line = core::str::from_utf8(&head).unwrap_or("");
+                        let consumed = end + 4;
+                        let head = must_some(peer.asked.get(..consumed), "complete request header");
+                        let line = core::str::from_utf8(head).unwrap_or("");
                         answers.push(String::from_str_in(line.split(' ').nth(1).unwrap_or(""), a()));
+                        peer.asked.copy_within(consumed.., 0);
+                        peer.asked.truncate(peer.asked.len() - consumed);
                     }
                 }
-                for path in answers {
-                    if let Some((bytes, cut)) = self.answer(&path)
-                        && let Some(peer) = self.peers.get_mut(&conn)
-                    {
-                        peer.queue.push_back(bytes);
-                        peer.hang |= cut;
+                for path in answers.iter() {
+                    if let Some((bytes, cut)) = self.answer(path) {
+                        if let Some(peer) = self.peers.get_mut(&conn) {
+                            peer.queue.push_back(bytes);
+                            peer.hang |= cut;
+                        }
                     }
                 }
                 self.pump(conn, effects);
                 self.recv(conn, effects);
-            }
-            (Did::Send(conn), Done::Sent(_)) => {
+            },
+            (Did::Send(conn), NetDone::Sent(_)) => {
                 let hang = match self.peers.get_mut(&conn) {
                     Some(peer) => {
                         peer.sending = false;
@@ -245,11 +274,22 @@ impl Server {
             }
             // A fault the seed drew: the server lets go of the connection, and its client's
             // request ends by its deadline.
-            (Did::Recv(conn) | Did::Send(conn), Done::Broken { .. } | Done::Failed(_)) => {
+            (Did::Recv(conn) | Did::Send(conn), NetDone::Broken(_) | NetDone::Failed(_)) => {
                 self.peers.remove(&conn);
             }
-            (Did::Listen, Done::Failed(_)) | (Did::Hangup, _) => {}
-            (_, done) => panic!("the server's effect completed with {done:?}"),
+            (Did::Listen, NetDone::Failed(_)) => {}
+            (
+                did @ (Did::Listen | Did::Recv(_) | Did::Send(_) | Did::Hangup),
+                done @ (NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_) | NetDone::Sent(_)
+                    | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)
+                    | NetDone::Bound { .. } | NetDone::Datagrams(_) | NetDone::SentDatagrams(_)
+                    | NetDone::DatagramsFailed { .. } | NetDone::Other(_) | NetDone::Fired
+                    | NetDone::Failed(_)),
+            ) => {
+                if !matches!(did, Did::Hangup) {
+                    panic!("the server's effect completed with {done:?}");
+                }
+            }
         }
     }
 }
@@ -258,7 +298,7 @@ impl Server {
 #[derive(Debug)]
 struct Seen {
     status: Option<u16>,
-    body: Vec<u8, SharedAlloc<'static>>,
+    body: Vec<u8>,
     /// How many times it ended (`Done`, `Failed`, `TimedOut`).
     ends: u32,
     done: bool,
@@ -267,17 +307,26 @@ struct Seen {
     after_end: bool,
 }
 
+impl Drop for Seen {
+    fn drop(&mut self) {
+        replace_linear(&mut self.body, Vec::new()).drop_with(a().local());
+    }
+}
+
 impl Seen {
     fn new() -> Seen {
-        Seen { status: None, body: Vec::new_in(a()), ends: 0, done: false, ended_at: None, after_end: false }
+        Seen { status: None, body: Vec::new(), ends: 0, done: false, ended_at: None, after_end: false }
     }
 }
 
 /// The requests one run asks: paths of the scripted server, by origin.
-fn requests() -> Vec<(Text, Text), SharedAlloc<'static>> {
-    let mut asked = Vec::new_in(a());
+fn requests() -> Vec<(Text, Text)> using alloc: Alloc<'_> {
+    let mut asked = Vec::new();
     for (i, len) in [0usize, 10, 70_000, 200_000].into_iter().enumerate() {
-        asked.push((format_in!(a(), "http://127.0.0.1:8080/n/{len}/{i}"), format_in!(a(), "/n/{len}/{i}")));
+        asked.push((
+            format(a(), core::format_args!("http://127.0.0.1:8080/n/{len}/{i}")),
+            format(a(), core::format_args!("/n/{len}/{i}")),
+        ));
     }
     asked.push((String::from_str_in("http://origin.test:8080/n/5/4", a()), String::from_str_in("/n/5/4", a())));
     asked.push((String::from_str_in("http://127.0.0.1:8080/silent/5", a()), String::from_str_in("/silent/5", a())));
@@ -285,7 +334,7 @@ fn requests() -> Vec<(Text, Text), SharedAlloc<'static>> {
 }
 
 /// One run under `seed`: the requests asked at once, driven to their ends, then the oracle.
-fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
+fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> using alloc: Alloc<'_> {
     let faulty = faults.fail_one_in != 0;
     let mut sim = Sim::new(seed, faults);
     sim.name("origin.test", &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
@@ -296,8 +345,8 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
     server.listen(&mut effects);
     sim.submit(&mut effects);
     let asked = requests();
-    for (i, (url, _)) in asked.iter().enumerate() {
-        core.ask(RequestId(i as u64), Request::get(url, a()), None);
+    for (i, (url, _)) in (0u64..).zip(asked.iter()) {
+        core.ask(RequestId(i), Request::get(url, a()), None);
     }
     let mut seen: BTreeMap<RequestId, Seen, SharedAlloc<'static>> = BTreeMap::new_in(a());
     let mut done = std::vec::Vec::new();
@@ -307,7 +356,7 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
             let (id, ends) = match &told {
                 Told::Event(event) => (event.request(), event.ends()),
                 Told::TimedOut(id) => (*id, true),
-                Told::Woke(key) => return Err(format_in!(a(), "woke sleep {key}, which no one asked")),
+                Told::Woke(key) => return Err(format(a(), core::format_args!("woke sleep {key}, which no one asked"))),
             };
             let it = seen.entry(id).or_insert_with(Seen::new);
             if it.ends > 0 {
@@ -316,7 +365,7 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
             match told {
                 Told::Event(Event::Head { status, .. }) => it.status = Some(status),
                 Told::Event(Event::Body { bytes, .. }) => {
-                    it.body.extend_from_slice(&bytes);
+                    with alloc = a().local() { it.body.extend_from_slice(&bytes) };
                     core.consumed(id, bytes.len());
                 }
                 Told::Event(Event::Done { .. }) => it.done = true,
@@ -340,37 +389,38 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
             }
         }
     }
-    for (i, (url, path)) in asked.iter().enumerate() {
-        let id = RequestId(i as u64);
-        let Some(it) = seen.get(&id) else { return Err(format_in!(a(), "seed {seed}: {url} told nothing")) };
+    for (i, (url, path)) in (0u64..).zip(asked.iter()) {
+        let id = RequestId(i);
+        let Some(it) = seen.get(&id) else { return Err(format(a(), core::format_args!("seed {seed}: {url} told nothing"))) };
         if it.ends != 1 || it.after_end {
-            return Err(format_in!(a(), "seed {seed}: {url} ended {} times (told after its end: {})", it.ends, it.after_end));
+            return Err(format(a(), core::format_args!(
+                "seed {seed}: {url} ended {} times (told after its end: {})", it.ends, it.after_end
+            )));
         }
         let ended = it.ended_at.unwrap_or(Duration::MAX);
         if ended > TIMEOUT + SLACK {
-            return Err(format_in!(a(), "seed {seed}: {url} ended at {ended:?}, past its deadline"));
+            return Err(format(a(), core::format_args!("seed {seed}: {url} ended at {ended:?}, past its deadline")));
         }
         let silent = path.starts_with("/silent");
-        match (silent, it.done, server.sent.get(path.as_str())) {
-            (true, true, _) => return Err(format_in!(a(), "seed {seed}: {url} is never answered, and was done")),
-            (true, false, _) => {}
-            (false, true, Some(body)) if it.status == Some(200) && it.body == *body => {}
-            (false, true, sent) => {
-                return Err(format_in!(
-                    a(),
+        let sent = server.sent.get(path.as_str());
+        match (silent, it.done) {
+            (true, true) => return Err(format(a(), core::format_args!("seed {seed}: {url} is never answered, and was done"))),
+            (true, false) => {}
+            (false, true) if it.status == Some(200) && sent == Some(&it.body) => {}
+            (false, true) => {
+                return Err(format(a(), core::format_args!(
                     "seed {seed}: {url} was done with {:?} and {} bytes; the server sent {:?} bytes",
                     it.status,
                     it.body.len(),
                     sent.map(|it| it.len())
-                ));
+                )));
             }
-            (false, false, _) if faulty => {}
-            (false, false, sent) => {
-                return Err(format_in!(
-                    a(),
+            (false, false) if faulty => {}
+            (false, false) => {
+                return Err(format(a(), core::format_args!(
                     "seed {seed}: {url} failed with no fault drawn; the server sent {:?} bytes",
                     sent.map(|it| it.len())
-                ));
+                )));
             }
         }
     }
@@ -388,8 +438,8 @@ fn faults(fail_one_in: u32) -> Faults {
 #[test]
 fn every_request_ends_once_by_its_deadline_with_the_servers_bytes() {
     for seed in 0..SEEDS {
-        run(seed, faults(0), Plant::None).unwrap();
-        run(seed, faults(16), Plant::None).unwrap();
+        must_ok(with alloc = a().local() { run(seed, faults(0), Plant::None) }, "run without faults");
+        must_ok(with alloc = a().local() { run(seed, faults(16), Plant::None) }, "run with faults");
     }
 }
 
@@ -397,7 +447,9 @@ fn every_request_ends_once_by_its_deadline_with_the_servers_bytes() {
 /// the oracle sees it fail (or end short) where it should be done.
 #[test]
 fn the_oracle_catches_a_dropped_completion() {
-    let caught = (0..SEEDS).filter(|seed| run(*seed, faults(0), Plant::DropCompletion { nth: 1 + seed % 3 }).is_err()).count();
+    let caught = (0..SEEDS).filter(|seed| {
+        with alloc = a().local() { run(*seed, faults(0), Plant::DropCompletion { nth: 1 + seed % 3 }).is_err() }
+    }).count();
     assert!(caught > 0, "a dropped receive completion went unseen under {SEEDS} seeds");
 }
 
@@ -405,8 +457,10 @@ fn the_oracle_catches_a_dropped_completion() {
 /// clock reaches no deadline it was not given), and the oracle says so.
 #[test]
 fn the_oracle_catches_a_deadline_never_armed() {
-    let caught = (0..SEEDS).filter(|seed| run(*seed, faults(0), Plant::NoDeadline).is_err()).count();
-    assert_eq!(caught as u64, SEEDS, "a deadline never armed went unseen");
+    let caught = (0..SEEDS).filter(|seed| {
+        with alloc = a().local() { run(*seed, faults(0), Plant::NoDeadline).is_err() }
+    }).count();
+    assert_eq!(u64::try_from(caught), Ok(SEEDS), "a deadline never armed went unseen");
 }
 
 /// The invariant: a request is timed from the step that starts it, wherever the client's clock
@@ -423,7 +477,7 @@ fn the_oracle_catches_a_deadline_never_armed() {
 #[test]
 fn a_request_asked_after_a_long_wait_is_timed_from_its_start() {
     let refused = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-    let url = format_in!(a(), "http://{refused}/a");
+    let url = format(a(), core::format_args!("http://{refused}/a"));
     let refused_said = said(refused);
     for seed in 0..SEEDS {
         let mut sim = Sim::new(seed, faults(0));
@@ -447,35 +501,77 @@ fn a_request_asked_after_a_long_wait_is_timed_from_its_start() {
         assert!(asked_at >= waited, "seed {seed}: the wait ended at {asked_at:?}");
         // Asked before the loop's next step, as a driver thread reads its inbox.
         core.ask(RequestId(0), Request::get(&url, a()), None);
-        let mut told = Vec::new_in(a());
-        for _ in 0..TURNS_MOST {
-            core.step(sim.now(), &mut effects);
-            while let Some(it) = core.next_told() {
-                told.push((sim.now(), it));
+        with alloc = a().local() {
+            let mut told = Vec::new();
+            for _ in 0..TURNS_MOST {
+                core.step(sim.now(), &mut effects);
+                while let Some(it) = core.next_told() {
+                    told.push((sim.now(), it));
+                }
+                if core.requests() == 0 {
+                    break;
+                }
+                sim.submit(&mut effects);
+                sim.poll(&mut done, core.deadline());
+                for completion in done.drain(..) {
+                    assert!(core.owns(completion.tag), "seed {seed}: {completion:?} is no effect of the loop's");
+                    core.complete(completion);
+                }
             }
-            if core.requests() == 0 {
-                break;
-            }
-            sim.submit(&mut effects);
-            sim.poll(&mut done, core.deadline());
-            for completion in done.drain(..) {
-                assert!(core.owns(completion.tag), "seed {seed}: {completion:?} is no effect of the loop's");
-                core.complete(completion);
-            }
+            let [(when, Told::Event(Event::Failed { request: RequestId(0), error }))] = &told[..] else {
+                panic!("seed {seed}: the request told {told:?}, not one failure");
+            };
+            assert!(
+                matches!(
+                    &error.kind,
+                    Kind::Io { step: Step::Connect, host, port: 9, why }
+                        if host.as_str() == "127.0.0.1" && said(why).contains("refused") && said(why).contains(refused_said.as_str())
+                ),
+                "seed {seed}: the request failed with {error:?}, not the refused connect"
+            );
+            assert!(*when < asked_at + SLACK, "seed {seed}: the refusal came at {when:?}, asked at {asked_at:?}");
         }
-        let [(when, Told::Event(Event::Failed { request: RequestId(0), error }))] = &told[..] else {
-            panic!("seed {seed}: the request told {told:?}, not one failure");
-        };
-        assert!(
-            matches!(
-                &error.kind,
-                Kind::Io { step: Step::Connect, host, port: 9, why }
-                    if host.as_str() == "127.0.0.1" && said(why).contains("refused") && said(why).contains(refused_said.as_str())
-            ),
-            "seed {seed}: the request failed with {error:?}, not the refused connect"
-        );
-        assert!(*when < asked_at + SLACK, "seed {seed}: the refusal came at {when:?}, asked at {asked_at:?}");
     }
+}
+
+#[test]
+fn denied_request_index_rolls_back_queued_entry() {
+    use blaze_own::{Erased, testing::FailAt};
+
+    let grant = Erased::new(FailAt::never(a()));
+    let tls = must_ok(crate::roots::with_roots(crate::roots::empty_roots()), "configure test TLS");
+    let config = Config::new(ConfigOpts {
+        tls, user_agent: "blaze-test", timeout: TIMEOUT, alloc: grant.shared(),
+    });
+    let mut core = Loop::new(Client::new(config), 0, 1);
+    // Make the ID index the only allocation in ask.
+    let reserved = with alloc = grant.shared().local() { core.queued.try_reserve(1) };
+    must_ok(reserved, "reserve the request queue entry");
+    grant.inner().fail_at(grant.inner().seen());
+    core.ask(RequestId(1), Request::get("http://127.0.0.1/", a()), None);
+    assert!(core.failure().is_some());
+    assert_eq!(core.requests(), 0);
+    assert!(!core.queued_ids.contains(&RequestId(1)));
+}
+
+#[test]
+fn queued_cancellation_and_expiry_preserve_fifo_and_release_ids() {
+    let mut core = Loop::new(client(), 0, 1);
+    let request = || Request::get("http://127.0.0.1/", a());
+    for id in 0..6 {
+        let until = (id == 1 || id == 4).then_some(TIMEOUT);
+        core.ask(RequestId(id), request(), until);
+    }
+    core.cancel(RequestId(2));
+    core.advance(TIMEOUT);
+    assert!(matches!(core.next_told(), Some(Told::TimedOut(RequestId(1)))));
+    assert!(matches!(core.next_told(), Some(Told::TimedOut(RequestId(4)))));
+    for id in [2, 1, 4] {
+        core.ask(RequestId(id), request(), None);
+    }
+    assert!(core.failure().is_none());
+    assert!(core.next_told().is_none());
+    assert!(core.queued.iter().map(|(id, ..)| id.0).eq([0, 3, 5, 2, 1, 4]));
 }
 
 /// Past `most` requests the rest wait in order, and an asker's deadline ends a request that
@@ -491,36 +587,44 @@ fn requests_past_the_bound_wait_and_an_askers_deadline_ends_one() {
     let within = Duration::from_secs(1);
     core.ask(RequestId(0), Request::get("http://127.0.0.1:8080/silent/0", a()), Some(within));
     core.ask(RequestId(1), Request::get("http://127.0.0.1:8080/n/3/1", a()), None);
-    let mut told = Vec::new_in(a());
-    let mut done = std::vec::Vec::new();
-    for _ in 0..TURNS_MOST {
-        core.step(sim.now(), &mut effects);
-        while let Some(it) = core.next_told() {
-            if let Told::Event(Event::Body { request, bytes }) = &it {
-                core.consumed(*request, bytes.len());
+    with alloc = a().local() {
+        let mut told = Vec::new();
+        let mut done = std::vec::Vec::new();
+        for _ in 0..TURNS_MOST {
+            core.step(sim.now(), &mut effects);
+            while let Some(it) = core.next_told() {
+                if let Told::Event(Event::Body { request, bytes }) = &it {
+                    core.consumed(*request, bytes.len());
+                }
+                told.push((sim.now(), it));
             }
-            told.push((sim.now(), it));
-        }
-        if core.requests() == 0 {
-            break;
-        }
-        sim.submit(&mut effects);
-        sim.poll(&mut done, core.deadline());
-        for completion in done.drain(..) {
-            if core.owns(completion.tag) {
-                core.complete(completion);
-            } else {
-                server.complete(completion, &mut effects);
+            if core.requests() == 0 {
+                break;
+            }
+            sim.submit(&mut effects);
+            sim.poll(&mut done, core.deadline());
+            for completion in done.drain(..) {
+                if core.owns(completion.tag) {
+                    core.complete(completion);
+                } else {
+                    server.complete(completion, &mut effects);
+                }
             }
         }
+        let first = must_some(
+            told.iter().position(|(_, it)| matches!(it, Told::TimedOut(RequestId(0)))),
+            "the first request timed out",
+        );
+        let (when, _) = &told[first];
+        assert!(*when >= within && *when < within + SLACK, "timed out at {when:?}");
+        let second = must_some(
+            told.iter().position(|(_, it)| matches!(it, Told::Event(Event::Head { request: RequestId(1), .. }))),
+            "the second was answered",
+        );
+        assert!(second > first, "the second started before the first ended: the bound was not held");
+        assert!(told.iter().any(|(_, it)| matches!(it, Told::Event(Event::Done { request: RequestId(1) }))));
+        assert_eq!(told.iter().filter(|(_, it)| matches!(it, Told::TimedOut(_))).count(), 1);
     }
-    let first = told.iter().position(|(_, it)| matches!(it, Told::TimedOut(RequestId(0)))).expect("the first request timed out");
-    let (when, _) = &told[first];
-    assert!(*when >= within && *when < within + SLACK, "timed out at {when:?}");
-    let second = told.iter().position(|(_, it)| matches!(it, Told::Event(Event::Head { request: RequestId(1), .. }))).expect("the second was answered");
-    assert!(second > first, "the second started before the first ended: the bound was not held");
-    assert!(told.iter().any(|(_, it)| matches!(it, Told::Event(Event::Done { request: RequestId(1) }))));
-    assert_eq!(told.iter().filter(|(_, it)| matches!(it, Told::TimedOut(_))).count(), 1);
 }
 
 // --- `serve`, the driver thread's loop, under the simulation's waker -----------------------
@@ -529,7 +633,7 @@ fn requests_past_the_bound_wait_and_an_askers_deadline_ends_one() {
 const REFUSED: u16 = 9;
 /// The longest idle the requests are posted after: past [`TIMEOUT`], so a request timed from a
 /// clock set before the wait starts with its timeout spent.
-const GAP_MOST: Duration = Duration::from_secs(15);
+const GAP_MOST_US: u64 = 15_000_000;
 /// What the oracle says of a request that ended past its timeout.
 const LATE: &str = "past its timeout";
 /// What the oracle says of a request that ended in something other than what it asked.
@@ -631,7 +735,7 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
     let shared = shared(waker);
     let (to, from) = chan::unbounded::<(u64, Fetched<'static>)>();
     let asked = tape.vec(1..=8, "requests", |tape| {
-        let gap = Duration::from_micros(tape.int_in(0..=GAP_MOST.as_micros() as u64, "idle before it, us"));
+        let gap = Duration::from_micros(tape.int_in(0..=GAP_MOST_US, "idle before it, us"));
         let asked = match tape.index(3, "what it asks") {
             0 => Asked::Answered { len: 10 },
             1 => Asked::Answered { len: 70_000 },
@@ -639,75 +743,77 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
         };
         (gap, asked)
     });
-    let mut posted = Vec::new_in(a());
-    let mut at = Duration::ZERO;
-    for (i, (gap, what)) in asked.iter().enumerate() {
-        at += *gap;
-        if *gap > TIMEOUT {
-            tape.reached("a request was posted after an idle past its timeout");
-        }
-        let url = match what {
-            Asked::Answered { len } => format_in!(a(), "http://127.0.0.1:8080/n/{len}/{i}"),
-            Asked::Refused => format_in!(a(), "http://127.0.0.1:{REFUSED}/r/{i}"),
-        };
-        // clone: the shared inbox, the answer's sender and the address, for the other thread's act
-        let (posting, to, asking) = (Arc::clone(&shared), to.clone(), url.clone());
-        let key = i as u64;
-        sim.wake_at(at, move || {
-            let asker = Asker::Collect { key, to: super::CollectTo::Direct(to), head: None, body: Vec::new_in(a()) };
-            posting.inbox.post(Message::Ask { id: RequestId(key), request: Request::get(&asking, a()), within: None, asker });
-        });
-        posted.push((at, *what, url));
-    }
-    drop(to);
-    // Every request has ended by then, its timeout and the simulation's latency past its post.
-    let stop_at = at + TIMEOUT + SLACK * 2;
-    // clone: the shared inbox, for the act that stops the loop
-    let stopping = Arc::clone(&shared);
-    sim.wake_at(stop_at, move || stopping.inbox.post(Message::Stop));
-    // A sleep of the loop's own past the stop: with every wake lost, the loop still turns, reads
-    // the stop and returns, so a lost wake is a late request the oracle names, never a hang.
-    let (woke, _sleeping) = chan::bounded(1);
-    shared.inbox.post(Message::Sleep { after: stop_at + TIMEOUT * 3, woke });
-    let mut core = Loop::new(client(), 0, IN_FLIGHT_MOST);
-    if fault == Fault::StaleClock {
-        core.plant(Plant::StaleClock);
-    }
-    let mut timed = Timed { sim: &mut sim, from: &from, ended: BTreeMap::new_in(a()), twice: None };
-    serve(&mut timed, core, &shared);
-    timed.stamp();
-    let Timed { ended, twice, .. } = timed;
-    if let Some(key) = twice {
-        return Err(Broke::Oracle(std::format!("request {key} told two ends")));
-    }
-    if sim.wakes_landed().parked > 0 {
-        tape.reached("a wake landed while the loop was parked");
-    }
-    let server = server.lock();
-    for (i, (at, what, url)) in posted.iter().enumerate() {
-        let Some((when, fetched)) = ended.get(&(i as u64)) else {
-            return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, never ended: {LATE}")));
-        };
-        if *when > *at + TIMEOUT + SLACK {
-            return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?}: {LATE}")));
-        }
-        match (what, fetched) {
-            (Asked::Answered { len }, Fetched::Answered { status: 200, body, .. })
-                if server.sent.get(format_in!(a(), "/n/{len}/{i}").as_str()) == Some(body) =>
-            {
-                tape.reached("a request was answered");
+    with alloc = a().local() {
+        let mut posted = Vec::new();
+        let mut at = Duration::ZERO;
+        for (key, (gap, what)) in (0u64..).zip(asked.iter()) {
+            at += *gap;
+            if *gap > TIMEOUT {
+                tape.reached("a request was posted after an idle past its timeout");
             }
-            (Asked::Refused, Fetched::Failed(error))
-                if matches!(&error.kind, Kind::Io { step: Step::Connect, port: REFUSED, why, .. } if said(why).contains("refused")) =>
-            {
-                tape.reached("a request was refused");
+            let url = match what {
+                Asked::Answered { len } => format(a(), core::format_args!("http://127.0.0.1:8080/n/{len}/{key}")),
+                Asked::Refused => format(a(), core::format_args!("http://127.0.0.1:{REFUSED}/r/{key}")),
+            };
+            // clone: the shared inbox, the answer's sender and the address, for the other thread's act
+            let (posting, to, asking) = (Arc::clone(&shared), to.clone(), url.clone());
+            sim.wake_at(at, move || {
+                let asker = Asker::Collect { key, to: super::CollectTo::Direct(to), response: None };
+                posting.inbox.post(Message::Ask { id: RequestId(key), request: Request::get(&asking, a()), within: None, asker });
+            });
+            posted.push((at, *what, url));
+        }
+        drop(to);
+        // Every request has ended by then, its timeout and the simulation's latency past its post.
+        let stop_at = at + TIMEOUT + SLACK * 2;
+        // clone: the shared inbox, for the act that stops the loop
+        let stopping = Arc::clone(&shared);
+        sim.wake_at(stop_at, move || stopping.inbox.post(Message::Stop));
+        // A sleep of the loop's own past the stop: with every wake lost, the loop still turns, reads
+        // the stop and returns, so a lost wake is a late request the oracle names, never a hang.
+        let (woke, _sleeping) = chan::bounded(1);
+        shared.inbox.post(Message::Sleep { after: stop_at + TIMEOUT * 3, woke });
+        let mut core = Loop::new(client(), 0, IN_FLIGHT_MOST);
+        if fault == Fault::StaleClock {
+            core.plant(Plant::StaleClock);
+        }
+        let mut timed = Timed { sim: &mut sim, from: &from, ended: BTreeMap::new_in(a()), twice: None };
+        serve(&mut timed, core, &shared);
+        timed.stamp();
+        let Timed { ended, twice, .. } = timed;
+        if let Some(key) = twice {
+            return Err(Broke::Oracle(std::format!("request {key} told two ends")));
+        }
+        if sim.wakes_landed().parked > 0 {
+            tape.reached("a wake landed while the loop was parked");
+        }
+        let server = server.lock();
+        for (i, (at, what, url)) in (0u64..).zip(posted.iter()) {
+            let Some((when, fetched)) = ended.get(&i) else {
+                return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, never ended: {LATE}")));
+            };
+            if *when > *at + TIMEOUT + SLACK {
+                return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?}: {LATE}")));
             }
-            (_, fetched) => {
-                return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?} in {fetched:?}: {WRONG}")));
+            match (what, fetched) {
+                (Asked::Answered { len }, Fetched::Answered { status: 200, body, .. })
+                    if server.sent.get(format(a(), core::format_args!("/n/{len}/{i}")).as_str())
+                        .map(|sent| sent.as_slice()) == Some(body.as_slice()) =>
+                {
+                    tape.reached("a request was answered");
+                }
+                (Asked::Refused, Fetched::Failed(error))
+                    if matches!(&error.kind, Kind::Io { step: Step::Connect, port: REFUSED, why, .. } if said(why).contains("refused")) =>
+                {
+                    tape.reached("a request was refused");
+                }
+                (Asked::Answered { .. } | Asked::Refused, Fetched::Answered { .. } | Fetched::Failed(_) | Fetched::TimedOut) => {
+                    return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?} in {fetched:?}: {WRONG}")));
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The invariant: every request posted to `serve`'s inbox at virtual time t, with a wake of its
@@ -789,7 +895,7 @@ fn silent_run(seed: u64, plant: Plant) -> Option<(Duration, Fetched<'static>)> {
     let mut sim = Sim::new(seed, faults(0));
     let shared = served(&mut sim, TIMEOUT * 3, TIMEOUT * 4);
     let (to, from) = chan::unbounded::<(u64, Fetched<'static>)>();
-    let asker = Asker::Collect { key: 0, to: super::CollectTo::Direct(to), head: None, body: Vec::new_in(a()) };
+    let asker = Asker::Collect { key: 0, to: super::CollectTo::Direct(to), response: None };
     let request = Request::get("http://127.0.0.1:8080/silent/0", a());
     shared.inbox.post(Message::Ask { id: RequestId(0), request, within: None, asker });
     let mut core = Loop::new(client(), 0, IN_FLIGHT_MOST);
@@ -798,6 +904,62 @@ fn silent_run(seed: u64, plant: Plant) -> Option<(Duration, Fetched<'static>)> {
     serve(&mut timed, core, &shared);
     timed.stamp();
     timed.ended.remove(&0)
+}
+
+#[test]
+fn collecting_a_full_window_resumes_reads_before_poll() {
+    let mut core = Loop::new(client(), 0, 1);
+    let mut effects = std::vec::Vec::new();
+    core.ask(RequestId(0), Request::get("http://127.0.0.1/", a()), None);
+    core.step(Duration::ZERO, &mut effects);
+    let [Effect::Connect { tag, .. }, ..] = &effects[..] else { panic!("no connect") };
+    core.complete(Finished { tag: *tag, done: Done::Connected { conn: Conn(1) } });
+    effects.clear();
+    core.step(Duration::ZERO, &mut effects);
+    let [Effect::Send { .. }, Effect::Recv { tag, .. }, ..] = &effects[..] else { panic!("no receive") };
+    // A single receive can deliver a window of decoded bytes before the last
+    // chunk. The next receive depends on the collector's acknowledgement.
+    let mut wire = std::vec::Vec::new();
+    with alloc = a().local() {
+        let mut zipped = blaze_own::Vec::new_in(a());
+        let plain = body_of(crate::WINDOW);
+        must_ok(
+            blaze_deflate::gzip(&plain, blaze_deflate::Level::Default, a(), &mut zipped),
+            "compress a window of test data",
+        );
+        let head = format(a(), core::format_args!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", zipped.len()
+        ));
+        wire.extend_from_slice(head.as_bytes());
+        wire.extend_from_slice(&zipped);
+        wire.extend_from_slice(b"\r\n");
+    };
+    assert!(wire.len() <= super::RECV_MOST);
+    core.complete(Finished { tag: *tag, done: Done::Read(wire) });
+    effects.clear();
+    let mut collected = 0;
+    core.step_with(Duration::ZERO, &mut effects, |core| {
+        while let Some(told) = core.next_told() {
+            if let Told::Event(Event::Body { request, bytes }) = told {
+                collected += bytes.len();
+                core.consumed(request, bytes.len());
+            }
+        }
+    });
+    assert_eq!(collected, crate::WINDOW);
+    assert!(matches!(&effects[..], [Effect::Recv { .. }, ..]));
+}
+
+#[test]
+fn tags_wrap_inside_the_loops_range() {
+    let mut core = Loop::new(client(), u64::MAX, 1);
+    core.sleep(1, TIMEOUT);
+    core.sleep(2, TIMEOUT);
+    assert!(core.owns(Tag(u64::MAX)));
+    assert!(core.owns(Tag(0)));
+    assert!(!core.owns(Tag(u64::MAX - 1)));
+    core.complete(Finished { tag: Tag(0), done: Done::Fired });
+    assert!(matches!(core.next_told(), Some(Told::Woke(2))));
 }
 
 /// A request through the stepped driver (`serve` on the simulation, the scripted server its
@@ -809,17 +971,25 @@ fn a_request_through_the_stepped_driver_is_read_whole_through_its_answer() {
     for seed in 0..SERVED_SEEDS {
         let mut sim = Sim::new(seed, faults(0));
         let mut answer = asked_through_serve(&mut sim, "http://127.0.0.1:8080/n/10/0");
-        let (mut status, mut body, mut done) = (None, Vec::new_in(a()), false);
-        while !done {
-            match answer.next(THERE) {
-                Ok(Some(Event::Head { status: it, .. })) => status = Some(it),
-                Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
-                Ok(Some(Event::Done { .. })) => done = true,
-                other => panic!("seed {seed}: the answer read {other:?} before its end"),
+        with alloc = a().local() {
+            let mut status = None;
+            let mut body = Vec::new();
+            let mut done = false;
+            while !done {
+                match answer.next(THERE) {
+                    Ok(Some(Event::Head { status: it, .. })) => status = Some(it),
+                    Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
+                    Ok(Some(Event::Done { .. })) => done = true,
+                    other @ (Ok(Some(Event::Failed { .. }) | None) | Err(Unanswered::TimedOut { .. })) => {
+                        panic!("seed {seed}: the answer read {other:?} before its end")
+                    }
+                }
             }
+            let expected = body_of(10);
+            assert_eq!(status, Some(200), "seed {seed}");
+            assert_eq!(body, expected, "seed {seed}");
+            assert!(matches!(answer.next(THERE), Ok(None)), "seed {seed}: the answer read past its end");
         }
-        assert_eq!((status, body), (Some(200), body_of(10)), "seed {seed}");
-        assert!(matches!(answer.next(THERE), Ok(None)), "seed {seed}: the answer read past its end");
     }
 }
 
@@ -858,20 +1028,25 @@ fn a_peer_that_closes_mid_response_is_the_typed_error() {
     for seed in 0..SERVED_SEEDS {
         let mut sim = Sim::new(seed, faults(0));
         let mut answer = asked_through_serve(&mut sim, "http://127.0.0.1:8080/cut/1000/0");
-        let mut body = Vec::new_in(a());
-        let failed = loop {
-            match answer.next(THERE) {
-                Ok(Some(Event::Head { status: 200, .. })) => {}
-                Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
-                Ok(Some(Event::Failed { error, .. })) => break error,
-                other => panic!("seed {seed}: the answer read {other:?}, not the failure of a body cut short"),
-            }
-        };
-        assert!(
-            matches!(&failed.kind, Kind::Io { step: Step::Body, host, port: 8080, .. } if host.as_str() == "127.0.0.1"),
-            "seed {seed}: it failed with {failed:?}"
-        );
-        assert!(body.len() <= 500 && body_of(1000).starts_with(&body), "seed {seed}: it read {} bytes of the half sent", body.len());
+        with alloc = a().local() {
+            let mut body = Vec::new();
+            let failed = loop {
+                match answer.next(THERE) {
+                    Ok(Some(Event::Head { status: 200, .. })) => {}
+                    Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
+                    Ok(Some(Event::Failed { error, .. })) => break error,
+                    other @ (Ok(Some(Event::Head { .. } | Event::Done { .. }) | None) | Err(Unanswered::TimedOut { .. })) => {
+                        panic!("seed {seed}: the answer read {other:?}, not the failure of a body cut short")
+                    }
+                }
+            };
+            assert!(
+                matches!(&failed.kind, Kind::Io { step: Step::Body, host, port: 8080, .. } if host.as_str() == "127.0.0.1"),
+                "seed {seed}: it failed with {failed:?}"
+            );
+            let expected = body_of(1000);
+            assert!(body.len() <= 500 && expected.starts_with(&body), "seed {seed}: it read {} bytes of the half sent", body.len());
+        }
     }
 }
 
@@ -885,7 +1060,7 @@ fn the_oracle_catches_a_wait_with_no_deadline() {
     for seed in 0..SERVED_SEEDS {
         let ended = silent_run(seed, Plant::NoDeadline);
         assert!(
-            ended.as_ref().is_none_or(|(when, _)| *when > TIMEOUT + SLACK),
+            ended.as_ref().map_or(true, |(when, _)| *when > TIMEOUT + SLACK),
             "seed {seed}: a wait with no deadline went unseen: {ended:?}"
         );
     }
@@ -943,7 +1118,10 @@ fn a_probe_socket_whose_bind_fails_fails_the_spawn_naming_why() {
             assert_eq!(at, probe_at());
             assert!(error.0.contains("in use"), "the bind failed for {error:?}, not the address in use");
         }
-        Err(other) => panic!("a bind at a held address failed the spawn with {other}"),
+        Err(other @ (
+            SpawnError::Thread(_) | SpawnError::Driver(_) | SpawnError::NoWaker | SpawnError::Ended
+            | SpawnError::TimedOut(_) | SpawnError::UdpBind { why: UdpBindWhy::Unanswered { .. }, .. }
+        )) => panic!("a bind at a held address failed the spawn with {other}"),
         Ok(ps) => panic!("a bind at a held address left the probe socket {:?}", ps.udp),
     }
     // No probing asked: no socket, nothing received or sent.
@@ -985,7 +1163,10 @@ fn a_failed_probe_receive_stops_probing_and_is_told_once() {
     ps.udp_done(got, &mut effects);
     match heard.try_recv() {
         Ok(FetchEvent::Datagram { from, bytes }) => assert_eq!((from, bytes), (replier_at, [7; super::MAX_UDP_REPLY])),
-        other => panic!("a reply on a working probe socket was told as {other:?}"),
+        other @ (Ok(FetchEvent::Http { .. } | FetchEvent::ProbeStopped { .. })
+            | Err(TryRecvError::Empty | TryRecvError::Disconnected)) => {
+            panic!("a reply on a working probe socket was told as {other:?}")
+        }
     }
     assert!(
         matches!(&effects[..], [Effect::RecvFrom { tag: TAG_UDP_RECV, .. }]),
@@ -1001,7 +1182,11 @@ fn a_failed_probe_receive_stops_probing_and_is_told_once() {
     assert_eq!(ps.udp, UdpState::Stopped { sock });
     let why = match heard.try_recv() {
         Ok(FetchEvent::ProbeStopped { why: ProbeStopped::Recv(error) }) if error.sock == sock => ProbeStopped::Recv(error),
-        other => panic!("a failed probe receive was told as {other:?}"),
+        other @ (Ok(FetchEvent::Http { .. } | FetchEvent::Datagram { .. }
+            | FetchEvent::ProbeStopped { why: ProbeStopped::Send(_) | ProbeStopped::Recv(_) })
+            | Err(TryRecvError::Empty | TryRecvError::Disconnected)) => {
+            panic!("a failed probe receive was told as {other:?}")
+        }
     };
     // Told once: a second failure, and a send after the stop, tell and ask nothing.
     ps.stop_probing(why);

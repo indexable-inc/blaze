@@ -1,16 +1,12 @@
 //! What the host's memory offers, as one plain value: the process's huge-page choice
-//! (`BLAZE_HUGE_PAGES`) and the three Linux settings blaze-mem used to read itself (the
-//! overcommit mode, the transparent huge page setting and the 2 MiB hugetlb pool's size).
+//! (`BLAZE_HUGE_PAGES`) and Linux's overcommit mode, transparent huge page policy and
+//! 2 MiB hugetlb pool size.
 //!
-//! blaze-mem sits below the effect layer, so it reads none of them: blaze-core reads them once
-//! at boot (the variable from the environment it is given, the files through its `Dir`), parses
-//! the TEXT with the functions here, and passes the [`HostMemory`] in
-//! ([`huge::chosen_in`](crate::huge::chosen_in) at the program's start; every later
-//! [`Region::reserve_huge`](crate::Region::reserve_huge) takes the choice made then). Until
-//! every caller does, the old entry points ([`huge::chosen`](crate::huge::chosen)) read them
-//! themselves and call the new ones.
-//!
-//! No `std` here: plain values and text parsers only.
+//! A caller with both THP settings can use [`ThpSetting::from_settings`] at boot
+//! and pass [`HostMemory`] to [`huge::chosen_in`](crate::huge::chosen_in).
+//! [`huge::chosen`](crate::huge::chosen) reads `enabled` through the OS layer and
+//! picks up `defrag` in [`ThpSetting::parse`]. Each later
+//! [`Region::reserve_huge`](crate::Region::reserve_huge) takes the choice made then.
 
 /// Which pages a region that asks for huge pages is made of, as the process chose it
 /// (`BLAZE_HUGE_PAGES`; huge.rs's table says what each costs).
@@ -77,35 +73,68 @@ impl Overcommit {
     }
 }
 
-/// Linux's transparent huge page setting (`/sys/kernel/mm/transparent_hugepage/enabled`).
+/// Linux's transparent huge page policy for advised mappings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThpSetting {
-    /// `[always]`.
+    /// `[always]` with no direct compaction on advised faults.
     Always,
-    /// `[madvise]`: huge pages where a region is advised `MADV_HUGEPAGE`, as ours are.
+    /// `[madvise]` with no direct compaction on advised faults.
     Madvise,
     /// `[never]`.
     Never,
+    /// Enabled, but the defrag policy may stall faults for synchronous compaction.
+    DefragBlocked,
     /// No setting: not Linux, a kernel without transparent huge pages, or a file not read.
     Missing,
 }
 
+/// A sysfs mode list marks exactly one complete token with brackets.
+fn active_mode(text: &str) -> Option<&str> {
+    let mut active = None;
+    for token in text.split_ascii_whitespace() {
+        if token.contains('[') || token.contains(']') {
+            let mode = token.strip_prefix('[')?.strip_suffix(']')?;
+            if active.is_some() || mode.is_empty() || mode.contains('[') || mode.contains(']') {
+                return None;
+            }
+            active = Some(mode);
+        }
+    }
+    active
+}
+
 impl ThpSetting {
-    /// The setting the file's `text` marks with brackets (`always [madvise] never`); `None`
-    /// when it marks none of the three.
+    /// Capture the host policy when the OS reader supplies `transparent_hugepage/enabled`.
     pub fn parse(text: &str) -> Option<ThpSetting> {
-        if text.contains("[never]") {
-            Some(ThpSetting::Never)
-        } else if text.contains("[madvise]") {
-            Some(ThpSetting::Madvise)
-        } else if text.contains("[always]") {
-            Some(ThpSetting::Always)
-        } else {
-            None
+        #[cfg(target_os = "linux")]
+        {
+            const PATH: &core::ffi::CStr =
+                crate::os::setting_path(b"/sys/kernel/mm/transparent_hugepage/defrag\0");
+            Self::from_settings(text, crate::os::read_setting(PATH, &mut [0; crate::os::SETTING_BYTES]))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::from_settings(text, None)
         }
     }
 
-    /// Whether Linux makes transparent huge pages for a region advised `MADV_HUGEPAGE`.
+    /// Decide from the two sysfs files. Even `defer+madvise` compacts synchronously
+    /// for advised mappings. An unreadable or unfamiliar policy cannot rule out a stall.
+    pub fn from_settings(enabled: &str, defrag: Option<&str>) -> Option<ThpSetting> {
+        let setting = match active_mode(enabled)? {
+            "always" => Self::Always,
+            "madvise" => Self::Madvise,
+            "never" => return Some(Self::Never),
+            _ => return None,
+        };
+        if matches!(defrag.and_then(active_mode), Some("never" | "defer")) {
+            Some(setting)
+        } else {
+            Some(Self::DefragBlocked)
+        }
+    }
+
+    /// Whether Linux offers THP without direct compaction on advised faults.
     pub fn offers(self) -> bool {
         matches!(self, ThpSetting::Always | ThpSetting::Madvise)
     }
@@ -142,6 +171,46 @@ mod tests {
     use super::{HostMemory, HugeChoice, Overcommit, ThpSetting};
     use crate::huge::{Pages, pages_for};
 
+    #[test]
+    fn advice_requires_enabled_thp_and_asynchronous_or_disabled_defrag() {
+        for (enabled, available) in [
+            ("[always] madvise never", true),
+            ("always [madvise] never\n", true),
+            ("always madvise [never]", false),
+            ("[defer]", false),
+            ("[defer+madvise]", false),
+            ("[always] [never]", false),
+            ("x[madvise]", false),
+            ("always madvise never", false),
+            ("", false),
+        ] {
+            for (defrag, safe) in [
+                (Some("[always] defer defer+madvise madvise never"), false),
+                (Some("always [defer] defer+madvise madvise never"), true),
+                (Some("always defer [defer+madvise] madvise never"), false),
+                (Some("always defer defer+madvise [madvise] never"), false),
+                (Some("always defer defer+madvise madvise [never]\n"), true),
+                (Some("[unknown]"), false),
+                (Some("[defer] [always]"), false),
+                (Some("[never"), false),
+                (Some(""), false),
+                (None, false),
+            ] {
+                let thp = ThpSetting::from_settings(enabled, defrag).unwrap_or(ThpSetting::Missing);
+                assert_eq!(thp.offers(), available && safe, "{enabled} {defrag:?}");
+                let host = HostMemory {
+                    huge_pages: HugeChoice::Transparent,
+                    overcommit: Overcommit::Unread,
+                    thp,
+                    huge_pool_2m: None,
+                };
+                let advise = cfg!(target_os = "linux") && available && safe;
+                let expected = if advise { Pages::Transparent } else { Pages::Base };
+                assert_eq!(crate::ok(pages_for(&host)), expected, "{enabled} {defrag:?}");
+            }
+        }
+    }
+
     /// `BLAZE_HUGE_PAGES=off` is base pages whatever the host offers (huge.rs's table: `off`
     /// -> [`Pages::Base`], "base pages, to measure what huge pages save"), as the old
     /// `huge::choose(Some("off"))` answered: the decision from a given [`HostMemory`] says no
@@ -150,7 +219,13 @@ mod tests {
     /// the choice fails). Prints "test host::tests::never_is_base_pages ... ok".
     #[test]
     fn never_is_base_pages() {
-        let settings = [ThpSetting::Always, ThpSetting::Madvise, ThpSetting::Never, ThpSetting::Missing];
+        let settings = [
+            ThpSetting::Always,
+            ThpSetting::Madvise,
+            ThpSetting::Never,
+            ThpSetting::DefragBlocked,
+            ThpSetting::Missing,
+        ];
         for thp in settings {
             for huge_pool_2m in [None, Some(0), Some(4096)] {
                 let host = HostMemory {
@@ -159,7 +234,7 @@ mod tests {
                     thp,
                     huge_pool_2m,
                 };
-                let pages = pages_for(&host).expect("`off` is honored on every host");
+                let pages = crate::ok(pages_for(&host));
                 assert_eq!(pages, Pages::Base, "{host:?}");
                 assert!(!pages.is_huge(), "{host:?}");
             }
@@ -171,7 +246,7 @@ mod tests {
             huge_pool_2m: None,
         };
         let expected = if cfg!(target_os = "linux") { Pages::Transparent } else { Pages::Base };
-        assert_eq!(pages_for(&offered).expect("the default"), expected);
+        assert_eq!(crate::ok(pages_for(&offered)), expected);
         assert_eq!(HugeChoice::from_setting("off"), Some(HugeChoice::Never));
         assert_eq!(HugeChoice::from_setting("always"), None);
     }

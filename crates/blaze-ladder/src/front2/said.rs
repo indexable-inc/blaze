@@ -7,6 +7,7 @@
 use std::format;
 use std::string::String;
 
+use super::heads::HeadError;
 use super::project::Refused;
 use super::source::NamesSource;
 use super::keys::Keys;
@@ -15,9 +16,10 @@ use super::keys::Keys;
 /// refusal and, for a head that did not resolve, its item by name and its text from the
 /// records (rule 19: a key alone says nothing to a reader).
 pub fn refused_words<'n, S: NamesSource<'n> + Copy>(names: S, refused: &Refused) -> String {
-    let named = match refused {
-        Refused::Check(super::check::CheckFail::Head { error: super::heads::HeadError::Item(key, _), .. }) => names.text_of(*key),
-        _ => None,
+    let named = if let Refused::Check(super::check::CheckFail::Head { error: HeadError::Item(key, _), .. }) = refused {
+        names.text_of(*key)
+    } else {
+        None
     };
     match named {
         Some(it) => {
@@ -38,8 +40,9 @@ pub fn refused_cause<'n, S: NamesSource<'n> + Copy>(names: S, keys: &Keys, refus
         // reason (no key, no range: those stay in the words).
         Refused::Lower(error @ BodyError::Head { item, error: head }) => {
             let at = match head {
-                super::heads::HeadError::Item(k, _) => *k,
-                _ => *item,
+                HeadError::Item(k, _) => *k,
+                HeadError::NoText(_) | HeadError::Cfg(_) | HeadError::NotAHead(..) | HeadError::Cycle(_)
+                | HeadError::NeedMade { .. } | HeadError::Key(_) | HeadError::Seed { .. } | HeadError::Filed { .. } => *item,
             };
             let shown = super::item_shown::ItemShown::of_lib(names, at);
             let path = shown.path().unwrap_or("an item the names source holds no path for").replace('\x1f', " ");
@@ -51,7 +54,8 @@ pub fn refused_cause<'n, S: NamesSource<'n> + Copy>(names: S, keys: &Keys, refus
             let class = super::item_shown::check_fail_class(names, keys, fail);
             format!("{} ({})", refused.text(), class.replace('\x1f', " "))
         }
-        _ => format!("{}", refused.text()),
+        Refused::NoBody | Refused::Spell(_) | Refused::Container(_) | Refused::MemberNotFiled
+        | Refused::MemberHead(_) | Refused::Length(_) | Refused::Lengths => format!("{}", refused.text()),
     }
 }
 

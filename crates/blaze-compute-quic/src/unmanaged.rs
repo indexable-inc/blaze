@@ -19,43 +19,6 @@ pub(crate) fn try_push_linear<T: for<'a> DropWith<Alloc<'a>>>(
     Ok(())
 }
 
-/// Removes the element at `index` while preserving the relative order of remaining elements.
-pub(crate) fn remove_shift<T>(
-    #[blaze::consumes] vec: &mut Vec<T>,
-    index: usize,
-) -> Option<T> {
-    if index >= vec.len() {
-        return None;
-    }
-    Some(vec.remove_shift(index))
-}
-
-/// Compacts a vector of `Copy` elements in place, keeping elements for which `keep` returns `true`.
-pub(crate) fn retain_copy<T: Copy>(
-    vec: &mut Vec<T>,
-    mut keep: impl FnMut(&T) -> bool,
-) {
-    let len = vec.len();
-    let mut read = 0usize;
-    let mut write = 0usize;
-    while read < len {
-        let item = match vec.as_slice().get(read) {
-            Some(&v) => v,
-            None => break,
-        };
-        if keep(&item) {
-            if write != read {
-                if let Some(slot) = vec.as_mut_slice().get_mut(write) {
-                    *slot = item;
-                }
-            }
-            write += 1;
-        }
-        read += 1;
-    }
-    vec.truncate(write);
-}
-
 /// Membership test on a strictly sorted slice.
 #[inline]
 pub(crate) fn sorted_set_contains<T: Ord>(set: &[T], value: &T) -> bool {
@@ -79,7 +42,7 @@ pub(crate) fn sorted_set_try_insert<T: Ord + Copy>(
 /// Looks up `key` in a strictly sorted `(K, V)` slice.
 #[inline]
 pub(crate) fn sorted_map_get<'a, K: Ord, V>(map: &'a [(K, V)], key: &K) -> Option<&'a V> {
-    let at = map.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
+    let Ok(at) = map.binary_search_by(|(k, _)| k.cmp(key)) else { return None };
     map.get(at).map(|(_, v)| v)
 }
 
@@ -98,14 +61,4 @@ pub(crate) fn sorted_map_try_insert<K: Ord + Copy, V>(
     };
     map.try_insert_shift(at, (key, value))?;
     Ok(None)
-}
-
-/// Removes `key` from a strictly sorted `(K, V)` [`Vec`].
-pub(crate) fn sorted_map_remove<K: Ord + Copy, V>(
-    #[blaze::consumes] map: &mut Vec<(K, V)>,
-    key: &K,
-) -> Option<V> {
-    let at = map.as_slice().binary_search_by(|(k, _)| k.cmp(key)).ok()?;
-    let (_, value) = map.remove_shift(at);
-    Some(value)
 }

@@ -17,10 +17,17 @@ struct Spawner {
     every: u32,
 }
 
+enum Wall {
+    MinX,
+    MaxX,
+    MinY,
+    MaxY,
+}
+
 #[derive(Event)]
 struct Bounced {
     entity: Entity,
-    wall: u8,
+    wall: Wall,
 }
 
 #[derive(Resource, Default)]
@@ -38,7 +45,8 @@ struct Lcg(u64);
 impl Lcg {
     fn unit(&mut self) -> f32 {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+        let [a, b, c, ..] = self.0.to_be_bytes();
+        (f32::from(u16::from_be_bytes([a, b])) * 256.0 + f32::from(c)) / 16_777_216.0
     }
 }
 
@@ -66,20 +74,30 @@ fn movement(mut query: Query<(&mut Position, &Velocity)>) {
 
 fn bounce(mut query: Query<(Entity, &mut Position, &mut Velocity)>, mut events: EventWriter<Bounced>) {
     for (entity, mut position, mut velocity) in &mut query {
-        for axis in 0..2 {
-            let at = position.0[axis];
-            if !(0.0..=BOUNDS).contains(&at) {
-                position.0[axis] = at.clamp(0.0, BOUNDS);
-                velocity.0[axis] = -velocity.0[axis] * 0.98;
-                events.send(Bounced { entity, wall: (axis * 2) as u8 + u8::from(at > 0.0) });
-            }
+        let at = position.0;
+        if !(0.0..=BOUNDS).contains(&at.x) {
+            position.0.x = at.x.clamp(0.0, BOUNDS);
+            velocity.0.x = -velocity.0.x * 0.98;
+            events.send(Bounced { entity, wall: if at.x > 0.0 { Wall::MaxX } else { Wall::MinX } });
+        }
+        if !(0.0..=BOUNDS).contains(&at.y) {
+            position.0.y = at.y.clamp(0.0, BOUNDS);
+            velocity.0.y = -velocity.0.y * 0.98;
+            events.send(Bounced { entity, wall: if at.y > 0.0 { Wall::MaxY } else { Wall::MinY } });
         }
     }
 }
 
 fn count_bounces(mut events: EventReader<Bounced>, mut tally: ResMut<Tally>, spawners: Query<&Spawner>) {
     for bounced in events.read() {
-        tally.bounces[bounced.wall as usize] += 1 + u32::from(spawners.contains(bounced.entity));
+        let [min_x, max_x, min_y, max_y] = &mut tally.bounces;
+        let count = match bounced.wall {
+            Wall::MinX => min_x,
+            Wall::MaxX => max_x,
+            Wall::MinY => min_y,
+            Wall::MaxY => max_y,
+        };
+        *count += 1 + u32::from(spawners.contains(bounced.entity));
     }
 }
 
@@ -104,10 +122,10 @@ fn expire(mut commands: Commands, mut tally: ResMut<Tally>, mut query: Query<(En
 }
 
 fn changed(query: Query<(), Changed<Position>>, mut tally: ResMut<Tally>) {
-    tally.moved += query.iter().count() as u64;
+    tally.moved += query.iter().map(|()| 1u64).sum::<u64>();
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let updates: u32 = std::env::args().nth(1).and_then(|it| it.parse().ok()).unwrap_or(300);
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -127,10 +145,12 @@ fn main() {
     rows.sort_by_key(|row| row.0);
     let sum = rows.iter().fold(Vec2::ZERO, |sum, row| sum + row.1);
     let energy: f32 = rows.iter().map(|row| row.2.length_squared()).sum();
-    println!("{} entities, centre {:.3} {:.3}, energy {:.1}", rows.len(), sum.x / rows.len() as f32, sum.y / rows.len() as f32, energy);
+    let count = f32::from(u16::try_from(rows.len())?);
+    println!("{} entities, centre {:.3} {:.3}, energy {:.1}", rows.len(), sum.x / count, sum.y / count, energy);
     for row in rows.iter().step_by(rows.len() / 8 + 1) {
         println!("  {:?} at {:.4} {:.4}", row.0, row.1.x, row.1.y);
     }
     let mut parents = world.query::<(&Children, &Spawner)>();
     println!("{} spawners with children", parents.iter(world).count());
+    Ok(())
 }

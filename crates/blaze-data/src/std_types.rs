@@ -7,6 +7,7 @@
 //! out of scope, and its paths have no byte form to fall back on.
 
 #![blaze::sans_io]
+#![expect(blaze::std_use, reason = "the `std` feature alone: impls for std's `String`, `Vec` and `PathBuf`")]
 
 extern crate std;
 
@@ -35,7 +36,7 @@ impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for StdVec<T> {
 
 impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for StdVec<T> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<StdVec<T>, ShapeError<A>> {
-        let mut out = StdVec::with_capacity(c.list()?.len());
+        let mut out = StdVec::with_capacity(c.list()?.len().min(crate::map::INITIAL_ITEMS));
         c.each(|item| {
             out.push(item.get()?);
             Ok::<(), ShapeError<A>>(())
@@ -61,12 +62,7 @@ mod path {
         fn to_value(&self, alloc: A) -> Value<A> {
             match self.to_str() {
                 Some(text) => text.to_value(alloc),
-                None => {
-                    let bytes = self.as_os_str().as_bytes();
-                    let mut out = Vec::with_capacity_in(bytes.len(), alloc);
-                    out.extend_from_slice(bytes);
-                    Value::Bytes(out)
-                }
+                None => Value::Bytes(Vec::from_slice_in(self.as_os_str().as_bytes(), alloc)),
             }
         }
     }
@@ -83,8 +79,59 @@ mod path {
             match c.value() {
                 Value::Text(text) => Ok(PathBuf::from(text.as_str())),
                 Value::Bytes(bytes) => Ok(PathBuf::from(OsStr::from_bytes(bytes.as_slice()))),
-                _ => Err(c.expected(Kind::Text)),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::List(_) | Value::Map(_) => Err(c.expected(Kind::Text)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StdString, StdVec, std::string::ToString};
+    use crate::test_support::{err, ok};
+    use crate::{Cursor, ToValue, Value, tests::{Heap, heap}};
+    #[cfg(unix)]
+    use crate::{Kind, Shape};
+
+    #[test]
+    fn std_types_are_read_and_written_strictly() {
+        let read = |value: &Value<Heap>| Cursor::root(value, heap()).get::<StdVec<StdString>>();
+        let names: StdVec<StdString> = StdVec::from(["a".to_string(), "b".to_string()]);
+        let value = names.to_value(heap());
+        assert_eq!(value, Value::array(heap()).item("a").item("b").build());
+        assert_eq!(ok(read(&value)), names);
+        let error = err(read(&Value::array(heap()).item("a").item(&1i64).build()));
+        assert_eq!(error.to_string(), "[1]: expected text, found integer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_round_trip_as_text_or_bytes() {
+        use super::std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
+
+        let path = PathBuf::from("/tmp/x y");
+        let value = path.to_value(heap());
+        assert_eq!(value.as_str(), Some("/tmp/x y"));
+        assert_eq!(ok(Cursor::root(&value, heap()).get::<PathBuf>()), path);
+        let raw = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff"));
+        let value = raw.to_value(heap());
+        assert_eq!(value.as_bytes(), Some(&b"/tmp/\xff"[..]));
+        assert_eq!(ok(Cursor::root(&value, heap()).get::<PathBuf>()), raw);
+        let integer = Value::from_in(&1i64, heap());
+        assert!(matches!(
+            err(Cursor::root(&integer, heap()).get::<PathBuf>()).shape,
+            Shape::Expected { expected: Kind::Text, found: Kind::Int }
+        ));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn on_small_stack(body: impl FnOnce() + Send + 'static) {
+    use crate::test_support::ok;
+
+    let thread = ok(std::thread::Builder::new().stack_size(64 << 10).spawn(body));
+    if let Err(payload) = thread.join() {
+        std::panic::resume_unwind(payload);
     }
 }

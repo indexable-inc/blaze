@@ -2,14 +2,13 @@
 
 // High level formatting functions.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use core::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::ast;
 use crate::span::Span;
-use blaze_trace::debug;
 
 use self::newline_style::apply_newline_style;
 use crate::comment::{CharClasses, FullCodeCharKind};
@@ -25,10 +24,6 @@ use crate::{ErrorKind, FormatReport, Input, Session, modules, source_file};
 mod generated;
 mod newline_style;
 
-// A map of the files of a crate, with their new content
-pub(crate) type SourceFile = Vec<FileRecord>;
-pub(crate) type FileRecord = (FileName, String);
-
 impl<'b, T: Write + 'b> Session<'b, T> {
     /// Formats `input`. `required_version` is checked by the caller: `Session::format` for a
     /// session's input; a snippet (`format_snippet`) runs inside such a call, with a config
@@ -42,13 +37,16 @@ impl<'b, T: Write + 'b> Session<'b, T> {
             if self.config.disable_all_formatting() {
                 // When the input is from stdin, echo back the input.
                 return match input {
-                    Input::Text(ref buf) => echo_back_stdin(buf),
-                    _ => Ok(FormatReport::new()),
+                    Input::Text(ref buf) => self.echo_back_stdin(buf),
+                    Input::File(_) => Ok(FormatReport::new()),
                 };
             }
 
             let config = &self.config.clone();
             let format_result = format_project(input, config, self, is_macro_def);
+            if self.minimal_config_target.is_some() {
+                self.config.inherit_usage(config);
+            }
 
             format_result.map(|report| {
                 self.errors.add(&report.internal.borrow().1);
@@ -62,42 +60,27 @@ impl<'b, T: Write + 'b> Session<'b, T> {
 fn should_skip_module<T: FormatHandler>(
     config: &Config,
     context: &FormatContext<'_, T>,
-    input_is_stdin: bool,
     main_file: &FileName,
     path: &FileName,
     module: &Module<'_>,
-) -> bool {
+) -> Result<bool, ErrorKind> {
     if contains_skip(module.attrs()) {
-        return true;
+        return Ok(true);
     }
 
     if config.skip_children() && path != main_file {
-        return true;
+        return Ok(true);
     }
 
-    if !input_is_stdin && context.ignore_file(path) {
-        return true;
+    if context.ignore_file(path) {
+        return Ok(true);
     }
 
-    // FIXME(calebcartwright) - we need to determine how we'll handle the
-    // `format_generated_files` option with stdin based input.
-    if !input_is_stdin && !config.format_generated_files() {
-        let source_file = context.psess.span_to_file_contents(module.span);
-        let src = source_file.src.as_ref().expect("SourceFile without src");
-
-        if is_generated_file(src, config) {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn echo_back_stdin(input: &str) -> Result<FormatReport, ErrorKind> {
-    if let Err(e) = io::stdout().write_all(input.as_bytes()) {
-        return Err(From::from(e));
-    }
-    Ok(FormatReport::new())
+    let source_file = context.psess.span_to_file_contents(module.span);
+    let src = source_file.src.as_ref().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("{path}: missing module source"))
+    })?;
+    Ok(!config.format_generated_files() && is_generated_file(src, config))
 }
 
 // Format an entire crate (or subset of the module tree).
@@ -107,10 +90,9 @@ fn format_project<T: FormatHandler>(
     handler: &mut T,
     is_macro_def: bool,
 ) -> Result<FormatReport, ErrorKind> {
-    let mut timer = Timer::start();
-
     let main_file = input.file_name();
     let input_is_stdin = main_file == FileName::Stdin;
+    let start = (!cfg!(target_arch = "wasm32") && !input_is_stdin).then(Instant::now);
 
     let psess = ParseSess::new(config)?;
     if config.skip_children() && psess.ignore_file(&main_file) {
@@ -118,7 +100,7 @@ fn format_project<T: FormatHandler>(
     }
 
     // Parse the crate.
-    let mut report = FormatReport::new();
+    let report = FormatReport::new();
     let directory_ownership = input.to_directory_ownership();
 
     let krate = match Parser::parse_crate(input, &psess) {
@@ -139,29 +121,31 @@ fn format_project<T: FormatHandler>(
         &context.psess,
         directory_ownership.unwrap_or(DirectoryOwnership::UnownedViaBlock),
         !input_is_stdin && !config.skip_children(),
+        context.handler.minimal_config_target(),
     )
-    .visit_crate(&krate);
-    let files = files
-        .into_iter()
-        .filter(|(path, module)| {
-            input_is_stdin
-                || !should_skip_module(config, &context, input_is_stdin, &main_file, path, module)
-        })
-        .collect::<Vec<_>>();
-
-    timer = timer.done_parsing();
+    .visit_crate(&krate)?;
+    let mut selected = Vec::new();
+    for (path, module) in files {
+        if input_is_stdin || !should_skip_module(config, &context, &main_file, &path, &module)? {
+            selected.push((path, module));
+        }
+    }
+    let timings = start.map(|begin| (begin, Instant::now()));
 
     // Suppress error output if we have to do any further parsing.
     context.psess.set_silent_emitter();
 
-    for (path, module) in files {
+    for (path, module) in selected {
         if input_is_stdin && contains_skip(module.attrs()) {
-            return echo_back_stdin(context.psess.snippet_provider(module.span).entire_snippet());
+            // Snippets are normalized for parsing. Echo the original BOM and line endings.
+            let original = context.psess.get_original_snippet(&path).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing stdin source")
+            })?;
+            return context.handler.echo_back_stdin(&original);
         }
-        should_emit_verbose(input_is_stdin, config, || println!("Formatting {}", path));
+        should_emit_verbose(input_is_stdin, config, || eprintln!("Formatting {}", path));
         context.format_file(path, &module, is_macro_def)?;
     }
-    timer = timer.done_formatting();
 
     // blaze: the modules that resolved are formatted; each that did not is an error naming its
     // `mod` and the file it points at, all of them at once.
@@ -169,13 +153,15 @@ fn format_project<T: FormatHandler>(
         return Err(ErrorKind::ModuleResolutionError(unresolved));
     }
 
-    should_emit_verbose(input_is_stdin, config, || {
-        println!(
-            "Spent {0:.3} secs in the parsing phase, and {1:.3} secs in the formatting phase",
-            timer.get_parse_time(),
-            timer.get_format_time(),
-        )
-    });
+    if let Some((begin, parsed)) = timings {
+        should_emit_verbose(false, config, || {
+            eprintln!(
+                "Spent {0:.3} secs in the parsing phase, and {1:.3} secs in the formatting phase",
+                parsed.saturating_duration_since(begin).as_secs_f32(),
+                parsed.elapsed().as_secs_f32(),
+            )
+        });
+    }
 
     Ok(context.report)
 }
@@ -225,21 +211,21 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             blaze_own::LocalShare::local_share(&self.report),
         );
         visitor.skip_context.update_with_attrs(&self.krate.attrs);
+        visitor.buffer.reserve(snippet_provider.entire_snippet().len().min(crate::MAX_INITIAL_CAPACITY));
         visitor.is_macro_def = is_macro_def;
         visitor.last_pos = snippet_provider.start_pos();
         visitor.skip_empty_lines(snippet_provider.end_pos());
         visitor.format_separate_mod(module, snippet_provider.end_pos());
 
-        debug_assert_eq!(
-            visitor.line_number,
-            count_newlines(&visitor.buffer),
-            "failed in format_file visitor.buffer:\n {:?}",
-            visitor.buffer
-        );
+        let num_newlines = count_newlines(&visitor.buffer);
+        if self.report.internal.borrow().1.has_parsing_errors
+            || visitor.line_number != num_newlines
+        {
+            return Err(ErrorKind::ParseError);
+        }
 
         // For some reason, the source_map does not include terminating
         // newlines so we must add one on for each file. This is sad.
-        let num_newlines = count_newlines(&visitor.buffer);
         if self
             .config
             .file_lines()
@@ -279,6 +265,10 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
 
 // Handle the results of formatting.
 trait FormatHandler {
+    fn minimal_config_target(&self) -> Option<&std::path::Path>;
+
+    fn echo_back_stdin(&mut self, input: &str) -> Result<FormatReport, ErrorKind>;
+
     fn handle_formatted_file(
         &mut self,
         psess: &ParseSess,
@@ -289,6 +279,18 @@ trait FormatHandler {
 }
 
 impl<'b, T: Write + 'b> FormatHandler for Session<'b, T> {
+    fn minimal_config_target(&self) -> Option<&std::path::Path> {
+        self.minimal_config_target.as_deref()
+    }
+
+    fn echo_back_stdin(&mut self, input: &str) -> Result<FormatReport, ErrorKind> {
+        // Only the plain-text emitter expects unchanged input on its output stream.
+        if let (crate::emitter::Emitter::Stdout(_), Some(out)) = (&self.emitter, &mut self.out) {
+            out.write_all(input.as_bytes())?;
+        }
+        Ok(FormatReport::new())
+    }
+
     // Called for each formatted file.
     fn handle_formatted_file(
         &mut self,
@@ -312,11 +314,10 @@ impl<'b, T: Write + 'b> FormatHandler for Session<'b, T> {
                     let err_msg = format!("{path}: {e}");
                     return Err(io::Error::new(e.kind(), err_msg).into());
                 }
-                _ => {}
+                Ok(_) => {}
             }
         }
 
-        self.source_file.push((path, result));
         Ok(())
     }
 }
@@ -350,7 +351,11 @@ impl FormattingError {
             | ErrorKind::IoError(_)
             | ErrorKind::ParseError
             | ErrorKind::LostComment => true,
-            _ => false,
+            ErrorKind::DeprecatedAttr
+            | ErrorKind::BadAttr
+            | ErrorKind::VersionMismatch
+            | ErrorKind::ModuleResolutionError(_)
+            | ErrorKind::InvalidGlobPattern(_) => false,
         }
     }
 
@@ -366,7 +371,7 @@ impl FormattingError {
     }
 }
 
-pub(crate) type FormatErrorMap = HashMap<FileName, Vec<FormattingError>>;
+pub(crate) type FormatErrorMap = BTreeMap<FileName, Vec<FormattingError>>;
 
 #[derive(Default, Debug, PartialEq)]
 pub(crate) struct ReportedErrors {
@@ -405,69 +410,6 @@ impl ReportedErrors {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Timer {
-    Disabled,
-    Initialized(Instant),
-    DoneParsing(Instant, Instant),
-    DoneFormatting(Instant, Instant, Instant),
-}
-
-impl Timer {
-    fn start() -> Timer {
-        if cfg!(target_arch = "wasm32") {
-            Timer::Disabled
-        } else {
-            Timer::Initialized(Instant::now())
-        }
-    }
-    fn done_parsing(self) -> Self {
-        match self {
-            Timer::Disabled => Timer::Disabled,
-            Timer::Initialized(init_time) => Timer::DoneParsing(init_time, Instant::now()),
-            _ => panic!("Timer can only transition to DoneParsing from Initialized state"),
-        }
-    }
-
-    fn done_formatting(self) -> Self {
-        match self {
-            Timer::Disabled => Timer::Disabled,
-            Timer::DoneParsing(init_time, parse_time) => {
-                Timer::DoneFormatting(init_time, parse_time, Instant::now())
-            }
-            _ => panic!("Timer can only transition to DoneFormatting from DoneParsing state"),
-        }
-    }
-
-    /// Returns the time it took to parse the source files in seconds.
-    fn get_parse_time(&self) -> f32 {
-        match *self {
-            Timer::Disabled => panic!("this platform cannot time execution"),
-            Timer::DoneParsing(init, parse_time) | Timer::DoneFormatting(init, parse_time, _) => {
-                // This should never underflow since `Instant::now()` guarantees monotonicity.
-                Self::duration_to_f32(parse_time.duration_since(init))
-            }
-            Timer::Initialized(..) => unreachable!(),
-        }
-    }
-
-    /// Returns the time it took to go from the parsed AST to the formatted output. Parsing time is
-    /// not included.
-    fn get_format_time(&self) -> f32 {
-        match *self {
-            Timer::Disabled => panic!("this platform cannot time execution"),
-            Timer::DoneFormatting(_init, parse_time, format_time) => {
-                Self::duration_to_f32(format_time.duration_since(parse_time))
-            }
-            Timer::DoneParsing(..) | Timer::Initialized(..) => unreachable!(),
-        }
-    }
-
-    fn duration_to_f32(d: Duration) -> f32 {
-        d.as_secs() as f32 + d.subsec_nanos() as f32 / 1_000_000_000f32
-    }
-}
-
 // Formatting done on a char by char or line by line basis.
 // FIXME(#20): other stuff for parity with make tidy.
 fn format_lines(
@@ -477,13 +419,16 @@ fn format_lines(
     config: &Config,
     report: &FormatReport,
 ) {
-    let mut formatter = FormatLines::new(name, skipped_range, config);
+    // Nested visitors can append ranges out of order. Sweep them once in line order.
+    let mut ranges = skipped_range.to_vec();
+    ranges.sort_unstable();
+    let mut formatter = FormatLines::new(name, &ranges, config);
     formatter.iterate(text);
 
-    if formatter.newline_count > 1 {
-        debug!("track truncate: {} {}", text.len(), formatter.newline_count);
-        let line = text.len() - formatter.newline_count + 1;
-        text.truncate(line);
+    if text.ends_with("\n\n") {
+        let end = text.trim_end_matches('\n').len();
+        text.truncate(end);
+        text.push('\n');
     }
 
     report.append(name.clone(), formatter.errors);
@@ -496,7 +441,6 @@ struct FormatLines<'a> {
     overflow_start: Option<usize>,
     line_len: usize,
     cur_line: usize,
-    newline_count: usize,
     errors: Vec<FormattingError>,
     line_buffer: String,
     current_line_contains_string_literal: bool,
@@ -517,9 +461,8 @@ impl<'a> FormatLines<'a> {
             overflow_start: None,
             line_len: 0,
             cur_line: 1,
-            newline_count: 0,
             errors: vec![],
-            line_buffer: String::with_capacity(config.max_width() * 2),
+            line_buffer: String::new(),
             current_line_contains_string_literal: false,
             format_line: config.file_lines().contains_line(name, 1),
             config,
@@ -565,10 +508,8 @@ impl<'a> FormatLines<'a> {
                 && self.should_report_error(kind, &error_kind)
             {
                 let is_string = self.current_line_contains_string_literal;
-                let overflow_start = self
-                    .overflow_start
-                    .expect("overflow_start is set whenever the line exceeds max_width");
-                let highlight = overflow_start..self.line_buffer.trim_end().len();
+                let end = self.line_buffer.trim_end().len();
+                let highlight = self.overflow_start.unwrap_or(0).min(end)..end;
                 self.push_err(error_kind, kind.is_comment(), is_string, highlight);
             }
         }
@@ -579,7 +520,6 @@ impl<'a> FormatLines<'a> {
             .config
             .file_lines()
             .contains_line(self.name, self.cur_line);
-        self.newline_count += 1;
         self.whitespace_start = None;
         self.overflow_start = None;
         self.line_buffer.clear();
@@ -587,17 +527,16 @@ impl<'a> FormatLines<'a> {
     }
 
     fn char(&mut self, c: char, kind: FullCodeCharKind) {
-        self.newline_count = 0;
         if !c.is_whitespace() {
             self.whitespace_start = None;
         } else if self.whitespace_start.is_none() {
             self.whitespace_start = Some(self.line_len);
         }
-        self.line_len += if c == '\t' {
+        self.line_len = self.line_len.saturating_add(if c == '\t' {
             self.config.tab_spaces()
         } else {
             1
-        };
+        });
         if self.line_len > self.config.max_width() && self.overflow_start.is_none() {
             self.overflow_start = Some(self.line_buffer.len());
         }
@@ -639,15 +578,25 @@ impl<'a> FormatLines<'a> {
                 self.config.error_on_line_overflow() && allow_error_report
             }
             ErrorKind::TrailingWhitespace | ErrorKind::LostComment => allow_error_report,
-            _ => true,
+            ErrorKind::DeprecatedAttr
+            | ErrorKind::BadAttr
+            | ErrorKind::IoError(_)
+            | ErrorKind::ModuleResolutionError(_)
+            | ErrorKind::ParseError
+            | ErrorKind::VersionMismatch
+            | ErrorKind::InvalidGlobPattern(_) => true,
         }
     }
 
     /// Returns `true` if the line with the given line number was skipped by `#[rustfmt::skip]`.
-    fn is_skipped_line(&self) -> bool {
-        self.skipped_range
-            .iter()
-            .any(|&(lo, hi)| lo <= self.cur_line && self.cur_line <= hi)
+    fn is_skipped_line(&mut self) -> bool {
+        while let Some((&(lo, hi), rest)) = self.skipped_range.split_first() {
+            if hi >= self.cur_line {
+                return lo <= self.cur_line;
+            }
+            self.skipped_range = rest;
+        }
+        false
     }
 }
 

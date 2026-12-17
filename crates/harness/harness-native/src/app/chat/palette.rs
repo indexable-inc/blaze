@@ -51,10 +51,10 @@ impl App {
         }
         self.sync_draft_caret(text, [caret, anchor, lo, hi], self.focused);
         // A long query stays on one line. Follow the caret horizontally without a distracting visible scroller.
-        if let (Some(area), Some(caret)) = (field.entity().try_cloned::<&Laid>(), words_caret(&mut self.paint.borrow_mut(), text.entity())) {
+        if let (Some(area), Some([left, _, width, _])) = (field.entity().try_cloned::<&Laid>(), words_caret(&mut self.paint.borrow_mut(), text.entity())) {
             let shown = field.entity().try_cloned::<&ScrollState>().unwrap_or_default();
-            let x = if caret[0] < area.x { shown.x + caret[0] - area.x }
-                else if caret[0] + caret[2] > area.x + area.w { shown.x + caret[0] + caret[2] - area.x - area.w }
+            let x = if left < area.x { shown.x + left - area.x }
+                else if left + width > area.x + area.w { shown.x + left + width - area.x - area.w }
                 else { shown.x };
             if (x.max(0.0) - shown.x).abs() > 0.01 { scroll_quietly(field.entity(), ScrollState { x: x.max(0.0), y: 0.0 }); }
         }

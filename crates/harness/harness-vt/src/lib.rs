@@ -2,7 +2,7 @@
 //! sans-IO port of Ghostty's) behind the few calls the daemon and the native app make. A core: no IO, every buffer in
 //! the allocator handed in, the theme and the appearance handed in (nothing read from the config or the system here).
 //!
-//! - [`Term::feed`] parses program output; [`Term::query`] parses one terminal query and returns the reply.
+//! - [`Term::feed`] parses program output; [`Term::query`] passes the reply to a reader.
 //! - [`Term::resize`] resizes with reflow (the primary screen rewraps; the alternate screen does not).
 //! - [`Term::rows`] reads the viewport's cells (grapheme, colours, every attribute, wide/spacer, hyperlink) with each
 //!   row's dirty flag; [`Term::cursor`], [`Term::modes`], [`Term::title_in`] and [`Term::pwd_in`] the rest of the state.
@@ -19,14 +19,15 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-use blaze_own::{Alloc, AllocFailure, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, SharedAlloc, cap, replace_linear};
 use blaze_vt::input::key::{EncodeOpts, KeyEvent, OptionAsAlt, Platform};
-use blaze_vt::style::{Color as VtColor, Rgb as VtRgb, Underline as VtUnderline};
-use blaze_vt::terminal::{DeviceAttributes, Effect, MouseEvents, Opts, Terminal, Which};
+use blaze_vt::style::{Color as VtColor, Rgb as VtRgb};
+use blaze_vt::terminal::{DeviceAttributes, Effect, Opts, Terminal, Which};
 
-pub use blaze_vt::input::key;
+pub use blaze_vt::input::{key, mouse};
 pub use blaze_vt::input::key::{Action as KeyAction, Key, KittyFlags as KittyKeyFlags, Mods as KeyMods};
-pub use blaze_vt::terminal::Mode;
+pub use blaze_vt::style::Underline as UnderlineStyle;
+pub use blaze_vt::terminal::{Mode, MouseEvents as MouseTracking, MouseFormat};
 pub use harness_ghostty_config as ghostty_config;
 use harness_ghostty_config::Theme;
 
@@ -72,36 +73,12 @@ impl From<VtColor> for Color {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum UnderlineStyle {
-    #[default]
-    None,
-    Single,
-    Double,
-    Curly,
-    Dotted,
-    Dashed,
-}
-
-impl From<VtUnderline> for UnderlineStyle {
-    fn from(u: VtUnderline) -> Self {
-        match u {
-            VtUnderline::None => Self::None,
-            VtUnderline::Single => Self::Single,
-            VtUnderline::Double => Self::Double,
-            VtUnderline::Curly => Self::Curly,
-            VtUnderline::Dotted => Self::Dotted,
-            VtUnderline::Dashed => Self::Dashed,
-        }
-    }
-}
-
 /// One cell of the grid, its text in the allocator [`Term::rows_in`] was given.
 #[derive(PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct Cell<'a> {
+#[blaze::linear]
+pub struct Cell {
     /// Its whole grapheme cluster ("" for a blank or a spacer).
-    pub text: String<Alloc<'a>>,
+    pub text: cap::String,
     pub fg: Color,
     pub bg: Color,
     /// The underline's own colour (SGR 58); `Default` follows the ink.
@@ -120,15 +97,21 @@ pub struct Cell<'a> {
     /// The right half of a wide character, or the pad where one did not fit at a soft-wrapped line's end: draw nothing.
     pub spacer: bool,
     /// The OSC 8 hyperlink it is part of.
-    pub link: Option<String<Alloc<'a>>>,
+    pub link: Option<cap::String>,
 }
 
-impl<'a> Cell<'a> {
+impl<'a> DropWith<Alloc<'a>> for Cell {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        (self.text, self.link).drop_with(alloc);
+    }
+}
+
+impl Cell {
     /// A blank cell in the default style.
     #[must_use]
-    pub fn blank_in(alloc: Alloc<'a>) -> Cell<'a> {
+    pub fn blank() -> Cell {
         Cell {
-            text: String::new_in(alloc),
+            text: cap::String::new(),
             fg: Color::Default,
             bg: Color::Default,
             underline_color: Color::Default,
@@ -149,13 +132,47 @@ impl<'a> Cell<'a> {
 }
 
 /// One viewport row.
-#[derive(PartialEq, Eq)]
 pub struct Row<'a> {
-    pub cells: Vec<Cell<'a>, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    cells: cap::Vec<Cell>,
     /// Changed since the last [`Term::clean`] (conservative: may be set when nothing changed).
     pub dirty: bool,
     /// Soft-wrapped into the next row.
     pub wrapped: bool,
+}
+
+impl Row<'_> {
+    pub fn cells(&self) -> &[Cell] {
+        self.cells.as_slice()
+    }
+}
+
+impl Drop for Row<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.cells, cap::Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
+}
+
+/// Own the viewport while allowing a selected row to outlive the rest.
+pub struct Rows<'a> {
+    alloc: Alloc<'a>,
+    rows: cap::Vec<Row<'a>>,
+}
+
+impl<'a> Rows<'a> {
+    pub fn as_slice(&self) -> &[Row<'a>] {
+        self.rows.as_slice()
+    }
+
+    pub fn take(mut self, index: usize) -> Option<Row<'a>> {
+        (index < self.rows.len()).then(|| self.rows.remove_shift(index))
+    }
+}
+
+impl Drop for Rows<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rows, cap::Vec::new()).drop_with(self.alloc);
+    }
 }
 
 /// The cursor's shape as DECSCUSR sets it.
@@ -205,35 +222,8 @@ impl Cursor {
     }
 }
 
-/// Which mouse events the program asked for.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum MouseTracking {
-    #[default]
-    None,
-    /// 9: presses only.
-    X10,
-    /// 1000: presses and releases.
-    Normal,
-    /// 1002: and drags.
-    Button,
-    /// 1003: and every motion.
-    Any,
-}
-
-/// How mouse reports are encoded.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum MouseFormat {
-    #[default]
-    X10,
-    Utf8,
-    Sgr,
-    Urxvt,
-    SgrPixels,
-}
-
 /// The modes input and drawing care about.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct Modes {
     pub app_cursor: bool,
     pub app_keypad: bool,
@@ -311,17 +301,21 @@ impl blaze_text::Show for TermError {
 
 /// A terminal: blaze-vt's state machine plus what reading it needs.
 pub struct Term {
-    alloc: Alloc<'static>,
+    alloc: SharedAlloc<'static>,
     term: Terminal<'static>,
     /// Rows back from the live screen the viewport shows (0: live). blaze-vt has no viewport yet (a gap).
     back: usize,
     changes: Changes,
 }
 
-// SAFETY: a `Term` is made only from a `SharedAlloc` (`Term::new`), so every `Alloc` it and its terminal hold names a
-// `Sync` allocator (blaze-own's invariant for `SharedAlloc`), and blaze-vt keeps no thread-bound state (no `Rc`, no
-// thread-local): moving the whole value to another thread moves nothing a thread owns. `&mut self` (or the caller's
-// lock) keeps all use on one thread at a time; `Term` is not `Sync`.
+// SAFETY: Terminal stores Alloc (which erases thread safety), but Term::new
+// always supplies SharedAlloc<'static>::local(). SharedAlloc invariant 4
+// guarantees the same Sync allocator remains usable for growth and drop on
+// any thread. Both screens, parser buffers, effects and replies use that
+// handle. Options borrow only static bytes, the theme is copied, and the
+// default NoPlant terminal holds no thread-affine state. raw lends only
+// &Terminal and *_in allocators back outputs only, so no caller can install
+// a local allocator. Moving Term transfers exclusive ownership, not Sync.
 unsafe impl Send for Term {}
 
 /// `t` as `term`'s default colours; colours a program set by OSC stay.
@@ -346,20 +340,27 @@ const DEVICE: DeviceAttributes<'static> = DeviceAttributes {
     tertiary: Some(0),
 };
 
+/// Clamp a viewport to the daemon's per-axis and total cell limits before allocating pages.
+#[must_use]
+pub fn bounded_grid(cols: u16, rows: u16) -> (u16, u16) {
+    let cols = cols.clamp(1, 2048);
+    let max_rows = u16::try_from(1_048_576 / u32::from(cols)).unwrap_or(u16::MAX).min(4096);
+    (cols, rows.clamp(1, max_rows))
+}
+
 impl Term {
     /// A `cols` x `rows` terminal keeping about `scrollback` rows of history. blaze-vt caps history in bytes, so the
     /// rows become `scrollback` rows of `cols` cells and their headers: after a resize the same bytes hold more or
-    /// fewer rows.
+    /// fewer rows. Dimensions follow [`bounded_grid`], with at most 10,000 history rows at creation.
     pub fn new(opts: TermOpts<'_>, alloc: SharedAlloc<'static>) -> Result<Term, TermError> {
-        let (cols, rows) = (opts.cols.max(1), opts.rows.max(1));
+        let (cols, rows) = bounded_grid(opts.cols, opts.rows);
         let row_bytes = usize::from(cols) * core::mem::size_of::<blaze_vt::page::Cell>()
             + core::mem::size_of::<blaze_vt::page::Row>();
-        let mut vt = Opts::new(cols, rows, opts.scrollback.saturating_mul(row_bytes));
+        let mut vt = Opts::new(cols, rows, opts.scrollback.min(10_000).saturating_mul(row_bytes));
         vt.cell_px = Some(blaze_vt::terminal::Pixels { width: CELL_PX.0, height: CELL_PX.1 });
         vt.device = DEVICE;
         vt.xtversion = XTVERSION.as_bytes();
-        let alloc = alloc.local();
-        let mut term = Terminal::new_in(vt, alloc)?;
+        let mut term = Terminal::new_in(vt, alloc.local())?;
         apply_theme(&mut term, opts.theme);
         term.set_color_scheme(Some(scheme(opts.dark)));
         Ok(Term { alloc, term, back: 0, changes: Changes::default() })
@@ -371,19 +372,19 @@ impl Term {
         &self.term
     }
 
-    pub fn raw_mut(&mut self) -> &mut Terminal<'static> {
-        &mut self.term
-    }
-
     /// Takes the effects into [`Changes`].
     fn note_effects(&mut self) {
         let effects = self.term.take_effects();
         for e in effects.iter() {
-            match e {
-                Effect::Bell => self.changes.bells = self.changes.bells.saturating_add(1),
-                Effect::TitleChanged => self.changes.title = true,
-                Effect::PwdChanged => self.changes.pwd = true,
-                _ => self.changes.unhandled = self.changes.unhandled.saturating_add(1),
+            // Effect is non-exhaustive. Count unknown effects alongside known unhandled ones.
+            if matches!(e, Effect::Bell) {
+                self.changes.bells = self.changes.bells.saturating_add(1);
+            } else if matches!(e, Effect::TitleChanged) {
+                self.changes.title = true;
+            } else if matches!(e, Effect::PwdChanged) {
+                self.changes.pwd = true;
+            } else {
+                self.changes.unhandled = self.changes.unhandled.saturating_add(1);
             }
         }
     }
@@ -395,13 +396,13 @@ impl Term {
         self.note_effects();
     }
 
-    /// Parse `bytes` (normally one terminal query) and return the reply. Set the theme and the appearance first
+    /// Parse `bytes` (normally one terminal query) and pass the reply to `read`. Set the theme and the appearance first
     /// ([`Term::set_theme`], [`Term::set_dark`]) so OSC 4/10/11 follow a theme edit or a light/dark switch.
-    pub fn query(&mut self, bytes: &[u8]) -> Vec<u8, Alloc<'static>> {
+    pub fn query<R>(&mut self, bytes: &[u8], read: impl FnOnce(&[u8]) -> R) -> R {
         drop(self.term.take_replies());
         self.term.feed(bytes);
         self.note_effects();
-        self.term.take_replies()
+        read(&self.term.take_replies())
     }
 
     /// Make `t` the default colours (ink, ground, cursor, the 256-colour palette); colours a program set by OSC stay.
@@ -414,9 +415,10 @@ impl Term {
         self.term.set_color_scheme(Some(scheme(dark)));
     }
 
-    /// Resize to `cols` x `rows`, reflowing the primary screen.
+    /// Resize to [`bounded_grid`] dimensions, reflowing the primary screen.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.term.resize(cols.max(1), rows.max(1));
+        let (cols, rows) = bounded_grid(cols, rows);
+        self.term.resize(cols, rows);
         drop(self.term.take_replies());
         self.note_effects();
     }
@@ -429,12 +431,12 @@ impl Term {
     }
 
     /// The title, invalid UTF-8 replaced.
-    pub fn title_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+    pub fn title_in<'o>(&self, alloc: Alloc<'o>) -> Result<cap::String, TermError> {
         lossy_in(self.term.title(), alloc)
     }
 
     /// The working directory OSC 7 set, invalid UTF-8 replaced.
-    pub fn pwd_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+    pub fn pwd_in<'o>(&self, alloc: Alloc<'o>) -> Result<cap::String, TermError> {
         lossy_in(self.term.pwd(), alloc)
     }
 
@@ -458,26 +460,12 @@ impl Term {
     pub fn modes(&self) -> Modes {
         let m = |x| self.mode(x);
         let flags = self.term.flags();
-        let mouse = match flags.mouse_event {
-            MouseEvents::None => MouseTracking::None,
-            MouseEvents::X10 => MouseTracking::X10,
-            MouseEvents::Normal => MouseTracking::Normal,
-            MouseEvents::Button => MouseTracking::Button,
-            MouseEvents::Any => MouseTracking::Any,
-        };
-        let mouse_format = match flags.mouse_format {
-            blaze_vt::terminal::MouseFormat::X10 => MouseFormat::X10,
-            blaze_vt::terminal::MouseFormat::Utf8 => MouseFormat::Utf8,
-            blaze_vt::terminal::MouseFormat::Sgr => MouseFormat::Sgr,
-            blaze_vt::terminal::MouseFormat::Urxvt => MouseFormat::Urxvt,
-            blaze_vt::terminal::MouseFormat::SgrPixels => MouseFormat::SgrPixels,
-        };
         Modes {
             app_cursor: m(Mode::CursorKeys),
             app_keypad: m(Mode::KeypadKeys),
             bracketed_paste: m(Mode::BracketedPaste),
-            mouse,
-            mouse_format,
+            mouse: flags.mouse_event,
+            mouse_format: flags.mouse_format,
             focus_events: m(Mode::FocusEvent),
             alt_scroll: m(Mode::MouseAlternateScroll),
             alt_screen: self.alternate_screen(),
@@ -540,8 +528,9 @@ impl Term {
     #[must_use]
     pub fn scrollbar(&self) -> Scrollbar {
         let pages = &self.term.screen().pages;
-        let (total, rows) = (pages.total() as u64, pages.rows() as u64);
-        let offset = (pages.active_top() - self.scrollback()) as u64;
+        let total = u64::try_from(pages.total()).unwrap_or(u64::MAX);
+        let rows = u64::try_from(pages.rows()).unwrap_or(u64::MAX);
+        let offset = u64::try_from(pages.active_top() - self.scrollback()).unwrap_or(u64::MAX);
         Scrollbar { total, offset, len: rows }
     }
 
@@ -553,7 +542,7 @@ impl Term {
 
     /// The viewport into `alloc`: its rows of cells (with dirty flags) and the cursor, if it is within the viewport
     /// (check `visible` before drawing it).
-    pub fn rows_in<'o>(&self, alloc: Alloc<'o>) -> Result<(Vec<Row<'o>, Alloc<'o>>, Option<Cursor>), TermError> {
+    pub fn rows_in<'o>(&self, alloc: Alloc<'o>) -> Result<(Rows<'o>, Option<Cursor>), TermError> {
         let s = self.term.screen();
         let back = self.scrollback();
         let top = s.pages.active_top() - back;
@@ -569,23 +558,19 @@ impl Term {
             shape,
             explicit,
         });
-        let mut out = Vec::try_with_capacity_in(nrows, alloc)?;
+        let rows = with alloc = alloc { cap::Vec::try_with_capacity(nrows) }?;
+        let mut out = Rows { alloc, rows };
         for y in 0..nrows {
             let r = top + y;
             let meta = s.pages.row(r);
             let raw = s.pages.cells(r);
-            let mut cells = Vec::try_with_capacity_in(raw.len(), alloc)?;
+            let cells = with alloc = alloc { cap::Vec::try_with_capacity(raw.len()) }?;
+            let mut row = Row { alloc, cells, dirty: meta.dirty || s.all_dirty, wrapped: meta.wrap };
             for &c in raw {
                 let style = s.style(c.style_id());
                 let wide = c.wide();
-                let spacer = matches!(wide, blaze_vt::page::Wide::SpacerTail | blaze_vt::page::Wide::SpacerHead);
-                let mut text = String::new_in(alloc);
-                if !spacer && c.codepoint() != 0 {
-                    push_cp(&mut text, c.codepoint())?;
-                    for &g in s.graphemes(c) {
-                        push_cp(&mut text, g)?;
-                    }
-                }
+                let mut text = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+                let spacer = with alloc = alloc { self.append_cell(&mut text, c, "") }?;
                 let link = match s.cell_link(c) {
                     0 => None,
                     id => match s.links.get(id) {
@@ -594,12 +579,12 @@ impl Term {
                     },
                 };
                 let f = style.flags;
-                cells.push(Cell {
-                    text,
+                let cell = Cell {
+                    text: LinearGuard::dismiss(text),
                     fg: style.fg.into(),
                     bg: style.bg.into(),
                     underline_color: style.underline_color.into(),
-                    underline: f.underline.into(),
+                    underline: f.underline,
                     bold: f.bold,
                     italic: f.italic,
                     faint: f.faint,
@@ -611,16 +596,24 @@ impl Term {
                     wide: wide == blaze_vt::page::Wide::Wide,
                     spacer,
                     link,
-                });
+                };
+                let pushed = with alloc = alloc { row.cells.try_push(cell) };
+                if let Err(r) = pushed {
+                    r.value.drop_with(alloc);
+                    return Err(r.why.into());
+                }
             }
-            out.push(Row { cells, dirty: meta.dirty || s.all_dirty, wrapped: meta.wrap });
+            let pushed = with alloc = alloc { out.rows.try_push(row) };
+            if let Err(r) = pushed {
+                return Err(r.why.into());
+            }
         }
         Ok((out, cursor))
     }
 
     /// [`Term::rows_in`] in the terminal's own allocator.
-    pub fn rows(&self) -> Result<(Vec<Row<'static>, Alloc<'static>>, Option<Cursor>), TermError> {
-        self.rows_in(self.alloc)
+    pub fn rows(&self) -> Result<(Rows<'static>, Option<Cursor>), TermError> {
+        self.rows_in(self.alloc.local())
     }
 
     /// Whether anything changed since the last [`Term::clean`].
@@ -640,55 +633,114 @@ impl Term {
     }
 
     /// The viewport as text into `alloc`: one line per row, trailing blanks trimmed, trailing empty lines dropped.
-    pub fn text_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
-        let (rows, _) = self.rows_in(alloc)?;
-        let mut s = String::new_in(alloc);
-        let mut blank_run = 0usize;
-        for r in rows.iter() {
-            let line = row_text(&r.cells, 0, r.cells.len(), alloc)?;
-            if line.is_empty() {
-                blank_run += 1;
-                continue;
-            }
-            for _ in 0..blank_run {
-                s.try_push_str("\n")?;
-            }
-            blank_run = 0;
-            if !s.is_empty() {
-                s.try_push_str("\n")?;
-            }
-            s.try_push_str(&line)?;
-        }
-        Ok(s)
+    pub fn text_in<'o>(&self, alloc: Alloc<'o>) -> Result<cap::String, TermError> {
+        let pages = &self.term.screen().pages;
+        let top = pages.active_top() - self.scrollback();
+        let mut out = self.read_text((top, 0), (top + pages.rows() - 1, pages.cols()), false, alloc)?;
+        let end = out.trim_end_matches('\n').len();
+        out.truncate(end);
+        Ok(out)
     }
 
-    /// The text from viewport row `r0` column `c0` to row `r1` column `c1` (exclusive), rows joined by newlines
-    /// except where a row soft-wraps into the next.
+    /// Text between viewport cells, with the final column exclusive. Soft wraps join without trimming spaces.
     pub fn contents_between_in<'o>(
         &self,
         (r0, c0): (u16, u16),
         (r1, c1): (u16, u16),
         alloc: Alloc<'o>,
-    ) -> Result<String<Alloc<'o>>, TermError> {
-        let (rows, _) = self.rows_in(alloc)?;
-        let mut s = String::new_in(alloc);
-        for (i, row) in rows.iter().enumerate().take(usize::from(r1) + 1).skip(usize::from(r0)) {
-            let from = if i == usize::from(r0) { usize::from(c0) } else { 0 };
-            let to = if i == usize::from(r1) { usize::from(c1).min(row.cells.len()) } else { row.cells.len() };
-            s.try_push_str(&row_text(&row.cells, from, to, alloc)?)?;
-            if i != usize::from(r1) && !row.wrapped {
-                s.try_push_str("\n")?;
-            }
-        }
-        Ok(s)
+    ) -> Result<cap::String, TermError> {
+        let pages = &self.term.screen().pages;
+        let top = pages.active_top() - self.scrollback();
+        let start = (top + usize::from(r0), usize::from(c0));
+        let end = if usize::from(r1) >= pages.rows() {
+            (top + pages.rows() - 1, pages.cols())
+        } else {
+            (top + usize::from(r1), usize::from(c1))
+        };
+        self.read_text(start, end, true, alloc)
     }
 
-    /// Escape codes that rebuild this terminal's state on a fresh one of the same size: blaze-vt's canonical
+    /// Inclusive selection in live screen coordinates. Negative rows address history.
+    pub fn selection_text(
+        &self,
+        ((r0, c0), (r1, c1)): ((i64, u16), (i64, u16)),
+    ) -> Result<LinearGuard<cap::String, impl FnOnce(cap::String)>, TermError> {
+        let alloc = self.alloc.local();
+        let guard = move |s: cap::String| s.drop_with(alloc);
+        let pages = &self.term.screen().pages;
+        let top = i64::try_from(pages.active_top()).unwrap_or(i64::MAX);
+        let last = i64::try_from(pages.rows()).unwrap_or(i64::MAX) - 1;
+        if r1 < -top || r0 > last {
+            return Ok(LinearGuard::new(cap::String::new(), guard));
+        }
+        let page_row = |r| usize::try_from(top.saturating_add(r)).unwrap_or(0);
+        let start = if r0 < -top { (0, 0) } else { (page_row(r0), usize::from(c0)) };
+        let end = if r1 > last {
+            (pages.total() - 1, pages.cols())
+        } else {
+            (page_row(r1), usize::from(c1) + 1)
+        };
+        Ok(LinearGuard::new(self.read_text(start, end, true, alloc)?, guard))
+    }
+
+    /// Read page cells directly. A text query needs neither styles nor hyperlink copies.
+    fn read_text<'o>(
+        &self,
+        (r0, c0): (usize, usize),
+        (r1, c1): (usize, usize),
+        join_wraps: bool,
+        alloc: Alloc<'o>,
+    ) -> Result<cap::String, TermError> {
+        let pages = &self.term.screen().pages;
+        let mut out = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        for r in r0..=r1 {
+            let cells = pages.cells(r);
+            let to = if r == r1 { c1.min(cells.len()) } else { cells.len() };
+            let from = if r == r0 { c0.min(to) } else { 0 };
+            let begin = out.len();
+            for &cell in cells.iter().take(to).skip(from) {
+                with alloc = alloc { self.append_cell(&mut out, cell, " ") }?;
+            }
+            if r == r1 || !join_wraps || !pages.row(r).wrap {
+                if let Some(line) = out.as_str().get(begin..) {
+                    let end = begin + line.trim_end().len();
+                    out.truncate(end);
+                }
+                if r != r1 {
+                    with alloc = alloc { out.try_push('\n') }?;
+                }
+            }
+        }
+        Ok(LinearGuard::dismiss(out))
+    }
+
+    /// Append one grapheme and report whether this was a spacer cell.
+    fn append_cell(
+        &self,
+        out: &mut cap::String,
+        cell: blaze_vt::page::Cell,
+        blank: &str,
+    ) -> Result<bool, AllocFailure> using alloc: Alloc<'_> {
+        if matches!(cell.wide(), blaze_vt::page::Wide::SpacerTail | blaze_vt::page::Wide::SpacerHead) {
+            return Ok(true);
+        }
+        if cell.codepoint() == 0 {
+            out.try_push_str(blank)?;
+        } else {
+            push_cp(out, cell.codepoint())?;
+            for &cp in self.term.screen().graphemes(cell) {
+                push_cp(out, cp)?;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lend `read` the escape codes that rebuild this terminal's state on a fresh one of the same size: blaze-vt's canonical
     /// snapshot streams (`snapshot::capture`) joined into the one stream a client feeds itself: the primary screen
     /// with its history, styles, hyperlinks, palette, title and pwd; then, when the alternate screen is shown,
     /// `CSI ? 1049 h` and the alternate screen with the modes, cursor and pen. The snapshot's soft-wrap marks are
     /// not in any stream (a gap: a fresh client rewraps those rows as hard breaks on its next resize).
-    pub fn vt_snapshot_in<'o>(&self, alloc: Alloc<'o>) -> Result<Vec<u8, Alloc<'o>>, TermError> {
+    pub fn vt_snapshot_in<R>(&self, alloc: Alloc<'_>, read: impl FnOnce(&[u8]) -> R) -> Result<R, TermError> {
         let snap = self.term.snapshot_vt(alloc)?;
         let mut out = snap.primary_vt;
         if snap.active_alt {
@@ -697,10 +749,10 @@ impl Term {
                 out.try_extend_from_slice(alt)?;
             }
         }
-        Ok(out)
+        Ok(read(&out))
     }
 
-    /// The bytes a key event sends, encoded the way the program asked (cursor/keypad modes, kitty flags, ...).
+    /// Drop the returned buffer with `alloc`. The bytes a key event sends, encoded the way the program asked (cursor/keypad modes, kitty flags, ...).
     /// `text` is what the key typed (None for none); `unshifted` the key's character without modifiers.
     pub fn encode_key_in<'o>(
         &self,
@@ -710,53 +762,50 @@ impl Term {
         text: Option<&str>,
         unshifted: Option<char>,
         alloc: Alloc<'o>,
-    ) -> Result<Vec<u8, Alloc<'o>>, TermError> {
+    ) -> Result<cap::Vec<u8>, TermError> {
         let event = KeyEvent {
             action,
             key: k,
             mods,
             consumed_mods: KeyMods::NONE,
             composing: false,
-            utf8: text.map_or(&[][..], str::as_bytes),
+            utf8: text.unwrap_or_default().as_bytes(),
             unshifted_codepoint: unshifted,
         };
         let opts: EncodeOpts = self.term.input_opts(Platform::MacOs, OptionAsAlt::False);
-        let most = key::max_len(&event);
-        let mut out = Vec::try_with_capacity_in(most, alloc)?;
-        out.resize(most, 0);
-        // `max_len` is the most `encode` writes, so the buffer is never full: `BufferFull` would be a blaze-vt bug.
-        let n = key::encode(&event, &opts, &mut out).map_or(0, <[u8]>::len);
-        out.truncate(n);
-        Ok(out)
+        // Start small even for long input. Only grow after the encoder fills the buffer.
+        let mut size = key::max_len(&event).min(4096);
+        let mut out = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<u8>| v.drop_with(alloc));
+        loop {
+            with alloc = alloc { out.try_resize(size, 0) }?;
+            // On BufferFull discard the partial escape sequence and retry the whole key.
+            match key::encode(&event, &opts, &mut out) {
+                Ok(bytes) => {
+                    let n = bytes.len();
+                    out.truncate(n);
+                    return Ok(LinearGuard::dismiss(out));
+                }
+                Err(_) => {
+                    size = size.saturating_mul(2).max(1);
+                }
+            }
+        }
     }
 }
 
-fn push_cp(s: &mut String<Alloc<'_>>, cp: u32) -> Result<(), AllocFailure> {
+fn push_cp(s: &mut cap::String, cp: u32) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     s.try_push(char::from_u32(cp).unwrap_or('\u{fffd}'))
 }
 
 /// `bytes` as text in `alloc`, each invalid sequence as U+FFFD (std's `from_utf8_lossy`).
-fn lossy_in<'o>(bytes: &[u8], alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
-    let mut s = String::try_with_capacity_in(bytes.len(), alloc)?;
+fn lossy_in<'o>(bytes: &[u8], alloc: Alloc<'o>) -> Result<cap::String, TermError> {
+    let text = with alloc = alloc { cap::String::try_with_capacity(bytes.len().min(4096)) }?;
+    let mut s = LinearGuard::new(text, |s: cap::String| s.drop_with(alloc));
     for chunk in bytes.utf8_chunks() {
-        s.try_push_str(chunk.valid())?;
+        with alloc = alloc { s.try_push_str(chunk.valid()) }?;
         if !chunk.invalid().is_empty() {
-            s.try_push('\u{fffd}')?;
+            with alloc = alloc { s.try_push('\u{fffd}') }?;
         }
     }
-    Ok(s)
-}
-
-/// Cells `from..to` as text, spacers skipped, blanks as spaces, trailing blanks trimmed.
-fn row_text<'o>(cells: &[Cell<'_>], from: usize, to: usize, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
-    let mut s = String::new_in(alloc);
-    for c in cells.get(from..to.max(from)).unwrap_or_default() {
-        if c.spacer {
-            continue;
-        }
-        if c.text.is_empty() { s.try_push(' ')? } else { s.try_push_str(&c.text)? }
-    }
-    let keep = s.trim_end().len();
-    s.truncate(keep);
-    Ok(s)
+    Ok(LinearGuard::dismiss(s))
 }

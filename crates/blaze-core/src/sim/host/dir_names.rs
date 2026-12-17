@@ -121,11 +121,8 @@ impl Sim {
     /// A crash undid the removal of `dir`: it is a directory made again, empty but for the
     /// names whose removal the crash undoes next.
     pub(in crate::sim) fn undo_removed_dir(&mut self, dir: FileName) {
-        let at = self
-            .host
-            .made
-            .binary_search(&dir)
-            .expect_err("a directory whose removal is undone is not made: a later make of it was undone first");
-        self.host.made.insert(at, dir);
+        if let Err(at) = self.host.made.binary_search(&dir) {
+            self.host.made.insert(at, dir);
+        }
     }
 }

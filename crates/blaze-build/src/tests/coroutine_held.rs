@@ -12,8 +12,9 @@
 //! actually need to be dropped": a coroutine always answers `true`, coroutine.rs). The program
 //! of walkAJ-P3-3's ladder test is this shape: `let _h = Held(ready(G(1)));`.
 
-use std::alloc::Global;
-use std::format;
+use crate::tests::fixture_ok;
+use alloc::alloc::Global;
+use alloc::format;
 use std::println;
 
 use blaze_lir::Ty;
@@ -46,12 +47,12 @@ struct HeldWorld {
 impl HeldWorld {
     fn new(answers: bool) -> HeldWorld {
         let mut types = PortableTys::new_in(Alloc::global());
-        let param = types.intern(PNode::Param(0)).unwrap();
-        let fields = types.intern_list(&[param]).unwrap();
-        let env = types.intern(PNode::Tuple(fields)).unwrap();
-        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: std::vec::Vec::new_in(Global), suspend_point_ids: std::vec::Vec::new_in(Global) };
+        let param = fixture_ok(types.intern(PNode::Param(0)), "intern type");
+        let fields = fixture_ok(types.intern_list(&[param]), "intern type list");
+        let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
+        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: alloc::vec::Vec::new_in(Global), suspend_point_ids: alloc::vec::Vec::new_in(Global) };
         let held_fields = [Field { name: Name(0), ty: param }];
-        let held = Variant { key: ItemKey(HELD.0 * 64), name: Name(0), ctor: CtorKind::Tuple, fields: List { start: 0, len: 1 } };
+        let held = Variant { key: ItemKey(HELD.0 * 64), name: Name(0), ctor: CtorKind::Tuple, is_cold: false, fields: List { start: 0, len: 1 } };
         HeldWorld { types, env, output: param, state: StateShape::of(&layout), answers, held_variants: [held], held_fields }
     }
 }
@@ -86,11 +87,11 @@ impl LayoutFacts for HeldWorld {
 /// `Held<{ready::<u64>'s future}>` as the caller's record writes it, in `from`: the struct over
 /// the coroutine by identity at `[u64]`.
 fn held_record(from: &mut PortableTys<'_>) -> PTy {
-    let wide = from.intern(PNode::Uint(UintTy::U64)).unwrap();
-    let args = from.intern_list(&[wide]).unwrap();
-    let fut = from.intern(PNode::Coroutine { owner: OWNER, ordinal: 0, args }).unwrap();
-    let held_args = from.intern_list(&[fut]).unwrap();
-    from.intern(PNode::Adt(HELD, held_args)).unwrap()
+    let wide = fixture_ok(from.intern(PNode::Uint(UintTy::U64)), "intern type");
+    let args = fixture_ok(from.intern_list(&[wide]), "intern type list");
+    let fut = fixture_ok(from.intern(PNode::Coroutine { owner: OWNER, ordinal: 0, args }), "intern type");
+    let held_args = fixture_ok(from.intern_list(&[fut]), "intern type list");
+    fixture_ok(from.intern(PNode::Adt(HELD, held_args)), "intern type")
 }
 
 /// `Held<F>` over an async future grounds, lays out and needs drop by the coroutine's identity:
@@ -118,10 +119,12 @@ fn an_async_future_held_in_a_struct_lays_out_and_drops_by_its_identity() {
 
     // The ground type: `Held<Coroutine { OWNER, 0, [u64] }>`.
     let Ok(PNode::Adt(HELD, l)) = ground.view().node(g) else { panic!("`Held<..>` did not ground to `Held`") };
-    let fut = ground.view().list(l).unwrap()[0];
-    let of = coroutine_of(ground.view(), fut).expect("the field is not a coroutine by identity");
+    let fut = fixture_ok(ground.view().list(l), "read type list")[0];
+    let Some(of) = coroutine_of(ground.view(), fut) else {
+        panic!("the field is not a coroutine by identity");
+    };
     assert_eq!((of.owner, of.ordinal), (OWNER, 0));
-    let owner_args = ground.view().list(of.owner_args).unwrap();
+    let owner_args = fixture_ok(ground.view().list(of.owner_args), "read type list");
     assert!(matches!(owner_args, [t] if matches!(ground.view().node(*t), Ok(PNode::Uint(UintTy::U64)))), "the owner's arguments are not `[u64]`");
 
     // Layout: the struct of one field, the 16-byte state.
@@ -156,12 +159,12 @@ fn an_async_future_held_in_a_struct_lays_out_and_drops_by_its_identity() {
     );
 
     // Control 2: the checker's in-body form never enters a ground table.
-    let wide = from.intern(PNode::Uint(UintTy::U64)).unwrap();
-    let none = from.intern_list(&[]).unwrap();
-    let interior = from.intern(PNode::Tuple(none)).unwrap();
-    let raw = from.intern(PNode::Future(ExprId(7), wide, interior)).unwrap();
-    let raw_args = from.intern_list(&[raw]).unwrap();
-    let raw_held = from.intern(PNode::Adt(HELD, raw_args)).unwrap();
+    let wide = fixture_ok(from.intern(PNode::Uint(UintTy::U64)), "intern type");
+    let none = fixture_ok(from.intern_list(&[]), "intern type list");
+    let interior = fixture_ok(from.intern(PNode::Tuple(none)), "intern type");
+    let raw = fixture_ok(from.intern(PNode::Future(ExprId(7), wide, interior)), "intern type");
+    let raw_args = fixture_ok(from.intern_list(&[raw]), "intern type list");
+    let raw_held = fixture_ok(from.intern(PNode::Adt(HELD, raw_args)), "intern type");
     let mut ground = PortableTys::new_in(Alloc::global());
     let refused = match crate::ground(from.view(), raw_held, &[], &mut ground, Alloc::global(), &world) {
         Ok(_) => panic!("a future named by its expression entered a ground table"),

@@ -10,12 +10,14 @@
 #![blaze::sans_io]
 
 use blaze_id::{CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 use blaze_surface::{CrateRootBuilder, ItemKind, ModuleInfo, Namespace, ScopeBuilder};
 
 use super::BodyScope;
+use crate::items_record::ItemsRecordError;
 use crate::items_record::buckets::{HeadNames, OwnNames};
-use crate::names::{self, PathError, Resolved, VariantHit, World, Written, variant_in};
+use crate::names::{self, PathError, Resolved, TraitEntry, VariantHit, World, Written, variant_in};
 use crate::resolve::{At, CrateNames};
 
 /// The crate `krate`'s finished names with one body's blocks (`body`) on top.
@@ -57,8 +59,8 @@ impl<'r, 'a> World<&'a str> for BodyWorld<'r, 'a> {
     }
 
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
-        match self.body.solved.made.get(&module) {
-            Some(m) => Some(m.chain.as_slice()),
+        match self.body.solved.chains.get(&module) {
+            Some(chain) => Some(chain.as_slice()),
             None => self.krate.chains.get(&module).map(|c| c.as_slice()),
         }
     }
@@ -81,11 +83,18 @@ impl<'r, 'a> World<&'a str> for BodyWorld<'r, 'a> {
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
         let Some(chain) = self.chain(module) else { return false };
-        chain.iter().any(|m| self.info(*m).is_some_and(|info| info.no_implicit_prelude))
+        chain.iter().any(|m| self.info(*m).map_or(false, |info| info.no_implicit_prelude))
+    }
+
+    fn body_cut(&self, child: ItemKey) -> Option<u32> {
+        self.body.cut.filter(|_| self.body.outermost.binary_search(&child).is_ok())
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
-        self.info(module).is_some_and(|info| info.name.is_some_and(crate::blocks::is_block_module))
+        match self.body.solved.made.get(&module) {
+            Some(made) => made.origin.is_block(),
+            None => self.krate.anonymous(module),
+        }
     }
 }
 
@@ -98,18 +107,18 @@ impl HeadNames for BodyWorld<'_, '_> {
         walk(*self, module, written, alloc)
     }
 
-    fn item_kind(&self, key: ItemKey) -> Option<ItemKind> {
+    fn item_kind(&self, key: ItemKey) -> Result<Option<ItemKind>, ItemsRecordError> {
         // An item the body's blocks declare: its kind is in the outline of the text it is in
         // (the crate's file, or an expansion the body's solve made).
         if let Some((it, at)) = self.body.solved.tables.texts.get(&key) {
             let outline = match *at {
                 At::Expansion(call) => match self.body.solved.expansions.get(&call).and_then(|e| e.made) {
-                    Some(made) => &made.outline,
-                    None => self.krate.outline_at(*at)?.1,
+                    Some(made) => Some(&made.outline),
+                    None => self.krate.outline_at(*at).map(|(_, outline)| outline),
                 },
-                At::File(_) => self.krate.outline_at(*at)?.1,
+                At::File(_) => self.krate.outline_at(*at).map(|(_, outline)| outline),
             };
-            return Some(outline.items().get(it.item.0 as usize)?.detail.kind());
+            return Ok(outline.and_then(|o| o.items().get(it.item.at())).map(|item| item.detail.kind()));
         }
         OwnNames(self.krate).item_kind(key)
     }
@@ -124,15 +133,15 @@ pub enum RecordBodyScopeRead<'w, 'a> {
 }
 
 impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRead<'w, 'a> {
-    fn get(self, ns: Namespace, name: &'s str) -> Option<blaze_surface::Binding> {
-        match self {
+    fn get(self, ns: Namespace, name: &'s str) -> Result<Option<blaze_surface::Binding>, crate::names::Why> {
+        Ok(match self {
             RecordBodyScopeRead::Built(s) => s
                 .bindings
                 .binary_search_by(|e| e.ns.cmp(&ns).then_with(|| e.name.cmp(name)))
                 .ok()
                 .and_then(|at| s.bindings.get(at).map(|e| e.binding)),
-            RecordBodyScopeRead::View(v) => v.get(ns, name),
-        }
+            RecordBodyScopeRead::View(v) => blaze_surface::ScopeView::get(&v, ns, name),
+        })
     }
 
     fn globs(self) -> blaze_surface::Globs<'w> {
@@ -162,6 +171,16 @@ impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRea
         }
     }
 
+    fn textual_prefix(self, len: u32, name: &'s str) -> Option<Option<(ItemKey, blaze_surface::MacroShapes)>> {
+        match self {
+            RecordBodyScopeRead::Built(s) => {
+                let prefix = s.textual.get(..idx(len))?;
+                Some(prefix.iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes)))
+            }
+            RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::textual_prefix(v, len, name),
+        }
+    }
+
     fn marked(self, child: ItemKey) -> bool {
         match self {
             RecordBodyScopeRead::Built(s) => s.mark(child).is_some(),
@@ -169,10 +188,10 @@ impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRea
         }
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         match self {
             RecordBodyScopeRead::Built(s) => <&ScopeBuilder<&'a str> as crate::names::ScopeRead<'w, &'a str>>::each_trait(s, each),
-            RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::each_trait(v, each),
+            RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'w> as crate::names::ScopeRead<'w, &'s str>>::each_trait(v, each),
         }
     }
 }
@@ -209,8 +228,8 @@ impl<'r, 'a, 's> World<&'s str> for RecordBodyWorld<'r, 'a> {
     }
 
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
-        match self.body.solved.made.get(&module) {
-            Some(m) => Some(m.chain.as_slice()),
+        match self.body.solved.chains.get(&module) {
+            Some(chain) => Some(chain.as_slice()),
             None => self.host.names.chain(module),
         }
     }
@@ -239,13 +258,17 @@ impl<'r, 'a, 's> World<&'s str> for RecordBodyWorld<'r, 'a> {
         let Some(chain) = self.chain(module) else { return false };
         chain.iter().any(|&m| match self.body.solved.made.get(&m) {
             Some(made) => made.info.no_implicit_prelude,
-            None => self.host.names.no_implicit_prelude(m),
+            None => self.host.names.no_implicit_prelude_here(m),
         })
+    }
+
+    fn body_cut(&self, child: ItemKey) -> Option<u32> {
+        self.body.cut.filter(|_| self.body.outermost.binary_search(&child).is_ok())
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
         match self.body.solved.made.get(&module) {
-            Some(made) => made.info.name.is_some_and(crate::blocks::is_block_module),
+            Some(made) => made.origin.is_block(),
             None => self.host.names.anonymous(module),
         }
     }
@@ -256,23 +279,20 @@ impl HeadNames for RecordBodyWorld<'_, '_> {
         names::path(self, module, Namespace::Types, written, alloc)
     }
 
-    fn item_kind(&self, key: ItemKey) -> Option<ItemKind> {
+    fn item_kind(&self, key: ItemKey) -> Result<Option<ItemKind>, ItemsRecordError> {
         if let Some((it, at)) = self.body.solved.tables.texts.get(&key) {
             let outline = match *at {
                 At::Expansion(call) => self.body.solved.expansions.get(&call).and_then(|e| e.made).map(|made| &made.outline),
-                At::File(file) => self.host.files.get(usize::try_from(file).ok()?).map(|file| &file.outline),
+                At::File(file) => self.host.files.get(idx(file)).map(|file| &file.outline),
             };
             if let Some(outline) = outline {
-                return Some(outline.items().get(usize::try_from(it.item.0).ok()?)?.detail.kind());
+                return Ok(outline.items().get(it.item.at()).map(|item| item.detail.kind()));
             }
         }
         // The persisted item row already carries the kind for items in crate expansions.
-        if let Ok(Some(row)) = self.host.items.item(key) {
-            return Some(row.kind);
+        if let Some(row) = self.host.items.item(key)? {
+            return Ok(Some(row.kind));
         }
-        if self.host.items.module(key).ok().flatten().is_some() {
-            return Some(ItemKind::Module);
-        }
-        None
+        Ok(self.host.items.module(key)?.map(|_| ItemKind::Module))
     }
 }

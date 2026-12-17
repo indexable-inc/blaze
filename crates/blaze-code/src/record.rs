@@ -83,8 +83,11 @@ pub enum Space {
 }
 
 impl Space {
+    /// All target spaces in wire order.
+    pub const ALL: [Space; 6] = [Self::Func, Self::Static, Self::Vtable, Self::Tls, Self::Outside, Self::WeakOutside];
+
     /// The tag stored in a record.
-    pub(crate) const fn byte(self) -> u8 {
+    pub const fn wire_byte(self) -> u8 {
         match self {
             Space::Func => 0,
             Space::Static => 1,
@@ -95,10 +98,25 @@ impl Space {
         }
     }
 
-    const ALL: [Space; 6] = [Space::Func, Space::Static, Space::Vtable, Space::Tls, Space::Outside, Space::WeakOutside];
+    /// Decode a target space, rejecting unknown tags.
+    pub const fn from_wire_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Func),
+            1 => Some(Self::Static),
+            2 => Some(Self::Vtable),
+            3 => Some(Self::Tls),
+            4 => Some(Self::Outside),
+            5 => Some(Self::WeakOutside),
+            _ => None,
+        }
+    }
 
-    pub fn from_byte(byte: u8) -> Option<Space> {
-        Space::ALL.get(usize::from(byte)).copied()
+    pub(crate) const fn byte(self) -> u8 {
+        self.wire_byte()
+    }
+
+    pub const fn from_byte(byte: u8) -> Option<Space> {
+        Self::from_wire_byte(byte)
     }
 
     /// Whether this target names a C library symbol (strong or weak), whose text the record keeps.
@@ -199,6 +217,53 @@ pub enum TrapKind {
 }
 
 impl TrapKind {
+    /// All trap constructs in wire order.
+    pub const ALL: [TrapKind; 10] = [
+        Self::MatchNoArm,
+        Self::LetElse,
+        Self::NeverValue,
+        Self::AfterDivergingCall,
+        Self::Intrinsic,
+        Self::Discriminant,
+        Self::SliceLength,
+        Self::NoreturnAsm,
+        Self::BodyEnd,
+        Self::AfterPanic,
+    ];
+
+    /// The construct tag stored in a trap row.
+    pub const fn wire_byte(self) -> u8 {
+        match self {
+            Self::MatchNoArm => 0,
+            Self::LetElse => 1,
+            Self::NeverValue => 2,
+            Self::AfterDivergingCall => 3,
+            Self::Intrinsic => 4,
+            Self::Discriminant => 5,
+            Self::SliceLength => 6,
+            Self::NoreturnAsm => 7,
+            Self::BodyEnd => 8,
+            Self::AfterPanic => 9,
+        }
+    }
+
+    /// Decode a trap construct, rejecting unknown tags.
+    pub const fn from_wire_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::MatchNoArm),
+            1 => Some(Self::LetElse),
+            2 => Some(Self::NeverValue),
+            3 => Some(Self::AfterDivergingCall),
+            4 => Some(Self::Intrinsic),
+            5 => Some(Self::Discriminant),
+            6 => Some(Self::SliceLength),
+            7 => Some(Self::NoreturnAsm),
+            8 => Some(Self::BodyEnd),
+            9 => Some(Self::AfterPanic),
+            _ => None,
+        }
+    }
+
     /// The construct, as the end of a sentence that starts with it (`the `match` at F:L:C`).
     pub fn construct(self) -> &'static str {
         match self {
@@ -292,4 +357,41 @@ pub struct TrapSource {
     pub kind: TrapKind,
     pub site: Option<(u128, u32)>,
     pub subject: Option<Subject>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Space, TrapKind};
+
+    #[test]
+    fn space_wire_tags_are_stable() {
+        use Space::*;
+        assert_eq!(Space::ALL, [Func, Static, Vtable, Tls, Outside, WeakOutside]);
+        for (tag, space) in (0u8..=5).zip(Space::ALL) {
+            assert_eq!(space.wire_byte(), tag);
+            assert_eq!(space.byte(), tag);
+            assert_eq!(Space::from_wire_byte(space.wire_byte()), Some(space));
+            assert_eq!(Space::from_byte(space.wire_byte()), Some(space));
+        }
+        for tag in 6u8..=255 {
+            assert_eq!(Space::from_wire_byte(tag), None);
+            assert_eq!(Space::from_byte(tag), None);
+        }
+    }
+
+    #[test]
+    fn trap_kind_wire_tags_are_stable() {
+        use TrapKind::*;
+        assert_eq!(
+            TrapKind::ALL,
+            [MatchNoArm, LetElse, NeverValue, AfterDivergingCall, Intrinsic, Discriminant, SliceLength, NoreturnAsm, BodyEnd, AfterPanic]
+        );
+        for (tag, kind) in (0u8..=9).zip(TrapKind::ALL) {
+            assert_eq!(kind.wire_byte(), tag);
+            assert_eq!(TrapKind::from_wire_byte(kind.wire_byte()), Some(kind));
+        }
+        for tag in 10u8..=255 {
+            assert_eq!(TrapKind::from_wire_byte(tag), None);
+        }
+    }
 }

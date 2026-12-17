@@ -60,7 +60,7 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, blaze_int::{Cast, idx}, cap::Vec, replace_linear};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
 /// The words of a cache line, and of the widest slot.
@@ -93,7 +93,7 @@ impl EmitterLimits {
 /// Entry `n`'s stamp.
 #[inline(always)]
 pub const fn stamp(n: u64) -> u64 {
-    (n + 1) << 1
+    n.wrapping_add(1) << 1
 }
 
 /// The frontier's word in a ring's head slot (the head is word 0, the plant's reader word 1).
@@ -105,7 +105,7 @@ pub const MOST_BLOCK: u64 = 64;
 /// That `W` words with `P` of payload is a slot: `W` divides a line and `P` is `W - 1`; the
 /// head's slot holds the head, the reader's word and the frontier.
 const fn shape<const W: usize, const P: usize>() {
-    assert!(W >= 4 && LINE.is_multiple_of(W), "a slot is 4 or 8 words");
+    assert!(W >= 4 && LINE % W == 0, "a slot is 4 or 8 words");
     assert!(P + 1 == W, "a slot's payload is its words but the stamp");
 }
 
@@ -137,7 +137,8 @@ pub enum Op {
 }
 
 /// The memory the rings are in, by word index. The real one is [`Lines`]; a simulation's runs
-/// every operation in an order it chooses.
+/// every operation in an order it chooses. Callers must supply valid word addresses
+/// in that allocation and atomic orderings appropriate for the operation.
 pub trait Cells {
     fn load(&self, at: usize, order: Ordering) -> u64;
     fn store(&self, at: usize, value: u64, order: Ordering);
@@ -177,16 +178,33 @@ impl Default for Line {
 
 /// Lines of atomic words in one allocation: the real [`Cells`].
 pub struct Lines<A: Allocator> {
-    lines: Vec<Line, A>,
+    lines: Vec<Line>,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for Lines<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.lines, Vec::new()).drop_with(erased.handle());
+    }
 }
 
 impl<A: Allocator> Lines<A> {
+    /// Requests beyond the largest shipped emitter or addressable allocation
+    /// yield empty storage. Absent words read as zero and cannot be written.
     pub fn new_in(count: usize, alloc: A) -> Lines<A> {
-        let mut lines = Vec::with_capacity_in(count, alloc);
-        for _ in 0..count {
-            lines.push(Line::new());
+        let most = MOST_LANES.saturating_mul(Ring::<LINE>::words(MOST_LEN) / LINE);
+        let mut cells = Lines { lines: Vec::new(), alloc };
+        if count <= most.min((usize::MAX >> 1) / size_of::<Line>()) {
+            let erased = Erased::new(&cells.alloc);
+            with alloc = erased.handle() {
+                cells.lines.reserve_exact(count);
+                for _ in 0..count {
+                    cells.lines.push(Line::new());
+                }
+            };
         }
-        Lines { lines }
+        cells
     }
 
     /// The bytes the lines take.
@@ -196,27 +214,22 @@ impl<A: Allocator> Lines<A> {
 
     /// The line word `at` is in, and its place there.
     #[inline(always)]
-    fn word(&self, at: usize) -> &AtomicU64 {
-        &self.lines[at / LINE].0[at % LINE]
-    }
-
-    /// Every word, in order.
-    fn all(&self) -> &[AtomicU64] {
-        // SAFETY: `Line` is `repr(C)`, 8 words of 8 bytes aligned to 64: no padding, so `count`
-        // lines are `count * LINE` words in a row, borrowed for as long as `self` is.
-        unsafe { core::slice::from_raw_parts(self.lines.as_ptr().cast::<AtomicU64>(), self.lines.len() * LINE) }
+    fn word(&self, at: usize) -> Option<&AtomicU64> {
+        self.lines.as_slice().get(at / LINE)?.0.get(at % LINE)
     }
 }
 
 impl<A: Allocator> Cells for Lines<A> {
     #[inline]
     fn load(&self, at: usize, order: Ordering) -> u64 {
-        self.word(at).load(order)
+        self.word(at).map_or(0, |word| word.load(order))
     }
 
     #[inline]
     fn store(&self, at: usize, value: u64, order: Ordering) {
-        self.word(at).store(value, order);
+        if let Some(word) = self.word(at) {
+            word.store(value, order);
+        }
     }
 
     #[inline]
@@ -241,12 +254,12 @@ impl<const W: usize> Ring<W> {
 
     /// A word only a plant uses: the reader's cursor, published.
     pub const fn reader(self) -> usize {
-        self.base + 1
+        self.base.saturating_add(1)
     }
 
     /// The word of the ring's frontier: every entry at or past it is untouched.
     pub const fn frontier(self) -> usize {
-        self.base + FRONTIER
+        self.base.saturating_add(FRONTIER)
     }
 
     /// The entries of a block: an eighth of the ring, 1 to [`MOST_BLOCK`], a power of two.
@@ -262,15 +275,26 @@ impl<const W: usize> Ring<W> {
         }
     }
 
-    /// Word `w` of entry `n`'s slot.
+    /// Word `w` of entry `n`'s slot. An unaddressable offset yields `usize::MAX`.
     #[inline(always)]
     pub const fn word(self, n: u64, w: usize) -> usize {
-        self.base + W * (1 + (n & (self.len - 1)) as usize) + w
+        if self.len == 0 || self.len > Cast::<usize, u64>::widen(usize::MAX >> 1) {
+            return usize::MAX;
+        }
+        let slot = 1 + Cast::<u64, usize>::narrow_or_stop(n & (self.len - 1));
+        self.base.saturating_add(W.saturating_mul(slot)).saturating_add(w)
     }
 
-    /// The words a ring of `len` slots takes: its head and its slots, in whole lines.
+    /// The words a ring of `len` slots takes, including its head, rounded to
+    /// whole lines. Unrepresentable sizes yield `usize::MAX`.
     pub const fn words(len: u64) -> usize {
-        (W * (1 + len as usize)).next_multiple_of(LINE)
+        if len > Cast::<usize, u64>::widen(usize::MAX >> 1) {
+            return usize::MAX;
+        }
+        match W.saturating_mul(1 + Cast::<u64, usize>::narrow_or_stop(len)).checked_add(LINE - 1) {
+            Some(words) => words / LINE * LINE,
+            None => usize::MAX,
+        }
     }
 }
 
@@ -282,8 +306,9 @@ pub struct PushOps {
 }
 
 /// The operations of pushing `payload` as entry `n` of `ring`, in order (the module's steps 1 to
-/// 5): `P + 4` of them whatever the ring holds, no loop, no wait. What a simulation interleaves;
-/// [`Producer::push`] does the same stores directly.
+/// 4): `P + 5` of them whatever the ring holds, no loop, no wait. What a simulation interleaves;
+/// [`Producer::push`] does the same stores directly. An empty ring or exhausted
+/// entry number yields no operations.
 pub fn push_ops<const W: usize, const P: usize>(
     ring: Ring<W>,
     n: u64,
@@ -293,19 +318,24 @@ pub fn push_ops<const W: usize, const P: usize>(
     const { shape::<W, P>() };
     // The fillers are fences, which order nothing more than the protocol's own operations do.
     let mut ops = [Op::Fence(Ordering::Release); MOST_PUSH_OPS];
+    if n == u64::MAX || ring.len == 0 {
+        return PushOps { ops, len: 0 };
+    }
     let block = ring.block();
+    let [frontier, _, wait, rest @ ..] = &mut ops;
     if n % block == 0 {
-        ops[0] = Op::Store { at: ring.frontier(), value: n + block, order: Ordering::Relaxed };
+        *frontier = Op::Store { at: ring.frontier(), value: n.saturating_add(block), order: Ordering::Relaxed };
     }
     if plant.has(Plant::WaitForReader) && n >= ring.len {
         // The plant: do not overwrite an entry the reader has not passed.
-        ops[2] = Op::Await { at: ring.reader(), least: n + 1 - ring.len };
+        *wait = Op::Await { at: ring.reader(), least: n + 1 - ring.len };
     }
-    for (w, value) in payload.iter().enumerate() {
-        ops[3 + w] = Op::Store { at: ring.word(n, 1 + w), value: *value, order: Ordering::Relaxed };
+    for (w, (op, value)) in rest.iter_mut().zip(payload).enumerate() {
+        *op = Op::Store { at: ring.word(n, 1 + w), value: *value, order: Ordering::Relaxed };
     }
-    ops[3 + P] = Op::Store { at: ring.word(n, 0), value: stamp(n), order: Ordering::Relaxed };
-    ops[4 + P] = Op::Store { at: ring.head(), value: n + 1, order: Ordering::Release };
+    let Some([publish, head, ..]) = rest.get_mut(P..) else { return PushOps { ops, len: 0 } };
+    *publish = Op::Store { at: ring.word(n, 0), value: stamp(n), order: Ordering::Relaxed };
+    *head = Op::Store { at: ring.head(), value: n + 1, order: Ordering::Release };
     PushOps { ops, len: P + 5 }
 }
 
@@ -408,7 +438,7 @@ impl<const W: usize, const P: usize, S: Planted<Plant>> Drain<W, P, S> {
         let ring = self.ring;
         match self.phase {
             Phase::Head => {
-                let head = cells.load(ring.head(), Ordering::Acquire);
+                let head = if ring.len == 0 { 0 } else { cells.load(ring.head(), Ordering::Acquire) };
                 if self.from > head {
                     return Err(DrainError::Ahead { from: self.from, head });
                 }
@@ -437,7 +467,12 @@ impl<const W: usize, const P: usize, S: Planted<Plant>> Drain<W, P, S> {
                 Ok(Step::Working)
             }
             Phase::Word(w) => {
-                self.words[w] = cells.load(ring.word(self.n, 1 + w), Ordering::Relaxed);
+                let Some(word) = self.words.get_mut(w) else {
+                    let from = self.n;
+                    self.advance();
+                    return Ok(Step::Got(Got::Lost { from, count: 1 }));
+                };
+                *word = cells.load(ring.word(self.n, 1 + w), Ordering::Relaxed);
                 if w + 1 < P {
                     self.phase = Phase::Word(w + 1);
                     return Ok(Step::Working);
@@ -460,7 +495,7 @@ impl<const W: usize, const P: usize, S: Planted<Plant>> Drain<W, P, S> {
                 let frontier = cells.load(ring.frontier(), Ordering::Relaxed);
                 let n = self.n;
                 self.advance();
-                if frontier > n + ring.len {
+                if frontier > n.saturating_add(ring.len) {
                     return Ok(Step::Got(Got::Lost { from: n, count: 1 }));
                 }
                 Ok(Step::Got(Got::Entry { n, words: self.words }))
@@ -496,7 +531,7 @@ pub enum EmitterError {
     Shape { lanes: usize, len: u64 },
     /// Every lane is held: more threads than the emitter was sized for.
     Full { lanes: usize },
-    NotEnded { lane: Lane },
+    NotEnded { lane: Lane, observed: Option<u64> },
 }
 
 impl fmt::Display for EmitterError {
@@ -509,8 +544,9 @@ impl fmt::Display for EmitterError {
             EmitterError::Full { lanes } => {
                 write!(f, "all {lanes} lanes of the emitter are held by live threads")
             }
-            EmitterError::NotEnded { lane } => {
-                write!(f, "lane {} was freed while its thread still holds it", lane.0)
+            EmitterError::NotEnded { lane, observed: None } => write!(f, "lane {} does not exist", lane.0),
+            EmitterError::NotEnded { lane, observed: Some(state) } => {
+                write!(f, "cannot free lane {} in state {state}, expected {ENDED}", lane.0)
             }
         }
     }
@@ -522,11 +558,18 @@ impl core::error::Error for EmitterError {}
 /// once (`lanes * Ring::words(len) * 8` bytes, touched only as threads record).
 pub struct Emitter<A: Allocator, const W: usize> {
     cells: Lines<A>,
-    states: Vec<AtomicU64, A>,
+    states: Vec<AtomicU64>,
     len: u64,
 }
 
-impl<A: Allocator + Clone, const W: usize> Emitter<A, W> {
+impl<A: Allocator, const W: usize> Drop for Emitter<A, W> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.cells.alloc);
+        replace_linear(&mut self.states, Vec::new()).drop_with(erased.handle());
+    }
+}
+
+impl<A: Allocator, const W: usize> Emitter<A, W> {
     /// `lanes` rings of `len` entries from `alloc`, under the shipped caps.
     pub fn new_in(lanes: usize, len: u64, alloc: A) -> Result<Emitter<A, W>, EmitterError> {
         Emitter::new_limited_in(lanes, len, EmitterLimits::SHIPPED, alloc)
@@ -534,19 +577,28 @@ impl<A: Allocator + Clone, const W: usize> Emitter<A, W> {
 
     /// `lanes` rings of `len` entries from `alloc`, under `limits` (a simulation's drawn caps).
     pub fn new_limited_in(lanes: usize, len: u64, limits: EmitterLimits, alloc: A) -> Result<Emitter<A, W>, EmitterError> {
-        if !(1..=limits.most_lanes).contains(&lanes) || !len.is_power_of_two() || !(2..=limits.most_len).contains(&len) {
+        // Simulation limits can only narrow the shipped bounds. Neither the stride nor the
+        // complete allocation may wrap.
+        if !matches!(W, 4 | 8)
+            || !(1..=limits.most_lanes.min(MOST_LANES)).contains(&lanes)
+            || !len.is_power_of_two()
+            || !(2..=limits.most_len.min(MOST_LEN)).contains(&len)
+            || lanes > ((usize::MAX >> 1) / size_of::<AtomicU64>()) / Ring::<W>::words(len)
+        {
             return Err(EmitterError::Shape { lanes, len });
         }
-        let cells = Lines::new_in(lanes * Ring::<W>::words(len) / LINE, alloc.clone());
-        let mut states = Vec::with_capacity_in(lanes, alloc);
-        for _ in 0..lanes {
-            states.push(AtomicU64::new(FREE));
-        }
-        Ok(Emitter { cells, states, len })
+        let cells = Lines::new_in(lanes * Ring::<W>::words(len) / LINE, alloc);
+        let mut emitter = Emitter { cells, states: Vec::new(), len };
+        let erased = Erased::new(&emitter.cells.alloc);
+        with alloc = erased.handle() {
+            emitter.states.reserve_exact(lanes);
+            for _ in 0..lanes {
+                emitter.states.push(AtomicU64::new(FREE));
+            }
+        };
+        Ok(emitter)
     }
-}
 
-impl<A: Allocator, const W: usize> Emitter<A, W> {
     pub fn lanes(&self) -> usize {
         self.states.len()
     }
@@ -559,30 +611,46 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
         &self.cells
     }
 
+    /// An absent lane has an empty ring. Its cursor starts and ends at zero.
     pub fn ring(&self, lane: Lane) -> Ring<W> {
-        Ring { base: lane.0 as usize * Ring::<W>::words(self.len), len: self.len }
+        if idx(lane.0) >= self.lanes() {
+            return Ring { base: usize::MAX, len: 0 };
+        }
+        Ring { base: idx(lane.0) * Ring::<W>::words(self.len), len: self.len }
     }
 
     /// A lane for the calling thread, once, when it starts. `Acquire` on success: it reads the
     /// reader's `Release` of the lane, which read the last producer's head, so this producer
     /// goes on from that head.
     pub fn claim(&self) -> Result<Producer<'_, A, W>, EmitterError> {
+        let shape_error = EmitterError::Shape { lanes: self.lanes(), len: self.len };
+        let stride = Ring::<W>::words(self.len) / LINE;
         for (index, state) in self.states.iter().enumerate() {
+            // Emitter construction bounds every lane by MOST_LANES.
+            let lane = Lane(Cast::<usize, u32>::narrow_or_stop(index));
+            let ring = self.ring(lane);
+            let start = ring.base / LINE;
+            let lines = self.cells.lines.as_slice().get(start..start + stride).ok_or(shape_error)?;
+            let first = lines.first().ok_or(shape_error)?;
+            let [head, ..] = &first.0;
+            let frontier = first.0.get(FRONTIER).ok_or(shape_error)?;
             if state.compare_exchange(FREE, LIVE, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                let lane = Lane(index as u32);
-                let ring = self.ring(lane);
-                let next = self.cells.load(ring.head(), Ordering::Relaxed);
-                let words = &self.cells.all()[ring.base..ring.base + Ring::<W>::words(self.len)];
+                let next = head.load(Ordering::Relaxed);
                 // The first push opens its block whatever its number: the last producer's
                 // frontier was its own thread's.
-                return Ok(Producer { emitter: self, words, mask: self.len - 1, block: ring.block(), lane, next, open: next });
+                return Ok(Producer {
+                    emitter: self, lines, state, head, frontier, mask: self.len - 1,
+                    block: ring.block(), lane, next, open: next,
+                });
             }
         }
         Err(EmitterError::Full { lanes: self.states.len() })
     }
 
+    /// Absent lanes have no producer or pending drain.
     pub fn state(&self, lane: Lane) -> LaneState {
-        match self.states[lane.0 as usize].load(Ordering::Acquire) {
+        let Some(state) = self.states.as_slice().get(idx(lane.0)) else { return LaneState::Free };
+        match state.load(Ordering::Acquire) {
             FREE => LaneState::Free,
             LIVE => LaneState::Live,
             _ => LaneState::Ended,
@@ -592,10 +660,10 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
     /// Gives an ended lane back for another thread (the reader, after its drain reached the
     /// head it found).
     pub fn free(&self, lane: Lane) -> Result<(), EmitterError> {
-        self.states[lane.0 as usize]
+        self.states.as_slice().get(idx(lane.0)).ok_or(EmitterError::NotEnded { lane, observed: None })?
             .compare_exchange(ENDED, FREE, Ordering::AcqRel, Ordering::Relaxed)
             .map(|_| ())
-            .map_err(|_| EmitterError::NotEnded { lane })
+            .map_err(|state| EmitterError::NotEnded { lane, observed: Some(state) })
     }
 
     /// Every entry of `lane` from `from` to the head the drain finds, each to `each` in order;
@@ -613,7 +681,8 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
 
     /// The lane's head: how many entries it has had.
     pub fn head(&self, lane: Lane) -> u64 {
-        self.cells.load(self.ring(lane).head(), Ordering::Acquire)
+        let ring = self.ring(lane);
+        if ring.len == 0 { 0 } else { self.cells.load(ring.head(), Ordering::Acquire) }
     }
 }
 
@@ -621,8 +690,11 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
 /// ends the lane (a `Release` store, so the reader that sees `Ended` sees every entry before).
 pub struct Producer<'e, A: Allocator, const W: usize> {
     emitter: &'e Emitter<A, W>,
-    /// The ring's own words: its head slot, then its `len` slots.
-    words: &'e [AtomicU64],
+    state: &'e AtomicU64,
+    head: &'e AtomicU64,
+    frontier: &'e AtomicU64,
+    /// The ring's own lines: its head slot, then its `len` slots, rounded up to whole lines.
+    lines: &'e [Line],
     /// `len - 1`: a slot's number from an entry's.
     mask: u64,
     block: u64,
@@ -633,6 +705,10 @@ pub struct Producer<'e, A: Allocator, const W: usize> {
 }
 
 impl<A: Allocator, const W: usize> Producer<'_, A, W> {
+    pub(crate) fn belongs_to(&self, emitter: &Emitter<A, W>) -> bool {
+        core::ptr::eq(self.emitter, emitter)
+    }
+
     pub fn lane(&self) -> Lane {
         self.lane
     }
@@ -643,27 +719,32 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
     }
 
     /// Pushes `payload` as the next entry and returns its number: [`push_ops`]' stores (and, a
-    /// block, its fence), done directly, never a wait.
+    /// block, its fence), done directly, never a wait. Returns `u64::MAX` without
+    /// writing if the successor would wrap and invalidate outstanding drains.
     #[inline(always)]
     pub fn push<const P: usize>(&mut self, payload: &[u64; P]) -> u64 {
         const { shape::<W, P>() };
         let n = self.next;
+        if n == u64::MAX {
+            return n;
+        }
+        // Slot zero holds the head. shape guarantees whole slots per line and P + 1 == W.
+        let lines = self.lines;
+        let index = 1 + Cast::<u64, usize>::narrow_or_stop(n & self.mask);
+        let per_line = LINE / W;
+        let start = (index % per_line) * W;
+        let Some((marker, words)) = lines.get(index / per_line)
+            .and_then(|line| line.0.get(start..start + W))
+            .and_then(|slot| slot.split_first())
+        else { return u64::MAX };
         if n == self.open {
             self.open_block(n);
         }
-        // In locals: the stores below may not be assumed apart from `self`, which would be read
-        // again after each.
-        let words = self.words;
-        let at = W * (1 + (n & self.mask) as usize);
-        // SAFETY: `words` is the ring's `Ring::words(len)` words, at least `W * (1 + len)`, and
-        // `at + W <= W * (1 + len)` because `n & mask < len`; the head is word 0.
-        unsafe {
-            for (w, value) in payload.iter().enumerate() {
-                words.get_unchecked(at + 1 + w).store(*value, Ordering::Relaxed);
-            }
-            words.get_unchecked(at).store(stamp(n), Ordering::Relaxed);
-            words.get_unchecked(0).store(n + 1, Ordering::Release);
+        for (word, value) in words.iter().zip(payload) {
+            word.store(*value, Ordering::Relaxed);
         }
+        marker.store(stamp(n), Ordering::Relaxed);
+        self.head.store(n + 1, Ordering::Release);
         self.next = n + 1;
         n
     }
@@ -671,8 +752,9 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
     /// Steps 1 and 2: the frontier moves to the end of `n`'s block, then the fence.
     #[inline(never)]
     fn open_block(&mut self, n: u64) {
-        let end = (n | (self.block - 1)) + 1;
-        self.words[FRONTIER].store(end, Ordering::Relaxed);
+        // The last partial block ends at MAX.
+        let end = (n | (self.block - 1)).saturating_add(1);
+        self.frontier.store(end, Ordering::Relaxed);
         fence(Ordering::Release);
         self.open = end;
     }
@@ -680,6 +762,42 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
 
 impl<A: Allocator, const W: usize> Drop for Producer<'_, A, W> {
     fn drop(&mut self) {
-        self.emitter.states[self.lane.0 as usize].store(ENDED, Ordering::Release);
+        self.state.store(ENDED, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Emitter, EmitterError, EmitterLimits, Got, Lane};
+    use core::sync::atomic::Ordering;
+
+    #[test]
+    fn simulation_limits_cannot_wrap_slot_storage() {
+        assert_eq!(super::Ring::<4>::words(1), 8);
+        assert_eq!(super::Ring::<4>::words(2), 16);
+        assert_eq!(super::Ring::<8>::words(super::Cast::<usize, u64>::widen(usize::MAX >> 1)), usize::MAX);
+        let limits = EmitterLimits { most_lanes: usize::MAX, most_len: u64::MAX };
+        let alloc = blaze_own::testing::heap().shared();
+        assert!(matches!(
+            Emitter::<_, 8>::new_limited_in(1, 1 << 61, limits, alloc),
+            Err(EmitterError::Shape { .. })
+        ));
+    }
+
+    #[test]
+    fn last_partial_block_drains_without_wrapping() {
+        use super::Cells;
+        use crate::tests::ok;
+        let emitter = ok(Emitter::<_, 4>::new_in(1, 64, blaze_own::testing::heap().shared()));
+        let lane = Lane(0);
+        let from = u64::MAX - 1;
+        emitter.cells().store(emitter.ring(lane).head(), from, Ordering::Release);
+        let mut producer = ok(emitter.claim());
+        let words = [1, 2, 3];
+        assert_eq!(producer.push(&words), from);
+        let mut got = None;
+        let next = ok(emitter.drain(lane, from, |entry| got = Some(entry)));
+        assert_eq!(got, Some(Got::Entry { n: from, words }));
+        assert_eq!(next, u64::MAX);
     }
 }

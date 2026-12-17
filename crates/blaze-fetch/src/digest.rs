@@ -13,6 +13,7 @@
 use core::fmt;
 
 use blaze_own::FixedString;
+use blaze_text::Writes;
 
 /// An algorithm a pin may be in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -75,10 +76,12 @@ impl WeakAlgo {
 
     /// `name` (any case) as a weak algorithm, if it is one.
     fn named(name: &str) -> Option<WeakAlgo> {
-        match () {
-            _ if name.eq_ignore_ascii_case("md5") => Some(WeakAlgo::Md5),
-            _ if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") => Some(WeakAlgo::Sha1),
-            _ => None,
+        if name.eq_ignore_ascii_case("md5") {
+            Some(WeakAlgo::Md5)
+        } else if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") {
+            Some(WeakAlgo::Sha1)
+        } else {
+            None
         }
     }
 }
@@ -133,7 +136,7 @@ impl Digest {
             return None;
         }
         let mut all = [0; 64];
-        all[..bytes.len()].copy_from_slice(bytes);
+        all.get_mut(..bytes.len())?.copy_from_slice(bytes);
         Some(Digest { algo, bytes: all })
     }
 
@@ -148,17 +151,32 @@ impl Digest {
                 None => DigestRefused::Unknown,
             });
         };
-        if !hex.bytes().all(|it| it.is_ascii_hexdigit()) {
-            return Err(DigestRefused::NotHex { algo });
+        let digits = hex.len();
+        if digits != algo.len() * 2 {
+            // Preserve the diagnostic for non-hex text even when its length is wrong.
+            if !hex.bytes().all(|it| it.is_ascii_hexdigit()) {
+                return Err(DigestRefused::NotHex { algo });
+            }
+            return Err(DigestRefused::Length { algo, digits });
         }
-        let refused = || DigestRefused::Length { algo, digits: hex.len() };
-        // Every digit was checked above, so a decode refuses only the length: `refused`.
-        let digest = match algo.len() {
-            32 => blaze_hex::decode_array::<32>(hex.as_bytes()).ok().and_then(|it| Digest::new(algo, &it)),
-            64 => blaze_hex::decode_array::<64>(hex.as_bytes()).ok().and_then(|it| Digest::new(algo, &it)),
-            _ => None,
+        // The fixed array and exact digit count rule out buffer and length errors.
+        // NotHex identifies the algorithm without retaining any input bytes.
+        let refused = |error| match error {
+            blaze_hex::DecodeError::NotADigit { .. } => DigestRefused::NotHex { algo },
+            blaze_hex::DecodeError::Length { actual, .. } => DigestRefused::Length { algo, digits: actual },
+            blaze_hex::DecodeError::OddLength { len } => DigestRefused::Length { algo, digits: len },
+            blaze_hex::DecodeError::OutputTooSmall(_) => DigestRefused::Length { algo, digits },
         };
-        digest.ok_or_else(refused)
+        match algo {
+            Algo::Sha256 | Algo::Blake3 => {
+                let decoded = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(refused)?;
+                Self::new(algo, &decoded).ok_or(DigestRefused::Length { algo, digits })
+            }
+            Algo::Sha512 => {
+                let bytes = blaze_hex::decode_array::<64>(hex.as_bytes()).map_err(refused)?;
+                Ok(Digest { algo, bytes })
+            }
+        }
     }
 
     /// The digest of `bytes` in `algo`, in one pass.
@@ -171,7 +189,7 @@ impl Digest {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.algo.len()]
+        self.bytes.get(..self.algo.len()).unwrap_or(&self.bytes)
     }
 
     /// The hex digits, lower case, without the algo: inline, at most 128 (SHA-512's).
@@ -204,10 +222,8 @@ impl core::str::FromStr for Digest {
 #[inline]
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
+    for (&left, &right) in a.iter().zip(b) {
+        diff |= left ^ right;
     }
     diff == 0
 }
@@ -215,15 +231,9 @@ pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// `bytes` as lower-case hex in an inline string of `N` digits; every caller passes at most
 /// `N / 2` bytes (a digest's length), so it always fits.
 pub(crate) fn hex_inline<const N: usize>(bytes: &[u8]) -> FixedString<N> {
-    let mut digits = [0u8; N];
     let mut out = FixedString::new();
-    match blaze_hex::encode_into(bytes, &mut digits) {
-        Ok(text) => {
-            if out.try_push_str(text).is_err() {
-                unreachable!("{} digits fit the {N} a digest's hex holds", text.len());
-            }
-        }
-        Err(_) => unreachable!("{} bytes of digest are at most {N} hex digits", bytes.len()),
+    for &byte in bytes {
+        out.hex_fixed(byte, 2);
     }
     out
 }
@@ -281,20 +291,23 @@ impl Hashing {
             }
             Other::Sha512(it) => it.update(bytes),
         }
-        self.len += bytes.len() as u64;
+        self.len = self.len.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     }
 
     pub fn finish(self) -> Hashed {
         let blake3 = Blake3(self.blake3.finalize());
-        let digest = match self.other {
-            Other::None => Digest::new(Algo::Blake3, &blake3.0),
-            Other::Sha256(it) => Digest::new(Algo::Sha256, &it.finish()),
-            Other::Sha512(it) => Digest::new(Algo::Sha512, &it.finalize()),
+        let short = |algo, hash: [u8; 32]| {
+            let mut bytes = [0; 64];
+            for (slot, byte) in bytes.iter_mut().zip(hash) {
+                *slot = byte;
+            }
+            Digest { algo, bytes }
         };
-        Hashed {
-            digest: digest.expect("each hasher's output is its algorithm's length"),
-            blake3,
-            len: self.len,
-        }
+        let digest = match self.other {
+            Other::None => short(Algo::Blake3, blake3.0),
+            Other::Sha256(it) => short(Algo::Sha256, it.finish()),
+            Other::Sha512(it) => Digest { algo: Algo::Sha512, bytes: it.finalize() },
+        };
+        Hashed { digest, blake3, len: self.len }
     }
 }

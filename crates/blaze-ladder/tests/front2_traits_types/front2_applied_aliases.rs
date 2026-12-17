@@ -1,5 +1,6 @@
 //! Associated type arguments and callable type aliases through the project's body checker.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::program_texts::ProgramTexts;
@@ -74,13 +75,13 @@ fn check(tail: &str, cases: &[(&str, &[&str])]) {
     let alloc = Alloc::global();
     let tc = Toolchain::none(alloc);
     let new = NewFront { package: "applied", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    let texts = ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).expect("fixture texts");
+    let texts = ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).must("fixture texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("fixture crates");
+    let inputs = Inputs::new(&user, &tc).must("fixture crates");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
-    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("front2");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("fixture names");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("fixture frame");
+    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).must("front2");
     let bodies = world.bodies(alloc);
     for &(name, expected) in cases {
         let mut found = bodies.iter().filter_map(|&(body, _)| {

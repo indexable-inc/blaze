@@ -4,6 +4,7 @@
 //! refused; a link that stays inside is served. The planted control removes the prefix check, and
 //! the oracle must see a file outside the tree served.
 
+use crate::TestValue;
 use core::fmt;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -58,15 +59,15 @@ fn fixture(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("blaze-escape-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let tree = dir.join("tree");
-    std::fs::create_dir_all(dir.join("outside")).expect("the outside folder");
-    std::fs::write(dir.join("outside/secret"), b"secret").expect("the outside file");
-    std::fs::create_dir_all(tree.join("in")).expect("a folder inside");
-    std::fs::create_dir_all(tree.join("d")).expect("a folder inside");
-    std::fs::write(tree.join("in/a.txt"), b"inside").expect("a file inside");
-    symlink("in/a.txt", tree.join("ok")).expect("a link inside");
-    symlink("../outside/secret", tree.join("leak")).expect("a file link out");
-    symlink("../outside", tree.join("up")).expect("a folder link out");
-    symlink("../../outside/secret", tree.join("d/deep")).expect("a deeper link out");
+    std::fs::create_dir_all(dir.join("outside")).required("the outside folder");
+    std::fs::write(dir.join("outside/secret"), b"secret").required("the outside file");
+    std::fs::create_dir_all(tree.join("in")).required("a folder inside");
+    std::fs::create_dir_all(tree.join("d")).required("a folder inside");
+    std::fs::write(tree.join("in/a.txt"), b"inside").required("a file inside");
+    symlink("in/a.txt", tree.join("ok")).required("a link inside");
+    symlink("../outside/secret", tree.join("leak")).required("a file link out");
+    symlink("../outside", tree.join("up")).required("a folder link out");
+    symlink("../../outside/secret", tree.join("d/deep")).required("a deeper link out");
     tree
 }
 
@@ -88,9 +89,22 @@ fn asks(tape: &Tape, root: &RealRoot, plant: TreePlant) -> Result<(), Broken<Esc
 #[test]
 fn a_link_out_of_the_served_tree_is_refused() {
     let tree = fixture("links");
-    let root = RealRoot::resolve(&tree).expect("the fixture's root resolves");
+    let root = RealRoot::resolve(&tree).required("the fixture's root resolves");
     blaze_sim::controls(Config::cases(64), |tape, plant: TreePlant| asks(tape, &root, plant));
-    std::fs::remove_dir_all(tree.parent().expect("the fixture's folder")).expect("the fixture removed");
+    std::fs::remove_dir_all(tree.parent().required("the fixture's folder")).required("the fixture removed");
+}
+
+#[test]
+fn reopening_a_resolved_file_refuses_a_replaced_parent() {
+    let tree = fixture("changed-parent");
+    let root = RealRoot::resolve(&tree).required("fixture root");
+    let (path, _) = disk_node(&root, "in/a.txt", blaze_own::planted::NoPlant)
+        .required("resolve").required("regular file");
+    assert!(crate::include_reads::open_resolved(&path).is_ok());
+    std::fs::rename(tree.join("in"), tree.join("moved")).required("move parent");
+    symlink("moved", tree.join("in")).required("replace parent");
+    assert!(crate::include_reads::open_resolved(&path).is_err());
+    std::fs::remove_dir_all(tree.parent().required("fixture directory")).required("cleanup");
 }
 
 /// The root is taken as given only when absolute: a relative one is refused by name, never

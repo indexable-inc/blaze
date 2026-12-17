@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use blaze_own::fixed::FixedString;
+use blaze_own::fixed::{FixedString, TextHead};
 use blaze_report::frame::Choice;
 
 /// Why reading a named environment variable from an explicit [`bstd::env::Env`] grant failed.
@@ -18,8 +18,8 @@ pub enum EnvReadError {
 impl fmt::Display for EnvReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EnvReadError::Name(err) => write!(f, "{err}"),
-            EnvReadError::NotAllowed(err) => write!(f, "{err}"),
+            EnvReadError::Name(err) => fmt::Display::fmt(err, f),
+            EnvReadError::NotAllowed(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -75,41 +75,31 @@ pub fn choice(word: &str) -> Result<Choice, &'static str> {
 
 /// Formats a usage diagnostic into a bounded inline [`FixedString<160>`] with UTF-8-safe ellipsis.
 pub fn format_usage_text(display: &dyn fmt::Display) -> FixedString<160> {
-    struct Capped {
-        buf: FixedString<160>,
-        truncated: bool,
-    }
-    impl fmt::Write for Capped {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            if self.truncated {
-                return Ok(());
-            }
-            let room = self.buf.capacity().saturating_sub(self.buf.len());
-            if s.len() <= room {
-                if self.buf.try_push_str(s).is_err() {
-                    self.truncated = true;
-                }
-                return Ok(());
-            }
-            self.truncated = true;
-            if room >= 3 {
-                let mut take = room - 3;
-                while take > 0 && !s.is_char_boundary(take) {
-                    take -= 1;
-                }
-                if let Some(prefix) = s.get(..take)
-                    && self.buf.try_push_str(prefix).is_ok()
-                    && self.buf.try_push_str("...").is_err()
-                {
-                    return Ok(());
-                }
-            }
-            Ok(())
+    let head = TextHead::<160>::shown(&display);
+    let mut out = FixedString::new();
+    // TextHead bounds both writes. If that invariant changes, return the
+    // sticky refusal so callers can still inspect the required capacity.
+    let prefix = TextHead::<157>::of(head.kept());
+    let parts = if head.is_cut() { [prefix.kept(), "..."] } else { [head.kept(), ""] };
+    for part in parts {
+        if out.try_push_str(part).is_err() {
+            break;
         }
     }
-    let mut out = Capped { buf: FixedString::new(), truncated: false };
-    if fmt::write(&mut out, format_args!("{display}")).is_err() {
-        out.truncated = true;
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_usage_text;
+
+    #[test]
+    fn truncation_reserves_the_ellipsis_across_writes() {
+        let Ok(prefix) = core::str::from_utf8(&[b'a'; 156]) else { panic!("ASCII prefix") };
+        let exact = format_usage_text(&format_args!("{prefix}𐐀"));
+        assert!(exact.len() == 160);
+        assert!(exact.as_str().ends_with('𐐀'));
+        let cut = format_usage_text(&format_args!("{prefix}𐐀{}", 1));
+        assert!(cut.as_str().strip_suffix("...") == Some(prefix));
     }
-    out.buf
 }

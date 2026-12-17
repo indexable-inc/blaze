@@ -1,6 +1,7 @@
 #include "mono.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +16,7 @@ static uint64_t fnv1a_init(void) {
 }
 
 static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t len) {
-    const uint8_t *p = (const uint8_t *)data;
+    const unsigned char *p = (const unsigned char *)data;
     size_t i;
     for (i = 0u; i < len; i += 1u) {
         h ^= (uint64_t)p[i];
@@ -57,11 +58,14 @@ static uint64_t fnv1a_cstr(uint64_t h, const char *s) {
 }
 
 static char *mb_strdup_len(const char *s, size_t len) {
+    if (len == SIZE_MAX || (len > 0u && s == NULL)) {
+        return NULL;
+    }
     char *copy = (char *)malloc(len + 1u);
     if (copy == NULL) {
         return NULL;
     }
-    if (len > 0u && s != NULL) {
+    if (len > 0u) {
         memcpy(copy, s, len);
     }
     copy[len] = '\0';
@@ -117,6 +121,10 @@ static bool mb_checked_align_up_u64(uint64_t val, uint64_t align, uint64_t *out)
 static void *mb_grow_array(void *ptr, size_t *cap, size_t elem_size, size_t min_cap) {
     size_t new_cap;
     void *new_ptr;
+    /* Callers request count + 1. A zero minimum means that wrapped. */
+    if (min_cap == 0u || elem_size == 0u) {
+        return NULL;
+    }
     if (*cap >= min_cap) {
         return ptr;
     }
@@ -128,7 +136,7 @@ static void *mb_grow_array(void *ptr, size_t *cap, size_t elem_size, size_t min_
         }
         new_cap *= 2u;
     }
-    if (elem_size > 0u && new_cap > (SIZE_MAX / elem_size)) {
+    if (new_cap > SIZE_MAX / elem_size) {
         return NULL;
     }
     new_ptr = realloc(ptr, new_cap * elem_size);
@@ -167,14 +175,15 @@ void mb_mono_buf_clear(MbMonoBuf *buf) {
         return;
     }
     buf->len = 0u;
-    if (buf->data != NULL) {
+    if (buf->data != NULL && buf->cap > 0u) {
         buf->data[0] = '\0';
     }
 }
 
 bool mb_mono_buf_push_mem(MbMonoBuf *buf, const char *ptr, size_t len) {
     size_t needed;
-    if (buf == NULL || (len != 0u && ptr == NULL) || len >= SIZE_MAX - buf->len) {
+    if (buf == NULL || buf->len > buf->cap || (buf->cap && buf->data == NULL) ||
+        (len != 0u && ptr == NULL) || len >= SIZE_MAX - buf->len) {
         return false;
     }
     needed = buf->len + len + 1u;
@@ -312,17 +321,17 @@ const char *mb_mono_status_name(MbMonoStatus status) {
 }
 
 /* =========================================================================
- * MbSubst implementation
+ * MbMonoSubst implementation
  * ========================================================================= */
 
-void mb_subst_init(MbSubst *s) {
+void mb_subst_init(MbMonoSubst *s) {
     if (s == NULL) {
         return;
     }
     memset(s, 0, sizeof(*s));
 }
 
-void mb_subst_clear(MbSubst *s) {
+void mb_subst_clear(MbMonoSubst *s) {
     size_t i;
     if (s == NULL) {
         return;
@@ -337,7 +346,7 @@ void mb_subst_clear(MbSubst *s) {
     s->const_count = 0u;
 }
 
-void mb_subst_free(MbSubst *s) {
+void mb_subst_free(MbMonoSubst *s) {
     if (s == NULL) {
         return;
     }
@@ -347,7 +356,7 @@ void mb_subst_free(MbSubst *s) {
     memset(s, 0, sizeof(*s));
 }
 
-bool mb_subst_bind_type(MbSubst *s, const char *param_name, MbMonoTypeId ty) {
+bool mb_subst_bind_type(MbMonoSubst *s, const char *param_name, MbMonoTypeId ty) {
     size_t i;
     char *copy;
     if (s == NULL || param_name == NULL || param_name[0] == '\0' || ty == MB_MONO_TYPE_NONE) {
@@ -374,7 +383,7 @@ bool mb_subst_bind_type(MbSubst *s, const char *param_name, MbMonoTypeId ty) {
     return true;
 }
 
-bool mb_subst_bind_const(MbSubst *s, const char *param_name, int64_t val) {
+bool mb_subst_bind_const(MbMonoSubst *s, const char *param_name, int64_t val) {
     size_t i;
     char *copy;
     if (s == NULL || param_name == NULL || param_name[0] == '\0') {
@@ -401,7 +410,7 @@ bool mb_subst_bind_const(MbSubst *s, const char *param_name, int64_t val) {
     return true;
 }
 
-bool mb_subst_lookup_type(const MbSubst *s, const char *param_name, MbMonoTypeId *out_ty) {
+bool mb_subst_lookup_type(const MbMonoSubst *s, const char *param_name, MbMonoTypeId *out_ty) {
     size_t i;
     if (s == NULL || param_name == NULL) {
         return false;
@@ -417,7 +426,7 @@ bool mb_subst_lookup_type(const MbSubst *s, const char *param_name, MbMonoTypeId
     return false;
 }
 
-bool mb_subst_lookup_const(const MbSubst *s, const char *param_name, int64_t *out_val) {
+bool mb_subst_lookup_const(const MbMonoSubst *s, const char *param_name, int64_t *out_val) {
     size_t i;
     if (s == NULL || param_name == NULL) {
         return false;
@@ -433,10 +442,13 @@ bool mb_subst_lookup_const(const MbSubst *s, const char *param_name, int64_t *ou
     return false;
 }
 
-bool mb_subst_clone(const MbSubst *src, MbSubst *dst) {
+bool mb_subst_clone(const MbMonoSubst *src, MbMonoSubst *dst) {
     size_t i;
     if (dst == NULL) {
         return false;
+    }
+    if (src == dst) {
+        return true;
     }
     mb_subst_init(dst);
     if (src == NULL) {
@@ -862,6 +874,8 @@ struct MbMonoCtx {
     MbOwnedFnDef *fns;
     size_t fn_count;
     size_t fn_cap;
+    MbHtSlot *fn_ht;
+    size_t fn_ht_cap;
 
     MbOwnedTraitDef *traits;
     size_t trait_count;
@@ -895,13 +909,21 @@ struct MbMonoCtx {
 
 static MbMonoStatus set_err(MbMonoCtx *ctx, MbMonoStatus st, const char *fmt, ...) {
     va_list ap;
+    int n;
     if (ctx == NULL) {
         return st;
     }
     ctx->last_err.status = st;
     va_start(ap, fmt);
-    (void)vsnprintf(ctx->last_err.message, sizeof(ctx->last_err.message), fmt, ap);
+    n = vsnprintf(ctx->last_err.message, sizeof(ctx->last_err.message), fmt, ap);
     va_end(ap);
+    if (n < 0) {
+        static const char failure[] = "diagnostic formatting failed";
+        memcpy(ctx->last_err.message, failure, sizeof(failure));
+    } else if ((size_t)n >= sizeof(ctx->last_err.message)) {
+        memcpy(ctx->last_err.message + sizeof(ctx->last_err.message) - sizeof("..."),
+               "...", sizeof("..."));
+    }
     return st;
 }
 
@@ -1087,6 +1109,7 @@ void mb_mono_ctx_free(MbMonoCtx *ctx) {
         free(ctx->fns[i].body_ops);
     }
     free(ctx->fns);
+    free(ctx->fn_ht);
 
     for (i = 0u; i < ctx->trait_count; i += 1u) {
         free(ctx->traits[i].name);
@@ -1269,25 +1292,40 @@ static uint32_t compute_type_nodes(const MbMonoCtx *ctx, const MbMonoType *t) {
     return total;
 }
 
-static bool rehash_type_ht(MbMonoCtx *ctx, size_t new_cap) {
-    MbHtSlot *nt = (MbHtSlot *)calloc(new_cap, sizeof(MbHtSlot));
+/* Grow before the next insertion reaches 70%, without scaling the full capacity. */
+static bool ht_needs_growth(size_t count, size_t capacity) {
+    size_t threshold = (capacity / 10u) * 7u + ((capacity % 10u) * 7u + 9u) / 10u;
+    return capacity == 0u || count >= threshold - 1u;
+}
+
+static bool grow_ht(MbHtSlot **table, size_t *capacity) {
+    size_t new_cap;
     size_t i;
-    size_t mask = new_cap - 1u;
+    MbHtSlot *nt;
+    if (*capacity > SIZE_MAX / 2u) {
+        return false;
+    }
+    new_cap = *capacity == 0u ? 64u : *capacity * 2u;
+    if (new_cap > SIZE_MAX / sizeof(*nt)) {
+        return false;
+    }
+    nt = (MbHtSlot *)calloc(new_cap, sizeof(*nt));
     if (nt == NULL) {
         return false;
     }
-    for (i = 0u; i < ctx->type_ht_cap; i += 1u) {
-        if (ctx->type_ht[i].occupied) {
-            size_t idx = (size_t)(ctx->type_ht[i].hash & (uint64_t)mask);
+    for (i = 0u; i < *capacity; i += 1u) {
+        MbHtSlot slot = (*table)[i];
+        if (slot.occupied) {
+            size_t idx = (size_t)slot.hash & (new_cap - 1u);
             while (nt[idx].occupied) {
-                idx = (idx + 1u) & mask;
+                idx = (idx + 1u) & (new_cap - 1u);
             }
-            nt[idx] = ctx->type_ht[i];
+            nt[idx] = slot;
         }
     }
-    free(ctx->type_ht);
-    ctx->type_ht = nt;
-    ctx->type_ht_cap = new_cap;
+    free(*table);
+    *table = nt;
+    *capacity = new_cap;
     return true;
 }
 
@@ -1303,15 +1341,16 @@ static MbMonoTypeId intern_type(MbMonoCtx *ctx, const MbMonoType *key_in) {
         return MB_MONO_TYPE_NONE;
     }
     probe = *key_in;
+    /* Check before hashing. Substitution copies the same arrays at these widths. */
+    if (probe.elem_count > SIZE_MAX / sizeof(*probe.elems) ||
+        probe.arg_count > SIZE_MAX / sizeof(*probe.args)) {
+        (void)set_err(ctx, MB_MONO_ERR_INVALID_ARG, "type argument array too large");
+        return MB_MONO_TYPE_NONE;
+    }
     probe.hash = hash_type_key(&probe);
 
-    if (ctx->type_ht_cap == 0u) {
-        if (!rehash_type_ht(ctx, 64u)) {
-            (void)set_err(ctx, MB_MONO_ERR_OOM, "out of memory allocating type hash table");
-            return MB_MONO_TYPE_NONE;
-        }
-    } else if ((ctx->type_count + 1u) * 10u >= ctx->type_ht_cap * 7u) {
-        if (!rehash_type_ht(ctx, ctx->type_ht_cap * 2u)) {
+    if (ht_needs_growth(ctx->type_count, ctx->type_ht_cap)) {
+        if (!grow_ht(&ctx->type_ht, &ctx->type_ht_cap)) {
             (void)set_err(ctx, MB_MONO_ERR_OOM, "out of memory growing type hash table");
             return MB_MONO_TYPE_NONE;
         }
@@ -1585,21 +1624,26 @@ MbMonoStatus mb_mono_build_subst(
     size_t param_count,
     const MbMonoGenericArg *args,
     size_t arg_count,
-    MbSubst *out_subst
+    MbMonoSubst *out_subst
 ) {
     size_t i;
     if (ctx == NULL || out_subst == NULL ||
+        param_count > SIZE_MAX / sizeof(*params) || arg_count > SIZE_MAX / sizeof(*args) ||
         (param_count > 0u && params == NULL) ||
         (arg_count > 0u && args == NULL)) {
-        return MB_MONO_ERR_INVALID_ARG;
+        return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "invalid substitution arguments");
     }
     mb_subst_init(out_subst);
     if (param_count != arg_count) {
         return set_err(ctx, MB_MONO_ERR_ARITY_MISMATCH,
-                       "generic argument arity mismatch: expected %lu, got %lu",
-                       (unsigned long)param_count, (unsigned long)arg_count);
+                       "generic argument arity mismatch: expected %zu, got %zu",
+                       param_count, arg_count);
     }
     for (i = 0u; i < param_count; i += 1u) {
+        if (params[i].name == NULL || params[i].name[0] == '\0') {
+            mb_subst_free(out_subst);
+            return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "missing generic parameter name");
+        }
         if (params[i].is_const) {
             if (args[i].kind != MB_MGARG_CONST_VAL) {
                 mb_subst_free(out_subst);
@@ -1630,7 +1674,7 @@ MbMonoStatus mb_mono_build_subst(
 static MbMonoStatus subst_type_rec(
     MbMonoCtx *ctx,
     MbMonoTypeId ty,
-    const MbSubst *subst,
+    const MbMonoSubst *subst,
     uint32_t depth,
     MbMonoTypeId *out_ty
 ) {
@@ -1835,7 +1879,7 @@ static MbMonoStatus subst_type_rec(
 MbMonoStatus mb_mono_subst_type(
     MbMonoCtx *ctx,
     MbMonoTypeId ty,
-    const MbSubst *subst,
+    const MbMonoSubst *subst,
     MbMonoTypeId *out_ty
 ) {
     if (ctx == NULL || out_ty == NULL) {
@@ -1924,6 +1968,9 @@ static bool mangle_garg_list(
 ) {
     size_t i;
     bool bracket_nested = (arg_count > 1u);
+    if ((arg_count > 0u && args == NULL) || arg_count > SIZE_MAX / sizeof(*args)) {
+        return false;
+    }
     for (i = 0u; i < arg_count; i += 1u) {
         if (!mb_mono_buf_push_cstr(out, "__")) {
             return false;
@@ -2421,6 +2468,12 @@ static bool find_enum_def(const MbMonoCtx *ctx, const char *mod, const char *nam
     return false;
 }
 
+static uint64_t hash_fn_def(const char *mod, const char *owner, const char *name) {
+    uint64_t hash = fnv1a_cstr(fnv1a_init(), mod);
+    hash = fnv1a_cstr(hash, owner);
+    return fnv1a_cstr(hash, name);
+}
+
 static bool find_fn_def(
     const MbMonoCtx *ctx,
     const char *mod,
@@ -2428,9 +2481,19 @@ static bool find_fn_def(
     const char *name,
     size_t *out_idx
 ) {
-    size_t i;
-    for (i = 0u; i < ctx->fn_count; i += 1u) {
-        if (mb_str_eq_safe(ctx->fns[i].module_path, mod) &&
+    uint64_t hash;
+    size_t idx;
+    size_t mask;
+    if (ctx->fn_ht_cap == 0u) {
+        return false;
+    }
+    hash = hash_fn_def(mod, owner, name);
+    mask = ctx->fn_ht_cap - 1u;
+    idx = (size_t)hash & mask;
+    while (ctx->fn_ht[idx].occupied) {
+        size_t i = ctx->fn_ht[idx].value;
+        if (ctx->fn_ht[idx].hash == hash &&
+            mb_str_eq_safe(ctx->fns[i].module_path, mod) &&
             mb_str_eq_safe(ctx->fns[i].owner_type, owner) &&
             mb_str_eq_safe(ctx->fns[i].name, name)) {
             if (out_idx != NULL) {
@@ -2438,6 +2501,7 @@ static bool find_fn_def(
             }
             return true;
         }
+        idx = (idx + 1u) & mask;
     }
     return false;
 }
@@ -2520,6 +2584,7 @@ MbMonoStatus mb_mono_register_enum(MbMonoCtx *ctx, const MbMonoEnumDef *def) {
     size_t i;
     if (ctx == NULL || def == NULL || def->name == NULL || def->name[0] == '\0' ||
         (def->generic_count > 0u && def->generics == NULL) ||
+        def->variant_count > SIZE_MAX / sizeof(*def->variants) ||
         (def->variant_count > 0u && def->variants == NULL)) {
         return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "invalid enum definition");
     }
@@ -2584,10 +2649,12 @@ MbMonoStatus mb_mono_register_fn(MbMonoCtx *ctx, const MbMonoFnDef *def) {
     size_t i;
     size_t j;
     if (ctx == NULL || def == NULL || def->name == NULL || def->name[0] == '\0' ||
+        def->owner_generic_count > SIZE_MAX - def->fn_generic_count ||
         (def->owner_generic_count > 0u && def->owner_generics == NULL) ||
         (def->fn_generic_count > 0u && def->fn_generics == NULL) ||
         (def->param_count > 0u && def->params == NULL) ||
         (def->using_cap_count > 0u && def->using_caps == NULL) ||
+        def->body_op_count > SIZE_MAX / sizeof(*def->body_ops) ||
         (def->body_op_count > 0u && def->body_ops == NULL)) {
         return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "invalid function definition");
     }
@@ -2595,9 +2662,29 @@ MbMonoStatus mb_mono_register_fn(MbMonoCtx *ctx, const MbMonoFnDef *def) {
         return set_err(ctx, MB_MONO_ERR_DUPLICATE_DEF, "duplicate function definition '%s'", def->name);
     }
     for (i = 0u; i < def->body_op_count; ++i) {
-        if (def->body_ops[i].callee_arg_count && def->body_ops[i].callee_args == NULL) {
+        const MbMonoBodyOp *op = &def->body_ops[i];
+        if (op->callee_arg_count > SIZE_MAX / sizeof(*op->callee_args)) {
+            return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "too many call arguments in function '%s'", def->name);
+        }
+        if (op->callee_arg_count && op->callee_args == NULL) {
             return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "missing call arguments in function '%s'", def->name);
         }
+        for (j = 0u; j < op->callee_arg_count; ++j) {
+            const MbMonoGenericArg *arg = &op->callee_args[j];
+            if (arg->kind == MB_MGARG_CONST_PARAM) {
+                if (arg->const_param == NULL || arg->const_param[0] == '\0') {
+                    return set_err(ctx, MB_MONO_ERR_INVALID_ARG,
+                                   "missing const parameter name in function '%s'", def->name);
+                }
+            } else if (arg->kind != MB_MGARG_TYPE && arg->kind != MB_MGARG_CONST_VAL) {
+                return set_err(ctx, MB_MONO_ERR_INVALID_ARG,
+                               "unknown generic argument kind in function '%s'", def->name);
+            }
+        }
+    }
+    if (ctx->fn_count >= UINT32_MAX ||
+        (ctx->fn_count >= ctx->fn_ht_cap / 2u && !grow_ht(&ctx->fn_ht, &ctx->fn_ht_cap))) {
+        return set_err(ctx, MB_MONO_ERR_OOM, "function definition index capacity exhausted");
     }
     void *grown = mb_grow_array(ctx->fns, &ctx->fn_cap, sizeof(MbOwnedFnDef), ctx->fn_count + 1u);
     if (grown == NULL) {
@@ -2624,6 +2711,7 @@ MbMonoStatus mb_mono_register_fn(MbMonoCtx *ctx, const MbMonoFnDef *def) {
         owned.body_ops = (MbOwnedBodyOp *)calloc(def->body_op_count, sizeof(MbOwnedBodyOp));
     }
     if (owned.module_path == NULL || owned.owner_type == NULL || owned.name == NULL ||
+        owned.ret_ty == MB_MONO_TYPE_NONE ||
         (def->owner_generic_count > 0u && owned.owner_generics == NULL) ||
         (def->fn_generic_count > 0u && owned.fn_generics == NULL) ||
         (def->param_count > 0u && owned.params == NULL) ||
@@ -2660,11 +2748,14 @@ MbMonoStatus mb_mono_register_fn(MbMonoCtx *ctx, const MbMonoFnDef *def) {
                 goto fn_oom;
             }
             for (j = 0u; j < src->callee_arg_count; j += 1u) {
-                dst->callee_args[j].kind = src->callee_args[j].kind;
-                dst->callee_args[j].ty = src->callee_args[j].ty;
-                dst->callee_args[j].const_val = src->callee_args[j].const_val;
-                if (src->callee_args[j].kind == MB_MGARG_CONST_PARAM) {
-                    dst->callee_args[j].const_param = mb_strdup(src->callee_args[j].const_param);
+                const MbMonoGenericArg *arg = &src->callee_args[j];
+                dst->callee_args[j].kind = arg->kind;
+                if (arg->kind == MB_MGARG_TYPE) {
+                    dst->callee_args[j].ty = arg->ty;
+                } else if (arg->kind == MB_MGARG_CONST_VAL) {
+                    dst->callee_args[j].const_val = arg->const_val;
+                } else if (arg->kind == MB_MGARG_CONST_PARAM) {
+                    dst->callee_args[j].const_param = mb_strdup(arg->const_param);
                     if (dst->callee_args[j].const_param == NULL) {
                         goto fn_oom;
                     }
@@ -2676,6 +2767,18 @@ MbMonoStatus mb_mono_register_fn(MbMonoCtx *ctx, const MbMonoFnDef *def) {
             dst->call_args_c == NULL || dst->trait_name == NULL) {
             goto fn_oom;
         }
+    }
+    /* Publish only after the entire definition has been cloned. */
+    {
+        uint64_t hash = hash_fn_def(owned.module_path, owned.owner_type, owned.name);
+        size_t mask = ctx->fn_ht_cap - 1u;
+        size_t idx = (size_t)hash & mask;
+        while (ctx->fn_ht[idx].occupied) {
+            idx = (idx + 1u) & mask;
+        }
+        ctx->fn_ht[idx].hash = hash;
+        ctx->fn_ht[idx].value = (uint32_t)ctx->fn_count;
+        ctx->fn_ht[idx].occupied = true;
     }
     ctx->fns[ctx->fn_count] = owned;
     ctx->fn_count += 1u;
@@ -2708,6 +2811,7 @@ MbMonoStatus mb_mono_register_trait(MbMonoCtx *ctx, const MbMonoTraitDef *def) {
     MbOwnedTraitDef owned;
     size_t i;
     if (ctx == NULL || def == NULL || def->name == NULL || def->name[0] == '\0' ||
+        def->method_count > SIZE_MAX / sizeof(*def->methods) ||
         (def->method_count > 0u && def->methods == NULL)) {
         return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "invalid trait definition");
     }
@@ -2746,7 +2850,7 @@ MbMonoStatus mb_mono_register_trait(MbMonoCtx *ctx, const MbMonoTraitDef *def) {
             : mb_mono_ty_prim(ctx, MB_MPRIM_UNIT);
         owned.methods[i].using_caps = clone_caps(def->methods[i].using_caps, def->methods[i].using_cap_count);
         owned.methods[i].using_cap_count = def->methods[i].using_cap_count;
-        if (owned.methods[i].name == NULL ||
+        if (owned.methods[i].name == NULL || owned.methods[i].ret_ty == MB_MONO_TYPE_NONE ||
             (def->methods[i].param_count > 0u && owned.methods[i].params == NULL) ||
             (def->methods[i].using_cap_count > 0u && owned.methods[i].using_caps == NULL)) {
             size_t k;
@@ -2772,6 +2876,7 @@ MbMonoStatus mb_mono_register_dyn_impl(MbMonoCtx *ctx, const MbMonoDynImplDef *d
     MbOwnedDynImplDef owned;
     size_t i;
     if (ctx == NULL || def == NULL || def->trait_name == NULL || def->concrete_ty == MB_MONO_TYPE_NONE ||
+        def->method_count > SIZE_MAX / sizeof(*def->method_c_names) ||
         (def->method_count > 0u && def->method_c_names == NULL)) {
         return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "invalid dyn impl definition");
     }
@@ -2788,10 +2893,8 @@ MbMonoStatus mb_mono_register_dyn_impl(MbMonoCtx *ctx, const MbMonoDynImplDef *d
     }
     if (def->method_count != ctx->traits[trait_idx].method_count) {
         return set_err(ctx, MB_MONO_ERR_TRAIT_METHOD_MISMATCH,
-                       "dyn impl for trait '%s' expected %lu methods, got %lu",
-                       def->trait_name,
-                       (unsigned long)ctx->traits[trait_idx].method_count,
-                       (unsigned long)def->method_count);
+                       "dyn impl for trait '%s' expected %zu methods, got %zu",
+                       def->trait_name, ctx->traits[trait_idx].method_count, def->method_count);
     }
     if (find_dyn_impl_def(ctx, def->trait_name, def->concrete_ty, NULL)) {
         return set_err(ctx, MB_MONO_ERR_DUPLICATE_DEF,
@@ -2839,50 +2942,6 @@ MbMonoStatus mb_mono_register_dyn_impl(MbMonoCtx *ctx, const MbMonoDynImplDef *d
 /* =========================================================================
  * Open-Addressed Instantiation Table + Symbol Collision Guard + FIFO Queue
  * ========================================================================= */
-
-static bool rehash_inst_ht(MbMonoCtx *ctx, size_t new_cap) {
-    MbHtSlot *nt = (MbHtSlot *)calloc(new_cap, sizeof(MbHtSlot));
-    size_t i;
-    size_t mask = new_cap - 1u;
-    if (nt == NULL) {
-        return false;
-    }
-    for (i = 0u; i < ctx->inst_ht_cap; i += 1u) {
-        if (ctx->inst_ht[i].occupied) {
-            size_t idx = (size_t)(ctx->inst_ht[i].hash & (uint64_t)mask);
-            while (nt[idx].occupied) {
-                idx = (idx + 1u) & mask;
-            }
-            nt[idx] = ctx->inst_ht[i];
-        }
-    }
-    free(ctx->inst_ht);
-    ctx->inst_ht = nt;
-    ctx->inst_ht_cap = new_cap;
-    return true;
-}
-
-static bool rehash_sym_ht(MbMonoCtx *ctx, size_t new_cap) {
-    MbHtSlot *nt = (MbHtSlot *)calloc(new_cap, sizeof(MbHtSlot));
-    size_t i;
-    size_t mask = new_cap - 1u;
-    if (nt == NULL) {
-        return false;
-    }
-    for (i = 0u; i < ctx->sym_ht_cap; i += 1u) {
-        if (ctx->sym_ht[i].occupied) {
-            size_t idx = (size_t)(ctx->sym_ht[i].hash & (uint64_t)mask);
-            while (nt[idx].occupied) {
-                idx = (idx + 1u) & mask;
-            }
-            nt[idx] = ctx->sym_ht[i];
-        }
-    }
-    free(ctx->sym_ht);
-    ctx->sym_ht = nt;
-    ctx->sym_ht_cap = new_cap;
-    return true;
-}
 
 static bool lookup_inst_by_key(const MbMonoCtx *ctx, const char *key, uint64_t hash, MbMonoInstId *out_id) {
     size_t mask;
@@ -2947,8 +3006,8 @@ static bool ensure_unique_symbol(
         {
             char hex[24];
             uint64_t mixed = fnv1a_u32(key_hash, salt);
-            int n = snprintf(hex, sizeof(hex), "_h%08x", (unsigned int)(mixed & 0xFFFFFFFFu));
-            if (n < 0) {
+            int n = snprintf(hex, sizeof(hex), "_h%08lx", (unsigned long)(uint32_t)mixed);
+            if (n < 0 || (size_t)n >= sizeof(hex)) {
                 return false;
             }
             mb_mono_buf_clear(out_sym);
@@ -3004,22 +3063,14 @@ static MbMonoStatus insert_inst(
                        (unsigned long)ctx->max_insts, canonical_key);
     }
 
-    if (ctx->inst_ht_cap == 0u) {
-        if (!rehash_inst_ht(ctx, 64u)) {
-            return set_err(ctx, MB_MONO_ERR_OOM, "out of memory allocating inst hash table");
-        }
-    } else if ((ctx->inst_count + 1u) * 10u >= ctx->inst_ht_cap * 7u) {
-        if (!rehash_inst_ht(ctx, ctx->inst_ht_cap * 2u)) {
+    if (ht_needs_growth(ctx->inst_count, ctx->inst_ht_cap)) {
+        if (!grow_ht(&ctx->inst_ht, &ctx->inst_ht_cap)) {
             return set_err(ctx, MB_MONO_ERR_OOM, "out of memory growing inst hash table");
         }
     }
 
-    if (ctx->sym_ht_cap == 0u) {
-        if (!rehash_sym_ht(ctx, 64u)) {
-            return set_err(ctx, MB_MONO_ERR_OOM, "out of memory allocating symbol hash table");
-        }
-    } else if ((ctx->inst_count + 1u) * 10u >= ctx->sym_ht_cap * 7u) {
-        if (!rehash_sym_ht(ctx, ctx->sym_ht_cap * 2u)) {
+    if (ht_needs_growth(ctx->inst_count, ctx->sym_ht_cap)) {
+        if (!grow_ht(&ctx->sym_ht, &ctx->sym_ht_cap)) {
             return set_err(ctx, MB_MONO_ERR_OOM, "out of memory growing symbol hash table");
         }
     }
@@ -3578,7 +3629,7 @@ static MbMonoStatus build_subst_from_owned(
     size_t param_count,
     const MbMonoGenericArg *args,
     size_t arg_count,
-    MbSubst *out_subst
+    MbMonoSubst *out_subst
 ) {
     size_t i;
     mb_subst_init(out_subst);
@@ -3603,7 +3654,7 @@ static MbMonoStatus build_subst_from_owned(
 
 static MbMonoStatus specialize_adt_members(MbMonoCtx *ctx, MbMonoInstId inst_id) {
     MbMonoInst *inst = &ctx->insts[inst_id];
-    MbSubst subst;
+    MbMonoSubst subst;
     MbMonoStatus st;
     size_t i;
     size_t j;
@@ -3805,7 +3856,17 @@ static MbMonoStatus compute_type_layout(
 
         /* Indirection breaks value-type recursion cycles cleanly! */
         case MB_MTY_PTR:
-        case MB_MTY_REF:
+        case MB_MTY_REF: {
+            const MbMonoType *inner = mb_mono_get_type(ctx, t->inner);
+            if (inner == NULL) { return MB_MONO_ERR_INVALID_ARG; }
+            /* emit_c99_type lowers &dyn Trait directly to the fat pointer. */
+            if (inner->kind == MB_MTY_DYN_TRAIT) {
+                return compute_type_layout(ctx, t->inner, out_size, out_align, stack, stack_len, stack_cap);
+            }
+            *out_size = ctx->ptr_size;
+            *out_align = ctx->ptr_align;
+            return MB_MONO_OK;
+        }
         case MB_MTY_FN_PTR:
             *out_size = ctx->ptr_size;
             *out_align = ctx->ptr_align;
@@ -3999,16 +4060,19 @@ static MbMonoStatus compute_inst_layout(
     } else {
         size_t vcount = ctx->insts[inst_id].variant_count;
         uint64_t tag_sz = (vcount <= 256u) ? 1u : ((vcount <= 65536u) ? 2u : 4u);
-        uint64_t tag_al = tag_sz;
         uint64_t payload_sz = 0u;
         uint64_t payload_al = 1u;
         bool has_payload = false;
         uint64_t enum_al;
-        uint64_t payload_off = tag_sz;
+        uint64_t payload_off;
         uint64_t total_sz = 0u;
         uint64_t end_off = 0u;
 
         for (i = 0u; i < vcount; i += 1u) {
+            /* Sparse explicit discriminants can exceed the variant count. */
+            uint32_t tag = ctx->insts[inst_id].variants[i].discriminant;
+            if (tag > UINT16_MAX) { tag_sz = 4u; }
+            else if (tag > UINT8_MAX && tag_sz < 2u) { tag_sz = 2u; }
             size_t fcount = ctx->insts[inst_id].variants[i].field_count;
             uint64_t vcur = 0u;
             uint64_t val = 1u;
@@ -4058,7 +4122,7 @@ static MbMonoStatus compute_inst_layout(
                 *stack_len -= 1u;
                 return set_err(ctx, MB_MONO_ERR_LAYOUT_OVERFLOW, "enum payload align overflow");
             }
-            enum_al = (tag_al > payload_al) ? tag_al : payload_al;
+            enum_al = (tag_sz > payload_al) ? tag_sz : payload_al;
             if (!mb_checked_align_up_u64(tag_sz, payload_al, &payload_off) ||
                 !mb_checked_add_u64(payload_off, payload_sz, &end_off) ||
                 !mb_checked_align_up_u64(end_off, enum_al, &total_sz)) {
@@ -4066,7 +4130,7 @@ static MbMonoStatus compute_inst_layout(
                 return set_err(ctx, MB_MONO_ERR_LAYOUT_OVERFLOW, "enum total size overflow");
             }
         } else {
-            enum_al = tag_al;
+            enum_al = tag_sz;
             payload_off = tag_sz;
             payload_sz = 0u;
             payload_al = 1u;
@@ -4093,7 +4157,7 @@ static MbMonoStatus compute_inst_layout(
 
 static MbMonoStatus process_fn_inst(MbMonoCtx *ctx, MbMonoInstId inst_id) {
     size_t def_idx = ctx->insts[inst_id].def_idx;
-    MbSubst subst;
+    MbMonoSubst subst;
     MbCapScopeStack cap_stack;
     MbMonoStatus st = MB_MONO_OK;
     size_t i;
@@ -4352,7 +4416,8 @@ static MbMonoStatus process_fn_inst(MbMonoCtx *ctx, MbMonoInstId inst_id) {
                             sub_args[j] = mb_mono_garg_type(sty);
                         } else if (orig->kind == MB_MGARG_CONST_VAL) {
                             sub_args[j] = mb_mono_garg_const(orig->const_val);
-                        } else {
+                        } else if (orig->kind == MB_MGARG_CONST_PARAM &&
+                                   orig->const_param != NULL && orig->const_param[0] != '\0') {
                             int64_t val = 0;
                             if (!mb_subst_lookup_const(&subst, orig->const_param, &val)) {
                                 st = set_err(ctx, MB_MONO_ERR_UNBOUND_PARAM,
@@ -4362,6 +4427,11 @@ static MbMonoStatus process_fn_inst(MbMonoCtx *ctx, MbMonoInstId inst_id) {
                                 goto cleanup;
                             }
                             sub_args[j] = mb_mono_garg_const(val);
+                        } else {
+                            st = set_err(ctx, MB_MONO_ERR_INVALID_ARG,
+                                         "invalid generic argument at call to '%s'", nam_c);
+                            free(sub_args); free(mod_c); free(own_c); free(nam_c); free(exp_c);
+                            goto cleanup;
                         }
                     }
                 }
@@ -4453,9 +4523,11 @@ static MbMonoStatus process_fn_inst(MbMonoCtx *ctx, MbMonoInstId inst_id) {
                 free(nam_c);
 
                 {
-                    size_t new_cnt = ctx->insts[inst_id].call_count + 1u;
-                    MbMonoLoweredCall *nc = (MbMonoLoweredCall *)realloc(
-                        ctx->insts[inst_id].calls, new_cnt * sizeof(MbMonoLoweredCall));
+                    size_t count = ctx->insts[inst_id].call_count;
+                    MbMonoLoweredCall *nc = NULL;
+                    if (count < SIZE_MAX / sizeof(*nc)) {
+                        nc = realloc(ctx->insts[inst_id].calls, (count + 1u) * sizeof(*nc));
+                    }
                     if (nc == NULL) {
                         size_t k;
                         for (k = 0u; k < lcall.cap_arg_count; k += 1u) { free(lcall.cap_arg_exprs[k]); }
@@ -4467,7 +4539,7 @@ static MbMonoStatus process_fn_inst(MbMonoCtx *ctx, MbMonoInstId inst_id) {
                     }
                     ctx->insts[inst_id].calls = nc;
                     ctx->insts[inst_id].calls[ctx->insts[inst_id].call_count] = lcall;
-                    ctx->insts[inst_id].call_count = new_cnt;
+                    ctx->insts[inst_id].call_count = count + 1u;
                 }
                 break;
             }
@@ -4584,6 +4656,20 @@ const MbMonoInst *mb_mono_find_inst_by_symbol(const MbMonoCtx *ctx, const char *
  * Strict ISO C99 Emission (Deterministic, Topologically Ordered)
  * ========================================================================= */
 
+static bool emit_c99_type(const MbMonoCtx *ctx, MbMonoTypeId ty, MbMonoBuf *out);
+
+/* Qualify the pointee itself, including when it is another pointer. Tuple
+ * tags may be referenced before their typedefs by recursive containers. */
+static bool emit_pointee(const MbMonoCtx *ctx, MbMonoTypeId ty, bool is_mut, MbMonoBuf *out) {
+    const MbMonoType *t = mb_mono_get_type(ctx, ty);
+    if (t == NULL) { return false; }
+    bool pointer = t->kind == MB_MTY_PTR || t->kind == MB_MTY_REF || t->kind == MB_MTY_FN_PTR;
+    return (is_mut || pointer || mb_mono_buf_push_cstr(out, "const ")) &&
+           (t->kind != MB_MTY_TUPLE || mb_mono_buf_push_cstr(out, "struct ")) &&
+           emit_c99_type(ctx, ty, out) &&
+           (is_mut || !pointer || mb_mono_buf_push_cstr(out, " const"));
+}
+
 static bool emit_c99_type(const MbMonoCtx *ctx, MbMonoTypeId ty, MbMonoBuf *out) {
     const MbMonoType *t = mb_mono_get_type(ctx, ty);
     if (t == NULL) {
@@ -4620,15 +4706,7 @@ static bool emit_c99_type(const MbMonoCtx *ctx, MbMonoTypeId ty, MbMonoBuf *out)
             if (inner != NULL && inner->kind == MB_MTY_DYN_TRAIT) {
                 return mb_mono_buf_push_cstr(out, "MbDyn_") && push_sanitized_path(out, inner->name);
             }
-            if (!t->is_mut) {
-                if (!mb_mono_buf_push_cstr(out, "const ")) {
-                    return false;
-                }
-            }
-            if (!emit_c99_type(ctx, t->inner, out)) {
-                return false;
-            }
-            return mb_mono_buf_push_char(out, '*');
+            return emit_pointee(ctx, t->inner, t->is_mut, out) && mb_mono_buf_push_char(out, '*');
         }
 
         case MB_MTY_SLICE: {
@@ -4728,9 +4806,7 @@ static bool emit_c99_field_decl(const MbMonoCtx *ctx, MbMonoTypeId ty, const cha
                    mb_mono_buf_push_cstr(out, field_name) &&
                    mb_mono_buf_push_cstr(out, "_zst");
         }
-        ok = emit_c99_type(ctx, base_ty, out) &&
-             mb_mono_buf_push_char(out, ' ') &&
-             mb_mono_buf_push_cstr(out, field_name) &&
+        ok = emit_c99_field_decl(ctx, base_ty, field_name, out) &&
              mb_mono_buf_push_cstr(out, mb_mono_buf_cstr(&dims));
         mb_mono_buf_free(&dims);
         return ok;
@@ -4856,12 +4932,16 @@ static bool mono_sret(const MbMonoCtx *ctx, MbMonoTypeId ty) {
 static bool emit_c99_param(const MbMonoCtx *ctx, MbMonoTypeId ty, const char *name, MbMonoBuf *out) {
     const MbMonoType *t = mb_mono_get_type(ctx, ty);
     const MbMonoType *leaf = t;
-    while (leaf && leaf->kind == MB_MTY_ARRAY) { leaf = mb_mono_get_type(ctx, leaf->inner); }
+    while (leaf && leaf->kind == MB_MTY_ARRAY) {
+        ty = leaf->inner;
+        leaf = mb_mono_get_type(ctx, ty);
+    }
     if (leaf == NULL) { return false; }
     if (name && leaf != t && leaf->kind != MB_MTY_REF && leaf->kind != MB_MTY_PTR &&
         leaf->kind != MB_MTY_FN_PTR && !mb_mono_buf_push_cstr(out, "const ")) { return false; }
-    if (!emit_c99_type(ctx, ty, out) || !mb_mono_buf_push_char(out, ' ') ||
-        !mb_mono_buf_push_cstr(out, name ? name : "(*_mb_sret)")) { return false; }
+    if (!emit_c99_field_decl(ctx, ty, name ? name : "(*_mb_sret)", out)) {
+        return false;
+    }
     while (t->kind == MB_MTY_ARRAY) {
         if (!mb_mono_buf_push_char(out, '[') ||
             !mb_mono_buf_push_i64(out, t->array_len ? t->array_len : 1) ||
@@ -4890,20 +4970,13 @@ static bool emit_fn_signature(const MbMonoCtx *ctx, const MbMonoInst *inst, MbMo
     if (need_comma && !emit_c99_param(ctx, inst->ret_ty, NULL, out)) { return false; }
     if (inst->self_kind != MB_MSELF_NONE) {
         if (need_comma && !mb_mono_buf_push_cstr(out, ", ")) { return false; }
-        if (inst->self_kind == MB_MSELF_REF) {
-            if (!mb_mono_buf_push_cstr(out, "const ") ||
-                !emit_c99_type(ctx, inst->self_ty, out) ||
-                !mb_mono_buf_push_cstr(out, "* self")) {
-                return false;
-            }
-        } else if (inst->self_kind == MB_MSELF_REF_MUT) {
-            if (!emit_c99_type(ctx, inst->self_ty, out) ||
+        if (inst->self_kind == MB_MSELF_REF || inst->self_kind == MB_MSELF_REF_MUT) {
+            if (!emit_pointee(ctx, inst->self_ty, inst->self_kind == MB_MSELF_REF_MUT, out) ||
                 !mb_mono_buf_push_cstr(out, "* self")) {
                 return false;
             }
         } else {
-            if (!emit_c99_type(ctx, inst->self_ty, out) ||
-                !mb_mono_buf_push_cstr(out, " self")) {
+            if (!emit_c99_param(ctx, inst->self_ty, "self", out)) {
                 return false;
             }
         }
@@ -4953,8 +5026,7 @@ static bool emit_slice_typedefs(const MbMonoCtx *ctx, MbMonoBuf *out) {
             if (!mb_mono_buf_push_cstr(out, "typedef struct ") ||
                 !mb_mono_buf_push_cstr(out, mb_mono_buf_cstr(&sname)) ||
                 !mb_mono_buf_push_cstr(out, " { ") ||
-                (!ctx->types[i].is_mut && !mb_mono_buf_push_cstr(out, "const ")) ||
-                !emit_c99_type(ctx, ctx->types[i].inner, out) ||
+                !emit_pointee(ctx, ctx->types[i].inner, ctx->types[i].is_mut, out) ||
                 !mb_mono_buf_push_cstr(out, "* ptr; size_t len; } ") ||
                 !mb_mono_buf_push_cstr(out, mb_mono_buf_cstr(&sname)) ||
                 !mb_mono_buf_push_cstr(out, ";\n")) {
@@ -4975,6 +5047,10 @@ static bool emit_tuple_one(const MbMonoCtx *ctx, MbMonoTypeId ty, bool *tuple_em
     const MbMonoType *t = mb_mono_get_type(ctx, ty);
     size_t j;
     MbMonoBuf tname;
+    while (t != NULL && t->kind == MB_MTY_ARRAY) {
+        ty = t->inner;
+        t = mb_mono_get_type(ctx, ty);
+    }
     if (t == NULL || t->kind != MB_MTY_TUPLE || !type_is_concrete(ctx, ty)) {
         return true;
     }
@@ -5006,9 +5082,9 @@ static bool emit_tuple_one(const MbMonoCtx *ctx, MbMonoTypeId ty, bool *tuple_em
         }
     } else {
         for (j = 0u; j < t->elem_count; j += 1u) {
-            char fname[32];
-            int n = snprintf(fname, sizeof(fname), "f%lu", (unsigned long)j);
-            if (n < 0 ||
+            char fname[sizeof(size_t) * CHAR_BIT + 2u];
+            int n = snprintf(fname, sizeof(fname), "f%zu", j);
+            if (n < 0 || (size_t)n >= sizeof(fname) ||
                 !emit_c99_field_decl(ctx, t->elems[j], fname, out) ||
                 !mb_mono_buf_push_cstr(out, "; ")) {
                 mb_mono_buf_free(&tname);
@@ -5023,32 +5099,6 @@ static bool emit_tuple_one(const MbMonoCtx *ctx, MbMonoTypeId ty, bool *tuple_em
         return false;
     }
     mb_mono_buf_free(&tname);
-    return true;
-}
-
-static bool emit_tuples_in_type(const MbMonoCtx *ctx, MbMonoTypeId ty, bool *tuple_emitted, MbMonoBuf *out) {
-    const MbMonoType *t = mb_mono_get_type(ctx, ty);
-    size_t i;
-    if (t == NULL) {
-        return true;
-    }
-    switch (t->kind) {
-        case MB_MTY_ARRAY:
-            return emit_tuples_in_type(ctx, t->inner, tuple_emitted, out);
-        case MB_MTY_TUPLE:
-            return emit_tuple_one(ctx, ty, tuple_emitted, out);
-        case MB_MTY_PRIM:
-        case MB_MTY_PARAM:
-        case MB_MTY_PTR:
-        case MB_MTY_REF:
-        case MB_MTY_SLICE:
-        case MB_MTY_ADT:
-        case MB_MTY_DYN_TRAIT:
-        case MB_MTY_FN_PTR:
-        case MB_MTY_OPAQUE_C:
-            return true;
-    }
-    (void)i;
     return true;
 }
 
@@ -5188,7 +5238,7 @@ MbMonoStatus mb_mono_emit_c99(const MbMonoCtx *ctx, MbMonoBuf *out) {
         const MbMonoInst *inst = &ctx->insts[topo_order[i]];
         if (inst->kind == MB_INST_STRUCT) {
             for (j = 0u; j < inst->field_count; j += 1u) {
-                if (!emit_tuples_in_type(ctx, inst->fields[j].ty, tuple_emitted, out)) {
+                if (!emit_tuple_one(ctx, inst->fields[j].ty, tuple_emitted, out)) {
                     st = MB_MONO_ERR_OOM;
                     goto cleanup;
                 }
@@ -5224,20 +5274,22 @@ MbMonoStatus mb_mono_emit_c99(const MbMonoCtx *ctx, MbMonoBuf *out) {
                 : ((inst->layout.tag_size <= 2u) ? "uint16_t" : "uint32_t");
             for (j = 0u; j < inst->variant_count; j += 1u) {
                 for (k = 0u; k < inst->variants[j].field_count; k += 1u) {
-                    if (!emit_tuples_in_type(ctx, inst->variants[j].fields[k].ty, tuple_emitted, out)) {
+                    if (!emit_tuple_one(ctx, inst->variants[j].fields[k].ty, tuple_emitted, out)) {
                         st = MB_MONO_ERR_OOM;
                         goto cleanup;
                     }
                 }
             }
             for (j = 0u; j < inst->variant_count; j += 1u) {
-                if (!mb_mono_buf_push_cstr(out, "enum { ") ||
+                /* C99 enumerator values must fit int. */
+                bool wide = inst->variants[j].discriminant > INT_MAX;
+                if (!mb_mono_buf_push_cstr(out, wide ? "#define " : "enum { ") ||
                     !mb_mono_buf_push_cstr(out, inst->c_symbol) ||
                     !mb_mono_buf_push_cstr(out, "_TAG_") ||
                     !mb_mono_buf_push_cstr(out, inst->variants[j].name) ||
-                    !mb_mono_buf_push_cstr(out, " = ") ||
+                    !mb_mono_buf_push_cstr(out, wide ? " UINT32_C(" : " = ") ||
                     !mb_mono_buf_push_u64(out, (uint64_t)inst->variants[j].discriminant) ||
-                    !mb_mono_buf_push_cstr(out, " };\n")) {
+                    !mb_mono_buf_push_cstr(out, wide ? ")\n" : " };\n")) {
                     st = MB_MONO_ERR_OOM;
                     goto cleanup;
                 }

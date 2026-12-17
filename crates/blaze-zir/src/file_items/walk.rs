@@ -1,26 +1,31 @@
 //! What makes an [`Outline`]: the item grammar's sink that writes the rows as each item closes
-//! ([`rows`]), and here what it reads a node by: which kinds are items, lists and named
-//! entries, how a visibility, a rename and an attribute are read off their tokens, and the
+//! ([`rows`]), and here what it reads a node by: which kinds are items and lists,
+//! how a visibility, a rename and an attribute are read off their tokens, and the
 //! worker's scratch the making grows in.
 
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{
-    Attr, AttrKind, AttrSpan, ErrorOrigin, Item, ItemDetail, ItemFlags, ItemIndex, Range, Rename,
+    AttrKind, AttrSpan, ErrorOrigin, Item, ItemDetail, ItemFlags, ItemIndex, Range, Rename,
     SyntaxError, WrittenVis,
 };
-use parser::{
-    Edition, LexedStr,
-    SyntaxKind::{self, *},
+use parser::SyntaxKind::{
+    self, ASSOC_ITEM_LIST, BANG, COLON, COLON2, CONST, CONST_KW, CRATE_KW, DOC_COMMENT, ENUM, ENUM_KW,
+    EOF, EQ, EXTERN_BLOCK, EXTERN_CRATE, EXTERN_ITEM_LIST, EXTERN_KW, FN, FN_KW, IDENT, IMPL, IMPL_KW,
+    INNER_DOC_COMMENT, ITEM_LIST, L_PAREN, MACHINE_DEF, MACHINE_KW, MACRO_CALL, MACRO_DEF,
+    MACRO_ITEMS, MACRO_KW, MACRO_RULES, MODULE, MOD_KW, NAME, NAME_REF, RECORD_FIELD_LIST, R_ANGLE,
+    SELF_KW, SELF_TYPE_KW, SOURCE_FILE, STAR, STATIC, STATIC_KW, STRING, STRUCT, STRUCT_KW,
+    SUPER_KW, TRAIT, TRAIT_KW, TUPLE_FIELD_LIST, TYPE_ALIAS, TYPE_KW, UNDERSCORE, UNION, UNION_KW,
+    UNSAFE_KW, USE, USE_KW, VARIANT_LIST,
 };
 
+use crate::lower::MAX_OPEN_NODES;
 use crate::scratch::vector;
-use super::digest::{self, By, Feed, Keyed, Lexed, digest};
-use super::flags::Scan;
-use super::{Bodies, Compress, Outline};
+use self::rows::is_error_entry;
+use super::{Outline, digest};
 
 /// What an entry is before the walk closes it.
-const PLACEHOLDER: Item = Item {
+pub(super) const PLACEHOLDER: Item = Item {
     detail: ItemDetail::Error,
     parent: None,
     end: ItemIndex(0),
@@ -70,6 +75,7 @@ impl<'s> OutlineScratch<'s> {
                 own_flags: ItemFlags::NONE,
                 flags: ItemFlags::NONE,
                 extensions: parser::Extensions::NONE,
+                verification: parser::VerificationEnabled::Disabled,
             },
             working: with alloc = alloc { Working::new() },
         }
@@ -92,6 +98,7 @@ impl<'s> OutlineScratch<'s> {
             own_flags,
             flags,
             extensions,
+            verification,
         } = out;
         *topology = None;
         items.clear();
@@ -105,11 +112,12 @@ impl<'s> OutlineScratch<'s> {
         *own_flags = ItemFlags::NONE;
         *flags = ItemFlags::NONE;
         *extensions = parser::Extensions::NONE;
+        *verification = parser::VerificationEnabled::Disabled;
     }
 
     /// What it holds without growing: the outline's item column and the token columns.
     pub fn held(&self) -> usize {
-        self.out.items.capacity() + self.working.columns.held()
+        self.out.items.capacity().saturating_add(self.working.columns.held())
     }
 
     pub(super) fn into_outline(self) -> Outline<'s> using alloc: Alloc<'s> {
@@ -148,7 +156,7 @@ impl<'a> Working<'a> {
 /// (an `is_item` node) among input tokens `from..from + len`, when the tokens may say so: false
 /// only when none of them can start one. Every item but a macro call starts with its keyword
 /// (`fn`, `struct`, `enum`, `trait`, `impl`, `const`, `static`, `type`, `mod`, `use`,
-/// `extern`, `macro`, or the contextual `union`); `macro_rules!` and every macro call have a
+/// `extern`, `macro`, or contextual `union` or `machine`); `macro_rules!` and every macro call have a
 /// `!` right after a path, whose last token is an identifier, a path keyword or a generic
 /// argument list's `>`. The grammar takes a `!` there as a call's (`path_expr`, `type_path`,
 /// `path_or_macro_pat`) unless it is a joint `!=` in an expression or type; only a pattern
@@ -156,19 +164,18 @@ impl<'a> Working<'a> {
 /// A `const` right after `*` is a pointer type's, never an item's.
 fn may_hold_items(input: parser::Tokens<'_>, from: usize, len: usize) -> bool {
     let mut prev = EOF;
-    for at in from..from + len {
+    let Some(end) = from.checked_add(len).filter(|&end| end <= input.len()) else { return true };
+    for at in from..end {
         let kind = input.kind(at);
-        let item = match kind {
+        let item = matches!(
+            kind,
             FN_KW | STRUCT_KW | ENUM_KW | TRAIT_KW | IMPL_KW | STATIC_KW | TYPE_KW | MOD_KW
-            | USE_KW | EXTERN_KW | MACRO_KW => true,
-            CONST_KW => prev != STAR,
-            IDENT => input.contextual_kind(at) == UNION_KW,
-            BANG => {
-                matches!(prev, IDENT | SELF_KW | SUPER_KW | CRATE_KW | SELF_TYPE_KW | R_ANGLE)
-                    && !(input.is_joint(at) && input.kind(at + 1) == EQ)
-            }
-            _ => false,
-        };
+                | USE_KW | EXTERN_KW | MACRO_KW
+        ) || (kind == CONST_KW && prev != STAR)
+            || (kind == IDENT && matches!(input.contextual_kind(at), UNION_KW | MACHINE_KW))
+            || (kind == BANG
+                && matches!(prev, IDENT | SELF_KW | SUPER_KW | CRATE_KW | SELF_TYPE_KW | R_ANGLE)
+                && !(input.is_joint(at) && input.kind(at + 1) == EQ));
         if item {
             return true;
         }
@@ -193,28 +200,24 @@ pub(super) fn push_error(
     origin: ErrorOrigin,
     message: &str,
 ) using alloc: Alloc<'_> {
-    let start = u32::try_from(messages.len()).expect("messages under 4 GiB");
-    let end = start.checked_add(u32::try_from(message.len()).expect("message under 4 GiB"))
-        .expect("messages under 4 GiB");
-    errors.reserve(1);
-    messages.extend_from_slice(message.as_bytes());
-    errors.push(SyntaxError { range, origin, message: Range::new(start, end) });
+    // Preserve the error location even if its message cannot fit the byte column.
+    let message = match (u32::try_from(messages.len()), u32::try_from(message.len())) {
+        (Ok(start), Ok(len)) => match start.checked_add(len) {
+            Some(end) => {
+                messages.extend_from_slice(message.as_bytes());
+                Range::new(start, end)
+            }
+            None => Range::new(0, 0),
+        },
+        (Err(_), Ok(_)) | (Err(_), Err(_)) | (Ok(_), Err(_)) => Range::new(0, 0),
+    };
+    errors.push(SyntaxError { range, origin, message });
 }
 
 /// `part`, a range of the file inside an item starting at `base`, relative to the item.
 fn relative(part: Range, base: u32) -> Range {
-    let at = |offset: u32| offset.checked_sub(base).expect("a part of an item is inside it");
+    let at = |offset: u32| offset.saturating_sub(base);
     Range::new(at(part.start), at(part.end))
-}
-
-/// The edition as one byte of a hash, by name, so a reordering of `Edition` changes no hash.
-fn edition_byte(edition: Edition) -> u8 {
-    match edition {
-        Edition::Edition2015 => 0,
-        Edition::Edition2018 => 1,
-        Edition::Edition2021 => 2,
-        Edition::Edition2024 => 3,
-    }
 }
 
 /// The kinds of node an item list holds as items (and a body holds as items or macro calls).
@@ -230,6 +233,7 @@ fn is_item(kind: SyntaxKind) -> bool {
             | MACRO_CALL
             | MACRO_RULES
             | MACRO_DEF
+            | MACHINE_DEF
             | MODULE
             | STATIC
             | STRUCT
@@ -244,33 +248,7 @@ fn is_item(kind: SyntaxKind) -> bool {
 /// the name is the crate reference `x`: scope lowering resolves that target, then uses
 /// the separate rename to determine the local binding.
 fn is_name_child(entry: SyntaxKind, child: SyntaxKind) -> bool {
-    matches!((entry, child), (_, NAME) | (EXTERN_CRATE, NAME_REF))
-}
-
-/// Syntax kinds the text outline classifies as errors when it makes a row for them.
-fn is_error_entry(kind: SyntaxKind) -> bool {
-    matches!(kind, ERROR | ATTR | DOC_COMMENT)
-}
-
-/// The kinds of entry told apart from their siblings by name: the rest, by their head.
-fn is_named(syntax: SyntaxKind) -> bool {
-    matches!(
-        syntax,
-        FN | STRUCT
-            | ENUM
-            | UNION
-            | TRAIT
-            | CONST
-            | STATIC
-            | TYPE_ALIAS
-            | MODULE
-            | EXTERN_CRATE
-            | MACRO_RULES
-            | MACRO_DEF
-            | VARIANT
-            | RECORD_FIELD
-            | TUPLE_FIELD
-    )
+    child == NAME || (entry == EXTERN_CRATE && child == NAME_REF)
 }
 
 /// The lists whose children are items, and may hold their owner's inner attributes.
@@ -350,15 +328,56 @@ fn attr_of(kind: SyntaxKind, tokens: &[Tok], text: &str) -> (bool, AttrKind) {
     else {
         return (inner, AttrKind::Other);
     };
-    let attr = match first.range.of(text) {
+    let Some(name) = first.range.get(text) else {
+        return (inner, AttrKind::Other);
+    };
+    let attr = match name.strip_prefix("r#").unwrap_or(name) {
         "cfg" => AttrKind::Cfg,
         "cfg_attr" => AttrKind::CfgAttr,
         "doc" => AttrKind::Doc,
         "macro_export" => AttrKind::MacroExport,
-        "path" if is(at + 1, EQ) && is(at + 2, STRING) => {
-            AttrKind::Path { literal: tokens[at + 2].range }
-        }
+        "path" if is(at + 1, EQ) => tokens.get(at + 2)
+            .filter(|token| token.kind == STRING)
+            .map_or(AttrKind::Other, |token| AttrKind::Path { literal: token.range }),
         _ => AttrKind::Other,
     };
     (inner, attr)
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_surface::{AttrKind, Edition};
+    use crate::{ZirFile, ZirTag, blaze_flags, file_items, item_flags, repr_flags, scratch::guard};
+
+    #[test]
+    fn raw_attribute_names_preserve_outline_kinds_and_qualification() -> Result<(), &'static str> {
+        let text = r#"#[r#cfg(any())] #[r#cfg_attr(all(), inline)] #[r#doc = "doc"]
+            #[r#macro_export] #[r#path = "m.rs"] #[r#cfg::other] mod m;"#;
+        let outline = file_items::outline(text, Edition::E2024, blaze_own::testing::heap().alloc());
+        let item = &outline.items()[0];
+        let attrs = outline.attrs(item);
+        assert_eq!(attrs.len(), 6);
+        assert_eq!(attrs[0].kind, AttrKind::Cfg);
+        assert_eq!(attrs[1].kind, AttrKind::CfgAttr);
+        assert_eq!(attrs[2].kind, AttrKind::Doc);
+        assert_eq!(attrs[3].kind, AttrKind::MacroExport);
+        let AttrKind::Path { literal } = attrs[4].kind else { return Err("expected path") };
+        assert_eq!(item.text(text, literal), "\"m.rs\"");
+        assert_eq!(attrs[5].kind, AttrKind::Other);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_attribute_names_lower_as_builtins_without_rewriting_tokens() -> Result<(), crate::ParseError> {
+        let text = r#"#[r#cfg(any())] #[r#cfg_attr(all(), inline)] #[r#doc = "doc"]
+            #[r#repr(r#C)] #[r#blaze::r#linear] struct S;"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let file = guard(with alloc = alloc { ZirFile::parse(text) }?, alloc);
+        assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::CfgGate.byte()).count(), 2);
+        assert_eq!(file.item_flags[0], item_flags::CFG_GATED);
+        assert_eq!(file.item_metadata(0).repr.flags, repr_flags::C);
+        assert_eq!(file.item_metadata(0).blaze, blaze_flags::LINEAR);
+        assert_eq!(file.view().raw_token_text(2), "r#cfg");
+        Ok(())
+    }
 }

@@ -22,7 +22,7 @@ use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
 use blaze_machine::{DoStep, DoWorkflow, Request};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::String as OwnString;
+use blaze_own::{Erased, cap};
 
 use crate::StateError;
 use crate::diff::{AutoPlan, MigrationPlan, diff_schemas};
@@ -131,6 +131,7 @@ pub enum VfsTxPhase {
 }
 
 /// Sans-IO effects emitted by [`VfsTxGate`] to its `bgit` driver.
+/// The driver owns any prompt or source buffer and must release it with the gate allocator.
 pub enum VfsTxEffect<A: Allocator> {
     /// Run `blaze check` against the immutable staged tree `tx_root_b3`.
     RunBlazeCheck { tx_root_b3: ContentId },
@@ -139,9 +140,9 @@ pub enum VfsTxEffect<A: Allocator> {
     /// Dry-run `migrate_auto` on a cloned snapshot of live V1 state.
     DryRunAutoMigration { plan: AutoPlan<A> },
     /// Ask the agent/LLM to synthesize `fn migrate(V1) -> Result<V2, StateError>`.
-    RequestLlmMigration { prompt_tab: OwnString<A>, v1: SchemaHash, v2: SchemaHash },
+    RequestLlmMigration { prompt_tab: cap::String, v1: SchemaHash, v2: SchemaHash },
     /// JIT-compile and verify synthesized migration source via `verify_synthesized_migration`.
-    CompileAndVerifyMigration { source_rust: OwnString<A>, v1: SchemaHash, v2: SchemaHash },
+    CompileAndVerifyMigration { source_rust: cap::String, v1: SchemaHash, v2: SchemaHash },
     /// Atomic producer commit: write real `B3Commit` + SHA-1 `Oid`, advance branch ref, and
     /// CAS-flip `vfs.bgws` superblock — ONLY emitted once BOTH `blaze check` AND migration
     /// verification succeed.
@@ -207,7 +208,7 @@ impl<A: Allocator> fmt::Debug for VfsTxEffect<A> {
 }
 
 /// Incoming driver completions delivered to [`VfsTxGate::step`].
-pub enum VfsTxEvent<A: Allocator> {
+pub enum VfsTxEvent<'s, A: Allocator> {
     /// Start verifying the staged transaction (`bgit tx commit --verify`).
     BeginVerify,
     /// Result of `blaze check` against `tx_root_b3`.
@@ -217,7 +218,7 @@ pub enum VfsTxEvent<A: Allocator> {
     /// Result of dry-running `migrate_auto` (returns verified V2 snapshot digest).
     AutoDryRunDone { result: Result<ContentId, StateError> },
     /// LLM returned synthesized Rust migration source code.
-    SynthesizedSourceReady { source_rust: OwnString<A> },
+    SynthesizedSourceReady { source_rust: &'s str },
     /// Result of JIT-compiling and verifying synthesized migration (returns code/snapshot digest).
     SynthesizedVerifyDone { result: Result<ContentId, StateError> },
     /// Result of `bgit` writing the real Git commit + flipping `vfs.bgws`.
@@ -226,7 +227,7 @@ pub enum VfsTxEvent<A: Allocator> {
     Cancel { reason: StateError },
 }
 
-impl<A: Allocator> fmt::Debug for VfsTxEvent<A> {
+impl<A: Allocator> fmt::Debug for VfsTxEvent<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VfsTxEvent::BeginVerify => f.write_str("BeginVerify"),
@@ -257,14 +258,24 @@ impl<A: Allocator> fmt::Debug for VfsTxEvent<A> {
 }
 
 impl<A: Allocator> Request for VfsTxEffect<A> {
-    type Answer<'s> = VfsTxEvent<A>;
+    type Answer<'s> = VfsTxEvent<'s, A>;
+}
+
+// Driver-provided schemas can be discarded before validation, including on a
+// phase mismatch. Keep the drop guard private so SchemaDesc fields stay movable.
+pub(crate) struct ReceivedSchema<A: Allocator + Copy>(pub(crate) SchemaDesc<A>);
+
+impl<A: Allocator + Copy> Drop for ReceivedSchema<A> {
+    fn drop(&mut self) {
+        self.0.clear_iteratively();
+    }
 }
 
 /// Sans-IO commit-per-transaction verification gate (`bgit tx commit --verify`).
 pub struct VfsTxGate<A: Allocator + Copy> {
     tx_id: u64,
     base: Option<CommittedGen>,
-    base_schema: SchemaDesc<A>,
+    base_schema: ReceivedSchema<A>,
     live_sample: Value<A>,
     tx_root_b3: ContentId,
     max_sample_rows: usize,
@@ -294,7 +305,7 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
         Self {
             tx_id,
             base,
-            base_schema,
+            base_schema: ReceivedSchema(base_schema),
             live_sample,
             tx_root_b3,
             max_sample_rows,
@@ -397,14 +408,14 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
     }
 
     /// Advance the sans-IO transaction verification gate by one event.
-    pub fn step(&mut self, event: VfsTxEvent<A>) -> Result<Option<VfsTxEffect<A>>, StateError> {
+    pub fn step(&mut self, event: VfsTxEvent<'_, A>) -> Result<Option<VfsTxEffect<A>>, StateError> {
         self.step_planted(event, NoPlant)
     }
 
     /// [`Self::step`] with a planted-bug control seam (rule 43 `dst-not-review`).
     pub fn step_planted(
         &mut self,
-        event: VfsTxEvent<A>,
+        event: VfsTxEvent<'_, A>,
         plant: impl Planted<StatePlant>,
     ) -> Result<Option<VfsTxEffect<A>>, StateError> {
         match event {
@@ -412,11 +423,9 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 VfsTxPhase::Committed | VfsTxPhase::RolledBack => {
                     Err(StateError::invalid_phase("cannot cancel terminal transaction"))
                 }
-                VfsTxPhase::CommittingSuperblock => {
-                    self.phase = VfsTxPhase::RolledBack;
-                    self.failure_reason = Some(reason);
-                    Ok(None)
-                }
+                VfsTxPhase::CommittingSuperblock => Err(StateError::invalid_phase(
+                    "commit lease already issued, awaiting CommitAndFlipDone",
+                )),
                 VfsTxPhase::Staged
                 | VfsTxPhase::VerifyingCode
                 | VfsTxPhase::ExtractingSchema
@@ -430,12 +439,20 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 if self.phase != VfsTxPhase::Staged {
                     return Err(StateError::invalid_phase("BeginVerify requires Staged phase"));
                 }
+                if self.expected_generation() == u64::MAX
+                    || self.tx_root_b3 == ContentId::default()
+                    || self.base.is_some_and(|parent| !parent.has_real_commit())
+                {
+                    return Ok(Some(self.emit_abort_effect(StateError::invalid_provenance(
+                        "invalid transaction root, invalid parent or exhausted generation",
+                    ))?));
+                }
                 if plant.has(StatePlant::FlipVfsBeforeCheck) {
                     // Planted bug: prematurely emits AtomicCommitAndFlipVfs before blaze check
                     // and migration verification have completed!
                     let effect = self.emit_commit_effect(
-                        self.base_schema.hash,
-                        self.base_schema.hash.0,
+                        self.base_schema.0.hash,
+                        self.base_schema.0.hash.0,
                     )?;
                     return Ok(Some(effect));
                 }
@@ -458,6 +475,7 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 }
             }
             VfsTxEvent::SchemaExtracted { result } => {
+                let result = result.map(ReceivedSchema);
                 if self.phase != VfsTxPhase::ExtractingSchema {
                     return Err(StateError::invalid_phase(
                         "SchemaExtracted requires ExtractingSchema phase",
@@ -467,8 +485,8 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                     Ok(s) => s,
                     Err(reason) => return Ok(Some(self.emit_abort_effect(reason)?)),
                 };
-                self.target_schema_hash = Some(v2_schema.hash);
-                let plan = match diff_schemas(&self.base_schema, &v2_schema, self.alloc) {
+                self.target_schema_hash = Some(v2_schema.0.hash);
+                let plan = match diff_schemas(&self.base_schema.0, &v2_schema.0, self.alloc) {
                     Ok(p) => p,
                     Err(reason) => return Ok(Some(self.emit_abort_effect(reason)?)),
                 };
@@ -485,20 +503,24 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                         Ok(Some(VfsTxEffect::DryRunAutoMigration { plan: auto_plan }))
                     }
                     MigrationPlan::NeedsSynthesizedMigration { prompt_spec, .. } => {
-                        let prompt_tab = match build_migration_prompt_tab(
-                            &prompt_spec,
-                            &self.live_sample,
-                            self.max_sample_rows,
-                            self.alloc,
-                        ) {
+                        let erased = Erased::new(self.alloc);
+                        let prompt = with alloc = erased.handle() {
+                            build_migration_prompt_tab(
+                                &prompt_spec,
+                                &self.live_sample,
+                                self.max_sample_rows,
+                                self.alloc,
+                            )
+                        };
+                        let prompt_tab = match prompt {
                             Ok(t) => t,
                             Err(reason) => return Ok(Some(self.emit_abort_effect(reason)?)),
                         };
                         self.phase = VfsTxPhase::AwaitingSynthesizedMigration;
                         Ok(Some(VfsTxEffect::RequestLlmMigration {
                             prompt_tab,
-                            v1: self.base_schema.hash,
-                            v2: v2_schema.hash,
+                            v1: self.base_schema.0.hash,
+                            v2: v2_schema.0.hash,
                         }))
                     }
                 }
@@ -511,9 +533,19 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 }
                 match result {
                     Ok(verified_digest) => {
+                        if verified_digest == ContentId::default() {
+                            return Ok(Some(self.emit_abort_effect(StateError::invariant(
+                                "empty dry-run digest",
+                            ))?));
+                        }
+                        let (Some(target_hash), Some(digest)) =
+                            (self.target_schema_hash, self.plan_digest)
+                        else {
+                            return Ok(Some(self.emit_abort_effect(StateError::invalid_phase(
+                                "missing auto migration target or plan digest",
+                            ))?));
+                        };
                         self.migration_verified = true;
-                        let target_hash = self.target_schema_hash.unwrap_or(self.base_schema.hash);
-                        let digest = self.plan_digest.unwrap_or(verified_digest);
                         Ok(Some(self.emit_commit_effect(target_hash, digest)?))
                     }
                     Err(reason) => Ok(Some(self.emit_abort_effect(reason)?)),
@@ -528,10 +560,18 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 let v2_hash = self.target_schema_hash.ok_or_else(|| {
                     StateError::invalid_phase("missing target schema hash for synthesized migration")
                 })?;
+                // A request survives suspension, but the driver's answer is only borrowed
+                // for this step. Allocate after checking the phase and before publication.
+                let erased = Erased::new(self.alloc);
+                let source = with alloc = erased.handle() { cap::String::try_from_str(source_rust) };
+                let source_rust = match source {
+                    Ok(text) => text,
+                    Err(why) => return Ok(Some(self.emit_abort_effect(StateError::Alloc(why))?)),
+                };
                 self.phase = VfsTxPhase::VerifyingSynthesizedMigration;
                 Ok(Some(VfsTxEffect::CompileAndVerifyMigration {
                     source_rust,
-                    v1: self.base_schema.hash,
+                    v1: self.base_schema.0.hash,
                     v2: v2_hash,
                 }))
             }
@@ -543,9 +583,18 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 }
                 match result {
                     Ok(code_digest) => {
+                        if code_digest == ContentId::default() {
+                            return Ok(Some(self.emit_abort_effect(StateError::invariant(
+                                "empty synthesized migration digest",
+                            ))?));
+                        }
+                        let Some(target_hash) = self.target_schema_hash else {
+                            return Ok(Some(self.emit_abort_effect(StateError::invalid_phase(
+                                "missing synthesized migration target",
+                            ))?));
+                        };
                         self.migration_verified = true;
                         self.plan_digest = Some(code_digest);
-                        let target_hash = self.target_schema_hash.unwrap_or(self.base_schema.hash);
                         Ok(Some(self.emit_commit_effect(target_hash, code_digest)?))
                     }
                     Err(reason) => Ok(Some(self.emit_abort_effect(reason)?)),
@@ -570,10 +619,9 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                             self.failure_reason = Some(err);
                             return Err(err);
                         }
-                        if let Some(parent) = self.base
-                            && (cg.commit_b3 == parent.commit_b3
-                                || cg.commit_oid == parent.commit_oid)
-                        {
+                        if self.base.is_some_and(|parent| {
+                            cg.commit_b3 == parent.commit_b3 || cg.commit_oid == parent.commit_oid
+                        }) {
                             let err = StateError::invalid_provenance(
                                 "transaction commit did not advance commit_b3 and commit_oid",
                             );
@@ -602,9 +650,17 @@ impl<A: Allocator + Copy> DoWorkflow for VfsTxGate<A> {
 
     fn step(
         &mut self,
-        answer: Option<VfsTxEvent<A>>,
+        answer: Option<VfsTxEvent<'_, A>>,
         _cx: &mut (),
     ) -> DoStep<Self::Req, Self::Out> {
+        // AbortTx transfers the lease to the driver. Its acknowledgement must not
+        // replace the original failure with a second cancellation error.
+        if let (VfsTxPhase::RolledBack, Some(reason)) = (self.phase, self.failure_reason) {
+            if let Some(VfsTxEvent::SchemaExtracted { result: Ok(schema) }) = answer {
+                drop(ReceivedSchema(schema));
+            }
+            return DoStep::Done(Err(reason));
+        }
         let ev = match answer {
             None => VfsTxEvent::BeginVerify,
             Some(a) => a,

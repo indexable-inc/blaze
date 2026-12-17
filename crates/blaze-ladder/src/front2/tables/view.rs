@@ -20,6 +20,7 @@
 
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::Alloc;
+use blaze_scope::items_record::{IncompleteReason, Inventory};
 use blaze_scope::names::{PathError, Resolved, Written};
 use blaze_scope::names_cells::{NameCell, Section};
 use blaze_scope::resolve::{Names, Place};
@@ -178,19 +179,52 @@ impl<'t, 'n> Tables<'t, 'n> {
     fn crate16(self, krate: usize) -> [u8; 16] {
         let mut out = [0u8; 16];
         if let Some(key) = self.records.crate_key(krate) {
-            out.copy_from_slice(&key.0.0[..16]);
+            for (dst, src) in out.iter_mut().zip(key.0.0.iter()) {
+                *dst = *src;
+            }
         }
         out
     }
 
-    /// The walk's cells are recorded by walking it here (a macro path, `binds`): `macro_at`
-    /// and `binds` of the records walk again inside, unlogged, over the same cells.
+    /// The walk's cells are recorded while resolving the path.
     fn walked(self, module: ItemKey, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
         self.records.walk_logged(&NamesInto(self.reads), module, ns, written)
+    }
+
+    fn resolved_macro(self, module: ItemKey, len: usize, found: Resolved) -> Result<MacroAt<'n>, PathError> {
+        if let Some(def) = found.whole(len) {
+            self.item(def.key);
+            self.reads.read(TableRead::Text { key: def.key });
+            self.reads.root(def.key.crate_prefix());
+        }
+        self.records.resolved_macro(module, len, found)
     }
 }
 
 impl<'n> NamesSource<'n> for Tables<'_, 'n> {
+    /// Record the whole inventory and each current file, including files
+    /// without item rows. Their contents can change independently of Items.
+    fn code_unit<'a>(self, krate: usize, alloc: Alloc<'a>) -> Inventory<'a>
+    where
+        'n: 'a,
+    {
+        self.whole(krate, Section::Items);
+        if let (Some(prefix), Some(record)) = (self.prefix(krate), self.records.items_record(krate)) {
+            self.cell(NameCell::Files { krate: prefix });
+            for i in 0..record.files() {
+                let Ok(file) = u32::try_from(i) else {
+                    return Inventory::Unavailable(IncompleteReason::FileIndexOverflow);
+                };
+                self.reads.read(TableRead::File { krate: prefix, file });
+            }
+        }
+        self.records.code_unit(krate, alloc)
+    }
+
+    fn code_host_alloc(self) -> Option<Alloc<'n>> {
+        self.records.code_host_alloc()
+    }
+
     fn obligation_records(self) -> Option<&'n source::Records<'n>> {
         Some(self.records)
     }
@@ -260,11 +294,23 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.has_feature(krate, name)
     }
 
-    fn blaze_extensions(self, krate: usize) -> parser::Extensions {
+    fn blaze_syntax(self, krate: usize) -> (parser::Extensions, parser::VerificationEnabled) {
+        let syntax = self.records.blaze_syntax(krate);
         if let Some(prefix) = self.prefix(krate) {
             self.cell(NameCell::Extensions { krate: prefix });
+            self.root(krate);
+            // An explicit edition and all individual extensions have the same
+            // Extensions cell. Without a manifest edition or a root feature, only
+            // the written attribute distinguishes their verification gates. Track
+            // both sides of that transition without reading the entire Items section.
+            if syntax.0 == parser::Extensions::ALL_BLAZE
+                && self.records.blaze_edition(krate).is_none()
+                && self.records.has_feature(krate, "blaze_verify") != Some(true)
+            {
+                self.reads.read(TableRead::File { krate: prefix, file: 0 });
+            }
         }
-        self.records.blaze_extensions(krate)
+        syntax
     }
 
     fn blaze_edition(self, krate: usize) -> Option<edition::BlazeEdition> {
@@ -283,6 +329,14 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
                 self.cell(NameCell::Links { krate: prefix });
             }
         })
+    }
+
+    fn library_macros(self, krate: usize) -> bool {
+        self.root(krate);
+        if let Some(prefix) = self.prefix(krate) {
+            self.reads.read(TableRead::Names(NameCell::Lang { krate: prefix }));
+        }
+        self.records.library_macros(krate)
     }
 
     /// Reads every crate's name: every crate's root cell.
@@ -309,12 +363,17 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.written_module_logged(&NamesInto(self.reads), module, n)
     }
 
+    fn module_origin(self, module: ItemKey) -> Option<blaze_scope::blocks::ModuleOrigin> {
+        self.cell(NameCell::Module { module });
+        self.records.module_origin(module)
+    }
+
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         self.records.traits_in_scope_logged(&NamesInto(self.reads), module, alloc)
     }
 
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        self.records.traits_exported_logged(&NamesInto(self.reads), module, alloc)
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<blaze_scope::GuardedVec<'b, ItemKey>, PathError> {
+        self.records.traits_exported_for_logged(&NamesInto(self.reads), target, caller, alloc)
     }
 
     fn variants(self, owner: ItemKey) -> Option<source::VariantRows<'n>> {
@@ -587,12 +646,21 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
     /// proc-macro runner, its edition).
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
         let found = self.walked(module, Namespace::Macros, written)?;
-        if let Some(def) = found.whole(written.segments.len()) {
-            self.item(def.key);
-            self.reads.read(TableRead::Text { key: def.key });
-            self.reads.root(def.key.crate_prefix());
-        }
-        self.records.macro_at(module, written)
+        self.resolved_macro(module, written.segments.len(), found)
+    }
+
+    fn body_cut(self, module: ItemKey, body: ItemKey) -> Option<u32> {
+        self.cell(NameCell::Textual { module });
+        self.records.body_cut(module, body)
+    }
+
+    fn body_macro_at(self, module: ItemKey, cut: Option<u32>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+        let logged = blaze_scope::names_cells::Logged { world: self.records, log: &NamesInto(self.reads) };
+        let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            blaze_scope::names::body_macro_path(&logged, module, cut, written, scratch.handle())
+        })?;
+        self.resolved_macro(module, written.segments.len(), found)
     }
 
     /// The module's own cell (its module row).

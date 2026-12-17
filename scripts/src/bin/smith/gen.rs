@@ -494,9 +494,9 @@ fn run_pin_super_let() {{
             let c3 = clobber_stack(v.wrapping_add(7));
             p_arm.as_ref().id.wrapping_add(c3)
         }}
-        _ => {{
+        Some(_) | None => {{
             let p_else = core::pin::pin!(Tracked::new({id4}, {seed}));
-            let c4 = clobber_stack({seed}.wrapping_add(11));
+            let c4 = clobber_stack({seed}_u64.wrapping_add(11));
             p_else.as_ref().tag.wrapping_add(c4)
         }}
     }};
@@ -504,7 +504,7 @@ fn run_pin_super_let() {{
 
     // Temporary lifetime extension across stack clobbering.
     let ext = &Tracked::new({id5}, {seed});
-    let c5 = clobber_stack({seed}.wrapping_add(19));
+    let c5 = clobber_stack({seed}_u64.wrapping_add(19));
     mix(0x2104, ext.id.wrapping_add(ext.tag).wrapping_add(c5));
 }}
 
@@ -588,7 +588,7 @@ fn run_generics_traits_mods() {{
     let w3 = Wrap {{ inner: {salt1}_u64, weight: {salt2} }};
     mix(0x3101, project_and_mix(&w1, {salt1}));
     mix(0x3102, project_and_mix(&w2, {salt2}));
-    mix(0x3103, project_and_mix(&w3, {salt1}.wrapping_add({salt2})));
+    mix(0x3103, project_and_mix(&w3, {salt1}_u64.wrapping_add({salt2})));
     mix(0x3104, w1.derived_score().wrapping_add(w2.derived_score()));
 }}
 
@@ -706,7 +706,7 @@ fn run_deep_match_patterns() {{
     let nz_none = core::num::NonZeroU32::new(0);
     let niche_sum = match (nz_some, nz_none) {{
         (Some(n), None) => u64::from(n.get()),
-        _ => 999,
+        (Some(_), Some(_)) | (None, Some(_)) | (None, None) => 999,
     }};
     mix(0x4105, niche_sum.wrapping_add(u64::try_from(core::mem::size_of::<Option<core::num::NonZeroU32>>()).unwrap_or(0)));
     let _zst = Zst;

@@ -33,9 +33,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
 
 use blaze_text::{Put, Show, Shown, Writes as _};
@@ -272,9 +269,9 @@ impl core::error::Error for Error {}
 /// The 1-based line and column of byte `at` in `text`: lines end at `\n`, a column counts
 /// characters. (The same rule as blaze-json's; one home for both is a text crate to come.)
 pub fn line_col(text: &str, at: usize) -> (usize, usize) {
-    let before = &text.as_bytes()[..at.min(text.len())];
-    let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
-    let col = 1 + before[line_start..].iter().filter(|&&b| b & 0xC0 != 0x80).count();
-    (line, col)
+    text.bytes().take(at).fold((1, 1), |(line, col), byte| match byte {
+        b'\n' => (line + 1, 1),
+        0x80..=0xbf => (line, col),
+        _ => (line, col + 1),
+    })
 }

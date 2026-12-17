@@ -117,6 +117,7 @@
 //! `-Z` features.
 
 #![no_std]
+#![deny(unsafe_code)]
 #![feature(allocator_api)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
@@ -137,7 +138,7 @@ use core::fmt;
 
 use blaze_manifest::lock::LockId;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, String};
+use blaze_own::{Alloc, DropWith, String, replace_linear};
 use edition::PackageEdition;
 
 /// A package's `CARGO_PKG_*` metadata and `-Z bindeps` artifact specs: their home is blaze-manifest's layout.
@@ -155,27 +156,84 @@ pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 /// Text in the caller's allocator.
 pub type Text<'a> = String<Alloc<'a>>;
 
+use scoped::Scoped;
+
+// A partially constructed linear value must keep its grant through every
+// fallible operation. Only consuming the owner or dropping it empties the slot.
+mod scoped {
+    use blaze_own::{Alloc, DropWith, take_option};
+    use core::ops::{Deref, DerefMut};
+
+    pub(super) struct Scoped<'a, T: DropWith<Alloc<'a>>>(Option<T>, Alloc<'a>);
+
+    impl<'a, T: DropWith<Alloc<'a>>> Scoped<'a, T> {
+        pub(super) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+            Self(Some(value), alloc)
+        }
+
+        pub(super) fn into_inner(mut self) -> T {
+            let Some(value) = take_option(&mut self.0) else { unreachable!() };
+            value
+        }
+    }
+
+    impl<'a, T: DropWith<Alloc<'a>>> Drop for Scoped<'a, T> {
+        fn drop(&mut self) {
+            if let Some(value) = take_option(&mut self.0) {
+                value.drop_with(self.1);
+            }
+        }
+    }
+
+    impl<'a, T: DropWith<Alloc<'a>>> Deref for Scoped<'a, T> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            let Some(value) = &self.0 else { unreachable!() };
+            value
+        }
+    }
+
+    impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Scoped<'a, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            let Some(value) = &mut self.0 else { unreachable!() };
+            value
+        }
+    }
+}
+
 /// A guarded column of ordinary Drop values, including other guarded columns.
 /// The grant travels with the column across returns and partial passes. A stored
 /// fn(T) cleanup would make borrowed graph data invariant in its lifetime.
 pub struct Scratch<'a, T> {
-    values: Option<CapVec<T>>,
+    values: CapVec<T>,
     alloc: Alloc<'a>,
 }
 
 impl<T> Drop for Scratch<'_, T> {
     fn drop(&mut self) {
-        blaze_own::take_option(&mut self.values).drop_with(self.alloc);
+        replace_linear(&mut self.values, CapVec::new()).drop_with(self.alloc);
     }
 }
 
-fn scratch<'a, T>(alloc: Alloc<'a>) -> Scratch<'a, T> {
-    Scratch { values: Some(CapVec::new()), alloc }
+/// Start an empty graph column bound to its teardown grant.
+pub fn scratch<'a, T>(alloc: Alloc<'a>) -> Scratch<'a, T> {
+    Scratch { values: CapVec::new(), alloc }
 }
 
+const MAX_INITIAL_CAPACITY: usize = 4096;
+
 fn scratch_capacity<'a, T>(capacity: usize, alloc: Alloc<'a>) -> Scratch<'a, T> {
+    // Manifest and lock lengths are hints. Grow beyond the initial reservation
+    // only as entries are inserted.
     with alloc = alloc {
-        Scratch { values: Some(CapVec::with_capacity(capacity)), alloc }
+        Scratch { values: CapVec::with_capacity(capacity.min(MAX_INITIAL_CAPACITY)), alloc }
+    }
+}
+
+fn try_scratch_capacity<'a, T>(capacity: usize, alloc: Alloc<'a>) -> Result<Scratch<'a, T>, blaze_own::AllocFailure> {
+    with alloc = alloc {
+        Ok(Scratch { values: CapVec::try_with_capacity(capacity)?, alloc })
     }
 }
 
@@ -192,11 +250,56 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     fn values_mut(&mut self) -> &mut CapVec<T> {
-        self.values.as_mut().expect("a live graph column")
+        &mut self.values
     }
 
     pub fn as_slice(&self) -> &[T] {
-        self.values.as_ref().expect("a live graph column").as_slice()
+        self.values.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.values_mut().as_mut_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
+        self.as_mut_slice().iter_mut()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.as_slice().get(index)
+    }
+
+    /// Transfer the buffer to another owner bound to this same grant.
+    fn into_inner(mut self) -> CapVec<T> {
+        replace_linear(&mut self.values, CapVec::new())
+    }
+
+    /// Hand the column's allocation to a consumer that owns its allocator handle.
+    /// `blaze-cli/src/graph.rs::hand_graph` calls `bytes.into_vec().into_global()`
+    /// to verify heap provenance and transfer the record without copying it.
+    /// Returning a bare CapVec would lose the grant needed by that caller.
+    #[expect(unsafe_code, reason = "transfer the CapVec buffer to Vec with its original grant")]
+    pub fn into_vec(self) -> blaze_own::Vec<T, Alloc<'a>> {
+        let alloc = self.alloc;
+        let (ptr, len, cap) = self.into_inner().into_raw_parts();
+        // SAFETY: Scratch allocates and grows only with self.alloc, using the same
+        // Layout::array::<T>(cap) as RawBuf. Both use aligned dangling pointers
+        // for zero capacity and ZSTs (RawBuf normalizes ZST capacity to usize::MAX).
+        // Replacement leaves Drop an empty vector. into_raw_parts transfers the sole
+        // buffer and its initialized 0..len prefix (len <= cap) without freeing either.
+        unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, alloc) }
     }
 
     /// Append a value with the column's own grant.
@@ -207,6 +310,11 @@ impl<'a, T> Scratch<'a, T> {
     /// Drop all values while retaining the column's capacity.
     pub fn clear(&mut self) {
         self.values_mut().clear();
+    }
+
+    /// Keep matching values in their original order.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.values_mut().retain_mut(|item| keep(item));
     }
 
     fn remove_swap(&mut self, index: usize) -> T {
@@ -240,28 +348,34 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     fn dedup_by(&mut self, mut same: impl FnMut(&T, &T) -> bool) {
-        let mut kept = 0;
-        for i in 0..self.len() {
-            if kept == 0 || !same(&self[i], &self[kept - 1]) {
-                self.swap(kept, i);
-                kept += 1;
+        let values = self.as_mut_slice();
+        let mut kept = 0usize;
+        for i in 0..values.len() {
+            let previous = values.get(..kept).and_then(|prefix| prefix.last());
+            if let Some((current, last)) = values.get(i).zip(previous) {
+                if same(current, last) {
+                    continue;
+                }
             }
+            // At most one value kept per prior iteration, so kept <= i < len.
+            values.swap(kept, i);
+            kept += 1;
         }
         self.values_mut().truncate(kept);
     }
 }
 
-impl<T> core::ops::Deref for Scratch<'_, T> {
-    type Target = [T];
+impl<T, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for Scratch<'_, T> {
+    type Output = I::Output;
 
-    fn deref(&self) -> &[T] {
-        self.as_slice()
+    fn index(&self, index: I) -> &Self::Output {
+        core::ops::Index::index(self.as_slice(), index)
     }
 }
 
-impl<T> core::ops::DerefMut for Scratch<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.values_mut().as_mut_slice()
+impl<T, I: core::slice::SliceIndex<[T]>> core::ops::IndexMut<I> for Scratch<'_, T> {
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        core::ops::IndexMut::index_mut(self.as_mut_slice(), index)
     }
 }
 
@@ -288,10 +402,44 @@ impl<T: PartialEq> PartialEq for Scratch<'_, T> {
 
 impl<T: Eq> Eq for Scratch<'_, T> {}
 
-/// Retain the low 32 bits when putting an index or count in a u32 field.
+/// Graph fixtures store the formatted string with its allocator grant.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn format_cap<'a>(alloc: Alloc<'a>, args: fmt::Arguments<'_>) -> Text<'a> {
+    blaze_own::text::format(alloc, args)
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success: {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
+/// Index into the small test fixture world.
+#[cfg(test)]
 fn low_u32(value: usize) -> u32 {
-    let bytes = value.to_le_bytes();
-    u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)))
+    must_ok(u32::try_from(value), "fixture index fits in u32")
 }
 
 /// A unit: its position in [`UnitGraph::units`].
@@ -300,7 +448,8 @@ pub struct UnitId(pub u32);
 
 impl UnitId {
     pub fn index(self) -> usize {
-        usize::try_from(self.0).expect("unit ID fits in usize")
+        // An unrepresentable ID must stay outside every valid slice.
+        usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 }
 
@@ -325,14 +474,14 @@ pub struct PartialGraph<'a> {
 impl<'a> PartialGraph<'a> {
     /// `missing` sorted and deduplicated; `None` when it is empty (the graph is whole).
     pub(crate) fn of(mut missing: Scratch<'a, LockId>) -> Option<PartialGraph<'a>> {
-        missing.sort_unstable();
+        missing.as_mut_slice().sort_unstable();
         missing.dedup();
         (!missing.is_empty()).then_some(PartialGraph { missing })
     }
 
     /// The packages whose manifests are missing: sorted, each once, at least one.
     pub fn missing(&self) -> &[LockId] {
-        &self.missing
+        self.missing.as_slice()
     }
 }
 
@@ -461,7 +610,10 @@ impl fmt::Display for LeftOut<'_> {
 impl<'a> UnitGraph<'a> {
     /// The metadata of `package`, when the graph knows it ([`UnitGraph::meta`]).
     pub fn meta_of(&self, package: LockId) -> Option<&PackageMeta<'a>> {
-        self.meta.binary_search_by(|(id, _)| id.cmp(&package)).ok().map(|at| &self.meta[at].1)
+        let Ok(at) = self.meta.as_slice().binary_search_by(|(id, _)| id.cmp(&package)) else {
+            return None;
+        };
+        self.meta.get(at).map(|(_, meta)| meta)
     }
 
     /// The feature namespace side of a host-executed unit (`BuildScript` or `ProcMacro`) in this
@@ -478,9 +630,73 @@ impl<'a> UnitGraph<'a> {
     }
 }
 
+/// Walk resolved units, not packages. A test can depend on a helper that uses the
+/// plain library. Only an edge back into the current unit path closes a cycle.
+/// Also reject dangling edges, returning the offending child ID for either error.
+pub(crate) fn cycle(units: &[Unit<'_>], alloc: Alloc<'_>) -> Result<Option<UnitId>, blaze_own::AllocFailure> {
+    use core::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    enum Visit {
+        Unseen,
+        Active,
+        Done,
+    }
+    let mut visits = try_scratch_capacity(units.len(), alloc)?;
+    with alloc = alloc {
+        visits.values_mut().try_resize(units.len(), Cell::new(Visit::Unseen))?;
+    }
+    let mut stack = scratch(alloc);
+    for (unit, root) in units.iter().zip(visits.iter()) {
+        if matches!(root.get(), Visit::Done) {
+            continue;
+        }
+        root.set(Visit::Active);
+        with alloc = alloc {
+            stack.values_mut().try_push((root, unit.deps.iter(), unit.build_script)).map_err(|refused| refused.why)?;
+        }
+        while let Some((visit, deps, script)) = stack.as_mut_slice().last_mut() {
+            let edge = deps.next().map(|dep| dep.unit).or_else(|| script.take());
+            let Some(child) = edge else {
+                visit.set(Visit::Done);
+                // last_mut established a nonempty stack and this branch completes its top entry.
+                let remaining = stack.len() - 1;
+                stack.values_mut().truncate(remaining);
+                continue;
+            };
+            let Some((unit, state)) = units.get(child.index()).zip(visits.get(child.index())) else {
+                return Ok(Some(child));
+            };
+            match state.get() {
+                Visit::Active => return Ok(Some(child)),
+                Visit::Done => {}
+                Visit::Unseen => {
+                    state.set(Visit::Active);
+                    with alloc = alloc {
+                        stack.values_mut().try_push((state, unit.deps.iter(), unit.build_script)).map_err(|refused| refused.why)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Why no graph: each names the package and what of it.
 #[derive(Debug)]
 pub enum UnitError<'a> {
+    /// A package or unit index exceeds the graph's representation.
+    IndexOverflow(core::num::TryFromIntError),
+    /// The resolver could not allocate its working data.
+    Allocation(blaze_own::AllocFailure),
+    /// A resolved unit depends on itself, directly or transitively.
+    Cycle { package: Text<'a> },
+    /// A supplied manifest belongs to a different package than its lock slot.
+    PackageMismatch { id: LockId, locked: Text<'a>, supplied: Text<'a> },
+    /// Numeric package IDs cannot be transferred between incompatible locks.
+    IncompatibleLocks,
+    /// Two definitions would give the same feature name distinct activation bits.
+    DuplicateFeature { package: Text<'a>, feature: Text<'a> },
     /// A feature value names a feature the package lacks.
     NoSuchFeature { package: Text<'a>, feature: Text<'a>, asked_by: Text<'a> },
     /// A feature value names a dependency the package lacks.
@@ -511,6 +727,14 @@ pub enum UnitError<'a> {
 impl fmt::Display for UnitError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UnitError::IndexOverflow(error) => write!(f, "unit graph index out of range: {error}"),
+            UnitError::Allocation(error) => write!(f, "unit graph allocation failed: {error}"),
+            UnitError::Cycle { package } => write!(f, "cyclic unit dependency involving package `{package}`"),
+            UnitError::PackageMismatch { id, locked, supplied } => {
+                write!(f, "lock entry {} names `{locked}`, but its manifest names `{supplied}`", id.0)
+            }
+            UnitError::IncompatibleLocks => f.write_str("cannot move package answers between different lock tables"),
+            UnitError::DuplicateFeature { package, feature } => write!(f, "package `{package}` defines feature `{feature}` twice"),
             UnitError::NoSuchFeature { package, feature, asked_by } => {
                 write!(f, "package `{package}` has no feature `{feature}` (asked by `{asked_by}`)")
             }

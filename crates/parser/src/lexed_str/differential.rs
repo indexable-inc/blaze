@@ -176,7 +176,10 @@ fn rust_files(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for entry in entries {
-            let path = entry.unwrap().path();
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => panic!("reading {}: {error}", dir.display()),
+            };
             let name = path.file_name().and_then(|it| it.to_str()).unwrap_or("");
             if path.is_dir() {
                 if name != "target" && !name.starts_with('.') {
@@ -192,7 +195,10 @@ fn rust_files(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 }
 
 fn read_all(paths: &[PathBuf]) -> Vec<String> {
-    paths.iter().map(|path| fs::read_to_string(path).unwrap()).collect()
+    paths.iter().map(|path| match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => panic!("reading {}: {error}", path.display()),
+    }).collect()
 }
 
 fn manifest_dir() -> &'static Path {

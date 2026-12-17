@@ -37,17 +37,7 @@ impl HostMemTelemetry {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn used_pct(self) -> u8 {
-        if self.total_bytes == 0 {
-            return 0;
-        }
-        let num = (self.used_bytes as u128)
-            .saturating_mul(100)
-            .saturating_add((self.total_bytes as u128) >> 1);
-        let pct = match num.checked_div(self.total_bytes as u128) {
-            Some(v) => v,
-            None => 0,
-        };
-        if pct > 100 { 100 } else { pct as u8 }
+        crate::proc_telemetry::percent(crate::u128_from_u64(self.used_bytes), crate::u128_from_u64(self.total_bytes))
     }
 }
 
@@ -55,13 +45,22 @@ impl HostMemTelemetry {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn current_pid_ppid() -> (u32, u32) {
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     {
         let pid = u32::try_from(crate::posix::thread::getpid()).unwrap_or(0);
-        let ppid = u32::try_from(crate::posix::thread::getppid()).unwrap_or(0);
-        (pid, ppid)
+        #[cfg(target_os = "linux")]
+        let parent = crate::posix::thread::getppid();
+        #[cfg(target_os = "macos")]
+        let parent = crate::macos::cold::getppid();
+        (pid, u32::try_from(parent).unwrap_or(0))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
     {
         (0, 0)
     }
@@ -99,6 +98,8 @@ pub fn process_is_alive(pid: u32) -> bool {
 /// Returns the OS-reported start timestamp for `pid` in nanoseconds (Unix epoch ns on macOS via
 /// `pbi_start_tvsec`/`pbi_start_tvusec`; monotonic boot-relative ns on Linux via `/proc/<pid>/stat`
 /// field 22 `starttime`). Used as a stable PID-reuse guard inside live slots.
+/// Returns `None` for invalid PIDs and unavailable start times, including when the
+/// process has exited or its metadata is hidden from this user.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn process_start_time_ns(pid: u32) -> Option<u64> {
@@ -121,7 +122,7 @@ pub fn process_start_time_ns(pid: u32) -> Option<u64> {
         let mut data_buf = [0u8; PROC_BUF];
         let stat_path = crate::proc_telemetry::format_proc_path(pid, b"stat", &mut path_buf).ok()?;
         let len = read_proc_file(stat_path, &mut data_buf, 8).ok()?;
-        parse_linux_proc_pid_start_ns(data_buf.get(..len).unwrap_or(&[]), LINUX_CLK_TCK)
+        parse_linux_proc_pid_start_ns(data_buf.get(..len)?, LINUX_CLK_TCK)
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -178,8 +179,9 @@ pub fn sample_host_mem() -> Result<HostMemTelemetry, Errno> {
     {
         const MEMINFO_BUF: usize = 8192;
         let mut buf = [0u8; MEMINFO_BUF];
-        let len = read_proc_file(crate::Path::new(c"/proc/meminfo"), &mut buf, 8)?;
-        Ok(parse_linux_proc_meminfo(buf.get(..len).unwrap_or(&[])))
+        let path = crate::Path::new(const { crate::cstr_from_nul(b"/proc/meminfo\0") });
+        let len = read_proc_file(path, &mut buf, 8)?;
+        Ok(parse_linux_proc_meminfo(buf.get(..len).ok_or(Errno::Overflow)?))
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -190,27 +192,50 @@ pub fn sample_host_mem() -> Result<HostMemTelemetry, Errno> {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn load_x100(value: f64) -> u32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let rounded = value * 100.0 + 0.5;
+    if rounded < 1.0 {
+        return 0;
+    }
+    if rounded >= f64::from(u32::MAX) {
+        return u32::MAX;
+    }
+    // A positive normal binary64 in [1, 2^32) has exponent 0..=31.
+    // Restore the implicit leading one and discard the fractional bits.
+    const LEADING_ONE: u64 = 1 << 52;
+    const FRACTION_MASK: u64 = LEADING_ONE - 1;
+    let bits = rounded.to_bits();
+    let significand = LEADING_ONE | (bits & FRACTION_MASK);
+    let [shift, ..] = (1023_u64 + 52).wrapping_sub(bits >> 52).to_le_bytes();
+    let [a, b, c, d, ..] = significand.wrapping_shr(u32::from(shift)).to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
 /// Samples 1-, 5-, and 15-minute host load averages scaled by 100 (e.g. `142` = `1.42`).
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn sample_load_avg_x100() -> Option<[u32; 3]> {
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     {
         let [a, b, c] = crate::posix::proc::load_average()?;
-        let scale = |v: f64| -> u32 {
-            if !v.is_finite() || v <= 0.0 {
-                return 0;
-            }
-            let scaled = v * 100.0 + 0.5;
-            if scaled >= (u32::MAX as f64) {
-                u32::MAX
-            } else {
-                scaled as u32
-            }
-        };
-        Some([scale(a), scale(b), scale(c)])
+        Some([load_x100(a), load_x100(b), load_x100(c)])
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
     {
         None
     }
@@ -220,18 +245,25 @@ pub fn sample_load_avg_x100() -> Option<[u32; 3]> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn wall_clock_ms() -> u64 {
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     {
         match crate::posix::io::clock_gettime(crate::posix::io::ClockId::Realtime) {
-            Ok(ts) if ts.sec >= 0 && ts.nsec >= 0 => {
-                (ts.sec as u64)
-                    .saturating_mul(1_000)
-                    .saturating_add((ts.nsec as u64) / 1_000_000)
+            Ok(ts) => {
+                let (Ok(sec), Ok(nsec)) = (u64::try_from(ts.sec), u64::try_from(ts.nsec)) else {
+                    return 0;
+                };
+                sec.saturating_mul(1_000).saturating_add(nsec / 1_000_000)
             }
-            _ => 0,
+            Err(_) => 0,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
     {
         0
     }
@@ -244,24 +276,17 @@ pub fn wall_clock_ms() -> u64 {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn display_clock_hms(wall_ms: u64) -> (u8, u8, u8) {
+    let secs = wall_ms / 1_000;
     #[cfg(target_os = "macos")]
-    {
-        let epoch_secs = (wall_ms / 1_000) as i64;
+    if let Ok(epoch_secs) = i64::try_from(secs) {
         if let Ok(tm) = crate::posix::io::localtime(epoch_secs) {
-            let h = if tm.hour <= 0 { 0 } else if tm.hour >= 23 { 23 } else { tm.hour as u8 };
-            let m = if tm.min <= 0 { 0 } else if tm.min >= 59 { 59 } else { tm.min as u8 };
-            let s = if tm.sec <= 0 { 0 } else if tm.sec >= 59 { 59 } else { tm.sec as u8 };
-            return (h, m, s);
+            let bounded = |value: i32, limit: u8| u8::try_from(value.min(i32::from(limit))).unwrap_or(0);
+            return (bounded(tm.hour, 23), bounded(tm.min, 59), bounded(tm.sec, 59));
         }
     }
-    let secs_u64 = wall_ms / 1_000;
-    let day_secs = match secs_u64.checked_rem(86_400) {
-        Some(v) => v as u32,
-        None => 0,
-    };
-    let h = (day_secs / 3_600) as u8;
-    let m = ((day_secs % 3_600) / 60) as u8;
-    let s = (day_secs % 60) as u8;
+    let h = u8::try_from((secs / 3_600) % 24).unwrap_or(0);
+    let m = u8::try_from((secs / 60) % 60).unwrap_or(0);
+    let s = u8::try_from(secs % 60).unwrap_or(0);
     (h, m, s)
 }
 
@@ -331,7 +356,32 @@ pub fn parse_linux_proc_meminfo(data: &[u8]) -> HostMemTelemetry {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HostMemTelemetry, parse_linux_proc_meminfo, parse_linux_proc_pid_start_ns};
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    use super::{
+        current_pid_ppid, display_clock_hms, load_x100, process_identity_matches, process_is_alive,
+        process_start_time_ns, sample_host_mem, sample_load_avg_x100, wall_clock_ms,
+    };
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    #[test]
+    fn load_rounds_and_saturates() {
+        assert_eq!(load_x100(-1.0), 0);
+        assert_eq!(load_x100(f64::NAN), 0);
+        assert_eq!(load_x100(f64::INFINITY), 0);
+        assert_eq!(load_x100(0.004), 0);
+        assert_eq!(load_x100(0.005), 1);
+        assert_eq!(load_x100(1.125), 113);
+        assert_eq!(load_x100(42_949_672.94), u32::MAX - 1);
+        assert_eq!(load_x100(42_949_672.95), u32::MAX);
+        assert_eq!(load_x100(f64::MAX), u32::MAX);
+    }
 
     #[test]
     fn host_mem_used_pct_rounds_cleanly_and_handles_zero() {
@@ -373,7 +423,10 @@ mod tests {
         assert_eq!(empty.available_bytes, 0, "an empty value wins without reading the next line");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     #[test]
     fn live_proc_helpers_verify_self_liveness_identity_mem_and_load() {
         let (pid, ppid) = current_pid_ppid();
@@ -383,17 +436,17 @@ mod tests {
         assert!(!process_is_alive(u32::MAX));
         assert!(process_is_alive(pid));
 
-        let start_ns = process_start_time_ns(pid).expect("self start_time_ns");
+        let start_ns = crate::test_support::some(process_start_time_ns(pid));
         assert!(start_ns > 0);
         assert!(process_identity_matches(pid, start_ns));
         assert!(process_identity_matches(pid, 0));
         assert!(!process_identity_matches(pid, start_ns ^ 1));
 
-        let mem = sample_host_mem().expect("sample_host_mem");
+        let mem = crate::test_support::ok(sample_host_mem());
         assert!(mem.total_bytes >= 512 * 1024 * 1024);
         assert!(mem.used_bytes > 0 && mem.used_bytes <= mem.total_bytes);
 
-        let load = sample_load_avg_x100().expect("sample_load_avg_x100");
+        let load = crate::test_support::some(sample_load_avg_x100());
         assert!(load[0] < 1_000_000);
 
         let ms = wall_clock_ms();

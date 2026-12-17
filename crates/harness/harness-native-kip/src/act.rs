@@ -32,19 +32,25 @@ pub fn named(word: &str) -> Option<&'static [Mood]> {
 /// are passed over; with none it knows (or none at all) Kip waves, which is what showing up is.
 #[must_use]
 pub fn moods(words: &str) -> Steps {
+    let requested = words
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '>' | '\u{2192}' | '+'))
+        .filter_map(|w| {
+            let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            lowered(w, &mut [0u8; LONGEST_WORD]).and_then(named)
+        })
+        .flatten()
+        .copied();
+    steps_or(requested, Mood::Wave)
+}
+
+fn steps_or(mut requested: impl Iterator<Item = Mood>, default: Mood) -> Steps {
+    const { assert!(MAX_STEPS > 0) };
+    let first = requested.next().unwrap_or(default);
     let mut out = Steps::new();
-    for w in words.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '>' | '\u{2192}' | '+')).filter(|w| !w.is_empty()) {
-        let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-        let mut buf = [0u8; LONGEST_WORD];
-        for &m in lowered(w, &mut buf).and_then(named).unwrap_or_default() {
-            // Past MAX_STEPS the rest are passed over, as the doc says.
-            if out.push(m).is_err() {
-                break;
-            }
+    for mood in core::iter::once(first).chain(requested) {
+        if out.push(mood).is_err() || out.is_full() {
+            break;
         }
-    }
-    if out.is_empty() && out.push(Mood::Wave).is_err() {
-        unreachable!("an empty run has room");
     }
     out
 }
@@ -67,7 +73,7 @@ fn lowered<'b>(w: &str, buf: &'b mut [u8; LONGEST_WORD]) -> Option<&'b str> {
 /// What VoiceOver says of a Kip asked for `words`: who it is and what it does first (`Kip, waving`).
 #[must_use]
 pub fn spoken(words: &str) -> Spoken {
-    Spoken(moods(words)[0])
+    Spoken(moods(words).first().copied().unwrap_or(Mood::Wave))
 }
 
 /// [`spoken`]'s words, written by [`Show`].
@@ -101,10 +107,8 @@ pub struct Act {
 
 impl Act {
     #[must_use]
-    pub fn new(mut steps: Steps) -> Self {
-        if steps.is_empty() && steps.push(Mood::Idle).is_err() {
-            unreachable!("an empty run has room");
-        }
+    pub fn new(steps: Steps) -> Self {
+        let steps = steps_or(steps.into_iter(), Mood::Idle);
         Self { steps, at: 0, until: 0.0, started: false }
     }
 
@@ -136,9 +140,9 @@ impl Act {
     /// after a one-shot.
     pub fn settle(&mut self, kip: &mut Mascot) {
         self.started = true;
-        self.at = self.steps.len() - 1;
+        self.at = self.steps.len().saturating_sub(1);
         self.until = kip.time();
-        let last = self.steps[self.at];
+        let last = self.steps.last().copied().unwrap_or(Mood::Idle);
         kip.set_mood(if last.one_shot() { Mood::Idle } else { last });
     }
 
@@ -151,7 +155,7 @@ impl Act {
     }
 
     fn begin(&mut self, kip: &mut Mascot) {
-        let m = self.steps[self.at];
+        let m = self.steps.get(self.at).copied().unwrap_or(Mood::Idle);
         let length = kip.tuning.clip(m).length;
         if m.one_shot() {
             // A one-shot plays over idle: a wave with a hand still at its chin would be two moods at once.

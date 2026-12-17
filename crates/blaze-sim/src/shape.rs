@@ -39,7 +39,9 @@ use core::cmp::Ordering;
 #[cfg(feature = "edge-first")]
 use core::ops::{Range, RangeInclusive};
 #[cfg(feature = "edge-first")]
-use crate::Root;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec, replace_linear};
+#[cfg(feature = "edge-first")]
+use crate::board::u64_of;
 #[cfg(feature = "edge-first")]
 use crate::tape::{Choice, Tape, list_stop_one_in};
 
@@ -66,7 +68,6 @@ const REPLAY: &str = "vec: replay an earlier element";
 /// `earlier`, and the form equal one time in two, up and down one in four each. 0 when there is
 /// no earlier element.
 #[cfg(feature = "edge-first")]
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -89,10 +90,6 @@ fn replay_part(raw: u64, earlier: u64) -> u64 {
 /// (0: the element just before) and how the last choice moves. The value is at most
 /// `FORMS * earlier` (the draw's bound), so `back` is below `earlier`.
 #[cfg(feature = "edge-first")]
-#[expect(
-    blaze::as_cast,
-    reason = "`back` is below the count of earlier elements, a `usize`, so it fits back"
-)]
 fn decoded(value: u64) -> Option<(usize, Last)> {
     let replay = value.checked_sub(1)?;
     let last = match replay % FORMS {
@@ -100,17 +97,10 @@ fn decoded(value: u64) -> Option<(usize, Last)> {
         1 => Last::Up,
         _ => Last::Down,
     };
-    Some(((replay / FORMS) as usize, last))
-}
-
-/// A count of elements as a `u64`.
-#[cfg(feature = "edge-first")]
-#[expect(
-    blaze::as_cast,
-    reason = "a count of elements, `usize` to `u64`, widens on every target blaze builds"
-)]
-fn wide(count: usize) -> u64 {
-    count as u64
+    match usize::try_from(replay / FORMS) {
+        Ok(back) => Some((back, last)),
+        Err(_) => None,
+    }
 }
 
 /// The decision of an element the list's size forces, after `earlier` elements: no choice for
@@ -120,7 +110,7 @@ fn forced(tape: &Tape, earlier: usize) -> Option<(usize, Last)> {
     if earlier == 0 {
         return None;
     }
-    let n = wide(earlier);
+    let n = u64_of(earlier);
     decoded(tape.draw_shaped(REPLAY, FORMS * n, |raw| replay_part(raw, n)))
 }
 
@@ -134,7 +124,7 @@ fn going_on(
     label: &'static str,
     earlier: usize,
 ) -> Option<Option<(usize, Last)>> {
-    let n = wide(earlier);
+    let n = u64_of(earlier);
     let value = tape.draw_shaped(label, 1 + FORMS * n, |raw| {
         if stop > 1 && raw % stop != 0 { 1 + replay_part(raw, n) } else { 0 }
     });
@@ -177,26 +167,34 @@ pub(crate) struct Shaping {
     /// tape keeps no choices of its own, and still replays). An element's own choices are a
     /// range of it; cleared when the outermost open list closes, so an inner list's elements
     /// stay inside its outer element's range.
-    taken: blaze_own::Vec<Choice, Root>,
+    taken: CapVec<Choice>,
     /// Lists open, nested.
     lists: u32,
     /// The copied values a replayed element draws, in reverse: the next is the last.
-    replay: blaze_own::Vec<u64, Root>,
+    replay: CapVec<u64>,
     /// An element is being replayed: every draw takes one copied value, in step.
     replaying: bool,
 }
 
 #[cfg(feature = "edge-first")]
+impl Drop for Shaping {
+    fn drop(&mut self) {
+        let alloc = crate::root_alloc();
+        replace_linear(&mut self.taken, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.replay, CapVec::new()).drop_with(alloc);
+    }
+}
+
+#[cfg(feature = "edge-first")]
 impl Shaping {
     /// Empty, allocating nothing.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::nonblocking]
     pub(crate) fn new() -> Shaping {
         Shaping {
-            taken: blaze_own::Vec::new_in(Root::default()),
+            taken: CapVec::new(),
             lists: 0,
-            replay: blaze_own::Vec::new_in(Root::default()),
+            replay: CapVec::new(),
             replaying: false,
         }
     }
@@ -219,7 +217,9 @@ impl Shaping {
     /// A choice the tape drew, kept while a list is open.
     pub(crate) fn drew(&mut self, choice: Choice) {
         if self.lists > 0 {
-            self.taken.push(choice);
+            with alloc = crate::root_alloc() {
+                self.taken.push(choice);
+            }
         }
     }
 
@@ -238,7 +238,7 @@ impl Shaping {
         self.taken.len()
     }
 
-    /// Installs the choices of `taken[from]`, the last moved as `last` says, as the values the
+    /// Installs the recorded choices in `from`, the last moved as `last` says, as the values the
     /// next element draws; false (nothing installed) while an outer element is replayed, whose
     /// copy already decides every draw of this one.
     fn begin_replay(&mut self, from: Range<usize>, last: Last) -> bool {
@@ -246,9 +246,12 @@ impl Shaping {
             return false;
         }
         self.replay.clear();
-        if let Some((&final_choice, rest)) = self.taken[from].split_last() {
-            self.replay.push(nudged(final_choice, last));
-            self.replay.extend(rest.iter().rev().map(|choice| choice.value));
+        let Some(span) = self.taken.as_slice().get(from) else { return false };
+        if let Some((&final_choice, rest)) = span.split_last() {
+            with alloc = crate::root_alloc() {
+                self.replay.push(nudged(final_choice, last));
+                self.replay.extend_from_iter(rest.iter().rev().map(|choice| choice.value));
+            }
         }
         self.replaying = true;
         true
@@ -275,7 +278,6 @@ enum Last {
 /// `choice`'s value moved as `last` says, kept in `0..=most`; a choice whose `most` is 0 has
 /// no neighbour and stays.
 #[cfg(feature = "edge-first")]
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -321,30 +323,47 @@ pub(crate) fn vec_shaped<T>(
     tape: &Tape,
     sizes: RangeInclusive<usize>,
     label: &'static str,
-    mut element: impl FnMut(&Tape) -> T,
+    element: impl FnMut(&Tape) -> T,
     elements: Elements,
     repetition: Repetition,
 ) -> Vec<T> {
+    let mut out = Vec::with_capacity((*sizes.start()).min(1024));
+    let result = try_shaped(tape, sizes, label, element, elements, repetition, |item| {
+        out.push(item);
+        Ok::<(), core::convert::Infallible>(())
+    });
+    match result {
+        Ok(()) => out,
+        Err(never) => match never {},
+    }
+}
+
+#[cfg(feature = "edge-first")]
+pub(crate) fn try_shaped<T, E>(
+    tape: &Tape,
+    sizes: RangeInclusive<usize>,
+    label: &'static str,
+    mut element: impl FnMut(&Tape) -> T,
+    elements: Elements,
+    repetition: Repetition,
+    mut emit: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
     let (min, max) = (*sizes.start(), *sizes.end());
     assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
     let edge = crate::edge_ints::size(tape, min, max, label);
-    if let Some(size) = edge {
-        assert!(
-            min <= size && size <= max,
-            "the edge size {size} of the list `{label}` is outside its sizes {min}..={max} (edge_ints::size, test.md S1a)"
-        );
-    }
     let stop = list_stop_one_in(min, max);
-    // std's `Vec`: what `Tape::vec` hands the test (the crate's `implicit_allocator` note).
-    let mut out = Vec::with_capacity(edge.unwrap_or(min));
+    let initial = edge.unwrap_or(min).min(1024);
     // Where each element's own choices lie in the shaping's `taken`.
-    let mut owns: blaze_own::Vec<Range<usize>, Root> =
-        blaze_own::Vec::with_capacity_in(edge.unwrap_or(min), Root::default());
+    let alloc = crate::root_alloc();
+    let mut owns = LinearGuard::new(
+        with alloc = alloc { CapVec::<Range<usize>>::with_capacity(initial) },
+        move |v| v.drop_with(alloc),
+    );
     tape.with_shaping(label, Shaping::open_list);
     // Bounded by the edge size or by `max`, and past `min` each turn draws, so a recorded
     // tape's bound holds it.
     loop {
-        let len = out.len();
+        let len = owns.len();
         // Decisions are drawn in a free list only; an all-one list counts no earlier element.
         let earlier = if elements == Elements::Free { len } else { 0 };
         let decided = match edge {
@@ -358,16 +377,24 @@ pub(crate) fn vec_shaped<T>(
             break;
         };
         let source = match elements {
-            Elements::Free => replay.map(|(back, last)| (owns[len - 1 - back].clone(), last)),
+            Elements::Free => replay.and_then(|(back, last)| {
+                let at = len.checked_sub(1)?.checked_sub(back)?;
+                Some((owns.as_slice().get(at)?.clone(), last))
+            }),
             Elements::AllLikeFirst => owns.first().map(|first| (first.clone(), Last::Same)),
         };
         let (item, own) = one_element(tape, label, source, &mut element, repetition);
-        out.push(item);
-        owns.push(own);
+        if let Err(error) = emit(item) {
+            tape.with_shaping(label, Shaping::close_list);
+            return Err(error);
+        }
+        with alloc = alloc {
+            owns.push(own);
+        }
     }
     // A panic in an element leaves the list open: the next case's `reset` clears it.
     tape.with_shaping(label, Shaping::close_list);
-    out
+    Ok(())
 }
 
 /// One element, its decision already drawn: `element` in its span over the copy of `source`
@@ -385,7 +412,7 @@ fn one_element<T>(
         (Some((from, last)), Repetition::On) => {
             tape.with_shaping(REPLAY, |shaping| shaping.begin_replay(from, last))
         }
-        (Some(_), Repetition::Off) | (None, _) => false,
+        (Some(_), Repetition::Off) | (None, Repetition::On | Repetition::Off) => false,
     };
     let drawn = tape.span(label, |tape| {
         let start = tape.with_shaping(label, Shaping::taken_len);
@@ -418,7 +445,6 @@ pub struct Swarm {
 #[cfg(feature = "edge-first")]
 impl Swarm {
     /// Whether kind `kind` is on this case (false past the kinds).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -427,7 +453,6 @@ impl Swarm {
     }
 
     /// How many kinds are on: at least one.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -437,16 +462,12 @@ impl Swarm {
 
     /// The `nth` kind that is on, counting from 0.
     fn nth_on(&self, nth: usize) -> usize {
-        let mut left = nth;
-        for kind in 0..self.kinds {
-            if self.is_on(kind) {
-                if left == 0 {
-                    return kind;
-                }
-                left -= 1;
-            }
+        // Each step clears the lowest set bit. The bounded draw leaves at least one.
+        let mut mask = self.on;
+        for _ in 0..nth {
+            mask &= mask.wrapping_sub(1);
         }
-        panic!("a swarm with {} kinds on has no kind on at {nth}", self.count)
+        usize::try_from(mask.trailing_zeros()).unwrap_or(MOST_KINDS)
     }
 }
 
@@ -456,36 +477,45 @@ impl Tape {
     /// equally often sorted by `cmp`, sorted against it (reversed), or all one element (every
     /// element after the first replays the first's choices: equal with no `Clone`); else, and
     /// calm, as `vec` draws it. The shape is one choice drawn before the list.
+    /// Empty size ranges return `None`. Release the list with the same allocator.
     pub fn vec_ordered<T>(
         &self,
         sizes: RangeInclusive<usize>,
         label: &'static str,
         element: impl FnMut(&Tape) -> T,
         mut cmp: impl FnMut(&T, &T) -> Ordering,
-    ) -> Vec<T> {
+    ) -> Option<CapVec<T>> using alloc: Alloc<'_> {
+        if sizes.is_empty() {
+            return None;
+        }
         let order = self.below(ORDER_KINDS, ORDER);
         let elements = if order == ALL_ONE { Elements::AllLikeFirst } else { Elements::Free };
-        let mut list = vec_shaped(self, sizes, label, element, elements, Repetition::On);
+        let mut list = LinearGuard::new(CapVec::<T>::new(), move |v| v.drop_with(alloc));
+        let result = try_shaped(self, sizes, label, element, elements, Repetition::On, |item| {
+            with alloc = alloc { list.push(item); }
+            Ok::<(), core::convert::Infallible>(())
+        });
+        match result {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
         // Unstable sorts: no buffer allocated, and the same input gives the same order.
         if order == SORTED {
-            list.sort_unstable_by(|a, b| cmp(a, b));
+            list.as_mut_slice().sort_unstable_by(|a, b| cmp(a, b));
         } else if order == REVERSED {
-            list.sort_unstable_by(|a, b| cmp(b, a));
+            list.as_mut_slice().sort_unstable_by(|a, b| cmp(b, a));
         }
-        list
+        Some(LinearGuard::dismiss(list))
     }
 
     /// Which of `kinds` are on this case: each off with chance one half (calm: on), and when
     /// every one came off, one drawn to stay on, so never none. Each kind that is off is noted
     /// (`swarm `<label>`: `<kind>` is off this case`), so a failure's notes show what the case
-    /// could not do. More than 64 kinds, or none, is refused naming the label.
-    pub fn swarm(&self, kinds: &[&'static str], label: &'static str) -> Swarm {
-        assert!(!kinds.is_empty(), "the swarm `{label}` has no kinds: it needs one at least");
-        assert!(
-            kinds.len() <= MOST_KINDS,
-            "the swarm `{label}` has {} kinds, more than the {MOST_KINDS} its mask holds",
-            kinds.len()
-        );
+    /// could not do. More than 64 kinds, or none, returns `None`.
+    pub fn swarm(&self, kinds: &[&'static str], label: &'static str) -> Option<Swarm> {
+        if kinds.is_empty() || kinds.len() > MOST_KINDS {
+            return None;
+        }
         let mut on = 0u64;
         for kind in 0..kinds.len() {
             if !self.coin(label) {
@@ -503,7 +533,7 @@ impl Tape {
                 count += 1;
             }
         }
-        Swarm { on, kinds: kinds.len(), count, previous: Cell::new(None) }
+        Some(Swarm { on, kinds: kinds.len(), count, previous: Cell::new(None) })
     }
 
     /// The next operation: the position in `swarm`'s kinds of one that is on. About one in four,

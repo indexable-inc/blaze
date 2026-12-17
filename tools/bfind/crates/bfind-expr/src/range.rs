@@ -11,6 +11,9 @@
 
 use crate::error::ParseError;
 
+// Leave room for separated digits, decimal units and both endpoints.
+const MAX_RANGE_BYTES: usize = 256;
+
 /// Closed, half-open, or open numeric range over `T`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NumRange<T> {
@@ -78,7 +81,7 @@ impl<T: Copy + Ord> NumRange<T> {
     pub fn is_contradictory(&self) -> bool {
         match (self.min, self.max) {
             (Some(lo), Some(hi)) => lo > hi || (lo == hi && (!self.min_inclusive || !self.max_inclusive)),
-            _ => false,
+            (None, _) | (Some(_), None) => false,
         }
     }
 }
@@ -158,6 +161,9 @@ fn parse_generic_range<T: Copy + Ord>(
     field: &'static str,
     parse_atom: impl Fn(&str) -> Option<T>,
 ) -> Result<NumRange<T>, ParseError> {
+    if raw.len() > MAX_RANGE_BYTES {
+        return Err(ParseError::InvalidRange { offset, field, reason: "range exceeds 256 bytes" });
+    }
     let s = raw.trim();
     if s.is_empty() {
         return Err(ParseError::InvalidRange { offset, field, reason: "empty range expression" });
@@ -191,9 +197,12 @@ fn parse_generic_range<T: Copy + Ord>(
     }
 
     // Interval syntax: `a..=b`, `a..b`, `..=b`, `..b`, `a..`.
-    if let Some((left_raw, right_raw)) = s.split_once("..=").or_else(|| s.split_once("..")) {
+    if let Some((left_raw, tail)) = s.split_once("..") {
         let left = left_raw.trim();
-        let right = right_raw.trim();
+        let right = tail.strip_prefix('=').unwrap_or(tail).trim();
+        if (tail.starts_with('=') && right.is_empty()) || right.starts_with('.') {
+            return Err(ParseError::InvalidRange { offset, field, reason: "invalid range end" });
+        }
         if left.is_empty() && right.is_empty() {
             return Err(ParseError::InvalidRange { offset, field, reason: "range '..' requires at least one bound" });
         }
@@ -238,12 +247,12 @@ fn parse_generic_range<T: Copy + Ord>(
 }
 
 /// Splits `s` into a leading numeric prefix (`[0-9._]`) and a trailing unit suffix.
-fn split_number_and_unit(s: &str) -> (&str, &str) {
+fn split_number_and_unit(s: &str) -> Option<(&str, &str)> {
     let idx = s
         .char_indices()
         .find(|&(_, ch)| !(ch.is_ascii_digit() || ch == '.' || ch == '_'))
         .map_or(s.len(), |(i, _)| i);
-    s.split_at(idx)
+    s.split_at_checked(idx)
 }
 
 /// Parses a non-negative unsigned decimal number multiplied by `unit_scale` using pure integer math
@@ -258,7 +267,7 @@ fn parse_scaled_u64(num_str: &str, unit_scale: u64) -> Option<u64> {
     if parts.next().is_some() {
         return None;
     }
-    if int_part.is_empty() && frac_part.is_none_or(|f| f.is_empty()) {
+    if frac_part == Some("") || (int_part.is_empty() && frac_part.is_none()) {
         return None;
     }
 
@@ -270,45 +279,39 @@ fn parse_scaled_u64(num_str: &str, unit_scale: u64) -> Option<u64> {
     let whole_scaled = whole.checked_mul(unit_scale)?;
 
     let frac_scaled: u64 = match frac_part {
-        None | Some("") => 0,
+        None => 0,
         Some(frac) => {
-            let mut frac_val: u128 = 0;
-            let mut denom: u128 = 1;
-            let mut saw_digit = false;
-            for ch in frac.chars() {
-                if ch == '_' {
-                    continue;
-                }
-                let d = ch.to_digit(10)?;
-                saw_digit = true;
-                if denom < 1_000_000_000 {
-                    frac_val = frac_val * 10 + u128::from(d);
-                    denom *= 10;
-                }
-            }
-            if !saw_digit {
+            if !valid_digits(frac) {
                 return None;
             }
-            let scaled = (frac_val * u128::from(unit_scale)) / denom;
-            u64::try_from(scaled).ok()?
+            // Right-to-left decimal multiplication. The carry stays below unit_scale,
+            // so even a long fractional part never needs a power-of-ten denominator.
+            let mut carry = 0_u128;
+            for ch in frac.chars().rev().filter(|&ch| ch != '_') {
+                carry = (u128::from(ch.to_digit(10)?) * u128::from(unit_scale) + carry) / 10;
+            }
+            u64::try_from(carry).ok()?
         }
     };
 
     whole_scaled.checked_add(frac_scaled)
 }
 
+fn valid_digits(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('_') && !s.ends_with('_') && !s.contains("__")
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+}
+
 fn parse_u64_digits(s: &str) -> Option<u64> {
+    if !valid_digits(s) {
+        return None;
+    }
     let mut acc: u64 = 0;
-    let mut saw_digit = false;
-    for ch in s.chars() {
-        if ch == '_' {
-            continue;
-        }
+    for ch in s.chars().filter(|&ch| ch != '_') {
         let d = ch.to_digit(10)?;
-        saw_digit = true;
         acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
     }
-    saw_digit.then_some(acc)
+    Some(acc)
 }
 
 fn parse_u32_digits(s: &str) -> Option<u32> {
@@ -321,7 +324,10 @@ fn eq_ci(a: &str, b: &str) -> bool {
 
 /// Parses a single size atom (e.g. `500b`, `10kb`, `1.5mb`, `2gb`) into bytes.
 pub fn parse_size_bytes(raw: &str) -> Option<u64> {
-    let (num, unit) = split_number_and_unit(raw.trim());
+    if raw.len() > MAX_RANGE_BYTES {
+        return None;
+    }
+    let (num, unit) = split_number_and_unit(raw.trim())?;
     let scale: u64 = if unit.is_empty() || eq_ci(unit, "b") || eq_ci(unit, "byte") || eq_ci(unit, "bytes") {
         1
     } else if eq_ci(unit, "k") || eq_ci(unit, "kb") || eq_ci(unit, "kib") {
@@ -340,6 +346,9 @@ pub fn parse_size_bytes(raw: &str) -> Option<u64> {
 
 /// Parses a single duration/age atom (e.g. `30s`, `2m`, `24h`, `7d`, `2w`, `1mo`, `1y`, or `MM:SS` / `HH:MM:SS`) into seconds.
 pub fn parse_seconds_atom(raw: &str, allow_calendar_units: bool) -> Option<u64> {
+    if raw.len() > MAX_RANGE_BYTES {
+        return None;
+    }
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -350,17 +359,23 @@ pub fn parse_seconds_atom(raw: &str, allow_calendar_units: bool) -> Option<u64> 
         let mut iter = s.split(':');
         let a = parse_u64_digits(iter.next()?)?;
         let b = parse_u64_digits(iter.next()?)?;
+        if b >= 60 {
+            return None;
+        }
         return match (iter.next(), iter.next()) {
             (None, _) => a.checked_mul(60)?.checked_add(b),
             (Some(c_str), None) => {
                 let c = parse_u64_digits(c_str)?;
+                if c >= 60 {
+                    return None;
+                }
                 a.checked_mul(3600)?.checked_add(b.checked_mul(60)?)?.checked_add(c)
             }
             (Some(_), Some(_)) => None,
         };
     }
 
-    let (num, unit) = split_number_and_unit(s);
+    let (num, unit) = split_number_and_unit(s)?;
     let scale: u64 = if unit.is_empty() || eq_ci(unit, "s") || eq_ci(unit, "sec") || eq_ci(unit, "secs") {
         1
     } else if eq_ci(unit, "m") || eq_ci(unit, "min") || eq_ci(unit, "mins") {
@@ -384,6 +399,9 @@ pub fn parse_seconds_atom(raw: &str, allow_calendar_units: bool) -> Option<u64> 
 
 /// Parses a single vertical resolution atom (`1080p`, `720p`, `4k`, `8k`, `fhd`, `uhd`, `2160`) into vertical pixels.
 pub fn parse_resolution_atom(raw: &str) -> Option<u32> {
+    if raw.len() > MAX_RANGE_BYTES {
+        return None;
+    }
     let s = raw.trim();
     if eq_ci(s, "sd") {
         return Some(480);
@@ -403,7 +421,7 @@ pub fn parse_resolution_atom(raw: &str) -> Option<u32> {
     if eq_ci(s, "8k") {
         return Some(4320);
     }
-    let (num, unit) = split_number_and_unit(s);
+    let (num, unit) = split_number_and_unit(s)?;
     if unit.is_empty() || eq_ci(unit, "p") || eq_ci(unit, "px") {
         return parse_u32_digits(num);
     }
@@ -412,7 +430,7 @@ pub fn parse_resolution_atom(raw: &str) -> Option<u32> {
 
 /// Parses a pixel dimension atom (`1920`, `1920px`, `1080p`).
 fn parse_dimension_atom(raw: &str) -> Option<u32> {
-    let (num, unit) = split_number_and_unit(raw.trim());
+    let (num, unit) = split_number_and_unit(raw.trim())?;
     if unit.is_empty() || eq_ci(unit, "px") || eq_ci(unit, "p") {
         parse_u32_digits(num)
     } else {

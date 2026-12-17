@@ -16,7 +16,7 @@
 //! blaze-sys has no `dlsym` there and blaze-comptime-sys's `Real::dlsym` is required.
 
 use core::ffi::{c_char, c_int};
-use std::io::Write;
+use core::time::Duration;
 
 use blaze_comptime::wire::split_frame;
 use blaze_comptime::{Nanos, WireLimits};
@@ -26,6 +26,8 @@ use blaze_own::{Alloc, cap::Vec};
 use blaze_sys::posix::io::{ClockId, PollEvents, PollFd, clock_gettime, close_on_exec, poll, read, write};
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
+
+use super::unix::retry_intr;
 
 /// The compile-time host's descriptor: the parent opens it beside the run's socket (3).
 pub const FD: Fd = Fd::new(4);
@@ -48,6 +50,7 @@ pub enum ComptimeError {
     /// The real C library's functions the layer needs are not reachable without a new
     /// `libc::` use (the launcher's port to blaze-sys): the blaze-sys items named.
     NoReal { missing: &'static str },
+    TransportAlloc(blaze_own::AllocFailure),
     Install(InstallError),
     Args(ChildFault),
     /// The table has no `exit` of the layer: a bug of blaze-comptime-sys (every row has a
@@ -66,6 +69,7 @@ impl core::fmt::Display for ComptimeError {
                 f.write_str("a compile-time program needs the real C library's functions as values, and blaze-sys does not give them yet: ")?;
                 f.write_str(missing)
             }
+            ComptimeError::TransportAlloc(why) => write!(f, "allocating the compile-time host transport failed: {why}"),
             ComptimeError::Install(why) => write!(f, "the compile-time layer did not install (blaze-comptime-sys child::install): {why:?}"),
             ComptimeError::Args(why) => write!(f, "the compile-time host's arguments did not arrive (child::argv): {why:?}"),
             ComptimeError::NoExit => f.write_str("blaze-comptime-sys's table binds no `exit` of the layer (child::binding)"),
@@ -88,43 +92,64 @@ pub struct Pipe {
 /// Monotonic nanoseconds, or the errno of the clock.
 fn mono() -> Result<u64, Errno> {
     let now = clock_gettime(ClockId::Monotonic)?;
-    Ok(now.sec as u64 * 1_000_000_000 + now.nsec as u64)
+    if now.sec < 0 || now.nsec < 0 {
+        return Err(Errno::Inval);
+    }
+    now.sec.unsigned_abs().checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(now.nsec.unsigned_abs()))
+        .ok_or(Errno::Inval)
 }
 
 fn io(errno: Errno) -> TransportError {
     TransportError::Io { errno: i32::from(errno.raw()) }
 }
 
+// The child transport carries only a category or errno. Report the underlying
+// failure here, before it crosses that boundary.
+fn malformed_frame(why: blaze_comptime::wire::WireError) -> TransportError {
+    crate::write_stderr_line("blaze: invalid compile-time host frame: ", &format_args!("{why:?}"));
+    TransportError::Frame
+}
+
+fn frame_alloc(why: blaze_own::AllocFailure) -> TransportError {
+    crate::write_stderr_line("blaze: allocating compile-time host frame failed: ", &why);
+    io(Errno::NoMem)
+}
+
 impl Pipe {
     /// Takes at most one body, leaving later frames in the read buffer. While a frame is
     /// incomplete, `into` holds its prefix and all bytes seen so far.
-    fn take_frame(&mut self, into: &mut Vec<u8>) -> Result<bool, TransportError> using alloc: Alloc<'_> {
+    fn take_frame(&mut self, into: &mut Vec<u8>, alloc: Alloc<'_>) -> Result<bool, TransportError> {
         if self.pending.is_empty() {
             return Ok(false);
         }
-        let bytes = &self.chunk[self.pending.clone()];
+        let bytes = self.chunk.get(self.pending.clone()).ok_or(TransportError::Frame)?;
         if into.is_empty() {
             // Coalesced whole frames need only one copy.
-            if let Some((body, took)) = split_frame(bytes, WireLimits::SHIPPED).map_err(|_| TransportError::Frame)? {
-                into.extend_from_slice(body);
-                self.pending.start += took;
+            if let Some((body, took)) = split_frame(bytes, WireLimits::SHIPPED).map_err(malformed_frame)? {
+                with alloc = alloc { into.try_extend_from_slice(body).map_err(frame_alloc)?; }
+                self.pending.start = self.pending.start.checked_add(took)
+                    .filter(|end| *end <= self.pending.end)
+                    .ok_or(TransportError::Frame)?;
                 return Ok(true);
             }
-            into.extend_from_slice(bytes);
+            with alloc = alloc { into.try_extend_from_slice(bytes).map_err(frame_alloc)?; }
             self.pending.start = self.pending.end;
             return Ok(false);
         }
-        into.extend_from_slice(bytes);
+        with alloc = alloc { into.try_extend_from_slice(bytes).map_err(frame_alloc)?; }
         self.pending.start = self.pending.end;
         let frame = into.as_mut_slice();
-        let Some((body, took)) = split_frame(frame, WireLimits::SHIPPED).map_err(|_| TransportError::Frame)? else {
+        let Some((body, took)) = split_frame(frame, WireLimits::SHIPPED).map_err(malformed_frame)? else {
             return Ok(false);
         };
         // The previous read did not complete this frame. All trailing bytes still live
         // in the current chunk, so the next call can start there.
         let len = body.len();
-        self.pending.start -= frame.len() - took;
-        frame.copy_within(took - len..took, 0);
+        let trailing = frame.len().checked_sub(took).ok_or(TransportError::Frame)?;
+        self.pending.start = self.pending.start.checked_sub(trailing).ok_or(TransportError::Frame)?;
+        let start = took.checked_sub(len).ok_or(TransportError::Frame)?;
+        frame.copy_within(start..took, 0);
         into.truncate(len);
         Ok(true)
     }
@@ -134,11 +159,9 @@ impl Transport for Pipe {
     fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
         let mut left = frame;
         while !left.is_empty() {
-            match write(self.fd, left) {
+            match retry_intr(|| write(self.fd, left)) {
                 Ok(0) => return Err(TransportError::Closed),
-                Ok(wrote) => left = &left[wrote..],
-                // A signal before any byte moved: the call is not done, not failed (not a retry).
-                Err(Errno::Intr) => {}
+                Ok(wrote) => left = left.get(wrote..).ok_or(TransportError::Closed)?,
                 Err(errno) => return Err(io(errno)),
             }
         }
@@ -147,29 +170,25 @@ impl Transport for Pipe {
 
     fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
         into.clear();
-        let deadline = mono().map_err(io)? + ANSWER_WITHIN_NS;
+        let deadline = mono().map_err(io)?.saturating_add(ANSWER_WITHIN_NS);
         loop {
-            if self.take_frame(into)? {
+            if self.take_frame(into, alloc)? {
                 return Ok(());
             }
-            // The wait "compile-time child: the host's next frame", to the deadline.
-            let now = mono().map_err(io)?;
-            let Some(left) = deadline.checked_sub(now).filter(|&left| left > 0) else {
-                return Err(io(Errno::TimedOut));
-            };
-            let left = Timespec { sec: (left / 1_000_000_000) as i64, nsec: (left % 1_000_000_000) as i64 };
-            let mut fds = [PollFd::new(self.fd, PollEvents::IN)];
-            match poll(&mut fds, Some(left)) {
-                // The time ran out or a signal came: the loop checks the deadline again.
-                Ok(0) | Err(Errno::Intr) => continue,
-                Ok(_) => {}
-                Err(errno) => return Err(io(errno)),
-            }
-            match read(self.fd, &mut self.chunk) {
-                Ok(0) => return Err(TransportError::Closed),
-                Ok(got) => self.pending = 0..got,
-                Err(Errno::Intr) => {}
-                Err(errno) => return Err(io(errno)),
+            // Recheck the frame deadline and readiness after either syscall is interrupted.
+            let received = retry_intr(|| {
+                let left = deadline.checked_sub(mono()?).filter(|&left| left > 0).ok_or(Errno::TimedOut)?;
+                let timeout = Timespec::from_duration(Duration::from_nanos(left));
+                let mut fds = [PollFd::new(self.fd, PollEvents::IN)];
+                if poll(&mut fds, Some(timeout))? == 0 {
+                    return Ok(None);
+                }
+                read(self.fd, &mut self.chunk).map(Some)
+            }).map_err(io)?;
+            match received {
+                None => continue,
+                Some(0) => return Err(TransportError::Closed),
+                Some(got) => self.pending = 0..got,
             }
         }
     }
@@ -188,7 +207,7 @@ impl Transport for Pipe {
 
     fn fault(&mut self, fault: ChildFault) -> ! {
         // The process ends below whether or not its last words could be written.
-        let _ = writeln!(std::io::stderr().lock(), "blaze: the compile-time program stopped: {fault:?}");
+        crate::write_stderr_line("blaze: the compile-time program stopped: ", &format_args!("{fault:?}"));
         exit_now(blaze_launch_rt::run_mode::STOPPED)
     }
 }
@@ -223,22 +242,31 @@ fn page() -> Result<u64, ComptimeError> {
     let aux = blaze_sys::facts::Aux::from_system();
     #[cfg(target_os = "linux")]
     let aux = blaze_sys::facts::Aux::from_proc();
-    aux.map(|aux| aux.page_size() as u64).map_err(|why| ComptimeError::Page { why })
+    aux.map(|aux| blaze_own::blaze_int::Cast::<usize, u64>::widen(aux.page_size())).map_err(|why| ComptimeError::Page { why })
 }
 
 /// Installs the layer on [`FD`]: the host's `Hello`, the working directory and the arguments
 /// cross now. `alloc` is the process's, for the layer's own state (never the code's `malloc`,
 /// never `Global`).
 pub fn install(alloc: Alloc<'static>) -> Result<(), ComptimeError> {
-    // Whether descriptor 4 is open (`fcntl(F_GETFD)`); changes nothing.
-    if close_on_exec(FD).is_err() {
-        return Err(ComptimeError::NoHost);
+    // Inherited across the launcher's exec only. A later exec must not keep
+    // the host waiting for EOF on this child's transport.
+    match retry_intr(|| {
+        if close_on_exec(FD)? { Ok(()) } else { blaze_sys::posix::io::set_close_on_exec(FD, true) }
+    }) {
+        Ok(()) => {}
+        Err(Errno::BadF) => return Err(ComptimeError::NoHost),
+        Err(errno) => {
+            return Err(ComptimeError::Install(InstallError::Fault(ChildFault::Transport(io(errno)))));
+        }
     }
     let page = page()?;
     let real = real()?;
     let pipe = Pipe { fd: FD, pending: 0..0, chunk: [0; CHUNK] };
     // The layer keeps its transport for the process's life: a box in `alloc`, never freed.
-    let transport: &'static mut dyn Transport = blaze_own::Box::leak_static(blaze_own::Box::new_in(pipe, alloc));
+    let pipe = blaze_own::Box::try_new_in(pipe, alloc)
+        .map_err(|refused| ComptimeError::TransportAlloc(refused.why))?;
+    let transport: &'static mut dyn Transport = blaze_own::Box::leak_static(pipe);
     let opts = ChildOpts { os: OS, limits: Limits { page, .. }, alloc, transport, real };
     child::install(opts).map_err(ComptimeError::Install)
 }
@@ -251,12 +279,19 @@ pub fn argv() -> Result<(c_int, *const *const c_char), ComptimeError> {
 /// Ends the process as a C `main`'s return does: the layer's `exit` with `status`, which sends
 /// `Exit` and ends through [`Pipe`]'s `end`. Returns only when the table has no such function.
 pub fn exit(status: c_int) -> ComptimeError {
+    const _: () = assert!(
+        core::mem::size_of::<usize>() == core::mem::size_of::<unsafe extern "C" fn(c_int) -> !>()
+    );
     let Ok(Binding::Here(at)) = child::binding("exit", OS) else {
         return ComptimeError::NoExit;
     };
-    // SAFETY: `at` is the layer's `exit` (blaze-comptime-sys child.rs `c_exit`), an
-    // `unsafe extern "C" fn(c_int) -> !` by the table's row, installed above; it ends the
-    // process on every path.
+    if at == 0 {
+        return ComptimeError::NoExit;
+    }
+    // SAFETY: `at` is non-zero and is the layer's `exit` (blaze-comptime-sys child.rs `c_exit`),
+    // an `unsafe extern "C" fn(c_int) -> !` by the table's row, installed above; `usize` and the
+    // function pointer have identical size (asserted above) and `c_exit` ends the process on every
+    // path.
     let exit: unsafe extern "C" fn(c_int) -> ! = unsafe { core::mem::transmute(at) };
     // SAFETY: called on the program's one thread after its entry returned, as C's `exit` is.
     unsafe { exit(status) }
@@ -264,6 +299,8 @@ pub fn exit(status: c_int) -> ComptimeError {
 
 #[cfg(test)]
 mod tests {
+    #![forbid(unsafe_code)]
+
     use blaze_own::{DropWith, LinearGuard};
 
     use super::*;
@@ -280,12 +317,10 @@ mod tests {
             for chunk in wire.chunks(width) {
                 pipe.chunk[..chunk.len()].copy_from_slice(chunk);
                 pipe.pending = 0..chunk.len();
-                with alloc = alloc {
-                    while pipe.take_frame(&mut body).expect("valid frame") {
-                        assert_eq!(body.as_slice(), expected[seen]);
-                        seen += 1;
-                        body.clear();
-                    }
+                while pipe.take_frame(&mut body, alloc).expect("valid frame") {
+                    assert_eq!(body.as_slice(), expected[seen]);
+                    seen += 1;
+                    body.clear();
                 }
                 assert!(pipe.pending.is_empty());
             }

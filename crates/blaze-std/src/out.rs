@@ -3,7 +3,10 @@
 //! [`Out`]: [`Io::out`] for standard output, [`Io::err`] for standard error, two capabilities
 //! of one type, so a function that takes `&Out` writes where its caller chose.
 //!
-//! **One way to say something.** [`Out::line`] writes a value and a line feed, [`Out::write`]
+//! [`Out::print`] and [`Out::println`] validate a [`crate::fmt`] template against its arguments
+//! before writing. Both return [`crate::fmt::PrintError`] on failure.
+//!
+//! [`Out::line`] writes a value and a line feed, [`Out::write`]
 //! a value alone; the value is anything that is a [`Show`] (blaze-text's human form, written
 //! straight into the buffer), so text, numbers and formatted text are the same call and none
 //! allocates. Text goes into the buffer as it is, with no formatter between: a hello world
@@ -61,6 +64,7 @@ use core::fmt;
 
 use blaze_text::Show;
 
+pub use crate::fmt::{print, println};
 use crate::{Stopped, cx::Cx, io::Io};
 
 /// The most bytes one `line` or `write` formats on the stack before appending them to the
@@ -239,6 +243,42 @@ impl Out {
         self.stream
     }
 
+    /// Write a validated template and its arguments through the same buffer as [`Out::write`].
+    pub fn print<A: crate::fmt::FmtArgs, F: crate::fmt::FmtInput<A>>(
+        &self,
+        cx: &Cx,
+        fmt: F,
+        args: A,
+    ) -> Result<(), crate::fmt::PrintError> {
+        self.print_with_suffix(cx, fmt, args, "")
+    }
+
+    /// As [`Out::print`], with a line feed after a successful render.
+    pub fn println<A: crate::fmt::FmtArgs, F: crate::fmt::FmtInput<A>>(
+        &self,
+        cx: &Cx,
+        fmt: F,
+        args: A,
+    ) -> Result<(), crate::fmt::PrintError> {
+        self.print_with_suffix(cx, fmt, args, "\n")
+    }
+
+    fn print_with_suffix<A: crate::fmt::FmtArgs, F: crate::fmt::FmtInput<A>>(
+        &self,
+        cx: &Cx,
+        fmt: F,
+        args: A,
+        suffix: &str,
+    ) -> Result<(), crate::fmt::PrintError> {
+        let template = fmt.validate_for_args()?;
+        let mut held = Held::new(self, cx);
+        let rendered = crate::fmt::render(&mut held, template, &args)
+            .and_then(|()| fmt::Write::write_str(&mut held, suffix));
+        // A sink failure also stops the formatter. Recover its original cause first.
+        held.end()?;
+        rendered.map_err(|fmt::Error| crate::fmt::PrintError::Write)
+    }
+
     /// `what` and a line feed, appended to the stream's buffer at once when they are at most
     /// [`HELD`] bytes (the module's doc says when the buffer is written).
     pub fn line(&self, cx: &Cx, what: impl Show) -> Result<(), OutError> {
@@ -404,13 +444,13 @@ impl<'a> Held<'a> {
     /// because this is on the hosted hello's path and every helper is one more function the
     /// new compiler must build (ladder README, "What the hosted hello executes").
     fn hand(&mut self, end: bool) {
-        if let None = self.failed
-            && (self.len > 0 || (end && self.handed))
-        {
-            if let Err(error) = self.out.hand(self.cx, &self.bytes[..self.len], end) {
-                self.failed = Some(error);
+        if let None = self.failed {
+            if self.len > 0 || (end && self.handed) {
+                if let Err(error) = self.out.hand(self.cx, &self.bytes[..self.len], end) {
+                    self.failed = Some(error);
+                }
+                self.handed = true;
             }
-            self.handed = true;
         }
         self.len = 0;
     }
@@ -496,13 +536,17 @@ fn chains_say_what_format_says() {
     use blaze_sim::{Broke, Config, Tape};
     use blaze_text::Writes as _;
 
-    let written = |io: &Io| io.script(|host| host.out.clone()).expect("a simulated world");
+    let written = |io: &Io| io.script(|host| host.out.clone());
     blaze_sim::check(Config::cases(200), |tape: &Tape| {
         let n = tape.next_u64("n");
         let x = tape.f64("x");
         let word = *tape.one_of(&["", "a", "naïve", "0123456789abcdef"], "word");
-        let times = tape.below(3 * HELD as u64 / 16, "times");
-        let long = word.repeat(usize::try_from(times).unwrap_or(0));
+        let held = u64::try_from(HELD)
+            .map_err(|_| Broke::Harness("buffer size exceeds u64".into()))?;
+        let times = tape.below(3 * held / 16, "times");
+        let repeats = usize::try_from(times)
+            .map_err(|_| Broke::Harness("repeat count exceeds usize".into()))?;
+        let long = word.repeat(repeats);
         let (chain, format) = (Io::sim(1), Io::sim(1));
         let (cx_chain, cx_format) = (chain.cx(core::time::Duration::from_secs(60), crate::mem::TASK_FRAME), format.cx(core::time::Duration::from_secs(60), crate::mem::TASK_FRAME));
         let (Ok(cx_chain), Ok(cx_format)) = (cx_chain, cx_format) else {
@@ -520,12 +564,15 @@ fn chains_say_what_format_says() {
         if let (Err(error), _) | (_, Err(error)) = (said, formatted) {
             return Err(Broke::Harness(alloc::format!("a write failed: {error}")));
         }
-        match written(&chain) == written(&format) {
+        let (Some(chained), Some(formatted)) = (written(&chain), written(&format)) else {
+            return Err(Broke::Harness("expected simulated worlds".into()));
+        };
+        match chained == formatted {
             true => Ok(()),
             false => Err(Broke::Oracle(alloc::format!(
                 "line_with wrote {:?}; line wrote {:?}",
-                String::from_utf8_lossy(&written(&chain)),
-                String::from_utf8_lossy(&written(&format))
+                String::from_utf8_lossy(&chained),
+                String::from_utf8_lossy(&formatted)
             ))),
         }
     });

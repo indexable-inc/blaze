@@ -56,30 +56,37 @@ pub fn adler32(bytes: &[u8]) -> u32 {
 /// `k` zero bytes, made as the crate compiles.
 const TABLES: [[u32; 256]; 8] = crc_tables();
 
+const fn crc_entry(mut c: u32, zeros: u32) -> u32 {
+    let mut bits = 8 * (zeros + 1);
+    while bits > 0 {
+        c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        bits -= 1;
+    }
+    c
+}
+
 const fn crc_tables() -> [[u32; 256]; 8] {
     let mut tables = [[0u32; 256]; 8];
-    let mut n = 0;
-    while n < 256 {
-        let mut c = n as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            k += 1;
+    let mut rows: &mut [[u32; 256]] = &mut tables;
+    let mut zeros = 0;
+    while let [row, tail @ ..] = rows {
+        let mut slots: &mut [u32] = row;
+        let mut byte = 0;
+        while let [slot, rest @ ..] = slots {
+            *slot = crc_entry(byte, zeros);
+            byte += 1;
+            slots = rest;
         }
-        tables[0][n] = c;
-        n += 1;
-    }
-    let mut n = 0;
-    while n < 256 {
-        let mut k = 1;
-        while k < 8 {
-            let prev = tables[k - 1][n];
-            tables[k][n] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
-            k += 1;
-        }
-        n += 1;
+        zeros += 1;
+        rows = tail;
     }
     tables
+}
+
+#[inline]
+fn crc_lookup(row: &[u32; 256], byte: u8, zeros: u32) -> u32 {
+    // A u8 spans exactly a row. The polynomial defines the value for every byte.
+    row.get(usize::from(byte)).copied().unwrap_or_else(|| crc_entry(u32::from(byte), zeros))
 }
 
 /// A running CRC-32.
@@ -97,23 +104,24 @@ impl Crc32 {
 
     /// `bytes` added, eight at a time.
     pub fn update(&mut self, bytes: &[u8]) {
-        let t = &TABLES;
+        let [t0, t1, t2, t3, t4, t5, t6, t7] = &TABLES;
         let mut c = self.state;
-        let mut words = bytes.chunks_exact(8);
-        for w in &mut words {
-            let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ c;
-            let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
-            c = t[7][usize::from(lo as u8)]
-                ^ t[6][usize::from((lo >> 8) as u8)]
-                ^ t[5][usize::from((lo >> 16) as u8)]
-                ^ t[4][usize::from((lo >> 24) as u8)]
-                ^ t[3][usize::from(hi as u8)]
-                ^ t[2][usize::from((hi >> 8) as u8)]
-                ^ t[1][usize::from((hi >> 16) as u8)]
-                ^ t[0][usize::from((hi >> 24) as u8)];
+        let mut tail = bytes;
+        while let &[a, b, d, e, f, g, h, i, ref rest @ ..] = tail {
+            let [a, b, d, e] = (u32::from_le_bytes([a, b, d, e]) ^ c).to_le_bytes();
+            c = crc_lookup(t7, a, 7)
+                ^ crc_lookup(t6, b, 6)
+                ^ crc_lookup(t5, d, 5)
+                ^ crc_lookup(t4, e, 4)
+                ^ crc_lookup(t3, f, 3)
+                ^ crc_lookup(t2, g, 2)
+                ^ crc_lookup(t1, h, 1)
+                ^ crc_lookup(t0, i, 0);
+            tail = rest;
         }
-        for &byte in words.remainder() {
-            c = (c >> 8) ^ t[0][usize::from((c as u8) ^ byte)];
+        for &byte in tail {
+            let [low, ..] = c.to_le_bytes();
+            c = (c >> 8) ^ crc_lookup(t0, low ^ byte, 0);
         }
         self.state = c;
     }

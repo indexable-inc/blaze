@@ -106,27 +106,27 @@ typedef struct Option__str {
     } data;
 } Option__str;
 
-typedef struct MbClosure_1 {
+typedef struct MbClosure_2 {
     Option__str rest;
-} MbClosure_1;
+} MbClosure_2;
 
-typedef struct Option__MbClosure_1 {
+typedef struct Option__MbClosure_2 {
     uint32_t tag;
     union {
         uint8_t _empty;
         struct {
-            MbClosure_1 _0;
+            MbClosure_2 _0;
         } Some;
     } data;
-} Option__MbClosure_1;
+} Option__MbClosure_2;
 
-extern Option__usize mb_fn_line_break_len(MbSliceConst_u8 rest);
-extern bool mb_fn_is_bare_cr(MbSliceConst_u8 rest);
-extern bool mb_fn_has_bare_cr(MbSliceConst_u8 text, Range__usize range);
-extern bool mb_fn_has_cr(MbSliceConst_u8 text);
-extern MbClosure_1 mb_fn_without_break_crs(MbStrSlice text);
-extern MbStrSlice mb_fn_line_comment_text(MbStrSlice token, bool followed_by_lf);
-extern Option__MbClosure_1 mb_fn_doc_comment_value(MbStrSlice token, bool followed_by_lf);
+extern Option__usize mb_fn_line_break__line_break_len(MbSliceConst_u8 rest);
+extern bool mb_fn_line_break__is_bare_cr(MbSliceConst_u8 rest);
+extern bool mb_fn_line_break__has_bare_cr(MbSliceConst_u8 text, Range__usize range);
+extern bool mb_fn_line_break__has_cr(MbSliceConst_u8 text);
+extern MbClosure_2 mb_fn_line_break__without_break_crs(MbStrSlice text);
+extern MbStrSlice mb_fn_line_break__line_comment_text(MbStrSlice token, bool followed_by_lf);
+extern Option__MbClosure_2 mb_fn_line_break__doc_comment_value(MbStrSlice token, bool followed_by_lf);
 
 #define CHECK(cond, msg)                                                           \
     do {                                                                           \
@@ -364,51 +364,51 @@ static int test_line_break(void) {
     Option__usize opt;
     Range__usize rng;
     MbStrSlice comm;
-    Option__MbClosure_1 doc_opt;
+    Option__MbClosure_2 doc_opt;
 
-    opt = mb_fn_line_break_len(make_u8_slice(lf, 2u));
+    opt = mb_fn_line_break__line_break_len(make_u8_slice(lf, 2u));
     CHECK(opt.tag == 1u && opt.data.Some._0 == 1u, "line_break_len(LF) == Some(1)");
-    opt = mb_fn_line_break_len(make_u8_slice(crlf, 3u));
+    opt = mb_fn_line_break__line_break_len(make_u8_slice(crlf, 3u));
     CHECK(opt.tag == 1u && opt.data.Some._0 == 2u, "line_break_len(CRLF) == Some(2)");
-    opt = mb_fn_line_break_len(make_u8_slice(bare_cr, 2u));
+    opt = mb_fn_line_break__line_break_len(make_u8_slice(bare_cr, 2u));
     CHECK(opt.tag == 0u, "line_break_len(bare CR) == None");
-    opt = mb_fn_line_break_len(make_u8_slice(plain, 0u));
+    opt = mb_fn_line_break__line_break_len(make_u8_slice(plain, 0u));
     CHECK(opt.tag == 0u, "line_break_len(empty) == None");
 
-    CHECK(mb_fn_is_bare_cr(make_u8_slice(bare_cr, 2u)), "is_bare_cr('\\rx') == true");
-    CHECK(mb_fn_is_bare_cr(make_u8_slice(single_cr, 1u)), "is_bare_cr('\\r') == true");
-    CHECK(!mb_fn_is_bare_cr(make_u8_slice(crlf, 3u)), "is_bare_cr('\\r\\nx') == false");
-    CHECK(!mb_fn_is_bare_cr(make_u8_slice(plain, 4u)), "is_bare_cr('abcd') == false");
+    CHECK(mb_fn_line_break__is_bare_cr(make_u8_slice(bare_cr, 2u)), "is_bare_cr('\\rx') == true");
+    CHECK(mb_fn_line_break__is_bare_cr(make_u8_slice(single_cr, 1u)), "is_bare_cr('\\r') == true");
+    CHECK(!mb_fn_line_break__is_bare_cr(make_u8_slice(crlf, 3u)), "is_bare_cr('\\r\\nx') == false");
+    CHECK(!mb_fn_line_break__is_bare_cr(make_u8_slice(plain, 4u)), "is_bare_cr('abcd') == false");
 
-    CHECK(mb_fn_has_cr(make_u8_slice(crlf, 3u)), "has_cr(crlf) == true");
-    CHECK(!mb_fn_has_cr(make_u8_slice(plain, 4u)), "has_cr(plain) == false");
+    CHECK(mb_fn_line_break__has_cr(make_u8_slice(crlf, 3u)), "has_cr(crlf) == true");
+    CHECK(!mb_fn_line_break__has_cr(make_u8_slice(plain, 4u)), "has_cr(plain) == false");
 
     rng.start = 0u;
     rng.end = 3u;
-    CHECK(!mb_fn_has_bare_cr(make_u8_slice(mixed, 6u), rng), "has_bare_cr(a\\r\\n) == false");
+    CHECK(!mb_fn_line_break__has_bare_cr(make_u8_slice(mixed, 6u), rng), "has_bare_cr(a\\r\\n) == false");
     rng.start = 0u;
     rng.end = 2u;
-    CHECK(!mb_fn_has_bare_cr(make_u8_slice(mixed, 6u), rng), "has_bare_cr(a\\r before \\n) == false");
+    CHECK(!mb_fn_line_break__has_bare_cr(make_u8_slice(mixed, 6u), rng), "has_bare_cr(a\\r before \\n) == false");
     rng.start = 0u;
     rng.end = 6u;
-    CHECK(mb_fn_has_bare_cr(make_u8_slice(mixed, 6u), rng), "has_bare_cr(mixed with bare \\r) == true");
+    CHECK(mb_fn_line_break__has_bare_cr(make_u8_slice(mixed, 6u), rng), "has_bare_cr(mixed with bare \\r) == true");
 
-    comm = mb_fn_line_comment_text(make_str_slice("// hi\r"), true);
+    comm = mb_fn_line_break__line_comment_text(make_str_slice("// hi\r"), true);
     CHECK(comm.len == 5u && memcmp(comm.ptr, "// hi", 5u) == 0, "line_comment_text strips CR before LF");
-    comm = mb_fn_line_comment_text(make_str_slice("// hi\r"), false);
+    comm = mb_fn_line_break__line_comment_text(make_str_slice("// hi\r"), false);
     CHECK(comm.len == 6u && memcmp(comm.ptr, "// hi\r", 6u) == 0, "line_comment_text keeps bare CR");
 
-    doc_opt = mb_fn_doc_comment_value(make_str_slice("/// hello\r"), true);
+    doc_opt = mb_fn_line_break__doc_comment_value(make_str_slice("/// hello\r"), true);
     CHECK(doc_opt.tag == 1u && doc_opt.data.Some._0.rest.tag == 1u &&
           doc_opt.data.Some._0.rest.data.Some._0.len == 6u &&
           memcmp(doc_opt.data.Some._0.rest.data.Some._0.ptr, " hello", 6u) == 0,
           "doc_comment_value('/// hello\\r', true)");
-    doc_opt = mb_fn_doc_comment_value(make_str_slice("/** hi */"), false);
+    doc_opt = mb_fn_line_break__doc_comment_value(make_str_slice("/** hi */"), false);
     CHECK(doc_opt.tag == 1u && doc_opt.data.Some._0.rest.tag == 1u &&
           doc_opt.data.Some._0.rest.data.Some._0.len == 4u &&
           memcmp(doc_opt.data.Some._0.rest.data.Some._0.ptr, " hi ", 4u) == 0,
           "doc_comment_value('/** hi */', false)");
-    doc_opt = mb_fn_doc_comment_value(make_str_slice("/*"), false);
+    doc_opt = mb_fn_line_break__doc_comment_value(make_str_slice("/*"), false);
     CHECK(doc_opt.tag == 0u, "doc_comment_value('/*', false) == None");
     return 0;
 }

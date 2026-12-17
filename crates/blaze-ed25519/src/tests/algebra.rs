@@ -131,31 +131,36 @@ fn the_constants_are_their_definitions() {
     assert!(next[8] >= 1 && !(next[8] == 1 && next[..8].iter().all(|&x| x == 0)), "(MU + 1) L > 2^512");
     // L is 2^252 + 27742317777372353535851937790883648493.
     let c: u128 = 27_742_317_777_372_353_535_851_937_790_883_648_493;
-    assert_eq!(L, [c as u64, (c >> 64) as u64, 0, 1 << 60]);
+    assert_eq!(L, [low_limb(c), low_limb(c >> 64), 0, 1 << 60]);
+}
+
+fn low_limb(value: u128) -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = value.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 fn mul_wide(a: &[u64; 5], b: &[u64; 4]) -> [u64; 9] {
     let mut out = [0u128; 10];
     for i in 0..5 {
         for j in 0..4 {
-            let product = a[i] as u128 * b[j] as u128;
-            out[i + j] += product & u64::MAX as u128;
+            let product = u128::from(a[i]) * u128::from(b[j]);
+            out[i + j] += product & u128::from(u64::MAX);
             out[i + j + 1] += product >> 64;
         }
     }
     for i in 0..9 {
         out[i + 1] += out[i] >> 64;
-        out[i] &= u64::MAX as u128;
+        out[i] &= u128::from(u64::MAX);
     }
-    std::array::from_fn(|i| out[i] as u64)
+    core::array::from_fn(|i| low_limb(out[i]))
 }
 
 fn add_wide(a: &[u64; 9], b: &[u64; 4]) -> [u64; 9] {
     let mut out = *a;
     let mut carry = 0u128;
     for i in 0..9 {
-        let sum = out[i] as u128 + if i < 4 { b[i] as u128 } else { 0 } + carry;
-        out[i] = sum as u64;
+        let sum = u128::from(out[i]) + if i < 4 { u128::from(b[i]) } else { 0 } + carry;
+        out[i] = low_limb(sum);
         carry = sum >> 64;
     }
     out
@@ -170,14 +175,17 @@ fn slow_reduce(bytes: &[u8; 64]) -> [u64; 4] {
         for i in (1..5).rev() {
             rem[i] = rem[i] << 1 | rem[i - 1] >> 63;
         }
-        rem[0] = rem[0] << 1 | incoming as u64;
+        rem[0] = rem[0] << 1 | u64::from(incoming);
         let l = [L[0], L[1], L[2], L[3], 0];
-        let at_least = (0..5).rev().find(|&i| rem[i] != l[i]).is_none_or(|i| rem[i] > l[i]);
+        let at_least = match (0..5).rev().find(|&i| rem[i] != l[i]) {
+            Some(i) => rem[i] > l[i],
+            None => true,
+        };
         if at_least {
             let mut borrow = 0u128;
             for i in 0..5 {
-                let d = rem[i] as u128 + (1u128 << 64) - l[i] as u128 - borrow;
-                rem[i] = d as u64;
+                let d = u128::from(rem[i]) + (1u128 << 64) - u128::from(l[i]) - borrow;
+                rem[i] = low_limb(d);
                 borrow = u128::from(d >> 64 == 0);
             }
         }

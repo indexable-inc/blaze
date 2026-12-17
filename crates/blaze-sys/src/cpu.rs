@@ -17,84 +17,92 @@
 //! The bit-by-bit mappings ([`CpuFeatures::from_hwcap`], [`CpuFeatures::from_cpuid`]) are pure
 //! and built on every target, so their tests run on every host.
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
 use core::ffi::CStr;
 
 use crate::Errno;
 
-flag_set! {
-    /// The CPU features the bottom dispatches on. One type for both architectures: a bit of the
-    /// other one is never set.
-    CpuFeatures: u64 {
-        /// x86-64 `SSSE3`.
-        SSSE3 = 1 << 0;
-        /// x86-64 `SSE4.1`.
-        SSE41 = 1 << 1;
-        /// x86-64 `SSE4.2`: its `CRC32` instruction is CRC-32C.
-        SSE42 = 1 << 2;
-        /// x86-64 `PCLMULQDQ`.
-        PCLMULQDQ = 1 << 3;
-        /// x86-64 `AES-NI`.
-        AES_NI = 1 << 4;
-        /// x86-64 `POPCNT`.
-        POPCNT = 1 << 5;
-        /// x86-64 `AVX`, its registers saved by the OS.
-        AVX = 1 << 6;
-        /// x86-64 `AVX2`, its registers saved by the OS.
-        AVX2 = 1 << 7;
-        /// x86-64 `FMA`, its registers saved by the OS.
-        FMA = 1 << 8;
-        /// x86-64 `BMI1`.
-        BMI1 = 1 << 9;
-        /// x86-64 `BMI2`.
-        BMI2 = 1 << 10;
-        /// x86-64 SHA extensions (`SHA-NI`).
-        SHA_NI = 1 << 11;
-        /// x86-64 `AVX512F`, its registers saved by the OS.
-        AVX512F = 1 << 12;
-        /// x86-64 `AVX512VL`, its registers saved by the OS: blake3's 512-bit lanes need it
-        /// beside `AVX512F`.
-        AVX512VL = 1 << 13;
-        /// x86-64 `AVX512BW`.
-        AVX512BW = 1 << 14;
-        /// x86-64 `AVX512DQ`.
-        AVX512DQ = 1 << 15;
-        /// x86-64 `VAES`.
-        VAES = 1 << 16;
-        /// x86-64 `VPCLMULQDQ`.
-        VPCLMULQDQ = 1 << 17;
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CpuFeaturesDomain {}
 
-        /// aarch64 Advanced SIMD (NEON): mandatory in Armv8-A, always set on aarch64.
-        NEON = 1 << 32;
-        /// aarch64 `FEAT_AES`.
-        AES = 1 << 33;
-        /// aarch64 `FEAT_PMULL`.
-        PMULL = 1 << 34;
-        /// aarch64 `FEAT_SHA1`.
-        SHA1 = 1 << 35;
-        /// aarch64 `FEAT_SHA256` (`sha2` in Rust's names).
-        SHA2 = 1 << 36;
-        /// aarch64 `FEAT_SHA3`.
-        SHA3 = 1 << 37;
-        /// aarch64 `FEAT_SHA512`.
-        SHA512 = 1 << 38;
-        /// aarch64 `FEAT_CRC32`.
-        CRC32 = 1 << 39;
-        /// aarch64 `FEAT_LSE` (the atomics).
-        LSE = 1 << 40;
-        /// aarch64 `FEAT_SVE`.
-        SVE = 1 << 41;
-        /// aarch64 `FEAT_SVE2`.
-        SVE2 = 1 << 42;
-        /// aarch64 `FEAT_SVE_AES`.
-        SVE_AES = 1 << 43;
-        /// aarch64 `FEAT_SVE_PMULL128`.
-        SVE_PMULL = 1 << 44;
-        /// aarch64 `FEAT_SVE_SHA3`.
-        SVE_SHA3 = 1 << 45;
-        /// aarch64 `FEAT_SVE_BITPerm`.
-        SVE_BITPERM = 1 << 46;
-    }
+impl crate::flags::Domain for CpuFeaturesDomain {
+    const NAME: &'static str = "CpuFeatures";
+}
+
+/// The CPU features the bottom dispatches on. One type for both architectures: a bit of the
+/// other one is never set.
+pub type CpuFeatures = crate::flags::Flags<u64, CpuFeaturesDomain>;
+
+impl CpuFeatures {
+    /// x86-64 `SSSE3`.
+    pub const SSSE3: Self = Self::from_bits(1 << 0);
+    /// x86-64 `SSE4.1`.
+    pub const SSE41: Self = Self::from_bits(1 << 1);
+    /// x86-64 `SSE4.2`: its `CRC32` instruction is CRC-32C.
+    pub const SSE42: Self = Self::from_bits(1 << 2);
+    /// x86-64 `PCLMULQDQ`.
+    pub const PCLMULQDQ: Self = Self::from_bits(1 << 3);
+    /// x86-64 `AES-NI`.
+    pub const AES_NI: Self = Self::from_bits(1 << 4);
+    /// x86-64 `POPCNT`.
+    pub const POPCNT: Self = Self::from_bits(1 << 5);
+    /// x86-64 `AVX`, its registers saved by the OS.
+    pub const AVX: Self = Self::from_bits(1 << 6);
+    /// x86-64 `AVX2`, its registers saved by the OS.
+    pub const AVX2: Self = Self::from_bits(1 << 7);
+    /// x86-64 `FMA`, its registers saved by the OS.
+    pub const FMA: Self = Self::from_bits(1 << 8);
+    /// x86-64 `BMI1`.
+    pub const BMI1: Self = Self::from_bits(1 << 9);
+    /// x86-64 `BMI2`.
+    pub const BMI2: Self = Self::from_bits(1 << 10);
+    /// x86-64 SHA extensions (`SHA-NI`).
+    pub const SHA_NI: Self = Self::from_bits(1 << 11);
+    /// x86-64 `AVX512F`, its registers saved by the OS.
+    pub const AVX512F: Self = Self::from_bits(1 << 12);
+    /// x86-64 `AVX512VL`, its registers saved by the OS: blake3's 512-bit lanes need it
+    /// beside `AVX512F`.
+    pub const AVX512VL: Self = Self::from_bits(1 << 13);
+    /// x86-64 `AVX512BW`.
+    pub const AVX512BW: Self = Self::from_bits(1 << 14);
+    /// x86-64 `AVX512DQ`.
+    pub const AVX512DQ: Self = Self::from_bits(1 << 15);
+    /// x86-64 `VAES`.
+    pub const VAES: Self = Self::from_bits(1 << 16);
+    /// x86-64 `VPCLMULQDQ`.
+    pub const VPCLMULQDQ: Self = Self::from_bits(1 << 17);
+
+    /// aarch64 Advanced SIMD (NEON): mandatory in Armv8-A, always set on aarch64.
+    pub const NEON: Self = Self::from_bits(1 << 32);
+    /// aarch64 `FEAT_AES`.
+    pub const AES: Self = Self::from_bits(1 << 33);
+    /// aarch64 `FEAT_PMULL`.
+    pub const PMULL: Self = Self::from_bits(1 << 34);
+    /// aarch64 `FEAT_SHA1`.
+    pub const SHA1: Self = Self::from_bits(1 << 35);
+    /// aarch64 `FEAT_SHA256` (`sha2` in Rust's names).
+    pub const SHA2: Self = Self::from_bits(1 << 36);
+    /// aarch64 `FEAT_SHA3`.
+    pub const SHA3: Self = Self::from_bits(1 << 37);
+    /// aarch64 `FEAT_SHA512`.
+    pub const SHA512: Self = Self::from_bits(1 << 38);
+    /// aarch64 `FEAT_CRC32`.
+    pub const CRC32: Self = Self::from_bits(1 << 39);
+    /// aarch64 `FEAT_LSE` (the atomics).
+    pub const LSE: Self = Self::from_bits(1 << 40);
+    /// aarch64 `FEAT_SVE`.
+    pub const SVE: Self = Self::from_bits(1 << 41);
+    /// aarch64 `FEAT_SVE2`.
+    pub const SVE2: Self = Self::from_bits(1 << 42);
+    /// aarch64 `FEAT_SVE_AES`.
+    pub const SVE_AES: Self = Self::from_bits(1 << 43);
+    /// aarch64 `FEAT_SVE_PMULL128`.
+    pub const SVE_PMULL: Self = Self::from_bits(1 << 44);
+    /// aarch64 `FEAT_SVE_SHA3`.
+    pub const SVE_SHA3: Self = Self::from_bits(1 << 45);
+    /// aarch64 `FEAT_SVE_BITPerm`.
+    pub const SVE_BITPERM: Self = Self::from_bits(1 << 46);
 }
 
 /// Why [`CpuFeatures::detect`] could not say.
@@ -216,11 +224,13 @@ impl CpuFeatures {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn from_cpuid(words: Cpuid) -> CpuFeatures {
-        let (ecx1, ebx7, ecx7) = (words.leaf1_ecx as u64, words.leaf7_ebx as u64, words.leaf7_ecx as u64);
+        let ecx1 = crate::u32_to_u64(words.leaf1_ecx);
+        let ebx7 = crate::u32_to_u64(words.leaf7_ebx);
+        let ecx7 = crate::u32_to_u64(words.leaf7_ecx);
         let mut found = pick(ecx1, &LEAF1_ECX).with(pick(ebx7, &LEAF7_EBX));
         let xcr0 = match words.xcr0 {
             Some(xcr0) if words.leaf1_ecx & OSXSAVE != 0 => xcr0,
-            _ => 0,
+            Some(_) | None => 0,
         };
         if xcr0 & 0b110 == 0b110 {
             found = found.with(pick(ecx1, &LEAF1_ECX_AVX)).with(pick(ebx7, &LEAF7_EBX_AVX)).with(pick(ecx7, &LEAF7_ECX_AVX));
@@ -310,14 +320,14 @@ impl CpuFeatures {
     pub fn detect() -> Result<CpuFeatures, CpuError> {
         /// The `hw.optional` names of each feature (sys/sysctl.h's `hw.optional.arm.*`).
         const NAMES: [(&CStr, CpuFeatures); 8] = [
-            (c"hw.optional.arm.FEAT_AES", CpuFeatures::AES),
-            (c"hw.optional.arm.FEAT_PMULL", CpuFeatures::PMULL),
-            (c"hw.optional.arm.FEAT_SHA1", CpuFeatures::SHA1),
-            (c"hw.optional.arm.FEAT_SHA256", CpuFeatures::SHA2),
-            (c"hw.optional.arm.FEAT_SHA512", CpuFeatures::SHA512),
-            (c"hw.optional.arm.FEAT_SHA3", CpuFeatures::SHA3),
-            (c"hw.optional.arm.FEAT_LSE", CpuFeatures::LSE),
-            (c"hw.optional.armv8_crc32", CpuFeatures::CRC32),
+            (crate::cstr_from_nul(b"hw.optional.arm.FEAT_AES\0"), CpuFeatures::AES),
+            (crate::cstr_from_nul(b"hw.optional.arm.FEAT_PMULL\0"), CpuFeatures::PMULL),
+            (crate::cstr_from_nul(b"hw.optional.arm.FEAT_SHA1\0"), CpuFeatures::SHA1),
+            (crate::cstr_from_nul(b"hw.optional.arm.FEAT_SHA256\0"), CpuFeatures::SHA2),
+            (crate::cstr_from_nul(b"hw.optional.arm.FEAT_SHA512\0"), CpuFeatures::SHA512),
+            (crate::cstr_from_nul(b"hw.optional.arm.FEAT_SHA3\0"), CpuFeatures::SHA3),
+            (crate::cstr_from_nul(b"hw.optional.arm.FEAT_LSE\0"), CpuFeatures::LSE),
+            (crate::cstr_from_nul(b"hw.optional.armv8_crc32\0"), CpuFeatures::CRC32),
         ];
         let mut found = CpuFeatures::NEON;
         for (name, feature) in NAMES {
@@ -431,7 +441,6 @@ impl CpuFeatures {
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[allow(unsafe_code, reason = "CPUID and XGETBV: `xgetbv` runs only once CPUID says the OS enabled it")]
 mod x86 {
     use super::{Cpuid, OSXSAVE};
     use core::arch::x86_64::{__cpuid, __cpuid_count};
@@ -440,16 +449,14 @@ mod x86 {
     #[blaze::noalloc(trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never allocates")]
     #[blaze::nopanic(trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never panics")]
     pub(super) fn cpuid() -> Cpuid {
-        // SAFETY: CPUID exists on every x86-64 CPU, and leaf 0 says the highest leaf; leaf 7 is
-        // read only at or below it. (`allow`: newer `core`s mark CPUID safe.)
-        #[allow(unused_unsafe)]
-        let (leaf1, leaf7) = unsafe {
-            let highest = __cpuid(0).eax;
-            (__cpuid(1), if highest >= 7 { Some(__cpuid_count(7, 0)) } else { None })
-        };
-        let xcr0 = if leaf1.ecx & OSXSAVE != 0 {
-            // SAFETY: OSXSAVE is set, so XGETBV is enabled and XCR0 (register 0) readable.
-            Some(unsafe { xcr0() })
+        let highest = __cpuid(0).eax;
+        let leaf1 = __cpuid(1);
+        let leaf7 = if highest >= 7 { Some(__cpuid_count(7, 0)) } else { None };
+        const XSAVE: u32 = 1 << 26;
+        let xcr0 = if leaf1.ecx & (XSAVE | OSXSAVE) == (XSAVE | OSXSAVE) {
+            // SAFETY: CPUID confirms the intrinsic's xsave feature and OS enablement.
+            // XCR0 (index zero) is always readable with both bits set.
+            Some(unsafe { core::arch::x86_64::_xgetbv(0) })
         } else {
             None
         };
@@ -460,22 +467,11 @@ mod x86 {
             xcr0,
         }
     }
-
-    /// XCR0 by `xgetbv`, which needs the `xsave` target feature enabled for the call.
-    ///
-    /// # Safety
-    ///
-    /// The CPU's OSXSAVE bit is set.
-    #[target_feature(enable = "xsave")]
-    unsafe fn xcr0() -> u64 {
-        // SAFETY: the caller checked OSXSAVE, and `xsave` is enabled in this function.
-        unsafe { core::arch::x86_64::_xgetbv(0) }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CpuFeatures, Cpuid, HWCAP, HWCAP2, OSXSAVE};
 
     /// Each HWCAP bit is the kernel's (libc's constants on the target that has them) and maps
     /// to its one feature; no other bit sets anything.
@@ -554,7 +550,8 @@ mod tests {
     fn detect_agrees_with_std() {
         // aarch64 Linux takes the process's facts; the test process's source is `/proc`.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        let found = CpuFeatures::detect(&crate::facts::Aux::from_proc().unwrap()).unwrap_or_else(|error| panic!("{error}"));
+        let found = CpuFeatures::detect(&crate::test_support::ok(crate::facts::Aux::from_proc()))
+            .unwrap_or_else(|error| panic!("{error}"));
         #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         let found = CpuFeatures::detect().unwrap_or_else(|error| panic!("{error}"));
         assert!(found.contains(CpuFeatures::built()), "{found:?} lacks the built {:?}", CpuFeatures::built());

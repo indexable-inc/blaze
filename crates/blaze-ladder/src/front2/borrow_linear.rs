@@ -9,13 +9,15 @@
 //! and summarised: its mark (`#[blaze::linear]`, `#[blaze::must_handle]`, `#[blaze::holds]`,
 //! [`super::super::heads::LinearMarks`]), and what each field holds, as kinds held at every
 //! instantiation and type arguments whose values it holds ([`Holds`]), a least fixed point
-//! over recursive types. `ManuallyDrop`, `PhantomData` and unions hold nothing; `Box` holds its
-//! argument; a struct's field holds no must-handle value (a move into a struct's field
+//! over recursive types. `ManuallyDrop`, `PhantomData` and union ADTs hold nothing.
+//! Structural unions carry their alternatives' obligations. Ordinary Drop guards own
+//! their fields' linear teardown. `Box` holds its argument. A struct's field holds no
+//! must-handle value (a move into a struct's field
 //! consumes the error). One read row per ADT, `BorrowAdt` with [`LINEAR_DETAIL`], its answer
 //! the summary's digest (rule 21).
 //!
 //! **Callees.** A callee is `Forgets` when it is `core::mem::forget`, `core::mem::drop`,
-//! `ManuallyDrop::new` or `Box::leak`; `Discriminates` for `Option::is_none` / `is_some`; or
+//! `ManuallyDrop::new` or `Box::leak`; `Discriminates` for Option and Result predicates; or
 //! `Generic { unmarked_input_params }` computed directly from `FnHead::{linear_type_params,
 //! consumes_params, qualifiers, inputs}` (zero hand-kept allow-tables: linear.md rule 4 / M5).
 //! Any generic callee taking an unmarked type parameter in an owned or `&mut`/`*mut` input
@@ -36,6 +38,7 @@
 //! **Asked past the gathering.** One the check asks about that has no answer is
 //! [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
+use core::cell::RefCell;
 use core::fmt::Write as _;
 
 use blaze_borrow::lower::linear::{
@@ -44,8 +47,10 @@ use blaze_borrow::lower::linear::{
 };
 use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
+use blaze_typeck::PNode as N;
 use blaze_typeck::StableHasher;
 
+use super::super::check::with_round_scratch;
 use super::super::drop_with::{self, CandidateBinding, ImplPattern, MultiResolveOutcome};
 use super::super::item_shown::ItemShown;
 use super::super::keys::{MemberKind, member_key_of};
@@ -61,11 +66,11 @@ const LINEAR_DOMAIN: &str = "blaze-ladder front2 borrow linear adt v1";
 const DROP_WITH_DOMAIN: &str = "blaze-ladder front2 borrow linear drop_with v1";
 
 /// The most ADTs one body's summaries reach (rule 18).
-const MOST_ADTS: usize = 4096;
+const MOST_ADTS: u32 = 4096;
 /// The most type nodes one walk visits (rule 18).
-const MOST_STEPS: usize = 1 << 16;
+const MOST_STEPS: u32 = 1 << 16;
 /// The most rounds of the summaries' fixed point (rule 18): each round adds a bit or stops.
-const MOST_ROUNDS: usize = 512;
+const MOST_ROUNDS: u32 = 512;
 
 struct Node {
     key: tc::ItemKey,
@@ -76,7 +81,7 @@ struct Node {
 }
 
 /// The answers the check reads, for one body.
-struct Summaries<'a> {
+pub(super) struct Summaries<'a> {
     nodes: Covariant<'a, Vec<Node>>,
     /// `(key, node)`, sorted by key.
     index: Covariant<'a, Vec<(tc::ItemKey, u32)>>,
@@ -88,15 +93,32 @@ struct Summaries<'a> {
     /// `(shape, start, len)` into `drop_with_patterns`, sorted by `shape`.
     drop_with_impls: Covariant<'a, Vec<(tc::Shape, u32, u32)>>,
     drop_with_patterns: Covariant<'a, Vec<ImplPattern>>,
+    scratch_error: core::cell::Cell<Option<&'static str>>,
     consumes: bool,
     linear_params: u64,
     consumes_params: u64,
 }
 
-impl Summaries<'_> {
+impl<'a> Summaries<'a> {
+    fn new(alloc: Alloc<'a>, consumes: bool, linear_params: u64, consumes_params: u64) -> Self {
+        Self {
+            nodes: Covariant::new(Vec::new(), alloc),
+            index: Covariant::new(Vec::new(), alloc),
+            variants: Covariant::new(Vec::new(), alloc),
+            fields: Covariant::new(Vec::new(), alloc),
+            callees: Covariant::new(Vec::new(), alloc),
+            drop_with_impls: Covariant::new(Vec::new(), alloc),
+            drop_with_patterns: Covariant::new(Vec::new(), alloc),
+            scratch_error: core::cell::Cell::new(None),
+            consumes,
+            linear_params,
+            consumes_params,
+        }
+    }
+
     fn node(&self, k: tc::ItemKey) -> Option<&Node> {
         let i = self.index.binary_search_by_key(&k, |&(x, _)| x).ok()?;
-        self.nodes.as_slice().get(self.index[i].1 as usize)
+        self.nodes.as_slice().get(blaze_own::blaze_int::idx(self.index.as_slice().get(i)?.1))
     }
 
     fn variant(&self, k: tc::ItemKey, v: u32) -> Option<(u32, u32)> {
@@ -104,15 +126,15 @@ impl Summaries<'_> {
         if v >= n {
             return None;
         }
-        self.variants.as_slice().get((start + v) as usize).copied()
+        self.variants.as_slice().get(blaze_own::blaze_int::idx(start.checked_add(v)?)).copied()
     }
 
     fn drop_with_for(&self, shape: tc::Shape) -> &[ImplPattern] {
         match self.drop_with_impls.binary_search_by_key(&shape, |&(sh, _, _)| sh) {
             Ok(i) => {
-                let (_, start, len) = self.drop_with_impls[i];
-                let s = start as usize;
-                let e = s.saturating_add(len as usize);
+                let Some(&(_, start, len)) = self.drop_with_impls.as_slice().get(i) else { return &[] };
+                let s = blaze_own::blaze_int::idx(start);
+                let e = s.saturating_add(blaze_own::blaze_int::idx(len));
                 self.drop_with_patterns.as_slice().get(s..e).unwrap_or(&[])
             }
             Err(_) => &[],
@@ -124,109 +146,217 @@ impl Summaries<'_> {
 /// multi-impl and structural composite `DropWith<C>` patterns cleanly.
 struct LinearView<'a, 's> {
     s: &'a Summaries<'a>,
+    regions: Option<super::CallRegions<'a>>,
+    using_params: &'a [tc::UsingParam],
     store_tys: tc::PTys<'s>,
-    alloc: Alloc<'a>,
+    resolution: RefCell<Option<blaze_mem::Frame>>,
 }
 
-impl<'a> LinearView<'a, '_> {
-    /// Whether `ty` (in `tys`) holds any linear value according to `self.s`.
-    fn ty_holds_linear(&self, tys: tc::PTys<'_>, ty: tc::PTy, depth: u32) -> bool {
-        if depth > 16 {
-            return false;
+/// Owned edges shared by gathering, field summaries and contextual teardown.
+/// Future output is produced by polling. Only the interior stores values.
+enum Payload<'a> {
+    Adt(tc::ItemKey, &'a [tc::PTy]),
+    Param(u32),
+    Parts(&'a [tc::PTy], Option<tc::PTy>),
+}
+
+fn payload<'a>(tys: tc::PTys<'a>, t: tc::PTy, through: bool) -> Result<Payload<'a>, ()> {
+    let list = |l| tys.list(l).map_err(|_| ());
+    Ok(match tys.node(t).map_err(|_| ())? {
+        N::Adt(k, args) => Payload::Adt(k, list(args)?),
+        N::Param(i) => Payload::Param(i),
+        N::Tuple(l) | N::Record(_, l) | N::Union(l) | N::Opaque(_, l) | N::Dynamic(l)
+        | N::ExTrait(_, l) | N::Closure { args: l, .. } | N::Coroutine { args: l, .. }
+        | N::Alias { args: l, .. } => Payload::Parts(list(l)?, None),
+        N::ExProj { args, term, .. } => Payload::Parts(list(args)?, Some(term)),
+        N::Array(e, _) | N::Slice(e) | N::Pat(e, _) | N::Future(_, _, e) => Payload::Parts(&[], Some(e)),
+        N::Ref(_, e) | N::Ptr(_, e) | N::OutRef(e) => Payload::Parts(&[], through.then_some(e)),
+        N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
+        | N::FnDef(..) | N::Infer | N::Error | N::ConstValue { .. } | N::ConstParam(_)
+        | N::ExAuto(_) | N::Foreign(_) | N::FnPtr(..) => Payload::Parts(&[], None),
+    })
+}
+
+struct CandidateTier<'a> {
+    bindings: &'a [CandidateBinding],
+    converted: bool,
+}
+
+const MAX_DROP_DEPTH: u32 = 16;
+
+fn held_argument(adt: LinearAdt, index: usize) -> bool {
+    adt.holder || adt.boxed || (index < 64 && adt.holds.args & (1u64 << index) != 0)
+}
+
+/// Replay one use per local at a join, plus a second use if any one path
+/// reads it after moving it. Only the caller knows whether that move is Copy.
+struct AlternativeUse {
+    local: u32,
+    moved_in: Option<usize>,
+    reused: bool,
+}
+
+fn alternatives(
+    count: usize,
+    used: &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>,
+    mut visit: impl FnMut(usize, &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>) -> Option<Result<(), LinearKind>>,
+) -> Option<Result<(), LinearKind>> using alloc: Alloc<'_> {
+    if count == 1 {
+        return visit(0, used);
+    }
+    let mut uses = guard(Vec::<AlternativeUse>::new(), alloc);
+    for branch in 0..count {
+        let result = visit(branch, &mut |local, consumes| {
+            if let Some(entry) = uses.0.iter_mut().find(|entry| entry.local == local) {
+                entry.reused |= entry.moved_in == Some(branch);
+                if consumes {
+                    entry.moved_in = Some(branch);
+                }
+            } else {
+                with alloc = alloc {
+                    uses.0.push(AlternativeUse { local, moved_in: consumes.then_some(branch), reused: false });
+                }
+            }
+            Ok(())
+        })?;
+        if let Err(kind) = result {
+            return Some(Err(kind));
         }
-        match tys.node(ty) {
-            Ok(tc::PNode::Adt(k, args)) => {
-                let Some(n) = self.s.node(k) else {
-                    return false;
-                };
-                if n.adt.mark == Mark::Linear || n.adt.holds.fixed & HOLDS_LINEAR != 0 {
-                    return true;
-                }
-                if n.adt.holds.args != 0
-                    && let Ok(list) = tys.list(args)
-                {
-                    for (j, &a) in list.iter().enumerate().take(64) {
-                        if n.adt.holds.args & (1u64 << j) != 0 && self.ty_holds_linear(tys, a, depth + 1) {
-                            return true;
-                        }
-                    }
-                }
-                false
+    }
+    for entry in uses.0.iter() {
+        if let Err(kind) = used(entry.local, entry.moved_in.is_some()) {
+            return Some(Err(kind));
+        }
+        if entry.reused {
+            if let Err(kind) = used(entry.local, false) {
+                return Some(Err(kind));
             }
-            Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l)) => {
-                tys.list(l).is_ok_and(|sl| sl.iter().any(|&e| self.ty_holds_linear(tys, e, depth + 1)))
+        }
+    }
+    Some(Ok(()))
+}
+
+impl LinearView<'_, '_> {
+    /// A negative answer skips teardown. Require a complete walk to give it.
+    fn ty_holds_linear(&self, tys: tc::PTys<'_>, ty: tc::PTy, depth: u32) -> bool {
+        if depth > MAX_DROP_DEPTH {
+            return true;
+        }
+        match payload(tys, ty, false) {
+            Ok(Payload::Adt(k, args)) => {
+                let Some(adt) = self.adt(k) else { return true };
+                adt.mark == Mark::Linear || adt.holds.fixed & HOLDS_LINEAR != 0
+                    || (args.len() > 64 && (adt.holder || adt.boxed || adt.holds.args != 0))
+                    || args.iter().enumerate().any(|(j, &arg)| {
+                        held_argument(adt, j) && self.ty_holds_linear(tys, arg, depth + 1)
+                    })
             }
-            Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => {
-                self.ty_holds_linear(tys, e, depth + 1)
-            }
-            _ => false,
+            Ok(Payload::Parts(args, term)) => args.iter().copied().chain(term)
+                .any(|arg| self.ty_holds_linear(tys, arg, depth + 1)),
+            Ok(Payload::Param(i)) => i >= 64 || self.s.linear_params & (1u64 << i) != 0,
+            Err(()) => true,
         }
     }
 
     /// Recursively resolves `DropWith<C>` (direct multi-impl or structural composite) for `ty` in
     /// `work_tys` against `candidates`.
-    fn resolve_ty_in_work(
+    fn resolve_ty_in_work<'a>(
         &self,
         work_tys: &mut tc::PortableTys<'a>,
         ty: tc::PTy,
-        candidates: &[CandidateBinding],
+        candidates: &[CandidateTier<'_>],
         scratch: &mut Vec<tc::drop_with::ScopeBinding>,
+        used: &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>,
         depth: u32,
-    ) -> Option<Result<(), LinearKind>> {
-        if depth > 16 {
+    ) -> Option<Result<(), LinearKind>> using alloc: Alloc<'a> {
+        if depth > MAX_DROP_DEPTH {
             return None;
         }
         let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
-        let mut needs = guard(Vec::new(), self.alloc);
-        with alloc = self.alloc {
-            drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
-        }
+        let mut needs = guard(Vec::new(), alloc);
+        drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
         if !needs.0.is_empty() {
-            let selected = with alloc = self.alloc {
-                drop_with::select_need_for_candidates(
-                    needs.0.as_slice(),
-                    candidates,
-                    self.store_tys,
-                    work_tys.view(),
-                    scratch,
-                )
-            };
-            let direct = match selected {
-                MultiResolveOutcome::Resolved { .. } => Ok(()),
-                MultiResolveOutcome::Missing => Err(LinearKind::DropWithMissing),
-                MultiResolveOutcome::Ambiguous { .. } => Err(LinearKind::DropWithAmbiguous),
-                MultiResolveOutcome::BlockedByBorrow { .. } => Err(LinearKind::DropWithBlockedByBorrow),
-                MultiResolveOutcome::Uninitialized { .. } => Err(LinearKind::DropWithUninitialized),
-            };
-            if let Err(k) = direct {
-                return Some(Err(k));
-            }
-            // Gate G4 parametric `#[blaze::holds]` / `Box<T>` container check: if the container
-            // carries `#[blaze::holds]` (or `Box`) and holds any linear element type argument `T`,
-            // verify that `T` ALSO satisfies `DropWith<C>` against the live context bindings (so
-            // `Vec<LinearNoDropWith>` is never silently dropped, while `Vec<u32>` stays normal and
-            // `Vec<Buf>` / `Vec<Vec<Buf>>` verify element teardown recursively).
-            if let Ok(tc::PNode::Adt(adt_k, args)) = work_tys.view().node(ty)
-                && let Some(n) = self.s.node(adt_k)
-                && (n.adt.holder || n.adt.boxed)
-            {
-                let mut elem_args = guard(Vec::new(), self.alloc);
-                if let Ok(list) = work_tys.view().list(args) {
-                    with alloc = self.alloc {
-                        elem_args.0.extend_from_slice(list);
+            // Resolve each leaf separately. A blocked or moved inner binding still shadows.
+            let mut binding = None;
+            for tier in candidates {
+                match drop_with::select_need_for_candidates(
+                    needs.0.as_slice(), tier.bindings, self.store_tys, work_tys.view(), scratch,
+                ) {
+                    MultiResolveOutcome::Resolved { need_idx, local } => {
+                        let &need = needs.0.as_slice().get(need_idx)?;
+                        let by_value = need.kind == drop_with::NeedKind::ByValue;
+                        binding = Some((local, by_value && !tier.converted, need));
+                        break;
                     }
-                }
-                for &arg in elem_args.0.iter() {
-                    if !self.ty_holds_linear(work_tys.view(), arg, 0) {
-                        continue;
-                    }
-                    match self.resolve_ty_in_work(work_tys, arg, candidates, scratch, depth + 1)? {
-                        Ok(()) => {}
-                        Err(k) => return Some(Err(k)),
-                    }
+                    MultiResolveOutcome::Missing => {}
+                    MultiResolveOutcome::Ambiguous { .. } => return Some(Err(LinearKind::DropWithAmbiguous)),
+                    MultiResolveOutcome::BlockedByBorrow { .. } => return Some(Err(LinearKind::DropWithBlockedByBorrow)),
+                    MultiResolveOutcome::Uninitialized { .. } => return Some(Err(LinearKind::DropWithUninitialized)),
                 }
             }
-            return Some(Ok(()));
+            let Some((local, consumes, selected)) = binding else { return Some(Err(LinearKind::DropWithMissing)) };
+            // A direct impl may delegate just one arm of Result<T, E>. Prove teardown
+            // for every held argument. These are proofs for one outer call, not
+            // additional calls that each move the same lexical context.
+            if let N::Adt(k, args) = work_tys.view().node(ty).ok()? {
+                let adt = self.adt(k)?;
+                let list = work_tys.view().list(args).ok()?;
+                if list.len() > 64 {
+                    return None;
+                }
+                let mut elems = guard(Vec::new(), alloc);
+                let mut held = 0u64;
+                for (j, &arg) in list.iter().enumerate() {
+                    if held_argument(adt, j) && self.ty_holds_linear(work_tys.view(), arg, 0) {
+                        held |= 1u64 << j;
+                        elems.0.push(arg);
+                    }
+                }
+                if held != 0 && !adt.holder && !adt.boxed && adt.mark != Mark::Linear {
+                    let patterns = lookup(tc::Shape::Adt(k));
+                    for pattern in patterns {
+                        let N::Adt(_, params) = self.store_tys.node(pattern.self_ty).ok()? else { return None };
+                        let params = self.store_tys.list(params).ok()?;
+                        let mut covered = true;
+                        for (j, &param) in params.iter().enumerate().take(64) {
+                            if held & (1u64 << j) != 0 && matches!(self.store_tys.node(param).ok()?, N::Param(_))
+                                && !pattern.delegates.contains(&Some(param))
+                            {
+                                covered = false;
+                                break;
+                            }
+                        }
+                        if covered {
+                            continue;
+                        }
+                        // A delegated need identifies the inner context, not its outer
+                        // impl. With multiple impls, isolate just this root and keep
+                        // the full lookup for recursive delegates (including nested Self).
+                        if patterns.len() == 1 {
+                            return None;
+                        }
+                        let root = core::cell::Cell::new(true);
+                        needs.0.clear();
+                        drop_with::resolve_all_needs(
+                            &|shape| if root.replace(false) { core::slice::from_ref(pattern) } else { lookup(shape) },
+                            self.store_tys, work_tys.view(), ty, &mut needs.0,
+                        );
+                        if needs.0.iter().any(|n| n.kind == selected.kind && n.subst == selected.subst
+                            && drop_with::ptys_equal(self.store_tys, n.base_pat, self.store_tys, selected.base_pat, 0))
+                        {
+                            return None;
+                        }
+                    }
+                }
+                for &arg in elems.0.iter() {
+                    if let Err(kind) = self.resolve_ty_in_work(
+                        work_tys, arg, candidates, scratch, &mut |_, _| Ok(()), depth + 1,
+                    )? {
+                        return Some(Err(kind));
+                    }
+                }
+            }
+            return Some(used(local, consumes));
         }
 
         // Non-linear sibling field inside a composite needs no `DropWith` context.
@@ -237,62 +367,75 @@ impl<'a> LinearView<'a, '_> {
         // Structural composite auto-`DropWith<C>`: decompose structs, enums, tuples, records, arrays.
         let node = work_tys.view().node(ty).ok()?;
         match node {
-            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
-                let mut elems = guard(Vec::new(), self.alloc);
-                with alloc = self.alloc {
-                    elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
-                }
+            N::Union(l) => {
+                let mut elems = guard(Vec::new(), alloc);
+                elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
+                alternatives(elems.0.len(), used, |i, branch| {
+                    let &elem = elems.0.as_slice().get(i)?;
+                    if !self.ty_holds_linear(work_tys.view(), elem, 0) {
+                        return Some(Ok(()));
+                    }
+                    with alloc = alloc {
+                        self.resolve_ty_in_work(work_tys, elem, candidates, scratch, branch, depth + 1)
+                    }
+                })
+            }
+            N::Tuple(l) | N::Record(_, l) => {
+                let mut elems = guard(Vec::new(), alloc);
+                elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
                 let mut saw_linear = false;
                 for &elem in elems.0.iter() {
                     if !self.ty_holds_linear(work_tys.view(), elem, 0) {
                         continue;
                     }
                     saw_linear = true;
-                    match self.resolve_ty_in_work(work_tys, elem, candidates, scratch, depth + 1)? {
+                    match self.resolve_ty_in_work(work_tys, elem, candidates, scratch, used, depth + 1)? {
                         Ok(()) => {}
                         Err(k) => return Some(Err(k)),
                     }
                 }
                 if saw_linear { Some(Ok(())) } else { None }
             }
-            tc::PNode::Array(elem, _) => {
+            tc::PNode::Array(elem, len) => {
                 if !self.ty_holds_linear(work_tys.view(), elem, 0) {
                     return if depth == 0 { None } else { Some(Ok(())) };
                 }
-                self.resolve_ty_in_work(work_tys, elem, candidates, scratch, depth + 1)
+                // One structural call per element. The second by-value use suffices
+                // to disprove a non-Copy context, regardless of the array length.
+                let count = work_tys.view().value_u64(len);
+                let mut elements = |local, consumes| {
+                    if count != Some(0) {
+                        used(local, consumes)?;
+                        if consumes && count != Some(1) {
+                            used(local, consumes)?;
+                        }
+                    }
+                    Ok(())
+                };
+                self.resolve_ty_in_work(work_tys, elem, candidates, scratch, &mut elements, depth + 1)
             }
             tc::PNode::Adt(adt_k, args) => {
                 let n = self.s.node(adt_k)?;
+                let (v_start, v_count) = n.variants?;
                 if n.inert {
-                    return if depth == 0 { None } else { Some(Ok(())) };
-                }
-                // An opaque `#[blaze::holds]` or `Box<T>` container holding a linear element with
-                // NO `DropWith<C>` impl cannot be structurally decomposed through raw pointers.
-                if n.adt.holder || n.adt.boxed {
                     return None;
                 }
-                let mut subst_args = guard(Vec::new(), self.alloc);
-                with alloc = self.alloc {
-                    subst_args.0.extend_from_slice(work_tys.view().list(args).ok()?);
+                // A field's destructor cannot discharge an explicit linear mark on
+                // its owner. Only the direct impl path above can do that.
+                if n.adt.mark == Mark::Linear || n.adt.holder || n.adt.boxed || n.adt.drop_boundary {
+                    return None;
                 }
-                // A directly `#[blaze::linear]` ADT with no `DropWith` impl is genuinely linear,
-                // EXCEPT when it is a parametric wrapper whose instantiated type arguments hold
-                // linear `DropWith` elements and all owned linear fields satisfy `DropWith`.
-                if n.adt.mark == Mark::Linear {
-                    let has_linear_arg = subst_args
-                        .0
-                        .iter()
-                        .any(|&a| self.ty_holds_linear(work_tys.view(), a, 0));
-                    if !has_linear_arg {
-                        return None;
-                    }
+                let mut subst_args = guard(Vec::new(), alloc);
+                let list = work_tys.view().list(args).ok()?;
+                if list.len() > 64 {
+                    return None;
                 }
-                let (v_start, v_count) = n.variants?;
+                subst_args.0.extend_from_slice(list);
                 let mut saw_linear = false;
-                for v in v_start..v_start + v_count {
-                    let (f_start, f_count) = self.s.variants[v as usize];
-                    for f in f_start..f_start + f_count {
-                        let (raw_fty, f_holds) = self.s.fields[f as usize];
+                let result = alternatives(blaze_own::blaze_int::idx(v_count), used, |v, branch| with alloc = alloc {
+                    let &(f_start, f_count) = self.s.variants.as_slice().get(blaze_own::blaze_int::idx(v_start).checked_add(v)?)?;
+                    let fields = self.s.fields.as_slice().get(blaze_own::blaze_int::idx(f_start)..blaze_own::blaze_int::idx(f_start.checked_add(f_count)?))?;
+                    for &(raw_fty, f_holds) in fields {
                         if f_holds.fixed & HOLDS_LINEAR == 0 && f_holds.args == 0 {
                             continue;
                         }
@@ -301,22 +444,28 @@ impl<'a> LinearView<'a, '_> {
                             raw_fty,
                             subst_args.0.as_slice(),
                             work_tys,
-                            self.alloc,
+                            alloc,
                             0,
                         )?;
                         if !self.ty_holds_linear(work_tys.view(), fty, 0) {
                             continue;
                         }
                         saw_linear = true;
-                        match self.resolve_ty_in_work(work_tys, fty, candidates, scratch, depth + 1)? {
+                        match self.resolve_ty_in_work(work_tys, fty, candidates, scratch, branch, depth + 1)? {
                             Ok(()) => {}
                             Err(k) => return Some(Err(k)),
                         }
                     }
-                }
-                if saw_linear { Some(Ok(())) } else { None }
+                    Some(Ok(()))
+                })?;
+                saw_linear.then_some(result)
             }
-            _ => None,
+            N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
+            | N::OutRef(_) | N::FnDef(..) | N::Closure { .. } | N::Future(..)
+            | N::Coroutine { .. } | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error
+            | N::ConstValue { .. } | N::ConstParam(_) | N::Dynamic(_) | N::ExTrait(..)
+            | N::ExProj { .. } | N::ExAuto(_) | N::Foreign(_)
+            | N::FnPtr(..) | N::Ref(..) | N::Ptr(..) | N::Param(_) | N::Slice(_) | N::Pat(..) => None,
         }
     }
 }
@@ -332,7 +481,7 @@ impl LinearFacts for LinearView<'_, '_> {
         if field >= n {
             return None;
         }
-        self.s.fields.as_slice().get((start + field) as usize).map(|&(_, h)| h)
+        self.s.fields.as_slice().get(blaze_own::blaze_int::idx(start.checked_add(field)?)).map(|&(_, h)| h)
     }
 
     fn field_count(&self, adt: tc::ItemKey, variant: u32) -> Option<u32> {
@@ -340,14 +489,19 @@ impl LinearFacts for LinearView<'_, '_> {
     }
 
     fn callee(&self, callee: tc::ItemKey) -> Callee {
+        let callee = self.regions.map_or(callee, |regions| regions.original(callee));
         match self.s.callees.binary_search_by_key(&callee, |&(k, _)| k) {
-            Ok(i) => self.s.callees[i].1,
+            Ok(i) => self.s.callees.as_slice().get(i).map_or(Callee::Plain, |row| row.1),
             Err(_) => Callee::Plain,
         }
     }
 
     fn owner_consumes(&self) -> bool {
         self.s.consumes
+    }
+
+    fn owner_using_params(&self) -> &[tc::UsingParam] {
+        self.using_params
     }
 
     fn owner_linear_params(&self) -> u64 {
@@ -368,29 +522,51 @@ impl LinearFacts for LinearView<'_, '_> {
         self_ty: tc::PTy,
         candidates: &[DropWithCandidate],
     ) -> Option<Result<(), LinearKind>> {
+        self.resolve_drop_with_tracking(tys, self_ty, candidates, &mut |_, _| Ok(()))
+    }
+
+    fn resolve_drop_with_tracking(
+        &self,
+        tys: tc::PTys<'_>,
+        self_ty: tc::PTy,
+        candidates: &[DropWithCandidate],
+        used: &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>,
+    ) -> Option<Result<(), LinearKind>> {
         if self.s.drop_with_impls.is_empty() {
             return None;
         }
-        let mut work_tys = tc::PortableTys::new_in(self.alloc);
-        let root_ty = drop_with::copy_ty_into_portable(tys, self_ty, &[], &mut work_tys, self.alloc, 0)?;
-        let mut work_cands = with alloc = self.alloc {
-            guard(Vec::with_capacity(candidates.len()), alloc)
+        // A drop can try every live binding. Only the decision survives this query,
+        // so release all copied types and matching scratch before the next drop.
+        let Ok(mut scratch) = self.resolution.try_borrow_mut() else {
+            self.s.scratch_error.set(Some("DropWith resolution scratch is already borrowed"));
+            return None;
         };
-        for c in candidates {
-            if let Some(bt) = drop_with::copy_ty_into_portable(tys, c.base_ty, &[], &mut work_tys, self.alloc, 0) {
-                with alloc = self.alloc {
-                    work_cands.0.push(CandidateBinding {
-                        local: c.local,
-                        base_ty: bt,
-                        form: c.form,
-                        initialized: c.initialized,
-                        borrow: c.borrow,
-                    });
-                }
+        match with_round_scratch(&mut scratch, |alloc| with alloc = alloc {
+            let mut work_tys = tc::PortableTys::new_in(alloc);
+            let root_ty = drop_with::copy_ty_into_portable(tys, self_ty, &[], &mut work_tys, alloc, 0)?;
+            let mut work_cands = guard(Vec::with_capacity(candidates.len()), alloc);
+            for c in candidates {
+                let base_ty = drop_with::copy_ty_into_portable(tys, c.base_ty, &[], &mut work_tys, alloc, 0)?;
+                work_cands.0.push(CandidateBinding {
+                    local: c.local, base_ty, form: c.form, initialized: c.initialized, borrow: c.borrow,
+                });
+            }
+            let mut tiers = guard(Vec::new(), alloc);
+            let mut rest = work_cands.0.as_slice();
+            for tier in DropWithCandidate::tiers(candidates) {
+                let frame = rest.get(..tier.len())?;
+                tiers.0.push(CandidateTier { bindings: frame, converted: tier.first()?.converted });
+                rest = rest.get(tier.len()..)?;
+            }
+            let mut bindings = guard(Vec::new(), alloc);
+            self.resolve_ty_in_work(&mut work_tys, root_ty, tiers.0.as_slice(), &mut bindings.0, used, 0)
+        }) {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.s.scratch_error.set(Some("could not reserve scratch for DropWith resolution"));
+                None
             }
         }
-        let mut scratch = guard(Vec::new(), self.alloc);
-        self.resolve_ty_in_work(&mut work_tys, root_ty, work_cands.0.as_slice(), &mut scratch.0, 0)
     }
 }
 
@@ -408,71 +584,68 @@ fn adts_in(
     stack.push(t);
     while let Some(t) = stack.pop() {
         *steps += 1;
-        if *steps > MOST_STEPS {
+        if *steps > blaze_own::blaze_int::idx(MOST_STEPS) {
             return Err(());
         }
-        match tys.node(t) {
-            Ok(tc::PNode::Adt(k, args)) => {
+        match payload(tys, t, through)? {
+            Payload::Adt(k, args) => {
                 if !out.contains(&k) {
                     out.push(k);
                 }
-                stack.extend_from_slice(tys.list(args).map_err(|_| ())?);
+                stack.extend_from_slice(args);
             }
-            Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l)) => stack.extend_from_slice(tys.list(l).map_err(|_| ())?),
-            Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => stack.push(e),
-            Ok(tc::PNode::Ref(_, e) | tc::PNode::Ptr(_, e)) if through => stack.push(e),
-            Ok(_) => {}
-            Err(_) => return Err(()),
+            Payload::Parts(args, term) => {
+                stack.extend_from_slice(args);
+                if let Some(e) = term {
+                    stack.push(e);
+                }
+            }
+            Payload::Param(_) => {}
         }
     }
     Ok(())
 }
 
 /// What `t` (a field's type, in the store's table) holds, under the summaries so far.
-fn ty_holds(s: &Summaries<'_>, tys: tc::PTys<'_>, t: tc::PTy, depth: u32, unknown: &mut bool) -> Holds {
+fn ty_holds(s: &Summaries<'_>, tys: tc::PTys<'_>, t: tc::PTy, depth: u32) -> Result<Holds, ()> {
     if depth > 64 {
-        *unknown = true;
-        return Holds::default();
+        return Err(());
     }
     let mut h = Holds::default();
-    match tys.node(t) {
-        Ok(tc::PNode::Param(i)) if i < 64 => {
-            h.args = 1u64 << i;
-            h.args_m = 1u64 << i;
+    match payload(tys, t, false)? {
+        Payload::Param(i) => {
+            h.args = 1u64.checked_shl(i).ok_or(())?;
+            h.args_m = h.args;
         }
-        Ok(tc::PNode::Param(_)) => *unknown = true,
-        Ok(tc::PNode::Adt(k, args)) => {
-            // Not reached, or its head not made: no answer, never "holds nothing".
-            let Some(n) = s.node(k).filter(|n| n.variants.is_some()) else {
-                *unknown = true;
-                return h;
-            };
-            let a = n.adt;
-            h.fixed |= match a.mark {
+        Payload::Adt(k, args) => {
+            let a = s.node(k).filter(|n| n.variants.is_some()).ok_or(())?.adt;
+            h.fixed = match a.mark {
                 Mark::None => 0,
                 Mark::Linear => HOLDS_LINEAR,
                 Mark::MustHandle => HOLDS_MUST_HANDLE,
             } | a.holds.fixed;
-            let args = tys.list(args).unwrap_or(&[]);
+            if args.len() > 64 && (a.holds.args | a.holds.args_m) != 0 {
+                return Err(());
+            }
             for (j, &arg) in args.iter().enumerate().take(64) {
                 let bit = 1u64 << j;
-                if a.holds.args & bit == 0 {
+                if (a.holds.args | a.holds.args_m) & bit == 0 {
                     continue;
                 }
-                let sub = ty_holds(s, tys, arg, depth + 1, unknown);
+                let mut sub = ty_holds(s, tys, arg, depth + 1)?;
+                if a.holds.args & bit == 0 {
+                    sub = sub.without_linear();
+                }
                 h = h.union(if a.holds.args_m & bit != 0 { sub } else { sub.without_must_handle() });
             }
         }
-        Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l)) => {
-            for &e in tys.list(l).unwrap_or(&[]) {
-                h = h.union(ty_holds(s, tys, e, depth + 1, unknown));
+        Payload::Parts(args, term) => {
+            for e in args.iter().copied().chain(term) {
+                h = h.union(ty_holds(s, tys, e, depth + 1)?);
             }
         }
-        Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => h = ty_holds(s, tys, e, depth + 1, unknown),
-        Ok(_) => {}
-        Err(_) => *unknown = true,
     }
-    h
+    Ok(h)
 }
 
 fn holds_digest(h: &mut StableHasher, x: Holds) {
@@ -485,30 +658,20 @@ fn holds_digest(h: &mut StableHasher, x: Holds) {
 /// expression and pattern types, made and summarised. `Err`: a fact not read (the body is not
 /// checked). `Ok(None)`: the body names no marked type at all (its reads filed). The check's
 /// place rows add theirs later ([`check_body`], `Prepared::cover`).
-fn summaries<'n, 'a, S: NamesSource<'n>>(
+pub(super) fn summaries<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'n>,
     done: &tc::Checked<'_>,
+    facts: &BorrowFacts<'_>,
     langs: BorrowLangs,
     reads: &mut Covariant<'a, Vec<Read>>,
-) -> Result<Option<Gather<'a>>, FactUnread> using alloc: Alloc<'a> {
+) -> Result<Option<Summaries<'a>>, FactUnread> using alloc: Alloc<'a> {
     let owner_head = r.store.fns.get(&body.owner);
     let owner_consumes = owner_head.is_some_and(|f| f.qualifiers.consumes());
     let owner_linear_params = owner_head.map_or(0, |f| f.linear_type_params);
     let owner_consumes_params = owner_head.map_or(0, |f| f.consumes_params);
     let mut g = Gather {
-        s: Summaries {
-            nodes: Covariant::new(Vec::new(), alloc),
-            index: Covariant::new(Vec::new(), alloc),
-            variants: Covariant::new(Vec::new(), alloc),
-            fields: Covariant::new(Vec::new(), alloc),
-            callees: Covariant::new(Vec::new(), alloc),
-            drop_with_impls: Covariant::new(Vec::new(), alloc),
-            drop_with_patterns: Covariant::new(Vec::new(), alloc),
-            consumes: owner_consumes,
-            linear_params: owner_linear_params,
-            consumes_params: owner_consumes_params,
-        },
+        s: Summaries::new(alloc, owner_consumes, owner_linear_params, owner_consumes_params),
         keys: Covariant::new(Vec::new(), alloc),
         stack: Covariant::new(Vec::new(), alloc),
         steps: 0,
@@ -530,7 +693,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     g.make(r, langs)?;
     if !g.any_mark {
         // Read all the same: a mark added to any reached ADT changes its answer (rule 21).
-        with alloc = reads.get().1 { file_reads(&g.s, reads) };
+        with alloc = reads.get().1 { file_reads(&g.s, reads) }?;
         return Ok(None);
     }
     if let Some(why) = g.unmade.take() {
@@ -554,10 +717,48 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         if !within {
             break;
         }
-        let t = g.s.fields[i].0;
+        let &(t, _) = g.s.fields.as_slice().get(i).ok_or(FactUnread::Malformed {
+            item: body.owner, what: "a missing linearity field",
+        })?;
         within = g.reach_through(store_tys, t).is_ok();
     }
     g.make(r, langs)?;
+    // Reuse the borrow pass's explicit Drop answer. The linear walk also reaches
+    // nested field types without a place row. Ask the same whole-program trait
+    // bucket for those, never structural needs_drop or an inherent method name.
+    for (i, n) in g.s.nodes.iter_mut().enumerate() {
+        if n.inert || n.adt.boxed || n.adt.holder || n.adt.mark == Mark::Linear || langs.drop.is_none() {
+            continue;
+        }
+        let has_drop = match facts.adts.binary_search_by_key(&n.key.0, |&(k, _)| k) {
+            Ok(j) => facts.adts.as_slice().get(j).ok_or(FactUnread::Malformed {
+                item: n.key, what: "a missing Drop fact",
+            })?.1.drop_impl,
+            Err(_) => match super::has_impl(r, langs.drop, n.key) {
+                Ok(found) => found,
+                Err(_) if i >= g.soft_from => {
+                    n.variants = None;
+                    continue;
+                }
+                Err(why) => return Err(FactUnread::Impls { adt: n.key, fact: "Drop", why }),
+            },
+        };
+        if !has_drop {
+            continue;
+        }
+        let has_drop_with = match langs.drop_with {
+            None => false,
+            Some(tr) => match super::has_impl(r, Some(tr), n.key) {
+                Ok(found) => found,
+                Err(_) if i >= g.soft_from => {
+                    n.variants = None;
+                    continue;
+                }
+                Err(why) => return Err(FactUnread::Impls { adt: n.key, fact: "DropWith", why }),
+            },
+        };
+        n.adt.drop_boundary = LinearAdt::drop_boundary(n.adt.mark, has_drop, has_drop_with);
+    }
     g.solve(r.store.tys.view())?;
     // Gather `DropWith<C>` impl patterns for every reached ADT and 2-tuple so `check_linear` can
     // resolve contextual teardown via `blaze_typeck::rules::drop_with::resolve_drop_with_context`.
@@ -569,10 +770,9 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         shapes.push(tc::Shape::Tuple(2));
         shapes.push(tc::Shape::Array);
         for &t in seen.0.iter() {
-            if let Ok(tc::PNode::Tuple(l)) = tys.node(t)
-                && let Ok(sl) = tys.list(l)
-                && let Ok(arity) = u32::try_from(sl.len())
-            {
+            let Ok(tc::PNode::Tuple(l)) = tys.node(t) else { continue };
+            let Ok(sl) = tys.list(l) else { continue };
+            if let Ok(arity) = u32::try_from(sl.len()) {
                 shapes.push(tc::Shape::Tuple(arity));
             }
         }
@@ -580,13 +780,12 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         dedup_sorted(&mut shapes);
         for &shape in shapes.iter() {
             if let Some(impl_keys) = super::answer_impls(r, dw_tr, shape) {
-                let start = g.s.drop_with_patterns.len() as u32;
+                let bound = FactUnread::Bound { item: body.owner, what: "DropWith patterns", most: u32::MAX };
+                let start = u32::try_from(g.s.drop_with_patterns.len()).map_err(|_| bound)?;
                 let store_tys = r.store.tys.view();
                 for &imp in impl_keys.iter() {
-                    if let Some(h) = r.store.impls.get(&imp)
-                        && h.trait_ == Some(dw_tr)
-                    {
-                        let clauses = r.store.preds.get(&imp).map_or(&[][..], |p| p.clauses.as_slice());
+                    if let Some(h) = r.store.impls.get(&imp).filter(|h| h.trait_ == Some(dw_tr)) {
+                        let clauses = r.store.preds.get(&imp).map(|p| p.clauses.as_slice()).unwrap_or(&[]);
                         if let Some(pat) = drop_with::extract_pattern(
                             dw_tr,
                             store_tys,
@@ -599,7 +798,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
                         }
                     }
                 }
-                let count = (g.s.drop_with_patterns.len() as u32) - start;
+                let count = u32::try_from(g.s.drop_with_patterns.len()).map_err(|_| bound)? - start;
                 if count > 0 {
                     g.s.drop_with_impls.push((shape, start, count));
                 }
@@ -607,8 +806,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         }
         g.s.drop_with_impls.sort_unstable_by_key(|&(sh, _, _)| sh);
     }
-    with alloc = reads.get().1 { file_reads(&g.s, reads) };
-    let some_variant = r.index.lang("Some").map(checker_of);
+    with alloc = reads.get().1 { file_reads(&g.s, reads) }?;
     let mut desugar_containers = Covariant::new(Vec::new(), alloc);
     for lang in [
         "Try",
@@ -643,13 +841,13 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         if g.s.callees.iter().any(|&(x, _)| x == k) {
             continue;
         }
-        let c = callee_kind(r, langs, some_variant, desugar_containers.as_slice(), k, alloc)?;
+        let c = callee_kind(r, langs, desugar_containers.as_slice(), k, alloc)?;
         if c != Callee::Plain {
             g.s.callees.push((k, c));
         }
     }
     g.s.callees.sort_unstable_by_key(|&(k, _)| k);
-    Ok(Some(g))
+    Ok(Some(g.s))
 }
 
 /// One body's gathering: the ADTs reached so far (in owned positions), each made once and
@@ -678,7 +876,7 @@ impl<'a> Gather<'a> {
     fn reach(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), FactUnread> using alloc: Alloc<'_> {
         let owner = self.owner;
         adts_in(tys, t, false, &mut self.stack, &mut self.keys, &mut self.steps)
-            .map_err(|()| FactUnread::Bound { item: owner, what: "the linearity check's walk of the body's types", most: MOST_STEPS as u32 })
+            .map_err(|()| FactUnread::Bound { item: owner, what: "the linearity check's walk of the body's types", most: MOST_STEPS })
     }
 
     /// The ADTs anywhere in `t`, behind references and pointers too, reached. `Err`: the walk's
@@ -699,12 +897,12 @@ impl<'a> Gather<'a> {
         while let Some(&key) = self.keys.as_slice().get(self.cursor) {
             let soft = self.cursor >= self.soft_from;
             self.cursor += 1;
-            if self.keys.len() > MOST_ADTS {
+            if self.keys.len() > blaze_own::blaze_int::idx(MOST_ADTS) {
                 if soft {
                     self.keys.truncate(self.cursor - 1);
                     break;
                 }
-                return Err(FactUnread::Bound { item: self.owner, what: "the ADTs the linearity check reaches", most: MOST_ADTS as u32 });
+                return Err(FactUnread::Bound { item: self.owner, what: "the ADTs the linearity check reaches", most: MOST_ADTS });
             }
             if !r.store.adts.contains_key(&key) {
                 let made = match r.keys.library_in(r.names, key) {
@@ -739,28 +937,36 @@ impl<'a> Gather<'a> {
             let boxed = langs.owned_box == Some(key);
             let inert = row.kind == tc::AdtKind::Union || langs.manually_drop == Some(key) || langs.phantom_data == Some(key);
             let is_enum = row.kind == tc::AdtKind::Enum;
-            let start = s.variants.len() as u32;
-            let field_start = s.fields.len() as u32;
+            let bound = FactUnread::Bound { item: key, what: "linearity variant or field rows", most: u32::MAX };
+            let start = u32::try_from(s.variants.len()).map_err(|_| bound)?;
+            let field_start = s.fields.len();
             for v in row.variants.iter() {
-                let Some(fs) = row.fields.get(v.fields.range()) else {
+                let Some(fs) = row.fields.as_slice().get(v.fields.range()) else {
                     return Err(FactUnread::Malformed { item: key, what: "a variant's fields, past the ADT's field rows (the linearity summaries)" });
                 };
-                s.variants.push((s.fields.len() as u32, fs.len() as u32));
+                let offset = u32::try_from(s.fields.len()).map_err(|_| bound)?;
+                let count = u32::try_from(fs.len()).map_err(|_| bound)?;
+                offset.checked_add(count).ok_or(bound)?;
+                s.variants.push((offset, count));
                 for f in fs {
                     s.fields.push((f.ty, Holds::default()));
                 }
             }
-            let variants = (start, row.variants.len() as u32);
+            let count = u32::try_from(row.variants.len()).map_err(|_| bound)?;
+            start.checked_add(count).ok_or(bound)?;
+            let variants = (start, count);
             let holds = if boxed { Holds { fixed: 0, args: 1, args_m: 1 } } else { Holds::default() };
-            let adt = LinearAdt { mark, holds, is_enum, variants: variants.1, boxed, holder: marks.holds() };
+            let adt = LinearAdt { mark, drop_boundary: false, holds, is_enum, variants: variants.1, boxed, holder: marks.holds() };
             s.nodes.push(Node { key, adt, variants: Some(variants), inert });
             if inert || boxed {
                 // `Box`'s argument is reached through the body's own types; its fields are not.
                 continue;
             }
             let tys = r.store.tys.view();
-            for i in field_start..self.s.fields.len() as u32 {
-                let t = self.s.fields[i as usize].0;
+            for i in field_start..self.s.fields.len() {
+                let &(t, _) = self.s.fields.as_slice().get(i).ok_or(FactUnread::Malformed {
+                    item: key, what: "a missing field in a linearity summary",
+                })?;
                 if !soft {
                     self.reach(tys, t)?;
                 } else if self.reach_through(tys, t).is_err() {
@@ -780,58 +986,69 @@ impl<'a> Gather<'a> {
         let s = &mut self.s;
         s.index.clear();
         for (i, n) in s.nodes.iter().enumerate() {
-            s.index.push((n.key, i as u32));
+            let index = u32::try_from(i).map_err(|_| FactUnread::Bound {
+                item: n.key, what: "linearity node index", most: u32::MAX,
+            })?;
+            s.index.push((n.key, index));
         }
         s.index.sort_unstable_by_key(|&(k, _)| k);
         let mut unknown = false;
         let mut rounds = 0usize;
         loop {
             rounds += 1;
-            if rounds > MOST_ROUNDS {
-                return Err(FactUnread::Bound { item: self.owner, what: "the rounds of the linearity summaries' fixed point", most: MOST_ROUNDS as u32 });
+            if rounds > blaze_own::blaze_int::idx(MOST_ROUNDS) {
+                return Err(FactUnread::Bound { item: self.owner, what: "the rounds of the linearity summaries' fixed point", most: MOST_ROUNDS });
             }
             let mut changed = false;
             for i in 0..s.nodes.len() {
-                let n = &s.nodes[i];
+                let missing = FactUnread::Malformed { item: self.owner, what: "a missing linearity summary row" };
+                let n = s.nodes.as_slice().get(i).ok_or(missing)?;
                 let Some((vs, vn)) = n.variants else { continue };
                 if n.inert || n.adt.boxed {
                     continue;
                 }
                 let is_struct = !n.adt.is_enum;
+                let drop_boundary = n.adt.drop_boundary;
                 let mut whole = if n.adt.holder { Holds::ALL_ARGS } else { Holds::default() };
                 // A field of this node not read: the body's refusal for an owned node; for one
                 // reached only behind a reference, the node has no answer (asked, it is
                 // `LinearUngathered`), and the nodes that hold it lose theirs next round.
                 let mut here_unknown = false;
                 for v in vs..vs + vn {
-                    let (fs, fnn) = s.variants[v as usize];
+                    let &(fs, fnn) = s.variants.as_slice().get(blaze_own::blaze_int::idx(v)).ok_or(missing)?;
                     for f in fs..fs + fnn {
-                        let t = s.fields[f as usize].0;
-                        let mut h = ty_holds(s, tys, t, 0, &mut here_unknown);
+                        let &(t, old) = s.fields.as_slice().get(blaze_own::blaze_int::idx(f)).ok_or(missing)?;
+                        let Ok(mut h) = ty_holds(s, tys, t, 0) else {
+                            here_unknown = true;
+                            break;
+                        };
                         if is_struct {
                             h = h.without_must_handle();
                         }
-                        let old = s.fields[f as usize].1;
+                        if drop_boundary {
+                            h = h.without_linear();
+                        }
                         let new = old.union(h);
                         if new != old {
-                            s.fields[f as usize].1 = new;
+                            s.fields.as_mut_slice().get_mut(blaze_own::blaze_int::idx(f)).ok_or(missing)?.1 = new;
                             changed = true;
                         }
                         whole = whole.union(new);
                     }
                 }
+                let node = s.nodes.as_mut_slice().get_mut(i).ok_or(missing)?;
                 if here_unknown {
                     if i >= self.soft_from {
-                        s.nodes[i].variants = None;
+                        node.variants = None;
                         changed = true;
                         continue;
                     }
                     unknown = true;
                 }
-                let old = s.nodes[i].adt.holds;
+                let old = node.adt.holds;
                 let new = old.union(whole);
                 if new != old {
-                    s.nodes[i].adt.holds = new;
+                    node.adt.holds = new;
                     changed = true;
                 }
             }
@@ -874,7 +1091,7 @@ fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), 
             continue;
         };
         let held = n.adt.holds.fixed;
-        if n.adt.mark == Mark::None && held == 0 && !n.adt.holder {
+        if n.adt.mark == Mark::None && n.adt.holds == Holds::default() && !n.adt.holder {
             continue;
         }
         let mark = match n.adt.mark {
@@ -887,10 +1104,10 @@ fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), 
             write!(w, ", #[blaze::holds] (its type arguments)")?;
         }
         for v in vs..vs + vn {
-            let (fs, fnn) = s.variants[v as usize];
+            let &(fs, fnn) = s.variants.as_slice().get(blaze_own::blaze_int::idx(v)).ok_or(core::fmt::Error)?;
             for f in fs..fs + fnn {
-                let (t, h) = s.fields[f as usize];
-                if h.fixed == 0 && h.args == 0 {
+                let &(t, h) = s.fields.as_slice().get(blaze_own::blaze_int::idx(f)).ok_or(core::fmt::Error)?;
+                if h == Holds::default() {
                     continue;
                 }
                 write!(w, ", via v{}.f{}", v - vs, f - fs)?;
@@ -900,14 +1117,18 @@ fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), 
                 if h.args != 0 {
                     write!(w, " args {:#x}", h.args)?;
                 }
+                if h.args_m != 0 {
+                    write!(w, " must_handle args {:#x}", h.args_m)?;
+                }
                 keys.0.clear();
                 let mut steps = 0usize;
                 let reached = with alloc = alloc {
                     adts_in(tys, t, false, &mut stack.0, &mut keys.0, &mut steps)
                 };
-                if reached.is_ok()
-                    && let Some(&k) = keys.0.iter().find(|&&k| s.node(k).is_some_and(|m| m.adt.mark != Mark::None || m.adt.holds.fixed != 0))
-                {
+                if reached.is_err() {
+                    continue;
+                }
+                if let Some(k) = keys.0.iter().copied().find(|&k| s.node(k).is_some_and(|m| m.adt.mark != Mark::None || m.adt.holds.fixed != 0)) {
                     write!(w, " ({})", ItemShown::of_in(r.names, &*r.keys, &*r.store, k))?;
                 }
             }
@@ -919,7 +1140,7 @@ fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), 
 
 /// One `BorrowAdt` read per reached ADT, detail [`LINEAR_DETAIL`]: its summary's digest, or no
 /// answer for an ADT whose head was not made.
-fn file_reads(s: &Summaries<'_>, reads: &mut Vec<Read>) using alloc: Alloc<'_> {
+fn file_reads(s: &Summaries<'_>, reads: &mut Vec<Read>) -> Result<(), FactUnread> using alloc: Alloc<'_> {
     for n in s.nodes.iter() {
         let fact = Fact { kind: FactKind::BorrowAdt, key: n.key.0, detail: LINEAR_DETAIL };
         let Some((vs, vn)) = n.variants else {
@@ -927,21 +1148,26 @@ fn file_reads(s: &Summaries<'_>, reads: &mut Vec<Read>) using alloc: Alloc<'_> {
             continue;
         };
         let mut h = StableHasher::new(LINEAR_DOMAIN);
-        h.tag(n.adt.mark as u8);
+        h.tag(match n.adt.mark { Mark::None => 0, Mark::Linear => 1, Mark::MustHandle => 2 });
+        h.tag(u8::from(n.adt.drop_boundary));
         h.tag(u8::from(n.adt.boxed) | u8::from(n.adt.holder) << 1 | u8::from(n.inert) << 2 | u8::from(n.adt.is_enum) << 3);
         holds_digest(&mut h, n.adt.holds);
         h.u32(vn);
-        for v in vs..vs + vn {
-            let (fs, fnn) = s.variants[v as usize];
+        let missing = FactUnread::Malformed { item: n.key, what: "a missing row in a linearity digest" };
+        let variants = s.variants.as_slice().get(blaze_own::blaze_int::idx(vs)..blaze_own::blaze_int::idx(vs.checked_add(vn).ok_or(missing)?)).ok_or(missing)?;
+        for &(fs, fnn) in variants {
             h.u32(fnn);
-            for f in fs..fs + fnn {
-                holds_digest(&mut h, s.fields[f as usize].1);
+            let fields = s.fields.as_slice().get(blaze_own::blaze_int::idx(fs)..blaze_own::blaze_int::idx(fs.checked_add(fnn).ok_or(missing)?)).ok_or(missing)?;
+            for &(_, holds) in fields {
+                holds_digest(&mut h, holds);
             }
         }
         reads.push(Read { fact, answer: Some(h.finish()) });
         let dw_pats = s.drop_with_for(tc::Shape::Adt(n.key));
         let mut dh = StableHasher::new(DROP_WITH_DOMAIN);
-        dh.u32(dw_pats.len() as u32);
+        dh.u32(u32::try_from(dw_pats.len()).map_err(|_| FactUnread::Bound {
+            item: n.key, what: "DropWith patterns", most: u32::MAX,
+        })?);
         for p in dw_pats {
             dh.u32(p.generics);
             dh.u32(p.self_ty.0);
@@ -955,10 +1181,11 @@ fn file_reads(s: &Summaries<'_>, reads: &mut Vec<Read>) using alloc: Alloc<'_> {
             answer: Some(dh.finish()),
         });
     }
+    Ok(())
 }
 
 fn unmarked() -> LinearAdt {
-    LinearAdt { mark: Mark::None, holds: Holds::default(), is_enum: false, variants: 0, boxed: false, holder: false }
+    LinearAdt { mark: Mark::None, drop_boundary: false, holds: Holds::default(), is_enum: false, variants: 0, boxed: false, holder: false }
 }
 
 /// Bitmask of generic parameter indices (`0..64`) appearing in owned or `&mut`/`*mut` positions
@@ -976,7 +1203,7 @@ fn owned_or_mut_params(
     let mut steps = 0usize;
     while let Some(cur) = stack.pop() {
         steps += 1;
-        if steps > MOST_STEPS {
+        if steps > blaze_own::blaze_int::idx(MOST_STEPS) {
             return u64::MAX;
         }
         match tys.node(cur) {
@@ -991,13 +1218,18 @@ fn owned_or_mut_params(
                     stack.extend_from_slice(list);
                 }
             }
-            Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l)) => {
+            Ok(N::Tuple(l) | N::Record(_, l) | N::Union(l)) => {
                 if let Ok(list) = tys.list(l) {
                     stack.extend_from_slice(list);
                 }
             }
             Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => stack.push(e),
-            _ => {}
+            Ok(N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
+                | N::OutRef(_) | N::FnDef(..) | N::Closure { .. } | N::Future(..)
+                | N::Coroutine { .. } | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error
+                | N::ConstValue { .. } | N::ConstParam(_) | N::Dynamic(_) | N::ExTrait(..)
+                | N::ExProj { .. } | N::ExAuto(_) | N::Foreign(_)
+                | N::Param(_)) | Err(_) => {}
         }
     }
     mask
@@ -1006,7 +1238,7 @@ fn owned_or_mut_params(
 /// What callee `k` does to a marked value it is given by value or behind `&mut`, computed
 /// purely from its head record (zero hand-kept allow-tables; linear.md rule 4 / M5):
 /// - `Forgets` for `core::mem::forget`, `core::mem::drop`, `ManuallyDrop::new`, `Box::leak`;
-/// - `Discriminates` for `Option::is_none` / `Option::is_some` (control-flow narrowing);
+/// - `Discriminates` for Option and Result predicates (control-flow narrowing);
 /// - `Plain` for tuple constructors, syntax-desugaring lang trait methods (`?`, `.await`,
 ///   `Fn*`, `DerefMut`, `IndexMut`), `#[blaze::consumes]` functions, and non-generic functions;
 /// - `Generic { unmarked_input_params }` for any generic function whose non-`#[blaze::consumes]`
@@ -1015,7 +1247,6 @@ fn owned_or_mut_params(
 fn callee_kind<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     langs: BorrowLangs,
-    some_variant: Option<tc::ItemKey>,
     desugar_containers: &[tc::ItemKey],
     k: tc::ItemKey,
     alloc: Alloc<'a>,
@@ -1036,8 +1267,10 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
         let leak = name == "leak";
         let new = name == "new";
         let tests = match name {
-            "is_none" => Some(true),
-            "is_some" => Some(false),
+            "is_none" => Some("None"),
+            "is_some" => Some("Some"),
+            "is_ok" => Some("Ok"),
+            "is_err" => Some("Err"),
             _ => None,
         };
         if kind == MemberKind::Fn {
@@ -1047,11 +1280,11 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
                 return Ok(Callee::Plain);
             }
             if !crate::front2::heads::is_trait_container(r.names, r.keys, r.store, container) {
-                if !r.store.impls.contains_key(&container)
-                    && let Some(lib) = r.keys.library_in(r.names, container)
-                    && r.names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Impl)
-                {
-                    super::ensure_fact(r, container, Want::Impl(lib), "the impl of a callee the linearity check classifies")?;
+                if !r.store.impls.contains_key(&container) {
+                    let lib = r.keys.library_in(r.names, container);
+                    if let Some(lib) = lib.filter(|&id| r.names.kind_of_item(id) == Some(blaze_surface::ItemKind::Impl)) {
+                        super::ensure_fact(r, container, Want::Impl(lib), "the impl of a callee the linearity check classifies")?;
+                    }
                 }
                 if let Some(imp) = r.store.impls.get(&container) {
                     if let Some(tr) = imp.trait_ {
@@ -1060,30 +1293,23 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
                         {
                             return Ok(Callee::Plain);
                         }
-                    } else if (leak || new || tests.is_some())
-                        && let Ok(tc::PNode::Adt(self_adt, _)) = r.store.tys.view().node(imp.self_ty)
-                    {
+                    } else if let Ok(tc::PNode::Adt(self_adt, _)) = r.store.tys.view().node(imp.self_ty) {
                         if (leak && langs.owned_box == Some(self_adt)) || (new && langs.manually_drop == Some(self_adt)) {
                             return Ok(Callee::Forgets);
                         }
-                        if let Some(none_if_true) = tests
-                            && let Some(some) = some_variant
-                        {
-                            if !r.store.adts.contains_key(&self_adt)
-                                && let Some(lib) = r.keys.library_in(r.names, self_adt)
-                            {
-                                super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
+                        if let Some(variant) = tests {
+                            if !r.store.adts.contains_key(&self_adt) {
+                                if let Some(lib) = r.keys.library_in(r.names, self_adt) {
+                                    super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
+                                }
                             }
-                            if let Some(row) = r.store.adts.get(&self_adt)
-                                && row.variants.len() == 2
-                                && let Some(s) = row.variants.iter().position(|x| x.key == some)
-                            {
-                                let (s, n) = (s as u32, 1 - s as u32);
-                                return Ok(if none_if_true {
-                                    Callee::Discriminates { on_true: n, on_false: s }
-                                } else {
-                                    Callee::Discriminates { on_true: s, on_false: n }
-                                });
+                            let pos = r.index.lang(variant).map(checker_of).and_then(|v| {
+                                r.store.adts.get(&self_adt).filter(|row| row.variants.len() == 2)
+                                    .and_then(|row| row.variants.iter().position(|x| x.key == v))
+                            });
+                            if let Some(s) = pos {
+                                let on_true = u32::from(s == 1);
+                                return Ok(Callee::Discriminates { adt: self_adt, on_true, on_false: 1 - on_true });
                             }
                         }
                     }
@@ -1171,59 +1397,40 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
 /// caller files that refusal next) or the body names no marked type. `show` (the borrow
 /// check's `check_borrows_shown`): each flow's rows and their bits per statement, as the pass
 /// saw them (linear.rs `Pass::show_rows`).
-#[expect(clippy::too_many_arguments, reason = "the records, the body and its types, the gathered facts and lang items, the three outputs and the allocator")]
+#[expect(clippy::too_many_arguments, reason = "the records, bound body, summaries, resolution frame, outputs and allocator")]
 pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
-    r: &mut Records<'_, 'n, S>,
-    body: &Body<'n>,
+    r: &Records<'_, 'n, S>,
+    view: &tc::BodyView<'_>,
     done: &tc::Checked<'_>,
-    facts: &BorrowFacts<'a>,
-    langs: BorrowLangs,
-    reads: &mut Covariant<'a, Vec<Read>>,
+    lowering: super::ReadBy<'_, '_>,
+    s: Summaries<'a>,
+    resolution: &mut Option<blaze_mem::Frame>,
     verdict: &mut BorrowVerdict<'a>,
     show: Option<&mut (dyn core::fmt::Write + '_)>,
     alloc: Alloc<'a>,
 ) {
-    if !facts.unknown().is_empty() || facts.unread().is_some() {
-        return;
-    }
-    let gathered = with alloc = alloc {
-        summaries(r, body, done, langs, reads)
-    };
-    let s = match gathered {
-        Ok(Some(g)) => g.s,
-        Ok(None) => return,
-        Err(why) => {
-            if verdict.refused.is_none() {
-                verdict.refused = Some(BorrowRefused::FactUnread(why));
-            }
-            return;
-        }
-    };
     let mut show = show;
     if let Some(w) = show.as_deref_mut() {
         // The dump is a view; a failed write loses only the view, never a finding.
         let _ = show_marked(w, r, &s, alloc);
     }
-    let reader = r.store.regions.reader(alloc);
-    // The owner's flow again, then each closure naming a marked value as its own flow (linear.rs
-    // rule 8), and each nested async block naming one; an `async` closure's body is flagged
-    // by kind (`LinearKind::InAsyncBlock`).
-    // `borrows_of` checks each nested body's borrows in this same verdict, so the lowering lays
-    // their values instead of refusing the body (`Form::Closure { why: BodiesUnchecked }`: 1,031
-    // bodies of check-13, and the one `Form::AsyncBlock`).
-    let lowering = super::super::borrows_nested::NestedFacts::new(facts.read_by(&reader, r.store.tys.view()));
-    let tys = match body.tys.view(&r.store.tys) {
-        Ok(t) => t,
-        Err(e) => {
-            if verdict.refused.is_none() {
-                verdict.refused = Some(BorrowRefused::TypeTable(e));
-            }
-            return;
-        }
+    let linear_view = LinearView {
+        s: &s,
+        regions: Some(lowering.regions),
+        using_params: r.store.fns.get(&view.owner).map(|f| f.using_params.as_slice()).unwrap_or(&[]),
+        store_tys: r.store.tys.view(),
+        resolution: RefCell::new(resolution.take()),
     };
-    let view = body.typeck.view(tys);
-    let linear_view = LinearView { s: &s, store_tys: r.store.tys.view(), alloc };
-    let refused = match check_linear(&view, done, &lowering, &linear_view, show, alloc) {
+    let nested = super::super::borrows_nested::NestedFacts::new(lowering);
+    let outcome = check_linear(view, done, &nested, &linear_view, show, alloc);
+    *resolution = linear_view.resolution.into_inner();
+    if let Some(what) = s.scratch_error.get() {
+        if verdict.refused.is_none() {
+            verdict.refused = Some(BorrowRefused::FactUnread(FactUnread::Malformed { item: view.owner, what }));
+        }
+        return;
+    }
+    let refused = match outcome {
         Ok(LinearOutcome::NoLinear) => None,
         Ok(LinearOutcome::Checked(found)) => {
             for &LinearFinding { lo, hi, kind, must_handle } in found.iter() {
@@ -1234,7 +1441,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
             }
             None
         }
-        Err(NotChecked::Lowering(refusal)) => Some(BorrowRefused::Lower(refusal)),
+        Err(NotChecked::Lowering(refusal)) => Some(BorrowRefused::Lower(lowering.regions.original_refusal(refusal))),
         // An ADT asked past what was gathered, or reached only behind a reference and not made
         // (`summaries` refuses an owned one before the check), named by its path and where it
         // was met.
@@ -1244,11 +1451,253 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
             Some(BorrowRefused::LinearUngathered { adt, path, at })
         }
         Err(NotChecked::Bound { what, limit }) => Some(BorrowRefused::Bound(blaze_flow::Bound::Passes { what, limit })),
-        Err(NotChecked::Untyped(_)) => Some(BorrowRefused::FactUnread(FactUnread::Malformed { item: body.owner, what: "a place row the linearity check reads, with no type" })),
+        Err(NotChecked::Untyped(_)) => Some(BorrowRefused::FactUnread(FactUnread::Malformed { item: view.owner, what: "a place row the linearity check reads, with no type" })),
     };
-    if let Some(why) = refused
-        && verdict.refused.is_none()
-    {
-        verdict.refused = Some(why);
+    if verdict.refused.is_none() {
+        verdict.refused = refused;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DropWithCandidate, HOLDS_LINEAR, Holds, ImplPattern, LinearAdt, LinearFacts, LinearKind,
+        LinearView, Mark, N, Node, RefCell, Summaries, Vec, adts_in, drop_with, guard, tc, ty_holds,
+        unmarked,
+    };
+    use tc::drop_with::{BindingForm, BorrowState};
+
+    const CAP_VEC: tc::ItemKey = tc::ItemKey(1);
+    const TOK: tc::ItemKey = tc::ItemKey(2);
+    const RESULT: tc::ItemKey = tc::ItemKey(3);
+
+    fn result_teardown(direct: bool) {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut store = tc::PortableTys::new_in(alloc);
+        let mut s = Summaries::new(alloc, false, 0, 0);
+        let cap = crate::must_ok(store.intern(N::Adt(CAP_VEC, tc::List::EMPTY)), "intern cap");
+        let tok = crate::must_ok(store.intern(N::Adt(TOK, tc::List::EMPTY)), "intern tok");
+        let ctx = crate::must_ok(store.intern(N::Adt(tc::ItemKey(4), tc::List::EMPTY)), "intern ctx");
+        let plain = crate::must_ok(store.intern(N::Uint(tc::UintTy::U32)), "intern plain");
+        let t = crate::must_ok(store.intern(N::Param(0)), "intern t");
+        let e = crate::must_ok(store.intern(N::Param(1)), "intern e");
+        let c = crate::must_ok(store.intern(N::Param(2)), "intern c");
+        let params = crate::must_ok(store.intern_list(&[t, e]), "intern params");
+        let pattern = crate::must_ok(store.intern(N::Adt(RESULT, params)), "intern pattern");
+        let good_args = crate::must_ok(store.intern_list(&[cap, plain]), "intern good_args");
+        let good = crate::must_ok(store.intern(N::Adt(RESULT, good_args)), "intern good");
+        let bad_args = crate::must_ok(store.intern_list(&[cap, tok]), "intern bad_args");
+        let bad = crate::must_ok(store.intern(N::Adt(RESULT, bad_args)), "intern bad");
+        let both_args = crate::must_ok(store.intern_list(&[cap, cap]), "intern both_args");
+        let both = crate::must_ok(store.intern(N::Adt(RESULT, both_args)), "intern both");
+        let usize_ty = crate::must_ok(store.intern(N::Uint(tc::UintTy::Usize)), "intern usize_ty");
+        let two = crate::must_ok(store.intern(N::ConstValue { ty: usize_ty, bits: 2 }), "intern two");
+        let pair = crate::must_ok(store.intern(N::Array(good, two)), "intern pair");
+        let mut needs = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            for key in [CAP_VEC, TOK] {
+                let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
+                let index = crate::must_ok(u32::try_from(s.nodes.len()), "nodes index fits u32");
+                s.index.push((key, index));
+                s.nodes.push(Node { key, adt, variants: Some((0, 0)), inert: false });
+            }
+            let mut holds = Holds::default();
+            for param in [t, e] {
+                let field = crate::must_ok(ty_holds(&s, store.view(), param, 0), "compute held kinds");
+                holds = holds.union(field);
+                s.variants.push((crate::must_ok(u32::try_from(s.fields.len()), "fields index fits u32"), 1));
+                s.fields.push((param, field));
+            }
+            let adt = LinearAdt { is_enum: true, variants: 2, holds, ..unmarked() };
+            s.index.push((RESULT, 2));
+            s.nodes.push(Node { key: RESULT, adt, variants: Some((0, 2)), inert: false });
+            s.drop_with_impls.push((tc::Shape::Adt(CAP_VEC), 0, 1));
+            s.drop_with_patterns.push(ImplPattern {
+                generics: 0, self_ty: cap, ctx_ty: ctx, delegates: [None; drop_with::MAX_DELEGATES],
+            });
+            if direct {
+                // impl<T: DropWith<C>, E, C> DropWith<C> for Result<T, E>
+                let mut delegates = [None; drop_with::MAX_DELEGATES];
+                delegates[0] = Some(t);
+                s.drop_with_impls.push((tc::Shape::Adt(RESULT), 1, 1));
+                s.drop_with_patterns.push(ImplPattern {
+                    generics: 3, self_ty: pattern, ctx_ty: c, delegates,
+                });
+            }
+            drop_with::resolve_all_needs(
+                &|shape| s.drop_with_for(shape), store.view(), store.view(), bad, &mut needs.0,
+            );
+        }
+        assert_eq!(!needs.0.is_empty(), direct);
+        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
+        let candidate = DropWithCandidate {
+            local: 1, depth: 0, converted: false, base_ty: ctx, form: BindingForm::Owned,
+            initialized: true, borrow: BorrowState::Unborrowed,
+        };
+        for converted in [false, true] {
+            let candidates = [DropWithCandidate { converted, ..candidate }];
+            let mut binding = None;
+            let ok = view.resolve_drop_with_tracking(store.view(), good, &candidates, &mut |local, consumes| {
+                assert!(binding.replace((local, consumes)).is_none());
+                Ok(())
+            });
+            assert_eq!(ok, Some(Ok(())));
+            assert_eq!(binding, Some((1, !converted)));
+            assert_eq!(view.resolve_drop_with(store.view(), bad, &candidates), None);
+            // A second independent CapVec proof cannot supply the missing E delegate.
+            assert_eq!(view.resolve_drop_with(store.view(), both, &candidates), (!direct).then_some(Ok(())));
+            let mut moved = false;
+            let twice = view.resolve_drop_with_tracking(store.view(), pair, &candidates, &mut |_, consumes| {
+                if moved {
+                    return Err(LinearKind::DropWithUninitialized);
+                }
+                moved = consumes;
+                Ok(())
+            });
+            assert_eq!(twice, Some(if converted { Ok(()) } else { Err(LinearKind::DropWithUninitialized) }));
+        }
+    }
+
+    #[test]
+    fn borrow_linear_direct_result_impl_delegating_ok_cannot_discard_linear_err() {
+        result_teardown(true);
+    }
+
+    #[test]
+    fn borrow_linear_structural_result_checks_both_variants() {
+        result_teardown(false);
+    }
+
+    #[test]
+    fn borrow_linear_exclusive_variants_share_one_move_but_sibling_fields_cannot() {
+        const EITHER: tc::ItemKey = tc::ItemKey(3);
+        const PAIR: tc::ItemKey = tc::ItemKey(4);
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut store = tc::PortableTys::new_in(alloc);
+        let mut s = Summaries::new(alloc, false, 0, 0);
+        let cap = crate::must_ok(store.intern(N::Adt(CAP_VEC, tc::List::EMPTY)), "intern cap");
+        let tok = crate::must_ok(store.intern(N::Adt(TOK, tc::List::EMPTY)), "intern tok");
+        let ctx = crate::must_ok(store.intern(N::Adt(tc::ItemKey(5), tc::List::EMPTY)), "intern ctx");
+        let either = crate::must_ok(store.intern(N::Adt(EITHER, tc::List::EMPTY)), "intern either");
+        let pair = crate::must_ok(store.intern(N::Adt(PAIR, tc::List::EMPTY)), "intern pair");
+        let arms = crate::must_ok(store.intern_list(&[cap, tok]), "intern arms");
+        let union = crate::must_ok(store.intern(N::Union(arms)), "intern union");
+        let fields = crate::must_ok(store.intern_list(&[either, tok]), "intern fields");
+        let after = crate::must_ok(store.intern(N::Tuple(fields)), "intern after");
+        with alloc = alloc {
+            let holds = Holds { fixed: HOLDS_LINEAR, ..Holds::default() };
+            for (key, self_ty) in [(CAP_VEC, cap), (TOK, tok)] {
+                let index = crate::must_ok(u32::try_from(s.nodes.len()), "nodes index fits u32");
+                let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
+                s.index.push((key, index));
+                s.nodes.push(Node { key, adt, variants: Some((0, 0)), inert: false });
+                s.fields.push((self_ty, holds));
+                s.drop_with_impls.push((tc::Shape::Adt(key), index, 1));
+                s.drop_with_patterns.push(ImplPattern {
+                    generics: 0, self_ty, ctx_ty: ctx, delegates: [None; drop_with::MAX_DELEGATES],
+                });
+            }
+            // Either::A(CapVec), Either::B(Tok), Pair::Both(CapVec, Tok).
+            s.variants.extend_from_slice(&[(0, 1), (1, 1), (0, 2)]);
+            for (key, start, variants) in [(EITHER, 0, 2), (PAIR, 2, 1)] {
+                let adt = LinearAdt { is_enum: true, variants, holds, ..unmarked() };
+                s.index.push((key, crate::must_ok(u32::try_from(s.nodes.len()), "nodes index fits u32")));
+                s.nodes.push(Node { key, adt, variants: Some((start, variants)), inert: false });
+            }
+        }
+        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
+        let candidates = [DropWithCandidate {
+            local: 1, depth: 0, converted: false, base_ty: ctx, form: BindingForm::Owned,
+            initialized: true, borrow: BorrowState::Unborrowed,
+        }];
+        for ty in [either, union, pair, after] {
+            let mut moved = false;
+            let result = view.resolve_drop_with_tracking(store.view(), ty, &candidates, &mut |local, consumes| {
+                assert_eq!(local, 1);
+                if moved {
+                    return Err(LinearKind::DropWithUninitialized);
+                }
+                moved = consumes;
+                Ok(())
+            });
+            assert!(moved);
+            let expected = if ty == pair || ty == after { Err(LinearKind::DropWithUninitialized) } else { Ok(()) };
+            assert_eq!(result, Some(expected));
+        }
+    }
+
+    #[test]
+    fn borrow_linear_gathering_and_teardown_agree_on_stored_payloads() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut s = Summaries::new(alloc, false, 0, 0);
+        let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
+        with alloc = alloc {
+            s.index.push((TOK, 0));
+            s.nodes.push(Node { key: TOK, adt, variants: Some((0, 0)), inert: false });
+        }
+        let token = tc::PTy(0);
+        let plain = tc::PTy(1);
+        let args = tc::List { start: 0, len: 1 };
+        let name = tc::Name::of("Item");
+        let nodes = [
+            N::Adt(TOK, tc::List::EMPTY),
+            N::Bool,
+            N::Opaque(RESULT, args),
+            N::Alias { trait_: RESULT, name, args },
+            N::Closure { owner: RESULT, ordinal: 0, args },
+            N::Coroutine { owner: RESULT, ordinal: 0, args },
+            N::Future(tc::ExprId(0), plain, token),
+            N::ExTrait(RESULT, args),
+            N::ExProj { trait_: RESULT, name, args: tc::List::EMPTY, term: token },
+            N::Dynamic(tc::List { start: 1, len: 1 }),
+            N::Future(tc::ExprId(1), token, plain),
+        ];
+        let lists = [token, tc::PTy(8)];
+        let tys = tc::PTys::flat(&nodes, &lists);
+        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
+        let mut stack = guard(Vec::new(), alloc);
+        let mut keys = guard(Vec::new(), alloc);
+        for i in 2..=10 {
+            let ty = tc::PTy(i);
+            let stored = i != 10;
+            let mut steps = 0;
+            keys.0.clear();
+            with alloc = alloc {
+                crate::must_ok(adts_in(tys, ty, false, &mut stack.0, &mut keys.0, &mut steps), "gather stored ADTs");
+            }
+            assert_eq!(keys.0.contains(&TOK), stored);
+            assert_eq!(crate::must_ok(ty_holds(&s, tys, ty, 0), "compute held kinds").fixed == HOLDS_LINEAR, stored);
+            assert_eq!(view.ty_holds_linear(tys, ty, 0), stored);
+        }
+    }
+
+    #[test]
+    fn borrow_linear_incomplete_payload_walk_never_proves_a_field_inert() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut s = Summaries::new(alloc, false, 0, 0);
+        let adt = LinearAdt { holder: true, ..unmarked() };
+        with alloc = alloc {
+            s.index.push((CAP_VEC, 0));
+            s.nodes.push(Node { key: CAP_VEC, adt, variants: Some((0, 0)), inert: false });
+        }
+        let nodes = [
+            N::Bool,
+            N::Adt(TOK, tc::List::EMPTY),
+            N::Adt(CAP_VEC, tc::List { start: 0, len: 65 }),
+            N::Tuple(tc::List { start: 65, len: 1 }),
+            N::Adt(CAP_VEC, tc::List { start: 65, len: 1 }),
+        ];
+        let args = [tc::PTy(0); 65];
+        let tys = tc::PTys::flat(&nodes, &args);
+        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
+        assert!(!view.ty_holds_linear(tys, tc::PTy(0), 16));
+        assert!(view.ty_holds_linear(tys, tc::PTy(0), 17));
+        for i in 1..=5 {
+            assert!(view.ty_holds_linear(tys, tc::PTy(i), 0), "unknown or oversized type {i}");
+        }
     }
 }

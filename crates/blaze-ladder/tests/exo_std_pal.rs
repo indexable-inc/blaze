@@ -5,6 +5,10 @@
 //! changes to `library/std` are resolved, type-checked, borrow-checked, and JIT-executed
 //! without needing to recut or publish a toolchain shelf.
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -23,7 +27,7 @@ use blaze_scope::task::Serial;
 fn walk_std_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
-        .map(|e| e.expect("dir entry"))
+        .map(|e| must_ok(e, "dir entry"))
         .collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -31,7 +35,7 @@ fn walk_std_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         if path.is_dir() {
             walk_std_files(root, &path, out);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
-            let rel = path.strip_prefix(root).expect("strip prefix");
+            let rel = must_ok(path.strip_prefix(root), "strip prefix");
             let key = format!("std/{}", rel.to_string_lossy().replace('\\', "/"));
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -58,12 +62,11 @@ struct WithDiskStd<'t> {
 
 impl<'t> SourceTexts<'t> for WithDiskStd<'t> {
     fn read(&self, krate: usize, path: &str) -> Option<&'t str> {
-        if krate == self.std_krate
-            && let Some(rest) = path.strip_prefix("/toolchain/")
-            && let Some((_, inner)) = rest.split_once('/')
-            && let Some(text) = self.std_files.get(inner)
-        {
-            return Some(text.as_str());
+        if krate == self.std_krate {
+            let inner = path.strip_prefix("/toolchain/").and_then(|rest| rest.split_once('/'));
+            if let Some(text) = inner.and_then(|(_, path)| self.std_files.get(path)) {
+                return Some(text.as_str());
+            }
         }
         self.base.read(krate, path)
     }
@@ -79,7 +82,7 @@ fn check_std_modules(
 ) -> usize {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("infer frame");
+    let frame = must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "infer frame");
     let mut world = ProjectWorld::new(names, &frame, sources, alloc)
         .unwrap_or_else(|e| panic!("ProjectWorld::new: {e}"));
 
@@ -314,14 +317,14 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
 
 #[test]
 fn exo_std_host_bridge_typechecks_and_runs() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone()))
         .unwrap_or_else(|e| panic!("open toolchain at {shelf}: {e}"));
 
     let std_files = load_disk_std_files();
     let user_files = [("/exo_app/src/main.rs".to_string(), HOST_BRIDGE_PROGRAM.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("edition 2024");
+    let edition = must_ok(edition::PackageEdition::of_manifest("2024"), "edition 2024");
     let user = UserCrate {
         name: "exo_app",
         dir: "/exo_app/",
@@ -332,8 +335,8 @@ fn exo_std_host_bridge_typechecks_and_runs() {
     };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs::new: {e}"));
     let crates: Vec<CrateInput<'_>> = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
-    let std_idx = crates.iter().position(|c| c.name == "std").expect("std crate");
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(must_ok(u32::try_from(i), "crate index")));
+    let std_idx = must_some(crates.iter().position(|c| c.name == "std"), "std crate");
     let sysroot = Sysroot {
         core: at("core"),
         alloc: at("alloc"),
@@ -355,7 +358,7 @@ fn exo_std_host_bridge_typechecks_and_runs() {
     println!("host std exo+caps+stdio items typeck+borrowck clean: {checked} bodies");
 
     // Compile and JIT-execute HOST_BRIDGE_PROGRAM against the overlaid `library/std`.
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
+    let frame = must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
     let mut left_out = Vec::new();
     let mut program = Front2Program::survey(&names, &frame, &sources, &mut left_out, Alloc::global())
         .unwrap_or_else(|e| panic!("Front2Program::survey: {e}"));
@@ -367,7 +370,7 @@ fn exo_std_host_bridge_typechecks_and_runs() {
     let built = build_with(&mut program, blaze_build::OverflowChecks::On, Alloc::global())
         .unwrap_or_else(|e| panic!("build_with: {e}"));
     let heap = blaze_own::testing::heap();
-    let argv = Argv::new_in("exo_app", &[], heap.alloc()).expect("argv");
+    let argv = must_ok(Argv::new_in("exo_app", &[], heap.alloc()), "argv");
     let ran = ran_built_given(built, Given { host: None, args: Some(argv.c()) }, heap.shared())
         .unwrap_or_else(|e| panic!("ran_built_given: {e}"));
     drop(argv);
@@ -381,7 +384,7 @@ fn exo_std_host_bridge_typechecks_and_runs() {
 
 #[test]
 fn exo_target_os_pal_resolves_and_typechecks() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone()))
         .unwrap_or_else(|e| panic!("open toolchain at {shelf}: {e}"));
@@ -389,7 +392,7 @@ fn exo_target_os_pal_resolves_and_typechecks() {
     let std_files = load_disk_std_files();
     let user_src = "fn main() {}\n";
     let user_files = [("/exo_guest/src/main.rs".to_string(), user_src.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("edition 2024");
+    let edition = must_ok(edition::PackageEdition::of_manifest("2024"), "edition 2024");
     let user = UserCrate {
         name: "exo_guest",
         dir: "/exo_guest/",
@@ -400,8 +403,8 @@ fn exo_target_os_pal_resolves_and_typechecks() {
     };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs::new: {e}"));
     let mut crates: Vec<CrateInput<'_>> = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
-    let std_idx = crates.iter().position(|c| c.name == "std").expect("std crate");
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(must_ok(u32::try_from(i), "crate index")));
+    let std_idx = must_some(crates.iter().position(|c| c.name == "std"), "std crate");
     let sysroot = Sysroot {
         core: at("core"),
         alloc: at("alloc"),

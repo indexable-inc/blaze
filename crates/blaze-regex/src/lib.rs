@@ -1,8 +1,12 @@
 //! Pure `#![no_std]` linear-time Thompson NFA / PikeVM regular expression engine and AST.
 //!
-//! Guaranteed `O(n * m)` worst-case matching time (where `n` is the input length and `m` is the
+//! Each search visits `O(n * m)` states (where `n` is the input length and `m` is the
 //! compiled NFA state count) — never catastrophic backtracking — with explicit compile-time
 //! ([`RegexLimits`]) and match-time (`max_steps`) budgets and caller-named allocators.
+//! Captures copy the requested slots per live thread. Multi-match operations share one
+//! step budget across searches. Irregular failed suffixes can require repeated scans,
+//! so the effective budget is `min(max_steps, 32 * (text.len() + 1) * state_count)`.
+//! Exhaustion returns [`RegexErrorKind::StepLimitExceeded`] with that effective limit.
 //!
 //! # Supported syntax
 //!
@@ -36,13 +40,10 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, cap, replace_linear};
 
 mod nfa;
 pub mod parse;
@@ -52,7 +53,21 @@ mod tests;
 use nfa::{Nfa, PikeVmScratch};
 pub use parse::{NamedCapture, ParseOptions};
 
+// Bound speculative reservations only. Fallible pushes grow larger buffers as needed.
+const INITIAL_ITEMS: usize = 4096;
+
+// Even with permissive caller budgets, bound the flat AST, expansion and
+// per-thread capture storage.
+const MAX_PATTERN_BYTES: usize = 256 * 1024;
+const MAX_GROUP_DEPTH: usize = 256;
+const MAX_STATES: usize = 256 * 1024;
+const MAX_THREAD_SLOTS: usize = 4 * 1024 * 1024;
+
 /// Explicit compile-time and default execution limits for [`Regex`].
+///
+/// The parser also caps patterns at 256 KiB and open parentheses at 256.
+/// Compilation permits at most 262,144 states and 4,194,304 capture slots
+/// per PikeVM thread list (two slots per group, including group 0, per state).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RegexLimits {
     /// Maximum pattern length in bytes.
@@ -61,7 +76,7 @@ pub struct RegexLimits {
     pub most_states: usize,
     /// Maximum number of explicit capturing groups `(...)` (group 0 is always present).
     pub most_captures: usize,
-    /// Maximum repetition bound in `{m}`, `{m,}`, or `{m,n}`.
+    /// Maximum repetition bound in `{m}`, `{m,}`, or `{m,n}`, capped at `u32::MAX`.
     pub most_repeat: usize,
     /// Default step budget for matching operations.
     pub most_steps: usize,
@@ -94,8 +109,10 @@ pub struct RegexError {
 /// Specific reason a [`Regex`] compile or match call failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RegexErrorKind {
-    /// Pattern byte length exceeded `RegexLimits::most_pattern_bytes`.
+    /// Pattern byte length exceeded the effective byte limit.
     PatternTooLarge { bytes: usize, limit: usize },
+    /// Too many simultaneously open parenthesized groups.
+    NestingTooDeep { limit: usize },
     /// Opening `(` had no matching `)`.
     UnclosedGroup,
     /// Encountered `)` without an open group.
@@ -118,13 +135,13 @@ pub enum RegexErrorKind {
     InvalidQuantifier,
     /// Unrecognized or malformed inline flag group `(?...)`.
     InvalidFlag,
-    /// Compiled NFA exceeded `RegexLimits::most_states`.
+    /// Compiled NFA exceeded the effective state limit.
     TooManyStates { limit: usize },
     /// Explicit capturing group count exceeded `RegexLimits::most_captures`.
     TooManyCaptures { limit: usize },
-    /// Counted repetition `{m,n}` exceeded `RegexLimits::most_repeat`.
+    /// Counted repetition `{m,n}` exceeded the effective repeat limit.
     RepeatTooLarge { count: usize, limit: usize },
-    /// PikeVM execution exceeded the caller's `max_steps` budget.
+    /// PikeVM exhausted the effective step budget, including any multi-search ceiling.
     StepLimitExceeded { steps: usize, limit: usize },
     /// The caller's allocator refused an allocation.
     Alloc(AllocFailure),
@@ -147,6 +164,9 @@ impl fmt::Display for RegexError {
         match self.kind {
             RegexErrorKind::PatternTooLarge { bytes, limit } => {
                 write!(f, "bstd::regex: pattern size {bytes} bytes exceeds limit {limit}")
+            }
+            RegexErrorKind::NestingTooDeep { limit } => {
+                write!(f, "bstd::regex: byte {}: group nesting exceeds limit {limit}", self.offset)
             }
             RegexErrorKind::UnclosedGroup => {
                 write!(f, "bstd::regex: byte {}: unclosed group `(`", self.offset)
@@ -268,9 +288,21 @@ impl Match {
 }
 
 /// Captured group spans from a single regex match (group `0` is always the full match).
-#[derive(Debug)]
 pub struct Captures<A: Allocator> {
-    groups: Vec<Option<Match>, A>,
+    storage: A,
+    groups: cap::Vec<Option<Match>>,
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for Captures<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Captures").field("groups", &self.groups).finish()
+    }
+}
+
+impl<A: Allocator> Drop for Captures<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.groups, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<A: Allocator> Captures<A> {
@@ -314,8 +346,16 @@ pub(crate) enum RegexPlant {
 #[derive(Debug)]
 pub struct Regex<A: Allocator> {
     nfa: Nfa<A>,
-    named_captures: Vec<NamedCapture, A>,
-    capture_names: String<A>,
+    named_captures: cap::Vec<NamedCapture>,
+    capture_names: cap::String,
+}
+
+impl<A: Allocator> Drop for Regex<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.nfa.storage);
+        replace_linear(&mut self.named_captures, cap::Vec::new()).drop_with(erased.handle());
+        replace_linear(&mut self.capture_names, cap::String::new()).drop_with(erased.handle());
+    }
 }
 
 impl<A: Allocator> Regex<A> {
@@ -341,6 +381,7 @@ impl<A: Allocator> Regex<A> {
         Self::compile_planted_with_options(pattern, limits, options, alloc, RegexPlant::None)
     }
 
+    #[cfg(test)]
     pub(crate) fn compile_planted(
         pattern: &str,
         limits: RegexLimits,
@@ -357,17 +398,23 @@ impl<A: Allocator> Regex<A> {
         pattern: &str,
         limits: RegexLimits,
         options: ParseOptions,
-        alloc: A,
+        storage: A,
         plant: RegexPlant,
     ) -> Result<Self, RegexError>
     where
         A: Copy,
     {
-        let mut ast = parse::parse_pattern_internal(pattern, limits, options, alloc, plant)?;
-        let named_captures = core::mem::replace(&mut ast.named_captures, Vec::new_in(alloc));
-        let capture_names = core::mem::replace(&mut ast.capture_names, String::new_in(alloc));
-        let nfa = nfa::compile_ast(ast, limits, alloc, plant)?;
-        Ok(Self { nfa, named_captures, capture_names })
+        let mut ast = parse::parse_pattern_internal(pattern, limits, options, storage, plant)?;
+        let erased = Erased::new(&storage);
+        with alloc = erased.handle() {
+            let nfa = nfa::compile_ast(&mut ast, limits, storage, plant)?;
+            Ok(Self {
+                nfa,
+                named_captures: cap::Vec::try_from_slice(ast.named_captures.as_slice())
+                    .map_err(RegexError::alloc)?,
+                capture_names: replace_linear(&mut ast.capture_names, cap::String::new()),
+            })
+        }
     }
 
     /// Number of states in the compiled NFA.
@@ -401,7 +448,8 @@ impl<A: Allocator> Regex<A> {
     pub fn capture_index(&self, name: &str) -> Option<usize> {
         for &cap in self.named_captures.as_slice() {
             if self.capture_name(cap) == name {
-                return usize::try_from(cap.group).ok();
+                let Ok(index) = usize::try_from(cap.group) else { return None };
+                return Some(index);
             }
         }
         None
@@ -448,16 +496,24 @@ impl<A: Allocator> Regex<A> {
         Ok(vm.match_zero())
     }
 
-    /// Find all non-overlapping leftmost-first matches in `text`, sharing `max_steps` across the
-    /// entire scan.
-    pub fn find_all<S: Allocator + Copy>(
+    // At each boundary one pass charges a position and a seed, at most one
+    // thread and one consuming edge per state, and at most two epsilon edges
+    // per visited state. Allow several passes for overlapping failed suffixes.
+    fn scan_limit(&self, text: &str, max_steps: usize) -> usize {
+        let boundaries = text.len().saturating_add(1);
+        max_steps.min(boundaries.saturating_mul(self.state_count()).saturating_mul(32))
+    }
+
+    /// Find all non-overlapping leftmost-first matches in `text`.
+    /// The scan shares the smaller of `max_steps` and `32 * (text.len() + 1) * state_count`.
+    pub fn find_all(
         &self,
         text: &str,
         max_steps: usize,
-        alloc: S,
-    ) -> Result<Vec<Match, S>, RegexError> {
-        let mut vm = PikeVmScratch::new(self.nfa.state_count(), 2, alloc)?;
-        let mut out = Vec::new_in(alloc);
+    ) -> Result<cap::Vec<Match>, RegexError> using alloc: Alloc<'_> {
+        let max_steps = self.scan_limit(text, max_steps);
+        let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
+        let mut out = LinearGuard::new(cap::Vec::<Match>::new(), move |v| v.drop_with(alloc));
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
 
@@ -477,7 +533,7 @@ impl<A: Allocator> Regex<A> {
                 break;
             }
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Find the leftmost-first match and all capturing group spans in `text`.
@@ -493,8 +549,7 @@ impl<A: Allocator> Regex<A> {
         if !self.nfa.search_from(text, 0, &mut vm, &mut remaining, max_steps)? {
             return Ok(None);
         }
-        let groups = vm.extract_groups(self.nfa.num_groups(), alloc)?;
-        Ok(Some(Captures { groups }))
+        vm.extract_groups(self.nfa.num_groups(), alloc).map(Some)
     }
 
     /// Match the entire string `text` (`0..text.len()`) and return all capturing group spans.
@@ -510,25 +565,28 @@ impl<A: Allocator> Regex<A> {
         if !self.nfa.match_full(text, &mut vm, &mut remaining, max_steps)? {
             return Ok(None);
         }
-        let groups = vm.extract_groups(self.nfa.num_groups(), alloc)?;
-        Ok(Some(Captures { groups }))
+        vm.extract_groups(self.nfa.num_groups(), alloc).map(Some)
     }
 
     /// Replace every non-overlapping match in `text` with `replacement`.
+    /// Uses the same shared step ceiling as [`Self::find_all`].
     ///
     /// Supports capture-group expansion in `replacement`: `$0`, `$N`, `${N}`, and `$$` (literal
     /// `$`). An unescaped `$` not followed by digits, `{digits}`, or `$` is emitted literally.
-    pub fn replace_all<S: Allocator + Copy>(
+    pub fn replace_all(
         &self,
         text: &str,
         replacement: &str,
         max_steps: usize,
-        alloc: S,
-    ) -> Result<String<S>, RegexError> {
+    ) -> Result<cap::String, RegexError> using alloc: Alloc<'_> {
         let uses_captures = replacement.as_bytes().contains(&b'$');
         let slots = if uses_captures { self.nfa.num_slots() } else { 2 };
-        let mut vm = PikeVmScratch::new(self.nfa.state_count(), slots, alloc)?;
-        let mut out = String::try_with_capacity_in(text.len(), alloc).map_err(RegexError::alloc)?;
+        let max_steps = self.scan_limit(text, max_steps);
+        let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), slots, alloc)?;
+        let mut out = LinearGuard::new(
+            cap::String::try_with_capacity(text.len().min(INITIAL_ITEMS)).map_err(RegexError::alloc)?,
+            move |v| v.drop_with(alloc),
+        );
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
         let mut last_copied = 0usize;
@@ -566,18 +624,19 @@ impl<A: Allocator> Regex<A> {
         if let Some(tail) = text.get(last_copied..) {
             out.try_push_str(tail).map_err(RegexError::alloc)?;
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Split `text` on every non-overlapping match, returning borrowed slices of `text`.
-    pub fn split<'t, S: Allocator + Copy>(
+    /// Uses the same shared step ceiling as [`Self::find_all`].
+    pub fn split<'t>(
         &self,
         text: &'t str,
         max_steps: usize,
-        alloc: S,
-    ) -> Result<Vec<&'t str, S>, RegexError> {
-        let mut vm = PikeVmScratch::new(self.nfa.state_count(), 2, alloc)?;
-        let mut out = Vec::new_in(alloc);
+    ) -> Result<cap::Vec<&'t str>, RegexError> using alloc: Alloc<'_> {
+        let max_steps = self.scan_limit(text, max_steps);
+        let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
+        let mut out = LinearGuard::new(cap::Vec::<&'t str>::new(), move |v| v.drop_with(alloc));
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
         let mut last_end = 0usize;
@@ -602,7 +661,7 @@ impl<A: Allocator> Regex<A> {
         }
         let tail = text.get(last_end..).unwrap_or("");
         out.try_push(tail).map_err(|r| RegexError::alloc(r.why))?;
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
@@ -615,13 +674,13 @@ fn next_char_boundary(text: &str, pos: usize) -> Option<usize> {
 }
 
 /// Expand `$0`, `$N`, `${N}`, and `$$` in `replacement` using captured `slots`.
-fn expand_replacement<A: Allocator>(
+fn expand_replacement(
     text: &str,
     replacement: &str,
     slots: &[Option<usize>],
     num_groups: usize,
-    out: &mut String<A>,
-) -> Result<(), RegexError> {
+    out: &mut cap::String,
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     let bytes = replacement.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -703,13 +762,13 @@ fn expand_replacement<A: Allocator>(
     Ok(())
 }
 
-fn push_group_span<A: Allocator>(
+fn push_group_span(
     text: &str,
     slots: &[Option<usize>],
     num_groups: usize,
     group: usize,
-    out: &mut String<A>,
-) -> Result<(), RegexError> {
+    out: &mut cap::String,
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     if group >= num_groups {
         return Ok(());
     }
@@ -719,10 +778,10 @@ fn push_group_span<A: Allocator>(
     let Some(end_slot) = start_slot.checked_add(1) else {
         return Ok(());
     };
-    if let (Some(Some(s)), Some(Some(e))) = (slots.get(start_slot), slots.get(end_slot))
-        && let Some(slice) = text.get(*s..*e)
-    {
-        out.try_push_str(slice).map_err(RegexError::alloc)?;
+    if let (Some(Some(s)), Some(Some(e))) = (slots.get(start_slot), slots.get(end_slot)) {
+        if let Some(slice) = text.get(*s..*e) {
+            out.try_push_str(slice).map_err(RegexError::alloc)?;
+        }
     }
     Ok(())
 }

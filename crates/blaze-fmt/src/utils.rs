@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use crate::ast::ExprKind as E;
 use crate::ast::YieldKind;
 use crate::ast::{
     self, Attribute, ImplRestriction, MetaItem, MetaItemInner, MetaItemKind, MutRestriction,
@@ -34,20 +35,8 @@ pub(crate) fn rewrite_ident<'a>(context: &'a RewriteContext<'_>, ident: symbol::
 pub(crate) fn extra_offset(text: &str, shape: Shape) -> usize {
     match text.rfind('\n') {
         // 1 for newline character
-        Some(idx) => text.len().saturating_sub(idx + 1 + shape.used_width()),
+        Some(idx) => text.len().saturating_sub(idx + 1).saturating_sub(shape.used_width()),
         None => text.len(),
-    }
-}
-
-pub(crate) fn is_same_visibility(a: &Visibility, b: &Visibility) -> bool {
-    match (&a.kind, &b.kind) {
-        (
-            VisibilityKind::Restricted { path: p, .. },
-            VisibilityKind::Restricted { path: q, .. },
-        ) => pprust::path_to_string(p) == pprust::path_to_string(q),
-        (VisibilityKind::Public, VisibilityKind::Public)
-        | (VisibilityKind::Inherited, VisibilityKind::Inherited) => true,
-        _ => false,
     }
 }
 
@@ -61,12 +50,10 @@ pub(crate) fn format_visibility(
         VisibilityKind::Inherited => Cow::from(""),
         VisibilityKind::Restricted { ref path, .. } => {
             let Path { ref segments, .. } = **path;
-            let mut segments_iter = segments.iter().map(|seg| rewrite_ident(context, seg.ident));
-            if path.is_global() {
-                segments_iter
-                    .next()
-                    .expect("Non-global path in pub(restricted)?");
-            }
+            let segments_iter = segments
+                .iter()
+                .skip(usize::from(path.is_global()))
+                .map(|seg| rewrite_ident(context, seg.ident));
             let is_keyword = |s: &str| s == "crate" || s == "self" || s == "super";
             let path = segments_iter.collect::<Vec<_>>().join("::");
             let in_str = if is_keyword(&path) { "" } else { "in " };
@@ -103,10 +90,10 @@ fn format_restriction(
             shorthand,
         } => {
             let Path { ref segments, .. } = **path;
-            let mut segments_iter = segments.iter().map(|seg| rewrite_ident(context, seg.ident));
-            if path.is_global() && segments_iter.next().is_none() {
-                panic!("non-global path in {kw}(restricted)?");
-            }
+            let mut segments_iter = segments
+                .iter()
+                .skip(usize::from(path.is_global()))
+                .map(|seg| rewrite_ident(context, seg.ident));
             // FIXME use `segments_iter.intersperse("::").collect::<String>()` once
             // `#![feature(iter_intersperse)]` is re-stabilized.
             let path = crate::iter::IterExt::join(&mut segments_iter, "::");
@@ -241,12 +228,31 @@ pub(crate) fn is_single_line(s: &str) -> bool {
 
 #[inline]
 pub(crate) fn first_line_contains_single_line_comment(s: &str) -> bool {
-    s.lines().next().map_or(false, |l| l.contains("//"))
+    s.lines().next().map_or(false, last_line_contains_single_line_comment)
 }
 
 #[inline]
 pub(crate) fn last_line_contains_single_line_comment(s: &str) -> bool {
-    s.lines().last().map_or(false, |l| l.contains("//"))
+    if !s.lines().next_back().map_or(false, |line| line.contains("//")) {
+        return false;
+    }
+    // Keep lexer state from earlier lines of raw strings and block comments.
+    let line_end = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
+    matches!(
+        rustc_lexer::tokenize(line_end, rustc_lexer::FrontmatterAllowed::No)
+            .last()
+            .map(|token| token.kind),
+        Some(rustc_lexer::TokenKind::LineComment { .. })
+    )
+}
+
+#[test]
+fn line_comment_checks_ignore_urls_and_block_comments() {
+    let text = "let x = \"https://example\"; /* // */";
+    assert!(!first_line_contains_single_line_comment(text));
+    assert!(!last_line_contains_single_line_comment("r#\"abc\n//\"#"));
+    assert!(last_line_contains_single_line_comment("x\n// café\r\n"));
+    assert!(first_line_contains_single_line_comment("x // café\ny"));
 }
 
 #[inline]
@@ -265,7 +271,7 @@ pub(crate) fn first_line_width(s: &str) -> usize {
 pub(crate) fn last_line_width(s: &str, tab_spaces: usize) -> usize {
     let last_line = s.rsplitn(2, '\n').next().unwrap_or("");
     let (prefix_width, prefix_end) = get_prefix_space_width_and_end(last_line, tab_spaces);
-    prefix_width + unicode_str_width(&last_line[prefix_end..])
+    prefix_width.saturating_add(unicode_str_width(last_line.get(prefix_end..).unwrap_or_default()))
 }
 
 /// The total used width of the last line.
@@ -274,16 +280,13 @@ pub(crate) fn last_line_used_width(s: &str, offset: usize, tab_spaces: usize) ->
     if s.contains('\n') {
         last_line_width(s, tab_spaces)
     } else {
-        offset + unicode_str_width(s)
+        offset.saturating_add(unicode_str_width(s))
     }
 }
 
 #[inline]
 pub(crate) fn trimmed_last_line_width(s: &str) -> usize {
-    unicode_str_width(match s.rfind('\n') {
-        Some(n) => s[(n + 1)..].trim(),
-        None => s.trim(),
-    })
+    unicode_str_width(s.rsplit_once('\n').map_or(s, |(_, line)| line).trim())
 }
 
 #[inline]
@@ -310,9 +313,9 @@ fn is_skip(meta_item: &MetaItem) -> bool {
             path_str == skip_annotation().as_str() || path_str == depr_skip_annotation().as_str()
         }
         MetaItemKind::List(ref l) => {
-            meta_item.has_name(sym::cfg_attr) && l.len() == 2 && is_skip_nested(&l[1])
+            meta_item.has_name(sym::cfg_attr) && l.len() == 2 && l.last().is_some_and(is_skip_nested)
         }
-        _ => false,
+        MetaItemKind::NameValue(_) => false,
     }
 }
 
@@ -351,7 +354,15 @@ pub(crate) fn semicolon_for_expr(context: &RewriteContext<'_>, expr: &ast::Expr)
         ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..) => {
             context.config.trailing_semicolon()
         }
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::InlineAsm(..)
+        | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..)
+        | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -363,7 +374,7 @@ pub(crate) fn semicolon_for_stmt(
 ) -> bool {
     match stmt.kind {
         ast::StmtKind::Semi(ref expr) => match expr.kind {
-            ast::ExprKind::While(..) | ast::ExprKind::Loop(..) | ast::ExprKind::ForLoop { .. } => {
+            ast::ExprKind::While(..) | ast::ExprKind::Loop(..) | ast::ExprKind::ForLoop(..) => {
                 false
             }
             ast::ExprKind::Break(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Ret(..) => {
@@ -371,10 +382,22 @@ pub(crate) fn semicolon_for_stmt(
                 // **and** this is the last expr (even though any following exprs are unreachable)
                 context.config.trailing_semicolon() || !is_last_expr
             }
-            _ => true,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+            | E::Type(..) | E::Let(..) | E::If(..) | E::Match(..) | E::Closure(..)
+            | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..)
+            | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
+            | E::Underscore | E::Path(..) | E::AddrOf(..) | E::InlineAsm(..) | E::OffsetOf(..)
+            | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            | E::Dummy => true,
         },
         ast::StmtKind::Expr(..) => false,
-        _ => true,
+        ast::StmtKind::Let(_)
+        | ast::StmtKind::Item(_)
+        | ast::StmtKind::Empty
+        | ast::StmtKind::MacCall(_) => true,
     }
 }
 
@@ -382,7 +405,11 @@ pub(crate) fn semicolon_for_stmt(
 pub(crate) fn stmt_expr(stmt: &ast::Stmt) -> Option<&ast::Expr> {
     match stmt.kind {
         ast::StmtKind::Expr(ref expr) => Some(expr),
-        _ => None,
+        ast::StmtKind::Let(_)
+        | ast::StmtKind::Item(_)
+        | ast::StmtKind::Semi(_)
+        | ast::StmtKind::Empty
+        | ast::StmtKind::MacCall(_) => None,
     }
 }
 
@@ -407,48 +434,8 @@ pub(crate) fn count_newlines(input: &str) -> usize {
     input.bytes().filter(|&b| b == b'\n').count()
 }
 
-// For format_missing and last_pos, need to use the source callsite (if applicable).
-// Required as generated code spans aren't guaranteed to follow on from the last span.
-macro_rules! source {
-    ($this:ident, $sp:expr) => {
-        $sp.source_callsite()
-    };
-}
-
 pub(crate) fn mk_sp(lo: BytePos, hi: BytePos) -> Span {
     Span::new(lo, hi, SyntaxContext::root(), None)
-}
-
-pub(crate) fn mk_sp_lo_plus_one(lo: BytePos) -> Span {
-    Span::new(lo, lo + BytePos(1), SyntaxContext::root(), None)
-}
-
-// Returns `true` if the given span does not intersect with file lines.
-macro_rules! out_of_file_lines_range {
-    ($self:ident, $span:expr) => {
-        !$self.config.file_lines().is_all()
-            && !$self
-                .config
-                .file_lines()
-                .intersects(&$self.psess.lookup_line_range($span))
-    };
-}
-
-macro_rules! skip_out_of_file_lines_range_err {
-    ($self:ident, $span:expr) => {
-        if out_of_file_lines_range!($self, $span) {
-            return Err(RewriteError::SkipFormatting);
-        }
-    };
-}
-
-macro_rules! skip_out_of_file_lines_range_visitor {
-    ($self:ident, $span:expr) => {
-        if out_of_file_lines_range!($self, $span) {
-            $self.push_rewrite($span, None);
-            return;
-        }
-    };
 }
 
 // Wraps String in an Option. Returns Some when the string adheres to the
@@ -475,7 +462,8 @@ pub(crate) fn filtered_str_fits(
     let snippet = &filter_normal_code(snippet);
     if !snippet.is_empty() {
         // First line must fits with `shape.width`.
-        if first_line_width(snippet) > shape.width {
+        let mut lines = snippet.lines();
+        if last_line_width(lines.next().unwrap_or_default(), tab_spaces) > shape.width {
             return false;
         }
         // If the snippet does not include newline, we are done.
@@ -483,20 +471,24 @@ pub(crate) fn filtered_str_fits(
             return true;
         }
         // The other lines must fit within the maximum width.
-        if snippet
-            .lines()
-            .skip(1)
-            .any(|line| unicode_str_width(line) > max_width)
-        {
+        if lines.any(|line| last_line_width(line, tab_spaces) > max_width) {
             return false;
         }
         // A special check for the last line, since the caller may
         // place trailing characters on this line.
-        if last_line_width(snippet, tab_spaces) > shape.used_width() + shape.width {
+        if last_line_width(snippet, tab_spaces) > shape.used_width().saturating_add(shape.width) {
             return false;
         }
     }
     true
+}
+
+#[test]
+fn hard_tabs_consume_their_configured_width_on_every_line() {
+    let shape = Shape::legacy(5, Indent::empty());
+    assert!(filtered_str_fits("\tx\n\ty\nz", 5, 4, shape));
+    assert!(!filtered_str_fits("\txx\ny", 5, 4, shape));
+    assert!(!filtered_str_fits("x\n\tyy\nz", 5, 4, shape));
 }
 
 #[inline]
@@ -524,7 +516,14 @@ pub(crate) fn left_most_sub_expr(e: &ast::Expr) -> &ast::Expr {
         | ast::ExprKind::Index(ref e, _, _)
         | ast::ExprKind::Range(Some(ref e), _, _)
         | ast::ExprKind::Try(ref e) => left_most_sub_expr(e),
-        _ => e,
+        E::Array(..) | E::ConstBlock(..) | E::MethodCall(..) | E::Tup(..) | E::Unary(..)
+        | E::Move(..) | E::Lit(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
+        | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+        | E::Use(..) | E::TryBlock(..) | E::Range(..) | E::Underscore | E::Path(..)
+        | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+        | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..)
+        | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => e,
     }
 }
 
@@ -554,7 +553,7 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
         | ast::ExprKind::ConstBlock(..)
         | ast::ExprKind::Gen(..)
         | ast::ExprKind::Loop(..)
-        | ast::ExprKind::ForLoop { .. }
+        | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::TryBlock(..)
         | ast::ExprKind::Match(..) => repr.contains('\n'),
         ast::ExprKind::Paren(ref expr)
@@ -602,7 +601,7 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
 /// Removes trailing spaces from the specified snippet. We do not remove spaces
 /// inside strings or comments.
 pub(crate) fn remove_trailing_white_spaces(text: &str) -> String {
-    let mut buffer = String::with_capacity(text.len());
+    let mut buffer = String::with_capacity(text.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut space_buffer = String::with_capacity(128);
     for (char_kind, c) in CharClasses::new(text.chars()) {
         match c {
@@ -699,7 +698,14 @@ pub(crate) fn trim_left_preserve_layout(
                     None
                 }
                 FullCodeCharKind::InString | FullCodeCharKind::EndString => None,
-                _ => prefix_space_width,
+                FullCodeCharKind::Normal
+                | FullCodeCharKind::StartComment
+                | FullCodeCharKind::InComment
+                | FullCodeCharKind::EndComment
+                | FullCodeCharKind::StartStringCommented
+                | FullCodeCharKind::EndStringCommented
+                | FullCodeCharKind::InStringCommented
+                | FullCodeCharKind::StartString => prefix_space_width,
             }
         })
         .min()?;
@@ -713,8 +719,9 @@ pub(crate) fn trim_left_preserve_layout(
                     |&(trimmed, ref line, prefix_space_width)| match prefix_space_width {
                         _ if !trimmed => line.to_owned(),
                         Some(original_indent_width) => {
-                            let new_indent_width = indent.width()
-                                + original_indent_width.saturating_sub(min_prefix_space_width);
+                            let new_indent_width = indent.width().saturating_add(
+                                original_indent_width.saturating_sub(min_prefix_space_width),
+                            );
                             let new_indent = Indent::from_width(config, new_indent_width);
                             format!("{}{}", new_indent.to_string(config), line)
                         }
@@ -750,12 +757,12 @@ pub(crate) fn is_empty_line(s: &str) -> bool {
 }
 
 fn get_prefix_space_width_and_end(s: &str, tab_spaces: usize) -> (usize, usize) {
-    let mut width = 0;
+    let mut width = 0usize;
 
     for (i, c) in s.char_indices() {
         match c {
-            ' ' => width += 1,
-            '\t' => width += tab_spaces,
+            ' ' => width = width.saturating_add(1),
+            '\t' => width = width.saturating_add(tab_spaces),
             _ => return (width, i),
         }
     }
@@ -775,5 +782,5 @@ impl NodeIdExt for NodeId {
 /// rustfmt's width (unicode-width 0.1.14's), which takes a `\n` as no column where
 /// `blaze_unicode::str_width` takes it as one.
 pub(crate) fn unicode_str_width(s: &str) -> usize {
-    blaze_unicode::str_width(s) - s.bytes().filter(|it| *it == b'\n').count()
+    blaze_unicode::str_width(s).saturating_sub(s.bytes().filter(|it| *it == b'\n').count())
 }

@@ -9,20 +9,36 @@
 //!
 //! Safety invariant for `io_uring` / async DMA cancellation:
 //! while any DMA buffer lent from this task's arena is still in flight in the kernel (including
-//! after external cancellation before the cancel CQE lands), `in_flight_dma > 0`, and
+//! after external cancellation until the original operation's terminal CQE), `in_flight_dma > 0`, and
 //! [`TaskFrame::try_reset`] / [`TaskFrame::try_into_parts`] refuses with [`FrameBusy`] until
-//! every [`DmaTicket`] has been returned via [`TaskFrame::complete_dma`].
+//! every [`DmaTicket`] has been returned via [`TaskFrame::try_complete_dma`].
 
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::planted::{NoPlant, Planted, Plants};
 
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_frame_id() -> Result<u64, FrameBusy> {
+    let Ok(id) = NEXT_FRAME_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        cur.checked_add(1)
+    }) else {
+        return Err(FrameBusy { in_flight_dma: 0 });
+    };
+    Ok(id)
+}
+
 /// Linear proof token representing one DMA buffer from a [`TaskFrame`] currently owned by the
-/// kernel / IO driver. Must be returned to [`TaskFrame::complete_dma`] once the operation (or its
-/// cancellation) completes.
+/// kernel / IO driver. Return to [`TaskFrame::try_complete_dma`] only when the driver has
+/// stopped accessing the buffer. A cancellation request's own CQE is insufficient.
+/// Each ticket carries the submitting frame's unique owner id so cross-frame completions are
+/// rejected by construction.
 #[blaze::linear]
+#[must_use = "return this ticket to the submitting frame after DMA drains"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct DmaTicket {
+    frame_id: u64,
     id: u32,
 }
 
@@ -35,7 +51,8 @@ impl DmaTicket {
 }
 
 /// Refusal returned when a caller tries to reset or dismantle a [`TaskFrame`] while kernel DMA
-/// operations referencing its arena memory have not yet completed.
+/// operations referencing its arena memory have not yet completed. A zero count on
+/// submission means that the global frame id space has been exhausted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FrameBusy {
     pub in_flight_dma: u32,
@@ -43,6 +60,9 @@ pub struct FrameBusy {
 
 impl fmt::Display for FrameBusy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.in_flight_dma == 0 {
+            return f.write_str("cannot submit DMA: task frame ids exhausted");
+        }
         write!(
             f,
             "cannot reset or release task frame while {} DMA operation(s) are still in flight",
@@ -66,47 +86,99 @@ impl Plants for TaskFramePlant {}
 /// Pairs an owned task arena `A` with a paused machine state `M` and tracks in-flight kernel DMA
 /// borrows referencing `A`.
 ///
-/// Movable across threads (`Send` iff `A: Send && M: Send`) with zero `Pin` and zero `unsafe`.
-#[derive(Debug)]
+/// DMA storage must be owned by the arena and remain at a stable address across moves.
+/// Shared access to the paused state must not allow resetting the arena or accessing
+/// buffers lent to the driver, including through interior mutability.
+/// Drain before dropping the frame. Abandonment retains the pair to avoid freeing live buffers.
+#[must_use = "drain DMA before dropping the task frame"]
 pub struct TaskFrame<A, M, P: Planted<TaskFramePlant> = NoPlant> {
-    arena: A,
-    state: M,
+    // Drop the state before its arena. Only extraction and Drop take the pair.
+    parts: Option<(M, A)>,
+    frame_id: u64,
     in_flight_dma: u32,
     next_ticket: u32,
     plant: P,
+}
+
+impl<A, M, P: Planted<TaskFramePlant>> fmt::Debug for TaskFrame<A, M, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Even shared callbacks on the arena or state may touch a live DMA buffer.
+        f.debug_struct("TaskFrame")
+            .field("frame_id", &self.frame_id)
+            .field("in_flight_dma", &self.in_flight_dma)
+            .field("next_ticket", &self.next_ticket)
+            .finish()
+    }
+}
+
+impl<A, M, P: Planted<TaskFramePlant>> Drop for TaskFrame<A, M, P> {
+    fn drop(&mut self) {
+        if self.in_flight_dma != 0 {
+            // Cancellation or unwinding can destroy the owner before the last CQE.
+            // Reclamation would invalidate kernel pointers. Drivers must drain first
+            // for normal reclamation, even when abandoning the paused machine.
+            let _retained = core::mem::ManuallyDrop::new(self.parts.take());
+        }
+    }
 }
 
 impl<A, M> TaskFrame<A, M, NoPlant> {
     /// Creates a new movable `(arena, state)` pair with zero in-flight DMA operations.
     #[inline]
     pub const fn new(arena: A, state: M) -> Self {
-        Self { arena, state, in_flight_dma: 0, next_ticket: 0, plant: NoPlant }
+        Self::with_plant(arena, state, NoPlant)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ticket_reuse_waits_for_drain() {
+    use crate::{must_err, must_ok};
+
+    let mut frame = TaskFrame::new((), ());
+    let first = must_ok(frame.start_dma());
+    frame.next_ticket = u32::MAX - 1;
+    let last = must_ok(frame.start_dma());
+    must_ok(frame.try_complete_dma(last));
+    assert_eq!(must_err(frame.start_dma()).in_flight_dma, 1);
+    must_ok(frame.try_complete_dma(first));
+    let reused = must_ok(frame.start_dma());
+    assert_eq!(reused.id(), 0);
+    must_ok(frame.try_complete_dma(reused));
 }
 
 impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
     /// Creates a `TaskFrame` with a planted-bug seam for DST controls.
     #[inline]
     pub const fn with_plant(arena: A, state: M, plant: P) -> Self {
-        Self { arena, state, in_flight_dma: 0, next_ticket: 0, plant }
+        Self { parts: Some((state, arena)), frame_id: 0, in_flight_dma: 0, next_ticket: 0, plant }
     }
 
-    /// Borrows the arena and paused state disjointly for one transition step.
+    /// Borrows both owners only after the last DMA completion.
     #[inline]
-    pub fn parts_mut(&mut self) -> (&mut A, &mut M) {
-        (&mut self.arena, &mut self.state)
+    pub fn try_parts_mut(&mut self) -> Result<(&mut A, &mut M), FrameBusy> {
+        match self.parts.as_mut() {
+            Some((state, arena)) if self.in_flight_dma == 0 => Ok((arena, state)),
+            Some(_) | None => Err(FrameBusy { in_flight_dma: self.in_flight_dma }),
+        }
     }
 
-    /// Read-only access to the paused state.
+    /// Borrows the pair when neither owner can be in use by the driver.
     #[inline]
-    pub const fn state(&self) -> &M {
-        &self.state
+    pub const fn try_parts(&self) -> Result<(&A, &M), FrameBusy> {
+        match &self.parts {
+            Some((state, arena)) if self.in_flight_dma == 0 => Ok((arena, state)),
+            Some(_) | None => Err(FrameBusy { in_flight_dma: self.in_flight_dma }),
+        }
     }
 
-    /// Read-only access to the owned arena.
+    /// Read-only access to the paused state, including during DMA.
     #[inline]
-    pub const fn arena(&self) -> &A {
-        &self.arena
+    pub const fn state(&self) -> Option<&M> {
+        match &self.parts {
+            Some((state, _)) => Some(state),
+            None => None,
+        }
     }
 
     /// Number of DMA operations currently referencing memory in this frame.
@@ -115,27 +187,43 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
         self.in_flight_dma
     }
 
-    /// Records that one DMA buffer from this frame has been submitted to the driver/kernel.
+    /// Reserves one DMA buffer from this frame for submission to the driver/kernel.
     ///
-    /// Fails cleanly on `u32::MAX` overflow (rule 18 `bounded-progress`).
+    /// Reserve before submitting. After exhausting the ticket space, drain the frame
+    /// before reusing ids, even if one old operation has remained pending throughout.
     #[inline]
     pub fn start_dma(&mut self) -> Result<DmaTicket, FrameBusy> {
+        if self.next_ticket == u32::MAX {
+            if self.in_flight_dma != 0 {
+                return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
+            }
+            self.next_ticket = 0;
+        }
         let Some(next_count) = self.in_flight_dma.checked_add(1) else {
             return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
         };
+        if self.frame_id == 0 {
+            self.frame_id = next_frame_id()?;
+        }
         self.in_flight_dma = next_count;
         let id = self.next_ticket;
-        self.next_ticket = self.next_ticket.wrapping_add(1);
-        Ok(DmaTicket { id })
+        self.next_ticket += 1;
+        Ok(DmaTicket { frame_id: self.frame_id, id })
     }
 
-    /// Records that the kernel/driver has finished with a submitted (or cancelled) DMA buffer,
-    /// consuming its linear [`DmaTicket`].
+    /// Record a terminal DMA completion, returning a misrouted ticket so the caller
+    /// can still drain the original frame.
     #[blaze::consumes]
     #[inline]
-    pub fn complete_dma(&mut self, _ticket: DmaTicket) {
-        debug_assert!(self.in_flight_dma > 0, "DmaTicket completed with zero in-flight DMA");
-        self.in_flight_dma = self.in_flight_dma.saturating_sub(1);
+    pub fn try_complete_dma(&mut self, ticket: DmaTicket) -> Result<(), DmaTicket> {
+        if self.frame_id == 0 || ticket.frame_id != self.frame_id || ticket.id >= self.next_ticket {
+            return Err(ticket);
+        }
+        let Some(remaining) = self.in_flight_dma.checked_sub(1) else {
+            return Err(ticket);
+        };
+        self.in_flight_dma = remaining;
+        Ok(())
     }
 
     /// Runs `reset_arena` only when ZERO DMA operations remain in flight.
@@ -146,7 +234,10 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
         if !self.plant.has(TaskFramePlant::ResetWhileDmaInFlight) && self.in_flight_dma != 0 {
             return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
         }
-        reset_arena(&mut self.arena);
+        let Some((_, arena)) = self.parts.as_mut() else {
+            return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
+        };
+        reset_arena(arena);
         Ok(())
     }
 
@@ -154,11 +245,15 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
     /// flight; otherwise returns `(self, FrameBusy)` so the caller can wait for cancelled CQEs to
     /// drain before dropping the arena.
     #[inline]
-    pub fn try_into_parts(self) -> Result<(A, M), (Self, FrameBusy)> {
+    pub fn try_into_parts(mut self) -> Result<(A, M), (Self, FrameBusy)> {
         if !self.plant.has(TaskFramePlant::ResetWhileDmaInFlight) && self.in_flight_dma != 0 {
             let busy = FrameBusy { in_flight_dma: self.in_flight_dma };
             return Err((self, busy));
         }
-        Ok((self.arena, self.state))
+        let Some((state, arena)) = self.parts.take() else {
+            let busy = FrameBusy { in_flight_dma: self.in_flight_dma };
+            return Err((self, busy));
+        };
+        Ok((arena, state))
     }
 }

@@ -93,7 +93,7 @@ pub enum Ground {
 
 /// The SGR parameters of `token` (what goes between `ESC [` and `m`); empty for no style.
 pub const fn sgr(token: Token, depth: Depth, ground: Ground) -> &'static str {
-    use Token::*;
+    use Token::{Cached, Code, Command, Dim, Emphasis, Failure, Number, Path, Running, Success, Waiting, Warning};
     match depth {
         Depth::None => "",
         Depth::Ansi16 => match token {
@@ -156,7 +156,7 @@ pub const fn sgr(token: Token, depth: Depth, ground: Ground) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Depth, Ground, Token, sgr};
 
     /// No two tokens that carry a hue share a value at any depth above 16 colours, and every
     /// token has a style wherever there is colour.

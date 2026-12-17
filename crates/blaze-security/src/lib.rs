@@ -32,6 +32,9 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
+use bstd::cap::{Alloc, String};
+use bstd::safety::WireSlice;
+
 pub mod cap_lock;
 pub mod hop_chain;
 pub mod pkg_caps;
@@ -83,3 +86,81 @@ pub use unsafe_audit::{
     UNSAFE_PROOF_DOMAIN, UnsafeAuditFailure, UnsafeAuditFailureKind, UnsafeAuditProof,
     UnsafeBlockRecord, compute_unsafe_def_hash, sign_unsafe_approval, verify_unsafe_audit_trail,
 };
+
+/// Fixed-width reads share one bounds check and retain each format's truncation error.
+struct Cursor<'a, E> {
+    wire: WireSlice<'a>,
+    truncated: E,
+}
+
+impl<'a, E: Copy> Cursor<'a, E> {
+    fn new(bytes: &'a [u8], truncated: E) -> Self {
+        Self { wire: WireSlice::new(bytes), truncated }
+    }
+
+    fn take_exact<const N: usize>(&mut self) -> Result<[u8; N], E> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.wire.take_bytes(N).ok_or(self.truncated)?);
+        Ok(bytes)
+    }
+
+    fn take_u8(&mut self) -> Result<u8, E> {
+        self.wire.take_u8().ok_or(self.truncated)
+    }
+
+    fn take_u16(&mut self) -> Result<u16, E> {
+        self.wire.take_u16_le().ok_or(self.truncated)
+    }
+
+    fn take_u32(&mut self) -> Result<u32, E> {
+        self.wire.take_u32_le().ok_or(self.truncated)
+    }
+
+    fn take_str(&mut self, invalid_utf8: fn(core::str::Utf8Error) -> E) -> Result<String, E>
+    using alloc: Alloc<'_>
+    {
+        let len = bstd::int::idx(self.take_u32()?);
+        let bytes = self.wire.take_bytes(len).ok_or(self.truncated)?;
+        let text = core::str::from_utf8(bytes).map_err(invalid_utf8)?;
+        Ok(String::from_str(text))
+    }
+}
+
+/// Keep v1 digests byte-for-byte for every representable input. A transcript
+/// containing a larger field uses a distinct domain and u64 lengths throughout,
+/// so adjacent fields cannot be confused by a truncated or saturated prefix.
+struct ProofHash {
+    inner: blaze_blake3::Hasher,
+    wide: bool,
+}
+
+impl ProofHash {
+    fn new(domain: &[u8], wide: bool) -> Self {
+        let mut inner = blaze_blake3::Hasher::new();
+        if wide {
+            inner.update(b"blaze-security-wide-lengths-v1\0");
+        }
+        inner.update(domain);
+        Self { inner, wide }
+    }
+
+    fn length(&mut self, len: usize) {
+        // Callers preflight the entire transcript before selecting its domain.
+        // Zero-extend the pointer-sized length for 32-bit targets.
+        let mut bytes = [0u8; 8];
+        for (out, &byte) in bytes.iter_mut().zip(len.to_le_bytes().iter()) {
+            *out = byte;
+        }
+        if self.wide {
+            self.inner.update(&bytes);
+        } else {
+            let [a, b, c, d, ..] = bytes;
+            self.inner.update(&[a, b, c, d]);
+        }
+    }
+
+    fn field(&mut self, bytes: &[u8]) {
+        self.length(bytes.len());
+        self.inner.update(bytes);
+    }
+}

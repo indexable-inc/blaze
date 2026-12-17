@@ -681,26 +681,25 @@ impl<'f> Graph<'f> {
         frame: &'f Frame,
     ) -> Graph<'f> {
         let selected = crate::units::active_packages(frame);
-        let mut roots = Vec::with_capacity_in(parts.members.len(), heap.alloc());
-        if !selected.is_empty() && crate::units::all_selectors_simple(&selected) {
-            let all_matched = selected.iter().all(|sel| {
+        let restrict = !selected.is_empty()
+            && crate::units::all_selectors_simple(&selected)
+            && selected.iter().all(|sel| {
                 parts.members.iter().any(|(_, pkg)| crate::units::package_selector_matches(sel, pkg.name.as_str()))
             });
-            if all_matched {
-                // Preserve canonical `parts.members` order so `-p a -p b` and `-p b -p a` yield
-                // identical `Ask::roots` and `UnitGraph` keys (Rule 25), and selecting every
-                // member matches `CheckScope::Whole` identically.
-                for (id, pkg) in parts.members.iter() {
-                    if selected.iter().any(|sel| crate::units::package_selector_matches(sel, pkg.name.as_str())) {
-                        roots.push(*id);
-                    }
-                }
+        // Keep canonical member order so selector order cannot affect Ask::roots or UnitGraph keys.
+        let roots = parts.members.iter().filter_map(|(id, pkg)| {
+            (!restrict || selected.iter().any(|sel| crate::units::package_selector_matches(sel, pkg.name.as_str())))
+                .then_some(*id)
+        });
+        let ask = with alloc = heap.alloc() {
+            Ask {
+                roots: blaze_unit_graph::Scratch::from_iter(roots),
+                features: blaze_unit_graph::Scratch::from_iter([]),
+                all_features: false,
+                no_default_features: false,
+                tests,
             }
-        }
-        if roots.is_empty() {
-            roots.extend(parts.members.iter().map(|(id, _)| *id));
-        }
-        let ask = Ask { roots, features: Vec::new_in(heap.alloc()), all_features: false, no_default_features: false, tests };
+        };
         let members: &'f [(LockId, Package<'static>)] = std::boxed::Box::leak(std::boxed::Box::new_in(parts.members, frame));
         let path_packages: &'f [(LockId, Package<'static>)] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.path_packages, frame));
         let outside_patches: &'f [OutsidePatch<'static>] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.outside_patches, frame));
@@ -1129,8 +1128,8 @@ pub(crate) fn run_session<'s, 'f: 's, 'b>(
 /// workspace's graph (tempo's 1,072 crates) is then bounded by the record, not by the frame, as
 /// `core`'s 76 MB scope payload met its 64 MiB frame (2026-11-16 23:11). Bytes made over any
 /// allocator but the heap's handle are refused (rule 3), never copied to the heap.
-fn hand_graph(record: &mut Made<'_>, bytes: Vec<u8, Alloc<'_>>) -> Result<(), CliError> {
-    let Ok(bytes) = bytes.into_global() else {
+fn hand_graph(record: &mut Made<'_>, bytes: blaze_unit_graph::Scratch<'_, u8>) -> Result<(), CliError> {
+    let Ok(bytes) = bytes.into_vec().into_global() else {
         return Err(CliError::Text { what: "the dependency graph's record was not made on the heap, so it cannot be handed whole to its task's record (graph.rs `hand_graph`)" });
     };
     Ok(record.hand(bytes)?)
@@ -1153,8 +1152,8 @@ mod tests {
         const LEN: usize = 1 << 20;
         let bytes: std::vec::Vec<u8> = (0..LEN).map(|i| (i * 31 % 251) as u8).collect();
         let heap = blaze_own::testing::heap();
-        let graph = blaze_own::Vec::from_slice_in(&bytes, heap.alloc());
-        let at = graph.as_ptr();
+        let graph = with alloc = heap.alloc() { blaze_unit_graph::Scratch::from_iter(bytes.iter().copied()) };
+        let at = graph.as_slice().as_ptr();
         let frame = Frame::with_reserve(FRAME, Tag::Other).expect("a test frame");
         assert!(LEN > frame.reserved(), "the record ({LEN} bytes) is larger than the frame ({} bytes)", frame.reserved());
         let name = blaze_drive::Name::unit_graph();
@@ -1167,7 +1166,8 @@ mod tests {
         assert_eq!(grew, 0, "the task's frame grew by the graph's record");
         let other = blaze_own::Erased::new(Global);
         let mut refused = crate::work::Made::new_in(name, &frame);
-        match super::hand_graph(&mut refused, blaze_own::Vec::from_slice_in(&bytes[..16], other.handle())) {
+        let foreign = with alloc = other.handle() { blaze_unit_graph::Scratch::from_iter(bytes[..16].iter().copied()) };
+        match super::hand_graph(&mut refused, foreign) {
             Err(crate::CliError::Text { .. }) => {}
             Err(other) => panic!("bytes over another allocator were refused otherwise: {other}"),
             Ok(()) => panic!("bytes over another allocator were taken"),

@@ -60,6 +60,107 @@ pub mod worktree;
 
 pub mod guarded;
 
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_PATH_DEPTH: usize = 128;
+
+/// Git byte offsets cover the entire address space on both supported word sizes.
+#[inline]
+const fn offset(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
+/// A 32-bit Git table index always fits a native slice index.
+#[inline]
+const fn index32(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
+/// Integer conversion errors carry no payload. Keep the field and offset at the call site.
+#[inline]
+fn narrow<T, U: TryFrom<T, Error = core::num::TryFromIntError>>(
+    value: T,
+    overflow: GitError,
+) -> Result<U, GitError> {
+    match U::try_from(value) {
+        Ok(number) => Ok(number),
+        Err(_) => Err(overflow),
+    }
+}
+
+/// Keep raw byte names portable across Git trees and checkout hosts.
+pub(crate) fn valid_git_component(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PATH_BYTES
+        && !name.ends_with(b".")
+        && !name.ends_with(b" ")
+        && !name.eq_ignore_ascii_case(b".git")
+        && !name.eq_ignore_ascii_case(b".bgit")
+        && !name.iter().any(|&b| matches!(b, 0 | b'/' | b'\\' | b':'))
+}
+
+pub(crate) use valid_git_component as valid_worktree_component;
+
+/// Only a regular file may carry Git's submodule configuration.
+pub fn git_name_allows_kind(name: &[u8], regular: bool) -> bool {
+    regular || !name.eq_ignore_ascii_case(b".gitmodules")
+}
+
+pub(crate) fn valid_git_entry(name: &[u8], mode: u32) -> bool {
+    valid_git_component(name) && git_name_allows_kind(name, matches!(mode, 0o100644 | 0o100755))
+}
+
+/// Validate a relative path before the leaf's type is known.
+pub fn valid_worktree_path(path: &[u8]) -> bool {
+    valid_entry_path(path, 0o100644)
+}
+
+/// Check path constraints with the supplied leaf mode and directory ancestors.
+pub fn valid_entry_path(path: &[u8], mode: u32) -> bool {
+    path.len() <= MAX_PATH_BYTES && path.rsplit(|&b| b == b'/').enumerate()
+        .all(|(depth, part)| {
+            depth < MAX_PATH_DEPTH && valid_git_entry(part, if depth == 0 { mode } else { 0o040000 })
+        })
+}
+
+/// Resolve relative components lexically from the directory containing the link.
+pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
+    if target.is_empty() || target.len() > MAX_PATH_BYTES || target.starts_with(b"/") {
+        return false;
+    }
+    let mut depth = parent_depth;
+    for part in target.split(|&b| b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." if depth > 0 => depth -= 1,
+            // A named component could itself be a symlink to the root. Only
+            // leading parent steps have a known, safe starting directory.
+            name if valid_worktree_component(name) => depth = 0,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Read a fixed-width field without consuming any following bytes.
+#[inline]
+fn read_array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    let mut field = [0; N];
+    field.copy_from_slice(bytes.get(..N)?);
+    Some(field)
+}
+
 /// Split byte-oriented metadata on LF and strip one trailing CR per line.
 fn metadata_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     core::iter::from_fn(move || {
@@ -67,8 +168,9 @@ fn metadata_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
             return None;
         }
         let end = blaze_memchr::memchr(b'\n', bytes).unwrap_or(bytes.len());
-        let line = &bytes[..end];
-        bytes = &bytes[(end + 1).min(bytes.len())..];
+        let line = bytes.get(..end)?;
+        let rest = bytes.get(end..)?;
+        bytes = rest.strip_prefix(b"\n").unwrap_or(rest);
         Some(line.strip_suffix(b"\r").unwrap_or(line))
     })
 }
@@ -280,13 +382,16 @@ impl FileStat {
         dev: u64,
         mode: u32,
     ) -> FileStat {
+        let mtime = core::time::Duration::from_nanos(mtime_ns);
+        let ctime = core::time::Duration::from_nanos(ctime_ns);
+        // Even u64::MAX nanoseconds yields fewer than 2^35 seconds.
         FileStat {
             kind,
             size,
-            mtime_sec: (mtime_ns / 1_000_000_000) as i64,
-            mtime_nsec: (mtime_ns % 1_000_000_000) as u32,
-            ctime_sec: (ctime_ns / 1_000_000_000) as i64,
-            ctime_nsec: (ctime_ns % 1_000_000_000) as u32,
+            mtime_sec: i64::from_le_bytes(mtime.as_secs().to_le_bytes()),
+            mtime_nsec: mtime.subsec_nanos(),
+            ctime_sec: i64::from_le_bytes(ctime.as_secs().to_le_bytes()),
+            ctime_nsec: ctime.subsec_nanos(),
             ino,
             dev,
             mode,
@@ -317,7 +422,13 @@ impl ShortOid {
 
     pub fn as_str(&self) -> &str {
         // Hex digits from `Oid::hex` are guaranteed ASCII.
-        core::str::from_utf8(&self.buf[..usize::from(self.len)]).expect("ascii hex")
+        let Some(prefix) = self.buf.get(..usize::from(self.len)) else {
+            return "<invalid oid>";
+        };
+        match core::str::from_utf8(prefix) {
+            Ok(hex) => hex,
+            Err(_) => "<invalid oid>",
+        }
     }
 }
 
@@ -409,7 +520,7 @@ impl Divergence {
         match self {
             Divergence::Counted { ahead, .. } => ahead,
             Divergence::Capped { ahead_at_least, .. } => ahead_at_least,
-            _ => 0,
+            Self::Equal | Self::Unborn | Self::UpstreamMissing | Self::Skipped => 0,
         }
     }
 
@@ -417,7 +528,7 @@ impl Divergence {
         match self {
             Divergence::Counted { behind, .. } => behind,
             Divergence::Capped { behind_at_least, .. } => behind_at_least,
-            _ => 0,
+            Self::Equal | Self::Unborn | Self::UpstreamMissing | Self::Skipped => 0,
         }
     }
 }
@@ -468,7 +579,9 @@ impl StatusCounts {
     /// Total staged changes (`+`).
     #[inline]
     pub const fn staged(self) -> u32 {
-        self.staged_added + self.staged_modified + self.staged_deleted + self.staged_typechanged
+        self.staged_added.saturating_add(self.staged_modified)
+            .saturating_add(self.staged_deleted)
+            .saturating_add(self.staged_typechanged)
     }
 
     /// Whether the working tree and index have any dirty state (ignoring stashes).
@@ -579,6 +692,18 @@ pub struct GitError {
     pub file: GitFile,
     pub at: u64,
     pub kind: ErrorKind,
+}
+
+impl GitError {
+    fn allocation(file: GitFile, at: usize, why: blaze_own::AllocFailure) -> Self {
+        Self {
+            file,
+            at: offset(at),
+            kind: ErrorKind::ObjectStore(blaze_git_fetch::store::StoreWhy::Entry(
+                blaze_git_fetch::PackWhy::Alloc(why),
+            )),
+        }
+    }
 }
 
 /// Which git metadata or repository file an error refers to.

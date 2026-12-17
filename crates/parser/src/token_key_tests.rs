@@ -12,21 +12,30 @@ use std::{
 
 use blaze_ids::ContentId;
 
-use super::{PlaceError, TokenPlace, adjacency_digest, key_tokens, line_map_digest, token_digest};
+use super::{FileTokens, PlaceError, TokenPlace, adjacency_digest, file_tokens, key_tokens, line_map_digest, token_digest};
 use crate::{Edition, LexedStr, SyntaxKind};
 
 const EDITION: Edition = Edition::CURRENT;
 
 fn digest(text: &str) -> ContentId {
-    token_digest(text, EDITION).expect("a test's text fits")
+    let Ok(key) = token_digest(text, EDITION) else {
+        panic!("a test's text fits");
+    };
+    key
 }
 
 fn lines(text: &str) -> ContentId {
-    line_map_digest(text, EDITION).expect("a test's text fits")
+    let Ok(key) = line_map_digest(text, EDITION) else {
+        panic!("a test's text fits");
+    };
+    key
 }
 
 fn adjacency(text: &str) -> ContentId {
-    adjacency_digest(text, EDITION).expect("a test's text fits")
+    let Ok(key) = adjacency_digest(text, EDITION) else {
+        panic!("a test's text fits");
+    };
+    key
 }
 
 fn moved(before: &str, after: &str) -> bool {
@@ -129,7 +138,10 @@ fn crate_sources() -> Vec<String> {
     while let Some(dir) = dirs.pop() {
         let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
             .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()))
-            .map(|entry| entry.expect("a directory entry").path())
+            .map(|entry| match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => panic!("reading entry in {}: {error}", dir.display()),
+            })
             .collect();
         entries.sort();
         for path in entries {
@@ -142,6 +154,20 @@ fn crate_sources() -> Vec<String> {
     }
     assert!(out.len() > 20, "the parser's sources are found ({} files)", out.len());
     out
+}
+
+#[test]
+fn recovery_does_not_share_a_key_with_valid_tokens() {
+    for edition in Edition::iter() {
+        let key = |text: &str| match token_digest(text, edition) {
+            Ok(key) => key,
+            Err(error) => panic!("hashing short item: {error:?}"),
+        };
+        assert_eq!(key("foo\"x\"") != key("foo \"x\""), edition.at_least_2021());
+        assert_eq!(key("'foo#x") != key("'foo #x"), edition.at_least_2021());
+        assert_ne!(key("a /*"), key("a"));
+        assert_eq!(key("a /* */"), key("a"));
+    }
 }
 
 /// The spec's table of twelve edits, each moving the token digest or not as the table says.
@@ -193,7 +219,8 @@ fn joints_lexemes_and_the_edition_count() {
     assert!(moved("fn f() {}", "/*! a */fn f() {}"), "`/*!` is a doc comment");
     // Only punctuation against punctuation (or a lifetime) is joined: spacing elsewhere is layout.
     assert!(!moved("fn f() { a + b }", "fn f() { a+b }"), "`+` against an identifier is not joined");
-    assert!(!moved("fn f() { g(x)(y) }", "fn f() { g (x) (y) }"), "delimiters are never joined");
+    assert!(!moved("fn f() { g(x)(y) }", "fn f() { g (x) (y) }"), "call delimiters");
+    assert!(moved("fn g() -> m!{}", "fn g() -> m! {}"), "macro versus effect row");
     let text = "async fn f() {}";
     assert_ne!(
         token_digest(text, Edition::Edition2015),
@@ -257,20 +284,33 @@ fn token_places_round_trip_and_survive_reformatting() {
         let ranges = token_ranges(text);
         assert!(ranges.len() > 3, "sample {sample} has tokens");
         for (i, range) in ranges.iter().enumerate() {
-            let index = u32::try_from(i).expect("a sample's tokens fit a u32");
-            let place = TokenPlace::from_bytes(text, EDITION, range.clone()).expect("a token's bytes have a place");
+            let Ok(index) = u32::try_from(i) else {
+                panic!("a sample's tokens fit a u32");
+            };
+            let Ok(place) = TokenPlace::from_bytes(text, EDITION, range.clone()) else {
+                panic!("sample {sample} token {i} has no place");
+            };
             assert_eq!(place, TokenPlace { first: index, last: index, inside: None }, "sample {sample} token {i}");
             assert_eq!(place.to_bytes(text, EDITION), Ok(range.clone()), "sample {sample} token {i}");
             if range.len() >= 2 {
                 let inner = range.start + 1..range.end;
-                let place = TokenPlace::from_bytes(text, EDITION, inner.clone()).expect("a stretch inside a token");
-                assert_eq!(place.inside, Some((1, u32::try_from(range.len()).expect("fits"))), "sample {sample} token {i}");
+                let Ok(place) = TokenPlace::from_bytes(text, EDITION, inner.clone()) else {
+                    panic!("sample {sample} token {i} has no interior place");
+                };
+                let Ok(len) = u32::try_from(range.len()) else {
+                    panic!("sample {sample} token {i} length exceeds u32");
+                };
+                assert_eq!(place.inside, Some((1, len)), "sample {sample} token {i}");
                 assert_eq!(place.to_bytes(text, EDITION), Ok(inner), "sample {sample} token {i}");
             }
         }
         let whole = ranges[0].start..ranges[ranges.len() - 1].end;
-        let place = TokenPlace::from_bytes(text, EDITION, whole.clone()).expect("the whole item");
-        let last = u32::try_from(ranges.len() - 1).expect("fits");
+        let Ok(place) = TokenPlace::from_bytes(text, EDITION, whole.clone()) else {
+            panic!("sample {sample} has no whole-item place");
+        };
+        let Ok(last) = u32::try_from(ranges.len() - 1) else {
+            panic!("sample {sample} token index exceeds u32");
+        };
         assert_eq!(place, TokenPlace { first: 0, last, inside: None });
         assert_eq!(place.to_bytes(text, EDITION), Ok(whole));
         for with in FORMATS {
@@ -278,7 +318,9 @@ fn token_places_round_trip_and_survive_reformatting() {
             let moved_ranges = token_ranges(&after);
             assert_eq!(moved_ranges.len(), ranges.len(), "sample {sample} re-formatted with {with:?}");
             for (i, (range, moved_range)) in ranges.iter().zip(&moved_ranges).enumerate() {
-                let place = TokenPlace::from_bytes(text, EDITION, range.clone()).expect("a token's place");
+                let Ok(place) = TokenPlace::from_bytes(text, EDITION, range.clone()) else {
+                    panic!("sample {sample} token {i} has no place");
+                };
                 assert_eq!(place.to_bytes(&after, EDITION), Ok(moved_range.clone()), "sample {sample} token {i} with {with:?}");
                 assert_eq!(&after[moved_range.clone()], &text[range.clone()], "sample {sample} token {i} with {with:?}");
             }
@@ -286,11 +328,95 @@ fn token_places_round_trip_and_survive_reformatting() {
     }
 }
 
+#[test]
+fn file_places_stop_at_the_last_complete_item_token() {
+    let mut keys = Vec::new();
+    assert_eq!(
+        file_tokens("fn a(){} fn b(){}", EDITION, |start, len| keys.push((start, len)), |_, _| {}),
+        Ok(())
+    );
+    let file = FileTokens { keys: &keys, comments: &[] };
+    let Some(item) = file.item(0) else {
+        panic!("missing first item");
+    };
+    let text = "fn a(){}";
+    for inside in [None, Some((0, 1))] {
+        let next = TokenPlace { first: 6, last: 6, inside };
+        assert_eq!(next.to_bytes_in(item, text), Err(PlaceError::PastEnd { last: 6, tokens: 6 }));
+        assert_eq!(next.to_bytes_in(item, text), next.to_bytes(text, EDITION));
+        // Even a subrange that fits cannot name part of a straddling token.
+        assert_eq!(next.to_bytes_in(item, "fn a(){} f"), Err(PlaceError::PastEnd { last: 6, tokens: 6 }));
+    }
+    let whole = TokenPlace { first: 0, last: 5, inside: None };
+    assert_eq!(whole.to_bytes_in(item, text), Ok(0..text.len()));
+    let Some(second) = file.item(9) else {
+        panic!("missing second item");
+    };
+    assert_eq!(whole.to_bytes_in(second, "fn b(){}"), Ok(0..8));
+}
+
+#[test]
+fn item_ranges_require_two_file_token_boundaries() {
+    let text = "a /*x*/ fn b";
+    let mut keys = Vec::new();
+    let mut comments = Vec::new();
+    assert_eq!(
+        file_tokens(text, EDITION, |at, len| keys.push((at, len)), |at, len| comments.push((at, len))),
+        Ok(())
+    );
+    let file = FileTokens { keys: &keys, comments: &comments };
+    for (start, end) in [(10, 8), (9, 10), (8, 9), (4, 10), (0, 4)] {
+        assert!(file.item_range(start..end).is_none(), "{start}..{end}");
+    }
+    let Some(item) = file.item_range(2..10) else {
+        panic!("expected whole comment and keyword");
+    };
+    let keyword = TokenPlace { first: 0, last: 0, inside: None };
+    assert_eq!(keyword.to_bytes_in(item, &text[2..10]), keyword.to_bytes(&text[2..10], EDITION));
+    assert_eq!(item.keys, &[(8, 2)]);
+    let Some(empty) = file.item_range(8..8) else {
+        panic!("expected empty range");
+    };
+    assert!(empty.keys.is_empty());
+}
+
+#[test]
+fn places_refuse_partial_characters_in_both_directions() {
+    let text = "fn café";
+    for (lo, hi) in [(0, 4), (4, 4), (4, 5)] {
+        let place = TokenPlace { first: 1, last: 1, inside: Some((lo, hi)) };
+        let range = 3 + crate::wide(lo)..3 + crate::wide(hi);
+        let error = PlaceError::NotCharBoundary { token: 1, at: 4 };
+        assert_eq!(TokenPlace::from_bytes(text, EDITION, range), Err(error));
+        assert_eq!(place.to_bytes(text, EDITION), Err(error));
+    }
+    for range in [6..6, 6..8, 8..8] {
+        let Ok(place) = TokenPlace::from_bytes(text, EDITION, range.clone()) else {
+            panic!("whole characters at {range:?} have no place");
+        };
+        assert_eq!(place.to_bytes(text, EDITION), Ok(range));
+    }
+}
+
+#[test]
+fn file_places_check_whole_token_character_boundaries() {
+    let file = FileTokens { keys: &[(0, 1), (1, 1)], comments: &[] };
+    let Some(item) = file.item(0) else {
+        panic!("missing item at start");
+    };
+    for index in [0, 1] {
+        let place = TokenPlace { first: index, last: index, inside: None };
+        assert!(matches!(place.to_bytes_in(item, "é"), Err(PlaceError::NotCharBoundary { .. })));
+    }
+}
+
 /// A place the text does not have, or bytes no place names, is a typed refusal, never clamped.
 #[test]
 fn places_out_of_reach_are_refused() {
     let text = "fn  f() {}";
-    let tokens = u32::try_from(token_ranges(text).len()).expect("fits");
+    let Ok(tokens) = u32::try_from(token_ranges(text).len()) else {
+        panic!("token count exceeds u32");
+    };
     assert_eq!(tokens, 6, "`fn`, `f`, `(`, `)`, `{{` and `}}`");
     assert_eq!(
         TokenPlace { first: 0, last: tokens, inside: None }.to_bytes(text, EDITION),

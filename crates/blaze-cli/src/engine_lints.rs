@@ -130,7 +130,7 @@ pub(crate) fn plan<'h>(outlined: &[Outlined<'_>], external: &[Name], rules: Opti
     let mut planned = SVec::new_in(alloc);
     let set = rule_key(rules);
     for one in outlined.iter() {
-        let blaze_edition = work::FileEdition::from_byte(one.edition).is_some_and(|edition| edition.blaze.is_some());
+        let blaze_edition = work::FileEdition::from_byte(one.edition).map_or(false, |edition| edition.blaze.is_some());
         if !blaze_edition && (rules.is_none() || external.binary_search(&one.name).is_ok()) {
             continue;
         }
@@ -209,10 +209,10 @@ struct PriorFound {
 /// the units with findings (zero per-unit `Global` `Vec` clones on unchanged units).
 pub(crate) struct Prior {
     under: Under,
-    raw: blaze_own::Vec<u8, Global>,
+    raw: std::vec::Vec<u8>,
     units_at: usize,
     units_len: usize,
-    found: blaze_own::Vec<PriorFound, Global>,
+    found: std::vec::Vec<PriorFound>,
 }
 
 /// Why a last lint record could not be read back (rule 19): its task is refused with it.
@@ -284,14 +284,21 @@ impl Prior {
         let units_bytes = count.checked_mul(64).ok_or(UNREAD)?;
         let _ = at.take(units_bytes)?;
         let with = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
-        let mut found = blaze_own::Vec::with_capacity_in(with.min(at.bytes.len()), Global);
+        // Even an empty unit carries an index, a chain flag and value, and two counts.
+        if with > at.bytes.len() / (4 + 1 + 8 + 4 + 4) {
+            return Err(UNREAD);
+        }
+        let mut found = std::vec::Vec::new();
+        found.try_reserve_exact(with)
+            .map_err(|_| "cannot allocate prior lint findings")?;
         for _ in 0..with {
             let unit = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
             if unit >= count {
                 return Err(UNREAD);
             }
             let unit_off = units_at.checked_add(unit.checked_mul(64).ok_or(UNREAD)?).ok_or(UNREAD)?;
-            let subject: [u8; 32] = payload.get(unit_off..unit_off + 32).ok_or(UNREAD)?.try_into().map_err(|_| UNREAD)?;
+            let subject: [u8; 32] = payload.get(unit_off..unit_off.checked_add(32).ok_or(UNREAD)?)
+                .ok_or(UNREAD)?.try_into().map_err(|_| UNREAD)?;
             let name = Name::new(Kind::Lint, ContentId(subject));
             let body_start = payload.len().saturating_sub(at.bytes.len());
             let chain = match at.read_u8()? {
@@ -318,8 +325,7 @@ impl Prior {
         if !at.bytes.is_empty() {
             return Err(UNREAD);
         }
-        let mut raw = blaze_own::Vec::with_capacity_in(payload.len(), Global);
-        raw.extend_from_slice(payload);
+        let raw = payload.to_vec();
         Ok(Prior { under, raw, units_at, units_len: count, found })
     }
 }
@@ -350,21 +356,21 @@ fn file_record_merged(
 ) -> Result<(Record<Global>, std::vec::Vec<(Option<u64>, usize, usize), Global>), &'static str> {
     let mut made = Record::new_in(name, Global);
     let mut placed = std::vec::Vec::with_capacity_in(found.len(), Global);
-    let word = |into: &mut blaze_own::Vec<u8, Global>, value: u32| into.extend_from_slice(&value.to_le_bytes());
-    let mut payload = blaze_own::Vec::new_in(Global);
+    let payload = &mut *made.payload;
     let units_u32 = u32::try_from(units.len()).map_err(|_| "a file of more lint units than a record counts")?;
     let found_u32 = u32::try_from(found.len()).map_err(|_| "a file of more found lint units than a record counts")?;
-    payload.reserve(77 + units.len().saturating_mul(64));
+    let size = units.len().checked_mul(64).and_then(|n| n.checked_add(77)).ok_or("lint directory size overflow")?;
+    payload.try_reserve(size).map_err(|_| "cannot allocate lint directory")?;
     payload.extend_from_slice(FILE_FORM);
     payload.extend_from_slice(&under.tool.0);
     payload.extend_from_slice(&under.rules);
     payload.push(under.edition);
-    word(&mut payload, units_u32);
+    payload.extend_from_slice(&units_u32.to_le_bytes());
     for unit in units.iter() {
         payload.extend_from_slice(&unit.name.subject.0);
         payload.extend_from_slice(&unit.key.0);
     }
-    word(&mut payload, found_u32);
+    payload.extend_from_slice(&found_u32.to_le_bytes());
     let mut out = Hasher::new(FILE_OUT_DOMAIN);
     for entry in found.iter() {
         let entry_name = entry.name();
@@ -372,7 +378,7 @@ fn file_record_merged(
             .binary_search_by_key(&entry_name, |unit| unit.name)
             .map_err(|_| "a lint unit with findings its file's outline does not list")?;
         let unit_u32 = u32::try_from(unit).map_err(|_| "a file of more lint units than a record counts")?;
-        word(&mut payload, unit_u32);
+        payload.extend_from_slice(&unit_u32.to_le_bytes());
         match entry {
             MergedFound::Kept { name: kept_name, chain, body } => {
                 payload.extend_from_slice(body);
@@ -410,7 +416,7 @@ fn file_record_merged(
                 payload.push(u8::from(one.chain.is_some()));
                 payload.extend_from_slice(&one.chain.unwrap_or(0).to_le_bytes());
                 let findings_u32 = u32::try_from(one.findings.len()).map_err(|_| "a lint unit of more findings than a record counts")?;
-                word(&mut payload, findings_u32);
+                payload.extend_from_slice(&findings_u32.to_le_bytes());
                 out.update(&one.name.subject.0)
                     .update(&[u8::from(one.chain.is_some())])
                     .update(&one.chain.unwrap_or(0).to_le_bytes())
@@ -422,7 +428,7 @@ fn file_record_merged(
                     payload.extend_from_slice(&rule.to_le_bytes());
                     payload.extend_from_slice(&start.to_le_bytes());
                     payload.extend_from_slice(&end.to_le_bytes());
-                    word(&mut payload, words_u32);
+                    payload.extend_from_slice(&words_u32.to_le_bytes());
                     payload.extend_from_slice(words);
                     out.update(&rule.to_le_bytes())
                         .update(&start.to_le_bytes())
@@ -434,14 +440,13 @@ fn file_record_merged(
                     made.findings.push((rule, start, end, msg_at, made.messages.len()));
                 }
                 let fixes_u32 = u32::try_from(one.fixes.len()).map_err(|_| "a lint unit's fixes past 4 GiB")?;
-                word(&mut payload, fixes_u32);
+                payload.extend_from_slice(&fixes_u32.to_le_bytes());
                 payload.extend_from_slice(&one.fixes);
                 out.update(&fixes_u32.to_le_bytes()).update(&one.fixes);
                 placed.push((one.chain, from, made.findings.len()));
             }
         }
     }
-    *made.payload = payload;
     made.out = out.finish();
     Ok((made, placed))
 }
@@ -454,29 +459,29 @@ fn file_record_merged(
 pub(crate) fn file_record(name: Name, under: &Under, units: &[UnitPart], found: &[Found]) -> Result<(Record<Global>, std::vec::Vec<(Option<u64>, usize, usize), Global>), &'static str> {
     let mut made = Record::new_in(name, Global);
     let mut placed = std::vec::Vec::with_capacity_in(found.len(), Global);
-    let word = |into: &mut blaze_own::Vec<u8, Global>, value: u32| into.extend_from_slice(&value.to_le_bytes());
     // Written in place, the record's own payload (rule 11); its findings and messages beside.
-    let mut payload = blaze_own::Vec::new_in(Global);
+    let payload = &mut *made.payload;
     payload.extend_from_slice(FILE_FORM);
     payload.extend_from_slice(&under.tool.0);
     payload.extend_from_slice(&under.rules);
     payload.push(under.edition);
-    word(&mut payload, u32::try_from(units.len()).map_err(|_| "a file of more lint units than a record counts")?);
+    payload.extend_from_slice(&u32::try_from(units.len()).map_err(|_| "a file of more lint units than a record counts")?.to_le_bytes());
     for unit in units.iter() {
         payload.extend_from_slice(&unit.name.subject.0);
         payload.extend_from_slice(&unit.key.0);
     }
-    word(&mut payload, found.len() as u32);
+    payload.extend_from_slice(&u32::try_from(found.len()).map_err(|_| "a file of more found lint units than a record counts")?.to_le_bytes());
     let mut out = Hasher::new(FILE_OUT_DOMAIN);
     for one in found.iter() {
         let unit = units.binary_search_by_key(&one.name, |unit| unit.name).map_err(|_| "a lint unit with findings its file's outline does not list")?;
-        word(&mut payload, unit as u32);
+        payload.extend_from_slice(&u32::try_from(unit).map_err(|_| "a file of more lint units than a record counts")?.to_le_bytes());
         payload.push(u8::from(one.chain.is_some()));
         payload.extend_from_slice(&one.chain.unwrap_or(0).to_le_bytes());
-        word(&mut payload, one.findings.len() as u32);
+        let findings = u32::try_from(one.findings.len()).map_err(|_| "a lint unit of more findings than a record counts")?;
+        payload.extend_from_slice(&findings.to_le_bytes());
         // What prints and what `--fix` reads: never the unit's key or place.
         out.update(&one.name.subject.0).update(&[u8::from(one.chain.is_some())]).update(&one.chain.unwrap_or(0).to_le_bytes());
-        out.update(&(one.findings.len() as u32).to_le_bytes());
+        out.update(&findings.to_le_bytes());
         let from = made.findings.len();
         for &(rule, start, end, w_from, w_to) in one.findings.iter() {
             let words = one.words.get(w_from..w_to).ok_or("a lint finding's words past its unit's")?;
@@ -485,19 +490,20 @@ pub(crate) fn file_record(name: Name, under: &Under, units: &[UnitPart], found: 
             payload.extend_from_slice(&rule.to_le_bytes());
             payload.extend_from_slice(&start.to_le_bytes());
             payload.extend_from_slice(&end.to_le_bytes());
-            word(&mut payload, words.len() as u32);
+            let len = u32::try_from(words.len()).map_err(|_| "a lint finding's words past 4 GiB")?;
+            payload.extend_from_slice(&len.to_le_bytes());
             payload.extend_from_slice(words);
-            out.update(&rule.to_le_bytes()).update(&start.to_le_bytes()).update(&end.to_le_bytes()).update(&(words.len() as u32).to_le_bytes()).update(words);
+            out.update(&rule.to_le_bytes()).update(&start.to_le_bytes()).update(&end.to_le_bytes()).update(&len.to_le_bytes()).update(words);
             let at = made.messages.len();
             made.messages.extend_from_slice(words);
             made.findings.push((rule, start, end, at, made.messages.len()));
         }
-        word(&mut payload, one.fixes.len() as u32);
+        let fixes = u32::try_from(one.fixes.len()).map_err(|_| "a lint unit's fixes past 4 GiB")?;
+        payload.extend_from_slice(&fixes.to_le_bytes());
         payload.extend_from_slice(&one.fixes);
-        out.update(&(one.fixes.len() as u32).to_le_bytes()).update(&one.fixes);
+        out.update(&fixes.to_le_bytes()).update(&one.fixes);
         placed.push((one.chain, from, made.findings.len()));
     }
-    *made.payload = payload;
     made.out = out.finish();
     Ok((made, placed))
 }
@@ -510,7 +516,7 @@ pub(crate) struct Made {
     /// Each found unit's item chain and the run of its findings in the record ([`file_record`]).
     placed: std::vec::Vec<(Option<u64>, usize, usize), Global>,
     /// Each unit this request linted, its item's name as written (`None` for the file's unit).
-    relinted: blaze_own::Vec<Option<blaze_own::String<Global>>, Global>,
+    relinted: std::vec::Vec<Option<blaze_own::String<Global>>>,
     /// The units the record lists.
     units: usize,
     /// What the relinted units' passes cost: their own tokens and each rule's sites.
@@ -523,7 +529,7 @@ pub(crate) struct Made {
 pub(crate) struct FileLinted {
     pub(crate) record: Record<Global>,
     placed: std::vec::Vec<(Option<u64>, usize, usize), Global>,
-    pub(crate) relinted: blaze_own::Vec<Option<blaze_own::String<Global>>, Global>,
+    pub(crate) relinted: std::vec::Vec<Option<blaze_own::String<Global>>>,
     units: usize,
     cost: (u64, Cost),
 }
@@ -597,7 +603,7 @@ fn iter_units<'p>(parts: &'p [Part], whole: Name) -> impl Iterator<Item = UnitPa
         }
         match part.locate {
             Locate::Source(key) => Some(UnitPart { name: part.name, key, place: part.place }),
-            _ => None,
+            Locate::File { .. } | Locate::Key(_) => None,
         }
     })
 }
@@ -615,12 +621,10 @@ fn asked_and_total_count(job: &FileJob<'_>, under: &Under) -> (usize, usize) {
     let mut pu = 0usize;
     for unit in iter_units(job.parts, whole) {
         total += 1;
-        while let Some(entry) = prior.unit_at(pu)
-            && entry.0 < unit.name
-        {
+        while matches!(prior.unit_at(pu), Some(entry) if entry.0 < unit.name) {
             pu += 1;
         }
-        if !prior.unit_at(pu).is_some_and(|entry| entry.0 == unit.name && entry.1 == unit.key) {
+        if !prior.unit_at(pu).map_or(false, |entry| entry.0 == unit.name && entry.1 == unit.key) {
             asked += 1;
         }
     }
@@ -864,7 +868,7 @@ impl LintsStage {
                     out: Option<(Ran, u64)>,
                     counts: LintCounts,
                 }
-                let mut slots: blaze_own::Vec<LintSlot, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(tasks.len(), alloc);
+                let mut slots: blaze_run::guarded::GuardedVec<'a, LintSlot> = blaze_run::guarded::GuardedVec::with_capacity_in(tasks.len(), alloc.local());
                 for _ in 0..tasks.len() {
                     slots.push(LintSlot { out: None, counts: LintCounts::default() });
                 }
@@ -902,7 +906,7 @@ impl LintsStage {
                 }
                 for (task, slot) in tasks.iter().zip(slots.into_iter()) {
                     add_counts(&mut phase_counts, &slot.counts);
-                    let (ran, ns) = slot.out.ok_or(CliError::Text { what: "a lint worker did not return its file result (engine_lints.rs)" })?;
+                    let (ran, ns) = slot.out.ok_or_else(|| CliError::Text { what: "a lint worker did not return its file result (engine_lints.rs)" })?;
                     times.push(task.planned.name, ns);
                     match ran.and_then(|linted| file_done(task, linted, alloc)) {
                         Ok((done, one)) => {
@@ -973,7 +977,7 @@ impl LintsStage {
         }
         if let Some((_, why)) = self.refused.iter().find(|(refused, _)| *refused == name) {
             let failure = TaskFailure { name, why: *why };
-            lines.note(name, crate::engine_lines::Class::Failure, bstd::mem::format_in!(frame, "a lint task failed: {failure}").as_bytes());
+            lines.note(name, crate::engine_lines::Class::Failure, blaze_own::text::format(frame, core::format_args!("a lint task failed: {failure}")).as_bytes());
         }
         Ok(())
     }
@@ -995,17 +999,18 @@ impl LintsStage {
             relinted += one.relinted.len();
             for (rule, ..) in one.record.findings.iter() {
                 if let Some(rule) = crate::lints::rule_of(*rule) {
-                    found[rule as usize - 1] = found[rule as usize - 1].saturating_add(1);
+                    let slot = &mut found[usize::from(rule.id()) - 1];
+                    *slot = slot.saturating_add(1);
                 }
             }
         }
         let entered = self.made.len() + self.refused.len();
-        let findings: u32 = found.iter().sum();
+        let findings: u64 = found.iter().copied().map(u64::from).sum();
         // A report: a full frame cuts it short where it stood (engine_check.rs `profile_text`).
         let _ = write!(into, "\nlints: {entered} tasks, {findings} findings; by rule:");
         let mut first = true;
         for rule in Rule::ALL {
-            let (sites, hits) = (cost.of(rule), found[rule as usize - 1]);
+            let (sites, hits) = (cost.of(rule), found[usize::from(rule.id()) - 1]);
             if sites == 0 && hits == 0 {
                 continue;
             }
@@ -1114,7 +1119,7 @@ impl LintsStage {
     pub(crate) fn keep(&mut self, kept: UnitKept) {
         match kept {
             UnitKept::Made(made) => {
-                if self.made.last().is_none_or(|last| last.name <= made.name) {
+                if self.made.last().map_or(true, |last| last.name <= made.name) {
                     self.made.push(made);
                 } else {
                     let at = self.made.partition_point(|one| one.name < made.name);
@@ -1133,8 +1138,12 @@ impl LintsStage {
 fn lint_file_in(cx: &Cx, frame: &Frame, root: &Dir<ReadWrite>, job: &FileJob<'_>, under: &Under, rules: Option<&RuleSet>, counts: &mut LintCounts) -> Result<FileLinted, Why> {
     let refused = |what: &'static str| Why::Refused { what, rule: RULE };
     let path = core::str::from_utf8(job.text.path).map_err(|_| refused("its file's path is not UTF-8"))?;
-    let mut units: blaze_own::Vec<UnitPart, &Frame> = blaze_own::Vec::new_in(frame);
-    units.extend(iter_units(job.parts, job.task.planned.name));
+    let erased = blaze_own::Erased::new(frame);
+    let units = with alloc = erased.handle() {
+        let mut units = crate::guarded::Scratch::new();
+        units.extend_from_iter(iter_units(job.parts, job.task.planned.name));
+        units
+    };
     if let Some(in_hand) = job.in_hand {
         counts.files_read += 1;
         let text = core::str::from_utf8(in_hand).map_err(|_| refused("its file is not UTF-8"))?;
@@ -1143,7 +1152,9 @@ fn lint_file_in(cx: &Cx, frame: &Frame, root: &Dir<ReadWrite>, job: &FileJob<'_>
     let mut bytes = bstd::mem::Bytes::new_in(frame, "a source file, for its lint units");
     crate::sweep::read_checkout_file(cx, root, path, &mut bytes).map_err(|err| match err {
         crate::work::Unread::Path(_) => refused("its file's path is no path"),
-        _ => refused("its file could not be read"),
+        crate::work::Unread::Fs(_) => refused("its file could not be read"),
+        crate::work::Unread::Text(what) => refused(what),
+        crate::work::Unread::Changed => Why::Changed,
     })?;
     counts.files_read += 1;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| refused("its file is not UTF-8"))?;
@@ -1198,10 +1209,13 @@ fn lint_text_in(
         entries.extend_from_iter(view.items().map(|one| one.item));
         entries
     };
-    let chain_of = |at: usize| work::stored_item_chain(view, blaze_surface::ItemIndex(at as u32));
+    // lint_units_sparse calls chain_of only with indices into these entries.
+    u32::try_from(entries.len()).map_err(|_| refused("too many lint items in one file"))?;
+    use bstd::safety::IntNarrowExt as _;
+    let chain_of = |at: usize| work::stored_item_chain(view, blaze_surface::ItemIndex(at.trunc_u32()));
     // 1. Each unit kept by its key (zero-copy slice from `prior`), or asked (linear merge over
     // sorted `units` and `prior`).
-    let mut found: blaze_own::Vec<MergedFound<'_>, &Frame> = blaze_own::Vec::new_in(frame);
+    let mut found = with alloc = alloc { crate::guarded::Scratch::new() };
     let mut asked: crate::guarded::Scratch<'_, AskedUnit> = with alloc = alloc {
         crate::guarded::Scratch::new()
     };
@@ -1209,21 +1223,16 @@ fn lint_text_in(
         let mut pu = 0usize;
         let mut pf = 0usize;
         for unit in units.iter() {
-            while let Some(entry) = prior.unit_at(pu)
-                && entry.0 < unit.name
-            {
+            while matches!(prior.unit_at(pu), Some(entry) if entry.0 < unit.name) {
                 pu += 1;
             }
-            if prior.unit_at(pu).is_some_and(|entry| entry.0 == unit.name && entry.1 == unit.key) {
-                while let Some(entry) = prior.found.get(pf)
-                    && entry.name < unit.name
-                {
+            if prior.unit_at(pu).map_or(false, |entry| entry.0 == unit.name && entry.1 == unit.key) {
+                while matches!(prior.found.get(pf), Some(entry) if entry.name < unit.name) {
                     pf += 1;
                 }
-                if let Some(kept) = prior.found.get(pf).filter(|entry| entry.name == unit.name)
-                    && let Some(body) = prior.found_body(kept)
-                {
-                    found.push(MergedFound::Kept { name: kept.name, chain: kept.chain, body });
+                if let Some(kept) = prior.found.get(pf).filter(|entry| entry.name == unit.name) {
+                    let body = prior.found_body(kept).ok_or_else(|| refused(UNREAD))?;
+                    with alloc = alloc { found.push(MergedFound::Kept { name: kept.name, chain: kept.chain, body }); }
                 }
             } else {
                 with alloc = alloc { asked.push((unit.name, unit.place)); }
@@ -1237,7 +1246,7 @@ fn lint_text_in(
     // 2. The asked units linted. The same marks the outline's parts were keyed with (work.rs
     // `outline_file`): the file stands as its own crate root, as there (OWED there: a module
     // file's `FileIn::Module`).
-    let mut relinted = blaze_own::Vec::with_capacity_in(asked.len(), Global);
+    let mut relinted = std::vec::Vec::with_capacity(asked.len());
     let mut cost = (0u64, Cost::NONE);
     if !asked.is_empty() {
         let subject = crate::signature::file_subject(path);
@@ -1263,13 +1272,14 @@ fn lint_text_in(
             let Some(unit_found) = sparse.found else {
                 continue;
             };
-            found.push(MergedFound::Fresh(Found {
+            let fresh = MergedFound::Fresh(Found {
                 name: sparse.name,
                 chain: entry.map(|(at, _)| chain_of(at)),
                 findings: unit_found.findings,
                 words: unit_found.words,
                 fixes: unit_found.fixes,
-            }));
+            });
+            with alloc = alloc { found.push(fresh); }
         }
     }
     // 4. The file's record, its found units in name order (kept zero-copy or linted, identical bytes).
@@ -1292,7 +1302,11 @@ mod chunk_tests {
 
     use bstd::task::Class;
 
-    use super::*;
+    use super::{
+        CachePadded, ContentId, Cost, Cx, EngineCheckError, Frame, Global, Kind, Lines,
+        LintsStage, Made, Name, NonZeroU32, Ordering, Outlined, Record, SVec, Tag, UnitKept,
+        lint_claim_chunk,
+    };
 
     #[test]
     fn lint_findings_follow_the_source_across_reconciliation() {
@@ -1315,7 +1329,7 @@ mod chunk_tests {
         let mut stage = LintsStage::new(None, name.subject);
         stage.keep(UnitKept::Made(Made {
             name, file: src.name, record, placed: std::vec![(None, 0, 1)],
-            relinted: blaze_own::Vec::new_in(Global), units: 1, cost: (0, Cost::NONE),
+            relinted: std::vec::Vec::new(), units: 1, cost: (0, Cost::NONE),
         }));
         let files = [outline(1, b"data.txt", blaze_drive::record::DATA_FILE), src];
         let mut lines = Lines::new_in(alloc);
@@ -1364,10 +1378,10 @@ mod chunk_tests {
             let cursor_ref = &cursor;
             let scope = cx.scope();
             scope.narrow_workers(NonZeroU32::new(workers).expect("nonzero workers"), Class::Foreground);
-            let mut running = blaze_own::Vec::with_capacity_in(worker_count, cx.frame());
+            let mut running = blaze_run::guarded::GuardedVec::with_capacity_in(worker_count, cx.frame().arena().alloc());
             for _ in 0..worker_count {
-                running.push(scope.may_overlap("lint chunk test worker", 64 << 10, move |_cx: &Cx| {
-                    let mut local = blaze_own::Vec::new_in(alloc);
+                let task = scope.may_overlap("lint chunk test worker", 64 << 10, move |_cx: &Cx| {
+                    let mut local = std::vec::Vec::new_in(alloc);
                     loop {
                         let start = cursor_ref.fetch_add(chunk, Ordering::Relaxed);
                         if start >= task_count {
@@ -1380,15 +1394,16 @@ mod chunk_tests {
                         }
                     }
                     Ok::<_, Infallible>(local)
-                }));
+                });
+                running.push(blaze_own::LinearGuard::new(task, |task| drop(task.join(&cx))));
             }
-            let mut results = blaze_own::Vec::with_capacity_in(task_count, alloc);
+            let mut results = blaze_run::guarded::GuardedVec::with_capacity_in(task_count, alloc.local());
             for h in running.into_iter() {
-                results.extend(h.join(&cx).expect("join lint chunk worker"));
+                results.extend(blaze_own::LinearGuard::dismiss(h).join(&cx).expect("join lint chunk worker"));
             }
             scope.join(&cx).expect("join lint chunk scope");
             results.sort_unstable_by_key(|(idx, _)| *idx);
-            let mut expected = blaze_own::Vec::with_capacity_in(task_count, alloc);
+            let mut expected = blaze_run::guarded::GuardedVec::with_capacity_in(task_count, alloc.local());
             for idx in 0..task_count {
                 expected.push((idx, u64::try_from(idx).expect("idx fits u64").wrapping_mul(0x9e37_79b9_7f4a_7c15)));
             }

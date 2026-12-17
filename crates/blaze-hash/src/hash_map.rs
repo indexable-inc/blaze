@@ -25,7 +25,7 @@ use blaze_own::AllocFailure;
 
 use crate::{
     Equivalent, KeyHash,
-    raw::{self, RawTable},
+    raw::{self, RawTable, SLOTS},
 };
 
 /// A map on the hasher `S`, in the allocator `A`; it hashes through [`KeyHash`], a
@@ -40,7 +40,7 @@ pub struct Map<K, V, S, A: Allocator> {
 /// What hashes a held entry when the table is made again: its key, by `hasher`.
 #[inline]
 fn by_key<K, V, S: KeyHash<K>>(hasher: &S) -> impl Fn(&(K, V)) -> u64 + '_ {
-    move |entry| hasher.hash_key(&entry.0)
+    move |entry| hasher.hash_for::<K>(&entry.0)
 }
 /// What a [`Map`] is made from ([`Map::new`], rule 83 options-struct): every field is written at
 /// every use, the hasher too (D125): `Map::new(MapOpts { hasher: FixedState, alloc: frame,
@@ -249,7 +249,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
         S: KeyHash<Q>,
     {
         // Named, as `S` is `KeyHash` of both `K` and `Q` here.
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
         self.table.find(hash, |(held, _)| key.equivalent(held))
     }
 
@@ -271,7 +271,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        self.table.prefetch(<S as KeyHash<Q>>::hash_key(&self.hasher, key));
+        self.table.prefetch(<S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key));
     }
 
     /// The slots of `keys`, by group prefetching: every key hashed and its home group's load
@@ -285,39 +285,44 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        let hashes = keys.map(|key| <S as KeyHash<Q>>::hash_key(&self.hasher, key));
+        let hashes = keys.map(|key| <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key));
         self.table.prefetch_all(&hashes);
-        core::array::from_fn(|at| {
-            self.table.find(hashes[at], |(held, _)| keys[at].equivalent(held))
-        })
+        let mut slots = [None; N];
+        for ((slot, key), hash) in slots.iter_mut().zip(keys).zip(hashes) {
+            *slot = self.table.find(hash, |(held, _)| key.equivalent(held));
+        }
+        slots
     }
 
-    /// The slot of each of `keys`, `answer(at, slot)` for `keys[at]` in order, as a pipeline:
+    /// Write one answer per key in order, as a pipeline:
     /// key `at + raw::BATCH` is hashed and its home prefetched as key `at` is probed, so the
     /// misses in flight stay [`raw::BATCH`] deep with no stall between batches.
     #[inline]
-    pub(crate) fn find_each<Q: Equivalent<K>>(
+    pub(crate) fn find_each<Q: Equivalent<K>, R>(
         &self,
         keys: &[Q],
-        mut answer: impl FnMut(usize, Option<usize>),
+        out: &mut [R],
+        mut answer: impl FnMut(Option<usize>) -> R,
     ) where
         S: KeyHash<Q>,
     {
-        let hash = |key: &Q| <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        // `ring[at % BATCH]` is key `at`'s hash, from its prefetch to its probe.
+        let mut ahead = keys.iter().map(|key| {
+            let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
+            self.table.prefetch(hash);
+            hash
+        });
         let mut ring = [0u64; raw::BATCH];
-        for (at, key) in keys.iter().take(raw::BATCH).enumerate() {
-            ring[at] = hash(key);
-            self.table.prefetch(ring[at]);
+        for (cached, hash) in ring.iter_mut().zip(&mut ahead) {
+            *cached = hash;
         }
-        for (at, key) in keys.iter().enumerate() {
-            let this = ring[at % raw::BATCH];
-            if let Some(ahead) = keys.get(at + raw::BATCH) {
-                let ahead = hash(ahead);
-                self.table.prefetch(ahead);
-                ring[at % raw::BATCH] = ahead;
+        for (batch, answers) in keys.chunks(raw::BATCH).zip(out.chunks_mut(raw::BATCH)) {
+            for ((key, dest), cached) in batch.iter().zip(answers).zip(&mut ring) {
+                let this = *cached;
+                if let Some(next) = ahead.next() {
+                    *cached = next;
+                }
+                *dest = answer(self.table.find(this, |(held, _)| key.equivalent(held)));
             }
-            answer(at, self.table.find(this, |(held, _)| key.equivalent(held)));
         }
     }
 
@@ -354,7 +359,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
         S: KeyHash<Q>,
     {
         assert_eq!(keys.len(), out.len(), "Map::get_many_into: one answer per key");
-        self.find_each(keys, |at, slot| out[at] = slot.map(|index| &self.table.get(index).1));
+        self.find_each(keys, out, |slot| slot.map(|index| &self.table.get(index).1));
     }
 
     #[inline]
@@ -413,6 +418,22 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
         Some(self.table.remove(index))
     }
 
+    /// An occupied slot or a vacancy ready for insertion. Only a miss can require growth.
+    #[inline]
+    pub(crate) fn try_slot_for<Q: ?Sized + Equivalent<K>>(
+        &mut self,
+        hash: u64,
+        key: &Q,
+    ) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
+        if self.table.growth_left() == 0 {
+            if let Some(index) = self.table.find(hash, |(held, _)| key.equivalent(held)) {
+                return Ok(Ok(index));
+            }
+            self.table.try_reserve(1, by_key(&self.hasher))?;
+        }
+        Ok(self.table.find_or_vacant(hash, |(held, _)| key.equivalent(held)))
+    }
+
     /// The slot of `key`, or else of the entry `make(key)` builds, put now: one hash and one
     /// probe either way (a probe that misses ends at the slot the entry takes), and the owned
     /// key and value made only on a miss. Allocates only on a miss into a full table.
@@ -425,22 +446,14 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        if self.table.growth_left() == 0 {
-            // A miss grows the table, after which its vacancy is another: find first, so a
-            // hit allocates nothing, and probe the grown table once on a miss.
-            if let Some(index) = self.table.find(hash, |(held, _)| key.equivalent(held)) {
-                return Ok(index);
-            }
-            self.table.try_reserve(1, by_key(&self.hasher))?;
-        }
-        match self.table.find_or_vacant(hash, |(held, _)| key.equivalent(held)) {
+        let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
+        match self.try_slot_for(hash, key)? {
             Ok(index) => Ok(index),
             Err(vacancy) => {
                 let entry = make(key);
                 debug_assert!(
                     key.equivalent(&entry.0)
-                        && <S as KeyHash<K>>::hash_key(&self.hasher, &entry.0) == hash,
+                        && <S as KeyHash<K>>::hash_for::<K>(&self.hasher, &entry.0) == hash,
                     "get_or_insert_with: `make` built a key that is not equal to the one asked"
                 );
                 Ok(self.table.insert_at(vacancy, hash, entry))
@@ -485,7 +498,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     /// The entry of `key`, to read, fill or change in place.
     #[inline]
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V, S, A> {
-        let hash = self.hasher.hash_key(&key);
+        let hash = self.hasher.hash_for::<K>(&key);
         match self.table.find(hash, |(held, _)| *held == key) {
             Some(index) => Entry::Occupied(OccupiedEntry { map: self, index }),
             None => Entry::Vacant(VacantEntry { map: self, hash, key }),
@@ -705,75 +718,234 @@ pub struct IntoValues<K, V, A: Allocator>(raw::IntoIter<(K, V), A>);
 pub struct Drain<'a, K, V, A: Allocator>(raw::Drain<'a, (K, V), A>);
 
 // A projection consumes one raw item, preserving the exact length and fused end.
-macro_rules! map_iter {
-    ([$($params:tt)*] $iter:ty, $item:ty $(, $project:expr)?) => {
-        impl<$($params)*> Iterator for $iter {
-            type Item = $item;
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
 
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                self.0.next()$(.map($project))?
-            }
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(key, value)| (key, value))
+    }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.0.size_hint()
-            }
-        }
-
-        impl<$($params)*> ExactSizeIterator for $iter {}
-        impl<$($params)*> FusedIterator for $iter {}
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 
-map_iter!(['a, K, V] Iter<'a, K, V>, (&'a K, &'a V), |(key, value)| (key, value));
-map_iter!(['a, K, V] IterMut<'a, K, V>, (&'a K, &'a mut V), |(key, value)| (&*key, value));
-map_iter!(['a, K, V] Keys<'a, K, V>, &'a K, |(key, _)| key);
-map_iter!(['a, K, V] Values<'a, K, V>, &'a V, |(_, value)| value);
-map_iter!(['a, K, V] ValuesMut<'a, K, V>, &'a mut V, |(_, value)| value);
-map_iter!([K, V, A: Allocator] IntoIter<K, V, A>, (K, V));
-map_iter!([K, V, A: Allocator] IntoKeys<K, V, A>, K, |(key, _)| key);
-map_iter!([K, V, A: Allocator] IntoValues<K, V, A>, V, |(_, value)| value);
-map_iter!([K, V, A: Allocator] Drain<'_, K, V, A>, (K, V));
+impl<'a, K, V> ExactSizeIterator for Iter<'a, K, V> {}
+impl<'a, K, V> FusedIterator for Iter<'a, K, V> {}
 
-macro_rules! shared_iter {
-    ($name:ident, $($bounds:tt)*) => {
-        impl<K, V> Clone for $name<'_, K, V> {
-            #[inline]
-            fn clone(&self) -> Self {
-                Self(self.0.clone())
-            }
-        }
+impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
 
-        impl<$($bounds)*> fmt::Debug for $name<'_, K, V> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_list().entries(self.clone()).finish()
-            }
-        }
-    };
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(key, value)| (&*key, value))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 
-shared_iter!(Iter, K: fmt::Debug, V: fmt::Debug);
-shared_iter!(Keys, K: fmt::Debug, V);
-shared_iter!(Values, K, V: fmt::Debug);
+impl<'a, K, V> ExactSizeIterator for IterMut<'a, K, V> {}
+impl<'a, K, V> FusedIterator for IterMut<'a, K, V> {}
+
+impl<'a, K, V> Iterator for Keys<'a, K, V> {
+    type Item = &'a K;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(key, _)| key)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for Keys<'a, K, V> {}
+impl<'a, K, V> FusedIterator for Keys<'a, K, V> {}
+
+impl<'a, K, V> Iterator for Values<'a, K, V> {
+    type Item = &'a V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for Values<'a, K, V> {}
+impl<'a, K, V> FusedIterator for Values<'a, K, V> {}
+
+impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
+    type Item = &'a mut V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for ValuesMut<'a, K, V> {}
+impl<'a, K, V> FusedIterator for ValuesMut<'a, K, V> {}
+
+impl<K, V, A: Allocator> Iterator for IntoIter<K, V, A> {
+    type Item = (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V, A: Allocator> ExactSizeIterator for IntoIter<K, V, A> {}
+impl<K, V, A: Allocator> FusedIterator for IntoIter<K, V, A> {}
+
+impl<K, V, A: Allocator> Iterator for IntoKeys<K, V, A> {
+    type Item = K;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(key, _)| key)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V, A: Allocator> ExactSizeIterator for IntoKeys<K, V, A> {}
+impl<K, V, A: Allocator> FusedIterator for IntoKeys<K, V, A> {}
+
+impl<K, V, A: Allocator> Iterator for IntoValues<K, V, A> {
+    type Item = V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V, A: Allocator> ExactSizeIterator for IntoValues<K, V, A> {}
+impl<K, V, A: Allocator> FusedIterator for IntoValues<K, V, A> {}
+
+impl<K, V, A: Allocator> Iterator for Drain<'_, K, V, A> {
+    type Item = (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V, A: Allocator> ExactSizeIterator for Drain<'_, K, V, A> {}
+impl<K, V, A: Allocator> FusedIterator for Drain<'_, K, V, A> {}
+
+impl<K, V> Clone for Iter<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K, V> Clone for Keys<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K: fmt::Debug, V> fmt::Debug for Keys<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K, V> Clone for Values<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K, V: fmt::Debug> fmt::Debug for Values<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
 
 // Display the remaining entries through the same borrowed projections.
-macro_rules! debug_rest {
-    ([$($bounds:tt)*] $iter:ty, $view:ident) => {
-        impl<$($bounds)*> fmt::Debug for $iter {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(&$view(self.0.rest()), f)
-            }
-        }
-    };
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&Iter(self.0.rest()), f)
+    }
 }
 
-debug_rest!([K: fmt::Debug, V: fmt::Debug] IterMut<'_, K, V>, Iter);
-debug_rest!([K, V: fmt::Debug] ValuesMut<'_, K, V>, Values);
-debug_rest!([K: fmt::Debug, V: fmt::Debug, A: Allocator] IntoIter<K, V, A>, Iter);
-debug_rest!([K: fmt::Debug, V, A: Allocator] IntoKeys<K, V, A>, Keys);
-debug_rest!([K, V: fmt::Debug, A: Allocator] IntoValues<K, V, A>, Values);
-debug_rest!([K: fmt::Debug, V: fmt::Debug, A: Allocator] Drain<'_, K, V, A>, Iter);
+impl<K, V: fmt::Debug> fmt::Debug for ValuesMut<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&Values(self.0.rest()), f)
+    }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<K, V, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&Iter(self.0.rest()), f)
+    }
+}
+
+impl<K: fmt::Debug, V, A: Allocator> fmt::Debug for IntoKeys<K, V, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&Keys(self.0.rest()), f)
+    }
+}
+
+impl<K, V: fmt::Debug, A: Allocator> fmt::Debug for IntoValues<K, V, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&Values(self.0.rest()), f)
+    }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug, A: Allocator> fmt::Debug for Drain<'_, K, V, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&Iter(self.0.rest()), f)
+    }
+}
 
 impl<K, V, A: Allocator> Drain<'_, K, V, A> {
     /// The keys not yet taken: what a set's drain lists.
@@ -821,7 +993,10 @@ where
 
     #[inline]
     fn index(&self, key: &Q) -> &V {
-        self.get(key).expect("a key the map does not hold")
+        match self.get(key) {
+            Some(value) => value,
+            None => panic!("a key the map does not hold"),
+        }
     }
 }
 
@@ -872,7 +1047,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Extend<(K, V)> for Map<K, V, S, A> {
         let iter = iter.into_iter();
         // As hashbrown: half the hint once the map holds something, as many keys repeat.
         let hint = iter.size_hint().0;
-        self.reserve(if self.is_empty() { hint } else { hint.div_ceil(2) });
+        self.reserve(if self.is_empty() { hint } else { crate::raw::groups_needed(hint, 2) });
         for (key, value) in iter {
             self.insert(key, value);
         }

@@ -10,32 +10,32 @@
 //! **macOS: a lookup callback, not one registration a function.** The system's libunwind takes
 //! a finder, `__unw_add_find_dynamic_unwind_sections(find)`, and asks it, for a pc no loaded image
 //! holds, for the `.eh_frame` bytes that cover it ([`find`] answers from the [`Registry`] by a
-//! binary search). One call covers every record placed for the life of the process; nothing is
-//! walked on a throw. Rule 45 (a private API where it is better): the symbol is exported by
+//! binary search per active run). One callback covers the life of the process.
+//! Rule 45 (a private API where it is better): the symbol is exported by
 //! libSystem's libunwind (macOS 14 and later, from LLVM's libunwind, `libunwind.h`'s
 //! `unw_find_dynamic_unwind_sections`) but is in no public SDK header: it is looked up at run
-//! time with `dlsym`, and when it is missing [`install`] REFUSES by name ([`RegError::Missing`]):
+//! time with `dlsym`, and when it is missing `RunRegistry::install` refuses by name ([`RegError::Missing`]):
 //! there is no second route (`__register_frame` a function is code_unwind.rs's path today, and
 //! this one replaces it, rule 3). `tests::the_dynamic_sections_finder_exists` checks the symbol.
 //!
 //! libunwind caches an FDE it found through a finder in its `DwarfFDECache`, keyed by the
 //! sections' `dso_base`: [`find`] gives each record's first code byte as its `dso_base`, and
-//! [`Writer::remove`] drops that cache's rows with `__deregister_frame(dso_base)`, which in LLVM's
+//! [`Writer::remove`] and run teardown drop cached rows with `__deregister_frame(dso_base)`, which in LLVM's
 //! libunwind is `__unw_remove_dynamic_fde`, "remove all with that mh" (UnwindLevel1-gcc-ext.c).
 //! TO VERIFY by a test on a real machine: that a record placed where a freed one was is unwound
 //! by its own entry (the cache row gone).
 //!
 //! **Linux:** libgcc's `__register_frame` takes a run of entries ended by a zero length, which
 //! eh.rs's bytes are: [`Writer::add`] registers each record's entry (crate::unwind), and
-//! [`Writer::remove`] takes it back. libgcc sorts its objects' FDEs on the first search, so a
+//! [`Writer::remove`] or run teardown takes it back. libgcc sorts its objects' FDEs on the first search, so a
 //! throw is a binary search there too. The [`Registry`] is kept on both hosts: backtraces and the
 //! debugger interface (jit_debug.rs) read it.
 //!
 //! **The callback runs during a throw**, on any thread, possibly one that holds any lock of the
 //! program's: it allocates nothing and takes no lock. The registry is a left-right pair of sorted
 //! arrays of fixed capacity: the one writer (the control thread, [`Writer`]) edits the side no
-//! reader can be in, publishes it with one store of `current`, and waits until no reader is left
-//! on the old side before it returns (so the caller may free what an old span named). A reader
+//! reader can be in, publishes it with one store of `current`, and drains readers before reusing
+//! the old side or releasing a removed span. A reader
 //! counts itself on the side it read `current` as, then reads `current` again: if it moved, it
 //! backs off without reading (the side may be under edit). All of `current` and the counts are
 //! `SeqCst`, which is what makes "the reader saw `current == side` after counting itself" mean
@@ -45,10 +45,11 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use blaze_code::eh::{self, EhError, Entry, Placed};
 use blaze_code::unwind::{self, UnwindError};
-use blaze_own::{Alloc, DropWith, SharedAlloc, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, cap};
 use blaze_tier::Emitted;
 
 use crate::guarded::guard;
@@ -92,22 +93,19 @@ pub enum RegError {
     Missing { symbol: &'static str },
     /// The symbol refused the call with libunwind's code (`UNW_EINVAL`, `UNW_ENOMEM`).
     Refused { symbol: &'static str, code: i32 },
-    /// A registry is installed already: the system takes one finder of ours for the process.
-    AlreadyInstalled,
     /// Another writer holds the registry (there is one: the control thread).
     WriterTaken,
-    /// The registry's arrays could not be had.
+    /// The registry or its arrays could not be allocated.
     Alloc { cap: usize },
     /// The registry holds `cap` records (rule 18: a table has a cap; it is sized at start).
     Full { cap: usize },
-    /// A span covers no code, or its entry has no bytes.
+    /// A span covers no code, or its unwind extent is empty or wraps.
     Empty { code_lo: u64, code_hi: u64 },
     /// A span overlaps one registered.
     Overlaps { code_lo: u64, other_lo: u64 },
     /// No record starts at `code_lo`.
     NotRegistered { code_lo: u64 },
-    /// A reader stayed on the old side for [`DRAIN_SPINS`] spins: the old span may still be
-    /// read, so the caller must not free what it named.
+    /// The spare side remained busy for [`DRAIN_SPINS`] spins. No change was published.
     ReadersHeld { code_lo: u64 },
     /// A record's code is past what an entry's length holds.
     CodeTooLarge { len: usize },
@@ -126,18 +124,17 @@ impl fmt::Display for RegError {
                 "the system's unwinder has no `{symbol}`, through which placed code is found when a panic unwinds (rule 45; macOS 14 or later has it) {rule}"
             ),
             RegError::Refused { symbol, code } => write!(f, "`{symbol}` refused the registry's finder with code {code} {rule}"),
-            RegError::AlreadyInstalled => write!(f, "an unwind registry is installed already: the process has one {rule}"),
             RegError::WriterTaken => write!(f, "the unwind registry's writer is taken: the control thread is its one writer {rule}"),
-            RegError::Alloc { cap } => write!(f, "the unwind registry's two arrays of {cap} records could not be allocated {rule}"),
+            RegError::Alloc { cap } => write!(f, "the unwind registry for {cap} records could not be allocated {rule}"),
             RegError::Full { cap } => write!(f, "the unwind registry holds its {cap} records: it is sized when the launcher starts (rule 18) {rule}"),
-            RegError::Empty { code_lo, code_hi } => write!(f, "the placed record at {code_lo:#x}..{code_hi:#x} has no code or no unwind entry {rule}"),
+            RegError::Empty { code_lo, code_hi } => write!(f, "the placed record at {code_lo:#x}..{code_hi:#x} has no code or an empty or overflowing unwind extent {rule}"),
             RegError::Overlaps { code_lo, other_lo } => {
                 write!(f, "the placed record at {code_lo:#x} overlaps the one registered at {other_lo:#x} {rule}")
             }
             RegError::NotRegistered { code_lo } => write!(f, "no placed record is registered at {code_lo:#x} {rule}"),
             RegError::ReadersHeld { code_lo } => write!(
                 f,
-                "a throw stayed in the unwind registry for {DRAIN_SPINS} spins after the record at {code_lo:#x} changed: its entry must not be freed (rule 18) {rule}"
+                "a throw held the unwind registry for {DRAIN_SPINS} spins before editing the record at {code_lo:#x} {rule}"
             ),
             RegError::CodeTooLarge { len } => write!(f, "a placed record's {len} bytes of code are past what its unwind entry holds {rule}"),
             RegError::Rows(error) => write!(f, "{error}"),
@@ -154,9 +151,10 @@ impl core::error::Error for RegError {}
 pub fn eh_bytes(record: &Emitted<'_>, at: Placed, out: &mut cap::Vec<u8>) -> Result<Made, RegError> using alloc: Alloc<'_> {
     let len = record.code.len();
     let code_len = u32::try_from(len).map_err(|_| RegError::CodeTooLarge { len })?;
-    let rows = unwind::of_rows(record.unwind_frame, record.unwind.as_slice(), code_len).map_err(RegError::Rows)?;
+    let of_rows = if record.is_x86_64 { unwind::of_rows_x86_64 } else { unwind::of_rows };
+    let rows = of_rows(record.unwind_frame, record.unwind.as_slice(), code_len).map_err(RegError::Rows)?;
     let entry = eh::entry(&rows, at, &mut (&mut *out, alloc)).map_err(RegError::Eh)?;
-    let eh_len = entry.lsda.unwrap_or(out.len()) as u64;
+    let eh_len = crate::wide(entry.lsda.unwrap_or(out.len()));
     Ok(Made { entry, eh_len })
 }
 
@@ -181,7 +179,7 @@ pub fn insert(spans: &mut cap::Vec<Span>, span: Span) -> Result<(), RegError> us
 }
 
 fn insertion_at(spans: &[Span], capacity: usize, span: Span) -> Result<usize, RegError> {
-    if span.code_lo >= span.code_hi || span.eh_len == 0 {
+    if span.code_lo >= span.code_hi || span.eh_len == 0 || span.eh_at.checked_add(span.eh_len).is_none() {
         return Err(RegError::Empty { code_lo: span.code_lo, code_hi: span.code_hi });
     }
     // Fast path for monotonic bump allocation (`Region::Area`): O(1) append with zero shifting.
@@ -192,14 +190,10 @@ fn insertion_at(spans: &[Span], capacity: usize, span: Span) -> Result<usize, Re
         return Ok(spans.len());
     }
     let at = spans.partition_point(|other| other.code_lo < span.code_lo);
-    if let Some(next) = spans.get(at)
-        && next.code_lo < span.code_hi
-    {
+    if let Some(next) = spans.get(at).filter(|next| next.code_lo < span.code_hi) {
         return Err(RegError::Overlaps { code_lo: span.code_lo, other_lo: next.code_lo });
     }
-    if let Some(before) = at.checked_sub(1).and_then(|i| spans.get(i))
-        && before.code_hi > span.code_lo
-    {
+    if let Some(before) = at.checked_sub(1).and_then(|i| spans.get(i)).filter(|before| before.code_hi > span.code_lo) {
         return Err(RegError::Overlaps { code_lo: span.code_lo, other_lo: before.code_lo });
     }
     if spans.len() == capacity {
@@ -231,13 +225,13 @@ enum SpareState {
     /// The spare side is behind the live side by one `add` or `remove` edit (replayed in O(1)
     /// for monotonic appends instead of copying the entire table).
     Behind(PendingEdit),
-    /// An arbitrary closure edit ran on the live side: fall back to a full slice copy once.
-    Desynced,
 }
 
 /// The placed records, read by a throw on any thread and written by one [`Writer`] (the module
 /// says how).
 pub struct Registry {
+    #[cfg(any(target_os = "macos", test))]
+    next: core::sync::atomic::AtomicPtr<Registry>,
     sides: [UnsafeCell<core::mem::ManuallyDrop<cap::Vec<Span>>>; 2],
     /// A shared capability preserves the registry's `Send` contract across allocator teardown.
     alloc: SharedAlloc<'static>,
@@ -276,9 +270,14 @@ fn wrap_side<T>(#[blaze::consumes] value: T) -> core::mem::ManuallyDrop<T> {
     core::mem::ManuallyDrop::new(value)
 }
 
+// Both selectors start at zero and only toggle the low bit.
+#[inline]
+fn side_of<T>([left, right]: &[T; 2], index: usize) -> &T {
+    if index == 0 { left } else { right }
+}
+
 impl Registry {
-    /// A registry for at most `cap` records, its two arrays in `alloc` (which must outlive the
-    /// process's use of it: the system's unwinder keeps the finder for the process).
+    /// A registry for at most `cap` records, its two arrays in `alloc`.
     pub fn new_in(cap: usize, alloc: SharedAlloc<'static>) -> Result<Registry, RegError> {
         let shared = alloc;
         let local = alloc.local();
@@ -288,6 +287,8 @@ impl Registry {
         let (first, _) = first.dismiss();
         let (second, _) = second.dismiss();
         Ok(Registry {
+            #[cfg(any(target_os = "macos", test))]
+            next: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             sides: [
                 UnsafeCell::new(wrap_side(first)),
                 UnsafeCell::new(wrap_side(second)),
@@ -316,17 +317,18 @@ impl Registry {
     pub fn lookup(&self, pc: u64) -> Option<Span> {
         for _ in 0..READ_TRIES {
             let side = self.current.load(Ordering::SeqCst) & 1;
-            self.readers[side].fetch_add(1, Ordering::SeqCst);
+            let readers = side_of(&self.readers, side);
+            readers.fetch_add(1, Ordering::SeqCst);
             if self.current.load(Ordering::SeqCst) == side {
                 // SAFETY: counted on `side` and `current` still names it, so the writer's drain
                 // of `side` (before any edit of it) waits for this count: nothing writes the
                 // array while it is read here.
-                let spans = unsafe { &*self.sides[side].get() };
+                let spans = unsafe { &*side_of(&self.sides, side).get() };
                 let found = find(spans.as_slice(), pc);
-                self.readers[side].fetch_sub(1, Ordering::SeqCst);
+                readers.fetch_sub(1, Ordering::SeqCst);
                 return found;
             }
-            self.readers[side].fetch_sub(1, Ordering::SeqCst);
+            readers.fetch_sub(1, Ordering::SeqCst);
         }
         self.missed.fetch_add(1, Ordering::Relaxed);
         None
@@ -334,46 +336,116 @@ impl Registry {
 
     /// The one writer, or [`RegError::WriterTaken`].
     pub fn writer(&self) -> Result<Writer<'_>, RegError> {
-        match self.writer.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => Ok(Writer { registry: self, _one_thread: PhantomData }),
-            Err(_) => Err(RegError::WriterTaken),
+        Writer::claim(Owner::Borrowed(self))
+    }
+}
+
+/// A run keeps its entries until both control and the guest (including TLS destructors)
+/// have finished. Only the finder itself survives the last run.
+pub(crate) struct RunRegistry {
+    registry: LinearGuard<cap::Box<Registry>, fn(cap::Box<Registry>)>,
+}
+
+impl RunRegistry {
+    pub(crate) fn install(cap: usize, alloc: SharedAlloc<'static>) -> Result<Arc<Self>, RegError> {
+        fn release(#[blaze::consumes] registry: cap::Box<Registry>) {
+            let local = registry.alloc.local();
+            registry.drop_with(local);
+        }
+        #[cfg(target_os = "macos")]
+        macos::install()?;
+        let made = Registry::new_in(cap, alloc)?;
+        let registry = with alloc = alloc.local() { cap::Box::try_new(made) }
+            .map_err(|_| RegError::Alloc { cap })?;
+        let run = Arc::new(Self { registry: LinearGuard::new(registry, release) });
+        #[cfg(any(target_os = "macos", test))]
+        // SAFETY: the box stays at a stable address until Drop detaches it and drains readers.
+        unsafe { active::attach(&run.registry) };
+        Ok(run)
+    }
+
+    pub(crate) fn writer(self: &Arc<Self>) -> Result<Writer<'static>, RegError> {
+        Writer::claim(Owner::Run(Arc::clone(self)))
+    }
+}
+
+impl Drop for RunRegistry {
+    fn drop(&mut self) {
+        let registry: &Registry = &self.registry;
+        #[cfg(any(target_os = "macos", test))]
+        active::detach(registry);
+        let live = registry.current.load(Ordering::SeqCst);
+        // SAFETY: the last owner has no writer and detach drained all finder readers.
+        // Only successfully registered spans remain on the published side.
+        let spans = unsafe { &*side_of(&registry.sides, live).get() };
+        for &span in spans.as_slice() {
+            // SAFETY: the run has ended and its mappings are still live. Each live row
+            // had one os_add and has not been individually removed.
+            unsafe { os_remove(span) };
+        }
+    }
+}
+
+enum Owner<'r> {
+    Borrowed(&'r Registry),
+    Run(Arc<RunRegistry>),
+}
+
+impl Owner<'_> {
+    fn registry(&self) -> &Registry {
+        match self {
+            Self::Borrowed(registry) => registry,
+            Self::Run(run) => &run.registry,
         }
     }
 }
 
 /// The registry's one writer: the control thread's, never sent to another (`!Send`).
 pub struct Writer<'r> {
-    registry: &'r Registry,
+    owner: Owner<'r>,
     _one_thread: PhantomData<*const ()>,
 }
 
 impl Drop for Writer<'_> {
     fn drop(&mut self) {
-        self.registry.writer.store(false, Ordering::Release);
+        self.owner.registry().writer.store(false, Ordering::Release);
     }
 }
 
-impl Writer<'_> {
+impl<'r> Writer<'r> {
+    fn claim(owner: Owner<'r>) -> Result<Self, RegError> {
+        owner.registry().writer.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| RegError::WriterTaken)?;
+        Ok(Self { owner, _one_thread: PhantomData })
+    }
+
     /// Brings `spare` up to date with `live`, applies `change`, flips `current`, records
-    /// `next_state` for the newly-spare side, and waits until no reader remains on `live`.
+    /// `next_state` for the newly-spare side. A timeout must precede publication so the
+    /// published table and OS registrations cannot disagree on an error path.
     fn run_edit<T>(
         &mut self,
         code_lo: u64,
         next_state: SpareState,
         change: impl FnOnce(&mut cap::Vec<Span>, Alloc<'static>) -> Result<T, RegError>,
     ) -> Result<T, RegError> {
-        let registry = self.registry;
+        let registry = self.owner.registry();
         with alloc = registry.alloc.local() {
         let live = registry.current.load(Ordering::SeqCst) & 1;
         let spare = live ^ 1;
-        // SAFETY: the live side is only read here (readers read it too); this writer is the only
-        // one that writes either side, and it does not write the live one.
-        let from = unsafe { &*registry.sides[live].get() };
-        // SAFETY: `spare` is the side `current` does not name, drained at the end of the edit
-        // that left it (below); a reader that counts itself on it now sees `current == live` on
+        for spin in 0..DRAIN_SPINS {
+            if side_of(&registry.readers, spare).load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            if spin + 1 == DRAIN_SPINS {
+                return Err(RegError::ReadersHeld { code_lo });
+            }
+            core::hint::spin_loop();
+        }
+        // SAFETY: `spare` is the side `current` does not name, drained above.
+        // A reader that counts itself on it now sees `current == live` on
         // its second load and backs off without reading. So nothing reads it, and this writer is
         // the one writer.
-        let next = unsafe { &mut *registry.sides[spare].get() };
+        let next = unsafe { &mut *side_of(&registry.sides, spare).get() };
         // SAFETY: `spare_state` is owned exclusively by the one writer while `writer` is true.
         let spare_state = unsafe { &mut *registry.spare_state.get() };
         match *spare_state {
@@ -382,38 +454,22 @@ impl Writer<'_> {
             // last edit, and that edit succeeded on `live`, so replaying it here cannot be
             // refused; a refusal means the two sides drifted apart, a registry bug.
             SpareState::Behind(PendingEdit::Add(span)) => {
-                insert(next, span).expect("unwind_reg spare-is-live-minus-one-edit: replaying an add the live side took");
+                insert(next, span)?;
             }
             SpareState::Behind(PendingEdit::Remove(prev_lo)) => {
-                remove(next, prev_lo)
-                    .expect("unwind_reg spare-is-live-minus-one-edit: replaying a remove the live side took");
-            }
-            SpareState::Desynced => {
-                next.clear();
-                // Within capacity (both sides have `cap`, and `from` holds at most `cap`): no allocation.
-                next.extend_from_slice(from.as_slice());
+                remove(next, prev_lo)?;
             }
         }
         *spare_state = SpareState::Synced;
         let out = change(next, registry.alloc.local())?;
         *spare_state = next_state;
         registry.current.store(spare, Ordering::SeqCst);
-        let mut spins = 0u32;
-        while registry.readers[live].load(Ordering::SeqCst) != 0 {
-            spins += 1;
-            if spins >= DRAIN_SPINS {
-                return Err(RegError::ReadersHeld { code_lo });
-            }
-            core::hint::spin_loop();
+        if matches!(next_state, SpareState::Behind(PendingEdit::Remove(_))) {
+            // A removed entry cannot be deregistered until pre-flip readers finish.
+            drain(side_of(&registry.readers, live));
         }
         Ok(out)
         }
-    }
-
-    /// Applies an arbitrary closure edit (used by unit tests); falls back to one sync copy next.
-    #[cfg(test)]
-    fn edit<T>(&mut self, code_lo: u64, change: impl FnOnce(&mut cap::Vec<Span>, Alloc<'static>) -> Result<T, RegError>) -> Result<T, RegError> {
-        self.run_edit(code_lo, SpareState::Desynced, change)
     }
 
     /// Internal table-only add (without calling OS unwinder registration).
@@ -431,8 +487,13 @@ impl Writer<'_> {
     /// # Safety
     ///
     /// The entry's bytes ([`eh_bytes`]'s, made for `span.eh_at` and the code at `span.code_lo`)
-    /// are at `span.eh_at`, and they and the code stay as they are until [`Writer::remove`] of
-    /// the span has returned `Ok`.
+    /// are at `span.eh_at`, and they and the code stay as they are until [`Writer::remove`]
+    /// succeeds or the last run owner drops. A borrowed `Registry::writer` has no run owner,
+    /// so it requires explicit removal or process-lifetime storage. Before either teardown,
+    /// finish all execution and stack walks through the code. The finder pins the table
+    /// only until it returns, while libunwind may still be consuming the returned bytes.
+    // SAFETY: The caller supplies complete, aligned, addressable frame bytes
+    // with exposed provenance, valid for the registration lifetime above.
     pub unsafe fn add(&mut self, span: Span) -> Result<(), RegError> {
         self.add_table(span)?;
         // SAFETY: the caller's contract, passed on.
@@ -445,7 +506,8 @@ impl Writer<'_> {
     ///
     /// # Safety
     ///
-    /// No thread is, or will be, in the record's code.
+    /// No thread executes or walks the record, including after this call.
+    // SAFETY: The caller must quiesce all executions and stack walks before removal.
     pub unsafe fn remove(&mut self, code_lo: u64) -> Result<Span, RegError> {
         let span = self.remove_table(code_lo)?;
         // SAFETY: the span was in the registry, so `add` registered it, once; no thread is in
@@ -461,13 +523,15 @@ impl Writer<'_> {
 ///
 /// As [`Writer::add`].
 #[cfg(target_os = "linux")]
+// SAFETY: Writer::add requires an unregistered, live, zero-terminated entry.
 unsafe fn os_add(span: Span) {
     // SAFETY: the caller's contract: an ended run of entries at `eh_at` that outlives its
     // registration (crate::unwind::register's own contract; on Linux its `fde` is unused).
-    unsafe { crate::unwind::register(span.eh_at as usize, 0) }
+    unsafe { crate::unwind::register(usize::from_ne_bytes(span.eh_at.to_ne_bytes()), 0) }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+// SAFETY: Same lifetime contract as Writer::add across all platform hooks.
 unsafe fn os_add(_span: Span) {}
 
 /// Linux: the entry taken back from libgcc. macOS: libunwind's cached FDE rows of the record
@@ -477,71 +541,157 @@ unsafe fn os_add(_span: Span) {}
 ///
 /// `span` was registered by [`os_add`], once, and no thread is in its code.
 #[cfg(target_os = "linux")]
+// SAFETY: The caller owns a live registration with no outstanding walks.
 unsafe fn os_remove(span: Span) {
     // SAFETY: the caller's contract (crate::unwind::deregister's own).
-    unsafe { crate::unwind::deregister(span.eh_at as usize, 0) }
+    unsafe { crate::unwind::deregister(usize::from_ne_bytes(span.eh_at.to_ne_bytes()), 0) }
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: No outstanding walk may use or recache this image's FDE.
 unsafe fn os_remove(span: Span) {
     // SAFETY: `__deregister_frame(p)` only drops libunwind's cached FDE rows whose image base
     // is `p` (LLVM libunwind: `__unw_remove_dynamic_fde`, "remove all with that mh"); it reads
     // nothing at `p`. `p` is the `dso_base` the finder gave for this span.
-    unsafe { macos::__deregister_frame(span.code_lo as *const u8) }
+    unsafe { macos::__deregister_frame(core::ptr::with_exposed_provenance(usize::from_ne_bytes(span.code_lo.to_ne_bytes()))) }
 }
 
 #[cfg(target_os = "windows")]
+// SAFETY: Same quiescence requirement as Writer::remove across platforms.
 unsafe fn os_remove(_span: Span) {}
 
+/// After unlinking, reclamation cannot time out and free memory under a reader.
+fn drain(readers: &AtomicUsize) {
+    while readers.load(Ordering::SeqCst) != 0 {
+        std::thread::yield_now();
+    }
+}
+
+/// Only run startup and teardown take the lock. The finder may interrupt either one.
+/// A reader pins the list before loading any link. Unlink switches epochs so throws
+/// in other runs cannot keep the retiring run alive indefinitely.
+#[cfg(any(target_os = "macos", test))]
+mod active {
+    use super::{AtomicUsize, Ordering::SeqCst, Registry, Span, drain};
+    use blaze_core::lock::Lock;
+    use core::sync::atomic::AtomicPtr;
+
+    static EDIT: Lock<()> = Lock::unrecorded("launch.unwind.runs", ());
+    static HEAD: AtomicPtr<Registry> = AtomicPtr::new(core::ptr::null_mut());
+    static EPOCH: AtomicUsize = AtomicUsize::new(0);
+    static READERS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+    /// # Safety
+    /// Attach once, keeping the registry alive and immovable until detach returns.
+    // SAFETY: HEAD borrows this unique list node through the final epoch drain.
+    pub(super) unsafe fn attach(registry: &Registry) {
+        let _edit = EDIT.lock();
+        registry.next.store(HEAD.load(SeqCst), SeqCst);
+        HEAD.store(core::ptr::from_ref(registry).cast_mut(), SeqCst);
+    }
+
+    pub(super) fn detach(registry: &Registry) {
+        let _edit = EDIT.lock();
+        let mut link = &HEAD;
+        // Ensure the node is absent, then drain even if already unlinked.
+        while let Some(node) = core::ptr::NonNull::new(link.load(SeqCst)) {
+            if core::ptr::eq(node.as_ptr(), registry) {
+                link.store(registry.next.load(SeqCst), SeqCst);
+                break;
+            }
+            // SAFETY: every linked node is boxed until detach finishes under EDIT.
+            link = unsafe { &node.as_ref().next };
+        }
+        let old = EPOCH.fetch_xor(1, SeqCst);
+        drain(super::side_of(&READERS, old));
+    }
+
+    pub(super) struct Reader(&'static AtomicUsize);
+
+    impl Reader {
+        pub(super) fn pin() -> Self {
+            loop {
+                let epoch = EPOCH.load(SeqCst);
+                let count = super::side_of(&READERS, epoch);
+                count.fetch_add(1, SeqCst);
+                if EPOCH.load(SeqCst) == epoch {
+                    return Self(count);
+                }
+                count.fetch_sub(1, SeqCst);
+            }
+        }
+
+        pub(super) fn lookup(&self, pc: u64) -> Option<Span> {
+            let mut node = HEAD.load(SeqCst);
+            while !node.is_null() {
+                // SAFETY: the epoch recheck precedes every link load. A detach either
+                // unlinked this node before we read it or must drain our count first.
+                let registry = unsafe { &*node };
+                if let Some(span) = registry.lookup(pc) {
+                    return Some(span);
+                }
+                node = registry.next.load(SeqCst);
+            }
+            None
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lookup(pc: u64) -> Option<Span> {
+        Reader::pin().lookup(pc)
+    }
+}
+
 #[cfg(target_os = "macos")]
-pub use macos::{FINDER_SYMBOL, install};
+pub use macos::FINDER_SYMBOL;
 
 #[cfg(target_os = "macos")]
 mod macos {
     use blaze_sys::posix::thread::{RTLD_DEFAULT, dlsym};
     use core::ffi::{c_int, c_void};
-    use core::sync::atomic::{AtomicPtr, Ordering};
-
-    use super::{RegError, Registry};
+    use super::{RegError, active};
 
     /// The finder's registration (rule 45: private by convention, looked up at run time).
     pub const FINDER_SYMBOL: &str = "__unw_add_find_dynamic_unwind_sections";
     const FINDER_C: &core::ffi::CStr = c"__unw_add_find_dynamic_unwind_sections";
 
+    // SAFETY: Apple's libunwind takes the cache key as a single pointer.
     unsafe extern "C" {
         pub(super) fn __deregister_frame(entry: *const u8);
     }
 
     /// libunwind.h's `unw_dynamic_unwind_sections` (LLVM libunwind, the form Apple's has): five
     /// words (`unw_word_t` and `size_t` are both 64 bits on arm64 macOS), as an array so that
-    /// the fields only C reads are no dead fields here. Indexed by the constants below.
+    /// the fields only C reads are no dead fields here.
     pub(super) type DynamicSections = [usize; 5];
-    pub(super) const DSO_BASE: usize = 0;
-    pub(super) const DWARF_SECTION: usize = 1;
-    pub(super) const DWARF_SECTION_LENGTH: usize = 2;
-    // 3 and 4: `compact_unwind_section` and its length, always 0 (the entries are DWARF).
 
     /// libunwind.h's `unw_find_dynamic_unwind_sections`.
     type Find = unsafe extern "C" fn(addr: usize, info: *mut DynamicSections) -> c_int;
     /// `__unw_add_find_dynamic_unwind_sections`'s type.
     type AddFind = unsafe extern "C" fn(find: Find) -> c_int;
 
-    /// The installed registry. A static because the system's finder takes no context pointer:
-    /// set once by [`install`] from a `&'static`, never cleared (the finder stays registered for
-    /// the life of the process).
-    static INSTALLED: AtomicPtr<Registry> = AtomicPtr::new(core::ptr::null_mut());
+    pub(super) fn install() -> Result<(), RegError> {
+        use blaze_core::lock::Lock;
 
-    /// Installs `registry` as the system unwinder's finder for code no image holds. Once a
-    /// process.
-    pub fn install(registry: &'static Registry) -> Result<(), RegError> {
-        let ptr = core::ptr::from_ref(registry).cast_mut();
-        if INSTALLED.compare_exchange(core::ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Err(RegError::AlreadyInstalled);
+        static INSTALLED: Lock<bool> = Lock::unrecorded("launch.unwind.finder", false);
+        let mut installed = INSTALLED.lock();
+        if !*installed {
+            install_finder()?;
+            *installed = true;
         }
+        Ok(())
+    }
+
+    fn install_finder() -> Result<(), RegError> {
         // SAFETY: `dlsym` with `RTLD_DEFAULT` and a NUL-ended name only reads the name.
         let symbol = unsafe { dlsym(RTLD_DEFAULT, FINDER_C.as_ptr()) };
         if symbol.is_null() {
-            INSTALLED.store(core::ptr::null_mut(), Ordering::Release);
             return Err(RegError::Missing { symbol: FINDER_SYMBOL });
         }
         // SAFETY: the symbol is libunwind's `__unw_add_find_dynamic_unwind_sections`, whose C
@@ -550,7 +700,6 @@ mod macos {
         // SAFETY: `find` has the finder's C type and stays valid for the process (a fn item).
         let code = unsafe { add(find) };
         if code != 0 {
-            INSTALLED.store(core::ptr::null_mut(), Ordering::Release);
             return Err(RegError::Refused { symbol: FINDER_SYMBOL, code });
         }
         Ok(())
@@ -559,20 +708,19 @@ mod macos {
     /// The finder libunwind calls during a throw (or a backtrace) for a pc no image holds: the
     /// record's `.eh_frame` part, its first code byte as the image base. Allocates nothing,
     /// takes no lock, cannot panic (a `find` of slices and atomics).
+    // SAFETY: A non-null info must exclusively designate one writable,
+    // aligned unw_dynamic_unwind_sections for the duration of the callback.
     unsafe extern "C" fn find(addr: usize, info: *mut DynamicSections) -> c_int {
-        let registry = INSTALLED.load(Ordering::Acquire);
-        if registry.is_null() || info.is_null() {
+        if info.is_null() {
             return 0;
         }
-        // SAFETY: `INSTALLED` holds null or a `&'static Registry` (`install`).
-        let registry = unsafe { &*registry };
-        let Some(span) = registry.lookup(addr as u64) else {
+        let reader = active::Reader::pin();
+        let Some(span) = reader.lookup(crate::wide(addr)) else {
             return 0;
         };
-        let mut sections: DynamicSections = [0; 5];
-        sections[DSO_BASE] = span.code_lo as usize;
-        sections[DWARF_SECTION] = span.eh_at as usize;
-        sections[DWARF_SECTION_LENGTH] = span.eh_len as usize;
+        // DSO base, DWARF section and length, empty compact-unwind section.
+        let sections: DynamicSections = [span.code_lo, span.eh_at, span.eh_len, 0, 0]
+            .map(|word| usize::from_ne_bytes(word.to_ne_bytes()));
         // SAFETY: libunwind passes its own `unw_dynamic_unwind_sections` to fill (non-null:
         // checked above), writable and aligned as the C struct `DynamicSections` mirrors.
         unsafe { info.write(sections) };
@@ -584,7 +732,7 @@ mod macos {
     pub(super) fn call_find(addr: u64) -> Option<DynamicSections> {
         let mut out: DynamicSections = [0; 5];
         // SAFETY: `out` is a valid `DynamicSections` for the call.
-        let found = unsafe { find(addr as usize, &mut out) };
+        let found = unsafe { find(usize::from_ne_bytes(addr.to_ne_bytes()), &mut out) };
         (found != 0).then_some(out)
     }
 }

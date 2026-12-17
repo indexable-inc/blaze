@@ -71,10 +71,10 @@ fn render_cell_in<A: Allocator + Copy>(
 ) -> Result<String<A>, AllocFailure> {
     let mut cell = String::new_in(alloc);
     let mut writer = TryStringWriter { out: &mut cell, err: None };
-    if render_inlines_ansi(inlines, base_style, &mut writer).is_err()
-        && let Some(why) = writer.err
-    {
-        return Err(why);
+    if render_inlines_ansi(inlines, base_style, &mut writer).is_err() {
+        if let Some(why) = writer.err {
+            return Err(why);
+        }
     }
     Ok(cell)
 }

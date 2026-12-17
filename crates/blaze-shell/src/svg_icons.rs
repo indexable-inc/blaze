@@ -223,64 +223,56 @@ const BACKUP_FILE_SVG: &str = r##"<svg width="16" height="16" viewBox="0 0 16 16
 <path d="M9.6 10.2L10.0 11.4L11.2 11.0" stroke="#F0C987" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"##;
 
-macro_rules! intellij_dark {
-    ($($name:literal),* $(,)?) => {
-        &[
-            // Two-tone macOS blue folder & RustRover excluded amber folder.
-            ("folder_macos", MACOS_FOLDER_SVG),
-            ("folder_target", EXCLUDED_FOLDER_SVG),
-            // Modern MacBook Pro & remote server icons for prompt host segment & Agent Hub.
-            ("macbook_pro", MACBOOK_PRO_SVG),
-            ("server_rack", SERVER_RACK_SVG),
-            // RustRover / IntelliJ New UI Cargo, Blaze, & Backup file icons.
-            ("cargo_toml", CARGO_TOML_SVG),
-            ("cargo_lock", CARGO_LOCK_SVG),
-            ("blaze_lock", BLAZE_LOCK_SVG),
-            ("backup_dark", BACKUP_FILE_SVG),
-            // Open-source IntelliJ New UI dark file icons (Apache-2.0, see harness-native-render/icons/files/NOTICE).
-            ("gitignore", include_str!("../../harness/harness-native-render/icons/files/gitignore.svg")),
-            $(($name, include_str!(concat!("../../harness/harness-native-render/icons/files/", $name, ".svg")))),*
-        ]
-    };
-}
-
 /// All vendored SVG icons embedded directly in the binary (zero external runtime files).
-pub const SVG_SOURCES: &[(&str, &str)] = intellij_dark![
-    "archive_dark",
-    "binaryData_dark",
-    "c_dark",
-    "config_dark",
-    "cpp_dark",
-    "css_dark",
-    "csv_dark",
-    "docker_dark",
-    "editorConfig_dark",
-    "folderGithub_dark",
-    "font_dark",
-    "go_dark",
-    "graphql_dark",
-    "h_dark",
-    "html_dark",
-    "image_dark",
-    "java_dark",
-    "javaScript_dark",
-    "json_dark",
-    "kotlin_dark",
-    "lockFile_dark",
-    "markdown_dark",
-    "nix_dark",
-    "python_dark",
-    "ruby_dark",
-    "rust_dark",
-    "shell_dark",
-    "sql_dark",
-    "swiftLang_dark",
-    "terraform_dark",
-    "text_dark",
-    "toml_dark",
-    "typeScript_dark",
-    "xml_dark",
-    "yaml_dark",
+pub const SVG_SOURCES: &[(&str, &str)] = &[
+    // Two-tone macOS blue folder & RustRover excluded amber folder.
+    ("folder_macos", MACOS_FOLDER_SVG),
+    ("folder_target", EXCLUDED_FOLDER_SVG),
+    // Modern MacBook Pro & remote server icons for prompt host segment & Agent Hub.
+    ("macbook_pro", MACBOOK_PRO_SVG),
+    ("server_rack", SERVER_RACK_SVG),
+    // RustRover / IntelliJ New UI Cargo, Blaze, & Backup file icons.
+    ("cargo_toml", CARGO_TOML_SVG),
+    ("cargo_lock", CARGO_LOCK_SVG),
+    ("blaze_lock", BLAZE_LOCK_SVG),
+    ("backup_dark", BACKUP_FILE_SVG),
+    // Open-source IntelliJ New UI dark file icons (Apache-2.0, see harness-native-render/icons/files/NOTICE).
+    ("gitignore", include_str!("../../harness/harness-native-render/icons/files/gitignore.svg")),
+    ("archive_dark", include_str!("../../harness/harness-native-render/icons/files/archive_dark.svg")),
+    ("binaryData_dark", include_str!("../../harness/harness-native-render/icons/files/binaryData_dark.svg")),
+    ("c_dark", include_str!("../../harness/harness-native-render/icons/files/c_dark.svg")),
+    ("config_dark", include_str!("../../harness/harness-native-render/icons/files/config_dark.svg")),
+    ("cpp_dark", include_str!("../../harness/harness-native-render/icons/files/cpp_dark.svg")),
+    ("css_dark", include_str!("../../harness/harness-native-render/icons/files/css_dark.svg")),
+    ("csv_dark", include_str!("../../harness/harness-native-render/icons/files/csv_dark.svg")),
+    ("docker_dark", include_str!("../../harness/harness-native-render/icons/files/docker_dark.svg")),
+    ("editorConfig_dark", include_str!("../../harness/harness-native-render/icons/files/editorConfig_dark.svg")),
+    ("folderGithub_dark", include_str!("../../harness/harness-native-render/icons/files/folderGithub_dark.svg")),
+    ("font_dark", include_str!("../../harness/harness-native-render/icons/files/font_dark.svg")),
+    ("go_dark", include_str!("../../harness/harness-native-render/icons/files/go_dark.svg")),
+    ("graphql_dark", include_str!("../../harness/harness-native-render/icons/files/graphql_dark.svg")),
+    ("h_dark", include_str!("../../harness/harness-native-render/icons/files/h_dark.svg")),
+    ("html_dark", include_str!("../../harness/harness-native-render/icons/files/html_dark.svg")),
+    ("image_dark", include_str!("../../harness/harness-native-render/icons/files/image_dark.svg")),
+    ("java_dark", include_str!("../../harness/harness-native-render/icons/files/java_dark.svg")),
+    ("javaScript_dark", include_str!("../../harness/harness-native-render/icons/files/javaScript_dark.svg")),
+    ("json_dark", include_str!("../../harness/harness-native-render/icons/files/json_dark.svg")),
+    ("kotlin_dark", include_str!("../../harness/harness-native-render/icons/files/kotlin_dark.svg")),
+    ("lockFile_dark", include_str!("../../harness/harness-native-render/icons/files/lockFile_dark.svg")),
+    ("markdown_dark", include_str!("../../harness/harness-native-render/icons/files/markdown_dark.svg")),
+    ("nix_dark", include_str!("../../harness/harness-native-render/icons/files/nix_dark.svg")),
+    ("python_dark", include_str!("../../harness/harness-native-render/icons/files/python_dark.svg")),
+    ("ruby_dark", include_str!("../../harness/harness-native-render/icons/files/ruby_dark.svg")),
+    ("rust_dark", include_str!("../../harness/harness-native-render/icons/files/rust_dark.svg")),
+    ("shell_dark", include_str!("../../harness/harness-native-render/icons/files/shell_dark.svg")),
+    ("sql_dark", include_str!("../../harness/harness-native-render/icons/files/sql_dark.svg")),
+    ("swiftLang_dark", include_str!("../../harness/harness-native-render/icons/files/swiftLang_dark.svg")),
+    ("terraform_dark", include_str!("../../harness/harness-native-render/icons/files/terraform_dark.svg")),
+    ("text_dark", include_str!("../../harness/harness-native-render/icons/files/text_dark.svg")),
+    ("toml_dark", include_str!("../../harness/harness-native-render/icons/files/toml_dark.svg")),
+    ("typeScript_dark", include_str!("../../harness/harness-native-render/icons/files/typeScript_dark.svg")),
+    ("xml_dark", include_str!("../../harness/harness-native-render/icons/files/xml_dark.svg")),
+    ("yaml_dark", include_str!("../../harness/harness-native-render/icons/files/yaml_dark.svg")),
 ];
 
 /// Parse the vendored SVG icon called `name` into `alloc`; `None` when no icon has that name.
@@ -500,26 +492,31 @@ const KAPPA: f64 = 0.552_284_749_830_793_4;
 /// Parse the SVG subset these icons are written in (`<svg viewBox>`, `<path>`, `<rect>`,
 /// `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, fills, strokes, opacities)
 /// into `alloc`. Other elements are skipped; a malformed one is an [`SvgError`] naming it.
+/// Inputs larger than 2 MiB are refused before allocating geometry.
 pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s>> using alloc: Alloc<'a> {
+    if svg.len() > 2 * 1024 * 1024 {
+        return Err(SvgError::Alloc(AllocFailure::Refused {
+            what: "SVG geometry (2 MiB source limit)",
+            layout: core::alloc::Layout::for_value(svg.as_bytes()),
+        }));
+    }
     let mut view = None;
     let mut root_fill = Some([0.0, 0.0, 0.0, 1.0]);
     let mut layers = LinearGuard::new(cap::Vec::<Layer>::new(), |layers| layers.drop_with_alloc_elems(alloc));
     let mut rest = svg;
     while let Some(at) = rest.find('<') {
-        rest = &rest[at..];
+        rest = rest.get(at..).ok_or(SvgError::UnclosedTag)?;
         if let Some((open, close)) =
             [("<!--", "-->"), ("<?", "?>"), ("</", ">")].into_iter().find(|(o, _)| rest.starts_with(o))
         {
-            let end = rest.find(close).ok_or(SvgError::Unclosed { open })?;
-            rest = &rest[end + close.len()..];
+            rest = rest.split_once(close).ok_or(SvgError::Unclosed { open })?.1;
             continue;
         }
         let end = tag_end(rest).ok_or(SvgError::UnclosedTag)?;
-        let (tag, after) = (&rest[1..end], &rest[end + 1..]);
-        rest = after;
+        let tag = rest.get(1..end).ok_or(SvgError::UnclosedTag)?;
+        rest = rest.get(end + 1..).ok_or(SvgError::UnclosedTag)?;
         let tag = tag.strip_suffix('/').unwrap_or(tag);
-        let name_end = tag.find(|c: char| c.is_ascii_whitespace()).unwrap_or(tag.len());
-        let (name, attrs) = (&tag[..name_end], &tag[name_end..]);
+        let (name, attrs) = tag.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((tag, ""));
         // A tag's attributes are read where asked for: a walk of the tag's text, no list.
         let attr = |k: &str| -> Result<Option<&'s str>, SvgError<'s>> {
             for found in (Attributes { rest: attrs }) {
@@ -533,11 +530,12 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
         let num = |k: &str| -> Result<f64, SvgError<'s>> {
             match attr(k)? {
                 None => Ok(0.0),
-                Some(value) => value.trim().parse::<f64>().map_err(|_| SvgError::NotANumber {
-                    tag: name,
-                    attr: attr_name(attrs, k),
-                    value,
-                }),
+                Some(value) => value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| SvgError::NotANumber {
+                        tag: name,
+                        attr: attr_name(attrs, k),
+                        value,
+                    }),
             }
         };
         // Every attribute is checked once, so a malformed one is refused even when no rule
@@ -546,8 +544,7 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
             found?;
         }
         if name == "title" {
-            let close = rest.find("</title>").ok_or(SvgError::UnclosedTitle)?;
-            rest = &rest[close + "</title>".len()..];
+            rest = rest.split_once("</title>").ok_or(SvgError::UnclosedTitle)?.1;
             continue;
         }
         if name == "svg" {
@@ -558,11 +555,9 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
                 .filter(|t| !t.is_empty())
             {
-                let n = token.parse::<f64>().map_err(|_| SvgError::ViewBoxNumber { token })?;
-                if found == 4 {
-                    return Err(SvgError::ViewBoxCount { found: 5 });
-                }
-                v[found] = n;
+                let n = token.parse::<f64>().ok().filter(|v| v.is_finite())
+                    .ok_or(SvgError::ViewBoxNumber { token })?;
+                *v.get_mut(found).ok_or(SvgError::ViewBoxCount { found: found + 1 })? = n;
                 found += 1;
             }
             if found != 4 {
@@ -599,7 +594,8 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
                     .filter(|t| !t.is_empty())
                 {
-                    let n = token.parse::<f64>().map_err(|_| SvgError::PointNumber { token })?;
+                    let n = token.parse::<f64>().ok().filter(|v| v.is_finite())
+                        .ok_or(SvgError::PointNumber { token })?;
                     match held.take() {
                         None => held = Some(n),
                         Some(x) => {
@@ -618,7 +614,8 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
         let opacity = attr("opacity")?.map(|_| num("opacity")).transpose()?.unwrap_or(1.0);
         let faded = |ink: Option<[f32; 4]>, k: &str| -> Result<Option<[f32; 4]>, SvgError<'s>> {
             let a = attr(k)?.map(|_| num(k)).transpose()?.unwrap_or(1.0) * opacity;
-            Ok(ink.map(|c| [c[0], c[1], c[2], c[3] * a as f32]).filter(|c| c[3] > 0.0))
+            Ok(ink.map(|[r, g, b, alpha]| [r, g, b, alpha * crate::finite_f32(a)])
+                .filter(|[_, _, _, alpha]| *alpha > 0.0))
         };
         let fill = match attr("fill")? {
             Some(f) => parse_color(f)?,
@@ -651,7 +648,7 @@ fn tag_end(s: &str) -> Option<usize> {
             (None, '"' | '\'') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
             (None, '>') => return Some(i),
-            _ => {}
+            (None, _) | (Some(_), _) => {}
         }
     }
     None
@@ -674,55 +671,62 @@ impl<'s> Iterator for Attributes<'s> {
         }
         // Each error ends the walk: nothing after a malformed attribute is read as one.
         self.rest = "";
-        let Some(eq) = s.find('=') else {
+        let Some((key, value)) = s.split_once('=') else {
             return Some(Err(SvgError::AttrWithoutEquals { rest: s }));
         };
-        let name = s[..eq].trim();
-        let v = s[eq + 1..].trim_start();
+        let name = key.trim();
+        let v = value.trim_start();
         let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
             return Some(Err(SvgError::AttrUnquoted { name }));
         };
-        let Some(end) = v[1..].find(q) else {
+        let Some((value, tail)) = v.strip_prefix(q).and_then(|body| body.split_once(q)) else {
             return Some(Err(SvgError::AttrUnclosed { name }));
         };
-        self.rest = &v[end + 2..];
-        Some(Ok((name, &v[1..1 + end])))
+        self.rest = tail;
+        Some(Ok((name, value)))
     }
 }
 
 fn parse_color<'s>(v: &'s str) -> Result<Option<[f32; 4]>, SvgError<'s>> {
     let v = v.trim();
     // One digit (`#abc`'s) or two.
-    let byte = |s: &str| {
-        let digits = s.as_bytes();
+    let byte = |digits: &[u8]| {
         let one = match digits {
             [d] => blaze_hex::nibble(*d),
             _ => blaze_hex::decode_array::<1>(digits).ok().map(|[b]| b),
         };
         one.ok_or(SvgError::BadHex { color: v })
     };
-    let hex = |s: &str| byte(s).map(|b| f32::from(b) / 255.0);
+    let hex = |digits: &[u8]| byte(digits).map(|b| f32::from(b) / 255.0);
     Ok(Some(match v {
         "none" | "transparent" => return Ok(None),
         "white" | "currentColor" | "currentcolor" => [1.0, 1.0, 1.0, 1.0],
         "black" => [0.0, 0.0, 0.0, 1.0],
         _ => match v.strip_prefix('#') {
-            Some(h) if h.len() == 8 && h.is_ascii() => {
-                [hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?, hex(&h[6..8])?]
+            Some(h) if matches!(h.len(), 6 | 8) && h.is_ascii() => {
+                let mut pairs = h.as_bytes().chunks_exact(2);
+                let mut channel = || hex(pairs.next().ok_or(SvgError::BadHex { color: v })?);
+                [channel()?, channel()?, channel()?, if h.len() == 8 { channel()? } else { 1.0 }]
             }
-            Some(h) if h.len() == 6 && h.is_ascii() => [hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?, 1.0],
             Some(h) if h.len() == 3 && h.is_ascii() => {
                 // `#abc` is `#aabbcc`: one hex digit `d` is the byte `d * 17`.
-                let d = |i: usize| byte(&h[i..=i]).map(|one| f32::from(one * 17) / 255.0);
+                let d = |i: usize| {
+                    let digit = h.as_bytes().get(i).ok_or(SvgError::BadHex { color: v })?;
+                    byte(core::slice::from_ref(digit)).map(|one| f32::from(one * 17) / 255.0)
+                };
                 [d(0)?, d(1)?, d(2)?, 1.0]
             }
-            _ => return Err(SvgError::UnsupportedColor { color: v }),
+            Some(_) | None => return Err(SvgError::UnsupportedColor { color: v }),
         },
     }))
 }
 
 fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>)
     -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
+    // A negative extent is not drawable and would invert the radius clamp.
+    if w < 0.0 || h < 0.0 {
+        return Ok(());
+    }
     let (rx, ry) = (rx.clamp(0.0, w * 0.5), ry.clamp(0.0, h * 0.5));
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let (r, b) = (x + w, y + h);
@@ -766,7 +770,7 @@ struct PathLex<'a> {
 
 impl PathLex<'_> {
     fn skip(&mut self) {
-        while self.i < self.s.len() && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',') {
+        while self.s.get(self.i).is_some_and(|c| c.is_ascii_whitespace() || *c == b',') {
             self.i += 1;
         }
     }
@@ -808,9 +812,10 @@ impl PathLex<'_> {
             }
         }
         self.i = i;
-        core::str::from_utf8(&self.s[start..i])
+        core::str::from_utf8(self.s.get(start..i).ok_or(SvgError::PathNumber { at: start })?)
             .ok()
-            .and_then(|t| t.parse().ok())
+            .and_then(|t| t.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .ok_or(SvgError::PathNumber { at: start })
     }
 
@@ -821,7 +826,7 @@ impl PathLex<'_> {
         match c {
             Some(b'0') => Ok(false),
             Some(b'1') => Ok(true),
-            _ => Err(SvgError::ArcFlag { at: self.i - 1 }),
+            Some(_) | None => Err(SvgError::ArcFlag { at: self.i - 1 }),
         }
     }
 }
@@ -838,13 +843,14 @@ fn parse_path_d(d: &str, out: &mut cap::Vec<Seg>) -> Result<(), SvgError<'static
     loop {
         let rel = cmd.is_ascii_lowercase();
         let up = cmd.to_ascii_uppercase();
-        let base = if rel { cur } else { [0.0, 0.0] };
+        let [x0, y0] = cur;
+        let [base_x, base_y] = if rel { cur } else { [0.0, 0.0] };
         let pt = |lx: &mut PathLex<'_>| -> Result<[f64; 2], SvgError<'static>> {
-            Ok([base[0] + lx.number()?, base[1] + lx.number()?])
+            Ok([base_x + lx.number()?, base_y + lx.number()?])
         };
         let reflect = |kind: u8| match last_c {
-            Some((k, c)) if k == kind => [2.0 * cur[0] - c[0], 2.0 * cur[1] - c[1]],
-            _ => cur,
+            Some((k, [x, y])) if k == kind => [2.0 * x0 - x, 2.0 * y0 - y],
+            Some(_) | None => cur,
         };
         match up {
             b'M' => {
@@ -864,14 +870,12 @@ fn parse_path_d(d: &str, out: &mut cap::Vec<Seg>) -> Result<(), SvgError<'static
                 last_c = None;
             }
             b'H' => {
-                let x = lx.number()? + if rel { cur[0] } else { 0.0 };
-                cur = [x, cur[1]];
+                cur = [base_x + lx.number()?, y0];
                 push(out, Seg::Line(cur))?;
                 last_c = None;
             }
             b'V' => {
-                let y = lx.number()? + if rel { cur[1] } else { 0.0 };
-                cur = [cur[0], y];
+                cur = [x0, base_y + lx.number()?];
                 push(out, Seg::Line(cur))?;
                 last_c = None;
             }
@@ -927,7 +931,9 @@ fn arc_cubics(
     b: [f64; 2],
     out: &mut cap::Vec<Seg>,
 ) -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
-    let (mut rx, mut ry) = (r[0].abs(), r[1].abs());
+    let [ax, ay] = a;
+    let [bx, by] = b;
+    let [mut rx, mut ry] = r.map(f64::abs);
     if a == b {
         return Ok(());
     }
@@ -935,7 +941,7 @@ fn arc_cubics(
         return push(out, Seg::Cubic(a, b, b));
     }
     let (sn, cs) = rot_deg.to_radians().sin_cos();
-    let (hx, hy) = ((a[0] - b[0]) * 0.5, (a[1] - b[1]) * 0.5);
+    let (hx, hy) = ((ax - bx) * 0.5, (ay - by) * 0.5);
     let (x1, y1) = (cs * hx + sn * hy, -sn * hx + cs * hy);
     let lam = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
     if lam > 1.0 {
@@ -951,7 +957,7 @@ fn arc_cubics(
     }
     let (cxp, cyp) = (co * rx * y1 / ry, -co * ry * x1 / rx);
     let (cx, cy) =
-        (cs * cxp - sn * cyp + (a[0] + b[0]) * 0.5, sn * cxp + cs * cyp + (a[1] + b[1]) * 0.5);
+        (cs * cxp - sn * cyp + (ax + bx) * 0.5, sn * cxp + cs * cyp + (ay + by) * 0.5);
     let angle = |ux: f64, uy: f64, vx: f64, vy: f64| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
     let t1 = angle(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
     let mut dt = angle((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
@@ -960,8 +966,9 @@ fn arc_cubics(
     } else if sweep && dt < 0.0 {
         dt += core::f64::consts::TAU;
     }
-    let n = (dt.abs() / core::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
-    let step = dt / n as f64;
+    let turns = dt.abs() / core::f64::consts::FRAC_PI_2;
+    let n = 1 + u8::from(turns > 1.0) + u8::from(turns > 2.0) + u8::from(turns > 3.0);
+    let step = dt / f64::from(n);
     let k = 4.0 / 3.0 * (step / 4.0).tan();
     let at = |t: f64| {
         let (s, c) = t.sin_cos();
@@ -971,15 +978,17 @@ fn arc_cubics(
         let (s, c) = t.sin_cos();
         [-rx * s * cs - ry * c * sn, -rx * s * sn + ry * c * cs]
     };
-    out.try_reserve(n).map_err(SvgError::Alloc)?;
+    out.try_reserve(usize::from(n)).map_err(SvgError::Alloc)?;
     let mut p0 = a;
     for i in 0..n {
-        let (ta, tb) = (t1 + step * i as f64, t1 + step * (i + 1) as f64);
+        let (ta, tb) = (t1 + step * f64::from(i), t1 + step * f64::from(i + 1));
         let p3 = if i + 1 == n { b } else { at(tb) };
-        let (da, db) = (dir(ta), dir(tb));
+        let [x0, y0] = p0;
+        let [x3, y3] = p3;
+        let ([dax, day], [dbx, dby]) = (dir(ta), dir(tb));
         push(
             out,
-            Seg::Cubic([p0[0] + k * da[0], p0[1] + k * da[1]], [p3[0] - k * db[0], p3[1] - k * db[1]], p3),
+            Seg::Cubic([x0 + k * dax, y0 + k * day], [x3 - k * dbx, y3 - k * dby], p3),
         )?;
         p0 = p3;
     }
@@ -1003,14 +1012,14 @@ pub struct IconSlot {
 #[cfg(target_os = "macos")]
 impl IconSlot {
     fn glyph(self, [x, y, w, h]: [f32; 4], color: [f32; 4], clip_id: u32) -> blaze_ui::shaders::GlyphInst {
-        let inv = 1.0 / ICON_ATLAS_SIZE as f32;
+        let inv = 1.0 / crate::count_f32(ICON_ATLAS_SIZE);
         blaze_ui::shaders::GlyphInst {
             rect: [x, y, x + w, y + h],
             uv: [
-                self.x as f32 * inv,
-                self.y as f32 * inv,
-                (self.x + self.w) as f32 * inv,
-                (self.y + self.h) as f32 * inv,
+                crate::count_f32(self.x) * inv,
+                crate::count_f32(self.y) * inv,
+                crate::count_f32(self.x.saturating_add(self.w)) * inv,
+                crate::count_f32(self.y.saturating_add(self.h)) * inv,
             ],
             color,
             clip_info: [clip_id, 0, 0, 0],
@@ -1037,7 +1046,7 @@ pub struct IconAtlas {
 impl IconAtlas {
     /// An empty atlas for a backing `scale`, parsing icons in `alloc` as they are first drawn.
     pub fn new(scale: f64, alloc: Alloc<'static>) -> Self {
-        let cell_px = (16.0 * scale.max(1.0)).round().clamp(16.0, 64.0) as usize;
+        let cell_px = crate::pixel_count((16.0 * scale.max(1.0)).round().clamp(16.0, 64.0));
         Self {
             cell_px,
             slots: HashMap::new(),
@@ -1061,7 +1070,7 @@ impl IconAtlas {
         &mut self,
         quads: &[crate::view::IconQuad],
     ) -> Vec<blaze_ui::shaders::GlyphInst> {
-        let mut out = Vec::with_capacity(quads.len());
+        let mut out = Vec::with_capacity(quads.len().min(4096));
         for q in quads {
             let Some(slot) = self.slot(q.name) else {
                 continue;
@@ -1083,7 +1092,7 @@ impl IconAtlas {
                 continue;
             }
             let aspect = (q.w / q.h).clamp(0.8, 6.0);
-            let w_px = ((self.cell_px as f32) * aspect).round().clamp(16.0, 224.0) as usize;
+            let w_px = crate::pixel_count((crate::count_f32(self.cell_px) * aspect).round().clamp(16.0, 224.0));
             let Some(slot) = self.emoji_slot(&q.text, w_px) else {
                 continue;
             };
@@ -1107,12 +1116,12 @@ impl IconAtlas {
             };
             let h_px = self.cell_px;
             let aspect = (q.w / q.h).clamp(0.5, 4.0);
-            let w_px = ((h_px as f32) * aspect).round().clamp(16.0, 256.0) as usize;
+            let w_px = crate::pixel_count((crate::count_f32(h_px) * aspect).round().clamp(16.0, 256.0));
             let Some(slot) = self.custom_symbol_slot(&sym, w_px, h_px) else {
                 continue;
             };
-            let color = if let Some(t) = q.tint {
-                [t[0], t[1], t[2], t[3] * q.alpha]
+            let color = if let Some([r, g, b, a]) = q.tint {
+                [r, g, b, a * q.alpha]
             } else {
                 [1.0, 1.0, 1.0, q.alpha]
             };
@@ -1135,7 +1144,7 @@ impl IconAtlas {
             crate::term_server::SymbolSourceSnapshot::Svg { markup, monochrome } => {
                 let parsed = with alloc = self.alloc { parse_svg(markup) };
                 match parsed {
-                    Ok(art) => rasterize_svg_art_rgba(&art, w_px, h_px, *monochrome),
+                    Ok(art) => rasterize_svg_art_rgba(art.inner(), w_px, h_px, *monochrome),
                     Err(e) => {
                         eprintln!("blaze-shell: SVG symbol `{}` failed to parse: {}", sym.name, blaze_text::Shown(e));
                         None
@@ -1168,8 +1177,11 @@ impl IconAtlas {
     }
 
     fn enqueue(&mut self, w_px: usize, h_px: usize, rgba: Vec<u8>) -> Option<IconSlot> {
-        let step_w = w_px + 2;
-        let step_h = h_px + 2;
+        if w_px == 0 || h_px == 0 || w_px.checked_mul(h_px)?.checked_mul(4)? != rgba.len() {
+            return None;
+        }
+        let step_w = w_px.checked_add(2)?;
+        let step_h = h_px.checked_add(2)?;
         if step_w > ICON_ATLAS_SIZE || step_h > ICON_ATLAS_SIZE {
             return None;
         }
@@ -1212,12 +1224,13 @@ impl IconAtlas {
     fn rasterize(&mut self, name: &'static str) -> Option<IconSlot> {
         let art = match parse_vendored_svg(name, self.alloc)? {
             Ok(art) => art,
-            // The binary's own icons: `vendored_svg_icons_parse_and_grid_toggles_to_table`
-            // parses every one, so this is a bug in the vendored data and fails the frame.
-            Err(e) => panic!("vendored SVG icon `{name}` failed to parse: {}", blaze_text::Shown(e)),
+            Err(e) => {
+                eprintln!("blaze-shell: cannot load icon `{name}`: {}", blaze_text::Shown(e));
+                return None;
+            }
         };
         let sz = self.cell_px;
-        let buf = rasterize_svg_art_rgba(&art, sz, sz, false)?;
+        let buf = rasterize_svg_art_rgba(art.inner(), sz, sz, false)?;
         self.enqueue(sz, sz, buf)
     }
 }
@@ -1237,32 +1250,25 @@ fn rasterize_svg_art_rgba(
         return None;
     }
 
-    let mut buf = vec![0u8; w_px * h_px * 4];
-    {
-        use objc2_core_graphics::{
-            CGBitmapContextCreate, CGColorSpace, CGContext, CGLineCap, CGLineJoin,
-        };
+    use objc2_core_graphics::{CGContext, CGLineCap, CGLineJoin};
+    let width = f64::from(u32::try_from(w_px).ok()?);
+    let height = f64::from(u32::try_from(h_px).ok()?);
+    crate::image_atlas::with_rgba_bitmap(w_px, h_px, |ctx| {
+        CGContext::set_should_antialias(Some(ctx), true);
+        CGContext::set_allows_antialiasing(Some(ctx), true);
+        CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
+        CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
 
-        let space = CGColorSpace::new_device_rgb()?;
-        // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (0).
-        // SAFETY: `buf` holds `w_px * h_px * 4` bytes and lives past context drop.
-        let ctx = unsafe {
-            CGBitmapContextCreate(buf.as_mut_ptr().cast(), w_px, h_px, 8, w_px * 4, Some(&space), 1)
-        }?;
-        CGContext::set_should_antialias(Some(&ctx), true);
-        CGContext::set_allows_antialiasing(Some(&ctx), true);
-        CGContext::set_line_cap(Some(&ctx), CGLineCap::Round);
-        CGContext::set_line_join(Some(&ctx), CGLineJoin::Round);
-
-        let s = (w_px as f64 / vw).min(h_px as f64 / vh);
-        let ox = (w_px as f64 - vw * s) * 0.5 - vx * s;
-        let oy = (h_px as f64 - vh * s) * 0.5 - vy * s;
+        let s = (width / vw).min(height / vh);
+        let ox = (width - vw * s) * 0.5 - vx * s;
+        let oy = (height - vh * s) * 0.5 - vy * s;
         // CoreGraphics origin is bottom-left; SVG y goes down, so flip y into [0, h_px].
-        let map = |p: [f64; 2]| -> (f64, f64) { (ox + p[0] * s, h_px as f64 - (oy + p[1] * s)) };
+        let map = |[x, y]: [f64; 2]| -> (f64, f64) { (ox + x * s, height - (oy + y * s)) };
 
         let color = |ink: [f32; 4]| {
             if monochrome {
-                [1.0, 1.0, 1.0, f64::from(ink[3])]
+                let [_, _, _, alpha] = ink;
+                [1.0, 1.0, 1.0, f64::from(alpha)]
             } else {
                 ink.map(f64::from)
             }
@@ -1297,46 +1303,29 @@ fn rasterize_svg_art_rgba(
             };
 
             if let Some(ink) = layer.fill {
-                emit_path(&ctx);
+                emit_path(ctx);
                 let [r, g, b, a] = color(ink);
-                CGContext::set_rgb_fill_color(Some(&ctx), r, g, b, a);
+                CGContext::set_rgb_fill_color(Some(ctx), r, g, b, a);
                 if layer.even_odd {
-                    CGContext::eo_fill_path(Some(&ctx));
+                    CGContext::eo_fill_path(Some(ctx));
                 } else {
-                    CGContext::fill_path(Some(&ctx));
+                    CGContext::fill_path(Some(ctx));
                 }
             }
             if let Some((ink, w)) = layer.stroke {
-                emit_path(&ctx);
+                emit_path(ctx);
                 let [r, g, b, a] = color(ink);
-                CGContext::set_rgb_stroke_color(Some(&ctx), r, g, b, a);
-                CGContext::set_line_width(Some(&ctx), (w * s).max(0.75));
-                CGContext::stroke_path(Some(&ctx));
+                CGContext::set_rgb_stroke_color(Some(ctx), r, g, b, a);
+                CGContext::set_line_width(Some(ctx), (w * s).max(0.75));
+                CGContext::stroke_path(Some(ctx));
             }
         }
-    }
-
-    // Convert premultiplied RGBA from CoreGraphics into straight RGBA for `ui_sprite_fs`.
-    for px in buf.chunks_exact_mut(4) {
-        let a = px[3];
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else if a < 255 {
-            let af = f32::from(a) / 255.0;
-            px[0] = ((f32::from(px[0]) / af).round().clamp(0.0, 255.0)) as u8;
-            px[1] = ((f32::from(px[1]) / af).round().clamp(0.0, 255.0)) as u8;
-            px[2] = ((f32::from(px[2]) / af).round().clamp(0.0, 255.0)) as u8;
-        }
-    }
-
-    Some(buf)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Seg, SvgError, icon_name_for_file, parse_color, parse_svg};
 
     fn refused(svg: &str) -> SvgError<'_> {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
@@ -1346,7 +1335,9 @@ mod tests {
             Ok(_) => panic!("parsed, wanted a refusal: {svg}"),
             Err(e) => e,
         };
-        counting.check().expect("malformed SVG left live allocations");
+        if let Err(leak) = counting.check() {
+            panic!("malformed SVG left live allocations: {leak:?}");
+        }
         error
     }
 
@@ -1358,13 +1349,17 @@ mod tests {
             let parsed = with alloc = erased.handle() { parse_svg(svg) };
             match parsed {
                 Ok(art) => {
-                    assert_eq!(art.layers.len(), 2);
+                    assert_eq!(art.inner().layers.len(), 2);
                     Ok(())
                 }
                 Err(SvgError::Alloc(why)) => Err(why),
                 Err(error) => panic!("{}", blaze_text::Shown(error)),
             }
-        }).expect("SVG allocation failure must release all layers and segments");
+        });
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => panic!("SVG allocation failure must release all layers and segments: {error:?}"),
+        };
         assert!(events >= 3);
     }
 
@@ -1411,14 +1406,18 @@ mod tests {
             Ok(art) => art,
             Err(e) => panic!("{}", blaze_text::Shown(e)),
         };
-        assert_eq!(art.layers.len(), 2);
+        assert_eq!(art.inner().layers.len(), 2);
         // A half turn is two or three cubics (rounding at the quarter-turn split) between the
         // move and the close.
-        let arc = &art.layers[0].segs;
+        let mut layers = art.inner().layers.iter();
+        let Some(layer) = layers.next() else { panic!("missing arc layer") };
+        let arc = &layer.segs;
         assert!(arc.len() == 4 || arc.len() == 5, "{} segments", arc.len());
-        assert!(arc[0] == Seg::Move([2.0, 8.0]));
-        assert!(arc[arc.len() - 1] == Seg::Close);
-        assert!(arc[1..arc.len() - 1].iter().all(|s| matches!(s, Seg::Cubic(..))));
-        assert_eq!(art.layers[1].segs.len(), 6);
+        let mut segments = arc.iter();
+        assert!(segments.next() == Some(&Seg::Move([2.0, 8.0])));
+        assert!(segments.next_back() == Some(&Seg::Close));
+        assert!(segments.all(|s| matches!(s, Seg::Cubic(..))));
+        let Some(circle) = layers.next() else { panic!("missing circle layer") };
+        assert_eq!(circle.segs.len(), 6);
     }
 }

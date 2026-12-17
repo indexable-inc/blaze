@@ -98,14 +98,14 @@ fn a_field_moved_out_then_assigned_drops_by_its_bit() {
                 Ok(Outcome::Done(c)) => c,
                 other => panic!("the check did not finish: {:?}", other.err()),
             };
-            let sig = w.sig(DROP_IN_PLACE).expect("a signature");
-            let ty = ground.intern(g).expect("intern");
-            let args = ground.intern_list(&[ty]).expect("intern");
+            let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+            let Ok(ty) = ground.intern(g) else { panic!("intern") };
+            let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
             let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             DROPPED.with(|d| d.borrow_mut().clear());
-            run_native_with(&[(G_DROP, host_g_drop as usize as u64)], &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)]);
+            run_native_with(&[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))], &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)]);
             let seen = DROPPED.with(|d| d.borrow().clone());
             assert_eq!(seen.as_slice(), want, "sel={sel}");
         }
@@ -182,7 +182,7 @@ fn whole_local_scrutinee_bound_in_or_pattern_drops_once() {
         let pat_c = variant_pat(&mut b, "C", &[y, wc]);
         let body1 = b.block(&[], None);
 
-        let start = b.arms.0.len() as u32;
+        let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture index") };
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat: pat_or, guard: None, body: body0 });
             b.arms.0.push(Arm { pat: pat_c, guard: None, body: body1 });
@@ -213,20 +213,20 @@ fn whole_local_scrutinee_bound_in_or_pattern_drops_once() {
                 Ok(Outcome::Done(c)) => c,
                 other => panic!("the check did not finish: {:?}", other.err()),
             };
-            let sig = w.sig(DROP_IN_PLACE).expect("a signature");
-            let g_ty = ground.intern(g).expect("intern g");
-            let g_args = ground.intern_list(&[g_ty]).expect("intern g args");
+            let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+            let Ok(g_ty) = ground.intern(g) else { panic!("intern g") };
+            let Ok(g_args) = ground.intern_list(&[g_ty]) else { panic!("intern g args") };
             let mut subst_g = Subst { args: &[g_ty], ground: &mut ground, scratch: Alloc::global() };
             let glue_g = crate::build_drop_glue(&view, &checked, &sig, &mut subst_g, &TestAdts { world: &w, body: &gb }, Global)
                 .unwrap_or_else(|e| panic!("{e}"));
-            let e_pt = ground.intern(e_ty).expect("intern e");
-            let e_args = ground.intern_list(&[e_pt]).expect("intern e args");
+            let Ok(e_pt) = ground.intern(e_ty) else { panic!("intern e") };
+            let Ok(e_args) = ground.intern_list(&[e_pt]) else { panic!("intern e args") };
             let mut subst_e = Subst { args: &[e_pt], ground: &mut ground, scratch: Alloc::global() };
             let glue_e = crate::build_drop_glue(&view, &checked, &sig, &mut subst_e, &TestAdts { world: &w, body: &gb }, Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             DROPPED.with(|d| d.borrow_mut().clear());
             run_native_with(
-                &[(G_DROP, host_g_drop as usize as u64)],
+                &[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))],
                 &[
                     (DROP_IN_PLACE, Some(g_args), &glue_g),
                     (DROP_IN_PLACE, Some(e_args), &glue_e),
@@ -288,7 +288,7 @@ fn whole_local_scrutinee_or_pattern_unwind_verifies_with_flag_guard() {
     let pat_c = variant_pat(&mut b, "C", &[wc]);
     let body1 = b.block(&[], None);
 
-    let start = b.arms.0.len() as u32;
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: pat_or, guard: None, body: body0 });
         b.arms.0.push(Arm { pat: pat_c, guard: None, body: body1 });
@@ -308,7 +308,7 @@ fn whole_local_scrutinee_or_pattern_unwind_verifies_with_flag_guard() {
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.sig(MAIN).expect("a signature");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)

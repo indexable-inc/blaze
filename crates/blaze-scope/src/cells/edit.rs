@@ -32,7 +32,7 @@
 use blaze_id::{ContentId, ItemKey};
 use crate::guarded::{GuardedVec, guard};
 use blaze_own::cap::Vec;
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc, blaze_int::idx};
 
 use super::groups::{ABSENT, NameGroup, RecordError, globs_cell, scope_in};
 
@@ -110,7 +110,7 @@ impl Members<'_> {
 /// constructs the one-group solve does not read from a record yet
 /// ([`MemberRefusal::not_incremental`]); the rest are records that did not read or a solve
 /// asked wrongly, failures (rule 3: never a reason to solve the crate whole).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MemberRefusal {
     /// A `macro_rules!` lookup walked into the text of `module`, outside the group (its
     /// record's `textual` and `marks` are not read yet).
@@ -120,7 +120,9 @@ pub enum MemberRefusal {
     /// `module`'s record did not give its scope.
     Record { module: ItemKey, error: RecordError },
     /// `module`'s scope in its record did not read.
-    Scope { module: ItemKey },
+    Scope { module: ItemKey, error: blaze_format::FormatError },
+    /// The scope needs more local indices than the solver can represent.
+    IndexLimit { module: ItemKey },
     /// `module`'s record defines no globs cell of it.
     NoGlobsCell { module: ItemKey },
     /// `module`'s scope holds `#[macro_export]` macros an expansion wrote (published to the
@@ -140,7 +142,7 @@ pub enum MemberRefusal {
     /// The module tree record handed in did not read.
     TreeRecord { error: crate::tree_record::TreeRecordError },
     /// The tree record's crate root did not read.
-    TreeCrateRoot,
+    TreeCrateRoot(blaze_format::FormatError),
 }
 
 impl MemberRefusal {
@@ -150,12 +152,13 @@ impl MemberRefusal {
             MemberRefusal::Textual { module }
             | MemberRefusal::NoRecord { module }
             | MemberRefusal::Record { module, .. }
-            | MemberRefusal::Scope { module }
+            | MemberRefusal::Scope { module, .. }
+            | MemberRefusal::IndexLimit { module }
             | MemberRefusal::NoGlobsCell { module }
             | MemberRefusal::MacroExports { module }
             | MemberRefusal::Ambiguous { module }
             | MemberRefusal::GlobSource { module, .. } => Some(module),
-            MemberRefusal::DecideCheck | MemberRefusal::TreeRecord { .. } | MemberRefusal::TreeCrateRoot => None,
+            MemberRefusal::DecideCheck | MemberRefusal::TreeRecord { .. } | MemberRefusal::TreeCrateRoot(_) => None,
         }
     }
 
@@ -171,10 +174,11 @@ impl MemberRefusal {
             MemberRefusal::GlobSource { module, source } => Some(NotIncremental::GlobSource { module, source }),
             MemberRefusal::Record { .. }
             | MemberRefusal::Scope { .. }
+            | MemberRefusal::IndexLimit { .. }
             | MemberRefusal::NoGlobsCell { .. }
             | MemberRefusal::DecideCheck
             | MemberRefusal::TreeRecord { .. }
-            | MemberRefusal::TreeCrateRoot => None,
+            | MemberRefusal::TreeCrateRoot(_) => None,
         }
     }
 }
@@ -210,14 +214,17 @@ pub trait MemberRefusalOf {
     fn no_record(&self) -> Option<ItemKey> {
         match self.member_refusal() {
             Some(MemberRefusal::NoRecord { module }) => Some(module),
-            _ => None,
+            Some(MemberRefusal::Textual { .. } | MemberRefusal::Record { .. } | MemberRefusal::Scope { .. }
+                | MemberRefusal::NoGlobsCell { .. } | MemberRefusal::MacroExports { .. } | MemberRefusal::Ambiguous { .. }
+                | MemberRefusal::GlobSource { .. } | MemberRefusal::DecideCheck | MemberRefusal::TreeRecord { .. }
+                | MemberRefusal::IndexLimit { .. } | MemberRefusal::TreeCrateRoot(_)) | None => None,
         }
     }
 }
 
 impl MemberRefusalOf for MemberRefusal {
     fn member_refusal(&self) -> Option<MemberRefusal> {
-        Some(*self)
+        Some(self.clone())
     }
 }
 
@@ -305,10 +312,11 @@ fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupReco
     }
     while let Some(t) = todo.0.pop() {
         let Some(r) = records.group_of(t) else { continue };
-        if reached.contains_key(&r.members[0]) || r.members.iter().any(|&m| inside(m)) {
+        let Some(&first) = r.members.first() else { continue };
+        if reached.contains_key(&first) || r.members.iter().any(|&m| inside(m)) {
             continue;
         }
-        reached.insert(r.members[0], r);
+        reached.insert(first, r);
         todo.0.extend_from_iter(r.cells_read.iter().map(|x| x.0).filter(|&u| !inside(u)));
     }
     // Backward: those that read `asked`, or a group already on the cycle; a round per group.
@@ -319,7 +327,7 @@ fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupReco
             if on.contains(&first) {
                 continue;
             }
-            let back = r.cells_read.iter().any(|x| inside(x.0) || records.group_of(x.0).is_some_and(|q| on.contains(&q.members[0])));
+            let back = r.cells_read.iter().any(|x| inside(x.0) || records.group_of(x.0).and_then(|q| q.members.first()).map_or(false, |m| on.contains(m)));
             if back {
                 on.insert(first);
                 grew = true;
@@ -384,7 +392,7 @@ pub enum EditError<'a, R> {
 /// The most groups one edit enters: each group and module of the crate a few times over (a
 /// group is entered again only when a cell it read moved since, and cells settle).
 pub fn most_entries(groups: usize, modules: usize) -> usize {
-    4 * (groups + modules) + 16
+    groups.saturating_add(modules).saturating_mul(4).saturating_add(16)
 }
 
 /// A planted bug of the tests: the control the oracle must catch.
@@ -420,7 +428,11 @@ impl<'a> Now<'a> {
         for &m in g.members.iter() {
             self.at.insert(m, slot);
         }
-        let first = g.members[0];
+        let Some(&first) = g.members.first() else {
+            // An empty group has no module through which it can be reached.
+            self.slots.push(None);
+            return slot;
+        };
         for &(_, cell, _) in g.cells_read.iter() {
             let alloc = self.alloc;
             let list = self.readers.entry(cell).or_insert_with(|| GuardedVec::new_in(alloc));
@@ -437,7 +449,7 @@ impl<'a> Now<'a> {
     fn stale(&self, slot: usize, own: &[(ItemKey, ContentId)]) -> bool {
         let Some(g) = self.slots[slot].as_ref() else { return false };
         let own_moved = g.members.iter().zip(g.own.iter()).any(|(m, o)| own_of(own, *m) != Some(*o));
-        own_moved || g.cells_read.iter().any(|(_, cell, seen)| self.latest.get(cell).is_some_and(|now| now != seen))
+        own_moved || g.cells_read.iter().any(|(_, cell, seen)| self.latest.get(cell).map_or(false, |now| now != seen))
     }
 
     /// The slots reachable from `from` by reads (a read of a cell of a module in another slot).
@@ -526,7 +538,9 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
     // cells the caller says moved.
     for g in edit.old.iter() {
         if g.members.iter().zip(g.own.iter()).any(|(m, o)| own_of(edit.own, *m) != Some(*o)) {
-            queue.insert(g.members[0]);
+            if let Some(&first) = g.members.first() {
+                queue.insert(first);
+            }
         }
     }
     for &(m, _) in edit.own.iter() {
@@ -633,8 +647,9 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
     }
     let mut groups: GuardedVec<'a, NameGroup<'a>> = GuardedVec::new_in(alloc);
     groups.extend(now.slots.iter().flatten().cloned());
-    groups.sort_unstable_by_key(|g| g.members[0]);
-    Ok(Edited { groups, entered, replaced: replaced_old.len() as u32 })
+    groups.sort_unstable_by_key(|g| g.members.first().copied());
+    let replaced = u32::try_from(replaced_old.len()).map_err(|_| EditError::TooManyEntries { most: idx(u32::MAX) })?;
+    Ok(Edited { groups, entered, replaced })
 }
 
 /// Replaces the groups at `gone` by `got`: the cells whose value moved, each with its value now
@@ -686,7 +701,7 @@ fn enter_readers<'a>(now: &mut Now<'a>, moved: &[[u8; 16]], queue: &mut ABTreeSe
     for cell in moved.iter() {
         let Some(list) = now.readers.get(cell) else { continue };
         for &m in list.iter() {
-            let reads = now.at.get(&m).and_then(|&s| now.slots[s].as_ref()).is_some_and(|g| g.cells_read.iter().any(|(_, c, _)| c == cell));
+            let reads = now.at.get(&m).and_then(|&s| now.slots[s].as_ref()).map_or(false, |g| g.cells_read.iter().any(|(_, c, _)| c == cell));
             if reads && skip.lets(m) {
                 queue.insert(m);
             }

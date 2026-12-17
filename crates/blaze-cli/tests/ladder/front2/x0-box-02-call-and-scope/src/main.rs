@@ -17,7 +17,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{Drop, Sized};
 
 #[lang = "owned_box"]
 pub struct Box<T: ?Sized>(*mut T);

@@ -22,7 +22,7 @@ use blaze_own::cap::{BTreeMap, Vec};
 use crate::complexity_lint::ComplexityConfig;
 use crate::engine::{Cand, K, Pass, Plan, Tok};
 use crate::loop_tokens::{
-    is_double_colon, is_linear_seq_type_name, is_map_or_set_type_name, is_punct, match_delim,
+    is_double_colon, is_linear_seq_type_name, is_map_or_set_type_name, is_pipe, is_punct, match_delim,
     parse_uint_lit, preceding_iter_chain_dot, receiver_is_small_array, tok_str,
 };
 use crate::rules::{View, find_fn_parts, scope_track::is_locally_allowed};
@@ -64,17 +64,16 @@ fn classify_type_at(text: &str, toks: &[Tok], match_pos: &[u32], mut at: usize) 
     if is_punct(first, b'[') {
         if let Some(close) = match_delim(match_pos, at) {
             let mut k = at + 1;
-            let mut depth = 0u32;
-            // Bounded: walks tokens inside `[..]`.
+            // A nested array's semicolon belongs to that array.
             while k < close {
-                if let Some(&tk) = toks.get(k) {
-                    if is_punct(tk, b'(') || is_punct(tk, b'[') || is_punct(tk, b'{') {
-                        depth = depth.saturating_add(1);
-                    } else if is_punct(tk, b')') || is_punct(tk, b']') || is_punct(tk, b'}') {
-                        depth = depth.saturating_sub(1);
-                    } else if depth == 0 && is_punct(tk, b';') {
+                let Some(tk) = toks.get(k) else { return LocalKind::Other };
+                if matches!(tk.k, K::P(b'(' | b'[' | b'{')) {
+                    let Some(end) = match_delim(match_pos, k).filter(|&end| end < close) else {
                         return LocalKind::Other;
-                    }
+                    };
+                    k = end;
+                } else if tk.k == K::P(b';') {
+                    return LocalKind::Other;
                 }
                 k += 1;
             }
@@ -103,7 +102,7 @@ fn classify_type_at(text: &str, toks: &[Tok], match_pos: &[u32], mut at: usize) 
     match last_seg {
         Some(seg) if is_linear_seq_type_name(seg) => LocalKind::LinearSeq,
         Some(seg) if is_map_or_set_type_name(seg) => LocalKind::MapOrSet,
-        _ => LocalKind::Other,
+        Some(_) | None => LocalKind::Other,
     }
 }
 
@@ -146,7 +145,7 @@ fn classify_init_at(text: &str, toks: &[Tok], mut at: usize) -> LocalKind {
     match type_seg {
         Some(seg) if is_linear_seq_type_name(seg) => LocalKind::LinearSeq,
         Some(seg) if is_map_or_set_type_name(seg) => LocalKind::MapOrSet,
-        _ => LocalKind::Other,
+        Some(_) | None => LocalKind::Other,
     }
 }
 
@@ -182,7 +181,7 @@ impl<'u> LinearMethods<'u> {
         match (has(LocalKind::LinearSeq), has(LocalKind::MapOrSet)) {
             (true, false) => Some(LocalKind::LinearSeq),
             (false, true) => Some(LocalKind::MapOrSet),
-            _ => None,
+            (false, false) | (true, true) => None,
         }
     }
 }
@@ -206,7 +205,9 @@ fn binding_kind(text: &str, toks: &[Tok], match_pos: &[u32], k: usize) -> Option
             LocalKind::Other
         });
     }
-    let closure = prev.is_some_and(|p| is_punct(p, b'|')) || next.is_some_and(|c| is_punct(c, b'|'));
+    // The input to `|>` is a use, not a new closure binding shadowing a typed receiver.
+    let closure = prev.is_some_and(|p| is_punct(p, b'|'))
+        || (next.is_some_and(|c| is_punct(c, b'|')) && !is_pipe(toks, k + 1));
     let bound = prev.is_some_and(|p| p.word() == W_FOR)
         || next.is_some_and(|c| is_punct(c, b'@'))
         || (prev.is_some_and(|p| is_punct(p, b'('))
@@ -230,6 +231,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     toks: self.toks,
                     match_pos: self.match_pos,
                     saw_allow_attr: self.saw_allow_attr,
+                    local_allows: &self.local_allows[..],
                     scope: self.scope,
                 };
                 if let Some((_, _, _, close)) = find_fn_parts(&view, i) {
@@ -239,16 +241,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             K::P(b'}') if state.functions.last() == Some(&i) => {
                 let _ = state.functions.pop();
             }
+            K::Ident if tok.in_attr() || tok.in_comptime() => {}
             K::Ident => {
                 if tok.in_loop() && tok.after_dot() && !tok.in_attr() {
                     self.check_linear_method(i, tok, tok_str(self.text, tok), state);
                 }
                 if let Some(kind) = binding_kind(self.text, self.toks, self.match_pos, i) {
                     let key = (tok_str(self.text, tok), kind, state.function());
-                    let _ = state.evidence.insert(key, ());
+                    let _previous = state.evidence.insert(key, ());
                 }
             }
-            _ => {}
+            K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 
@@ -262,6 +265,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             toks: self.toks,
             match_pos: self.match_pos,
             saw_allow_attr: self.saw_allow_attr,
+            local_allows: &self.local_allows[..],
             scope: self.scope,
         };
         is_locally_allowed(&view, i, "linear_in_loop")
@@ -328,8 +332,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             // find_map and all occur in existing core loops (expand/extent and launch/record).
             // Keep these and rfind advisory. String rfind calls have no iterator root.
             "any" | "all" | "find" | "find_map" | "rfind" | "position" | "rposition" if next_open => {
-                if let Some(root) = preceding_iter_chain_dot(self.text, self.toks, self.match_pos, dot_idx, false)
-                    && match_delim(self.match_pos, i + 1).is_some_and(|close| close > i + 2)
+                let Some(root) = preceding_iter_chain_dot(self.text, self.toks, self.match_pos, dot_idx, false)
+                else {
+                    return;
+                };
+                if match_delim(self.match_pos, i + 1).is_some_and(|close| close > i + 2)
                     && !receiver_is_small_array(
                         self.text, self.toks, self.match_pos, root, ComplexityConfig::DEFAULT.small_const_loop_bound,
                     )
@@ -403,9 +410,26 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match state.classify(name) {
                 Some(LocalKind::MapOrSet) => return true,
                 Some(LocalKind::LinearSeq) => return false,
-                _ => {}
+                Some(LocalKind::Other) | None => {}
             }
         }
         is_map_or_set_name(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Rule;
+    use crate::rules::tests::{FILE, found};
+
+    #[test]
+    fn pipe_input_does_not_shadow_slice_evidence() {
+        let text = "fn f(xs: &[[u8; 4]]) { xs |> inspect; loop {
+            comptime { let xs = 0; xs.contains(x); }
+            xs.contains(x);
+        } }";
+        let hits = found(Rule::LinearInLoop, text, FILE);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits.first().map(|(_, span)| *span), Some(".contains"));
     }
 }

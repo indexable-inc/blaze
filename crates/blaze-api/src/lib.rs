@@ -36,7 +36,7 @@ use blaze_json::{
     FromJsonError, Limits as JsonLimits, WriteOptions as JsonWriteOptions, from_slice_in,
     to_string_of_in,
 };
-use blaze_own::{Alloc, String, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, LinearGuard, String, Vec, cap};
 use blaze_tab::{FromTabError, Limits as TabLimits, read_typed, write_typed};
 
 mod build_spec;
@@ -50,12 +50,15 @@ pub use build_spec::{
     decode_check_spec_json, decode_check_spec_tab, decode_emit_mode_json, decode_run_spec_json,
     decode_test_spec_json, decode_test_spec_tab, encode_build_spec_json, encode_build_spec_tab,
     encode_check_spec_json, encode_check_spec_tab, encode_emit_mode_json, encode_run_spec_json,
-    encode_test_spec_json, encode_test_spec_tab,
+    encode_test_spec_json, encode_test_spec_tab, validate_target_entry,
 };
 
 /// Default row/root limit for [`WhyQuery::Summary`], [`WhyQuery::Top`], and [`WhyQuery::Wasted`]
 /// when `"limit"` is omitted in wire input.
 pub const DEFAULT_WHY_LIMIT: u32 = 20;
+
+// Limit eager allocation only. Larger lists grow as their elements are copied.
+const MAX_INITIAL_ITEMS: usize = 4096;
 
 /// Type alias for [`Target`] over an erased [`Alloc`] handle.
 pub type ATarget<'a> = Target<Alloc<'a>>;
@@ -101,65 +104,42 @@ impl<A: Allocator> Target<A> {
     }
 
     /// Construct [`Target::Package`] in `alloc`.
-    pub fn package(name: &str, alloc: A) -> Self {
-        Self::Package(String::from_str_in(name, alloc))
+    pub fn package(name: &str, alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self::Package(String::try_from_str_in(name, alloc)?))
     }
 
-    /// Construct [`Target::Packages`] from a slice of package names in `alloc`.
-    pub fn packages(names: &[&str], alloc: A) -> Self
+    /// Construct [`Target::Packages`] from borrowed package names in `alloc`.
+    pub fn packages<'a>(names: impl ExactSizeIterator<Item = &'a str>, alloc: A) -> Result<Self, AllocFailure>
     where
         A: Clone,
     {
-        let mut out = Vec::with_capacity_in(names.len(), alloc.clone());
-        for &name in names {
-            out.push(String::from_str_in(name, alloc.clone()));
+        let mut out = Vec::try_with_capacity_in(names.len().min(MAX_INITIAL_ITEMS), alloc.clone())?;
+        for name in names {
+            out.try_push(String::try_from_str_in(name, alloc.clone())?).map_err(|err| err.why)?;
         }
-        Self::Packages(out)
+        Ok(Self::Packages(out))
     }
 
     /// Construct [`Target::Bin`] in `alloc`.
-    pub fn bin(package: Option<&str>, name: &str, alloc: A) -> Self
+    pub fn bin(package: Option<&str>, name: &str, alloc: A) -> Result<Self, AllocFailure>
     where
         A: Clone,
     {
-        Self::Bin {
-            package: package.map(|p| String::from_str_in(p, alloc.clone())),
-            name: String::from_str_in(name, alloc),
-        }
+        Ok(Self::Bin {
+            package: package.map(|p| String::try_from_str_in(p, alloc.clone())).transpose()?,
+            name: String::try_from_str_in(name, alloc)?,
+        })
     }
 
     /// Construct [`Target::Test`] in `alloc`.
-    pub fn test(package: Option<&str>, filter: Option<&str>, alloc: A) -> Self
+    pub fn test(package: Option<&str>, filter: Option<&str>, alloc: A) -> Result<Self, AllocFailure>
     where
         A: Clone,
     {
-        Self::Test {
-            package: package.map(|p| String::from_str_in(p, alloc.clone())),
-            filter: filter.map(|f| String::from_str_in(f, alloc)),
-        }
-    }
-
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> Target<B> {
-        match self {
-            Self::Workspace => Target::Workspace,
-            Self::Package(name) => Target::Package(String::from_str_in(name.as_str(), alloc)),
-            Self::Packages(names) => {
-                let mut out = Vec::with_capacity_in(names.len(), alloc.clone());
-                for name in names.iter() {
-                    out.push(String::from_str_in(name.as_str(), alloc.clone()));
-                }
-                Target::Packages(out)
-            }
-            Self::Bin { package, name } => Target::Bin {
-                package: package.as_ref().map(|p| String::from_str_in(p.as_str(), alloc.clone())),
-                name: String::from_str_in(name.as_str(), alloc),
-            },
-            Self::Test { package, filter } => Target::Test {
-                package: package.as_ref().map(|p| String::from_str_in(p.as_str(), alloc.clone())),
-                filter: filter.as_ref().map(|f| String::from_str_in(f.as_str(), alloc)),
-            },
-        }
+        Ok(Self::Test {
+            package: package.map(|p| String::try_from_str_in(p, alloc.clone())).transpose()?,
+            filter: filter.map(|f| String::try_from_str_in(f, alloc)).transpose()?,
+        })
     }
 }
 
@@ -180,9 +160,7 @@ impl<A: Allocator, B: Allocator> PartialEq<Target<B>> for Target<A> {
         match (self, other) {
             (Self::Workspace, Target::Workspace) => true,
             (Self::Package(a), Target::Package(b)) => a.as_str() == b.as_str(),
-            (Self::Packages(a), Target::Packages(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_str() == y.as_str())
-            }
+            (Self::Packages(a), Target::Packages(b)) => a == b,
             (Self::Bin { package: pa, name: na }, Target::Bin { package: pb, name: nb }) => {
                 opt_str_eq(pa, pb) && na.as_str() == nb.as_str()
             }
@@ -255,11 +233,6 @@ impl<A: Allocator> SafetyPolicy<A> {
     pub fn strict_in(_alloc: A) -> Self {
         Self { allow_all_unsafe: false, _alloc: core::marker::PhantomData }
     }
-
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, _alloc: B) -> SafetyPolicy<B> {
-        SafetyPolicy { allow_all_unsafe: self.allow_all_unsafe, _alloc: core::marker::PhantomData }
-    }
 }
 
 impl<A: Allocator + Clone> Clone for SafetyPolicy<A> {
@@ -316,20 +289,8 @@ pub enum WhyQuery<A: Allocator> {
 
 impl<A: Allocator> WhyQuery<A> {
     /// Construct [`WhyQuery::Target`] in `alloc`.
-    pub fn target(target: &str, alloc: A) -> Self {
-        Self::Target { target: String::from_str_in(target, alloc) }
-    }
-
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator>(&self, alloc: B) -> WhyQuery<B> {
-        match self {
-            Self::Summary { limit } => WhyQuery::Summary { limit: *limit },
-            Self::Top { limit } => WhyQuery::Top { limit: *limit },
-            Self::Wasted { limit } => WhyQuery::Wasted { limit: *limit },
-            Self::Target { target } => {
-                WhyQuery::Target { target: String::from_str_in(target.as_str(), alloc) }
-            }
-        }
+    pub fn target(target: &str, alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self::Target { target: String::try_from_str_in(target, alloc)? })
     }
 }
 
@@ -416,42 +377,6 @@ impl<A: Allocator> Request<A> {
             Self::Run { .. } => "run",
             Self::Test { .. } => "test",
             Self::Why { .. } => "why",
-        }
-    }
-
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> Request<B> {
-        match self {
-            Self::Check { target, safety, debug } => Request::Check {
-                target: target.clone_in(alloc.clone()),
-                safety: safety.clone_in(alloc),
-                debug: *debug,
-            },
-            Self::Build { target, mode, out, safety, debug } => Request::Build {
-                target: target.clone_in(alloc.clone()),
-                mode: *mode,
-                out: out.as_ref().map(|o| String::from_str_in(o.as_str(), alloc.clone())),
-                safety: safety.clone_in(alloc),
-                debug: *debug,
-            },
-            Self::Run { target, args, safety, debug } => {
-                let mut cloned_args = Vec::with_capacity_in(args.len(), alloc.clone());
-                for arg in args.iter() {
-                    cloned_args.push(String::from_str_in(arg.as_str(), alloc.clone()));
-                }
-                Request::Run {
-                    target: target.clone_in(alloc.clone()),
-                    args: cloned_args,
-                    safety: safety.clone_in(alloc),
-                    debug: *debug,
-                }
-            }
-            Self::Test { target, safety, debug } => Request::Test {
-                target: target.clone_in(alloc.clone()),
-                safety: safety.clone_in(alloc),
-                debug: *debug,
-            },
-            Self::Why { query } => Request::Why { query: query.clone_in(alloc) },
         }
     }
 }
@@ -591,13 +516,16 @@ impl DiagnosticSeverity {
 
 /// One structured diagnostic item returned in a [`Response`].
 pub struct Diagnostic<A: Allocator> {
-    pub severity: DiagnosticSeverity,
     pub message: String<A>,
     pub code: Option<String<A>>,
     pub file: Option<String<A>>,
     pub line: Option<u32>,
     pub column: Option<u32>,
+    pub severity: DiagnosticSeverity,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ADiagnostic<'static>>() == 120);
 
 impl<A: Allocator + Clone> Clone for Diagnostic<A> {
     fn clone(&self) -> Self {
@@ -647,6 +575,9 @@ pub struct CommandStats {
     pub tasks_executed: u64,
     pub peak_rss_bytes: Option<u64>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CommandStats>() == 48);
 
 /// Machine-readable error payload inside [`Response::Err`].
 pub struct ResponseError<A: Allocator> {
@@ -910,11 +841,124 @@ impl<A: Allocator> From<FromTabError<A>> for ApiTabDecodeError<A> {
 // Strict FromValue / ToValue implementations
 // ---------------------------------------------------------------------------
 
+// Apply this after JSON/TAB unescaping. Diagnostic text and program output are
+// free-form data, unlike request names, paths and selectors.
+fn validate_wire_text(text: &str) -> Result<(), &'static str> {
+    if text.chars().any(char::is_control) {
+        return Err("control characters are not allowed");
+    }
+    Ok(())
+}
+
+// A selector or path is one CLI option value. A standalone separator
+// would instead end option parsing before the rest of the generated argv.
+fn validate_option_value(text: &str) -> Result<(), &'static str> {
+    validate_wire_text(text)?;
+    if text.is_empty() || text == "--" {
+        return Err("expected a nonempty option value other than '--'");
+    }
+    Ok(())
+}
+
+fn wire_text<A: Allocator + Clone>(
+    c: &Cursor<'_, '_, A>,
+) -> Result<String<A>, ShapeError<A>> {
+    let text = c.get::<String<A>>()?;
+    validate_option_value(text.as_str()).map_err(|msg| c.invalid("request text", &msg))?;
+    Ok(text)
+}
+
+fn take_optional_text<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+) -> Result<Option<String<A>>, ShapeError<A>> {
+    match f.cursor_opt(key)? {
+        Some(c) if !c.is_null() => wire_text(&c).map(Some),
+        Some(_) | None => Ok(None),
+    }
+}
+
+fn take_text_list<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+    alloc: A,
+    ty: &'static str,
+    validate: impl Fn(&str) -> Result<(), &'static str>,
+) -> Result<Vec<String<A>, A>, ShapeError<A>> {
+    let values = take_vec_or_empty::<String<A>, A>(f, key, alloc)?;
+    for (index, value) in values.iter().enumerate() {
+        if let Err(msg) = validate(value.as_str()) {
+            return Err(f.cursor(key)?.index(index)?.invalid(ty, &msg));
+        }
+    }
+    Ok(values)
+}
+
+// Program arguments can legitimately include tabs and newlines, but argv
+// cannot represent an embedded NUL.
+fn take_args<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    alloc: A,
+) -> Result<Vec<String<A>, A>, ShapeError<A>> {
+    take_text_list(f, "args", alloc, "argument", |arg| {
+        if arg.contains('\0') { Err("embedded NUL") } else { Ok(()) }
+    })
+}
+
+/// The test harness parses the words after `--` again. A leading dash there selects
+/// a harness option (for example, `--list` skips execution) instead of a name filter.
+pub fn validate_test_filter(filter: &str) -> Result<(), &'static str> {
+    validate_wire_text(filter)?;
+    if filter.starts_with('-') {
+        return Err("test filter must not start with '-' (reserved for test harness options)");
+    }
+    Ok(())
+}
+
+fn take_test_filter<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+) -> Result<Option<String<A>>, ShapeError<A>> {
+    let filter: Option<String<A>> = f.take_opt("filter")?;
+    if let Some(text) = &filter {
+        if let Err(msg) = validate_test_filter(text.as_str()) {
+            return Err(f.cursor("filter")?.invalid("test filter", &msg));
+        }
+    }
+    Ok(filter)
+}
+
+// An empty selection is valid for a build spec. Only the packages target requires names.
+fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(), &'static str> {
+    for name in names.iter() {
+        validate_option_value(name.as_str())?;
+    }
+    validate_distinct_packages(names)
+}
+
+fn validate_distinct_packages<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(), &'static str> {
+    if names.len() < 2 {
+        return Ok(());
+    }
+    // Sort borrowed names so validation leaves the requested package order intact.
+    BrandedAlloc::scope(names.allocator(), |cx| {
+        let scratch = cap::BrandedVec::with_capacity_in(cx, names.len().min(MAX_INITIAL_ITEMS));
+        let mut sorted = LinearGuard::new(scratch, |v| v.free(cx));
+        for name in names.iter() {
+            sorted.push(cx, name.as_str());
+        }
+        sorted.as_mut_slice().sort_unstable();
+        if sorted.iter().zip(sorted.iter().skip(1)).any(|(left, right)| left == right) {
+            return Err("package names must be distinct");
+        }
+        Ok(())
+    })
+}
+
 impl<A: Allocator + Clone> FromValue<A> for Target<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| match f.cursor("kind")?.one_of(&["workspace", "package", "packages", "bin", "test"])? {
             0 => Ok(Target::Workspace),
-            1 => Ok(Target::Package(f.take("name")?)),
+            1 => Ok(Target::Package(wire_text(&f.cursor("name")?)?)),
             2 => {
                 let names_cur = f.cursor("names")?;
                 let names: Vec<String<A>, A> = names_cur.get()?;
@@ -924,33 +968,19 @@ impl<A: Allocator + Clone> FromValue<A> for Target<A> {
                         &"must contain at least one package name",
                     ));
                 }
-                for i in 0..names.len() {
-                    if names[i].as_str().is_empty() {
-                        return Err(names_cur.invalid(
-                            "Target::Packages.names",
-                            &"package names must not be empty",
-                        ));
-                    }
-                    for j in (i + 1)..names.len() {
-                        if names[i].as_str() == names[j].as_str() {
-                            return Err(names_cur.invalid(
-                                "Target::Packages.names",
-                                &"package names must be distinct",
-                            ));
-                        }
-                    }
-                }
+                validate_package_names(&names)
+                    .map_err(|msg| names_cur.invalid("Target::Packages.names", &msg))?;
                 Ok(Target::Packages(names))
             }
             3 => Ok(Target::Bin {
-                package: f.take_opt("package")?,
-                name: f.take("name")?,
+                package: take_optional_text(f, "package")?,
+                name: wire_text(&f.cursor("name")?)?,
             }),
             4 => Ok(Target::Test {
-                package: f.take_opt("package")?,
-                filter: f.take_opt("filter")?,
+                package: take_optional_text(f, "package")?,
+                filter: take_test_filter(f)?,
             }),
-            _ => unreachable!("`one_of` returns an index into the 5-element slice"),
+            index => Err(c.invalid("Target variant index", &index)),
         })
     }
 }
@@ -996,7 +1026,7 @@ impl<A: Allocator + Clone> FromValue<A> for CompileMode {
         c.fields(|f| match f.cursor("kind")?.one_of(&["jit", "experimental_aot"])? {
             0 => Ok(CompileMode::Jit { eager: take_bool_or_false(f, "eager")? }),
             1 => Ok(CompileMode::ExperimentalAot { opt_all: take_bool_or_false(f, "opt_all")? }),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("CompileMode variant index", &index)),
         })
     }
 }
@@ -1069,8 +1099,8 @@ impl<A: Allocator + Clone> FromValue<A> for WhyQuery<A> {
             2 => Ok(WhyQuery::Wasted {
                 limit: take_u32_or_default(f, "limit", DEFAULT_WHY_LIMIT)?,
             }),
-            3 => Ok(WhyQuery::Target { target: f.take("target")? }),
-            _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+            3 => Ok(WhyQuery::Target { target: wire_text(&f.cursor("target")?)? }),
+            index => Err(c.invalid("WhyQuery variant index", &index)),
         })
     }
 }
@@ -1114,14 +1144,14 @@ impl<A: Allocator + Clone> FromValue<A> for Request<A> {
                 Ok(Request::Build {
                     target: take_target_or_workspace(f)?,
                     mode,
-                    out: f.take_opt("out")?,
+                    out: take_optional_text(f, "out")?,
                     safety: take_safety_or_strict(f, c.alloc().clone())?,
                     debug: take_debug_or_none(f)?,
                 })
             }
             2 => Ok(Request::Run {
                 target: take_target_or_workspace(f)?,
-                args: take_vec_or_empty(f, "args", c.alloc().clone())?,
+                args: take_args(f, c.alloc().clone())?,
                 safety: take_safety_or_strict(f, c.alloc().clone())?,
                 debug: take_debug_or_none(f)?,
             }),
@@ -1131,7 +1161,7 @@ impl<A: Allocator + Clone> FromValue<A> for Request<A> {
                 debug: take_debug_or_none(f)?,
             }),
             4 => Ok(Request::Why { query: f.take("query")? }),
-            _ => unreachable!("`one_of` returns an index into the 5-element slice"),
+            index => Err(c.invalid("Request variant index", &index)),
         })
     }
 }
@@ -1139,15 +1169,14 @@ impl<A: Allocator + Clone> FromValue<A> for Request<A> {
 impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Request<A> {
     fn to_value(&self, alloc: B) -> Value<B> {
         let mut map = Map::new_in(alloc.clone());
+        put(&mut map, "cmd", self.cmd_str(), &alloc);
         match self {
-            Self::Check { target, safety, debug } => {
-                put(&mut map, "cmd", "check", &alloc);
+            Self::Check { target, safety, debug } | Self::Test { target, safety, debug } => {
                 put(&mut map, "target", target, &alloc);
                 put(&mut map, "safety", safety, &alloc);
                 put(&mut map, "debug", debug, &alloc);
             }
             Self::Build { target, mode, out, safety, debug } => {
-                put(&mut map, "cmd", "build", &alloc);
                 put(&mut map, "target", target, &alloc);
                 put(&mut map, "mode", mode, &alloc);
                 if let Some(out_path) = out {
@@ -1157,20 +1186,12 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Request<A> {
                 put(&mut map, "debug", debug, &alloc);
             }
             Self::Run { target, args, safety, debug } => {
-                put(&mut map, "cmd", "run", &alloc);
                 put(&mut map, "target", target, &alloc);
                 put(&mut map, "args", args, &alloc);
                 put(&mut map, "safety", safety, &alloc);
                 put(&mut map, "debug", debug, &alloc);
             }
-            Self::Test { target, safety, debug } => {
-                put(&mut map, "cmd", "test", &alloc);
-                put(&mut map, "target", target, &alloc);
-                put(&mut map, "safety", safety, &alloc);
-                put(&mut map, "debug", debug, &alloc);
-            }
             Self::Why { query } => {
-                put(&mut map, "cmd", "why", &alloc);
                 put(&mut map, "query", query, &alloc);
             }
         }
@@ -1185,7 +1206,7 @@ impl<A: Allocator + Clone> FromValue<A> for DiagnosticSeverity {
             1 => Ok(Self::Warning),
             2 => Ok(Self::Note),
             3 => Ok(Self::Help),
-            _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+            index => Err(c.invalid("DiagnosticSeverity variant index", &index)),
         }
     }
 }
@@ -1300,7 +1321,7 @@ impl<A: Allocator + Clone> FromValue<A> for Response<A> {
                 error: f.take("error")?,
                 diagnostics: take_vec_or_empty(f, "diagnostics", c.alloc().clone())?,
             }),
-            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+            index => Err(c.invalid("Response variant index", &index)),
         })
     }
 }
@@ -1343,7 +1364,18 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Response<A> {
 // Public JSON & TAB codecs
 // ---------------------------------------------------------------------------
 
-/// Strictly decode a canonical JSON [`Request`] in `alloc`.
+// Match the blaze-cli RPC stdin budget even when a caller supplies text directly.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+fn decode_input_json<A: Allocator + Clone, T: FromValue<A>>(
+    json: &str,
+    alloc: A,
+) -> Result<T, ApiDecodeError<A>> {
+    let limits = JsonLimits { most_bytes: MAX_REQUEST_BYTES, ..JsonLimits::SHIPPED };
+    from_slice_in::<T, A>(json.as_bytes(), limits, alloc).map_err(Into::into)
+}
+
+/// Strictly decode a canonical JSON [`Request`] of at most 1 MiB in `alloc`.
 ///
 /// Refuses syntax errors, duplicate keys, unknown keys, missing required fields (such as `mode` on
 /// `build`), invalid variant tags, and type mismatches with exact dotted-path error messages.
@@ -1351,7 +1383,22 @@ pub fn decode_request_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<Request<A>, ApiDecodeError<A>> {
-    from_slice_in::<Request<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
+}
+
+// API values contain neither bytes nor non-finite floats. If that changes, return
+// a diagnostic that cannot be mistaken for a valid request or response.
+fn encode_rpc_json<B: Allocator + Clone, T: ToValue<B>>(value: &T, alloc: B) -> String<B> {
+    match to_string_of_in(value, JsonWriteOptions::COMPACT, alloc.clone()) {
+        Ok(text) => text,
+        Err(error) => {
+            let message = match error.what {
+                blaze_json::Unwritable::Bytes => r#""API JSON encoding failed: raw bytes""#,
+                blaze_json::Unwritable::NonFinite(_) => r#""API JSON encoding failed: non-finite float""#,
+            };
+            String::from_str_in(message, alloc)
+        }
+    }
 }
 
 /// Encode `request` as deterministic compact JSON (sorted keys) in `alloc`.
@@ -1359,10 +1406,7 @@ pub fn encode_request_json<A: Allocator, B: Allocator + Clone>(
     request: &Request<A>,
     alloc: B,
 ) -> String<B> {
-    match to_string_of_in(request, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("Request contains no Value::Bytes or non-finite floats"),
-    }
+    encode_rpc_json(request, alloc)
 }
 
 /// Strictly decode a [`CompileMode`] from JSON (used by `blaze build --opts '<json>'`).
@@ -1373,15 +1417,12 @@ pub fn decode_compile_mode_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<CompileMode, ApiDecodeError<A>> {
-    from_slice_in::<CompileMode, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `mode` as deterministic compact JSON (sorted keys) in `alloc`.
-pub fn encode_compile_mode_json<B: Allocator + Clone>(mode: CompileMode, alloc: B) -> String<B> {
-    match to_string_of_in(&mode, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("CompileMode contains no Value::Bytes or non-finite floats"),
-    }
+pub fn encode_compile_mode_json<'a>(mode: CompileMode) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(&mode)
 }
 
 /// Strictly decode a canonical JSON [`Response`] in `alloc`.
@@ -1397,36 +1438,75 @@ pub fn encode_response_json<A: Allocator, B: Allocator + Clone>(
     response: &Response<A>,
     alloc: B,
 ) -> String<B> {
-    match to_string_of_in(response, JsonWriteOptions::COMPACT, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("Response contains no Value::Bytes or non-finite floats"),
-    }
+    encode_rpc_json(response, alloc)
 }
 
-/// Strictly decode a [`Request`] from compact `blaze-tab` text in `alloc`.
+/// Strictly decode a [`Request`] from at most 1 MiB of compact `blaze-tab` text in `alloc`.
 pub fn decode_request_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<Request<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    read_typed::<Request<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_tab(tab, alloc)
 }
 
-// The TAB writer owns its allocator-bound scratch string. Copy only the finished text.
-fn encode_tab<'a, T: ToValue<Alloc<'a>>>(value: &T) -> cap::String using alloc: Alloc<'a> {
-    match write_typed(value, alloc) {
-        Ok(text) => cap::String::from_str(text.as_str()),
-        Err(_) => unreachable!("API message nesting depth is statically bounded below Limits::MOST_DEPTH"),
+fn decode_tab<'a, T: FromValue<Alloc<'a>>>(
+    tab: &str,
+    alloc: Alloc<'a>,
+) -> Result<T, ApiTabDecodeError<Alloc<'a>>> {
+    // TAB expands repeated column names before schema validation can reject a table.
+    // Base that budget on the message while retaining the absolute input limit.
+    let limits = TabLimits {
+        most_bytes: tab.len().min(MAX_REQUEST_BYTES),
+        ..TabLimits::SHIPPED
+    };
+    read_typed(tab.as_bytes(), limits, alloc).map_err(Into::into)
+}
+
+/// Encoding can fail either in the wire codec or when copying its output into capability storage.
+#[derive(Debug)]
+pub enum ApiEncodeError<E> {
+    Write(E),
+    Alloc(AllocFailure),
+}
+
+impl<E: fmt::Display> fmt::Display for ApiEncodeError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(error) => write!(f, "cannot encode API value: {error}"),
+            Self::Alloc(error) => write!(f, "cannot allocate encoded API text: {error}"),
+        }
     }
 }
 
+impl<E: core::error::Error> core::error::Error for ApiEncodeError<E> {}
+
+pub type JsonEncoding<'a> = Result<cap::String, ApiEncodeError<blaze_json::WriteError<Alloc<'a>>>>;
+pub type TabEncoding<'a> = Result<cap::String, ApiEncodeError<blaze_tab::WriteError<Alloc<'a>>>>;
+
+// Both codecs own their allocator-bound scratch text. Copy only the finished output.
+fn finish_encoding<E>(
+    encoded: Result<String<Alloc<'_>>, E>,
+) -> Result<cap::String, ApiEncodeError<E>> using alloc: Alloc<'_> {
+    let text = encoded.map_err(ApiEncodeError::Write)?;
+    cap::String::try_from_str(text.as_str()).map_err(ApiEncodeError::Alloc)
+}
+
+fn encode_json<'a, T: ToValue<Alloc<'a>>>(value: &T) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    finish_encoding(to_string_of_in(value, JsonWriteOptions::COMPACT, alloc))
+}
+
+fn encode_tab<'a, T: ToValue<Alloc<'a>>>(value: &T) -> TabEncoding<'a> using alloc: Alloc<'a> {
+    finish_encoding(write_typed(value, alloc))
+}
+
 /// Encode `request` as deterministic LLM-first `blaze-tab` text in `alloc`.
-pub fn encode_request_tab<A: Allocator>(request: &Request<A>) -> cap::String using alloc: Alloc<'_> {
+pub fn encode_request_tab<'a, A: Allocator>(request: &Request<A>) -> TabEncoding<'a> using alloc: Alloc<'a> {
     encode_tab(request)
 }
 
 /// Encode `response` as deterministic LLM-first `blaze-tab` text in `alloc` (automatically
 /// compressing `diagnostics` into a sparse union-schema table).
-pub fn encode_response_tab<A: Allocator>(response: &Response<A>) -> cap::String using alloc: Alloc<'_> {
+pub fn encode_response_tab<'a, A: Allocator>(response: &Response<A>) -> TabEncoding<'a> using alloc: Alloc<'a> {
     encode_tab(response)
 }
 

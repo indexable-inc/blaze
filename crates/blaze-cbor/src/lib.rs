@@ -43,10 +43,8 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
+use blaze_own::Int;
 
 mod event;
 mod plant;
@@ -56,6 +54,24 @@ pub mod write;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
 
 pub use event::{Decoder, Encoder, Event, Item, StreamError, StreamWhat, check};
 pub use plant::CborPlant;
@@ -106,6 +122,9 @@ pub mod why {
     pub const NEGATIVE_PAST_I64: &str = "a negative integer below i64::MIN";
     pub const TOO_LARGE: &str = "an input past the limit on bytes";
     pub const TOO_DEEP: &str = "arrays and maps nested past the limit";
+    pub const TOO_MANY_VALUES: &str = "more values than the decoder permits";
+    pub const TOO_MUCH_PAYLOAD: &str = "combined text, key and byte string payload past the limit";
+    pub const ALLOCATION: &str = "allocation failed while decoding CBOR";
 }
 
 /// Why a read stopped: where, and what was wrong there (one of [`why`], or a caller's cap).
@@ -123,10 +142,9 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// The bounds a read of untrusted bytes holds to (D165: every cap the decoder enforces is a
-/// field here, taken as a value, and drawn by the simulation down to its least legal value).
-/// Each item takes at least a byte, so a length is never trusted past what is left of the input
-/// either.
+/// Input and nesting limits for [`Decoder`], [`check`] and [`read_in`]. Even when a caller
+/// raises these limits, one document may contain at most [`Limits::MOST_VALUES`] values and
+/// [`Limits::SHIPPED`]'s byte limit of combined text, key and byte string payload.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
     /// The most bytes an input may have ([`why::TOO_LARGE`] past it); at least 1.
@@ -136,6 +154,9 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// The root plus every list item and map value, including empty containers. Each value
+    /// emits at most one extra key event and one end event, so this also bounds event count.
+    pub const MOST_VALUES: usize = 1 << 20;
     /// What the crate ships with: 256 MiB, 128 deep, an agent request or answer.
     pub const SHIPPED: Limits = Limits { most_bytes: 256 << 20, most_depth: 128 };
     /// The least legal value of each cap: what a simulation draws them down to.
@@ -145,8 +166,6 @@ impl Limits {
 }
 
 pub(crate) fn wide(n: usize) -> u64 {
-    match u64::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("blaze's targets have a `usize` of 64 bits or fewer"),
-    }
+    // Every supported pointer width fits in CBOR's largest argument.
+    n.widen_to::<u64>()
 }

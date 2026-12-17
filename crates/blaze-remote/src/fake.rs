@@ -91,18 +91,23 @@ impl<'a> Store<'a> {
             Op::Get { range, most, .. } => {
                 let Some(it) = self.objects.get(name) else { return Reply::Missing };
                 let bytes = match range {
-                    None => it.bytes.clone(),
-                    Some((at, len)) => match it.bytes.as_slice().get(*at as usize..(*at + *len) as usize) {
-                        Some(part) => Vec::from_slice_in(part, alloc),
-                        None => return Reply::Failed { why: format_in!(alloc, "{name}: range outside the object") },
+                    None => it.bytes.as_slice(),
+                    Some((at, len)) => {
+                        let (Ok(start), Ok(size)) = (usize::try_from(*at), usize::try_from(*len)) else {
+                            return Reply::Failed { why: format_in!(alloc, "{name}: range exceeds address space") };
+                        };
+                        let Some(part) = it.bytes.as_slice().get(start..).and_then(|tail| tail.get(..size)) else {
+                            return Reply::Failed { why: format_in!(alloc, "{name}: range outside the object") };
+                        };
+                        part
                     },
                 };
-                if bytes.len() as u64 > *most {
+                if crate::wide(bytes.len()) > *most {
                     return Reply::Failed { why: format_in!(alloc, "{name}: {} bytes, more than the {most} asked at most", bytes.len()) };
                 }
-                Reply::Got { bytes, etag: it.etag(alloc) }
+                Reply::Got { bytes: crate::bucket::Payload::from_slice(bytes, alloc).expect("fake reply"), etag: it.etag(alloc) }
             }
-            Op::Head { .. } => self.objects.get(name).map_or(Reply::Missing, |it| Reply::Exists { len: it.bytes.len() as u64 }),
+            Op::Head { .. } => self.objects.get(name).map_or(Reply::Missing, |it| Reply::Exists { len: crate::wide(it.bytes.len()) }),
             Op::Put { bytes, cond, .. } => {
                 if !self.holds(name, cond) {
                     return Reply::Precondition;
@@ -125,13 +130,16 @@ impl<'a> Store<'a> {
                     self.parts += 1;
                     Reply::Done { etag: part_etag(*number, bytes.len(), alloc) }
                 }
-                _ => Reply::Failed { why: format_in!(alloc, "{name}: no such upload") },
+                Some(_) | None => Reply::Failed { why: format_in!(alloc, "{name}: no such upload") },
             },
             Op::Finish { name: object, upload, parts, cond } => {
                 let Some((for_name, held)) = self.uploads.get(upload.as_str()) else {
                     return Reply::Failed { why: format_in!(alloc, "{name}: no such upload") };
                 };
-                let wrong = *for_name != *object || parts.len() != held.len() || parts.iter().any(|(n, etag)| held.get(n).is_none_or(|it| part_etag(*n, it.len(), alloc) != *etag));
+                let wrong = *for_name != *object || parts.len() != held.len()
+                    || parts.iter().zip(held.iter()).any(|((n, etag), (number, bytes))| {
+                        n != number || part_etag(*n, bytes.len(), alloc) != *etag
+                    });
                 if wrong {
                     return Reply::Failed { why: format_in!(alloc, "{name}: parts not the ones uploaded") };
                 }
@@ -240,7 +248,7 @@ impl<'a> Fake<'a> {
             return (it.ticket, Reply::Failed { why: format_in!(alloc, "{}: injected failure after it took effect", it.op.name()) });
         }
         if let Reply::Got { bytes, .. } = &reply {
-            self.counts.received += bytes.len() as u64;
+            self.counts.received += crate::wide(bytes.len());
         }
         (it.ticket, reply)
     }
@@ -249,7 +257,7 @@ impl<'a> Fake<'a> {
     pub(crate) fn deliver_next(&mut self) -> Option<Replies<'a>> {
         let first = self.flying.iter().map(Flying::due).min()?;
         self.now = self.now.max(first);
-        let mut out = Vec::new_in(self.alloc);
+        let mut out = Replies::new(self.alloc);
         let mut i = 0;
         while i < self.flying.len() {
             if self.flying[i].due() <= self.now {
@@ -286,7 +294,7 @@ impl<'a> Bucket<'a> for Fake<'a> {
 
     fn wait(&mut self) -> Replies<'a> {
         let alloc = self.alloc;
-        self.deliver_next().unwrap_or_else(|| Vec::new_in(alloc))
+        self.deliver_next().unwrap_or_else(|| Replies::new(alloc))
     }
 
     fn counts(&self) -> Counts {

@@ -1,0 +1,143 @@
+{
+  "crate": "blaze-h1",
+  "status": "clean",
+  "lane": "H462",
+  "edition_2026_11_ready": true,
+  "wave": 4,
+  "last_pr": 4173,
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
+  "fixed": [
+    {
+      "pr": 3913,
+      "lane": "H47",
+      "severity": "P0",
+      "summary": "Harden HTTP/1.1 framing, chunked/TE+CL smuggling checks, checked arithmetic, and redirect/request validation",
+      "mechanism": "Enforced strict CRLF/chunked/Transfer-Encoding+Content-Length smuggling rejection, checked chunk-size and Content-Range arithmetic, bounded trailers with terminal parser failure state, validated request targets/authorities and proxy Host consistency, and restricted redirect schemes with HTTPS downgrade refusal.",
+      "files": [
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate production direct indexing, narrowing casts, and unchecked splits across HTTP/1.1 parser and serializer",
+      "mechanism": "Replaced all 30 direct indexing expressions, 17 integer casts, and 1 unchecked split across request.rs, redirect.rs, and response.rs with checked bounds and arithmetic returning typed Error/Why; verified #![forbid(unsafe_code)], 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs"
+      ]
+    },
+    {
+      "pr": 4102,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Share authority validation and enforce HTTP/1.1 whitespace rules",
+      "mechanism": "Exported valid_authority from the redirect parser. Request and response field values admit HTAB while rejecting other ASCII controls. Added cases for malformed status lines, invalid fields and tabbed chunk extensions across input splits.",
+      "files": [
+        "crates/blaze-h1/src/lib.rs",
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H276",
+      "severity": "P1",
+      "summary": "Replace the Stage-0 repeat_n call in the chunk extension fixture.",
+      "mechanism": "Resize the size line by the drawn extension length (at most six bytes), filling the suffix with ASCII a.",
+      "files": [
+        "crates/blaze-h1/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H314",
+      "severity": "P1",
+      "summary": "Replace three response trimming calls for Stage-0 compatibility.",
+      "mechanism": "Use slice patterns to trim spaces and horizontal tabs from header values and Connection tokens.",
+      "files": [
+        "crates/blaze-h1/src/response.rs"
+      ]
+    },
+    {
+      "lane": "H332",
+      "severity": "P1",
+      "summary": "Found 0 production numeric, char or raw-pointer as casts. No source changes required.",
+      "mechanism": "Checked bare, qualified and parenthesized cast targets and raw pointers against blaze::blaze_edition_as_cast = Deny.",
+      "files": []
+    },
+    {
+      "lane": "H339",
+      "severity": "P1",
+      "summary": "Propagate request write failures immediately and retain HTTP/1 conversion errors.",
+      "mechanism": "Validate tokens directly on bytes, bound header indices, share singleton detection and retain parser offsets in simulation failures.",
+      "files": [
+        "crates/blaze-h1/src/error.rs",
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H365",
+      "severity": "P1",
+      "summary": "Migrate the response head, chunk line and header index to cap::Vec.",
+      "mechanism": "Borrow one Erased<A> for growth and teardown. Nested DropWith pairs guard the remaining buffers during unwinding.",
+      "files": [
+        "crates/blaze-h1/src/response.rs"
+      ]
+    },
+    {
+      "lane": "H433",
+      "severity": "P1",
+      "summary": "Remove the test-only std import and dependency on std formatting and vectors.",
+      "mechanism": "Use blaze_own::format_in! and Vec with the test heap. Return the parser output directly and compare slices with the tape's bytes.",
+      "files": [
+        "crates/blaze-h1/src/lib.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H462",
+      "severity": "P1",
+      "summary": "Validate transfer codings on HEAD and 304, check chunk overflow and reject malformed URI bytes, repeated singleton fields and forbidden trailers.",
+      "mechanism": "Parse coding lists and quoted parameters, requiring chunked to be bare, unique and final when present. Combine coding metadata across field lines and ignore empty list elements. Bound chunk sizes by checked u64 arithmetic and the configured line limit, allowing leading zeroes. Check URI characters and percent escapes in request targets and redirects before output or fragment removal. Reject repeated Content-Type, Content-Location, Authorization and Proxy-Authorization and exclude them, TE, Expect and request preconditions from trailers. Added split-input and boundary cases. Static review only.",
+      "files": [
+        "crates/blaze-h1/src/error.rs",
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] HTTP/1.1 core over blaze-own; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 keeps parser storage in Response and the caller-owned Vec adapter in Out."
+  },
+  "conclusions": [
+    "Strict CRLF, chunked, and TE+CL request/response smuggling checks and terminal parser failure states close framing desync bugs by construction (#3913).",
+    "Redirect scheme restrictions and HTTPS downgrade refusal enforce transport security invariants (#3913).",
+    "Production HTTP/1.1 request, response, and redirect paths hold zero panics, zero direct indexing, zero narrowing casts, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 allows tabs in field values while preserving strict status separators and header names.",
+    "H276 static audit. HTTP/3 uses the exported valid_authority predicate at all three call sites. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static review. Field validation admits only space and horizontal tab among ASCII whitespace, so OWS trimming preserves header values and Connection token handling. No compilation or tests ran.",
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
+    "H339 static audit. Response::new_in remains in use by blaze-http. Redirect errors retain Utf8Error and size conversions retain TryFromIntError. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran.",
+    "H365 static audit. All 14 production map_err calls preserve their causes. No macro_rules!, production as casts or allow attributes found. Public signatures remain unchanged for blaze-http, blaze-std and tests. No builds or tests ran.",
+    "H397 found no panicking public API or internal legacy buffer to migrate. Response in crates/blaze-h1/src/response.rs already uses cap::Vec and paired DropWith.",
+    "H397 retained Out for blaze_own::Vec<u8, B> in crates/blaze-h1/src/out.rs. A whole-port requires blaze-std callers in crates/blaze-std/src/requests.rs (send calls write_request) and crates/blaze-std/src/requests/machine.rs (encode_request_in calls write_request and HttpExchangeMachine::handle_recv calls Response::feed).",
+    "H397 Pack 3–4. No blaze-std production or dev dependency. blaze-std depends on blaze-h1 for requests. SafeUrl rejects scheme-relative links accepted by redirect.rs and does not check redirect origins or downgrades. No duplicated secret wiping, LEB128, EINTR retry or scope guard logic to replace.",
+    "H397 static audit/refactor only; no local builds or tests ran.",
+    "H433 static audit. #4266 left blaze-h1 source unchanged. The HTTP Scratch adapter and blaze-std vectors still satisfy Out. No edition blockers found in production, tests or dependencies. No local builds, checks or tests ran."
+  ]
+}

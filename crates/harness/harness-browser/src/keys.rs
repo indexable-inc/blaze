@@ -88,8 +88,8 @@ const fn f(n: i32) -> i32 {
     vk::F1 + n - 1
 }
 
-const fn ch(c: u8) -> i32 {
-    c as i32
+fn ch(c: u8) -> i32 {
+    i32::from(c)
 }
 
 /// The Windows key code for Mac virtual key code `code` (Carbon's `kVK_*`); None for a code no key has.
@@ -276,14 +276,17 @@ pub fn events<A: Allocator>(k: &Key<A>) -> Result<Events<'_>, UnknownKey> {
 mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
-    use blaze_own::{CollectIn, String, Vec};
+    use blaze_own::String;
+    use harness_proto::OwnedVec;
 
     fn key(kind: KeyKind, code: u16, chars: &str, unmod: &str) -> Key<TestHeap> {
         Key { kind, code, chars: String::from_str_in(chars, TestHeap), unmod: String::from_str_in(unmod, TestHeap), mods: 0 }
     }
 
-    fn all(k: &Key<TestHeap>) -> Vec<Fields, TestHeap> {
-        events(k).unwrap().collect_in(TestHeap)
+    fn all(k: &Key<TestHeap>) -> Result<OwnedVec<Fields, TestHeap>, UnknownKey> {
+        let mut fields = OwnedVec::new_in(TestHeap);
+        fields.extend(events(k)?);
+        Ok(fields)
     }
 
     #[test]
@@ -316,19 +319,20 @@ mod tests {
     }
 
     #[test]
-    fn down_up_and_chars() {
-        let d = all(&key(KeyKind::Down, 0x00, "a", "a"));
-        assert_eq!(&d[..], &[Fields { kind: Kind::RawKeyDown, modifiers: 0, windows_key_code: 0x41, native_key_code: 0, character: 'a' as u16, unmodified_character: 'a' as u16 }]);
-        let u = all(&key(KeyKind::Up, 0x00, "a", "a"));
+    fn down_up_and_chars() -> Result<(), UnknownKey> {
+        let d = all(&key(KeyKind::Down, 0x00, "a", "a"))?;
+        assert_eq!(d.as_slice(), &[Fields { kind: Kind::RawKeyDown, modifiers: 0, windows_key_code: 0x41, native_key_code: 0, character: u16::from(b'a'), unmodified_character: u16::from(b'a') }]);
+        let u = all(&key(KeyKind::Up, 0x00, "a", "a"))?;
         assert_eq!(u.len(), 1);
-        assert_eq!(u[0].kind, Kind::KeyUp);
+        assert_eq!(u.first().map(|e| e.kind), Some(Kind::KeyUp));
         // An emoji is two UTF-16 units: two CHARs.
-        let c = all(&key(KeyKind::Char, 0x00, "😀", "a"));
+        let c = all(&key(KeyKind::Char, 0x00, "😀", "a"))?;
         assert_eq!(c.len(), 2);
         assert!(c.iter().all(|e| e.kind == Kind::Char));
-        assert_eq!(c[0].unmodified_character, 'a' as u16);
-        let e = events(&key(KeyKind::Down, 0x34, "", "")).err().unwrap();
-        assert_eq!(e, UnknownKey { code: 0x34 });
+        assert_eq!(c.first().map(|e| e.unmodified_character), Some(u16::from(b'a')));
+        let e = UnknownKey { code: 0x34 };
+        assert!(matches!(events(&key(KeyKind::Down, 0x34, "", "")), Err(error) if error == e));
         assert!(blaze_text::Shown(e).to_string().contains("0x34"));
+        Ok(())
     }
 }

@@ -2,7 +2,7 @@ mod atom;
 
 use super::*;
 
-pub(super) use atom::{EXPR_RECOVERY_SET, LITERAL_FIRST, literal, parse_asm_expr};
+pub(super) use atom::{EXPR_RECOVERY_SET, LITERAL_FIRST, array_expr, literal, parse_asm_expr};
 pub(crate) use atom::{block_expr, const_block, match_arm_list};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,15 +15,14 @@ pub(super) enum Semicolon {
 pub(super) const EXPR_FIRST: TokenSet = LHS_FIRST;
 
 pub(super) fn expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
-    let r = Restrictions { forbid_structs: false, prefer_stmt: false, macro_ends_stmt: true };
-    expr_bp(p, None, r, 1).map(|(m, _)| m)
+    expr_bp(p, None, Restrictions::EXPR, 1).map(|(m, _)| m)
 }
 
 pub(super) fn expr_stmt<S: Sink>(
     p: &mut Parser<'_, S>,
     m: Option<Marker>,
 ) -> Option<(CompletedMarker, BlockLike)> {
-    let r = Restrictions { forbid_structs: false, prefer_stmt: true, macro_ends_stmt: true };
+    let r = Restrictions { prefer_stmt: true, ..Restrictions::EXPR };
     expr_bp(p, m, r, 1)
 }
 
@@ -37,12 +36,18 @@ pub(super) fn match_arm_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<(Complete
     //         () => {}
     //     }
     // }
-    let r = Restrictions { forbid_structs: false, prefer_stmt: true, macro_ends_stmt: false };
+    let r = Restrictions { prefer_stmt: true, macro_ends_stmt: false, ..Restrictions::EXPR };
     expr_bp(p, None, r, 1)
 }
 
 pub(super) fn expr_no_struct<S: Sink>(p: &mut Parser<'_, S>) {
-    let r = Restrictions { forbid_structs: true, prefer_stmt: false, macro_ends_stmt: true };
+    let r = Restrictions { forbid_structs: true, ..Restrictions::EXPR };
+    expr_bp(p, None, r, 1);
+}
+
+/// In a generic argument, group comparisons and shifts starting with `>` in parentheses.
+pub(super) fn refinement_expr<S: Sink>(p: &mut Parser<'_, S>) {
+    let r = Restrictions { forbid_structs: true, forbid_gt: p.generic_closer, ..Restrictions::EXPR };
     expr_bp(p, None, r, 1);
 }
 
@@ -51,11 +56,11 @@ pub(super) fn expr_no_struct<S: Sink>(p: &mut Parser<'_, S>) {
 /// `if let true = true && false` is parsed as `if (let true = true) && (true)`
 /// and not `if let true = (true && true)`.
 fn expr_let<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) {
-    expr_bp(p, None, r, 5);
+    expr_bp(p, None, r, 6);
 }
 
 pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
-    if p.eat(T![;]) {
+    if p.eat(SEMICOLON) {
         return;
     }
 
@@ -69,7 +74,9 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
     // }
     attributes::outer_attrs(p);
 
-    if p.at(T![let]) || (p.at(T![super]) && p.nth_at(1, T![let])) {
+    if p.at(LET_KW)
+        || ((p.at(SUPER_KW) || p.at_contextual_kw(GHOST_KW)) && p.nth_at(1, LET_KW))
+    {
         p.with_depth_or(
             m,
             |p, m| {
@@ -120,7 +127,7 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
         // test_err attr_end_of_stmt_list
         // fn f() {#[attr]}
         // fn f() {}
-        if p.at(T!['}']) {
+        if p.at(R_CURLY) {
             p.error("expected expression, item or let statement");
         } else {
             p.err_and_bump("expected expression, item or let statement");
@@ -129,9 +136,8 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
         return;
     }
 
-    if let Some((cm, blocklike)) = expr_stmt(p, Some(m))
-        && !(p.at(T!['}']) || (semicolon != Semicolon::Required && p.at(EOF)))
-    {
+    let Some((cm, blocklike)) = expr_stmt(p, Some(m)) else { return };
+    if !(p.at(R_CURLY) || (semicolon != Semicolon::Required && p.at(EOF))) {
         // test no_semi_after_block
         // fn foo() {
         //     if true {}
@@ -150,13 +156,13 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
         match semicolon {
             Semicolon::Required => {
                 if blocklike.is_block() {
-                    p.eat(T![;]);
+                    p.eat(SEMICOLON);
                 } else {
-                    p.expect(T![;]);
+                    p.expect_token(SEMICOLON);
                 }
             }
             Semicolon::Optional => {
-                p.eat(T![;]);
+                p.eat(SEMICOLON);
             }
             Semicolon::Forbidden => (),
         }
@@ -167,36 +173,36 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
 // test let_stmt
 // fn f() { let x: i32 = 92; super let y; super::foo; }
 pub(super) fn let_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
-    p.eat(T![super]);
-    p.bump(T![let]);
+    let is_ghost = p.eat_contextual_kw(GHOST_KW);
+    p.eat(SUPER_KW);
+    p.bump(LET_KW);
     patterns::pattern(p);
-    if p.at(T![:]) {
+    if p.at(COLON) {
         // test let_stmt_ascription
         // fn f() { let x: i32; }
         types::ascription(p);
     }
 
     let mut expr_after_eq: Option<CompletedMarker> = None;
-    if p.eat(T![=]) {
+    if p.eat(EQ) {
         // test let_stmt_init
         // fn f() { let x = 92; }
         expr_after_eq = expressions::expr(p);
+    } else if is_ghost {
+        p.error("`ghost let` statement requires an initializer (`= <expr>`)");
     }
 
-    if p.at(T![else]) {
+    if p.at(ELSE_KW) {
         // test_err let_else_right_curly_brace
         // fn func() { let Some(_) = {Some(1)} else { panic!("h") };}
-        if let Some(expr) = expr_after_eq
-            && let Some(token) = expr.last_token(p)
-            && token == T!['}']
-        {
+        if expr_after_eq.and_then(|expr: CompletedMarker| expr.last_token(p)) == Some(R_CURLY) {
             p.error("right curly brace `}` before `else` in a `let...else` statement not allowed")
         }
 
         // test let_else
         // fn f() { let Some(x) = opt else { return }; }
         let m = p.start();
-        p.bump(T![else]);
+        p.bump(ELSE_KW);
         block_expr(p);
         m.complete(p, LET_ELSE);
     }
@@ -204,19 +210,19 @@ pub(super) fn let_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
     match with_semi {
         Semicolon::Forbidden => (),
         Semicolon::Optional => {
-            p.eat(T![;]);
+            p.eat(SEMICOLON);
         }
         Semicolon::Required => {
-            p.expect(T![;]);
+            p.expect_token(SEMICOLON);
         }
     }
 }
 
 fn at_region_stmt<S: Sink>(p: &Parser<'_, S>) -> bool {
-    if !p.at_contextual_kw(T![region]) {
+    if !p.at_contextual_kw(REGION_KW) {
         return false;
     }
-    let after_name = if p.nth_at(1, T![mut]) {
+    let after_name = if p.nth_at(1, MUT_KW) {
         if !p.nth_at(2, IDENT) {
             return false;
         }
@@ -227,28 +233,28 @@ fn at_region_stmt<S: Sink>(p: &Parser<'_, S>) -> bool {
         }
         2
     };
-    (p.nth_at(after_name, T![=]) && !p.nth_at(after_name, T![==]))
-        || (p.nth_at(after_name, T![:]) && !p.nth_at(after_name, T![::]))
+    (p.nth_at(after_name, EQ) && !p.nth_at(after_name, EQ2))
+        || (p.nth_at(after_name, COLON) && !p.nth_at(after_name, COLON2))
 }
 
 /// Lexical region statement: `region [mut] name [: Ty] = expr;`
 fn region_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
     assert!(at_region_stmt(p));
-    p.bump_remap(T![region]);
+    p.bump_remap(REGION_KW);
     patterns::pattern(p);
-    if p.at(T![:]) {
+    if p.at(COLON) {
         types::ascription(p);
     }
-    if p.eat(T![=]) {
+    if p.eat(EQ) {
         expressions::expr(p);
     }
     match with_semi {
         Semicolon::Forbidden => (),
         Semicolon::Optional => {
-            p.eat(T![;]);
+            p.eat(SEMICOLON);
         }
         Semicolon::Required => {
-            p.expect(T![;]);
+            p.expect_token(SEMICOLON);
         }
     }
 }
@@ -259,7 +265,7 @@ pub(super) fn expr_block_contents<S: Sink>(p: &mut Parser<'_, S>) {
     // A sink that has all it reads of the parse (`Sink::satisfied`) is asked here, where a
     // statement would start: the block's other statements are not read, and each block around
     // it stops the same way when its statement ends.
-    while !p.at(EOF) && !p.at(T!['}']) && !p.satisfied() {
+    while !p.at(EOF) && !p.at(R_CURLY) && !p.satisfied() {
         // test nocontentexpr
         // fn foo(){
         //     ;;;some_expr();;;;{;;;};;;;Ok(())
@@ -281,12 +287,22 @@ pub(super) fn expr_block_contents<S: Sink>(p: &mut Parser<'_, S>) {
 #[derive(Clone, Copy)]
 struct Restrictions {
     forbid_structs: bool,
+    match_scrutinee: bool,
+    forbid_gt: bool,
     prefer_stmt: bool,
     /// Whether a macro called with braces ends an expression where a statement may end.
     macro_ends_stmt: bool,
 }
 
 impl Restrictions {
+    const EXPR: Self = Self {
+        forbid_structs: false,
+        match_scrutinee: false,
+        forbid_gt: false,
+        prefer_stmt: false,
+        macro_ends_stmt: true,
+    };
+
     /// Whether `lhs` is all of a statement, with what follows it starting another.
     fn ends_stmt(self, lhs: SyntaxKind, blocklike: BlockLike) -> bool {
         self.prefer_stmt && blocklike.is_block() && (self.macro_ends_stmt || lhs != MACRO_EXPR)
@@ -307,45 +323,60 @@ enum Associativity {
 #[rustfmt::skip]
 fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
     use Associativity::*;
-    const NOT_AN_OP: (u8, SyntaxKind, Associativity) = (0, T![@], Left);
-    match p.current() {
-        T![|] if p.at(T![||])  => (3,  T![||],  Left),
-        T![|] if p.at(T![|=])  => (1,  T![|=],  Right),
-        T![|] if p.at(T![|>])  => (7,  T![|>],  Left),
-        T![|]                  => (8,  T![|],   Left),
-        T![?] if p.at(T![?:])  => (6,  T![?:],  Right),
-        T![>] if p.at(T![>>=]) => (1,  T![>>=], Right),
-        T![>] if p.at(T![>>])  => (11, T![>>],  Left),
-        T![>] if p.at(T![>=])  => (5,  T![>=],  Left),
-        T![>]                  => (5,  T![>],   Left),
-        T![=] if p.at(T![==])  => (5,  T![==],  Left),
-        T![=] if !p.at(T![=>]) => (1,  T![=],   Right),
-        T![<] if p.at(T![<=])  => (5,  T![<=],  Left),
-        T![<] if p.at(T![<<=]) => (1,  T![<<=], Right),
-        T![<] if p.at(T![<<])  => (11, T![<<],  Left),
-        T![<]                  => (5,  T![<],   Left),
-        T![+] if p.at(T![+=])  => (1,  T![+=],  Right),
-        T![+]                  => (12, T![+],   Left),
-        T![^] if p.at(T![^=])  => (1,  T![^=],  Right),
-        T![^]                  => (9,  T![^],   Left),
-        T![%] if p.at(T![%=])  => (1,  T![%=],  Right),
-        T![%]                  => (13, T![%],   Left),
-        T![&] if p.at(T![&=])  => (1,  T![&=],  Right),
+    const NOT_AN_OP: (u8, SyntaxKind, Associativity) = (0, AT, Left);
+    let op = p.current();
+    if op == PIPE {
+        if p.at(PIPE2) { return (4, PIPE2, Left); }
+        if p.at(PIPEEQ) { return (1, PIPEEQ, Right); }
+        if p.at(PIPE_GT) { return (3, PIPE_GT, Left); }
+        (8, op, Left)
+    } else if op == R_ANGLE {
+        if p.at(SHREQ) { return (1, SHREQ, Right); }
+        if p.at(SHR)  { return (11, SHR, Left); }
+        if p.at(GTEQ)  { return (6, GTEQ, Left); }
+        (6, op, Left)
+    } else if op == EQ {
+        if p.at(EQ2) { return (6, EQ2, Left); }
+        if p.at(FAT_ARROW) { return NOT_AN_OP; }
+        (1, op, Right)
+    } else if op == L_ANGLE {
+        if p.at(LTEQ)  { return (6, LTEQ, Left); }
+        if p.at(SHLEQ) { return (1, SHLEQ, Right); }
+        if p.at(SHL)  { return (11, SHL, Left); }
+        (6, op, Left)
+    } else if op == PLUS {
+        if p.at(PLUSEQ) { return (1, PLUSEQ, Right); }
+        (12, op, Left)
+    } else if op == CARET {
+        if p.at(CARETEQ) { return (1, CARETEQ, Right); }
+        (9, op, Left)
+    } else if op == PERCENT {
+        if p.at(PERCENTEQ) { return (1, PERCENTEQ, Right); }
+        (13, op, Left)
+    } else if op == AMP {
+        if p.at(AMPEQ) { return (1, AMPEQ, Right); }
         // If you update this, remember to update `expr_let()` too.
-        T![&] if p.at(T![&&])  => (4,  T![&&],  Left),
-        T![&]                  => (10, T![&],   Left),
-        T![/] if p.at(T![/=])  => (1,  T![/=],  Right),
-        T![/]                  => (13, T![/],   Left),
-        T![*] if p.at(T![*=])  => (1,  T![*=],  Right),
-        T![*]                  => (13, T![*],   Left),
-        T![.] if p.at(T![..=]) => (2,  T![..=], Left),
-        T![.] if p.at(T![..])  => (2,  T![..],  Left),
-        T![!] if p.at(T![!=])  => (5,  T![!=],  Left),
-        T![-] if p.at(T![-=])  => (1,  T![-=],  Right),
-        T![-]                  => (12, T![-],   Left),
-        T![as]                 => (14, T![as],  Left),
-
-        _                      => NOT_AN_OP
+        if p.at(AMP2) { return (5, AMP2, Left); }
+        (10, op, Left)
+    } else if op == SLASH {
+        if p.at(SLASHEQ) { return (1, SLASHEQ, Right); }
+        (13, op, Left)
+    } else if op == STAR {
+        if p.at(STAREQ) { return (1, STAREQ, Right); }
+        (13, op, Left)
+    } else if op == DOT {
+        if p.at(DOT2EQ) { return (2, DOT2EQ, Left); }
+        if p.at(DOT2)  { return (2, DOT2, Left); }
+        NOT_AN_OP
+    } else if op == BANG && p.at(NEQ) {
+        (6, NEQ, Left)
+    } else if op == MINUS {
+        if p.at(MINUSEQ) { return (1, MINUSEQ, Right); }
+        (12, op, Left)
+    } else if op == AS_KW {
+        (14, op, Left)
+    } else {
+        NOT_AN_OP
     }
 }
 
@@ -389,10 +420,8 @@ fn expr_bp_here<S: Sink>(
     let (mut lhs, mut blocklike) = match lhs(p, r) {
         Some((lhs, blocklike)) => {
             let lhs = lhs.extend_to(p, m);
-            // `?:` (Elvis) and `|>` (pipe) can never start a statement, so allow block-like
-            // expressions such as `try { user?.profile?.email } ?: default` to continue cleanly
-            // into them even in statement/tail position.
-            if r.ends_stmt(lhs.kind(), blocklike) && !p.at(T![?:]) && !p.at(T![|>]) {
+            // A pipe can continue a block-like expression since it cannot start a statement.
+            if r.ends_stmt(lhs.kind(), blocklike) && !p.at(PIPE_GT) {
                 // test stmt_bin_expr_ambiguity
                 // fn f() {
                 //     let _ = {1} & 2;
@@ -409,17 +438,17 @@ fn expr_bp_here<S: Sink>(
     };
 
     loop {
-        if p.at_fragment_start() {
+        if p.at_fragment_start() || (r.forbid_gt && p.at(R_ANGLE)) {
             break;
         }
-        let is_range = p.at(T![..]) || p.at(T![..=]);
+        let is_range = p.at(DOT2) || p.at(DOT2EQ);
         let (op_bp, op, associativity) = current_op(p);
         if op_bp < bp {
             break;
         }
         // test as_precedence
         // fn f() { let _ = &1 as *const i32; }
-        if p.at(T![as]) {
+        if p.at(AS_KW) {
             lhs = cast_expr(p, lhs);
             blocklike = BlockLike::NotBlock;
             continue;
@@ -427,6 +456,13 @@ fn expr_bp_here<S: Sink>(
         let m = lhs.precede(p);
         p.bump(op);
         blocklike = BlockLike::NotBlock;
+
+        if op == PIPE_GT && at_pipe_match(p, r) {
+            p.bump(MATCH_KW);
+            let matched = atom::finish_match(p, m);
+            (lhs, blocklike) = postfix_expr(p, matched, blocklike, true);
+            continue;
+        }
 
         if is_range {
             // test postfix_range
@@ -441,8 +477,8 @@ fn expr_bp_here<S: Sink>(
             //     || 1.. .method();
             //     || 1.. .field;
             // }
-            let has_access_after = p.at(T![.]) && p.nth_at(1, SyntaxKind::IDENT);
-            let struct_forbidden = r.forbid_structs && p.at(T!['{']);
+            let has_access_after = p.at(DOT) && p.nth_at(1, SyntaxKind::IDENT);
+            let struct_forbidden = r.forbid_structs && p.at(L_CURLY);
             let has_trailing_expression =
                 p.at_ts(EXPR_FIRST) && !has_access_after && !struct_forbidden;
             if !has_trailing_expression {
@@ -465,12 +501,75 @@ fn expr_bp_here<S: Sink>(
     Some((lhs, blocklike))
 }
 
+/// In `x |> match { ... }` the pipe supplies the scrutinee. A block scrutinee
+/// in `x |> match { value } { ... }` still starts an ordinary prefix match.
+/// A top-level arm arrow in the first braces decides this immediately.
+fn at_pipe_match<S: Sink>(p: &Parser<'_, S>, r: Restrictions) -> bool {
+    if !p.at(MATCH_KW) || !p.nth_at(1, L_CURLY) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut offset = 2;
+    let mut empty = true;
+    let mut checking_body = false;
+    loop {
+        let kind = p.peek_kind(offset);
+        if kind == EOF {
+            return true;
+        }
+        if depth == 0 && empty {
+            if kind == INNER_DOC_COMMENT {
+                offset += 1;
+                continue;
+            }
+            if kind == POUND && p.nth_at(offset + 1, BANG) && p.nth_at(offset + 2, L_BRACK) {
+                depth = 1;
+                offset += 3;
+                continue;
+            }
+            empty = kind == R_CURLY;
+        }
+        if kind.is_l_delimiter() {
+            depth += 1;
+        } else if kind.is_r_delimiter() {
+            if depth == 0 {
+                if kind != R_CURLY {
+                    return true;
+                }
+                if checking_body {
+                    // Reserve the second braces for the enclosing match or
+                    // condition unless a third group can fill that role.
+                    // Prefer the original prefix parse for `if x |> match {} {} {}`.
+                    return !((empty || r.match_scrutinee) && p.nth_at(offset + 1, L_CURLY));
+                }
+                // An arrowless nonempty block starts a scrutinee, which may
+                // continue through operators or suffixes before its arm list.
+                if !empty || !p.nth_at(offset + 1, L_CURLY) {
+                    return empty;
+                }
+                // In a condition the next braces may be the loop/if body.
+                // In an outer match they may instead be its arm list.
+                if !r.forbid_structs {
+                    return false;
+                }
+                checking_body = true;
+                offset += 2;
+                continue;
+            }
+            depth -= 1;
+        } else if depth == 0 && (!checking_body || !r.match_scrutinee) && p.nth_at(offset, FAT_ARROW) {
+            return !checking_body;
+        }
+        offset += 1;
+    }
+}
+
 const LHS_FIRST: TokenSet =
-    atom::ATOM_EXPR_FIRST.union(TokenSet::new(&[T![&], T![*], T![!], T![.], T![-], T![_], T![#]]));
+    atom::ATOM_EXPR_FIRST.union(TokenSet::new(&[AMP, STAR, BANG, DOT, MINUS, UNDERSCORE, POUND]));
 
 fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMarker, BlockLike)> {
     let m;
-    let kind = match p.current() {
+    let kind = if p.at(AMP) {
         // test ref_expr
         // fn foo() {
         //     // reference operator
@@ -483,77 +582,73 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
         //     let _ = &raw const foo;
         //     let _ = &raw foo;
         // }
-        T![&] => {
-            m = p.start();
-            p.bump(T![&]);
-            if p.at_contextual_kw(T![raw]) {
-                if [T![mut], T![const]].contains(&p.nth(1)) {
-                    p.bump_remap(T![raw]);
-                    p.bump_any();
-                } else if p.nth_at(1, SyntaxKind::IDENT) {
-                    // we treat raw as keyword in this case
-                    // &raw foo;
-                    p.bump_remap(T![raw]);
-                }
-            } else if !p.eat(T![mut]) {
-                if uniq::at_expr(p) {
-                    // `&uniq expr` (`#![blaze::uniq]`): the `mut` of `&mut expr`, spelled `uniq`.
-                    p.bump_remap(T![mut]);
-                } else if p.at_contextual_kw(T![out])
-                    && matches!(p.nth(1), IDENT | T![self] | T![super] | T![crate] | T![Self])
-                {
-                    // `&out place`: write-only definite-init output reference borrow.
-                    p.bump_remap(T![out]);
-                }
+        m = p.start();
+        p.bump(AMP);
+        if p.at_contextual_kw(RAW_KW) {
+            if [MUT_KW, CONST_KW].contains(&p.nth(1)) {
+                p.bump_remap(RAW_KW);
+                p.bump_any();
+            } else if p.nth_at(1, SyntaxKind::IDENT) {
+                // we treat raw as keyword in this case
+                // &raw foo;
+                p.bump_remap(RAW_KW);
             }
-            REF_EXPR
+        } else if !p.eat(MUT_KW) {
+            if uniq::at_expr(p) {
+                // `&uniq expr` (`#![blaze::uniq]`): the `mut` of `&mut expr`, spelled `uniq`.
+                p.bump_remap(MUT_KW);
+            } else if p.at_contextual_kw(OUT_KW)
+                && matches!(p.nth(1), IDENT | SELF_KW | SUPER_KW | CRATE_KW | SELF_TYPE_KW)
+            {
+                // `&out place`: write-only definite-init output reference borrow.
+                p.bump_remap(OUT_KW);
+            }
         }
+        REF_EXPR
+    } else if matches!(p.current(), STAR | BANG | MINUS) {
         // test unary_expr
         // fn foo() {
         //     **&1;
         //     !!true;
         //     --1;
         // }
-        T![*] | T![!] | T![-] => {
-            m = p.start();
-            p.bump_any();
-            PREFIX_EXPR
-        }
-        _ => {
-            // test full_range_expr
-            // fn foo() { xs[..]; }
-            // A single dot followed by a brace reaches atom_expr as a record opener.
-            for op in [T![..=], T![..]] {
-                if p.at(op) {
-                    m = p.start();
-                    p.bump(op);
+        m = p.start();
+        p.bump_any();
+        PREFIX_EXPR
+    } else {
+        // test full_range_expr
+        // fn foo() { xs[..]; }
+        // A single dot followed by a brace reaches atom_expr as a record opener.
+        for op in [DOT2EQ, DOT2] {
+            if p.at(op) {
+                m = p.start();
+                p.bump(op);
 
-                    // test closure_range_method_call
-                    // fn foo() {
-                    //     || .. .method();
-                    //     || .. .field;
-                    // }
-                    let has_access_after = p.at(T![.]) && p.nth_at(1, SyntaxKind::IDENT);
-                    let struct_forbidden = r.forbid_structs && p.at(T!['{']);
-                    // NOTE: Similar logic `is_range` flag in expr_bp()
-                    if p.at_ts(EXPR_FIRST) && !has_access_after && !struct_forbidden {
-                        expr_bp(p, None, r, 2);
-                    }
-                    let cm = m.complete(p, RANGE_EXPR);
-                    return Some((cm, BlockLike::NotBlock));
+                // test closure_range_method_call
+                // fn foo() {
+                //     || .. .method();
+                //     || .. .field;
+                // }
+                let has_access_after = p.at(DOT) && p.nth_at(1, SyntaxKind::IDENT);
+                let struct_forbidden = r.forbid_structs && p.at(L_CURLY);
+                // NOTE: Similar logic `is_range` flag in expr_bp()
+                if p.at_ts(EXPR_FIRST) && !has_access_after && !struct_forbidden {
+                    expr_bp(p, None, r, 2);
                 }
+                let cm = m.complete(p, RANGE_EXPR);
+                return Some((cm, BlockLike::NotBlock));
             }
-
-            // test expression_after_block
-            // fn foo() {
-            //    let mut p = F{x: 5};
-            //    {p}.x = 10;
-            // }
-            let (lhs, blocklike) = atom::atom_expr(p, r)?;
-            let ends_stmt = r.ends_stmt(lhs.kind(), blocklike);
-            let (cm, block_like) = postfix_expr(p, lhs, blocklike, !ends_stmt);
-            return Some((cm, block_like));
         }
+
+        // test expression_after_block
+        // fn foo() {
+        //    let mut p = F{x: 5};
+        //    {p}.x = 10;
+        // }
+        let (lhs, blocklike) = atom::atom_expr(p, r)?;
+        let ends_stmt = r.ends_stmt(lhs.kind(), blocklike);
+        let (cm, block_like) = postfix_expr(p, lhs, blocklike, !ends_stmt);
+        return Some((cm, block_like));
     };
     // parse the interior of the unary expression
     expr_bp(p, None, r, 255);
@@ -570,11 +665,25 @@ fn postfix_expr<S: Sink>(
     mut block_like: BlockLike,
     mut allow_calls: bool,
 ) -> (CompletedMarker, BlockLike) {
-    loop {
-        if p.at_fragment_start() {
-            break;
-        }
-        lhs = match p.current() {
+    // In `x.0. 0`, splitting `0.` consumes the next dot too. Finish its suffix
+    // before looking for another postfix operator or a fragment boundary.
+    let mut pending_dot = false;
+    while pending_dot || !p.at_fragment_start() {
+        if pending_dot || p.at(DOT) {
+            // test_err postfix_dot_expr_ambiguity
+            // fn foo() {
+            //     x.
+            //     ()
+            // }
+            if p.at(DOT2EQ) || p.at(DOT2) {
+                break;
+            }
+            let m = lhs.precede(p);
+            if !pending_dot {
+                p.bump(DOT);
+            }
+            (lhs, pending_dot) = postfix_dot_expr(p, m);
+        } else if allow_calls && p.at(L_PAREN) {
             // test stmt_postfix_expr_ambiguity
             // fn foo() {
             //     match () {
@@ -583,83 +692,68 @@ fn postfix_expr<S: Sink>(
             //         [] => {}
             //     }
             // }
-            T!['('] if allow_calls => call_expr(p, lhs),
-            T!['['] if allow_calls => index_expr(p, lhs),
-            // test_err postfix_dot_expr_ambiguity
-            // fn foo() {
-            //     x.
-            //     ()
-            // }
-            T![.] => match postfix_dot_expr::<_, false>(p, lhs) {
-                Ok(it) => it,
-                Err(it) => {
-                    lhs = it;
-                    break;
-                }
-            },
-            // Keep `x?`, `x?.field`, and `x??` 100% standard Rust `TRY_EXPR`; only break out
-            // of postfix parsing when `?` starts the joint Elvis operator `?:`.
-            T![?] if !p.at(T![?:]) => try_expr(p, lhs),
-            _ => break,
-        };
+            lhs = call_expr(p, lhs);
+        } else if allow_calls && p.at(L_BRACK) {
+            lhs = index_expr(p, lhs);
+        } else if p.at(QUESTION) {
+            lhs = try_expr(p, lhs);
+        } else {
+            break;
+        }
         allow_calls = true;
         block_like = BlockLike::NotBlock;
     }
     (lhs, block_like)
 }
 
-fn postfix_dot_expr<S: Sink, const FLOAT_RECOVERY: bool>(p: &mut Parser<'_, S>,
-lhs: CompletedMarker,) -> Result<CompletedMarker, CompletedMarker> { if !FLOAT_RECOVERY {
-    assert!(p.at(T![.]));
+/// The dot has already been consumed. Only a split float can supply another one.
+fn postfix_dot_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> (CompletedMarker, bool) {
+    let expr = if p.at_ts(PATH_NAME_REF_KINDS) && (p.nth(1) == L_PAREN || p.nth_at(1, COLON2))
+        || p.at(L_PAREN)
+    {
+        method_call_expr(p, m)
+    } else if p.eat(L_BRACK) {
+        // Reflected field `x.[f]` (blaze_comptime).
+        expr(p);
+        p.expect_token(R_BRACK);
+        m.complete(p, INDEX_EXPR)
+    } else if p.eat(AWAIT_KW) {
+        // test await_expr
+        // fn foo() {
+        //     x.await;
+        //     x.0.await;
+        //     x.0().await?.hello();
+        //     x.0.0.await;
+        //     x.0. await;
+        // }
+        m.complete(p, AWAIT_EXPR)
+    } else if p.eat(DO_KW) {
+        m.complete(p, DO_EXPR)
+    } else if p.eat(MATCH_KW) {
+        atom::finish_match(p, m)
+    } else if p.at(FLOAT_NUMBER) {
+        let (ends_in_dot, field) = p.split_float(m);
+        return (field.complete(p, FIELD_EXPR), ends_in_dot);
+    } else {
+        // test field_expr
+        // fn foo() {
+        //     x.self;
+        //     x.Self;
+        //     x.foo;
+        //     x.0.bar;
+        //     x.0.1;
+        //     x.0. bar;
+        //     x.0();
+        // }
+        if p.at_ts(PATH_NAME_REF_OR_INDEX_KINDS) {
+            name_ref_mod_path_or_index(p);
+        } else {
+            p.error("expected field name or number");
+        }
+        m.complete(p, FIELD_EXPR)
+    };
+    (expr, false)
 }
-let nth1 = if FLOAT_RECOVERY { 0 } else { 1 };
-let nth2 = if FLOAT_RECOVERY { 1 } else { 2 };
-
-if PATH_NAME_REF_KINDS.contains(p.nth(nth1))
-    && (p.nth(nth2) == T!['('] || p.nth_at(nth2, T![::]))
-    || p.nth(nth1) == T!['(']
-{
-    return Ok(method_call_expr::<_, FLOAT_RECOVERY>(p, lhs));
-}
-
-// test await_expr
-// fn foo() {
-//     x.await;
-//     x.0.await;
-//     x.0().await?.hello();
-//     x.0.0.await;
-//     x.0. await;
-// }
-// `x.[f]` (blaze's `#![feature(blaze_comptime)]`): an `INDEX_EXPR` with a `.` before its
-// `[`. `.[` is a syntax error in Rust, so taking it changes no program; lowering refuses it
-// without the feature.
-if p.nth(nth1) == T!['['] {
-    return Ok(reflected_field_expr::<_, FLOAT_RECOVERY>(p, lhs));
-}
-
-if p.nth(nth1) == T![await] {
-    let m = lhs.precede(p);
-    if !FLOAT_RECOVERY {
-        p.bump(T![.]);
-    }
-    p.bump(T![await]);
-    return Ok(m.complete(p, AWAIT_EXPR));
-}
-
-if p.nth(nth1) == T![do] {
-    let m = lhs.precede(p);
-    if !FLOAT_RECOVERY {
-        p.bump(T![.]);
-    }
-    p.bump(T![do]);
-    return Ok(m.complete(p, DO_EXPR));
-}
-
-if p.at(T![..=]) || p.at(T![..]) {
-    return Err(lhs);
-}
-
-field_expr::<_, FLOAT_RECOVERY>(p, lhs) }
 
 // test call_expr
 // fn foo() {
@@ -669,7 +763,7 @@ field_expr::<_, FLOAT_RECOVERY>(p, lhs) }
 //     f(<Foo as Trait>::func());
 // }
 fn call_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedMarker {
-    assert!(p.at(T!['(']));
+    assert!(p.at(L_PAREN));
     let m = lhs.precede(p);
     arg_list(p);
     m.complete(p, CALL_EXPR)
@@ -680,13 +774,13 @@ fn call_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedM
 //     x[1][2];
 // }
 fn index_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedMarker {
-    assert!(p.at(T!['[']));
+    assert!(p.at(L_BRACK));
     let m = lhs.precede(p);
-    p.bump(T!['[']);
+    p.bump(L_BRACK);
     expr(p);
     if p.compute_enabled() {
-        while p.eat(T![,]) {
-            if p.at(T![']']) {
+        while p.eat(COMMA) {
+            if p.at(R_BRACK) {
                 break;
             }
             if expr(p).is_none() {
@@ -694,20 +788,9 @@ fn index_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> Completed
             }
         }
     }
-    p.expect(T![']']);
+    p.expect_token(R_BRACK);
     m.complete(p, INDEX_EXPR)
 }
-
-/// `x.[f]`, the `.` already split off a float (`x.0.[f]`) when `FLOAT_RECOVERY`.
-fn reflected_field_expr<S: Sink, const FLOAT_RECOVERY: bool>(p: &mut Parser<'_, S>,
-lhs: CompletedMarker,) -> CompletedMarker { let m = lhs.precede(p);
-if !FLOAT_RECOVERY {
-    p.bump(T![.]);
-}
-p.bump(T!['[']);
-expr(p);
-p.expect(T![']']);
-m.complete(p, INDEX_EXPR) }
 
 // test method_call_expr
 // fn foo() {
@@ -717,84 +800,34 @@ m.complete(p, INDEX_EXPR) }
 //     x.0. call();
 //     x.0()
 // }
-fn method_call_expr<S: Sink, const FLOAT_RECOVERY: bool>(p: &mut Parser<'_, S>,
-lhs: CompletedMarker,) -> CompletedMarker { if FLOAT_RECOVERY {
-    assert!(
-        p.at_ts(PATH_NAME_REF_KINDS) && (p.nth(1) == T!['('] || p.nth_at(1, T![::]))
-            || p.current() == T!['(']
-    );
-} else {
-    assert!(p.at(T![.]));
-    assert!(
-        PATH_NAME_REF_KINDS.contains(p.nth(1)) && (p.nth(2) == T!['('] || p.nth_at(2, T![::]))
-            || p.nth(1) == T!['(']
-    );
+fn method_call_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> CompletedMarker {
+    if p.at_ts(PATH_NAME_REF_KINDS) {
+        name_ref_mod_path(p);
+    } else {
+        p.error("expected method name, field name or number");
+    }
+    generic_args::opt_generic_arg_list_expr(p);
+    if p.at(L_PAREN) {
+        arg_list(p);
+    } else {
+        // test_err method_call_missing_argument_list
+        // fn func() {
+        //     foo.bar::<>
+        //     foo.bar::<i32>;
+        // }
+        p.error("expected argument list");
+    }
+    m.complete(p, METHOD_CALL_EXPR)
 }
-let m = lhs.precede(p);
-if !FLOAT_RECOVERY {
-    p.bump(T![.]);
-}
-if p.at_ts(PATH_NAME_REF_KINDS) {
-    name_ref_mod_path(p);
-} else {
-    p.error("expected method name, field name or number");
-}
-generic_args::opt_generic_arg_list_expr(p);
-if p.at(T!['(']) {
-    arg_list(p);
-} else {
-    // emit an error when argument list is missing
-
-    // test_err method_call_missing_argument_list
-    // fn func() {
-    //     foo.bar::<>
-    //     foo.bar::<i32>;
-    // }
-    p.error("expected argument list");
-}
-m.complete(p, METHOD_CALL_EXPR) }
-
-// test field_expr
-// fn foo() {
-//     x.self;
-//     x.Self;
-//     x.foo;
-//     x.0.bar;
-//     x.0.1;
-//     x.0. bar;
-//     x.0();
-// }
-fn field_expr<S: Sink, const FLOAT_RECOVERY: bool>(p: &mut Parser<'_, S>,
-lhs: CompletedMarker,) -> Result<CompletedMarker, CompletedMarker> { if !FLOAT_RECOVERY {
-    assert!(p.at(T![.]));
-}
-let m = lhs.precede(p);
-if !FLOAT_RECOVERY {
-    p.bump(T![.]);
-}
-if p.at_ts(PATH_NAME_REF_OR_INDEX_KINDS) {
-    name_ref_mod_path_or_index(p);
-} else if p.at(FLOAT_NUMBER) {
-    return match p.split_float(m) {
-        (true, m) => {
-            let lhs = m.complete(p, FIELD_EXPR);
-            postfix_dot_expr::<_, true>(p, lhs)
-        }
-        (false, m) => Ok(m.complete(p, FIELD_EXPR)),
-    };
-} else {
-    p.error("expected field name or number");
-}
-Ok(m.complete(p, FIELD_EXPR)) }
 
 // test try_expr
 // fn foo() {
 //     x?;
 // }
 fn try_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedMarker {
-    assert!(p.at(T![?]));
+    assert!(p.at(QUESTION));
     let m = lhs.precede(p);
-    p.bump(T![?]);
+    p.bump(QUESTION);
     m.complete(p, TRY_EXPR)
 }
 
@@ -806,13 +839,35 @@ fn try_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedMa
 //     0x36 as u8 <= 0x37;
 // }
 fn cast_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedMarker {
-    assert!(p.at(T![as]));
+    assert!(p.at(AS_KW));
     let m = lhs.precede(p);
-    p.bump(T![as]);
+    p.bump(AS_KW);
     // Use type_no_bounds(), because cast expressions are not
     // allowed to have bounds. blaze: nor an error union, as `x as u8 | y` is an or.
-    p.with_unions(false, types::type_no_bounds);
+    p.with_unions(false, |p| p.with_cast_type(types::type_no_bounds));
     m.complete(p, CAST_EXPR)
+}
+
+/// Scan each leading attribute once, bounded by the end of the input.
+fn at_named_arg<S: Sink>(p: &Parser<'_, S>) -> bool {
+    let mut offset = 0;
+    while p.nth_at(offset, POUND) && p.nth_at(offset + 1, L_BRACK) {
+        offset += 2;
+        let mut depth = 1usize;
+        while depth != 0 {
+            let kind = p.peek_kind(offset);
+            if kind == EOF {
+                return false;
+            }
+            if kind == L_BRACK {
+                depth += 1;
+            } else if kind == R_BRACK {
+                depth -= 1;
+            }
+            offset += 1;
+        }
+    }
+    p.nth_at(offset, IDENT) && p.nth_at(offset + 1, COLON) && !p.nth_at(offset + 1, COLON2)
 }
 
 // test_err arg_list_recovery
@@ -823,7 +878,7 @@ fn cast_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedM
 //     foo(a, , b);
 // }
 fn arg_list<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at(T!['(']));
+    assert!(p.at(L_PAREN));
     let m = p.start();
     // test arg_with_attr
     // fn main() {
@@ -831,12 +886,29 @@ fn arg_list<S: Sink>(p: &mut Parser<'_, S>) {
     // }
     delimited(
         p,
-        T!['('],
-        T![')'],
-        T![,],
+        L_PAREN,
+        R_PAREN,
+        COMMA,
         || "expected expression".into(),
         EXPR_FIRST,
-        |p| expr(p).is_some(),
+        |p| {
+            if p.blaze_comptime_enabled() && at_named_arg(p) {
+                let field = p.start();
+                attributes::outer_attrs(p);
+                name_ref(p);
+                // Malformed attribute recovery can leave us short of the predicted colon.
+                if p.at(COLON) {
+                    p.bump(COLON);
+                    expr(p);
+                } else {
+                    p.error("expected `:`");
+                }
+                field.complete(p, RECORD_EXPR_FIELD);
+                true
+            } else {
+                expr(p).is_some()
+            }
+        },
     );
     m.complete(p, ARG_LIST);
 }
@@ -852,16 +924,14 @@ fn path_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> (CompletedMarke
     assert!(paths::is_path_start(p));
     let m = p.start();
     paths::expr_path(p);
-    match p.current() {
-        T!['{'] if !r.forbid_structs => {
-            record_expr_field_list(p);
-            (m.complete(p, RECORD_EXPR), BlockLike::NotBlock)
-        }
-        T![!] if !p.at(T![!=]) => {
-            let block_like = items::macro_call_after_excl(p);
-            (m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_EXPR), block_like)
-        }
-        _ => (m.complete(p, PATH_EXPR), BlockLike::NotBlock),
+    if p.at(L_CURLY) && !r.forbid_structs {
+        record_expr_field_list(p);
+        (m.complete(p, RECORD_EXPR), BlockLike::NotBlock)
+    } else if p.at(BANG) && !p.at(NEQ) {
+        let block_like = items::macro_call_after_excl(p);
+        (m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_EXPR), block_like)
+    } else {
+        (m.complete(p, PATH_EXPR), BlockLike::NotBlock)
     }
 }
 
@@ -887,11 +957,11 @@ fn path_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> (CompletedMarke
 /// Where the grammar requires a block (a `fn`, `if`, `while`, `loop`, `unsafe` or `const`
 /// body) it never asks, so those stay blocks under the extension too.
 pub(super) fn at_record_value<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(T!['{'])
+    p.at(L_CURLY)
         && p.records_gate()
         && ((p.nth(1) == IDENT
-            && (p.nth(2) == T![,] || p.nth(2) == T![:] && p.nth(3) != T![:]))
-            || (p.nth(1) == T![.] && p.nth(2) == T![.] && p.nth(3) == T!['}']))
+            && (p.nth(2) == COMMA || p.nth(2) == COLON && p.nth(3) != COLON))
+            || (p.nth(1) == DOT && p.nth(2) == DOT && p.nth(3) == R_CURLY))
 }
 
 // test record_lit
@@ -906,10 +976,10 @@ pub(super) fn at_record_value<S: Sink>(p: &Parser<'_, S>) -> bool {
 //     TupleStruct { 0: 1 };
 // }
 pub(crate) fn record_expr_field_list<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at(T!['{']));
+    assert!(p.at(L_CURLY));
     let m = p.start();
-    p.bump(T!['{']);
-    while !p.at(EOF) && !p.at(T!['}']) {
+    p.bump(L_CURLY);
+    while !p.at(EOF) && !p.at(R_CURLY) {
         let m = p.start();
         // test record_literal_field_with_attr
         // fn main() {
@@ -917,104 +987,97 @@ pub(crate) fn record_expr_field_list<S: Sink>(p: &mut Parser<'_, S>) {
         // }
         attributes::outer_attrs(p);
 
-        match p.current() {
-            IDENT | INT_NUMBER if p.nth_at(1, T![::]) => {
-                // test_err record_literal_missing_ellipsis_recovery
-                // fn main() {
-                //     S { S::default() };
-                //     S { 0::default() };
-                // }
-                m.abandon(p);
-                p.expect(T![..]);
-                expr(p);
-            }
-            IDENT | INT_NUMBER if p.nth_at(1, T![..]) => {
-                // test_err record_literal_before_ellipsis_recovery
-                // fn main() {
-                //     S { field ..S::default() }
-                //     S { 0 ..S::default() }
-                //     S { field .. }
-                //     S { 0 .. }
-                // }
+        let field = matches!(p.current(), IDENT | INT_NUMBER);
+        if field && p.nth_at(1, COLON2) {
+            // test_err record_literal_missing_ellipsis_recovery
+            // fn main() {
+            //     S { S::default() };
+            //     S { 0::default() };
+            // }
+            m.abandon(p);
+            p.expect_token(DOT2);
+            expr(p);
+        } else if field && p.nth_at(1, DOT2) {
+            // test_err record_literal_before_ellipsis_recovery
+            // fn main() {
+            //     S { field ..S::default() }
+            //     S { 0 ..S::default() }
+            //     S { field .. }
+            //     S { 0 .. }
+            // }
+            name_ref_or_index(p);
+            p.error("expected `:`");
+            m.complete(p, RECORD_EXPR_FIELD);
+        } else if field {
+            // test_err record_literal_field_eq_recovery
+            // fn main() {
+            //     S { field = foo }
+            //     S { 0 = foo }
+            // }
+            if p.nth_at(1, COLON) {
                 name_ref_or_index(p);
-                p.error("expected `:`");
-                m.complete(p, RECORD_EXPR_FIELD);
+                p.bump(COLON);
+            } else if p.nth_at(1, EQ) {
+                name_ref_or_index(p);
+                p.err_and_bump("expected `:`");
             }
-            IDENT | INT_NUMBER => {
-                // test_err record_literal_field_eq_recovery
-                // fn main() {
-                //     S { field = foo }
-                //     S { 0 = foo }
-                // }
-                if p.nth_at(1, T![:]) {
-                    name_ref_or_index(p);
-                    p.bump(T![:]);
-                } else if p.nth_at(1, T![=]) {
-                    name_ref_or_index(p);
-                    p.err_and_bump("expected `:`");
-                }
+            expr(p);
+            m.complete(p, RECORD_EXPR_FIELD);
+        } else if p.at(DOT2) {
+            m.abandon(p);
+            p.bump(DOT2);
+
+            // test destructuring_assignment_struct_rest_pattern
+            // fn foo() {
+            //     S { .. } = S {};
+            // }
+
+            // test struct_initializer_with_defaults
+            // fn foo() {
+            //     let _s = S { .. };
+            // }
+
+            // We permit `.. }` on the left-hand side of a destructuring assignment
+            // or defaults values.
+            if !p.at(R_CURLY) {
+                // Under `#![blaze::records]`, record literals permit multiple comma-separated
+                // `..expr` spreads and explicit fields in any order (`.{ ..a, ..b, c: 3 }`),
+                // while plain Rust FRU (`S { ..x, }`) and bare `..` followed by `,` keep
+                // their exact existing diagnostic.
+                let allow_comma = p.records_gate() && !p.at(COMMA);
                 expr(p);
-                m.complete(p, RECORD_EXPR_FIELD);
-            }
-            T![.] if p.at(T![..]) => {
-                m.abandon(p);
-                p.bump(T![..]);
 
-                // test destructuring_assignment_struct_rest_pattern
-                // fn foo() {
-                //     S { .. } = S {};
-                // }
+                if p.at(COMMA) && !allow_comma {
+                    // test_err comma_after_functional_update_syntax
+                    // fn foo() {
+                    //     S { ..x, };
+                    //     S { ..x, a: 0 }
+                    // }
 
-                // test struct_initializer_with_defaults
-                // fn foo() {
-                //     let _s = S { .. };
-                // }
+                    // test_err comma_after_default_values_syntax
+                    // fn foo() {
+                    //     S { .., };
+                    //     S { .., a: 0 }
+                    // }
 
-                // We permit `.. }` on the left-hand side of a destructuring assignment
-                // or defaults values.
-                if !p.at(T!['}']) {
-                    // Under `#![blaze::records]`, record literals permit multiple comma-separated
-                    // `..expr` spreads and explicit fields in any order (`.{ ..a, ..b, c: 3 }`),
-                    // while plain Rust FRU (`S { ..x, }`) and bare `..` followed by `,` keep
-                    // their exact existing diagnostic.
-                    let allow_comma = p.records_gate() && !p.at(T![,]);
-                    expr(p);
-
-                    if p.at(T![,]) && !allow_comma {
-                        // test_err comma_after_functional_update_syntax
-                        // fn foo() {
-                        //     S { ..x, };
-                        //     S { ..x, a: 0 }
-                        // }
-
-                        // test_err comma_after_default_values_syntax
-                        // fn foo() {
-                        //     S { .., };
-                        //     S { .., a: 0 }
-                        // }
-
-                        // Do not bump, so we can support additional fields after this comma.
-                        p.error("cannot use a comma after the base struct");
-                    }
+                    // Do not bump, so we can support additional fields after this comma.
+                    p.error("cannot use a comma after the base struct");
                 }
             }
-            T!['{'] => {
-                error_block(p, "expected a field");
-                m.abandon(p);
-            }
-            T!['}'] => {
-                p.error("expected identifier");
-                m.abandon(p);
-            }
-            _ => {
-                p.err_and_bump("expected identifier");
-                m.abandon(p);
-            }
+        } else if p.at(L_CURLY) {
+            error_block(p, "expected a field");
+            m.abandon(p);
+        } else if p.at(R_CURLY) {
+            p.error("expected identifier");
+            m.abandon(p);
+        } else {
+            p.err_and_bump("expected identifier");
+            m.abandon(p);
         }
-        if !p.at(T!['}']) {
-            p.expect(T![,]);
+        if !p.at(R_CURLY) {
+            p.expect_token(COMMA);
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(R_CURLY);
     m.complete(p, RECORD_EXPR_FIELD_LIST);
 }

@@ -6,82 +6,295 @@
 //! functions are exact this way (f64 has more than twice f32's precision plus two bits).
 //!
 //! The vector forms widen with `cast`, run the f64 lane form, and narrow with `cast`: the same
-//! two IEEE conversions per lane as the scalar form, so the same bits.
+//! two IEEE conversions per lane as the scalar form. Fix NaN bits after narrowing, since
+//! conversions can change their payload or sign. Sign operations stay in f32 throughout.
 
-use core::simd::{Simd, num::SimdFloat};
+use core::simd::{Select, Simd, num::SimdFloat};
 
 use crate::fns;
 
-macro_rules! unary_f32 {
-    ($($name:ident => $f64:ident, $lanes:ident;)*) => {$(
-        #[doc = concat!("`", stringify!($f64), "` on f32 (see the module).")]
-        #[inline]
-        pub fn $name(x: f32) -> f32 {
-            // The one rounding to f32 is the method.
-            fns::$f64::<f64>(f64::from(x)) as f32
-        }
+const QUIET_NAN: f32 = f32::from_bits(0x7fc0_0000);
 
-        #[doc = concat!("`", stringify!($name), "` on each lane, the same bits as the scalar form.")]
-        #[inline]
-        pub fn $lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
-            fns::$f64::<Simd<f64, N>>(x.cast::<f64>()).cast::<f32>()
-        }
-    )*};
+#[inline]
+fn canonical(x: f32) -> f32 {
+    if x.is_nan() { QUIET_NAN } else { x }
 }
 
-macro_rules! binary_f32 {
-    ($($name:ident => $f64:ident, $lanes:ident;)*) => {$(
-        #[doc = concat!("`", stringify!($f64), "` on f32 (see the module).")]
-        #[inline]
-        pub fn $name(a: f32, b: f32) -> f32 {
-            fns::$f64::<f64>(f64::from(a), f64::from(b)) as f32
-        }
-
-        #[doc = concat!("`", stringify!($name), "` on each lane, the same bits as the scalar form.")]
-        #[inline]
-        pub fn $lanes<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>) -> Simd<f32, N> {
-            fns::$f64::<Simd<f64, N>>(a.cast::<f64>(), b.cast::<f64>()).cast::<f32>()
-        }
-    )*};
+#[inline]
+fn round_to_single<const N: usize>(values: Simd<f64, N>) -> Simd<f32, N> {
+    let x = values.cast::<f32>();
+    x.is_nan().select(Simd::splat(QUIET_NAN), x)
 }
 
-unary_f32! {
-    sqrtf => sqrt, sqrtf_lanes;
-    floorf => floor, floorf_lanes;
-    ceilf => ceil, ceilf_lanes;
-    roundf => round, roundf_lanes;
-    truncf => trunc, truncf_lanes;
-    absf => abs, absf_lanes;
-    sinf => sin, sinf_lanes;
-    cosf => cos, cosf_lanes;
-    tanf => tan, tanf_lanes;
-    asinf => asin, asinf_lanes;
-    acosf => acos, acosf_lanes;
-    atanf => atan, atanf_lanes;
-    expf => exp, expf_lanes;
-    exp2f => exp2, exp2f_lanes;
-    lnf => ln, lnf_lanes;
-    log2f => log2, log2f_lanes;
-    cbrtf => cbrt, cbrtf_lanes;
+#[inline]
+fn round_scalar(x: f64) -> f32 {
+    let [value] = round_to_single(Simd::from_array([x])).to_array();
+    value
 }
 
-binary_f32! {
-    atan2f => atan2, atan2f_lanes;
-    powf => pow, powf_lanes;
-    hypotf => hypot, hypotf_lanes;
-    copysignf => copysign, copysignf_lanes;
+/// `sqrt` on f32.
+#[inline]
+pub fn sqrtf(x: f32) -> f32 {
+    round_scalar(fns::sqrt(f64::from(x)))
+}
+
+/// `sqrtf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn sqrtf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::sqrt(x.cast::<f64>()))
+}
+
+/// `floor` on f32.
+#[inline]
+pub fn floorf(x: f32) -> f32 {
+    round_scalar(fns::floor(f64::from(x)))
+}
+
+/// `floorf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn floorf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::floor(x.cast::<f64>()))
+}
+
+/// `ceil` on f32.
+#[inline]
+pub fn ceilf(x: f32) -> f32 {
+    round_scalar(fns::ceil(f64::from(x)))
+}
+
+/// `ceilf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn ceilf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::ceil(x.cast::<f64>()))
+}
+
+/// `round` on f32.
+#[inline]
+pub fn roundf(x: f32) -> f32 {
+    round_scalar(fns::round(f64::from(x)))
+}
+
+/// `roundf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn roundf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::round(x.cast::<f64>()))
+}
+
+/// `trunc` on f32.
+#[inline]
+pub fn truncf(x: f32) -> f32 {
+    round_scalar(fns::trunc(f64::from(x)))
+}
+
+/// `truncf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn truncf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::trunc(x.cast::<f64>()))
+}
+
+/// `sin` on f32.
+#[inline]
+pub fn sinf(x: f32) -> f32 {
+    round_scalar(fns::sin(f64::from(x)))
+}
+
+/// `sinf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn sinf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::sin(x.cast::<f64>()))
+}
+
+/// `cos` on f32.
+#[inline]
+pub fn cosf(x: f32) -> f32 {
+    round_scalar(fns::cos(f64::from(x)))
+}
+
+/// `cosf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn cosf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::cos(x.cast::<f64>()))
+}
+
+/// `tan` on f32.
+#[inline]
+pub fn tanf(x: f32) -> f32 {
+    round_scalar(fns::tan(f64::from(x)))
+}
+
+/// `tanf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn tanf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::tan(x.cast::<f64>()))
+}
+
+/// `asin` on f32.
+#[inline]
+pub fn asinf(x: f32) -> f32 {
+    round_scalar(fns::asin(f64::from(x)))
+}
+
+/// `asinf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn asinf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::asin(x.cast::<f64>()))
+}
+
+/// `acos` on f32.
+#[inline]
+pub fn acosf(x: f32) -> f32 {
+    round_scalar(fns::acos(f64::from(x)))
+}
+
+/// `acosf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn acosf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::acos(x.cast::<f64>()))
+}
+
+/// `atan` on f32.
+#[inline]
+pub fn atanf(x: f32) -> f32 {
+    round_scalar(fns::atan(f64::from(x)))
+}
+
+/// `atanf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn atanf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::atan(x.cast::<f64>()))
+}
+
+/// `exp` on f32.
+#[inline]
+pub fn expf(x: f32) -> f32 {
+    round_scalar(fns::exp(f64::from(x)))
+}
+
+/// `expf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn expf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::exp(x.cast::<f64>()))
+}
+
+/// `exp2` on f32.
+#[inline]
+pub fn exp2f(x: f32) -> f32 {
+    round_scalar(fns::exp2(f64::from(x)))
+}
+
+/// `exp2f` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn exp2f_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::exp2(x.cast::<f64>()))
+}
+
+/// `ln` on f32.
+#[inline]
+pub fn lnf(x: f32) -> f32 {
+    round_scalar(fns::ln(f64::from(x)))
+}
+
+/// `lnf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn lnf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::ln(x.cast::<f64>()))
+}
+
+/// `log2` on f32.
+#[inline]
+pub fn log2f(x: f32) -> f32 {
+    round_scalar(fns::log2(f64::from(x)))
+}
+
+/// `log2f` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn log2f_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::log2(x.cast::<f64>()))
+}
+
+/// `cbrt` on f32.
+#[inline]
+pub fn cbrtf(x: f32) -> f32 {
+    round_scalar(fns::cbrt(f64::from(x)))
+}
+
+/// `cbrtf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn cbrtf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::cbrt(x.cast::<f64>()))
+}
+
+/// `atan2` on f32.
+#[inline]
+pub fn atan2f(a: f32, b: f32) -> f32 {
+    round_scalar(fns::atan2(f64::from(a), f64::from(b)))
+}
+
+/// `atan2f` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn atan2f_lanes<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::atan2(a.cast::<f64>(), b.cast::<f64>()))
+}
+
+/// `pow` on f32.
+#[inline]
+pub fn powf(a: f32, b: f32) -> f32 {
+    round_scalar(fns::pow(f64::from(a), f64::from(b)))
+}
+
+/// `powf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn powf_lanes<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::pow(a.cast::<f64>(), b.cast::<f64>()))
+}
+
+/// `hypot` on f32.
+#[inline]
+pub fn hypotf(a: f32, b: f32) -> f32 {
+    round_scalar(fns::hypot(f64::from(a), f64::from(b)))
+}
+
+/// `hypotf` on each lane, the same bits as the scalar form.
+#[inline]
+pub fn hypotf_lanes<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>) -> Simd<f32, N> {
+    round_to_single(fns::hypot(a.cast::<f64>(), b.cast::<f64>()))
+}
+
+/// Clear only the sign bit, including on NaNs.
+#[inline]
+pub fn absf(x: f32) -> f32 {
+    x.abs()
+}
+
+/// Clear only the sign bit in each lane.
+#[inline]
+pub fn absf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    x.abs()
+}
+
+/// Copy only the sign bit, including from NaNs.
+#[inline]
+pub fn copysignf(a: f32, b: f32) -> f32 {
+    a.copysign(b)
+}
+
+/// Copy only the sign bit in each lane.
+#[inline]
+pub fn copysignf_lanes<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>) -> Simd<f32, N> {
+    a.copysign(b)
 }
 
 /// `x * a + b` rounded once, in f32: IEEE 754's f32 `fusedMultiplyAdd`, only where a caller asks
 /// for it by this name.
 #[inline]
 pub fn mul_addf(x: f32, a: f32, b: f32) -> f32 {
-    core::f32::math::mul_add(x, a, b)
+    canonical(core::f32::math::mul_add(x, a, b))
 }
 
 /// `(sin x, cos x)` on f32.
 #[inline]
 pub fn sin_cosf(x: f32) -> (f32, f32) {
     let (s, c) = fns::sin_cos::<f64>(f64::from(x));
-    (s as f32, c as f32)
+    let [s, c] = round_to_single(Simd::from_array([s, c])).to_array();
+    (s, c)
 }

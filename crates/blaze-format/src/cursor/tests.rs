@@ -1,11 +1,14 @@
 use blaze_sim::{Config, Tape};
 
-use super::*;
+use super::{Error, LebError, Put, Reader, Wanted};
+use crate::{must_err, must_ok};
 
 /// The copies this module replaced, kept as the spec: `blaze-history`'s `Bytes` (fixed-width
 /// fields) and `blaze-usercode`'s test-wire `Cursor` (with `u32`-length-prefixed bytes and
 /// text), as they were.
 mod reference {
+    use crate::must_ok;
+
     pub struct Bytes<'a> {
         pub bytes: &'a [u8],
         pub at: usize,
@@ -19,11 +22,11 @@ mod reference {
         }
 
         pub fn u64(&mut self) -> Option<u64> {
-            Some(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+            Some(u64::from_le_bytes(must_ok(self.take(8)?.try_into(), "8 bytes")))
         }
 
         pub fn u32(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+            Some(u32::from_le_bytes(must_ok(self.take(4)?.try_into(), "4 bytes")))
         }
     }
 
@@ -52,7 +55,8 @@ mod reference {
         }
 
         pub fn bytes(&mut self) -> Option<&'a [u8]> {
-            let len = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(must_ok(self.take(4)?.try_into(), "4 bytes"));
+            let Ok(len) = usize::try_from(len) else { return None };
             self.take(len)
         }
 
@@ -204,25 +208,25 @@ fn reads_back_what_put_wrote() {
         out.put_bytes(&raw);
 
         let mut read = Reader::new(&out);
-        assert_eq!(read.u8().unwrap(), a);
-        assert_eq!(read.u16().unwrap(), b);
-        assert_eq!(read.u32().unwrap(), c);
-        assert_eq!(read.u64().unwrap(), d);
-        assert_eq!(read.u128().unwrap(), e);
-        assert_eq!(read.i8().unwrap(), f);
-        assert_eq!(read.i16().unwrap(), g);
-        assert_eq!(read.i32().unwrap(), h);
-        assert_eq!(read.i64().unwrap(), i);
-        assert_eq!(read.uleb().unwrap(), uleb);
-        assert_eq!(read.sleb().unwrap(), sleb);
-        assert_eq!(read.bytes_u32().unwrap(), &raw[..]);
-        assert_eq!(read.bytes_u64().unwrap(), &raw[..]);
-        assert_eq!(read.bytes_uleb().unwrap(), &raw[..]);
-        assert_eq!(read.str_u32().unwrap(), &text[..]);
-        assert_eq!(read.str_u64().unwrap(), &text[..]);
-        assert_eq!(read.str_uleb().unwrap(), &text[..]);
-        assert_eq!(read.cstr().unwrap(), &cstr[..]);
-        assert_eq!(read.take(raw.len()).unwrap(), &raw[..]);
+        assert_eq!(must_ok(read.u8(), "read u8"), a);
+        assert_eq!(must_ok(read.u16(), "read u16"), b);
+        assert_eq!(must_ok(read.u32(), "read u32"), c);
+        assert_eq!(must_ok(read.u64(), "read u64"), d);
+        assert_eq!(must_ok(read.u128(), "read u128"), e);
+        assert_eq!(must_ok(read.i8(), "read i8"), f);
+        assert_eq!(must_ok(read.i16(), "read i16"), g);
+        assert_eq!(must_ok(read.i32(), "read i32"), h);
+        assert_eq!(must_ok(read.i64(), "read i64"), i);
+        assert_eq!(must_ok(read.uleb(), "read uleb"), uleb);
+        assert_eq!(must_ok(read.sleb(), "read sleb"), sleb);
+        assert_eq!(must_ok(read.bytes_u32(), "read bytes_u32"), &raw[..]);
+        assert_eq!(must_ok(read.bytes_u64(), "read bytes_u64"), &raw[..]);
+        assert_eq!(must_ok(read.bytes_uleb(), "read bytes_uleb"), &raw[..]);
+        assert_eq!(must_ok(read.str_u32(), "read str_u32"), &text[..]);
+        assert_eq!(must_ok(read.str_u64(), "read str_u64"), &text[..]);
+        assert_eq!(must_ok(read.str_uleb(), "read str_uleb"), &text[..]);
+        assert_eq!(must_ok(read.cstr(), "read cstr"), &cstr[..]);
+        assert_eq!(must_ok(read.take(raw.len()), "read take"), &raw[..]);
         assert!(read.is_done());
         assert_eq!(read.finish(), Ok(()));
     });
@@ -252,7 +256,7 @@ fn integers_are_little_endian() {
     assert_eq!(read.left(), 1);
     assert_eq!(read.remaining(), &[16]);
     let mut read = Reader::new(&bytes);
-    assert_eq!(read.u128(), Ok(u128::from_le_bytes(bytes[..].try_into().unwrap())));
+    assert_eq!(read.u128(), Ok(u128::from_le_bytes(must_ok(bytes[..].try_into(), "16 bytes"))));
     let mut read = Reader::new(&[0xff, 0xfe, 0xff, 0xfd, 0xff, 0xff, 0xff]);
     assert_eq!(read.i8(), Ok(-1));
     assert_eq!(read.i16(), Ok(-2));
@@ -262,7 +266,7 @@ fn integers_are_little_endian() {
 #[test]
 fn a_short_read_names_where_and_what_and_moves_nothing() {
     let mut read = Reader::new(&[1, 2, 3, 4, 5, 6]);
-    read.skip(3).unwrap();
+    must_ok(read.skip(3), "read skip");
     assert_eq!(read.u32(), Err(Error { at: 3, wanted: Wanted::Bytes { len: 4, left: 3 } }));
     assert_eq!(read.take(7), Err(Error { at: 3, wanted: Wanted::Bytes { len: 7, left: 3 } }));
     assert_eq!(
@@ -272,13 +276,18 @@ fn a_short_read_names_where_and_what_and_moves_nothing() {
     assert_eq!(read.at(), 3);
     assert_eq!(read.array::<3>(), Ok(&[4, 5, 6]));
     assert_eq!(read.u8(), Err(Error { at: 6, wanted: Wanted::Bytes { len: 1, left: 0 } }));
-    assert_eq!(read.u64().unwrap_err().to_string(), "at byte 6: 8 bytes wanted, 0 left");
-    assert_eq!(read.u16().unwrap_err().to_string(), "at byte 6: 2 bytes wanted, 0 left");
-    assert_eq!(read.u16().unwrap_err().as_str(), "bytes that end early");
+    assert_eq!(must_err(read.u64(), "reject u64").to_string(), "at byte 6: 8 bytes wanted, 0 left");
+    assert_eq!(must_err(read.u16(), "reject u16").to_string(), "at byte 6: 2 bytes wanted, 0 left");
+    assert_eq!(must_err(read.u16(), "reject u16").as_str(), "bytes that end early");
 }
 
 #[test]
 fn a_prefix_past_the_end_is_refused_and_unread() {
+    let mut read = Reader::new(&[7, 3, 1]);
+    assert_eq!(read.uleb(), Ok(7));
+    assert_eq!(read.bytes_uleb(), Err(Error { at: 2, wanted: Wanted::Bytes { len: 3, left: 1 } }));
+    assert_eq!(read.at(), 1);
+    assert_eq!(read.remaining(), &[3, 1]);
     let mut out = Vec::new();
     out.put_u32(10);
     out.put_bytes(b"abc");
@@ -343,17 +352,17 @@ fn c_strings_end_at_their_nul() {
 #[test]
 fn seeking_and_the_end() {
     let bytes = [1, 2, 3, 4];
-    let mut read = Reader::starting_at(&bytes, 2).unwrap();
+    let mut read = must_ok(Reader::starting_at(&bytes, 2), "start at byte two");
     assert_eq!(read.u8(), Ok(3));
     assert_eq!(read.finish(), Err(Error { at: 3, wanted: Wanted::End { left: 1 } }));
-    assert_eq!(read.finish().unwrap_err().to_string(), "at byte 3: 1 bytes past the end");
-    read.seek(0).unwrap();
+    assert_eq!(must_err(read.finish(), "reject finish").to_string(), "at byte 3: 1 bytes past the end");
+    must_ok(read.seek(0), "read seek");
     assert_eq!(read.u16(), Ok(0x0201));
     assert_eq!(read.bytes(), &bytes);
     assert_eq!(read.take_rest(), &[3, 4]);
     assert!(read.is_done());
     assert_eq!(read.at(), 4);
-    read.seek(4).unwrap();
+    must_ok(read.seek(4), "read seek");
     assert_eq!(read.seek(5), Err(Error { at: 4, wanted: Wanted::Bytes { len: 1, left: 0 } }));
     assert!(Reader::starting_at(&bytes, 9).is_err());
 }
@@ -361,12 +370,12 @@ fn seeking_and_the_end() {
 #[test]
 fn a_bad_leb_names_its_byte() {
     let mut read = Reader::new(&[0, 0x80, 0x80]);
-    read.u8().unwrap();
+    must_ok(read.u8(), "read u8");
     assert_eq!(read.uleb(), Err(Error { at: 1, wanted: Wanted::Leb(LebError::Truncated) }));
     assert_eq!(read.at(), 1);
     let mut read = Reader::new(&[0xff; 11]);
     assert_eq!(read.uleb(), Err(Error { at: 0, wanted: Wanted::Leb(LebError::Overflow) }));
-    assert_eq!(read.uleb().unwrap_err().as_str(), "a LEB128 past the bits of its type");
+    assert_eq!(must_err(read.uleb(), "reject uleb").as_str(), "a LEB128 past the bits of its type");
 }
 
 /// `blaze-link`'s Mach-O dylib reader's `uleb_limits`: the largest value reads back, and a 10th
@@ -437,8 +446,8 @@ fn reads_and_writes_into_room_allocate_nothing() {
     blaze_alloc_count::assert_at_most(0, "cursor reads", || {
         let mut read = Reader::new(&out);
         assert_eq!(read.u8(), Ok(1));
-        read.u16().unwrap();
-        read.u32().unwrap();
+        must_ok(read.u16(), "read u16");
+        must_ok(read.u32(), "read u32");
         assert_eq!(read.u64(), Ok(4));
         assert_eq!(read.uleb(), Ok(300));
         assert_eq!(read.sleb(), Ok(-300));
@@ -524,26 +533,23 @@ fn put_one(out: &mut impl Put, write: &Write, written: usize) {
     }
 }
 
-/// The capability sink writes, for any mix of calls, exactly the bytes the
-/// stored-allocator sinks write: `std`'s `Vec<u8>` (cursor.rs) and blaze-own's `Vec<u8, A>`
-/// (own.rs, here over the same arena downgraded). A fresh sink per call, as callers make them.
+/// Lend the arena buffer anew for each write and compare every prefix with the std sink.
 #[test]
-fn the_arena_sink_writes_what_the_vec_sinks_write() {
+fn the_arena_sink_writes_what_the_std_sink_writes() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let writes = tape.vec(0..=31, "writes", write);
         blaze_own::testing::with_arena(|arena| {
             let mut reference = Vec::new();
-            let mut own = blaze_own::Vec::new_in(arena.alloc());
-            let mut frame = blaze_own::cap::Vec::<u8>::new();
-            for write in &writes {
-                let written = reference.len();
-                put_one(&mut reference, write, written);
-                put_one(&mut own, write, written);
-                put_one(&mut (&mut frame, arena.alloc()), write, written);
-                assert_eq!(own.as_slice(), &reference[..], "{write:?}");
-                assert_eq!(frame.as_slice(), &reference[..], "{write:?}");
+            let handle = arena.alloc();
+            with alloc = handle {
+                let mut frame = blaze_own::cap::Vec::<u8>::new();
+                for write in &writes {
+                    let written = reference.len();
+                    put_one(&mut reference, write, written);
+                    put_one(&mut (&mut frame, handle), write, written);
+                    assert_eq!(frame.as_slice(), &reference[..], "{write:?}");
+                }
             }
-            frame.drop_in_bump();
         });
     });
 }

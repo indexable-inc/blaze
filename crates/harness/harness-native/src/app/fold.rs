@@ -58,9 +58,7 @@ fn content_share(x: f32, lead: f32) -> f32 {
 fn shape(row: EntityView<'_>, f: RowFold, look: FoldIn) {
     let x = f.spring.x.clamp(0.0, 1.0);
     let h = f.h * x;
-    if let Some(mut s) = row.try_cloned::<&Size>()
-        && (s.h.value - h).abs() > 0.01
-    {
+    if let Some(mut s) = row.try_cloned::<&Size>().filter(|s| (s.h.value - h).abs() > 0.01) {
         s.h = Sizing::fixed(h);
         row.set(s);
     }
@@ -164,7 +162,7 @@ impl TreeFold {
         for (i, r) in self.prev.iter().enumerate() {
             if let Some(l) = self.leaving.get(&r.0) {
                 let after =
-                    self.prev[..i].iter().rev().find_map(|p| out.iter().position(|o| o.0 == p.0));
+                    self.prev.iter().take(i).rev().find_map(|p| out.iter().position(|o| o.0 == p.0));
                 let at = after.map_or(0, |a| a + 1);
                 if !out.iter().any(|o| o.0 == l.0) {
                     out.insert(at, l.clone());
@@ -223,7 +221,7 @@ impl App {
             .with((model::Kind::id(), flecs::Wildcard::ID))
             .without(FoldRead::id())
             .build()
-            .each_entity(|e, ()| fresh.push(*e.id()));
+            .each_entity(|e, ()| fresh.push(e.id().0));
         if fresh.is_empty() {
             return;
         }
@@ -245,12 +243,14 @@ impl App {
         let o = w.entity_from_id(e);
         let fold = !model::folded(o);
         let mut targets = vec![e];
-        if all && let Some(p) = o.parent() {
-            p.each_child(|c| {
-                if *c.id() != e && has_kids(c) {
-                    targets.push(*c.id());
-                }
-            });
+        if all {
+            if let Some(p) = o.parent() {
+                p.each_child(|c| {
+                    if c.id().0 != e && has_kids(c) {
+                        targets.push(c.id().0);
+                    }
+                });
+            }
         }
         let a = self.shared;
         let mut saved = crate::prefs::object("folds", a);
@@ -271,9 +271,9 @@ impl App {
         let w = self.world.world_ref();
         let Some(s) = self.selected().map(|s| w.entity_from_id(s)) else { return };
         if has_kids(s) && !model::folded(s) {
-            self.toggle_fold_of(*s.id(), all);
+            self.toggle_fold_of(s.id().0, all);
         } else if let Some(p) = s.parent().filter(|p| p.target(model::Kind::id(), 0).is_some()) {
-            self.select(Some(*p.id()));
+            self.select(Some(p.id().0));
         }
     }
 
@@ -282,7 +282,7 @@ impl App {
         let w = self.world.world_ref();
         let Some(s) = self.selected().map(|s| w.entity_from_id(s)) else { return };
         if has_kids(s) && model::folded(s) {
-            self.toggle_fold_of(*s.id(), all);
+            self.toggle_fold_of(s.id().0, all);
         }
     }
 }
@@ -290,7 +290,7 @@ impl App {
 /// Whether `e` has live rows under it in the tree (the model's `has_live_kids`): what its chevron folds, so a row whose
 /// children have all finished shows none.
 pub fn has_kids(e: EntityView<'_>) -> bool {
-    model::has_live_kids(e.world(), *e.id())
+    model::has_live_kids(e.world(), e.id().0)
 }
 
 /// The key an object's fold is kept by across launches: its daemon session (`s14`) or its run (`r12`).
@@ -318,8 +318,8 @@ mod tests {
     /// Headless: the scene's hn.Selection, layout, motion and this fold's own step and animate, frame by frame. It failed
     /// when the pill showed on a row still growing in (a sliver under the words).
     #[test]
-    fn the_pill_never_squeezes_under_its_row_words() {
-        let world = super::super::scene_world().unwrap_or_else(|e| panic!("{e}"));
+    fn the_pill_never_squeezes_under_its_row_words() -> Result<(), String> {
+        let world = super::super::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_motion::install(w);
@@ -342,51 +342,52 @@ mod tests {
         let select = |r: View<'_>| {
             r.child("hn.Selection").named("pill");
         };
-        let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().expect("laid out");
-        let words = |r: View<'_>| laid(r.part("name").expect("the row's words"));
-        fn pill(r: View<'_>) -> View<'_> {
-            r.part("pill").expect("the row's pill")
+        let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().ok_or("missing layout");
+        let words = |r: View<'_>| laid(r.part("name").ok_or("missing row words")?);
+        fn pill(r: View<'_>) -> Result<View<'_>, &'static str> {
+            r.part("pill").ok_or("missing row pill")
         }
-        let plate = |r: View<'_>| laid(pill(r).part("plate").expect("the pill's plate"));
-        let seen = |r: View<'_>| pill(r).entity().try_cloned::<&Pose>().is_none_or(|p| p.fade < 1.0);
+        let plate = |r: View<'_>| laid(pill(r)?.part("plate").ok_or("missing pill plate")?);
+        let seen = |r: View<'_>| pill(r).map(|p| p.entity().try_cloned::<&Pose>().map_or(true, |pose| pose.fade < 1.0));
         // One frame as App::frame runs it (the fold, then layout and motion); a pill that shows holds its row's words.
         // Whether anything still moves.
-        let frame = |sel: View<'_>| {
+        let frame = |sel: View<'_>| -> Result<bool, &'static str> {
             let (_, folding) = step(tree.entity(), dt);
             world.get::<&mut Clock>(|c| c.time += dt);
             world.progress_time(dt);
-            let (d, t) = (plate(sel), words(sel));
-            if seen(sel) {
+            let (d, t) = (plate(sel)?, words(sel)?);
+            if seen(sel)? {
                 assert!(d.y <= t.y && d.y + d.h >= t.y + t.h, "the pill {d:?} shows without holding its row's words {t:?}");
             }
-            folding
+            Ok(folding)
         };
         let session = row("o1", 30.0, 16.0);
         let run = row("o2", 24.0, 15.0);
         select(session);
         for _ in 0..30 {
-            frame(session);
+            frame(session)?;
         }
         // Cmd-N: a new session's row comes (unfolding from nothing) and takes the selection.
-        session.part("pill").expect("o1's pill").entity().destruct();
+        pill(session)?.entity().destruct();
         let new = row("o3", 30.0, 16.0);
         select(new);
         let mut fold = TreeFold::default();
         fold.entering.insert("o3".to_owned());
         fold.animate(tree.entity(), crate::look::fold_in(w));
         assert!(new.entity().has(RowFold::id()) && new.entity().has(Settling::id()), "the new row folds in");
-        assert!(!seen(new), "the pill is hidden while its row opens");
+        assert!(!seen(new)?, "the pill is hidden while its row opens");
         let mut frames = 0;
-        while frame(new) {
+        while frame(new)? {
             frames += 1;
             assert!(frames < 240, "Cmd-N never settles");
         }
-        assert!(seen(new), "the pill shows once the row has opened");
+        assert!(seen(new)?, "the pill shows once the row has opened");
         // Up: to the run's row above it, shorter: the pill is there in the same frame.
-        new.part("pill").expect("o3's pill").entity().destruct();
+        pill(new)?.entity().destruct();
         select(run);
-        frame(run);
-        let (d, t) = (plate(run), words(run));
-        assert!(seen(run) && d.y <= t.y && d.y + d.h >= t.y + t.h, "the pill is not on the run's row at once: {d:?} {t:?}");
+        frame(run)?;
+        let (d, t) = (plate(run)?, words(run)?);
+        assert!(seen(run)? && d.y <= t.y && d.y + d.h >= t.y + t.h, "the pill is not on the run's row at once: {d:?} {t:?}");
+        Ok(())
     }
 }

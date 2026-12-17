@@ -2,7 +2,7 @@
 //! `x.[f]`, bounded `for<F: ..>` binders in where clauses and `const static { .. }` blocks. The parser takes them in every
 //! crate; hir-def lowering refuses them without the feature.
 
-use super::{has_run, parse_lines};
+use super::{clean, has_run, parse_lines};
 use crate::{BlazeEdition, Edition, Extensions, LexedStr, StrStep, Tokens, TopEntryPoint};
 
 fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions) -> (Vec<String>, Vec<String>) {
@@ -19,12 +19,6 @@ fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions) -
         StrStep::Exit => {}
     });
     (tree, errors)
-}
-
-fn clean(text: &str) -> Vec<String> {
-    let (tree, errors) = parse_lines(text, Edition::CURRENT);
-    assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
-    tree
 }
 
 /// The tree of `text` without the tokens of `drop`, which are each one token and one space.
@@ -257,6 +251,22 @@ fn comptime_for_in_impl_blocks_and_interp_idents_are_blaze_edition_gated() {
         let (tree, plain_errors) = parse_with_extensions(plain, edition, Extensions::NONE);
         assert!(plain_errors.is_empty(), "{edition:?}: {plain_errors:#?}");
         assert!(!tree.iter().any(|it| it == "COMPTIME_KW \"comptime\""), "{tree:#?}");
+    }
+}
+
+#[test]
+fn nested_comptime_functions_and_records_obey_the_recursion_limit() {
+    // `comptime` remains a path before a record literal.
+    for (open, leaf) in [("comptime fn f() { ", ""), ("comptime { value: ", "0")] {
+        for depth in [2, 512] {
+            let src = format!("fn outer() {{ {}{leaf}{} }}", open.repeat(depth), "}".repeat(depth));
+            let (_, errors) = parse_with_extensions(&src, Edition::Edition2024, Extensions::BLAZE_2027);
+            if depth == 2 {
+                assert!(errors.is_empty(), "{src}: {errors:?}");
+            } else {
+                assert!(errors.iter().any(|e| e == "recursion limit exceeded"), "{open}");
+            }
+        }
     }
 }
 

@@ -15,6 +15,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as `tests/front2_args_inline.rs`.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::head_record::{HeadAt, HeadRef, decode, encode, from_store};
@@ -292,7 +293,7 @@ fn main() {}
 "#;
 
 fn toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -300,7 +301,7 @@ fn toolchain() -> Toolchain {
 fn findings() -> Vec<(String, Result<Vec<(String, String)>, String>)> {
     let tc = toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate {
         name: "hello_world",
         dir: "/hello-world/",
@@ -313,7 +314,7 @@ fn findings() -> Vec<(String, Result<Vec<(String, String)>, String>)> {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(Alloc::global());
     let mut out = Vec::new();
@@ -406,7 +407,7 @@ fn cost_contract_violations_are_reported_with_clear_messages() {
 fn cost_contracts_survive_head_record_round_trip() {
     let tc = toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate {
         name: "hello_world",
         dir: "/hello-world/",
@@ -419,7 +420,7 @@ fn cost_contracts_survive_head_record_round_trip() {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut front = Front2::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, Alloc::global());
 

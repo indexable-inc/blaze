@@ -24,6 +24,7 @@
 //! THE CONTROL (rule 23), `a_planted_abi_is_caught`: the lazy side's `fn_abi` answer for one
 //! key is flipped; the comparison must see that very question differ.
 
+use crate::test_assert::Must;
 #[path = "../front_equal/asked.rs"]
 mod asked;
 #[path = "../front_equal/fixtures.rs"]
@@ -71,7 +72,7 @@ struct World {
 }
 
 fn world() -> World {
-    let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     World { frame, a: erased.handle() }
 }
@@ -83,7 +84,7 @@ fn builder(overflow: OverflowChecks) -> Builder {
         settings: Settings::baseline(overflow, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -182,7 +183,7 @@ impl Total {
 /// `v`'s text, its first line only (a refusal's later lines are its detail).
 fn first_line<'a>(a: Alloc<'a>, v: &impl Display) -> Covariant<'a, String> {
     let mut all = Covariant::new(String::new(), a);
-    write!(all, "{v}").expect(WRITES);
+    write!(all, "{v}").must(WRITES);
     let end = all.as_str().lines().next().map_or(0, str::len);
     all.truncate(end);
     all
@@ -238,7 +239,7 @@ fn compare_logs(program: &str, whole: &[Entry<'_>], lazy: &[Entry<'_>], planted:
                     t.planted_seen |= !planted.is_empty() && we.question.as_str() == planted;
                     if t.differing == 1 {
                         let mut line = Covariant::new(String::new(), a);
-                        write!(line, "{program}: {}: whole {} / lazy {}", we.question.as_str(), we.answer.as_str(), le.answer.as_str()).expect(WRITES);
+                        write!(line, "{program}: {}: whole {} / lazy {}", we.question.as_str(), we.answer.as_str(), le.answer.as_str()).must(WRITES);
                         println!("{}", line.as_str());
                     }
                 }
@@ -284,9 +285,9 @@ fn compare_bytes(program: &str, ww: &Walk<'_>, sw: &MemoryStore<'_>, wl: &Walk<'
         b.differing += 1;
         if b.differing == 1 {
             let mut line = Covariant::new(String::new(), a);
-            write!(line, "{program}: code record ").expect(WRITES);
-            name_shown(&mut line, ww.name(r)).expect(WRITES);
-            write!(line, ": whole {kw:?} / lazy {kl:?}").expect(WRITES);
+            write!(line, "{program}: code record ").must(WRITES);
+            name_shown(&mut line, ww.name(r)).must(WRITES);
+            write!(line, ": whole {kw:?} / lazy {kl:?}").must(WRITES);
             println!("{}", line.as_str());
         }
     }
@@ -334,7 +335,7 @@ fn compare_one(w: &World, program: &str, files: &[SourceFile<'_>], edition: &str
             return out;
         }
     };
-    let Some(entry) = whole.entry().map(|i| whole.function(i).key) else {
+    let Some(entry) = whole.entry().map(|i| whole.function(i).must("indexed function row").key) else {
         println!("{program}: GAP: the whole program has no entry");
         out.gap = true;
         return out;
@@ -372,7 +373,7 @@ fn compare_one(w: &World, program: &str, files: &[SourceFile<'_>], edition: &str
 
     let mut want = Covariant::new(String::new(), a);
     if let Some(k) = planted {
-        write!(want, "fn_abi {k:?}").expect(WRITES);
+        write!(want, "fn_abi {k:?}").must(WRITES);
     }
     out.tally = compare_logs(program, &whole.program.log(), &lazy.program.log(), want.as_str(), a);
     let mut walks = Covariant::new(String::new(), a);
@@ -392,7 +393,7 @@ fn compare_one(w: &World, program: &str, files: &[SourceFile<'_>], edition: &str
         }
         (Err(ew), Err(el)) => write!(walks, "both refused: whole {} / lazy {}", first_line(a, ew).as_str(), first_line(a, el).as_str()),
     }
-    .expect(WRITES);
+    .must(WRITES);
     let (t, by) = (out.tally, out.bytes);
     println!(
         "{program}: asked: whole {}, lazy {}, common {}, differing {}; changed whole {}, lazy {}; code records: both {}, equal {}, differing {}, only whole {}, only lazy {}; {}",
@@ -438,7 +439,7 @@ fn each_twin(w: &World, mut each: impl FnMut(&str, &[SourceFile<'_>], &str, Over
 /// crates/blaze-emit/src/reach_tests.rs `on_big_stack` does (256 MiB); a panic of `body` is
 /// the test's, its payload resumed unchanged.
 fn on_big_stack(body: fn()) {
-    let ran = std::thread::Builder::new().stack_size(256 << 20).spawn(body).expect("a thread for the test's body").join();
+    let ran = std::thread::Builder::new().stack_size(256 << 20).spawn(body).must("a thread for the test's body").join();
     if let Err(payload) = ran {
         std::panic::resume_unwind(payload);
     }
@@ -505,6 +506,7 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
     use blaze_ladder::body_ids::RowKind;
     use blaze_ladder::code_records::{EntryView, statics::StaticEntryView};
     use blaze_launch_rt::sys::{Code, page};
+    use blaze_mem::align::align_up;
 
     struct Table {
         homes: HashMap<Target, u64>,
@@ -521,7 +523,7 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
             }
             let idx = self.got_values.len();
             assert!(idx < self.got_cap, "GOT capacity exceeded");
-            let slot = self.got_base + (idx as u64) * 8;
+            let slot = self.got_base + u64::try_from(idx).must("GOT slot") * 8;
             self.got_slots.insert(target, slot);
             self.got_values.push((slot, val));
             Ok(slot)
@@ -534,44 +536,42 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
     let mut members = Vec::new();
     let mut statics = Vec::new();
     for row in 0..walk.len() {
-        let bytes = store.get(walk.key(row).expect("fixture record key")).unwrap().expect("fixture record");
+        let bytes = store.get(walk.key(row).must("fixture record key")).must("read fixture record").must("fixture record");
         let symbol = walk.symbol(row);
         match walk.kind(row) {
-            RowKind::Instance => members.push((symbol, EntryView::read(bytes).unwrap().record)),
-            RowKind::Static => statics.push((symbol, StaticEntryView::read(bytes).unwrap().datum)),
+            RowKind::Instance => members.push((symbol, EntryView::read(bytes).must("decode record").record)),
+            RowKind::Static => statics.push((symbol, StaticEntryView::read(bytes).must("decode record").datum)),
             RowKind::ThreadLocal => panic!("unexpected thread-local in the fixture"),
         }
     }
-    let page = page().unwrap();
+    let page = page().must("page size");
     let mut homes: HashMap<Target, u64> = HashMap::new();
     let mut data = Vec::new();
     for (symbol, datum) in statics {
-        let mapping = Code::map((datum.len() as usize).next_multiple_of(page)).unwrap();
-        homes.insert(Target { space: Space::Static, symbol }, mapping.base() as u64);
+        let mapping = Code::map(align_up(usize::try_from(datum.len()).must("datum length"), page)).must("map memory");
+        homes.insert(Target { space: Space::Static, symbol }, u64::try_from(mapping.base()).must("code address or offset"));
         data.push((symbol, datum, mapping));
     }
-    let got_cap = (members.len() + data.len()).max(16) * 4;
-    let mut off = (got_cap * 8).next_multiple_of(64);
+    let got_cap = walk.len().max(16).checked_mul(4).must("fixture GOT capacity");
+    let mut off = align_up(got_cap.checked_mul(8).must("fixture GOT size"), 64);
     let mut layout = Vec::with_capacity(members.len());
     for &(_, view) in &members {
-        let c_align = 1usize << view.code_align();
-        let c_off = off.next_multiple_of(c_align);
-        off = c_off + view.code().len();
-        let r_align = 1usize << view.relro_align();
-        let r_off = off.next_multiple_of(r_align);
-        off = r_off + view.relro().len();
+        let c_off = align_up(off, 1usize << view.code_align());
+        off = c_off.checked_add(view.code().len()).must("fixture code end");
+        let r_off = align_up(off, 1usize << view.relro_align());
+        off = r_off.checked_add(view.relro().len()).must("fixture relro end");
         layout.push((c_off, r_off));
     }
-    let mut memory = Code::map(off.next_multiple_of(page)).unwrap();
-    let base = memory.base() as u64;
+    let mut memory = Code::map(align_up(off, page)).must("map memory");
+    let base = u64::try_from(memory.base()).must("code address or offset");
     for (i, &(symbol, _)) in members.iter().enumerate() {
-        homes.insert(Target { space: Space::Func, symbol }, base + layout[i].0 as u64);
+        homes.insert(Target { space: Space::Func, symbol }, base + u64::try_from(layout[i].0).must("code address or offset"));
     }
     let mut table = Table { homes, got_base: base, got_slots: HashMap::new(), got_values: Vec::new(), got_cap };
     for (symbol, datum, mapping) in &mut data {
         let mut bytes = vec![0; datum.bytes().len()];
-        blaze_code::datum::fill(datum, *symbol, mapping.base() as u64, &mut table, &mut bytes).unwrap();
-        mapping.write(0, &bytes).unwrap();
+        blaze_code::datum::fill(datum, *symbol, u64::try_from(mapping.base()).must("code address or offset"), &mut table, &mut bytes).must("fill static datum");
+        mapping.write(0, &bytes).must("write mapped bytes");
     }
     for (i, &(symbol, view)) in members.iter().enumerate() {
         let (c_off, r_off) = layout[i];
@@ -580,32 +580,32 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
         let mut pos_bytes = Vec::with_capacity(view.position_slots() * 4);
         for p in 0..view.position_slots() {
             let row = view.position_slot(p);
-            let val = front.source_position(ItemKey(row.item), row.site).expect("the call in the fixture's file");
+            let val = front.source_position(ItemKey(row.item), row.site).must("the call in the fixture's file");
             let n = row.field.value(val);
             pos_bytes.extend_from_slice(&n.to_le_bytes());
         }
         blaze_tier::record::place_resolved(
             &view,
             symbol,
-            At { code: base + c_off as u64, relro: base + r_off as u64 },
+            At { code: base + u64::try_from(c_off).must("code address or offset"), relro: base + u64::try_from(r_off).must("code address or offset") },
             &mut table,
             &mut code,
             &mut relro,
             &pos_bytes,
         )
-        .unwrap();
-        memory.write(c_off, &code).unwrap();
+        .must("apply relocations");
+        memory.write(c_off, &code).must("write mapped bytes");
         if !relro.is_empty() {
-            memory.write(r_off, &relro).unwrap();
+            memory.write(r_off, &relro).must("write mapped bytes");
         }
     }
     for &(slot, val) in &table.got_values {
-        memory.write((slot - base) as usize, &val.to_le_bytes()).unwrap();
+        memory.write(usize::try_from(slot - base).must("GOT offset"), &val.to_le_bytes()).must("write mapped bytes");
     }
     let entry = table.homes[&Target { space: Space::Func, symbol: walk.symbol(0) }];
     // SAFETY: row zero is the exported extern "C-unwind" fn main() -> i32 in
     // each fixture. All its imports have been bound and all mappings live across the call.
-    let main: extern "C-unwind" fn() -> i32 = unsafe { std::mem::transmute(entry as usize) };
+    let main: extern "C-unwind" fn() -> i32 = unsafe { std::mem::transmute(usize::try_from(entry).must("entry address")) };
     main()
 }
 
@@ -615,21 +615,21 @@ fn check_record_status(files: &[SourceFile<'_>], expected: i32) {
     let root = rungs::x::ROOT;
     let tc = Toolchain::none(w.a);
     let new = NewFront { package: rungs::x::PACKAGE, edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-    let texts = ProgramTexts::new(files, root, new, &tc, blaze_build::Panic::Unwind).unwrap();
+    let texts = ProgramTexts::new(files, root, new, &tc, blaze_build::Panic::Unwind).must("program texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).unwrap();
+    let inputs = Inputs::new(&user, &tc).must("program inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap();
-    let whole = Front2Program::new(&names, w.frame, files, w.a).unwrap();
-    let entry = whole.function(whole.entry().expect("exported main")).key;
-    let mut lazy = LazyProgram::new(&names, w.frame, files, Some(entry), w.a).unwrap();
-    lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).unwrap();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("resolve fixture names");
+    let whole = Front2Program::new(&names, w.frame, files, w.a).must("whole program");
+    let entry = whole.function(whole.entry().must("exported main")).must("indexed function row").key;
+    let mut lazy = LazyProgram::new(&names, w.frame, files, Some(entry), w.a).must("lazy program");
+    lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).must("select entry");
 
     fn execute(front: impl FrontEnd, entry: ItemKey, w: &World) -> i32 {
         let b = builder(OverflowChecks::Off);
         let mut maker = Over::new(Asked::new(front, None, w.a), &b, w.a);
         let mut store = MemoryStore::new_in(w.a);
-        let (walk, _) = walk_records(entry, &EveryItem, &mut store, &b, &producer(), &mut maker, w.a).unwrap();
+        let (walk, _) = walk_records(entry, &EveryItem, &mut store, &b, &producer(), &mut maker, w.a).must("walk records");
         record_status(&maker.program.inner, &walk, &store, w.a)
     }
     assert_eq!(execute(whole, entry, &w), expected, "whole front end, {root}");
@@ -707,7 +707,7 @@ pub fn probe() -> i32 {
         check(probe, 37);
         // Without forwarding, Location::caller() observes the call inside src/prob.rs.
         // Its name has exactly as many bytes as src/main.rs.
-        check(probe.strip_prefix("#[track_caller]").unwrap(), 1);
+        check(probe.strip_prefix("#[track_caller]").must("track_caller attribute"), 1);
         println!("both front ends read src/main.rs: status 37; untracked probe: status 1");
     });
 }

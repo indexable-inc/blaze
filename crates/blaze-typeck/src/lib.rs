@@ -39,6 +39,8 @@ mod drop_impl;
 /// Dyn compatibility: the rule's one home (facts in, verdict out).
 pub mod dyn_compat;
 mod error;
+mod erasure;
+pub use erasure::{CheckedExecBody, VerificationBody, project_exec, project_owned, project_owned_body};
 mod expr_buckets;
 mod filed;
 mod hash;
@@ -47,11 +49,13 @@ mod ids;
 pub mod infer;
 mod impl_kinds;
 mod impl_tree;
+pub mod trait_bitmat;
 mod instance;
 mod intern;
 mod obligation_cache;
 mod specialize;
 mod machine;
+pub mod parametric;
 /// Why a written path names nothing: the world's answer E0425 names the failing segment by.
 mod path_miss;
 mod portable;
@@ -62,7 +66,7 @@ pub mod regions;
 pub mod region_facts;
 /// Compile-time `re"..."` DFA exhaustiveness/shadowing prover and single-pass multi-arm matcher.
 #[cfg(feature = "regex")]
-pub mod regex_dfa;
+pub use blaze_regex_dfa as regex_dfa;
 /// A kept check's read list asked again of today's world (read-addressed.md, "End state").
 mod replay;
 mod rules;
@@ -71,10 +75,11 @@ mod stalled;
 /// The impl chosen for each projection of a callee's signature at each call (impl-per-call).
 mod selected;
 mod ty;
-pub mod typed_body;
+pub use blaze_air as typed_body;
 mod world;
 /// ZIR body conversion and the caller's written-type adapter.
 pub mod zir;
+pub use blaze_zir::FnMode;
 
 #[cfg(test)]
 mod tests;
@@ -89,18 +94,67 @@ pub mod fixture;
 #[cfg(test)]
 mod toy;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec as CapVec};
+pub(crate) use blaze_own::blaze_int::idx as u32_to_usize;
+
+fn table_index(n: usize) -> Result<u32, CheckError> {
+    blaze_own::blaze_int::len32(n).map_err(|cause| CheckError::Limit(Limit::Narrowed(cause)))
+}
+
+fn table_index16(n: usize) -> Result<u16, CheckError> {
+    blaze_own::blaze_int::Cast::<usize, u16>::narrow(n)
+        .map_err(|cause| CheckError::Limit(Limit::Narrowed(cause)))
+}
+
+/// Keep the allocation grant with the lexical cleanup, including early exits.
+fn scratch_vec<'a, T>(
+    alloc: Alloc<'a>,
+) -> blaze_own::LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + 'a> {
+    blaze_own::LinearGuard::new(blaze_own::cap::Vec::<T>::new(), move |v| v.drop_with(alloc))
+}
+
+/// Keep the outer buffer and each row's owned allocations under one cleanup.
+fn guard_nested_vec<'a, T: blaze_own::DropWith<Alloc<'a>>>(
+    #[blaze::consumes] rows: blaze_own::cap::Vec<T>,
+    alloc: Alloc<'a>,
+) -> blaze_own::LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + 'a> {
+    blaze_own::LinearGuard::new(rows, move |rows| rows.drop_with_alloc_elems(alloc))
+}
+
+/// An unsuccessful push leaves ownership of the row with the caller.
+fn push_linear<'a, T: blaze_own::DropWith<Alloc<'a>>>(
+    rows: &mut blaze_own::cap::Vec<T>,
+    #[blaze::consumes] row: T,
+    alloc: Alloc<'a>,
+) -> Result<(), CheckError> {
+    with alloc = alloc { rows.try_push(row) }.map_err(|r| {
+        r.value.drop_with(alloc);
+        error::table_alloc(r.why)
+    })
+}
 
 pub use infer::{InferCtx, InferCtxIn, InferScratch, InferSnapshot};
 pub use body::{check_body, check_body_with_scratch};
 pub use obligation_cache::SharedObligationCache;
 pub use replay::{Replay, replay};
-pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
+pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance};
+pub use impl_tree::select_impl;
+pub use trait_bitmat::{BitMatVerdict, ObligationFilter, TraitBitMatrix, TraitBitRow};
 // The hidden TypeCtx::select_writeback_impl hook must have a nameable argument.
 #[doc(hidden)]
 pub use instance::OwnClosures;
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
-pub use rules::comptime_types;
+pub use rules::{checked_arith, comptime_types, const_requires, const_try, context, effect_row, named_args};
+pub use checked_arith::{CheckedArithPolicy, CheckedArithReport};
+pub use named_args::{
+    AdjacentSameTypeRun, ArgBindingError, ArgBindingPlan, ArgSlotMapping, CallArgSpec, NamedArgFix,
+    CANONICAL_SYMMETRIC_PAIRS, bind_named_call_args, check_adjacent_same_type_positional,
+    check_adjacent_same_type_positional_with_opt_outs, is_canonical_symmetric_pair, is_positional_opt_out_name,
+};
+pub use rules::using_regions::{UsingMissingWitness, format_add_using_witness};
+pub use world::{extract_param_names_from_zir, extract_param_positional_opt_out_from_zir};
+pub use rules::region_escape::RegionEscapeError;
+pub use error::AllocationCause;
 #[cfg(feature = "contracts")]
 pub use rules::contracts;
 pub use rules::drop_with;
@@ -112,7 +166,7 @@ pub use rules::pattern_domain;
 pub use rules::verified_by;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, PodAttrKind, TypedFinding};
-pub use rules::view_types::{InferredMethodView, infer_private_method_view};
+pub use rules::view_types::{InferredMethodView, infer_private_method_view, infer_private_method_view_with_bindings};
 pub use blaze_ty::view_ty::{FieldSet, FieldView};
 pub use rules::capability::{
     CapabilityFinding, CoarseKeyFinding, SansIoBodyFinding, check_adt_capabilities,
@@ -169,9 +223,9 @@ pub use rules::dispatch::{ActiveLintMask, TypedLintFinding};
 pub use blaze_lint_defs::{Level as TypedLintLevel, LintId as TypedLintId};
 
 #[cfg(feature = "typed-lints")]
-type LintRunOpt<'s, 'a> = Option<rules::dispatch::LintRun<'s, 'a>>;
+type LintRunOpt<'s> = Option<rules::dispatch::LintRun<'s>>;
 #[cfg(not(feature = "typed-lints"))]
-type LintRunOpt<'s, 'a> = Option<core::marker::PhantomData<(&'s (), &'a ())>>;
+type LintRunOpt<'s> = Option<core::marker::PhantomData<&'s ()>>;
 
 /// What a check gives: the record, or the questions it needed and the world could not answer.
 pub enum Outcome<'a> {
@@ -183,28 +237,26 @@ pub enum Outcome<'a> {
 
 impl Checked<'_> {
     /// Lowers this checked body directly to structural Stage A ownership AIR.
-    pub fn emit_borrow_air<A, F>(
+    pub fn emit_borrow_air<'m, F>(
         &self,
         body: &BodyView<'_>,
         facts: &F,
-        alloc: A,
-    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_flow::flow::FlowError>
+        alloc: Alloc<'m>,
+    ) -> Result<zir::Guarded<'m, borrow_air::EmittedBorrowAir<'m>>, borrow_air::BorrowAirError>
     where
-        A: core::alloc::Allocator + Copy,
         F: borrow_air::Facts,
     {
-        borrow_air::emit_structural_air(body, self, facts, alloc)
+        with alloc = alloc { borrow_air::emit_structural_air(body, self, facts) }
     }
 
     /// Lowers the checked body and consumes the checked record.
-    pub fn into_borrow_air<A, F>(
+    pub fn into_borrow_air<'m, F>(
         self,
         body: &BodyView<'_>,
         facts: &F,
-        alloc: A,
-    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_flow::flow::FlowError>
+        alloc: Alloc<'m>,
+    ) -> Result<zir::Guarded<'m, borrow_air::EmittedBorrowAir<'m>>, borrow_air::BorrowAirError>
     where
-        A: core::alloc::Allocator + Copy,
         F: borrow_air::Facts,
     {
         let emitted = self.emit_borrow_air(body, facts, alloc);
@@ -267,7 +319,7 @@ pub fn check_logged<'a, 'w, W: World, C: TypeCtx>(
     hints: &Needs<'_>,
     clock: &'w dyn Clock,
     alloc: Alloc<'a>,
-) -> Result<(Outcome<'a>, AskLog<'a>), CheckError> {
+) -> Result<(Outcome<'a>, crate::zir::Guarded<'a, AskLog>), CheckError> {
     let reads = Reads::logged_in(world, clock, alloc);
     let (o, log) = run(body, reads, ty, hints, Plant::None, stalled::Interior::Gap, alloc)?;
     let log = log.ok_or(CheckError::Malformed(Malformed::HoleInAnswer))?;
@@ -305,13 +357,14 @@ fn run<'a, 'w, W: World, C: TypeCtx>(
     plant: Plant,
     interior: stalled::Interior,
     alloc: Alloc<'a>,
-) -> Result<(Outcome<'a>, Option<AskLog<'a>>), CheckError> {
-    run_with_lints(body, reads, ty, hints, plant, interior, None, alloc)
+) -> Result<(Outcome<'a>, Option<crate::zir::Guarded<'a, AskLog>>), CheckError> {
+    run_with_reports(body, reads, ty, hints, plant, interior, None, CheckExtras::default(), None, alloc)
 }
 
 /// Checks one body and returns the late lint findings separately from the checked record.
 /// `source`, when available, starts at the same item origin as the body's ranges.
 /// A check that needs outside facts returns no findings until it finishes.
+/// Release the returned findings with `drop_with(alloc)`.
 #[cfg(feature = "typed-lints")]
 pub fn check_with_typed_lints<'a, W: World, C: TypeCtx>(
     body: &BodyView<'_>,
@@ -321,29 +374,290 @@ pub fn check_with_typed_lints<'a, W: World, C: TypeCtx>(
     active: ActiveLintMask,
     source: Option<&str>,
     alloc: Alloc<'a>,
-) -> Result<(Outcome<'a>, Vec<TypedLintFinding, Alloc<'a>>), CheckError> {
-    let mut findings = Vec::new_in(alloc);
+) -> Result<(Outcome<'a>, blaze_own::cap::Vec<TypedLintFinding>), CheckError> {
+    let mut findings = scratch_vec(alloc);
     let lints = rules::dispatch::LintRun { active, source, findings: &mut findings };
     let reads = Reads::new_in(world, alloc);
-    let (outcome, _) = run_with_lints(
-        body, reads, ty, hints, Plant::None, stalled::Interior::Gap, Some(lints), alloc,
+    let (outcome, _) = run_with_reports(
+        body, reads, ty, hints, Plant::None, stalled::Interior::Gap, Some(lints), CheckExtras::default(), None, alloc,
     )?;
     if matches!(&outcome, Outcome::Need(_)) {
         findings.clear();
     }
-    Ok((outcome, findings))
+    Ok((outcome, blaze_own::LinearGuard::dismiss(findings)))
 }
 
-fn run_with_lints<'a, 'w, W: World, C: TypeCtx>(
+/// Independently select which side tables to keep. Inputs and policy always
+/// apply, even if their output is discarded. None means target-independent proofs.
+#[derive(Clone, Copy, Default)]
+pub struct CheckExtras<'s> {
+    pub named_specs: Option<&'s [CallArgSpec]>,
+    pub arith_policy: CheckedArithPolicy,
+    pub target_ptr_bits: Option<blaze_air::checked_arith::TargetPtrBits>,
+    /// Keep label insertions. Successful binding plans are always returned.
+    pub collect_named: bool,
+    pub collect_arith: bool,
+}
+
+/// Only successfully bound labeled calls need storage. All other calls are
+/// in source order. Neither column includes a method receiver.
+#[blaze::linear]
+struct CallBindings(blaze_hash::cap::OrderMap<ExprId, ArgBindingPlan>);
+
+impl CallBindings {
+    fn new() -> Self {
+        Self(blaze_hash::cap::OrderMap::new())
+    }
+
+    fn source_to_param(&self, call: ExprId, source: usize) -> usize {
+        ArgBindingPlan::source_to_param(self.0.get(&call), source)
+    }
+
+    fn param_to_source(&self, call: ExprId, param: usize) -> usize {
+        ArgBindingPlan::param_to_source(self.0.get(&call), param)
+    }
+
+    fn rollback(&mut self, len: usize, alloc: Alloc<'_>) {
+        while self.0.len() > len && let Some((_, plan)) = self.0.pop() {
+            plan.drop_with(alloc);
+        }
+    }
+}
+
+impl DropWith<Alloc<'_>> for CallBindings {
+    #[blaze::consumes]
+    fn drop_with(mut self, alloc: Alloc<'_>) {
+        self.rollback(0, alloc);
+        self.0.drop_with(alloc);
+    }
+}
+
+/// A successfully bound labeled call. Unlabeled calls use source order.
+#[blaze::linear]
+pub struct CallArgBinding {
+    pub call: ExprId,
+    pub plan: ArgBindingPlan,
+}
+
+impl CallArgBinding {
+    pub(crate) fn lookup(bindings: &[Self], call: ExprId) -> Option<&ArgBindingPlan> {
+        let Ok(index) = bindings.binary_search_by_key(&call, |binding| binding.call) else { return None };
+        Some(&bindings.get(index)?.plan)
+    }
+}
+
+impl DropWith<Alloc<'_>> for CallArgBinding {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.plan.drop_with(alloc);
+    }
+}
+
+/// Label edits and the binding plans used by view inference.
+#[blaze::linear]
+pub struct NamedArgsReport {
+    pub fixes: CapVec<NamedArgFix>,
+    /// Sorted by call ID. Pass the entire slice to `infer_private_method_view_with_bindings`.
+    pub bindings: CapVec<CallArgBinding>,
+}
+
+impl DropWith<Alloc<'_>> for NamedArgsReport {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.fixes.drop_with(alloc);
+        self.bindings.drop_with_alloc_elems(alloc);
+    }
+}
+
+/// Companion output for a single body. Release it with `drop_with(alloc)`.
+#[blaze::linear]
+pub struct CheckExtrasReport {
+    pub named_fixes: CapVec<NamedArgFix>,
+    pub arith_report: CheckedArithReport,
+    pub bindings: CapVec<CallArgBinding>,
+}
+
+impl CheckExtrasReport {
+    fn new() -> Self {
+        Self {
+            named_fixes: CapVec::new(),
+            arith_report: CheckedArithReport::new(),
+            bindings: CapVec::new(),
+        }
+    }
+
+    pub fn binding_plan(&self, call: ExprId) -> Option<&ArgBindingPlan> {
+        CallArgBinding::lookup(&self.bindings, call)
+    }
+
+    pub fn source_to_param(&self, call: ExprId, source: usize) -> usize {
+        ArgBindingPlan::source_to_param(self.binding_plan(call), source)
+    }
+
+    pub fn param_to_source(&self, call: ExprId, param: usize) -> usize {
+        ArgBindingPlan::param_to_source(self.binding_plan(call), param)
+    }
+}
+
+impl DropWith<Alloc<'_>> for CheckExtrasReport {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.named_fixes.drop_with(alloc);
+        self.arith_report.drop_with(alloc);
+        self.bindings.drop_with_alloc_elems(alloc);
+    }
+}
+
+/// Check once with labels and arithmetic enabled together. A suspended check
+/// returns an empty report. Argument expressions must be unique and in bounds.
+pub fn check_with_extras<'a, W: World, C: TypeCtx>(
+    body: &BodyView<'_>,
+    world: &W,
+    ty: &mut C,
+    hints: &Needs<'_>,
+    extras: CheckExtras<'_>,
+    alloc: Alloc<'a>,
+) -> Result<(Outcome<'a>, CheckExtrasReport), CheckError> {
+    use blaze_own::LinearGuard;
+    let mut sorted = scratch_vec::<CallArgSpec>(alloc);
+    with alloc = alloc { sorted.try_extend_from_slice(extras.named_specs.unwrap_or_default()) }.map_err(error::table_alloc)?;
+    sorted.sort_unstable_by_key(|spec| spec.expr.0);
+    let mut previous = None;
+    for spec in sorted.iter() {
+        if previous == Some(spec.expr) || u32_to_usize(spec.expr.0) >= body.exprs.len() {
+            return Err(CheckError::Malformed(Malformed::Expr(spec.expr)));
+        }
+        previous = Some(spec.expr);
+    }
+    let mut report = LinearGuard::new(CheckExtrasReport::new(), |r: CheckExtrasReport| r.drop_with(alloc));
+    let config = CheckExtras { named_specs: Some(&sorted), ..extras };
+    let (outcome, _) = run_with_reports(
+        body, Reads::new_in(world, alloc), ty, hints, Plant::None, stalled::Interior::Gap,
+        None, config, Some(&mut report), alloc,
+    )?;
+    if matches!(&outcome, Outcome::Need(_)) {
+        return Ok((outcome, CheckExtrasReport::new()));
+    }
+    Ok((outcome, LinearGuard::dismiss(report)))
+}
+
+/// Supply source labels by argument expression, in any order. Each expression can
+/// occur once. Release the returned edits and bindings with `drop_with(alloc)`.
+pub fn check_with_named_args<'a, W: World, C: TypeCtx>(
+    body: &BodyView<'_>,
+    world: &W,
+    ty: &mut C,
+    hints: &Needs<'_>,
+    specs: &[CallArgSpec],
+    alloc: Alloc<'a>,
+) -> Result<(Outcome<'a>, NamedArgsReport), CheckError> {
+    let extras = CheckExtras { named_specs: Some(specs), collect_named: true, ..CheckExtras::default() };
+    let (outcome, report) = check_with_extras(body, world, ty, hints, extras, alloc)?;
+    report.arith_report.drop_with(alloc);
+    Ok((outcome, NamedArgsReport { fixes: report.named_fixes, bindings: report.bindings }))
+}
+
+/// A suspended body has no settled operations. Pass the missing facts back as
+/// hints on the next check. A malformed body retains its original error.
+#[derive(Debug)]
+pub enum ArithmeticCheckError<'a> {
+    Need(Needs<'a>),
+    Check(CheckError),
+}
+
+/// Return the settled integer operations alongside the checked body.
+/// Release the report with `drop_with(alloc)`.
+pub fn check_with_checked_arith<'a, W: World, C: TypeCtx>(
+    body: &BodyView<'_>,
+    world: &W,
+    ty: &mut C,
+    hints: &Needs<'_>,
+    policy: CheckedArithPolicy,
+    alloc: Alloc<'a>,
+) -> Result<(Checked<'a>, CheckedArithReport), ArithmeticCheckError<'a>> {
+    let extras = CheckExtras { arith_policy: policy, collect_arith: true, ..CheckExtras::default() };
+    let (outcome, report) = check_with_extras(body, world, ty, hints, extras, alloc)
+        .map_err(ArithmeticCheckError::Check)?;
+    match outcome {
+        Outcome::Done(checked) => {
+            report.bindings.drop_with_alloc_elems(alloc);
+            report.named_fixes.drop_with(alloc);
+            Ok((checked, report.arith_report))
+        }
+        Outcome::Need(needs) => {
+            report.drop_with(alloc);
+            Err(ArithmeticCheckError::Need(needs))
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn extras_keep_source_order_and_target_proofs_together() -> Result<(), CheckError> {
+    use blaze_air::checked_arith::TargetPtrBits;
+    use blaze_ty::effect_ty::{EffectRow, EffectSet};
+    use fixture::{Bb, Fx};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut fx = Fx::new();
+    let n = fx.usize();
+    let flag = fx.ty(PNode::Bool);
+    let unit = fx.unit();
+    let f = fx.func("f", 0, &[n, flag], unit, [].into());
+    let owner = fx.func("caller", 0, &[], unit, [].into());
+    fx.set_effect_row(owner, EffectRow::concrete(EffectSet::PANIC));
+    let a = Name::of("a");
+    let b = Name::of("b");
+    fx.set_param_names(f, &[Some(a), Some(b)]);
+    fx.finish();
+    let mut body = Bb::new();
+    body.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+    let callee = body.path(&["f"]);
+    let flag = body.bool();
+    let suffix = Some(IntSuffix::Uint(UintTy::Usize));
+    let lhs = body.int_valued(suffix, u128::from(u32::MAX));
+    let rhs = body.int_valued(suffix, 1);
+    let sum = body.e(Expr::Binary { op: BinOp::Add, lhs, rhs });
+    let call = body.call(callee, &[flag, sum]);
+    let specs = [
+        CallArgSpec { expr: sum, label: Some(a), span_start: Some(14) },
+        CallArgSpec { expr: flag, label: Some(b), span_start: Some(5) },
+    ];
+    for target in [None, Some(TargetPtrBits::Bits32), Some(TargetPtrBits::Bits64)] {
+        let mut cx = InferCtx::analysis_in(alloc);
+        let extras = CheckExtras {
+            named_specs: Some(&specs),
+            target_ptr_bits: target,
+            collect_named: true,
+            collect_arith: true,
+            ..CheckExtras::default()
+        };
+        let (out, report) = check_with_extras(
+            &body.view(owner, call), &fx, &mut cx, &Needs::new_in(alloc), extras, alloc,
+        )?;
+        let report = zir::Guarded::new(report, alloc);
+        let Outcome::Done(result) = out else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+        assert!(result.diags.is_empty(), "{:?}", result.diags);
+        assert_eq!(report.source_to_param(call, 0), 1);
+        assert_eq!(report.param_to_source(call, 0), 1);
+        let entry = report.arith_report.table.lookup(sum.0).ok_or(CheckError::Malformed(Malformed::Expr(sum)))?;
+        assert_eq!(entry.proven_no_overflow(), target == Some(TargetPtrBits::Bits64));
+    }
+    Ok(())
+}
+
+fn run_with_reports<'a, 'w, W: World, C: TypeCtx>(
     body: &BodyView<'_>,
     mut reads: Reads<'w, 'a, W>,
     ty: &mut C,
     hints: &Needs<'_>,
     plant: Plant,
     interior: stalled::Interior,
-    lints: LintRunOpt<'_, 'a>,
+    lints: LintRunOpt<'_>,
+    extras: CheckExtras<'_>,
+    report: Option<&mut CheckExtrasReport>,
     alloc: Alloc<'a>,
-) -> Result<(Outcome<'a>, Option<AskLog<'a>>), CheckError> {
+) -> Result<(Outcome<'a>, Option<crate::zir::Guarded<'a, AskLog>>), CheckError> {
     if hints.questions.is_empty() {
         // A body with no record: one round of syntactic prefetches before the walk.
         reads.prefetch_syntactic(body, alloc);
@@ -357,20 +671,39 @@ fn run_with_lints<'a, 'w, W: World, C: TypeCtx>(
     // `Result` it comes in and the one `writeback` takes, a slot of this frame).
     let mut m = machine_boxed(*body, reads, ty, plant, alloc)?;
     m.interior = interior;
+    m.arg_specs = extras.named_specs.unwrap_or_default();
+    m.arith_policy = extras.arith_policy;
+    m.target_ptr_bits = extras.target_ptr_bits;
     let walked = walk(&mut *m, lints);
     let log = m.reads.take_log();
     // A handle the context could not read fails the body by name (rule 20), unless the run met
     // a hole: then it makes no result at all and the next run reads again.
     let unreadable = m.ty.take_malformed();
-    if let Some(bad) = unreadable
-        && !m.reads.holed()
-    {
-        return Err(CheckError::Malformed(bad));
+    if let Some(bad) = unreadable {
+        if !m.reads.holed() {
+            return Err(CheckError::Malformed(bad));
+        }
     }
     // A run that met a hole makes no result: not its types, not its diagnostics, not an
     // error met past the hole (world.rs `Hole`). Only a run that met none answers.
     match walked {
         Ok(()) if !m.reads.holed() => {
+            // The caller guards the buffers across writeback, which may still
+            // suspend the check or reject a malformed type handle.
+            if let Some(report) = report {
+                with alloc = alloc { report.bindings.try_reserve_exact(m.bindings.0.len()) }
+                    .map_err(error::table_alloc)?;
+                while let Some((call, plan)) = m.bindings.value_mut().0.pop() {
+                    push_linear(&mut report.bindings, CallArgBinding { call, plan }, alloc)?;
+                }
+                report.bindings.sort_unstable_by_key(|binding| binding.call);
+                if extras.collect_named {
+                    core::mem::swap(&mut report.named_fixes, m.named_fixes.value_mut());
+                }
+                if extras.collect_arith {
+                    core::mem::swap(&mut report.arith_report, m.arith_report.value_mut());
+                }
+            }
             let done = writeback_boxed(m)?;
             // The writeback reads too: a handle it could not read fails the body as above.
             match ty.take_malformed() {
@@ -397,7 +730,8 @@ fn machine_boxed<'b, 'w, 'c, 'a, W: World, C: TypeCtx>(
     plant: Plant,
     alloc: Alloc<'a>,
 ) -> Result<blaze_own::Box<Machine<'b, 'w, 'c, 'a, W, C>, Alloc<'a>>, CheckError> {
-    Ok(blaze_own::Box::new_in(Machine::new_in(body, reads, ty, plant, alloc)?, alloc))
+    blaze_own::Box::try_new_in(Machine::new_in(body, reads, ty, plant, alloc)?, alloc)
+        .map_err(|r| error::table_alloc(r.why))
 }
 
 /// [`Machine::writeback`] of a boxed machine, moved out in this frame, not [`run`]'s.
@@ -429,7 +763,7 @@ pub(crate) fn check_hole_plant<'a, W: World, C: TypeCtx>(
 /// The walk and the end sequence (typeck.md, "The walk: a work stack in rustc's order").
 fn walk<'a, W: World, C: TypeCtx>(
     m: &mut Machine<'_, '_, '_, 'a, W, C>,
-    lints: LintRunOpt<'_, 'a>,
+    lints: LintRunOpt<'_>,
 ) -> Result<(), Stop> {
     let output = m.start_body()?;
     m.run()?;
@@ -464,6 +798,7 @@ fn walk<'a, W: World, C: TypeCtx>(
     m.check_out_refs()?;
     // Pattern-matrix exhaustiveness verification for `match` expressions (rules/match_exhaust.rs).
     m.check_match_exhaustiveness()?;
+    m.check_wildcard_enum_match()?;
     // Compiler-verified `#[blaze::pod]` and `#[blaze::zeroable]` invariants (rules/pod_check.rs).
     m.pod_zeroable_adts()?;
     // Address-stability move prohibition for `#[blaze::immovable]` types (rules/immovable.rs).

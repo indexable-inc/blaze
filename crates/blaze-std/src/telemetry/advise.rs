@@ -6,6 +6,7 @@
 
 use core::{alloc::Allocator, fmt};
 
+use crate::int::Cast;
 use blaze_meter::{Bytes, Call, Grouped, Ns};
 use blaze_own::{String, Vec, format_in};
 
@@ -467,8 +468,7 @@ impl<A: Allocator> ProfileSummary<A> {
         top_waits.truncate(MAX_SUMMARY_WAITS);
 
         let mut effects = Vec::new_in(alloc);
-        for call in Call::ALL {
-            let row = &report.effects()[call as usize];
+        for (call, row) in Call::ALL.into_iter().zip(report.effects()) {
             if row.count == 0 {
                 continue;
             }
@@ -522,7 +522,7 @@ fn pct_of(part: u64, whole: u64) -> u8 {
         return 0;
     }
     let p = (u128::from(part) * 100) / u128::from(whole);
-    p.min(100) as u8
+    Cast::<u128, u8>::truncate(p.min(100))
 }
 
 /// Format Amdahl's maximum theoretical speedup `1 / (1 - share/100)` as tenths (e.g. `2.5x`).
@@ -545,12 +545,11 @@ pub fn analyze_in<A: Allocator + Copy>(summary: &ProfileSummary<A>, alloc: A) ->
     let mut out = Vec::new_in(alloc);
 
     // 1. Critical path: hottest span > 25% of wall_ns -> exact share + Amdahl max speedup.
-    if summary.wall_ns > 0
-        && let Some(top) = summary.top_spans.iter().max_by(|a, b| {
-            a.wall_ns.cmp(&b.wall_ns).then_with(|| b.path.as_str().cmp(a.path.as_str()))
-        })
-        && u128::from(top.wall_ns) * 100 > u128::from(summary.wall_ns) * 25
-    {
+    let top = summary.top_spans.iter().max_by(|a, b| {
+        a.wall_ns.cmp(&b.wall_ns).then_with(|| b.path.as_str().cmp(a.path.as_str()))
+    });
+    let critical = top.filter(|span| summary.wall_ns > 0 && u128::from(span.wall_ns) * 4 > u128::from(summary.wall_ns));
+    if let Some(top) = critical {
         let share = pct_of(top.wall_ns, summary.wall_ns);
         let severity = if share >= 50 { Severity::High } else { Severity::Medium };
         out.push(Advice {
@@ -689,7 +688,7 @@ pub fn analyze_in<A: Allocator + Copy>(summary: &ProfileSummary<A>, alloc: A) ->
     {
         let eff_x10 = (u128::from(summary.cpu_ns) * 10) / u128::from(summary.wall_ns);
         let denom = u128::from(summary.wall_ns) * u128::from(summary.workers);
-        let used_pct = ((u128::from(summary.cpu_ns) * 100) / denom).min(100) as u8;
+        let used_pct = Cast::<u128, u8>::truncate(((u128::from(summary.cpu_ns) * 100) / denom).min(100));
         let idle_headroom = 100u8.saturating_sub(used_pct);
         let severity = if summary.workers >= 8 || summary.cpu_ns <= summary.wall_ns {
             Severity::High

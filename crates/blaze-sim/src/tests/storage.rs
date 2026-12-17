@@ -49,7 +49,12 @@ struct DiskSegment {
     id: u64,
     records: Vec<DiskRecord>,
     bytes: usize,
-    synced: bool,
+}
+
+impl DiskSegment {
+    fn pending(&self) -> bool {
+        self.records.iter().any(|record| !record.synced)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,14 +101,15 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
     fn open_fresh_segment(&mut self) {
         let id = self.next_seg_id;
         self.next_seg_id += 1;
-        self.segments.push(DiskSegment { id, records: Vec::new(), bytes: 0, synced: false });
+        self.segments.push(DiskSegment { id, records: Vec::new(), bytes: 0 });
     }
 
     fn active_segment_mut(&mut self) -> &mut DiskSegment {
         if self.segments.is_empty() {
             self.open_fresh_segment();
         }
-        self.segments.last_mut().expect("non-empty segments")
+        let Some(segment) = self.segments.last_mut() else { panic!("non-empty segments") };
+        segment
     }
 
     /// Appends one record, rotating to a new segment whenever the active segment would exceed
@@ -152,7 +158,6 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
                     rec.synced = true;
                 }
             }
-            seg.synced = true;
         }
         let next_gen = self.manifests.last().map_or(1, |m| m.generation + 1);
         let live_segments = self.segments.iter().map(|s| s.id).collect();
@@ -205,11 +210,10 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
         }
 
         // Discard unsynced / torn records unless the planted bug accepts torn tails.
+        let keep_torn = self.plant.has(StorePlant::KeepTornTail);
         for seg in &mut self.segments {
-            if !self.plant.has(StorePlant::KeepTornTail) {
-                seg.records.retain(|r| r.synced && !r.torn);
-                seg.bytes = seg.records.iter().map(DiskRecord::encoded_bytes).sum();
-            }
+            seg.records.retain(|r| if r.torn { keep_torn } else { r.synced });
+            seg.bytes = seg.records.iter().map(DiskRecord::encoded_bytes).sum();
         }
 
         // Reconcile index: unless the planted bug trusts a stale manifest blindly, scan all
@@ -240,22 +244,37 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
         Ok(())
     }
 
-    fn fault_state(&self) -> StorageFaultState {
-        let unsynced_tail_bytes = self
-            .segments
-            .iter()
-            .flat_map(|s| s.records.iter())
+    fn draw_fault(&self, tape: &Tape, swarm: StorageFaultSwarm) -> Option<StorageFault> {
+        // A clean file may sit beside any number of differently sized dirty tails.
+        // Pick the candidate before measuring the length used to draw its cut.
+        let slot = if self.segments.len() > 1
+            && (swarm.has(StorageFaultKind::MissingArtifact) || swarm.has(StorageFaultKind::TornTail))
+        {
+            tape.index(self.segments.len(), "candidate artifact")
+        } else {
+            0
+        };
+        let unsynced_tail_bytes = self.segments[slot].records.iter()
             .filter(|r| !r.synced)
             .map(DiskRecord::encoded_bytes)
             .sum();
-        let pending_syncs = self.segments.iter().filter(|s| !s.synced).count();
-        StorageFaultState {
-            artifacts: self.segments.len(),
+        let pending_syncs = self.segments.iter().filter(|s| s.pending()).count();
+        let state = StorageFaultState {
+            artifacts: 1,
             unsynced_tail_bytes,
             prior_generations: self.manifests.len().saturating_sub(1),
             pending_syncs,
-            gc_phases: if self.segments.len() > 1 { 3 } else { 0 },
+            gc_phases: if self.segments.len() > 1 { 2 } else { 0 },
+        };
+        let mut fault = swarm.draw_fault(tape, state)?;
+        match &mut fault {
+            StorageFault::MissingArtifact { artifact_slot }
+            | StorageFault::TornTail { artifact_slot, .. } => *artifact_slot = slot,
+            StorageFault::StaleManifestRoot { .. }
+            | StorageFault::ReorderedSync { .. }
+            | StorageFault::CrashMidGc { .. } => {}
         }
+        Some(fault)
     }
 
     fn has_torn_record(&self) -> bool {
@@ -285,24 +304,30 @@ impl<S: Planted<StorePlant>> StorageFaultTarget for SegmentedStore<S> {
     fn inject_storage_fault(&mut self, fault: StorageFault) -> Result<(), StoreBroken> {
         match fault {
             StorageFault::MissingArtifact { artifact_slot } => {
-                if artifact_slot < self.segments.len() {
-                    let removed = self.segments.remove(artifact_slot);
-                    for rec in removed.records {
-                        if rec.synced && !rec.torn {
-                            self.durable_keys_lost_externally.push(rec.key);
-                        }
+                let removed = self.segments.remove(artifact_slot);
+                for rec in removed.records {
+                    if rec.synced && !rec.torn {
+                        self.durable_keys_lost_externally.push(rec.key);
                     }
                 }
                 self.recover()
             }
-            StorageFault::TornTail { artifact_slot, keep_bytes: _, granularity: _ } => {
-                if let Some(seg) = self.segments.get_mut(artifact_slot) {
-                    if let Some(last) = seg.records.last_mut() {
-                        if !last.synced {
-                            last.torn = true;
+            StorageFault::TornTail { artifact_slot, mut keep_bytes, .. } => {
+                let seg = &mut self.segments[artifact_slot];
+                let mut cut = None;
+                for (index, rec) in seg.records.iter_mut().enumerate() {
+                    if !rec.synced {
+                        if keep_bytes < rec.encoded_bytes() {
+                            // A boundary cut leaves no bytes of the next record.
+                            rec.torn = keep_bytes != 0;
+                            cut = Some(if rec.torn { index + 1 } else { index });
+                            break;
                         }
+                        keep_bytes -= rec.encoded_bytes();
                     }
                 }
+                let Some(cut) = cut else { panic!("tear must cut a dirty record") };
+                seg.records.truncate(cut);
                 self.recover()
             }
             StorageFault::StaleManifestRoot { lag_generations } => {
@@ -311,27 +336,29 @@ impl<S: Planted<StorePlant>> StorageFaultTarget for SegmentedStore<S> {
                 self.recover()
             }
             StorageFault::ReorderedSync { promote_slot, defer_slot } => {
-                if promote_slot < self.segments.len() && defer_slot < promote_slot {
-                    for rec in &mut self.segments[promote_slot].records {
-                        if !rec.torn {
-                            rec.synced = true;
-                        }
+                assert!(defer_slot < promote_slot);
+                let Some(promoted) = self.segments.iter_mut().filter(|s| s.pending()).nth(promote_slot) else {
+                    panic!("promoted slot must be pending");
+                };
+                for rec in &mut promoted.records {
+                    if !rec.torn {
+                        rec.synced = true;
                     }
-                    self.segments[promote_slot].synced = true;
-                    // Earlier defer_slot remains unsynced when crash hits.
                 }
                 self.recover()
             }
             StorageFault::CrashMidGc { phase } => {
-                if phase == 0 && self.segments.len() > 1 {
-                    let dropped = self.segments.remove(0);
-                    for rec in dropped.records {
-                        if rec.synced && !rec.torn {
-                            self.durable_keys_lost_externally.push(rec.key);
-                        }
-                    }
-                } else if phase == 1 && self.manifests.len() > 1 {
-                    self.manifests.pop();
+                // GC relocates the oldest segment and unlinks its original. Crash
+                // either before the root swap (dangling old id) or just after.
+                // Unlike an external unlink this must never excuse committed loss.
+                assert!(self.segments.len() > 1 && phase < 2);
+                self.segments[0].id = self.next_seg_id;
+                self.next_seg_id += 1;
+                if phase == 1 {
+                    let Some(root) = self.manifests.last() else { panic!("missing initial root") };
+                    let generation = root.generation + 1;
+                    let live_segments = self.segments.iter().map(|s| s.id).collect();
+                    self.manifests.push(ManifestSnapshot { generation, live_segments });
                 }
                 self.recover()
             }
@@ -433,7 +460,7 @@ fn store_run(tape: &Tape, plant: impl Planted<StorePlant>) -> Result<(), Broken<
         }
 
         // Inject storage faults drawn from the swarm whenever applicable.
-        if let Some(fault) = swarm.draw_fault(tape, store.fault_state()) {
+        if let Some(fault) = store.draw_fault(tape, swarm) {
             fault.apply(&mut store, tape).map_err(Broken::Oracle)?;
             if store.has_torn_record() {
                 return Err(Broken::Oracle(StoreBroken::TornTailSurvivedRecovery));
@@ -444,8 +471,8 @@ fn store_run(tape: &Tape, plant: impl Planted<StorePlant>) -> Result<(), Broken<
                     return Err(Broken::Oracle(StoreBroken::CommittedKeyLost { key }));
                 }
             }
-            // Refresh committed baseline after external artifact removal.
-            committed_keys.retain(|k| !store.durable_keys_lost_externally.contains(k));
+            // Include records made durable by a promoted sync in subsequent checks.
+            committed_keys = live;
         }
 
         let max_bytes = store.max_multi_record_segment_bytes();
@@ -460,6 +487,60 @@ fn store_run(tape: &Tape, plant: impl Planted<StorePlant>) -> Result<(), Broken<
 }
 
 const STORE_CONFIG: Config = Config::cases(256).must_reach_points(ALL_STORE_POINTS);
+
+#[test]
+fn refused_fault_does_not_satisfy_coverage() {
+    let tape = Tape::calm();
+    let mut store = SegmentedStore::new(SimLimits::HOSTILE_MIN, StorePlant::FailOnMissingArtifact);
+    store.append(1, 16);
+    store.sync_and_commit();
+    let fault = StorageFault::MissingArtifact { artifact_slot: 0 };
+    assert!(fault.apply(&mut store, &tape).is_err());
+    let mut record = crate::Record::new();
+    tape.finish(&mut record);
+    assert!(record.reached.is_empty());
+}
+
+#[test]
+fn only_partial_tails_leave_a_torn_record_after_the_synced_prefix() {
+    let frame = RECORD_HEADER_BYTES + 16;
+    for keep_bytes in [0, 1, frame, frame + 1] {
+        let fault = StorageFault::TornTail {
+            artifact_slot: 0,
+            keep_bytes,
+            granularity: TearGranularity::AnyByte,
+        };
+        for plant in [StorePlant::None, StorePlant::KeepTornTail] {
+            let mut store = SegmentedStore::new(SimLimits::HOSTILE_MAX, plant);
+            store.append(1, 16);
+            store.sync_and_commit();
+            store.append(2, 16);
+            store.append(3, 16);
+            assert_eq!(store.inject_storage_fault(fault), Ok(()));
+            let torn = plant == StorePlant::KeepTornTail && keep_bytes % frame != 0;
+            assert_eq!(store.has_torn_record(), torn);
+            let expected = if torn { vec![1, if keep_bytes < frame { 2 } else { 3 }] } else { vec![1] };
+            assert_eq!(store.live_key_set(), expected);
+        }
+    }
+}
+
+#[test]
+fn pending_sync_slots_skip_clean_segments_and_gc_preserves_committed_keys() {
+    let mut store = SegmentedStore::new(SimLimits::HOSTILE_MIN, NoPlant);
+    store.append(1, 48);
+    store.append(2, 16);
+    store.sync_and_commit();
+    store.append(3, 16);
+    store.append(4, 48);
+    let fault = StorageFault::ReorderedSync { defer_slot: 0, promote_slot: 1 };
+    assert_eq!(store.inject_storage_fault(fault), Ok(()));
+    assert_eq!(store.live_key_set(), vec![1, 2, 4]);
+    for phase in 0..2 {
+        assert_eq!(store.inject_storage_fault(StorageFault::CrashMidGc { phase }), Ok(()));
+        assert_eq!(store.live_key_set(), vec![1, 2, 4]);
+    }
+}
 
 kind_test! {
     /// Hostile tiny limits + full storage-fault swarm exercise every rollover, GC, and storage

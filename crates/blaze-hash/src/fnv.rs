@@ -43,35 +43,6 @@ pub const fn fnv1a_32(bytes: &[u8]) -> u32 {
     Fnv1a32::new().bytes(bytes).get()
 }
 
-// Each step wraps at the width of its hash, including during const evaluation.
-macro_rules! fnv_bytes {
-    ($hash:ident, $word:ident, $prime:ident) => {
-        /// After one byte.
-        #[must_use]
-        pub const fn byte(self, byte: u8) -> $hash {
-            $hash { state: (self.state ^ byte as $word).wrapping_mul($prime) }
-        }
-
-        /// After `bytes`.
-        #[must_use]
-        pub const fn bytes(self, bytes: &[u8]) -> $hash {
-            let mut hash = self;
-            let mut at = 0;
-            while at < bytes.len() {
-                hash = hash.byte(bytes[at]);
-                at += 1;
-            }
-            hash
-        }
-
-        /// The hash of everything given so far.
-        #[must_use]
-        pub const fn get(self) -> $word {
-            self.state
-        }
-    };
-}
-
 /// A 32-bit FNV-1a of bytes given in parts: the same as [`fnv1a_32`] of them joined. A value, as
 /// [`Fnv1a64`] is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,7 +58,30 @@ impl Fnv1a32 {
         Fnv1a32 { state: FNV32_OFFSET }
     }
 
-    fnv_bytes!(Fnv1a32, u32, FNV32_PRIME);
+    /// After one byte.
+    #[must_use]
+    pub const fn byte(self, byte: u8) -> Fnv1a32 {
+        let word = u32::from_le_bytes([byte, 0, 0, 0]);
+        Self { state: (self.state ^ word).wrapping_mul(FNV32_PRIME) }
+    }
+
+    /// After `bytes`.
+    #[must_use]
+    pub const fn bytes(self, bytes: &[u8]) -> Fnv1a32 {
+        let mut hash = self;
+        let mut rest = bytes;
+        while let Some((byte, tail)) = rest.split_first() {
+            hash = hash.byte(*byte);
+            rest = tail;
+        }
+        hash
+    }
+
+    /// The hash of everything given so far.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.state
+    }
 }
 
 /// A 64-bit FNV-1a of bytes given in parts: the same as [`fnv1a_64`] of them joined. A value,
@@ -111,7 +105,30 @@ impl Fnv1a64 {
         Fnv1a64 { state }
     }
 
-    fnv_bytes!(Fnv1a64, u64, FNV64_PRIME);
+    /// After one byte.
+    #[must_use]
+    pub const fn byte(self, byte: u8) -> Fnv1a64 {
+        let word = u64::from_le_bytes([byte, 0, 0, 0, 0, 0, 0, 0]);
+        Self { state: (self.state ^ word).wrapping_mul(FNV64_PRIME) }
+    }
+
+    /// After `bytes`.
+    #[must_use]
+    pub const fn bytes(self, bytes: &[u8]) -> Fnv1a64 {
+        let mut hash = self;
+        let mut rest = bytes;
+        while let Some((byte, tail)) = rest.split_first() {
+            hash = hash.byte(*byte);
+            rest = tail;
+        }
+        hash
+    }
+
+    /// The hash of everything given so far.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.state
+    }
 
     /// After the UTF-8 bytes of `text` (no length, no terminator: `"ab"` then `"c"` hashes as
     /// `"abc"`; a caller joining fields writes a separator byte).
@@ -165,7 +182,71 @@ impl Hasher for Fnv1a64 {
         *self = self.bytes(bytes);
     }
 
-    fixed_width_writes!();
+    #[inline]
+    fn write_u8(&mut self, it: u8) {
+        self.write(&[it]);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, it: u16) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u32(&mut self, it: u32) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u64(&mut self, it: u64) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u128(&mut self, it: u128) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_usize(&mut self, it: usize) {
+        #[cfg(target_pointer_width = "64")]
+        self.write(&it.to_le_bytes());
+        #[cfg(target_pointer_width = "32")]
+        self.write(&u64::from(u32::from_ne_bytes(it.to_ne_bytes())).to_le_bytes());
+    }
+
+    #[inline]
+    fn write_i8(&mut self, it: i8) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_i16(&mut self, it: i16) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_i32(&mut self, it: i32) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_i64(&mut self, it: i64) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_i128(&mut self, it: i128) {
+        self.write(&it.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_isize(&mut self, it: isize) {
+        #[cfg(target_pointer_width = "64")]
+        self.write(&it.to_le_bytes());
+        #[cfg(target_pointer_width = "32")]
+        self.write(&i64::from(i32::from_ne_bytes(it.to_ne_bytes())).to_le_bytes());
+    }
 }
 
 /// Text written with `write!` is hashed as its UTF-8 bytes, with nothing allocated.
@@ -181,7 +262,7 @@ mod tests {
     use core::fmt::Write as _;
     use core::hash::Hasher as _;
 
-    use super::*;
+    use super::{FNV64_OFFSET, FNV64_PRIME, Fnv1a32, Fnv1a64, fnv1a_32, fnv1a_64};
 
     /// The vectors of draft-eastlake-fnv's test suite (section 7, "FNV1a" rows) and of Noll's
     /// `test_fnv.c`.
@@ -270,7 +351,7 @@ mod tests {
     #[test]
     fn formatted_text_hashes_as_its_bytes() {
         let mut hasher = Fnv1a64::new();
-        write!(hasher, "{}{}", "foo", 42).unwrap();
+        assert_eq!(write!(hasher, "{}{}", "foo", 42), Ok(()));
         assert_eq!(hasher.get(), fnv1a_64(b"foo42"));
     }
 }

@@ -20,11 +20,12 @@
 //! The crate owns no IO, clock or thread, and allocates only in the allocator it is handed, so
 //! the compiler runs it in const evaluation and a test runs it as it is.
 
-// Under test the crate has std, which its tests and blaze-sim's checks run on.
-#![cfg_attr(not(test), no_std)]
-#![feature(allocator_ext)]
+#![no_std]
+#![cfg_attr(test, feature(thread_local))]
+#![feature(allocator_api, allocator_ext, cfg_target_thread_local)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

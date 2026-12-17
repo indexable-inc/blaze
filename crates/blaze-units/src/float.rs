@@ -1,6 +1,5 @@
 //! The derived quantities, f64 in base units: [`Area`] (m^2), [`Volume`] (m^3), [`Mass`] (kg),
-//! [`Density`] (kg/m^3). Answers, not keys (see the crate's doc). Each constructor refuses a
-//! value that is not finite, so comparison is total on every value that exists.
+//! [`Density`] (kg/m^3). All stored results saturate at the finite endpoints and map NaN to zero.
 
 use core::{
     marker::PhantomData,
@@ -9,147 +8,223 @@ use core::{
 
 use crate::{Length, kind::Kind, kind::Plain};
 
-macro_rules! float_quantity {
-    (
-        $(#[$doc:meta])*
-        $name:ident, $field:ident, base $base:ident / $as_base:ident,
-        units [$($(#[$udoc:meta])* $unit:ident / $as_unit:ident = $per:expr;)*]
-    ) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, PartialOrd, Debug, Default)]
-        pub struct $name<K: Kind = Plain> {
-            $field: f64,
-            kind: PhantomData<K>,
-        }
-
-        impl<K: Kind> $name<K> {
-            /// None of it.
-            pub const ZERO: $name<K> = $name { $field: 0.0, kind: PhantomData };
-
-            #[doc = concat!("`x` in the base unit, ", stringify!($base), ".")]
-            ///
-            /// # Panics
-            ///
-            /// When `x` is NaN or infinite.
-            pub fn $base(x: f64) -> $name<K> {
-                assert!(x.is_finite(), concat!("blaze-units: ", stringify!($name), "::", stringify!($base), " of a value that is not finite"));
-                $name { $field: x, kind: PhantomData }
-            }
-
-            #[doc = concat!("In the base unit, ", stringify!($base), ".")]
-            pub fn $as_base(self) -> f64 {
-                self.$field
-            }
-
-            $(
-                $(#[$udoc])*
-                ///
-                /// # Panics
-                ///
-                /// When `x` is NaN or infinite.
-                pub fn $unit(x: f64) -> $name<K> {
-                    $name::$base(x * $per)
-                }
-
-                #[doc = concat!("In ", stringify!($unit), " (one rounding).")]
-                pub fn $as_unit(self) -> f64 {
-                    self.$field / $per
-                }
-            )*
-
-            /// The magnitude.
-            pub fn abs(self) -> $name<K> {
-                $name { $field: self.$field.abs(), kind: PhantomData }
-            }
-
-            /// The same quantity as a plain one.
-            pub fn plain(self) -> $name<Plain> {
-                $name { $field: self.$field, kind: PhantomData }
-            }
-        }
-
-        impl<K: Kind> Add for $name<K> {
-            type Output = $name<K>;
-            fn add(self, o: $name<K>) -> $name<K> {
-                $name::$base(self.$field + o.$field)
-            }
-        }
-
-        impl<K: Kind> Sub for $name<K> {
-            type Output = $name<K>;
-            fn sub(self, o: $name<K>) -> $name<K> {
-                $name::$base(self.$field - o.$field)
-            }
-        }
-
-        impl<K: Kind> Neg for $name<K> {
-            type Output = $name<K>;
-            fn neg(self) -> $name<K> {
-                $name { $field: -self.$field, kind: PhantomData }
-            }
-        }
-
-        impl<K: Kind> Mul<f64> for $name<K> {
-            type Output = $name<K>;
-            fn mul(self, k: f64) -> $name<K> {
-                $name::$base(self.$field * k)
-            }
-        }
-
-        impl<K: Kind> Div<f64> for $name<K> {
-            type Output = $name<K>;
-            fn div(self, k: f64) -> $name<K> {
-                $name::$base(self.$field / k)
-            }
-        }
-
-        impl<K: Kind> Div for $name<K> {
-            type Output = f64;
-            fn div(self, o: $name<K>) -> f64 {
-                self.$field / o.$field
-            }
-        }
-    };
+/// A finite base value with metre and kilogram exponents fixed by the public aliases.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Default)]
+pub struct Quantity<K: Kind, const M: i8, const KG: i8> {
+    value: f64,
+    kind: PhantomData<K>,
 }
 
-float_quantity! {
-    /// An area, in square metres.
-    Area, m2, base m2 / as_m2,
-    units [
-        /// `x` square millimetres.
-        mm2 / as_mm2 = 1e-6;
-    ]
+/// An area, in square metres.
+pub type Area<K = Plain> = Quantity<K, 2, 0>;
+
+/// A volume, in cubic metres.
+pub type Volume<K = Plain> = Quantity<K, 3, 0>;
+
+/// A mass, in kilograms.
+pub type Mass<K = Plain> = Quantity<K, 0, 1>;
+
+/// A density, in kilograms per cubic metre.
+pub type Density<K = Plain> = Quantity<K, -3, 1>;
+
+impl<K: Kind, const M: i8, const KG: i8> Quantity<K, M, KG> {
+    /// None of it.
+    pub const ZERO: Self = Self { value: 0.0, kind: PhantomData };
+
+    fn base(x: f64) -> Self {
+        let value = if x.is_nan() { 0.0 } else { x.max(f64::MIN).min(f64::MAX) };
+        Self { value, kind: PhantomData }
+    }
+
+    /// The magnitude.
+    pub fn abs(self) -> Self {
+        Self { value: self.value.abs(), kind: PhantomData }
+    }
+
+    /// The same quantity as a plain one.
+    pub fn plain(self) -> Quantity<Plain, M, KG> {
+        Quantity { value: self.value, kind: PhantomData }
+    }
 }
 
-float_quantity! {
-    /// A volume, in cubic metres.
-    Volume, m3, base m3 / as_m3,
-    units [
-        /// `x` cubic millimetres.
-        mm3 / as_mm3 = 1e-9;
-        /// `x` litres.
-        litres / as_litres = 1e-3;
-    ]
+impl<K: Kind, const M: i8, const KG: i8> Add for Quantity<K, M, KG> {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self::base(self.value + rhs.value)
+    }
 }
 
-float_quantity! {
-    /// A mass, in kilograms.
-    Mass, kg, base kg / as_kg,
-    units [
-        /// `x` grams.
-        g / as_g = 1e-3;
-        /// `x` tonnes.
-        tonnes / as_tonnes = 1e3;
-    ]
+impl<K: Kind, const M: i8, const KG: i8> Sub for Quantity<K, M, KG> {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        Self::base(self.value - rhs.value)
+    }
 }
 
-float_quantity! {
-    /// A density, in kilograms per cubic metre.
-    Density, kg_per_m3, base kg_per_m3 / as_kg_per_m3,
-    units [
-        /// `x` grams per cubic centimetre.
-        g_per_cm3 / as_g_per_cm3 = 1e3;
-    ]
+impl<K: Kind, const M: i8, const KG: i8> Neg for Quantity<K, M, KG> {
+    type Output = Self;
+
+    fn neg(self) -> Self::Output {
+        Self { value: -self.value, kind: PhantomData }
+    }
+}
+
+impl<K: Kind, const M: i8, const KG: i8> Mul<f64> for Quantity<K, M, KG> {
+    type Output = Self;
+
+    fn mul(self, rhs: f64) -> Self::Output {
+        Self::base(self.value * rhs)
+    }
+}
+
+impl<K: Kind, const M: i8, const KG: i8> Div<f64> for Quantity<K, M, KG> {
+    type Output = Self;
+
+    fn div(self, rhs: f64) -> Self::Output {
+        Self::base(self.value / rhs)
+    }
+}
+
+impl<K: Kind, const M: i8, const KG: i8> Div for Quantity<K, M, KG> {
+    type Output = f64;
+
+    fn div(self, rhs: Self) -> Self::Output {
+        self.value / rhs.value
+    }
+}
+
+impl<K: Kind> core::fmt::Debug for Area<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Area").field("m2", &self.value).field("kind", &self.kind).finish()
+    }
+}
+
+impl<K: Kind> Area<K> {
+    /// `x` square metres.
+    pub fn m2(x: f64) -> Self {
+        Self::base(x)
+    }
+
+    /// In square metres.
+    pub fn as_m2(self) -> f64 {
+        self.value
+    }
+
+    /// `x` square millimetres.
+    pub fn mm2(x: f64) -> Self {
+        Self::base(x * 1e-6)
+    }
+
+    /// In square millimetres.
+    pub fn as_mm2(self) -> f64 {
+        self.value / 1e-6
+    }
+}
+
+impl<K: Kind> core::fmt::Debug for Volume<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Volume").field("m3", &self.value).field("kind", &self.kind).finish()
+    }
+}
+
+impl<K: Kind> Volume<K> {
+    /// `x` cubic metres.
+    pub fn m3(x: f64) -> Self {
+        Self::base(x)
+    }
+
+    /// In cubic metres.
+    pub fn as_m3(self) -> f64 {
+        self.value
+    }
+
+    /// `x` cubic millimetres.
+    pub fn mm3(x: f64) -> Self {
+        Self::base(x * 1e-9)
+    }
+
+    /// In cubic millimetres.
+    pub fn as_mm3(self) -> f64 {
+        self.value / 1e-9
+    }
+
+    /// `x` litres.
+    pub fn litres(x: f64) -> Self {
+        Self::base(x * 1e-3)
+    }
+
+    /// In litres.
+    pub fn as_litres(self) -> f64 {
+        self.value / 1e-3
+    }
+}
+
+impl<K: Kind> core::fmt::Debug for Mass<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Mass").field("kg", &self.value).field("kind", &self.kind).finish()
+    }
+}
+
+impl<K: Kind> Mass<K> {
+    /// `x` kilograms.
+    pub fn kg(x: f64) -> Self {
+        Self::base(x)
+    }
+
+    /// In kilograms.
+    pub fn as_kg(self) -> f64 {
+        self.value
+    }
+
+    /// `x` grams.
+    pub fn g(x: f64) -> Self {
+        Self::base(x * 1e-3)
+    }
+
+    /// In grams.
+    pub fn as_g(self) -> f64 {
+        self.value / 1e-3
+    }
+
+    /// `x` tonnes.
+    pub fn tonnes(x: f64) -> Self {
+        Self::base(x * 1e3)
+    }
+
+    /// In tonnes.
+    pub fn as_tonnes(self) -> f64 {
+        self.value / 1e3
+    }
+}
+
+impl<K: Kind> core::fmt::Debug for Density<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Density").field("kg_per_m3", &self.value).field("kind", &self.kind).finish()
+    }
+}
+
+impl<K: Kind> Density<K> {
+    /// `x` kilograms per cubic metre.
+    pub fn kg_per_m3(x: f64) -> Self {
+        Self::base(x)
+    }
+
+    /// In kilograms per cubic metre.
+    pub fn as_kg_per_m3(self) -> f64 {
+        self.value
+    }
+
+    /// `x` grams per cubic centimetre.
+    pub fn g_per_cm3(x: f64) -> Self {
+        Self::base(x * 1e3)
+    }
+
+    /// In grams per cubic centimetre.
+    pub fn as_g_per_cm3(self) -> f64 {
+        self.value / 1e3
+    }
 }
 
 impl<K1: Kind, K2: Kind> Mul<Length<K2>> for Area<K1> {

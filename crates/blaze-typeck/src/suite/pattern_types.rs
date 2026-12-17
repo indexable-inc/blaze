@@ -145,13 +145,14 @@ fn const_set_canonical_sorting_dedup_and_bounds() {
     assert_eq!(canonical_const_set(&[]).unwrap_err(), CheckError::Malformed(Malformed::EmptyPatternSet));
 
     // Exactly `MAX_PATTERN_SET_MEMBERS` succeeds; one more hits `Limit::PatternSetMembers`.
-    let at_cap: Vec<u128> = (1..=MAX_PATTERN_SET_MEMBERS as u128).collect();
+    let cap = u128::try_from(MAX_PATTERN_SET_MEMBERS).expect("member limit fits u128");
+    let at_cap: Vec<u128> = (1..=cap).collect();
     let (capped, nc) = canonical_const_set(&at_cap).expect("at cap succeeds");
     assert_eq!(nc, MAX_PATTERN_SET_MEMBERS);
     assert_eq!(capped[0], 1);
-    assert_eq!(capped[nc - 1], MAX_PATTERN_SET_MEMBERS as u128);
+    assert_eq!(capped[nc - 1], cap);
 
-    let over_cap: Vec<u128> = (1..=(MAX_PATTERN_SET_MEMBERS + 1) as u128).collect();
+    let over_cap: Vec<u128> = (1..=cap + 1).collect();
     assert_eq!(
         canonical_const_set(&over_cap).unwrap_err(),
         CheckError::Limit(Limit::PatternSetMembers),

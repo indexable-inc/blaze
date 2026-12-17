@@ -90,7 +90,7 @@ pub fn build_launch(w: WorldRef<'_>) {
 
     let drop_at: f32 = 0.35;
     let burn_at: f32 = 3.8;
-    let glow: f32 = 4.93;
+    let glow = crate::hdr::HEADROOM;
     let home: f32 = burn_at + 1.8;
 
     let launch = w

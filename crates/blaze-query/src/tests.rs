@@ -62,6 +62,19 @@ fn a_query_over_a_query_keeps_the_need() {
     assert!(read(outer(Answer::need(9)).map(|_| "unreached")) == Err(Stop::Unmade(9)));
 }
 
+#[test]
+fn and_then_only_asks_again_for_a_fact() {
+    let mut calls = 0;
+    let mut ask = |key: Q| {
+        calls += 1;
+        Answer::need(key + 1)
+    };
+    assert!(read(Answer::have(5).and_then(&mut ask)) == Err(Stop::Unmade(6)));
+    assert!(read(Answer::absent().and_then(&mut ask)) == Ok(None));
+    assert!(read(Answer::need(5).and_then(&mut ask)) == Err(Stop::Unmade(5)));
+    assert_eq!(calls, 1);
+}
+
 /// `require`: absence is the caller's error, the need stays a need. Control: have is the value.
 #[test]
 fn require_makes_absence_an_error_and_keeps_the_need() {
@@ -136,4 +149,33 @@ fn an_error_outranks_the_answer_beside_it() {
     assert!(Answer::<u8, Q>::have(1).outranked_by(Stop::Failed) == Stop::Failed);
     assert!(Answer::<u8, Q>::absent().outranked_by(Stop::Failed) == Stop::Failed);
     assert!(read(Answer::<u8, Q>::need(5).map(|_| "x")) == Err(Stop::Unmade(5)), "the control: the same need read alone is the need");
+}
+
+#[test]
+fn deep_zip_keeps_first_need_across_duplicates_and_absences() {
+    let mut answer = Answer::<(), Q>::absent();
+    let mut mapped = 0_u32;
+    for key in [Q::MAX, Q::MAX, 0, 1].into_iter().cycle().take(65_536) {
+        answer = answer.zip(Answer::<(), Q>::need(key)).map(|_| {
+            mapped = mapped.saturating_add(1);
+        });
+    }
+    assert!(read(answer.map(|_| "unexpected")) == Err(Stop::Unmade(Q::MAX)));
+    assert_eq!(mapped, 0);
+}
+
+#[test]
+fn opaque_keys_survive_transpose_and_map_need_once() {
+    for key in ["", "\0\\\"\n", "量e\u{301}🙂אב\u{10ffff}", "(((["] {
+        let answer: Answer<Result<&'static str, Stop>, &str> = Answer::need(key);
+        let mut seen = None;
+        let renamed = answer.map_need(|original| {
+            assert!(seen.is_none());
+            seen = Some(original);
+            0_u32
+        });
+        assert!(read_fallible(renamed.transpose()) == Err(Stop::Unmade(0)));
+        assert_eq!(seen, Some(key));
+        assert!(read(Answer::have(key)) == Ok(Some(key)));
+    }
 }

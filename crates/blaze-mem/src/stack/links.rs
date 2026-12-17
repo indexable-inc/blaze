@@ -4,7 +4,7 @@
 use core::mem;
 
 use super::{Links, NONE};
-use crate::{MemError, Region, Tag, sync::atomic::AtomicU32};
+use crate::{MemError, Region, Tag, sync::atomic::{AtomicU32, Ordering}};
 
 pub(crate) struct LinkTable {
     region: Region,
@@ -14,27 +14,35 @@ impl LinkTable {
     const STRIDE: usize = mem::size_of::<AtomicU32>();
 
     pub(crate) fn new(count: u32, tag: Tag) -> Result<LinkTable, MemError> {
-        let bytes = (count as usize).checked_mul(Self::STRIDE).ok_or(MemError::TooLarge {
+        let bytes = crate::index(count).checked_mul(Self::STRIDE).ok_or(MemError::TooLarge {
             tag,
             what: "a link table's entries",
-            wanted: count as usize,
+            wanted: crate::index(count),
         })?;
         Ok(LinkTable { region: Region::reserve(bytes, tag)? })
     }
 
-    /// Makes the link of `index` exist, unlinked.
+    /// Commit links through `index` before claiming any slots. Concurrent callers may
+    /// prepare overlapping ranges because this does not initialize or overwrite links.
+    pub(crate) fn ensure(&self, index: u32) -> Result<(), MemError> {
+        let end = crate::index(index).checked_add(1)
+            .and_then(|count| count.checked_mul(Self::STRIDE))
+            .ok_or(MemError::TooLarge {
+                tag: self.region.tag(),
+                what: "a link table's index",
+                wanted: crate::index(index),
+            })?;
+        self.region.ensure(end)
+    }
+
+    /// Initialize a newly claimed link, unlinked.
     ///
     /// # Safety
     ///
-    /// `index` is new: no thread has seen it, so no other thread reaches its link.
-    pub(crate) unsafe fn init(&self, index: u32) -> Result<(), MemError> {
-        let offset = index as usize * Self::STRIDE;
-        self.region.ensure(offset + Self::STRIDE)?;
-        let link = self.region.at(offset).cast::<AtomicU32>();
-        // SAFETY: the slot is committed (just ensured), aligned (a page-aligned base plus a
-        // multiple of the stride) and, by the caller, reached by no other thread.
-        unsafe { link.write(AtomicU32::new(NONE)) };
-        Ok(())
+    /// `ensure` succeeded through `index` and the caller exclusively claimed this new slot.
+    pub(crate) unsafe fn init_committed(&self, index: u32) {
+        // The claiming thread owns the index until a release push publishes it.
+        self.link(index).store(NONE, Ordering::Relaxed);
     }
 
     /// The bytes its region committed, counted to its tag.
@@ -47,10 +55,11 @@ impl LinkTable {
 impl Links for LinkTable {
     #[inline]
     fn link(&self, index: u32) -> &AtomicU32 {
-        let offset = index as usize * Self::STRIDE;
-        debug_assert!(offset + Self::STRIDE <= self.region.committed());
-        // SAFETY: every index a stack holds was made with `init` first, so its link is
-        // committed and initialized; the region lives as long as `self`.
+        assert!(crate::index(index) < self.region.committed() / Self::STRIDE, "uncommitted stack link");
+        let offset = crate::index(index) * Self::STRIDE;
+        // SAFETY: the check covers a whole stride and prevents offset overflow. The page-aligned
+        // reservation grows only, starts zeroed (valid for both core and blaze_check AtomicU32),
+        // and is accessed only through shared atomics until this table is dropped.
         unsafe { self.region.at(offset).cast::<AtomicU32>().as_ref() }
     }
 }

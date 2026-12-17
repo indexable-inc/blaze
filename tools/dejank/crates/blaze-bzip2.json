@@ -1,0 +1,113 @@
+{
+  "crate": "blaze-bzip2",
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden bzip2 overflow checks, lazy bounded block allocation, selector/alphabet validation, RLE/MTF/BWT bounds, and Huffman lookahead",
+      "mechanism": "Checked stream/block/bit-position/output-counter overflow, deferred block allocation until needed and bounded it against output limits, rejected invalid selectors/alphabets/symbols instead of silent substitution, and hardened RLE arithmetic, MTF bounds, inverse-BWT indexing, and Huffman stale-table/lookahead checks.",
+      "files": [
+        "crates/blaze-bzip2/src/crc.rs",
+        "crates/blaze-bzip2/src/decode.rs",
+        "crates/blaze-bzip2/src/error.rs",
+        "crates/blaze-bzip2/src/huffman.rs",
+        "crates/blaze-bzip2/src/lib.rs",
+        "crates/blaze-bzip2/src/testing.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Enforce remaining output budgets on reused bzip2 block buffers",
+      "mechanism": "Tightened decode.rs so reused block buffers strictly enforce remaining output limits without over-allocating or exceeding configured caps.",
+      "files": [
+        "crates/blaze-bzip2/src/decode.rs"
+      ]
+    },
+    {
+      "lane": "H260",
+      "severity": "P2",
+      "summary": "Remove Stage-0-incompatible selector rounding and test repetition",
+      "mechanism": "Use quotient plus a remainder flag for the selector count, a fixed byte slice in the concatenation test and repeat().take() for generated runs. Cover an immediate end-of-block and every trailer bit in a second stream.",
+      "files": [
+        "crates/blaze-bzip2/src/testing.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check bzip2 buffer and table access and integer conversions.",
+      "mechanism": "Use checked lookups for CRC and Huffman tables, bound decoder access and check conversions in fixture generation.",
+      "files": [
+        "crates/blaze-bzip2/src/crc.rs",
+        "crates/blaze-bzip2/src/decode.rs",
+        "crates/blaze-bzip2/src/huffman.rs",
+        "crates/blaze-bzip2/src/testing.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Share one decoder allocator and guard encoder and streaming test scratch.",
+      "mechanism": "Release three cap vectors in decoder Drop and guard eight local buffers on every exit. Keep stored vectors at the public encode_in and decompress boundaries. Handle integer conversion failures explicitly. Static review only.",
+      "files": [
+        "crates/blaze-bzip2/src/decode.rs",
+        "crates/blaze-bzip2/src/testing.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Guard bzip2 test scratch and remove redundant stream copies.",
+      "mechanism": "Use a LinearGuard over cap::Vec for test generators and streaming buffers, retain the encoder output directly, propagate failed bit-writer pushes and cover appending to an existing buffer.",
+      "files": [
+        "crates/blaze-bzip2/src/testing.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H439",
+      "summary": "Remove the unused test std import and express the three simulation controls through Plant.",
+      "mechanism": "Preserve every planted fault and its typed failure pattern without user macros. Static review found only workspace dependencies, no build.rs or integration tests and no remaining source blockers.",
+      "files": [
+        "crates/blaze-bzip2/src/lib.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Report a spent cumulative bzip2 output budget even when the caller's slice is full.",
+      "mechanism": "Check the limit before requesting more room for a pending literal or run copy. Consume zero counts at the exact limit. Added second-stream tests for limits, malformed Huffman codes, empty streams and truncated or corrupt CRCs. Static review only.",
+      "files": [
+        "crates/blaze-bzip2/src/decode.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] bzip2 decoder; Wave-2 hardening complete in H43 (#3925) and re-verified clean in H92 (#3947)."
+  },
+  "conclusions": [
+    "Deferred bounded block allocation, cumulative output limits, strict selector/alphabet rejection, inverse-BWT indexing, and CRC handling are verified clean with zero remaining P0/P1 issues (#3925, #3947).",
+    "Wave-3 H188 audit hardened reused block buffer output budgets and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "Wave 4 H234 static audit. The decoder handles arbitrary bytes without text or numeric serialization. Stage-0 and workspace signature review found no changes needed.",
+    "H260 static review found existing block and combined CRC checks, end magic, trailing stream handling, randomized block refusal and original pointer bounds intact. No decoder changes or local test runs.",
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit covered decoder, CRC, Huffman and fixture access and conversions.",
+    "H408 static audit. crates/blaze-std/src/lib.rs:511 re-exports blaze_bzip2 as bzip2. Restored decompress with independent scratch and Vec<u8, B> output allocators and testing::encode_in with allocator-generic Vec<u8, A> output. crates/blaze-fetch/src/native/tests.rs:30 calls testing::encode_in in tar_bz2. crates/blaze-fetch/src/native.rs:284 uses Decoder directly. No external direct decompress call found."
+  ],
+  "edition_2026_11_ready": true,
+  "edition_blockers": []
+}

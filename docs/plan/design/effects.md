@@ -49,11 +49,10 @@ and checking one reads the root's summary.
 Code: the four words are `EffectSet` in `crates/blaze-ty/src/effect_ty.rs`, packed into
 `FnHeader` (`with_effects`, `declared_effects`), with `check_exact_effects` (the exact-list
 rule), `fn_ptr_coerces` (fewer words coerce to more) and `EffectRow` (a list polymorphic in a
-callee's `expect(e)`); built, called only by blaze-ty's tests. The attributes are known to
-`crates/blaze-surface/src/tool_attrs.rs` (`Stage::Effects`) and the fixtures are
-crates/blaze-real/extensions/a_expect.rs, a_nopanic.rs, a_noalloc.rs, a_nonblocking.rs and
-a_effects_gate.rs. No walk checks a body's effects on the item layer yet: the walk below is the
-design.
+callee's `expect(e)`). `crates/blaze-surface/src/tool_attrs.rs` recognizes the attributes.
+The original fixtures (`a_expect.rs`, `a_nopanic.rs`, `a_noalloc.rs`, `a_nonblocking.rs` and
+`a_effects_gate.rs`) are archived at `8e7b347210^:crates/blaze-real/extensions` before the
+2026-12-05 removal. For the current AIR walk in `crates/blaze-effects`, see [effect checking](effect-check.md).
 
 ## What is declared, and where it comes from
 
@@ -167,12 +166,11 @@ a function without an attribute builds byte for byte as before, and so does one 
 ## Purity
 
 `#[blaze::pure]` promises that, given equal arguments, a function returns an equal result and
-changes nothing but what its arguments reach, through every call it can make. It is not a word of
-the `expect` list: it is the empty list plus the conditions below, and it is what a cache of a
-function's results keys on. The deny-by-default lint `blaze::pure` holds it. Not built on the item
-layer: the attribute is known (blaze-surface tool_attrs.rs, `Stage::Effects`) and the fixture is
-crates/blaze-real/extensions/a_pure.rs; no check runs. It is one memoized summary per
-monomorphized instance, bottom-up and closed-world, on the same walk as the effect words.
+changes nothing but what its arguments reach, through every call it can make. Purity requires
+an empty `expect` list plus the conditions below, so a cache can key results on the arguments.
+The original probe was `a_pure.rs` in the same historical fixture
+set. `crates/blaze-effects/src/marks.rs` reads the attribute and `crates/blaze-effects/src/solve.rs`
+computes summaries bottom-up over the call graph.
 
 **The attribute.** On a function, a method, a foreign function or a trait (on a trait, every
 method of every impl is checked as if marked). `(trusted = "why")` is believed, not checked: its
@@ -304,7 +302,7 @@ kinds are above):
 | `Panic` | an `Assert` the MIR keeps (bounds, division, a UB check), the panic and abort entry points (`core::panicking::*`, `unwrap_failed`, `std::process::abort`, `handle_alloc_error`, ...), the `abort` intrinsic, the panic runtime's foreign symbols | yes | | |
 | `Overflow` | an optional overflow `Assert` of a body that inherits the setting (`#[rustc_inherit_overflow_checks]`); one its own crate keeps is `Panic` | when the marked crate checks overflow | | |
 | `Alloc` | `__rust_alloc*`, `alloc::alloc::{alloc, alloc_zeroed, dealloc, realloc}`, a `GlobalAlloc` impl's methods, `Global`'s and `System`'s `Allocator` methods, `malloc` and its family, `box_new` | | yes | |
-| `AllocIn` | any other `Allocator` impl's method (`Vec::new_in(frame)`) | | | |
+| `AllocIn` | any other `Allocator` impl’s method (for example, `<&Frame as Allocator>::allocate`) | | | |
 | `Block` | the blocking table (below) | | | yes |
 | `ForeignUnwind` | a foreign function blaze knows nothing of whose ABI may unwind and that is not `#[rustc_nounwind]`; `asm!(.., options(may_unwind))` | yes | | |
 | `ForeignUnknown` | a foreign function not in the foreign table; inline assembly | | yes | yes |
@@ -358,12 +356,11 @@ know is `ForeignUnwind` when its ABI may unwind (`"Rust"`, `"C-unwind"`, `"syste
 By type, in MIR, at the call: a call that dispatches to a method of an `Allocator` impl is
 `AllocIn` unless the impl's `Self`, the instance's arguments substituted and references taken
 off, is `alloc::alloc::Global` or `std::alloc::System` (the global heap), which is `Alloc`; every
-method of a `GlobalAlloc` impl is `Alloc`. So `Vec::new_in(frame).push(x)` reaches
-`<&Frame as Allocator>::allocate`, `AllocIn`, which `noalloc` allows: AGENTS.md rule 9's
-`Vec::new_in(frame)` / `Box::new_in(.., frame)` is exactly what a noalloc function may do. And
-`Vec::new().push(x)` reaches `<Global as Allocator>::allocate`, `Alloc`, refused. The allocator
-impl's own body is not walked (where a frame gets its next chunk is its business, not the
-caller's). No data flow is needed: `Global` is a type argument of every collection that uses it.
+method of a `GlobalAlloc` impl is `Alloc`. For example, `noalloc` allows
+`<&Frame as Allocator>::allocate` and rejects `<Global as Allocator>::allocate`.
+Classify the resolved allocation call without walking the allocator's implementation.
+For [`cap::Vec<T>`](using-alloc-unification.md), follow the provider supplied to growth
+via `using alloc`. The container type alone cannot identify the allocator.
 
 ### The blocking set, as data
 

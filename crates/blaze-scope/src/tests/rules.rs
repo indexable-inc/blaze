@@ -142,14 +142,19 @@ fn extern_crate_and_extern_prelude() {
 /// Rule: the standard prelude is the last lexical layer, and `#[no_implicit_prelude]` takes
 /// it (and the extern prelude) away.
 #[test]
-#[ignore = "CELLS GAP G5 (cells-core.md runner 19): under `#[no_implicit_prelude]` the cells leave an import unknown (\"1 imports or calls the cell core left unknown\")"]
 fn std_prelude_and_no_implicit_prelude() {
-    let (w, k) = fixtures::prelude();
+    let (mut w, k) = fixtures::prelude();
+    let child = w.module(k.b, "child", super::V::Priv);
+    w.use_as(child, "std::vec::Vec", "Bare", super::V::Priv);
+    w.use_as(child, "::std::vec::Vec", "Absolute", super::V::Priv);
     let s = solved(&w);
     assert_eq!(s.def(k.a, T, "Vec"), Some(k.vec_struct));
     assert!(s.errors(k.a).is_empty(), "{:?}", s.errors(k.a));
     assert_eq!(s.def(k.b, T, "Vec"), None);
     assert_eq!(import_error(s.errors(k.b)), Some((0, Unresolved::NotFound)));
+    assert_eq!(s.def(child, T, "Bare"), None);
+    assert_eq!(s.def(child, T, "Absolute"), Some(k.vec_struct));
+    assert_eq!(import_error(s.errors(child)), Some((0, Unresolved::NotFound)));
 }
 
 /// Rule: a `macro_rules!` is in scope from its definition on: a call before it fails, a call

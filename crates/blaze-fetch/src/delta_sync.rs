@@ -3,8 +3,8 @@
 
 //! Wire codecs and bounded, sans-IO reconciliation for content-addressed records.
 
-use blaze_own::cap::{Vec, VecDeque};
-use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
+use blaze_own::cap::{BTreeMap, BTreeSet, Vec, VecDeque};
+use blaze_own::{Alloc, AllocFailure, DropWith, FixedString, LinearGuard, Refused};
 use blaze_text::{Put, Show, Writes};
 
 use crate::remote_cas::{
@@ -42,6 +42,39 @@ pub enum DeltaSyncError {
     FormattedTextOverflow,
 }
 
+impl DeltaSyncError {
+    // The public error carries no allocator layout. Keep size overflow
+    // distinct from refusal of an otherwise representable allocation.
+    fn allocation(error: AllocFailure) -> Self {
+        match error {
+            AllocFailure::CapacityOverflow { .. } => Self::InvalidLength,
+            AllocFailure::Refused { .. } => Self::Allocation,
+        }
+    }
+
+    fn insertion<T: Copy>(error: Refused<T>) -> Self {
+        Self::allocation(error.why)
+    }
+
+    // Slice and integer conversion errors have no payload. Select the
+    // public reason according to which wire field failed to fit.
+    fn field_width(_error: core::array::TryFromSliceError) -> Self {
+        Self::InvalidLength
+    }
+
+    fn length_overflow(_error: core::num::TryFromIntError) -> Self {
+        Self::InvalidLength
+    }
+
+    fn slot_overflow(_error: core::num::TryFromIntError) -> Self {
+        Self::InvalidSlotCount
+    }
+
+    fn batch_limit(_error: core::num::TryFromIntError) -> Self {
+        Self::BatchLimitExceeded
+    }
+}
+
 impl Show for DeltaSyncError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.str(match self {
@@ -75,14 +108,37 @@ impl Show for DeltaSyncError {
 impl From<RemoteCasError> for DeltaSyncError {
     fn from(error: RemoteCasError) -> Self {
         match error {
+            RemoteCasError::DeltaSync(cause) => cause,
+            RemoteCasError::AllocFailure => Self::Allocation,
+            RemoteCasError::TruncatedFrame { .. }
+            | RemoteCasError::FrameLengthMismatch { .. }
+            | RemoteCasError::MissingItemHasPayload { .. }
+            | RemoteCasError::LengthOverflow => Self::InvalidLength,
+            RemoteCasError::BadMagic | RemoteCasError::UnsupportedVersion { .. } => Self::InvalidHeader,
+            RemoteCasError::InvalidBlockCount { .. } => Self::InvalidSlotCount,
+            RemoteCasError::BloomBlockCountMismatch { .. } => Self::SketchMismatch,
+            RemoteCasError::BatchTrailerMismatch => Self::InvalidDigest,
+            RemoteCasError::UnexpectedBatchKind { .. } => Self::InvalidKind,
+            RemoteCasError::NonZeroReservedField => Self::InvalidPadding,
+            RemoteCasError::InvalidBatchCount { .. }
+            | RemoteCasError::BatchPayloadTooLarge { .. } => Self::BatchLimitExceeded,
+            RemoteCasError::InvalidItemStatus { .. }
+            | RemoteCasError::InvalidSignatureFlag { .. } => Self::InvalidStatus,
+            RemoteCasError::InvalidOrgId | RemoteCasError::UnauthorizedPush { .. } => Self::InvalidNamespace,
+            RemoteCasError::PayloadTooLarge { .. } => Self::RecordTooLarge,
+            RemoteCasError::UnsignedPublicRecord { .. } => Self::UntrustedRecord,
+            RemoteCasError::RecordDigestMismatch { .. } => Self::RecordDigestMismatch,
             RemoteCasError::InvalidOidcJwt => Self::InvalidOidcJwt,
             RemoteCasError::FormattedTextOverflow => Self::FormattedTextOverflow,
-            _ => Self::InvalidNamespace,
         }
     }
 }
 
-debug_via_show!(DeltaSyncError);
+impl blaze_text::DebugForm for DeltaSyncError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DeltaSyncPlant {
@@ -134,15 +190,29 @@ impl DeltaSyncLimits {
 }
 
 fn size(value: u32) -> usize {
-    usize::try_from(value).expect("wire fields fit usize on supported hosts")
+    let [a, b, c, d] = value.to_le_bytes();
+    usize::from(u16::from_le_bytes([a, b])) | (usize::from(u16::from_le_bytes([c, d])) << 16)
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four wire bytes"))
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, DeltaSyncError> {
+    let field = bytes.get(offset..).and_then(|tail| tail.get(..4))
+        .ok_or(DeltaSyncError::InvalidLength)?;
+    Ok(u32::from_le_bytes(field.try_into().map_err(DeltaSyncError::field_width)?))
 }
 
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight wire bytes"))
+fn key_words(key: &[u8; 32]) -> [u64; 4] {
+    let [
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        c0, c1, c2, c3, c4, c5, c6, c7,
+        d0, d1, d2, d3, d4, d5, d6, d7,
+    ] = *key;
+    [
+        u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]),
+        u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7]),
+    ]
 }
 
 fn domain_hash(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
@@ -231,9 +301,9 @@ pub fn verify_record_for_cas_planted<'a>(
     limits: DeltaSyncLimits,
     plant: DeltaSyncPlants,
 ) -> Result<VerifiedCasRecord<'a>, DeltaSyncError> {
-    expected_ns.validate().map_err(|_| DeltaSyncError::InvalidNamespace)?;
-    let len = u64::try_from(payload.len()).map_err(|_| DeltaSyncError::RecordTooLarge)?;
-    if len > limits.max_record_bytes {
+    expected_ns.validate()?;
+    let len = u64::try_from(payload.len()).map_err(|_width| DeltaSyncError::RecordTooLarge)?;
+    if len > limits.max_record_bytes.min(DEFAULT_MAX_RECORD_BYTES) {
         return Err(DeltaSyncError::RecordTooLarge);
     }
 
@@ -390,15 +460,18 @@ fn classify_worktree_hits(
     shared: &[[u8; 32]],
 ) -> Result<WorktreeSyncPlan, DeltaSyncError> using alloc: Alloc<'_> {
     let mut sorted = LinearGuard::new(Vec::new(), move |v: Vec<[u8; 32]>| v.drop_with(alloc));
-    let shared = if keys.is_empty() || shared.is_sorted() {
+    let shared = if keys.is_empty() || shared.windows(2).all(|pair| matches!(pair, [a, b] if a <= b)) {
         shared
     } else {
-        sorted.try_extend_from_slice(shared).map_err(|_| DeltaSyncError::Allocation)?;
+        if core::mem::size_of_val(shared) > MAX_BATCH_PAYLOAD_BYTES {
+            return Err(DeltaSyncError::DigestLimitExceeded);
+        }
+        sorted.try_extend_from_slice(shared).map_err(DeltaSyncError::allocation)?;
         sorted.as_mut_slice().sort_unstable();
         sorted.as_slice()
     };
     let mut hits = LinearGuard::new(
-        Vec::try_with_capacity(keys.len()).map_err(|_| DeltaSyncError::Allocation)?,
+        Vec::try_with_capacity(keys.len()).map_err(DeltaSyncError::allocation)?,
         move |v: Vec<WorktreeSyncHit>| v.drop_with(alloc),
     );
     for &key in keys {
@@ -407,7 +480,7 @@ fn classify_worktree_hits(
         } else {
             WorktreeSyncKind::HardlinkOrReflink
         };
-        hits.try_push(WorktreeSyncHit { key, kind }).map_err(|_| DeltaSyncError::Allocation)?;
+        hits.try_push(WorktreeSyncHit { key, kind }).map_err(DeltaSyncError::insertion)?;
     }
     Ok(WorktreeSyncPlan { hits: LinearGuard::dismiss(hits) })
 }
@@ -432,37 +505,41 @@ pub(crate) fn bzwc01_payload_digest(payload_kind: u8, raw: &[u8]) -> [u8; 32] {
     hasher.finish().0
 }
 
-/// Validates a canonical `BZWC01` `CodeRecord` wire frame header (version, `Aarch64Code`/
-/// `X86_64Code` payload kind, codec method & architecture transform flags, zero reserved bytes,
-/// non-empty body for compressed non-zero payloads, and for `Method::Raw`, exact uncompressed
-/// length + inner BLAKE3 digest).
+/// Mirrors `blaze_format::wire_codec::inspect_code_frame` until this crate can add
+/// `blaze-format.workspace = true`. Nonempty compressed streams require full decoding
+/// to check stream termination and the inner payload digest.
 pub(crate) fn validate_bzwc01_frame(frame: &[u8]) -> Result<(), DeltaSyncError> {
     if frame.len() < BZWC01_HEADER_BYTES {
         return Err(DeltaSyncError::InvalidHeader);
     }
-    if frame[..6] != BZWC01_MAGIC || frame[6..8] != [1, 0] {
+    if !frame.starts_with(&BZWC01_MAGIC) || !matches!(frame.get(6..8), Some(&[1, 0])) {
         return Err(DeltaSyncError::InvalidHeader);
     }
-    let kind = frame[8];
-    let method = frame[9];
-    let flags = frame[10];
-    // CodeRecord frames MUST carry PayloadKind::Aarch64Code (3) or PayloadKind::X86_64Code (4)
-    // and reserved[11..16] == 0.
-    if (kind != 3 && kind != 4) || frame[11..16] != [0, 0, 0, 0, 0] {
+    let length = frame.get(16..24).ok_or(DeltaSyncError::InvalidLength)?;
+    let raw_len = u64::from_le_bytes(length.try_into().map_err(DeltaSyncError::field_width)?);
+    if raw_len > DEFAULT_MAX_RECORD_BYTES {
+        return Err(DeltaSyncError::RecordTooLarge);
+    }
+    let Some(&[kind, method, flags, 0, 0, 0, 0, 0]) = frame.get(8..16) else {
+        return Err(DeltaSyncError::InvalidHeader);
+    };
+    // Only Aarch64Code and X86_64Code payloads are valid here.
+    if kind != 3 && kind != 4 {
         return Err(DeltaSyncError::InvalidHeader);
     }
-    let body = &frame[BZWC01_HEADER_BYTES..];
+    let digest = frame.get(24..BZWC01_HEADER_BYTES).ok_or(DeltaSyncError::InvalidLength)?;
+    let body = frame.get(BZWC01_HEADER_BYTES..).ok_or(DeltaSyncError::InvalidLength)?;
     match method {
         // Method::Raw (0): forbids transform flags and binds exact body length + inner BLAKE3 digest.
         0 => {
             if flags != 0 {
                 return Err(DeltaSyncError::InvalidHeader);
             }
-            let body_len = u64::try_from(body.len()).map_err(|_| DeltaSyncError::InvalidLength)?;
-            if frame[16..24] != body_len.to_le_bytes() {
+            let body_len = u64::try_from(body.len()).map_err(DeltaSyncError::length_overflow)?;
+            if raw_len != body_len {
                 return Err(DeltaSyncError::InvalidLength);
             }
-            if !ct_eq(&bzwc01_payload_digest(kind, body), &frame[24..56]) {
+            if !ct_eq(&bzwc01_payload_digest(kind, body), digest) {
                 return Err(DeltaSyncError::InvalidDigest);
             }
         }
@@ -476,16 +553,24 @@ pub(crate) fn validate_bzwc01_frame(frame: &[u8]) -> Result<(), DeltaSyncError> 
             if (flags & !allowed_flag) != 0 {
                 return Err(DeltaSyncError::InvalidHeader);
             }
-            if frame[16..24] != [0; 8] {
+            if raw_len == 0 {
+                // Only Rans4 accepts empty output, with no stream bytes.
+                if method == 4 || !body.is_empty() {
+                    return Err(DeltaSyncError::InvalidLength);
+                }
+                if !ct_eq(&bzwc01_payload_digest(kind, body), digest) {
+                    return Err(DeltaSyncError::InvalidDigest);
+                }
+            } else {
                 if body.is_empty() {
                     return Err(DeltaSyncError::InvalidLength);
                 }
-                if frame[24..56] == [0; 32] {
+                if ct_eq(digest, &[0; 32]) {
                     return Err(DeltaSyncError::InvalidDigest);
                 }
             }
         }
-        _ => return Err(DeltaSyncError::InvalidHeader),
+        1 | 2 | 5..=u8::MAX => return Err(DeltaSyncError::InvalidHeader),
     }
     Ok(())
 }
@@ -590,7 +675,7 @@ impl FunctionDeltaUpgradePlan {
             return Err(DeltaSyncError::UnexpectedResponse);
         };
         let actual_len =
-            u64::try_from(bzwc01_payload.len()).map_err(|_| DeltaSyncError::InvalidLength)?;
+            u64::try_from(bzwc01_payload.len()).map_err(DeltaSyncError::length_overflow)?;
         if actual_len != expected.wire_bytes {
             return Err(DeltaSyncError::InvalidLength);
         }
@@ -629,20 +714,19 @@ pub fn plan_function_delta_upgrade(
     remote_manifest: RemoteReleaseManifest<'_>,
     limits: DeltaSyncLimits,
 ) -> Result<FunctionDeltaUpgradePlan, DeltaSyncError> using alloc: Alloc<'_> {
-    local_store_index
-        .namespace
-        .validate()
-        .map_err(|_| DeltaSyncError::InvalidNamespace)?;
-    remote_manifest
-        .namespace
-        .validate()
-        .map_err(|_| DeltaSyncError::InvalidNamespace)?;
+    local_store_index.namespace.validate()?;
+    remote_manifest.namespace.validate()?;
     if local_store_index.namespace != remote_manifest.namespace {
         return Err(DeltaSyncError::InvalidNamespace);
     }
 
+    if core::mem::size_of_val(remote_manifest.functions) > MAX_BATCH_PAYLOAD_BYTES
+        || core::mem::size_of_val(local_store_index.local_keys) > MAX_BATCH_PAYLOAD_BYTES
+    {
+        return Err(DeltaSyncError::DigestLimitExceeded);
+    }
     let min_wire_bytes =
-        u64::try_from(BZWC01_HEADER_BYTES).map_err(|_| DeltaSyncError::InvalidLength)?;
+        u64::try_from(BZWC01_HEADER_BYTES).map_err(DeltaSyncError::length_overflow)?;
     let mut full_segment_bytes = 0u64;
     let mut bloom_guaranteed_missing = LinearGuard::new(
         Vec::new(),
@@ -650,13 +734,13 @@ pub fn plan_function_delta_upgrade(
     );
     let mut iblt_remote_candidates = LinearGuard::new(
         Vec::try_with_capacity(remote_manifest.functions.len())
-            .map_err(|_| DeltaSyncError::Allocation)?,
+            .map_err(DeltaSyncError::allocation)?,
         move |v: Vec<[u8; 32]>| v.drop_with(alloc),
     );
 
     let mut key_lengths = LinearGuard::new(
         Vec::try_with_capacity(remote_manifest.functions.len())
-            .map_err(|_| DeltaSyncError::Allocation)?,
+            .map_err(DeltaSyncError::allocation)?,
         move |v: Vec<([u8; 32], u64)>| v.drop_with(alloc),
     );
     for entry in remote_manifest.functions {
@@ -666,12 +750,12 @@ pub fn plan_function_delta_upgrade(
         if entry.wire_bytes < min_wire_bytes {
             return Err(DeltaSyncError::InvalidLength);
         }
-        if entry.wire_bytes > limits.max_record_bytes {
+        if entry.wire_bytes > limits.max_record_bytes.min(DEFAULT_MAX_RECORD_BYTES) {
             return Err(DeltaSyncError::RecordTooLarge);
         }
         key_lengths
             .try_push((entry.key, entry.wire_bytes))
-            .map_err(|_| DeltaSyncError::Allocation)?;
+            .map_err(DeltaSyncError::insertion)?;
         full_segment_bytes = full_segment_bytes
             .checked_add(entry.wire_bytes)
             .ok_or(DeltaSyncError::InvalidLength)?;
@@ -679,17 +763,17 @@ pub fn plan_function_delta_upgrade(
         if local_store_index.bloom_blocks.is_some_and(|blocks| !bloom_blocks_might_have(blocks, &entry.key)) {
             bloom_guaranteed_missing
                 .try_push(entry.key)
-                .map_err(|_| DeltaSyncError::Allocation)?;
+                .map_err(DeltaSyncError::insertion)?;
         } else {
             iblt_remote_candidates
                 .try_push(entry.key)
-                .map_err(|_| DeltaSyncError::Allocation)?;
+                .map_err(DeltaSyncError::insertion)?;
         }
     }
     // Reject manifests declaring conflicting wire lengths for identical content-addressed keys.
     key_lengths.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for pair in key_lengths.as_slice().windows(2) {
-        if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
+        if matches!(pair, [a, b] if a.0 == b.0 && a.1 != b.1) {
             return Err(DeltaSyncError::InvalidLength);
         }
     }
@@ -699,19 +783,19 @@ pub fn plan_function_delta_upgrade(
         Vec::new(),
         move |v: Vec<[u8; 32]>| v.drop_with(alloc),
     );
-    canonicalize(&mut bloom_guaranteed_missing);
+    canonicalize(&mut bloom_guaranteed_missing)?;
     if bloom_guaranteed_missing.len() > limits.max_digest_count {
         return Err(DeltaSyncError::DigestLimitExceeded);
     }
     missing_keys
         .try_extend_from_slice(bloom_guaranteed_missing.as_slice())
-        .map_err(|_| DeltaSyncError::Allocation)?;
+        .map_err(DeltaSyncError::allocation)?;
 
     let mut reconcile_rounds = 0u32;
     let mut iblt_symbols_used = 0u32;
 
     if !iblt_remote_candidates.is_empty() {
-        canonicalize(&mut iblt_remote_candidates);
+        canonicalize(&mut iblt_remote_candidates)?;
         // Scope local store keys through a RibbonFilter of remote candidates (0% FN, ~0.1% FP)
         // so unrelated cached crates in `~/.blaze/store` cannot bloat the IBLT difference set!
         let remote_ribbon = LinearGuard::new(
@@ -726,10 +810,10 @@ pub fn plan_function_delta_upgrade(
             if remote_ribbon.contains(&k) {
                 scoped_local
                     .try_push(k)
-                    .map_err(|_| DeltaSyncError::Allocation)?;
+                    .map_err(DeltaSyncError::insertion)?;
             }
         }
-        canonicalize(&mut scoped_local);
+        canonicalize(&mut scoped_local)?;
         drop(remote_ribbon);
 
         let max_symbols = limits.max_iblt_symbols.min(MAX_IBLT_SYMBOLS);
@@ -777,7 +861,7 @@ pub fn plan_function_delta_upgrade(
                     }
                     missing_keys
                         .try_extend_from_slice(remote_only.as_slice())
-                        .map_err(|_| DeltaSyncError::Allocation)?;
+                        .map_err(DeltaSyncError::allocation)?;
                     peeled = true;
                     break;
                 }
@@ -795,30 +879,28 @@ pub fn plan_function_delta_upgrade(
         }
     }
 
-    canonicalize(&mut missing_keys);
+    canonicalize(&mut missing_keys)?;
     if missing_keys.len() > limits.max_digest_count {
         return Err(DeltaSyncError::DigestLimitExceeded);
     }
     let mut missing_functions = LinearGuard::new(
-        Vec::try_with_capacity(missing_keys.len()).map_err(|_| DeltaSyncError::Allocation)?,
+        Vec::try_with_capacity(missing_keys.len()).map_err(DeltaSyncError::allocation)?,
         move |v: Vec<FunctionCodeRecordRef>| v.drop_with(alloc),
     );
-    let mut accounted_keys = LinearGuard::new(
-        Vec::try_with_capacity(missing_keys.len()).map_err(|_| DeltaSyncError::Allocation)?,
-        move |v: Vec<[u8; 32]>| v.drop_with(alloc),
-    );
+    // Canonicalization gives every missing key one stable slot, even for shared records.
+    let mut accounted = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
+    accounted.try_resize(missing_keys.len(), 0).map_err(DeltaSyncError::allocation)?;
     let mut delta_bytes = 0u64;
     let mut reused_functions = 0u32;
 
     for &entry in remote_manifest.functions {
-        if missing_keys.as_slice().binary_search(&entry.key).is_ok() {
+        if let Ok(slot) = missing_keys.as_slice().binary_search(&entry.key) {
             missing_functions
                 .try_push(entry)
-                .map_err(|_| DeltaSyncError::Allocation)?;
-            if !accounted_keys.as_slice().contains(&entry.key) {
-                accounted_keys
-                    .try_push(entry.key)
-                    .map_err(|_| DeltaSyncError::Allocation)?;
+                .map_err(DeltaSyncError::insertion)?;
+            let counted = accounted.as_mut_slice().get_mut(slot).ok_or(DeltaSyncError::InvalidLength)?;
+            if *counted == 0 {
+                *counted = 1;
                 delta_bytes = delta_bytes
                     .checked_add(entry.wire_bytes)
                     .ok_or(DeltaSyncError::InvalidLength)?;
@@ -851,37 +933,44 @@ pub const RIBBON_TRAILER_DOMAIN: &[u8] = b"blaze-remote-cas-ribbon-v1\0";
 pub const MAX_RIBBON_SLOTS: u32 = 16_777_216;
 
 fn copy_vec<T: Copy>(values: &[T]) -> Result<Vec<T>, DeltaSyncError> using alloc: Alloc<'_> {
-    Vec::try_from_slice(values).map_err(|_| DeltaSyncError::Allocation)
+    Vec::try_from_slice(values).map_err(DeltaSyncError::allocation)
 }
 
 fn filled_vec<T: Copy>(len: usize, value: T) -> Result<Vec<T>, DeltaSyncError> using alloc: Alloc<'_> {
     let mut result = LinearGuard::new(
-        Vec::try_with_capacity(len).map_err(|_| DeltaSyncError::Allocation)?,
+        Vec::try_with_capacity(len).map_err(DeltaSyncError::allocation)?,
         move |v: Vec<T>| v.drop_with(alloc),
     );
     for _ in 0..len {
-        result.try_push(value).map_err(|_| DeltaSyncError::Allocation)?;
+        result.try_push(value).map_err(DeltaSyncError::insertion)?;
     }
     Ok(LinearGuard::dismiss(result))
 }
 
 fn sorted_keys(keys: &[[u8; 32]]) -> Result<Vec<[u8; 32]>, DeltaSyncError> using alloc: Alloc<'_> {
-    let mut keys = copy_vec(keys)?;
-    canonicalize(&mut keys);
-    Ok(keys)
+    if core::mem::size_of_val(keys) > MAX_BATCH_PAYLOAD_BYTES {
+        return Err(DeltaSyncError::DigestLimitExceeded);
+    }
+    let mut keys = LinearGuard::new(copy_vec(keys)?, move |v: Vec<[u8; 32]>| v.drop_with(alloc));
+    canonicalize(&mut keys)?;
+    Ok(LinearGuard::dismiss(keys))
 }
 
-fn canonicalize(keys: &mut Vec<[u8; 32]>) {
-    keys.as_mut_slice().sort_unstable();
+fn canonicalize(keys: &mut Vec<[u8; 32]>) -> Result<(), DeltaSyncError> {
     let slice = keys.as_mut_slice();
+    slice.sort_unstable();
+    let mut previous = None;
     let mut len = 0;
     for read in 0..slice.len() {
-        if len == 0 || slice[read] != slice[len - 1] {
-            slice[len] = slice[read];
+        let key = *slice.get(read).ok_or(DeltaSyncError::InvalidLength)?;
+        if previous != Some(key) {
+            *slice.get_mut(len).ok_or(DeltaSyncError::InvalidLength)? = key;
+            previous = Some(key);
             len += 1;
         }
     }
     keys.truncate(len);
+    Ok(())
 }
 
 // SplitMix64 avalanche shared by the Bloom and ribbon filters.
@@ -895,10 +984,11 @@ const fn mix64(mut x: u64) -> u64 {
 #[inline]
 fn key_lanes(key: &[u8; 32], seed: u32) -> [u64; 4] {
     let s = u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let a = mix64(read_u64(key, 0) ^ 0x9e37_79b9_7f4a_7c15 ^ s);
-    let b = mix64(read_u64(key, 8) ^ 0xbf58_476d_1ce4_e5b9 ^ s.rotate_left(17));
-    let c = mix64(read_u64(key, 16) ^ 0x94d0_49bb_1331_11eb ^ s.rotate_left(33));
-    let d = mix64(read_u64(key, 24) ^ 0x517c_c1b7_2722_0a95 ^ s.rotate_left(49));
+    let [w0, w1, w2, w3] = key_words(key);
+    let a = mix64(w0 ^ 0x9e37_79b9_7f4a_7c15 ^ s);
+    let b = mix64(w1 ^ 0xbf58_476d_1ce4_e5b9 ^ s.rotate_left(17));
+    let c = mix64(w2 ^ 0x94d0_49bb_1331_11eb ^ s.rotate_left(33));
+    let d = mix64(w3 ^ 0x517c_c1b7_2722_0a95 ^ s.rotate_left(49));
     [a, b, c, d]
 }
 
@@ -924,7 +1014,8 @@ fn ribbon_body_len(num_slots: u32, fp_bits: u8) -> Result<usize, DeltaSyncError>
     if num_slots != 0 && !(u32::from(RIBBON_BAND_WIDTH)..=MAX_RIBBON_SLOTS).contains(&num_slots) {
         return Err(DeltaSyncError::InvalidSlotCount);
     }
-    Ok(size((num_slots * u32::from(fp_bits)).div_ceil(8)))
+    let bits = num_slots * u32::from(fp_bits);
+    Ok(size(bits / 8 + u32::from(bits % 8 != 0)))
 }
 
 fn fingerprint_mask(fp_bits: u8) -> u16 {
@@ -934,7 +1025,8 @@ fn fingerprint_mask(fp_bits: u8) -> u16 {
 fn ribbon_equation(key: &[u8; 32], seed: u32, slots: u32, fp_bits: u8) -> (usize, Row) {
     let (h_start, h_coeff, h_rhs) = filter_hashes(key, seed);
     let starts = u64::from(slots - u32::from(RIBBON_BAND_WIDTH) + 1);
-    let start = usize::try_from(((h_start >> 32) * starts) >> 32).expect("bounded slot");
+    let [_, _, _, _, a, b, c, d] = ((h_start >> 32) * starts).to_le_bytes();
+    let start = size(u32::from_le_bytes([a, b, c, d]));
     let [lo, hi, ..] = h_rhs.to_le_bytes();
     (start, Row { coeff: h_coeff | 1, rhs: u16::from_le_bytes([lo, hi]) & fingerprint_mask(fp_bits) })
 }
@@ -942,7 +1034,7 @@ fn ribbon_equation(key: &[u8; 32], seed: u32, slots: u32, fp_bits: u8) -> (usize
 fn insert(key: &[u8; 32], seed: u32, slots: u32, fp_bits: u8, rows: &mut [Row]) -> bool {
     let (mut slot, mut row) = ribbon_equation(key, seed, slots, fp_bits);
     while row.coeff != 0 {
-        let pivot = &mut rows[slot];
+        let Some(pivot) = rows.get_mut(slot) else { return false };
         if pivot.coeff == 0 {
             *pivot = row;
             return true;
@@ -964,33 +1056,36 @@ fn slot_position(slot: usize, fp_bits: u8) -> (usize, usize) {
     (slot / 8 * width + intra_group_bits / 8, intra_group_bits % 8)
 }
 
-fn read_slot(packed: &[u8], slot: usize, fp_bits: u8) -> u16 {
+fn read_slot(packed: &[u8], slot: usize, fp_bits: u8) -> Option<u16> {
     let (byte, shift) = slot_position(slot, fp_bits);
     let mut field = [0; 4];
-    let len = (shift + usize::from(fp_bits)).div_ceil(8);
-    field[..len].copy_from_slice(&packed[byte..byte + len]);
+    let bits = shift + usize::from(fp_bits);
+    let len = bits / 8 + usize::from(bits % 8 != 0);
+    field.get_mut(..len)?.copy_from_slice(packed.get(byte..)?.get(..len)?);
     let mask = fingerprint_mask(fp_bits);
-    u16::try_from((u32::from_le_bytes(field) >> shift) & u32::from(mask)).expect("masked slot")
+    let [lo, hi, ..] = (u32::from_le_bytes(field) >> shift).to_le_bytes();
+    Some(u16::from_le_bytes([lo, hi]) & mask)
 }
 
 fn solve(rows: &[Row], fp_bits: u8, body_len: usize) -> Result<Vec<u8>, DeltaSyncError> using alloc: Alloc<'_> {
-    let mut packed = filled_vec(body_len, 0u8)?;
+    let mut packed = LinearGuard::new(filled_vec(body_len, 0u8)?, move |v: Vec<u8>| v.drop_with(alloc));
     let mut planes = [0u64; 16];
     for (slot, &Row { coeff, rhs }) in rows.iter().enumerate().rev() {
         let mut value = 0u16;
-        for (bit, plane) in planes[..usize::from(fp_bits)].iter_mut().enumerate() {
+        for (bit, plane) in planes.iter_mut().take(usize::from(fp_bits)).enumerate() {
             let future = *plane << 1;
             let solved_bit = (u64::from(rhs >> bit) ^ u64::from((future & coeff).count_ones())) & 1;
             *plane = future | solved_bit;
-            value |= u16::try_from(solved_bit).expect("one bit") << bit;
+            value |= u16::from(solved_bit != 0) << bit;
         }
         let (byte, shift) = slot_position(slot, fp_bits);
         let field = u32::from(value) << shift;
-        for (dst, src) in packed.as_mut_slice()[byte..].iter_mut().zip(field.to_le_bytes()) {
+        let tail = packed.as_mut_slice().get_mut(byte..).ok_or(DeltaSyncError::InvalidLength)?;
+        for (dst, src) in tail.iter_mut().zip(field.to_le_bytes()) {
             *dst |= src;
         }
     }
-    Ok(packed)
+    Ok(LinearGuard::dismiss(packed))
 }
 
 fn ribbon_contains(packed: &[u8], slots: u32, seed: u32, fp_bits: u8, key: &[u8; 32]) -> bool {
@@ -1000,7 +1095,10 @@ fn ribbon_contains(packed: &[u8], slots: u32, seed: u32, fp_bits: u8, key: &[u8;
     let (start, Row { mut coeff, rhs }) = ribbon_equation(key, seed, slots, fp_bits);
     let mut fingerprint = 0;
     while coeff != 0 {
-        fingerprint ^= read_slot(packed, start + size(coeff.trailing_zeros()), fp_bits);
+        let Some(value) = read_slot(packed, start + size(coeff.trailing_zeros()), fp_bits) else {
+            return false;
+        };
+        fingerprint ^= value;
         coeff &= coeff - 1;
     }
     fingerprint == rhs
@@ -1029,9 +1127,10 @@ impl RibbonFilter {
             return Ok(Self { num_slots: 0, seed: 0, fp_bits, packed: Vec::new() });
         }
         let keys = LinearGuard::new(sorted_keys(keys)?, move |v: Vec<[u8; 32]>| v.drop_with(alloc));
-        let n = u64::from(u32::try_from(keys.len()).map_err(|_| DeltaSyncError::InvalidSlotCount)?);
-        let mut num_slots = u32::try_from(n + (n * 4).div_ceil(100) + u64::from(RIBBON_BAND_WIDTH))
-            .map_err(|_| DeltaSyncError::InvalidSlotCount)?;
+        let n = u64::from(u32::try_from(keys.len()).map_err(DeltaSyncError::slot_overflow)?);
+        let overhead = n / 25 + u64::from(n % 25 != 0);
+        let mut num_slots = u32::try_from(n + overhead + u64::from(RIBBON_BAND_WIDTH))
+            .map_err(DeltaSyncError::slot_overflow)?;
         loop {
             let body_len = ribbon_body_len(num_slots, fp_bits)?;
             let mut rows = LinearGuard::new(
@@ -1063,18 +1162,18 @@ impl RibbonFilter {
 
     pub fn encode(&self) -> Result<Vec<u8>, DeltaSyncError> using alloc: Alloc<'_> {
         let mut frame = LinearGuard::new(
-            Vec::try_with_capacity(self.wire_len()).map_err(|_| DeltaSyncError::Allocation)?,
+            Vec::try_with_capacity(self.wire_len()).map_err(DeltaSyncError::allocation)?,
             move |v: Vec<u8>| v.drop_with(alloc),
         );
         let flags = [self.fp_bits, RIBBON_BAND_WIDTH, 0, 0];
         for part in [
-            &RIBBON_MAGIC[..], &RIBBON_VERSION.to_le_bytes(), &self.num_slots.to_le_bytes(),
+            RIBBON_MAGIC.as_slice(), &RIBBON_VERSION.to_le_bytes(), &self.num_slots.to_le_bytes(),
             &self.seed.to_le_bytes(), &flags, self.packed.as_slice(),
         ] {
-            frame.try_extend_from_slice(part).map_err(|_| DeltaSyncError::Allocation)?;
+            frame.try_extend_from_slice(part).map_err(DeltaSyncError::allocation)?;
         }
         let trailer = domain_hash(RIBBON_TRAILER_DOMAIN, frame.as_slice());
-        frame.try_extend_from_slice(&trailer).map_err(|_| DeltaSyncError::Allocation)?;
+        frame.try_extend_from_slice(&trailer).map_err(DeltaSyncError::allocation)?;
         Ok(LinearGuard::dismiss(frame))
     }
 
@@ -1137,21 +1236,25 @@ pub fn decode_ribbon_planted(
     if !(RIBBON_HEADER_BYTES + RIBBON_TRAILER_BYTES..=max_frame_bytes).contains(&frame.len()) {
         return Err(DeltaSyncError::InvalidLength);
     }
-    if frame[..8] != RIBBON_MAGIC || read_u32(frame, 8) != RIBBON_VERSION
-        || frame[21] != RIBBON_BAND_WIDTH || frame[22..24] != [0, 0]
-    {
+    if !frame.starts_with(&RIBBON_MAGIC) || read_u32(frame, 8)? != RIBBON_VERSION {
         return Err(DeltaSyncError::InvalidHeader);
     }
-    let num_slots = read_u32(frame, 12);
-    let seed = read_u32(frame, 16);
-    let fp_bits = frame[20];
-    let (payload, trailer) = frame.split_at(frame.len() - RIBBON_TRAILER_BYTES);
-    let packed = &payload[RIBBON_HEADER_BYTES..];
+    let num_slots = read_u32(frame, 12)?;
+    let seed = read_u32(frame, 16)?;
+    let Some(&[fp_bits, RIBBON_BAND_WIDTH, 0, 0]) = frame.get(20..24) else {
+        return Err(DeltaSyncError::InvalidHeader);
+    };
+    let end = frame.len() - RIBBON_TRAILER_BYTES;
+    let payload = frame.get(..end).ok_or(DeltaSyncError::InvalidLength)?;
+    let trailer = frame.get(end..).ok_or(DeltaSyncError::InvalidLength)?;
+    let trailer: &[u8; RIBBON_TRAILER_BYTES] =
+        trailer.try_into().map_err(DeltaSyncError::field_width)?;
+    let packed = payload.get(RIBBON_HEADER_BYTES..).ok_or(DeltaSyncError::InvalidLength)?;
     if packed.len() != ribbon_body_len(num_slots, fp_bits)? {
         return Err(DeltaSyncError::InvalidLength);
     }
     let tail_bits = (num_slots * u32::from(fp_bits)) % 8;
-    if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
+    if tail_bits != 0 && *packed.last().ok_or(DeltaSyncError::InvalidLength)? >> tail_bits != 0 {
         return Err(DeltaSyncError::InvalidPadding);
     }
     if !plant.has(DeltaSyncPlant::SkipRibbonTrailerVerify)
@@ -1160,7 +1263,7 @@ pub fn decode_ribbon_planted(
         return Err(DeltaSyncError::InvalidDigest);
     }
     Ok(VerifiedRibbonFilter {
-        num_slots, seed, fp_bits, packed, trailer: trailer.try_into().expect("fixed trailer"),
+        num_slots, seed, fp_bits, packed, trailer,
     })
 }
 
@@ -1192,10 +1295,17 @@ struct KeyMapper {
 impl KeyMapper {
     fn new(key: &[u8; 32], seed: u32) -> Self {
         let s = u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let prng = mix64(read_u64(key, 0) ^ 0xd6e8_feb8_6659_fd93 ^ s)
-            ^ mix64(read_u64(key, 8) ^ read_u64(key, 16) ^ read_u64(key, 24) ^ s.rotate_left(19))
+        let [w0, w1, w2, w3] = key_words(key);
+        let prng = mix64(w0 ^ 0xd6e8_feb8_6659_fd93 ^ s)
+            ^ mix64(w1 ^ w2 ^ w3 ^ s.rotate_left(19))
                 .rotate_left(29);
         Self { prng, idx: 0 }
+    }
+
+    // Called only while idx is below the checked sketch end (at most 4096).
+    fn symbol_index(&self) -> usize {
+        let [lo, hi, ..] = self.idx.to_le_bytes();
+        usize::from(u16::from_le_bytes([lo, hi]))
     }
 
     fn advance(&mut self) {
@@ -1235,7 +1345,7 @@ impl CodedSymbol {
     fn is_pure(&self, seed: u32, index: usize) -> bool {
         matches!(self.count, -1 | 1)
             && iblt_key_hash(&self.key_sum) == self.hash_sum
-            && key_maps_to(&self.key_sum, seed, u64::try_from(index).expect("bounded symbol index"))
+            && key_maps_to(&self.key_sum, seed, u64::from(symbol_count(index)))
     }
 }
 
@@ -1253,10 +1363,14 @@ fn checked_end(start: u32, count: u32, max: u32) -> Result<u32, DeltaSyncError> 
 }
 
 fn symbol_count(len: usize) -> u32 {
-    u32::try_from(len).expect("bounded symbol count")
+    // Sketch indices and lengths are bounded by MAX_IBLT_SYMBOLS.
+    let [lo, hi, ..] = len.to_le_bytes();
+    u32::from(u16::from_le_bytes([lo, hi]))
 }
 
-fn fill_symbols(keys: &[[u8; 32]], start: u32, seed: u32, symbols: &mut [CodedSymbol]) {
+fn fill_symbols(
+    keys: &[[u8; 32]], start: u32, seed: u32, symbols: &mut [CodedSymbol],
+) -> Result<(), DeltaSyncError> {
     let end = u64::from(start + symbol_count(symbols.len()));
     for key in keys {
         let hash = iblt_key_hash(key);
@@ -1265,11 +1379,12 @@ fn fill_symbols(keys: &[[u8; 32]], start: u32, seed: u32, symbols: &mut [CodedSy
             mapper.advance();
         }
         while mapper.idx < end {
-            let index = usize::try_from(mapper.idx).expect("bounded symbol index") - size(start);
-            symbols[index].add(1, key, hash);
+            let index = mapper.symbol_index() - size(start);
+            symbols.get_mut(index).ok_or(DeltaSyncError::SketchMismatch)?.add(1, key, hash);
             mapper.advance();
         }
     }
+    Ok(())
 }
 
 impl RatelessSketch {
@@ -1281,11 +1396,11 @@ impl RatelessSketch {
             filled_vec(size(count), CodedSymbol::default())?, move |v: Vec<CodedSymbol>| v.drop_with(alloc),
         );
         if count != 0 {
-            if keys.windows(2).all(|pair| pair[0] < pair[1]) {
-                fill_symbols(keys, start_index, seed, symbols.as_mut_slice());
+            if keys.windows(2).all(|pair| matches!(pair, [a, b] if a < b)) {
+                fill_symbols(keys, start_index, seed, symbols.as_mut_slice())?;
             } else {
                 let keys = LinearGuard::new(sorted_keys(keys)?, move |v: Vec<[u8; 32]>| v.drop_with(alloc));
-                fill_symbols(keys.as_slice(), start_index, seed, symbols.as_mut_slice());
+                fill_symbols(keys.as_slice(), start_index, seed, symbols.as_mut_slice())?;
             }
         }
         Ok(Self { seed, start_index, symbols: LinearGuard::dismiss(symbols) })
@@ -1314,7 +1429,7 @@ impl RatelessSketch {
             return Err(DeltaSyncError::SketchMismatch);
         }
         checked_end(end, symbol_count(tail.symbols.len()), MAX_IBLT_SYMBOLS)?;
-        self.symbols.try_extend_from_slice(tail.symbols()).map_err(|_| DeltaSyncError::Allocation)
+        self.symbols.try_extend_from_slice(tail.symbols()).map_err(DeltaSyncError::allocation)
     }
 
     pub fn peel(&self) -> Result<PeelOutcome, DeltaSyncError> using alloc: Alloc<'_> {
@@ -1329,18 +1444,18 @@ impl RatelessSketch {
         let mut queue = LinearGuard::new(VecDeque::new(), move |v: VecDeque<usize>| v.drop_with(alloc));
         // At most one outstanding queue entry per row.
         let mut queued = LinearGuard::new(filled_vec(symbols.len(), false)?, move |v: Vec<bool>| v.drop_with(alloc));
-        for (index, symbol) in symbols.as_slice().iter().enumerate() {
+        for (index, (symbol, flag)) in symbols.as_slice().iter().zip(queued.as_mut_slice()).enumerate() {
             if symbol.is_pure(self.seed, index) {
-                queue.try_push_back(index).map_err(|_| DeltaSyncError::Allocation)?;
-                queued.as_mut_slice()[index] = true;
+                queue.try_push_back(index).map_err(DeltaSyncError::insertion)?;
+                *flag = true;
             }
         }
         let mut only_local = LinearGuard::new(Vec::new(), move |v: Vec<[u8; 32]>| v.drop_with(alloc));
         let mut only_remote = LinearGuard::new(Vec::new(), move |v: Vec<[u8; 32]>| v.drop_with(alloc));
         let next_symbol_count = (symbol_count(symbols.len()) * 2).clamp(16, MAX_IBLT_SYMBOLS);
         while let Some(index) = queue.pop_front() {
-            queued.as_mut_slice()[index] = false;
-            let symbol = symbols.as_slice()[index];
+            *queued.as_mut_slice().get_mut(index).ok_or(DeltaSyncError::SketchMismatch)? = false;
+            let symbol = *symbols.as_slice().get(index).ok_or(DeltaSyncError::SketchMismatch)?;
             if !symbol.is_pure(self.seed, index) {
                 continue;
             }
@@ -1350,18 +1465,20 @@ impl RatelessSketch {
             let key = symbol.key_sum;
             let output: &mut Vec<[u8; 32]> =
                 if symbol.count == 1 { &mut *only_local } else { &mut *only_remote };
-            output.try_push(key).map_err(|_| DeltaSyncError::Allocation)?;
+            output.try_push(key).map_err(DeltaSyncError::insertion)?;
             let mut mapper = KeyMapper::new(&key, self.seed);
             while mapper.idx < u64::from(symbol_count(symbols.len())) {
-                let index = usize::try_from(mapper.idx).expect("bounded symbol index");
-                let row = &mut symbols.as_mut_slice()[index];
+                let index = mapper.symbol_index();
+                let row = symbols.as_mut_slice().get_mut(index).ok_or(DeltaSyncError::SketchMismatch)?;
+                let flag = queued.as_mut_slice().get_mut(index).ok_or(DeltaSyncError::SketchMismatch)?;
                 row.add(-symbol.count, &key, symbol.hash_sum);
                 if plant.has(DeltaSyncPlant::CorruptIbltPeelXor) {
-                    row.key_sum[0] ^= 0x01;
+                    let [first, ..] = &mut row.key_sum;
+                    *first ^= 0x01;
                 }
-                if !queued.as_slice()[index] && row.is_pure(self.seed, index) {
-                    queue.try_push_back(index).map_err(|_| DeltaSyncError::Allocation)?;
-                    queued.as_mut_slice()[index] = true;
+                if !*flag && row.is_pure(self.seed, index) {
+                    queue.try_push_back(index).map_err(DeltaSyncError::insertion)?;
+                    *flag = true;
                 }
                 mapper.advance();
             }
@@ -1369,8 +1486,8 @@ impl RatelessSketch {
         if symbols.as_slice().iter().any(|symbol| *symbol != CodedSymbol::default()) {
             return Ok(PeelOutcome::NeedMore { next_symbol_count });
         }
-        canonicalize(&mut only_local);
-        canonicalize(&mut only_remote);
+        canonicalize(&mut only_local)?;
+        canonicalize(&mut only_remote)?;
         Ok(PeelOutcome::Complete {
             only_local: LinearGuard::dismiss(only_local),
             only_remote: LinearGuard::dismiss(only_remote),
@@ -1458,12 +1575,14 @@ pub fn encode_iblt_message(message: &IbltMessage) -> Result<Vec<u8>, DeltaSyncEr
         }
         IbltMessage::ReconcileResp { seed, outcome } => match outcome {
             PeelOutcome::Complete { only_local, only_remote } => {
+                if only_local.len().saturating_add(only_remote.len()) > size(MAX_IBLT_SYMBOLS) {
+                    return Err(DeltaSyncError::DigestLimitExceeded);
+                }
                 let mut len = 8usize;
                 for keys in [only_local, only_remote] {
-                    if keys.as_slice().windows(2).any(|pair| pair[0] >= pair[1]) {
+                    if keys.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a >= b)) {
                         return Err(DeltaSyncError::NonCanonicalKeys);
                     }
-                    u32::try_from(keys.len()).map_err(|_| DeltaSyncError::DigestLimitExceeded)?;
                     len = keys.len().checked_mul(32).and_then(|n| len.checked_add(n))
                         .ok_or(DeltaSyncError::InvalidLength)?;
                 }
@@ -1478,10 +1597,10 @@ pub fn encode_iblt_message(message: &IbltMessage) -> Result<Vec<u8>, DeltaSyncEr
     let len = body_len.checked_add(IBLT_HEADER_BYTES + IBLT_TRAILER_BYTES)
         .ok_or(DeltaSyncError::InvalidLength)?;
     let mut bytes = LinearGuard::new(
-        Vec::try_with_capacity(len).map_err(|_| DeltaSyncError::Allocation)?,
+        Vec::try_with_capacity(len).map_err(DeltaSyncError::allocation)?,
         move |v: Vec<u8>| v.drop_with(alloc),
     );
-    let mut append = |part: &[u8]| bytes.try_extend_from_slice(part).map_err(|_| DeltaSyncError::Allocation);
+    let mut append = |part: &[u8]| bytes.try_extend_from_slice(part).map_err(DeltaSyncError::allocation);
     append(&IBLT_MAGIC)?;
     append(&IBLT_VERSION.to_le_bytes())?;
     append(&[kind, status, 0, 0])?;
@@ -1499,7 +1618,7 @@ pub fn encode_iblt_message(message: &IbltMessage) -> Result<Vec<u8>, DeltaSyncEr
         IbltMessage::ReconcileResp { outcome, .. } => match outcome {
             PeelOutcome::Complete { only_local, only_remote } => {
                 for keys in [only_local, only_remote] {
-                    append(&u32::try_from(keys.len()).expect("validated count").to_le_bytes())?;
+                    append(&symbol_count(keys.len()).to_le_bytes())?;
                 }
                 for key in only_local.as_slice().iter().chain(only_remote.as_slice()) {
                     append(key)?;
@@ -1509,21 +1628,21 @@ pub fn encode_iblt_message(message: &IbltMessage) -> Result<Vec<u8>, DeltaSyncEr
         },
     }
     let trailer = domain_hash(IBLT_TRAILER_DOMAIN, bytes.as_slice());
-    bytes.try_extend_from_slice(&trailer).map_err(|_| DeltaSyncError::Allocation)?;
+    bytes.try_extend_from_slice(&trailer).map_err(DeltaSyncError::allocation)?;
     Ok(LinearGuard::dismiss(bytes))
 }
 
 fn decode_keys(bytes: &[u8]) -> Result<Vec<[u8; 32]>, DeltaSyncError> using alloc: Alloc<'_> {
     let mut keys = LinearGuard::new(
-        Vec::try_with_capacity(bytes.len() / 32).map_err(|_| DeltaSyncError::Allocation)?,
+        Vec::try_with_capacity(bytes.len() / 32).map_err(DeltaSyncError::allocation)?,
         move |v: Vec<[u8; 32]>| v.drop_with(alloc),
     );
     for chunk in bytes.chunks_exact(32) {
-        let key = chunk.try_into().expect("fixed key width");
+        let key: [u8; 32] = chunk.try_into().map_err(DeltaSyncError::field_width)?;
         if keys.as_slice().last().is_some_and(|last| *last >= key) {
             return Err(DeltaSyncError::NonCanonicalKeys);
         }
-        keys.try_push(key).map_err(|_| DeltaSyncError::Allocation)?;
+        keys.try_push(key).map_err(DeltaSyncError::insertion)?;
     }
     Ok(LinearGuard::dismiss(keys))
 }
@@ -1533,31 +1652,31 @@ using alloc: Alloc<'_> {
     if !(IBLT_HEADER_BYTES + IBLT_TRAILER_BYTES + 4..=limits.max_frame_bytes).contains(&bytes.len()) {
         return Err(DeltaSyncError::InvalidLength);
     }
-    if bytes[..8] != IBLT_MAGIC || read_u32(bytes, 8) != IBLT_VERSION || bytes[14..16] != [0, 0] {
+    if !bytes.starts_with(&IBLT_MAGIC) || read_u32(bytes, 8)? != IBLT_VERSION {
         return Err(DeltaSyncError::InvalidHeader);
     }
-    let kind = bytes[12];
-    let status = bytes[13];
+    let Some(&[kind, status, 0, 0]) = bytes.get(12..16) else {
+        return Err(DeltaSyncError::InvalidHeader);
+    };
     match (kind, status) {
         (IBLT_KIND_RECONCILE_REQ | IBLT_KIND_SKETCH_SLICE, IBLT_STATUS_COMPLETE)
         | (IBLT_KIND_RECONCILE_RESP, IBLT_STATUS_COMPLETE | IBLT_STATUS_NEED_MORE) => {}
         (IBLT_KIND_RECONCILE_REQ | IBLT_KIND_SKETCH_SLICE | IBLT_KIND_RECONCILE_RESP, _) => {
             return Err(DeltaSyncError::InvalidStatus);
         }
-        _ => return Err(DeltaSyncError::InvalidKind),
+        (0 | 4..=u8::MAX, _) => return Err(DeltaSyncError::InvalidKind),
     }
-    let seed = read_u32(bytes, 16);
-    let (payload, trailer) = bytes.split_at(bytes.len() - IBLT_TRAILER_BYTES);
-    let body = &payload[IBLT_HEADER_BYTES..];
-    let first = read_u32(body, 0);
+    let seed = read_u32(bytes, 16)?;
+    let end = bytes.len() - IBLT_TRAILER_BYTES;
+    let payload = bytes.get(..end).ok_or(DeltaSyncError::InvalidLength)?;
+    let trailer = bytes.get(end..).ok_or(DeltaSyncError::InvalidLength)?;
+    let body = payload.get(IBLT_HEADER_BYTES..).ok_or(DeltaSyncError::InvalidLength)?;
+    let first = read_u32(body, 0)?;
     let need_more = status == IBLT_STATUS_NEED_MORE;
     let second = if need_more {
         0
     } else {
-        if body.len() < 8 {
-            return Err(DeltaSyncError::InvalidLength);
-        }
-        read_u32(body, 4)
+        read_u32(body, 4)?
     };
     let is_sketch = kind != IBLT_KIND_RECONCILE_RESP;
     let expected_len = if is_sketch {
@@ -1572,7 +1691,7 @@ using alloc: Alloc<'_> {
         4
     } else {
         let count = size(first).checked_add(size(second)).ok_or(DeltaSyncError::DigestLimitExceeded)?;
-        if count > limits.max_digest_count {
+        if count > limits.max_digest_count.min(size(MAX_IBLT_SYMBOLS)) {
             return Err(DeltaSyncError::DigestLimitExceeded);
         }
         count.checked_mul(32).and_then(|n| n.checked_add(8)).ok_or(DeltaSyncError::InvalidLength)?
@@ -1585,15 +1704,19 @@ using alloc: Alloc<'_> {
     }
     if is_sketch {
         let mut symbols = LinearGuard::new(
-            Vec::try_with_capacity(size(second)).map_err(|_| DeltaSyncError::Allocation)?,
+            Vec::try_with_capacity(size(second)).map_err(DeltaSyncError::allocation)?,
             move |v: Vec<CodedSymbol>| v.drop_with(alloc),
         );
-        for symbol in body[8..].chunks_exact(IBLT_SYMBOL_BYTES) {
+        let rows = body.get(8..).ok_or(DeltaSyncError::InvalidLength)?;
+        for symbol in rows.chunks_exact(IBLT_SYMBOL_BYTES) {
+            let count = symbol.get(..4).ok_or(DeltaSyncError::InvalidLength)?;
+            let key = symbol.get(4..36).ok_or(DeltaSyncError::InvalidLength)?;
+            let hash = symbol.get(36..).ok_or(DeltaSyncError::InvalidLength)?;
             symbols.try_push(CodedSymbol {
-                count: i32::from_le_bytes(symbol[..4].try_into().expect("fixed count")),
-                key_sum: symbol[4..36].try_into().expect("fixed key"),
-                hash_sum: read_u64(symbol, 36),
-            }).map_err(|_| DeltaSyncError::Allocation)?;
+                count: i32::from_le_bytes(count.try_into().map_err(DeltaSyncError::field_width)?),
+                key_sum: key.try_into().map_err(DeltaSyncError::field_width)?,
+                hash_sum: u64::from_le_bytes(hash.try_into().map_err(DeltaSyncError::field_width)?),
+            }).map_err(DeltaSyncError::insertion)?;
         }
         let sketch = RatelessSketch { seed, start_index: first, symbols: LinearGuard::dismiss(symbols) };
         return Ok(if kind == IBLT_KIND_RECONCILE_REQ {
@@ -1605,7 +1728,11 @@ using alloc: Alloc<'_> {
     let outcome = if need_more {
         PeelOutcome::NeedMore { next_symbol_count: first }
     } else {
-        let (local, remote) = body[8..].split_at(size(first) * 32);
+        let local_len = size(first).checked_mul(32).ok_or(DeltaSyncError::InvalidLength)?;
+        // The exact body length above covers both key lists.
+        let keys = body.get(8..).ok_or(DeltaSyncError::InvalidLength)?;
+        let local = keys.get(..local_len).ok_or(DeltaSyncError::InvalidLength)?;
+        let remote = keys.get(local_len..).ok_or(DeltaSyncError::InvalidLength)?;
         let only_local = LinearGuard::new(decode_keys(local)?, move |v: Vec<[u8; 32]>| v.drop_with(alloc));
         let only_remote = decode_keys(remote)?;
         PeelOutcome::Complete { only_local: LinearGuard::dismiss(only_local), only_remote }
@@ -1659,17 +1786,18 @@ impl IbltPeerSession {
             }
         }
         if !slice.symbols.is_empty() && end > self.remote.len() {
-            self.remote.try_reserve(end - self.remote.len()).map_err(|_| DeltaSyncError::Allocation)?;
+            self.remote.try_reserve(end - self.remote.len()).map_err(DeltaSyncError::allocation)?;
             while self.remote.len() < end {
-                self.remote.try_push(None).map_err(|_| DeltaSyncError::Allocation)?;
+                self.remote.try_push(None).map_err(DeltaSyncError::insertion)?;
             }
         }
         for (index, &symbol) in (start..end).zip(slice.symbols()) {
-            self.remote.as_mut_slice()[index] = Some(symbol);
+            *self.remote.as_mut_slice().get_mut(index).ok_or(DeltaSyncError::SketchMismatch)? = Some(symbol);
         }
 
         let prefix = self.difference.symbols.len();
-        let contiguous = self.remote.as_slice()[prefix..].iter().take_while(|slot| slot.is_some()).count();
+        let suffix = self.remote.as_slice().get(prefix..).ok_or(DeltaSyncError::SketchMismatch)?;
+        let contiguous = suffix.iter().take_while(|slot| slot.is_some()).count();
         if contiguous != 0 {
             let tail = LinearGuard::new(
                 RatelessSketch::from_keys(
@@ -1677,11 +1805,11 @@ impl IbltPeerSession {
                 )?,
                 move |v: RatelessSketch| v.drop_with(alloc),
             );
-            self.difference.symbols.try_reserve(contiguous).map_err(|_| DeltaSyncError::Allocation)?;
-            for (&remote, local) in self.remote.as_slice()[prefix..prefix + contiguous].iter().zip(tail.symbols()) {
-                let mut symbol = remote.expect("contiguous symbol");
+            self.difference.symbols.try_reserve(contiguous).map_err(DeltaSyncError::allocation)?;
+            for (&remote, local) in suffix.iter().zip(tail.symbols()) {
+                let mut symbol = remote.ok_or(DeltaSyncError::SketchMismatch)?;
                 symbol.add(local.count.wrapping_neg(), &local.key_sum, local.hash_sum);
-                self.difference.symbols.try_push(symbol).map_err(|_| DeltaSyncError::Allocation)?;
+                self.difference.symbols.try_push(symbol).map_err(DeltaSyncError::insertion)?;
             }
         }
         if self.difference.symbols.is_empty() {
@@ -1761,7 +1889,11 @@ impl Show for DeltaSyncStats {
     }
 }
 
-debug_via_show!(DeltaSyncStats);
+impl blaze_text::DebugForm for DeltaSyncStats {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct DeltaSyncConfig {
@@ -1809,6 +1941,30 @@ struct Queued<T> {
     since_ms: u64,
 }
 
+// A session admits public records and at most one configured organization.
+type SessionKey = (usize, [u8; 32]);
+
+#[derive(Clone, Copy, Default)]
+struct PullState {
+    waiting: Option<usize>,
+    queued: usize,
+    next_idle: Option<SessionKey>,
+}
+
+impl PullState {
+    fn idle(&self) -> bool {
+        self.waiting.is_none() && self.queued == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RibbonWaiter {
+    key: NamespacedKey,
+    since_ms: u64,
+    // Only the duplicate-request fault injection can put two waiters on one key.
+    previous: Option<usize>,
+}
+
 fn requires_oidc(namespace: RecordNamespace) -> bool {
     matches!(namespace, RecordNamespace::OrgPrivate { .. })
 }
@@ -1817,8 +1973,17 @@ fn namespace_index(namespace: RecordNamespace) -> usize {
     usize::from(requires_oidc(namespace))
 }
 
+/// Bound retained build history even when a peer sends many individually valid frames.
+fn reserve_batch<T: Copy>(values: &mut Vec<T>, additional: usize) -> Result<(), DeltaSyncError>
+using alloc: Alloc<'_> {
+    if values.len().saturating_add(additional) > MAX_BATCH_PAYLOAD_BYTES / core::mem::size_of::<T>().max(1) {
+        return Err(DeltaSyncError::BatchLimitExceeded);
+    }
+    values.try_reserve(additional).map_err(DeltaSyncError::allocation)
+}
+
 fn push<T: Copy>(values: &mut Vec<T>, value: T) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
-    values.try_push(value).map_err(|_| DeltaSyncError::Allocation)
+    values.try_push(value).map_err(DeltaSyncError::insertion)
 }
 
 #[derive(Clone, Copy)]
@@ -1836,9 +2001,10 @@ pub struct DeltaSyncMachine {
     finished: bool,
     stats: DeltaSyncStats,
     actions: Vec<DeltaSyncAction>,
-    awaiting_ribbon: Vec<Queued<NamespacedKey>>,
+    awaiting_ribbon: Vec<Option<RibbonWaiter>>,
     compile_now: Vec<NamespacedKey>,
-    in_flight_pulls: Vec<NamespacedKey>,
+    in_flight_pulls: BTreeMap<SessionKey, PullState>,
+    idle_head: Option<SessionKey>,
     pending_pulls: [Vec<Queued<[u8; 32]>>; 2],
     pending_pushes: [Vec<Queued<ProducedRecord>>; 2],
     pending_push_bytes: [u64; 2],
@@ -1846,7 +2012,7 @@ pub struct DeltaSyncMachine {
     pull_batches: Vec<BatchRange>,
     pushed_records: Vec<ProducedRecord>,
     push_batches: Vec<BatchRange>,
-    pushed_keys: Vec<NamespacedKey>,
+    pushed_keys: BTreeSet<SessionKey>,
     reconcile_frames: Vec<BatchRange>,
     reconcile_bytes: Vec<u8>,
     reconcile: Option<ReconcileRequest>,
@@ -1861,7 +2027,7 @@ impl DeltaSyncMachine {
         }
         config.flush_batch_threshold = config.flush_batch_threshold.clamp(1, config.limits.max_batch_keys);
         let namespace = config.org_id.map_or(RecordNamespace::PublicOss, |org_id| RecordNamespace::OrgPrivate { org_id });
-        namespace.validate().map_err(|_| DeltaSyncError::InvalidNamespace)?;
+        namespace.validate()?;
         let url = match namespace {
             RecordNamespace::PublicOss => fixed_url(PUBLIC_RIBBON_URL),
             RecordNamespace::OrgPrivate { org_id } => org_private_ribbon_url(org_id.as_str())?,
@@ -1873,10 +2039,10 @@ impl DeltaSyncMachine {
         Ok(Self {
             config, ribbon: RibbonFilter::empty(), ribbon_ready: false, finished: false,
             stats: DeltaSyncStats::ZERO, actions, awaiting_ribbon: Vec::new(),
-            compile_now: Vec::new(), in_flight_pulls: Vec::new(),
+            compile_now: Vec::new(), in_flight_pulls: BTreeMap::new(), idle_head: None,
             pending_pulls: [Vec::new(), Vec::new()], pending_pushes: [Vec::new(), Vec::new()],
             pending_push_bytes: [0; 2], pulled_keys: Vec::new(), pull_batches: Vec::new(),
-            pushed_records: Vec::new(), push_batches: Vec::new(), pushed_keys: Vec::new(),
+            pushed_records: Vec::new(), push_batches: Vec::new(), pushed_keys: BTreeSet::new(),
             reconcile_frames: Vec::new(), reconcile_bytes: Vec::new(), reconcile: None,
             last_iblt_client_only: Vec::new(),
         })
@@ -1900,6 +2066,7 @@ impl DeltaSyncMachine {
 
     pub fn on_ribbon_received_planted(&mut self, wire: &[u8], plant: DeltaSyncPlants) -> Result<(), DeltaSyncError>
     using alloc: Alloc<'_> {
+        self.reclaim_idle_pulls()?;
         if self.finished {
             return Err(DeltaSyncError::BuildFinished);
         }
@@ -1909,7 +2076,7 @@ impl DeltaSyncMachine {
         let filter = match decode_ribbon_planted(wire, self.config.limits.max_frame_bytes, plant) {
             Ok(filter) => filter,
             Err(error) => {
-                self.stats.sync_rejected_untrusted += 1;
+                self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
                 return Err(error);
             }
         };
@@ -1921,6 +2088,7 @@ impl DeltaSyncMachine {
     }
 
     pub fn on_ribbon_absent(&mut self) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
+        self.reclaim_idle_pulls()?;
         if self.finished {
             return Err(DeltaSyncError::BuildFinished);
         }
@@ -1931,17 +2099,25 @@ impl DeltaSyncMachine {
     fn resolve_awaiting(&mut self) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
         // Keep entries until their resolution is committed so an allocator refusal can be resumed.
         let namespace = self.prefetch_namespace();
-        while let Some(queued) = self.awaiting_ribbon.as_slice().last().copied() {
-            if self.ribbon.contains(&queued.item.key) {
-                self.append_pull(queued.item, queued.since_ms)?;
-                self.stats.sync_ribbon_filtered_hits += 1;
-            } else {
-                push(&mut self.compile_now, queued.item)?;
-                self.clear_pull(queued.item);
-                self.stats.sync_ribbon_filtered_misses += 1;
+        while let Some(slot) = self.awaiting_ribbon.as_slice().last().copied() {
+            if let Some(waiter) = slot {
+                let id = (namespace_index(namespace), waiter.key.key);
+                if self.ribbon.contains(&waiter.key.key) {
+                    self.append_pull(waiter.key, waiter.since_ms)?;
+                    self.stats.sync_ribbon_filtered_hits = self.stats.sync_ribbon_filtered_hits.saturating_add(1);
+                } else {
+                    reserve_batch(&mut self.compile_now, 1)?;
+                    push(&mut self.compile_now, waiter.key)?;
+                    self.stats.sync_ribbon_filtered_misses = self.stats.sync_ribbon_filtered_misses.saturating_add(1);
+                }
+                let state = self.in_flight_pulls.get_mut(&id).ok_or(DeltaSyncError::UnexpectedResponse)?;
+                state.waiting = waiter.previous;
+                if state.idle() {
+                    self.in_flight_pulls.remove(&id).ok_or(DeltaSyncError::UnexpectedResponse)?;
+                }
             }
             self.awaiting_ribbon.pop();
-            if self.pending_pulls[namespace_index(namespace)].len() >= self.config.flush_batch_threshold {
+            if self.pulls_full(namespace) {
                 self.flush_pulls(namespace)?;
             }
         }
@@ -1955,12 +2131,13 @@ impl DeltaSyncMachine {
 
     pub fn on_key_needed_planted(&mut self, key: NamespacedKey, local_hit: bool, now_ms: u64, plant: DeltaSyncPlants)
         -> Result<DeltaKeyResolution, DeltaSyncError> using alloc: Alloc<'_> {
+        self.reclaim_idle_pulls()?;
         if self.finished {
             return Err(DeltaSyncError::BuildFinished);
         }
         self.validate_namespace(key.namespace)?;
         if local_hit {
-            self.stats.sync_local_worktree_hits += 1;
+            self.stats.sync_local_worktree_hits = self.stats.sync_local_worktree_hits.saturating_add(1);
             return Ok(DeltaKeyResolution::LocalHit);
         }
         if self.coalesce(key, plant) {
@@ -1968,26 +2145,33 @@ impl DeltaSyncMachine {
         }
         if key.namespace == self.prefetch_namespace() {
             if !self.ribbon_ready {
-                self.in_flight_pulls.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
-                push(&mut self.awaiting_ribbon, Queued { item: key, since_ms: now_ms })?;
-                push(&mut self.in_flight_pulls, key)?;
+                let id = (namespace_index(key.namespace), key.key);
+                let mut state = self.in_flight_pulls.get(&id).copied().unwrap_or_default();
+                let waiter = RibbonWaiter { key, since_ms: now_ms, previous: state.waiting };
+                reserve_batch(&mut self.awaiting_ribbon, 1)?;
+                state.waiting = Some(self.awaiting_ribbon.len());
+                let _previous = self.in_flight_pulls.try_insert(id, state).map_err(DeltaSyncError::insertion)?;
+                self.awaiting_ribbon.push(Some(waiter));
                 return Ok(DeltaKeyResolution::QueuedRemoteFetch);
             }
             if !self.ribbon.contains(&key.key) {
-                self.stats.sync_ribbon_filtered_misses += 1;
+                self.stats.sync_ribbon_filtered_misses = self.stats.sync_ribbon_filtered_misses.saturating_add(1);
                 return Ok(DeltaKeyResolution::CompileLocallyNow);
             }
         }
         self.queue_pull(key, now_ms)?;
         if key.namespace == self.prefetch_namespace() {
-            self.stats.sync_ribbon_filtered_hits += 1;
+            self.stats.sync_ribbon_filtered_hits = self.stats.sync_ribbon_filtered_hits.saturating_add(1);
         }
         Ok(DeltaKeyResolution::QueuedRemoteFetch)
     }
 
     fn coalesce(&mut self, key: NamespacedKey, plant: DeltaSyncPlants) -> bool {
-        if !plant.has(DeltaSyncPlant::SkipSingleflightDedup) && self.in_flight_pulls.as_slice().contains(&key) {
-            self.stats.sync_singleflight_coalesced += 1;
+        let id = (namespace_index(key.namespace), key.key);
+        if !plant.has(DeltaSyncPlant::SkipSingleflightDedup)
+            && self.in_flight_pulls.get(&id).is_some_and(|state| !state.idle())
+        {
+            self.stats.sync_singleflight_coalesced = self.stats.sync_singleflight_coalesced.saturating_add(1);
             return true;
         }
         false
@@ -1995,10 +2179,17 @@ impl DeltaSyncMachine {
 
     fn append_pull(&mut self, key: NamespacedKey, now_ms: u64) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
         let index = namespace_index(key.namespace);
-        if self.pending_pulls[index].len() >= self.config.flush_batch_threshold {
+        if self.pulls_full(key.namespace) {
             self.flush_pulls(key.namespace)?;
         }
-        push(&mut self.pending_pulls[index], Queued { item: key.key, since_ms: now_ms })
+        let id = (index, key.key);
+        let mut state = self.in_flight_pulls.get(&id).copied().unwrap_or_default();
+        state.queued = state.queued.checked_add(1).ok_or(DeltaSyncError::BatchLimitExceeded)?;
+        let pending = self.pending_pulls.get_mut(index).ok_or(DeltaSyncError::InvalidNamespace)?;
+        reserve_batch(pending, 1)?;
+        let _previous = self.in_flight_pulls.try_insert(id, state).map_err(DeltaSyncError::insertion)?;
+        pending.push(Queued { item: key.key, since_ms: now_ms });
+        Ok(())
     }
 
     pub(crate) fn queue_confirmed_missing_keys(
@@ -2007,17 +2198,26 @@ impl DeltaSyncMachine {
         keys: &[[u8; 32]],
         now_ms: u64,
     ) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
+        self.reclaim_idle_pulls()?;
         if self.finished {
             return Err(DeltaSyncError::BuildFinished);
         }
         self.validate_namespace(namespace)?;
         for &raw_key in keys {
             let key = NamespacedKey { namespace, key: raw_key };
-            if let Some(index) = self.awaiting_ribbon.as_slice().iter().position(|entry| entry.item == key) {
-                let queued = self.awaiting_ribbon.as_slice()[index];
+            let id = (namespace_index(namespace), raw_key);
+            if let Some(index) = self.in_flight_pulls.get(&id).and_then(|state| state.waiting) {
+                let queued = self.awaiting_ribbon.as_slice().get(index).copied().flatten()
+                    .ok_or(DeltaSyncError::UnexpectedResponse)?;
                 self.append_pull(key, queued.since_ms)?;
-                self.awaiting_ribbon.remove_swap(index);
-                self.stats.sync_singleflight_coalesced += 1;
+                // Leave a hole until the stack drains so every other index remains stable.
+                *self.awaiting_ribbon.as_mut_slice().get_mut(index)
+                    .ok_or(DeltaSyncError::UnexpectedResponse)? = None;
+                self.in_flight_pulls.get_mut(&id).ok_or(DeltaSyncError::UnexpectedResponse)?.waiting = queued.previous;
+                self.stats.sync_singleflight_coalesced = self.stats.sync_singleflight_coalesced.saturating_add(1);
+                if self.pulls_full(namespace) {
+                    self.flush_pulls(namespace)?;
+                }
             } else if !self.coalesce(key, DeltaSyncPlants::NONE) {
                 self.queue_pull(key, now_ms)?;
             }
@@ -2026,29 +2226,34 @@ impl DeltaSyncMachine {
     }
 
     fn queue_pull(&mut self, key: NamespacedKey, now_ms: u64) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
-        self.in_flight_pulls.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
         self.append_pull(key, now_ms)?;
-        push(&mut self.in_flight_pulls, key)?;
-        if self.pending_pulls[namespace_index(key.namespace)].len() >= self.config.flush_batch_threshold {
+        if self.pulls_full(key.namespace) {
             self.flush_pulls(key.namespace)?;
         }
         Ok(())
     }
 
+    fn pulls_full(&self, namespace: RecordNamespace) -> bool {
+        let [public, private] = &self.pending_pulls;
+        let pending = if requires_oidc(namespace) { private } else { public };
+        pending.len() >= self.config.flush_batch_threshold
+    }
+
     fn flush_pulls(&mut self, namespace: RecordNamespace) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
-        let pending = &mut self.pending_pulls[namespace_index(namespace)];
+        let pending = self.pending_pulls.get_mut(namespace_index(namespace))
+            .ok_or(DeltaSyncError::InvalidNamespace)?;
         if pending.is_empty() {
             return Ok(());
         }
-        let batch_id = u32::try_from(self.pull_batches.len()).map_err(|_| DeltaSyncError::BatchLimitExceeded)?;
-        let key_count = u16::try_from(pending.len()).map_err(|_| DeltaSyncError::BatchLimitExceeded)?;
+        let batch_id = u32::try_from(self.pull_batches.len()).map_err(DeltaSyncError::batch_limit)?;
+        let key_count = u16::try_from(pending.len()).map_err(DeltaSyncError::batch_limit)?;
         let endpoint_url = match namespace {
             RecordNamespace::PublicOss => public_batch_url(),
             RecordNamespace::OrgPrivate { org_id } => org_private_batch_url(org_id.as_str())?,
         };
-        self.pulled_keys.try_reserve(pending.len()).map_err(|_| DeltaSyncError::Allocation)?;
-        self.pull_batches.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
-        self.actions.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
+        reserve_batch(&mut self.pulled_keys, pending.len())?;
+        reserve_batch(&mut self.pull_batches, 1)?;
+        reserve_batch(&mut self.actions, 1)?;
         let start = self.pulled_keys.len();
         for queued in pending.as_slice() {
             push(&mut self.pulled_keys, queued.item)?;
@@ -2058,13 +2263,14 @@ impl DeltaSyncMachine {
             batch_id, namespace, endpoint_url, key_count, requires_oidc: requires_oidc(namespace),
         })?;
         pending.clear();
-        self.stats.sync_batch_frames_sent += 1;
+        self.stats.sync_batch_frames_sent = self.stats.sync_batch_frames_sent.saturating_add(1);
         Ok(())
     }
 
     pub fn begin_iblt_reconcile(
         &mut self, local_keys: &[[u8; 32]], seed: u32, initial_symbols: u32,
     ) -> Result<u32, DeltaSyncError> using alloc: Alloc<'_> {
+        self.reclaim_idle_pulls()?;
         if self.finished {
             return Err(DeltaSyncError::BuildFinished);
         }
@@ -2089,7 +2295,9 @@ impl DeltaSyncMachine {
             return Err(DeltaSyncError::ReconcileBudgetExceeded);
         }
         let frame_len = IBLT_HEADER_BYTES + IBLT_TRAILER_BYTES + 8 + size(request.symbols) * IBLT_SYMBOL_BYTES;
-        if frame_len > self.config.limits.max_frame_bytes {
+        if frame_len > self.config.limits.max_frame_bytes
+            || self.reconcile_bytes.len().saturating_add(frame_len) > MAX_BATCH_PAYLOAD_BYTES
+        {
             return Err(DeltaSyncError::ReconcileBudgetExceeded);
         }
         let namespace = self.prefetch_namespace();
@@ -2097,16 +2305,16 @@ impl DeltaSyncMachine {
             RecordNamespace::PublicOss => fixed_url(PUBLIC_RECONCILE_URL),
             RecordNamespace::OrgPrivate { org_id } => org_private_reconcile_url(org_id.as_str())?,
         };
-        let frame_id = u32::try_from(self.reconcile_frames.len()).map_err(|_| DeltaSyncError::BatchLimitExceeded)?;
+        let frame_id = u32::try_from(self.reconcile_frames.len()).map_err(DeltaSyncError::batch_limit)?;
         let message = LinearGuard::new(
             IbltMessage::ReconcileReq(RatelessSketch::from_keys(local_keys, 0, request.symbols, request.seed)?),
             move |v: IbltMessage| v.drop_with(alloc),
         );
         let bytes = LinearGuard::new(encode_iblt_message(&message)?, move |v: Vec<u8>| v.drop_with(alloc));
-        self.reconcile_frames.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
-        self.actions.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
+        reserve_batch(&mut self.reconcile_frames, 1)?;
+        reserve_batch(&mut self.actions, 1)?;
         let start = self.reconcile_bytes.len();
-        self.reconcile_bytes.try_extend_from_slice(bytes.as_slice()).map_err(|_| DeltaSyncError::Allocation)?;
+        self.reconcile_bytes.try_extend_from_slice(bytes.as_slice()).map_err(DeltaSyncError::allocation)?;
         push(&mut self.reconcile_frames, BatchRange { start, end: self.reconcile_bytes.len() })?;
         push(&mut self.actions, DeltaSyncAction::PostIbltReconcile {
             url, frame_id, symbol_count: request.symbols, requires_oidc: requires_oidc(namespace),
@@ -2133,7 +2341,7 @@ impl DeltaSyncMachine {
     pub fn on_iblt_reconcile_response(
         &mut self, resp_wire: &[u8], local_keys: &[[u8; 32]], namespace: RecordNamespace, now_ms: u64,
     ) -> Result<ReconcileStep, DeltaSyncError> using alloc: Alloc<'_> {
-        self.record_batch_rtt();
+        self.reclaim_idle_pulls()?;
         if self.finished {
             return Err(DeltaSyncError::BuildFinished);
         }
@@ -2141,46 +2349,39 @@ impl DeltaSyncMachine {
         if namespace != self.prefetch_namespace() {
             return Err(DeltaSyncError::InvalidNamespace);
         }
+        self.record_batch_rtt();
         let mut message = match decode_iblt_message(resp_wire, self.config.limits) {
             Ok(message) => LinearGuard::new(message, move |v: IbltMessage| v.drop_with(alloc)),
             Err(error) => {
-                self.stats.sync_rejected_untrusted += 1;
+                self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
                 return Err(error);
             }
         };
         let IbltMessage::ReconcileResp { seed, outcome } = &mut *message else {
-            self.stats.sync_rejected_untrusted += 1;
+            self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
             return Err(DeltaSyncError::UnexpectedResponse);
         };
         if *seed != request.seed {
-            self.stats.sync_rejected_untrusted += 1;
+            self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
             return Err(DeltaSyncError::SketchMismatch);
         }
         match outcome {
             PeelOutcome::Complete { only_local: server_only, only_remote: client_only } => {
                 let missing_on_local = server_only.len();
                 let missing_on_remote = client_only.len();
-                for &key in server_only.as_slice() {
-                    let key = NamespacedKey { namespace, key };
-                    if let Some(index) = self.awaiting_ribbon.as_slice().iter().position(|entry| entry.item == key) {
-                        let queued = self.awaiting_ribbon.as_slice()[index];
-                        self.append_pull(key, queued.since_ms)?;
-                        self.awaiting_ribbon.remove_swap(index);
-                        self.stats.sync_singleflight_coalesced += 1;
-                    } else if !self.coalesce(key, DeltaSyncPlants::NONE) {
-                        self.queue_pull(key, now_ms)?;
-                    }
-                }
+                self.queue_confirmed_missing_keys(namespace, server_only.as_slice(), now_ms)?;
                 self.flush_pulls(namespace)?;
                 let incoming = blaze_own::replace_linear(client_only, Vec::new());
                 blaze_own::replace_linear(&mut self.last_iblt_client_only, incoming).drop_with(alloc);
                 self.reconcile = None;
-                self.stats.sync_iblt_decoded_deltas +=
-                    u64::try_from(missing_on_local.saturating_add(missing_on_remote)).unwrap_or(u64::MAX);
+                self.stats.sync_iblt_decoded_deltas = self.stats.sync_iblt_decoded_deltas
+                    .saturating_add(u64::try_from(missing_on_local.saturating_add(missing_on_remote)).unwrap_or(u64::MAX));
                 Ok(ReconcileStep::Complete { missing_on_local, missing_on_remote })
             }
             PeelOutcome::NeedMore { next_symbol_count } => {
                 let next_symbol_count = *next_symbol_count;
+                // This round has ended. Only a successfully posted successor owns the slot.
+                self.reconcile = None;
                 if request.round >= self.config.limits.max_reconcile_rounds
                     || next_symbol_count <= request.symbols
                     || next_symbol_count > self.max_reconcile_symbols()
@@ -2196,14 +2397,20 @@ impl DeltaSyncMachine {
     }
 
     pub fn on_tick(&mut self, now_ms: u64) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
+        self.reclaim_idle_pulls()?;
         if self.ribbon_ready {
             self.resolve_awaiting()?;
         }
         for namespace in self.batch_namespaces().into_iter().flatten() {
             let index = namespace_index(namespace);
             let expired = |since_ms| now_ms.saturating_sub(since_ms) >= self.config.flush_window_ms;
-            let flush_pulls = self.pending_pulls[index].as_slice().iter().any(|entry| expired(entry.since_ms));
-            let flush_pushes = self.pending_pushes[index].as_slice().iter().any(|entry| expired(entry.since_ms));
+            // A previous threshold flush may have failed its reservation.
+            let pulls = self.pending_pulls.get(index).ok_or(DeltaSyncError::InvalidNamespace)?;
+            let pushes = self.pending_pushes.get(index).ok_or(DeltaSyncError::InvalidNamespace)?;
+            let flush_pulls = pulls.len() >= self.config.flush_batch_threshold
+                || pulls.as_slice().iter().any(|entry| expired(entry.since_ms));
+            let flush_pushes = pushes.len() >= self.config.flush_batch_threshold
+                || pushes.as_slice().iter().any(|entry| expired(entry.since_ms));
             if flush_pulls {
                 self.flush_pulls(namespace)?;
             }
@@ -2234,15 +2441,17 @@ impl DeltaSyncMachine {
             expected_ns == RecordNamespace::PublicOss && self.config.require_signed_public,
             self.config.limits, plant,
         ));
+        // A rejected reply also ends this attempt. A retry must issue a fresh request.
+        self.clear_pull(NamespacedKey { namespace: expected_ns, key: *expected_key });
         match result {
             Ok(record) => {
-                self.clear_pull(NamespacedKey { namespace: expected_ns, key: *expected_key });
-                self.stats.sync_verified_records += 1;
-                self.stats.sync_bytes_pulled += u64::try_from(payload.len()).unwrap_or(u64::MAX);
+                self.stats.sync_verified_records = self.stats.sync_verified_records.saturating_add(1);
+                self.stats.sync_bytes_pulled = self.stats.sync_bytes_pulled
+                    .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
                 Ok(record)
             }
             Err(error) => {
-                self.stats.sync_rejected_untrusted += 1;
+                self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
                 Err(error)
             }
         }
@@ -2253,12 +2462,13 @@ impl DeltaSyncMachine {
     }
 
     pub fn record_batch_rtt(&mut self) {
-        self.stats.sync_rtt_count += 1;
+        self.stats.sync_rtt_count = self.stats.sync_rtt_count.saturating_add(1);
     }
 
     pub fn on_record_produced(
         &mut self, record: ProducedRecord, auth: PushAuth<'_>, now_ms: u64,
     ) -> Result<PushEnqueueOutcome, DeltaSyncError> using alloc: Alloc<'_> {
+        self.reclaim_idle_pulls()?;
         if self.finished {
             return Err(DeltaSyncError::BuildFinished);
         }
@@ -2269,27 +2479,29 @@ impl DeltaSyncMachine {
             Err(RemoteCasError::UnauthorizedPush { .. }) => return Ok(PushEnqueueOutcome::BlockedByAuth),
             Err(error) => return Err(error.into()),
         }
-        let key = NamespacedKey { namespace, key: record.key };
+        let key = (namespace_index(namespace), record.key);
         if (self.ribbon_ready && namespace == self.prefetch_namespace() && self.ribbon.contains(&record.key))
-            || self.pushed_keys.as_slice().contains(&key)
+            || self.pushed_keys.contains(&key)
         {
             return Ok(PushEnqueueOutcome::SkippedAlreadyCached);
         }
-        let max_bytes = u64::try_from(MAX_BATCH_PAYLOAD_BYTES).expect("batch limit fits u64");
+        let max_bytes = u64::try_from(MAX_BATCH_PAYLOAD_BYTES).map_err(DeltaSyncError::batch_limit)?;
         if record.byte_len > self.config.limits.max_record_bytes.min(max_bytes) {
             return Err(DeltaSyncError::RecordTooLarge);
         }
         let index = namespace_index(namespace);
-        if self.pending_pushes[index].len() >= self.config.flush_batch_threshold
-            || self.pending_push_bytes[index] + record.byte_len > max_bytes
-        {
+        let pending = self.pending_pushes.get(index).ok_or(DeltaSyncError::InvalidNamespace)?;
+        let bytes = *self.pending_push_bytes.get(index).ok_or(DeltaSyncError::InvalidNamespace)?;
+        if pending.len() >= self.config.flush_batch_threshold || bytes > max_bytes - record.byte_len {
             self.flush_pushes(namespace)?;
         }
-        self.pushed_keys.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
-        push(&mut self.pending_pushes[index], Queued { item: record, since_ms: now_ms })?;
-        push(&mut self.pushed_keys, key)?;
-        self.pending_push_bytes[index] += record.byte_len;
-        if self.pending_pushes[index].len() >= self.config.flush_batch_threshold {
+        let pending = self.pending_pushes.get_mut(index).ok_or(DeltaSyncError::InvalidNamespace)?;
+        let bytes = self.pending_push_bytes.get_mut(index).ok_or(DeltaSyncError::InvalidNamespace)?;
+        reserve_batch(pending, 1)?;
+        self.pushed_keys.try_insert(key).map_err(DeltaSyncError::insertion)?;
+        pending.push(Queued { item: record, since_ms: now_ms });
+        *bytes += record.byte_len;
+        if pending.len() >= self.config.flush_batch_threshold {
             self.flush_pushes(namespace)?;
         }
         Ok(PushEnqueueOutcome::QueuedBackgroundPush)
@@ -2297,20 +2509,21 @@ impl DeltaSyncMachine {
 
     fn flush_pushes(&mut self, namespace: RecordNamespace) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
         let index = namespace_index(namespace);
-        let pending = &mut self.pending_pushes[index];
+        let pending = self.pending_pushes.get_mut(index).ok_or(DeltaSyncError::InvalidNamespace)?;
         if pending.is_empty() {
             return Ok(());
         }
-        let batch_id = u32::try_from(self.push_batches.len()).map_err(|_| DeltaSyncError::BatchLimitExceeded)?;
-        let record_count = u16::try_from(pending.len()).map_err(|_| DeltaSyncError::BatchLimitExceeded)?;
+        let batch_id = u32::try_from(self.push_batches.len()).map_err(DeltaSyncError::batch_limit)?;
+        let record_count = u16::try_from(pending.len()).map_err(DeltaSyncError::batch_limit)?;
         let endpoint_url = match namespace {
             RecordNamespace::PublicOss => public_trusted_push_batch_url(),
             RecordNamespace::OrgPrivate { org_id } => org_private_batch_url(org_id.as_str())?,
         };
-        let total_bytes = self.pending_push_bytes[index];
-        self.pushed_records.try_reserve(pending.len()).map_err(|_| DeltaSyncError::Allocation)?;
-        self.push_batches.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
-        self.actions.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
+        let bytes = self.pending_push_bytes.get_mut(index).ok_or(DeltaSyncError::InvalidNamespace)?;
+        let total_bytes = *bytes;
+        reserve_batch(&mut self.pushed_records, pending.len())?;
+        reserve_batch(&mut self.push_batches, 1)?;
+        reserve_batch(&mut self.actions, 1)?;
         let start = self.pushed_records.len();
         for queued in pending.as_slice() {
             push(&mut self.pushed_records, queued.item)?;
@@ -2320,13 +2533,14 @@ impl DeltaSyncMachine {
             batch_id, namespace, endpoint_url, record_count, total_bytes, requires_oidc: true,
         })?;
         pending.clear();
-        self.pending_push_bytes[index] = 0;
-        self.stats.sync_batch_frames_sent += 1;
-        self.stats.sync_bytes_pushed += total_bytes;
+        *bytes = 0;
+        self.stats.sync_batch_frames_sent = self.stats.sync_batch_frames_sent.saturating_add(1);
+        self.stats.sync_bytes_pushed = self.stats.sync_bytes_pushed.saturating_add(total_bytes);
         Ok(())
     }
 
     pub fn finish_build(&mut self) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
+        self.reclaim_idle_pulls()?;
         self.resolve_awaiting()?;
         for namespace in self.batch_namespaces().into_iter().flatten() {
             self.flush_pulls(namespace)?;
@@ -2376,9 +2590,33 @@ impl DeltaSyncMachine {
     }
 
     fn clear_pull(&mut self, key: NamespacedKey) {
-        if let Some(index) = self.in_flight_pulls.as_slice().iter().position(|entry| *entry == key) {
-            self.in_flight_pulls.remove_swap(index);
+        if self.validate_namespace(key.namespace).is_err() {
+            return;
         }
+        // Completion has no allocator. Link only the transition to idle so a
+        // duplicate reply cannot put the same slot on the list twice.
+        let id = (namespace_index(key.namespace), key.key);
+        if let Some(state) = self.in_flight_pulls.get_mut(&id) {
+            if state.queued == 0 {
+                return;
+            }
+            state.queued -= 1;
+            if state.idle() {
+                state.next_idle = self.idle_head;
+                self.idle_head = Some(id);
+            }
+        }
+    }
+
+    fn reclaim_idle_pulls(&mut self) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
+        while let Some(id) = self.idle_head {
+            let state = self.in_flight_pulls.get_mut(&id).ok_or(DeltaSyncError::UnexpectedResponse)?;
+            self.idle_head = state.next_idle.take();
+            if state.idle() {
+                self.in_flight_pulls.remove(&id).ok_or(DeltaSyncError::UnexpectedResponse)?;
+            }
+        }
+        Ok(())
     }
 
     #[blaze::consumes]
@@ -2528,6 +2766,111 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_round_releases_reconcile_slot() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let limits = DeltaSyncLimits { max_reconcile_rounds: 1, ..DeltaSyncLimits::SHIPPED };
+            let mut machine = must(DeltaSyncMachine::start(config(limits, 1)));
+            let first = must(machine.begin_iblt_reconcile(&[], 7, 8));
+            assert!(machine.take_reconcile_action(first));
+            let wire = encode_owned(IbltMessage::ReconcileResp {
+                seed: 7,
+                outcome: PeelOutcome::NeedMore { next_symbol_count: 16 },
+            });
+            assert!(machine.on_iblt_reconcile_response(wire.as_slice(), &[], PUBLIC, 0)
+                == Err(DeltaSyncError::ReconcileBudgetExceeded));
+            wire.drop_with(alloc);
+            let next = must(machine.begin_iblt_reconcile(&[], 8, 16));
+            assert!(next != first && machine.take_reconcile_action(next));
+            machine.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn completed_pulls_are_reclaimed_without_losing_live_requests() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut machine = must(DeltaSyncMachine::start(config(DeltaSyncLimits::SHIPPED, 1)));
+            let first = NamespacedKey { namespace: PUBLIC, key: numbered_key(1) };
+            let second = NamespacedKey { namespace: PUBLIC, key: numbered_key(2) };
+            let live = NamespacedKey { namespace: PUBLIC, key: numbered_key(3) };
+            must(machine.queue_confirmed_missing_keys(PUBLIC, &[first.key, second.key, live.key], 0));
+            machine.on_remote_miss(first);
+            machine.on_remote_miss(second);
+            machine.on_remote_miss(second);
+            must(machine.on_tick(1));
+            assert!(machine.in_flight_pulls.len() == 1);
+            assert!(must(machine.on_key_needed(live, false, 2)) == DeltaKeyResolution::CoalescedInFlight);
+            must(machine.queue_confirmed_missing_keys(PUBLIC, &[first.key], 3));
+            assert!(machine.in_flight_pulls.len() == 2);
+            machine.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn confirmed_ribbon_waiter_flushes_at_threshold() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut machine = must(DeltaSyncMachine::start(config(DeltaSyncLimits::SHIPPED, 1)));
+            machine.drain_actions().drop_with(alloc);
+            let key = NamespacedKey { namespace: PUBLIC, key: numbered_key(1) };
+            assert!(must(machine.on_key_needed(key, false, 0)) == DeltaKeyResolution::QueuedRemoteFetch);
+            must(machine.queue_confirmed_missing_keys(PUBLIC, &[key.key], 0));
+            let actions = machine.drain_actions();
+            let [DeltaSyncAction::FetchBatch { batch_id, .. }] = actions.as_slice()
+                else { panic!("expected immediate pull") };
+            assert!(machine.pull_batch_keys(*batch_id) == Some(&[key.key][..]));
+            actions.drop_with(alloc);
+            must(machine.on_ribbon_absent());
+            assert!(machine.compile_now.is_empty());
+            machine.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn out_of_order_confirmations_keep_waiters_and_namespaces_distinct() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let private = must(RecordNamespace::org_private("acme").map_err(DeltaSyncError::from));
+            let other = must(RecordNamespace::org_private("other").map_err(DeltaSyncError::from));
+            let RecordNamespace::OrgPrivate { org_id } = private else { panic!("expected org") };
+            let mut settings = config(DeltaSyncLimits::SHIPPED, 1);
+            settings.org_id = Some(org_id);
+            let mut machine = must(DeltaSyncMachine::start(settings));
+            let first = NamespacedKey { namespace: private, key: numbered_key(1) };
+            let second = NamespacedKey { namespace: private, key: numbered_key(2) };
+            let third = NamespacedKey { namespace: private, key: numbered_key(3) };
+            for key in [first, second, third] {
+                assert!(must(machine.on_key_needed(key, false, 0)) == DeltaKeyResolution::QueuedRemoteFetch);
+            }
+            let duplicate = DeltaSyncPlants::single(DeltaSyncPlant::SkipSingleflightDedup);
+            assert!(must(machine.on_key_needed_planted(first, false, 0, duplicate))
+                == DeltaKeyResolution::QueuedRemoteFetch);
+            must(machine.queue_confirmed_missing_keys(private, &[second.key, first.key, third.key, first.key], 1));
+            must(machine.on_ribbon_absent());
+            assert!(machine.compile_now.is_empty());
+            assert!(machine.pulled_keys.as_slice() == &[second.key, first.key, third.key, first.key]);
+            let public = NamespacedKey { namespace: PUBLIC, key: first.key };
+            assert!(must(machine.on_key_needed(public, false, 2)) == DeltaKeyResolution::QueuedRemoteFetch);
+            machine.on_remote_miss(NamespacedKey { namespace: other, key: first.key });
+            machine.on_remote_miss(first);
+            assert!(must(machine.on_key_needed(first, false, 3)) == DeltaKeyResolution::CoalescedInFlight);
+            machine.on_remote_miss(first);
+            assert!(must(machine.on_key_needed(first, false, 4)) == DeltaKeyResolution::CompileLocallyNow);
+            assert!(must(machine.on_key_needed(public, false, 4)) == DeltaKeyResolution::CoalescedInFlight);
+            machine.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
     fn ten_thousand_item_peer_reconciles_exact_delta_in_one_rtt() {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -2637,7 +2980,7 @@ mod tests {
                 outcome.drop_with(alloc);
                 false
             }
-            _ => false,
+            Ok(None) | Err(_) => false,
         };
         oracle(truncated_rejected, "truncated sketch accepted")?;
         let oversized = [0; 257];
@@ -2648,7 +2991,7 @@ mod tests {
                 outcome.drop_with(alloc);
                 false
             }
-            _ => false,
+            Ok(None) | Err(_) => false,
         };
         oracle(oversized_rejected, "oversized sketch accepted")?;
 
@@ -2823,6 +3166,23 @@ mod tests {
         blaze_sim::control(Config::cases(256), "none", "dedup", "duplicate pull escaped single flight", control_case);
     }
 
+    #[test]
+    fn empty_code_streams_follow_the_wire_decoder() {
+        let mut frame = [0u8; BZWC01_HEADER_BYTES + 1];
+        frame[..6].copy_from_slice(&BZWC01_MAGIC);
+        frame[6] = 1;
+        frame[8] = 3;
+        frame[9] = 3;
+        frame[24..56].copy_from_slice(&bzwc01_payload_digest(3, &[]));
+        assert!(validate_bzwc01_frame(&frame[..56]).is_ok());
+        assert!(matches!(validate_bzwc01_frame(&frame), Err(DeltaSyncError::InvalidLength)));
+        frame[24] ^= 1;
+        assert!(matches!(validate_bzwc01_frame(&frame[..56]), Err(DeltaSyncError::InvalidDigest)));
+        frame[24] ^= 1;
+        frame[9] = 4;
+        assert!(matches!(validate_bzwc01_frame(&frame[..56]), Err(DeltaSyncError::InvalidLength)));
+    }
+
     fn make_bzwc01_code_record(fn_id: u32, revision: u8, total_len: usize) -> Vec<u8>
     using alloc: Alloc<'_> {
         let mut frame = must(filled_vec(total_len, 0u8));
@@ -2849,6 +3209,40 @@ mod tests {
     }
 
     #[test]
+    fn shared_missing_records_preserve_function_order_and_charge_once() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let first = FunctionCodeRecordRef {
+                fn_id: 1,
+                key: [2; 32],
+                wire_bytes: 4096,
+                namespace: PUBLIC,
+            };
+            let functions = [
+                first,
+                FunctionCodeRecordRef { fn_id: 2, key: [1; 32], wire_bytes: 8192, namespace: PUBLIC },
+                FunctionCodeRecordRef { fn_id: 3, ..first },
+            ];
+            let plan = must(plan_function_delta_upgrade(
+                LocalStoreIndex { namespace: PUBLIC, local_keys: &[], bloom_blocks: Some(&[BloomBlock::ZERO]) },
+                RemoteReleaseManifest {
+                    namespace: PUBLIC,
+                    functions: &functions,
+                    iblt_seed: 42,
+                    require_signed_public: true,
+                },
+                DeltaSyncLimits::SHIPPED,
+            ));
+            assert!(plan.missing_functions() == &functions[..]);
+            assert!(plan.full_segment_bytes() == 16384);
+            assert!(plan.delta_bytes() == 12288);
+            plan.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
     fn function_delta_upgrade_1_edit_in_500_fn_5mb_app_transfers_under_1pct_and_fails_closed_on_tamper() {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -2858,17 +3252,17 @@ mod tests {
             const CHANGED_FN_ID: u32 = 237;
             const CHANGED_FN_BYTES: usize = 4_096; // ~4 KB single changed CodeRecord over BZWC01
 
-            let org_a = RecordNamespace::org_private("acme-corp").expect("org-a");
-            let org_b = RecordNamespace::org_private("other-org").expect("org-b");
+            let org_a = must(RecordNamespace::org_private("acme-corp").map_err(DeltaSyncError::from));
+            let org_b = must(RecordNamespace::org_private("other-org").map_err(DeltaSyncError::from));
 
             // Build v1 local store (500 functions in PublicOss) and v2 remote manifest (only fn 237 edited).
-            let mut local_keys = must(Vec::try_with_capacity(FN_COUNT).map_err(|_| DeltaSyncError::Allocation));
+            let mut local_keys = must(Vec::try_with_capacity(FN_COUNT).map_err(DeltaSyncError::allocation));
             let mut remote_manifest_fns =
-                must(Vec::try_with_capacity(FN_COUNT).map_err(|_| DeltaSyncError::Allocation));
+                must(Vec::try_with_capacity(FN_COUNT).map_err(DeltaSyncError::allocation));
             for i in 0..FN_COUNT {
                 let fn_id = u32::try_from(i).expect("fn index fits u32");
                 let v1_key = numbered_key(fn_id);
-                must(local_keys.try_push(v1_key).map_err(|_| DeltaSyncError::Allocation));
+                must(local_keys.try_push(v1_key).map_err(DeltaSyncError::insertion));
                 if fn_id != CHANGED_FN_ID {
                     must(
                         remote_manifest_fns
@@ -2878,7 +3272,7 @@ mod tests {
                                 wire_bytes: UNCHANGED_FN_BYTES,
                                 namespace: PUBLIC,
                             })
-                            .map_err(|_| DeltaSyncError::Allocation),
+                            .map_err(DeltaSyncError::insertion),
                     );
                 }
             }
@@ -2893,7 +3287,7 @@ mod tests {
                         wire_bytes: u64::try_from(CHANGED_FN_BYTES).expect("changed bytes fits u64"),
                         namespace: PUBLIC,
                     })
-                    .map_err(|_| DeltaSyncError::Allocation),
+                    .map_err(DeltaSyncError::insertion),
             );
 
             // 1. Causal delta proof: 1-function edit in a 500-function (~5 MB) app transfers ONLY

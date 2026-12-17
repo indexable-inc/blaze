@@ -45,15 +45,17 @@ impl Plate {
 /// square when the row above or below touches this one and reaches at least as far out on that side.
 pub fn join(plates: &mut [Plate]) {
     let touches = |a: &Plate, b: &Plate| (a.y1 - b.y0).abs() < 0.5;
-    for i in 0..plates.len() {
-        let row = plates[i];
-        let above = (i > 0 && touches(&plates[i - 1], &row)).then(|| plates[i - 1]);
-        let below = plates.get(i + 1).filter(|b| touches(&row, b)).copied();
+    let mut previous = None;
+    let mut rows = plates.iter_mut().peekable();
+    while let Some(row) = rows.next() {
+        let above = previous.filter(|a| touches(a, row));
+        let below = rows.peek().map(|b| **b).filter(|b| touches(row, b));
         let covers = |n: Option<Plate>, left: bool| n.is_some_and(|n| if left { n.x0 <= row.x0 + 0.5 } else { n.x1 >= row.x1 - 0.5 });
-        plates[i].square = u8::from(covers(above, true))
+        row.square = u8::from(covers(above, true))
             | u8::from(covers(above, false)) << 1
             | u8::from(covers(below, false)) << 2
             | u8::from(covers(below, true)) << 3;
+        previous = Some(*row);
     }
 }
 
@@ -68,14 +70,14 @@ pub struct Look {
 }
 
 impl Look {
-    /// `ui.selection`'s look. The scene is compiled in, so one without it (or a part of it) is a bug: this panics naming it.
+    /// Missing parts of `ui.selection` are reported and draw without the corresponding effect.
     #[must_use]
     pub fn of(w: WorldRef<'_>) -> Self {
-        let e = w.try_lookup(LOOK).unwrap_or_else(|| panic!("the scene has no {LOOK} (prims.flecs)"));
+        let e = w.try_lookup(LOOK);
         Self {
-            fill: e.try_cloned::<&Fill>().unwrap_or_else(|| panic!("{LOOK} has no Fill")),
-            shape: e.try_cloned::<&Shape>().unwrap_or_else(|| panic!("{LOOK} has no Shape")),
-            copy: e.try_cloned::<&CopyLook>().unwrap_or_else(|| panic!("{LOOK} has no CopyLook")),
+            fill: crate::paint::scene_component(e, LOOK),
+            shape: crate::paint::scene_component(e, LOOK),
+            copy: crate::paint::scene_component(e, LOOK),
             still: harness_native_api::reduced(w),
         }
     }
@@ -124,7 +126,8 @@ impl Grow {
     /// Rect `[x, y, w, h]` (points) grown about the middle.
     #[must_use]
     pub fn rect(&self, r: [f32; 4]) -> [f32; 4] {
-        [self.cx + (r[0] - self.cx) * self.scale, self.cy + (r[1] - self.cy) * self.scale, r[2] * self.scale, r[3] * self.scale]
+        let [x, y, w, h] = r;
+        [self.cx + (x - self.cx) * self.scale, self.cy + (y - self.cy) * self.scale, w * self.scale, h * self.scale]
     }
 
     /// Where a grown point `(x, y)` was before the grow.
@@ -177,11 +180,11 @@ impl Pulse {
         let Some(f) = flash.filter(CopyFlash::live).filter(|_| !plates.is_empty()) else { return Self::default() };
         let c = &look.copy;
         let (x0, y0, x1, y1) = bounds(plates);
-        let colour = rgba(if dark { c.dark } else { c.light });
+        let [r, g, b, alpha] = rgba(if dark { c.dark } else { c.light });
         let lit_by = |now: f32, x: f32, band: f32, tilt: f32| {
             (now > 0.0).then_some(Light {
-                rgb: [colour[0], colour[1], colour[2]],
-                a: colour[3] * now,
+                rgb: [r, g, b],
+                a: alpha * now,
                 now,
                 add: if dark { c.add_dark } else { c.add_light },
                 ink: c.ink,
@@ -221,7 +224,8 @@ impl Pulse {
             return;
         }
         for g in glyphs {
-            let at = (g.rect[0] + g.rect[2] * 0.5, g.rect[1] + g.rect[3] * 0.5);
+            let [x, y, w, h] = g.rect;
+            let at = (x + w * 0.5, y + h * 0.5);
             let was = self.grow.map_or(at, |gr| gr.back(at));
             if plates.iter().any(|p| p.holds(was)) {
                 self.light_glyph(g);
@@ -231,8 +235,10 @@ impl Pulse {
 
     /// One glyph (as drawn) catches the light at its middle.
     pub fn light_glyph(&self, g: &mut GlyphInst) {
-        let Some(l) = self.light.filter(|_| g.kind[0] < 0.5) else { return };
-        let k = l.ink * l.now * l.at((g.rect[0] + g.rect[2] * 0.5, g.rect[1] + g.rect[3] * 0.5));
+        let [kind, ..] = g.kind;
+        let Some(l) = self.light.filter(|_| kind < 0.5) else { return };
+        let [x, y, w, h] = g.rect;
+        let k = l.ink * l.now * l.at((x + w * 0.5, y + h * 0.5));
         for col in [&mut g.col_d, &mut g.col_l] {
             for (c, to) in col.iter_mut().zip(l.rgb) {
                 *c += (to - *c) * k;
@@ -262,15 +268,19 @@ pub fn emit(d: &mut Draw, plates: &[Plate], look: &Look, colour: [f32; 4], pulse
         };
         let shape = Shape { radius: look.shape.radius.min(h / 4.0) * scale, ..look.shape };
         let mut pi = panel_from(colour, [0.0; 4], shape, rect, alpha);
-        pi.fx2[3] = f32::from(p.square);
+        let [_, _, _, corners] = &mut pi.fx2;
+        *corners = f32::from(p.square);
         d.panel(pi);
         if let Some(l) = pulse.light {
             // The light (`harness-native-shaders::harness` kind 5): the band in view points, so every row's piece is one band.
-            let fill = [l.rgb[0], l.rgb[1], l.rgb[2], l.a];
+            let [r, g, b] = l.rgb;
+            let fill = [r, g, b, l.a];
             pi.fill_d = fill;
             pi.fill_l = fill;
-            pi.fx[3] = LIGHT_KIND;
-            pi.fx2[2] = l.add;
+            let [_, _, _, kind] = &mut pi.fx;
+            *kind = LIGHT_KIND;
+            let [_, _, add, _] = &mut pi.fx2;
+            *add = l.add;
             pi.lens = [l.x, l.y, l.band, l.tilt];
             d.panel(pi);
         }
@@ -332,7 +342,7 @@ mod tests {
     /// The light sweeps the whole shape: on every row it comes in from nothing at the start and leaves to nothing at the
     /// end (never popping on or off), and the rows below are lit after the ones above.
     #[test]
-    fn the_light_crosses_every_row_from_nothing_to_nothing() {
+    fn the_light_crosses_every_row_from_nothing_to_nothing() -> Result<(), &'static str> {
         let l = look(false);
         let rows = [Plate::of(0.0, 0.0, 200.0, 20.0), Plate::of(0.0, 20.0, 200.0, 20.0), Plate::of(0.0, 40.0, 120.0, 20.0)];
         let lit = |age: f32, at: (f32, f32)| {
@@ -345,22 +355,24 @@ mod tests {
             assert!(lit(0.6 - 1e-4, at) < 1e-3, "nothing lit at the end: {at:?}");
         }
         // Where the band's middle is on the top row a moment in, the row below is still dark.
-        let first = (0..60).map(|x| x as f32).find(|&x| lit(0.2, (x, 0.0)) > 0.99);
-        let x = first.expect("the band is on the top row at 200 ms");
+        let first = (0u8..60).map(f32::from).find(|&x| lit(0.2, (x, 0.0)) > 0.99);
+        let x = first.ok_or("the band is on the top row at 200 ms")?;
         assert!(lit(0.2, (x, 50.0)) < lit(0.2, (x, 0.0)), "the bottom row lights after the top");
+        Ok(())
     }
 
     /// Under Reduce Motion nothing grows or moves: the whole shape glows at once and fades back.
     #[test]
-    fn reduce_motion_glows_in_place() {
+    fn reduce_motion_glows_in_place() -> Result<(), &'static str> {
         let l = look(true);
         let mut f = l.kick();
         assert_eq!(f.secs, 0.3, "the glow lasts the grow's time");
         f.age = 0.15;
         let p = Pulse::of(&[Plate::of(0.0, 0.0, 100.0, 20.0)], &l, Some(f), true);
         assert_eq!(p.grow, None, "nothing grows");
-        let light = p.light.expect("lit halfway");
+        let light = p.light.ok_or("lit halfway")?;
         assert_eq!((light.at((0.0, 0.0)), light.at((100.0, 20.0))), (1.0, 1.0), "lit everywhere at once");
         assert!((light.a - 0.4).abs() < 1e-3, "at the look's full strength halfway");
+        Ok(())
     }
 }

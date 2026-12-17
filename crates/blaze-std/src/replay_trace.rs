@@ -213,6 +213,7 @@ pub fn hash_capability_input(domain: &[u8], input: &[u8]) -> [u8; 32] {
     let input_len = u64::try_from(input.len()).unwrap_or(u64::MAX);
     let mut h = Blake3::new();
     h.update(&TRACE_MAGIC);
+    h.update(b"capability-input-v2\0");
     h.update(&domain_len.to_le_bytes());
     h.update(domain);
     h.update(&input_len.to_le_bytes());
@@ -223,6 +224,7 @@ pub fn hash_capability_input(domain: &[u8], input: &[u8]) -> [u8; 32] {
 fn compute_trace_blake3(code_id: &[u8; 32], event_count: u64, body: &[u8]) -> [u8; 32] {
     let mut h = Blake3::new();
     h.update(&TRACE_MAGIC);
+    h.update(b"sealed-trace-v2\0");
     h.update(code_id);
     h.update(&event_count.to_le_bytes());
     h.update(body);
@@ -448,10 +450,10 @@ impl<'a> CapabilityReplayer<'a> {
                 actual: actual_digest,
             });
         }
-        if let Some(expected) = expected_code_id
-            && !ct_eq(&code_id, expected)
-        {
-            return Err(ReplayError::CodeIdMismatch { expected: *expected, recorded: code_id });
+        if let Some(expected) = expected_code_id {
+            if !ct_eq(&code_id, expected) {
+                return Err(ReplayError::CodeIdMismatch { expected: *expected, recorded: code_id });
+            }
         }
 
         // Bound allocation against actual byte length before reserving the index vector.
@@ -639,8 +641,18 @@ mod tests {
 
     use super::{
         CapabilityEventKind, CapabilityRecorder, CapabilityReplayer, ReplayError, TRACE_HEADER_LEN,
-        TRACE_MAGIC, hash_capability_input,
+        TRACE_MAGIC, compute_trace_blake3, hash_capability_input,
     };
+
+    #[test]
+    fn capability_input_and_sealed_trace_have_distinct_hash_domains() {
+        // Without role tags, LE64(24) followed by the domain equals the code ID,
+        // and the empty input's length equals the zero event count.
+        let domain = [0u8; 24];
+        let mut code_id = [0u8; 32];
+        code_id[0] = 24;
+        assert_ne!(hash_capability_input(&domain, b""), compute_trace_blake3(&code_id, 0, b""));
+    }
 
     /// Rule 23 causal test:
     /// full record -> seal `BZTR01` -> verify-once open -> deterministic replay across

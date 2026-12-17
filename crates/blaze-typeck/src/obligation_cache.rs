@@ -20,7 +20,7 @@ use crate::world::{ImplHeader, ImplPolarity, Question, Reads, Shape, World};
 use crate::{StableHasher, Stop};
 use ground::Ground;
 
-const SLOTS: usize = 128;
+const SLOTS: u8 = 128;
 const MAX_READS: usize = 12;
 
 struct Spin;
@@ -39,7 +39,7 @@ struct Table<'a, K, V> {
 
 impl<'a, K: Copy + Eq, V: Copy> Table<'a, K, V> {
     fn new_in(alloc: SharedAlloc<'a>) -> Self {
-        let mut slots = Vec::with_capacity_in(SLOTS, alloc);
+        let mut slots = Vec::with_capacity_in(usize::from(SLOTS), alloc);
         for _ in 0..SLOTS {
             slots.push(SpinMutex::new(SpinMutexOpts {
                 name: "typeck obligations", value: None, yielder: Spin, rounds: 0,
@@ -49,13 +49,15 @@ impl<'a, K: Copy + Eq, V: Copy> Table<'a, K, V> {
     }
 
     fn get(&self, hash: u64, key: &K) -> Option<V> {
-        let slot = self.slots[hash as usize & (SLOTS - 1)].try_lock()?;
+        let index = usize::try_from(hash % u64::from(SLOTS)).ok()?;
+        let slot = self.slots.get(index)?.try_lock()?;
         let (stored, proof) = slot.as_ref()?;
         (stored == key).then_some(*proof)
     }
 
     fn put(&self, hash: u64, key: K, proof: V) {
-        if let Some(mut slot) = self.slots[hash as usize & (SLOTS - 1)].try_lock() {
+        let Ok(index) = usize::try_from(hash % u64::from(SLOTS)) else { return };
+        if let Some(mut slot) = self.slots.get(index).and_then(|s| s.try_lock()) {
             *slot = Some((key, proof));
         }
     }
@@ -154,13 +156,13 @@ impl<'a> ObligationCache<'a> {
                 return Some(*proof);
             }
         }
-        let (stored, proof) = self.slots.get(&(hash % SLOTS as u64))?;
+        let (stored, proof) = self.slots.get(&(hash % u64::from(SLOTS)))?;
         (stored == key).then_some(*proof)
     }
 
     fn put(&mut self, hash: u64, key: Key, proof: Selection) {
         self.recent = Some((hash, key, proof));
-        self.slots.insert(hash % SLOTS as u64, (key, proof));
+        self.slots.insert(hash % u64::from(SLOTS), (key, proof));
     }
 }
 
@@ -301,11 +303,12 @@ impl Witness {
     }
 
     fn covers(&self, trait_: ItemKey) -> bool {
-        self.rows[..self.len].iter().any(|r| matches!(r, Read::Trait(k) if *k == trait_))
+        self.rows.iter().take(self.len).any(|r| matches!(r, Read::Trait(k) if *k == trait_))
     }
 
     fn replay<W: World>(&self, reads: &mut Reads<'_, '_, W>) -> Result<bool, Stop> {
-        for &row in &self.rows[..self.len] {
+        let Some(rows) = self.rows.get(..self.len) else { return Ok(false) };
+        for &row in rows {
             match row {
                 Read::Trait(k) => {
                     if reads.trait_def(k)?.is_none() {

@@ -77,8 +77,7 @@ fn edge<const N: usize>(tape: &Tape, allowed: &[bool; N], label: &'static str) -
         return None;
     }
     let pick = tape.index(count, label);
-    let at = allowed.iter().enumerate().filter(|(_, ok)| **ok).nth(pick).map(|(at, _)| at);
-    Some(at.expect("`index` is below the count of allowed entries, so the entry exists"))
+    allowed.iter().enumerate().filter(|(_, ok)| **ok).nth(pick).map(|(at, _)| at)
 }
 
 /// Whether some size in `sizes` is inside `window`.
@@ -109,10 +108,11 @@ fn shape<S: Copy, const N: usize>(
     window: fn(S) -> Window,
     sizes: &RangeInclusive<usize>,
     label: &'static str,
-) -> Option<(usize, usize)> {
-    let allowed: [bool; N] = core::array::from_fn(|at| fits(sizes, window(table[at])));
+) -> Option<(usize, S, usize)> {
+    let allowed = (*table).map(|item| fits(sizes, window(item)));
     let at = edge(tape, &allowed, label)?;
-    Some((at, length(tape, sizes, window(table[at]), label)))
+    let item = *table.get(at)?;
+    Some((at, item, length(tape, sizes, window(item), label)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -164,17 +164,20 @@ impl ByteShape {
 
 /// The byte table, the simplest first.
 #[cfg(feature = "edge-first")]
-pub(crate) const BYTE_SHAPES: [ByteShape; 9] = [
-    ByteShape::Empty,
-    ByteShape::Repeated(RUN_BYTES[0]),
-    ByteShape::Repeated(RUN_BYTES[1]),
-    ByteShape::Repeated(RUN_BYTES[2]),
-    ByteShape::Repeated(RUN_BYTES[3]),
-    ByteShape::Ascending,
-    ByteShape::Pattern,
-    ByteShape::Utf8ThenBreak,
-    ByteShape::LongRun,
-];
+pub(crate) const BYTE_SHAPES: [ByteShape; 9] = {
+    let [zero, ones, ascii, high] = RUN_BYTES;
+    [
+        ByteShape::Empty,
+        ByteShape::Repeated(zero),
+        ByteShape::Repeated(ones),
+        ByteShape::Repeated(ascii),
+        ByteShape::Repeated(high),
+        ByteShape::Ascending,
+        ByteShape::Pattern,
+        ByteShape::Utf8ThenBreak,
+        ByteShape::LongRun,
+    ]
+};
 
 /// An edge byte string of a size in `sizes`, written to `out`, and its entry of
 /// [`BYTE_SHAPES`]; `None` (and nothing written) for the plain draw.
@@ -185,8 +188,8 @@ pub(crate) fn bytes(
     label: &'static str,
     out: &mut impl Extend<u8>,
 ) -> Option<usize> {
-    let (at, len) = shape(tape, &BYTE_SHAPES, ByteShape::window, sizes, label)?;
-    tape.span(label, |tape| write_bytes(tape, BYTE_SHAPES[at], len, label, out));
+    let (at, item, len) = shape(tape, &BYTE_SHAPES, ByteShape::window, sizes, label)?;
+    tape.span(label, |tape| write_bytes(tape, item, len, label, out))?;
     Some(at)
 }
 
@@ -198,25 +201,25 @@ fn write_bytes(
     len: usize,
     label: &'static str,
     out: &mut impl Extend<u8>,
-) {
+) -> Option<()> {
     match shape {
         ByteShape::Empty => {}
-        ByteShape::Repeated(byte) => out.extend(core::iter::repeat_n(byte, len)),
+        ByteShape::Repeated(byte) => out.extend(core::iter::repeat(byte).take(len)),
         ByteShape::Ascending => out.extend((0..=u8::MAX).cycle().take(len)),
         ByteShape::Pattern => {
             let long = 2 + tape.index(PATTERN_LONGEST - 1, label);
             let mut pattern = [0u8; PATTERN_LONGEST];
-            for byte in &mut pattern[..long] {
+            for byte in pattern.iter_mut().take(long) {
                 *byte = any_byte(tape, label);
             }
-            out.extend(pattern[..long].iter().copied().cycle().take(len));
+            out.extend(pattern.iter().take(long).copied().cycle().take(len));
         }
         ByteShape::Utf8ThenBreak => {
-            write_utf8(tape, len - 1, label, out);
+            write_utf8(tape, len - 1, label, out)?;
             out.extend([*tape.one_of(&BREAKING_BYTES, label)]);
         }
         ByteShape::LongRun => {
-            let run = len.div_ceil(2);
+            let run = len / 2 + len % 2;
             let start = tape.index(len - run + 1, label);
             let value = *tape.one_of(&RUN_BYTES, label);
             for at in 0..len {
@@ -228,34 +231,32 @@ fn write_bytes(
             }
         }
     }
+    Some(())
 }
 
 /// A uniform byte; calm is 0.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: a draw below 256 taken as the byte of the same value, which every such draw is"
-)]
 #[cfg(feature = "edge-first")]
 fn any_byte(tape: &Tape, label: &'static str) -> u8 {
-    tape.below(BYTE_VALUES, label) as u8
+    let [byte, ..] = tape.below(BYTE_VALUES, label).to_le_bytes();
+    byte
 }
 
 /// Exactly `left` bytes of valid UTF-8, characters of [`EDGE_CHARS`] that fit what is left (an
 /// ASCII entry always does). A work list, no recursion.
 #[cfg(feature = "edge-first")]
-fn write_utf8(tape: &Tape, mut left: usize, label: &'static str, out: &mut impl Extend<u8>) {
+fn write_utf8(tape: &Tape, mut left: usize, label: &'static str, out: &mut impl Extend<u8>) -> Option<()> {
     while left > 0 {
         let fitting = EDGE_CHARS.iter().filter(|c| c.len_utf8() <= left).count();
         let pick = tape.index(fitting, label);
         let c = EDGE_CHARS
             .iter()
             .filter(|c| c.len_utf8() <= left)
-            .nth(pick)
-            .expect("an ASCII entry always fits, so `index` is below a count of at least one");
+            .nth(pick)?;
         let mut buf = [0u8; 4];
         out.extend(c.encode_utf8(&mut buf).bytes());
         left -= c.len_utf8();
     }
+    Some(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -277,7 +278,7 @@ pub(crate) const EDGE_CHARS: [char; 21] = [
 /// An edge character, or `None` for the plain draw.
 #[cfg(feature = "edge-first")]
 pub(crate) fn char(tape: &Tape, label: &'static str) -> Option<char> {
-    edge(tape, &[true; EDGE_CHARS.len()], label).map(|at| EDGE_CHARS[at])
+    edge(tape, &[true; EDGE_CHARS.len()], label).and_then(|at| EDGE_CHARS.get(at).copied())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -333,12 +334,12 @@ pub(crate) fn text(
     label: &'static str,
     out: &mut impl Extend<char>,
 ) -> Option<usize> {
-    let (at, len) = shape(tape, &TEXT_SHAPES, TextShape::window, sizes, label)?;
-    tape.span(label, |tape| match TEXT_SHAPES[at] {
+    let (at, item, len) = shape(tape, &TEXT_SHAPES, TextShape::window, sizes, label)?;
+    tape.span(label, |tape| match item {
         TextShape::Empty => {}
         TextShape::Repeated => {
             let c = tape.char(label);
-            out.extend(core::iter::repeat_n(c, len));
+            out.extend(core::iter::repeat(c).take(len));
         }
         TextShape::CrLf => out.extend(['\r', '\n'].into_iter().cycle().take(len)),
         TextShape::Composed => {
@@ -390,46 +391,39 @@ pub(crate) fn text_from(
     out: &mut impl FnMut(char),
     leak: Leak,
 ) -> Option<usize> {
-    let (at, len) = shape(tape, &FROM_SHAPES, FromShape::window, sizes, label)?;
-    tape.span(label, |tape| match FROM_SHAPES[at] {
-        FromShape::Empty => {}
-        FromShape::Repeated => {
-            let c = nth(alphabet, tape.index(count, label));
-            for _ in 0..len {
-                out(c);
+    let (at, item, len) = shape(tape, &FROM_SHAPES, FromShape::window, sizes, label)?;
+    tape.span(label, |tape| {
+        match item {
+            FromShape::Empty => {}
+            FromShape::Repeated => {
+                let c = alphabet.chars().nth(tape.index(count, label))?;
+                for _ in 0..len {
+                    out(c);
+                }
+            }
+            FromShape::Ends => {
+                let first = alphabet.chars().next()?;
+                let last = planted_last(alphabet.chars().next_back()?, leak)?;
+                for _ in 0..len {
+                    let c = match tape.coin(label) {
+                        true => last,
+                        false => first,
+                    };
+                    out(c);
+                }
             }
         }
-        FromShape::Ends => {
-            let first = nth(alphabet, 0);
-            let last = planted_last(nth(alphabet, count - 1), leak);
-            for _ in 0..len {
-                let c = match tape.coin(label) {
-                    true => last,
-                    false => first,
-                };
-                out(c);
-            }
-        }
-    });
-    Some(at)
-}
-
-/// The `at`th character of `text`, which has more than `at`.
-#[cfg(feature = "edge-first")]
-fn nth(text: &str, at: usize) -> char {
-    text.chars().nth(at).expect("an index below the text's count of characters")
+        Some(at)
+    })
 }
 
 /// `last` as `leak` leaves it.
 #[cfg(feature = "edge-first")]
-fn planted_last(last: char, leak: Leak) -> char {
+fn planted_last(last: char, leak: Leak) -> Option<char> {
     match leak {
-        Leak::None => last,
+        Leak::None => Some(last),
         #[cfg(test)]
-        Leak::PastLast => u32::from(last)
-            .checked_add(1)
-            .and_then(char::from_u32)
-            .expect("the control's alphabets end in a character with a next scalar value"),
+        Leak::PastLast => u32::from(last).checked_add(1).and_then(char::from_u32),
     }
 }
 
@@ -468,7 +462,7 @@ impl NameShape {
             NameShape::Leading(_) | NameShape::Trailing(_) => (2, usize::MAX),
             NameShape::Inside(_) => (3, usize::MAX),
             // A character is one to four bytes.
-            NameShape::Bytes(bytes) => (bytes.div_ceil(4), bytes),
+            NameShape::Bytes(bytes) => (bytes / 4 + usize::from(bytes & 3 != 0), bytes),
         }
     }
 }
@@ -500,8 +494,8 @@ pub(crate) fn name(
     label: &'static str,
     out: &mut impl FnMut(char),
 ) -> Option<usize> {
-    let (at, len) = shape(tape, &NAME_SHAPES, NameShape::window, sizes, label)?;
-    tape.span(label, |tape| match NAME_SHAPES[at] {
+    let (at, item, len) = shape(tape, &NAME_SHAPES, NameShape::window, sizes, label)?;
+    tape.span(label, |tape| match item {
         NameShape::Dot => out('.'),
         NameShape::DotDot => {
             out('.');
@@ -530,11 +524,11 @@ pub(crate) fn name(
 #[cfg(feature = "edge-first")]
 fn write_plain(tape: &Tape, count: usize, label: &'static str, out: &mut impl FnMut(char)) {
     for _ in 0..count {
-        out(nth(NAME_ALPHABET, tape.index(NAME_ALPHABET.len(), label)));
+        out(char::from(*tape.one_of(NAME_ALPHABET.as_bytes(), label)));
     }
 }
 
-/// `chars` characters in exactly `bytes` UTF-8 bytes, for `bytes.div_ceil(4) <= chars <=
+/// `chars` characters in exactly `bytes` UTF-8 bytes, for `ceil(bytes / 4) <= chars <=
 /// bytes`: plain ASCII, then four-byte characters, then one of two or three bytes for the rest.
 /// With `extra = bytes - chars` (at most `3 * chars`), `extra / 3` four-byte characters and one
 /// more when `extra % 3` is not 0 are never more than `chars`, and the total is
@@ -551,11 +545,12 @@ fn write_sized(
     let four = extra / 3;
     let rest = extra % 3;
     write_plain(tape, chars - four - usize::from(rest > 0), label, out);
+    let [_, two_bytes, three_bytes, four_bytes] = WIDE;
     for _ in 0..four {
-        out(WIDE[3]);
+        out(four_bytes);
     }
     if rest > 0 {
-        out(WIDE[rest]);
+        out(if rest == 1 { two_bytes } else { three_bytes });
     }
 }
 
@@ -563,15 +558,15 @@ fn write_sized(
 // Floats.
 // ---------------------------------------------------------------------------------------------
 
-/// 2^63: `i64::MAX as f64` rounds up to it, the first value `as i64` saturates on.
+/// Converting `i64::MAX` to either float width rounds up to 2^63, where conversion back saturates.
 #[cfg(feature = "edge-first")]
-const TWO_63: f64 = f64::from_bits(0x43E0_0000_0000_0000);
+const TWO_63: f32 = f32::from_bits(0x5F00_0000);
 /// -2^63: `i64::MIN`, exactly.
 #[cfg(feature = "edge-first")]
-const NEGATIVE_TWO_63: f64 = f64::from_bits(0xC3E0_0000_0000_0000);
-/// 2^64: `u64::MAX as f64` rounds up to it.
+const NEGATIVE_TWO_63: f32 = f32::from_bits(0xDF00_0000);
+/// Converting `u64::MAX` to either float width rounds up to 2^64.
 #[cfg(feature = "edge-first")]
-const TWO_64: f64 = f64::from_bits(0x43F0_0000_0000_0000);
+const TWO_64: f32 = f32::from_bits(0x5F80_0000);
 
 /// The value an edge float is at or beside, in either width.
 #[cfg(feature = "edge-first")]
@@ -583,7 +578,7 @@ pub(crate) enum Base {
     /// 2^24 for `f32`.
     Whole,
     /// A value that exists in both widths (a power of two or its negation).
-    Value(f64),
+    Value(f32),
 }
 
 /// An edge float, described once for both widths.
@@ -660,7 +655,7 @@ impl Width for f64 {
             Base::LeastNormal => f64::MIN_POSITIVE,
             // 2^53.
             Base::Whole => f64::from_bits(0x4340_0000_0000_0000),
-            Base::Value(x) => x,
+            Base::Value(x) => f64::from(x),
         }
     }
 
@@ -674,11 +669,21 @@ impl Width for f64 {
     }
 
     fn up(self) -> f64 {
-        self.next_up()
+        let bits = self.to_bits();
+        let magnitude = bits & (u64::MAX >> 1);
+        if magnitude > f64::INFINITY.to_bits() || bits == f64::INFINITY.to_bits() {
+            self
+        } else if magnitude == 0 {
+            f64::from_bits(1)
+        } else if bits == magnitude {
+            f64::from_bits(bits + 1)
+        } else {
+            f64::from_bits(bits - 1)
+        }
     }
 
     fn down(self) -> f64 {
-        self.next_down()
+        -(-self).up()
     }
 
     fn finite(self) -> bool {
@@ -691,15 +696,13 @@ impl Width for f32 {
     const ZERO: f32 = 0.0;
     const NEGATIVE_ZERO: f32 = -0.0;
 
-    /// The `f64` table read as `f32`: each `Base::Value` exists in both widths, and the
-    /// conversion refuses one that does not, naming it.
     #[cfg(feature = "edge-first")]
     fn base(base: Base) -> f32 {
         match base {
             Base::LeastNormal => f32::MIN_POSITIVE,
             // 2^24.
             Base::Whole => f32::from_bits(0x4B80_0000),
-            Base::Value(x) => narrow(x),
+            Base::Value(x) => x,
         }
     }
 
@@ -710,11 +713,21 @@ impl Width for f32 {
     }
 
     fn up(self) -> f32 {
-        self.next_up()
+        let bits = self.to_bits();
+        let magnitude = bits & (u32::MAX >> 1);
+        if magnitude > f32::INFINITY.to_bits() || bits == f32::INFINITY.to_bits() {
+            self
+        } else if magnitude == 0 {
+            f32::from_bits(1)
+        } else if bits == magnitude {
+            f32::from_bits(bits + 1)
+        } else {
+            f32::from_bits(bits - 1)
+        }
     }
 
     fn down(self) -> f32 {
-        self.next_down()
+        -(-self).up()
     }
 
     fn finite(self) -> bool {
@@ -722,34 +735,17 @@ impl Width for f32 {
     }
 }
 
-/// `x` as the `f32` of the same value; a value `f32` does not hold exactly is refused, naming it
-/// (a mistake in [`EDGE_FLOATS`], never a draw's).
-#[cfg(feature = "edge-first")]
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation, and the assert after it refuses any value it would change"
-)]
-fn narrow(x: f64) -> f32 {
-    let narrowed = x as f32;
-    assert!(
-        f64::from(narrowed).to_bits() == x.to_bits(),
-        "the edge float {x} has no exact `f32`: EDGE_FLOATS holds only values both widths hold"
-    );
-    narrowed
-}
-
 /// An edge float of any kind, or `None` for the plain draw.
 #[cfg(feature = "edge-first")]
 pub(crate) fn float<W: Width>(tape: &Tape, label: &'static str) -> Option<W> {
-    edge(tape, &[true; EDGE_FLOATS.len()], label).map(|at| W::of(EDGE_FLOATS[at]))
+    edge(tape, &[true; EDGE_FLOATS.len()], label).and_then(|at| EDGE_FLOATS.get(at).copied()).map(W::of)
 }
 
 /// An edge float that is finite (no NaN, no infinity), or `None` for the plain draw.
 #[cfg(feature = "edge-first")]
 pub(crate) fn float_finite<W: Width>(tape: &Tape, label: &'static str) -> Option<W> {
-    let allowed: [bool; EDGE_FLOATS.len()] =
-        core::array::from_fn(|at| W::of(EDGE_FLOATS[at]).finite());
-    edge(tape, &allowed, label).map(|at| W::of(EDGE_FLOATS[at]))
+    let allowed = EDGE_FLOATS.map(|item| W::of(item).finite());
+    edge(tape, &allowed, label).and_then(|at| EDGE_FLOATS.get(at).copied()).map(W::of)
 }
 
 /// The edges of a range.
@@ -791,7 +787,8 @@ pub(crate) fn float_in<W: Width>(tape: &Tape, lo: W, hi: W, label: &'static str)
         RangeEdge::AboveStart | RangeEdge::BelowEnd => wide,
         RangeEdge::Zero | RangeEdge::NegativeZero => holds_zero,
     });
-    edge(tape, &allowed, label).map(|at| match RANGE_EDGES[at] {
+    let at = edge(tape, &allowed, label)?;
+    Some(match *RANGE_EDGES.get(at)? {
         RangeEdge::Start => lo,
         RangeEdge::End => hi,
         RangeEdge::AboveStart => lo.up(),

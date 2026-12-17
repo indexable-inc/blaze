@@ -1,9 +1,9 @@
 //! Explicit `#![blaze::sans_io]` machine for fetching a single stored file into a caller-owned
-//! [`DmaBuf`] over typed linear direct filesystem requests (`OpenRead` -> `ReadInto` -> `Close`).
+//! [`DmaBuf`] over typed linear direct filesystem requests (`OpenRead` -> `ReadAll` -> `Close`).
 //!
 //! Guarantees:
-//! - Zero global heap allocation: reads directly into the caller-supplied `DmaBuf<'a>` and
-//!   returns it in BOTH `Ok(FilledBuf<'a>)` and `Err(StoredFileFetchError<'a>)`.
+//! - Reads directly into the caller-supplied `DmaBuf<'a>` (at least one byte of capacity).
+//!   Success requires a zero-byte completion at the end of the returned data.
 //! - Explicit `NotFound` vs empty file distinction: an absent file returns
 //!   [`StoredFileFetchError::NotFound`], while an existing 0-byte file succeeds with
 //!   `FilledBuf { filled: ByteLen(0), .. }`.
@@ -18,12 +18,13 @@ use core::fmt;
 use blaze_core::FileName;
 use blaze_core::handle::{Dir, File, ReadOnly};
 use blaze_core::request::{
-    BufError, ByteOffset, Close, DirectFsBackend, DirectFsHandler, DirectFsHandlerError, DmaBuf,
-    FilledBuf, FsError, OpenRead, ReadInto, ReadIntoOpts,
+    BufError, ByteLen, Close, DirectFsBackend, DirectFsHandler, DirectFsHandlerError, DmaBuf,
+    FilledBuf, FsError, MaxBytes, OpenRead, ReadAll, ReadAllOpts, ReadInto,
 };
 use blaze_machine::{
     CancelAction, CancelReason, Handler, Machine, Perform, Request, Stopped, Turn,
 };
+use blaze_own::Share;
 
 /// Typed linear request union emitted by [`StoredFileFetchMachine`].
 #[blaze::linear]
@@ -31,6 +32,8 @@ use blaze_machine::{
 pub enum StoredFileFetchReq<'io, 'a> {
     OpenRead(OpenRead<'io>),
     ReadInto(ReadInto<'io, 'a>),
+    /// Whole-file read with a checked length and a separate EOF probe.
+    ReadAll(ReadAll<'io, 'a>),
     Close(Close<'io>),
 }
 
@@ -87,7 +90,7 @@ impl core::error::Error for StoredFileFetchError<'_> {}
 #[derive(Debug)]
 enum State<'io, 'a> {
     Init { dir: Dir<'io, ReadOnly>, path: FileName, buf: DmaBuf<'a> },
-    Opening { buf: DmaBuf<'a> },
+    Opening { dir: Dir<'io, ReadOnly>, path: FileName, buf: DmaBuf<'a> },
     Reading { file: File<'io, ReadOnly> },
     ClosingOnSuccess { filled: FilledBuf<'a> },
     ClosingOnError { buf: DmaBuf<'a>, error: FsError },
@@ -96,7 +99,7 @@ enum State<'io, 'a> {
 }
 
 /// Explicit `#![blaze::sans_io]` machine fetching one stored file via
-/// `OpenRead -> ReadInto -> Close` into a caller-owned [`DmaBuf<'a>`].
+/// `OpenRead -> ReadAll -> Close` into a caller-owned [`DmaBuf<'a>`].
 #[derive(Debug)]
 pub struct StoredFileFetchMachine<'io, 'a> {
     state: State<'io, 'a>,
@@ -119,10 +122,10 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
     fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         match self.state {
             State::Init { dir, path, buf } => Turn::Ask {
-                request: StoredFileFetchReq::OpenRead(dir.open_read(path)),
-                next: Self { state: State::Opening { buf } },
+                request: StoredFileFetchReq::OpenRead(dir.open_read(path.share())),
+                next: Self { state: State::Opening { dir, path, buf } },
             },
-            State::Opening { buf } | State::ClosingOnError { buf, .. } => {
+            State::Opening { buf, .. } | State::ClosingOnError { buf, .. } => {
                 buf.release();
                 Turn::Fail(StoredFileFetchError::UnexpectedState {
                     message: "StoredFileFetchMachine::start called on non-Init state",
@@ -161,24 +164,32 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
         _cx: &mut (),
     ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         match (self.state, answer) {
-            (State::Opening { buf }, StoredFileFetchAns::Opened(Ok(file))) => {
-                let req = file.read_into(ReadIntoOpts { at: ByteOffset(0), buf });
+            (State::Opening { dir, path, buf }, StoredFileFetchAns::Opened(Ok(file))) => {
+                let max = MaxBytes(u64::from(u32::try_from(buf.capacity()).unwrap_or(u32::MAX)));
+                let req = dir.read_all(ReadAllOpts { path, max, buf });
                 Turn::Ask {
-                    request: StoredFileFetchReq::ReadInto(req),
+                    request: StoredFileFetchReq::ReadAll(req),
                     next: Self { state: State::Reading { file } },
                 }
             }
-            (
-                State::Opening { buf },
-                StoredFileFetchAns::Opened(Err(FsError::NotFound { path })),
-            ) => Turn::Fail(StoredFileFetchError::NotFound { path, buf }),
-            (State::Opening { buf }, StoredFileFetchAns::Opened(Err(error))) => {
+            (State::Opening { buf, .. }, StoredFileFetchAns::Opened(Err(FsError::NotFound { path }))) => {
+                Turn::Fail(StoredFileFetchError::NotFound { path, buf })
+            }
+            (State::Opening { buf, .. }, StoredFileFetchAns::Opened(Err(error))) => {
                 Turn::Fail(StoredFileFetchError::Io { error, buf })
             }
-            (State::Reading { file }, StoredFileFetchAns::Read(Ok(filled))) => Turn::Ask {
-                request: StoredFileFetchReq::Close(file.close()),
-                next: Self { state: State::ClosingOnSuccess { filled } },
-            },
+            (State::Reading { file }, StoredFileFetchAns::Read(Ok(filled))) => {
+                let state = if usize::try_from(filled.filled.0) == Ok(filled.buf.len()) {
+                    State::ClosingOnSuccess { filled }
+                } else {
+                    let error = FsError::Io {
+                        path: None,
+                        message: "inconsistent stored file read length".into(),
+                    };
+                    State::ClosingOnError { buf: filled.buf, error }
+                };
+                Turn::Ask { request: StoredFileFetchReq::Close(file.close()), next: Self { state } }
+            }
             (State::Reading { file }, StoredFileFetchAns::Read(Err(be))) => Turn::Ask {
                 request: StoredFileFetchReq::Close(file.close()),
                 next: Self { state: State::ClosingOnError { buf: be.buf, error: be.error } },
@@ -208,7 +219,7 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
                 const MSG: &str = "StoredFileFetchAns did not match active machine state";
                 let first = match state {
                     State::Init { buf, .. }
-                    | State::Opening { buf }
+                    | State::Opening { buf, .. }
                     | State::ClosingOnError { buf, .. } => {
                         buf.release();
                         None
@@ -260,7 +271,7 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
     ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
         match self.state {
             State::Init { buf, .. }
-            | State::Opening { buf }
+            | State::Opening { buf, .. }
             | State::ClosingOnError { buf, .. } => {
                 buf.release();
                 CancelAction::Abandon
@@ -286,15 +297,65 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
     }
 }
 
+// ReadInto always writes at buffer offset zero. Use the direct backend's slice API
+// for the complete request so each short read leaves the prefix intact.
+fn read_stored(
+    backend: &mut impl DirectFsBackend,
+    path: &FileName,
+    max: MaxBytes,
+    buf: &mut DmaBuf<'_>,
+) -> Result<ByteLen, FsError> {
+    let limit = max.0.min(u64::from(u32::try_from(buf.capacity()).unwrap_or(u32::MAX)));
+    let meta = backend.stat(path)?.ok_or_else(|| FsError::NotFound { path: path.share() })?;
+    if limit == 0 || meta.len > limit {
+        return Err(FsError::LimitExceeded { requested: meta.len.max(1), max: limit });
+    }
+    let overflow = || FsError::LimitExceeded { requested: meta.len, max: limit };
+    let len = usize::try_from(meta.len).map_err(|_| overflow())?;
+    let count = ByteLen(u32::try_from(meta.len).map_err(|_| overflow())?);
+    buf.resize_zero(len);
+    fill_exact(backend, path, buf.as_mut_slice())?;
+    Ok(count)
+}
+
+fn fill_exact(
+    backend: &mut impl DirectFsBackend,
+    path: &FileName,
+    buf: &mut [u8],
+) -> Result<(), FsError> {
+    let invalid = |message: &'static str| FsError::Io {
+        path: Some(path.share()),
+        message: message.into(),
+    };
+    let mut filled = 0;
+    while filled < buf.len() {
+        let offset = u64::try_from(filled).map_err(|_| invalid("stored file offset overflow"))?;
+        let remaining = buf.get_mut(filled..).ok_or_else(|| invalid("invalid stored file offset"))?;
+        let n = backend.read_at(path, offset, remaining)?;
+        if n == 0 {
+            return Err(invalid("unexpected EOF reading stored file"));
+        }
+        if n > remaining.len() {
+            return Err(invalid("inconsistent stored file read length"));
+        }
+        filled += n;
+    }
+    let end = u64::try_from(filled).map_err(|_| invalid("stored file offset overflow"))?;
+    if backend.read_at(path, end, &mut [0])? != 0 {
+        return Err(invalid("trailing bytes after stored file"));
+    }
+    Ok(())
+}
+
 impl<'io, 'a, 'b, B: DirectFsBackend> Handler<StoredFileFetchReq<'io, 'a>>
     for DirectFsHandler<'io, 'b, B>
 {
     type Error = DirectFsHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: StoredFileFetchReq<'io, 'a>,
-        deliver: impl FnOnce(Perform<StoredFileFetchAns<'io, 'a>>) -> Out,
+        #[blaze::consumes] request: StoredFileFetchReq<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<StoredFileFetchAns<'io, 'a>>) -> Out,
     ) -> Result<Out, Self::Error> {
         #[inline]
         fn pass<#[blaze::linear] T>(v: T) -> T {
@@ -309,6 +370,21 @@ impl<'io, 'a, 'b, B: DirectFsBackend> Handler<StoredFileFetchReq<'io, 'a>>
                 Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Read(res)),
                 Perform::Stopped(stopped) => Perform::Stopped(stopped),
             },
+            StoredFileFetchReq::ReadAll(req) => {
+                let (dir, path, max, mut buf) = req.into_parts();
+                let result = if dir == self.root().narrow_read_only() {
+                    read_stored(self.backend_mut(), &path, max, &mut buf)
+                } else {
+                    Err(FsError::Io {
+                        path: Some(path),
+                        message: "stored file directory is not the direct backend root".into(),
+                    })
+                };
+                Perform::Answered(StoredFileFetchAns::Read(match result {
+                    Ok(filled) => Ok(FilledBuf { buf, filled }),
+                    Err(error) => Err(BufError { buf, error }),
+                }))
+            }
             StoredFileFetchReq::Close(req) => match Handler::perform(self, req, pass)? {
                 Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Closed(res)),
                 Perform::Stopped(stopped) => Perform::Stopped(stopped),
@@ -330,7 +406,7 @@ mod tests {
     use blaze_machine::{
         CancelReason, DriveError, DriveOpts, GraceBudget, Handler, Perform, Stopped, drive,
     };
-    use blaze_own::{Alloc, testing::heap, with_brand};
+    use blaze_own::{Alloc, Share, testing::heap, with_brand};
 
     use super::{
         StoredFileFetchAns, StoredFileFetchError, StoredFileFetchMachine, StoredFileFetchReq,
@@ -349,7 +425,9 @@ mod tests {
             let ro = handler.root().narrow_read_only();
 
             // 1. Existing non-empty file reads back exact bytes into caller-owned DmaBuf.
-            let buf = DmaBuf::with_capacity_in(ByteLen((expected.len() + 32) as u32), alloc);
+            let Ok(expected_len) = u32::try_from(expected.len()) else { panic!("fixture length") };
+            let Some(capacity) = expected_len.checked_add(32) else { panic!("fixture capacity") };
+            let buf = DmaBuf::with_capacity_in(ByteLen(capacity), alloc);
             let filled = match drive(
                 &mut handler,
                 &mut (),
@@ -369,7 +447,7 @@ mod tests {
                 }
                 Err(other) => panic!("present file fetch driver failed: {other:?}"),
             };
-            assert_eq!(filled.filled, ByteLen(expected.len() as u32));
+            assert_eq!(filled.filled, ByteLen(expected_len));
             assert_eq!(filled.buf.as_slice(), expected);
             filled.buf.release();
 
@@ -422,9 +500,9 @@ mod tests {
     fn stored_file_fetch_readback_empty_and_not_found_over_direct_sim() {
         let h = heap();
         let mut sim = Sim::new(42, Faults::default());
-        let present = FileName::new("files/deadbeef").expect("valid path");
-        let empty = FileName::new("files/empty").expect("valid path");
-        let missing = FileName::new("files/missing").expect("valid path");
+        let Some(present) = FileName::new("files/deadbeef") else { panic!("valid path") };
+        let Some(empty) = FileName::new("files/empty") else { panic!("valid path") };
+        let Some(missing) = FileName::new("files/missing") else { panic!("valid path") };
         let payload = b"pub const GENERATED_CONST: u32 = 42;\n";
 
         sim.change(&present, payload);
@@ -438,16 +516,77 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let mut fs = InMemoryDirectFs::new(alloc);
-        let present = FileName::new("files/cafebabe").expect("valid path");
-        let empty = FileName::new("files/zero").expect("valid path");
-        let missing = FileName::new("files/absent").expect("valid path");
+        let Some(present) = FileName::new("files/cafebabe") else { panic!("valid path") };
+        let Some(empty) = FileName::new("files/zero") else { panic!("valid path") };
+        let Some(missing) = FileName::new("files/absent") else { panic!("valid path") };
         let payload = b"stored-in-memory-bytes";
 
-        fs.open_write(&present, true, true).expect("create present");
-        fs.write_at(&present, 0, payload).expect("write present");
-        fs.open_write(&empty, true, true).expect("create empty");
+        if let Err(err) = fs.open_write(&present, true, true) {
+            panic!("{}: {err:?}", "create present");
+        }
+        if let Err(err) = fs.write_at(&present, 0, payload) {
+            panic!("{}: {err:?}", "write present");
+        }
+        if let Err(err) = fs.open_write(&empty, true, true) {
+            panic!("{}: {err:?}", "create empty");
+        }
 
         run_readback_over_backend(&mut fs, &present, payload, &empty, &missing, alloc);
+    }
+
+    #[test]
+    fn fetch_requires_eof_even_with_a_full_or_preinitialized_buffer() {
+        let alloc = heap().alloc();
+        let Some(file) = FileName::new("files/payload") else { panic!("valid path") };
+        for (capacity, short) in [(0, false), (3, false), (8, false), (16, false), (8, true), (16, true)] {
+            let mut sim = Sim::new(19, Faults::default());
+            sim.change(&file, b"12345678");
+            if short {
+                let Some(dir) = FileName::new("files") else { panic!("valid dir") };
+                sim.short_reads(dir, 1);
+            }
+            with_brand(|brand| {
+                let mut handler = DirectFsHandler::new(&mut sim, TaskId(704), brand, alloc);
+                let ro = handler.root().narrow_read_only();
+                let mut buf = DmaBuf::with_capacity_in(ByteLen(capacity), alloc);
+                buf.resize_zero(buf.capacity());
+                let result = drive(
+                    &mut handler,
+                    &mut (),
+                    StoredFileFetchMachine::new(ro, file.share(), buf),
+                    DriveOpts { max_steps: 8 },
+                );
+                match result {
+                    Ok(filled) => {
+                        assert!(capacity >= 8);
+                        assert_eq!(filled.filled, ByteLen(8));
+                        assert_eq!(filled.buf.as_slice(), b"12345678");
+                        filled.buf.release();
+                    }
+                    Err(DriveError::Machine(StoredFileFetchError::Io { error, buf })) => {
+                        assert!(capacity < 8 && matches!(error, FsError::LimitExceeded { .. }));
+                        buf.release();
+                    }
+                    other => panic!("unexpected stored file result: {other:?}"),
+                }
+                assert_eq!(handler.finish_checked(), Ok(()));
+            });
+        }
+    }
+
+    #[test]
+    fn stored_file_size_changes_after_stat_fail_even_with_short_reads() {
+        let Some(file) = FileName::new("files/payload") else { panic!("valid path") };
+        let mut sim = Sim::new(19, Faults::default());
+        let Some(dir) = FileName::new("files") else { panic!("valid dir") };
+        sim.short_reads(dir, 1);
+        sim.change(&file, b"12345678");
+        let mut bytes = [0; 9];
+        assert!(matches!(super::fill_exact(&mut sim, &file, &mut bytes), Err(FsError::Io { .. })));
+        assert_eq!(&bytes[..8], b"12345678");
+        let mut prefix = [0; 7];
+        assert!(matches!(super::fill_exact(&mut sim, &file, &mut prefix), Err(FsError::Io { .. })));
+        assert_eq!(&prefix, b"1234567");
     }
 
     #[test]
@@ -455,8 +594,8 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let mut sim = Sim::new(99, Faults::default());
-        let dir_name = FileName::new("files").expect("valid dir");
-        let faulty = FileName::new("files/faulty").expect("valid path");
+        let Some(dir_name) = FileName::new("files") else { panic!("valid dir") };
+        let Some(faulty) = FileName::new("files/faulty") else { panic!("valid path") };
 
         sim.change(&faulty, b"unreadable-sector-data");
         // `OpenRead` succeeds, then `ReadInto` fails with `FsError::Io`: the machine MUST emit
@@ -509,6 +648,10 @@ mod tests {
                         Perform::Stopped(s) => Perform::Stopped(s),
                     }
                 }
+                StoredFileFetchReq::ReadAll(req) => {
+                    req.into_parts().3.release();
+                    Perform::Stopped(Stopped::cancelled(GraceBudget::DEFAULT))
+                }
                 StoredFileFetchReq::ReadInto(req) => {
                     if let Perform::Answered(res) =
                         Handler::perform(self.inner, req, core::convert::identity)?
@@ -536,7 +679,7 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let mut sim = Sim::new(107, Faults::default());
-        let file = FileName::new("files/cancelled").expect("valid path");
+        let Some(file) = FileName::new("files/cancelled") else { panic!("valid path") };
         sim.change(&file, b"cancelled-mid-read");
 
         with_brand(|brand| {

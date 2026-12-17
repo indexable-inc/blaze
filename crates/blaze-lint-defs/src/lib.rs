@@ -69,8 +69,8 @@ const fn index_from_le_bytes<const N: usize>(bytes: [u8; N]) -> usize {
 
 // Keep the low bits, matching the table builders' narrowing operation.
 const fn low_u16(value: usize) -> u16 {
-    let bytes = value.to_le_bytes();
-    u16::from_le_bytes([bytes[0], bytes[1]])
+    let [lo, hi, ..] = value.to_le_bytes();
+    u16::from_le_bytes([lo, hi])
 }
 
 /// A lint level, in rustc's order: where one is capped, the lower wins.
@@ -100,7 +100,7 @@ impl Level {
     /// The level an attribute named `name` sets: rustc's `Level::from_symbol`, by one perfect
     /// hash.
     pub fn of_attr(name: &str) -> Option<Level> {
-        LEVEL_ATTRS.get(name).map(|at| ATTR_LEVELS[at])
+        ATTR_LEVELS.get(LEVEL_ATTRS.get(name)?).copied()
     }
 
     /// The level `--cap-lints` names: rustc's `Level::from_str`, which has no `expect` nor
@@ -136,7 +136,10 @@ const LEVEL_ATTR_NAMES: &[&str] = &["allow", "expect", "warn", "deny", "forbid"]
 const ATTR_LEVELS: [Level; 5] =
     [Level::Allow, Level::Expect, Level::Warn, Level::Deny, Level::Forbid];
 
-blaze_phf::phf_table!(static LEVEL_ATTRS = LEVEL_ATTR_NAMES;);
+static LEVEL_ATTRS: blaze_phf::Phf<
+    { blaze_phf::slots(LEVEL_ATTR_NAMES.len()) },
+    { blaze_phf::buckets(LEVEL_ATTR_NAMES.len()) },
+> = blaze_phf::Phf::new(LEVEL_ATTR_NAMES);
 
 /// Why a lint is future-incompatible: rustc's `FutureIncompatibilityReason`, with its issue or
 /// the edition guide's page.
@@ -300,7 +303,7 @@ impl Lint {
     pub fn default_level(&self, edition: Edition) -> Level {
         match self.edition_level {
             Some((since, level)) if since <= edition => level,
-            _ => self.default_level,
+            Some(_) | None => self.default_level,
         }
     }
 
@@ -472,7 +475,11 @@ impl LintId {
     pub const MISSING_DOCS: LintId = LintId::named("missing_docs");
     pub const LONG_RUNNING_CONST_EVAL: LintId = LintId::named("long_running_const_eval");
 
-    /// The registered builtin, Blaze or Clippy lint named `name`, usable in constants.
+    /// Resolve a registry constant. Use [`crate::lint`] for names from source or command lines.
+    ///
+    /// # Panics
+    /// An unknown constant is a registry error. Declare these IDs in const contexts
+    /// so a typo fails during compilation.
     pub const fn named(name: &str) -> LintId {
         match index::scan(name, CLIPPY_END) {
             Some(at) => LintId(low_u16(at)),
@@ -521,8 +528,7 @@ const _: [LintId; 10] = [
 
 /// The registered builtin, Blaze or Clippy lint named `name`, by one perfect hash.
 pub fn lint(name: &str) -> Option<&'static Lint> {
-    let at = LINTS_BY_NAME.get(name)?;
-    (at < CLIPPY_END).then(|| &ALL[at])
+    Store::default().by_name(name.as_bytes())
 }
 
 /// The lints rustc declares and does not register; their names are unknown to attributes.
@@ -538,15 +544,12 @@ pub fn all() -> &'static [Lint] {
 /// The lint a diagnostic named `name` is of: a builtin one, an internal one, or one rustc
 /// emits without registering it (`private_macro_use`).
 pub fn declared(name: &str) -> Option<&'static Lint> {
-    LINTS_BY_NAME.get(name).map(|at| &ALL[at])
+    ALL.get(LINTS_BY_NAME.get(name)?)
 }
 
 /// The registered lint group named `name`, aliases included.
 pub fn group(name: &str) -> Option<&'static Group> {
-    match other(name.as_bytes()) {
-        Some(Entry::Group(at)) => Some(&groups()[usize::from(at)]),
-        _ => None,
-    }
+    Store::default().group(name.as_bytes())
 }
 
 /// rustc's lint groups, in the order it adds them: those it makes of the future-incompatible
@@ -587,9 +590,10 @@ pub fn removed() -> &'static [(&'static str, &'static str)] {
 
 /// The lint `name` is renamed to, following each renaming.
 pub fn renamed_to(name: &str) -> Option<&'static str> {
-    match other(name.as_bytes()) {
-        Some(Entry::Renamed(new)) => Some(new),
-        _ => None,
+    if let Some(Entry::Renamed(new)) = other(name.as_bytes()) {
+        Some(new)
+    } else {
+        None
     }
 }
 
@@ -604,10 +608,10 @@ const MEMBER_ROOM: usize = BUILTIN_END
 /// How many members `groups` name, all told.
 const fn members_named(groups: &[(&str, &[&str])]) -> usize {
     let mut count = 0;
-    let mut at = 0;
-    while at < groups.len() {
-        count += groups[at].1.len();
-        at += 1;
+    let mut rest = groups;
+    while let [group, tail @ ..] = rest {
+        count += group.1.len();
+        rest = tail;
     }
     count
 }
@@ -683,26 +687,29 @@ fn build_members() -> Members {
     for &(name, named) in names::GROUPS {
         let start = lints.len();
         for member in named {
-            match LINTS_BY_NAME.get(member) {
-                Some(at) if at < BUILTIN_END => put(&mut lints, &ALL[at]),
-                _ => panic!("group `{name}` names no lint `{member}`"),
+            match declared(member) {
+                Some(lint) if lint.id.index() < BUILTIN_END => put(&mut lints, lint),
+                Some(_) | None => panic!("group `{name}` names no lint `{member}`"),
             }
         }
         put_head(&mut heads, (name, start..lints.len(), None));
     }
     for &(alias, of) in names::ALIASES {
-        let range = match other(of.as_bytes()) {
-            Some(Entry::Group(at)) if usize::from(at) < heads.len() => heads[usize::from(at)].1.clone(),
-            _ => panic!("alias `{alias}` of no group `{of}`"),
+        let Some(Entry::Group(at)) = other(of.as_bytes()) else {
+            panic!("alias `{alias}` of no group `{of}`");
         };
+        let Some((_, range, _)) = heads.get(usize::from(at)) else {
+            panic!("alias `{alias}` precedes group `{of}`");
+        };
+        let range = range.clone();
         put_head(&mut heads, (alias, range, Some(of)));
     }
     for &(name, named) in names::BLAZE_GROUPS {
         let start = lints.len();
         for member in named {
-            match LINTS_BY_NAME.get(member) {
-                Some(at) if (BUILTIN_END..BLAZE_END).contains(&at) => put(&mut lints, &ALL[at]),
-                _ => panic!("group `{name}` names no lint of blaze's `{member}`"),
+            match declared(member) {
+                Some(lint) if (BUILTIN_END..BLAZE_END).contains(&lint.id.index()) => put(&mut lints, lint),
+                Some(_) | None => panic!("group `{name}` names no lint of blaze's `{member}`"),
             }
         }
         put_head(&mut heads, (name, start..lints.len(), None));
@@ -717,13 +724,13 @@ fn build_members() -> Members {
         put_head(&mut heads, (name, start..lints.len(), None));
     }
     for (at, (name, _, _)) in heads.iter().enumerate() {
-        assert_eq!(OTHER_KEYS[at], *name, "the groups are where the perfect hash has them");
+        assert_eq!(OTHER_KEYS.get(at), Some(name), "the groups are where the perfect hash has them");
     }
     let start = lints.len();
     for name in names::INTERNAL_GROUP {
-        match LINTS_BY_NAME.get(name) {
-            Some(at) if (CLIPPY_END..INTERNAL_END).contains(&at) => put(&mut lints, &ALL[at]),
-            _ => panic!("no internal lint `{name}`"),
+        match declared(name) {
+            Some(lint) if (CLIPPY_END..INTERNAL_END).contains(&lint.id.index()) => put(&mut lints, lint),
+            Some(_) | None => panic!("no internal lint `{name}`"),
         }
     }
     let internal = start..lints.len();
@@ -796,7 +803,7 @@ impl Store<'_> {
     /// The lints registered, in rustc's order.
     pub fn lints(&self) -> impl Iterator<Item = &'static Lint> {
         let end = if self.internal { INTERNAL_END } else { CLIPPY_END };
-        ALL[..end].iter()
+        ALL.iter().take(end)
     }
 
     /// The groups, in rustc's order, aliases included.
@@ -813,14 +820,15 @@ impl Store<'_> {
     /// The lint registered of the name `name`: one perfect hash.
     fn by_name(&self, name: &[u8]) -> Option<&'static Lint> {
         let at = LINTS_BY_NAME.index(name)?;
-        (at < CLIPPY_END || (self.internal && at < INTERNAL_END)).then(|| &ALL[at])
+        let end = if self.internal { INTERNAL_END } else { CLIPPY_END };
+        ALL.get(..end)?.get(at)
     }
 
     fn group(&self, name: &[u8]) -> Option<&'static Group> {
         match other(name)? {
-            Entry::Group(at) => Some(&groups()[usize::from(at)]),
+            Entry::Group(at) => groups().get(usize::from(at)),
             Entry::InternalGroup if self.internal => Some(internal_group()),
-            _ => None,
+            Entry::InternalGroup | Entry::Ignored | Entry::Renamed(_) | Entry::Removed(_) => None,
         }
     }
 
@@ -837,9 +845,9 @@ impl Store<'_> {
         match other(name.as_bytes())? {
             Entry::Renamed(new) => Some(self.by_name(new.as_bytes())?.id.alone()),
             Entry::Removed(_) => None,
-            Entry::Ignored => Some(&[][..]),
-            Entry::Group(at) => Some(groups()[usize::from(at)].lints),
-            Entry::InternalGroup => self.internal.then(|| &internal_group().lints[..]),
+            Entry::Ignored => Some(&[]),
+            Entry::Group(at) => Some(groups().get(usize::from(at))?.lints),
+            Entry::InternalGroup => self.internal.then(|| internal_group().lints),
         }
     }
 
@@ -859,15 +867,18 @@ impl Store<'_> {
         }
         match other(complete) {
             Some(Entry::Renamed(new)) => self.find_lints(new).unwrap_or(&[]),
-            Some(Entry::Group(at)) => &groups()[usize::from(at)].lints[..],
-            Some(Entry::InternalGroup) if self.internal => &internal_group().lints[..],
-            Some(_) => &[],
+            Some(Entry::Group(at)) => groups()[usize::from(at)].lints,
+            Some(Entry::InternalGroup) if self.internal => internal_group().lints,
+            Some(Entry::InternalGroup | Entry::Ignored | Entry::Removed(_)) => &[],
             None if tool.is_some() => &[],
             None => {
                 let clippy = Joined::new("clippy", name);
                 match self.by_name(clippy.bytes()) {
                     Some(lint) => lint.id.alone(),
-                    None => self.group(clippy.bytes()).map_or(&[][..], |it| &it.lints[..]),
+                    None => match self.group(clippy.bytes()) {
+                        Some(group) => group.lints,
+                        None => &[],
+                    },
                 }
             }
         }
@@ -876,48 +887,37 @@ impl Store<'_> {
     /// rustc's `check_lint_name` of `name`, written with `tool::` before it when `tool` is
     /// given. Nothing is allocated unless the name is deprecated.
     pub fn check<'n>(&self, name: &'n str, tool: Option<&str>) -> Checked<'n> {
-        if let Some(tool) = tool
-            && KNOWN_TOOLS.get(tool).is_none()
-            && !self.registered_tools.iter().any(|it| *it == tool)
-        {
-            return Checked::NoTool;
+        if let Some(tool) = tool {
+            if KNOWN_TOOLS.get(tool).is_none() && !self.registered_tools.contains(&tool) {
+                return Checked::NoTool;
+            }
         }
         let joined = tool.map(|tool| Joined::new(tool, name));
         let complete = match &joined {
             Some(joined) => joined.bytes(),
             None => name.as_bytes(),
         };
-        if let Some(tool) = tool {
-            if let Some(lint) = self.by_name(complete) {
-                return Checked::Tool(lint.id.alone(), None);
+        let lints = if let Some(lint) = self.by_name(complete) {
+            lint.id.alone()
+        } else {
+            match other(complete) {
+                Some(Entry::Renamed(new)) => return Checked::Renamed(new),
+                Some(Entry::Removed(reason)) => return Checked::Removed(reason),
+                Some(Entry::Ignored) => return Checked::Ok(&[]),
+                Some(Entry::Group(at)) => groups()[usize::from(at)].lints,
+                Some(Entry::InternalGroup) if self.internal => internal_group().lints,
+                Some(Entry::InternalGroup) | None => {
+                    return match tool {
+                        Some(tool) if self.has_lints_of(tool) => Checked::NoLint { suggest: true },
+                        Some(_) => Checked::MissingTool,
+                        None => self.backwards_compat(name, "clippy"),
+                    };
+                }
             }
-            if renaming(complete).is_none() {
-                return match self.group(complete) {
-                    // Every alias of rustc's is a quiet one: none is said to be deprecated.
-                    Some(group) => Checked::Tool(group.lints, None),
-                    None => {
-                        if self.has_lints_of(tool) {
-                            Checked::NoLint { suggest: true }
-                        } else {
-                            Checked::MissingTool
-                        }
-                    }
-                };
-            }
-        }
-        if let Some(lint) = self.by_name(complete) {
-            return Checked::Ok(lint.id.alone());
-        }
-        match renaming(complete) {
-            Some(Entry::Renamed(new)) => Checked::Renamed(new),
-            Some(Entry::Removed(reason)) => Checked::Removed(reason),
-            Some(_) => Checked::Ok(&[]),
-            // Here `tool` is `None`: a tool's name that is not renamed, removed nor ignored
-            // returned above.
-            None => match self.group(complete) {
-                Some(group) => Checked::Ok(group.lints),
-                None => self.backwards_compat(name, "clippy"),
-            },
+        };
+        match tool {
+            Some(_) => Checked::Tool(lints, None),
+            None => Checked::Ok(lints),
         }
     }
 
@@ -947,7 +947,8 @@ impl Store<'_> {
             return clippy::first_group(at - BLAZE_END);
         }
         match FIRST_GROUP.get(at) {
-            Some(&first) => (first != NO_GROUP).then(|| OTHER_KEYS[usize::from(first)]),
+            Some(&NO_GROUP) => None,
+            Some(&first) => OTHER_KEYS.get(usize::from(first)).copied(),
             None => (self.internal && internal_group().has(lint.id)).then_some(INTERNAL_GROUP),
         }
     }

@@ -5,6 +5,8 @@
 
 use core::ops::{Add, Mul, Neg, Sub};
 
+use crate::Interval;
+
 /// A point or direction in the plane.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Vec2 {
@@ -30,7 +32,11 @@ impl Vec2 {
 
     /// The Euclidean length.
     pub fn length(self) -> f64 {
-        crate::sqrt(self.dot(self))
+        let square = self.dot(self);
+        if square < f64::MIN_POSITIVE || square == f64::INFINITY {
+            return Vec3::new(self.x, self.y, 0.0).length();
+        }
+        crate::sqrt(square)
     }
 }
 
@@ -91,7 +97,8 @@ impl Vec3 {
 
     /// From components in order.
     pub const fn from_array(a: [f64; 3]) -> Vec3 {
-        Vec3::new(a[0], a[1], a[2])
+        let [x, y, z] = a;
+        Vec3::new(x, y, z)
     }
 
     /// `x1 x2 + y1 y2 + z1 z2`, summed left to right.
@@ -99,20 +106,40 @@ impl Vec3 {
         self.x * o.x + self.y * o.y + self.z * o.z
     }
 
+    fn dot_intervals(self, x: Interval, y: Interval, z: Interval) -> Interval {
+        x.scale(self.x).add(y.scale(self.y)).add(z.scale(self.z))
+    }
+
     /// The cross product.
     pub fn cross(self, o: Vec3) -> Vec3 {
         Vec3::new(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
     }
 
+    // Return (v, |v|, scale) with self = v * scale. Keep the usual dot product
+    // unless squaring loses range. Normalizing before rescaling also handles
+    // vectors whose true length exceeds MAX or whose reciprocal overflows.
+    fn scaled_length(self) -> (Vec3, f64, f64) {
+        let square = self.dot(self);
+        if square < f64::MIN_POSITIVE || square == f64::INFINITY {
+            let scale = self.abs().max_component();
+            if scale > 0.0 && scale.is_finite() {
+                let v = Vec3::new(self.x / scale, self.y / scale, self.z / scale);
+                return (v, crate::sqrt(v.dot(v)), scale);
+            }
+        }
+        (self, crate::sqrt(square), 1.0)
+    }
+
     /// The Euclidean length.
     pub fn length(self) -> f64 {
-        crate::sqrt(self.dot(self))
+        let (_, length, scale) = self.scaled_length();
+        length * scale
     }
 
     /// This direction at length 1, or `None` for the zero vector or a non-finite one.
     pub fn normalized(self) -> Option<Vec3> {
-        let l = self.length();
-        if l > 0.0 && l < f64::INFINITY { Some(self * (1.0 / l)) } else { None }
+        let (v, length, _) = self.scaled_length();
+        if length > 0.0 && length.is_finite() { Some(v * (1.0 / length)) } else { None }
     }
 
     /// Each component's magnitude.
@@ -207,14 +234,26 @@ impl Mat3 {
         Mat3 { rows: [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]] }
     }
 
-    /// Column `j`.
+    /// Column `j`, or all NaNs for an index outside `0..3`.
     pub const fn column(&self, j: usize) -> Vec3 {
-        Vec3::new(self.rows[0][j], self.rows[1][j], self.rows[2][j])
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.rows;
+        match j {
+            0 => Vec3::new(a, d, g),
+            1 => Vec3::new(b, e, h),
+            2 => Vec3::new(c, f, i),
+            _ => Vec3::splat(f64::NAN),
+        }
     }
 
-    /// Row `i`.
+    /// Row `i`, or all NaNs for an index outside `0..3`.
     pub const fn row(&self, i: usize) -> Vec3 {
-        Vec3::from_array(self.rows[i])
+        let [a, b, c] = self.rows;
+        match i {
+            0 => Vec3::from_array(a),
+            1 => Vec3::from_array(b),
+            2 => Vec3::from_array(c),
+            _ => Vec3::splat(f64::NAN),
+        }
     }
 
     /// `M v`.
@@ -240,32 +279,47 @@ impl Mat3 {
 
     /// The determinant, by the first row's cofactors.
     pub fn det(&self) -> f64 {
-        let r = &self.rows;
-        r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.rows;
+        a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
     }
 
-    /// The inverse by the adjugate, or `None` when the determinant is zero or not finite.
+    /// The inverse by the adjugate, or `None` when the determinant is zero or non-finite,
+    /// the inverse overflows, or rounding prevents certification of invertibility.
     pub fn inverse(&self) -> Option<Mat3> {
-        let d = self.det();
-        if d == 0.0 || !d.is_finite() {
+        let det = self.det();
+        if det == 0.0 || !det.is_finite() {
             return None;
         }
-        let r = &self.rows;
-        let c = |a: usize, b: usize, e: usize, f: usize| r[a][b] * r[e][f] - r[a][f] * r[e][b];
-        let adj = [
-            [c(1, 1, 2, 2), -c(0, 1, 2, 2), c(0, 1, 1, 2)],
-            [-c(1, 0, 2, 2), c(0, 0, 2, 2), -c(0, 0, 1, 2)],
-            [c(1, 0, 2, 1), -c(0, 0, 2, 1), c(0, 0, 1, 1)],
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.rows;
+        let mut rows = [
+            [e * i - f * h, -(b * i - c * h), b * f - c * e],
+            [-(d * i - f * g), a * i - c * g, -(a * f - c * d)],
+            [d * h - e * g, -(a * h - b * g), a * e - b * d],
         ];
-        let inv = 1.0 / d;
-        let mut rows = adj;
         for row in &mut rows {
             for v in row.iter_mut() {
-                *v *= inv;
+                // The reciprocal alone can overflow even when the quotient is finite.
+                *v /= det;
+                if !v.is_finite() {
+                    return None;
+                }
             }
         }
-        Some(Mat3 { rows })
+        let inv = Mat3 { rows };
+        // Cancellation can give a singular matrix a nonzero computed determinant.
+        // ||I - M inv||_inf < 1 implies M inv, and therefore M, is invertible.
+        for (i, identity_row) in Mat3::IDENTITY.rows.iter().enumerate() {
+            let mut error = 0.0;
+            for (j, &target) in identity_row.iter().enumerate() {
+                let v = inv.column(j);
+                let entry = self.row(i).dot_intervals(Interval::point(v.x), Interval::point(v.y), Interval::point(v.z));
+                error = crate::next_up(error + entry.shift(-target).abs().hi());
+            }
+            if error >= 1.0 {
+                return None;
+            }
+        }
+        Some(inv)
     }
 
     /// Each entry's magnitude: `|M| h` bounds `M` applied to a box of half extents `h`.
@@ -282,9 +336,19 @@ impl Mat3 {
     /// The Frobenius norm.
     pub fn frobenius(&self) -> f64 {
         let mut s = 0.0;
-        for row in &self.rows {
-            for v in row {
-                s += v * v;
+        for &v in self.rows.iter().flatten() {
+            s += v * v;
+        }
+        // As for vector lengths, squaring can lose range even when the norm fits.
+        if s < f64::MIN_POSITIVE || s == f64::INFINITY {
+            let scale = self.rows.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+            if scale > 0.0 && scale.is_finite() {
+                let mut scaled = 0.0;
+                for &v in self.rows.iter().flatten() {
+                    let x = v / scale;
+                    scaled += x * x;
+                }
+                return crate::sqrt(scaled) * scale;
             }
         }
         crate::sqrt(s)
@@ -317,7 +381,7 @@ pub struct Affine3 {
     metric: Metric,
 }
 
-/// Why an [`Affine3`] was refused: its linear part has no inverse.
+/// An [`Affine3`] could not be given a certified, finite inverse.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Singular {
     /// The determinant found.
@@ -339,8 +403,12 @@ impl Affine3 {
     /// Any invertible map. It keeps distances only when `m` is exactly orthonormal.
     pub fn general(m: Mat3, t: Vec3) -> Result<Affine3, Singular> {
         let inv_m = m.inverse().ok_or(Singular { det: m.det() })?;
+        let inv_t = -inv_m.apply(t);
+        if !inv_t.x.is_finite() || !inv_t.y.is_finite() || !inv_t.z.is_finite() {
+            return Err(Singular { det: m.det() });
+        }
         let metric = if m.is_exactly_orthonormal() { Metric::Keeps } else { Metric::Distorts };
-        Ok(Affine3 { m, t, inv_m, inv_t: -inv_m.apply(t), metric })
+        Ok(Affine3 { m, t, inv_m, inv_t, metric })
     }
 
     /// The linear part.
@@ -397,14 +465,18 @@ impl Affine3 {
         }
     }
 
-    /// A box containing the image of `b`: its centre mapped, its half extents by `|M|`.
+    /// A box containing the image of `b`, rounding outward at every product and sum.
     pub fn apply_box(&self, b: &Aabb3) -> Aabb3 {
         if b.is_empty() {
             return Aabb3::EMPTY;
         }
-        let c = self.apply(b.center());
-        let h = self.m.abs().apply(b.half());
-        Aabb3::around(c, h)
+        // Using a centre loses endpoints under cancellation and is undefined for ALL.
+        let x = Interval::hull_of(b.lo.x, b.hi.x);
+        let y = Interval::hull_of(b.lo.y, b.hi.y);
+        let z = Interval::hull_of(b.lo.z, b.hi.z);
+        let axis = |i: usize, t: f64| self.m.row(i).dot_intervals(x, y, z).shift(t);
+        let axes = [axis(0, self.t.x), axis(1, self.t.y), axis(2, self.t.z)];
+        Aabb3::new(Vec3::from_array(axes.map(Interval::lo)), Vec3::from_array(axes.map(Interval::hi)))
     }
 
     /// A box containing the inverse image of `b`: the query box turned into this map's own
@@ -448,24 +520,40 @@ impl Aabb3 {
         !(self.lo.x <= self.hi.x && self.lo.y <= self.hi.y && self.lo.z <= self.hi.z)
     }
 
-    /// The centre.
+    /// The centre, using a finite split point for non-singleton unbounded axes.
     pub fn center(&self) -> Vec3 {
-        (self.lo + self.hi) * 0.5
+        // Preserve the first endpoint's zero sign even for (+0, -0).
+        let mid = |lo: f64, hi: f64| if lo == hi { lo } else { Interval::hull_of(lo, hi).mid() };
+        Vec3::new(mid(self.lo.x, self.hi.x), mid(self.lo.y, self.hi.y), mid(self.lo.z, self.hi.z))
     }
 
     /// The half extents, rounded up.
     pub fn half(&self) -> Vec3 {
-        let h = (self.hi - self.lo) * 0.5;
-        Vec3::new(crate::next_up(h.x), crate::next_up(h.y), crate::next_up(h.z))
+        if self.is_empty() {
+            // Keep signed extents for reversed axes.
+            let h = (self.hi - self.lo) * 0.5;
+            return Vec3::new(crate::next_up(h.x), crate::next_up(h.y), crate::next_up(h.z));
+        }
+        let half = |lo: f64, hi: f64| Interval::hull_of(lo, hi).radius();
+        Vec3::new(half(self.lo.x, self.hi.x), half(self.lo.y, self.hi.y), half(self.lo.z, self.hi.z))
     }
 
     /// The smallest box holding both.
     pub fn union(&self, o: &Aabb3) -> Aabb3 {
+        if self.is_empty() {
+            return *o;
+        }
+        if o.is_empty() {
+            return *self;
+        }
         Aabb3 { lo: self.lo.min(o.lo), hi: self.hi.max(o.hi) }
     }
 
     /// The common part (maybe empty).
     pub fn intersect(&self, o: &Aabb3) -> Aabb3 {
+        if self.is_empty() || o.is_empty() {
+            return Aabb3::EMPTY;
+        }
         Aabb3 { lo: self.lo.max(o.lo), hi: self.hi.min(o.hi) }
     }
 
@@ -502,10 +590,12 @@ impl Aabb3 {
     pub fn gap(&self, o: &Aabb3) -> f64 {
         let d = |alo: f64, ahi: f64, blo: f64, bhi: f64| {
             let g = if blo > ahi { blo - ahi } else if alo > bhi { alo - bhi } else { 0.0 };
-            crate::next_down(g).max(0.0)
+            Interval::point(crate::next_down(g).max(0.0)).square()
         };
-        let v = Vec3::new(d(self.lo.x, self.hi.x, o.lo.x, o.hi.x), d(self.lo.y, self.hi.y, o.lo.y, o.hi.y), d(self.lo.z, self.hi.z, o.lo.z, o.hi.z));
-        crate::next_down(v.length()).max(0.0)
+        let x = d(self.lo.x, self.hi.x, o.lo.x, o.hi.x);
+        let y = d(self.lo.y, self.hi.y, o.lo.y, o.hi.y);
+        let z = d(self.lo.z, self.hi.z, o.lo.z, o.hi.z);
+        x.add(y).add(z).sqrt().lo()
     }
 
     /// The longest side.
@@ -530,6 +620,9 @@ impl Aabb3 {
 
     /// The eight octants, in corner order.
     pub fn octants(&self) -> [Aabb3; 8] {
+        if self.is_empty() {
+            return [Aabb3::EMPTY; 8];
+        }
         let c = self.center();
         self.corners().map(|k| Aabb3 { lo: k.min(c), hi: k.max(c) })
     }

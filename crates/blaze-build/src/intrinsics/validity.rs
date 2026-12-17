@@ -37,11 +37,14 @@ pub enum Check {
 impl Check {
     /// The assertion an intrinsic is, if it is one.
     pub const fn of(which: Which) -> Option<Check> {
-        match which {
-            Which::AssertInhabited => Some(Check::Inhabited),
-            Which::AssertZeroValid => Some(Check::Zero),
-            Which::AssertMemUninitializedValid => Some(Check::Ones),
-            _ => None,
+        if let Which::AssertInhabited = which {
+            Some(Check::Inhabited)
+        } else if let Which::AssertZeroValid = which {
+            Some(Check::Zero)
+        } else if let Which::AssertMemUninitializedValid = which {
+            Some(Check::Ones)
+        } else {
+            None
         }
     }
 

@@ -3,8 +3,7 @@
 //! [`common_prefix_len`].
 //!
 //! Designed for high-throughput compression/decompression (`bstd::zstd`, `bstd::lz4`,
-//! `bstd::snappy`) and serializers using safe slice operations (`split_first_chunk`,
-//! `split_first_chunk_mut`, `split_last_chunk`, `split_at_mut_checked`, `from_le_bytes`,
+//! `bstd::snappy`) and serializers using safe slice operations (`get`, `split_at_mut`, `from_le_bytes`,
 //! `copy_from_slice`) with zero `unsafe` blocks.
 
 #![forbid(unsafe_code)]
@@ -291,7 +290,6 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     /// bounds once up front, then executes inline. On any non-[`SeqLeafResult::Done`] outcome,
     /// `self.len` is left unchanged.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub fn exec_seq_leaf_checked(
         &mut self,
         literals: &[u8],
@@ -667,11 +665,12 @@ impl<A: Allocator, const WINDOW_FULL: bool> SeqExecCtx<'_, '_, A, WINDOW_FULL> {
     }
 }
 
-/// Reads a little-endian `u64` starting at `bytes[pos..pos + 8]` using `split_first_chunk`.
+/// Reads a little-endian `u64` without overflowing `pos + 8`.
 #[inline(always)]
-fn read_u64_le_at(bytes: &[u8], pos: usize) -> Option<u64> {
+pub(crate) fn read_u64_le_at(bytes: &[u8], pos: usize) -> Option<u64> {
     let tail = bytes.get(pos..)?;
-    let (&chunk, _) = tail.split_first_chunk::<8>()?;
+    let mut chunk = [0u8; 8];
+    chunk.copy_from_slice(tail.get(..8)?);
     Some(u64::from_le_bytes(chunk))
 }
 
@@ -698,18 +697,16 @@ impl<'a> RevBitCursor<'a> {
         }
         let leading = last.leading_zeros();
         let n = bytes.len();
-        if let Some((_, &tail)) = bytes.split_last_chunk::<8>() {
+        if n >= 8 {
             Some(Self {
                 bytes,
                 pos: n - 8,
-                container: u64::from_le_bytes(tail),
+                container: read_u64_le_at(bytes, n - 8)?,
                 bits_consumed: leading + 1,
             })
         } else {
             let mut buf = [0u8; 8];
-            if let Some(dst) = buf.get_mut(..n) {
-                dst.copy_from_slice(bytes);
-            }
+            buf.get_mut(..n)?.copy_from_slice(bytes);
             let unused_high = (8 - n).truncate_to::<u32>();
             Some(Self {
                 bytes,
@@ -757,8 +754,8 @@ impl<'a> RevBitCursor<'a> {
                 let step = avail.truncate_to::<u32>();
                 self.bits_consumed = self.bits_consumed.saturating_sub(step * 8);
                 self.pos = 0;
-                if let Some((&head, _)) = self.bytes.split_first_chunk::<8>() {
-                    self.container = u64::from_le_bytes(head);
+                if let Some(head) = read_u64_le_at(self.bytes, 0) {
+                    self.container = head;
                 }
             }
             false
@@ -819,9 +816,10 @@ impl<'a> RevBitCursor<'a> {
         shifted.truncate_to::<u16>().widen_to::<usize>()
     }
 
-    /// Branchless advance of `n` bits after a verified fast peek.
+    /// Advance within the current window after a verified fast peek.
     #[inline(always)]
     pub const fn advance_fast(&mut self, n: u32) {
+        assert!(self.bits_consumed <= 64 && n <= 64 - self.bits_consumed, "reverse bit window exhausted");
         self.bits_consumed += n;
     }
 
@@ -834,32 +832,36 @@ impl<'a> RevBitCursor<'a> {
         shifted.truncate_to::<u32>()
     }
 
+    // A false reload still loads the tail. Only the remaining bit count decides whether it fits.
+    #[inline(always)]
+    fn ensure_bits(&mut self, n: u32) -> bool {
+        if self.bits_consumed > 64 - n {
+            self.reload();
+        }
+        self.bits_consumed <= 64 - n
+    }
+
     /// Read exactly `n` bits (`0..=32`), reloading if needed.
     #[inline(always)]
     pub fn read_bits(&mut self, n: u32) -> Option<u32> {
         if n == 0 {
             return Some(0);
         }
-        if n > 32 {
-            return None;
-        }
-        if self.bits_consumed + n > 64 {
-            let _ = self.reload();
-        }
-        let next = self.bits_consumed + n;
-        if next > 64 {
+        if n > 32 || !self.ensure_bits(n) {
             return None;
         }
         let shifted = (self.container << self.bits_consumed) >> (64 - n);
-        self.bits_consumed = next;
+        self.bits_consumed += n;
         Some(shifted.truncate_to::<u32>())
     }
 
     /// Peek `n` bits (`1..=11`) for Huffman tail lookup, right-padding with zeros near stream end.
     #[inline(always)]
     pub fn peek_bits_padded(&mut self, n: u32) -> u32 {
+        assert!((1..=11).contains(&n), "invalid Huffman peek width");
         if self.bits_consumed + n > 64 && self.avail_bytes() > 0 {
-            let _ = self.reload();
+            // The tail is usable even on a false return. The left shift supplies the padding.
+            self.reload();
         }
         if self.bits_consumed >= 64 {
             return 0;
@@ -874,14 +876,10 @@ impl<'a> RevBitCursor<'a> {
         if n == 0 {
             return true;
         }
-        if self.bits_consumed + n > 64 {
-            let _ = self.reload();
-        }
-        let next = self.bits_consumed + n;
-        if next > 64 {
+        if n > 32 || !self.ensure_bits(n) {
             return false;
         }
-        self.bits_consumed = next;
+        self.bits_consumed += n;
         true
     }
 
@@ -981,10 +979,11 @@ impl<'a> RevBitSlack8<'a> {
         Some(container << rem_bits)
     }
 
-    /// Branchless advance of `n` bits after a verified [`Self::reload_window_slack8`].
+    /// Advance within the window returned by [`Self::reload_window_slack8`].
     #[inline(always)]
     pub const fn advance(&mut self, n: u64) {
-        self.bits_consumed = self.bits_consumed.wrapping_add(n);
+        assert!(self.bits_consumed <= 64 && n <= 64 - self.bits_consumed, "reverse bit window exhausted");
+        self.bits_consumed += n;
     }
 
     /// Write the updated cursor position and reloaded 64-bit `container` back into `dst`.
@@ -1048,15 +1047,13 @@ impl<'a> SliceWriter<'a> {
     /// clamping the advance to `8` if `adv > 8`.
     #[inline(always)]
     pub fn write_u64_le_adv(&mut self, word: u64, adv: usize) -> bool {
-        let Some((head, _)) = self.rest.split_first_chunk_mut::<8>() else {
+        let Some(head) = self.rest.get_mut(..8) else {
             return false;
         };
-        *head = word.to_le_bytes();
+        head.copy_from_slice(&word.to_le_bytes());
         let step = adv.min(8);
         let taken = core::mem::take(&mut self.rest);
-        if let Some((_, tail)) = taken.split_at_mut_checked(step) {
-            self.rest = tail;
-        }
+        self.rest = taken.split_at_mut(step).1;
         adv <= 8
     }
 
@@ -1073,29 +1070,16 @@ impl<'a> SliceWriter<'a> {
             return false;
         }
         let taken = core::mem::take(&mut self.rest);
-        if let Some((head, tail)) = taken.split_at_mut_checked(bytes.len()) {
-            head.copy_from_slice(bytes);
-            self.rest = tail;
-            true
-        } else {
-            false
-        }
+        let (head, tail) = taken.split_at_mut(bytes.len());
+        head.copy_from_slice(bytes);
+        self.rest = tail;
+        true
     }
 
     /// Write a fixed-size byte array, returning `false` without mutating if room is insufficient.
     #[inline(always)]
     pub fn write_array<const N: usize>(&mut self, bytes: [u8; N]) -> bool {
-        if self.rest.len() < N {
-            return false;
-        }
-        let taken = core::mem::take(&mut self.rest);
-        if let Some((head, tail)) = taken.split_first_chunk_mut::<N>() {
-            *head = bytes;
-            self.rest = tail;
-            true
-        } else {
-            false
-        }
+        self.write_slice(&bytes)
     }
 
     endian_writers! {
@@ -1156,28 +1140,6 @@ impl<const N: usize> PatchSlot<N> {
 pub struct ScratchBuf<'a> {
     buf: &'a mut [u8],
     pos: usize,
-}
-
-// Keep the native shift width and the exact stack buffer size for each integer.
-macro_rules! write_varint {
-    ($buf:ident, $value:ident, $size:literal) => {{
-        let mut tmp = [0u8; $size];
-        let mut n = 0usize;
-        for slot in &mut tmp {
-            let mut byte = $value.truncate_to::<u8>() & 0x7F;
-            $value >>= 7;
-            if $value != 0 {
-                byte |= 0x80;
-            }
-            *slot = byte;
-            n += 1;
-            if $value == 0 {
-                break;
-            }
-        }
-        let encoded = tmp.get(..n).unwrap_or(&tmp);
-        $buf.try_extend_from_slice(encoded)
-    }};
 }
 
 impl<'a> ScratchBuf<'a> {
@@ -1260,8 +1222,7 @@ impl<'a> ScratchBuf<'a> {
     #[inline(always)]
     #[must_use]
     pub fn finish(self) -> &'a [u8] {
-        let Self { buf, pos } = self;
-        buf.get(..pos).unwrap_or(&[])
+        self.finish_mut()
     }
 
     /// Consumes the cursor and returns the written mutable slice `&'a mut [u8]`.
@@ -1329,16 +1290,38 @@ impl<'a> ScratchBuf<'a> {
         try_write_f64_be, f64, to_be_bytes, "Appends a big-endian `f64`.";
     }
 
+    // Keep the native shift width and the exact stack buffer size for each integer.
+    #[inline]
+    fn write_varint<T, const N: usize>(&mut self, mut value: T) -> Result<(), ScratchFull>
+    where
+        T: Int + crate::blaze_int::Truncate<u8> + core::ops::ShrAssign<u32> + From<u8> + PartialEq,
+    {
+        let mut tmp = [0u8; N];
+        let mut n = 0;
+        for slot in &mut tmp {
+            let byte = value.truncate_to::<u8>() & 0x7F;
+            value >>= 7u32;
+            n += 1;
+            if value == T::from(0) {
+                *slot = byte;
+                let bytes = tmp.get(..n).ok_or_else(|| self.full(n))?;
+                return self.try_extend_from_slice(bytes);
+            }
+            *slot = byte | 0x80;
+        }
+        Err(self.full(N.saturating_add(1)))
+    }
+
     /// Appends an unsigned LEB128 / protocol VarInt `u32` (1..=5 bytes) atomically.
     #[inline]
-    pub fn try_write_varint_u32(&mut self, mut value: u32) -> Result<(), ScratchFull> {
-        write_varint!(self, value, 5)
+    pub fn try_write_varint_u32(&mut self, value: u32) -> Result<(), ScratchFull> {
+        self.write_varint::<u32, 5>(value)
     }
 
     /// Appends an unsigned LEB128 / protocol VarInt `u64` (1..=10 bytes) atomically.
     #[inline]
-    pub fn try_write_varint_u64(&mut self, mut value: u64) -> Result<(), ScratchFull> {
-        write_varint!(self, value, 10)
+    pub fn try_write_varint_u64(&mut self, value: u64) -> Result<(), ScratchFull> {
+        self.write_varint::<u64, 10>(value)
     }
 
     /// Appends a `u16` big-endian length prefix followed by `bytes` (NBT string/key wire format)
@@ -1361,7 +1344,14 @@ impl<'a> ScratchBuf<'a> {
     #[inline]
     pub fn reserve_patch<const N: usize>(&mut self) -> Result<PatchSlot<N>, ScratchFull> {
         let offset = self.pos;
-        self.try_write_array([0u8; N])?;
+        let Some(end) = offset.checked_add(N) else {
+            return Err(self.full(N));
+        };
+        let Some(slot) = self.buf.get_mut(offset..end) else {
+            return Err(self.full(N));
+        };
+        slot.fill(0);
+        self.pos = end;
         Ok(PatchSlot { offset })
     }
 
@@ -1386,7 +1376,7 @@ impl<'a> ScratchBuf<'a> {
 /// Fast 8-byte SWAR common-prefix length between `input[a..]` and `input[b..limit_end]`.
 ///
 /// Used by LZ77 compressors (`bstd::zstd`, `bstd::lz4`, `bstd::snappy`) to measure match length
-/// in 64-bit chunks using safe `split_first_chunk::<8>()`.
+/// in 64-bit chunks using checked little-endian reads.
 #[inline(always)]
 #[must_use]
 pub fn common_prefix_len(input: &[u8], a: usize, b: usize, limit_end: usize) -> usize {
@@ -1402,15 +1392,16 @@ pub fn common_prefix_len(input: &[u8], a: usize, b: usize, limit_end: usize) -> 
         return 0;
     };
     let mut len: usize = 0;
-    while let (Some((ca, ra)), Some((cb, rb))) =
-        (pa.split_first_chunk::<8>(), pb.split_first_chunk::<8>())
-    {
-        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+    while let (Some(ca), Some(cb)) = (read_u64_le_at(pa, 0), read_u64_le_at(pb, 0)) {
+        let diff = ca ^ cb;
         if diff != 0 {
             return len + (diff.trailing_zeros() >> 3).widen_to::<usize>();
         }
-        pa = ra;
-        pb = rb;
+        let (Some(next_a), Some(next_b)) = (pa.get(8..), pb.get(8..)) else {
+            break;
+        };
+        pa = next_a;
+        pb = next_b;
         len += 8;
     }
     for (&ba, &bb) in pa.iter().zip(pb.iter()) {
@@ -1490,6 +1481,15 @@ mod tests {
         let mut backing = [0u8; 64];
         let mut sb = ScratchBuf::new(&mut backing);
 
+        // A slot has no inline storage. Even a huge request must fail without a stack array.
+        sb.try_push_u8(1).expect("prefix");
+        assert_eq!(
+            sb.reserve_patch::<{ usize::MAX }>().err(),
+            Some(ScratchFull { written: 1, capacity: 64, wanted: usize::MAX })
+        );
+        assert_eq!(sb.as_slice(), &[1]);
+        sb.reset();
+
         // Single-pass length-prefixed NBT-style compound packet with zero heap allocations.
         let len_slot = sb.reserve_patch::<2>().expect("reserve patch");
         let payload_start = sb.len();
@@ -1501,7 +1501,7 @@ mod tests {
         sb.try_write_u32_be(0xDEAD_BEEF).expect("speculative");
         sb.rewind(mark);
         sb.try_push_u8(0x00).expect("compound end");
-        let payload_len = (sb.len() - payload_start) as u16;
+        let payload_len = u16::try_from(sb.len() - payload_start).expect("payload fits in the scratch slice");
         assert!(sb.patch(len_slot, payload_len.to_be_bytes()));
 
         let expected: &[u8] = &[
@@ -1544,7 +1544,7 @@ mod tests {
         assert_eq!(rbc.read_bits_branchless(8), 0xAA);
         assert_eq!(rbc.read_bits_branchless(8), 0x99);
         assert_eq!(rbc.read_bits_branchless(8), 0x88);
-        let _ = rbc.reload();
+        assert!(!rbc.reload());
         for expected in [0x77u32, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11] {
             assert_eq!(rbc.read_bits(8), Some(expected));
         }

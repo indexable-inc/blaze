@@ -11,14 +11,15 @@
 use std::collections::BTreeSet;
 use std::format;
 
-use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard};
 
+use crate::test_support::must_ok;
 use crate::guarded::GuardedVec;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
 use crate::heat::Config as HeatConfig;
-use crate::promote::{Config as PromoteConfig, Placement, Promote, SlotEdge, SlotSamples};
+use crate::promote::{Config as PromoteConfig, Error, Placement, Promote, SlotEdge, SlotSamples};
 use crate::slots::{Names, Slots, Write};
 use crate::{CodeRef, Plant, SlotId, Tier};
 
@@ -35,26 +36,25 @@ fn fast(slot: SlotId) -> CodeRef {
 }
 
 fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    with_brand(|brand| {
-        let scratch = blaze_own::testing::heap().alloc();
-        let alloc = BrandedAlloc::new(scratch, brand);
+    let scratch = blaze_own::testing::heap().alloc();
+    BrandedAlloc::scope(scratch, |alloc| {
         let mut promote = with alloc = scratch { Promote::new(SLOTS, HeatConfig { bound: BOUND }, HOT).map_err(harness)? };
         promote.plant = plant;
         let mut slots = LinearGuard::new(
-            Slots::new(SLOTS, 64, &alloc).map_err(harness)?,
-            |s| s.free(&alloc),
+            Slots::new(SLOTS, 64, alloc).map_err(harness)?,
+            |s| s.free(alloc),
         );
         let mut writes: GuardedVec<'_, Write> = GuardedVec::new_in(scratch);
         // Every slot runs fast code first, its slot word naming the fast body.
         for at in 0..SLOTS {
-            slots.publish(SlotId(at), Tier::Fast, fast(SlotId(at)), &alloc, &mut writes).map_err(harness)?;
+            slots.publish(SlotId(at), Tier::Fast, fast(SlotId(at)), alloc, &mut writes).map_err(harness)?;
         }
         writes.clear();
         let mut hot: GuardedVec<'_, SlotId> = GuardedVec::new_in(scratch);
-        let mut optimizing: Vec<SlotId> = Vec::new();
+        let mut optimizing: GuardedVec<'static, SlotId> = GuardedVec::default();
         let mut made = BTreeSet::new();
         let mut laid: BTreeSet<SlotId> = BTreeSet::new();
-        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let mut spans: GuardedVec<'static, (u64, u64)> = GuardedVec::default();
         let mut placements: GuardedVec<'_, Placement> = GuardedVec::new_in(scratch);
         let steps = tape.range(1..120, "steps");
         let mut step = 0;
@@ -66,17 +66,17 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             let action = if step < steps { tape.below(3, "action") } else if !optimizing.is_empty() { 1 } else { 2 };
             match action {
                 0 => {
-                    let mut rows = Vec::new();
-                    let mut edges = Vec::new();
+                    let mut rows = GuardedVec::default();
+                    let mut edges = GuardedVec::default();
                     for at in 0..SLOTS {
                         if tape.coin("sampled") {
-                            rows.push(SlotSamples { slot: SlotId(at), samples: tape.below(12, "samples") as u32 });
+                            rows.push(SlotSamples { slot: SlotId(at), samples: u32::try_from(tape.below(12, "samples")).map_err(harness)? });
                         }
                     }
                     for _ in 0..tape.below(4, "edges") {
-                        let caller = SlotId(tape.below(u64::from(SLOTS), "caller") as u32);
-                        let callee = SlotId(tape.below(u64::from(SLOTS), "callee") as u32);
-                        edges.push(SlotEdge { caller, callee, samples: tape.below(12, "edge samples") as u32 });
+                        let caller = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "caller")).map_err(harness)?);
+                        let callee = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "callee")).map_err(harness)?);
+                        edges.push(SlotEdge { caller, callee, samples: u32::try_from(tape.below(12, "edge samples")).map_err(harness)? });
                     }
                     promote.sampled(&rows, &edges, &mut hot).map_err(harness)?;
                     for slot in hot.drain(..) {
@@ -91,7 +91,7 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     }
                 }
                 1 if !optimizing.is_empty() => {
-                    let slot = optimizing.remove(tape.index(optimizing.len(), "ended"));
+                    let slot = optimizing.remove_shift(tape.index(optimizing.len(), "ended")).ok_or_else(|| harness("invalid simulation queue index"))?;
                     let len = 4 * tape.range(1..200, "words");
                     promote.ready(slot, optimized(slot), len).map_err(harness)?;
                     made.insert(slot);
@@ -112,8 +112,8 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                             })?;
                         }
                         spans.push((placement.at, end));
-                        slots.publish(slot, Tier::Optimized, placement.code, &alloc, &mut writes).map_err(harness)?;
-                        let stores: Vec<Write> =
+                        slots.publish(slot, Tier::Optimized, placement.code, alloc, &mut writes).map_err(harness)?;
+                        let stores: GuardedVec<'static, Write> =
                             writes.drain(..).filter(|write| matches!(write, Write::Slot { .. })).collect();
                         let one = match stores[..] {
                             [Write::Slot { slot: at, word }] => {
@@ -147,6 +147,29 @@ fn the_oracle_catches_a_slot_promoted_twice() {
     control(Config::cases(2000), Plant::None, Plant::PromoteTwice, "promoted twice", promoted);
 }
 
+#[test]
+fn admission_is_once_across_pending_refused_and_placed_batches() {
+    let heap = blaze_own::testing::heap().alloc();
+    let config = PromoteConfig { hot_bytes: u64::MAX, ..HOT };
+    let mut promote = with alloc = heap { must_ok(Promote::new(3, HeatConfig { bound: 1 }, config), "promotion") };
+    let mut out = GuardedVec::new_in(heap);
+    let a = SlotId(0);
+    let b = SlotId(1);
+    must_ok(promote.ready(a, optimized(a), u64::MAX - 1), "first");
+    assert_eq!(promote.ready(a, optimized(a), 1), Err(Error::Twice { slot: a }));
+    must_ok(promote.place(&mut out), "fits");
+    assert_eq!(promote.ready(a, optimized(a), 1), Err(Error::Twice { slot: a }));
+    out.clear();
+    must_ok(promote.ready(b, optimized(b), 1), "second");
+    // One byte remains but aligning its start would wrap to offset zero.
+    assert_eq!(promote.place(&mut out), Err(Error::HotFull { want: 1, left: 1 }));
+    assert_eq!(promote.ready(b, optimized(b), 1), Err(Error::Twice { slot: b }));
+    must_ok(promote.ready(SlotId(2), optimized(SlotId(2)), u64::MAX), "third");
+    assert_eq!(promote.place(&mut out), Err(Error::HotFull { want: u64::MAX, left: 1 }));
+    assert!(out.is_empty());
+    assert_eq!(promote.used(), u64::MAX - 1);
+}
+
 /// The hot region's order: a callee whose heaviest caller calls it for more than a tenth of its
 /// weight follows that caller, whichever was made ready first; a slot with no such caller keeps
 /// its own place by density. Prints
@@ -155,7 +178,7 @@ fn the_oracle_catches_a_slot_promoted_twice() {
 fn a_hot_callee_follows_its_caller_in_the_hot_region() {
     for callee_first in [true, false] {
         let scratch = blaze_own::testing::heap().alloc();
-        let mut promote = with alloc = scratch { Promote::new(4, HeatConfig { bound: 1 }, HOT).expect("a promotion") };
+        let mut promote = with alloc = scratch { must_ok(Promote::new(4, HeatConfig { bound: 1 }, HOT), "a promotion") };
         let mut hot: GuardedVec<'_, SlotId> = GuardedVec::new_in(scratch);
         let rows = [
             SlotSamples { slot: SlotId(0), samples: 10 },
@@ -163,9 +186,9 @@ fn a_hot_callee_follows_its_caller_in_the_hot_region() {
             SlotSamples { slot: SlotId(2), samples: 40 },
         ];
         let edges = [SlotEdge { caller: SlotId(0), callee: SlotId(1), samples: 30 }];
-        promote.sampled(&rows, &edges, &mut hot).expect("sampled");
+        must_ok(promote.sampled(&rows, &edges, &mut hot), "sampled");
         let ready = |promote: &mut Promote<'_>, slot: u32| {
-            promote.ready(SlotId(slot), optimized(SlotId(slot)), 64).expect("ready");
+            must_ok(promote.ready(SlotId(slot), optimized(SlotId(slot)), 64), "ready");
         };
         if callee_first {
             ready(&mut promote, 1);
@@ -177,13 +200,13 @@ fn a_hot_callee_follows_its_caller_in_the_hot_region() {
             ready(&mut promote, 1);
         }
         let mut out: GuardedVec<'_, Placement> = GuardedVec::new_in(scratch);
-        promote.place(&mut out).expect("placed");
-        let order: Vec<u32> = out.iter().map(|it| it.slot.0).collect();
+        must_ok(promote.place(&mut out), "placed");
+        let order: GuardedVec<'static, u32> = out.iter().map(|it| it.slot.0).collect();
         // Slot 1 (the densest, 50 over 64 bytes) joins its caller 0's cluster (a call of 30 is
         // more than a tenth of 50), which then holds 60 over 128 bytes; slot 2 alone holds 40 over
         // 64, denser, so it comes first, then the cluster of 0 and 1 in its merge order.
-        assert_eq!(order, [2, 0, 1], "callee first: {callee_first}");
-        let offsets: Vec<u64> = out.iter().map(|it| it.at).collect();
-        assert_eq!(offsets, [0, 64, 128]);
+        assert_eq!(order.as_slice(), &[2, 0, 1], "callee first: {callee_first}");
+        let offsets: GuardedVec<'static, u64> = out.iter().map(|it| it.at).collect();
+        assert_eq!(offsets.as_slice(), &[0, 64, 128]);
     }
 }

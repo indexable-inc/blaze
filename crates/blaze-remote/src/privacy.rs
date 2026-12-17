@@ -34,7 +34,7 @@ pub struct Inputs<'a> {
 /// opted in, so what is not public stays local) on a machine that is a trusted writer or not
 /// (the store's `Settings::trusted_writer`).
 pub fn namespace_for(inputs: &Inputs<'_>, org: Option<Namespace>, trusted_writer: bool) -> Namespace {
-    let private = org.unwrap_or(Namespace::LOCAL);
+    let private = org.filter(|ns| *ns != Namespace::PUBLIC).unwrap_or(Namespace::LOCAL);
     let by_origin = namespace_of(inputs.origin, private, trusted_writer);
     if by_origin == Namespace::PUBLIC && !inputs.outside && inputs.reads.iter().all(|it| *it == Namespace::PUBLIC) {
         Namespace::PUBLIC

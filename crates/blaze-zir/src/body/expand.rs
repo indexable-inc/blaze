@@ -121,11 +121,6 @@ impl<'s> InputMarks<'s> {
     /// The rows `starts` (with their `bytes`) of an input starting at byte `at` of the text
     /// the rows are in (a body's grown text, or an item's).
     pub(crate) fn new(at: u32, starts: &'s [u32], bytes: &'s [u8]) -> InputMarks<'s> {
-        debug_assert_eq!(
-            starts.len() * blaze_expand::origin_column::MARK,
-            bytes.len(),
-            "one mark's bytes per start"
-        );
         InputMarks { at, starts, bytes }
     }
 
@@ -140,10 +135,9 @@ impl<'s> InputMarks<'s> {
         let i = self.starts.binary_search(&self.at.checked_add(offset)?).ok()?;
         // Written with `TextMark::to_bytes`, by the machine (machine.rs `mark_item`,
         // `append_expansion`) or by `ExpansionWords::mark_rows`, and by nothing else.
-        Some(
-            crate::body::mark_site::TextMark::from_bytes(&self.bytes[i * MARK..(i + 1) * MARK])
-                .expect("a mark the machine wrote reads back"),
-        )
+        let start = i.checked_mul(MARK)?;
+        let row = self.bytes.get(start..start.checked_add(MARK)?)?;
+        crate::body::mark_site::TextMark::from_bytes(row)
     }
 }
 
@@ -179,9 +173,10 @@ impl<'s> Expansions<'s> {
     /// The text of expansion `j` alone. `None` when there is no expansion `j`, or its range is
     /// not on a character boundary of the body's text.
     pub fn text(&self, j: u32) -> Option<&'s str> {
-        let start = self.item_len as usize + *self.starts.get(j as usize)? as usize;
-        let end = match self.starts.get(j as usize + 1) {
-            Some(next) => self.item_len as usize + *next as usize,
+        let index = usize::try_from(j).ok()?;
+        let start = usize::try_from(self.item_len.checked_add(*self.starts.get(index)?)?).ok()?;
+        let end = match self.starts.get(index.checked_add(1)?) {
+            Some(next) => usize::try_from(self.item_len.checked_add(*next)?).ok()?,
             None => self.text.len(),
         };
         self.text.get(start..end)
@@ -190,23 +185,44 @@ impl<'s> Expansions<'s> {
     /// The expansion holding the body offset `at`, and `at`'s offset in that expansion's
     /// text. `None` for an offset in the item's own text.
     pub fn holding(&self, at: u32) -> Option<(u32, u32)> {
+        self.text.as_bytes().get(usize::try_from(at).ok()?)?;
         let offset = at.checked_sub(self.item_len)?;
         let j = self.starts.partition_point(|s| *s <= offset).checked_sub(1)?;
-        Some((u32::try_from(j).ok()?, offset - self.starts[j]))
+        Some((u32::try_from(j).ok()?, offset.checked_sub(*self.starts.get(j)?)?))
     }
 
     /// Where the call that made expansion `j` stands: in the item's own text, or in the text of
     /// an earlier expansion. `None` when there is no expansion `j`, or its call's writer is not
     /// an earlier one (a call is read before the expansion it makes).
     pub fn call_at(&self, j: u32) -> Option<crate::body::scope_origin::CallAt> {
-        use crate::body::scope_origin::CallAt;
-        let call = *self.calls.get(j as usize)?;
-        if call.end <= self.item_len {
-            return Some(CallAt::Item { start: call.start });
-        }
-        let (writer, start) = self.holding(call.start)?;
-        (writer < j).then_some(CallAt::Expansion { expansion: writer, start })
+        call_origin(self.item_len, self.starts, self.calls, j)
     }
+}
+
+/// Live and persisted calls must lie wholly in one earlier text. Equal starts
+/// are possible when earlier expansions emitted no words.
+pub(super) fn call_origin(
+    item_len: u32, starts: &[u32], calls: &[Range], j: u32,
+) -> Option<crate::body::scope_origin::CallAt> {
+    use crate::body::scope_origin::CallAt;
+    let index = usize::try_from(j).ok()?;
+    let call = *calls.get(index)?;
+    if call.start >= call.end || call.end > item_len.checked_add(*starts.get(index)?)? {
+        return None;
+    }
+    if call.end <= item_len {
+        return Some(CallAt::Item { start: call.start });
+    }
+    let offset = call.start.checked_sub(item_len)?;
+    let after = starts.partition_point(|s| *s <= offset);
+    let writer = after.checked_sub(1)?;
+    if writer >= index || call.end.checked_sub(item_len)? > *starts.get(after)? {
+        return None;
+    }
+    Some(CallAt::Expansion {
+        expansion: u32::try_from(writer).ok()?,
+        start: offset.checked_sub(*starts.get(writer)?)?,
+    })
 }
 
 /// A `macro_rules!` or `macro` written in a body: its name and its definition's text.

@@ -27,6 +27,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump};
 
 use crate::builtin::stringified;
+use crate::error::{ExpandError, LexError, StreamError, Table};
 use crate::extent::{Prefix, Words};
 use crate::guarded::guard;
 use crate::literal::{Buf, concat_piece, string_value};
@@ -39,7 +40,9 @@ pub const MOST_ATTR_VALUE_DEPTH: u32 = 64;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttrLiteralError<'a> {
     /// The value's text did not lex in the crate's edition.
-    Lex,
+    Lex(LexError),
+    /// Expanding the value failed at the given input token.
+    Expansion { index: u32, error: ExpandError },
     /// A call of `mac!`, which needs a file, the environment or name resolution to give its
     /// literal (`include_str!`, `env!`, any macro not built in): not evaluated where
     /// attributes are read.
@@ -59,7 +62,8 @@ pub enum AttrLiteralError<'a> {
 impl core::fmt::Display for AttrLiteralError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            AttrLiteralError::Lex => f.write_str("the value does not lex"),
+            AttrLiteralError::Lex(error) => write!(f, "lexing the attribute value: {error}"),
+            AttrLiteralError::Expansion { index, error } => write!(f, "expanding the attribute value at token {index}: {error}"),
             AttrLiteralError::NeedsContext { mac } => write!(
                 f,
                 "`{mac}!` needs a file, the environment or name resolution to give its literal; only `stringify!` and `concat!` are read where attributes are read"
@@ -88,16 +92,16 @@ struct Piece {
 /// `concat!("a", stringify!(b))`, `"plain"`) expands to, lexed in `edition`, in `bump`.
 pub fn attr_literal<'a>(expr: &str, edition: Edition, bump: Bump<'a>) -> Result<&'a str, AttrLiteralError<'a>> {
     let alloc = bump.alloc();
-    let stream = lex(expr, edition, alloc).map_err(|_| AttrLiteralError::Lex)?;
+    let stream = lex(expr, edition, alloc).map_err(AttrLiteralError::Lex)?;
     let mut value = Buf::new_in(alloc);
+    // All nested calls share one parser word table for the original stream.
+    let mut words = None;
     let mut work = guard(Vec::<Piece>::new(), alloc);
     with alloc = alloc {
-        work.0.push(Piece { start: 0, end: stream.len(), depth: 0, top: true });
+        let root = Piece { start: 0, end: stream.len(), depth: 0, top: true };
+        read_piece(&stream, root, &mut value, &mut work.0, &mut words, bump)?;
         while let Some(piece) = work.0.pop() {
-            if piece.depth > MOST_ATTR_VALUE_DEPTH {
-                return Err(AttrLiteralError::TooDeep);
-            }
-            read_piece(&stream, piece, &mut value, &mut work.0, bump)?;
+            read_piece(&stream, piece, &mut value, &mut work.0, &mut words, bump)?;
         }
     }
     Ok(bump.alloc_str(value.as_str()))
@@ -106,26 +110,25 @@ pub fn attr_literal<'a>(expr: &str, edition: Edition, bump: Bump<'a>) -> Result<
 /// Reads one piece: a literal or `true`/`false` is appended to `value`; a `stringify!` call's
 /// text is appended; a `concat!` call's arguments are pushed on `work`, last first, so they are
 /// read in the order written.
-fn read_piece<'a>(
-    stream: &TokenStream<'_>,
+fn read_piece<'s, 'a>(
+    stream: &'s TokenStream<'_>,
     piece: Piece,
     value: &mut Buf<'_>,
     work: &mut Vec<Piece>,
+    words: &mut Option<Words<'s, 'a>>,
     bump: Bump<'a>,
-) -> Result<(), AttrLiteralError<'a>> using alloc: Alloc<'_> {
+) -> Result<(), AttrLiteralError<'a>> using alloc: Alloc<'a> {
     let tokens = stream.tokens();
     let Piece { start, end, depth, top } = piece;
     let at = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
-    if start >= end {
+    if start >= end || end > tokens.len() {
         return Err(AttrLiteralError::Malformed { index: at(start) });
     }
     // A literal, alone or after a `-` (`concat!(-1)`).
-    let (negative, lit_at) = match tokens[start].kind {
-        TokenKind::Punct { char: '-', .. } if end - start == 2 => (true, start + 1),
-        _ => (false, start),
-    };
+    let negative = end - start == 2 && matches!(tokens.get(start).ok_or(AttrLiteralError::Malformed { index: at(start) })?.kind, TokenKind::Punct { char: '-', .. });
+    let lit_at = if negative { start + 1 } else { start };
     if end - lit_at == 1 {
-        let token = tokens[lit_at];
+        let token = *tokens.get(lit_at).ok_or(AttrLiteralError::Malformed { index: at(lit_at) })?;
         match token.kind {
             TokenKind::Literal { kind, suffix_len, .. } => {
                 let text = stream.text_of(&token);
@@ -143,41 +146,51 @@ fn read_piece<'a>(
                 return read.map_err(|e| AttrLiteralError::Literal { message: e.message() });
             }
             TokenKind::Ident { .. } if !top && !negative => {
-                match stream.text_of(&token) {
-                    "true" => value.push_str("true"),
-                    "false" => value.push_str("false"),
-                    _ => return Err(AttrLiteralError::NotALiteral { index: at(lit_at) }),
+                let text = stream.text_of(&token);
+                if !matches!(text, "true" | "false") {
+                    return Err(AttrLiteralError::NotALiteral { index: at(lit_at) });
                 }
-                return Ok(());
+                return value.push_output(text)
+                    .map_err(|error| AttrLiteralError::Expansion { index: at(lit_at), error: error.into() });
             }
-            _ => return Err(AttrLiteralError::NotALiteral { index: at(lit_at) }),
+            TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
+                return Err(AttrLiteralError::NotALiteral { index: at(lit_at) });
+            }
         }
     }
     // A call: a path, `!`, then one delimited group that ends the piece.
     let (name, bang, built_in) = call_path(stream, start, end).ok_or(AttrLiteralError::NotALiteral { index: at(start) })?;
     let open = bang + 1;
-    if open >= end || !matches!(tokens[open].kind, TokenKind::Open(_)) || stream.close_of(open) != Some(end - 1) {
+    if open >= end || !matches!(tokens.get(open).map(|t| t.kind), Some(TokenKind::Open(_))) || stream.close_of(open) != Some(end - 1) {
         return Err(AttrLiteralError::Malformed { index: at(bang) });
     }
     let inner = open + 1..end - 1;
+    // Charge the call itself, including stringify! and concat! with no children.
+    if depth >= MOST_ATTR_VALUE_DEPTH {
+        return Err(AttrLiteralError::TooDeep);
+    }
     match name {
         _ if !built_in => Err(AttrLiteralError::NeedsContext { mac: bump.alloc_str(name) }),
         "stringify" => {
-            let input = stream.copy_in(inner, alloc).map_err(|_| AttrLiteralError::Malformed { index: at(open) })?;
-            stringified(&input, alloc, value).map_err(|_| AttrLiteralError::Malformed { index: at(open) })
+            let failed = |error| AttrLiteralError::Expansion { index: at(open), error };
+            let input = stream.copy_in(inner, alloc).map_err(|error| failed(error.into()))?;
+            stringified(&input, alloc, value).map_err(failed)
         }
         "concat" => {
             // The arguments, each an expression: the parser's list (a trailing comma taken), so
             // a comma inside `f::<A, B>()` ends no argument.
-            let words = Words::new(stream, alloc);
+            let words = words.get_or_insert_with(|| Words::new(stream, alloc));
             let args = words
                 .list(Prefix::Expr, inner)
                 .map_err(|error| AttrLiteralError::Malformed { index: error.token })?;
-            let first = work.len();
-            for arg in args.0.iter() {
+
+            let failed = |error: StreamError| AttrLiteralError::Expansion { index: at(open), error: error.into() };
+            crate::limit::check_table::<Piece>(work.len(), args.0.len(), Table::Tokens).map_err(failed)?;
+            work.try_reserve(args.0.len()).map_err(|_| failed(StreamError::TooLarge { table: Table::Tokens }))?;
+            for arg in args.0.iter().rev() {
                 work.push(Piece { start: arg.start, end: arg.end, depth: depth + 1, top: false });
             }
-            work[first..].reverse();
+
             Ok(())
         }
         other => Err(AttrLiteralError::NeedsContext { mac: bump.alloc_str(other) }),
@@ -191,8 +204,8 @@ fn call_path<'s>(stream: &'s TokenStream<'_>, start: usize, end: usize) -> Optio
     let tokens = stream.tokens();
     let colons = |i: usize| {
         i + 1 < end
-            && matches!(tokens[i].kind, TokenKind::Punct { char: ':', .. })
-            && matches!(tokens[i + 1].kind, TokenKind::Punct { char: ':', .. })
+            && matches!(tokens.get(i).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }))
+            && matches!(tokens.get(i + 1).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }))
     };
     let mut i = start;
     let rooted = colons(i);
@@ -219,11 +232,30 @@ fn call_path<'s>(stream: &'s TokenStream<'_>, start: usize, end: usize) -> Optio
         }
         break;
     }
-    if i >= end || !matches!(tokens[i].kind, TokenKind::Punct { char: '!', .. }) {
+    if i >= end || !matches!(tokens.get(i).map(|t| t.kind), Some(TokenKind::Punct { char: '!', .. })) {
         return None;
     }
     // `core::stringify!` and `std::concat!` name the built-ins; any longer or other path
     // (`$crate::concat!`, `my::stringify!`) names a macro only resolution can tell.
     let built_in = (segments == 1 && !rooted) || (segments == 2 && matches!(first, "core" | "std"));
     Some((last, i, built_in))
+}
+
+#[cfg(test)]
+#[test]
+fn attribute_depth_includes_the_innermost_stringify() {
+    let bump = blaze_own::testing::bump();
+    let mut source = Buf::new_in(bump.alloc());
+    for depth in [MOST_ATTR_VALUE_DEPTH, MOST_ATTR_VALUE_DEPTH + 1] {
+        source.clear();
+        for _ in 1..depth {
+            source.push_str("concat!(");
+        }
+        source.push_str("stringify!(leaf)");
+        for _ in 1..depth {
+            source.push_char(')');
+        }
+        let expected = if depth == MOST_ATTR_VALUE_DEPTH { Ok("leaf") } else { Err(AttrLiteralError::TooDeep) };
+        assert_eq!(attr_literal(source.as_str(), Edition::E2021, bump), expected);
+    }
 }

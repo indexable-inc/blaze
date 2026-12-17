@@ -26,6 +26,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -83,7 +84,7 @@ impl fmt::Display for OfferError {
             OfferError::NoBody { instance } => write!(
                 f,
                 "offer set: a call edge names instance {}, which has no body (offer.rs refuses an edge without a body; rule 3: never skipped)",
-                Hex(&instance.0[..8])
+                Hex(instance.0.split_at(8).0)
             ),
         }
     }
@@ -144,11 +145,9 @@ fn offer_inner<'a>(
     bound: OfferBound,
     ignore_total: bool,
 ) -> Result<GuardedVec<'a, Callee>, OfferError> using alloc: Alloc<'a> {
-    // `taken` is kept sorted by instance (it is the answer); `refused` sorted too. Both are as
-    // long as the instances decided, which the bounds keep small, so a shifting insert is
-    // cheaper than a hash map whose seed the caller would have to hand in.
+    // A decision is final whether accepted or refused. Sort only the output.
+    let mut decided = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut taken = GuardedVec::<Callee>::new();
-    let mut refused = LinearGuard::new(Vec::new(), |v: Vec<InstanceKey>| v.drop_with(alloc));
     let mut heap = LinearGuard::new(Vec::new(), |v: Vec<Candidate>| v.drop_with(alloc));
     let mut edges = LinearGuard::new(Vec::new(), |v: Vec<Edge>| v.drop_with(alloc));
     let mut running: u64 = 0;
@@ -156,32 +155,21 @@ fn offer_inner<'a>(
         expand(root, 1, graph, &mut edges, &mut heap)?;
     }
     while let Some(next) = pop(&mut heap) {
-        if next.instance == root {
+        if next.instance == root || !decided.insert(next.instance) {
             continue;
         }
-        let at_taken = taken.binary_search_by(|row| row.instance.cmp(&next.instance));
-        if at_taken.is_ok() {
-            continue;
-        }
-        let at_refused = match refused.binary_search(&next.instance) {
-            Ok(_) => continue,
-            Err(at) => at,
-        };
         let size = u64::from(next.size);
         let under_total = ignore_total || running + size <= u64::from(bound.total);
         if next.size > bound.one || !under_total {
-            refused.insert_shift(at_refused, next.instance);
             continue;
         }
-        let at = match at_taken {
-            Ok(at) | Err(at) => at,
-        };
-        taken.insert_shift(at, Callee { instance: next.instance, code: next.code });
+        taken.push(Callee { instance: next.instance, code: next.code });
         running += size;
         if next.depth < bound.depth {
             expand(next.instance, next.depth + 1, graph, &mut edges, &mut heap)?;
         }
     }
+    taken.sort_unstable_by_key(|row| row.instance);
     Ok(taken)
 }
 
@@ -221,7 +209,7 @@ fn push(heap: &mut Vec<Candidate>, candidate: Candidate) using alloc: Alloc<'_> 
     let mut at = heap.len() - 1;
     while at > 0 {
         let parent = (at - 1) / 2;
-        if !before(&heap[at], &heap[parent]) {
+        if !heap.get(parent).is_some_and(|above| before(&candidate, above)) {
             break;
         }
         heap.swap(at, parent);
@@ -232,23 +220,18 @@ fn push(heap: &mut Vec<Candidate>, candidate: Candidate) using alloc: Alloc<'_> 
 /// Takes the best candidate off the binary heap.
 fn pop(heap: &mut Vec<Candidate>) -> Option<Candidate> {
     let last = heap.pop()?;
-    if heap.is_empty() {
-        return Some(last);
-    }
-    let best = core::mem::replace(&mut heap[0], last);
-    let len = heap.len();
+    let Some(first) = heap.first_mut() else { return Some(last) };
+    let best = core::mem::replace(first, last);
     let mut at = 0;
     loop {
         let left = 2 * at + 1;
         let right = left + 1;
-        let mut best_child = at;
-        if left < len && before(&heap[left], &heap[best_child]) {
-            best_child = left;
-        }
-        if right < len && before(&heap[right], &heap[best_child]) {
-            best_child = right;
-        }
-        if best_child == at {
+        let Some(left_child) = heap.get(left) else { break };
+        let (best_child, child) = match heap.get(right) {
+            Some(other) if before(other, left_child) => (right, other),
+            Some(_) | None => (left, left_child),
+        };
+        if !before(child, &last) {
             break;
         }
         heap.swap(at, best_child);
@@ -260,13 +243,21 @@ fn pop(heap: &mut Vec<Candidate>) -> Option<Candidate> {
 /// The offer set's digest, the part of the optimized record's key that names it (D100 point 8):
 /// BLAKE3 in derive-key mode under "blaze offer set v1", over the count as u32 little-endian and
 /// then each row's instance bytes and code bytes, in the order given. [`offer`] gives rows sorted
-/// by instance, so one graph gives one digest in any order. Refuses nothing.
+/// by instance, so one graph gives one digest in any order. Counts beyond the v1 range
+/// use a separate domain with a little-endian u64 count.
 pub fn offer_digest(offer: &[Callee]) -> [u8; 32] {
-    let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze offer set v1");
-    // 2^32 rows of 64 bytes would be 256 GiB of offer: no set reaching here is that long, so
-    // the count always fits; it is never clipped.
-    let count = u32::try_from(offer.len()).expect("an offer set has fewer than 2^32 rows");
-    hasher.update(&count.to_le_bytes());
+    let mut hasher = match u32::try_from(offer.len()) {
+        Ok(count) => {
+            let mut h = blaze_blake3::Hasher::new_derive_key("blaze offer set v1");
+            h.update(&count.to_le_bytes());
+            h
+        }
+        Err(_) => {
+            let mut h = blaze_blake3::Hasher::new_derive_key("blaze offer set v2");
+            h.update(&blaze_own::blaze_int::Cast::<usize, u64>::widen(offer.len()).to_le_bytes());
+            h
+        }
+    };
     for row in offer {
         hasher.update(&row.instance.0);
         hasher.update(&row.code.0);

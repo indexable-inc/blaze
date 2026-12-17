@@ -1,5 +1,4 @@
-//! The records' promises, each test failing without the rule it names. The expected line of the
-//! whole run: `test blaze-spawn: exit 0; 7 passed, 0 failed`.
+//! Spawn record, guest memory and Linux ABI invariants.
 
 use core::fmt::Write as _;
 
@@ -26,7 +25,7 @@ pub(super) fn s(text: &str) -> String {
 fn named(prefix: &str, n: u32) -> String {
     let mut name = GuardedString::from_str_in(prefix, g());
     write!(name, "{n}").expect("blaze-spawn tests: writing a number into a String does not fail");
-    s(&name)
+    s(name.as_str())
 }
 
 fn id(n: u64) -> ContentId {
@@ -160,7 +159,7 @@ fn draw_request(tape: &Tape) -> SpawnRequest {
         SpawnRequest::new(
             id(tape.int::<u64>("step")),
             if tape.coin("linux") { Personality::Linux } else { Personality::Xnu },
-            Machine { cpus: tape.int_in(1u16..=64, "cpus"), page: 16384, memory: tape.int::<u64>("memory") },
+            Machine { cpus: tape.int_in(1u16..=64, "cpus"), page: 16384, memory: tape.int::<u64>("memory").max(16384) },
             id(tape.int::<u64>("userland")),
             tool("perl"),
             tools,
@@ -178,7 +177,7 @@ fn draw_request(tape: &Tape) -> SpawnRequest {
 
 fn encoded_request(request: &SpawnRequest) -> GuardedVec<'static, u8> {
     let mut out = GuardedVec::new_in(g());
-    request.encode(&mut out);
+    request.encode(&mut out).expect("encode request");
     out
 }
 
@@ -196,13 +195,60 @@ fn a_request_round_trips() {
     check(Config::cases(64), |tape| {
         let request = draw_request(tape);
         let first = encoded_request(&request);
-        assert_eq!(request.key(g()), ContentId::of("blaze v2 spawn request 1", &first));
-        let decoded = with alloc = g() { SpawnRequest::decode(&first) }.expect("blaze-spawn: a canonical request decodes");
+        assert_eq!(request.key(g()), ContentId::of("blaze v2 spawn request 1", first.as_slice()));
+        let decoded = with alloc = g() { SpawnRequest::decode(first.as_slice()) }.expect("blaze-spawn: a canonical request decodes");
         assert_eq!(decoded, request, "the decoded request is the request");
         assert_eq!(encoded_request(&decoded), first, "the decoded request encodes to the same bytes");
         decoded.drop_with(g());
         request.drop_with(g());
     });
+}
+
+#[test]
+fn guest_machine_needs_a_cpu_and_at_least_one_power_of_two_page() {
+    let mut request = base(None);
+    request.machine.memory = u64::from(request.machine.page);
+    let decoded = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) }
+        .expect("a guest with one page has valid geometry");
+    assert_eq!(decoded.machine, request.machine);
+    decoded.drop_with(g());
+
+    for machine in [
+        Machine { cpus: 0, ..MACHINE_V1 },
+        Machine { page: 0, ..MACHINE_V1 },
+        Machine { page: 4095, ..MACHINE_V1 },
+        Machine { memory: 16383, ..MACHINE_V1 },
+    ] {
+        request.machine = machine;
+        let err = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) }
+            .expect_err("invalid geometry must be refused");
+        assert_eq!(err, Malformed::NotCanonical { field: "machine" });
+    }
+    request.drop_with(g());
+}
+
+#[test]
+fn exec_strings_preserve_guest_argument_and_environment_boundaries() {
+    for (name, value) in [("", "x"), ("A=B", "x"), ("A\0B", "x"), ("A", "x\0y")] {
+        let invalid = request_with(list([(s(name), s(value))]), list([]))
+            .expect_err("the constructor must reject ambiguous environment entries");
+        assert!(matches!(&invalid, RequestError::Path { what: "env", .. }));
+        invalid.drop_with(g());
+
+        let mut request = request_with(list([]), list([])).expect("fixed environment");
+        with alloc = g() { request.env.insert_shift(0, (s(name), s(value))) }
+        let err = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) }
+            .expect_err("ambiguous environment entry");
+        assert_eq!(err, Malformed::NotCanonical { field: "env" });
+        request.drop_with(g());
+    }
+
+    let mut request = base(None);
+    with alloc = g() { request.args.push(s("x\0y")) }
+    let err = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) }
+        .expect_err("an argument cannot contain an interior NUL");
+    assert_eq!(err, Malformed::NotCanonical { field: "args" });
+    request.drop_with(g());
 }
 
 /// The first field whose change leaves `key` unchanged, or `None` when every field moves it.
@@ -274,16 +320,16 @@ fn fixed_env_is_always_there() {
 #[test]
 fn an_unsorted_record_is_refused() {
     let request = request_with(list([]), list([s("/b"), s("/a")])).expect("blaze-spawn: two folders");
-    let canonical = with alloc = g() { SpawnRequest::decode(&encoded_request(&request)) };
+    let canonical = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) };
     let mut writes_swapped = canonical.expect("the canonical record decodes");
     writes_swapped.writes.swap(0, 1);
-    let unsorted = with alloc = g() { SpawnRequest::decode(&encoded_request(&writes_swapped)) }.expect_err("writes order");
+    let unsorted = with alloc = g() { SpawnRequest::decode(encoded_request(&writes_swapped).as_slice()) }.expect_err("writes order");
     assert_eq!(unsorted, Malformed::Unsorted { field: "writes" });
 
     writes_swapped.drop_with(g());
     let mut env_reversed = request;
     env_reversed.env.reverse();
-    let unsorted = with alloc = g() { SpawnRequest::decode(&encoded_request(&env_reversed)) }.expect_err("env order");
+    let unsorted = with alloc = g() { SpawnRequest::decode(encoded_request(&env_reversed).as_slice()) }.expect_err("env order");
     assert_eq!(unsorted, Malformed::Unsorted { field: "env" });
     env_reversed.drop_with(g());
 }
@@ -309,7 +355,7 @@ impl Executor for Scripted<'_> {
             Err(malformed) => {
                 let mut what = GuardedString::from_str("its recorded answer is malformed: ");
                 write!(what, "{malformed}").expect("blaze-spawn tests: writing into a String does not fail");
-                Err(SpawnRefused::Refused { program: String::from_str("scripted"), what: String::from_str(&what) })
+                Err(SpawnRefused::Refused { program: String::from_str("scripted"), what: String::from_str(what.as_str()) })
             }
         }
     }
@@ -350,7 +396,7 @@ fn an_answer_round_trips_and_its_digest_ignores_order() {
         }));
         if let Some(row) = seen.first() {
             with alloc = g() {
-                let copy = row.clone_in();
+                let copy = row.with_path(String::from_str(row.path()));
                 seen.push(copy);
             }
         }
@@ -361,7 +407,7 @@ fn an_answer_round_trips_and_its_digest_ignores_order() {
             bytes: file.bytes.as_ref().map(|bytes| with alloc = g() { bytes.clone_in() }),
         }));
         tape.shuffle(&mut written_shuffled, "written order");
-        let mut seen_shuffled = list(seen.iter().map(|row| with alloc = g() { row.clone_in() }));
+        let mut seen_shuffled = list(seen.iter().map(|row| with alloc = g() { row.with_path(String::from_str(row.path())) }));
         tape.shuffle(&mut seen_shuffled, "seen order");
         // Two rows of one path and kind with different digests are refused; the drawn rows can
         // hold such a pair, and then both orders must refuse it alike.
@@ -420,7 +466,200 @@ fn off_refuses_naming_the_program() {
     );
     let mut text = GuardedString::new_in(g());
     write!(text, "{refused}").expect("blaze-spawn tests: writing into a String does not fail");
-    assert!(text.starts_with("perl"), "the refusal names the program first: {text}");
-    assert!(text.contains("D94"), "the refusal says why: {text}");
+    assert!(text.as_str().starts_with("perl"), "the refusal names the program first: {text}");
+    assert!(text.as_str().contains("D94"), "the refusal says why: {text}");
     refused.drop_with(g());
+}
+
+#[test]
+fn clone_args_zero_extends_partial_fields_and_refuses_unknown_data() {
+    use crate::linux_abi::LinuxCloneArgs;
+
+    let mut bytes = [0u8; 89];
+    bytes[64] = 1;
+    let partial = LinuxCloneArgs::from_le_bytes(&bytes[..65]).expect("partial set_tid");
+    assert_eq!(partial.set_tid, 1);
+    assert_eq!(LinuxCloneArgs::from_le_bytes(&bytes), Some(partial));
+    bytes[88] = 1;
+    assert_eq!(LinuxCloneArgs::from_le_bytes(&bytes), None);
+}
+
+#[test]
+fn statx_splits_device_numbers_and_leaves_birth_time_unset() {
+    use crate::linux_abi::LinuxStat;
+
+    let stat = LinuxStat {
+        st_dev: 0x1234,
+        st_rdev: 0x0010_5678,
+        st_ctime: 42,
+        ..LinuxStat::default()
+    };
+    let bytes = stat.to_statx_le_bytes();
+    assert_eq!(&bytes[80..96], &[0u8; 16]);
+    assert_eq!(&bytes[128..132], &0x56u32.to_le_bytes());
+    assert_eq!(&bytes[132..136], &0x178u32.to_le_bytes());
+    assert_eq!(&bytes[136..140], &0x12u32.to_le_bytes());
+    assert_eq!(&bytes[140..144], &0x34u32.to_le_bytes());
+}
+
+#[test]
+fn empty_writes_and_refused_renames_preserve_files() {
+    use crate::linux_abi::EROFS;
+    use crate::linux_vm::CowVfs;
+
+    let mut fs = CowVfs::new(g());
+    fs.seed_base_file("/tmp/src", b"source", 0o644, false);
+    fs.seed_base_file("/tmp/dst", b"original", 0o444, true);
+    assert_eq!(fs.pwrite_file("/tmp/src", usize::MAX, &[], 10), Ok(0));
+    assert_eq!(fs.rename("/tmp/src", "/tmp/dst", 20), Err(EROFS));
+    let src = fs.lookup_raw("/tmp/src").expect("source preserved");
+    assert_eq!(src.mtime_ns, 0);
+    assert_eq!(src.bytes.as_slice(), b"source");
+    assert_eq!(fs.lookup_raw("/tmp/dst").expect("destination preserved").bytes.as_slice(), b"original");
+}
+
+#[test]
+fn intermediate_symlink_is_resolved_before_parent_component() {
+    use crate::linux_vm::CowVfs;
+
+    let mut fs = CowVfs::new(g());
+    fs.seed_base_dir("/bin/dir", true);
+    fs.seed_base_file("/bin/tool", b"tool", 0o555, true);
+    fs.seed_base_symlink("/tmp/link", "/bin/dir");
+    let path = fs.resolve_path("/", "/tmp/link/../tool", false).expect("resolve intermediate link");
+    assert_eq!(path.as_str(), "/bin/tool");
+}
+
+#[test]
+fn refused_page_allocation_and_cow_keep_the_live_snapshot() {
+    use crate::elf64::LINUX_PAGE_SIZE;
+    use crate::linux_abi::{ENOMEM, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+    use crate::linux_vm::GuestAddressSpace;
+
+    let failures = blaze_own::testing::FailAt::never(blaze_own::testing::Counting::new(g()));
+    let erased = blaze_own::Erased::new(&failures);
+    {
+        let mut vm = GuestAddressSpace::new(erased.handle());
+        let page = LINUX_PAGE_SIZE;
+        vm.map_region(page, page, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, "data")
+            .expect("map page");
+        failures.fail_at(failures.seen());
+        assert_eq!(vm.write_u32(page, 7), Err(ENOMEM));
+        assert_eq!(vm.resident_pages(), 0);
+        vm.write_u32(page, 7).expect("seed frame");
+        let snapshot = vm.clone();
+        failures.fail_at(failures.seen());
+        assert_eq!(vm.write_u32(page, 8), Err(ENOMEM));
+        assert_eq!(vm.read_u32(page), Ok(7));
+        assert_eq!(vm.cow_splits, 0);
+        vm.write_u32(page, 9).expect("retry COW");
+        assert_eq!(vm.cow_splits, 1);
+        assert_eq!(vm.read_u32(page), Ok(9));
+        assert_eq!(snapshot.read_u32(page), Ok(7));
+    }
+    failures.inner().assert_empty();
+}
+
+#[test]
+fn failed_cross_page_write_preserves_the_first_page() {
+    use crate::elf64::LINUX_PAGE_SIZE;
+    use crate::linux_abi::{EFAULT, ENOMEM, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+    use crate::linux_vm::GuestAddressSpace;
+
+    let mut vm = GuestAddressSpace::new(g());
+    let page = LINUX_PAGE_SIZE;
+    let prot = PROT_READ | PROT_WRITE;
+    let flags = MAP_PRIVATE | MAP_FIXED | crate::linux_abi::MAP_DENYWRITE | crate::linux_abi::MAP_EXECUTABLE;
+    vm.map_region(page, page, prot, flags, "first").expect("map first page");
+    let last = 2 * page - 1;
+    vm.write_bytes(last, &[7], true).expect("seed last byte");
+    assert_eq!(vm.write_bytes(last, &[8, 9], true), Err(EFAULT));
+    vm.map_region(2 * page, page, prot, flags, "second").expect("map second page");
+    vm.max_resident_pages = 1;
+    assert_eq!(vm.write_bytes(last, &[8, 9], true), Err(ENOMEM));
+    let mut bytes = [0u8; 2];
+    vm.read_bytes(last, &mut bytes).expect("read across both pages");
+    assert_eq!(bytes, [7, 0]);
+}
+
+#[test]
+fn elf_loader_checks_entry_extent_and_load_alignment() {
+    use crate::elf64::{EM_AARCH64, ET_EXEC, ElfError, LINUX_PAGE_SIZE, PF_R, PF_X, PT_LOAD, load_elf64};
+
+    // One RX segment contains both headers and a single AArch64 instruction.
+    let base = 0x400000u64;
+    let mut elf = [0u8; 124];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+    elf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&(base + 120).to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    elf[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+    elf[68..72].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+    elf[80..88].copy_from_slice(&base.to_le_bytes());
+    elf[96..104].copy_from_slice(&124u64.to_le_bytes());
+    elf[104..112].copy_from_slice(&124u64.to_le_bytes());
+    elf[112..120].copy_from_slice(&LINUX_PAGE_SIZE.to_le_bytes());
+    elf[120..124].copy_from_slice(&0xd503201fu32.to_le_bytes());
+    let image = with alloc = g() { load_elf64(&elf, 0, LINUX_PAGE_SIZE) }.expect("minimal ELF");
+    assert_eq!(image.phdr_va, base + 64);
+    assert_eq!(image.entry_va, base + 120);
+
+    for (offset, value, error) in [
+        (24usize, u64::MAX - 3, ElfError::AddressOverflow),
+        (104, u64::MAX, ElfError::AddressOverflow),
+        (112, 3, ElfError::BadPhdrTable),
+    ] {
+        let mut invalid = elf;
+        invalid[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        let result = with alloc = g() { load_elf64(&invalid, 0, LINUX_PAGE_SIZE) };
+        assert_eq!(result.expect_err("invalid ELF"), error);
+    }
+}
+
+#[test]
+fn initial_stack_refuses_embedded_nuls_and_underflow() {
+    use crate::elf64::{
+        DEFAULT_USER_STACK_TOP, InitialStackParams, LINUX_PAGE_SIZE, build_initial_stack,
+    };
+
+    let mut params = InitialStackParams {
+        stack_top: DEFAULT_USER_STACK_TOP,
+        page_size: LINUX_PAGE_SIZE,
+        phdr_va: 0x400040,
+        phent: 56,
+        phnum: 1,
+        entry_va: 0x400100,
+        interp_base: 0,
+        uid: 1000,
+        gid: 1000,
+        random_bytes: [7; 16],
+        exec_path: "/bin/tool",
+        argv: &["tool", "arg"],
+        envp: &["LANG=C"],
+    };
+    let (sp, bytes) = with alloc = g() { build_initial_stack(&params) }.expect("valid stack");
+    let bytes = bytes.as_slice();
+    assert_eq!(sp & 15, 0);
+    assert_eq!(params.stack_top - sp, u64::try_from(bytes.len()).expect("stack length fits"));
+    assert_eq!(&bytes[..8], &2u64.to_le_bytes());
+    assert_eq!(&bytes[24..32], &[0u8; 8]);
+    assert_eq!(&bytes[40..48], &[0u8; 8]);
+
+    params.argv = &["tool", "arg\0extra"];
+    let embedded_nul = with alloc = g() { build_initial_stack(&params) };
+    assert!(embedded_nul.is_err());
+    let arg = core::str::from_utf8(&[b'x'; 512]).expect("ASCII argument");
+    let oversized = [arg; 512];
+    params.argv = &oversized;
+    let too_large = with alloc = g() { build_initial_stack(&params) };
+    assert!(too_large.is_err());
+    params.argv = &["tool", "arg"];
+    params.stack_top = 16;
+    let underflow = with alloc = g() { build_initial_stack(&params) };
+    assert!(underflow.is_err());
 }

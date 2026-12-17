@@ -103,13 +103,19 @@ impl<A: Allocator> Frame<A> {
             return Err(VideoError::Frame { time, why: "its timescale is 0" });
         }
         // Both planes' rows are `width` samples wide: luma one a pixel, CbCr two a pair of pixels.
-        let row = width as usize * format.sample_bytes();
-        let rows = [height as usize, height as usize / 2];
+        let row = usize::try_from(width)
+            .map_err(|_| VideoError::Frame { time, why: "its width exceeds the address space" })?
+            .checked_mul(format.sample_bytes())
+            .ok_or(VideoError::Frame { time, why: "its row exceeds the address space" })?;
+        let lines = usize::try_from(height).map_err(|_| VideoError::Frame { time, why: "its height exceeds the address space" })?;
+        let rows = [lines, lines / 2];
         for (plane, rows) in planes.iter().zip(rows) {
             if plane.stride < row {
                 return Err(VideoError::Frame { time, why: "a plane's stride is shorter than its row" });
             }
-            let need = plane.stride * (rows - 1) + row;
+            let need = plane.stride.checked_mul(rows - 1)
+                .and_then(|offset| offset.checked_add(row))
+                .ok_or(VideoError::Frame { time, why: "a plane exceeds the address space" })?;
             if plane.bytes.len() < need {
                 return Err(VideoError::Frame { time, why: "a plane's bytes are fewer than its rows" });
             }
@@ -295,13 +301,13 @@ pub struct EncoderConfig {
 impl EncoderConfig {
     fn check(&self) -> Result<(), VideoError> {
         let refuse = |field, why| Err(VideoError::Config { field, why });
-        if self.width < 2 || self.width % 2 != 0 || self.width > i32::MAX as u32 {
+        if self.width < 2 || self.width % 2 != 0 || i32::try_from(self.width).is_err() {
             return refuse("width", "is not even and in 2..=2^31 - 1");
         }
-        if self.height < 2 || self.height % 2 != 0 || self.height > i32::MAX as u32 {
+        if self.height < 2 || self.height % 2 != 0 || i32::try_from(self.height).is_err() {
             return refuse("height", "is not even and in 2..=2^31 - 1");
         }
-        if self.timescale == 0 || self.timescale > i32::MAX as u32 {
+        if self.timescale == 0 || i32::try_from(self.timescale).is_err() {
             return refuse("timescale", "is not in 1..=2^31 - 1");
         }
         if !(self.fps.is_finite() && self.fps > 0.0) {
@@ -310,7 +316,7 @@ impl EncoderConfig {
         if !(0.0..=1.0).contains(&self.quality) {
             return refuse("quality", "is not in 0..=1");
         }
-        if self.keyframe_every == 0 || self.keyframe_every > i32::MAX as u32 {
+        if self.keyframe_every == 0 || i32::try_from(self.keyframe_every).is_err() {
             return refuse("keyframe_every", "is not in 1..=2^31 - 1");
         }
         Ok(())

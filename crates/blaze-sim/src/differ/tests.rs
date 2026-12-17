@@ -3,7 +3,6 @@
 //! one side is a difference; an approved difference that never fires is reported; a run that is
 //! not the declared one does not judge approvals; too few sides are refused by name.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::{Answer, Approved, Compared, Differ, Pair, Refused, Side, compare, differ};
 use crate::search::{Config, Given, Origin, Verdict};
@@ -69,26 +68,28 @@ fn difference_text(compared: &Compared) -> &str {
 /// answers. The clean pair passes every case, all of them equal.
 #[test]
 fn two_sides_planted_difference_shrinks_to_its_least_input() {
-    let planted = compare(
+    let Ok(planted) = compare(
         Config::cases(CASES),
         draw_x,
         &[Side::new("old", &old_twice), Side::new("new", &new_twice_planted)],
         &Differ::plain(),
-    )
-    .expect("two sides are a comparison");
+    ) else {
+        panic!("two sides are a comparison");
+    };
     assert_eq!(least_values(&planted), [100], "shrunk to the least input that differs");
     assert_eq!(
         difference_text(&planted),
         "`new` differs from `old`\n  input  100\n  old    200\n  new    201"
     );
 
-    let clean = compare(
+    let Ok(clean) = compare(
         Config::cases(CASES),
         draw_x,
         &[Side::new("old", &old_twice), Side::new("new", &new_twice)],
         &Differ::plain(),
-    )
-    .expect("two sides are a comparison");
+    ) else {
+        panic!("two sides are a comparison");
+    };
     assert!(matches!(clean.verdict, Verdict::Passed(_)), "the clean pair passes: {clean:?}");
     assert_eq!(clean.summary.tally.equal, CASES);
     assert!(clean.summary.judged);
@@ -142,7 +143,7 @@ fn instantiations_compared_to_the_first() {
     let forward = |xs: &Vec<u64>| total::<Forward>(xs);
     let backward = |xs: &Vec<u64>| total::<Backward>(xs);
     let capped = |xs: &Vec<u64>| total::<Capped>(xs);
-    let planted = compare(
+    let Ok(planted) = compare(
         Config::cases(CASES),
         draw_list,
         &[
@@ -151,21 +152,23 @@ fn instantiations_compared_to_the_first() {
             Side::of::<Capped>(&capped),
         ],
         &Differ::plain(),
-    )
-    .expect("three sides are a comparison");
+    ) else {
+        panic!("three sides are a comparison");
+    };
     let text = difference_text(&planted);
     assert!(
         text.starts_with("`Capped` differs from `Forward`\n  input    [200]\n"),
         "the least list that differs, named by strategy: {text}"
     );
 
-    let clean = compare(
+    let Ok(clean) = compare(
         Config::cases(CASES),
         draw_list,
         &[Side::of::<Forward>(&forward), Side::of::<Backward>(&backward)],
         &Differ::plain(),
-    )
-    .expect("two sides are a comparison");
+    ) else {
+        panic!("two sides are a comparison");
+    };
     assert!(matches!(clean.verdict, Verdict::Passed(_)), "the clean pair passes: {clean:?}");
 }
 
@@ -176,26 +179,28 @@ fn instantiations_compared_to_the_first() {
 /// the same inputs agree, and the summary counts those pairs.
 #[test]
 fn a_panic_on_one_side_is_a_difference() {
-    let one_panics = compare(
+    let Ok(one_panics) = compare(
         Config::cases(CASES),
         draw_x,
         &[Side::new("old", &old_twice), Side::new("new", &twice_below_500)],
         &Differ::plain(),
-    )
-    .expect("two sides are a comparison");
+    ) else {
+        panic!("two sides are a comparison");
+    };
     assert_eq!(least_values(&one_panics), [500]);
     assert_eq!(
         difference_text(&one_panics),
         "`new` differs from `old`\n  input  500\n  old    1000\n  new    panicked: `x 500 is past the table`"
     );
 
-    let both_panic = compare(
+    let Ok(both_panic) = compare(
         Config::cases(CASES),
         draw_x,
         &[Side::new("old", &twice_below_500), Side::new("new", &shift_below_500)],
         &Differ::plain(),
-    )
-    .expect("two sides are a comparison");
+    ) else {
+        panic!("two sides are a comparison");
+    };
     assert!(matches!(both_panic.verdict, Verdict::Passed(_)), "they agree: {both_panic:?}");
     assert!(both_panic.summary.tally.panicked_alike > 0, "{:?}", both_panic.summary);
     assert_eq!(
@@ -226,18 +231,19 @@ const STALE: &str = "x of 2000 or more (no such input is drawn)";
 /// or more (no such input is drawn)" 0), 0 discarded`.
 ///
 /// The planted difference is approved, so the run passes; the second approval matches none of
-/// the declared cases and is reported: by `compare` as stale, by `differ` as a panic naming it.
+/// the declared cases and is reported: by `compare` as stale, by `differ` as an error naming it.
 /// Without the stale entry `differ` passes.
 #[test]
 fn an_approval_that_never_fires_is_reported() {
     let approved = [Approved::new(ALLOWED, one_more_from_100), Approved::new(STALE, from_2000)];
-    let compared = compare(
+    let Ok(compared) = compare(
         Config::cases(CASES),
         draw_x,
         &[Side::new("old", &old_twice), Side::new("new", &new_twice_planted)],
         &Differ::plain().approved(&approved),
-    )
-    .expect("two sides are a comparison");
+    ) else {
+        panic!("two sides are a comparison");
+    };
     assert!(matches!(compared.verdict, Verdict::Passed(_)), "approved: {compared:?}");
     let fired = compared.summary.tally.fired();
     assert_eq!(fired.len(), 2);
@@ -246,17 +252,15 @@ fn an_approval_that_never_fires_is_reported() {
     assert_eq!(compared.summary.tally.approved, fired[0].1);
     assert_eq!(compared.summary.stale().collect::<Vec<_>>(), [STALE]);
 
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        differ(
-            Config::cases(CASES),
-            draw_x,
-            Side::new("old", &old_twice),
-            Side::new("new", &new_twice_planted),
-            Differ::plain().approved(&approved),
-        );
-    }));
-    let payload = panicked.expect_err("a stale approval fails the differential test");
-    let message = payload.downcast_ref::<String>().expect("the panic's text");
+    let Err(message) = differ(
+        Config::cases(CASES),
+        draw_x,
+        Side::new("old", &old_twice),
+        Side::new("new", &new_twice_planted),
+        Differ::plain().approved(&approved),
+    ) else {
+        panic!("a stale approval fails the differential test");
+    };
     assert!(
         message.contains(&format!(
             "approved differences that matched none of the {CASES} declared cases: \"{STALE}\""
@@ -265,13 +269,15 @@ fn an_approval_that_never_fires_is_reported() {
     );
 
     let current = [Approved::new(ALLOWED, one_more_from_100)];
-    differ(
+    if let Err(error) = differ(
         Config::cases(CASES),
         draw_x,
         Side::new("old", &old_twice),
         Side::new("new", &new_twice_planted),
         Differ::plain().approved(&current),
-    );
+    ) {
+        panic!("current approvals failed: {error}");
+    }
 }
 
 /// Prints `test differ::tests::a_given_tape_does_not_judge_approvals ... ok`.
@@ -281,13 +287,14 @@ fn an_approval_that_never_fires_is_reported() {
 fn a_given_tape_does_not_judge_approvals() {
     let approved = [Approved::new(STALE, from_2000)];
     let given = Given { tape: Some(vec![5]), ..Given::NOTHING };
-    let compared = compare(
+    let Ok(compared) = compare(
         Config::cases(CASES).given(given),
         draw_x,
         &[Side::new("old", &old_twice), Side::new("new", &new_twice)],
         &Differ::plain().approved(&approved),
-    )
-    .expect("two sides are a comparison");
+    ) else {
+        panic!("two sides are a comparison");
+    };
     assert!(matches!(compared.verdict, Verdict::Passed(_)), "{compared:?}");
     assert!(!compared.summary.judged);
     assert_eq!(compared.summary.stale().count(), 0);

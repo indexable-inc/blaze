@@ -41,25 +41,33 @@ const MEMORY: usize = 4096;
 const POLL: Duration = Duration::from_secs(1);
 
 fn name(file: usize) -> FileName {
-    FileName::new(NAMES[file]).expect("a name")
+    crate::some(FileName::new(NAMES[file]))
 }
 
 fn number(file: &FileName) -> u64 {
-    NAMES.iter().position(|it| *it == file.as_str()).expect("one of the run's names") as u64
+    crate::wide_len(crate::some(NAMES.iter().position(|it| *it == file.as_str())))
 }
 
-#[allow(unsafe_code, reason = "test memory: under `Sim`, which touches it only inside poll and crash")]
+#[expect(unsafe_code, reason = "register test memory accessed only by Sim on this thread")]
 fn memory() -> Memory {
     // SAFETY: `Memory::new`'s contract holds under `Sim` on the test's one thread.
-    let mut memory = unsafe { Memory::new("the disk world's refinement test", MEMORY) }.expect("a free region");
-    memory.write(0, &pattern(0, MEMORY));
+    let mut memory = crate::ok(unsafe { Memory::new("the disk world's refinement test", MEMORY) });
+    crate::ok(memory.write(0, &pattern(0, MEMORY)));
     memory
 }
 
 /// The bytes the test's memory holds at `at`: no two sectors alike, and none of them zero, so
 /// a sector that landed is told from a hole and from another.
 fn pattern(at: usize, len: usize) -> Vec<u8> {
-    (at..at + len).map(|i| 1 + ((i * 7 + i / SECTOR) % 251) as u8).collect()
+    (at..at + len).map(|i| 1 + ((i * 7 + i / SECTOR) % 251).to_le_bytes()[0]).collect()
+}
+
+fn drawn_offset(at: u64) -> usize {
+    crate::ok(usize::try_from(at))
+}
+
+fn from_span(from: &crate::Span) -> Vec<u8> {
+    pattern(drawn_offset(from.offset), blaze_own::blaze_int::idx(from.len))
 }
 
 fn oracle(why: String) -> Broke {
@@ -75,9 +83,9 @@ fn change(op: &Op) -> Change {
     // clone: a test's copy of a change's bytes
     match op {
         Op::Append(bytes) => Change::Append(bytes.clone()),
-        Op::At(at, bytes) => Change::At(*at as usize, bytes.clone()),
-        Op::Sectors(at, bytes) => Change::Sectors(*at as usize, bytes.clone()),
-        Op::Cut(len) => Change::Cut(*len as usize),
+        Op::At(at, bytes) => Change::At(drawn_offset(*at), bytes.clone()),
+        Op::Sectors(at, bytes) => Change::Sectors(drawn_offset(*at), bytes.clone()),
+        Op::Cut(len) => Change::Cut(crate::ok(usize::try_from(*len))),
     }
 }
 
@@ -178,7 +186,7 @@ fn same(sim: &Sim, world: &Disk) -> Result<(), Broke> {
     let mut there = 0;
     for file in 0..NAMES.len() {
         let name = name(file);
-        match (sim.files.get(&name), world.find(file as u64)) {
+        match (sim.files.get(&name), world.find(crate::wide_len(file))) {
             (None, None) => {}
             (Some(ours), Some(at)) => {
                 there += 1;
@@ -220,7 +228,7 @@ fn landed(sim: &Sim, world: &mut Disk, file: &FileName) -> Result<(), Broke> {
         match op {
             Op::Append(bytes) => world.append(number(file), bytes.clone()),
             Op::Sectors(at, bytes) => {
-                if !world.write_from(number(file), *at as usize, bytes.clone()) {
+                if !world.write_from(number(file), drawn_offset(*at), bytes.clone()) {
                     return Err(harness(format!("{file}: sectors landed on a file the world has not")));
                 }
             }
@@ -240,6 +248,13 @@ struct Flying {
 /// The world told one completion of the simulation's.
 fn tell(sim: &Sim, world: &mut Disk, flying: Flying, done: &Done) -> Result<(), Broke> {
     let Flying { effect, covers } = flying;
+    // The asks model shares successful cuts and syncs with creating opens.
+    // Independently require existence at completion for non-creating operations.
+    if let Effect::TruncateExisting { file, .. } | Effect::SyncExisting { file, .. } = &effect {
+        if world.find(number(file)).is_none() && !matches!(done, Done::Failed(_)) {
+            return Err(oracle(format!("an existing-only operation created {file}")));
+        }
+    }
     if let Done::Failed(_) = done {
         // A failed append wrote a part of its bytes; a failed write from memory landed any of
         // its sectors, which is `Disk::land`'s to say; a failed anything else changed nothing.
@@ -248,17 +263,39 @@ fn tell(sim: &Sim, world: &mut Disk, flying: Flying, done: &Done) -> Result<(), 
             Effect::WriteFrom { file, at, from, .. } => {
                 let Some(ours) = sim.files.get(file) else { return Ok(()) };
                 let Some(found) = world.find(number(file)) else { return Ok(()) };
-                let bytes = pattern(from.offset as usize, from.len as usize);
+                let bytes = from_span(from);
                 let mut mask = vec![false; sectors(bytes.len())];
                 for op in ours.ops.iter().skip(world.files[found].changes.len()) {
                     match op {
-                        Op::Sectors(sector, _) => mask[(*sector - *at) as usize / SECTOR] = true,
+                        Op::Sectors(sector, _) => mask[drawn_offset(*sector - *at) / SECTOR] = true,
                         other => return Err(harness(format!("{file}: a failed write from memory left {other:?}"))),
                     }
                 }
-                world.land(number(file), *at as usize, &bytes, &mask);
+                world.land(number(file), drawn_offset(*at), &bytes, &mask);
             }
-            _ => {}
+            Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. }
+            | Effect::ReadMany { .. } | Effect::ReadLink { .. } | Effect::Sync { .. }
+            | Effect::Barrier { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. }
+            | Effect::Truncate { .. } | Effect::Write { .. } | Effect::WriteUnsynced { .. }
+            | Effect::List { .. } | Effect::WriteAt { .. } | Effect::Rename { .. }
+            | Effect::RenameUnsynced { .. } | Effect::Mode { .. } | Effect::Seal { .. }
+            | Effect::Private { .. } | Effect::Times { .. } | Effect::Clone { .. }
+            | Effect::CopyData { .. } | Effect::Prewarm { .. } | Effect::Link { .. }
+            | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Remove { .. }
+            | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. }
+            | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. }
+            | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. }
+            | Effect::Map { .. } | Effect::MapWrite { .. } | Effect::Spawn { .. }
+            | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. }
+            | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. }
+            | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. }
+            | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. }
+            | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. }
+            | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. }
+            | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. }
+            | Effect::Above { .. } | Effect::Allocate { .. } | Effect::Discard { .. }
+            | Effect::ReadAdvise { .. } | Effect::Swap { .. } | Effect::WriteMany { .. }
+            | Effect::TruncateExisting { .. } | Effect::SyncExisting { .. } => {}
         }
         return Ok(());
     }
@@ -267,15 +304,16 @@ fn tell(sim: &Sim, world: &mut Disk, flying: Flying, done: &Done) -> Result<(), 
             world.append(number(&file), bytes);
             true
         }
-        Effect::WriteAt { file, at, bytes, .. } => world.write_at(number(&file), at as usize, bytes),
+        Effect::WriteAt { file, at, bytes, .. } => world.write_at(number(&file), drawn_offset(at), bytes),
         Effect::WriteFrom { file, at, from, .. } => {
-            world.write_from(number(&file), at as usize, pattern(from.offset as usize, from.len as usize))
+            world.write_from(number(&file), drawn_offset(at), from_span(&from))
         }
-        Effect::Truncate { file, len, .. } => {
-            world.truncate(number(&file), len as usize);
+        Effect::Truncate { file, len, .. } | Effect::TruncateExisting { file, len, .. } => {
+            let len = usize::try_from(len).map_err(|_| oracle(format!("oversized cut of {file} succeeded")))?;
+            world.truncate(number(&file), len);
             true
         }
-        Effect::Sync { file, .. } => {
+        Effect::Sync { file, .. } | Effect::SyncExisting { file, .. } => {
             world.sync(number(&file), covers);
             true
         }
@@ -318,17 +356,19 @@ fn ask_of(effect: &Effect) -> Option<Ask> {
     // clone: the test's copy of an effect's bytes, which the world keeps while it is in flight
     Some(match effect {
         Effect::Append { file, bytes, .. } => Ask::Append { file: number(file), bytes: bytes.clone() },
-        Effect::Sync { file, .. } => Ask::Sync { file: number(file) },
+        Effect::Sync { file, .. } | Effect::SyncExisting { file, .. } => Ask::Sync { file: number(file) },
         Effect::Barrier { file, .. } => Ask::Barrier { file: number(file) },
         Effect::WriteAt { file, at, bytes, .. } => {
-            Ask::WriteAt { file: number(file), at: *at as usize, bytes: bytes.clone() }
+            Ask::WriteAt { file: number(file), at: drawn_offset(*at), bytes: bytes.clone() }
         }
         Effect::WriteFrom { file, at, from, .. } => Ask::WriteFrom {
             file: number(file),
-            at: *at as usize,
-            bytes: pattern(from.offset as usize, from.len as usize),
+            at: drawn_offset(*at),
+            bytes: from_span(from),
         },
-        Effect::Truncate { file, len, .. } => Ask::Truncate { file: number(file), len: *len as usize },
+        Effect::Truncate { file, len, .. } | Effect::TruncateExisting { file, len, .. } => {
+            Ask::Truncate { file: number(file), len: drawn_offset(*len) }
+        }
         Effect::SyncDir { .. } => Ask::SyncDir,
         Effect::Write { file, bytes, .. } => Ask::Write { file: number(file), bytes: bytes.clone() },
         Effect::WriteUnsynced { file, bytes, .. } => {
@@ -337,7 +377,24 @@ fn ask_of(effect: &Effect) -> Option<Ask> {
         Effect::Rename { from, to, .. } => Ask::Rename { from: number(from), to: number(to) },
         Effect::RenameUnsynced { from, to, .. } => Ask::RenameUnsynced { from: number(from), to: number(to) },
         Effect::Remove { file, .. } => Ask::Remove { file: number(file) },
-        _ => return None,
+        Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. }
+        | Effect::ReadMany { .. } | Effect::ReadLink { .. } | Effect::WriteBack { .. }
+        | Effect::List { .. } | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. }
+        | Effect::Times { .. } | Effect::Clone { .. } | Effect::CopyData { .. }
+        | Effect::Prewarm { .. } | Effect::Link { .. } | Effect::Stat { .. } | Effect::Lstat { .. }
+        | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. }
+        | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. }
+        | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. }
+        | Effect::MapWrite { .. } | Effect::Spawn { .. } | Effect::Kill { .. }
+        | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. }
+        | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. }
+        | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. }
+        | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. }
+        | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. }
+        | Effect::Allocate { .. } | Effect::Discard { .. } | Effect::ReadAdvise { .. }
+        | Effect::Swap { .. } | Effect::WriteMany { .. } => return None,
     })
 }
 
@@ -348,7 +405,7 @@ fn mask(sim: &Sim, file: &FileName, at: u64, len: usize, has: usize) -> Result<V
     let Some(ours) = sim.files.get(file) else { return Ok(mask) };
     for op in ours.ops.iter().skip(has) {
         match op {
-            Op::Sectors(sector, _) => mask[(*sector - at) as usize / SECTOR] = true,
+            Op::Sectors(sector, _) => mask[drawn_offset(*sector - at) / SECTOR] = true,
             other => return Err(harness(format!("{file}: a failed write from memory left {other:?}"))),
         }
     }
@@ -370,7 +427,7 @@ fn answer(sim: &Sim, world: &Disk, flying: &Flying, done: &Done, alone: bool) ->
             }
         }
         (Effect::WriteFrom { file, at, from, .. }, Done::Failed(why)) => match world.find(number(file)) {
-            Some(found) => Told::FailedLanding(mask(sim, file, *at, from.len as usize, world.files[found].changes.len())?),
+            Some(found) => Told::FailedLanding(mask(sim, file, *at, blaze_own::blaze_int::idx(from.len), world.files[found].changes.len())?),
             None if injected(why) => Told::Failed,
             None => Told::Missing,
         },
@@ -381,7 +438,7 @@ fn answer(sim: &Sim, world: &Disk, flying: &Flying, done: &Done, alone: bool) ->
             }
         }
         (_, Done::Failed(_)) => Told::Failed,
-        (Effect::Sync { file, .. }, _) => {
+        (Effect::Sync { file, .. } | Effect::SyncExisting { file, .. }, _) => {
             let before = unsynced(world, number(file));
             let covered = match alone {
                 // Read off the simulation's state: how many of the file's changes are durable
@@ -414,7 +471,32 @@ fn answer(sim: &Sim, world: &Disk, flying: &Flying, done: &Done, alone: bool) ->
             };
             Told::Covered(covered)
         }
-        _ => Told::Done,
+        (
+            Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. }
+            | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. }
+            | Effect::Append { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. }
+            | Effect::Truncate { .. } | Effect::Write { .. } | Effect::WriteUnsynced { .. }
+            | Effect::List { .. } | Effect::WriteAt { .. } | Effect::Rename { .. }
+            | Effect::RenameUnsynced { .. } | Effect::Mode { .. } | Effect::Seal { .. }
+            | Effect::Private { .. } | Effect::Times { .. } | Effect::Clone { .. }
+            | Effect::CopyData { .. } | Effect::Prewarm { .. } | Effect::Link { .. }
+            | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Remove { .. }
+            | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. }
+            | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. }
+            | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. }
+            | Effect::Map { .. } | Effect::MapWrite { .. } | Effect::Spawn { .. }
+            | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. }
+            | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. }
+            | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. }
+            | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. }
+            | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. }
+            | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. }
+            | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. }
+            | Effect::Above { .. } | Effect::Allocate { .. } | Effect::Discard { .. }
+            | Effect::ReadAdvise { .. } | Effect::Swap { .. } | Effect::WriteMany { .. }
+            | Effect::TruncateExisting { .. },
+            _,
+        ) => Told::Done,
     };
     Ok(told)
 }
@@ -430,17 +512,17 @@ fn landings(sim: &Sim, world: &World) -> Result<Vec<Landing>, Broke> {
     let mut out: Vec<Landing> = Vec::new();
     for (file, name) in NAMES.iter().enumerate() {
         let Some(ours) = sim.files.get(&name_of(name)) else { continue };
-        let past = unsynced(&world.disk, file as u64);
+        let past = unsynced(&world.disk, crate::wide_len(file));
         for op in ours.ops.iter().skip(past) {
             let Op::Sectors(sector, part) = op else {
                 return Err(harness(format!("{name}: a write in flight at a crash left {op:?}")));
             };
-            let sector = *sector as usize;
+            let sector = drawn_offset(*sector);
             let landing = world.asked.iter().enumerate().find_map(|(ask, asked)| {
                 let Ask::WriteFrom { file: of, at, bytes } = &asked.ask else { return None };
                 let from = sector.checked_sub(*at)?;
                 let landing = Landing { ask, sector: from / SECTOR };
-                let fits = *of == file as u64
+                let fits = *of == crate::wide_len(file)
                     && from % SECTOR == 0
                     && from < bytes.len()
                     && bytes[from..(from + SECTOR).min(bytes.len())] == part[..]
@@ -468,7 +550,9 @@ fn landings(sim: &Sim, world: &World) -> Result<Vec<Landing>, Broke> {
 fn out_of_order(world: &World, landings: &[Landing]) -> bool {
     let file = |landing: &Landing| match &world.asked[landing.ask].ask {
         Ask::WriteFrom { file, .. } => Some(*file),
-        _ => None,
+        Ask::Append { .. } | Ask::WriteAt { .. } | Ask::Truncate { .. } | Ask::Sync { .. }
+        | Ask::Barrier { .. } | Ask::SyncDir | Ask::Write { .. } | Ask::WriteUnsynced { .. }
+        | Ask::Rename { .. } | Ask::RenameUnsynced { .. } | Ask::Remove { .. } => None,
     };
     landings.iter().enumerate().any(|(i, early)| {
         landings[i + 1..].iter().any(|late| late.ask < early.ask && file(late) == file(early))
@@ -481,7 +565,7 @@ fn in_flight(asks: &World) -> Vec<String> {
         .iter()
         .map(|it| match &it.ask {
             Ask::WriteFrom { file, at, bytes } => {
-                format!("{}: {} from memory at {at} of {}", it.tag, bytes.len(), NAMES[*file as usize])
+                format!("{}: {} from memory at {at} of {}", it.tag, bytes.len(), NAMES[crate::ok(usize::try_from(*file))])
             }
             other => format!("{}: {other:?}", it.tag),
         })
@@ -489,7 +573,7 @@ fn in_flight(asks: &World) -> Vec<String> {
 }
 
 fn name_of(name: &str) -> FileName {
-    FileName::new(name).expect("a name")
+    crate::some(FileName::new(name))
 }
 
 /// One effect drawn. Calm is an append of a few bytes to the first file.
@@ -500,11 +584,11 @@ fn draw(tape: &Tape, memory: &Memory, tag: u64) -> Effect {
         false => tape.bytes(1..=6, "the bytes"),
     };
     let at = || match tape.one_in(3, "past the first sector") {
-        true => tape.below(2 * SECTOR as u64, "the offset"),
+        true => tape.below(2 * crate::wide_len(SECTOR), "the offset"),
         false => tape.below(8, "the offset"),
     };
     let tag = Tag(tag);
-    match tape.below(13, "the effect") {
+    match tape.below(15, "the effect") {
         0 => Effect::Append { file: file(), bytes: bytes(), tag },
         1 => Effect::Sync { file: file(), tag },
         2 => Effect::Barrier { file: file(), tag },
@@ -515,29 +599,24 @@ fn draw(tape: &Tape, memory: &Memory, tag: u64) -> Effect {
         7 => Effect::Write { file: file(), bytes: bytes(), tag },
         8 => Effect::Rename { from: file(), to: file(), tag },
         9 => Effect::Remove { file: file(), tag },
-        10 => Effect::SyncDir { dir: FileName::new("w").expect("a name").into(), tag },
+        10 => Effect::SyncDir { dir: crate::some(FileName::new("w")).into(), tag },
         11 => Effect::WriteBack { file: file(), tag },
+        13 => Effect::TruncateExisting { file: file(), len: at(), tag },
+        14 => Effect::SyncExisting { file: file(), tag },
         _ => {
             // Whole sectors of the test's memory, at a sector's offset in the file.
-            let sectors = 1 + tape.below(3, "the sectors written") as usize;
-            let from = tape.below(4, "the memory's sector") as usize * SECTOR;
-            let at = tape.below(3, "the file's sector") * SECTOR as u64;
-            let cut_short = tape.below(2, "a last sector cut short") as usize * 100;
+            let sectors = 1 + tape.index(3, "the sectors written");
+            let from = tape.index(4, "the memory's sector") * SECTOR;
+            let at = tape.below(3, "the file's sector") * crate::wide_len(SECTOR);
+            let cut_short = tape.index(2, "a last sector cut short") * 100;
             Effect::WriteFrom {
                 file: file(),
                 at,
-                from: memory.span(from as u64, (sectors * SECTOR - cut_short) as u32),
+                from: memory.span(crate::wide_len(from), crate::ok(u32::try_from(sectors * SECTOR - cut_short))),
                 cache: Cache::Kept,
                 tag,
             }
         }
-    }
-}
-
-fn file_of(effect: &Effect) -> Option<&FileName> {
-    match effect {
-        Effect::Sync { file, .. } | Effect::Barrier { file, .. } => Some(file),
-        _ => None,
     }
 }
 
@@ -581,7 +660,7 @@ fn told_to(
             .collect()
     };
     match (effect, told) {
-        (Effect::Sync { file, .. }, Told::Covered(_)) => {
+        (Effect::Sync { file, .. } | Effect::SyncExisting { file, .. }, Told::Covered(_)) => {
             if overtaken.remove(&tag) {
                 tape.reached("a sync told after a sync of its file asked after it");
             }
@@ -594,7 +673,35 @@ fn told_to(
             renamed.extend(syncs_of(asks, number(from)));
             renamed.extend(syncs_of(asks, number(to)));
         }
-        _ => {}
+        (
+            Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. }
+            | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. }
+            | Effect::Append { .. } | Effect::Barrier { .. } | Effect::WriteBack { .. }
+            | Effect::SyncDir { .. } | Effect::Truncate { .. } | Effect::Write { .. }
+            | Effect::WriteUnsynced { .. } | Effect::List { .. } | Effect::WriteAt { .. }
+            | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. }
+            | Effect::Times { .. } | Effect::Clone { .. } | Effect::CopyData { .. }
+            | Effect::Prewarm { .. } | Effect::Link { .. } | Effect::Stat { .. }
+            | Effect::Lstat { .. } | Effect::Remove { .. } | Effect::Lock { .. }
+            | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. }
+            | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. }
+            | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. }
+            | Effect::MapWrite { .. } | Effect::Spawn { .. } | Effect::Kill { .. }
+            | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. }
+            | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. }
+            | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. }
+            | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. }
+            | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. }
+            | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. }
+            | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. }
+            | Effect::Allocate { .. } | Effect::Discard { .. } | Effect::ReadAdvise { .. }
+            | Effect::Swap { .. } | Effect::WriteMany { .. } | Effect::TruncateExisting { .. },
+            _,
+        )
+        | (Effect::Sync { .. } | Effect::SyncExisting { .. },
+           Told::Done | Told::Missing | Told::Failed | Told::FailedAfter(_) | Told::FailedLanding(_))
+        | (Effect::Rename { .. } | Effect::RenameUnsynced { .. },
+           Told::Covered(_) | Told::Missing | Told::Failed | Told::FailedAfter(_) | Told::FailedLanding(_)) => {}
     }
     if !asks.tell(tag, told) {
         return Err(oracle(format!("the asks' world allowed {told:?} of {effect:?} and its tell refused it")));
@@ -619,7 +726,7 @@ fn holds(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
     // The world is one directory of files: the folder its names are in is there, durably,
     // before any effect, so no effect makes it (a folder an effect makes is a change of a name
     // the world does not hold).
-    sim.mkdir(&FileName::new("w").expect("a name"));
+    sim.mkdir(&crate::some(FileName::new("w")));
     let memory = memory();
     let mut world = Disk::new();
     let mut asks = World::new();
@@ -637,18 +744,26 @@ fn holds(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
             effects.push(draw(tape, &memory, tag));
         }
         for effect in &effects {
-            // What a sync covers is what had been written when it was asked: counted here as
-            // the simulation counts it, at the submit.
-            let covers = file_of(effect)
-                .and_then(|file| world.find(number(file)))
-                .map_or(0, |at| world.files[at].changes.len());
-            // clone: the test's copy of the effect, to tell the world its completion
-            flying.insert(effect.tag(), Flying { effect: copy(effect), covers });
-            if let Some(ask) = ask_of(effect)
-                && !asks.ask(effect.tag().0, ask)
+            // Keep the submitted target with its count. Both the ask and the eventual
+            // completion must refer to the file whose changes were counted.
+            let mut submitted = copy(effect);
+            let covers = if let Effect::Sync { file, .. }
+                | Effect::SyncExisting { file, .. }
+                | Effect::Barrier { file, .. } = &mut submitted
             {
-                return Err(harness(format!("{:?} asked twice", effect.tag())));
+                if let Some(target) = sim.followed(file).map_err(|why| harness(why.0))? {
+                    *file = target;
+                }
+                unsynced(&world, number(file))
+            } else {
+                0
+            };
+            if let Some(ask) = ask_of(&submitted) {
+                if !asks.ask(effect.tag().0, ask) {
+                    return Err(harness(format!("{:?} asked twice", effect.tag())));
+                }
             }
+            flying.insert(effect.tag(), Flying { effect: submitted, covers });
         }
         sim.submit(&mut effects);
         // A crash in the middle of them: after this many polls, with the rest in flight.
@@ -748,6 +863,10 @@ fn copy(effect: &Effect) -> Effect {
     match effect {
         Effect::Append { file, bytes, tag } => Effect::Append { file: file.clone(), bytes: bytes.clone(), tag: *tag },
         Effect::Sync { file, tag } => Effect::Sync { file: file.clone(), tag: *tag },
+        Effect::SyncExisting { file, tag } => Effect::SyncExisting { file: file.clone(), tag: *tag },
+        Effect::TruncateExisting { file, len, tag } => {
+            Effect::TruncateExisting { file: file.clone(), len: *len, tag: *tag }
+        }
         Effect::Barrier { file, tag } => Effect::Barrier { file: file.clone(), tag: *tag },
         Effect::WriteAt { file, at, bytes, tag } => {
             Effect::WriteAt { file: file.clone(), at: *at, bytes: bytes.clone(), tag: *tag }
@@ -890,7 +1009,7 @@ fn the_oracle_catches_a_crash_that_lands_what_no_write_in_flight_has() {
     assert!(asks.allows_crash(&landings, &all));
     asks.crash(&landings, &all);
     assert!(asks.wf() && asks.asked.is_empty());
-    let read = asks.disk.contents(0).expect("there");
+    let read = crate::some(asks.disk.contents(0));
     assert_eq!(read.len(), 2048);
     assert!(read[..512].iter().all(|it| *it == 0));
     assert!(read[512..1024].iter().all(|it| *it == 14));

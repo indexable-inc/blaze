@@ -14,7 +14,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, string::String};
+use alloc::{borrow::ToOwned, format, string::String};
 use core::fmt;
 
 use blaze_fetch::Digest;
@@ -112,10 +112,27 @@ impl Fetch {
         Fetch { url: url.to_owned(), rev: rev.to_owned(), old: pins.advisories.clone(), step: Step::Start }
     }
 
-    /// The first effect.
-    pub fn start(&mut self) -> Effect {
+    fn validate_request(&self, step: &'static str) -> Result<(), Refused> {
+        if !blaze_manifest::lock::is_git_url(&self.url) {
+            return Err(Refused::Failed { step, why: "invalid advisory repository URL".to_owned() });
+        }
+        if self.rev.is_empty() || self.rev.contains(char::is_control) {
+            return Err(Refused::Failed {
+                step,
+                why: "advisory revision is empty or contains a control character".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate the request before giving the driver its first effect.
+    pub fn start(&mut self) -> Result<Effect, Refused> {
+        if self.step != Step::Start {
+            return Err(Refused::Failed { step: "start", why: "advisory fetch was already started".to_owned() });
+        }
+        self.validate_request("start")?;
         self.step = Step::Fetching;
-        Effect::Fetch { url: self.url.clone(), rev: self.rev.clone() }
+        Ok(Effect::Fetch { url: self.url.clone(), rev: self.rev.clone() })
     }
 
     /// What to do after `event`.
@@ -133,13 +150,20 @@ impl Fetch {
         }
         match (step, event) {
             (Step::Fetching, Event::Fetched { commit, tree }) => {
+                self.validate_request(name)?;
                 if !is_commit(&commit) {
                     return Err(Refused::NoCommit { url: self.url.clone(), commit });
                 }
-                if let Some(old) = &self.old
-                    && old.from.as_ref().is_some_and(|(url, at)| url == &self.url && at == &commit)
-                    && old.tree != tree
-                {
+                if blaze_manifest::lock::is_git_oid(&self.rev) && !commit.eq_ignore_ascii_case(&self.rev) {
+                    return Err(Refused::Failed {
+                        step: name,
+                        why: format!("requested advisory commit {}, fetched {commit}", self.rev),
+                    });
+                }
+                if let Some(old) = self.old.as_ref().filter(|old| {
+                    old.from.as_ref().is_some_and(|(url, at)| url == &self.url && at == &commit)
+                        && !crate::ct_eq_digest(&old.tree, &tree)
+                }) {
                     return Err(Refused::Mismatch {
                         url: self.url.clone(),
                         commit,
@@ -156,7 +180,13 @@ impl Fetch {
                 Ok(Effect::Record(pin))
             }
             (Step::Recording(pin), Event::Recorded) => Ok(Effect::Done(pin)),
-            (_, event) => Err(Refused::Unexpected { step: name, event }),
+            (Step::Start, event)
+            | (Step::Done, event)
+            | (Step::Fetching, event @ (Event::Placed | Event::Recorded | Event::Failed(_)))
+            | (Step::Placing(_), event @ (Event::Fetched { .. } | Event::Recorded | Event::Failed(_)))
+            | (Step::Recording(_), event @ (Event::Fetched { .. } | Event::Placed | Event::Failed(_))) => {
+                Err(Refused::Unexpected { step: name, event })
+            }
         }
     }
 }

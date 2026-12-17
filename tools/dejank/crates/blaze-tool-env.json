@@ -1,0 +1,89 @@
+{
+  "crate": "blaze-tool-env",
+  "status": "clean",
+  "wave": 5,
+  "last_pr": 4192,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P0",
+      "summary": "Remove fabricated artifact verification, harden shell hooks, generation locking, ledger parsing, package resolution, dry-run/JSON status, and error propagation",
+      "mechanism": "Eliminated synthetic artifact receipt fabrication, hardened bash/zsh/fish hook escaping and stale export cleanup, prevented control-var injection and generation races, validated malformed ledgers, fixed scoped package/binary/version resolution, and stopped swallowing filesystem errors in lib.rs.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P0",
+      "summary": "Align blaze-env provenance seams: full-digest store paths, capability/platform binding, bounded artifact reads, stored-byte pin verification, and lock/unlock error preservation",
+      "mechanism": "Bound full-digest store paths and capability/platform fields to blaze-env invariants, bounded local artifact reads, verified stored artifact bytes against recorded pin paths (including legacy short digests) on activation/switch, wired shell hooks cleanly, and preserved both generation and unlock failures within diagnostic bounds in lib.rs.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Propagate EnvText allocation failures across all CLI and dry-run paths",
+      "mechanism": "Made EnvText::{new,put_str,as_str} propagate allocation failures instead of silently truncating or panicking, and updated artifact_bytes, local_artifact, run_update, run_env, run_home_action (including dry-run), and run_os to reject incomplete output.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4087,
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Keep environment state readable and bind verification to active locks.",
+      "mechanism": "Check encoded sizes before publication, use synced replacements for repository and home locks, validate Git markers and ignore unlocked local package selections during global verification. Escape plan output.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4192,
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Remove full-range indexing of empty arrays.",
+      "mechanism": "Use empty slice defaults for absent embedded variables and home packages.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Reviewed env, home and system templates. Preserved pure annotations in generated DSL source for consumers.",
+      "mechanism": "Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Thin host driver over sans-IO #![no_std] blaze-env; Wave-3 H91 provenance and seam audit complete (#3924, #3948). H331 static production audit. Remove full-range indexing of empty arrays."
+  },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-env/src/bin/blaze-env.rs, crates/blaze-tool-env/src/bin/blaze-home.rs, crates/blaze-tool-env/src/bin/blaze-os.rs, crates/blaze-tool-env/src/bin/blaze-update.rs — main() starts the process runtime via blaze_tool_env::launch and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
+  "conclusions": [
+    "Synthetic artifact receipts were removed in H41 (#3924); H91 closed remaining full-digest store path, capability/platform binding, bounded read, stored-byte verification, and generation/unlock seam gaps (#3948).",
+    "Independent external SLSA cryptographic signature verification remains an upstream trusted-provenance capability outside local artifact digest verification; zero open P0/P1 in-crate defects.",
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened EnvText allocation error propagation across all commands (#4048).",
+    "H216 covered lock publication, package selection and plan output. No P0 or P1 findings remain.",
+    "H252 reviewed lock publication, Git detection, active package selection and escaped plan output. No signature or listed Stage-0 issues found by inspection.",
+    "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 9 to zero. No local compilation.",
+    "H360 P2 (src/lib.rs). Preserve environment allocation failures. Forward the environment error or allocator refusal for text, artifact, package and ledger operations.",
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
+    "H443 Reviewed the library and all four binary roots. No removable host standard library paths or casts.",
+    "H476 Static audit of all four commands. Bound rollback targets to the ledger before opening state. Reject duplicate package targets, oversized manifests and invalid binary leaves before reading artifacts. Bound shell exports and generated PATH prefixes, and reserve additional shell control names. Added boundary tests for IDs, manifests, exports and binary names. No builds or tests run."
+  ]
+}

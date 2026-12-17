@@ -62,7 +62,8 @@ fn reduce_and_saturate() {
         let addr = b.slot_addr(slot);
         for (i, &lane) in lanes.iter().enumerate() {
             let v = b.iconst(Ty::I8, u128::from(lane));
-            b.store(Flags::NONE, v, addr, i as i32, MemAttrs::aligned(0));
+            let Ok(offset) = i32::try_from(i) else { panic!("byte offset") };
+            b.store(Flags::NONE, v, addr, offset, MemAttrs::aligned(0));
         }
         addrs[k] = addr;
     }
@@ -74,22 +75,27 @@ fn reduce_and_saturate() {
         let generics = [GenericArg::Ty(u8x16)];
         let args = [Arg::Place(addrs[0]), Arg::Place(addrs[1])];
         let sub = Call { which: Which::Simd(SimdOp::SaturatingSub), generics: &generics, args: &args, ret: u8x16, site: None };
-        let diff = match build(&mut b, &sub, &mut icx).expect("simd_saturating_sub builds") {
-            Out::At(v) => v,
-            other => panic!("not a vector temporary: {other:?}"),
+        let diff = match build(&mut b, &sub, &mut icx) {
+            Ok(Out::At(v)) => v,
+            Ok(other) => panic!("not a vector temporary: {other:?}"),
+            Err(err) => panic!("simd_saturating_sub builds: {err:?}"),
         };
         // `vmaxvq_u8(diff)`
         let generics = [GenericArg::Ty(u8x16), GenericArg::Ty(u8_)];
         let args = [Arg::Place(diff)];
         let reduce = Call { which: Which::Simd(SimdOp::ReduceMax), generics: &generics, args: &args, ret: u8_, site: None };
-        match build(&mut b, &reduce, &mut icx).expect("simd_reduce_max builds") {
-            Out::Scalar(v) => v,
-            other => panic!("not a scalar: {other:?}"),
+        match build(&mut b, &reduce, &mut icx) {
+            Ok(Out::Scalar(v)) => v,
+            Ok(other) => panic!("not a scalar: {other:?}"),
+            Err(err) => panic!("simd_reduce_max builds: {err:?}"),
         }
     };
     let wide = b.convert(Op::Zext, Flags::NONE, Ty::I64, max);
     b.ret(&[wide]);
-    let f: Func<_> = b.finish_checked().expect("the built function verifies");
+    let f: Func<_> = match b.finish_checked() {
+        Ok(f) => f,
+        Err(err) => panic!("the built function verifies: {err:?}"),
+    };
 
     // One vector operation each.
     let view = f.view();
@@ -100,17 +106,24 @@ fn reduce_and_saturate() {
 
     // As the Reference and Fast tiers take it: scalar lanes.
     let mut legal = f.view().to_func_in(alloc);
-    let made = legalize(&mut legal, &NoRoutines, alloc).expect("the vector operations legalize");
+    let made = match legalize(&mut legal, &NoRoutines, alloc) {
+        Ok(made) => made,
+        Err(err) => panic!("the vector operations legalize: {err:?}"),
+    };
     assert!(made.scalarized >= 2, "the vector operations were made scalar: {made:?}");
     let legal_view = legal.view();
-    assert!((0..legal_view.len()).all(|i| !legal_view.ty(Value(i as u32)).is_vector()), "no vector value is left");
+    for i in 0..legal_view.len() {
+        let Ok(index) = u32::try_from(i) else { panic!("value index") };
+        assert!(!legal_view.ty(Value(index)).is_vector(), "no vector value is left");
+    }
 
-    let got = match run_in(legal.view(), &[], 100_000, alloc).expect("the evaluator models it") {
-        Outcome::Returned(v) => match v.first() {
+    let got = match run_in(legal.view(), &[], 100_000, alloc) {
+        Ok(Outcome::Returned(v)) => match v.first() {
             Some(Val::Int(i)) => *i,
             other => panic!("a non-integer result {other:?}"),
         },
-        other => panic!("the run did not return: {other:?}"),
+        Ok(other) => panic!("the run did not return: {other:?}"),
+        Err(err) => panic!("the evaluator models it: {err:?}"),
     };
     // max(saturating x - 5) = 200 - 5.
     assert_eq!(got, 195);
@@ -143,7 +156,8 @@ fn wide_cast_and_reduce_sum() {
     let addr = b.slot_addr(slot);
     for i in 0..32u32 {
         let v = b.iconst(Ty::I16, u128::from(i + 1));
-        b.store(Flags::NONE, v, addr, (i * 2) as i32, MemAttrs::aligned(1));
+        let Ok(offset) = i32::try_from(i * 2) else { panic!("lane offset") };
+        b.store(Flags::NONE, v, addr, offset, MemAttrs::aligned(1));
     }
     let init = b.iconst(Ty::I32, 100);
     let sum = {
@@ -153,27 +167,33 @@ fn wide_cast_and_reduce_sum() {
         let cast_generics = [GenericArg::Ty(u16x32), GenericArg::Ty(u32x32)];
         let cast_args = [Arg::Place(addr)];
         let cast_call = Call { which: Which::Simd(SimdOp::As), generics: &cast_generics, args: &cast_args, ret: u32x32, site: None };
-        let widened = match build(&mut b, &cast_call, &mut icx).expect("simd_as builds for 1024-bit vector") {
-            Out::At(v) => v,
-            other => panic!("not a vector temporary: {other:?}"),
+        let widened = match build(&mut b, &cast_call, &mut icx) {
+            Ok(Out::At(v)) => v,
+            Ok(other) => panic!("not a vector temporary: {other:?}"),
+            Err(err) => panic!("simd_as builds for 1024-bit vector: {err:?}"),
         };
         let red_generics = [GenericArg::Ty(u32x32), GenericArg::Ty(u32_)];
         let red_args = [Arg::Place(widened), Arg::Scalar(init)];
         let red_call = Call { which: Which::Simd(SimdOp::ReduceAddOrdered), generics: &red_generics, args: &red_args, ret: u32_, site: None };
-        match build(&mut b, &red_call, &mut icx).expect("simd_reduce_add_ordered builds for 1024-bit vector") {
-            Out::Scalar(v) => v,
-            other => panic!("not a scalar: {other:?}"),
+        match build(&mut b, &red_call, &mut icx) {
+            Ok(Out::Scalar(v)) => v,
+            Ok(other) => panic!("not a scalar: {other:?}"),
+            Err(err) => panic!("simd_reduce_add_ordered builds for 1024-bit vector: {err:?}"),
         }
     };
     let wide = b.convert(Op::Zext, Flags::NONE, Ty::I64, sum);
     b.ret(&[wide]);
-    let f: Func<_> = b.finish_checked().expect("the built function verifies");
-    let got = match run_in(f.view(), &[], 100_000, alloc).expect("the evaluator models it") {
-        Outcome::Returned(v) => match v.first() {
+    let f: Func<_> = match b.finish_checked() {
+        Ok(f) => f,
+        Err(err) => panic!("the built function verifies: {err:?}"),
+    };
+    let got = match run_in(f.view(), &[], 100_000, alloc) {
+        Ok(Outcome::Returned(v)) => match v.first() {
             Some(Val::Int(i)) => *i,
             other => panic!("a non-integer result {other:?}"),
         },
-        other => panic!("the run did not return: {other:?}"),
+        Ok(other) => panic!("the run did not return: {other:?}"),
+        Err(err) => panic!("the evaluator models it: {err:?}"),
     };
     assert_eq!(got, 628);
 }

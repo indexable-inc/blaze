@@ -13,9 +13,9 @@
 //!   with, and is the one place that happens.
 //! - [`run_in`] is the same on an `Io` its caller made: a test hands it [`Io::sim`], so a
 //!   program's `main` runs in the simulation with no process (std.md, "Io").
-//! - [`Outcome`] is the rule for what `main` may return, as a trait: `()`, a [`Status`], or a
-//!   `Result` of one of those and an error that can be shown. [`Error`] is the error a `main`
-//!   that uses `?` on more than one area's errors returns.
+//! - [`Outcome`] is the rule for what `main` may return, as a trait: `()`, a [`Status`], an
+//!   [`Exit`], or a `Result` of one of those and an error that can be shown. [`Error`] is the
+//!   error a `main` that uses `?` on more than one area's errors returns.
 //!
 //! The root context's bounds are bstd's to pick, since `main` has no caller: they are the
 //! named constants [`MAIN_BUDGET`] and [`MAIN_SCRATCH`] (std.md, "The second rule": a bound
@@ -32,7 +32,7 @@ use crate::{
     mem::TASK_FRAME,
 };
 
-pub use crate::rt::{Exit, StartBlock, run, run_with, run_with_heap, run_with_heap_at, start_block};
+pub use crate::rt::{Exit, StartBlock, run, run_io, run_with, run_with_heap, run_with_heap_at, start_block};
 #[cfg(target_os = "macos")]
 pub use crate::rt::block::run_with_argv;
 
@@ -64,6 +64,11 @@ impl Status {
     /// `main` was not started: a grant it takes is missing or wrong, or the run spec was
     /// refused (crate::grant). 77 is `EX_NOPERM` of sysexits.h: permission denied.
     pub const REFUSED: Status = Status(77);
+
+    /// Report an output failure without losing a more specific process failure.
+    pub(crate) fn output_failed(self) -> Self {
+        if self == Self::OK { Self::FAILED } else { self }
+    }
 }
 
 /// What a `main` of the blaze edition may return: anything that says how the program ended.
@@ -84,6 +89,12 @@ impl Outcome for () {
 impl Outcome for Status {
     fn status<W: fmt::Write + ?Sized>(self, _said: &mut W) -> Status {
         self
+    }
+}
+
+impl Outcome for Exit {
+    fn status<W: fmt::Write + ?Sized>(self, _said: &mut W) -> Status {
+        self.0
     }
 }
 
@@ -195,8 +206,29 @@ pub fn run_in<R: Outcome>(io: Io, said: &mut dyn fmt::Write, main: impl FnOnce(&
         }
     };
     let kept = Unflushed { io: io.clone(), armed: true };
-    let status = main(&cx, io).status(said);
-    kept.end(status, said)
+    kept.end(main(&cx, io), said)
+}
+
+/// A nonzero exit can be silent. Separate a flush error only from actual output.
+struct Diagnostic<'a> {
+    sink: &'a mut dyn fmt::Write,
+    wrote: bool,
+}
+
+impl fmt::Write for Diagnostic<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.sink.write_str(text)?;
+        self.wrote |= !text.is_empty();
+        Ok(())
+    }
+}
+
+impl Diagnostic<'_> {
+    fn flush_error(self, status: Status, error: impl fmt::Display) -> Status {
+        let separator = if self.wrote { "; " } else { "" };
+        let _ = write!(self.sink, "{separator}{error}");
+        status.output_failed()
+    }
 }
 
 /// The world `main` was handed, kept by the entry so that what its streams' buffers hold is
@@ -210,20 +242,13 @@ struct Unflushed {
 impl Unflushed {
     /// `main` returned with `status`: the buffers written. A write refused turns an `OK` into
     /// `FAILED`, and what was refused is said after whatever `main`'s failure said.
-    fn end(mut self, status: Status, said: &mut dyn fmt::Write) -> Status {
+    fn end(mut self, outcome: impl Outcome, said: &mut dyn fmt::Write) -> Status {
+        let mut diagnostic = Diagnostic { sink: said, wrote: false };
+        let status = outcome.status(&mut diagnostic);
         self.armed = false;
         match self.io.flush_streams("main") {
             Ok(()) => status,
-            Err(error) => {
-                let _ = match status {
-                    Status::OK => write!(said, "{error}"),
-                    _ => write!(said, "; {error}"),
-                };
-                match status {
-                    Status::OK => Status::FAILED,
-                    failed => failed,
-                }
-            }
+            Err(error) => diagnostic.flush_error(status, error),
         }
     }
 }
@@ -257,8 +282,24 @@ pub(crate) fn run_on<R: Outcome>(
     let deadline = blaze_core::wait::Deadline::after(io.now(), MAIN_BUDGET);
     let cx = Cx::root_on(deadline, frame, io.clone(), pool);
     let kept = Unflushed { io: io.clone(), armed: true };
-    let status = main(&cx, io).status(said);
-    kept.end(status, said)
+    kept.end(main(&cx, io), said)
+}
+
+#[cfg(test)]
+#[test]
+fn flush_errors_preserve_exit_codes_and_separate_only_nonempty_diagnostics() {
+    for (outcome, expected, message) in [
+        (Ok(Exit(Status::OK)), Status::FAILED, "flush"),
+        (Ok(Exit(Status::REFUSED)), Status::REFUSED, "flush"),
+        (Err(""), Status::FAILED, "flush"),
+        (Err("main"), Status::FAILED, "main; flush"),
+    ] {
+        let mut said = String::new();
+        let mut diagnostic = Diagnostic { sink: &mut said, wrote: false };
+        let status = outcome.status(&mut diagnostic);
+        assert_eq!(diagnostic.flush_error(status, "flush"), expected);
+        assert_eq!(said, message);
+    }
 }
 
 /// The process's `main` of a `#[bstd::main]` program (the run spec read from file descriptor 3).
@@ -274,8 +315,8 @@ pub use blaze_core::Os;
 /// [`launch`] on a world its caller made: what file descriptor 3 would hold is
 /// `delivered` (`None`: closed), the process's world is `io`, and a manifest asked for is
 /// written to `io`'s standard output. A test runs a `#[bstd::main]`-shaped program with it on
-/// [`Io::sim`]: the macro's `body` is [`launch_body!`](crate::launch_body). It is a test's
-/// entry, so it takes the process's heap ([`process_heap`], D120): the launcher's spec and
+/// [`Io::sim`]. The [`crate::main!`] arm `@launch_body` supplies the body. As a test's
+/// entry, it takes the process's heap ([`process_heap`], D120). The launcher's spec and
 /// problems are made in it, and a `heap: Heap` parameter is handed it.
 pub fn launch_in<R: Outcome>(
     manifest: &'static crate::grant::Manifest,
@@ -329,6 +370,9 @@ pub fn launch_in<R: Outcome>(
 /// compile error at its parameter; an `Out` not named `out` or `err` is one too. What `main`
 /// returns is an [`Outcome`]. It is a `macro_rules!` attribute (`macro_attr`), as
 /// `#[bstd::test]` is, so it needs no proc macro.
+///
+/// Legacy transition for existing entry attributes and compiler expansion.
+/// New programs should use native `fn main() using ...`.
 #[macro_export]
 macro_rules! main {
     // A `main` that takes nothing (D104): no context and no grant. It is wrapped as one that
@@ -358,7 +402,7 @@ macro_rules! main {
             $crate::entry::launch_with(
                 $crate::entry::Os::process(),
                 &MANIFEST,
-                $crate::launch_body!(rooted;),
+                $crate::main!(@launch_body rooted;),
             )
         }
     };
@@ -371,9 +415,9 @@ macro_rules! main {
             fn main($cx: $cxty $(, $name: $ty)*) $(-> $returns)? $body
             /// The program's manifest: what it takes, as data in the binary.
             const PARAMS: &[$crate::grant::Param] = &[
-                $( $crate::grant::Param::of::<$ty>(stringify!($name)) ),*
+                $( $crate::grant::Param::of::<$ty>(::core::stringify!($name)) ),*
             ];
-            const DEFAULTS: &[$crate::grant::Spelling] = &$crate::__grant_spellings!($($default)*);
+            const DEFAULTS: &[$crate::grant::Spelling] = &$crate::main!(@grant_spellings $($default)*);
             static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(PARAMS)
                 // The attribute's defaults (grant/defaults.rs), checked here as the crate compiles.
                 .with_defaults(DEFAULTS);
@@ -382,7 +426,7 @@ macro_rules! main {
             #[unsafe(no_mangle)]
             pub extern "C" fn bstd_hosted_start(table: *const $crate::wire::HostTable) -> i32 {
                 fn hosted(cx: &$crate::Cx, io: $crate::Io) -> $crate::entry::Status {
-                    let ran = main(cx $(, match $crate::guest::grant::<$ty>(&io, stringify!($name)) {
+                    let ran = main(cx $(, match $crate::guest::grant::<$ty>(&io, ::core::stringify!($name)) {
                         ::core::option::Option::Some(granted) => granted,
                         ::core::option::Option::None => return $crate::entry::Status::REFUSED,
                     })*);
@@ -393,27 +437,65 @@ macro_rules! main {
             $crate::entry::launch_with(
                 $crate::entry::Os::process(),
                 &MANIFEST,
-                $crate::launch_body!(main; $($name : $ty),*),
+                $crate::main!(@launch_body main; $($name : $ty),*),
             )
         }
     };
-}
 
-/// The launcher's body for a `main` whose parameters after `cx` are `$name: $ty`: each checked
-/// by making it, once, in written order (crate::grant's made.rs); when every one was made and
-/// the spec grants nothing else, `main` is called with the values the checks made; else every
-/// problem is the refusal, and what was made is dropped in order. For [`main!`] and for a test
-/// that runs a program through [`launch_in`].
-#[macro_export]
-macro_rules! launch_body {
-    ($main:ident; $($name:tt : $ty:ty),*) => {
+    // Check grants once in parameter order, then hand the checked values to main.
+    (@launch_body $main:ident; $($name:tt : $ty:ty),*) => {
         |given: &mut $crate::grant::Given<'_>| {
             let checking = given.checking();
-            $( let checking = checking.check::<$ty>(stringify!($name)); )*
+            $( let checking = checking.check::<$ty>(::core::stringify!($name)); )*
             let filled = checking.filled()?;
             let cx = filled.cx();
-            let $crate::__made!($($name),*) = filled.hand_out();
+            let $crate::main!(@made $($name),*) = filled.hand_out();
             ::core::result::Result::Ok($main(cx $(, $name)*))
         }
     };
+
+    // Match the left-nested tuple from Filled::hand_out in parameter order.
+    (@made @ $held:tt ;) => { $held };
+    (@made @ $held:tt ; $name:tt $(, $rest:tt)*) => { $crate::main!(@made @ ($held, $name) ; $($rest),*) };
+    (@made $($name:tt),* $(,)?) => { $crate::main!(@made @ () ; $($name),*) };
+
+    // Parse attribute defaults into a Spelling array or diagnose the invalid suffix.
+    (@grant_spellings @ [$($done:expr),*] ;) => { [$($done),*] };
+    (@grant_spellings @ [$($done:expr),*] ; env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+            "env", $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
+        )] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+            ::core::stringify!($g), $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
+        )] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = dir($path:literal) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Dir, $path)] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = connect($at:literal) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Net, $at)] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = listen($at:literal) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+            ::core::stringify!($g), $crate::grant::Shape::Net, ::core::concat!("listen:", $at)
+        )] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = whole $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Whole, "whole")] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $g:ident = device($device:literal) $(, $($rest:tt)*)?) => {
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+            ::core::stringify!($g), $crate::grant::Shape::Whole, ::core::concat!("device:", $device)
+        )] ; $($($rest)*)?)
+    };
+    (@grant_spellings @ [$($done:expr),*] ; $($other:tt)*) => {
+        ::core::compile_error!(::core::concat!(
+            "bstd::main: a default it does not take: `", ::core::stringify!($($other)*),
+            "`; it takes `<dir> = dir(\"path\")`, `<net> = connect(\"host:port\")` or `listen(..)`, ",
+            "`env(NAME, ..)` or `<env> = env(NAME, ..)`, `<capability> = whole` or `device(\"name\")`"
+        ))
+    };
+    (@grant_spellings $($arg:tt)*) => { $crate::main!(@grant_spellings @ [] ; $($arg)*) };
 }

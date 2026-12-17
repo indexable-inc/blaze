@@ -9,10 +9,10 @@
 //! sequence is literals only, at least five of them, and the last match starts at least twelve
 //! bytes before the end.
 
-use core::alloc::Allocator;
-
 use blaze_int::Int;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, cap};
+
+use crate::thrift::ByteSink;
 
 /// The least bytes past a match's start before the end: LZ4's MFLIMIT.
 const MATCH_ROOM: usize = 12;
@@ -23,13 +23,12 @@ const MOST_OFFSET: usize = 65_535;
 
 /// The most bytes `n` bytes compress to.
 pub const fn bound(n: usize) -> usize {
-    n + n / 255 + 16
+    n.saturating_add(n / 255).saturating_add(16)
 }
 
-fn read4(bytes: &[u8], at: usize) -> u32 {
-    let mut word = [0; 4];
-    word.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(word)
+fn read4(bytes: &[u8], at: usize) -> Option<u32> {
+    let &[a, b, c, d, ..] = bytes.get(at..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 fn hash(word: u32) -> usize {
@@ -37,57 +36,66 @@ fn hash(word: u32) -> usize {
 }
 
 /// A length past 15, as LZ4 writes it after a token: 255s, then the rest.
-fn length<A: Allocator>(out: &mut Vec<u8, A>, mut rest: usize) {
+fn length(out: &mut impl ByteSink, mut rest: usize) -> Result<(), AllocFailure> {
     while rest >= 255 {
-        out.push(255);
+        out.append_bytes(&[255])?;
         rest -= 255;
     }
-    out.push(rest.truncate_to::<u8>());
+    out.append_bytes(&[rest.truncate_to::<u8>()])
 }
 
 /// One sequence: `literals`, then a match of `len` bytes `offset` back (none in the last).
-fn sequence<A: Allocator>(out: &mut Vec<u8, A>, literals: &[u8], matched: Option<(usize, usize)>) {
+fn sequence(out: &mut impl ByteSink, literals: &[u8], matched: Option<(usize, usize)>) -> Result<(), AllocFailure> {
     let lit = literals.len();
     let extra = matched.map_or(0, |(_, len)| len - 4);
-    out.push((lit.min(15).truncate_to::<u8>() << 4) | extra.min(15).truncate_to::<u8>());
+    out.append_bytes(&[(lit.min(15).truncate_to::<u8>() << 4) | extra.min(15).truncate_to::<u8>()])?;
     if lit >= 15 {
-        length(out, lit - 15);
+        length(out, lit - 15)?;
     }
-    out.extend_from_slice(literals);
+    out.append_bytes(literals)?;
     if let Some((offset, _)) = matched {
-        out.extend_from_slice(&offset.truncate_to::<u16>().to_le_bytes());
+        out.append_bytes(&offset.truncate_to::<u16>().to_le_bytes())?;
         if extra >= 15 {
-            length(out, extra - 15);
+            length(out, extra - 15)?;
         }
     }
+    Ok(())
 }
 
-/// `input` as one LZ4 block, appended to `out`.
-pub fn compress<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) {
+/// Append one LZ4 block. A refused reservation leaves the original prefix intact.
+pub fn compress(input: &[u8], out: &mut cap::Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    out.try_reserve(bound(input.len()))?;
+    encode(input, &mut (out, alloc))
+}
+
+pub(crate) fn encode(input: &[u8], out: &mut impl ByteSink) -> Result<(), AllocFailure> {
     let n = input.len();
-    out.reserve(bound(n));
     let mut anchor = 0;
+    let mut pending = input;
     if n > MATCH_ROOM {
         let mut table = [0u32; 1 << HASH_BITS];
         let end = n - LAST_LITERALS;
         let mut i = 0;
         while i + MATCH_ROOM <= n {
-            let word = read4(input, i);
-            let slot = &mut table[hash(word)];
+            let Some(word) = read4(input, i) else { break };
+            let Some(slot) = table.get_mut(hash(word)) else { break };
             let mut from = slot.widen_to::<usize>();
             // Below 4 GiB: a page is below 2 GiB.
             *slot = i.truncate_to::<u32>();
-            if from < i && i - from <= MOST_OFFSET && read4(input, from) == word {
+            if from < i && i - from <= MOST_OFFSET && read4(input, from) == Some(word) {
                 let mut len = 4;
-                while i + len < end && input[from + len] == input[i + len] {
+                while i + len < end && input.get(from + len) == input.get(i + len) {
                     len += 1;
                 }
-                while i > anchor && from > 0 && input[i - 1] == input[from - 1] {
+                while i > anchor && from > 0 && input.get(i - 1) == input.get(from - 1) {
                     i -= 1;
                     from -= 1;
                     len += 1;
                 }
-                sequence(out, &input[anchor..i], Some((i - from, len)));
+                let Some(literals) = pending.get(..i - anchor) else { break };
+                let Some(rest) = input.get(i + len..) else { break };
+                sequence(out, literals, Some((i - from, len)))?;
+                pending = rest;
                 i += len;
                 anchor = i;
             } else {
@@ -96,7 +104,7 @@ pub fn compress<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) {
             }
         }
     }
-    sequence(out, &input[anchor..], None);
+    sequence(out, pending, None)
 }
 
 /// Why an LZ4 block could not be read.
@@ -108,7 +116,7 @@ fn read_length(input: &[u8], at: &mut usize, mut len: usize) -> Result<usize, Co
         loop {
             let byte = *input.get(*at).ok_or(Corrupt("a length past the block"))?;
             *at += 1;
-            len += usize::from(byte);
+            len = len.checked_add(usize::from(byte)).ok_or(Corrupt("a length past memory"))?;
             if byte != 255 {
                 break;
             }
@@ -119,38 +127,65 @@ fn read_length(input: &[u8], at: &mut usize, mut len: usize) -> Result<usize, Co
 
 /// The LZ4 block `input` into `out`, which it must fill exactly.
 pub fn decompress(input: &[u8], out: &mut [u8]) -> Result<(), Corrupt> {
-    let (mut i, mut o) = (0, 0);
+    walk(input, out.len(), Some(out))
+}
+
+/// Validate large declared output sizes before allocating the page. The same walk with
+/// an output slice also copies literals and expands matches.
+pub(crate) fn walk(input: &[u8], size: usize, mut output: Option<&mut [u8]>) -> Result<(), Corrupt> {
+    let (mut i, mut o) = (0usize, 0usize);
     loop {
         let token = *input.get(i).ok_or(Corrupt("a block that ends before its last literals"))?;
         i += 1;
         let lit = read_length(input, &mut i, usize::from(token >> 4))?;
-        let src = input.get(i..i + lit).ok_or(Corrupt("literals past the block"))?;
-        out.get_mut(o..o + lit).ok_or(Corrupt("literals past the page's size"))?.copy_from_slice(src);
-        i += lit;
-        o += lit;
+        let end = i.checked_add(lit).ok_or(Corrupt("literals past memory"))?;
+        let src = input.get(i..end).ok_or(Corrupt("literals past the block"))?;
+        let next = o.checked_add(lit).filter(|&n| n <= size).ok_or(Corrupt("literals past the page's size"))?;
+        if let Some(out) = output.as_deref_mut() {
+            out.get_mut(o..next).ok_or(Corrupt("literals past output"))?.copy_from_slice(src);
+        }
+        i = end;
+        o = next;
         if i == input.len() {
+            if lit < LAST_LITERALS && lit != size {
+                return Err(Corrupt("too few final literals"));
+            }
             break;
         }
-        let offset = input.get(i..i + 2).ok_or(Corrupt("an offset past the block"))?;
-        let offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
-        i += 2;
-        if offset == 0 || offset > o {
+        let end = i.checked_add(2).ok_or(Corrupt("an offset past the block"))?;
+        let Some(&[lo, hi]) = input.get(i..end) else {
+            return Err(Corrupt("an offset past the block"));
+        };
+        let offset = usize::from(u16::from_le_bytes([lo, hi]));
+        i = end;
+        let from = o.checked_sub(offset).ok_or(Corrupt("a match before the page's start"))?;
+        if offset == 0 {
             return Err(Corrupt("a match before the page's start"));
         }
-        let len = read_length(input, &mut i, usize::from(token & 15))? + 4;
-        if o + len > out.len() {
+        let len = read_length(input, &mut i, usize::from(token & 15))?.checked_add(4).ok_or(Corrupt("a match past memory"))?;
+        let next = o.checked_add(len).ok_or(Corrupt("a match past the page's size"))?;
+        if size.saturating_sub(o) < MATCH_ROOM || size.saturating_sub(next) < LAST_LITERALS {
             return Err(Corrupt("a match past the page's size"));
         }
-        if offset >= len {
-            out.copy_within(o - offset..o - offset + len, o);
-        } else {
-            for at in o..o + len {
-                out[at] = out[at - offset];
+        if let Some(out) = output.as_deref_mut() {
+            let page = out.get_mut(..next).ok_or(Corrupt("a match past output"))?;
+            if o > page.len() {
+                return Err(Corrupt("a match past output"));
+            }
+            let (history, dest) = page.split_at_mut(o);
+            let pattern = history.get(from..).ok_or(Corrupt("a match before the page's start"))?;
+            if offset >= len {
+                dest.copy_from_slice(pattern.get(..len).ok_or(Corrupt("a match past output"))?);
+            } else {
+                // Overlap repeats the offset bytes immediately preceding the match.
+                for (byte, &value) in dest.iter_mut().zip(pattern.iter().cycle()) {
+                    *byte = value;
+                }
             }
         }
-        o += len;
+        o = next;
     }
-    if o != out.len() {
+    if o != size {
         return Err(Corrupt("a block of fewer bytes than the page's size"));
     }
     Ok(())

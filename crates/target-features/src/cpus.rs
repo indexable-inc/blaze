@@ -23,8 +23,11 @@ pub struct Cpus {
 impl Cpus {
     /// The `target_feature`s of `cpu`, sorted; `None` for a name of no CPU of the target.
     pub fn features(&self, cpu: &str) -> Option<&'static [&'static str]> {
-        let at = self.names.binary_search_by(|(it, _)| (*it).cmp(cpu)).ok()?;
-        self.sets.get(usize::from(self.names[at].1)).copied()
+        let Ok(at) = self.names.binary_search_by(|(it, _)| (*it).cmp(cpu)) else {
+            return None;
+        };
+        let &(_, set) = self.names.get(at)?;
+        self.sets.get(usize::from(set)).copied()
     }
 
     /// Each CPU's name and the index of its features in [`Self::sets`], sorted by name.
@@ -40,12 +43,14 @@ impl Cpus {
 
 /// The CPUs of the target `triple`; `None` for a target blaze has no data of.
 pub fn of(triple: &str) -> Option<&'static Cpus> {
-    let at = table::TARGETS.binary_search_by(|(it, _)| (*it).cmp(triple)).ok()?;
-    Some(&table::TARGETS[at].1)
+    let Ok(at) = table::TARGETS.binary_search_by(|(it, _)| (*it).cmp(triple)) else {
+        return None;
+    };
+    table::TARGETS.get(at).map(|(_, cpus)| cpus)
 }
 
 /// A `-C target-cpu` that names no CPU blaze knows of the target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct UnknownCpu<'a> {
     pub triple: &'a str,
     pub cpu: &'a str,
@@ -95,14 +100,18 @@ mod tests {
         for (alias, cpu) in aliases {
             assert_eq!(super::features(darwin, alias), super::features(darwin, cpu), "{alias}");
         }
-        assert!(super::features(darwin, "apple-m4").unwrap().contains(&"sme"));
-        let error = super::features(darwin, "apple-m99").unwrap_err();
+        assert!(super::features(darwin, "apple-m4").is_ok_and(|set| set.contains(&"sme")));
+        let Err(error) = super::features(darwin, "apple-m99") else {
+            panic!("apple-m99 should be unknown");
+        };
         let unknown = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "{error}");
         assert!(unknown.contains("apple-m99") && unknown.contains(darwin), "{unknown}");
-        assert!(super::table::TARGETS.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(super::table::TARGETS.windows(2).all(|pair| matches!(pair, [a, b] if a.0 < b.0)));
         for (triple, cpus) in super::table::TARGETS {
-            assert!(cpus.names.is_sorted_by(|a, b| a.0 < b.0), "{triple}");
-            assert!(cpus.sets.iter().all(|it| it.is_sorted_by(|a, b| a < b)), "{triple}");
+            assert!(cpus.names.windows(2).all(|pair| matches!(pair, [a, b] if a.0 < b.0)), "{triple}");
+            for set in cpus.sets {
+                assert!(set.windows(2).all(|pair| matches!(pair, [a, b] if a < b)), "{triple}");
+            }
         }
     }
 }

@@ -1,0 +1,89 @@
+{
+  "crate": "blaze-bitflags",
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Remove disabled flags from the known-bit mask and name lookup.",
+      "mechanism": "Apply per-flag attributes to the metadata table and derive the constant mask and lookup from enabled entries. Exercise reserved bits, truncation, complement, containment and intersection in both declaration forms.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs",
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P1",
+      "summary": "Fix generated &= operator moving non-Copy flags through &mut",
+      "mechanism": "Updated bitflags! BitAndAssign expansion in crates/blaze-bitflags/src/lib.rs to operate in place without moving self out of &mut Self for non-Copy flag structs.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs",
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Replace the private bits! macro.",
+      "mechanism": "Implement Bits directly for the six unsigned integer types.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Stream flag names in the simulator oracle.",
+      "mechanism": "Iterate Set::iter_names directly instead of collecting a test Vec.",
+      "files": [
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H439",
+      "severity": "P2",
+      "summary": "Remove test std and fold __flags! into a shared arm of bitflags!.",
+      "mechanism": "Format into a fixed core::fmt::Write buffer. Render simulator diagnostics only on failure via Broke::oracle.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs",
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H503",
+      "severity": "P2",
+      "summary": "Remove bitflags! and its __private support module.",
+      "mechanism": "FlagBits supplies typed flag metadata for FlagSet<E, R>. An invariant marker prevents coercion between flag declarations. Implement const operations for all six unsigned widths and retain direct Flags implementations, including the non-Copy test case.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs",
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Zero-dependency flag sets with a shared Flags interface for iteration and formatting."
+  },
+  "conclusions": [
+    "H503 static review only. No macro_rules! definitions remain. crates/blaze-std/src/lib.rs:923 re-exports Bits, Flags, iter and parser. Follow up outside this crate on the string rewrite in crates/blaze-bstd-convert/src/catalog.rs:473, which still targets the deleted blaze_bitflags::bitflags macro. The stale bitflags! package description in crates/blaze-bitflags/Cargo.toml also remains out of scope.",
+    "H472 Static review only. Reviewed mask and unknown-bit semantics including cfg-disabled constants. No builds, checks or tests ran.",
+    "Bitflags macro expansions including non-Copy BitAndAssign verified in H49 (#3909); zero P0/P1 defects remain (#3935).",
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    "H234 Static Stage-0 review found no issues. Flag names print in declaration order before residual bits, and test calls match blaze-sim on origin/main.",
+    "H260 Static audit found no listed Stage-0 calls or flag masking defects. Added coverage of strict conversion, truncation and residual iteration for every u8 pattern. Tests not run.",
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. The flag macros and iterators required no changes under the six safety rules.",
+    "H376 static review only. Keep the exported bitflags! API and __flags! because downstream expansions invoke both macros.",
+    "H408 Static review found no production Vec, Frame types or panicking entry points. crates/blaze-std/src/lib.rs re-exports bitflags! and __flags! through bstd::bitflags. crates/blaze-bstd-convert/src/catalog.rs rewrites bitflags::bitflags to blaze_bitflags::bitflags. Both expansion forms call $crate::__flags!. No private macros remain.",
+    "H439 Static search found no external __flags! calls or direct workspace Rust invocations of bitflags! outside its crate. Converted source requires the public macro. No build script, separate tests or registry dependencies.",
+    "H523 LLM-first whole-port audit: already clean across all metrics (0 glob imports, 0 unwrap/expect, 0 numeric as casts, 0 allows, 0 finite-enum wildcards). Static review only; no builds or tests run."
+  ],
+  "edition_2026_11_ready": true,
+  "edition_blockers": []
+}

@@ -51,14 +51,25 @@ impl<'a> Failed<'a> {
     /// The failure as a record of its own: blaze-expand's expansion record
     /// ([`crate::record::EXPANSION_SCHEMA`], the one encoding of a [`Diagnostic`]) of an
     /// expansion holding this diagnostic and its note table, no tokens. Equal failures write
-    /// equal bytes.
+    /// equal bytes. If the token writer ever rejects an empty stream, return
+    /// its diagnostic as invalid record bytes so readers reject the entry.
     pub fn write_record<'b>(&self, arena: Arena<'b>) -> RecordBytes<'b> {
         let mut expansion = Expansion::new_in(arena.alloc());
         expansion.notes.extend_from_slice(self.notes);
         expansion.diagnostics.push(self.diagnostic);
-        expansion
-            .write_record(arena, &crate::OriginMaps::NONE)
-            .expect("a failure's expansion holds no token, so no origin needs a source")
+        match expansion.write_record(arena, &crate::OriginMaps::NONE) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let mut bytes = RecordBytes::new_in(arena.alloc());
+                bytes.extend_from_slice(b"Failed to encode empty expansion: ");
+                let mut message = crate::literal::Buf::new_in(arena.alloc());
+                match fmt::Write::write_fmt(&mut message, format_args!("{error}")) {
+                    Ok(()) => bytes.extend_from_slice(message.as_str().as_bytes()),
+                    Err(fmt::Error) => bytes.extend_from_slice(b"token record error exceeded diagnostic limit"),
+                }
+                bytes
+            }
+        }
     }
 
     /// A failure read back from [`Failed::write_record`]'s bytes (16-aligned, as every
@@ -90,7 +101,8 @@ impl<'a> Failed<'a> {
         };
         match at {
             Some(TokenOrigin::Input(i)) => Some(i),
-            _ => None,
+            Some(TokenOrigin::AttrArgs(_) | TokenOrigin::Def(_) | TokenOrigin::Params(_) | TokenOrigin::Made(_))
+            | None => None,
         }
     }
 }
@@ -162,9 +174,57 @@ impl fmt::Display for Failed<'_> {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-    use super::*;
-    use std::string::ToString;
+    extern crate alloc;
+    use self::alloc::string::ToString;
+    use super::{Diagnostic, Expansion, Failed, RecordColumn, RecordError, TokenOrigin};
+
+    #[test]
+    fn crossed_invisible_groups_cannot_be_restored_or_projected() {
+        use crate::tokens::{Ctx, Delim, Edition, TokenKind, TokenStream, Transparency};
+        let arena = blaze_own::testing::arena();
+        let mut stream = TokenStream::new_in(arena.alloc());
+        let ctx = Ctx::root(Edition::E2024);
+        for kind in [
+            TokenKind::Open(Delim::Paren), TokenKind::Open(Delim::Invisible),
+            TokenKind::Close(Delim::Paren), TokenKind::Close(Delim::Invisible),
+        ] {
+            crate::ok(stream.push(kind, "", ctx));
+        }
+        let bytes = stream.write_record(arena.alloc());
+        assert_eq!(stream.close_of(0), None);
+        assert_eq!(stream.close_of(1), None);
+        let place = blaze_format::Aligned::copy_from(&bytes);
+        assert!(matches!(TokenStream::read_record(&place, arena.alloc()),
+            Err(RecordError::Invalid { column: RecordColumn::Tokens, at: 8, .. })));
+        let origins = [TokenOrigin::Made(Transparency::Transparent); 4];
+        assert!(matches!(crate::token_record(arena, &stream, &origins, &crate::OriginMaps::NONE),
+            Err(crate::TokenRecordError::Group { token: 2, .. })));
+    }
+
+    #[test]
+    fn equal_token_counts_do_not_prove_the_same_expansion() {
+        use crate::tokens::{Ctx, Edition, Transparency};
+        let arena = blaze_own::testing::arena();
+        let mut expansion = Expansion::new_in(arena.alloc());
+        let name = "projection_witness";
+        crate::ok(expansion.tokens.ident(name, Ctx::root(Edition::E2024)));
+        expansion.origins.push(TokenOrigin::Made(Transparency::Transparent));
+        let mut bytes = crate::ok(expansion.write_record(arena, &crate::OriginMaps::NONE));
+        let place = blaze_format::Aligned::copy_from(&bytes);
+        crate::ok(Expansion::read_record(&place, arena.alloc()));
+        let asked = crate::kept::Asked::new_in(arena.alloc());
+        let mut entry = crate::ok(crate::kept::write_entry(arena, &asked, &expansion, &crate::OriginMaps::NONE));
+        crate::ok(crate::ok(crate::kept::KeptEntry::open(&entry)).expansion(arena.alloc()));
+        let at = crate::some(entry.windows(name.len()).position(|s| s == name.as_bytes()));
+        entry[at] = b'x';
+        assert!(matches!(crate::ok(crate::kept::KeptEntry::open(&entry)).expansion(arena.alloc()),
+            Err(RecordError::Invalid { column: RecordColumn::Tokens, .. })));
+        let at = crate::some(bytes.windows(name.len()).position(|s| s == name.as_bytes()));
+        bytes[at] = b'x';
+        let place = blaze_format::Aligned::copy_from(&bytes);
+        assert!(matches!(Expansion::read_record(&place, arena.alloc()),
+            Err(RecordError::Invalid { column: RecordColumn::Tokens, .. })));
+    }
 
     /// A call no rule matches keeps the matcher's words past its expansion: what the closest
     /// rule expected, the token it found, and where in the call's input (rule 19). Expected
@@ -175,10 +235,10 @@ mod tests {
         let erased = blaze_own::Erased::new(&inline);
         let bump = erased.bump();
         let mut expansion = Expansion::new_in(bump.alloc());
-        let expected = expansion.note("`$cx:tt :`").expect("a note");
-        let token = expansion.note(")").expect("a note");
+        let expected = crate::ok(expansion.note("`$cx:tt :`"));
+        let token = crate::ok(expansion.note(")"));
         expansion.diagnostics.push(Diagnostic::NoRuleMatched { rules: 1, closest: None, token: Some(token), expected, at: Some(TokenOrigin::Input(3)) });
-        let failed = Failed::of(&expansion, bump).expect("an error diagnostic is a failure");
+        let failed = crate::some(Failed::of(&expansion, bump));
         drop(expansion);
         let shown = failed.to_string();
         assert!(shown.contains("the closest expected `$cx:tt :` and found `)`"), "{shown}");
@@ -195,14 +255,14 @@ mod tests {
         let erased = blaze_own::Erased::new(&inline);
         let bump = erased.bump();
         let mut expansion = Expansion::new_in(arena.alloc());
-        let expected = expansion.note("`)`").expect("a note");
-        let token = expansion.note("x").expect("a note");
+        let expected = crate::ok(expansion.note("`)`"));
+        let token = crate::ok(expansion.note("x"));
         expansion.diagnostics.push(Diagnostic::NoRuleMatched { rules: 3, closest: Some(1), token: Some(token), expected, at: Some(TokenOrigin::Input(4)) });
-        let failed = Failed::of(&expansion, bump).expect("an error diagnostic is a failure");
+        let failed = crate::some(Failed::of(&expansion, bump));
         let bytes = failed.write_record(arena);
         // The record is read in place, 16-aligned: copy it to an aligned buffer first.
         let place = blaze_format::Aligned::copy_from(&bytes);
-        let back = Failed::read_record(&place, bump).expect("its own record reads back");
+        let back = crate::ok(Failed::read_record(&place, bump));
         assert_eq!(back, failed);
         assert_eq!(back.to_string(), failed.to_string());
         assert_eq!(failed.write_record(arena)[..], bytes[..], "equal failures write equal bytes");

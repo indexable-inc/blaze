@@ -20,6 +20,7 @@
 //! fixture cost: a cfg atom more is another key, not made
 //! ```
 
+use crate::test_assert::Must;
 use super::toolchain_store;
 
 use std::process::{Command, Stdio};
@@ -51,7 +52,7 @@ const CHILD_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn user() -> &'static UserCrate<'static> {
     let files: &'static [(String, String)] = Vec::leak(vec![("/hello-world/src/main.rs".to_string(), MAIN.to_string())]);
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     Box::leak(Box::new(UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files, edition, panic: blaze_build::Panic::Unwind }))
 }
 
@@ -115,7 +116,7 @@ fn fixture_cost_child() {
 fn a_fresh_process_reads_the_world_an_earlier_one_made() {
     // The first: this process, which makes the world if no binary made it before.
     let first = world();
-    let exe = std::env::current_exe().expect("this test binary's path");
+    let exe = std::env::current_exe().must("this test binary's path");
     let mut child = Command::new(&exe)
         .args(["--exact", "fixture_cost_child", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
@@ -125,16 +126,16 @@ fn a_fresh_process_reads_the_world_an_earlier_one_made() {
         .unwrap_or_else(|e| panic!("starting {}: {e}", exe.display()));
     let deadline = Instant::now() + CHILD_TIMEOUT;
     loop {
-        match child.try_wait().expect("the child's status") {
+        match child.try_wait().must("the child's status") {
             Some(_) => break,
             None if Instant::now() >= deadline => {
-                child.kill().expect("killing the child");
+                child.kill().must("killing the child");
                 panic!("the child `fixture_cost_child` did not finish in {CHILD_TIMEOUT:?}: a world read is well under a second");
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     }
-    let out = child.wait_with_output().expect("the child's output");
+    let out = child.wait_with_output().must("the child's output");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "the child failed ({}):\n{stdout}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
     // The harness prints `test fixture_cost_child ... ` before the child's own line with no
@@ -157,14 +158,14 @@ fn a_changed_key_makes_the_world_again() {
     // empty store's.
     let made = world();
     let alloc = blaze_own::testing::heap().alloc();
-    let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf_dir())).expect("the toolchain shelf")));
-    let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user(), tc).expect("the program's crates")));
+    let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf_dir())).must("the toolchain shelf")));
+    let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user(), tc).must("the program's crates")));
     let crates: &'static [CrateInput<'static>] = Vec::leak(inputs.crates());
     let toolchain = match toolchain_only(crates) {
         Ok(tc) => tc,
         Err(e) => panic!("the toolchain's crates: {e}"),
     };
-    let build_id = bstd::host::build_id_self().expect("the test binary's linker build id");
+    let build_id = bstd::host::build_id_self().must("the test binary's linker build id");
     let build_id = build_id.as_bytes();
 
     let key = world_key(PINNED, build_id, toolchain);
@@ -177,7 +178,7 @@ fn a_changed_key_makes_the_world_again() {
     assert!(found, "the world just made is not found under its key");
 
     // One atom more in core's cfg: an input of every record of core and of all above it.
-    let core = toolchain.iter().position(|c| c.name == "core").expect("the toolchain holds core");
+    let core = toolchain.iter().position(|c| c.name == "core").must("the toolchain holds core");
     let mut cfg: Vec<(&'static str, Option<&'static str>)> = toolchain[core].cfg.to_vec();
     cfg.push(("blaze_fixture_cost_control", None));
     let mut moved: Vec<CrateInput<'static>> = toolchain

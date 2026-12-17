@@ -73,6 +73,10 @@ pub enum WireError {
     Long { len: u64 },
     /// A run-wire message ([`run`]) of another run schema.
     RunSchema { said: u64 },
+    /// A tier-up message of another schema.
+    TierUpSchema { said: u64 },
+    /// A hot-patch reply of another schema.
+    HotPatchSchema { said: u64 },
 }
 
 impl fmt::Display for WireError {
@@ -90,7 +94,8 @@ impl fmt::Display for WireError {
             WireError::Left { at } => write!(f, "byte {at}: bytes after the message"),
             WireError::Schema { said } => write!(
                 f,
-                "a message of schema {said}; this launcher protocol is schema {SCHEMA}"
+                "unsupported schema {said} (launcher patch schema {SCHEMA}, record layout {})",
+                crate::record::LAYOUT
             ),
             WireError::Long { len } => {
                 write!(f, "a message of {len} bytes, longer than {LONGEST_FRAME}")
@@ -99,6 +104,16 @@ impl fmt::Display for WireError {
                 f,
                 "a run-wire message of schema {said}; this run wire (blaze run and its program) is schema {}",
                 run::RUN_SCHEMA
+            ),
+            WireError::TierUpSchema { said } => write!(
+                f,
+                "tier-up schema {said}, expected {}",
+                tier_up::TIER_UP_SCHEMA
+            ),
+            WireError::HotPatchSchema { said } => write!(
+                f,
+                "hot-patch reply schema {said}, expected {}",
+                hot_patch::HOT_PATCH_SCHEMA
             ),
         }
     }
@@ -218,7 +233,7 @@ impl<'a, T: Listed<'a>> List<'a, T> {
         for _ in 0..count {
             T::read(from)?;
         }
-        Ok(List { repr: Repr::Wire { items: from.since(start), count } })
+        Ok(List { repr: Repr::Wire { items: from.checked_since(start)?, count } })
     }
 }
 
@@ -508,11 +523,13 @@ impl<'a> Ask<'a> {
         let ask = match from.text()? {
             "Hello" => {
                 // A map of 7, or of 5 from a launcher that says neither `holds` nor `running`.
-                let fields = match from.clone().map(7, "Hello, a map of 7") {
-                    Ok(()) => 7,
-                    Err(_) => 5,
+                let at = from.at();
+                let want = "Hello, a map of 5 or 7";
+                let extended = match from.map_len(want)? {
+                    5 => false,
+                    7 => true,
+                    _ => return Err(WireError::Type { at, want }),
                 };
-                from.map(fields, "Hello, a map of 5 or 7")?;
                 from.key("os")?;
                 let at = from.at();
                 let os = match from.text()? {
@@ -531,24 +548,24 @@ impl<'a> Ask<'a> {
                 };
                 from.key("page")?;
                 let page = from.uint32("a page size past 32 bits")?;
-                let holds = match fields {
-                    7 => {
+                let holds = match extended {
+                    true => {
                         from.key("holds")?;
                         match from.null() {
                             true => None,
                             false => Some(id32(&mut from, "a start image's check word is 32 bytes")?),
                         }
                     }
-                    _ => None,
+                    false => None,
                 };
                 from.key("program")?;
                 let program = ProgramId(id32(&mut from, "a program id is 32 bytes")?);
-                let running = match fields {
-                    7 => {
+                let running = match extended {
+                    true => {
                         from.key("running")?;
                         from.bool()?
                     }
-                    _ => false,
+                    false => false,
                 };
                 Ask::Hello { program, pid, arch, os, page, holds, running }
             }
@@ -773,14 +790,16 @@ impl<'a> Tell<'a> {
 /// frame took, or `None` while the frame is not all here. A length past [`LONGEST_FRAME`] is
 /// refused before a byte of the item is waited for.
 pub fn split(bytes: &[u8]) -> Result<Option<(&[u8], usize)>, WireError> {
-    let Some((len, rest)) = bytes.split_first_chunk::<4>() else {
+    let [a, b, c, d, ..] = bytes else {
         return Ok(None);
     };
-    let len = u32::from_be_bytes(*len);
+    let len = u32::from_be_bytes([*a, *b, *c, *d]);
     if len > LONGEST_FRAME {
         return Err(WireError::Long { len: u64::from(len) });
     }
-    Ok(rest.get(..len as usize).map(|item| (item, 4 + len as usize)))
+    let len = crate::index(len);
+    let end = len.checked_add(4).ok_or(WireError::Long { len: crate::wide(len) })?;
+    Ok(bytes.get(4..end).map(|item| (item, end)))
 }
 
 /// One frame onto the end of `out`: the length, then `{id, body, schema}` with `body` writing
@@ -800,13 +819,25 @@ fn frame<O: Bytes>(
     body(&mut to);
     to.text("schema");
     to.uint(u64::from(SCHEMA));
-    let bytes = out.as_mut_slice();
-    let len = (bytes.len() - start - 4) as u64;
-    if len > u64::from(LONGEST_FRAME) {
+    finish_frame(out, start, LONGEST_FRAME)
+}
+
+/// Patch only the newly appended frame. Roll it back on a missing prefix or oversized item.
+fn finish_frame<O: Bytes>(out: &mut O, start: usize, limit: u32) -> Result<(), WireError> {
+    let Some(frame) = out.as_mut_slice().get_mut(start..).filter(|frame| frame.len() >= 4) else {
         out.truncate(start);
-        return Err(WireError::Long { len });
-    }
-    bytes[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+        return Err(WireError::Short { at: start });
+    };
+    let (prefix, item) = frame.split_at_mut(4);
+    let len = match u32::try_from(item.len()) {
+        Ok(len) if len <= limit => len,
+        Ok(_) | Err(_) => {
+            let len = crate::wide(item.len());
+            out.truncate(start);
+            return Err(WireError::Long { len });
+        }
+    };
+    prefix.copy_from_slice(&len.to_be_bytes());
     Ok(())
 }
 
@@ -821,7 +852,7 @@ fn variant<O: Bytes>(to: &mut Writer<'_, O>, name: &str, fields: usize) {
 /// map's last entry and is checked before a byte of the body is taken for a field, so a
 /// message of another schema is refused as that and not as a malformed body.
 fn envelope(item: &[u8]) -> Result<(u64, Reader<'_>), WireError> {
-    let mut from = Reader::new(item);
+    let mut from = Reader::frame(item)?;
     from.map(3, "a message, a map of 3")?;
     from.key("id")?;
     let id = from.uint()?;
@@ -857,7 +888,8 @@ fn tier(from: &mut Reader<'_>) -> Result<Tier, WireError> {
 /// A byte string of exactly 32 bytes.
 fn id(from: &mut Reader<'_>, what: &'static str) -> Result<[u8; 32], WireError> {
     let at = from.at();
-    <[u8; 32]>::try_from(from.bytes()?).map_err(|_| WireError::Range { at, what })
+    let Ok(value) = <[u8; 32]>::try_from(from.bytes()?) else { return Err(WireError::Range { at, what }) };
+    Ok(value)
 }
 
 /// [`id`], under the name the decoders use where `id` is the message's.

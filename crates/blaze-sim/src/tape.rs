@@ -13,9 +13,11 @@
 use core::alloc::Allocator;
 use core::ops::Range;
 use blaze_own::spin::{SpinMutex, SpinMutexOpts, Yield};
+use blaze_own::{Alloc, DropWith, cap::Vec as CapVec, replace_linear};
 use blaze_rng::SplitMix64;
 
 use crate::Root;
+use crate::board::{at, u64_of};
 
 /// One choice a case made, in canonical form.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,16 +40,11 @@ pub struct Span {
 impl Span {
     /// The positions of a record's `choices` the span covers: `choices[span.range()]` is
     /// what was drawn for it.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    #[expect(
-        blaze::as_cast,
-        reason = "a span's ends are `u32` counts of choices, and a `usize` holds every `u32` on every target blaze builds for"
-    )]
     pub fn range(&self) -> Range<usize> {
-        self.start as usize..self.end as usize
+        at(self.start)..at(self.end)
     }
 }
 
@@ -93,7 +90,6 @@ pub struct RecordIn<A: Allocator> {
 
 impl Record {
     /// Empty, in the test root, allocating nothing.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::nonblocking]
     pub fn new() -> Record {
@@ -121,47 +117,85 @@ impl<A: Allocator + Clone> RecordIn<A> {
 }
 
 impl<A: Allocator> RecordIn<A> {
+    /// Given tapes and shrink candidates have a calm tail. Guided mutations
+    /// can have a seeded tail and validate just the prefix instead.
+    pub(crate) fn check_replay(&self, prefix: &[u64]) -> Result<(), &'static str> {
+        self.check_prefix(prefix)?;
+        if let Some(tail) = self.choices.as_slice().get(prefix.len()..) {
+            for choice in tail {
+                if choice.value != 0 {
+                    return Err("blaze-sim: nonzero choice past the end of a calm replay");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A driver must return the choices of its pending proposal, including the
+    /// exact number of lowered and unused values when a mutation changes shape.
+    pub(crate) fn check_prefix(&self, prefix: &[u64]) -> Result<(), &'static str> {
+        let mut lowered = 0usize;
+        let mut remaining = prefix;
+        for choice in self.choices.as_slice() {
+            let Some((&value, rest)) = remaining.split_first() else { break };
+            remaining = rest;
+            lowered += usize::from(value > choice.most);
+            if choice.value != value.min(choice.most) {
+                return Err("blaze-sim: replay value changed");
+            }
+        }
+        if self.clamped != count(lowered) {
+            return Err("blaze-sim: incorrect clamped count");
+        }
+        if self.unused != count(remaining.len()) {
+            return Err("blaze-sim: incorrect unused count");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn significant_choices(&self) -> &[Choice] {
+        let mut choices = self.choices.as_slice();
+        while let Some((last, rest)) = choices.split_last() {
+            if last.value != 0 {
+                break;
+            }
+            choices = rest;
+        }
+        choices
+    }
+
     /// The values of `choices`, trailing zeros cut, into `out` (cleared first), a list in the
     /// caller's allocator.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn values_in<B: Allocator>(&self, out: &mut blaze_own::Vec<u64, B>) {
         out.clear();
-        let mut kept = self.choices.len();
-        while kept > 0 && self.choices[kept - 1].value == 0 {
-            kept -= 1;
+        for choice in self.significant_choices() {
+            out.push(choice.value);
         }
-        if let Some(slice) = self.choices.get(..kept) {
-            let mut i = 0;
-            while i < slice.len() {
-                out.push(slice[i].value);
-                i += 1;
-            }
+    }
+
+    #[blaze::nonblocking(trusted = "Clearing and refilling the usize RawParts buffer only copies recorded values using the supplied allocator")]
+    pub(crate) fn values_cap(&self, out: &mut CapVec<u64>) using alloc: Alloc<'_> {
+        out.clear();
+        let choices = self.significant_choices();
+        out.reserve(choices.len());
+        for choice in choices {
+            out.push(choice.value);
         }
     }
 
     /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
     /// caller outside the crate (blaze-std simtest/drawn.rs) moves to `values_in`.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn values_into(&self, out: &mut Vec<u64>) {
         out.clear();
-        let mut kept = self.choices.len();
-        while kept > 0 && self.choices[kept - 1].value == 0 {
-            kept -= 1;
-        }
-        if let Some(slice) = self.choices.get(..kept) {
-            let mut i = 0;
-            while i < slice.len() {
-                out.push(slice[i].value);
-                i += 1;
-            }
+        for choice in self.significant_choices() {
+            out.push(choice.value);
         }
     }
 }
 
 impl Default for Record {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::nonblocking]
     fn default() -> Record {
@@ -243,15 +277,17 @@ const MOST_STOP_ONE_IN: u64 = 16;
 /// The tape's state behind its lock, in the test root.
 struct State {
     /// The prefix values not yet handed out, in reverse: the next is the last, popped as drawn.
-    prefix: blaze_own::Vec<u64, Root>,
+    prefix: CapVec<u64>,
     tail: Tail,
     most_choices: u32,
-    choices: blaze_own::Vec<Choice, Root>,
-    spans: blaze_own::Vec<Span, Root>,
+    choices: CapVec<Choice>,
+    spans: CapVec<Span>,
+    /// A reset can reuse the index of a span whose body is still running.
+    span_epoch: u64,
     /// Indices into `spans` of the spans still open, innermost last.
-    open: blaze_own::Vec<usize, Root>,
-    notes: blaze_own::Vec<Note, Root>,
-    reached: blaze_own::Vec<&'static str, Root>,
+    open: CapVec<usize>,
+    notes: CapVec<Note>,
+    reached: CapVec<&'static str>,
     discarded: bool,
     overran: bool,
     clamped: u32,
@@ -261,6 +297,18 @@ struct State {
     shaping: crate::shape::Shaping,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        let alloc = crate::root_alloc();
+        replace_linear(&mut self.prefix, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.choices, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.spans, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.open, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.notes, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.reached, CapVec::new()).drop_with(alloc);
+    }
+}
+
 impl State {
     /// Choices drawn so far; never more than `most_choices`, so it fits a `u32` (and saturates
     /// if it did not).
@@ -268,13 +316,16 @@ impl State {
         count(self.choices.len())
     }
 
+    #[blaze::nonblocking(trusted = "The usize RawParts buffers reset in memory and only the prefix grows in the test root")]
     fn start(&mut self, prefix: &[u64], tail: Tail) {
+        // Only equality across a live span matters, never the ordering of epochs.
+        self.span_epoch = self.span_epoch.wrapping_add(1);
         self.prefix.clear();
-        self.prefix.reserve(prefix.len());
-        let mut i = prefix.len();
-        while i > 0 {
-            i -= 1;
-            self.prefix.push(prefix[i]);
+        with alloc = crate::root_alloc() {
+            self.prefix.reserve(prefix.len().min(4096));
+            for &value in prefix.iter().rev() {
+                self.prefix.push(value);
+            }
         }
         self.tail = tail;
         self.choices.clear();
@@ -295,7 +346,7 @@ impl State {
     fn next_given(&mut self, most: u64) -> Option<u64> {
         let given = self.prefix.pop()?;
         if given > most {
-            self.clamped += 1;
+            self.clamped = self.clamped.saturating_add(1);
             Some(most)
         } else {
             Some(given)
@@ -304,7 +355,6 @@ impl State {
 }
 
 /// A length as a `u32` count, saturating.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -317,16 +367,12 @@ fn count(len: usize) -> u32 {
 }
 
 /// The stop rule of a list of `min..=max` elements: past `min` it ends once in this many turns,
-/// half its free room plus one, at most [`MOST_STOP_ONE_IN`]. `min <= max`.
-#[blaze::pure]
+/// half its free room plus one, clamped to `2..=MOST_STOP_ONE_IN`. A denominator of one
+/// would make the last element unreachable when there is room for just one more.
 #[blaze::noalloc]
 #[blaze::nonblocking]
-#[expect(
-    blaze::as_cast,
-    reason = "a count of elements, `usize` to `u64`, widens on every target blaze builds"
-)]
 pub(crate) fn list_stop_one_in(min: usize, max: usize) -> u64 {
-    (((max - min) / 2 + 1) as u64).min(MOST_STOP_ONE_IN)
+    u64_of(max.saturating_sub(min) / 2 + 1).clamp(2, MOST_STOP_ONE_IN)
 }
 
 /// The lock a tape's handles share. It is only ever tried: a second draw while one is under way
@@ -340,11 +386,12 @@ struct OnlyTried;
 
 impl Yield for OnlyTried {
     fn yield_now(&self) {
-        unreachable!("the tape's lock waited: it is only ever tried (`Tape::with`)")
+        core::hint::spin_loop();
     }
 }
 
 /// The handle every part of a case draws from. `Clone` is the same tape.
+/// Concurrent draws panic to report a nondeterministic test case.
 #[derive(Clone)]
 pub struct Tape {
     state: Shared,
@@ -368,37 +415,30 @@ impl core::fmt::Debug for Tape {
 }
 
 /// `SplitMix64::unit_f64`'s scale: the high `UNIT_BITS` bits of a draw over `2^UNIT_BITS`.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: an integer below 2^53, and 2^53 itself, made into the `f64` of the same value, which is exact"
-)]
 fn unit(bits: u64) -> f64 {
-    bits as f64 * (1.0 / (1u64 << UNIT_BITS) as f64)
+    // Reassemble the 53-bit draw from two exactly representable integers.
+    let [a, b, c, d, e, f, g, h] = bits.to_le_bytes();
+    let lo = f64::from(u32::from_le_bytes([a, b, c, d]));
+    let hi = f64::from(u32::from_le_bytes([e, f, g, h]));
+    (hi * 4_294_967_296.0 + lo) * (1.0 / 9_007_199_254_740_992.0)
 }
 
 impl Tape {
     /// The most choices a case draws by default.
     pub const MOST_CHOICES: u32 = 1 << 20;
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "blaze-sim sits below blaze-core and cannot name blaze_core::lock; the lock is only ever tried, never waited for"
-    )]
-    #[expect(
-        blaze::std_use,
-        reason = "bstd's named `Lock` is not in this tree and blaze-sim sits below blaze-core; the lock is only ever tried, never waited for, so it neither blocks nor needs a deadline"
-    )]
     fn make(prefix: &[u64], tail: Tail, most_choices: u32, recording: Recording) -> Tape {
         let root = Root::default();
         let mut state = State {
-            prefix: blaze_own::Vec::with_capacity_in(prefix.len(), root),
+            prefix: CapVec::new(),
             tail: Tail::Calm,
             most_choices,
-            choices: blaze_own::Vec::new_in(root),
-            spans: blaze_own::Vec::new_in(root),
-            open: blaze_own::Vec::new_in(root),
-            notes: blaze_own::Vec::new_in(root),
-            reached: blaze_own::Vec::new_in(root),
+            choices: CapVec::new(),
+            spans: CapVec::new(),
+            span_epoch: 0,
+            open: CapVec::new(),
+            notes: CapVec::new(),
+            reached: CapVec::new(),
             discarded: false,
             overran: false,
             clamped: 0,
@@ -425,7 +465,6 @@ impl Tape {
     /// A recorded tape: hands out `prefix` (each value lowered to fit its draw), then `tail`.
     /// The draw after `most_choices` choices sets `overran` and panics, naming the bound and the
     /// label.
-    #[blaze::pure]
     #[blaze::nonblocking]
     #[expect(
         blaze::constant_argument,
@@ -437,21 +476,18 @@ impl Tape {
 
     /// A tape outside a check: the seed's stream, exactly `SplitMix64::new(seed)`'s, and not
     /// recorded (no choices, spans, notes or bound are kept).
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn seeded(seed: u64) -> Tape {
         Tape::make(&[], Tail::Seeded(SplitMix64::new(seed)), u32::MAX, Recording::Skipped)
     }
 
     /// Recorded, every draw calm: `new(&[], Tail::Calm, MOST_CHOICES)`.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn calm() -> Tape {
         Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES)
     }
 
     /// Recorded: `new(values, Tail::Calm, MOST_CHOICES)`.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn replay(values: &[u64]) -> Tape {
         Tape::new(values, Tail::Calm, Tape::MOST_CHOICES)
@@ -540,7 +576,9 @@ impl Tape {
                 },
             };
             if recording == Recording::Kept {
-                state.choices.push(Choice { value, most, label });
+                with alloc = crate::root_alloc() {
+                    state.choices.push(Choice { value, most, label });
+                }
             }
             #[cfg(feature = "edge-first")]
             state.shaping.drew(Choice { value, most, label });
@@ -562,8 +600,10 @@ impl Tape {
     pub fn finish<A: Allocator>(&self, into: &mut RecordIn<A>) {
         self.with(FINISH, |state| {
             let end = state.drawn();
-            for &open in &state.open {
-                state.spans[open].end = end;
+            for &open in state.open.iter() {
+                if let Some(span) = state.spans.get_mut(open) {
+                    span.end = end;
+                }
             }
             state.open.clear();
             into.choices.clear();
@@ -589,14 +629,11 @@ impl Tape {
     }
 
     /// The high half of a draw: `SplitMix64::next_u32`.
-    #[expect(
-        blaze::discarded_error,
-        reason = "the high half of a `u64` always fits a `u32`: there is no error to drop"
-    )]
     pub fn next_u32(&self, label: &'static str) -> u32 {
         let high = self.draw(label, u64::from(u32::MAX), |r| r >> u32::BITS);
-        // The draw's bound is `u32::MAX`, so it always fits and nothing is clamped.
-        u32::try_from(high).unwrap_or(u32::MAX)
+        // The draw's bound is `u32::MAX`, so the upper four bytes are zero.
+        let [a, b, c, d, ..] = high.to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
     }
 
     /// Below `n`, 0 when `n` is 0 (which still draws, as `SplitMix64::below` does); calm is 0.
@@ -605,12 +642,8 @@ impl Tape {
     }
 
     /// `below` for an index into something `len` long; calm is 0.
-    #[expect(
-        blaze::as_cast,
-        reason = "a length widened from `usize` to `u64` for the draw, and the draw, below that length, back to `usize`, where it fits"
-    )]
     pub fn index(&self, len: usize, label: &'static str) -> usize {
-        self.below(len as u64, label) as usize
+        usize::try_from(self.below(u64_of(len), label)).unwrap_or(len.saturating_sub(1))
     }
 
     /// In `start..end`, or `start` when the range is empty; calm is `start`.
@@ -674,43 +707,47 @@ impl Tape {
             let len = rest.len();
             // The low `len` bytes all ones: the most a draw of `len` bytes is.
             let mut ones = [0u8; WORD];
-            ones[..len].fill(u8::MAX);
+            for byte in ones.iter_mut().take(len) {
+                *byte = u8::MAX;
+            }
             let mask = u64::from_le_bytes(ones);
-            rest.copy_from_slice(&self.draw(label, mask, |r| r & mask).to_le_bytes()[..len]);
+            let bytes = self.draw(label, mask, |r| r & mask).to_le_bytes();
+            for (dst, src) in rest.iter_mut().zip(bytes) {
+                *dst = src;
+            }
         }
     }
 
     /// `items` in an order of the tape's (Fisher-Yates, from the back). Each choice is how far
     /// the element at `at` moves, so calm leaves the order alone.
-    #[expect(
-        blaze::as_cast,
-        reason = "an index widened from `usize` to `u64` for the draw, and the draw, at most that index, back to `usize`, where it fits"
-    )]
     pub fn shuffle<T>(&self, items: &mut [T], label: &'static str) {
         #[cfg(test)]
         {
             if self.plant == Plant::ShuffleFromFront {
                 for at in 1..items.len() {
-                    let reach = at as u64;
+                    let reach = u64_of(at);
                     let moved = self.draw(label, reach, |r| reach - r % (reach + 1));
-                    items.swap(at, at - moved as usize);
+                    let moved = usize::try_from(moved).unwrap_or(at);
+                    items.swap(at, at - moved);
                 }
                 return;
             }
         }
         for at in (1..items.len()).rev() {
-            let reach = at as u64;
+            let reach = u64_of(at);
             let moved = self.draw(label, reach, |r| reach - r % (reach + 1));
-            let other = at - moved as usize;
+            let moved = usize::try_from(moved).unwrap_or(at);
+            let other = at - moved;
             #[cfg(test)]
             let other =
-                if self.plant == Plant::ShuffleSwapsWithValue { moved as usize } else { other };
+                if self.plant == Plant::ShuffleSwapsWithValue { moved } else { other };
             items.swap(at, other);
         }
     }
 
     /// `body`'s draws as one span. The lock is held only to note the start and the end, never
-    /// while `body` runs; a span `body` leaves by a panic stays open until `finish` closes it.
+    /// while `body` runs. A panic leaves the span open until its enclosing span ends or
+    /// `finish` closes it.
     #[expect(
         blaze::parallel_collections,
         reason = "`open` is not kept the length of `spans`: it is the stack of the spans still open, each an index into `spans`, pushed as a span opens and popped as it closes"
@@ -719,23 +756,35 @@ impl Tape {
         if self.recording == Recording::Skipped {
             return body(self);
         }
-        self.with(label, |state| {
+        let (epoch, depth, index) = self.with(label, |state| {
             let start = state.drawn();
-            state.open.push(state.spans.len());
-            state.spans.push(Span { label, start, end: start });
+            let index = state.spans.len();
+            let depth = state.open.len();
+            with alloc = crate::root_alloc() {
+                state.open.push(index);
+                state.spans.push(Span { label, start, end: start });
+            }
+            (state.span_epoch, depth, index)
         });
         let result = body(self);
         let closed = self.with(label, |state| {
-            let end = state.drawn();
-            match state.open.pop() {
-                Some(open) => {
-                    state.spans[open].end = end;
-                    true
-                }
-                None => false,
+            // Neither a reset nor a finish may let this body close a later span.
+            if state.span_epoch != epoch || state.open.get(depth) != Some(&index) {
+                return false;
             }
+            let end = state.drawn();
+            // A nested panic caught by the body can leave descendants on top.
+            // Close those too so a shrink never deletes draws past this span.
+            while let Some(open) = state.open.pop() {
+                let Some(span) = state.spans.get_mut(open) else { return false };
+                span.end = end;
+                if open == index {
+                    return true;
+                }
+            }
+            false
         });
-        assert!(closed, "the span `{label}` ended after the tape was reset inside it");
+        assert!(closed, "the span `{label}` ended after the tape was reset or finished inside it");
         result
     }
 
@@ -785,26 +834,40 @@ impl Tape {
         &self,
         sizes: core::ops::RangeInclusive<usize>,
         label: &'static str,
-        mut element: impl FnMut(&Tape) -> T,
+        element: impl FnMut(&Tape) -> T,
     ) -> Vec<T> {
+        let mut out = Vec::with_capacity((*sizes.start()).min(4096));
+        let result = self.try_list(sizes, label, element, |item| {
+            out.push(item);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        match result {
+            Ok(()) => out,
+            Err(never) => match never {},
+        }
+    }
+
+    #[cfg(not(feature = "edge-first"))]
+    pub(crate) fn try_list<T, E>(
+        &self,
+        sizes: core::ops::RangeInclusive<usize>,
+        label: &'static str,
+        mut element: impl FnMut(&Tape) -> T,
+        mut emit: impl FnMut(T) -> Result<(), E>,
+    ) -> Result<(), E> {
         let (min, max) = (*sizes.start(), *sizes.end());
         assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
         let stop = list_stop_one_in(min, max);
-        // std's `Vec`: what `vec` hands the test (the crate's `implicit_allocator` note).
-        let mut out = Vec::with_capacity(min);
-        // Bounded by `max`, and past `min` each turn draws, so a recorded tape's bound holds it.
-        while out.len() < max {
-            if out.len() >= min && !self.more(stop, label) {
+        for len in 0..max {
+            if len >= min && !self.more(stop, label) {
                 break;
             }
-            out.push(self.span(label, &mut element));
+            emit(self.span(label, &mut element))?;
         }
-        out
+        Ok(())
     }
 
     /// Any `T`, small values and the ends more often than a uniform draw gives; calm is 0.
-    #[blaze::nopanic(trusted = "Int is sealed to primitive integers whose draw_int never panics")]
-    #[blaze::noalloc(trusted = "Int is sealed to primitive integers whose draw_int never allocates")]
     #[blaze::nonblocking(trusted = "Int is sealed to primitive integers whose draw_int never blocks")]
     pub fn int<T: Int>(&self, label: &'static str) -> T {
         T::draw_int(self, label)
@@ -849,7 +912,7 @@ impl Tape {
         let bits = self.below(u64::from(length) + 1, label);
         // 2^bits offsets; `bits` is at most 128, and 2^128 is `None` (any `u128`). A `bits` past
         // a `u32` cannot be drawn: it too is "past the line", `None`.
-        let offsets = u32::try_from(bits).ok().and_then(|bits| 1u128.checked_shl(bits));
+        let offsets = 1u128.checked_shl(u32::try_from(bits).unwrap_or(u128::BITS));
         let offset = self.below_wide(offsets, label).min(width);
         if kind == SMALL_FROM_END { hi - offset } else { lo + offset }
     }
@@ -858,7 +921,7 @@ impl Tape {
     /// does); calm is 0. Up to 2^64 values it is one `below`, or at exactly 2^64 one raw draw,
     /// as `int_in` always drew; past it, two raw draws, the high one first, taken modulo `values`
     /// (uneven by at most `values / 2^128`).
-    fn below_wide(&self, values: Option<u128>, label: &'static str) -> u128 {
+    pub(crate) fn below_wide(&self, values: Option<u128>, label: &'static str) -> u128 {
         const RAW: u128 = 1 << u64::BITS;
         match values {
             Some(values) if values < RAW => {
@@ -866,7 +929,7 @@ impl Tape {
                 u128::from(self.below(u64::try_from(values).unwrap_or(u64::MAX), label))
             }
             Some(RAW) => u128::from(self.next_u64(label)),
-            values => {
+            Some(_) | None => {
                 let high = u128::from(self.next_u64(label));
                 let low = u128::from(self.next_u64(label));
                 let raw = (high << u64::BITS) | low;
@@ -884,10 +947,15 @@ impl Tape {
             return;
         }
         // Formatted before the lock is taken: a `Display` may be anything.
-        let text = std::fmt::format(text);
+        let mut rendered = String::new();
+        if core::fmt::write(&mut rendered, text).is_err() {
+            rendered.push_str("<note formatting failed>");
+        }
         self.with(NOTE, |state| {
             let at = state.drawn();
-            state.notes.push(Note { at, text });
+            with alloc = crate::root_alloc() {
+                state.notes.push(Note { at, text: rendered });
+            }
         });
     }
 
@@ -897,8 +965,10 @@ impl Tape {
             return;
         }
         self.with(what, |state| {
-            if state.reached.scan_for(&what).is_none() {
-                state.reached.push(what);
+            if !state.reached.contains(&what) {
+                with alloc = crate::root_alloc() {
+                    state.reached.push(what);
+                }
             }
         });
     }
@@ -955,7 +1025,7 @@ impl Tape {
             return min;
         }
         let kind = self.below(crate::limits::TINY_CAP_KINDS, label);
-        let value = match crate::limits::tiny_cap_of_kind(kind, low, high) {
+        let value = match crate::limits::tiny_cap_of_kind::<T>(kind, low, high) {
             crate::limits::TinyCapChoice::Fixed(value) => value,
             crate::limits::TinyCapChoice::Uniform => self.ordered_in(low, high, label),
             crate::limits::TinyCapChoice::LogScale => {
@@ -982,27 +1052,15 @@ impl Tape {
     /// [`Tape::tiny_cap`]) and 1/8 of the time at `shipped`, so production-sized limits (such as a
     /// 4 GiB segment cap) cross rollovers on nearly every seed while `shipped` is still exercised.
     ///
-    /// Calm (`0`) lands on `min`. Panics naming `label` unless `min <= hostile_max <= shipped`.
+    /// Calm (`0`) lands on `min`. Returns `None` unless `min <= hostile_max <= shipped`.
     pub fn tiny_cap_or_shipped<T: Int>(
         &self,
         shipped: T,
         min: T,
         hostile_max: T,
         label: &'static str,
-    ) -> T {
-        let (low, cap_hi, prod) = (min.to_ordered(), hostile_max.to_ordered(), shipped.to_ordered());
-        assert!(
-            low <= cap_hi && cap_hi <= prod,
-            "the limit `{label}`: expected min <= hostile_max <= shipped"
-        );
-        if low == prod {
-            return shipped;
-        }
-        if self.below(8, label) == 7 {
-            shipped
-        } else {
-            self.tiny_cap(min, hostile_max, label)
-        }
+    ) -> Option<T> {
+        crate::limits::CapRange::new(shipped, min, hostile_max).map(|range| range.draw(self, label))
     }
 
     /// Ends the case as not counted: sets `discarded` and panics.
@@ -1049,69 +1107,252 @@ pub trait Int: Copy + sealed::Sealed {
 /// the ordered line of a signed type (`edge_ints` places the table's values from it).
 pub(crate) const SIGN: u128 = 1 << 127;
 
-macro_rules! unsigned {
-    ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {}
-
-        #[allow(clippy::unnecessary_cast, reason = "one body for every width, u128 among them")]
-        impl Int for $t {
-            const BITS: u32 = <$t>::BITS;
-            const SIGNED: bool = false;
-
-            fn to_ordered(self) -> u128 {
-                self as u128
-            }
-
-            fn from_ordered(ordered: u128) -> $t {
-                ordered as $t
-            }
-
-            /// `int_in` over the whole type, which with `edge-first` reads the table first.
-            fn draw_int(tape: &Tape, label: &'static str) -> $t {
-                tape.int_in(0..=<$t>::MAX, label)
-            }
+/// Draw the unsigned width without a second edge draw, then decode zigzag.
+fn draw_signed<T: Int>(tape: &Tape, label: &'static str) -> T {
+    let mask = u128::MAX >> (u128::BITS - T::BITS);
+    #[cfg(feature = "edge-first")]
+    {
+        let half = mask >> 1;
+        if let Some(edge) = crate::edge_ints::in_range(
+            tape,
+            SIGN - half - 1,
+            SIGN + half,
+            crate::edge_ints::Width::of::<T>(),
+            label,
+        ) {
+            return T::from_ordered(edge);
         }
-    )*};
+    }
+    let zigzag = tape.ordered_in(0, mask, label);
+    let magnitude = zigzag >> 1;
+    let bits = if zigzag & 1 == 0 { magnitude } else { !magnitude };
+    T::from_ordered(bits ^ SIGN)
 }
 
-macro_rules! signed {
-    ($($t:ty => $u:ty),*) => {$(
-        impl sealed::Sealed for $t {}
+impl sealed::Sealed for u8 {}
 
-        #[allow(clippy::unnecessary_cast, reason = "one body for every width, i128 among them")]
-        impl Int for $t {
-            const BITS: u32 = <$t>::BITS;
-            const SIGNED: bool = true;
+impl Int for u8 {
+    const BITS: u32 = u8::BITS;
+    const SIGNED: bool = false;
 
-            fn to_ordered(self) -> u128 {
-                (self as i128 as u128) ^ SIGN
-            }
+    fn to_ordered(self) -> u128 {
+        u128::from(self)
+    }
 
-            fn from_ordered(ordered: u128) -> $t {
-                (ordered ^ SIGN) as i128 as $t
-            }
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
 
-            /// With `edge-first`, an edge value of the whole signed type first (about one draw in
-            /// four: 0, -1, MIN, -129, 2^k-1, ..); then, as always, the unsigned draw of the same
-            /// width without its own edge values, zigzag-decoded (0, -1, 1, -2, ..), so calm is 0
-            /// and small magnitudes are common. With the feature off it draws exactly what it drew.
-            fn draw_int(tape: &Tape, label: &'static str) -> $t {
-                #[cfg(feature = "edge-first")]
-                if let Some(edge) = crate::edge_ints::in_range(
-                    tape,
-                    <$t>::MIN.to_ordered(),
-                    <$t>::MAX.to_ordered(),
-                    crate::edge_ints::Width::of::<$t>(),
-                    label,
-                ) {
-                    return <$t>::from_ordered(edge);
-                }
-                let zigzag = <$u>::from_ordered(tape.ordered_in(0, <$u>::MAX.to_ordered(), label));
-                ((zigzag >> 1) as $t) ^ -((zigzag & 1) as $t)
-            }
-        }
-    )*};
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
 }
 
-unsigned!(u8, u16, u32, u64, u128, usize);
-signed!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, i128 => u128, isize => usize);
+impl sealed::Sealed for i8 {}
+
+impl Int for i8 {
+    const BITS: u32 = i8::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::from(self).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u8::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for u16 {}
+
+impl Int for u16 {
+    const BITS: u32 = u16::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        u128::from(self)
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for i16 {}
+
+impl Int for i16 {
+    const BITS: u32 = i16::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::from(self).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u16::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for u32 {}
+
+impl Int for u32 {
+    const BITS: u32 = u32::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        u128::from(self)
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for i32 {}
+
+impl Int for i32 {
+    const BITS: u32 = i32::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::from(self).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u32::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for u64 {}
+
+impl Int for u64 {
+    const BITS: u32 = u64::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        u128::from(self)
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for i64 {}
+
+impl Int for i64 {
+    const BITS: u32 = i64::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::from(self).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u64::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for u128 {}
+
+impl Int for u128 {
+    const BITS: u32 = u128::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        self
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        ordered
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for i128 {}
+
+impl Int for i128 {
+    const BITS: u32 = i128::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(self.to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u128::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for usize {}
+
+impl Int for usize {
+    const BITS: u32 = usize::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        u128::try_from(self).unwrap_or(u128::MAX)
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for isize {}
+
+impl Int for isize {
+    const BITS: u32 = isize::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::try_from(self).unwrap_or(i128::MAX).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(usize::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}

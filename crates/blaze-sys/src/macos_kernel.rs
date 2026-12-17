@@ -44,7 +44,8 @@
 
 use core::{
     ffi::{CStr, c_char, c_int, c_long, c_void},
-    num::{NonZeroU32, NonZeroU64},
+    mem::size_of,
+    num::NonZeroU32,
     sync::atomic::AtomicU32,
 };
 
@@ -96,20 +97,17 @@ impl Timebase {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn nanos(self, ticks: u64) -> u64 {
-        // Division by a `NonZeroU64` cannot panic.
-        let (n, d) = (NonZeroU64::from(self.numer), NonZeroU64::from(self.denom));
-        let whole = (ticks / d).saturating_mul(n.get());
-        // `ticks % d < d <= u32::MAX` and `n <= u32::MAX`: the product fits a `u64`.
-        whole.saturating_add((ticks % d).wrapping_mul(n.get()) / d)
+        crate::macos_proc::ticks_to_ns(ticks, crate::macos_proc::MachTimebase {
+            numer: self.numer.get(),
+            denom: self.denom.get(),
+        })
     }
 
     /// `nanos` in ticks of Mach time, the inverse of [`Timebase::nanos`] (rounded down).
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn ticks(self, nanos: u64) -> u64 {
-        let (n, d) = (NonZeroU64::from(self.numer), NonZeroU64::from(self.denom));
-        let whole = (nanos / n).saturating_mul(d.get());
-        whole.saturating_add((nanos % n).wrapping_mul(d.get()) / n)
+        Self { numer: self.denom, denom: self.numer }.nanos(nanos)
     }
 }
 
@@ -156,7 +154,7 @@ fn int_said(result: c_int) -> Result<c_int, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn count_said(result: isize) -> Result<usize, Errno> {
-    if result < 0 { Err(crate::posix::signal::errno()) } else { Ok(result as usize) }
+    if result < 0 { Err(crate::posix::signal::errno()) } else { Ok(result.unsigned_abs()) }
 }
 
 /// `OS_CLOCK_MACH_ABSOLUTE_TIME` (os/clock.h): the clock of a `with_deadline` wait.
@@ -252,6 +250,11 @@ impl Calls for Public {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: MachTime) -> Result<(), Errno> {
+        // The absolute clock's origin is already expired. libSystem instead
+        // treats zero as an invalid argument (os/os_sync_wait_on_address.h).
+        if deadline.0 == 0 {
+            return Err(Errno::TimedOut);
+        }
         // SAFETY: `word` is a live aligned 4-byte word the kernel only reads; the call blocks
         // until a wake of its address, a signal or `deadline`, and keeps no pointer after.
         let got = unsafe {
@@ -320,9 +323,15 @@ impl Entry {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn symbol(self) -> Symbol {
+        self.select(KERNEL_ENTRIES)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(crate) const fn select<T: Copy>(self, rows: [T; 10]) -> T {
         // The table has one row per variant, in this order (`ALL`; the test checks); the
         // array pattern is irrefutable, so no index can be out of range.
-        let [open, read, write, close, pread, fcntl, getpid, wait2, wake, continuous] = KERNEL_ENTRIES;
+        let [open, read, write, close, pread, fcntl, getpid, wait2, wake, continuous] = rows;
         match self {
             Entry::OpenNocancel => open,
             Entry::ReadNocancel => read,
@@ -345,7 +354,7 @@ impl Entry {
 /// [`MacFacts`] and a typed refusal, never a failed load.
 pub const KERNEL_ENTRIES: [Symbol; 10] = [
     Symbol {
-        name: c"__open_nocancel",
+        name: crate::cstr_from_nul(b"__open_nocancel\0"),
         api: Api::Private,
         why: "the `open_nocancel` system call stub (398) with the mode always in a register: \
               `open` is a variadic C wrapper that reads the mode by `va_arg` and calls `__open`, \
@@ -354,7 +363,7 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               is what `open$NOCANCEL` reaches",
     },
     Symbol {
-        name: c"__read_nocancel",
+        name: crate::cstr_from_nul(b"__read_nocancel\0"),
         api: Api::Private,
         why: "the `read_nocancel` system call stub (396), what `read$NOCANCEL` is: the plain \
               `read` is the cancellable call (3), whose kernel side tests pthread cancellation \
@@ -362,40 +371,40 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               private, in no SDK header",
     },
     Symbol {
-        name: c"__write_nocancel",
+        name: crate::cstr_from_nul(b"__write_nocancel\0"),
         api: Api::Private,
         why: "the `write_nocancel` system call stub (397), what `write$NOCANCEL` is; no \
               cancellation test. Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__close_nocancel",
+        name: crate::cstr_from_nul(b"__close_nocancel\0"),
         api: Api::Private,
         why: "the `close_nocancel` system call stub (399), what `close$NOCANCEL` is; a close \
               that is a cancellation point can be cancelled after the descriptor is freed, \
               which no caller of blaze's wants. Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__pread_nocancel",
+        name: crate::cstr_from_nul(b"__pread_nocancel\0"),
         api: Api::Private,
         why: "the `pread_nocancel` system call stub, what `pread$NOCANCEL` is, without the cold \
               table's hop: the store's small-record read. Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__fcntl_nocancel",
+        name: crate::cstr_from_nul(b"__fcntl_nocancel\0"),
         api: Api::Private,
         why: "the `fcntl_nocancel` system call stub (406), its argument a `long` in a register: \
               `fcntl` is a variadic C wrapper that switches on the command to read its argument. \
               Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__getpid",
+        name: crate::cstr_from_nul(b"__getpid\0"),
         api: Api::Private,
         why: "the `getpid` system call stub under its own name, so the call skips the cold \
               table's `getpid` definition (on 27.2.1 `getpid` and `__getpid` are one address: \
               the only saving is the table's hop). Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__ulock_wait2",
+        name: crate::cstr_from_nul(b"__ulock_wait2\0"),
         api: Api::Private,
         why: "the compare-and-wait under `os_sync_wait_on_address`, called with \
               `ULF_NO_ERRNO` so an error is the return value and `errno` is never written; a \
@@ -404,14 +413,14 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               `macos::ffi`; looked up here by name so no import is added",
     },
     Symbol {
-        name: c"__ulock_wake",
+        name: crate::cstr_from_nul(b"__ulock_wake\0"),
         api: Api::Private,
         why: "the wake under `os_sync_wake_by_address_any`, with `ULF_NO_ERRNO`. Apple: \
               private; the documented face is os_sync_wake_by_address_any (macOS 14.4). Already \
               declared in `macos::ffi`; looked up here by name so no import is added",
     },
     Symbol {
-        name: c"mach_continuous_time",
+        name: crate::cstr_from_nul(b"mach_continuous_time\0"),
         api: Api::Public,
         why: "the clock that counts sleep as a commpage read, scaled here by the timebase: \
               `clock_gettime(CLOCK_MONOTONIC_RAW)` reads the same clock behind a switch on the \
@@ -479,17 +488,9 @@ const UL_COMPARE_AND_WAIT: u32 = 1;
 /// `ULF_NO_ERRNO` (bsd/sys/ulock.h): the error is returned negated, `errno` is not written.
 const ULF_NO_ERRNO: u32 = 0x0100_0000;
 
-/// `RTLD_DEFAULT` (dlfcn.h, macOS): every image loaded. None of [`KERNEL_ENTRIES`] is defined
-/// in blaze's own image (none is in the cold table), so this finds libSystem's.
-pub(crate) const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
-
-/// The address of `name` in the loaded images, or null.
-#[blaze::noalloc]
-#[blaze::nopanic]
-pub(crate) fn find(name: &CStr) -> *mut c_void {
-    // SAFETY: `dlsym` reads a live NUL-terminated name and returns an address or null.
-    unsafe { crate::macos::ffi::dlsym(RTLD_DEFAULT, name.as_ptr()) }
-}
+// Resolve against the process-lifetime libSystem image. A global lookup could
+// cache an unrelated export from an unloadable plugin in a Copy Kernel.
+pub(crate) use crate::macos::cold::lookup as find;
 
 /// libsystem_kernel's own entry points one layer down ([`KERNEL_ENTRIES`]), each found by
 /// `dlsym` once when the value is made and held in it (no `static`). `fstat` is [`Public`]'s:
@@ -522,11 +523,10 @@ impl Kernel {
             let found = find(name);
             if found.is_null() { Err(KernelRefusal::Vanished { name }) } else { Ok(found) }
         };
-        // SAFETY (every transmute below): each address is libsystem_kernel's definition of the
-        // name its entry names, a function whose C type is the alias it is cast to (each
-        // alias's doc names the prototype; the `_nocancel` stubs take the system call's
-        // arguments in registers, as XNU's bsd/kern/syscalls.master lists them). A function
-        // address and a function pointer have one size and representation on arm64 macOS.
+        // SAFETY: `at` rejects null and looks up only the named libSystem exports,
+        // which stay mapped for the process lifetime. Each alias above matches its
+        // entry's C ABI (fixed-register XNU stubs for `_nocancel`), and Darwin
+        // dlsym returns the native function pointer representation.
         unsafe {
             Ok(Kernel {
                 open: core::mem::transmute::<*mut c_void, OpenFn>(at(Entry::OpenNocancel)?),
@@ -572,7 +572,8 @@ impl Calls for Kernel {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
         };
-        // SAFETY: as `read`.
+        // SAFETY: the stub writes at most the exclusive slice length, retains no
+        // pointer, and the checked offset fits Darwin's signed off_t.
         count_said(unsafe { (self.pread)(fd.raw(), into.as_mut_ptr().cast(), into.len(), at) })
     }
 
@@ -586,9 +587,16 @@ impl Calls for Kernel {
     #[blaze::noalloc(trusted = "libsystem_kernel open_nocancel C fn pointer")]
     #[blaze::nopanic(trusted = "libsystem_kernel open_nocancel C fn pointer")]
     fn open(&self, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
+        let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
+            let Ok(mode) = u16::try_from(mode) else { return Err(Errno::Inval) };
+            c_int::from(mode)
+        } else {
+            0
+        };
+        let bits = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
         // SAFETY: `path` is a live NUL-terminated string the call reads and does not keep; the
         // mode is a register argument the kernel reads only for `O_CREAT`.
-        let fd = int_said(unsafe { (self.open)(path.as_ptr().cast(), flags.bits() as c_int, mode as c_int) })?;
+        let fd = int_said(unsafe { (self.open)(path.as_ptr().cast(), bits, mode) })?;
         // SAFETY: the call returned a new descriptor to this call alone.
         Ok(unsafe { OwnedFd::from_raw(fd) })
     }
@@ -614,7 +622,7 @@ impl Calls for Kernel {
     fn status_flags(&self, fd: Fd) -> Result<OpenFlags, Errno> {
         // SAFETY: `F_GETFL` reads no argument and no memory.
         let flags = int_said(unsafe { (self.fcntl)(fd.raw(), F_GETFL, 0) })?;
-        Ok(OpenFlags::from_bits(flags as u32))
+        Ok(OpenFlags::from_bits(u32::from_ne_bytes(flags.to_ne_bytes())))
     }
 
     #[blaze::noalloc(trusted = "libsystem_kernel mach_continuous_time C fn pointer")]
@@ -639,7 +647,10 @@ impl Calls for Kernel {
         let got = unsafe {
             (self.ulock_wait2)(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, word.as_ptr().cast(), u64::from(expected), left, 0)
         };
-        if got >= 0 { Ok(()) } else { Err(Errno::from_raw(got.unsigned_abs() as u16)) }
+        if got >= 0 {
+            return Ok(());
+        }
+        Err(Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(crate::overflow)?))
     }
 
     #[blaze::noalloc(trusted = "libsystem_kernel __ulock_wake C fn pointer")]
@@ -647,13 +658,11 @@ impl Calls for Kernel {
     fn wake(&self, word: &AtomicU32) -> Result<bool, Errno> {
         // SAFETY: a wake of a live word's address; the kernel reads no memory of it.
         let got = unsafe { (self.ulock_wake)(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, word.as_ptr().cast(), 0) };
-        match got {
-            0.. => Ok(true),
-            _ => match Errno::from_raw(got.unsigned_abs() as u16) {
-                Errno::NoEnt => Ok(false),
-                other => Err(other),
-            },
+        if got >= 0 {
+            return Ok(true);
         }
+        let err = Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(crate::overflow)?);
+        if err == Errno::NoEnt { Ok(false) } else { Err(err) }
     }
 }
 
@@ -702,7 +711,8 @@ mod nr {
 #[blaze::noalloc(trusted = "raw svc #0x80 kernel syscall trap never allocates")]
 #[blaze::nopanic(trusted = "raw svc #0x80 kernel syscall trap never panics")]
 #[inline(always)]
-unsafe fn trap(number: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> Result<usize, Errno> {
+// SAFETY: callers must provide the XNU operands and live buffers described above.
+unsafe fn trap(number: usize, a0: i32, a1: *const u8, a2: usize, a3: u64) -> Result<usize, Errno> {
     let result: usize;
     let failed: usize;
     // SAFETY: the caller's contract for the call itself. What this rests on, stated (XNU's
@@ -717,7 +727,7 @@ unsafe fn trap(number: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> Res
             "svc #0x80",
             "cset {failed}, cs",
             failed = out(reg) failed,
-            inlateout("x0") a0 => result,
+            inlateout("x0") i64::from(a0) => result,
             inlateout("x1") a1 => _,
             inlateout("x2") a2 => _,
             inlateout("x3") a3 => _,
@@ -725,7 +735,10 @@ unsafe fn trap(number: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> Res
             options(nostack),
         );
     }
-    if failed != 0 { Err(Errno::from_raw(result as u16)) } else { Ok(result) }
+    if failed != 0 {
+        return Err(Errno::from_raw(u16::try_from(result).map_err(crate::overflow)?));
+    }
+    Ok(result)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -747,8 +760,8 @@ impl Calls for Trap {
     #[blaze::nopanic]
     fn getpid(&self) -> i32 {
         // SAFETY: `getpid` takes no arguments and cannot fail.
-        match unsafe { trap(nr::GETPID, 0, 0, 0, 0) } {
-            Ok(pid) => pid as i32,
+        match unsafe { trap(nr::GETPID, 0, core::ptr::null(), 0, 0) } {
+            Ok(pid) => i32::try_from(pid).unwrap_or(-1),
             Err(_) => -1,
         }
     }
@@ -758,7 +771,7 @@ impl Calls for Trap {
     fn read(&self, fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
         // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
         // many of and keeps no pointer to.
-        unsafe { trap(nr::READ, fd.raw() as usize, into.as_mut_ptr() as usize, into.len(), 0) }
+        unsafe { trap(nr::READ, fd.raw(), into.as_mut_ptr(), into.len(), 0) }
     }
 
     #[blaze::noalloc]
@@ -767,15 +780,16 @@ impl Calls for Trap {
         if i64::try_from(at).is_err() {
             return Err(Errno::Inval);
         }
-        // SAFETY: as `read`; the offset is the 64-bit `off_t` in `x3`.
-        unsafe { trap(nr::PREAD, fd.raw() as usize, into.as_mut_ptr() as usize, into.len(), at as usize) }
+        // SAFETY: x1 points to x2 exclusively writable bytes for this call only.
+        // The checked offset fits the signed 64-bit off_t in x3.
+        unsafe { trap(nr::PREAD, fd.raw(), into.as_mut_ptr(), into.len(), at) }
     }
 
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn write(&self, fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
         // SAFETY: `bytes` is live memory of `bytes.len()` bytes the kernel only reads.
-        unsafe { trap(nr::WRITE, fd.raw() as usize, bytes.as_ptr() as usize, bytes.len(), 0) }
+        unsafe { trap(nr::WRITE, fd.raw(), bytes.as_ptr(), bytes.len(), 0) }
     }
 
     /// [`Kernel`]'s `__open_nocancel`: not trapped.
@@ -790,7 +804,7 @@ impl Calls for Trap {
     fn close(&self, fd: OwnedFd) -> Result<(), Errno> {
         let raw = fd.into_raw();
         // SAFETY: the call takes a number and no memory; `fd` owned the descriptor.
-        unsafe { trap(nr::CLOSE, raw as usize, 0, 0, 0) }.map(drop)
+        unsafe { trap(nr::CLOSE, raw, core::ptr::null(), 0, 0) }.map(drop)
     }
 
     /// [`Public`]'s `fstat`: not trapped.
@@ -831,7 +845,13 @@ impl Calls for Trap {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(target_arch = "aarch64")]
+    use super::Trap;
+    use super::{
+        AtomicU32, Calls, Entry, Errno, Fd, KERNEL_ENTRIES, Kernel, MacFacts, MachTime, NonZeroU32,
+        OpenFlags, OwnedFd, Path, Public, Timebase, find, stat,
+    };
+    use crate::test_support::{ok, some};
 
     /// Every entry the Kernel strategy uses is one this macOS exports (rule 45), and says why;
     /// the table's rows are in [`Entry::ALL`]'s order.
@@ -839,7 +859,7 @@ mod tests {
     fn every_kernel_entry_exists_and_says_why() {
         assert_eq!(KERNEL_ENTRIES.len(), Entry::ALL.len());
         for (at, entry) in Entry::ALL.iter().enumerate() {
-            assert_eq!(*entry as usize, at);
+            assert_eq!(entry.select(core::array::from_fn(|index| index)), at);
             let symbol = entry.symbol();
             assert!(
                 !find(symbol.name).is_null(),
@@ -870,27 +890,27 @@ mod tests {
     const BYTES: &[u8] = b"blaze-sys macos_kernel: one file read by three strategies";
 
     fn observe<C: Calls>(calls: &C, dir: &std::path::Path) -> Seen {
-        let path = std::ffi::CString::new(dir.join(C::NAME).into_os_string().into_encoded_bytes()).unwrap();
+        let path = ok(std::ffi::CString::new(dir.join(C::NAME).into_os_string().into_encoded_bytes()));
         let path = Path::new(&path);
         let made = OpenFlags::WRITE.with(OpenFlags::CREATE).with(OpenFlags::TRUNCATE).with(OpenFlags::CLOSE_ON_EXEC);
-        let out = calls.open(path, made, 0o600).expect("create the temp file");
-        let written = calls.write(out.fd(), BYTES).expect("write");
-        calls.close(out).expect("close after write");
+        let out = ok(calls.open(path, made, 0o600));
+        let written = ok(calls.write(out.fd(), BYTES));
+        ok(calls.close(out));
 
-        let file = calls.open(path, OpenFlags::READ, 0).expect("open to read");
+        let file = ok(calls.open(path, OpenFlags::READ, 0));
         let mut eight = [0u8; 8];
-        let got = calls.pread(file.fd(), &mut eight, 10).expect("pread");
-        let size = calls.fstat(file.fd()).expect("fstat").st_size;
-        let access = calls.status_flags(file.fd()).expect("fcntl F_GETFL").bits() & 0x3;
-        calls.close(file).expect("close");
+        let got = ok(calls.pread(file.fd(), &mut eight, 10));
+        let size = ok(calls.fstat(file.fd())).st_size;
+        let access = ok(calls.status_flags(file.fd())).bits() & 0x3;
+        ok(calls.close(file));
 
-        let zero = calls.open(Path::new(c"/dev/zero"), OpenFlags::READ, 0).expect("open /dev/zero");
+        let zero = ok(calls.open(Path::new(c"/dev/zero"), OpenFlags::READ, 0));
         let mut one = [0xffu8; 1];
-        let n = calls.read(zero.fd(), &mut one).expect("read /dev/zero");
-        calls.close(zero).expect("close /dev/zero");
+        let n = ok(calls.read(zero.fd(), &mut one));
+        ok(calls.close(zero));
 
         let word = AtomicU32::new(7);
-        let wake_alone = calls.wake(&word).expect("a wake with no waiter");
+        let wake_alone = ok(calls.wake(&word));
         let soon = MachTime::now().after(1_000_000_000, facts().timebase);
         let wait_differs = calls.wait(&word, 8, soon).is_ok();
         let timed_out = calls.wait(&word, 7, MachTime::now().after(1_000_000, facts().timebase)) == Err(Errno::TimedOut);
@@ -909,12 +929,12 @@ mod tests {
     }
 
     fn facts() -> MacFacts {
-        MacFacts::probe().expect("this Mac's facts")
+        ok(MacFacts::probe())
     }
 
     fn temp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("blaze-sys-macos-kernel-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        ok(std::fs::create_dir_all(&dir));
         dir
     }
 
@@ -927,20 +947,20 @@ mod tests {
         println!("macos_kernel: {facts}");
         let dir = temp("agree");
         let public = observe(&Public, &dir);
-        assert_eq!(public.pid as u32, std::process::id());
+        assert_eq!(u32::from_ne_bytes(public.pid.to_ne_bytes()), std::process::id());
         assert_eq!(public.zero, (1, 0));
         assert_eq!(public.written, BYTES.len());
         assert_eq!(&public.pread.1, &BYTES[10..18]);
-        assert_eq!(public.size, BYTES.len() as i64);
+        assert_eq!(public.size, ok(i64::try_from(BYTES.len())));
         assert!(!public.wake_alone && public.wait_differs && public.timed_out, "{public:?}");
-        let kernel = Kernel::new(&facts).expect("the Kernel strategy on this Mac");
+        let kernel = ok(Kernel::new(&facts));
         assert_eq!(observe(&kernel, &dir), public, "Kernel against Public");
         #[cfg(target_arch = "aarch64")]
         {
-            let trap = Trap::new(&facts).expect("the Trap strategy on this Mac");
+            let trap = ok(Trap::new(&facts));
             assert_eq!(observe(&trap, &dir), public, "Trap against Public, on {facts}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        ok(std::fs::remove_dir_all(&dir));
     }
 
     /// The clocks: each monotonic, and the three within a millisecond of each other read back
@@ -948,19 +968,27 @@ mod tests {
     #[test]
     fn the_clocks_agree() {
         let facts = facts();
-        let kernel = Kernel::new(&facts).unwrap();
-        let a = Public.now_ns().unwrap();
-        let b = kernel.now_ns().unwrap();
-        let c = Public.now_ns().unwrap();
-        let d = kernel.now_ns().unwrap();
+        let kernel = ok(Kernel::new(&facts));
+        let a = ok(Public.now_ns());
+        let b = ok(kernel.now_ns());
+        let c = ok(Public.now_ns());
+        let d = ok(kernel.now_ns());
         assert!(a <= c && b <= d, "monotonic: {a} {c}, {b} {d}");
         assert!(b.abs_diff(a) < 1_000_000 && d.abs_diff(c) < 1_000_000, "close: {a} {b} {c} {d}");
         #[cfg(target_arch = "aarch64")]
         {
-            let trap = Trap::new(&facts).unwrap();
-            let e = trap.now_ns().unwrap();
-            assert!(e >= d && e.abs_diff(Public.now_ns().unwrap()) < 1_000_000);
+            let trap = ok(Trap::new(&facts));
+            let e = ok(trap.now_ns());
+            assert!(e >= d && e.abs_diff(ok(Public.now_ns())) < 1_000_000);
         }
+    }
+
+    #[test]
+    fn zero_deadline_is_already_expired() {
+        let word = AtomicU32::new(7);
+        assert_eq!(Public.wait(&word, 7, MachTime(0)), Err(Errno::TimedOut));
+        let kernel = ok(Kernel::new(&facts()));
+        assert_eq!(kernel.wait(&word, 7, MachTime(0)), Err(Errno::TimedOut));
     }
 
     /// Errors agree too: each strategy reports a closed descriptor as `EBADF`, by `errno` for
@@ -968,7 +996,7 @@ mod tests {
     #[test]
     fn errors_agree() {
         let facts = facts();
-        let kernel = Kernel::new(&facts).unwrap();
+        let kernel = ok(Kernel::new(&facts));
         let bad = Fd::new(1_000_000);
         let mut one = [0u8; 1];
         assert_eq!(Public.read(bad, &mut one), Err(Errno::BadF));
@@ -976,7 +1004,7 @@ mod tests {
         assert_eq!(kernel.pread(bad, &mut one, 0), Err(Errno::BadF));
         #[cfg(target_arch = "aarch64")]
         {
-            let trap = Trap::new(&facts).unwrap();
+            let trap = ok(Trap::new(&facts));
             assert_eq!(trap.read(bad, &mut one), Err(Errno::BadF));
             assert_eq!(trap.pread(bad, &mut one, 0), Err(Errno::BadF));
             assert_eq!(trap.write(bad, &one), Err(Errno::BadF));
@@ -998,7 +1026,7 @@ mod tests {
             }
             fn pread(&self, fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
                 let len = into.len().saturating_sub(1);
-                Public.pread(fd, into.get_mut(..len).unwrap(), at)
+                Public.pread(fd, some(into.get_mut(..len)), at)
             }
             fn write(&self, fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
                 Public.write(fd, bytes)
@@ -1027,16 +1055,16 @@ mod tests {
         }
         let dir = temp("planted");
         assert_ne!(observe(&Short, &dir), observe(&Public, &dir));
-        std::fs::remove_dir_all(&dir).unwrap();
+        ok(std::fs::remove_dir_all(&dir));
     }
 
     /// The timebase's conversions are exact inverses on whole ticks, and agree with 128-bit
     /// arithmetic.
     #[test]
     fn the_timebase_converts_exactly() {
-        let base = Timebase { numer: NonZeroU32::new(125).unwrap(), denom: NonZeroU32::new(3).unwrap() };
+        let base = Timebase { numer: some(NonZeroU32::new(125)), denom: some(NonZeroU32::new(3)) };
         for ticks in [0u64, 1, 2, 3, 24_000_000, 1 << 40, u64::MAX / 200] {
-            let wide = (u128::from(ticks) * 125 / 3) as u64;
+            let wide = ok(u64::try_from(u128::from(ticks) * 125 / 3));
             assert_eq!(base.nanos(ticks), wide, "{ticks}");
             assert!(base.ticks(base.nanos(ticks)).abs_diff(ticks) <= 1, "{ticks}");
         }

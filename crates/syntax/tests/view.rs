@@ -27,7 +27,12 @@ static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("reading {dir:?}: {e}"));
-    let mut entries: Vec<_> = entries.map(|it| it.expect("a directory entry").path()).collect();
+    let mut entries: Vec<_> = entries
+        .map(|it| match it {
+            Ok(entry) => entry.path(),
+            Err(e) => panic!("reading an entry in {dir:?}: {e}"),
+        })
+        .collect();
     entries.sort();
     for path in entries {
         if path.is_dir() {
@@ -40,7 +45,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Every parser fixture, and the sources of `syntax`, `parser` and `blaze-zir`.
 fn corpus() -> Vec<(PathBuf, String)> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let Some(crates) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() else {
+        panic!("syntax crate has no parent directory");
+    };
     let mut paths = Vec::new();
     for dir in ["parser/test_data", "syntax/src", "parser/src", "blaze-zir/src"] {
         rust_files(&crates.join(dir), &mut paths);
@@ -48,8 +55,10 @@ fn corpus() -> Vec<(PathBuf, String)> {
     assert!(paths.len() > 500, "the corpus is {} files", paths.len());
     paths
         .into_iter()
-        .filter_map(|path| Some((fs::read_to_string(&path).ok()?, path)))
-        .map(|(text, path)| (path, text))
+        .map(|path| {
+            let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {path:?}: {e}"));
+            (path, text)
+        })
         .collect()
 }
 
@@ -134,7 +143,7 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
     let same = |v: Option<view::Element<'_>>, h: Option<SyntaxElement>| match (v, h) {
         (Some(v), Some(h)) => v == views[index[&h]],
         (None, None) => true,
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     };
     for (i, (h, &v)) in handles.iter().zip(&views).enumerate() {
         let at = || format!("{path:?}, element {i} {:?}", key(h));
@@ -221,7 +230,10 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
                     at()
                 );
             }
-            _ => panic!("{}: a node in one walk and a token in the other", at()),
+            (NodeOrToken::Node(_), NodeOrToken::Token(_))
+            | (NodeOrToken::Token(_), NodeOrToken::Node(_)) => {
+                panic!("{}: a node in one walk and a token in the other", at())
+            }
         }
     }
     assert_eq!(
@@ -256,8 +268,12 @@ fn views_match_handles_for_record_and_union_types() {
         check(Path::new("record_and_union.rs"), &parse);
         assert!(parse.errors_with_bodies().is_empty());
         let root = parse.root();
-        let record = root.descendants().find_map(view::RecordType::cast).expect("record type");
-        let union = root.descendants().find_map(view::UnionType::cast).expect("union type");
+        let Some(record) = root.descendants().find_map(view::RecordType::cast) else {
+            panic!("missing record type");
+        };
+        let Some(union) = root.descendants().find_map(view::UnionType::cast) else {
+            panic!("missing union type");
+        };
         assert!(record.record_field_list().is_some());
         assert_eq!(union.types().count(), 2);
     }
@@ -287,8 +303,7 @@ fn views_answer_as_handles_on_every_fixture_and_file() {
 #[test]
 fn an_outline_walked_by_views_parses_what_handles_parse() {
     for (path, text) in corpus().into_iter().take(200) {
-        let [full, _] = parses(&text);
-        let outline = SourceFile::parse_outline(text.as_str(), Edition::CURRENT);
+        let [full, outline] = parses(&text);
         // Walked by views only: every lazy body is parsed by the walk, to the full parse's tree.
         let walked: Vec<Key> = outline.root().descendants_with_tokens().map(view_key).collect();
         let whole: Vec<Key> = full.root().descendants_with_tokens().map(view_key).collect();

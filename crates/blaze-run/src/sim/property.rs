@@ -27,8 +27,10 @@ use blaze_sim::check::search_on_board;
 use blaze_sim::{Broke, Config as SimConfig, Tape, Verdict, check, control};
 
 use super::{harness, key, oracle};
+use crate::test_support::must_ok;
+use crate::guarded::GuardedVec;
 use crate::TestId;
-use crate::property::{ChildEnd, PropAct, PropPlant, PropVerdict, Property, PropertyConfig, write_tape};
+use crate::property::{ChildEnd, PropAct, PropPlant, PropVerdict, Property, PropertyConfig, PropertyError, write_tape};
 
 /// The shrink runs each check declares; the parent's cap is above it.
 const SHRINK: u32 = 500;
@@ -68,32 +70,74 @@ fn panicking(tape: &Tape) {
 
 /// One child from the zygote: a fresh board of `spec`, check 1 run on it, the page after and
 /// how the child ended.
-fn child(spec: &Spec<'_>, fails: Fails) -> Result<(Vec<u8>, ChildEnd), Broke> {
+fn child(spec: &Spec<'_>, fails: Fails) -> Result<(GuardedVec<'static, u8>, ChildEnd), Broke> {
     let shape = Shape::of(spec).map_err(harness)?;
-    let mut page = vec![0u8; shape.end()];
+    let mut page = GuardedVec::from_iter(core::iter::repeat_n(0u8, shape.end()));
     encode(spec, &mut page).map_err(harness)?;
-    let front = page[..shape.tape_at()].to_vec();
+    let front = GuardedVec::from_iter(page[..shape.tape_at()].iter().copied());
     let plan = Plan::open(&shape, &front).map_err(harness)?;
     let config = SimConfig::cases(16).shrink_runs(SHRINK);
     let mut writer = Writer::new(Bytes(&mut page), shape);
+    let exit = |verdict| match verdict {
+        Verdict::Passed(_) => ChildEnd::Exited(0),
+        Verdict::Failed(_) | Verdict::NotAFunction { .. } | Verdict::DrewNothing { .. }
+        | Verdict::AllDiscarded { .. } | Verdict::Unreached { .. } | Verdict::Misfit { .. } => ChildEnd::Exited(101),
+    };
     let how = match fails {
-        Fails::Returns => {
-            match search_on_board(config, 1, &plan, &mut writer, returning).map_err(harness)? {
-                Verdict::Passed(_) => ChildEnd::Exited(0),
-                _ => ChildEnd::Exited(101),
-            }
-        }
+        Fails::Returns => exit(search_on_board(config, 1, &plan, &mut writer, returning).map_err(harness)?),
         Fails::Panics => match catch_unwind(AssertUnwindSafe(|| search_on_board(config, 1, &plan, &mut writer, panicking))) {
-            Ok(ran) => match ran.map_err(harness)? {
-                Verdict::Passed(_) => ChildEnd::Exited(0),
-                _ => ChildEnd::Exited(101),
-            },
+            Ok(ran) => exit(ran.map_err(harness)?),
             // SIGABRT: a panic aborts where blaze builds without unwinding.
             Err(_) => ChildEnd::Signaled(6),
         },
     };
     drop(writer);
     Ok((page, how))
+}
+
+#[test]
+fn replay_rejects_extra_seeds_and_another_cases_progress_without_consuming_the_run() {
+    use blaze_sim::board::{Declared, TailWord, Tally};
+
+    let given = [&LEAST[..]];
+    let spec = Spec {
+        target_check: 1, given: &given, seeds: Seeds::Range { first: 0, count: 0 },
+        budget: Budget::NONE, record_cap: 64, coverage_bytes: 0,
+    };
+    let alloc = blaze_own::testing::heap().alloc();
+    let config = PropertyConfig { most_shrink_runs: 0 };
+    let mut property = with alloc = alloc { Property::new(TestId(key(1)), config) };
+    let mut out = LinearGuard::new(CapVec::new(), |values: CapVec<PropAct>| values.drop_with(alloc));
+    let (page, how) = must_ok(child(&spec, Fails::Returns), "initial failure");
+    let board = must_ok(Board::open(&page), "first board");
+    with alloc = alloc { must_ok(property.ended(&board, how, &mut out), "replay"); }
+    let [PropAct::Replay(run)] = out.as_slice() else { panic!("expected one replay") };
+    let run = *run;
+    out.clear();
+    assert_eq!(property.tape(), &LEAST[..]);
+    let replay = run.spec(&given);
+    let seeded = Spec { seeds: Seeds::Range { first: 0, count: 1 }, ..replay };
+    let (extra, how) = must_ok(child(&seeded, Fails::Returns), "extra seed");
+    let shape = must_ok(Shape::of(&replay), "shape");
+    let mut wrong = GuardedVec::from_iter(core::iter::repeat_n(0u8, shape.end()));
+    must_ok(encode(&replay, &mut wrong), "replay plan");
+    let mut writer = Writer::new(Bytes(&mut wrong), shape);
+    must_ok(
+        writer.begin(1, 1, Declared { first: 0, cases: 1, shrink_runs: 0, most_choices: run.budget.most_choices }),
+        "check",
+    );
+    must_ok(writer.start_case(1, Tally::ZERO, TailWord::Calm, &[9]), "other prefix");
+    drop(writer);
+    for page in [&extra, &wrong] {
+        let board = must_ok(Board::open(page), "well-formed board");
+        let result = with alloc = alloc { property.ran(run.id, &board, how, &mut out) };
+        assert_eq!(result, Err(PropertyError::NotTheCandidate { id: run.id }));
+        assert!(out.is_empty());
+    }
+    let (page, how) = must_ok(child(&replay, Fails::Returns), "correct replay");
+    let board = must_ok(Board::open(&page), "replay board");
+    with alloc = alloc { must_ok(property.ran(run.id, &board, how, &mut out), "accepted"); }
+    assert!(matches!(out.as_slice(), [PropAct::Done(PropVerdict::Failed { .. })]));
 }
 
 /// Runs the first child on `given`, then every run the machine asks for, to its verdict;
@@ -125,6 +169,7 @@ fn drive(given: &[&[u64]], fails: Fails, plant: PropPlant) -> Result<(), Broke> 
             PropAct::RunCandidate(rerun) | PropAct::Replay(rerun) => rerun,
         };
         runs += 1;
+        oracle(rerun.id == runs, || format!("rerun {} arrived at step {runs}", rerun.id))?;
         oracle(runs <= SHRINK + 1, || {
             format!("the machine ran {runs} children, past {SHRINK} shrink runs and the replay of the least tape")
         })?;
@@ -149,7 +194,7 @@ fn drive(given: &[&[u64]], fails: Fails, plant: PropPlant) -> Result<(), Broke> 
 
 /// A first child with up to three passing given tapes, then one failing tape drawn from the case.
 fn run(tape: &Tape, plant: PropPlant) -> Result<(), Broke> {
-    let passing: Vec<[u64; 5]> = (0..tape.below(4, "passing tapes"))
+    let passing: GuardedVec<'static, [u64; 5]> = (0..tape.below(4, "passing tapes"))
         .map(|_| {
             [
                 tape.below(256, "a"),
@@ -167,7 +212,7 @@ fn run(tape: &Tape, plant: PropPlant) -> Result<(), Broke> {
         tape.below(256, "m"),
         255,
     ];
-    let mut given: Vec<&[u64]> = passing.iter().map(|values| &values[..]).collect();
+    let mut given: GuardedVec<'static, &[u64]> = passing.iter().map(|values| &values[..]).collect();
     given.push(&failing);
     drive(&given, Fails::Returns, plant)
 }

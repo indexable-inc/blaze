@@ -53,6 +53,7 @@ const MAIN: &str = "fn main() {}\n";
 fn run_own_not_run_a_blocked_records_folder_exits_125() {
     let base = fresh_home("run_own_not_run", true);
     let home = base.join("home");
+    std::fs::create_dir_all(home.join(blaze_paths::home::ROOT)).expect("the temporary Blaze home");
     // A file where the run's folder should be: `<home>/.blaze/run/records` cannot be made.
     std::fs::write(home.join(blaze_paths::home::RUN), "not a folder").expect("the blocking file");
     let dir = base.join("checkout");
@@ -63,6 +64,7 @@ fn run_own_not_run_a_blocked_records_folder_exits_125() {
         .arg("run")
         .current_dir(&dir)
         .env("HOME", &home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

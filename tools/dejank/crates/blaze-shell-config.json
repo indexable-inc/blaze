@@ -1,0 +1,90 @@
+{
+  "crate": "blaze-shell-config",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4278,
+  "fixed": [
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Prevent deadline overflow and avoid retaining ignored TOML data",
+      "mechanism": "Restricted capture_deadline_secs to 1..=u32::MAX and retained diagnostics for invalid values. Read typed TOML nodes directly, resolved symbol aliases before allocation and accepted only strings for command text.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4050,
+      "lane": "H190",
+      "severity": "P2",
+      "summary": "Make Unicode scalar conversion explicit.",
+      "mechanism": "Use u32::from(ch) when counting grapheme clusters in symbols.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4080,
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Keep control characters and shell syntax out of verbatim completions.",
+      "mechanism": "Reject decoded controls and line separators in prompt and editor text. Accept only single-word flag and subcommand names.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4080,
+      "lane": "H217",
+      "severity": "P2",
+      "summary": "Match project directories without trimming significant spaces.",
+      "mechanism": "Normalize trailing slashes only and distinguish a missing home directory from the filesystem root when expanding ~/ rules.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4100,
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Keep capture deadlines and project matching compatible with Stage-0.",
+      "mechanism": "Cast the range-checked i64 deadline to u64. Replace both is_none_or calls with map_or(true, ...) to keep the first rule on equal scores.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4242,
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Return TOML errors from UserConfig::parse_in.",
+      "mechanism": "Forward Document::with_parsed errors with offsets instead of replacing malformed documents with empty settings. Expose ParseFailure so the shell can retry allocator refusals without waiting for an edit. Adapt fixtures and distinguish malformed TOML from a valid empty document.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Typed TOML extraction and option bounds belong in the configuration crate. The host reports rejected settings."
+  },
+  "conclusions": [
+    "H40 added regression coverage for retained buffers and the distinction between TOML dates and quoted command strings (#3898).",
+    "H190 verified the TOML limits of 64 levels and 64 MiB. No P0 or P1 findings remain.",
+    "H217 reviewed decoded TOML text, project matching and Stage-0 syntax by inspection.",
+    "H244 static review confirmed blaze-own and blaze-toml signatures, including test allocator calls. No direct blaze-data calls or targeted Stage-0 constructs remain.",
+    "H267 static audit verified source-ordered rule ties, scoped TOML extraction into a fresh configuration and no targeted Stage-0 traps, including inline tests.",
+    "H302 static review verified checked deadline conversion.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static audit confirmed cap vectors and strings throughout. UserConfig guards the tree and drops nested elements with the original allocator.",
+    "H361 static audit. Configuration parsing and resolution contain no macro definitions, allow attributes or ignored let bindings. No source change needed.",
+    "H392 Only blaze-shell and local fixtures call parse_in. They now handle its Result. Storage already uses cap vectors and strings. No blaze-std dependency.",
+    "H414 static review confirmed cap strings and vectors, shell reload handling and no macro definitions, allow attributes or production casts. Added unrun tests for empty defaults, exact malformed-header diagnostics and allocator refusals during TOML parsing, including cleanup.",
+    "H446 edition_2026_11_ready=true (static review only). UserConfig owns private rules directly without Deref. Public abbreviations and rejected values retain their original allocators across swaps. Shell callers use iter and as_str.",
+    "H466 P2 (lib.rs). Bound TOML projection and propagate allocation refusal while building rules. Apply parser limits, validate rule keys and guard partially allocated strings and vectors. Prefer an exact hostname over a short-name match.",
+    "H466 edition_2026_11_ready=true (static review only). Added unrun tests for allocation failures, duplicate and deeply nested TOML, control characters and host precedence. Public UserConfig accessors and fields remain compatible with blaze-shell."
+  ]
+}

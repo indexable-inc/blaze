@@ -51,18 +51,18 @@ pub(super) fn check(node: &Value) -> Option<String> {
         if !matches!(at(option, "detail"), Value::Null | Value::Text(_)) {
             return Some(format!("<Question> options[{i}].detail must be words"));
         }
-        if options[..i].iter().any(|previous| at(previous, "label") == at(option, "label")) {
+        if options.iter().take(i).any(|previous| at(previous, "label") == at(option, "label")) {
             return Some(format!("<Question> options[{i}].label {label:?} is duplicated"));
         }
     }
     for key in ["recommended", "ahead"] {
-        if let Some(label) = prop(node, key).as_str()
-            && !options.iter().any(|option| at(option, "label").as_str() == Some(label))
-        {
-            return Some(format!("<Question> {key} {label:?} is not an option label"));
+        if let Some(label) = prop(node, key).as_str() {
+            if !options.iter().any(|option| at(option, "label").as_str() == Some(label)) {
+                return Some(format!("<Question> {key} {label:?} is not an option label"));
+            }
         }
     }
-    if options.is_empty() && prop(node, "allowText") == &Value::Bool(false) && prop(node, "answer").as_str().is_none_or(str::is_empty) {
+    if options.is_empty() && prop(node, "allowText") == &Value::Bool(false) && prop(node, "answer").as_str().map_or(true, str::is_empty) {
         return Some("<Question> needs options or allowText to accept an answer".to_owned());
     }
     None
@@ -83,7 +83,10 @@ fn optional_words(v: View<'_>, text: &str) {
 pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let a = b.fx.shared();
     let answer = prop(node, "answer").as_str().filter(|s| !s.is_empty());
-    let options = prop(node, "options").as_list().expect("Question options were checked");
+    let Some(options) = prop(node, "options").as_list() else {
+        v.text("<Question> options must be a list");
+        return;
+    };
     let recommended = prop(node, "recommended").as_str().filter(|s| !s.trim().is_empty());
     let allow_text = prop(node, "allowText") == &Value::Bool(true);
     let mut parts = Vec::with_capacity(5);
@@ -97,9 +100,9 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         if !words(node, "ahead").is_empty() { parts.push(("ahead", "hn.GenQuestionDetail")); }
     }
     view::for_each_of(v, parts.into_iter().map(|(k, p)| (k, p, ())), |_, _, _| {});
-    if let Some(receipt) = v.part("receipt") {
+    if let (Some(receipt), Some(answer)) = (v.part("receipt"), answer) {
         if let Some(t) = receipt.part("question") { t.text(&words(node, "text")); }
-        if let Some(t) = receipt.part("answer") { t.text(answer.expect("answered receipt")); }
+        if let Some(t) = receipt.part("answer") { t.text(answer); }
         return;
     }
     if let Some(heading) = v.part("heading") {
@@ -112,8 +115,11 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
             let recommended = at(o, "label").as_str() == recommended;
             (format!("o{i}"), if recommended { "hn.GenQuestionOptionRecommended" } else { "hn.GenQuestionOption" }, o)
         }), |row, option, _| {
-            let label = at(option, "label").as_str().expect("checked option label");
-            let head = row.part("head").expect("Question option heading");
+            let (Some(label), Some(head)) = (at(option, "label").as_str(), row.part("head")) else {
+                control::arm(row, None);
+                row.text("<Question> missing option label or heading");
+                return;
+            };
             if let Some(t) = head.part("label") { t.text(label); }
             if let Some(t) = row.part("detail") { optional_words(t, at(option, "detail").as_str().unwrap_or("")); }
             if let Some(t) = head.part("recommendation") { optional_words(t, if Some(label) == recommended { "Recommended" } else { "" }); }
@@ -148,7 +154,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn question_refuses_lossy_or_ambiguous_wire_data() {
+    fn question_refuses_lossy_or_ambiguous_wire_data() -> Result<(), blaze_data::pointer::PointerError> {
         let a = super::super::wire::test_al();
         let base = blaze_data::value!(in a; {"type":"Question", "props": {
             "text":"Which environment?", "value":"", "allowText":true,
@@ -166,24 +172,25 @@ mod tests {
             ("/props/allowText", blaze_data::value!(in a; "yes"), "allowText"),
         ] {
             let mut node = base.clone();
-            blaze_data::pointer::set(&mut node, path, value, a).expect("test path");
+            blaze_data::pointer::set(&mut node, path, value, a)?;
             assert!(check(&node).is_some_and(|s| s.contains(why)), "{node:?}");
         }
         let mut unknown = base;
-        blaze_data::pointer::set(&mut unknown, "/props/default", blaze_data::value!(in a; "Staging"), a).unwrap();
+        blaze_data::pointer::set(&mut unknown, "/props/default", blaze_data::value!(in a; "Staging"), a)?;
         assert!(check(&unknown).is_some_and(|s| s.contains("default")));
+        Ok(())
     }
 
     /// Prompt and option explanations wrap within narrow and wide rooms; long option sets stay bounded. A native
     /// pointer press activates exactly the label it shows, and the answered state removes the entire input surface.
     #[test]
-    fn question_layout_and_native_choice_dispatch() {
+    fn question_layout_and_native_choice_dispatch() -> Result<(), String> {
         use harness_native_api::Clock;
         use harness_native_ui_input_api::{Activated, PointerState};
         use harness_native_ui_layout_api::{ScrollExtent, Viewport};
         let a = super::super::wire::test_al();
         for width in [280.0, 720.0] {
-            let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+            let world = crate::app::scene_world()?;
             let w = world.world_ref();
             harness_native_ui_layout::install(w);
             harness_native_ui_input::install(w);
@@ -201,49 +208,52 @@ mod tests {
                 "options":options, "recommended":"Environment 0", "allowText":true, "value":"",
                 "onChoose":"choose", "onChange":"change", "onSubmit":"submit"
             }, "children":[]});
-            let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
-            let mut frame = |node: &Value, pointer: Option<PointerState>| {
+            let frame = |node: &Value, pointer: Option<PointerState>| {
                 if let Some(pointer) = pointer { world.set(pointer); }
-                fill(row, node, "test.question", None, false, &mut measure);
+                fill(row, node, "test.question", None, false, &mut test_measure);
                 harness_native_ui_layout::typeset::typeset(w, &mut harness_native_ui_layout::typeset::Estimate);
                 world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
                 world.progress_time(1.0 / 60.0);
             };
             for _ in 0..4 { frame(&node, None); }
-            let question = row.part("body").unwrap().part("g0").unwrap();
-            let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().expect("laid out question part");
-            let title = question.part("heading").unwrap().part("title").unwrap();
-            let list = question.part("options").unwrap();
-            let option = list.part("o0").unwrap();
-            let label = option.part("head").unwrap().part("label").unwrap();
-            let detail = option.part("detail").unwrap();
-            assert!(laid(title).w <= width && laid(title).h >= 26.0);
-            assert!((laid(option).w - laid(list).w).abs() < 1.0, "options fill the available width");
-            assert!(laid(detail).y >= laid(label).y + laid(label).h, "each explanation remains under its own label");
-            assert!(laid(list).h <= 320.0 && laid(list).h > 0.0);
-            assert!(list.entity().try_cloned::<&ScrollExtent>().is_some_and(|x| x.h > laid(list).h), "long choices scroll");
-            let field = question.part("response").unwrap().part("body").unwrap();
-            assert!((laid(field).w - laid(question).w).abs() < 1.0, "the answer field fills the question");
-            assert!(field.part("text").unwrap().entity().has(TextEdit::id()), "the shared native editor owns its caret");
+            let question = row.part("body").ok_or("missing body")?.part("g0").ok_or("missing g0")?;
+            let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().ok_or("missing question layout");
+            let title = question.part("heading").ok_or("missing heading")?.part("title").ok_or("missing title")?;
+            let list = question.part("options").ok_or("missing options")?;
+            let option = list.part("o0").ok_or("missing o0")?;
+            let label = option.part("head").ok_or("missing head")?.part("label").ok_or("missing label")?;
+            let detail = option.part("detail").ok_or("missing detail")?;
+            let at = laid(option)?;
+            let bounds = laid(list)?;
+            let title = laid(title)?;
+            let label = laid(label)?;
+            assert!(title.w <= width && title.h >= 26.0);
+            assert!((at.w - bounds.w).abs() < 1.0, "options fill the available width");
+            assert!(laid(detail)?.y >= label.y + label.h, "each explanation remains under its own label");
+            assert!(bounds.h <= 320.0 && bounds.h > 0.0);
+            assert!(list.entity().try_cloned::<&ScrollExtent>().is_some_and(|x| x.h > bounds.h), "long choices scroll");
+            let field = question.part("response").ok_or("missing response")?.part("body").ok_or("missing body")?;
+            assert!((laid(field)?.w - laid(question)?.w).abs() < 1.0, "the answer field fills the question");
+            assert!(field.part("text").ok_or("missing text")?.entity().has(TextEdit::id()), "the shared native editor owns its caret");
             let expected = control::send("test.question", "choose", blaze_data::value!(in a; "Environment 0"), a);
-            assert_eq!(option.entity().try_cloned::<&Action>().unwrap().name.as_str(), expected);
-            let at = laid(option);
+            assert_eq!(option.entity().try_cloned::<&Action>().ok_or("missing Action")?.name.as_str(), expected);
             let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0);
             for (down, went_down, went_up) in [(false,false,false),(true,true,false),(false,false,true)] {
                 frame(&node, Some(PointerState { x, y, down, went_down, went_up }));
             }
             let mut activated = Vec::new();
             world.new_query::<&Activated>().each_entity(|e, _| {
-                activated.push(e.try_cloned::<&Action>().expect("an activated action").name.as_str().to_owned());
+                activated.push(e.try_cloned::<&Action>().map(|a| a.name.as_str().to_owned()));
             });
-            assert_eq!(activated, [expected]);
-            blaze_data::pointer::set(&mut node, "/props/answer", blaze_data::value!(in a; "Environment 0"), a).unwrap();
+            assert_eq!(activated, [Some(expected)]);
+            blaze_data::pointer::set(&mut node, "/props/answer", blaze_data::value!(in a; "Environment 0"), a).map_err(|e| e.to_string())?;
             frame(&node, None);
-            let receipt = question.part("receipt").expect("compact answered receipt");
+            let receipt = question.part("receipt").ok_or("compact answered receipt")?;
             assert!(question.part("options").is_none() && question.part("response").is_none() && question.part("actions").is_none());
-            assert_eq!(receipt.part("answer").unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str(), "Environment 0");
-            assert!(laid(receipt).h < 120.0);
+            assert_eq!(receipt.part("answer").ok_or("missing answer")?.entity().try_cloned::<&Text>().ok_or("missing Text")?.s.as_str(), "Environment 0");
+            assert!(laid(receipt)?.h < 120.0);
         }
+        Ok(())
     }
 
 }

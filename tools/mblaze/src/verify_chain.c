@@ -13,6 +13,7 @@
  * Usage:
  *   /tmp/verify_chain [--mblaze-dir tools/mblaze] [--cc1 clang] [--cc2 gcc] [--cc3 filcc]
  */
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -135,7 +136,7 @@ static void sha256_update(MbSha256 *ctx, const uint8_t *data, size_t len) {
             ctx->buf_len = 0u;
         }
     }
-    while (i + 64u <= len) {
+    while (len - i >= 64u) {
         sha256_compress(ctx, data + i);
         i += 64u;
     }
@@ -235,7 +236,7 @@ static bool sha256_file(const char *path, uint8_t out[32]) {
             break;
         }
     }
-    (void)fclose(f);
+    if (fclose(f) != 0) { return false; }
     sha256_final(&ctx, out);
     return true;
 }
@@ -246,10 +247,32 @@ static bool sha256_file(const char *path, uint8_t out[32]) {
 
 typedef struct CompilerInfo {
     const char *bin;
+    char quoted_bin[512];
     char version_line[256];
     const char *family;
     bool available;
 } CompilerInfo;
+
+/* Keep paths literal when passing a command to the macOS/Linux shell. */
+static bool quote_path(char *dst, size_t cap, const char *path) {
+    size_t pos = 0u;
+    if (cap < 3u || path[0] == '\0') { return false; }
+    dst[pos++] = '\'';
+    while (*path != '\0') {
+        if (*path == '\'') {
+            if (cap - pos < 6u) { return false; }
+            memcpy(dst + pos, "'\\''", 4u);
+            pos += 4u;
+        } else {
+            if (cap - pos < 3u) { return false; }
+            dst[pos++] = *path;
+        }
+        path++;
+    }
+    dst[pos++] = '\'';
+    dst[pos] = '\0';
+    return true;
+}
 
 static bool contains_ci(const char *hay, const char *needle) {
     size_t nlen = strlen(needle);
@@ -270,24 +293,34 @@ static bool contains_ci(const char *hay, const char *needle) {
     return false;
 }
 
+/* Sizing and formatting evaluate the arguments twice. Keep them side-effect free. */
+#define RUN_COMMAND(...) run_command(snprintf(NULL, 0, __VA_ARGS__), __VA_ARGS__)
+
+static bool run_command(int need, const char *format, ...) {
+    char *cmd;
+    va_list args;
+    int written;
+    bool success;
+    if (need < 0 || (uintmax_t)need >= SIZE_MAX) { return false; }
+    cmd = malloc((size_t)need + 1u);
+    if (cmd == NULL) { return false; }
+    va_start(args, format);
+    written = vsnprintf(cmd, (size_t)need + 1u, format, args);
+    va_end(args);
+    success = written == need && system(cmd) == 0;
+    free(cmd);
+    return success;
+}
+
 static void probe_compiler(const char *bin, CompilerInfo *out) {
-    char cmd[512];
     FILE *f;
-    int n;
-    memset(out, 0, sizeof(*out));
-    out->bin = bin;
-    out->family = "unknown";
-    if (bin == NULL || bin[0] == '\0') {
+    *out = (CompilerInfo){ .bin = bin, .family = "unknown" };
+    if (bin == NULL || !quote_path(out->quoted_bin, sizeof(out->quoted_bin), bin)) {
         return;
     }
-    n = snprintf(cmd, sizeof(cmd), "%s --version > /tmp/mblaze_vc_ccver.txt 2>&1", bin);
-    if (n < 0 || (size_t)n >= sizeof(cmd)) {
-        return;
-    }
-    if (system(cmd) != 0) {
+    if (!RUN_COMMAND("%s --version > /tmp/mblaze_vc_ccver.txt 2>&1", out->quoted_bin)) {
         /* Try -v for TinyCC */
-        n = snprintf(cmd, sizeof(cmd), "%s -v > /tmp/mblaze_vc_ccver.txt 2>&1", bin);
-        if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
+        if (!RUN_COMMAND("%s -v > /tmp/mblaze_vc_ccver.txt 2>&1", out->quoted_bin)) {
             (void)remove("/tmp/mblaze_vc_ccver.txt");
             return;
         }
@@ -300,10 +333,13 @@ static void probe_compiler(const char *bin, CompilerInfo *out) {
                 out->version_line[len - 1u] = '\0';
                 len -= 1u;
             }
+        } else {
+            out->version_line[0] = '\0';
         }
-        (void)fclose(f);
+        if (fclose(f) != 0) { out->version_line[0] = '\0'; }
     }
     (void)remove("/tmp/mblaze_vc_ccver.txt");
+    if (out->version_line[0] == '\0') { return; }
     out->available = true;
     if (contains_ci(out->version_line, "fil-c") || contains_ci(out->version_line, "filc") || contains_ci(bin, "filcc")) {
         out->family = "filc";
@@ -326,14 +362,11 @@ static bool build_mblaze(
     const char *mblaze_dir,
     const char *out_bin
 ) {
-    char cmd[2048];
-    int n = snprintf(
-        cmd,
-        sizeof(cmd),
+    return RUN_COMMAND(
         "%s -std=c99 %s -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion "
         "%s/src/arena.c %s/src/diag.c %s/src/lexer.c %s/src/macro.c %s/src/clone.c "
         "%s/src/core_prelude.c %s/src/const_eval.c %s/src/trait_solver.c %s/src/workspace.c %s/src/process_pool.c "
-        "%s/src/parser.c %s/src/resolve.c %s/src/emit_c99.c %s/src/main.c -o %s",
+        "%s/src/parser.c %s/src/resolve.c %s/src/emit_c99.c %s/src/main.c -lm -o %s",
         cc_bin, opt_flag,
         mblaze_dir, mblaze_dir,
         mblaze_dir, mblaze_dir, mblaze_dir, mblaze_dir,
@@ -341,10 +374,6 @@ static bool build_mblaze(
         mblaze_dir, mblaze_dir, mblaze_dir, mblaze_dir,
         out_bin
     );
-    if (n < 0 || (size_t)n >= sizeof(cmd)) {
-        return false;
-    }
-    return system(cmd) == 0;
 }
 
 typedef struct ChainTarget {
@@ -399,7 +428,7 @@ static const ChainTarget TARGETS[] = {
     { "Rung 1a", "crates/blaze-fixed/src/planted.rs",          true,  false, 0, false },
     { "Rung 2a", "crates/blaze-format-core/src/placed.rs",     true,  false, 0, false },
     { "Rung 2a", "crates/blaze-format-core/src/planted.rs",    true,  false, 0, false },
-    { "Rung 3a", "crates/parser/src/line_break.rs",            true,  false, 0, true  },
+    { "Rung 3a", "tests/line_break_root.rs",                   true,  true,  0, true  },
     { "Wave E",  "crates/blaze-fixed/src/lib.rs",              true,  false, 0, false },
     { "Wave E",  "crates/edition/src/lib.rs",                  true,  false, 0, false },
     { "Wave E",  "crates/blaze-unicode/src/lib.rs",            true,  false, 0, false },
@@ -443,12 +472,13 @@ static const ChainTarget TARGETS[] = {
 
 int main(int argc, char **argv) {
     const char *mblaze_dir = "tools/mblaze";
+    char quoted_dir[2048];
     const char *arg_cc1 = NULL;
     const char *arg_cc2 = NULL;
     const char *arg_cc3 = NULL;
-    CompilerInfo c1;
-    CompilerInfo c2;
-    CompilerInfo c3;
+    CompilerInfo c1 = {0};
+    CompilerInfo c2 = {0};
+    CompilerInfo c3 = {0};
     bool has_cc3 = false;
     bool independent_families;
     bool three_way_independent = false;
@@ -467,8 +497,6 @@ int main(int argc, char **argv) {
     char man_hex_b[65];
     char man_hex_c[65];
     int ai;
-
-    memset(&c3, 0, sizeof(c3));
 
     for (ai = 1; ai < argc; ai += 1) {
         if (strcmp(argv[ai], "--mblaze-dir") == 0 && ai + 1 < argc) {
@@ -489,6 +517,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!quote_path(quoted_dir, sizeof(quoted_dir), mblaze_dir)) {
+        (void)fprintf(stderr, "ERROR: empty or oversized mblaze directory\n");
+        return 1;
+    }
     if (!sha256_self_test()) {
         return 1;
     }
@@ -499,7 +531,6 @@ int main(int argc, char **argv) {
     } else {
         static const char *const CANDS[] = { "clang", "gcc", "cc", "tcc" };
         size_t ci;
-        memset(&c1, 0, sizeof(c1));
         for (ci = 0u; ci < 4u; ci += 1u) {
             probe_compiler(CANDS[ci], &c1);
             if (c1.available) { break; }
@@ -516,7 +547,6 @@ int main(int argc, char **argv) {
         /* Prefer a genuinely independent compiler family for true DDC! */
         static const char *const CANDS[] = { "gcc", "gcc-14", "gcc-13", "tcc", "clang", "cc" };
         size_t ci;
-        memset(&c2, 0, sizeof(c2));
         for (ci = 0u; ci < 6u; ci += 1u) {
             CompilerInfo probe;
             probe_compiler(CANDS[ci], &probe);
@@ -573,16 +603,16 @@ int main(int argc, char **argv) {
         (void)printf("            --cc1 clang --cc2 gcc-14 for full 2-family Diverse Double-Compiling.\n");
     }
 
-    if (!build_mblaze(c1.bin, "-O0", mblaze_dir, bin_a)) {
+    if (!build_mblaze(c1.quoted_bin, "-O0", quoted_dir, bin_a)) {
         (void)fprintf(stderr, "ERROR: failed to build mblaze_ddc_a with %s -O0\n", c1.bin);
         return 1;
     }
-    if (!build_mblaze(c2.bin, "-O2", mblaze_dir, bin_b)) {
+    if (!build_mblaze(c2.quoted_bin, "-O2", quoted_dir, bin_b)) {
         (void)fprintf(stderr, "ERROR: failed to build mblaze_ddc_b with %s -O2\n", c2.bin);
         (void)remove(bin_a);
         return 1;
     }
-    if (has_cc3 && !build_mblaze(c3.bin, "-O2", mblaze_dir, bin_c)) {
+    if (has_cc3 && !build_mblaze(c3.quoted_bin, "-O2", quoted_dir, bin_c)) {
         (void)fprintf(stderr, "ERROR: failed to build mblaze_ddc_c with %s -O2\n", c3.bin);
         (void)remove(bin_a);
         (void)remove(bin_b);
@@ -595,11 +625,11 @@ int main(int argc, char **argv) {
 
     for (i = 0u; i < target_count; i += 1u) {
         char in_path[512];
-        char ext_flags[2048];
+        char quoted_input[4u * sizeof(in_path) + 3u];
+        char ext_flags[2048u + sizeof(quoted_dir)];
         char out_a[256];
         char out_b[256];
         char out_c[256];
-        char cmd[4096];
         uint8_t dig_a[32];
         uint8_t dig_b[32];
         uint8_t dig_c[32];
@@ -616,7 +646,8 @@ int main(int argc, char **argv) {
         } else {
             n = snprintf(in_path, sizeof(in_path), "%s", TARGETS[i].path);
         }
-        if (n < 0 || (size_t)n >= sizeof(in_path)) {
+        if (n < 0 || (size_t)n >= sizeof(in_path) ||
+            !quote_path(quoted_input, sizeof(quoted_input), in_path)) {
             return 1;
         }
         if (TARGETS[i].extern_mode == 1) {
@@ -624,7 +655,7 @@ int main(int argc, char **argv) {
                          "--extern ext_fmt_core=%s/tests/ext_fmt_core.rs "
                          "--extern blaze_align=crates/blaze-mem/src/align.rs "
                          "--extern blaze_xxh=crates/blaze-own/src/xxhash.rs ",
-                         mblaze_dir);
+                         quoted_dir);
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 2) {
             n = snprintf(ext_flags, sizeof(ext_flags),
@@ -641,6 +672,8 @@ int main(int argc, char **argv) {
         } else if (TARGETS[i].extern_mode == 4) {
             n = snprintf(ext_flags, sizeof(ext_flags),
                          "--extern blaze_rng=crates/blaze-rng/src/lib.rs "
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
                          "--extern blaze_leb128=crates/blaze-leb128/src/lib.rs "
                          "--extern blaze_int=crates/blaze-int/src/lib.rs "
                          "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
@@ -697,7 +730,7 @@ int main(int argc, char **argv) {
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 11) {
             n = snprintf(ext_flags, sizeof(ext_flags),
-                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs ");
+                         "--extern blaze_sys=%s/runtime/blaze_sys_c99.rs ", quoted_dir);
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 12) {
             n = snprintf(ext_flags, sizeof(ext_flags),
@@ -722,8 +755,8 @@ int main(int argc, char **argv) {
                          "--extern blaze_int=crates/blaze-int/src/lib.rs "
                          "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
                          "--extern blaze_own=crates/blaze-own/src/lib.rs "
-                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
-                         "--extern blaze_spin=crates/blaze-spin/src/lib.rs ");
+                         "--extern blaze_sys=%s/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_spin=crates/blaze-spin/src/lib.rs ", quoted_dir);
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 15) {
             n = snprintf(ext_flags, sizeof(ext_flags),
@@ -732,12 +765,12 @@ int main(int argc, char **argv) {
                          "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
                          "--extern blaze_own=crates/blaze-own/src/lib.rs "
                          "--extern blaze_hex=crates/blaze-hex/src/lib.rs "
-                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_sys=%s/runtime/blaze_sys_c99.rs "
                          "--extern blaze_paths=crates/blaze-paths/src/lib.rs "
                          "--extern blaze_spin=crates/blaze-spin/src/lib.rs "
                          "--extern blaze_data=crates/blaze-data/src/lib.rs "
                          "--extern blaze_semver=crates/blaze-semver/src/lib.rs "
-                         "--extern blaze_queue=crates/blaze-queue/src/lib.rs ");
+                         "--extern blaze_queue=crates/blaze-queue/src/lib.rs ", quoted_dir);
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 16) {
             n = snprintf(ext_flags, sizeof(ext_flags),
@@ -754,20 +787,20 @@ int main(int argc, char **argv) {
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 18) {
             n = snprintf(ext_flags, sizeof(ext_flags),
-                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_sys=%s/runtime/blaze_sys_c99.rs "
                          "--extern blaze_int=crates/blaze-int/src/lib.rs "
                          "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
                          "--extern blaze_own=crates/blaze-own/src/lib.rs "
-                         "--extern blaze_hex=crates/blaze-hex/src/lib.rs ");
+                         "--extern blaze_hex=crates/blaze-hex/src/lib.rs ", quoted_dir);
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 19) {
             n = snprintf(ext_flags, sizeof(ext_flags),
-                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_sys=%s/runtime/blaze_sys_c99.rs "
                          "--extern blaze_int=crates/blaze-int/src/lib.rs "
                          "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
                          "--extern blaze_own=crates/blaze-own/src/lib.rs "
                          "--extern blaze_hex=crates/blaze-hex/src/lib.rs "
-                         "--extern blaze_text=crates/blaze-text/src/lib.rs ");
+                         "--extern blaze_text=crates/blaze-text/src/lib.rs ", quoted_dir);
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 20) {
             n = snprintf(ext_flags, sizeof(ext_flags),
@@ -779,7 +812,7 @@ int main(int argc, char **argv) {
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 21) {
             n = snprintf(ext_flags, sizeof(ext_flags),
-                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_sys=%s/runtime/blaze_sys_c99.rs "
                          "--extern blaze_int=crates/blaze-int/src/lib.rs "
                          "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
                          "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
@@ -790,11 +823,11 @@ int main(int argc, char **argv) {
                          "--extern blaze_units=crates/blaze-units/src/lib.rs "
                          "--extern blaze_sha256=crates/blaze-sha256/src/lib.rs "
                          "--extern blaze_tar=crates/blaze-tar/src/lib.rs "
-                         "--extern blaze_cond=crates/blaze-cond/src/lib.rs ");
+                         "--extern blaze_cond=crates/blaze-cond/src/lib.rs ", quoted_dir);
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else if (TARGETS[i].extern_mode == 22) {
             n = snprintf(ext_flags, sizeof(ext_flags),
-                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_sys=%s/runtime/blaze_sys_c99.rs "
                          "--extern blaze_int=crates/blaze-int/src/lib.rs "
                          "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
                          "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
@@ -808,7 +841,7 @@ int main(int argc, char **argv) {
                          "--extern blaze_meter=crates/blaze-meter/src/lib.rs "
                          "--extern blaze_reclaim=crates/blaze-reclaim/src/lib.rs "
                          "--extern blaze_trace=crates/blaze-trace/src/lib.rs "
-                         "--extern blaze_machine=crates/blaze-machine/src/lib.rs ");
+                         "--extern blaze_machine=crates/blaze-machine/src/lib.rs ", quoted_dir);
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else {
             ext_flags[0] = '\0';
@@ -820,23 +853,20 @@ int main(int argc, char **argv) {
         n = snprintf(out_c, sizeof(out_c), "/tmp/mblaze_vc_c_%lu.c", (unsigned long)i);
         if (n < 0 || (size_t)n >= sizeof(out_c)) { return 1; }
 
-        n = snprintf(cmd, sizeof(cmd), "%s %s%s%s -o %s",
-                     bin_a, TARGETS[i].is_lib ? "--lib " : "", ext_flags, in_path, out_a);
-        if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
+        if (!RUN_COMMAND("%s %s%s%s -o %s",
+                         bin_a, TARGETS[i].is_lib ? "--lib " : "", ext_flags, quoted_input, out_a)) {
             (void)fprintf(stderr, "FAIL [%s]: mblaze_ddc_a failed to transpile\n", in_path);
             return 1;
         }
-        n = snprintf(cmd, sizeof(cmd), "%s %s%s%s -o %s",
-                     bin_b, TARGETS[i].is_lib ? "--lib " : "", ext_flags, in_path, out_b);
-        if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
+        if (!RUN_COMMAND("%s %s%s%s -o %s",
+                         bin_b, TARGETS[i].is_lib ? "--lib " : "", ext_flags, quoted_input, out_b)) {
             (void)fprintf(stderr, "FAIL [%s]: mblaze_ddc_b failed to transpile\n", in_path);
             (void)remove(out_a);
             return 1;
         }
         if (has_cc3) {
-            n = snprintf(cmd, sizeof(cmd), "%s %s%s%s -o %s",
-                         bin_c, TARGETS[i].is_lib ? "--lib " : "", ext_flags, in_path, out_c);
-            if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
+            if (!RUN_COMMAND("%s %s%s%s -o %s",
+                             bin_c, TARGETS[i].is_lib ? "--lib " : "", ext_flags, quoted_input, out_c)) {
                 (void)fprintf(stderr, "FAIL [%s]: mblaze_ddc_c (%s) failed to transpile\n", in_path, c3.bin);
                 (void)remove(out_a);
                 (void)remove(out_b);
@@ -886,12 +916,10 @@ int main(int argc, char **argv) {
             char o_path[256];
             n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_vc_leaf_%lu.o", (unsigned long)i);
             if (n < 0 || (size_t)n >= sizeof(o_path)) { return 1; }
-            n = snprintf(
-                cmd, sizeof(cmd),
+            if (!RUN_COMMAND(
                 "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -I%s/runtime -c %s -o %s",
-                c2.bin, mblaze_dir, out_b, o_path
-            );
-            if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
+                c2.quoted_bin, quoted_dir, out_b, o_path
+            )) {
                 (void)fprintf(stderr, "FAIL [%s]: strict C99 compile failed\n", in_path);
                 return 1;
             }
@@ -908,7 +936,6 @@ int main(int argc, char **argv) {
     {
         char objs[1024];
         size_t opos = 0u;
-        char cmd[2048];
         int n;
         objs[0] = '\0';
         for (i = 0u; i < target_count; i += 1u) {
@@ -918,14 +945,12 @@ int main(int argc, char **argv) {
                 opos += (size_t)n;
             }
         }
-        n = snprintf(
-            cmd, sizeof(cmd),
+        if (!RUN_COMMAND(
             "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -I%s/runtime "
             "%s/tests/harness_rung1.c%s "
             "-o /tmp/mblaze_vc_harness && /tmp/mblaze_vc_harness",
-            c2.bin, mblaze_dir, mblaze_dir, objs
-        );
-        if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
+            c2.quoted_bin, quoted_dir, quoted_dir, objs
+        )) {
             (void)fprintf(stderr, "FAIL: real-crate harness failed\n");
             return 1;
         }

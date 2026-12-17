@@ -53,7 +53,7 @@ fn bump(b: &mut BodyBuf, n: PatId) -> ExprId {
 /// `match <scrutinee> { <pat> if <guard> => <taken>, _ => 0 }`.
 fn guarded(b: &mut BodyBuf, scrutinee: ExprId, pat: PatId, guard: ExprId, taken: ExprId) -> ExprId {
     let (wild, zero) = (b.pat(Pat::Wild), b.int(0, None));
-    let start = b.arms.0.len() as u32;
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture fits u32") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat, guard: Some(guard), body: taken });
         b.arms.0.push(Arm { pat: wild, guard: None, body: zero });
@@ -87,7 +87,7 @@ fn one_two(b: &mut BodyBuf) -> ExprId {
 /// }
 /// ```
 fn guards_body(b: &mut BodyBuf) -> ExprId {
-    let u32_ty = b.types.intern(U32).expect("a type interns");
+    let Ok(u32_ty) = b.types.intern(U32) else { panic!("a type interns") };
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
     let counter = |b: &mut BodyBuf, stmts: &mut Vec<Stmt, Global>, name: &str| {
         let p = b.bind(name);
@@ -196,7 +196,10 @@ fn seventy_flat_alternatives_reach_the_last_in_guarded_match_and_if_let() {
     w.func(1, "main", &[], U32);
     for if_let in [false, true] {
         let mut b = BodyBuf::new();
-        let alts: [PatId; 70] = core::array::from_fn(|n| b.pat_int(n as u128));
+        let alts: [PatId; 70] = core::array::from_fn(|n| {
+            let Ok(index) = u128::try_from(n) else { panic!("fixture index") };
+            b.pat_int(index)
+        });
         let pat = or(&mut b, &alts);
         let scrutinee = b.int(69, SU32);
         let taken = b.int(42, SU32);
@@ -255,7 +258,7 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         };
         let path_expr = g_lit(&mut b, 5);
         let err_path = b.path("ErrVal");
-        let fstart = b.field_inits.0.len() as u32;
+        let Ok(fstart) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture fits u32") };
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of("path"), expr: path_expr });
             b.field_inits.0.push(FieldInit { name: Name::of("kind"), expr: kind_expr });
@@ -273,7 +276,7 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         let inner_wild = b.pat(Pat::Wild);
         let t_lit = b.e(Expr::Lit(Lit::Bool(true)));
         let f_lit = b.e(Expr::Lit(Lit::Bool(false)));
-        let inner_start = b.arms.0.len() as u32;
+        let Ok(inner_start) = u32::try_from(b.arms.0.len()) else { panic!("fixture fits u32") };
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat: nf_pat, guard: None, body: t_lit });
             b.arms.0.push(Arm { pat: inner_wild, guard: None, body: f_lit });
@@ -291,7 +294,7 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         let pat3 = b.pat(Pat::Path(ok_path));
         let body3 = b.int(30, SU32);
 
-        let outer_start = b.arms.0.len() as u32;
+        let Ok(outer_start) = u32::try_from(b.arms.0.len()) else { panic!("fixture fits u32") };
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat: pat1, guard: Some(guard), body: body1 });
             b.arms.0.push(Arm { pat: pat2, guard: None, body: body2 });
@@ -318,17 +321,17 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
                     Ok(Outcome::Done(c)) => c,
                     other => panic!("drop_in_place check failed: {:?}", other.err()),
                 };
-                let sig = w.sig(DROP_IN_PLACE).expect("sig");
-                let args = ground.intern_list(&[ty]).expect("intern");
+                let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("sig") };
+                let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
                 let mut subst = Subst { args: &[ty], ground: &mut *ground, scratch: Alloc::global() };
                 let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
                     .unwrap_or_else(|e| panic!("glue: {e}"));
                 (args, built)
             };
-            let gg = ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)).expect("G");
-            let kg = ground.intern(kind).expect("Kind");
-            let eg = ground.intern(err_val).expect("ErrVal");
-            let rg = ground.intern(res_ty).expect("Res");
+            let Ok(gg) = ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)) else { panic!("G") };
+            let Ok(kg) = ground.intern(kind) else { panic!("Kind") };
+            let Ok(eg) = ground.intern(err_val) else { panic!("ErrVal") };
+            let Ok(rg) = ground.intern(res_ty) else { panic!("Res") };
             let glues = [glue(&mut ground, gg), glue(&mut ground, kg), glue(&mut ground, eg), glue(&mut ground, rg)];
             let mut fns: Vec<(ItemKey, Option<List>, &Built<Global>), Global> = Vec::new_in(Global);
             for (args, built) in glues.iter() {
@@ -336,7 +339,10 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
             }
             fns.push((MAIN, None, &main));
             DROPPED.with(|d| d.borrow_mut().clear());
-            let out = run_native_with(&[(G_DROP, host_g_drop as usize as u64)], &fns) as u32;
+            let host = [(G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop))];
+            let Ok(out) = u32::try_from(run_native_with(&host, &fns) & u64::from(u32::MAX)) else {
+                panic!("low word")
+            };
             let seen = DROPPED.with(|d| d.borrow().clone());
             return (out, seen);
         }

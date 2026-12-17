@@ -38,7 +38,7 @@ const WORD: usize = size_of::<u64>();
 /// A file of words mapped shared: what every process that opened it reads and writes.
 pub struct Shared {
     words: NonNull<AtomicU64>,
-    len: usize,
+    layout: core::alloc::Layout,
     path: PathBuf,
 }
 
@@ -65,15 +65,21 @@ impl Shared {
             why,
         };
         let io = |op: &'static str| move |source: io::Error| error(SharedWhy::Io { op, source });
-        assert!(
-            initial.len() <= len && identity <= initial.len() && len > 0,
-            "a shared file of {len} words with {} initial and {identity} identity words",
-            initial.len()
-        );
+        if len == 0 || initial.len() > len || identity > initial.len() {
+            return Err(io("size the mapping")(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a shared file of {len} words with {} initial and {identity} identity words", initial.len()),
+            )));
+        }
+        // Check both multiplication and the isize::MAX bound of from_raw_parts
+        // before creating a file or interpreting an existing one.
+        let layout = core::alloc::Layout::array::<AtomicU64>(len).map_err(|_| {
+            io("size the mapping")(io::Error::new(io::ErrorKind::InvalidInput, "too many shared words"))
+        })?;
         let file = match open(path) {
             Ok(file) => file,
             Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
-                create(path, initial, len).map_err(io("create"))?;
+                create(path, initial, layout).map_err(io("create"))?;
                 open(path).map_err(io("open the file just made"))?
             }
             Err(other) => return Err(io("open")(other)),
@@ -83,15 +89,16 @@ impl Shared {
         if meta.uid() != mine {
             return Err(error(SharedWhy::Owner { uid: meta.uid(), mine }));
         }
-        let want = (len * WORD) as u64;
+        let want = crate::wide_len(layout.size());
         if meta.len() != want {
             return Err(error(SharedWhy::Length { bytes: meta.len(), want }));
         }
-        let words = map(&file, len).map_err(io("mmap"))?;
         // alloc: the path the file's errors name, once it is opened
-        let shared = Shared { words, len, path: path.to_path_buf() };
-        for (word, &want) in initial.iter().enumerate().take(identity) {
-            let found = shared.words()[word].load(core::sync::atomic::Ordering::SeqCst);
+        let owned_path = path.to_path_buf();
+        let words = map(&file, layout).map_err(io("mmap"))?;
+        let shared = Shared { words, layout, path: owned_path };
+        for (word, (&want, mapped)) in initial.iter().zip(shared.words()).take(identity).enumerate() {
+            let found = mapped.load(core::sync::atomic::Ordering::SeqCst);
             if found != want {
                 return Err(error(SharedWhy::Identity { word, found, want }));
             }
@@ -101,8 +108,8 @@ impl Shared {
 
     /// The mapped words.
     pub fn words(&self) -> &[AtomicU64] {
-        // SAFETY: `len` atomics mapped readable and writable until `Drop`, aligned to a page.
-        unsafe { core::slice::from_raw_parts(self.words.as_ptr(), self.len) }
+        // SAFETY: the checked array layout is mapped read/write until Drop, page aligned.
+        unsafe { core::slice::from_raw_parts(self.words.as_ptr(), self.layout.size() / WORD) }
     }
 
     pub fn path(&self) -> &Path {
@@ -120,12 +127,18 @@ impl Shared {
         deadline: Deadline,
         clock: &impl Clock,
     ) -> Result<Waited<()>, WaitError> {
-        crate::wait::wait_shared(what, &self.words()[index], expected, deadline, clock)
+        let word = self.words().get(index).ok_or_else(|| {
+            WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "shared word index out of bounds"))
+        })?;
+        crate::wait::wait_shared(what, word, expected, deadline, clock)
     }
 
-    /// Wakes every thread of every process sleeping on word `index`.
+    /// Wakes every thread of every process sleeping on word `index`. An index
+    /// outside this mapping has no waiters.
     pub fn wake_all(&self, index: usize) {
-        crate::wait::wake_shared(&self.words()[index]);
+        if let Some(word) = self.words().get(index) {
+            crate::wait::wake_shared(word);
+        }
     }
 }
 
@@ -133,7 +146,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: the mapping `map` made, of this length, unmapped once; no `&` to its words
         // outlives `self`.
-        _ = unsafe { munmap(self.words.cast(), self.len * WORD) };
+        _ = unsafe { munmap(self.words.cast(), self.layout.size()) };
     }
 }
 
@@ -144,16 +157,29 @@ fn open(path: &Path) -> io::Result<File> {
 /// Writes the whole file under a name of this process's, then links it into place: a file at
 /// `path` is never seen part-written. A link that finds one there lost the race to another
 /// first process, whose file is the one.
-fn create(path: &Path, initial: &[u64], len: usize) -> io::Result<()> {
-    let mut temp = OsString::from(path.as_os_str());
-    // alloc: a file name, once the file is made
-    temp.push(format!(".{}.new", blaze_sys::posix::thread::getpid()));
-    let temp = PathBuf::from(temp);
+fn create(path: &Path, initial: &[u64], layout: core::alloc::Layout) -> io::Result<()> {
+    // Another thread can be creating the same file. Only clean up a name we
+    // exclusively acquired, even if a previous process left one behind.
+    let pid = blaze_sys::posix::thread::getpid();
+    let mut attempt = 0u64;
+    let (temp, mut file) = loop {
+        let mut temp = OsString::from(path.as_os_str());
+        // alloc: one candidate name per exclusive open
+        temp.push(if attempt == 0 { format!(".{pid}.new") } else { format!(".{pid}.{attempt}.new") });
+        let temp = PathBuf::from(temp);
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                attempt = attempt.checked_add(1).ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let written = (|| {
-        let mut file =
-            OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
         // alloc: the file's bytes, once the file is made (a page)
-        let mut bytes = vec![0u8; len * WORD];
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(layout.size()).map_err(io::Error::other)?;
+        bytes.resize(layout.size(), 0u8);
         for (chunk, word) in bytes.chunks_exact_mut(WORD).zip(initial) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
@@ -169,7 +195,7 @@ fn create(path: &Path, initial: &[u64], len: usize) -> io::Result<()> {
     removed
 }
 
-fn map(file: &File, len: usize) -> io::Result<NonNull<AtomicU64>> {
+fn map(file: &File, layout: core::alloc::Layout) -> io::Result<NonNull<AtomicU64>> {
     use std::os::fd::AsRawFd as _;
     // SAFETY: a new shared mapping of the whole file, readable and writable; the kernel picks
     // the address (no `FIXED`, so nothing is replaced). The descriptor may close after: the
@@ -177,7 +203,7 @@ fn map(file: &File, len: usize) -> io::Result<NonNull<AtomicU64>> {
     let at = unsafe {
         blaze_sys::posix::io::mmap(
             None,
-            len * WORD,
+            layout.size(),
             Prot::READ | Prot::WRITE,
             MapFlags::SHARED,
             Some(blaze_sys::Fd::new(file.as_raw_fd())),
@@ -238,7 +264,7 @@ impl core::error::Error for SharedError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.why {
             SharedWhy::Io { source, .. } => Some(source),
-            _ => None,
+            SharedWhy::Length { .. } | SharedWhy::Identity { .. } | SharedWhy::Owner { .. } => None,
         }
     }
 }
@@ -267,19 +293,46 @@ mod tests {
     fn the_first_process_stamps_the_header_and_others_see_it() {
         let held = dir("stamp");
         let path = held.join("machine.1");
-        let first = Shared::open_or_create(&path, &HEADER, LEN, 2).expect("the file is made");
+        let first = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
         let words: Vec<u64> = first.words().iter().map(|word| word.load(SeqCst)).collect();
         assert_eq!(&words[..4], &HEADER);
         assert!(words[4..].iter().all(|&word| word == 0), "{words:?}");
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), (LEN * 8) as u64);
+        assert_eq!(crate::ok(std::fs::metadata(&path)).len(), crate::ok(u64::try_from(LEN * 8)));
         // Another header asked: the file's stays, as only its identity is checked.
-        let second = Shared::open_or_create(&path, &[HEADER[0], HEADER[1], 1, 1], LEN, 2)
-            .expect("the file opens");
+        let second = crate::ok(Shared::open_or_create(
+            &path, &[HEADER[0], HEADER[1], 1, 1], LEN, 2));
         assert_eq!(second.words()[2].load(SeqCst), HEADER[2]);
         first.words()[9].store(77, SeqCst);
         assert_eq!(second.words()[9].load(SeqCst), 77);
-        let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        let leftovers = crate::ok(std::fs::read_dir(held.path())).count();
         assert_eq!(leftovers, 1, "the file made under a name of its own was left");
+    }
+
+    #[test]
+    fn invalid_array_lengths_fail_before_file_creation() {
+        let held = dir("oversize");
+        let path = held.join("machine.1");
+        for len in [(usize::MAX >> 1) / super::WORD + 1, usize::MAX / super::WORD + 2] {
+            let Err(error) = Shared::open_or_create(&path, &HEADER, len, 2) else {
+                panic!("mapped an invalid array of {len} words");
+            };
+            assert!(matches!(error.why, SharedWhy::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::InvalidInput));
+            assert!(!crate::ok(path.try_exists()));
+        }
+    }
+
+    #[test]
+    fn a_competing_creator_keeps_its_unpublished_file() {
+        let held = dir("race");
+        let path = held.join("machine.1");
+        let pid = blaze_sys::posix::thread::getpid();
+        let other = held.join(format!("machine.1.{pid}.new"));
+        crate::ok(std::fs::write(&other, b"unfinished"));
+        let shared = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
+        assert_eq!(shared.words()[0].load(SeqCst), HEADER[0]);
+        assert_eq!(crate::ok(std::fs::read(other)), b"unfinished");
+        assert_eq!(crate::ok(std::fs::read_dir(held.path())).count(), 2);
     }
 
     /// Invariant: a file of another length is refused naming it, and left as it is.
@@ -287,13 +340,13 @@ mod tests {
     fn a_file_of_another_length_is_refused_and_left_whole() {
         let held = dir("length");
         let path = held.join("machine.1");
-        std::fs::write(&path, [7u8; 10]).unwrap();
+        crate::ok(std::fs::write(&path, [7u8; 10]));
         let Err(error) = Shared::open_or_create(&path, &HEADER, LEN, 2) else {
             panic!("a file of 10 bytes was mapped as {LEN} words");
         };
         assert!(matches!(error.why, SharedWhy::Length { bytes: 10, want: 128 }), "{error}");
         assert!(error.to_string().contains(&path.display().to_string()), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), [7u8; 10], "the file was changed");
+        assert_eq!(crate::ok(std::fs::read(&path)), [7u8; 10], "the file was changed");
     }
 
     /// Invariant: a file of another identity (another magic or layout) is refused naming the
@@ -302,7 +355,7 @@ mod tests {
     fn a_file_of_another_identity_is_refused() {
         let held = dir("identity");
         let path = held.join("machine.1");
-        drop(Shared::open_or_create(&path, &HEADER, LEN, 2).expect("the file is made"));
+        drop(crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2)));
         let Err(error) = Shared::open_or_create(&path, &[HEADER[0], 2], LEN, 2) else {
             panic!("a file of layout 1 was mapped as layout 2");
         };
@@ -314,12 +367,12 @@ mod tests {
     fn a_wait_nobody_wakes_ends_at_its_deadline() {
         let held = dir("deadline");
         let path = held.join("machine.1");
-        let shared = Shared::open_or_create(&path, &HEADER, LEN, 2).expect("the file is made");
+        let shared = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
         let clock = Monotonic::new();
         let wait = Duration::from_millis(30);
-        let waited = shared
-            .wait("a test's wait nobody wakes", 5, 0, Deadline::after(clock.now(), wait), &clock)
-            .unwrap();
+        let waited = crate::ok(shared.wait(
+            "a test's wait nobody wakes", 5, 0, Deadline::after(clock.now(), wait), &clock,
+        ));
         assert_eq!(waited, Waited::Deadline);
         assert!(clock.now() >= wait);
     }
@@ -331,9 +384,9 @@ mod tests {
     fn a_wait_is_woken_through_another_mapping() {
         let held = dir("wake");
         let path = held.join("machine.1");
-        let waiter_side = Arc::new(Shared::open_or_create(&path, &HEADER, LEN, 2).unwrap());
-        let waker_side = Shared::open_or_create(&path, &HEADER, LEN, 2).unwrap();
-        let waiter = std::thread::Builder::new()
+        let waiter_side = Arc::new(crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2)));
+        let waker_side = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
+        let waiter = crate::ok(std::thread::Builder::new()
             .name("shared-wait-test".into())
             .spawn({
                 let shared = waiter_side.clone();
@@ -344,16 +397,16 @@ mod tests {
                     (waited, clock.now())
                 }
             })
-            .unwrap();
+        );
         let clock = Monotonic::new();
         while !waiter.is_finished() {
             waker_side.wake_all(4);
             let pause = Deadline::after(clock.now(), Duration::from_millis(5));
-            crate::wait::sleep_until("a test's pause between wakes", pause, &clock).unwrap();
+            crate::ok(crate::wait::sleep_until("a test's pause between wakes", pause, &clock));
             assert!(clock.now() < Duration::from_secs(30), "the waiter was never woken");
         }
-        let (waited, took) = waiter.join().unwrap();
-        assert_eq!(waited.unwrap(), Waited::Ready(()));
+        let (waited, took) = crate::ok(waiter.join());
+        assert_eq!(crate::ok(waited), Waited::Ready(()));
         assert!(took < Duration::from_secs(30), "the wait took {took:?}");
         assert_eq!(waiter_side.words()[4].load(SeqCst), 0);
     }

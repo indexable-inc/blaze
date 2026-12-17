@@ -34,9 +34,9 @@
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, blaze_int::idx, cap::BTreeSet};
 
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guard, GuardedVec, guard};
 use crate::{CodeRef, Nanos, SlotId, ThreadId, Why};
 
 /// A function instance as a code record names its target: the item's stable id and its type
@@ -131,8 +131,8 @@ impl fmt::Display for Error {
                     f,
                     "slot {} was given record {} while its first record {} is placed: a later tier is published through `Slots`",
                     slot.0,
-                    blaze_hex::Hex(&other.0[..4]),
-                    blaze_hex::Hex(&first.0[..4])
+                    blaze_hex::Hex(other.0.first_chunk::<4>().ok_or(fmt::Error)?),
+                    blaze_hex::Hex(first.0.first_chunk::<4>().ok_or(fmt::Error)?)
                 )
             }
         }
@@ -172,13 +172,71 @@ struct Row {
     state: State,
 }
 
+/// Both ends of the first-call protocol coalesce repeated asks and wake one
+/// slot in arrival order, without walking threads parked on other slots.
+pub(crate) struct Waiters<'a> {
+    by_slot: Map<SlotId, GuardedVec<'a, ThreadId>, FixedState, Alloc<'a>>,
+    waiting: Map<(SlotId, ThreadId), (), FixedState, Alloc<'a>>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> Waiters<'a> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            by_slot: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            waiting: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            alloc,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub(crate) fn admit(&mut self, slot: SlotId, thread: ThreadId, limit: usize) -> bool {
+        if self.waiting.contains_key(&(slot, thread)) {
+            return true;
+        }
+        if self.len() >= limit {
+            return false;
+        }
+        self.waiting.insert((slot, thread), ());
+        let alloc = self.alloc;
+        self.by_slot.entry(slot).or_insert_with(|| GuardedVec::new_in(alloc)).push(thread);
+        true
+    }
+
+    pub(crate) fn wake(&mut self, slot: SlotId, mut emit: impl FnMut(ThreadId)) {
+        if let Some(threads) = self.by_slot.remove(&slot) {
+            for &thread in threads.as_slice() {
+                self.waiting.remove(&(slot, thread));
+                emit(thread);
+            }
+        }
+    }
+}
+
+/// Walk only due deadlines. Simultaneous callbacks retain the original slot order.
+pub(crate) fn expired<'a>(deadlines: &BTreeSet<(Nanos, SlotId)>, now: Nanos, alloc: Alloc<'a>) -> GuardedVec<'a, SlotId> {
+    let mut due = GuardedVec::new_in(alloc);
+    for &(deadline, slot) in deadlines.iter() {
+        if deadline > now {
+            break;
+        }
+        due.push(slot);
+    }
+    due.sort_unstable();
+    due
+}
+
 /// The first calls of one program. See the module's documentation.
 pub struct FirstCall<'a> {
     config: Config,
     rows: GuardedVec<'a, Row>,
     by_symbol: Map<Symbol, SlotId, FixedState, Alloc<'a>>,
     /// Threads waiting in a stub, each with its slot; at most `config.most_waiters`.
-    waiters: GuardedVec<'a, (SlotId, ThreadId)>,
+    waiters: Waiters<'a>,
+    deadlines: Guard<'a, BTreeSet<(Nanos, SlotId)>>,
     #[cfg(test)]
     pub(crate) slip: Slip,
 }
@@ -189,7 +247,8 @@ impl<'a> FirstCall<'a> {
             config,
             rows: GuardedVec::new_in(alloc),
             by_symbol: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            waiters: GuardedVec::new_in(alloc),
+            waiters: Waiters::new(alloc),
+            deadlines: guard(BTreeSet::new(), alloc),
             #[cfg(test)]
             slip: Slip::None,
         }
@@ -197,7 +256,7 @@ impl<'a> FirstCall<'a> {
 
     /// The slots numbered so far.
     pub fn slots(&self) -> u32 {
-        self.rows.len() as u32
+        u32::try_from(self.rows.len()).unwrap_or(u32::MAX)
     }
 
     pub fn state(&self, slot: SlotId) -> Result<State, Error> {
@@ -271,15 +330,14 @@ impl<'a> FirstCall<'a> {
                 out.extend([Do::Wake { thread, slot, woken: Woken::Fail(why) }]);
                 return Ok(());
             }
-            State::Stub | State::Known(_) | State::Asked { .. } | State::Publishing(_) => {}
-        }
-        if self.waiters.len() as u64 >= u64::from(self.config.most_waiters) {
-            return Err(Error::Waiters { most: self.config.most_waiters });
-        }
-        self.waiters.push((slot, thread));
-        match row.state {
+            State::Stub | State::Known(_) | State::Asked { .. } | State::Publishing(_)
+                if !self.waiters.admit(slot, thread, idx(self.config.most_waiters)) =>
+            {
+                return Err(Error::Waiters { most: self.config.most_waiters });
+            }
             State::Stub => {
                 self.row_mut(slot)?.state = State::Asked { since: now };
+                with alloc = self.deadlines.1 { self.deadlines.0.insert((now.after(self.config.ask_bound), slot)); }
                 out.extend([Do::Ask { slot, symbol: row.symbol }]);
             }
             State::Known(code) => self.publish(slot, code, out)?,
@@ -287,7 +345,6 @@ impl<'a> FirstCall<'a> {
             State::Asked { .. } if self.slip == Slip::AskTwice => out.extend([Do::Ask { slot, symbol: row.symbol }]),
             // Single flight: the ask or the publish under way answers this thread too.
             State::Asked { .. } | State::Publishing(_) => {}
-            State::Bound(_) | State::Failed(_) => unreachable!("answered above"),
         }
         Ok(())
     }
@@ -299,8 +356,7 @@ impl<'a> FirstCall<'a> {
         match (state, answer) {
             (State::Asked { .. }, Ok(code)) => self.publish(slot, code, out),
             (State::Asked { .. }, Err(why)) => {
-                self.row_mut(slot)?.state = State::Failed(why);
-                self.wake(slot, Woken::Fail(why), out);
+                self.fail_ask(slot, why, out);
                 Ok(())
             }
             // An offer arrived before the answer it crossed: the same record is nothing new.
@@ -340,18 +396,25 @@ impl<'a> FirstCall<'a> {
     /// waiters with [`Why::Overran`].
     pub fn tick(&mut self, now: Nanos, out: &mut impl Extend<Do>) {
         let bound = self.config.ask_bound;
-        for index in 0..self.rows.len() {
-            let State::Asked { since } = self.rows[index].state else { continue };
-            if since.after(bound) > now {
-                continue;
+        for slot in expired(&self.deadlines.0, now, self.deadlines.1) {
+            self.fail_ask(slot, Why::Overran { bound }, out);
+        }
+    }
+
+    fn fail_ask(&mut self, slot: SlotId, why: Why, out: &mut impl Extend<Do>) {
+        if let Some(row) = self.rows.get_mut(slot.index()) {
+            if let State::Asked { since } = row.state {
+                row.state = State::Failed(why);
+                with alloc = self.deadlines.1 { self.deadlines.0.remove(&(since.after(self.config.ask_bound), slot)); }
+                self.wake(slot, Woken::Fail(why), out);
             }
-            let why = Why::Overran { bound };
-            self.rows[index].state = State::Failed(why);
-            self.wake(SlotId(index as u32), Woken::Fail(why), out);
         }
     }
 
     fn publish(&mut self, slot: SlotId, code: CodeRef, out: &mut impl Extend<Do>) -> Result<(), Error> {
+        if let State::Asked { since } = self.row(slot)?.state {
+            with alloc = self.deadlines.1 { self.deadlines.0.remove(&(since.after(self.config.ask_bound), slot)); }
+        }
         self.row_mut(slot)?.state = State::Publishing(code);
         out.extend([Do::Publish { slot, code }]);
         #[cfg(test)]
@@ -363,9 +426,6 @@ impl<'a> FirstCall<'a> {
 
     /// Wakes every thread waiting in `slot`'s stub, in the order they came.
     fn wake(&mut self, slot: SlotId, woken: Woken, out: &mut impl Extend<Do>) {
-        out.extend(self.waiters.iter().filter_map(|&(at, thread)| {
-            (at == slot).then_some(Do::Wake { thread, slot, woken })
-        }));
-        self.waiters.retain(|&(at, _)| at != slot);
+        self.waiters.wake(slot, |thread| out.extend([Do::Wake { thread, slot, woken }]));
     }
 }

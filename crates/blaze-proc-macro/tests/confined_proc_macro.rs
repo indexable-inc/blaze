@@ -7,6 +7,8 @@
 //! outside the outer test-runner Seatbelt, allowing `Runtime` to apply a REAL `(deny default)`
 //! Seatbelt SBPL profile to each spawned proc-macro worker child!
 
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt as _,
@@ -33,10 +35,11 @@ use blaze_proc_macro::{
 /// - index 1 (`escape_write`): attempts `open(target, O_WRONLY|O_CREAT|O_TRUNC, 0644)` outside
 ///   the sandbox and emits `const ESCAPE: (&str, i32) = ("blocked"|"ALLOWED", <errno>);`
 /// - index 2 (`crash_abort`): calls `abort()` (`SIGABRT`)
-/// - index 3 (`crash_segv`): writes to NULL (`SIGSEGV`)
+/// - index 3 (`crash_segv`): raises `SIGSEGV` without an undefined null write
 const FIXTURE_C: &str = r#"
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -124,8 +127,7 @@ uint32_t blaze_proc_macro_expand(
         abort();
     }
     if (macro_index == 3) {
-        volatile int* p = (volatile int*)0;
-        *p = 42;
+        raise(SIGSEGV);
         return 0;
     }
     if (macro_index == 1) {
@@ -170,7 +172,7 @@ uint32_t blaze_proc_macro_expand(
     const char* req_var = "BLAZE_TEST_COMPTIME_REQ_HEX";
     ssize_t hex_n = cb->env_var(cb->ctx, (const uint8_t*)req_var, strlen(req_var), (uint8_t*)hex_req, sizeof(hex_req) - 1);
     int comptime_ok = 0;
-    if (hex_n > 0 && cb->comptime_frame != NULL) {
+    if (hex_n > 0 && (size_t)hex_n < sizeof(hex_req) && cb->comptime_frame != NULL) {
         uint8_t raw_req[256];
         size_t raw_len = decode_hex(hex_req, (size_t)hex_n, raw_req, sizeof(raw_req));
         const uint8_t* reply_ptr = NULL;
@@ -499,7 +501,7 @@ fn cc_path() -> &'static str {
 fn compile_fixture_dylib(work_dir: &Path) -> PathBuf {
     let c_path = work_dir.join("fixture_pm.c");
     let dylib_path = work_dir.join(NATIVE_MODULE_FILE);
-    fs::write(&c_path, FIXTURE_C).expect("write fixture_pm.c");
+    fs::write(&c_path, FIXTURE_C).unwrap_or_else(|e| panic!("write fixture_pm.c: {e:?}"));
 
     let mut cmd = Command::new(cc_path());
     #[cfg(target_os = "macos")]
@@ -511,7 +513,7 @@ fn compile_fixture_dylib(work_dir: &Path) -> PathBuf {
         .arg("-o")
         .arg(&dylib_path)
         .output()
-        .expect("spawn system cc to compile C test fixture dylib");
+        .unwrap_or_else(|e| panic!("spawn system cc to compile C test fixture dylib: {e:?}"));
     assert!(
         out.status.success(),
         "cc failed compiling test fixture: status={:?}\nstderr={}",
@@ -524,39 +526,42 @@ fn compile_fixture_dylib(work_dir: &Path) -> PathBuf {
 fn compile_worker_bin(work_dir: &Path) -> PathBuf {
     let c_path = work_dir.join("pm_worker_bin.c");
     let bin_path = work_dir.join("pm_worker_bin");
-    fs::write(&c_path, WORKER_BIN_C).expect("write pm_worker_bin.c");
+    fs::write(&c_path, WORKER_BIN_C).unwrap_or_else(|e| panic!("write pm_worker_bin.c: {e:?}"));
 
     let mut cmd = Command::new(cc_path());
     cmd.args(["-O2"]);
     cmd.arg(&c_path).arg("-o").arg(&bin_path);
     #[cfg(target_os = "linux")]
     cmd.arg("-ldl");
-    let out = cmd.output().expect("spawn system cc to compile C worker binary");
+    let out = cmd.output().unwrap_or_else(|e| panic!("spawn system cc to compile C worker binary: {e:?}"));
     assert!(
         out.status.success(),
         "cc failed compiling worker binary: status={:?}\nstderr={}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod worker bin");
+    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("chmod worker bin: {e:?}"));
     bin_path
 }
 
 fn make_module_record(base: &Path, key: &str, dylib_src: &Path, safety_marker: Option<&str>) -> ModuleRecord {
     let dir = base.join("modules").join(key);
-    fs::create_dir_all(&dir).expect("create module dir");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod module dir");
+    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create module dir: {e:?}"));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("chmod module dir: {e:?}"));
 
     let dst = dir.join(NATIVE_MODULE_FILE);
-    fs::copy(dylib_src, &dst).expect("copy fixture dylib");
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).expect("chmod dylib");
-    let bytes = fs::read(&dst).expect("read dylib bytes");
+    fs::copy(dylib_src, &dst).unwrap_or_else(|e| panic!("copy fixture dylib: {e:?}"));
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).unwrap_or_else(|e| panic!("chmod dylib: {e:?}"));
+    let bytes = fs::read(&dst).unwrap_or_else(|e| panic!("read dylib bytes: {e:?}"));
     let digest = sha256_hex(&bytes);
 
     if let Some(marker) = safety_marker {
         let marker_path = dir.join(SAFETY_MARKER_FILE);
-        fs::write(&marker_path, marker).expect("write safety marker");
-        fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o644)).expect("chmod safety");
+        fs::write(&marker_path, marker).unwrap_or_else(|e| panic!("write safety marker: {e:?}"));
+        fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("chmod safety: {e:?}"));
     }
 
     ModuleRecord {
@@ -585,7 +590,7 @@ fn make_package(escape_path: &Path) -> Arc<Package> {
             &mut framed,
             WireLimits::SHIPPED,
         )
-        .expect("encode comptime Look(Read)");
+        .unwrap_or_else(|e| panic!("encode comptime Look(Read): {e:?}"));
         blaze_hex::Hex(framed.as_slice()).to_string()
     };
 
@@ -593,10 +598,11 @@ fn make_package(escape_path: &Path) -> Arc<Package> {
     let env = PackageEnv::set_only(vec![
         ("CARGO_PKG_NAME".to_owned(), "demo_caller".to_owned()),
         ("BLAZE_TEST_COMPTIME_REQ_HEX".to_owned(), req_hex),
-        ("BLAZE_TEST_ESCAPE_PATH".to_owned(), escape_path.to_str().expect("utf8 escape path").to_owned()),
+        ("BLAZE_TEST_ESCAPE_PATH".to_owned(), escape_path.to_str()
+            .unwrap_or_else(|| panic!("utf8 escape path")).to_owned()),
     ])
-    .expect("package env");
-    Arc::new(Package::new(files, env).expect("package"))
+    .unwrap_or_else(|e| panic!("package env: {e:?}"));
+    Arc::new(Package::new(files, env).unwrap_or_else(|e| panic!("package: {e:?}")))
 }
 
 fn render_tokens(stream: &blaze_expand::TokenStream<'_>) -> String {
@@ -615,14 +621,14 @@ fn render_tokens(stream: &blaze_expand::TokenStream<'_>) -> String {
             TokenKind::Close(Delim::Bracket) => out.push(']'),
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => {}
             TokenKind::Punct { char, .. } => out.push(char),
-            _ => out.push_str(stream.text_of(tok)),
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } => out.push_str(stream.text_of(tok)),
         }
     }
     out
 }
 
 fn extract_pid_from_expanded(rendered: &str) -> u32 {
-    let after_eq = rendered.split_once('=').expect("`=` in expanded tokens").1;
+    let after_eq = rendered.split_once('=').unwrap_or_else(|| panic!("`=` in expanded tokens")).1;
     let nums: Vec<u32> = after_eq
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
@@ -641,12 +647,14 @@ blaze_sim::kind_test! {
 
         let root = std::env::temp_dir().join(format!("blaze-confined-pm-test-{host_pid}"));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp root");
-        let root = root.canonicalize().expect("canonicalize root");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod root");
+        fs::create_dir_all(&root).unwrap_or_else(|e| panic!("create temp root: {e:?}"));
+        let root = root.canonicalize().unwrap_or_else(|e| panic!("canonicalize root: {e:?}"));
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("chmod root: {e:?}"));
         let modules_dir = root.join("modules");
-        fs::create_dir_all(&modules_dir).expect("create modules dir");
-        fs::set_permissions(&modules_dir, fs::Permissions::from_mode(0o755)).expect("chmod modules dir");
+        fs::create_dir_all(&modules_dir).unwrap_or_else(|e| panic!("create modules dir: {e:?}"));
+        fs::set_permissions(&modules_dir, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("chmod modules dir: {e:?}"));
 
         let dylib_src = compile_fixture_dylib(&root);
         let worker_bin = compile_worker_bin(&root);
@@ -654,7 +662,7 @@ blaze_sim::kind_test! {
         let _ = fs::remove_file(&escape_path);
 
         let package = make_package(&escape_path);
-        let input = lex("", Edition::E2024, alloc).expect("lex empty input");
+        let input = lex("", Edition::E2024, alloc).unwrap_or_else(|e| panic!("lex empty input: {e:?}"));
         let call = ProcCall {
             kind: ProcKind::FnLike,
             input: &input,
@@ -670,16 +678,17 @@ blaze_sim::kind_test! {
             reads.list().iter().map(|r| (r.kind, reads.subject(r).to_owned(), r.answer)).collect()
         };
 
-        let rt = Runtime::new(heap).expect("create runtime").with_worker_exe(worker_bin);
+        let rt = Runtime::new(heap)
+            .unwrap_or_else(|e| panic!("create runtime: {e:?}")).with_worker_exe(worker_bin);
 
         // 1. VerifiedSafe proc macro runs via InProcVerifiedSafe (same PID, zero spawn, exact reads).
         let proof_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let safe_mod = make_module_record(&root, "verified_safe", &dylib_src, Some(&format!("verified-safe {proof_hex}\n")));
-        let loaded_safe = rt.load(&safe_mod).expect("load VerifiedSafe module");
+        let loaded_safe = rt.load(&safe_mod).unwrap_or_else(|e| panic!("load VerifiedSafe module: {e:?}"));
         assert_eq!(loaded_safe.tier(), ProcMacroExecTier::InProcVerifiedSafe);
         let ran_safe = rt
             .expand(&loaded_safe, &safe_mod.macros[0], &call, Edition::E2024, Arc::clone(&package), Limits::STANDARD, alloc)
-            .expect("expand VerifiedSafe");
+            .unwrap_or_else(|e| panic!("expand VerifiedSafe: {e:?}"));
         let safe_text = render_tokens(&ran_safe.produced.tokens);
         let safe_pid = extract_pid_from_expanded(&safe_text);
         assert_eq!(safe_pid, host_pid, "VerifiedSafe must run in-process (host_pid={host_pid}, got {safe_pid}): {safe_text}");
@@ -690,12 +699,12 @@ blaze_sim::kind_test! {
         //    confinement (Seatbelt / Landlock+seccomp), returns exact TokenStream + byte-for-byte
         //    identical tracked reads over FD 4, and reuses the pooled worker across calls.
         let mem_mod = make_module_record(&root, "mem_unsafe", &dylib_src, Some("mem-unsafe-only\n"));
-        let loaded_mem = rt.load(&mem_mod).expect("load MemUnsafeOnly module");
+        let loaded_mem = rt.load(&mem_mod).unwrap_or_else(|e| panic!("load MemUnsafeOnly module: {e:?}"));
         assert_eq!(loaded_mem.tier(), ProcMacroExecTier::ConfinedWorker);
 
         let ran_mem1 = rt
             .expand(&loaded_mem, &mem_mod.macros[0], &call, Edition::E2024, Arc::clone(&package), Limits::STANDARD, alloc)
-            .expect("expand MemUnsafeOnly #1");
+            .unwrap_or_else(|e| panic!("expand MemUnsafeOnly #1: {e:?}"));
         let mem_text1 = render_tokens(&ran_mem1.produced.tokens);
         let mem_pid1 = extract_pid_from_expanded(&mem_text1);
         assert_ne!(mem_pid1, host_pid, "MemUnsafeOnly must run in OS-confined worker child, not host PID {host_pid}: {mem_text1}");
@@ -707,28 +716,28 @@ blaze_sim::kind_test! {
 
         let ran_mem2 = rt
             .expand(&loaded_mem, &mem_mod.macros[0], &call, Edition::E2024, Arc::clone(&package), Limits::STANDARD, alloc)
-            .expect("expand MemUnsafeOnly #2");
+            .unwrap_or_else(|e| panic!("expand MemUnsafeOnly #2: {e:?}"));
         let mem_pid2 = extract_pid_from_expanded(&render_tokens(&ran_mem2.produced.tokens));
         assert_eq!(mem_pid2, mem_pid1, "ConfinedWorker pool must reuse warm worker across calls");
 
         // NativeFfi and unmarked modules both route automatically to ConfinedWorker.
         let ffi_mod = make_module_record(&root, "native_ffi", &dylib_src, Some("native-ffi\n"));
-        let loaded_ffi = rt.load(&ffi_mod).expect("load NativeFfi module");
+        let loaded_ffi = rt.load(&ffi_mod).unwrap_or_else(|e| panic!("load NativeFfi module: {e:?}"));
         assert_eq!(loaded_ffi.tier(), ProcMacroExecTier::ConfinedWorker);
         let ran_ffi = rt
             .expand(&loaded_ffi, &ffi_mod.macros[0], &call, Edition::E2024, Arc::clone(&package), Limits::STANDARD, alloc)
-            .expect("expand NativeFfi");
+            .unwrap_or_else(|e| panic!("expand NativeFfi: {e:?}"));
         let ffi_pid = extract_pid_from_expanded(&render_tokens(&ran_ffi.produced.tokens));
         assert_ne!(ffi_pid, host_pid, "NativeFfi must run in OS-confined worker child");
 
         let unmarked_mod = make_module_record(&root, "unmarked", &dylib_src, None);
-        let loaded_unmarked = rt.load(&unmarked_mod).expect("load unmarked module");
+        let loaded_unmarked = rt.load(&unmarked_mod).unwrap_or_else(|e| panic!("load unmarked module: {e:?}"));
         assert_eq!(loaded_unmarked.tier(), ProcMacroExecTier::ConfinedWorker);
 
         // 3. OS sandbox blocks ambient filesystem write escape (`/tmp/blaze-pm-escape-test-<pid>`).
         let ran_escape = rt
             .expand(&loaded_mem, &mem_mod.macros[1], &call, Edition::E2024, Arc::clone(&package), Limits::STANDARD, alloc)
-            .expect("escape_write returns blocked verdict");
+            .unwrap_or_else(|e| panic!("escape_write returns blocked verdict: {e:?}"));
         let escape_text = render_tokens(&ran_escape.produced.tokens);
         assert!(
             escape_text.contains("blocked") && !escape_text.contains("ALLOWED"),
@@ -765,7 +774,7 @@ blaze_sim::kind_test! {
 
         let ran_after_crash = rt
             .expand(&loaded_mem, &mem_mod.macros[0], &call, Edition::E2024, Arc::clone(&package), Limits::STANDARD, alloc)
-            .expect("pool must spawn a fresh confined worker after a worker crash");
+            .unwrap_or_else(|e| panic!("pool must spawn a fresh confined worker after a worker crash: {e:?}"));
         let recovered_pid = extract_pid_from_expanded(&render_tokens(&ran_after_crash.produced.tokens));
         assert_ne!(recovered_pid, host_pid);
         assert_ne!(recovered_pid, mem_pid1, "recovered worker must be a fresh child process");
@@ -774,7 +783,7 @@ blaze_sim::kind_test! {
         //    at load time with `RuntimeError::Sandbox(SandboxError::WorkerExe { .. })` — NEVER
         //    fall back to unconfined in-process execution!
         let broken_rt = Runtime::new(heap)
-            .expect("create runtime")
+            .unwrap_or_else(|e| panic!("create runtime: {e:?}"))
             .with_worker_exe(PathBuf::from("/nonexistent/blaze-worker-missing"));
         let load_err = match broken_rt.load(&mem_mod) {
             Ok(_) => panic!("missing confined worker exe must fail loudly at load time"),

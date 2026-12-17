@@ -1,0 +1,18 @@
+{
+  "crate": "blaze-cli-sandbox",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Grant parsing and sandbox policy share validation and formatting without depending on the CLI driver."
+  },
+  "conclusions": [
+    "H519 moved grant parsing, wire encoding and sandbox policy into this no_std library. Host I/O and CLI error conversion stayed in blaze-cli.",
+    "H519 used static review only. No builds or tests ran.",
+    "H544 shrunk JsonParser (48->32 B), verified 0 finite-enum wildcards, and added its guarded 64-bit size pin. Static review only."
+  ]
+}

@@ -15,8 +15,8 @@
 //! impl Call2 for u64 { extern "rust-call" fn c(&self, t: (u64, u64)) -> u64 { *self * 100 + t.0 * 10 + t.1 } }
 //! ```
 
-use std::alloc::Global;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
@@ -49,7 +49,7 @@ fn world_call2() -> (World, ItemKey, ItemKey, ItemKey) {
     let f = fx.impl_fn(i, "c", true, &[r_u64, pair], u64_);
     fx.set_header(f, rust_call);
     fx.finish();
-    w.traits.push((call2, StdVec::new(), std::vec![ObjectMethod { item: c, dispatch: MethodDispatch::Direct }]));
+    w.traits.push((call2, StdVec::new(), alloc::vec![ObjectMethod { item: c, dispatch: MethodDispatch::Direct }]));
     w.rust_call.extend([c, f]);
     (w, call2, c, f)
 }
@@ -160,7 +160,7 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
 
     // `fn box_call_once(self: Box<dyn Once2>, args: (u64, u64)) -> u64 { (*self).call_once(args) }`
     let ex_once2 = fx.ty(PNode::ExTrait(once2, List::EMPTY));
-    let dyn_once2 = fx.t.dynamic(&[ex_once2]).expect("dyn Once2");
+    let Ok(dyn_once2) = fx.t.dynamic(&[ex_once2]) else { panic!("dyn Once2") };
     let box_dyn = fx.adt(bx_adt, &[dyn_once2]);
     let box_call_once = fx.func("box_call_once", 0, &[box_dyn, pair], u64_, Default::default());
     fx.set_header(box_call_once, rust_call);
@@ -195,13 +195,18 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
     let impl_built = build(&w, &ib, call_once_a, iroot, &[(hundred, 100), (ten, 10)], &mut ground);
 
     // Build `VTableShim` for `call_once_a` via `crate::build_vtable_shim`.
-    let shim_sig = w.fx.sig_of(call_once_a).expect("call_once_a sig");
+    let Some(shim_sig) = w.fx.sig_of(call_once_a) else { panic!("call_once_a sig") };
     let shim_built = {
         let mut subst = crate::Subst { args: &[], ground: &mut ground, scratch: alloc };
         let adts = super::FxAdts { w: &w, lits: &[] };
         let target = crate::Instance { item: call_once_a, args: List::EMPTY };
-        let built = crate::build_vtable_shim(target, Some(&shim_sig), &mut subst, &adts, Default::default()).expect("build_vtable_shim");
-        blaze_lir::verify(built.func.view()).expect("vtable shim LIR verifies");
+        let built = match crate::build_vtable_shim(target, Some(&shim_sig), &mut subst, &adts, Default::default()) {
+            Ok(value) => value,
+            Err(err) => panic!("build_vtable_shim: {err:?}"),
+        };
+        if let Err(err) = blaze_lir::verify(built.func.view()) {
+            panic!("vtable shim LIR verifies: {err:?}");
+        }
         built
     };
 
@@ -219,7 +224,7 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
 
     let box_dyn_ty = |b: &mut Bb| {
         dyn_ty(b, once2, |b, d| {
-            let l = b.t.intern_list(&[d]).expect("list");
+            let Ok(l) = b.t.intern_list(&[d]) else { panic!("list") };
             b.ty(PNode::Adt(bx_adt, l))
         })
     };
@@ -253,8 +258,8 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
     let main_drop_built = build(&w, &db, main_drop, droot, &[(ninetynine, 99)], &mut ground);
 
     // Build drop glues for `A` and `Box<dyn Once2>`.
-    let a_ground = ground.copy_from(w.fx.t.view(), a_ty, None).expect("copy A");
-    let box_dyn_ground = ground.copy_from(w.fx.t.view(), box_dyn, None).expect("copy Box<dyn Once2>");
+    let Ok(a_ground) = ground.copy_from(w.fx.t.view(), a_ty, None) else { panic!("copy A") };
+    let Ok(box_dyn_ground) = ground.copy_from(w.fx.t.view(), box_dyn, None) else { panic!("copy Box<dyn Once2>") };
     let mut gb = Bb::new();
     gb.param("p");
     let groot = gb.block(&[], None);
@@ -264,9 +269,9 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
     };
-    let gsig = w.fx.sig_of(w.boxes.dip).expect("`drop_in_place`'s signature");
+    let Some(gsig) = w.fx.sig_of(w.boxes.dip) else { panic!("`drop_in_place`'s signature") };
     let mut make_glue = |t| {
-        let args = ground.intern_list(&[t]).expect("intern");
+        let Ok(args) = ground.intern_list(&[t]) else { panic!("intern") };
         let mut subst = crate::Subst { args: &[t], ground: &mut ground, scratch: alloc };
         let built = crate::build_drop_glue(&gview, &gchecked, &gsig, &mut subst, &super::FxAdts { w: &w, lits: &[] }, Default::default())
             .unwrap_or_else(|e| panic!("glue at {t:?}: {e}"));

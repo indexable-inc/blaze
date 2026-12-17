@@ -118,14 +118,16 @@ impl BackNeeds {
                 // (`callee_target`); the builder builds it (blaze-build ctor_fn.rs). A
                 // written call `W(..)` names it here too: the walk tables each key once.
                 tc::Def::Ctor { adt, variant, kind: tc::CtorKind::Tuple } => {
-                    let key = r.store.adts.get(&adt).and_then(|a| a.variants.get(variant as usize)).map(|v| v.key);
-                    if let Some(k) = key
-                        && r.store.ctors.contains_key(&k)
-                    {
-                        queue.push((k, Some(Reached::Ctor)));
+                    let key = r.store.adts.get(&adt).and_then(|a| usize::try_from(variant).ok().and_then(|i| a.variants.as_slice().get(i))).map(|v| v.key);
+                    if let Some(k) = key {
+                        if r.store.ctors.contains_key(&k) {
+                            queue.push((k, Some(Reached::Ctor)));
+                        }
                     }
                 }
-                _ => {}
+                tc::Def::Ctor { kind: tc::CtorKind::Braces | tc::CtorKind::Unit, .. }
+                | tc::Def::Const(..) | tc::Def::Static(..) | tc::Def::Adt(..) | tc::Def::Trait(..) | tc::Def::TyParam(..) | tc::Def::Prim(..)
+                | tc::Def::SelfTy | tc::Def::Alias(..) => {}
             }
         }
         // An overloaded dereference (`*w`, autoderef through `Deref`): the builder names the
@@ -164,23 +166,32 @@ impl BackNeeds {
         // The lowering's expressions and `format_args!` uses only; types are the check's
         // (`c.types`). A type read through this view is refused as past an empty table.
         let view = body.typeck.view(tc::PTys::EMPTY);
-        let mut wanted = placeholder_traits(body);
-        wanted.retain(|t| !core::mem::replace(&mut self.fmt_done[fmt_slot(*t)], true));
         for x in view.exprs.iter() {
             match *x {
                 tc::Expr::Index { base, .. } if !self.overloaded_index => {
                     // A base the check gave no type is counted as overloaded: more is asked,
                     // never less.
-                    self.overloaded_index = match c.expr_ty.get(base.0 as usize) {
+                    self.overloaded_index = match usize::try_from(base.0).ok().and_then(|i| c.expr_ty.get(i)) {
                         Some(&t) => !builtin_indexed(c.types.view(), t),
                         None => true,
                     };
                 }
                 tc::Expr::Await(_) => self.awaits = true,
-                _ => {}
+                tc::Expr::Missing | tc::Expr::Lit(..) | tc::Expr::Local(..) | tc::Expr::Path(..) | tc::Expr::Paren(..) | tc::Expr::Block { .. }
+                | tc::Expr::If { .. } | tc::Expr::Let { .. } | tc::Expr::Match { .. } | tc::Expr::Loop { .. } | tc::Expr::Break { .. }
+                | tc::Expr::Continue { .. } | tc::Expr::Return { .. } | tc::Expr::Become { .. } | tc::Expr::Call { .. } | tc::Expr::MethodCall { .. }
+                | tc::Expr::Field { .. } | tc::Expr::TupleField { .. } | tc::Expr::Unary { .. } | tc::Expr::Binary { .. } | tc::Expr::Assign { .. }
+                | tc::Expr::AssignOp { .. } | tc::Expr::Ref { .. } | tc::Expr::Cast { .. } | tc::Expr::Tuple { .. } | tc::Expr::Array { .. }
+                | tc::Expr::Repeat { .. } | tc::Expr::Struct { .. } | tc::Expr::Record { .. } | tc::Expr::Index { .. } | tc::Expr::Closure { .. }
+                | tc::Expr::FormatArgs { .. } | tc::Expr::Do(..) | tc::Expr::Defer(..) | tc::Expr::AsyncBlock { .. } | tc::Expr::Underscore
+                | tc::Expr::OffsetOf { .. } | tc::Expr::RawRef { .. } | tc::Expr::OutRef { .. } | tc::Expr::ConstBlock { .. }
+                | tc::Expr::Asm { .. } => {}
             }
         }
-        for t in wanted {
+        for t in placeholder_traits(body) {
+            if self.fmt_done.get_mut(fmt_slot(t)).is_some_and(|done| core::mem::replace(done, true)) {
+                continue;
+            }
             match argument_new(r, owner, t) {
                 Ok(k) => queue.push((k, None)),
                 // Filed under the `Argument` type's key when the program declares one.
@@ -243,7 +254,12 @@ fn builtin_indexed(tys: tc::PTys<'_>, mut t: tc::PTy) -> bool {
         match tys.node(t) {
             Ok(tc::PNode::Ref(_, inner)) => t = inner,
             Ok(tc::PNode::Array(..) | tc::PNode::Slice(_)) => return true,
-            _ => return false,
+            Ok(tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(..) | tc::PNode::Uint(..) | tc::PNode::Float(..) | tc::PNode::Str
+            | tc::PNode::Never | tc::PNode::Tuple(..) | tc::PNode::Record(..) | tc::PNode::Union(..) | tc::PNode::OutRef(..)
+            | tc::PNode::Ptr(..) | tc::PNode::Pat(..) | tc::PNode::Adt(..) | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..)
+            | tc::PNode::Closure { .. } | tc::PNode::Future(..) | tc::PNode::Coroutine { .. } | tc::PNode::Param(..) | tc::PNode::Alias { .. }
+            | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error | tc::PNode::ConstValue { .. } | tc::PNode::ConstParam(..)
+            | tc::PNode::Dynamic(..) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. } | tc::PNode::ExAuto(..) | tc::PNode::Foreign(..)) | Err(_) => return false,
         }
     }
     false

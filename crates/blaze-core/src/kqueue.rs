@@ -115,7 +115,7 @@ struct Kevent {
     flags: u16,
     fflags: u32,
     data: isize,
-    udata: usize,
+    udata: u64,
 }
 
 const _: () = assert!(
@@ -167,6 +167,7 @@ struct Notify {
 }
 
 impl Notify {
+    #[expect(unsafe_code, reason = "submit one Kevent to kevent with no output buffer")]
     fn change(
         &self,
         ident: usize,
@@ -176,7 +177,7 @@ impl Notify {
         data: isize,
         id: u64,
     ) -> io::Result<()> {
-        let event = Kevent { ident, filter, flags, fflags, data, udata: id as usize };
+        let event = Kevent { ident, filter, flags, fflags, data, udata: id };
         // With no room for events the call never waits: the clock only bounds its retries.
         // SAFETY: one change, laid out as a `kevent`, to read and no events to write.
         let changed = unsafe {
@@ -201,7 +202,7 @@ impl Notify {
         if self.woke.wake() {
             #[cfg(test)]
             self.triggers.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            _ = self.change(TRIGGER as usize, Filter::USER.0, 0, NoteFlags::TRIGGER.bits(), 0, TRIGGER);
+            _ = self.change(0, Filter::USER.0, 0, NoteFlags::TRIGGER.bits(), 0, TRIGGER);
         }
     }
 }
@@ -250,7 +251,7 @@ impl Tell for Watched {
 }
 
 type Id = blaze_mem::Handle<Owner>;
-type SpawnId = blaze_mem::Handle<Spawned>;
+type SpawnId = blaze_mem::Handle<Option<Spawned>>;
 type ListenId = blaze_mem::Handle<Listening>;
 type ConnectId = blaze_mem::Handle<Connecting>;
 type ConnId = blaze_mem::Handle<Connection>;
@@ -281,8 +282,8 @@ impl Owners {
         Ok(Owners { slab: LazySlab::new() })
     }
 
-    fn own(&mut self, owner: Owner) -> u64 {
-        self.slab.insert(owner).to_bits()
+    fn own(&mut self, owner: Owner) -> io::Result<u64> {
+        Ok(self.slab.try_insert(owner).map_err(no_slab)?.to_bits())
     }
 
     fn get(&self, id: u64) -> Option<Owner> {
@@ -295,20 +296,39 @@ impl Owners {
 }
 
 /// A process's registrations: its output, its error, its input and its end.
-#[derive(Default)]
 struct Ids {
-    ids: [u64; 4],
-    len: usize,
+    stdout: u64,
+    stderr: u64,
+    stdin: Option<u64>,
+    exit: u64,
 }
 
 impl Ids {
-    fn push(&mut self, id: u64) {
-        self.ids[self.len] = id;
-        self.len += 1;
+    fn reserve(owners: &mut Owners, spawn: SpawnId, input: bool) -> io::Result<Self> {
+        let stdout = owners.own(Owner::Output { spawn, err: false })?;
+        let stderr = owners.own(Owner::Output { spawn, err: true }).map_err(|error| {
+            owners.disown(stdout);
+            error
+        })?;
+        let exit = owners.own(Owner::Exit(spawn)).map_err(|error| {
+            owners.disown(stdout);
+            owners.disown(stderr);
+            error
+        })?;
+        let mut ids = Self { stdout, stderr, stdin: None, exit };
+        if input {
+            ids.stdin = Some(owners.own(Owner::Input(spawn)).map_err(|error| {
+                for id in ids.iter() {
+                    owners.disown(id);
+                }
+                error
+            })?);
+        }
+        Ok(ids)
     }
 
-    fn as_slice(&self) -> &[u64] {
-        &self.ids[..self.len]
+    fn iter(&self) -> impl Iterator<Item = u64> {
+        [self.stdout, self.stderr, self.exit].into_iter().chain(self.stdin)
     }
 }
 
@@ -380,23 +400,14 @@ impl<T> LazySlab<T> {
 
     /// The slab, reserved now if it was not.
     fn made(&mut self) -> Result<&mut Slab<T>, MemError> {
-        if self.slab.is_none() {
-            self.slab = Some(Slab::new(MOST, MemTag::Io)?);
+        match &mut self.slab {
+            Some(slab) => Ok(slab),
+            slot @ None => Ok(slot.insert(Slab::new(MOST, MemTag::Io)?)),
         }
-        Ok(self.slab.as_mut().expect("made just above"))
     }
 
     fn try_insert(&mut self, value: T) -> Result<blaze_mem::Handle<T>, MemError> {
         self.made()?.try_insert(value)
-    }
-
-    /// As [`Slab::insert`]: a refusal of its region or its room panics, naming the tag.
-    #[track_caller]
-    fn insert(&mut self, value: T) -> blaze_mem::Handle<T> {
-        match self.made() {
-            Ok(slab) => slab.insert(value),
-            Err(error) => panic!("the kqueue driver's slab of {}: {error}", core::any::type_name::<T>()),
-        }
     }
 
     fn get(&self, handle: blaze_mem::Handle<T>) -> Option<&T> {
@@ -500,7 +511,7 @@ pub struct Kqueue<S: Split = lanes::TwoLanes, O: Opening = opening::Kept> {
     spare: Vec<fsevents::Watch<Watched>>,
     /// The flushes a stopping watch had not told.
     untold: Vec<Tag>,
-    spawns: LazySlab<Spawned>,
+    spawns: LazySlab<Option<Spawned>>,
     spawn_tags: Map<Tag, SpawnId, FixedState, Global>,
     listens: LazySlab<Listening>,
     listen_tags: Map<Tag, ListenId, FixedState, Global>,
@@ -567,22 +578,25 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
 
     /// [`Kqueue::new`] of the lanes `S` and the opening `O`: for a choice not the default (the
     /// tests' controls).
+    #[expect(unsafe_code, reason = "transfer the new kqueue descriptor into std's OwnedFd")]
     pub fn made(root: impl Into<PathBuf>, threads: usize) -> io::Result<Kqueue<S, O>> {
         let root: Arc<Path> = root.into().into();
-        let kq = sys_io::kqueue()
+        let kq = crate::raw::retry_intr(sys_io::kqueue)
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         // SAFETY: into_raw transfers sole ownership of the new kqueue descriptor.
         let kq = unsafe { OwnedFd::from_raw_fd(kq.into_raw()) };
         net::set_cloexec(kq.as_raw_fd())?;
         // Each lane's room at its threads; one lane's driver makes the device lane's channel of
         // one slot, which nothing is ever sent through.
-        let room = [FILES, if S::TWO { FILES } else { 1 }];
+        let device_room = if S::TWO { FILES } else { 1 };
         // alloc: setup, once per driver: each channel's slots.
-        let (files_done, files) = crate::chan::bounded(room[0] + room[1]);
+        let (files_done, files) = crate::chan::bounded(FILES + device_room);
         let (watched_done, watched) = crate::chan::bounded(WATCHED); // alloc: as above.
-        let (fast_work, fast_queue) = crate::chan::bounded::<Queued>(room[0]); // alloc: as above.
-        let (device_work, device_queue) = crate::chan::bounded::<Queued>(room[1]); // alloc: as above.
-        let limits = |at_threads| Limits { threads: threads.max(1), at_threads, backlog: BACKLOG };
+        let (fast_work, fast_queue) = crate::chan::bounded::<Queued>(FILES); // alloc: as above.
+        let (device_work, device_queue) = crate::chan::bounded::<Queued>(device_room); // alloc: as above.
+        // At most FILES effects can reach a lane's threads at once.
+        let threads = threads.clamp(1, FILES);
+        let limits = |at_threads| Limits { threads, at_threads, backlog: BACKLOG };
         let notify = Arc::new(Notify {
             kq,
             files: files_done,
@@ -597,7 +611,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             ran_at: core::sync::atomic::AtomicU32::new(0),
         });
         notify.change(
-            TRIGGER as usize,
+            0,
             Filter::USER.0,
             (KeventFlags::ADD | KeventFlags::CLEAR).bits(),
             0,
@@ -615,7 +629,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         // No file thread yet: each is started when a file effect finds every one of its lane
         // busy ([`Kqueue::to_threads`]), up to `threads` a lane.
         // alloc: setup, once per driver: the handles, at their most.
-        let workers = Vec::with_capacity(threads.max(1) * if S::TWO { 2 } else { 1 });
+        let workers = Vec::with_capacity(threads * if S::TWO { 2 } else { 1 });
         // Each table of tags, the backlog, the spares and the output buffer are empty until
         // their first use, then made at their usual most at once (`LazySlab`'s reason: a
         // program that never watches, spawns or listens dirties none of their pages; measured
@@ -635,7 +649,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             host,
             work: Some([fast_work, device_work]),
             backlog: [VecDeque::new(), VecDeque::new()],
-            dispatch: Dispatch::new([limits(room[0]), limits(room[1])]),
+            dispatch: Dispatch::new([limits(FILES), limits(device_room)]),
             workers,
             queues: [fast_queue, device_queue],
             confine: None,
@@ -690,7 +704,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// A change made with the next wait; a failure of it comes back as an event of `id`'s with
     /// `EV_ERROR`.
     fn change(&mut self, ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, id: u64) {
-        self.changes.push(Kevent { ident, filter, flags, fflags, data, udata: id as usize });
+        self.changes.push(Kevent { ident, filter, flags, fflags, data, udata: id });
     }
 
     /// `ident` of `filter` registered as `owner`'s, with the next wait.
@@ -701,17 +715,17 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         filter: i16,
         flags: u16,
         fflags: u32,
-    ) -> u64 {
-        let id = self.owners.own(owner);
+    ) -> io::Result<u64> {
+        let id = self.owners.own(owner)?;
         self.change(ident, filter, flags, fflags, 0, id);
-        id
+        Ok(id)
     }
 
     /// `id` ends: no event of it is acted on, and a change of it not yet made is dropped, so it
     /// cannot land on a descriptor closed and reused since.
     fn disown(&mut self, id: u64) {
         self.owners.disown(id);
-        self.changes.retain(|it| it.udata != id as usize);
+        self.changes.retain(|it| it.udata != id);
     }
 
     fn begin(&mut self, effect: Effect) -> io::Result<()> {
@@ -729,10 +743,12 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             | Effect::ReadLink { .. }
             | Effect::Append { .. }
             | Effect::Sync { .. }
+            | Effect::SyncExisting { .. }
             | Effect::Barrier { .. }
             | Effect::WriteBack { .. }
             | Effect::SyncDir { .. }
             | Effect::Truncate { .. }
+            | Effect::TruncateExisting { .. }
             | Effect::Write { .. }
             | Effect::WriteUnsynced { .. }
             | Effect::WriteAt { .. }
@@ -783,10 +799,11 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             }
             Effect::Timer { after, tag } => {
                 let due = wheel::ticks(self.start.elapsed()).saturating_add(wheel::ticks(after));
-                if self.timers.is_none() {
-                    self.timers = Some(Wheel::try_new(wheel::MAX_TIMERS).map_err(no_slab)?);
-                }
-                self.timers.as_mut().expect("made just above").insert(due, tag);
+                let timers = match &mut self.timers {
+                    Some(timers) => timers,
+                    slot @ None => slot.insert(Wheel::try_new(wheel::MAX_TIMERS).map_err(no_slab)?),
+                };
+                timers.try_insert(due, tag).map_err(no_slab)?;
                 Ok(())
             }
             Effect::Watch { dir, tag } => self.watch(DirName::Named(dir), None, tag),
@@ -839,7 +856,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                     EVFILT_MEMORYSTATUS,
                     (KeventFlags::ADD | KeventFlags::CLEAR).bits(),
                     NOTE_MEMORYSTATUS_PRESSURE_WARN | NOTE_MEMORYSTATUS_PRESSURE_CRITICAL,
-                );
+                )?;
                 self.pressure = Some((tag, id));
                 Ok(())
             }
@@ -858,7 +875,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 Ok(())
             }
             Effect::Kill { .. } | Effect::Unwatch { .. } | Effect::Unlisten { .. } => {
-                unreachable!("taken where they are submitted")
+                Err(io::Error::other("kqueue control effect passed to begin"))
             }
         }
     }
@@ -867,7 +884,8 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// threads where they have room and its backlog is empty, else into its backlog, else
     /// refused naming the lane and its caps.
     fn to_lane(&mut self, effect: Effect) -> io::Result<()> {
-        let class = lanes::lane_of(&effect).expect("a file effect, which a lane's threads run");
+        let class = lanes::lane_of(&effect)
+            .ok_or_else(|| io::Error::other("kqueue file effect has no lane"))?;
         // Under a held lock, the driver's class ([`Kqueue::locks_held`]).
         let asker = if self.locks_held > 0 { self.class.0 } else { qos::this_thread()?.0 };
         let (ticket, placed) = self.dispatch.place(class).map_err(io::Error::other)?;
@@ -875,7 +893,11 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         match placed {
             Placed::Threads { start } => self.to_threads(queued, start),
             Placed::Backlog => {
-                let backlog = &mut self.backlog[ticket.lane.index()];
+                let [fast, device] = &mut self.backlog;
+                let backlog = match ticket.lane {
+                    Lane::Fast => fast,
+                    Lane::Device => device,
+                };
                 if backlog.capacity() == 0 {
                     // alloc: once per driver and lane, at its first effect beyond its threads.
                     backlog.reserve(FILES);
@@ -897,7 +919,12 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         if start {
             let n = self.dispatch.started(lane) - 1;
             // clone: one count of each per file thread, at its start.
-            let (root, queue, notify) = (Arc::clone(&self.root), self.queues[lane.index()].share(), Arc::clone(&self.notify));
+            let [fast, device] = &self.queues;
+            let queue = match lane {
+                Lane::Fast => fast.share(),
+                Lane::Device => device.share(),
+            };
+            let (root, notify) = (Arc::clone(&self.root), Arc::clone(&self.notify));
             let kept = Arc::clone(&self.descriptors); // clone: as above.
             let count = Arc::clone(&self.opened_by_name); // clone: as above.
             let (clock, class) = (self.clock(), self.class);
@@ -920,11 +947,27 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 }
             }
         }
-        let work = self.work.as_ref().expect("the driver is running");
-        if work[lane.index()].try_send(queued).is_err() {
-            unreachable!("room for a file effect at the {} lane's threads, which are running (the dispatcher's count)", lane.name());
+        let ticket = queued.ticket;
+        let result = match &self.work {
+            Some([fast, device]) => {
+                let sender = match lane {
+                    Lane::Fast => fast,
+                    Lane::Device => device,
+                };
+                sender.try_send(queued).map_err(|error| {
+                    let reason = match error {
+                        crate::chan::TrySendError::Full(_) => "full",
+                        crate::chan::TrySendError::Disconnected(_) => "disconnected",
+                    };
+                    io::Error::other(format!("kqueue {} lane is {reason}", lane.name()))
+                })
+            }
+            None => Err(io::Error::other("kqueue file driver stopped")),
+        };
+        if result.is_err() {
+            self.dispatch.ended(ticket, 0);
         }
-        Ok(())
+        result
     }
 
     fn connection(&mut self, conn: Conn) -> io::Result<&mut Connection> {
@@ -943,8 +986,8 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             // clone: one count per watch made, only when no spare one is left; never per event.
             None => fsevents::Watch::new(Watched(Arc::clone(&self.notify)), &self.root)?,
         };
-        let id = self.watches.insert(watch);
-        let watch = self.watches.get_mut(id).expect("inserted above");
+        let id = self.watches.try_insert(watch).map_err(no_slab)?;
+        let watch = self.watches.get_mut(id).ok_or_else(|| io::Error::other("missing new kqueue watch"))?;
         let mut first = None;
         let started = match since {
             None => watch.start(&self.root, dir, tag),
@@ -961,8 +1004,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 Ok(())
             }
             Err(error) => {
-                let watch = self.watches.remove(id).expect("inserted above");
-                self.keep(watch);
+                if let Some(watch) = self.watches.remove(id) {
+                    self.keep(watch);
+                }
                 Err(error)
             }
         }
@@ -971,7 +1015,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// Stops the watch `id` and takes it out: what it told is moved to `ready` first, then
     /// each flush it had not told, failed.
     fn retire(&mut self, id: WatchId) {
-        let Some(watch) = self.watches.get_mut(id) else { return };
+        let Some(mut watch) = self.watches.remove(id) else { return };
         let untold = &mut self.untold;
         watch.stop(|tag| untold.push(tag));
         #[cfg(test)]
@@ -986,14 +1030,12 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             let why = IoError("the watch ended before the flush".into());
             self.ready.push(Completion { tag, done: Done::Failed(why) });
         }
-        let watch = self.watches.remove(id).expect("looked up above");
         self.keep(watch);
     }
 
     /// A stopped watch kept for the next, up to [`SPARE_WATCHES`].
     fn keep(&mut self, watch: fsevents::Watch<Watched>) {
-        debug_assert!(!watch.is_running());
-        if self.spare.len() < SPARE_WATCHES {
+        if !watch.is_running() && self.spare.len() < SPARE_WATCHES {
             // alloc: once per driver, at the first watch stopped.
             self.spare.reserve_exact(SPARE_WATCHES);
             self.spare.push(watch);
@@ -1007,11 +1049,27 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         if self.spawn_dirs.is_relative() {
             self.spawn_dirs = std::path::absolute(&self.spawn_dirs)?; // alloc: once per driver.
         }
+        // Reserve every watch before the child can run. As in process::start, only a
+        // command with input gets a stdin pipe.
+        let spawn = self.spawns.try_insert(None).map_err(no_slab)?;
+        let ids = Ids::reserve(&mut self.owners, spawn, !command.stdin.is_empty()).map_err(|error| {
+            self.spawns.remove(spawn);
+            error
+        })?;
         let process::Started { pid, stdin, stdout, stderr, finish } =
-            process::start(&self.spawn_dirs, command, self.confine.as_ref())?;
+            match process::start(&self.spawn_dirs, command, self.confine.as_ref()) {
+                Ok(started) => started,
+                Err(error) => {
+                    for id in ids.iter() {
+                        self.owners.disown(id);
+                    }
+                    self.spawns.remove(spawn);
+                    return Err(error);
+                }
+            };
         // Reaped only as this driver's loop polls its exit: a stall report names the tag.
         finish.waited_by(tag);
-        let spawn = self.spawns.insert(Spawned {
+        let spawned = Spawned {
             tag,
             pid,
             stdin,
@@ -1023,60 +1081,57 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             exited: false,
             failed: None,
             finish,
-            ids: Ids::default(),
-        });
-        match self.follow(spawn) {
-            Ok(()) => {
-                // A spawn of `tag` already runs on, followed by its own handle.
-                first_use(&mut self.spawn_tags).insert(tag, spawn);
-                Ok(())
+            ids,
+        };
+        if let Err(error) = self.follow(&spawned) {
+            for id in spawned.ids.iter() {
+                self.owners.disown(id);
             }
-            Err(error) => {
-                let spawned = self.spawns.remove(spawn).expect("inserted above");
-                for &id in spawned.ids.as_slice() {
-                    self.disown(id);
-                }
-                // alloc: an error path.
-                let program = spawned.finish.command.program.display().to_string();
-                abandon(spawned);
-                // alloc: an error path.
-                Err(io::Error::new(error.kind(), format!("following {program}: {error}")))
-            }
+            self.spawns.remove(spawn);
+            abandon(spawned);
+            return Err(error);
         }
+        let Some(slot) = self.spawns.get_mut(spawn) else {
+            for id in spawned.ids.iter() {
+                self.disown(id);
+            }
+            abandon(spawned);
+            return Err(io::Error::other("missing reserved kqueue spawn"));
+        };
+        *slot = Some(spawned);
+        // A spawn of `tag` already runs on, followed by its own handle.
+        first_use(&mut self.spawn_tags).insert(tag, spawn);
+        Ok(())
     }
 
     /// The process's pipes and its end registered on the kqueue.
-    fn follow(&mut self, spawn: SpawnId) -> io::Result<()> {
-        let spawned = self.spawns.get(spawn).expect("followed as it is made");
-        let pipe = |it: &Option<OwnedFd>| it.as_ref().expect("a pipe just made").as_raw_fd();
-        let outputs = [(pipe(&spawned.stdout), false), (pipe(&spawned.stderr), true)];
-        let stdin = spawned.stdin.as_ref().map(|it| it.as_raw_fd());
-        let pid = spawned.pid;
-        for (fd, err) in outputs {
+    fn follow(&mut self, spawned: &Spawned) -> io::Result<()> {
+        let pipe = |it: &Option<OwnedFd>| {
+            let fd = it.as_ref().ok_or_else(|| io::Error::other("missing child pipe"))?.as_raw_fd();
             set_nonblocking(fd)?;
-            let owner = Owner::Output { spawn, err };
-            let id = self.register(owner, fd as usize, Filter::READ.0, KeventFlags::ADD.bits(), 0);
-            self.spawns.get_mut(spawn).expect("followed as it is made").ids.push(id);
+            usize::try_from(fd).map_err(io::Error::other)
+        };
+        let ids = &spawned.ids;
+        let outputs = [(pipe(&spawned.stdout)?, ids.stdout), (pipe(&spawned.stderr)?, ids.stderr)];
+        let stdin = match ids.stdin {
+            Some(id) => Some((pipe(&spawned.stdin)?, id)),
+            None => None,
+        };
+        // Finish all fallible setup before queuing any changes.
+        let pid = usize::try_from(spawned.pid).map_err(io::Error::other)?;
+        for (fd, id) in outputs {
+            self.change(fd, Filter::READ.0, KeventFlags::ADD.bits(), 0, 0, id);
         }
-        if let Some(fd) = stdin {
-            set_nonblocking(fd)?;
-            let id = self.register(
-                Owner::Input(spawn),
-                fd as usize,
-                Filter::WRITE.0,
-                KeventFlags::ADD.bits(),
-                0,
-            );
-            self.spawns.get_mut(spawn).expect("followed as it is made").ids.push(id);
+        if let Some((fd, id)) = stdin {
+            self.change(fd, Filter::WRITE.0, KeventFlags::ADD.bits(), 0, 0, id);
         }
-        let (pid, flags) = (pid as usize, (KeventFlags::ADD | KeventFlags::ONESHOT).bits());
-        let id = self.register(Owner::Exit(spawn), pid, Filter::PROC.0, flags, NoteFlags::EXIT.bits());
-        self.spawns.get_mut(spawn).expect("followed as it is made").ids.push(id);
+        let flags = (KeventFlags::ADD | KeventFlags::ONESHOT).bits();
+        self.change(pid, Filter::PROC.0, flags, NoteFlags::EXIT.bits(), 0, ids.exit);
         Ok(())
     }
 
     fn read_output(&mut self, spawn: SpawnId, err: bool) {
-        let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+        let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
         let (pipe, into) = match err {
             true => (&mut spawned.stderr, &mut spawned.err),
             false => (&mut spawned.stdout, &mut spawned.out),
@@ -1092,18 +1147,24 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                     *pipe = None;
                     break;
                 }
-                Ok(n) => into.extend_from_slice(&self.buffer[..n]),
+                Ok(n) => {
+                    let Some(bytes) = self.buffer.get(..n) else {
+                        spawned.failed.get_or_insert(io::Error::other("invalid child pipe read count"));
+                        *pipe = None;
+                        break;
+                    };
+                    into.extend_from_slice(bytes);
+                }
                 Err(errno) => {
                     let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-                    match error.kind() {
-                        io::ErrorKind::Interrupted => continue,
-                        io::ErrorKind::WouldBlock => break,
-                        _ => {
-                            spawned.failed.get_or_insert(error);
-                            *pipe = None;
-                            break;
-                        }
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
                     }
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        spawned.failed.get_or_insert(error);
+                        *pipe = None;
+                    }
+                    break;
                 }
             }
         }
@@ -1111,30 +1172,37 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     }
 
     fn write_input(&mut self, spawn: SpawnId) {
-        let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+        let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
         let Some(fd) = spawned.stdin.as_ref().map(|it| it.as_raw_fd()) else { return };
         let input = &spawned.finish.command.stdin;
         while spawned.written < input.len() {
-            let rest = &input[spawned.written..];
+            let Some(rest) = input.get(spawned.written..) else {
+                spawned.failed.get_or_insert(io::Error::other("invalid child input offset"));
+                break;
+            };
             match sys_io::write(Fd::new(fd), rest) {
                 Ok(0) => {
                     spawned.failed.get_or_insert(io::ErrorKind::WriteZero.into());
                     break;
                 }
-                Ok(n) => spawned.written += n,
+                Ok(n) if n <= rest.len() => spawned.written += n,
+                Ok(_) => {
+                    spawned.failed.get_or_insert(io::Error::other("invalid child pipe write count"));
+                    break;
+                }
                 Err(errno) => {
                     let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-                    match error.kind() {
-                        io::ErrorKind::Interrupted => {}
-                        io::ErrorKind::WouldBlock => return,
-                        // It stopped reading: what it did not read it was not given, as with
-                        // any pipe.
-                        io::ErrorKind::BrokenPipe => break,
-                        _ => {
-                            spawned.failed.get_or_insert(error);
-                            break;
-                        }
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
                     }
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        return;
+                    }
+                    // A closed pipe simply means the child stopped reading.
+                    if error.kind() != io::ErrorKind::BrokenPipe {
+                        spawned.failed.get_or_insert(error);
+                    }
+                    break;
                 }
             }
         }
@@ -1144,15 +1212,15 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
 
     /// Ends the spawn once it has exited and its output has ended.
     fn finish_spawn(&mut self, spawn: SpawnId) {
-        match self.spawns.get(spawn) {
-            Some(it) if it.exited && it.stdout.is_none() && it.stderr.is_none() => {}
-            _ => return,
+        let Some(Some(it)) = self.spawns.get(spawn) else { return };
+        if !it.exited || it.stdout.is_some() || it.stderr.is_some() {
+            return;
         }
-        let spawned = self.spawns.remove(spawn).expect("looked up above");
+        let Some(Some(spawned)) = self.spawns.remove(spawn) else { return };
         if self.spawn_tags.get(&spawned.tag) == Some(&spawn) {
             self.spawn_tags.remove(&spawned.tag);
         }
-        for &id in spawned.ids.as_slice() {
+        for id in spawned.ids.iter() {
             self.disown(id);
         }
         let Spawned { tag, pid, out, err, failed, finish, .. } = spawned;
@@ -1175,13 +1243,21 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             |error: io::Error| io::Error::new(error.kind(), format!("listening at {at:?}: {error}"));
         let listener = net::listen(&self.root, at, options).map_err(context)?;
         listener.set_nonblocking(true).map_err(context)?;
-        let fd = listener.fd() as usize;
-        let listen = self.listens.insert(Listening { tag, listener, id: TRIGGER });
-        let id = self.register(Owner::Listen(listen), fd, Filter::READ.0, KeventFlags::ADD.bits(), 0);
-        self.listens.get_mut(listen).expect("inserted above").id = id;
+        let fd = usize::try_from(listener.fd()).map_err(io::Error::other)?;
+        let listen = self.listens.try_insert(Listening { tag, listener, id: TRIGGER }).map_err(no_slab)?;
+        let id = self.register(Owner::Listen(listen), fd, Filter::READ.0, KeventFlags::ADD.bits(), 0)
+            .map_err(|error| {
+                self.listens.remove(listen);
+                error
+            })?;
+        let Some(listening) = self.listens.get_mut(listen) else {
+            self.disown(id);
+            return Err(io::Error::other("missing new kqueue listener"));
+        };
+        listening.id = id;
         // A listen of `tag` already ends, as the one it is replaced by begins.
         if let Some(old) = first_use(&mut self.listen_tags).insert(tag, listen)
-            && let Some(old) = self.listens.remove(old)
+            .and_then(|old| self.listens.remove(old))
         {
             self.disown(old.id);
         }
@@ -1211,7 +1287,13 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                     };
                     match setup {
                         Ok(()) => {
-                            let conn = self.adopt(socket);
+                            let conn = match self.adopt(socket) {
+                                Ok(conn) => conn,
+                                Err(error) => {
+                                    fail(self, tag, error);
+                                    return;
+                                }
+                            };
                             self.ready.push(Completion { tag, done: Done::Accepted { conn } });
                         }
                         Err((error, allow_einval)) if accept_setup_peer_gone(&error, allow_einval) => {}
@@ -1247,20 +1329,31 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         Some(listening)
     }
 
-    fn adopt(&mut self, socket: net::Socket) -> Conn {
-        let conn = self.conns.insert(Connection {
+    fn adopt(&mut self, socket: net::Socket) -> io::Result<Conn> {
+        let conn = self.conns.try_insert(Connection {
             socket,
             recvs: VecDeque::new(),
             sends: VecDeque::new(),
             read: TRIGGER,
             write: TRIGGER,
-        });
-        let read = self.owners.own(Owner::Read(conn));
-        let write = self.owners.own(Owner::Write(conn));
-        let connection = self.conns.get_mut(conn).expect("inserted above");
+        }).map_err(no_slab)?;
+        let read = self.owners.own(Owner::Read(conn)).map_err(|error| {
+            self.conns.remove(conn);
+            error
+        })?;
+        let write = self.owners.own(Owner::Write(conn)).map_err(|error| {
+            self.owners.disown(read);
+            self.conns.remove(conn);
+            error
+        })?;
+        let Some(connection) = self.conns.get_mut(conn) else {
+            self.owners.disown(read);
+            self.owners.disown(write);
+            return Err(io::Error::other("missing new kqueue connection"));
+        };
         connection.read = read;
         connection.write = write;
-        Conn(conn.to_bits())
+        Ok(Conn(conn.to_bits()))
     }
 
     fn connect(&mut self, at: Address, options: &crate::sockopt::Tcp, tag: Tag) -> io::Result<()> {
@@ -1279,10 +1372,14 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             Err(Errno::InProgress | Errno::Intr) => {}
             Err(errno) => return Err(context(io::Error::from_raw_os_error(i32::from(errno.raw())))),
         }
-        let ident = fd.as_raw_fd() as usize;
+        let ident = usize::try_from(fd.as_raw_fd()).map_err(io::Error::other)?;
         let flags = (KeventFlags::ADD | KeventFlags::ONESHOT).bits();
-        let connecting = self.connecting.insert(Connecting { tag, fd, at, unix });
-        self.register(Owner::Connecting(connecting), ident, Filter::WRITE.0, flags, 0);
+        let connecting = self.connecting.try_insert(Connecting { tag, fd, at, unix }).map_err(no_slab)?;
+        self.register(Owner::Connecting(connecting), ident, Filter::WRITE.0, flags, 0)
+            .map_err(|error| {
+                self.connecting.remove(connecting);
+                error
+            })?;
         Ok(())
     }
 
@@ -1291,7 +1388,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let Some(Connecting { tag, fd, at, unix }) = self.connecting.remove(connecting) else {
             return;
         };
-        let made = socket_error(fd.as_raw_fd()).and_then(|()| self.connected(tag, fd, unix));
+        let made = net::connect_result(Fd::new(fd.as_raw_fd()))
+            .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
+            .and_then(|()| self.connected(tag, fd, unix));
         if let Err(error) = made {
             // alloc: an error path.
             let done = Done::Failed(IoError(format!("connecting to {at:?}: {error}")));
@@ -1303,7 +1402,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         // Its options were set before it connected (`connect`): setting no-delay here would
         // undo a caller's `no_delay: Must(false)`.
         let socket = net::Socket::from_fd(fd, unix);
-        let conn = self.adopt(socket);
+        let conn = self.adopt(socket)?;
         self.ready.push(Completion { tag, done: Done::Connected { conn } });
         Ok(())
     }
@@ -1316,13 +1415,19 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             let done = match connection.socket.read_into(into, *most) {
                 Ok(_) => Done::Read(core::mem::take(into)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let Ok(ident) = usize::try_from(connection.socket.fd()) else {
+                        let done = Done::unread(core::mem::take(into), "invalid kqueue socket descriptor");
+                        connection.recvs.pop_front();
+                        self.ready.push(Completion { tag, done });
+                        continue;
+                    };
                     self.changes.push(Kevent {
-                        ident: connection.socket.fd() as usize,
+                        ident,
                         filter: Filter::READ.0,
                         flags: (KeventFlags::ADD | KeventFlags::ONESHOT).bits(),
                         fflags: 0,
                         data: 0,
-                        udata: connection.read as usize,
+                        udata: connection.read,
                     });
                     return;
                 }
@@ -1337,28 +1442,36 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let Some(connection) = self.conns.get_mut(conn) else { return };
         while let Some((tag, bytes, put)) = connection.sends.front_mut() {
             let tag = *tag;
-            let done = match *put == bytes.len() {
-                true => {
+            let done = match bytes.get(*put..) {
+                None => Done::unsent(core::mem::take(bytes), "invalid kqueue send offset"),
+                Some([]) => {
                     bytes.clear();
                     Done::Sent(core::mem::take(bytes))
                 }
-                false => match connection.socket.write(&bytes[*put..]) {
+                Some(rest) => match connection.socket.write(rest) {
                     Ok(0) => {
                         Done::unsent(core::mem::take(bytes), "the connection took no more bytes")
                     }
-                    Ok(n) => {
+                    Ok(n) if n <= rest.len() => {
                         *put += n;
                         continue;
                     }
+                    Ok(_) => Done::unsent(core::mem::take(bytes), "invalid socket write count"),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        let Ok(ident) = usize::try_from(connection.socket.fd()) else {
+                            let done = Done::unsent(core::mem::take(bytes), "invalid kqueue socket descriptor");
+                            connection.sends.pop_front();
+                            self.ready.push(Completion { tag, done });
+                            continue;
+                        };
                         self.changes.push(Kevent {
-                            ident: connection.socket.fd() as usize,
+                            ident,
                             filter: Filter::WRITE.0,
                             flags: (KeventFlags::ADD | KeventFlags::ONESHOT).bits(),
                             fflags: 0,
                             data: 0,
-                            udata: connection.write as usize,
+                            udata: connection.write,
                         });
                         return;
                     }
@@ -1391,22 +1504,25 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
 
     /// Makes the changes asked for and waits until `until` (forever for `None`), or until the
     /// next timer is due, for events, and acts on them; then fires the timers due.
-    fn wait(&mut self, until: Option<Deadline>) {
+    /// Returns false if the wait failed and polling should yield to the caller.
+    fn wait(&mut self, until: Option<Deadline>) -> bool {
         let timer = self.timers.as_mut().and_then(Wheel::next_deadline).map(|due| Deadline::at(Duration::from_nanos(due)));
         let until = match (until, timer) {
             (Some(until), Some(timer)) => Some(until.min(timer)),
             (until, timer) => until.or(timer),
         };
-        self.wait_events(until);
+        let waited = self.wait_events(until);
         let ready = &mut self.ready;
         if let Some(timers) = &mut self.timers {
             timers.advance(wheel::ticks(self.start.elapsed()), |_, tag| {
                 ready.push(Completion { tag, done: Done::Fired });
             });
         }
+        waited
     }
 
-    fn wait_events(&mut self, until: Option<Deadline>) {
+    #[expect(unsafe_code, reason = "lend kevent the change list and publish the returned events")]
+    fn wait_events(&mut self, until: Option<Deadline>) -> bool {
         let clock = Monotonic::since(self.start);
         let mut changes = core::mem::take(&mut self.changes);
         let mut events = core::mem::take(&mut self.events);
@@ -1429,14 +1545,32 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 &clock,
             )
         };
-        // Made by the first call, before it waited, interrupted or not.
+        let count = match got {
+            Ok(Waited::Ready(n)) if n <= room => Ok(n),
+            Ok(Waited::Ready(_)) => Err(io::Error::other("invalid kqueue event count")),
+            Ok(Waited::Deadline) => Ok(0),
+            Err(error) => Err(io::Error::from(error)),
+        };
+        // A failed wait cannot tell us which changes took effect. Fail their live
+        // owners, preserving any new changes queued by refusal handling. Poll has
+        // no error channel for a wait without changes, so report it and yield.
+        let got = match count {
+            Ok(n) => n,
+            Err(error) => {
+                use std::io::Write as _;
+                let _ = writeln!(io::stderr(), "kqueue wait failed: {error}");
+                self.events = events;
+                for change in changes {
+                    let id = change.udata;
+                    if let Some(owner) = self.owners.get(id) {
+                        self.refused(id, owner, io::Error::new(error.kind(), error.to_string()));
+                    }
+                }
+                return false;
+            }
+        };
         changes.clear();
         self.changes = changes;
-        let got = match got {
-            Ok(Waited::Ready(got)) => got,
-            Ok(Waited::Deadline) => 0,
-            Err(error) => panic!("{error}"),
-        };
         // SAFETY: the call wrote `got` events, at most the `room` it was given, which `reserve`
         // made capacity for; a `Kevent` is integers only, so any bytes it wrote are one. What
         // `udata` names is checked in `dispatch` (a slab lookup by index and generation),
@@ -1446,26 +1580,31 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             self.dispatch(event);
         }
         self.events = events;
+        true
     }
 
     /// Acts on one event, by what its `udata` names now: nothing for the trigger, or for a
     /// registration that has ended (a stale handle, its slot free or another's).
     fn dispatch(&mut self, event: Kevent) {
-        let id = event.udata as u64;
+        let id = event.udata;
         if id == TRIGGER {
             return;
         }
         let Some(owner) = self.owners.get(id) else { return };
         if event.flags & KeventFlags::ERROR.bits() != 0 {
             if event.data != 0 {
-                self.refused(id, owner, io::Error::from_raw_os_error(event.data as i32));
+                let error = match i32::try_from(event.data) {
+                    Ok(code) => io::Error::from_raw_os_error(code),
+                    Err(_) => io::Error::new(io::ErrorKind::InvalidData, "invalid kevent errno"),
+                };
+                self.refused(id, owner, error);
             }
             return;
         }
         match owner {
             Owner::Exit(spawn) => {
                 self.disown(id);
-                if let Some(spawned) = self.spawns.get_mut(spawn) {
+                if let Some(Some(spawned)) = self.spawns.get_mut(spawn) {
                     spawned.exited = true;
                     spawned.stdin = None;
                 }
@@ -1492,7 +1631,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         match owner {
             Owner::Exit(spawn) => {
                 self.disown(id);
-                let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+                let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
                 // `ESRCH`: exited already, a child not reaped, which the kernel no longer
                 // follows. Anything else: its end cannot be heard, so it does not run on.
                 if error.raw_os_error() != Some(i32::from(Errno::Srch.raw())) {
@@ -1508,7 +1647,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             }
             // Its output or input cannot be moved: it does not run on.
             Owner::Output { spawn, err } => {
-                let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+                let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
                 process::kill(spawned.pid);
                 spawned.failed.get_or_insert(error);
                 match err {
@@ -1518,7 +1657,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 self.finish_spawn(spawn);
             }
             Owner::Input(spawn) => {
-                let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+                let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
                 process::kill(spawned.pid);
                 spawned.failed.get_or_insert(error);
                 spawned.stdin = None;
@@ -1576,8 +1715,17 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             out.push(completion);
         }
         for lane in Lane::ALL {
-            while let Some(start) = self.dispatch.promote(lane) {
-                let queued = self.backlog[lane.index()].pop_front().expect("the dispatcher's backlog count is the driver's");
+            loop {
+                let [fast, device] = &mut self.backlog;
+                let backlog = match lane {
+                    Lane::Fast => fast,
+                    Lane::Device => device,
+                };
+                let Some(queued) = backlog.pop_front() else { break };
+                let Some(start) = self.dispatch.promote(lane) else {
+                    backlog.push_front(queued);
+                    break;
+                };
                 let tag = queued.effect.tag();
                 if let Err(error) = self.to_threads(queued, start) {
                     // alloc: an error path.
@@ -1600,7 +1748,7 @@ impl<S: Split, O: Opening> Drop for Kqueue<S, O> {
             watch.stop(|_| {});
         }
         for (_, spawn) in self.spawn_tags.drain() {
-            if let Some(spawned) = self.spawns.remove(spawn) {
+            if let Some(spawned) = self.spawns.remove(spawn).flatten() {
                 abandon(spawned);
             }
         }
@@ -1608,8 +1756,10 @@ impl<S: Split, O: Opening> Drop for Kqueue<S, O> {
         loop {
             let next = self.spawns.iter().next().map(|(spawn, _)| spawn);
             let Some(spawn) = next else { break };
-            let spawned = self.spawns.remove(spawn).expect("listed above");
-            abandon(spawned);
+            let Some(slot) = self.spawns.remove(spawn) else { break };
+            if let Some(spawned) = slot {
+                abandon(spawned);
+            }
         }
         self.work = None;
         for worker in self.workers.drain(..) {
@@ -1625,25 +1775,23 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
             match effect {
                 Effect::Kill { tag } => {
                     let spawn = self.spawn_tags.get(&tag).and_then(|&it| self.spawns.get(it));
-                    if let Some(spawned) = spawn {
+                    if let Some(Some(spawned)) = spawn {
                         process::kill(spawned.pid);
                     }
                 }
                 // Its knote deleted with the next wait; an event of it already taken is told
                 // before this end, and one in that wait's list names no owner, so is dropped.
-                Effect::Unwatch { tag } if self.pressure.is_some_and(|(it, _)| it == tag) => {
-                    let (_, id) = self.pressure.take().expect("matched above");
-                    self.disown(id);
-                    self.change(0, EVFILT_MEMORYSTATUS, KeventFlags::DELETE.bits(), 0, 0, id);
-                    self.ready.push(Completion { tag, done: Done::Unwatched });
-                }
-                // Its end after every change it told, which `retire` moves to `ready` first.
-                Effect::Unwatch { tag } => match self.watch_tags.remove(&tag) {
-                    Some(id) => {
+                Effect::Unwatch { tag } => {
+                    if let Some((_, id)) = self.pressure.filter(|(it, _)| *it == tag) {
+                        self.pressure = None;
+                        self.disown(id);
+                        self.change(0, EVFILT_MEMORYSTATUS, KeventFlags::DELETE.bits(), 0, 0, id);
+                        self.ready.push(Completion { tag, done: Done::Unwatched });
+                    } else if let Some(id) = self.watch_tags.remove(&tag) {
+                        // Move changes to ready before the end of the watch.
                         self.retire(id);
                         self.ready.push(Completion { tag, done: Done::Unwatched });
-                    }
-                    None => {
+                    } else {
                         self.in_flight += 1;
                         // alloc: an error path.
                         let done = Done::Failed(IoError(format!("nothing is watched as {tag:?}")));
@@ -1696,14 +1844,13 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
                 }
                 break;
             }
-            self.wait(until.finite());
-            if until.passed(clock.now()) {
+            if !self.wait(until.finite()) || until.passed(clock.now()) {
                 self.take(out);
                 break;
             }
         }
-        let ended = out[before..]
-            .iter()
+        let ended = out.iter()
+            .skip(before)
             .filter(|it| {
                 !matches!(
                     it.done,
@@ -1742,7 +1889,7 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
         // Only the polling thread reads it, and only after this call on that same thread.
         self.waker_given.store(true, core::sync::atomic::Ordering::Relaxed);
         // clone: a handle to the kqueue's notify, once per waker asked for
-        Some(crate::Waker::new(Arc::clone(&self.notify) as Arc<dyn crate::Wake>))
+        Some(crate::Waker::new(self.notify.clone()))
     }
 
     /// The file threads' calls, made on the asker's thread: the same [`crate::threads::run`]
@@ -1853,7 +2000,7 @@ fn no_connection(conn: Conn) -> io::Error {
 /// `O_NONBLOCK` set on `fd`: one `FIONBIO`, which sets the flag `fcntl`'s `F_SETFL` would,
 /// where a read-modify-write of the flags is two calls.
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    sys_io::fionbio(Fd::new(fd), true)
+    crate::raw::retry_intr(|| sys_io::fionbio(Fd::new(fd), true))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
@@ -1885,19 +2032,19 @@ fn accept_setup_peer_gone(error: &io::Error, allow_einval: bool) -> bool {
     )
 }
 
-/// How a nonblocking connect of `fd` ended.
-fn socket_error(fd: RawFd) -> io::Result<()> {
-    match sys_net::pending_error(Fd::new(fd)) {
-        Ok(None) => Ok(()),
-        Ok(Some(errno)) | Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, ffi::OsString, sync::atomic::Ordering};
 
-    use super::*;
+    use super::{
+        Address, Arc, Command, Completion, Confine, Conn, ConnId, ConnectId, Connecting, Deadline,
+        Done, Driver, Duration, Effect, Errno, FILES, Fd, Filter, FixedState, Global, Id, Instant,
+        JoinHandle, KeventFlags, Kqueue, Lane, ListenId, Lowered, Map, MapOpts, MemError, MemTag,
+        NoteFlags, Opening, Owner, Owners, Path, PathBuf, Qos, Slab, SpawnId, Split, TRIGGER, Tag,
+        VecDeque, accept_setup_peer_gone, conn_id, fsevents, io, lanes, net, opening, qos,
+        set_nonblocking, sys_io, sys_net,
+    };
+    use crate::{ok, some};
     use crate::{Confined, Exit, FileName, Sandbox, Traced, run_until_idle, sim::Rng, threads::Threads};
 
     use super::Kqueue as NativeDriver;
@@ -1915,7 +2062,7 @@ mod tests {
     #[test]
     fn a_new_driver_reserves_nothing_until_asked() {
         let root = dir("lazy");
-        let mut driver = Kqueue::new(&*root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&*root, 1));
         let slabs = |d: &Kqueue| {
             [d.owners.slab.reserved(), d.watches.reserved(), d.spawns.reserved(), d.listens.reserved()]
                 .into_iter()
@@ -1946,6 +2093,39 @@ mod tests {
         })
     }
 
+    #[test]
+    fn full_spawn_slab_fails_before_attempting_the_program() {
+        let root = dir("spawn-full");
+        let mut driver = ok(Kqueue::new(&root, 1));
+        driver.spawns.slab = Some(ok(Slab::new(1, MemTag::Io)));
+        let reserved = ok(driver.spawns.try_insert(None));
+        // Starting this program first would instead yield a missing executable error.
+        let error = driver.spawn(command("/no/such/program", &[], &[]), Tag(1)).unwrap_err();
+        assert!(error.get_ref().is_some_and(|cause| cause.is::<MemError>()));
+        assert!(driver.spawn_tags.is_empty());
+        assert!(driver.spawns.remove(reserved).is_some());
+    }
+
+    #[test]
+    fn spawn_reserves_exactly_its_watches_before_attempting_the_program() {
+        let root = dir("spawn-owners");
+        let mut driver = ok(Kqueue::new(&root, 1));
+        for (input, needed) in [(&b""[..], 3_u32), (&b"x"[..], 4)] {
+            for capacity in 1..=needed {
+                driver.owners.slab.slab = Some(ok(Slab::new(capacity, MemTag::Io)));
+                let error = driver.spawn(command("/no/such/program", &[], input), Tag(1)).unwrap_err();
+                if capacity < needed {
+                    assert!(error.get_ref().is_some_and(|cause| cause.is::<MemError>()));
+                } else {
+                    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                }
+                assert!(driver.owners.slab.is_empty());
+                assert!(driver.spawns.is_empty());
+                assert!(driver.spawn_tags.is_empty());
+            }
+        }
+    }
+
     /// Polls until `out` holds `n` completions, or the deadline.
     fn poll_for(driver: &mut Kqueue, out: &mut Vec<Completion>, n: usize) {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1962,10 +2142,10 @@ mod tests {
     #[test]
     fn a_waker_ends_a_poll_no_completion_ends() {
         let root = dir("waker");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         // A timer far off keeps an effect in flight, so the poll waits.
         driver.submit(&mut vec![Effect::Timer { after: Duration::from_secs(600), tag: Tag(1) }]);
-        let waker = driver.waker().expect("the kqueue driver has a waker");
+        let waker = some(driver.waker());
         let mut out = Vec::new();
         let far = |driver: &Kqueue| Deadline::after(driver.now(), Duration::from_secs(20));
         // Made before the poll: the poll does not wait.
@@ -1983,7 +2163,7 @@ mod tests {
         assert_eq!(driver.poll(&mut out, far(&driver)), 0);
         let took = began.elapsed();
         assert!(took >= Duration::from_millis(40) && took < Duration::from_secs(5), "{took:?}");
-        thread.join().unwrap();
+        ok(thread.join());
         // The control: no wake is left over, so this poll runs to its deadline.
         let began = Instant::now();
         let near = Deadline::after(driver.now(), Duration::from_millis(60));
@@ -2008,8 +2188,8 @@ mod tests {
         /// How long the waking thread lets the polling thread get into `kevent`.
         const SETTLE: Duration = Duration::from_millis(100);
         let root = dir("wake-parked");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
-        let waker = driver.waker().expect("the kqueue driver has a waker");
+        let mut driver = ok(Kqueue::new(&root, 1));
+        let waker = some(driver.waker());
         for timer_in_flight in [false, true] {
             if timer_in_flight {
                 driver.submit(&mut vec![Effect::Timer { after: BOUND * 2, tag: Tag(1) }]);
@@ -2030,7 +2210,7 @@ mod tests {
             let began = Instant::now();
             driver.poll(&mut out, until);
             let waited = began.elapsed();
-            waking.join().unwrap();
+            ok(waking.join());
             assert!(out.is_empty(), "a wake completes nothing: {out:?}");
             assert!(
                 waited >= SETTLE && waited < BOUND / 2,
@@ -2047,8 +2227,8 @@ mod tests {
     #[test]
     fn processes_end_with_their_output_code_and_signal() {
         let root = dir("spawn");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
-        let big: Vec<u8> = (0..1u32 << 20).map(|n| n as u8).collect();
+        let mut driver = ok(Kqueue::new(&root, 1));
+        let big: Vec<u8> = (0..1u32 << 20).map(|n| n.to_le_bytes()[0]).collect();
         let script = "cat; echo err >&2; exit 7";
         let limited =
             Box::new(Command { memory: Some(1 << 30), ..*command("/bin/echo", &["hi"], b"") });
@@ -2102,7 +2282,7 @@ mod tests {
         assert!(driver.spawns.is_empty() && driver.spawn_tags.is_empty());
         assert!(driver.owners.slab.is_empty(), "every registration of a spawn ends with it");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Starts the program after a launcher that leaves a record in the scratch directory.
@@ -2117,20 +2297,17 @@ mod tests {
                 command.program.clone().into(),
             ];
             args.extend(command.args.iter().cloned());
-            Ok(Confined {
-                program: "/bin/sh".into(),
+            Confined::try_new(
+                "/bin/sh".into(),
                 args,
-                env: command.env.clone(),
-                dir: command.dir.clone(),
-            })
+                command.env.iter().cloned(),
+                command.dir.clone(),
+            )
         }
 
         fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
             match std::fs::read(scratch.join("record")) {
-                Ok(record) if record == b"read" => Ok(Traced {
-                    files: vec![(PathBuf::from("/etc/hosts"), None)],
-                    ..Traced::default()
-                }),
+                Ok(record) if record == b"read" => Traced::try_new([(PathBuf::from("/etc/hosts"), None)], [], [], []),
                 other => Err(crate::ConfineError::NoRecord {
                     code: other.err().and_then(|error| error.raw_os_error()).map(crate::OsCode),
                 }),
@@ -2141,7 +2318,7 @@ mod tests {
     #[test]
     fn a_sandboxed_process_runs_as_its_confine_says_and_its_trace_comes_back() {
         let root = dir("confine");
-        let mut driver = Kqueue::new(&root, 1).unwrap().confined(Arc::new(Recording));
+        let mut driver = ok(Kqueue::new(&root, 1)).confined(Arc::new(Recording));
         let mut traced = command("/bin/echo", &["hi"], b"");
         traced.sandbox = Sandbox::On {
             read: Vec::new(),
@@ -2154,26 +2331,26 @@ mod tests {
         let exit = exit(&seen[&1]);
         assert_eq!((exit.code, exit.stdout.as_slice()), (Some(0), &b"hi\n"[..]));
         let wanted =
-            Traced { files: vec![(PathBuf::from("/etc/hosts"), None)], ..Traced::default() };
+            ok(Traced::try_new([(PathBuf::from("/etc/hosts"), None)], [], [], []));
         assert_eq!(exit.traced, Some(wanted));
         // Its scratch directory is gone.
-        let left = std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count();
+        let left = ok(std::fs::read_dir(root.join(".blaze-spawn"))).count();
         assert_eq!(left, 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Listens, connects, sends each way, hangs up each end and stops listening.
     /// A TCP `at` of port 0 is listened on at a port the system picks, read back from the
     /// listener, and connected to there.
     fn round_trip(root: &Path, at: Address) {
-        let mut driver = Kqueue::new(root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(root, 1));
         // The listen is made as it is submitted.
         driver.submit(&mut vec![Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
         let at = match at {
             Address::Tcp(_) => {
                 let bound = driver.listens.iter().find_map(|(_, it)| it.listener.local_addr());
-                Address::Tcp(bound.expect("the TCP listen is made and bound"))
+                Address::Tcp(some(bound))
             }
             other => other,
         };
@@ -2190,8 +2367,8 @@ mod tests {
         // Port 0, so the listen holds the port it is given: a port found free, let go of and
         // listened on later races whoever binds it between.
         let root = dir("tcp");
-        round_trip(&root, Address::Tcp("127.0.0.1:0".parse().unwrap()));
-        std::fs::remove_dir_all(root).unwrap();
+        round_trip(&root, Address::Tcp(ok("127.0.0.1:0".parse())));
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// `EVFILT_MEMORYSTATUS` is private (rule macos-private-apis): its knote is registered on
@@ -2199,7 +2376,7 @@ mod tests {
     #[test]
     fn the_memory_pressure_filter_is_there() {
         let root = dir("pressure");
-        let mut driver = Kqueue::new(root.path(), 1).unwrap();
+        let mut driver = ok(Kqueue::new(root.path(), 1));
         driver.submit(&mut vec![Effect::Pressure { tag: Tag(1) }]);
         let mut out = Vec::new();
         // The registration is made with this wait; a refusal comes back as its event.
@@ -2222,13 +2399,13 @@ mod tests {
     fn files_end_as_on_threads() {
         let file = name("vfs/journal");
         let (ours, theirs, control) = (dir("files"), dir("files-threads"), dir("files-control"));
-        let kqueue = file_script(&mut Kqueue::new(&ours, 2).unwrap(), &file);
+        let kqueue = file_script(&mut ok(Kqueue::new(&ours, 2)), &file);
         let threads = file_script(&mut Threads::new(&theirs, 2), &file);
         assert_eq!(kqueue, threads);
         // The controls of the two seams (one lane, opens by name) end the same.
-        let before = file_script(&mut Kqueue::<lanes::OneLane, opening::ByName>::made(&control, 2).unwrap(), &file);
+        let before = file_script(&mut ok(Kqueue::<lanes::OneLane, opening::ByName>::made(&control, 2)), &file);
         assert_eq!(kqueue, before);
-        std::fs::remove_dir_all(control).unwrap();
+        ok(std::fs::remove_dir_all(control));
         assert_eq!(kqueue[5], format!("{:?}", Done::Read(b"onet".to_vec())));
         assert_eq!(kqueue[3], format!("{:?}", Done::Read(b"etw".to_vec())));
         assert_eq!(kqueue[6], "stat 4 false");
@@ -2246,7 +2423,7 @@ mod tests {
         assert!(!kqueue[19].contains("journal"), "{}", kqueue[19]);
         assert_eq!((kqueue[20].as_str(), kqueue[21].as_str()), ("failed", "failed"));
         for it in [ours, theirs] {
-            std::fs::remove_dir_all(it).unwrap();
+            ok(std::fs::remove_dir_all(it));
         }
     }
 
@@ -2255,9 +2432,9 @@ mod tests {
     #[test]
     fn file_effects_past_the_threads_room_wait_and_all_end() {
         let root = dir("backlog");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         let file = name("log");
-        let n = 3 * FILES as u64 + 7;
+        let n = 3 * crate::wide_len(FILES) + 7;
         let effects = (0..n)
             .map(|at| Effect::Append {
                 file: file.clone(),
@@ -2266,15 +2443,15 @@ mod tests {
             })
             .collect();
         let seen = run(&mut driver, effects);
-        assert_eq!(seen.len() as u64, n);
+        assert_eq!(crate::wide_len(seen.len()), n);
         assert!(seen.values().all(|it| *it == Done::Appended));
         assert!(driver.backlog.iter().all(VecDeque::is_empty));
         assert_eq!((driver.dispatch.held(Lane::Fast), driver.dispatch.held(Lane::Device)), ((0, 0), (0, 0)));
-        let bytes = std::fs::read(root.join("log")).unwrap();
+        let bytes = ok(std::fs::read(root.join("log")));
         let wanted: Vec<u8> = (0..n).flat_map(u64::to_le_bytes).collect();
         assert!(bytes == wanted, "appended out of order");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Two lanes: a barrier runs on the device lane's thread and a stat on the fast lane's, both
@@ -2283,6 +2460,7 @@ mod tests {
     #[test]
     fn a_barrier_runs_on_the_device_lane_and_a_stat_on_the_fast_lane() {
         use std::os::unix::thread::JoinHandleExt as _;
+        #[expect(unsafe_code, reason = "query a live worker's QoS through pthread_get_qos_class_np")]
         fn class_of(handle: &JoinHandle<()>) -> crate::threads::qos::Qos {
             let mut class = blaze_sys::posix::proc::QOS_CLASS_UNSPECIFIED;
             let mut relative = 0;
@@ -2292,32 +2470,32 @@ mod tests {
                 blaze_sys::posix::thread::pthread_get_qos_class_np(handle.as_pthread_t() as _, &mut class, &mut relative)
             };
             assert_eq!(got, 0, "pthread_get_qos_class_np");
-            crate::threads::qos::Qos::of_raw(class).expect("a class sys/qos.h lists")
+            some(Qos::of_raw(class))
         }
         let root = dir("lanes");
-        std::fs::write(root.join("f"), b"bytes").unwrap();
+        ok(std::fs::write(root.join("f"), b"bytes"));
         let effects = || vec![Effect::Barrier { file: name("f"), tag: Tag(1) }, Effect::Stat { file: name("f"), tag: Tag(2) }];
-        let mut two = Kqueue::<lanes::TwoLanes, opening::Kept>::made(&root, 1).unwrap();
+        let mut two = ok(Kqueue::<lanes::TwoLanes, opening::Kept>::made(&root, 1));
         let done = run(&mut two, effects());
         assert_eq!(done.get(&1), Some(&Done::Ordered));
         let waits = two.lanes();
         assert_eq!((waits.lanes[Lane::Fast.index()].taken, waits.lanes[Lane::Device.index()].taken), (1, 1), "{waits:?}");
         assert_eq!(waits.fast_behind_device, 0, "{waits:?}");
         assert_eq!(two.workers.len(), 2, "one thread a lane");
-        let names: Vec<_> = two.workers.iter().map(|it| it.thread().name().unwrap().to_owned()).collect();
-        let device = two.workers.iter().position(|it| it.thread().name() == Some("blaze-kqueue-device-0")).expect("a device thread");
+        let names: Vec<_> = two.workers.iter().map(|it| some(it.thread().name()).to_owned()).collect();
+        let device = some(two.workers.iter().position(|it| it.thread().name() == Some("blaze-kqueue-device-0")));
         let fast = 1 - device;
         for lane in [device, fast] {
-            assert_eq!(class_of(&two.workers[lane]), qos::this_thread().unwrap().0, "the driver's class: {names:?}");
+            assert_eq!(class_of(&two.workers[lane]), ok(qos::this_thread()).0, "the driver's class: {names:?}");
         }
         drop(two);
-        let mut one = Kqueue::<lanes::OneLane, opening::ByName>::made(&root, 1).unwrap();
+        let mut one = ok(Kqueue::<lanes::OneLane, opening::ByName>::made(&root, 1));
         run(&mut one, effects());
         let waits = one.lanes();
         assert_eq!((waits.lanes[Lane::Fast.index()].taken, waits.lanes[Lane::Device.index()].taken), (2, 0), "{waits:?}");
         assert_eq!(one.workers.len(), 1);
         drop(one);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// An effect runs at its asker's class, not its lane's: a barrier asked at the command's
@@ -2330,27 +2508,27 @@ mod tests {
     #[test]
     fn an_effect_runs_at_its_askers_class_on_either_lane() {
         let root = dir("asker-class");
-        std::fs::write(root.join("f"), b"bytes").unwrap();
+        ok(std::fs::write(root.join("f"), b"bytes"));
         let ran_at = std::thread::scope(|scope| {
-            scope
+            ok(scope
                 .spawn(|| {
-                    qos::set_this_thread(Qos::UserInitiated, 0).unwrap();
-                    let mut driver = Kqueue::<lanes::TwoLanes, opening::Kept>::made(&root, 1).unwrap();
+                    ok(qos::set_this_thread(Qos::UserInitiated, 0));
+                    let mut driver = ok(Kqueue::<lanes::TwoLanes, opening::Kept>::made(&root, 1));
                     let barrier = |driver: &mut Kqueue<lanes::TwoLanes, opening::Kept>, n: u64| {
                         let done = run(driver, vec![Effect::Barrier { file: name("f"), tag: Tag(n) }]);
                         assert_eq!(done.get(&n), Some(&Done::Ordered));
-                        Qos::of_raw(driver.notify.ran_at.load(Ordering::Relaxed)).expect("a class")
+                        some(Qos::of_raw(driver.notify.ran_at.load(Ordering::Relaxed)))
                     };
                     let mut seen = Vec::new();
                     {
                         // The device thread starts here, inside the stretch.
-                        let lowered = Lowered::at_most(Qos::Utility).unwrap();
+                        let lowered = ok(Lowered::at_most(Qos::Utility));
                         assert_eq!(lowered.was(), Some(Qos::UserInitiated));
                         seen.push(barrier(&mut driver, 1));
                     }
                     seen.push(barrier(&mut driver, 2));
                     {
-                        let _lowered = Lowered::at_most(Qos::Utility).unwrap();
+                        let _lowered = ok(Lowered::at_most(Qos::Utility));
                         seen.push(barrier(&mut driver, 3));
                         // The critical section of a lock taken after the answer: the driver's
                         // class, given up at the unlock.
@@ -2360,7 +2538,7 @@ mod tests {
                         let unlock = run(&mut driver, vec![Effect::Unlock { lock: Tag(10), tag: Tag(12) }]);
                         assert_eq!(unlock.get(&12), Some(&Done::Unlocked));
                         seen.push(barrier(&mut driver, 13));
-                        assert_eq!(qos::this_thread().unwrap().0, Qos::Utility, "the asker stays lowered");
+                        assert_eq!(ok(qos::this_thread()).0, Qos::Utility, "the asker stays lowered");
                     }
                     seen.push(barrier(&mut driver, 4));
                     assert_eq!(driver.workers.len(), 1, "one device thread for the barriers");
@@ -2368,14 +2546,13 @@ mod tests {
                     drop(driver);
                     seen
                 })
-                .join()
-                .unwrap()
+                .join())
         });
         assert_eq!(
             ran_at,
             [Qos::Utility, Qos::UserInitiated, Qos::Utility, Qos::UserInitiated, Qos::Utility, Qos::UserInitiated]
         );
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A map, a write-back, a read and a map again of one file open it once, through the kept
@@ -2404,16 +2581,16 @@ mod tests {
             }
         }
         let root = dir("opens-once");
-        std::fs::write(root.join("f"), b"bytes").unwrap();
-        let mut kept = Kqueue::<lanes::TwoLanes, opening::Kept>::made(&root, 1).unwrap();
+        ok(std::fs::write(root.join("f"), b"bytes"));
+        let mut kept = ok(Kqueue::<lanes::TwoLanes, opening::Kept>::made(&root, 1));
         sequence(&mut kept);
         assert_eq!((kept.opens().opened, kept.opens_by_name()), (1, 0), "kept: {:?}", kept.opens());
         drop(kept);
-        let mut by_name = Kqueue::<lanes::TwoLanes, opening::ByName>::made(&root, 1).unwrap();
+        let mut by_name = ok(Kqueue::<lanes::TwoLanes, opening::ByName>::made(&root, 1));
         sequence(&mut by_name);
         assert_eq!((by_name.opens().opened, by_name.opens_by_name()), (0, 5), "by name: {:?}", by_name.opens());
         drop(by_name);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Writes in place and a cut of one file, as a segment is written and sealed: under the kept
@@ -2459,14 +2636,14 @@ mod tests {
         }
         let ends = |root: &Path| {
             (
-                std::fs::read(root.join("w")).unwrap(),
-                std::fs::read(root.join("made/barrier")).unwrap(),
-                std::fs::read(root.join("made/cut")).unwrap(),
+                ok(std::fs::read(root.join("w"))),
+                ok(std::fs::read(root.join("made/barrier"))),
+                ok(std::fs::read(root.join("made/cut"))),
             )
         };
         let root = dir("writes-open-once");
-        std::fs::write(root.join("w"), b"bytes").unwrap();
-        let mut kept = Kqueue::<lanes::TwoLanes, opening::Kept>::made(&root, 1).unwrap();
+        ok(std::fs::write(root.join("w"), b"bytes"));
+        let mut kept = ok(Kqueue::<lanes::TwoLanes, opening::Kept>::made(&root, 1));
         let opens = sequence(&mut kept);
         // The writes: one writable open. The syncs: one read-only open more (a sealed file
         // refuses a writable one). The missing files: two made by name, none in the table.
@@ -2474,15 +2651,15 @@ mod tests {
         drop(kept);
         let kept_ends = ends(root.path());
         assert_eq!(kept_ends, (b"BYteS!".to_vec(), Vec::new(), vec![0; 3]));
-        std::fs::remove_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("w"), b"bytes").unwrap();
-        let mut by_name = Kqueue::<lanes::TwoLanes, opening::ByName>::made(&root, 1).unwrap();
+        ok(std::fs::remove_dir_all(&root));
+        ok(std::fs::create_dir_all(&root));
+        ok(std::fs::write(root.join("w"), b"bytes"));
+        let mut by_name = ok(Kqueue::<lanes::TwoLanes, opening::ByName>::made(&root, 1));
         let opens = sequence(&mut by_name);
         assert_eq!(opens, [(0, 4), (0, 6), (0, 8)], "by name: {:?}", by_name.opens());
         drop(by_name);
         assert_eq!(ends(root.path()), kept_ends);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// File effects the threads all hand back while the driver does not drain fire the
@@ -2492,12 +2669,12 @@ mod tests {
     fn a_batch_of_file_effects_wakes_the_driver_once() {
         const N: usize = 64;
         let root = dir("one-wake");
-        std::fs::write(root.join("f"), b"bytes").unwrap();
-        let mut driver = Kqueue::new(&root, 4).unwrap();
+        ok(std::fs::write(root.join("f"), b"bytes"));
+        let mut driver = ok(Kqueue::new(&root, 4));
         let file = name("f");
         for batch in 1..=3u64 {
             let mut effects: Vec<Effect> =
-                (0..N as u64).map(|at| Effect::Stat { file: file.clone(), tag: Tag(at) }).collect();
+                (0..crate::wide_len(N)).map(|at| Effect::Stat { file: file.clone(), tag: Tag(at) }).collect();
             driver.submit(&mut effects);
             let deadline = Instant::now() + Duration::from_secs(10);
             while driver.files.len() < N {
@@ -2520,7 +2697,7 @@ mod tests {
             assert_eq!(driver.in_flight(), 0);
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// `FIONBIO` sets the flag `fcntl` reads back, on both ends of a pipe; a read of an empty
@@ -2528,18 +2705,18 @@ mod tests {
     #[test]
     fn a_descriptor_made_nonblocking_has_the_flag_fcntl_reads() {
         use std::os::fd::AsRawFd;
-        let (read, write) = std::io::pipe().unwrap();
+        let (read, write) = ok(std::io::pipe());
         for fd in [read.as_raw_fd(), write.as_raw_fd()] {
             let nonblocking = || {
-                sys_io::status_flags(Fd::new(fd))
+                crate::raw::retry_intr(|| sys_io::status_flags(Fd::new(fd)))
                     .map(|flags| flags.contains(sys_io::OpenFlags::NONBLOCK))
             };
             assert_eq!(nonblocking(), Ok(false));
-            set_nonblocking(fd).unwrap();
-            assert_ne!(nonblocking(), Ok(false));
+            ok(set_nonblocking(fd));
+            assert_eq!(nonblocking(), Ok(true));
         }
         let mut byte = [0u8; 1];
-        let n = sys_io::read(Fd::new(read.as_raw_fd()), &mut byte)
+        let n = crate::raw::retry_intr(|| sys_io::read(Fd::new(read.as_raw_fd()), &mut byte))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())).kind());
         assert_eq!(n, Err(io::ErrorKind::WouldBlock));
         drop(write);
@@ -2548,7 +2725,7 @@ mod tests {
     #[test]
     fn a_watch_hears_a_file_written_under_it_then_ends() {
         let root = dir("watch");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         run(
             &mut driver,
             vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }],
@@ -2563,7 +2740,7 @@ mod tests {
         while !ended && Instant::now() < deadline {
             if !asked_end {
                 n += 1;
-                std::fs::write(root.join("outside"), b"not watched").unwrap();
+                ok(std::fs::write(root.join("outside"), b"not watched"));
                 driver.submit(&mut vec![Effect::Write {
                     file: name("src/deep/lib.rs"),
                     bytes: b"fn f() {}".to_vec(),
@@ -2593,13 +2770,13 @@ mod tests {
         assert!(driver.watches.is_empty() && driver.watch_tags.is_empty());
         assert_eq!(driver.spare.len(), 1, "the stopped watch is kept for the next");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_flush_is_told_after_the_changes_made_before_it() {
         let root = dir("flush");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         run(
             &mut driver,
             vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }],
@@ -2607,7 +2784,7 @@ mod tests {
         driver.submit(&mut vec![Effect::Watch { dir: name("src"), tag: Tag(7) }]);
         for round in 0..20u64 {
             let file = format!("src/edit-{round}");
-            std::fs::write(root.join(&file), b"edited").unwrap();
+            ok(std::fs::write(root.join(&file), b"edited"));
             let flush = Tag(100 + round);
             driver.submit(&mut vec![Effect::Flush { watch: Tag(7), tag: flush }]);
             let mut heard = Vec::new();
@@ -2630,15 +2807,15 @@ mod tests {
         let mut effects =
             vec![Effect::Flush { watch: Tag(8), tag: Tag(9) }, Effect::Unwatch { tag: Tag(7) }];
         let mut refused = false;
-        run_until_idle(&mut driver, &mut effects, |it, _| match (it.tag.0, it.done) {
+        ok(run_until_idle(&mut driver, &mut effects, |it, _| match (it.tag.0, it.done) {
             (9, Done::Failed(_)) => refused = true,
             (7, Done::Changed { .. } | Done::Unwatched) => {}
             other => panic!("{other:?}"),
-        }).expect("the effects end");
+        }));
         assert!(refused);
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A flush asked and the watch ended before it is told: the flush fails, after the changes
@@ -2646,7 +2823,7 @@ mod tests {
     #[test]
     fn a_flush_its_watch_ends_before_fails_before_the_end() {
         let root = dir("flush-end");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         run(
             &mut driver,
             vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }],
@@ -2657,16 +2834,16 @@ mod tests {
             Effect::Unwatch { tag: Tag(7) },
         ];
         let mut order = Vec::new();
-        run_until_idle(&mut driver, &mut effects, |it, _| match (it.tag.0, it.done) {
+        ok(run_until_idle(&mut driver, &mut effects, |it, _| match (it.tag.0, it.done) {
             (8, Done::Flushed) => order.push("flushed"),
             (8, Done::Failed(_)) => order.push("failed"),
             (7, Done::Changed { .. }) => {}
             (7, Done::Unwatched) => order.push("unwatched"),
             other => panic!("{other:?}"),
-        }).expect("the effects end");
+        }));
         assert!(matches!(order.as_slice(), ["flushed" | "failed", "unwatched"]), "{order:?}");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Polls the journal `tag` until `until` says of a batch, or the deadline: every batch.
@@ -2695,17 +2872,17 @@ mod tests {
     /// Ends the journal `tag`: what it told after the unwatch was asked, before its end.
     fn unwatch(driver: &mut Kqueue, tag: Tag) {
         let mut effects = vec![Effect::Unwatch { tag }];
-        run_until_idle(driver, &mut effects, |it, _| match it.done {
+        ok(run_until_idle(driver, &mut effects, |it, _| match it.done {
             Done::Journaled(_) | Done::Unwatched => assert_eq!(it.tag, tag),
             other => panic!("{other:?}"),
-        }).expect("the effects end");
+        }));
         assert_eq!(driver.in_flight(), 0);
     }
 
     #[test]
     fn a_journal_resumes_from_its_cursor_through_the_driver() {
         let root = dir("journal");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         run(
             &mut driver,
             vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }],
@@ -2721,9 +2898,9 @@ mod tests {
         assert!(!batches[0].caught_up && batches[0].lost.is_empty() && batches[0].whole.is_none());
         // A batch does not end it.
         assert_eq!(driver.in_flight(), 1);
-        let cursor = batches.last().unwrap().cursor;
+        let cursor = some(batches.last()).cursor;
         unwatch(&mut driver, Tag(7));
-        std::fs::write(root.join("src/while-down.rs"), b"fn f() {}").unwrap();
+        ok(std::fs::write(root.join("src/while-down.rs"), b"fn f() {}"));
         fsevents::fseventsd_keeps(Duration::from_secs(1));
         driver.submit(&mut vec![Effect::Journal { dir: src(), since: cursor, tag: Tag(8) }]);
         let batches = journal_until(&mut driver, Tag(8), |it| it.caught_up);
@@ -2739,7 +2916,7 @@ mod tests {
         assert_eq!((batches[0].lost.as_slice(), batches[0].whole), (&[][..], Some(crate::Lost::Reset)));
         unwatch(&mut driver, Tag(9));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A journal of the driver's ROOT (a checkout run from its own folder) resumes from its
@@ -2749,7 +2926,7 @@ mod tests {
     #[test]
     fn a_journal_of_the_root_names_its_own_entries() {
         let root = dir("journal-root");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         run(
             &mut driver,
             vec![
@@ -2759,12 +2936,12 @@ mod tests {
         );
         driver.submit(&mut vec![Effect::Journal { dir: crate::DirName::Root, since: crate::Cursor::None, tag: Tag(7) }]);
         let batches = journal_until(&mut driver, Tag(7), |it| it.caught_up);
-        let cursor = batches.last().unwrap().cursor;
+        let cursor = some(batches.last()).cursor;
         unwatch(&mut driver, Tag(7));
-        std::fs::write(root.join("made.toml"), b"[a]").unwrap();
-        std::fs::remove_file(root.join("gone.toml")).unwrap();
-        std::fs::rename(root.join("src/moved.rs"), root.join("moved.rs")).unwrap();
-        std::fs::write(root.join("src/edited.rs"), b"fn f() {}").unwrap();
+        ok(std::fs::write(root.join("made.toml"), b"[a]"));
+        ok(std::fs::remove_file(root.join("gone.toml")));
+        ok(std::fs::rename(root.join("src/moved.rs"), root.join("moved.rs")));
+        ok(std::fs::write(root.join("src/edited.rs"), b"fn f() {}"));
         fsevents::fseventsd_keeps(Duration::from_secs(1));
         driver.submit(&mut vec![Effect::Journal { dir: crate::DirName::Root, since: cursor, tag: Tag(8) }]);
         let batches = journal_until(&mut driver, Tag(8), |it| it.caught_up);
@@ -2775,13 +2952,13 @@ mod tests {
         assert!(batches.iter().all(|it| it.whole.is_none()), "{batches:?}");
         unwatch(&mut driver, Tag(8));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn stamps_and_entries_are_the_file_systems() {
         let root = dir("stamps");
-        let mut driver = Kqueue::new(&root, 2).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 2));
         run(
             &mut driver,
             vec![
@@ -2793,7 +2970,7 @@ mod tests {
                 Effect::Write { file: name("src/deep/mod.rs"), bytes: Vec::new(), tag: Tag(2) },
             ],
         );
-        std::os::unix::fs::symlink("lib.rs", root.join("src/link")).unwrap();
+        ok(std::os::unix::fs::symlink("lib.rs", root.join("src/link")));
         let mut names = crate::Names::default();
         for it in ["src/lib.rs", "src/deep", "src/link", "src/missing", "src/lib.rs/under"] {
             assert!(names.push_str(it));
@@ -2806,18 +2983,18 @@ mod tests {
                 Effect::Entries { dir: name("missing").into(), tag: Tag(5) },
             ],
         );
-        let stamps = crate::fs::stamps(&root, &names).unwrap();
+        let stamps = ok(crate::fs::stamps(&root, &names));
         assert_eq!(seen[&3], Done::Stamped(stamps.clone()));
         assert!(stamps[0].is_file() && stamps[0].size == 9, "{stamps:?}");
         assert!(stamps[1].is_dir() && stamps[2].is_link(), "{stamps:?}");
         assert!(stamps[3].is_gone() && stamps[4].is_gone(), "{stamps:?}");
-        let entries = crate::fs::entries(&root.join("src"), &name("src").into()).unwrap();
+        let entries = ok(crate::fs::entries(&root.join("src"), &name("src").into()));
         assert_eq!(seen[&4], Done::Entries(Box::new(entries.clone())));
         let named: Vec<_> = entries.iter().map(|(it, _)| it.as_str()).collect();
         assert_eq!(named, ["deep", "lib.rs", "link"]);
         assert!(matches!(seen[&5], Done::Failed(_)));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The map of registrations the driver kept before its slab: ids counted up from the
@@ -2865,7 +3042,7 @@ mod tests {
     fn owners_answer_as_the_map_they_replaced() {
         for seed in 0..300 {
             let mut rng = Rng::new(seed);
-            let mut owners = Owners::new().unwrap();
+            let mut owners = ok(Owners::new());
             let mut old = OldOwners { next: TRIGGER + 1, owners: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }) };
             // Each registration made: its id in each, and whether it is live.
             let mut made: Vec<(u64, u64, bool)> = Vec::new();
@@ -2873,7 +3050,7 @@ mod tests {
                 match rng.below(8) {
                     0..=2 => {
                         let owner = any_owner(&mut rng);
-                        let (id, old_id) = (owners.own(owner), old.own(owner));
+                        let (id, old_id) = (ok(owners.own(owner)), old.own(owner));
                         assert_ne!(id, TRIGGER, "seed {seed}");
                         assert!(
                             made.iter().all(|it| it.0 != id),
@@ -2882,7 +3059,7 @@ mod tests {
                         made.push((id, old_id, true));
                     }
                     3 | 4 if !made.is_empty() => {
-                        let at = rng.below(made.len() as u64) as usize;
+                        let at = rng.index(made.len());
                         let (id, old_id, live) = made[at];
                         let ended = owners.disown(id);
                         assert_eq!(ended, old.disown(old_id), "seed {seed}");
@@ -2891,7 +3068,7 @@ mod tests {
                         made[at].2 = false;
                     }
                     5 if !made.is_empty() => {
-                        let (id, old_id, live) = made[rng.below(made.len() as u64) as usize];
+                        let (id, old_id, live) = made[rng.index(made.len())];
                         assert_eq!(owners.get(id), old.get(old_id), "seed {seed}");
                         assert_eq!(owners.get(id).is_some(), live, "seed {seed}");
                     }
@@ -2917,30 +3094,30 @@ mod tests {
     #[test]
     fn an_event_of_a_registration_ended_and_its_slot_reused_is_dropped() {
         let root = dir("stale");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         let connecting = |driver: &mut Kqueue, tag| {
-            let fd = net::stream_socket(sys_net::AF_UNIX).unwrap();
-            driver.connecting.insert(Connecting {
+            let fd = ok(net::stream_socket(sys_net::AF_UNIX));
+            ok(driver.connecting.try_insert(Connecting {
                 tag,
                 fd,
                 at: Address::Unix(name("x")),
                 unix: true,
-            })
+            }))
         };
         let first = connecting(&mut driver, Tag(1));
-        let ended = driver.owners.own(Owner::Connecting(first));
+        let ended = ok(driver.owners.own(Owner::Connecting(first)));
         driver.disown(ended);
         drop(driver.connecting.remove(first));
         let second = connecting(&mut driver, Tag(2));
-        let live = driver.owners.own(Owner::Connecting(second));
+        let live = ok(driver.owners.own(Owner::Connecting(second)));
         assert_eq!(Id::from_bits(ended).index(), Id::from_bits(live).index(), "the slot is reused");
         assert_eq!(first.index(), second.index(), "the connect's slot is reused");
         assert_ne!(ended, live);
         // An `EVFILT_USER` of its own, its `udata` the ended registration's, then triggered.
         let user = |driver: &Kqueue, id: u64| {
             let flags = (KeventFlags::ADD | KeventFlags::CLEAR).bits();
-            driver.notify.change(1, Filter::USER.0, flags, 0, 0, id).unwrap();
-            driver.notify.change(1, Filter::USER.0, 0, NoteFlags::TRIGGER.bits(), 0, id).unwrap();
+            ok(driver.notify.change(1, Filter::USER.0, flags, 0, 0, id));
+            ok(driver.notify.change(1, Filter::USER.0, 0, NoteFlags::TRIGGER.bits(), 0, id));
         };
         user(&driver, ended);
         driver.wait(Some(Deadline::after(driver.now(), Duration::from_millis(50))));
@@ -2961,7 +3138,7 @@ mod tests {
         );
         assert!(!driver.connecting.contains(second));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A Sync, a Stat and a Read through the file threads, once the driver's buffers and the
@@ -2972,7 +3149,7 @@ mod tests {
         const WARM: u64 = 8;
         const ROUNDS: u64 = 200;
         let root = dir("budget-files");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         let file = name("f");
         run(
             &mut driver,
@@ -3019,7 +3196,7 @@ mod tests {
             "the file thread: {threads} allocations over {ROUNDS} warm cycles; each may make the Read's Vec<u8> only"
         );
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A file's times set through the file threads, once the driver's buffers and the threads'
@@ -3030,7 +3207,7 @@ mod tests {
         const WARM: u64 = 8;
         const ROUNDS: u64 = 200;
         let root = dir("budget-times");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         let file = name("f");
         run(
             &mut driver,
@@ -3063,13 +3240,13 @@ mod tests {
             "the file thread: {threads} allocations over {ROUNDS} warm sets of times"
         );
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_warm_timer_arm_and_fire_allocates_nothing() {
         let root = dir("budget-timers");
-        let mut driver = Kqueue::new(root.path(), 1).unwrap();
+        let mut driver = ok(Kqueue::new(root.path(), 1));
         let (mut effects, mut out) = (Vec::with_capacity(1), Vec::with_capacity(4));
         for round in 0..1000u64 {
             let ((), used) = blaze_alloc_count::measure(|| {
@@ -3092,7 +3269,7 @@ mod tests {
     fn a_warm_watch_add_change_and_remove_allocates_only_the_changes() {
         const WARM: u32 = 2;
         let root = dir("budget-watch");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         run(
             &mut driver,
             vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }],
@@ -3112,7 +3289,7 @@ mod tests {
             let (mut heard, deadline) = (false, Instant::now() + Duration::from_secs(10));
             while !heard {
                 assert!(Instant::now() < deadline, "round {round}: the change was never heard");
-                std::fs::write(&path, b"edited").unwrap();
+                ok(std::fs::write(&path, b"edited"));
                 let until = Deadline::after(driver.now(), Duration::from_millis(50));
                 let (_, used) =
                     blaze_alloc_count::measure(|| driver.poll(&mut out, until));
@@ -3144,7 +3321,7 @@ mod tests {
             "the watches' callbacks, beyond what Done::Changed carries"
         );
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A send on one end and a receive on the other, on a warm connection, each buffer handed
@@ -3153,7 +3330,7 @@ mod tests {
     #[test]
     fn a_warm_send_and_receive_allocates_nothing() {
         let root = dir("budget-conn");
-        let mut driver = Kqueue::new(&root, 1).unwrap();
+        let mut driver = ok(Kqueue::new(&root, 1));
         let at = Address::Unix(name("s"));
         let mut effects = vec![
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
@@ -3171,7 +3348,7 @@ mod tests {
                     other => panic!("{other:?}"),
                 }
             }
-            (server.unwrap(), client.unwrap())
+            (some(server), some(client))
         };
         let (server, client) = accept(&mut driver, &mut out, Tag(2));
         let (mut sending, mut receiving) = (Vec::new(), Vec::new());
@@ -3255,7 +3432,7 @@ mod tests {
         poll_for(&mut driver, &mut out, 3);
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Invariant: a sync and a barrier of a file sealed read-only succeed through this
@@ -3264,11 +3441,11 @@ mod tests {
     #[test]
     fn a_sync_of_a_sealed_file_succeeds_on_each_driver() {
         let root = dir("sync-sealed");
-        crate::fs::assert_syncs_a_sealed_file(&mut Kqueue::new(&root, 1).unwrap(), &root);
+        crate::fs::assert_syncs_a_sealed_file(&mut ok(Kqueue::new(&root, 1)), &root);
         let threads = dir("sync-sealed-threads");
         crate::fs::assert_syncs_a_sealed_file(&mut Threads::new(&threads, 2), &threads);
-        std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(threads).unwrap();
+        ok(std::fs::remove_dir_all(root));
+        ok(std::fs::remove_dir_all(threads));
     }
 
     #[test]

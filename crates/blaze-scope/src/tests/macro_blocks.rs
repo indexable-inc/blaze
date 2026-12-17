@@ -38,6 +38,59 @@ pub fn g() -> u8 { later!() }
 
 static MACRO_BLOCKS_TEXTS: Texts = Texts(&[&[("/user/lib.rs", MACRO_BLOCKS)]]);
 
+#[test]
+fn item_and_generated_module_lists_follow_key_order() {
+    let crates = [input("user", "/user/lib.rs", &[])];
+    let names = resolved(&crates, &MACRO_BLOCKS_TEXTS);
+    let c = names.krate(0);
+    let mut items: Vec<_> = c.tables.texts.keys().copied().collect();
+    items.sort_unstable();
+    assert!(items.len() > 1);
+    assert_eq!(names.items(0).map(|(key, _, _)| key).collect::<Vec<_>>(), items);
+
+    let mut made: Vec<_> = c.made.keys().copied().collect();
+    made.sort_unstable();
+    assert!(made.len() > 1);
+    let expected = c.tree.modules.iter().map(|m| m.key).chain(made);
+    assert!(names.modules(0).map(|m| m.key).eq(expected));
+}
+
+#[test]
+fn a_finished_block_sees_only_earlier_rules_but_all_path_bindings() {
+    use crate::names::path;
+    use crate::names_record::{NamesRecord, Verified, encode};
+
+    const SRC: &str = "#![no_core]
+macro_rules! pick { () => { struct First; } }
+fn f() { pick!(); }
+macro_rules! pick { () => { struct Last; } }
+#[macro_export] macro_rules! exported { () => {} }
+use crate::exported as alias;
+";
+    static FILES: Texts = Texts(&[&[("/user/lib.rs", SRC)]]);
+    let names = resolved(&[input("user", "/user/lib.rs", &[])], &FILES);
+    let alloc = blaze_own::testing::heap().alloc();
+    let c = names.krate(0);
+    let f = names.item_at(c.root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["f"] }, alloc).expect("f");
+    let text = names.item_text(f.def.key).expect("source").text;
+    let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
+    let blocks = crate::blocks::block_modules(c.key, f.def.key, &nested, alloc);
+    let block = blocks[0].expect("statement call");
+    let pick = Written { kind: PathKind::Plain, segments: &["pick"] };
+    let first = c.done[&c.root].scope.0.textual[0].def;
+    assert_ne!(names.item_at(c.root, Namespace::Macros, pick, alloc).expect("last").def.key, first);
+    assert!(names.try_lookup(block, Namespace::Types, "First").expect("read block scope").is_some());
+    assert_eq!(names.item_at(block, Namespace::Macros, pick, alloc).expect("live").def.key, first);
+    let bump = super::SyncFrame::leaked();
+    let bytes = encode(blaze_own::Arena::of(bump), c).expect("encode names");
+    let records = NamesRecord::open(Verified::check(crate::resolve::aligned(&bytes, bump)).expect("reopen names"));
+    assert_eq!(path(&records, block, Namespace::Macros, pick, alloc).expect("restored").def.key, first);
+    let qualified = Written { kind: PathKind::Crate, segments: &["exported"] };
+    let alias = Written { kind: PathKind::Plain, segments: &["alias"] };
+    let exported = path(&records, block, Namespace::Macros, qualified, alloc).expect("export").def;
+    assert_eq!(path(&records, block, Namespace::Macros, alias, alloc).expect("later import").def, exported);
+}
+
 /// The module of the body's outermost block, by the same scan the names library makes
 /// (`blocks::block_modules`): the body `name` is the text from `pub fn {name}` to `until`.
 fn calling_block(names: &Names<'static>, name: &str, until: &str) -> ItemKey {
@@ -61,7 +114,7 @@ fn expansion_block(names: &Names<'static>, calling: ItemKey) -> ItemKey {
         .krate(0)
         .made
         .iter()
-        .filter(|(_, m)| m.info.parent == Some(calling) && m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
+        .filter(|(_, m)| m.origin.is_block() && m.info.parent == Some(calling) && m.info.name.map_or(false, |n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
         .map(|(k, _)| *k)
         .collect();
     assert_eq!(made.len(), 1, "the expansion's one block is one module under the calling block");
@@ -311,7 +364,7 @@ fn dollar_crate_in_a_copied_field_names_the_defining_crate() {
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
-    let keys = crates.each_ref().map(|c| c.key);
+    let keys = [crates[0].key, crates[1].key];
     let loaded = Loaded([0, 1].map(|i| aligned(&names_record::encode(blaze_own::testing::arena(), names.krate(i)).expect("encode names"), bump)));
     let records = RecordNames::new(&keys, loaded, alloc);
     let split = expansion_records::write(user, alloc).expect("encode expansions");

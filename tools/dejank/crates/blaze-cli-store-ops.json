@@ -1,0 +1,19 @@
+{
+  "crate": "blaze-cli-store-ops",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Local and remote store operations share record encoding and publication policy across commands."
+  },
+  "conclusions": [
+    "H526 moved the binary shelf, code store, usage reporting and remote CAS client into blaze-cli-store-ops.",
+    "H526 used static review only. No builds or tests ran.",
+    "H530 moved clean Git worktree verification and replay here. The CLI supplies command eligibility and identity. CLI callers and stage graphs now reference code_store directly.",
+    "H544 shrunk FlatEntry (40->24 B), verified 0 finite-enum wildcards, and added its guarded 64-bit size pin. Static review only."
+  ]
+}

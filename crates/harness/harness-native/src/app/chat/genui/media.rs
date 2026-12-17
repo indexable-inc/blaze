@@ -53,10 +53,10 @@ pub(super) fn photo_size(src: &str) -> Result<(u32, u32), String> {
     }
     let stamp = (meta.modified().ok(), meta.len());
     SIZES.with(|c| {
-        if let Some((m, l, r)) = c.borrow().get(src)
-            && (*m, *l) == stamp
-        {
-            return r.clone();
+        if let Some((m, l, r)) = c.borrow().get(src) {
+            if (*m, *l) == stamp {
+                return r.clone();
+            }
         }
         let r = harness_native_render::photo::size(std::path::Path::new(src));
         let mut c = c.borrow_mut();
@@ -81,9 +81,7 @@ pub(super) fn fill_of(world: WorldRef<'_>, name: &str) -> Option<Fill> {
 }
 
 pub(super) fn filled(v: View<'_>, f: Option<Fill>) {
-    if let Some(f) = f
-        && v.entity().try_cloned::<&Fill>() != Some(f)
-    {
+    if let Some(f) = f.filter(|&f| v.entity().try_cloned::<&Fill>() != Some(f)) {
         v.set(f);
     }
 }
@@ -97,7 +95,9 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
         "Loading" => {
             let label = match prop(node, "label") {
                 Value::Null => "Loading".to_owned(),
-                _ => words(node, "label"),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    words(node, "label")
+                }
             };
             if let Some(l) = v.part("label") {
                 l.text(&label);
@@ -109,9 +109,8 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
                 }
             }
             // The arc turns about the middle of its 16-unit box, once a second.
-            if let Some(arc) = v.part("spinner").and_then(|s| s.part("arc"))
-                && let Some(mut vec) = arc.entity().try_cloned::<&Vector>()
-            {
+            let arc = v.part("spinner").and_then(|s| s.part("arc"));
+            if let Some((arc, mut vec)) = arc.and_then(|arc| arc.entity().try_cloned::<&Vector>().map(|vec| (arc, vec))) {
                 let turn = core::f32::consts::TAU * b.now.rem_euclid(1.0);
                 let (s, c) = turn.sin_cos();
                 let (cx, cy) = (vec.view_w * 0.5, vec.view_h * 0.5);
@@ -126,7 +125,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             }
         }
         "Skeleton" => {
-            let n = prop(node, "lines").as_u64().unwrap_or(3).clamp(1, 20) as usize;
+            let n = prop(node, "lines").as_u64().unwrap_or(3).clamp(1, 20);
             let bones = (0..n).map(|i| (format!("b{i}"), if n > 1 && i + 1 == n { "hn.GenBoneShort" } else { "hn.GenBone" }, ()));
             // Its breath, under its wait to show: each bone fades by both.
             let breath = BREATH_FADE * 0.5 * (1.0 - (core::f32::consts::TAU * b.now / BREATH).cos());
@@ -156,7 +155,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             // What it plays is set once, as it first shows: live (its agent at work) it plays its moods in turn, from history
             // it stands in its last. A tree redrawn later keeps that, so a reply that grows does not replay it.
             let had = v.entity().try_cloned::<&Kip>();
-            let size = control::number(node, "size").filter(|s| props::KIP_SIZES.contains(s)).unwrap_or(64.0) as f32;
+            let size = control::number(node, "size").filter(|s| props::KIP_SIZES.contains(s)).map_or(64.0, crate::app::scalar);
             let settle = had.as_ref().map_or(!b.playing, |k| k.settle);
             let kip = Kip { mood: words(node, "mood").as_str().into(), size, centre: false, settle };
             if had.as_ref() != Some(&kip) {
@@ -260,7 +259,7 @@ fn pending(v: View<'_>, b: &mut Budget<'_, '_>) -> f32 {
 fn progress(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let world = v.entity().world();
     let max = control::number(node, "max").filter(|m| *m > 0.0).unwrap_or(1.0);
-    let frac = control::number(node, "value").map(|x| (x / max).clamp(0.0, 1.0) as f32);
+    let frac = control::number(node, "value").map(|x| crate::app::scalar((x / max).clamp(0.0, 1.0)));
     let Some(track) = control::labelled(v, &words(node, "label"), "hn.GenProgressTrack", None) else { return };
     let f = frac.unwrap_or(0.0);
     // A Grow of 0 counts as 1: the empty side keeps a sliver of weight instead.
@@ -310,11 +309,10 @@ fn progress(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         sheen.set(pad);
     }
     faded(band, 1.0 - alpha);
-    if sweeps
-        && float::in_view(track.entity())
-        && let Some(live) = b.live.as_deref_mut()
-    {
-        live.anim = true;
+    if sweeps && float::in_view(track.entity()) {
+        if let Some(live) = b.live.as_deref_mut() {
+            live.anim = true;
+        }
     }
 }
 
@@ -325,7 +323,7 @@ fn image(v: View<'_>, node: &Value) {
     let src = words(node, "src");
     let Ok((nw, nh)) = photo_size(&src) else { return };
     let Some(pic) = v.part("pic") else { return };
-    let (nw, nh) = (nw as f32, nh as f32);
+    let (nw, nh) = (crate::app::scalar(f64::from(nw)), crate::app::scalar(f64::from(nh)));
     let aspect = nw / nh;
     let cap = view::prefab(v.entity().world(), "hn.GenImage").and_then(|p| p.try_cloned::<&Size>()).map_or(0.0, |s| s.h.max);
     let cover = prop(node, "fit").as_str() == Some("cover");
@@ -350,7 +348,7 @@ fn image(v: View<'_>, node: &Value) {
     if pic.entity().try_cloned::<&Aspect>() != Some(shape) {
         pic.set(shape);
     }
-    if pic.entity().try_cloned::<&Picture>().is_none_or(|p| p.handle.as_str() != src) {
+    if pic.entity().try_cloned::<&Picture>().map_or(true, |p| p.handle.as_str() != src) {
         pic.set(Picture { handle: src.as_str().into() });
     }
     let alt = words(node, "alt");
@@ -358,9 +356,9 @@ fn image(v: View<'_>, node: &Value) {
         (true, Some(_)) => {
             v.entity().remove(Tooltip::id());
         }
-        (false, t) if t.as_ref().is_none_or(|t| t.text.as_str() != alt) => {
+        (false, t) if t.as_ref().map_or(true, |t| t.text.as_str() != alt) => {
             v.set(Tooltip { text: alt.as_str().into() });
         }
-        _ => {}
+        (true, None) | (false, Some(_) | None) => {}
     }
 }

@@ -10,7 +10,7 @@
 
 use blaze_cad_field::{Scratch, Tape, eval_grad};
 use blaze_math::{Aabb3, Vec3};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_units::Length;
 
 use crate::compare::compose_grid;
@@ -63,14 +63,7 @@ pub struct QuadOpts {
 }
 
 fn finite_box(b: &Aabb3) -> bool {
-    let lo = b.lo.to_array();
-    let hi = b.hi.to_array();
-    lo[0].is_finite()
-        && lo[1].is_finite()
-        && lo[2].is_finite()
-        && hi[0].is_finite()
-        && hi[1].is_finite()
-        && hi[2].is_finite()
+    b.lo.to_array().into_iter().chain(b.hi.to_array()).all(f64::is_finite)
 }
 
 /// Auto-frames one canonical orthographic [`View`] (`Front`, `Right`, `Top`, or `Iso`) around
@@ -95,7 +88,7 @@ pub fn quad_view(bounds: &Aabb3, kind: QuadView, width: u32, height: u32) -> Res
 
     let eye_dir = eye_dir_raw.normalized().unwrap_or(Vec3::new(0.0, -1.0, 0.0));
     let forward = -eye_dir;
-    let up_hint = Vec3::new(up_raw[0], up_raw[1], up_raw[2]);
+    let up_hint = Vec3::from_array(up_raw);
     let right = forward
         .cross(up_hint)
         .normalized()
@@ -126,14 +119,22 @@ pub fn quad_view(bounds: &Aabb3, kind: QuadView, width: u32, height: u32) -> Res
     let ortho_h = (2.0 * max_ry).max((2.0 * max_rx) / aspect).max(1e-5) * pad;
     let eye = center + eye_dir * (2.5 * diag);
 
-    Ok(View {
+    // Length::m asserts a strict nanometre bound. Even finite input corners can
+    // overflow it after framing, especially with a very narrow aspect ratio.
+    let metres = [center.x, center.y, center.z, eye.x, eye.y, eye.z, ortho_h];
+    if !metres.iter().all(|x| (x * 1e9).abs() < 9.223_372_036_854_775e18) {
+        return Err(PictureError::Unbounded);
+    }
+    let view = View {
         eye: [Length::m(eye.x), Length::m(eye.y), Length::m(eye.z)],
         target: [Length::m(center.x), Length::m(center.y), Length::m(center.z)],
         up: up_raw,
         projection: Projection::Orthographic { height: Length::m(ortho_h) },
         width,
         height,
-    })
+    };
+    Camera::new(&view)?;
+    Ok(view)
 }
 
 /// Composites deterministic silhouette (depth-jump / background boundary) and crease
@@ -149,45 +150,37 @@ fn apply_ink_overlay(
     let cam = Camera::new(view)?;
     let w = pic.width;
     let h = pic.height;
-    let w_us = usize::try_from(w).map_err(|_| PictureError::Empty { width: w, height: h })?;
-    let h_us = usize::try_from(h).map_err(|_| PictureError::Empty { width: w, height: h })?;
-    let total = w_us
-        .checked_mul(h_us)
-        .ok_or(PictureError::Empty { width: w, height: h })?;
+    let total = crate::frame_pixels(w, h, crate::MAX_FRAME_PIXELS)?;
+    let w_us = usize::try_from(w)?;
 
-    let mut normals: Vec<Option<Vec3>, Alloc<'_>> = Vec::try_with_capacity_in(total, scratch)?;
+    let mut normals = crate::work_vec::<Option<Vec3>>(total, scratch)?;
     let mut sc = Scratch::new(scratch);
     for py in 0..h {
-        let row_base = usize::try_from(py).unwrap_or(0).saturating_mul(w_us);
+        let row_base = usize::try_from(py)? * w_us;
         for px in 0..w {
-            let idx = row_base.saturating_add(usize::try_from(px).unwrap_or(0));
-            let d = pic.depth.get(idx).copied().unwrap_or(f64::INFINITY);
+            let idx = row_base + usize::try_from(px)?;
+            let d = pic.depth().get(idx).copied().unwrap_or(f64::INFINITY);
             let n = if d.is_finite() {
                 let (origin, dir) = cam.ray(px, py);
                 let hit_p = origin + dir * d;
-                let (_, g) = eval_grad(tape, hit_p, &mut sc);
+                let (_, g) = eval_grad(tape, hit_p, &mut sc)?;
                 g.normalized()
             } else {
                 None
             };
-            normals.try_push(n).map_err(|r| r.why)?;
+            with alloc = scratch { normals.try_push(n) }.map_err(|r| r.why)?;
         }
     }
 
     let depth_jump = (o.silhouette_threshold * diag).max(1e-6);
     let cos_thresh = o.crease_cos_threshold.clamp(-1.0, 1.0);
-    let ink_alpha_base = f64::from(o.ink_colour[3]) / 255.0;
-    let ink_r = f64::from(o.ink_colour[0]) / 255.0;
-    let ink_g = f64::from(o.ink_colour[1]) / 255.0;
-    let ink_b = f64::from(o.ink_colour[2]) / 255.0;
+    let [ink_r, ink_g, ink_b, ink_alpha_base] = o.ink_colour.map(|v| f64::from(v) / 255.0);
 
     for py in 0..h {
-        let py_us = usize::try_from(py).unwrap_or(0);
-        let row_base = py_us.saturating_mul(w_us);
+        let row_base = usize::try_from(py)? * w_us;
         for px in 0..w {
-            let px_us = usize::try_from(px).unwrap_or(0);
-            let idx = row_base.saturating_add(px_us);
-            let d = pic.depth.get(idx).copied().unwrap_or(f64::INFINITY);
+            let idx = row_base + usize::try_from(px)?;
+            let d = pic.depth().get(idx).copied().unwrap_or(f64::INFINITY);
             if !d.is_finite() {
                 continue;
             }
@@ -206,7 +199,7 @@ fn apply_ink_overlay(
                 let Some(nb_idx) = nb_opt else {
                     continue;
                 };
-                let nd = pic.depth.get(nb_idx).copied().unwrap_or(f64::INFINITY);
+                let nd = pic.depth().get(nb_idx).copied().unwrap_or(f64::INFINITY);
                 if !nd.is_finite() {
                     // Outer silhouette boundary against background.
                     edge_strength = 1.0;
@@ -229,14 +222,18 @@ fn apply_ink_overlay(
             if edge_strength > 0.0 {
                 let a = (edge_strength * ink_alpha_base).clamp(0.0, 1.0);
                 let off = idx.saturating_mul(4);
-                if let Some(px_slice) = pic.pixels.get_mut(off..off + 4) {
-                    let r0 = f64::from(px_slice[0]) / 255.0;
-                    let g0 = f64::from(px_slice[1]) / 255.0;
-                    let b0 = f64::from(px_slice[2]) / 255.0;
-                    px_slice[0] = quantize(r0 * (1.0 - a) + ink_r * a);
-                    px_slice[1] = quantize(g0 * (1.0 - a) + ink_g * a);
-                    px_slice[2] = quantize(b0 * (1.0 - a) + ink_b * a);
-                    px_slice[3] = 255;
+                if let Some([r, g, b, opacity]) = pic.buffers.0.pixels.get_mut(off..off.saturating_add(4)) {
+                    let r0 = f64::from(*r) / 255.0;
+                    let g0 = f64::from(*g) / 255.0;
+                    let b0 = f64::from(*b) / 255.0;
+                    let under = f64::from(*opacity) / 255.0 * (1.0 - a);
+                    let alpha = a + under;
+                    if alpha.is_finite() && alpha > f64::EPSILON {
+                        *r = quantize((r0 * under + ink_r * a) / alpha);
+                        *g = quantize((g0 * under + ink_g * a) / alpha);
+                        *b = quantize((b0 * under + ink_b * a) / alpha);
+                        *opacity = quantize(alpha);
+                    }
                 }
             }
         }
@@ -258,6 +255,15 @@ pub fn quad_preview<'a>(
     if o.panel_width == 0 || o.panel_height == 0 {
         return Err(PictureError::Empty { width: o.panel_width, height: o.panel_height });
     }
+    // Check the complete bordered sheet before allocating any of its four panels.
+    let extent = |side: u32| {
+        2 * (u64::from(side) + 2 * u64::from(crate::PANEL_BORDER_PX)) + u64::from(o.gap_px)
+    };
+    let pixels = extent(o.panel_width).checked_mul(extent(o.panel_height))
+        .ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most: crate::MAX_FRAME_PIXELS })?;
+    if pixels > crate::MAX_FRAME_PIXELS {
+        return Err(PictureError::TooManyPixels { pixels, most: crate::MAX_FRAME_PIXELS });
+    }
     let bounds = tape.aabb();
     if bounds.is_empty() {
         return Err(PictureError::Empty { width: 0, height: 0 });
@@ -266,6 +272,11 @@ pub fn quad_preview<'a>(
         return Err(PictureError::Unbounded);
     }
     let diag = (bounds.hi - bounds.lo).length().max(1e-6);
+    if !diag.is_finite()
+        || (o.ink_edges && (!(o.silhouette_threshold * diag).is_finite() || !o.crease_cos_threshold.is_finite()))
+    {
+        return Err(PictureError::Unbounded);
+    }
 
     let v_front = quad_view(&bounds, QuadView::Front, o.panel_width, o.panel_height)?;
     let v_right = quad_view(&bounds, QuadView::Right, o.panel_width, o.panel_height)?;

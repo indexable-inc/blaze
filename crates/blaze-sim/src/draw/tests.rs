@@ -48,11 +48,14 @@ const CALM: &[Calm] = &[
     ("weighted is the first with a weight", |t: &Tape| t.weighted(&[0, 0, 4, 1], "weighted") == 2),
     ("weighted of one is it", |t: &Tape| t.weighted(&[9], "weighted") == 0),
     ("btree_map from 0 is empty", |t: &Tape| {
-        t.btree_map(0..=5, "map", |t| t.int::<u8>("key"), |t| t.int::<u8>("value")).is_empty()
+        matches!(
+            t.btree_map(0..=5, "map", |t| t.int::<u8>("key"), |t| t.int::<u8>("value")),
+            Ok(map) if map.is_empty()
+        )
     }),
     ("btree_map from 1 is 0 to 0", |t: &Tape| {
         t.btree_map(1..=5, "map", |t| t.int::<u8>("key"), |t| t.int::<u8>("value"))
-            == BTreeMap::from([(0, 0)])
+            == Ok(BTreeMap::from([(0, 0)]))
     }),
     ("any u64 is 0", |t: &Tape| t.any::<u64>("any") == 0),
 ];
@@ -86,15 +89,12 @@ fn the_oracle_catches_an_option_that_is_some_when_calm() {
     assert_eq!(not_calm(planted), vec!["option is None"]);
 }
 
+fn high_low_words(bytes: [u8; 16]) -> [u64; 2] {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    [u64::from_be_bytes([a, b, c, d, e, f, g, h]), u64::from_be_bytes([i, j, k, l, m, n, o, p])]
+}
+
 /// A mix of every draw here, as numbers (floats by their bits), so two runs compare exactly.
-#[expect(
-    blaze::as_cast,
-    reason = "the casts are the operation: each 128-bit draw is written as its high and low 64 bits"
-)]
-#[expect(
-    blaze::truncating_cast,
-    reason = "the bits are what is mixed: a negative value's two's complement is its 64 or 128 bits"
-)]
 fn mix(t: &Tape) -> Vec<u64> {
     let mut out = Vec::new();
     out.push(u64::from(t.bool("bool")));
@@ -111,17 +111,17 @@ fn mix(t: &Tape) -> Vec<u64> {
     out.push(u64::from(t.f32("f32").to_bits()));
     out.push(u64::from(t.f32_finite("f32_finite").to_bits()));
     out.push(u64::from(t.f32_in(0.5..=2.0, "f32_in").to_bits()));
-    let unsigned = t.u128("u128");
-    out.extend([(unsigned >> 64) as u64, unsigned as u64]);
-    let signed = t.i128("i128").cast_unsigned();
-    out.extend([(signed >> 64) as u64, signed as u64]);
-    out.push(
-        u64::try_from(t.weighted(&[3, 0, 1, 7], "weighted"))
-            .expect("an index of four weights fits u64"),
-    );
-    let map = t.btree_map(0..=5, "map", |t| t.int::<u16>("key"), |t| t.int::<i8>("value"));
+    out.extend(high_low_words(t.u128("u128").to_be_bytes()));
+    out.extend(high_low_words(t.i128("i128").to_be_bytes()));
+    let Ok(index) = u64::try_from(t.weighted(&[3, 0, 1, 7], "weighted")) else {
+        panic!("an index of four weights fits u64");
+    };
+    out.push(index);
+    let Ok(map) = t.btree_map(0..=5, "map", |t| t.int::<u16>("key"), |t| t.int::<i8>("value")) else {
+        panic!("enough distinct keys");
+    };
     for (key, value) in map {
-        out.extend([u64::from(key), i64::from(value).cast_unsigned()]);
+        out.extend([u64::from(key), u64::from_ne_bytes(i64::from(value).to_ne_bytes())]);
     }
     let any = t.any::<(u8, Option<Vec<i16>>, String, [bool; 2], f32)>("any");
     out.extend(format!("{any:?}").bytes().map(u64::from));
@@ -135,10 +135,7 @@ fn replays(seed: u64, mix: fn(&Tape) -> Vec<u64>) -> Result<(), String> {
     let first = mix(&seeded);
     let mut recorded = Record::new();
     seeded.finish(&mut recorded);
-    let mut values = blaze_own::Vec::new_in(crate::Root::default());
-    recorded.values_in(&mut values);
-
-    let replay = Tape::replay(&values);
+    let replay = crate::tests::with_replay_values(&recorded, Tape::replay);
     let again = mix(&replay);
     let mut replayed = Record::new();
     replay.finish(&mut replayed);
@@ -164,7 +161,9 @@ fn replays(seed: u64, mix: fn(&Tape) -> Vec<u64>) -> Result<(), String> {
 #[test]
 fn every_draw_replays() {
     for seed in 0..200 {
-        replays(seed, mix).unwrap();
+        if let Err(error) = replays(seed, mix) {
+            panic!("{error}");
+        }
     }
 }
 
@@ -184,7 +183,9 @@ fn mix_reading_outside(t: &Tape) -> Vec<u64> {
 
 #[test]
 fn the_oracle_catches_a_draw_that_reads_outside_its_tape() {
-    let caught = replays(7, mix_reading_outside).unwrap_err();
+    let Err(caught) = replays(7, mix_reading_outside) else {
+        panic!("outside state must break replay");
+    };
     assert!(caught.contains("replayed"), "{caught}");
 }
 
@@ -197,7 +198,7 @@ fn finite_and_in(what: &str, x: f64, range: Option<(f64, f64)>) -> Result<(), St
         Some((lo, hi)) if !(lo <= x && x <= hi) => {
             Err(format!("{what} gave {x:?}, outside {lo:?}..={hi:?}"))
         }
-        _ => Ok(()),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -213,7 +214,7 @@ fn reaches_both_ends(lo: f64, hi: f64, draw: impl Fn(&Tape) -> f64) -> Result<()
     }
     match (low, high) {
         (true, true) => Ok(()),
-        _ => Err(format!(
+        (false, false) | (false, true) | (true, false) => Err(format!(
             "in 2,000 draws over {lo:?}..={hi:?}: start reached {low}, end reached {high}"
         )),
     }
@@ -238,9 +239,15 @@ fn floats_stay_finite_and_in_range() {
         )?;
         Ok(())
     });
-    reaches_both_ends(-1.5, 3.25, |t| t.f64_in(-1.5..=3.25, "in")).unwrap();
-    reaches_both_ends(-1.5, 3.25, |t| f64::from(t.f32_in(-1.5..=3.25, "in"))).unwrap();
-    reaches_both_ends(f64::MIN, f64::MAX, |t| t.f64_in(f64::MIN..=f64::MAX, "in")).unwrap();
+    if let Err(error) = reaches_both_ends(-1.5, 3.25, |t| t.f64_in(-1.5..=3.25, "in")) {
+        panic!("{error}");
+    }
+    if let Err(error) = reaches_both_ends(-1.5, 3.25, |t| f64::from(t.f32_in(-1.5..=3.25, "in"))) {
+        panic!("{error}");
+    }
+    if let Err(error) = reaches_both_ends(f64::MIN, f64::MAX, |t| t.f64_in(f64::MIN..=f64::MAX, "in")) {
+        panic!("{error}");
+    }
 }
 
 /// A finite draw that lets a NaN through once in twenty: the plant for the finite check.
@@ -261,7 +268,9 @@ fn the_oracle_catches_a_finite_draw_that_lets_nan_through() {
 
 #[test]
 fn the_oracle_catches_a_range_draw_that_never_reaches_its_end() {
-    let caught = reaches_both_ends(-1.5, 3.25, |t| -1.5 + t.unit_f64("unit") * 4.75).unwrap_err();
+    let Err(caught) = reaches_both_ends(-1.5, 3.25, |t| -1.5 + t.unit_f64("unit") * 4.75) else {
+        panic!("the upper end must be missing");
+    };
     assert!(caught.contains("end reached false"), "{caught}");
 }
 
@@ -417,15 +426,20 @@ fn weighted_refuses_all_zero_weights() {
 fn btree_map_has_a_size_in_its_sizes() {
     let tape = Tape::seeded(6);
     for _ in 0..500 {
-        let map = tape.btree_map(1..=6, "m", |t| t.int::<u16>("k"), |t| t.bool("v"));
+        let Ok(map) = tape.btree_map(1..=6, "m", |t| t.int::<u16>("k"), |t| t.bool("v")) else {
+            panic!("enough distinct keys");
+        };
         assert!((1..=6).contains(&map.len()), "{} entries", map.len());
     }
 }
 
 #[test]
-#[should_panic(expected = "`m`: btree_map drew a key already in the map 64 times in a row")]
 fn btree_map_refuses_when_keys_cannot_be_distinct() {
-    Tape::seeded(1).btree_map(2..=2, "m", |_| 0u8, |t| t.bool("v"));
+    let result = Tape::seeded(1).btree_map(2..=2, "m", |_| 0u8, |t| t.bool("v"));
+    assert_eq!(
+        result,
+        Err(crate::draw::MapError::DuplicateKeys { label: "m", entries: 1, attempts: 64 })
+    );
 }
 
 #[test]

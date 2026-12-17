@@ -1,5 +1,6 @@
 //! Projection normalization regressions for array ranges and concrete associated types.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::program_texts::ProgramTexts;
@@ -57,16 +58,16 @@ fn front2_eb4_projection_normalization() {
     let files = [SourceFile { path: "src/main.rs", text: SOURCE }];
     let alloc = Alloc::global();
     // The pinned shelf, as the neighbouring ladder fixtures use: ranges and `concat` are core's.
-    let shelf = format!("{}/{}", std::env::var("HOME").expect("HOME"), blaze_paths::home::TOOLCHAIN);
-    let tc = Toolchain::open(&mut blaze_ladder::crates::DirShelf::new(shelf)).expect("fixture toolchain");
+    let shelf = format!("{}/{}", std::env::var("HOME").must("HOME"), blaze_paths::home::TOOLCHAIN);
+    let tc = Toolchain::open(&mut blaze_ladder::crates::DirShelf::new(shelf)).must("fixture toolchain");
     let new = NewFront { package: "eb4", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    let texts = ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).expect("fixture texts");
+    let texts = ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).must("fixture texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = Inputs::new(&user, &tc).must("fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
-    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("front2");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("fixture names");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("fixture frame");
+    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).must("front2");
     for name in ["generic", "concrete", "arrays"] {
         check_clean(&mut world, &names, name);
     }

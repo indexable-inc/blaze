@@ -31,13 +31,13 @@ struct Plan {
     seed: u64,
     tasks: Vec<Kind>,
     /// The scope is cancelled just before this task is spawned.
-    cancel_at: Option<u64>,
+    cancel_at: Option<usize>,
     sleep_ms: u64,
 }
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
-    let n = tape.int_in(1..=NAMES.len() as u64, "tasks");
+    let n = tape.int_in(1..=NAMES.len(), "tasks");
     let tasks = (0..n)
         .map(|_| match tape.int_in(0..=5u64, "kind") {
             0 => Kind::Fails,
@@ -66,7 +66,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let mut ended: Vec<(usize, Ended, Ended)> = Vec::new();
     let result = cx.scope_with(|s| {
         for (at, &kind) in plan.tasks.iter().enumerate() {
-            if plan.cancel_at == Some(at as u64) {
+            if plan.cancel_at == Some(at) {
                 s.cancel();
             }
             let ended = &mut ended;
@@ -99,7 +99,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     });
     // The first task whose spawn found the scope cancelled, or that cancelled it.
     let first_failure = plan.tasks.iter().position(|kind| *kind != Kind::Waits);
-    let cancelled_from = match (first_failure.map(|at| at + 1), plan.cancel_at.map(|at| at as usize)) {
+    let cancelled_from = match (first_failure.map(|at| at + 1), plan.cancel_at) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };

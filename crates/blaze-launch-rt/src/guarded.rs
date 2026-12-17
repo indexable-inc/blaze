@@ -1,5 +1,5 @@
 use core::mem::ManuallyDrop;
-use core::ops::{Deref, DerefMut};
+use core::ops::Deref;
 
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -45,17 +45,19 @@ impl<T> Extend<T> for Guarded<'_, blaze_own::cap::Vec<T>> {
     }
 }
 
-impl<T> Deref for Guarded<'_, T> {
-    type Target = T;
+impl<T> Guarded<'_, blaze_own::cap::Vec<T>> {
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.get().0.as_slice()
+    }
 
-    fn deref(&self) -> &T {
-        &self.0.0
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.get_mut().0.as_mut_slice()
     }
 }
 
-impl<T> DerefMut for Guarded<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.0.0
+impl Guarded<'_, blaze_own::cap::String> {
+    pub(crate) fn as_str(&self) -> &str {
+        self.get().0.as_str()
     }
 }
 
@@ -66,7 +68,8 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    Guarded(LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))))
+    let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    Guarded(LinearGuard::new((value, alloc), cleanup))
 }
 
 #[cfg(unix)]
@@ -83,13 +86,17 @@ pub(crate) fn write_fmt(text: &mut blaze_own::cap::String, args: core::fmt::Argu
         }
     }
 
-    core::fmt::write(&mut Writer { text, alloc }, args).expect("formatting into a growable string failed");
+    // Writer never refuses a string. Surface a broken Display implementation
+    // in the diagnostic itself instead of unwinding the viewer.
+    if core::fmt::write(&mut Writer { text, alloc }, args).is_err() {
+        text.push_str("<formatting failed>");
+    }
 }
 
 #[cfg(unix)]
 pub(crate) fn format<'a>(alloc: Alloc<'a>, args: core::fmt::Arguments<'_>) -> Guarded<'a, blaze_own::cap::String> {
     let mut text = guard(blaze_own::cap::String::new(), alloc);
-    with alloc = alloc { write_fmt(&mut text, args); }
+    with alloc = alloc { write_fmt(&mut text.get_mut().0, args); }
     text
 }
 

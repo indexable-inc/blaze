@@ -24,17 +24,20 @@ pub(crate) const RULE: Module = Module {
     template: Template::AosHotTraversal,
     name: "aos-hot-traversal",
     lint: "aos_hot_traversal",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "aos-hot-traversal",
         message: "loop accesses only 1 field of each struct element (Array-of-Structs traversal \
                   wastes cache lines and breaks GPU coalesced loads): consider `bstd::soa` / \
-                  `bstd::rows` columnar storage (`#[allow(blaze::aos_hot_traversal)]` to silence)",
+                  `bstd::rows` columnar storage",
     }],
 };
 
 const AOS_HOT_TRAVERSAL: u8 = 0;
+// Each open loop observes body tokens. Bound the concurrent observers,
+// retaining full coverage of the outer traversals on pathological nesting.
+const MAX_ACTIVE_TRAVERSALS: usize = 64;
 
 const DEBUG_PRINT_MACROS: [&str; 10] = [
     "println",
@@ -86,7 +89,7 @@ impl<'u> Stream<'u> {
         }
         let Some(tok) = view.tok(i) else { return };
         let nested = if self.loops.is_empty() { None } else { nested_item_end(view, i) };
-        if !tok.in_attr() {
+        if !tok.in_attr() && !tok.in_comptime() {
             for entry in self.loops.iter_mut() {
                 if entry.invalid || i < entry.next || i >= entry.close {
                     continue;
@@ -97,11 +100,11 @@ impl<'u> Stream<'u> {
                 }
                 entry.observe(view, i);
             }
-            if !tok.after_dot() && !tok.after_colons() && !tok.in_impl_hdr()
-                && view.is_ident(i, "for")
-                && let Some((name, open, close)) = match_slice_for_loop(view, i)
-                && !is_locally_allowed(view, i, "aos_hot_traversal")
-            {
+            if self.loops.len() < MAX_ACTIVE_TRAVERSALS && super::func_scan::is_for_loop_start(view, i) {
+                let Some((name, open, close)) = match_slice_for_loop(view, i) else { return };
+                if is_locally_allowed(view, i, "aos_hot_traversal") {
+                    return;
+                }
                 with alloc = sink.alloc {
                     self.loops.push(Traversal {
                         at: i, open, close, next: open + 1, name,
@@ -125,8 +128,7 @@ impl<'u> Traversal<'u> {
             self.top_semis += 1;
         }
         if !tok.after_dot() && i + 1 < self.close && view.punct(i + 1, b'!')
-            && let Some(mac) = view.ident(i)
-            && DEBUG_PRINT_MACROS.contains(&mac)
+            && view.ident(i).is_some_and(|mac| DEBUG_PRINT_MACROS.contains(&mac))
         {
             self.saw_debug_print = true;
         }
@@ -135,6 +137,7 @@ impl<'u> Traversal<'u> {
         }
         if (i > self.open + 1 && matches!(view.ident(i - 1), Some("let" | "mut")))
             || i + 2 >= self.close || !view.punct(i + 1, b'.') || view.pair(i + 1, b'.', b'.')
+            || matches!(view.ident(i + 2), Some("match" | "await"))
             || (i + 3 < self.close && (view.punct(i + 3, b'(') || view.colons(i + 3)))
         {
             self.invalid = true;
@@ -266,6 +269,20 @@ mod tests {
     }
 
     #[test]
+    fn postfix_match_uses_the_receiver_and_comptime_is_not_a_hot_traversal() {
+        let scope = FILE.in_blaze_edition();
+        for src in [
+            "fn f() { for p in &ps { p.match { A => x, B => y }; } }",
+            "fn f() { comptime { for p in &ps { use_val(p.mass); } } }",
+            "comptime fn f() -> type { for p in &ps { use_val(p.mass); } T }",
+        ] {
+            assert!(found(R, src, scope).is_empty());
+        }
+        let src = "fn f() { for p in &ps { p.kind.match { A => x, B => y }; } }";
+        assert_eq!(found(R, src, scope), [("aos-hot-traversal", "for p in &ps")]);
+    }
+
+    #[test]
     fn skips_multi_field_whole_struct_methods_prints_allows_and_tests() {
         none(
             R,
@@ -283,6 +300,7 @@ mod tests {
                 // Trivial 1-line debug/print loop.
                 "fn dump(ps: &[Particle]) { for p in ps.iter() { println!(\"{}\", p.name); } }",
                 "fn dump2(ps: &[Particle]) { for p in &ps { dbg!(p.id); } }",
+                "fn unroll() { inline for f in &FIELDS { use_f(f.name); } }",
                 // Comptime `for const` loop.
                 "fn unroll() { for const f in &FIELDS { use_f(f.name); } }",
                 // Local allows.

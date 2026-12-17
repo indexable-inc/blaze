@@ -49,11 +49,15 @@
 //! one, the allocator of its scratch (`scratch`), and returns a typed error naming the failure;
 //! nothing allocates through `Global` and nothing panics on a refusal. Every loop is bounded by
 //! its input or by a field of [`MeshLimits`]; nothing recurses.
+//!
+//! [`MeshVecs`], [`Mesh`], [`Meshed`] and [`PieceCache`] keep their storage guarded. For
+//! [`Spots`], [`Components`], [`Clusters`], [`BakedImage`], [`Hull`], [`Decomposition`],
+//! [`LodChain`], [`QuantizedPositions`], [`OctNormals`] and standalone normal and tangent
+//! vectors, use [`blaze_own::LinearGuard`] and call [`blaze_own::DropWith::drop_with`]
+//! with the output allocator. A decomposition owns and releases all its hulls.
 
 #![no_std]
-// `core_float_math`: `core::f64::math::sqrt` and `round_ties_even` (correctly rounded IEEE
-// operations, the same on every target) in a `no_std` crate.
-#![feature(allocator_api, register_tool, custom_inner_attributes, core_float_math, default_field_values)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -62,8 +66,27 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
+use blaze_own::AllocFailure;
+
+#[inline]
+fn column_overflow(len: usize, index: usize) -> AllocFailure {
+    AllocFailure::CapacityOverflow {
+        what: "mesh column index",
+        len,
+        additional: index.saturating_sub(len).saturating_add(1),
+    }
+}
+
+#[inline]
+fn item<T: Copy>(column: &[T], index: usize) -> Result<T, AllocFailure> {
+    column.get(index).copied().ok_or_else(|| column_overflow(column.len(), index))
+}
+
+#[inline]
+fn slot<T>(column: &mut [T], index: usize) -> Result<&mut T, AllocFailure> {
+    let len = column.len();
+    column.get_mut(index).ok_or_else(|| column_overflow(len, index))
+}
 
 pub mod bake;
 pub mod cache;
@@ -115,7 +138,7 @@ pub use measure::{
     Components, CreaseProfile, CreaseProfileOpts, MassProps, Topology, area, bounds, components, crease_profile, mass_properties,
     topology,
 };
-pub use mesh::{Column, Columns, Mesh, MeshVecs, MeshView, ShapeError};
+pub use mesh::{Column, Columns, Mesh, MeshColumnMut, MeshColumnsMut, MeshVecs, MeshView, ShapeError};
 pub use plant::{BakePlant, ClusterPlant, ContourPlant, DecimatePlant, HullPlant, QuantPlant, RedistancePlant, UvPlant, UvProjectPlant};
 pub use quant::{
     Dequantize, OCT8_BOUND, OCT16_BOUND, OctBits, OctNormals, QuantError, QuantNormalsOpts, QuantOpts, QuantizedPositions,
@@ -129,18 +152,113 @@ pub use uv_project::{
     ProjectUvError, ProjectUvOpts, TangentOpts, UvAxis, UvGrainAxis, UvMode, attach_tangents, attach_tangents_planted,
     project_uvs, project_uvs_planted,
 };
+pub use vecs::Spots;
 pub use weld::{Soup, Twins, WeldError, WeldOpts, Welded, weld};
 
-macro_rules! from_alloc_failure {
-    ($($error:ident),+ $(,)?) => {
-        $(blaze_own::enum_from!($error { Alloc(blaze_own::AllocFailure) });)+
-    };
+impl From<AllocFailure> for BakeError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
 }
 
-from_alloc_failure!(
-    BakeError, CacheError, CanonError, Defect, ClusterError, MeshError, DecomposeError, HullError,
-    LodError, QuantError, ShadeError, DecimateError, UvError, ProjectUvError, WeldError,
-);
+impl From<AllocFailure> for CacheError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for CanonError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for Defect {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for ClusterError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for MeshError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for DecomposeError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for HullError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for LodError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for QuantError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for ShadeError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for DecimateError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for UvError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for ProjectUvError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for WeldError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// The caps of every algorithm here (D165: a field each, the shipped values one constant, drawn
 /// down by the simulation). Passing one is a typed refusal naming it, never a truncated result.

@@ -13,7 +13,7 @@
 //! `Pack::unpack`, a safe function. A `Pack` impl that reads back another length than it
 //! wrote is a bug that stops with an error naming the type, never a read out of bounds.
 
-use core::{alloc::Allocator, any::type_name, fmt, iter::FusedIterator, marker::PhantomData};
+use core::{alloc::Allocator, any::type_name, fmt, iter::FusedIterator, marker::PhantomData, mem::DropGuard};
 
 use crate::{
     error::{AllocFailure, fail},
@@ -28,6 +28,7 @@ pub trait Pack: Sized {
     fn pack(&self, out: &mut [u8]);
     /// Reads a value from the front of `bytes`, which start with what [`Pack::pack`] wrote
     /// (and may go on past it): the value and how many bytes it took, its `packed_len`.
+    /// Integer implementations panic on a truncated encoding.
     fn unpack(bytes: &[u8]) -> (Self, usize);
 }
 
@@ -46,7 +47,8 @@ macro_rules! pack_int {
             #[inline]
             fn unpack(bytes: &[u8]) -> ($t, usize) {
                 let mut word = [0; size_of::<$t>()];
-                word.copy_from_slice(&bytes[..size_of::<$t>()]);
+                // Preserve a short input for copy_from_slice's exact-width check.
+                word.copy_from_slice(bytes.get(..size_of::<$t>()).unwrap_or(bytes));
                 (<$t>::from_le_bytes(word), size_of::<$t>())
             }
         }
@@ -76,7 +78,7 @@ impl<T: Pack, A: Allocator + Clone, const K: usize> Packed<T, A, K> {
         let mut out = Packed::new_in(alloc);
         out.bytes.try_reserve_exact(bytes)?;
         if K > 0 {
-            out.index.try_reserve_exact(values.div_ceil(K))?;
+            out.index.try_reserve_exact(crate::raw::groups_for(values, K))?;
         }
         Ok(out)
     }
@@ -115,21 +117,30 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
 
     /// `value` at the back, or why there is no room; on a refusal nothing changed.
     pub fn try_push(&mut self, value: &T) -> Result<(), AllocFailure> {
+        // A zero-byte encoding can exhaust the value count without filling the buffer.
+        let next_len = self.len.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<T>(), len: self.len, additional: 1,
+        })?;
         let size = value.packed_len();
-        let checkpoint = K > 0 && self.len.is_multiple_of(K);
+        let checkpoint = K > 0 && self.len % K == 0;
         // Both reservations before any change, so a refusal leaves it as it was.
         self.bytes.try_reserve(size)?;
         if checkpoint {
             self.index.try_reserve(1)?;
         }
         let start = self.bytes.len();
+        // Roll back partially packed bytes if user code unwinds. Publish the checkpoint last.
+        let mut bytes = DropGuard::new(&mut self.bytes, |bytes: &mut Vec<u8, A>| bytes.truncate(start));
+        bytes.resize(start + size, 0);
+        let out = bytes.as_mut_slice().get_mut(start..).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<T>(), len: start, additional: size,
+        })?;
+        value.pack(out);
         if checkpoint {
             self.index.push(start);
         }
-        // Within the reserved capacity: no allocation.
-        self.bytes.resize(start + size, 0);
-        value.pack(&mut self.bytes.as_mut_slice()[start..]);
-        self.len += 1;
+        let _ = DropGuard::dismiss(bytes);
+        self.len = next_len;
         Ok(())
     }
 
@@ -160,7 +171,7 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
             },
         };
         let first = at - skip;
-        let mut iter = Iter { rest: &self.bytes.as_slice()[start..], left: self.len - first, _values: PhantomData };
+        let mut iter = Iter::<T>::new(self.bytes.as_slice().get(start..)?, self.len - first);
         for _ in 0..skip {
             let _passed = iter.next();
         }

@@ -86,7 +86,10 @@ pub fn float_repr(f: f64) -> String {
 /// `Fraction(x)` of a finite float: its exact value as a numerator (signed) and a denominator
 /// (a power of two), in lowest terms, both in decimal: `(1, 2)` for 0.5, `(0, 1)` for -0.0.
 pub fn fraction(x: f64) -> (String, String) {
-    if x == 0.0 || !x.is_finite() {
+    if !x.is_finite() {
+        crate::fail("pyfmt", "a non-finite float has no fraction");
+    }
+    if x == 0.0 {
         return ("0".to_owned(), "1".to_owned());
     }
     let bits = x.to_bits();
@@ -136,20 +139,7 @@ fn times_pow2(m: u64, e: u32) -> String {
 /// `repr(value)` of the Python value `json.loads` gave: `None`, `True`, `'a'`, `[1, 'b']`,
 /// `{'k': 1.5}`.
 pub fn repr(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Int(n) => n.to_string(),
-        Value::Float(f) => float_repr(*f),
-        Value::Text(s) => repr_str(s),
-        Value::Bytes(b) => repr_bytes(b),
-        Value::List(items) => format!("[{}]", items.iter().map(repr).collect::<Vec<_>>().join(", ")),
-        Value::Map(fields) => format!(
-            "{{{}}}",
-            fields.iter().map(|(k, v)| format!("{}: {}", repr_str(k), repr(v))).collect::<Vec<_>>().join(", ")
-        ),
-    }
+    pyjson::render(value, pyjson::Style::Repr)
 }
 
 /// `str(value)` of the Python value `json.loads` gave: a string as it is, anything else as
@@ -157,7 +147,8 @@ pub fn repr(value: &Value) -> String {
 pub fn py_str(value: &Value) -> String {
     match value {
         Value::Text(s) => s.as_str().to_owned(),
-        other => repr(other),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_)
+        | Value::Map(_) => repr(value),
     }
 }
 

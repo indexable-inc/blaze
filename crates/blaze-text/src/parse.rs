@@ -18,9 +18,7 @@
 //!   one below the least subnormal is zero, as IEEE rounding says.
 //! - `char` is the text's first character, raw.
 
-use core::alloc::Allocator;
-
-use blaze_own::{ParseIn, Vec};
+use blaze_own::{Alloc, ParseIn, cap::Vec};
 
 use crate::float::parse::{EXP_CLAMP, Number};
 use crate::float::Float;
@@ -37,7 +35,7 @@ impl ParseError {
     /// The same error in a text that had `consumed` bytes before this one.
     #[inline]
     pub const fn after(self, consumed: usize) -> ParseError {
-        ParseError { at: self.at + consumed, expected: self.expected }
+        ParseError { at: self.at.saturating_add(consumed), expected: self.expected }
     }
 }
 
@@ -61,7 +59,7 @@ pub trait Parse<'a>: Sized {
 /// The bytes of `whole` before `rest`, which is a suffix of it.
 #[inline]
 fn consumed(whole: &str, rest: &str) -> usize {
-    whole.len() - rest.len()
+    whole.len().saturating_sub(rest.len())
 }
 
 /// The whole of `text` as a `T`: nothing may follow it.
@@ -93,9 +91,7 @@ pub trait ParseInt: Sized + crate::int::Integer {
 
 /// An integer written as `syntax` says, from the front of `text`.
 ///
-/// # Panics
-///
-/// When `syntax.radix` is outside 2 to 36: a bug at the caller.
+/// A radix outside 2 to 36 returns a parse error at the start of the input.
 #[inline]
 pub fn parse_int<T: ParseInt>(text: &str, syntax: IntSyntax) -> Result<(T, &str), ParseError> {
     T::parse_with(text, syntax)
@@ -116,10 +112,8 @@ fn digit_value(b: u8, radix: u8) -> Option<u8> {
 /// when one is not a digit. The SWAR form of simdjson and fast_float: one mask test for all
 /// eight, then three multiplies that fold pairs, quads and the two halves.
 #[inline(always)]
-fn eight_digits(chunk: &[u8]) -> Option<u64> {
-    let mut word = [0u8; 8];
-    word.copy_from_slice(chunk);
-    let w = u64::from_le_bytes(word);
+fn eight_digits(chunk: &[u8; 8]) -> Option<u64> {
+    let w = u64::from_le_bytes(*chunk);
     // A byte below '0' borrows into its high bit; one above '9' carries into it.
     let below = w.wrapping_sub(0x3030_3030_3030_3030);
     let above = w.wrapping_add(0x4646_4646_4646_4646);
@@ -158,7 +152,7 @@ pub(crate) fn decimal_u64(bytes: &[u8]) -> Decimal64 {
                 acc = acc * 10 + u64::from(b - b'0');
                 i += 1;
             }
-            _ => {
+            Some(_) | None => {
                 return match i {
                     0 => Decimal64::NoDigit,
                     _ => Decimal64::Value(acc, i),
@@ -166,7 +160,7 @@ pub(crate) fn decimal_u64(bytes: &[u8]) -> Decimal64 {
             }
         }
     }
-    while let Some(chunk) = bytes.get(i..i + 8) {
+    while let Some(Ok(chunk)) = bytes.get(i..i + 8).map(<&[u8; 8]>::try_from) {
         match eight_digits(chunk) {
             Some(v) => acc = acc.wrapping_mul(100_000_000).wrapping_add(v),
             None => break,
@@ -184,134 +178,77 @@ pub(crate) fn decimal_u64(bytes: &[u8]) -> Decimal64 {
         return Decimal64::Value(acc, i);
     }
     // Twenty digits or more: leading zeros do not count.
-    let significant = bytes[..i].iter().take_while(|&&b| b == b'0').count();
-    match i - significant {
+    let Some(mut digits) = bytes.get(..i) else { return Decimal64::Over };
+    while let Some(rest) = digits.strip_prefix(b"0") {
+        digits = rest;
+    }
+    match digits.len() {
         0..20 => Decimal64::Value(acc, i),
-        20 if bytes[significant..i] <= b"18446744073709551615"[..] => Decimal64::Value(acc, i),
+        20 if digits <= b"18446744073709551615".as_slice() => Decimal64::Value(acc, i),
         _ => Decimal64::Over,
     }
 }
 
-macro_rules! parse_ints {
-    ($($t:ident $u:ident $signed:tt $width:tt;)*) => {$(
-        impl ParseInt for $t {
-            #[inline]
-            fn parse_with(text: &str, syntax: IntSyntax) -> Result<($t, &str), ParseError> {
-                assert!(
-                    (2..=36).contains(&syntax.radix),
-                    "blaze_text::parse_int: radix {} is not 2 to 36",
-                    syntax.radix
-                );
-                const OVER: ParseError =
-                    ParseError { at: 0, expected: concat!("an integer that fits in ", stringify!($t)) };
-                let bytes = text.as_bytes();
-                let mut start = 0;
-                let mut negative = false;
-                match bytes.first() {
-                    Some(b'-') if $signed => {
-                        negative = true;
-                        start = 1;
-                    }
-                    Some(b'+') if syntax.plus => start = 1,
-                    _ => {}
-                }
-                let (acc, end): ($u, usize) = parse_ints!(@digits $width $u bytes start syntax OVER);
-                let value = parse_ints!(@sign $signed $t acc negative OVER);
-                Ok((value, &text[end..]))
-            }
-        }
-
-        impl<'a> Parse<'a> for $t {
-            #[inline]
-            fn parse(text: &'a str) -> Result<($t, &'a str), ParseError> {
-                <$t as ParseInt>::parse_with(text, IntSyntax::DECIMAL)
-            }
-
-            /// The text is the token: `core`'s parse reads it straight (the grammars agree
-            /// but for a leading `+`, which `core` reads and this one refuses); a text `core`
-            /// refuses is this crate's parser's to name the error of.
-            #[inline]
-            fn parse_whole(text: &'a str) -> Result<$t, ParseError> {
-                if text.as_bytes().first() != Some(&b'+') {
-                    if let Ok(value) = text.parse::<$t>() {
-                        return Ok(value);
-                    }
-                }
-                let (value, rest) = <$t as ParseInt>::parse_with(text, IntSyntax::DECIMAL)?;
-                match rest.is_empty() {
-                    true => Ok(value),
-                    false => Err(ParseError { at: consumed(text, rest), expected: "the end of the text" }),
-                }
-            }
-        }
-    )*};
-    // Up to 64 bits in decimal: the eight-at-a-time path into a `u64`, narrowed once.
-    (@digits small $u:ident $bytes:ident $start:ident $syntax:ident $over:ident) => {{
-        match $syntax.radix {
-            10 => match decimal_u64(&$bytes[$start..]) {
-                Decimal64::NoDigit => return Err(ParseError { at: $start, expected: "a digit" }),
-                Decimal64::Over => return Err($over),
-                Decimal64::Value(v, len) => match $u::try_from(v) {
-                    Ok(v) => (v, $start + len),
-                    Err(_) => return Err($over),
-                },
+/// Read a sign and accumulate in the target's unsigned partner. Decimal input
+/// through 64 bits uses the eight-digit path and narrows only once.
+#[inline]
+pub(crate) fn magnitude<U: Copy + From<u8> + TryFrom<u64>>(
+    text: &str,
+    syntax: IntSyntax,
+    signed: bool,
+    over: ParseError,
+    mul: impl Fn(U, U) -> Option<U>,
+    add: impl Fn(U, U) -> Option<U>,
+) -> Result<(U, bool, &str), ParseError> {
+    if !(2..=36).contains(&syntax.radix) {
+        return Err(ParseError { at: 0, expected: "a radix from 2 to 36" });
+    }
+    let (negative, start) = match text.as_bytes().first() {
+        Some(b'-') if signed => (true, 1),
+        Some(b'+') if syntax.plus => (false, 1),
+        Some(_) | None => (false, 0),
+    };
+    let digits = text.get(start..).ok_or(over)?;
+    let (value, len) = if syntax.radix == 10 && size_of::<U>() <= size_of::<u64>() {
+        match decimal_u64(digits.as_bytes()) {
+            Decimal64::NoDigit => return Err(ParseError { at: start, expected: "a digit" }),
+            Decimal64::Over => return Err(over),
+            Decimal64::Value(n, len) => match U::try_from(n) {
+                Ok(n) => (n, len),
+                Err(_) => return Err(over),
             },
-            _ => checked_digits!($u $bytes $start $syntax $over),
         }
-    }};
-    (@digits wide $u:ident $bytes:ident $start:ident $syntax:ident $over:ident) => {{
-        checked_digits!($u $bytes $start $syntax $over)
-    }};
-    (@sign true $t:ident $acc:ident $negative:ident $over:ident) => {{
-        let zero: $t = 0;
-        let value = match $negative {
-            true => zero.checked_sub_unsigned($acc),
-            false => zero.checked_add_unsigned($acc),
-        };
-        match value {
-            Some(it) => it,
-            None => return Err($over),
+    } else {
+        let radix = U::from(syntax.radix);
+        let mut acc = U::from(0);
+        let mut len = 0;
+        for b in digits.bytes() {
+            let Some(d) = digit_value(b, syntax.radix) else { break };
+            acc = mul(acc, radix).and_then(|it| add(it, U::from(d))).ok_or(over)?;
+            len += 1;
         }
-    }};
-    (@sign false $t:ident $acc:ident $negative:ident $over:ident) => {{
-        let _ = $negative;
-        $acc
-    }};
+        if len == 0 {
+            return Err(ParseError { at: start, expected: "a digit" });
+        }
+        (acc, len)
+    };
+    Ok((value, negative, digits.get(len..).ok_or(over)?))
 }
 
-/// Digits in any radix, each step checked: `(value, end)`.
-macro_rules! checked_digits {
-    ($u:ident $bytes:ident $start:ident $syntax:ident $over:ident) => {{
-        let radix = $u::from($syntax.radix);
-        let mut acc: $u = 0;
-        let mut i = $start;
-        while let Some(d) = $bytes.get(i).and_then(|&b| digit_value(b, $syntax.radix)) {
-            acc = match acc.checked_mul(radix).and_then(|it| it.checked_add($u::from(d))) {
-                Some(it) => it,
-                None => return Err($over),
-            };
-            i += 1;
+/// Core accepts a leading plus. Otherwise try its whole-token path first and
+/// use the prefix parser for precise error offsets when it fails.
+#[inline]
+pub(crate) fn whole_integer<T: ParseInt + core::str::FromStr>(text: &str) -> Result<T, ParseError> {
+    if !text.starts_with('+') {
+        if let Ok(value) = text.parse::<T>() {
+            return Ok(value);
         }
-        if i == $start {
-            return Err(ParseError { at: $start, expected: "a digit" });
-        }
-        (acc, i)
-    }};
-}
-
-parse_ints! {
-    u8 u8 false small;
-    u16 u16 false small;
-    u32 u32 false small;
-    u64 u64 false small;
-    u128 u128 false wide;
-    usize usize false small;
-    i8 u8 true small;
-    i16 u16 true small;
-    i32 u32 true small;
-    i64 u64 true small;
-    i128 u128 true wide;
-    isize usize true small;
+    }
+    let (value, rest) = T::parse_with(text, IntSyntax::DECIMAL)?;
+    match rest.is_empty() {
+        true => Ok(value),
+        false => Err(ParseError { at: consumed(text, rest), expected: "the end of the text" }),
+    }
 }
 
 impl<'a> Parse<'a> for bool {
@@ -336,28 +273,22 @@ impl<'a> Parse<'a> for char {
     }
 }
 
-/// A float from the front of `text`: the token's extent from [`scan_float`], its value from
-/// `core`'s correctly rounded `str::parse` (Eisel-Lemire, then big-decimal: about 13 ns). This
-/// crate's own exact conversion ([`crate::float::parse`]) is kept as the tests' oracle until
-/// an Eisel-Lemire path of its own is written: alone it is 50 times slower.
+/// Prefix parsing must stop at the first token. Searching for a non-numeric byte
+/// would rescan the entire suffix of `1-1-1-...` on every call.
 fn parse_float<F: Float>(text: &str) -> Result<(F, &str), ParseError> {
-    // One pass to the first byte that cannot continue a number; a plain decimal there is
-    // `core`'s at once. Anything else (a special, `1-2`, `1.5e`, an error, a value past the
-    // range) is the scanner's, which finds the exact token and names the error.
-    let bytes = text.as_bytes();
-    let end = bytes.iter().position(|&b| !NUMBER_BYTE[usize::from(b)]).unwrap_or(bytes.len());
-    let token = &text[..end];
-    if plain_float(token.as_bytes()) {
-        if let Some(x) = F::core_parse(token) {
-            return Ok((x, &text[end..]));
-        }
-    }
     match scan_float::<F>(text)? {
         Scanned::Special(x, rest) => Ok((x, rest)),
-        Scanned::Number(_, end) => match F::core_parse(&text[..end]) {
-            Some(x) => Ok((x, &text[end..])),
-            None => Err(ParseError { at: 0, expected: F::IN_RANGE }),
-        },
+        Scanned::Number(number, end) => {
+            let value = if end <= CORE_FLOAT_BYTES {
+                F::core_parse(&text[..end])
+            } else {
+                crate::float::parse::value::<F>(&number)
+            };
+            match value {
+                Some(x) => Ok((x, &text[end..])),
+                None => Err(ParseError { at: 0, expected: F::IN_RANGE }),
+            }
+        }
     }
 }
 
@@ -412,7 +343,7 @@ fn scan_float<F: Float>(text: &str) -> Result<Scanned<'_, F>, ParseError> {
             i += 1 + len;
         }
     }
-    let mut exp = 0i64;
+    let mut exp = 0i128;
     if let Some(b'e' | b'E') = bytes.get(i) {
         let mut j = i + 1;
         let exp_negative = bytes.get(j) == Some(&b'-');
@@ -423,7 +354,7 @@ fn scan_float<F: Float>(text: &str) -> Result<Scanned<'_, F>, ParseError> {
         if len > 0 {
             for &b in &bytes[j..j + len] {
                 if exp < EXP_CLAMP {
-                    exp = exp * 10 + i64::from(b - b'0');
+                    exp = exp * 10 + i128::from(b - b'0');
                 }
             }
             exp = exp.min(EXP_CLAMP);
@@ -436,24 +367,9 @@ fn scan_float<F: Float>(text: &str) -> Result<Scanned<'_, F>, ParseError> {
     Ok(Scanned::Number(Number { negative, int, frac, exp }, i))
 }
 
-/// The bytes a float token can hold: digits, `.`, `e`, `E`, `+`, `-`.
-static NUMBER_BYTE: [bool; 256] = {
-    const fn at(b: u8) -> usize {
-        blaze_int::Cast::<u8, usize>::widen(b)
-    }
-    let mut table = [false; 256];
-    let mut b = b'0';
-    while b <= b'9' {
-        table[at(b)] = true;
-        b += 1;
-    }
-    table[at(b'.')] = true;
-    table[at(b'e')] = true;
-    table[at(b'E')] = true;
-    table[at(b'+')] = true;
-    table[at(b'-')] = true;
-    table
-};
+/// Keep short tokens on the fast path. For longer tokens a large explicit
+/// exponent can cancel a long run of zeros, so retain the full point offset.
+const CORE_FLOAT_BYTES: usize = 768;
 
 /// Whether `text` is a plain decimal in this crate's float grammar as far as `core` could
 /// read it differently: a digit first (after one `-`), a digit last, and a digit after every
@@ -461,9 +377,9 @@ static NUMBER_BYTE: [bool; 256] = {
 #[inline]
 fn plain_float(bytes: &[u8]) -> bool {
     let first = usize::from(bytes.first() == Some(&b'-'));
-    let digit_at = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let digit_at = |i: usize| matches!(bytes.get(i), Some(byte) if byte.is_ascii_digit());
     digit_at(first)
-        && bytes.last().is_some_and(u8::is_ascii_digit)
+        && matches!(bytes.last(), Some(byte) if byte.is_ascii_digit())
         && match bytes.iter().position(|&b| b == b'.') {
             Some(point) => digit_at(point + 1),
             None => true,
@@ -476,7 +392,7 @@ fn plain_float(bytes: &[u8]) -> bool {
 /// not depend on which ran.
 #[inline]
 fn parse_whole_float<F: Float>(text: &str) -> Result<F, ParseError> {
-    if plain_float(text.as_bytes()) {
+    if text.len() <= CORE_FLOAT_BYTES && plain_float(text.as_bytes()) {
         if let Some(x) = F::core_parse(text) {
             return Ok(x);
         }
@@ -562,7 +478,7 @@ impl FromHexAscii for u8 {
     fn from_str_radix_ascii(text: &str) -> Option<u8> {
         match parse_int::<u8>(text, IntSyntax::HEX) {
             Ok((value, "")) => Some(value),
-            _ => None,
+            Ok(_) | Err(_) => None,
         }
     }
 }
@@ -615,21 +531,42 @@ pub fn opt<'a, T>(
 
 /// Zero or more `item`s separated by `sep`, pushed onto `out`, and the rest. An item that
 /// fails after a separator is the error (at its offset in `text`); an allocator that refuses
-/// the next element is a [`ParseIn::Refused`]. With blaze-own's `Alloc<'_>` handle this takes
-/// `&mut Vec<T, Alloc<'_>>` and is compiled once per `T`, not per allocator.
-pub fn sep_by<'a, T, A: Allocator>(
+/// the next element is a [`ParseIn::Refused`]. Supply the same allocation capability
+/// that owns `out`. Successfully parsed items stay in `out` on error.
+/// An item must return the unconsumed suffix of its input. Each separator and
+/// following item together must consume at least one byte.
+pub fn sep_by<'a, T>(
     text: &'a str,
     sep: &'static str,
-    out: &mut Vec<T, A>,
+    out: &mut Vec<T>,
     mut item: impl FnMut(&'a str) -> Result<(T, &'a str), ParseError>,
-) -> Result<&'a str, ParseIn<ParseError>> {
+) -> Result<&'a str, ParseIn<ParseError>> using alloc: Alloc<'_> {
+    // Check identity in constant time so a long list never rescans its tails.
+    // A parser may return a literal empty string when it consumes everything.
+    let is_suffix = |input: &str, tail: &str| {
+        tail.is_empty()
+            || (tail.len() <= input.len()
+                && input.as_ptr().wrapping_add(input.len() - tail.len()) == tail.as_ptr())
+    };
     let (first, mut rest) = match item(text) {
         Ok(it) => it,
         Err(_) => return Ok(text),
     };
+    if !is_suffix(text, rest) {
+        return Err(ParseIn::Invalid(ParseError { at: 0, expected: "a suffix of the input" }));
+    }
     out.try_push(first).map_err(|refused| ParseIn::Refused(refused.why))?;
     while let Some(after) = rest.strip_prefix(sep) {
         let (value, next) = item(after).map_err(|e| ParseIn::Invalid(e.after(consumed(text, after))))?;
+        if !is_suffix(after, next) {
+            return Err(ParseIn::Invalid(ParseError { at: consumed(text, after), expected: "a suffix of the input" }));
+        }
+        if next.len() >= rest.len() {
+            return Err(ParseIn::Invalid(ParseError {
+                at: consumed(text, rest),
+                expected: "a separator and item consuming at least one byte",
+            }));
+        }
         out.try_push(value).map_err(|refused| ParseIn::Refused(refused.why))?;
         rest = next;
     }

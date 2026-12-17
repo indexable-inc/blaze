@@ -1,5 +1,6 @@
-use std::{format, vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 
+use blaze_int::Int;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{ByteMask, StructuralMask, scalar_oracle as oracle, swar};
@@ -13,12 +14,19 @@ fn same<T: Copy + PartialEq>(operation: &str, got: T, expected: T) -> Result<(),
     }
 }
 
-macro_rules! parity {
-    ($op:ident($($arg:expr),* $(,)?)) => {{
-        let expected = oracle::$op($($arg),*);
-        same(concat!("native ", stringify!($op)), native::$op($($arg),*), expected)?;
-        same(concat!("SWAR ", stringify!($op)), swar::$op($($arg),*), expected)?;
-    }};
+fn parity<T: Copy + PartialEq>(
+    operation: &str,
+    expected: T,
+    native: T,
+    swar: T,
+) -> Result<(), Broke> {
+    if native != expected {
+        return Err(Broke::Oracle(format!("native {operation} differs from scalar oracle")));
+    }
+    if swar != expected {
+        return Err(Broke::Oracle(format!("SWAR {operation} differs from scalar oracle")));
+    }
+    Ok(())
 }
 
 fn newlines(scan: impl FnOnce(&mut dyn FnMut(usize))) -> Vec<usize> {
@@ -39,26 +47,126 @@ fn scan_parity(
     [a, b, c, d]: [u8; 4],
     limit: usize,
 ) -> Result<(), Broke> {
-    parity!(find_byte(bytes, a));
-    parity!(find_byte2(bytes, a, b));
-    parity!(find_byte3(bytes, a, b, c));
-    parity!(find_byte4(bytes, a, b, c, d));
-    parity!(rfind_byte(bytes, a));
-    parity!(rfind_byte2(bytes, a, b));
-    parity!(rfind_byte3(bytes, a, b, c));
-    parity!(skip_ascii_whitespace(bytes));
-    parity!(skip_json_whitespace(bytes));
-    parity!(scan_ascii_ident_continue(bytes));
-    parity!(scan_ascii_digits_or_underscore(bytes));
-    parity!(count_leading_byte(bytes, a, limit));
-    parity!(count_byte(bytes, a));
-    parity!(count_newlines(bytes));
-    parity!(find_string_or_escape(bytes, a));
-    parity!(find_json_string_special(bytes));
-    parity!(scan_structural_mask(bytes));
-    parity!(is_all_ascii(bytes));
-    parity!(common_prefix_len(bytes, other));
-    parity!(common_suffix_len(bytes, other));
+    parity(
+        "find_byte",
+        oracle::find_byte(bytes, a),
+        native::find_byte(bytes, a),
+        swar::find_byte(bytes, a),
+    )?;
+    parity(
+        "find_byte2",
+        oracle::find_byte2(bytes, a, b),
+        native::find_byte2(bytes, a, b),
+        swar::find_byte2(bytes, a, b),
+    )?;
+    parity(
+        "find_byte3",
+        oracle::find_byte3(bytes, a, b, c),
+        native::find_byte3(bytes, a, b, c),
+        swar::find_byte3(bytes, a, b, c),
+    )?;
+    parity(
+        "find_byte4",
+        oracle::find_byte4(bytes, a, b, c, d),
+        native::find_byte4(bytes, a, b, c, d),
+        swar::find_byte4(bytes, a, b, c, d),
+    )?;
+    parity(
+        "rfind_byte",
+        oracle::rfind_byte(bytes, a),
+        native::rfind_byte(bytes, a),
+        swar::rfind_byte(bytes, a),
+    )?;
+    parity(
+        "rfind_byte2",
+        oracle::rfind_byte2(bytes, a, b),
+        native::rfind_byte2(bytes, a, b),
+        swar::rfind_byte2(bytes, a, b),
+    )?;
+    parity(
+        "rfind_byte3",
+        oracle::rfind_byte3(bytes, a, b, c),
+        native::rfind_byte3(bytes, a, b, c),
+        swar::rfind_byte3(bytes, a, b, c),
+    )?;
+    parity(
+        "skip_ascii_whitespace",
+        oracle::skip_ascii_whitespace(bytes),
+        native::skip_ascii_whitespace(bytes),
+        swar::skip_ascii_whitespace(bytes),
+    )?;
+    parity(
+        "skip_json_whitespace",
+        oracle::skip_json_whitespace(bytes),
+        native::skip_json_whitespace(bytes),
+        swar::skip_json_whitespace(bytes),
+    )?;
+    parity(
+        "scan_ascii_ident_continue",
+        oracle::scan_ascii_ident_continue(bytes),
+        native::scan_ascii_ident_continue(bytes),
+        swar::scan_ascii_ident_continue(bytes),
+    )?;
+    parity(
+        "scan_ascii_digits_or_underscore",
+        oracle::scan_ascii_digits_or_underscore(bytes),
+        native::scan_ascii_digits_or_underscore(bytes),
+        swar::scan_ascii_digits_or_underscore(bytes),
+    )?;
+    parity(
+        "count_leading_byte",
+        oracle::count_leading_byte(bytes, a, limit),
+        native::count_leading_byte(bytes, a, limit),
+        swar::count_leading_byte(bytes, a, limit),
+    )?;
+    parity(
+        "count_byte",
+        oracle::count_byte(bytes, a),
+        native::count_byte(bytes, a),
+        swar::count_byte(bytes, a),
+    )?;
+    parity(
+        "count_newlines",
+        oracle::count_newlines(bytes),
+        native::count_newlines(bytes),
+        swar::count_newlines(bytes),
+    )?;
+    parity(
+        "find_string_or_escape",
+        oracle::find_string_or_escape(bytes, a),
+        native::find_string_or_escape(bytes, a),
+        swar::find_string_or_escape(bytes, a),
+    )?;
+    parity(
+        "find_json_string_special",
+        oracle::find_json_string_special(bytes),
+        native::find_json_string_special(bytes),
+        swar::find_json_string_special(bytes),
+    )?;
+    parity(
+        "scan_structural_mask",
+        oracle::scan_structural_mask(bytes),
+        native::scan_structural_mask(bytes),
+        swar::scan_structural_mask(bytes),
+    )?;
+    parity(
+        "is_all_ascii",
+        oracle::is_all_ascii(bytes),
+        native::is_all_ascii(bytes),
+        swar::is_all_ascii(bytes),
+    )?;
+    parity(
+        "common_prefix_len",
+        oracle::common_prefix_len(bytes, other),
+        native::common_prefix_len(bytes, other),
+        swar::common_prefix_len(bytes, other),
+    )?;
+    parity(
+        "common_suffix_len",
+        oracle::common_suffix_len(bytes, other),
+        native::common_suffix_len(bytes, other),
+        swar::common_suffix_len(bytes, other),
+    )?;
 
     let width = native::simd_width();
     let scalar = oracle::count_newlines_with_stats(bytes);
@@ -133,7 +241,7 @@ fn scanners_continue_across_complete_matching_chunks() {
     scan_parity(&bytes, &bytes, [b'9', b'_', b'8', b'7'], 129).expect("identifier parity");
 }
 
-fn mask_parity(bytes: &[u8], got: ByteMask, predicate: impl Fn(u8) -> bool) {
+pub(super) fn mask_parity(bytes: &[u8], got: ByteMask, predicate: impl Fn(u8) -> bool) {
     let expected =
         bytes.iter().enumerate().fold(0u32, |bits, (i, &b)| bits | (u32::from(predicate(b)) << i));
     assert_eq!(got.to_compact_u32(bytes.len()), expected);
@@ -157,30 +265,46 @@ fn mask_parity(bytes: &[u8], got: ByteMask, predicate: impl Fn(u8) -> bool) {
     );
 }
 
-macro_rules! chunk_parity {
-    ($chunk:ty, $bytes:expr) => {{
-        let len = <$chunk>::WIDTH;
-        let bytes = $bytes.get(..len).expect("a full chunk");
-        assert!(<$chunk>::load_unaligned(&bytes[..len - 1]).is_none());
-        let value = <$chunk>::load_unaligned(bytes).expect("a full chunk");
-        let a = value.ge(<$chunk>::splat(63));
-        let b = value.le(<$chunk>::splat(192));
-        mask_parity(bytes, a.and(b).to_mask(), |byte| (63..=192).contains(&byte));
-        mask_parity(bytes, a.or(b).to_mask(), |_| true);
-        mask_parity(bytes, a.andnot(b).to_mask(), |byte| byte > 192);
-        mask_parity(bytes, value.eq(<$chunk>::splat(127)).to_mask(), |byte| byte == 127);
-        mask_parity(bytes, value.to_mask(), |byte| !byte.is_ascii());
-        assert_eq!(value.any_non_ascii(), bytes.iter().any(|byte| !byte.is_ascii()));
-    }};
+#[test]
+fn mask_callbacks_never_wrap_offsets() {
+    for mask in [native::ByteChunk::splat(0xff).to_mask(), swar::ByteChunk::splat(0xff).to_mask()] {
+        let base = usize::MAX - 1;
+        let mut visited = Vec::new();
+        mask.for_each_set(base, |at| visited.push(at));
+        assert_eq!(visited, [base, usize::MAX]);
+
+        visited.clear();
+        let result = mask.try_for_each_set(base, |at| {
+            visited.push(at);
+            Ok::<(), ()>(())
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(visited, [base, usize::MAX]);
+    }
+}
+
+#[test]
+fn newline_errors_stop_in_the_vector_and_the_tail() {
+    let width = native::simd_width();
+    let bytes = vec![b'\n'; width + 3];
+    for stop in [width - 1, width, width + 1] {
+        let mut visited = Vec::new();
+        let result = native::try_for_each_newline(&bytes, |at| {
+            visited.push(at);
+            if at == stop { Err(at) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(stop));
+        assert!(visited.into_iter().eq(0..=stop));
+    }
 }
 
 #[test]
 fn chunk_and_mask_operations_preserve_lane_order() {
-    let bytes = core::array::from_fn::<_, 287, _>(|offset| (offset % 256) as u8);
+    let bytes = core::array::from_fn::<_, 287, _>(|offset| offset.truncate_to::<u8>());
     for start in 0..256 {
         let rest = &bytes[start..];
-        chunk_parity!(native::ByteChunk, rest);
-        chunk_parity!(swar::ByteChunk, rest);
+        native::chunk_parity(rest);
+        swar::chunk_parity(rest);
     }
 }
 
@@ -202,7 +326,7 @@ fn drawn_bytes(tape: &Tape, label: &'static str) -> Vec<u8> {
         if let Some(fragment) = fragments.get(index) {
             bytes.extend_from_slice(fragment);
         } else {
-            bytes.push(tape.index(256, "arbitrary byte") as u8);
+            bytes.push(tape.index(256, "arbitrary byte").truncate_to::<u8>());
         }
     }
     bytes
@@ -214,7 +338,7 @@ fn scanner_differential() {
         let bytes = drawn_bytes(tape, "haystack fragments");
         let other = drawn_bytes(tape, "comparison fragments");
         let start = tape.index(bytes.len() + 1, "start offset");
-        let needles = core::array::from_fn(|_| tape.index(256, "needle") as u8);
+        let needles = core::array::from_fn(|_| tape.index(256, "needle").truncate_to::<u8>());
         let limit = tape.index(bytes.len() + 1, "leading run limit");
         scan_parity(&bytes[start..], &other, needles, limit)
     });
@@ -234,7 +358,7 @@ fn plant_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     input[len - 1] = b'\n';
     let counted = match plant {
         Plant::DropTailBytes => &input[..len - len % width],
-        _ => &input,
+        Plant::Clean | Plant::CorruptUtf8IdentStop => &input,
     };
     same("newline tail", native::count_newlines(counted), oracle::count_newlines(&input))?;
 
@@ -244,7 +368,7 @@ fn plant_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         Plant::CorruptUtf8IdentStop => {
             input.iter().take_while(|byte| byte.is_ascii_alphanumeric() || **byte >= 0x80).count()
         }
-        _ => native::scan_ascii_ident_continue(&input),
+        Plant::Clean | Plant::DropTailBytes => native::scan_ascii_ident_continue(&input),
     };
     same("UTF-8 identifier stop", stop, oracle::scan_ascii_ident_continue(&input))
 }

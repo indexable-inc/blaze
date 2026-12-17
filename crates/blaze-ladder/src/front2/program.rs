@@ -41,7 +41,7 @@ use super::world_items::BodyWorld;
 use crate::front_words::{At, FnKind, FnLang, HOSTED_START, LitTexts, int_value, string_bytes};
 use blaze_hash::{HashMap, cap::Set};
 use blaze_own::cap::Vec as CapVec;
-use crate::guarded::{Covariant, dedup_sorted, format_scratch};
+use crate::guarded::{Covariant, OwnedVec, dedup_sorted, format_scratch};
 use blaze_zir::body::head;
 use std::boxed::Box;
 use std::format;
@@ -66,12 +66,44 @@ pub mod lazy;
 pub use lazy::{IntoWorldBridge, WorldBridge, WorldImage};
 pub mod walk_report;
 
+/// Checked records retain resolved callees but not the extras binding plans.
+/// blaze-build currently passes operands in evaluation order. Require an identity
+/// permutation here, including on replay, until it can permute evaluated values.
+pub(super) fn require_source_order(store: &Store<'_>, body: &Body<'_>, checked: &Checked<'_>) -> Result<(), CheckFail> {
+    super::check::visit_labels(body, |call, input, spec, at| {
+        let index = checked.callees.column::<0>().binary_search(&call)
+            .map_err(|_| Why::Unsupported("missing executable call target", at))?;
+        let &key = checked.callees.column::<1>().get(index)
+            .ok_or(Why::Unsupported("missing executable call target", at))?;
+        let param = store.fns.get(&key)
+            .and_then(|head| head.input_names.as_slice().get(input))
+            .ok_or(Why::Unsupported("missing executable call parameter metadata", at))?;
+        if *param != spec.label {
+            return Err(Why::Unsupported("execution of reordered named arguments", at));
+        }
+        Ok(())
+    })
+}
+
+/// Publish the lowered nodes and their checked columns together. Keep the source
+/// lowering for diagnostics and literal lookup, keyed by the original IDs.
+pub(super) fn publish_exec(
+    body: &mut Body<'_>,
+    checked: &mut Checked<'static>,
+    alloc: Alloc<'static>,
+) -> Result<bool, CheckFail> {
+    tc::project_owned(&mut body.typeck, PTys::EMPTY, checked, alloc)
+        .map_err(|error| CheckFail::Check { owner: body.owner, error })
+}
+
 /// What the new front end refuses of a program, by name: each a stage it stopped at or a
 /// question of the back half it cannot answer yet.
 #[derive(Debug)]
 pub enum Front2Refusal {
     /// The front end over the program's names could not start.
     Front(super::FrontError),
+    /// Scope refused an item macro under the calling crate's edition.
+    ItemMacro { call: LibKey, name: Box<str>, error: blaze_expand::ExpandError },
     /// A `mod` declaration in the program's crate names a file that does not exist (E0583).
     MissingModule {
         name: blaze_own::String<Alloc<'static>>,
@@ -212,6 +244,7 @@ impl core::fmt::Display for Front2Refusal {
             }
             Front2Refusal::Lazy(e) => write!(f, "{e}"),
             Front2Refusal::NoRowPath(e) => write!(f, "{e}"),
+            Front2Refusal::ItemMacro { name, error, .. } => write!(f, "front2: item macro `{name}`: {error}"),
             Front2Refusal::NoMain => write!(f, "front2: the crate root has no `main`"),
             Front2Refusal::MainTakenBy { call, path, implicit, why } => {
                 let taken = blaze_scope::main_call::MainCall { call: *call, path: &**path, implicit: *implicit, at: None, why: *why };
@@ -408,7 +441,7 @@ pub struct Front2Program<'n> {
     /// The walk's fns by crate (crate index, fns tabled), most first ([`super::reach::by_crate`]).
     reached_by_crate: Vec<(usize, usize), Global>,
     /// Monomorphized specializations of generic `inline for` functions (`FrontEnd::specialized_row`).
-    inline_for_specs: blaze_own::Vec<super::inline_for::SpecRow, Alloc<'static>>,
+    inline_for_specs: OwnedVec<'static, super::inline_for::SpecRow>,
 }
 
 /// Where a program's walk starts.
@@ -461,7 +494,8 @@ fn lang_of(front: &Front2<'_>, item: LangItem) -> Result<Option<ItemKey>, crate:
     match super::langs::find(&front.index, front.resolver, item) {
         // A `#[lang]` member (`Future::poll`) is asked by its member key, filing its origin so
         // `resolve_instance` / `assoc_parent` always sees its trait container.
-        Ok(found) => Ok(found.map(|lib| front.keys.file_asked_key(front.names, lib))),
+        Ok(found) => found.map(|lib| front.keys.file_asked_key(front.names, lib)).transpose()
+            .map_err(|error| crate::seam::LangRefusal { item, why: error.reason() }),
         Err(why) => Err(crate::seam::LangRefusal { item, why }),
     }
 }
@@ -476,11 +510,11 @@ impl Front2Program<'_> {
 /// One trait as a trait object sees it (blaze-build's `vtable::ObjectTrait`, owned).
 /// Its rows live in the program's type table's allocator (`store.tys.alloc()`), as `super_tys`.
 struct ObjectTable {
-    supers: Vec<blaze_build::vtable::ObjectSuper, Alloc<'static>>,
+    supers: OwnedVec<'static, blaze_build::vtable::ObjectSuper>,
     /// The portable type table holding `supers`' argument trees (`None` when no supertrait
     /// carries generic arguments).
     super_tys: Option<PortableTys<'static>>,
-    methods: Vec<blaze_build::vtable::ObjectMethod, Alloc<'static>>,
+    methods: OwnedVec<'static, blaze_build::vtable::ObjectMethod>,
     shape: ContentId,
 }
 
@@ -560,8 +594,10 @@ fn body_references(
     }
     let pat_args = checked.pat_const_args.column::<0>();
     for (p, &def) in checked.pat_defs.column::<0>().iter().zip(checked.pat_defs.column::<1>()) {
-        if let tc::Def::Const(k) = def && pat_args.binary_search(p).is_err() {
-            consts.push(k);
+        if let tc::Def::Const(k) = def {
+            if pat_args.binary_search(p).is_err() {
+                consts.push(k);
+            }
         }
     }
 }
@@ -606,10 +642,10 @@ fn dyn_principals<'v>(views: impl Iterator<Item = PTys<'v>>) -> Vec<ItemKey, Glo
     let mut asked: Vec<ItemKey, Global> = Vec::new_in(Global);
     for v in views {
         for n in v.nodes() {
-            if let tc::PNode::Dynamic(l) = *n
-                && let Some(k) = tc::object_principal(v, l)
-            {
-                asked.push(k);
+            if let tc::PNode::Dynamic(l) = *n {
+                if let Some(k) = tc::object_principal(v, l) {
+                    asked.push(k);
+                }
             }
         }
     }
@@ -645,7 +681,8 @@ pub(super) fn ensure_want<'n, S: super::source::NamesSource<'n>>(
     let mut lens = 0;
     loop {
         match r.store.ensure(r.names, r.keys, want) {
-            Err(super::heads::HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_ADT_LENS => {
+            Err(error) if lens < MOST_ADT_LENS => {
+                let Some(c) = error.need_const() else { return Err(WantError::Head(error)) };
                 lens += 1;
                 if let Err(error) = super::check::eval_len(r, c) {
                     return Err(WantError::Const { key: c, error });
@@ -694,9 +731,9 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
             let supers_written = r.store.maps.supers.get(&lib).ok_or_else(|| String::from("made, but no supertraits filed under its key"))?;
             let view = r.store.tys.view();
             let err_super = |sk: ItemKey, detail: core::fmt::Arguments<'_>| format!("its supertrait {}: {detail}", fn_shown(r, sk));
-            let mut supers = Vec::with_capacity_in(supers_written.len(), r.store.tys.alloc());
+            let mut supers = OwnedVec::with_capacity_in(supers_written.len(), r.store.tys.alloc());
             let mut super_tys: Option<PortableTys<'static>> = None;
-            let mut copied: Vec<PTy, Alloc<'static>> = Vec::new_in(r.store.work_alloc());
+            let mut copied: OwnedVec<'static, PTy> = OwnedVec::new_in(r.store.work_alloc());
             let mut waiting = false;
             for &(s, args) in supers_written.iter() {
                 let sk = checker_of(s);
@@ -712,7 +749,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
                     copied.clear();
                     for &a in written.iter().skip(1) {
                         let c = tys.copy_from(view, a, None).map_err(|e| err_super(sk, format_args!("argument: {e:?}")))?;
-                        copied.push(c);
+                        copied.push_in(c);
                     }
                     if tys.view().nodes().any(|n| matches!(n, tc::PNode::Infer | tc::PNode::Error | tc::PNode::Future(..))) {
                         return Err(err_super(sk, format_args!("non-portable argument type")));
@@ -728,24 +765,26 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
                     asked.push(sk);
                     waiting = true;
                 }
-                supers.push(blaze_build::vtable::ObjectSuper { trait_: sk, args: span });
+                supers.push_in(blaze_build::vtable::ObjectSuper { trait_: sk, args: span });
             }
             if waiting {
                 return Ok(None);
             }
             let allow_by_value_self = r.index.lang("fn_once").is_some_and(|l| checker_of(l) == k)
                 || r.index.lang("async_fn_once").is_some_and(|l| checker_of(l) == k);
-            let mut methods = Vec::with_capacity_in(head.members.len(), r.store.tys.alloc());
+            let mut methods = OwnedVec::with_capacity_in(head.members.len(), r.store.tys.alloc());
             for m in head.members.iter() {
                 let dispatch = match &m.shape {
                     tc::dyn_compat::MemberShape::Fn(f) => method_dispatch(m, f, allow_by_value_self),
                     tc::dyn_compat::MemberShape::Unread(u) => return Err(format!("a member the front end could not read ({u:?})")),
-                    _ => continue,
+                    tc::dyn_compat::MemberShape::Const | tc::dyn_compat::MemberShape::Type { .. } => continue,
                 };
                 let item = head.fns.iter().find(|(n, _)| *n == m.name).map(|(_, f)| *f).ok_or_else(|| String::from("a method with no fn filed under its name"))?;
-                methods.push(blaze_build::vtable::ObjectMethod { item, dispatch });
+                methods.push_in(blaze_build::vtable::ObjectMethod { item, dispatch });
             }
-            let mut h = blaze_ids::Hasher::new("blaze-ladder front2 object trait 4");
+            // Version 5 hashes supertrait arguments with the canonical DAG stream of
+            // code entry read answer 3. This raw hasher does not inherit its domain.
+            let mut h = blaze_ids::Hasher::new("blaze-ladder front2 object trait 5");
             h.update(&k.0.to_le_bytes());
             for m in methods.iter() {
                 let tag: u8 = match m.dispatch {
@@ -800,11 +839,11 @@ struct ProgramAssets {
 
 struct ReloweredBodies<'n> {
     tys: PortableTys<'static>,
-    main: blaze_own::Vec<(Body<'n>, Checked<'static>, super::row_path::RowPath), Alloc<'static>>,
-    bodies: blaze_own::Vec<(Body<'n>, Checked<'static>, super::row_path::RowPath), Alloc<'static>>,
-    spec_lowered: blaze_own::Vec<
-        (ItemKey, blaze_own::Vec<PTy, Alloc<'static>>, Body<'n>, Checked<'static>, super::row_path::RowPath),
-        Alloc<'static>,
+    main: OwnedVec<'static, (Body<'n>, Checked<'static>, super::row_path::RowPath)>,
+    bodies: OwnedVec<'static, (Body<'n>, Checked<'static>, super::row_path::RowPath)>,
+    spec_lowered: OwnedVec<
+        'static,
+        (ItemKey, OwnedVec<'static, PTy>, Body<'n>, Checked<'static>, super::row_path::RowPath),
     >,
 }
 
@@ -812,7 +851,7 @@ struct TabledProgram<'n> {
     fns: Vec<Tabled<'n>, Global>,
     by_key: HashMap<ItemKey, usize, Global>,
     entry: Option<usize>,
-    inline_for_specs: blaze_own::Vec<super::inline_for::SpecRow, Alloc<'static>>,
+    inline_for_specs: OwnedVec<'static, super::inline_for::SpecRow>,
     langs: [(LangItem, Option<ItemKey>); SEAM_LANGS.len()],
 }
 
@@ -820,21 +859,21 @@ struct MakeState<'a, 'n> {
     prepared: &'n Prepares<'n>,
     left_out: Option<&'a mut Vec<(Box<str>, LeftOut), Global>>,
     alloc: Alloc<'static>,
-    roots: blaze_own::Vec<LibKey, Alloc<'static>>,
+    roots: OwnedVec<'static, LibKey>,
     start2: Option<super::start::Entry2>,
     tests: bool,
-    mains: blaze_own::Vec<Body<'n>, Alloc<'static>>,
-    checked: blaze_own::Vec<Option<Checked<'static>>, Alloc<'static>>,
+    mains: OwnedVec<'static, Body<'n>>,
+    checked: OwnedVec<'static, Option<Checked<'static>>>,
     recipes: Vec<super::coroutine_recipes::RecipeRow, Global>,
     shapes: Vec<Result<EntryShape, TestEntryRefusal>, Global>,
-    also: blaze_own::Vec<ItemKey, Alloc<'static>>,
+    also: OwnedVec<'static, ItemKey>,
     termination_report_fn: Option<ItemKey>,
-    inline_specs: blaze_own::Vec<super::inline_for::SpecializedBody<'n>, Alloc<'static>>,
+    inline_specs: OwnedVec<'static, super::inline_for::SpecializedBody<'n>>,
     reached_by_crate: Vec<(usize, usize), Global>,
     edges: Vec<(ItemKey, ItemKey), Global>,
-    bodiless: blaze_own::Vec<RowPathEntry, Alloc<'static>>,
-    ctors: blaze_own::Vec<RowPathEntry, Alloc<'static>>,
-    declared: blaze_own::Vec<RowPathEntry, Alloc<'static>>,
+    bodiless: OwnedVec<'static, RowPathEntry>,
+    ctors: OwnedVec<'static, RowPathEntry>,
+    declared: OwnedVec<'static, RowPathEntry>,
     left: HashMap<ItemKey, Box<str>, Global>,
 }
 
@@ -885,12 +924,12 @@ impl<'a, 'n> MakeState<'a, 'n> {
                     StartOf::LangStart(lang_start) => super::start::Entry2::Rust(super::start::rust_start(names, lang_start, rust_main, store, keys)?),
                     StartOf::Direct => super::start::Entry2::Direct(rust_main),
                 };
-                self.roots.push(entry.root());
+                self.roots.push_in(entry.root());
                 self.start2 = Some(entry);
                 false
             }
             Starts::Tests(list) | Starts::Within { roots: list, .. } => {
-                self.roots.extend_from_slice(list);
+                self.roots.extend_from_slice_in(list);
                 true
             }
         };
@@ -900,8 +939,8 @@ impl<'a, 'n> MakeState<'a, 'n> {
     #[inline(never)]
     fn lower_root_bodies(&mut self, records: &mut Records<'_, 'n>, within_survey: bool) -> Result<(), Front2Refusal> {
         let alloc = self.alloc;
-        let mut mains = blaze_own::Vec::with_capacity_in(self.roots.len(), alloc);
-        let mut kept = blaze_own::Vec::with_capacity_in(self.roots.len(), alloc);
+        let mut mains = OwnedVec::with_capacity_in(self.roots.len(), alloc);
+        let mut kept = OwnedVec::with_capacity_in(self.roots.len(), alloc);
         for &lib in self.roots.iter() {
             // An entry declared in a block (super::nested_exports): the bodies around it are
             // lowered first, outermost first, so each keeps its local items (locals.rs
@@ -918,8 +957,8 @@ impl<'a, 'n> MakeState<'a, 'n> {
             let lowered = lowered.and_then(|()| lower_made(records, self.prepared, LowerTarget::Free(lib)));
             match (lowered, self.left_out.as_deref_mut()) {
                 (Ok(m), _) => {
-                    mains.push(m);
-                    kept.push(lib);
+                    mains.push_in(m);
+                    kept.push_in(lib);
                 }
                 // A survey limited by `Within` (its roots are every fn of some crates, no suite's
                 // rows): a root that does not lower is filed and left out, as a reached fn is.
@@ -942,7 +981,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
     fn check_root_bodies(&mut self, records: &mut Records<'_, 'n>) -> Result<(), Front2Refusal> {
         // In a survey a root that does not check is filed and left out, and the walk goes on
         // from what it calls by name: what is reachable is surveyed whatever the root is.
-        let mut checked = blaze_own::Vec::with_capacity_in(self.mains.len(), self.alloc);
+        let mut checked = OwnedVec::with_capacity_in(self.mains.len(), self.alloc);
         for m in self.mains.iter_mut() {
             let checked_res = if m.typeck.inline_fors.is_empty() {
                 let v = m.lowered.view();
@@ -952,17 +991,20 @@ impl<'a, 'n> MakeState<'a, 'n> {
             } else {
                 super::inline_for::unroll_concrete_body(records, self.prepared, m)
             };
-            let done = checked_res.and_then(|c| {
+            let done = checked_res.and_then(|mut c| {
+                if !publish_exec(m, &mut c, self.alloc)? {
+                    return Ok(None);
+                }
                 super::coroutine_recipes::recipes_of(records, m, &c, &mut self.recipes, self.alloc)
                     .map_err(|error| CheckFail::Check { owner: m.owner, error })?;
-                Ok(c)
+                Ok(Some(c))
             });
-            checked.push(match done {
-                Ok(c) => Some(c),
+            checked.push_in(match done {
+                Ok(c) => c,
                 Err(e) => match self.left_out.as_deref_mut() {
                     Some(out) => {
                         let d = format!("{e:?}");
-                        let class = format!("check: {}", &d[..d.find(['(', ' ', '{']).unwrap_or(d.len())]);
+                        let class = format!("check: {}", d.split(['(', ' ', '{']).next().unwrap_or(&d));
                         let whole = format!("{e}").into_boxed_str();
                         let row = LeftOut::reached(records, class.into_boxed_str(), whole, Front2Refusal::Check(e));
                         out.push((fn_shown(records, m.owner).into_boxed_str(), row));
@@ -986,17 +1028,19 @@ impl<'a, 'n> MakeState<'a, 'n> {
             for (m, &lib) in self.mains.iter().zip(self.roots.iter()) {
                 let shape = super::test_entry::entry_shape(records, lib, m.owner);
                 if let Ok(EntryShape::Report { report, .. }) = shape {
-                    self.also.push(report);
+                    self.also.push_in(report);
                     has_report = true;
                 }
                 self.shapes.push(shape);
             }
-            if has_report
-                && let Some(term_lib) = records.index.lang(super::test_entry::TERMINATION_LANG)
-                && records.store.ensure(records.names, records.keys, super::heads::Want::Members(term_lib)).is_ok()
-                && let Ok(term_key) = records.keys.item(term_lib)
-            {
-                self.termination_report_fn = records.keys.filed_member(term_key, MemberKind::Fn, "report");
+            if has_report {
+                if let Some(term_lib) = records.index.lang(super::test_entry::TERMINATION_LANG) {
+                    if records.store.ensure(records.names, records.keys, super::heads::Want::Members(term_lib)).is_ok() {
+                        if let Ok(term_key) = records.keys.item(term_lib) {
+                            self.termination_report_fn = records.keys.filed_member(term_key, MemberKind::Fn, "report");
+                        }
+                    }
+                }
             }
             self.also.sort_unstable();
             self.also.dedup();
@@ -1009,7 +1053,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 class: "key clash".into(),
                 first: format!("{clash}").into_boxed_str(),
             })?;
-            self.also.push(k);
+            self.also.push_in(k);
         }
         // The program's compiler_builtins soft-float routines (builtins_shim.rs): an `f128`
         // operation is a call of one, made by the emitter's legalize, so no body names them;
@@ -1023,7 +1067,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 class: "key clash".into(),
                 first: format!("{clash}").into_boxed_str(),
             })?;
-            self.also.push(k);
+            self.also.push_in(k);
         }
         Ok(())
     }
@@ -1034,17 +1078,17 @@ impl<'a, 'n> MakeState<'a, 'n> {
         records: &mut Records<'_, 'n>,
         starts: Starts<'_>,
     ) -> Result<super::reach::Census<'n>, Front2Refusal> {
-        let mut lowered = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
+        let mut lowered = OwnedVec::with_capacity_in(self.mains.len(), self.alloc);
         for m in self.mains.iter() {
-            with alloc = self.alloc { lowered.push(m.lowered.view()); }
+            lowered.push_in(m.lowered.view());
         }
-        let mut spells = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
+        let mut spells = OwnedVec::with_capacity_in(self.mains.len(), self.alloc);
         for v in lowered.iter() {
-            with alloc = self.alloc { spells.push(Spelling::of(v).map_err(Front2Refusal::Spell)?); }
+            spells.push_in(Spelling::of(v).map_err(Front2Refusal::Spell)?);
         }
-        let mut scopes = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
+        let mut scopes = OwnedVec::with_capacity_in(self.mains.len(), self.alloc);
         for (m, s) in self.mains.iter().zip(spells.iter()) {
-            with alloc = self.alloc { scopes.push(m.scope(s)); }
+            scopes.push_in(m.scope(s));
         }
         let mut walk_from = Vec::with_capacity_in(self.mains.len(), Global);
         for ((m, c), scope) in self.mains.iter().zip(self.checked.iter_mut()).zip(scopes.iter()) {
@@ -1052,7 +1096,9 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 Some(c) => First::CheckedBody(m, c),
                 None => First::Unchecked(m),
             };
-            walk_from.push(Start { owner: m.owner, first, scope });
+            if m.typeck.fn_mode == tc::FnMode::Exec {
+                walk_from.push(Start { owner: m.owner, first, scope });
+            }
         }
         let within = match starts {
             Starts::Within { within, .. } => within,
@@ -1107,13 +1153,13 @@ impl<'a, 'n> MakeState<'a, 'n> {
                         first: core::mem::take(detail),
                     });
                 }
-                Reached::NoBody => self.bodiless.push((*k, super::row_path::row_path_of(records, *k))),
+                Reached::NoBody => self.bodiless.push_in((*k, super::row_path::row_path_of(records, *k))),
                 // A ctor is the language's: tabled as one, the build makes its value.
-                Reached::Ctor => self.ctors.push((*k, super::row_path::row_path_of(records, *k))),
+                Reached::Ctor => self.ctors.push_in((*k, super::row_path::row_path_of(records, *k))),
                 // A call on a parameter or `dyn` is resolved by the back half at the instance,
                 // to an impl fn the walk tabled (reach.rs `Instances`); the trait's fn itself is
                 // tabled as declared: the build reads its ABI at the call before resolving it.
-                Reached::AtInstance | Reached::AtObject => self.declared.push((*k, super::row_path::row_path_of(records, *k))),
+                Reached::AtInstance | Reached::AtObject => self.declared.push_in((*k, super::row_path::row_path_of(records, *k))),
                 Reached::Checked => {}
             }
         }
@@ -1131,16 +1177,17 @@ impl<'a, 'n> MakeState<'a, 'n> {
             for &item in c.callees.column::<1>() {
                 let of_trait = matches!(records.keys.origin(item), Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) if !records.store.impls.contains_key(container));
                 if of_trait && (with alloc = self.alloc { met.insert(item) }) {
-                    self.declared.push((item, super::row_path::row_path_of(records, item)));
+                    self.declared.push_in((item, super::row_path::row_path_of(records, item)));
                 }
             }
         }
         // If any test of a suite is entered through the report shim, table `Termination::report`
         // as a declared trait fn so whole-program builds can read its signature and ABI.
-        if let Some(report_fn) = self.termination_report_fn
-            && (with alloc = self.alloc { met.insert(report_fn) })
-        {
-            self.declared.push((report_fn, super::row_path::row_path_of(records, report_fn)));
+        if let Some(report_fn) = self.termination_report_fn {
+            let inserted = with alloc = self.alloc { met.insert(report_fn) };
+            if inserted {
+                self.declared.push_in((report_fn, super::row_path::row_path_of(records, report_fn)));
+            }
         }
         Ok(())
     }
@@ -1165,11 +1212,10 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 .chain(self.inline_specs.iter().map(|s| s.checked.types.view()));
             for v in views {
                 for n in v.nodes() {
-                    if let tc::PNode::Adt(k, _) = n
-                        && !records.store.adts.contains_key(k)
-                        && !given_up.contains(k)
-                    {
-                        with alloc = self.alloc { missing.push(*k); }
+                    if let tc::PNode::Adt(k, _) = n {
+                        if !records.store.adts.contains_key(k) && !given_up.contains(k) {
+                            with alloc = self.alloc { missing.push(*k); }
+                        }
                     }
                 }
             }
@@ -1198,7 +1244,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 let adt = fn_shown(records, k).into_boxed_str();
                 match self.left_out.as_deref_mut() {
                     Some(out) => {
-                        let cut = why.char_indices().nth(160).map_or(&*why, |(i, _)| &why[..i]);
+                        let cut = why.char_indices().nth(160).and_then(|(i, _)| why.get(..i)).unwrap_or(&why);
                         let class = format!("ADT row: {cut}").into_boxed_str();
                         self.left.insert(k, (&*class).into());
                         out.push((adt, LeftOut::named(class, Front2Refusal::AdtRow { adt: super::item_shown::refused(records, k), why })));
@@ -1256,22 +1302,22 @@ impl<'a, 'n> MakeState<'a, 'n> {
         self.edges = edges;
 
         let alloc = self.alloc;
-        let checked = core::mem::replace(&mut self.checked, blaze_own::Vec::new_in(alloc));
-        let inline_specs = core::mem::replace(&mut self.inline_specs, blaze_own::Vec::new_in(alloc));
+        let checked = core::mem::replace(&mut self.checked, OwnedVec::new_in(alloc));
+        let inline_specs = core::mem::replace(&mut self.inline_specs, OwnedVec::new_in(alloc));
         let census_bodies = census.bodies;
         // Each checked root's and each reached body's row path, or why none is built, in the
         // order they are lowered again below; `None`: a root that did not check.
-        let mut main_paths = blaze_own::Vec::with_capacity_in(self.mains.len(), alloc);
+        let mut main_paths = OwnedVec::with_capacity_in(self.mains.len(), alloc);
         for (m, c) in self.mains.iter().zip(checked.iter()) {
-            main_paths.push(c.as_ref().map(|_| super::row_path::row_path_of(records, m.owner)));
+            main_paths.push_in(c.as_ref().map(|_| super::row_path::row_path_of(records, m.owner)));
         }
-        let mut body_paths = blaze_own::Vec::with_capacity_in(census_bodies.len(), alloc);
+        let mut body_paths = OwnedVec::with_capacity_in(census_bodies.len(), alloc);
         for (b, _) in census_bodies.iter() {
-            body_paths.push(super::row_path::row_path_of(records, b.owner));
+            body_paths.push_in(super::row_path::row_path_of(records, b.owner));
         }
-        let mut spec_paths = blaze_own::Vec::with_capacity_in(inline_specs.len(), alloc);
+        let mut spec_paths = OwnedVec::with_capacity_in(inline_specs.len(), alloc);
         for s in inline_specs.iter() {
-            spec_paths.push(super::row_path::row_path_of(records, s.orig));
+            spec_paths.push_in(super::row_path::row_path_of(records, s.orig));
         }
         // One table for the back half, which reads every body and record from one: the
         // records' table, then each body lowered again into it in the order tabled. (A checked
@@ -1283,25 +1329,25 @@ impl<'a, 'n> MakeState<'a, 'n> {
         // A bodied fn is lowered again only when its row path is built; no path, or a body that
         // does not lower again, is that ONE fn's refusal (tabled.rs `lowered_row`), decided
         // where every fn's is (`left_out_or_stop`): a survey files it and goes on, a run stops.
-        let mut main = blaze_own::Vec::with_capacity_in(self.mains.len(), alloc);
-        for ((m, c), path) in self.mains.iter().zip(checked).zip(main_paths) {
+        let mut main = OwnedVec::with_capacity_in(self.mains.len(), alloc);
+        for ((m, c), path) in self.mains.iter().zip(checked.into_items()).zip(main_paths.into_items()) {
             let (Some(c), Some(path)) = (c, path) else { continue };
             match tabled::lowered_row(records.names, self.prepared, records.keys, records.store, m, &mut tys, path) {
-                Ok((body, path)) => main.push((body, c, path)),
+                Ok((body, path)) => main.push_in((body, c, path)),
                 Err((shown, refusal)) => tabled::left_out_or_stop(m.owner, shown, refusal, &mut self.left, self.left_out.as_deref_mut())?,
             }
         }
-        let mut bodies = blaze_own::Vec::with_capacity_in(census_bodies.len(), alloc);
-        for ((b, c), path) in census_bodies.into_iter().zip(body_paths) {
+        let mut bodies = OwnedVec::with_capacity_in(census_bodies.len(), alloc);
+        for ((b, c), path) in census_bodies.into_iter().zip(body_paths.into_items()) {
             match tabled::lowered_row(records.names, self.prepared, records.keys, records.store, &b, &mut tys, path) {
-                Ok((body, path)) => bodies.push((body, c, path)),
+                Ok((body, path)) => bodies.push_in((body, c, path)),
                 Err((shown, refusal)) => tabled::left_out_or_stop(b.owner, shown, refusal, &mut self.left, self.left_out.as_deref_mut())?,
             }
         }
-        let mut spec_lowered = blaze_own::Vec::with_capacity_in(inline_specs.len(), alloc);
-        for (s, path) in inline_specs.into_iter().zip(spec_paths) {
+        let mut spec_lowered = OwnedVec::with_capacity_in(inline_specs.len(), alloc);
+        for (s, path) in inline_specs.into_items().zip(spec_paths.into_items()) {
             match tabled::lowered_row(records.names, self.prepared, records.keys, records.store, &s.body, &mut tys, path) {
-                Ok((body, path)) => spec_lowered.push((s.orig, s.args, body, s.checked, path)),
+                Ok((body, path)) => spec_lowered.push_in((s.orig, s.args, body, s.checked, path)),
                 Err((shown, refusal)) => tabled::left_out_or_stop(s.spec_key, shown, refusal, &mut self.left, self.left_out.as_deref_mut())?,
             }
         }
@@ -1318,9 +1364,9 @@ impl<'a, 'n> MakeState<'a, 'n> {
     ) -> Result<(PortableTys<'static>, TabledProgram<'n>), Front2Refusal> {
         let ReloweredBodies { tys, main, bodies, spec_lowered } = relowered;
         let alloc = self.alloc;
-        let bodiless = core::mem::replace(&mut self.bodiless, blaze_own::Vec::new_in(alloc));
-        let ctors = core::mem::replace(&mut self.ctors, blaze_own::Vec::new_in(alloc));
-        let declared = core::mem::replace(&mut self.declared, blaze_own::Vec::new_in(alloc));
+        let bodiless = core::mem::replace(&mut self.bodiless, OwnedVec::new_in(alloc));
+        let ctors = core::mem::replace(&mut self.ctors, OwnedVec::new_in(alloc));
+        let declared = core::mem::replace(&mut self.declared, OwnedVec::new_in(alloc));
         // `main`'s program enters at row 0 (none when a survey left `main` out above); a
         // suite's rows are entered by the launcher, each by its test's row (program/suite.rs),
         // so it has no one entry.
@@ -1328,12 +1374,12 @@ impl<'a, 'n> MakeState<'a, 'n> {
         let g = Global;
         let mut fns = Vec::with_capacity_in(main.len() + bodies.len() + bodiless.len(), g);
         let mut by_key = HashMap::new_in(g);
-        let all = main.into_iter().chain(bodies);
-        let mut inline_for_specs = blaze_own::Vec::with_capacity_in(spec_lowered.len(), alloc);
+        let all = main.into_items().chain(bodies.into_items());
+        let mut inline_for_specs = OwnedVec::with_capacity_in(spec_lowered.len(), alloc);
         let bodied = all.map(|(body, checked, path)| (body.owner, Some((body, checked)), Ok(path), false, None));
-        let bodiless = bodiless.into_iter().map(|(k, path)| (k, None, path, false, None));
-        let declared = declared.into_iter().map(|(k, path)| (k, None, path, true, None));
-        let specs = spec_lowered.into_iter().map(|(orig, args, body, checked, path)| {
+        let bodiless = bodiless.into_items().map(|(k, path)| (k, None, path, false, None));
+        let declared = declared.into_items().map(|(k, path)| (k, None, path, true, None));
+        let specs = spec_lowered.into_items().map(|(orig, args, body, checked, path)| {
             (body.owner, Some((body, checked)), Ok(path), false, Some((orig, args)))
         });
         let rows = bodied.chain(bodiless).chain(declared).chain(specs);
@@ -1341,7 +1387,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
             match tabled::table_one(names, &front.keys, store, front.index.scope(), key, body, path, of_trait) {
                 tabled::Verdict::Tabled(row) => {
                     if let Some((orig, args)) = spec {
-                        inline_for_specs.push(super::inline_for::SpecRow { orig, args, row: fns.len() });
+                        inline_for_specs.push_in(super::inline_for::SpecRow { orig, args, row: fns.len() });
                     }
                     by_key.insert(key, fns.len());
                     fns.push(row);
@@ -1355,7 +1401,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 }
             }
         }
-        for (key, path) in ctors {
+        for (key, path) in ctors.into_items() {
             let path = match path {
                 Ok(path) => path,
                 Err(no) => {
@@ -1475,7 +1521,7 @@ impl<'n> Front2Program<'n> {
                 }
             }
             let own = lib.and_then(|lib| names.crate_of(lib)) == Some(0);
-            if own && found.is_none_or(|(least, _)| key < least) {
+            if own && found.map_or(true, |(least, _)| key < least) {
                 found = Some((key, &**why));
             }
         }
@@ -1485,7 +1531,7 @@ impl<'n> Front2Program<'n> {
                 Some(of) => format!("{of}::{name}").into_boxed_str(),
                 None => Box::from(&**name),
             },
-            _ => self.item_named(key).unwrap_or_else(|| format!("{:#x}", key.0).into_boxed_str()),
+            Some(Origin::Item(_)) | None => self.item_named(key).unwrap_or_else(|| format!("{:#x}", key.0).into_boxed_str()),
         };
         Some((shown, Box::from(why)))
     }
@@ -1539,7 +1585,10 @@ impl<'n> Front2Program<'n> {
                             mod_rs: None,
                         });
                     }
-                    _ => {}
+                    blaze_scope::task::WalkNote::BothFiles { .. }
+                    | blaze_scope::task::WalkNote::TooManyModules { .. }
+                    | blaze_scope::task::WalkNote::PathValueRefused { .. }
+                    | blaze_scope::task::WalkNote::UnstableCfgVersion { .. } => {}
                 }
             }
         }
@@ -1551,6 +1600,23 @@ impl<'n> Front2Program<'n> {
             Starts::Tests(keys) | Starts::Within { roots: keys, .. } => super::linked::Linked::of_keys(names, keys, alloc),
         }
         .map_err(|e| Front2Refusal::Front(super::FrontError::Roots(e)))?;
+        // A rejected item expansion leaves no invocation for reachability to visit.
+        // Include test roots and dependencies, but exclude unrelated workspace crates.
+        use blaze_scope::resolve::{ExpandNote, NamesNote};
+        for krate in linked.crates() {
+            for note in names.notes(krate) {
+                if let NamesNote::Expand {
+                    call,
+                    note: ExpandNote::Expand {
+                        macro_name,
+                        error: error @ blaze_expand::ExpandError::MacrosForbiddenInBlazeEdition { .. },
+                    },
+                    ..
+                } = note {
+                    return Err(Front2Refusal::ItemMacro { call: *call, name: (*macro_name).into(), error: *error });
+                }
+            }
+        }
         let mut front = Front2::for_program_in(names, frame, user, &linked, alloc).map_err(Front2Refusal::Front)?;
         // Made before the roots: a Rust program's start reads `main`'s head (start.rs).
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
@@ -1564,21 +1630,21 @@ impl<'n> Front2Program<'n> {
             prepared,
             left_out,
             alloc,
-            roots: blaze_own::Vec::new_in(alloc),
+            roots: OwnedVec::new_in(alloc),
             start2: None,
             tests: false,
-            mains: blaze_own::Vec::new_in(alloc),
-            checked: blaze_own::Vec::new_in(alloc),
+            mains: OwnedVec::new_in(alloc),
+            checked: OwnedVec::new_in(alloc),
             recipes: Vec::new_in(g),
             shapes: Vec::new_in(g),
-            also: blaze_own::Vec::new_in(alloc),
+            also: OwnedVec::new_in(alloc),
             termination_report_fn: None,
-            inline_specs: blaze_own::Vec::new_in(alloc),
+            inline_specs: OwnedVec::new_in(alloc),
             reached_by_crate: Vec::new_in(g),
             edges: Vec::new_in(g),
-            bodiless: blaze_own::Vec::new_in(alloc),
-            ctors: blaze_own::Vec::new_in(alloc),
-            declared: blaze_own::Vec::new_in(alloc),
+            bodiless: OwnedVec::new_in(alloc),
+            ctors: OwnedVec::new_in(alloc),
+            declared: OwnedVec::new_in(alloc),
             left: HashMap::new_in(g),
         };
         state.resolve_start_roots(names, starts, &mut store, &mut front.keys)?;
@@ -1626,8 +1692,11 @@ impl<'n> Front2Program<'n> {
     /// with no body, or a body whose spelling cannot be made, has no world: the question is the
     /// world's own refusal naming the fn, and only the instance that asked it is refused.
     fn in_world<T>(&self, i: usize, f: impl FnOnce(&BodyWorld<'_, 'n>) -> T) -> Result<T, ResolveError> {
-        let key = self.fns[i].key;
-        let Some(body) = self.fns[i].body.as_ref() else {
+        let row = self.fns.get(i).ok_or(ResolveError::Check(tc::CheckError::Malformed(tc::Malformed::List {
+            column: "front2 function rows", start: u32::try_from(i).unwrap_or(u32::MAX), len: 1,
+        })))?;
+        let key = row.key;
+        let Some(body) = row.body.as_ref() else {
             return super::world_items::ctor_world(self.front.names, &self.front.keys, &self.front.index, &self.store, self.buckets.as_ref(), key, &self.asked, &self.asked_gaps, f);
         };
         let view = body.lowered.view();
@@ -1721,10 +1790,10 @@ pub fn start_of<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'n
 /// `alloc` holds the candidate lists and each signature's lowering for the call.
 fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'n>) -> Result<Option<super::start::Entry2>, Front2Refusal> {
     // Crate 0's fn rows, in key order (both sources list by key).
-    let mut fns: Vec<LibKey, Alloc<'n>> = Vec::new_in(alloc);
+    let mut fns: OwnedVec<'n, LibKey> = OwnedVec::new_in(alloc);
     let listed = names.each_item(0, &mut |key, _module| {
         if names.kind_of_item(key) == Some(blaze_surface::ItemKind::Function) {
-            fns.push(key);
+            fns.push_in(key);
         }
     });
     if !listed {
@@ -1745,7 +1814,7 @@ fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<
         let rank = match export.as_deref() {
             Some(HOSTED_START) => 0,
             Some("main") => 1,
-            _ => continue,
+            Some(_) | None => continue,
         };
         // Never a foreign fn (an `extern` block's): asked only of an exported candidate, so
         // the program's other fns ask nothing more of the record.
@@ -1902,8 +1971,7 @@ pub fn parse_linkage(meta: blaze_zir::body::AttrMeta, args: &str) -> Result<Link
     };
     // Fast zero-allocation path for plain unescaped string literals (`"external"`, `"weak"`, ..).
     if let Some(inner) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-        && !inner.contains('\\')
-        && !inner.contains('"')
+        .filter(|inner| !inner.contains('\\') && !inner.contains('"'))
     {
         return match_name(inner);
     }
@@ -1944,11 +2012,11 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
     let edition = names.edition_of(krate).ok_or_else(|| refuse(format!("crate {krate}'s edition is not read")))?;
     let extensions = names.blaze_extensions(krate);
     let sig = blaze_zir::body::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), scratch)
-        .map_err(|_| refuse(String::from("its signature needs a `cfg` the crate does not answer")))?;
+        .map_err(|need| refuse(format!("its signature needs a `cfg` the crate does not answer: {need:?}")))?;
     let v = sig.view();
     // A body (`{ .. }`, not `;`) is the signature lowering's own flag (blaze-zir machine.rs
     // `sig::HAS_BODY`), as the frozen fn head's qualifiers read by const_fn_fact.rs.
-    let has_body = v.head[head::FLAGS] & blaze_zir::body::machine::sig::HAS_BODY != 0;
+    let has_body = *v.head.get(head::FLAGS).ok_or_else(|| refuse(String::from("missing signature flags")))? & blaze_zir::body::machine::sig::HAS_BODY != 0;
     let intrinsic_declared = super::intrinsic_rule::Declared { has_body, must_be_overridden: false };
     let mut out = Symbols { export: None, link_name: None, intrinsic: false, intrinsic_declared, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), extern_weak: false };
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
@@ -2041,7 +2109,9 @@ pub(super) fn foreign_static_symbol<'n, S: super::source::NamesSource<'n>>(names
         None if store.locals.head(k).is_some() => false,
         None => {
             let lib = keys.library_in(names, k).ok_or_else(|| Box::<str>::from("no library key: the static is no item the names hold"))?;
-            let (_, block) = placed(names, lib).map_err(|_| Box::<str>::from("the names source did not answer whether an `extern` block declares it (`extern_abi`)"))?;
+            let (_, block) = placed(names, lib).map_err(|missing| {
+                format!("the names source did not answer whether an `extern` block declares it (`extern_abi`): {:x}", missing.key).into_boxed_str()
+            })?;
             block.is_some()
         }
     };
@@ -2077,7 +2147,7 @@ pub(super) fn projection_why<P: crate::seam::FrontEnd>(program: &P, trait_: Item
         Some(Ok(tc::PNode::Adt(k, _))) => program.item_named(k).map_or_else(|| format!("ADT {:#x}", k.0), |p| format!("`{p}`")),
         Some(Ok(n)) => {
             let d = format!("{n:?}");
-            String::from(&d[..d.find(['(', ' ', '{']).unwrap_or(d.len())])
+            String::from(d.split(['(', ' ', '{']).next().unwrap_or(&d))
         }
         Some(Err(_)) | None => String::from("(no Self)"),
     };
@@ -2110,24 +2180,28 @@ pub struct Unplaced {
 /// which the program keeps them in while it holds the body (the store's `tys.alloc()`).
 fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Literals, Front2Refusal> {
     let view = body.lowered.view();
-    let t = &body.typeck;
+    let t = body.typeck.view(PTys::EMPTY);
     let templates = super::fmt_template::templates(body, alloc).map_err(|u| Front2Refusal::Literal {
         function: path.into(),
         what: "a `format_args!` whose lowering's rows (expression, `FormatArgs`, pieces or their text) the view does not hold",
         // `u.expr` is an index of `t.exprs`, which `expr_ranges` parallels (as below).
-        range: t.expr_ranges[u.expr.0 as usize],
+        range: t.expr_ranges.get(u.expr.ix()).copied().unwrap_or(tc::Range { start: 0, end: 0 }),
     })?;
     let mut out = Literals { templates, ..Literals::new(alloc) };
     for (e, x) in t.exprs.iter().enumerate() {
         let tc::Expr::Lit(lit) = x else { continue };
-        let id = ExprId(e as u32);
-        let range = t.expr_ranges[e];
+        let range = *t.expr_ranges.get(e).ok_or_else(|| Front2Refusal::Literal {
+            function: path.into(), what: "a missing literal expr range", range: tc::Range { start: 0, end: 0 },
+        })?;
         let refuse = |what| Front2Refusal::Literal { function: path.into(), what, range };
+        let id = t.source_expr(ExprId(u32::try_from(e).map_err(|_| refuse("a literal expr index exceeding u32"))?));
         let text = view.expr_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or_else(|| refuse("a literal whose text the lowering does not hold"))?;
-        let start = out.texts.text.len() as u32;
+        let start = u32::try_from(out.texts.text.len()).map_err(|_| refuse("literal text exceeding u32"))?;
+        let end = start.checked_add(u32::try_from(text.len()).map_err(|_| refuse("literal text exceeding u32"))?)
+            .ok_or_else(|| refuse("literal text exceeding u32"))?;
         out.texts.text.push_str(text);
         out.texts.exprs.push(id);
-        out.texts.expr_ranges.push(tc::Range { start, end: out.texts.text.len() as u32 });
+        out.texts.expr_ranges.push(tc::Range { start, end });
         match lit {
             tc::Lit::Str | tc::Lit::ByteStr(_) => {
                 let bytes = string_bytes(text, alloc).ok_or_else(|| refuse("this escape in a string literal"))?;
@@ -2151,14 +2225,18 @@ fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Litera
     }
     for (p, x) in t.pats.iter().enumerate() {
         let (tc::Pat::Lit(lit) | tc::Pat::NegLit(lit)) = x else { continue };
-        let id = PatId(p as u32);
-        let range = t.pat_ranges[p];
+        let range = *t.pat_ranges.get(p).ok_or_else(|| Front2Refusal::Literal {
+            function: path.into(), what: "a missing literal pat range", range: tc::Range { start: 0, end: 0 },
+        })?;
         let refuse = |what| Front2Refusal::Literal { function: path.into(), what, range };
+        let id = t.source_pat(PatId(u32::try_from(p).map_err(|_| refuse("a literal pat index exceeding u32"))?));
         let text = view.pat_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or_else(|| refuse("a literal pattern whose text the lowering does not hold"))?;
-        let start = out.texts.text.len() as u32;
+        let start = u32::try_from(out.texts.text.len()).map_err(|_| refuse("literal text exceeding u32"))?;
+        let end = start.checked_add(u32::try_from(text.len()).map_err(|_| refuse("literal text exceeding u32"))?)
+            .ok_or_else(|| refuse("literal text exceeding u32"))?;
         out.texts.text.push_str(text);
         out.texts.pats.push(id);
-        out.texts.pat_ranges.push(tc::Range { start, end: out.texts.text.len() as u32 });
+        out.texts.pat_ranges.push(tc::Range { start, end });
         match lit {
             tc::Lit::Int(_) | tc::Lit::Char => {
                 out.int_pats.push((id, int_value(text).ok_or_else(|| refuse("this literal pattern"))?));
@@ -2193,36 +2271,30 @@ impl FrontEnd for Front2Program<'_> {
     /// A fn with its body is `Free` (the back half tells apart only ctors, foreign fns, consts
     /// and statics; a member's container index is the old front's and asked by nothing), one
     /// without is `Foreign`.
-    fn function(&self, i: usize) -> FnFacts<'_> {
-        let f = &self.fns[i];
-        FnFacts {
+    fn function(&self, i: usize) -> Option<FnFacts<'_>> {
+        let f = self.fns.get(i)?;
+        let head = self.store.fns.get(&f.key);
+        Some(FnFacts {
             key: f.key,
             path: &f.path,
             at: f.at,
-            text: self.store.fns.get(&f.key).map_or("", |h| h.text),
+            text: head.map_or("", |h| h.text),
             kind: f.kind,
             abi: f.abi,
             symbol: &f.symbol,
             export: f.export.as_deref(),
             body: f.body.as_ref().map(|b| (&*b.typeck, &f.lits.texts)),
-            const_fn: false,
+            const_fn: head.is_some_and(|h| h.front_function().is_const_fn),
             condition: false,
-        }
+        })
     }
 
-    fn c_variadic(&self, key: ItemKey) -> Option<u32> {
-        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics: _ } =
-            self.store.fns.get(&key)?.sig_meta();
-        c_variadic
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+        super::const_fn_fact::call_decision(self.front.names, &self.store, caller, callee)
     }
 
-    fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
-        let blaze_build::FnSigMeta { c_variadic: _, legacy_const_generics } = self
-            .store
-            .fns
-            .get(&key)
-            .map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta());
-        legacy_const_generics
+    fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
+        self.store.fns.get(&key).map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta())
     }
 
     /// A tabled fn's row holds its ABI; any other fn's is read from its head (head_abi.rs):
@@ -2237,7 +2309,7 @@ impl FrontEnd for Front2Program<'_> {
         let key = super::alloc_shim::bound(self.front.names, &self.front.index, &self.store, key, self.store.tys.alloc())
             .or_else(|| lazy::seam_rules::export_binding(self.front.names, &self.front.keys, &self.store, self.front.index.scope(), key, || Ok(())).ok().flatten())
             .unwrap_or(key);
-        let tabled = self.by_key.get(&key).map(|&i| self.fns[i].abi);
+        let tabled = self.by_key.get(&key).and_then(|&i| self.fns.get(i)).map(|row| row.abi);
         lazy::seam_rules::fn_abi(tabled, self.front.names, &self.store, key)
     }
 
@@ -2246,7 +2318,7 @@ impl FrontEnd for Front2Program<'_> {
     }
 
     fn impl_header_text(&self, i: usize) -> Option<&str> {
-        let owner = self.fns[i].key;
+        let owner = self.fns.get(i)?.key;
         let container = self.store.fns.get(&owner)?.container?;
         if !self.store.impls.contains_key(&container) {
             return None;
@@ -2315,9 +2387,12 @@ impl FrontEnd for Front2Program<'_> {
     /// The fills the instance questions' worlds noted, made as the body check makes its own
     /// (check.rs `make_all`).
     fn make_asked(&mut self, i: usize) -> Result<bool, crate::run::RunError> {
+        let row = self.fns.get(i).ok_or_else(|| crate::run::RunError::Front2(Front2Refusal::NoHead {
+            function: format!("function row {i}").into_boxed_str(),
+        }))?;
         let fills = core::mem::replace(self.asked.get_mut(), Vec::new_in(Global));
         let mut gaps = core::mem::replace(self.asked_gaps.get_mut(), Vec::new_in(Global));
-        let owner = self.fns[i].key;
+        let owner = row.key;
         if fills.is_empty() {
             // As the lazy program's: a refused answer is the instance's refusal by name.
             if gaps.is_empty() {
@@ -2325,7 +2400,7 @@ impl FrontEnd for Front2Program<'_> {
             }
             gaps.sort_unstable_by_key(|g| format!("{g:?}"));
             gaps.dedup_by_key(|g| format!("{g:?}"));
-            return Err(crate::run::RunError::Front2(Front2Refusal::Asked { function: self.fns[i].path.clone(), error: CheckFail::Gap { owner, gaps } }));
+            return Err(crate::run::RunError::Front2(Front2Refusal::Asked { function: row.path.clone(), error: CheckFail::Gap { owner, gaps } }));
         }
         // With the evaluator the program keeps, as the lazy program's `make_asked` (its
         // comment says why: a head these fills make may name a constant).
@@ -2339,19 +2414,19 @@ impl FrontEnd for Front2Program<'_> {
             consts: Some((&mut self.consts, self.prepared)),
         };
         super::check::make_all(&mut records, fills, owner)
-            .map_err(|error| crate::run::RunError::Front2(Front2Refusal::Asked { function: self.fns[i].path.clone(), error }))?;
+            .map_err(|error| crate::run::RunError::Front2(Front2Refusal::Asked { function: row.path.clone(), error }))?;
         Ok(true)
     }
 
     /// Every tabled fn's head is in the store (`new` refuses one without).
-    fn sig(&self, i: usize) -> FnSig<'_> {
-        let key = self.fns[i].key;
+    fn sig(&self, i: usize) -> Option<FnSig<'_>> {
+        let key = self.fns.get(i)?.key;
         // A ctor: a safe Rust fn from its fields to its type, generic over the type's params.
         if let Some(c) = self.store.ctors.get(&key) {
-            return c.fn_sig(self.tys.view());
+            return Some(c.fn_sig(self.tys.view()));
         }
-        let f = &self.store.fns[&key];
-        f.fn_sig(self.store.fn_output(key).unwrap_or(f.output), self.tys.view())
+        let f = self.store.fns.get(&key)?;
+        Some(f.fn_sig(self.store.fn_output(key).unwrap_or(f.output), self.tys.view()))
     }
 
     fn fn_index(&self, key: ItemKey) -> Option<usize> {
@@ -2382,7 +2457,7 @@ impl FrontEnd for Front2Program<'_> {
     /// The digest filed in the store when fn `i`'s body was checked: its `Checked` holds no
     /// list (front2 body_reads.rs).
     fn body_reads(&self, i: usize, _checked: &Checked<'static>) -> Option<super::body_reads::ReadsDigest> {
-        self.store.reads.get(self.fns[i].key)
+        self.store.reads.get(self.fns.get(i)?.key)
     }
 
     /// Each body was checked once, in `new` (rule 77); this hands the results over.
@@ -2405,7 +2480,10 @@ impl FrontEnd for Front2Program<'_> {
     /// only this body here, and this table goes when it is tested equal.
     fn check_one(&mut self, key: ItemKey) -> Result<Option<(usize, Checked<'static>)>, crate::run::RunError> {
         let Some(i) = self.by_key.get(&key).copied() else { return Ok(None) };
-        Ok(self.fns[i].checked.take().map(|done| (i, done)))
+        let row = self.fns.get_mut(i).ok_or_else(|| crate::run::RunError::Front2(Front2Refusal::NoHead {
+            function: format!("{key:?} at row {i}").into_boxed_str(),
+        }))?;
+        Ok(row.checked.take().map(|done| (i, done)))
     }
 
     fn fn_lang(&self, l: FnLang) -> Option<ItemKey> {
@@ -2459,13 +2537,13 @@ impl FrontEnd for Front2Program<'_> {
         drop_with_trait: ItemKey,
         shape: tc::Shape,
         alloc: Alloc<'a>,
-    ) -> Result<blaze_own::Vec<super::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+    ) -> Result<OwnedVec<'a, super::drop_with::ImplPattern>, ResolveError> {
         let keys = self.in_world(i, |w| tc::drop_with_impls(w, drop_with_trait, shape, alloc))??;
         let tys = self.store.tys.view();
-        let mut out = blaze_own::Vec::with_capacity_in(keys.len(), alloc);
+        let mut out = OwnedVec::with_capacity_in(keys.len(), alloc);
         for &imp in keys.iter() {
             if let Some(h) = self.store.impls.get(&imp) {
-                let clauses = self.store.preds.get(&imp).map_or(&[][..], |p| p.clauses.as_slice());
+                let clauses = self.store.preds.get(&imp).map_or(&[] as &[tc::PClause], |p| p.clauses.as_slice());
                 if let Some(pat) = super::drop_with::extract_pattern(
                     drop_with_trait,
                     tys,
@@ -2474,7 +2552,7 @@ impl FrontEnd for Front2Program<'_> {
                     h.trait_args,
                     clauses,
                 ) {
-                    out.push(pat);
+                    out.push_in(pat);
                 }
             }
         }
@@ -2491,15 +2569,17 @@ impl FrontEnd for Front2Program<'_> {
 
     /// By the library's `#[lang]` table, as [`super::langs::find`] reads a marked item.
     fn lang_named(&self, name: &str) -> Option<ItemKey> {
-        self.front.index.lang(name).map(|lib| self.front.keys.file_asked_key(self.front.names, lib))
+        let lib = self.front.index.lang(name)?;
+        self.front.keys.file_asked_key(self.front.names, lib).ok()
     }
 
     /// The Rust start the program was made with (start.rs [`super::start::Entry2::Rust`]);
     /// `None` for every other start, and for a test unit's suite (no start).
     fn rust_start(&self) -> Option<&super::start::RustStart> {
+        use super::start::Entry2;
         match &self.start {
-            Some(super::start::Entry2::Rust(s)) => Some(s),
-            _ => None,
+            Some(Entry2::Rust(s)) => Some(s),
+            Some(Entry2::Hosted(_) | Entry2::CMain(_) | Entry2::Direct(_)) | None => None,
         }
     }
 
@@ -2538,12 +2618,13 @@ impl FrontEnd for Front2Program<'_> {
 
     fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
         let row = self.fn_index(method)?;
-        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+        if !matches!(self.function(row)?.kind, FnKind::Trait(_)) {
             return None;
         }
         match self.front.keys.origin(method) {
             Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) => Some(*container),
-            _ => None,
+            Some(super::keys::Origin::Member { kind: MemberKind::Const | MemberKind::Type | MemberKind::Ctor | MemberKind::Anon, .. })
+            | Some(super::keys::Origin::Item(_)) | None => None,
         }
     }
 
@@ -2622,23 +2703,23 @@ impl FrontEnd for Front2Program<'_> {
     }
 
     fn int_lit(&self, owner: ItemKey, e: ExprId) -> Option<u128> {
-        let s = &self.fns[self.fn_index(owner)?].lits.ints;
-        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().map(|i| s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.ints;
+        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1)
     }
 
     fn int_pat(&self, owner: ItemKey, p: PatId) -> Option<u128> {
-        let s = &self.fns[self.fn_index(owner)?].lits.int_pats;
-        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().map(|i| s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.int_pats;
+        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1)
     }
 
     fn string(&self, owner: ItemKey, e: ExprId) -> Option<&[u8]> {
-        let s = &self.fns[self.fn_index(owner)?].lits.strings;
-        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().map(|i| &*s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.strings;
+        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| &*row.1)
     }
 
     fn format_template(&self, owner: ItemKey, e: ExprId) -> Option<&[blaze_build::FmtPiece<'_>]> {
-        let s = &self.fns[self.fn_index(owner)?].lits.templates;
-        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().map(|i| s[i].1.pieces())
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.templates;
+        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1.pieces())
     }
 
     /// Core's `#[lang = "format_argument"] pub struct Argument<'a>` (library/core/src/fmt/rt.rs).
@@ -2654,18 +2735,18 @@ impl FrontEnd for Front2Program<'_> {
     }
 
     fn float_lit(&self, owner: ItemKey, e: ExprId) -> Option<(u64, u32)> {
-        let s = &self.fns[self.fn_index(owner)?].lits.floats;
-        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().map(|i| s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.floats;
+        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1)
     }
 
     fn float_pat(&self, owner: ItemKey, p: PatId) -> Option<(u64, u32)> {
-        let s = &self.fns[self.fn_index(owner)?].lits.float_pats;
-        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().map(|i| s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.float_pats;
+        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1)
     }
 
     fn str_pat(&self, owner: ItemKey, p: PatId) -> Option<&[u8]> {
-        let s = &self.fns[self.fn_index(owner)?].lits.str_pats;
-        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().map(|i| &*s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.str_pats;
+        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| &*row.1)
     }
 
     /// In the first tabled body's world: selection and the projection step read the impls and
@@ -2685,7 +2766,7 @@ impl FrontEnd for Front2Program<'_> {
 
     fn const_record(&self, item: ItemKey) -> Option<&DataRecord<Global>> {
         let at = self.const_values.binary_search_by_key(&item, |(k, _)| *k).ok()?;
-        Some(&self.const_values[at].1)
+        Some(&self.const_values.get(at)?.1)
     }
 
     /// `need` at ground `args` (types of `from`) by the evaluator the program kept: a constant
@@ -2844,18 +2925,21 @@ impl FrontEnd for Front2Program<'_> {
     /// No row: `Missing`, never `None` (which numbers the variants by index).
     fn discriminant(&self, adt: ItemKey, variant: u32) -> Result<Option<i128>, blaze_build::layout::Missing> {
         let row = self.store.adts.get(&adt).ok_or(blaze_build::layout::Missing { item: adt })?;
-        Ok(row.discrs.get(variant as usize).copied())
+        Ok(usize::try_from(variant).ok().and_then(|index| row.discrs.as_slice().get(index)).copied())
     }
 
     fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)> {
         let adt = self.store.ctors.get(&key)?.adt;
         let variant = self.store.adts.get(&adt)?.variants.iter().position(|v| v.key == key)?;
-        Some((adt, variant as u32))
+        Some((adt, u32::try_from(variant).ok()?))
     }
 
-    /// The item's key and text, as the old front's `code_of`.
-    fn code_of(&self, i: usize) -> ContentId {
-        let owner = self.fns[i].key;
+    fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled> {
+        crate::front2::consts::item_verification(self.front.names, key)
+    }
+
+    fn code_of(&self, i: usize) -> Option<ContentId> {
+        let owner = self.fns.get(i)?.key;
         // The evaluator's identity (consts.rs `item_code_id`): a static's fn pointer keys its
         // instance by it, and the run finds that fn's slot by the same key.
         // Its text as the evaluator reads it: a local item's kept text, a library item's own.
@@ -2865,7 +2949,7 @@ impl FrontEnd for Front2Program<'_> {
             (None, Some(lib)) => self.front.names.item_text(lib).map(|t| t.text),
             (None, None) => self.store.fns.get(&owner).map(|h| h.text),
         };
-        super::consts::item_code_id(owner, text)
+        Some(super::consts::item_code_id(self.front.names, owner, text))
     }
 }
 
@@ -2896,6 +2980,69 @@ mod object_const_tests {
     use crate::refusal::SourceFile;
     use crate::seam::FrontEnd;
 
+    #[test]
+    fn lazy_check_publishes_only_runtime_calls_and_source_literals() {
+        const SOURCE: &str = r#"#![feature(blaze_verify)]
+spec fn model() -> u32 { 13u32 }
+proof fn lemma() {}
+fn main() {
+    ghost let snapshot = model();
+    proof { lemma(); }
+    let _ = 42u32;
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let toolchain = fixture_toolchain();
+        let files = [("/verify/src/main.rs".to_owned(), SOURCE.to_owned())];
+        let user = UserCrate {
+            name: "verify", dir: "/verify/", root: "/verify/src/main.rs", files: &files,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
+            panic: blaze_build::Panic::Unwind,
+        };
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = crate::must_ok(Inputs::new(&user, &toolchain), "fixture crate");
+        let crates = inputs.crates();
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let key = |name: &str| -> blaze_typeck::ItemKey {
+            crate::must_some(names.items(0)
+                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item))), "fixture item")
+        };
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, None, alloc), "lazy program");
+        let main = key("main");
+        let (row, checked) = crate::must_some(crate::must_ok(lazy.check_one(main), "check main"), "runtime body");
+        let absent = lazy.fn_count();
+        assert!(lazy.function(absent).is_none());
+        assert!(lazy.sig(absent).is_none());
+        assert!(lazy.code_of(absent).is_none());
+        let (body, _) = crate::must_some(lazy.function(row).and_then(|facts| facts.body), "published body");
+        let view = body.view(blaze_typeck::PTys::EMPTY);
+        assert!(blaze_typeck::CheckedExecBody::from_published(&view, &checked).is_some());
+        assert!(checked.callees.is_empty());
+        let literal = crate::must_some(view.exprs.iter().position(|e| matches!(e, blaze_typeck::Expr::Lit(_))), "runtime literal");
+        let literal = crate::must_ok(u32::try_from(literal), "fixture literal index");
+        let source = view.source_expr(blaze_typeck::ExprId(literal));
+        assert!(source.0 > literal);
+        assert_eq!(lazy.int_lit(main, source), Some(42));
+
+        // A cache hit reconstructs the same runtime nodes from the original syntax.
+        let mut replay = crate::must_ok(LazyProgram::new(&names, &frame, &sources, None, alloc), "replay program");
+        let bytes = crate::must_ok(blaze_typeck::checked_record::encode(&checked, alloc), "encode runtime check");
+        let mut records = super::lazy::typed::Given {
+            key: main,
+            got: Some(Ok(crate::must_ok(blaze_typeck::checked_record::decode(&bytes, alloc), "decode runtime check"))),
+        };
+        let (restored, columns) = crate::must_some(crate::must_ok(replay.check_one_typed(main, &mut records), "replay"), "runtime body");
+        let (rebuilt, _) = crate::must_some(replay.function(restored).and_then(|facts| facts.body), "rebuilt body");
+        assert_eq!(rebuilt.source_exprs.as_slice(), view.source_exprs);
+        assert_eq!(columns.expr_ty.as_slice(), checked.expr_ty.as_slice());
+        assert_eq!(replay.int_lit(main, source), Some(42));
+        for name in ["model", "lemma"] {
+            assert!(crate::must_ok(lazy.check_one(key(name)), "check verification body").is_none());
+        }
+    }
+
     /// `object_tables` must evaluate const expressions inside trait member signatures (such as
     /// `BlobStore::get_cells` returning a fixed-size `[u8; BYTES_PER_CELL]` alias) instead of
     /// refusing with `NeedConst`.
@@ -2925,29 +3072,48 @@ fn main() {
     let _ = read(&d);
 }
 "#;
+        with_object_table(SOURCE, "BlobLike", |lazy, key| {
+            assert!(lazy.object_trait(key).is_some(), "BlobLike object trait must be available");
+        });
+    }
+
+    #[test]
+    fn object_shape_hashes_supertrait_arguments_in_the_dag_domain() {
+        let source = "pub trait Parent<T> {} pub trait Child: Parent<bool> { type Value; } fn main() {}";
+        with_object_table(source, "Child", |lazy, key| {
+            let child = crate::must_some(lazy.object_trait(key), "Child table");
+            assert!(child.methods.is_empty(), "an associated type occupies no method slot");
+            let [edge] = child.supers else { panic!("expected one supertrait") };
+            let parent = crate::must_some(lazy.object_trait(edge.trait_), "Parent table");
+            let mut expected = blaze_ids::Hasher::new("blaze-ladder front2 object trait 5");
+            expected.update(&key.0.to_le_bytes()).update(&edge.trait_.0.to_le_bytes())
+                .update(&parent.shape.0).update(&1u32.to_le_bytes());
+            // Pin the term encoding independently of the writer: DAG v1, Bool, end.
+            expected.part(&[255]).part(&[0]).part(&[254]);
+            assert_eq!(child.shape, expected.finish());
+        });
+    }
+
+    fn with_object_table(source: &str, name: &str, verify: impl FnOnce(&LazyProgram<'_>, blaze_typeck::ItemKey)) {
         let alloc = blaze_own::testing::heap().alloc();
         let tc = fixture_toolchain();
-        let files = [("/obj_const/src/main.rs".to_owned(), SOURCE.to_owned())];
+        let files = [("/obj_const/src/main.rs".to_owned(), source.to_owned())];
         let user = UserCrate {
             name: "obj_const", dir: "/obj_const/", root: "/obj_const/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
-        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-        let trait_key = names
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: source }];
+        let trait_key = crate::must_some(names
             .items(0)
-            .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("BlobLike")).then_some(checker_of(item)))
-            .expect("fixture `BlobLike`");
-        let mut lazy = LazyProgram::new(&names, &frame, &sources, None, alloc).expect("lazy program");
-        assert!(
-            lazy.object_table(trait_key).expect("trait object with const-sized member signature must build cleanly"),
-            "object_table must build and cache BlobLike"
-        );
-        assert!(lazy.object_trait(trait_key).is_some(), "BlobLike object trait must be available");
+            .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item))), "fixture trait");
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, None, alloc), "lazy program");
+        assert!(crate::must_ok(lazy.object_table(trait_key), "build trait object table"), "object_table must build and cache {name}");
+        verify(&lazy, trait_key);
     }
 
     fn resolve_with_fills<F: FrontEnd>(
@@ -2961,7 +3127,7 @@ fn main() {
             match lazy.resolve(anchor_row, item, args, ground) {
                 Ok((resolved, _)) => return resolved,
                 Err(blaze_typeck::ResolveError::Missing(_)) => {
-                    assert!(lazy.make_asked(anchor_row).expect("make_asked"), "expected fills for {item:?}");
+                    assert!(crate::must_ok(lazy.make_asked(anchor_row), "make_asked"), "expected fills for {item:?}");
                 }
                 Err(other) => panic!("unexpected resolve error for {item:?}: {other:?}"),
             }
@@ -3008,10 +3174,10 @@ pub mod prelude {
         pub use crate::ops::Drop;
     }
     pub mod rust_2021 {
-        pub use super::v1::*;
+        pub use super::v1::{Drop, Sized};
     }
     pub mod rust_2024 {
-        pub use super::v1::*;
+        pub use super::v1::{Drop, Sized};
     }
 }
 "#;
@@ -3071,9 +3237,9 @@ pub fn anchor() {}
         let crates = [mk("app", "/app/lib.rs", &[("core", 1)]), mk("core", "/core/lib.rs", &[])];
         let sysroot = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
         let alloc = blaze_own::testing::heap().alloc();
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let names = resolve_crates(&crates, sysroot, &MiniTexts, &Serial, erased.bump()).expect("resolve mini crates");
+        let names = crate::must_ok(resolve_crates(&crates, sysroot, &MiniTexts, &Serial, erased.bump()), "resolve mini crates");
         let sources = [SourceFile { path: "lib.rs", text: APP }];
 
         let find_item = |target: &str| {
@@ -3086,13 +3252,13 @@ pub fn anchor() {}
         let defaulted_key = find_item("Defaulted");
         let anchor_key = find_item("anchor");
 
-        let mut lazy = LazyProgram::new(&names, &frame, &sources, Some(anchor_key), alloc).expect("lazy program");
-        let _checked = lazy.check_one(anchor_key).expect("check anchor");
-        let anchor_row = lazy.fn_index(anchor_key).expect("anchor row");
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, Some(anchor_key), alloc), "lazy program");
+        let _checked = crate::must_ok(lazy.check_one(anchor_key), "check anchor");
+        let anchor_row = crate::must_some(lazy.fn_index(anchor_key), "anchor row");
 
         // 1. `drop_trait()` -> `lang_trait_fn(LangItem::Drop, "drop")` must file `Origin::Member`.
-        let (drop_tr, drop_fn) = lazy.drop_trait().expect("core Drop lang trait");
-        let drop_fn = drop_fn.expect("Drop::drop method key");
+        let (drop_tr, drop_fn) = crate::must_some(lazy.drop_trait(), "core Drop lang trait");
+        let drop_fn = crate::must_some(drop_fn, "Drop::drop method key");
         assert!(
             matches!(
                 lazy.debug_origin(drop_fn),
@@ -3103,8 +3269,8 @@ pub fn anchor() {}
         );
 
         let mut ground = PortableTys::new_in(alloc);
-        let guard_ty = ground.intern(PNode::Adt(guard_key, blaze_typeck::List::EMPTY)).expect("Guard PTy");
-        let guard_args = ground.intern_list(&[guard_ty]).expect("Guard args");
+        let guard_ty = crate::must_ok(ground.intern(PNode::Adt(guard_key, blaze_typeck::List::EMPTY)), "Guard PTy");
+        let guard_args = crate::must_ok(ground.intern_list(&[guard_ty]), "Guard args");
 
         // 2. Resolving `Drop::drop` for `Guard` must select `impl<'a> Drop for Guard<'a>::drop`,
         //    NEVER `Drop::drop`'s default no-op body.

@@ -38,21 +38,20 @@ pub(crate) const RULE: Module = Module {
     template: Template::CollectThenIter,
     name: "collect-then-iter",
     lint: "collect_then_iter",
-    version: 3,
+    version: 5,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "collect-then-iter",
             message: "`.collect()` allocates a temporary collection only to immediately iterate it: \
                       remove `.collect()` so `stream_fusion` + `inline` + `SROA` fuse the pipeline \
-                      into one zero-allocation loop (`#[expect(blaze::collect_then_iter, reason = \"...\")]` to silence)",
+                      into one zero-allocation loop",
         },
         Kind {
             name: "collect-let-then-iter",
             message: "`.collect()` materializes a temporary `Vec` whose only use is linear iteration: \
                       remove `.collect()` and chain the iterator directly so `stream_fusion` + `inline` \
-                      + `SROA` fuse the pipeline into one zero-allocation loop \
-                      (`#[expect(blaze::collect_then_iter, reason = \"...\")]` to silence)",
+                      + `SROA` fuse the pipeline into one zero-allocation loop",
         },
     ],
 };
@@ -62,7 +61,13 @@ const COLLECT_LET_THEN_ITER: u8 = 1;
 
 /// Target collection types whose `.collect::<T>()` performs semantic deduplication, sorting,
 /// priority-queuing, string-joining, or fallible short-circuiting rather than a pure temp buffer.
-const SEMANTIC_COLLECT_TYPES: [&str; 20] = [
+const SEMANTIC_COLLECT_TYPES: [&str; 26] = [
+    "Set",
+    "Map",
+    "FlatSet",
+    "FlatMap",
+    "OrderSet",
+    "OrderMap",
     "HashSet",
     "BTreeSet",
     "IndexSet",
@@ -125,14 +130,26 @@ const TERMINAL_ITER_METHODS: [&str; 13] = [
     "position",
 ];
 
-/// Fused single-pass entry point called from `Pass::on_word` on `W_COLLECT` when
-/// `tok.after_dot() && !tok.in_attr()`.
+/// A method needs `()`. A pipe target can be bare or spell out the input slot.
+fn after_unary_call(view: &View<'_, '_>, args: usize, pipe: bool) -> Option<usize> {
+    if !view.punct(args, b'(') {
+        return (pipe && crate::loop_tokens::terminal_target(view, args - 1)).then_some(args);
+    }
+    let close = view.closing(args)?;
+    let empty = close == args + 1;
+    let placeholder = pipe && view.is_ident(args + 1, "_")
+        && (close == args + 2 || (close == args + 3 && view.punct(args + 2, b',')));
+    (empty || placeholder).then_some(close + 1)
+}
+
+/// Fused single-pass entry point for method and pipe calls to `collect`.
 #[inline]
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
-    if i == 0 {
+    if i == 0 || view.tok(i).is_some_and(|tok| tok.in_comptime()) {
         return;
     }
-    let dot = i - 1;
+    let pipe = view.after_pipe(i);
+    let operator = if pipe { i - 2 } else { i - 1 };
     let mut cur = i + 1;
 
     // Optional turbofish `::<Type>`.
@@ -145,45 +162,40 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         cur = gt + 1;
     }
 
-    // Must be `.collect()` (empty parens).
-    if !view.punct(cur, b'(') || !view.punct(cur + 1, b')') {
-        return;
-    }
-    let after_collect = cur + 2;
+    let Some(after_collect) = after_unary_call(view, cur, pipe) else { return };
 
     // 1. Inline chained `.collect().into_iter()` / `.iter()` / `.iter_mut()`.
-    if view.punct(after_collect, b'.') {
-        if let Some((from, gt)) = turbo_range
-            && turbofish_is_semantic(view, from, gt)
-        {
+    let iter_pipe = view.pair(after_collect, b'|', b'>');
+    if view.punct(after_collect, b'.') || iter_pipe {
+        if turbo_range.is_some_and(|(from, gt)| turbofish_is_semantic(view, from, gt)) {
             return;
         }
-        let iter_tok = after_collect + 1;
+        let iter_tok = after_collect + if iter_pipe { 2 } else { 1 };
         if !view
             .tok(iter_tok)
             .is_some_and(|t| matches!(t.word(), W_INTO_ITER | W_ITER | W_ITER_MUT))
         {
             return;
         }
-        if !view.punct(iter_tok + 1, b'(') || !view.punct(iter_tok + 2, b')') {
-            return;
-        }
+        let Some(after_iter) = after_unary_call(view, iter_tok + 1, iter_pipe) else { return };
         // Skip `.collect().into_iter().rev()` etc. where `.collect()` provides `DoubleEndedIterator`.
-        if view.punct(iter_tok + 3, b'.')
-            && view.ident(iter_tok + 4).is_some_and(|m| NON_LINEAR_ITER_METHODS.contains(&m))
+        if (view.punct(after_iter, b'.')
+            && view.ident(after_iter + 1).is_some_and(|m| NON_LINEAR_ITER_METHODS.contains(&m)))
+            || (view.pair(after_iter, b'|', b'>')
+                && view.ident(after_iter + 2).is_some_and(|m| NON_LINEAR_ITER_METHODS.contains(&m)))
         {
             return;
         }
         if is_locally_allowed(view, i, "collect_then_iter") {
             return;
         }
-        sink.report(view.span(dot, iter_tok + 2), COLLECT_THEN_ITER);
+        sink.report(view.span(operator, after_iter - 1), COLLECT_THEN_ITER);
         return;
     }
 
     // 2. Single-use intermediate `let [mut] tmp [: Vec<_>] = <expr>.collect[::<Vec<_>>]();`.
     if view.punct(after_collect, b';') {
-        check_let_binding(view, sink, dot, turbo_range, after_collect);
+        check_let_binding(view, sink, operator, turbo_range, after_collect);
     }
 }
 
@@ -236,7 +248,9 @@ fn check_let_binding(
     let Some(block_close) = find_enclosing_block_close(view, let_idx) else {
         return;
     };
-    if semi_idx >= block_close {
+    // A run of distinct bindings would otherwise rescan every suffix of a
+    // large block. Decline advice unless the *whole* use interval fits.
+    if semi_idx >= block_close || block_close - semi_idx > 4096 {
         return;
     }
 
@@ -251,9 +265,7 @@ fn check_let_binding(
 
     // Form A: `for <pat> in tmp` / `&tmp` / `&mut tmp` / `&uniq tmp` / `tmp.iter()` / `tmp.into_iter()`.
     if let Some((for_idx, loop_close)) = match_sole_for_consumer(view, semi_idx + 1, block_close, use_idx, name) {
-        if let Some(root) = source_root
-            && range_mentions_ident(view, semi_idx + 1, loop_close + 1, root)
-        {
+        if source_root.is_some_and(|root| range_mentions_ident(view, semi_idx + 1, loop_close + 1, root)) {
             return;
         }
         if is_locally_allowed(view, let_idx, "collect_then_iter")
@@ -267,9 +279,9 @@ fn check_let_binding(
 
     // Form B: direct chained iterator pipeline `tmp.into_iter().<adapter>...` / `tmp.iter().<adapter>...`.
     if let Some(consumer_end) = match_sole_pipeline_consumer(view, semi_idx + 1, block_close, use_idx) {
-        if let Some(root) = source_root
-            && range_mentions_ident(view, semi_idx + 1, (consumer_end + 1).min(block_close), root)
-        {
+        if source_root.is_some_and(|root| {
+            range_mentions_ident(view, semi_idx + 1, (consumer_end + 1).min(block_close), root)
+        }) {
             return;
         }
         if is_locally_allowed(view, let_idx, "collect_then_iter")
@@ -314,7 +326,7 @@ fn find_enclosing_let(view: &View<'_, '_>, dot: usize) -> Option<(usize, usize)>
                     break;
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     let eq = eq_idx?;
@@ -334,9 +346,11 @@ fn find_enclosing_let(view: &View<'_, '_>, dot: usize) -> Option<(usize, usize)>
                 let open = view.opening(q)?;
                 q = open;
             }
-            K::P(b'>') => angle_depth = angle_depth.saturating_add(1),
+            K::P(b'>') if !view.after_pipe(q + 1) && !(q > 0 && view.pair(q - 1, b'-', b'>')) => {
+                angle_depth = angle_depth.saturating_add(1);
+            }
             K::P(b'<') => angle_depth = angle_depth.saturating_sub(1),
-            K::P(b'(' | b'[' | b'{' | b';') if angle_depth == 0 => return None,
+            K::P(b'(' | b'[' | b'{' | b';') => return None,
             K::Ident if angle_depth == 0 && !tok.after_dot() && !tok.after_colons() && view.is_ident(q, "let") => {
                 // Verify `skip_let_type_to_eq` agrees with `eq` (ensuring a clean simple `let`).
                 let after_name = if view.is_ident(q + 1, "mut") { q + 3 } else { q + 2 };
@@ -345,7 +359,7 @@ fn find_enclosing_let(view: &View<'_, '_>, dot: usize) -> Option<(usize, usize)>
                 }
                 return None;
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     None
@@ -378,25 +392,19 @@ fn find_sole_use(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> Opt
                 {
                     // Check initializer of the shadowing `let` for reads of the old binding.
                     let after_name = if view.is_ident(k + 1, "mut") { k + 3 } else { k + 2 };
-                    if let Some(eq) = skip_let_type_to_eq(view, after_name)
-                        && let Some(semi) = find_stmt_semi(view, eq + 1, to)
-                    {
-                        let mut r = eq + 1;
-                        while r < semi {
-                            if let Some(rtok) = view.tok(r)
-                                && !rtok.in_attr()
-                                && !rtok.after_dot()
-                                && !rtok.after_colons()
-                                && !rtok.is_decl_name()
-                                && view.is_ident(r, name)
-                            {
-                                if found_idx.is_some() {
-                                    return None;
-                                }
-                                found_idx = Some(r);
+                    let Some(eq) = skip_let_type_to_eq(view, after_name) else { break };
+                    let Some(semi) = find_stmt_semi(view, eq + 1, to) else { break };
+                    let mut r = eq + 1;
+                    while r < semi {
+                        if view.tok(r).is_some_and(|rtok| {
+                            !rtok.in_attr() && !rtok.after_dot() && !rtok.after_colons() && !rtok.is_decl_name()
+                        }) && view.is_ident(r, name) {
+                            if found_idx.is_some() {
+                                return None;
                             }
-                            r += 1;
+                            found_idx = Some(r);
                         }
+                        r += 1;
                     }
                     break;
                 }
@@ -407,7 +415,7 @@ fn find_sole_use(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> Opt
                     found_idx = Some(k);
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         k += 1;
     }
@@ -459,7 +467,7 @@ fn match_sole_for_consumer(
                 for_idx = Some(p);
                 break;
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     let for_i = for_idx?;
@@ -515,21 +523,22 @@ fn match_sole_pipeline_consumer(
     let mut last_method: Option<&str> = None;
     // Bounded: advances `cur` strictly forward up to `block_close`.
     while cur < block_close && view.punct(cur, b'.') {
-        let Some(m) = view.ident(cur + 1) else { break };
+        let m = view.ident(cur + 1)?;
         if NON_LINEAR_ITER_METHODS.contains(&m) {
             return None;
         }
         last_method = Some(m);
         let mut next = cur + 2;
         if next + 2 < block_close && view.colons(next) && view.punct(next + 2, b'<') {
-            let Some(gt) = matching_angle_close(view, next + 2) else { break };
+            let gt = matching_angle_close(view, next + 2)?;
             next = gt + 1;
         }
         if next < block_close && view.punct(next, b'(') {
-            let Some(close) = view.closing(next) else { break };
+            let close = view.closing(next)?;
             cur = close + 1;
         } else {
-            cur = next;
+            // A field, `.await` or postfix `.match` is not a method call.
+            return None;
         }
     }
 
@@ -569,13 +578,13 @@ fn is_return_or_tail(
         match tok.k {
             K::P(b')' | b']' | b'}') => match view.opening(p) {
                 Some(open) if open >= after_let => p = open,
-                _ => break,
+                Some(_) | None => break,
             },
             K::P(b';' | b'{') => break,
             K::Ident if !tok.after_dot() && !tok.after_colons() && view.is_ident(p, "return") => {
                 return true;
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     false
@@ -614,11 +623,7 @@ fn range_has_await(view: &View<'_, '_>, from: usize, to: usize) -> bool {
             k = (end + 1).min(to);
             continue;
         }
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && tok.after_dot()
-            && view.is_ident(k, "await")
-        {
+        if view.tok(k).is_some_and(|tok| !tok.in_attr() && tok.after_dot()) && view.is_ident(k, "await") {
             return true;
         }
         k += 1;
@@ -634,9 +639,7 @@ fn turbofish_is_semantic(view: &View<'_, '_>, from: usize, gt: usize) -> bool {
         if view.punct(k, b'<') || view.punct(k, b'(') || view.punct(k, b'[') {
             break;
         }
-        if let Some(ident) = view.ident(k)
-            && SEMANTIC_COLLECT_TYPES.contains(&ident)
-        {
+        if view.ident(k).is_some_and(|ident| SEMANTIC_COLLECT_TYPES.contains(&ident)) {
             return true;
         }
         k += 1;
@@ -668,6 +671,26 @@ mod tests {
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::CollectThenIter;
+
+    #[test]
+    fn pipe_stages_and_postfix_match_are_distinct() {
+        assert_eq!(
+            found(R, "fn f() { xs.iter() |> collect::<Vec<_>> |> into_iter; }", FILE),
+            [("collect-then-iter", "|> collect::<Vec<_>> |> into_iter")]
+        );
+        assert_eq!(
+            found(R, "fn f() { let v: Vec<_> = xs.iter() |> collect(_); for x in v { emit(x); } }", FILE),
+            [("collect-let-then-iter", "let v: Vec<_> = xs.iter() |> collect(_);")]
+        );
+        none(R, &[
+            "fn f() { xs.iter() |> collect::<HashSet<_>> |> into_iter; }",
+            "fn f() { xs.iter().collect::<Vec<_>>() |> iter::consume; }",
+            "fn f() { xs.iter().collect::<Vec<_>>() |> iter!(); }",
+            "fn f() { xs.iter().collect::<Vec<_>>() |> into_iter |> rev; }",
+            "fn f() { let v: Vec<_> = xs.iter().collect(); v.into_iter().match { it => consume(it) }; }",
+            "fn f() { comptime { xs.iter().collect::<Vec<_>>().iter(); } }",
+        ]);
+    }
 
     #[test]
     fn registration_metadata_and_steps() {
@@ -720,7 +743,7 @@ mod tests {
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("stream_fusion"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("zero-allocation"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("#[expect(blaze::collect_then_iter"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("remove `.collect()`"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -803,6 +826,8 @@ mod tests {
                 "fn f(xs: &[u32]) -> impl Iterator<Item = u32> { let v: Vec<u32> = xs.iter().copied().collect(); v.into_iter().map(|x| x + 1) }",
                 "fn f(xs: &[u32]) { let v: Vec<u32> = xs.iter().copied().collect(); take_vec_iter(v.into_iter()); }",
                 // Deduplicating / sorting / heap / custom `FromIterator` targets are semantically meaningful.
+                "fn f(xs: &[u32]) { for x in xs.iter().copied().collect::<bstd::cap::Set<_>>().into_iter() {} }",
+                "fn f(xs: &[(u32, u32)]) { for pair in xs.iter().copied().collect::<Map<_, _>>().into_iter() {} }",
                 "fn f(xs: &[u32]) { for x in xs.iter().copied().collect::<HashSet<_>>().into_iter() {} }",
                 "fn f(xs: &[u32]) { for x in xs.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter() {} }",
                 "fn f(xs: &[u32]) { for x in xs.iter().copied().collect::<BinaryHeap<_>>().into_iter() {} }",

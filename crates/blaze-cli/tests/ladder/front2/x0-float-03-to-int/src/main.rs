@@ -13,7 +13,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn to_i32(x: f64) -> i32 {
     x as i32

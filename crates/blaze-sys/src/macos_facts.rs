@@ -92,8 +92,8 @@ pub enum FactsError {
     Sysctl(Errno),
     /// `kern.osproductversion` was not a version (or did not fit the buffer).
     Version,
-    /// `mach_timebase_info` gave a zero numerator or denominator.
-    Timebase,
+    /// `mach_timebase_info` failed or gave a zero numerator or denominator.
+    Timebase(Errno),
 }
 
 impl core::fmt::Display for FactsError {
@@ -105,7 +105,9 @@ impl core::fmt::Display for FactsError {
             FactsError::Version => {
                 write!(f, "blaze_sys::macos_facts: sysctl kern.osproductversion is not `major.minor[.patch]` (D185)")
             }
-            FactsError::Timebase => write!(f, "blaze_sys::macos_facts: mach_timebase_info gave a zero term (D185)"),
+            FactsError::Timebase(errno) => {
+                write!(f, "blaze_sys::macos_facts: mach_timebase_info failed or gave a zero term: {} (D185)", errno.name())
+            }
         }
     }
 }
@@ -129,15 +131,16 @@ impl MacFacts {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn probe() -> Result<MacFacts, FactsError> {
+        const PRODUCT_VERSION: &core::ffi::CStr = crate::cstr_from_nul(b"kern.osproductversion\0");
         let mut text = [0u8; 32];
         let mut len = text.len();
-        // SAFETY: the name is a live NUL-terminated string; `text` is live memory of `len`
-        // bytes the call writes at most `len` of, and writes the length back; nothing is set.
+        // SAFETY: static NUL-terminated key, disjoint live buffer and length pointer.
+        // The initial length is the buffer capacity and null newp requests a read.
         let said = unsafe {
             cold::sysctlbyname(
-                c"kern.osproductversion".as_ptr(),
+                PRODUCT_VERSION.as_ptr(),
                 text.as_mut_ptr().cast::<c_void>(),
-                &raw mut len,
+                core::ptr::addr_of_mut!(len),
                 core::ptr::null_mut(),
                 0,
             )
@@ -147,18 +150,16 @@ impl MacFacts {
         }
         // The string's bytes, without the NUL the kernel counts.
         let written = text.get(..len).ok_or(FactsError::Version)?;
-        let mut end = 0usize;
-        while let Some(&byte) = written.get(end) {
-            if byte == 0 {
-                break;
-            }
-            end = end.wrapping_add(1);
-        }
-        let os = OsVersion::parse(written.get(..end).ok_or(FactsError::Version)?).ok_or(FactsError::Version)?;
+        let [version @ .., 0] = written else {
+            return Err(FactsError::Version);
+        };
+        // The decimal parser rejects any interior NUL.
+        let os = OsVersion::parse(version).ok_or(FactsError::Version)?;
 
-        let (numer, denom) = crate::macos::timebase();
+        let crate::macos_proc::MachTimebase { numer, denom } =
+            crate::macos_proc::mach_timebase().map_err(FactsError::Timebase)?;
         let (Some(numer), Some(denom)) = (NonZeroU32::new(numer), NonZeroU32::new(denom)) else {
-            return Err(FactsError::Timebase);
+            return Err(FactsError::Timebase(Errno::Inval));
         };
 
         let mut present = [false; KERNEL_ENTRIES.len()];
@@ -174,7 +175,7 @@ impl MacFacts {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn has(&self, entry: Entry) -> bool {
-        self.present.get(entry as usize).copied().unwrap_or(false)
+        entry.select(self.present)
     }
 
     /// How many of [`KERNEL_ENTRIES`] are exported.
@@ -211,7 +212,8 @@ impl core::fmt::Display for MacFacts {
 mod tests {
     use std::string::ToString;
 
-    use super::*;
+    use super::{Entry, KERNEL_ENTRIES, MacFacts, OsVersion};
+    use crate::test_support::{ok, some};
 
     #[test]
     fn versions_parse() {
@@ -222,15 +224,15 @@ mod tests {
         for bad in [&b""[..], b"26.", b".1", b"26..1", b"1.2.3.4", b"26.1b", b"70000.1"] {
             assert_eq!(OsVersion::parse(bad), None, "{:?}", core::str::from_utf8(bad));
         }
-        assert_eq!(v(26, 1, 0).unwrap().to_string(), "26.1");
-        assert_eq!(v(27, 2, 1).unwrap().to_string(), "27.2.1");
+        assert_eq!(some(v(26, 1, 0)).to_string(), "26.1");
+        assert_eq!(some(v(27, 2, 1)).to_string(), "27.2.1");
     }
 
     /// The probe answers on this Mac, as `sw_vers` would, and its line has the compact shape.
     #[test]
     #[expect(clippy::print_stdout, reason = "the test's output records this Mac's facts")]
     fn the_probe_answers() {
-        let facts = MacFacts::probe().expect("this Mac's facts");
+        let facts = ok(MacFacts::probe());
         println!("{facts}");
         assert!(facts.os.major >= 11, "{facts}");
         assert_eq!(facts.kernel_entries(), KERNEL_ENTRIES.len(), "every entry on this Mac: {facts}");
@@ -243,11 +245,10 @@ mod tests {
     /// strategy is made when every fact is there).
     #[test]
     fn an_absent_entry_refuses_the_kernel_strategy() {
-        let mut facts = MacFacts::probe().unwrap();
+        let mut facts = ok(MacFacts::probe());
         assert!(crate::macos_kernel::Kernel::new(&facts).is_ok());
-        if let Some(slot) = facts.present.get_mut(Entry::UlockWait2 as usize) {
-            *slot = false;
-        }
+        let index = some(Entry::ALL.iter().position(|entry| *entry == Entry::UlockWait2));
+        facts.present[index] = false;
         let refusal = crate::macos_kernel::Kernel::new(&facts).unwrap_err();
         assert_eq!(refusal, crate::macos_kernel::KernelRefusal::Missing { name: c"__ulock_wait2", os: facts.os });
         assert!(refusal.to_string().contains("__ulock_wait2"));

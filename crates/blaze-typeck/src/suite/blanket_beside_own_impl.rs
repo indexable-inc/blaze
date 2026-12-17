@@ -90,10 +90,10 @@ fn findings(with_own: bool) -> Vec<String> {
                 name(trait_),
                 match leaf {
                     Some(UnmetGoal::Trait { trait_: l, .. }) => name(l),
-                    _ => "-",
+                    Some(_) | None => "-",
                 },
             ),
-            _ => ("-", "-"),
+            Some(_) | None => ("-", "-"),
         };
         out.push(format!("{:?} at {}: {goal} / {leaf}", d.code, d.at.start));
     }

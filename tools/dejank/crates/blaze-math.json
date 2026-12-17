@@ -1,0 +1,123 @@
+{
+  "crate": "blaze-math",
+  "edition_2026_11_ready": false,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P0",
+      "summary": "Fix NaN determinism (including cbrt signaling NaNs), pow edge cases, interval odd-power outward rounding, nonfinite inverses, and singleton infinite Aabb3 octants",
+      "mechanism": "Canonicalized NaN outputs across scalar and SIMD math functions including cbrt signaling NaNs, fixed pow boundary cases, tightened interval odd-power outward rounding, hardened nonfinite matrix/transform inverses, and fixed infinite singleton Aabb3::octants midpoints.",
+      "files": [
+        "crates/blaze-math/src/fns.rs",
+        "crates/blaze-math/src/geom.rs",
+        "crates/blaze-math/src/interval.rs",
+        "crates/blaze-math/src/single.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3935,
+      "lane": "H75",
+      "severity": "P1",
+      "summary": "Canonicalize signaling/payload NaNs in scalar and SIMD rounding/atan/exp/exp2 and fix interval midpoint, radius overflow, signed-zero hull, and abs endpoints",
+      "mechanism": "Quiet-canonicalized signaling and payload NaNs across scalar and SIMD rounding, atan, exp, and exp2 to match blaze-algebra; fixed infinite singleton interval midpoints and radii, subnormal midpoint double-rounding, finite extreme-endpoint radius overflow, signed-zero hull ordering, and interval abs endpoints.",
+      "files": [
+        "crates/blaze-math/src/fns.rs",
+        "crates/blaze-math/src/interval.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P2",
+      "summary": "Avoid spurious overflow and underflow in vector lengths and normalization.",
+      "mechanism": "Shared the scaled Vec3 length calculation across extreme Vec2 and Vec3 lengths and Vec3 normalization.",
+      "files": [
+        "crates/blaze-math/src/geom.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H260",
+      "severity": "P2",
+      "summary": "Remove Stage-0 midpoint and ceiling division calls and correct extreme box half extents.",
+      "mechanism": "Reuse interval midpoint and radius for box axes, halve large endpoints before adding, and count square-root bit pairs by quotient plus remainder. Added cases for extreme, subnormal and infinite singleton axes.",
+      "files": [
+        "crates/blaze-math/src/geom.rs",
+        "crates/blaze-math/src/interval.rs",
+        "crates/blaze-math/src/precise.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P2",
+      "summary": "Remove unchecked indexing and numeric as casts from deterministic math.",
+      "mechanism": "Destructure coefficients and matrix rows, iterate over lanes and limbs, and make rounding explicit in argument reduction and single-precision conversions.",
+      "files": [
+        "crates/blaze-math/src/fns.rs",
+        "crates/blaze-math/src/geom.rs",
+        "crates/blaze-math/src/real.rs",
+        "crates/blaze-math/src/single.rs",
+        "crates/blaze-math/src/turns.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Remove three internal macros while preserving the scalar and SIMD entry points.",
+      "mechanism": "Share scalar f32 rounding and use a const-generic lane comparison over typed function tables. Static review only. Numeric casts are confined to test modules.",
+      "files": [
+        "crates/blaze-math/src/single.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Remove the test std import and numeric as casts from the math oracles.",
+      "mechanism": "Use checked integer conversions, mask the low product limb, and use core SIMD conversions for single-step IEEE rounding.",
+      "files": [
+        "crates/blaze-math/src/lib.rs",
+        "crates/blaze-math/src/precise.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical deterministic floating-point, SIMD, interval, and geometry crate on bstd; single-crate and (blaze-algebra, blaze-math) tuple audits complete (#3909, #3935)."
+  },
+  "conclusions": [
+    "Outward widening, reversed/NaN interval rejection, unbounded arithmetic, four-corner division, either denominator zero sign, odd/even power enclosure, subnormal midpoint rounding, extreme finite radius calculation, and scalar/SIMD NaN bit-pattern parity verified across (blaze-algebra, blaze-math) (#3909, #3935).",
+    "Bitwise sign operations intentionally preserve NaN payloads (#3935).",
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static review found no workspace signature mismatch. Added vector cases covering subnormals, signed zero, infinities and NaN."
+    },
+    {
+      "lane": "H260",
+      "summary": "Static review covered Stage-0 syntax, signed zero, NaNs, subnormals, overflow and rounding. No builds or tests run."
+    },
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 Static review covered scalar and SIMD conversions, Payne-Hanek reduction and geometry. Invalid matrix indices return all-NaN vectors.",
+    {
+      "lane": "H410",
+      "summary": "Static audit found no stored-allocator containers, panicking production APIs or macro_rules definitions to migrate. Vec3 is a fixed geometry value. Mat3::row and column destructure fixed arrays and handle every index. Argument reduction uses checked limb lookup. The precise arithmetic oracle is test-only. No external callers block a migration."
+    },
+    {
+      "lane": "H447",
+      "summary": "Static review found src ready. #4279 changed no math signatures, so workspace callers need no migration. Both examples implicitly use std via println! without literal std:: paths. examples/ulp.rs:25 also has two numeric as casts, and examples/two_over_pi.rs uses prelude Vec and String and format!. These example targets block the package edition flip."
+    },
+    {
+      "lane": "H480",
+      "summary": "Removed numeric casts while retaining all 53 random bits in ulp.rs. Replaced unchecked indexing and allocated formatting in two_over_pi.rs. Applied the exponent tail before scaling pow and rescaled the Frobenius norm at range extremes. Added rounding and special-value tests. Both examples still use console output. No builds or tests run."
+    }
+  ]
+}

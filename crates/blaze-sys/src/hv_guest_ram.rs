@@ -8,9 +8,10 @@ pub struct AnonymousPrivateGuestRam {
     len: usize,
 }
 
-// SAFETY: `AnonymousPrivateGuestRam` uniquely owns its private anonymous `mmap` region.
+// SAFETY: ownership of private anonymous pages and their unmapping have no thread affinity.
 unsafe impl Send for AnonymousPrivateGuestRam {}
-// SAFETY: shared immutable borrows (`as_slice`) are synchronized by Rust's borrow rules.
+// SAFETY: safe shared access is read-only. Unsafe mapping callers must exclude guest
+// execution for the entire lifetime of any host slice, including on other threads.
 unsafe impl Sync for AnonymousPrivateGuestRam {}
 
 impl AnonymousPrivateGuestRam {
@@ -18,7 +19,7 @@ impl AnonymousPrivateGuestRam {
     #[blaze::nopanic]
     fn map_pages(bytes: usize) -> Result<Self, Errno> {
         // Both slice accessors require the entire mapping to fit in an isize.
-        if bytes > isize::MAX as usize {
+        if bytes > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
             return Err(Errno::Overflow);
         }
         // SAFETY: `hint = None`, `file = None`, `MAP_PRIVATE | MAP_ANONYMOUS`, `PROT_READ | PROT_WRITE`
@@ -51,14 +52,16 @@ impl AnonymousPrivateGuestRam {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.base` points to `self.len` valid RW bytes uniquely owned by `self`.
+        // SAFETY: one non-null, zero-filled mapping of at most isize::MAX bytes, live
+        // for this borrow. Mapping callers exclude guest access while slices exist.
         unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) }
     }
 
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.base` points to `self.len` valid RW bytes uniquely owned by `self`.
+        // SAFETY: the non-null initialized RW mapping fits in isize. The exclusive
+        // borrow excludes host aliases and mapping callers must exclude guest access.
         unsafe { core::slice::from_raw_parts_mut(self.base.as_ptr(), self.len) }
     }
 

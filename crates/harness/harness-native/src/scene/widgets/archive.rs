@@ -1,34 +1,35 @@
 //! Archive pane and row prefabs (ported from `scene/widgets/archive.flecs`).
 
+use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Hoverable, Pressable};
 use harness_native_ui_layout_api::{Align, Flex, FlexAxis, Justify, LayoutPriority, Lazy, Padding, Size, Sizing};
-use harness_native_ui_look_api::{Fill, HoverLook, PressLook, Shape, TextStyle};
+use harness_native_ui_look_api::{HoverLook, PressLook, Shape, TextStyle};
 use harness_native_ui_text_api::Kip;
 
 pub fn build(w: WorldRef<'_>) {
-    let radius_control = w.var::<f32>("radius_control");
-    let field_h = w.var::<f32>("field_h");
-    let icon_box = w.var::<f32>("icon_box");
-    let size_body = w.var::<f32>("size_body");
-    let row_h = w.var::<f32>("row_h");
-    let kip_archive = w.var::<f32>("kip_archive");
-    let chip_radius = w.var::<f32>("chip_radius");
-    let chip_h = w.var::<f32>("chip_h");
-    let size_run = w.var::<f32>("size_run");
-    let weight_row = w.var::<i32>("weight_row");
-    let row_pad = w.var::<f32>("row_pad");
-    let size_label = w.var::<f32>("size_label");
-    let weight_label = w.var::<i32>("weight_label");
-    let row_gap = w.var::<f32>("row_gap");
-    let size_row = w.var::<f32>("size_row");
-    let size_caption = w.var::<f32>("size_caption");
-    let arch_took_w = w.var::<f32>("arch_took_w");
-    let arch_time_w = w.var::<f32>("arch_time_w");
+    let radius_control = tok(w, "radius_control");
+    let field_h = tok(w, "field_h");
+    let icon_box = tok(w, "icon_box");
+    let size_body = tok(w, "size_body");
+    let row_h = tok(w, "row_h");
+    let kip_archive = tok(w, "kip_archive");
+    let chip_radius = tok(w, "chip_radius");
+    let chip_h = tok(w, "chip_h");
+    let size_run = tok(w, "size_run");
+    let weight_row = tok_i32(w, "weight_row");
+    let row_pad = tok(w, "row_pad");
+    let size_label = tok(w, "size_label");
+    let weight_label = tok_i32(w, "weight_label");
+    let row_gap = tok(w, "row_gap");
+    let size_row = tok(w, "size_row");
+    let size_caption = tok(w, "size_caption");
+    let arch_took_w = tok(w, "arch_took_w");
+    let arch_time_w = tok(w, "arch_time_w");
 
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
 
     let hn_pane = w.lookup("hn::Pane");
     let hn_disclosure = w.lookup("hn::Disclosure");

@@ -26,7 +26,7 @@ use crate::names_record::{LoadNames, NamesRecord, RecordNames, Verified, encode}
 use crate::resolve::aligned;
 use crate::task::Serial;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 const K0: &str = "#![no_core]
 pub mod a {
@@ -79,6 +79,65 @@ impl<'a> LoadNames<'a> for Loaded {
     fn load(&self, krate: usize) -> Option<&'a [u8]> {
         self.0.get(krate).copied()
     }
+}
+
+/// The same glob is ordinary inside the prelude module and part of the prelude
+/// when reached from the user crate. Withhold each dependency in turn.
+#[test]
+fn trait_queries_report_the_layer_of_an_unheld_scope() {
+    use crate::graph::CrateId;
+    use crate::names::{PathError, Unheld, Why, traits_exported_for, traits_in_scope};
+
+    static TEXTS: Texts = Texts(&[
+        &[("/k0/lib.rs", "#![no_core]\npub mod a { pub trait T {} pub(crate) trait Local {} }")],
+        &[("/core/lib.rs", "#![no_core]\npub mod prelude { pub mod rust_2021 { pub use k0::a::*; } }")],
+        &[("/user/lib.rs", "#![no_std]\npub mod both { pub use k0::a::*; }\npub fn f() {}")],
+    ]);
+    let inputs = [
+        input("k0", "/k0/lib.rs", &[]),
+        input("core", "/core/lib.rs", &[("k0", 0)]),
+        input("user", "/user/lib.rs", &[("k0", 0)]),
+    ];
+    let sys = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let (solved, _) = resolve_by_records(&inputs, sys, &TEXTS, &Serial, &Ready::serial(WAIT), bump)
+        .unwrap_or_else(|e| panic!("solve: {e:?}"));
+    let keys: Vec<CrateItemKey> = solved.iter().map(|s| s.names.key).collect();
+    let bytes: Vec<&'static [u8]> = solved.iter().map(|s| {
+        assert!(s.names.notes.is_empty(), "{:?}", s.names.notes);
+        aligned(&encode(blaze_own::Arena::of(bump), s.names).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)
+    }).collect();
+    let all = RecordNames::new(&keys, Loaded(bytes.clone()), g);
+    let k0 = all.record(0).expect("k0");
+    let a = k0.scope(k0.root_module()).expect("root").get(Namespace::Types, "a").expect("a").def.key;
+    let t = k0.scope(a).expect("a").get(Namespace::Types, "T").expect("T").def.key;
+    let user = all.record(2).expect("user");
+    let module = user.root_module();
+    let both = user.scope(module).expect("user root").get(Namespace::Types, "both").expect("both").def.key;
+    let prelude = user.crate_root().head().prelude.expect("core::prelude::rust_2021");
+    assert_eq!(&traits_in_scope::<&str, _>(&all, module, g).expect("prelude traits")[..], &[t]);
+    assert_eq!(&traits_exported_for::<&str, _>(&all, prelude, module, g).expect("glob traits")[..], &[t]);
+    assert_eq!(&traits_exported_for::<&str, _>(&all, a, module, g).expect("foreign glob")[..], &[t]);
+    assert_eq!(traits_exported_for::<&str, _>(&all, a, k0.root_module(), g).expect("same crate").len(), 2);
+
+    let missing = |origin: ItemKey, target: ItemKey, layer: Unheld| {
+        Some(PathError { module: origin, at: 0, why: Why::NotRead { module: target, layer } })
+    };
+    let without_k0 = RecordNames::new(&keys[1..], Loaded(bytes[1..].to_vec()), g);
+    let glob = missing(prelude, a, Unheld::Glob);
+    assert_eq!(traits_in_scope::<&str, _>(&without_k0, prelude, g).err(), glob);
+    assert_eq!(traits_exported_for::<&str, _>(&without_k0, prelude, module, g).err(), missing(module, a, Unheld::Glob));
+    // Reached via both a local glob and the prelude: local glob takes precedence.
+    assert_eq!(traits_in_scope::<&str, _>(&without_k0, both, g).err(), missing(both, a, Unheld::Glob));
+
+    let user_only = RecordNames::new(&keys[2..], Loaded(bytes[2..].to_vec()), g);
+    for (world, target) in [(&user_only, prelude), (&without_k0, a)] {
+        assert_eq!(traits_in_scope::<&str, _>(world, module, g).err(), missing(module, target, Unheld::Prelude { builtin: None }));
+        assert!(traits_exported_for::<&str, _>(world, module, both, g).expect("no re-export of the prelude").is_empty());
+    }
+    assert_eq!(traits_in_scope::<&str, _>(&user_only, prelude, g).err(), missing(prelude, prelude, Unheld::Step));
+    assert_eq!(traits_exported_for::<&str, _>(&user_only, prelude, module, g).err(), missing(module, prelude, Unheld::Step));
 }
 
 /// One side of the edit: each crate's names record, opened, and its cell table; and the
@@ -228,7 +287,7 @@ fn a_private_fn_added_moves_its_own_binding_cell_alone() {
         let g = blaze_own::testing::heap().alloc();
         let root = before.record(0).root_module();
         let found = path(&before.record(0), root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["a"] }, g);
-        found.ok().and_then(|r| r.whole(1)).unwrap_or_else(|| panic!("k0 has no module `a`: {found:?}")).key
+        found.expect("resolve name").whole(1).unwrap_or_else(|| panic!("k0 has no module `a`: {found:?}")).key
     };
     let added = NameCell::Binding { module: a, name: cell_key(Namespace::Values, "added") }.key();
     let k0 = moved(&before.tables[0], &after.tables[0]);
@@ -244,13 +303,13 @@ fn a_private_fn_added_moves_its_own_binding_cell_alone() {
     // The items cells: the new item's row and the coarse whole section; no other item's row
     // (an item's place is not its cell).
     let z = path(&after.record(0), a, Namespace::Values, Written { kind: PathKind::Plain, segments: &["added"] }, blaze_own::testing::heap().alloc());
-    let z = z.ok().and_then(|r| r.whole(1)).unwrap_or_else(|| panic!("`added` does not resolve in `a`: {z:?}")).key;
+    let z = z.expect("resolve name").whole(1).unwrap_or_else(|| panic!("`added` does not resolve in `a`: {z:?}")).key;
     // `mod a { .. }` as an item of the items record: its row's key, not its scope's.
     let a_item = {
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let items = super::items_record::one_file(after.items[0], K0_ADDED, erased.bump());
-        (0..items.items()).filter_map(|i| items.item_at(i).ok().flatten()).find(|row| row.kind == ItemKind::Module && row.name == Some("a")).map(|row| row.key)
+        (0..items.items()).filter_map(|i| items.item_at(i).expect("read item row")).find(|row| row.kind == ItemKind::Module && row.name == Some("a")).map(|row| row.key)
     };
     let a_item = a_item.unwrap_or_else(|| panic!("k0's items record has no row of `mod a`"));
     // The row of `mod a` holds its head only (`module_head`): the fn added inside it moves the
@@ -777,7 +836,7 @@ fn wasm_import_module_flag_is_recorded_and_moves_item_cell() {
     let rec_wasm = super::items_record::one_file(items_wasm, WASM_IMP, g);
     let find_unlink = |rec: &ItemsRecord<'static>| {
         (0..rec.items())
-            .filter_map(|i| rec.item_at(i).ok().flatten())
+            .filter_map(|i| rec.item_at(i).expect("read item row"))
             .find(|r| r.name == Some("unlink"))
             .expect("unlink row")
     };

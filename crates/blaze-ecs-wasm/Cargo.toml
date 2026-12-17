@@ -1,7 +1,7 @@
 [package]
 name = "blaze-ecs-wasm"
 workspace = "../../apps"
-description = "Zero-import, `#![no_std]`, `#![blaze::sans_io]` WebAssembly (`wasm32-unknown-unknown`) C-ABI host over `blaze-ecs::ui::ExplorerApp` for the Blaze ECS Explorer UI and WebGPU scene buffers"
+description = "Zero-import, `#![no_std]`, `#![blaze::sans_io]` WebAssembly (`wasm32-unknown-unknown`) C-ABI host over `blaze_ecs_explorer::ui::ExplorerApp` for the Blaze ECS Explorer UI and WebGPU scene buffers"
 publish = false
 
 version.workspace = true
@@ -16,10 +16,7 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
-# The relational ECS core + Explorer UI + WebGPU layout engine.
-blaze-ecs.workspace = true
-# Explicit integer conversions (zero `as` casts).
-blaze-int.workspace = true
+blaze-ecs-explorer.workspace = true
 # Explicit-allocator owning collections (`Box`, `Vec`, `Alloc`).
 blaze-own.workspace = true
 # Rust -> WGSL shader IR & entry descriptors for the WebGPU graph viewport.

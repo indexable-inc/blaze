@@ -2,7 +2,6 @@
 //!
 //! Harvests bounded straight-line & branchless `AIR` expression DAGs (2..=16 ops) from:
 //! - A local Rust crate / workspace directory,
-//! - Blaze's shared corpus mirror (`$HOME/<blaze_paths::ROOT>/corpus-mirror`, matching `corpus`),
 //! - Optional `.blzpgo` profile weight files,
 //! - Or the built-in offline `--seed-bank` for zero-mirror runs and deterministic tests.
 //!
@@ -11,7 +10,7 @@
 //! `StructuralPassProposal` escalation.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::ir::{AirSlice, MAX_SLICE_OPS, MAX_SLICE_VARS, SliceNode, SliceOp};
 
@@ -42,29 +41,25 @@ pub(crate) struct HarvestResult {
     pub(crate) raw_slices_found: usize,
 }
 
-/// Returns the canonical default corpus mirror directory (`$HOME/.blaze/corpus-mirror`)
-/// constructed via `blaze_paths::ROOT` (zero raw `.blaze/` literals).
-pub(crate) fn default_corpus_mirror() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(blaze_paths::ROOT).join("corpus-mirror"))
-}
-
 /// Loads optional `.blzpgo` function/site weights (`<name> <u64>` or `<name>\t<u64>` lines).
 pub(crate) fn load_pgo_weights(path: &Path) -> Result<BTreeMap<String, u64>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("read pgo profile {}: {e}", path.display()))?;
     let mut weights = BTreeMap::new();
-    for line in text.lines() {
+    for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("BPG") {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        if let (Some(sym), Some(w_str)) = (parts.next(), parts.next()) {
-            if let Ok(w) = w_str.parse::<u64>() {
-                *weights.entry(sym.to_owned()).or_insert(0) += w.max(1);
-            }
-        }
+        let (Some(sym), Some(w_str)) = (parts.next(), parts.next()) else {
+            return Err(format!("{}:{}: expected symbol and weight", path.display(), idx + 1));
+        };
+        let w = w_str.parse::<u64>()
+            .map_err(|e| format!("{}:{}: invalid weight: {e}", path.display(), idx + 1))?;
+        let total = weights.entry(sym.to_owned()).or_insert(0u64);
+        *total = total.checked_add(w.max(1))
+            .ok_or_else(|| format!("{}:{}: weight overflow for {sym}", path.display(), idx + 1))?;
     }
     Ok(weights)
 }
@@ -96,21 +91,8 @@ pub(crate) fn harvest_corpus(
     }
 
     if let Some(root) = corpus_path {
-        if !root.exists() {
-            return Err(format!("corpus path does not exist: {}", root.display()));
-        }
-        let mut rs_files = Vec::new();
-        collect_rs_files(root, &mut rs_files, max_files)?;
-        rs_files.sort();
-        for file in rs_files {
+        for (origin_prefix, src) in super::sources::read(root, max_files)? {
             files_scanned += 1;
-            let Ok(src) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let origin_prefix = file
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "corpus.rs".to_owned());
             let (extracted, structs) = extract_from_rust_source(&src, &origin_prefix, pgo_weights);
             raw_slices_found += extracted.len();
             for s in extracted {
@@ -155,40 +137,6 @@ fn merge_structural(by_id: &mut BTreeMap<String, StructuralCandidate>, cand: Str
     } else {
         by_id.insert(cand.id.clone(), cand);
     }
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) -> Result<(), String> {
-    if out.len() >= max_files {
-        return Ok(());
-    }
-    if dir.is_file() {
-        if dir.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(dir.to_path_buf());
-        }
-        return Ok(());
-    }
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("read dir {}: {e}", dir.display()))?;
-    let mut paths = Vec::new();
-    for entry in entries.flatten() {
-        paths.push(entry.path());
-    }
-    paths.sort();
-    for p in paths {
-        if out.len() >= max_files {
-            break;
-        }
-        if p.is_dir() {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "target" | ".git" | "node_modules") {
-                continue;
-            }
-            collect_rs_files(&p, out, max_files)?;
-        } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(p);
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +192,7 @@ pub(crate) fn extract_from_rust_source(
             structural.push(StructuralCandidate {
                 id: "checked_get_unwrap_chain".to_owned(),
                 category: "cfg_memory_abi".to_owned(),
-                summary: "Option-returning `.get(...).unwrap()` pattern with redundant discriminant branch".to_owned(),
+                summary: "Redundant discriminant branch when unwrapping the Option returned by `get`".to_owned(),
                 example_snippet: format!("{origin_prefix}:{} `{line}`", line_idx + 1),
                 corpus_hits: 1,
                 pgo_weight: pgo_w,
@@ -302,10 +250,16 @@ fn tokenize_expr(s: &str) -> Option<Vec<Tok>> {
     let bytes = s.as_bytes();
     let mut i = 0;
     let mut toks = Vec::new();
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
+        if matches!(b, b' ' | b'\t') {
+            i += 1;
+            continue;
+        }
+        // Bound recursive unary and parenthesis chains before any DAG node is built.
+        if toks.len() >= 3 * 32 {
+            return None;
+        }
         match b {
-            b' ' | b'\t' => i += 1,
             b'(' => {
                 toks.push(Tok::LParen);
                 i += 1;
@@ -360,12 +314,10 @@ fn tokenize_expr(s: &str) -> Option<Vec<Tok>> {
             }
             b'0'..=b'9' => {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
+                while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
                     i += 1;
                 }
-                let raw = &s[start..i];
+                let raw = s.get(start..i)?;
                 let clean = raw
                     .trim_end_matches("u64")
                     .trim_end_matches("i64")
@@ -374,18 +326,18 @@ fn tokenize_expr(s: &str) -> Option<Vec<Tok>> {
                     .trim_end_matches("usize")
                     .replace('_', "");
                 let val = if let Some(hex) = clean.strip_prefix("0x") {
-                    u128::from_str_radix(hex, 16).ok()?
+                    u64::from_str_radix(hex, 16).ok()?
                 } else {
-                    clean.parse::<u128>().ok()?
+                    clean.parse::<u64>().ok()?
                 };
-                toks.push(Tok::Num(val));
+                toks.push(Tok::Num(u128::from(val)));
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
                     i += 1;
                 }
-                let id = &s[start..i];
+                let id = s.get(start..i)?;
                 if matches!(id, "as" | "if" | "else" | "match" | "mut" | "ref" | "true" | "false") {
                     return None;
                 }
@@ -413,7 +365,9 @@ impl<'a> ExprParser<'a> {
         if self.nodes.len() >= 32 {
             return None;
         }
-        let id = self.nodes.len() as u8;
+        let Ok(id) = u8::try_from(self.nodes.len()) else {
+            return None;
+        };
         self.nodes.push(node);
         Some(id)
     }
@@ -453,7 +407,9 @@ impl<'a> ExprParser<'a> {
         while let Some(op) = match self.peek() {
             Some(Tok::Shl) => Some(SliceOp::Shl),
             Some(Tok::Shr) => Some(SliceOp::Lshr),
-            _ => None,
+            None | Some(Tok::Ident(_) | Tok::Num(_) | Tok::LParen | Tok::RParen | Tok::Plus
+                | Tok::Minus | Tok::Star | Tok::Slash | Tok::Percent | Tok::Amp | Tok::Pipe
+                | Tok::Caret | Tok::Bang) => None,
         } {
             self.pos += 1;
             let rhs = self.parse_add()?;
@@ -467,7 +423,9 @@ impl<'a> ExprParser<'a> {
         while let Some(op) = match self.peek() {
             Some(Tok::Plus) => Some(SliceOp::Add),
             Some(Tok::Minus) => Some(SliceOp::Sub),
-            _ => None,
+            None | Some(Tok::Ident(_) | Tok::Num(_) | Tok::LParen | Tok::RParen | Tok::Shl
+                | Tok::Shr | Tok::Star | Tok::Slash | Tok::Percent | Tok::Amp | Tok::Pipe
+                | Tok::Caret | Tok::Bang) => None,
         } {
             self.pos += 1;
             let rhs = self.parse_mul()?;
@@ -482,7 +440,8 @@ impl<'a> ExprParser<'a> {
             Some(Tok::Star) => Some(SliceOp::Mul),
             Some(Tok::Slash) => Some(SliceOp::Udiv),
             Some(Tok::Percent) => Some(SliceOp::Urem),
-            _ => None,
+            None | Some(Tok::Ident(_) | Tok::Num(_) | Tok::LParen | Tok::RParen | Tok::Shl
+                | Tok::Shr | Tok::Plus | Tok::Minus | Tok::Amp | Tok::Pipe | Tok::Caret | Tok::Bang) => None,
         } {
             self.pos += 1;
             let rhs = self.parse_unary()?;
@@ -503,7 +462,9 @@ impl<'a> ExprParser<'a> {
                 let a = self.parse_unary()?;
                 self.push_node(SliceNode::Op { op: SliceOp::Neg, args: vec![a], flags: 0 })
             }
-            _ => self.parse_atom(),
+            None | Some(Tok::Ident(_) | Tok::Num(_) | Tok::LParen | Tok::RParen | Tok::Plus
+                | Tok::Star | Tok::Slash | Tok::Percent | Tok::Amp | Tok::Pipe | Tok::Caret
+                | Tok::Shl | Tok::Shr) => self.parse_atom(),
         }
     }
 
@@ -524,14 +485,17 @@ impl<'a> ExprParser<'a> {
             }
             Tok::Ident(name) => {
                 self.pos += 1;
-                let next_id = self.vars.len() as u8;
+                let Ok(next_id) = u8::try_from(self.vars.len()) else {
+                    return None;
+                };
                 let slot = *self.vars.entry(name).or_insert(next_id);
                 if usize::from(slot) >= MAX_SLICE_VARS {
                     return None;
                 }
                 self.push_node(SliceNode::Var(slot))
             }
-            _ => None,
+            Tok::RParen | Tok::Plus | Tok::Minus | Tok::Star | Tok::Slash | Tok::Percent
+            | Tok::Amp | Tok::Pipe | Tok::Caret | Tok::Bang | Tok::Shl | Tok::Shr => None,
         }
     }
 }

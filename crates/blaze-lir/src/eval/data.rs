@@ -36,20 +36,21 @@
 //!
 //! Deterministic: data are numbered in the order first referenced, and nothing observable
 //! depends on a number (different allocations are unordered: memory.rs `ptr_compare`).
-//! Storage: the crate's present form, std `Vec` in the run's allocator.
+//! The placement map is only an index. Its iteration order never determines an id.
 
-use alloc::vec::Vec;
+use blaze_hash::{FixedState, Map, MapOpts};
 use core::alloc::Allocator;
 
 use super::{
     EvalError, Outcome, Run, Val,
-    memory::{Alloc, Byte, plain},
+    memory::{Alloc, Byte, put_pointer},
 };
 use crate::{
     IntCond, Op,
-    arith::mask,
+    arith::{mask, sext},
     body::{Bodies, BodyId, DatumId, Target},
-    func::{DataId, PositionField, RefId, RefKind, Sig, SigId},
+    func::{DataId, PositionField, RefId, RefKind, SigId},
+    interp::same_sig,
 };
 
 /// The refusal of a call, direct or through a pointer, of a function outside the program.
@@ -62,10 +63,6 @@ pub(super) const NO_POSITION: &str =
 
 /// The most alignment a datum may ask: `1 << 29`, Rust's largest (`#[repr(align)]`).
 const MOST_ALIGN: u32 = 29;
-
-/// A type's bit 15: a compound, a row of its own function's `compounds` table (ty.rs, "The
-/// encoding"), so not comparable across bodies.
-const COMPOUND: u16 = 1 << 15;
 
 /// What an allocation of the run's memory is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,7 +78,7 @@ pub(super) enum Kind {
 }
 
 /// What a placed allocation is, by identity: each is placed once per run.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Placed {
     /// Row `row` of body `body`'s own data (`RefKind::Data`).
     Own(BodyId, u32),
@@ -92,30 +89,30 @@ pub(super) enum Placed {
 }
 
 /// The run's data and functions: the allocations no frame closes.
-pub(super) struct Data<A: Allocator> {
+pub(super) struct Data<'s, A: Allocator> {
     /// Data and functions, by id ascending (ids are taken from `Memory::next` as placed).
-    pub(super) fixed: Vec<Alloc, A>,
-    /// `Memory::bytes[..end]` are the data's bytes; the stack slots' follow.
-    pub(super) end: usize,
-    /// Each placed allocation's id, by what it is, ascending.
-    placed: Vec<(Placed, u32), A>,
+    pub(super) fixed: crate::GuardedVec<'s, Alloc>,
+    /// Each placed allocation's id, by what it is.
+    placed: Map<Placed, u32, FixedState, A>,
     /// The function each `Kind::Func { at }` names.
-    funcs: Vec<BodyId, A>,
+    funcs: crate::GuardedVec<'s, BodyId>,
 }
 
-impl<A: Allocator + Clone> Data<A> {
-    pub(super) fn new_in(alloc: A) -> Data<A> {
-        let (fixed, placed, funcs) = (Vec::new_in(alloc.clone()), Vec::new_in(alloc.clone()), Vec::new_in(alloc));
-        Data { fixed, end: 0, placed, funcs }
+impl<'s, A: Allocator + Clone> Data<'s, A> {
+    pub(super) fn new_in(alloc: A, grant: blaze_own::Alloc<'s>) -> Data<'s, A> {
+        Data {
+            fixed: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
+            placed: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            funcs: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
+        }
     }
 
     fn id_of(&self, what: Placed) -> Option<u32> {
-        let at = self.placed.binary_search_by_key(&what, |it| it.0).ok()?;
-        Some(self.placed[at].1)
+        self.placed.get(&what).copied()
     }
 }
 
-impl<'a, A: Allocator + Clone> Run<'a, A> {
+impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
     /// `data_addr`, `tls_addr` or `func_addr` of its reference: the pointer to the datum or
     /// function, placed on its first reference in the run. That the reference's kind fits the
     /// operation is the verifier's ("an address of a reference of another kind"): every body a
@@ -130,20 +127,23 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
     /// What reference `reference` of the running body names.
     fn resolve(&self, inst: usize, reference: RefId) -> Result<Placed, EvalError> {
         let rec = self.view.reference(reference);
-        let kind = RefKind::from_word(rec.kind);
-        if kind == Some(RefKind::Data) {
-            return match (rec.place as usize) < self.view.datas.len() {
+        let mismatch = "a reference the run's bodies answer with a target of another kind";
+        match RefKind::from_word(rec.kind) {
+            Some(RefKind::Data) => match crate::index(rec.place) < self.view.datas.len() {
                 true => Ok(Placed::Own(self.body, rec.place)),
                 false => Err(self.refuse(inst, "a data reference past its function's data")),
-            };
-        }
-        let bodies: &'a dyn Bodies = self.bodies;
-        match (kind, bodies.target(self.body, reference)) {
-            (Some(RefKind::Func), Some(Target::Func(id))) => Ok(Placed::Func(id)),
-            (Some(RefKind::Static | RefKind::Tls | RefKind::Vtable), Some(Target::Datum(id))) => Ok(Placed::Given(id)),
-            (Some(RefKind::Func), None) => Err(self.refuse(inst, "a function reference the run's bodies name no function for")),
-            (_, None) => Err(self.refuse(inst, "a static, thread-local or vtable the run's bodies do not give")),
-            _ => Err(self.refuse(inst, "a reference the run's bodies answer with a target of another kind")),
+            },
+            Some(RefKind::Func) => match self.bodies.target(self.body, reference) {
+                Some(Target::Func(id)) => Ok(Placed::Func(id)),
+                Some(Target::Datum(_)) => Err(self.refuse(inst, mismatch)),
+                None => Err(self.refuse(inst, "a function reference the run's bodies name no function for")),
+            },
+            Some(RefKind::Static | RefKind::Tls | RefKind::Vtable) => match self.bodies.target(self.body, reference) {
+                Some(Target::Datum(id)) => Ok(Placed::Given(id)),
+                Some(Target::Func(_)) => Err(self.refuse(inst, mismatch)),
+                None => Err(self.refuse(inst, "a static, thread-local or vtable the run's bodies do not give")),
+            },
+            None => Err(self.refuse(inst, "a reference of unknown kind")),
         }
     }
 
@@ -154,7 +154,10 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
             return Ok(id);
         }
         let id = self.make(inst, first)?;
-        let mut work = Vec::new_in(self.alloc.clone());
+        let mut work = crate::guard_vec(blaze_own::cap::Vec::new(), self.memory.grant);
+        if work.try_reserve(1).is_err() {
+            return Err(self.refuse(inst, "a relocation queue beyond the evaluator's capacity"));
+        }
         work.push((first, id));
         while let Some((what, at)) = work.pop() {
             match what {
@@ -203,14 +206,17 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
     }
 
     /// `target`'s id: placed already, or placed now and its relocations queued on `work`.
-    fn placed_or_queued<B: Allocator>(
+    fn placed_or_queued(
         &mut self,
         inst: usize,
         target: Placed,
-        work: &mut Vec<(Placed, u32), B>,
+        work: &mut crate::GuardedVec<'_, (Placed, u32)>,
     ) -> Result<u32, EvalError> {
         if let Some(id) = self.memory.data.id_of(target) {
             return Ok(id);
+        }
+        if work.try_reserve(1).is_err() {
+            return Err(self.refuse(inst, "a relocation queue beyond the evaluator's capacity"));
         }
         let id = self.make(inst, target)?;
         work.push((target, id));
@@ -221,15 +227,16 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
     /// bytes (relocation words still plain until `write_pointer`), inserted at the end of the
     /// data's bytes, before every stack slot's (whose starts move up by its size).
     fn make(&mut self, inst: usize, what: Placed) -> Result<u32, EvalError> {
-        let id = self.memory.next;
-        if id >= Val::NO_SLOT {
+        let Some(id) = self.memory.fresh_ids(1) else {
             return Err(self.refuse(inst, "more allocations over one run than it numbers"));
-        }
+        };
         let bodies: &'a dyn Bodies = self.bodies;
         let (kind, bytes, align): (Kind, &[u8], u32) = match what {
             Placed::Own(_, row) => {
                 let id = DataId(row);
-                (Kind::ReadOnly, self.view.data_bytes_of(id), self.view.datas[id.index()].align)
+                let rec = self.view.datas.get(id.index())
+                    .ok_or_else(|| self.refuse(inst, "a missing datum"))?;
+                (Kind::ReadOnly, self.view.data_bytes_of(id), rec.align)
             }
             Placed::Given(datum) => {
                 let Some(datum) = bodies.datum(datum) else {
@@ -242,6 +249,9 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
                 let Ok(at) = u32::try_from(self.memory.data.funcs.len()) else {
                     return Err(self.refuse(inst, "more functions over one run than it numbers"));
                 };
+                if self.memory.data.funcs.try_reserve(1).is_err() {
+                    return Err(self.refuse(inst, "a function table beyond the evaluator's capacity"));
+                }
                 self.memory.data.funcs.push(body);
                 (Kind::Func { at }, &[], 0)
             }
@@ -252,20 +262,38 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Ok(size) = u32::try_from(bytes.len()) else {
             return Err(self.refuse(inst, "a datum of 2^32 bytes or more"));
         };
-        let start = self.memory.data.end;
+        if self.view.head.ptr_bits == 32 && size > i32::MAX.unsigned_abs() {
+            return Err(self.refuse(inst, "a datum larger than target isize::MAX"));
+        }
+        if self.memory.data.fixed.try_reserve(1).is_err() || self.memory.data.placed.try_reserve(1).is_err() {
+            return Err(self.refuse(inst, "a data table beyond the evaluator's capacity"));
+        }
+        if self.memory.reserve_bytes(bytes.len()).is_none() {
+            return Err(self.refuse(inst, "a datum exceeding the evaluator's memory capacity"));
+        }
+        // Data ends at the first stack slot, or at the end of memory if there are none.
+        let start = self.memory.allocs.as_slice().first()
+            .map_or(self.memory.bytes.len(), |slot| crate::index(slot.start));
+        let Ok(start) = u32::try_from(start) else {
+            return Err(self.refuse(inst, "a datum offset beyond u32"));
+        };
         // Inserted at `start`: appended, then rotated into place (`splice` needs a nightly
         // allocator bound `A` does not carry).
-        self.memory.bytes.extend(bytes.iter().map(|&it| plain(it)));
-        self.memory.bytes[start..].rotate_right(bytes.len());
+        self.memory.bytes.extend_from_iter(bytes.iter().copied().map(Byte::Plain));
+        let Some(tail) = self.memory.bytes.get_mut(crate::index(start)..).filter(|tail| tail.len() >= bytes.len()) else {
+            return Err(self.refuse(inst, "a datum beyond the backing store"));
+        };
+        tail.rotate_right(bytes.len());
         for slot in self.memory.allocs.iter_mut() {
-            slot.start += bytes.len();
+            slot.start += size;
         }
-        self.memory.data.end += bytes.len();
-        self.memory.data.fixed.push(Alloc { id, start, size, align: align as u8, live: true, kind });
-        self.memory.next = id + 1;
-        let placed = &mut self.memory.data.placed;
-        let at = placed.partition_point(|it| it.0 < what);
-        placed.insert(at, (what, id));
+        let Ok(align) = u8::try_from(align) else {
+            return Err(self.refuse(inst, "a datum alignment beyond u8"));
+        };
+        self.memory.data.fixed.push(Alloc { id, start, size, align, live: true, kind });
+        if self.memory.data.placed.insert(what, id).is_some() {
+            return Err(self.refuse(inst, "a duplicate data placement"));
+        }
         Ok(id)
     }
 
@@ -275,16 +303,23 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some(alloc) = self.memory.find(datum) else {
             return Err(self.refuse(inst, "a relocation of a datum the run did not place"));
         };
-        let width = (self.view.head.ptr_bits / 8) as usize;
-        let offset = offset as usize;
-        if offset + width > alloc.size as usize {
+        let width = crate::index(self.view.head.ptr_bits / 8);
+        let offset = crate::index(offset);
+        if offset.checked_add(width).map_or(true, |end| end > crate::index(alloc.size)) {
             return Err(self.refuse(inst, "a relocation past its datum's bytes"));
         }
-        let bits = i128::from(addend) as u128;
-        let first = alloc.start + offset;
-        for (i, at) in (first..first + width).enumerate() {
-            self.memory.bytes[at] = Byte { value: (bits >> (8 * i)) as u8, init: true, index: i as u8, prov: to };
+        let first = crate::index(alloc.start) + offset;
+        let Some(bytes) = self.memory.bytes.get_mut(first..).and_then(|tail| tail.get_mut(..width)) else {
+            return Err(self.refuse(inst, "a relocation beyond the backing store"));
+        };
+        if bytes.iter().any(|byte| matches!(byte, Byte::Pointer { .. })) {
+            return Err(self.refuse(inst, "overlapping pointer relocations in a datum"));
         }
+        let bits = u128::from_ne_bytes(i128::from(addend).to_ne_bytes());
+        let Ok(offset) = i64::try_from(sext(bits, self.view.head.ptr_bits)) else {
+            return Err(self.refuse(inst, "a relocation offset beyond i64"));
+        };
+        put_pointer(bytes, to, offset);
         Ok(())
     }
 
@@ -294,13 +329,16 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some(alloc) = self.memory.find(datum) else {
             return Err(self.refuse(inst, "a source position of a datum the run did not place"));
         };
-        let offset = offset as usize;
-        if offset + 4 > alloc.size as usize {
+        let offset = crate::index(offset);
+        if offset.checked_add(4).map_or(true, |end| end > crate::index(alloc.size)) {
             return Err(self.refuse(inst, "a source position past its datum's bytes"));
         }
-        let first = alloc.start + offset;
-        for (i, byte) in value.to_le_bytes().into_iter().enumerate() {
-            self.memory.bytes[first + i] = plain(byte);
+        let first = crate::index(alloc.start) + offset;
+        let Some(bytes) = self.memory.bytes.get_mut(first..).and_then(|tail| tail.get_mut(..4)) else {
+            return Err(self.refuse(inst, "a source position beyond the backing store"));
+        };
+        for (dest, byte) in bytes.iter_mut().zip(value.to_le_bytes()) {
+            *dest = Byte::Plain(byte);
         }
         Ok(())
     }
@@ -309,7 +347,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
     pub(super) fn read_only(&self, ptr: Val) -> bool {
         match ptr {
             Val::Ptr { slot, .. } => self.memory.find(slot).is_some_and(|it| it.kind == Kind::ReadOnly),
-            _ => false,
+            Val::Int(_) | Val::Pair(_, _) | Val::Uninit | Val::Tuple { .. } => false,
         }
     }
 
@@ -335,11 +373,21 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
             return Some(Err(self.refuse(inst, "an ordering of function pointers: a function has no address")));
         }
         let width = self.view.head.ptr_bits;
-        let known = |slot: u32, offset: i128| slot != Val::NO_SLOT || offset as u128 & mask(width) == 0;
-        if !known(sa, oa) || !known(sb, ob) {
-            return Some(Err(self.refuse(inst, "a function pointer compared with a pointer of no provenance")));
+        // A displaced function address can wrap to null or into another
+        // allocation. Only a shared base cancels out of such a comparison.
+        let known = |slot: u32, offset: i128| {
+            if slot == Val::NO_SLOT {
+                return u128::from_ne_bytes(offset.to_ne_bytes()) & mask(width) == 0;
+            }
+            self.memory.find(slot).is_some_and(|alloc| match alloc.kind {
+                Kind::Func { .. } => offset == 0,
+                Kind::Stack | Kind::Writable | Kind::ReadOnly => (0..i128::from(alloc.size)).contains(&offset),
+            })
+        };
+        if sa != sb && (!known(sa, oa) || !known(sb, ob)) {
+            return Some(Err(self.refuse(inst, "a function comparison requiring an unknown address")));
         }
-        let equal = sa == sb && oa == ob;
+        let equal = sa == sb && (u128::from_ne_bytes(oa.to_ne_bytes()) & mask(width)) == (u128::from_ne_bytes(ob.to_ne_bytes()) & mask(width));
         Some(Ok(Val::Int(u128::from(equal == (cond == IntCond::Eq)))))
     }
 
@@ -356,7 +404,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Val::Ptr { slot, offset } = self.get(inst, callee)? else {
             return Err(self.refuse(inst, "a call through a value that is not a pointer"));
         };
-        if slot == Val::NO_SLOT && offset as u128 & mask(self.view.head.ptr_bits) == 0 {
+        if slot == Val::NO_SLOT && u128::from_ne_bytes(offset.to_ne_bytes()) & mask(self.view.head.ptr_bits) == 0 {
             return undefined("a call through a null pointer");
         }
         let Some(Alloc { kind: Kind::Func { at }, .. }) = self.memory.find(slot) else {
@@ -365,11 +413,16 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         if offset != 0 {
             return undefined("a call through a pointer offset from its function");
         }
-        let id = self.memory.data.funcs[at as usize];
+        let &id = self.memory.data.funcs.get(crate::index(at))
+            .ok_or_else(|| self.refuse(inst, "a missing function pointer target"))?;
         let bodies: &'a dyn Bodies = self.bodies;
         let Some(view) = bodies.body(id) else {
             return Err(self.refuse(inst, OUTSIDE));
         };
+        let view = self.verified_callee(inst, id, view)?;
+        if self.view.head.ptr_bits != view.head.ptr_bits {
+            return Err(self.refuse(inst, "a call between bodies with different pointer widths"));
+        }
         let want = self.view.sig(sig);
         let have = view.sig(SigId(view.head.sig));
         match same_sig(want, have) {
@@ -379,22 +432,4 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         }
         self.enter_call(inst, op, id, view, args).map(Ok)
     }
-}
-
-/// Whether a call of signature `a` may run a body of signature `b`: the same convention and
-/// form, and the same parameter and return types in order (types that are compounds are rows
-/// of their own function's table, so refused).
-fn same_sig(a: Sig<'_>, b: Sig<'_>) -> Result<bool, &'static str> {
-    if a.conv != b.conv || a.bits != b.bits || a.params.len() != b.params.len() || a.rets.len() != b.rets.len() {
-        return Ok(false);
-    }
-    for (x, y) in a.params.iter().chain(a.rets).zip(b.params.iter().chain(b.rets)) {
-        if (x.ty | y.ty) & COMPOUND != 0 {
-            return Err("a signature of a compound type compared across bodies");
-        }
-        if x.ty != y.ty {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }

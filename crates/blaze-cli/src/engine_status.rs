@@ -99,21 +99,20 @@ impl Label {
 
     pub(crate) fn as_str(&self) -> &str {
         // Whole characters alone are written (`write_str`): the bytes are UTF-8.
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        self.bytes.get(..usize::from(self.len)).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
     }
 }
 
 impl fmt::Write for Label {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let at = usize::from(self.len);
-        let room = LABEL - at;
-        let mut take = text.len().min(room);
-        while !text.is_char_boundary(take) {
-            take -= 1;
-        }
-        self.bytes[at..at + take].copy_from_slice(&text.as_bytes()[..take]);
-        self.len = (at + take) as u8;
-        if take < text.len() { Err(fmt::Error) } else { Ok(()) }
+        let room = LABEL.checked_sub(at).ok_or(fmt::Error)?;
+        let prefix = bstd::safety::truncate_utf8(text, room);
+        let end = at + prefix.len();
+        let len = u8::try_from(end).map_err(|_| fmt::Error)?;
+        self.bytes.get_mut(at..end).ok_or(fmt::Error)?.copy_from_slice(prefix.as_bytes());
+        self.len = len;
+        if prefix.len() < text.len() { Err(fmt::Error) } else { Ok(()) }
     }
 }
 
@@ -239,7 +238,7 @@ impl SlowestRing {
         }
         if count < TOP_SLOWEST {
             self.items.copy_within(pos..count, pos + 1);
-            self.len = u8::try_from(count + 1).unwrap_or(TOP_SLOWEST as u8);
+            self.len = u8::try_from(count + 1).unwrap_or(u8::MAX);
         } else {
             self.items.copy_within(pos..TOP_SLOWEST - 1, pos + 1);
         }
@@ -286,7 +285,25 @@ impl CoordinatorOp {
     /// Four low bits hold the operation (`0..=15`); the remaining bits hold exact nanoseconds for
     /// commands lasting up to ~36 years. Saturate rather than wrap beyond that range.
     fn pack(self, now_ns: u64) -> u64 {
-        (now_ns.min(u64::MAX >> 4) << 4) | u64::from(self as u8)
+        let tag = match self {
+            Self::Idle => 0,
+            Self::Planning => 1,
+            Self::AdmitPipeline => 2,
+            Self::Dispatch => 3,
+            Self::CollectWait => 4,
+            Self::Merge => 5,
+            Self::PutPhase => 6,
+            Self::FlushStore => 7,
+            Self::ServeFound => 8,
+            Self::NextPhase => 9,
+            Self::PhaseArena => 10,
+            Self::Finish => 11,
+            Self::MakeLines => 12,
+            Self::PrintAnswer => 13,
+            Self::SaveAnswer => 14,
+            Self::CommitStore => 15,
+        };
+        (now_ns.min(u64::MAX >> 4) << 4) | tag
     }
 
     fn unpack(packed: u64) -> (Self, u64) {
@@ -442,9 +459,7 @@ impl<'b> SlotHandle<'b> {
         let mut label = Label::EMPTY;
         make(&mut label);
         let mut held = slot.lock();
-        if let Some(entry) = held.as_mut()
-            && entry.ticket == self.ticket
-        {
+        if let Some(entry) = held.as_mut().filter(|entry| entry.ticket == self.ticket) {
             entry.label = label;
             entry.done = done;
             entry.total = total;
@@ -626,7 +641,8 @@ impl<'r> Board<'r> {
 
     /// `who` writes the stopped status, unless the other claimed it first.
     pub(crate) fn claim(&self, who: Claim) -> bool {
-        self.claimed.compare_exchange(0, who as u8, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        let tag = match who { Claim::Driver => 1, Claim::Watcher => 2 };
+        self.claimed.compare_exchange(0, tag, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
     /// A phase of `stage` begins now with `known` tasks.
@@ -634,7 +650,9 @@ impl<'r> Board<'r> {
         let counts = &self.counts[stage.index()];
         counts.known.fetch_add(known, Ordering::AcqRel);
         counts.phase_from.store(now.saturating_add(1), Ordering::Release);
-        self.stage.store(stage.index() as u8 + 1, Ordering::Release);
+        const { assert!(STAGES <= 255) };
+        let index = bstd::int::Cast::<usize, u8>::truncate(stage.index());
+        self.stage.store(index + 1, Ordering::Release);
         PhaseMark { stage, started: counts.started.load(Ordering::Acquire), done: counts.done.load(Ordering::Acquire), refused: counts.refused.load(Ordering::Acquire) }
     }
 
@@ -780,12 +798,12 @@ impl<'r> Board<'r> {
             if let Some(count) = counts.get_mut(k) {
                 *count = count.saturating_add(1);
             }
-            if let Some(row) = top.get_mut(k)
-                && let Some(at) = row.iter().position(|existing| existing.is_none_or(|e| one.from_ns < e.from_ns))
-            {
-                row.copy_within(at..blaze_screen::MAX_GROUP_ITEMS - 1, at + 1);
-                if let Some(cell) = row.get_mut(at) {
-                    *cell = Some(one);
+            if let Some(row) = top.get_mut(k) {
+                if let Some(at) = row.iter().position(|existing| existing.map_or(true, |e| one.from_ns < e.from_ns)) {
+                    row.copy_within(at..blaze_screen::MAX_GROUP_ITEMS - 1, at + 1);
+                    if let Some(cell) = row.get_mut(at) {
+                        *cell = Some(one);
+                    }
                 }
             }
         }
@@ -795,6 +813,7 @@ impl<'r> Board<'r> {
     /// Each running task, the longest first (ties by slot), at most [`LONGEST`]; and how many
     /// run, named or not. A busy slot is reported separately so status never waits for it.
     fn longest(&self) -> ([Option<Slot>; LONGEST], u64, usize) {
+        const { assert!(LONGEST <= 64); }
         let mut kept: [Option<Slot>; LONGEST] = [None; LONGEST];
         let mut running = self.unslotted.load(Ordering::Acquire);
         let mut busy = 0;
@@ -805,7 +824,7 @@ impl<'r> Board<'r> {
             };
             let Some(one) = *slot else { continue };
             running += 1;
-            let Some(at) = kept.iter().position(|k| k.is_none_or(|k| one.from_ns < k.from_ns)) else { continue };
+            let Some(at) = kept.iter().position(|k| k.map_or(true, |k| one.from_ns < k.from_ns)) else { continue };
             kept.copy_within(at..LONGEST - 1, at + 1);
             kept[at] = Some(one);
         }
@@ -845,22 +864,19 @@ impl<'b> Running<'b> {
             match board.plant {
                 Plant::StopAfter { stage, done: at, by } if stage == self.stage && done == at => board.own.ask_stop(by),
                 Plant::StatusAfter { stage, done: at, by } if stage == self.stage && done == at => board.own.ask_status(by),
-                _ => {}
+                Plant::None | Plant::StopAfter { .. } | Plant::StatusAfter { .. } => {}
             }
         }
         // Cold path only: when a watched task finishes in >= SLOW_ITEM_MIN_NS (200 ms), pop its
         // slot once (so `Drop` skips a second lock) and record it in the `TOP_SLOWEST` ring.
-        if elapsed_ns >= SLOW_ITEM_MIN_NS
-            && let Some(slot_idx) = self.slot.take()
-            && let Some(slot) = board.slots.get(slot_idx)
-        {
-            let popped = slot.lock().take();
-            if let Some(one) = popped
-                && one.ticket == self.ticket
-            {
-                let label = one.label.as_str();
-                if !label.is_empty() {
-                    board.slowest.lock().record(one.kind, label, elapsed_ns / 1_000_000);
+        if elapsed_ns >= SLOW_ITEM_MIN_NS {
+            if let Some(slot) = self.slot.take().and_then(|idx| board.slots.get(idx)) {
+                let popped = slot.lock().take();
+                if let Some(one) = popped.filter(|one| one.ticket == self.ticket) {
+                    let label = one.label.as_str();
+                    if !label.is_empty() {
+                        board.slowest.lock().record(one.kind, label, elapsed_ns / 1_000_000);
+                    }
                 }
             }
         }
@@ -971,7 +987,7 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
         for one in longest.iter().flatten() {
             writeln!(into, "did not stop: `{}` (running {} s)", one.label.as_str(), Secs(now.saturating_sub(one.from_ns)))?;
         }
-        let unnamed = count.saturating_sub(longest.iter().flatten().count() as u64);
+        let unnamed = count.saturating_sub(bstd::int::Cast::<usize, u64>::widen(longest.iter().flatten().count()));
         if unnamed > 0 {
             writeln!(into, "did not stop: {unnamed} more task(s) not named (past the {LONGEST} longest)")?;
         }
@@ -1091,7 +1107,7 @@ impl Watch {
                 self.next_line = now.saturating_add(every);
                 Act::Line
             }
-            _ => Act::Nothing,
+            Some(_) | None => Act::Nothing,
         }
     }
 }
@@ -1134,7 +1150,7 @@ fn check_progress_cap(board: &Board<'_>) -> u8 {
     if bodies_known == 0 {
         let mut highest = board.stage().map_or(0, Stage::index);
         for stage in Stage::ALL {
-            if board.counts.get(stage.index()).is_some_and(|c| c.known.load(Ordering::Acquire) > 0) {
+            if board.counts.get(stage.index()).map_or(false, |c| c.known.load(Ordering::Acquire) > 0) {
                 highest = highest.max(stage.index());
             }
         }
@@ -1260,7 +1276,7 @@ pub(crate) fn fill_dashboard_snapshot(
             }
         }
     }
-    out.worker_count = u8::try_from(worker_len).unwrap_or(blaze_screen::MAX_WORKERS as u8);
+    out.worker_count = u8::try_from(worker_len).unwrap_or(u8::MAX);
 
     if known_sum == 0 && total_active == 0 && board.stage().is_none() {
         *out = blaze_screen::DashboardSnapshot::EMPTY;
@@ -1276,16 +1292,18 @@ pub(crate) fn fill_dashboard_snapshot(
     // Update Blaze's own per-worker-slot sliding-window busy % on the cold snapshot path so
     // live saturation is always tracked even when OS CPU sampling is unavailable.
     let pool_slots = usize::from(out.total_workers.max(out.active_workers)).min(blaze_screen::MAX_WORKERS);
-    if pool_slots > 0 && let Some(mut duty) = board.worker_duty.try_lock() {
-        if !duty.initialized || out.elapsed_ms.saturating_sub(duty.last_sample_ms) >= WORKER_DUTY_SAMPLE_MS {
-            duty.tracker.record_active_count(usize::from(out.active_workers), pool_slots);
-            duty.last_sample_ms = out.elapsed_ms;
-            duty.initialized = true;
-        }
-        let mut wpcts = [0u8; blaze_screen::MAX_WORKERS];
-        let wn = usize::from(duty.tracker.write_pct(&mut wpcts)).min(blaze_screen::MAX_WORKERS);
-        if wn > 0 {
-            out.core_util.set_worker_busy_pct(&wpcts[..wn]);
+    if pool_slots > 0 {
+        if let Some(mut duty) = board.worker_duty.try_lock() {
+            if !duty.initialized || out.elapsed_ms.saturating_sub(duty.last_sample_ms) >= WORKER_DUTY_SAMPLE_MS {
+                duty.tracker.record_active_count(usize::from(out.active_workers), pool_slots);
+                duty.last_sample_ms = out.elapsed_ms;
+                duty.initialized = true;
+            }
+            let mut wpcts = [0u8; blaze_screen::MAX_WORKERS];
+            let wn = usize::from(duty.tracker.write_pct(&mut wpcts)).min(blaze_screen::MAX_WORKERS);
+            if wn > 0 {
+                out.core_util.set_worker_busy_pct(&wpcts[..wn]);
+            }
         }
     }
     if let Some((rss, peak)) = blaze_core::own_footprint() {
@@ -1457,13 +1475,6 @@ fn run_watched<R>(
     work: impl FnOnce() -> R,
 ) -> Result<R, StatusError> {
     let spawner = cx.spawner();
-    struct Over<'b, 'r>(&'b Board<'r>, &'b Signal);
-    impl Drop for Over<'_, '_> {
-        fn drop(&mut self) {
-            self.0.finish();
-            self.1.notify_all();
-        }
-    }
     let woken = Signal::new("engine.status.tick");
     let parked = Lock::new("engine.status.park", ());
     // The watcher's context is made on its thread (as run_line.rs's ticker's); its failure is
@@ -1494,7 +1505,10 @@ fn run_watched<R>(
                 }
             })
             .map_err(|why| StatusError::Watcher { kind: why.kind() })?;
-        let over = Over(board, &woken);
+        let over = bstd::safety::ScopeGuard::new(board, |board| {
+            board.finish();
+            woken.notify_all();
+        });
         let got = work();
         drop(over);
         Ok(got)
@@ -1528,9 +1542,7 @@ fn act_on(cx: &Cx, host: Option<&Host>, root: &Dir<ReadWrite>, err: &Out, board:
     if text.is_refused() {
         let _ = writeln!(text, "(the status passed {TEXT} bytes: cut here)");
     }
-    if let Heading::Stopped { .. } = heading
-        && err.is_terminal()
-    {
+    if matches!(heading, Heading::Stopped { .. }) && err.is_terminal() {
         // Leave alternate screen before writing the stopped status so the report lands on the
         // primary screen and remains visible after exit.
         _ = err.write_all(cx, blaze_screen::LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
@@ -1583,7 +1595,13 @@ impl fmt::Display for Gb {
 
 #[cfg(test)]
 mod board_fast_path_tests {
-    use super::*;
+    use core::fmt::Write as _;
+
+    use super::{
+        Asking, Board, By, CoordinatorOp, Counts, Duration, FixedString, Heading, Label, Lock,
+        Ordering, SLOTS, Slot, SlotHandle, SlotsActiveGuard, Stage, TEXT, check_progress_cap,
+        fill_dashboard_snapshot, write_status,
+    };
 
     #[test]
     fn coordinator_status_after_names_ended_restores_nested_operation_and_timestamp() {

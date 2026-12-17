@@ -46,8 +46,7 @@ pub fn main() {}
 struct Bodies;
 
 impl Par for Bodies {
-    // The external scope driver owns this allocator-typed output buffer.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 
@@ -73,16 +72,16 @@ impl<'t> SourceTexts<'t> for WithDep<'t> {
 
 /// The two crates' inputs (the user crate at 0, `dep` last), leaked for the test's life.
 fn two_crates(user: &'static str, dep: &'static str) -> (&'static [CrateInput<'static>], Sysroot, &'static WithDep<'static>, usize) {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
-    let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2021"), "a known edition");
     let user_files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), user.to_string())].into_boxed_slice());
     let dep_files: &'static [(String, String)] = Box::leak(vec![("/dep/src/lib.rs".to_string(), dep.to_string())].into_boxed_slice());
     let user: &'static UserCrate<'static> = Box::leak(Box::new(UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: user_files, edition, panic: blaze_build::Panic::Unwind }));
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user, tc).unwrap_or_else(|e| panic!("the crates: {e}"))));
     let mut crates: Vec<CrateInput<'static>> = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let dep_at = crates.len();
     let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("dep", dep_at)].into_boxed_slice());
@@ -124,7 +123,7 @@ fn a_projection_through_a_body_impl_is_the_same_under_both() {
     let deps = BodyDeps::of_names(bodies, dep, alloc);
     let prepares = Prepares::new_in(bump);
     let scope: BodyScope<'static> = body_scope(c_bod, &deps, &crates[dep], dep, held, texts, prepares, bump).unwrap_or_else(|e| panic!("body_scope(up): {e}"));
-    let block = *scope.outermost.first().expect("`up`'s body has its outermost block");
+    let block = *crate::must_some(scope.outermost.first(), "`up`'s body has its outermost block");
 
     // The answer: `Local` read in `up`'s block, under each strategy.
     let world = BodyWorld { krate: c_bod, body: &scope };

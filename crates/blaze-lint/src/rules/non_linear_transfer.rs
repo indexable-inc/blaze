@@ -28,13 +28,12 @@ pub(crate) const RULE: Module = Module {
 const NON_LINEAR_TRANSFER: u8 = 0;
 
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
-    if let Some(tok) = view.tok(i)
-        && !tok.in_attr()
+    let Some(tok) = view.tok(i) else { return };
+    if !tok.in_attr()
         && !tok.after_dot()
         && !tok.after_colons()
         && view.is_ident(i, "struct")
-        && let Some(name) = view.ident(i + 1)
-        && is_transfer_handle_name(name)
+        && view.ident(i + 1).is_some_and(is_transfer_handle_name)
         && !struct_has_linear_attr(view, i)
         && !is_locally_allowed(view, i, "non_linear_transfer")
     {
@@ -69,12 +68,10 @@ fn struct_has_linear_attr(view: &View<'_, '_>, struct_idx: usize) -> bool {
     let mut p = struct_idx;
     // Walk back past visibility (`pub`, `pub(...)`).
     if p > 0 {
-        if view.punct(p - 1, b')')
-            && let Some(open) = view.opening(p - 1)
-            && open > 0
-            && view.is_ident(open - 1, "pub")
-        {
-            p = open - 1;
+        if view.punct(p - 1, b')') {
+            if let Some(open) = view.opening(p - 1).filter(|&o| o > 0 && view.is_ident(o - 1, "pub")) {
+                p = open - 1;
+            }
         } else if view.is_ident(p - 1, "pub") {
             p -= 1;
         }

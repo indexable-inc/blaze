@@ -82,17 +82,17 @@ fn main() {}
 
 fn check_future_imports(program: &str, cases: &[(&str, Option<&str>)]) {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let toolchain = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let files = [("/imports/src/main.rs".to_owned(), program.to_owned())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024");
     let user = UserCrate { name: "imports", dir: "/imports/", root: "/imports/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-    let inputs = Inputs::new(&user, &toolchain).expect("fixture and toolchain");
+    let inputs = crate::must_ok(Inputs::new(&user, &toolchain), "fixture and toolchain");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve the fixture");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve the fixture");
     let sources = [SourceFile { path: "src/main.rs", text: program }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("inference frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front end");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "inference frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "front end");
     let bodies = world.bodies(alloc);
     for &(name, error) in cases {
         let b = bodies.iter().find_map(|&(b, _)| match b {
@@ -141,17 +141,17 @@ fn main() {}
 #[test]
 fn boxed_return_values_keep_the_future_output_and_stream_item() {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("open the installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let toolchain = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "open the installed toolchain");
     let files = [("/boxed/src/main.rs".to_owned(), PROGRAM.to_owned())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024");
     let user = UserCrate { name: "boxed", dir: "/boxed/", root: "/boxed/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-    let inputs = Inputs::new(&user, &toolchain).expect("toolchain and user crate");
+    let inputs = crate::must_ok(Inputs::new(&user, &toolchain), "toolchain and user crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve the boxed-return crate");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve the boxed-return crate");
     let sources = [SourceFile { path: "src/main.rs", text: PROGRAM }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front end");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "front end");
     let bodies = world.bodies(alloc);
     let body = |name: &str| {
         bodies.iter().find_map(|&(b, _)| {
@@ -172,12 +172,12 @@ fn boxed_return_values_keep_the_future_output_and_stream_item() {
     for name in ["different_output", "different_item"] {
         let b = body(name);
         let BodyRef::Free(k) = b else { panic!("expected a free fn for {name}") };
-        let item = names.item_text(k).expect("the fn's text").text;
+        let item = crate::must_some(names.item_text(k), "the fn's text").text;
         let types = world.check(b, alloc);
         assert!(types.gaps.is_empty() && types.refused.is_none() && types.undecided.is_empty(), "{name}: {types:?}");
         let [diag] = types.diagnostics.as_slice() else { panic!("{name}: expected one type mismatch, got {types:?}") };
         assert_eq!(diag.code, "E0308", "{name}: {types:?}");
-        assert_eq!(item.get(diag.start as usize..diag.end as usize), Some("value"), "{name}: {types:?}");
+        assert_eq!(item.get(crate::must_ok(usize::try_from(diag.start), "source offset")..crate::must_ok(usize::try_from(diag.end), "source offset")), Some("value"), "{name}: {types:?}");
     }
     let types = world.check(body("absent"), alloc);
     assert!(types.gaps.is_empty() && types.refused.is_none() && types.undecided.is_empty(), "{types:?}");

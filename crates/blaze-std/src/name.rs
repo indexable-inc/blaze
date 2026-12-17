@@ -74,83 +74,210 @@ pub const fn refused(raw: &str) -> Option<NameWhy> {
     None
 }
 
-/// One typed name: an `Arc<str>` checked by [`refused`] as it is made.
-macro_rules! typed_name {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] // clone: a refcount, no allocation
-        pub struct $name(Arc<str>);
-
-        impl $name {
-            pub fn new(raw: &str) -> Result<$name, NameError> {
-                if let Some(why) = refused(raw) {
-                    // alloc: an error's message.
-                    return Err(NameError { kind: stringify!($name), name: raw.to_owned(), why });
-                }
-                // alloc: once per name, its text.
-                Ok($name(Arc::from(raw)))
-            }
-
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, concat!(stringify!($name), "({:?})"), self.as_str())
-            }
-        }
-
-        impl TryFrom<&str> for $name {
-            type Error = NameError;
-
-            fn try_from(raw: &str) -> Result<$name, NameError> {
-                $name::new(raw)
-            }
-        }
-    };
+/// Check before allocating the shared name. Only errors need a separate string.
+fn checked_name(kind: &'static str, raw: &str) -> Result<Arc<str>, NameError> {
+    if let Some(why) = refused(raw) {
+        // alloc: an error's message.
+        return Err(NameError { kind, name: raw.to_owned(), why });
+    }
+    // alloc: once per name, its text.
+    Ok(Arc::from(raw))
 }
 
-typed_name! {
-    /// A key in the OS keychain or in hardware: what [`crate::keys::Keys`] takes.
-    KeyName
+/// A key in the OS keychain or in hardware: what [`crate::keys::Keys`] takes.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct KeyName(Arc<str>);
+
+impl KeyName {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("KeyName", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
 }
-typed_name! {
-    /// A certificate authority: what [`crate::roots::Roots`] is a set of.
-    Authority
+
+impl fmt::Display for KeyName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
-typed_name! {
-    /// A time zone, as the zone database names it (`Europe/Paris`).
-    ZoneName
+
+impl fmt::Debug for KeyName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "KeyName({:?})", self.as_str()) }
 }
-typed_name! {
-    /// A language tag (`en-GB`).
-    Language
+
+impl TryFrom<&str> for KeyName {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
 }
-typed_name! {
-    /// A user's login name.
-    UserName
+
+/// A certificate authority: what [`crate::roots::Roots`] is a set of.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Authority(Arc<str>);
+
+impl Authority {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("Authority", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
 }
-typed_name! {
-    /// A module of native code: what [`crate::code::Code`] loads.
-    ModuleName
+
+impl fmt::Display for Authority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
-typed_name! {
-    /// An application another one drives: what [`crate::automation::Automation`] takes.
-    AppName
+
+impl fmt::Debug for Authority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Authority({:?})", self.as_str()) }
 }
-typed_name! {
-    /// A device: a sound card, a camera, a display, a serial port.
-    DeviceName
+
+impl TryFrom<&str> for Authority {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
 }
-typed_name! {
-    /// A service a Bluetooth device offers.
-    ServiceName
+
+/// A time zone, as the zone database names it (`Europe/Paris`).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ZoneName(Arc<str>);
+
+impl ZoneName {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("ZoneName", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl fmt::Display for ZoneName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl fmt::Debug for ZoneName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "ZoneName({:?})", self.as_str()) }
+}
+
+impl TryFrom<&str> for ZoneName {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+}
+
+/// A language tag (`en-GB`).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Language(Arc<str>);
+
+impl Language {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("Language", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl fmt::Display for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl fmt::Debug for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Language({:?})", self.as_str()) }
+}
+
+impl TryFrom<&str> for Language {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+}
+
+/// A user's login name.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UserName(Arc<str>);
+
+impl UserName {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("UserName", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl fmt::Display for UserName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl fmt::Debug for UserName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "UserName({:?})", self.as_str()) }
+}
+
+impl TryFrom<&str> for UserName {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+}
+
+/// A module of native code: what [`crate::code::Code`] loads.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModuleName(Arc<str>);
+
+impl ModuleName {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("ModuleName", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl fmt::Display for ModuleName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl fmt::Debug for ModuleName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "ModuleName({:?})", self.as_str()) }
+}
+
+impl TryFrom<&str> for ModuleName {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+}
+
+/// An application another one drives: what [`crate::automation::Automation`] takes.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AppName(Arc<str>);
+
+impl AppName {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("AppName", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl fmt::Display for AppName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl fmt::Debug for AppName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "AppName({:?})", self.as_str()) }
+}
+
+impl TryFrom<&str> for AppName {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+}
+
+/// A device: a sound card, a camera, a display, a serial port.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeviceName(Arc<str>);
+
+impl DeviceName {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("DeviceName", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl fmt::Display for DeviceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl fmt::Debug for DeviceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "DeviceName({:?})", self.as_str()) }
+}
+
+impl TryFrom<&str> for DeviceName {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
+}
+
+/// A service a Bluetooth device offers.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ServiceName(Arc<str>);
+
+impl ServiceName {
+    pub fn new(raw: &str) -> Result<Self, NameError> { checked_name("ServiceName", raw).map(Self) }
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl fmt::Display for ServiceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl fmt::Debug for ServiceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "ServiceName({:?})", self.as_str()) }
+}
+
+impl TryFrom<&str> for ServiceName {
+    type Error = NameError;
+    fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
 }

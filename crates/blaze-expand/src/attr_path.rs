@@ -92,7 +92,7 @@ impl<'s> Iterator for PathWords<'s, '_> {
             let first = self.first;
             self.first = false;
             let colon = |at: usize| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }));
-            match tokens[at].kind {
+            match tokens.get(at)?.kind {
                 TokenKind::Punct { char: ':', .. } if at + 1 < self.end && colon(at + 1) => {
                     self.at += 2;
                     if first {
@@ -112,7 +112,7 @@ impl<'s> Iterator for PathWords<'s, '_> {
                     self.at += 1;
                     return Some(PathWord::Name(stream.text_at(at)));
                 }
-                _ => {
+                TokenKind::Punct { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
                     self.at += 1;
                     return Some(PathWord::NotAPath);
                 }
@@ -130,8 +130,17 @@ pub fn same_path(a: &TokenStream<'_>, a_at: Range<usize>, b: &TokenStream<'_>, b
         match (x.next(), y.next()) {
             (None, None) => return true,
             (Some(PathWord::NotAPath), _) | (_, Some(PathWord::NotAPath)) => return false,
-            (p, q) if p == q => {}
-            _ => return false,
+            (Some(PathWord::Name(a)), Some(PathWord::Name(b))) => {
+                if !blaze_unicode::eq_canonical(a, b) {
+                    return false;
+                }
+            }
+            (Some(a), Some(b)) => {
+                if a != b {
+                    return false;
+                }
+            }
+            (None, Some(_)) | (Some(_), None) => return false,
         }
     }
 }

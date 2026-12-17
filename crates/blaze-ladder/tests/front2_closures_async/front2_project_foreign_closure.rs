@@ -51,17 +51,17 @@ fn main() {}
 /// The bodies named in `order`, checked in that order over ONE `ProjectWorld` (the records
 /// path), each with its verdict shown: `clean`, or its diagnostics' codes, gaps and refusal.
 fn check_in_order(order: &[&str]) -> Vec<(String, String)> {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), PROGRAM.to_string())];
-    let edition = edition::PackageEdition::of_manifest(RUST_EDITION).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(RUST_EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: PROGRAM }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));

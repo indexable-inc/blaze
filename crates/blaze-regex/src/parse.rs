@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String, Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec, cap, replace_linear};
 
 use super::{RegexError, RegexErrorKind, RegexLimits, RegexPlant};
 
@@ -75,9 +75,9 @@ pub enum AnchorKind {
 pub struct NamedCapture {
     /// 1-based capturing group index.
     pub group: u32,
-    /// Start byte offset in [`Ast::capture_names`].
+    /// Start byte offset in the AST's capture name buffer.
     pub name_start: u32,
-    /// Length in bytes in [`Ast::capture_names`].
+    /// Length in bytes in the AST's capture name buffer.
     pub name_len: u32,
 }
 
@@ -125,10 +125,18 @@ pub struct Ast<A: Allocator> {
     pub children: Vec<NodeId, A>,
     pub ranges: Vec<CharRange, A>,
     pub named_captures: Vec<NamedCapture, A>,
-    pub capture_names: String<A>,
+    pub(super) capture_names: cap::String,
+    storage: A,
     pub root: NodeId,
     /// Total number of capturing groups including group `0`.
     pub num_groups: usize,
+}
+
+impl<A: Allocator> Drop for Ast<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.storage);
+        replace_linear(&mut self.capture_names, cap::String::new()).drop_with(erased.handle());
+    }
 }
 
 impl<A: Allocator> Ast<A> {
@@ -231,30 +239,42 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
     pattern: &str,
     limits: RegexLimits,
     options: ParseOptions,
-    alloc: A,
+    storage: A,
     plant: RegexPlant,
 ) -> Result<Ast<A>, RegexError> {
-    if pattern.len() > limits.most_pattern_bytes {
+    // Classes are flat. Even the largest shorthand (\W) emits only five
+    // ranges for two bytes, and ASCII case folding adds at most two per atom.
+    let limit = limits.most_pattern_bytes.min(crate::MAX_PATTERN_BYTES);
+    if pattern.len() > limit {
         return Err(RegexError::new(
             0,
-            RegexErrorKind::PatternTooLarge {
-                bytes: pattern.len(),
-                limit: limits.most_pattern_bytes,
-            },
+            RegexErrorKind::PatternTooLarge { bytes: pattern.len(), limit },
         ));
     }
 
+    let scratch = Erased::new(&storage);
+    with alloc = scratch.handle() { parse_with_stacks(pattern, limits, options, storage, plant) }
+}
+
+fn parse_with_stacks<A: Allocator + Copy>(
+    pattern: &str,
+    limits: RegexLimits,
+    options: ParseOptions,
+    storage: A,
+    plant: RegexPlant,
+) -> Result<Ast<A>, RegexError> using alloc: Alloc<'_> {
     let initial_flags = Flags::from_options(options);
 
-    let mut nodes: Vec<Node, A> = Vec::new_in(alloc);
-    let mut children: Vec<NodeId, A> = Vec::new_in(alloc);
-    let mut ranges: Vec<CharRange, A> = Vec::new_in(alloc);
-    let mut named_captures: Vec<NamedCapture, A> = Vec::new_in(alloc);
-    let mut capture_names: String<A> = String::new_in(alloc);
+    let mut nodes: Vec<Node, A> = Vec::new_in(storage);
+    let mut children: Vec<NodeId, A> = Vec::new_in(storage);
+    let mut ranges: Vec<CharRange, A> = Vec::new_in(storage);
+    let mut named_captures: Vec<NamedCapture, A> = Vec::new_in(storage);
+    let mut declarations = LinearGuard::new(cap::BTreeSet::<&str>::new(), move |v| v.drop_with(alloc));
+    let mut capture_names = LinearGuard::new(cap::String::new(), move |v| v.drop_with(alloc));
 
-    let mut frames: Vec<GroupFrame, A> = Vec::new_in(alloc);
-    let mut seq_stack: Vec<NodeId, A> = Vec::new_in(alloc);
-    let mut alt_stack: Vec<NodeId, A> = Vec::new_in(alloc);
+    let mut frames = LinearGuard::new(cap::Vec::<GroupFrame>::new(), move |v| v.drop_with(alloc));
+    let mut seq_stack = LinearGuard::new(cap::Vec::<NodeId>::new(), move |v| v.drop_with(alloc));
+    let mut alt_stack = LinearGuard::new(cap::Vec::<NodeId>::new(), move |v| v.drop_with(alloc));
 
     frames
         .try_push(GroupFrame {
@@ -274,6 +294,14 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
     while let Some((offset, ch)) = cursor.next_char() {
         match ch {
             '(' => {
+                // Frame zero holds the root alternation. Check before allocating
+                // a group frame or interning a named capture.
+                if frames.len() > crate::MAX_GROUP_DEPTH {
+                    return Err(RegexError::new(
+                        offset,
+                        RegexErrorKind::NestingTooDeep { limit: crate::MAX_GROUP_DEPTH },
+                    ));
+                }
                 let open_flags = flags;
                 if cursor.eat('?') {
                     match cursor.peek() {
@@ -315,6 +343,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
                                 &mut cursor,
                                 offset,
                                 group_u32,
+                                &mut declarations,
                                 &mut named_captures,
                                 &mut capture_names,
                             )?;
@@ -342,6 +371,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
                                 &mut cursor,
                                 offset,
                                 group_u32,
+                                &mut declarations,
                                 &mut named_captures,
                                 &mut capture_names,
                             )?;
@@ -356,7 +386,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
                                 })
                                 .map_err(|r| RegexError::alloc(r.why))?;
                         }
-                        _ => {
+                        Some(_) | None => {
                             let (new_flags, scoped) =
                                 parse_inline_flags(&mut cursor, offset, flags, plant)?;
                             flags = new_flags;
@@ -540,7 +570,8 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
         children,
         ranges,
         named_captures,
-        capture_names,
+        capture_names: LinearGuard::dismiss(capture_names),
+        storage,
         root,
         num_groups: explicit_captures.saturating_add(1),
     })
@@ -555,18 +586,21 @@ fn next_capture_group(
     if *explicit_captures > limit {
         return Err(RegexError::new(offset, RegexErrorKind::TooManyCaptures { limit }));
     }
-    u32::try_from(*explicit_captures)
-        .map_err(|_| RegexError::new(offset, RegexErrorKind::TooManyCaptures { limit }))
+    let Ok(group) = u32::try_from(*explicit_captures) else {
+        return Err(RegexError::new(offset, RegexErrorKind::TooManyCaptures { limit }));
+    };
+    Ok(group)
 }
 
 /// Parse `<name>` right after `<` in `(?<name>...)` or `(?P<name>...)`.
-fn parse_capture_name<A: Allocator>(
-    cursor: &mut Cursor<'_>,
+fn parse_capture_name<'p, A: Allocator>(
+    cursor: &mut Cursor<'p>,
     open_offset: usize,
     group: u32,
+    declarations: &mut cap::BTreeSet<&'p str>,
     named_captures: &mut Vec<NamedCapture, A>,
-    capture_names: &mut String<A>,
-) -> Result<(), RegexError> {
+    capture_names: &mut cap::String,
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     let start_pos = cursor.pos;
     let mut len = 0usize;
     let mut closed = false;
@@ -596,18 +630,15 @@ fn parse_capture_name<A: Allocator>(
         return Err(RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName));
     };
 
-    for &existing in named_captures.as_slice() {
-        let es = usize::try_from(existing.name_start).unwrap_or(0);
-        let el = usize::try_from(existing.name_len).unwrap_or(0);
-        if capture_names.as_str().get(es..es.saturating_add(el)) == Some(name) {
-            return Err(RegexError::new(open_offset, RegexErrorKind::DuplicateCaptureName));
-        }
+    if !declarations.try_insert(name).map_err(|r| RegexError::alloc(r.why))? {
+        return Err(RegexError::new(open_offset, RegexErrorKind::DuplicateCaptureName));
     }
 
-    let name_start = u32::try_from(capture_names.len())
-        .map_err(|_| RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName))?;
-    let name_len = u32::try_from(name.len())
-        .map_err(|_| RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName))?;
+    let (Ok(name_start), Ok(name_len)) =
+        (u32::try_from(capture_names.len()), u32::try_from(name.len()))
+    else {
+        return Err(RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName));
+    };
     capture_names.try_push_str(name).map_err(RegexError::alloc)?;
     named_captures
         .try_push(NamedCapture { group, name_start, name_len })
@@ -615,26 +646,29 @@ fn parse_capture_name<A: Allocator>(
     Ok(())
 }
 
+fn ast_index(value: usize, offset: usize) -> Result<u32, RegexError> {
+    let Ok(index) = u32::try_from(value) else {
+        let limit = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        return Err(RegexError::new(offset, RegexErrorKind::TooManyStates { limit }));
+    };
+    Ok(index)
+}
+
 fn push_node<A: Allocator>(
     nodes: &mut Vec<Node, A>,
     node: Node,
     offset: usize,
 ) -> Result<NodeId, RegexError> {
-    let id = u32::try_from(nodes.len()).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let id = ast_index(nodes.len(), offset)?;
     nodes.try_push(node).map_err(|r| RegexError::alloc(r.why))?;
     Ok(NodeId(id))
 }
 
-fn push_atom<A: Allocator>(
-    frames: &mut Vec<GroupFrame, A>,
-    seq_stack: &mut Vec<NodeId, A>,
+fn push_atom(
+    frames: &mut cap::Vec<GroupFrame>,
+    seq_stack: &mut cap::Vec<NodeId>,
     id: NodeId,
-) -> Result<(), RegexError> {
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     seq_stack.try_push(id).map_err(|r| RegexError::alloc(r.why))?;
     if let Some(frame) = frames.last_mut() {
         frame.can_quantify = true;
@@ -643,14 +677,14 @@ fn push_atom<A: Allocator>(
 }
 
 fn apply_quantifier<A: Allocator>(
-    frames: &mut Vec<GroupFrame, A>,
-    seq_stack: &mut Vec<NodeId, A>,
+    frames: &mut cap::Vec<GroupFrame>,
+    seq_stack: &mut cap::Vec<NodeId>,
     nodes: &mut Vec<Node, A>,
     offset: usize,
     min: u32,
     max: Option<u32>,
     greedy: bool,
-) -> Result<(), RegexError> {
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     let Some(frame) = frames.last_mut() else {
         return Err(RegexError::new(offset, RegexErrorKind::InvalidQuantifier));
     };
@@ -669,7 +703,7 @@ fn apply_quantifier<A: Allocator>(
 fn finish_sequence<A: Allocator>(
     nodes: &mut Vec<Node, A>,
     children: &mut Vec<NodeId, A>,
-    seq_stack: &mut Vec<NodeId, A>,
+    seq_stack: &mut cap::Vec<NodeId>,
     seq_start: usize,
     offset: usize,
 ) -> Result<NodeId, RegexError> {
@@ -683,18 +717,8 @@ fn finish_sequence<A: Allocator>(
         };
         return Ok(single);
     }
-    let children_start = u32::try_from(children.len()).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
-    let children_len = u32::try_from(count).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let children_start = ast_index(children.len(), offset)?;
+    let children_len = ast_index(count, offset)?;
     if let Some(slice) = seq_stack.get(seq_start..) {
         children.try_extend_from_slice(slice).map_err(RegexError::alloc)?;
     }
@@ -705,7 +729,7 @@ fn finish_sequence<A: Allocator>(
 fn finish_alternation<A: Allocator>(
     nodes: &mut Vec<Node, A>,
     children: &mut Vec<NodeId, A>,
-    alt_stack: &mut Vec<NodeId, A>,
+    alt_stack: &mut cap::Vec<NodeId>,
     alt_start: usize,
     offset: usize,
 ) -> Result<NodeId, RegexError> {
@@ -719,18 +743,8 @@ fn finish_alternation<A: Allocator>(
         };
         return Ok(single);
     }
-    let children_start = u32::try_from(children.len()).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
-    let children_len = u32::try_from(count).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let children_start = ast_index(children.len(), offset)?;
+    let children_len = ast_index(count, offset)?;
     if let Some(slice) = alt_stack.get(alt_start..) {
         children.try_extend_from_slice(slice).map_err(RegexError::alloc)?;
     }
@@ -746,43 +760,40 @@ fn parse_inline_flags(
     plant: RegexPlant,
 ) -> Result<(Flags, bool), RegexError> {
     let mut enabling = true;
-    let mut seen_any_flag = false;
-    let mut seen_minus = false;
+    let mut seen = Flags::from_options(ParseOptions::DEFAULT);
+    let mut needs_flag = true;
 
     while let Some((off, ch)) = cursor.next_char() {
         match ch {
-            'i' => {
+            'i' if !seen.case_insensitive => {
+                seen.case_insensitive = true;
                 if plant != RegexPlant::IgnoreCaseFlag {
                     flags.case_insensitive = enabling;
                 }
-                seen_any_flag = true;
+                needs_flag = false;
             }
-            's' => {
+            's' if !seen.dot_all => {
+                seen.dot_all = true;
                 flags.dot_all = enabling;
-                seen_any_flag = true;
+                needs_flag = false;
             }
-            'm' => {
+            'm' if !seen.multi_line => {
+                seen.multi_line = true;
                 flags.multi_line = enabling;
-                seen_any_flag = true;
+                needs_flag = false;
             }
             '-' => {
-                if seen_minus {
+                if !enabling {
                     return Err(RegexError::new(off, RegexErrorKind::InvalidFlag));
                 }
-                seen_minus = true;
+                needs_flag = true;
                 enabling = false;
             }
-            ')' => {
-                if !seen_any_flag {
+            ')' | ':' => {
+                if needs_flag {
                     return Err(RegexError::new(open_offset, RegexErrorKind::InvalidFlag));
                 }
-                return Ok((flags, false));
-            }
-            ':' => {
-                if !seen_any_flag {
-                    return Err(RegexError::new(open_offset, RegexErrorKind::InvalidFlag));
-                }
-                return Ok((flags, true));
+                return Ok((flags, ch == ':'));
             }
             _ => {
                 return Err(RegexError::new(off, RegexErrorKind::InvalidFlag));
@@ -798,42 +809,39 @@ fn parse_counted_repeat(
     open_offset: usize,
     limits: RegexLimits,
 ) -> Result<(u32, Option<u32>, bool), RegexError> {
-    let min_usize = parse_decimal_digits(cursor, open_offset, limits.most_repeat)?;
+    // Both repeat bounds are stored as u32 in the AST. Report the effective
+    // limit even when a wider caller budget would admit the decimal value.
+    let limit = limits.most_repeat.min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+    let repeat_count = |count: usize| {
+        let Ok(value) = u32::try_from(count) else {
+            return Err(RegexError::new(
+                open_offset,
+                RegexErrorKind::RepeatTooLarge { count, limit },
+            ));
+        };
+        Ok(value)
+    };
+    let min_usize = parse_decimal_digits(cursor, open_offset, limit)?;
     let max_opt = if cursor.eat(',') {
         if cursor.peek() == Some('}') {
             None
         } else {
-            let max_usize = parse_decimal_digits(cursor, open_offset, limits.most_repeat)?;
+            let max_usize = parse_decimal_digits(cursor, open_offset, limit)?;
             if max_usize < min_usize {
                 return Err(RegexError::new(open_offset, RegexErrorKind::InvalidQuantifier));
             }
-            let max_u32 = u32::try_from(max_usize).map_err(|_| {
-                RegexError::new(
-                    open_offset,
-                    RegexErrorKind::RepeatTooLarge { count: max_usize, limit: limits.most_repeat },
-                )
-            })?;
+            let max_u32 = repeat_count(max_usize)?;
             Some(max_u32)
         }
     } else {
-        let min_u32 = u32::try_from(min_usize).map_err(|_| {
-            RegexError::new(
-                open_offset,
-                RegexErrorKind::RepeatTooLarge { count: min_usize, limit: limits.most_repeat },
-            )
-        })?;
+        let min_u32 = repeat_count(min_usize)?;
         Some(min_u32)
     };
 
     if !cursor.eat('}') {
         return Err(RegexError::new(open_offset, RegexErrorKind::InvalidQuantifier));
     }
-    let min_u32 = u32::try_from(min_usize).map_err(|_| {
-        RegexError::new(
-            open_offset,
-            RegexErrorKind::RepeatTooLarge { count: min_usize, limit: limits.most_repeat },
-        )
-    })?;
+    let min_u32 = repeat_count(min_usize)?;
     let greedy = !cursor.eat('?');
     Ok((min_u32, max_opt, greedy))
 }
@@ -911,18 +919,8 @@ fn make_shorthand_node<A: Allocator>(
 ) -> Result<NodeId, RegexError> {
     let start_idx = ranges.len();
     push_shorthand_ranges(kind, ranges)?;
-    let range_start = u32::try_from(start_idx).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
-    let range_len = u32::try_from(ranges.len().saturating_sub(start_idx)).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let range_start = ast_index(start_idx, offset)?;
+    let range_len = ast_index(ranges.len().saturating_sub(start_idx), offset)?;
     push_node(nodes, Node::Class { range_start, range_len, negated: false }, offset)
 }
 
@@ -982,7 +980,8 @@ fn parse_hex_escape(cursor: &mut Cursor<'_>, esc_offset: usize) -> Result<char, 
 
 #[inline]
 fn hex_value(ch: char) -> Option<u8> {
-    blaze_hex::nibble(u8::try_from(ch).ok()?)
+    let Ok(byte) = u8::try_from(ch) else { return None };
+    blaze_hex::nibble(byte)
 }
 
 /// Parse a character class `[...]` or `[^...]` after consuming `[`.
@@ -1037,12 +1036,7 @@ fn parse_char_class<A: Allocator>(
     }
 
     let range_len = normalize_ranges(ranges, range_start_idx);
-    let range_start = u32::try_from(range_start_idx).map_err(|_| {
-        RegexError::new(
-            open_offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let range_start = ast_index(range_start_idx, open_offset)?;
     push_node(nodes, Node::Class { range_start, range_len, negated }, open_offset)
 }
 

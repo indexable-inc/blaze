@@ -25,10 +25,10 @@
 use core::ops::{Deref, DerefMut};
 use core::panic::Location;
 
-use blaze_own::alloc_ref::{Parent, Who};
+use blaze_own::alloc_ref::{Describe, Parent, Who};
 use blaze_own::{Box, SharedAlloc};
 
-use crate::{Frame, MemError, SharedBump, Tag};
+use crate::{Frame, MemError, OsError, SharedBump, Tag};
 
 /// What a child is: its name (what its [`Full`](blaze_own::alloc_ref::Full) says) and its share
 /// of its parent's bound. Both stated; no default.
@@ -187,12 +187,30 @@ impl Frame {
     /// the arena's workers then bump in its root lock-free, never touching this frame. (The
     /// root rounds its reservation up to whole granules, so it may hand out up to one granule
     /// past the share.) Refused when the share does not fit, or the kernel refuses the
-    /// reservation.
+    /// reservation, or `boxed_in` cannot hold the arena header.
     #[track_caller]
     pub fn shared_child<'a>(&self, opts: ChildOpts, tag: Tag, boxed_in: SharedAlloc<'a>) -> Result<SharedChild<'_, 'a>, MemError> {
         let lease = self.lease(opts)?;
         let bump = SharedBump::new_as(lease.bytes, tag, lease.who)?;
-        Ok(SharedChild { bump: Box::new_in(bump, boxed_in), lease })
+        // On refusal the returned bump drops its reservation before the lease
+        // restores the parent's share.
+        let bump = Box::try_new_in(bump, boxed_in).map_err(|refused| {
+            let bytes = match refused.why {
+                blaze_own::AllocFailure::Refused { layout, .. } => layout.size(),
+                blaze_own::AllocFailure::CapacityOverflow { what, len, additional } => {
+                    return MemError::TooLarge { tag, what, wanted: len.saturating_add(additional) };
+                }
+            };
+            if let Some(full) = boxed_in.refusal() {
+                return MemError::Exhausted {
+                    tag,
+                    reserved: full.bound,
+                    wanted: full.used.saturating_add(full.wanted),
+                };
+            }
+            MemError::Reserve { tag, bytes, os: OsError::WholeRefused { bytes } }
+        })?;
+        Ok(SharedChild { bump, lease })
     }
 }
 
@@ -200,10 +218,11 @@ impl Frame {
 mod tests {
     use core::alloc::Layout;
 
-    use blaze_own::alloc_ref::Describe;
+    use blaze_own::SharedAlloc;
+    use blaze_own::alloc_ref::{Describe, Parent};
 
-    use super::*;
-    use crate::{Root, RootOpts};
+    use super::{ChildOpts, Share};
+    use crate::{Frame, MemError, Root, RootOpts, Tag, ok, some};
 
     const MIB: usize = 1 << 20;
 
@@ -221,19 +240,19 @@ mod tests {
     /// `Frame::lease` flips the refusal and every bound below.
     #[test]
     fn childrens_shares_and_the_parents_use_never_sum_past_its_limit() {
-        let parent = Frame::with_reserve(4 * MIB, Tag::Other).expect("a parent");
-        let a = parent.child(half("a"), Tag::Other).expect("half fits");
-        let b = parent.child(quarter("b"), Tag::Other).expect("a quarter more fits");
+        let parent = ok(Frame::with_reserve(4 * MIB, Tag::Other));
+        let a = ok(parent.child(half("a"), Tag::Other));
+        let b = ok(parent.child(quarter("b"), Tag::Other));
         assert_eq!((a.reserved(), b.reserved()), (2 * MIB, MIB), "each child's bound is its share");
         assert_eq!(parent.bound(), MIB, "the parent keeps what it did not grant");
         match parent.child(half("c"), Tag::Other) {
             Err(MemError::Exhausted { reserved, .. }) => assert_eq!(reserved, MIB, "refused naming the parent's bound"),
             other => panic!("a half past a quarter left was {:?}", other.map(|c| c.reserved())),
         }
-        assert!(parent.try_alloc_layout(Layout::from_size_align(MIB + 1, 1).expect("a layout")).is_err(), "the parent's own use stays within what it kept");
+        assert!(parent.try_alloc_layout(ok(Layout::from_size_align(MIB + 1, 1))).is_err(), "the parent's own use stays within what it kept");
         drop(a);
         assert_eq!(parent.bound(), 3 * MIB, "a's share came back when it dropped");
-        let rest = parent.child(ChildOpts { name: "rest", share: Share::Rest }, Tag::Other).expect("the rest");
+        let rest = ok(parent.child(ChildOpts { name: "rest", share: Share::Rest }, Tag::Other));
         assert_eq!(rest.reserved(), 3 * MIB - parent.used(), "the rest is what is neither used nor granted");
         drop((b, rest));
         assert_eq!(parent.bound(), 4 * MIB, "every share is back");
@@ -244,20 +263,20 @@ mod tests {
     /// `Frame::child`, not from the size).
     #[test]
     fn a_full_child_names_itself_its_share_and_its_parent() {
-        let parent = Frame::with_reserve(4 * MIB, Tag::Nameres).expect("a parent");
-        let arena = parent.child(quarter("names arena"), Tag::Expand).expect("a quarter");
-        let too_much = Layout::from_size_align(MIB + 1, 1).expect("a layout");
+        let parent = ok(Frame::with_reserve(4 * MIB, Tag::Nameres));
+        let arena = ok(parent.child(quarter("names arena"), Tag::Expand));
+        let too_much = ok(Layout::from_size_align(MIB + 1, 1));
         assert!(arena.try_alloc_layout(too_much).is_err(), "past its share");
-        let full = Describe::refusal(&*arena).expect("the child says it is full");
+        let full = some(Describe::refusal(&*arena));
         assert_eq!((full.who.name, full.bound, full.wanted), ("names arena", MIB, MIB + 1));
         assert_eq!(full.who.parent, Some(Parent { name: Tag::Nameres.name(), bound: 4 * MIB }));
         assert!(full.who.at.file().ends_with("bound.rs"), "made here: {}", full.who.at);
         let words = std::format!("{full}");
         assert!(words.contains("a share of") && words.contains("the parent's budget for it ran out"), "{words}");
 
-        let root = Frame::with_reserve(MIB, Tag::Expand).expect("a root of the same bytes");
+        let root = ok(Frame::with_reserve(MIB, Tag::Expand));
         assert!(root.try_alloc_layout(too_much).is_err());
-        let full = Describe::refusal(&root).expect("the root says it is full");
+        let full = some(Describe::refusal(&root));
         assert_eq!(full.who.parent, None, "a root has no parent");
     }
 
@@ -266,10 +285,10 @@ mod tests {
     /// Removing the end's clamp in `Frame::grant` lets the fast path hand it out.
     #[test]
     fn a_grant_pulls_in_the_parents_current_block() {
-        let parent = Frame::with_reserve(64 * MIB, Tag::Other).expect("a parent");
-        let one = Layout::from_size_align(1, 1).expect("a layout");
+        let parent = ok(Frame::with_reserve(64 * MIB, Tag::Other));
+        let one = ok(Layout::from_size_align(1, 1));
         assert!(parent.try_alloc_layout(one).is_ok(), "a chunk is current");
-        let rest = parent.lease(ChildOpts { name: "all", share: Share::Rest }).expect("the rest");
+        let rest = ok(parent.lease(ChildOpts { name: "all", share: Share::Rest }));
         assert!(parent.try_alloc_layout(one).is_err(), "nothing past the bound, though the chunk has room");
         drop(rest);
         assert!(parent.try_alloc_layout(one).is_ok(), "the share came back");
@@ -279,17 +298,17 @@ mod tests {
     /// gives the share back.
     #[test]
     fn a_shared_child_reserves_its_share_and_names_its_parent() {
-        let home = Root::new(RootOpts::TEST_ARENA).expect("the test's root");
-        let parent = Frame::with_reserve(64 * MIB, Tag::Nameres).expect("a parent");
-        let arena = parent.shared_child(quarter("parallel arena"), Tag::Nameres, home.shared()).expect("a quarter");
+        let home = ok(Root::new(RootOpts::TEST_ARENA));
+        let parent = ok(Frame::with_reserve(64 * MIB, Tag::Nameres));
+        let arena = ok(parent.shared_child(quarter("parallel arena"), Tag::Nameres, home.shared()));
         assert_eq!(parent.bound(), 48 * MIB);
         let alloc = SharedAlloc::of(arena.bump());
-        let block = Layout::from_size_align(MIB, 16).expect("a layout");
+        let block = ok(Layout::from_size_align(MIB, 16));
         // Bounded: a 16 MiB share holds fewer than 32 blocks of 1 MiB; the arena frees them all
         // at its drop (`LiveAtDrop::Freed`).
         let refused = (0..32).any(|_| core::alloc::Allocator::allocate(&alloc, block).is_err());
         assert!(refused, "past its share");
-        let full = Describe::refusal(&alloc).expect("the arena says it is full");
+        let full = some(Describe::refusal(&alloc));
         assert_eq!(full.who.name, "parallel arena");
         assert_eq!(full.who.parent, Some(Parent { name: Tag::Nameres.name(), bound: 64 * MIB }));
         drop(arena);

@@ -61,10 +61,18 @@ pub enum Ended {
 /// Installs, for this thread and those it starts, a seccomp filter that answers
 /// `io_uring_setup` with `ENOSYS` and allows every other call.
 ///
-/// # Panics
-///
-/// When the kernel refuses the filter.
+/// Ends the test subprocess with failure if the filter cannot be installed.
 pub fn refuse_io_uring() {
+    if let Err(why) = install_filter() {
+        use std::io::Write as _;
+        _ = writeln!(std::io::stderr(), "failed: {why}");
+        std::process::exit(3);
+    }
+}
+
+fn install_filter() -> Result<(), String> {
+    let setup = u32::try_from(linux::nr::IO_URING_SETUP)
+        .map_err(|_| "io_uring_setup number exceeds the filter field".to_owned())?;
     let insn = |code, jt, jf, k| linux::SockFilter { code, jt, jf, k };
     let (load, jump, ret) = (
         net::BPF_LD | net::BPF_W | net::BPF_ABS,
@@ -74,32 +82,29 @@ pub fn refuse_io_uring() {
     let filter = [
         // The call's number, which is `io_uring_setup`'s or not.
         insn(load, 0, 0, 0),
-        insn(jump, 0, 1, linux::nr::IO_URING_SETUP as u32),
+        insn(jump, 0, 1, setup),
         insn(ret, 0, 0, net::SECCOMP_RET_ERRNO | u32::from(Errno::NoSys.raw())),
         insn(ret, 0, 0, net::SECCOMP_RET_ALLOW),
     ];
-    assert_eq!(linux::prctl(linux::Prctl::NoNewPrivs), Ok(()), "no_new_privs");
-    linux::seccomp_filter(&filter, linux::SeccompFlags::NONE).unwrap_or_else(|error| {
-        panic!("seccomp: {}", std::io::Error::from_raw_os_error(i32::from(error.raw())))
-    });
+    linux::prctl(linux::Prctl::NoNewPrivs).map_err(|error| format!("no_new_privs: {error:?}"))?;
+    linux::seccomp_filter(&filter, linux::SeccompFlags::NONE).map_err(|error| {
+        format!("seccomp: {}", std::io::Error::from_raw_os_error(i32::from(error.raw())))
+    })
 }
 
 /// What `io_uring_setup` answers this thread: the error's number.
 ///
-/// # Panics
-///
-/// When the call makes a ring.
+/// Returns `None` if the call unexpectedly makes a ring.
 pub fn io_uring_setup_errno() -> Option<i32> {
     let errno = linux::probe_setup_null();
-    assert_ne!(errno.raw(), 0, "io_uring_setup with no parameters made a ring");
-    Some(i32::from(errno.raw()))
+    (errno.raw() != 0).then_some(i32::from(errno.raw()))
 }
 
 fn message(panic: &(dyn core::any::Any + Send)) -> &str {
     match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
         (Some(it), _) => *it,
         (_, Some(it)) => it.as_str(),
-        _ => "a panic with no message",
+        (None, None) => "a panic with no message",
     }
 }
 
@@ -108,17 +113,13 @@ fn message(panic: &(dyn core::any::Any + Send)) -> &str {
 /// what the case returned, 3 having said its panic, 4 for a name that is no case of `cases`.
 /// In any other process it returns at once. Called from an entry of the test binary's
 /// `.init_array`, before any other thread exists.
-#[allow(
-    clippy::disallowed_methods,
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "a test binary run again as another process: told so by a variable, speaking on its own output, and \
-              ended here, before libtest's `main`"
-)]
 pub fn take_over(cases: &[Case]) {
+    use std::io::Write as _;
+
     let Some(name) = std::env::var_os(CASE) else { return };
     let Some(case) = cases.iter().find(|it| *it.name == *name.to_string_lossy()) else {
-        eprintln!(
+        _ = writeln!(
+            std::io::stderr(),
             "failed: `{CASE}={}` names no case of this test binary (it has {})",
             name.to_string_lossy(),
             cases.iter().map(|it| it.name).collect::<Vec<_>>().join(", ") // alloc: an error, once
@@ -127,37 +128,43 @@ pub fn take_over(cases: &[Case]) {
     };
     let code = match run_case(move || {
         refuse_io_uring();
-        assert_eq!(io_uring_setup_errno(), Some(i32::from(Errno::NoSys.raw())), "the filter is not in force");
-        let waits = super::choose_from_env().unwrap_or_else(|refused| panic!("{refused}"));
-        (case.run)(waits)
-    }) {
-        Ok(said) => {
-            println!("{said}");
-            0
+        if io_uring_setup_errno() != Some(i32::from(Errno::NoSys.raw())) {
+            return Err("the filter is not in force".to_owned());
         }
+        let waits = super::choose_from_env().map_err(|refused| refused.to_string())?;
+        Ok((case.run)(waits))
+    }) {
+        Ok(said) => match writeln!(std::io::stdout(), "{said}") {
+            Ok(()) => 0,
+            Err(why) => {
+                _ = writeln!(std::io::stderr(), "failed writing case output: {why}");
+                3
+            }
+        },
         Err(why) => {
-            eprintln!("failed: {why}");
+            _ = writeln!(std::io::stderr(), "failed: {why}");
             3
         }
     };
     std::process::exit(code)
 }
 
-fn run_case(case: impl FnOnce() -> String + UnwindSafe) -> Result<String, String> {
+fn run_case(case: impl FnOnce() -> Result<String, String> + UnwindSafe) -> Result<String, String> {
     // alloc: a failed case's message, once a process
-    catch_unwind(case).map_err(|panic| message(&*panic).to_owned())
+    catch_unwind(case).map_err(|panic| message(&*panic).to_owned())?
 }
 
 /// Runs this test binary again as a process that runs `case` under the filter
 /// ([`take_over`]), marked as the sandbox marks what it launches or not, and says how it ended
 /// within `within`. A process still running then is killed and is [`Ended::Hung`].
 ///
-/// # Panics
-///
-/// When the process cannot be started or waited for.
-#[allow(clippy::disallowed_methods, reason = "a test's child: this test binary, run again")]
+/// Reports launch and wait errors as [`Ended::Failed`].
 pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
-    let exe = std::env::current_exe().unwrap_or_else(|why| panic!("this test binary's path: {why}"));
+    let failed = |said| Ended::Failed { code: None, said };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(why) => return failed(format!("this test binary's path: {why}")),
+    };
     let mut command = std::process::Command::new(exe);
     command
         .env(CASE, case)
@@ -168,18 +175,29 @@ pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
     if marked {
         command.env(super::SANDBOXED, "1");
     }
-    let mut child = command.spawn().unwrap_or_else(|why| panic!("starting the case `{case}`: {why}"));
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(why) => return failed(format!("starting the case `{case}`: {why}")),
+    };
     let clock = Monotonic::new();
     let deadline = Some(Deadline::after(clock.now(), within));
-    let pid = pid_t::try_from(child.id()).unwrap_or_else(|_| panic!("a pid past pid_t"));
     let what = "a test's case run again under a filter that refuses io_uring";
-    let waited =
-        super::exited(what, pid, deadline, &clock).unwrap_or_else(|why| panic!("`{case}`: {why}"));
-    let hung = waited == Waited::Deadline;
-    if hung {
-        child.kill().unwrap_or_else(|why| panic!("killing the hung case `{case}`: {why}"));
+    let waited = pid_t::try_from(child.id())
+        .map_err(|_| format!("`{case}`: a pid past pid_t"))
+        .and_then(|pid| super::exited(what, pid, deadline, &clock).map_err(|why| format!("`{case}`: {why}")));
+    let hung = matches!(waited, Ok(Waited::Deadline));
+    if hung || waited.is_err() {
+        if let Err(why) = child.kill() {
+            return failed(format!("killing `{case}` after {waited:?}: {why}"));
+        }
     }
-    let out = child.wait_with_output().unwrap_or_else(|why| panic!("reaping `{case}`: {why}"));
+    let out = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(why) => return failed(format!("reaping `{case}` after {waited:?}: {why}")),
+    };
+    if let Err(why) = waited {
+        return failed(why);
+    }
     // alloc: a test's outcome
     let said =
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -192,10 +210,11 @@ pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
 
 #[cfg(test)]
 mod tests {
+    use crate::ok;
     use std::sync::Arc;
 
-    use super::*;
-    use crate::wait::{Parker, exited, pollable, sleep_until};
+    use super::{Case, Deadline, Duration, Ended, Monotonic, Waited, Waits, linux, run, take_over};
+    use crate::wait::{Clock as _, Parker, exited, pollable, sleep_until};
 
     const LONG: Duration = Duration::from_secs(60);
 
@@ -206,7 +225,6 @@ mod tests {
     /// Every wait `blaze_core::wait` gives its callers, made once against the real kernel on
     /// the driver the process chose: a sleep, a poll that times out and one that is ready, a
     /// child's exit, and a park another thread ends.
-    #[allow(clippy::disallowed_methods, reason = "a test's child and a test's thread")]
     #[expect(
         blaze::untied_child,
         reason = "blaze-core is below stdx and cannot name `stdx::JodChild`; the child is `exit 7` and waited for at the end; moves to the guard once it lives in blaze-core"
@@ -220,45 +238,43 @@ mod tests {
         let soon = |clock: &Monotonic| Deadline::after(clock.now(), ms(20));
         let long = |clock: &Monotonic| Some(Deadline::after(clock.now(), LONG));
 
-        sleep_until("a filtered test's sleep", soon(&clock), &clock).unwrap();
+        ok(sleep_until("a filtered test's sleep", soon(&clock), &clock));
 
-        let (read, write) = linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC).expect("create test pipe");
+        let (read, write) = ok(crate::raw::retry_intr(|| linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC)));
         let what = "a filtered test's pipe";
         let events = linux::PollEvents::IN.bits();
         let polled = pollable(what, read.fd().raw(), events, Some(soon(&clock)), &clock);
-        assert_eq!(polled.unwrap(), Waited::Deadline, "an empty pipe polled readable");
-        assert_eq!(linux::write(write.fd(), &[1]), Ok(1));
-        match pollable(what, read.fd().raw(), events, long(&clock), &clock).unwrap() {
+        assert_eq!(ok(polled), Waited::Deadline, "an empty pipe polled readable");
+        assert_eq!(crate::raw::retry_intr(|| linux::write(write.fd(), &[1])), Ok(1));
+        match ok(pollable(what, read.fd().raw(), events, long(&clock), &clock)) {
             Waited::Ready(revents) => assert_ne!(revents & events, 0),
             Waited::Deadline => panic!("a written pipe did not poll readable within 60 s"),
         }
 
-        let mut child = std::process::Command::new("/bin/sh")
+        let mut child = ok(std::process::Command::new("/bin/sh")
             .args(["-c", "exit 7"])
             .stdin(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = i32::try_from(child.id()).unwrap();
-        let ended = exited("a filtered test's child", pid, long(&clock), &clock).unwrap();
+            .spawn());
+        let pid = ok(i32::try_from(child.id()));
+        let ended = ok(exited("a filtered test's child", pid, long(&clock), &clock));
         assert_eq!(ended, Waited::Ready(()), "a child that exits at once had not within 60 s");
-        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert_eq!(ok(child.wait()).code(), Some(7));
 
         let parker = Arc::new(Parker::new());
         let waker = {
             let parker = Arc::clone(&parker); // clone: a reference count, for the waking thread
-            std::thread::Builder::new()
+            ok(std::thread::Builder::new()
                 .name("filtered-unpark".to_owned())
                 .spawn(move || {
                     let clock = Monotonic::new();
                     let until = Deadline::after(clock.now(), ms(20));
-                    sleep_until("a filtered test's pause before its unpark", until, &clock).unwrap();
+                    ok(sleep_until("a filtered test's pause before its unpark", until, &clock));
                     parker.unpark();
-                })
-                .unwrap()
+                }))
         };
-        let parked = parker.park("a filtered test's park", long(&clock), &clock).unwrap();
+        let parked = ok(parker.park("a filtered test's park", long(&clock), &clock));
         assert_eq!(parked, Waited::Ready(()), "a park was not ended by its unpark within 60 s");
-        waker.join().unwrap();
+        ok(waker.join());
         format!("every public wait ended on {waits:?}")
     }
 
@@ -269,7 +285,7 @@ mod tests {
     )]
     fn a_park_nothing_ends(_: Waits) -> String {
         let clock = Monotonic::new();
-        Parker::new().park("a filtered test's park that nothing ends", None, &clock).unwrap();
+        ok(Parker::new().park("a filtered test's park that nothing ends", None, &clock));
         "a park with no unpark and no deadline ended".to_owned()
     }
 

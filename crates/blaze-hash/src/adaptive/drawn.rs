@@ -19,13 +19,19 @@ mod tests {
     use super::switch_key_from;
     use crate::SipKey;
 
-    /// Outside the model checker the switch key is the one handed in, unchanged.
-    ///
-    /// Expected line: `test adaptive::drawn::tests::switch_key_from_is_the_drawn_key ... ok`.
+    #[cfg(not(blaze_check))]
     #[test]
     fn switch_key_from_is_the_drawn_key() {
         let drawn = SipKey::new(0x1234, 0x5678);
         assert_eq!(switch_key_from(drawn), drawn);
-        assert_ne!(switch_key_from(SipKey::new(1, 1)), drawn);
+        let other = SipKey::new(1, 1);
+        assert_eq!(switch_key_from(other), other);
+    }
+
+    #[cfg(blaze_check)]
+    #[test]
+    fn switch_key_is_repeatable_across_model_draws() {
+        assert_eq!(switch_key_from(SipKey::new(0x1234, 0x5678)), super::MODEL_KEY);
+        assert_eq!(switch_key_from(SipKey::new(1, 1)), super::MODEL_KEY);
     }
 }

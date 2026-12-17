@@ -17,11 +17,9 @@
 //! Error>` written `R::<u8>::f()`): each default over the arguments before it (the Reference,
 //! "Generic parameters": "a default ... may refer to earlier parameters").
 
-use blaze_own::{Alloc, Vec};
-
 use crate::body::Segment;
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::ItemKey;
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TypeCtx};
@@ -44,24 +42,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The alias's arguments as `seg` writes them (module docs, "Arguments").
     fn alias_args(&mut self, at: At, cause: Cause, k: ItemKey, seg: Segment, def: &AliasDef<'_>) -> Result<TyList, Stop> {
         let n = def.generics;
+        if n > super::lit_path::MAX_PATH_ARGS {
+            return Err(CheckError::Limit(Limit::Table).into());
+        }
         if !seg.has_args {
             return self.fresh_generic_args(k, 0, n);
         }
         let written = self.body.type_list(seg.generic_args)?.len();
-        let w = u32::try_from(written).unwrap_or(u32::MAX);
-        let defaulted = w < n && (w..n).all(|i| def.defaults.get(i as usize).is_some_and(|d| d.is_some()));
+        let w = crate::table_index(written)?;
+        let defaulted = w < n && (w..n).all(|i| def.defaults.get(crate::u32_to_usize(i)).is_some_and(|d| d.is_some()));
         if !defaulted {
             // Exactly as many as the alias declares, or a wrong count (E0107 there).
             return self.explicit_args(at, Some(seg), k, 0, n);
         }
         let given = self.explicit_args(at, Some(seg), k, 0, w)?;
-        let mut v: Vec<Ty, Alloc<'a>> = self.list(given);
-        for i in w..n {
-            let Some(&Some(d)) = def.defaults.get(i as usize) else {
-                return self.explicit_args(at, Some(seg), k, 0, n);
-            };
-            let before = self.mk_list(&v)?;
-            v.push(self.lower(def.types, d, Lower::Args(before), cause)?);
+        let mut v = self.list(given)?;
+        with alloc = self.alloc {
+            for i in w..n {
+                let Some(&Some(d)) = def.defaults.get(crate::u32_to_usize(i)) else {
+                    return self.explicit_args(at, Some(seg), k, 0, n);
+                };
+                let before = self.mk_list(&v)?;
+                v.value_mut().try_push(self.lower(def.types, d, Lower::Args(before), cause)?)
+                    .map_err(|r| crate::error::table_alloc(r.why))?;
+            }
         }
         self.mk_list(&v)
     }

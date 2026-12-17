@@ -16,6 +16,7 @@
 //! line (engine_lines.rs, the `seen` fold).
 
 use blaze_own::SharedAlloc;
+use bstd::safety::IntNarrowExt;
 use blaze_scope::resolve::{CrateNames, NamesNote};
 use blaze_scope::task::{Loc, LowerNoteKind, WalkNote};
 
@@ -30,21 +31,21 @@ pub(crate) const CFG_VER_GATE_RULE: u16 = 50;
 pub(crate) struct ModuleMissing {
     pub(crate) rule: u16,
     pub(crate) at: (u32, u32),
-    pub(crate) message: blaze_own::Vec<u8, SharedAlloc<'static>>,
+    pub(crate) message: std::vec::Vec<u8, SharedAlloc<'static>>,
 }
 
 /// The findings of crate `c`'s missing module files and ungated `#[cfg(version(..))]` predicates
 /// in its own files (a dependency's are not the project's to fix, as with failed calls), held on
 /// `kept` (they leave the worker with the crate's record), sorted and deduplicated by
 /// `(rule, message, range)` (rule 25).
-pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_own::Vec<ModuleMissing, SharedAlloc<'static>> {
-    let mut own = blaze_own::Vec::new_in(kept);
+pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> std::vec::Vec<ModuleMissing, SharedAlloc<'static>> {
+    let mut own = std::vec::Vec::new_in(kept);
     let mut push = |rule: u16, at: Loc, places: [&str; 2]| {
-        let Some(file) = c.files.get(at.file as usize).copied() else { return };
+        let Some(file) = c.files.get(bstd::int::idx(at.file)).copied() else { return };
         if !file.path.starts_with("/0/") {
             return;
         }
-        let mut message = blaze_own::Vec::new_in(kept);
+        let mut message = std::vec::Vec::new_in(kept);
         let mut range = (0u32, 0u32);
         match crate::work::item_holding(&file.outline, at.offset) {
             Some(item) => {
@@ -54,9 +55,10 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_
                 let entry = item.range.of(file.text);
                 range = match item.name {
                     Some(name) => {
-                        let head = entry.get(..name.start as usize).map_or("", str::trim_end);
+                        let head = entry.get(..bstd::int::idx(name.start)).map_or("", str::trim_end);
                         let start = match head.strip_suffix("mod") {
-                            Some(before) => before.len() as u32,
+                            // The prefix cannot exceed name.start bytes.
+                            Some(before) => before.len().sat_u32(),
                             None => name.start,
                         };
                         (start, name.end)
@@ -108,7 +110,9 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_
             } => {
                 push(blaze_drive::task::MODULE_FILE_AMBIGUOUS_RULE, *at, [first, second]);
             }
-            _ => {}
+            NamesNote::Lower(_) | NamesNote::Root(_) | NamesNote::PreludeImportOutsideRoot { .. }
+            | NamesNote::DeclsRecord { .. } | NamesNote::Expand { .. } | NamesNote::ExternDropped { .. }
+            | NamesNote::Made { .. } => {}
         }
     }
     own.sort_unstable_by(|a, b| (a.rule, &a.message[..], a.at).cmp(&(b.rule, &b.message[..], b.at)));
@@ -118,7 +122,7 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CFG_VER_GATE_RULE, SharedAlloc, findings};
     use blaze_id::{ContentId, CrateItemKey};
     use blaze_scope::graph::Sysroot;
     use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
@@ -135,7 +139,7 @@ mod tests {
 
     fn run_findings(
         files: &'static [(&'static str, &'static str)],
-    ) -> blaze_own::Vec<(u16, (u32, u32), blaze_own::Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> {
+    ) -> std::vec::Vec<(u16, (u32, u32), std::vec::Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> {
         let texts = Texts(files);
         let input = CrateInput {
             key: CrateItemKey(ContentId([1; 32])),
@@ -152,9 +156,9 @@ mod tests {
         let sb = bstd::mem::SharedBump::new(4 * 1024 * 1024, bstd::mem::Tag::Nameres).expect("bump");
         let names = resolve_crates(&[input], Sysroot::default(), &texts, &Serial, blaze_own::Bump::of(&sb)).expect("resolves");
         let kept = blaze_own::testing::heap().shared();
-        let mut out = blaze_own::Vec::new_in(kept);
-        for f in findings(names.krate(0), kept).iter() {
-            out.push((f.rule, f.at, blaze_own::Vec::from_slice_in(f.message.as_slice(), kept)));
+        let mut out = std::vec::Vec::new_in(kept);
+        for f in findings(names.krate(0), kept) {
+            out.push((f.rule, f.at, f.message));
         }
         out
     }

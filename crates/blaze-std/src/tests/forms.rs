@@ -13,6 +13,8 @@ use crate::{
     cx::Cx,
     io::Io,
     mem::{Alloc, Erased, Frame},
+    reflect::TypeTag,
+    soa::{SoaField, SoaFieldMeta, SoaLayout, SoaPushError, SoaRow, SoaSchema},
 };
 
 crate::id::id! {
@@ -20,12 +22,24 @@ crate::id::id! {
     struct Row;
 }
 
-crate::soa::soa! {
-    frame
+blaze_own::soa! {
+    #[derive(Clone, Copy, Debug)]
     struct Point, Points, PointRef {
         x: u32 => xs / xs_mut,
         y: u32 => ys / ys_mut,
     }
+}
+
+// SAFETY: Point consists entirely of these two independent u32 fields in declaration order.
+#[expect(unsafe_code, reason = "the test row binds its exact field types and offsets")]
+unsafe impl SoaRow for Point {
+    const LAYOUT: SoaSchema = {
+        const POINT: SoaLayout<2> = SoaLayout::new::<Point>([
+            SoaFieldMeta::of::<u32>("x", 0, core::mem::offset_of!(Point, x), TypeTag::U32),
+            SoaFieldMeta::of::<u32>("y", 1, core::mem::offset_of!(Point, y), TypeTag::U32),
+        ]);
+        POINT.as_schema()
+    };
 }
 
 /// A simulated world and its root context, whose frame the forms are made in.
@@ -47,12 +61,12 @@ fn squares(n: u32, alloc: Alloc<'_>) -> crate::vec::Vec<u32, Alloc<'_>> {
 
 #[test]
 fn the_vectors_are_made_in_a_frame() {
-    use crate::vec::{FixedVec, InlineVec, Packed, SharedSegs, Vec, vec_in};
+    use crate::vec::{FixedVec, InlineVec, Packed, SharedSegs, Vec};
     let (_io, cx) = task();
 
     let mut grown = Vec::new_in(cx.frame());
     grown.push(7u32);
-    let listed = vec_in![cx.frame(); 1u32, 2, 3];
+    let listed = blaze_own::vec_in![cx.frame(); 1u32, 2, 3];
     assert_eq!((grown.as_slice(), listed.as_slice()), (&[7][..], &[1, 2, 3][..]));
 
     let mut fixed: FixedVec<u32, 2> = FixedVec::new();
@@ -99,7 +113,7 @@ fn rows_are_two_arrays() {
         rows.push_slice(&[1u32, 2]);
         rows.push_slice(&[3u32]);
         assert_eq!((rows.len(), rows.row(0), rows.row(1)), (2, &[1, 2][..], &[3][..]));
-        rows.drop_in_bump();
+        rows.free();
     }
 }
 
@@ -122,23 +136,36 @@ fn many_strings_are_one_buffer() {
 }
 
 #[test]
-fn a_soa_keeps_a_column_a_field() {
+fn a_soa_keeps_a_column_a_field() -> Result<(), SoaPushError<Point>> {
     use crate::soa::{Soa, TupleSoa};
+    #[cfg(blaze)]
+    assert!(crate::soa::verify_soa_row_schema::<Point>());
     let (_io, cx) = task();
-    let arena = cx.frame().arena();
     let erased = Erased::new(cx.frame());
     with alloc = erased.handle() {
         let mut pairs = TupleSoa::<(u32, u64)>::new();
         pairs.push((1, 2));
-        let mut plain_soa = Soa::<Point>::new();
-        let row = plain_soa.push(Point { x: 3, y: 4 });
-        assert_eq!((pairs.len(), plain_soa.len(), plain_soa[row].x), (1, 1, 3));
+        assert_eq!(pairs.len(), 1);
         pairs.drop_in_bump();
+
+        let mut plain_soa = Soa::<Point>::new();
+        let row = match plain_soa.try_push(Point { x: 3, y: 4 }) {
+            Ok(id) => id,
+            Err(err) => {
+                plain_soa.drop_in_bump();
+                return Err(err);
+            }
+        };
+        assert_eq!(plain_soa.len(), 1);
+        let xs = SoaField::<Point, u32>::by_name("x").map(|x| plain_soa.col_slice(x));
+        assert_eq!(xs, Some(&[3][..]));
+        assert_eq!(plain_soa.get_row_copy(row).map(|p| p.y), Some(4));
         plain_soa.drop_in_bump();
     }
-    let mut points = Points::new();
-    points.push(&arena, Point { x: 3, y: 4 });
-    assert_eq!(points.len(), 1);
+    let mut points = Points::new_in(cx.frame());
+    points.push(Point { x: 3, y: 4 });
+    assert_eq!((points.len(), points.xs(), points.ys()), (1, &[3][..], &[4][..]));
+    Ok(())
 }
 
 #[test]
@@ -163,8 +190,8 @@ fn the_ordered_maps_say_which_they_are() {
         let mut tree_set = BTreeSet::new_in(cx.frame());
         tree_set.insert(8u32);
         assert!(flat_set.contains(&3) && tree_set.contains(&8));
-        flat.drop_in_bump();
-        flat_set.drop_in_bump();
+        flat.free();
+        flat_set.free();
     }
 }
 
@@ -551,8 +578,18 @@ fn batteries_are_exposed_and_work_in_a_frame() {
     let xb = crate::crypto::x25519_public_key([2u8; 32]);
     assert_eq!(crate::crypto::x25519([1u8; 32], xb), crate::crypto::x25519([2u8; 32], xa));
     let xchacha = crate::crypto::XChaCha20Poly1305::new([9u8; 32]);
-    let xct = xchacha.encrypt_in([3u8; 24], b"ad", b"hi", alloc).expect("xseal");
-    assert_eq!(xchacha.decrypt_in([3u8; 24], b"ad", xct.as_slice(), alloc).expect("xopen").as_slice(), b"hi");
+    use blaze_own::{DropWith, LinearGuard};
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
+    let xct = LinearGuard::new(
+        with alloc = scratch { xchacha.encrypt_in([3u8; 24], b"ad", b"hi") }.expect("xseal"),
+        move |v| v.drop_with(scratch),
+    );
+    let opened = LinearGuard::new(
+        with alloc = scratch { xchacha.decrypt_in([3u8; 24], b"ad", xct.as_slice()) }.expect("xopen"),
+        move |v| v.drop_with(scratch),
+    );
+    assert_eq!(opened.as_slice(), b"hi");
 
     let mut router = crate::router::Router::new_in(alloc);
     router.insert(crate::router::Method::Get, "/users/:id", "user").expect("route");
@@ -567,9 +604,10 @@ fn batteries_are_exposed_and_work_in_a_frame() {
         assert!(matches!(sub_val, Some(crate::data::Value::Text(s)) if s.as_str() == "u1"));
     }
 
-    let mut dns_pkt = crate::vec::Vec::new_in(alloc);
-    crate::dns::encode_query_into(0x1234, "example.com", crate::dns::RecordType::A, true, &mut dns_pkt)
-        .expect("dns enc");
+    let mut dns_pkt = LinearGuard::new(crate::cap::Vec::<u8>::new(), move |v| v.drop_with(scratch));
+    with alloc = scratch {
+        crate::dns::encode_query_into(0x1234, "example.com", crate::dns::RecordType::A, true, &mut dns_pkt)
+    }.expect("dns enc");
     let dns_msg = crate::dns::decode_message_in(dns_pkt.as_slice(), crate::dns::DnsLimits::USUAL, alloc)
         .expect("dns dec");
     assert_eq!(dns_msg.header.id, 0x1234);
@@ -613,7 +651,7 @@ fn batteries_are_exposed_and_work_in_a_frame() {
 }
 
 #[test]
-fn unified_using_alloc_soa_table_and_columnar_primitives_round_trip() {
+fn unified_using_alloc_soa_table_and_columnar_primitives_round_trip() -> Result<(), SoaPushError<Point>> {
     use crate::cap::{DropWith, LinearGuard, String, Table, Vec};
     use crate::rows::{Buckets, Lists};
     use crate::soa::{BitCol, SmallTagCol, Soa, TupleSoa, with_shared_len};
@@ -639,8 +677,14 @@ fn unified_using_alloc_soa_table_and_columnar_primitives_round_trip() {
         tsoa.drop_with(handle);
 
         let mut plain_soa = Soa::<Point>::new();
-        let p0 = plain_soa.push(Point { x: 10, y: 20 });
-        assert_eq!((plain_soa[p0].x, plain_soa[p0].y), (10, 20));
+        let p0 = match plain_soa.try_push(Point { x: 10, y: 20 }) {
+            Ok(id) => id,
+            Err(err) => {
+                plain_soa.drop_with(handle);
+                return Err(err);
+            }
+        };
+        assert_eq!(plain_soa.get_row_copy(p0).map(|p| (p.x, p.y)), Some((10, 20)));
         plain_soa.drop_with(handle);
 
         let mut table = Table::<Point>::new();
@@ -679,4 +723,5 @@ fn unified_using_alloc_soa_table_and_columnar_primitives_round_trip() {
         drop(v);
     }
     counting.assert_empty();
+    Ok(())
 }

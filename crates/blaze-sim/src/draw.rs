@@ -39,6 +39,13 @@ const SCALAR_COUNT: u64 = 0x11_0000 - SURROGATE_COUNT;
 /// How many draws in a row may give a key a map already holds before `btree_map` refuses.
 const SAME_KEYS: u32 = 64;
 
+/// Why a map draw could not produce the requested number of entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapError {
+    EmptyRange { label: &'static str, least: usize, most: usize },
+    DuplicateKeys { label: &'static str, entries: usize, attempts: u32 },
+}
+
 /// The kinds `option` picks among: kind 0 (the calm one) is `None` and the other three are
 /// `Some`, so a seeded `option` is `Some` three times in four, enough to reach the inner draw
 /// often while `None` still turns up in every few cases.
@@ -70,7 +77,7 @@ const BINARY_BASE_F32: f32 = 2.0;
 
 /// The most elements `Any for Vec<T>` and characters `Any for String` draw: the most a contract
 /// test's argument needs to show a case, while each case stays small to run and to read.
-const ANY_LONGEST: usize = 16;
+const ANY_LONGEST: usize = crate::any_in::LONGEST;
 
 /// The whole numbers a float's first kind draws, as zigzag offsets: magnitudes up to 2^53 (2^24
 /// for `f32`), where every whole number is exact.
@@ -111,50 +118,45 @@ const SPECIAL_F32: [f32; 12] = [
 ];
 
 /// 0, -1, 1, -2, 2, ..: small canonical values are small magnitudes of either sign.
-#[expect(
-    blaze::truncating_cast,
-    reason = "`u >> 1` is at most `i64::MAX` and `u & 1` is 0 or 1, so neither cast changes a value"
-)]
 fn zigzag_64(u: u64) -> i64 {
-    (u >> 1).cast_signed() ^ -(u & 1).cast_signed()
+    let magnitude = i64::from_ne_bytes((u >> 1).to_ne_bytes());
+    magnitude ^ -i64::from(u & 1 != 0)
 }
 
 /// [`zigzag_64`] over 128 bits.
-#[expect(
-    blaze::truncating_cast,
-    reason = "`u >> 1` is at most `i128::MAX` and `u & 1` is 0 or 1, so neither cast changes a value"
-)]
 fn zigzag_128(u: u128) -> i128 {
-    (u >> 1).cast_signed() ^ -(u & 1).cast_signed()
+    let magnitude = i128::from_ne_bytes((u >> 1).to_ne_bytes());
+    magnitude ^ -i128::from(u & 1 != 0)
 }
 
 /// A zigzag whole number of magnitude at most 2^53, as the `f64` of that value: the first float
 /// kind, and the numerator of the second.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: an integer of magnitude at most 2^53 made into the `f64` of the same value, which is exact"
-)]
 fn whole_f64(tape: &Tape, label: &'static str) -> f64 {
-    zigzag_64(tape.int_in::<u64>(0..=WHOLE_F64, label)) as f64
+    // The signed upper word counts multiples of 2^32. Both terms and the sum are exact.
+    let [a, b, c, d, e, f, g, h] = zigzag_64(tape.int_in::<u64>(0..=WHOLE_F64, label)).to_le_bytes();
+    let high = i32::from_le_bytes([e, f, g, h]);
+    let low = u32::from_le_bytes([a, b, c, d]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
 }
 
 /// [`whole_f64`] for `f32`: magnitude at most 2^24.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: an integer of magnitude at most 2^24 made into the `f32` of the same value, which is exact"
-)]
 fn whole_f32(tape: &Tape, label: &'static str) -> f32 {
-    zigzag_64(tape.int_in::<u64>(0..=WHOLE_F32, label)) as f32
+    exact_f32(zigzag_64(tape.int_in::<u64>(0..=WHOLE_F32, label)))
+}
+
+/// Both float draws supply a signed integer in -2^24..=2^24, so the top 32 bits
+/// repeat the sign and the sum of the two 16-bit parts fits the significand.
+fn exact_f32(n: i64) -> f32 {
+    let [a, b, c, d, ..] = n.to_le_bytes();
+    let high = i16::from_le_bytes([c, d]);
+    let low = u16::from_le_bytes([a, b]);
+    f32::from(high) * 65_536.0 + f32::from(low)
 }
 
 /// How many times the second float kind halves its whole number: from 1 to `fraction_bits`
 /// (the float's fraction width), so the result keeps every bit of a small numerator.
-#[expect(
-    blaze::as_cast,
-    reason = "a draw below a fraction width (52 or 23) made into the `i32` exponent `powi` takes; every such value fits"
-)]
 fn halvings(tape: &Tape, fraction_bits: u32, label: &'static str) -> i32 {
-    1 + tape.below(u64::from(fraction_bits), label) as i32
+    i32::try_from(1 + tape.below(u64::from(fraction_bits), label)).unwrap_or(i32::MAX)
 }
 
 /// Where a float lies for `f64_finite` and `f32_finite`: finite, or past one end of the finite
@@ -220,10 +222,6 @@ impl Tape {
     /// `sizes` bytes, each uniform and its own span; calm is the least size of zeros. With
     /// `edge-first`, a gate first (calm: the draw above) and about one draw in four a shape of
     /// src/edge_text.rs `BYTE_SHAPES` of a size in `sizes`.
-    #[expect(
-        blaze::as_cast,
-        reason = "the cast is the operation: a draw below 256 taken as the byte of the same value, which every such draw is"
-    )]
     pub fn bytes(&self, sizes: RangeInclusive<usize>, label: &'static str) -> Vec<u8> {
         #[cfg(feature = "edge-first")]
         {
@@ -233,16 +231,14 @@ impl Tape {
                 return out;
             }
         }
-        self.vec(sizes, label, |tape| tape.below(BYTE_VALUES, label) as u8)
+        self.vec(sizes, label, |tape| {
+            u8::try_from(tape.below(BYTE_VALUES, label)).unwrap_or(u8::MAX)
+        })
     }
 
     /// Any character: printable ASCII most often (five times in eight), then the rest of the
     /// basic plane (twice in eight), then any scalar value; calm is a space. Never a surrogate:
     /// the draw counts scalar values only.
-    #[expect(
-        blaze::discarded_error,
-        reason = "a code that does not fit `u32` is no scalar value either, and the one `expect` that follows says both"
-    )]
     pub fn char(&self, label: &'static str) -> char {
         // With `edge-first`: a gate first (calm: the draw below), then one of `EDGE_CHARS`.
         #[cfg(feature = "edge-first")]
@@ -256,27 +252,34 @@ impl Tape {
             5 | 6 => past_surrogates(self.below(BASIC_COUNT, label)),
             _ => past_surrogates(self.below(SCALAR_COUNT, label)),
         };
-        u32::try_from(code)
-            .ok()
-            .and_then(char::from_u32)
-            .expect("a count of scalar values mapped past the surrogates is a scalar value")
+        char::from_u32(u32::try_from(code).unwrap_or(u32::MAX)).unwrap_or(char::REPLACEMENT_CHARACTER)
     }
 
     /// `sizes` characters of `char`, each its own span; calm is the least size of spaces.
     pub fn text(&self, sizes: RangeInclusive<usize>, label: &'static str) -> String {
         let mut out = String::new();
+        self.text_into(sizes, label, &mut out);
+        out
+    }
+
+    /// Both string allocators must take the same edge gate and record the same choices.
+    pub(crate) fn text_into(
+        &self,
+        sizes: RangeInclusive<usize>,
+        label: &'static str,
+        out: &mut impl Extend<char>,
+    ) {
         // With `edge-first`: a gate first (calm: the draw below), then a shape of `TEXT_SHAPES`
         // of a count of characters in `sizes`.
         #[cfg(feature = "edge-first")]
         {
-            if edge_text::text(self, &sizes, label, &mut out).is_some() {
-                return out;
+            if edge_text::text(self, &sizes, label, out).is_some() {
+                return;
             }
         }
         // The elements are pushed as they are drawn, so `vec` decides the length and the spans
         // and its own list holds only `()`, which allocates nothing.
-        let _drawn: Vec<()> = self.vec(sizes, label, |tape| out.push(tape.char(label)));
-        out
+        let _drawn: Vec<()> = self.vec(sizes, label, |tape| out.extend([tape.char(label)]));
     }
 
     /// `sizes` characters, each one of `alphabet`'s and its own span; calm is its first. An
@@ -326,11 +329,11 @@ impl Tape {
         _leak: Leak,
         out: &mut impl FnMut(char),
     ) {
-        let count = alphabet.chars().count();
-        assert!(
-            count > 0,
-            "`{label}`: text_from with an empty alphabet: there is no character to draw"
-        );
+        let mut rest = alphabet.chars();
+        let Some(first) = rest.next() else {
+            panic!("`{label}`: text_from with an empty alphabet: there is no character to draw");
+        };
+        let count = 1 + rest.clone().count();
         #[cfg(feature = "edge-first")]
         {
             if edge_text::text_from(self, alphabet, count, &sizes, label, out, _leak).is_some() {
@@ -340,7 +343,7 @@ impl Tape {
         // As in `text`: `vec` decides the length and the spans; the characters go straight in.
         let _drawn: Vec<()> = self.vec(sizes, label, |tape| {
             let at = tape.index(count, label);
-            out(alphabet.chars().nth(at).expect("`index` is below the alphabet's length"));
+            out(rest.clone().take(at).fold(first, |_, letter| letter));
         });
     }
 
@@ -526,7 +529,8 @@ impl Tape {
             !weights.is_empty(),
             "`{label}`: weighted with no weights: there is no alternative to pick"
         );
-        let total: u64 = weights.iter().map(|&weight| u64::from(weight)).sum();
+        // A slice may hold more than 2^32 weights. Even usize::MAX u32s fit in a u128 sum.
+        let total: u128 = weights.iter().map(|&weight| u128::from(weight)).sum();
         assert!(
             total > 0,
             "`{label}`: weighted with every one of {} weights 0: no alternative can be picked",
@@ -534,47 +538,54 @@ impl Tape {
         );
         // Each alternative owns a stretch of `0..total` as long as its weight, in order, so 0
         // falls in the first one with a weight and an empty stretch is never hit.
-        let mut left = self.below(total, label);
+        let mut left = self.below_wide(Some(total), label);
+        let mut chosen = 0;
         for (at, &weight) in weights.iter().enumerate() {
-            let weight = u64::from(weight);
+            let weight = u128::from(weight);
+            if weight > 0 {
+                chosen = at;
+            }
             if left < weight {
-                return at;
+                break;
             }
             left -= weight;
         }
-        unreachable!("`{label}`: `below({total})` gave a value at or past the sum of the weights")
+        chosen
     }
 
     /// A map of `sizes` entries, each entry's draws a span (a key that is already in the map is
     /// drawn again in the same span): keys are drawn until they are distinct, or 64 draws in a
-    /// row gave a key already there, which panics naming the label.
+    /// row gave a key already there. Invalid sizes and duplicate exhaustion return `MapError`.
     pub fn btree_map<K: Ord, V>(
         &self,
         sizes: RangeInclusive<usize>,
         label: &'static str,
         mut key: impl FnMut(&Tape) -> K,
         mut value: impl FnMut(&Tape) -> V,
-    ) -> BTreeMap<K, V> {
-        let (least, most) = (*sizes.start(), *sizes.end());
+    ) -> Result<BTreeMap<K, V>, MapError> {
+        if sizes.is_empty() {
+            let (least, most) = sizes.into_inner();
+            return Err(MapError::EmptyRange { label, least, most });
+        }
         let mut map = BTreeMap::new();
-        // `vec` decides how many entries and opens each one's span; the entries go straight in,
-        // so its own list holds only `()`, which allocates nothing.
-        let _drawn: Vec<()> = self.vec(sizes, label, |tape| {
+        let entry = |tape: &Tape| {
             for _ in 0..SAME_KEYS {
                 let drawn = key(tape);
                 if !map.contains_key(&drawn) {
-                    let drawn_value = value(tape);
-                    map.insert(drawn, drawn_value);
-                    return;
+                    map.insert(drawn, value(tape));
+                    return Ok(());
                 }
             }
-            panic!(
-                "`{label}`: btree_map drew a key already in the map {SAME_KEYS} times in a row, with {} of \
-                 {least}..={most} entries: the key draw does not give enough distinct keys",
-                map.len()
-            );
-        });
-        map
+            Err(MapError::DuplicateKeys { label, entries: map.len(), attempts: SAME_KEYS })
+        };
+        #[cfg(feature = "edge-first")]
+        crate::shape::try_shaped(
+            self, sizes, label, entry, crate::shape::Elements::Free,
+            crate::shape::Repetition::On, core::convert::identity,
+        )?;
+        #[cfg(not(feature = "edge-first"))]
+        self.try_list(sizes, label, entry, core::convert::identity)?;
+        Ok(map)
     }
 
     /// A `T` by its own rule.
@@ -585,13 +596,9 @@ impl Tape {
 }
 
 /// Uniform in `[0, 1)` on `f32`'s 24-bit grid; calm is 0.0.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: a draw below 2^24 and 2^24 itself made into the `f32`s of the same values, which are exact"
-)]
 fn unit_f32(tape: &Tape, label: &'static str) -> f32 {
-    tape.below(1 << f32::MANTISSA_DIGITS, label) as f32
-        * (1.0 / (1u32 << f32::MANTISSA_DIGITS) as f32)
+    let numerator = tape.below(1 << f32::MANTISSA_DIGITS, label);
+    exact_f32(i64::from_ne_bytes(numerator.to_ne_bytes())) * (1.0 / 16_777_216.0)
 }
 
 /// A type with a draw of its own: what `#[blaze::contract_test]` draws a function's arguments
@@ -614,19 +621,65 @@ impl Any for char {
 }
 
 /// The integers `Tape::int` draws.
-macro_rules! any_int {
-    ($($int:ty),+) => {
-        $(
-            impl Any for $int {
-                fn any(tape: &Tape, label: &'static str) -> $int {
-                    tape.int::<$int>(label)
-                }
-            }
-        )+
-    };
+impl Any for u8 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
 }
 
-any_int!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+impl Any for u16 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for u32 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for u64 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for usize {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for i8 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for i16 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for i32 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for i64 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for isize {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
 
 impl Any for u128 {
     fn any(tape: &Tape, label: &'static str) -> u128 {
@@ -660,22 +713,68 @@ impl Any for () {
 }
 
 /// Tuples: each element by its own rule, in order.
-macro_rules! any_tuple {
-    ($($element:ident),+) => {
-        impl<$($element: Any),+> Any for ($($element,)+) {
-            fn any(tape: &Tape, label: &'static str) -> Self {
-                ($($element::any(tape, label),)+)
-            }
-        }
-    };
+impl<A: Any> Any for (A,) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+        )
+    }
 }
 
-any_tuple!(A);
-any_tuple!(A, B);
-any_tuple!(A, B, C);
-any_tuple!(A, B, C, D);
-any_tuple!(A, B, C, D, E);
-any_tuple!(A, B, C, D, E, F);
+impl<A: Any, B: Any> Any for (A, B) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+        )
+    }
+}
+
+impl<A: Any, B: Any, C: Any> Any for (A, B, C) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+            C::any(tape, label),
+        )
+    }
+}
+
+impl<A: Any, B: Any, C: Any, D: Any> Any for (A, B, C, D) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+            C::any(tape, label),
+            D::any(tape, label),
+        )
+    }
+}
+
+impl<A: Any, B: Any, C: Any, D: Any, E: Any> Any for (A, B, C, D, E) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+            C::any(tape, label),
+            D::any(tape, label),
+            E::any(tape, label),
+        )
+    }
+}
+
+impl<A: Any, B: Any, C: Any, D: Any, E: Any, F: Any> Any for (A, B, C, D, E, F) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+            C::any(tape, label),
+            D::any(tape, label),
+            E::any(tape, label),
+            F::any(tape, label),
+        )
+    }
+}
 
 impl<T: Any, const N: usize> Any for [T; N] {
     fn any(tape: &Tape, label: &'static str) -> [T; N] {

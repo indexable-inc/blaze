@@ -235,6 +235,18 @@ fn osc_c1_st_is_data_not_a_terminator() {
 }
 
 #[test]
+fn invalid_reset_indices_do_not_reset_all_colors() {
+    use crate::osc::{Command, parse};
+
+    for payload in [b"104;bad;261", b"105;bad;999"] {
+        let Some(Command::ColorOperation(op)) = parse(payload, Terminator::St) else {
+            panic!("expected a color operation");
+        };
+        assert_eq!(op.requests().next(), None);
+    }
+}
+
+#[test]
 fn osc_ignores_other_c0() {
     assert_eq!(run(b"\x1b]0;a\x01b\x07"), vec![Ev::Osc(b"0;ab".to_vec(), Terminator::Bel)]);
 }
@@ -247,6 +259,19 @@ fn dcs_xtgettcap() {
     want.push(Ev::DcsUnhook);
     want.push(Ev::Esc(vec![], b'\\'));
     assert_eq!(run(b"\x1bP+q536D756C78\x1b\\"), want);
+}
+
+#[test]
+fn tmux_refused_first_byte_breaks_the_session_before_newline() {
+    use crate::dcs::tmux::{ControlParser, Refusal};
+    use blaze_own::{Erased, Inline};
+
+    let inline = Inline::<0>::new();
+    let erased = Erased::new(&inline);
+    let mut parser = ControlParser::new_in(16, erased.handle());
+    assert_eq!(parser.put(b'%'), Err(Refusal::Alloc));
+    assert!(parser.is_broken());
+    assert_eq!(parser.put(b'\n'), Ok(None));
 }
 
 #[test]
@@ -273,6 +298,22 @@ fn apc_bulk_payload_keeps_c0_and_ends_at_st() {
         run(b"\x1b_Gab\x01c\x1b\\"),
         vec![Ev::Apc(b"Gab\x01c".to_vec()), Ev::Esc(vec![], b'\\')]
     );
+}
+
+#[test]
+fn c1_string_introducers_separate_apc_payloads() {
+    assert_eq!(
+        run(b"\x1b_a\x98b\x9ec\x9fd\x9c"),
+        vec![Ev::Apc(vec![b'a']), Ev::Apc(vec![b'b']), Ev::Apc(vec![b'c']), Ev::Apc(vec![b'd'])]
+    );
+}
+
+#[test]
+fn default_decoder_accepts_the_first_multibyte_scalar() {
+    use crate::utf8::{Decoder, Step};
+    let mut decoder = Decoder::default();
+    assert_eq!(decoder.next(0xc2), Step::More);
+    assert_eq!(decoder.next(0x80), Step::Char('\u{80}'));
 }
 
 #[test]

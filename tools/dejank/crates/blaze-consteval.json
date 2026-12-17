@@ -1,0 +1,217 @@
+{
+  "crate": "blaze-consteval",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "code_id.rs MacroInputs and MacroText Deref support requests.is_empty(), requests.iter(), host.env(name) and host.include(path, ...) in crates/blaze-ladder/src/front2/code_id.rs:241–265 and iteration and path.as_str() in crates/blaze-bootstrap/src/front.rs:1798–1801.",
+    "LossyMapErr remains on ground interning and record errors in machine.rs and machine/code.rs, children_of in machine/portable.rs, literal parsing in lit.rs and fixture conversions in fixture.rs. examples/census.rs matches Skip::Open and Skip::Convert.",
+    "Explicit Rust 2024 derives on all-public records including Limits and mem::Pointer conflict with RedundantAutoDerive after migration."
+  ],
+  "status": "clean",
+  "wave": 6,
+  "last_pr": 4098,
+  "fixed": [
+    {
+      "pr": 3879,
+      "lane": "H13",
+      "severity": "P0",
+      "summary": "Harden int<->ptr casts and partial pointer overwrite provenance invalidation",
+      "mechanism": "Enforced provenance checks on int<->ptr casts in arith.rs/machine.rs and invalidated/tracked provenance on partial pointer byte overwrites in mem.rs.",
+      "files": [
+        "crates/blaze-consteval/src/arith.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3939,
+      "lane": "H44",
+      "severity": "P0",
+      "summary": "Preserve mut_static provenance, per-byte init masks, pointer alignment checks, and macro/const dependency tracking (4 Wave-2 P0s)",
+      "mechanism": "Tracked mutable-static provenance across records (ConstRecord::mut_statics), preserved exact initialization bitmasks across record serialization (ConstRecord::init_masks), enforced pointer alignment and packed-place checks during loads/stores/borrows, and recorded complete macro/const dependency hashes in code_id.rs and machine.rs.",
+      "files": [
+        "crates/blaze-consteval/src/code_id.rs",
+        "crates/blaze-consteval/src/error.rs",
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/machine/late.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/record.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/read_via_copy.rs"
+      ]
+    },
+    {
+      "pr": 4001,
+      "lane": "H103",
+      "severity": "P1",
+      "summary": "Close all 3 final Wave-3 P1s: recursive safe-reference referent validation, unloaded static projection bounds, and Origin::Fn function-pointer provenance",
+      "mechanism": "Implemented iterative cycle-safe and fuel-budgeted referent validation in validate_parts with exact UnsafeCell (hide_niche) byte-range writability (for both statics and shared temporaries), raw-pointer/union exemptions, shared dynamic tail alignment across validation and execution, full existential predicate preservation in ConstVtable.object, declared static subobject resolution, and deferred self-static transmute checks; enforced declared layout bounds in place_offset via ensure_static_layout(); required live zero-offset Origin::Fn provenance via shared validate_fn_ptr (Valid::FnPtr) and validated reference/wide-pointer metadata on typed loads.",
+      "files": [
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/lib.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/machine/late.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/record.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/transmute_unchecked.rs"
+      ]
+    },
+    {
+      "pr": 4031,
+      "lane": "H170",
+      "severity": "P1",
+      "summary": "Bound CTFE work and reject invalid widths, layouts, addresses and record columns before use",
+      "mechanism": "Checked integer and float boundaries, target extents, scalar access, relocation and register ranges. Bounded lowering, generic layout expansion, portable imports, schema and static walks, dependency scans and fixture settlement. Removed Stage-0 let chains and finite-enum catch-alls. Added source regression cases for arithmetic, literal ranges, malformed records and memory operations.",
+      "files": [
+        "crates/blaze-consteval/src/arith.rs",
+        "crates/blaze-consteval/src/code_id.rs",
+        "crates/blaze-consteval/src/comptime_types.rs",
+        "crates/blaze-consteval/src/drop_ask.rs",
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/lib.rs",
+        "crates/blaze-consteval/src/lit.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/machine/late.rs",
+        "crates/blaze-consteval/src/machine/lets.rs",
+        "crates/blaze-consteval/src/machine/portable.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/record.rs",
+        "crates/blaze-consteval/src/soft.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/closure_fn_ptr.rs",
+        "crates/blaze-consteval/src/tests/type_id.rs"
+      ]
+    },
+    {
+      "pr": 4069,
+      "lane": "H199",
+      "severity": "P1",
+      "summary": "Use the target pointer width for discriminant bounds, pointer storage and metadata",
+      "mechanism": "Reject discriminant queries on non-enums. Use the layout width for word-sized representations, relocations, wide pointer metadata and length records. Reject code cache reuse across pointer widths. Preserve provenance through wrapping offsets and require proof of nonzero addresses for NonZero. Check references escaping copied constants for mutable access and UnsafeCell values in active fields. Validate discarded typed reads, including aggregate read_via_copy results and uninhabited zero-sized values. Canonicalize arithmetic NaNs and replace newer standard library calls for Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-consteval/src/arith.rs",
+        "crates/blaze-consteval/src/error.rs",
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/byte_intrinsics.rs",
+        "crates/blaze-consteval/src/tests/read_via_copy.rs",
+        "crates/blaze-consteval/src/tests/transmute_unchecked.rs",
+        "crates/blaze-consteval/src/tests/ub_checks.rs"
+      ]
+    },
+    {
+      "pr": 4098,
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Validate imported records and preserve generic arguments for associated constant patterns",
+      "mechanism": "Charge for relocation and metadata scans, check the blaze-build allocation form before resolving targets and require strictly increasing function, vtable and type ID keys. Read Checked::pat_const_args when selecting constant instances in patterns. Supply the eight missing BodyView fields in the record and union fixture.",
+      "files": [
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/lib.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/tests/records_unions.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "ConstRecord<A: Allocator> still owns init_masks: Vec<Vec<u64, A>, A>, mut_statics: Vec<ItemKey, A>, reads: Vec<ContentId, A>, fns: Vec<ConstFn, A>, vtables: Vec<ConstVtable, A> and type_ids: Vec<ConstTypeId, A>. Migrate constructors and record owners together. Memory::init_mask builds the nested mask for this exact type.",
+      "blocked_by": "blaze-bootstrap, blaze-ladder and blaze-build",
+      "callers": {
+        "crates/blaze-bootstrap/src/consteval.rs": [
+          "ConstStore::insert_record(&mut self, item: ItemKey, is_non_generic: bool, rec: ConstRecord<Alloc<'a>>)",
+          "scalar_record<'a>(bytes: &[u8], mask: u64, alloc: Alloc<'a>) -> ConstRecord<Alloc<'a>>",
+          "decode_static_addend<A: core::alloc::Allocator>(rec: &ConstRecord<A>, index: usize, at: usize) -> Option<i64>",
+          "initialized_scalar_bytes<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<&[u8]>"
+        ],
+        "crates/blaze-bootstrap/src/front.rs": ["WorldLayoutFacts::record(&self, key: RecordKey) -> Fetch<&blaze_consteval::ConstRecord<Alloc<'_>>>"],
+        "crates/blaze-ladder/src/front2/consts.rs": [
+          "ConstsWorld::record(&self, key: RecordKey) -> Fetch<&ConstRecord<Alloc<'_>>>",
+          "Consts::insert_record(&mut self, alloc: Alloc<'static>, instance: blaze_build::Instance, record: ConstRecord<Alloc<'static>>, inputs: Option<super::heads::ConstInputs>) -> RecordKey",
+          "int_of(record: &ConstRecord<Alloc<'_>>) -> Option<u128>",
+          "int_of_requires_an_initialized_root() constructs all six columns with blaze_own::Vec"
+        ],
+        "crates/blaze-ladder/src/run.rs": ["FrontConsts::record(&self, key: RecordKey) -> Fetch<&ConstRecord<Alloc<'_>>>", "FrontConsts::store: Vec<ConstRecord<Alloc<'static>>, Global>"],
+        "crates/blaze-ladder/src/front2/const_at.rs": ["data_record(record: &ConstRecord<Alloc<'_>>) -> DataRecord<Global>"],
+        "crates/blaze-build/src/data.rs": ["DataRecord<A>::allocs: Vec<DataAlloc<A>, A>", "DataAlloc<A>::bytes: Vec<u8, A>", "DataAlloc<A>::relocs: Vec<DataReloc, A>"]
+      }
+    },
+    {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "Refusal::Cycle { chain: Vec<ItemKey, Alloc<'a>> }, Refusal::Panic { parts: Vec<PanicPart<'a>, Alloc<'a>> } and PanicPart::Str(Vec<u8, Alloc<'a>>) escape in ConstError. A linear representation needs teardown in error owners.",
+      "blocked_by": "blaze-ladder and out-of-scope examples",
+      "callers": {
+        "crates/blaze-ladder/src/run.rs": ["RunError::Const { constant: Named, error: ConstError<'static> }"],
+        "crates/blaze-ladder/src/front2/consts.rs": ["Consts::value_key<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey, root: Root, build: Option<EvalBuild<'_>>, prechecked: Option<PrecheckedBody<'_, '_, 'n>>) -> Result<RecordKey, ConstFail> matches Refusal::Panic and Refusal::Cycle", "cycle_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, chain: &[ItemKey]) -> ConstFail"],
+        "crates/blaze-consteval/examples/census.rs": ["refusal_name(r: &blaze_consteval::Refusal<'_>) -> String using alloc: Alloc<'static>"]
+      }
+    },
+    {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "Fixture World::build(&mut self) panics on a failed declaration. World::try_build(&mut self) -> Vec<(ItemKey, Skip)> and World::declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<Vec<(ZirRange, ItemKey)>, Skip> use blaze_own::Vec<T, Alloc<'static>>. The examples live outside the permitted src directory.",
+      "blocked_by": "blaze-consteval examples",
+      "callers": {
+        "crates/blaze-consteval/examples/cost.rs": ["world() -> World calls build"],
+        "crates/blaze-consteval/examples/census.rs": ["census(cx: &Cx, out: Out, args: Args, clock: Clock, src: Dir<ReadOnly>, env: Env) -> Result<(), Error> using alloc: Alloc<'static> consumes declare_adt and try_build"]
+      }
+    },
+    {
+      "severity": "P2",
+      "summary": "DataRead::check assumes eight-byte relocations. CTFE rejects importing or publishing any 32-bit record containing relocations, even when padding leaves room for eight bytes.",
+      "files": [
+        "crates/blaze-build/src/data.rs"
+      ],
+      "blocked_by": "blaze-build"
+    },
+    {
+      "severity": "P2",
+      "summary": "Niche::reserve uses the default 64-bit width of Prim::Ptr on 32-bit targets. Enum layouts can reserve pointer discriminants that do not fit a 32-bit slot.",
+      "files": [
+        "crates/blaze-build/src/layout.rs"
+      ],
+      "blocked_by": "blaze-build"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Constant evaluation, memory and validity remain together. H170 guards the evaluator boundary while retaining blaze-build as the owner of layout and drop facts. No known open in-crate P0/P1 findings after Wave 4. code_id.rs MacroInputs and MacroText Deref support requests.is_empty(), requests.iter(), host.env(name) and host.include(path, ...) in crates/blaze-ladder/src/front2/code_id.rs:241–265 and iteration and path.as_str() in crates/blaze-bootstrap/src/front.rs:1798–1801. LossyMapErr remains on ground interning and record errors in machine.rs and machine/code.rs, children_of in machine/portable.rs, literal parsing in lit.rs and fixture conversions in fixture.rs. examples/census.rs matches Skip::Open and Skip::Convert. Explicit Rust 2024 derives on all-public records including Limits and mem::Pointer conflict with RedundantAutoDerive after migration. H464 edition readiness is false by static inspection."
+  },
+  "conclusions": [
+    "H516 Step 2A calls AIR's eval_comptime_type_only directly in the resolver's arena so a returned string literal always reports a type mismatch. AIR validates cached result keys in the caller's arena. The cache regression test checks identity, costs and body digest through public getters. Both evaluators charge computed struct fields once. BuildEnum checks the representation's discriminant range before insertion and reports the offending argument index and value. The existing constant interpreter retains blaze-build. Static review only. No builds or tests ran.",
+    "H496 removed 510 calls from 17 test source files (254 unwrap, 175 expect and 81 expect_err). All were test-only, including the fixture cases. No production signatures changed. Static review only. No compilation or tests ran.",
+    "H464 static review. Removed test std, try_step! and host!, replaced executable casts and tightened width and table conversions. Preserved embedded Rust test programs. Reviewed #4296 fixture callers, parked work, guards and allocation failure paths with no mismatch found. edition_2026_11_ready = false.",
+    "H419 audit. fixture::int_of rejects roots wider than 128 bits instead of silently truncating. Added boundary assertions for 16 and 17 bytes. Source review only.",
+    "H419 source review only. Memory::zero_unwritten returns Result<(), Refusal<'static>> for invalid, dead and oversized reads. fixture::int_of returns Result<u128, Refusal<'a>> and test-only World::read_back borrows the builder's slice through a callback, preserving evaluation, grounding and read failures. Updated the evaluator and local tests. No external callers found for these changes.",
+    "H419 replaced the parked workspace owner with guarded cap::Box and five reflected name buffers with guarded cap::Vec<u8>. Propagated allocation failures in name callbacks, record column growth, settlement and fixture evaluation. Memory and comptime builders already use cap::Vec. Remaining try_step! returns a register-sized Flow through Machine::fail and host! specializes the independent arithmetic oracle by integer width. No allow attributes or ignored Result bindings found. Builds and tests were not run.",
+    "H237 reviewed blaze-typeck, blaze-ty, blaze-comptime, blaze-build, blaze-own, blaze-ids, blaze-hash and optional blaze-zir. Additional dev dependencies include blaze-consteval, blaze-sim, blaze-mem, blaze-expand, blaze-id, blaze-surface and blaze-std.",
+    "H237 found sorted read keys and allocation numbering by first discovery. Let-chains in evaluator input strings exercise the language being evaluated. Source review only. No compilation or tests ran.",
+    "H199 was source-only. The existing repr(u128) successor already crosses i128::MAX and rejects overflow at u128::MAX as in #4014. Added regression cases for these boundaries and wasm32. No compilation or tests ran.",
+    "CTFE targets little-endian 32-bit and 64-bit layouts. Big-endian and 16-bit targets are unsupported. ConstWorld::is_static does not distinguish immutable and mutable static roots. Both blaze-bootstrap and blaze-ladder now consult ConstRecord::init_masks.",
+    "The fixture module is exposed by the testing feature and cfg(test). The H170 review preserved World::build and int_of, checked callers under crates/, and added source regressions for padded divisors, NaN casts, long literals, relocation reset and wasm32 bounds.",
+    "H170 Wave 4 was a source-only audit. The crate already forbids unsafe code. Interpreter fuel is separate from bounded compilation, layout and identity walks so cache state does not determine the execution budget. Compilation and regression cases were not run.",
+    "int<->ptr cast provenance and partial pointer overwrite clobbering were hardened and tested in H13 (#3879).",
+    "4 Wave-2 P0 soundness bugs (mut_static preservation, ConstRecord::init_masks, pointer alignment, and macro/const deps) were closed in H44 (#3939).",
+    "All 3 final Wave-3 P1s (recursive safe-reference referent validation with cycle/fuel/UnsafeCell/DST/static-subobject handling, unloaded static place_offset bounds via ensure_static_layout, and Origin::Fn provenance across validate_parts and typed loads) were closed by construction in H103 (#4001); ZERO in-crate P0/P1 findings remain.",
+    "Downstream P2 follow-ups include encoding the trait key and projection name separately in blaze-build/src/instance.rs and wiring structural auto-trait selection (tc::holds) into ConstWorld::implements_trait in blaze-ladder for type_id_vtable.",
+    "H265 after #4098. Read all 31 source files. Replaced four unsigned div_ceil calls. Three initialization mask sizes use blaze_ids::bits::words_for after region bounds establish host representability. Portable argument order uses quotient and remainder for 32-bit words. The let chains and C strings are fixture input. The remaining div_ceil example is documentation. No drift found in Checked columns, BodyView, typed nodes, portable types, intrinsics, layout and vtable keys, world traits, ZIR fixtures, allocators, hash or simulation APIs. The typed_body re-export through blaze-air requires no caller change. Static source review against origin/main only. No compilation or tests ran.",
+    "H298 static review. Record reads are sorted and allocation traversal uses insertion order. DeferredReads merges compute reachability independent of hash order. No mismatch found with typeck, build or ZIR after #4114. C-string patterns are evaluator fixtures. No listed host Stage-0 trap found. No compilation or tests ran.",
+    "H321 production source audit after H298 (#4152). Replaced unchecked indexing in memory, initialization masks, relocations, bytecode, metadata and literal parsing with checked access. Bounded narrowing conversions, made intentional bit extraction explicit and removed untrusted vector capacity hints. Record read keys remain sorted and DeferredReads merges remain independent of hash iteration order. Found no finite-enum wildcard arms, unwrapped partial comparisons or listed host Stage-0 traps. No compilation or tests ran.",
+    "H375 added bounded comptime type functions, struct and enum builders, cached transforms and eight focused tests. Migrated internal vectors to cap::Vec and removed production numeric casts while preserving public record types. Static review only. No compilation or tests."
+  ]
+}

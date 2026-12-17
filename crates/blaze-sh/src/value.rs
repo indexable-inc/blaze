@@ -7,7 +7,7 @@ use core::fmt;
 use blaze_own::{ARc, Alloc, Rc, Share};
 use blaze_own::cap::{String, Vec};
 
-use crate::Scoped;
+use crate::{MAX_BYTES, MAX_ITEMS, Scoped};
 use crate::ast::Block;
 use crate::error::{ErrorKind, ShellError};
 use crate::persist::{PMap, PVec};
@@ -22,22 +22,10 @@ pub struct Bytes(pub i64);
 pub struct Nanos(pub i64);
 
 /// UTC timestamp in nanoseconds since Unix epoch plus display timezone offset in seconds.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct DateTime {
     pub utc_ns: i64,
     pub offset_secs: i32,
-}
-
-impl PartialOrd for DateTime {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for DateTime {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.utc_ns.cmp(&other.utc_ns)
-    }
 }
 
 /// Numeric range (`1..10`, `1..<10`, `1..2..10`).
@@ -77,7 +65,7 @@ impl RangeVal {
             if !in_bounds {
                 break;
             }
-            if count >= cap {
+            if count >= cap.min(MAX_ITEMS) {
                 return Err(ShellError::new(
                     ErrorKind::Budget,
                     Span::ZERO,
@@ -158,26 +146,22 @@ impl<'a> Record<'a> {
 
     /// Return a new record with `key` removed (preserves order of remaining keys).
     pub fn without(&self, key: &str) -> Record<'a> {
+        debug_assert_eq!(self.keys.len(), self.values.len());
         if !self.contains_key(key) {
             return self.share();
         }
         let mut out = Record::new(self.alloc());
-        for i in 0..self.len() {
-            let k = self.keys.get(i).unwrap();
+        for (k, v) in self.keys.iter().zip(self.values.iter()) {
             if k.as_ref() != key {
-                out.insert(k.share(), self.values.get(i).unwrap().share());
+                out.insert(k.share(), v.share());
             }
         }
         out
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Value<'a>)> {
-        (0..self.len()).map(|i| {
-            (
-                self.keys.get(i).unwrap().as_ref(),
-                self.values.get(i).unwrap(),
-            )
-        })
+        debug_assert_eq!(self.keys.len(), self.values.len());
+        self.keys.iter().map(|key| key.as_ref()).zip(self.values.iter())
     }
 }
 
@@ -314,7 +298,7 @@ impl<'a> Table<'a> {
         } else {
             (1u64 << self.columns.len()) - 1
         };
-        (self.hidden_mask & valid_bits).count_ones() as usize
+        usize::try_from((self.hidden_mask & valid_bits).count_ones()).unwrap_or(64)
     }
 
     /// Tag column `name` with a custom [`ColDisplay`] type.
@@ -375,42 +359,67 @@ impl<'a> Table<'a> {
         self.cell(row, ci)
     }
 
+    fn push_cells(&mut self, mut cell: impl FnMut(usize, &str) -> Value<'a>) {
+        let alloc = self.alloc();
+        for (c, name) in self.columns.iter().enumerate() {
+            let mut col = self.cols.get(c).map(Share::share).unwrap_or_else(|| PVec::new(alloc));
+            while col.len() < self.nrows {
+                col.push(Value::Nothing);
+            }
+            let val = cell(c, name.as_ref());
+            col.push(val);
+            if c == self.cols.len() {
+                self.cols.push(col);
+            } else {
+                self.cols.set(c, col);
+            }
+        }
+        self.nrows = self.nrows.saturating_add(1);
+    }
+
     /// Push a row of values aligned with `self.columns` (missing cells padded with `Nothing`).
     pub fn push_row_values(&mut self, row: &[Value<'a>]) {
-        let ncols = self.columns.len();
-        for c in 0..ncols {
-            let val = row.get(c).map(Share::share).unwrap_or(Value::Nothing);
-            let mut col = self.cols.get(c).unwrap().share();
-            col.push(val);
-            self.cols.set(c, col);
-        }
-        self.nrows += 1;
+        self.push_cells(|c, _| row.get(c).map(Share::share).unwrap_or(Value::Nothing));
     }
 
     /// Push a record as a row, extending columns if the record introduces new keys.
     pub fn push_record(&mut self, rec: &Record<'a>) {
-        let alloc = self.alloc();
-        // Ensure any new keys from `rec` get a column padded with `Nothing` for prior rows.
-        for (k, _) in rec.iter() {
-            if self.col_index(k).is_none() {
-                let mut new_col = PVec::new(alloc);
-                for _ in 0..self.nrows {
-                    new_col.push(Value::Nothing);
+        self.append_record(rec, usize::MAX);
+    }
+
+    /// Charge the entire rectangle, including padding for columns introduced by this row.
+    pub(crate) fn try_push_record(&mut self, rec: &Record<'a>, span: Span) -> Result<(), ShellError<'a>> {
+        let rows = self.nrows.saturating_add(1);
+        let max_cols = MAX_ITEMS / rows;
+        if rows > MAX_ITEMS || !self.append_record(rec, max_cols) {
+            return Err(ShellError::new(ErrorKind::Budget, span, "table cell limit exceeded", self.alloc()));
+        }
+        Ok(())
+    }
+
+    fn append_record(&mut self, rec: &Record<'a>, max_cols: usize) -> bool {
+        if self.ncols() > max_cols || rec.len() > max_cols {
+            return false;
+        }
+        if self.columns != rec.keys {
+            // Subtract existing columns from the persistent index once. Looking
+            // up each new key in the growing header is quadratic for wide rows.
+            let mut missing = rec.index.share();
+            for key in self.columns.iter() {
+                let _removed_column = missing.remove(key.as_ref());
+            }
+            if missing.len() > max_cols - self.ncols() {
+                return false;
+            }
+            for key in rec.keys.iter() {
+                if missing.contains_key(key.as_ref()) {
+                    self.columns.push(key.share());
+                    self.col_display.push(ColDisplay::Auto);
                 }
-                self.columns.push(Rc::from_str_in(k, alloc));
-                self.cols.push(new_col);
-                self.col_display.push(ColDisplay::Auto);
             }
         }
-        let ncols = self.columns.len();
-        for c in 0..ncols {
-            let col_name = self.columns.get(c).unwrap().as_ref();
-            let val = rec.get(col_name).map(Share::share).unwrap_or(Value::Nothing);
-            let mut col = self.cols.get(c).unwrap().share();
-            col.push(val);
-            self.cols.set(c, col);
-        }
-        self.nrows += 1;
+        self.push_cells(|_, name| rec.get(name).map(Share::share).unwrap_or(Value::Nothing));
+        true
     }
 
     /// Materialize row `row` as a [`Record`].
@@ -419,22 +428,35 @@ impl<'a> Table<'a> {
             return None;
         }
         let mut rec = Record::new(self.alloc());
-        for c in 0..self.columns.len() {
-            let k = self.columns.get(c).unwrap().share();
+        for (c, name) in self.columns.iter().enumerate() {
             let v = self.cell(row, c).map(Share::share).unwrap_or(Value::Nothing);
-            rec.insert(k, v);
+            rec.insert(name.share(), v);
         }
         Some(rec)
+    }
+
+    pub(crate) fn require_row(&self, index: usize, span: Span) -> Result<Record<'a>, ShellError<'a>> {
+        self.row_record(index).ok_or_else(|| ShellError::formatted(
+            ErrorKind::IndexOutOfBounds,
+            span,
+            format_args!("row index {index} out of bounds for table with {} rows", self.nrows),
+            self.alloc(),
+        ))
     }
 
     /// Project a subset of columns in O(k) (shares each column's persistent vector!).
     pub fn select_columns(&self, names: &[&str]) -> Result<Table<'a>, ShellError<'a>> {
         let alloc = self.alloc();
+        if names.len().saturating_mul(self.nrows.max(1)) > MAX_ITEMS {
+            return Err(ShellError::new(ErrorKind::Budget, Span::ZERO, "table cell limit exceeded", alloc));
+        }
         let mut columns = PVec::new(alloc);
         let mut cols = PVec::new(alloc);
         let mut col_display = PVec::new(alloc);
         for &n in names {
-            let Some(ci) = self.col_index(n) else {
+            let Some((ci, name, col)) = self.col_index(n).and_then(|ci| {
+                Some((ci, self.columns.get(ci)?, self.cols.get(ci)?))
+            }) else {
                 return Err(ShellError::formatted(
                     ErrorKind::MissingColumn,
                     Span::ZERO,
@@ -442,8 +464,8 @@ impl<'a> Table<'a> {
                     alloc,
                 ));
             };
-            columns.push(self.columns.get(ci).unwrap().share());
-            cols.push(self.cols.get(ci).unwrap().share());
+            columns.push(name.share());
+            cols.push(col.share());
             col_display.push(self.col_display(ci));
         }
         Ok(Table {
@@ -464,12 +486,11 @@ impl<'a> Table<'a> {
         let mut cols = PVec::new(alloc);
         let mut col_display = PVec::new(alloc);
         let mut hidden_mask = 0u64;
-        for c in 0..self.columns.len() {
-            let cname = self.columns.get(c).unwrap();
+        for (c, cname) in self.columns.iter().enumerate() {
             if !names.iter().any(|&drop| drop == cname.as_ref()) {
                 let new_idx = columns.len();
                 columns.push(cname.share());
-                cols.push(self.cols.get(c).unwrap().share());
+                cols.push(self.cols.get(c).map(Share::share).unwrap_or_else(|| PVec::new(alloc)));
                 col_display.push(self.col_display(c));
                 if self.is_col_hidden(c) && new_idx < 64 {
                     hidden_mask |= 1u64 << new_idx;
@@ -487,22 +508,58 @@ impl<'a> Table<'a> {
         }
     }
 
-    /// Build a table from a list of records if all elements are records (or empty).
+    /// Lift records only when padding missing cells costs at most 16x the input fields.
+    /// Otherwise preserve the sparse list instead of allocating a quadratic table.
     pub fn try_from_list(list: &PVec<'a, Value<'a>>, alloc: Alloc<'a>) -> Option<Table<'a>> {
-        if list.is_empty() {
+        let mut budget = MAX_BYTES;
+        Self::lift_records(list, alloc, &mut budget)
+    }
+
+    fn lift_records(list: &PVec<'a, Value<'a>>, alloc: Alloc<'a>, budget: &mut usize) -> Option<Table<'a>> {
+        if list.is_empty() || list.len() > MAX_ITEMS {
             return None;
         }
-        for i in 0..list.len() {
-            if !matches!(list.get(i), Some(Value::Record(_))) {
+        let mut fields = 0usize;
+        let mut field_key_bytes = 0usize;
+        let mut column_key_bytes = 0usize;
+        let mut seen: PMap<'a, ARc<'a, str>, ()> = PMap::new(alloc);
+        let mut columns = PVec::new(alloc);
+        for item in list.iter() {
+            let Value::Record(record) = item else { return None };
+            fields = fields.checked_add(record.len())?;
+            if fields > MAX_ITEMS {
                 return None;
             }
-        }
-        let mut table = Table::new(PVec::new(alloc), alloc);
-        for i in 0..list.len() {
-            if let Some(Value::Record(r)) = list.get(i) {
-                table.push_record(r);
+            for key in record.keys.iter() {
+                field_key_bytes = field_key_bytes.checked_add(key.len())?;
+                if seen.insert(key.share(), ()).is_none() {
+                    column_key_bytes = column_key_bytes.checked_add(key.len())?;
+                    columns.push(key.share());
+                }
             }
         }
+        let cells = columns.len().checked_mul(list.len())?;
+        if cells > fields.saturating_mul(16).min(MAX_ITEMS) {
+            return None;
+        }
+        // The decoder already paid for fields. Additional sparse padding shares
+        // the same allowance across all nested tables in the document.
+        // Re-encoding emits a key even for each padded Nothing cell.
+        let padding_keys = column_key_bytes.checked_mul(list.len())?.checked_sub(field_key_bytes)?;
+        let left = budget.checked_sub(cells.checked_sub(fields)?.checked_mul(VALUE_SLOT)?)?
+            .checked_sub(padding_keys)?;
+        let mut table = Table::new(columns, alloc);
+        for c in 0..table.ncols() {
+            let name = table.columns.get(c)?.as_ref();
+            let mut col = PVec::new(alloc);
+            for item in list.iter() {
+                let Value::Record(record) = item else { return None };
+                col.push(record.get(name).map(Share::share).unwrap_or(Value::Nothing));
+            }
+            table.cols.set(c, col)?;
+        }
+        table.nrows = list.len();
+        *budget = left;
         Some(table)
     }
 }
@@ -588,13 +645,22 @@ pub struct CommandOutput<'a> {
 }
 
 impl<'a> CommandOutput<'a> {
+    pub(crate) fn fits_capture(&self) -> bool {
+        self.chunks.len() <= MAX_ITEMS
+            && self.chunks.iter().try_fold(MAX_BYTES, |left, ch| left.checked_sub(ch.bytes.len())).is_some()
+    }
+
+    /// Oversized host-constructed output has no byte representation. Shell paths
+    /// reject it as a budget error before handing any bytes to consumers.
     pub fn stream_bytes(&self, stream: OutputStream, alloc: Alloc<'a>) -> Scoped<'a, Vec<u8>> {
         let mut out = Scoped::new(Vec::new(), alloc);
+        if !self.fits_capture() {
+            return out;
+        }
         with alloc = alloc {
-            for i in 0..self.chunks.len() {
-                let ch = self.chunks.get(i).unwrap();
+            for ch in self.chunks.iter() {
                 if ch.stream == stream {
-                    out.extend_from_slice(ch.bytes.as_ref());
+                    out.inner_mut().extend_from_slice(ch.bytes.as_ref());
                 }
             }
         }
@@ -609,28 +675,54 @@ impl<'a> CommandOutput<'a> {
         self.stream_bytes(OutputStream::Stderr, alloc)
     }
 
-    fn write_stream(&self, stream: OutputStream, out: &mut impl fmt::Write, alloc: Alloc<'a>) {
+    fn write_stream(&self, stream: OutputStream, out: &mut impl fmt::Write, alloc: Alloc<'a>) -> fmt::Result {
+        if !self.fits_capture() {
+            return out.write_str("<output limit exceeded>");
+        }
         let raw = self.stream_bytes(stream, alloc);
         match core::str::from_utf8(raw.as_slice()) {
             Ok(s) => out.write_str(s),
-            Err(_) => write!(out, "<binary {} B>", raw.len()),
+            Err(_) => write!(out, "<binary {} B>", raw.as_slice().len()),
         }
-        .expect("formatting command output failed");
+    }
+
+    /// Decode the whole stream before passing it to a text consumer. Display
+    /// placeholders for binary output must never become data or arguments.
+    pub(crate) fn try_stdout_string(
+        &self,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<Scoped<'a, String>, ShellError<'a>> {
+        if !self.fits_capture() {
+            return Err(ShellError::new(ErrorKind::Budget, span, "output limit exceeded", alloc));
+        }
+        let raw = self.stdout_bytes(alloc);
+        let text = core::str::from_utf8(raw.as_slice()).map_err(|err| {
+            ShellError::formatted(ErrorKind::Format, span, format_args!("invalid stdout UTF-8: {err}"), alloc)
+        })?;
+        Ok(Scoped::new(with alloc = alloc { String::from_str(text) }, alloc))
     }
 
     pub fn stdout_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut out = Scoped::new(String::new(), alloc);
-        self.write_stream(OutputStream::Stdout, &mut out, alloc);
+        if self.write_stream(OutputStream::Stdout, &mut out, alloc).is_err() {
+            return Scoped::new(with alloc = alloc { String::from_str("<stdout formatting failed>") }, alloc);
+        }
         out
     }
 
     pub fn stderr_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut out = Scoped::new(String::new(), alloc);
-        self.write_stream(OutputStream::Stderr, &mut out, alloc);
+        if self.write_stream(OutputStream::Stderr, &mut out, alloc).is_err() {
+            return Scoped::new(with alloc = alloc { String::from_str("<stderr formatting failed>") }, alloc);
+        }
         out
     }
 
     pub fn stdout_value(&self, alloc: Alloc<'a>) -> Value<'a> {
+        if !self.fits_capture() {
+            return Value::error(ShellError::new(ErrorKind::Budget, Span::ZERO, "output limit exceeded", alloc), alloc);
+        }
         let raw = self.stdout_bytes(alloc);
         match core::str::from_utf8(raw.as_slice()) {
             Ok(s) => Value::string(s, alloc),
@@ -639,6 +731,9 @@ impl<'a> CommandOutput<'a> {
     }
 
     pub fn stderr_value(&self, alloc: Alloc<'a>) -> Value<'a> {
+        if !self.fits_capture() {
+            return Value::error(ShellError::new(ErrorKind::Budget, Span::ZERO, "output limit exceeded", alloc), alloc);
+        }
         let raw = self.stderr_bytes(alloc);
         match core::str::from_utf8(raw.as_slice()) {
             Ok(s) => Value::string(s, alloc),
@@ -651,8 +746,10 @@ impl<'a> CommandOutput<'a> {
         let mut tbl = Table::from_col_names(&["at", "stream", "text"], alloc);
         tbl.set_col_display("at", ColDisplay::Duration);
         tbl.set_col_display("stream", ColDisplay::Status);
-        for i in 0..self.chunks.len() {
-            let ch = self.chunks.get(i).unwrap();
+        if self.chunks.len() > MAX_ITEMS / 3 || !self.fits_capture() {
+            return tbl;
+        }
+        for ch in self.chunks.iter() {
             let text_val = match core::str::from_utf8(ch.bytes.as_ref()) {
                 Ok(s) => Value::string(s, alloc),
                 Err(_) => Value::binary(ch.bytes.as_ref(), alloc),
@@ -671,7 +768,7 @@ impl<'a> CommandOutput<'a> {
             .iter()
             .filter(|c| c.stream == OutputStream::Stdout)
             .map(|c| c.bytes.len())
-            .sum()
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn stderr_len(&self) -> usize {
@@ -679,7 +776,7 @@ impl<'a> CommandOutput<'a> {
             .iter()
             .filter(|c| c.stream == OutputStream::Stderr)
             .map(|c| c.bytes.len())
-            .sum()
+            .fold(0usize, usize::saturating_add)
     }
 }
 
@@ -691,7 +788,7 @@ impl PartialEq for CommandOutput<'_> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Value<'a> {
     Nothing,
     Bool(bool),
@@ -715,6 +812,43 @@ pub enum Value<'a> {
 }
 
 impl<'a> Share for Value<'a> {}
+
+// Debugging shared values must not recursively print closure captures or
+// expand a shared list once for every path through it.
+impl fmt::Debug for Value<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Nothing => f.write_str("Nothing"),
+            Value::Output(o) => f.debug_struct("Output")
+                .field("exit_code", &o.exit_code).field("chunks", &o.chunks.len()).finish(),
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_) => self.format_cell(f),
+        }
+    }
+}
+
+// Reserving a slot per occurrence bounds even a tree of empty containers.
+// The root is already owned and does not consume a child slot.
+pub(crate) const VALUE_SLOT: usize = MAX_BYTES / MAX_ITEMS;
+const VALUE_BUDGET: usize = MAX_BYTES + VALUE_SLOT;
+
+// Compare against the truncated float, inspecting the fraction only on a tie,
+// when the integer is exactly representable.
+fn compare_int_float(n: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    let Some(integer) = crate::builtins::checked_integer(f) else {
+        return Some(if f.is_sign_negative() { Ordering::Greater } else { Ordering::Less });
+    };
+    match n.cmp(&integer) {
+        Ordering::Equal => crate::int_float(n).partial_cmp(&f),
+        Ordering::Less => Some(Ordering::Less),
+        Ordering::Greater => Some(Ordering::Greater),
+    }
+}
 
 impl<'a> Value<'a> {
     pub fn string(s: &str, alloc: Alloc<'a>) -> Value<'a> {
@@ -779,22 +913,32 @@ impl<'a> Value<'a> {
         match self {
             Value::String(s) => Some(s.as_ref()),
             Value::Path { path, .. } => Some(path.as_ref()),
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+            | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => None,
         }
     }
 
     pub fn as_int(&self) -> Option<i64> {
         match self {
             Value::Int(n) => Some(*n),
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::String(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::List(_)
+            | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+            | Value::Error(_) => None,
         }
     }
 
     pub fn as_float(&self) -> Option<f64> {
         match self {
             Value::Float(f) => Some(*f),
-            Value::Int(n) => Some(*n as f64),
-            _ => None,
+            Value::Int(n) => Some(crate::int_float(*n)),
+            Value::Nothing | Value::Bool(_) | Value::String(_) | Value::Path { .. }
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+            | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => None,
         }
     }
 
@@ -814,8 +958,8 @@ impl<'a> Value<'a> {
                         ))
                     }
                 },
-                Value::Table(t) => match t.col_index(name.as_ref()) {
-                    Some(ci) => Ok(Value::List(t.cols.get(ci).unwrap().share())),
+                Value::Table(t) => match t.col_index(name.as_ref()).and_then(|ci| t.cols.get(ci)) {
+                    Some(col) => Ok(Value::List(col.share())),
                     None if *optional => Ok(Value::Nothing),
                     None => {
                         Err(ShellError::formatted(
@@ -826,11 +970,17 @@ impl<'a> Value<'a> {
                         ))
                     }
                 },
+                Value::Output(o) if !o.fits_capture() => {
+                    Err(ShellError::new(ErrorKind::Budget, span, "output limit exceeded", alloc))
+                }
                 Value::Output(o) => match name.as_ref() {
                     "stdout" => Ok(o.stdout_value(alloc)),
                     "stderr" => Ok(o.stderr_value(alloc)),
                     "exit_code" | "status" => Ok(Value::Int(i64::from(o.exit_code))),
                     "duration" => Ok(Value::Duration(o.duration)),
+                    "events" | "chunks" | "streams" if o.chunks.len() > MAX_ITEMS / 3 => {
+                        Err(ShellError::new(ErrorKind::Budget, span, "event table cell limit exceeded", alloc))
+                    }
                     "events" | "chunks" | "streams" => Ok(Value::Table(o.events_table(alloc))),
                     _ if *optional => Ok(Value::Nothing),
                     other => {
@@ -844,9 +994,12 @@ impl<'a> Value<'a> {
                 },
                 Value::List(items) => {
                     // Column extraction across a list of records.
+                    if items.len() > MAX_ITEMS {
+                        return Err(ShellError::new(ErrorKind::Budget, span, "column limit exceeded", alloc));
+                    }
                     let mut out = PVec::new(alloc);
-                    for i in 0..items.len() {
-                        match items.get(i).unwrap() {
+                    for item in items.iter() {
+                        match item {
                             Value::Record(r) => match r.get(name.as_ref()) {
                                 Some(v) => out.push(v.share()),
                                 None if *optional => out.push(Value::Nothing),
@@ -859,8 +1012,15 @@ impl<'a> Value<'a> {
                                     ));
                                 }
                             },
-                            _ if *optional => out.push(Value::Nothing),
-                            other => {
+                            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                            | Value::List(_) | Value::Table(_) | Value::Closure(_)
+                            | Value::CellPath(_) | Value::Error(_)) => {
+                                if *optional {
+                                    out.push(Value::Nothing);
+                                    continue;
+                                }
                                 return Err(ShellError::formatted(
                                     ErrorKind::Type,
                                     span,
@@ -873,7 +1033,10 @@ impl<'a> Value<'a> {
                     Ok(Value::List(out))
                 }
                 Value::Nothing if *optional => Ok(Value::Nothing),
-                other => {
+                other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+                | Value::CellPath(_) | Value::Error(_)) => {
                     Err(ShellError::formatted(
                         ErrorKind::Type,
                         span,
@@ -908,7 +1071,10 @@ impl<'a> Value<'a> {
                     }
                 },
                 Value::Nothing if *optional => Ok(Value::Nothing),
-                other => {
+                other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                     Err(ShellError::formatted(
                         ErrorKind::Type,
                         span,
@@ -927,8 +1093,8 @@ impl<'a> Value<'a> {
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-            (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-            (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (Value::Int(a), Value::Float(b)) => compare_int_float(*a, *b),
+            (Value::Float(a), Value::Int(b)) => compare_int_float(*b, *a).map(Ordering::reverse),
             (Value::String(a), Value::String(b)) => Some(a.as_ref().cmp(b.as_ref())),
             (Value::Path { path: a, .. }, Value::Path { path: b, .. }) => Some(a.as_ref().cmp(b.as_ref())),
             (Value::Path { path: a, .. }, Value::String(b)) => Some(a.as_ref().cmp(b.as_ref())),
@@ -937,12 +1103,33 @@ impl<'a> Value<'a> {
             (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
             (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
             (Value::Binary(a), Value::Binary(b)) => Some(a.as_ref().cmp(b.as_ref())),
-            _ => None,
+            (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_),
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_)) => None,
         }
     }
 
     /// Compact single-cell display string (for table cells, string interpolation, `to text`).
     pub fn format_cell(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        if !self.fits_display() {
+            return out.write_str("<display limit exceeded>");
+        }
+        self.write_cell(out)
+    }
+
+    fn fits_display(&self) -> bool {
+        !matches!(self, Value::String(_) | Value::Path { .. } | Value::CellPath(_) | Value::Error(_))
+            || self.measure(1, VALUE_BUDGET, &mut None).is_some()
+    }
+
+    fn write_cell(&self, out: &mut impl fmt::Write) -> fmt::Result {
         match self {
             Value::Nothing => Ok(()),
             Value::Bool(b) => write!(out, "{b}"),
@@ -969,16 +1156,7 @@ impl<'a> Value<'a> {
                 Ok(())
             }
             Value::Binary(b) => write!(out, "<binary {} B>", b.len()),
-            Value::Output(o) => {
-                for ch in o.chunks.iter() {
-                    if ch.stream == OutputStream::Stdout {
-                        if let Ok(s) = core::str::from_utf8(ch.bytes.as_ref()) {
-                            out.write_str(s)?;
-                        }
-                    }
-                }
-                Ok(())
-            }
+            Value::Output(o) => o.write_stream(OutputStream::Stdout, out, o.chunks.alloc()),
             Value::List(l) => write!(out, "[list {} items]", l.len()),
             Value::Record(r) => write!(out, "{{record {} fields}}", r.len()),
             Value::Table(t) => write!(out, "[table {}x{}]", t.nrows(), t.ncols()),
@@ -999,23 +1177,201 @@ impl<'a> Value<'a> {
                 }
                 Ok(())
             }
-            Value::Error(e) => write!(out, "error[{}]: {}", e.kind.as_str(), e.message.as_str()),
+            Value::Error(e) => write!(out, "{}", &**e),
         }
+    }
+
+    pub(crate) fn try_display_string(
+        &self,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<Scoped<'a, String>, ShellError<'a>> {
+        if let Value::Output(o) = self {
+            return o.try_stdout_string(span, alloc);
+        }
+        if let Value::Binary(bytes) = self {
+            if bytes.len() > MAX_BYTES {
+                return Err(ShellError::new(ErrorKind::Budget, span, "binary exceeds byte limit", alloc));
+            }
+            let text = core::str::from_utf8(bytes.as_ref()).map_err(|err| {
+                ShellError::formatted(ErrorKind::Format, span, format_args!("invalid binary UTF-8: {err}"), alloc)
+            })?;
+            return Ok(Scoped::new(with alloc = alloc { String::from_str(text) }, alloc));
+        }
+        if !self.fits_display() {
+            return Err(ShellError::new(ErrorKind::Budget, span, "display limit exceeded", alloc));
+        }
+        let mut text = Scoped::new(String::new(), alloc);
+        self.write_cell(&mut text).map_err(|fmt::Error| {
+            ShellError::new(ErrorKind::Format, span, "value formatting failed", alloc)
+        })?;
+        if text.as_str().len() > MAX_BYTES {
+            return Err(ShellError::new(ErrorKind::Budget, span, "display limit exceeded", alloc));
+        }
+        Ok(text)
     }
 
     pub fn to_display_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut s = Scoped::new(String::new(), alloc);
-        self.format_cell(&mut s).expect("formatting a shell value failed");
+        if self.format_cell(&mut s).is_err() {
+            return Scoped::new(with alloc = alloc { String::from_str("<value formatting failed>") }, alloc);
+        }
         s
     }
 
-    /// Convert to `blaze_data::Value` for JSON/TOML serialization and Rust cell marshalling.
+    /// Convert to data, representing a failed conversion like any other shell error.
+    /// Use `try_to_blaze_data` to distinguish failure from an error-valued input.
     pub fn to_blaze_data(&self, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
+        match self.try_to_blaze_data(Span::ZERO, alloc) {
+            Ok(data) => data,
+            Err(error) => Self::encode_error(&error, alloc),
+        }
+    }
+
+    pub fn try_to_blaze_data(
+        &self,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_data::Value<Alloc<'a>>, ShellError<'a>> {
+        // A closure serializes as a scalar. Its captured environment stays local.
+        self.check_expansion(span, alloc, None)?;
+        self.encode_data(alloc).map_err(|fmt::Error| {
+            ShellError::new(ErrorKind::Format, span, "formatting a data value failed", alloc)
+        })
+    }
+
+    pub(crate) fn check_structure(&self, span: Span, alloc: Alloc<'a>) -> Result<(), ShellError<'a>> {
+        self.structure_bytes(span, alloc).map(|_| ())
+    }
+
+    pub(crate) fn structure_bytes(&self, span: Span, alloc: Alloc<'a>) -> Result<usize, ShellError<'a>> {
+        self.check_expansion(span, alloc, Some(PMap::new(alloc)))
+    }
+
+    fn check_expansion(
+        &self,
+        span: Span,
+        alloc: Alloc<'a>,
+        mut captures: Option<PMap<'a, *const ClosureData<'a>, usize>>,
+    ) -> Result<usize, ShellError<'a>> {
+        let depth = if captures.is_some() { 64 } else { blaze_json::Limits::SHIPPED.most_depth };
+        self.measure(depth, VALUE_BUDGET, &mut captures)
+            .map(|left| VALUE_BUDGET - left)
+            .ok_or_else(|| ShellError::new(ErrorKind::Budget, span, "value nesting or expansion limit exceeded", alloc))
+    }
+
+    // Charge each occurrence before allocating. Persistent sharing can otherwise turn
+    // a few dozen list nodes into billions of output elements. Return unused bytes.
+    fn measure(
+        &self,
+        depth: usize,
+        bytes: usize,
+        captures: &mut Option<PMap<'a, *const ClosureData<'a>, usize>>,
+    ) -> Option<usize> {
+        let slot = VALUE_SLOT;
+        let mut left = bytes.checked_sub(slot)?;
+        match self {
+            Value::List(items) => {
+                let child = depth.checked_sub(1)?;
+                for item in items.iter() {
+                    left = item.measure(child, left, captures)?;
+                }
+            }
+            Value::Record(record) => {
+                let child = depth.checked_sub(1)?;
+                if record.keys.len() != record.values.len() {
+                    return None;
+                }
+                for (key, value) in record.iter() {
+                    left = value.measure(child, left.checked_sub(key.len())?, captures)?;
+                }
+            }
+            Value::Table(table) => {
+                let row_depth = depth.checked_sub(1)?;
+                if table.ncols() > MAX_ITEMS || table.nrows() > MAX_ITEMS {
+                    return None;
+                }
+                if table.cols.len() != table.ncols() || table.cols.iter().any(|col| col.len() != table.nrows()) {
+                    return None;
+                }
+                left = left.checked_sub(table.nrows().checked_mul(slot)?)?;
+                if table.is_empty() {
+                    for key in table.columns.iter() {
+                        left = left.checked_sub(slot)?.checked_sub(key.len())?;
+                    }
+                } else {
+                    let cell_depth = row_depth.checked_sub(1)?;
+                    for (c, key) in table.columns.iter().enumerate() {
+                        left = left.checked_sub(table.nrows().checked_mul(key.len())?)?;
+                        for r in 0..table.nrows() {
+                            left = table.cell(r, c)?.measure(cell_depth, left, captures)?;
+                        }
+                    }
+                }
+            }
+            Value::Closure(closure) => {
+                if let Some(seen) = captures {
+                    let id = Rc::as_ptr(closure);
+                    // A previous walk with less depth available proves this path too.
+                    if seen.get(&id).is_some_and(|&prior| prior <= depth) {
+                        return Some(left);
+                    }
+                    let child = depth.checked_sub(1)?;
+                    let _previous_depth = seen.insert(id, depth);
+                    let mut remaining = Some(left);
+                    closure.captured.for_each(&mut |_, value| {
+                        remaining = remaining.and_then(|n| value.measure(child, n, captures));
+                    });
+                    return remaining;
+                }
+            }
+            Value::String(s) | Value::Path { path: s, .. } => left = left.checked_sub(s.len())?,
+            Value::Binary(data) => left = left.checked_sub(data.len())?,
+            Value::Output(output) => {
+                depth.checked_sub(1)?;
+                left = left.checked_sub(output.chunks.len().checked_mul(core::mem::size_of::<OutputChunk<'a>>())?)?;
+                if output.chunks.len() > MAX_ITEMS {
+                    return None;
+                }
+                for chunk in output.chunks.iter() {
+                    left = left.checked_sub(chunk.bytes.len())?;
+                }
+            }
+            Value::Error(error) => {
+                depth.checked_sub(1)?;
+                left = left.checked_sub(error.message.as_str().len())?;
+            }
+            Value::CellPath(path) => {
+                if path.len() > MAX_ITEMS {
+                    return None;
+                }
+                for member in path.iter() {
+                    let len = match member {
+                        PathMember::Field { name, .. } => name.len(),
+                        PathMember::Index { .. } => 20,
+                    };
+                    left = left.checked_sub(2)?.checked_sub(len)?;
+                }
+            }
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_) => {}
+        }
+        Some(left)
+    }
+
+    fn encode_error(error: &ShellError<'a>, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
+        blaze_data::Value::record(alloc)
+            .field("kind", error.kind.as_str())
+            .field("message", error.message.as_str())
+            .build()
+    }
+
+    fn encode_data(&self, alloc: Alloc<'a>) -> Result<blaze_data::Value<Alloc<'a>>, fmt::Error> {
         // The data format owns map keys and payloads in its allocator-parameterized containers.
-        use blaze_data::ToValue;
+        use blaze_data::{ArrayBuilder, ToValue};
         use blaze_own::{String as DataString, Vec as DataVec};
 
-        match self {
+        Ok(match self {
             Value::Nothing => blaze_data::Value::Null,
             Value::Bool(b) => blaze_data::Value::Bool(*b),
             Value::Int(n) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
@@ -1026,7 +1382,7 @@ impl<'a> Value<'a> {
             Value::Duration(Nanos(n)) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Date(_) | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) => {
                 let mut text = DataString::new_in(alloc);
-                self.format_cell(&mut text).expect("formatting a data value failed");
+                self.format_cell(&mut text)?;
                 blaze_data::Value::Text(text)
             }
             Value::Binary(b) => blaze_data::Value::Bytes(DataVec::from_slice_in(b.as_ref(), alloc)),
@@ -1036,97 +1392,137 @@ impl<'a> Value<'a> {
                 map.insert(DataString::from_str_in("duration_ns", alloc), o.duration.0.to_value(alloc));
                 for (key, stream) in [("stdout", OutputStream::Stdout), ("stderr", OutputStream::Stderr)] {
                     let mut text = DataString::new_in(alloc);
-                    o.write_stream(stream, &mut text, alloc);
+                    o.write_stream(stream, &mut text, alloc)?;
                     map.insert(DataString::from_str_in(key, alloc), blaze_data::Value::Text(text));
                 }
                 blaze_data::Value::Map(map)
             }
             Value::List(items) => {
-                let mut out = DataVec::with_capacity_in(items.len(), alloc);
-                for i in 0..items.len() {
-                    out.push(items.get(i).unwrap().to_blaze_data(alloc));
+                let mut out = ArrayBuilder::with_capacity(items.len().min(MAX_ITEMS), alloc);
+                for item in items.iter() {
+                    out.push_value(item.encode_data(alloc)?);
                 }
-                blaze_data::Value::List(out)
+                out.build()
             }
             Value::Record(rec) => {
                 let mut map = blaze_data::Map::new_in(alloc);
                 for (k, v) in rec.iter() {
-                    map.insert(DataString::from_str_in(k, alloc), v.to_blaze_data(alloc));
+                    map.insert(DataString::from_str_in(k, alloc), v.encode_data(alloc)?);
                 }
                 blaze_data::Value::Map(map)
             }
             Value::Table(t) => {
-                let mut out = DataVec::with_capacity_in(t.nrows(), alloc);
+                let mut out = ArrayBuilder::with_capacity(t.nrows().min(MAX_ITEMS), alloc);
                 for r in 0..t.nrows() {
                     let mut map = blaze_data::Map::new_in(alloc);
-                    for c in 0..t.ncols() {
-                        let k = t.columns.get(c).unwrap().as_ref();
-                        let v = t.cell(r, c).unwrap();
-                        map.insert(DataString::from_str_in(k, alloc), v.to_blaze_data(alloc));
+                    for (c, name) in t.columns.iter().enumerate() {
+                        let data = match t.cell(r, c) {
+                            Some(v) => v.encode_data(alloc)?,
+                            None => blaze_data::Value::Null,
+                        };
+                        map.insert(DataString::from_str_in(name.as_ref(), alloc), data);
                     }
-                    out.push(blaze_data::Value::Map(map));
+                    out.push_value(blaze_data::Value::Map(map));
                 }
-                blaze_data::Value::List(out)
+                out.build()
             }
-            Value::Error(e) => blaze_data::value!(in alloc; {
-                "kind": e.kind.as_str(),
-                "message": e.message.as_str(),
-            }),
-        }
+            Value::Error(e) => Self::encode_error(e, alloc),
+        })
     }
 
     /// Convert a `blaze_data::Value` (from `blaze-json` or `blaze-toml`) into a `blaze-sh` Value,
     /// automatically lifting uniform lists of maps into columnar [`Table`]s!
     pub fn from_blaze_data(v: &blaze_data::Value<Alloc<'a>>, alloc: Alloc<'a>) -> Value<'a> {
-        match v {
+        match Self::try_from_blaze_data(v, Span::ZERO, alloc) {
+            Ok(value) => value,
+            Err(err) => Value::error(err, alloc),
+        }
+    }
+
+    pub(crate) fn try_from_blaze_data(
+        v: &blaze_data::Value<Alloc<'a>>,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<Value<'a>, ShellError<'a>> {
+        // Direct callers can supply deeper trees than the structured readers accept.
+        let mut budget = VALUE_BUDGET;
+        Self::decode_data(v, span, alloc, blaze_json::Limits::SHIPPED.most_depth, &mut budget)
+    }
+
+    fn decode_data(
+        v: &blaze_data::Value<Alloc<'a>>,
+        span: Span,
+        alloc: Alloc<'a>,
+        remaining: usize,
+        budget: &mut usize,
+    ) -> Result<Value<'a>, ShellError<'a>> {
+        if remaining == 0 && matches!(v, blaze_data::Value::List(_) | blaze_data::Value::Map(_)) {
+            return Err(ShellError::new(ErrorKind::Budget, span, "data nesting limit exceeded", alloc));
+        }
+        let exhausted = || ShellError::new(ErrorKind::Budget, span, "data expansion limit exceeded", alloc);
+        *budget = budget.checked_sub(VALUE_SLOT).ok_or_else(exhausted)?;
+        Ok(match v {
             blaze_data::Value::Null => Value::Nothing,
             blaze_data::Value::Bool(b) => Value::Bool(*b),
             blaze_data::Value::Int(n) => {
                 if let Some(i) = n.as_i64() {
                     Value::Int(i)
                 } else {
-                    Value::Float(n.as_i128() as f64)
+                    return Err(ShellError::new(ErrorKind::Overflow, span, "integer outside i64 range", alloc));
                 }
             }
             blaze_data::Value::Float(f) => Value::Float(*f),
-            blaze_data::Value::Text(s) => Value::string(s.as_str(), alloc),
-            blaze_data::Value::Bytes(b) => Value::binary(b.as_slice(), alloc),
+            blaze_data::Value::Text(s) => {
+                *budget = budget.checked_sub(s.len()).ok_or_else(exhausted)?;
+                Value::string(s.as_str(), alloc)
+            }
+            blaze_data::Value::Bytes(b) => {
+                *budget = budget.checked_sub(b.len()).ok_or_else(exhausted)?;
+                Value::binary(b.as_slice(), alloc)
+            }
             blaze_data::Value::List(items) => {
                 let mut list = PVec::new(alloc);
-                let mut all_maps = !items.is_empty();
                 for item in items.iter() {
-                    let converted = Value::from_blaze_data(item, alloc);
-                    if !matches!(converted, Value::Record(_)) {
-                        all_maps = false;
-                    }
-                    list.push(converted);
+                    list.push(Self::decode_data(item, span, alloc, remaining - 1, budget)?);
                 }
-                if all_maps && let Some(table) = Table::try_from_list(&list, alloc) {
-                    Value::Table(table)
-                } else {
-                    Value::List(list)
+                match Table::lift_records(&list, alloc, budget) {
+                    Some(table) => Value::Table(table),
+                    None => Value::List(list),
                 }
             }
             blaze_data::Value::Map(map) => {
                 let mut rec = Record::new(alloc);
                 for (k, val) in map.iter() {
-                    rec.insert_str(k, Value::from_blaze_data(val, alloc));
+                    *budget = budget.checked_sub(k.len()).ok_or_else(exhausted)?;
+                    rec.insert_str(k, Self::decode_data(val, span, alloc, remaining - 1, budget)?);
                 }
                 Value::Record(rec)
             }
-        }
+        })
     }
 }
 
 impl PartialEq for Value<'_> {
     fn eq(&self, other: &Self) -> bool {
+        let mut remaining = MAX_ITEMS + 1;
+        self.eq_bounded(other, blaze_json::Limits::SHIPPED.most_depth + 1, &mut remaining)
+    }
+}
+
+impl<'a> Value<'a> {
+    // Do not re-enter PartialEq through PVec for nested values. Shared children
+    // can otherwise multiply comparison work at every level.
+    fn eq_bounded(&self, other: &Self, depth: usize, remaining: &mut usize) -> bool {
+        let Some(child) = depth.checked_sub(1) else { return false };
+        let Some(left) = remaining.checked_sub(1) else { return false };
+        *remaining = left;
         match (self, other) {
             (Value::Nothing, Value::Nothing) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
-            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Int(a), Value::Float(b)) => compare_int_float(*a, *b) == Some(Ordering::Equal),
+            (Value::Float(a), Value::Int(b)) => compare_int_float(*b, *a) == Some(Ordering::Equal),
             (Value::String(a), Value::String(b)) => a.as_ref() == b.as_ref(),
             (Value::Path { path: a, .. }, Value::Path { path: b, .. }) => a.as_ref() == b.as_ref(),
             (Value::Path { path: a, .. }, Value::String(b)) => a.as_ref() == b.as_ref(),
@@ -1137,12 +1533,32 @@ impl PartialEq for Value<'_> {
             (Value::Range(a), Value::Range(b)) => a == b,
             (Value::Binary(a), Value::Binary(b)) => a.as_ref() == b.as_ref(),
             (Value::Output(a), Value::Output(b)) => a.as_ref() == b.as_ref(),
-            (Value::List(a), Value::List(b)) => a == b,
-            (Value::Record(a), Value::Record(b)) => a == b,
-            (Value::Table(a), Value::Table(b)) => a == b,
+            (Value::List(a), Value::List(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_bounded(y, child, remaining))
+            }
+            (Value::Record(a), Value::Record(b)) => {
+                a.keys == b.keys && a.values.len() == b.values.len()
+                    && a.values.iter().zip(b.values.iter()).all(|(x, y)| x.eq_bounded(y, child, remaining))
+            }
+            (Value::Table(a), Value::Table(b)) => {
+                a.nrows == b.nrows && a.columns == b.columns && a.cols.len() == b.cols.len()
+                    && a.cols.iter().zip(b.cols.iter()).all(|(ac, bc)| {
+                        ac.len() == bc.len()
+                            && ac.iter().zip(bc.iter()).all(|(x, y)| x.eq_bounded(y, child, remaining))
+                    })
+            }
             (Value::CellPath(a), Value::CellPath(b)) => a.as_ref() == b.as_ref(),
             (Value::Error(a), Value::Error(b)) => a.as_ref() == b.as_ref(),
-            _ => false,
+            (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_),
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_)) => false,
         }
     }
 }
@@ -1155,11 +1571,12 @@ pub fn format_u64_commas(n: u64, out: &mut impl fmt::Write) -> fmt::Result {
     let mut group = 0usize;
     loop {
         if group == 3 {
-            buf[len] = b',';
+            *buf.get_mut(len).ok_or(fmt::Error)? = b',';
             len += 1;
             group = 0;
         }
-        buf[len] = b'0' + (x % 10) as u8;
+        let Ok(digit) = u8::try_from(x % 10) else { return Err(fmt::Error); };
+        *buf.get_mut(len).ok_or(fmt::Error)? = b'0' + digit;
         len += 1;
         group += 1;
         x /= 10;
@@ -1167,8 +1584,8 @@ pub fn format_u64_commas(n: u64, out: &mut impl fmt::Write) -> fmt::Result {
             break;
         }
     }
-    for i in (0..len).rev() {
-        out.write_char(buf[i] as char)?;
+    for &byte in buf.iter().take(len).rev() {
+        out.write_char(char::from(byte))?;
     }
     Ok(())
 }
@@ -1295,9 +1712,9 @@ pub fn format_date(dt: DateTime, out: &mut impl fmt::Write) -> fmt::Result {
 /// Format a [`DateTime`] as concise human relative time against `now_ns` (UTC nanoseconds,
 /// passed in explicitly — never reads an ambient clock).
 pub fn format_relative_time(dt: DateTime, now_ns: i64, out: &mut impl fmt::Write) -> fmt::Result {
-    let diff_secs = (now_ns.saturating_sub(dt.utc_ns)) / 1_000_000_000;
-    if diff_secs < 0 {
-        let ahead = diff_secs.unsigned_abs();
+    let s = now_ns.abs_diff(dt.utc_ns) / 1_000_000_000;
+    if now_ns < dt.utc_ns && s != 0 {
+        let ahead = s;
         return if ahead < 60 {
             write!(out, "in {ahead}s")
         } else if ahead < 3_600 {
@@ -1308,7 +1725,6 @@ pub fn format_relative_time(dt: DateTime, now_ns: i64, out: &mut impl fmt::Write
             write!(out, "in {}d", ahead / 86_400)
         };
     }
-    let s = diff_secs as u64;
     if s < 10 {
         out.write_str("just now")
     } else if s < 60 {
@@ -1330,7 +1746,8 @@ pub fn format_relative_time(dt: DateTime, now_ns: i64, out: &mut impl fmt::Write
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+        let Ok(idx) = usize::try_from(month - 1) else { return Err(fmt::Error); };
+        let mon = MONTHS.get(idx).ok_or(fmt::Error)?;
         if year == now_year {
             write!(out, "{mon} {day}")
         } else {
@@ -1340,16 +1757,16 @@ pub fn format_relative_time(dt: DateTime, now_ns: i64, out: &mut impl fmt::Write
 }
 
 /// Howard Hinnant's civil-from-days algorithm (exact for all proleptic Gregorian dates).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
     let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
+    (year, m, d)
 }

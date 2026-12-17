@@ -156,22 +156,27 @@ impl CauseKind {
 
     /// The rule (of [`Area::Cli`]) whose words say a finding of this cause.
     pub const fn rule(self) -> u16 {
+        self.codes().1
+    }
+
+    // Keep the wire tag and its rule together, independent of enum layout.
+    const fn codes(self) -> (u8, u16) {
         match self {
-            CauseKind::Task => 35,
-            CauseKind::Panicked => 36,
-            CauseKind::StretchFilled => 37,
-            CauseKind::FrameUsedUp => 38,
-            CauseKind::Refused => 39,
-            CauseKind::PlanRefused => 40,
-            CauseKind::Silent => 41,
-            CauseKind::NotWhole => 42,
-            CauseKind::RefusedCall => 43,
-            CauseKind::BorrowsRefused => 44,
+            CauseKind::Task => (0, 35),
+            CauseKind::Panicked => (1, 36),
+            CauseKind::StretchFilled => (2, 37),
+            CauseKind::FrameUsedUp => (3, 38),
+            CauseKind::Refused => (4, 39),
+            CauseKind::PlanRefused => (5, 40),
+            CauseKind::Silent => (6, 41),
+            CauseKind::NotWhole => (7, 42),
+            CauseKind::RefusedCall => (8, 43),
+            CauseKind::BorrowsRefused => (9, 44),
         }
     }
 
     fn of_byte(byte: u8) -> Option<CauseKind> {
-        CauseKind::ALL.into_iter().find(|kind| *kind as u8 == byte)
+        CauseKind::ALL.get(usize::from(byte)).copied()
     }
 }
 
@@ -315,17 +320,16 @@ impl<'a> Finding<'a> {
         let mut n = 0;
         let (subject, given) = self.subject.args();
         let (cause, caused) = self.cause.map_or(([Arg::Count(0), Arg::Count(0)], 0), |cause| cause.args());
-        for arg in subject[..given].iter().chain(cause[..caused].iter()).chain(self.args.iter()) {
-            if n == MOST_ARGS {
-                return Err(SayError::Words(WordsError::Arguments { name: row.name, given: MOST_ARGS + 1, takes: row.args }));
-            }
-            args[n] = *arg;
+        let wrong_count = |given| SayError::Words(WordsError::Arguments { name: row.name, given, takes: row.args });
+        for arg in subject.iter().take(given).chain(cause.iter().take(caused)).chain(self.args.iter()) {
+            *args.get_mut(n).ok_or_else(|| wrong_count(n + 1))? = *arg;
             n += 1;
         }
         if n != usize::from(row.args) {
-            return Err(SayError::Words(WordsError::Arguments { name: row.name, given: n, takes: row.args }));
+            return Err(wrong_count(n));
         }
-        words::fill_args(out, row.headline, &args[..n]).map_err(|_| SayError::Write)
+        let filled = args.get(..n).ok_or_else(|| wrong_count(n))?;
+        words::fill_args(out, row.headline, filled).map_err(|fmt::Error| SayError::Write)
     }
 
     /// The same finding with each text given by `keep`; a finding of its own arguments keeps
@@ -379,7 +383,7 @@ pub fn encode(subject: Subject<'_>, cause: Cause<'_>, put: &mut dyn FnMut(&[u8])
             text(put, name);
         }
     }
-    put(&[cause.kind() as u8]);
+    put(&[cause.kind().codes().0]);
     match cause {
         Cause::Task { error: words } | Cause::Refused { why: words } | Cause::PlanRefused { why: words } | Cause::NotWhole { why: words } | Cause::BorrowsRefused { why: words } | Cause::RefusedCall { call: words } => text(put, words),
         Cause::Panicked | Cause::Silent => {}
@@ -398,14 +402,16 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], DecodeError> {
-        let end = self.at.checked_add(n).filter(|end| *end <= self.bytes.len()).ok_or(DecodeError { at: self.at, what })?;
-        let taken = &self.bytes[self.at..end];
+        let error = DecodeError { at: self.at, what };
+        let end = self.at.checked_add(n).ok_or(error)?;
+        let taken = self.bytes.get(self.at..end).ok_or(error)?;
         self.at = end;
         Ok(taken)
     }
 
     fn byte(&mut self, what: &'static str) -> Result<u8, DecodeError> {
-        Ok(self.take(1, what)?[0])
+        let at = self.at;
+        self.take(1, what)?.first().copied().ok_or(DecodeError { at, what })
     }
 
     fn count(&mut self, what: &'static str) -> Result<u64, DecodeError> {
@@ -418,8 +424,13 @@ impl<'a> Reader<'a> {
         let mut b = [0u8; 4];
         b.copy_from_slice(self.take(4, what)?);
         let at = self.at;
-        let bytes = self.take(u32::from_le_bytes(b) as usize, what)?;
-        core::str::from_utf8(bytes).map_err(|_| DecodeError { at, what: "a text of a stored finding is not UTF-8" })
+        let len = usize::try_from(u32::from_le_bytes(b))
+            .map_err(|_overflow| DecodeError { at, what: "a stored text length exceeds address space" })?;
+        let bytes = self.take(len, what)?;
+        core::str::from_utf8(bytes).map_err(|error| DecodeError {
+            at: at + error.valid_up_to(),
+            what: "a text of a stored finding is not UTF-8",
+        })
     }
 }
 

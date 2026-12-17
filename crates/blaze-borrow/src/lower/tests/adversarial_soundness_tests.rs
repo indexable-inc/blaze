@@ -22,6 +22,7 @@
 use std::string::String;
 use std::vec;
 
+use blaze_own::{DropWith, LinearGuard, cap};
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{ExprId, FnPtrHeader, IntSuffix, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, UintTy};
 
@@ -31,12 +32,22 @@ use crate::lower::linear::{
 use crate::lower::{AdtFacts, CalleeFacts, Facts, Plant, Region, Variance};
 use super::region_fixture::{Decls, FnHead, P0, P1, WithRegions, checked, findings};
 
+/// Own the patched column until the fixture's borrowed view is finished.
+fn fixture_copy<T: Clone>(values: &[T]) -> LinearGuard<cap::Vec<T>, fn(cap::Vec<T>)> {
+    let copy = with alloc = blaze_own::testing::heap().alloc() { cap::Vec::from_slice(values) };
+    LinearGuard::new(copy, |rows: cap::Vec<T>| rows.drop_with(blaze_own::testing::heap().alloc()))
+}
+
 #[derive(Default)]
-struct AdvFacts {
+pub(super) struct AdvFacts {
     copy_adts: vec::Vec<ItemKey>,
+    drop_adts: [Option<ItemKey>; 2],
     cell_adt: Option<ItemKey>,
-    s_adt: Option<ItemKey>,
-    pair_adt: Option<ItemKey>,
+    covariant_adt: Option<ItemKey>,
+    pub(super) s_adt: Option<ItemKey>,
+    pub(super) pair_adt: Option<ItemKey>,
+    solve_result: Option<ItemKey>,
+    error_slot: Option<ItemKey>,
     deref_mut_adt: Option<ItemKey>,
 }
 
@@ -104,11 +115,11 @@ impl Facts for AdvFacts {
         let is_copy = self.copy_adts.contains(&k);
         Some(AdtFacts {
             copy: is_copy,
-            drop_impl: false,
-            needs_drop: false,
+            drop_impl: self.drop_adts.contains(&Some(k)),
+            needs_drop: self.drop_adts.contains(&Some(k)),
             lifetimes: 0,
             union: false,
-            is_enum: false,
+            is_enum: self.solve_result == Some(k) || self.error_slot == Some(k),
             is_box: false,
         })
     }
@@ -123,7 +134,9 @@ impl Facts for AdvFacts {
         Some(false)
     }
     fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
-        if self.cell_adt == Some(k) {
+        if self.cell_adt == Some(k) && self.drop_adts.contains(&Some(k)) {
+            Some(&[true])
+        } else if self.cell_adt == Some(k) {
             Some(&[false])
         } else {
             Some(&[])
@@ -138,11 +151,25 @@ impl Facts for AdvFacts {
     fn adt_variances(&self, k: ItemKey) -> Option<&[Variance]> {
         if self.cell_adt == Some(k) {
             Some(&[Variance::In])
+        } else if self.covariant_adt == Some(k) {
+            Some(&[Variance::Co])
         } else {
             Some(&[])
         }
     }
-    fn field(&self, k: ItemKey, _v: u32, name: Name) -> Option<u32> {
+    fn field(&self, k: ItemKey, v: u32, name: Name) -> Option<u32> {
+        if self.error_slot == Some(k) {
+            return (v == 1 && name == Name::of_index(0)).then_some(0);
+        }
+        if self.cell_adt == Some(k) && self.drop_adts.contains(&Some(k)) && name == Name::of_index(0) {
+            return Some(0);
+        }
+        if self.solve_result == Some(k) {
+            if v == 0 && name == Name::of("order") {
+                return Some(0);
+            }
+            return (v < 2 && name == Name::of("steps")).then_some(u32::from(v == 0));
+        }
         if self.pair_adt == Some(k) || self.s_adt == Some(k) {
             if name == Name::of("a") {
                 return Some(0);
@@ -154,7 +181,16 @@ impl Facts for AdvFacts {
         let _ = self.deref_mut_adt;
         None
     }
-    fn field_count(&self, k: ItemKey, _v: u32) -> Option<u32> {
+    fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+        if self.error_slot == Some(k) {
+            return (v < 2).then_some(v);
+        }
+        if self.cell_adt == Some(k) && self.drop_adts.contains(&Some(k)) {
+            return Some(1);
+        }
+        if self.solve_result == Some(k) {
+            return [2, 1].get(crate::index32(v)).copied();
+        }
         if self.pair_adt == Some(k) || self.s_adt == Some(k) {
             Some(2)
         } else {
@@ -173,6 +209,47 @@ fn has_unproven_outlives(lines: &[String]) -> bool {
 // =================================================================================================
 // 1. Variance & Interior Mutability (`&mut T`, `UnsafeCell`/`Cell`, `fn(&'a T)`, `&out &'a T`)
 // =================================================================================================
+
+#[test]
+fn shared_container_view_shortens_elements_only_in_covariant_storage() {
+    let mut fx = Fx::new();
+    let t = fx.param(0);
+    let storage = fx.strukt("Storage", 1, &[("element", t)]);
+    let u = fx.u32();
+    let element = fx.r(Mutbl::Not, u);
+    let container = fx.adt(storage, &[element]);
+    let view = fx.r(Mutbl::Not, container);
+    let shorten = fx.func("shorten", 0, &[view], view, vec::Vec::new());
+    let extend = fx.func("extend", 0, &[view], view, vec::Vec::new());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(storage, 0);
+    for (owner, slots) in [(shorten, [P0, P1, P0, P0]), (extend, [P0, P0, P0, P1])] {
+        decls.func(owner, FnHead {
+            lifetimes: 2, late: &[], outlives: &[(P1, P0)],
+            inputs: &[view], output: view, slots: &slots,
+        });
+    }
+    let mut b = Bb::new();
+    let x = b.param("x");
+    let value = b.local(x);
+    let root = b.block(&[], Some(value));
+    let check = |owner, facts: &AdvFacts| {
+        crate::must_ok(findings(&fx, &b, owner, root, facts, &decls, Plant::None), "storage view lowered")
+    };
+    let owned = AdvFacts { covariant_adt: Some(storage), ..Default::default() };
+    let cell = AdvFacts { cell_adt: Some(storage), ..Default::default() };
+    assert!(check(shorten, &owned).is_empty());
+    assert!(has_unproven_outlives(&check(extend, &owned)));
+    assert!(has_unproven_outlives(&check(shorten, &cell)));
+    // An unknown variance makes the relation coarse. A finding then refuses
+    // the body instead of reporting a definitive lifetime error.
+    let refusal = crate::must_err(findings(&fx, &b, shorten, root, &AdvFacts::default(), &decls, Plant::None), "missing storage variance cannot prove shortening");
+    assert!(matches!(refusal.form, crate::lower::Form::Unified {
+        why: crate::lower::Unified::VarianceUnknown { adt }
+    } if adt == storage));
+}
 
 #[test]
 fn adversarial_variance_mut_ref_cell_fn_ptr_and_out_ref() {
@@ -275,25 +352,25 @@ fn adversarial_variance_mut_ref_cell_fn_ptr_and_out_ref() {
         findings(&fx, &b, f, root, &facts, &decls, Plant::None)
     };
 
-    let mut_res = run_id(f_mut_cov).expect("mut_cov lowered");
+    let mut_res = crate::must_ok(run_id(f_mut_cov), "mut_cov lowered");
     assert!(
         has_unproven_outlives(&mut_res),
         "covariant &mut T misuse MUST be rejected with UnprovenOutlives, got {mut_res:?}"
     );
 
-    let cell_res = run_id(f_cell_cov).expect("cell_cov lowered");
+    let cell_res = crate::must_ok(run_id(f_cell_cov), "cell_cov lowered");
     assert!(
         has_unproven_outlives(&cell_res),
         "covariant Cell<T>/UnsafeCell<T> misuse MUST be rejected with UnprovenOutlives, got {cell_res:?}"
     );
 
-    let fn_bad = run_id(f_fn_cov).expect("fn_cov lowered");
+    let fn_bad = crate::must_ok(run_id(f_fn_cov), "fn_cov lowered");
     assert!(
         has_unproven_outlives(&fn_bad),
         "covariant fn(&'b S) -> fn(&'a S) lifetime laundering MUST be rejected, got {fn_bad:?}"
     );
 
-    let fn_ok = run_id(f_fn_contra).expect("fn_contra lowered");
+    let fn_ok = crate::must_ok(run_id(f_fn_contra), "fn_contra lowered");
     assert!(fn_ok.is_empty(), "contravariant fn(&'a S) -> fn(&'b S) must be accepted, got {fn_ok:?}");
 
     let out_bad = {
@@ -307,9 +384,8 @@ fn adversarial_variance_mut_ref_cell_fn_ptr_and_out_ref() {
         let st = b.semi(asgn);
         let lx2 = b.local(x);
         let root = b.block(&[st], Some(lx2));
-        findings(&fx, &b, f_out_cov, root, &facts, &decls, Plant::None)
-    }
-    .expect("out_cov lowered without Form::Malformed");
+        crate::must_ok(findings(&fx, &b, f_out_cov, root, &facts, &decls, Plant::None), "out_cov lowered without Form::Malformed")
+    };
     assert!(
         has_unproven_outlives(&out_bad),
         "covariant &out &'b S -> &out &'a S MUST be rejected with UnprovenOutlives, got {out_bad:?}"
@@ -413,7 +489,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let fn_t = b.path(&["take_mut_s"]);
         let arg = b.call(fn_t, &[mv2]);
         let call = b.method(v1, "push", &[arg]);
-        let fs = findings(&fx, &b, f_two_phase, call, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_two_phase, call, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "two-phase borrow aliasing `v.push(take_mut_s(&mut v))` MUST be rejected, got {fs:?}"
@@ -428,7 +504,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let d1 = b.deref_expr(lr);
         let d2 = b.deref_expr(d1);
         let rb = b.borrow(Mutbl::Mut, d2);
-        let fs = findings(&fx, &b, f_reborrow, rb, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_reborrow, rb, &facts, &decls, Plant::None), "lowered");
         assert!(
             has_unproven_outlives(&fs),
             "reborrow `&mut **r` outliving parent `'b` MUST fail with UnprovenOutlives, got {fs:?}"
@@ -449,7 +525,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let c2 = b.call(f2, &[p2]);
         let s2 = b.semi(c2);
         let root = b.block(&[s1, s2], None);
-        let fs = findings(&fx, &b, f_partial, root, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_partial, root, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "partial move `use_s(p.a); use_pair(p);` MUST be rejected, got {fs:?}"
@@ -476,7 +552,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let c_ref = b.call(f_ref, &[lr]);
         let s3 = b.semi(c_ref);
         let root = b.block(&[s1, s2, s3], None);
-        let fs = findings(&fx, &b, f_deref_mut, root, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_deref_mut, root, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "DerefMut while shared ref `&*bx` is live MUST be rejected, got {fs:?}"
@@ -506,7 +582,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let c_call = b.call(lc, &[]);
         let s3 = b.semi(c_call);
         let root = b.block(&[s1, s2, s3], None);
-        let fs = findings(&fx, &b, f_closure, root, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_closure, root, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "closure holding `&mut s.a` while outer uses `&s.a` MUST be rejected, got {fs:?}"
@@ -534,7 +610,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let call_u = b.call(us, &[lx2]);
         let s3 = b.semi(call_u);
         let root = b.block(&[s1, s2, s3], None);
-        let fs = findings(&fx, &b, f_uninit, root, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_uninit, root, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "reading possibly-uninitialized local `x` after branch merge MUST be rejected, got {fs:?}"
@@ -557,6 +633,10 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
 
     let tok_k = fx.strukt("LinTok", 0, &[]);
     let tok_t = fx.adt(tok_k, &[]);
+    let holder = fx.strukt("BorrowedHolder", 0, &[("a", bool_t), ("b", tok_t)]);
+    let holder_ty = fx.adt(holder, &[]);
+    let borrowed = fx.r(Mutbl::Mut, holder_ty);
+    let f_borrowed = fx.func("lin_borrowed", 0, &[borrowed, tok_t], unit, vec::Vec::new());
     let p0 = fx.param(0);
 
     let f_make = fx.func("make_tok", 0, &[], tok_t, vec::Vec::new());
@@ -573,6 +653,10 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
 
     let mut decls = Decls::new();
     decls.adt(tok_k, 0);
+    decls.adt(holder, 0);
+    decls.field(holder, 0, 0, bool_t, &[]);
+    decls.field(holder, 0, 1, tok_t, &[]);
+    decls.func(f_borrowed, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[borrowed, tok_t], output: unit, slots: &[P0] });
     decls.func(f_make, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: tok_t, slots: &[] });
     decls.func(f_consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
     decls.func(f_forget, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
@@ -583,18 +667,20 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
     decls.func(f_call_forget, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
     decls.func(f_fn_closure, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
 
-    let facts = AdvFacts::default();
+    let facts = AdvFacts { s_adt: Some(holder), ..Default::default() };
 
     struct LinF {
         tok_k: ItemKey,
         f_forget: ItemKey,
         f_sink: ItemKey,
+        mark: Mark,
     }
     impl LinearFacts for LinF {
         fn adt(&self, adt: ItemKey) -> Option<LinearAdt> {
             if adt == self.tok_k {
                 Some(LinearAdt {
-                    mark: Mark::Linear,
+                    mark: self.mark,
+                    drop_boundary: false,
                     holds: Holds::default(),
                     is_enum: false,
                     variants: 1,
@@ -624,19 +710,99 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
             false
         }
     }
-    let lin = LinF { tok_k, f_forget, f_sink };
-
-    let run_lin = |owner: ItemKey, b: &Bb, root: ExprId| -> vec::Vec<LinearKind> {
+    let run_marked = |owner: ItemKey, b: &Bb, root: ExprId, mark: Mark| -> vec::Vec<LinearKind> {
+        let lin = LinF { tok_k, f_forget, f_sink, mark };
         let alloc = blaze_own::testing::heap().alloc();
         let view = b.view(owner, root);
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
-            LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
+        match crate::must_ok(check_linear(&view, &ck, &with, &lin, None, alloc), "check_linear") {
+            LinearOutcome::Checked(fs) => {
+                assert!(fs.iter().all(|f| f.must_handle == (mark == Mark::MustHandle)));
+                fs.iter().map(|f| f.kind).collect()
+            }
             LinearOutcome::NoLinear => panic!("expected linear check to run"),
         }
     };
+    let run_lin = |owner, b: &Bb, root| run_marked(owner, b, root, Mark::Linear);
+
+    // LinF deliberately lacks the summary of BorrowedHolder. Reading
+    // through its reference needs none, but overwriting its token must
+    // still check that field's obligation.
+    for overwrite in [false, true] {
+        let mut b = Bb::new();
+        let receiver = b.param("receiver");
+        let tok = b.param("tok");
+        let base = b.local(receiver);
+        let flag = b.field_expr(base, "a");
+        let read = b.semi(flag);
+        let value = b.local(tok);
+        let end = if overwrite {
+            let base = b.local(receiver);
+            let field = b.field_expr(base, "b");
+            b.assign_expr(field, value)
+        } else {
+            let sink = b.path(&["consume_tok"]);
+            b.call(sink, &[value])
+        };
+        let root = b.block(&[read], Some(end));
+        let findings = run_lin(f_borrowed, &b, root);
+        if overwrite {
+            assert!(findings.contains(&LinearKind::BehindRef), "{findings:?}");
+        } else {
+            assert!(findings.is_empty(), "{findings:?}");
+        }
+    }
+
+    // Like run_own, many scalar locals and branches surround a few
+    // obligations. At least 2049 locals x 4098 blocks x 2 bytes used to
+    // exceed the 16 MiB bound before the first transfer. The token crosses
+    // all the joins inside an aggregate and leaves through a projection.
+    for (mark, consume, count) in [
+        (Mark::Linear, true, 2049),
+        (Mark::Linear, false, 2049),
+        (Mark::MustHandle, true, 2),
+        (Mark::MustHandle, false, 2),
+    ] {
+        let mut b = Bb::new();
+        let cond = b.param("cond");
+        let pair = b.bind("pair");
+        let make = b.path(&["make_tok"]);
+        let token = b.call(make, &[]);
+        let flag = b.bool();
+        let tuple = b.tuple(&[token, flag]);
+        let mut stmts = vec::Vec::new();
+        stmts.push(b.let_(pair, None, tuple));
+        for _ in 0..count {
+            let scratch = b.bind("scratch");
+            let value = b.local(cond);
+            stmts.push(b.let_(scratch, None, value));
+            let test = b.local(scratch);
+            let then = b.block(&[], None);
+            let branch = b.if_(test, then, None);
+            stmts.push(b.semi(branch));
+        }
+        let base = b.local(pair);
+        let first = b.field_expr(base, "0");
+        b.exprs[first.ix()] = blaze_typeck::Expr::TupleField { base, index: 0 };
+        let sink = b.path(&["consume_tok"]);
+        let call = b.call(sink, &[first]);
+        let end = if consume {
+            call
+        } else {
+            let test = b.local(cond);
+            let then = b.block(&[], Some(call));
+            b.if_(test, then, None)
+        };
+        let root = b.block(&stmts, Some(end));
+        let findings = run_marked(f_break, &b, root, mark);
+        if consume {
+            assert!(findings.is_empty(), "consumed projection: {findings:?}");
+        } else {
+            assert!(findings.contains(&LinearKind::Dropped), "projection lost on one edge: {findings:?}");
+        }
+    }
 
     // 1. Dropping `#[blaze::linear]` on `break` out of a loop -> LinearKind::Dropped!
     {
@@ -744,6 +910,606 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
 }
 
 #[test]
+fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
+    use blaze_typeck::drop_with::{BindingForm, BorrowState};
+    use blaze_typeck::{PTys, UsingParam};
+    use crate::lower::linear::DropWithCandidate;
+
+    // Supply the head facts normally read by front2. The flow computes every candidate.
+    struct Heads<'a> {
+        using_params: &'a [UsingParam],
+        cap: ItemKey,
+        alloc: ItemKey,
+        direct_allocators: [ItemKey; 2],
+        provider: ItemKey,
+        guard: ItemKey,
+        guarded: ItemKey,
+        option: ItemKey,
+        wrapper: ItemKey,
+        sink: ItemKey,
+        borrow_sink: ItemKey,
+        replace_sink: ItemKey,
+    }
+    impl LinearFacts for Heads<'_> {
+        fn owner_using_params(&self) -> &[UsingParam] {
+            self.using_params
+        }
+        fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
+            let option = k == self.option;
+            let marked = k == self.cap || k == self.guard;
+            let wrapper = k == self.wrapper || k == self.guarded;
+            if !marked && !option && !wrapper && k != self.alloc && !self.direct_allocators.contains(&k) && k != self.provider {
+                return None;
+            }
+            let mark = if marked { Mark::Linear } else { Mark::None };
+            let drop_boundary = LinearAdt::drop_boundary(mark, k == self.guard || k == self.guarded, k == self.cap);
+            Some(LinearAdt {
+                mark,
+                drop_boundary,
+                holds: if (option || wrapper) && !drop_boundary {
+                    Holds { fixed: 0, args: 1, args_m: u64::from(option) }
+                } else {
+                    Holds::default()
+                },
+                is_enum: option,
+                variants: if option { 2 } else { 1 },
+                boxed: false,
+                holder: false,
+            })
+        }
+        fn field(&self, k: ItemKey, variant: u32, field: u32) -> Option<Holds> {
+            (field < self.field_count(k, variant)?).then_some(self.adt(k)?.holds)
+        }
+        fn field_count(&self, k: ItemKey, variant: u32) -> Option<u32> {
+            Some(u32::from((k == self.option && variant == 1) || ((k == self.wrapper || k == self.guarded) && variant == 0)))
+        }
+        fn callee(&self, k: ItemKey) -> LinCallee {
+            if k == self.sink || k == self.borrow_sink || k == self.replace_sink {
+                LinCallee::Generic { unmarked_input_params: 1 }
+            } else {
+                LinCallee::Plain
+            }
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+        fn may_have_drop_with(&self, tys: PTys<'_>, ty: PTy) -> bool {
+            if let Ok(PNode::Tuple(list)) = tys.node(ty) {
+                let Ok([id, text]) = tys.list(list) else { return false };
+                return matches!(tys.node(*id), Ok(PNode::Uint(UintTy::U32)))
+                    && matches!(tys.node(*text), Ok(PNode::Adt(k, _)) if k == self.cap);
+            }
+            let Ok(PNode::Adt(k, args)) = tys.node(ty) else { return false };
+            if k == self.option || k == self.wrapper {
+                let Ok([inner]) = tys.list(args) else { return false };
+                return matches!(tys.node(*inner), Ok(PNode::Adt(key, _)) if key == self.cap);
+            }
+            k == self.cap
+        }
+        fn resolve_drop_with(
+            &self, tys: PTys<'_>, ty: PTy, candidates: &[DropWithCandidate],
+        ) -> Option<Result<(), LinearKind>> {
+            if !self.may_have_drop_with(tys, ty) {
+                return None;
+            }
+            for tier in DropWithCandidate::tiers(candidates) {
+                let mut bindings = tier.iter().filter(|c| {
+                    c.form == BindingForm::Owned
+                        && matches!(tys.node(c.base_ty), Ok(PNode::Adt(k, _)) if k == self.alloc || self.direct_allocators.contains(&k))
+                });
+                let Some(binding) = bindings.next() else { continue };
+                return Some(if bindings.next().is_some() {
+                    Err(LinearKind::DropWithAmbiguous)
+                } else if !binding.initialized {
+                    Err(LinearKind::DropWithUninitialized)
+                } else if binding.borrow == BorrowState::MutablyBorrowed {
+                    Err(LinearKind::DropWithBlockedByBorrow)
+                } else {
+                    Ok(())
+                });
+            }
+            Some(Err(LinearKind::DropWithMissing))
+        }
+    }
+
+    let mut fx = Fx::new();
+    let copy = fx.tr("Copy", 1, [].into(), &[]);
+    fx.lang(LangItem::Copy, copy);
+    let unit = fx.unit();
+    let t = fx.param(0);
+    let alloc = fx.strukt("Alloc", 0, &[]);
+    let alloc_ty = fx.adt(alloc, &[]);
+    let alloc_ref = fx.r(Mutbl::Mut, alloc_ty);
+    let bump = fx.strukt("Bump", 0, &[]);
+    let bump_ty = fx.adt(bump, &[]);
+    let make_bump = fx.func("make_bump", 0, &[], bump_ty, [].into());
+    let arena = fx.strukt("Arena", 0, &[]);
+    let arena_ty = fx.adt(arena, &[]);
+    let make_arena = fx.func("make_arena", 0, &[], arena_ty, [].into());
+    fx.imp("impl Copy for Alloc", 0, alloc_ty, Some((copy, &[])), &[], [].into());
+    // This provider needs a proven Provide conversion to supply Alloc.
+    let provider = fx.strukt("Provider", 0, &[]);
+    let provider_ty = fx.adt(provider, &[]);
+    let provide = fx.tr("Provide", 2, [].into(), &[]);
+    fx.lang(LangItem::Provide, provide);
+    let context = fx.param(1);
+    let receiver = fx.r(Mutbl::Not, t);
+    fx.trait_fn(provide, "provide", true, &[receiver], context);
+    let imp = fx.imp("impl Provide<Alloc> for Provider", 0, provider_ty, Some((provide, &[alloc_ty])), &[], [].into());
+    let receiver = fx.r(Mutbl::Not, provider_ty);
+    fx.impl_fn(imp, "provide", true, &[receiver], alloc_ty);
+    let use_alloc = fx.func("use_alloc", 0, &[alloc_ty], unit, [].into());
+    fx.set_using_params(use_alloc, &[UsingParam { name: Name::of("alloc"), param_index: 0, mutbl: Mutbl::Not }]);
+    let cap = fx.strukt("CapVec", 0, &[]);
+    let vec_ty = fx.adt(cap, &[]);
+    // Synthetic explicitly marked guard. Ordinary Drop cannot erase its own mark
+    // or take precedence over a directly implemented DropWith.
+    assert!(!LinearAdt::drop_boundary(Mark::None, true, true));
+    let guard = fx.strukt("MarkedGuard", 0, &[]);
+    let guard_ty = fx.adt(guard, &[]);
+    let mixed = fx.tuple(&[vec_ty, guard_ty]);
+    let id = fx.ty(PNode::Uint(UintTy::U32));
+    let row = fx.tuple(&[id, vec_ty]);
+    let (option, _) = fx.enum_("Option", 1, &[("None", &[]), ("Some", &[t])]);
+    let wrapped = fx.adt(option, &[vec_ty]);
+    let wrapper = fx.tuple_strukt("Wrapper", 1, &[t]);
+    let wrapper_ty = fx.adt(wrapper, &[t]);
+    let plain_vec = fx.adt(wrapper, &[vec_ty]);
+    let guarded = fx.tuple_strukt("Guarded", 1, &[t]);
+    fx.use_path("Guarded", blaze_typeck::Def::Ctor { adt: guarded, variant: 0, kind: blaze_typeck::CtorKind::Tuple });
+    let guarded_vec = fx.adt(guarded, &[vec_ty]);
+    let guarded_option = fx.adt(option, &[guarded_vec]);
+    let guarded_row = fx.tuple(&[guarded_vec, id]);
+    let wrap = fx.func("wrap", 1, &[t], wrapper_ty, [].into());
+    let sink = fx.func("sink", 1, &[t], unit, [].into());
+    let nested = fx.func("nested", 0, &[alloc_ty], unit, [].into());
+    let siblings = fx.func("siblings", 0, &[alloc_ty, alloc_ty], unit, [].into());
+    let make_alloc = fx.func("make_alloc", 0, &[], alloc_ty, [].into());
+    let make_provider = fx.func("make_provider", 0, &[], provider_ty, [].into());
+    let make_cap = fx.func("make_cap", 0, &[], vec_ty, [].into());
+    let make_guard = fx.func("make_guard", 0, &[], guard_ty, [].into());
+    let mut_t = fx.r(Mutbl::Mut, t);
+    let borrow_sink = fx.func("borrow_sink", 1, &[mut_t], unit, [].into());
+    let replace_sink = fx.func("replace_sink", 1, &[mut_t, t], unit, [].into());
+    let heads = Heads {
+        using_params: &[], cap, alloc, direct_allocators: [bump, arena], provider,
+        guard, guarded, option, wrapper, sink, borrow_sink, replace_sink,
+    };
+    let mut decls = Decls::new();
+    for k in [alloc, bump, arena, provider, cap, guard, guarded, option, wrapper] {
+        decls.adt(k, 0);
+    }
+    decls.field(wrapper, 0, 0, t, &[]);
+    decls.field(guarded, 0, 0, t, &[]);
+    decls.field(option, 1, 0, t, &[]);
+    decls.func(wrap, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[t], output: wrapper_ty, slots: &[] });
+    decls.func(sink, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[t], output: unit, slots: &[] });
+    decls.func(borrow_sink, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_t], output: unit, slots: &[P0] });
+    decls.func(replace_sink, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_t, t], output: unit, slots: &[P0] });
+    decls.func(use_alloc, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty], output: unit, slots: &[] });
+    decls.func(nested, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty], output: unit, slots: &[] });
+    decls.func(siblings, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty, alloc_ty], output: unit, slots: &[] });
+    for (maker, output) in [
+        (make_cap, vec_ty), (make_guard, guard_ty), (make_alloc, alloc_ty),
+        (make_provider, provider_ty), (make_bump, bump_ty), (make_arena, arena_ty),
+    ] {
+        decls.func(maker, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output, slots: &[] });
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Action {
+        Exit, Return, Sink, BorrowSink, Capture, Convert, Ambiguous, Overwrite, WrappedCapture,
+        UsingAndLocal, WithAndLocal, NestedWith, SiblingWith, SiblingDrop, InnerConvert,
+        ConstructGuarded, ConstructAndSink, ReplaceField,
+        LocalCopy, WithAlias, WithCopies, ChainedCopies, CopiesAndSibling, RefContext, SharedSpan,
+    }
+    use Action::{
+        Ambiguous, BorrowSink, Capture, ChainedCopies, Convert, CopiesAndSibling, Exit, Overwrite, RefContext,
+        ConstructAndSink, ConstructGuarded, InnerConvert, LocalCopy, NestedWith, ReplaceField, Return, SharedSpan,
+        SiblingDrop, SiblingWith, Sink, UsingAndLocal, WithAlias, WithAndLocal, WithCopies, WrappedCapture,
+    };
+    let cases = [
+        ("early_return", vec_ty, true, Return, None),
+        ("capture", vec_ty, true, Capture, None),
+        ("wrapped_capture", vec_ty, true, WrappedCapture, None),
+        ("copied_context", vec_ty, true, WithAlias, None),
+        ("incidental_copy", vec_ty, true, LocalCopy, None),
+        ("two_copies", vec_ty, true, WithCopies, None),
+        ("chained_copies", vec_ty, true, ChainedCopies, None),
+        ("copies_and_sibling", vec_ty, true, CopiesAndSibling, None),
+        ("using_and_incidental", vec_ty, true, UsingAndLocal, None),
+        ("with_and_incidental", vec_ty, false, WithAndLocal, None),
+        ("nested_with", vec_ty, true, NestedWith, None),
+        // A generic call reports the failed transfer. Dropping in the same
+        // lexical environment exposes the underlying resolution error.
+        ("sibling_with", vec_ty, true, SiblingWith, Some(LinearKind::GenericSink)),
+        ("sibling_drop", vec_ty, true, SiblingDrop, Some(LinearKind::DropWithAmbiguous)),
+        ("inner_convert", vec_ty, true, InnerConvert, None),
+        ("shared_call_span", vec_ty, false, SharedSpan, None),
+        ("provide", vec_ty, true, Convert, None),
+        ("ambiguous", vec_ty, true, Ambiguous, Some(LinearKind::DropWithAmbiguous)),
+        ("overwrite", vec_ty, true, Overwrite, None),
+        ("drop_vec", vec_ty, true, Exit, None),
+        ("missing_alloc", vec_ty, false, Exit, Some(LinearKind::DropWithMissing)),
+        ("ref_is_not_owned", vec_ty, true, RefContext, Some(LinearKind::DropWithMissing)),
+        ("linear_with_drop", guard_ty, true, Exit, Some(LinearKind::Dropped)),
+        ("guarded_vec", guarded_vec, false, Exit, None),
+        ("guarded_sink", guarded_vec, false, Sink, None),
+        ("construct_guarded", vec_ty, false, ConstructGuarded, None),
+        ("construct_then_sink", vec_ty, false, ConstructAndSink, None),
+        ("replace_guarded_field", guarded_vec, false, ReplaceField, Some(LinearKind::DropWithMissing)),
+        ("replace_guarded_field_using", guarded_vec, true, ReplaceField, None),
+        ("guarded_option", guarded_option, false, Exit, None),
+        ("guarded_row", guarded_row, false, Sink, None),
+        ("plain_vec", plain_vec, false, Exit, Some(LinearKind::DropWithMissing)),
+        ("plain_vec_sink", plain_vec, false, Sink, Some(LinearKind::GenericSink)),
+        ("missing_option", wrapped, false, Exit, Some(LinearKind::DropWithMissing)),
+        ("drop_mixed", mixed, true, Exit, Some(LinearKind::Dropped)),
+        ("drop_option", wrapped, true, Exit, None),
+        ("pass_vec", vec_ty, true, Sink, None),
+        ("push_row", row, true, Sink, None),
+        ("borrow_row", row, true, BorrowSink, None),
+        ("row_without_alloc", row, false, Sink, Some(LinearKind::GenericSink)),
+        ("pass_option", wrapped, true, Sink, None),
+        ("pass_without_alloc", wrapped, false, Sink, Some(LinearKind::GenericSink)),
+        ("pass_guard", guard_ty, true, Sink, Some(LinearKind::GenericSink)),
+        ("pass_mixed", mixed, true, Sink, Some(LinearKind::GenericSink)),
+    ];
+    let owners = cases.map(|(name, ty, using_alloc, action, _)| {
+        let cap_ty = if action == Convert { provider_ty } else if action == RefContext { alloc_ref } else { alloc_ty };
+        let params = [ty, if action == Overwrite { ty } else { cap_ty }, cap_ty];
+        let n = if matches!(action, Ambiguous | Overwrite | CopiesAndSibling | InnerConvert) {
+            3
+        } else if using_alloc {
+            2
+        } else {
+            1
+        };
+        let inputs = &params[..n];
+        let owner = fx.func(name, 0, inputs, unit, [].into());
+        if matches!(action, Ambiguous | InnerConvert) {
+            fx.set_using_params(owner, &[
+                UsingParam { name: Name::of("other"), param_index: 1, mutbl: Mutbl::Not },
+                UsingParam { name: Name::of("alloc"), param_index: 2, mutbl: Mutbl::Not },
+            ]);
+        } else if using_alloc && !matches!(action, LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling | RefContext) {
+            fx.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), param_index: crate::must_ok(u32::try_from(n - 1), "fixture index fits u32"), mutbl: Mutbl::Not }]);
+        }
+        if action == RefContext {
+            decls.func(owner, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs, output: unit, slots: &[P0] });
+        } else {
+            decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs, output: unit, slots: &[] });
+        }
+        owner
+    });
+    fx.finish();
+    for (owner, (name, ty, using_alloc, action, expected)) in owners.into_iter().zip(cases) {
+        let heads = Heads { using_params: crate::must_some(fx.sig_of(owner), "owner signature").using_params, ..heads };
+        let generic = if action == WrappedCapture || ty == plain_vec {
+            wrapper
+        } else if matches!(action, ConstructGuarded | ConstructAndSink) || ty == guarded_vec || ty == guarded_row {
+            guarded
+        } else {
+            option
+        };
+        let facts = AdvFacts {
+            copy_adts: [alloc].into(),
+            drop_adts: [Some(guard), Some(guarded)],
+            cell_adt: Some(generic),
+            ..AdvFacts::default()
+        };
+        let mut b = Bb::new();
+        let x = if matches!(action, Overwrite | BorrowSink | ReplaceField) { b.param_mut("x") } else { b.param("x") };
+        let other = matches!(action, Ambiguous | Overwrite | CopiesAndSibling | InnerConvert)
+            .then(|| b.param("other"));
+        let aliases = matches!(action, LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling);
+        let context = using_alloc.then(|| b.param(if aliases { "handle" } else { "alloc" }));
+        let mut shared_span = None;
+        let root = match action {
+            Exit | Ambiguous | RefContext => b.block(&[], None),
+            UsingAndLocal | WithAndLocal => {
+                let [bump, arena, provider] = ["make_bump", "make_arena", "make_provider"].map(|name| {
+                    let maker = b.path(&[name]);
+                    let init = b.call(maker, &[]);
+                    let scratch = b.bind(name);
+                    b.let_(scratch, None, init)
+                });
+                let arg = b.local(x);
+                let sink = b.path(&["sink"]);
+                let call = b.call(sink, &[arg]);
+                if action == WithAndLocal {
+                    let maker = b.path(&["make_alloc"]);
+                    let init = b.call(maker, &[]);
+                    let alloc = b.bind("alloc");
+                    let binding = b.let_(alloc, None, init);
+                    b.mark_with(binding);
+                    b.block(&[bump, arena, provider, binding], Some(call))
+                } else {
+                    b.block(&[bump, arena, provider], Some(call))
+                }
+            }
+            Return => b.ret(None),
+            SharedSpan => {
+                // The allocator is available at sink(x), but not at make_alloc().
+                let f = b.path(&["make_alloc"]);
+                let init = b.call(f, &[]);
+                let local = b.bind("alloc");
+                let binding = b.let_(local, None, init);
+                let arg = b.local(x);
+                let f = b.path(&["sink"]);
+                let call = b.call(f, &[arg]);
+                shared_span = Some((init, call));
+                b.block(&[binding], Some(call))
+            }
+            Sink => {
+                let arg = b.local(x);
+                let f = b.path(&["sink"]);
+                b.call(f, &[arg])
+            }
+            ReplaceField => {
+                // Replacing a field bypasses the enclosing destructor for the old value.
+                let base = b.local(x);
+                let field = b.field_expr(base, "0");
+                b.exprs[field.ix()] = blaze_typeck::Expr::TupleField { base, index: 0 };
+                let maker = b.path(&["make_cap"]);
+                let value = b.call(maker, &[]);
+                b.assign_expr(field, value)
+            }
+            ConstructGuarded | ConstructAndSink => {
+                // Force the flow to transfer a live linear operand into the wrapper.
+                let value = b.local(x);
+                let ctor = b.path(&["Guarded"]);
+                let guarded = b.call(ctor, &[value]);
+                if action == ConstructAndSink {
+                    let sink = b.path(&["sink"]);
+                    b.call(sink, &[guarded])
+                } else {
+                    let stmt = b.semi(guarded);
+                    b.block(&[stmt], None)
+                }
+            }
+            BorrowSink => {
+                let arg = b.local(x);
+                let arg = b.borrow(Mutbl::Mut, arg);
+                let f = b.path(&["borrow_sink"]);
+                b.call(f, &[arg])
+            }
+            LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling => {
+                let alias = b.bind("alloc");
+                let init = b.local(crate::must_some(context, "handle argument"));
+                let binding = b.let_(alias, None, init);
+                if action != LocalCopy {
+                    b.mark_with(binding);
+                }
+                let arg = b.local(x);
+                let f = b.path(&["sink"]);
+                let call = b.call(f, &[arg]);
+                let tail = if matches!(action, LocalCopy | WithAlias) {
+                    call
+                } else {
+                    // Exercise both a chain and two copies of the original handle.
+                    let inner = b.bind("alloc");
+                    let init = b.local(if action == ChainedCopies { alias } else { crate::must_some(context, "handle argument") });
+                    let second = b.let_(inner, None, init);
+                    b.mark_with(second);
+                    b.block(&[second], Some(call))
+                };
+                b.block(&[binding], Some(tail))
+            }
+            Convert => {
+                let f = b.path(&["use_alloc"]);
+                b.call(f, &[])
+            }
+            NestedWith | SiblingWith | SiblingDrop | InnerConvert => {
+                // Distinct providers. The inner conversion must beat both outer direct
+                // candidates or the generic sink is ambiguous.
+                let maker = b.path(&[if action == InnerConvert { "make_provider" } else { "make_alloc" }]);
+                let init = b.call(maker, &[]);
+                let inner = b.bind("alloc");
+                let binding = b.let_(inner, None, init);
+                b.mark_with(binding);
+                let arg = b.local(x);
+                let call = if action == SiblingDrop {
+                    None
+                } else {
+                    let sink = b.path(&["sink"]);
+                    Some(b.call(sink, &[arg]))
+                };
+                if action == InnerConvert {
+                    let f = b.path(&["use_alloc"]);
+                    let use_cap = b.call(f, &[]);
+                    let proof = b.semi(use_cap);
+                    b.block(&[binding, proof], call)
+                } else {
+                    let maker = b.path(&["make_alloc"]);
+                    let init = b.call(maker, &[]);
+                    let outer = b.bind(if action == NestedWith { "alloc" } else { "other" });
+                    let first = b.let_(outer, None, init);
+                    b.mark_with(first);
+                    if action == SiblingDrop {
+                        let value = b.bind("value");
+                        let last = b.let_(value, None, arg);
+                        b.block(&[first, binding, last], None)
+                    } else if action == SiblingWith {
+                        b.block(&[first, binding], call)
+                    } else {
+                        let block = b.block(&[binding], call);
+                        b.block(&[first], Some(block))
+                    }
+                }
+            }
+            Capture | WrappedCapture => {
+                let arg = b.local(x);
+                let borrow = b.borrow(Mutbl::Not, arg);
+                let stmt = b.semi(borrow);
+                let body = b.block(&[stmt], None);
+                let closure = b.move_closure(&[], body);
+                if action == WrappedCapture {
+                    let f = b.path(&["wrap"]);
+                    let arg = b.call(f, &[closure]);
+                    let f = b.path(&["sink"]);
+                    b.call(f, &[arg])
+                } else {
+                    let stmt = b.semi(closure);
+                    b.block(&[stmt], None)
+                }
+            }
+            Overwrite => {
+                let lhs = b.local(x);
+                let rhs = b.local(crate::must_some(other, "second CapVec"));
+                b.assign_expr(lhs, rhs)
+            }
+        };
+        let heap = blaze_own::testing::heap().alloc();
+        let mut view = b.view(owner, root);
+        let mut ranges = fixture_copy(&[]);
+        if let Some((init, call)) = shared_span {
+            with alloc = heap { ranges.extend_from_slice(view.expr_ranges); }
+            ranges[init.ix()] = view.expr_ranges[call.ix()];
+            view.expr_ranges = ranges.as_slice();
+        }
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let outcome = crate::must_ok(check_linear(&view, &ck, &with, &heads, None, heap), "check_linear");
+        if action != ReplaceField && (ty == guarded_vec || ty == guarded_option || ty == guarded_row) {
+            assert!(matches!(outcome, LinearOutcome::NoLinear), "{name} inherited its guarded field");
+        } else {
+            let LinearOutcome::Checked(fs) = outcome else { panic!("{name} skipped linear checking") };
+            assert!(fs.iter().map(|f| f.kind).eq(expected), "{name}: expected {expected:?}, got {fs:?}");
+        }
+    }
+
+    // The borrowed place is pinned to its region even though the temporary
+    // holding &mut CapVec has no region annotation of its own.
+    // With two inputs, a pin on either one must not discharge the other.
+    for (pin_x, replacement) in [(true, None), (true, Some(true)), (false, Some(true)), (true, Some(false))] {
+        let mut b = Bb::new();
+        let _sibling = b.param("sibling");
+        let region = b.bind("storage");
+        let f = b.path(&["make_alloc"]);
+        let init = b.call(f, &[]);
+        let storage = b.let_(region, None, init);
+        b.mark_region(storage);
+        let x = b.bind_mut("x");
+        if pin_x {
+            b.pat_in_region(x, "storage");
+        }
+        let f = b.path(&["make_cap"]);
+        let init = b.call(f, &[]);
+        let binding = b.let_(x, None, init);
+        let arg = b.local(x);
+        let arg = b.borrow(Mutbl::Mut, arg);
+        let root = if let Some(pin_w) = replacement {
+            let w = b.bind("w");
+            if pin_w {
+                b.pat_in_region(w, "storage");
+            }
+            let f = b.path(&["make_cap"]);
+            let init = b.call(f, &[]);
+            let other = b.let_(w, None, init);
+            let value = b.local(w);
+            let f = b.path(&["replace_sink"]);
+            let call = b.call(f, &[arg, value]);
+            let stmt = b.semi(call);
+            b.block(&[storage, binding, other, stmt], None)
+        } else {
+            let f = b.path(&["borrow_sink"]);
+            let call = b.call(f, &[arg]);
+            let stmt = b.semi(call);
+            b.block(&[storage, binding, stmt], None)
+        };
+        let view = b.view(nested, root);
+        let mut ck = checked(&fx, &view);
+        assert_eq!(ck.local_region_owner_of(x), pin_x.then_some(region));
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let facts = AdvFacts { copy_adts: [alloc].into(), ..AdvFacts::default() };
+        let with = WithRegions { base: &facts, regions: &regions };
+        let heap = blaze_own::testing::heap().alloc();
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &heads, None, heap), "region flow") else {
+            panic!("skipped region flow");
+        };
+        if pin_x && replacement != Some(false) {
+            assert!(fs.is_empty(), "pinned generic borrow: {replacement:?} {fs:?}");
+        } else {
+            assert!(fs.iter().any(|f| f.kind == LinearKind::GenericSink), "pin_x={pin_x} replacement={replacement:?}: {fs:?}");
+        }
+    }
+
+    // The owner always has an Alloc. Only an actual capture can supply it in the closure.
+    #[derive(Clone, Copy, Debug)]
+    enum Captures { Neither, One, Both, AliasFirst }
+    use Captures::{AliasFirst, Both, Neither, One};
+    for (maker, captures, pass, expected) in [
+        ("make_cap", One, false, None),
+        ("make_cap", One, true, None),
+        ("make_cap", Neither, false, Some(LinearKind::DropWithMissing)),
+        ("make_cap", Neither, true, Some(LinearKind::GenericSink)),
+        ("make_cap", Both, false, Some(LinearKind::DropWithAmbiguous)),
+        ("make_cap", Both, true, Some(LinearKind::GenericSink)),
+        ("make_cap", AliasFirst, true, None),
+        ("make_guard", One, false, Some(LinearKind::Dropped)),
+        ("make_guard", One, true, Some(LinearKind::GenericSink)),
+    ] {
+        let mut b = Bb::new();
+        let left = b.param("left");
+        let right = b.param("right");
+        let siblings_by_pat = [left, right];
+        let alias_first;
+        let (binding, handles) = match captures {
+            Neither => (None, &siblings_by_pat[..0]),
+            One => (None, &siblings_by_pat[..1]),
+            Both => (None, &siblings_by_pat[..]),
+            AliasFirst => {
+                // Capture order reverses the two bindings' declaration order.
+                let alias = b.bind("alloc");
+                let init = b.local(left);
+                let stmt = b.let_(alias, None, init);
+                b.mark_with(stmt);
+                alias_first = [alias, left];
+                (Some(stmt), &alias_first[..])
+            }
+        };
+        let heap = blaze_own::testing::heap().alloc();
+        let mut statements = fixture_copy(&[]);
+        for &handle in handles {
+            let local = b.local(handle);
+            let reference = b.borrow(Mutbl::Not, local);
+            with alloc = heap { statements.push(b.semi(reference)); }
+        }
+        let f = b.path(&[maker]);
+        let value = b.call(f, &[]);
+        let end = if pass {
+            let sink = b.path(&["sink"]);
+            b.call(sink, &[value])
+        } else {
+            value
+        };
+        with alloc = heap { statements.push(b.semi(end)); }
+        let body = b.block(statements.as_slice(), None);
+        let closure = b.closure(&[], body);
+        let stmt = b.semi(closure);
+        let root = match binding {
+            Some(first) => b.block(&[first, stmt], None),
+            None => b.block(&[stmt], None),
+        };
+        let mut view = b.view(siblings, root);
+        // Bb gives expressions disjoint one-byte ranges. The nested-flow gate checks containment.
+        let mut ranges = fixture_copy(view.expr_ranges);
+        ranges[closure.ix()].start = 0;
+        view.expr_ranges = ranges.as_slice();
+        let mut ck = checked(&fx, &view);
+        assert!(ck.env_fields_by::<blaze_typeck::Places>(closure).map(|field| field.base).eq(handles.iter().copied()));
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let facts = AdvFacts { copy_adts: [alloc].into(), ..AdvFacts::default() };
+        let with = WithRegions { base: &facts, regions: &regions };
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &heads, None, heap), "closure flow") else {
+            panic!("skipped linear closure body");
+        };
+        assert!(fs.iter().map(|f| f.kind).eq(expected), "{maker} captures={captures:?} pass={pass}: expected {expected:?}, got {fs:?}");
+    }
+}
+
+#[test]
 fn linear_union_and_linear_type_param_drops_are_caught() {
     let mut fx = Fx::new();
     let unit = fx.unit();
@@ -774,6 +1540,7 @@ fn linear_union_and_linear_type_param_drops_are_caught() {
             if adt == self.tok_k {
                 Some(LinearAdt {
                     mark: Mark::Linear,
+                    drop_boundary: false,
                     holds: Holds::default(),
                     is_enum: false,
                     variants: 1,
@@ -812,7 +1579,7 @@ fn linear_union_and_linear_type_param_drops_are_caught() {
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let ks: vec::Vec<LinearKind> = match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
+        let ks: vec::Vec<LinearKind> = match crate::must_ok(check_linear(&view, &ck, &with, &lin, None, alloc), "check_linear") {
             LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
             LinearOutcome::NoLinear => panic!("expected linear check to run for linear type param"),
         };
@@ -833,7 +1600,7 @@ fn linear_union_and_linear_type_param_drops_are_caught() {
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let ks: vec::Vec<LinearKind> = match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
+        let ks: vec::Vec<LinearKind> = match crate::must_ok(check_linear(&view, &ck, &with, &lin, None, alloc), "check_linear") {
             LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
             LinearOutcome::NoLinear => panic!("expected linear check to run for union holding linear token"),
         };
@@ -841,5 +1608,368 @@ fn linear_union_and_linear_type_param_drops_are_caught() {
             ks.contains(&LinearKind::Dropped),
             "dropping structural union `LinTok | u32` MUST report LinearKind::Dropped, got {ks:?}"
         );
+    }
+}
+
+#[test]
+fn linear_enum_temporary_requires_full_by_value_destructuring() {
+    use blaze_typeck::CtorKind;
+    use crate::lower::linear::HOLDS_LINEAR;
+
+    struct SolveFacts {
+        result: ItemKey,
+        order: ItemKey,
+    }
+    impl LinearFacts for SolveFacts {
+        fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
+            let is_enum = k == self.result;
+            (is_enum || k == self.order).then_some(LinearAdt {
+                mark: Mark::Linear,
+                drop_boundary: false,
+                holds: Holds { fixed: if is_enum { HOLDS_LINEAR } else { 0 }, ..Holds::default() },
+                is_enum,
+                variants: if is_enum { 2 } else { 1 },
+                boxed: false,
+                holder: false,
+            })
+        }
+        fn field(&self, k: ItemKey, v: u32, f: u32) -> Option<Holds> {
+            if f >= self.field_count(k, v)? {
+                return None;
+            }
+            Some(Holds { fixed: if v == 0 && f == 0 { HOLDS_LINEAR } else { 0 }, ..Holds::default() })
+        }
+        fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+            if k == self.result {
+                return [2, 1].get(crate::index32(v)).copied();
+            }
+            (k == self.order && v == 0).then_some(0)
+        }
+        fn callee(&self, _: ItemKey) -> LinCallee {
+            LinCallee::Plain
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+    }
+
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let steps_ty = fx.ty(PNode::Uint(UintTy::U64));
+    let order = fx.strukt("Order", 0, &[]);
+    let order_ty = fx.adt(order, &[]);
+    let (result, _) = fx.enum_full("SolveResult", 0, &[
+        ("Found", CtorKind::Braces, &[("order", order_ty), ("steps", steps_ty)]),
+        ("Unsat", CtorKind::Braces, &[("steps", steps_ty)]),
+    ]);
+    let result_ty = fx.adt(result, &[]);
+    let solve = fx.func("solve", 0, &[], result_ty, [].into());
+    let consume = fx.func("consume", 0, &[order_ty], unit, [].into());
+    let owner = fx.func("probe", 0, &[], unit, [].into());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.adt(order, 0);
+    decls.adt(result, 0);
+    decls.field(result, 0, 0, order_ty, &[]);
+    decls.field(result, 0, 1, steps_ty, &[]);
+    decls.field(result, 1, 0, steps_ty, &[]);
+    decls.func(solve, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: result_ty, slots: &[] });
+    decls.func(consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[order_ty], output: unit, slots: &[] });
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
+    let facts = AdvFacts { solve_result: Some(result), ..AdvFacts::default() };
+    let lin = SolveFacts { result, order };
+
+    // Unsat has only a Copy field, so no move statement witnesses its destructuring.
+    for (bind_steps, take_order) in [(true, true), (false, true), (true, false)] {
+        let mut b = Bb::new();
+        let f = b.path(&["solve"]);
+        let temporary = b.call(f, &[]);
+        let payload = if take_order { b.bind("order") } else { b.wild() };
+        let steps = b.bind("found_steps");
+        let found = b.struct_pat(&["SolveResult", "Found"], &[("order", payload), ("steps", steps)], false);
+        let found_body = if take_order {
+            let consume_fn = b.path(&["consume"]);
+            let arg = b.local(payload);
+            b.call(consume_fn, &[arg])
+        } else {
+            b.block(&[], None)
+        };
+        let steps = if bind_steps { b.bind_mut("steps") } else { b.wild() };
+        let unsat = b.struct_pat(&["SolveResult", "Unsat"], &[("steps", steps)], false);
+        let unsat_body = b.block(&[], None);
+        let root = b.match_(temporary, &[(found, found_body), (unsat, unsat_body)]);
+        let view = b.view(owner, root);
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let heap = blaze_own::testing::heap().alloc();
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &lin, None, heap), "check_linear") else {
+            panic!("marked SolveResult was skipped");
+        };
+        let expected = (!bind_steps || !take_order).then_some(LinearKind::Dropped);
+        assert!(fs.iter().map(|f| f.kind).eq(expected), "bind_steps={bind_steps}, take_order={take_order}: {fs:?}");
+    }
+}
+
+#[test]
+fn a_captured_empty_variant_stays_empty_only_across_unrelated_calls() {
+    use crate::lower::linear::HOLDS_MUST_HANDLE;
+
+    struct SlotFacts {
+        slot: ItemKey,
+        test: ItemKey,
+        on_true: u32,
+    }
+    impl LinearFacts for SlotFacts {
+        fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
+            (k == self.slot).then_some(LinearAdt {
+                mark: Mark::None,
+                drop_boundary: false,
+                holds: Holds { fixed: HOLDS_MUST_HANDLE, ..Holds::default() },
+                is_enum: true,
+                variants: 2,
+                boxed: false,
+                holder: false,
+            })
+        }
+        fn field(&self, k: ItemKey, v: u32, f: u32) -> Option<Holds> {
+            (f < self.field_count(k, v)?).then_some(self.adt(k)?.holds)
+        }
+        fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+            (k == self.slot && v < 2).then_some(v)
+        }
+        fn callee(&self, k: ItemKey) -> LinCallee {
+            if k == self.test {
+                LinCallee::Discriminates { adt: self.slot, on_true: self.on_true, on_false: 1 - self.on_true }
+            } else {
+                LinCallee::Plain
+            }
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+    }
+
+    let mut fx = Fx::new();
+    let copy = fx.tr("Copy", 1, vec::Vec::new(), &[]);
+    fx.lang(LangItem::Copy, copy);
+    let boolean = fx.ty(PNode::Bool);
+    fx.imp("impl Copy for bool", 0, boolean, Some((copy, &[])), &[], vec::Vec::new());
+    let error = fx.strukt("Error", 0, &[]);
+    let error_ty = fx.adt(error, &[]);
+    let (slot, _) = fx.enum_("Slot", 0, &[("Empty", &[]), ("Failed", &[error_ty])]);
+    let ty = fx.adt(slot, &[]);
+    let shared = fx.r(Mutbl::Not, ty);
+    let unique = fx.r(Mutbl::Mut, ty);
+    let test = fx.func("test", 0, &[shared], boolean, [].into());
+    let make = fx.func("make", 0, &[], ty, [].into());
+    let change = fx.func("change", 0, &[unique], ty, [].into());
+    let owner = fx.func("probe", 0, &[ty], ty, [].into());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.adt(slot, 0);
+    decls.adt(error, 0);
+    decls.field(slot, 1, 0, error_ty, &[]);
+    decls.func(test, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[shared], output: boolean, slots: &[P0] });
+    decls.func(make, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: ty, slots: &[] });
+    decls.func(change, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[unique], output: ty, slots: &[P0] });
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ty], output: ty, slots: &[] });
+    let facts = AdvFacts { error_slot: Some(slot), ..AdvFacts::default() };
+
+    // || if test(&slot) { slot = make() } versus change(&mut slot).
+    for (on_true, reaches) in [(0, false), (0, true), (1, false)] {
+        let mut b = Bb::new();
+        let s = b.param_mut("slot");
+        let predicate = b.path(&["test"]);
+        let arg = b.local(s);
+        let shared_arg = b.borrow(Mutbl::Not, arg);
+        let cond = b.call(predicate, &[shared_arg]);
+        let rhs = if reaches {
+            let f = b.path(&["change"]);
+            let arg = b.local(s);
+            let arg = b.borrow(Mutbl::Mut, arg);
+            b.call(f, &[arg])
+        } else {
+            let f = b.path(&["make"]);
+            b.call(f, &[])
+        };
+        let lhs = b.local(s);
+        let set = b.assign_expr(lhs, rhs);
+        let stmt = b.semi(set);
+        let then = b.block(&[stmt], None);
+        let body = b.if_(cond, then, None);
+        let closure = b.closure(&[], body);
+        let bind = b.bind_mut("run");
+        let def = b.let_(bind, None, closure);
+        let run = b.local(bind);
+        let call = b.call(run, &[]);
+        let invoke = b.semi(call);
+        let result = b.local(s);
+        let root = b.block(&[def, invoke], Some(result));
+        let heap = blaze_own::testing::heap().alloc();
+        let mut view = b.view(owner, root);
+        // Bb's default single-byte ranges do not express lexical containment.
+        let mut ranges = fixture_copy(view.expr_ranges);
+        ranges[closure.ix()].start = ranges[predicate.ix()].start;
+        view.expr_ranges = ranges.as_slice();
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let lin = SlotFacts { slot, test, on_true };
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &lin, None, heap), "check_linear") else {
+            panic!("marked slot was skipped");
+        };
+        let expected = (on_true != 0 || reaches).then_some(LinearKind::BehindRef);
+        assert!(fs.iter().map(|f| f.kind).eq(expected), "on_true={on_true}, reaches={reaches}: {fs:?}");
+    }
+}
+
+/// Regression: a labeled block without a tail expression (`'blk: { break 'blk val; }`) MUST
+/// allocate a destination temp when its type is non-unit/non-never so `break 'blk val` moves
+/// `val` into the block's result (rejecting use-after-move and tracking `#[blaze::linear]`).
+#[test]
+fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
+    use blaze_typeck::Expr;
+    use crate::lower::linear::HOLDS_LINEAR;
+
+    struct TokFacts {
+        tok: ItemKey,
+    }
+    impl LinearFacts for TokFacts {
+        fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
+            (k == self.tok).then_some(LinearAdt {
+                mark: Mark::Linear,
+                drop_boundary: false,
+                holds: Holds { fixed: HOLDS_LINEAR, ..Holds::default() },
+                is_enum: false,
+                variants: 1,
+                boxed: false,
+                holder: false,
+            })
+        }
+        fn field(&self, _: ItemKey, _: u32, _: u32) -> Option<Holds> {
+            None
+        }
+        fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+            (k == self.tok && v == 0).then_some(0)
+        }
+        fn callee(&self, _: ItemKey) -> LinCallee {
+            LinCallee::Plain
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+    }
+
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let tok = fx.strukt("Tok", 0, &[]);
+    let tok_ty = fx.adt(tok, &[]);
+    let consume = fx.func("consume_tok", 0, &[tok_ty], unit, vec::Vec::new());
+    let f_uam = fx.func("uam_probe", 0, &[tok_ty], unit, vec::Vec::new());
+    let f_ok = fx.func("ok_probe", 0, &[tok_ty], unit, vec::Vec::new());
+    let f_leak = fx.func("leak_probe", 0, &[tok_ty], unit, vec::Vec::new());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(tok, 0);
+    decls.func(consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_ty], output: unit, slots: &[] });
+    decls.func(f_uam, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_ty], output: unit, slots: &[] });
+    decls.func(f_ok, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_ty], output: unit, slots: &[] });
+    decls.func(f_leak, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_ty], output: unit, slots: &[] });
+    let facts = AdvFacts::default();
+    let lin = TokFacts { tok };
+    let heap = blaze_own::testing::heap().alloc();
+
+    let build_and_patch = |b: &mut Bb, owner: ItemKey, root: ExprId, brk: ExprId, val: ExprId, blk: ExprId| {
+        let base_view = b.view(owner, root);
+        let mut exprs = fixture_copy(base_view.exprs);
+        exprs[brk.ix()] = Expr::Break { value: Some(val), target: blk };
+        exprs
+    };
+
+    // 1. NEGATIVE (borrowck UAM): `let x = 'blk: { break 'blk s; }; consume_tok(x); consume_tok(s);`
+    {
+        let mut b = Bb::new();
+        let s = b.param("s");
+        let s_brk = b.local(s);
+        let brk = b.break_(ExprId(0));
+        let st_brk = b.semi(brk);
+        let blk = b.block(&[st_brk], None);
+        let x = b.bind("x");
+        let st_let = b.let_(x, None, blk);
+        let f1 = b.path(&["consume_tok"]);
+        let lx = b.local(x);
+        let c1 = b.call(f1, &[lx]);
+        let st1 = b.semi(c1);
+        let f2 = b.path(&["consume_tok"]);
+        let ls = b.local(s);
+        let c2 = b.call(f2, &[ls]);
+        let st2 = b.semi(c2);
+        let root = b.block(&[st_let, st1, st2], None);
+        let exprs = build_and_patch(&mut b, f_uam, root, brk, s_brk, blk);
+        let mut view = b.view(f_uam, root);
+        view.exprs = exprs.as_slice();
+        let run = crate::must_ok(super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None), "lowered");
+        assert!(
+            run.lines.iter().any(|l| l.contains("UseOfMoved")),
+            "use-after-move through labeled block without tail (`'blk: {{ break 'blk s; }}`) MUST report UseOfMoved, got {:?}",
+            run.lines,
+        );
+    }
+
+    // 2. NEGATIVE (linear leak): `let _x = 'blk: { break 'blk tok; };` drops `tok` without consuming it.
+    {
+        let mut b = Bb::new();
+        let s = b.param("tok");
+        let s_brk = b.local(s);
+        let brk = b.break_(ExprId(0));
+        let st_brk = b.semi(brk);
+        let blk = b.block(&[st_brk], None);
+        let x = b.bind("x");
+        let st_let = b.let_(x, None, blk);
+        let root = b.block(&[st_let], None);
+        let exprs = build_and_patch(&mut b, f_leak, root, brk, s_brk, blk);
+        let mut view = b.view(f_leak, root);
+        view.exprs = exprs.as_slice();
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &lin, None, heap), "check_linear") else {
+            panic!("linear token was skipped");
+        };
+        assert!(
+            fs.iter().any(|f| f.kind == LinearKind::Dropped),
+            "dropping linear value returned from tail-less labeled block MUST report LinearKind::Dropped, got {fs:?}",
+        );
+    }
+
+    // 3. POSITIVE: `let x = 'blk: { break 'blk tok; }; consume_tok(x);` is clean for both borrowck and linear.
+    {
+        let mut b = Bb::new();
+        let s = b.param("tok");
+        let s_brk = b.local(s);
+        let brk = b.break_(ExprId(0));
+        let st_brk = b.semi(brk);
+        let blk = b.block(&[st_brk], None);
+        let x = b.bind("x");
+        let st_let = b.let_(x, None, blk);
+        let f1 = b.path(&["consume_tok"]);
+        let lx = b.local(x);
+        let c1 = b.call(f1, &[lx]);
+        let st1 = b.semi(c1);
+        let root = b.block(&[st_let, st1], None);
+        let exprs = build_and_patch(&mut b, f_ok, root, brk, s_brk, blk);
+        let mut view = b.view(f_ok, root);
+        view.exprs = exprs.as_slice();
+        let run = crate::must_ok(super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None), "lowered");
+        assert!(run.lines.is_empty(), "clean move through tail-less labeled block must pass borrowck: {:?}", run.lines);
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &lin, None, heap), "check_linear") else {
+            panic!("linear token was skipped");
+        };
+        assert!(fs.is_empty(), "consumed linear value through tail-less labeled block must pass linear: {fs:?}");
     }
 }

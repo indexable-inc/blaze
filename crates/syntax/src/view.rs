@@ -24,11 +24,55 @@ use std::sync::Arc;
 use crate::{AstPtr, Either, FlatTree, Parse, RustLanguage, SyntaxKind, SyntaxNodePtr, TextRange};
 
 pub use self::{
-    expr_ext::*,
-    generated::{nodes::*, tokens::*},
-    node_ext::*,
-    token_ext::*,
-    traits::*,
+    expr_ext::{ArrayExprKind, BlockModifier, CallArg, CallableExpr, ElseBranch, LiteralKind},
+    generated::{
+        nodes::{
+            Abi, Adt, AnyAttr, AnyHasArgList, AnyHasAttrs, AnyHasGenericArgs, AnyHasGenericParams,
+            AnyHasLoopBody, AnyHasModuleItem, AnyHasName, AnyHasTypeBounds, AnyHasVisibility,
+            ArgList, ArrayExpr, ArrayType, AsmClobberAbi, AsmConst, AsmDirSpec, AsmExpr, AsmLabel,
+            AsmOperand, AsmOperandExpr, AsmOperandNamed, AsmOption, AsmOptions, AsmPiece,
+            AsmRegOperand, AsmRegSpec, AsmSym, AssocItem, AssocItemList, AssocTypeArg, Attr,
+            AwaitExpr, BecomeExpr, BinExpr, BlockExpr, BoxPat, BreakExpr, CallExpr, CastExpr,
+            CfgAtom, CfgAttrMeta, CfgComposite, CfgMeta, CfgPredExpr, CfgPredPat, CfgPredicate,
+            ClosureExpr, Const, ConstArg, ConstBlockPat, ConstParam, ContinueExpr, DerefPat,
+            DocComment, DynTraitType, EffectRow, Enum, Expr, ExprStmt, ExternBlock, ExternCrate,
+            ExternItem, ExternItemList, FieldExpr, FieldList, Fn, FnPtrType, ForBinder, ForExpr,
+            ForType, FormatArgsArg, FormatArgsExpr, GenericArg, GenericArgList, GenericParam,
+            GenericParamList, GuardPat, IdentPat, IfExpr, Impl, ImplRestriction, ImplTraitType,
+            IncludeBytesExpr, IndexExpr, InferType, Item, ItemList, KeyValueMeta, Label, LetElse,
+            LetExpr, LetStmt, Lifetime, LifetimeArg, LifetimeParam, Literal, LiteralPat, LoopExpr,
+            MacroCall, MacroDef, MacroExpr, MacroItems, MacroPat, MacroRules, MacroStmts, MacroType,
+            MatchArm, MatchArmList, MatchExpr, MatchGuard, Meta, MethodCallExpr, Module,
+            MutRestriction, Name, NameRef, NeverType, NotNull, OffsetOfExpr, OrPat, Param,
+            ParamList, ParenExpr, ParenPat, ParenType, ParenthesizedArgList, Pat, Path, PathExpr,
+            PathMeta, PathPat, PathSegment, PathType, PatternType, PrefixExpr, PtrType, RangeExpr,
+            RangePat, RecordExpr, RecordExprField, RecordExprFieldList, RecordField,
+            RecordFieldList, RecordPat, RecordPatField, RecordPatFieldList, RecordType, RefExpr,
+            RefPat, RefType, Rename, RestPat, RetType, ReturnExpr, ReturnTypeSyntax, SelfParam,
+            SlicePat, SliceType, SourceFile, SpecClause, Static, Stmt, StmtList, Struct, TokenTree,
+            TokenTreeMeta, Trait, TryBlockModifier, TryExpr, TupleExpr, TupleField, TupleFieldList,
+            TuplePat, TupleStructPat, TupleType, Type, TypeAlias, TypeAnchor, TypeArg, TypeBound,
+            TypeBoundList, TypeParam, UnderscoreExpr, Union, UnionType, UnsafeBinderCastExpr,
+            UnsafeBinderType, UnsafeMeta, Use, UseBoundGenericArg, UseBoundGenericArgs, UseTree,
+            UseTreeList, Variant, VariantDef, VariantList, Visibility, VisibilityInner, WhereClause,
+            WherePred, WhileExpr, WildcardPat, YeetExpr, YieldExpr,
+        },
+        tokens::{
+            Byte, ByteString, CString, Char, Comment, FloatNumber, Ident, IntNumber, String,
+            Whitespace,
+        },
+    },
+    node_ext::{
+        AttrKind, CfgAtomKey, FieldKind, Macro, NameLike, NameOrNameRef, PathSegmentKind,
+        SelfParamKind, SlicePatComponents, StructKind, TokenTreeChildren, TypeBoundKind,
+        TypeOrConstParam, VisibilityKind,
+    },
+    token_ext::{AnyComment, AnyString, CommentKind, CommentShape, IsString, QuoteOffsets, Radix},
+    traits::{
+        AttrsIter, AttrsWithDocIncludingInner, HasArgList, HasAttrs, HasGenericArgs,
+        HasGenericParams, HasLoopBody, HasModuleItem, HasName, HasTypeBounds, HasVisibility,
+        attrs_including_inner, attrs_with_doc_including_inner, block_may_start_with_inner_attr,
+    },
 };
 pub use crate::ast::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering, RangeOp, UnaryOp};
 pub use syntax_tree::view::NodeId;
@@ -176,7 +220,7 @@ impl<T> Parse<T> {
     /// The root of the tree, borrowed.
     #[inline]
     pub fn root(&self) -> Node<'_> {
-        Node::root(self.tree.as_ref().expect("a parse holds its tree until dropped").flat())
+        Node::root(self.syntax_tree().flat())
     }
 }
 
@@ -188,7 +232,10 @@ impl<T: Typed> Parse<T> {
     /// When the root is not a `T` (an `ERROR` root of a fragment that did not parse).
     #[inline]
     pub fn view<'t>(&'t self) -> T::Of<'t> {
-        <T::Of<'t> as AstNode<'t>>::cast(self.root()).expect("a parse's root is of its type")
+        let Some(root) = <T::Of<'t> as AstNode<'t>>::cast(self.root()) else {
+            panic!("a parse's root is of its type");
+        };
+        root
     }
 }
 
@@ -203,13 +250,7 @@ impl<T> Parse<T> {
     /// The same parse with its kind forgotten.
     #[inline]
     pub fn into_untyped(mut self) -> Parse<Untyped> {
-        Parse {
-            tree: self.tree.take(),
-            errors: self.errors.take(),
-            outline: self.outline,
-            extensions: self.extensions,
-            _ty: PhantomData,
-        }
+        self.take()
     }
 }
 
@@ -219,13 +260,7 @@ impl Parse<Untyped> {
         if !<T::Of<'_> as AstNode<'_>>::can_cast(self.root().kind()) {
             return None;
         }
-        Some(Parse {
-            tree: self.tree.take(),
-            errors: self.errors.take(),
-            outline: self.outline,
-            extensions: self.extensions,
-            _ty: PhantomData,
-        })
+        Some(self.take())
     }
 }
 
@@ -253,6 +288,7 @@ pub fn written_range_of(
         .find(|&(kind, _)| {
             !matches!(kind, SyntaxKind::ATTR | SyntaxKind::DOC_COMMENT) && !kind.is_trivia()
         })
+        .filter(|(_, child)| range.contains_range(*child))
         .map_or(range.start(), |(_, it)| it.start());
     TextRange::new(start, range.end())
 }
@@ -320,13 +356,12 @@ pub fn try_to_node<'t>(ptr: SyntaxNodePtr, root: Node<'t>) -> Option<Node<'t>> {
 impl<N: crate::AstNode + Typed> AstPtr<N> {
     /// An `AstPtr` to the node a view stands for.
     #[inline]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "a view is a copied handle, taken as views are passed everywhere"
-    )]
     pub fn of<'t>(node: N::Of<'t>) -> AstPtr<N> {
         let syntax = <N::Of<'t> as AstNode<'t>>::syntax(&node);
-        AstPtr::try_from_raw(ptr(syntax)).expect("a view casts to its handle type")
+        let Some(pointer) = AstPtr::try_from_raw(ptr(syntax)) else {
+            panic!("a view casts to its handle type");
+        };
+        pointer
     }
 
     /// The node this points at under `root`, as a view.
@@ -337,7 +372,10 @@ impl<N: crate::AstNode + Typed> AstPtr<N> {
     #[inline]
     pub fn to_view<'t>(&self, root: Node<'t>) -> N::Of<'t> {
         let node = to_node(self.syntax_node_ptr(), root);
-        <N::Of<'t> as AstNode<'t>>::cast(node).expect("a pointer's node is of its type")
+        let Some(view) = <N::Of<'t> as AstNode<'t>>::cast(node) else {
+            panic!("a pointer's node is of its type");
+        };
+        view
     }
 
     #[inline]

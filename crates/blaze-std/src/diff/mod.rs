@@ -25,7 +25,7 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::hash::Hash;
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 mod merge;
 mod myers;
@@ -187,7 +187,7 @@ pub enum ParseWhy {
     },
     UnexpectedLine,
     MultipleFiles,
-    OutOfMemory,
+    OutOfMemory(AllocFailure),
 }
 
 impl fmt::Display for ParsePatchError {
@@ -222,7 +222,7 @@ impl fmt::Display for ParsePatchError {
             ParseWhy::MultipleFiles => {
                 f.write_str("patch contains multiple files; use `parse_patches`")
             }
-            ParseWhy::OutOfMemory => f.write_str("allocator refused allocation"),
+            ParseWhy::OutOfMemory(error) => fmt::Display::fmt(&error, f),
         }
     }
 }
@@ -291,7 +291,12 @@ pub fn ops<T: Eq + Hash, A: Allocator + Copy>(
 ) -> Result<Vec<Op, A>, DiffError> {
     match opts.algorithm {
         Algorithm::Myers => myers::diff_myers(old, new, opts.budget, opts.alloc),
-        Algorithm::Patience => patience::diff_patience(old, new, opts.budget, opts.alloc),
+        Algorithm::Patience => {
+            let scratch = blaze_own::Erased::new(opts.alloc);
+            with alloc = scratch.handle() {
+                patience::diff_patience(old, new, opts.budget, opts.alloc)
+            }
+        }
     }
 }
 
@@ -333,17 +338,7 @@ pub fn lines<'a, A: Allocator + Copy>(
     new: &'a str,
     opts: DiffOpts<A>,
 ) -> Result<Vec<TextChange<'a>, A>, DiffError> {
-    let old_tokens = tokenize::split_line_tokens(old, opts.alloc)?;
-    let new_tokens = tokenize::split_line_tokens(new, opts.alloc)?;
-    let edit_ops = ops(old_tokens.as_slice(), new_tokens.as_slice(), opts)?;
-    coalesce_token_ops(
-        old,
-        new,
-        old_tokens.as_slice(),
-        new_tokens.as_slice(),
-        edit_ops.as_slice(),
-        opts.alloc,
-    )
+    diff_text(old, new, opts, |text, grant| with alloc = grant { tokenize::split_line_tokens(text) })
 }
 
 /// Diff two texts word-by-word (words, whitespace runs, and punctuation), returning coalesced
@@ -353,17 +348,7 @@ pub fn words<'a, A: Allocator + Copy>(
     new: &'a str,
     opts: DiffOpts<A>,
 ) -> Result<Vec<TextChange<'a>, A>, DiffError> {
-    let old_tokens = tokenize::split_word_tokens(old, opts.alloc)?;
-    let new_tokens = tokenize::split_word_tokens(new, opts.alloc)?;
-    let edit_ops = ops(old_tokens.as_slice(), new_tokens.as_slice(), opts)?;
-    coalesce_token_ops(
-        old,
-        new,
-        old_tokens.as_slice(),
-        new_tokens.as_slice(),
-        edit_ops.as_slice(),
-        opts.alloc,
-    )
+    diff_text(old, new, opts, |text, grant| with alloc = grant { tokenize::split_word_tokens(text) })
 }
 
 /// Diff two texts character-by-character (`char`), returning coalesced zero-copy [`TextChange`] runs.
@@ -372,8 +357,19 @@ pub fn chars<'a, A: Allocator + Copy>(
     new: &'a str,
     opts: DiffOpts<A>,
 ) -> Result<Vec<TextChange<'a>, A>, DiffError> {
-    let old_tokens = tokenize::split_char_tokens(old, opts.alloc)?;
-    let new_tokens = tokenize::split_char_tokens(new, opts.alloc)?;
+    diff_text(old, new, opts, |text, grant| with alloc = grant { tokenize::split_char_tokens(text) })
+}
+
+fn diff_text<'a, A: Allocator + Copy>(
+    old: &'a str,
+    new: &'a str,
+    opts: DiffOpts<A>,
+    split: impl Fn(&'a str, Alloc<'_>) -> Result<cap::Vec<Token<'a>>, AllocFailure>,
+) -> Result<Vec<TextChange<'a>, A>, DiffError> {
+    let scratch = Erased::new(opts.alloc);
+    let grant = scratch.handle();
+    let old_tokens = LinearGuard::new(split(old, grant).map_err(DiffError::Alloc)?, move |v| v.drop_with(grant));
+    let new_tokens = LinearGuard::new(split(new, grant).map_err(DiffError::Alloc)?, move |v| v.drop_with(grant));
     let edit_ops = ops(old_tokens.as_slice(), new_tokens.as_slice(), opts)?;
     coalesce_token_ops(
         old,
@@ -400,8 +396,16 @@ pub(crate) fn hunks_planted<'a, A: Allocator + Copy>(
     opts: PatchOpts<'_, A>,
     plant: DiffPlant,
 ) -> Result<Vec<Hunk<'a, A>, A>, DiffError> {
-    let old_lines = tokenize::split_lines(old, opts.alloc)?;
-    let new_lines = tokenize::split_lines(new, opts.alloc)?;
+    let scratch = Erased::new(opts.alloc);
+    let grant = scratch.handle();
+    let old_lines = LinearGuard::new(
+        with alloc = grant { tokenize::split_lines(old) }.map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(grant),
+    );
+    let new_lines = LinearGuard::new(
+        with alloc = grant { tokenize::split_lines(new) }.map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(grant),
+    );
     let edit_ops = ops(
         old_lines.as_slice(),
         new_lines.as_slice(),

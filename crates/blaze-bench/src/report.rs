@@ -12,7 +12,7 @@
 #![deny(blaze::sans_io_core)]
 
 use crate::harness::BenchRunResult;
-use crate::math::{f64_to_i64_round, fabs};
+use crate::math::{f64_to_i64_floor, f64_to_i64_round, fabs, u64_to_f64};
 use crate::stats::BenchVerdict;
 
 /// One named benchmark entry rendered by [`format_blaze_tab`] and [`format_markdown_table`].
@@ -57,7 +57,8 @@ impl<const N: usize> ReportBuf<N> {
     /// Valid UTF-8 view of the formatted report (truncation always stops on a UTF-8 boundary).
     #[inline]
     pub fn as_str(&self) -> &str {
-        match core::str::from_utf8(&self.bytes[..self.len]) {
+        let Some(bytes) = self.bytes.get(..self.len) else { return "" };
+        match core::str::from_utf8(bytes) {
             Ok(s) => s,
             Err(_) => "",
         }
@@ -65,8 +66,11 @@ impl<const N: usize> ReportBuf<N> {
 
     #[inline]
     fn push_byte(&mut self, b: u8) {
-        if self.len < N {
-            self.bytes[self.len] = b;
+        if self.truncated {
+            return;
+        }
+        if let Some(slot) = self.bytes.get_mut(self.len) {
+            *slot = b;
             self.len += 1;
         } else {
             self.truncated = true;
@@ -74,16 +78,17 @@ impl<const N: usize> ReportBuf<N> {
     }
 
     fn push_str(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
         let bytes = s.as_bytes();
-        if self.len.saturating_add(bytes.len()) <= N {
-            for &b in bytes {
-                self.bytes[self.len] = b;
-                self.len += 1;
-            }
+        let end = self.len.saturating_add(bytes.len());
+        if let Some(dst) = self.bytes.get_mut(self.len..end) {
+            dst.copy_from_slice(bytes);
+            self.len = end;
             return;
         }
         // Preserve UTF-8 validity even when truncating mid-string.
-        self.truncated = true;
         let mut char_buf = [0u8; 4];
         for ch in s.chars() {
             let encoded = ch.encode_utf8(&mut char_buf).as_bytes();
@@ -91,43 +96,46 @@ impl<const N: usize> ReportBuf<N> {
                 break;
             }
             for &b in encoded {
-                self.bytes[self.len] = b;
-                self.len += 1;
+                self.push_byte(b);
             }
         }
+        self.truncated = true;
     }
 
-    fn push_u64(&mut self, mut n: u64) {
+    fn push_unsigned(&mut self, value: impl Into<u128>) {
+        let mut n = value.into();
         if n == 0 {
             self.push_byte(b'0');
             return;
         }
-        let mut tmp = [0u8; 20];
-        let mut idx = 0usize;
-        while n > 0 && idx < tmp.len() {
+        let mut tmp = [0u8; 39];
+        let mut count = 0usize;
+        for slot in &mut tmp {
             let digit = n % 10;
-            tmp[idx] = b'0' + match u8::try_from(digit) {
+            *slot = b'0' + match u8::try_from(digit) {
                 Ok(d) => d,
                 Err(_) => 0,
             };
             n /= 10;
-            idx += 1;
+            count += 1;
+            if n == 0 {
+                break;
+            }
         }
-        while idx > 0 {
-            idx -= 1;
-            self.push_byte(tmp[idx]);
+        for &digit in tmp.iter().take(count).rev() {
+            self.push_byte(digit);
         }
     }
 
     fn push_i64_signed(&mut self, n: i64, always_plus: bool) {
         if n < 0 {
             self.push_byte(b'-');
-            self.push_u64(n.unsigned_abs());
+            self.push_unsigned(n.unsigned_abs());
         } else {
             if always_plus && n > 0 {
                 self.push_byte(b'+');
             }
-            self.push_u64(n.unsigned_abs());
+            self.push_unsigned(n.unsigned_abs());
         }
     }
 
@@ -151,23 +159,33 @@ impl<const N: usize> ReportBuf<N> {
             6 => 1_000_000u64,
             _ => 100u64,
         };
-        let scale_f = match decimals {
-            2 => 100.0,
-            4 => 10_000.0,
-            6 => 1_000_000.0,
-            _ => 100.0,
+        // All doubles from 2^52 up are integral. Even a valid u64 timing
+        // (or its percentage change) can exceed i64 before decimal scaling.
+        let magnitude = fabs(val);
+        let (whole, frac) = if magnitude >= 4_503_599_627_370_496.0 {
+            let bits = magnitude.to_bits();
+            let shift = (bits >> 52) - (1023 + 52);
+            if shift > 75 {
+                self.push_str("overflow");
+                return;
+            }
+            let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1u64 << 52);
+            (u128::from(mantissa) << shift, 0)
+        } else {
+            // Scaling the whole number can lose low integer bits even below 2^52.
+            let integer = f64_to_i64_floor(magnitude).unsigned_abs();
+            let fraction = magnitude - u64_to_f64(integer);
+            let rounded = f64_to_i64_round(fraction * u64_to_f64(scale_u64)).unsigned_abs();
+            (u128::from(integer + rounded / scale_u64), rounded % scale_u64)
         };
-        let scaled = f64_to_i64_round(fabs(val) * scale_f);
-        let mag = scaled.unsigned_abs();
-        let is_neg = val < 0.0 && mag > 0;
+        let nonzero = whole != 0 || frac != 0;
+        let is_neg = val < 0.0 && nonzero;
         if is_neg {
             self.push_byte(b'-');
-        } else if always_plus && mag > 0 {
+        } else if always_plus && nonzero {
             self.push_byte(b'+');
         }
-        let whole = mag / scale_u64;
-        let frac = mag % scale_u64;
-        self.push_u64(whole);
+        self.push_unsigned(whole);
         self.push_byte(b'.');
 
         // Zero-pad fractional part to `decimals` digits.
@@ -226,13 +244,12 @@ impl<const N: usize> Default for ReportBuf<N> {
 
 fn is_bare_tab_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.is_empty() {
+    let Some(&first) = bytes.first() else {
         return false;
-    }
+    };
     if matches!(s, "null" | "true" | "false" | "inf" | "nan" | "_") {
         return false;
     }
-    let first = bytes[0];
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
@@ -271,12 +288,12 @@ pub fn format_blaze_tab<const N: usize>(rows: &[BenchReportRow<'_>]) -> ReportBu
         out.push_byte(b' ');
         out.push_fixed(s.candidate_median_ns, 2, false);
         out.push_byte(b' ');
-        out.push_u64(match u64::try_from(s.pair_count) {
+        out.push_unsigned(match u64::try_from(s.pair_count) {
             Ok(v) => v,
             Err(_) => u64::MAX,
         });
         out.push_byte(b' ');
-        out.push_u64(row.result.batch_iters);
+        out.push_unsigned(row.result.batch_iters);
         out.push_byte(b' ');
         match s.silicon_delta {
             Some(delta) => {
@@ -303,7 +320,7 @@ pub fn format_markdown_table<const N: usize>(rows: &[BenchReportRow<'_>]) -> Rep
     out.push_str("| Benchmark | Speedup | ");
     match uniform_ci_bps {
         Some(bps) if bps % 100 == 0 => {
-            out.push_u64(u64::from(bps / 100));
+            out.push_unsigned(u64::from(bps / 100));
             out.push_str("% CI");
         }
         Some(bps) => {
@@ -374,4 +391,38 @@ fn uniform_confidence_bps(rows: &[BenchReportRow<'_>]) -> Option<u32> {
         }
     }
     Some(first)
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_preserves_large_integers_and_carries_fractional_rounding() {
+    let mut buf = ReportBuf::<64>::new();
+    buf.push_fixed(4_503_599_627_370_495.0, 2, false);
+    buf.push_byte(b' ');
+    buf.push_fixed(-1.999, 2, false);
+    buf.push_byte(b' ');
+    buf.push_fixed(1.125, 2, false);
+    assert_eq!(buf.as_str(), "4503599627370495.00 -2.00 1.13");
+}
+
+#[cfg(test)]
+#[test]
+fn wide_times_and_percentages_do_not_clip_to_scaled_i64() {
+    let mut buf = ReportBuf::<80>::new();
+    let max_time = crate::math::u64_to_f64(u64::MAX);
+    buf.push_fixed(max_time, 2, false);
+    buf.push_byte(b' ');
+    buf.push_fixed(-100.0 * max_time, 2, true);
+    assert_eq!(buf.as_str(), "18446744073709551616.00 -1844674407370955161600.00");
+}
+
+#[cfg(test)]
+#[test]
+fn truncated_report_retains_only_a_utf8_prefix() {
+    let mut buf = ReportBuf::<4>::new();
+    buf.push_str("ab🦀");
+    buf.push_byte(b'x');
+    buf.push_str("y");
+    assert!(buf.is_truncated());
+    assert_eq!(buf.as_str(), "ab");
 }

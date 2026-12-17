@@ -7,11 +7,10 @@
 //!   planner.
 //! - [`synth`]: built-in zero-weight parallel Klatt formant + LF glottal-pulse + fricative +
 //!   plosive synthesizer (`24,000 Hz` mono `f32`, 0 MB weights, 100% offline).
-//! - [`gpu_vocoder`]: real `bstd::gpu` + `blaze-gpu-emit` neural TTS vocoder compute pipeline
+//! - [`gpu_vocoder`]: CPU implementation of a five-stage `bstd::gpu` dispatch graph
 //!   (`Conv1D`, `LayerNorm`, `GELU`, `HarmonicOscillatorBank`, `OverlapAddIstft`) over a typed
-//!   `QuantizedWeightTable`, with `VerifiedSafeGpuKernel` / `GpuSafetyCert` / `SafeKernelRef`
-//!   verification, borrow-checked `DispatchEncoder`, linear `GpuBuf`, and bit-exact CPU reference
-//!   parity.
+//!   `QuantizedWeightTable`, with a separate CPU reference. The verified WGSL and MSL
+//!   shaders probe bindings and bounded loops only. Hardware synthesis is unsupported.
 //! - [`wav`]: pure `#![no_std]` deterministic `PCM16` and `IEEE Float32` RIFF/WAVE encoder and
 //!   header verifier over `bstd::audio::Pcm`.
 //!
@@ -29,9 +28,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::as_conversions)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod frontend;
 pub mod gpu_vocoder;
 pub mod num;
@@ -41,7 +37,7 @@ pub mod wav;
 #[cfg(test)]
 mod tests;
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use bstd::{audio::Pcm, gpu::GpuError};
 
 pub use frontend::{
@@ -72,6 +68,8 @@ pub enum TtsError {
     InputTooLarge { len: usize, max: usize },
     /// An intermediate or output buffer exceeded its bounded capacity (Rule 18).
     OutputLimitExceeded { what: &'static str, limit: usize },
+    /// An owning buffer could not be allocated.
+    Allocation(blaze_own::AllocFailure),
     /// Invalid audio sample rate or channel count.
     InvalidAudioFormat { rate: u32, channels: u16 },
     /// Malformed RIFF/WAVE header or mismatched byte size.
@@ -82,6 +80,12 @@ pub enum TtsError {
     MissingTensor { name: &'static str },
     /// Safe GPU kernel LIR construction or `blaze-gpu-emit` verification failed.
     KernelVerificationFailed { stage: &'static str },
+    /// GPU AIR verification rejected a stage.
+    InvalidKernelAir { stage: &'static str, cause: blaze_gpu_emit::GpuAirVerifyError },
+    /// Shader lowering rejected a verified stage.
+    ShaderEmissionFailed { stage: &'static str, cause: blaze_gpu_emit::LowerGpuError },
+    /// A submitted vocoder stage stopped before producing its output.
+    VocoderDispatchFailed { stage: &'static str, status: bstd::gpu::GpuDispatchStatus },
     /// Underlying `bstd::gpu` error.
     Gpu(GpuError),
 }
@@ -94,11 +98,15 @@ impl TtsError {
             Self::EmptyInput => "empty_input",
             Self::InputTooLarge { .. } => "input_too_large",
             Self::OutputLimitExceeded { .. } => "output_limit_exceeded",
+            Self::Allocation(_) => "allocation",
             Self::InvalidAudioFormat { .. } => "invalid_audio_format",
             Self::InvalidWavHeader { .. } => "invalid_wav_header",
             Self::InvalidVocoderConfig => "invalid_vocoder_config",
             Self::MissingTensor { .. } => "missing_tensor",
             Self::KernelVerificationFailed { .. } => "kernel_verification_failed",
+            Self::InvalidKernelAir { .. } => "invalid_kernel_air",
+            Self::ShaderEmissionFailed { .. } => "shader_emission_failed",
+            Self::VocoderDispatchFailed { .. } => "vocoder_dispatch_failed",
             Self::Gpu(_) => "gpu_error",
         }
     }
@@ -113,16 +121,10 @@ pub fn synthesize_text_to_wav(
     synth: SynthOpts,
     format: WavFormat,
 ) -> Result<WavBuffer, TtsError> using alloc: Alloc<'_> {
-    let plan = plan_utterance(text, prosody)?;
-    let track = match synthesize_klatt(&plan, synth) {
-        Ok(t) => t,
-        Err(e) => {
-            plan.free();
-            return Err(e);
-        }
-    };
-    plan.free();
-    let wav = encode_wav(
+    let plan = LinearGuard::new(plan_utterance(text, prosody)?, |v| v.drop_with(alloc));
+    let track = LinearGuard::new(synthesize_klatt(&plan, synth)?, |v| v.drop_with(alloc));
+    drop(plan);
+    encode_wav(
         track.samples(),
         WavEncodeOpts {
             pcm: Pcm {
@@ -131,7 +133,5 @@ pub fn synthesize_text_to_wav(
             },
             format,
         },
-    );
-    track.free();
-    wav
+    )
 }

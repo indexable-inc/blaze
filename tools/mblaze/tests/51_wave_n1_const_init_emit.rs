@@ -196,7 +196,25 @@ fn unwrap_or_diverge(opt: Option<u32>) -> u32 {
     opt.unwrap_or_else(|| unreachable!())
 }
 
+// Resolving an associated constant through a long field list used to exhaust
+// the ASan stack by reserving call-resolution temporaries at every level.
+trait FieldList {
+    const VALID: bool;
+}
+impl FieldList for () {
+    const VALID: bool = true;
+}
+impl<T: FieldList> FieldList for (u8, T) {
+    const VALID: bool = match true {
+        true => { true && T::VALID }
+        false => false,
+    };
+}
+type Eight<T> = (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, T))))))));
+type Fields = Eight<Eight<Eight<Eight<Eight<Eight<()>>>>>>;
+
 fn main() -> i32 {
+    assert!(<Fields as FieldList>::VALID);
     // Verify 1: const fn hash matches runtime call bit-for-bit
     if MIXED_HASH != hash_mod::mix(0x1234_5678, -16) {
         return 1;
@@ -267,6 +285,14 @@ fn main() -> i32 {
     if !s.ends_with(|ch: char| ch == '!') || s.ends_with(|ch: char| ch == '?') {
         return 16;
     }
+    let boundary = '\u{2003}';
+    let matches_boundary = |ch: char| ch == boundary;
+    assert_eq!(s.strip_prefix(matches_boundary).unwrap(), "hello!");
+    assert_eq!("x\u{2003}".strip_suffix(|ch| ch == boundary).unwrap(), "x");
+    assert!(s.strip_suffix(matches_boundary).is_none());
+    assert!("".strip_prefix(matches_boundary).is_none());
+    assert_eq!(s.strip_prefix(boundary).unwrap(), "hello!");
+    assert_eq!("prefix".strip_suffix("fix").unwrap(), "pre");
     let arr1 = unwrap_array_or(None);
     let arr2 = unwrap_array_or(Some([1u8, 2u8, 3u8, 4u8]));
     if arr1[0] != 9 || arr1[3] != 6 || arr2[0] != 1 || arr2[3] != 4 {

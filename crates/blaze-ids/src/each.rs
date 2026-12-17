@@ -5,17 +5,17 @@
 //! domain's context key, the key [`ContentId::of`] derives under: an input of at most a chunk
 //! is one SIMD lane, a longer one is hashed one shot where it comes. So each ID is the bytes
 //! [`ContentId::of`] gives that input, whatever the lengths and their order (the tests below
-//! hold it on drawn inputs). [`ContentId::of_many_in`] gives the same IDs into a vector of an
-//! allocator, working in a [`ManyScratch`](crate::ManyScratch); these take the slots from the
-//! caller and keep nothing, so a caller with a fixed count (two or three sibling digests) or its
-//! own slots pays no allocation and needs no scratch.
+//! hold it on drawn inputs). With the `radix` feature, `ContentId::of_many_into` gives the
+//! same IDs while reusing `ManyScratch`. These methods keep nothing, so a caller with a
+//! fixed count (two or three sibling digests) or its own slots pays no allocation and needs
+//! no scratch.
 //!
 //! The meter (D169) is told once a call, the bytes and digests of all its inputs: the totals
 //! one [`ContentId::of`] an input would add.
 
 use blaze_blake3::CountMismatch;
 
-use crate::{ContentId, Domain, b3::ContextKey, context_key, hashed};
+use crate::{ContentId, Domain, b3::ContextKey, context_key, hashed_many};
 
 /// The inputs [`ContentId::of_each`] hashes in one batch into a stack array of digests before
 /// copying them to the caller's slots: blaze-blake3's batch, 2 KiB of stack. The copy (32
@@ -27,7 +27,7 @@ impl ContentId {
     /// `inputs.map(|it| ContentId::of(domain, it))`, the inputs side by side: for a fixed count
     /// of sibling digests (an item's signature and body, a record's three tables).
     pub fn of_array<const N: usize>(domain: &'static str, inputs: [&[u8]; N]) -> [ContentId; N] {
-        array_under(context_key(domain), inputs)
+        array_under(&context_key(domain), inputs)
     }
 
     /// [`ContentId::of_array`] for a [`Domain`].
@@ -42,7 +42,7 @@ impl ContentId {
         inputs: &[&[u8]],
         out: &mut [ContentId],
     ) -> Result<(), CountMismatch> {
-        each_under(context_key(domain), inputs, out)
+        each_under(&context_key(domain), inputs, out)
     }
 
     /// [`ContentId::of_each`] for a [`Domain`].
@@ -57,31 +57,38 @@ impl ContentId {
 
 /// [`ContentId::of_array`] under the context key `key`.
 fn array_under<const N: usize>(key: &ContextKey, inputs: [&[u8]; N]) -> [ContentId; N] {
-    hashed(inputs.iter().map(|it| it.len()).sum(), N);
+    hashed_many(&inputs);
     let mut digests = [[0u8; 32]; N];
     blaze_blake3::derive_key_many(key, &inputs, &mut digests);
     digests.map(ContentId)
 }
 
 /// [`ContentId::of_each`] under the context key `key`.
-fn each_under(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentId]) -> Result<(), CountMismatch> {
+pub(super) fn each_under(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentId]) -> Result<(), CountMismatch> {
     if inputs.len() != out.len() {
         return Err(CountMismatch { inputs: inputs.len(), digests: out.len() });
     }
-    hashed(inputs.iter().map(|it| it.len()).sum(), inputs.len());
+    fill_slots(key, inputs, out);
+    Ok(())
+}
+
+/// The caller has checked or allocated exactly one slot per input.
+pub(super) fn fill_slots(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentId]) {
+    hashed_many(inputs);
     let mut digests = [[0u8; 32]; BATCH];
     for (inputs, out) in inputs.chunks(BATCH).zip(out.chunks_mut(BATCH)) {
-        let digests = &mut digests[..inputs.len()];
+        // chunks(BATCH) bounds this split by the fixed digest array's length.
+        let (digests, _) = digests.split_at_mut(inputs.len());
         blaze_blake3::derive_key_many(key, inputs, digests);
         for (slot, digest) in out.iter_mut().zip(digests.iter()) {
             *slot = ContentId(*digest);
         }
     }
-    Ok(())
 }
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
+    use blaze_int::Int;
     use blaze_sim::{Config, Tape};
 
     use super::*;
@@ -154,7 +161,7 @@ mod tests {
     fn of_each_across_chunk_edges_is_official_and_streamed() {
         let lens = chunk_edges();
         let most = *lens.iter().max().expect("lengths");
-        let bytes: Vec<u8> = (0..most as u32).map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let bytes: Vec<u8> = (0..most.narrow_or_stop::<u32>()).map(|at| (at.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
         let inputs: Vec<&[u8]> = lens.iter().map(|&len| &bytes[..len]).collect();
         for domain in DOMAINS {
             let key = blaze_blake3::context_key(domain);
@@ -179,8 +186,8 @@ mod tests {
             let mut at = 0;
             while at < input.len() {
                 let take = match tape.below(4, "piece kind") {
-                    0 => tape.range(0..9, "a few bytes") as usize,
-                    1 => tape.range(1..200, "a block or so") as usize,
+                    0 => tape.range(0..9, "a few bytes").narrow_or_stop::<usize>(),
+                    1 => tape.range(1..200, "a block or so").narrow_or_stop::<usize>(),
                     2 => (1usize << tape.below(5, "chunks")) * 1024,
                     _ => input.len() - at,
                 }

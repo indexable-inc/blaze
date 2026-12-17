@@ -14,8 +14,6 @@
 //! it, at the function's name when the call's item holds it. A dependency's functions are not
 //! the project's to fix and are not listed (as with unresolved paths).
 
-use std::alloc::Global;
-
 use blaze_scope::resolve::{At, CrateNames};
 use blaze_scope::tests_record::{TestsRecordError, TestsSection};
 
@@ -32,8 +30,8 @@ pub(crate) const TEST_DUPLICATED: u16 = 27;
 /// The findings of `section` in crate `c`'s own files, each with its rule, sorted by (rule,
 /// message, range). A function whose place is not found is placed at the crate (an empty file
 /// piece), never dropped.
-pub(super) fn findings(c: &CrateNames<'_>, section: &TestsSection<'_>) -> blaze_own::Vec<(u16, Unresolved), Global> {
-    let mut own = blaze_own::Vec::new_in(Global);
+pub(super) fn findings(c: &CrateNames<'_>, section: &TestsSection<'_>) -> std::vec::Vec<(u16, Unresolved)> {
+    let mut own = std::vec::Vec::new();
     if !c.files.iter().any(|file| file.path.starts_with("/0/")) {
         return own;
     }
@@ -58,7 +56,7 @@ pub(super) fn findings(c: &CrateNames<'_>, section: &TestsSection<'_>) -> blaze_
 /// One finding at function `key`: the place pieces, then `the function `name``, then `why`
 /// when the rule's words take it.
 fn finding(c: &CrateNames<'_>, key: blaze_id::ItemKey, why: Option<&str>) -> Unresolved {
-    let mut message = blaze_own::Vec::new_in(Global);
+    let mut message = std::vec::Vec::new();
     let mut at = (0u32, 0u32);
     let text = c.tables.texts.get(&key);
     let name = text.and_then(|(it, _)| it.name).unwrap_or("");
@@ -66,20 +64,17 @@ fn finding(c: &CrateNames<'_>, key: blaze_id::ItemKey, why: Option<&str>) -> Unr
     // function name's range inside that item.
     let place = text.and_then(|(it, written)| match written {
         At::File(file) => {
-            let file = *c.files.get(*file as usize)?;
-            let item = file.outline.items().get(it.item.0 as usize)?;
+            let file = *c.files.get(bstd::int::idx(*file))?;
+            let item = file.outline.items().get(bstd::int::idx(it.item.0))?;
             let range = item.name.map_or((0, 0), |range| (range.start, range.end));
             Some((file, item, range))
         }
         At::Expansion(call) => {
             let loc = c.tables.calls.get(call)?.loc;
-            let file = *c.files.get(loc.file as usize)?;
+            let file = *c.files.get(bstd::int::idx(loc.file))?;
             let item = crate::work::item_holding(&file.outline, loc.offset)?;
             let from = loc.offset.saturating_sub(item.range.start);
-            let range = match find_word(item.range.of(file.text), name, from as usize) {
-                Some(start) => (start as u32, (start + name.len()) as u32),
-                None => (from, from),
-            };
+            let range = find_word(item.range.of(file.text), name, bstd::int::idx(from)).unwrap_or((from, from));
             Some((file, item, range))
         }
     });

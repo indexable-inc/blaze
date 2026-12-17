@@ -11,21 +11,34 @@
 #![blaze::sans_io]
 
 use blaze_cad_field::{Scratch, Tape, eval_grad, eval_point};
-use blaze_cad_mesh::{TriangleRegion, closest_point_on_triangle};
+use blaze_cad_mesh::{ClosestTrianglePoint, TriangleRegion};
+use blaze_int::idx;
 use blaze_math::{Aabb3, Vec3, acos, sqrt};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 
-use crate::push;
+use crate::ipc::{contact_point_valid, triangle_hit};
+use crate::{ClothError, push};
 
 /// Result of querying the unified collision field at a 3D point `p`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ContactQuery {
-    /// Signed distance (`< 0` inside obstacle, `> 0` outside obstacle).
+    /// Signed distance (`< 0` inside obstacle, `> 0` outside obstacle, `f64::MAX` absent or invalid).
     pub signed_dist: f64,
     /// Closest point on the obstacle surface.
     pub closest: Vec3,
     /// Unit outward normal pointing away from the obstacle interior.
     pub normal: Vec3,
+}
+
+impl ContactQuery {
+    /// A finite sentinel for an empty field or an invalid query.
+    fn absent(p: Vec3) -> Self {
+        Self {
+            signed_dist: f64::MAX,
+            closest: if contact_point_valid(p) { p } else { Vec3::ZERO },
+            normal: Vec3::new(0.0, 1.0, 0.0),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -38,18 +51,42 @@ struct BvhNode {
 }
 
 const LEAF_TRIS: usize = 8;
+const INVALID_BVH: ClothError = ClothError::Invalid("collider BVH index");
+
+fn bvh_id(n: usize) -> Result<u32, ClothError> {
+    crate::checked_int::<u32, _>(n, INVALID_BVH)
+}
+
+#[blaze::linear]
+struct ColliderData {
+    // Bounds, leaf order and normals are derived from this snapshot. Rebuild to change geometry.
+    positions: Vec<Vec3>,
+    triangles: Vec<[u32; 3]>,
+    /// Per-vertex angle-weighted pseudonormals.
+    vert_normals: Vec<Vec3>,
+    /// Per-triangle face unit normals.
+    face_normals: Vec<Vec3>,
+    /// Ordered triangle indices referenced by BVH leaves.
+    tri_order: Vec<u32>,
+    nodes: Vec<BvhNode>,
+}
+
+impl DropWith<Alloc<'_>> for ColliderData {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.positions.drop_with(alloc);
+        self.triangles.drop_with(alloc);
+        self.vert_normals.drop_with(alloc);
+        self.face_normals.drop_with(alloc);
+        self.tri_order.drop_with(alloc);
+        self.nodes.drop_with(alloc);
+    }
+}
 
 /// Deterministic BVH triangle collider with exact closest-point + angle-weighted pseudonormal sign.
 pub struct MeshCollider<'a> {
-    pub positions: Vec<Vec3, Alloc<'a>>,
-    pub triangles: Vec<[u32; 3], Alloc<'a>>,
-    /// Per-vertex angle-weighted pseudonormals.
-    vert_normals: Vec<Vec3, Alloc<'a>>,
-    /// Per-triangle face unit normals.
-    face_normals: Vec<Vec3, Alloc<'a>>,
-    /// Ordered triangle indices referenced by BVH leaves.
-    tri_order: Vec<u32, Alloc<'a>>,
-    nodes: Vec<BvhNode, Alloc<'a>>,
+    // One teardown grant for the immutable snapshot, shared by all six columns.
+    snapshot: crate::Storage<'a, ColliderData>,
     /// Optional smooth anatomical modesty bridge capsules/ellipsoids (for outer garments).
     pub modesty_enabled: bool,
     /// When `true` (used for single-sided already-draped inner cloth layers), only applies
@@ -59,37 +96,53 @@ pub struct MeshCollider<'a> {
 }
 
 impl<'a> MeshCollider<'a> {
+    /// Vertex positions used to build this BVH. Rebuild the collider to change geometry.
+    pub fn positions(&self) -> &[Vec3] {
+        &self.snapshot.0.positions
+    }
+
+    /// Face indices into [`Self::positions`], in input order.
+    pub fn triangles(&self) -> &[[u32; 3]] {
+        &self.snapshot.0.triangles
+    }
+
     /// Build a deterministic BVH collider from `positions` and `triangles`.
     pub fn build(
         positions: &[Vec3],
         triangles: &[[u32; 3]],
         modesty_enabled: bool,
         alloc: Alloc<'a>,
-    ) -> Result<Self, AllocFailure> {
-        let mut pos_copy = Vec::new_in(alloc);
-        for &p in positions {
-            push(&mut pos_copy, p)?;
+    ) -> Result<Self, ClothError> {
+        if triangles.len() > crate::MAX_ELEMENTS || positions.len() > crate::MAX_ELEMENTS {
+            return Err(ClothError::Invalid("collider exceeds mesh size limit"));
         }
-        let mut tri_copy = Vec::new_in(alloc);
-        for &t in triangles {
-            push(&mut tri_copy, t)?;
+        if !positions.iter().copied().all(contact_point_valid) {
+            return Err(ClothError::Invalid("collider position"));
         }
+        if triangles.iter().any(|tri| tri.iter().any(|&i| idx(i) >= positions.len())) {
+            return Err(ClothError::Invalid("collider triangle index"));
+        }
+        let mut pos_copy = crate::Scratch::new(alloc);
+        pos_copy.try_extend_from_slice(positions)?;
+        let mut tri_copy = crate::Scratch::new(alloc);
+        tri_copy.try_extend_from_slice(triangles)?;
         let n_verts = pos_copy.len();
         let n_tris = tri_copy.len();
 
-        let mut vert_normals = Vec::new_in(alloc);
+        let mut vert_normals = crate::Scratch::new(alloc);
         for _ in 0..n_verts {
             push(&mut vert_normals, Vec3::ZERO)?;
         }
-        let mut face_normals = Vec::new_in(alloc);
-        let mut tri_order = Vec::new_in(alloc);
-        let mut centroids = Vec::new_in(alloc);
-        let mut tri_boxes = Vec::new_in(alloc);
+        let mut face_normals = crate::Scratch::new(alloc);
+        let mut tri_order = crate::Scratch::new(alloc);
+        let mut centroids = crate::Scratch::new(alloc);
+        let mut tri_boxes = crate::Scratch::new(alloc);
 
-        for (ti, &[ia, ib, ic]) in tri_copy.iter().enumerate() {
-            let a = pos_copy[ia as usize];
-            let b = pos_copy[ib as usize];
-            let c = pos_copy[ic as usize];
+        for (ti, &[ia, ib, ic]) in tri_copy.as_slice().iter().enumerate() {
+            let point = |i| pos_copy.as_slice().get(idx(i)).copied().ok_or(ClothError::Invalid("collider triangle index"));
+            let a = point(ia)?;
+            let b = point(ib)?;
+            let c = point(ic)?;
             let ab = b - a;
             let ac = c - a;
             let bc = c - b;
@@ -102,42 +155,48 @@ impl<'a> MeshCollider<'a> {
                 let ang_a = corner_angle(ab, ac);
                 let ang_b = corner_angle(a - b, bc);
                 let ang_c = corner_angle(a - c, b - c);
-                vert_normals[ia as usize] = vert_normals[ia as usize] + fnrm * ang_a;
-                vert_normals[ib as usize] = vert_normals[ib as usize] + fnrm * ang_b;
-                vert_normals[ic as usize] = vert_normals[ic as usize] + fnrm * ang_c;
+                for (i, angle) in [(ia, ang_a), (ib, ang_b), (ic, ang_c)] {
+                    let n = vert_normals.as_mut_slice().get_mut(idx(i)).ok_or(INVALID_BVH)?;
+                    *n = *n + fnrm * angle;
+                }
             }
-            push(&mut tri_order, ti as u32)?;
+            push(&mut tri_order, bvh_id(ti)?)?;
             push(&mut centroids, (a + b + c) * (1.0 / 3.0))?;
             let lo = Vec3::new(a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y), a.z.min(b.z).min(c.z));
             let hi = Vec3::new(a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y), a.z.max(b.z).max(c.z));
             push(&mut tri_boxes, Aabb3::new(lo, hi))?;
         }
-        for n in vert_normals.iter_mut() {
+        for n in vert_normals.as_mut_slice().iter_mut() {
             let l = n.length();
             *n = if l > 1e-12 { *n * (1.0 / l) } else { Vec3::new(0.0, 1.0, 0.0) };
         }
 
-        let mut nodes = Vec::new_in(alloc);
+        let mut nodes = crate::Scratch::new(alloc);
         if n_tris > 0 {
             // Iterative (non-recursive, Blaze rule 18) top-down median-split BVH construction.
-            let root_box = range_bounds(&tri_order, &tri_boxes, 0, n_tris);
-            push(&mut nodes, BvhNode { bounds: root_box, first: 0, count: n_tris as u32 })?;
+            let root_box = range_bounds(tri_order.as_slice(), tri_boxes.as_slice(), 0, n_tris)?;
+            push(&mut nodes, BvhNode { bounds: root_box, first: 0, count: bvh_id(n_tris)? })?;
 
-            let mut stack = Vec::new_in(alloc);
+            let mut stack = crate::Scratch::new(alloc);
             push(&mut stack, (0usize, 0usize, n_tris))?;
 
-            while let Some((node_idx, start, end)) = stack.pop() {
+            // Each split creates two nonempty children. At most n_tris leaves
+            // and n_tris - 1 internal nodes fit under the mesh size limit.
+            for _ in 0..(2 * n_tris - 1) {
+                let Some((node_idx, start, end)) = stack.pop() else { break };
                 let count = end - start;
                 if count <= LEAF_TRIS {
-                    nodes[node_idx].first = start as u32;
-                    nodes[node_idx].count = count as u32;
+                    let leaf = nodes.as_mut_slice().get_mut(node_idx).ok_or(INVALID_BVH)?;
+                    leaf.first = bvh_id(start)?;
+                    leaf.count = bvh_id(count)?;
                     continue;
                 }
                 // Compute centroid bounds to choose longest axis deterministically.
                 let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
                 let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                for &ti in &tri_order[start..end] {
-                    let c = centroids[ti as usize];
+                let slice = tri_order.as_mut_slice().get_mut(start..end).ok_or(INVALID_BVH)?;
+                for &ti in slice.iter() {
+                    let c = *centroids.as_slice().get(idx(ti)).ok_or(INVALID_BVH)?;
                     cmin = Vec3::new(cmin.x.min(c.x), cmin.y.min(c.y), cmin.z.min(c.z));
                     cmax = Vec3::new(cmax.x.max(c.x), cmax.y.max(c.y), cmax.z.max(c.z));
                 }
@@ -149,32 +208,36 @@ impl<'a> MeshCollider<'a> {
                 } else {
                     2
                 };
-                let slice = &mut tri_order[start..end];
-                slice.sort_unstable_by(|&a, &b| {
-                    let ca = axis_val(centroids[a as usize], axis);
-                    let cb = axis_val(centroids[b as usize], axis);
-                    ca.total_cmp(&cb).then_with(|| a.cmp(&b))
-                });
+                // Every centroid in this slice was checked above.
+                let component = |i| centroids.as_slice().get(idx(i)).map(|&c| axis_val(c, axis)).unwrap_or(f64::INFINITY);
+                slice.sort_unstable_by(|&a, &b| component(a).total_cmp(&component(b)).then_with(|| a.cmp(&b)));
                 let mid = start + count / 2;
-                let left_box = range_bounds(&tri_order, &tri_boxes, start, mid);
-                let right_box = range_bounds(&tri_order, &tri_boxes, mid, end);
+                let left_box = range_bounds(tri_order.as_slice(), tri_boxes.as_slice(), start, mid)?;
+                let right_box = range_bounds(tri_order.as_slice(), tri_boxes.as_slice(), mid, end)?;
                 let left_idx = nodes.len();
-                push(&mut nodes, BvhNode { bounds: left_box, first: start as u32, count: (mid - start) as u32 })?;
-                push(&mut nodes, BvhNode { bounds: right_box, first: mid as u32, count: (end - mid) as u32 })?;
-                nodes[node_idx].first = left_idx as u32;
-                nodes[node_idx].count = 0;
+                push(&mut nodes, BvhNode { bounds: left_box, first: bvh_id(start)?, count: bvh_id(mid - start)? })?;
+                push(&mut nodes, BvhNode { bounds: right_box, first: bvh_id(mid)?, count: bvh_id(end - mid)? })?;
+                let parent = nodes.as_mut_slice().get_mut(node_idx).ok_or(INVALID_BVH)?;
+                parent.first = bvh_id(left_idx)?;
+                parent.count = 0;
                 push(&mut stack, (left_idx + 1, mid, end))?;
                 push(&mut stack, (left_idx, start, mid))?;
             }
+            if !stack.as_slice().is_empty() {
+                return Err(ClothError::Invalid("collider BVH exceeded node limit"));
+            }
         }
 
+        let data = ColliderData {
+            positions: pos_copy.into_vec(),
+            triangles: tri_copy.into_vec(),
+            vert_normals: vert_normals.into_vec(),
+            face_normals: face_normals.into_vec(),
+            tri_order: tri_order.into_vec(),
+            nodes: nodes.into_vec(),
+        };
         Ok(Self {
-            positions: pos_copy,
-            triangles: tri_copy,
-            vert_normals,
-            face_normals,
-            tri_order,
-            nodes,
+            snapshot: crate::owned(data, alloc),
             modesty_enabled,
             is_open_sheet: false,
         })
@@ -185,94 +248,112 @@ impl<'a> MeshCollider<'a> {
         positions: &[Vec3],
         triangles: &[[u32; 3]],
         alloc: Alloc<'a>,
-    ) -> Result<Self, AllocFailure> {
+    ) -> Result<Self, ClothError> {
         let mut col = Self::build(positions, triangles, false, alloc)?;
         col.is_open_sheet = true;
         Ok(col)
     }
 
-    /// Exact closest point and angle-weighted signed distance to this mesh (plus optional modesty
-    /// bridge for outer garments).
-    pub fn query(&self, p: Vec3) -> ContactQuery {
-        let mut best_d2 = f64::INFINITY;
-        let mut best_closest = p;
-        let mut best_pseudo = Vec3::new(0.0, 1.0, 0.0);
+    // Guard leaf lookups against accidental crate-internal changes to the snapshot.
+    fn triangle(&self, ti: u32) -> Option<([u32; 3], Vec3, Vec3, Vec3)> {
+        let ids = *self.snapshot.0.triangles.get(idx(ti))?;
+        let [i, j, k] = ids;
+        let point = |id: u32| {
+            let p = *self.snapshot.0.positions.get(idx(id))?;
+            (contact_point_valid(p) && idx(id) < self.snapshot.0.vert_normals.len()).then_some(p)
+        };
+        Some((ids, point(i)?, point(j)?, point(k)?))
+    }
 
-        if !self.nodes.is_empty() {
-            let mut stack = [0u32; 64];
-            let mut sp = 0usize;
-            stack[sp] = 0;
-            sp += 1;
-
-            while sp > 0 {
-                sp -= 1;
-                let ni = stack[sp] as usize;
-                let node = self.nodes[ni];
-                if box_dist_sq(node.bounds, p) >= best_d2 {
-                    continue;
-                }
-                if node.count > 0 {
-                    let s = node.first as usize;
-                    let e = s + node.count as usize;
-                    for &ti in &self.tri_order[s..e] {
-                        let [ia, ib, ic] = self.triangles[ti as usize];
-                        let a = self.positions[ia as usize];
-                        let b = self.positions[ib as usize];
-                        let c = self.positions[ic as usize];
-                        let hit = closest_point_on_triangle(p, a, b, c);
-                        let cp = hit.point;
-                        let diff = p - cp;
-                        let d2 = diff.dot(diff);
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best_closest = cp;
-                            best_pseudo = match hit.region {
-                                TriangleRegion::Face => self.face_normals[ti as usize],
-                                TriangleRegion::VertA => self.vert_normals[ia as usize],
-                                TriangleRegion::VertB => self.vert_normals[ib as usize],
-                                TriangleRegion::VertC => self.vert_normals[ic as usize],
-                                TriangleRegion::EdgeAB => (self.vert_normals[ia as usize] + self.vert_normals[ib as usize]).normalized().unwrap_or(self.face_normals[ti as usize]),
-                                TriangleRegion::EdgeBC => (self.vert_normals[ib as usize] + self.vert_normals[ic as usize]).normalized().unwrap_or(self.face_normals[ti as usize]),
-                                TriangleRegion::EdgeCA => (self.vert_normals[ic as usize] + self.vert_normals[ia as usize]).normalized().unwrap_or(self.face_normals[ti as usize]),
-                            };
-                        }
+    // Visit only candidates strictly closer than the caller's current cutoff.
+    // The median split bounds the pending stack by the depth of the tree.
+    fn visit_nearest(
+        &self,
+        p: Vec3,
+        mut visit: impl FnMut(u32, [u32; 3], ClosestTrianglePoint, f64) -> Option<f64>,
+    ) -> Option<()> {
+        if self.snapshot.0.nodes.is_empty() {
+            return Some(());
+        }
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        let mut cutoff = f64::INFINITY;
+        for _ in 0..self.snapshot.0.nodes.len() {
+            if sp == 0 {
+                break;
+            }
+            sp -= 1;
+            let node = self.snapshot.0.nodes.get(*stack.get(sp)?)?;
+            if box_dist_sq(node.bounds, p) >= cutoff {
+                continue;
+            }
+            if node.count > 0 {
+                let start = idx(node.first);
+                let end = start.checked_add(idx(node.count))?;
+                for &ti in self.snapshot.0.tri_order.get(start..end)? {
+                    let (ids, a, b, c) = self.triangle(ti)?;
+                    let hit = triangle_hit(p, a, b, c);
+                    let diff = p - hit.point;
+                    let d2 = diff.dot(diff);
+                    if d2 < cutoff {
+                        cutoff = visit(ti, ids, hit, d2)?;
                     }
-                } else {
-                    let left = node.first as usize;
-                    let right = left + 1;
-                    let dl = box_dist_sq(self.nodes[left].bounds, p);
-                    let dr = box_dist_sq(self.nodes[right].bounds, p);
-                    if dl < dr {
-                        if dr < best_d2 && sp < 64 {
-                            stack[sp] = right as u32;
-                            sp += 1;
-                        }
-                        if dl < best_d2 && sp < 64 {
-                            stack[sp] = left as u32;
-                            sp += 1;
-                        }
-                    } else {
-                        if dl < best_d2 && sp < 64 {
-                            stack[sp] = left as u32;
-                            sp += 1;
-                        }
-                        if dr < best_d2 && sp < 64 {
-                            stack[sp] = right as u32;
-                            sp += 1;
-                        }
+                }
+            } else {
+                let left = idx(node.first);
+                let right = left.checked_add(1)?;
+                let dl = box_dist_sq(self.snapshot.0.nodes.get(left)?.bounds, p);
+                let dr = box_dist_sq(self.snapshot.0.nodes.get(right)?.bounds, p);
+                // Push farther child first. Visit the right child first on a tie.
+                let children = if dl < dr { [(right, dr), (left, dl)] } else { [(left, dl), (right, dr)] };
+                for (child, distance) in children {
+                    if distance < cutoff {
+                        *stack.get_mut(sp)? = child;
+                        sp += 1;
                     }
                 }
             }
         }
+        (sp == 0).then_some(())
+    }
 
-        let dist = sqrt(best_d2);
+    /// Exact closest point and angle-weighted signed distance to this mesh (plus optional modesty
+    /// bridge for outer garments).
+    pub fn query(&self, p: Vec3) -> ContactQuery {
+        if !contact_point_valid(p) {
+            return ContactQuery::absent(p);
+        }
+        let mut best_d2 = f64::INFINITY;
+        let mut best_closest = p;
+        let mut best_pseudo = Vec3::new(0.0, 1.0, 0.0);
+        let complete = self.visit_nearest(p, |ti, [ia, ib, ic], hit, d2| {
+            let face = *self.snapshot.0.face_normals.get(idx(ti))?;
+            let normal = |id| self.snapshot.0.vert_normals.get(idx(id)).copied();
+            best_pseudo = match hit.region {
+                TriangleRegion::Face => face,
+                TriangleRegion::VertA => normal(ia)?,
+                TriangleRegion::VertB => normal(ib)?,
+                TriangleRegion::VertC => normal(ic)?,
+                TriangleRegion::EdgeAB => (normal(ia)? + normal(ib)?).normalized().unwrap_or(face),
+                TriangleRegion::EdgeBC => (normal(ib)? + normal(ic)?).normalized().unwrap_or(face),
+                TriangleRegion::EdgeCA => (normal(ic)? + normal(ia)?).normalized().unwrap_or(face),
+            };
+            best_d2 = d2;
+            best_closest = hit.point;
+            Some(d2)
+        });
+        if complete.is_none() {
+            return ContactQuery::absent(p);
+        }
+
+        let dist = if best_d2.is_finite() { sqrt(best_d2.max(0.0)) } else { f64::MAX };
         let diff = p - best_closest;
         let dot = diff.dot(best_pseudo);
         let mut sign = if dot < 0.0 { -1.0 } else { 1.0 };
         // A point strictly outside the mesh's root AABB can never be inside the solid
         // (prevents open-top/non-watertight meshes like hollow boots from classifying vertices
         // hovering above the rim as deeply inside).
-        if !self.nodes.is_empty() && box_dist_sq(self.nodes[0].bounds, p) > 0.0 {
+        if self.snapshot.0.nodes.first().is_some_and(|root| box_dist_sq(root.bounds, p) > 0.0) {
             sign = 1.0;
         }
         if self.is_open_sheet {
@@ -308,89 +389,39 @@ impl<'a> MeshCollider<'a> {
 
     /// Find the closest `k` triangles/vertices for skin weight transfer (`k <= 8`).
     pub fn nearest_surface_samples(&self, p: Vec3, out: &mut [(u32, Vec3, [f64; 3], f64)]) -> usize {
-        let cap = out.len();
-        if cap == 0 || self.nodes.is_empty() {
+        let cap = out.len().min(8);
+        if cap == 0 || self.snapshot.0.nodes.is_empty() || !contact_point_valid(p) {
             return 0;
         }
         let mut count = 0usize;
-        let mut worst_d2 = f64::INFINITY;
-
-        let mut stack = [0u32; 64];
-        let mut sp = 0usize;
-        stack[sp] = 0;
-        sp += 1;
-
-        while sp > 0 {
-            sp -= 1;
-            let ni = stack[sp] as usize;
-            let node = self.nodes[ni];
-            if count == cap && box_dist_sq(node.bounds, p) >= worst_d2 {
-                continue;
-            }
-            if node.count > 0 {
-                let s = node.first as usize;
-                let e = s + node.count as usize;
-                for &ti in &self.tri_order[s..e] {
-                    let [ia, ib, ic] = self.triangles[ti as usize];
-                    let a = self.positions[ia as usize];
-                    let b = self.positions[ib as usize];
-                    let c = self.positions[ic as usize];
-                    let cp = closest_point_on_triangle(p, a, b, c).point;
-                    let diff = p - cp;
-                    let d2 = diff.dot(diff);
-                    if count < cap || d2 < worst_d2 {
-                        let bary = barycentric(cp, a, b, c);
-                        if count < cap {
-                            out[count] = (ti, cp, bary, d2);
-                            count += 1;
-                        } else {
-                            // Replace current worst.
-                            let mut wi = 0usize;
-                            for j in 1..cap {
-                                if out[j].3 > out[wi].3 {
-                                    wi = j;
-                                }
-                            }
-                            out[wi] = (ti, cp, bary, d2);
-                        }
-                        if count == cap {
-                            worst_d2 = out[0].3;
-                            for j in 1..cap {
-                                if out[j].3 > worst_d2 {
-                                    worst_d2 = out[j].3;
-                                }
-                            }
-                        }
-                    }
-                }
+        let Some(samples) = out.get_mut(..cap) else { return 0 };
+        let complete = self.visit_nearest(p, |ti, _, hit, d2| {
+            let sample = (ti, hit.point, hit.bary, d2);
+            if count < cap {
+                *samples.get_mut(count)? = sample;
+                count += 1;
             } else {
-                let left = node.first as usize;
-                let right = left + 1;
-                let dl = box_dist_sq(self.nodes[left].bounds, p);
-                let dr = box_dist_sq(self.nodes[right].bounds, p);
-                if dl < dr {
-                    if (count < cap || dr < worst_d2) && sp < 64 {
-                        stack[sp] = right as u32;
-                        sp += 1;
-                    }
-                    if (count < cap || dl < worst_d2) && sp < 64 {
-                        stack[sp] = left as u32;
-                        sp += 1;
-                    }
-                } else {
-                    if (count < cap || dl < worst_d2) && sp < 64 {
-                        stack[sp] = left as u32;
-                        sp += 1;
-                    }
-                    if (count < cap || dr < worst_d2) && sp < 64 {
-                        stack[sp] = right as u32;
-                        sp += 1;
+                // Replace the first worst sample on ties.
+                let (mut worst, others) = samples.split_first_mut()?;
+                for other in others {
+                    if other.3 > worst.3 {
+                        worst = other;
                     }
                 }
+                *worst = sample;
             }
+            Some(if count < cap {
+                f64::INFINITY
+            } else {
+                samples.iter().map(|s| s.3).fold(0.0, f64::max)
+            })
+        });
+        if complete.is_none() {
+            return 0;
         }
         // Sort deterministically by (d2, tri_idx).
-        out[..count].sort_unstable_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.0.cmp(&b.0)));
+        let Some(filled) = samples.get_mut(..count) else { return 0 };
+        filled.sort_unstable_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.0.cmp(&b.0)));
         count
     }
 }
@@ -406,15 +437,17 @@ pub struct UnifiedCollider<'a, 'm> {
 }
 
 impl<'a, 'm> UnifiedCollider<'a, 'm> {
-    pub fn query(&self, p: Vec3, cad_scratch: &mut Scratch<'_>) -> ContactQuery {
-        let mut best = ContactQuery {
-            signed_dist: f64::INFINITY,
-            closest: p,
-            normal: Vec3::new(0.0, 1.0, 0.0),
-        };
-        for (idx, m) in self.meshes.iter().enumerate() {
+    pub fn query(&self, p: Vec3, cad_scratch: &mut Scratch<'_>) -> Result<ContactQuery, AllocFailure> {
+        let mut best = ContactQuery::absent(p);
+        if !contact_point_valid(p) {
+            return Ok(best);
+        }
+        for (i, m) in self.meshes.iter().enumerate() {
             let mut q = m.query(p);
-            let off = self.mesh_offsets.get(idx).copied().unwrap_or(0.0);
+            let off = self.mesh_offsets.get(i).copied().unwrap_or(0.0);
+            if !(off.abs() <= 1e60) {
+                return Ok(ContactQuery::absent(p));
+            }
             q.signed_dist -= off;
             q.closest = q.closest + q.normal * off;
             if q.signed_dist < best.signed_dist {
@@ -422,14 +455,18 @@ impl<'a, 'm> UnifiedCollider<'a, 'm> {
             }
         }
         for tape in self.cad_tapes.iter() {
-            let d = eval_point(tape, p, cad_scratch);
-            if d < best.signed_dist {
-                let (_, g) = eval_grad(tape, p, cad_scratch);
-                let n = g.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+            let d = eval_point(tape, p, cad_scratch)?;
+            if d.abs() <= 1e60 && d < best.signed_dist {
+                let (_, g) = eval_grad(tape, p, cad_scratch)?;
+                let n = if contact_point_valid(g) {
+                    g.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0))
+                } else {
+                    Vec3::new(0.0, 1.0, 0.0)
+                };
                 best = ContactQuery { signed_dist: d, closest: p - n * d, normal: n };
             }
         }
-        best
+        Ok(best)
     }
 }
 
@@ -492,12 +529,13 @@ fn axis_val(v: Vec3, axis: usize) -> f64 {
     }
 }
 
-fn range_bounds(order: &[u32], boxes: &[Aabb3], start: usize, end: usize) -> Aabb3 {
-    let mut b = boxes[order[start] as usize];
-    for &ti in &order[start + 1..end] {
-        b = b.union(&boxes[ti as usize]);
+fn range_bounds(order: &[u32], boxes: &[Aabb3], start: usize, end: usize) -> Result<Aabb3, ClothError> {
+    let (&first, rest) = order.get(start..end).and_then(|ids| ids.split_first()).ok_or(INVALID_BVH)?;
+    let mut bounds = *boxes.get(idx(first)).ok_or(INVALID_BVH)?;
+    for &ti in rest {
+        bounds = bounds.union(boxes.get(idx(ti)).ok_or(INVALID_BVH)?);
     }
-    b
+    Ok(bounds)
 }
 
 #[inline]
@@ -506,24 +544,4 @@ fn box_dist_sq(b: Aabb3, p: Vec3) -> f64 {
     let dy = if p.y < b.lo.y { b.lo.y - p.y } else if p.y > b.hi.y { p.y - b.hi.y } else { 0.0 };
     let dz = if p.z < b.lo.z { b.lo.z - p.z } else if p.z > b.hi.z { p.z - b.hi.z } else { 0.0 };
     dx * dx + dy * dy + dz * dz
-}
-
-fn barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> [f64; 3] {
-    let v0 = b - a;
-    let v1 = c - a;
-    let v2 = p - a;
-    let d00 = v0.dot(v0);
-    let d01 = v0.dot(v1);
-    let d11 = v1.dot(v1);
-    let d20 = v2.dot(v0);
-    let d21 = v2.dot(v1);
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() <= 1e-18 {
-        return [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0];
-    }
-    let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
-    let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
-    let u = (1.0 - v - w).clamp(0.0, 1.0);
-    let s = u + v + w;
-    if s > 1e-12 { [u / s, v / s, w / s] } else { [1.0 / 3.0; 3] }
 }

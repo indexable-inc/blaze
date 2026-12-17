@@ -96,9 +96,7 @@ impl ReplayableState for LedgerState {
             }
         }
 
-        if let Some(bug_seq) = self.plant_bug_at_seq
-            && seq.as_u64() == bug_seq
-        {
+        if self.plant_bug_at_seq == Some(seq.as_u64()) {
             self.balance = -42_000;
             self.fault_code = 73;
             return StepOutcome::Trapped { code: 73 };
@@ -179,7 +177,17 @@ fn bzrl01_roundtrip_all_variants_and_sealed_trailer() {
     let table = format_events_tab::<4096>(&verified, EventSeq::ZERO, None, 16).expect("events tab");
     assert!(!table.is_truncated());
     assert!(table.as_str().contains("[[seq kind detail payload_bytes chain_prefix];"));
+    assert!(table.as_str().contains("\"head=0x737465702d626163\""));
     assert!(table.as_str().contains("PanicMarker"));
+}
+
+#[test]
+fn bundle_signing_message_preserves_wire_order() {
+    let msg = crate::bundle_signing_message(&[0xaa; 32], &[0xbb; 32], 0x0102_0304_0506_0708);
+    assert!(msg.starts_with(b"blaze-replay-bundle-v01\0"));
+    assert_eq!(msg.get(24..56), Some([0xaa; 32].as_slice()));
+    assert_eq!(msg.get(56..88), Some([0xbb; 32].as_slice()));
+    assert!(msg.ends_with(&[8, 7, 6, 5, 4, 3, 2, 1]));
 }
 
 #[test]
@@ -205,7 +213,7 @@ fn bzrl01_rejects_every_single_bit_corruption_and_truncation() {
     }
 
     // Truncating a sealed bundle at ANY prefix shorter than raw.len() must either fail verification
-    // or lack the required trailer (only exact events_end_offset looks like an unsealed prefix).
+    // or lack the required trailer (any whole-event prefix looks like an unsealed stream).
     for prefix_len in 0..raw.len() {
         let verified_sealed = match ReplayReader::verify_all(&raw[..prefix_len]) {
             Ok(v) => v.trailer().is_some(),
@@ -222,6 +230,77 @@ fn bzrl01_rejects_every_single_bit_corruption_and_truncation() {
         ReplayReader::verify_all(with_extra.as_slice()),
         Err(ReplayError::TrailingBytes { extra: 1 })
     );
+}
+
+#[test]
+fn recorder_refuses_invalid_flags_and_incomplete_signed_logs() {
+    let unknown = crate::LogHeader::with_flags(!crate::KNOWN_HEADER_FLAGS, 0, [0; 32]);
+    assert!(matches!(
+        ReplayRecorder::with_header(FixedLogBuf::<256>::new(), unknown),
+        Err(ReplayError::UnknownHeaderFlags { .. })
+    ));
+
+    let header = crate::LogHeader::with_flags(crate::FLAG_SIGNED, 0, [0; 32]);
+    let mut rec = ReplayRecorder::with_header(FixedLogBuf::<256>::new(), header).expect("header");
+    rec.record(&BoundaryEvent::ClockTick { mono_ns: 1 }).expect("event");
+    let buf = rec.into_sink();
+    assert_eq!(ReplayReader::verify_all(buf.as_slice()), Err(ReplayError::UnexpectedSigner));
+}
+
+#[test]
+fn partial_record_and_trailer_writes_close_the_stream() {
+    // Only the first four bytes of a record or trailer fit after the header.
+    for trailer in [false, true] {
+        let mut rec = ReplayRecorder::new(FixedLogBuf::<60>::new(), 0, [0; 32]).expect("init");
+        let tick = BoundaryEvent::ClockTick { mono_ns: 42 };
+        if trailer {
+            assert!(matches!(rec.seal(), Err(ReplayError::SinkFull { .. })));
+        } else {
+            assert!(matches!(rec.record(&tick), Err(ReplayError::SinkFull { .. })));
+        }
+        assert_eq!(rec.event_count(), 0);
+        assert!(!rec.is_sealed());
+        assert_eq!(rec.record(&tick), Err(ReplayError::RecorderPoisoned));
+        assert_eq!(rec.seal(), Err(ReplayError::RecorderPoisoned));
+        assert!(ReplayReader::verify_all(rec.sink().as_slice()).is_err());
+    }
+}
+
+#[test]
+fn checkpoint_must_be_a_frame_boundary_and_preserve_the_trailer() {
+    let mut rec = ReplayRecorder::new(FixedLogBuf::<512>::new(), 0, [0; 32]).expect("init");
+    // Imitate a preceding chain hash, body length and next sequence inside user bytes.
+    let mut payload = [0u8; 44];
+    payload[32..36].copy_from_slice(&9u32.to_le_bytes());
+    payload[36..].copy_from_slice(&1u64.to_le_bytes());
+    rec.record(&BoundaryEvent::UserInput { bytes: &payload }).expect("input");
+    let offset = rec.bytes_written();
+    let hash = rec.chain_hash();
+    rec.record(&BoundaryEvent::ClockTick { mono_ns: 1 }).expect("clock");
+    rec.seal().expect("seal");
+    let buf = rec.into_sink();
+    let log = ReplayReader::verify_all(buf.as_slice()).expect("verify");
+    let fake = crate::HEADER_LEN + 12 + 5 + 32;
+    assert!(log.reader_at(fake, 1, [0; 32]).is_err());
+    assert!(log.reader_at(offset, 1, hash).is_ok());
+    let mut end = log.reader_at(log.events_end_offset(), 2, log.final_chain_hash()).expect("end");
+    assert!(end.next_event().expect("eof").is_none());
+    assert_eq!(end.trailer(), log.trailer());
+}
+
+#[test]
+fn reverse_until_finds_reentry_between_checkpoints() {
+    let mut rec = ReplayRecorder::new(FixedLogBuf::<256>::new(), 0, [0; 32]).expect("init");
+    rec.record(&BoundaryEvent::ClockTick { mono_ns: 1 }).expect("first");
+    rec.record(&BoundaryEvent::ClockTick { mono_ns: 2 }).expect("second");
+    let buf = rec.into_sink();
+    let log = ReplayReader::verify_all(buf.as_slice()).expect("verify");
+    let mut engine: ReplayEngine<'_, LedgerState, 4> =
+        ReplayEngine::with_config(log, LedgerState::new(None), ReplayConfig::new(8));
+    engine.replay_all().expect("replay");
+    let hit = engine.reverse_until(|s| s.events_seen != 1).expect("reverse");
+    assert_eq!(hit, Some(EventSeq(1)));
+    assert_eq!(engine.state().events_seen, 2);
 }
 
 #[test]
@@ -364,6 +443,16 @@ fn planted_bug_at_event_73_full_time_travel_and_bisect() {
     assert!(timeline.as_str().contains("total_events: 120"));
     assert!(timeline.as_str().contains("current_chain_hash:"));
     assert!(timeline.as_str().contains("checkpoints: [[applied byte_offset outcome state_digest_prefix];"));
+
+    // A singleton interval has only one distinct endpoint to probe.
+    let mut first = clean_digests[0];
+    first[0] ^= 1;
+    let report = engine
+        .bisect_divergence_with(EventSeq::ZERO, |_| first)
+        .expect("singleton interval")
+        .expect("first digest differs");
+    assert_eq!(report.seq, EventSeq::ZERO);
+    assert_eq!(report.probes, 1);
 }
 
 #[test]
@@ -415,6 +504,33 @@ fn run_deterministic_actor_workload<E: ClockProvider + RngProvider>(env: &mut E)
 }
 
 #[test]
+fn sealed_recorder_rejects_receive_before_consuming_live_input() {
+    let mut rec = ReplayRecorder::new(FixedLogBuf::<256>::new(), 0, [0; 32]).expect("init");
+    rec.seal().expect("seal");
+    let mut env = ReplayEnv::recording(SyntheticClock::new(0, 1), SeededRng::new(1), &mut rec);
+    let mut called = false;
+    let mut out = [0u8; 1];
+    let result = env.net_recv(
+        |_| {
+            called = true;
+            Ok((7, 0))
+        },
+        &mut out,
+    );
+    assert_eq!(result, Err(ReplayError::RecorderSealed));
+    assert!(!called);
+}
+
+#[test]
+fn truncated_tab_keeps_only_the_contiguous_utf8_prefix() {
+    let mut tab = crate::TabBuf::<2>::new();
+    tab.push_str("aé");
+    tab.push_byte(b'x');
+    assert!(tab.is_truncated());
+    assert_eq!(tab.as_str(), "a");
+}
+
+#[test]
 fn adapters_record_and_replay_zero_code_changes_and_divergence_detection() {
     let mut recorder =
         ReplayRecorder::new(FixedLogBuf::<4096>::new(), 42, blaze_blake3::hash(b"actor-workload"))
@@ -458,6 +574,19 @@ fn adapters_record_and_replay_zero_code_changes_and_divergence_detection() {
         );
     }
     assert_eq!(bad_reader.next_seq(), EventSeq::ZERO);
+    {
+        let mut env: ReplayEnv<'_, '_, SyntheticClock, SeededRng, FixedLogBuf<4096>> =
+            ReplayEnv::replaying(&mut bad_reader);
+        assert_eq!(env.now_mono_ns(), Ok(500));
+        let mut short = [0xAB; 4];
+        assert_eq!(
+            env.fill_bytes(&mut short),
+            Err(ReplayError::PayloadLengthMismatch { seq: EventSeq(1), expected: 4, found: 8 })
+        );
+        assert_eq!(short, [0xAB; 4]);
+        assert_eq!(env.next_u64(), SeededRng::new(0x1122_3344_5566_7788).next_u64());
+    }
+    assert_eq!(bad_reader.next_seq(), EventSeq(2));
 
     // Standalone ReplayClock round-trip.
     let mut clk_rec =

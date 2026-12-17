@@ -24,18 +24,21 @@ pub struct FrecencyEntry {
 impl FrecencyEntry {
     /// Zoxide-style recency-weighted frecency score at `now_ns`.
     pub fn frecency(&self, now_ns: i64) -> f64 {
-        let age_ns = now_ns.saturating_sub(self.last_ns).max(0) as f64;
-        let age_hours = age_ns / 3_600_000_000_000.0;
-        let recency = if age_hours < 1.0 {
+        let age_hours = now_ns.saturating_sub(self.last_ns).max(0) / 3_600_000_000_000;
+        let recency = if age_hours < 1 {
             4.0
-        } else if age_hours < 24.0 {
+        } else if age_hours < 24 {
             2.0
-        } else if age_hours < 168.0 {
+        } else if age_hours < 168 {
             0.5
         } else {
             0.25
         };
-        (self.visits.max(1) as f64) * recency
+        // Preserve the full counter range. Only the final sum needs rounding.
+        let [a, b, c, d, e, f, g, h] = self.visits.max(1).to_le_bytes();
+        let lo = u32::from_le_bytes([a, b, c, d]);
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) * recency
     }
 }
 
@@ -73,12 +76,20 @@ impl FrecencyStore {
 
         let dir = PathBuf::from(home).join(".local/share/blaze-shell");
         let path = dir.join("zoxide.jsonl");
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(raw) = fs::read_to_string(&path) {
-            for line in raw.lines() {
-                if let Some(entry) = parse_jsonl(line) {
-                    self.join_entry(entry);
+        if let Err(error) = fs::create_dir_all(&dir) {
+            let _ = writeln!(std::io::stderr(), "blaze-shell: cannot create {}: {error}", dir.display());
+        }
+        match crate::prompt::read_text_limited(&path, 32 * 1024 * 1024) {
+            Ok(raw) => {
+                for line in raw.lines() {
+                    if let Some(entry) = parse_jsonl(line) {
+                        self.join_entry(entry);
+                    }
                 }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "blaze-shell: cannot read {}: {error}", path.display());
             }
         }
         self.store_file = Some(path);
@@ -91,7 +102,7 @@ impl FrecencyStore {
             PathBuf::from(home).join(".local/share/zoxide/db.zo"),
         ];
         for path in candidates {
-            if let Ok(bytes) = fs::read(&path) {
+            if let Ok(bytes) = crate::prompt::read_limited(&path, 32 * 1024 * 1024) {
                 for entry in parse_zoxide_db_v3(&bytes, local_host) {
                     self.join_entry(entry);
                 }
@@ -114,9 +125,10 @@ impl FrecencyStore {
         });
         entry.visits = entry.visits.saturating_add(1);
         entry.last_ns = entry.last_ns.max(now_ns);
-        let snap = entry.clone();
         if let Some(file) = &self.store_file {
-            append_jsonl(file, &snap);
+            if let Err(error) = append_jsonl(file, entry) {
+                eprintln!("cannot append directory visit to {}: {error}", file.display());
+            }
         }
     }
 
@@ -181,8 +193,9 @@ impl FrecencyStore {
                     if anc_str.is_empty() || anc_str == "/" {
                         break;
                     }
-                    if let Some(name) = anc.file_name().and_then(|n| n.to_str())
-                        && name.to_ascii_lowercase().contains(last_tok.as_str())
+                    if anc.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name.to_ascii_lowercase().contains(last_tok.as_str()))
                         && anc.is_dir()
                     {
                         ancestors.push(FrecencyEntry {
@@ -220,7 +233,7 @@ impl FrecencyStore {
                 let mut cursor = 0usize;
                 let mut all_ok = true;
                 for (ti, tok) in tokens.iter().enumerate() {
-                    if let Some(pos) = hay_full[cursor..].find(tok.as_str()) {
+                    if let Some(pos) = hay_full.get(cursor..).and_then(|tail| tail.find(tok.as_str())) {
                         cursor += pos + tok.len();
                         if ti + 1 == tokens.len() {
                             if leaf == tok.as_str() {
@@ -266,11 +279,7 @@ impl FrecencyStore {
         // jumps to `/Volumes/Projects` instead of `/Volumes/Projects/blaze`!
         scored.sort_by(|(ta, a), (tb, b)| {
             tb.cmp(ta)
-                .then_with(|| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(core::cmp::Ordering::Equal)
-                })
+                .then_with(|| b.score.total_cmp(&a.score))
                 .then_with(|| a.path.len().cmp(&b.path.len()))
                 .then_with(|| a.path.cmp(&b.path))
         });
@@ -282,66 +291,42 @@ impl FrecencyStore {
 /// Decode zoxide's native bincode v3 database (`db.zo`) directly with zero subprocesses:
 /// `[u32 version == 3][u64 count]([u64 path_len][utf8 path][f64 rank][i64 last_accessed_secs])*`.
 pub fn parse_zoxide_db_v3(bytes: &[u8], host: &str) -> Vec<FrecencyEntry> {
+    use std::io::Read;
+
     let mut out = Vec::new();
-    if bytes.len() < 12 || host.is_empty() {
+    let mut input = bytes;
+    let mut version = [0; 4];
+    let mut word = [0; 8];
+    if host.is_empty()
+        || input.read_exact(&mut version).is_err()
+        || u32::from_le_bytes(version) != 3
+        || input.read_exact(&mut word).is_err()
+    {
         return out;
     }
-    let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    if version != 3 {
-        return out;
-    }
-    let count = u64::from_le_bytes([
-        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
-    ])
-    .min(20_000) as usize;
-    let mut pos = 12usize;
+    let count = u64::from_le_bytes(word).min(20_000);
     for _ in 0..count {
-        if pos + 8 > bytes.len() {
+        if input.read_exact(&mut word).is_err() {
             break;
         }
-        let len = u64::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
-        pos += 8;
-        if len > 4096 || pos + len + 16 > bytes.len() {
+        let Ok(len) = usize::try_from(u64::from_le_bytes(word)) else { break };
+        if len > 4096 {
             break;
         }
-        let path_bytes = &bytes[pos..pos + len];
-        pos += len;
-        let rank = f64::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]);
-        pos += 8;
-        let last_secs = i64::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]);
-        pos += 8;
+        let Some(path_bytes) = input.get(..len) else { break };
+        let Some(tail) = input.get(len..) else { break };
+        input = tail;
+        let mut rank_bytes = [0; 8];
+        if input.read_exact(&mut rank_bytes).is_err() || input.read_exact(&mut word).is_err() {
+            break;
+        }
+        let rank = f64::from_le_bytes(rank_bytes);
+        let last_secs = i64::from_le_bytes(word);
         if let Ok(path_str) = core::str::from_utf8(path_bytes) {
             let clean = normalize_dir(path_str);
             if !clean.is_empty() {
                 let visits = if rank.is_finite() && rank > 0.0 {
-                    rank.ceil().min(1_000_000.0) as u64
+                    u64::try_from(crate::pixel_count(rank.ceil().min(1_000_000.0))).unwrap_or(1_000_000)
                 } else {
                     1
                 };
@@ -412,7 +397,7 @@ pub fn detect_local_hostname() -> String {
             .nodename
             .iter()
             .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
+            .map(|&c| u8::from_ne_bytes(c.to_ne_bytes()))
             .collect();
         #[cfg(target_os = "linux")]
         let bytes: Vec<u8> = uts
@@ -436,55 +421,38 @@ pub fn detect_local_hostname() -> String {
 }
 
 fn normalize_dir(path: &str) -> String {
-    let t = path.trim();
-    if t == "/" {
+    let clean = path.trim_end_matches('/');
+    if clean.is_empty() && !path.is_empty() {
         "/".to_owned()
     } else {
-        t.trim_end_matches('/').to_owned()
+        clean.to_owned()
     }
 }
 
-fn append_jsonl(path: &Path, e: &FrecencyEntry) {
-    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) else {
-        return;
+fn append_jsonl(path: &Path, e: &FrecencyEntry) -> std::io::Result<()> {
+    let quote = |s: &str| {
+        blaze_json::to_string_of_in(s, blaze_json::WriteOptions::COMPACT, Alloc::global())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
     };
-    let esc = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-    };
-    let _ = writeln!(
-        f,
-        r#"{{"host":"{}","path":"{}","visits":{},"last_ns":{}}}"#,
-        esc(&e.host),
-        esc(&e.path),
+    let line = format!(
+        "{{\"host\":{},\"path\":{},\"visits\":{},\"last_ns\":{}}}\n",
+        quote(&e.host)?.as_str(),
+        quote(&e.path)?.as_str(),
         e.visits,
         e.last_ns,
     );
+    OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
 }
 
 fn parse_jsonl(line: &str) -> Option<FrecencyEntry> {
     let alloc = Alloc::global();
     let val = blaze_json::read_in(line.as_bytes(), blaze_json::Limits::SHIPPED, alloc).ok()?;
-    let blaze_data::Value::Map(ref map) = val else {
-        return None;
-    };
-    let mut host = String::new();
-    let mut path = String::new();
-    let mut visits = 0u64;
-    let mut last_ns = 0i64;
-    for (k, v) in map.iter() {
-        match (k, v) {
-            ("host", blaze_data::Value::Text(s)) => host = s.as_str().to_owned(),
-            ("path", blaze_data::Value::Text(s)) => path = s.as_str().to_owned(),
-            ("visits", blaze_data::Value::Int(n)) => visits = n.as_i64().unwrap_or(0).max(0) as u64,
-            ("last_ns", blaze_data::Value::Int(n)) => last_ns = n.as_i64().unwrap_or(0),
-            _ => {}
-        }
-    }
+    let host = val.get("host")?.as_str()?.to_owned();
+    let path = val.get("path")?.as_str()?.to_owned();
     if host.is_empty() || path.is_empty() {
         return None;
     }
+    let visits = val.get("visits").and_then(|n| n.as_u64()).unwrap_or(0);
+    let last_ns = val.get("last_ns").and_then(|n| n.as_i64()).unwrap_or(0);
     Some(FrecencyEntry { host, path, visits, last_ns })
 }

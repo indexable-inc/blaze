@@ -44,6 +44,11 @@ impl<'t> Library<'t> {
         let of = self.inputs;
         Inputs {
             texts: Texts { user: user.files, packs: Shared::Borrowed(&of.texts.packs), arena: of.texts.arena },
+            program_cfg: if user.panic == of.user.panic {
+                Shared::Borrowed(&of.program_cfg)
+            } else {
+                Shared::Owned(of.tc.program_cfg(user.panic))
+            },
             features: Shared::Borrowed(&of.features),
             cfgs: Shared::Borrowed(&of.cfgs),
             deps: Shared::Borrowed(&of.deps),

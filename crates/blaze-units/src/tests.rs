@@ -3,7 +3,7 @@
 //! - every unit constructor rounds to the nearest grid point: the value read back is within
 //!   half a grid step of the argument, judged in f64 with the conversion's own rounding allowed
 //!   (a planted truncation is caught);
-//! - the algebra of exact quantities is integer algebra: sums commute and associate, `(a + b) -
+//! - within range, exact quantities follow integer algebra: sums commute and associate, `(a + b) -
 //!   b == a`, scaling by 1 is the identity, `Length / Length` of a multiple is the factor;
 //! - `Length::mm(0.1) + Length::mm(0.2) == Length::mm(0.3)`, and the common angles are exact;
 //! - products and quotients agree with the base-unit arithmetic;
@@ -17,22 +17,17 @@
 //! harness can take it when one does.
 
 use core::fmt;
-use std::string::String as StdString;
 
-use blaze_own::{Alloc, String};
+use blaze_own::FixedString;
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 use blaze_text::Writes;
 
 use crate::{Angle, Area, Bytes, Count, Counted, Density, Length, Mass, Nanos, Resident, UnitsPlant, Volume, Wall};
 
-fn heap() -> Alloc<'static> {
-    blaze_own::testing::heap().alloc()
-}
-
-fn shown<T: blaze_text::Show>(x: &T) -> StdString {
-    let mut s = String::new_in(heap());
+fn shown<T: blaze_text::Show>(x: &T) -> FixedString<64> {
+    let mut s = FixedString::new();
     s.show(x);
-    StdString::from(s.as_str())
+    s
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,13 +58,13 @@ fn round_trip(tape: &Tape, plant: impl Planted<UnitsPlant>) -> Result<(), Broken
     // A whole number of nanometres plus a drawn fraction, in millimetres.
     let whole = tape.int_in(-1_000_000_000_000i64..=1_000_000_000_000, "nm");
     let frac = tape.f64_in(0.0..=0.999, "fraction");
-    let x = (whole as f64 + frac) / 1e6;
+    let x = (crate::exact::from_grid(whole, 1) + frac) / 1e6;
     let l: Length = Length::mm_with(x, plant);
     // The exact distance |x * 10^6 - nm| is at most 1/2; x * 10^6 is computed with one rounding,
     // so allow one ulp of it.
     let scaled = x * 1e6;
     let slack = 0.5 + scaled.abs() * f64::EPSILON;
-    if (scaled - l.as_nm() as f64).abs() > slack {
+    if (scaled - crate::exact::from_grid(l.as_nm(), 1)).abs() > slack {
         return Err(Broken::Oracle(UnitsBroken::OffGrid { x, got_nm: l.as_nm() }));
     }
     Ok(())
@@ -160,12 +155,86 @@ impl Counted for Cells {
 
 #[test]
 fn printing_picks_the_unit() {
-    assert_eq!(shown(&Length::<crate::Plain>::mm(2.0)), "2 mm");
-    assert_eq!(shown(&Length::<crate::Plain>::m(1.4)), "1.4 m");
-    assert_eq!(shown(&Length::<crate::Plain>::nm(-250)), "-250 nm");
-    assert_eq!(shown(&Length::<crate::Plain>::mm(-0.0125)), "-12.5 µm");
-    assert_eq!(shown(&Angle::<crate::Plain>::degrees(45.0)), "45°");
-    assert_eq!(shown(&Mass::<crate::Plain>::kg(1500.0)), "1.5 t");
-    assert_eq!(shown(&Nanos::<Wall>::new(12_500_000)), "12.5ms");
-    assert_eq!(shown(&Count::<Cells>::new(12)), "12 cells");
+    assert_eq!(shown(&Length::<crate::Plain>::mm(2.0)).text(), Ok("2 mm"));
+    assert_eq!(shown(&Length::<crate::Plain>::m(1.4)).text(), Ok("1.4 m"));
+    assert_eq!(shown(&Length::<crate::Plain>::nm(-250)).text(), Ok("-250 nm"));
+    assert_eq!(shown(&Length::<crate::Plain>::mm(-0.0125)).text(), Ok("-12.5 µm"));
+    assert_eq!(shown(&Angle::<crate::Plain>::degrees(45.0)).text(), Ok("45°"));
+    assert_eq!(shown(&Mass::<crate::Plain>::kg(1500.0)).text(), Ok("1.5 t"));
+    assert_eq!(shown(&Nanos::<Wall>::new(12_500_000)).text(), Ok("12.5ms"));
+    assert_eq!(shown(&Count::<Cells>::new(12)).text(), Ok("12 cells"));
+}
+
+#[test]
+fn large_grid_accessors_round_the_quotient_once() {
+    // These exact decimal quotients all round differently if the count is rounded first.
+    let count = 9_007_200_000_000_243;
+    let length: Length = Length::nm(count);
+    let angle: Angle = Angle::microarcsec(-count);
+    assert_eq!(length.as_um(), 9_007_200_000_000.243);
+    assert_eq!(length.as_mm(), 9_007_200_000.000_243);
+    assert_eq!(length.as_m(), 9_007_200.000_000_243);
+    assert_eq!(angle.as_degrees(), -2_502_000.000_000_067_5);
+    assert_eq!(angle.as_turns(), -6_950.000_000_000_187_5);
+
+    let base = (1i64 << 52) * 1000;
+    assert_eq!(Length::<crate::Plain>::nm(base + 500).as_um(), 4_503_599_627_370_496.0);
+    assert_eq!(Length::<crate::Plain>::nm(base + 1500).as_um(), 4_503_599_627_370_498.0);
+    assert_eq!(Length::<crate::Plain>::nm(i64::MIN).as_um(), -9_223_372_036_854_775_808.0 / 1000.0);
+}
+
+#[test]
+fn grid_scaling_rounds_only_once_across_the_signed_range() {
+    for n in [i64::MIN, i64::MAX, (1i64 << 53) + 1, -(1i64 << 53) - 1] {
+        let length: Length = Length::nm(n);
+        let angle: Angle = Angle::microarcsec(n);
+        assert_eq!(length * 1.0, length);
+        assert_eq!(length / 1.0, length);
+        assert_eq!(angle * 1.0, angle);
+    }
+    let odd: Length = Length::nm((1i64 << 53) + 1);
+    let half: Length = Length::nm((1i64 << 52) + 1);
+    assert_eq!(odd * -0.5, -half);
+    assert_eq!(-odd / -2.0, half);
+    assert_eq!(odd * f64::from_bits(1), Length::ZERO);
+    assert_eq!(odd / f64::MAX, Length::ZERO);
+    assert_eq!(Length::<crate::Plain>::mm(9_007_199_254_741.0).as_nm(), 9_007_199_254_741_000_000);
+    assert_eq!(Angle::<crate::Plain>::radians(core::f64::consts::FRAC_PI_2), Angle::turns(0.25));
+}
+
+#[test]
+fn positive_grid_overflow_saturates() {
+    let min: Length = Length::nm(i64::MIN);
+    assert_eq!(min / -1.0, Length::nm(i64::MAX));
+    assert_eq!(-min, Length::nm(i64::MAX));
+    assert_eq!(min.abs(), Length::nm(i64::MAX));
+}
+
+#[test]
+fn infinite_grid_divisor_gives_zero() {
+    assert_eq!(Length::<crate::Plain>::nm(1) / f64::INFINITY, Length::ZERO);
+}
+
+#[test]
+fn signed_zero_grid_divisor_selects_the_endpoint_except_for_zero() {
+    let one: Length = Length::nm(1);
+    assert_eq!(one / -0.0, Length::nm(i64::MIN));
+    assert_eq!(-one / -0.0, Length::nm(i64::MAX));
+    assert_eq!(Length::<crate::Plain>::ZERO / -0.0, Length::ZERO);
+}
+
+#[test]
+fn exceptional_derived_results_stay_finite() {
+    let mass: Mass = Mass::kg(2.0);
+    assert_eq!(mass / f64::NEG_INFINITY, Mass::ZERO);
+    assert_eq!(mass / -0.0, Mass::kg(f64::MIN));
+    assert_eq!(mass * f64::INFINITY, Mass::kg(f64::MAX));
+    assert_eq!(mass * f64::NAN, Mass::ZERO);
+}
+
+#[test]
+fn printing_preserves_small_nonzero_magnitudes() {
+    assert_eq!(shown(&Area::<crate::Plain>::m2(0.0001)).text(), Ok("100 mm²"));
+    assert_eq!(shown(&Angle::<crate::Plain>::microarcsec(-1)).text(), Ok("-1 µas"));
+    assert!(matches!(shown(&Mass::<crate::Plain>::kg(1e-10)).text(), Ok(text) if text != "0 g"));
 }

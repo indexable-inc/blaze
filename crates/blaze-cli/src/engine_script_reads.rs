@@ -147,7 +147,12 @@ impl ReadKind {
     }
 
     fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::File => 0,
+            Self::Listing => 1,
+            Self::Stat => 2,
+            Self::Git => 3,
+        }
     }
 }
 
@@ -335,7 +340,7 @@ pub(crate) fn collect_reads<'s>(reads: impl Iterator<Item = (&'s str, Option<Con
     for (at, (subject, digest)) in reads.enumerate() {
         check_count(at, subject, alloc)?;
         let (kind, path) = observed(subject, digest, alloc)?;
-        if kind == ReadKind::Git && path.split_once('\n').is_none_or(|(_, command)| reads_status(command)) {
+        if kind == ReadKind::Git && path.split_once('\n').map_or(true, |(_, command)| reads_status(command)) {
             #[cfg(test)]
             if plant == ReadsPlant::StatusAlwaysOwed && path.contains('\n') {
                 return Err(NoCell::NoStatusView { subject: Subject::from_str_in(subject, alloc) });
@@ -388,7 +393,7 @@ pub(crate) fn cell_name(kind: ReadKind, path: &str) -> Name {
 /// moves exactly when the answer does (rule 21).
 pub(crate) fn source(kind: ReadKind, path: &str, answer: ContentId) -> ContentId {
     let mut h = blaze_ids::Hasher::new(SOURCE_DOMAIN);
-    h.update(&[kind.byte()]).update(&(path.len() as u64).to_le_bytes()).update(path.as_bytes()).update(&answer.0);
+    h.update(&[kind.byte()]).update(&bstd::int::Cast::<usize, u64>::widen(path.len()).to_le_bytes()).update(path.as_bytes()).update(&answer.0);
     h.finish()
 }
 
@@ -546,7 +551,7 @@ pub(crate) fn now(
         true => None,
         false => crate::sweep::stat_checkout_entry(cx, root, path)?,
     };
-    let is_dir = path.is_empty() || meta.as_ref().is_some_and(|meta| meta.dir);
+    let is_dir = path.is_empty() || meta.as_ref().map_or(false, |meta| meta.dir);
     if !path.is_empty() && meta.is_none() {
         return Ok((0, None, NONE));
     }
@@ -556,7 +561,7 @@ pub(crate) fn now(
     });
     let proven = match (stamp, old) {
         (Some(now), Some((Some(was), id))) if now == was && id != NONE && id != NOT_A_FILE && id != NOT_A_FOLDER => Some(id),
-        _ => None,
+        (None, _) | (Some(_), None) | (Some(_), Some(_)) => None,
     };
     match (kind, proven) {
         // Answered above, before any stat of its rest (which is no path).
@@ -649,7 +654,8 @@ fn listing(cx: &Cx, root: &Dir<ReadWrite>, path: &str, frame: &Frame) -> Result<
             None => return Ok(NONE),
         },
     };
-    let mut entries: blaze_own::Vec<(&str, bool), &Frame> = blaze_own::Vec::with_capacity_in(listed.len(), frame);
+    let erased = blaze_own::Erased::new(frame);
+    let mut entries = with alloc = erased.handle() { Scratch::with_capacity(listed.len()) };
     let mut joined = blaze_own::String::new_in(frame);
     for i in 0..listed.len() {
         let name = listed.name(i);
@@ -665,10 +671,10 @@ fn listing(cx: &Cx, root: &Dir<ReadWrite>, path: &str, frame: &Frame) -> Result<
                     joined.push('/');
                 }
                 joined.push_str(name);
-                root.stat(cx, &Path::new(joined.as_str())?)?.is_some_and(|meta| meta.dir)
+                root.stat(cx, &Path::new(joined.as_str())?)?.map_or(false, |meta| meta.dir)
             }
         };
-        entries.push((name, is_dir));
+        with alloc = erased.handle() { entries.push((name, is_dir)); }
     }
     Ok(script_sandbox::listing_answer(entries.iter().map(|(name, is_dir)| (name.as_bytes(), *is_dir))))
 }
@@ -1031,21 +1037,24 @@ fn read_coverage<'t, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'_
     }
     let malformed = NoCoverage::Malformed { bytes: bytes.len() };
     let Some(header) = bytes.get(..COVERAGE_HEADER) else { return Ok(Err(malformed)) };
-    let journal: [u8; 24] = header[4..28].try_into().expect("24 bytes");
-    let at = u64::from_le_bytes(header[28..36].try_into().expect("8 bytes"));
-    let count = u32::from_le_bytes(header[36..40].try_into().expect("4 bytes")) as usize;
+    let (Ok(journal), Ok(at), Ok(count)) = (header[4..28].try_into(), header[28..36].try_into(), header[36..40].try_into()) else {
+        return Ok(Err(malformed));
+    };
+    let at = u64::from_le_bytes(at);
+    let Ok(count) = usize::try_from(u32::from_le_bytes(count)) else { return Ok(Err(malformed)) };
     if count > MOST_KEPT || bytes.len() != COVERAGE_HEADER + count * COVERAGE_ENTRY {
         return Ok(Err(malformed));
     }
     let place = git::Gen { journal, at };
     let mut kept: Scratch<'t, (ContentId, git::StatusAnswer<'t>)> = with alloc = scratch { Scratch::with_capacity(count) };
     for entry in bytes[COVERAGE_HEADER..].chunks_exact(COVERAGE_ENTRY) {
-        let question = ContentId(entry[..32].try_into().expect("32 bytes"));
-        let digest = ContentId(entry[32..64].try_into().expect("32 bytes"));
-        let tree = git::Oid(entry[64..84].try_into().expect("20 bytes"));
+        let (Ok(question), Ok(digest), Ok(tree)) = (entry[..32].try_into(), entry[32..64].try_into(), entry[64..84].try_into()) else {
+            return Ok(Err(malformed));
+        };
+        let (question, digest, tree) = (ContentId(question), ContentId(digest), git::Oid(tree));
         let flags = entry[84];
         // Sorted, each once (as `keep` writes them): read by binary search.
-        if flags & !(UNTRACKED | ALL | TEXT_AUTO) != 0 || kept.last().is_some_and(|(last, _)| *last >= question) {
+        if flags & !(UNTRACKED | ALL | TEXT_AUTO) != 0 || kept.last().map_or(false, |(last, _)| *last >= question) {
             return Ok(Err(malformed));
         }
         let record = status_answer_key(digest);
@@ -1146,7 +1155,9 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
     /// place moves with every command that answers, so a no-op between two edits does not leave
     /// the next one uncovered.
     pub(crate) fn keep<D: Driver, S: Sharing>(&mut self, cx: &Cx, store: &mut CommandStore<'_, '_, D, S>, answer_root: &str, rows: &Rows<'_>, frame: &Frame) -> Result<(), CliError> {
-        let mut asked: blaze_own::Vec<ContentId, &Frame> = blaze_own::Vec::new_in(frame);
+        let erased = blaze_own::Erased::new(frame);
+        let alloc = erased.handle();
+        let mut asked = with alloc = alloc { Scratch::new() };
         for leaf in rows.of(LeafKind::ScriptGit) {
             let path = rows.path(leaf);
             // A discovery row (no newline) asks no status.
@@ -1156,13 +1167,17 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             let (untracked, all) = match git::question(&words[..count]) {
                 git::Question::Status { untracked, all } => (untracked, all),
                 git::Question::Describe { dirty: true, .. } => (false, false),
-                _ => continue,
+                git::Question::Version | git::Question::InsideWorkTree | git::Question::Head | git::Question::GitDir
+                | git::Question::CommonDir | git::Question::Branch | git::Question::ShowCurrent | git::Question::SymbolicRef
+                | git::Question::Short { .. } | git::Question::Dirty | git::Question::Log(_) | git::Question::Other
+                | git::Question::Describe { dirty: false, .. } => continue,
             };
             if !relative(folder) {
                 return Err(CliError::Text { what: "a kept git row's folder is not relative to the granted tree" });
             }
             let work = script_sandbox::status_scope(&self.tree, folder, self.scratch);
-            asked.push(self.status(work, untracked, all)?);
+            let key = self.status(work, untracked, all)?;
+            with alloc = alloc { asked.push(key); }
         }
         asked.sort_unstable();
         asked.dedup();
@@ -1171,12 +1186,12 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             return Ok(());
         };
         let now = journal.now;
-        let mut placed: blaze_own::Vec<(ContentId, ContentId, &git::StatusAnswer<'_>), &Frame> = blaze_own::Vec::new_in(frame);
+        let mut placed = with alloc = alloc { Scratch::new() };
         for key in asked.iter() {
-            if let Some((digest, StatusCell::Placed(answer))) = self.status.get(key)
-                && answer.place == now
-            {
-                placed.push((*key, *digest, answer));
+            if let Some((digest, StatusCell::Placed(answer))) = self.status.get(key) {
+                if answer.place == now {
+                    with alloc = alloc { placed.push((*key, *digest, answer)); }
+                }
             }
         }
         if placed.is_empty() {
@@ -1188,26 +1203,30 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             self.counts.kept = Err(NotKept::TooMany { questions: u32::try_from(placed.len()).unwrap_or(u32::MAX) });
             return Ok(());
         }
-        let mut coverage: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(COVERAGE_HEADER + placed.len() * COVERAGE_ENTRY, frame);
-        coverage.extend_from_slice(COVERAGE_MAGIC);
-        coverage.extend_from_slice(&now.journal);
-        coverage.extend_from_slice(&now.at.to_le_bytes());
-        coverage.extend_from_slice(&u32::try_from(placed.len()).unwrap_or(u32::MAX).to_le_bytes());
-        let mut keys: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(placed.len(), frame);
+        let (mut coverage, mut keys) = with alloc = alloc {
+            let mut coverage = Scratch::with_capacity(COVERAGE_HEADER + placed.len() * COVERAGE_ENTRY);
+            coverage.extend_from_slice(COVERAGE_MAGIC);
+            coverage.extend_from_slice(&now.journal);
+            coverage.extend_from_slice(&now.at.to_le_bytes());
+            coverage.extend_from_slice(&u32::try_from(placed.len()).unwrap_or(u32::MAX).to_le_bytes());
+            (coverage, Scratch::with_capacity(placed.len()))
+        };
         let mut bytes = with alloc = self.scratch { Scratch::new() };
         for (key, digest, answer) in placed.iter() {
-            coverage.extend_from_slice(&key.0);
-            coverage.extend_from_slice(&digest.0);
-            coverage.extend_from_slice(&answer.tree.0);
             let flags = (if answer.untracked { UNTRACKED } else { 0 }) | (if answer.all { ALL } else { 0 }) | (if answer.text_auto { TEXT_AUTO } else { 0 });
-            coverage.push(flags);
+            with alloc = alloc {
+                coverage.extend_from_slice(&key.0);
+                coverage.extend_from_slice(&digest.0);
+                coverage.extend_from_slice(&answer.tree.0);
+                coverage.push(flags);
+            }
             with alloc = self.scratch {
                 bytes.clear();
                 status_answer(GuardedString::from_str(answer.text.as_str())).digest_bytes(&mut bytes);
             }
             let record = status_answer_key(*digest);
             store.put(cx, record, &bytes)?;
-            keys.push(record);
+            with alloc = alloc { keys.push(record); }
         }
         let key = Key(ContentId::of(COVERAGE_DOMAIN, &coverage));
         store.put(cx, key, &coverage)?;
@@ -1318,7 +1337,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         if !matches!(kind, ReadKind::File | ReadKind::Stat | ReadKind::Listing) || !relative(path) {
             return false;
         }
-        self.tree.is_direct(path) || self.root_abs.is_some_and(|root| absent_direct(root, path))
+        self.tree.is_direct(path) || self.root_abs.map_or(false, |root| absent_direct(root, path))
     }
 
     pub(crate) fn row(&mut self, kind: ReadKind, path: &str) -> Result<(u8, Option<Stamp>, ContentId), CliError> {
@@ -1363,7 +1382,10 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
                 Ok(self.status.get(&key).map_or(NONE, |(digest, _)| *digest))
             }
             git::Question::Describe { always, dirty: true } => self.describe_dirty(folder, always),
-            _ => Ok(script_sandbox::git_answer(&self.tree, folder, words, alloc).unwrap_or(NONE)),
+            git::Question::Version | git::Question::InsideWorkTree | git::Question::Head | git::Question::GitDir
+            | git::Question::CommonDir | git::Question::Branch | git::Question::ShowCurrent | git::Question::SymbolicRef
+            | git::Question::Short { .. } | git::Question::Dirty | git::Question::Log(_) | git::Question::Other
+            | git::Question::Describe { dirty: false, .. } => Ok(script_sandbox::git_answer(&self.tree, folder, words, alloc).unwrap_or(NONE)),
         }
     }
 }
@@ -1556,7 +1578,7 @@ impl GitFiles for DirGit<'_> {
     fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Ok(count) = usize::try_from(len) else { return false };
         let Some((path, meta)) = self.meta(rel) else { return false };
-        if meta.dir || at.checked_add(len).is_none_or(|end| end > meta.len) {
+        if meta.dir || at.checked_add(len).map_or(true, |end| end > meta.len) {
             return false;
         }
         let file = match self.root.open_read(self.cx, &path) {

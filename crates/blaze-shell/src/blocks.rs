@@ -104,7 +104,11 @@ impl Block {
         match &self.body {
             BlockBody::Terminal { running: true, .. } | BlockBody::Running { .. } => true,
             BlockBody::SysMon(sm) => sm.running,
-            _ => false,
+            BlockBody::Terminal { running: false, .. }
+            | BlockBody::Value(_)
+            | BlockBody::StreamAndValue { .. }
+            | BlockBody::Error { .. }
+            | BlockBody::RustCell { .. } => false,
         }
     }
 
@@ -152,25 +156,40 @@ pub struct HandedOffTerminal {
 /// Session tree store managing all branches and blocks.
 pub struct BlockStore {
     branches: Vec<Branch>,
+    // Branches are append-only. Keep the initial CoW snapshot as a total
+    // fallback for the reference-returning accessors if the list is ever empty.
+    initial_branch: Branch,
     blocks: Vec<Block>,
     active_branch: BranchId,
     next_block_id: u64,
     next_branch_id: u64,
 }
 
+impl Drop for BlockStore {
+    fn drop(&mut self) {
+        // A closing pane owns all its jobs, including those on inactive branches.
+        for block in &self.blocks {
+            if let BlockBody::Running { run, .. } = &block.body {
+                run.cancel();
+            }
+        }
+    }
+}
+
 impl BlockStore {
     pub fn new(initial_state: EngineState<'static>) -> Self {
         let main_id = BranchId(1);
-        let main_branch = Branch {
+        let main_branch = |state| Branch {
             id: main_id,
             name: "main".to_owned(),
             parent_branch: None,
             parent_block: None,
-            state: initial_state,
+            state,
             blocks: Vec::new(),
         };
         Self {
-            branches: vec![main_branch],
+            branches: vec![main_branch(initial_state.fork())],
+            initial_branch: main_branch(initial_state),
             blocks: Vec::new(),
             active_branch: main_id,
             next_block_id: 1,
@@ -187,16 +206,20 @@ impl BlockStore {
     }
 
     pub fn active_branch(&self) -> &Branch {
-        self.branches
-            .iter()
-            .find(|b| b.id == self.active_branch)
-            .unwrap_or(&self.branches[0])
+        self.branches.iter().find(|b| b.id == self.active_branch)
+            .or_else(|| self.branches.first())
+            .unwrap_or(&self.initial_branch)
     }
 
     pub fn active_branch_mut(&mut self) -> &mut Branch {
         let id = self.active_branch;
-        let idx = self.branches.iter().position(|b| b.id == id).unwrap_or(0);
-        &mut self.branches[idx]
+        let Some((first, rest)) = self.branches.split_first_mut() else {
+            return &mut self.initial_branch;
+        };
+        if first.id == id {
+            return first;
+        }
+        rest.iter_mut().find(|b| b.id == id).unwrap_or(first)
     }
 
     pub fn active_state(&self) -> &EngineState<'static> {
@@ -207,10 +230,37 @@ impl BlockStore {
         self.active_branch_mut().state = state;
     }
 
+    /// Apply only the completed job's changes to its historical snapshot and
+    /// its owner's current tip. Neither is a snapshot of the selected branch.
+    /// Returns whether the visible prompt belongs to the owner.
+    pub fn finish_run(
+        &mut self,
+        id: BlockId,
+        code: i32,
+        duration_ns: u64,
+        apply: impl Fn(&mut EngineState<'static>),
+    ) -> bool {
+        let Some(block) = self.blocks.iter_mut().find(|block| block.id == id) else {
+            return false;
+        };
+        let owner = block.branch_id;
+        let Some(branch) = self.branches.iter_mut().find(|b| b.id == owner) else {
+            return false;
+        };
+        block.exit_code = code;
+        block.duration_ns = duration_ns;
+        block.duration_ms = duration_ns / 1_000_000;
+        apply(&mut block.state_after);
+        block.state_after.last_exit = code;
+        apply(&mut branch.state);
+        branch.state.last_exit = code;
+        self.active_branch == owner
+    }
+
     /// Allocate the next [`BlockId`] and append `block` to the active branch.
     pub fn push_block(&mut self, mut block: Block) -> BlockId {
         let id = BlockId(self.next_block_id);
-        self.next_block_id += 1;
+        self.next_block_id = self.next_block_id.saturating_add(1);
         block.id = id;
         block.branch_id = self.active_branch;
         self.blocks.push(block);
@@ -219,7 +269,6 @@ impl BlockStore {
     }
 
     /// Helper to allocate a fresh `Block` with default fold state and push it.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_block(
         &mut self,
         source: String,
@@ -244,7 +293,9 @@ impl BlockStore {
             | BlockBody::RustCell { value: Value::List(l), .. } => {
                 (l.len() > TABLE_FOLD_ROWS, None)
             }
-            _ => (false, None),
+            BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
+            | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+            | BlockBody::SysMon(_) => (false, None),
         };
         let block = Block {
             id: BlockId(0),
@@ -278,7 +329,9 @@ impl BlockStore {
                 BlockBody::Value(Value::Table(t))
                 | BlockBody::StreamAndValue { value: Value::Table(t), .. }
                 | BlockBody::RustCell { value: Value::Table(t), .. } => t.default_grid,
-                _ => false,
+                BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
+                | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+                | BlockBody::SysMon(_) => false,
             };
             let cur = blk.grid_override.unwrap_or(default_grid);
             blk.grid_override = Some(!cur);
@@ -364,7 +417,7 @@ impl BlockStore {
         };
         let parent_branch = source_branch.id;
         let prefix: Vec<BlockId> = match source_branch.blocks.iter().position(|&id| id == block_id) {
-            Some(idx) => source_branch.blocks[..=idx].to_vec(),
+            Some(idx) => source_branch.blocks.get(..=idx)?.to_vec(),
             None => vec![block_id],
         };
 
@@ -389,10 +442,10 @@ impl BlockStore {
         label: Option<&str>,
     ) -> BranchId {
         let id = BranchId(self.next_branch_id);
-        self.next_branch_id += 1;
+        self.next_branch_id = self.next_branch_id.saturating_add(1);
         let name = match label {
             Some(l) if !l.trim().is_empty() => l.trim().to_owned(),
-            _ => format!("fork-{}", id.0 - 1),
+            Some(_) | None => format!("fork-{}", id.0 - 1),
         };
         self.branches.push(Branch {
             id,
@@ -436,11 +489,13 @@ impl BlockStore {
                         | Value::Date(_)
                 )
             ),
-            _ => false,
+            BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
+            | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+            | BlockBody::SysMon(_) => false,
         };
         blk.table_sort = match blk.table_sort {
             Some((c, desc)) if c == col => Some((col, !desc)),
-            _ => Some((col, desc_first)),
+            Some(_) | None => Some((col, desc_first)),
         };
         blk.table_scroll_y = 0.0;
         true
@@ -487,23 +542,31 @@ impl BlockStore {
     /// and keeping live pinned blocks (running inline terminals / alternate-screen TUIs, live
     /// `top` monitors, and in-flight async commands) intact.
     pub fn clear_active_branch(&mut self) {
-        let pinned: Vec<BlockId> = self
-            .active_branch()
+        let mut retained: std::collections::HashSet<BlockId> = self
             .blocks
             .iter()
-            .copied()
-            .filter(|&id| self.block(id).is_some_and(Block::is_pinned_live))
+            .filter(|block| block.is_pinned_live())
+            .map(|block| block.id)
             .collect();
-        self.active_branch_mut().blocks = pinned;
+        self.active_branch_mut().blocks.retain(|id| retained.contains(id));
+        // Other branches share history, and fork previews still read the parent
+        // block even after both branches have cleared their scrollback.
+        for branch in &self.branches {
+            if branch.id != self.active_branch {
+                retained.extend(branch.blocks.iter().copied());
+            }
+            if let Some(id) = branch.parent_block {
+                retained.insert(id);
+            }
+        }
+        self.blocks.retain(|block| retained.contains(&block.id));
     }
 
     /// Return the `BlockId` of the currently running interactive terminal block on the active branch.
     pub fn active_running_terminal(&self) -> Option<BlockId> {
         let ids = &self.active_branch().blocks;
         for &id in ids.iter().rev() {
-            if let Some(b) = self.block(id)
-                && matches!(b.body, BlockBody::Terminal { running: true, .. })
-            {
+            if self.block(id).is_some_and(|b| matches!(b.body, BlockBody::Terminal { running: true, .. })) {
                 return Some(id);
             }
         }
@@ -572,11 +635,41 @@ impl BlockStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arc, BlockBody, BlockStore, EngineState, PromptInfo, RunWatch, Value};
     use blaze_vt::terminal::{Opts as VtOpts, Terminal};
 
     #[test]
-    fn clear_active_branch_preserves_pinned_live_blocks() {
+    fn late_result_preserves_history_branch_and_newer_edits() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let state = EngineState::new("/start", &[], alloc);
+        let mut store = BlockStore::new(state.fork());
+        let owner = store.active_branch_id();
+        let run = Arc::new(RunWatch::new(std::time::Instant::now()));
+        let id = store.record_block(
+            "job".to_owned(), PromptInfo::from_cwd("/start", "/", 0, 0),
+            state.fork(), state, 0, 0, 0,
+            BlockBody::Running { label: "job".to_owned(), run: Arc::clone(&run) },
+        );
+        store.active_branch_mut().state.set_env("NEW", "kept");
+        store.fork_active_branch(None);
+        assert!(!store.finish_run(id, 17, 2_345_678, |s| s.set_env("RESULT", "done")));
+        assert_eq!(store.active_state().last_exit, 0);
+        assert_eq!(store.active_state().get_env("RESULT"), None);
+        assert!(store.switch_branch(owner));
+        assert_eq!(store.active_state().last_exit, 17);
+        assert_eq!(store.active_state().get_env("NEW"), Some("kept"));
+        assert_eq!(store.active_state().get_env("RESULT"), Some("done"));
+        let Some(block) = store.block(id) else { panic!("finished block missing from history") };
+        assert_eq!(block.state_after.get_env("NEW"), None);
+        assert_eq!(block.state_after.last_exit, 17);
+        assert_eq!(block.duration_ms, 2);
+        assert_eq!(block.duration_ns, 2_345_678);
+        drop(store);
+        assert!(run.view(std::time::Instant::now()).cancelling);
+    }
+
+    #[test]
+    fn clear_active_branch_preserves_pinned_live_blocks() -> Result<(), blaze_own::AllocFailure> {
         let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[], alloc);
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
@@ -601,7 +694,7 @@ mod tests {
             2,
             0,
             BlockBody::Terminal {
-                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc).unwrap(),
+                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc)?,
                 running: false,
                 exit_code: Some(0),
                 pid: None,
@@ -616,7 +709,7 @@ mod tests {
             0,
             0,
             BlockBody::Terminal {
-                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc).unwrap(),
+                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc)?,
                 running: true,
                 exit_code: None,
                 pid: Some(4242),
@@ -639,5 +732,38 @@ mod tests {
 
         store.clear_active_branch();
         assert_eq!(store.active_branch().blocks, vec![live_pty, live_job]);
+        assert!(store.block(done_id).is_none());
+        assert!(store.block(exited_pty).is_none());
+        assert_eq!(store.active_blocks().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_releases_shared_history_only_after_last_use() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let state = EngineState::new("/tmp", &[], alloc);
+        let mut store = BlockStore::new(state.fork());
+        let main = store.active_branch_id();
+        for n in 1_i64..=2 {
+            store.record_block(
+                n.to_string(),
+                PromptInfo::from_cwd("/tmp", "/tmp", 0, 0),
+                state.fork(),
+                state.fork(),
+                0,
+                1,
+                0,
+                BlockBody::Value(Value::Int(n)),
+            );
+        }
+        let shared = store.active_branch().blocks[0];
+        let origin = store.active_branch().blocks[1];
+        store.fork_active_branch(None);
+        store.clear_active_branch();
+        assert!(store.switch_branch(main));
+        assert_eq!(store.active_blocks().len(), 2);
+        store.clear_active_branch();
+        assert!(store.block(shared).is_none());
+        assert!(store.block(origin).is_some());
     }
 }

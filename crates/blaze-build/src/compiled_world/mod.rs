@@ -8,17 +8,26 @@
 //! At commit, [`ShardSet::enqueue_dirty`] lends only changed frames to the writer.
 //! For dense crate-local phase outputs, [`InRamShardWorld`] borrows each completed
 //! slot directly. [`AsyncShardFlusher`] serializes only sealed, changed shards.
+//! [`ShardMountSet::mount_reloc_bytes`] verifies unsigned BZRW01 snapshots alongside BZEX01.
+//! For signed snapshots, pass the result of [`VerifiedRelocWorld::mount_verified_signed`]
+//! to [`ShardMountSet::mount_reloc`].
 
 #![forbid(unsafe_code)]
 
 mod dense;
 mod flush;
+pub mod reloc_image;
 pub mod scheduler;
 pub mod shards;
 pub mod soa;
 
 pub use dense::{CrateIdx, DenseShardId, InsertError, LocalItemIdx, ShardPhase};
 pub use flush::*;
+pub use reloc_image::{
+    CodeIndexEntry, CompactImplRow, HEADER_SIZE, ItemIndexRow, PreverifiedRelocBytes, RelocCode,
+    RelocCrate, RelocError, RelocItem, RelocSymbol, RelocWorldHeader, RelocWorldWriter,
+    SectionRange, VerifiedRelocWorld,
+};
 pub use scheduler::*;
 pub use shards::*;
 pub use soa::*;
@@ -34,6 +43,35 @@ use blaze_ids::extent::{
     ManifestError, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
 };
 use blaze_typeck::ItemKey;
+
+/// Maximal consecutive runs of rows with the same key.
+struct KeyRuns<'a, T, F> {
+    rows: &'a [T],
+    key: F,
+}
+
+impl<'a, T, K: PartialEq, F: FnMut(&T) -> K> Iterator for KeyRuns<'a, T, F> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rows = self.rows;
+        let first = (self.key)(rows.first()?);
+        let mut end = 1;
+        while matches!(rows.get(end), Some(row) if (self.key)(row) == first) {
+            end += 1;
+        }
+        let (run, rest) = rows.split_at(end);
+        self.rows = rest;
+        Some(run)
+    }
+}
+
+fn key_runs<'a, T, K: PartialEq, F: FnMut(&T) -> K>(
+    rows: &'a [T],
+    key: F,
+) -> KeyRuns<'a, T, F> {
+    KeyRuns { rows, key }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WorldItemId(pub u32);
@@ -64,7 +102,9 @@ pub fn item_key_from_content_id(id: ContentId) -> ItemKey {
 /// Zero-extend a portable key for transport. This cannot recover a truncated digest.
 pub fn content_id_from_item_key(key: ItemKey) -> ContentId {
     let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(&key.0.to_le_bytes());
+    for (dst, src) in bytes.iter_mut().zip(key.0.to_le_bytes()) {
+        *dst = src;
+    }
     ContentId(bytes)
 }
 
@@ -90,14 +130,15 @@ impl<A: core::alloc::Allocator + Copy> ShardSet<A> {
         let shards = self.shards();
         let mut next = 0;
         for &id in &plan.dirty_shards {
-            let index = id.0 as usize;
+            let index = crate::u32_to_usize(id.0);
             if index < next || index >= shards.len() {
                 return Err(EnqueueError::InvalidShard(id));
             }
             next = index + 1;
         }
         for &id in &plan.dirty_shards {
-            enqueue(id, shards[id.0 as usize].as_bytes()).map_err(EnqueueError::Sink)?;
+            let shard = shards.get(crate::u32_to_usize(id.0)).ok_or(EnqueueError::InvalidShard(id))?;
+            enqueue(id, shard.as_bytes()).map_err(EnqueueError::Sink)?;
         }
         Ok(())
     }
@@ -105,6 +146,7 @@ impl<A: core::alloc::Allocator + Copy> ShardSet<A> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorldFormatError {
+    Allocation(blaze_own::AllocFailure),
     Manifest(ManifestError),
     Invalid(&'static str),
     Overflow(&'static str),
@@ -115,6 +157,7 @@ pub enum WorldFormatError {
 impl fmt::Display for WorldFormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation(error) => error.fmt(f),
             Self::Manifest(error) => error.fmt(f),
             Self::Invalid(field) => write!(f, "invalid {field}"),
             Self::Overflow(field) => write!(f, "{field} overflow"),
@@ -127,6 +170,33 @@ impl fmt::Display for WorldFormatError {
 impl core::error::Error for WorldFormatError {}
 
 type WorldResult<T> = core::result::Result<T, WorldFormatError>;
+
+// Stable TryReserveError has no kind accessor. An exact reservation
+// can fail only on layout overflow or allocator refusal.
+fn reserve_failure<T>(count: usize, what: &'static str) -> WorldFormatError {
+    match core::alloc::Layout::array::<T>(count) {
+        Ok(layout) => WorldFormatError::Allocation(blaze_own::AllocFailure::Refused { what, layout }),
+        Err(_) => WorldFormatError::Overflow(what),
+    }
+}
+
+/// Borrow a fixed-width wire field and the unconsumed suffix.
+fn split_field<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
+    let Ok(field) = bytes.get(..N)?.try_into() else {
+        return None;
+    };
+    Some((field, bytes.get(N..)?))
+}
+
+/// Read a fixed field after bounding its enclosing header or row.
+fn word(bytes: &[u8], off: usize) -> u32 {
+    // Callers validate the containing record first. A missing field is an
+    // out-of-range offset or count, never an implicit zero.
+    match bytes.get(off..).and_then(split_field::<4>) {
+        Some((field, _)) => u32::from_le_bytes(*field),
+        None => u32::MAX,
+    }
+}
 
 // One versioned eight-byte contract and one inline read-only extent. The manifest root
 // authenticates the contract and descriptor. The extent ID covers every payload byte.
@@ -147,9 +217,12 @@ fn seal_frame(bytes: &mut [u8], tag: [u8; 8]) -> WorldResult<()> {
         &entry,
     )
     .map_err(WorldFormatError::Manifest)?;
-    bytes[..MANIFEST_HEADER_LEN].copy_from_slice(&header);
-    bytes[MANIFEST_HEADER_LEN..ENTRY_OFF].copy_from_slice(&tag);
-    bytes[ENTRY_OFF..FRAME_LEN].copy_from_slice(&entry);
+    let frame = bytes.get_mut(..FRAME_LEN).ok_or(WorldFormatError::Invalid("frame length"))?;
+    let (header_out, rest) = frame.split_at_mut(MANIFEST_HEADER_LEN);
+    let (tag_out, entry_out) = rest.split_at_mut(tag.len());
+    header_out.copy_from_slice(&header);
+    tag_out.copy_from_slice(&tag);
+    entry_out.copy_from_slice(&entry);
     Ok(())
 }
 
@@ -164,7 +237,7 @@ fn open_frame(bytes: &[u8], tag: [u8; 8]) -> WorldResult<&[u8]> {
         return Err(WorldFormatError::Invalid("BZEX01 store bundle contract"));
     }
     let entry = manifest.entries().next().ok_or(WorldFormatError::Invalid("missing extent"))?;
-    let payload = &bytes[header.prefix_len..];
+    let payload = bytes.get(header.prefix_len..).ok_or(WorldFormatError::Invalid("frame length"))?;
     if !entry.startup
         || entry.extent.kind != ExtentKind::ReadOnly
         || entry.extent.alignment != STORE_EXTENT_ALIGNMENT

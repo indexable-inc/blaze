@@ -1,9 +1,62 @@
 //! FIPS 180's and RFC 3174's known answers, RFC 2202's HMAC-SHA-1 vectors, the lengths around
 //! the padding against a reference, and parts hashing as the whole.
 
-use std::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{string::{String, ToString}, vec, vec::Vec};
 
 use super::*;
+
+#[test]
+fn hmac_reduces_only_keys_longer_than_one_block() {
+    let key = [0u8; 65];
+    let message = [0x5a; 56];
+    // A 63-byte key gains a zero by padding. A 65-byte key is hashed first.
+    let full = hmac(&key[..64], &message);
+    assert_eq!(hmac(&key[..63], &message), full);
+    assert_ne!(hmac(&reference(&key[..64]), &message), full);
+    assert_eq!(hmac(&key, &message), hmac(&reference(&key), &message));
+}
+
+#[test]
+fn hmac_clears_chaining_words_and_buffered_bytes() {
+    assert!(core::mem::needs_drop::<HmacSha1>());
+    let mut mac = HmacSha1::new(&[0xa5; 65]);
+    mac.update(b"partial");
+    for hash in [&mut mac.inner, &mut mac.outer] {
+        hash.clear();
+        assert_eq!(hash.state, [0; 5]);
+        assert_eq!(hash.pending, [0; BLOCK_LEN]);
+        assert_eq!((hash.pending_len, hash.len), (0, 0));
+    }
+}
+
+#[test]
+fn last_representable_byte_and_empty_update() {
+    let mut hash = Sha1::new();
+    hash.len = u64::MAX / 8 - 1;
+    hash.pending_len = 62;
+    hash.update(&[1]);
+    assert_eq!(hash.len, u64::MAX / 8);
+    let digest = hash.finish();
+    assert_eq!(hash.update(&[]).finish(), digest);
+}
+
+#[test]
+fn bit_length_wraps_without_losing_the_completed_block() {
+    let mut hash = Sha1::new();
+    hash.len = u64::MAX / 8 - 1;
+    hash.pending_len = 62;
+    hash.update(&[1, 2]);
+    assert_eq!((hash.len, hash.pending_len), (1u64 << 61, 0));
+
+    // At exactly 2^64 bits the final length field is zero.
+    let mut expected = Sha1::new();
+    let mut block = [0; 64];
+    block[62] = 1;
+    block[63] = 2;
+    expected.update(&block);
+    expected.len = 0;
+    assert_eq!(hash.finish(), expected.finish());
+}
 
 /// The reference: the copy bstd's `ws` and blaze-launch-rt's viewer each carried, the 80-word
 /// schedule over one padded buffer, written as FIPS 180-4 section 6.1.2 states it.
@@ -15,7 +68,8 @@ fn reference(bytes: &[u8]) -> [u8; DIGEST_LEN] {
     while padded.len() % 64 != 56 {
         padded.push(0);
     }
-    padded.extend_from_slice(&((bytes.len() as u64) * 8).to_be_bytes());
+    let len = u64::try_from(bytes.len()).expect("len fits u64");
+    padded.extend_from_slice(&(len * 8).to_be_bytes());
     for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 80];
         for (i, word) in chunk.chunks_exact(4).enumerate() {
@@ -115,13 +169,16 @@ fn parts_hash_as_the_whole() {
     assert_eq!(hasher.finish(), digest(b"abcd"));
 }
 
-/// RFC 2202 section 3: test cases 1, 2, 3, 6 and 7 (a key past one block is hashed first).
+/// RFC 2202 section 3 gives all seven full tags, including case 5 before truncation.
 #[test]
 fn hmac_rfc2202_vectors() {
-    let cases: [(&[u8], &[u8], &str); 5] = [
+    let ascending_key: Vec<u8> = (1..=25).collect();
+    let cases: [(&[u8], &[u8], &str); 7] = [
         (&[0x0b; 20], b"Hi There", "b617318655057264e28bc0b6fb378c8ef146be00"),
         (b"Jefe", b"what do ya want for nothing?", "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"),
         (&[0xaa; 20], &[0xdd; 50], "125d7342b9ac11cd91a39af48aa17b4f63f175d3"),
+        (&ascending_key, &[0xcd; 50], "4c9007f4026250c6bc8414f9bf50c86c2d7235da"),
+        (&[0x0c; 20], b"Test With Truncation", "4c1a03424b55e07fe7f27be1d58bb9324a9a5a04"),
         (
             &[0xaa; 80],
             b"Test Using Larger Than Block-Size Key - Hash Key First",

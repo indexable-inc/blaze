@@ -13,12 +13,18 @@ use core::{
 use std::thread;
 
 use blaze_alloc_count::measure;
-use blaze_own::{Box, SharedSegs, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedSegs, cap::{Box, Vec}};
 
 use crate::{
-    MemError, Root, RootOpts, Tag, page_size,
+    MemError, Root, RootOpts, Tag, ok, page_size, some,
     root::{CLASSES, GRAIN, LARGEST, MAX_ALIGN, class_align, class_of, class_size},
 };
+
+/// Pair each test vector with its owning root for teardown, including on unwind.
+fn guarded_vec<'a, T>(alloc: Alloc<'a>, capacity: usize) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a> {
+    let values = with alloc = alloc { Vec::<T>::with_capacity(capacity) };
+    LinearGuard::new(values, move |values| values.drop_with(alloc))
+}
 
 /// The test's root, made at its top.
 fn root() -> Root {
@@ -27,11 +33,10 @@ fn root() -> Root {
 
 /// Writes `len` bytes of a pattern seeded by `seed` at `at`.
 fn fill(at: core::ptr::NonNull<u8>, len: usize, seed: u8) {
-    // SAFETY: the caller's block has at least `len` bytes, live, its own and reached by nothing
-    // else while this runs.
-    let bytes = unsafe { core::slice::from_raw_parts_mut(at.as_ptr(), len) };
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = seed.wrapping_add(i as u8);
+    for i in 0..len {
+        // SAFETY: each test owns this live layout-sized prefix exclusively. Raw writes
+        // initialize fresh allocation bytes without forming references to uninitialized u8s.
+        unsafe { at.as_ptr().add(i).write(seed.wrapping_add(i.to_le_bytes()[0])) };
     }
 }
 
@@ -39,7 +44,7 @@ fn fill(at: core::ptr::NonNull<u8>, len: usize, seed: u8) {
 fn holds(at: core::ptr::NonNull<u8>, len: usize, seed: u8) -> bool {
     // SAFETY: the caller's block has at least `len` bytes, live, initialized by `fill`.
     let bytes = unsafe { core::slice::from_raw_parts(at.as_ptr(), len) };
-    bytes.iter().enumerate().all(|(i, &byte)| byte == seed.wrapping_add(i as u8))
+    bytes.iter().enumerate().all(|(i, &byte)| byte == seed.wrapping_add(i.to_le_bytes()[0]))
 }
 
 /// Each class is the smallest that holds its own size; sizes rise; an alignment divides its
@@ -74,31 +79,31 @@ fn alloc_grow_shrink_dealloc_keep_bytes_at_every_alignment() {
     let alloc = root.alloc();
     for align in [16, 64, page_size()] {
         for (n, size) in [1usize, 16, 17, 100, 129, 4096, 70_000, 300_000].into_iter().enumerate() {
-            let seed = n as u8;
-            let small = Layout::from_size_align(size, align).expect("a layout");
-            let big = Layout::from_size_align(size * 3, align).expect("a layout");
-            let block = alloc.allocate(small).expect("a block");
+            let seed = ok(u8::try_from(n));
+            let small = ok(Layout::from_size_align(size, align));
+            let big = ok(Layout::from_size_align(size * 3, align));
+            let block = ok(alloc.allocate(small));
             let at = block.cast::<u8>();
-            assert_eq!(at.addr().get() % align, 0, "{size} bytes aligned to {align}");
+            assert_eq!(at.as_ptr().addr() % align, 0, "{size} bytes aligned to {align}");
             assert_eq!(block.len(), size);
             fill(at, size, seed);
             // A second block after it, so the growth below cannot always stay in place.
-            let other = alloc.allocate(Layout::from_size_align(48, 16).expect("a layout")).expect("a block");
+            let other = ok(alloc.allocate(ok(Layout::from_size_align(48, 16))));
             // SAFETY: `at` is live, made with `small`; `big` is larger, same alignment.
-            let grown = unsafe { alloc.grow(at, small, big) }.expect("grown").cast::<u8>();
-            assert_eq!(grown.addr().get() % align, 0, "grown {size} aligned to {align}");
+            let grown = ok(unsafe { alloc.grow(at, small, big) }).cast::<u8>();
+            assert_eq!(grown.as_ptr().addr() % align, 0, "grown {size} aligned to {align}");
             assert!(holds(grown, size, seed), "{size} bytes aligned to {align} kept through growth");
             fill(grown, size * 3, seed);
             // SAFETY: `grown` is live, made with `big`; `small` is smaller, same alignment.
-            let shrunk = unsafe { alloc.shrink(grown, big, small) }.expect("shrunk").cast::<u8>();
-            assert_eq!(shrunk.addr().get() % align, 0);
+            let shrunk = ok(unsafe { alloc.shrink(grown, big, small) }).cast::<u8>();
+            assert_eq!(shrunk.as_ptr().addr() % align, 0);
             assert!(holds(shrunk, size, seed), "{size} bytes aligned to {align} kept through shrinking");
             // SAFETY: each is live, made with the layout named.
             unsafe {
                 alloc.deallocate(shrunk, small);
             }
-            // SAFETY: as above.
-            unsafe { alloc.deallocate(other.cast(), Layout::from_size_align(48, 16).expect("a layout")) };
+            // SAFETY: `other` remains live with its original 48-byte, 16-aligned layout.
+            unsafe { alloc.deallocate(other.cast(), ok(Layout::from_size_align(48, 16))) };
         }
     }
     let used = root.used();
@@ -111,13 +116,13 @@ fn alloc_grow_shrink_dealloc_keep_bytes_at_every_alignment() {
 fn a_given_block_is_reused_and_the_last_is_uncarved() {
     let root = root();
     let alloc = root.alloc();
-    let layout = Layout::from_size_align(64, 16).expect("a layout");
-    let first = alloc.allocate(layout).expect("a block").cast::<u8>();
-    let second = alloc.allocate(layout).expect("a block").cast::<u8>();
+    let layout = ok(Layout::from_size_align(64, 16));
+    let first = ok(alloc.allocate(layout)).cast::<u8>();
+    let second = ok(alloc.allocate(layout)).cast::<u8>();
     assert_eq!((root.offset_of(first), root.offset_of(second)), (Some(0), Some(64)));
     // SAFETY: live, made with `layout`.
     unsafe { alloc.deallocate(first, layout) };
-    let again = alloc.allocate(layout).expect("a block").cast::<u8>();
+    let again = ok(alloc.allocate(layout)).cast::<u8>();
     assert_eq!(again, first, "the free block of its class is taken again");
     // SAFETY: both live, made with `layout`; `second` ends the carved part.
     unsafe { alloc.deallocate(second, layout) };
@@ -134,11 +139,11 @@ fn a_given_block_is_reused_and_the_last_is_uncarved() {
 fn a_vec_grown_to_a_mebibyte_and_dropped_leaves_nothing_live() {
     let root = root();
     let push_mib = || {
-        let mut bytes: Vec<u8, _> = Vec::new_in(root.alloc());
+        let mut bytes = guarded_vec::<u8>(root.alloc(), 0);
         for i in 0..(1usize << 20) {
-            bytes.push(i as u8);
+            with alloc = root.alloc() { bytes.push(i.to_le_bytes()[0]) };
         }
-        assert!(bytes.as_slice().iter().enumerate().all(|(i, &b)| b == i as u8), "every byte kept through each growth");
+        assert!(bytes.as_slice().iter().enumerate().all(|(i, &b)| b == i.to_le_bytes()[0]), "every byte kept through each growth");
         let used = root.used();
         assert_eq!(used.live_blocks, 1);
         assert!(used.live_bytes >= 1 << 20, "{used:?}");
@@ -157,11 +162,11 @@ fn a_vec_grown_to_a_mebibyte_and_dropped_leaves_nothing_live() {
     // Starting in the large zone grows all the way to 1 MiB in a single allocation.
     let before_large = root.used().allocations;
     {
-        let mut big: Vec<u8, _> = Vec::with_capacity_in(32 << 10, root.alloc());
+        let mut big = guarded_vec::<u8>(root.alloc(), 32 << 10);
         for i in 0..(1usize << 20) {
-            big.push(i as u8);
+            with alloc = root.alloc() { big.push(i.to_le_bytes()[0]) };
         }
-        assert!(big.as_slice().iter().enumerate().all(|(i, &b)| b == i as u8));
+        assert!(big.as_slice().iter().enumerate().all(|(i, &b)| b == i.to_le_bytes()[0]));
     }
     let after_large = root.used();
     assert_eq!(after_large.allocations - before_large, 1, "large Vec grows purely in place: {after_large:?}");
@@ -187,18 +192,22 @@ fn eight_threads_share_one_root() {
         for t in 0..THREADS {
             let all = &all;
             s.spawn(move || {
-                let mut mine: Vec<u64, _> = Vec::new_in(shared);
+                let mut mine = guarded_vec::<u64>(Alloc::from(shared), 0);
                 for i in 0..EACH {
-                    mine.push(t * EACH + i);
+                    with alloc = Alloc::from(shared) { mine.push(t * EACH + i) };
                     if i % 7 == 0 {
-                        let sized = (i as usize % 5 + 1) * 40;
-                        let mut churn: Vec<u8, _> = Vec::with_capacity_in(sized, shared);
-                        churn.resize(sized, t as u8);
-                        let boxed = Box::new_in([t; 4], shared);
-                        assert!(churn.as_slice().iter().all(|&b| b == t as u8) && *boxed == [t; 4]);
+                        let sized = (ok(usize::try_from(i)) % 5 + 1) * 40;
+                        let alloc = Alloc::from(shared);
+                        let fill = ok(u8::try_from(t));
+                        let mut churn = guarded_vec::<u8>(alloc, sized);
+                        with alloc = alloc { churn.resize(sized, fill) };
+                        let boxed = with alloc = alloc { Box::new([t; 4]) };
+                        let intact = churn.as_slice().iter().all(|&b| b == fill) && *boxed == [t; 4];
+                        boxed.drop_with(alloc);
+                        assert!(intact);
                     }
                 }
-                assert!(mine.as_slice().iter().enumerate().all(|(i, &v)| v == t * EACH + i as u64), "thread {t}'s values");
+                assert!(mine.as_slice().iter().enumerate().all(|(i, &v)| v == t * EACH + ok(u64::try_from(i))), "thread {t}'s values");
                 // One appender at a time: bounded, the others each hold it for 10,000 pushes.
                 let mut tries = 0u32;
                 loop {
@@ -215,11 +224,11 @@ fn eight_threads_share_one_root() {
             });
         }
     });
-    assert_eq!(all.len() as u64, THREADS * EACH);
-    let mut seen: Vec<bool, _> = Vec::new_in(root.alloc());
-    seen.resize((THREADS * EACH) as usize, false);
+    assert_eq!(ok(u64::try_from(all.len())), THREADS * EACH);
+    let mut seen = guarded_vec::<bool>(root.alloc(), 0);
+    with alloc = root.alloc() { seen.resize(ok(usize::try_from(THREADS * EACH)), false) };
     for i in 0..all.len() {
-        let v = *all.get(i).expect("published") as usize;
+        let v = ok(usize::try_from(*some(all.get(i))));
         assert!(!seen[v], "value {v} appended once");
         seen[v] = true;
     }
@@ -235,9 +244,7 @@ fn eight_threads_share_one_root() {
 #[should_panic(expected = "dropped with 1 blocks (")]
 fn a_root_dropped_with_a_live_block_names_it() {
     let root = root();
-    let mut kept: Vec<u64, _> = Vec::with_capacity_in(3, root.alloc());
-    kept.push(7);
-    core::mem::forget(kept);
+    let _live = ok(root.alloc().allocate(Layout::new::<[u64; 3]>()));
     drop(root);
 }
 
@@ -249,7 +256,7 @@ fn a_full_reservation_is_a_typed_refusal_naming_it() {
     assert!(root.refused_why().is_none());
     assert!(blaze_own::alloc_ref::Describe::refusal(&root).is_none(), "no refusal, no Full");
     let alloc = root.alloc();
-    let too_big = Layout::from_size_align(2 << 20, 16).expect("a layout");
+    let too_big = ok(Layout::from_size_align(2 << 20, 16));
     assert!(alloc.allocate(too_big).is_err());
     match root.refused_why() {
         Some(MemError::Exhausted { tag: Tag::Other, reserved, wanted }) => {
@@ -260,25 +267,26 @@ fn a_full_reservation_is_a_typed_refusal_naming_it() {
     // The one account every allocator gives (`Describe`), read through the handle too: who it
     // is (its tag's name, made in this file), its bound, what it wanted.
     for full in [blaze_own::alloc_ref::Describe::refusal(&root), blaze_own::alloc_ref::Describe::refusal(&alloc)] {
-        let full = full.expect("a full root says so");
+        let full = some(full);
         assert_eq!((full.bound, full.wanted, full.who.parent), (1 << 20, 2 << 20, None));
         assert_eq!(full.who.name, Tag::Other.name());
         assert!(full.who.at.file().ends_with("root_tests.rs"), "made here: {}", full.who.at);
     }
-    let refusal = root.refused_why().expect("refused");
+    let refusal = some(root.refused_why());
     let mut said = blaze_own::String::new_in(alloc);
-    write!(said, "{refusal}").expect("written");
+    ok(write!(said, "{refusal}"));
     assert!(said.as_str().contains("1048576 reserved bytes"), "{}", said.as_str());
     // Through a collection: its typed error, nothing aborted.
-    let mut bytes: Vec<u8, _> = Vec::new_in(alloc);
-    assert!(bytes.try_reserve(4 << 20).is_err());
+    let mut bytes = guarded_vec::<u8>(alloc, 0);
+    let refused = with alloc = alloc { bytes.try_reserve(4 << 20) };
+    assert!(refused.is_err());
     // An alignment past a root's is refused by name too.
-    assert!(alloc.allocate(Layout::from_size_align(16, MAX_ALIGN * 2).expect("a layout")).is_err());
+    assert!(alloc.allocate(ok(Layout::from_size_align(16, MAX_ALIGN * 2))).is_err());
     assert!(matches!(root.refused_why(), Some(MemError::TooLarge { wanted, .. }) if wanted == MAX_ALIGN * 2));
     // A size past its classes is no exhaustion: no `Full` (the control of the loop above).
     assert!(blaze_own::alloc_ref::Describe::refusal(&root).is_none());
     // What fits is still given.
-    bytes.push(1);
+    with alloc = alloc { bytes.push(1) };
     assert_eq!(bytes.as_slice(), [1]);
 }
 
@@ -286,29 +294,30 @@ fn a_full_reservation_is_a_typed_refusal_naming_it() {
 /// address order can differ between two runs), on one thread.
 #[test]
 fn the_same_calls_give_the_same_offsets() {
-    fn run(root: &Root) -> Vec<usize, blaze_own::Alloc<'_>> {
+    fn run(root: &Root) -> LinearGuard<Vec<usize>, impl FnOnce(Vec<usize>) + '_> {
         let alloc = root.alloc();
-        let mut offsets: Vec<usize, _> = Vec::with_capacity_in(64, alloc);
-        let mut live: Vec<(core::ptr::NonNull<u8>, Layout), _> = Vec::with_capacity_in(64, alloc);
+        let mut offsets = guarded_vec::<usize>(alloc, 64);
+        let mut live = guarded_vec::<(core::ptr::NonNull<u8>, Layout)>(alloc, 64);
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         for _ in 0..48 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             if state % 3 == 0 && !live.is_empty() {
-                let (at, layout) = live.remove_swap(state as usize / 3 % live.len());
+                let idx = crate::tests::low_word(state) / 3 % live.len();
+                let (at, layout) = live.remove_swap(idx);
                 // SAFETY: live, made with `layout`.
                 unsafe { alloc.deallocate(at, layout) };
                 continue;
             }
-            let size = (state >> 8) as usize % 5000 + 1;
-            let align = [16, 64, 4096][(state >> 40) as usize % 3];
-            let layout = Layout::from_size_align(size, align).expect("a layout");
-            let at = alloc.allocate(layout).expect("a block").cast::<u8>();
-            offsets.push(root.offset_of(at).expect("in the root"));
-            live.push((at, layout));
+            let size = crate::tests::low_word(state >> 8) % 5000 + 1;
+            let align = [16, 64, 4096][crate::tests::low_word(state >> 40) % 3];
+            let layout = ok(Layout::from_size_align(size, align));
+            let at = ok(alloc.allocate(layout)).cast::<u8>();
+            with alloc = alloc { offsets.push(some(root.offset_of(at))) };
+            with alloc = alloc { live.push((at, layout)) };
         }
-        for (at, layout) in live.drain(..) {
+        for (at, layout) in live.as_slice().iter().copied() {
             // SAFETY: live, made with `layout`.
             unsafe { alloc.deallocate(at, layout) };
         }
@@ -328,10 +337,10 @@ fn a_leaked_root_gives_static_handles() {
     let root = Root::new(RootOpts { reserve: 1 << 20, tag: Tag::Other, live_at_drop: crate::LiveAtDrop::Refused }).unwrap_or_else(|e| panic!("{e}"));
     let leaked: &'static Root = Root::leak(root).unwrap_or_else(|e| panic!("{e}"));
     let alloc: blaze_own::Alloc<'static> = leaked.alloc();
-    let mut values: Vec<u32, _> = Vec::new_in(alloc);
-    values.extend_from_slice(&[1, 2, 3]);
-    assert_eq!(leaked.used().live_blocks, 1);
-    drop(values);
+    let values = with alloc = alloc { Vec::<u32>::from_slice(&[1, 2, 3]) };
+    let live = leaked.used().live_blocks;
+    values.drop_with(alloc);
+    assert_eq!(live, 1);
     assert_eq!(leaked.used().live_blocks, 0);
     assert!(leaked.used().carved >= size_of::<Root>(), "the root's own block is carved");
 }
@@ -342,9 +351,9 @@ fn a_leaked_root_gives_static_handles() {
 fn root_reset_decommits_and_reuses_reservation() {
     let mut r = root();
     let first_offset = {
-        let mut buf: Vec<u8, _> = Vec::new_in(r.alloc());
-        buf.resize(2 << 20, 0x5A);
-        let at = r.offset_of(core::ptr::NonNull::from(&buf[0])).expect("inside root");
+        let mut buf = guarded_vec::<u8>(r.alloc(), 0);
+        with alloc = r.alloc() { buf.resize(2 << 20, 0x5A) };
+        let at = some(r.offset_of(core::ptr::NonNull::from(&buf[0])));
         assert!(r.used().committed >= (2 << 20));
         at
     };
@@ -357,9 +366,9 @@ fn root_reset_decommits_and_reuses_reservation() {
     assert_eq!(after.allocations, 0);
     // Reusing the reset root starts at the exact same offset (same reservation).
     {
-        let mut buf: Vec<u8, _> = Vec::new_in(r.alloc());
-        buf.resize(2 << 20, 0xA5);
-        let at = r.offset_of(core::ptr::NonNull::from(&buf[0])).expect("inside root");
+        let mut buf = guarded_vec::<u8>(r.alloc(), 0);
+        with alloc = r.alloc() { buf.resize(2 << 20, 0xA5) };
+        let at = some(r.offset_of(core::ptr::NonNull::from(&buf[0])));
         assert_eq!(at, first_offset);
         assert_eq!(buf[(2 << 20) - 1], 0xA5);
     }
@@ -373,15 +382,15 @@ fn large_extents_split_coalesce_and_extend_in_place() {
     let r = root();
     let alloc = r.alloc();
     let page = page_size();
-    let l1m = Layout::from_size_align(1 << 20, page).expect("1 MiB");
-    let l256k = Layout::from_size_align(256 << 10, page).expect("256 KiB");
-    let l512k = Layout::from_size_align(512 << 10, page).expect("512 KiB");
-    let l64k = Layout::from_size_align(64 << 10, MAX_ALIGN).expect("64 KiB");
+    let l1m = ok(Layout::from_size_align(1 << 20, page));
+    let l256k = ok(Layout::from_size_align(256 << 10, page));
+    let l512k = ok(Layout::from_size_align(512 << 10, page));
+    let l64k = ok(Layout::from_size_align(64 << 10, MAX_ALIGN));
 
     // Pin a trailing block so freeing `big` does not simply uncarve the tail.
-    let big = alloc.allocate(l1m).expect("big").cast::<u8>();
-    let pin = alloc.allocate(l64k).expect("pin").cast::<u8>();
-    assert_eq!(pin.addr().get() % MAX_ALIGN, 0);
+    let big = ok(alloc.allocate(l1m)).cast::<u8>();
+    let pin = ok(alloc.allocate(l64k)).cast::<u8>();
+    assert_eq!(pin.as_ptr().addr() % MAX_ALIGN, 0);
     let carved_after_pin = r.large_stats().0;
     fill(big, 1 << 20, 0x11);
     fill(pin, 64 << 10, 0x22);
@@ -393,9 +402,9 @@ fn large_extents_split_coalesce_and_extend_in_place() {
     assert_eq!(r.large_stats(), (carved_after_pin, 1 << 20, 0, 1));
 
     // Split the 1 MiB free extent into 256 KiB + 256 KiB + 512 KiB with zero carved growth.
-    let a = alloc.allocate(l256k).expect("a").cast::<u8>();
-    let b = alloc.allocate(l256k).expect("b").cast::<u8>();
-    let c = alloc.allocate(l512k).expect("c").cast::<u8>();
+    let a = ok(alloc.allocate(l256k)).cast::<u8>();
+    let b = ok(alloc.allocate(l256k)).cast::<u8>();
+    let c = ok(alloc.allocate(l512k)).cast::<u8>();
     assert_eq!(r.large_stats().0, carved_after_pin, "split reused 1 MiB without carving");
     assert_eq!(r.large_stats().3, 0, "exact split left zero fragments");
     fill(a, 256 << 10, 0x33);
@@ -409,7 +418,7 @@ fn large_extents_split_coalesce_and_extend_in_place() {
     r.verify_large_invariants();
     let allocs_before = r.used().allocations;
     // SAFETY: `a` is live, made with `l256k`; `l512k` is larger, same alignment.
-    let a_grown = unsafe { alloc.grow(a, l256k, l512k) }.expect("grow in place").cast::<u8>();
+    let a_grown = ok(unsafe { alloc.grow(a, l256k, l512k) }).cast::<u8>();
     assert_eq!(a_grown, a, "grew in place into trailing free neighbor");
     assert_eq!(r.used().allocations, allocs_before, "in-place grow performs zero new allocations");
     assert!(holds(a_grown, 256 << 10, 0x33), "prefix bytes preserved on in-place grow");
@@ -417,7 +426,7 @@ fn large_extents_split_coalesce_and_extend_in_place() {
 
     // Shrink `a_grown` from 512 KiB -> 256 KiB in place; trailing 256 KiB returns to free tree.
     // SAFETY: `a_grown` is live, made with `l512k`; `l256k` is smaller, same alignment.
-    let a_shrunk = unsafe { alloc.shrink(a_grown, l512k, l256k) }.expect("shrink in place").cast::<u8>();
+    let a_shrunk = ok(unsafe { alloc.shrink(a_grown, l512k, l256k) }).cast::<u8>();
     assert_eq!(a_shrunk, a_grown, "shrunk in place");
     assert!(holds(a_shrunk, 256 << 10, 0x33));
     assert_eq!(r.large_stats().1, 256 << 10, "shrunk tail returned to warm free tree");
@@ -433,24 +442,24 @@ fn large_extents_split_coalesce_and_extend_in_place() {
     assert_eq!(r.large_stats(), (carved_after_pin, 1 << 20, 0, 1), "3-way coalesce restored single 1 MiB extent");
 
     // Cross-zone Small (8 KiB) -> Large (64 KiB) -> Small (4 KiB), plus tiny 64 KiB-aligned block.
-    let l8k = Layout::from_size_align(8 << 10, 64).expect("8 KiB");
-    let l64k_64 = Layout::from_size_align(64 << 10, 64).expect("64 KiB");
-    let l4k = Layout::from_size_align(4 << 10, 64).expect("4 KiB");
-    let s = alloc.allocate(l8k).expect("small").cast::<u8>();
+    let l8k = ok(Layout::from_size_align(8 << 10, 64));
+    let l64k_64 = ok(Layout::from_size_align(64 << 10, 64));
+    let l4k = ok(Layout::from_size_align(4 << 10, 64));
+    let s = ok(alloc.allocate(l8k)).cast::<u8>();
     fill(s, 8 << 10, 0x66);
     // SAFETY: `s` is live with `l8k`.
-    let promoted = unsafe { alloc.grow(s, l8k, l64k_64) }.expect("promote").cast::<u8>();
+    let promoted = ok(unsafe { alloc.grow(s, l8k, l64k_64) }).cast::<u8>();
     assert!(holds(promoted, 8 << 10, 0x66));
     fill(promoted, 64 << 10, 0x77);
     // SAFETY: `promoted` is live with `l64k_64`.
-    let demoted = unsafe { alloc.shrink(promoted, l64k_64, l4k) }.expect("demote").cast::<u8>();
+    let demoted = ok(unsafe { alloc.shrink(promoted, l64k_64, l4k) }).cast::<u8>();
     assert!(holds(demoted, 4 << 10, 0x77));
     // SAFETY: `demoted` is live with `l4k`.
     unsafe { alloc.deallocate(demoted, l4k) };
 
-    let tiny_64k_align = Layout::from_size_align(16, MAX_ALIGN).expect("16 B @ 64 KiB");
-    let aligned_ptr = alloc.allocate(tiny_64k_align).expect("aligned").cast::<u8>();
-    assert_eq!(aligned_ptr.addr().get() % MAX_ALIGN, 0);
+    let tiny_64k_align = ok(Layout::from_size_align(16, MAX_ALIGN));
+    let aligned_ptr = ok(alloc.allocate(tiny_64k_align)).cast::<u8>();
+    assert_eq!(aligned_ptr.as_ptr().addr() % MAX_ALIGN, 0);
     fill(aligned_ptr, 16, 0x88);
     assert!(holds(aligned_ptr, 16, 0x88));
     // SAFETY: `aligned_ptr` is live with `tiny_64k_align`.
@@ -472,23 +481,23 @@ fn large_extents_split_coalesce_and_extend_in_place() {
 fn small_gap_recycling_eliminates_alignment_holes() {
     let r = root();
     let alloc = r.alloc();
-    let l16 = Layout::from_size_align(16, 16).expect("16 B");
-    let l16k = Layout::from_size_align(16 << 10, 16 << 10).expect("16 KiB");
+    let l16 = ok(Layout::from_size_align(16, 16));
+    let l16k = ok(Layout::from_size_align(16 << 10, 16 << 10));
 
     // 16 B at offset 0, then 16 KiB at offset 16 KiB -> gap `[16, 16384)` recycled into
     // `[16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]` free lists!
-    let first = alloc.allocate(l16).expect("16 B").cast::<u8>();
-    let big = alloc.allocate(l16k).expect("16 KiB").cast::<u8>();
+    let first = ok(alloc.allocate(l16)).cast::<u8>();
+    let big = ok(alloc.allocate(l16k)).cast::<u8>();
     let carved_before = r.used().carved;
     assert_eq!(carved_before, 32 << 10);
 
     let mut reclaimed: [Option<(core::ptr::NonNull<u8>, Layout)>; 10] = [None; 10];
     for (slot, shift) in reclaimed.iter_mut().zip(4..=13u32) {
         let size = 1usize << shift;
-        let layout = Layout::from_size_align(size, size).expect("pow2");
-        let ptr = alloc.allocate(layout).expect("recycled").cast::<u8>();
-        assert_eq!(ptr.addr().get() % size, 0);
-        let off = r.offset_of(ptr).expect("in root");
+        let layout = ok(Layout::from_size_align(size, size));
+        let ptr = ok(alloc.allocate(layout)).cast::<u8>();
+        assert_eq!(ptr.as_ptr().addr() % size, 0);
+        let off = some(r.offset_of(ptr));
         assert!(off >= 16 && off + size <= (16 << 10), "block of {size} B came from recycled gap: off={off}");
         *slot = Some((ptr, layout));
     }
@@ -517,27 +526,27 @@ fn small_gap_recycling_eliminates_alignment_holes() {
 fn large_vec_doubling_churn_coalesces_and_purges_bounded_resident_bytes() {
     let mut r = root();
     let page = page_size();
-    let pin_layout = Layout::from_size_align(64 << 10, page).expect("pin");
-    let big_layout = Layout::from_size_align(4 << 20, page).expect("4 MiB");
+    let pin_layout = ok(Layout::from_size_align(64 << 10, page));
+    let big_layout = ok(Layout::from_size_align(4 << 20, page));
 
     // 1. Interleave 24 × 4 MiB blocks (= 96 MiB) with tiny pins, then free the 4 MiB blocks so
     //    warm free bytes cross the 64 MiB warm budget and trigger `purge_batch`.
-    let mut pins: Vec<core::ptr::NonNull<u8>, _> = Vec::new_in(r.alloc());
-    let mut bigs: Vec<core::ptr::NonNull<u8>, _> = Vec::new_in(r.alloc());
+    let mut pins = guarded_vec::<core::ptr::NonNull<u8>>(r.alloc(), 0);
+    let mut bigs = guarded_vec::<core::ptr::NonNull<u8>>(r.alloc(), 0);
     for i in 0..24usize {
-        let b = r.alloc().allocate(big_layout).expect("4 MiB").cast::<u8>();
+        let b = ok(r.alloc().allocate(big_layout)).cast::<u8>();
         // Touch first and last page so physical pages are faulted in before purge.
-        fill(b, page, i as u8);
+        fill(b, page.min(big_layout.size()), i.to_le_bytes()[0]);
         // SAFETY: `b` is 4 MiB long, live.
-        unsafe { b.as_ptr().add((4 << 20) - 1).write(i as u8) };
-        let p = r.alloc().allocate(pin_layout).expect("pin").cast::<u8>();
-        fill(p, 64 << 10, (i as u8).wrapping_add(0x50));
-        bigs.push(b);
-        pins.push(p);
+        unsafe { b.as_ptr().add((4 << 20) - 1).write(i.to_le_bytes()[0]) };
+        let p = ok(r.alloc().allocate(pin_layout)).cast::<u8>();
+        fill(p, 64 << 10, (i.to_le_bytes()[0]).wrapping_add(0x50));
+        with alloc = r.alloc() { bigs.push(b) };
+        with alloc = r.alloc() { pins.push(p) };
     }
     r.verify_large_invariants();
 
-    for b in bigs.drain(..) {
+    for b in bigs.as_slice().iter().copied() {
         // SAFETY: `b` is live, made with `big_layout`.
         unsafe { r.alloc().deallocate(b, big_layout) };
     }
@@ -560,16 +569,16 @@ fn large_vec_doubling_churn_coalesces_and_purges_bounded_resident_bytes() {
     //    must reuse warm + purged extents with bounded carved peak (never linear in rounds!).
     let carved_before_churn = r.large_stats().0;
     for round in 0..32u8 {
-        let mut v: Vec<u8, _> = Vec::new_in(r.alloc());
+        let mut v = guarded_vec::<u8>(r.alloc(), 0);
         let target = 2usize << 20;
-        v.reserve_exact(32 << 10);
+        with alloc = r.alloc() { v.reserve_exact(32 << 10) };
         for chunk in 0..(target / (64 << 10)) {
             let start = v.len();
-            v.resize(start + (64 << 10), round.wrapping_add(chunk as u8));
+            with alloc = r.alloc() { v.resize(start + (64 << 10), round.wrapping_add(chunk.to_le_bytes()[0])) };
         }
         assert_eq!(v.len(), target);
         assert_eq!(v[0], round);
-        assert_eq!(v[target - 1], round.wrapping_add((target / (64 << 10) - 1) as u8));
+        assert_eq!(v[target - 1], round.wrapping_add(ok(u8::try_from(target / (64 << 10) - 1))));
     }
     r.verify_large_invariants();
     let carved_after_churn = r.large_stats().0;
@@ -579,8 +588,8 @@ fn large_vec_doubling_churn_coalesces_and_purges_bounded_resident_bytes() {
     );
 
     // 3. Verify every pin's bytes survived purging and churn untouched, then free all pins.
-    for (i, p) in pins.drain(..).enumerate() {
-        assert!(holds(p, 64 << 10, (i as u8).wrapping_add(0x50)), "pin {i} corrupted");
+    for (i, p) in pins.as_slice().iter().copied().enumerate() {
+        assert!(holds(p, 64 << 10, (i.to_le_bytes()[0]).wrapping_add(0x50)), "pin {i} corrupted");
         // SAFETY: `p` is live, made with `pin_layout`.
         unsafe { r.alloc().deallocate(p, pin_layout) };
     }
@@ -598,17 +607,17 @@ fn large_vec_doubling_churn_coalesces_and_purges_bounded_resident_bytes() {
     // 5. Dropping a root that still holds purged extents must also subtract its purged bytes cleanly.
     let r2 = root();
     {
-        let mut p2: Vec<core::ptr::NonNull<u8>, _> = Vec::new_in(r2.alloc());
-        let mut b2: Vec<core::ptr::NonNull<u8>, _> = Vec::new_in(r2.alloc());
+        let mut p2 = guarded_vec::<core::ptr::NonNull<u8>>(r2.alloc(), 0);
+        let mut b2 = guarded_vec::<core::ptr::NonNull<u8>>(r2.alloc(), 0);
         for _ in 0..20 {
-            b2.push(r2.alloc().allocate(big_layout).expect("4 MiB").cast::<u8>());
-            p2.push(r2.alloc().allocate(pin_layout).expect("pin").cast::<u8>());
+            with alloc = r2.alloc() { b2.push(ok(r2.alloc().allocate(big_layout)).cast::<u8>()) };
+            with alloc = r2.alloc() { p2.push(ok(r2.alloc().allocate(pin_layout)).cast::<u8>()) };
         }
-        for b in b2.drain(..) {
+        for b in b2.as_slice().iter().copied() {
             // SAFETY: live 4 MiB block.
             unsafe { r2.alloc().deallocate(b, big_layout) };
         }
-        for p in p2.drain(..) {
+        for p in p2.as_slice().iter().copied() {
             // SAFETY: live 64 KiB pin.
             unsafe { r2.alloc().deallocate(p, pin_layout) };
         }
@@ -636,17 +645,15 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
         // Stamp head, middle, and tail windows (bounded work even for 1 MiB blocks).
         let head = len.min(64);
         fill(ptr, head, seed);
-        if len > 128 {
+        if len >= 192 {
             let mid = len / 2;
-            // SAFETY: `mid + 32 <= len` inside the live block.
-            let mid_ptr = unsafe { core::ptr::NonNull::new_unchecked(ptr.as_ptr().add(mid)) };
+            let mid_ptr = some(core::ptr::NonNull::new(ptr.as_ptr().wrapping_add(mid)));
             fill(mid_ptr, 32, seed.wrapping_add(17));
         }
         if len > 64 {
             let tail = (len - 64).min(64);
             let tail_off = len - tail;
-            // SAFETY: `tail_off + tail == len` inside the live block.
-            let tail_ptr = unsafe { core::ptr::NonNull::new_unchecked(ptr.as_ptr().add(tail_off)) };
+            let tail_ptr = some(core::ptr::NonNull::new(ptr.as_ptr().wrapping_add(tail_off)));
             fill(tail_ptr, tail, seed.wrapping_add(31));
         }
     }
@@ -657,17 +664,15 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
         }
         let head = len.min(64);
         assert!(holds(ptr, head, seed), "head corrupted for len={len}");
-        if len > 128 {
+        if len >= 192 {
             let mid = len / 2;
-            // SAFETY: `mid + 32 <= len` inside the live block.
-            let mid_ptr = unsafe { core::ptr::NonNull::new_unchecked(ptr.as_ptr().add(mid)) };
+            let mid_ptr = some(core::ptr::NonNull::new(ptr.as_ptr().wrapping_add(mid)));
             assert!(holds(mid_ptr, 32, seed.wrapping_add(17)), "mid corrupted for len={len}");
         }
         if len > 64 {
             let tail = (len - 64).min(64);
             let tail_off = len - tail;
-            // SAFETY: `tail_off + tail == len` inside the live block.
-            let tail_ptr = unsafe { core::ptr::NonNull::new_unchecked(ptr.as_ptr().add(tail_off)) };
+            let tail_ptr = some(core::ptr::NonNull::new(ptr.as_ptr().wrapping_add(tail_off)));
             assert!(holds(tail_ptr, tail, seed.wrapping_add(31)), "tail corrupted for len={len}");
         }
     }
@@ -684,20 +689,20 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
     fn pick_layout(rng: &mut u64) -> Layout {
         let bucket = next_rng(rng) % 10;
         let size = match bucket {
-            0..=2 => (next_rng(rng) as usize % 512) + 1,
-            3..=4 => (next_rng(rng) as usize % 4096) + 513,
-            5 => (next_rng(rng) as usize % (12 << 10)) + (4 << 10) + 1,
-            6..=8 => (next_rng(rng) as usize % (512 << 10)) + (16 << 10) + 1,
-            _ => (next_rng(rng) as usize % (2 << 20)) + (512 << 10),
+            0..=2 => crate::tests::low_word(next_rng(rng)) % 512 + 1,
+            3..=4 => crate::tests::low_word(next_rng(rng)) % 4096 + 513,
+            5 => crate::tests::low_word(next_rng(rng)) % (12 << 10) + (4 << 10) + 1,
+            6..=8 => crate::tests::low_word(next_rng(rng)) % (512 << 10) + (16 << 10) + 1,
+            _ => crate::tests::low_word(next_rng(rng)) % (2 << 20) + (512 << 10),
         };
         let aligns = [1usize, 8, 16, 64, 512, 4096, 16384, MAX_ALIGN];
-        let align = aligns[(next_rng(rng) as usize) % aligns.len()];
-        Layout::from_size_align(size, align).expect("valid layout")
+        let align = aligns[crate::tests::low_word(next_rng(rng)) % aligns.len()];
+        ok(Layout::from_size_align(size, align))
     }
 
     fn execute_sequence(r: &mut Root, seed: u64, steps: usize, trace_out: &mut [usize]) -> usize {
         let oracle_root = root();
-        let mut live: Vec<Entry, _> = Vec::with_capacity_in(256, oracle_root.alloc());
+        let mut live = guarded_vec::<Entry>(oracle_root.alloc(), 256);
         let mut rng = seed;
         let mut live_bytes_oracle = 0usize;
         let mut trace_len = 0usize;
@@ -707,9 +712,9 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
             if live.is_empty() || (op < 5 && live.len() < 160) {
                 // Allocate
                 let layout = pick_layout(&mut rng);
-                let ptr = r.alloc().allocate(layout).expect("dst alloc").cast::<u8>();
-                assert_eq!(ptr.addr().get() % layout.align(), 0, "step {step} align mismatch");
-                let offset = r.offset_of(ptr).expect("in root");
+                let ptr = ok(r.alloc().allocate(layout)).cast::<u8>();
+                assert_eq!(ptr.as_ptr().addr() % layout.align(), 0, "step {step} align mismatch");
+                let offset = some(r.offset_of(ptr));
                 // Zero-overlap oracle check against all live entries.
                 let end = offset + layout.size();
                 for existing in live.as_slice() {
@@ -720,9 +725,9 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
                         existing.offset
                     );
                 }
-                let byte_seed = (next_rng(&mut rng) & 0xff) as u8;
+                let byte_seed = next_rng(&mut rng).to_le_bytes()[0];
                 stamp(ptr, layout.size(), byte_seed);
-                live.push(Entry { ptr, offset, layout, seed: byte_seed });
+                with alloc = oracle_root.alloc() { live.push(Entry { ptr, offset, layout, seed: byte_seed }) };
                 live_bytes_oracle += layout.size();
                 if trace_len < trace_out.len() {
                     trace_out[trace_len] = offset;
@@ -730,7 +735,7 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
                 }
             } else if op < 7 {
                 // Grow or Shrink (including cross-zone Small <-> Large!)
-                let idx = (next_rng(&mut rng) as usize) % live.len();
+                let idx = crate::tests::low_word(next_rng(&mut rng)) % live.len();
                 let (old_ptr, old_layout, old_seed) = {
                     let e = &live[idx];
                     (e.ptr, e.layout, e.seed)
@@ -740,14 +745,14 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
                 let keep_prefix = old_layout.size().min(new_layout.size()).min(64);
                 let new_ptr = if new_layout.size() >= old_layout.size() {
                     // SAFETY: `old_ptr` is live with `old_layout`, `new_layout.size() >= old`.
-                    unsafe { r.alloc().grow(old_ptr, old_layout, new_layout) }.expect("dst grow").cast::<u8>()
+                    ok(unsafe { r.alloc().grow(old_ptr, old_layout, new_layout) }).cast::<u8>()
                 } else {
                     // SAFETY: `old_ptr` is live with `old_layout`, `new_layout.size() < old`.
-                    unsafe { r.alloc().shrink(old_ptr, old_layout, new_layout) }.expect("dst shrink").cast::<u8>()
+                    ok(unsafe { r.alloc().shrink(old_ptr, old_layout, new_layout) }).cast::<u8>()
                 };
-                assert_eq!(new_ptr.addr().get() % new_layout.align(), 0);
+                assert_eq!(new_ptr.as_ptr().addr() % new_layout.align(), 0);
                 assert!(holds(new_ptr, keep_prefix, old_seed), "step {step} prefix lost on resize");
-                let new_off = r.offset_of(new_ptr).expect("in root");
+                let new_off = some(r.offset_of(new_ptr));
                 let new_end = new_off + new_layout.size();
                 for (j, other) in live.as_slice().iter().enumerate() {
                     if j == idx {
@@ -761,7 +766,7 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
                     );
                 }
                 live_bytes_oracle = live_bytes_oracle - old_layout.size() + new_layout.size();
-                let new_seed = (next_rng(&mut rng) & 0xff) as u8;
+                let new_seed = next_rng(&mut rng).to_le_bytes()[0];
                 stamp(new_ptr, new_layout.size(), new_seed);
                 live[idx] = Entry { ptr: new_ptr, offset: new_off, layout: new_layout, seed: new_seed };
                 if trace_len < trace_out.len() {
@@ -770,7 +775,7 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
                 }
             } else {
                 // Deallocate
-                let idx = (next_rng(&mut rng) as usize) % live.len();
+                let idx = crate::tests::low_word(next_rng(&mut rng)) % live.len();
                 let entry = live.remove_swap(idx);
                 verify_stamp(entry.ptr, entry.layout.size(), entry.seed);
                 // SAFETY: `entry.ptr` is live with `entry.layout`.
@@ -788,11 +793,12 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
 
             // Mid-run full drain + reset check.
             if step == steps / 2 {
-                for entry in live.drain(..) {
+                for entry in live.as_slice() {
                     verify_stamp(entry.ptr, entry.layout.size(), entry.seed);
-                    // SAFETY: live entry.
+                    // SAFETY: each live block is visited once with its current layout.
                     unsafe { r.alloc().deallocate(entry.ptr, entry.layout) };
                 }
+                live.clear();
                 live_bytes_oracle = 0;
                 r.verify_large_invariants();
                 let _ = r.reset();
@@ -803,9 +809,9 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
             }
         }
 
-        for entry in live.drain(..) {
+        for entry in live.as_slice() {
             verify_stamp(entry.ptr, entry.layout.size(), entry.seed);
-            // SAFETY: live entry.
+            // SAFETY: each live block is visited once with its current layout.
             unsafe { r.alloc().deallocate(entry.ptr, entry.layout) };
         }
         r.verify_large_invariants();
@@ -842,14 +848,14 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
     thread::scope(|scope| {
         for tid in 0..WORKERS {
             scope.spawn(move || {
-                let mut state = 0xA076_1D64_78BD_642Fu64 ^ ((tid as u64 + 1) * 0xE703_7ED1_A0B4_28DBu64);
+                let mut state = 0xA076_1D64_78BD_642Fu64 ^ (crate::tag::as_u64(tid) + 1).wrapping_mul(0xE703_7ED1_A0B4_28DBu64);
                 let mut next = || {
                     state ^= state << 13;
                     state ^= state >> 7;
                     state ^= state << 17;
                     state
                 };
-                let mut held: Vec<(core::ptr::NonNull<u8>, Layout, u8), _> = Vec::with_capacity_in(64, shared);
+                let mut held = guarded_vec::<(core::ptr::NonNull<u8>, Layout, u8)>(Alloc::from(shared), 64);
                 let sizes = [
                     16usize, 128, 512, 1024, 2048, 4096, 8192, 16384, 32 << 10, 128 << 10, 512 << 10, 1 << 20,
                 ];
@@ -858,51 +864,52 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
                 for step in 0..160usize {
                     let op = next() % 10;
                     if held.is_empty() || (op < 6 && held.len() < 32) {
-                        let size = sizes[(next() as usize) % sizes.len()];
-                        let align = aligns[(next() as usize) % aligns.len()];
-                        let layout = Layout::from_size_align(size, align).expect("layout");
-                        let ptr = shared.allocate(layout).expect("alloc").cast::<u8>();
-                        assert_eq!(ptr.addr().get() % align, 0);
-                        let seed = ((tid ^ step) & 0xff) as u8;
-                        let head = size.min(64);
+                        let size = sizes[crate::tests::low_word(next()) % sizes.len()];
+                        let align = aligns[crate::tests::low_word(next()) % aligns.len()];
+                        let layout = ok(Layout::from_size_align(size, align));
+                        let ptr = ok(shared.allocate(layout)).cast::<u8>();
+                        assert_eq!(ptr.as_ptr().addr() % align, 0);
+                        let seed = (tid ^ step).to_le_bytes()[0];
+                        // Reserve a separate last byte even for the 16-byte class.
+                        let head = (size - 1).min(64);
                         fill(ptr, head, seed);
                         // SAFETY: last byte is inside live block of `size` bytes.
                         unsafe { ptr.as_ptr().add(size - 1).write(seed.wrapping_add(0x7F)) };
-                        held.push((ptr, layout, seed));
+                        with alloc = Alloc::from(shared) { held.push((ptr, layout, seed)) };
                     } else if op < 8 {
-                        let idx = (next() as usize) % held.len();
+                        let idx = crate::tests::low_word(next()) % held.len();
                         let (ptr, old_layout, seed) = held[idx];
-                        let old_head = old_layout.size().min(64);
+                        let old_head = (old_layout.size() - 1).min(64);
                         assert!(holds(ptr, old_head, seed));
-                        let new_size = sizes[(next() as usize) % sizes.len()];
-                        let new_layout = Layout::from_size_align(new_size, old_layout.align()).expect("layout");
-                        let keep = old_layout.size().min(new_size).min(64);
+                        let new_size = sizes[crate::tests::low_word(next()) % sizes.len()];
+                        let new_layout = ok(Layout::from_size_align(new_size, old_layout.align()));
+                        let keep = old_head.min(new_size);
                         let new_ptr = if new_size >= old_layout.size() {
                             // SAFETY: live block, `new_size >= old_size`.
-                            unsafe { shared.grow(ptr, old_layout, new_layout) }.expect("grow").cast::<u8>()
+                            ok(unsafe { shared.grow(ptr, old_layout, new_layout) }).cast::<u8>()
                         } else {
                             // SAFETY: live block, `new_size < old_size`.
-                            unsafe { shared.shrink(ptr, old_layout, new_layout) }.expect("shrink").cast::<u8>()
+                            ok(unsafe { shared.shrink(ptr, old_layout, new_layout) }).cast::<u8>()
                         };
                         assert!(holds(new_ptr, keep, seed));
                         let new_seed = seed.wrapping_add(3);
-                        fill(new_ptr, new_size.min(64), new_seed);
+                        fill(new_ptr, (new_size - 1).min(64), new_seed);
                         // SAFETY: last byte is inside live block of `new_size` bytes.
                         unsafe { new_ptr.as_ptr().add(new_size - 1).write(new_seed.wrapping_add(0x7F)) };
                         held[idx] = (new_ptr, new_layout, new_seed);
                     } else {
-                        let idx = (next() as usize) % held.len();
+                        let idx = crate::tests::low_word(next()) % held.len();
                         let (ptr, layout, seed) = held.remove_swap(idx);
-                        assert!(holds(ptr, layout.size().min(64), seed));
-                        // SAFETY: last byte is inside live block.
+                        assert!(holds(ptr, (layout.size() - 1).min(64), seed));
+                        // SAFETY: allocation and every resize stamp the live final byte before insertion.
                         let last = unsafe { ptr.as_ptr().add(layout.size() - 1).read() };
                         assert_eq!(last, seed.wrapping_add(0x7F));
                         // SAFETY: live block from `shared`.
                         unsafe { shared.deallocate(ptr, layout) };
                     }
                 }
-                for (ptr, layout, seed) in held.drain(..) {
-                    assert!(holds(ptr, layout.size().min(64), seed));
+                for (ptr, layout, seed) in held.as_slice().iter().copied() {
+                    assert!(holds(ptr, (layout.size() - 1).min(64), seed));
                     // SAFETY: live block from `shared`.
                     unsafe { shared.deallocate(ptr, layout) };
                 }

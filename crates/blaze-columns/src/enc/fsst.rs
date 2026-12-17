@@ -61,7 +61,7 @@ pub struct Table {
 /// Up to 8 bytes of `s` from `at`, little-endian, and how many.
 #[inline(always)]
 fn window(s: &[u8], at: usize) -> (u64, usize) {
-    match s.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+    match super::array_at::<8>(s, at) {
         Some(b) => (u64::from_le_bytes(*b), 8),
         None => {
             let rest = &s[at.min(s.len())..];
@@ -115,7 +115,7 @@ impl Table {
     #[inline]
     fn longest(&self, s: &[u8], at: usize) -> Option<(u8, usize)> {
         let (bytes, have) = window(s, at);
-        let b = usize::from(s[at]);
+        let b = usize::from(*s.get(at)?);
         for &code in &self.order[usize::from(self.first[b])..usize::from(self.first[b + 1])] {
             let len = usize::from(self.lens[usize::from(code)]);
             if len <= have && (bytes & bits::mask((8 * len).truncate_to::<u8>())) == self.symbols[usize::from(code)] {
@@ -144,14 +144,14 @@ impl Table {
                 let s = &s[..s.len().min(SAMPLE - read)];
                 read += s.len();
                 let (mut at, mut prev) = (0usize, None::<usize>);
-                while at < s.len() {
+                while let Some(&byte) = s.get(at) {
                     let (code, len) = match table.longest(s, at) {
                         Some((code, len)) => (usize::from(code), len),
-                        None => (256 + usize::from(s[at]), 1),
+                        None => (256 + usize::from(byte), 1),
                     };
                     single[code] += 1;
                     if len > 1 {
-                        single[256 + usize::from(s[at])] += 1;
+                        single[256 + usize::from(byte)] += 1;
                     }
                     if let Some(p) = prev {
                         pairs[p * CODES + code] += 1;
@@ -160,32 +160,36 @@ impl Table {
                     at += len;
                 }
             }
-            let symbol = |code: usize| -> (u64, u8) {
-                if code >= 256 { ((code - 256).widen_to::<u64>(), 1) } else { (table.symbols[code], table.lens[code]) }
+            let symbol = |code: usize| -> Result<(u64, u8), EncError> {
+                if code >= 256 {
+                    return Ok(((code - 256).widen_to::<u64>(), 1));
+                }
+                if code >= table.n {
+                    return Err(EncError::Corrupt { what: "unassigned FSST training code", at: code });
+                }
+                Ok((table.symbols[code], table.lens[code]))
             };
             candidates.clear();
-            for code in 0..CODES {
-                let count = single[code];
+            for (code, &count) in single.iter().enumerate() {
                 if count > 0 {
-                    let (bytes, len) = symbol(code);
+                    let (bytes, len) = symbol(code)?;
                     candidates.try_reserve(1)?;
                     candidates.push((bytes, len, u64::from(count) * u64::from(len)));
                 }
             }
-            for a in 0..CODES {
-                if single[a] == 0 {
+            for (a, (&frequency, row)) in single.iter().zip(pairs.chunks_exact(CODES)).enumerate() {
+                if frequency == 0 {
                     continue;
                 }
-                let (ab, al) = symbol(a);
+                let (ab, al) = symbol(a)?;
                 if al >= 8 {
                     continue;
                 }
-                for b in 0..CODES {
-                    let count = pairs[a * CODES + b];
+                for (b, &count) in row.iter().enumerate() {
                     if count == 0 {
                         continue;
                     }
-                    let (bb, bl) = symbol(b);
+                    let (bb, bl) = symbol(b)?;
                     let len = (al + bl).min(8);
                     let bytes = (ab | (bb << (8 * u32::from(al)))) & bits::mask(8 * len);
                     candidates.try_reserve(1)?;
@@ -218,9 +222,13 @@ impl Table {
 
     /// Appends `s` cut into the table's codes.
     pub fn encode(&self, s: &[u8], out: &mut Vec<u8>) -> Result<(), EncError> using alloc: Alloc<'_> {
-        out.try_reserve(2 * s.len())?;
+        let worst = s.len().checked_mul(2).ok_or(EncError::TooLong {
+            what: "an escaped FSST string",
+            len: s.len(),
+        })?;
+        out.try_reserve(worst)?;
         let mut at = 0;
-        while at < s.len() {
+        while let Some(&byte) = s.get(at) {
             match self.longest(s, at) {
                 Some((code, len)) => {
                     out.push(code);
@@ -229,7 +237,7 @@ impl Table {
                 None => {
                     out.push(ESCAPE);
                     if !plant::on(Plant::EscapeDropsByte) {
-                        out.push(s[at]);
+                        out.push(byte);
                     }
                     at += 1;
                 }
@@ -243,8 +251,11 @@ impl Table {
         1 + self.n + self.lens[..self.n].iter().map(|&l| usize::from(l)).sum::<usize>()
     }
 
-    /// Writes the table into its `self.size()` reserved bytes.
+    /// Writes the table into its `self.size()` reserved bytes. A shorter buffer is left untouched.
     pub fn write(&self, out: &mut [u8]) {
+        if out.len() < self.size() {
+            return;
+        }
         out[0] = self.n.truncate_to::<u8>();
         out[1..1 + self.n].copy_from_slice(&self.lens[..self.n]);
         let mut at = 1 + self.n;
@@ -273,11 +284,11 @@ impl Decoder {
         let mut from = 1 + n;
         for (c, &len) in lens.iter().enumerate() {
             if len == 0 || len > 8 {
-                return Err(EncError::Corrupt { what: "a symbol of no or more than 8 bytes", at: at + 1 + c });
+                return Err(EncError::Corrupt { what: "a symbol of no or more than 8 bytes", at: at.saturating_add(1 + c) });
             }
             let symbol = bytes
                 .get(from..from + usize::from(len))
-                .ok_or(EncError::Corrupt { what: "a symbol past the table's end", at: at + from })?;
+                .ok_or(EncError::Corrupt { what: "a symbol past the table's end", at: at.saturating_add(from) })?;
             let mut b = [0u8; 8];
             b[..symbol.len()].copy_from_slice(symbol);
             decoder.symbols[c] = u64::from_le_bytes(b);
@@ -289,25 +300,25 @@ impl Decoder {
 
     /// The most bytes `codes` can decode to: 8 a code.
     pub fn bound(codes: &[u8]) -> usize {
-        8 * codes.len()
+        codes.len().saturating_mul(8)
     }
 
     /// `codes` decoded into the start of `buf` (at least [`Decoder::bound`] long); the bytes
     /// written. `index` names the string in an error.
-    #[inline]
+    #[inline(always)]
     pub fn decode(&self, codes: &[u8], buf: &mut [u8], index: usize) -> Result<usize, EncError> {
         let need = Decoder::bound(codes);
-        if buf.len() < need {
-            return Err(EncError::Buffer { index, need, have: buf.len() });
+        let have = buf.len();
+        if have < need {
+            return Err(EncError::Buffer { index, need, have });
         }
         let (mut at, mut o) = (0usize, 0usize);
-        while at < codes.len() {
-            let code = codes[at];
+        while let Some(&code) = codes.get(at) {
             if code == ESCAPE {
                 let Some(&byte) = codes.get(at + 1) else {
                     return Err(EncError::Corrupt { what: "an escape at a string's end", at });
                 };
-                buf[o] = byte;
+                *buf.get_mut(o).ok_or(EncError::Buffer { index, need, have })? = byte;
                 o += 1;
                 at += 2;
                 continue;
@@ -317,7 +328,8 @@ impl Decoder {
                 return Err(EncError::Corrupt { what: "a code no symbol is", at });
             }
             // 8 bytes a code are in `buf`: the whole word is written, `len` of it kept.
-            buf[o..o + 8].copy_from_slice(&self.symbols[usize::from(code)].to_le_bytes());
+            buf.get_mut(o..o + 8).ok_or(EncError::Buffer { index, need, have })?
+                .copy_from_slice(&self.symbols[usize::from(code)].to_le_bytes());
             o += len;
             at += 1;
         }

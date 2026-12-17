@@ -1,0 +1,53 @@
+{
+  "crate": "blaze-dust",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Enforce traversal budgets on hardlinks/special entries, align dedup cap with budget, mark capped totals, and validate active state and child components",
+      "mechanism": "Tracked every visited entry against traversal budgets, bounded hardlink deduplication by traversal budget instead of stopping silently at 16,384 identities, marked depth/queue/byte-overflow truncations as capped, validated active state and child components before queueing, fixed negative timestamp handling, and removed Stage-0 let-chains and + use<...> captures.",
+      "files": [
+        "crates/blaze-dust/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Replace narrowing conversions and bound path allocations in dust scanner",
+      "mechanism": "Replaced 8 narrowing/float conversions with explicit checked helpers and bounded path buffer allocations at 128 KiB in lib.rs.",
+      "files": [
+        "crates/blaze-dust/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove the test-only Rust std import.",
+      "mechanism": "Dust tests use core assertions and explicit allocation.",
+      "files": [
+        "crates/blaze-dust/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live progressive disk-usage traversal engine consumed by blaze-shell."
+  },
+  "conclusions": [
+    "All P0/P1 traversal, budget, hardlink-dedup, and cap-reporting defects fixed by construction; symlinks are never queued for descent (#3914).",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review replaced the production `as` cast in unit_fraction with explicit binary32 rounding to nearest, ties to even. The directory queue already uses cap::Vec.",
+    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 made child path appends fallible. Refusal frees the partial path and marks traversal capped. The cap::Vec queue and LinearGuard retain the blaze-shell API. Static review only.",
+    "H442 static audit only. Directory scanning changed internally in #4274. The shell driver uses unchanged public APIs."
+  ]
+}

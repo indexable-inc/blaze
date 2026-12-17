@@ -5,12 +5,8 @@
 //! 16-, 32- and 64-byte boundaries, and random text and token soups from `blaze_sim`; with a
 //! planted-bug control per oracle that must catch the plant (rule 53).
 
-use std::borrow::ToOwned;
 use std::path::{Path, PathBuf};
-use std::string::String;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::vec::Vec;
-use std::{format, vec};
 
 use blaze_int::Int;
 use blaze_sim::{Broke, Config, Tape};
@@ -18,11 +14,12 @@ use blaze_sim::{Broke, Config, Tape};
 use crate::lexer::{Plant, tokenize_planted};
 use crate::skip::skip_body_in;
 use crate::{
-    Base, Cpu, DocStyle, FrontmatterAllowed, LiteralKind, Masks, SkipError, Token, TokenKind, classify, skip_body,
-    tokenize, validate,
+    Base, Cpu, DocStyle, FrontmatterAllowed, LiteralKind, Masks, SkipError, SkipOptions, Token, TokenKind,
+    classify, skip_body, skip_body_with, tokenize, validate,
 };
 
 /// The widest path this machine runs, detected once here (the crate itself detects nothing).
+#[expect(blaze::forbid_unsafe_by_default, reason = "Runtime AVX2 detection guards the CPU constructor")]
 fn widest() -> Cpu {
     #[cfg(target_arch = "x86_64")]
     {
@@ -34,8 +31,18 @@ fn widest() -> Cpu {
     Cpu::BASELINE
 }
 
-fn cpus() -> Vec<Cpu> {
-    widest().and_narrower().collect()
+fn cpus() -> impl Iterator<Item = Cpu> {
+    widest().and_narrower()
+}
+
+#[test]
+fn cpu_paths_include_each_narrower_path_once() {
+    assert!(Cpu::SCALAR.and_narrower().eq([Cpu::SCALAR]));
+    assert!(Cpu::BASELINE.and_narrower().eq([Cpu::BASELINE, Cpu::SCALAR]));
+    let cpu = widest();
+    if cpu != Cpu::BASELINE {
+        assert!(cpu.and_narrower().eq([cpu, Cpu::BASELINE, Cpu::SCALAR]));
+    }
 }
 
 // ---- The reference lexer, in this crate's types.
@@ -153,32 +160,46 @@ fn same_tokens(what: &str, text: &str, frontmatter: FrontmatterAllowed, cpu: Cpu
     Ok(())
 }
 
-/// Tokenize and count braces: the skipper's reference.
+/// Ordinary Rust reference for RUST_2015. Extension fixtures use known body boundaries.
 fn counted(text: &str) -> Result<usize, SkipError> {
     if !text.starts_with('{') {
         return Err(SkipError::NotAtBrace);
     }
     let mut depth = 0usize;
     let mut at = 0usize;
-    for token in rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No) {
-        match token.kind {
-            rustc_lexer::TokenKind::OpenBrace => depth += 1,
-            rustc_lexer::TokenKind::CloseBrace => {
+    while at < text.len() {
+        let rest = &text[at..];
+        if rest.starts_with("c\"") {
+            at += 1;
+            continue;
+        }
+        if rest.starts_with("cr\"") || rest.starts_with("cr#") {
+            at += 2;
+            continue;
+        }
+        let token = rustc_lexer::Cursor::new(rest, rustc_lexer::FrontmatterAllowed::No).advance_token();
+        if matches!(token.kind, rustc_lexer::TokenKind::GuardedStrPrefix | rustc_lexer::TokenKind::ForcedKeywordIdent) {
+            at += 1;
+        } else if token.kind == rustc_lexer::TokenKind::RawLifetime {
+            at += 2;
+        } else {
+            if token.kind == rustc_lexer::TokenKind::OpenBrace {
+                depth += 1;
+            } else if token.kind == rustc_lexer::TokenKind::CloseBrace {
                 depth -= 1;
                 if depth == 0 {
                     return Ok(at);
                 }
             }
-            _ => {}
+            at += token.len.widen_to::<usize>();
         }
-        at += token.len.widen_to::<usize>();
     }
     Err(SkipError::Unclosed)
 }
 
 fn same_skip(what: &str, text: &str, cpu: Cpu, plant: Plant) -> Result<(), Broke> {
     let want = counted(text);
-    let got = skip_body_in(cpu, text, plant);
+    let got = skip_body_in(cpu, text, SkipOptions::RUST_2015, plant);
     if got == want {
         Ok(())
     } else {
@@ -211,30 +232,35 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
+        let kind = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
         if kind.is_dir() {
             if path.file_name().is_some_and(|name| name == "target" || name == ".git") {
                 continue;
             }
-            rust_files(&path, out);
+            rust_files(&path, out)?;
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 /// Every `.rs` file under `library/` and `crates/`, sorted, with its bytes.
-fn tree_sources() -> Vec<(PathBuf, Vec<u8>)> {
+fn tree_sources() -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut paths = Vec::new();
     for dir in ["library", "crates"] {
-        rust_files(&root().join(dir), &mut paths);
+        rust_files(&root().join(dir), &mut paths)?;
     }
     paths.sort();
-    paths.into_iter().filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes))).collect()
+    paths.into_iter().map(|path| {
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((path, bytes))
+    }).collect()
 }
 
 /// `check` on every file, on all cores; the first failure, if any.
@@ -253,7 +279,13 @@ fn over_files(files: &[(PathBuf, Vec<u8>)], check: impl Fn(&Path, &[u8]) -> Resu
                 })
             })
             .collect();
-        handles.into_iter().map(|handle| handle.join().expect("a checking thread panicked")).collect()
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(result) => result,
+                Err(_) => panic!("a checking thread panicked"),
+            })
+            .collect()
     })
 }
 
@@ -265,32 +297,50 @@ fn broke(e: Broke) -> String {
 
 /// The `{` offsets of every fn body in `text`: the first `{` or `;` token after each `fn`.
 fn fn_bodies(text: &str) -> Vec<usize> {
+    use rustc_lexer::TokenKind as R;
+
     let mut bodies = Vec::new();
     let mut at = 0usize;
     let mut after_fn = false;
     for token in rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No) {
         let len = token.len.widen_to::<usize>();
         match token.kind {
-            rustc_lexer::TokenKind::Ident if &text[at..at + len] == "fn" => after_fn = true,
-            rustc_lexer::TokenKind::OpenBrace if after_fn => {
+            R::Ident if &text[at..at + len] == "fn" => after_fn = true,
+            R::OpenBrace if after_fn => {
                 bodies.push(at);
                 after_fn = false;
             }
-            rustc_lexer::TokenKind::Semi => after_fn = false,
-            _ => {}
+            R::Semi => after_fn = false,
+            R::Ident | R::OpenBrace | R::LineComment { .. } | R::BlockComment { .. }
+            | R::Whitespace | R::Frontmatter { .. } | R::InvalidIdent | R::RawIdent
+            | R::ForcedKeywordIdent | R::UnknownPrefix | R::UnknownPrefixLifetime
+            | R::RawLifetime | R::GuardedStrPrefix | R::Literal { .. } | R::Lifetime { .. }
+            | R::Comma | R::Dot | R::OpenParen | R::CloseParen | R::CloseBrace | R::OpenBracket
+            | R::CloseBracket | R::At | R::Pound | R::Tilde | R::Question | R::Colon | R::Dollar
+            | R::Eq | R::Bang | R::Lt | R::Gt | R::Minus | R::And | R::Or | R::Plus | R::Star
+            | R::Slash | R::Caret | R::Percent | R::Unknown | R::Eof => {}
         }
         at += len;
     }
     bodies
 }
 
+#[test]
+fn body_fixtures_ignore_raw_names_declarations_and_quoted_braces() {
+    let text = r#"r#fn {} fn f(); {} fn g(#[doc = "{"] x: u8 /* { */) {}"#;
+    let Some(open) = text.rfind('{') else {
+        panic!("missing function body in {text:?}");
+    };
+    assert_eq!(fn_bodies(text), vec![open]);
+}
+
 /// The refinement: every lexer, skipper, UTF-8 validator, and byte classifier SIMD/scalar path agrees with `rustc_lexer::tokenize`, `core::str::from_utf8`, and the scalar predicates across all boundaries.
 #[test]
-fn every_file_of_the_trees_lexes_validates_and_skips_as_the_references_do() {
-    let files = tree_sources();
+fn every_file_of_the_trees_lexes_validates_and_skips_as_the_references_do() -> Result<(), String> {
+    let files = tree_sources()?;
     assert!(files.len() > 1000, "the trees under {} hold only {} .rs files", root().display(), files.len());
     let cpu = widest();
-    let checked = over_files(&files, |path, bytes| {
+    over_files(&files, |path, bytes| {
         let what = format!("{}", path.display());
         same_utf8(&what, bytes, cpu).map_err(broke)?;
         let Ok(text) = core::str::from_utf8(bytes) else { return Ok(()) };
@@ -299,17 +349,14 @@ fn every_file_of_the_trees_lexes_validates_and_skips_as_the_references_do() {
             same_skip(&format!("{what}, the fn body at byte {body}"), &text[body..], cpu, Plant::Clean).map_err(broke)?;
         }
         Ok(())
-    });
-    if let Err(why) = checked {
-        panic!("{why}");
-    }
+    })
 }
 
 #[test]
-fn every_path_is_the_same_on_a_sample_of_the_trees() {
-    let files = tree_sources();
+fn every_path_is_the_same_on_a_sample_of_the_trees() -> Result<(), String> {
+    let files = tree_sources()?;
     let sample: Vec<_> = files.into_iter().step_by(23).collect();
-    let checked = over_files(&sample, |path, bytes| {
+    over_files(&sample, |path, bytes| {
         let what = format!("{}", path.display());
         for cpu in cpus() {
             same_utf8(&what, bytes, cpu).map_err(broke)?;
@@ -325,10 +372,7 @@ fn every_path_is_the_same_on_a_sample_of_the_trees() {
             }
         }
         Ok(())
-    });
-    if let Err(why) = checked {
-        panic!("{why}");
-    }
+    })
 }
 
 // ---- The corpus: every string and comment form, around every block boundary.
@@ -364,7 +408,7 @@ fn shared_byte_scanner_preserves_tokens_and_newline_offsets() {
     let expected_unterminated = reference(&unterminated, FrontmatterAllowed::No);
     for cpu in cpus() {
         assert_eq!(tokenize(&text, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(), expected_tokens);
-        assert_eq!(skip_body(cpu, &text), expected_body);
+        assert_eq!(skip_body_with(cpu, &text, SkipOptions::RUST_2015), expected_body);
         assert_eq!(
             tokenize(&unterminated, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(),
             expected_unterminated,
@@ -391,8 +435,8 @@ fn shared_byte_scanner_preserves_tokens_and_newline_offsets() {
 }
 
 #[test]
-fn token_spans_match_at_every_word_offset() {
-    let paths = cpus();
+fn token_spans_match_at_every_word_offset() -> Result<(), Broke> {
+    let fastest = widest();
     for len in 0..=72 {
         let run = "a".repeat(len);
         let spaces = " ".repeat(len);
@@ -401,12 +445,13 @@ fn token_spans_match_at_every_word_offset() {
             let pad = ";".repeat(offset);
             let text = format!(
                 "{pad}{run}é漢_9{run};{spaces}\t\u{2028}{spaces}\r\n\
+                 x.match {{ _ => 0 }} |> f(_); x | > y;\
                  //{run}🦀\r\n/*{run}/*é*/{run}*/ //{run}\n\
                  \"{run}\\\"{run}🦀\"é{run}; 'é' 'a{run} 'r#é; \
                  0b{separators}; 0o{separators}7; 1e+{separators}; 1e-{separators}9f32"
             );
             let want = reference(&text, FrontmatterAllowed::No);
-            for &cpu in &paths {
+            for cpu in fastest.and_narrower() {
                 let mut tokens = tokenize(&text, FrontmatterAllowed::No, cpu);
                 let mut start = 0usize;
                 for &token in &want {
@@ -421,12 +466,12 @@ fn token_spans_match_at_every_word_offset() {
         }
         for ending in ["\n", "\r\n", "\r\n ", "\u{200e}"] {
             let text = format!("{spaces}{ending}---toml\nx\n---\nfn f() {{}}");
-            for &cpu in &paths {
-                same_tokens("leading whitespace", &text, FrontmatterAllowed::Yes, cpu, Plant::Clean)
-                    .expect("frontmatter matches rustc_lexer");
+            for cpu in fastest.and_narrower() {
+                same_tokens("leading whitespace", &text, FrontmatterAllowed::Yes, cpu, Plant::Clean)?;
             }
         }
     }
+    Ok(())
 }
 
 const PIECES: &[&str] = &[
@@ -576,29 +621,27 @@ const SEQUENCES: &[&[u8]] = &[
 ];
 
 #[test]
-fn utf8_after_ascii_runs_at_unaligned_offsets() {
-    let paths = cpus();
+fn utf8_after_ascii_runs_at_unaligned_offsets() -> Result<(), Broke> {
+    let fastest = widest();
     let mut bytes = [b'x'; 7 + 72 + 4 + 8];
     for offset in 0..8 {
         for len in 0..=72 {
             let at = offset + len;
             bytes[at..at + 4].copy_from_slice("🦀".as_bytes());
-            for &cpu in &paths {
+            for cpu in fastest.and_narrower() {
                 for end in at..=at + 4 {
-                    same_utf8("ASCII and a possibly truncated scalar", &bytes[offset..end], cpu)
-                        .expect("validity and first error offset match core");
+                    same_utf8("ASCII and a possibly truncated scalar", &bytes[offset..end], cpu)?;
                 }
-                same_utf8("UTF-8 between ASCII runs", &bytes[offset..at + 12], cpu)
-                    .expect("mixed word matches core");
+                same_utf8("UTF-8 between ASCII runs", &bytes[offset..at + 12], cpu)?;
             }
             bytes[at] = 0xff;
-            for &cpu in &paths {
-                same_utf8("invalid lead between ASCII runs", &bytes[offset..at + 12], cpu)
-                    .expect("first error offset matches core");
+            for cpu in fastest.and_narrower() {
+                same_utf8("invalid lead between ASCII runs", &bytes[offset..at + 12], cpu)?;
             }
             bytes[at..at + 4].fill(b'x');
         }
     }
+    Ok(())
 }
 
 fn utf8_case(tape: &Tape) -> Vec<u8> {
@@ -610,7 +653,7 @@ fn utf8_case(tape: &Tape) -> Vec<u8> {
     });
     for (sequence, ascii) in pieces {
         bytes.extend_from_slice(sequence);
-        bytes.extend(std::iter::repeat_n(b'x', ascii));
+        bytes.extend((0..ascii).map(|_| b'x'));
     }
     bytes
 }
@@ -727,7 +770,96 @@ fn brace_counts_preserve_order_and_yield_to_hazards() {
 }
 
 #[test]
-fn the_skipper_refuses_a_text_not_at_a_brace() {
+fn legacy_c_prefix_leaves_the_ordinary_string_visible() {
+    let source = r#"fn a(){ m!(cr#"}"); } fn b(){}"#;
+    let body = &source[6..];
+    let Some(close) = body.find("} fn b") else {
+        panic!("missing closing brace before fn b");
+    };
+    let expected = Ok(close);
+    assert_eq!(counted(body), expected);
+    for cpu in cpus() {
+        assert_eq!(skip_body_with(cpu, body, SkipOptions::RUST_2015), expected);
+        assert_eq!(skip_body_with(cpu, body, SkipOptions::RUST_2021), Err(SkipError::Unclosed));
+    }
+}
+
+#[test]
+fn hashes_before_quotes_keep_string_braces_hidden() {
+    for body in [
+        r#"{ m!(#"} fn fake") }"#,
+        r#"{ m!(##"} fn fake") }"#,
+        r#"{ bar#"} fn fake" }"#,
+        r#"{ ér#"} fn fake" }"#,
+        r#"{ k#"} fn fake" }"#,
+        r##"{ r#"} fn fake"# }"##,
+        r##"{ br#"} fn fake"# }"##,
+        r##"{ cr#"} fn fake"# }"##,
+        r###"{ r##"} fn fake"## }"###,
+        r##"{ r#"inner " } fn fake"# }"##,
+    ] {
+        let expected = Ok(body.len() - 1);
+        assert_eq!(counted(body), expected, "{body}");
+        for cpu in cpus() {
+            assert_eq!(skip_body_with(cpu, body, SkipOptions::RUST_2015), expected, "{}: {body}", cpu.name());
+        }
+    }
+}
+
+#[test]
+fn literal_prefixes_follow_the_selected_edition() {
+    let source = r#"fn a(){ m!(re"\"} fn fake"); } fn b(){}"#;
+    let body = &source["fn a()".len()..];
+    let Some(close) = body.find("} fn b") else {
+        panic!("missing closing brace before fn b");
+    };
+    let Some(fake) = body.find("} fn fake") else {
+        panic!("missing closing brace before fn fake");
+    };
+    let interpolation = r#"{f"{"}"}"}"#;
+    let regex = r##"{re#"["}]"#}"##;
+    for cpu in cpus() {
+        for options in [SkipOptions::RUST_2015, SkipOptions::RUST_2021] {
+            assert_eq!(skip_body_with(cpu, body, options), Ok(close));
+            assert_eq!(skip_body_with(cpu, regex, options), counted(regex));
+        }
+        assert_eq!(skip_body_with(cpu, interpolation, SkipOptions::RUST_2015), counted(interpolation));
+        for options in [SkipOptions::RUST_2021, SkipOptions::CURRENT] {
+            assert_eq!(skip_body_with(cpu, interpolation, options), Ok(interpolation.len() - 1));
+        }
+        assert_eq!(skip_body_with(cpu, regex, SkipOptions::CURRENT), Ok(regex.len() - 1));
+        assert_eq!(skip_body_with(cpu, body, SkipOptions::CURRENT), Ok(fake));
+    }
+}
+
+#[test]
+fn interpolated_comments_and_raw_strings_end_before_the_next_item() {
+    for expr in [
+        "1 /* { */",
+        "1 /* /* { */ } */",
+        "1 /* /* nested */ { */",
+        "1 // {\n",
+        r##"r#"{"#"##,
+        r##"r#"inner " {"#"##,
+        r###"br##"inner "# {"##"###,
+        r##"cr#"inner " {"#"##,
+        r#"r"\""#,
+    ] {
+        let body = format!("{{ let _ = f\"{{{expr}}}\"; }}");
+        let source = format!("{body} fn next() {{}}");
+        for cpu in cpus() {
+            assert_eq!(
+                skip_body_with(cpu, &source, SkipOptions::CURRENT),
+                Ok(body.len() - 1),
+                "{}: {source}",
+                cpu.name(),
+            );
+        }
+    }
+}
+
+#[test]
+fn the_skipper_refuses_a_text_not_at_a_brace() -> Result<(), Broke> {
     assert_eq!(skip_body(widest(), "fn f() {}"), Err(SkipError::NotAtBrace));
     assert_eq!(skip_body(widest(), ""), Err(SkipError::NotAtBrace));
     assert_eq!(skip_body(widest(), "{ \"}\" '}' /* } */ // }\n }"), Ok(24));
@@ -742,9 +874,10 @@ fn the_skipper_refuses_a_text_not_at_a_brace() {
         "{ \"a\"suffix } ",
     ] {
         for cpu in cpus() {
-            same_skip("skip edge", edge, cpu, Plant::Clean).expect("matches rustc_lexer");
+            same_skip("skip edge", edge, cpu, Plant::Clean)?;
         }
     }
+    Ok(())
 }
 
 // ---- Planted-bug controls (rule 53).
@@ -873,6 +1006,24 @@ fn advance_token_by_first_byte_is_the_char_match() {
     blaze_sim::check(Config::cases(2000), |tape: &Tape| same_as_the_char_match("a first-byte soup", &first_byte_soup(tape)));
 }
 
+#[test]
+fn nested_comments_hide_braces_until_the_last_close() -> Result<(), Broke> {
+    // Cross a 64-byte boundary at the first opener and exceed u16 nesting.
+    let pad = " ".repeat(62);
+    let opens = "/*".repeat(65_536);
+    let closes = "*/".repeat(65_535);
+    let unfinished = format!("{{{pad}{opens}é}}{closes}}}");
+    let finished = format!("{unfinished}*/}}");
+    for cpu in cpus() {
+        for text in [&unfinished, &finished] {
+            same_tokens("deep comment", text, FrontmatterAllowed::No, cpu, Plant::Clean)?;
+        }
+        assert_eq!(skip_body(cpu, &unfinished), Err(SkipError::Unclosed));
+        assert_eq!(skip_body(cpu, &finished), Ok(finished.len() - 1));
+    }
+    Ok(())
+}
+
 /// SWAR/SIMD hexadecimal digit scanning and raw string hash matching produce 100% bit-identical
 /// token streams to both `Cpu::SCALAR` and `rustc_lexer` across all chunk lengths (0..=80),
 /// hash counts (0..=270), embedded quotes, partial closing hashes, and non-ASCII boundaries.
@@ -882,10 +1033,7 @@ fn hex_and_raw_strings_match_scalar_and_rustc_lexer() {
     // Hexadecimal literals spanning 0..=80 characters with underscores, mixed case, suffixes, and EOF.
     let hex_chars = "0123456789abcdefABCDEF_";
     for len in 0..=80 {
-        let mut digits = String::with_capacity(len);
-        for i in 0..len {
-            digits.push(hex_chars.as_bytes()[i % hex_chars.len()] as char);
-        }
+        let digits: String = hex_chars.chars().cycle().take(len).collect();
         cases.push(format!("0x{digits}"));
         cases.push(format!("0x{digits}u64;"));
         cases.push(format!("0x{digits}z"));
@@ -903,6 +1051,9 @@ fn hex_and_raw_strings_match_scalar_and_rustc_lexer() {
             cases.push(format!("{prefix}{hashes}\"hello\"{hashes}"));
             cases.push(format!("{prefix}{hashes}\"a\"\"b{fewer}\"c\"{hashes}#tail"));
             cases.push(format!("{prefix}{hashes}\"unterminated{fewer}"));
+            if n > 0 {
+                cases.push(format!("{prefix}{hashes}\"é\"{fewer}}}"));
+            }
             cases.push(format!("{prefix}{hashes}x"));
             cases.push(format!("{prefix}{hashes}é"));
             cases.push(format!("{prefix}{hashes}"));

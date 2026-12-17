@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, LinearGuard, cap::Vec, replace_linear};
 
 use super::parse::{AnchorKind, Ast, CharRange, Node, NodeId};
 use super::{Match, RegexError, RegexErrorKind, RegexLimits, RegexPlant};
@@ -50,12 +50,30 @@ enum Inst {
 }
 
 /// Compiled Thompson NFA.
-#[derive(Debug)]
 pub(crate) struct Nfa<A: Allocator> {
-    states: Vec<Inst, A>,
-    ranges: Vec<CharRange, A>,
+    pub(super) storage: A,
+    states: Vec<Inst>,
+    ranges: Vec<CharRange>,
     start: StateId,
     num_groups: usize,
+}
+
+impl<A: Allocator> core::fmt::Debug for Nfa<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Nfa")
+            .field("states", &self.states)
+            .field("ranges", &self.ranges)
+            .field("start", &self.start)
+            .field("num_groups", &self.num_groups)
+            .finish()
+    }
+}
+
+impl<A: Allocator> Drop for Nfa<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.states, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.ranges, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<A: Allocator> Nfa<A> {
@@ -117,6 +135,7 @@ impl<A: Allocator> Nfa<A> {
 
             vm.next.clear_for_step();
 
+            let mut improved = false;
             let curr_count = vm.curr.states.len();
             let slots_per_thread = vm.curr.slots_per_thread;
 
@@ -125,12 +144,18 @@ impl<A: Allocator> Nfa<A> {
                 let Some(state_id) = vm.curr.states.get(thread_idx).copied() else {
                     break;
                 };
+                if let Ok(index) = usize::try_from(state_id.0) {
+                    if vm.failed.get(index).is_some_and(|run| run.contains(pos)) {
+                        continue;
+                    }
+                }
                 let Some(inst) = self.state(state_id) else {
                     continue;
                 };
                 match inst {
                     Inst::Match => {
                         matched = true;
+                        improved = true;
                         if slots_per_thread > 0 {
                             copy_thread_slots(
                                 vm.best_slots.as_mut_slice(),
@@ -143,9 +168,9 @@ impl<A: Allocator> Nfa<A> {
                         break;
                     }
                     Inst::Char { ch: expected, case_insensitive, next } => {
-                        if let Some(actual) = next_char_info
-                            && char_matches(expected, actual, case_insensitive)
-                        {
+                        if next_char_info.is_some_and(|actual| {
+                            char_matches(expected, actual, case_insensitive)
+                        }) {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -165,9 +190,7 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::AnyChar { dot_all, next } => {
-                        if let Some(actual) = next_char_info
-                            && (dot_all || actual != '\n')
-                        {
+                        if next_char_info.is_some_and(|actual| dot_all || actual != '\n') {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -187,9 +210,9 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::Class { range_start, range_len, negated, next } => {
-                        if let Some(actual) = next_char_info
-                            && self.class_matches(range_start, range_len, negated, actual)
-                        {
+                        if next_char_info.is_some_and(|actual| {
+                            self.class_matches(range_start, range_len, negated, actual)
+                        }) {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -209,6 +232,20 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::Anchor { .. } | Inst::Split { .. } | Inst::Save { .. } => {}
+                }
+            }
+
+            // After a match, only higher-priority paths remain. At a position
+            // strictly beyond the winning end all those paths failed. We may
+            // record speculatively: if a later match wins, the next search
+            // starts past these positions. Never record the winning end itself.
+            if matched && !improved && !vm.failed.is_empty() {
+                for &state in vm.curr.states.as_slice() {
+                    if let Ok(index) = usize::try_from(state.0) {
+                        if let Some(run) = vm.failed.get_mut(index) {
+                            run.record(pos);
+                        }
+                    }
                 }
             }
 
@@ -298,9 +335,9 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::Char { ch: expected, case_insensitive, next } => {
-                        if let Some(actual) = next_char_info
-                            && char_matches(expected, actual, case_insensitive)
-                        {
+                        if next_char_info.is_some_and(|actual| {
+                            char_matches(expected, actual, case_insensitive)
+                        }) {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -320,9 +357,7 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::AnyChar { dot_all, next } => {
-                        if let Some(actual) = next_char_info
-                            && (dot_all || actual != '\n')
-                        {
+                        if next_char_info.is_some_and(|actual| dot_all || actual != '\n') {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -342,9 +377,9 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::Class { range_start, range_len, negated, next } => {
-                        if let Some(actual) = next_char_info
-                            && self.class_matches(range_start, range_len, negated, actual)
-                        {
+                        if next_char_info.is_some_and(|actual| {
+                            self.class_matches(range_start, range_len, negated, actual)
+                        }) {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -382,7 +417,7 @@ impl<A: Allocator> Nfa<A> {
 
     #[inline]
     fn state(&self, id: StateId) -> Option<Inst> {
-        let idx = usize::try_from(id.0).ok()?;
+        let Ok(idx) = usize::try_from(id.0) else { return None };
         self.states.get(idx).copied()
     }
 
@@ -433,104 +468,111 @@ impl<A: Allocator> Nfa<A> {
         at_pos: usize,
         dest: &mut ThreadList<S>,
         work_slots: &mut [Option<usize>],
-        eps_stack: &mut Vec<EpsFrame, S>,
+        eps_stack: &mut Vec<EpsFrame>,
         remaining_steps: &mut usize,
         max_steps: usize,
     ) -> Result<(), RegexError> {
-        eps_stack.clear();
-        eps_stack.try_push(EpsFrame::Explore(start)).map_err(|r| RegexError::alloc(r.why))?;
+        let erased = Erased::new(&dest.storage);
+        with alloc = erased.handle() {
+            eps_stack.clear();
+            eps_stack.try_push(EpsFrame::Explore(start)).map_err(|r| RegexError::alloc(r.why))?;
 
-        while let Some(frame) = eps_stack.pop() {
-            match frame {
-                EpsFrame::RestoreSlot { slot, prev } => {
-                    if let Ok(idx) = usize::try_from(slot)
-                        && let Some(cell) = work_slots.get_mut(idx)
-                    {
-                        *cell = prev;
-                    }
-                }
-                EpsFrame::Explore(state_id) => {
-                    charge_step(remaining_steps, max_steps, at_pos)?;
-                    let Ok(idx) = usize::try_from(state_id.0) else {
-                        continue;
-                    };
-                    let Some(mark) = dest.visited.get_mut(idx) else {
-                        continue;
-                    };
-                    if *mark == dest.epoch {
-                        continue;
-                    }
-                    *mark = dest.epoch;
-
-                    let Some(inst) = self.state(state_id) else {
-                        continue;
-                    };
-                    match inst {
-                        Inst::Split { primary, secondary } => {
-                            // Push secondary first so primary is popped and explored first.
-                            eps_stack
-                                .try_push(EpsFrame::Explore(secondary))
-                                .map_err(|r| RegexError::alloc(r.why))?;
-                            eps_stack
-                                .try_push(EpsFrame::Explore(primary))
-                                .map_err(|r| RegexError::alloc(r.why))?;
+            while let Some(frame) = eps_stack.pop() {
+                match frame {
+                    EpsFrame::RestoreSlot { slot, prev } => {
+                        if let Some(cell) = work_slots.get_mut(slot) {
+                            *cell = prev;
                         }
-                        Inst::Save { slot, next } => {
-                            if let Ok(slot_idx) = usize::try_from(slot)
-                                && slot_idx < work_slots.len()
-                            {
-                                let prev = work_slots.get(slot_idx).copied().flatten();
-                                if let Some(cell) = work_slots.get_mut(slot_idx) {
-                                    *cell = Some(at_pos);
-                                }
+                    }
+                    EpsFrame::Explore(state_id) => {
+                        charge_step(remaining_steps, max_steps, at_pos)?;
+                        let Ok(idx) = usize::try_from(state_id.0) else {
+                            continue;
+                        };
+                        let Some(mark) = dest.visited.get_mut(idx) else {
+                            continue;
+                        };
+                        if *mark == dest.epoch {
+                            continue;
+                        }
+                        *mark = dest.epoch;
+
+                        let Some(inst) = self.state(state_id) else {
+                            continue;
+                        };
+                        match inst {
+                            Inst::Split { primary, secondary } => {
+                                // Push secondary first so primary is popped and explored first.
                                 eps_stack
-                                    .try_push(EpsFrame::RestoreSlot { slot, prev })
+                                    .try_push(EpsFrame::Explore(secondary))
+                                    .map_err(|r| RegexError::alloc(r.why))?;
+                                eps_stack
+                                    .try_push(EpsFrame::Explore(primary))
                                     .map_err(|r| RegexError::alloc(r.why))?;
                             }
-                            eps_stack
-                                .try_push(EpsFrame::Explore(next))
-                                .map_err(|r| RegexError::alloc(r.why))?;
-                        }
-                        Inst::Anchor { kind, next } => {
-                            if anchor_matches(kind, text, at_pos) {
+                            Inst::Save { slot, next } => {
+                                if let Ok(slot) = usize::try_from(slot) {
+                                    if let Some(cell) = work_slots.get_mut(slot) {
+                                        let prev = cell.replace(at_pos);
+                                        eps_stack
+                                            .try_push(EpsFrame::RestoreSlot { slot, prev })
+                                            .map_err(|r| RegexError::alloc(r.why))?;
+                                    }
+                                }
                                 eps_stack
                                     .try_push(EpsFrame::Explore(next))
                                     .map_err(|r| RegexError::alloc(r.why))?;
                             }
-                        }
-                        Inst::Char { .. }
-                        | Inst::AnyChar { .. }
-                        | Inst::Class { .. }
-                        | Inst::Match => {
-                            dest.states
-                                .try_push(state_id)
-                                .map_err(|r| RegexError::alloc(r.why))?;
-                            if !work_slots.is_empty() {
-                                dest.slots
-                                    .try_extend_from_slice(work_slots)
-                                    .map_err(RegexError::alloc)?;
+                            Inst::Anchor { kind, next } => {
+                                if anchor_matches(kind, text, at_pos) {
+                                    eps_stack
+                                        .try_push(EpsFrame::Explore(next))
+                                        .map_err(|r| RegexError::alloc(r.why))?;
+                                }
+                            }
+                            Inst::Char { .. }
+                            | Inst::AnyChar { .. }
+                            | Inst::Class { .. }
+                            | Inst::Match => {
+                                dest.states
+                                    .try_push(state_id)
+                                    .map_err(|r| RegexError::alloc(r.why))?;
+                                if !work_slots.is_empty() {
+                                    dest.slots
+                                        .try_extend_from_slice(work_slots)
+                                        .map_err(RegexError::alloc)?;
+                                }
                             }
                         }
                     }
                 }
             }
+            Ok(())
         }
-        Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
 enum EpsFrame {
     Explore(StateId),
-    RestoreSlot { slot: u32, prev: Option<usize> },
+    RestoreSlot { slot: usize, prev: Option<usize> },
 }
 
 struct ThreadList<S: Allocator> {
-    states: Vec<StateId, S>,
-    slots: Vec<Option<usize>, S>,
-    visited: Vec<u32, S>,
+    storage: S,
+    states: Vec<StateId>,
+    slots: Vec<Option<usize>>,
+    visited: Vec<u32>,
     epoch: u32,
     slots_per_thread: usize,
+}
+
+impl<S: Allocator> Drop for ThreadList<S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.states, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.slots, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.visited, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<S: Allocator> ThreadList<S> {
@@ -538,14 +580,16 @@ impl<S: Allocator> ThreadList<S> {
     where
         S: Copy,
     {
-        let visited = try_fill_vec(num_states, 0u32, alloc)?;
-        Ok(Self {
-            states: Vec::new_in(alloc),
-            slots: Vec::new_in(alloc),
-            visited,
+        let mut list = Self {
+            storage: alloc,
+            states: Vec::new(),
+            slots: Vec::new(),
+            visited: Vec::new(),
             epoch: 1,
             slots_per_thread,
-        })
+        };
+        try_fill_vec(&mut list.visited, num_states, 0u32, alloc)?;
+        Ok(list)
     }
 
     fn clear_for_step(&mut self) {
@@ -562,13 +606,57 @@ impl<S: Allocator> ThreadList<S> {
     }
 }
 
+// A single arithmetic progression per state compresses long failed scans
+// (including periodic patterns). Only offsets actually visited are recorded.
+// Irregular gaps evict earlier runs instead of growing scratch with the input.
+#[derive(Clone, Copy)]
+struct FailedRun {
+    first: usize,
+    last: usize,
+    stride: usize,
+}
+
+impl FailedRun {
+    const EMPTY: Self = Self { first: usize::MAX, last: 0, stride: 0 };
+
+    fn contains(&self, pos: usize) -> bool {
+        pos >= self.first && pos <= self.last
+            && (self.stride == 0 || (pos - self.first) % self.stride == 0)
+    }
+
+    fn record(&mut self, pos: usize) {
+        if self.first > self.last {
+            self.first = pos;
+            self.last = pos;
+        } else if pos > self.last {
+            let gap = pos - self.last;
+            if gap != self.stride {
+                self.first = self.last;
+                self.stride = gap;
+            }
+            self.last = pos;
+        }
+    }
+}
+
 /// Reusable scratch buffers for PikeVM execution (allocated once per search / `find_all` call).
 pub(crate) struct PikeVmScratch<S: Allocator> {
+    storage: S,
     curr: ThreadList<S>,
     next: ThreadList<S>,
-    work_slots: Vec<Option<usize>, S>,
-    best_slots: Vec<Option<usize>, S>,
-    eps_stack: Vec<EpsFrame, S>,
+    work_slots: Vec<Option<usize>>,
+    best_slots: Vec<Option<usize>>,
+    eps_stack: Vec<EpsFrame>,
+    failed: Vec<FailedRun>,
+}
+
+impl<S: Allocator> Drop for PikeVmScratch<S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.work_slots, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.best_slots, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.eps_stack, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.failed, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<S: Allocator> PikeVmScratch<S> {
@@ -582,9 +670,31 @@ impl<S: Allocator> PikeVmScratch<S> {
     {
         let curr = ThreadList::new(num_states, slots_per_thread, alloc)?;
         let next = ThreadList::new(num_states, slots_per_thread, alloc)?;
-        let work_slots = try_fill_vec(slots_per_thread, None, alloc)?;
-        let best_slots = try_fill_vec(slots_per_thread, None, alloc)?;
-        Ok(Self { curr, next, work_slots, best_slots, eps_stack: Vec::new_in(alloc) })
+        let mut vm = Self {
+            storage: alloc,
+            curr,
+            next,
+            work_slots: Vec::new(),
+            best_slots: Vec::new(),
+            eps_stack: Vec::new(),
+            failed: Vec::new(),
+        };
+        try_fill_vec(&mut vm.work_slots, slots_per_thread, None, alloc)?;
+        try_fill_vec(&mut vm.best_slots, slots_per_thread, None, alloc)?;
+        Ok(vm)
+    }
+
+    pub(crate) fn for_scan(
+        num_states: usize,
+        slots_per_thread: usize,
+        alloc: S,
+    ) -> Result<Self, RegexError>
+    where
+        S: Copy,
+    {
+        let mut vm = Self::new(num_states, slots_per_thread, alloc)?;
+        try_fill_vec(&mut vm.failed, num_states, FailedRun::EMPTY, alloc)?;
+        Ok(vm)
     }
 
     fn reset_search(&mut self) {
@@ -611,23 +721,28 @@ impl<S: Allocator> PikeVmScratch<S> {
         &self,
         num_groups: usize,
         alloc: S,
-    ) -> Result<Vec<Option<Match>, S>, RegexError> {
-        let mut groups = Vec::try_with_capacity_in(num_groups, alloc).map_err(RegexError::alloc)?;
-        for g in 0..num_groups {
-            let base = g.checked_mul(2);
-            let entry = match (
-                base.and_then(|i| self.best_slots.get(i)).copied().flatten(),
-                base.and_then(|i| i.checked_add(1))
-                    .and_then(|i| self.best_slots.get(i))
-                    .copied()
-                    .flatten(),
-            ) {
-                (Some(start), Some(end)) => Some(Match { start, end }),
-                _ => None,
-            };
-            groups.try_push(entry).map_err(|r| RegexError::alloc(r.why))?;
+    ) -> Result<super::Captures<S>, RegexError> {
+        let mut captures = super::Captures { storage: alloc, groups: Vec::new() };
+        let erased = Erased::new(&captures.storage);
+        with alloc = erased.handle() {
+            captures.groups.try_reserve_exact(num_groups.min(crate::INITIAL_ITEMS))
+                .map_err(RegexError::alloc)?;
+            for g in 0..num_groups {
+                let base = g.checked_mul(2);
+                let entry = match (
+                    base.and_then(|i| self.best_slots.get(i)).copied().flatten(),
+                    base.and_then(|i| i.checked_add(1))
+                        .and_then(|i| self.best_slots.get(i))
+                        .copied()
+                        .flatten(),
+                ) {
+                    (Some(start), Some(end)) => Some(Match { start, end }),
+                    (None, None | Some(_)) | (Some(_), None) => None,
+                };
+                captures.groups.try_push(entry).map_err(|r| RegexError::alloc(r.why))?;
+            }
         }
-        Ok(groups)
+        Ok(captures)
     }
 }
 
@@ -670,14 +785,28 @@ enum CompileFrame {
 
 /// Compile a parsed [`Ast`] into a Thompson [`Nfa`] iteratively (zero recursion).
 pub(crate) fn compile_ast<A: Allocator + Copy>(
-    ast: Ast<A>,
-    limits: RegexLimits,
-    alloc: A,
+    ast: &mut Ast<A>,
+    mut limits: RegexLimits,
+    storage: A,
     plant: RegexPlant,
-) -> Result<Nfa<A>, RegexError> {
-    let mut states: Vec<Inst, A> = Vec::new_in(alloc);
-    let mut frames: Vec<CompileFrame, A> = Vec::new_in(alloc);
-    let mut results: Vec<StateId, A> = Vec::new_in(alloc);
+) -> Result<Nfa<A>, RegexError> using alloc: Alloc<'_> {
+    // Each list admits at most one thread per state. Bound the product
+    // before expanding repeats, even for captures hidden inside {0}.
+    let slots_per_thread = ast.num_groups.saturating_mul(2).max(1);
+    limits.most_states = limits.most_states
+        .min(crate::MAX_STATES)
+        .min(crate::MAX_THREAD_SLOTS / slots_per_thread);
+    let mut states = LinearGuard::new(Vec::<Inst>::new(), move |v| v.drop_with_fn(&storage, drop));
+    let mut frames = LinearGuard::new(Vec::<CompileFrame>::new(), move |v| v.drop_with_fn(&storage, drop));
+    let mut results = LinearGuard::new(Vec::<StateId>::new(), move |v| v.drop_with_fn(&storage, drop));
+    let invalid = RegexError::new(0, RegexErrorKind::InvalidQuantifier);
+    let mut plan = LinearGuard::new(Vec::<NodePlan>::new(), move |v| v.drop_with_fn(&storage, drop));
+    plan_nodes(ast, &mut plan, plant)?;
+    let root = index_of(ast.root.0, invalid)?;
+    let size = plan.get(root).ok_or(invalid)?.states.checked_add(3);
+    if size.map_or(true, |n| n > limits.most_states || u32::try_from(n).is_err()) {
+        return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit: limits.most_states }));
+    }
 
     let match_state = push_state(&mut states, Inst::Match, limits.most_states)?;
     let save_end =
@@ -687,22 +816,10 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
         .try_push(CompileFrame::Emit { node: ast.root, next: save_end })
         .map_err(|r| RegexError::alloc(r.why))?;
 
-    // Guard against adversarial nested empty repeats like `(?:){1000}{1000}{1000}` that visit
-    // exponentially many compile frames without allocating NFA states.
-    let max_compile_steps = limits.most_states.saturating_mul(16).max(1_024);
-    let mut compile_steps = 0usize;
-
     while let Some(frame) = frames.pop() {
-        compile_steps = compile_steps.saturating_add(1);
-        if compile_steps > max_compile_steps {
-            return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit: limits.most_states }));
-        }
         match frame {
             CompileFrame::Emit { node, next } => {
-                let Some(ast_node) = node_at(&ast.nodes, node) else {
-                    results.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
-                    continue;
-                };
+                let ast_node = node_at(&ast.nodes, node).ok_or(invalid)?;
                 match ast_node {
                     Node::Empty => {
                         results.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
@@ -769,7 +886,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                             results.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
                         } else {
                             let last_idx = children_len.saturating_sub(1);
-                            let last_child = child_at(&ast.children, children_start, last_idx);
+                            let last_child = child_at(&ast.children, children_start, last_idx)?;
                             if last_idx > 0 {
                                 frames
                                     .try_push(CompileFrame::ConcatStep {
@@ -787,7 +904,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                         if children_len == 0 {
                             results.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
                         } else if children_len == 1 {
-                            let child = child_at(&ast.children, children_start, 0);
+                            let child = child_at(&ast.children, children_start, 0)?;
                             frames
                                 .try_push(CompileFrame::Emit { node: child, next })
                                 .map_err(|r| RegexError::alloc(r.why))?;
@@ -797,7 +914,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                                 .map_err(|r| RegexError::alloc(r.why))?;
                             // Push in reverse order so branch 0 is compiled first and branch k-1 last.
                             for idx in (0..children_len).rev() {
-                                let child = child_at(&ast.children, children_start, idx);
+                                let child = child_at(&ast.children, children_start, idx)?;
                                 frames
                                     .try_push(CompileFrame::Emit { node: child, next })
                                     .map_err(|r| RegexError::alloc(r.why))?;
@@ -869,7 +986,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                 }
             }
             CompileFrame::CaptureStart { slot_start } => {
-                let inner_entry = results.pop().unwrap_or(match_state);
+                let inner_entry = results.pop().ok_or(invalid)?;
                 let s_start = push_state(
                     &mut states,
                     Inst::Save { slot: slot_start, next: inner_entry },
@@ -878,9 +995,9 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                 results.try_push(s_start).map_err(|r| RegexError::alloc(r.why))?;
             }
             CompileFrame::ConcatStep { children_start, remaining } => {
-                let tail_entry = results.pop().unwrap_or(match_state);
+                let tail_entry = results.pop().ok_or(invalid)?;
                 let prev_idx = remaining.saturating_sub(1);
-                let prev_child = child_at(&ast.children, children_start, prev_idx);
+                let prev_child = child_at(&ast.children, children_start, prev_idx)?;
                 if prev_idx > 0 {
                     frames
                         .try_push(CompileFrame::ConcatStep { children_start, remaining: prev_idx })
@@ -891,9 +1008,9 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                     .map_err(|r| RegexError::alloc(r.why))?;
             }
             CompileFrame::AltFinish { count } => {
-                let mut tail = results.pop().unwrap_or(match_state);
+                let mut tail = results.pop().ok_or(invalid)?;
                 for _ in 1..count {
-                    let head = results.pop().unwrap_or(match_state);
+                    let head = results.pop().ok_or(invalid)?;
                     tail = push_state(
                         &mut states,
                         Inst::Split { primary: head, secondary: tail },
@@ -909,7 +1026,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                 greedy,
                 remaining_min,
             } => {
-                let copy_entry = results.pop().unwrap_or(match_state);
+                let copy_entry = results.pop().ok_or(invalid)?;
                 let (primary, secondary) =
                     if greedy { (copy_entry, exit) } else { (exit, copy_entry) };
                 let split = push_state(
@@ -945,7 +1062,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                 }
             }
             CompileFrame::RepeatReqStep { inner, remaining_min } => {
-                let tail_entry = results.pop().unwrap_or(match_state);
+                let tail_entry = results.pop().ok_or(invalid)?;
                 if remaining_min > 0 {
                     frames
                         .try_push(CompileFrame::RepeatReqStep {
@@ -968,15 +1085,34 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                 remaining_min,
                 return_split,
             } => {
-                let inner_entry = results.pop().unwrap_or(match_state);
+                let inner_entry = results.pop().ok_or(invalid)?;
                 let (primary, secondary) =
                     if greedy { (inner_entry, exit) } else { (exit, inner_entry) };
-                if let Ok(idx) = usize::try_from(split.0)
-                    && let Some(slot) = states.get_mut(idx)
+                let invalid_split = RegexError::new(
+                    0,
+                    RegexErrorKind::TooManyStates { limit: limits.most_states },
+                );
+                let idx = index_of(split.0, invalid_split)?;
+                let slot = states.get_mut(idx).ok_or(invalid_split)?;
+                *slot = Inst::Split { primary, secondary };
+                // A greedy star whose body can match empty needs a distinct entry.
+                // Otherwise the visited mark on the loop suppresses the first empty
+                // iteration, losing its captures and priority over later alternatives.
+                let entry = index_of(inner_entry.0, invalid_split)?;
+                let loop_entry = if !return_split {
+                    inner_entry
+                } else if greedy
+                    && inner_entry != split
+                    && matches!(
+                        states.get(entry),
+                        Some(Inst::Save { .. } | Inst::Anchor { .. } | Inst::Split { .. })
+                    )
+                    && plan.get(index_of(inner.0, invalid)?).ok_or(invalid)?.nullable
                 {
-                    *slot = Inst::Split { primary, secondary };
-                }
-                let loop_entry = if return_split { split } else { inner_entry };
+                    push_state(&mut states, Inst::Split { primary, secondary }, limits.most_states)?
+                } else {
+                    split
+                };
                 if remaining_min > 0 {
                     frames
                         .try_push(CompileFrame::RepeatReqStep {
@@ -994,42 +1130,153 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
         }
     }
 
-    let root_entry = results.pop().unwrap_or(save_end);
+    let root_entry = results.pop().ok_or(invalid)?;
     let start =
         push_state(&mut states, Inst::Save { slot: 0, next: root_entry }, limits.most_states)?;
 
-    Ok(Nfa { states, ranges: ast.ranges, start, num_groups: ast.num_groups })
+    drop(plan);
+    drop(results);
+    drop(frames);
+    Ok(Nfa {
+        storage,
+        ranges: Vec::try_from_slice(ast.ranges.as_slice()).map_err(RegexError::alloc)?,
+        states: LinearGuard::dismiss(states),
+        start,
+        num_groups: ast.num_groups,
+    })
 }
 
-fn push_state<A: Allocator>(
-    states: &mut Vec<Inst, A>,
+#[derive(Clone, Copy)]
+struct NodePlan {
+    states: usize,
+    nullable: bool,
+}
+
+// Children precede parents and each child list belongs to exactly one node.
+// Compact zero-state concatenands and identity repeats before making any copies.
+// Saturation defers overflow to the root: a parent {0} can discard a huge body.
+fn plan_nodes<A: Allocator>(
+    ast: &mut Ast<A>,
+    plan: &mut Vec<NodePlan>,
+    plant: RegexPlant,
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
+    let invalid = RegexError::new(0, RegexErrorKind::InvalidQuantifier);
+    plan.try_reserve_exact(ast.nodes.len().min(crate::INITIAL_ITEMS)).map_err(RegexError::alloc)?;
+    for index in 0..ast.nodes.len() {
+        let node = *ast.nodes.get(index).ok_or(invalid)?;
+        let child = |id: NodeId| {
+            let i = index_of(id.0, invalid)?;
+            plan.get(i).copied().ok_or(invalid)
+        };
+        let mut simplified = node;
+        let (states, nullable) = match node {
+            Node::Empty => (0, true),
+            Node::Anchor(_) => (1, true),
+            Node::Literal { .. } | Node::AnyChar { .. } | Node::Class { .. } => (1, false),
+            Node::Capture { inner, .. } => {
+                let body = child(inner)?;
+                (body.states.saturating_add(2), body.nullable)
+            }
+            Node::Repeat { inner, min, max, greedy } => {
+                let body = child(inner)?;
+                let least = index_of(min, invalid)?;
+                let (copies, splits) = match max {
+                    Some(bound) => {
+                        let count = index_of(bound, invalid)?;
+                        (count, count.checked_sub(least).ok_or(invalid)?)
+                    }
+                    None => {
+                        let greedy = greedy != (plant == RegexPlant::InvertGreediness);
+                        let extra = greedy && min == 0 && body.nullable && body.states != 0;
+                        (least.max(1), if extra { 2 } else { 1 })
+                    }
+                };
+                if body.states == 0 {
+                    // Retain the optional splits, but never walk a required
+                    // prefix that emits no instructions, even for {huge,}.
+                    simplified = Node::Repeat {
+                        inner,
+                        min: 0,
+                        max: max.map(|bound| bound.saturating_sub(min)),
+                        greedy,
+                    };
+                } else if copies == 1 && splits == 0 {
+                    simplified = node_at(&ast.nodes, inner).ok_or(invalid)?;
+                }
+                (body.states.saturating_mul(copies).saturating_add(splits), min == 0 || body.nullable)
+            }
+            Node::Concat { children_start, children_len }
+            | Node::Alt { children_start, children_len } => {
+                let start = index_of(children_start, invalid)?;
+                let len = index_of(children_len, invalid)?;
+                let end = start.checked_add(len).ok_or(invalid)?;
+                let ids = ast.children.get_mut(start..end).ok_or(invalid)?;
+                let concat = matches!(node, Node::Concat { .. });
+                let mut nullable = concat;
+                let mut states = if concat { 0 } else { len.saturating_sub(1) };
+                let mut kept = 0usize;
+                for i in 0..len {
+                    let id = *ids.get(i).ok_or(invalid)?;
+                    let item = child(id)?;
+                    states = states.saturating_add(item.states);
+                    if item.nullable != concat {
+                        nullable = item.nullable;
+                    }
+                    if concat && item.states != 0 {
+                        *ids.get_mut(kept).ok_or(invalid)? = id;
+                        kept += 1;
+                    }
+                }
+                if concat {
+                    simplified = if kept == 1 {
+                        node_at(&ast.nodes, *ids.first().ok_or(invalid)?).ok_or(invalid)?
+                    } else {
+                        let Ok(children_len) = u32::try_from(kept) else { return Err(invalid) };
+                        Node::Concat { children_start, children_len }
+                    };
+                }
+                (states, nullable)
+            }
+        };
+        *ast.nodes.get_mut(index).ok_or(invalid)? = if states == 0 { Node::Empty } else { simplified };
+        plan.try_push(NodePlan { states, nullable }).map_err(|r| RegexError::alloc(r.why))?;
+    }
+    Ok(())
+}
+
+fn push_state(
+    states: &mut Vec<Inst>,
     inst: Inst,
     limit: usize,
-) -> Result<StateId, RegexError> {
+) -> Result<StateId, RegexError> using alloc: Alloc<'_> {
     if states.len() >= limit {
         return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit }));
     }
-    let id = u32::try_from(states.len())
-        .map_err(|_| RegexError::new(0, RegexErrorKind::TooManyStates { limit }))?;
+    let Ok(id) = u32::try_from(states.len()) else {
+        return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit }));
+    };
     states.try_push(inst).map_err(|r| RegexError::alloc(r.why))?;
     Ok(StateId(id))
 }
 
 #[inline]
+fn index_of(value: u32, error: RegexError) -> Result<usize, RegexError> {
+    let Ok(index) = usize::try_from(value) else { return Err(error) };
+    Ok(index)
+}
+
+#[inline]
 fn node_at(nodes: &[Node], id: NodeId) -> Option<Node> {
-    let idx = usize::try_from(id.0).ok()?;
+    let Ok(idx) = usize::try_from(id.0) else { return None };
     nodes.get(idx).copied()
 }
 
 #[inline]
-fn child_at(children: &[NodeId], start: u32, offset: u32) -> NodeId {
-    let Some(sum) = start.checked_add(offset) else {
-        return NodeId(0);
-    };
-    let Ok(idx) = usize::try_from(sum) else {
-        return NodeId(0);
-    };
-    children.get(idx).copied().unwrap_or(NodeId(0))
+fn child_at(children: &[NodeId], start: u32, offset: u32) -> Result<NodeId, RegexError> {
+    let invalid = RegexError::new(0, RegexErrorKind::InvalidQuantifier);
+    let sum = start.checked_add(offset).ok_or(invalid)?;
+    let idx = index_of(sum, invalid)?;
+    children.get(idx).copied().ok_or(invalid)
 }
 
 #[inline]
@@ -1117,13 +1364,17 @@ fn copy_thread_slots(
 }
 
 fn try_fill_vec<T: Copy, A: Allocator>(
+    out: &mut Vec<T>,
     len: usize,
     value: T,
-    alloc: A,
-) -> Result<Vec<T, A>, RegexError> {
-    let mut out = Vec::try_with_capacity_in(len, alloc).map_err(RegexError::alloc)?;
-    for _ in 0..len {
-        out.try_push(value).map_err(|r| RegexError::alloc(r.why))?;
+    storage: A,
+) -> Result<(), RegexError> {
+    let erased = Erased::new(storage);
+    with alloc = erased.handle() {
+        out.try_reserve_exact(len.min(crate::INITIAL_ITEMS)).map_err(RegexError::alloc)?;
+        for _ in 0..len {
+            out.try_push(value).map_err(|r| RegexError::alloc(r.why))?;
+        }
+        Ok(())
     }
-    Ok(out)
 }

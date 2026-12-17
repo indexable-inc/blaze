@@ -25,6 +25,7 @@ use blaze_build_script::toolchain::{PinnedSysrootSource, SHELF_MEMBERS_LINUX, Sy
 use blaze_own::Alloc;
 use blaze_unit_graph::{Resolver, UnitId, UnitKind};
 
+use crate::TestValue;
 use crate::native_unit::tests::{unit, unit_graph};
 
 use crate::native_c::push_pinned_sysroot_flags;
@@ -51,7 +52,7 @@ const PIN_HEX: &str = "5d3179db39adeca5b17a34d82708fe976bc60e055b05fe557878fb3fb
 fn folder(name: &str) -> PathBuf {
     let dir = env::temp_dir().join(format!("blaze-native-setting-test-{}-{name}", process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("a fresh test folder");
+    fs::create_dir_all(&dir).required("a fresh test folder");
     dir
 }
 
@@ -64,23 +65,23 @@ fn fake_home(name: &str, shelf: bool) -> (PathBuf, PathBuf) {
         for member in blaze_build_script::toolchain::SHELF_MEMBERS {
             let path = dir.join(member);
             if member == "lib/clang" {
-                fs::create_dir_all(&path).expect("the resource folder");
+                fs::create_dir_all(&path).required("the resource folder");
             } else {
-                fs::create_dir_all(path.parent().expect("bin/ or lib/")).expect("the shelf folder");
-                fs::write(&path, b"").expect("a shelf member");
+                fs::create_dir_all(path.parent().required("bin/ or lib/")).required("the shelf folder");
+                fs::write(&path, b"").required("a shelf member");
             }
         }
     }
     let sdk = home.join("MacOSX.sdk");
-    fs::create_dir_all(&sdk).expect("the SDK folder");
-    fs::write(sdk.join("SDKSettings.json"), r#"{"CanonicalName":"macosx15.2","Version":"15.2"}"#).expect("SDKSettings.json");
+    fs::create_dir_all(&sdk).required("the SDK folder");
+    fs::write(sdk.join("SDKSettings.json"), r#"{"CanonicalName":"macosx15.2","Version":"15.2"}"#).required("SDKSettings.json");
     (home, sdk)
 }
 
 fn produce<'a>(home: &Path, sdk: &Path) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> using alloc: Alloc<'a> {
     command_native_setting(
-        home.to_str().expect("a UTF-8 home"),
-        sdk.to_str().expect("a UTF-8 SDK folder"),
+        home.to_str().required("a UTF-8 home"),
+        sdk.to_str().required("a UTF-8 SDK folder"),
         "test",
         HOST,
         alloc,
@@ -89,7 +90,7 @@ fn produce<'a>(home: &Path, sdk: &Path) -> Result<OwnedNativeSetting<'a>, Native
 
 /// The command's jobserver under the setting's work folder, two workers.
 fn jobserver(owned: &OwnedNativeSetting<'_>) -> crate::jobserver::Jobserver {
-    let opts = crate::jobserver::JobserverOpts { work: owned.work.as_str(), workers: core::num::NonZeroU32::new(2).expect("2"), id: process::id() };
+    let opts = crate::jobserver::JobserverOpts { work: owned.work.as_str(), workers: core::num::NonZeroU32::new(2).required("2"), id: process::id() };
     crate::jobserver::Jobserver::new(opts).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -107,7 +108,7 @@ fn the_native_setting_names_the_pins_shelf_the_sdks_version_and_the_commands_wor
     assert!(fs::metadata(owned.work.as_str()).map(|m| m.is_dir()).unwrap_or(false), "the work folder is made");
     let jobs = jobserver(&owned);
     let sim_io = bstd::io::Io::sim(1);
-    let sim_root = sim_io.need_fs().expect("sim fs").root();
+    let sim_root = sim_io.need_fs().required("sim fs").root();
     let setting: NativeSetting<'_> = owned.setting(&jobs, &sim_root);
     assert_eq!(setting.deadline, NATIVE_RUN_DEADLINE);
     assert!(setting.jobs.fifo().starts_with(owned.work.as_str()), "the fifo is the command's own: {}", setting.jobs.fifo());
@@ -169,7 +170,7 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
 
     let store = folder("reaches-store");
     let sim_io = bstd::io::Io::sim(2);
-    let sim_root = sim_io.need_fs().expect("sim fs").root();
+    let sim_root = sim_io.need_fs().required("sim fs").root();
     let runtime = ScriptRuntime::new(&store, blaze_own::Share::share(&sim_root)).unwrap_or_else(|e| panic!("{e}"));
     let setting_with = |native| setting(&store, native);
     let run = |setting: &Setting<'_>| {
@@ -208,23 +209,23 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
     for member in SHELF_MEMBERS_LINUX {
         let path = shelf.join(member);
         if member == "lib/clang" {
-            fs::create_dir_all(&path).expect("resource dir");
+            fs::create_dir_all(&path).required("resource dir");
         } else {
-            fs::create_dir_all(path.parent().expect("parent")).expect("bin");
-            fs::write(&path, b"").expect("member");
+            fs::create_dir_all(path.parent().required("parent")).required("bin");
+            fs::write(&path, b"").required("member");
         }
     }
     let sdk = home.join("usr");
-    fs::create_dir_all(sdk.join("include")).expect("include");
-    let home_s = home.to_str().expect("utf8");
-    let sdk_s = sdk.to_str().expect("utf8");
+    fs::create_dir_all(sdk.join("include")).required("include");
+    let home_s = home.to_str().required("utf8");
+    let sdk_s = sdk.to_str().required("utf8");
 
     // Missing `include/features.h` is refused as `NoSdk`.
     let missing = command_native_setting(home_s, sdk_s, "test", LINUX_HOST, alloc).expect_err("missing features.h");
     assert!(matches!(missing, NativeSettingError::NoSdk { .. }), "{missing}");
 
     // With `include/features.h`, setting succeeds with `Sysroot::LinuxHost` and a 64-hex digest.
-    fs::write(sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("features.h");
+    fs::write(sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").required("features.h");
     let owned = command_native_setting(home_s, sdk_s, "test", LINUX_HOST, alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(owned.sysroot, Sysroot::LinuxHost);
     assert_eq!(owned.sdk_extra, None);
@@ -234,19 +235,19 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
     // FHS `/usr` sysroots MUST hash every granted header under `<sdk>/include`, not just
     // `include/features.h`: adding or modifying another header moves `sdk_version`, while two
     // content-identical FHS trees at different paths produce the same path-independent digest.
-    fs::create_dir_all(sdk.join("include/sys")).expect("include/sys");
-    fs::write(sdk.join("include/sys/types.h"), b"typedef long off_t;\n").expect("types.h v1");
+    fs::create_dir_all(sdk.join("include/sys")).required("include/sys");
+    fs::write(sdk.join("include/sys/types.h"), b"typedef long off_t;\n").required("types.h v1");
     let fhs_v1 = command_native_setting(home_s, sdk_s, "test", LINUX_HOST, alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_ne!(fhs_v1.sdk_version.as_str(), owned.sdk_version.as_str(), "adding FHS header outside features.h must move sdk_version");
-    fs::write(sdk.join("include/sys/types.h"), b"typedef long long off_t;\n").expect("types.h v2");
+    fs::write(sdk.join("include/sys/types.h"), b"typedef long long off_t;\n").required("types.h v2");
     let fhs_v2 = command_native_setting(home_s, sdk_s, "test", LINUX_HOST, alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_ne!(fhs_v1.sdk_version.as_str(), fhs_v2.sdk_version.as_str(), "editing FHS header outside features.h must move sdk_version");
 
     let fhs_mirror = home.join("mirror/usr");
-    fs::create_dir_all(fhs_mirror.join("include/sys")).expect("mirror sys");
-    fs::write(fhs_mirror.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("mirror features.h");
-    fs::write(fhs_mirror.join("include/sys/types.h"), b"typedef long long off_t;\n").expect("mirror types.h");
-    let fhs_mirror_owned = command_native_setting(home_s, fhs_mirror.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+    fs::create_dir_all(fhs_mirror.join("include/sys")).required("mirror sys");
+    fs::write(fhs_mirror.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").required("mirror features.h");
+    fs::write(fhs_mirror.join("include/sys/types.h"), b"typedef long long off_t;\n").required("mirror types.h");
+    let fhs_mirror_owned = command_native_setting(home_s, fhs_mirror.to_str().required("utf8"), "test", LINUX_HOST, alloc)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(fhs_v2.sdk_version.as_str(), fhs_mirror_owned.sdk_version.as_str(), "identical FHS trees at different paths must share sdk_version");
 
@@ -254,13 +255,13 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
     // avoids re-hashing and preserves the exact planned snapshot even if a mutable FHS header
     // changes afterwards (eliminating double hashing and key-vs-execution TOCTOU drift).
     let resolved_once = crate::native_setting::resolve_linux_sysroot(
-        fhs_mirror.to_str().expect("utf8"),
+        fhs_mirror.to_str().required("utf8"),
         crate::native_setting::LinuxLinkInputs::default(),
         LINUX_HOST,
         alloc,
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    fs::write(fhs_mirror.join("include/sys/types.h"), b"typedef int off_t;\n").expect("mutate mirror after resolve");
+    fs::write(fhs_mirror.join("include/sys/types.h"), b"typedef int off_t;\n").required("mutate mirror after resolve");
     let reused = crate::native_setting::command_native_setting_from_resolved_linux(
         home_s,
         crate::native_setting::ResolvedLinuxSetting {
@@ -282,17 +283,17 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
     assert_eq!(reused.sdk.as_str(), resolved_once.sdk.as_str());
 
     // Restore `sdk/include` to `features.h` alone before the split-headers test below.
-    fs::remove_dir_all(sdk.join("include/sys")).expect("cleanup include/sys");
+    fs::remove_dir_all(sdk.join("include/sys")).required("cleanup include/sys");
 
     // Negative control: a Linux shelf missing `lib/libclang.so` is rejected up front as
     // `ShelfIncomplete` naming `lib/libclang.so` (required for `bindgen`/`clang-sys`).
-    fs::remove_file(shelf.join("lib/libclang.so")).expect("rm libclang.so");
+    fs::remove_file(shelf.join("lib/libclang.so")).required("rm libclang.so");
     let no_libclang = command_native_setting(home_s, sdk_s, "test", LINUX_HOST, alloc).expect_err("missing libclang.so");
     assert!(
         matches!(no_libclang, NativeSettingError::ShelfIncomplete { member: "lib/libclang.so", .. }),
         "expected ShelfIncomplete(lib/libclang.so), got {no_libclang}"
     );
-    fs::write(shelf.join("lib/libclang.so"), b"").expect("restore libclang.so");
+    fs::write(shelf.join("lib/libclang.so"), b"").required("restore libclang.so");
 
     // NixOS split kernel headers: `<sdk>/include/linux` symlinks to a separate store root.
     // `sdk_extra` records that root for Landlock, and `sdk_version` commits to every header file
@@ -302,15 +303,15 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
     #[cfg(unix)]
     {
         let headers = home.join("linux-headers-7.2");
-        fs::create_dir_all(headers.join("include/linux")).expect("linux headers dir");
-        fs::create_dir_all(headers.join("include/asm")).expect("asm headers dir");
-        fs::write(headers.join("include/linux/version.h"), b"#define LINUX_VERSION_CODE 1\n").expect("version.h");
-        fs::write(headers.join("include/asm/errno.h"), b"#define EINVAL 22\n").expect("asm/errno.h");
-        symlink(headers.join("include/linux"), sdk.join("include/linux")).expect("symlink linux");
-        symlink(headers.join("include/asm"), sdk.join("include/asm")).expect("symlink asm");
+        fs::create_dir_all(headers.join("include/linux")).required("linux headers dir");
+        fs::create_dir_all(headers.join("include/asm")).required("asm headers dir");
+        fs::write(headers.join("include/linux/version.h"), b"#define LINUX_VERSION_CODE 1\n").required("version.h");
+        fs::write(headers.join("include/asm/errno.h"), b"#define EINVAL 22\n").required("asm/errno.h");
+        symlink(headers.join("include/linux"), sdk.join("include/linux")).required("symlink linux");
+        symlink(headers.join("include/asm"), sdk.join("include/asm")).required("symlink asm");
 
         let split_a = command_native_setting(home_s, sdk_s, "test", LINUX_HOST, alloc).unwrap_or_else(|e| panic!("{e}"));
-        let expected_extra = fs::canonicalize(&headers).expect("canon headers");
+        let expected_extra = fs::canonicalize(&headers).required("canon headers");
         assert_eq!(split_a.sdk_extra.as_ref().map(|s| s.as_str()), expected_extra.to_str());
         assert_eq!(split_a.sdk_version.len(), 64);
         assert_ne!(split_a.sdk_version.as_str(), owned.sdk_version.as_str());
@@ -318,38 +319,38 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         // Identical header bytes in a different directory produce the exact same path-independent `sdk_version`.
         let sdk_copy = home.join("glibc-copy");
         let headers_copy = home.join("linux-headers-copy");
-        fs::create_dir_all(sdk_copy.join("include")).expect("copy inc");
-        fs::create_dir_all(headers_copy.join("include/linux")).expect("copy linux");
-        fs::create_dir_all(headers_copy.join("include/asm")).expect("copy asm");
-        fs::write(sdk_copy.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("copy features.h");
-        fs::write(headers_copy.join("include/linux/version.h"), b"#define LINUX_VERSION_CODE 1\n").expect("copy version.h");
-        fs::write(headers_copy.join("include/asm/errno.h"), b"#define EINVAL 22\n").expect("copy asm/errno.h");
-        symlink(headers_copy.join("include/linux"), sdk_copy.join("include/linux")).expect("copy symlink linux");
-        symlink(headers_copy.join("include/asm"), sdk_copy.join("include/asm")).expect("copy symlink asm");
-        let split_copy = command_native_setting(home_s, sdk_copy.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+        fs::create_dir_all(sdk_copy.join("include")).required("copy inc");
+        fs::create_dir_all(headers_copy.join("include/linux")).required("copy linux");
+        fs::create_dir_all(headers_copy.join("include/asm")).required("copy asm");
+        fs::write(sdk_copy.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").required("copy features.h");
+        fs::write(headers_copy.join("include/linux/version.h"), b"#define LINUX_VERSION_CODE 1\n").required("copy version.h");
+        fs::write(headers_copy.join("include/asm/errno.h"), b"#define EINVAL 22\n").required("copy asm/errno.h");
+        symlink(headers_copy.join("include/linux"), sdk_copy.join("include/linux")).required("copy symlink linux");
+        symlink(headers_copy.join("include/asm"), sdk_copy.join("include/asm")).required("copy symlink asm");
+        let split_copy = command_native_setting(home_s, sdk_copy.to_str().required("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(split_a.sdk_version.as_str(), split_copy.sdk_version.as_str());
 
         // Changing an arbitrary header (`asm/errno.h`) while keeping `features.h` and `linux/version.h`
         // unchanged MUST invalidate `sdk_version`.
-        fs::write(headers.join("include/asm/errno.h"), b"#define EINVAL 22\n#define EAGAIN 11\n").expect("asm/errno.h v2");
+        fs::write(headers.join("include/asm/errno.h"), b"#define EINVAL 22\n#define EAGAIN 11\n").required("asm/errno.h v2");
         let split_b = command_native_setting(home_s, sdk_s, "test", LINUX_HOST, alloc).unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(split_a.sdk_version.as_str(), split_b.sdk_version.as_str());
 
         // Retargeting a directory symlink (`include/asm` from `arch-a` to `arch-b` while BOTH
         // target trees remain present on disk) MUST move `sdk_version`.
         let retarget_sdk = home.join("glibc-retarget");
-        fs::create_dir_all(retarget_sdk.join("include/arch-a")).expect("arch-a");
-        fs::create_dir_all(retarget_sdk.join("include/arch-b")).expect("arch-b");
-        fs::write(retarget_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("retarget features.h");
-        fs::write(retarget_sdk.join("include/arch-a/errno.h"), b"#define EINVAL 22\n").expect("arch-a errno.h");
-        fs::write(retarget_sdk.join("include/arch-b/errno.h"), b"#define EINVAL 99\n").expect("arch-b errno.h");
-        symlink(retarget_sdk.join("include/arch-a"), retarget_sdk.join("include/asm")).expect("asm -> arch-a");
-        let retarget_a = command_native_setting(home_s, retarget_sdk.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+        fs::create_dir_all(retarget_sdk.join("include/arch-a")).required("arch-a");
+        fs::create_dir_all(retarget_sdk.join("include/arch-b")).required("arch-b");
+        fs::write(retarget_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").required("retarget features.h");
+        fs::write(retarget_sdk.join("include/arch-a/errno.h"), b"#define EINVAL 22\n").required("arch-a errno.h");
+        fs::write(retarget_sdk.join("include/arch-b/errno.h"), b"#define EINVAL 99\n").required("arch-b errno.h");
+        symlink(retarget_sdk.join("include/arch-a"), retarget_sdk.join("include/asm")).required("asm -> arch-a");
+        let retarget_a = command_native_setting(home_s, retarget_sdk.to_str().required("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
-        fs::remove_file(retarget_sdk.join("include/asm")).expect("rm asm link");
-        symlink(retarget_sdk.join("include/arch-b"), retarget_sdk.join("include/asm")).expect("asm -> arch-b");
-        let retarget_b = command_native_setting(home_s, retarget_sdk.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+        fs::remove_file(retarget_sdk.join("include/asm")).required("rm asm link");
+        symlink(retarget_sdk.join("include/arch-b"), retarget_sdk.join("include/asm")).required("asm -> arch-b");
+        let retarget_b = command_native_setting(home_s, retarget_sdk.to_str().required("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(
             retarget_a.sdk_version.as_str(),
@@ -360,10 +361,10 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         // Split libc runtime `sdk_lib` is canonicalized, stored, and hashed into `sdk_version`:
         // changing any link input (e.g. `crt1.o`) invalidates `sdk_version`.
         let libc_lib = home.join("glibc-2.44/lib");
-        fs::create_dir_all(&libc_lib).expect("glibc lib");
-        fs::write(libc_lib.join("crt1.o"), b"crt-v1").expect("crt1.o");
-        fs::write(libc_lib.join("libc.so"), b"GROUP ( libc.so.6 )\n").expect("libc.so");
-        let libc_lib_s = libc_lib.to_str().expect("utf8");
+        fs::create_dir_all(&libc_lib).required("glibc lib");
+        fs::write(libc_lib.join("crt1.o"), b"crt-v1").required("crt1.o");
+        fs::write(libc_lib.join("libc.so"), b"GROUP ( libc.so.6 )\n").required("libc.so");
+        let libc_lib_s = libc_lib.to_str().required("utf8");
         let with_lib_a = crate::native_setting::command_native_setting_with_lib(
             home_s,
             sdk_s,
@@ -373,11 +374,11 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             alloc,
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        let expected_lib = fs::canonicalize(&libc_lib).expect("canon lib");
+        let expected_lib = fs::canonicalize(&libc_lib).required("canon lib");
         assert_eq!(with_lib_a.sdk_lib.as_ref().map(|s| s.as_str()), expected_lib.to_str());
         assert_ne!(with_lib_a.sdk_version.as_str(), split_b.sdk_version.as_str());
 
-        fs::write(libc_lib.join("crt1.o"), b"crt-v2").expect("crt1.o v2");
+        fs::write(libc_lib.join("crt1.o"), b"crt-v2").required("crt1.o v2");
         let with_lib_b = crate::native_setting::command_native_setting_with_lib(
             home_s,
             sdk_s,
@@ -395,15 +396,15 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         let sym_a = home.join("sym-ident-a/usr");
         let sym_b = home.join("sym-ident-b/usr");
         for root_dir in [&sym_a, &sym_b] {
-            fs::create_dir_all(root_dir.join("include")).expect("sym inc");
-            fs::write(root_dir.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("sym features.h");
-            fs::write(root_dir.join("include/target_one.h"), b"int identical;\n").expect("target_one.h");
-            fs::write(root_dir.join("include/target_two.h"), b"int identical;\n").expect("target_two.h");
-            symlink("target_one.h", root_dir.join("include/alias.h")).expect("alias -> target_one.h");
+            fs::create_dir_all(root_dir.join("include")).required("sym inc");
+            fs::write(root_dir.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").required("sym features.h");
+            fs::write(root_dir.join("include/target_one.h"), b"int identical;\n").required("target_one.h");
+            fs::write(root_dir.join("include/target_two.h"), b"int identical;\n").required("target_two.h");
+            symlink("target_one.h", root_dir.join("include/alias.h")).required("alias -> target_one.h");
         }
-        let sym_a_v1 = command_native_setting(home_s, sym_a.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+        let sym_a_v1 = command_native_setting(home_s, sym_a.to_str().required("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
-        let sym_b_v1 = command_native_setting(home_s, sym_b.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+        let sym_b_v1 = command_native_setting(home_s, sym_b.to_str().required("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             sym_a_v1.sdk_version.as_str(),
@@ -411,9 +412,9 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             "identical relative symlinks at different root paths must produce equal sdk_version"
         );
         // Retarget `alias.h` to `target_two.h` (identical byte content!): digest MUST change.
-        fs::remove_file(sym_a.join("include/alias.h")).expect("rm alias.h");
-        symlink("target_two.h", sym_a.join("include/alias.h")).expect("alias -> target_two.h");
-        let sym_a_v2 = command_native_setting(home_s, sym_a.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+        fs::remove_file(sym_a.join("include/alias.h")).required("rm alias.h");
+        symlink("target_two.h", sym_a.join("include/alias.h")).required("alias -> target_two.h");
+        let sym_a_v2 = command_native_setting(home_s, sym_a.to_str().required("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(
             sym_a_v1.sdk_version.as_str(),
@@ -425,17 +426,17 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         // fields (`sdk_extra`, `sdk_lib`, `sdk_dynamic_linker`, `sdk_rpaths`, `sdk_version`,
         // `sysroot`) rather than dropping them when lending `NativeSetting`.
         let dyn_loader = libc_lib.join("ld-linux-aarch64.so.1");
-        fs::write(&dyn_loader, b"ldso").expect("ldso");
+        fs::write(&dyn_loader, b"ldso").required("ldso");
         let extra_rpath = home.join("extra-rt/lib");
-        fs::create_dir_all(&extra_rpath).expect("extra rpath");
-        fs::write(extra_rpath.join("libfoo.so"), b"foo").expect("libfoo.so");
-        let extra_rpaths = [extra_rpath.to_str().expect("utf8 rpath")];
+        fs::create_dir_all(&extra_rpath).required("extra rpath");
+        fs::write(extra_rpath.join("libfoo.so"), b"foo").required("libfoo.so");
+        let extra_rpaths = [extra_rpath.to_str().required("utf8 rpath")];
         let full_owned = crate::native_setting::command_native_setting_with_link(
             home_s,
             sdk_s,
             crate::native_setting::LinuxLinkInputs {
                 lib_dir: Some(libc_lib_s),
-                dynamic_linker: Some(dyn_loader.to_str().expect("utf8 dyn")),
+                dynamic_linker: Some(dyn_loader.to_str().required("utf8 dyn")),
                 rpaths: &extra_rpaths,
             },
             "test",
@@ -445,34 +446,34 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         .unwrap_or_else(|e| panic!("{e}"));
         let jobs = jobserver(&full_owned);
         let sim_io = bstd::io::Io::sim(3);
-        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let sim_root = sim_io.need_fs().required("sim fs").root();
         let lent = full_owned.setting(&jobs, &sim_root);
         assert_eq!(lent.sysroot, Sysroot::LinuxHost);
         assert_eq!(lent.sdk_version, full_owned.sdk_version.as_str());
         assert_eq!(lent.sdk_extra, expected_extra.to_str());
         assert_eq!(lent.sdk_lib, expected_lib.to_str());
-        let expected_dyn = fs::canonicalize(&dyn_loader).expect("canon dyn");
+        let expected_dyn = fs::canonicalize(&dyn_loader).required("canon dyn");
         assert_eq!(lent.sdk_dynamic_linker, expected_dyn.to_str());
-        let expected_rpath = fs::canonicalize(&extra_rpath).expect("canon rpath");
+        let expected_rpath = fs::canonicalize(&extra_rpath).required("canon rpath");
         let lent_rpaths: std::vec::Vec<&str> = lent.sdk_rpaths.iter().collect();
-        assert_eq!(lent_rpaths, [expected_rpath.to_str().expect("utf8")]);
+        assert_eq!(lent_rpaths, [expected_rpath.to_str().required("utf8")]);
         jobs.end().unwrap_or_else(|e| panic!("{e}"));
 
         // Streaming sysroot hashing allows large shared libraries (>64 MiB, e.g. `libLLVM.so` in
         // an ambient Nix `NIX_LDFLAGS` rpath) in O(1) memory without failing sysroot resolution.
         let large_rpath = home.join("large-rpath/lib");
-        fs::create_dir_all(&large_rpath).expect("large rpath");
+        fs::create_dir_all(&large_rpath).required("large rpath");
         let large_so = large_rpath.join("libLLVM-23.so");
-        let f = fs::File::create(&large_so).expect("create large so");
-        f.set_len(65 * 1024 * 1024).expect("set_len 65 MiB sparse file");
+        let f = fs::File::create(&large_so).required("create large so");
+        f.set_len(65 * 1024 * 1024).required("set_len 65 MiB sparse file");
         drop(f);
-        let large_rpaths = [large_rpath.to_str().expect("utf8 large rpath")];
+        let large_rpaths = [large_rpath.to_str().required("utf8 large rpath")];
         let with_large = crate::native_setting::command_native_setting_with_link(
             home_s,
             sdk_s,
             crate::native_setting::LinuxLinkInputs {
                 lib_dir: Some(libc_lib_s),
-                dynamic_linker: Some(dyn_loader.to_str().expect("utf8 dyn")),
+                dynamic_linker: Some(dyn_loader.to_str().required("utf8 dyn")),
                 rpaths: &large_rpaths,
             },
             "test",
@@ -511,79 +512,79 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             &fhs_gcc_arm_16_no_cxx,
             &fhs_gcc_x86_14,
         ] {
-            fs::create_dir_all(dir).expect("fhs dir");
+            fs::create_dir_all(dir).required("fhs dir");
         }
-        fs::write(fhs_full.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("fhs features.h");
-        fs::write(ext_clang_inc.join("stddef.h"), b"typedef unsigned long size_t;\n").expect("ext stddef.h");
-        fs::write(ext_file_dir.join("real.h"), b"#define EXT_VER 1\n").expect("ext real.h");
-        std::os::unix::fs::symlink(&ext_clang_inc, fhs_inc_clang.join("include")).expect("symlink clang inc");
-        std::os::unix::fs::symlink(ext_file_dir.join("real.h"), fhs_full.join("include/ext.h")).expect("symlink ext.h");
-        fs::write(fhs_lib_arm.join("crt1.o"), b"fhs-arm-crt1-v1").expect("fhs arm crt1.o");
-        fs::write(fhs_lib_arm.join("libc.so"), b"GROUP ( libc.so.6 )\n").expect("fhs arm libc.so");
-        fs::write(fhs_lib_arm.join("libc.so.6"), b"fhs-arm-libc6-v1").expect("fhs arm libc.so.6");
-        fs::write(fhs_lib_arm.join("libstdc++.so.6.0.33"), b"fhs-arm-libstdcxx-v1").expect("fhs arm libstdc++");
-        std::os::unix::fs::symlink(fhs_lib_arm.join("libstdc++.so.6.0.33"), fhs_lib_arm.join("libstdc++.so.6")).expect("symlink arm libstdc++.so.6");
-        fs::write(fhs_lib_arm.join("libgcc_s.so.1"), b"fhs-arm-libgcc_s-v1").expect("fhs arm libgcc_s");
-        fs::write(fhs_lib_arm.join("ld-linux-aarch64.so.1"), b"fhs-arm-ldso-v1").expect("fhs arm ldso");
-        fs::write(fhs_lib_arm.join("libunrelated-desktop.so"), b"desktop-blob").expect("unrelated so");
-        fs::write(fhs_gcc_arm_12.join("crtbegin.o"), b"gcc12-crtbegin").expect("gcc12 crtbegin");
-        fs::write(fhs_gcc_arm_12.join("crtbeginS.o"), b"gcc12-crtbeginS").expect("gcc12 crtbeginS");
-        fs::write(fhs_gcc_arm_12.join("crtend.o"), b"gcc12-crtend").expect("gcc12 crtend");
-        fs::write(fhs_gcc_arm_12.join("crtendS.o"), b"gcc12-crtendS").expect("gcc12 crtendS");
-        fs::write(fhs_gcc_arm_12.join("libgcc.a"), b"gcc12-libgcc").expect("gcc12 libgcc");
-        fs::write(fhs_gcc_arm_12.join("libgcc_s.so"), b"gcc12-libgcc_s").expect("gcc12 libgcc_s");
-        fs::write(fhs_gcc_arm_12.join("libstdc++.so"), b"gcc12-libstdcxx").expect("gcc12 libstdcxx");
-        fs::write(fhs_gcc_arm_14.join("crtbegin.o"), b"gcc14-crtbegin-v1").expect("gcc14 crtbegin");
-        fs::write(fhs_gcc_arm_14.join("crtbeginS.o"), b"gcc14-crtbeginS-v1").expect("gcc14 crtbeginS");
-        fs::write(fhs_gcc_arm_14.join("crtend.o"), b"gcc14-crtend-v1").expect("gcc14 crtend");
-        fs::write(fhs_gcc_arm_14.join("crtendS.o"), b"gcc14-crtendS-v1").expect("gcc14 crtendS");
-        fs::write(fhs_gcc_arm_14.join("libgcc.a"), b"gcc14-libgcc-v1").expect("gcc14 libgcc");
-        fs::write(fhs_gcc_arm_14.join("libgcc_s.so"), b"gcc14-libgcc_s-v1").expect("gcc14 libgcc_s");
-        std::os::unix::fs::symlink(fhs_lib_arm.join("libstdc++.so.6.0.33"), fhs_gcc_arm_14.join("libstdc++.so")).expect("symlink gcc14 libstdc++.so");
+        fs::write(fhs_full.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").required("fhs features.h");
+        fs::write(ext_clang_inc.join("stddef.h"), b"typedef unsigned long size_t;\n").required("ext stddef.h");
+        fs::write(ext_file_dir.join("real.h"), b"#define EXT_VER 1\n").required("ext real.h");
+        std::os::unix::fs::symlink(&ext_clang_inc, fhs_inc_clang.join("include")).required("symlink clang inc");
+        std::os::unix::fs::symlink(ext_file_dir.join("real.h"), fhs_full.join("include/ext.h")).required("symlink ext.h");
+        fs::write(fhs_lib_arm.join("crt1.o"), b"fhs-arm-crt1-v1").required("fhs arm crt1.o");
+        fs::write(fhs_lib_arm.join("libc.so"), b"GROUP ( libc.so.6 )\n").required("fhs arm libc.so");
+        fs::write(fhs_lib_arm.join("libc.so.6"), b"fhs-arm-libc6-v1").required("fhs arm libc.so.6");
+        fs::write(fhs_lib_arm.join("libstdc++.so.6.0.33"), b"fhs-arm-libstdcxx-v1").required("fhs arm libstdc++");
+        std::os::unix::fs::symlink(fhs_lib_arm.join("libstdc++.so.6.0.33"), fhs_lib_arm.join("libstdc++.so.6")).required("symlink arm libstdc++.so.6");
+        fs::write(fhs_lib_arm.join("libgcc_s.so.1"), b"fhs-arm-libgcc_s-v1").required("fhs arm libgcc_s");
+        fs::write(fhs_lib_arm.join("ld-linux-aarch64.so.1"), b"fhs-arm-ldso-v1").required("fhs arm ldso");
+        fs::write(fhs_lib_arm.join("libunrelated-desktop.so"), b"desktop-blob").required("unrelated so");
+        fs::write(fhs_gcc_arm_12.join("crtbegin.o"), b"gcc12-crtbegin").required("gcc12 crtbegin");
+        fs::write(fhs_gcc_arm_12.join("crtbeginS.o"), b"gcc12-crtbeginS").required("gcc12 crtbeginS");
+        fs::write(fhs_gcc_arm_12.join("crtend.o"), b"gcc12-crtend").required("gcc12 crtend");
+        fs::write(fhs_gcc_arm_12.join("crtendS.o"), b"gcc12-crtendS").required("gcc12 crtendS");
+        fs::write(fhs_gcc_arm_12.join("libgcc.a"), b"gcc12-libgcc").required("gcc12 libgcc");
+        fs::write(fhs_gcc_arm_12.join("libgcc_s.so"), b"gcc12-libgcc_s").required("gcc12 libgcc_s");
+        fs::write(fhs_gcc_arm_12.join("libstdc++.so"), b"gcc12-libstdcxx").required("gcc12 libstdcxx");
+        fs::write(fhs_gcc_arm_14.join("crtbegin.o"), b"gcc14-crtbegin-v1").required("gcc14 crtbegin");
+        fs::write(fhs_gcc_arm_14.join("crtbeginS.o"), b"gcc14-crtbeginS-v1").required("gcc14 crtbeginS");
+        fs::write(fhs_gcc_arm_14.join("crtend.o"), b"gcc14-crtend-v1").required("gcc14 crtend");
+        fs::write(fhs_gcc_arm_14.join("crtendS.o"), b"gcc14-crtendS-v1").required("gcc14 crtendS");
+        fs::write(fhs_gcc_arm_14.join("libgcc.a"), b"gcc14-libgcc-v1").required("gcc14 libgcc");
+        fs::write(fhs_gcc_arm_14.join("libgcc_s.so"), b"gcc14-libgcc_s-v1").required("gcc14 libgcc_s");
+        std::os::unix::fs::symlink(fhs_lib_arm.join("libstdc++.so.6.0.33"), fhs_gcc_arm_14.join("libstdc++.so")).required("symlink gcc14 libstdc++.so");
         // Incomplete newer GCC 15 (has non-PIE crtbegin/crtend + libgcc + libstdc++ but lacks PIE
         // crtbeginS.o/crtendS.o) and GCC 16 (has PIE + non-PIE + libgcc but lacks libstdc++.so):
         // both must be skipped in favor of complete GCC 14.
-        fs::write(fhs_gcc_arm_15_no_pie.join("crtbegin.o"), b"gcc15-crtbegin").expect("gcc15 crtbegin");
-        fs::write(fhs_gcc_arm_15_no_pie.join("crtend.o"), b"gcc15-crtend").expect("gcc15 crtend");
-        fs::write(fhs_gcc_arm_15_no_pie.join("libgcc.a"), b"gcc15-libgcc").expect("gcc15 libgcc");
-        fs::write(fhs_gcc_arm_15_no_pie.join("libgcc_s.so"), b"gcc15-libgcc_s").expect("gcc15 libgcc_s");
-        fs::write(fhs_gcc_arm_15_no_pie.join("libstdc++.so"), b"gcc15-libstdcxx").expect("gcc15 libstdcxx");
-        fs::write(fhs_gcc_arm_16_no_cxx.join("crtbegin.o"), b"gcc16-crtbegin").expect("gcc16 crtbegin");
-        fs::write(fhs_gcc_arm_16_no_cxx.join("crtbeginS.o"), b"gcc16-crtbeginS").expect("gcc16 crtbeginS");
-        fs::write(fhs_gcc_arm_16_no_cxx.join("crtend.o"), b"gcc16-crtend").expect("gcc16 crtend");
-        fs::write(fhs_gcc_arm_16_no_cxx.join("crtendS.o"), b"gcc16-crtendS").expect("gcc16 crtendS");
-        fs::write(fhs_gcc_arm_16_no_cxx.join("libgcc.a"), b"gcc16-libgcc").expect("gcc16 libgcc");
-        fs::write(fhs_gcc_arm_16_no_cxx.join("libgcc_s.so"), b"gcc16-libgcc_s").expect("gcc16 libgcc_s");
+        fs::write(fhs_gcc_arm_15_no_pie.join("crtbegin.o"), b"gcc15-crtbegin").required("gcc15 crtbegin");
+        fs::write(fhs_gcc_arm_15_no_pie.join("crtend.o"), b"gcc15-crtend").required("gcc15 crtend");
+        fs::write(fhs_gcc_arm_15_no_pie.join("libgcc.a"), b"gcc15-libgcc").required("gcc15 libgcc");
+        fs::write(fhs_gcc_arm_15_no_pie.join("libgcc_s.so"), b"gcc15-libgcc_s").required("gcc15 libgcc_s");
+        fs::write(fhs_gcc_arm_15_no_pie.join("libstdc++.so"), b"gcc15-libstdcxx").required("gcc15 libstdcxx");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("crtbegin.o"), b"gcc16-crtbegin").required("gcc16 crtbegin");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("crtbeginS.o"), b"gcc16-crtbeginS").required("gcc16 crtbeginS");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("crtend.o"), b"gcc16-crtend").required("gcc16 crtend");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("crtendS.o"), b"gcc16-crtendS").required("gcc16 crtendS");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("libgcc.a"), b"gcc16-libgcc").required("gcc16 libgcc");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("libgcc_s.so"), b"gcc16-libgcc_s").required("gcc16 libgcc_s");
 
         // Foreign cross-libc (x86_64) present beside aarch64: each host triple must pick ONLY its own arch.
-        fs::write(fhs_lib_x86.join("crt1.o"), b"fhs-x86-crt1").expect("fhs x86 crt1.o");
-        fs::write(fhs_lib_x86.join("libc.so"), b"GROUP ( libc.so.6 )\n").expect("fhs x86 libc.so");
-        fs::write(fhs_lib_x86.join("libc.so.6"), b"fhs-x86-libc6").expect("fhs x86 libc.so.6");
-        fs::write(fhs_lib_x86.join("ld-linux-x86-64.so.2"), b"fhs-x86-ldso").expect("fhs x86 ldso");
-        fs::write(fhs_gcc_x86_14.join("crtbegin.o"), b"x86-gcc14-crtbegin").expect("x86 gcc14 crtbegin");
-        fs::write(fhs_gcc_x86_14.join("crtbeginS.o"), b"x86-gcc14-crtbeginS").expect("x86 gcc14 crtbeginS");
-        fs::write(fhs_gcc_x86_14.join("crtend.o"), b"x86-gcc14-crtend").expect("x86 gcc14 crtend");
-        fs::write(fhs_gcc_x86_14.join("crtendS.o"), b"x86-gcc14-crtendS").expect("x86 gcc14 crtendS");
-        fs::write(fhs_gcc_x86_14.join("libgcc.a"), b"x86-gcc14-libgcc").expect("x86 gcc14 libgcc");
-        fs::write(fhs_gcc_x86_14.join("libgcc_s.so"), b"x86-gcc14-libgcc_s").expect("x86 gcc14 libgcc_s");
-        fs::write(fhs_gcc_x86_14.join("libstdc++.so"), b"x86-gcc14-libstdcxx").expect("x86 gcc14 libstdc++");
+        fs::write(fhs_lib_x86.join("crt1.o"), b"fhs-x86-crt1").required("fhs x86 crt1.o");
+        fs::write(fhs_lib_x86.join("libc.so"), b"GROUP ( libc.so.6 )\n").required("fhs x86 libc.so");
+        fs::write(fhs_lib_x86.join("libc.so.6"), b"fhs-x86-libc6").required("fhs x86 libc.so.6");
+        fs::write(fhs_lib_x86.join("ld-linux-x86-64.so.2"), b"fhs-x86-ldso").required("fhs x86 ldso");
+        fs::write(fhs_gcc_x86_14.join("crtbegin.o"), b"x86-gcc14-crtbegin").required("x86 gcc14 crtbegin");
+        fs::write(fhs_gcc_x86_14.join("crtbeginS.o"), b"x86-gcc14-crtbeginS").required("x86 gcc14 crtbeginS");
+        fs::write(fhs_gcc_x86_14.join("crtend.o"), b"x86-gcc14-crtend").required("x86 gcc14 crtend");
+        fs::write(fhs_gcc_x86_14.join("crtendS.o"), b"x86-gcc14-crtendS").required("x86 gcc14 crtendS");
+        fs::write(fhs_gcc_x86_14.join("libgcc.a"), b"x86-gcc14-libgcc").required("x86 gcc14 libgcc");
+        fs::write(fhs_gcc_x86_14.join("libgcc_s.so"), b"x86-gcc14-libgcc_s").required("x86 gcc14 libgcc_s");
+        fs::write(fhs_gcc_x86_14.join("libstdc++.so"), b"x86-gcc14-libstdcxx").required("x86 gcc14 libstdc++");
 
-        let fhs_s = fhs_full.to_str().expect("utf8 fhs");
+        let fhs_s = fhs_full.to_str().required("utf8 fhs");
         let fhs_owned_v1 = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("FHS full setting failed: {e}"));
-        let canon_ext_dir = fs::canonicalize(&ext_clang_inc).expect("canon ext dir");
-        let canon_ext_file = fs::canonicalize(ext_file_dir.join("real.h")).expect("canon ext file");
-        let canon_fhs_lib = fs::canonicalize(&fhs_lib_arm).expect("canon fhs lib");
-        let canon_fhs_x86_lib = fs::canonicalize(&fhs_lib_x86).expect("canon fhs x86 lib");
-        let canon_gcc_arm_14 = fs::canonicalize(&fhs_gcc_arm_14).expect("canon gcc14 arm");
-        let canon_gcc_x86_14 = fs::canonicalize(&fhs_gcc_x86_14).expect("canon gcc14 x86");
-        let canon_crt1 = fs::canonicalize(fhs_lib_arm.join("crt1.o")).expect("canon crt1");
-        let canon_libc6 = fs::canonicalize(fhs_lib_arm.join("libc.so.6")).expect("canon libc6");
-        let canon_libstdcxx = fs::canonicalize(fhs_lib_arm.join("libstdc++.so.6.0.33")).expect("canon libstdc++");
-        let canon_libgcc_s = fs::canonicalize(fhs_lib_arm.join("libgcc_s.so.1")).expect("canon libgcc_s");
-        let canon_ldso = fs::canonicalize(fhs_lib_arm.join("ld-linux-aarch64.so.1")).expect("canon ldso");
-        let canon_x86_ldso = fs::canonicalize(fhs_lib_x86.join("ld-linux-x86-64.so.2")).expect("canon x86 ldso");
-        let canon_unrelated = fs::canonicalize(fhs_lib_arm.join("libunrelated-desktop.so")).expect("canon unrelated");
+        let canon_ext_dir = fs::canonicalize(&ext_clang_inc).required("canon ext dir");
+        let canon_ext_file = fs::canonicalize(ext_file_dir.join("real.h")).required("canon ext file");
+        let canon_fhs_lib = fs::canonicalize(&fhs_lib_arm).required("canon fhs lib");
+        let canon_fhs_x86_lib = fs::canonicalize(&fhs_lib_x86).required("canon fhs x86 lib");
+        let canon_gcc_arm_14 = fs::canonicalize(&fhs_gcc_arm_14).required("canon gcc14 arm");
+        let canon_gcc_x86_14 = fs::canonicalize(&fhs_gcc_x86_14).required("canon gcc14 x86");
+        let canon_crt1 = fs::canonicalize(fhs_lib_arm.join("crt1.o")).required("canon crt1");
+        let canon_libc6 = fs::canonicalize(fhs_lib_arm.join("libc.so.6")).required("canon libc6");
+        let canon_libstdcxx = fs::canonicalize(fhs_lib_arm.join("libstdc++.so.6.0.33")).required("canon libstdc++");
+        let canon_libgcc_s = fs::canonicalize(fhs_lib_arm.join("libgcc_s.so.1")).required("canon libgcc_s");
+        let canon_ldso = fs::canonicalize(fhs_lib_arm.join("ld-linux-aarch64.so.1")).required("canon ldso");
+        let canon_x86_ldso = fs::canonicalize(fhs_lib_x86.join("ld-linux-x86-64.so.2")).required("canon x86 ldso");
+        let canon_unrelated = fs::canonicalize(fhs_lib_arm.join("libunrelated-desktop.so")).required("canon unrelated");
 
         assert_eq!(fhs_owned_v1.sdk_lib.as_deref(), canon_fhs_lib.to_str());
         assert_eq!(fhs_owned_v1.sdk_gcc_lib.as_deref(), canon_gcc_arm_14.to_str(), "must pick highest host GCC version dir");
@@ -592,16 +593,16 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         let fhs_lent = fhs_owned_v1.setting(&fhs_jobs, &sim_root);
         assert_eq!(fhs_lent.sdk_gcc_lib, canon_gcc_arm_14.to_str());
         let extra_reads: std::vec::Vec<&str> = fhs_lent.sdk_extra_reads.iter().collect();
-        assert!(extra_reads.contains(&canon_ext_dir.to_str().expect("utf8")), "external header dir symlink target must be granted: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_ext_file.to_str().expect("utf8")), "external header file symlink target must be granted: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_crt1.to_str().expect("utf8")), "FHS crt1.o must be granted: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_libc6.to_str().expect("utf8")), "FHS libc.so.6 must be granted: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_libstdcxx.to_str().expect("utf8")), "FHS libstdc++ must be granted: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_libgcc_s.to_str().expect("utf8")), "FHS libgcc_s must be granted: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_gcc_arm_14.to_str().expect("utf8")), "hashed FHS GCC runtime dir must be granted 1:1: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_ldso.to_str().expect("utf8")), "FHS ld-linux must be granted: {extra_reads:?}");
-        assert!(!extra_reads.contains(&canon_fhs_lib.to_str().expect("utf8")), "FHS must grant hashed libc files, not blanket /usr/lib/<arch>: {extra_reads:?}");
-        assert!(!extra_reads.contains(&canon_unrelated.to_str().expect("utf8")), "unrelated /usr/lib .so must not be granted: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_ext_dir.to_str().required("utf8")), "external header dir symlink target must be granted: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_ext_file.to_str().required("utf8")), "external header file symlink target must be granted: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_crt1.to_str().required("utf8")), "FHS crt1.o must be granted: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_libc6.to_str().required("utf8")), "FHS libc.so.6 must be granted: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_libstdcxx.to_str().required("utf8")), "FHS libstdc++ must be granted: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_libgcc_s.to_str().required("utf8")), "FHS libgcc_s must be granted: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_gcc_arm_14.to_str().required("utf8")), "hashed FHS GCC runtime dir must be granted 1:1: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_ldso.to_str().required("utf8")), "FHS ld-linux must be granted: {extra_reads:?}");
+        assert!(!extra_reads.contains(&canon_fhs_lib.to_str().required("utf8")), "FHS must grant hashed libc files, not blanket /usr/lib/<arch>: {extra_reads:?}");
+        assert!(!extra_reads.contains(&canon_unrelated.to_str().required("utf8")), "unrelated /usr/lib .so must not be granted: {extra_reads:?}");
         fhs_jobs.end().unwrap_or_else(|e| panic!("{e}"));
 
         // Multiarch host selection: `x86_64-unknown-linux-gnu` MUST select `x86_64-linux-gnu` +
@@ -620,39 +621,39 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
 
         // Editing a hashed FHS libc file, C++ runtime file, GCC CRT file, any unlisted file in the
         // granted GCC runtime dir (e.g. `libgomp.a`), OR external symlink target MUST move `sdk_version`.
-        fs::write(fhs_lib_arm.join("libc.so.6"), b"fhs-arm-libc6-v2").expect("fhs libc.so.6 v2");
+        fs::write(fhs_lib_arm.join("libc.so.6"), b"fhs-arm-libc6-v2").required("fhs libc.so.6 v2");
         let fhs_owned_v2 = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(fhs_owned_v1.sdk_version.as_str(), fhs_owned_v2.sdk_version.as_str(), "updating FHS libc.so.6 must invalidate sdk_version");
 
-        fs::write(fhs_lib_arm.join("libstdc++.so.6.0.33"), b"fhs-arm-libstdcxx-v2").expect("fhs libstdc++ v2");
+        fs::write(fhs_lib_arm.join("libstdc++.so.6.0.33"), b"fhs-arm-libstdcxx-v2").required("fhs libstdc++ v2");
         let fhs_owned_v2b = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(fhs_owned_v2.sdk_version.as_str(), fhs_owned_v2b.sdk_version.as_str(), "updating FHS libstdc++ must invalidate sdk_version");
 
-        fs::write(fhs_gcc_arm_14.join("crtbeginS.o"), b"gcc14-crtbeginS-v2").expect("fhs crtbeginS v2");
+        fs::write(fhs_gcc_arm_14.join("crtbeginS.o"), b"gcc14-crtbeginS-v2").required("fhs crtbeginS v2");
         let fhs_owned_v2c = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(fhs_owned_v2b.sdk_version.as_str(), fhs_owned_v2c.sdk_version.as_str(), "updating FHS GCC crtbeginS.o must invalidate sdk_version");
 
-        fs::write(fhs_gcc_arm_14.join("libgomp.a"), b"gcc14-libgomp-v1").expect("fhs libgomp.a v1");
+        fs::write(fhs_gcc_arm_14.join("libgomp.a"), b"gcc14-libgomp-v1").required("fhs libgomp.a v1");
         let fhs_owned_v2d = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(fhs_owned_v2c.sdk_version.as_str(), fhs_owned_v2d.sdk_version.as_str(), "adding any file (libgomp.a) in granted GCC runtime dir must invalidate sdk_version");
 
-        fs::write(fhs_gcc_arm_14.join("libgomp.a"), b"gcc14-libgomp-v2").expect("fhs libgomp.a v2");
+        fs::write(fhs_gcc_arm_14.join("libgomp.a"), b"gcc14-libgomp-v2").required("fhs libgomp.a v2");
         let fhs_owned_v2e = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(fhs_owned_v2d.sdk_version.as_str(), fhs_owned_v2e.sdk_version.as_str(), "modifying libgomp.a in granted GCC runtime dir must invalidate sdk_version");
 
-        fs::write(ext_clang_inc.join("stddef.h"), b"typedef unsigned long long size_t;\n").expect("ext stddef.h v2");
+        fs::write(ext_clang_inc.join("stddef.h"), b"typedef unsigned long long size_t;\n").required("ext stddef.h v2");
         let fhs_owned_v3 = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(fhs_owned_v2e.sdk_version.as_str(), fhs_owned_v3.sdk_version.as_str(), "updating external symlinked header must invalidate sdk_version");
 
         // Unfiltered sysroot traversal: empty directories AND `target/`/`.git`/`.blaze` subtrees
         // inside granted sysroot directories must ALL change `sdk_digest` (Rule 21).
-        fs::create_dir_all(fhs_full.join("include/empty_dir")).expect("empty_dir");
+        fs::create_dir_all(fhs_full.join("include/empty_dir")).required("empty_dir");
         let fhs_owned_v3_empty = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(
@@ -661,8 +662,8 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             "adding an empty directory under granted <sdk>/include must invalidate sdk_version"
         );
 
-        fs::create_dir_all(fhs_full.join("include/target")).expect("include/target");
-        fs::write(fhs_full.join("include/target/probe.h"), b"#define TARGET_PROBE 1\n").expect("target/probe.h");
+        fs::create_dir_all(fhs_full.join("include/target")).required("include/target");
+        fs::write(fhs_full.join("include/target/probe.h"), b"#define TARGET_PROBE 1\n").required("target/probe.h");
         let fhs_owned_v3_target = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(
@@ -671,8 +672,8 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             "adding a file under granted <sdk>/include/target/ must invalidate sdk_version"
         );
 
-        fs::create_dir_all(fhs_full.join("include/.git")).expect("include/.git");
-        fs::write(fhs_full.join("include/.git/HEAD"), b"ref: refs/heads/main\n").expect(".git/HEAD");
+        fs::create_dir_all(fhs_full.join("include/.git")).required("include/.git");
+        fs::write(fhs_full.join("include/.git/HEAD"), b"ref: refs/heads/main\n").required(".git/HEAD");
         let fhs_owned_v3_git = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(
@@ -689,7 +690,7 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             LINUX_HOST,
             alloc,
         )
-        .expect("resolve before");
+        .required("resolve before");
         crate::native_setting::verify_linux_sysroot_unchanged(
             fhs_s,
             crate::native_setting::LinuxLinkInputs::default(),
@@ -697,8 +698,8 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             resolved_before.sdk_digest,
             alloc,
         )
-        .expect("unchanged sysroot must pass pre-commit revalidation");
-        fs::write(fhs_full.join("include/target/probe.h"), b"#define TARGET_PROBE 2\n").expect("mutate target/probe.h");
+        .required("unchanged sysroot must pass pre-commit revalidation");
+        fs::write(fhs_full.join("include/target/probe.h"), b"#define TARGET_PROBE 2\n").required("mutate target/probe.h");
         let changed_err = crate::native_setting::verify_linux_sysroot_unchanged(
             fhs_s,
             crate::native_setting::LinuxLinkInputs::default(),
@@ -718,10 +719,10 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         // Negative control: a symlink loop on `<sdk>/include/linux` propagates `NoSdk` naming
         // `include/linux` instead of silently dropping `sdk_extra`.
         let broken_sdk = home.join("glibc-broken");
-        fs::create_dir_all(broken_sdk.join("include")).expect("broken inc");
-        fs::write(broken_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("broken features.h");
-        symlink(broken_sdk.join("include/linux"), broken_sdk.join("include/linux")).expect("loop symlink");
-        let loop_err = command_native_setting(home_s, broken_sdk.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+        fs::create_dir_all(broken_sdk.join("include")).required("broken inc");
+        fs::write(broken_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").required("broken features.h");
+        symlink(broken_sdk.join("include/linux"), broken_sdk.join("include/linux")).required("loop symlink");
+        let loop_err = command_native_setting(home_s, broken_sdk.to_str().required("utf8"), "test", LINUX_HOST, alloc)
             .expect_err("symlink loop on include/linux must fail with NoSdk");
         match loop_err {
             NativeSettingError::NoSdk { path, .. } => {
@@ -734,10 +735,10 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         // Unix FIFO) inside a non-FHS sysroot must be rejected immediately as `NoSdk` without
         // opening or blocking.
         let fifo_dir = home.join("fifo-target");
-        fs::create_dir_all(&fifo_dir).expect("fifo dir");
+        fs::create_dir_all(&fifo_dir).required("fifo dir");
         let fifo_path = fifo_dir.join("hang.fifo");
-        let fifo_c = CString::new(fifo_path.to_str().expect("utf8 fifo")).expect("cstr");
-        blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&fifo_c), 0o600).expect("mkfifo failed");
+        let fifo_c = CString::new(fifo_path.to_str().required("utf8 fifo")).required("cstr");
+        blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&fifo_c), 0o600).required("mkfifo failed");
 
         for (tag, target) in [
             ("dev-null", Path::new("/dev/null")),
@@ -745,10 +746,10 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             ("fifo", fifo_path.as_path()),
         ] {
             let hostile_sdk = home.join(format!("glibc-hostile-{tag}"));
-            fs::create_dir_all(hostile_sdk.join("include")).expect("hostile inc");
-            fs::write(hostile_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("hostile features.h");
-            symlink(target, hostile_sdk.join("include/hostile.h")).expect("hostile symlink");
-            let err = command_native_setting(home_s, hostile_sdk.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
+            fs::create_dir_all(hostile_sdk.join("include")).required("hostile inc");
+            fs::write(hostile_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").required("hostile features.h");
+            symlink(target, hostile_sdk.join("include/hostile.h")).required("hostile symlink");
+            let err = command_native_setting(home_s, hostile_sdk.to_str().required("utf8"), "test", LINUX_HOST, alloc)
                 .expect_err("non-regular symlink target must be refused immediately");
             match err {
                 NativeSettingError::NoSdk { path, .. } => {
@@ -766,40 +767,42 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     let alloc = blaze_own::testing::heap().alloc();
     let home = folder("pinned-sysroot");
     let linux_host = "x86_64-unknown-linux-gnu";
-    let linux_pin = blaze_build_script::toolchain::clang_pin(blaze_pins::CLANG_JSON, linux_host).expect("x86_64 linux clang pin");
+    let linux_pin = blaze_build_script::toolchain::clang_pin(blaze_pins::CLANG_JSON, linux_host).required("x86_64 linux clang pin");
     let linux_pin_hex = blaze_hex::encode_in(&linux_pin.sha256, alloc);
     let shelf = home.join(SHELF_DIR).join(linux_pin_hex.as_str());
     for member in SHELF_MEMBERS_LINUX {
         let path = shelf.join(member);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("linux shelf dir");
+        if member == "lib/clang" {
+            fs::create_dir_all(&path).required("resource dir");
+        } else {
+            fs::create_dir_all(path.parent().required("linux shelf parent")).required("linux shelf dir");
+            fs::write(&path, b"").required("linux shelf member");
         }
-        fs::write(&path, b"").expect("linux shelf member");
     }
 
     // 1. Pinned Darwin sysroot with `SDKSettings.json` + `SystemVersion.plist`.
     let darwin_sdk = home.join("sysroots/MacOSX15.sdk");
-    fs::create_dir_all(darwin_sdk.join("System/Library/CoreServices")).expect("darwin sdk dirs");
-    fs::write(darwin_sdk.join("SDKSettings.json"), br#"{"Version": "15.2"}"#).expect("SDKSettings.json");
+    fs::create_dir_all(darwin_sdk.join("System/Library/CoreServices")).required("darwin sdk dirs");
+    fs::write(darwin_sdk.join("SDKSettings.json"), br#"{"Version": "15.2"}"#).required("SDKSettings.json");
     fs::write(
         darwin_sdk.join("System/Library/CoreServices/SystemVersion.plist"),
         b"<plist><dict><key>ProductBuildVersion</key><string>24C101</string></dict></plist>",
     )
-    .expect("SystemVersion.plist");
+    .required("SystemVersion.plist");
 
-    let home_s = home.to_str().expect("utf8 home");
-    let darwin_s = darwin_sdk.to_str().expect("utf8 darwin sdk");
+    let home_s = home.to_str().required("utf8 home");
+    let darwin_s = darwin_sdk.to_str().required("utf8 darwin sdk");
 
     let (real_path, digest, source) =
         resolve_verified_pinned_sysroot("aarch64-apple-darwin", Some(darwin_s), Some(home_s), alloc)
-            .expect("resolve pinned darwin sysroot via env override");
+            .required("resolve pinned darwin sysroot via env override");
     assert!(source == PinnedSysrootSource::EnvVar);
     let Ok(verified) = verify_pinned_sysroot("aarch64-apple-darwin", real_path.as_str(), source, digest, |_| Some(digest)) else {
         panic!("verified proof token");
     };
 
     let owned = command_native_setting_for_pinned(home_s, &verified, "cross-darwin", linux_host, alloc)
-        .expect("command_native_setting_for_pinned must accept VerifiedPinnedSysroot");
+        .required("command_native_setting_for_pinned must accept VerifiedPinnedSysroot");
     bstd::test::assert_eq!(owned.sysroot, Sysroot::Pinned { sha256: digest });
     bstd::test::assert_eq!(owned.sdk.as_str(), real_path.as_str());
     let digest_hex = blaze_hex::encode_in(&digest, alloc);
@@ -814,21 +817,25 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     let work = home.join("work-pinned");
     let from_table = native_setting_with_link_in(
         custom_table.as_str(),
-        shelf.to_str().expect("utf8 shelf"),
+        shelf.to_str().required("utf8 shelf"),
         darwin_s,
         LinuxLinkInputs::default(),
-        work.to_str().expect("utf8 work"),
+        work.to_str().required("utf8 work"),
         linux_host,
         alloc,
     )
-    .expect("Sysroot::Pinned in clang table must be accepted");
+    .required("Sysroot::Pinned in clang table must be accepted");
     bstd::test::assert_eq!(from_table.sysroot, Sysroot::Pinned { sha256: digest });
     bstd::test::assert_eq!(from_table.sdk_version.as_str(), digest_hex.as_str());
+    fs::write(darwin_sdk.join("changed.h"), b"#define VERSION 2\n").required("add cross header");
+    let (_, updated, _) = resolve_verified_pinned_sysroot("aarch64-apple-darwin", Some(darwin_s), Some(home_s), alloc)
+        .required("resolve changed sysroot");
+    assert_ne!(updated, digest, "a cross header changes the key even when SDK settings are unchanged");
 
     // 3. Missing pinned sysroot fails loudly naming `BLAZE_SYSROOT_<TRIPLE>` and `~/.blaze/sysroots/<triple>`.
     let Err(missing_err) = resolve_verified_pinned_sysroot(
         "aarch64-apple-darwin",
-        Some(home.join("does-not-exist").to_str().expect("utf8")),
+        Some(home.join("does-not-exist").to_str().required("utf8")),
         Some(home_s),
         alloc,
     ) else {

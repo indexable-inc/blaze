@@ -8,7 +8,9 @@
 
 #![deny(blaze::std_use)]
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::blaze_int::idx;
+use blaze_own::Alloc;
+use crate::error::table_alloc;
 
 use crate::error::{CheckError, Malformed};
 use crate::ids::{
@@ -17,6 +19,38 @@ use crate::ids::{
 use crate::portable::{PTy, PTys};
 
 pub use blaze_zir::body::form::{BinOp, BindAnn, IntSuffix, LoopCost, UnOp};
+
+/// When a binary expression evaluates its right operand after its left operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RhsEvaluation {
+    Always,
+    WhenTrue,
+    WhenFalse,
+}
+
+#[inline]
+pub const fn rhs_evaluation(op: BinOp) -> RhsEvaluation {
+    match op {
+        BinOp::And => RhsEvaluation::WhenTrue,
+        BinOp::Or => RhsEvaluation::WhenFalse,
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::Div
+        | BinOp::Rem
+        | BinOp::BitAnd
+        | BinOp::BitOr
+        | BinOp::BitXor
+        | BinOp::Shl
+        | BinOp::Shr
+        | BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge => RhsEvaluation::Always,
+    }
+}
 
 /// Checks a body with an independent analysis context. The result lives in
 /// `alloc` and stays valid after this worker starts its next body.
@@ -339,6 +373,8 @@ pub struct Anchor {
 pub struct BodyView<'b> {
     /// The item whose body this is.
     pub owner: ItemKey,
+    /// The owner's mode before entering clauses or nested verification blocks.
+    pub fn_mode: blaze_zir::FnMode,
     pub edition: Edition,
     /// The package edition, where it opts into Blaze's clean-core rules.
     pub blaze_edition: Option<edition::BlazeEdition>,
@@ -347,8 +383,12 @@ pub struct BodyView<'b> {
     /// The body's expression.
     pub root: ExprId,
     pub exprs: &'b [Expr],
+    /// Dense execution ids to original ZIR ids. Empty means identity.
+    pub source_exprs: &'b [ExprId],
     pub expr_ranges: &'b [Range],
     pub pats: &'b [Pat],
+    /// As `source_exprs`, for patterns.
+    pub source_pats: &'b [PatId],
     pub pat_ranges: &'b [Range],
     pub stmts: &'b [Stmt],
     pub expr_lists: &'b [ExprId],
@@ -381,6 +421,12 @@ pub struct BodyView<'b> {
     /// The `let` statements written `super let` (the library's `pin!`), in ascending order: each
     /// binding is owned by the scope a temporary of its block's value would be (async plan P11).
     pub super_lets: &'b [StmtId],
+    /// Verification-only bindings in ascending statement order.
+    pub ghost_lets: &'b [StmtId],
+    /// Blocks checked in spec mode, in ascending expression order.
+    pub ghost_blocks: &'b [ExprId],
+    /// Blocks checked in proof mode, in ascending expression order.
+    pub proof_blocks: &'b [ExprId],
     /// `Expr::Asm`'s template pieces.
     pub asm_pieces: &'b [crate::asm::AsmPiece],
     /// `Expr::Asm`'s operands.
@@ -406,6 +452,8 @@ pub struct BodyView<'b> {
     /// written by a macro's expansion is here as any other: an operation inside the expanded
     /// block is inside it, whoever wrote either (the Reference, "Unsafe blocks").
     pub unsafe_blocks: &'b [ExprId],
+    /// Desugared or macro-expanded matches, sorted ascending by [`ExprId`].
+    pub synthetic_matches: &'b [ExprId],
     /// The edition of each expression's first word (rustc's `expr.span.edition()`), as runs over
     /// ascending ids: a row `(first, ed)` gives `ed` to `first` and every later id up to the
     /// next row; an id before the first row has the body's `edition`. A word a macro wrote has
@@ -437,9 +485,12 @@ pub struct BodyView<'b> {
     /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (sorted
     /// ascending by `ExprId`) so `Soa` virtual mutable column accessors resolve.
     pub mut_method_bases: &'b [(ExprId, Name)],
-    /// `requires(...)` precondition boolean expressions checked in parameter scope and lowered to
-    /// `StmtKind::Assume` at function entry.
+    /// `requires(...)` precondition predicates checked in parameter scope.
     pub requires: &'b [ExprId],
+    /// Termination measures in declaration order.
+    pub decreases: &'b [ExprId],
+    /// Recommended preconditions in declaration order.
+    pub recommends: &'b [ExprId],
     /// `ensures(...)` postcondition boolean expressions checked in parameter + return scope.
     pub ensures: &'b [ExprId],
     /// Return-value binding pattern for `ensures` (`-> (r: T)` or synthetic `result`), if any.
@@ -529,15 +580,38 @@ fn edition_in<I: Ord + Copy>(runs: &[(I, Edition)], id: I, body: Edition) -> Edi
     }
 }
 
-fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], CheckError> {
-    all.get(l.range()).ok_or(CheckError::Malformed(Malformed::List {
-        column,
-        start: l.start,
-        len: l.len,
-    }))
+pub(crate) fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], CheckError> {
+    l.start.checked_add(l.len)
+        .and_then(|end| all.get(idx(l.start)..idx(end)))
+        .ok_or(CheckError::Malformed(Malformed::List { column, start: l.start, len: l.len }))
 }
 
 impl<'b> BodyView<'b> {
+    /// Whether the body contains logical syntax, independently of its owner's mode.
+    pub(crate) fn needs_erasure(&self) -> bool {
+        !self.ghost_lets.is_empty() || !self.ghost_blocks.is_empty() || !self.proof_blocks.is_empty()
+            || !self.requires.is_empty() || !self.ensures.is_empty() || self.ensures_ret.is_some()
+            || !self.decreases.is_empty() || !self.recommends.is_empty()
+    }
+
+    pub(crate) fn verification_block(&self, e: ExprId) -> bool {
+        self.ghost_blocks.binary_search(&e).is_ok() || self.proof_blocks.binary_search(&e).is_ok()
+    }
+
+    pub(crate) fn ghost_let(&self, s: StmtId) -> bool {
+        self.ghost_lets.binary_search(&s).is_ok()
+    }
+
+    /// Resolve a projected expression before reading original ZIR columns.
+    pub fn source_expr(&self, id: ExprId) -> ExprId {
+        self.source_exprs.get(id.ix()).copied().unwrap_or(id)
+    }
+
+    /// Resolve a projected pattern before reading original ZIR columns.
+    pub fn source_pat(&self, id: PatId) -> PatId {
+        self.source_pats.get(id.ix()).copied().unwrap_or(id)
+    }
+
     /// The written non-elided lifetime at `(closure, param, path, own)`, if any.
     pub fn closure_param_region(&self, closure: ExprId, param: u32, path: u64, own: u32) -> Option<WrittenRegion> {
         let key = (closure.0, param, path, own);
@@ -575,7 +649,7 @@ impl<'b> BodyView<'b> {
     /// The `len` bytes of `asm_text` at `first`.
     pub(crate) fn asm_text_at(&self, first: u32, len: u32) -> Result<&'b str, CheckError> {
         let end = first.checked_add(len);
-        end.and_then(|end| self.asm_text.get(first as usize..end as usize)).ok_or(CheckError::Malformed(Malformed::List {
+        end.and_then(|end| self.asm_text.get(idx(first)..idx(end))).ok_or(CheckError::Malformed(Malformed::List {
             column: "asm_text",
             start: first,
             len,
@@ -637,12 +711,12 @@ impl<'b> BodyView<'b> {
 
     /// Where `type_lists[i]` is written, when known (not empty).
     pub(crate) fn type_arg_range(&self, i: u32) -> Option<Range> {
-        self.type_list_ranges.get(i as usize).copied().filter(|r| r.end > r.start)
+        self.type_list_ranges.get(idx(i)).copied().filter(|r| r.end > r.start)
     }
 
     /// Where `segments[i]` is written, when known (not empty).
     pub(crate) fn segment_range(&self, i: u32) -> Option<Range> {
-        self.segment_ranges.get(i as usize).copied().filter(|r| r.end > r.start)
+        self.segment_ranges.get(idx(i)).copied().filter(|r| r.end > r.start)
     }
 
     /// Where the method call `e`'s name is written, when known (not empty).
@@ -672,7 +746,7 @@ impl<'b> BodyView<'b> {
     /// The cost mark of loop `e` ([`BodyView::loop_marks`]), or [`LoopCost::Normal`] when unmarked.
     pub(crate) fn loop_cost(&self, e: ExprId) -> LoopCost {
         match self.loop_marks.binary_search_by_key(&e, |&(x, _)| x) {
-            Ok(i) => self.loop_marks[i].1,
+            Ok(i) => self.loop_marks.get(i).map_or(LoopCost::Normal, |row| row.1),
             Err(_) => LoopCost::Normal,
         }
     }
@@ -712,7 +786,7 @@ impl<'b> BodyView<'b> {
     pub fn pat_regions_of(&self, p: PatId) -> &'b [(PatId, Name)] {
         let lo = self.pat_regions.partition_point(|&(x, _)| x < p);
         let hi = self.pat_regions.partition_point(|&(x, _)| x <= p);
-        &self.pat_regions[lo..hi]
+        self.pat_regions.get(lo..hi).unwrap_or_default()
     }
 
     /// Explicit `T in r` region tags recorded for expression `e`.
@@ -720,7 +794,7 @@ impl<'b> BodyView<'b> {
     pub fn expr_regions_of(&self, e: ExprId) -> &'b [(ExprId, Name)] {
         let lo = self.expr_regions.partition_point(|&(x, _)| x < e);
         let hi = self.expr_regions.partition_point(|&(x, _)| x <= e);
-        &self.expr_regions[lo..hi]
+        self.expr_regions.get(lo..hi).unwrap_or_default()
     }
 
     /// The edition the expression `e`'s first word was written in ([`BodyView::expr_editions`]):
@@ -744,76 +818,78 @@ impl<'b> BodyView<'b> {
     /// statements' initialisers and `else`s and its tail, a match's guards and arm bodies, a
     /// struct literal's field values and base, an `asm!`'s operand expressions. Patterns,
     /// types and items are not expressions and are not pushed.
-    pub(crate) fn children(&self, e: Expr, out: &mut Vec<ExprId, Alloc<'_>>) -> Result<(), CheckError> {
-        match e {
-            Expr::Missing
-            | Expr::Lit(_)
-            | Expr::Local(_)
-            | Expr::Path(_)
-            | Expr::Continue { .. }
-            | Expr::Underscore
-            | Expr::OffsetOf { .. } => {}
-            Expr::Paren(x)
-            | Expr::Await(x)
-            | Expr::Do(x)
-            | Expr::Defer(x)
-            | Expr::Loop { body: x }
-            | Expr::Field { base: x, .. }
-            | Expr::TupleField { base: x, .. }
-            | Expr::Unary { operand: x, .. }
-            | Expr::Ref { operand: x, .. }
-            | Expr::RawRef { operand: x, .. }
-            | Expr::OutRef { operand: x }
-            | Expr::Cast { operand: x, .. }
-            | Expr::AsyncBlock { body: x, .. }
-            | Expr::Closure { body: x, .. }
-            | Expr::Let { init: x, .. } => out.push(x),
-            Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
-                for &s in self.stmt_list(stmts)? {
-                    match self.stmt(s)? {
-                        Stmt::Let { init, else_, .. } => out.extend(init.into_iter().chain(else_)),
-                        Stmt::Expr { expr, .. } => out.push(expr),
-                        Stmt::Item => {}
+    pub(crate) fn children(&self, e: Expr, out: &mut blaze_own::cap::Vec<ExprId>, alloc: Alloc<'_>) -> Result<(), CheckError> {
+        with alloc = alloc {
+            match e {
+                Expr::Missing
+                | Expr::Lit(_)
+                | Expr::Local(_)
+                | Expr::Path(_)
+                | Expr::Continue { .. }
+                | Expr::Underscore
+                | Expr::OffsetOf { .. } => {}
+                Expr::Paren(x)
+                | Expr::Await(x)
+                | Expr::Do(x)
+                | Expr::Defer(x)
+                | Expr::Loop { body: x }
+                | Expr::Field { base: x, .. }
+                | Expr::TupleField { base: x, .. }
+                | Expr::Unary { operand: x, .. }
+                | Expr::Ref { operand: x, .. }
+                | Expr::RawRef { operand: x, .. }
+                | Expr::OutRef { operand: x }
+                | Expr::Cast { operand: x, .. }
+                | Expr::AsyncBlock { body: x, .. }
+                | Expr::Closure { body: x, .. }
+                | Expr::Let { init: x, .. } => out.try_push(x).map_err(|r| table_alloc(r.why))?,
+                Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
+                    for &s in self.stmt_list(stmts)? {
+                        match self.stmt(s)? {
+                            Stmt::Let { init, else_, .. } => out.try_extend_from_iter(init.into_iter().chain(else_)).map_err(table_alloc)?,
+                            Stmt::Expr { expr, .. } => out.try_push(expr).map_err(|r| table_alloc(r.why))?,
+                            Stmt::Item => {}
+                        }
+                    }
+                    out.try_extend_from_iter(tail).map_err(table_alloc)?;
+                }
+                Expr::If { cond, then, else_ } => out.try_extend_from_iter([cond, then].into_iter().chain(else_)).map_err(table_alloc)?,
+                Expr::Match { scrutinee, arms } => {
+                    out.try_push(scrutinee).map_err(|r| table_alloc(r.why))?;
+                    for arm in self.arm_list(arms)? {
+                        out.try_extend_from_iter(arm.guard.into_iter().chain([arm.body])).map_err(table_alloc)?;
                     }
                 }
-                out.extend(tail);
-            }
-            Expr::If { cond, then, else_ } => out.extend([cond, then].into_iter().chain(else_)),
-            Expr::Match { scrutinee, arms } => {
-                out.push(scrutinee);
-                for arm in self.arm_list(arms)? {
-                    out.extend(arm.guard.into_iter().chain([arm.body]));
+                Expr::Break { value, .. } | Expr::Return { value } => out.try_extend_from_iter(value).map_err(table_alloc)?,
+                Expr::Become { value } => out.try_push(value).map_err(|r| table_alloc(r.why))?,
+                Expr::Call { callee, args } => {
+                    out.try_push(callee).map_err(|r| table_alloc(r.why))?;
+                    out.try_extend_from_slice(self.expr_list(args)?).map_err(table_alloc)?;
                 }
-            }
-            Expr::Break { value, .. } | Expr::Return { value } => out.extend(value),
-            Expr::Become { value } => out.push(value),
-            Expr::Call { callee, args } => {
-                out.push(callee);
-                out.extend_from_slice(self.expr_list(args)?);
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                out.push(receiver);
-                out.extend_from_slice(self.expr_list(args)?);
-            }
-            Expr::Binary { lhs, rhs, .. } | Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
-                out.extend([lhs, rhs]);
-            }
-            Expr::Index { base, index } => out.extend([base, index]),
-            Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
-                out.extend_from_slice(self.expr_list(elems)?);
-            }
-            Expr::Asm { operands, .. } => {
-                for o in self.asm_operand_list(operands)? {
-                    out.push(o.expr);
-                    out.extend(o.out_expr);
+                Expr::MethodCall { receiver, args, .. } => {
+                    out.try_push(receiver).map_err(|r| table_alloc(r.why))?;
+                    out.try_extend_from_slice(self.expr_list(args)?).map_err(table_alloc)?;
                 }
-            }
-            Expr::Repeat { elem, count, .. } => out.extend([elem].into_iter().chain(count)),
-            Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
-                for f in self.field_init_list(fields)? {
-                    out.push(f.expr);
+                Expr::Binary { lhs, rhs, .. } | Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
+                    out.try_extend_from_iter([lhs, rhs]).map_err(table_alloc)?;
                 }
-                out.extend(base.expr());
+                Expr::Index { base, index } => out.try_extend_from_iter([base, index]).map_err(table_alloc)?,
+                Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
+                    out.try_extend_from_slice(self.expr_list(elems)?).map_err(table_alloc)?;
+                }
+                Expr::Asm { operands, .. } => {
+                    for o in self.asm_operand_list(operands)? {
+                        out.try_push(o.expr).map_err(|r| table_alloc(r.why))?;
+                        out.try_extend_from_iter(o.out_expr).map_err(table_alloc)?;
+                    }
+                }
+                Expr::Repeat { elem, count, .. } => out.try_extend_from_iter([elem].into_iter().chain(count)).map_err(table_alloc)?,
+                Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
+                    for f in self.field_init_list(fields)? {
+                        out.try_push(f.expr).map_err(|r| table_alloc(r.why))?;
+                    }
+                    out.try_extend_from_iter(base.expr()).map_err(table_alloc)?;
+                }
             }
         }
         Ok(())

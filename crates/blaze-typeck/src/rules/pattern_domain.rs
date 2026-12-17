@@ -14,9 +14,9 @@
 use core::fmt;
 use core::net::Ipv4Addr;
 
-use blaze_own::{Alloc, TextHead, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, TextHead, cap::Vec};
 use blaze_zir::{
-    ItemIdx, ZirProofKind, ZirView, extract_impl_proofs, extract_trait_laws,
+    FnMode, ItemIdx, ItemKind, SyntaxKind, ZirProofKind, ZirView, extract_impl_proofs, extract_trait_laws,
 };
 use edition::Extensions;
 
@@ -70,6 +70,10 @@ pub enum DomainSyntaxError {
     InvalidSemver,
     InvalidIpv4Cidr,
     TooManyBranches { max: usize },
+    NumberOutOfRange { negative: bool },
+    SemverPartOverflow,
+    InvalidIpv4Address,
+    InvalidIpv4Prefix,
 }
 
 /// Typed failure returned by [`PatternDomainCheck`].
@@ -83,6 +87,9 @@ pub enum DomainCheckError {
     Syntax(DomainSyntaxError),
     /// An `impl` block declared more than one `proof` item for the same trait `law`.
     DuplicateProof { law_name: TextHead<64> },
+    /// The explicit allocator could not grow the coverage or report tables.
+    AllocFailed,
+    Allocation(crate::AllocationCause),
 }
 
 impl From<DomainSyntaxError> for DomainCheckError {
@@ -143,9 +150,10 @@ pub enum TypeckDomainPlant {
 
 /// Exact dead-arm and exhaustiveness result for a `match` over a domain-refined scrutinee.
 #[derive(Debug)]
-pub struct DomainMatchCheckReport<'a> {
+#[blaze::linear]
+pub struct DomainMatchCheckReport {
     /// Zero-based indices of shadowed / unreachable arms.
-    pub dead_arms: Vec<usize, Alloc<'a>>,
+    pub dead_arms: Vec<usize>,
     /// Exact uncovered value in the scrutinee universe, or `None` if 100% exhaustive.
     pub missing_witness: Option<DomainWitness>,
     /// `true` iff `missing_witness.is_none()`.
@@ -154,10 +162,23 @@ pub struct DomainMatchCheckReport<'a> {
 
 /// Generic match report for any extensible user-defined [`TypeckPatternDomain<T>`].
 #[derive(Debug)]
-pub struct GenericDomainMatchReport<'a, T> {
-    pub dead_arms: Vec<usize, Alloc<'a>>,
+#[blaze::linear]
+pub struct GenericDomainMatchReport<T> {
+    pub dead_arms: Vec<usize>,
     pub missing_witness: Option<T>,
     pub exhaustive: bool,
+}
+
+impl DropWith<Alloc<'_>> for DomainMatchCheckReport {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.dead_arms.drop_with(alloc);
+    }
+}
+
+impl<T> DropWith<Alloc<'_>> for GenericDomainMatchReport<T> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.dead_arms.drop_with(alloc);
+    }
 }
 
 /// How an `impl` discharged one trait `law` extracted from ZIR.
@@ -175,17 +196,85 @@ pub struct DischargedLaw {
     pub kind: LawDischargeKind,
 }
 
-/// Result of checking every `law` of a ZIR `trait` against the erased `proof` items of an `impl`.
+/// Result of matching trait law declarations to erased impl witnesses.
 #[derive(Debug)]
-pub struct TraitLawCheckReport<'a> {
-    pub discharged: Vec<DischargedLaw, Alloc<'a>>,
-    pub missing_laws: Vec<TextHead<64>, Alloc<'a>>,
+#[blaze::linear]
+pub struct TraitLawCheckReport {
+    pub discharged: Vec<DischargedLaw>,
+    pub missing_laws: Vec<TextHead<64>>,
     pub all_discharged: bool,
 }
 
 /// Compiler entry point for `PatternDomain<T>` refinement subtyping, exhaustive `match` checking,
 /// and ZIR trait-law proof discharge checking.
 pub struct PatternDomainCheck;
+
+impl DropWith<Alloc<'_>> for TraitLawCheckReport {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.discharged.drop_with(alloc);
+        self.missing_laws.drop_with(alloc);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProofMethod<'a> {
+    name: &'a str,
+    item: usize,
+    has_ensures: bool,
+}
+
+/// Compare the written parameters (including their types), result and clauses.
+/// An omitted impl postcondition inherits the trait's. An explicit restatement
+/// must agree token for token. ZIR has no type substitutions at this stage.
+fn compatible_proof(view: ZirView<'_>, law: ProofMethod<'_>, witness: ProofMethod<'_>) -> bool {
+    let signature = |item: usize| {
+        view.item_sig_range.get(item).into_iter().flat_map(|range| range.as_range())
+            .filter(|&i| view.tags.get(i) == Some(&blaze_zir::ZirTag::Token.byte()))
+            .map(|i| (view.data.get(i).copied(), view.token_text(i)))
+            .skip_while(|&(kind, _)| kind != Some(u64::from(u16::from(SyntaxKind::FN_KW))))
+    };
+    let mut required = signature(law.item);
+    for token in signature(witness.item) {
+        if required.next() != Some(token) {
+            return false;
+        }
+    }
+    match required.next() {
+        Some((_, ";")) => required.next().is_none(),
+        Some((kind, _)) => !witness.has_ensures
+            && kind == Some(u64::from(u16::from(SyntaxKind::ENSURES_KW))),
+        None => witness.has_ensures,
+    }
+}
+
+/// A required law has a postcondition and no default body. An impl must
+/// supply a body. Only direct children participate in either role.
+fn proof_methods<'a>(
+    view: ZirView<'a>, owner: ItemIdx, role: ItemKind,
+) -> impl Iterator<Item = ProofMethod<'a>> {
+    let first = match usize::try_from(owner.0) {
+        Ok(i) if view.item_kind.get(i) == Some(&role.byte()) => view.item_first_child(owner.0),
+        Ok(_) | Err(_) => None,
+    };
+    core::iter::successors(first, move |&child| view.item_next_sibling(child))
+        .filter_map(move |child| {
+            let Ok(i) = usize::try_from(child) else { return None };
+            let (FnMode::Proof, mut signature) = crate::zir::verification_signature(view, i)? else {
+                return None;
+            };
+            let declaration = view.item_body_range.get(i)?.is_empty();
+            let has_ensures = signature.any(|k| k == SyntaxKind::ENSURES_KW);
+            if role == ItemKind::Trait {
+                if !declaration || !has_ensures {
+                    return None;
+                }
+            } else if declaration {
+                return None;
+            }
+            let name = view.item_name_text(i);
+            (!name.is_empty()).then_some(ProofMethod { name, item: i, has_ensures })
+        })
+}
 
 impl PatternDomainCheck {
     /// Returns `true` iff `PatternDomain` refinements and lawful traits are active for `ext`.
@@ -216,7 +305,7 @@ impl PatternDomainCheck {
             BuiltinDomainKind::IntInterval => {
                 let a = parse_int_pat(sub.pattern)?;
                 let b = parse_int_pat(sup.pattern)?;
-                match int_missing_witness(&a, &[b]) {
+                match missing(a.intervals()?, b.intervals()?) {
                     None => Ok(DomainSubtypeVerdict::Subtype),
                     Some(v) => Ok(DomainSubtypeVerdict::NotSubtype {
                         witness: DomainWitness::Int(v),
@@ -226,20 +315,20 @@ impl PatternDomainCheck {
             BuiltinDomainKind::Semver => {
                 let a = parse_semver_pat(sub.pattern)?;
                 let b = parse_semver_pat(sup.pattern)?;
-                match semver_missing_witness(&a, &[b]) {
+                match missing(a.intervals()?, b.intervals()?) {
                     None => Ok(DomainSubtypeVerdict::Subtype),
-                    Some((major, minor, patch)) => Ok(DomainSubtypeVerdict::NotSubtype {
-                        witness: DomainWitness::Semver { major, minor, patch },
+                    Some(key) => Ok(DomainSubtypeVerdict::NotSubtype {
+                        witness: sem_witness(key),
                     }),
                 }
             }
             BuiltinDomainKind::Ipv4Cidr => {
                 let a = parse_cidr_pat(sub.pattern)?;
                 let b = parse_cidr_pat(sup.pattern)?;
-                match cidr_missing_witness(&a, &[b]) {
+                match missing(a.intervals()?, b.intervals()?) {
                     None => Ok(DomainSubtypeVerdict::Subtype),
                     Some(ip) => Ok(DomainSubtypeVerdict::NotSubtype {
-                        witness: DomainWitness::Ipv4(ip),
+                        witness: DomainWitness::Ipv4(Ipv4Addr::from(ip)),
                     }),
                 }
             }
@@ -252,9 +341,8 @@ impl PatternDomainCheck {
         universe: &RefinedDomainTy<'_>,
         arm_patterns: &[&str],
         ext: Extensions,
-        alloc: Alloc<'a>,
-    ) -> Result<DomainMatchCheckReport<'a>, DomainCheckError> {
-        Self::check_match_arms_planted(universe, arm_patterns, ext, alloc, TypeckDomainPlant::None)
+    ) -> Result<DomainMatchCheckReport, DomainCheckError> using alloc: Alloc<'a> {
+        Self::check_match_arms_planted(universe, arm_patterns, ext, TypeckDomainPlant::None)
     }
 
     /// Planted-bug variant of [`Self::check_match_arms`] for `blaze-sim` soundness oracle controls.
@@ -262,69 +350,32 @@ impl PatternDomainCheck {
         universe: &RefinedDomainTy<'_>,
         arm_patterns: &[&str],
         ext: Extensions,
-        alloc: Alloc<'a>,
         plant: TypeckDomainPlant,
-    ) -> Result<DomainMatchCheckReport<'a>, DomainCheckError> {
+    ) -> Result<DomainMatchCheckReport, DomainCheckError> using alloc: Alloc<'a> {
         if !Self::enabled(ext) {
             return Err(DomainCheckError::RequiresBlazeEdition);
         }
-        let mut dead_arms: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+        let mut dead_arms = crate::scratch_vec::<usize>(alloc);
         let missing_witness = match universe.domain {
             BuiltinDomainKind::IntInterval => {
-                let u = parse_int_pat(universe.pattern)?;
-                let mut arms: Vec<IntPat, Alloc<'a>> = Vec::with_capacity_in(arm_patterns.len(), alloc);
-                for &src in arm_patterns {
-                    arms.push(parse_int_pat(src)?);
-                }
-                for (i, arm) in arms.iter().enumerate() {
-                    let narrowed = int_intersect(arm, &u);
-                    if int_missing_witness(&narrowed, &arms[..i]).is_none() {
-                        dead_arms.push(i);
-                    }
-                }
-                match plant {
-                    TypeckDomainPlant::None => int_missing_witness(&u, &arms).map(DomainWitness::Int),
-                    TypeckDomainPlant::SkipExhaustiveWitnessCheck => None,
-                }
+                check_intervals(universe.pattern, arm_patterns, parse_int_pat, &mut dead_arms)?
+                    .map(DomainWitness::Int)
             }
             BuiltinDomainKind::Semver => {
-                let u = parse_semver_pat(universe.pattern)?;
-                let mut arms: Vec<SemPat, Alloc<'a>> = Vec::with_capacity_in(arm_patterns.len(), alloc);
-                for &src in arm_patterns {
-                    arms.push(parse_semver_pat(src)?);
-                }
-                for (i, arm) in arms.iter().enumerate() {
-                    let narrowed = semver_intersect(arm, &u);
-                    if semver_missing_witness(&narrowed, &arms[..i]).is_none() {
-                        dead_arms.push(i);
-                    }
-                }
-                match plant {
-                    TypeckDomainPlant::None => semver_missing_witness(&u, &arms)
-                        .map(|(major, minor, patch)| DomainWitness::Semver { major, minor, patch }),
-                    TypeckDomainPlant::SkipExhaustiveWitnessCheck => None,
-                }
+                check_intervals(universe.pattern, arm_patterns, parse_semver_pat, &mut dead_arms)?
+                    .map(sem_witness)
             }
             BuiltinDomainKind::Ipv4Cidr => {
-                let u = parse_cidr_pat(universe.pattern)?;
-                let mut arms: Vec<CidrPat, Alloc<'a>> = Vec::with_capacity_in(arm_patterns.len(), alloc);
-                for &src in arm_patterns {
-                    arms.push(parse_cidr_pat(src)?);
-                }
-                for (i, arm) in arms.iter().enumerate() {
-                    let narrowed = cidr_intersect(arm, &u);
-                    if cidr_missing_witness(&narrowed, &arms[..i]).is_none() {
-                        dead_arms.push(i);
-                    }
-                }
-                match plant {
-                    TypeckDomainPlant::None => cidr_missing_witness(&u, &arms).map(DomainWitness::Ipv4),
-                    TypeckDomainPlant::SkipExhaustiveWitnessCheck => None,
-                }
+                check_intervals(universe.pattern, arm_patterns, parse_cidr_pat, &mut dead_arms)?
+                    .map(|addr| DomainWitness::Ipv4(Ipv4Addr::from(addr)))
             }
         };
+        let missing_witness = match plant {
+            TypeckDomainPlant::None => missing_witness,
+            TypeckDomainPlant::SkipExhaustiveWitnessCheck => None,
+        };
         let exhaustive = missing_witness.is_none();
-        Ok(DomainMatchCheckReport { dead_arms, missing_witness, exhaustive })
+        Ok(DomainMatchCheckReport { dead_arms: LinearGuard::dismiss(dead_arms), missing_witness, exhaustive })
     }
 
     /// Extensible subtyping check for ANY user-defined [`TypeckPatternDomain<T>`].
@@ -346,105 +397,202 @@ impl PatternDomainCheck {
         universe_src: &str,
         arm_patterns: &[&str],
         ext: Extensions,
-        alloc: Alloc<'a>,
-    ) -> Result<GenericDomainMatchReport<'a, T>, DomainCheckError> {
+    ) -> Result<GenericDomainMatchReport<T>, DomainCheckError> using alloc: Alloc<'a> {
         if !Self::enabled(ext) {
             return Err(DomainCheckError::RequiresBlazeEdition);
         }
         let universe = D::parse(universe_src)?;
-        let mut arms: Vec<D::Pat, Alloc<'a>> = Vec::with_capacity_in(arm_patterns.len(), alloc);
-        for &src in arm_patterns {
-            arms.push(D::parse(src)?);
-        }
-        let mut dead_arms: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-        for (i, arm) in arms.iter().enumerate() {
-            if D::missing_witness(arm, &arms[..i]).is_none() {
-                dead_arms.push(i);
+        let mut arms = crate::scratch_vec::<D::Pat>(alloc);
+        let mut dead_arms = crate::scratch_vec::<usize>(alloc);
+        for (i, &src) in arm_patterns.iter().enumerate() {
+            let arm = D::parse(src)?;
+            // The generic interface has no intersection operation. Both complete
+            // coverage of the arm and exhaustion of the universe prove shadowing.
+            if D::missing_witness(&arm, &arms).is_none() || D::missing_witness(&universe, &arms).is_none() {
+                dead_arms.try_push(i).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
             }
+            arms.try_push(arm).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
         }
         let missing_witness = D::missing_witness(&universe, &arms);
         let exhaustive = missing_witness.is_none();
-        Ok(GenericDomainMatchReport { dead_arms, missing_witness, exhaustive })
+        Ok(GenericDomainMatchReport { dead_arms: LinearGuard::dismiss(dead_arms), missing_witness, exhaustive })
     }
 
-    /// Checks every erased `law` item on `trait_item` against the erased `proof` items on
-    /// `impl_item` directly from a lowered [`ZirView`] (Blaze-edition gated).
+    /// Match proof signatures before sending their bodies for verification.
+    /// Legacy clauses have no method signature and require a legacy witness.
     pub fn check_trait_impl_laws<'a>(
         view: ZirView<'a>,
         trait_item: ItemIdx,
         impl_item: ItemIdx,
-        alloc: Alloc<'a>,
-    ) -> Result<TraitLawCheckReport<'a>, DomainCheckError> {
+    ) -> Result<TraitLawCheckReport, DomainCheckError> using alloc: Alloc<'a> {
         if !Self::enabled(view.extensions) {
             return Err(DomainCheckError::RequiresBlazeEdition);
         }
-        let mut discharged: Vec<DischargedLaw, Alloc<'a>> = Vec::new_in(alloc);
-        let mut missing_laws: Vec<TextHead<64>, Alloc<'a>> = Vec::new_in(alloc);
+        let mut discharged = crate::scratch_vec::<DischargedLaw>(alloc);
+        let mut missing_laws = crate::scratch_vec::<TextHead<64>>(alloc);
 
-        let mut duplicate: Option<TextHead<64>> = None;
-        with alloc = alloc {
-            let laws = extract_trait_laws(view, trait_item);
-            let proofs = extract_impl_proofs(view, impl_item);
-
-            for law in laws.as_slice() {
-                let mut matched: Option<ZirProofKind<'_>> = None;
-                let mut match_count = 0usize;
-                for proof in proofs.as_slice() {
-                    if proof.law_name == law.name {
-                        match_count += 1;
-                        if matched.is_none() {
-                            matched = Some(proof.kind);
-                        }
-                    }
-                }
-                if match_count > 1 {
-                    duplicate = Some(TextHead::of(law.name));
-                    break;
-                }
-                if let Some(kind_raw) = matched {
-                    let kind = match kind_raw {
-                        ZirProofKind::LeanTheorem(path) => {
-                            LawDischargeKind::LeanTheorem(TextHead::of(path))
-                        }
+        {
+            let laws = crate::zir::Guarded::new(extract_trait_laws(view, trait_item), alloc);
+            let proofs = crate::zir::Guarded::new(extract_impl_proofs(view, impl_item), alloc);
+            let mut methods = crate::scratch_vec::<ProofMethod<'_>>(alloc);
+            for method in proof_methods(view, impl_item, ItemKind::Impl) {
+                methods.try_push(method).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
+            }
+            for (name, required) in laws.as_slice().iter().map(|law| (law.name, None))
+                .chain(proof_methods(view, trait_item, ItemKind::Trait).map(|law| (law.name, Some(law))))
+            {
+                let mut matches = proofs.as_slice().iter()
+                    .filter(|proof| proof.law_name == name)
+                    .map(|proof| (None, match proof.kind {
+                        ZirProofKind::LeanTheorem(path) => LawDischargeKind::LeanTheorem(TextHead::of(path)),
                         ZirProofKind::Auto => LawDischargeKind::Auto,
                         ZirProofKind::Expr(_) => LawDischargeKind::Expr,
-                    };
-                    discharged.push(DischargedLaw { law_name: TextHead::of(law.name), kind });
+                    }))
+                    .chain(methods.as_slice().iter().filter(|method| method.name == name)
+                        .map(|&method| (Some(method), LawDischargeKind::Expr)));
+                let law_name = TextHead::of(name);
+                let matched = matches.next();
+                if matches.next().is_some() {
+                    return Err(DomainCheckError::DuplicateProof { law_name });
+                }
+                let compatible = matched.filter(|&(method, _)| match (required, method) {
+                    (Some(law), Some(witness)) => compatible_proof(view, law, witness),
+                    (None, None) => true,
+                    (None, Some(_)) | (Some(_), None) => false,
+                });
+                if let Some((_, kind)) = compatible {
+                    discharged.try_push(DischargedLaw { law_name, kind })
+                        .map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
                 } else {
-                    missing_laws.push(TextHead::of(law.name));
+                    missing_laws.try_push(law_name).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
                 }
             }
-
-            laws.free();
-            proofs.free();
-        }
-        if let Some(law_name) = duplicate {
-            return Err(DomainCheckError::DuplicateProof { law_name });
         }
 
         let all_discharged = missing_laws.is_empty();
-        Ok(TraitLawCheckReport { discharged, missing_laws, all_discharged })
+        Ok(TraitLawCheckReport {
+            discharged: LinearGuard::dismiss(discharged),
+            missing_laws: LinearGuard::dismiss(missing_laws),
+            all_discharged,
+        })
     }
 }
 
 // ---- Self-contained `#![no_std]` domain evaluators (IntInterval, Semver, Ipv4Cidr) --------------
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct IntIv {
-    lo: i64,
-    hi: i64,
+struct Interval<T> {
+    lo: T,
+    hi: T,
 }
 
-#[derive(Clone, Copy)]
-struct IntPat {
-    ivs: [IntIv; MAX_BRANCHES],
-    len: u8,
+/// A sorted literal, bounded independently of the number of match arms.
+struct Parsed<T> {
+    data: [Interval<T>; MAX_BRANCHES],
+    len: usize,
 }
 
-impl IntPat {
-    fn as_slice(&self) -> &[IntIv] {
-        &self.ivs[..usize::from(self.len)]
+impl<T: Copy + Ord + Default> Parsed<T> {
+    fn new() -> Self {
+        let zero = T::default();
+        Self { data: [Interval { lo: zero, hi: zero }; MAX_BRANCHES], len: 0 }
     }
+
+    fn push(&mut self, iv: Interval<T>) -> Result<(), DomainSyntaxError> {
+        *self.data.get_mut(self.len).ok_or(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES })? = iv;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn sorted(mut self) -> Result<Self, DomainSyntaxError> {
+        self.data.get_mut(..self.len).ok_or(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES })?
+            .sort_unstable();
+        Ok(self)
+    }
+
+    fn intervals(&self) -> Result<&[Interval<T>], DomainSyntaxError> {
+        self.data.get(..self.len).ok_or(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES })
+    }
+}
+
+/// First gap in an inclusive range. Coverage is sorted by lower endpoint,
+/// so after a gap no later interval can fill it.
+fn gap<T>(iv: Interval<T>, covered: &[Interval<T>]) -> Option<T>
+where
+    T: Copy + Ord + From<u8> + core::ops::Add<Output = T>,
+{
+    let mut cur = iv.lo;
+    for c in covered {
+        if c.lo > cur {
+            break;
+        }
+        if c.hi >= iv.hi {
+            return None;
+        }
+        if c.hi >= cur {
+            // Strictly below iv.hi, including at the maximum representable endpoint.
+            cur = c.hi + T::from(1u8);
+        }
+    }
+    Some(cur)
+}
+
+fn missing<T>(universe: &[Interval<T>], covered: &[Interval<T>]) -> Option<T>
+where
+    T: Copy + Ord + From<u8> + core::ops::Add<Output = T>,
+{
+    universe.iter().find_map(|&iv| gap(iv, covered))
+}
+
+fn check_intervals<'a, T>(
+    universe: &str,
+    arms: &[&str],
+    parse: fn(&str) -> Result<Parsed<T>, DomainSyntaxError>,
+    dead: &mut Vec<usize>,
+) -> Result<Option<T>, DomainCheckError>
+using alloc: Alloc<'a>
+where
+    T: Copy + Ord + Default + From<u8> + core::ops::Add<Output = T>,
+{
+    let parsed = parse(universe)?;
+    let universe = parsed.intervals()?;
+    let mut covered = crate::scratch_vec::<Interval<T>>(alloc);
+    for (i, &src) in arms.iter().enumerate() {
+        let parsed_arm = parse(src)?;
+        let arm = parsed_arm.intervals()?;
+        // Two legal literals can intersect in more than MAX_BRANCHES pieces.
+        // Stream every overlap so a late live piece cannot be truncated.
+        let live = arm.iter().any(|a| universe.iter().any(|u| {
+            let lo = a.lo.max(u.lo);
+            let hi = a.hi.min(u.hi);
+            lo <= hi && gap(Interval { lo, hi }, &covered).is_some()
+        }));
+        if !live {
+            dead.try_push(i).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
+        } else {
+            covered.try_extend_from_slice(arm).map_err(|cause| DomainCheckError::Allocation(cause.into()))?;
+            covered.as_mut_slice().sort_unstable();
+            // Emit each merged interval when the next disjoint one starts.
+            let mut pending: Option<Interval<T>> = None;
+            covered.retain_mut(|next| {
+                let Some(prev) = pending.as_mut() else {
+                    pending = Some(*next);
+                    return false;
+                };
+                if next.lo <= prev.hi {
+                    prev.hi = prev.hi.max(next.hi);
+                    return false;
+                }
+                core::mem::swap(prev, next);
+                true
+            });
+            if let Some(last) = pending {
+                covered.try_push(last)
+                    .map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
+            }
+        }
+    }
+    Ok(missing(universe, &covered))
 }
 
 fn parse_i64(s: &str) -> Result<i64, DomainSyntaxError> {
@@ -452,34 +600,40 @@ fn parse_i64(s: &str) -> Result<i64, DomainSyntaxError> {
     if t.is_empty() {
         return Err(DomainSyntaxError::InvalidNumber);
     }
-    t.parse::<i64>().map_err(|_| DomainSyntaxError::InvalidNumber)
+    t.parse::<i64>().map_err(|error| {
+        use core::num::IntErrorKind;
+        if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
+            DomainSyntaxError::NumberOutOfRange { negative: t.starts_with('-') }
+        } else {
+            DomainSyntaxError::InvalidNumber
+        }
+    })
 }
 
-fn parse_int_pat(src: &str) -> Result<IntPat, DomainSyntaxError> {
+fn parse_int_pat(src: &str) -> Result<Parsed<i64>, DomainSyntaxError> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Err(DomainSyntaxError::Empty);
     }
-    let mut raw = [IntIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut n = 0usize;
+    let mut raw = Parsed::new();
     for part in trimmed.split('|') {
         let s = part.trim();
         if s.is_empty() {
             return Err(DomainSyntaxError::Empty);
         }
         let iv_opt = if s == "*" || s == ".." {
-            Some(IntIv { lo: i64::MIN, hi: i64::MAX })
+            Some(Interval { lo: i64::MIN, hi: i64::MAX })
         } else if let Some((lhs, rhs)) = s.split_once("..=") {
             let lo = if lhs.trim().is_empty() { i64::MIN } else { parse_i64(lhs)? };
             let hi = parse_i64(rhs)?;
             if lo > hi {
                 return Err(DomainSyntaxError::InvalidRange);
             }
-            Some(IntIv { lo, hi })
+            Some(Interval { lo, hi })
         } else if let Some((lhs, rhs)) = s.split_once("..") {
             let lo = if lhs.trim().is_empty() { i64::MIN } else { parse_i64(lhs)? };
             if rhs.trim().is_empty() {
-                Some(IntIv { lo, hi: i64::MAX })
+                Some(Interval { lo, hi: i64::MAX })
             } else {
                 let end = parse_i64(rhs)?;
                 if lo > end {
@@ -488,169 +642,41 @@ fn parse_int_pat(src: &str) -> Result<IntPat, DomainSyntaxError> {
                 if lo == end {
                     None
                 } else {
-                    Some(IntIv { lo, hi: end - 1 })
+                    Some(Interval { lo, hi: end - 1 })
                 }
             }
         } else {
             let v = parse_i64(s)?;
-            Some(IntIv { lo: v, hi: v })
+            Some(Interval { lo: v, hi: v })
         };
         if let Some(iv) = iv_opt {
-            if n >= MAX_BRANCHES {
-                return Err(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES });
-            }
-            raw[n] = iv;
-            n += 1;
+            raw.push(iv)?;
         }
     }
-    for i in 1..n {
-        let key = raw[i];
-        let mut j = i;
-        while j > 0 && raw[j - 1] > key {
-            raw[j] = raw[j - 1];
-            j -= 1;
-        }
-        raw[j] = key;
-    }
-    let mut out = [IntIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut out_len = 0usize;
-    for &iv in &raw[..n] {
-        if out_len == 0 {
-            out[0] = iv;
-            out_len = 1;
-            continue;
-        }
-        let prev = &mut out[out_len - 1];
-        if iv.lo <= prev.hi || prev.hi.checked_add(1) == Some(iv.lo) {
-            if iv.hi > prev.hi {
-                prev.hi = iv.hi;
-            }
-        } else {
-            out[out_len] = iv;
-            out_len += 1;
-        }
-    }
-    Ok(IntPat { ivs: out, len: u8::try_from(out_len).unwrap_or(0) })
-}
-
-fn int_missing_witness(universe: &IntPat, covered: &[IntPat]) -> Option<i64> {
-    for &u in universe.as_slice() {
-        let mut cur = u.lo;
-        loop {
-            let mut best_hi: Option<i64> = None;
-            for pat in covered {
-                for &c in pat.as_slice() {
-                    if c.lo <= cur && cur <= c.hi {
-                        best_hi = Some(match best_hi {
-                            Some(p) => p.max(c.hi),
-                            None => c.hi,
-                        });
-                    }
-                }
-            }
-            match best_hi {
-                None => return Some(cur),
-                Some(hi) if hi >= u.hi => break,
-                Some(hi) => cur = hi + 1,
-            }
-        }
-    }
-    None
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SemIv {
-    lo: u128,
-    hi: u128,
-}
-
-#[derive(Clone, Copy)]
-struct SemPat {
-    ivs: [SemIv; MAX_BRANCHES],
-    len: u8,
-}
-
-impl SemPat {
-    fn as_slice(&self) -> &[SemIv] {
-        &self.ivs[..usize::from(self.len)]
-    }
+    raw.sorted()
 }
 
 #[inline]
-const fn sem_key(major: u32, minor: u32, patch: u32) -> u128 {
-    ((major as u128) << 64) | ((minor as u128) << 32) | (patch as u128)
+fn sem_key(major: u32, minor: u32, patch: u32) -> u128 {
+    (u128::from(major) << 64) | (u128::from(minor) << 32) | u128::from(patch)
 }
 
-fn int_intersect(a: &IntPat, b: &IntPat) -> IntPat {
-    let mut out = [IntIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut n = 0usize;
-    for &ia in a.as_slice() {
-        for &ib in b.as_slice() {
-            let lo = ia.lo.max(ib.lo);
-            let hi = ia.hi.min(ib.hi);
-            if lo <= hi && n < MAX_BRANCHES {
-                out[n] = IntIv { lo, hi };
-                n += 1;
-            }
-        }
+fn sem_witness(key: u128) -> DomainWitness {
+    let [_, _, _, _, a, b, c, d, e, f, g, h, i, j, k, l] = key.to_be_bytes();
+    DomainWitness::Semver {
+        major: u32::from_be_bytes([a, b, c, d]),
+        minor: u32::from_be_bytes([e, f, g, h]),
+        patch: u32::from_be_bytes([i, j, k, l]),
     }
-    IntPat { ivs: out, len: u8::try_from(n).unwrap_or(0) }
-}
-
-fn semver_intersect(a: &SemPat, b: &SemPat) -> SemPat {
-    let mut out = [SemIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut n = 0usize;
-    for &ia in a.as_slice() {
-        for &ib in b.as_slice() {
-            let lo = ia.lo.max(ib.lo);
-            let hi = ia.hi.min(ib.hi);
-            if lo <= hi && n < MAX_BRANCHES {
-                out[n] = SemIv { lo, hi };
-                n += 1;
-            }
-        }
-    }
-    SemPat { ivs: out, len: u8::try_from(n).unwrap_or(0) }
-}
-
-fn cidr_intersect(a: &CidrPat, b: &CidrPat) -> CidrPat {
-    let mut out = [CidrNet::ALL; MAX_BRANCHES];
-    let mut n = 0usize;
-    for &na in a.as_slice() {
-        for &nb in b.as_slice() {
-            let common = if na.contains_net(nb) {
-                Some(nb)
-            } else if nb.contains_net(na) {
-                Some(na)
-            } else {
-                None
-            };
-            if let Some(net) = common {
-                if n < MAX_BRANCHES {
-                    out[n] = net;
-                    n += 1;
-                }
-            }
-        }
-    }
-    CidrPat { nets: out, len: u8::try_from(n).unwrap_or(0) }
-}
-
-#[inline]
-const fn key_to_sem(k: u128) -> (u32, u32, u32) {
-    (
-        ((k >> 64) & 0xFFFF_FFFF) as u32,
-        ((k >> 32) & 0xFFFF_FFFF) as u32,
-        (k & 0xFFFF_FFFF) as u32,
-    )
 }
 
 fn parse_u32_part(s: &str) -> Result<u32, DomainSyntaxError> {
     let b = s.as_bytes();
-    if b.is_empty() || (b.len() > 1 && b[0] == b'0') || !b.iter().all(|c| c.is_ascii_digit()) {
+    if b.is_empty() || (b.len() > 1 && b.first() == Some(&b'0')) || !b.iter().all(|c| c.is_ascii_digit()) {
         return Err(DomainSyntaxError::InvalidSemver);
     }
-    s.parse::<u32>().map_err(|_| DomainSyntaxError::InvalidSemver)
+    // Nonempty ASCII digits were proved above, so only overflow remains.
+    s.parse::<u32>().map_err(|_: core::num::ParseIntError| DomainSyntaxError::SemverPartOverflow)
 }
 
 fn parse_sem_parts(raw: &str) -> Result<(u32, Option<u32>, Option<u32>), DomainSyntaxError> {
@@ -674,24 +700,24 @@ fn parse_sem_parts(raw: &str) -> Result<(u32, Option<u32>, Option<u32>), DomainS
     Ok((major, minor, patch))
 }
 
-fn parse_sem_comp(raw: &str) -> Result<Option<SemIv>, DomainSyntaxError> {
+fn parse_sem_comp(raw: &str) -> Result<Option<Interval<u128>>, DomainSyntaxError> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(DomainSyntaxError::InvalidSemver);
     }
     if s == "*" {
-        return Ok(Some(SemIv { lo: 0, hi: SEMVER_MAX_KEY }));
+        return Ok(Some(Interval { lo: 0, hi: SEMVER_MAX_KEY }));
     }
     if let Some(rest) = s.strip_prefix(">=") {
         let (maj, min, pat) = parse_sem_parts(rest)?;
-        return Ok(Some(SemIv {
+        return Ok(Some(Interval {
             lo: sem_key(maj, min.unwrap_or(0), pat.unwrap_or(0)),
             hi: SEMVER_MAX_KEY,
         }));
     }
     if let Some(rest) = s.strip_prefix("<=") {
         let (maj, min, pat) = parse_sem_parts(rest)?;
-        return Ok(Some(SemIv {
+        return Ok(Some(Interval {
             lo: 0,
             hi: sem_key(maj, min.unwrap_or(u32::MAX), pat.unwrap_or(u32::MAX)),
         }));
@@ -702,17 +728,17 @@ fn parse_sem_comp(raw: &str) -> Result<Option<SemIv>, DomainSyntaxError> {
         return if bound >= SEMVER_MAX_KEY {
             Ok(None)
         } else {
-            Ok(Some(SemIv { lo: bound + 1, hi: SEMVER_MAX_KEY }))
+            Ok(Some(Interval { lo: bound + 1, hi: SEMVER_MAX_KEY }))
         };
     }
     if let Some(rest) = s.strip_prefix('<') {
         let (maj, min, pat) = parse_sem_parts(rest)?;
         let bound = sem_key(maj, min.unwrap_or(0), pat.unwrap_or(0));
-        return if bound == 0 { Ok(None) } else { Ok(Some(SemIv { lo: 0, hi: bound - 1 })) };
+        return if bound == 0 { Ok(None) } else { Ok(Some(Interval { lo: 0, hi: bound - 1 })) };
     }
     if let Some(rest) = s.strip_prefix("==").or_else(|| s.strip_prefix('=')) {
         let (maj, min, pat) = parse_sem_parts(rest)?;
-        return Ok(Some(SemIv {
+        return Ok(Some(Interval {
             lo: sem_key(maj, min.unwrap_or(0), pat.unwrap_or(0)),
             hi: sem_key(maj, min.unwrap_or(u32::MAX), pat.unwrap_or(u32::MAX)),
         }));
@@ -724,7 +750,7 @@ fn parse_sem_comp(raw: &str) -> Result<Option<SemIv>, DomainSyntaxError> {
             Some(m) => sem_key(maj, m, u32::MAX),
             None => sem_key(maj, u32::MAX, u32::MAX),
         };
-        return Ok(Some(SemIv { lo, hi }));
+        return Ok(Some(Interval { lo, hi }));
     }
     let rest = s.strip_prefix('^').unwrap_or(s);
     let (maj, min, pat) = parse_sem_parts(rest)?;
@@ -742,16 +768,15 @@ fn parse_sem_comp(raw: &str) -> Result<Option<SemIv>, DomainSyntaxError> {
     } else {
         sem_key(0, u32::MAX, u32::MAX)
     };
-    Ok(Some(SemIv { lo, hi }))
+    Ok(Some(Interval { lo, hi }))
 }
 
-fn parse_semver_pat(src: &str) -> Result<SemPat, DomainSyntaxError> {
+fn parse_semver_pat(src: &str) -> Result<Parsed<u128>, DomainSyntaxError> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Err(DomainSyntaxError::Empty);
     }
-    let mut raw = [SemIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut n = 0usize;
+    let mut raw = Parsed::new();
     for chunk in trimmed.split("||") {
         if chunk.trim().is_empty() {
             return Err(DomainSyntaxError::Empty);
@@ -760,226 +785,79 @@ fn parse_semver_pat(src: &str) -> Result<SemPat, DomainSyntaxError> {
             if branch.trim().is_empty() {
                 return Err(DomainSyntaxError::Empty);
             }
-            let mut acc = Some(SemIv { lo: 0, hi: SEMVER_MAX_KEY });
+            let mut acc = Some(Interval { lo: 0, hi: SEMVER_MAX_KEY });
             for comp in branch.split(',') {
                 let parsed = parse_sem_comp(comp)?;
                 acc = match (acc, parsed) {
                     (Some(a), Some(b)) => {
                         let lo = a.lo.max(b.lo);
                         let hi = a.hi.min(b.hi);
-                        if lo <= hi { Some(SemIv { lo, hi }) } else { None }
+                        if lo <= hi { Some(Interval { lo, hi }) } else { None }
                     }
-                    _ => None,
+                    (None, _) | (Some(_), None) => None,
                 };
             }
             if let Some(iv) = acc {
-                if n >= MAX_BRANCHES {
-                    return Err(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES });
-                }
-                raw[n] = iv;
-                n += 1;
+                raw.push(iv)?;
             }
         }
     }
-    for i in 1..n {
-        let key = raw[i];
-        let mut j = i;
-        while j > 0 && raw[j - 1] > key {
-            raw[j] = raw[j - 1];
-            j -= 1;
-        }
-        raw[j] = key;
-    }
-    let mut out = [SemIv { lo: 0, hi: 0 }; MAX_BRANCHES];
-    let mut out_len = 0usize;
-    for &iv in &raw[..n] {
-        if out_len == 0 {
-            out[0] = iv;
-            out_len = 1;
-            continue;
-        }
-        let prev = &mut out[out_len - 1];
-        if iv.lo <= prev.hi || prev.hi.checked_add(1) == Some(iv.lo) {
-            if iv.hi > prev.hi {
-                prev.hi = iv.hi;
-            }
-        } else {
-            out[out_len] = iv;
-            out_len += 1;
-        }
-    }
-    Ok(SemPat { ivs: out, len: u8::try_from(out_len).unwrap_or(0) })
+    raw.sorted()
 }
 
-fn semver_missing_witness(universe: &SemPat, covered: &[SemPat]) -> Option<(u32, u32, u32)> {
-    for &u in universe.as_slice() {
-        let mut cur = u.lo;
-        loop {
-            let mut best_hi: Option<u128> = None;
-            for pat in covered {
-                for &c in pat.as_slice() {
-                    if c.lo <= cur && cur <= c.hi {
-                        best_hi = Some(match best_hi {
-                            Some(p) => p.max(c.hi),
-                            None => c.hi,
-                        });
-                    }
-                }
-            }
-            match best_hi {
-                None => return Some(key_to_sem(cur)),
-                Some(hi) if hi >= u.hi => break,
-                Some(hi) => cur = hi + 1,
-            }
-        }
-    }
-    None
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CidrNet {
-    addr: u32,
-    prefix: u8,
-}
-
-impl CidrNet {
-    const ALL: Self = Self { addr: 0, prefix: 0 };
-
-    #[inline]
-    const fn mask(prefix: u8) -> u32 {
-        if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) }
-    }
-
-    #[inline]
-    const fn contains_net(self, other: Self) -> bool {
-        self.prefix <= other.prefix && (other.addr & Self::mask(self.prefix)) == self.addr
-    }
-
-    #[inline]
-    const fn subnets(self) -> Option<(Self, Self)> {
-        if self.prefix >= 32 {
-            return None;
-        }
-        let next = self.prefix + 1;
-        let bit = 1u32 << (32 - next);
-        Some((Self { addr: self.addr, prefix: next }, Self { addr: self.addr | bit, prefix: next }))
-    }
-
-    #[inline]
-    const fn network(self) -> Ipv4Addr {
-        let [a, b, c, d] = self.addr.to_be_bytes();
-        Ipv4Addr::new(a, b, c, d)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CidrPat {
-    nets: [CidrNet; MAX_BRANCHES],
-    len: u8,
-}
-
-impl CidrPat {
-    fn as_slice(&self) -> &[CidrNet] {
-        &self.nets[..usize::from(self.len)]
-    }
-}
-
-fn parse_cidr_one(raw: &str) -> Result<CidrNet, DomainSyntaxError> {
+fn parse_cidr_one(raw: &str) -> Result<Interval<u32>, DomainSyntaxError> {
     let s = raw.trim();
     let Some((ip_str, pref_str)) = s.split_once('/') else {
         return Err(DomainSyntaxError::InvalidIpv4Cidr);
     };
-    let ip: Ipv4Addr = ip_str.parse().map_err(|_| DomainSyntaxError::InvalidIpv4Cidr)?;
+    let ip: Ipv4Addr = ip_str.parse().map_err(|_: core::net::AddrParseError| DomainSyntaxError::InvalidIpv4Address)?;
     let pb = pref_str.as_bytes();
-    if pb.is_empty() || (pb.len() > 1 && pb[0] == b'0') || !pb.iter().all(|b| b.is_ascii_digit()) {
-        return Err(DomainSyntaxError::InvalidIpv4Cidr);
+    if pb.is_empty() || (pb.len() > 1 && pb.first() == Some(&b'0')) || !pb.iter().all(|b| b.is_ascii_digit()) {
+        return Err(DomainSyntaxError::InvalidIpv4Prefix);
     }
-    let prefix: u8 = pref_str.parse().map_err(|_| DomainSyntaxError::InvalidIpv4Cidr)?;
+    let prefix: u8 = pref_str.parse().map_err(|_: core::num::ParseIntError| DomainSyntaxError::InvalidIpv4Prefix)?;
     if prefix > 32 {
-        return Err(DomainSyntaxError::InvalidIpv4Cidr);
+        return Err(DomainSyntaxError::InvalidIpv4Prefix);
     }
     let raw_addr = u32::from_be_bytes(ip.octets());
-    Ok(CidrNet { addr: raw_addr & CidrNet::mask(prefix), prefix })
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    Ok(Interval { lo: raw_addr & mask, hi: raw_addr | !mask })
 }
 
-fn parse_cidr_pat(src: &str) -> Result<CidrPat, DomainSyntaxError> {
+fn parse_cidr_pat(src: &str) -> Result<Parsed<u32>, DomainSyntaxError> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Err(DomainSyntaxError::Empty);
     }
-    let mut nets = [CidrNet::ALL; MAX_BRANCHES];
-    let mut n = 0usize;
+    let mut nets = Parsed::new();
     for part in trimmed.split('|') {
-        if n >= MAX_BRANCHES {
-            return Err(DomainSyntaxError::TooManyBranches { max: MAX_BRANCHES });
-        }
-        nets[n] = parse_cidr_one(part)?;
-        n += 1;
+        nets.push(parse_cidr_one(part)?)?;
     }
-    for i in 1..n {
-        let key = nets[i];
-        let mut j = i;
-        while j > 0 && nets[j - 1] > key {
-            nets[j] = nets[j - 1];
-            j -= 1;
-        }
-        nets[j] = key;
-    }
-    Ok(CidrPat { nets, len: u8::try_from(n).unwrap_or(0) })
-}
-
-fn cidr_missing_witness(universe: &CidrPat, covered: &[CidrPat]) -> Option<Ipv4Addr> {
-    for &u_net in universe.as_slice() {
-        let mut stack = [CidrNet::ALL; 33];
-        let mut sp = 1usize;
-        stack[0] = u_net;
-
-        while sp > 0 {
-            sp -= 1;
-            let cur = stack[sp];
-            let mut full = false;
-            let mut strict_overlap = false;
-            for pat in covered {
-                for &c in pat.as_slice() {
-                    if c.contains_net(cur) {
-                        full = true;
-                        break;
-                    }
-                    if cur.contains_net(c) {
-                        strict_overlap = true;
-                    }
-                }
-                if full {
-                    break;
-                }
-            }
-            if full {
-                continue;
-            }
-            if !strict_overlap {
-                return Some(cur.network());
-            }
-            if let Some((left, right)) = cur.subnets() {
-                if sp + 2 <= stack.len() {
-                    stack[sp] = right;
-                    stack[sp + 1] = left;
-                    sp += 2;
-                }
-            }
-        }
-    }
-    None
+    nets.sorted()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_own::DropWith;
-    use blaze_zir::{Edition, ItemKind, lower_file};
+    use super::{
+        BuiltinDomainKind, DomainCheckError, DomainSubtypeVerdict, DomainSyntaxError,
+        DomainWitness, Extensions, Ipv4Addr, ItemIdx, ItemKind, LawDischargeKind,
+        PatternDomainCheck, RefinedDomainTy, TypeckDomainPlant, TypeckPatternDomain,
+        parse_cidr_one, parse_i64, parse_u32_part,
+    };
+    use blaze_zir::{Edition, lower_file};
     use edition::BlazeEdition;
 
     fn blaze_ext() -> Extensions {
         BlazeEdition::Blaze2026_11.default_extensions()
+    }
+
+    #[test]
+    fn domain_parse_errors_identify_the_failed_component() {
+        assert_eq!(parse_i64("bad"), Err(DomainSyntaxError::InvalidNumber));
+        assert_eq!(parse_i64("-9223372036854775809"), Err(DomainSyntaxError::NumberOutOfRange { negative: true }));
+        assert_eq!(parse_u32_part("4294967296"), Err(DomainSyntaxError::SemverPartOverflow));
+        assert!(matches!(parse_cidr_one("256.0.0.1/8"), Err(DomainSyntaxError::InvalidIpv4Address)));
+        assert!(matches!(parse_cidr_one("127.0.0.1/33"), Err(DomainSyntaxError::InvalidIpv4Prefix)));
     }
 
     #[test]
@@ -1003,8 +881,11 @@ mod tests {
 
         // 2. Match exhaustiveness: `^1.0.0` + `<1.0.0` -> missing witness `Semver(2, 0, 0)`!
         let univ = RefinedDomainTy::new(BuiltinDomainKind::Semver, "*");
-        let r_missing =
-            PatternDomainCheck::check_match_arms(&univ, &["^1.0.0", "<1.0.0"], ext, alloc).unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_match_arms(&univ, &["^1.0.0", "<1.0.0"], ext)
+        };
+        let Ok(r_missing) = result else { panic!("expected legal patterns") };
+        let r_missing = crate::zir::Guarded::new(r_missing, alloc);
         assert!(!r_missing.exhaustive);
         assert_eq!(
             r_missing.missing_witness,
@@ -1013,20 +894,25 @@ mod tests {
         assert!(r_missing.dead_arms.is_empty());
 
         // 3. Adding `>=2.0.0` -> 100% exhaustive with NO `_`!
-        let r_ok = PatternDomainCheck::check_match_arms(
-            &univ,
-            &["^1.0.0", "<1.0.0", ">=2.0.0"],
-            ext,
-            alloc,
-        )
-        .unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_match_arms(
+                &univ,
+                &["^1.0.0", "<1.0.0", ">=2.0.0"],
+                ext,
+            )
+        };
+        let Ok(r_ok) = result else { panic!("expected legal patterns") };
+        let r_ok = crate::zir::Guarded::new(r_ok, alloc);
         assert!(r_ok.exhaustive);
         assert_eq!(r_ok.missing_witness, None);
         assert!(r_ok.dead_arms.is_empty());
 
         // 4. Putting `>=1.0.0` before `^1.2.0` -> flags arm 1 as shadowed/dead!
-        let r_dead =
-            PatternDomainCheck::check_match_arms(&univ, &[">=1.0.0", "^1.2.0"], ext, alloc).unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_match_arms(&univ, &[">=1.0.0", "^1.2.0"], ext)
+        };
+        let Ok(r_dead) = result else { panic!("expected legal patterns") };
+        let r_dead = crate::zir::Guarded::new(r_dead, alloc);
         assert_eq!(r_dead.dead_arms.as_slice(), &[1]);
         assert_eq!(
             r_dead.missing_witness,
@@ -1047,32 +933,39 @@ mod tests {
 
         // 1. IPv4 CIDR: `0.0.0.0/1` + `128.0.0.0/1` -> 100% exhaustive with NO `_`!
         let all_ip = RefinedDomainTy::new(BuiltinDomainKind::Ipv4Cidr, "0.0.0.0/0");
-        let full_ip = PatternDomainCheck::check_match_arms(
-            &all_ip,
-            &["0.0.0.0/1", "128.0.0.0/1"],
-            ext,
-            alloc,
-        )
-        .unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_match_arms(
+                &all_ip,
+                &["0.0.0.0/1", "128.0.0.0/1"],
+                ext,
+            )
+        };
+        let Ok(full_ip) = result else { panic!("expected legal patterns") };
+        let full_ip = crate::zir::Guarded::new(full_ip, alloc);
         assert!(full_ip.exhaustive);
         assert_eq!(full_ip.missing_witness, None);
         assert!(full_ip.dead_arms.is_empty());
 
         // 2. Omitting `128.0.0.0/1` -> exact missing witness `128.0.0.0`!
-        let miss_ip =
-            PatternDomainCheck::check_match_arms(&all_ip, &["0.0.0.0/1"], ext, alloc).unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_match_arms(&all_ip, &["0.0.0.0/1"], ext)
+        };
+        let Ok(miss_ip) = result else { panic!("expected legal patterns") };
+        let miss_ip = crate::zir::Guarded::new(miss_ip, alloc);
         assert!(!miss_ip.exhaustive);
         assert_eq!(miss_ip.missing_witness, Some(DomainWitness::Ipv4(Ipv4Addr::new(128, 0, 0, 0))));
 
         // 3. Planted-bug control: `SkipExhaustiveWitnessCheck` falsely claims exhaustive, caught!
-        let planted_ip = PatternDomainCheck::check_match_arms_planted(
-            &all_ip,
-            &["0.0.0.0/1"],
-            ext,
-            alloc,
-            TypeckDomainPlant::SkipExhaustiveWitnessCheck,
-        )
-        .unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_match_arms_planted(
+                &all_ip,
+                &["0.0.0.0/1"],
+                ext,
+                TypeckDomainPlant::SkipExhaustiveWitnessCheck,
+            )
+        };
+        let Ok(planted_ip) = result else { panic!("expected legal patterns") };
+        let planted_ip = crate::zir::Guarded::new(planted_ip, alloc);
         assert!(
             planted_ip.exhaustive != miss_ip.exhaustive,
             "planted SkipExhaustiveWitnessCheck must diverge from the sound oracle"
@@ -1080,15 +973,34 @@ mod tests {
 
         // 4. IntIntervalDomain: `..0` + `0..=100` + `101..` -> exhaustive!
         let all_i = RefinedDomainTy::new(BuiltinDomainKind::IntInterval, "*");
-        let ok_i = PatternDomainCheck::check_match_arms(
-            &all_i,
-            &["..0", "0..=100", "101.."],
-            ext,
-            alloc,
-        )
-        .unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_match_arms(
+                &all_i,
+                &["..0", "0..=100", "101.."],
+                ext,
+            )
+        };
+        let Ok(ok_i) = result else { panic!("expected legal patterns") };
+        let ok_i = crate::zir::Guarded::new(ok_i, alloc);
         assert!(ok_i.exhaustive);
         assert_eq!(ok_i.missing_witness, None);
+    }
+
+    #[test]
+    fn overlapping_arms_bridge_disjoint_ranges_before_shadowing() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let universe = RefinedDomainTy::new(BuiltinDomainKind::IntInterval, "0..=20");
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_match_arms(
+                &universe,
+                &["0..=3 | 9..=12", "2..=10", "1..=11", "16..=20"],
+                blaze_ext(),
+            )
+        };
+        let Ok(report) = result else { panic!("expected legal intervals") };
+        let report = crate::zir::Guarded::new(report, alloc);
+        assert_eq!(report.dead_arms.as_slice(), &[2]);
+        assert_eq!(report.missing_witness, Some(DomainWitness::Int(13)));
     }
 
     #[test]
@@ -1144,94 +1056,147 @@ mod tests {
             PatternDomainCheck::check_generic_subtype::<u8, HttpClassDomain>("4xx", "4xx|5xx", ext),
             Ok(true)
         );
-        let miss = PatternDomainCheck::check_generic_match::<u8, HttpClassDomain>(
-            "*",
-            &["1xx", "2xx", "3xx", "4xx"],
-            ext,
-            alloc,
-        )
-        .unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_generic_match::<u8, HttpClassDomain>(
+                "*",
+                &["1xx", "2xx", "3xx", "4xx"],
+                ext,
+            )
+        };
+        let Ok(miss) = result else { panic!("expected legal patterns") };
+        let miss = crate::zir::Guarded::new(miss, alloc);
         assert!(!miss.exhaustive);
         assert_eq!(miss.missing_witness, Some(5));
 
-        let full = PatternDomainCheck::check_generic_match::<u8, HttpClassDomain>(
-            "*",
-            &["1xx", "2xx", "3xx", "4xx|5xx", "5xx"],
-            ext,
-            alloc,
-        )
-        .unwrap();
+        let result = with alloc = alloc {
+            PatternDomainCheck::check_generic_match::<u8, HttpClassDomain>(
+                "*",
+                &["1xx", "2xx", "3xx", "4xx|5xx", "5xx"],
+                ext,
+            )
+        };
+        let Ok(full) = result else { panic!("expected legal patterns") };
+        let full = crate::zir::Guarded::new(full, alloc);
         assert!(full.exhaustive);
         assert_eq!(full.dead_arms.as_slice(), &[4]);
     }
 
     #[test]
-    fn checks_zir_trait_laws_against_impl_proofs_end_to_end() {
+    fn proof_law_requires_a_compatible_proof_body() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = br#"
+            #![feature(blaze_verify)]
+            trait Law {
+                proof fn assoc(x: bool) ensures(x == x);
+            }
+            impl Law for Executable { fn assoc(x: bool) {} }
+            impl Law for WrongType { proof fn assoc(x: u32) {} }
+            impl Law for WrongArity { proof fn assoc(x: bool, y: bool) {} }
+            impl Law for MissingBody { proof fn assoc(x: bool); }
+            impl Law for WrongClaim { proof fn assoc(x: bool) ensures(x != x) {} }
+            impl Law for SameClaim { proof fn assoc(x: bool) ensures(x == x) {} }
+        "#;
+        with alloc = alloc {
+            let file = lower_file(src, Edition::Edition2024, blaze_ext()).map_err(|_| "lower law")?;
+            let file = crate::zir::Guarded::new(file, alloc);
+            let view = file.view();
+            let item = |i: usize| u32::try_from(i).map(ItemIdx).map_err(|_| "fixture item index");
+            let law = item(view.item_kind.iter().position(|&k| k == ItemKind::Trait.byte()).ok_or("law")?)?;
+            let mut impls = view.item_kind.iter().enumerate()
+                .filter_map(|(i, &kind)| (kind == ItemKind::Impl.byte()).then(|| item(i)));
+            for expected in [false, false, false, false, false, true] {
+                let witness = impls.next().ok_or("missing impl")??;
+                let report = PatternDomainCheck::check_trait_impl_laws(view, law, witness)
+                    .map_err(|_| "check assoc")?;
+                let report = crate::zir::Guarded::new(report, alloc);
+                assert_eq!(report.all_discharged, expected, "{witness:?}");
+                assert_eq!(report.discharged.len(), usize::from(expected));
+                assert_eq!(report.missing_laws.len(), usize::from(!expected));
+            }
+            assert_eq!(impls.next(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checks_zir_trait_laws_against_impl_proofs_end_to_end() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = blaze_ext();
 
         let src = br#"
+            #![feature(blaze_verify)]
             trait PatternDomain<T> {
                 type Pat;
+                proof fn assoc(x: bool) ensures(x == x);
+                fn executable() ensures(true);
+                proof fn helper() {}
                 law subset_sound(a: &Self::Pat, b: &Self::Pat, x: &T): true;
                 law exhaustive_sound(u: &Self::Pat, arms: &[Self::Pat], x: &T): true;
             }
 
             impl PatternDomain<Semver> for SemverDomain {
                 type Pat = SemverPat;
+                proof fn assoc(x: bool) {}
                 proof subset_sound = lean:BlazeLir.LawfulTraits.semver_subset_sound;
                 proof exhaustive_sound = lean:BlazeLir.LawfulTraits.semver_exhaustive_sound;
             }
 
             impl PatternDomain<i64> for UnprovenDomain {
                 type Pat = IntIntervalPat;
+                fn assoc(x: bool) {}
                 proof subset_sound = auto;
+            }
+
+            impl PatternDomain<bool> for Duplicate {
+                proof assoc = auto;
+                proof fn assoc(x: bool) {}
             }
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src, Edition::Edition2024, ext).expect("lower ZIR");
-            {
-                let view = file.view();
+            let file = lower_file(src, Edition::Edition2024, ext).map_err(|_| "lower ZIR")?;
+            let file = crate::zir::Guarded::new(file, alloc);
+            let view = file.view();
 
-                let trait_idx = (0..view.item_kind.len())
-                    .find(|&i| view.item_kind[i] == ItemKind::Trait as u8)
-                    .unwrap();
-                let mut impls = [0usize; 2];
-                let mut impl_n = 0usize;
-                for i in 0..view.item_kind.len() {
-                    if view.item_kind[i] == ItemKind::Impl as u8 {
-                        impls[impl_n] = i;
-                        impl_n += 1;
-                    }
-                }
-                assert_eq!(impl_n, 2);
+            let item = |i: usize| u32::try_from(i).map(ItemIdx).map_err(|_| "fixture item index");
+            let trait_idx = item(view.item_kind.iter().position(|&kind| kind == ItemKind::Trait.byte()).ok_or("trait")?)?;
+            let mut impls = view.item_kind.iter().enumerate()
+                .filter_map(|(i, &kind)| (kind == ItemKind::Impl.byte()).then(|| item(i)));
+            let semver = impls.next().ok_or("SemverDomain impl")??;
+            let unproven = impls.next().ok_or("UnprovenDomain impl")??;
+            let duplicate = impls.next().ok_or("Duplicate impl")??;
+            assert_eq!(impls.next(), None);
 
-                let ok = PatternDomainCheck::check_trait_impl_laws(
-                    view,
-                    ItemIdx(trait_idx as u32),
-                    ItemIdx(impls[0] as u32),
-                    alloc,
-                )
-                .expect("check SemverDomain laws");
-                assert!(ok.all_discharged);
-                assert_eq!(ok.discharged.len(), 2);
-                assert!(ok.missing_laws.is_empty());
+            let ok = PatternDomainCheck::check_trait_impl_laws(
+                view,
+                trait_idx,
+                semver,
+            )
+            .map_err(|_| "check SemverDomain laws")?;
+            let ok = crate::zir::Guarded::new(ok, alloc);
+            assert!(ok.all_discharged);
+            assert_eq!(ok.discharged.len(), 3);
+            assert!(ok.discharged.as_slice().iter().any(|law|
+                law.law_name.kept() == "assoc" && law.kind == LawDischargeKind::Expr));
+            assert!(ok.missing_laws.is_empty());
 
-                let incomplete = PatternDomainCheck::check_trait_impl_laws(
-                    view,
-                    ItemIdx(trait_idx as u32),
-                    ItemIdx(impls[1] as u32),
-                    alloc,
-                )
-                .expect("check UnprovenDomain laws");
-                assert!(!incomplete.all_discharged);
-                assert_eq!(incomplete.discharged.len(), 1);
-                assert_eq!(incomplete.missing_laws.len(), 1);
-                assert_eq!(incomplete.missing_laws[0].kept(), "exhaustive_sound");
+            let incomplete = PatternDomainCheck::check_trait_impl_laws(
+                view,
+                trait_idx,
+                unproven,
+            )
+            .map_err(|_| "check UnprovenDomain laws")?;
+            let incomplete = crate::zir::Guarded::new(incomplete, alloc);
+            assert!(!incomplete.all_discharged);
+            assert_eq!(incomplete.discharged.len(), 1);
+            assert_eq!(incomplete.missing_laws.len(), 2);
+            for missing in ["exhaustive_sound", "assoc"] {
+                assert!(incomplete.missing_laws.as_slice().iter().any(|name| name.kept() == missing));
             }
-
-            file.drop_with(alloc);
+            let result = PatternDomainCheck::check_trait_impl_laws(view, trait_idx, duplicate)
+                .map(|report| crate::zir::Guarded::new(report, alloc));
+            assert!(matches!(result, Err(DomainCheckError::DuplicateProof { law_name }) if law_name.kept() == "assoc"));
         }
+        Ok(())
     }
 }

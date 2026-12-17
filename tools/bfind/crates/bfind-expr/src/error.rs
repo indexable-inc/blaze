@@ -6,15 +6,21 @@
 use core::fmt;
 
 use blaze_data::ShapeError;
-use blaze_own::{SharedAlloc, String as OwnString};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 
 /// Typed error from [`crate::parse_query_str`], always carrying the exact byte offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
     /// Input contained only whitespace.
     EmptyQuery,
+    /// The parser could not allocate storage for the expression.
+    AllocationFailed { offset: usize, source: AllocFailure },
     /// Expression nesting exceeded [`crate::MAX_PARSE_DEPTH`].
     TooDeep { offset: usize, max_depth: usize },
+    /// A parser or expression work budget was exceeded.
+    Limit { offset: usize, resource: &'static str, max: usize },
+    /// A NUL byte cannot be part of a query or path.
+    Nul { offset: usize },
     /// Opening `(` had no matching `)`.
     UnclosedParen { open_offset: usize },
     /// Closing `)` had no matching `(`.
@@ -59,7 +65,10 @@ impl ParseError {
     pub const fn offset(&self) -> usize {
         match *self {
             Self::EmptyQuery => 0,
-            Self::TooDeep { offset, .. }
+            Self::AllocationFailed { offset, .. }
+            | Self::TooDeep { offset, .. }
+            | Self::Limit { offset, .. }
+            | Self::Nul { offset }
             | Self::UnexpectedCloseParen { offset }
             | Self::EmptyGroup { offset }
             | Self::EmptyPhrase { offset }
@@ -87,6 +96,13 @@ impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::EmptyQuery => f.write_str("query is empty"),
+            Self::Limit { offset, resource, max } => {
+                write!(f, "at byte {offset}: maximum {resource} exceeded (limit {max})")
+            }
+            Self::Nul { offset } => write!(f, "at byte {offset}: NUL in query"),
+            Self::AllocationFailed { offset, source } => {
+                write!(f, "at byte {offset}: failed to allocate query storage: {source}")
+            }
             Self::TooDeep { offset, max_depth } => {
                 write!(f, "at byte {offset}: expression nesting exceeds maximum depth {max_depth}")
             }
@@ -176,6 +192,12 @@ impl fmt::Display for TabSyntaxError<'_> {
 /// Typed error from [`crate::parse_query_tab`], [`crate::parse_query_json`], or [`crate::parse_query_value`].
 #[derive(Debug)]
 pub enum SchemaError<'a> {
+    /// A structured value or expanded branch exceeded the query budget.
+    Limit { resource: &'static str, max: usize },
+    /// NUL in decoded text or a map key.
+    Nul,
+    /// Building the decoded expression failed.
+    Allocation(AllocFailure),
     /// Input was not valid `blaze-tab`.
     Tab(TabSyntaxError<'a>),
     /// Input was not valid RFC 8259 JSON.
@@ -191,6 +213,9 @@ pub enum SchemaError<'a> {
 impl fmt::Display for SchemaError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation(err) => write!(f, "query schema allocation failed: {err}"),
+            Self::Limit { resource, max } => write!(f, "maximum {resource} exceeded (limit {max})"),
+            Self::Nul => f.write_str("NUL in structured query"),
             Self::Tab(err) => write!(f, "blaze-tab syntax error: {err}"),
             Self::Json(err) => write!(f, "JSON syntax error: {err}"),
             Self::Shape(err) => write!(f, "query schema error: {err}"),

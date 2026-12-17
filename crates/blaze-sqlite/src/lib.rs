@@ -12,9 +12,11 @@
 //!
 //! A [`Connection`] is one `sqlite3` handle, opened without SQLite's own mutex: it is neither
 //! `Send` nor `Sync`, and every [`Statement`] borrows it, so a statement never outlives the
-//! connection it was prepared on and the connection always closes with none left open.
+//! connection it was prepared on. Deliberately forgetting a statement leaks its SQLite handle
+//! and can keep the connection open.
 //!
-//! Every connection turns on `pragma case_sensitive_like` before anything else runs on it, and
+//! Every connection disables double-quoted string literals so an unresolved quoted identifier
+//! fails instead of silently becoming text. It then turns on `pragma case_sensitive_like` and
 //! reads it back (`'A' like 'a'` is false), or the open fails naming the pragma. SQLite's
 //! `like` otherwise ignores ASCII case and Postgres's does not; with it on, a statement of the
 //! subset means the same on both engines, and the checker types `like` once for both.
@@ -25,6 +27,10 @@
 //! [`Synchronous::Full`] via [`OpenOpts`] / [`Connection::set_synchronous`]), and a 1 MiB
 //! `SQLITE_FCNTL_CHUNK_SIZE` for read-write file connections. [`Connection::open_memory`] skips
 //! the file-only pragmas.
+//!
+//! SQL and script inputs are limited to 16 MiB. Each statement's bound text and blobs
+//! together, and each result row's text and blobs together, are limited to 64 MiB.
+//! Bound text has an explicit length and may contain NUL, unlike SQL and file names.
 //!
 //! The text the driver keeps (a statement's, a name's, a message's) is a [`Text`]: UTF-8 bytes
 //! on the global heap, allocated in the one module that names `Global` (`heap`). This crate is
@@ -38,7 +44,7 @@
 //!
 //! [`prepare`]: Connection::prepare
 
-#![feature(allocator_ext, default_field_values)]
+#![feature(allocator_api, allocator_ext, default_field_values)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::trust(
@@ -57,6 +63,8 @@ use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::str::Utf8Error;
 use std::alloc::Global;
+use std::collections::{HashMap, TryReserveError};
+use std::ffi::CString;
 
 use blaze_int::{Int, idx};
 use blaze_sql::Checked;
@@ -72,13 +80,17 @@ use libsqlite3_sys as ffi;
 mod heap {
     use std::alloc::Global;
 
-    /// An empty list with room for `capacity` items.
+    /// Limit speculative allocation even when SQLite or the caller supplies a large count.
+    const INITIAL_ITEMS: usize = 256;
+    const INITIAL_TEXT_BYTES: usize = 4096;
+
+    /// An empty list that grows with the items copied into it.
     #[expect(
         blaze::hot_alloc,
         reason = "the driver's one list constructor: its callers hand it no allocator, and what it holds lives until the caller drops it"
     )]
     pub(crate) fn list<T>(capacity: usize) -> Vec<T, Global> {
-        Vec::with_capacity_in(capacity, Global)
+        Vec::with_capacity_in(capacity.min(INITIAL_ITEMS), Global)
     }
 
     /// `value` behind a pointer, for an error that holds an error.
@@ -89,31 +101,34 @@ mod heap {
     pub(crate) fn boxed<T>(value: T) -> Box<T, Global> {
         Box::new_in(value, Global)
     }
+
+    /// Owned UTF-8 text copied from `text`.
+    #[expect(
+        blaze::hot_alloc,
+        reason = "the driver's one text constructor: its callers hand it no allocator, and what it holds lives until the caller drops it"
+    )]
+    pub(crate) fn copy_text(text: &str) -> String {
+        let mut copy = String::with_capacity(text.len().min(INITIAL_TEXT_BYTES));
+        copy.push_str(text);
+        copy
+    }
 }
 
 /// Owned UTF-8 text: a statement's, a name's or a message's, as the driver keeps it.
-///
-/// # Invariants
-///
-/// `Text::bytes` is UTF-8. Upheld by its constructors (`Text::of`, `Text::empty`,
-/// `Text::lossy`, `Text::from_utf8`) and by `Text::push_str`, the one way it grows, which
-/// appends a whole `str`.
 #[derive(PartialEq, Eq)]
 pub struct Text {
-    bytes: Vec<u8, Global>,
+    text: String,
 }
 
 impl Text {
     /// A copy of `text`.
     pub fn of(text: &str) -> Text {
-        let mut bytes = heap::list(text.len());
-        bytes.extend_from_slice(text.as_bytes());
-        Text { bytes }
+        Text { text: heap::copy_text(text) }
     }
 
     /// No text.
     pub fn empty() -> Text {
-        Text { bytes: heap::list(0) }
+        Text::of("")
     }
 
     /// `bytes` as text, each run of bytes that is not UTF-8 written as one U+FFFD, as
@@ -124,10 +139,10 @@ impl Text {
 
     /// `bytes` as text, or `bytes` back with why they are not UTF-8.
     fn from_utf8(bytes: Vec<u8, Global>) -> Result<Text, (Vec<u8, Global>, Utf8Error)> {
-        match core::str::from_utf8(&bytes) {
-            Ok(_) => Ok(Text { bytes }),
-            Err(source) => Err((bytes, source)),
-        }
+        String::from_utf8(bytes).map(|text| Text { text }).map_err(|error| {
+            let source = error.utf8_error();
+            (error.into_bytes(), source)
+        })
     }
 
     /// Another `Text` of the same text.
@@ -135,15 +150,15 @@ impl Text {
         Text::of(self.as_str())
     }
 
-    /// Appends `text`.
-    pub fn push_str(&mut self, text: &str) {
-        self.bytes.extend_from_slice(text.as_bytes());
+    /// Appends `text`, leaving the original unchanged if the combined length cannot fit.
+    pub fn push_str(&mut self, text: &str) -> Result<(), TryReserveError> {
+        self.text.try_reserve(text.len())?;
+        self.text.push_str(text);
+        Ok(())
     }
 
     pub fn as_str(&self) -> &str {
-        // SAFETY: `Text::bytes` is UTF-8 (the `# Invariants` of [`Text`]); upheld by
-        // `Text::of`, `Text::empty`, `Text::lossy`, `Text::from_utf8` and `Text::push_str`.
-        unsafe { core::str::from_utf8_unchecked(&self.bytes) }
+        self.text.as_str()
     }
 }
 
@@ -175,8 +190,7 @@ impl PartialEq<&str> for Text {
 
 impl fmt::Write for Text {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.push_str(text);
-        Ok(())
+        self.push_str(text).map_err(|_| fmt::Error)
     }
 }
 
@@ -318,8 +332,9 @@ pub struct ColumnTypeError {
 
 /// Why the driver refused or SQLite failed. Each names the statement, table, column or
 /// parameter it is about. Placeholders count from 1, columns from 0.
-#[derive(Debug)]
 pub enum Error {
+    /// The driver refused a byte count before copying or exposing the payload.
+    Limit { what: &'static str, max_bytes: usize },
     /// SQLite answered `call` with result code `code` while running `statement`.
     Sqlite {
         call: &'static str,
@@ -338,6 +353,8 @@ pub enum Error {
     Render(Text),
     /// Writing `create table` text for `table` failed.
     Ddl { table: Text, source: fmt::Error },
+    /// A script or C string could not grow to fit the input and its terminator.
+    Buffer { what: &'static str, source: TryReserveError },
     /// `create` failed (`create`), and so did rolling its transaction back (`rollback`).
     Rollback { create: Box<Error, Global>, rollback: Box<Error, Global> },
     /// What SQLite prepared differs from the description.
@@ -460,9 +477,54 @@ pub struct Statement<'c> {
     slots: Box<[Slot], Global>,
     params: Box<[Shape], Global>,
     columns: Box<[Shape], Global>,
-    /// `bound[k - 1]`: placeholder `k` has a value since the last reset.
-    bound: Vec<bool, Global>,
+    bound: Vec<Binding, Global>,
+    bound_bytes: usize,
     state: State,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Binding {
+    ready: bool,
+    // Count the old copy even after a failed rebind. SQLite may still own it.
+    bytes: usize,
+}
+
+// Limit the driver's SQL copies and the total variable-width payload of one
+// bind set or result row. SQLite manages its own page cache and execution memory.
+const MAX_SQL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+fn payload_bytes(current: usize, replaced: usize, added: usize) -> Result<usize, Error> {
+    current
+        .checked_sub(replaced)
+        .and_then(|n| n.checked_add(added))
+        .filter(|n| *n <= MAX_PAYLOAD_BYTES)
+        .ok_or(Error::Limit { what: "row or parameter payload", max_bytes: MAX_PAYLOAD_BYTES })
+}
+
+/// Bound DDL during formatting, including doubled quotes and repeated key names.
+struct Script {
+    text: Text,
+    // fmt::Write can only return fmt::Error. Keep the underlying driver error.
+    failure: Option<Error>,
+}
+
+impl Script {
+    fn append(&mut self, s: &str) -> Result<(), Error> {
+        if self.text.len().checked_add(s.len()).is_none_or(|n| n > MAX_SQL_BYTES) {
+            return Err(Error::Limit { what: "a script", max_bytes: MAX_SQL_BYTES });
+        }
+        self.text.push_str(s).map_err(|source| Error::Buffer { what: "a script", source })
+    }
+}
+
+impl fmt::Write for Script {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.append(s).map_err(|error| {
+            self.failure = Some(error);
+            fmt::Error
+        })
+    }
 }
 
 /// A parameter or a result column: its name and what it admits.
@@ -527,24 +589,6 @@ struct Raw<'c> {
     text: Text,
 }
 
-/// A copy of bytes for a C call, with a NUL after them.
-///
-/// # Invariants
-///
-/// `CText::bytes` ends in a NUL and holds no other. Upheld by `nul_terminated`, its one
-/// constructor.
-struct CText {
-    bytes: Box<[u8], Global>,
-}
-
-impl CText {
-    fn as_c_str(&self) -> &CStr {
-        // SAFETY: `CText::bytes` ends in its one NUL (the `# Invariants` of [`CText`]); upheld
-        // by `nul_terminated`.
-        unsafe { CStr::from_bytes_with_nul_unchecked(&self.bytes) }
-    }
-}
-
 /// The `pragma` that makes `like` compare ASCII case as Postgres's does.
 const CASE_SENSITIVE_LIKE: &str = "pragma case_sensitive_like = on";
 /// The query that proves [`CASE_SENSITIVE_LIKE`] took: it gives 0 once `like` minds case.
@@ -555,6 +599,7 @@ const BUSY_TIMEOUT: &str = "pragma busy_timeout = 5000";
 /// 16 KiB pages for newly created file databases: matches Apple Silicon's 16 KiB VM page size
 /// and 4x 4 KiB SSD physical sectors; a harmless no-op on already-initialized databases.
 const PAGE_SIZE: &str = "pragma page_size = 16384";
+const PAGE_SIZE_QUERY: &str = "pragma main.page_size";
 /// Sequential-append WAL mode: avoids APFS CoW random-write penalty on hot commits and lets
 /// readers proceed without blocking writers.
 const JOURNAL_MODE_WAL: &str = "pragma journal_mode = wal";
@@ -575,13 +620,20 @@ const TEMP_STORE_MEMORY_CODE: i64 = 2;
 /// 1 MiB file-growth chunk size via `SQLITE_FCNTL_CHUNK_SIZE`, reducing APFS extent fragmentation.
 const CHUNK_SIZE_BYTES: c_int = 1 << 20;
 const CHUNK_SIZE_LABEL: &str = "SQLITE_FCNTL_CHUNK_SIZE = 1048576";
+
 /// The `main` schema name as a C string for `sqlite3_file_control` and `sqlite3_db_filename`.
-const MAIN_SCHEMA_C: &CStr = c"main";
+// SAFETY: the literal has exactly one NUL, at the end.
+const MAIN_SCHEMA_C: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b"main\0") };
+// SAFETY: the literal has exactly one NUL, at the end.
+const MEMORY_PATH_C: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b":memory:\0") };
+// SAFETY: the literal has exactly one NUL, at the end.
+const UNKNOWN_RESULT_CODE_C: &CStr =
+    unsafe { CStr::from_bytes_with_nul_unchecked(b"unknown result code\0") };
 /// Display name for an in-memory database.
 const MEMORY_PATH: &str = ":memory:";
 
-/// The tables, views and virtual tables of every attached schema, by name.
-const TABLE_LIST: &str = "select schema, name, type, strict from pragma_table_list order by name";
+/// The tables, views and virtual tables of every attached schema.
+const TABLE_LIST: &str = "select schema, name, type, strict from pragma_table_list";
 /// [`TABLE_LIST`]'s column of the schema a table is in.
 const LIST_SCHEMA: u32 = 0;
 /// [`TABLE_LIST`]'s column of the table's name.
@@ -594,7 +646,7 @@ const LIST_STRICT: u32 = 3;
 /// A table's columns in order, hidden and generated ones included: the table's name bound to
 /// [`XINFO_TABLE`], its schema to [`XINFO_SCHEMA`].
 const TABLE_XINFO: &str =
-    "select name, type, \"notnull\", pk, hidden from pragma_table_xinfo(?1, ?2)";
+    "select name, type, \"notnull\", pk, hidden from pragma_table_xinfo(?1, ?2) order by cid";
 /// [`TABLE_XINFO`]'s placeholder of the table's name.
 const XINFO_TABLE: c_int = 1;
 /// [`TABLE_XINFO`]'s placeholder of the schema the table is in.
@@ -624,19 +676,10 @@ const NULL: &str = "null";
 /// Placeholders are numbered in decimal: `?12` is placeholder twelve.
 const DECIMAL_RADIX: usize = 10;
 
-/// `SQLITE_UTF8` as the `u8` `sqlite3_bind_text64` takes: the encoding of every text the
-/// driver binds, a Rust `str`.
-const TEXT_ENCODING: u8 = {
-    let [encoding, 0, 0, 0] = ffi::SQLITE_UTF8.to_le_bytes() else {
-        panic!("SQLITE_UTF8 does not fit the `u8` sqlite3_bind_text64 takes")
-    };
-    encoding
-};
-
 impl Connection {
     /// A new, empty database in memory.
     pub fn open_memory() -> Result<Connection, Error> {
-        Connection::open_named(c":memory:", MEMORY_PATH, Target::Memory)
+        Connection::open_named(MEMORY_PATH_C, MEMORY_PATH, Target::Memory)
     }
 
     /// The database file at `path` (UTF-8, as blaze's paths are), read-write, created if absent,
@@ -651,6 +694,15 @@ impl Connection {
 
     /// The database file at `path` (UTF-8), opened with explicit [`OpenOpts`].
     pub fn open_with(path: &str, opts: OpenOpts) -> Result<Connection, Error> {
+        // SQLite treats these names as requests for ephemeral databases.
+        if path.is_empty() || path == MEMORY_PATH {
+            return Err(Error::Open {
+                path: Text::of(path),
+                code: ffi::SQLITE_CANTOPEN,
+                code_text: code_text(ffi::SQLITE_CANTOPEN),
+                message: Text::of("a file-backed connection requires a persistent path"),
+            });
+        }
         let name = nul_terminated(path.as_bytes(), "a database path", path)?;
         Connection::open_named(
             name.as_c_str(),
@@ -675,7 +727,7 @@ impl Connection {
         };
         let flags = mode_flags | ffi::SQLITE_OPEN_NOMUTEX | ffi::SQLITE_OPEN_EXRESCODE;
         // SAFETY: `name` is a `CStr`, NUL-terminated (the `# Invariants` of [`CStr`]); upheld by
-        // `CStr::from_bytes_with_nul_unchecked` in `CText::as_c_str` and by the `c""` literal.
+        // `CString::new` in `nul_terminated` and by the literal in `MEMORY_PATH_C`.
         // It outlives the call, `db` is a valid place for the handle, and a null VFS name is
         // SQLite's default VFS.
         let code = unsafe { ffi::sqlite3_open_v2(name.as_ptr(), &mut db, flags, ptr::null()) };
@@ -698,6 +750,21 @@ impl Connection {
                 message: connection.message(),
             });
         }
+        // The renderer quotes identifiers with double quotes. SQLite's legacy string
+        // interpretation could turn a missing column in a predicate into a constant.
+        for (option, name) in [
+            (ffi::SQLITE_DBCONFIG_DQS_DML, "SQLITE_DBCONFIG_DQS_DML"),
+            (ffi::SQLITE_DBCONFIG_DQS_DDL, "SQLITE_DBCONFIG_DQS_DDL"),
+        ] {
+            // SAFETY: The connection owns the live handle. Both options take a C int
+            // (zero disables the option) and an optional int* for the resulting state.
+            let code = unsafe {
+                ffi::sqlite3_db_config(db.as_ptr(), option, 0_i32, ptr::null_mut::<c_int>())
+            };
+            if code != ffi::SQLITE_OK {
+                return Err(connection.failure("sqlite3_db_config", code, name));
+            }
+        }
         connection.case_sensitive_like(shown)?;
         match target {
             Target::Memory => {}
@@ -714,6 +781,7 @@ impl Connection {
     /// Non-mutating pragmas shared by all file-backed connections (both read-only and read-write).
     fn configure_file_common(&self, shown: &str) -> Result<(), Error> {
         self.apply_busy_timeout(shown)?;
+        self.validate_page_size(shown)?;
         self.apply_mmap_size(shown)?;
         self.apply_temp_store(shown)?;
         Ok(())
@@ -727,6 +795,7 @@ impl Connection {
     fn configure_file_read_write(&self, shown: &str, synchronous: Synchronous) -> Result<(), Error> {
         self.apply_busy_timeout(shown)?;
         self.apply_page_size(shown)?;
+        self.validate_page_size(shown)?;
         self.apply_journal_mode_wal(shown)?;
         self.apply_synchronous(synchronous, shown)?;
         self.apply_mmap_size(shown)?;
@@ -774,6 +843,19 @@ impl Connection {
         })
     }
 
+    // An existing file can legitimately retain any SQLite page size.
+    fn validate_page_size(&self, shown: &str) -> Result<(), Error> {
+        let size = self.query_int(PAGE_SIZE_QUERY)?;
+        match size {
+            Some(n) if (512..=65_536).contains(&n) && n.count_ones() == 1 => Ok(()),
+            Some(_) | None => Err(Error::Pragma {
+                path: Text::of(shown),
+                pragma: PAGE_SIZE_QUERY,
+                what: display(&format_args!("invalid page size {size:?}")),
+            }),
+        }
+    }
+
     fn apply_journal_mode_wal(&self, shown: &str) -> Result<(), Error> {
         let refuse =
             |what: Text| Error::Pragma { path: Text::of(shown), pragma: JOURNAL_MODE_WAL, what };
@@ -807,9 +889,7 @@ impl Connection {
     fn apply_mmap_size(&self, shown: &str) -> Result<(), Error> {
         let refuse = |what: Text| Error::Pragma { path: Text::of(shown), pragma: MMAP_SIZE, what };
         let got = self.query_int(MMAP_SIZE).map_err(|error| refuse(display(&error)))?;
-        if let Some(size) = got
-            && size < 0
-        {
+        if let Some(size) = got.filter(|size| *size < 0) {
             return Err(refuse(display(&format_args!("read back negative mmap_size {size}"))));
         }
         Ok(())
@@ -899,21 +979,36 @@ impl Connection {
     /// Runs `create table` (blaze_sql::ddl, Backend::Sqlite) for every table of `schema`, all
     /// in one transaction: either every table is created or none is.
     pub fn create(&self, schema: &Schema<'_>) -> Result<(), Error> {
-        let mut script = Text::empty();
-        script.push_str("begin;\n");
+        let mut script = Script { text: Text::empty(), failure: None };
         for table in schema.tables {
-            ddl::create_table(table, Backend::Sqlite, &mut script)
-                .map_err(|source| Error::Ddl { table: Text::of(table.name), source })?;
-            script.push_str(";\n");
+            if table.name.len() > MAX_SQL_BYTES {
+                return Err(Error::Limit { what: "a table name", max_bytes: MAX_SQL_BYTES });
+            }
+            if let Err(source) = ddl::create_table(table, Backend::Sqlite, &mut script) {
+                return Err(script.failure.unwrap_or_else(|| Error::Ddl {
+                    table: Text::of(table.name),
+                    source,
+                }));
+            }
+            script.append(";\n")?;
         }
-        script.push_str("commit;");
-        let Err(create) = self.execute_script(&script) else {
+        script.append("commit;")?;
+        // Validate and allocate the whole script before opening the transaction.
+        // Rollback uses a static C string even if executing the DDL runs out of memory.
+        let text = nul_terminated(script.text.as_bytes(), "a script", &script.text)?;
+        // Only a successful BEGIN gives us a transaction to roll back. A nested
+        // BEGIN fails while leaving the caller's transaction open.
+        self.execute_script("begin;")?;
+        let Err(create) = self.execute_c_script(&text, &script.text) else {
             return Ok(());
         };
         // SAFETY: `Connection::db` is open (the `# Invariants` of [`Connection`]); upheld by
         // `Connection::open_named`. The call only reads the handle's state.
         let in_transaction = unsafe { ffi::sqlite3_get_autocommit(self.db.as_ptr()) } == 0;
-        if in_transaction && let Err(rollback) = self.execute_script("rollback;") {
+        if !in_transaction {
+            return Err(create);
+        }
+        if let Err(rollback) = self.execute_c_script(c"rollback;", "rollback;") {
             return Err(Error::Rollback {
                 create: heap::boxed(create),
                 rollback: heap::boxed(rollback),
@@ -927,6 +1022,10 @@ impl Connection {
     /// reaches it.
     pub(crate) fn execute_script(&self, sql: &str) -> Result<(), Error> {
         let text = nul_terminated(sql.as_bytes(), "a script", sql)?;
+        self.execute_c_script(&text, sql)
+    }
+
+    fn execute_c_script(&self, text: &CStr, sql: &str) -> Result<(), Error> {
         // SAFETY: `Connection::db` is open (the `# Invariants` of [`Connection`]); upheld by
         // `Connection::open_named`. `text` is NUL-terminated and outlives the call; with no
         // callback the callback argument is never read; a null error out-pointer makes SQLite
@@ -934,7 +1033,7 @@ impl Connection {
         let code = unsafe {
             ffi::sqlite3_exec(
                 self.db.as_ptr(),
-                text.as_c_str().as_ptr(),
+                text.as_ptr(),
                 None,
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -954,16 +1053,15 @@ impl Connection {
     /// A Boolean column's `check (.. in (0, 1))` is not read back; [`Statement::column`]
     /// refuses any other integer in it.
     pub fn verify(&self, schema: &Schema<'_>) -> Result<(), Error> {
-        let mut tables = heap::list(0);
+        let mut tables = HashMap::new();
         self.tables(&mut tables)?;
         for table in schema.tables {
             let refuse =
                 |difference| Error::Schema(SchemaError { table: Text::of(table.name), difference });
-            let Some(found) =
-                tables.iter().find(|found| found.name.eq_ignore_ascii_case(table.name))
-            else {
+            let Some(found) = tables.get_mut(&table.name.to_ascii_lowercase()) else {
                 return Err(refuse(SchemaDifference::Missing));
             };
+            found.matched = true;
             if found.kind != TABLE_KIND {
                 return Err(refuse(SchemaDifference::NotATable { kind: found.kind.copy() }));
             }
@@ -974,20 +1072,22 @@ impl Connection {
             self.columns(table.name, &mut columns)?;
             compare_columns(table, &columns).map_err(refuse)?;
         }
-        for found in &tables {
-            if found.kind == TABLE_KIND && schema.table(&found.name).is_none() {
-                return Err(Error::Schema(SchemaError {
-                    table: found.name.copy(),
-                    difference: SchemaDifference::Extra,
-                }));
-            }
+        // Keep SQLite's binary name order for diagnostics without sorting the entire list.
+        if let Some(extra) = tables
+            .into_values()
+            .filter(|found| !found.matched && found.kind == TABLE_KIND)
+            .min_by(|a, b| a.name.as_str().cmp(b.name.as_str()))
+        {
+            return Err(Error::Schema(SchemaError {
+                table: extra.name,
+                difference: SchemaDifference::Extra,
+            }));
         }
         Ok(())
     }
 
-    /// Pushes onto `into` the tables and views of the `main` schema, by name, without
-    /// SQLite's own (`sqlite_..`).
-    fn tables(&self, into: &mut Vec<DbTable, Global>) -> Result<(), Error> {
+    /// Index main's tables and views by SQLite's ASCII-insensitive names.
+    fn tables(&self, into: &mut HashMap<String, DbTable>) -> Result<(), Error> {
         let mut raw = Raw::prepare(self, Text::of(TABLE_LIST), 0)?;
         while raw.step()? {
             if raw.text_at(LIST_SCHEMA)? != MAIN_SCHEMA {
@@ -1000,10 +1100,11 @@ impl Connection {
             {
                 continue;
             }
-            into.push(DbTable {
+            into.entry(name.to_ascii_lowercase()).or_insert(DbTable {
                 name: Text::of(name),
                 kind: Text::of(raw.text_at(LIST_KIND)?),
                 strict: raw.integer_at(LIST_STRICT)? != 0,
+                matched: false,
             });
         }
         Ok(())
@@ -1135,13 +1236,14 @@ impl Connection {
         }
 
         let mut bound = heap::list(slots.len());
-        bound.resize(slots.len(), false);
+        bound.resize(slots.len(), Binding::default());
         Ok(Statement {
             raw,
             slots: slots.into_boxed_slice(),
             params: params.into_boxed_slice(),
             columns: columns.into_boxed_slice(),
             bound,
+            bound_bytes: 0,
             state: State::Ready,
         })
     }
@@ -1173,9 +1275,9 @@ impl Drop for Connection {
     #[blaze::nopanic]
     fn drop(&mut self) {
         // SAFETY: `Connection::db` is open and closed only here (the `# Invariants` of
-        // [`Connection`]); upheld by `Connection::open_named`. Every statement borrows the
-        // connection, so none is left unfinalized and `sqlite3_close` does not answer
-        // SQLITE_BUSY; there is no caller to hand any other answer to.
+        // [`Connection`]); upheld by `Connection::open_named`. No statement remains accessible.
+        // A forgotten statement can cause SQLITE_BUSY, leaving the handle allocated. Even
+        // close_v2 would wait for that statement's missing finalize.
         let _ = unsafe { ffi::sqlite3_close(self.db.as_ptr()) };
     }
 }
@@ -1185,6 +1287,7 @@ struct DbTable {
     name: Text,
     kind: Text,
     strict: bool,
+    matched: bool,
 }
 
 /// A row of `pragma_table_xinfo`.
@@ -1198,11 +1301,13 @@ struct DbColumn {
 }
 
 fn compare_columns(table: &Table<'_>, found: &[DbColumn]) -> Result<(), SchemaDifference> {
-    let mut key_place = 0u32;
+    let mut key_places = 1..=u32::MAX;
     for (at, column) in table.columns.iter().enumerate() {
         let schema_key = if column.primary_key {
-            key_place += 1;
-            key_place
+            // SQLite counts columns in a C int, so it cannot contain a key this wide.
+            key_places.next().ok_or_else(|| SchemaDifference::MissingColumn {
+                column: Text::of(column.name),
+            })?
         } else {
             0
         };
@@ -1259,6 +1364,9 @@ fn declares(storage: Storage, declared: &str) -> bool {
 impl<'c> Raw<'c> {
     /// Prepares `text`, which must be exactly one statement.
     fn prepare(connection: &'c Connection, text: Text, flags: c_uint) -> Result<Raw<'c>, Error> {
+        if text.len() > MAX_SQL_BYTES {
+            return Err(Error::Limit { what: "SQL statement", max_bytes: MAX_SQL_BYTES });
+        }
         let Ok(length) = c_int::try_from(text.len()) else {
             let bytes = text.len();
             return Err(Error::Prepare(PrepareError {
@@ -1266,7 +1374,12 @@ impl<'c> Raw<'c> {
                 difference: PrepareDifference::TooLong { bytes },
             }));
         };
-        let start = text.as_ptr().cast::<c_char>();
+        // SQLite stops at NUL even with an explicit length. Some pragmas take
+        // effect during prepare, before we can inspect the unconsumed tail.
+        if let Some(at) = text.as_bytes().iter().position(|byte| *byte == 0) {
+            return Err(Error::Nul { what: "a statement", text, at });
+        }
+        let start = input_ptr(text.as_bytes()).cast::<c_char>();
         let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
         let mut tail: *const c_char = ptr::null();
         // SAFETY: `Connection::db` is open (the `# Invariants` of [`Connection`]); upheld by
@@ -1319,7 +1432,20 @@ impl<'c> Raw<'c> {
         // `Raw::prepare`. It is stepped by one thread: `Connection` is not `Sync`.
         let code = unsafe { ffi::sqlite3_step(self.stmt.as_ptr()) };
         match code {
-            ffi::SQLITE_ROW => Ok(true),
+            ffi::SQLITE_ROW => {
+                // Charge SQLite's actual cells, even when a view or automatic
+                // reprepare gives a different width or storage than described.
+                let mut total = 0;
+                for index in 0..self.row_width()? {
+                    match self.value(index)? {
+                        RawValue::Text(bytes) | RawValue::Blob(bytes) => {
+                            total = payload_bytes(total, 0, bytes.len())?;
+                        }
+                        RawValue::Integer(_) | RawValue::Null | RawValue::Real(_) => {}
+                    }
+                }
+                Ok(true)
+            }
             ffi::SQLITE_DONE => Ok(false),
             code => Err(self.connection.failure("sqlite3_step", code, &self.text)),
         }
@@ -1331,8 +1457,8 @@ impl<'c> Raw<'c> {
         // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
         // `Raw::prepare`. It is not mid-step (the callers bind only before the first step);
         // SQLite answers SQLITE_RANGE for a `k` outside its placeholders. A text's or a blob's
-        // pointer is valid for its length for the call, never null (a Rust slice's pointer is
-        // not, even when empty, so an empty one binds as empty, not as null), and
+        // pointer is valid for its length for the call, never null (input_ptr supplies a
+        // static byte for empty values, so they bind as empty, not as null), and
         // SQLITE_TRANSIENT makes SQLite copy the bytes before it returns.
         let code = unsafe {
             match value {
@@ -1343,15 +1469,20 @@ impl<'c> Raw<'c> {
                 ValueRef::Text(text) => ffi::sqlite3_bind_text64(
                     stmt,
                     k,
-                    text.as_ptr().cast::<c_char>(),
+                    input_ptr(text.as_bytes()).cast::<c_char>(),
                     text.len().widen_to::<u64>(),
                     ffi::SQLITE_TRANSIENT(),
-                    TEXT_ENCODING,
+                    u8::try_from(ffi::SQLITE_UTF8).map_err(|source| Error::Range {
+                        statement: self.text.copy(),
+                        what: "the SQLITE_UTF8 encoding",
+                        value: i128::from(ffi::SQLITE_UTF8),
+                        source,
+                    })?,
                 ),
                 ValueRef::Blob(bytes) => ffi::sqlite3_bind_blob64(
                     stmt,
                     k,
-                    bytes.as_ptr().cast(),
+                    input_ptr(bytes).cast(),
                     bytes.len().widen_to::<u64>(),
                     ffi::SQLITE_TRANSIENT(),
                 ),
@@ -1363,8 +1494,20 @@ impl<'c> Raw<'c> {
         Ok(())
     }
 
-    /// Column `index` of the current row as SQLite holds it. The caller is on a row and
-    /// `index` is below the statement's column count.
+    fn row_width(&self) -> Result<u32, Error> {
+        let stmt = self.stmt.as_ptr();
+        // SAFETY: Raw owns a live statement. data_count returns zero off a row and reflects
+        // the current width even if SQLite automatically recompiled the statement on step.
+        let count = unsafe { ffi::sqlite3_data_count(stmt) };
+        u32::try_from(count).map_err(|source| Error::Range {
+            statement: self.text.copy(),
+            what: "the current row width",
+            value: i128::from(count),
+            source,
+        })
+    }
+
+    /// Column `index` of the current row as SQLite holds it.
     fn value(&self, index: u32) -> Result<RawValue<'_>, Error> {
         let at = c_int::try_from(index).map_err(|source| Error::Range {
             statement: self.text.copy(),
@@ -1373,10 +1516,16 @@ impl<'c> Raw<'c> {
             source,
         })?;
         let stmt = self.stmt.as_ptr();
-        // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
-        // `Raw::prepare`. It is on a row and `at` is below its column count: upheld by
-        // `Statement::column`, `Raw::text_at` and `Raw::integer_at`, which read only after a
-        // step gave a row, and only columns the statement has.
+        let count = self.row_width()?;
+        if index >= count {
+            return Err(Error::NoColumn {
+                statement: self.text.copy(),
+                index: idx(index),
+                width: idx(count),
+            });
+        }
+        // SAFETY: 0 <= at < count, so a row exists and the column is in bounds. Stepping,
+        // resetting or finalizing this statement requires exclusive access.
         let class = unsafe { ffi::sqlite3_column_type(stmt, at) };
         match class {
             ffi::SQLITE_NULL => Ok(RawValue::Null),
@@ -1394,22 +1543,45 @@ impl<'c> Raw<'c> {
             }
             ffi::SQLITE_TEXT => {
                 // SAFETY: `Raw::stmt` is live and on a row (the `# Invariants` of [`Raw`]);
-                // upheld above. The value is text, read as text, then its length in bytes (in
-                // that order, as SQLite documents).
-                let (data, length) = unsafe {
-                    let data = ffi::sqlite3_column_text(stmt, at);
-                    (data.cast::<u8>(), ffi::sqlite3_column_bytes(stmt, at))
-                };
-                Ok(RawValue::Text(self.bytes(data, length, "sqlite3_column_text")?))
+                // upheld above. The value is text, read as text.
+                let data = unsafe { ffi::sqlite3_column_text(stmt, at) };
+                // Even empty TEXT has a terminator. Check before the length
+                // call can retry a failed conversion and change the error.
+                if data.is_null() {
+                    return Err(self.connection.failure(
+                        "sqlite3_column_text",
+                        ffi::SQLITE_NOMEM,
+                        &self.text,
+                    ));
+                }
+                // SAFETY: The same row and column remain live and the text is already UTF-8.
+                let length = unsafe { ffi::sqlite3_column_bytes(stmt, at) };
+                // SAFETY: The UTF-8 pointer and its byte count describe the same live cell.
+                let bytes = unsafe { self.bytes(data, length, "sqlite3_column_text") }?;
+                Ok(RawValue::Text(bytes))
             }
             ffi::SQLITE_BLOB => {
                 // SAFETY: `Raw::stmt` is live and on a row (the `# Invariants` of [`Raw`]);
-                // upheld above. The value is a blob, read as one, then its length.
-                let (data, length) = unsafe {
-                    let data = ffi::sqlite3_column_blob(stmt, at);
-                    (data.cast::<u8>(), ffi::sqlite3_column_bytes(stmt, at))
-                };
-                Ok(RawValue::Blob(self.bytes(data, length, "sqlite3_column_blob")?))
+                // upheld above. The value is a blob, read as one.
+                let data = unsafe { ffi::sqlite3_column_blob(stmt, at) };
+                // A null blob pointer can also mean materialization failed.
+                // Read the live connection's error before another column call.
+                if data.is_null()
+                    // SAFETY: `Raw` borrows the open connection for the statement's lifetime.
+                    && unsafe { ffi::sqlite3_errcode(self.connection.db.as_ptr()) }
+                        == ffi::SQLITE_NOMEM
+                {
+                    return Err(self.connection.failure(
+                        "sqlite3_column_blob",
+                        ffi::SQLITE_NOMEM,
+                        &self.text,
+                    ));
+                }
+                // SAFETY: The same row and column remain live and the blob needs no conversion.
+                let length = unsafe { ffi::sqlite3_column_bytes(stmt, at) };
+                // SAFETY: The blob pointer and its byte count describe the same live cell.
+                let bytes = unsafe { self.bytes(data.cast(), length, "sqlite3_column_blob") }?;
+                Ok(RawValue::Blob(bytes))
             }
             class => Err(Error::StorageClass {
                 statement: self.text.copy(),
@@ -1420,10 +1592,27 @@ impl<'c> Raw<'c> {
     }
 
     /// The `length` bytes at `data`, which SQLite gave for a column of the current row.
-    fn bytes(&self, data: *const u8, length: c_int, call: &'static str) -> Result<&[u8], Error> {
+    ///
+    /// # Safety
+    /// For non-null `data` and positive `length`, the pointer must identify that many
+    /// initialized bytes in a single SQLite allocation for this statement's current row.
+    /// Obtain the pointer in the cell's own storage class before asking for its byte count.
+    unsafe fn bytes(
+        &self,
+        data: *const u8,
+        length: c_int,
+        call: &'static str,
+    ) -> Result<&[u8], Error> {
         let Ok(length) = usize::try_from(length) else {
             return Err(self.connection.failure(call, ffi::SQLITE_MISUSE, &self.text));
         };
+        payload_bytes(0, 0, length)?;
+        isize::try_from(length).map_err(|source| Error::Range {
+            statement: self.text.copy(),
+            what: "a column byte length",
+            value: length.widen_to::<i128>(),
+            source,
+        })?;
         if length == 0 {
             // SQLite gives a null pointer for an empty blob.
             return Ok(&[]);
@@ -1432,8 +1621,9 @@ impl<'c> Raw<'c> {
             // A null pointer for a value that is not empty is SQLite out of memory.
             return Err(self.connection.failure(call, ffi::SQLITE_NOMEM, &self.text));
         }
-        // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
-        // `Raw::prepare`. SQLite keeps these `length` bytes valid until the statement steps,
+        // SAFETY: The caller supplies one initialized cell, non-null above, aligned for u8.
+        // The byte count fits isize as checked above.
+        // SQLite keeps these `length` bytes valid until the statement steps,
         // resets or is finalized, or the column is read as another type. Stepping and resetting
         // take `&mut` of the statement and finalizing is its drop, so none happens while the
         // `&self` this slice borrows lives; and a column is only ever read in its own storage
@@ -1502,7 +1692,8 @@ impl Statement<'_> {
 
     /// Binds placeholder `k` (from 1). Text and blobs are copied by SQLite (SQLITE_TRANSIENT).
     /// The value must be of the parameter's storage, null only where it is nullable, and not a
-    /// NaN; only before the first step (after [`Statement::reset`]).
+    /// NaN; only before the first step (after [`Statement::reset`]). A failed rebind
+    /// leaves the placeholder unbound until a successful bind.
     pub fn bind(&mut self, k: u32, value: ValueRef<'_>) -> Result<(), Error> {
         if self.state != State::Ready {
             return Err(self.state_error(core::any::type_name_of_val(&Self::bind)));
@@ -1519,6 +1710,11 @@ impl Statement<'_> {
         let Some(slot) = self.slots.get(at) else {
             return Err(no_placeholder());
         };
+        let Some(bound) = self.bound.get_mut(at) else {
+            return Err(no_placeholder());
+        };
+        // SQLite may discard an old binding even when the replacement fails.
+        bound.ready = false;
         let Ok(k_c) = c_int::try_from(k) else {
             return Err(no_placeholder());
         };
@@ -1553,19 +1749,22 @@ impl Statement<'_> {
                 got: value.storage(),
             });
         }
-        if let ValueRef::Real(real) = value
-            && real.is_nan()
-        {
+        if matches!(value, ValueRef::Real(real) if real.is_nan()) {
             return Err(Error::BindNan {
                 statement: self.raw.text.copy(),
                 placeholder,
                 param: shape.name.copy(),
             });
         }
+        let bytes = match value {
+            ValueRef::Text(text) => text.len(),
+            ValueRef::Blob(blob) => blob.len(),
+            ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Boolean(_) => 0,
+        };
+        let total = payload_bytes(self.bound_bytes, bound.bytes, bytes)?;
         self.raw.bind(k_c, value)?;
-        if let Some(bound) = self.bound.get_mut(at) {
-            *bound = true;
-        }
+        self.bound_bytes = total;
+        *bound = Binding { ready: true, bytes };
         Ok(())
     }
 
@@ -1575,7 +1774,7 @@ impl Statement<'_> {
     pub fn step(&mut self) -> Result<Step, Error> {
         match self.state {
             State::Ready => {
-                if let Some(at) = self.bound.iter().position(|bound| !bound) {
+                if let Some(at) = self.bound.iter().position(|bound| !bound.ready) {
                     let param = match self.slots.get(at) {
                         Some(
                             Slot::Scalar { param }
@@ -1704,13 +1903,21 @@ impl Statement<'_> {
         // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
         // `Raw::prepare`. A reset is allowed in any state.
         let code = unsafe { ffi::sqlite3_reset(stmt) };
+        // A second SQLite call may replace the connection's diagnostic.
+        let reset_error = (code != ffi::SQLITE_OK && !failed)
+            .then(|| self.raw.connection.failure("sqlite3_reset", code, &self.raw.text));
         // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
         // `Raw::prepare`. Clearing the bindings is allowed in any state.
         let cleared = unsafe { ffi::sqlite3_clear_bindings(stmt) };
-        self.bound.fill(false);
-        self.state = State::Ready;
-        if code != ffi::SQLITE_OK && !failed {
-            return Err(self.raw.connection.failure("sqlite3_reset", code, &self.raw.text));
+        if cleared == ffi::SQLITE_OK {
+            self.bound.fill(Binding::default());
+            self.bound_bytes = 0;
+            self.state = State::Ready;
+        } else {
+            self.state = State::Failed;
+        }
+        if let Some(error) = reset_error {
+            return Err(error);
         }
         if cleared != ffi::SQLITE_OK {
             return Err(self.raw.connection.failure(
@@ -1727,21 +1934,44 @@ impl Statement<'_> {
     }
 }
 
+/// SQLite can call C memcpy even for a zero-byte copy. Give it an actual object in place
+/// of an empty slice's potentially dangling pointer, retaining the original length.
+fn input_ptr(bytes: &[u8]) -> *const u8 {
+    if bytes.is_empty() { b"\0".as_ptr() } else { bytes.as_ptr() }
+}
+
 /// `bytes` and a NUL after them, refusing a NUL among them.
-fn nul_terminated(bytes: &[u8], what: &'static str, shown: &str) -> Result<CText, Error> {
+fn nul_terminated(bytes: &[u8], what: &'static str, shown: &str) -> Result<CString, Error> {
+    if bytes.len() > MAX_SQL_BYTES {
+        return Err(Error::Limit { what, max_bytes: MAX_SQL_BYTES });
+    }
     if let Some(at) = bytes.iter().position(|byte| *byte == 0) {
         return Err(Error::Nul { what, text: Text::of(shown), at });
     }
-    let mut text = heap::list(bytes.len() + 1);
+    // The input slice fits isize, but adding the terminator can exceed Vec's limit.
+    let capacity = bytes.len().checked_add(1)
+        .ok_or(Error::Limit { what, max_bytes: MAX_SQL_BYTES })?;
+    isize::try_from(capacity).map_err(|source| Error::Range {
+        statement: Text::of(what),
+        what: "the NUL-terminated byte length",
+        value: capacity.widen_to::<i128>(),
+        source,
+    })?;
+    let mut text = heap::list(0);
+    text.try_reserve_exact(capacity).map_err(|source| Error::Buffer { what, source })?;
     text.extend_from_slice(bytes);
-    text.push(0);
-    Ok(CText { bytes: text.into_boxed_slice() })
+    CString::new(text).map_err(|error| Error::Nul {
+        what,
+        text: Text::of(shown),
+        at: error.nul_position(),
+    })
 }
 
 /// The NUL-terminated string at `text`; `None` for null.
 ///
 /// # Safety
-/// `text` is null or points at a NUL-terminated string that stays valid and unchanged for `'a`.
+/// `text` is null or points at a NUL-terminated string within one allocation, including
+/// the terminator within isize::MAX bytes. It must stay readable and unchanged for `'a`.
 unsafe fn c_text<'a>(text: *const c_char) -> Option<&'a CStr> {
     if text.is_null() {
         return None;
@@ -1757,7 +1987,7 @@ fn code_text(code: c_int) -> &'static CStr {
     // table of NUL-terminated names, valid for the program's life, as [`c_text`] asks with
     // `'static`; upheld by `ffi::sqlite3_errstr`.
     let text = unsafe { c_text::<'static>(ffi::sqlite3_errstr(code)) };
-    text.unwrap_or(c"unknown result code")
+    text.unwrap_or(UNKNOWN_RESULT_CODE_C)
 }
 
 /// `name` is `?k`: a `?` and `k` in decimal, without leading zeros.
@@ -1765,7 +1995,7 @@ fn is_placeholder(name: &[u8], k: usize) -> bool {
     let Some(digits) = name.strip_prefix(b"?") else {
         return false;
     };
-    if digits.first().is_none_or(|first| *first == b'0') {
+    if digits.first().map_or(true, |first| *first == b'0') {
         return false;
     }
     let mut value: usize = 0;
@@ -1787,8 +2017,9 @@ fn is_placeholder(name: &[u8], k: usize) -> bool {
 /// `value` written out as a [`Text`].
 fn display(value: &dyn fmt::Display) -> Text {
     let mut text = Text::empty();
-    // Writing into a `Text` does not fail.
-    let _ = fmt::Write::write_fmt(&mut text, format_args!("{value}"));
+    if fmt::Write::write_fmt(&mut text, format_args!("{value}")).is_err() {
+        return Text::of("(SQLite diagnostic formatting failed)");
+    }
     text
 }
 
@@ -1944,9 +2175,158 @@ impl fmt::Display for ColumnTypeError {
     }
 }
 
+// The driver creates at most one rollback layer, but callers can nest this enum.
+const MAX_ERROR_DEPTH: usize = 64;
+
+struct DebugError<'a>(&'a Error, usize);
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&DebugError(self, 0), f)
+    }
+}
+
+impl fmt::Debug for DebugError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.1 >= MAX_ERROR_DEPTH {
+            return f.write_str("(nested SQLite error omitted)");
+        }
+        // Match the derived representation, passing depth only through the recursive fields.
+        match self.0 {
+            Error::Limit { what, max_bytes } => f
+                .debug_struct("Limit")
+                .field("what", what)
+                .field("max_bytes", max_bytes)
+                .finish(),
+            Error::Sqlite { call, code, code_text, message, statement } => f
+                .debug_struct("Sqlite")
+                .field("call", call)
+                .field("code", code)
+                .field("code_text", code_text)
+                .field("message", message)
+                .field("statement", statement)
+                .finish(),
+            Error::Open { path, code, code_text, message } => f
+                .debug_struct("Open")
+                .field("path", path)
+                .field("code", code)
+                .field("code_text", code_text)
+                .field("message", message)
+                .finish(),
+            Error::Pragma { path, pragma, what } => f
+                .debug_struct("Pragma")
+                .field("path", path)
+                .field("pragma", pragma)
+                .field("what", what)
+                .finish(),
+            Error::Nul { what, text, at } => f
+                .debug_struct("Nul")
+                .field("what", what)
+                .field("text", text)
+                .field("at", at)
+                .finish(),
+            Error::Ddl { table, source } => f
+                .debug_struct("Ddl")
+                .field("table", table)
+                .field("source", source)
+                .finish(),
+            Error::NotUtf8 { statement, column, index, source } => f
+                .debug_struct("NotUtf8")
+                .field("statement", statement)
+                .field("column", column)
+                .field("index", index)
+                .field("source", source)
+                .finish(),
+            Error::StorageClass { statement, index, class } => f
+                .debug_struct("StorageClass")
+                .field("statement", statement)
+                .field("index", index)
+                .field("class", class)
+                .finish(),
+            Error::BindType { statement, placeholder, param, expected, got } => f
+                .debug_struct("BindType")
+                .field("statement", statement)
+                .field("placeholder", placeholder)
+                .field("param", param)
+                .field("expected", expected)
+                .field("got", got)
+                .finish(),
+            Error::BindNan { statement, placeholder, param } => f
+                .debug_struct("BindNan")
+                .field("statement", statement)
+                .field("placeholder", placeholder)
+                .field("param", param)
+                .finish(),
+            Error::NoPlaceholder { statement, placeholder, count } => f
+                .debug_struct("NoPlaceholder")
+                .field("statement", statement)
+                .field("placeholder", placeholder)
+                .field("count", count)
+                .finish(),
+            Error::NoColumn { statement, index, width } => f
+                .debug_struct("NoColumn")
+                .field("statement", statement)
+                .field("index", index)
+                .field("width", width)
+                .finish(),
+            Error::Unbound { statement, placeholder, param } => f
+                .debug_struct("Unbound")
+                .field("statement", statement)
+                .field("placeholder", placeholder)
+                .field("param", param)
+                .finish(),
+            Error::State { statement, call, state } => f
+                .debug_struct("State")
+                .field("statement", statement)
+                .field("call", call)
+                .field("state", state)
+                .finish(),
+            Error::Changes { statement, count, source } => f
+                .debug_struct("Changes")
+                .field("statement", statement)
+                .field("count", count)
+                .field("source", source)
+                .finish(),
+            Error::Range { statement, what, value, source } => f
+                .debug_struct("Range")
+                .field("statement", statement)
+                .field("what", what)
+                .field("value", value)
+                .field("source", source)
+                .finish(),
+            Error::Render(value) => f.debug_tuple("Render").field(value).finish(),
+            Error::Buffer { what, source } => f
+                .debug_struct("Buffer")
+                .field("what", what)
+                .field("source", source)
+                .finish(),
+            Error::Prepare(value) => f.debug_tuple("Prepare").field(value).finish(),
+            Error::Schema(value) => f.debug_tuple("Schema").field(value).finish(),
+            Error::ColumnType(value) => f.debug_tuple("ColumnType").field(value).finish(),
+            Error::Rollback { create, rollback } => f
+                .debug_struct("Rollback")
+                .field("create", &DebugError(create, self.1 + 1))
+                .field("rollback", &DebugError(rollback, self.1 + 1))
+                .finish(),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_at(f, 0)
+    }
+}
+
+impl Error {
+    fn fmt_at(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        if depth >= MAX_ERROR_DEPTH {
+            return f.write_str("(nested SQLite error omitted)");
+        }
         match self {
+            Error::Limit { what, max_bytes } => {
+                write!(f, "{what} exceeds the driver limit of {max_bytes} bytes")
+            }
             Error::Sqlite { call, code, code_text, message, statement } => write!(
                 f,
                 "SQLite answered `{call}` with {code} ({}): {message}; statement: `{statement}`",
@@ -1964,13 +2344,17 @@ impl fmt::Display for Error {
                 write!(f, "{what} holds a NUL byte at {at}, which a C string cannot: `{text}`")
             }
             Error::Render(message) => write!(f, "no SQLite text for the statement: {message}"),
+            Error::Buffer { what, source } => write!(f, "cannot reserve space for {what}: {source}"),
             Error::Ddl { table, source } => {
                 write!(f, "writing `create table` for `{table}` failed: {source}")
             }
-            Error::Rollback { create, rollback } => write!(
-                f,
-                "creating the tables failed ({create}), and rolling back failed too ({rollback})"
-            ),
+            Error::Rollback { create, rollback } => {
+                f.write_str("creating the tables failed (")?;
+                create.fmt_at(f, depth + 1)?;
+                f.write_str("), and rolling back failed too (")?;
+                rollback.fmt_at(f, depth + 1)?;
+                f.write_str(")")
+            }
             Error::Prepare(error) => fmt::Display::fmt(error, f),
             Error::Schema(error) => fmt::Display::fmt(error, f),
             Error::ColumnType(error) => fmt::Display::fmt(error, f),
@@ -2019,3 +2403,27 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+#[cfg(test)]
+#[test]
+fn prepare_refuses_nul_before_applying_pragma() -> Result<(), Error> {
+    let connection = Connection::open_memory()?;
+    let prefix = "pragma case_sensitive_like = off";
+    let sql = Text::of("pragma case_sensitive_like = off\0;");
+    assert!(matches!(
+        Raw::prepare(&connection, sql, 0),
+        Err(Error::Nul { at, .. }) if at == prefix.len()
+    ));
+    assert_eq!(connection.query_int(LIKE_PROBE)?, Some(0));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn failed_nested_create_preserves_caller_savepoint() -> Result<(), Error> {
+    let connection = Connection::open_memory()?;
+    connection.execute_script("savepoint outer_tx; savepoint inner_tx;")?;
+    assert!(connection.create(&Schema { tables: &[] }).is_err());
+    connection.execute_script("rollback to inner_tx; release inner_tx; release outer_tx;")?;
+    connection.create(&Schema { tables: &[] })
+}

@@ -380,11 +380,15 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
     fn seed_events(&mut self, dir: &str) -> Result<Vec<WatchChange, Alloc<'a>>, WatchError> {
         let mut events = Vec::new_in(self.alloc);
         let mut remaining = Vec::new_in(self.alloc);
+        // Leave the script intact if either allocation fails.
+        let count = self.prequeued.iter().filter(|(name, _)| *name == dir).count();
+        events.try_reserve(count).map_err(|_| WatchError::OutOfMemory)?;
+        remaining.try_reserve(self.prequeued.len() - count).map_err(|_| WatchError::OutOfMemory)?;
         for (queued_dir, change) in self.prequeued.drain(..) {
             if queued_dir == dir {
-                events.try_push(change).map_err(|_| WatchError::OutOfMemory)?;
+                events.push(change);
             } else {
-                remaining.try_push((queued_dir, change)).map_err(|_| WatchError::OutOfMemory)?;
+                remaining.push((queued_dir, change));
             }
         }
         self.prequeued = remaining;
@@ -414,14 +418,15 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
         if slot_idx >= self.max_watches {
             return Err(WatchError::TableFull { max_watches: self.max_watches });
         }
+        // The free list is empty here. Every live slot must be recyclable without allocation.
+        self.free_list.try_reserve(self.slots.len() + 1).map_err(|_| WatchError::OutOfMemory)?;
+        self.slots.try_reserve(1).map_err(|_| WatchError::OutOfMemory)?;
         let events = self.seed_events(dir)?;
         let generation = NonZeroU32::MIN;
-        self.slots
-            .try_push(WatchSlot {
-                generation,
-                state: SlotState::Live { recursive, events, head: 0 },
-            })
-            .map_err(|_| WatchError::OutOfMemory)?;
+        self.slots.push(WatchSlot {
+            generation,
+            state: SlotState::Live { recursive, events, head: 0 },
+        });
         self.live_watches = self.live_watches.saturating_add(1);
         Ok(WatchHandle::new(slot_idx, generation, self.brand))
     }
@@ -469,7 +474,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
             Some(next_gen) => {
                 entry.generation = next_gen;
                 entry.state = SlotState::Vacant;
-                let _ = self.free_list.try_push(slot);
+                self.free_list.push(slot);
             }
             None => {
                 entry.state = SlotState::Retired;
@@ -483,10 +488,10 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
 impl<'io> Handler<WatchDirReq<'io, '_>> for SimWatchHandler<'io, '_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: WatchDirReq<'io, '_>,
-        deliver: impl FnOnce(Perform<Result<WatchHandle<'io>, WatchError>>) -> Out,
+        #[blaze::consumes] request: WatchDirReq<'io, '_>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Result<WatchHandle<'io>, WatchError>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.handle_watch_dir(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -496,10 +501,10 @@ impl<'io> Handler<WatchDirReq<'io, '_>> for SimWatchHandler<'io, '_> {
 impl<'io> Handler<NextChangeReq<'io>> for SimWatchHandler<'io, '_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: NextChangeReq<'io>,
-        deliver: impl FnOnce(Perform<Result<Option<WatchChange>, WatchError>>) -> Out,
+        #[blaze::consumes] request: NextChangeReq<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Result<Option<WatchChange>, WatchError>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.handle_next_change(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -509,10 +514,16 @@ impl<'io> Handler<NextChangeReq<'io>> for SimWatchHandler<'io, '_> {
 impl<'io> Handler<UnwatchReq<'io>> for SimWatchHandler<'io, '_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn discard(&mut self, #[blaze::consumes] request: UnwatchReq<'io>) -> Result<(), Self::Error> {
+        // The request owns the watch. A stale generation has nothing left to release.
+        let _ = self.handle_unwatch(request);
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: UnwatchReq<'io>,
-        deliver: impl FnOnce(Perform<Result<(), WatchError>>) -> Out,
+        #[blaze::consumes] request: UnwatchReq<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Result<(), WatchError>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.handle_unwatch(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -522,10 +533,18 @@ impl<'io> Handler<UnwatchReq<'io>> for SimWatchHandler<'io, '_> {
 impl<'io> Handler<WatchReq<'io, '_>> for SimWatchHandler<'io, '_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn discard(&mut self, #[blaze::consumes] request: WatchReq<'io, '_>) -> Result<(), Self::Error> {
+        match request {
+            WatchReq::WatchDir(req) => self.discard(req),
+            WatchReq::NextChange(req) => self.discard(req),
+            WatchReq::Unwatch(req) => self.discard(req),
+        }
+    }
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: WatchReq<'io, '_>,
-        deliver: impl FnOnce(Perform<WatchAns<'io>>) -> Out,
+        #[blaze::consumes] request: WatchReq<'io, '_>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<WatchAns<'io>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = match request {
             WatchReq::WatchDir(req) => WatchAns::Watched(self.handle_watch_dir(req)),

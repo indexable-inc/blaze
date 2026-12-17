@@ -19,7 +19,8 @@ use core::{
     ffi::{CStr, c_char, c_void},
 };
 
-use blaze_sys::posix::thread::{self, RtldFlags};
+use blaze_sys::posix::thread;
+use crate::raw::FrameworkImage;
 
 use super::{Looked, Place, Roots, TrustError, Why};
 
@@ -43,6 +44,8 @@ const RESULT_DENY: i32 = 3;
 /// The calls, found once ([`Frameworks::get`]); each type is the symbol's as its header
 /// declares it.
 struct Frameworks {
+    /// Keep the loaded images alive for as long as their symbols.
+    _images: [FrameworkImage; 2],
     array_get_count: unsafe extern "C" fn(CfRef) -> isize,
     array_get_value_at_index: unsafe extern "C" fn(CfRef, isize) -> CfRef,
     dictionary_get_value: unsafe extern "C" fn(CfRef, CfRef) -> CfRef,
@@ -63,7 +66,7 @@ struct Frameworks {
 }
 
 // SAFETY: function pointers and the addresses of two constants the frameworks never write;
-// both frameworks stay loaded for the life of the process (never `dlclose`d).
+// the static cache owns both images for the life of the process.
 unsafe impl Send for Frameworks {}
 // SAFETY: as above.
 unsafe impl Sync for Frameworks {}
@@ -75,8 +78,10 @@ impl Frameworks {
     }
 
     fn load() -> Result<Frameworks, Looked> {
-        let cf = open(CORE_FOUNDATION, "CoreFoundation.framework")?;
-        let sec = open(SECURITY, "Security.framework")?;
+        let foundation = open(CORE_FOUNDATION, "CoreFoundation.framework")?;
+        let security = open(SECURITY, "Security.framework")?;
+        let cf = foundation.handle();
+        let sec = security.handle();
         let cfs = "CoreFoundation.framework";
         let secs = "Security.framework";
         // SAFETY: each type is the symbol's as the header declares it (the struct's doc).
@@ -98,6 +103,7 @@ impl Frameworks {
                 policy_copy_properties: symbol(sec, secs, c"SecPolicyCopyProperties")?,
                 policy_oid: symbol(sec, secs, c"kSecPolicyOid")?,
                 policy_apple_ssl: symbol(sec, secs, c"kSecPolicyAppleSSL")?,
+                _images: [security, foundation],
             })
         }
     }
@@ -120,7 +126,7 @@ impl Frameworks {
     fn bytes<'d>(&self, data: &'d Owned<'_>) -> &'d [u8] {
         // SAFETY: a live CFData, read within its length, borrowed for as long as it is held.
         unsafe {
-            let len = (self.data_get_length)(data.0).max(0) as usize;
+            let Ok(len) = usize::try_from((self.data_get_length)(data.0)) else { return &[] };
             let ptr = (self.data_get_byte_ptr)(data.0);
             if ptr.is_null() || len == 0 {
                 return &[];
@@ -141,7 +147,8 @@ struct Owned<'f>(CfRef, &'f Frameworks);
 
 impl<'f> Owned<'f> {
     fn new(frameworks: &'f Frameworks, it: CfRef) -> Option<Owned<'f>> {
-        (!it.is_null()).then_some(Owned(it, frameworks))
+        // Construct lazily: dropping an eagerly built Owned would call CFRelease(NULL).
+        (!it.is_null()).then(|| Owned(it, frameworks))
     }
 }
 
@@ -152,13 +159,8 @@ impl Drop for Owned<'_> {
     }
 }
 
-fn open(path: &'static CStr, name: &'static str) -> Result<*mut c_void, Looked> {
-    // SAFETY: a NUL-terminated path; the handle is never closed, so what it gives stays valid.
-    let handle = unsafe { thread::dlopen(path.as_ptr(), (RtldFlags::LAZY | RtldFlags::LOCAL).bits()) };
-    match handle.is_null() {
-        true => Err(Looked { place: Place::System(name), why: Why::Missing { symbol: None } }),
-        false => Ok(handle),
-    }
+fn open(path: &'static CStr, name: &'static str) -> Result<FrameworkImage, Looked> {
+    FrameworkImage::open(path).ok_or(Looked { place: Place::System(name), why: Why::Missing { symbol: None } })
 }
 
 /// # Safety
@@ -169,7 +171,7 @@ unsafe fn symbol<F: Copy>(handle: *mut c_void, framework: &'static str, name: &'
         assert!(size_of::<F>() == size_of::<*mut c_void>(), "a symbol is one address");
         assert!(align_of::<F>() == align_of::<*mut c_void>(), "a symbol has pointer alignment");
     }
-    // SAFETY: a handle `open` returned, never closed, and a NUL-terminated name.
+    // SAFETY: a live image from `open` and a NUL-terminated name.
     let found = unsafe { thread::dlsym(handle, name.as_ptr()) };
     if found.is_null() {
         let symbol = name.to_str().ok();
@@ -209,8 +211,9 @@ fn decide(f: &Frameworks, settings: CfRef, keys: &Keys<'_>) -> Option<Decision> 
         let result = unsafe {
             let number = (f.dictionary_get_value)(entry, keys.result.0);
             let mut value = RESULT_TRUST_ROOT;
-            if !number.is_null() {
-                (f.number_get_value)(number, CF_NUMBER_SINT32, (&raw mut value).cast());
+            if !number.is_null() && (f.number_get_value)(number, CF_NUMBER_SINT32, (&raw mut value).cast()) == 0 {
+                // An unrepresentable decision cannot authorize a root.
+                return Some(Decision::Deny);
             }
             value
         };
@@ -283,7 +286,7 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
             if decided.iter().any(|(it, _)| f.bytes(it) == f.bytes(&der)) {
                 continue;
             }
-            trusted += u32::from(decision == Decision::Trust);
+            trusted = trusted.saturating_add(u32::from(decision == Decision::Trust));
             decided.push((der, decision));
         }
         looked.push(Looked { place: Place::System(name), why: Why::Gave(trusted) });
@@ -313,16 +316,16 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
                 looked.push(Looked { place: place.clone(), why: Why::Over(over) });
                 return fail(looked);
             }
-            gave += 1;
+            gave = gave.saturating_add(1);
         }
     }
     looked.push(Looked { place, why: Why::Gave(gave) });
     for (der, decision) in &decided {
-        if *decision == Decision::Trust
-            && let Err(over) = roots.add(f.bytes(der))
-        {
-            looked.push(Looked { place: Place::System("the trust settings"), why: Why::Over(over) });
-            return fail(looked);
+        if *decision == Decision::Trust {
+            if let Err(over) = roots.add(f.bytes(der)) {
+                looked.push(Looked { place: Place::System("the trust settings"), why: Why::Over(over) });
+                return fail(looked);
+            }
         }
     }
     if roots.is_empty() {

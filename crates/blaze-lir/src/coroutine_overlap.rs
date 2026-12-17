@@ -27,204 +27,247 @@
 //! one field each, past the slots (a value is stored once where it is made and loaded at each
 //! use; its own life is not tracked by markers).
 
-use alloc::vec::Vec;
-use core::alloc::Allocator;
+use blaze_own::Alloc;
+use crate::GuardedVec;
 use core::cmp::Reverse;
 
-use super::{Body, CoroutineError, Plant, align_up, filled, successors};
+use super::{Body, CoroutineError, Plant, align_up, try_filled, index_word, successors, zero_words};
+use super::CoroutineError::TooLarge;
 use crate::{Block, Op, func::NONE};
 
 /// Per held block, the slots whose address may have been taken (or whose storage begun) and
 /// whose storage not ended, where the block starts and where it ends: one bit per slot of the
 /// body, `words` words per block.
-pub(super) struct Addressed<A: Allocator> {
+pub(super) struct Addressed<'s> {
     pub(super) words: usize,
-    pub(super) at_start: Vec<u64, A>,
-    pub(super) at_end: Vec<u64, A>,
+    pub(super) at_start: GuardedVec<'s, u64>,
+    pub(super) at_end: GuardedVec<'s, u64>,
 }
 
 /// The pass's may-analysis of slot storage (the module's first rule): the one place it is
 /// computed, read by `kept_slots` (which slots a suspend sees) and by [`conflicts`] (which
 /// pairs share a point).
-pub(super) fn addressed<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Addressed<A> {
+pub(super) fn addressed<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result<Addressed<'s>, CoroutineError> {
     let view = &body.view;
     let (blocks, slots) = (view.blocks(), view.slots.len());
-    let words = slots.div_ceil(64);
-    let held = |b: usize| body.in_poll[b] || body.in_drop[b];
+    let words = crate::arith::ceil_div_usize(slots, 64);
+    if body.in_poll.len() != blocks || body.in_drop.len() != blocks {
+        return Err(TooLarge);
+    }
+    let held = body.in_poll.iter().zip(body.in_drop.iter()).enumerate()
+        .filter_map(|(b, (&poll, &drop))| (poll || drop).then_some(b));
     // Per block: the slots whose last marker in it is an address or a `slot_live` (`made`),
     // or a `slot_dead` (`ended`); the slots that may be addressed where it starts and ends.
-    let mut made = filled(blocks * words, 0u64, alloc);
-    let mut ended = filled(blocks * words, 0u64, alloc);
-    let mut at_start = filled(blocks * words, 0u64, alloc);
-    let mut at_end = filled(blocks * words, 0u64, alloc);
-    for b in (0..blocks).filter(|&b| held(b)) {
-        for at in view.block(Block(b as u32)) {
+    let mut made = zero_words(blocks, words, alloc)?;
+    let mut ended = zero_words(blocks, words, alloc)?;
+    let mut at_start = zero_words(blocks, words, alloc)?;
+    let mut at_end = zero_words(blocks, words, alloc)?;
+    for b in held.clone() {
+        for at in view.block(Block(index_word(b)?)) {
             let op = view.op(at);
             if !matches!(op, Op::SlotAddr | Op::SlotLive | Op::SlotDead) {
                 continue;
             }
-            let slot = view.data[at] as usize;
+            let slot = crate::index(*view.data.get(at).ok_or(TooLarge)?);
+            if slot >= slots {
+                return Err(TooLarge);
+            }
             let (word, bit) = (b * words + slot / 64, 1u64 << (slot % 64));
+            let made = made.get_mut(word).ok_or(TooLarge)?;
+            let ended = ended.get_mut(word).ok_or(TooLarge)?;
             if op == Op::SlotDead {
-                made[word] &= !bit;
-                ended[word] |= bit;
+                *made &= !bit;
+                *ended |= bit;
             } else {
-                made[word] |= bit;
-                ended[word] &= !bit;
+                *made |= bit;
+                *ended &= !bit;
             }
         }
     }
     // The least fixed point, by a work list: a block is done again when its start grew.
-    let mut queued = filled(blocks, false, alloc);
-    let mut work = Vec::with_capacity_in(blocks, *alloc);
-    for b in (0..blocks).rev().filter(|&b| held(b)) {
-        queued[b] = true;
-        work.push(b as u32);
+    let mut queued = try_filled(blocks, false, alloc)?;
+    let mut work = crate::coroutine::try_scratch_vec(blocks, alloc)?;
+    for b in held.rev() {
+        *queued.get_mut(b).ok_or(TooLarge)? = true;
+        work.push(index_word(b)?);
     }
-    while let Some(b) = work.pop() {
-        let b = b as usize;
-        queued[b] = false;
-        for w in 0..words {
-            at_end[b * words + w] = made[b * words + w] | (at_start[b * words + w] & !ended[b * words + w]);
+    while let Some(block) = work.pop() {
+        let b = Block(block).index();
+        *queued.get_mut(b).ok_or(TooLarge)? = false;
+        let base = b * words;
+        let output = at_end.get_mut(base..base + words).ok_or(TooLarge)?;
+        for (w, out) in output.iter_mut().enumerate() {
+            let i = base + w;
+            *out = *made.get(i).ok_or(TooLarge)?
+                | (*at_start.get(i).ok_or(TooLarge)? & !*ended.get(i).ok_or(TooLarge)?);
         }
-        successors(view, view.terminator(Block(b as u32)), |to, _| {
-            let to = to.index();
-            let mut grew = false;
-            for w in 0..words {
-                let out = at_end[b * words + w];
-                let start = &mut at_start[to * words + w];
-                grew |= out & !*start != 0;
-                *start |= out;
-            }
-            if grew && !queued[to] {
-                queued[to] = true;
-                work.push(to as u32);
-            }
-        });
+        let mut valid = Some(());
+        successors(view, view.terminator(Block(block)), |to, _| {
+            valid = valid.and_then(|()| {
+                let pending = queued.get_mut(to.index())?;
+                let first = to.index() * words;
+                let input = at_start.get_mut(first..first + words)?;
+                let mut grew = false;
+                for (start, &out) in input.iter_mut().zip(output.iter()) {
+                    grew |= out & !*start != 0;
+                    *start |= out;
+                }
+                if grew && !*pending {
+                    *pending = true;
+                    work.push(to.0);
+                }
+                Some(())
+            });
+        })?;
+        valid.ok_or(TooLarge)?;
     }
-    Addressed { words, at_start, at_end }
+    Ok(Addressed { words, at_start, at_end })
 }
 
 /// Calls `f` with the index of each bit set in `bits`, rising.
-fn each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
+fn each_bit(
+    bits: &[u64],
+    mut f: impl FnMut(usize) -> Result<(), CoroutineError>,
+) -> Result<(), CoroutineError> {
     for (w, &word) in bits.iter().enumerate() {
         let mut rest = word;
         while rest != 0 {
-            f(w * 64 + rest.trailing_zeros() as usize);
+            let bit = crate::index(rest.trailing_zeros());
+            f(w * 64 + bit)?;
             rest &= rest - 1;
         }
     }
+    Ok(())
 }
 
 /// The conflict matrix of the kept slots (those `kept` marks, numbered by rising slot): row
-/// `i` (`kept_count.div_ceil(64)` words) holds bit `j` when some instruction of a held block
+/// `i` (`ceil(kept_count / 64)` words) holds bit `j` when some instruction of a held block
 /// has both storage-live. A row may hold its own bit; [`offsets`] ignores it.
-pub(super) fn conflicts<A: Allocator + Copy>(
-    body: &Body<'_, A>,
-    live: &Addressed<A>,
+pub(super) fn conflicts<'s>(
+    body: &Body<'_, 's>,
+    live: &Addressed<'s>,
     kept: &[bool],
     plant: Plant,
-    alloc: &A,
-) -> Vec<u64, A> {
+    alloc: Alloc<'s>,
+) -> Result<GuardedVec<'s, u64>, CoroutineError> {
     let view = &body.view;
-    let mut ordinal = filled(kept.len(), NONE, alloc);
+    let mut ordinal = try_filled(kept.len(), NONE, alloc)?;
     let mut n = 0usize;
-    for (slot, &keep) in kept.iter().enumerate() {
+    for (slot, &keep) in ordinal.iter_mut().zip(kept) {
         if keep {
-            ordinal[slot] = n as u32;
+            *slot = index_word(n)?;
             n += 1;
         }
     }
-    let rw = n.div_ceil(64);
-    let mut matrix = filled(n * rw, 0u64, alloc);
+    let rw = crate::arith::ceil_div_usize(n, 64);
+    let mut matrix = zero_words(n, rw, alloc)?;
     // Planted (test builds only): every pair conflicts, so no two kept slots share bytes.
     if cfg!(test) && plant == Plant::NoOverlap {
         for i in 0..n {
             for j in 0..n {
-                matrix[i * rw + j / 64] |= 1u64 << (j % 64);
+                *matrix.get_mut(i * rw + j / 64).ok_or(TooLarge)? |= 1u64 << (j % 64);
             }
         }
-        return matrix;
+        return Ok(matrix);
     }
     // Planted (test builds only): no pair conflicts, so every kept slot starts at one offset.
     if cfg!(test) && plant == Plant::OverlapConflicting {
-        return matrix;
+        return Ok(matrix);
     }
     if n == 0 {
-        return matrix;
+        return Ok(matrix);
     }
     let words = live.words;
-    let mut cur = filled(rw, 0u64, alloc);
-    for b in (0..view.blocks()).filter(|&b| body.in_poll[b] || body.in_drop[b]) {
+    let mut cur = zero_words(1, rw, alloc)?;
+    for b in 0..view.blocks() {
+        if !*body.in_poll.get(b).ok_or(TooLarge)? && !*body.in_drop.get(b).ok_or(TooLarge)? {
+            continue;
+        }
         cur.fill(0);
-        each_bit(&live.at_start[b * words..(b + 1) * words], |slot| {
-            let i = ordinal[slot];
+        let start = live.at_start.get(b * words..(b + 1) * words).ok_or(TooLarge)?;
+        each_bit(start, |slot| {
+            let i = *ordinal.get(slot).ok_or(TooLarge)?;
             if i != NONE {
-                cur[i as usize / 64] |= 1u64 << (i % 64);
+                let word = crate::index(i / 64);
+                *cur.get_mut(word).ok_or(TooLarge)? |= 1u64 << (i % 64);
             }
-        });
+            Ok(())
+        })?;
         // Every pair live where the block starts conflicts (a join of two paths, each
         // making one of them live, is such a point).
         each_bit(&cur, |i| {
-            for w in 0..rw {
-                matrix[i * rw + w] |= cur[w];
+            for (w, &bits) in cur.iter().enumerate() {
+                *matrix.get_mut(i * rw + w).ok_or(TooLarge)? |= bits;
             }
-        });
-        for at in view.block(Block(b as u32)) {
+            Ok(())
+        })?;
+        for at in view.block(Block(index_word(b)?)) {
             let op = view.op(at);
             if !matches!(op, Op::SlotAddr | Op::SlotLive | Op::SlotDead) {
                 continue;
             }
-            let i = ordinal[view.data[at] as usize];
+            let slot = crate::index(*view.data.get(at).ok_or(TooLarge)?);
+            let i = *ordinal.get(slot).ok_or(TooLarge)?;
             if i == NONE {
                 continue;
             }
-            let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+            let i = crate::index(i);
+            let (word, bit) = (i / 64, 1u64 << (i % 64));
+            let current = cur.get_mut(word).ok_or(TooLarge)?;
             if op == Op::SlotDead {
-                cur[word] &= !bit;
+                *current &= !bit;
                 continue;
             }
-            if cur[word] & bit != 0 {
+            if *current & bit != 0 {
                 continue;
             }
-            cur[word] |= bit;
+            *current |= bit;
             // Slot `i` begins here: it conflicts with every slot live here, both ways.
-            let row = i as usize * rw;
-            for w in 0..rw {
-                matrix[row + w] |= cur[w];
+            let row = i * rw;
+            for (w, &bits) in cur.iter().enumerate() {
+                *matrix.get_mut(row + w).ok_or(TooLarge)? |= bits;
             }
-            each_bit(&cur, |j| matrix[j * rw + word] |= bit);
+            each_bit(&cur, |j| {
+                *matrix.get_mut(j * rw + word).ok_or(TooLarge)? |= bit;
+                Ok(())
+            })?;
         }
     }
-    matrix
+    Ok(matrix)
 }
 
 /// The offset of each kept slot (`sizes[i]` its size and the log2 of its alignment, in the
 /// numbering of [`conflicts`]), every one at or past `start`: greedy by falling size then
 /// index, each at the lowest aligned offset overlapping no conflicting slot placed before it.
 /// Refused: an end past what a 32-bit offset names.
-pub(super) fn offsets<A: Allocator + Copy>(
+pub(super) fn offsets<'s>(
     sizes: &[(u32, u8)],
     conflicts: &[u64],
     start: u32,
-    alloc: &A,
-) -> Result<Vec<u32, A>, CoroutineError> {
+    alloc: Alloc<'s>,
+) -> Result<GuardedVec<'s, u32>, CoroutineError> {
     let n = sizes.len();
-    let rw = n.div_ceil(64);
-    let mut order = Vec::with_capacity_in(n, *alloc);
-    order.extend(0..n);
-    order.sort_unstable_by_key(|&i| (Reverse(sizes[i].0), i));
-    let mut offset = filled(n, 0u32, alloc);
-    let mut placed = filled(n, false, alloc);
+    let rw = crate::arith::ceil_div_usize(n, 64);
+    if conflicts.len() != n.checked_mul(rw).ok_or(TooLarge)? {
+        return Err(TooLarge);
+    }
+    let mut order = crate::coroutine::try_scratch_vec(n, alloc)?;
+    order.extend_from_iter(sizes.iter().copied().enumerate());
+    order.sort_unstable_by_key(|&(i, (size, _))| (Reverse(size), i));
+    let mut offset = try_filled(n, 0u32, alloc)?;
+    let mut placed = try_filled(n, false, alloc)?;
     // The placed slots `i` conflicts with, as byte ranges, by rising start.
-    let mut taken: Vec<(u64, u64), A> = Vec::with_capacity_in(n, *alloc);
-    for &i in order.iter() {
-        let (size, align) = sizes[i];
+    let mut taken: GuardedVec<'s, (u64, u64)> = crate::coroutine::try_scratch_vec(n, alloc)?;
+    for &(i, (size, align)) in order.iter() {
+        if align >= 32 {
+            return Err(TooLarge);
+        }
         taken.clear();
-        for j in 0..n {
-            if j != i && placed[j] && conflicts[i * rw + j / 64] & (1u64 << (j % 64)) != 0 {
-                let at = u64::from(offset[j]);
-                taken.push((at, at + u64::from(sizes[j].0)));
+        let row = conflicts.get(i * rw..(i + 1) * rw).ok_or(TooLarge)?;
+        for (j, (&done, &(other_size, _))) in placed.iter().zip(sizes).enumerate() {
+            if j != i && done && *row.get(j / 64).ok_or(TooLarge)? & (1u64 << (j % 64)) != 0 {
+                let at = u64::from(*offset.get(j).ok_or(TooLarge)?);
+                taken.push((at, at + u64::from(other_size)));
             }
         }
         taken.sort_unstable();
@@ -242,8 +285,8 @@ pub(super) fn offsets<A: Allocator + Copy>(
         if end > u64::from(u32::MAX) {
             return Err(CoroutineError::TooLarge);
         }
-        offset[i] = at as u32;
-        placed[i] = true;
+        *offset.get_mut(i).ok_or(TooLarge)? = match u32::try_from(at) { Ok(value) => value, Err(_) => return Err(TooLarge) };
+        *placed.get_mut(i).ok_or(TooLarge)? = true;
     }
     Ok(offset)
 }

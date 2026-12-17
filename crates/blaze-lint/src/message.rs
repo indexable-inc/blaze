@@ -3,6 +3,7 @@
 
 use blaze_text::{Put, Writes};
 
+use crate::rules::ad_hoc_const_or_safe_prefix::strip_safe_prefix;
 use crate::{Arg, Finding, Findings, RuleSet, Template};
 
 /// Writes `finding`'s message to `out`. `item` is the text of the item it was found in (its
@@ -10,42 +11,51 @@ use crate::{Arg, Finding, Findings, RuleSet, Template};
 pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Findings<'_>, finding: &Finding, out: &mut P) {
     let args = findings.args_of(finding);
     let span = |at: usize| match args.get(at) {
-        Some(Arg::Span(span)) if span.end as usize <= item.len() && span.start <= span.end => Some(span.of(item)),
-        _ => None,
+        Some(Arg::Span(span)) if crate::index(span.end) <= item.len() && span.start <= span.end => Some(span.of(item)),
+        Some(Arg::Span(_) | Arg::Int(_) | Arg::Text(_)) | None => None,
     };
     let row = |at: usize| match args.get(at) {
-        Some(Arg::Int(row)) => rules.renames().get(*row as usize),
-        _ => None,
+        Some(Arg::Int(row)) => rules.renames().get(crate::index(*row)),
+        Some(Arg::Span(_) | Arg::Text(_)) | None => None,
     };
     let range = finding.range.of(item);
     // A sequence's row: what to write instead of it.
     let instead = || match args.first() {
-        Some(Arg::Int(row)) => crate::sequences::SEQS.get(*row as usize).map_or("?", |seq| seq.instead),
-        _ => "?",
+        Some(Arg::Int(row)) => crate::sequences::SEQS.get(crate::index(*row)).map_or("?", |seq| seq.instead),
+        Some(Arg::Span(_) | Arg::Text(_)) | None => "?",
     };
     match finding.template {
+        Template::EagerOkOrConstruct => {
+            out.str("`.ok_or(...)` evaluates its argument even on `Some`. ");
+            out.str("Use `.ok_or_else(|| ...)` if the work can wait until `None`");
+        }
+        Template::LargeResultErr => {
+            out.str("`").str(range).str("` may make every result large. Check for payloads over 64 bytes, ");
+            out.str("multiple inline errors, or an inline cause of unknown size. ");
+            out.str("Consider a smaller error type or move large, rarely used fields into `Box<...>`");
+        }
         Template::CastToInt => {
             out.str("`").str(range).str("`: a bare cast to `").str(span(0).unwrap_or("?"));
             out.str("` can truncate or wrap; convert with `from`, `try_from` or a named truncation");
         }
         Template::CloneHandle => {
-            out.str("clone of a refcounted handle: say so with `.local_share()` (for `Rc`) or `.share()` (for `Arc`)");
+            out.str("clone of a refcounted handle: use `.share()` for capability `Rc` or `Arc`");
         }
         Template::CloneErrorPath => {
             out.str("clone on the error path");
         }
         Template::CloneDeep => {
-            out.str("clone that copies an allocation: borrow, move, or name the allocator with `.clone_in(alloc)`");
+            out.str("clone that copies an allocation: borrow, move, or use `.clone_in()` on a capability vector with `using alloc: Alloc<'_>`");
         }
         Template::CloneUnknown => {
             out.str("clone of unknown kind: say what it copies with `// clone: <why>` above it");
         }
         Template::AllocGlobal => {
-            out.str("`Global` names the global heap: take the caller's allocator");
+            out.str("`Global` names the global heap: take `using alloc: Alloc<'_>`");
         }
         Template::AllocSignature => {
             out.str("signature fixes its caller's allocator with `").str(span(0).unwrap_or("?"));
-            out.str("`: take an allocator parameter");
+            out.str("`: use a `bstd::cap` collection with `using alloc: Alloc<'_>`");
         }
         Template::AllocComment => {
             out.str("an `// alloc:` hatch: name the allocator in code instead");
@@ -81,7 +91,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str(" is ambient: use the bstd or blaze-own form");
         }
         Template::AmbientCollection => {
-            out.str("`").str(range).str("` allocates in the global heap: use blaze-own's, in a named allocator");
+            out.str("`").str(range).str("` allocates in the global heap: use `bstd::cap` collections with `using alloc: Alloc<'_>`");
         }
         Template::UnsafeNoComment => {
             out.str("`unsafe` with no `// SAFETY:` comment above it stating what it assumes");
@@ -106,8 +116,10 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         Template::HeapReach => {
             out.str("`").str(range).str("` reaches for the process's heap: take ").str(instead());
         }
-        Template::HeapConstructor | Template::HeapMacro | Template::HeapMethod => {
-            // Text cannot see which `Vec` or which receiver this is: the finding says so.
+        Template::HeapConstructor => {
+            out.str("`").str(range).str("` may use the global heap. Use `blaze_own::cap::{Vec, String, Box}` or `bstd::cap::{Map, Set}` with `using alloc: Alloc<'_>` and `DropWith<Alloc<'_>>` for teardown.");
+        }
+        Template::HeapMacro | Template::HeapMethod => {
             out.str("`").str(range).str("` allocates in the global heap if it is std's: use ").str(instead());
         }
         Template::Async => {
@@ -139,10 +151,10 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("`loop` with no `break`, `return` or `?`: bound it (a count, a deadline) or say what ends it");
         }
         Template::HasherStd => {
-            out.str("`").str(range).str("` is std's or hashbrown's table or hasher, its hasher not written: use ").str(instead());
+            out.str("`").str(range).str("` leaves the hashing policy implicit. Use ").str(instead());
         }
         Template::HasherDefault => {
-            out.str("`").str(range).str("` builds its hasher from `Default` (D125): write it, ").str(instead());
+            out.str("`").str(range).str("` builds its hasher from `Default`. Choose it explicitly with ").str(instead());
         }
         Template::StaticThreadLocal | Template::StaticMut => {
             out.str("`").str(range).str("` is state the process keeps with no owner (D170 C3): pass it in as a value its caller owns");
@@ -211,13 +223,15 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("`").str(range).str("` defines a proc macro: under Blaze, prefer `bstd::comptime` reflection (`#[cfg(blaze)] comptime fn`) to avoid proc-macro build overhead");
         }
         Template::DoubleIndirectionArc => {
-            let replacement = match span(0) {
-                Some("String") => "`blaze_own::ThinStr`",
-                Some("Vec") => "`blaze_own::ThinArc`",
-                _ => "`blaze_own::ThinArc` / `blaze_own::ThinStr`",
+            let replacement = if span(0) == Some("String") {
+                "`bstd::cap::ThinStr`"
+            } else if span(0) == Some("Vec") {
+                "`bstd::cap::ThinArcSlice`"
+            } else {
+                "`bstd::cap::ThinArcSlice` / `bstd::cap::ThinStr`"
             };
             out.str("`").str(range).str("` causes double heap indirection: use ").str(replacement);
-            out.str(" (single 8-byte thin pointer + single allocation)");
+            out.str(" (single thin pointer + single allocation)");
         }
         Template::RawSandboxExec => {
             out.str("raw ").str(range).str(" process spawn outside `bstd::procs::hermetic`: use `bstd::procs::hermetic::Hermetic` for cross-platform macOS Seatbelt and Linux Landlock/seccomp from one sans-IO `Plan`");
@@ -247,7 +261,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         }
         Template::MagicSliceBytes => {
             out.str("magic byte-slice length in `").str(range)
-                .str("`: derive it from `core::mem::size_of::<T>()`, a named `const`, or use `split_first_chunk` / a typed reader");
+                .str("`: derive it from `core::mem::size_of::<T>()`, a named `const`, or use a typed reader");
         }
         Template::MagicSliceRange => {
             out.str("magic slice range `").str(range)
@@ -290,7 +304,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("variable `").str(span(0).unwrap_or(range)).str("` does not need to be mutable: remove `mut` (`blaze check --fix`)");
         }
         Template::HeapLeak => {
-            out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `blaze_own::ArenaBase`/`Ref32` for intentional long-lived arena state");
+            out.str("`").str(range).str("` leaks allocations: use `DropWith<Alloc<'_>>` for capability containers or borrow arena data for the arena's lifetime");
         }
         Template::ParallelVecs => {
             out.str("3+ adjacent `Vec` columns in `").str(range)
@@ -298,14 +312,14 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         }
         Template::LinearShiftInLoop => {
             out.str("`").str(range)
-                .str("` performs an `O(N)` shift inside a loop (`O(N²)` total): prefer `push` + sort + dedup, `remove_swap`, a `VecDeque`, or a `Map`/`Set` or dense `Id`-indexed table (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+                .str("` performs an `O(N)` shift inside a loop (`O(N²)` total): prefer `push` + sort + dedup, `remove_swap`, a `VecDeque`, or a `Map`/`Set` or dense `Id`-indexed table");
         }
         Template::LinearScanInLoop => {
             out.str("`").str(range)
-                .str("` performs an `O(N)` linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, a dense `Id`-indexed table, or `push` + sort + dedup (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+                .str("` performs an `O(N)` linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, a dense `Id`-indexed table, or `push` + sort + dedup");
         }
         Template::ConstantTimeDiv => {
-            out.str("`").str(range).str("` performs variable-latency division/remainder in a `constant_time` scope (KyberSlash timing hazard): replace with constant-time Barrett/Montgomery multiplication, or annotate public-only divisors with `#[expect(blaze::constant_time, reason = \"..\")]`");
+            out.str("`").str(range).str("` performs variable-latency division/remainder in a `constant_time` scope (KyberSlash timing hazard): replace with constant-time Barrett/Montgomery multiplication");
         }
         Template::UnprovenUnsafe => match args.first() {
             Some(Arg::Int(1)) => {
@@ -314,17 +328,17 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             Some(Arg::Int(2)) => {
                 out.str("`unsafe impl` has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`) or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
             }
-            _ => {
+            Some(Arg::Int(_) | Arg::Span(_) | Arg::Text(_)) | None => {
                 out.str("`unsafe` block has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`), a refinement contract, or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
             }
         },
         Template::InterleavedBumpVecPush => {
             out.str("loop `").str(range)
-                .str("` pushes into >= 2 un-preallocated collections backed by the same bump arena, causing geometric bump-arena leaks on reallocation: preallocate with `with_capacity` / `with_capacity_in` / `reserve` before the loop, or separate arenas (`#[expect(blaze::interleaved_bump_vec_push, reason = \"...\")]` to justify)");
+                .str("` grows multiple collections. On a shared bump arena, interleaved growth can strand old buffers. Use `with_capacity` or `reserve` before the loop under `using alloc: Alloc<'_>`");
         }
         Template::QuadraticLoopOp => {
             out.str("`").str(range)
-                .str("` performs an `O(N)` collection shift or linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, dense `Id`-indexed table, `remove_swap`, or `push` + sort (`#[expect(blaze::quadratic_loop_op, reason = \"...\")]` if N is bounded)");
+                .str("` performs an `O(N)` collection shift or linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, dense `Id`-indexed table, `remove_swap`, or `push` + sort");
         }
         Template::MaxComplexityDepth => {
             out.str("loop `").str(range)
@@ -342,7 +356,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             let names = || {
                 args.iter().filter_map(|arg| match arg {
                     Arg::Text(run) => Some(findings.text_in(*run)),
-                    _ => None,
+                    Arg::Span(_) | Arg::Int(_) => None,
                 })
             };
             out.str("`").str(range).str("` is the number of variants of ");
@@ -367,12 +381,12 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                 Some(Arg::Int(crate::variants::UNTYPED)) => {
                     out.str(" (not fixed: the type here is not known to be `usize`, which the call returns)");
                 }
-                _ => {}
+                Some(Arg::Int(_) | Arg::Span(_) | Arg::Text(_)) | None => {}
             }
         }
         Template::PreferBstdBattery => match args.first() {
             Some(Arg::Int(idx)) => {
-                match blaze_lint_defs::batteries::BATTERY_REPLACEMENTS.get(*idx as usize) {
+                match blaze_lint_defs::batteries::BATTERY_REPLACEMENTS.get(crate::index(*idx)) {
                     Some(b) => {
                         out.str("third-party crate `")
                             .str(b.external_crate)
@@ -381,8 +395,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                             .str("` (leaf `")
                             .str(b.leaf_crate)
                             .str("`): ")
-                            .str(b.note)
-                            .str(" — drops crates.io supply-chain risk without leaving `std`");
+                            .str(b.note);
                     }
                     None => {
                         out.str("third-party crate `")
@@ -391,15 +404,65 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                     }
                 }
             }
-            _ => {
+            Some(Arg::Span(_) | Arg::Text(_)) | None => {
                 out.str("third-party crate `")
                     .str(range)
                     .str("` can be replaced with an audited built-in `bstd` battery");
             }
         },
+        Template::UnsafeDisallowed => {
+            out.str("`").str(range).str("`");
+        }
         // A module rule's (rules.rs): its kind's words.
-        module => match crate::rules::by_template(module) {
-            Some(module) => crate::rules::show(module, range, args, out),
+        Template::DiscardedError | Template::PathBySpelling | Template::HostTargetFact | Template::CapabilityShadowed
+        | Template::CoreAssertEq | Template::QueryOption | Template::ThreadBoundCache | Template::FreestandingBound
+        | Template::RawKeyBytes | Template::FmtIdiom | Template::StringDispatch | Template::ParallelSameKeyMaps
+        | Template::ParallelBuckets | Template::NoExpectTooManyArgs | Template::SharedLock | Template::AllocInLoop
+        | Template::PointerChasingCollection | Template::CloneInLoop | Template::IndexedSliceLoop | Template::ZipTruncating
+        | Template::CompileInLoop | Template::CollectThenIter | Template::SequentialFloatAccum
+        | Template::AssertInsteadOfRefinement | Template::RawThreadMath | Template::BranchDivergentInnerLoop
+        | Template::DynDispatchInHotLoop | Template::AosHotTraversal | Template::VerifiedByConstruction
+        | Template::ManualWireCodec | Template::ManualStateMachine | Template::ManualCapThreading
+        | Template::NonLinearTransfer | Template::ManualAnyAllFind | Template::ManualMapFilterPush
+        | Template::ManualFoldReduce | Template::TempVecBetweenLoops | Template::ImpureCombinatorCapture
+        | Template::ManualOptionResultCombinator | Template::PreferExpectOverAllow | Template::SwallowedErrorCause
+        | Template::BlazeEditionForget | Template::BlazeEditionProcMacro | Template::BlazeEditionMacroRules
+        | Template::BlazeEditionDerefImpl | Template::BlazeEditionManualFuture | Template::BlazeEditionAsCast
+        | Template::DuplicateContainer | Template::ChainedStrMatch | Template::RedundantAutoDerive
+        | Template::SilentStoreErrorDrop | Template::IncompleteKeyHashDestructure | Template::LossyMapErr
+        | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
+        | Template::NestedLinearScan
+        | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
+        | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
+        | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
+        | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault
+        | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult
+        | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition
+        | Template::GlobImport | Template::LegacyEffectAttr | Template::ReversedSyntaxSugar
+        | Template::AmbiguousPositionalArgs | Template::UncheckedIntArith
+        | Template::LegacyContainerWrapper | Template::AsyncAwaitInEdition
+        | Template::LegacyProofSyntax | Template::AdHocConstOrSafePrefix => match crate::rules::by_template(finding.template) {
+            Some(module) => {
+                crate::rules::show(module, range, args, out);
+                if finding.template == Template::AdHocConstOrSafePrefix {
+                    // Updating references and checking for name collisions requires resolution.
+                    let name = range.strip_prefix("r#").or_else(|| range.strip_prefix("k#")).unwrap_or(range);
+                    let mut short = name.strip_prefix("const_").unwrap_or(name);
+                    while let Some(rest) = strip_safe_prefix(short) {
+                        short = rest;
+                    }
+                    if short != name && short != "Self" && !short.is_empty() {
+                        out.str(" Rename the declaration and its uses to `").str(short).str("`.");
+                    }
+                }
+                if finding.template == Template::AmbiguousPositionalArgs {
+                    if let Some(edit) = findings.fixes_of(finding).first()
+                        .and_then(|fix| findings.edits_of(fix).first())
+                    {
+                        out.str(" Write `").str(findings.text_of(edit)).str(range).str("`.");
+                    }
+                }
+            }
             None => {
                 out.str("`").str(range).str("`");
             }

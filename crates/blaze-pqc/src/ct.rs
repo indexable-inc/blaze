@@ -1,6 +1,6 @@
 //! Type-level Information-Flow Control (IFC) and constant-time cryptographic primitives.
 //!
-//! Pure `#![no_std]`, zero `unsafe`, zero heap allocation, zero panicking indexing, zero integer
+//! Pure `#![no_std]`, zero heap allocation, zero panicking indexing, zero integer
 //! narrowing `as` casts, zero secret-dependent branches, and zero secret-indexed lookups.
 //!
 //! # Security Model
@@ -12,8 +12,9 @@
 //!   `PartialOrd`, `Ord`, `Div`, `Rem`, `Index`, `Display`, and transparent `Debug` (formatting
 //!   as `"Secret([REDACTED])"`). Secret data can only flow through constant-time operations or
 //!   leave via the explicit [`Secret::declassify_public`] boundary.
-//! - Every mask construction and memory zeroization passes through [`core::hint::black_box`] so
-//!   optimizing passes cannot re-introduce secret-dependent branches or elide secret wipes.
+//! - Mask construction and comparison use [`core::hint::black_box`] as a best-effort barrier.
+//!   Timing still depends on the target and generated code. Wipes use a volatile store per
+//!   element followed by a compiler fence. They cover only the supplied storage.
 
 use core::fmt;
 use core::hint::black_box;
@@ -92,7 +93,11 @@ impl Choice {
     }
 }
 
-redacted_debug!(Choice);
+impl core::fmt::Debug for Choice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Choice([REDACTED])")
+    }
+}
 
 /// Values that support branchless constant-time selection inside [`Secret<T>`].
 pub trait CtSelectable: Sized {
@@ -102,9 +107,11 @@ pub trait CtSelectable: Sized {
 
 impl<const N: usize> CtSelectable for [u8; N] {
     #[inline]
-    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+    fn ct_select(cond: Choice, mut if_true: Self, mut if_false: Self) -> Self {
         let mut out = [0u8; N];
         cond.select_bytes(&if_true, &if_false, &mut out);
+        zeroize_bytes(&mut if_true);
+        zeroize_bytes(&mut if_false);
         out
     }
 }
@@ -124,109 +131,393 @@ pub trait CtInt: Copy {
 }
 
 // The top bit of a double-width wrapping difference is the unsigned borrow.
-macro_rules! ct_int {
-    ($word:ident, $wide:ident, $nz:ident, $eq:ident, $lt:ident, $gt:ident, $mask:ident, $select:ident) => {
-        impl Choice {
-            /// Returns `Choice::TRUE` iff `x != 0`, without branching.
-            #[inline]
-            #[must_use]
-            pub fn $nz(x: $word) -> Self {
-                let x = black_box(x);
-                let [bit, ..] = ((x | x.wrapping_neg()) >> ($word::BITS - 1)).to_le_bytes();
-                Self(black_box(bit))
-            }
+impl Choice {
+    /// Returns `Choice::TRUE` iff `x != 0`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u8_nz(x: u8) -> Self {
+        let x = black_box(x);
+        let [bit, ..] = ((x | x.wrapping_neg()) >> (u8::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
 
-            /// Returns `Choice::TRUE` iff `a == b`, without branching.
-            #[inline]
-            #[must_use]
-            pub fn $eq(a: $word, b: $word) -> Self {
-                Self::$nz(a ^ b).not()
-            }
+    /// Returns `Choice::TRUE` iff `a == b`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u8_eq(a: u8, b: u8) -> Self {
+        Self::from_u8_nz(a ^ b).not()
+    }
 
-            /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
-            #[inline]
-            #[must_use]
-            pub fn $lt(a: $word, b: $word) -> Self {
-                let diff = $wide::from(black_box(a)).wrapping_sub($wide::from(black_box(b)));
-                let [bit, ..] = (diff >> ($wide::BITS - 1)).to_le_bytes();
-                Self(black_box(bit))
-            }
+    /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u8_lt(a: u8, b: u8) -> Self {
+        let diff = u16::from(black_box(a)).wrapping_sub(u16::from(black_box(b)));
+        let [bit, ..] = (diff >> (u16::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
 
-            /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
-            #[inline]
-            #[must_use]
-            pub fn $gt(a: $word, b: $word) -> Self {
-                Self::$lt(b, a)
-            }
+    /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u8_gt(a: u8, b: u8) -> Self {
+        Self::from_u8_lt(b, a)
+    }
 
-            /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
-            #[inline]
-            #[must_use]
-            pub fn $mask(self) -> $word {
-                black_box($word::MIN.wrapping_sub($word::from(black_box(self.0))))
-            }
+    /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
+    #[inline]
+    #[must_use]
+    pub fn mask_u8(self) -> u8 {
+        black_box(u8::MIN.wrapping_sub(u8::from(black_box(self.0))))
+    }
 
-            /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
-            #[inline]
-            #[must_use]
-            pub fn $select(self, if_true: $word, if_false: $word) -> $word {
-                let m = self.$mask();
-                (if_true & m) | (if_false & !m)
-            }
-        }
-
-        impl CtSelectable for $word {
-            #[inline]
-            fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
-                cond.$select(if_true, if_false)
-            }
-        }
-
-        impl CtInt for $word {
-            #[inline]
-            fn ct_add(self, rhs: Self) -> Self {
-                self.wrapping_add(rhs)
-            }
-            #[inline]
-            fn ct_sub(self, rhs: Self) -> Self {
-                self.wrapping_sub(rhs)
-            }
-            #[inline]
-            fn ct_mul(self, rhs: Self) -> Self {
-                self.wrapping_mul(rhs)
-            }
-            #[inline]
-            fn ct_bitand(self, rhs: Self) -> Self {
-                self & rhs
-            }
-            #[inline]
-            fn ct_bitor(self, rhs: Self) -> Self {
-                self | rhs
-            }
-            #[inline]
-            fn ct_bitxor(self, rhs: Self) -> Self {
-                self ^ rhs
-            }
-            #[inline]
-            fn ct_eq(self, rhs: Self) -> Choice {
-                Choice::$eq(self, rhs)
-            }
-            #[inline]
-            fn ct_lt(self, rhs: Self) -> Choice {
-                Choice::$lt(self, rhs)
-            }
-            #[inline]
-            fn ct_gt(self, rhs: Self) -> Choice {
-                Choice::$gt(self, rhs)
-            }
-        }
-    };
+    /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
+    #[inline]
+    #[must_use]
+    pub fn select_u8(self, if_true: u8, if_false: u8) -> u8 {
+        let m = self.mask_u8();
+        // Mirror ct_select_bytes: obscure the relation between the masks.
+        let inv = black_box(!m);
+        (if_true & m) | (if_false & inv)
+    }
 }
 
-ct_int!(u8, u16, from_u8_nz, from_u8_eq, from_u8_lt, from_u8_gt, mask_u8, select_u8);
-ct_int!(u16, u32, from_u16_nz, from_u16_eq, from_u16_lt, from_u16_gt, mask_u16, select_u16);
-ct_int!(u32, u64, from_u32_nz, from_u32_eq, from_u32_lt, from_u32_gt, mask_u32, select_u32);
-ct_int!(u64, u128, from_u64_nz, from_u64_eq, from_u64_lt, from_u64_gt, mask_u64, select_u64);
+impl CtSelectable for u8 {
+    #[inline]
+    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        cond.select_u8(if_true, if_false)
+    }
+}
+
+impl CtInt for u8 {
+    #[inline]
+    fn ct_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[inline]
+    fn ct_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+    #[inline]
+    fn ct_mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+    #[inline]
+    fn ct_bitand(self, rhs: Self) -> Self {
+        self & rhs
+    }
+    #[inline]
+    fn ct_bitor(self, rhs: Self) -> Self {
+        self | rhs
+    }
+    #[inline]
+    fn ct_bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> Choice {
+        Choice::from_u8_eq(self, rhs)
+    }
+    #[inline]
+    fn ct_lt(self, rhs: Self) -> Choice {
+        Choice::from_u8_lt(self, rhs)
+    }
+    #[inline]
+    fn ct_gt(self, rhs: Self) -> Choice {
+        Choice::from_u8_gt(self, rhs)
+    }
+}
+
+impl Choice {
+    /// Returns `Choice::TRUE` iff `x != 0`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u16_nz(x: u16) -> Self {
+        let x = black_box(x);
+        let [bit, ..] = ((x | x.wrapping_neg()) >> (u16::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a == b`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u16_eq(a: u16, b: u16) -> Self {
+        Self::from_u16_nz(a ^ b).not()
+    }
+
+    /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u16_lt(a: u16, b: u16) -> Self {
+        let diff = u32::from(black_box(a)).wrapping_sub(u32::from(black_box(b)));
+        let [bit, ..] = (diff >> (u32::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u16_gt(a: u16, b: u16) -> Self {
+        Self::from_u16_lt(b, a)
+    }
+
+    /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
+    #[inline]
+    #[must_use]
+    pub fn mask_u16(self) -> u16 {
+        black_box(u16::MIN.wrapping_sub(u16::from(black_box(self.0))))
+    }
+
+    /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
+    #[inline]
+    #[must_use]
+    pub fn select_u16(self, if_true: u16, if_false: u16) -> u16 {
+        let m = self.mask_u16();
+        // Mirror ct_select_bytes: obscure the relation between the masks.
+        let inv = black_box(!m);
+        (if_true & m) | (if_false & inv)
+    }
+}
+
+impl CtSelectable for u16 {
+    #[inline]
+    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        cond.select_u16(if_true, if_false)
+    }
+}
+
+impl CtInt for u16 {
+    #[inline]
+    fn ct_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[inline]
+    fn ct_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+    #[inline]
+    fn ct_mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+    #[inline]
+    fn ct_bitand(self, rhs: Self) -> Self {
+        self & rhs
+    }
+    #[inline]
+    fn ct_bitor(self, rhs: Self) -> Self {
+        self | rhs
+    }
+    #[inline]
+    fn ct_bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> Choice {
+        Choice::from_u16_eq(self, rhs)
+    }
+    #[inline]
+    fn ct_lt(self, rhs: Self) -> Choice {
+        Choice::from_u16_lt(self, rhs)
+    }
+    #[inline]
+    fn ct_gt(self, rhs: Self) -> Choice {
+        Choice::from_u16_gt(self, rhs)
+    }
+}
+
+impl Choice {
+    /// Returns `Choice::TRUE` iff `x != 0`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u32_nz(x: u32) -> Self {
+        let x = black_box(x);
+        let [bit, ..] = ((x | x.wrapping_neg()) >> (u32::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a == b`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u32_eq(a: u32, b: u32) -> Self {
+        Self::from_u32_nz(a ^ b).not()
+    }
+
+    /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u32_lt(a: u32, b: u32) -> Self {
+        let diff = u64::from(black_box(a)).wrapping_sub(u64::from(black_box(b)));
+        let [bit, ..] = (diff >> (u64::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u32_gt(a: u32, b: u32) -> Self {
+        Self::from_u32_lt(b, a)
+    }
+
+    /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
+    #[inline]
+    #[must_use]
+    pub fn mask_u32(self) -> u32 {
+        black_box(u32::MIN.wrapping_sub(u32::from(black_box(self.0))))
+    }
+
+    /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
+    #[inline]
+    #[must_use]
+    pub fn select_u32(self, if_true: u32, if_false: u32) -> u32 {
+        let m = self.mask_u32();
+        // Mirror ct_select_bytes: obscure the relation between the masks.
+        let inv = black_box(!m);
+        (if_true & m) | (if_false & inv)
+    }
+}
+
+impl CtSelectable for u32 {
+    #[inline]
+    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        cond.select_u32(if_true, if_false)
+    }
+}
+
+impl CtInt for u32 {
+    #[inline]
+    fn ct_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[inline]
+    fn ct_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+    #[inline]
+    fn ct_mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+    #[inline]
+    fn ct_bitand(self, rhs: Self) -> Self {
+        self & rhs
+    }
+    #[inline]
+    fn ct_bitor(self, rhs: Self) -> Self {
+        self | rhs
+    }
+    #[inline]
+    fn ct_bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> Choice {
+        Choice::from_u32_eq(self, rhs)
+    }
+    #[inline]
+    fn ct_lt(self, rhs: Self) -> Choice {
+        Choice::from_u32_lt(self, rhs)
+    }
+    #[inline]
+    fn ct_gt(self, rhs: Self) -> Choice {
+        Choice::from_u32_gt(self, rhs)
+    }
+}
+
+impl Choice {
+    /// Returns `Choice::TRUE` iff `x != 0`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u64_nz(x: u64) -> Self {
+        let x = black_box(x);
+        let [bit, ..] = ((x | x.wrapping_neg()) >> (u64::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a == b`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u64_eq(a: u64, b: u64) -> Self {
+        Self::from_u64_nz(a ^ b).not()
+    }
+
+    /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u64_lt(a: u64, b: u64) -> Self {
+        let diff = u128::from(black_box(a)).wrapping_sub(u128::from(black_box(b)));
+        let [bit, ..] = (diff >> (u128::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u64_gt(a: u64, b: u64) -> Self {
+        Self::from_u64_lt(b, a)
+    }
+
+    /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
+    #[inline]
+    #[must_use]
+    pub fn mask_u64(self) -> u64 {
+        black_box(u64::MIN.wrapping_sub(u64::from(black_box(self.0))))
+    }
+
+    /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
+    #[inline]
+    #[must_use]
+    pub fn select_u64(self, if_true: u64, if_false: u64) -> u64 {
+        let m = self.mask_u64();
+        // Mirror ct_select_bytes: obscure the relation between the masks.
+        let inv = black_box(!m);
+        (if_true & m) | (if_false & inv)
+    }
+}
+
+impl CtSelectable for u64 {
+    #[inline]
+    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        cond.select_u64(if_true, if_false)
+    }
+}
+
+impl CtInt for u64 {
+    #[inline]
+    fn ct_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[inline]
+    fn ct_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+    #[inline]
+    fn ct_mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+    #[inline]
+    fn ct_bitand(self, rhs: Self) -> Self {
+        self & rhs
+    }
+    #[inline]
+    fn ct_bitor(self, rhs: Self) -> Self {
+        self | rhs
+    }
+    #[inline]
+    fn ct_bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> Choice {
+        Choice::from_u64_eq(self, rhs)
+    }
+    #[inline]
+    fn ct_lt(self, rhs: Self) -> Choice {
+        Choice::from_u64_lt(self, rhs)
+    }
+    #[inline]
+    fn ct_gt(self, rhs: Self) -> Choice {
+        Choice::from_u64_gt(self, rhs)
+    }
+}
 
 /// Type-level Information-Flow Control wrapper for classified secret values.
 ///
@@ -342,35 +633,76 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> Choice {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        // Keep every byte comparison observable even after an earlier mismatch.
+        diff |= black_box(x ^ y);
     }
     Choice::from_u8_nz(diff).not()
 }
 
-macro_rules! zeroize_slice {
-    ($vis:vis fn $name:ident($word:ty)) => {
-        /// Overwrite every element with zero and emit an optimization barrier to protect the wipe.
-        #[inline]
-        $vis fn $name(buf: &mut [$word]) {
-            for slot in buf.iter_mut() {
-                *slot = 0;
-            }
-            black_box(buf);
+#[inline]
+fn zeroize_slice<T: Copy + From<u8>>(buf: &mut [T]) {
+    let zero = T::from(0u8);
+    for slot in buf.iter_mut() {
+        #[expect(unsafe_code, reason = "volatile writes keep secret erasure observable")]
+        // SAFETY: Each exclusive slice element is aligned and writable for one T.
+        // The replacement is a valid T and Copy precludes a destructor.
+        unsafe {
+            core::ptr::write_volatile(slot, zero);
         }
-    };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-zeroize_slice!(pub fn zeroize_bytes(u8));
-zeroize_slice!(pub fn zeroize_u16(u16));
-zeroize_slice!(pub fn zeroize_u32(u32));
-zeroize_slice!(pub fn zeroize_u64(u64));
-zeroize_slice!(pub(crate) fn zeroize_i16(i16));
+/// Overwrite each element with a volatile zero store and fence the wipe.
+#[inline]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite each element with a volatile zero store and fence the wipe.
+#[inline]
+pub fn zeroize_u16(buf: &mut [u16]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite each element with a volatile zero store and fence the wipe.
+#[inline]
+pub fn zeroize_u32(buf: &mut [u32]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite each element with a volatile zero store and fence the wipe.
+#[inline]
+pub fn zeroize_u64(buf: &mut [u64]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite each element with a volatile zero store and fence the wipe.
+#[inline]
+pub(crate) fn zeroize_u128(buf: &mut [u128]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite each element with a volatile zero store and fence the wipe.
+#[inline]
+pub(crate) fn zeroize_i16(buf: &mut [i16]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite each element with a volatile zero store and fence the wipe.
+#[inline]
+pub(crate) fn zeroize_i32(buf: &mut [i32]) {
+    zeroize_slice(buf);
+}
 
 #[cfg(test)]
 mod tests {
     use std::format;
 
-    use super::*;
+    use super::{
+        Choice, Secret, ct_eq_bytes, zeroize_bytes, zeroize_i16, zeroize_i32, zeroize_u128,
+        zeroize_u16, zeroize_u32, zeroize_u64,
+    };
 
     #[test]
     fn choice_predicates_and_logic() {
@@ -498,6 +830,37 @@ mod tests {
         assert_eq!(format!("{arr_a:?}"), "Secret([REDACTED])");
         assert_eq!(Secret::ct_select(Choice::TRUE, arr_a, arr_b).declassify_public(), [0x12u8; 8]);
         assert_eq!(Secret::ct_select(Choice::FALSE, arr_a, arr_b).declassify_public(), [0x34u8; 8]);
+    }
+
+    #[test]
+    fn equality_mask_covers_every_byte() {
+        let a = [0xa5u8; 65];
+        let mut b = a;
+        assert_eq!(crate::ct_eq_mask(&a, &b), u8::MAX);
+        for i in 0..a.len() {
+            b[i] ^= 0x80;
+            assert_eq!(crate::ct_eq_mask(&a, &b), 0);
+            b[i] ^= 0x80;
+        }
+    }
+
+    #[test]
+    fn wipe_respects_slice_boundaries() {
+        let mut bytes = [0xa5; 35];
+        let [first, middle @ .., last] = &mut bytes;
+        zeroize_bytes(middle);
+        assert_eq!((*first, *last), (0xa5, 0xa5));
+        assert_eq!(*middle, [0; 33]);
+        let mut words = [u128::MAX; 4];
+        zeroize_u128(&mut words[1..3]);
+        zeroize_u128(&mut words[..0]);
+        assert_eq!(words, [u128::MAX, 0, 0, u128::MAX]);
+        let mut signed = [i16::MIN, -1, i16::MAX];
+        zeroize_i16(&mut signed);
+        assert_eq!(signed, [0; 3]);
+        let mut wide = [i32::MIN, -1, i32::MAX];
+        zeroize_i32(&mut wide);
+        assert_eq!(wide, [0; 3]);
     }
 
     #[test]

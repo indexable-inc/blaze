@@ -76,20 +76,6 @@ fn face_uv(corner: u32) -> Vec2 {
     vec2(x, y)
 }
 
-#[gpu::helper]
-pub fn m_srgb_to_linear(v: f32) -> f32 {
-    let a = v.abs();
-    let l = if a <= 0.04045 { a / 12.92 } else { pow((a + 0.055) / 1.055, 2.4) };
-    return if v < 0.0 { -l } else { l };
-}
-
-#[gpu::helper]
-pub fn m_linear_to_srgb(v: f32) -> f32 {
-    let a = v.abs();
-    let s = if a <= 0.0031308 { a * 12.92 } else { 1.055 * pow(a, 1.0 / 2.4) - 0.055 };
-    return if v < 0.0 { -s } else { s };
-}
-
 #[derive(Copy, Clone, gpu::Varyings)]
 pub struct MeshV {
     pub pos: Position,
@@ -99,27 +85,39 @@ pub struct MeshV {
     pub uv: Vec2,
 }
 
+// The shader IR lowers `read` to an array access. The vertex clamps the part and ink
+// to the uniform layout, and the CPU path also checks the resulting row with gpu::at.
+trait UniformRows {
+    fn read(&self, row: u32) -> Vec4;
+}
+
+impl<const N: usize> UniformRows for [Vec4; N] {
+    fn read(&self, row: u32) -> Vec4 {
+        at(self, row)
+    }
+}
+
 #[gpu::vertex(ir)]
 pub fn mascot_vs(vid: VertexIndex, mf: &MascotFrame, verts: &[MascotVertex]) -> MeshV {
     let v = at(verts, vid.get());
-    let p = (v.pos.w as i32).clamp(0i32, 23i32) as u32;
+    let p = to_u32(v.pos.w.max(0.0).min(23.0));
     let q = vec4(v.pos.x, v.pos.y, v.pos.z, 1.0);
     let base = p * 3u32;
     let c = vec3(
-        dot(mf.parts[base as usize], q),
-        dot(mf.parts[(base + 1u32) as usize], q),
-        dot(mf.parts[(base + 2u32) as usize], q),
+        dot(mf.parts.read(base), q),
+        dot(mf.parts.read(base + 1u32), q),
+        dot(mf.parts.read(base + 2u32), q),
     );
     let n0 = face_normal(v.info.x.min(5u32));
     let n = vec3(
-        dot(mf.normals[base as usize].xyz(), n0),
-        dot(mf.normals[(base + 1u32) as usize].xyz(), n0),
-        dot(mf.normals[(base + 2u32) as usize].xyz(), n0),
+        dot(mf.normals.read(base).xyz(), n0),
+        dot(mf.normals.read(base + 1u32).xyz(), n0),
+        dot(mf.normals.read(base + 2u32).xyz(), n0),
     );
     MeshV {
         pos: Position(vec4(c.x, c.y, c.z, 1.0)),
         normal: Flat(normalize(n)),
-        color: Flat(mf.inks[v.info.y.min(15u32) as usize]),
+        color: Flat(mf.inks.read(v.info.y.min(15u32))),
         ao: to_f32(v.info.z) / 3.0,
         uv: face_uv(v.info.w & 3u32),
     }
@@ -143,7 +141,8 @@ pub fn mascot_fs(v: MeshV, mf: &MascotFrame) -> Vec4 {
     let cell = 1.0 / w.x.max(w.y);
     lit *= 1.0 - mf.shade.y * seam * saturate((cell - 6.0) / 10.0);
 
-    vec4(m_linear_to_srgb(lit.x), m_linear_to_srgb(lit.y), m_linear_to_srgb(lit.z), 1.0)
+    let rgb = crate::harness::srgb_encode_ext(lit);
+    vec4(rgb.x, rgb.y, rgb.z, 1.0)
 }
 
 // The composite: the picture, or the shadow under it.
@@ -171,9 +170,9 @@ pub struct QuadV {
 #[gpu::vertex(ir)]
 pub fn mascot_quad_vs(vid: VertexIndex, frame: &Frame, quad: &MascotQuad) -> QuadV {
     let c = crate::harness::corner_uv(vid.get());
-    let pt = quad.rect.xy() + c * quad.rect.zw() - frame.place.xy();
+    let pt = quad.rect.xy() + c * quad.rect.zw();
     QuadV {
-        pos: Position(vec4(pt.x / frame.view.x * 2.0 - 1.0, 1.0 - pt.y / frame.view.y * 2.0, 0.0, 1.0)),
+        pos: Position(crate::harness::clip_pos(pt, frame)),
         uv: c,
     }
 }
@@ -195,9 +194,11 @@ pub const MODULE: ShaderModule<'static> = ShaderModule {
     helpers: &[
         face_normal::IR,
         face_uv::IR,
-        m_srgb_to_linear::IR,
-        m_linear_to_srgb::IR,
+        crate::harness::srgb_encode_one::IR,
+        crate::harness::srgb_encode_ext::IR,
         crate::harness::corner_uv::IR,
+        crate::harness::to_ndc::IR,
+        crate::harness::clip_pos::IR,
     ],
     entries: &[
         IrEntry {

@@ -4,6 +4,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::check::{BuildOrder, Records, check_body};
@@ -20,7 +21,7 @@ use blaze_surface::{Namespace, PathKind};
 const EDITION: &str = "blaze-2026.11";
 
 fn open_toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -30,13 +31,13 @@ fn open_toolchain() -> Toolchain {
 fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
@@ -56,7 +57,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
                 match check_body(&mut records, &body, &scope) {
                     Ok(done) if done.diags.is_empty() => "clean".to_string(),
                     Ok(done) => {
-                        let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(d.at.start as usize..d.at.end as usize).unwrap_or("?"))).collect();
+                        let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(usize::try_from(d.at.start).must("source offset")..usize::try_from(d.at.end).must("source offset")).unwrap_or("?"))).collect();
                         format!("diags {d:?}")
                     }
                     Err(e) => format!("not checked: {e}"),
@@ -769,19 +770,18 @@ fn main() {}
 /// with the bits the constant evaluator gave) and "discrs [..]", or the refusal as printed.
 fn adt_rows(text: &str, adts: &[&str]) -> Vec<(String, String)> {
     use blaze_ladder::front2::check::eval_len;
-    use blaze_ladder::front2::heads::{HeadError, Want};
+    use blaze_ladder::front2::heads::Want;
     use blaze_ladder::front2::keys::checker_of;
-    use blaze_ladder::front2::types::Why;
     use blaze_typeck::PNode;
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
@@ -795,7 +795,8 @@ fn adt_rows(text: &str, adts: &[&str]) -> Vec<(String, String)> {
         let mut lens = 0;
         let refused = loop {
             match records.store.ensure(records.names, records.keys, Want::Adt(lib)) {
-                Err(HeadError::Item(_, Why::NeedConst(c, _))) if lens < 4 => {
+                Err(error) if lens < 4 && error.need_const().is_some() => {
+                    let c = error.need_const().must("matched a missing constant");
                     lens += 1;
                     if let Err(e) = eval_len(&mut records, c) {
                         break Some(format!("the constant {c:x} its head names: {e:?}"));
@@ -814,7 +815,7 @@ fn adt_rows(text: &str, adts: &[&str]) -> Vec<(String, String)> {
                 for f in row.fields.iter() {
                     fields.push(match view.node(f.ty) {
                         Ok(PNode::Pat(base, ends)) => {
-                            let ends = view.list(ends).expect("the pattern's ends");
+                            let ends = view.list(ends).must("the pattern's ends");
                             let mut runs = Vec::new();
                             for pair in ends.chunks(2) {
                                 let bits = |t| match view.node(t) {
@@ -823,13 +824,13 @@ fn adt_rows(text: &str, adts: &[&str]) -> Vec<(String, String)> {
                                 };
                                 runs.push(format!("{}..={}", bits(pair[0]), bits(pair[1])));
                             }
-                            format!("{:?} is [{}]", view.node(base).expect("the base"), runs.join(", "))
+                            format!("{:?} is [{}]", view.node(base).must("the base"), runs.join(", "))
                         }
                         // An array: its element's node and its length's value (`array of
                         // Uint(..) len 2`), the length a node only when it is not a value.
                         Ok(PNode::Array(elem, len)) => match view.value_u64(len) {
-                            Some(n) => format!("array of {:?} len {n}", view.node(elem).expect("the element")),
-                            None => format!("array of {:?} len {:?}", view.node(elem).expect("the element"), view.node(len)),
+                            Some(n) => format!("array of {:?} len {n}", view.node(elem).must("the element")),
+                            None => format!("array of {:?} len {:?}", view.node(elem).must("the element"), view.node(len)),
                         },
                         other => format!("{other:?}"),
                     });

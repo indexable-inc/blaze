@@ -12,6 +12,7 @@
 //! unaligned counts (the halving rule) and its append fast path.
 
 use blaze_blake3::{Degree, Engine, EngineOpts, Hasher, Isa, Mode, Pair, Single, compress, compress_by, digest_on, many_checked_on};
+use blaze_int::Int;
 use blaze_sim::{Config, Tape};
 
 const KIB: usize = 1024;
@@ -84,13 +85,13 @@ fn expected(mode: Mode, input: &[u8]) -> [u8; 32] {
 fn modes() -> [Mode; 3] {
     let mut key = [0; 32];
     for (at, byte) in key.iter_mut().enumerate() {
-        *byte = (at as u8).wrapping_mul(29).wrapping_add(3);
+        *byte = at.to_le_bytes()[0].wrapping_mul(29).wrapping_add(3);
     }
     [Mode::Hash, Mode::Keyed(key), Mode::DeriveKey(blake3::hazmat::hash_derive_key_context("blaze engines test 1"))]
 }
 
 fn bytes(len: usize) -> Vec<u8> {
-    (0..len as u32).map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8).collect()
+    (0..len.narrow_or_stop::<u32>()).map(|at| at.wrapping_mul(2_654_435_761).to_be_bytes()[0]).collect()
 }
 
 /// Every length from 0 to five chunks and a byte, every engine, one shot and in one update, in
@@ -167,12 +168,12 @@ fn pieces_agree(tape: &Tape) {
     let modes = modes();
     let mode = modes[tape.index(modes.len(), "mode")];
     let len = match tape.below(3, "length kind") {
-        0 => tape.range(0..5 * KIB as u64 + 2, "short length") as usize,
+        0 => tape.index(5 * KIB + 2, "short length"),
         1 => {
             let chunks = 1usize << tape.below(7, "power of two chunks");
-            (chunks * KIB + tape.range(0..5, "offset") as usize).saturating_sub(2)
+            (chunks * KIB + tape.index(5, "offset")).saturating_sub(2)
         }
-        _ => tape.range(0..if cfg!(miri) { 9 * KIB as u64 } else { 80 * KIB as u64 }, "long length") as usize,
+        _ => tape.index(if cfg!(miri) { 9 * KIB } else { 80 * KIB }, "long length"),
     };
     let mut input = vec![0u8; len];
     tape.fill(&mut input, "input");
@@ -180,14 +181,14 @@ fn pieces_agree(tape: &Tape) {
     assert_eq!(digest_on(engine, mode, &input), want, "{}, {mode:?}, {len} B, one shot", name(engine));
 
     let mut ours = Hasher::on(engine, mode);
-    let midway = tape.range(0..len as u64 + 1, "midway") as usize;
+    let midway = tape.index(len + 1, "midway");
     let mut checked = false;
     let mut at = 0;
     while at < len {
         let take = match tape.below(5, "piece kind") {
-            0 => tape.range(0..9, "a few bytes") as usize,
-            1 => tape.range(1..3 * 64, "a block or so") as usize,
-            2 => (2 * tape.range(0..4, "odd chunks") as usize + 1) * KIB,
+            0 => tape.index(9, "a few bytes"),
+            1 => 1 + tape.index(3 * 64 - 1, "a block or so"),
+            2 => (2 * tape.index(4, "odd chunks") + 1) * KIB,
             3 => (1usize << tape.below(5, "power of two chunks")) * KIB,
             _ => len - at,
         };
@@ -199,11 +200,11 @@ fn pieces_agree(tape: &Tape) {
             assert_eq!(ours.finalize(), expected(mode, &input[..at]), "{}, {mode:?}, at {at} of {len} B", name(engine));
         }
     }
-    assert_eq!(ours.count(), len as u64, "{}, {mode:?}, {len} B, count", name(engine));
+    assert_eq!(ours.count(), len.widen_to::<u64>(), "{}, {mode:?}, {len} B, count", name(engine));
     assert_eq!(ours.finalize(), want, "{}, {mode:?}, {len} B in pieces", name(engine));
 
     let position = tape.range(0..1 << 40, "position");
-    let size = tape.range(0..200, "output size") as usize;
+    let size = tape.index(200, "output size");
     let (mut a, mut b) = (vec![0; size], vec![0; size]);
     let mut reader = ours.finalize_xof();
     reader.set_position(position);
@@ -331,13 +332,13 @@ fn many_agree(tape: &Tape) {
     let engine = engines[tape.index(engines.len(), "engine")];
     let modes = modes();
     let mode = modes[tape.index(modes.len(), "mode")];
-    let count = tape.range(0..if cfg!(miri) { 6 } else { 40 }, "inputs") as usize;
+    let count = tape.index(if cfg!(miri) { 6 } else { 40 }, "inputs");
     let datas: Vec<Vec<u8>> = (0..count)
         .map(|_| {
             let len = match tape.below(3, "length kind") {
-                0 => tape.range(0..65, "a block") as usize,
-                1 => tape.range(0..KIB as u64 + 1, "a chunk") as usize,
-                _ => tape.range(0..3 * KIB as u64, "past a chunk") as usize,
+                0 => tape.index(65, "a block"),
+                1 => tape.index(KIB + 1, "a chunk"),
+                _ => tape.index(3 * KIB, "past a chunk"),
             };
             let mut data = vec![0; len];
             tape.fill(&mut data, "input");
@@ -371,8 +372,8 @@ fn rows_agree(tape: &Tape) {
         *word = tape.next_u32("block");
     }
     let counter = tape.next_u64("counter");
-    let block_len = tape.range(0..65, "block length") as u32;
-    let flags = tape.below(128, "flags") as u32;
+    let block_len = tape.range(0..65, "block length").narrow_or_stop::<u32>();
+    let flags = tape.below(128, "flags").narrow_or_stop::<u32>();
     let want = compress(&cv, &block, counter, block_len, flags);
     for isa in isas() {
         for degree in [Degree::One, Degree::Eight] {

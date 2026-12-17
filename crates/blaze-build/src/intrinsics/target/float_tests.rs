@@ -7,7 +7,7 @@
 //! is Nearest at V4F32"; `a_barrier_stays_a_barrier` prints "isb stays a barrier;
 //! llvm.roundeven.f16 refused: `llvm.roundeven.f16` is not a target intrinsic blaze knows".
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_lir::func::BlockKind;
 use blaze_lir::{Builder, Full, Op, Ty};
@@ -33,7 +33,9 @@ fn every_float_name_round_trips() {
         }
     }
     assert_eq!(seen, 90);
-    let v4 = named("llvm.roundeven.v4f32").expect("roundeven at v4f32 is in the set");
+    let Ok(v4) = named("llvm.roundeven.v4f32") else {
+        panic!("roundeven at v4f32 is in the set");
+    };
     let Target::Float(call) = v4 else { panic!("{v4:?} is not a float function") };
     assert_eq!((call.func, call.shape), (FloatFn::Roundeven, Shape::V4F32));
     assert_eq!(call.func.op(), Op::Nearest);
@@ -52,7 +54,9 @@ fn every_float_name_round_trips() {
 #[test]
 fn a_barrier_stays_a_barrier() {
     assert_eq!(named("llvm.aarch64.isb"), Ok(Target::Aarch64Isb));
-    let f16 = named("llvm.roundeven.f16").expect_err("no f16 lane is built");
+    let Err(f16) = named("llvm.roundeven.f16") else {
+        panic!("no f16 lane is built");
+    };
     assert_eq!(f16.to_string(), "`llvm.roundeven.f16` is not a target intrinsic blaze knows");
     assert!(named("llvm.roundeven.v4f33").is_err());
     assert!(named("llvm.cos.f64").is_err(), "`cos` is no LIR op: refused, never guessed");
@@ -64,11 +68,15 @@ fn a_barrier_stays_a_barrier() {
     b.begin(entry);
     let imm = b.iconst(Ty::I32, 15);
     let call = FloatCall { func: FloatFn::Sqrt, shape: Shape::F64 };
-    let error = build(&mut b, Target::Float(call), imm).expect_err("a float function is no barrier");
+    let Err(error) = build(&mut b, Target::Float(call), imm) else {
+        panic!("a float function is no barrier");
+    };
     assert!(
         matches!(error, BuildError::Target { target: Target::Float(_), expr: None, why: "a generic float function built as a barrier (a build bug)" }),
         "{error}"
     );
-    build(&mut b, Target::Aarch64Isb, imm).expect("isb #15 builds");
+    if let Err(err) = build(&mut b, Target::Aarch64Isb, imm) {
+        panic!("{}: {err:?}", "isb #15 builds");
+    }
     println!("isb stays a barrier; llvm.roundeven.f16 refused: {f16}");
 }

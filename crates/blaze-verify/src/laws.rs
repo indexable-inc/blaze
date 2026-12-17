@@ -25,11 +25,15 @@ use blaze_blake3::Hasher;
 use blaze_own::planted::Plants;
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, TextHead};
 
+use crate::ProofHint;
 use crate::ir::{FuncArity, IntSort, VerifyError, VerifyIr, VerifyLimits};
 use crate::solver::{ProofDigest, Verdict, prove_pred};
 
 const LAW_OBLIGATION_DOMAIN: &str = "blaze-verify v1 law-obligation";
 const LAW_FALSIFIER_DOMAIN: &str = "blaze-verify v1 law-falsifier-pass";
+
+/// Certificate domain shared with `blaze_lir::simplify::ALGEBRAIC_LAW_CERT_DOMAIN`.
+pub const ALGEBRAIC_LAW_CERT_DOMAIN: &str = "blaze v1 algebraic-law-cert";
 
 /// Deterministic verification fuel (ZERO wall-clock timeouts).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,9 +136,45 @@ pub enum LawKind {
     PatternExhaustiveSound,
     /// User-defined trait law outside the canonical algebraic families.
     Custom,
+    /// `op(op(a, b), c) == op(a, op(b, c))`.
+    Associative,
+    /// `op(a, b) == op(b, a)`.
+    Commutative,
+    /// `op(id, a) == a`.
+    LeftIdentity,
+    /// `op(a, id) == a`.
+    RightIdentity,
+    /// `op(a, a) == a`.
+    Idempotent,
+    /// `mul(a, add(b, c)) == add(mul(a, b), mul(a, c))`.
+    Distributive,
+    /// `map(map(x, f), g) == map(x, compose(g, f))`.
+    FunctorFusion,
+    /// `a == b => encode(a) == encode(b)`.
+    CanonicalEq,
+    /// `a == b => hash(encode(a)) == hash(encode(b))`.
+    CanonicalHash,
 }
 
 impl LawKind {
+    /// LIR law flag justified by this law. Equal hashes alone cannot prove equal encodings.
+    pub const fn algebraic_bit(self) -> Option<u8> {
+        match self {
+            Self::Associative => Some(VerifiedLawSet::ASSOCIATIVE),
+            Self::Commutative => Some(VerifiedLawSet::COMMUTATIVE),
+            Self::LeftIdentity => Some(VerifiedLawSet::LEFT_IDENTITY),
+            Self::RightIdentity => Some(VerifiedLawSet::RIGHT_IDENTITY),
+            Self::Idempotent => Some(VerifiedLawSet::IDEMPOTENT),
+            Self::Distributive => Some(VerifiedLawSet::DISTRIBUTIVE),
+            Self::FunctorFusion => Some(VerifiedLawSet::FUNCTOR_FUSION),
+            Self::CanonicalEq => Some(VerifiedLawSet::CANONICAL_EQ),
+            Self::CanonicalHash | Self::HashEqConsistent
+            | Self::OrdReflexive | Self::OrdAntisymmetric | Self::OrdTransitive
+            | Self::EqReflexive | Self::EqSymmetric | Self::EqTransitive
+            | Self::PatternSubsetSound | Self::PatternExhaustiveSound | Self::Custom => None,
+        }
+    }
+
     /// Canonical law identifier name.
     #[inline]
     pub const fn canonical_name(self) -> &'static str {
@@ -149,6 +189,15 @@ impl LawKind {
             LawKind::PatternSubsetSound => "subset_sound",
             LawKind::PatternExhaustiveSound => "exhaustive_sound",
             LawKind::Custom => "custom",
+            LawKind::Associative => "associative",
+            LawKind::Commutative => "commutative",
+            LawKind::LeftIdentity => "left_identity",
+            LawKind::RightIdentity => "right_identity",
+            LawKind::Idempotent => "idempotent",
+            LawKind::Distributive => "distributive",
+            LawKind::FunctorFusion => "functor_fusion",
+            LawKind::CanonicalEq => "canonical_eq",
+            LawKind::CanonicalHash => "canonical_hash",
         }
     }
 
@@ -156,10 +205,15 @@ impl LawKind {
     #[inline]
     pub const fn arity(self) -> u8 {
         match self {
-            LawKind::OrdReflexive | LawKind::EqReflexive => 1,
-            LawKind::OrdAntisymmetric | LawKind::EqSymmetric | LawKind::HashEqConsistent => 2,
+            LawKind::OrdReflexive | LawKind::EqReflexive | LawKind::LeftIdentity
+            | LawKind::RightIdentity | LawKind::Idempotent => 1,
+            LawKind::OrdAntisymmetric | LawKind::EqSymmetric | LawKind::HashEqConsistent
+            | LawKind::Commutative | LawKind::CanonicalEq | LawKind::CanonicalHash => 2,
             LawKind::OrdTransitive
             | LawKind::EqTransitive
+            | LawKind::Associative
+            | LawKind::Distributive
+            | LawKind::FunctorFusion
             | LawKind::PatternSubsetSound
             | LawKind::PatternExhaustiveSound => 3,
             LawKind::Custom => 1,
@@ -180,6 +234,15 @@ impl LawKind {
             LawKind::PatternSubsetSound => 7,
             LawKind::PatternExhaustiveSound => 8,
             LawKind::Custom => 9,
+            LawKind::Associative => 10,
+            LawKind::Commutative => 11,
+            LawKind::LeftIdentity => 12,
+            LawKind::RightIdentity => 13,
+            LawKind::Idempotent => 14,
+            LawKind::Distributive => 15,
+            LawKind::FunctorFusion => 16,
+            LawKind::CanonicalEq => 17,
+            LawKind::CanonicalHash => 18,
         }
     }
 
@@ -196,8 +259,71 @@ impl LawKind {
             "hash_eq_consistent" => LawKind::HashEqConsistent,
             "subset_sound" => LawKind::PatternSubsetSound,
             "exhaustive_sound" => LawKind::PatternExhaustiveSound,
+            "associative" | "assoc" => LawKind::Associative,
+            "commutative" | "comm" => LawKind::Commutative,
+            "left_identity" | "left_id" => LawKind::LeftIdentity,
+            "right_identity" | "right_id" => LawKind::RightIdentity,
+            "idempotent" => LawKind::Idempotent,
+            "distributive" => LawKind::Distributive,
+            "functor_fusion" => LawKind::FunctorFusion,
+            "canonical_eq" => LawKind::CanonicalEq,
+            "canonical_hash" => LawKind::CanonicalHash,
             _ => LawKind::Custom,
         }
+    }
+}
+
+/// A front-end declaration after parameter renaming.
+/// Clause strings are the bodies of `requires(...)` and `ensures(...)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProofFnLawDecl<'a> {
+    pub trait_name: &'a str,
+    pub name: &'a str,
+    pub arity: u8,
+    pub requires: Option<&'a str>,
+    pub ensures: &'a str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProofFnLawError {
+    InvalidTrait,
+    UnknownLaw,
+    WrongArity,
+    WrongRequires,
+    WrongEnsures,
+}
+
+impl LawKind {
+    /// The kind uniquely encodes both clauses. Never infer a contract from a name alone.
+    pub const fn clauses(self) -> Option<(Option<&'static str>, &'static str)> {
+        Some(match self {
+            Self::Associative => (None, "op(op(a, b), c) == op(a, op(b, c))"),
+            Self::Commutative => (None, "op(a, b) == op(b, a)"),
+            Self::LeftIdentity => (None, "op(id, a) == a"),
+            Self::RightIdentity => (None, "op(a, id) == a"),
+            Self::Idempotent => (None, "op(a, a) == a"),
+            Self::Distributive => (None, "mul(a, add(b, c)) == add(mul(a, b), mul(a, c))"),
+            Self::FunctorFusion => (None, "map(map(x, f), g) == map(x, compose(g, f))"),
+            Self::CanonicalEq => (Some("a == b"), "encode(a) == encode(b)"),
+            Self::CanonicalHash => (Some("a == b"), "hash(encode(a)) == hash(encode(b))"),
+            Self::HashEqConsistent => (Some("eq(a, b)"), "hash(a) == hash(b)"),
+            Self::OrdReflexive => (None, "cmp(a, a) == Equal"),
+            Self::OrdAntisymmetric => (None, "cmp(a, b) == cmp(b, a).reverse()"),
+            Self::OrdTransitive => (
+                Some("cmp(a, b) <= Equal && cmp(b, c) <= Equal"), "cmp(a, c) <= Equal",
+            ),
+            Self::EqReflexive => (None, "eq(a, a)"),
+            Self::EqSymmetric => (None, "eq(a, b) == eq(b, a)"),
+            Self::EqTransitive => (Some("eq(a, b) && eq(b, c)"), "eq(a, c)"),
+            Self::PatternSubsetSound => (
+                Some("is_subset(a, b) && matches(a, x)"), "matches(b, x)",
+            ),
+            Self::PatternExhaustiveSound => (
+                Some("missing_witness(u, arms).is_none() && matches(u, x)"),
+                "exists i. matches(arms[i], x)",
+            ),
+            Self::Custom => return None,
+        })
     }
 }
 
@@ -210,7 +336,48 @@ pub struct TraitLaw {
     pub arity: u8,
 }
 
+/// Ignore spacing between tokens without joining split names or operators.
+fn same_clause(actual: &str, expected: &str) -> bool {
+    fn tokens(clause: &str) -> impl Iterator<Item = &[u8]> {
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        clause
+            .as_bytes()
+            .chunk_by(move |&a, &b| {
+                (word(a) && word(b)) || matches!((a, b), (b'=' | b'<', b'=') | (b'&', b'&'))
+            })
+            .filter(|token| !token.iter().all(u8::is_ascii_whitespace))
+    }
+    tokens(actual).eq(tokens(expected))
+}
+
 impl TraitLaw {
+    /// Reject weaker postconditions and extra premises before erasing the source spelling.
+    pub fn from_proof_fn(decl: ProofFnLawDecl<'_>) -> Result<Self, ProofFnLawError> {
+        let kind = LawKind::from_law_name(decl.name);
+        let (requires, ensures) = kind.clauses().ok_or(ProofFnLawError::UnknownLaw)?;
+        let law = Self::canonical(decl.trait_name, kind);
+        if law.trait_name.is_cut() || decl.trait_name.trim().is_empty()
+            || decl.trait_name.chars().any(char::is_control)
+        {
+            return Err(ProofFnLawError::InvalidTrait);
+        }
+        if decl.arity != law.arity {
+            return Err(ProofFnLawError::WrongArity);
+        }
+        let premises_match = match (decl.requires, requires) {
+            (None, None) => true,
+            (Some(actual), Some(expected)) => same_clause(actual, expected),
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        if !premises_match {
+            return Err(ProofFnLawError::WrongRequires);
+        }
+        if !same_clause(decl.ensures, ensures) {
+            return Err(ProofFnLawError::WrongEnsures);
+        }
+        Ok(law)
+    }
+
     /// Builds a canonical [`TraitLaw`] from trait name and [`LawKind`].
     pub fn canonical(trait_name: &str, kind: LawKind) -> Self {
         Self {
@@ -248,6 +415,12 @@ pub enum AlgebraicLawForm {
     IntervalTwoArmExhaustive,
     /// Intentionally broken comparator model (`a < a` fails reflexivity) for counterexample tests.
     BrokenNonReflexiveOrd,
+    /// Boolean addition is OR with identity false, multiplication is AND.
+    BooleanSemiring,
+    /// Mapping the identity functor applies the supplied function directly.
+    IdentityFunctor,
+    /// All values have the same quotient key, but the encoder exposes the raw value.
+    ConstantKeyRawEncoding,
 }
 
 impl AlgebraicLawForm {
@@ -261,6 +434,9 @@ impl AlgebraicLawForm {
             AlgebraicLawForm::IntervalSubset => 3,
             AlgebraicLawForm::IntervalTwoArmExhaustive => 4,
             AlgebraicLawForm::BrokenNonReflexiveOrd => 5,
+            AlgebraicLawForm::BooleanSemiring => 6,
+            AlgebraicLawForm::IdentityFunctor => 7,
+            AlgebraicLawForm::ConstantKeyRawEncoding => 8,
         }
     }
 }
@@ -270,7 +446,7 @@ impl AlgebraicLawForm {
 pub enum LawProofHint {
     /// No explicit proof item supplied; try automatic discharge.
     Auto,
-    /// Verified external zero-TCB Lean 4 theorem (`proof name = lean:Module.theorem;`).
+    /// External Lean 4 theorem reference (`proof name = lean:Module.theorem;`).
     LeanRef(LeanTheorem),
     /// Inline proof expression extracted from `proof name = <expr>;` (requires solver/Lean check).
     InlineExpr(TextHead<128>),
@@ -288,8 +464,35 @@ pub struct LawObligation {
 }
 
 impl LawObligation {
-    /// Deterministic BLAKE3 digest uniquely identifying this obligation (Rule 21 & Rule 25),
-    /// covering trait/law/target names, law kind, arity, algebraic form, and proof hint.
+    fn form_tag(&self) -> u8 {
+        match self.algebraic_form {
+            None => 0xff,
+            Some(form) => form.tag(),
+        }
+    }
+
+    /// Shared across laws for one implementation and model. Truncated, blank or
+    /// NUL-containing subject names cannot identify a verified law set.
+    pub fn subject_digest(&self) -> Option<ProofDigest> {
+        let trait_name = self.law.trait_name.kept();
+        let target = self.impl_target.kept();
+        if self.law.trait_name.is_cut() || self.impl_target.is_cut()
+            || [trait_name, target].iter().any(|s| s.trim().is_empty() || s.contains('\0'))
+        {
+            return None;
+        }
+        let mut h = Hasher::new_derive_key("blaze-verify v2 law-subject");
+        h.update(trait_name.as_bytes());
+        h.update(&[0]);
+        h.update(target.as_bytes());
+        // Preserve the v2 encoding of the two cleared truncation flags.
+        h.update(&[0, 0, self.form_tag()]);
+        Some(ProofDigest(h.finalize()))
+    }
+
+    /// Deterministic BLAKE3 digest of the retained obligation data. Truncated
+    /// names with the same prefix can share this digest. Use [`Self::subject_digest`]
+    /// to identify a law set.
     pub fn digest(&self) -> ProofDigest {
         let mut h = Hasher::new();
         h.update(LAW_OBLIGATION_DOMAIN.as_bytes());
@@ -300,9 +503,12 @@ impl LawObligation {
         h.update(&[0u8]);
         h.update(self.impl_target.kept().as_bytes());
         h.update(&[
+            u8::from(self.law.trait_name.is_cut()),
+            u8::from(self.law.law_name.is_cut()),
+            u8::from(self.impl_target.is_cut()),
             self.law.kind.tag(),
             self.law.arity,
-            self.algebraic_form.map_or(0xFF, AlgebraicLawForm::tag),
+            self.form_tag(),
         ]);
         match self.proof_hint {
             LawProofHint::Auto => {
@@ -320,6 +526,146 @@ impl LawObligation {
                 h.update(&[3u8]);
             }
         }
+        ProofDigest(h.finalize())
+    }
+}
+
+/// Only the proved branch of the solver can bind a law to a subject and predicate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VerifiedLawProof {
+    subject: ProofDigest,
+    kind: LawKind,
+    identity_const: Option<u64>,
+    obligation: ProofDigest,
+    predicate: ProofDigest,
+}
+
+impl VerifiedLawProof {
+    pub const fn identity_const(&self) -> Option<u64> {
+        self.identity_const
+    }
+}
+
+/// Commitment to the subject and ordered transcript of accepted proofs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LawProofWitness {
+    subject: ProofDigest,
+    digest: ProofDigest,
+}
+
+impl LawProofWitness {
+    pub const fn digest(&self) -> ProofDigest {
+        self.digest
+    }
+
+    pub const fn subject_digest(&self) -> ProofDigest {
+        self.subject
+    }
+}
+
+/// Subject-bound LIR flags with a witness only after the first accepted proof.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VerifiedLawSet {
+    bits: u8,
+    subject: ProofDigest,
+    identity_const: Option<u64>,
+    witness: Option<LawProofWitness>,
+}
+
+impl VerifiedLawSet {
+    pub const ASSOCIATIVE: u8 = 0x01;
+    pub const COMMUTATIVE: u8 = 0x02;
+    pub const LEFT_IDENTITY: u8 = 0x04;
+    pub const RIGHT_IDENTITY: u8 = 0x08;
+    pub const IDEMPOTENT: u8 = 0x10;
+    pub const DISTRIBUTIVE: u8 = 0x20;
+    pub const FUNCTOR_FUSION: u8 = 0x40;
+    pub const CANONICAL_EQ: u8 = 0x80;
+    pub const IDENTITY: u8 = Self::LEFT_IDENTITY | Self::RIGHT_IDENTITY;
+
+    pub const fn empty(subject_digest: ProofDigest) -> Self {
+        Self { bits: 0, subject: subject_digest, identity_const: None, witness: None }
+    }
+
+    /// Rejects a mismatched subject, conflicting identity or flagless law without mutation.
+    /// Replay in declaration order to reproduce the same digest.
+    #[must_use]
+    pub fn record_verified(&mut self, proof: &VerifiedLawProof) -> bool {
+        let Some(bit) = proof.kind.algebraic_bit() else { return false };
+        if proof.subject != self.subject {
+            return false;
+        }
+        if let Some(value) = proof.identity_const {
+            if matches!(self.identity_const, Some(existing) if existing != value) {
+                return false;
+            }
+            self.identity_const = Some(value);
+        }
+        let mut h = Hasher::new_derive_key("blaze-verify v1 verified-law-set");
+        h.update(self.digest().as_bytes());
+        h.update(proof.obligation.as_bytes());
+        h.update(proof.predicate.as_bytes());
+        self.bits |= bit;
+        h.update(&[self.bits]);
+        self.hash_identity(&mut h);
+        self.witness = Some(LawProofWitness {
+            subject: self.subject,
+            digest: ProofDigest(h.finalize()),
+        });
+        true
+    }
+
+    pub const fn bits(&self) -> u8 {
+        self.bits
+    }
+
+    pub const fn identity_const(&self) -> Option<u64> {
+        self.identity_const
+    }
+
+    fn hash_identity(&self, hasher: &mut Hasher) {
+        if let Some(value) = self.identity_const {
+            hasher.update(&[1u8]);
+            hasher.update(&value.to_le_bytes());
+        } else {
+            hasher.update(&[0u8]);
+        }
+    }
+
+    pub const fn contains(&self, mask: u8) -> bool {
+        self.bits & mask == mask
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub const fn witness(&self) -> Option<&LawProofWitness> {
+        self.witness.as_ref()
+    }
+
+    /// Emits `(witness_digest, cert_digest)` binding this verified law set to the callee's
+    /// `ContentId` bytes and proved identity, if any, for `blaze-lir::CallAlgebraicSpec::verified`.
+    /// Returns `None` when no law has been verified (`self.witness().is_none()`).
+    pub fn algebraic_law_cert(
+        &self,
+        callee_bytes: [u8; 32],
+    ) -> Option<([u8; 32], [u8; 32])> {
+        let witness_digest = self.witness()?.digest();
+        let mut hasher = Hasher::new_derive_key(ALGEBRAIC_LAW_CERT_DOMAIN);
+        hasher.update(&callee_bytes);
+        hasher.update(&[self.bits]);
+        self.hash_identity(&mut hasher);
+        hasher.update(witness_digest.as_bytes());
+        Some((*witness_digest.as_bytes(), hasher.finalize()))
+    }
+
+    pub fn digest(&self) -> ProofDigest {
+        if let Some(witness) = self.witness() {
+            return witness.digest();
+        }
+        let mut h = Hasher::new_derive_key("blaze-verify v1 empty-law-set");
+        h.update(self.subject.as_bytes());
         ProofDigest(h.finalize())
     }
 }
@@ -367,8 +713,7 @@ impl Witness {
     /// Returns the active slice of violating values (`values[..arity]`).
     #[inline]
     pub fn args(&self) -> &[i128] {
-        let n = usize::from(self.arity).min(3);
-        &self.values[..n]
+        self.values.get(..usize::from(self.arity)).unwrap_or(&self.values)
     }
 }
 
@@ -388,14 +733,18 @@ pub enum NeedsProofReason {
 /// Outcome of checking one trait law obligation or running a bounded law falsifier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LawCheckResult {
-    /// Discharged automatically by the in-process deductive solver or exhaustive bounded check.
-    DischargedAuto { digest: ProofDigest, steps_used: u32 },
+    /// Discharged automatically by the in-process deductive solver.
+    DischargedAuto { digest: ProofDigest, steps_used: u32, proof: VerifiedLawProof },
     /// Discharged by an isolated zero-TCB Lean 4 theorem reference.
     DischargedProofRef(LeanTheorem),
     /// Falsified with an exact concrete violating witness `(a, b[, c])`.
     Counterexample(Witness),
     /// Could not be proved automatically and no falsifier counterexample was found within fuel.
-    NeedsProof { obligation_digest: ProofDigest, reason: NeedsProofReason },
+    NeedsProof {
+        obligation_digest: ProofDigest,
+        reason: NeedsProofReason,
+        hint: Option<ProofHint>,
+    },
 }
 
 /// Typed planted-bug seam for `blaze-sim` soundness oracle controls over trait-law checks (Rule 53).
@@ -417,8 +766,7 @@ impl Plants for LawPlant {}
 
 /// Checks a [`LawObligation`] using deterministic [`LawFuel`] (zero wall-clock timeouts).
 ///
-/// 1. If the `impl` supplies `proof <name> = lean:Module.theorem;`, returns
-///    [`LawCheckResult::DischargedProofRef`].
+/// 1. External theorem names and unparsed expressions require independent verification.
 /// 2. If the obligation carries a recognized [`AlgebraicLawForm`], constructs the exact [`VerifyIr`]
 ///    predicate and discharges it via [`crate::solver::prove_pred`].
 /// 3. Otherwise returns [`LawCheckResult::NeedsProof`] with the obligation's deterministic digest.
@@ -428,20 +776,26 @@ pub fn check_law_obligation<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<LawCheckResult, VerifyError> {
     match ob.proof_hint {
-        LawProofHint::LeanRef(thm) => return Ok(LawCheckResult::DischargedProofRef(thm)),
-        LawProofHint::ExternalRequired => {
+        LawProofHint::LeanRef(_) | LawProofHint::InlineExpr(_) | LawProofHint::ExternalRequired => {
             return Ok(LawCheckResult::NeedsProof {
                 obligation_digest: ob.digest(),
                 reason: NeedsProofReason::ExternalProofRequested,
+                hint: None,
             });
         }
-        LawProofHint::Auto | LawProofHint::InlineExpr(_) => {}
+        LawProofHint::Auto => {}
     }
 
-    let Some(form) = ob.algebraic_form else {
+    let form = ob.algebraic_form.filter(|_| {
+        ob.law.arity == ob.law.kind.arity()
+            && !ob.law.law_name.is_cut()
+            && ob.law.law_name.kept() == ob.law.kind.canonical_name()
+    });
+    let (Some(form), Some(subject)) = (form, ob.subject_digest()) else {
         return Ok(LawCheckResult::NeedsProof {
             obligation_digest: ob.digest(),
             reason: NeedsProofReason::NoAlgebraicForm,
+            hint: None,
         });
     };
 
@@ -454,22 +808,37 @@ pub fn check_law_obligation<'id>(
         return Ok(LawCheckResult::NeedsProof {
             obligation_digest: ob.digest(),
             reason: NeedsProofReason::NoAlgebraicForm,
+            hint: None,
         });
     };
 
     let verdict = LinearGuard::new(prove_pred(&ir, pred, alloc), |v: Verdict<'_>| v.free(alloc));
     match &*verdict {
-        Verdict::Proved(proof) => Ok(LawCheckResult::DischargedAuto {
-            digest: proof.digest(),
-            steps_used: proof.steps_used(),
-        }),
+        Verdict::Proved(proof) => {
+            let digest = ob.digest();
+            Ok(LawCheckResult::DischargedAuto {
+                digest,
+                steps_used: proof.steps_used(),
+                proof: VerifiedLawProof {
+                    subject,
+                    kind: ob.law.kind,
+                    identity_const: matches!(
+                        (form, ob.law.kind),
+                        (
+                            AlgebraicLawForm::BooleanSemiring,
+                            LawKind::LeftIdentity | LawKind::RightIdentity
+                        )
+                    )
+                    .then_some(0),
+                    obligation: digest,
+                    predicate: proof.digest(),
+                },
+            })
+        }
         Verdict::Counterexample { model, steps_used, .. } => {
             let mut values = [0i128; 3];
-            let count = usize::from(arity).min(3);
-            let mut idx = 0usize;
-            while idx < count {
-                values[idx] = model.var_value(witness_vars[idx]).unwrap_or(0);
-                idx += 1;
+            for (slot, &var) in values.iter_mut().zip(witness_vars.iter()).take(usize::from(arity)) {
+                *slot = model.var_value(var).unwrap_or(0);
             }
             Ok(LawCheckResult::Counterexample(Witness {
                 law_name: ob.law.law_name,
@@ -479,9 +848,10 @@ pub fn check_law_obligation<'id>(
                 vectors_tested: *steps_used,
             }))
         }
-        Verdict::Unknown { .. } => Ok(LawCheckResult::NeedsProof {
+        Verdict::Unknown { hint, .. } => Ok(LawCheckResult::NeedsProof {
             obligation_digest: ob.digest(),
             reason: NeedsProofReason::SolverUnknown,
+            hint: Some(*hint),
         }),
     }
 }
@@ -498,6 +868,41 @@ fn build_algebraic_law_pred<'id>(
     let ea = ir.var(a, alloc)?;
     let eb = ir.var(b, alloc)?;
     let ec = ir.var(c, alloc)?;
+
+    if form == AlgebraicLawForm::BooleanSemiring {
+        // Independent sign tests range over all eight Boolean valuations.
+        let zero = ir.const_int(0, alloc)?;
+        let x = ir.lt(ea, zero, alloc)?;
+        let y = ir.lt(eb, zero, alloc)?;
+        let z = ir.lt(ec, zero, alloc)?;
+        let id = ir.pred_false(alloc)?;
+        let (lhs, rhs) = match kind {
+            LawKind::Associative => {
+                let xy = ir.or(x, y, alloc)?;
+                let yz = ir.or(y, z, alloc)?;
+                (ir.or(xy, z, alloc)?, ir.or(x, yz, alloc)?)
+            }
+            LawKind::Commutative => (ir.or(x, y, alloc)?, ir.or(y, x, alloc)?),
+            LawKind::LeftIdentity => (ir.or(id, x, alloc)?, x),
+            LawKind::RightIdentity => (ir.or(x, id, alloc)?, x),
+            LawKind::Idempotent => (ir.or(x, x, alloc)?, x),
+            LawKind::Distributive => {
+                let yz = ir.or(y, z, alloc)?;
+                let xy = ir.and(x, y, alloc)?;
+                let xz = ir.and(x, z, alloc)?;
+                (ir.and(x, yz, alloc)?, ir.or(xy, xz, alloc)?)
+            }
+            LawKind::OrdReflexive | LawKind::OrdAntisymmetric | LawKind::OrdTransitive
+            | LawKind::EqReflexive | LawKind::EqSymmetric | LawKind::EqTransitive
+            | LawKind::HashEqConsistent | LawKind::PatternSubsetSound
+            | LawKind::PatternExhaustiveSound | LawKind::Custom | LawKind::FunctorFusion
+            | LawKind::CanonicalEq | LawKind::CanonicalHash => return Ok(None),
+        };
+        let forward = ir.implies(lhs, rhs, alloc)?;
+        let reverse = ir.implies(rhs, lhs, alloc)?;
+        let p = ir.and(forward, reverse, alloc)?;
+        return Ok(Some((p, [a, b, c], kind.arity())));
+    }
 
     match (form, kind) {
         (AlgebraicLawForm::NaturalIntOrd, LawKind::OrdReflexive | LawKind::EqReflexive) => {
@@ -558,13 +963,39 @@ fn build_algebraic_law_pred<'id>(
             let p = ir.implies(both, ge3, alloc)?;
             Ok(Some((p, [a, b, c], 3)))
         }
-        (AlgebraicLawForm::UninterpretedHashEq, LawKind::HashEqConsistent) => {
-            // a == b ==> hash(a) == hash(b) (discharged by congruence closure!)
-            let hash_fn = ir.add_func("hash", FuncArity::Unary, alloc)?;
-            let ha = ir.app(hash_fn, ea, alloc)?;
-            let hb = ir.app(hash_fn, eb, alloc)?;
+        (AlgebraicLawForm::IdentityFunctor, LawKind::FunctorFusion) => {
+            // Both maps reduce to application, composition to g(f(x)) for arbitrary f, g.
+            let f = ir.add_func("f", FuncArity::UNARY, alloc)?;
+            let g = ir.add_func("g", FuncArity::UNARY, alloc)?;
+            let mapped = ir.app(f, ea, alloc)?;
+            let twice = ir.app(g, mapped, alloc)?;
+            let inner = ir.app(f, ea, alloc)?;
+            let composed = ir.app(g, inner, alloc)?;
+            let p = ir.eq(twice, composed, alloc)?;
+            Ok(Some((p, [a, b, c], 3)))
+        }
+        (AlgebraicLawForm::ConstantKeyRawEncoding, LawKind::CanonicalEq) => {
+            let same_key = ir.pred_true(alloc)?;
+            let same_bytes = ir.eq(ea, eb, alloc)?;
+            let p = ir.implies(same_key, same_bytes, alloc)?;
+            Ok(Some((p, [a, b, c], 2)))
+        }
+        (AlgebraicLawForm::UninterpretedHashEq, LawKind::HashEqConsistent
+            | LawKind::CanonicalEq | LawKind::CanonicalHash) => {
+            // a and b are quotient keys. Each unary function acts on the previous result.
+            let (mut lhs, mut rhs) = (ea, eb);
+            if kind != LawKind::HashEqConsistent {
+                let encode = ir.add_func("encode", FuncArity::UNARY, alloc)?;
+                lhs = ir.app(encode, lhs, alloc)?;
+                rhs = ir.app(encode, rhs, alloc)?;
+            }
+            if kind != LawKind::CanonicalEq {
+                let hash = ir.add_func("hash", FuncArity::UNARY, alloc)?;
+                lhs = ir.app(hash, lhs, alloc)?;
+                rhs = ir.app(hash, rhs, alloc)?;
+            }
             let eq_ab = ir.eq(ea, eb, alloc)?;
-            let eq_h = ir.eq(ha, hb, alloc)?;
+            let eq_h = ir.eq(lhs, rhs, alloc)?;
             let p = ir.implies(eq_ab, eq_h, alloc)?;
             Ok(Some((p, [a, b, c], 2)))
         }
@@ -648,7 +1079,21 @@ fn build_algebraic_law_pred<'id>(
             let p = ir.lt(ea, ea, alloc)?;
             Ok(Some((p, [a, b, c], 1)))
         }
-        _ => Ok(None),
+        // All other form-kind combinations lack a corresponding algebraic lowering.
+        (
+            AlgebraicLawForm::NaturalIntOrd | AlgebraicLawForm::ReverseIntOrd
+            | AlgebraicLawForm::UninterpretedHashEq | AlgebraicLawForm::IntervalSubset
+            | AlgebraicLawForm::IntervalTwoArmExhaustive | AlgebraicLawForm::BrokenNonReflexiveOrd
+            | AlgebraicLawForm::BooleanSemiring | AlgebraicLawForm::IdentityFunctor
+            | AlgebraicLawForm::ConstantKeyRawEncoding,
+            LawKind::OrdReflexive | LawKind::OrdAntisymmetric | LawKind::OrdTransitive
+            | LawKind::EqReflexive | LawKind::EqSymmetric | LawKind::EqTransitive
+            | LawKind::HashEqConsistent | LawKind::PatternSubsetSound
+            | LawKind::PatternExhaustiveSound | LawKind::Custom
+            | LawKind::Associative | LawKind::Commutative | LawKind::LeftIdentity
+            | LawKind::RightIdentity | LawKind::Idempotent | LawKind::Distributive
+            | LawKind::FunctorFusion | LawKind::CanonicalEq | LawKind::CanonicalHash,
+        ) => Ok(None),
     }
 }
 
@@ -688,6 +1133,7 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("ord_empty_or_zero_fuel", 0),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
     let mut tested = 0u32;
@@ -760,8 +1206,10 @@ where
                     let ac = cmp(a, c);
                     let violated = match (ab, bc) {
                         (Ordering::Equal, Ordering::Equal) => ac != Ordering::Equal,
-                        (Ordering::Less, _) | (_, Ordering::Less) => ac != Ordering::Less,
-                        _ => false,
+                        (Ordering::Less, Ordering::Less | Ordering::Equal | Ordering::Greater)
+                        | (Ordering::Equal | Ordering::Greater, Ordering::Less) => ac != Ordering::Less,
+                        (Ordering::Greater, Ordering::Equal | Ordering::Greater)
+                        | (Ordering::Equal, Ordering::Greater) => false,
                     };
                     if violated {
                         return LawCheckResult::Counterexample(Witness {
@@ -781,12 +1229,15 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("ord_fuel_exhausted", tested),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
 
-    LawCheckResult::DischargedAuto {
-        digest: falsifier_pass_digest("ord", tested),
-        steps_used: tested,
+    // The sample set carries no evidence of complete domain coverage.
+    LawCheckResult::NeedsProof {
+        obligation_digest: falsifier_pass_digest("ord", tested),
+        reason: NeedsProofReason::NoAlgebraicForm,
+        hint: None,
     }
 }
 
@@ -821,6 +1272,7 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("hash_eq_empty_or_zero_fuel", 0),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
     let mut tested = 0u32;
@@ -912,12 +1364,15 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("hash_eq_fuel_exhausted", tested),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
 
-    LawCheckResult::DischargedAuto {
-        digest: falsifier_pass_digest("hash_eq", tested),
-        steps_used: tested,
+    // The sample set carries no evidence of complete domain coverage.
+    LawCheckResult::NeedsProof {
+        obligation_digest: falsifier_pass_digest("hash_eq", tested),
+        reason: NeedsProofReason::NoAlgebraicForm,
+        hint: None,
     }
 }
 
@@ -968,10 +1423,11 @@ where
     S: Fn(&P, &P) -> bool,
     W: Fn(&P, &[P]) -> Option<i64>,
 {
-    if samples.is_empty() || fuel.max_vectors == 0 {
+    if pats.is_empty() || samples.is_empty() || fuel.max_vectors == 0 {
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("pattern_domain_empty_or_zero_fuel", 0),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
     let mut tested = 0u32;
@@ -985,6 +1441,8 @@ where
                 break 'sub;
             }
             if !is_subset_fn(a, b) {
+                // A rejected pair still consumed one probe, even without a sample scan.
+                tested += 1;
                 continue;
             }
             for &x in samples {
@@ -1015,7 +1473,12 @@ where
     //      some arm in `arms`.
     //    - if `missing_witness(universe, arms)` is `Some(w)`, `w` MUST match `universe` AND match
     //      NO arm in `arms`.
-    if plant != LawPlant::SkipExhaustiveWitnessCheck && !exhausted {
+    // Either outcome needs at least one vector (samples is nonempty).
+    let check_witness = plant != LawPlant::SkipExhaustiveWitnessCheck;
+    if check_witness && tested >= fuel.max_vectors {
+        exhausted = true;
+    }
+    if check_witness && !exhausted {
         match missing_witness_fn(universe, arms) {
             None => {
                 for &x in samples {
@@ -1056,12 +1519,15 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("pattern_domain_fuel_exhausted", tested),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
 
-    LawCheckResult::DischargedAuto {
-        digest: falsifier_pass_digest("pattern_domain", tested),
-        steps_used: tested,
+    // The sample set carries no evidence of complete domain coverage.
+    LawCheckResult::NeedsProof {
+        obligation_digest: falsifier_pass_digest("pattern_domain", tested),
+        reason: NeedsProofReason::NoAlgebraicForm,
+        hint: None,
     }
 }
 
@@ -1071,6 +1537,14 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
     let trait_name = ob.law.trait_name.kept();
     let law_name = ob.law.law_name.kept();
     let target = ob.impl_target.kept();
+    if ob.law.trait_name.is_cut() || ob.law.law_name.is_cut() || ob.impl_target.is_cut()
+        || ob.law.arity != ob.law.kind.arity() || law_name != ob.law.kind.canonical_name()
+        || [trait_name, target].iter().any(|s| {
+            s.trim().is_empty() || s.contains("-/") || s.contains("/-") || s.chars().any(char::is_control)
+        })
+    {
+        return Err(fmt::Error);
+    }
     let theorem_leaf = match &ob.proof_hint {
         LawProofHint::LeanRef(thm) => thm.as_str().rsplit('.').next().unwrap_or(law_name),
         LawProofHint::Auto | LawProofHint::InlineExpr(_) | LawProofHint::ExternalRequired => {
@@ -1082,41 +1556,55 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
     writeln!(out, "set_option maxHeartbeats 200000")?;
     writeln!(out, "namespace BlazeLir.LawfulTraits")?;
     match ob.law.kind {
-        LawKind::OrdReflexive => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (cmp : Int → Int → Ordering) (h : ∀ a, cmp a a = Ordering.eq) (a : Int) : cmp a a = Ordering.eq := h a"
+        // A generic comparator with the law itself as a hypothesis is circular.
+        LawKind::OrdReflexive | LawKind::OrdAntisymmetric | LawKind::OrdTransitive
+        | LawKind::EqReflexive | LawKind::EqSymmetric | LawKind::EqTransitive
+        | LawKind::Custom => return Err(fmt::Error),
+        LawKind::Associative | LawKind::Commutative | LawKind::LeftIdentity
+        | LawKind::RightIdentity | LawKind::Idempotent | LawKind::Distributive
+            if ob.algebraic_form != Some(AlgebraicLawForm::BooleanSemiring) =>
+        {
+            return Err(fmt::Error);
+        }
+        LawKind::Associative => writeln!(out,
+            "theorem {theorem_leaf} (a b c : Bool) : ((a || b) || c) = (a || (b || c)) := by cases a <;> cases b <;> cases c <;> rfl"
+        )?,
+        LawKind::Commutative => writeln!(out,
+            "theorem {theorem_leaf} (a b : Bool) : (a || b) = (b || a) := by cases a <;> cases b <;> rfl"
+        )?,
+        LawKind::LeftIdentity => writeln!(out,
+            "theorem {theorem_leaf} (a : Bool) : (false || a) = a := by cases a <;> rfl"
+        )?,
+        LawKind::RightIdentity => writeln!(out,
+            "theorem {theorem_leaf} (a : Bool) : (a || false) = a := by cases a <;> rfl"
+        )?,
+        LawKind::Idempotent => writeln!(out,
+            "theorem {theorem_leaf} (a : Bool) : (a || a) = a := by cases a <;> rfl"
+        )?,
+        LawKind::Distributive => writeln!(out,
+            "theorem {theorem_leaf} (a b c : Bool) : (a && (b || c)) = ((a && b) || (a && c)) := by cases a <;> cases b <;> cases c <;> rfl"
+        )?,
+        LawKind::FunctorFusion => {
+            if ob.algebraic_form != Some(AlgebraicLawForm::IdentityFunctor) {
+                return Err(fmt::Error);
+            }
+            writeln!(out,
+                "theorem {theorem_leaf} (x : Int) (f g : Int → Int) : g (f x) = (g ∘ f) x := by rfl"
             )?;
         }
-        LawKind::OrdAntisymmetric => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (cmp : Int → Int → Ordering) (h : ∀ a b, cmp a b = (cmp b a).swap) (a b : Int) : cmp a b = (cmp b a).swap := h a b"
-            )?;
-        }
-        LawKind::OrdTransitive => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (le : Int → Int → Prop) (h : ∀ a b c, le a b → le b c → le a c) (a b c : Int) (hab : le a b) (hbc : le b c) : le a c := h a b c hab hbc"
-            )?;
-        }
-        LawKind::EqReflexive => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (eqv : Int → Int → Prop) (h : ∀ a, eqv a a) (a : Int) : eqv a a := h a"
-            )?;
-        }
-        LawKind::EqSymmetric => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (eqv : Int → Int → Prop) (h : ∀ a b, eqv a b → eqv b a) (a b : Int) (hab : eqv a b) : eqv b a := h a b hab"
-            )?;
-        }
-        LawKind::EqTransitive => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (eqv : Int → Int → Prop) (h : ∀ a b c, eqv a b → eqv b c → eqv a c) (a b c : Int) (hab : eqv a b) (hbc : eqv b c) : eqv a c := h a b c hab hbc"
-            )?;
+        LawKind::CanonicalEq | LawKind::CanonicalHash => {
+            if ob.algebraic_form != Some(AlgebraicLawForm::UninterpretedHashEq) {
+                return Err(fmt::Error);
+            }
+            if ob.law.kind == LawKind::CanonicalEq {
+                writeln!(out,
+                    "theorem {theorem_leaf} (encode : Int → Int) (a b : Int) (h : a = b) : encode a = encode b := by rw [h]"
+                )?;
+            } else {
+                writeln!(out,
+                    "theorem {theorem_leaf} (encode hash : Int → Int) (a b : Int) (h : a = b) : hash (encode a) = hash (encode b) := by rw [h]"
+                )?;
+            }
         }
         LawKind::HashEqConsistent => {
             writeln!(
@@ -1136,31 +1624,402 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
                 "theorem {theorem_leaf} (u_lo u_hi a_lo a_hi b_lo b_hi x : Int) (hu : u_lo ≤ x ∧ x ≤ u_hi) (hc : a_lo ≤ u_lo ∧ u_hi ≤ b_hi ∧ b_lo ≤ a_hi + 1) : (a_lo ≤ x ∧ x ≤ a_hi) ∨ (b_lo ≤ x ∧ x ≤ b_hi) := by omega"
             )?;
         }
-        LawKind::Custom => {
-            writeln!(
-                out,
-                "-- Custom law `{law_name}` on `{trait_name}` for `{target}` requires a domain-specific Lean proof."
-            )?;
-        }
     }
     writeln!(out, "end BlazeLir.LawfulTraits")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AlgebraicLawForm, LawCheckResult, LawFuel, LawKind, LawObligation, LawPlant, LawProofHint,
+        LeanTheorem, NeedsProofReason, TraitLaw, Witness, WitnessReason, check_law_obligation,
+        emit_lean_law_obligation, falsify_hash_eq_laws, falsify_ord_laws, falsify_pattern_domain_laws,
+        falsify_pattern_domain_laws_planted,
+    };
+    use crate::ProofHint;
+    use core::cmp::Ordering;
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Erased, FixedString, with_brand};
-    use blaze_sim::{Config, broke, check};
+    use blaze_own::{Alloc, BrandedAlloc, Erased, FixedString, TextHead};
+    use blaze_sim::{Config, Tape, broke, check};
 
     fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
         let erased = Erased::new(Counting::new(TestHeap));
-        let out = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
-            f(&alloc)
-        });
+        let out = BrandedAlloc::scope(Alloc::of(&erased), f);
         erased.inner().assert_empty();
         out
+    }
+
+    #[test]
+    fn proof_fn_lowering_checks_the_contract_before_canonicalizing() {
+        use super::{ProofFnLawDecl, ProofFnLawError};
+
+        for (name, kind, arity, ensures) in [
+            ("assoc", LawKind::Associative, 3, "op(op(a, b), c) == op(a, op(b, c))"),
+            ("comm", LawKind::Commutative, 2, "op(a, b) == op(b, a)"),
+            ("left_id", LawKind::LeftIdentity, 1, "op(id, a) == a"),
+            ("right_id", LawKind::RightIdentity, 1, "op(a, id) == a"),
+            ("idempotent", LawKind::Idempotent, 1, "op(a, a) == a"),
+            ("distributive", LawKind::Distributive, 3,
+                "mul(a, add(b, c)) == add(mul(a, b), mul(a, c))"),
+            ("functor_fusion", LawKind::FunctorFusion, 3,
+                "map(map(x, f), g) == map(x, compose(g, f))"),
+        ] {
+            let decl = ProofFnLawDecl { trait_name: "Algebra", name, arity, requires: None, ensures };
+            assert_eq!(TraitLaw::from_proof_fn(decl), Ok(TraitLaw::canonical("Algebra", kind)));
+            assert_eq!(LawKind::from_law_name(kind.canonical_name()), kind);
+            assert_eq!(
+                TraitLaw::from_proof_fn(ProofFnLawDecl { requires: Some("false"), ..decl }),
+                Err(ProofFnLawError::WrongRequires),
+            );
+        }
+        let decl = ProofFnLawDecl {
+            trait_name: "Encoding", name: "canonical_eq", arity: 2,
+            requires: Some("a == b"), ensures: "encode(a) == encode(b)",
+        };
+        assert_eq!(
+            TraitLaw::from_proof_fn(decl),
+            Ok(TraitLaw::canonical("Encoding", LawKind::CanonicalEq)),
+        );
+        assert_eq!(
+            TraitLaw::from_proof_fn(ProofFnLawDecl {
+                name: "canonical_hash", ensures: "hash(encode(a)) == hash(encode(b))", ..decl
+            }),
+            Ok(TraitLaw::canonical("Encoding", LawKind::CanonicalHash)),
+        );
+        for (invalid, error) in [
+            (ProofFnLawDecl { name: "other", ..decl }, ProofFnLawError::UnknownLaw),
+            (ProofFnLawDecl { arity: 1, ..decl }, ProofFnLawError::WrongArity),
+            (ProofFnLawDecl { requires: None, ..decl }, ProofFnLawError::WrongRequires),
+            (ProofFnLawDecl { ensures: "true", ..decl }, ProofFnLawError::WrongEnsures),
+        ] {
+            assert_eq!(TraitLaw::from_proof_fn(invalid), Err(error));
+        }
+    }
+
+    #[test]
+    fn proof_fn_lowering_ignores_spacing_between_tokens_only() {
+        use super::{ProofFnLawDecl, ProofFnLawError};
+
+        let decl = ProofFnLawDecl {
+            trait_name: "Encoding", name: "canonical_eq", arity: 2,
+            requires: Some(" a==b\n"), ensures: "encode( a )\t==encode(b)",
+        };
+        assert_eq!(
+            TraitLaw::from_proof_fn(decl),
+            Ok(TraitLaw::canonical("Encoding", LawKind::CanonicalEq)),
+        );
+        assert_eq!(
+            TraitLaw::from_proof_fn(ProofFnLawDecl {
+                trait_name: "Algebra", name: "assoc", arity: 3, requires: None,
+                ensures: "op( op(a, b), c )==op(a,op(b,c))",
+            }),
+            Ok(TraitLaw::canonical("Algebra", LawKind::Associative)),
+        );
+        for requires in ["a!=b", "a = = b"] {
+            assert_eq!(
+                TraitLaw::from_proof_fn(ProofFnLawDecl { requires: Some(requires), ..decl }),
+                Err(ProofFnLawError::WrongRequires),
+            );
+        }
+        for ensures in ["encode(a)==encode(a)", "en code(a)==encode(b)"] {
+            assert_eq!(
+                TraitLaw::from_proof_fn(ProofFnLawDecl { ensures, ..decl }),
+                Err(ProofFnLawError::WrongEnsures),
+            );
+        }
+    }
+
+    #[test]
+    fn solver_proofs_build_a_reproducible_subject_bound_law_set() {
+        use super::VerifiedLawSet;
+
+        assert_eq!(VerifiedLawSet::ASSOCIATIVE, 0x01);
+        assert_eq!(VerifiedLawSet::COMMUTATIVE, 0x02);
+        assert_eq!(VerifiedLawSet::LEFT_IDENTITY, 0x04);
+        assert_eq!(VerifiedLawSet::RIGHT_IDENTITY, 0x08);
+        assert_eq!(VerifiedLawSet::IDENTITY, 0x0c);
+        assert_eq!(VerifiedLawSet::IDEMPOTENT, 0x10);
+        assert_eq!(VerifiedLawSet::DISTRIBUTIVE, 0x20);
+        assert_eq!(VerifiedLawSet::FUNCTOR_FUSION, 0x40);
+        assert_eq!(VerifiedLawSet::CANONICAL_EQ, 0x80);
+
+        let replay = |target: &str, form, cases: &[(LawKind, Option<u8>)]| run_leak_checked(|alloc| {
+            let base = LawObligation {
+                law: TraitLaw::canonical("Algebra", LawKind::Associative),
+                impl_target: TextHead::of(target),
+                proof_hint: LawProofHint::Auto,
+                algebraic_form: Some(form),
+            };
+            let Some(subject) = base.subject_digest() else { panic!("expected complete subject") };
+            let mut set = VerifiedLawSet::empty(subject);
+            assert!(set.is_empty());
+            assert!(set.witness().is_none());
+            for &(kind, bit) in cases {
+                let ob = LawObligation {
+                    law: TraitLaw::canonical("Algebra", kind),
+                    ..base
+                };
+                let result = check_law_obligation(&ob, LawFuel::DEFAULT, alloc);
+                let Ok(LawCheckResult::DischargedAuto { proof, .. }) = result else {
+                    panic!("expected proof of {kind:?}, got {result:?}");
+                };
+                assert_eq!(kind.algebraic_bit(), bit);
+                let before = set.digest();
+                let bits = set.bits();
+                assert_eq!(set.record_verified(&proof), bit.is_some());
+                assert_eq!(set.bits(), bits | bit.unwrap_or(0));
+                assert_eq!(set.digest() != before, bit.is_some());
+                assert_eq!(set.witness().is_some(), !set.is_empty());
+                if let Some(witness) = set.witness() {
+                    assert_eq!(set.digest(), witness.digest());
+                    assert_eq!(Some(witness.subject_digest()), ob.subject_digest());
+                }
+
+                for other in [
+                    LawObligation { impl_target: TextHead::of("Unrelated"), ..ob },
+                    LawObligation { law: TraitLaw::canonical("OtherTrait", kind), ..ob },
+                ] {
+                    let Some(other_subject) = other.subject_digest() else {
+                        panic!("expected complete foreign subject");
+                    };
+                    let mut foreign = VerifiedLawSet::empty(other_subject);
+                    let empty_digest = foreign.digest();
+                    assert!(!foreign.record_verified(&proof));
+                    assert!(foreign.is_empty());
+                    assert!(foreign.witness().is_none());
+                    assert_eq!(foreign.digest(), empty_digest);
+                }
+
+                let mut buf = FixedString::<1024>::new();
+                assert_eq!(emit_lean_law_obligation(&ob, &mut buf), Ok(()));
+                let Ok(text) = buf.text() else { panic!("Lean obligation exceeds buffer") };
+                assert!(text.contains(kind.canonical_name()));
+            }
+            set
+        });
+        let boolean = [
+            (LawKind::Associative, Some(0x01)),
+            (LawKind::Commutative, Some(0x02)),
+            (LawKind::LeftIdentity, Some(0x04)),
+            (LawKind::RightIdentity, Some(0x08)),
+            (LawKind::Idempotent, Some(0x10)),
+            (LawKind::Distributive, Some(0x20)),
+        ];
+        let functor = [(LawKind::FunctorFusion, Some(0x40))];
+        // Equal hashes alone cannot certify equality of the encodings.
+        let encoding = [(LawKind::CanonicalHash, None), (LawKind::CanonicalEq, Some(0x80))];
+        for (form, cases, bits) in [
+            (AlgebraicLawForm::BooleanSemiring, boolean.as_slice(), 0x3f),
+            (AlgebraicLawForm::IdentityFunctor, functor.as_slice(), 0x40),
+            (AlgebraicLawForm::UninterpretedHashEq, encoding.as_slice(), 0x80),
+        ] {
+            let set = replay("Bool", form, cases);
+            assert_eq!(set.bits(), bits);
+            assert_eq!(
+                set.contains(VerifiedLawSet::IDENTITY),
+                form == AlgebraicLawForm::BooleanSemiring,
+            );
+            assert!(set.witness().is_some());
+            assert_eq!(set.digest(), replay("Bool", form, cases).digest());
+            assert_ne!(set.digest(), replay("OtherBool", form, cases).digest());
+        }
+    }
+
+    #[test]
+    fn algebraic_law_cert_binds_callee_and_identity_only_after_verification() {
+        run_leak_checked(|alloc| {
+            let ob = LawObligation {
+                law: TraitLaw::canonical("Algebra", LawKind::Associative),
+                impl_target: TextHead::of("Bool"),
+                proof_hint: LawProofHint::Auto,
+                algebraic_form: Some(AlgebraicLawForm::BooleanSemiring),
+            };
+            let Some(subject) = ob.subject_digest() else { panic!("expected complete subject") };
+            let mut set = super::VerifiedLawSet::empty(subject);
+            let callee = [1; 32];
+            assert_eq!(set.algebraic_law_cert(callee), None);
+            let Ok(LawCheckResult::DischargedAuto { proof, .. }) =
+                check_law_obligation(&ob, LawFuel::DEFAULT, alloc)
+            else {
+                panic!("expected associativity proof");
+            };
+            assert_eq!(proof.identity_const(), None);
+            assert!(set.record_verified(&proof));
+            assert_eq!(set.identity_const(), None);
+            let ob = LawObligation {
+                law: TraitLaw::canonical("Algebra", LawKind::LeftIdentity),
+                ..ob
+            };
+            let Ok(LawCheckResult::DischargedAuto { proof, .. }) =
+                check_law_obligation(&ob, LawFuel::DEFAULT, alloc)
+            else {
+                panic!("expected left identity proof");
+            };
+            assert_eq!(proof.identity_const(), Some(0));
+            let mut conflicting = set;
+            conflicting.identity_const = Some(1);
+            let before = conflicting;
+            assert!(!conflicting.record_verified(&proof));
+            assert_eq!(conflicting, before);
+
+            assert!(set.record_verified(&proof));
+            assert_eq!(set.identity_const(), Some(0));
+            let witness = *set.digest().as_bytes();
+            let mut expected = super::Hasher::new_derive_key(super::ALGEBRAIC_LAW_CERT_DOMAIN);
+            expected.update(&callee);
+            expected.update(&[set.bits(), 1]);
+            expected.update(&0u64.to_le_bytes());
+            expected.update(&witness);
+            let cert = set.algebraic_law_cert(callee);
+            assert_eq!(cert, Some((witness, expected.finalize())));
+            assert_ne!(cert, set.algebraic_law_cert([2; 32]));
+        });
+    }
+
+    #[test]
+    fn truncated_subjects_have_no_digest_and_cut_names_cannot_mint_proofs() {
+        use super::VerifiedLawSet;
+
+        run_leak_checked(|alloc| {
+            let first = "abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghX";
+            let second = "abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghY";
+            assert_ne!(first, second);
+            let cut = TextHead::<64>::of(first);
+            let prefix = LawObligation {
+                law: TraitLaw::canonical("Algebra", LawKind::Associative),
+                impl_target: TextHead::of(cut.kept()),
+                proof_hint: LawProofHint::Auto,
+                algebraic_form: Some(AlgebraicLawForm::BooleanSemiring),
+            };
+            assert_eq!(prefix.impl_target.kept().len(), 64);
+            assert!(!prefix.impl_target.is_cut());
+            let Some(subject) = prefix.subject_digest() else { panic!("expected complete prefix") };
+            for target in [first, second] {
+                assert_eq!(target.len(), 65);
+                let truncated = LawObligation { impl_target: TextHead::of(target), ..prefix };
+                assert_eq!(prefix.impl_target.kept(), truncated.impl_target.kept());
+                assert!(truncated.impl_target.is_cut());
+                assert_eq!(truncated.subject_digest(), None);
+                assert_ne!(prefix.digest(), truncated.digest());
+                assert!(matches!(
+                    check_law_obligation(&truncated, LawFuel::DEFAULT, alloc),
+                    Ok(LawCheckResult::NeedsProof { .. })
+                ));
+            }
+
+            let cut_trait = LawObligation {
+                law: TraitLaw { trait_name: cut, ..prefix.law },
+                ..prefix
+            };
+            let cut_law = LawObligation {
+                law: TraitLaw { law_name: cut, ..prefix.law },
+                ..prefix
+            };
+            assert_eq!(cut_trait.subject_digest(), None);
+            for ob in [cut_trait, cut_law] {
+                assert!(matches!(
+                    check_law_obligation(&ob, LawFuel::DEFAULT, alloc),
+                    Ok(LawCheckResult::NeedsProof { .. })
+                ));
+            }
+
+            let result = check_law_obligation(&prefix, LawFuel::DEFAULT, alloc);
+            let Ok(LawCheckResult::DischargedAuto { proof, .. }) = result else {
+                panic!("expected proof for the complete prefix, got {result:?}");
+            };
+            let mut matching = VerifiedLawSet::empty(subject);
+            assert!(matching.record_verified(&proof));
+        });
+    }
+
+    #[test]
+    fn failed_or_missing_encoding_proofs_cannot_grant_canonical_equality() {
+        run_leak_checked(|alloc| {
+            let broken = LawObligation {
+                law: TraitLaw::canonical("Encoding", LawKind::CanonicalEq),
+                impl_target: TextHead::of("Raw"),
+                proof_hint: LawProofHint::Auto,
+                algebraic_form: Some(AlgebraicLawForm::ConstantKeyRawEncoding),
+            };
+            let missing = LawObligation { algebraic_form: None, ..broken };
+            let mismatched = LawObligation {
+                algebraic_form: Some(AlgebraicLawForm::BooleanSemiring), ..broken
+            };
+            let mut buf = FixedString::<1024>::new();
+            assert!(emit_lean_law_obligation(&broken, &mut buf).is_err());
+            assert!(matches!(
+                check_law_obligation(&mismatched, LawFuel::DEFAULT, alloc),
+                Ok(LawCheckResult::NeedsProof { reason: NeedsProofReason::NoAlgebraicForm, .. })
+            ));
+            let Some(subject) = broken.subject_digest() else { panic!("expected complete subject") };
+            let mut set = super::VerifiedLawSet::empty(subject);
+            let empty_digest = set.digest();
+            let congruent = LawObligation {
+                algebraic_form: Some(AlgebraicLawForm::UninterpretedHashEq),
+                ..broken
+            };
+            assert_ne!(broken.subject_digest(), congruent.subject_digest());
+            assert_ne!(broken.subject_digest(), missing.subject_digest());
+            let Some(matching_subject) = congruent.subject_digest() else {
+                panic!("expected complete congruent subject");
+            };
+            let mut matching = super::VerifiedLawSet::empty(matching_subject);
+            assert_ne!(empty_digest, matching.digest());
+            let low_fuel = LawFuel { max_steps: 1, ..LawFuel::DEFAULT };
+            let refuted = check_law_obligation(&broken, LawFuel::DEFAULT, alloc);
+            let unsupported = check_law_obligation(&missing, LawFuel::DEFAULT, alloc);
+            let unknown = check_law_obligation(&congruent, low_fuel, alloc);
+            for outcome in [refuted, unsupported, unknown] {
+                if let Ok(LawCheckResult::DischargedAuto { proof, .. }) = outcome {
+                    assert!(!set.record_verified(&proof));
+                }
+                assert_eq!(set.bits(), 0);
+                assert_eq!(set.digest(), empty_digest);
+            }
+            assert!(matches!(refuted, Ok(LawCheckResult::Counterexample(Witness {
+                reason: WitnessReason::SolverCounterexample,
+                values: [a, b, ..], arity: 2, ..
+            })) if a != b));
+            let result = check_law_obligation(&congruent, LawFuel::DEFAULT, alloc);
+            let Ok(LawCheckResult::DischargedAuto { proof, .. }) = result else {
+                panic!("expected canonical equality by congruence, got {result:?}");
+            };
+            assert!(matching.record_verified(&proof));
+            assert!(matching.contains(super::VerifiedLawSet::CANONICAL_EQ));
+            assert!(!set.record_verified(&proof));
+            assert!(set.is_empty());
+            assert!(set.witness().is_none());
+            assert_eq!(set.digest(), empty_digest);
+            assert!(matches!(unsupported, Ok(LawCheckResult::NeedsProof {
+                reason: NeedsProofReason::NoAlgebraicForm, ..
+            })));
+            assert!(matches!(unknown, Ok(LawCheckResult::NeedsProof {
+                reason: NeedsProofReason::SolverUnknown, ..
+            })));
+            assert_eq!(LawKind::Custom.algebraic_bit(), None);
+            assert_eq!(LawKind::HashEqConsistent.algebraic_bit(), None);
+        });
+    }
+
+    #[test]
+    fn solver_unknown_retains_the_law_proof_hint() {
+        run_leak_checked(|alloc| {
+            let ob = LawObligation {
+                law: TraitLaw::canonical("OrdStrategy", LawKind::OrdTransitive),
+                impl_target: TextHead::of("i64"),
+                proof_hint: LawProofHint::Auto,
+                algebraic_form: Some(AlgebraicLawForm::NaturalIntOrd),
+            };
+            let fuel = LawFuel { max_steps: 1, ..LawFuel::DEFAULT };
+            assert!(matches!(
+                check_law_obligation(&ob, fuel, alloc),
+                Ok(LawCheckResult::NeedsProof {
+                    reason: NeedsProofReason::SolverUnknown,
+                    hint: Some(ProofHint::FuelExhausted { used_steps: 1, limit_steps: 1, .. }),
+                    ..
+                })
+            ));
+        });
     }
 
     #[test]
@@ -1208,10 +2067,9 @@ mod tests {
                     proof_hint: LawProofHint::Auto,
                     algebraic_form: Some(form),
                 };
-                let res = check_law_obligation(&ob, LawFuel::DEFAULT, alloc)
-                    .expect("law check must succeed");
+                let res = check_law_obligation(&ob, LawFuel::DEFAULT, alloc);
                 assert!(
-                    matches!(res, LawCheckResult::DischargedAuto { .. }),
+                    matches!(res, Ok(LawCheckResult::DischargedAuto { .. })),
                     "expected DischargedAuto for {:?}/{:?}, got {:?}",
                     law.kind,
                     form,
@@ -1226,13 +2084,13 @@ mod tests {
                 proof_hint: LawProofHint::Auto,
                 algebraic_form: Some(AlgebraicLawForm::BrokenNonReflexiveOrd),
             };
-            let res = check_law_obligation(&broken, LawFuel::DEFAULT, alloc).unwrap();
+            let res = check_law_obligation(&broken, LawFuel::DEFAULT, alloc);
             assert!(matches!(
                 res,
-                LawCheckResult::Counterexample(Witness {
+                Ok(LawCheckResult::Counterexample(Witness {
                     reason: WitnessReason::SolverCounterexample,
                     ..
-                })
+                }))
             ));
         });
     }
@@ -1244,11 +2102,11 @@ mod tests {
         // 1. Valid total orders pass!
         assert!(matches!(
             falsify_ord_laws(|a, b| a.cmp(&b), &samples, LawFuel::DEFAULT),
-            LawCheckResult::DischargedAuto { .. }
+            LawCheckResult::NeedsProof { reason: NeedsProofReason::NoAlgebraicForm, .. }
         ));
         assert!(matches!(
             falsify_ord_laws(|a, b| a.cmp(&b).reverse(), &samples, LawFuel::DEFAULT),
-            LawCheckResult::DischargedAuto { .. }
+            LawCheckResult::NeedsProof { reason: NeedsProofReason::NoAlgebraicForm, .. }
         ));
 
         // 2. Buggy `f32`-style `NaN` comparator (sentinel 99 always returns `Less`!):
@@ -1256,13 +2114,11 @@ mod tests {
         let nan_cmp = |a: i64, b: i64| -> Ordering {
             if a == 99 || b == 99 { Ordering::Less } else { a.cmp(&b) }
         };
-        match falsify_ord_laws(nan_cmp, &samples, LawFuel::DEFAULT) {
-            LawCheckResult::Counterexample(w) => {
-                assert_eq!(w.reason, WitnessReason::OrdNotReflexive);
-                assert_eq!(w.args(), &[99, 99]);
-            }
-            other => panic!("buggy NaN Ord MUST fail with Counterexample, got {other:?}"),
-        }
+        assert!(matches!(
+            falsify_ord_laws(nan_cmp, &samples, LawFuel::DEFAULT),
+            LawCheckResult::Counterexample(w)
+                if w.reason == WitnessReason::OrdNotReflexive && w.args() == &[99, 99]
+        ));
 
         // 3. Buggy non-antisymmetric comparator (reflexive on diagonal, but `(1, 2)` and `(2, 1)`
         //    both return `Less`!): MUST fail naming `(1, 2)`!
@@ -1275,13 +2131,11 @@ mod tests {
                 a.cmp(&b)
             }
         };
-        match falsify_ord_laws(non_antisym, &samples, LawFuel::DEFAULT) {
-            LawCheckResult::Counterexample(w) => {
-                assert_eq!(w.reason, WitnessReason::OrdNotAntisymmetric);
-                assert_eq!(w.args(), &[1, 2]);
-            }
-            other => panic!("non-antisymmetric Ord MUST fail with Counterexample, got {other:?}"),
-        }
+        assert!(matches!(
+            falsify_ord_laws(non_antisym, &samples, LawFuel::DEFAULT),
+            LawCheckResult::Counterexample(w)
+                if w.reason == WitnessReason::OrdNotAntisymmetric && w.args() == &[1, 2]
+        ));
 
         // 4. Buggy non-transitive rock-paper-scissors comparator (`0 < 1 < 2 < 0`):
         let rps = |a: i64, b: i64| -> Ordering {
@@ -1291,13 +2145,11 @@ mod tests {
                 _ => a.cmp(&b),
             }
         };
-        match falsify_ord_laws(rps, &[0, 1, 2], LawFuel::DEFAULT) {
-            LawCheckResult::Counterexample(w) => {
-                assert_eq!(w.reason, WitnessReason::OrdNotTransitive);
-                assert_eq!(w.args(), &[0, 1, 2]);
-            }
-            other => panic!("non-transitive Ord MUST fail with Counterexample, got {other:?}"),
-        }
+        assert!(matches!(
+            falsify_ord_laws(rps, &[0, 1, 2], LawFuel::DEFAULT),
+            LawCheckResult::Counterexample(w)
+                if w.reason == WitnessReason::OrdNotTransitive && w.args() == &[0, 1, 2]
+        ));
     }
 
     #[test]
@@ -1312,39 +2164,40 @@ mod tests {
                 &samples,
                 LawFuel::TIGHT,
             ),
-            LawCheckResult::DischargedAuto { .. }
+            LawCheckResult::NeedsProof { reason: NeedsProofReason::NoAlgebraicForm, .. }
         ));
 
         // Broken: mod-2 equality, identity hash -> `eq(0, 2) == true` but `hash(0) != hash(2)`!
-        match falsify_hash_eq_laws(
-            |a, b| (a & 1) == (b & 1),
-            i64::cast_unsigned,
-            &samples,
-            LawFuel::TIGHT,
-        ) {
-            LawCheckResult::Counterexample(w) => {
-                assert_eq!(w.reason, WitnessReason::HashEqMismatch);
-                assert_eq!(w.args(), &[0, 2]);
-            }
-            other => panic!("inconsistent Hash/Eq MUST fail with Counterexample, got {other:?}"),
-        }
+        assert!(matches!(
+            falsify_hash_eq_laws(
+                |a, b| (a & 1) == (b & 1),
+                |a| u64::from_le_bytes(a.to_le_bytes()),
+                &samples,
+                LawFuel::TIGHT,
+            ),
+            LawCheckResult::Counterexample(w)
+                if w.reason == WitnessReason::HashEqMismatch && w.args() == &[0, 2]
+        ));
 
-        // Lean proof ref discharge + isolated Lean 4 v4.35.0 obligation emission.
+        // Unverified Lean proof reference + isolated Lean 4 v4.35.0 obligation emission.
         run_leak_checked(|alloc| {
-            let thm = LeanTheorem::parse("BlazeLir.LawfulTraits.int_interval_subset_sound")
-                .expect("valid Lean theorem");
+            let Ok(thm) = LeanTheorem::parse("BlazeLir.LawfulTraits.int_interval_subset_sound") else {
+                panic!("invalid Lean theorem name");
+            };
             let ob = LawObligation {
                 law: TraitLaw::canonical("PatternDomain", LawKind::PatternSubsetSound),
                 impl_target: TextHead::of("IntIntervalDomain"),
                 proof_hint: LawProofHint::LeanRef(thm),
                 algebraic_form: None,
             };
-            let res = check_law_obligation(&ob, LawFuel::TIGHT, alloc).unwrap();
-            assert_eq!(res, LawCheckResult::DischargedProofRef(thm));
+            let res = check_law_obligation(&ob, LawFuel::TIGHT, alloc);
+            assert!(matches!(res, Ok(LawCheckResult::NeedsProof {
+                reason: NeedsProofReason::ExternalProofRequested, ..
+            })));
 
             let mut buf = FixedString::<1024>::new();
-            emit_lean_law_obligation(&ob, &mut buf).expect("emit Lean obligation");
-            let emitted = buf.text().expect("fits buffer");
+            assert_eq!(emit_lean_law_obligation(&ob, &mut buf), Ok(()));
+            let Ok(emitted) = buf.text() else { panic!("Lean obligation exceeds buffer") };
             assert!(emitted.contains("set_option maxHeartbeats 200000"));
             assert!(emitted.contains("namespace BlazeLir.LawfulTraits"));
             assert!(emitted.contains("theorem int_interval_subset_sound"));
@@ -1352,17 +2205,47 @@ mod tests {
     }
 
     #[test]
+    fn pattern_witness_requires_a_remaining_vector() {
+        for subset in [true, false] {
+            for max_vectors in [1, 2] {
+                let called = core::cell::Cell::new(false);
+                let result = falsify_pattern_domain_laws(
+                    &[0], &0, &[], &[0],
+                    |_, _| true,
+                    |_, _| subset,
+                    |_, _| {
+                        called.set(true);
+                        Some(0)
+                    },
+                    LawFuel { max_vectors, ..LawFuel::TIGHT },
+                );
+                assert_eq!(called.get(), max_vectors == 2);
+                if max_vectors == 1 {
+                    assert!(matches!(result, LawCheckResult::NeedsProof {
+                        reason: NeedsProofReason::FuelExhausted, ..
+                    }));
+                } else {
+                    assert!(matches!(result, LawCheckResult::NeedsProof {
+                        reason: NeedsProofReason::NoAlgebraicForm, ..
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn planted_bug_controls_are_caught_by_sim_oracle() {
         // Planted SkipExhaustiveWitnessCheck MUST be caught by the oracle!
-        let check_with_plant = |plant: LawPlant| -> Result<(), blaze_sim::Broke> {
+        let check_with_plant = |tape: &Tape, plant: LawPlant| -> Result<(), blaze_sim::Broke> {
             let universe = (0i64, 10i64);
-            let arms = [(0i64, 4i64)]; // Missing 5..=10!
-            let samples = [0, 1, 4, 5, 6, 10];
+            let last = tape.int_in(0i64..=9, "last covered value");
+            let arm = (0i64, last);
+            let samples = [0, 1, last, last + 1, 4, 5, 6, 10];
             // Intentionally buggy `missing_witness` that falsely claims exhaustive (`None`)!
             let res = falsify_pattern_domain_laws_planted(
-                &[universe, arms[0]],
+                &[universe, arm],
                 &universe,
-                &arms,
+                &[arm],
                 &samples,
                 |&(lo, hi), x| lo <= x && x <= hi,
                 |&(a_lo, a_hi), &(b_lo, b_hi)| b_lo <= a_lo && a_hi <= b_hi,
@@ -1374,8 +2257,10 @@ mod tests {
                 res,
                 LawCheckResult::Counterexample(Witness {
                     reason: WitnessReason::PatternExhaustiveUnsound,
+                    values: [x, ..],
+                    arity: 1,
                     ..
-                })
+                }) if i128::from(last) < x && x <= i128::from(universe.1)
             ) {
                 return Err(broke!(oracle: "missed unsound exhaustive claim"));
             }
@@ -1383,11 +2268,11 @@ mod tests {
         };
 
         // Clean implementation catches the unsound exhaustive claim 100% of the time.
-        check(Config::cases(16), |_tape| check_with_plant(LawPlant::None));
+        check(Config::cases(16), |tape| check_with_plant(tape, LawPlant::None));
 
         // Planted `SkipExhaustiveWitnessCheck` is caught immediately!
-        let planted_outcome = blaze_sim::search(Config::cases(16), |_tape| {
-            check_with_plant(LawPlant::SkipExhaustiveWitnessCheck)
+        let planted_outcome = blaze_sim::search(Config::cases(16), |tape| {
+            check_with_plant(tape, LawPlant::SkipExhaustiveWitnessCheck)
         });
         assert!(
             matches!(planted_outcome, blaze_sim::Verdict::Failed(_)),

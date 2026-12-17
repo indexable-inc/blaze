@@ -1,0 +1,96 @@
+{
+  "crate": "blaze-int",
+  "edition_2026_11_ready": false,
+  "edition_blockers": [
+    "Narrowed::stop and Cast::narrow_or_stop panic in production. blaze-cas/src/plain/extent.rs uses both Int::narrow_or_stop and const Cast::narrow_or_stop."
+  ],
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Keep the remaining time of an infinite deadline unbounded at clock saturation.",
+      "mechanism": "Return Nanos::MAX for Deadline::NEVER and retain saturating subtraction for finite deadlines. Cover saturated deadlines and their finite neighbor.",
+      "files": [
+        "crates/blaze-int/src/time.rs",
+        "crates/blaze-int/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P2",
+      "summary": "Keep infinite deadlines pending even at the maximum timestamp.",
+      "mechanism": "Excluded NEVER from elapsed deadlines and used equal-width byte conversions in sign-extension examples and tests.",
+      "files": [
+        "crates/blaze-int/src/lib.rs",
+        "crates/blaze-int/src/tests.rs",
+        "crates/blaze-int/src/time.rs"
+      ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P2",
+      "summary": "Remove integer as casts while preserving const conversions.",
+      "mechanism": "Resize little-endian byte arrays with explicit sign extension, target range checks and intentional low-byte truncation.",
+      "files": [
+        "crates/blaze-int/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Replace four integer edge and conversion test macros with generic functions.",
+      "mechanism": "Keep table expansion for concrete const methods, trait implementations and test dispatch. Test-only casts remain independent oracles. Static review only.",
+      "files": [
+        "crates/blaze-int/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H439",
+      "severity": "P2",
+      "summary": "Removed test std and casts. Consolidated table! and check_pairs! into impls! to retain exhaustive checks without duplicating conversion rows.",
+      "mechanism": "Static review only. Use core TryFrom, big-endian suffixes, fixed sign-extension cases, fmt::Write and two expected-panic tests. No dependencies, build script or integration tests.",
+      "files": [
+        "crates/blaze-int/src/lib.rs",
+        "crates/blaze-int/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H504",
+      "severity": "P2",
+      "summary": "Replace the four conversion macros with explicit const methods, trait implementations and edge tests.",
+      "mechanism": "Preserve 43 widening, 89 narrowing and saturating, and 60 truncating pairs with their pointer-width guards. Match test results explicitly.",
+      "files": [
+        "crates/blaze-int/src/lib.rs",
+        "crates/blaze-int/src/widen.rs",
+        "crates/blaze-int/src/narrow.rs",
+        "crates/blaze-int/src/truncate.rs",
+        "crates/blaze-int/src/pair_tests.rs",
+        "crates/blaze-int/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Explicit checked/truncating/wrapping/saturating integer conversion primitives replacing `as` across 32 workspace crates; audited clean in H49 (#3909) and synced in H75 (#3935)."
+  },
+  "conclusions": [
+    "H472 Static review only. Reviewed integer conversions and saturating time arithmetic. No builds, checks or tests ran.",
+    "Deep H49 audit (#3909) found zero P0/P1 narrowing, sign-extension, overflow, or time-conversion defects in crates/blaze-int/src/{lib.rs,time.rs,tests.rs}; ledger synced in H75 (#3935).",
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    "H234 Static review found no workspace signature mismatch. Added i64::MIN formatting and deadline boundary cases.",
+    "H260 Static review found no listed Stage-0 incompatibilities or defects in signed minimum handling, narrowing, saturation, masked indices or time arithmetic. No source changes or test runs.",
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 Static review covered widening, narrowing, saturation and truncation. Two panic sites are required by narrow_or_stop_names_the_value_and_both_types. Int::narrow_or_stop calls Narrowed::stop for a formatted String naming the value and both types. The const fn Cast::narrow_or_stop uses a literal &str naming both types because it cannot format the value.",
+    "H408 Static review found no legacy Vec or Frame types. Private table!, impls!, widen!, narrow!, truncate! and test check_pairs! generate pair-specific const methods, trait implementations or test dispatch that generic functions cannot generate. Idx assertions reject invalid const parameters at compile time. crates/blaze-std/src/lib.rs re-exports blaze_int::* and crates/blaze-own/src/lib.rs re-exports blaze_int and Int.",
+    "H408 Int::narrow_or_stop retains its panicking signature pending a joint port to Int::narrow in crates/blaze-cas/src/plain/extent.rs, crates/blaze-cas/src/plain/format.rs, crates/blaze-cas/src/plain/tests.rs, crates/blaze-causal/src/tests.rs, crates/blaze-cert/src/type_borrow_cert.rs, crates/blaze-cond/src/bdd.rs, crates/blaze-cond/src/isop.rs, crates/blaze-cond/src/portable.rs, crates/blaze-cond/src/space.rs, crates/blaze-ids/src/b3.rs, crates/blaze-ids/src/b3/tests.rs, crates/blaze-ids/src/bits/tests.rs, crates/blaze-ids/src/each.rs, crates/blaze-ids/src/key.rs, crates/blaze-ids/src/lib.rs, crates/blaze-ids/src/many.rs, crates/blaze-ids/src/many/tests.rs, crates/blaze-kit/examples/bench/mod.rs, crates/blaze-kit/examples/codec.rs, crates/blaze-kit/examples/table.rs, crates/blaze-lex/src/tests.rs, crates/blaze-mem/src/chunks.rs, crates/blaze-mem/src/root.rs, crates/blaze-swiss/src/lib.rs, crates/blaze-text/src/float/mod.rs, crates/blaze-text/src/float/parse.rs, crates/blaze-typeck/src/fixture.rs, tools/bfind/crates/bfind-extract/src/tests.rs.",
+    "H408 Cast::narrow_or_stop retains its panicking signature pending a joint port to Cast::narrow in crates/blaze-blake3/src/tree.rs, crates/blaze-cas/src/plain/extent.rs, crates/blaze-columns/src/enc/bits.rs, crates/blaze-frost/src/tests.rs, crates/blaze-ids/src/b3.rs, crates/blaze-mem/src/arena.rs, crates/blaze-mem/src/chunks.rs, crates/blaze-own/src/archetypal.rs, crates/blaze-own/src/bit_col.rs, crates/blaze-own/src/btree.rs, crates/blaze-own/src/indexed_soa.rs, crates/harness/harness-native-flecs-derive/src/golden.rs.",
+    "H408 Keep Narrowed::stop public through the re-exports in crates/blaze-std/src/lib.rs:960 (bstd::int), crates/blaze-memchr/src/lib.rs:31 and crates/blaze-own/src/lib.rs:217. The only direct call found is Int::narrow_or_stop in crates/blaze-int/src/lib.rs:167.",
+    "H504 Static review only. Production panics in Narrowed::stop and Cast::narrow_or_stop remain the sole edition blocker.",
+    "H523 LLM-first whole-port audit: already clean across all metrics (0 glob imports, 0 unwrap/expect, 0 real numeric as casts, 0 allows, 0 finite-enum wildcards). Static review only; no builds or tests run."
+  ]
+}

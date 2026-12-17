@@ -33,7 +33,7 @@ impl Came {
     #[must_use]
     pub fn of(&self, n: usize) -> Option<f32> {
         let k = self.0.partition_point(|s| s.0 <= n);
-        k.checked_sub(1).map(|k| self.0[k].1)
+        self.0.get(k.checked_sub(1)?).map(|step| step.1)
     }
 }
 

@@ -32,7 +32,7 @@ use crate::names_record::{LoadNames, NamesRecord, RecordNames, Verified, encode}
 use crate::resolve::{CrateNames, Names, aligned};
 use crate::task::Serial;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 const K0: &str = "#![no_core]
 pub mod a {
@@ -67,6 +67,134 @@ impl<'a> LoadNames<'a> for Loaded {
     fn load(&self, krate: usize) -> Option<&'a [u8]> {
         self.0.get(krate).copied()
     }
+}
+
+fn trait_fixture(texts: &'static Texts) -> (Names<'static>, NamesRecord<'static>) {
+    let fresh = super::entry::resolved(&[input("k", "/k/lib.rs", &[])], texts);
+    let krate = fresh.crates()[0];
+    assert!(krate.notes.is_empty(), "{:?}", krate.notes);
+    let bump = super::SyncFrame::leaked();
+    let bytes = aligned(&encode(blaze_own::Arena::of(bump), krate).expect("encode"), bump);
+    (fresh, NamesRecord::open(Verified::check(bytes).expect("verify")))
+}
+
+#[test]
+fn trait_globs_respect_the_callers_visibility_in_builders_and_records() {
+    use crate::names::{ScopeRead, World, traits_exported_for, traits_in_scope};
+
+    static SOURCE: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]
+mod other {
+    pub trait PubAnon {}
+    pub trait PrivAnon {}
+}
+mod a {
+    trait Hidden {}
+    pub trait Public {}
+    pub use crate::other::PubAnon as _;
+    use crate::other::PrivAnon as _;
+    mod child { use super::*; use crate::relay::*; }
+}
+use a::*;
+mod relay { pub use crate::a::*; pub use crate::back::*; }
+mod back { pub use crate::relay::*; }
+mod b { use crate::a::*; }
+mod outside { use crate::b::*; }
+mod shadow { pub use crate::a::*; struct Public; struct PubAnon; }
+mod indirect { use crate::shadow::*; }
+mod renamed { pub use crate::a::Public as Alias; }
+mod replace { use crate::renamed::*; trait Alias {} }
+mod diamond { use crate::shadow::*; use crate::relay::*; }
+")]]);
+
+    fn check<W: World<&'static str>>(world: &W, root: ItemKey, alloc: blaze_own::Alloc<'_>) {
+        let key = |module: ItemKey, name: &'static str| {
+            world.scope(module).expect("scope").get(Namespace::Types, name).expect("read binding").expect(name).def.key
+        };
+        let traits = |module: ItemKey| traits_in_scope::<&'static str, _>(world, module, alloc).expect("traits in scope");
+        let exported = |target, caller| traits_exported_for::<&'static str, _>(world, target, caller, alloc).expect("glob traits");
+        let a = key(root, "a");
+        let other = key(root, "other");
+        let hidden = key(a, "Hidden");
+        let public = key(a, "Public");
+        let pub_anon = key(other, "PubAnon");
+        let priv_anon = key(other, "PrivAnon");
+        let a_traits = traits(a);
+        assert!(a_traits.contains(&pub_anon) && a_traits.contains(&priv_anon), "both anonymous imports are local to a");
+        let root_traits = traits(root);
+        assert!(root_traits.contains(&public) && root_traits.contains(&pub_anon), "public trait and `pub use .. as _` reach root");
+        assert!(!root_traits.contains(&hidden) && !root_traits.contains(&priv_anon), "private trait and private `as _` stay in a");
+        assert_eq!(&exported(a, root)[..], &root_traits[..]);
+        assert_eq!(&exported(a, key(a, "child"))[..], &a_traits[..]);
+        // The child can name a's private traits directly, but neither relay can import them.
+        assert_eq!(&exported(key(root, "back"), key(a, "child"))[..], &root_traits[..]);
+        assert!(exported(key(root, "b"), key(root, "outside")).is_empty(), "private glob stays in b");
+        assert!(traits(key(a, "child")).contains(&hidden), "a child can see its parent's private trait");
+        let b_traits = traits(key(root, "b"));
+        assert!(b_traits.contains(&public) && b_traits.contains(&pub_anon) && !b_traits.contains(&hidden) && !b_traits.contains(&priv_anon), "a private glob imports only visible traits locally");
+        assert!(traits(key(root, "outside")).is_empty(), "b's private glob cannot re-export traits");
+        let shadow = key(root, "shadow");
+        assert_eq!(&traits(shadow)[..], &[pub_anon], "only named traits can be shadowed");
+        assert_eq!(&exported(shadow, root)[..], &[pub_anon], "even a private type blocks re-export");
+        assert_eq!(&traits(key(root, "indirect"))[..], &[pub_anon], "a blocker on the only route hides Public");
+        let replace = key(root, "replace");
+        assert_eq!(&traits(replace)[..], &[key(replace, "Alias")], "the bound spelling controls shadowing");
+        assert_eq!(&traits(key(root, "diamond"))[..], &root_traits[..], "the unshadowed arm still imports Public");
+    }
+
+    let (fresh, record) = trait_fixture(&SOURCE);
+    let alloc = super::SyncFrame::leaked().alloc();
+    check(&fresh, fresh.root(0), alloc);
+    check(&record, record.root_module(), alloc);
+}
+
+#[test]
+fn small_acyclic_glob_replays_do_not_starve_later_spellings() {
+    use crate::names::traits_in_scope;
+    use std::boxed::Box;
+
+    // Each spelling has a blocked and a clear route. Charging every edge
+    // and module to one shared counter exhausted it before the last name.
+    let mut text = std::string::String::from("#![no_core]\nmod source {\n");
+    for i in 0..256 {
+        text += &format!("pub trait T{i} {{}}\n");
+    }
+    text += "}\nmod blocked { pub use crate::source::*;\n";
+    for i in 0..256 {
+        text += &format!("struct T{i};\n");
+    }
+    text += "}\nuse blocked::*; use source::*;\n";
+    for i in 0..130 {
+        text += &format!("mod m{i} {{}} use m{i}::*;\n");
+    }
+    let source: &'static str = Box::leak(text.into_boxed_str());
+    let files: &'static [(&'static str, &'static str)] = Vec::leak(std::vec![("/k/lib.rs", source)]);
+    let texts = Box::leak(Box::new(Texts(Vec::leak(std::vec![files]))));
+    let (fresh, record) = trait_fixture(texts);
+    let alloc = super::SyncFrame::leaked().alloc();
+    let expected = traits_in_scope::<&'static str, _>(&fresh, fresh.root(0), alloc).expect("builder traits");
+    assert_eq!(expected.len(), 256);
+    let actual = traits_in_scope::<&'static str, _>(&record, record.root_module(), alloc).expect("record traits");
+    assert_eq!(&actual[..], &expected[..]);
+}
+
+#[cfg(feature = "records")]
+#[test]
+fn changing_only_trait_import_visibility_invalidates_the_glob_read() {
+    use crate::names_cells::{NameCell, seen_by_record};
+
+    static PRIVATE: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]\nmod a { pub trait T {} } use a::T;")]]);
+    static PUBLIC: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]\nmod a { pub trait T {} } pub use a::T;")]]);
+    let read = |texts: &'static Texts| {
+        let (_, record) = trait_fixture(texts);
+        let module = record.root_module();
+        let key = record.scope(module).expect("root").get(Namespace::Types, "T").expect("T").def.key;
+        let digest = seen_by_record(&record, None, &[], NameCell::Module { module }).expect("read").expect("module");
+        (key, digest)
+    };
+    let (before, private) = read(&PRIVATE);
+    let (after, public) = read(&PUBLIC);
+    assert_eq!(before, after);
+    assert_ne!(private, public);
 }
 
 /// Paths from a crate's root module whose every segment is bound directly where it is looked
@@ -135,7 +263,7 @@ fn a_names_record_answers_in_place_with_no_allocation() {
         let written = Written { kind, segments };
         let b = path(&read, roots[krate], ns, written, c);
         let a = path(&fresh, roots[krate], ns, written, g);
-        if a.is_err() || a != b || b.is_ok_and(|r| r.whole(segments.len()).is_none()) {
+        if a.is_err() || a != b || b.map_or(false, |r| r.whole(segments.len()).is_none()) {
             wrong.push(format!("`{kind:?} {}` in crate {krate}: fresh {a:?}, record {b:?}", segments.join("::")));
         }
         if krate == 0 {

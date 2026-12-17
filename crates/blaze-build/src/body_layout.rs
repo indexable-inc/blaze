@@ -2,30 +2,35 @@
 
 use core::alloc::Allocator;
 
+use blaze_own::Int;
+use crate::u32_to_usize;
+
 use blaze_code::record::{Space, Symbol, Target as RecordTarget};
 use blaze_emit::opt::direct_isel::{DirectIselOpts, DirectIselOut};
 use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Sink, Variadic};
 use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, FnAttrs, RefKind, SlotId};
 use blaze_lir::{Builder, Flags, Ty, Value as Ssa, VerifiedFunc};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith};
+use blaze_own::cap::Vec as CapVec;
 use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces};
 use blaze_typeck::typed_body::{
     ASM_CONST_PIECE, AggregateKind, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId,
     ConstKind, Local, LoweringHints, Operand, PlaceId, PortableTy, PortableTys, StmtKind, Unwind,
     Value, VerifiedLowering, ref_flags, verify_lowering_in,
 };
-use blaze_typeck::{AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
+use blaze_typeck::{Adt, AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
 
+use crate::abi_split_result::{self, Boundary, SplitColdVariantAbi, SplitColdVariantPlan, Transport};
 use crate::drop_lower::{self, DropAnalysis};
-use crate::body_lower::{CalleeTarget, ContractAssumeMode, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
-use crate::guarded::guard;
-use crate::instance::PtyMap;
+use crate::body_lower::{CalleeTarget, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
+use crate::guarded::{Guarded, guard, scratch as scratch_vec};
+use crate::instance::{PtyMap, ground};
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListAbi, Which};
-use crate::layout::{DynChain, Fields, LayoutCx, LayoutId, Layouts, TagEncoding, Tail, Variants};
+use crate::layout::{DynChain, Fields, LayoutCx, LayoutError, LayoutId, Layouts, Refusal, TagEncoding, Tail, Variants};
 use crate::lower_lir::{
     BitFieldLayout, BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState,
-    DropTarget, DynamicReceiverPlan, EnumTag, FieldLayout, IndirectReceiver, IntrinsicResult,
+    DropTarget, DynamicReceiverPlan, EnumTag, FieldAt, FieldLayout, IndirectReceiver, IntrinsicResult,
     IntrinsicValue, LayoutKind, NeedsDrop, StageBAsm, StageBError, StageBIntrinsic, StageBLowerCx,
     StageBOpts, TypeLayout, UnsizeCopy, UnsizeMetadata, UnsizePlan, VerifiedStageB, WitnessPlan,
     lower_do_machine_to_lir_with_allocator, lower_lowering_to_b_with_allocator,
@@ -36,6 +41,214 @@ use crate::sink_bridge::{
 use crate::{Abi, Adts, BuildError, Built, Instance, List, PanicConst, Subst, UsingCapQuery};
 
 mod const_data;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ContextualDrop {
+    None,
+    Bound,
+    Missing,
+    Incompatible,
+}
+
+fn alloc_item(names: &dyn crate::type_name::TypeNames, key: ItemKey) -> bool {
+    let mut canonical = false;
+    names.item_path(key, &mut |path| {
+        canonical = matches!(path, "blaze_own::alloc_ref::Alloc" | "blaze_own::Alloc" | "bstd::Alloc");
+    }) && canonical
+}
+
+pub(crate) fn is_canonical_alloc(
+    names: Option<&dyn crate::type_name::TypeNames>,
+    ty: PTy,
+    tys: blaze_typeck::PTys<'_>,
+) -> Result<bool, BuildError> {
+    let PNode::Adt(key, args) = tys.node(ty).map_err(BuildError::Erasure)? else {
+        return Ok(false);
+    };
+    Ok(tys.list(args).map_err(BuildError::Erasure)?.is_empty()
+        && names.is_some_and(|names| alloc_item(names, key)))
+}
+
+/// Per lowering. Ground is append-only. The declaration table can already
+/// contain Alloc from an impl header even when the function has no provider.
+#[derive(Default)]
+pub(crate) struct AllocLookup {
+    canonical: Option<PTy>,
+    ground_prefix: usize,
+    declarations: Option<((usize, usize), usize)>,
+}
+
+impl AllocLookup {
+    fn resolve<W: Adts + ?Sized>(
+        &mut self,
+        adts: &W,
+        mut owner: PNode,
+        ground: &mut blaze_typeck::PortableTys<'_>,
+    ) -> Result<Option<PTy>, BuildError> {
+        if self.canonical.is_some() {
+            return Ok(self.canonical);
+        }
+        let Some(names) = adts.type_names() else { return Ok(None) };
+        let candidate = |node: &PNode| {
+            let PNode::Adt(key, args) = *node else { return None };
+            (args.len == 0 && alloc_item(names, key)).then_some(key)
+        };
+        let tys = ground.view();
+        let mut key = tys.nodes().skip(self.ground_prefix).find_map(candidate);
+        self.ground_prefix = tys.len();
+        // References to a local ADT can have their own impl. Its declaration
+        // table still supplies the canonical identity for selecting on &T.
+        if key.is_none() {
+            let mut remaining = tys.len();
+            while let PNode::Ref(_, inner) = owner {
+                remaining = remaining.checked_sub(1).ok_or(BuildError::Malformed {
+                    what: "a cycle in a contextual drop reference type",
+                })?;
+                owner = tys.node(inner).map_err(BuildError::Erasure)?;
+            }
+        }
+        if let (None, PNode::Adt(item, _)) = (key, owner) {
+            if let Some(adt) = adts.adt(item) {
+                let table = adt.types;
+                let identity = table.identity();
+                let prefix = self.declarations.filter(|(id, _)| *id == identity)
+                    .map_or(0, |(_, len)| len);
+                key = table.nodes().skip(prefix).find_map(candidate);
+                self.declarations = Some((identity, table.len()));
+            }
+        }
+        if let Some(key) = key {
+            self.canonical = Some(ground.intern(PNode::Adt(key, List::EMPTY)).map_err(BuildError::Erasure)?);
+        }
+        Ok(self.canonical)
+    }
+}
+
+pub(crate) fn contextual_drop(
+    adts: &dyn Adts,
+    ty: PTy,
+    context: Option<PTy>,
+    ground: &mut blaze_typeck::PortableTys<'_>,
+    lookup: &mut AllocLookup,
+) -> Result<ContextualDrop, BuildError> {
+    resolve_contextual_drop(adts, ty, context, ground, lookup, |canonical, ground| {
+        // An impl index can know about Alloc even when neither type table
+        // contains it. Only the world can decide whether that impl exists.
+        adts.drop_with_alloc(ty, canonical, ground)
+    })
+}
+
+pub(super) fn implements_drop_with<W: Adts + ?Sized>(
+    adts: &W,
+    ty: PTy,
+    provider: PTy,
+    ground: &mut blaze_typeck::PortableTys<'_>,
+) -> Result<bool, BuildError> {
+    match adts.drop_with_impl(ty, provider, ground) {
+        Ok(_) => Ok(true),
+        Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl { .. })
+            | BuildError::NoLangFn { expr: None, name: "drop_with" }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// A negative provider lookup only excludes that provider. Retain a separate
+/// obligation for move analysis if Alloc would have supplied a destructor.
+pub(super) fn resolve_contextual_drop<W: Adts + ?Sized>(
+    adts: &W,
+    ty: PTy,
+    context: Option<PTy>,
+    ground: &mut blaze_typeck::PortableTys<'_>,
+    lookup: &mut AllocLookup,
+    required: impl FnOnce(Option<PTy>, &mut blaze_typeck::PortableTys<'_>) -> Result<bool, BuildError>,
+) -> Result<ContextualDrop, BuildError> {
+    let owner = ground.view().node(ty).map_err(BuildError::Erasure)?;
+    // Only these heads have impl buckets. Importing a closure's own body here
+    // could recursively request the body currently being built.
+    if !matches!(owner, PNode::Adt(..) | PNode::Tuple(..) | PNode::Array(..)
+        | PNode::Slice(..) | PNode::Ref(..) | PNode::Ptr(..))
+    {
+        return Ok(ContextualDrop::None);
+    }
+    if let Some(provider) = context {
+        if implements_drop_with(adts, ty, provider, ground)? {
+            return Ok(ContextualDrop::Bound);
+        }
+        if is_canonical_alloc(adts.type_names(), provider, ground.view())? {
+            lookup.canonical = Some(provider);
+            return Ok(ContextualDrop::None);
+        }
+    }
+    let required = required(lookup.resolve(adts, owner, ground)?, ground)?;
+    Ok(if !required {
+        ContextualDrop::None
+    } else if context.is_some() {
+        ContextualDrop::Incompatible
+    } else {
+        ContextualDrop::Missing
+    })
+}
+
+/// Owners with a concrete `DropWith<Alloc>` implementation in blaze-own
+/// or blaze-hash. Their storage can hide a payload requiring teardown.
+fn alloc_container(path: &str) -> bool {
+    use blaze_typeck::drop_with::DropItem;
+
+    match DropItem::from_path(path) {
+        DropItem::Buffer | DropItem::IndexedVec | DropItem::IndexedString | DropItem::Bits
+        | DropItem::Buckets | DropItem::Map | DropItem::Set => true,
+        DropItem::Bump | DropItem::BrandedBump | DropItem::FixedState => false,
+        DropItem::Unknown => matches!(path,
+            "blaze_own::cap::SmallTagCol" | "blaze_own::cap::VecDeque"
+            | "blaze_own::cap::BTreeMap" | "blaze_own::cap::BTreeSet"
+            | "blaze_own::cap::Arc" | "blaze_own::cap::Rc" | "blaze_own::cap::ThinArc"
+            | "blaze_own::cap::ThinStr" | "blaze_own::cap::Heap4" | "blaze_own::cap::BucketWriter"
+            | "blaze_own::cap::FlatMap" | "blaze_own::cap::FlatSet" | "blaze_own::cap::Packed"
+            | "blaze_own::cap::SharedSegs" | "blaze_hash::cap::OrderMap" | "blaze_hash::cap::OrderSet"
+            | "blaze_hash::cap::shared::Map" | "blaze_hash::cap::shared::Set"
+        ),
+    }
+}
+
+pub(crate) fn library_alloc_drop(
+    names: Option<&dyn crate::type_name::TypeNames>,
+    ty: PTy,
+    tys: blaze_typeck::PTys<'_>,
+) -> Result<bool, BuildError> {
+    let PNode::Adt(key, _) = tys.node(ty).map_err(BuildError::Erasure)? else {
+        return Ok(false);
+    };
+    let mut owner = false;
+    Ok(names.is_some_and(|names| names.item_path(key, &mut |path| owner = alloc_container(path))) && owner)
+}
+
+pub(crate) fn library_bump(
+    names: Option<&dyn crate::type_name::TypeNames>,
+    context: PTy,
+    tys: blaze_typeck::PTys<'_>,
+) -> bool {
+    use blaze_typeck::drop_with::DropItem;
+
+    let Some(names) = names else { return false };
+    let role = |key| {
+        let mut role = DropItem::Unknown;
+        if names.item_path(key, &mut |path| role = DropItem::from_path(path)) {
+            role
+        } else {
+            DropItem::Unknown
+        }
+    };
+    let Ok(PNode::Adt(key, args)) = tys.node(context) else { return false };
+    let Ok(args) = tys.list(args) else { return false };
+    let owner = role(key);
+    if owner == DropItem::Bump {
+        return args.is_empty();
+    }
+    let [inner] = args else { return false };
+    owner == DropItem::BrandedBump
+        && matches!(tys.node(*inner), Ok(PNode::Adt(k, params))
+            if role(k) == DropItem::Bump && matches!(tys.list(params), Ok([])))
+}
 
 /// A split plan for AIR whose entry ABI includes a coroutine state pointer.
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +303,10 @@ impl<A: Allocator> core::ops::Deref for StageBStatics<A> {
 }
 
 /// Lower a checked ordinary function directly to verified LIR.
+///
+/// For bodies naming synthesized nominal types, pass [`crate::ComptimeAdts`]
+/// as `adts`. Both direct lowering and Stage B must see the same overlay so
+/// constructor indices, discriminants and layout agree.
 pub fn build_checked_stage_b<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
@@ -98,24 +315,10 @@ pub fn build_checked_stage_b<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
-    build_checked_stage_b_with_contracts(
-        body, checked, sig, subst, adts, alloc, ContractAssumeMode::VerifiedOnly, false,
-    )
-}
-
-/// Lower directly with the same contract proof policy as `lower_checked_to_air_with_contracts`.
-pub fn build_checked_stage_b_with_contracts<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
-    sig: &FnSig<'_>,
-    subst: &mut Subst<'_, '_>,
-    adts: &dyn Adts,
-    alloc: A,
-    contract_assume_mode: ContractAssumeMode,
-    verified_contracts: bool,
-) -> Result<AirStageB<A>, BuildError> {
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let body = &exec.body();
     let air = lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Build, contract_assume_mode, verified_contracts,
+        &exec, sig, subst, adts, alloc, LowerEntry::Build,
     )?;
     build_direct_stage_b(air, Some(body), subst, adts, alloc)
 }
@@ -159,11 +362,11 @@ impl<'b, A: Allocator + Copy> DirectStage<'b, A> {
         scratch: Alloc<'_>,
         alloc: A,
     ) -> Result<Self, BuildError> {
-        // Move all caches before borrowing any columns for hints or verification.
+        // Move the mutable caches and borrow the completed bitset from the guarded AIR.
         let direct = DirectHints {
             ground_to_air: core::mem::replace(&mut air.air_types, PtyMap::new_in(alloc)),
             drop_answers: core::mem::replace(&mut air.drop_answers, PtyMap::new_in(alloc)),
-            array_literal_tys: core::mem::replace(&mut air.array_tys, blaze_own::Vec::new_in(alloc)),
+            array_literal_tys: air.array_tys.as_slice(),
             hints: air.facts.hints(),
         };
         let body = verify_lowering_in(air.view(), scratch).map_err(BuildError::AirBody)?;
@@ -202,7 +405,7 @@ impl<'b, A: Allocator + Copy> DirectStage<'b, A> {
         adts: &dyn Adts,
         coroutine: Option<AirCoroutine>,
         slots: Option<CoroutineSlotMap<'b>>,
-        slot_locals_out: Option<&mut Vec<(u32, Local), A>>,
+        slot_locals_out: Option<&mut CapVec<(u32, Local)>>,
         scratch: Alloc<'_>,
         alloc: A,
     ) -> Result<AirStageB<A>, BuildError> {
@@ -230,9 +433,8 @@ pub fn build_air_stage_b<A: Allocator + Copy>(
 pub(crate) fn build_owned_coroutine<A: Allocator + Copy>(
     air: &LoweredAir<A>, subst: &mut Subst<'_, '_>, adts: &dyn Adts,
     coroutine: AirCoroutine, slots: Option<CoroutineSlotMap<'_>>,
-    locals: &mut Vec<(u32, Local), A>, alloc: A,
+    locals: &mut CapVec<(u32, Local)>, scratch: Alloc<'_>, alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
-    let scratch = subst.scratch;
     let mut cx = LowerCx::owned(air, subst, adts, Some(coroutine), alloc)?;
     cx.coroutine_slots = slots;
     materialize_air_stage_b(cx, Some(locals), alloc, scratch)
@@ -240,15 +442,37 @@ pub(crate) fn build_owned_coroutine<A: Allocator + Copy>(
 
 fn materialize_air_stage_b<A: Allocator + Copy>(
     mut cx: LowerCx<'_, '_, '_, A>,
-    slot_locals_out: Option<&mut Vec<(u32, Local), A>>,
+    slot_locals_out: Option<&mut CapVec<(u32, Local)>>,
     alloc: A,
     scratch: Alloc<'_>,
 ) -> Result<AirStageB<A>, BuildError> {
     let body = cx.body;
     let opts = cx.stage_opts();
-    let result = lower_lowering_to_b_with_allocator(body, cx.hints, &mut cx, opts, alloc, scratch);
+    let result = if let Some((plan, boundary)) = cx.split_boundary()? {
+        abi_split_result::lower::<Result<VerifiedStageB<A>, StageBError>, A>(
+            body, plan, boundary, scratch, |overlay, transport, alias| {
+                cx.transport = Some(transport);
+                if let Some((reply, dest)) = alias {
+                    // The existing CallPoly sets these flags only on success.
+                    // Reconstruction cannot unwind or run user code.
+                    let affected = cx.drops.flags().affected;
+                    if let Some(&range) = affected.get(dest.index()) {
+                        with alloc = cx.layout_cx.scratch {
+                            cx.work.0.split_flags.extend_from_slice(affected);
+                            cx.work.0.split_flags.resize(reply.index(), blaze_typeck::typed_body::Range::EMPTY);
+                            cx.work.0.split_flags.push(range);
+                        }
+                    }
+                }
+                let hints = LoweringHints { root_places: None, ..cx.hints };
+                Ok::<_, BuildError>(lower_lowering_to_b_with_allocator(overlay, hints, &mut cx, opts, alloc, scratch))
+            },
+        )?
+    } else {
+        lower_lowering_to_b_with_allocator(body, cx.hints, &mut cx, opts, alloc, scratch)
+    };
     if let Some(out) = slot_locals_out {
-        out.extend_from_slice(&cx.local_slots);
+        with alloc = scratch { out.extend_from_slice(&cx.work.0.local_slots); }
     }
     if let Some(error) = cx.failure {
         return Err(error);
@@ -287,7 +511,7 @@ fn finish_stage_b<A: Allocator + Copy, L: StageBLir>(
             Some(RefKind::Vtable) => cx.vtables.len(),
             None => 0,
         };
-        if reference.place as usize >= limit {
+        if u32_to_usize(reference.place) >= limit {
             return Err(BuildError::Malformed {
                 what: "an AIR reference without a resolved directory row",
             });
@@ -315,7 +539,7 @@ impl Names for DirectoryNames {
             Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => return None,
         };
         let mut key = [0; 32];
-        key[..4].copy_from_slice(&place.to_le_bytes());
+        key.get_mut(..4)?.copy_from_slice(&place.to_le_bytes());
         Some(Named::Symbol(Symbol(key)))
     }
 
@@ -370,24 +594,26 @@ impl PreparedAirStageB<'_> {
         emitted.code_align = source.code_align;
         emitted.relro_align = source.relro_align;
         emitted.is_x86_64 = source.is_x86_64;
-        emitted.code.extend_from_slice(&source.code);
-        emitted.relro.extend_from_slice(&source.relro);
-        emitted.relocs.extend_from_slice(&source.relocs);
-        emitted.words.extend_from_slice(&source.words);
-        emitted.pads.extend_from_slice(&source.pads);
-        emitted.unwind.extend_from_slice(&source.unwind);
-        emitted.loops.extend_from_slice(&source.loops);
-        emitted.live.extend_from_slice(&source.live);
-        emitted.polls.extend_from_slice(&source.polls);
-        emitted.frames.extend_from_slice(&source.frames);
-        emitted.positions.extend_from_slice(&source.positions);
-        emitted.reads.extend_from_slice(&source.reads);
-        emitted.names.extend_from_slice(&source.names);
-        emitted.declared.extend_from_slice(&source.declared);
-        emitted.text.extend_from_slice(&source.text);
-        emitted.traps.extend_from_slice(&source.traps);
-        emitted.position_slots.extend_from_slice(&source.position_slots);
-        for &target in &source.targets {
+        with alloc = alloc {
+            emitted.code.extend_from_slice(&source.code);
+            emitted.relro.extend_from_slice(&source.relro);
+            emitted.relocs.extend_from_slice(&source.relocs);
+            emitted.words.extend_from_slice(&source.words);
+            emitted.pads.extend_from_slice(&source.pads);
+            emitted.unwind.extend_from_slice(&source.unwind);
+            emitted.loops.extend_from_slice(&source.loops);
+            emitted.live.extend_from_slice(&source.live);
+            emitted.polls.extend_from_slice(&source.polls);
+            emitted.frames.extend_from_slice(&source.frames);
+            emitted.positions.extend_from_slice(&source.positions);
+            emitted.reads.extend_from_slice(&source.reads);
+            emitted.names.extend_from_slice(&source.names);
+            emitted.declared.extend_from_slice(&source.declared);
+            emitted.text.extend_from_slice(&source.text);
+            emitted.traps.extend_from_slice(&source.traps);
+            emitted.position_slots.extend_from_slice(&source.position_slots);
+        }
+        for &target in source.targets.iter() {
             bind_target(&mut emitted, target, names)?;
         }
         Ok(DirectIselOut { emitted, clobbers: self.selected.clobbers, stats: self.selected.stats })
@@ -445,7 +671,9 @@ fn symbolic_binding_preserves_target_indices_across_spaces() {
         let Some(Named::Symbol(symbol)) = DirectoryNames.name(outside) else {
             panic!("directory reference must be symbolic");
         };
-        bind_target(&mut emitted, RecordTarget { space, symbol }, &Resolved).expect("bind target");
+        if let Err(err) = bind_target(&mut emitted, RecordTarget { space, symbol }, &Resolved) {
+            panic!("bind target: {err:?}");
+        }
     }
     assert_eq!(emitted.targets.len(), 2);
     assert_eq!(emitted.targets[0], RecordTarget { space: Space::WeakOutside, symbol: Symbol::of_name("weak") });
@@ -463,8 +691,10 @@ pub fn prepare_checked_stage_b_cold<'a>(
     adts: &dyn Adts,
     alloc: Alloc<'a>,
 ) -> Result<ColdAirStageB<'a>, BuildError> {
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let body = &exec.body();
     let air = lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Build, ContractAssumeMode::VerifiedOnly, false,
+        &exec, sig, subst, adts, alloc, LowerEntry::Build,
     )?;
     let mut lowering = guard(air, alloc);
     let stage = DirectStage::verify(&mut lowering.0, Some(body), alloc, alloc)?;
@@ -490,7 +720,7 @@ fn prepare_cold<'a>(
     selection: DirectIselOpts<'a>,
     alloc: Alloc<'a>,
 ) -> Result<ColdAirStageB<'a>, BuildError> {
-    if cx.needs_const_data()? {
+    if cx.needs_const_data()? || cx.split_boundary()?.is_some() {
         return materialize_air_stage_b(cx, None, alloc, alloc)?.into_plain().map(ColdAirStageB::Materialized);
     }
     let body = cx.body;
@@ -543,11 +773,17 @@ pub(crate) fn owned_pre_split<'a>(
     air: &LoweredAir<Alloc<'a>>, subst: &mut Subst<'_, '_>, adts: &dyn Adts,
     coroutine: AirCoroutine, alloc: Alloc<'a>,
 ) -> (VerifiedFunc<Alloc<'a>>, blaze_lir::coroutine_machine::MachineShape) {
-    let mut cx = LowerCx::owned(air, subst, adts, Some(coroutine), alloc).unwrap();
+    let mut cx = match LowerCx::owned(air, subst, adts, Some(coroutine), alloc) {
+        Ok(cx) => cx,
+        Err(err) => panic!("prepare coroutine lowering: {err:?}"),
+    };
     let opts = cx.stage_opts();
     let result = lower_do_machine_to_lir_with_allocator(cx.body, cx.hints, &mut cx, opts, alloc, alloc);
     assert!(cx.failure.is_none(), "{:?}", cx.failure);
-    result.unwrap()
+    match result {
+        Ok(machine) => machine,
+        Err(err) => panic!("lower coroutine machine: {err:?}"),
+    }
 }
 
 pub(crate) fn build_from_stage_b<A: Allocator + Copy>(
@@ -581,41 +817,54 @@ struct StageInput<'b> {
 struct DirectHints<'b, A: Allocator> {
     hints: LoweringHints<'b>,
     ground_to_air: PtyMap<AirTy, A>,
-    array_literal_tys: blaze_own::Vec<u64, A>,
+    array_literal_tys: &'b [u64],
     drop_answers: PtyMap<bool, A>,
 }
 
-pub(super) fn mark_array_ty<A: Allocator>(bits: &mut blaze_own::Vec<u64, A>, ty: AirTy) {
-    let word = ty.index() / 64;
-    if word >= bits.len() {
-        bits.resize(word + 1, 0);
-    }
-    bits[word] |= 1u64 << (ty.0 % 64);
+enum ArrayLiteralTys<'b, 'g> {
+    Direct(&'b [u64]),
+    Collected(Guarded<'g, CapVec<u64>>),
 }
 
-impl<A: Allocator + Copy> DirectHints<'_, A> {
-    fn collect(air: &StageInput<'_>, alloc: A) -> Self {
-        let mut ground_to_air = PtyMap::new_in(alloc);
-        // Insert in reverse so the first AIR index wins for duplicate ground types.
-        for (idx, &ty) in air.ground_types.iter().enumerate().rev() {
-            ground_to_air.set(ty, AirTy(idx as u32));
-        }
-        let mut array_literal_tys = blaze_own::Vec::new_in(alloc);
-        let view = air.body.view();
-        for index in 0..view.stmt_len() {
-            if let StmtKind::Assign {
-                value: Value::Aggregate { kind: AggregateKind::Array, ty, .. },
-                ..
-            } = view.statement_at(index).kind {
-                mark_array_ty(&mut array_literal_tys, ty);
-            }
-        }
-        Self {
-            hints: LoweringHints::default(),
-            ground_to_air,
-            array_literal_tys,
-            drop_answers: PtyMap::new_in(alloc),
-        }
+pub(super) fn mark_array_ty(bits: &mut CapVec<u64>, ty: AirTy) using alloc: Alloc<'_> {
+    let word = ty.index() / 64;
+    let mask = 1u64 << (ty.0 % 64);
+    if let Some(slot) = bits.get_mut(word) {
+        *slot |= mask;
+    } else {
+        bits.resize(word, 0);
+        bits.push(mask);
+    }
+}
+
+struct LayoutScratch {
+    split_flags: CapVec<blaze_typeck::typed_body::Range>,
+    rest_cursors: CapVec<(u32, u32)>,
+    local_slots: CapVec<(u32, Local)>,
+    // Indexed by the full ground instance, not by the per-call AIR callee row.
+    ref_tracks_caller: CapVec<Option<bool>>,
+    field_types: CapVec<PTy>,
+    fields: CapVec<FieldLayout>,
+    variants: CapVec<core::ops::Range<usize>>,
+    tags: CapVec<u128>,
+    discriminants: CapVec<u128>,
+    unsize_copies: CapVec<UnsizeCopy>,
+    box_drop_calls: CapVec<BoxDropCall>,
+}
+
+impl DropWith<Alloc<'_>> for LayoutScratch {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.split_flags.drop_with(alloc);
+        self.rest_cursors.drop_with(alloc);
+        self.local_slots.drop_with(alloc);
+        self.ref_tracks_caller.drop_with(alloc);
+        self.field_types.drop_with(alloc);
+        self.fields.drop_with(alloc);
+        self.variants.drop_with(alloc);
+        self.tags.drop_with(alloc);
+        self.discriminants.drop_with(alloc);
+        self.unsize_copies.drop_with(alloc);
+        self.box_drop_calls.drop_with(alloc);
     }
 }
 
@@ -629,7 +878,7 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     witness_params: u32,
     ground_types: &'b [PTy],
     ground_to_air: PtyMap<AirTy, A>,
-    array_literal_tys: blaze_own::Vec<u64, A>,
+    array_literal_tys: ArrayLiteralTys<'b, 'g>,
     air_refs: &'b [ItemKey],
     callees: &'b [CalleeTarget],
     layout_cx: LayoutCx<'g, 't>,
@@ -638,11 +887,11 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     // layout and impl facts. A PTy is a stable key only within that scope.
     drop_answers: PtyMap<bool, A>,
     drops: DropAnalysis<A>,
+    transport: Option<Transport<A>>,
+    work: Guarded<'g, LayoutScratch>,
     adts: &'g dyn Adts,
     coroutine: Option<AirCoroutine>,
     coroutine_slots: Option<CoroutineSlotMap<'b>>,
-    rest_cursors: Vec<(u32, u32), A>,
-    local_slots: Vec<(u32, Local), A>,
     refs: Vec<Instance, A>,
     ref_slots: crate::instance::IndexSlots<A>,
     statics: Vec<ItemKey, A>,
@@ -651,13 +900,6 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     thread_local_slots: crate::instance::IndexSlots<A>,
     vtables: Vec<crate::vtable::VtableRef, A>,
     vtable_slots: crate::instance::IndexSlots<A>,
-    field_types: Vec<PTy, A>,
-    fields: Vec<FieldLayout, A>,
-    variants: Vec<core::ops::Range<usize>, A>,
-    tags: Vec<u128, A>,
-    discriminants: Vec<u128, A>,
-    unsize_copies: Vec<UnsizeCopy, A>,
-    box_drop_calls: Vec<BoxDropCall, A>,
     failure: Option<BuildError>,
 }
 
@@ -703,26 +945,80 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     UsingCapQuery::Unknown => UsingCapQuery::Unknown,
                 }
             }
-            _ => UsingCapQuery::Known(air.using_caps),
+            Some(_) | None => UsingCapQuery::Known(air.using_caps),
         };
         let mut layout_cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch };
         let mut layouts = Layouts::new_in(alloc);
-        let coroutine_state = coroutine
-            .filter(|c| c.plan.do_machine.is_none())
-            .map(|c| Local(c.plan.state_param + 1));
-        let DirectHints { hints, ground_to_air, array_literal_tys, drop_answers } =
-            direct.unwrap_or_else(|| DirectHints::collect(air, alloc));
+        let coroutine_state = match coroutine {
+            Some(c) if c.plan.do_machine.is_none() => {
+                let local = c.plan.state_param.checked_add(1)
+                    .ok_or(BuildError::AirStageB(StageBError::CoroutineLayout))?;
+                Some(Local(local))
+            }
+            Some(_) | None => None,
+        };
+        let (hints, ground_to_air, array_literal_tys, mut drop_answers) = match direct {
+            Some(direct) => (
+                direct.hints,
+                direct.ground_to_air,
+                ArrayLiteralTys::Direct(direct.array_literal_tys),
+                direct.drop_answers,
+            ),
+            None => {
+                let mut ground_to_air = PtyMap::new_in(alloc);
+                // Insert in reverse so the first AIR index wins for duplicate ground types.
+                for (idx, &ty) in air.ground_types.iter().enumerate().rev() {
+                    let index = u32::try_from(idx).map_err(|_| BuildError::Malformed { what: "an AIR type index past u32" })?;
+                    ground_to_air.set(ty, AirTy(index));
+                }
+                let mut array_literal_tys = guard(CapVec::new(), scratch);
+                let view = air.body.view();
+                for index in 0..view.stmt_len() {
+                    if let StmtKind::Assign {
+                        value: Value::Aggregate { kind: AggregateKind::Array, ty, .. },
+                        ..
+                    } = view.statement_at(index).kind {
+                        with alloc = scratch { mark_array_ty(&mut array_literal_tys.0, ty); }
+                    }
+                }
+                (
+                    LoweringHints::default(),
+                    ground_to_air,
+                    ArrayLiteralTys::Collected(array_literal_tys),
+                    PtyMap::new_in(alloc),
+                )
+            }
+        };
+        // A local with a contextual destructor must be consumed or receive
+        // DropWith. An ordinary DropPlace cannot discharge that obligation.
+        let mut linear_locals = Vec::new_in(alloc);
+        for (index, local) in body.view().locals.iter().enumerate() {
+            if local.drop_context.is_some() {
+                let index = u32::try_from(index).map_err(|_| BuildError::Malformed {
+                    what: "a contextual AIR local index past u32",
+                })?;
+                linear_locals.push(Local(index));
+            }
+        }
         let drops = drop_lower::analyze_with_coroutine(
             body,
             air.ground_types,
             &mut layouts,
             &mut layout_cx,
             adts,
-            &[],
-            coroutine_state,
+            &linear_locals,
+            coroutine_state.zip(coroutine.map(|c| c.plan.unresumed)),
             hints.has_drop,
+            &mut drop_answers,
             alloc,
         )?;
+        // Trivial layout glue may never reach Stage B's drop-state query.
+        // Consumption is still mandatory for a live contextual owner.
+        for obligation in drops.obligations() {
+            if obligation.kind == drop_lower::ObligationKind::LinearConsume {
+                drops.state(obligation.statement).map_err(BuildError::AirStageB)?;
+            }
+        }
         Ok(Self {
             body,
             hints,
@@ -740,11 +1036,23 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             layouts,
             drop_answers,
             drops,
+            transport: None,
+            work: guard(LayoutScratch {
+                split_flags: CapVec::new(),
+                rest_cursors: CapVec::new(),
+                local_slots: CapVec::new(),
+                ref_tracks_caller: CapVec::new(),
+                field_types: CapVec::new(),
+                fields: CapVec::new(),
+                variants: CapVec::new(),
+                tags: CapVec::new(),
+                discriminants: CapVec::new(),
+                unsize_copies: CapVec::new(),
+                box_drop_calls: CapVec::new(),
+            }, scratch),
             adts,
             coroutine,
             coroutine_slots,
-            rest_cursors: Vec::new_in(alloc),
-            local_slots: Vec::new_in(alloc),
             refs: Vec::new_in(alloc),
             ref_slots: crate::instance::IndexSlots::new_in(alloc),
             statics: Vec::new_in(alloc),
@@ -753,15 +1061,70 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             thread_local_slots: crate::instance::IndexSlots::new_in(alloc),
             vtables: Vec::new_in(alloc),
             vtable_slots: crate::instance::IndexSlots::new_in(alloc),
-            field_types: Vec::new_in(alloc),
-            fields: Vec::new_in(alloc),
-            variants: Vec::new_in(alloc),
-            tags: Vec::new_in(alloc),
-            discriminants: Vec::new_in(alloc),
-            unsize_copies: Vec::new_in(alloc),
-            box_drop_calls: Vec::new_in(alloc),
             failure: None,
         })
+    }
+
+    fn has_outline(&self) -> bool {
+        self.entry.map_or(false, |entry| entry.item == crate::MONO_OUTLINE_ITEM)
+            || self.callees.iter().any(|target| {
+                matches!(target, CalleeTarget::Direct(instance) if instance.item == crate::MONO_OUTLINE_ITEM)
+            })
+    }
+
+    fn split_boundary(&mut self) -> Result<Option<(SplitColdVariantPlan<A>, Boundary)>, BuildError> {
+        if !self.has_outline() {
+            return Ok(None);
+        }
+        let view = self.body.view();
+        let mut selected = None;
+        if let Some(entry) = self.entry {
+            if entry.item == crate::MONO_OUTLINE_ITEM {
+                let local = view.locals.first().ok_or(BuildError::Malformed { what: "an outline without a return local" })?;
+                selected = Some((entry, local.ty, Boundary::Entry));
+            }
+        }
+        for index in 0..view.stmt_len() {
+            let kind = view.statement_at(index).kind;
+            if let StmtKind::TailCall { callee, .. } = kind {
+                if let Some(CalleeTarget::Direct(instance)) = self.callees.get(callee.index()) {
+                    if instance.item == crate::MONO_OUTLINE_ITEM {
+                        return Err(BuildError::UnsupportedSig { what: "tail call to a monomorphic outline" });
+                    }
+                }
+            }
+            let StmtKind::CallPoly { callee, dest: Some(dest), .. } = kind else { continue };
+            let Some(&CalleeTarget::Direct(instance)) = self.callees.get(callee.index()) else { continue };
+            if instance.item != crate::MONO_OUTLINE_ITEM {
+                continue;
+            }
+            if selected.is_some() {
+                return Err(BuildError::Malformed { what: "multiple value-producing outline boundaries" });
+            }
+            let place = view.places.get(dest.index()).ok_or(BuildError::Malformed { what: "an invalid outline destination" })?;
+            let statement = u32::try_from(index).map_err(|_| BuildError::Malformed { what: "an outline statement past u32" })?;
+            selected = Some((instance, place.ty, Boundary::Call { statement }));
+        }
+        let Some((instance, ty, boundary)) = selected else { return Ok(None) };
+        let result = self.ground_ty(ty).ok_or(BuildError::Malformed {
+            what: "a monomorphic outline without a concrete output",
+        })?;
+        // The same LIR may be selected by the AArch64 baseline or x86-64.
+        // Never choose a wider signature from a caller-local tier decision.
+        let Some(abi) = self.adts.abi(self.owner) else { return Ok(None) };
+        let plan = SplitColdVariantPlan::new(SplitColdVariantAbi::NativePair,
+            instance, abi, result, &mut self.layouts, &mut self.layout_cx,
+        )?;
+        if plan.is_some() {
+            // An outline can only belong to its original Rust body. Reject
+            // inconsistent imported AIR instead of changing just one end.
+            let target = crate::mono_outline_of(instance, self.layout_cx.ground.view())
+                .ok_or(BuildError::Malformed { what: "invalid split outline identity" })?;
+            if target.owner != self.owner || self.coroutine.is_some() {
+                return Err(BuildError::Malformed { what: "split outline outside its Rust owner" });
+            }
+        }
+        Ok(plan.map(|plan| (plan, boundary)))
     }
 
     fn stage_opts(&self) -> StageBOpts {
@@ -790,7 +1153,14 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             }
             let adts = self.adts;
             let view = self.body.view();
-            let row = view.statement_at(statement as usize);
+            let source = match self.transport.as_ref().map(|transport| transport.boundary) {
+                Some(Boundary::Call { statement: original }) if u32_to_usize(statement) == view.stmt_len() => original,
+                Some(Boundary::Call { .. } | Boundary::Entry) | None => statement,
+            };
+            if u32_to_usize(source) >= view.stmt_len() {
+                return Err(BuildError::Malformed { what: "a caller location outside the statement table" });
+            }
+            let row = view.statement_at(u32_to_usize(source));
             let site = match row.kind {
                 StmtKind::DropPlace { .. } => {
                     let glue = adts.lang_fn("drop_in_place").ok_or(BuildError::NoLangFn {
@@ -821,9 +1191,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 expr: None,
                 name: "panic_location",
             })?;
-            let ty = self.layout_cx.ground.intern(PNode::Adt(adt, List::EMPTY)).map_err(|_| {
-                BuildError::Malformed { what: "the caller location ground type table is full" }
-            })?;
+            let ty = self.layout_cx.ground.intern(PNode::Adt(adt, List::EMPTY)).map_err(BuildError::Erasure)?;
             let layout = self.layouts.of(ty, &mut self.layout_cx).map_err(crate::shims::layout_error)?;
             Ok((layout, site))
         })();
@@ -861,7 +1229,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn storage(&self, id: LayoutId, ty: AirTy) -> Result<TypeLayout<'static>, StageBError> {
-        let row = self.layouts.get(id);
+        let row = self.layouts.try_get(id).ok_or(StageBError::Layout { ty })?;
         let portable = self.body.tys().get(ty).ok_or(StageBError::Layout { ty })?;
         let (kind, stride) = match row.tail {
             Tail::Slice { stride } => {
@@ -883,7 +1251,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     {
                         LayoutKind::WidePointer(crate::intrinsics::lir(metadata.prim).0)
                     }
-                    _ => LayoutKind::Aggregate,
+                    (Fields::Primitive | Fields::Struct { .. } | Fields::Union { .. }, _, _, _) => {
+                        LayoutKind::Aggregate
+                    }
                 };
                 (kind, row.size)
             }
@@ -894,13 +1264,18 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     fn ground_box_pointer_offset(&mut self, ground: PTy, ty: AirTy) -> Result<u64, StageBError> {
         let bad = || StageBError::Layout { ty };
         let ground_types = self.layout_cx.ground.view();
-        let PNode::Adt(item, _) = ground_types.node(ground).map_err(|_| bad())? else {
+        let PNode::Adt(item, _) = ground_types.node(ground).map_err(|cause| {
+            self.failure = Some(BuildError::Erasure(cause));
+            bad()
+        })? else {
             return Err(bad());
         };
         if self.adts.lang_adt(LangItem::OwnedBox) != Some(item) {
             return Err(bad());
         }
-        crate::shims::box_pointer_offset(ground, &mut self.layouts, &mut self.layout_cx, &mut self.field_types)
+        with alloc = self.layout_cx.scratch {
+            crate::shims::box_pointer_offset(ground, &mut self.layouts, &mut self.layout_cx, &mut self.work.0.field_types)
+        }
             .map_err(|error| {
                 self.failure = Some(error);
                 bad()
@@ -952,23 +1327,44 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         })
     }
 
-    fn reference(&mut self, instance: Instance) -> u32 {
+    fn reference(&mut self, instance: Instance) -> Result<u32, BuildError> {
         let hash = crate::instance::hash_instance(instance);
-        if let Some(index) = self.ref_slots.find_by(&self.refs, hash, |&row| row == instance) {
-            return index as u32;
+        let existing = self.ref_slots.find_by(&self.refs, hash, |&row| row == instance);
+        let reference = existing.unwrap_or(self.refs.len());
+        let place = u32::try_from(reference).map_err(|_| BuildError::Malformed {
+            what: "an AIR function reference past u32",
+        })?;
+        if existing.is_some() {
+            return Ok(place);
         }
-        let reference = self.refs.len();
         self.refs.push(instance);
+        with alloc = self.layout_cx.scratch { self.work.0.ref_tracks_caller.push(None); }
         self.ref_slots.record_push(&self.refs, reference, hash, |&row| {
             crate::instance::hash_instance(row)
         });
-        reference as u32
+        Ok(place)
+    }
+
+    // Resolving a trait method can run selection. Share only the ABI bit:
+    // each tracked call still gets its own source location.
+    fn reference_tracks_caller(&mut self, reference: u32) -> Result<bool, BuildError> {
+        let index = u32_to_usize(reference);
+        let slot = self.work.0.ref_tracks_caller.get_mut(index).ok_or(BuildError::Malformed {
+            what: "a caller tracking index past the reference table",
+        })?;
+        if let Some(tracked) = *slot {
+            return Ok(tracked);
+        }
+        let instance = *self.refs.get(index).ok_or(BuildError::Malformed { what: "an invalid AIR function reference" })?;
+        let caps = self.adts.using_caps(instance, self.layout_cx.ground)?;
+        if let UsingCapQuery::Known(list) = caps {
+            *slot = Some(list.tracks_caller());
+        }
+        Ok(caps.tracks_caller())
     }
 
     fn ground_node(&self, ty: PTy) -> Result<PNode, BuildError> {
-        self.layout_cx.ground.view().node(ty).map_err(|_| BuildError::Malformed {
-            what: "an AIR type outside the ground table",
-        })
+        self.layout_cx.ground.view().node(ty).map_err(BuildError::Erasure)
     }
 
     fn object_principal(&self, ty: PTy) -> Result<Option<(ItemKey, List)>, BuildError> {
@@ -976,12 +1372,12 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             return Ok(None);
         };
         let view = self.layout_cx.ground.view();
-        let first = view.list(predicates).ok().and_then(|list| list.first()).copied()
+        let first = view.list(predicates)
+            .map_err(BuildError::Erasure)?
+            .first().copied()
             .ok_or(BuildError::Malformed { what: "a trait object without ground predicates" })?;
-        Ok(match self.ground_node(first)? {
-            PNode::ExTrait(item, args) => Some((item, args)),
-            _ => None,
-        })
+        let PNode::ExTrait(item, args) = self.ground_node(first)? else { return Ok(None) };
+        Ok(Some((item, args)))
     }
 
     fn vtable_shape(&self, principal: ItemKey) -> Result<crate::vtable::Shape<'g>, BuildError> {
@@ -989,18 +1385,16 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             .map_err(|error| BuildError::Vtable { at: None, error })
     }
 
-    fn vtable_offset(&self, slot: u32) -> Result<i32, BuildError> {
+    fn vtable_offset(slot: u32) -> Result<i32, BuildError> {
         let word = u64::from(crate::vtable::HEADER_WORDS) + u64::from(slot);
-        i32::try_from(word * u64::from(self.layouts.ptr_bytes())).map_err(|_| BuildError::Malformed {
+        i32::try_from(word * u64::from(crate::vtable::WORD_BYTES)).map_err(|_| BuildError::Malformed {
             what: "an AIR trait-object vtable slot past 2^31 bytes",
         })
     }
 
     fn dynamic_method(&mut self, instance: Instance) -> Result<Option<WitnessPlan>, BuildError> {
         let view = self.layout_cx.ground.view();
-        let Some(&receiver) = view.list(instance.args).map_err(|_| BuildError::Malformed {
-            what: "an AIR callee with invalid type arguments",
-        })?.first() else {
+        let Some(&receiver) = view.list(instance.args).map_err(BuildError::Erasure)?.first() else {
             return Ok(None);
         };
         let Some((principal, _)) = self.object_principal(receiver)? else {
@@ -1016,7 +1410,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     gap: None,
                 });
             }
-            return Ok(Some(WitnessPlan::Dynamic { method_offset: self.vtable_offset(slot)?, by_value }));
+            return Ok(Some(WitnessPlan::Dynamic { method_offset: Self::vtable_offset(slot)?, by_value }));
         }
         let traits = shape.prefix.iter().copied().chain(shape.words.iter().filter_map(|word| {
             match *word {
@@ -1059,10 +1453,10 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
 
         match (self.ground_node(from)?, self.ground_node(to)?) {
             (PNode::Array(_, len), PNode::Slice(_)) => {
-                let PNode::ConstValue { bits, .. } = self.ground_node(len)? else {
-                    return Err(BuildError::Malformed { what: "an array unsizing without a ground length" });
-                };
-                Ok(UnsizeMetadata::Length(bits))
+                let count = self.layout_cx.ground.view().value_u64(len).ok_or(BuildError::Malformed {
+                    what: "an array unsizing without a ground length that fits in 64 bits",
+                })?;
+                Ok(UnsizeMetadata::Length(u128::from(count)))
             }
             (PNode::Dynamic(_), PNode::Dynamic(_)) => {
                 let Some((target, _)) = self.object_principal(to)? else {
@@ -1076,7 +1470,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 } else {
                     match self.vtable_shape(source)?.upcast(target) {
                         Some(Upcast::Prefix) => None,
-                        Some(Upcast::Load(slot)) => Some(self.vtable_offset(slot)?),
+                        Some(Upcast::Load(slot)) => Some(Self::vtable_offset(slot)?),
                         None => return Err(BuildError::Malformed {
                             what: "a trait-object upcast to a non-supertrait",
                         }),
@@ -1089,19 +1483,29 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 let place = self.record_vtable(VtableRef { concrete: from, principal, args, slot_mask: None })?;
                 Ok(UnsizeMetadata::Vtable(place))
             }
-            _ => Err(BuildError::UnsupportedSig { what: "an AIR unsizing without slice or trait-object metadata" }),
+            (_, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+                | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_)) => {
+                Err(BuildError::UnsupportedSig { what: "an AIR unsizing without slice or trait-object metadata" })
+            }
         }
     }
 
     fn ground_unsize_pointer(
         &mut self, mut from: PTy, mut to: PTy,
     ) -> Result<(u64, u64, PTy, PTy), BuildError> {
-        let mut source_fields = Vec::new_in(self.layouts.alloc());
-        let mut dest_fields = Vec::new_in(self.layouts.alloc());
+        let mut source_fields = scratch_vec(CapVec::new(), self.layout_cx.scratch);
+        let mut dest_fields = scratch_vec(CapVec::new(), self.layout_cx.scratch);
         let mut source_pointer = 0u64;
         let mut dest_pointer = 0u64;
         let mut in_pointee = false;
-        self.unsize_copies.clear();
+        self.work.0.unsize_copies.clear();
         for _ in 0..32 {
             let source = self.ground_node(from)?;
             let dest = self.ground_node(to)?;
@@ -1124,8 +1528,12 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     let layout_error = crate::shims::layout_error;
                     let source_id = self.layouts.of(from, &mut self.layout_cx).map_err(layout_error)?;
                     let dest_id = self.layouts.of(to, &mut self.layout_cx).map_err(layout_error)?;
-                    self.layouts.field_types(from, &mut self.layout_cx, &mut source_fields).map_err(layout_error)?;
-                    self.layouts.field_types(to, &mut self.layout_cx, &mut dest_fields).map_err(layout_error)?;
+                    with alloc = self.layout_cx.scratch {
+                        self.layouts.field_types(from, &mut self.layout_cx, &mut source_fields)
+                    }.map_err(layout_error)?;
+                    with alloc = self.layout_cx.scratch {
+                        self.layouts.field_types(to, &mut self.layout_cx, &mut dest_fields)
+                    }.map_err(layout_error)?;
                     if source_fields.len() != dest_fields.len() {
                         return Err(BuildError::Malformed { what: "an AIR unsizing with unequal struct field counts" });
                     }
@@ -1142,14 +1550,16 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                             continue;
                         }
                         let missing = || BuildError::Malformed { what: "an AIR unsizing without a struct field offset" };
-                        let source_offset = self.layouts.field_offset(source_id, n as u32).ok_or_else(missing)?;
-                        let dest_offset = self.layouts.field_offset(dest_id, n as u32).ok_or_else(missing)?;
+                        let field = u32::try_from(n).map_err(|_| missing())?;
+                        let source_offset = self.layouts.field_offset(source_id, field).ok_or_else(missing)?;
+                        let dest_offset = self.layouts.field_offset(dest_id, field).ok_or_else(missing)?;
                         if source == dest {
-                            self.unsize_copies.push(UnsizeCopy {
+                            let copy = UnsizeCopy {
                                 source: source_pointer + source_offset,
                                 dest: dest_pointer + dest_offset,
                                 size: source_size,
-                            });
+                            };
+                            with alloc = self.layout_cx.scratch { self.work.0.unsize_copies.push(copy); }
                         } else if unsized_field.replace((source, dest, source_offset, dest_offset)).is_some() {
                             return Err(BuildError::UnsupportedSig {
                                 what: "an AIR unsizing that changes more than one nonzero struct field",
@@ -1162,8 +1572,21 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     source_pointer += source_offset;
                     dest_pointer += dest_offset;
                 }
-                _ if in_pointee => return Ok((source_pointer, dest_pointer, from, to)),
-                _ => return Err(BuildError::UnsupportedSig { what: "an AIR unsizing without a pointer field" }),
+                (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                 | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                 | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                 | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                 | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                 | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+                 | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                 | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+                 | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+                 | PNode::Foreign(_), _) => {
+                    if in_pointee {
+                        return Ok((source_pointer, dest_pointer, from, to));
+                    }
+                    return Err(BuildError::UnsupportedSig { what: "an AIR unsizing without a pointer field" });
+                }
             }
         }
         Err(BuildError::UnsupportedSig { what: "an AIR unsizing beyond the struct nesting limit" })
@@ -1186,22 +1609,32 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             (_, PNode::Adt(item, args)) if self.adts.lang_adt(LangItem::OwnedBox) == Some(item) =>
                 (abi_ty, item, args),
             (_, PNode::Ref(..) | PNode::Ptr(..) | PNode::OutRef(_)) => return Ok((0, None)),
-            _ => return Err(BuildError::UnsupportedSig { what: "a dynamic receiver without a pointer ABI" }),
+            (_, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..)
+                | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+                | PNode::Foreign(_)) => {
+                return Err(BuildError::UnsupportedSig { what: "a dynamic receiver without a pointer ABI" });
+            }
         };
         let malformed = |what| BuildError::Malformed { what };
-        let full = |_| malformed("the dynamic receiver's ground type table is full");
-        let unit = self.layout_cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(full)?;
+        let unit = self.layout_cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(BuildError::Erasure)?;
         let view = self.layout_cx.ground.view();
-        let args = view.list(args).map_err(|_| malformed("a boxed dynamic receiver with invalid type arguments"))?;
-        let mut thin_args = Vec::new_in(self.layouts.alloc());
-        thin_args.extend_from_slice(args);
+        let args = view.list(args).map_err(BuildError::Erasure)?;
+        let mut thin_args = with alloc = self.layout_cx.scratch {
+            scratch_vec(CapVec::from_slice(args), self.layout_cx.scratch)
+        };
         let pointee = thin_args.first_mut().ok_or_else(|| malformed("a boxed dynamic receiver without its pointee"))?;
         if !matches!(self.ground_node(*pointee)?, PNode::Dynamic(_)) {
             return Err(malformed("a boxed dynamic receiver without a trait-object pointee"));
         }
         *pointee = unit;
-        let args = self.layout_cx.ground.intern_list(&thin_args).map_err(full)?;
-        let thin = self.layout_cx.ground.intern(PNode::Adt(item, args)).map_err(full)?;
+        let args = self.layout_cx.ground.intern_list(&thin_args).map_err(BuildError::Erasure)?;
+        let thin = self.layout_cx.ground.intern(PNode::Adt(item, args)).map_err(BuildError::Erasure)?;
         let id = self.layouts.of(thin, &mut self.layout_cx).map_err(layout_error)?;
         let layout = *self.layouts.get(id);
         let (source, dest, _, _) = self.ground_unsize_pointer(thin, wide)?;
@@ -1215,9 +1648,123 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 align: layout.align,
                 pointer_offset: source,
             }),
-            _ => return Err(BuildError::UnsupportedSig { what: "a boxed dynamic receiver without a thin pointer ABI" }),
+            crate::abi::Pass::Ignore | crate::abi::Pass::Scalar { .. }
+            | crate::abi::Pass::Wide { .. } | crate::abi::Pass::Memory { .. }
+            | crate::abi::Pass::Words { .. } | crate::abi::Pass::Hfa { .. } => {
+                return Err(BuildError::UnsupportedSig { what: "a boxed dynamic receiver without a thin pointer ABI" });
+            }
         };
         Ok((dest, indirect))
+    }
+
+    fn unwrap_field_owner(&self, mut ty: PTy) -> (PTy, Option<Adt<'g>>) {
+        let adts = self.adts;
+        loop {
+            match self.ground_node(ty) {
+                Ok(PNode::Pat(base, _)) => ty = base,
+                Ok(PNode::Adt(item, _)) => return (ty, adts.adt(item).filter(|adt| adt.kind == AdtKind::Enum)),
+                Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                   | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
+                   | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_)
+                   | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
+                   | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                   | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+                   | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                   | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+                   | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                   | PNode::ExAuto(_) | PNode::Foreign(_)) | Err(_) => return (ty, None),
+            }
+        }
+    }
+
+    fn is_array_literal(&self, ty: AirTy) -> bool {
+        let words = match &self.array_literal_tys {
+            ArrayLiteralTys::Direct(words) => *words,
+            ArrayLiteralTys::Collected(bits) => bits.0.as_slice(),
+        };
+        words.get(ty.index() / 64)
+            .map_or(false, |bits| bits & (1u64 << (ty.0 % 64)) != 0)
+    }
+
+    /// Index the declaration order used by Layouts::parts without grounding siblings.
+    fn field_ground_type(&mut self, ty: PTy, index: usize) -> Result<PTy, Refusal> {
+        let cx = &mut self.layout_cx;
+        let view = cx.ground.view();
+        let facts = cx.facts;
+        let missing = Refusal::Malformed("a field past its ground declaration");
+        let node = view.node(ty).map_err(Refusal::checked_type)?;
+        let (types, field, args, named) = match node {
+            PNode::Tuple(list) | PNode::Record(_, list) | PNode::Union(list) => {
+                let fields = view.list(list).map_err(Refusal::checked_type)?;
+                return fields.get(index).copied().ok_or(missing);
+            }
+            PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) => {
+                return (index == 0).then_some(elem).ok_or(missing);
+            }
+            PNode::Adt(key, args) => {
+                let adt = facts.adt(key).ok_or(Refusal::NoAdt(key))?;
+                if adt.generics != args.len {
+                    return Err(Refusal::Malformed("an ADT type whose argument count is not its generic count"));
+                }
+                let field = adt.fields.get(index).ok_or(missing)?;
+                (adt.types, field.ty, args, Some((key, field.name)))
+            }
+            PNode::Closure { owner, ordinal, args } => {
+                if index != 0 { return Err(missing); }
+                let c = facts.closure(owner, ordinal).ok_or(Refusal::NoClosure { owner, ordinal })?;
+                (c.types, c.env, args, None)
+            }
+            PNode::Coroutine { owner, ordinal, args } => {
+                if index != 0 { return Err(missing); }
+                let c = facts.coroutine(owner, ordinal).ok_or(Refusal::NoCoroutine { owner, ordinal })?;
+                (c.types, c.env, args, None)
+            }
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..)
+            | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Future(..) | PNode::Param(_)
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+            | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) =>
+                return Err(missing),
+        };
+        // Grounding can grow the table that owns the argument list.
+        let args = view.list(args).map_err(Refusal::checked_type)?;
+        let copied;
+        let args: &[PTy] = if args.is_empty() {
+            &[]
+        } else {
+            copied = with alloc = cx.scratch { guard(CapVec::from_slice(args), cx.scratch) };
+            copied.0.as_slice()
+        };
+        let index = u32::try_from(index).map_err(|_| Refusal::TooLarge)?;
+        ground(types, field, args, cx.ground, cx.scratch, facts).map_err(|error| match named {
+            Some((adt, name)) => Refusal::FieldGround { adt, field: index, name, error },
+            None => Refusal::Ground(error),
+        })
+    }
+
+    fn field_row(
+        &self, id: LayoutId, index: u32, ty: PTy, owner: AirTy,
+    ) -> Result<FieldLayout, StageBError> {
+        let offset = self.layouts.field_offset(id, index).ok_or(StageBError::Layout { ty: owner })?;
+        let bit = self.layouts.field_bit_layout(id, index).map(|span| BitFieldLayout {
+            bit_offset: span.bit_offset,
+            bit_width: span.bit_width,
+            signed: span.signed,
+        });
+        Ok(FieldLayout { ty: self.ground_to_air.get(ty), offset, bit })
+    }
+
+    fn single_field_at(
+        &mut self, id: LayoutId, field_owner: PTy, flat_index: usize, index: u32,
+        owner: AirTy, container_size: u64,
+    ) -> Result<Option<FieldAt>, StageBError> {
+        let ty = self.field_ground_type(field_owner, flat_index).map_err(|why| {
+            self.failure = Some(crate::shims::layout_error(LayoutError { ty: field_owner, why }));
+            StageBError::Layout { ty: owner }
+        })?;
+        let field = self.field_row(id, index, ty, owner)?;
+        Ok(Some(FieldAt { field, container_size }))
     }
 
     fn field_rows(
@@ -1228,23 +1775,16 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         owner: AirTy,
     ) -> Result<(), StageBError> {
         let end = first.checked_add(count).ok_or(StageBError::Layout { ty: owner })?;
-        let field_types =
-            self.field_types.get(first..end).ok_or(StageBError::Layout { ty: owner })?;
-        self.fields.reserve(field_types.len());
-        for (index, &ty) in field_types.iter().enumerate() {
-            let field = self.ground_to_air.get(ty);
-            let offset = self
-                .layouts
-                .field_offset(id, index as u32)
-                .ok_or(StageBError::Layout { ty: owner })?;
-            let bit = self.layouts.field_bit_layout(id, index as u32).map(|span| {
-                BitFieldLayout {
-                    bit_offset: span.bit_offset,
-                    bit_width: span.bit_width,
-                    signed: span.signed,
-                }
-            });
-            self.fields.push(FieldLayout { ty: field, offset, bit });
+        if end > self.work.0.field_types.len() {
+            return Err(StageBError::Layout { ty: owner });
+        }
+        with alloc = self.layout_cx.scratch { self.work.0.fields.try_reserve(count) }
+            .map_err(|cause| StageBError::LayoutAllocation { ty: owner, cause })?;
+        for (index, at) in (first..end).enumerate() {
+            let ty = *self.work.0.field_types.get(at).ok_or(StageBError::Layout { ty: owner })?;
+            let index = u32::try_from(index).map_err(|_| StageBError::Layout { ty: owner })?;
+            let field = self.field_row(id, index, ty, owner)?;
+            with alloc = self.layout_cx.scratch { self.work.0.fields.push(field); }
         }
         Ok(())
     }
@@ -1254,9 +1794,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let instance = Instance { item, args };
         // The synthesized drop glue calls any tracked destructor with its own
         // definition site. Its own entry signature is always untracked.
-        let tracks_caller = name != "drop_in_place"
-            && self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
-        Ok(DropTarget { reference: self.reference(instance), conv: Conv::C, tracks_caller })
+        let reference = self.reference(instance)?;
+        let tracks_caller = name != "drop_in_place" && self.reference_tracks_caller(reference)?;
+        Ok(DropTarget { reference, conv: Conv::C, tracks_caller })
     }
 
     fn air_needs_drop(&mut self, ty: AirTy) -> NeedsDrop {
@@ -1275,29 +1815,11 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn ground_needs_drop(&mut self, ty: PTy) -> Result<bool, BuildError> {
-        let cx = &mut self.layout_cx;
-        // Primitive scalars own no fields. Keep invalid handles on the checked
-        // walk so they still produce the original drop_facts diagnostic.
-        if matches!(cx.ground.view().node(ty), Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_))) {
-            return Ok(false);
-        }
-        let adts = self.adts;
-        cached_drop_answer(&mut self.drop_answers, ty, || {
-            crate::drop_facts::needs_drop(
-                ty,
-                cx.ground,
-                cx.facts,
-                adts.lang_adt(LangItem::ManuallyDrop),
-                &mut |ty, ground| adts.drop_impl(ty, ground),
-                cx.scratch,
-            ).map_err(crate::shims::needs_drop_error)
-        })
+        drop_lower::ground_needs_drop(ty, &mut self.layout_cx, self.adts, &mut self.drop_answers)
     }
 
     fn drop_in_place_target(&mut self, ty: PTy) -> Result<DropTarget, BuildError> {
-        let args = self.layout_cx.ground.intern_list(&[ty]).map_err(|_| {
-            BuildError::Malformed { what: "the drop_in_place argument table is full" }
-        })?;
+        let args = self.layout_cx.ground.intern_list(&[ty]).map_err(BuildError::Erasure)?;
         self.lang_target("drop_in_place", args)
     }
 
@@ -1314,7 +1836,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 return Err(malformed("an untouched enum field without an ADT"));
             };
             let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-            let fields = adt.variants.get(variant as usize)
+            let fields = adt.variants.get(u32_to_usize(variant))
                 .filter(|_| adt.kind == AdtKind::Enum)
                 .ok_or_else(|| malformed("an untouched enum field without its variant"))?.fields;
             let index = fields.start.checked_add(projection.field)
@@ -1335,10 +1857,12 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         // Variant layout offsets are already relative to the enum base.
         let offset = self.layouts.field_offset(id, projection.field)
             .ok_or_else(|| malformed("an untouched field without a layout offset"))?;
-        self.field_types.clear();
-        self.layouts.field_types(owner, &mut self.layout_cx, &mut self.field_types)
+        self.work.0.field_types.clear();
+        with alloc = self.layout_cx.scratch {
+            self.layouts.field_types(owner, &mut self.layout_cx, &mut self.work.0.field_types)
+        }
             .map_err(crate::shims::layout_error)?;
-        let field = self.field_types.get(index as usize).copied()
+        let field = self.work.0.field_types.get(u32_to_usize(index)).copied()
             .ok_or_else(|| malformed("an untouched field without a ground type"))?;
         Ok((field, offset))
     }
@@ -1398,8 +1922,9 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 let bytes = if target == Target::X86Pshufb128 { 16 } else { 32 };
                 let vector = Ty::vector(blaze_lir::Scalar::I8, bytes)
                     .ok_or_else(|| refuse("a pshufb vector width"))?;
-                let a = self.load_target_vector(builder, args[0], vector)?;
-                let b = self.load_target_vector(builder, args[1], vector)?;
+                let &[left, right] = args else { return Err(refuse("pshufb operand count")); };
+                let a = self.load_target_vector(builder, left, vector)?;
+                let b = self.load_target_vector(builder, right, vector)?;
                 let value = target::build_x86_pshufb(builder, target, vector, a, b);
                 self.store_target_vector(builder, result_ty()?, value)?
             }
@@ -1408,37 +1933,39 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 let elem = call.shape.elem();
                 let op = call.func.op();
                 let emit = |builder: &mut Builder<B, S>, values: &[Ssa]| match values {
-                    &[a] => builder.unary(op, Flags::NONE, a),
-                    &[a, b] => builder.binary(op, Flags::NONE, a, b),
-                    &[a, b, c] => builder.ternary(op, Flags::NONE, a, b, c),
-                    _ => unreachable!("float intrinsic arity checked"),
+                    &[a] => Ok(builder.unary(op, Flags::NONE, a)),
+                    &[a, b] => Ok(builder.binary(op, Flags::NONE, a, b)),
+                    &[a, b, c] => Ok(builder.ternary(op, Flags::NONE, a, b, c)),
+                    &[] | &[_, _, _, _, ..] => Err(refuse("unsupported float intrinsic arity")),
                 };
                 let mut operands = [Ssa(0); 3];
+                let operands = operands.get_mut(..args.len()).ok_or_else(|| refuse("float intrinsic operand count"))?;
                 if let Some(lanes) = call.shape.lanes() {
                     let stride = call.shape.stride();
-                    let bytes = lanes * stride;
+                    let bytes = lanes.checked_mul(stride).ok_or_else(|| refuse("float vector size"))?;
+                    let stride_align = u8::try_from(stride.trailing_zeros()).map_err(|_| refuse("float lane alignment"))?;
                     let mut addresses = [(Ssa(0), 0); 3];
                     for (&arg, address) in args.iter().zip(&mut addresses) {
                         *address = self.target_place(arg, bytes)?;
                     }
                     let (dest, align) = self.target_temp(builder, result_ty()?, bytes)?;
                     for lane in 0..lanes {
-                        let offset = (lane * stride) as i32;
-                        for (&(addr, align), value) in addresses[..args.len()].iter().zip(&mut operands) {
-                            *value = builder.load(elem, Flags::NONE, addr, offset, MemAttrs::aligned(align.min(stride.trailing_zeros() as u8)));
+                        let offset = i32::try_from(lane * stride).map_err(|_| refuse("float lane offset"))?;
+                        for (&(addr, align), value) in addresses.iter().zip(operands.iter_mut()) {
+                            *value = builder.load(elem, Flags::NONE, addr, offset, MemAttrs::aligned(align.min(stride_align)));
                         }
-                        let value = emit(builder, &operands[..args.len()]);
-                        builder.store(Flags::NONE, value, dest, offset, MemAttrs::aligned(align.min(stride.trailing_zeros() as u8)));
+                        let value = emit(builder, operands)?;
+                        builder.store(Flags::NONE, value, dest, offset, MemAttrs::aligned(align.min(stride_align)));
                     }
                     IntrinsicValue::At(dest)
                 } else {
-                    for (i, operand) in operands[..args.len()].iter_mut().enumerate() {
+                    for (i, operand) in operands.iter_mut().enumerate() {
                         *operand = scalar(i)?;
                         if builder.ty(*operand) != elem {
                             return Err(refuse("a target float intrinsic operand type"));
                         }
                     }
-                    IntrinsicValue::Scalar(emit(builder, &operands[..args.len()]))
+                    IntrinsicValue::Scalar(emit(builder, operands)?)
                 }
             }
             Target::Neon(call) => {
@@ -1448,8 +1975,9 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 arity(count + usize::from(max.is_some()))?;
                 let mut operands = [Ssa(0); 6];
                 if call.is_scalar() {
-                    operands[0] = scalar(0)?;
-                    if builder.ty(operands[0]) != Ty::I64 {
+                    let first = operands.first_mut().ok_or_else(|| refuse("missing NEON operand"))?;
+                    *first = scalar(0)?;
+                    if builder.ty(*first) != Ty::I64 {
                         return Err(refuse("a scalar NEON intrinsic operand type"));
                     }
                 } else {
@@ -1461,7 +1989,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                     Some(max) => target::neon::shift_amount(builder, scalar(count)?, max).map_err(|e| refuse(e.why()))?,
                     None => 0,
                 };
-                let value = target::neon::build(builder, call, &operands[..count], shift)
+                let value = target::neon::build(builder, call, operands.get(..count).ok_or_else(|| refuse("vector operand count"))?, shift)
                     .ok_or_else(|| refuse("a malformed NEON intrinsic"))?;
                 if call.is_scalar() { IntrinsicValue::Scalar(value) } else { self.store_target_vector(builder, result_ty()?, value)? }
             }
@@ -1469,13 +1997,13 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 let count = call.vectors();
                 arity(count + usize::from(call.takes_imm()))?;
                 let mut operands = [Ssa(0); 3];
-                for (&arg, operand) in args[..count].iter().zip(&mut operands) {
+                for (&arg, operand) in args.iter().take(count).zip(&mut operands) {
                     *operand = self.load_target_vector(builder, arg, call.shape().ty())?;
                 }
                 let rotate = if call.takes_imm() {
                     target::sha3::rotate_amount(builder, scalar(count)?).map_err(|e| refuse(e.why()))?
                 } else { 0 };
-                let value = target::sha3::build(builder, call, &operands[..count], rotate)
+                let value = target::sha3::build(builder, call, operands.get(..count).ok_or_else(|| refuse("vector operand count"))?, rotate)
                     .ok_or_else(|| refuse("a malformed SHA3 intrinsic"))?;
                 self.store_target_vector(builder, result_ty()?, value)?
             }
@@ -1486,7 +2014,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 for (&arg, operand) in args.iter().zip(&mut operands) {
                     *operand = self.load_target_vector(builder, arg, call.shape().ty())?;
                 }
-                let value = target::sha2::build(builder, call, &operands[..count])
+                let value = target::sha2::build(builder, call, operands.get(..count).ok_or_else(|| refuse("vector operand count"))?)
                     .ok_or_else(|| refuse("a malformed SHA2 intrinsic"))?;
                 self.store_target_vector(builder, result_ty()?, value)?
             }
@@ -1506,8 +2034,9 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                         builder.store(Flags::NONE, hi, dest, 8, attrs);
                     }
                     target::pmull::PmullFn::PmullV8I16 => {
-                        let (a, _) = self.target_place(args[0], 8)?;
-                        let (b, _) = self.target_place(args[1], 8)?;
+                        let &[left, right] = args else { return Err(refuse("pmull operand count")); };
+                        let (a, _) = self.target_place(left, 8)?;
+                        let (b, _) = self.target_place(right, 8)?;
                         for lane in 0..8 {
                             let left = builder.load(Ty::I8, Flags::NONE, a, lane, MemAttrs::default());
                             let right = builder.load(Ty::I8, Flags::NONE, b, lane, MemAttrs::default());
@@ -1579,7 +2108,8 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn callee_abi(&mut self, callee: CalleeId, conv: Conv) -> Result<CallAbi, StageBError> {
         let answer = match self.callees.get(callee.index()).copied() {
             Some(CalleeTarget::Direct(instance)) => self.item_abi(instance.item),
-            Some(CalleeTarget::Indirect) => match self.body.view().callees[callee.index()] {
+            Some(CalleeTarget::Indirect) => match self.body.view().callees.get(callee.index()).copied()
+                .ok_or(StageBError::Witness { callee })? {
                 Callee::Value(value) => self.pointer_abi(value),
                 Callee::FnItem { .. } | Callee::Method { .. } | Callee::Intrinsic { .. }
                 | Callee::WitnessMethod { .. } => Ok(CallAbi::rust(conv)),
@@ -1595,6 +2125,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn call_pass(&mut self, ty: AirTy, _: &PortableTys, abi: CallAbi) -> Result<CallPass, StageBError> {
         use crate::abi::Pass;
 
+        if let Some(pass) = self.transport.as_ref().and_then(|transport| transport.pass(ty)) {
+            return Ok(pass);
+        }
         let error = || StageBError::Layout { ty };
         let id = self.layout_id(ty)?;
         let layout = *self.layouts.get(id);
@@ -1615,11 +2148,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             Pass::Wide { metadata } => CallPass::Wide(metadata),
             Pass::Ref => CallPass::Indirect,
             Pass::Memory { size, align } => CallPass::Memory { size, align },
-            Pass::Words { size } if size <= 8 => CallPass::Word(size as u8),
+            Pass::Words { size } if size == 0 || size > 16 => return Err(error()),
+            Pass::Words { size } if size <= 8 => CallPass::Word(u8::try_from(size).map_err(|_| error())?),
             Pass::Words { size } => CallPass::Pair {
-                first: Ty::I64, second: Ty::I64, second_offset: 8, last_bytes: Some((size - 8) as u8),
+                first: Ty::I64, second: Ty::I64, second_offset: 8, last_bytes: Some(u8::try_from(size - 8).map_err(|_| error())?),
             },
-            Pass::Hfa { ty, count } => CallPass::Hfa { ty, count, stride: Pass::hfa_elem_bytes(ty) as u8 },
+            Pass::Hfa { ty, count } => CallPass::Hfa { ty, count, stride: u8::try_from(Pass::hfa_elem_bytes(ty)).map_err(|_| error())? },
         })
     }
 
@@ -1631,13 +2165,18 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             self.failure = Some(why);
             error()
         })?;
-        Ok(UnsizePlan { source_pointer, dest_pointer, metadata, copies: &self.unsize_copies })
+        Ok(UnsizePlan { source_pointer, dest_pointer, metadata, copies: &self.work.0.unsize_copies })
     }
 
     fn entry_attrs(&self) -> FnAttrs {
         self.entry.map_or(FnAttrs::default(), |entry| {
             let item = if entry.item == crate::MONO_OUTLINE_ITEM { self.owner } else { entry.item };
-            self.adts.fn_attrs(item)
+            let mut attrs = self.adts.fn_attrs(item);
+            // A split return can write through an ordinary pointer argument.
+            if self.transport.is_some() {
+                attrs.0 &= !FnAttrs::PURE;
+            }
+            attrs
         })
     }
 
@@ -1650,16 +2189,21 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn call_tracks_caller(&mut self, callee: CalleeId) -> Result<bool, StageBError> {
-        let CalleeTarget::Direct(instance) = self.callees[callee.index()] else { return Ok(false); };
+        let target = self.callees.get(callee.index()).copied().ok_or(StageBError::Witness { callee })?;
+        let CalleeTarget::Direct(instance) = target else { return Ok(false); };
         if self.adts.lang_fn("drop_in_place") == Some(instance.item) {
             return Ok(false);
         }
-        self.adts.using_caps(instance, self.layout_cx.ground)
-            .map(UsingCapQuery::tracks_caller)
-            .map_err(|error| {
-                self.failure = Some(error);
-                StageBError::Witness { callee }
-            })
+        let hash = crate::instance::hash_instance(instance);
+        let tracked = match self.ref_slots.find_by(&self.refs, hash, |&row| row == instance) {
+            Some(index) => self.reference_tracks_caller(u32::try_from(index).map_err(|_| StageBError::Witness { callee })?),
+            // Dynamic dispatch uses a vtable slot, with no function reference.
+            None => self.adts.using_caps(instance, self.layout_cx.ground).map(UsingCapQuery::tracks_caller),
+        };
+        tracked.map_err(|error| {
+            self.failure = Some(error);
+            StageBError::Witness { callee }
+        })
     }
 
     fn caller_location_at<B: Allocator + Clone, S: Sink<B>>(
@@ -1674,7 +2218,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn reify_function(&mut self, ty: AirTy) -> Result<u32, StageBError> {
         let bad = || StageBError::Layout { ty };
         let ground = self.ground_ty(ty).ok_or_else(bad)?;
-        let node = self.layout_cx.ground.view().node(ground).map_err(|_| bad())?;
+        let node = self.layout_cx.ground.view().node(ground).map_err(|cause| {
+            self.failure = Some(BuildError::Erasure(cause));
+            bad()
+        })?;
         let result = (|| {
             let instance = match node {
                 PNode::FnDef(item, args) => self.reify_target(Instance { item, args })?,
@@ -1691,9 +2238,19 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         self.adts, self.layout_cx.scratch,
                     )?
                 }
-                _ => return Err(BuildError::Malformed { what: "a function pointer coercion without a function or closure" }),
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnPtr(..)
+                | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+                | PNode::Foreign(_) => {
+                    return Err(BuildError::Malformed { what: "a function pointer coercion without a function or closure" });
+                }
             };
-            Ok(self.reference(instance))
+            self.reference(instance)
         })();
         result.map_err(|error| {
             self.failure = Some(error);
@@ -1713,7 +2270,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         if !const_data::scalar_layout(layout.size, layout.kind) || layout.size > 16 {
             return Err(missing());
         }
-        self.evaluated_scalar(row, layout.size as usize).map_err(|error| {
+        self.evaluated_scalar(row, usize::try_from(layout.size).map_err(|_| missing())?).map_err(|error| {
             self.failure = Some(error);
             missing()
         })
@@ -1751,7 +2308,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn asm_vector_type(&mut self, ty: AirTy) -> Result<Ty, StageBError> {
         let error = || StageBError::Layout { ty };
         let ground = self.ground_ty(ty).ok_or_else(error)?;
-        let lanes = self.layouts.lanes(ground, &mut self.layout_cx).map_err(|_| error())?
+        let lanes = self.layouts.lanes(ground, &mut self.layout_cx).map_err(|cause| {
+            self.failure = Some(crate::shims::layout_error(cause));
+            error()
+        })?
             .ok_or_else(error)?;
         let elem = crate::intrinsics::lir(lanes.elem).0.elem();
         Ty::vector(elem, u32::try_from(lanes.count).map_err(|_| error())?).ok_or_else(error)
@@ -1766,7 +2326,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let unsupported = |operation| StageBError::Unsupported { statement, operation };
         let row = *tables
             .asms
-            .get(descriptor as usize)
+            .get(u32_to_usize(descriptor))
             .ok_or_else(|| unsupported("inline assembly without a descriptor"))?;
         if row.options & AsmRec::MAY_UNWIND != 0 || unwind != Unwind::Unreachable {
             return Err(unsupported("inline assembly with an unwind edge"));
@@ -1774,28 +2334,33 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         if (row.options & AsmRec::NORETURN != 0) == has_next {
             return Err(unsupported("inline assembly with inconsistent noreturn control flow"));
         }
-        let text = |first: u32, len: u32| {
-            core::str::from_utf8(asm_rows(tables.asm_text, first, len)?).ok()
+        let scratch = self.layout_cx.scratch;
+        let text = |first: u32, len: u32, operation: &'static str| {
+            let bytes = asm_rows(tables.asm_text, first, len).ok_or_else(|| unsupported(operation))?;
+            core::str::from_utf8(bytes)
+                .map_err(|cause| StageBError::InvalidUtf8 { statement, operation, cause })
         };
         let template = asm_rows(tables.asm_pieces, row.pieces_first, row.pieces_len)
             .ok_or_else(|| unsupported("inline assembly template range"))?;
-        let mut constants = Vec::new_in(self.layout_cx.scratch);
+        let mut constants = scratch_vec(CapVec::new(), scratch);
         for piece in template.iter().filter(|piece| piece.kind == ASM_CONST_PIECE) {
             let bits = self.scalar_constant(ConstId(piece.a))?;
-            constants.push(asm_decimal(bits, piece.b).ok_or_else(|| unsupported("inline assembly constant format"))?);
+            let decimal = asm_decimal(bits, piece.b).ok_or_else(|| unsupported("inline assembly constant format"))?;
+            with alloc = scratch { constants.push(decimal); }
         }
         let mut constants = constants.iter();
-        let mut pieces = Vec::new_in(self.layout_cx.scratch);
+        let mut pieces = scratch_vec(CapVec::new(), scratch);
         for &piece in template {
-            pieces.push(match piece.kind {
+            let piece = match piece.kind {
                 AsmPieceRec::TEXT => AsmPiece::Text(
-                    text(piece.a, piece.b)
-                        .ok_or_else(|| unsupported("inline assembly template text"))?,
+                    text(piece.a, piece.b, "inline assembly template text")?,
                 ),
                 ASM_CONST_PIECE => {
                     let (bytes, start) = constants.next().ok_or_else(|| unsupported("inline assembly constant"))?;
-                    AsmPiece::Text(core::str::from_utf8(&bytes[*start..])
-                        .map_err(|_| unsupported("inline assembly constant text"))?)
+                    AsmPiece::Text(core::str::from_utf8(bytes.get(*start..).ok_or_else(|| unsupported("inline assembly constant offset"))?)
+                        .map_err(|cause| StageBError::InvalidUtf8 {
+                            statement, operation: "inline assembly constant text", cause,
+                        })?)
                 }
                 AsmPieceRec::OPERAND if piece.a < row.operands_len => AsmPiece::Operand {
                     index: piece.a,
@@ -1808,11 +2373,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         )
                     },
                 },
-                _ => return Err(unsupported("inline assembly template operand")),
-            });
+                AsmPieceRec::OPERAND | 3.. => return Err(unsupported("inline assembly template operand")),
+            };
+            with alloc = scratch { pieces.push(piece); }
         }
-        let mut operands = Vec::new_in(self.layout_cx.scratch);
-        let mut members = Vec::new_in(self.layout_cx.scratch);
+        let mut operands = scratch_vec(CapVec::new(), scratch);
+        let mut members = scratch_vec(CapVec::new(), scratch);
         let mut input_types = inputs.iter().map(|&value| builder.ty(value));
         let mut output_types = outputs.iter().copied();
         let x86_64 = arch == AsmArch::X86_64;
@@ -1825,10 +2391,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             let reg_kind = match operand.class {
                 0 => RegKind::Reg,
                 1 => RegKind::Class,
-                _ => return Err(unsupported("inline assembly register kind")),
+                2.. => return Err(unsupported("inline assembly register kind")),
             };
-            let reg = text(operand.reg_first, operand.reg_len)
-                .ok_or_else(|| unsupported("inline assembly register"))?;
+            let reg = text(operand.reg_first, operand.reg_len, "inline assembly register")?;
             let input = if kind.takes() {
                 Some(input_types.next().ok_or_else(|| unsupported("inline assembly input count"))?)
             } else { None };
@@ -1843,28 +2408,33 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         None => return Err(unsupported("inline assembly discarded register")),
                     },
                 };
-                members.push(ty);
+                with alloc = scratch { members.push(ty); }
             }
-            operands.push(AsmOperand {
+            let operand = AsmOperand {
                 kind,
                 reg_kind,
                 reg,
                 aux: operand.aux,
-            });
+            };
+            with alloc = scratch { operands.push(operand); }
         }
         if input_types.next().is_some() || output_types.next().is_some() {
             return Err(unsupported("inline assembly operand count"));
         }
         for operand in operands.iter_mut().filter(|operand| operand.kind == AsmOperandKind::Sym) {
-            let reference = tables.refs.get(operand.aux as usize)
+            let reference = tables.refs.get(u32_to_usize(operand.aux))
                 .ok_or_else(|| unsupported("inline assembly symbol reference"))?;
-            let place = reference.place as usize;
+            let place = u32_to_usize(reference.place);
             operand.aux = match RefKind::from_word(reference.kind) {
                 Some(RefKind::Func) => {
                     let Some(CalleeTarget::Direct(instance)) = self.callees.get(place).copied() else {
                         return Err(unsupported("inline assembly function symbol"));
                     };
-                    builder.reference(RefKind::Func, self.reference(instance)).0
+                    let reference = self.reference(instance).map_err(|error| {
+                        self.failure = Some(error);
+                        unsupported("inline assembly function reference")
+                    })?;
+                    builder.reference(RefKind::Func, reference).0
                 }
                 Some(RefKind::Static) => {
                     return Err(unsupported("inline assembly `sym` targeting a static"));
@@ -1873,8 +2443,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     return Err(unsupported("inline assembly symbol kind")),
             };
         }
-        let clobbers = text(row.clobbers_first, row.clobbers_len)
-            .ok_or_else(|| unsupported("inline assembly clobber list"))?;
+        let clobbers = text(row.clobbers_first, row.clobbers_len, "inline assembly clobber list")?;
         let id = builder.asm_block(&pieces, &operands, row.options, clobbers);
         let ty = match members.as_slice() {
             [] => Ty::NONE,
@@ -1921,9 +2490,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         builder: &mut blaze_lir::Builder<B, S>,
         request: StageBIntrinsic<'_>,
     ) -> Result<IntrinsicResult, StageBError> {
+        if let Some(transport) = self.transport.as_ref().filter(|transport| transport.handles(request.callee)) {
+            return transport.emit(builder, request, self.body.view());
+        }
         let refuse = |operation| StageBError::Unsupported { statement: request.statement, operation };
         let body = self.body;
-        let Callee::Intrinsic { item, args } = body.view().callees[request.callee.index()] else {
+        let Some(Callee::Intrinsic { item, args }) = body.view().callees.get(request.callee.index()).copied() else {
             return Err(refuse("an AIR intrinsic call without an intrinsic callee"));
         };
         let item = *self.air_refs.get(item.index()).ok_or_else(|| refuse("an AIR intrinsic without an item"))?;
@@ -1960,7 +2532,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let mut type_args = body.tys().list(args)
             .ok_or_else(|| refuse("an AIR intrinsic's generic arguments past the type table"))?;
         let scratch = self.layout_cx.scratch;
-        let mut generics = Vec::with_capacity_in(type_args.len(), scratch);
+        let mut generics = with alloc = scratch {
+            scratch_vec(CapVec::with_capacity(type_args.len()), scratch)
+        };
         let first = type_args.next();
         if let Some(check) = intrinsics::validity::Check::of(which) {
             let Some(ty) = first.filter(|_| type_args.len() == 0 && request.inputs.is_empty()) else {
@@ -1979,9 +2553,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             let name = crate::type_name::type_name_text(self.layout_cx.ground.view(), ground, names, self.layouts.alloc())
                 .map_err(|error| refuse(error.what()))?;
             let (before, after) = check.message();
-            let mut message = Vec::new_in(scratch);
+            let mut message = scratch_vec(CapVec::new(), scratch);
             for part in [before, name.as_str(), after] {
-                message.extend_from_slice(part.as_bytes());
+                with alloc = scratch { message.extend_from_slice(part.as_bytes()); }
             }
             let target = self.lang_target("panic_nounwind", List::EMPTY).map_err(|error| {
                 self.failure = Some(error);
@@ -1989,17 +2563,18 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             })?;
             let word = builder.usize_ty();
             let bytes = builder.ptr_bits() / 8;
-            let align = bytes.trailing_zeros() as u8;
+            let align = u8::try_from(bytes.trailing_zeros()).map_err(|_| refuse("pointer alignment"))?;
             let data = builder.data(&message, 0, &[]);
             let data = builder.data_addr(data);
-            let len = builder.iconst(word, message.len() as u128);
+            let len = builder.iconst(word, message.len().widen_to::<u128>());
             let slot = builder.slot(bytes * 2, align, blaze_lir::func::SlotKind::Temp);
             let arg = builder.slot_addr(slot);
             builder.store(Flags::NONE, data, arg, 0, MemAttrs::aligned(align));
-            builder.store(Flags::NONE, len, arg, bytes as i32, MemAttrs::aligned(align));
+            builder.store(Flags::NONE, len, arg, i32::try_from(bytes).map_err(|_| refuse("pointer size"))?, MemAttrs::aligned(align));
             let mut values = [arg; 2];
+            let [_, caller] = &mut values;
             let count = if target.tracks_caller {
-                values[1] = match request.inherited {
+                *caller = match request.inherited {
                     Some(value) => value,
                     None => self.caller_location_at(builder, request.statement)?,
                 };
@@ -2007,17 +2582,21 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             } else {
                 1
             };
-            let sig = builder.sig(target.conv, Variadic::No, &[Param::of(Ty::PTR); 2][..count], &[]);
+            let sig = builder.sig(target.conv, Variadic::No, [Param::of(Ty::PTR); 2].get(..count).ok_or_else(|| refuse("panic parameter count"))?, &[]);
             let reference = builder.reference(RefKind::Func, target.reference);
-            builder.call(Flags::NONE, reference, sig, &values[..count]);
+            builder.call(Flags::NONE, reference, sig, values.get(..count).ok_or_else(|| refuse("panic argument count"))?);
             builder.unreachable();
             return Ok(IntrinsicResult::Diverges);
         }
         for arg in first.into_iter().chain(type_args) {
             let ground = self.ground_ty(arg).ok_or(StageBError::Layout { ty: arg })?;
             let view = self.layout_cx.ground.view();
-            let arg = match view.node(ground).map_err(|_| StageBError::Layout { ty: arg })? {
-                PNode::ConstValue { ty, bits } => match view.node(ty).map_err(|_| StageBError::Layout { ty: arg })? {
+            let mut invalid_type = |cause| {
+                self.failure = Some(BuildError::Erasure(cause));
+                StageBError::Layout { ty: arg }
+            };
+            let arg = match view.node(ground).map_err(&mut invalid_type)? {
+                PNode::ConstValue { ty, bits } => match view.node(ty).map_err(invalid_type)? {
                     PNode::Bool | PNode::Int(_) | PNode::Uint(_) | PNode::Char => GenericArg::Const(bits),
                     PNode::Adt(..) => {
                         let variant = u32::try_from(bits).map_err(|_| refuse("an intrinsic enum const argument beyond the variant table"))?;
@@ -2027,9 +2606,20 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         })?;
                         let discriminant = self.layouts.discriminant(id, variant)
                             .ok_or_else(|| refuse("an intrinsic const argument without an enum discriminant"))?;
-                        GenericArg::Const(discriminant as u128)
+                        GenericArg::Const(u128::from_ne_bytes(discriminant.to_ne_bytes()))
                     }
-                    _ => return Err(refuse("an intrinsic const argument outside integers, bool, char and enums")),
+                    PNode::Float(_) | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
+                    | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_)
+                    | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
+                    | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+                    | PNode::Closure { .. } | PNode::Future(..)
+                    | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+                    | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                    | PNode::ConstValue { .. } | PNode::ConstParam(_)
+                    | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                    | PNode::ExAuto(_) | PNode::Foreign(_) => {
+                        return Err(refuse("an intrinsic const argument outside integers, bool, char and enums"));
+                    }
                 },
                 PNode::ConstParam(_) => return Err(refuse("an ungrounded intrinsic const argument")),
                 PNode::Foreign(item) if which == Which::NeedsDrop
@@ -2037,19 +2627,32 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 {
                     return Err(refuse("needs_drop requires a concrete type"));
                 }
-                _ => GenericArg::Ty(ground),
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+                | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::Dynamic(_)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+                | PNode::Foreign(_) => GenericArg::Ty(ground),
             };
-            generics.push(arg);
+            with alloc = scratch { generics.push(arg); }
         }
 
-        let mut args = Vec::with_capacity_in(request.inputs.len(), scratch);
+        let mut args = with alloc = scratch {
+            scratch_vec(CapVec::with_capacity(request.inputs.len()), scratch)
+        };
         let mut va_list = VaListAbi::Ptr;
         for (i, &(ty, value)) in request.inputs.iter().enumerate() {
             let layout = self.layout_id(ty)?;
             let layout = *self.layouts.get(layout);
             if i == 0 && which == Which::VaArg {
                 let PNode::Ref(_, pointee) = self.layout_cx.ground.view().node(layout.ty)
-                    .map_err(|_| StageBError::Layout { ty })? else {
+                    .map_err(|cause| {
+                        self.failure = Some(BuildError::Erasure(cause));
+                        StageBError::Layout { ty }
+                    })? else {
                     return Err(refuse("a va_arg receiver other than &mut VaList"));
                 };
                 let id = self.layouts.of(pointee, &mut self.layout_cx).map_err(|error| {
@@ -2073,22 +2676,26 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     None => Arg::Place(address),
                 },
             };
-            args.push(arg);
+            with alloc = scratch { args.push(arg); }
         }
 
         let ret = match request.result {
             Some(ty) => self.ground_ty(ty).ok_or(StageBError::Layout { ty })?,
             None => self.layout_cx.ground.intern(if request.diverges { PNode::Never } else { PNode::Tuple(List::EMPTY) })
-                .map_err(|_| refuse("an intrinsic result outside the ground type table"))?,
+                .map_err(|cause| {
+                    self.failure = Some(BuildError::Erasure(cause));
+                    refuse("an intrinsic result outside the ground type table")
+                })?,
         };
         let call = Call { which, generics: &generics, args: &args, ret, site: None };
-        let answer = match (which, first) {
-            (Which::NeedsDrop, Some(ty)) => match self.air_needs_drop(ty) {
+        let answer = if let (Which::NeedsDrop, Some(ty)) = (which, first) {
+            match self.air_needs_drop(ty) {
                 NeedsDrop::Yes | NeedsDrop::DropWithBumpElidable => true,
                 NeedsDrop::No => false,
                 NeedsDrop::MaybePoly => return Err(refuse("needs_drop requires a concrete type")),
-            },
-            _ => false,
+            }
+        } else {
+            false
         };
         let adts = self.adts;
         let mut cx = IntrinsicCx {
@@ -2122,6 +2729,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn storage_layout(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+        if let Some(layout) = self.transport.as_ref().and_then(|transport| transport.layout(ty)) {
+            return Ok(layout);
+        }
         let id = self.layout_id(ty)?;
         self.storage(id, ty)
     }
@@ -2138,7 +2748,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             self.failure = Some(why);
             error()
         })?;
-        let copies = if indirect.is_some() { self.unsize_copies.as_slice() } else { &[] };
+        let copies = if indirect.is_some() { self.work.0.unsize_copies.as_slice() } else { &[] };
         Ok(DynamicReceiverPlan { wide_pointer_offset, indirect, copies })
     }
 
@@ -2146,6 +2756,108 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         &mut self, builder: &mut Builder<B, S>, ty: AirTy, vtable: Ssa,
     ) -> Result<Ssa, StageBError> {
         Ok(crate::dyn_tail::tail_offset(builder, self.dyn_tail(ty)?, vtable))
+    }
+
+    fn field_at(
+        &mut self, ty: AirTy, variant: Option<u32>, index: u32, _: &PortableTys,
+    ) -> Result<Option<FieldAt>, StageBError> {
+        let id = self.layout_id(ty)?;
+        let row = *self.layouts.get(id);
+        let storage = self.storage(id, ty)?;
+        let portable = self.body.tys().get(ty).ok_or(StageBError::Layout { ty })?;
+        if matches!(storage.kind, LayoutKind::WidePointer(_))
+            || matches!(portable, PortableTy::Slice(_) | PortableTy::Str | PortableTy::DynTrait(_))
+        {
+            return Ok(None);
+        }
+        let (field_owner, enum_decl) = self.unwrap_field_owner(row.ty);
+        let (field_id, selected, len) = match row.variants {
+            Variants::Multiple { encoding, .. } => {
+                if encoding == TagEncoding::TbiTopByte {
+                    return Err(StageBError::Layout { ty });
+                }
+                let Some(v) = variant else { return Ok(None); };
+                let variant_id = self.layouts.variant(id, v).ok_or(StageBError::Layout { ty })?;
+                let len = match self.layouts.get(variant_id).fields {
+                    Fields::Struct { len, .. } => len,
+                    Fields::Primitive => return Ok(None),
+                    Fields::Array { .. } | Fields::Union { .. } => return Err(StageBError::Layout { ty }),
+                };
+                (variant_id, v, len)
+            }
+            Variants::Single { index: single } => {
+                if self.layouts.discriminant(id, single).is_some() {
+                    let Some(v) = variant else { return Ok(None); };
+                    if v != single { return Err(StageBError::Layout { ty }); }
+                }
+                match row.fields {
+                    Fields::Primitive => return Ok(None),
+                    Fields::Array { elem, stride, count } => {
+                        if !self.is_array_literal(ty) || u64::from(index) >= count {
+                            return Ok(None);
+                        }
+                        let elem = self.ground_to_air.get(self.layouts.get(elem).ty);
+                        let field = FieldLayout::byte(elem, u64::from(index) * stride);
+                        return Ok(Some(FieldAt { field, container_size: storage.size }));
+                    }
+                    Fields::Struct { len, .. } | Fields::Union { count: len } => {
+                        if matches!(portable, PortableTy::SharedRef(_) | PortableTy::MutRef(_)
+                            | PortableTy::OutRef(_) | PortableTy::RawConst(_) | PortableTy::RawMut(_))
+                        {
+                            return Ok(None);
+                        }
+                        (id, single, len)
+                    }
+                }
+            }
+        };
+        let start = match enum_decl {
+            Some(adt) => u32_to_usize(adt.variants.get(u32_to_usize(selected))
+                .ok_or(StageBError::Layout { ty })?.fields.start),
+            // Structural unions are the only non-ADT multi-variant layouts.
+            // Each variant contributes exactly one member to the flat list.
+            None if matches!(row.variants, Variants::Multiple { .. })
+                || matches!(portable, PortableTy::Union(_)) => u32_to_usize(selected),
+            None => 0,
+        };
+        if index >= len { return Ok(None); }
+        let flat = start.checked_add(u32_to_usize(index)).ok_or(StageBError::Layout { ty })?;
+        self.single_field_at(field_id, field_owner, flat, index, ty, storage.size)
+    }
+
+    fn single_enum_variant(&mut self, ty: AirTy, _: &PortableTys) -> Result<Option<u32>, StageBError> {
+        let id = self.layout_id(ty)?;
+        let row = *self.layouts.get(id);
+        let storage = self.storage(id, ty)?;
+        let portable = self.body.tys().get(ty).ok_or(StageBError::Layout { ty })?;
+        if matches!(storage.kind, LayoutKind::WidePointer(_))
+            || matches!(portable, PortableTy::Slice(_) | PortableTy::Str | PortableTy::DynTrait(_))
+        {
+            return Ok(None);
+        }
+        match row.variants {
+            Variants::Multiple { encoding: TagEncoding::TbiTopByte, .. } => Err(StageBError::Layout { ty }),
+            Variants::Multiple { .. } => Ok(None),
+            Variants::Single { index } => {
+                if matches!(row.fields, Fields::Struct { .. } | Fields::Union { .. })
+                    && !matches!(
+                        portable,
+                        PortableTy::SharedRef(_)
+                            | PortableTy::MutRef(_)
+                            | PortableTy::OutRef(_)
+                            | PortableTy::RawConst(_)
+                            | PortableTy::RawMut(_)
+                    )
+                {
+                    let (_, enum_decl) = self.unwrap_field_owner(row.ty);
+                    let variant = usize::try_from(index).map_err(|_| StageBError::Layout { ty })?;
+                    if enum_decl.map_or(false, |adt| adt.variants.get(variant).is_none()) {
+                        return Err(StageBError::Layout { ty });
+                    }
+                }
+                Ok(self.layouts.discriminant(id, index).map(|_| index))
+            }
+        }
     }
 
     fn layout_of(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
@@ -2158,27 +2870,20 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         {
             return Ok(storage);
         }
-        self.fields.clear();
-        self.field_types.clear();
-        self.variants.clear();
-        self.tags.clear();
-        self.discriminants.clear();
-        let mut field_owner = row.ty;
-        let adts = self.adts;
-        let enum_decl = loop {
-            match self.ground_node(field_owner) {
-                Ok(PNode::Pat(base, _)) => field_owner = base,
-                Ok(PNode::Adt(item, _)) => break adts.adt(item).filter(|adt| adt.kind == AdtKind::Enum),
-                _ => break None,
-            }
-        };
+        self.work.0.fields.clear();
+        self.work.0.field_types.clear();
+        self.work.0.variants.clear();
+        self.work.0.tags.clear();
+        self.work.0.discriminants.clear();
+        let (field_owner, enum_decl) = self.unwrap_field_owner(row.ty);
         let kind = match row.variants {
             Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
                 if encoding == TagEncoding::TbiTopByte {
                     return Err(StageBError::Layout { ty });
                 }
-                self.layouts
-                    .field_types(field_owner, &mut self.layout_cx, &mut self.field_types)
+                with alloc = self.layout_cx.scratch {
+                    self.layouts.field_types(field_owner, &mut self.layout_cx, &mut self.work.0.field_types)
+                }
                     .map_err(|error| {
                         self.failure = Some(crate::shims::layout_error(error));
                         StageBError::Layout { ty }
@@ -2190,27 +2895,30 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     let len = match self.layouts.get(variant_id).fields {
                         Fields::Struct { len, .. } => len,
                         Fields::Primitive => 0,
-                        _ => return Err(StageBError::Layout { ty }),
+                        Fields::Array { .. } | Fields::Union { .. } => return Err(StageBError::Layout { ty }),
                     };
                     let field_start = match enum_decl {
-                        Some(adt) => adt.variants.get(variant as usize)
-                            .ok_or(StageBError::Layout { ty })?.fields.start as usize,
+                        Some(adt) => u32_to_usize(adt.variants.get(u32_to_usize(variant))
+                            .ok_or(StageBError::Layout { ty })?.fields.start),
                         None => first,
                     };
-                    let start = self.fields.len();
-                    self.field_rows(variant_id, field_start, len as usize, ty)?;
-                    self.variants.push(start..self.fields.len());
-                    first += len as usize;
+                    let start = self.work.0.fields.len();
+                    self.field_rows(variant_id, field_start, u32_to_usize(len), ty)?;
+                    let end = self.work.0.fields.len();
+                    with alloc = self.layout_cx.scratch { self.work.0.variants.push(start..end); }
+                    first += u32_to_usize(len);
                     let logical =
                         self.layouts.discriminant(id, variant).ok_or(StageBError::Layout { ty })?;
-                    self.discriminants.push(logical as u128);
+                    with alloc = self.layout_cx.scratch { self.work.0.discriminants.push(u128::from_ne_bytes(logical.to_ne_bytes())); }
                     let bits = match (encoding, self.layouts.tag_write(id, variant)) {
                         (_, Some(write)) => write.value,
                         // The data variant and absent variants outside the niche interval have no tag.
                         (TagEncoding::Niche { .. }, None) => 0,
-                        _ => return Err(StageBError::Layout { ty }),
+                        (TagEncoding::Direct | TagEncoding::TbiTopByte, None) => {
+                            return Err(StageBError::Layout { ty });
+                        }
                     };
-                    self.tags.push(bits);
+                    with alloc = self.layout_cx.scratch { self.work.0.tags.push(bits); }
                 }
                 let (tag_ty, signed) = crate::intrinsics::lir(tag.prim);
                 let tag = match encoding {
@@ -2218,7 +2926,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         offset: tag_offset,
                         ty: tag_ty,
                         signed,
-                        values: &self.tags,
+                        values: &self.work.0.tags,
                     },
                     TagEncoding::Niche { untagged, first, last, .. } => EnumTag::Niche {
                         offset: tag_offset,
@@ -2226,28 +2934,31 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         data_variant: untagged,
                         first_tagged: first,
                         last_tagged: last,
-                        values: &self.tags,
-                        discriminants: &self.discriminants,
+                        values: &self.work.0.tags,
+                        discriminants: &self.work.0.discriminants,
                     },
                     TagEncoding::TbiTopByte => return Err(StageBError::Layout { ty }),
                 };
-                LayoutKind::FlatEnum { tag, variants: &self.variants }
+                LayoutKind::FlatEnum { tag, variants: &self.work.0.variants }
             }
             Variants::Single { index } => {
                 match row.fields {
                     Fields::Primitive => {}
                     Fields::Array { elem, stride, count } => {
                         // Only array literals need one field row per element.
-                        if self.array_literal_tys.get(ty.index() / 64)
-                            .is_some_and(|bits| bits & (1u64 << (ty.0 % 64)) != 0)
-                        {
+                        if self.is_array_literal(ty) {
                             let elem = self.layouts.get(elem).ty;
                             let field = self.ground_to_air.get(elem);
-                            if let Ok(reserve) = usize::try_from(count) {
-                                self.fields.reserve(reserve);
+                            // A literal supplies one AIR operand per element, even for ZSTs
+                            // whose array length has no bound from the storage size.
+                            let reserve = usize::try_from(count).map_err(|_| StageBError::Layout { ty })?;
+                            if reserve > self.body.view().operands.len() {
+                                return Err(StageBError::Layout { ty });
                             }
+                            with alloc = self.layout_cx.scratch { self.work.0.fields.try_reserve(reserve) }
+                                .map_err(|cause| StageBError::LayoutAllocation { ty, cause })?;
                             for index in 0..count {
-                                self.fields.push(FieldLayout::byte(field, index * stride));
+                                with alloc = self.layout_cx.scratch { self.work.0.fields.push(FieldLayout::byte(field, index * stride)); }
                             }
                         }
                     }
@@ -2259,32 +2970,33 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                             | PortableTy::RawConst(_)
                             | PortableTy::RawMut(_)
                     ) => {
-                        self.layouts
-                            .field_types(field_owner, &mut self.layout_cx, &mut self.field_types)
+                        with alloc = self.layout_cx.scratch {
+                            self.layouts.field_types(field_owner, &mut self.layout_cx, &mut self.work.0.field_types)
+                        }
                             .map_err(|error| {
                                 self.failure = Some(crate::shims::layout_error(error));
                                 StageBError::Layout { ty }
                             })?;
                         let field_start = match enum_decl {
-                            Some(adt) => adt.variants.get(index as usize)
-                                .ok_or(StageBError::Layout { ty })?.fields.start as usize,
-                            None if matches!(portable, PortableTy::Union(_)) => index as usize,
+                            Some(adt) => u32_to_usize(adt.variants.get(u32_to_usize(index))
+                                .ok_or(StageBError::Layout { ty })?.fields.start),
+                            None if matches!(portable, PortableTy::Union(_)) => u32_to_usize(index),
                             None => 0,
                         };
-                        self.field_rows(id, field_start, len as usize, ty)?;
+                        self.field_rows(id, field_start, u32_to_usize(len), ty)?;
                     }
                     Fields::Struct { .. } | Fields::Union { .. } => {}
                 }
                 match self.layouts.discriminant(id, index) {
                     Some(discriminant) => LayoutKind::FlatEnum {
-                        tag: EnumTag::Single { variant: index, discriminant: discriminant as u128 },
+                        tag: EnumTag::Single { variant: index, discriminant: u128::from_ne_bytes(discriminant.to_ne_bytes()) },
                         variants: &[],
                     },
                     None => storage.kind,
                 }
             }
         };
-        Ok(TypeLayout { kind, fields: &self.fields, ..storage })
+        Ok(TypeLayout { kind, fields: &self.work.0.fields, ..storage })
     }
 
     fn needs_drop(&mut self, ty: AirTy, _: &PortableTys) -> NeedsDrop {
@@ -2303,16 +3015,24 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     }
                 }
                 WitnessPlan::Monomorphic {
-                    reference: self.reference(instance),
+                    reference: match self.reference(instance) {
+                        Ok(reference) => reference,
+                        Err(error) => {
+                            self.failure = Some(error);
+                            return WitnessPlan::Unavailable;
+                        }
+                    },
                     pass_witnesses: false,
                     conv: Conv::C,
                 }
             }
             Some(CalleeTarget::Indirect) => WitnessPlan::Indirect { conv: Conv::C },
             Some(CalleeTarget::WitnessSlot { slot, .. }) => {
-                match crate::vtable::PolyWitness::method_offset(slot) {
+                match crate::vtable::PolyWitness::method_offset(slot).and_then(|offset| {
+                    u32::try_from(offset).map_err(|_| BuildError::Malformed { what: "negative witness method offset" })
+                }) {
                     Ok(offset) => WitnessPlan::ErasedMethod {
-                        method_offset: offset as u32,
+                        method_offset: offset,
                         conv: Conv::C,
                     },
                     Err(error) => {
@@ -2346,7 +3066,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let Some(of) = crate::coroutine_of(view, ground) else {
             return Ok(None);
         };
-        let args = view.list(of.owner_args).map_err(|_| StageBError::Layout { ty })?;
+        let args = view.list(of.owner_args).map_err(|cause| {
+            self.failure = Some(BuildError::Erasure(cause));
+            StageBError::Layout { ty }
+        })?;
         match self.adts.facts().coroutine_state(of.owner, of.ordinal, args, view) {
             Ok(Some(state)) => Ok(Some((state.tag_offset, state.tag_ty))),
             Ok(None) => {
@@ -2375,7 +3098,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             return Some(offset);
         }
         let base = slots.rest_bases.get(place.index()).copied().flatten()?;
-        if let Some((_, next)) = self.rest_cursors.iter_mut().find(|row| row.0 == base) {
+        if let Some((_, next)) = self.work.0.rest_cursors.iter_mut().find(|row| row.0 == base) {
             if *next >= crate::coroutine_state::REST_BYTES {
                 return None;
             }
@@ -2383,34 +3106,27 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             *next += 1;
             Some(offset)
         } else {
-            self.rest_cursors.push((base, 1));
+            with alloc = self.layout_cx.scratch { self.work.0.rest_cursors.push((base, 1)); }
             Some(base)
         }
     }
 
     fn note_local_slot(&mut self, local: Local, slot: SlotId) {
         if self.coroutine.is_some() {
-            self.local_slots.push((slot.0, local));
+            with alloc = self.layout_cx.scratch { self.work.0.local_slots.push((slot.0, local)); }
         }
     }
 
     fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
-        if self.coroutine.is_some_and(|coroutine| {
-            self.body
-                .view()
-                .blocks
-                .get(coroutine.plan.unresumed.index())
-                .is_some_and(|block| block.stmts.range().contains(&(statement as usize)))
-        }) {
-            // This entry is reached by the external cancellation dispatcher before body entry.
-            // Its state pointer refers to the initialized argument/upvar prefix.
-            return Ok(DropState::Init);
-        }
         self.drops.state(statement)
     }
 
     fn drop_flags(&self) -> DropFlags<'_> {
-        self.drops.flags()
+        let mut flags = self.drops.flags();
+        if !self.work.0.split_flags.is_empty() {
+            flags.affected = &self.work.0.split_flags;
+        }
+        flags
     }
 
     fn drop_target(
@@ -2429,8 +3145,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     if abi.c_abi || abi.variadic.is_some() {
                         return Err(BuildError::UnsupportedSig { what: "a non-Rust DropWith implementation" });
                     }
-                    let tracks_caller = self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
-                    Ok(DropTarget { reference: self.reference(instance), conv: abi.conv, tracks_caller })
+                    let reference = self.reference(instance)?;
+                    let tracks_caller = self.reference_tracks_caller(reference)?;
+                    Ok(DropTarget { reference, conv: abi.conv, tracks_caller })
                 });
             return target.map_err(|error| {
                 self.failure = Some(error);
@@ -2465,32 +3182,31 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let bad = || StageBError::MissingDropTarget { ty };
         let ground = self.ground_ty(ty).ok_or_else(bad)?;
         let result = (|| {
-            self.box_drop_calls.clear();
+            self.work.0.box_drop_calls.clear();
             if let Some(item) = self.adts.drop_impl(ground, self.layout_cx.ground)? {
-                let args = self.layout_cx.ground.intern_list(&[ground]).map_err(|_| {
-                    BuildError::Malformed { what: "the shallow Box drop argument table is full" }
-                })?;
+                let args = self.layout_cx.ground.intern_list(&[ground]).map_err(BuildError::Erasure)?;
                 let instance = Instance { item, args };
-                let tracks_caller =
-                    self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
-                let target = DropTarget {
-                    reference: self.reference(instance), conv: Conv::C, tracks_caller,
-                };
-                self.box_drop_calls.push(BoxDropCall { offset: 0, target });
+                let reference = self.reference(instance)?;
+                let tracks_caller = self.reference_tracks_caller(reference)?;
+                let target = DropTarget { reference, conv: Conv::C, tracks_caller };
+                with alloc = self.layout_cx.scratch { self.work.0.box_drop_calls.push(BoxDropCall { offset: 0, target }); }
             }
             let id = self.layouts.of(ground, &mut self.layout_cx).map_err(crate::shims::layout_error)?;
-            let mut fields = Vec::new_in(*self.refs.allocator());
-            self.layouts.field_types(ground, &mut self.layout_cx, &mut fields)
+            let mut fields = scratch_vec(CapVec::new(), self.layout_cx.scratch);
+            with alloc = self.layout_cx.scratch {
+                self.layouts.field_types(ground, &mut self.layout_cx, &mut fields)
+            }
                 .map_err(crate::shims::layout_error)?;
             for (index, &field) in fields.iter().enumerate() {
                 if !self.ground_needs_drop(field)? {
                     continue;
                 }
-                let offset = self.layouts.field_offset(id, index as u32).ok_or(
+                let index = u32::try_from(index).map_err(|_| BuildError::Malformed { what: "a Box field index past u32" })?;
+                let offset = self.layouts.field_offset(id, index).ok_or(
                     BuildError::Malformed { what: "a shallow Box drop field without an offset" }
                 )?;
                 let target = self.drop_in_place_target(field)?;
-                self.box_drop_calls.push(BoxDropCall { offset, target });
+                with alloc = self.layout_cx.scratch { self.work.0.box_drop_calls.push(BoxDropCall { offset, target }); }
             }
             Ok(())
         })();
@@ -2498,12 +3214,16 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             self.failure = Some(error);
             bad()
         })?;
-        Ok(&self.box_drop_calls)
+        Ok(&self.work.0.box_drop_calls)
     }
 
     fn assert_target(&mut self, statement: u32) -> Result<DropTarget, StageBError> {
         let bad = StageBError::Unsupported { statement, operation: "AIR assertion panic target" };
-        let StmtKind::Assert { kind, .. } = self.body.view().statement_at(statement as usize).kind
+        let view = self.body.view();
+        if u32_to_usize(statement) >= view.stmt_len() {
+            return Err(bad);
+        }
+        let StmtKind::Assert { kind, .. } = view.statement_at(u32_to_usize(statement)).kind
         else {
             return Err(bad);
         };
@@ -2529,9 +3249,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 return Err(bad),
         };
         let args =
-            self.layout_cx.ground.intern_list(&[]).map_err(|_| StageBError::Unsupported {
-                statement,
-                operation: "AIR assertion generic argument table",
+            self.layout_cx.ground.intern_list(&[]).map_err(|cause| {
+                self.failure = Some(BuildError::Erasure(cause));
+                StageBError::Unsupported { statement, operation: "AIR assertion generic argument table" }
             })?;
         self.lang_target(name, args).map_err(|error| {
             self.failure = Some(error);
@@ -2557,7 +3277,216 @@ pub(super) fn cached_drop_answer<A: Allocator + Copy>(
 
 #[cfg(test)]
 #[test]
-fn drop_answers_retry_errors_and_reuse_both_outcomes() {
+fn contextual_drop_uses_defining_paths_and_arena_backing() {
+    use crate::layout::{LayoutFacts, ReprAttrs, tests::{F, G, World}};
+
+    struct Names;
+    impl crate::type_name::TypeNames for Names {
+        fn item_path(&self, key: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
+            let path = match key.0 {
+                1 => "blaze_own::alloc_ref::Bump",
+                2 => "blaze_own::brand::BrandedBump",
+                3 => "blaze_own::alloc_ref::Alloc",
+                4 => "blaze_own::cap::VecIdx",
+                5 => "other::cap::VecIdx",
+                8 => "app::Alloc",
+                _unknown => return false,
+            };
+            out(path);
+            true
+        }
+    }
+
+    let mut g = G::new();
+    let bump = g.adt(ItemKey(1), &[]);
+    let arena = g.adt(ItemKey(2), &[bump]);
+    let heap = g.adt(ItemKey(3), &[]);
+    let other = g.adt(ItemKey(2), &[heap]);
+    let elem = g.n(PNode::Bool);
+    let index = g.n(PNode::Uint(blaze_typeck::UintTy::U32));
+    let owner = g.adt(ItemKey(4), &[elem, index]);
+    let unrelated = g.adt(ItemKey(5), &[elem, index]);
+    let types = g.t.view();
+    assert!(library_bump(Some(&Names), bump, types));
+    assert!(library_bump(Some(&Names), arena, types));
+    assert!(!library_bump(Some(&Names), heap, types));
+    assert!(!library_bump(Some(&Names), other, types));
+    assert!(matches!(library_alloc_drop(Some(&Names), owner, types), Ok(true)));
+    assert!(matches!(library_alloc_drop(Some(&Names), unrelated, types), Ok(false)));
+
+    // The only Alloc row is in the declaration table, at a different ordinal
+    // from the ground table. A lexical app::Alloc must not hide this impl.
+    struct Decl(World, ItemKey);
+    impl Adts for Decl {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.adt(key) }
+        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
+        fn type_names(&self) -> Option<&dyn crate::type_name::TypeNames> { Some(&Names) }
+        fn overflow_checks(&self) -> crate::OverflowChecks { crate::OverflowChecks::Off }
+        fn ub_checks(&self) -> crate::UbChecks { crate::UbChecks::Off }
+        fn drop_impl(
+            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> { Ok(None) }
+        fn drop_with_impl(
+            &self, ty: PTy, context: PTy, ground: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<Instance, BuildError> {
+            if matches!(ground.view().get(ty), Some(PNode::Adt(key, _)) if *key == self.1)
+                && matches!(ground.view().get(context), Some(PNode::Adt(ItemKey(1 | 3), _)))
+            {
+                return Ok(Instance { item: ItemKey(7), args: List::EMPTY });
+            }
+            Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl {
+                trait_: ItemKey(6), item: ItemKey(7),
+            }))
+        }
+    }
+    let mut world = World::default();
+    let custom = world.strukt(0, &[F::Adt0(ItemKey(3))], ReprAttrs::RUST);
+    let adts = Decl(world, custom);
+    let mut ground = G::new();
+    let value = ground.adt(custom, &[]);
+    let shadow = ground.adt(ItemKey(8), &[]);
+    let mut lookup = AllocLookup::default();
+    assert!(matches!(contextual_drop(&adts, value, Some(shadow), &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::Incompatible)));
+    assert!(matches!(adts.drop_with_alloc(value, Some(shadow), &mut ground.t), Ok(true)));
+    assert!(matches!(contextual_drop(&adts, value, None, &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::Missing)));
+
+    // Neither table names Alloc. A provider-specific impl can bind directly
+    // but does not establish a DropWith<Alloc> obligation.
+    let mut world = World::default();
+    let custom = world.strukt(0, &[], ReprAttrs::RUST);
+    let adts = Decl(world, custom);
+    let mut ground = G::new();
+    let value = ground.adt(custom, &[]);
+    let provider = ground.adt(ItemKey(1), &[]);
+    let mut lookup = AllocLookup::default();
+    assert!(matches!(adts.drop_with_alloc(value, Some(provider), &mut ground.t), Ok(true)));
+    assert!(matches!(contextual_drop(&adts, value, Some(provider), &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::Bound)));
+    assert!(matches!(contextual_drop(&adts, value, None, &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::None)));
+    let borrowed = ground.r(value);
+    assert!(matches!(contextual_drop(&adts, borrowed, None, &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::None)));
+}
+
+#[cfg(test)]
+#[test]
+fn contextual_drop_queries_named_impl_index_without_alloc_row() {
+    use crate::layout::{LayoutFacts, tests::{G, World}};
+
+    struct Indexed(World);
+    impl crate::type_name::TypeNames for Indexed {
+        fn item_path(&self, _: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
+            out("app::Owner");
+            true
+        }
+    }
+    impl Adts for Indexed {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.adt(key) }
+        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
+        fn type_names(&self) -> Option<&dyn crate::type_name::TypeNames> { Some(self) }
+        fn overflow_checks(&self) -> crate::OverflowChecks { crate::OverflowChecks::Off }
+        fn ub_checks(&self) -> crate::UbChecks { crate::UbChecks::Off }
+        fn drop_impl(
+            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> { Ok(None) }
+        fn drop_with_alloc(
+            &self, ty: PTy, context: Option<PTy>, ground: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<bool, BuildError> {
+            assert_eq!(context, None);
+            Ok(matches!(ground.view().get(ty), Some(PNode::Adt(ItemKey(1), _))))
+        }
+    }
+
+    let mut ground = G::new();
+    let value = ground.adt(ItemKey(1), &[]);
+    let adts = Indexed(World::default());
+    assert!(matches!(
+        contextual_drop(&adts, value, None, &mut ground.t, &mut AllocLookup::default()),
+        Ok(ContextualDrop::Missing)
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn wide_tuple_projections_leave_field_directories_empty() {
+    use blaze_typeck::UintTy;
+    use blaze_typeck::typed_body::{
+        AirBodyBuilder, BlockDecl, BlockKind, LocalDecl, LocalKind, Place, Range, Span, Statement,
+    };
+    use crate::layout::{LayoutFacts, tests::{G, World}};
+    use crate::{OverflowChecks, UbChecks, UsingCapList};
+
+    struct Facts(World);
+
+    impl Adts for Facts {
+        fn adt(&self, item: ItemKey) -> Option<Adt<'_>> { self.0.adt(item) }
+        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> UbChecks { UbChecks::Off }
+        fn drop_impl(
+            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> {
+            Ok(None)
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut tys = PortableTys::new();
+        let unit = tys.push(PortableTy::Unit);
+        let word = tys.push(PortableTy::U64);
+        let members = tys.push_list(&[word; 64]);
+        let tuple = tys.push(PortableTy::Tuple(members));
+        let mut body = guard(AirBodyBuilder::new(tys), alloc);
+        for (ty, kind) in [(unit, LocalKind::Return), (tuple, LocalKind::Param(0))] {
+            let local = match u32::try_from(body.0.locals.len()) {
+                Ok(index) => Local(index),
+                Err(err) => panic!("fixture local index: {err:?}"),
+            };
+            body.0.locals.push(LocalDecl {
+                ty, kind, mutable: true, drop_context: None, region_alloc: false,
+            });
+            body.0.places.push(Place { local, parent: None, projection: None, ty });
+        }
+        body.0.statements.push(Statement { span: Span::default(), kind: StmtKind::Return });
+        body.0.blocks.push(BlockDecl { kind: BlockKind::Normal, stmts: Range { start: 0, end: 1 } });
+
+        let mut g = G::new();
+        let u64_ty = g.n(PNode::Uint(UintTy::U64));
+        let ground_types = [g.tuple(&[]), u64_ty, g.tuple(&[u64_ty; 64])];
+        let input = StageInput {
+            body: match verify_lowering_in(body.0.as_lowering(None), alloc) {
+                Ok(verified) => verified,
+                Err(err) => panic!("verify tuple fixture: {err:?}"),
+            },
+            owner: ItemKey(1), entry: None, using_caps: UsingCapList::EMPTY,
+            ground_types: &ground_types, refs: &[], callees: &[],
+        };
+        let mut subst = Subst { args: &[], ground: &mut g.t, scratch: alloc };
+        let facts = Facts(World::default());
+        let mut cx = match LowerCx::new(&input, None, &mut subst, &facts, None, None, alloc) {
+            Ok(cx) => cx,
+            Err(err) => panic!("prepare tuple fixture: {err:?}"),
+        };
+        for index in 0..64 {
+            let field = FieldLayout::byte(Some(word), u64::from(index) * 8);
+            let actual = match cx.field_at(tuple, None, index, &body.0.tys) {
+                Ok(actual) => actual,
+                Err(err) => panic!("look up tuple field {index}: {err:?}"),
+            };
+            assert_eq!(actual, Some(FieldAt { field, container_size: 64 * 8 }));
+            assert!(cx.work.0.fields.is_empty() && cx.work.0.field_types.is_empty());
+        }
+        assert!(matches!(cx.field_at(tuple, None, 64, &body.0.tys), Ok(None)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn drop_answers_retry_errors_and_reuse_both_outcomes() -> Result<(), BuildError> {
     let mut answers = crate::instance::PtyMap::new_in(blaze_own::testing::heap().alloc());
     let a = PTy(1 << 28);
     let b = PTy(1);
@@ -2565,10 +3494,11 @@ fn drop_answers_retry_errors_and_reuse_both_outcomes() {
     assert!(matches!(failed, Err(BuildError::Malformed { what: "missing" })));
     assert_eq!(answers.len(), 0);
     for (ty, expected) in [(a, false), (b, true)] {
-        assert_eq!(cached_drop_answer(&mut answers, ty, || Ok(expected)).unwrap(), expected);
-        assert_eq!(cached_drop_answer(&mut answers, ty, || panic!("repeated drop walk")).unwrap(), expected);
+        assert_eq!(cached_drop_answer(&mut answers, ty, || Ok(expected))?, expected);
+        assert_eq!(cached_drop_answer(&mut answers, ty, || panic!("repeated drop walk"))?, expected);
     }
     assert_eq!(answers.len(), 2);
+    Ok(())
 }
 
 fn asm_decimal(bits: u128, format: u32) -> Option<([u8; 40], usize)> {
@@ -2583,21 +3513,22 @@ fn asm_decimal(bits: u128, format: u32) -> Option<([u8; 40], usize)> {
     let mut bytes = [0; 40];
     let mut start = bytes.len();
     loop {
-        start -= 1;
-        bytes[start] = b'0' + (magnitude % 10) as u8;
+        start = start.checked_sub(1)?;
+        let Ok(digit) = u8::try_from(magnitude % 10) else { return None };
+        *bytes.get_mut(start)? = b'0' + digit;
         magnitude /= 10;
         if magnitude == 0 {
             break;
         }
     }
     if negative {
-        start -= 1;
-        bytes[start] = b'-';
+        start = start.checked_sub(1)?;
+        *bytes.get_mut(start)? = b'-';
     }
     Some((bytes, start))
 }
 
 fn asm_rows<T>(rows: &[T], first: u32, len: u32) -> Option<&[T]> {
     let end = first.checked_add(len)?;
-    rows.get(first as usize..end as usize)
+    rows.get(u32_to_usize(first)..u32_to_usize(end))
 }

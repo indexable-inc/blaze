@@ -11,9 +11,9 @@
 //! three weakly reduced elements. The value is canonical (below p) only in [`Fe::to_bytes`], so two elements are
 //! compared by their bytes ([`Fe::equals`]), never by their limbs.
 //!
-//! Every function is `const`, so the base point's table is computed by the compiler from the
-//! base point's encoding (`point.rs`), not typed in. None is constant-time where it matters:
-//! verification handles only public values (the crate's doc).
+//! The arithmetic is `const` so the compiler can compute the base point's table from its
+//! coordinates (`point.rs`). Equality scans all 32 canonical bytes at runtime. Verification
+//! as a whole is variable-time and handles only public values (the crate's doc).
 
 use blaze_int::Cast;
 
@@ -36,27 +36,17 @@ const fn m(x: u64, y: u64) -> u128 {
     wide(x) * wide(y)
 }
 
-/// The eight bytes at `at`, little-endian.
-const fn load8(bytes: &[u8; 32], at: usize) -> u64 {
-    let mut word = 0u64;
-    let mut i = 0;
-    while i < 8 {
-        word |= Cast::<u8, u64>::widen(bytes[at + i]) << (8 * i);
-        i += 1;
+/// Keep the full difference observable before reducing it to a single equality bit.
+pub(crate) fn bytes_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut left: &[u8] = a;
+    let mut right: &[u8] = b;
+    let mut diff = 0u8;
+    while let (Some((&x, xs)), Some((&y, ys))) = (left.split_first(), right.split_first()) {
+        diff |= x ^ y;
+        left = xs;
+        right = ys;
     }
-    word
-}
-
-/// Whether two byte strings are equal (`==` on arrays is not `const`).
-pub(crate) const fn bytes_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut i = 0;
-    while i < 32 {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    core::hint::black_box(diff) == 0
 }
 
 /// Limbs from five 128-bit sums: carries each into the next and the last, times 19, into the
@@ -81,12 +71,13 @@ impl Fe {
     /// modulo p: whether `bytes` was canonical is the caller's to check (`to_bytes` of the
     /// result equals `bytes` with bit 255 cleared exactly when it was).
     pub(crate) const fn from_bytes(bytes: &[u8; 32]) -> Fe {
+        let [a, b, c, d] = crate::scalar::from_bytes(bytes);
         Fe([
-            load8(bytes, 0) & MASK,
-            (load8(bytes, 6) >> 3) & MASK,
-            (load8(bytes, 12) >> 6) & MASK,
-            (load8(bytes, 19) >> 1) & MASK,
-            (load8(bytes, 24) >> 12) & MASK,
+            a & MASK,
+            ((a >> 51) | (b << 13)) & MASK,
+            ((b >> 38) | (c << 26)) & MASK,
+            ((c >> 25) | (d << 39)) & MASK,
+            (d >> 12) & MASK,
         ])
     }
 
@@ -112,13 +103,13 @@ impl Fe {
         // Dropping the carry out of l4 subtracts the 2^255 that q * 19 added p to reach.
         l[4] &= MASK;
         let words = [l[0] | (l[1] << 51), (l[1] >> 13) | (l[2] << 38), (l[2] >> 26) | (l[3] << 25), (l[3] >> 39) | (l[4] << 12)];
-        let mut out = [0u8; 32];
-        let mut i = 0;
-        while i < 32 {
-            out[i] = Cast::<u64, u8>::truncate(words[i / 8] >> (8 * (i % 8)));
-            i += 1;
-        }
-        out
+        let [a, b, c, d] = [words[0].to_le_bytes(), words[1].to_le_bytes(), words[2].to_le_bytes(), words[3].to_le_bytes()];
+        [
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        ]
     }
 
     /// The same value with each limb below 2^51 plus the carry it takes from the limb below it
@@ -237,12 +228,12 @@ impl Fe {
         self.to_bytes()[0] & 1 == 1
     }
 
-    pub(crate) const fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         bytes_eq(&self.to_bytes(), &[0; 32])
     }
 
     /// Equality of the values, by their canonical encodings.
-    pub(crate) const fn equals(&self, other: &Fe) -> bool {
+    pub(crate) fn equals(&self, other: &Fe) -> bool {
         bytes_eq(&self.to_bytes(), &other.to_bytes())
     }
 }

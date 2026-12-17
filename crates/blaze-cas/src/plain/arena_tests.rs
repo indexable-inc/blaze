@@ -52,7 +52,7 @@ use super::{
     snapshot::{Snapshot, SnapshotError, SnapshotPlant},
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 type Store<'f> = Lent<Sim, &'f Frame>;
 
@@ -223,7 +223,7 @@ fn cfg(process: u64, boot: u64, root: &Frame, durable: bool) -> PlainConfig<&Fra
     let mut reads = Vec::new_in(root);
     reads.push(Namespace::LOCAL);
     PlainConfig {
-        dir: FileName::new("plain").expect("a name"),
+        dir: must_some(FileName::new("plain"), "valid store directory"),
         tags: process * TAGS,
         cap_bytes: u64::MAX,
         boot,
@@ -245,7 +245,7 @@ fn key(n: u32) -> Key {
 /// past a block exactly.
 fn value(n: u32) -> Vec<u8> {
     let mut bytes = n.to_le_bytes().to_vec();
-    bytes.extend((0..(n as usize * 53) % 400).map(|i| (n as usize).wrapping_mul(31).wrapping_add(i) as u8));
+    bytes.extend((0..(blaze_int::idx(n) * 53) % 400).map(|i| blaze_int::idx(n).wrapping_mul(31).wrapping_add(i).to_le_bytes()[0]));
     bytes
 }
 
@@ -277,13 +277,13 @@ enum Op {
 
 fn op(tape: &Tape) -> Op {
     match tape.below(15, "op") {
-        0..=5 => Op::Put(tape.below(u64::from(KEYS), "key") as u32),
+        0..=5 => Op::Put(must_ok(u32::try_from(tape.below(u64::from(KEYS), "key")), "key fits u32")),
         6 | 7 => Op::Commit,
         8..=10 => Op::Take(tape.index(READERS, "reader")),
         11 => Op::Drop(tape.index(READERS, "reader")),
         12 => Op::Crash { power: tape.coin("power cut") },
-        13 => Op::Point(tape.below(u64::from(KEYS), "target") as u32),
-        _ => Op::CutCommit(tape.int_in(0..=40u32, "cut after")),
+        13 => Op::Point(must_ok(u32::try_from(tape.below(u64::from(KEYS), "target")), "target fits u32")),
+        14.. => Op::CutCommit(tape.int_in(0..=40u32, "cut after")),
     }
 }
 
@@ -307,7 +307,7 @@ fn sweep(tape: &Tape, reader: &Reader<'_>, put: &BTreeSet<u32>, committed: &BTre
             Some(bytes) if bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::Snapshot })),
             Some(_) if !was => return Err(oracle(ArenaBroken::Later { key: n, arena_seen, segments })),
             None if was => return Err(oracle(ArenaBroken::Absent { key: n, arena_seen, segments })),
-            _ => {}
+            Some(_) | None => {}
         }
         if got.is_some() && !committed.contains(&n) {
             tape.reached("a key put and not committed was read through a snapshot");
@@ -374,7 +374,7 @@ fn after_kill(lent: &Store<'_>, committed: &BTreeSet<u32>, lost: &BTreeSet<u32>)
             Some(got) if got.bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::AfterKill })),
             Some(_) if lost.contains(&n) && !committed.contains(&n) => return Err(oracle(ArenaBroken::KeptUncommitted { key: n })),
             None if committed.contains(&n) => return Err(oracle(ArenaBroken::Lost { key: n })),
-            _ => {}
+            Some(_) | None => {}
         }
     }
     Ok(())
@@ -482,9 +482,9 @@ fn the_oracle_catches_every_arena_plant() {
 
 fn hostile_caps(tape: &Tape) -> ArenaCaps {
     ArenaCaps {
-        blocks: tape.tiny_cap(16u32, 48, "slab blocks") as usize,
-        records: tape.tiny_cap(4u32, 10, "slab records") as usize,
-        runs: tape.tiny_cap(2u32, 4, "slab runs") as usize,
+        blocks: blaze_int::idx(tape.tiny_cap(16u32, 48, "slab blocks")),
+        records: blaze_int::idx(tape.tiny_cap(4u32, 10, "slab records")),
+        runs: blaze_int::idx(tape.tiny_cap(2u32, 4, "slab runs")),
     }
 }
 
@@ -528,8 +528,8 @@ fn mixed_slab_lends(tape: &Tape, caps: ArenaCaps, plant: LentPlant) -> Result<()
     lent.commit().map_err(|why| refused("a commit", None, why))?;
     let counts = lent.counts();
     let kept = lent.kept_arenas();
-    if lent.shared_slabs() != 0 || kept != 1 || counts.freed_chunks as usize + kept != slabs
-        || counts.held_bytes != value(first).len().div_ceil(16) as u64 * 16
+    if lent.shared_slabs() != 0 || kept != 1 || must_ok(usize::try_from(counts.freed_chunks), "freed chunks fit usize") + kept != slabs
+        || counts.held_bytes != must_ok(u64::try_from(crate::ceil_ratio(value(first).len(), 16)), "held block count fits u64") * 16
         || held.bytes.as_ptr() != address || held.bytes != value(first).as_slice()
     {
         return Err(oracle(ArenaBroken::SlabRetention { kept, freed: counts.freed_chunks, held: counts.held_bytes }));
@@ -575,21 +575,20 @@ fn the_slab_oracle_catches_refusal_to_rotate() {
 fn repointing_an_uncommitted_pointer_across_slabs_commits_the_latest_target() {
     let root = test_root();
     let caps = ArenaCaps { blocks: 3, records: 2, runs: 1 };
-    let lent = open_chained(Sim::new(73, Faults::default()), 1, 1, &root, caps, LentPlant::None)
-        .expect("open with tiny slabs");
+    let lent = must_ok(open_chained(Sim::new(73, Faults::default()), 1, 1, &root, caps, LentPlant::None), "open with tiny slabs");
     let (first, second, name) = (key(1), key(2), key(KEYS + 1));
-    lent.put(&first, Namespace::LOCAL, TAG, b"a").expect("put first target");
-    lent.point(TAG, &name, &first).expect("point in the first slab");
-    lent.put(&second, Namespace::LOCAL, TAG, b"b").expect("put second target");
-    lent.point(TAG, &name, &second).expect("repoint in the second slab");
+    must_ok(lent.put(&first, Namespace::LOCAL, TAG, b"a"), "put first target");
+    must_ok(lent.point(TAG, &name, &first), "point in the first slab");
+    must_ok(lent.put(&second, Namespace::LOCAL, TAG, b"b"), "put second target");
+    must_ok(lent.point(TAG, &name, &second), "repoint in the second slab");
     assert_eq!(lent.shared_slabs(), 2);
 
-    let snapshot = lent.snapshot_in(&root).expect("seal both slabs");
+    let snapshot = must_ok(lent.snapshot_in(&root), "seal both slabs");
     assert_eq!(snapshot.arena_slabs(), 2);
-    assert_eq!(snapshot.get(&first).expect("read first target"), Some(&b"a"[..]));
-    assert_eq!(snapshot.get(&second).expect("read second target"), Some(&b"b"[..]));
-    lent.commit().expect("commit both slabs");
-    assert_eq!(lent.pointed(TAG, &name).expect("read committed pointer"), Some(second));
+    assert_eq!(must_ok(snapshot.get(&first), "read first target"), Some(&b"a"[..]));
+    assert_eq!(must_ok(snapshot.get(&second), "read second target"), Some(&b"b"[..]));
+    must_ok(lent.commit(), "commit both slabs");
+    assert_eq!(must_ok(lent.pointed(TAG, &name), "read committed pointer"), Some(second));
 }
 
 #[test]
@@ -606,9 +605,9 @@ fn arena_reserve_preserves_the_memory_error_and_os_source() {
     match err {
         err @ LentError::ArenaReserve { why: Some(_), .. } => {
             assert!(err.to_string().contains(expected.as_str()));
-            let cause = err.source().expect("arena memory cause");
+            let cause = must_some(err.source(), "arena memory cause");
             assert_eq!(cause.downcast_ref::<ArenaMemError>(), Some(&why));
-            let os_cause = cause.source().expect("underlying OS refusal");
+            let os_cause = must_some(cause.source(), "underlying OS refusal");
             assert_eq!(os_cause.downcast_ref::<OsError>(), Some(&os));
         }
         other => panic!("missing arena memory cause: {other}"),
@@ -623,21 +622,21 @@ fn arena_reserve_preserves_the_memory_error_and_os_source() {
 #[test]
 fn an_arena_snapshot_is_read_from_eight_threads_at_once() {
     let root = test_root();
-    let lent = open(Sim::new(11, Faults::default()), 1, 1, &root, IN_ARENA).expect("the store opens");
+    let lent = must_ok(open(Sim::new(11, Faults::default()), 1, 1, &root, IN_ARENA), "the store opens");
     for n in 0..20 {
-        lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put");
+        must_ok(lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)), "a put");
     }
-    lent.commit().expect("a commit");
+    must_ok(lent.commit(), "a commit");
     for n in 20..40 {
-        lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put to the shared arena");
+        must_ok(lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)), "a put to the shared arena");
     }
-    let snapshot = lent.snapshot_in(Kept(blaze_mem::Tag::Store)).expect("a snapshot of an arena");
+    let snapshot = must_ok(lent.snapshot_in(Kept(blaze_mem::Tag::Store)), "a snapshot of an arena");
     assert_ne!(snapshot.arena_seen(), (0, 0), "the take saw the shared arena");
     for n in 40..KEYS {
-        lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put after the take");
+        must_ok(lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)), "a put after the take");
     }
-    let later = lent.snapshot_in(Kept(blaze_mem::Tag::Store)).expect("a second take seals the later puts");
-    assert_eq!(later.get(&key(KEYS - 1)).expect("a read"), Some(value(KEYS - 1).as_slice()), "the second take sees the later puts");
+    let later = must_ok(lent.snapshot_in(Kept(blaze_mem::Tag::Store)), "a second take seals the later puts");
+    assert_eq!(must_ok(later.get(&key(KEYS - 1)), "a read"), Some(value(KEYS - 1).as_slice()), "the second take sees the later puts");
     let snapshot = &snapshot;
     std::thread::scope(|scope| {
         let readers: Vec<_> = (0..8u32)
@@ -646,11 +645,11 @@ fn an_arena_snapshot_is_read_from_eight_threads_at_once() {
                     for round in 0..64u32 {
                         for i in 0..=KEYS {
                             let n = (i + t * 5 + round) % (KEYS + 1);
-                            let got = snapshot.get(&key(n)).expect("a snapshot read");
+                            let got = must_ok(snapshot.get(&key(n)), "a snapshot read");
                             if n < 40 {
                                 assert_eq!(got, Some(value(n).as_slice()), "thread {t}, key {n}");
                                 if n >= 20 {
-                                    assert_eq!(got.expect("read").as_ptr() as usize % 16, 0, "thread {t}, key {n}: an arena record at a block boundary");
+                                    assert_eq!(must_some(got, "arena record present").as_ptr().addr() % 16, 0, "thread {t}, key {n}: an arena record at a block boundary");
                                 }
                             } else {
                                 assert_eq!(got, None, "thread {t}, key {n}: put after the take, or never put");
@@ -661,7 +660,7 @@ fn an_arena_snapshot_is_read_from_eight_threads_at_once() {
             })
             .collect();
         for reader in readers {
-            reader.join().expect("a reader thread");
+            must_ok(reader.join(), "a reader thread");
         }
     });
     println!("arena snapshot: 8 threads read {} keys 64 times each; seen (runs, blocks) {:?}", KEYS + 1, snapshot.arena_seen());
@@ -674,7 +673,13 @@ fn an_arena_snapshot_is_read_from_eight_threads_at_once() {
 fn the_two_visibilities_write_the_same_segments() {
     blaze_sim::check(SimConfig::cases(128), |tape| {
         let seed = tape.next_u64("sim seed");
-        let ops = tape.vec(1..=60, "ops", |tape| if tape.below(5, "commit or put") == 0 { None } else { Some(tape.below(u64::from(KEYS), "key") as u32) });
+        let ops = tape.vec(1..=60, "ops", |tape| {
+            if tape.below(5, "commit or put") == 0 {
+                None
+            } else {
+                Some(must_ok(u32::try_from(tape.below(u64::from(KEYS), "key")), "key fits u32"))
+            }
+        });
         let root = test_root();
         let after = open(Sim::new(seed, Faults::default()), 1, 1, &root, Visibility::AfterCommit)?;
         let arena = open(Sim::new(seed, Faults::default()), 1, 1, &root, IN_ARENA)?;
@@ -719,7 +724,10 @@ fn checkpoints_at_any_points_give_the_same_records_and_answer_pointer() {
     const ANSWER: u32 = 1000;
     blaze_sim::check(SimConfig::cases(128), |tape| {
         let seed = tape.next_u64("sim seed");
-        let puts = tape.vec(1..=50, "puts", |tape| (tape.below(u64::from(KEYS), "key") as u32, tape.coin("a checkpoint after it")));
+        let puts = tape.vec(1..=50, "puts", |tape| {
+            let n = must_ok(u32::try_from(tape.below(u64::from(KEYS), "key")), "key fits u32");
+            (n, tape.coin("a checkpoint after it"))
+        });
         let root = test_root();
         let checkpoints = open(Sim::new(seed, Faults::default()), 1, 1, &root, IN_ARENA)?;
         let once = open(Sim::new(seed ^ 1, Faults::default()), 1, 1, &root, IN_ARENA)?;
@@ -734,7 +742,7 @@ fn checkpoints_at_any_points_give_the_same_records_and_answer_pointer() {
             }
         }
         // The answer's pointer: to the last record put, written by the commit after the answer.
-        let target = key(puts.last().expect("one put at least").0);
+        let target = key(must_some(puts.last(), "one put at least").0);
         for lent in [&checkpoints, &once] {
             lent.point(TAG, &key(ANSWER), &target).map_err(|why| refused("the answer's pointer", None, why))?;
             lent.commit().map_err(|why| refused("the commit after the answer", None, why))?;
@@ -776,10 +784,10 @@ enum RootOp {
 
 fn root_op(tape: &Tape) -> RootOp {
     match tape.below(10, "op") {
-        0..=4 => RootOp::Put(tape.below(u64::from(KEYS), "key") as u32),
+        0..=4 => RootOp::Put(must_ok(u32::try_from(tape.below(u64::from(KEYS), "key")), "key fits u32")),
         5..=7 => RootOp::Commit { same: tape.coin("the root in the same commit") },
         8 => RootOp::Crash { power: tape.coin("power cut") },
-        _ => RootOp::CutCommit(tape.int_in(0..=40u32, "cut after")),
+        9.. => RootOp::CutCommit(tape.int_in(0..=40u32, "cut after")),
     }
 }
 
@@ -977,7 +985,7 @@ fn a_root_naming_a_key_never_put_is_refused_when_set_and_its_twin_is_set() {
         let Ok(lent) = open_durable(Sim::new(71, Faults::default()), 1, 1, &root, visibility, false) else {
             panic!("{visibility:?}: the store did not open");
         };
-        lent.put(&key(1), Namespace::LOCAL, TAG, &value(1)).expect("a put");
+        must_ok(lent.put(&key(1), Namespace::LOCAL, TAG, &value(1)), "put root target");
         // Each refusal matched by variant and panicked on: `unwrap_or_else` drops the `Err` by
         // its kind (the checker cannot see that the closure only panics).
         match lent.root("twin", &[key(1)]) {
@@ -1012,28 +1020,28 @@ fn a_root_naming_a_key_never_put_is_refused_when_set_and_its_twin_is_set() {
 #[test]
 fn non_lending_reads_and_pointers_free_shared_arena_on_commit() {
     let root = test_root();
-    let lent = open(Sim::new(77, Faults::default()), 1, 1, &root, IN_ARENA).expect("open");
+    let lent = must_ok(open(Sim::new(77, Faults::default()), 1, 1, &root, IN_ARENA), "open");
     let ptr_name = key(90);
-    lent.put(&key(1), Namespace::LOCAL, TAG, &value(1)).expect("put 1");
-    assert_eq!(lent.tag_of(&key(1)).expect("tag_of"), Some(TAG));
-    let matched = lent.with_bytes(&key(1), |tag, ns, bytes| tag == TAG && ns == Namespace::LOCAL && bytes == value(1).as_slice()).expect("with_bytes");
+    must_ok(lent.put(&key(1), Namespace::LOCAL, TAG, &value(1)), "put 1");
+    assert_eq!(must_ok(lent.tag_of(&key(1)), "tag_of"), Some(TAG));
+    let matched = must_ok(lent.with_bytes(&key(1), |tag, ns, bytes| tag == TAG && ns == Namespace::LOCAL && bytes == value(1).as_slice()), "with_bytes");
     assert_eq!(matched, Some(true));
-    assert!(matches!(lent.get_committed(&key(1)).expect("get_committed"), super::CommittedLend::InArena));
-    lent.point(TAG, &ptr_name, &key(1)).expect("point");
-    assert_eq!(lent.pointed(TAG, &ptr_name).expect("pointed"), Some(key(1)));
-    let snap = lent.snapshot_in(Kept(blaze_mem::Tag::Store)).expect("snapshot");
-    assert_eq!(snap.get(&key(1)).expect("snap get"), Some(value(1).as_slice()));
+    assert!(matches!(must_ok(lent.get_committed(&key(1)), "get_committed"), super::CommittedLend::InArena));
+    must_ok(lent.point(TAG, &ptr_name, &key(1)), "point");
+    assert_eq!(must_ok(lent.pointed(TAG, &ptr_name), "pointed"), Some(key(1)));
+    let snap = must_ok(lent.snapshot_in(Kept(blaze_mem::Tag::Store)), "snapshot");
+    assert_eq!(must_ok(snap.get(&key(1)), "snap get"), Some(value(1).as_slice()));
     drop(snap);
-    lent.commit().expect("commit");
+    must_ok(lent.commit(), "commit");
     assert_eq!(lent.kept_arenas(), 0, "no shared arena pinned by non-lending reads or pointers");
     assert_eq!(lent.counts().held_bytes, 0, "all shared arena bytes freed after commit");
-    assert!(matches!(lent.get_committed(&key(1)).expect("committed after commit"), super::CommittedLend::Found(_)));
+    assert!(matches!(must_ok(lent.get_committed(&key(1)), "committed after commit"), super::CommittedLend::Found(_)));
 
     // Control: `Lent::get` on an uncommitted put DOES pin the shared arena across commit.
-    lent.put(&key(2), Namespace::LOCAL, TAG, &value(2)).expect("put 2");
-    let held = lent.get(&key(2)).expect("lent get").expect("present");
+    must_ok(lent.put(&key(2), Namespace::LOCAL, TAG, &value(2)), "put 2");
+    let held = must_some(must_ok(lent.get(&key(2)), "lent get"), "present");
     assert_eq!(held.bytes, value(2).as_slice());
-    lent.commit().expect("commit 2");
+    must_ok(lent.commit(), "commit 2");
     assert_eq!(lent.kept_arenas(), 1, "control: Lent::get pins its shared arena");
     assert_eq!(held.bytes, value(2).as_slice());
 }

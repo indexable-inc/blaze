@@ -34,8 +34,7 @@ pub fn main() {}
 struct Bodies;
 
 impl Par for Bodies {
-    // The external scope driver owns this allocator-typed output buffer.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 
@@ -64,15 +63,15 @@ impl StoredBodyScopes<'static> for Store {
 fn records_are_read_from_the_store_or_made_once_and_a_missing_one_is_refused() {
     let alloc = blaze_own::testing::heap().alloc();
     let bump = blaze_own::testing::bump();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
-    let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2021"), "a known edition");
     let files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), USER.to_string())].into_boxed_slice());
     let user: &'static UserCrate<'static> = Box::leak(Box::new(UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files, edition, panic: blaze_build::Panic::Unwind }));
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user, tc).unwrap_or_else(|e| panic!("the crates: {e}"))));
     let crates: &'static [CrateInput<'static>] = Vec::leak(inputs.crates());
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let texts = &inputs.texts;
     let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &Bodies, bump).unwrap_or_else(|e| panic!("resolve_crates under Bodies: {e}"))));
@@ -128,7 +127,7 @@ fn records_are_read_from_the_store_or_made_once_and_a_missing_one_is_refused() {
     // record is the one made without a driver (the scratch moves memory, never an answer). The
     // control above (`Scratch::kept`) used no scratch; here every made body used it once, and a
     // body asked again or read from the store uses it no more.
-    let scratch: &'static RefCell<Frame> = Box::leak(Box::new(RefCell::new(Frame::with_reserve(1 << 28, Tag::Expand).expect("a scratch frame"))));
+    let scratch: &'static RefCell<Frame> = Box::leak(Box::new(RefCell::new(crate::must_ok(Frame::with_reserve(1 << 28, Tag::Expand), "a scratch frame"))));
     let uses: &'static Cell<usize> = Box::leak(Box::new(Cell::new(0usize)));
     let hook = move |work: &mut dyn FnMut(blaze_own::Arena<'_>)| {
         let mut frame = scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside its own use"));

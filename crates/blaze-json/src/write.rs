@@ -9,9 +9,11 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_data::{Order, Value, Visit, Walk};
 use blaze_own::{
-    String,
+    Alloc, DropWith, Erased, String, cap,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
+use blaze_text::{Put, Writes};
 
 use crate::{Event, JsonPlant, Str, stack::Stack};
 
@@ -62,7 +64,7 @@ impl WriteOptions {
 /// What JSON cannot say.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Unwritable {
-    /// Bytes, under [`BytesAs::Refuse`].
+    /// Bytes, under [`BytesAs::Refuse`] or on a base64 encoding failure.
     Bytes,
     /// An infinite or NaN float.
     NonFinite(f64),
@@ -70,16 +72,30 @@ pub enum Unwritable {
 
 /// A value JSON cannot say: the path to it (`a.b[3]`, empty for the root) and what.
 pub struct WriteError<A: Allocator> {
-    pub path: String<A>,
+    path: cap::String,
+    storage: A,
     pub what: Unwritable,
+}
+
+impl<A: Allocator> WriteError<A> {
+    /// The offending value's path, empty for the root.
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+}
+
+impl<A: Allocator> Drop for WriteError<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.storage);
+        replace_linear(&mut self.path, cap::String::new()).drop_with(storage.handle());
+    }
 }
 
 impl<A: Allocator> blaze_text::Show for WriteError<A> {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
-        use blaze_text::Writes;
         let path = match self.path.is_empty() {
             true => "the value",
-            false => self.path.as_str(),
+            false => self.path(),
         };
         match self.what {
             Unwritable::Bytes => out.str(path).str(": bytes have no JSON form; choose an encoding"),
@@ -124,15 +140,46 @@ pub fn write_into<A: Allocator, B: Allocator + Clone>(
     out: &mut String<B>,
     options: WriteOptions,
 ) -> Result<(), WriteError<B>> {
-    write_into_planted(value, out, options, NoPlant)
+    let scratch = out.allocator().clone();
+    write_value(value, out, options, scratch, NoPlant)
 }
 
-/// [`write_into`] with a planted bug from `plant`: the seam the round trip's control drives.
-/// Shipped callers pass `NoPlant` (through [`write_into`]), and the writer is the code as it is.
-pub fn write_into_planted<A: Allocator, B: Allocator + Clone>(
+/// A borrowed buffer for JSON tokens and the walker's formatted error paths.
+struct Output<'o, 'a> {
+    text: &'o mut cap::String,
+    alloc: Alloc<'a>,
+}
+
+impl Put for Output<'_, '_> {
+    fn put_str(&mut self, text: &str) {
+        with alloc = self.alloc { self.text.push_str(text) };
+    }
+}
+
+impl fmt::Write for Output<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.put_str(text);
+        Ok(())
+    }
+}
+
+/// Encode with a selectable round-trip control. Release the returned text with
+/// the same capability. Scope exit releases partial text on a refused value.
+pub fn to_string_planted<'a, A: Allocator>(
     value: &Value<A>,
-    out: &mut String<B>,
     options: WriteOptions,
+    plant: impl Planted<JsonPlant>,
+) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
+    let mut text = cap::String::new();
+    write_value(value, &mut Output { text: &mut text, alloc }, options, alloc, plant)?;
+    Ok(text)
+}
+
+fn write_value<A: Allocator, B: Allocator + Clone>(
+    value: &Value<A>,
+    out: &mut impl Put,
+    options: WriteOptions,
+    scratch: B,
     plant: impl Planted<JsonPlant>,
 ) -> Result<(), WriteError<B>> {
     let quote = match plant.has(JsonPlant::QuoteUnescaped) {
@@ -144,90 +191,109 @@ pub fn write_into_planted<A: Allocator, B: Allocator + Clone>(
         KeyOrder::Insertion => Order::Insertion,
     };
     let pretty = matches!(options.style, Style::Pretty { .. });
-    let mut walk = Walk::new_in(value, order, out.allocator().clone());
+    let mut walk = Walk::new_in(value, order, &scratch);
     while let Some(visit) = walk.next() {
         match visit {
-            Visit::Leaf(leaf) => leaf_into(leaf, out, options.bytes, quote).map_err(|what| fail(out, &walk, what))?,
-            Visit::StartList(_) => out.push('['),
-            Visit::StartMap(_) => out.push('{'),
+            Visit::Leaf(Value::Null) => out.put_str("null"),
+            Visit::Leaf(Value::Bool(true)) => out.put_str("true"),
+            Visit::Leaf(Value::Bool(false)) => out.put_str("false"),
+            Visit::Leaf(Value::Int(n)) => {
+                out.int(n.as_i128());
+            }
+            Visit::Leaf(Value::Float(x)) => float(*x, out).map_err(|what| fail(&scratch, &walk, what))?,
+            Visit::Leaf(Value::Text(text)) => escape(text.as_str(), out, quote),
+            Visit::Leaf(Value::Bytes(bytes)) => {
+                bytes_into(bytes.as_slice(), out, options.bytes, quote).map_err(|what| fail(&scratch, &walk, what))?;
+            }
+            Visit::StartList(_) | Visit::Leaf(Value::List(_)) => out.put_byte(b'['),
+            Visit::StartMap(_) | Visit::Leaf(Value::Map(_)) => out.put_byte(b'{'),
             Visit::Item(i) => {
                 if i > 0 {
-                    out.push(',');
+                    out.put_byte(b',');
                 }
                 newline(out, options.style, walk.depth());
             }
             Visit::Key(i, key) => {
                 if i > 0 {
-                    out.push(',');
+                    out.put_byte(b',');
                 }
                 newline(out, options.style, walk.depth());
                 escape(key, out, quote);
-                out.push(':');
+                out.put_byte(b':');
                 if pretty {
-                    out.push(' ');
+                    out.put_byte(b' ');
                 }
             }
             Visit::EndList(len) | Visit::EndMap(len) => {
                 if len > 0 {
                     newline(out, options.style, walk.depth());
                 }
-                out.push(if matches!(visit, Visit::EndMap(_)) { '}' } else { ']' });
+                out.put_byte(if matches!(visit, Visit::EndMap(_)) { b'}' } else { b']' });
             }
         }
     }
     Ok(())
 }
 
-fn fail<A: Allocator, B: Allocator + Clone>(out: &String<B>, walk: &Walk<'_, A, B>, what: Unwritable) -> WriteError<B> {
-    let mut path = String::new_in(out.allocator().clone());
-    if walk.path_into(&mut path).is_err() {
-        unreachable!("writing into a `String` does not fail");
+fn fail<A: Allocator, B: Allocator + Clone>(scratch: &B, walk: &Walk<'_, A, &B>, what: Unwritable) -> WriteError<B> {
+    let mut error = WriteError { path: cap::String::new(), storage: scratch.clone(), what };
+    let storage = Erased::new(&error.storage);
+    let mut out = Output { text: &mut error.path, alloc: storage.handle() };
+    if walk.path_into(&mut out).is_err() {
+        out.text.clear();
+        out.put_str("<path formatting failed>");
     }
-    WriteError { path, what }
+    error
 }
 
-fn newline<B: Allocator>(out: &mut String<B>, style: Style, depth: usize) {
+fn newline(out: &mut impl Put, style: Style, depth: usize) {
     if let Style::Pretty { indent } = style {
-        out.push('\n');
-        for _ in 0..depth * usize::from(indent) {
-            out.push(' ');
+        out.put_byte(b'\n');
+        const SPACES: &str = "                                ";
+        let mut remaining = depth.saturating_mul(usize::from(indent));
+        while remaining >= SPACES.len() {
+            out.put_str(SPACES);
+            remaining -= SPACES.len();
+        }
+        if let Some(tail) = SPACES.get(..remaining) {
+            out.put_str(tail);
         }
     }
 }
 
-/// A value that is no list or map, as JSON.
-fn leaf_into<A: Allocator, B: Allocator>(
-    value: &Value<A>,
-    out: &mut String<B>,
+fn bytes_into(
+    bytes: &[u8],
+    out: &mut impl Put,
     bytes_as: BytesAs,
     quote: Quote,
 ) -> Result<(), Unwritable> {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(n) => blaze_own::format_into!(out, "{n}"),
-        Value::Float(x) => float(*x, out)?,
-        Value::Text(text) => escape(text.as_str(), out, quote),
-        Value::Bytes(bytes) => match bytes_as {
-            BytesAs::Refuse => return Err(Unwritable::Bytes),
-            BytesAs::Base64(engine) => {
-                out.push('"');
-                engine.encode_append(bytes.as_slice(), out);
-                out.push('"');
-            }
-        },
-        Value::List(_) | Value::Map(_) => unreachable!("a walk visits containers as starts"),
+    let BytesAs::Base64(engine) = bytes_as else {
+        return Err(Unwritable::Bytes);
+    };
+    out.put_byte(b'"');
+    // Base64 alphabets are ASCII but can include quotes, backslashes and controls.
+    // Each full chunk is 16 triples, so only the last can have padding.
+    let mut buf = [0u8; 64];
+    for chunk in bytes.chunks(48) {
+        let Ok(n) = engine.encode_into(chunk, &mut buf) else {
+            return Err(Unwritable::Bytes);
+        };
+        let encoded = buf.get(..n).ok_or(Unwritable::Bytes)?;
+        let Ok(text) = core::str::from_utf8(encoded) else {
+            return Err(Unwritable::Bytes);
+        };
+        escape_content(text, out, quote);
     }
+    out.put_byte(b'"');
     Ok(())
 }
 
 /// The shortest text that reads back as `x`; non-finite floats have none.
-fn float<B: Allocator>(x: f64, out: &mut String<B>) -> Result<(), Unwritable> {
+fn float(x: f64, out: &mut impl Put) -> Result<(), Unwritable> {
     if !x.is_finite() {
         return Err(Unwritable::NonFinite(x));
     }
-    blaze_own::format_into!(out, "{x:?}");
+    out.float_debug(x);
     Ok(())
 }
 
@@ -239,31 +305,40 @@ enum Quote {
 }
 
 /// `text` as a JSON string.
-fn escape<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
-    out.push('"');
-    let bytes = text.as_bytes();
-    let mut run = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let short = match b {
-            b'"' if quote == Quote::Escaped => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0x08 => "\\b",
-            0x0C => "\\f",
-            0x00..=0x1F => "",
-            _ => continue,
+fn escape(text: &str, out: &mut impl Put, quote: Quote) {
+    out.put_byte(b'"');
+    escape_content(text, out, quote);
+    out.put_byte(b'"');
+}
+
+fn escape_content(text: &str, out: &mut impl Put, quote: Quote) {
+    for run in text.split_inclusive(|ch: char| {
+        ch <= '\u{1f}' || ch == '\\' || (ch == '"' && quote == Quote::Escaped)
+    }) {
+        let mut chars = run.chars();
+        let Some(ch) = chars.next_back() else { continue };
+        let b = u32::from(ch);
+        let short = match ch {
+            '"' if quote == Quote::Escaped => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '\u{8}' => "\\b",
+            '\u{c}' => "\\f",
+            '\0'..='\u{1f}' => "",
+            _ => {
+                out.put_str(run);
+                continue;
+            }
         };
-        out.push_str(&text[run..i]);
-        match short.is_empty() {
-            true => blaze_own::format_into!(out, "\\u{b:04x}"),
-            false => out.push_str(short),
+        out.put_str(chars.as_str());
+        if short.is_empty() {
+            out.str("\\u").hex_fixed(b, 4);
+        } else {
+            out.put_str(short);
         }
-        run = i + 1;
     }
-    out.push_str(&text[run..]);
-    out.push('"');
 }
 
 /// A misuse of the [`Writer`], or what JSON cannot say: the event's index and what.
@@ -329,11 +404,11 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
         }
         let in_map = self.stack.top() == Some(true);
         let after_key = self.due == Due::AfterKey;
-        match (key, in_map, after_key) {
-            (true, true, false) => {}
-            (true, _, _) => return Err(self.refuse(StreamWhat::KeyHere)),
-            (false, true, false) => return Err(self.refuse(StreamWhat::ValueWithoutKey)),
-            (false, _, _) => {}
+        if key && (!in_map || after_key) {
+            return Err(self.refuse(StreamWhat::KeyHere));
+        }
+        if !key && in_map && !after_key {
+            return Err(self.refuse(StreamWhat::ValueWithoutKey));
         }
         if self.due == Due::Next {
             self.out.push(',');
@@ -370,22 +445,34 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
             Event::StartList | Event::StartMap => {
                 self.before(false)?;
                 let map = matches!(event, Event::StartMap);
-                self.stack.push(map);
+                self.stack.push(map).ok_or_else(|| self.refuse(StreamWhat::Unbalanced))?;
                 self.out.push(if map { '{' } else { '[' });
                 self.due = Due::First;
             }
             Event::Float(x) if !x.is_finite() => return Err(self.refuse(StreamWhat::NonFinite(x))),
-            scalar => {
+            Event::Null => {
                 self.before(false)?;
-                match scalar {
-                    Event::Null => self.out.push_str("null"),
-                    Event::Bool(true) => self.out.push_str("true"),
-                    Event::Bool(false) => self.out.push_str("false"),
-                    Event::Int(n) => blaze_own::format_into!(self.out, "{n}"),
-                    Event::Float(x) => blaze_own::format_into!(self.out, "{x:?}"),
-                    Event::Text(text) => string(text, self.out),
-                    _ => unreachable!("the structural events are matched above"),
-                }
+                self.out.push_str("null");
+                self.after_value();
+            }
+            Event::Bool(b) => {
+                self.before(false)?;
+                self.out.push_str(if b { "true" } else { "false" });
+                self.after_value();
+            }
+            Event::Int(n) => {
+                self.before(false)?;
+                self.out.int(n.as_i128());
+                self.after_value();
+            }
+            Event::Float(x) => {
+                self.before(false)?;
+                self.out.float_debug(x);
+                self.after_value();
+            }
+            Event::Text(text) => {
+                self.before(false)?;
+                string(text, self.out);
                 self.after_value();
             }
         }
@@ -402,12 +489,12 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
     }
 }
 
-fn string<B: Allocator>(text: Str<'_>, out: &mut String<B>) {
+fn string(text: Str<'_>, out: &mut impl Put) {
     match text.has_escapes() {
         true => {
-            out.push('"');
-            out.push_str(text.raw());
-            out.push('"');
+            out.put_byte(b'"');
+            out.put_str(text.raw());
+            out.put_byte(b'"');
         }
         false => escape(text.raw(), out, Quote::Escaped),
     }

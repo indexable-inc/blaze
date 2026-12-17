@@ -1,16 +1,16 @@
 //! `SparseSet` against an ordered `Vec`, `IntervalSet` and `ChunkedBitSet` against `BTreeSet`.
 
+#![forbid(unsafe_code)]
+
 use std::{collections::BTreeSet, format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Failing, counted, ensure, no_leaks, planted, small, step, under_every_failure};
-use crate::{ChunkedBitSet, Id, IntervalSet, SparseSet, plant::Plant};
+use crate::{ChunkedBitSet, Id, IntervalSet, SparseSet, TypedId, plant::Plant};
 
-id! {
-    /// A member of the sets under test.
-    struct Point;
-}
+struct PointTag;
+type Point = TypedId<PointTag>;
 
 fn pt(raw: u32) -> Point {
     Point::from_u32(raw)
@@ -124,7 +124,7 @@ fn interval_case(tape: &Tape) -> Result<(), Broke> {
                 }
                 2 => {
                     let was = (start..end).any(|x| model.contains(&x));
-                    ensure(set.remove_range(pt(start)..pt(end)) == was, || format!("remove_range {start}..{end} said wrong"))?;
+                    ensure(set.try_remove_range(pt(start)..pt(end)) == Ok(was), || format!("remove_range {start}..{end} said wrong"))?;
                     (start..end).for_each(|x| {
                         model.remove(&x);
                     });
@@ -158,6 +158,20 @@ fn interval_set_matches_a_btree_set() {
 }
 
 #[test]
+fn interval_singletons_require_a_representable_exclusive_end() {
+    let alloc = counted();
+    let mut typed = IntervalSet::new_in(&alloc);
+    assert!(typed.try_insert(pt(u32::MAX - 1)).is_err());
+    assert!(typed.is_empty());
+    let mut raw = IntervalSet::new_in(&alloc);
+    assert_eq!(raw.try_insert(u32::MAX - 1), Ok(true));
+    assert_eq!(raw.ranges().next(), Some((u32::MAX - 1)..u32::MAX));
+    assert!(raw.try_insert(u32::MAX).is_err());
+    assert_eq!(raw.try_remove(u32::MAX), Ok(false));
+    assert_eq!(raw.count(), 1);
+}
+
+#[test]
 fn the_oracle_catches_touching_ranges_left_apart() {
     blaze_sim::control(Config::cases(400), Plant::Clean, Plant::IntervalMissesAdjacent, "touch", |tape, p| {
         planted(p, tape, interval_case)
@@ -187,7 +201,7 @@ fn chunked_case(tape: &Tape) -> Result<(), Broke> {
                     }
                 }
                 3..=4 => {
-                    ensure(sets[s].remove(pt(raw)) == models[s].remove(&raw), || format!("remove of {raw} said wrong"))?;
+                    ensure(sets[s].try_remove(pt(raw)) == Ok(models[s].remove(&raw)), || format!("remove of {raw} said wrong"))?;
                 }
                 5 => {
                     let copy = sets[s].clone();

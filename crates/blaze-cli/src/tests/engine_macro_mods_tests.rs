@@ -15,7 +15,10 @@
 //! `fn f() -> u8 { 1u16 }` is one E0308, the error that shows a file's bodies were checked.
 
 use super::engine_check_tests::{boxed, engine, error_lines, opts};
-use super::*;
+use super::{
+    BUDGET, Io, Limits, MANIFEST, Path, Phases, SimWorld, Status, TASK_FRAME, View, engine_check, print, stdout,
+    write,
+};
 
 /// The macro that writes its input back: what `cfg_block!` and `cfg_if!` do with each arm.
 const ECHO: &str = "macro_rules! m {\n    ($($t:tt)*) => { $($t)* };\n}\n";

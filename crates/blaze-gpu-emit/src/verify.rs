@@ -133,6 +133,8 @@ pub const DEFAULT_GPU_LOOP_FUEL: u32 = 65_536;
 /// Typed error returned when [`verify_module`] rejects an [`AirGpuModule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuAirVerifyError {
+    /// Verification stopped before a verdict because scratch storage was unavailable.
+    ScratchAllocation(blaze_own::AllocFailure),
     /// Proof belongs to a different module or to an earlier module contents.
     ProofMismatch,
     /// A table range or expanded AIR type is malformed.
@@ -188,6 +190,7 @@ impl GpuAirVerifyError {
     #[inline]
     pub const fn describe(&self) -> &'static str {
         match *self {
+            Self::ScratchAllocation(_) => "GPU AIR verifier could not allocate graph scratch space",
             Self::ProofMismatch => "GPU AIR proof does not match module contents",
             Self::InvalidTypeOrTable { what } => what,
             Self::EmptyModule => "GPU AIR module has no functions",
@@ -232,7 +235,11 @@ impl GpuAirVerifyError {
 impl core::fmt::Display for GpuAirVerifyError {
     #[inline]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.describe())
+        f.write_str(self.describe())?;
+        if let Self::ScratchAllocation(error) = self {
+            write!(f, ": {error}")?;
+        }
+        Ok(())
     }
 }
 
@@ -276,7 +283,8 @@ impl VerifiedGpuAir {
 
     /// Checks the complete module identity, including side tables and scheduling metadata.
     pub fn matches_module(&self, module: &AirGpuModule) -> bool {
-        self.func_count == usize_to_u32_sat(module.func_count())
+        table_lengths_fit(module)
+            && self.func_count == usize_to_u32_sat(module.func_count())
             && self.region_count == usize_to_u32_sat(module.region_count())
             && self.node_count == usize_to_u32_sat(module.node_count())
             && self.val_count == usize_to_u32_sat(module.val_count())
@@ -316,24 +324,21 @@ pub fn verify_module(
     let n_count = module.node_count();
 
     let mut region_seen = LinearGuard::new(CompactVec::<bool>::new(), |v| v.drop_with(alloc));
-    region_seen.resize(r_count, false);
+    region_seen.try_resize(r_count, false).map_err(GpuAirVerifyError::ScratchAllocation)?;
 
     let mut in_scope = LinearGuard::new(CompactVec::<u8>::new(), |v| v.drop_with(alloc));
-    in_scope.resize(v_count, 0);
+    in_scope.try_resize(v_count, 0).map_err(GpuAirVerifyError::ScratchAllocation)?;
 
     let mut state_consumed = LinearGuard::new(CompactVec::<bool>::new(), |v| v.drop_with(alloc));
-    state_consumed.resize(v_count, false);
+    state_consumed.try_resize(v_count, false).map_err(GpuAirVerifyError::ScratchAllocation)?;
 
     let mut node_region = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    node_region.resize(n_count, u32::MAX);
+    node_region.try_resize(n_count, u32::MAX).map_err(GpuAirVerifyError::ScratchAllocation)?;
 
     let mut scope_stack = LinearGuard::new(CompactVec::<ValId>::new(), |v| v.drop_with(alloc));
     let mut stack = LinearGuard::new(CompactVec::<VerifyFrame>::new(), |v| v.drop_with(alloc));
 
-    for func_idx in 0..module.func_count() {
-        let Some(&func) = module.funcs.as_slice().get(func_idx) else {
-            continue;
-        };
+    for func in module.funcs.as_slice() {
         push_region_frame(
             module,
             func.root_region,
@@ -348,10 +353,10 @@ pub fn verify_module(
             if !frame.entered {
                 frame.entered = true;
                 frame.scope_mark = scope_stack.len();
-                for &p in module.region_params(rid) {
+                for (position, &p) in module.region_params(rid).iter().enumerate() {
                     if !matches!(module.val_defs().get(p.index()),
                         Some(ValDef::RegionParam { region, index })
-                            if *region == rid && module.region_params(rid).get(usize::from(*index)) == Some(&p))
+                            if *region == rid && usize::from(*index) == position)
                     {
                         return Err(GpuAirVerifyError::OutOfScopeValue { region: rid, val: p });
                     }
@@ -359,7 +364,7 @@ pub fn verify_module(
                         return Err(GpuAirVerifyError::OutOfScopeValue { region: rid, val: p });
                     };
                     *slot = slot.saturating_add(1);
-                    scope_stack.push(p);
+                    scope_stack.try_push(p).map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
                 }
             }
 
@@ -373,7 +378,7 @@ pub fn verify_module(
                         return Err(GpuAirVerifyError::OutOfScopeValue { region: rid, val: out_v });
                     };
                     *slot = slot.saturating_add(1);
-                    scope_stack.push(out_v);
+                    scope_stack.try_push(out_v).map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
                 }
             }
 
@@ -452,10 +457,10 @@ pub fn verify_module(
                 let mark = frame.scope_mark;
                 stack.pop();
                 while scope_stack.len() > mark {
-                    if let Some(v) = scope_stack.pop()
-                        && let Some(slot) = in_scope.as_mut_slice().get_mut(v.index())
-                    {
-                        *slot = slot.saturating_sub(1);
+                    if let Some(v) = scope_stack.pop() {
+                        if let Some(slot) = in_scope.as_mut_slice().get_mut(v.index()) {
+                            *slot = slot.saturating_sub(1);
+                        }
                     }
                 }
             }
@@ -568,7 +573,7 @@ fn verify_tile_annotation(
     } else {
         max_offset.checked_add(1).and_then(|n| n.checked_mul(elem.byte_width())).ok_or_else(bad)?
     };
-    if tile.shared_bytes < bytes {
+    if tile.shared_bytes < bytes || tile.shared_bytes % elem.byte_width() != 0 {
         return Err(bad());
     }
     Ok(())
@@ -580,11 +585,11 @@ fn verify_type(module: &AirGpuModule, ty: AirGpuTy) -> Result<(), GpuAirVerifyEr
         AirGpuTy::VecN { lanes, .. } if !matches!(lanes, 2 | 3 | 4 | 8 | 16) => return Err(bad()),
         AirGpuTy::Tensor { elem, shape, tile } => {
             let rank = usize::from(shape.rank);
-            if rank > 4 || shape.dims[rank..].iter().any(|&d| d != 1) {
+            if shape.dims.get(rank..).ok_or_else(bad)?.iter().any(|&d| d != 1) {
                 return Err(bad());
             }
             let mut count = 1u64;
-            for &dim in &shape.dims[..rank] {
+            for &dim in shape.dims.iter().take(rank) {
                 count = count.checked_mul(u64::from(dim)).ok_or_else(bad)?;
             }
             let _bytes = count.checked_mul(u64::from(elem.byte_width())).ok_or_else(bad)?;
@@ -606,8 +611,41 @@ fn verify_type(module: &AirGpuModule, ty: AirGpuTy) -> Result<(), GpuAirVerifyEr
     Ok(())
 }
 
+// All table counts in the proof digest, range endpoints and IDs are encoded as u32.
+fn table_lengths_fit(module: &AirGpuModule) -> bool {
+    [
+        module.func_count(),
+        module.region_count(),
+        module.node_count(),
+        module.val_count(),
+        module.names.len(),
+        module.shared_tiles.len(),
+        module.val_pool.len(),
+        module.type_pool.len(),
+        module.node_pool.len(),
+        module.switch_arms.len(),
+        module.fused_stages.len(),
+        module.events.len(),
+    ]
+    .iter()
+    .all(|&len| u32::try_from(len).is_ok())
+}
+
 fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using alloc: Alloc<'_> {
+    if !table_lengths_fit(module) {
+        return Err(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "GPU AIR table exceeds the 32-bit ID space",
+        });
+    }
     for func in module.funcs.as_slice() {
+        if func.is_gpu_kernel {
+            let [x, y, z] = func.workgroup_size;
+            if !x.checked_mul(y).and_then(|xy| xy.checked_mul(z)).is_some_and(|n| n != 0) {
+                return Err(GpuAirVerifyError::InvalidTypeOrTable {
+                    what: "GPU AIR workgroup size must be nonzero and fit in u32",
+                });
+            }
+        }
         let range = checked_range(func.name, module.names.len())?;
         if module.names.as_str().get(range).is_none() {
             return Err(GpuAirVerifyError::InvalidTypeOrTable {
@@ -618,7 +656,14 @@ fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using a
             return Err(GpuAirVerifyError::InvalidRegion { region: func.root_region });
         }
     }
+    // ValDef stores zero-based port numbers in u16, including those of detached nodes.
+    let max_ports = u32::from(u16::MAX) + 1;
     for (&_, &params, &nodes, &results) in module.regions.iter() {
+        if params.len > max_ports {
+            return Err(GpuAirVerifyError::InvalidTypeOrTable {
+                what: "GPU AIR parameter index exceeds u16",
+            });
+        }
         checked_range(params, module.val_pool.len())?;
         checked_range(nodes, module.node_pool.len())?;
         checked_range(results, module.val_pool.len())?;
@@ -637,7 +682,6 @@ fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using a
         if !module.funcs.as_slice().iter().any(|f| f.root_region == region)
             || previous_tile.is_some_and(|id| id >= param.0)
             || tile.shared_bytes == 0
-            || tile.shared_bytes % elem.byte_width() != 0
         {
             return Err(invalid());
         }
@@ -645,6 +689,11 @@ fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using a
         previous_tile = Some(param.0);
     }
     for (&kind, &outputs, ..) in module.nodes.iter() {
+        if outputs.len > max_ports {
+            return Err(GpuAirVerifyError::InvalidTypeOrTable {
+                what: "GPU AIR output index exceeds u16",
+            });
+        }
         checked_range(outputs, module.val_pool.len())?;
         match kind {
             NodeKind::If { inputs, .. } => {
@@ -696,29 +745,33 @@ fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using a
     // Each tuple-pool entry is checked once. Grey entries detect recursive tuple types;
     // the explicit DFS stack bounds nesting without recursion or exponential revisits.
     let mut marks = LinearGuard::new(CompactVec::<u8>::new(), |v| v.drop_with(alloc));
-    marks.resize(module.type_pool.len(), 0);
+    marks.try_resize(module.type_pool.len(), 0).map_err(GpuAirVerifyError::ScratchAllocation)?;
     let mut stack = LinearGuard::new(CompactVec::<(usize, usize)>::new(), |v| v.drop_with(alloc));
+    let bad_index = GpuAirVerifyError::InvalidTypeOrTable { what: "GPU AIR invalid tuple index" };
     for root in 0..module.type_pool.len() {
-        if marks.as_slice()[root] == 2 {
+        let mark = marks.as_mut_slice().get_mut(root).ok_or(bad_index)?;
+        if *mark == 2 {
             continue;
         }
-        marks.as_mut_slice()[root] = 1;
-        stack.push((root, 0));
+        *mark = 1;
+        stack.try_push((root, 0)).map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
         while let Some((index, next)) = stack.as_mut_slice().last_mut() {
-            let AirGpuTy::Tuple { fields } = module.type_pool.as_slice()[*index] else {
-                marks.as_mut_slice()[*index] = 2;
+            let ty = *module.type_pool.as_slice().get(*index).ok_or(bad_index)?;
+            let AirGpuTy::Tuple { fields } = ty else {
+                *marks.as_mut_slice().get_mut(*index).ok_or(bad_index)? = 2;
                 stack.pop();
                 continue;
             };
             let range = checked_range(fields, module.type_pool.len())?;
             if *next >= range.len() {
-                marks.as_mut_slice()[*index] = 2;
+                *marks.as_mut_slice().get_mut(*index).ok_or(bad_index)? = 2;
                 stack.pop();
                 continue;
             }
-            let child = range.start + *next;
+            let child = range.start.checked_add(*next).ok_or(bad_index)?;
             *next += 1;
-            match marks.as_slice()[child] {
+            let mark = marks.as_mut_slice().get_mut(child).ok_or(bad_index)?;
+            match *mark {
                 1 => {
                     return Err(GpuAirVerifyError::InvalidTypeOrTable {
                         what: "GPU AIR recursive tuple type",
@@ -730,8 +783,8 @@ fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using a
             if stack.len() >= MAX_REGION_DEPTH {
                 return Err(GpuAirVerifyError::NestingTooDeep { limit: MAX_REGION_DEPTH });
             }
-            marks.as_mut_slice()[child] = 1;
-            stack.push((child, 0));
+            *mark = 1;
+            stack.try_push((child, 0)).map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
         }
     }
     Ok(())
@@ -758,7 +811,7 @@ fn push_region_frame(
         return Err(GpuAirVerifyError::NestingTooDeep { limit: MAX_REGION_DEPTH });
     }
     *seen_slot = true;
-    stack.push(
+    stack.try_push(
         VerifyFrame {
             region,
             next_node: 0,
@@ -768,7 +821,7 @@ fn push_region_frame(
             entered: false,
             pending_outputs: None,
         },
-    );
+    ).map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
     Ok(())
 }
 
@@ -881,6 +934,7 @@ fn verify_node(
             what: "GPU AIR node output arity mismatch",
         });
     }
+    let port_ty = |ports: &[ValId], index: usize| ports.get(index).and_then(|&v| module.val_ty(v));
     let expect_out =
         |idx: usize, expected: AirGpuTy, what: &'static str| -> Result<(), GpuAirVerifyError> {
             let Some(&v) = outputs.get(idx) else {
@@ -891,6 +945,52 @@ fn verify_node(
             }
             Ok(())
         };
+
+    let writable_elem = |buf| {
+        let AirGpuTy::Ptr { elem, space: AddrSpace::Global | AddrSpace::Shared | AddrSpace::Private } =
+            require_val(module, region, in_scope, buf)?
+        else {
+            return Err(GpuAirVerifyError::TypeMismatch {
+                region,
+                node: Some(node),
+                what: "Output buffer must be a writable pointer",
+            });
+        };
+        Ok(elem)
+    };
+
+    // A literal index can be checked against the declared allocation before any
+    // backend narrows it or scales it to a byte address.
+    let checked_index = |buf: ValId, idx: ValId| {
+        let ty = require_val(module, region, in_scope, idx)?;
+        if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(buf) {
+            if let (Some(tile), Some(index)) = (module.shared_tile(buf), const_int_val(module, idx)) {
+                if index < 0 || index >= i128::from(tile.shared_bytes / elem.byte_width()) {
+                    return Err(GpuAirVerifyError::TypeMismatch {
+                        region,
+                        node: Some(node),
+                        what: "Constant shared-memory index outside allocation",
+                    });
+                }
+            }
+        }
+        Ok(ty)
+    };
+
+    // Stream loops use the declared length directly, including zipped inputs and scan outputs.
+    let check_extent = |buf, len: u32| {
+        if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(buf) {
+            let capacity = module.shared_tile(buf).map(|tile| tile.shared_bytes / elem.byte_width());
+            if !capacity.is_some_and(|n| len <= n) {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "Stream requires a shared tile covering its full length",
+                });
+            }
+        }
+        Ok(())
+    };
 
     match kind {
         NodeKind::ConstI32(_) => expect_out(0, AirGpuTy::I32, "ConstI32 output must be i32")?,
@@ -972,6 +1072,21 @@ fn verify_node(
                     what: "Binary operands must be matching scalars accepted by the operation",
                 });
             }
+            if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
+                let divisor = const_int_val(module, rhs);
+                let overflow = divisor == Some(-1)
+                    && const_int_val(module, lhs).is_some_and(|x| {
+                        (lt == AirGpuTy::I32 && x == i128::from(i32::MIN))
+                            || (lt == AirGpuTy::I64 && x == i128::from(i64::MIN))
+                    });
+                if divisor == Some(0) || overflow {
+                    return Err(GpuAirVerifyError::TypeMismatch {
+                        region,
+                        node: Some(node),
+                        what: "Integer division or remainder by zero or with overflowing quotient",
+                    });
+                }
+            }
             let out_ty = if op.is_comparison() { AirGpuTy::BOOL } else { lt };
             expect_out(0, out_ty, "Binary output type mismatch")?;
         }
@@ -998,40 +1113,37 @@ fn verify_node(
 
         NodeKind::Load { buf, idx, state } | NodeKind::SoaField { base: buf, idx, state, .. } => {
             let base_ty = require_val(module, region, in_scope, buf)?;
-            let idx_ty = require_val(module, region, in_scope, idx)?;
-            let elem = match (kind, base_ty) {
-                (_, AirGpuTy::Ptr { elem, .. })
-                    if idx_ty.scalar().is_some_and(ScalarTy::is_int) =>
-                {
-                    elem
+            let idx_ty = checked_index(buf, idx)?;
+            let elem = if let AirGpuTy::Ptr { elem, .. } = base_ty {
+                idx_ty.scalar().is_some_and(ScalarTy::is_int).then_some(elem)
+            } else if let AirGpuTy::Tensor { elem, shape, .. } = base_ty {
+                // Tensor loads index the logical shape before lowering applies any tile padding.
+                if let Some(index) = const_int_val(module, idx) {
+                    if index < 0 || index >= i128::from(shape.elem_count()) {
+                        return Err(GpuAirVerifyError::TypeMismatch {
+                            region,
+                            node: Some(node),
+                            what: "Constant tensor index outside logical shape",
+                        });
+                    }
                 }
-                (NodeKind::Load { .. }, AirGpuTy::Tensor { elem, .. })
-                    if idx_ty == AirGpuTy::U32 =>
-                {
-                    elem
-                }
-                _ => {
-                    return Err(GpuAirVerifyError::TypeMismatch {
-                        region,
-                        node: Some(node),
-                        what: "Load requires an integer-indexed pointer or a u32-indexed tensor",
-                    });
-                }
+                (matches!(kind, NodeKind::Load { .. }) && idx_ty == AirGpuTy::U32).then_some(elem)
+            } else {
+                None
             };
+            let elem = elem.ok_or(GpuAirVerifyError::TypeMismatch {
+                region,
+                node: Some(node),
+                what: "Load requires an integer-indexed pointer or a u32-indexed tensor",
+            })?;
             consume_state(module, region, node, in_scope, state_consumed, state)?;
             expect_out(0, AirGpuTy::Scalar(elem), "Load/SoaField elem output mismatch")?;
             expect_out(1, AirGpuTy::State, "Load/SoaField state output must be State")?;
         }
 
         NodeKind::Store { buf, idx, val, state } => {
-            let AirGpuTy::Ptr { elem, .. } = require_val(module, region, in_scope, buf)? else {
-                return Err(GpuAirVerifyError::TypeMismatch {
-                    region,
-                    node: Some(node),
-                    what: "Store base must be Ptr",
-                });
-            };
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let elem = writable_elem(buf)?;
+            let idx_ty = checked_index(buf, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1063,7 +1175,7 @@ fn verify_node(
                     what: "Atomic*U32 base must be Global/Shared Ptr<u32>",
                 });
             };
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let idx_ty = checked_index(buf, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1096,7 +1208,7 @@ fn verify_node(
                     what: "Atomic*U64 base must be Global/Shared Ptr<u64>",
                 });
             };
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let idx_ty = checked_index(buf, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1128,7 +1240,7 @@ fn verify_node(
                     what: "AtomicCasU32 base must be Global/Shared Ptr<u32>",
                 });
             };
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let idx_ty = checked_index(buf, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1200,13 +1312,13 @@ fn verify_node(
 
         NodeKind::Switch { scrutinee, inputs, arms, default_region } => {
             let sc_ty = require_val(module, region, in_scope, scrutinee)?;
-            if !sc_ty.scalar().is_some_and(ScalarTy::is_int) {
+            let Some(selector) = sc_ty.scalar().filter(|ty| ty.is_int()) else {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
                     node: Some(node),
                     what: "Switch scrutinee must be integer",
                 });
-            }
+            };
             let sc_u = module.val_uniformity(scrutinee).unwrap_or(Uniformity::Divergent);
             let arm_u = ctrl_unif.join(sc_u);
 
@@ -1217,7 +1329,17 @@ fn verify_node(
                     consume_state(module, region, node, in_scope, state_consumed, iv)?;
                 }
             }
-            for &arm in module.switch_arm_slice(arms) {
+            // The child cap bounds this prefix scan. Case values are raw selector bits.
+            let mask = u64::MAX >> (64 - selector.bit_width());
+            let cases = module.switch_arm_slice(arms);
+            for (i, &arm) in cases.iter().enumerate() {
+                if cases.iter().take(i).any(|prev| (prev.value ^ arm.value) & mask == 0) {
+                    return Err(GpuAirVerifyError::TypeMismatch {
+                        region,
+                        node: Some(node),
+                        what: "Duplicate Switch case at scrutinee width",
+                    });
+                }
                 verify_region_ports(module, region, node, arm.region, in_vals, outputs)?;
                 push_child(children, child_count, arm.region, arm_u, false)?;
             }
@@ -1251,14 +1373,21 @@ fn verify_node(
             }
             let body_params = module.region_params(body_region);
             let body_results = module.region_results(body_region);
-            if body_params.len() != inits.len() + 1 || body_results.len() != inits.len() {
+            let Some((&induction, carried)) = body_params.split_first() else {
+                return Err(GpuAirVerifyError::ArityMismatch {
+                    region,
+                    node: Some(node),
+                    what: "For body requires an induction parameter",
+                });
+            };
+            if carried.len() != inits.len() || body_results.len() != inits.len() {
                 return Err(GpuAirVerifyError::ArityMismatch {
                     region,
                     node: Some(node),
                     what: "For body params must be (iv, carried...) and results (carried...)",
                 });
             }
-            if module.val_ty(body_params[0]) != Some(st_ty) {
+            if module.val_ty(induction) != Some(st_ty) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
                     node: Some(node),
@@ -1267,7 +1396,7 @@ fn verify_node(
             }
             for (((&iv, &bp), &br), &ov) in inits
                 .iter()
-                .zip(body_params.get(1..).unwrap_or(&[]).iter())
+                .zip(carried.iter())
                 .zip(body_results.iter())
                 .zip(outputs.iter())
             {
@@ -1306,14 +1435,21 @@ fn verify_node(
             }
             let cond_params = module.region_params(cond_region);
             let cond_results = module.region_results(cond_region);
-            if cond_params.len() != inits.len() || cond_results.len() != 1 {
+            let [condition] = cond_results else {
                 return Err(GpuAirVerifyError::ArityMismatch {
                     region,
                     node: Some(node),
                     what: "While cond_region must take carried vals and yield 1 bool",
                 });
+            };
+            if cond_params.len() != inits.len() {
+                return Err(GpuAirVerifyError::ArityMismatch {
+                    region,
+                    node: Some(node),
+                    what: "While condition must take all carried values",
+                });
             }
-            if module.val_ty(cond_results[0]) != Some(AirGpuTy::BOOL) {
+            if module.val_ty(*condition) != Some(AirGpuTy::BOOL) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
                     node: Some(node),
@@ -1330,10 +1466,11 @@ fn verify_node(
                 }
             }
             verify_region_ports(module, region, node, body_region, inits, outputs)?;
-            let cond_u = module.val_uniformity(cond_results[0]).unwrap_or(Uniformity::Divergent);
-            let body_u = ctrl_unif.join(cond_u);
-            push_child(children, child_count, cond_region, ctrl_unif, false)?;
-            push_child(children, child_count, body_region, body_u, false)?;
+            let cond_u = module.val_uniformity(*condition).unwrap_or(Uniformity::Divergent);
+            // After the first iteration only lanes that continued re-enter the condition.
+            let loop_u = ctrl_unif.join(cond_u);
+            push_child(children, child_count, cond_region, loop_u, false)?;
+            push_child(children, child_count, body_region, loop_u, false)?;
         }
 
         NodeKind::Source { buf, len, elem, state } => {
@@ -1345,6 +1482,7 @@ fn verify_node(
                     what: "Source buffer must be Ptr",
                 });
             };
+            check_extent(buf, len)?;
             if ptr_elem != elem {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1364,7 +1502,7 @@ fn verify_node(
             let len = match in_ty {
                 AirGpuTy::Stream { elem, len } => {
                     if body_params.len() != 1
-                        || module.val_ty(body_params[0]) != Some(AirGpuTy::Scalar(elem))
+                        || port_ty(body_params, 0) != Some(AirGpuTy::Scalar(elem))
                     {
                         return Err(GpuAirVerifyError::TypeMismatch {
                             region,
@@ -1376,8 +1514,8 @@ fn verify_node(
                 }
                 AirGpuTy::ZippedStream { lhs, rhs, len } => {
                     if body_params.len() != 2
-                        || module.val_ty(body_params[0]) != Some(AirGpuTy::Scalar(lhs))
-                        || module.val_ty(body_params[1]) != Some(AirGpuTy::Scalar(rhs))
+                        || port_ty(body_params, 0) != Some(AirGpuTy::Scalar(lhs))
+                        || port_ty(body_params, 1) != Some(AirGpuTy::Scalar(rhs))
                     {
                         return Err(GpuAirVerifyError::TypeMismatch {
                             region,
@@ -1433,9 +1571,9 @@ fn verify_node(
             let pred_params = module.region_params(pred_region);
             let pred_results = module.region_results(pred_region);
             if pred_params.len() != 1
-                || module.val_ty(pred_params[0]) != Some(AirGpuTy::Scalar(elem))
+                || port_ty(pred_params, 0) != Some(AirGpuTy::Scalar(elem))
                 || pred_results.len() != 1
-                || module.val_ty(pred_results[0]) != Some(AirGpuTy::BOOL)
+                || port_ty(pred_results, 0) != Some(AirGpuTy::BOOL)
             {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1502,7 +1640,7 @@ fn verify_node(
         }
 
         NodeKind::Scan { input, init, out_buf, .. } => {
-            let Some((elem, _)) =
+            let Some((elem, len)) =
                 require_val(module, region, in_scope, input)?.stream_elem_and_len()
             else {
                 return Err(GpuAirVerifyError::TypeMismatch {
@@ -1519,15 +1657,8 @@ fn verify_node(
                     what: "Scan init must match Stream elem",
                 });
             }
-            let AirGpuTy::Ptr { elem: out_elem, .. } =
-                require_val(module, region, in_scope, out_buf)?
-            else {
-                return Err(GpuAirVerifyError::TypeMismatch {
-                    region,
-                    node: Some(node),
-                    what: "Scan out_buf must be Ptr",
-                });
-            };
+            let out_elem = writable_elem(out_buf)?;
+            check_extent(out_buf, len)?;
             if out_elem != elem {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1601,14 +1732,15 @@ fn verify_node(
                     what: "MatMulTile dimensions or element types mismatch",
                 });
             }
-            let Some(AirGpuTy::Tensor { elem, shape, .. }) = module.val_ty(outputs[0]) else {
+            let Some(AirGpuTy::Tensor { elem, shape, .. }) = port_ty(outputs, 0) else {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
                     node: Some(node),
                     what: "MatMulTile output must be a tensor",
                 });
             };
-            let policy = module.node_policies()[node.index()];
+            let policy = module.node_policies().get(node.index())
+                .ok_or(GpuAirVerifyError::InvalidNode { node })?;
             if shape != Shape::d2(m, n)
                 || (elem != le && elem != policy.accum)
                 || (le.is_float() && !elem.is_float())
@@ -1648,6 +1780,8 @@ fn verify_node(
                 matches!(ty, AirGpuTy::Tensor { elem: e, shape: s, .. }
                 if e == elem && s == shape)
             };
+            let policy = module.node_policies().get(node.index())
+                .ok_or(GpuAirVerifyError::InvalidNode { node })?;
             if seq_len == 0
                 || head_dim == 0
                 || tile_k == 0
@@ -1656,7 +1790,7 @@ fn verify_node(
                 || !same_tensor(kt)
                 || !same_tensor(vt)
                 || !f32::from_bits(scale_bits).is_finite()
-                || !module.node_policies()[node.index()].allows_online_fusion()
+                || !policy.allows_online_fusion()
             {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1664,7 +1798,7 @@ fn verify_node(
                     what: "AttentionTile requires matching tensors and an online-softmax numeric policy",
                 });
             }
-            let Some(AirGpuTy::Tensor { elem: oe, shape: os, .. }) = module.val_ty(outputs[0])
+            let Some(AirGpuTy::Tensor { elem: oe, shape: os, .. }) = port_ty(outputs, 0)
             else {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1673,7 +1807,7 @@ fn verify_node(
                 });
             };
             if os != shape
-                || (oe != elem && oe != module.node_policies()[node.index()].accum)
+                || (oe != elem && oe != policy.accum)
                 || !oe.is_float()
             {
                 return Err(GpuAirVerifyError::TypeMismatch {
@@ -1685,7 +1819,7 @@ fn verify_node(
             verify_tile_annotation(cute_tile, elem)?;
         }
 
-        NodeKind::FusedPipeline { source_buf, rhs_buf, elem, state, stages, sink, .. } => {
+        NodeKind::FusedPipeline { source_buf, rhs_buf, len, elem, state, stages, sink } => {
             let AirGpuTy::Ptr { elem: src_elem, .. } =
                 require_val(module, region, in_scope, source_buf)?
             else {
@@ -1695,6 +1829,7 @@ fn verify_node(
                     what: "FusedPipeline source_buf must be Ptr",
                 });
             };
+            check_extent(source_buf, len)?;
             if src_elem != elem {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1711,6 +1846,7 @@ fn verify_node(
                         what: "FusedPipeline rhs_buf must be Ptr",
                     });
                 };
+                check_extent(rb, len)?;
                 Some(re)
             } else {
                 None
@@ -1724,7 +1860,7 @@ fn verify_node(
                         let ps = module.region_params(sr);
                         let rs = module.region_results(sr);
                         if ps.len() != 1
-                            || module.val_ty(ps[0]) != Some(AirGpuTy::Scalar(cur_elem))
+                            || port_ty(ps, 0) != Some(AirGpuTy::Scalar(cur_elem))
                             || rs.len() != 1
                         {
                             return Err(GpuAirVerifyError::TypeMismatch {
@@ -1733,7 +1869,7 @@ fn verify_node(
                                 what: "FusedStage::Map signature mismatch",
                             });
                         }
-                        let Some(next_elem) = module.val_ty(rs[0]).and_then(AirGpuTy::scalar)
+                        let Some(next_elem) = port_ty(rs, 0).and_then(AirGpuTy::scalar)
                         else {
                             return Err(GpuAirVerifyError::TypeMismatch {
                                 region,
@@ -1755,8 +1891,8 @@ fn verify_node(
                         let ps = module.region_params(sr);
                         let rs = module.region_results(sr);
                         if ps.len() != 2
-                            || module.val_ty(ps[0]) != Some(AirGpuTy::Scalar(cur_elem))
-                            || module.val_ty(ps[1]) != Some(AirGpuTy::Scalar(re))
+                            || port_ty(ps, 0) != Some(AirGpuTy::Scalar(cur_elem))
+                            || port_ty(ps, 1) != Some(AirGpuTy::Scalar(re))
                             || rs.len() != 1
                         {
                             return Err(GpuAirVerifyError::TypeMismatch {
@@ -1765,7 +1901,7 @@ fn verify_node(
                                 what: "FusedStage::ZipMap signature mismatch",
                             });
                         }
-                        let Some(next_elem) = module.val_ty(rs[0]).and_then(AirGpuTy::scalar)
+                        let Some(next_elem) = port_ty(rs, 0).and_then(AirGpuTy::scalar)
                         else {
                             return Err(GpuAirVerifyError::TypeMismatch {
                                 region,
@@ -1780,9 +1916,9 @@ fn verify_node(
                         let ps = module.region_params(sr);
                         let rs = module.region_results(sr);
                         if ps.len() != 1
-                            || module.val_ty(ps[0]) != Some(AirGpuTy::Scalar(cur_elem))
+                            || port_ty(ps, 0) != Some(AirGpuTy::Scalar(cur_elem))
                             || rs.len() != 1
-                            || module.val_ty(rs[0]) != Some(AirGpuTy::BOOL)
+                            || port_ty(rs, 0) != Some(AirGpuTy::BOOL)
                         {
                             return Err(GpuAirVerifyError::TypeMismatch {
                                 region,
@@ -1819,15 +1955,8 @@ fn verify_node(
                             what: "FusedSink::Scan init mismatch",
                         });
                     }
-                    let AirGpuTy::Ptr { elem: oe, .. } =
-                        require_val(module, region, in_scope, out_buf)?
-                    else {
-                        return Err(GpuAirVerifyError::TypeMismatch {
-                            region,
-                            node: Some(node),
-                            what: "FusedSink::Scan out_buf must be Ptr",
-                        });
-                    };
+                    let oe = writable_elem(out_buf)?;
+                    check_extent(out_buf, len)?;
                     if oe != cur_elem {
                         return Err(GpuAirVerifyError::TypeMismatch {
                             region,
@@ -1843,15 +1972,8 @@ fn verify_node(
                     expect_out(1, AirGpuTy::State, "FusedPipeline output 1 must be State")?;
                 }
                 FusedSink::Store { out_buf } => {
-                    let AirGpuTy::Ptr { elem: oe, .. } =
-                        require_val(module, region, in_scope, out_buf)?
-                    else {
-                        return Err(GpuAirVerifyError::TypeMismatch {
-                            region,
-                            node: Some(node),
-                            what: "FusedSink::Store out_buf must be Ptr",
-                        });
-                    };
+                    let oe = writable_elem(out_buf)?;
+                    check_extent(out_buf, len)?;
                     if oe != cur_elem {
                         return Err(GpuAirVerifyError::TypeMismatch {
                             region,
@@ -2088,7 +2210,37 @@ struct SignalEntry {
     event: EventId,
     producer_node: NodeId,
     region: RegionId,
-    wait_count: u32,
+    awaited: bool,
+}
+
+// Count and fill the same set of edges, retaining any failure from the operand callback.
+fn visit_edges(
+    module: &AirGpuModule,
+    node_region: &[u32],
+    events: &[(u32, u32)],
+    mut visit: impl FnMut(usize, u32) -> Option<()>,
+) -> Option<()> {
+    for (index, &region) in node_region.iter().enumerate() {
+        if region == u32::MAX {
+            continue;
+        }
+        let kind = *module.node_kinds().get(index)?;
+        let Ok(target) = u32::try_from(index) else { return None };
+        let mut status = Some(());
+        module.for_each_node_val(kind, |val| {
+            if let Some(&ValDef::NodeOutput { node, .. }) = module.val_defs().get(val.index()) {
+                let source = node.index();
+                if source != index && node_region.get(source) == Some(&region) {
+                    status = status.and_then(|()| visit(source, target));
+                }
+            }
+        });
+        status?;
+    }
+    for &(source, target) in events {
+        visit(u32_to_usize(source), target)?;
+    }
+    Some(())
 }
 
 /// Verifies Cypress compile-time erased linear [`crate::gpu::EventArray`] invariants:
@@ -2100,6 +2252,12 @@ fn verify_events(
     module: &AirGpuModule,
     node_region: &[u32],
 ) -> Result<(), GpuAirVerifyError> using alloc: Alloc<'_> {
+    // Reject the reserved count even for a table supplied with no operations.
+    if module.events.event_count() == u32::MAX {
+        return Err(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "GPU AIR event count is reserved",
+        });
+    }
     let ops = module.events.as_slice();
     if ops.is_empty() {
         return Ok(());
@@ -2115,17 +2273,17 @@ fn verify_events(
             if p_idx >= n_count || p_reg == u32::MAX {
                 return Err(GpuAirVerifyError::InvalidEventNode { event, node: producer_node });
             }
-            signals.push(
-                SignalEntry { event, producer_node, region: RegionId(p_reg), wait_count: 0 },
-            );
+            signals.try_push(
+                SignalEntry { event, producer_node, region: RegionId(p_reg), awaited: false },
+            ).map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
         }
     }
 
     // Sort by EventId for O(log S) Wait lookup and adjacent duplicate-Signal detection.
     signals.as_mut_slice().sort_unstable_by_key(|s| s.event.0);
-    for pair in signals.as_slice().windows(2) {
-        if pair[0].event == pair[1].event {
-            return Err(GpuAirVerifyError::DuplicateEventSignal { event: pair[1].event });
+    for (left, right) in signals.as_slice().iter().zip(signals.as_slice().iter().skip(1)) {
+        if left.event == right.event {
+            return Err(GpuAirVerifyError::DuplicateEventSignal { event: right.event });
         }
     }
 
@@ -2159,14 +2317,15 @@ fn verify_events(
                     node: consumer_node,
                 });
             }
-            sig.wait_count = sig.wait_count.saturating_add(1);
-            event_edges.push((sig.producer_node.0, consumer_node.0));
+            sig.awaited = true;
+            event_edges.try_push((sig.producer_node.0, consumer_node.0))
+                .map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
         }
     }
 
     // Pass 3: Cypress linear-token check — zero unawaited Signals permitted.
     for sig in signals.as_slice() {
-        if sig.wait_count == 0 {
+        if !sig.awaited {
             return Err(GpuAirVerifyError::UnawaitedEventSignal {
                 event: sig.event,
                 producer_node: sig.producer_node,
@@ -2176,124 +2335,61 @@ fn verify_events(
 
     // Pass 4: combined RVSDG dataflow + EventArray DAG check (CSR + Kahn topological sort).
     let mut out_deg = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    out_deg.resize(n_count, 0);
+    out_deg.try_resize(n_count, 0).map_err(GpuAirVerifyError::ScratchAllocation)?;
     let mut in_deg = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    in_deg.resize(n_count, 0);
+    in_deg.try_resize(n_count, 0).map_err(GpuAirVerifyError::ScratchAllocation)?;
 
-    let val_defs = module.val_defs();
-    let node_kinds = module.node_kinds();
-    let mut active_nodes = 0usize;
-    let mut total_edges = 0usize;
+    let invalid = GpuAirVerifyError::InvalidTypeOrTable {
+        what: "GPU AIR event graph index or edge count exceeds its table",
+    };
+    let active_nodes = node_region.iter().filter(|&&r| r != u32::MAX).count();
+    visit_edges(module, node_region, event_edges.as_slice(), |u, v| {
+        let out = out_deg.as_mut_slice().get_mut(u)?;
+        let input = in_deg.as_mut_slice().get_mut(u32_to_usize(v))?;
+        *out = out.checked_add(1)?;
+        *input = input.checked_add(1)?;
+        Some(())
+    }).ok_or(invalid)?;
 
-    for (v, &v_reg) in node_region.iter().enumerate() {
-        if v_reg == u32::MAX {
-            continue;
-        }
-        let Some(&kind) = node_kinds.get(v) else { continue };
-        active_nodes += 1;
-        module.for_each_node_val(kind, |val| {
-            if let Some(&ValDef::NodeOutput { node: u, .. }) = val_defs.get(val.index()) {
-                let u_idx = u.index();
-                if u_idx != v && node_region.get(u_idx).copied() == Some(v_reg) {
-                    if let Some(od) = out_deg.as_mut_slice().get_mut(u_idx) {
-                        *od = od.saturating_add(1);
-                    }
-                    if let Some(id) = in_deg.as_mut_slice().get_mut(v) {
-                        *id = id.saturating_add(1);
-                    }
-                    total_edges += 1;
-                }
-            }
-        });
-    }
-    for &(u_raw, v_raw) in event_edges.as_slice() {
-        let u_idx = u32_to_usize(u_raw);
-        let v_idx = u32_to_usize(v_raw);
-        if let Some(od) = out_deg.as_mut_slice().get_mut(u_idx) {
-            *od = od.saturating_add(1);
-        }
-        if let Some(id) = in_deg.as_mut_slice().get_mut(v_idx) {
-            *id = id.saturating_add(1);
-        }
-        total_edges += 1;
-    }
-
+    // Reuse the degree table for insertion cursors. After filling, each cursor is the
+    // exclusive end of its own row, so there is no extra node-count sentinel slot.
     let mut out_off = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    out_off.resize(n_count + 1, 0);
+    out_off.try_resize(n_count, 0).map_err(GpuAirVerifyError::ScratchAllocation)?;
     let mut running = 0u32;
-    for (slot, &deg) in out_off.as_mut_slice().iter_mut().zip(out_deg.as_slice().iter()) {
+    for (slot, deg) in out_off.as_mut_slice().iter_mut().zip(out_deg.as_mut_slice().iter_mut()) {
         *slot = running;
-        running = running.saturating_add(deg);
+        running = running.checked_add(*deg).ok_or(invalid)?;
+        *deg = *slot;
     }
-    if let Some(last) = out_off.as_mut_slice().get_mut(n_count) {
-        *last = running;
-    }
-
-    let mut cursor = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    cursor.resize(n_count, 0);
-    if let Some(src) = out_off.as_slice().get(..n_count) {
-        cursor.as_mut_slice().copy_from_slice(src);
-    }
-
     let mut adj = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    adj.resize(total_edges, 0);
-
-    for (v, &v_reg) in node_region.iter().enumerate() {
-        if v_reg == u32::MAX {
-            continue;
-        }
-        let Some(&kind) = node_kinds.get(v) else { continue };
-        module.for_each_node_val(kind, |val| {
-            if let Some(&ValDef::NodeOutput { node: u, .. }) = val_defs.get(val.index()) {
-                let u_idx = u.index();
-                if u_idx != v
-                    && node_region.get(u_idx).copied() == Some(v_reg)
-                    && let Some(cur_slot) = cursor.as_mut_slice().get_mut(u_idx)
-                {
-                    let pos = u32_to_usize(*cur_slot);
-                    *cur_slot = cur_slot.saturating_add(1);
-                    if let Some(a) = adj.as_mut_slice().get_mut(pos) {
-                        *a = usize_to_u32_sat(v);
-                    }
-                }
-            }
-        });
-    }
-    for &(u_raw, v_raw) in event_edges.as_slice() {
-        let u_idx = u32_to_usize(u_raw);
-        if let Some(cur_slot) = cursor.as_mut_slice().get_mut(u_idx) {
-            let pos = u32_to_usize(*cur_slot);
-            *cur_slot = cur_slot.saturating_add(1);
-            if let Some(a) = adj.as_mut_slice().get_mut(pos) {
-                *a = v_raw;
-            }
-        }
-    }
+    adj.try_resize(u32_to_usize(running), 0).map_err(GpuAirVerifyError::ScratchAllocation)?;
+    visit_edges(module, node_region, event_edges.as_slice(), |u, v| {
+        let cursor = out_deg.as_mut_slice().get_mut(u)?;
+        *adj.as_mut_slice().get_mut(u32_to_usize(*cursor))? = v;
+        *cursor = cursor.checked_add(1)?;
+        Some(())
+    }).ok_or(invalid)?;
 
     let mut queue = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
     for (v, (&v_reg, &deg)) in node_region.iter().zip(in_deg.as_slice().iter()).enumerate() {
         if v_reg != u32::MAX && deg == 0 {
-            queue.push(usize_to_u32_sat(v));
+            let Ok(node) = u32::try_from(v) else { return Err(invalid) };
+            queue.try_push(node)
+                .map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
         }
     }
 
-    let mut head = 0usize;
     let mut visited = 0usize;
-    while let Some(&u_raw) = queue.as_slice().get(head) {
+    while let Some(&u_raw) = queue.as_slice().get(visited) {
         let u = u32_to_usize(u_raw);
-        head += 1;
         visited += 1;
-        let start = out_off.as_slice().get(u).copied().map_or(0, u32_to_usize);
-        let end = out_off.as_slice().get(u + 1).copied().map_or(0, u32_to_usize);
-        if let Some(neighbors) = adj.as_slice().get(start..end) {
-            for &v_raw in neighbors {
-                let v = u32_to_usize(v_raw);
-                if let Some(slot) = in_deg.as_mut_slice().get_mut(v) {
-                    *slot = slot.saturating_sub(1);
-                    if *slot == 0 {
-                        queue.push(v_raw);
-                    }
-                }
+        let start = u32_to_usize(*out_off.as_slice().get(u).ok_or(invalid)?);
+        let end = u32_to_usize(*out_deg.as_slice().get(u).ok_or(invalid)?);
+        for &v_raw in adj.as_slice().get(start..end).ok_or(invalid)? {
+            let slot = in_deg.as_mut_slice().get_mut(u32_to_usize(v_raw)).ok_or(invalid)?;
+            *slot = slot.checked_sub(1).ok_or(invalid)?;
+            if *slot == 0 {
+                queue.try_push(v_raw).map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
             }
         }
     }
@@ -2576,7 +2672,7 @@ pub const fn is_combinator_region_kind(kind: RegionKind) -> bool {
 // =================================================================================================
 
 /// Policy governing GPU kernel safety verification over a verified RVSDG [`AirGpuModule`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct GpuSafetyPolicy {
     /// Maximum static iteration count classified as statically bounded (exempt from loop fuel).
     pub max_static_iters: u64,
@@ -2584,7 +2680,7 @@ pub struct GpuSafetyPolicy {
     pub loop_fuel: u32,
     /// Maximum permitted workgroup-shared memory footprint in bytes.
     pub max_shared_bytes: u32,
-    /// When `true`, enforces portable GPU `Pod` scalar types (rejecting `ScalarTy::F64`).
+    /// Rejects f64 and non-Pod buffer elements while allowing boolean SSA predicates.
     pub require_pod: bool,
 }
 
@@ -2601,7 +2697,7 @@ impl Default for GpuSafetyPolicy {
 }
 
 /// Deterministic BLAKE3-digested GPU safety certificate for one GPU AIR function.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Copy, Clone, Debug, PartialEq, Eq))]
 pub struct AirGpuSafetyCert {
     pub digest: [u8; 32],
     pub uniform_barriers: u32,
@@ -2681,29 +2777,35 @@ pub fn verify_safe_gpu_air(
     let mut uniform_barriers = 0u32;
     let mut statically_bounded_loops = 0u32;
     let mut fuel_instrumented_loops = 0u32;
-    let mut checked_memory_ops = 0u32;
+    // Each node contributes at most three memory operations and node IDs are u32.
+    let mut checked_memory_ops = 0u64;
     let mut shared_memory_bytes = 0u32;
 
-    // Keep the largest explicit footprint per shared pointer; repeated reads allocate no storage.
-    let mut wg_ptr_accounted =
-        LinearGuard::new(CompactVec::<Option<u64>>::new(), |v| v.drop_with(alloc));
-    wg_ptr_accounted.resize(module.val_count(), None);
-
-    let mut stack = LinearGuard::new(CompactVec::<SafeGpuFrame>::new(), |v| v.drop_with(alloc));
-    stack.push(
-        SafeGpuFrame {
-            region: func.root_region,
-            next_node: 0,
-            ctrl_uniformity: Uniformity::Uniform,
-        },
-    );
-
-    // Check root region parameter Pod types up front.
-    if policy.require_pod {
-        for &p in module.region_params(func.root_region) {
-            check_val_pod(module, func.root_region, p)?;
+    // Lay out root arrays in declaration order before charging tile scratch.
+    for &p in module.region_params(func.root_region) {
+        if let Some(AirGpuTy::Ptr { space: AddrSpace::Shared, elem }) = module.val_ty(p) {
+            let tile = module.shared_tile(p).ok_or(GpuAirVerifyError::InvalidTypeOrTable {
+                what: "GPU AIR shared pointer requires an explicit allocation",
+            })?;
+            add_shared_bytes(
+                &mut shared_memory_bytes,
+                u64::from(tile.shared_bytes),
+                elem.byte_width(),
+                policy.max_shared_bytes,
+            )?;
+        }
+        if let Some(AirGpuTy::Tensor { tile: Some(tile), elem, .. }) = module.val_ty(p) {
+            add_shared_bytes(
+                &mut shared_memory_bytes,
+                u64::from(tile.shared_bytes),
+                elem.byte_width(),
+                policy.max_shared_bytes,
+            )?;
         }
     }
+
+    let mut stack = LinearGuard::new(CompactVec::<SafeGpuFrame>::new(), |v| v.drop_with(alloc));
+    push_safe_frame(&mut stack, func.root_region, Uniformity::Uniform, module, policy)?;
 
     while let Some(top) = stack.as_mut_slice().last_mut() {
         let rid = top.region;
@@ -2714,7 +2816,9 @@ pub fn verify_safe_gpu_air(
             top.next_node += 1;
 
             if policy.require_pod {
-                if module.node_policies()[nid.index()].accum == ScalarTy::F64 {
+                let numeric = module.node_policies().get(nid.index())
+                    .ok_or(GpuAirVerifyError::InvalidNode { node: nid })?;
+                if numeric.accum == ScalarTy::F64 {
                     return Err(GpuAirVerifyError::TypeMismatch {
                         region: rid,
                         node: Some(nid),
@@ -2726,7 +2830,8 @@ pub fn verify_safe_gpu_air(
                 }
             }
 
-            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+            let kind = *module.node_kinds().get(nid.index())
+                .ok_or(GpuAirVerifyError::InvalidNode { node: nid })?;
             match kind {
                 NodeKind::Barrier { .. } => {
                     if ctrl_u != Uniformity::Uniform {
@@ -2746,7 +2851,7 @@ pub fn verify_safe_gpu_air(
                 | NodeKind::AtomicMinU64 { .. }
                 | NodeKind::AtomicCasU32 { .. }
                 | NodeKind::SoaField { .. } => {
-                    checked_memory_ops = checked_memory_ops.saturating_add(1);
+                    checked_memory_ops += 1;
                 }
 
                 NodeKind::If { cond, then_region, else_region, .. } => {
@@ -2766,8 +2871,8 @@ pub fn verify_safe_gpu_air(
                 }
 
                 NodeKind::For { start, end, step, body_region, .. } => {
-                    if let Some(iters) = static_for_trip_count(module, start, end, step)
-                        && iters <= policy.max_static_iters
+                    if static_for_trip_count(module, start, end, step)
+                        .is_some_and(|iters| iters <= policy.max_static_iters)
                     {
                         statically_bounded_loops = statically_bounded_loops.saturating_add(1);
                     } else {
@@ -2787,9 +2892,9 @@ pub fn verify_safe_gpu_air(
                         .first()
                         .and_then(|&v| module.val_uniformity(v))
                         .unwrap_or(Uniformity::Divergent);
-                    let body_u = ctrl_u.join(cond_u);
-                    push_safe_frame(&mut stack, body_region, body_u, module, policy)?;
-                    push_safe_frame(&mut stack, cond_region, ctrl_u, module, policy)?;
+                    let loop_u = ctrl_u.join(cond_u);
+                    push_safe_frame(&mut stack, body_region, loop_u, module, policy)?;
+                    push_safe_frame(&mut stack, cond_region, loop_u, module, policy)?;
                 }
 
                 NodeKind::Tile { input, tile_m, tile_n, body_region, cute_tile, .. } => {
@@ -2800,9 +2905,11 @@ pub fn verify_safe_gpu_air(
                     } else {
                         u64::from(tile_m) * u64::from(tile_n) * u64::from(elem_bytes)
                     };
+                    let (size, align) = tile_layout(module, nid, tile_bytes, elem_bytes);
                     add_shared_bytes(
                         &mut shared_memory_bytes,
-                        tile_bytes.max(output_tile_bytes(module, nid)),
+                        size,
+                        align,
                         policy.max_shared_bytes,
                     )?;
                     push_safe_frame(&mut stack, body_region, ctrl_u, module, policy)?;
@@ -2818,9 +2925,11 @@ pub fn verify_safe_gpu_air(
                             * u64::from(tile_k)
                             * u64::from(elem_bytes)
                     };
+                    let (size, align) = tile_layout(module, nid, bytes, elem_bytes);
                     add_shared_bytes(
                         &mut shared_memory_bytes,
-                        bytes.max(output_tile_bytes(module, nid)),
+                        size,
+                        align,
                         policy.max_shared_bytes,
                     )?;
                 }
@@ -2839,25 +2948,16 @@ pub fn verify_safe_gpu_air(
                                 limit: policy.max_shared_bytes,
                             })?
                     };
+                    let (size, align) = tile_layout(module, nid, bytes, elem_bytes);
                     add_shared_bytes(
                         &mut shared_memory_bytes,
-                        bytes.max(output_tile_bytes(module, nid)),
+                        size,
+                        align,
                         policy.max_shared_bytes,
                     )?;
                 }
 
-                NodeKind::Source { buf, len, .. } => {
-                    account_shared_pointer(
-                        module,
-                        buf,
-                        len,
-                        wg_ptr_accounted.as_mut_slice(),
-                        &mut shared_memory_bytes,
-                        policy.max_shared_bytes,
-                    )?;
-                }
-
-                NodeKind::FusedPipeline { source_buf, rhs_buf, len, stages, sink, .. } => {
+                NodeKind::FusedPipeline { rhs_buf, len, stages, sink, .. } => {
                     if u64::from(len) <= policy.max_static_iters {
                         statically_bounded_loops = statically_bounded_loops.saturating_add(1);
                     } else {
@@ -2865,36 +2965,12 @@ pub fn verify_safe_gpu_air(
                     }
                     // Each fused pipeline performs a checked load on `source_buf` (plus `rhs_buf`
                     // if zipped, plus a checked store for `Scan`/`Store` sinks).
-                    checked_memory_ops = checked_memory_ops.saturating_add(1);
-                    account_shared_pointer(
-                        module,
-                        source_buf,
-                        len,
-                        wg_ptr_accounted.as_mut_slice(),
-                        &mut shared_memory_bytes,
-                        policy.max_shared_bytes,
-                    )?;
-                    if let Some(rb) = rhs_buf {
-                        checked_memory_ops = checked_memory_ops.saturating_add(1);
-                        account_shared_pointer(
-                            module,
-                            rb,
-                            len,
-                            wg_ptr_accounted.as_mut_slice(),
-                            &mut shared_memory_bytes,
-                            policy.max_shared_bytes,
-                        )?;
+                    checked_memory_ops += 1;
+                    if rhs_buf.is_some() {
+                        checked_memory_ops += 1;
                     }
-                    if let FusedSink::Scan { out_buf, .. } | FusedSink::Store { out_buf } = sink {
-                        checked_memory_ops = checked_memory_ops.saturating_add(1);
-                        account_shared_pointer(
-                            module,
-                            out_buf,
-                            len,
-                            wg_ptr_accounted.as_mut_slice(),
-                            &mut shared_memory_bytes,
-                            policy.max_shared_bytes,
-                        )?;
+                    if matches!(sink, FusedSink::Scan { .. } | FusedSink::Store { .. }) {
+                        checked_memory_ops += 1;
                     }
                     for &stage in module.fused_stage_slice(stages).iter().rev() {
                         let sr = match stage {
@@ -2923,6 +2999,7 @@ pub fn verify_safe_gpu_air(
                 | NodeKind::Select { .. }
                 | NodeKind::GpuThreadId { .. }
                 | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Source { .. }
                 | NodeKind::Zip { .. }
                 | NodeKind::Reduce { .. }
                 | NodeKind::Scan { .. } => {}
@@ -2932,33 +3009,15 @@ pub fn verify_safe_gpu_air(
         }
     }
 
-    // Account for any root `AddrSpace::Shared` buffer params not already sized by `Source`/`FusedPipeline`.
-    for &p in module.region_params(func.root_region) {
-        if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(p)
-            && wg_ptr_accounted.as_slice()[p.index()].is_none()
-        {
-            let bytes = module.shared_tile(p).map_or(256 * elem.byte_width(), |t| t.shared_bytes);
-            add_shared_bytes(&mut shared_memory_bytes, u64::from(bytes), policy.max_shared_bytes)?;
-        }
-        if let Some(AirGpuTy::Tensor { tile: Some(tile), .. }) = module.val_ty(p) {
-            add_shared_bytes(
-                &mut shared_memory_bytes,
-                u64::from(tile.shared_bytes),
-                policy.max_shared_bytes,
-            )?;
-        }
-    }
-
-    if shared_memory_bytes > policy.max_shared_bytes {
-        return Err(GpuAirVerifyError::SharedMemoryLimitExceeded {
-            bytes: shared_memory_bytes,
-            limit: policy.max_shared_bytes,
-        });
-    }
     if fuel_instrumented_loops > 0 && policy.loop_fuel == 0 {
         return Err(GpuAirVerifyError::ZeroLoopFuel);
     }
 
+    let Ok(checked_memory_ops) = u32::try_from(checked_memory_ops) else {
+        return Err(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "GPU AIR memory operation count exceeds certificate width",
+        });
+    };
     let func_idx_u32 = usize_to_u32_sat(func_idx);
     let mut h = Hasher::on(Engine::SCALAR, Mode::Hash);
     h.update(b"blaze.air.gpu.safe.cert.v1");
@@ -2990,27 +3049,43 @@ pub fn verify_safe_gpu_air(
     })
 }
 
-fn add_shared_bytes(total: &mut u32, bytes: u64, limit: u32) -> Result<(), GpuAirVerifyError> {
-    let sum = u64::from(*total)
-        .checked_add(bytes)
-        .ok_or(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit })?;
-    if sum > u64::from(limit) {
-        return Err(GpuAirVerifyError::SharedMemoryLimitExceeded {
-            bytes: u32::try_from(sum).unwrap_or(u32::MAX),
-            limit,
+pub(crate) fn add_shared_bytes(
+    total: &mut u32,
+    bytes: u64,
+    alignment: u32,
+    limit: u32,
+) -> Result<(), GpuAirVerifyError> {
+    if !alignment.is_power_of_two() {
+        return Err(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "GPU AIR shared allocation requires power-of-two scalar alignment",
         });
     }
-    *total = u32::try_from(sum)
-        .map_err(|_| GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit })?;
+    // Round the starting offset in u64 so padding cannot wrap a u32 certificate.
+    let mask = u64::from(alignment - 1);
+    let offset = (u64::from(*total) + mask) & !mask;
+    let sum = offset
+        .checked_add(bytes)
+        .ok_or(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit })?;
+    let Ok(sum) = u32::try_from(sum) else {
+        return Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit });
+    };
+    if sum > limit {
+        return Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: sum, limit });
+    }
+    *total = sum;
     Ok(())
 }
 
-fn output_tile_bytes(module: &AirGpuModule, node: NodeId) -> u64 {
+/// A reused tile must satisfy both input and output alignment, even when a
+/// narrower input occupies more bytes than its wider accumulator.
+fn tile_layout(module: &AirGpuModule, node: NodeId, bytes: u64, alignment: u32) -> (u64, u32) {
     module
         .node_outputs(node)
         .iter()
         .filter_map(|&val| match module.val_ty(val) {
-            Some(AirGpuTy::Tensor { tile: Some(tile), .. }) => Some(u64::from(tile.shared_bytes)),
+            Some(AirGpuTy::Tensor { tile: Some(tile), elem, .. }) => {
+                Some((u64::from(tile.shared_bytes), elem.byte_width()))
+            }
             Some(
                 AirGpuTy::Unit
                 | AirGpuTy::Scalar(_)
@@ -3025,25 +3100,9 @@ fn output_tile_bytes(module: &AirGpuModule, node: NodeId) -> u64 {
             )
             | None => None,
         })
-        .max()
-        .unwrap_or(0)
-}
-
-fn account_shared_pointer(
-    module: &AirGpuModule,
-    val: ValId,
-    len: u32,
-    accounted: &mut [Option<u64>],
-    total: &mut u32,
-    limit: u32,
-) -> Result<(), GpuAirVerifyError> {
-    if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(val) {
-        let bytes = u64::from(len) * u64::from(elem.byte_width());
-        let previous = accounted[val.index()].unwrap_or(0);
-        add_shared_bytes(total, bytes.saturating_sub(previous), limit)?;
-        accounted[val.index()] = Some(bytes.max(previous));
-    }
-    Ok(())
+        .fold((bytes, alignment), |(size, align), (out_size, out_align)| {
+            (size.max(out_size), align.max(out_align))
+        })
 }
 
 fn push_safe_frame(
@@ -3061,7 +3120,9 @@ fn push_safe_frame(
             check_val_pod(module, region, p)?;
         }
     }
-    stack.push(SafeGpuFrame { region, next_node: 0, ctrl_uniformity });
+    stack
+        .try_push(SafeGpuFrame { region, next_node: 0, ctrl_uniformity })
+        .map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
     Ok(())
 }
 
@@ -3073,11 +3134,16 @@ fn check_val_pod(
     let mut ty = module.val_ty(val).ok_or(GpuAirVerifyError::OutOfScopeValue { region, val })?;
     let mut seen = LinearGuard::new(CompactVec::<bool>::new(), |v| v.drop_with(alloc));
     if matches!(ty, AirGpuTy::Tuple { .. }) {
-        seen.resize(module.type_pool.len(), false);
+        seen.try_resize(module.type_pool.len(), false).map_err(GpuAirVerifyError::ScratchAllocation)?;
     }
     let mut stack = [RangeU32::EMPTY; MAX_REGION_DEPTH];
-    let mut depth = 0;
+    let mut depth = 0usize;
     loop {
+        if let AirGpuTy::Ptr { elem, .. } | AirGpuTy::Tensor { elem, .. } = ty {
+            if !elem.is_pod_gpu() {
+                return Err(GpuAirVerifyError::NonPodGpuType { region, val, ty: elem });
+            }
+        }
         if type_elem(ty) == Some(ScalarTy::F64)
             || matches!(
                 ty,
@@ -3089,29 +3155,34 @@ fn check_val_pod(
         }
         if let AirGpuTy::Tuple { fields } = ty {
             checked_range(fields, module.type_pool.len())?;
-            if depth >= MAX_REGION_DEPTH {
-                return Err(GpuAirVerifyError::NestingTooDeep { limit: MAX_REGION_DEPTH });
-            }
-            stack[depth] = fields;
+            *stack.get_mut(depth).ok_or(GpuAirVerifyError::NestingTooDeep {
+                limit: MAX_REGION_DEPTH,
+            })? = fields;
             depth += 1;
         }
         loop {
-            if depth == 0 {
+            let Some(top) = depth.checked_sub(1) else {
                 return Ok(());
-            }
-            let range = &mut stack[depth - 1];
+            };
+            let range = stack.get_mut(top).ok_or(GpuAirVerifyError::NestingTooDeep {
+                limit: MAX_REGION_DEPTH,
+            })?;
             if range.len == 0 {
-                depth -= 1;
+                depth = top;
                 continue;
             }
+            let invalid = GpuAirVerifyError::InvalidTypeOrTable {
+                what: "GPU AIR invalid tuple field in Pod verification",
+            };
             let index = u32_to_usize(range.start);
-            range.start += 1;
+            range.start = range.start.checked_add(1).ok_or(invalid)?;
             range.len -= 1;
-            if seen.as_slice()[index] {
+            let mark = seen.as_mut_slice().get_mut(index).ok_or(invalid)?;
+            if *mark {
                 continue;
             }
-            seen.as_mut_slice()[index] = true;
-            ty = module.type_pool.as_slice()[index];
+            *mark = true;
+            ty = *module.type_pool.as_slice().get(index).ok_or(invalid)?;
             break;
         }
     }
@@ -3173,8 +3244,8 @@ fn static_for_trip_count(
     if e <= s {
         return Some(0);
     }
-    let span = e - s;
-    let iters = (span + st - 1) / st;
+    let span = e.checked_sub(s)?;
+    let iters = span.checked_add(st.checked_sub(1)?)?.checked_div(st)?;
     let max = match module.val_ty(start)?.scalar()? {
         ScalarTy::I32 => i128::from(i32::MAX),
         ScalarTy::U32 => i128::from(u32::MAX),
@@ -3192,11 +3263,149 @@ fn static_for_trip_count(
         | ScalarTy::F64 => return None,
     };
     // Every lowering increments once more before rechecking the loop condition.
-    if s + iters * st > max {
+    if s.checked_add(iters.checked_mul(st)?)? > max {
         return None;
     }
     let Ok(count) = u64::try_from(iters) else {
         return None;
     };
     Some(count)
+}
+
+#[cfg(test)]
+#[test]
+fn constant_tensor_load_checks_logical_extent() {
+    use crate::gpu::{EffectMask, NumericPolicy};
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for index in [5, 6, u32::MAX] {
+            let mut m = AirGpuModule::new();
+            let u = Uniformity::Uniform;
+            let pure = EffectMask::PURE;
+            let read = EffectMask::READ_MEM;
+            let tensor = AirGpuTy::Tensor {
+                elem: ScalarTy::F32,
+                shape: Shape::d2(2, 3),
+                tile: None,
+            };
+            let root = m.create_region(
+                RegionKind::FuncRoot, &[(tensor, u, pure), (AirGpuTy::State, u, pure)],
+            );
+            let buf = m.region_params(root)[0];
+            let state = m.region_params(root)[1];
+            let literal = m.push_node(
+                NodeKind::ConstU32(index), pure, u, NumericPolicy::STRICT, &[(AirGpuTy::U32, u, pure)],
+            );
+            let idx = m.node_outputs(literal)[0];
+            let load = m.push_node(
+                NodeKind::Load { buf, idx, state }, read, u, NumericPolicy::STRICT,
+                &[(AirGpuTy::F32, u, pure), (AirGpuTy::State, u, read)],
+            );
+            m.seal_region(root, &[literal, load], &[]);
+            m.push_func("tensor_load", root, true, [1, 1, 1]);
+            assert_eq!(verify_module(&m).is_ok(), index < 6);
+            m.free();
+        }
+    }
+    counting.assert_empty();
+}
+
+#[cfg(test)]
+#[test]
+fn constant_integer_division_rejects_zero_and_signed_overflow() {
+    use crate::gpu::{EffectMask, NumericPolicy};
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for op in [BinaryOp::Div, BinaryOp::Rem] {
+            for divisor in [0, -1, 1] {
+                let mut m = AirGpuModule::new();
+                let root = m.create_region(RegionKind::FuncRoot, &[]);
+                let u = Uniformity::Uniform;
+                let pure = EffectMask::PURE;
+                let ports = [(AirGpuTy::I64, u, pure)];
+                let a = m.push_node(NodeKind::ConstI64(i64::MIN), pure, u, NumericPolicy::STRICT, &ports);
+                let b = m.push_node(NodeKind::ConstI64(divisor), pure, u, NumericPolicy::STRICT, &ports);
+                let lhs = m.node_outputs(a)[0];
+                let rhs = m.node_outputs(b)[0];
+                let c = m.push_node(
+                    NodeKind::Binary { op, lhs, rhs }, pure, u, NumericPolicy::STRICT, &ports,
+                );
+                m.seal_region(root, &[a, b, c], &[]);
+                m.push_func("division", root, true, [1, 1, 1]);
+                assert_eq!(verify_module(&m).is_ok(), divisor == 1);
+                m.free();
+            }
+        }
+    }
+    counting.assert_empty();
+}
+
+#[cfg(test)]
+#[test]
+fn shared_budget_includes_padding_before_each_allocation() {
+    let mut total = 4;
+    assert!(matches!(
+        add_shared_bytes(&mut total, 8, 8, 15),
+        Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: 16, limit: 15 })
+    ));
+    assert_eq!(total, 4);
+    assert!(add_shared_bytes(&mut total, 8, 8, 16).is_ok());
+    assert_eq!(total, 16);
+    assert!(add_shared_bytes(&mut total, 1, 3, 32).is_err());
+    total = u32::MAX;
+    assert!(add_shared_bytes(&mut total, 8, 8, u32::MAX).is_err());
+    assert_eq!(total, u32::MAX);
+}
+
+#[cfg(test)]
+#[test]
+fn switch_cases_are_unique_at_selector_width() {
+    use crate::gpu::{EffectMask, NumericPolicy, SwitchArm};
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for ty in [AirGpuTy::I32, AirGpuTy::I64] {
+            let mut m = AirGpuModule::new();
+            let uniform = Uniformity::Uniform;
+            let pure = EffectMask::PURE;
+            let root = m.create_region(RegionKind::FuncRoot, &[(ty, uniform, pure)]);
+            let first = m.create_region(RegionKind::SwitchArm, &[]);
+            let second = m.create_region(RegionKind::SwitchArm, &[]);
+            let default_region = m.create_region(RegionKind::SwitchArm, &[]);
+            for region in [first, second, default_region] {
+                m.seal_region(region, &[], &[]);
+            }
+            let arms = m.push_switch_arms(&[
+                SwitchArm { value: u64::MAX, region: first },
+                SwitchArm { value: u64::from(u32::MAX), region: second },
+            ]);
+            let scrutinee = m.region_params(root)[0];
+            let switch = m.push_node(
+                NodeKind::Switch { scrutinee, inputs: RangeU32::EMPTY, arms, default_region },
+                pure, uniform, NumericPolicy::STRICT, &[],
+            );
+            m.seal_region(root, &[switch], &[]);
+            m.push_func("cases", root, true, [1, 1, 1]);
+            if ty == AirGpuTy::I32 {
+                assert!(matches!(
+                    verify_module(&m),
+                    Err(GpuAirVerifyError::TypeMismatch {
+                        what: "Duplicate Switch case at scrutinee width", ..
+                    })
+                ));
+            } else {
+                verify_module(&m).unwrap_or_else(|e| panic!("{}", e.describe()));
+            }
+            m.free();
+        }
+    }
+    counting.assert_empty();
 }

@@ -162,7 +162,7 @@ pub fn head_marks<'n, S: NamesSource<'n>>(names: S, owner: LibKey, name: &str, k
     });
     let written_by = match (first, several, exact) {
         (Some(by), false, _) | (_, true, Some(by)) => by,
-        _ => return Err(MarksLost::NotAMember { owner }),
+        (None, false, _) | (_, true, None) => return Err(MarksLost::NotAMember { owner }),
     };
     member_marks(names, owner, written_by, text)
 }

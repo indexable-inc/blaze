@@ -13,6 +13,7 @@ use bstd::cx::Cx;
 use bstd::io::Io;
 use bstd::test::{Fault, Given, Seeds, seeded};
 
+use crate::TestValue;
 use super::super::{DirStore, FilesError, OnDir, RecordError, RecordPlant};
 use super::super::SEAL_LEN;
 use super::{CrateResults, Kept, Table, Whole, file_of};
@@ -48,7 +49,7 @@ fn list(k: u32) -> Vec<u8> {
         n => {
             let subject = if n == 1 { "env:ONE" } else { "env:OTHER" };
             out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&(subject.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(subject.len()).required("subject length").to_le_bytes());
             out.extend_from_slice(subject.as_bytes());
             out.push(0);
         }
@@ -58,7 +59,8 @@ fn list(k: u32) -> Vec<u8> {
 
 /// Key `k`'s one answer (rule 21): from empty to past two sectors, so a cut can tear a table.
 fn answer(k: u32) -> Vec<u8> {
-    loose((0..(k as usize * 131) % 1400).map(|i| (k as usize * 7 + i * 13 + 1) as u8).collect())
+    let k = usize::try_from(k).required("test key fits usize");
+    loose((0..(k * 131) % 1400).map(|i| (k * 7 + i * 13 + 1).to_le_bytes()[0]).collect())
 }
 
 /// A loose answer ([`super::answer_into`]'s form) that holds `payload`: no token, no
@@ -67,7 +69,7 @@ fn loose(payload: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 12);
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(payload.len()).required("payload length").to_le_bytes());
     out.extend_from_slice(&payload);
     out
 }
@@ -79,7 +81,7 @@ fn rows_are_kept_rows(table: &Table) {
         let k = (0..KEYS).find(|k| key(*k).0[..] == *row.key);
         let Some(k) = k else { panic!("table oracle: row {at} has a key no command kept") };
         assert!(table.list(row.list) == list(k), "table oracle: key {k} read back with another read list");
-        assert!(table.loose_answer(at) == Ok(answer(k)), "table oracle: key {k} read back as other bytes ({} for {})", row.answer.len(), answer(k).len());
+        assert!(table.loose_answer(at, blaze_own::testing::heap().alloc()).as_ref().map(|bytes| bytes.as_slice()) == Ok(answer(k).as_slice()), "table oracle: key {k} read back as other bytes ({} for {})", row.answer.len(), answer(k).len());
     }
 }
 
@@ -119,7 +121,7 @@ fn program(io: &Io, plant: RecordPlant, cuts: bool) -> Result<(), RecordError> {
     assert!(third.keep(&store, &[])? == Kept::Nothing, "table oracle: a keep with no new row wrote");
     let fourth = opened(&store, cuts)?;
     // Oracle (2). A power cut does not return here: the program is killed and started again.
-    assert!(fourth.table().len() == KEYS as usize, "table oracle: a kept table holds {} of {KEYS} rows", fourth.table().len());
+    assert!(fourth.table().len() == usize::try_from(KEYS).required("key count"), "table oracle: a kept table holds {} of {KEYS} rows", fourth.table().len());
     Ok(())
 }
 
@@ -183,22 +185,24 @@ fn body(order: &[u32]) -> Vec<u8> {
     let owned: Vec<(ContentId, Vec<u8>, Vec<u8>)> = order.iter().map(|k| (key(*k), list(*k), answer(*k))).collect();
     let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> = owned.iter().map(|(key, list, answer)| (&key.0[..], &list[..], super::Answer::Loose(&answer[..]))).collect();
     let mut file = file_of(&krate(), None, &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
-    file.truncate(file.len() - SEAL_LEN);
-    file
+    let len = file.len() - SEAL_LEN;
+    file.truncate(len);
+    file.as_slice().to_vec()
 }
 
 /// A fresh folder under the system's temporary one and the store over it.
 fn store_on_disk(name: &str, plant: RecordPlant) -> (std::path::PathBuf, DirStore) {
     let dir = std::env::temp_dir().join(std::format!("blaze-proc-macro-table-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    std::fs::create_dir_all(&dir).required("a temporary folder");
     let (io, root) = super::super::native_world(&dir).unwrap_or_else(|error| panic!("the world over {}: {error}", dir.display()));
     (dir, DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir: root }, plant))
 }
 
 /// Row `k` of the large table: 1.6 MB that no other row holds.
 fn large_answer(k: u32) -> Vec<u8> {
-    loose((0..LARGE_ANSWER).map(|i| (i as u32).wrapping_mul(2_654_435_761).wrapping_add(k.wrapping_mul(40_503)).to_le_bytes()[1]).collect())
+    let len = u32::try_from(LARGE_ANSWER).required("large answer length");
+    loose((0..len).map(|i| i.wrapping_mul(2_654_435_761).wrapping_add(k.wrapping_mul(40_503)).to_le_bytes()[1]).collect())
 }
 
 const LARGE_ROWS: u32 = 72;
@@ -217,7 +221,7 @@ fn large_table(name: &str, plant: RecordPlant) -> Result<(usize, usize), RecordE
         for k in 0..LARGE_ROWS {
             let found = again.table().rows_of(&key(k));
             assert_eq!(found.len(), 1, "row {k} of the large table");
-            assert!(again.table().loose_answer(found.start) == Ok(large_answer(k)), "row {k} of the large table read back as other bytes");
+            assert!(again.table().loose_answer(found.start, blaze_own::testing::heap().alloc()).as_ref().map(|bytes| bytes.as_slice()) == Ok(large_answer(k).as_slice()), "row {k} of the large table read back as other bytes");
         }
         Ok((bytes, again.table().len()))
     };
@@ -232,7 +236,7 @@ fn large_table(name: &str, plant: RecordPlant) -> Result<(usize, usize), RecordE
 #[test]
 fn a_table_of_a_hundred_megabytes_is_kept_and_read_back() {
     let (bytes, rows) = large_table("large", RecordPlant::None).unwrap_or_else(|error| panic!("{error}"));
-    assert!(bytes > 100 << 20 && rows == LARGE_ROWS as usize, "{bytes} bytes, {rows} rows");
+    assert!(bytes > 100 << 20 && rows == usize::try_from(LARGE_ROWS).required("row count"), "{bytes} bytes, {rows} rows");
     std::println!("large table: {rows} rows, {bytes} bytes kept and read back");
 }
 
@@ -254,13 +258,13 @@ fn a_table_is_a_function_of_its_rows_and_finds_each_by_its_key() {
     let bytes = body(&forward);
     assert!(bytes == body(&backward), "two orders of arrival wrote two tables");
     let table = Table::of(Whole { body: bytes.clone() }).unwrap_or_else(|what| panic!("its own body is no table: {what}"));
-    assert_eq!(table.len(), KEYS as usize);
+    assert_eq!(table.len(), usize::try_from(KEYS).required("key count"));
     assert_eq!(table.lists, 3, "the keys' three distinct read lists, each once");
     for k in 0..KEYS {
         let found = table.rows_of(&key(k));
         assert_eq!(found.len(), 1, "key {k}");
         let row = table.row(found.start);
-        assert!(table.loose_answer(found.start) == Ok(answer(k)) && table.list(row.list) == list(k), "key {k} found as another row");
+        assert!(table.loose_answer(found.start, blaze_own::testing::heap().alloc()).as_ref().map(|bytes| bytes.as_slice()) == Ok(answer(k).as_slice()) && table.list(row.list) == list(k), "key {k} found as another row");
     }
     assert!(table.rows_of(&key(KEYS)).is_empty(), "a key never kept was found");
     std::println!("table: {} rows, {} lists, {} bytes; each key found by a binary search", table.len(), table.lists, bytes.len());
@@ -280,7 +284,7 @@ fn a_table_is_a_function_of_its_rows_and_finds_each_by_its_key() {
 fn rich_answer(source: &str) -> Vec<u8> {
     use blaze_expand::{Edition, ProcDiagnostic as D, ProcLevel, Reads, Text, TokenOrigin as O, Transparency};
     let alloc = blaze_own::testing::heap().alloc();
-    let tokens = blaze_expand::lex(source, Edition::E2021, alloc).expect("the source lexes");
+    let tokens = blaze_expand::lex(source, Edition::E2021, alloc).required("the source lexes");
     let mut produced = with alloc = alloc { crate::record::new_produced(tokens, Reads::new_in(alloc)) };
     // Input 3, 4, 5 (stride 1), one made token, the same definition token twice (stride 0),
     // then the rest made: a run of one, a run that steps, a run that stays, a long run.
@@ -308,8 +312,9 @@ fn a_dense_answer_read_back_is_the_answer_that_was_run() {
     let all_run = |upto: usize| {
         let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> = owned[..upto].iter().map(|(key, list, answer)| (&key.0[..], &list[..], super::Answer::Loose(&answer[..]))).collect();
         let mut file = file_of(&krate(), None, &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
-        file.truncate(file.len() - SEAL_LEN);
-        file
+        let len = file.len() - SEAL_LEN;
+        file.truncate(len);
+        file.as_slice().to_vec()
     };
     let both = all_run(2);
     let table = Table::of(Whole { body: both.clone() }).unwrap_or_else(|what| panic!("its own body is no table: {what}"));
@@ -322,14 +327,15 @@ fn a_dense_answer_read_back_is_the_answer_that_was_run() {
         let mut back = Vec::new();
         super::answer_into(&mut back, &produced);
         assert!(back == *answer, "a kept answer read back is not the answer that was run");
-        assert!(table.loose_answer(found.start).as_ref() == Ok(answer), "a kept answer loosened is not the answer that was run");
+        assert!(table.loose_answer(found.start, blaze_own::testing::heap().alloc()).as_ref().map(|bytes| bytes.as_slice()) == Ok(answer.as_slice()), "a kept answer loosened is not the answer that was run");
     }
     // The first row found in a table of its own, the second run now: the same table.
     let first = Table::of(Whole { body: all_run(1) }).unwrap_or_else(|what| panic!("its own body is no table: {what}"));
     let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> =
         vec![(&owned[1].0.0[..], &owned[1].1[..], super::Answer::Loose(&owned[1].2[..])), (first.row(0).key, first.list(first.row(0).list), super::Answer::Kept(first.row(0).answer))];
     let mut mixed = file_of(&krate(), Some(&first.atoms()), &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
-    mixed.truncate(mixed.len() - SEAL_LEN);
-    assert!(mixed == both, "found and run rows wrote another table than the same rows all run");
+    let len = mixed.len() - SEAL_LEN;
+    mixed.truncate(len);
+    assert!(mixed.as_slice() == both.as_slice(), "found and run rows wrote another table than the same rows all run");
     std::println!("table: 2 answers of 3 distinct forms read back; found and run rows wrote one table");
 }

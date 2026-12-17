@@ -122,10 +122,8 @@ pub const fn last_segment(s: &'static str) -> &'static str {
     let mut i = b.len();
     while i >= 2 {
         if b[i - 1] == b':' && b[i - 2] == b':' {
-            return match s.split_at_checked(i) {
-                Some((_, rest)) => rest,
-                None => s,
-            };
+            // An ASCII colon always ends on a UTF-8 boundary.
+            return s.split_at(i).1;
         }
         i -= 1;
     }

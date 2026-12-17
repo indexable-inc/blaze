@@ -16,7 +16,7 @@
 //! stays itself: nothing is reified); else each side's fn pointer (a fn item's with its own
 //! header; a closure's with the Rust ABI and, beside a fn item, that item's safety, else safe:
 //! rustc's `closure_sig_as_fn_ptr_ty` with `b_sig.safety()` / `Safety::Safe`), the two pointers
-//! unified as their least upper bound (regions are erased, so unification is the lub); every
+//! unified after taking the union of their required effects; every
 //! earlier source of the site and the new one record the pointer as their adjustment
 //! (`ReifyFnPointer` or `ClosureFnPointer`). Two pointers that do not unify (another signature,
 //! ABI or safety) are the site's mismatch: nothing else is tried after this case, as in rustc.
@@ -24,11 +24,14 @@
 //! A fn item is reified by the one rule (rules/reify.rs): an intrinsic on either side is
 //! refused by name at its own source, and the site becomes the error type.
 //!
+//! An existing pointer also participates in the effect union, including the pointer produced
+//! by a previous pair of arms. Only items reify, and a safety widening remains a separate step.
+//!
 //! The other direction ([`Machine::lub_earlier_to_new`]; the Reference, "Least upper bound
 //! coercions"; rustc's `try_find_coercion_lub`, "Then try to coerce the previous expressions to
 //! the type of the new one"): when the new source does not coerce to the site's type, every
 //! earlier source coerces to the new source's type instead, each recording the adjustments
-//! (`if c { f } else { p }` with `p: fn(u8)`: `f` reifies, the `if` is `fn(u8)`). Only when no
+//! for ordinary coercions. Only when no
 //! earlier source carries an adjustment of its own, a noop reborrow aside; else the plain lub
 //! (equal types). A noop reborrow (rustc's `try_find_coercion_lub`: "other than noop
 //! reborrows") is a builtin deref and a borrow of the mutability of the source's own reference
@@ -49,19 +52,23 @@
 
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Malformed, Stop};
 use crate::ids::{ExprId, FnPtrHeader, Safety};
 use crate::machine::Machine;
 use crate::rules::reify::Reify;
 use crate::rules::target_feature::Gate;
 use crate::ty::{Cause, Ty, TyView, TypeCtx};
 use crate::world::World;
+use blaze_ty::effect_ty::EffectSet;
+
+fn joined_effects(a: Option<EffectSet>, b: Option<EffectSet>) -> EffectSet {
+    a.unwrap_or(EffectSet::HOST_ALL).union(b.unwrap_or(EffectSet::HOST_ALL))
+}
 
 /// What [`Machine::fn_lub`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FnLub {
-    /// One side is neither a fn item nor a closure that captures nothing: the site goes on to
-    /// its plain coercions.
+    /// The site goes on to its plain coercions.
     NotFns,
     /// The site's type is now this (the merged type itself, or the fn pointer both reify to).
     Merged(Ty),
@@ -93,6 +100,35 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// The fn-item case of the lub of `merged` (the site's type so far) and `ty` (source `e`'s
     /// type) at site `site`; the module doc says the order.
     pub(crate) fn fn_lub(&mut self, site: u32, e: ExprId, merged: Ty, ty: Ty) -> Result<FnLub, Stop> {
+        let merged = self.ty.shallow_resolve(merged);
+        let ty = self.ty.shallow_resolve(ty);
+        if let Some(a) = self.ty.fn_ptr_header(merged) {
+            if let Some(b) = self.ty.fn_ptr_header(ty) {
+                if b.is_unsafe() && !a.is_unsafe() {
+                    return self.pointer_lub(site, None, ty, merged);
+                }
+                return self.pointer_lub(site, Some(e), merged, ty);
+            }
+            if matches!(self.view(ty), TyView::FnDef(..)) {
+                return self.pointer_lub(site, Some(e), merged, ty);
+            }
+            return Ok(FnLub::NotFns);
+        }
+        if self.ty.fn_ptr_header(ty).is_some() {
+            #[cfg(test)]
+            if self.plant == crate::machine::Plant::LubEarlierOff {
+                return Ok(FnLub::NotFns);
+            }
+            if matches!(self.view(merged), TyView::FnDef(..)) {
+                return self.pointer_lub(site, None, ty, merged);
+            }
+            return Ok(FnLub::NotFns);
+        }
+        // Repeated uses of the same closure keep its type even when it captures.
+        // Avoid a body-sized capture walk per arm before discovering that identity.
+        if merged == ty && matches!(self.view(merged), TyView::Closure(..) | TyView::FnDef(..)) {
+            return Ok(FnLub::Merged(merged));
+        }
         let Some(a) = self.fn_side(merged)? else { return Ok(FnLub::NotFns) };
         let Some(b) = self.fn_side(ty)? else { return Ok(FnLub::NotFns) };
         if self.commit_if(|m| Ok::<_, Stop>(if m.unify(merged, ty)? { Some(()) } else { None }))?.is_some() {
@@ -100,7 +136,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let cause = Cause::Expr(e);
         // The site's side is named at its first source, the new side at `e`.
-        let cause_a = Cause::Expr(self.first_source(site).unwrap_or(e));
+        let first = self.checked_coerce_site(site)?.first_source;
+        let cause_a = Cause::Expr(self.lub_source(first)?.0);
         let (pa, ga) = match self.side_ptr(merged, a, b, cause_a)? {
             Reify::Ptr { ty, gated, .. } => (ty, gated),
             Reify::NoSig => return Ok(FnLub::Mismatch),
@@ -110,6 +147,15 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             Reify::Ptr { ty, gated, .. } => (ty, gated),
             Reify::NoSig => return Ok(FnLub::Mismatch),
             Reify::Refused => return Ok(FnLub::Merged(self.common.err)),
+        };
+        // Both branches flow into the same pointer. A still-latent closure
+        // or an unmarked item carries the ordinary host pointer budget.
+        let (ea, eb) = (self.ty.declared_fn_effects(pa), self.ty.declared_fn_effects(pb));
+        let (pa, pb) = if ea != eb {
+            let joined = joined_effects(ea, eb);
+            (self.ty.with_fn_effects(pa, joined)?, self.ty.with_fn_effects(pb, joined)?)
+        } else {
+            (pa, pb)
         };
         if self.commit_if(|m| Ok::<_, Stop>(if m.unify(pa, pb)? { Some(()) } else { None }))?.is_none() {
             // One side a gated `#[target_feature]` fn, the other safe, and nothing else apart:
@@ -129,9 +175,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // Every earlier source of this site had the merged type with no adjustment of its own
         // (a `!` source keeps its `NeverToAny` and is not listed: rustc's `apply_adjustments`
         // keeps a `NeverToAny`); each now reifies to the pointer.
-        let mut cur = self.coerce_many[site as usize].first_source;
+        let mut cur = first;
         while cur != u32::MAX {
-            let (src, next) = self.coerce_sources[cur as usize];
+            let (src, next) = self.lub_source(cur)?;
             self.adjust.push((src, ka, pa));
             cur = next;
         }
@@ -139,19 +185,77 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         Ok(FnLub::Merged(pa))
     }
 
+    /// Widen an existing pointer's effects before checking the other signature. `source`
+    /// names the new arm when it converts, or is absent when earlier arms convert together.
+    fn pointer_lub(&mut self, site: u32, source: Option<ExprId>, ptr: Ty, other: Ty) -> Result<FnLub, Stop> {
+        let first = self.checked_coerce_site(site)?.first_source;
+        let at = match source {
+            Some(e) => e,
+            None => self.lub_source(first)?.0,
+        };
+        let item = self.view(other);
+        let src = if let TyView::FnDef(k, args) = item {
+            match self.reify_fn_item(other, k, args, Cause::Expr(at))? {
+                Reify::Ptr { ty, gated, .. } => {
+                    if gated && matches!(self.view(ptr), TyView::FnPtr(_, h) if h.safety == Safety::Safe) {
+                        self.diag(DiagCode::TargetFeatureToSafeFnPointer, At::Expr(at), About::types(ptr, other));
+                        return Ok(FnLub::Merged(self.common.err));
+                    }
+                    ty
+                }
+                Reify::NoSig => return Ok(FnLub::Mismatch),
+                Reify::Refused => return Ok(FnLub::Merged(self.common.err)),
+            }
+        } else {
+            other
+        };
+        let (Some(a), Some(b)) = (self.ty.fn_ptr_header(ptr), self.ty.fn_ptr_header(src)) else {
+            return Ok(FnLub::Mismatch);
+        };
+        let (ea, eb) = (a.declared_effects(), b.declared_effects());
+        let joined = joined_effects(ea, eb);
+        let target = if ea == eb || ea == Some(joined) {
+            ptr
+        } else {
+            self.ty.with_fn_effects(ptr, joined)?
+        };
+        if !self.coerce(None, src, target, false)? {
+            return Ok(FnLub::Mismatch);
+        }
+        let widen = a.is_unsafe() && !b.is_unsafe();
+        let reify = matches!(item, TyView::FnDef(..));
+        if reify || widen {
+            let record = |m: &mut Self, e| {
+                if reify {
+                    m.adjust.push((e, AdjustKind::ReifyFnPointer, if widen { src } else { target }));
+                }
+                if widen {
+                    m.adjust.push((e, AdjustKind::UnsafeFnPointer, target));
+                }
+            };
+            if let Some(e) = source {
+                record(self, e);
+            } else {
+                let mut cur = first;
+                while cur != u32::MAX {
+                    let (e, next) = self.lub_source(cur)?;
+                    record(self, e);
+                    cur = next;
+                }
+            }
+        }
+        Ok(FnLub::Merged(target))
+    }
+
     /// `t` as a side of the lub: a fn item, or a closure that captures nothing; else `None`.
     fn fn_side(&mut self, t: Ty) -> Result<Option<Side>, Stop> {
-        match self.view(t) {
-            TyView::FnDef(k, args) => Ok(Some(Side::Item(k, args))),
-            TyView::Closure(c, sig) => {
-                let TyView::FnPtr(l, _) = self.view(sig) else { return Ok(None) };
-                if !self.captures_nothing(c)? {
-                    return Ok(None);
-                }
-                Ok(Some(Side::Closure(l)))
-            }
-            _ => Ok(None),
+        let head = self.view(t);
+        if let TyView::FnDef(k, args) = head {
+            return Ok(Some(Side::Item(k, args)));
         }
+        let TyView::Closure(c, sig) = head else { return Ok(None) };
+        let TyView::FnPtr(l, _) = self.view(sig) else { return Ok(None) };
+        Ok(self.can_reify_closure(c)?.then_some(Side::Closure(l)))
     }
 
     /// The fn pointer `side` (of type `t`) reifies to beside `other`: a fn item by the one rule
@@ -184,48 +288,44 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
     }
 
-    /// The first source of site `site` that is listed (not `!`), if any.
-    fn first_source(&self, site: u32) -> Option<ExprId> {
-        let head = self.coerce_many[site as usize].first_source;
-        (head != u32::MAX).then(|| self.coerce_sources[head as usize].0)
+    /// Ordinary sources are appended in order. Reject cycles before replaying adjustments.
+    fn lub_source(&self, index: u32) -> Result<(ExprId, u32), CheckError> {
+        let (src, next) = self.checked_coerce_source(index)?;
+        if next <= index {
+            return Err(CheckError::Malformed(Malformed::List { column: "coerce_sources", start: index, len: 1 }));
+        }
+        Ok((src, next))
     }
 
     /// Whether the `unsafe` fn pointer `gated` would unify with `other` were it safe (asked in a
     /// probe: nothing bound).
     fn only_safety_apart(&mut self, gated: Ty, other: Ty) -> Result<bool, Stop> {
         let TyView::FnPtr(l, h) = self.view(gated) else { return Ok(false) };
-        let safe = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: Safety::Safe, ..h }))?;
+        let safe = self.ty.rebuild_view(gated, TyView::FnPtr(l, FnPtrHeader { safety: Safety::Safe, ..h }))?;
         self.probe(|m| m.unify(safe, other))
     }
 
     /// Earlier source `src`'s adjustments so far (the module doc): none, a noop reborrow (its
     /// two rows), or any other. O(1) via `AdjustLog::rows_rev`.
     fn earlier_adjust(&mut self, src: ExprId) -> Result<Earlier, Stop> {
-        let mut rev_rows = [0usize; 2];
-        let mut n = 0usize;
-        for i in self.adjust.rows_rev(src) {
-            if n == 2 {
-                return Ok(Earlier::Other);
-            }
-            rev_rows[n] = i;
-            n += 1;
+        let mut rows = self.adjust.rows_rev(src);
+        let Some(r1) = rows.next() else { return Ok(Earlier::Plain) };
+        let Some(r0) = rows.next() else { return Ok(Earlier::Other) };
+        if rows.next().is_some() {
+            return Ok(Earlier::Other);
         }
-        match n {
-            0 => return Ok(Earlier::Plain),
-            2 => {}
-            _ => return Ok(Earlier::Other),
-        }
-        // `rows_rev` yields most recent first, so `rev_rows[1]` is the earlier row (Deref)
-        // and `rev_rows[0]` is the later row (Borrow).
-        let (r0, r1) = (rev_rows[1], rev_rows[0]);
         let ks = self.adjust.column::<1>();
-        let (k0, k1) = (ks[r0], ks[r1]);
+        let (Some(&k0), Some(&k1)) = (ks.get(r0), ks.get(r1)) else {
+            return Err(CheckError::Malformed(Malformed::Expr(src)).into());
+        };
         let AdjustKind::Deref { overloaded: None } = k0 else { return Ok(Earlier::Other) };
         let AdjustKind::Borrow { mutbl, raw: false, .. } = k1 else { return Ok(Earlier::Other) };
-        let own = self.ty.shallow_resolve(self.expr_ty[src.ix()]);
-        Ok(match self.view(own) {
-            TyView::Ref(m, _) if m == mutbl => Earlier::Reborrow(r0, r1),
-            _ => Earlier::Other,
+        let source_ty = self.checked_expr_ty(src)?;
+        let own = self.ty.shallow_resolve(source_ty);
+        Ok(if matches!(self.view(own), TyView::Ref(m, _) if m == mutbl) {
+            Earlier::Reborrow(r0, r1)
+        } else {
+            Earlier::Other
         })
     }
 
@@ -244,9 +344,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let reborrow_on = true;
         let mut first = None;
         let mut reborrows = false;
-        let mut cur = self.coerce_many[site as usize].first_source;
+        let cm = self.checked_coerce_site(site)?;
+        let mut cur = cm.first_source;
+        let mut expressions = 0;
         while cur != u32::MAX {
-            let (src, next) = self.coerce_sources[cur as usize];
+            let (src, next) = self.lub_source(cur)?;
+            expressions += 1;
             match self.earlier_adjust(src)? {
                 Earlier::Plain => {}
                 Earlier::Reborrow(..) if reborrow_on => reborrows = true,
@@ -256,6 +359,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 first = Some(src);
             }
             cur = next;
+        }
+        // A bare break/return contributes a forced unit but has no value expression
+        // to adjust. Never widen only the explicit sources (e.g. () to () | bool).
+        // Diverging sources are absent from both counts.
+        if expressions != cm.pushed {
+            return Ok(None);
         }
         let Some(first) = first else { return Ok(None) };
         if self.is_err(merged) || self.is_never(merged) || self.is_ty_var(merged) || self.is_ty_var(ty) {
@@ -267,38 +376,40 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 return Ok(None);
             }
             // A reborrow is replaced only by adjustments that begin with its own deref.
-            if reborrows
-                && (m.adj_scratch.len() < 2
-                    || !matches!(m.adj_scratch[0].0, AdjustKind::Deref { overloaded: None }))
+            if reborrows && !matches!(
+                m.deferred.adj_scratch.as_slice(),
+                [(AdjustKind::Deref { overloaded: None }, _), _, ..]
+            )
             {
                 return Ok(None);
             }
             Ok::<_, Stop>(Some(()))
         })?;
         if got.is_none() {
-            self.adj_scratch.clear();
+            self.deferred.value_mut().adj_scratch.clear();
             return Ok(None);
         }
-        let n = self.adj_scratch.len();
-        let mut cur = self.coerce_many[site as usize].first_source;
+        let mut cur = self.checked_coerce_site(site)?.first_source;
         while cur != u32::MAX {
-            let (src, next) = self.coerce_sources[cur as usize];
-            let mut from = 0;
-            if let Earlier::Reborrow(d, b) = self.earlier_adjust(src)? {
+            let (src, next) = self.lub_source(cur)?;
+            let earlier = self.earlier_adjust(src)?;
+            let mut adjustments = self.deferred.adj_scratch.iter().copied();
+            if let Earlier::Reborrow(d, b) = earlier {
                 // The two rows are overwritten in place (the module doc says why that is sound).
-                let (k0, t0) = self.adj_scratch[0];
-                let (k1, t1) = self.adj_scratch[1];
+                let (Some((k0, t0)), Some((k1, t1))) = (adjustments.next(), adjustments.next()) else {
+                    return Err(CheckError::Malformed(Malformed::List {
+                        column: "adj_scratch", start: 0, len: 2,
+                    }).into());
+                };
                 self.adjust.set_kind_ty(d, k0, t0);
                 self.adjust.set_kind_ty(b, k1, t1);
-                from = 2;
             }
-            for j in from..n {
-                let (kind, target) = self.adj_scratch[j];
+            for (kind, target) in adjustments {
                 self.adjust.push((src, kind, target));
             }
             cur = next;
         }
-        self.adj_scratch.clear();
+        self.deferred.value_mut().adj_scratch.clear();
         Ok(Some(ty))
     }
 
@@ -324,9 +435,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return Ok(None);
         }
         if ua < target_u {
-            let mut cur = self.coerce_many[site as usize].first_source;
+            let mut cur = self.checked_coerce_site(site)?.first_source;
             while cur != u32::MAX {
-                let (src, next) = self.coerce_sources[cur as usize];
+                let (src, next) = self.lub_source(cur)?;
                 self.adjust.push((src, AdjustKind::UniformityWiden, target_ty));
                 cur = next;
             }
@@ -340,25 +451,71 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec;
-
     use crate::columns::AdjustKind;
     use crate::fixture::{Bb, Fx, show};
     use crate::ids::{ExprId, FnPtrHeader, ItemKey, Mutbl, UintTy};
     use crate::infer::InferCtx;
     use crate::portable::PNode;
 
-    fn run_check(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> crate::Checked<'static> {
+    #[test]
+    fn pointer_and_item_effect_joins_ignore_arm_order() -> Result<(), crate::error::Stop> {
+        use crate::machine::{Machine, Plant, Source};
+        use crate::ty::{Ty, TyView};
+        use crate::world::Reads;
+        use blaze_ty::effect_ty::{EffectRow, EffectSet};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let unit = fx.unit();
+        let noop = fx.func("noop", 0, &[], unit, [].into());
+        let read = fx.func("read", 0, &[], unit, [].into());
+        let send = fx.func("send", 0, &[], unit, [].into());
+        fx.set_effect_row(noop, EffectRow::PURE);
+        fx.set_effect_row(read, EffectRow::concrete(EffectSet::BLOCK));
+        fx.set_effect_row(send, EffectRow::concrete(EffectSet::SUSPEND));
+        fx.finish();
+        let mut body = Bb::new();
+        let arms = [body.bool(), body.bool(), body.bool()];
+        let root = body.bool();
+        let mut cx = InferCtx::new_in(alloc);
+        let tys = &mut cx.terms.cx.tys;
+        let io = tys.mk_ty_list(&[blaze_ty::Ty::UNIT]);
+        let mut ptr = |effects| Ty(tys.fn_ptr(io, blaze_ty::FnHeader::RUST.with_effects(effects)).node().bits());
+        let pure = ptr(EffectSet::PURE);
+        let block = ptr(EffectSet::BLOCK);
+        let suspend = ptr(EffectSet::SUSPEND);
+        let expected = ptr(EffectSet::BLOCK.union(EffectSet::SUSPEND));
+        let mut m = Machine::new_in(body.view(noop, root), Reads::new_in(&fx, alloc), &mut cx, Plant::None, alloc)?;
+        let args = m.mk_list(&[])?;
+        let f = m.mk(TyView::FnDef(noop, args))?;
+        let g = m.mk(TyView::FnDef(read, args))?;
+        let h = m.mk(TyView::FnDef(send, args))?;
+        for [a, b, c] in [[f, g, h], [pure, g, h], [f, block, suspend], [pure, block, suspend]] {
+            for order in [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {
+                let hint = m.fresh()?;
+                let site = m.new_coerce_many(hint)?;
+                for (arm, ty) in arms.into_iter().zip(order) {
+                    m.coerce_many_push(site, Source::Expr(arm), ty)?;
+                }
+                assert_eq!(m.coerce_many_complete(site)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    fn run_check(
+        fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId,
+    ) -> Result<crate::Checked<'static>, crate::error::CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
-        match crate::check_with(&b.view(owner, root), fx, &mut cx, &crate::world::Needs::new_in(alloc), crate::machine::Plant::None, alloc).expect("check") {
-            crate::Outcome::Done(c) => c,
+        match crate::check_with(&b.view(owner, root), fx, &mut cx, &crate::world::Needs::new_in(alloc), crate::machine::Plant::None, alloc)? {
+            crate::Outcome::Done(c) => Ok(c),
             crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
         }
     }
 
     #[test]
-    fn large_match_and_array_200_coercible_arms_are_deterministic() {
+    fn large_match_and_array_200_coercible_arms_are_deterministic() -> Result<(), crate::error::CheckError> {
         const ARMS: usize = 200;
         let mut fx = Fx::new();
         let u8_ = fx.ty(PNode::Uint(UintTy::U8));
@@ -371,9 +528,9 @@ mod tests {
         let slice = fx.ty(PNode::Slice(u8_));
         let r_arr = fx.r(Mutbl::Mut, arr);
         let r_slice = fx.r(Mutbl::Mut, slice);
-        fx.func("f_a", 0, &[u8_], u8_, Vec::new());
-        fx.func("f_b", 0, &[u8_], u8_, Vec::new());
-        let main = fx.func("main", 0, &[fn_ptr, r_arr, r_slice], unit, Vec::new());
+        fx.func("f_a", 0, &[u8_], u8_, [].into());
+        fx.func("f_b", 0, &[u8_], u8_, [].into());
+        let main = fx.func("main", 0, &[fn_ptr, r_arr, r_slice], unit, [].into());
         fx.finish();
 
         let mut b = Bb::new();
@@ -383,24 +540,20 @@ mod tests {
 
         // 1. 200-arm match: 199 arms of `f_a`, last arm `f_b` -> all 200 reify via `fn_lub`.
         let scr1 = b.bool();
-        let mut match_arms = Vec::with_capacity(ARMS);
-        let mut match_exprs = Vec::with_capacity(ARMS);
-        for i in 0..ARMS {
+        let match_arms: [_; ARMS] = core::array::from_fn(|i| {
             let pat = b.wild();
             let arm = b.path(&[if i + 1 < ARMS { "f_a" } else { "f_b" }]);
-            match_arms.push((pat, arm));
-            match_exprs.push(arm);
-        }
+            (pat, arm)
+        });
         let m1 = b.match_(scr1, &match_arms);
         let f1 = b.bind("f1");
         let s1 = b.let_(f1, None, m1);
 
         // 2. 200-element array: 199 elements of `f_a`, last element `p_fn: fn(u8) -> u8`
-        //    -> all 199 earlier elements reify via `lub_earlier_to_new`.
-        let mut arr_elems = Vec::with_capacity(ARMS);
-        for i in 0..ARMS {
-            arr_elems.push(if i + 1 < ARMS { b.path(&["f_a"]) } else { b.local(p_fn) });
-        }
+        //    -> all 199 earlier elements reify via `pointer_lub`.
+        let arr_elems: [_; ARMS] = core::array::from_fn(|i| {
+            if i + 1 < ARMS { b.path(&["f_a"]) } else { b.local(p_fn) }
+        });
         let arr_expr = b.array(&arr_elems);
         let f2 = b.bind("f2");
         let s2 = b.let_(f2, None, arr_expr);
@@ -409,21 +562,18 @@ mod tests {
         //    on arms 1..199), last arm `p_slice: &mut [u8]` -> earlier reborrows overwritten
         //    in place and unsized via `lub_earlier_to_new` + `AdjustLog`.
         let scr2 = b.bool();
-        let mut reborrow_arms = Vec::with_capacity(ARMS);
-        let mut reborrow_exprs = Vec::with_capacity(ARMS);
-        for i in 0..ARMS {
+        let reborrow_arms: [_; ARMS] = core::array::from_fn(|i| {
             let pat = b.wild();
             let arm = b.local(if i + 1 < ARMS { p_arr } else { p_slice });
-            reborrow_arms.push((pat, arm));
-            reborrow_exprs.push(arm);
-        }
+            (pat, arm)
+        });
         let m2 = b.match_(scr2, &reborrow_arms);
         let f3 = b.bind("f3");
         let s3 = b.let_(f3, None, m2);
 
         let root = b.block(&[s1, s2, s3], None);
-        let c1 = run_check(&fx, &b, main, root);
-        let c2 = run_check(&fx, &b, main, root);
+        let c1 = run_check(&fx, &b, main, root)?;
+        let c2 = run_check(&fx, &b, main, root)?;
         assert!(c1.diags.is_empty(), "expected no diags, got {:?}", c1.diags);
         assert_eq!(show(&fx, c1.types.view(), c1.local_ty[f1.ix()]), "fn(u8) -> u8");
         assert_eq!(show(&fx, c1.types.view(), c1.local_ty[f3.ix()]), "&mut [u8]");
@@ -433,7 +583,7 @@ mod tests {
         for i in 0..c1.adjusts.len() {
             let e = c1.adjusts.column::<0>()[i];
             let k = c1.adjusts.column::<1>()[i];
-            if match_exprs.contains(&e) && k == AdjustKind::ReifyFnPointer {
+            if match_arms.iter().any(|&(_, arm)| arm == e) && k == AdjustKind::ReifyFnPointer {
                 m1_reified += 1;
             }
         }
@@ -441,23 +591,20 @@ mod tests {
 
         // Every earlier arm in `m2` (0..199) has exactly 3 adjustments: Deref, Borrow(Mut), Unsize
         // (noop reborrows replaced in place, never stacked).
-        for &arm in &reborrow_exprs[..ARMS - 1] {
-            let kinds: Vec<AdjustKind> = (0..c1.adjusts.len())
+        for &(_, arm) in reborrow_arms.iter().take(ARMS - 1) {
+            let kinds = (0..c1.adjusts.len())
                 .filter(|&i| c1.adjusts.column::<0>()[i] == arm)
-                .map(|i| c1.adjusts.column::<1>()[i])
-                .collect();
-            assert_eq!(
-                kinds,
-                std::vec![
-                    AdjustKind::Deref { overloaded: None },
-                    AdjustKind::Borrow { mutbl: Mutbl::Mut, two_phase: false, raw: false },
-                    AdjustKind::Unsize,
-                ],
-            );
+                .map(|i| c1.adjusts.column::<1>()[i]);
+            assert!(kinds.eq([
+                AdjustKind::Deref { overloaded: None },
+                AdjustKind::Borrow { mutbl: Mutbl::Mut, two_phase: false, raw: false },
+                AdjustKind::Unsize,
+            ]), "unexpected reborrow adjustments for {arm:?}");
         }
 
         // Exact determinism across independent runs.
         assert_eq!(c1.adjusts.column::<0>(), c2.adjusts.column::<0>());
         assert_eq!(c1.adjusts.column::<1>(), c2.adjusts.column::<1>());
+        Ok(())
     }
 }

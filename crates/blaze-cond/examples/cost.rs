@@ -14,6 +14,7 @@
 //! (b) Operations a second on random conditions over 32 variables (each an `or` of four
 //! random three-literal cubes).
 
+#![forbid(unsafe_code)]
 #![feature(macro_attr)]
 
 use core::{hint::black_box, time::Duration};
@@ -173,13 +174,30 @@ fn predicates<'t>(text: &'t str, out: &mut CompactVec<(&'t str, bool)>) using al
 }
 
 /// The time from `from` to now on the monotonic clock.
-fn since(clock: &Clock, from: Instant) -> Duration {
-    clock.now().since(from).expect("the monotonic clock does not go back")
+fn since(clock: &Clock, from: Instant) -> Result<Duration, Error> {
+    clock.now().since(from).ok_or_else(|| Error::new("monotonic clock moved backwards"))
+}
+
+/// Converts a `u64` count to `f64` without numeric `as` casts.
+fn u64_f64(value: u64) -> f64 {
+    let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
+    let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+/// Converts a `usize` count to `f64` without numeric `as` casts.
+fn usize_f64(value: usize) -> f64 {
+    u64_f64(u64::try_from(value).unwrap_or(u64::MAX))
+}
+
+/// Elapsed nanoseconds as `f64` without numeric `as` casts.
+fn duration_ns(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1e9
 }
 
 /// Nanoseconds from `start` to now, a `n`th each.
-fn ns(clock: &Clock, start: Instant, n: usize) -> f64 {
-    since(clock, start).as_nanos() as f64 / n.max(1) as f64
+fn ns(clock: &Clock, start: Instant, n: usize) -> Result<f64, Error> {
+    Ok(duration_ns(since(clock, start)?) / usize_f64(n.max(1)))
 }
 
 fn measure(cx: &Cx, out: &Out, clock: &Clock, src: &Dir<ReadOnly>, path: &str, mem: &Mem) -> Result<(), Error> {
@@ -199,7 +217,7 @@ using alloc: Alloc<'_>
     let mut exprs = guarded(CompactVec::<Expr<'_, '_>>::new());
     let mut preds = guarded(CompactVec::<(&str, bool)>::new());
     predicates(text, &mut preds);
-    let mut unparsed = 0;
+    let mut unparsed = 0usize;
     for &(pred, attr) in preds.iter() {
         let parsed = if attr { cfg::parse_prefix(arena, pred).map(|(e, _)| e) } else { cfg::parse(arena, pred) };
         match parsed {
@@ -212,7 +230,7 @@ using alloc: Alloc<'_>
     let mut atoms = guarded(CompactVec::<Atom<'static>>::with_capacity(14));
     for row in TARGETS {
         atoms_of(row, &mut atoms);
-        b.target(arena, row.0, atoms.as_slice()).unwrap();
+        b.target(arena, row.0, atoms.as_slice())?;
     }
     let mut features = guarded(CompactVec::<&str>::new());
     let mut switches = guarded(CompactVec::<(&str, Option<&str>)>::new());
@@ -234,14 +252,14 @@ using alloc: Alloc<'_>
     sort_unique(&mut switches);
     sort_unique(&mut target_named);
     for f in features.iter() {
-        b.feature(arena, "krate", f).unwrap();
+        b.feature(arena, "krate", f)?;
     }
     for &(name, value) in switches.iter() {
-        b.switch(arena, Atom { name, value }).unwrap();
+        b.switch(arena, Atom { name, value })?;
     }
-    let space: Space<'_> = b.build(arena).unwrap();
-    let mut bdd = Bdd::new_in(arena, space.len(), Limits { nodes: 1 << 22, cache_bits: 16 }).unwrap();
-    let valid = space.valid_in(arena, &mut bdd).unwrap();
+    let space: Space<'_> = b.build(arena)?;
+    let mut bdd = Bdd::new_in(arena, space.len(), Limits { nodes: 1 << 22, cache_bits: 16 })?;
+    let valid = space.valid_in(arena, &mut bdd)?;
     let valid_nodes = bdd.nodes();
     let before = bdd.stats();
 
@@ -250,25 +268,23 @@ using alloc: Alloc<'_>
     let start = clock.now();
     let mut conds = guarded(CompactVec::<Cond>::with_capacity(exprs.len()));
     for e in exprs.iter() {
-        let c = cfg::lower(arena, e, &space, "krate", &mut bdd, &mut absent).unwrap();
+        let c = cfg::lower(arena, e, &space, "krate", &mut bdd, &mut absent)?;
         conds.push(c);
     }
-    let lower_ns = ns(clock, start, exprs.len());
+    let lower_ns = ns(clock, start, exprs.len())?;
     let after = bdd.stats();
-    let steps = (after.steps - before.steps) as usize;
-    let hits = (after.hits - before.hits) as usize;
-    let step_ns = ns(clock, start, steps + hits);
+    let steps = after.steps - before.steps;
+    let hits = after.hits - before.hits;
+    let step_ns = duration_ns(since(clock, start)?) / u64_f64((steps + hits).max(1));
 
     let mut distinct = conds;
     sort_unique(&mut distinct);
     // The scope record's read list: the union of its entries' supports.
-    let mut union = Cond::FALSE;
     let mut support = guarded(CompactVec::<Var>::new());
     let mut read = guarded(CompactVec::<u16>::new());
     for &c in distinct.iter() {
-        bdd.support(arena, c, &mut support).unwrap();
+        bdd.support(arena, c, &mut support)?;
         read.extend_from_iter(support.iter().map(|v| v.index()));
-        union = bdd.or(arena, union, c).unwrap();
     }
     sort_unique(&mut read);
 
@@ -279,38 +295,38 @@ using alloc: Alloc<'_>
     let mut blobs = guarded(CompactVec::<&[u8]>::new());
     let start = clock.now();
     for &c in distinct.iter() {
-        export(arena, &mut bdd, &space, c, &mut bytes).unwrap();
+        export(arena, &mut bdd, &space, c, &mut bytes)?;
         total += bytes.len();
         most = most.max(bytes.len());
         let blob: &[u8] = arena.put_slice(bytes.as_slice());
         blobs.push(blob);
     }
-    let export_ns = ns(clock, start, distinct.len());
-    let mut fresh = Bdd::new_in(arena, space.len(), Limits { nodes: 1 << 22, cache_bits: 16 }).unwrap();
+    let export_ns = ns(clock, start, distinct.len())?;
+    let mut fresh = Bdd::new_in(arena, space.len(), Limits { nodes: 1 << 22, cache_bits: 16 })?;
     let start = clock.now();
     for &blob in blobs.iter() {
-        black_box(import(arena, &mut fresh, &space, blob).unwrap());
+        black_box(import(arena, &mut fresh, &space, blob)?);
     }
-    let import_ns = ns(clock, start, blobs.len());
+    let import_ns = ns(clock, start, blobs.len())?;
 
     // Keep every source, rotating a bounded window over destinations. Up to
     // 256 conditions this still measures every ordered pair, including self.
     let width = distinct.len().min(256);
-    let pairs = distinct.len() * width;
+    let pairs = distinct.len().checked_mul(width).ok_or_else(|| Error::new("too many condition pairs"))?;
     let start = clock.now();
     let mut implied = 0usize;
     for (i, &a) in distinct.iter().enumerate() {
         for &b in distinct[i..].iter().chain(&distinct[..i]).take(width) {
-            implied += bdd.implies(arena, a, b).unwrap() as usize;
+            implied += usize::from(bdd.implies(arena, a, b)?);
         }
     }
-    let implies_ns = ns(clock, start, pairs);
+    let implies_ns = ns(clock, start, pairs)?;
     let start = clock.now();
     let mut possible = 0usize;
     for &c in distinct.iter() {
-        possible += !bdd.disjoint(arena, c, valid).unwrap() as usize;
+        possible += usize::from(!bdd.disjoint(arena, c, valid)?);
     }
-    let feasible_ns = ns(clock, start, distinct.len());
+    let feasible_ns = ns(clock, start, distinct.len())?;
 
     // The longest condition, printed within valid.
     let mut cover = Cover::new();
@@ -319,16 +335,16 @@ using alloc: Alloc<'_>
     let mut print_ns = 0f64;
     let start = clock.now();
     for &c in distinct.iter() {
-        let lo = bdd.and(arena, c, valid).unwrap();
-        let hi = bdd.or(arena, c, valid.not()).unwrap();
-        cover.compute(arena, &mut bdd, lo, hi, 1 << 20).unwrap();
+        let lo = bdd.and(arena, c, valid)?;
+        let hi = bdd.or(arena, c, valid.not())?;
+        cover.compute(arena, &mut bdd, lo, hi, 1 << 20)?;
         printed.truncate(0);
-        cover.write_cfg(&space, "krate", &mut Writer(&mut printed, alloc)).unwrap();
+        cover.write_cfg(&space, "krate", &mut Writer(&mut printed, alloc))?;
         if printed.len() > widest.len() {
             blaze_own::swap_linear(&mut widest, &mut printed);
         }
     }
-    print_ns += ns(clock, start, distinct.len());
+    print_ns += ns(clock, start, distinct.len())?;
 
     out.line(cx, format_args!("{short} ({path})"))?;
     out.line(
@@ -372,7 +388,7 @@ using alloc: Alloc<'_>
             bdd.nodes(),
             valid_nodes,
             bdd.bytes() / 1024,
-            total as f64 / distinct.len().max(1) as f64,
+            usize_f64(total) / usize_f64(distinct.len().max(1)),
             most
         ),
     )?;
@@ -408,8 +424,8 @@ fn random(cx: &Cx, out: &Out, clock: &Clock, mem: &Mem) -> Result<(), Error> {
 fn random_in(cx: &Cx, out: &Out, clock: &Clock, arena: Arena<'_>) -> Result<(), Error>
 using alloc: Alloc<'_>
 {
-    const VARS: usize = 32;
-    let mut bdd = Bdd::new_in(arena, VARS, Limits { nodes: 1 << 23, cache_bits: 18 }).unwrap();
+    const VARS: u16 = 32;
+    let mut bdd = Bdd::new_in(arena, usize::from(VARS), Limits { nodes: 1 << 23, cache_bits: 18 })?;
     let mut rng = Rng(0x5eed);
     let mut pool = guarded(CompactVec::<Cond>::with_capacity(1000));
     for _ in 0..1000 {
@@ -417,11 +433,11 @@ using alloc: Alloc<'_>
         for _ in 0..4 {
             let mut cube = Cond::TRUE;
             for _ in 0..3 {
-                let v = bdd.var(arena, Var::new((rng.next() % VARS as u64) as u16)).unwrap();
+                let v = bdd.var(arena, Var::new(u16::try_from(rng.next() % u64::from(VARS))?))?;
                 let lit = if rng.next() & 1 == 1 { v } else { v.not() };
-                cube = bdd.and(arena, cube, lit).unwrap();
+                cube = bdd.and(arena, cube, lit)?;
             }
-            f = bdd.or(arena, f, cube).unwrap();
+            f = bdd.or(arena, f, cube)?;
         }
         pool.push(f);
     }
@@ -432,37 +448,37 @@ using alloc: Alloc<'_>
     let ops = 50_000;
     let start = clock.now();
     for i in 0..ops {
-        let a = pool[(rng.next() % 1000) as usize];
-        let b = pool[(rng.next() % 1000) as usize];
-        black_box(if i % 2 == 0 { bdd.and(arena, a, b) } else { bdd.or(arena, a, b) }.unwrap());
+        let a = pool[usize::try_from(rng.next() % 1000)?];
+        let b = pool[usize::try_from(rng.next() % 1000)?];
+        black_box(if i % 2 == 0 { bdd.and(arena, a, b) } else { bdd.or(arena, a, b) }?);
     }
-    let el = since(clock, start);
+    let el = since(clock, start)?;
     let after = bdd.stats();
     let steps = after.steps - before.steps;
     let hits = after.hits - before.hits;
     let start = clock.now();
     let mut held = 0;
     for _ in 0..ops {
-        let a = pool[(rng.next() % 1000) as usize];
-        let b = pool[(rng.next() % 1000) as usize];
-        held += bdd.implies(arena, a, b).unwrap() as usize;
+        let a = pool[usize::try_from(rng.next() % 1000)?];
+        let b = pool[usize::try_from(rng.next() % 1000)?];
+        held += usize::from(bdd.implies(arena, a, b)?);
     }
-    let imp = since(clock, start);
+    let imp = since(clock, start)?;
     let start = clock.now();
     for i in 0..ops {
-        black_box(bdd.restrict(arena, pool[i % 1000], Var::new((i % VARS) as u16), i & 1 == 1).unwrap());
+        black_box(bdd.restrict(arena, pool[i % 1000], Var::new(u16::try_from(i % usize::from(VARS))?), i & 1 == 1)?);
     }
-    let res = since(clock, start);
+    let res = since(clock, start)?;
     out.line(cx, format_args!("random over {VARS} variables: 1000 conditions in {nodes} nodes"))?;
     out.line(
         cx,
         format_args!(
             "  and/or: {:.2} M ops/s, {:.0} ns/op, {:.1} ite steps + {:.1} hits an op, {:.1} ns per step (a step that missed the cache, the hits' time in it); arena now {} nodes, {} MB",
-            ops as f64 / el.as_secs_f64() / 1e6,
-            el.as_nanos() as f64 / ops as f64,
-            steps as f64 / ops as f64,
-            hits as f64 / ops as f64,
-            el.as_nanos() as f64 / steps.max(1) as f64,
+            usize_f64(ops) / el.as_secs_f64().max(1e-9) / 1e6,
+            duration_ns(el) / usize_f64(ops),
+            u64_f64(steps) / usize_f64(ops),
+            u64_f64(hits) / usize_f64(ops),
+            duration_ns(el) / u64_f64(steps.max(1)),
             bdd.nodes(),
             bdd.bytes() >> 20
         ),
@@ -471,8 +487,8 @@ using alloc: Alloc<'_>
         cx,
         format_args!(
             "  implies: {:.2} M ops/s ({held} of {ops} held); restrict: {:.2} M ops/s",
-            ops as f64 / imp.as_secs_f64() / 1e6,
-            ops as f64 / res.as_secs_f64() / 1e6
+            usize_f64(ops) / imp.as_secs_f64().max(1e-9) / 1e6,
+            usize_f64(ops) / res.as_secs_f64().max(1e-9) / 1e6
         ),
     )?;
     Ok(())

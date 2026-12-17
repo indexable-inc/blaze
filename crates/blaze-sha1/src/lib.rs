@@ -24,9 +24,9 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 
-// The tests' growable buffers and `format!`.
+// The tests use growable buffers.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 /// The bytes of a SHA-1 digest.
 pub const DIGEST_LEN: usize = 20;
@@ -35,6 +35,12 @@ pub const DIGEST_LEN: usize = 20;
 pub const BLOCK_LEN: usize = 64;
 
 const INITIAL: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+
+fn wipe<T: Copy + Default, const N: usize>(buffer: &mut [T; N]) {
+    buffer.fill(T::default());
+    core::hint::black_box(&*buffer);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
 
 /// The SHA-1 of `bytes`. Whole blocks are compressed in place, never copied.
 #[must_use]
@@ -61,32 +67,46 @@ impl Default for Sha1 {
 }
 
 impl Sha1 {
+    fn clear(&mut self) {
+        wipe(&mut self.state);
+        wipe(&mut self.pending);
+        self.pending_len = 0;
+        self.len = 0;
+        core::hint::black_box(&*self);
+    }
+
     #[must_use]
     pub const fn new() -> Sha1 {
         Sha1 { state: INITIAL, pending: [0; BLOCK_LEN], pending_len: 0, len: 0 }
     }
 
+    /// Processes every byte. At or above 2^64 bits (outside FIPS), the padding
+    /// encodes the bit count modulo 2^64.
     pub fn update(&mut self, mut bytes: &[u8]) -> &mut Sha1 {
-        // `usize` is at most 64 bits on every target blaze builds for; the length is counted
-        // modulo 2^64 bytes, past which FIPS 180-4 defines no SHA-1.
-        self.len = self.len.wrapping_add(bytes.len() as u64);
+        // Every supported usize fits. Only the cumulative byte count wraps.
+        self.len = self.len.wrapping_add(u64::try_from(bytes.len()).unwrap_or(0));
         if self.pending_len > 0 {
-            let take = (BLOCK_LEN - self.pending_len).min(bytes.len());
-            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
-            self.pending_len += take;
-            bytes = &bytes[take..];
+            let room = self.pending.len().saturating_sub(self.pending_len);
+            let (input, rest) = bytes.split_at(room.min(bytes.len()));
+            for (dst, src) in self.pending.iter_mut().skip(self.pending_len).zip(input) {
+                *dst = *src;
+            }
+            self.pending_len += input.len();
+            bytes = rest;
             if self.pending_len < BLOCK_LEN {
                 return self;
             }
-            let block = self.pending;
-            compress(&mut self.state, &block);
+            compress(&mut self.state, &self.pending);
             self.pending_len = 0;
         }
-        let (blocks, rest) = bytes.as_chunks::<BLOCK_LEN>();
+        let blocks = bytes.chunks_exact(BLOCK_LEN);
+        let rest = blocks.remainder();
         for block in blocks {
             compress(&mut self.state, block);
         }
-        self.pending[..rest.len()].copy_from_slice(rest);
+        for (dst, src) in self.pending.iter_mut().zip(rest) {
+            *dst = *src;
+        }
         self.pending_len = rest.len();
         self
     }
@@ -96,20 +116,25 @@ impl Sha1 {
     pub fn finish(&self) -> [u8; DIGEST_LEN] {
         let mut state = self.state;
         // The rest, the bit 1, zeros and the length in bits, in one or two blocks.
-        let rest = &self.pending[..self.pending_len];
-        let mut tail = [0u8; 2 * BLOCK_LEN];
-        tail[..rest.len()].copy_from_slice(rest);
-        tail[rest.len()] = 0x80;
-        let len = if rest.len() < BLOCK_LEN - 8 { BLOCK_LEN } else { 2 * BLOCK_LEN };
-        tail[len - 8..len].copy_from_slice(&self.len.wrapping_mul(8).to_be_bytes());
-        let (blocks, _) = tail[..len].as_chunks::<BLOCK_LEN>();
-        for block in blocks {
-            compress(&mut state, block);
+        let mut tail = [0u8; BLOCK_LEN];
+        let prefix = self.pending.iter().take(self.pending_len).copied();
+        for (dst, byte) in tail.iter_mut().zip(prefix.chain(core::iter::once(0x80))) {
+            *dst = byte;
         }
+        if self.pending_len >= BLOCK_LEN - 8 {
+            compress(&mut state, &tail);
+            tail.fill(0);
+        }
+        for (dst, byte) in tail.iter_mut().skip(BLOCK_LEN - 8).zip(self.len.wrapping_mul(8).to_be_bytes()) {
+            *dst = byte;
+        }
+        compress(&mut state, &tail);
         let mut out = [0u8; DIGEST_LEN];
         for (word, at) in state.iter().zip(out.chunks_exact_mut(4)) {
             at.copy_from_slice(&word.to_be_bytes());
         }
+        wipe(&mut state);
+        wipe(&mut tail);
         out
     }
 }
@@ -117,13 +142,20 @@ impl Sha1 {
 /// HMAC-SHA-1 (RFC 2104) of a message given in parts. A key longer than SHA-1's block (64
 /// bytes) is hashed first, a shorter one padded with zeros.
 ///
-/// The padded key lives in this value's two hashers' states, already mixed, and in no buffer
-/// that outlives [`HmacSha1::new`]; the stack copies made there are not wiped (this crate has no
-/// unsafe code, so no volatile write), as in blaze-sha256's `HmacSha256`.
+/// Best-effort erasure uses `black_box` and `compiler_fence` on owned state and
+/// temporary pads. Compiler copies and registers may retain secrets.
+/// The caller retains responsibility for the original key.
 #[derive(Clone)]
 pub struct HmacSha1 {
     inner: Sha1,
     outer: Sha1,
+}
+
+impl Drop for HmacSha1 {
+    fn drop(&mut self) {
+        self.inner.clear();
+        self.outer.clear();
+    }
 }
 
 impl HmacSha1 {
@@ -131,20 +163,30 @@ impl HmacSha1 {
     pub fn new(key: &[u8]) -> HmacSha1 {
         let mut block = [0u8; BLOCK_LEN];
         if key.len() > BLOCK_LEN {
-            block[..DIGEST_LEN].copy_from_slice(&digest(key));
+            let mut long_key = Sha1::new();
+            let mut reduced = long_key.update(key).finish();
+            long_key.clear();
+            for (dst, src) in block.iter_mut().zip(&reduced) {
+                *dst = *src;
+            }
+            wipe(&mut reduced);
         } else {
-            block[..key.len()].copy_from_slice(key);
+            for (dst, src) in block.iter_mut().zip(key) {
+                *dst = *src;
+            }
         }
-        let mut inner_pad = [0x36u8; BLOCK_LEN];
-        let mut outer_pad = [0x5cu8; BLOCK_LEN];
-        for ((inner, outer), byte) in inner_pad.iter_mut().zip(outer_pad.iter_mut()).zip(block) {
-            *inner ^= byte;
-            *outer ^= byte;
+        for byte in &mut block {
+            *byte ^= 0x36;
         }
         let mut inner = Sha1::new();
-        inner.update(&inner_pad);
+        inner.update(&block);
+        // Convert the inner pad to the outer pad in the same buffer.
+        for byte in &mut block {
+            *byte ^= 0x36 ^ 0x5c;
+        }
         let mut outer = Sha1::new();
-        outer.update(&outer_pad);
+        outer.update(&block);
+        wipe(&mut block);
         HmacSha1 { inner, outer }
     }
 
@@ -157,8 +199,12 @@ impl HmacSha1 {
     #[must_use]
     pub fn finish(&self) -> [u8; DIGEST_LEN] {
         let mut outer = self.outer.clone(); // clone: 100 bytes of hasher state, so `finish` borrows
-        outer.update(&self.inner.finish());
-        outer.finish()
+        let mut inner_tag = self.inner.finish();
+        outer.update(&inner_tag);
+        wipe(&mut inner_tag);
+        let tag = outer.finish();
+        outer.clear();
+        tag
     }
 }
 
@@ -172,63 +218,55 @@ pub fn hmac(key: &[u8], message: &[u8]) -> [u8; DIGEST_LEN] {
 
 /// One 64-byte block into `state`, the message schedule kept as 16 words rolled in place.
 #[inline]
-fn compress(state: &mut [u32; 5], block: &[u8; BLOCK_LEN]) {
+fn compress(state: &mut [u32; 5], block: &[u8]) {
     let mut w = [0u32; 16];
-    for (slot, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-        *slot = u32::from_be_bytes(*chunk);
+    for (slot, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
+        if let [a, b, c, d] = chunk {
+            *slot = u32::from_be_bytes([*a, *b, *c, *d]);
+        }
     }
 
-    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    let mut working = *state;
+    let choose = |b: u32, c: u32, d: u32| d ^ (b & (c ^ d));
+    let parity = |b: u32, c: u32, d: u32| b ^ c ^ d;
+    let majority = |b: u32, c: u32, d: u32| (b & c) | (d & (b | c));
 
-    macro_rules! expand {
-        ($i:expr) => {{
-            let x = w[($i + 13) & 15] ^ w[($i + 8) & 15] ^ w[($i + 2) & 15] ^ w[$i & 15];
-            let v = x.rotate_left(1);
-            w[$i & 15] = v;
-            v
-        }};
+    for &word in &w {
+        step(&mut working, choose, 0x5a82_7999, word);
     }
-
-    macro_rules! step {
-        ($f:expr, $k:expr, $wi:expr) => {{
-            let t = a.rotate_left(5).wrapping_add($f).wrapping_add(e).wrapping_add($k).wrapping_add($wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = t;
-        }};
+    for _ in 16..20 {
+        step(&mut working, choose, 0x5a82_7999, expand(&mut w));
     }
-
-    // Rounds 0..20: Ch(b, c, d) = (b & c) | (!b & d), written d ^ (b & (c ^ d)).
-    for i in 0..16 {
-        step!(d ^ (b & (c ^ d)), 0x5a82_7999, w[i]);
+    for _ in 20..40 {
+        step(&mut working, parity, 0x6ed9_eba1, expand(&mut w));
     }
-    for i in 16..20 {
-        let wi = expand!(i);
-        step!(d ^ (b & (c ^ d)), 0x5a82_7999, wi);
+    for _ in 40..60 {
+        step(&mut working, majority, 0x8f1b_bcdc, expand(&mut w));
     }
-    // Rounds 20..40: Parity.
-    for i in 20..40 {
-        let wi = expand!(i);
-        step!(b ^ c ^ d, 0x6ed9_eba1, wi);
-    }
-    // Rounds 40..60: Maj(b, c, d), written (b & c) | (d & (b | c)).
-    for i in 40..60 {
-        let wi = expand!(i);
-        step!((b & c) | (d & (b | c)), 0x8f1b_bcdc, wi);
-    }
-    // Rounds 60..80: Parity.
-    for i in 60..80 {
-        let wi = expand!(i);
-        step!(b ^ c ^ d, 0xca62_c1d6, wi);
+    for _ in 60..80 {
+        step(&mut working, parity, 0xca62_c1d6, expand(&mut w));
     }
 
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
+    for (word, add) in state.iter_mut().zip(working) {
+        *word = word.wrapping_add(add);
+    }
+    wipe(&mut w);
+}
+
+// Oldest word first. Each round consumes the word at distance 16.
+#[inline(always)]
+fn expand(w: &mut [u32; 16]) -> u32 {
+    let v = (w[13] ^ w[8] ^ w[2] ^ w[0]).rotate_left(1);
+    w.rotate_left(1);
+    w[15] = v;
+    v
+}
+
+#[inline(always)]
+fn step(working: &mut [u32; 5], f: impl FnOnce(u32, u32, u32) -> u32, k: u32, word: u32) {
+    let [a, b, c, d, e] = *working;
+    let t = a.rotate_left(5).wrapping_add(f(b, c, d)).wrapping_add(e).wrapping_add(k).wrapping_add(word);
+    *working = [t, a, b.rotate_left(30), c, d];
 }
 
 #[cfg(test)]

@@ -136,7 +136,7 @@ pub fn to_ndc(pt: Vec2, view: Vec2) -> Vec2 {
 
 /// The clip position of the view point `pt`: `float4(to_ndc(pt - frame.place.xy, frame.view), 0, 1)`.
 #[gpu::helper]
-fn clip_pos(pt: Vec2, frame: &Frame) -> Vec4 {
+pub(crate) fn clip_pos(pt: Vec2, frame: &Frame) -> Vec4 {
     let ndc = to_ndc(pt - frame.place.xy(), frame.view);
     vec4(ndc.x, ndc.y, 0.0, 1.0)
 }
@@ -344,7 +344,7 @@ fn panel_shade_ir(local: Vec2, frame: &Frame, p: PanelInst) -> Vec4 {
         // Copy light (den's selection flash, harness-native-render select.rs): a soft band of the fill
         // across the row, its centre going left to right as fx2.z goes 0 to 1; the row's corners as the
         // selection's (fx2.w mask).
-        let lmask = to_u32(p.fx2.w);
+        let lmask = to_u32(p.fx2.w.max(0.0).min(15.0));
         let lbit = corner_bit(local);
         let ld = sd_squircle(local, half_size, if (lmask & lbit) != 0u32 { 0.0 } else { p.shape.x }, p.shape.y);
         let band = 12.0f32.max(p.rect.z * 0.26);
@@ -393,7 +393,7 @@ fn panel_shade_ir(local: Vec2, frame: &Frame, p: PanelInst) -> Vec4 {
     }
     // Corners flagged in the mask are square (stacked selection plates read as one shape).
     let mut radius = p.shape.x;
-    let mask = to_u32(p.fx2.w);
+    let mask = to_u32(p.fx2.w.max(0.0).min(15.0));
     let bit = corner_bit(local);
     if (mask & bit) != 0u32 {
         radius = 0.0;
@@ -552,6 +552,10 @@ pub fn path_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Pat
 #[gpu::fragment(ir)]
 pub fn path_fs(v: LineV, frame: &Frame, insts: &[PathInst], edges: &[Vec4]) -> Vec4 {
     let p = at(insts, v.inst.0);
+    // The edge range travels in float lanes. Beyond 2^24 adjacent offsets alias.
+    if !(p.shape.x >= 0.0 && p.shape.y >= 0.0 && p.shape.y <= 16777216.0 - p.shape.x) {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
     let first = to_u32(p.shape.x);
     let count = to_u32(p.shape.y);
     let q = v.pt;
@@ -597,7 +601,7 @@ pub fn srgb_decode_ext(c: Vec3) -> Vec3 {
 }
 
 #[gpu::helper]
-fn srgb_encode_one(l: f32) -> f32 {
+pub(crate) fn srgb_encode_one(l: f32) -> f32 {
     let a = l.abs();
     let c = if a <= 0.0031308 { a * 12.92 } else { 1.055 * pow(a, 1.0 / 2.4) - 0.055 };
     c * sign(l)
@@ -653,7 +657,7 @@ pub fn tone_map(x: f32, peak: f32, headroom: f32) -> f32 {
 #[gpu::helper]
 pub fn tone_map_rgb(rgb: Vec3, peak: f32, headroom: f32) -> Vec3 {
     let m = rgb.x.max(rgb.y.max(rgb.z));
-    if !(m > 0.0) {
+    if !(m > 0.0) || !rgb.x.is_finite() || !rgb.y.is_finite() || !rgb.z.is_finite() {
         return vec3(0.0, 0.0, 0.0);
     }
     rgb * (tone_map(m, peak, headroom) / m)
@@ -745,7 +749,8 @@ pub fn image_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Im
 #[gpu::fragment(ir)]
 pub fn image_fs(v: ImageV, frame: &Frame, insts: &[ImageInst], tex: &Texture2d, smp: &Sampler) -> Vec4 {
     let m = at(insts, v.inst.0);
-    let texel_at = (v.uv * m.size.xy()).floor().as_ivec2().clamp(ivec2(0i32, 0i32), m.size.xy().as_ivec2() - ivec2(1i32, 1i32));
+    let size = m.size.xy().max(vec2(1.0, 1.0)).min(vec2(16777216.0, 16777216.0));
+    let texel_at = (v.uv * size).floor().max(vec2(0.0, 0.0)).min(size - vec2(1.0, 1.0)).as_ivec2();
     let t = if m.size.w > 0.5 { tex.sample_level(smp, v.uv, 0.0) } else { tex.load(texel_at, 0u32) };
     let cover = m.size.z * in_band(v.y, m.clip, m.clip.zw(), frame.scale) * in_band(v.x, m.clipx, m.clipx.zw(), frame.scale);
     if m.hdr.x > 0.5 {
@@ -893,17 +898,26 @@ pub fn sp_box(p: IVec2, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
     return p.x >= x0.min(x1) && p.x < x0.max(x1) && p.y >= y0.min(y1) && p.y < y0.max(y1);
 }
 
+// gpu::helper lowers to_i32 to a scalar cast. Keep the range checks at each caller
+// so the GPU and this CPU implementation get the same representable inputs.
+fn to_i32(n: u32) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
 /// Ghostty's Fraction.min and .max (common.zig): where the fraction `f` of `size` falls as a block's start
 /// and as its end, rounded so the two halves of an odd size meet (start of the second half = end of the
 /// first). `round` is Metal's, half away from zero, as `f32::round`.
 #[gpu::helper]
-pub fn frac_lo(f: f32, size: i32) -> i32 {
-    size - ((1.0 - f) * size as f32).round() as i32
+pub fn frac_hi(f: f32, size: i32) -> i32 {
+    let extent = ivec2(size.max(0i32), 0i32).as_vec2().x;
+    // Largest f32 below 2^31. Clamp before converting on Metal as well as on the CPU.
+    let end = (f.max(0.0).min(1.0) * extent).round().min(2147483520.0);
+    to_i32(to_u32(end))
 }
 
 #[gpu::helper]
-pub fn frac_hi(f: f32, size: i32) -> i32 {
-    (f * size as f32).round() as i32
+pub fn frac_lo(f: f32, size: i32) -> i32 {
+    size - frac_hi(1.0 - f, size)
 }
 
 /// Coverage of a signed distance `d` (pixels, negative inside), its edge a pixel wide on screen.
@@ -1038,7 +1052,7 @@ pub fn sp_dash(p: IVec2, cell_w: i32, cell_h: i32, t: i32, n: u32, b: u32) -> bo
     let len = if vert { cell_h } else { cell_w };
     let across = if vert { cell_w } else { cell_h };
     let q = if vert { p.yx() } else { p };
-    let count = n as i32;
+    let count = to_i32(n.max(1u32).min(4u32));
     if len < 2i32 * count {
         let y0 = (across - t).max(0i32) / 2i32;
         return sp_box(q, 0i32, y0, len, y0 + t);
@@ -1051,7 +1065,7 @@ pub fn sp_dash(p: IVec2, cell_w: i32, cell_h: i32, t: i32, n: u32, b: u32) -> bo
     let mut x = if vert { 0i32 } else { gap / 2i32 };
     let mut on = false;
     for i in 0u32..4u32 {
-        let ii = i as i32;
+        let ii = to_i32(i);
         if ii < count {
             let x1 = x + dash + if ii < extra { 1i32 } else { 0i32 };
             on = on || sp_box(q, x, y0, x1, y0 + thick);
@@ -1110,9 +1124,9 @@ pub fn sp_braille(p: IVec2, cell_w: i32, cell_h: i32, bits: u32) -> bool {
     for i in 0u32..8u32 {
         let col = if i < 3u32 || i == 6u32 { x0 } else { x1 };
         let row = if i < 3u32 {
-            i as i32
+            to_i32(i)
         } else if i < 6u32 {
-            (i - 3u32) as i32
+            to_i32(i - 3u32)
         } else {
             3i32
         };
@@ -1128,11 +1142,13 @@ pub fn sp_braille(p: IVec2, cell_w: i32, cell_h: i32, bits: u32) -> bool {
 /// stroke's middle, pixels.
 #[gpu::helper]
 pub fn sp_arc(p: Vec2, cell_w: i32, cell_h: i32, t: i32, corner: u32) -> f32 {
-    let fw = cell_w as f32;
-    let fh = cell_h as f32;
-    let ft = t as f32;
-    let cx = ((cell_w - t).max(0i32) / 2i32) as f32 + ft * 0.5;
-    let cy = ((cell_h - t).max(0i32) / 2i32) as f32 + ft * 0.5;
+    let cell = ivec2(cell_w, cell_h).as_vec2();
+    let fw = cell.x;
+    let fh = cell.y;
+    let ft = ivec2(t, 0i32).as_vec2().x;
+    let start = ivec2((cell_w - t).max(0i32) / 2i32, (cell_h - t).max(0i32) / 2i32).as_vec2();
+    let cx = start.x + ft * 0.5;
+    let cy = start.y + ft * 0.5;
     let r = fw.min(fh) * 0.5;
     let s = 0.25;
     let sx = if (corner & 1u32) != 0u32 { 1.0 } else { -1.0 };
@@ -1160,21 +1176,22 @@ pub fn sprite_cov(s: SpriteInst, ip: IVec2) -> f32 {
     let kind = s.shape.x;
     let a = s.shape.y;
     let b = s.shape.z;
-    let t = (s.shape.w as i32).max(1i32);
-    let cell_w = s.rect.z;
-    let cell_h = s.rect.w;
+    let t = to_i32(s.shape.w.max(1u32).min(65535u32));
+    let cell_w = s.rect.z.max(0i32).min(65535i32);
+    let cell_h = s.rect.w.max(0i32).min(65535i32);
     let p = ip.as_vec2() + vec2(0.5, 0.5);
-    let fw = cell_w as f32;
-    let fh = cell_h as f32;
-    let ft = t as f32;
+    let cell = ivec2(cell_w, cell_h).as_vec2();
+    let fw = cell.x;
+    let fh = cell.y;
+    let ft = ivec2(t, 0i32).as_vec2().x;
     if kind == 2u32 {
         return to_f32(a) / 255.0;
     }
     if kind == 1u32 {
         // block.zig blockShade: a side's share rounded to whole pixels, flush to that side.
         let f = to_f32(b) / 8.0;
-        let w = (fw * f).round() as i32;
-        let h = (fh * f).round() as i32;
+        let w = frac_hi(f, cell_w);
+        let h = frac_hi(f, cell_h);
         let on = if a == 0u32 {
             sp_box(ip, 0i32, 0i32, w, cell_h)
         } else if a == 1u32 {
@@ -1252,7 +1269,8 @@ pub fn sprite_cov(s: SpriteInst, ip: IVec2) -> f32 {
 pub fn sprite_fs(v: SpriteV, insts: &[SpriteInst]) -> Vec4 {
     let s = at(insts, v.inst.0);
     // The pixel this fragment is, whole pixels from the cell's top left (the position is the pixel's centre).
-    let ip = v.pos.0.xy().floor().as_ivec2() - s.rect.xy();
+    let offset = v.pos.0.xy().floor() - s.rect.xy().as_vec2();
+    let ip = offset.max(vec2(-65535.0, -65535.0)).min(vec2(65535.0, 65535.0)).as_ivec2();
     let cov = sprite_cov(s, ip);
     let fa = s.fg.w * cov;
     let ga = s.bg.w * (1.0 - fa);
@@ -1283,6 +1301,9 @@ pub struct GlyphV {
 /// em-space sample coordinates and the dilated vertex position cross the shader IR cleanly.
 #[gpu::helper]
 fn slug_dilate_ir(pos: Vec4, tex: Vec2, jac: Vec4, m0: Vec4, m1: Vec4, m3: Vec4, dim: Vec2) -> Vec4 {
+    if !(dot(pos.zw(), pos.zw()) > 0.0) {
+        return vec4(tex.x, tex.y, pos.x, pos.y);
+    }
     let n = normalize(pos.zw());
     let s = dot(m3.xy(), pos.xy()) + m3.w;
     let t = dot(m3.xy(), n);
@@ -1293,7 +1314,11 @@ fn slug_dilate_ir(pos: Vec4, tex: Vec2, jac: Vec4, m0: Vec4, m1: Vec4, m3: Vec4,
     let s2 = s * s;
     let st = s * t;
     let uv = u * u + v * v;
-    let d = pos.zw() * (s2 * (st + uv.sqrt()) / (uv - st * st));
+    let den = uv - st * st;
+    if den == 0.0 || !den.is_finite() {
+        return vec4(tex.x, tex.y, pos.x, pos.y);
+    }
+    let d = pos.zw() * (s2 * (st + uv.sqrt()) / den);
 
     let vp = pos.xy() + d;
     vec4(tex.x + dot(d, jac.xy()), tex.y + dot(d, jac.zw()), vp.x, vp.y)
@@ -1459,6 +1484,15 @@ pub fn slug_solve_vert(p12: Vec4, p3: Vec2) -> Vec2 {
     vec2((a.y * t1 - b.y * 2.0) * t1 + p12.y, (a.y * t2 - b.y * 2.0) * t2 + p12.y)
 }
 
+// slug::pack_into writes at most 16 bands per axis. Bound the float before the GPU conversion.
+#[gpu::helper]
+fn slug_band(render: Vec2, band_tf: Vec4, gd: UVec4) -> UVec2 {
+    let pos = render * band_tf.xy() + band_tf.zw();
+    let x = to_u32(pos.x.max(0.0).min(to_f32(gd.y.min(15u32))));
+    let y = to_u32(pos.y.max(0.0).min(to_f32(gd.z.min(15u32))));
+    uvec2(x, y)
+}
+
 /// The coverage of the pixel centred at em-space `render` (SlugRender): casts a horizontal and a vertical
 /// ray through the glyph's curves, reading only the curves of the band the pixel is in, and blends the two
 /// estimates by how near each ray's nearest edge is. `ppem` is the pixels to the em on each axis; `gd` is
@@ -1470,14 +1504,13 @@ pub fn slug_solve_vert(p12: Vec4, p3: Vec2) -> Vec2 {
 /// that far out, as the font smoothing of the system's bitmaps does at small sizes.
 pub fn slug_render(curves: &[Vec4], bands: &[u32], render: Vec2, band_tf: Vec4, gd: UVec4, ppem: Vec2, embolden: f32) -> f32 {
     let e = embolden;
-    let band_max = ivec2(gd.y as i32, gd.z as i32);
-    let band_ix = (render * band_tf.xy() + band_tf.zw()).as_ivec2().clamp(ivec2(0i32, 0i32), band_max);
+    let band_ix = slug_band(render, band_tf, gd);
     let band_base = gd.x;
     let rr = vec4(render.x, render.y, render.x, render.y);
 
     let mut xcov = 0.0;
     let mut xwgt: f32 = 0.0;
-    let hb = band_base + 2u32 * band_ix.y as u32;
+    let hb = band_base + 2u32 * band_ix.y;
     let hcount = at(bands, hb);
     let hlist = band_base + at(bands, hb + 1u32);
     for i in 0u32..hcount {
@@ -1507,7 +1540,7 @@ pub fn slug_render(curves: &[Vec4], bands: &[u32], render: Vec2, band_tf: Vec4, 
 
     let mut ycov = 0.0;
     let mut ywgt: f32 = 0.0;
-    let vb = band_base + 2u32 * (band_max.y as u32 + 1u32 + band_ix.x as u32);
+    let vb = band_base + 2u32 * (gd.z.min(15u32) + 1u32 + band_ix.x);
     let vcount = at(bands, vb);
     let vlist = band_base + at(bands, vb + 1u32);
     for j in 0u32..vcount {
@@ -1550,14 +1583,13 @@ pub fn glyph_fs(v: GlyphV, frame: &Frame, atlas: &Texture2d, smp: &Sampler, curv
         let render = v.uv;
         let band_tf = v.banding.0;
         let gd = v.gdata.0;
-        let band_max = ivec2(gd.y as i32, gd.z as i32);
-        let band_ix = (render * band_tf.xy() + band_tf.zw()).as_ivec2().clamp(ivec2(0i32, 0i32), band_max);
+        let band_ix = slug_band(render, band_tf, gd);
         let band_base = gd.x;
         let rr = vec4(render.x, render.y, render.x, render.y);
 
         let mut xcov = 0.0;
         let mut xwgt: f32 = 0.0;
-        let hb = band_base + 2u32 * band_ix.y as u32;
+        let hb = band_base + 2u32 * band_ix.y;
         let hcount = at(bands, hb);
         let hlist = band_base + at(bands, hb + 1u32);
         for i in 0u32..hcount {
@@ -1585,7 +1617,7 @@ pub fn glyph_fs(v: GlyphV, frame: &Frame, atlas: &Texture2d, smp: &Sampler, curv
 
         let mut ycov = 0.0;
         let mut ywgt: f32 = 0.0;
-        let vb = band_base + 2u32 * (band_max.y as u32 + 1u32 + band_ix.x as u32);
+        let vb = band_base + 2u32 * (gd.z.min(15u32) + 1u32 + band_ix.x);
         let vcount = at(bands, vb);
         let vlist = band_base + at(bands, vb + 1u32);
         for j in 0u32..vcount {
@@ -1676,8 +1708,8 @@ pub const MODULE: ShaderModule<'static> = ShaderModule {
         hlg_linear::IR,
         bt2020_to_709::IR,
         sp_box::IR,
-        frac_lo::IR,
         frac_hi::IR,
+        frac_lo::IR,
         sp_aa::IR,
         sp_lines::IR,
         sp_dash::IR,
@@ -1690,6 +1722,7 @@ pub const MODULE: ShaderModule<'static> = ShaderModule {
         slug_root_code::IR,
         slug_solve_horiz::IR,
         slug_solve_vert::IR,
+        slug_band::IR,
     ],
     entries: &[
         IrEntry {

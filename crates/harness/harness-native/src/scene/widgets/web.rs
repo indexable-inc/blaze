@@ -1,24 +1,18 @@
 //! Embedded browser pane prefabs (`hn::Web*` and `hn::web`, ported from `scene/widgets/web.flecs`).
 
 use crate::app::browser::WebState;
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Pointer, Pressable, Tooltip};
 use harness_native_ui_layout_api::{Align, AlignSelf, Flex, FlexAxis, Justify, Opens, Padding, Side, Size, Sizing};
-use harness_native_ui_look_api::{Fill, Lift, Shape, TextStyle};
+use harness_native_ui_look_api::{Lift, Shape, TextStyle};
 use harness_native_ui_node_api::Clip;
 
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
-
 pub fn build(w: WorldRef<'_>) {
-    let tone_ground = w.var::<Fill>("tone_ground");
-    let tone_wash = w.var::<Fill>("tone_wash");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_accent = w.var::<Fill>("tone_accent");
+    let tone_ground = tone(w, "tone_ground");
+    let tone_wash = tone(w, "tone_wash");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_accent = tone(w, "tone_accent");
 
     let radius_control = tok(w, "radius_control");
     let web_url_h = tok(w, "web_url_h");

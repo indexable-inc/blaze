@@ -8,15 +8,16 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::Alloc;
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
-    dce::{NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled, for_each_operand_use},
+    dce::{NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, for_each_operand_use},
     set_at,
 };
 use crate::{
-    Block, Flags, Func, Op, Ty, View,
+    GuardedVec, Block, Flags, Func, Op, Ty, View,
     arith::wide_value,
     cfg::CfgAnalysis,
 };
@@ -29,12 +30,6 @@ fn u32_ix(v: u32) -> usize {
 #[inline]
 fn usize_u32(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn low_u64(v: u128) -> u64 {
-    let b = v.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 #[inline]
@@ -82,9 +77,11 @@ fn is_pure_non_sret_call(view: &View<'_>, inst: usize) -> bool {
         return false;
     };
     let sig = view.sig(crate::func::SigId(sig_id));
-    !sig.params
-        .iter()
-        .any(|p| crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Sret))
+    // PURE guarantees totality only on valid inputs. The loop guard may
+    // establish a parameter range, such as a nonzero divisor.
+    sig.params.iter().all(|p| {
+        p.facts == 0 && crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Value)
+    })
 }
 
 /// Verified `#[blaze::pure]` (`Flags::PURE`) non-void, non-sret direct `Op::Call` taking only
@@ -122,17 +119,21 @@ fn is_value_only_pure_call(view: &View<'_>, inst: usize) -> bool {
     true
 }
 
+/// Bound both repeated predecessor scans and stored memberships in deeply nested loops.
+const MAX_BODY_VISITS: u8 = 8;
+struct BodyLimit;
+
 /// Unique natural loop headers (sorted outermost-first by ascending `rpo_num`) with their
 /// deduplicated back-edge latches packed into flat CSR.
-struct HeaderGroupedLoops<A: Allocator> {
-    headers: Vec<u32, A>,
-    latch_off: Vec<u32, A>,
-    latch_data: Vec<u32, A>,
+struct HeaderGroupedLoops<'a> {
+    headers: GuardedVec<'a, u32>,
+    latch_off: GuardedVec<'a, u32>,
+    latch_data: GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
-    fn build(blocks: usize, dom: &CfgAnalysis<A>, alloc: &A) -> Self {
-        let mut latch_deg = filled(blocks, 0u32, alloc);
+impl<'a> HeaderGroupedLoops<'a> {
+    fn build<A: Allocator>(blocks: usize, dom: &CfgAnalysis<A>, scratch: Alloc<'a>) -> Self {
+        let mut latch_deg = scratch_filled(blocks, 0u32, scratch);
         let mut total_back_edges: usize = 0;
 
         for &b in dom.rpo.iter() {
@@ -147,15 +148,15 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
             }
         }
 
-        let mut headers: Vec<u32, A> = Vec::new_in(*alloc);
+        let mut headers = scratch_vec(0, scratch);
         if total_back_edges == 0 {
-            let mut latch_off: Vec<u32, A> = Vec::with_capacity_in(1, *alloc);
+            let mut latch_off = scratch_vec(1, scratch);
             latch_off.push(0);
-            return Self { headers, latch_off, latch_data: Vec::new_in(*alloc) };
+            return Self { headers, latch_off, latch_data: scratch_vec(0, scratch) };
         }
 
         // Collect unique headers in ascending RPO order (outermost headers strictly before inner).
-        let mut header_slot = filled(blocks, NONE, alloc);
+        let mut header_slot = scratch_filled(blocks, NONE, scratch);
         for &b in dom.rpo.iter() {
             let bi = u32_ix(b);
             if get_u32(&latch_deg, bi).unwrap_or(0) > 0 {
@@ -165,8 +166,8 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
         }
 
         let n_headers = headers.len();
-        let mut latch_off: Vec<u32, A> = Vec::with_capacity_in(n_headers.saturating_add(1), *alloc);
-        let mut latch_cur: Vec<u32, A> = Vec::with_capacity_in(n_headers, *alloc);
+        let mut latch_off = scratch_vec(n_headers.saturating_add(1), scratch);
+        let mut latch_cur = scratch_vec(n_headers, scratch);
         let mut acc = 0u32;
         latch_off.push(0);
         for &h in headers.iter() {
@@ -175,14 +176,12 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
             latch_off.push(acc);
         }
 
-        let mut latch_data = filled(total_back_edges, NONE, alloc);
+        let mut latch_data = scratch_filled(total_back_edges, NONE, scratch);
         for &b in dom.rpo.iter() {
             for &to in dom.succs(b) {
                 if dom.dominates(to, b) {
                     let slot = get_u32(&header_slot, u32_ix(to)).unwrap_or(NONE);
-                    if slot != NONE
-                        && let Some(cur) = latch_cur.get_mut(u32_ix(slot))
-                    {
+                    if let Some(cur) = latch_cur.get_mut(u32_ix(slot)) {
                         let pos = u32_ix(*cur);
                         *cur = cur.saturating_add(1);
                         set_at(&mut latch_data, pos, b);
@@ -201,36 +200,45 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
 
     /// Collects all blocks in the natural loop headed by `header` (union across all `latches`)
     /// into `body_blocks` in one backward DFS over deduplicated CSR `dom.preds`.
-    fn collect_body(
+    fn collect_body<A: Allocator>(
         header: u32,
         latches: &[u32],
         dom: &CfgAnalysis<A>,
         in_loop: &mut [bool],
-        work: &mut Vec<u32, A>,
-        body_blocks: &mut Vec<u32, A>,
-    ) {
+        remaining: &mut [u8],
+        work: &mut GuardedVec<'_, u32>,
+        body_blocks: &mut GuardedVec<'_, u32>,
+    ) -> Result<(), BodyLimit> {
         body_blocks.clear();
         work.clear();
-        set_at(in_loop, u32_ix(header), true);
-        body_blocks.push(header);
+        // Charge on discovery, before queuing any predecessor scan. Even partial
+        // walks consume budget, and body_blocks records every mark to clear.
+        let mut discover = |b: u32| -> Result<bool, BodyLimit> {
+            let i = u32_ix(b);
+            let marked = in_loop.get_mut(i).ok_or(BodyLimit)?;
+            if *marked {
+                return Ok(false);
+            }
+            let budget = remaining.get_mut(i).ok_or(BodyLimit)?;
+            *budget = budget.checked_sub(1).ok_or(BodyLimit)?;
+            *marked = true;
+            body_blocks.push(b);
+            Ok(true)
+        };
+        discover(header)?;
         for &latch in latches {
-            let li = u32_ix(latch);
-            if !in_loop.get(li).copied().unwrap_or(true) {
-                set_at(in_loop, li, true);
-                body_blocks.push(latch);
+            if discover(latch)? {
                 work.push(latch);
             }
         }
         while let Some(cur) = work.pop() {
             for &p in dom.preds(cur) {
-                let pi = u32_ix(p);
-                if !in_loop.get(pi).copied().unwrap_or(true) {
-                    set_at(in_loop, pi, true);
-                    body_blocks.push(p);
+                if discover(p)? {
                     work.push(p);
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -250,13 +258,15 @@ impl LoopPass {
             | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd
             | Op::Fsub | Op::Fmul | Op::Fneg | Op::Fabs | Op::Fma | Op::PtrAdd | Op::SlotAddr => true,
             Op::Fdiv | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Sqrt
-            | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::PtrAddr | Op::Expose
-            | Op::FromExposed | Op::FuncAddr | Op::DataAddr | Op::Splat => matches!(self, Self::Licm),
+            | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::PtrAddr
+            | Op::FuncAddr | Op::DataAddr | Op::Splat => matches!(self, Self::Licm),
             Op::Vconst | Op::Null | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
             | Op::Umax | Op::Smin | Op::Smax | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
             | Op::FptoUi | Op::FptoSi | Op::Fmuladd => matches!(self, Self::Nest),
             Op::Param | Op::Uninit | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::UaddOverflow
             | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
+            // Exposing provenance and recovering it must stay ordered even for constant addresses.
+            | Op::Expose | Op::FromExposed
             | Op::Frem | Op::Freeze | Op::Assume | Op::PtrWithAddr | Op::TlsAddr | Op::SlotLive
             | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
             | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Extract
@@ -337,26 +347,29 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
         return Ok((view.to_func_in(alloc), 0));
     }
 
+    let arena = blaze_own::Erased::new(alloc);
+    let scratch = arena.handle();
     let dom = CfgAnalysis::build(&view, alloc);
-    let loops = HeaderGroupedLoops::build(blocks, &dom, &alloc);
+    let loops = HeaderGroupedLoops::build(blocks, &dom, scratch);
     if loops.headers.is_empty() {
         return Ok((view.to_func_in(alloc), 0));
     }
 
-    let inst_block = super::dce::owners(&view, &alloc);
+    let inst_block = super::dce::scratch_owners(&view, scratch);
 
     // `hoist_to[inst]` = target preheader block index, or `NONE`.
-    let mut hoist_to = filled(len, NONE, &alloc);
-    let mut hoisted_by_preheader: Vec<Vec<usize, A>, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut hoist_to = scratch_filled(len, NONE, scratch);
+    let mut hoisted_by_preheader: GuardedVec<'_, GuardedVec<'_, usize>> = scratch_vec(blocks, scratch);
     for _ in 0..blocks {
-        hoisted_by_preheader.push(Vec::new_in(alloc));
+        hoisted_by_preheader.push(scratch_vec(0, scratch));
     }
     let mut total_hoisted = 0u32;
 
-    let mut in_loop = filled(blocks, false, &alloc);
-    let mut in_any_loop = filled(blocks, false, &alloc);
-    let mut work: Vec<u32, A> = Vec::new_in(alloc);
-    let mut body_blocks: Vec<u32, A> = Vec::new_in(alloc);
+    let mut in_loop = scratch_filled(blocks, false, scratch);
+    let mut in_any_loop = Some(scratch_filled(blocks, false, scratch));
+    let mut remaining = scratch_filled(blocks, MAX_BODY_VISITS, scratch);
+    let mut work = scratch_vec(0, scratch);
+    let mut body_blocks = scratch_vec(0, scratch);
 
     // 1. Collect each unique natural loop body ONCE (in outermost-first RPO order), marking
     //    `in_any_loop` and recording candidate `(preheader, body_range)` for valid single-preheader
@@ -366,21 +379,36 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
         body_start: usize,
         body_end: usize,
     }
-    let mut cand_loops: Vec<CandidateLoop, A> = Vec::new_in(alloc);
-    let mut cand_bodies: Vec<u32, A> = Vec::new_in(alloc);
+    let mut cand_loops: GuardedVec<'_, CandidateLoop> = scratch_vec(0, scratch);
+    let mut cand_bodies = scratch_vec(0, scratch);
 
     for (hi, &header) in loops.headers.iter().enumerate() {
         let latches = loops.latches(hi);
-        HeaderGroupedLoops::collect_body(
+        if let Err(BodyLimit) = HeaderGroupedLoops::collect_body(
             header,
             latches,
             &dom,
             &mut in_loop,
+            &mut remaining,
             &mut work,
             &mut body_blocks,
-        );
-        for &bb in &body_blocks {
-            set_at(&mut in_any_loop, u32_ix(bb), true);
+        ) {
+            // A partial body proves neither invariance nor absence from all loops.
+            in_any_loop = None;
+            for &bb in body_blocks.iter() {
+                set_at(&mut in_loop, u32_ix(bb), false);
+            }
+            work.clear();
+            continue;
+        }
+        // Suspend replaces entry parameters on the next poll. Dominance alone cannot
+        // prove a value derived from those parameters invariant across that edge.
+        let mut suspends = false;
+        for &bb in body_blocks.iter() {
+            if let Some(membership) = &mut in_any_loop {
+                set_at(membership, u32_ix(bb), true);
+            }
+            suspends |= view.op(view.terminator(Block(bb))) == Op::Suspend;
         }
 
         // Find unique outside preheader dominating `header` and ending in `Op::Jump`/`Op::Br`
@@ -399,26 +427,26 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
             && dom.dominates(preheader, header)
             && matches!(view.op(view.terminator(Block(preheader))), Op::Jump | Op::Br);
 
-        if valid_preheader {
+        if valid_preheader && !suspends {
             // Sort loop blocks in ascending RPO order: every pure SSA def inside the loop
             // strictly dominates its uses and therefore precedes them in RPO, enabling single-pass
             // transitive LICM hoisting without a fixed-point loop!
             body_blocks.sort_unstable_by_key(|&bb| dom.rpo_num(bb));
             let body_start = cand_bodies.len();
-            cand_bodies.extend_from_slice(body_blocks.as_slice());
+            with alloc = scratch { cand_bodies.extend_from_slice(body_blocks.as_slice()) };
             let body_end = cand_bodies.len();
             cand_loops.push(CandidateLoop { preheader, body_start, body_end });
         }
 
-        for &bb in &body_blocks {
+        for &bb in body_blocks.iter() {
             set_at(&mut in_loop, u32_ix(bb), false);
         }
     }
 
     // 2. Hoist expensive 3-4-chunk 64-bit `Op::IconstWide` constants out of ALL enclosing loops
     //    to the nearest dominating non-loop block (computed in one `O(B)` RPO pass).
-    if !in_any_loop.first().copied().unwrap_or(true) {
-        let mut outer_non_loop = filled(blocks, NONE, &alloc);
+    if let Some(in_any_loop) = in_any_loop.filter(|m| !m.first().copied().unwrap_or(true)) {
+        let mut outer_non_loop = scratch_filled(blocks, NONE, scratch);
         for &b in dom.rpo.iter() {
             let bi = u32_ix(b);
             if !in_any_loop.get(bi).copied().unwrap_or(true) {
@@ -458,7 +486,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                 }
                 let Some(at) = get_u32(view.data, inst).map(u32_ix) else { continue };
                 let Some(words) = view.extra.get(at..at.saturating_add(2)) else { continue };
-                let v64 = low_u64(wide_value(words, 64));
+                let v64 = super::trunc_u64(wide_value(words, 64));
                 if is_expensive_wide_const(v64) {
                     set_at(&mut hoist_to, inst, target);
                     if let Some(list) = hoisted_by_preheader.get_mut(u32_ix(target)) {
@@ -486,30 +514,22 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     continue;
                 }
                 let op = view.op(inst);
-                let pure_call = is_value_only_pure_call(&view, inst);
-                if !pure_call
-                    && (op == Op::Param || !inst_flags_zero(&view, inst) || !LoopPass::Licm.is_pure(op))
-                {
+                // Intrinsic purity depends on the declaration, unlike opcode-only loop transforms.
+                let pure = LoopPass::Licm.is_pure(op)
+                    || (op == Op::TargetIntrinsic && view.is_pure_target_intrinsic(inst));
+                if !is_value_only_pure_call(&view, inst) && (!pure || !inst_flags_zero(&view, inst)) {
                     continue;
                 }
-                // Step 2 already hoisted expensive 3-4-chunk 64-bit `IconstWide` constants out of
-                // all enclosing loops; do not hoist cheap 1-2-inst logical masks (e.g. `MASK_7BYTES`)
-                // which fold into immediates and would otherwise burn a live GPR across the loop.
-                if op == Op::IconstWide
-                    && let Some(ty) = inst_ty(&view, inst)
-                    && ty.is_scalar()
-                    && ty.is_int()
-                    && ty.bits(view.head.ptr_bits) == 64
-                    && ty.const_words() == 2
-                    && let Some(at) = get_u32(view.data, inst).map(u32_ix)
-                    && let Some(words) = view.extra.get(at..at.saturating_add(2))
-                    && !is_expensive_wide_const(low_u64(wide_value(words, 64)))
-                {
-                    continue;
+                // Step 2 alone places wide i64 constants. Leave cheap masks and
+                // constants without a proven non-loop destination in place.
+                if op == Op::IconstWide {
+                    let Some(ty) = inst_ty(&view, inst) else { continue };
+                    if ty.is_scalar() && ty.is_int() && ty.bits(view.head.ptr_bits) == 64 && ty.const_words() == 2 {
+                        continue;
+                    }
                 }
                 let mut all_ok = true;
-                // "Are all operands invariant": `LoopPass::Licm.is_pure` admits no terminator, so
-                // `inst` has no edge args.
+                // Check every operand, including the full argument list of calls and intrinsics.
                 for_each_operand_use(&view, inst, |v| {
                     let vi = u32_ix(v);
                     let def_b = get_u32(&inst_block, vi).unwrap_or(NONE);
@@ -520,7 +540,8 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     let already_hoisted_here = h_blk != NONE
                         && h_blk <= preheader
                         && dom.dominates(h_blk, preheader);
-                    if !defined_outside && !already_hoisted_here {
+                    // Uninit may choose fresh bits on each dynamic use.
+                    if (!defined_outside && !already_hoisted_here) || view.op(vi) == Op::Uninit {
                         all_ok = false;
                     }
                 });
@@ -554,8 +575,8 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = scratch_filled(len, NONE, scratch);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
 
     for b in 0..blocks {
         func.block_starts.push(usize_u32(func.ops.len()));
@@ -592,6 +613,7 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::hoist_loop_invariants;
+    use crate::tests::must_ok_msg;
     use crate::{
         Block, BlockKind, Flags, IntCond, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
@@ -599,6 +621,54 @@ mod tests {
         func::Conv,
         verify,
     };
+
+    #[test]
+    fn licm_hoists_only_invariant_pure_intrinsics() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let word = Param::of(Ty::I64);
+        let sig = b.sig(Conv::C, Variadic::No, &[word, word], &[word]);
+        b.set_signature(sig);
+        let crc = b.intrinsic("llvm.x86.sse42.crc32.64.64", sig);
+        let timer_sig = b.sig(Conv::C, Variadic::No, &[], &[word]);
+        let timer = b.intrinsic("llvm.x86.rdtsc", timer_sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let header = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let seed = b.param(Ty::I64);
+        let limit = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        b.jump((header, &[zero]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let fixed = b.target_intrinsic(crc, &[seed, limit]);
+        let varying = b.target_intrinsic(crc, &[fixed, i]);
+        let ticks = b.target_intrinsic(timer, &[]);
+        let result = b.binary(Op::Xor, Flags::NONE, varying, ticks);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        let again = b.icmp(IntCond::Ult, next, limit);
+        b.br(Flags::NONE, again, (header, &[next]), (exit, &[result]));
+
+        b.begin(exit);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+        let func = must_ok_msg(b.finish_checked(), "intrinsic loop");
+        let (hoisted, count) = must_ok_msg(hoist_loop_invariants(func.view(), TestHeap), "LICM");
+        let view = hoisted.view();
+        must_ok_msg(verify::verify_in(view, TestHeap), "valid hoisted loop");
+        assert_eq!(count, 1);
+        let occurrences = |block, id| {
+            view.block(block)
+                .filter(|&inst| view.op(inst) == Op::TargetIntrinsic && view.operands(inst).intrinsic() == id)
+                .count()
+        };
+        assert_eq!(occurrences(entry, crc), 1);
+        assert_eq!(occurrences(header, crc), 1);
+        assert_eq!(occurrences(header, timer), 1);
+    }
 
     #[test]
     fn licm_hoists_uitofp_out_of_loop() {
@@ -641,13 +711,13 @@ mod tests {
             b.begin(exit);
             let out = b.param(Ty::F64);
             b.ret(&[out]);
-            b.finish_checked().expect("builds LICM uitofp loop")
+            must_ok_msg(b.finish_checked(), "builds LICM uitofp loop")
         };
 
         let (hoisted_fn, hoisted_count) =
-            hoist_loop_invariants(func_licm.view(), alloc).expect("LICM runs");
+            must_ok_msg(hoist_loop_invariants(func_licm.view(), alloc), "LICM runs");
         assert!(hoisted_count >= 1, "expected loop-invariant UitoFp to be hoisted");
-        verify(hoisted_fn.view()).expect("verified after LICM");
+        must_ok_msg(verify(hoisted_fn.view()), "verified after LICM");
         let hv = hoisted_fn.view();
         // `UitoFp` must now live in entry block 0, not in the loop body!
         let uitofp_in_entry = hv.block(Block(0)).any(|i| hv.op(i) == Op::UitoFp);
@@ -657,8 +727,8 @@ mod tests {
         assert!(!uitofp_elsewhere, "no UitoFp should remain inside the loop");
         for (nv, cv) in [(7u128, 0u128), (7, 5), (1024, 3)] {
             let args = [Val::Int(nv), Val::Int(cv)];
-            let before = eval::run_in(func_licm.view(), &args, 10_000, alloc).expect("eval before");
-            let after = eval::run_in(hv, &args, 10_000, alloc).expect("eval after");
+            let before = must_ok_msg(eval::run_in(func_licm.view(), &args, 10_000, alloc), "eval before");
+            let after = must_ok_msg(eval::run_in(hv, &args, 10_000, alloc), "eval after");
             assert_eq!(after, before);
         }
     }

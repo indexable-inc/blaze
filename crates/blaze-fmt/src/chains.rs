@@ -60,6 +60,7 @@
 use std::borrow::Cow;
 use core::cmp::min;
 
+use crate::ast::ExprKind as E;
 use crate::ast;
 use crate::span::{BytePos, Span, symbol};
 use blaze_trace::debug;
@@ -84,7 +85,7 @@ pub(crate) fn rewrite_chain(
     context: &RewriteContext<'_>,
     shape: Shape,
 ) -> RewriteResult {
-    let chain = Chain::from_ast(expr, context);
+    let chain = Chain::from_ast(expr, context).unknown_error()?;
     debug!("rewrite_chain {:?} {:?}", chain, shape);
 
     // If this is just an expression with some `?`s, then format it trivially and
@@ -156,7 +157,16 @@ impl<'a> ChainItemKind<'a> {
     fn is_tup_field_access_expr(expr: &ast::Expr) -> bool {
         match &expr.kind {
             ast::ExprKind::Field(_, right) => Self::is_tup_field_ident(right),
-            _ => false,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+            | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+            | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+            | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Index(..)
+            | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+            | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+            | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..)
+            | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+            | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
         }
     }
 
@@ -192,15 +202,17 @@ impl<'a> ChainItemKind<'a> {
                                 ast::AngleBracketedArg::Arg(generic_arg) => {
                                     Some(Cow::Borrowed(generic_arg))
                                 }
-                                _ => None,
+                                ast::AngleBracketedArg::Constraint(_) => None,
                             })
                             .collect(),
-                        _ => Default::default(),
+                        Some(ast::GenericArgs::Parenthesized(_))
+                        | Some(ast::GenericArgs::ParenthesizedElided(_))
+                        | None => Default::default(),
                     };
                     let kind = ChainItemKind::MethodCall(
                         call.seg.ident,
                         types,
-                        Cow::Borrowed(&call.args[..]),
+                        Cow::Borrowed(call.args.as_slice()),
                     );
                     (kind, Cow::Borrowed(&call.receiver), expr_span.hi())
                 }
@@ -217,7 +229,17 @@ impl<'a> ChainItemKind<'a> {
                 ast::ExprKind::Yield(ast::YieldKind::Postfix(nested)) => {
                     (Self::Yield, Cow::Borrowed(nested), expr_span.hi())
                 }
-                _ => {
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::Tup(..) | E::Binary(..)
+                | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+                | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+                | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::TryBlock(..)
+                | E::Assign(..) | E::AssignOp(..) | E::Index(..) | E::Range(..) | E::Underscore
+                | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+                | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+                | E::Repeat(..) | E::Paren(..) | E::Try(..)
+                | E::Yield(ast::YieldKind::Prefix(_)) | E::Yeet(..)
+                | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+                | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
                     let parens = is_postfix_receiver && should_add_parens(expr, context);
                     return (
                         ChainItemKind::Parent {
@@ -240,10 +262,12 @@ impl<'a> ChainItemKind<'a> {
                                 ast::AngleBracketedArg::Arg(generic_arg) => {
                                     Some(Cow::Owned(generic_arg))
                                 }
-                                _ => None,
+                                ast::AngleBracketedArg::Constraint(_) => None,
                             })
                             .collect(),
-                        _ => Default::default(),
+                        Some(ast::GenericArgs::Parenthesized(_))
+                        | Some(ast::GenericArgs::ParenthesizedElided(_))
+                        | None => Default::default(),
                     };
                     let kind = ChainItemKind::MethodCall(
                         call.seg.ident,
@@ -265,7 +289,17 @@ impl<'a> ChainItemKind<'a> {
                 ast::ExprKind::Yield(ast::YieldKind::Postfix(nested)) => {
                     (Self::Yield, Cow::Owned(*nested), expr_span.hi())
                 }
-                _ => {
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::Tup(..) | E::Binary(..)
+                | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+                | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+                | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::TryBlock(..)
+                | E::Assign(..) | E::AssignOp(..) | E::Index(..) | E::Range(..) | E::Underscore
+                | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+                | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+                | E::Repeat(..) | E::Paren(..) | E::Try(..)
+                | E::Yield(ast::YieldKind::Prefix(_)) | E::Yeet(..)
+                | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+                | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
                     let parens = is_postfix_receiver && should_add_parens(&expr, context);
                     return (
                         ChainItemKind::Parent {
@@ -369,7 +403,7 @@ struct Chain<'a> {
 }
 
 impl<'a> Chain<'a> {
-    fn from_ast(expr: &'a ast::Expr, context: &RewriteContext<'_>) -> Chain<'a> {
+    fn from_ast(expr: &'a ast::Expr, context: &RewriteContext<'_>) -> Option<Chain<'a>> {
         // Un-parse the expression tree into ChainItems
         let mut rev_children = vec![];
         let mut sub_tries = 0;
@@ -419,17 +453,7 @@ impl<'a> Chain<'a> {
         }
 
         fn is_post_comment(s: &str) -> bool {
-            let comment_start_index = s.chars().position(|c| c == '/');
-            if comment_start_index.is_none() {
-                return false;
-            }
-
-            let newline_index = s.chars().position(|c| c == '\n');
-            if newline_index.is_none() {
-                return true;
-            }
-
-            comment_start_index.unwrap() < newline_index.unwrap()
+            s.split('\n').next().is_some_and(|line| line.contains('/'))
         }
 
         fn handle_post_comment<'a>(
@@ -457,7 +481,7 @@ impl<'a> Chain<'a> {
             }
         }
 
-        let parent = rev_children.pop().unwrap();
+        let parent = rev_children.pop()?;
         let mut children = vec![];
         let mut prev_span_end = parent.span.hi();
         let mut iter = rev_children.into_iter().rev().peekable();
@@ -498,12 +522,12 @@ impl<'a> Chain<'a> {
             children.push(chain_item);
 
             // Post-comment
-            if !handle_comment || iter.peek().is_none() {
+            if !handle_comment {
                 continue;
             }
 
-            let next_lo = iter.peek().unwrap().span.lo();
-            let post_comment_span = mk_sp(prev_span_end, next_lo);
+            let Some(next) = iter.peek() else { break };
+            let post_comment_span = mk_sp(prev_span_end, next.span.lo());
             let post_comment_snippet = context.snippet(post_comment_span);
             handle_post_comment(
                 post_comment_span,
@@ -513,18 +537,18 @@ impl<'a> Chain<'a> {
             );
         }
 
-        Chain { parent, children }
+        Some(Chain { parent, children })
     }
 
     fn convert_try(expr: Cow<'a, ast::Expr>, context: &RewriteContext<'_>) -> Cow<'a, ast::Expr> {
-        if let ast::ExprKind::MacCall(mac) = &expr.kind
-            && context.config.use_try_shorthand()
-            && let Some(converted) = convert_try_mac(mac, context)
-        {
-            Cow::Owned(converted)
-        } else {
-            expr
+        if let ast::ExprKind::MacCall(mac) = &expr.kind {
+            if context.config.use_try_shorthand() {
+                if let Some(converted) = convert_try_mac(mac, context) {
+                    return Cow::Owned(converted);
+                }
+            }
         }
+        expr
     }
 }
 
@@ -602,16 +626,15 @@ impl<'a> ChainFormatter<'a> {
     fn new(chain: &'a Chain<'a>) -> Self {
         Self {
             children: &chain.children,
-            rewrites: Vec::with_capacity(chain.children.len() + 1),
+            rewrites: Vec::with_capacity(chain.children.len().min(crate::MAX_INITIAL_CAPACITY)),
             fits_single_line: false,
             child_count: chain.children.len(),
         }
     }
 
     fn pure_root(&mut self) -> Option<String> {
-        if self.children.is_empty() {
-            assert_eq!(self.rewrites.len(), 1);
-            Some(self.rewrites.pop().unwrap())
+        if self.children.is_empty() && self.rewrites.len() == 1 {
+            self.rewrites.pop()
         } else {
             None
         }
@@ -622,7 +645,8 @@ impl<'a> ChainFormatter<'a> {
         context: &RewriteContext<'_>,
         child_shape: Shape,
     ) -> Result<(), RewriteError> {
-        for item in &self.children[..self.children.len() - 1] {
+        let (_, preceding) = self.children.split_last().unknown_error()?;
+        for item in preceding {
             let rewrite = item.rewrite_result(context, child_shape)?;
             self.rewrites.push(rewrite);
         }
@@ -669,10 +693,12 @@ impl<'a> ChainFormatter<'a> {
         child_shape: Shape,
     ) -> Result<(), RewriteError> {
         let last = self.children.last().unknown_error()?;
-        let extendable = may_extend && last_line_extendable(&self.rewrites[0]);
-        let prev_last_line_width = last_line_width(&self.rewrites[0], context.config.tab_spaces());
+        let root = self.rewrites.first().unknown_error()?;
+        let extendable = may_extend && last_line_extendable(root);
+        let prev_last_line_width = last_line_width(root, context.config.tab_spaces());
 
-        // Total of all items excluding the last.
+        // ChainItem reserves and prints its own trailing '?'s. The last
+        // rewrite's measured width therefore already includes them.
         let almost_total = if extendable {
             prev_last_line_width
         } else {
@@ -680,7 +706,7 @@ impl<'a> ChainFormatter<'a> {
                 .iter()
                 .map(|rw| utils::unicode_str_width(rw))
                 .sum()
-        } + last.tries;
+        };
         let one_line_budget = if self.child_count == 1 {
             shape.width
         } else {
@@ -691,12 +717,13 @@ impl<'a> ChainFormatter<'a> {
         let all_in_one_line = !self.children.iter().any(ChainItem::is_comment)
             && self.rewrites.iter().all(|s| !s.contains('\n'))
             && one_line_budget > 0;
+        let overhead = shape.rhs_overhead(context.config);
         let last_shape = if all_in_one_line {
-            shape.sub_width(last.tries, last.span)?
+            shape
         } else if extendable {
-            child_shape.sub_width(last.tries, last.span)?
+            child_shape
         } else {
-            child_shape.sub_width(shape.rhs_overhead(context.config) + last.tries, last.span)?
+            child_shape.sub_width(overhead, last.span)?
         };
 
         let mut last_subexpr_str = None;
@@ -718,7 +745,9 @@ impl<'a> ChainFormatter<'a> {
                     // 2. `last_child_str.lines().count() >= 5`.
                     let line_count = rw.lines().count();
                     let could_fit_single_line = first_line_width(&rw) <= one_line_budget;
-                    if could_fit_single_line && line_count >= 5 {
+                    // A vertical retry cannot improve a one-line child. Repeating
+                    // it at every nested method argument multiplies the work.
+                    if could_fit_single_line && (line_count == 1 || line_count >= 5) {
                         last_subexpr_str = Some(rw);
                         self.fits_single_line = all_in_one_line;
                     } else {
@@ -726,10 +755,7 @@ impl<'a> ChainFormatter<'a> {
                         // layout, just by looking at the overflowed rewrite. Now we rewrite the
                         // last child on its own line, and compare two rewrites to choose which is
                         // better.
-                        let last_shape = child_shape.sub_width(
-                            shape.rhs_overhead(context.config) + last.tries,
-                            last.span,
-                        )?;
+                        let last_shape = child_shape.sub_width(overhead, last.span)?;
                         match last.rewrite_result(context, last_shape) {
                             Ok(new_rw) if !could_fit_single_line => {
                                 last_subexpr_str = Some(new_rw);
@@ -741,7 +767,7 @@ impl<'a> ChainFormatter<'a> {
                             Ok(new_rw) => {
                                 last_subexpr_str = Some(new_rw);
                             }
-                            _ => {
+                            Err(_) => {
                                 last_subexpr_str = Some(rw);
                                 self.fits_single_line = could_fit_single_line && all_in_one_line;
                             }
@@ -751,14 +777,17 @@ impl<'a> ChainFormatter<'a> {
             }
         }
 
-        let last_shape = if context.use_block_indent() {
-            last_shape
-        } else {
-            child_shape.sub_width(shape.rhs_overhead(context.config) + last.tries, last.span)?
+        let last_subexpr_str = match last_subexpr_str {
+            Some(rewrite) => rewrite,
+            None => {
+                let fallback = if context.use_block_indent() {
+                    last_shape
+                } else {
+                    child_shape.sub_width(overhead, last.span)?
+                };
+                last.rewrite_result(context, fallback)?
+            }
         };
-
-        let last_subexpr_str =
-            last_subexpr_str.unwrap_or(last.rewrite_result(context, last_shape)?);
         self.rewrites.push(last_subexpr_str);
         Ok(())
     }
@@ -779,14 +808,21 @@ impl<'a> ChainFormatter<'a> {
         };
 
         let mut rewrite_iter = self.rewrites.iter();
-        let mut result = rewrite_iter.next().unwrap().as_str().to_owned();
+        let mut result = rewrite_iter.next().unknown_error()?.as_str().to_owned();
         let children_iter = self.children.iter();
         let iter = rewrite_iter.zip(children_iter);
 
         for (rewrite, chain_item) in iter {
             match chain_item.kind {
                 ChainItemKind::Comment(_, CommentPosition::SameLine) => result.push(' '),
-                _ => result.push_str(&connector),
+                ChainItemKind::Comment(_, CommentPosition::DifferentLine)
+                | ChainItemKind::Parent { .. }
+                | ChainItemKind::MethodCall(..)
+                | ChainItemKind::StructField(_)
+                | ChainItemKind::TupleField { .. }
+                | ChainItemKind::Await
+                | ChainItemKind::Use
+                | ChainItemKind::Yield => result.push_str(&connector),
             }
             result.push_str(rewrite);
         }
@@ -805,23 +841,24 @@ impl<'a> ChainFormatter<'a> {
         let mut root_ends_with_block = parent.kind.is_block_like(context, &root_rewrite);
         let tab_width = context.config.tab_spaces().saturating_sub(shape.offset);
 
-        while root_rewrite.len() <= tab_width && !root_rewrite.contains('\n') {
-            let item = &self.children[0];
+        let mut root_width = first_line_width(&root_rewrite);
+        while root_width <= tab_width && !root_rewrite.contains('\n') {
+            let Some((item, rest)) = self.children.split_first() else { break };
             if let ChainItemKind::Comment(..) = item.kind {
                 break;
             }
-            let shape = shape.offset_left(root_rewrite.len(), item.span)?;
+            let shape = shape.offset_left(root_width, item.span)?;
             match &item.rewrite_result(context, shape) {
-                Ok(rewrite) => root_rewrite.push_str(rewrite),
+                Ok(rewrite) => {
+                    root_width = root_width.saturating_add(first_line_width(rewrite));
+                    root_rewrite.push_str(rewrite);
+                }
                 Err(_) => break,
             }
 
             root_ends_with_block = last_line_extendable(&root_rewrite);
 
-            self.children = &self.children[1..];
-            if self.children.is_empty() {
-                break;
-            }
+            self.children = rest;
         }
         self.rewrites.push(root_rewrite);
         Ok(RootLayout::Block { ends_with_block: root_ends_with_block })
@@ -844,7 +881,7 @@ impl<'a> ChainFormatter<'a> {
         };
 
         if !multiline || parent.kind.is_block_like(context, &root_rewrite) {
-            let item = &self.children[0];
+            let (item, rest) = self.children.split_first().unknown_error()?;
             if let ChainItemKind::Comment(..) = item.kind {
                 self.rewrites.push(root_rewrite);
                 return Ok(RootLayout::Visual { offset });
@@ -868,7 +905,7 @@ impl<'a> ChainFormatter<'a> {
                 offset = 0;
             }
 
-            self.children = &self.children[1..];
+            self.children = rest;
         }
 
         self.rewrites.push(root_rewrite);
@@ -876,12 +913,36 @@ impl<'a> ChainFormatter<'a> {
     }
 }
 
+#[test]
+fn chain_width_and_nested_method_arguments_are_stable() {
+    let exact = "receiver.result?";
+    for (src, width, want) in [
+        // The enclosing function adds four columns.
+        (exact, exact.len() + 4, exact),
+        ("ééé.data.processing_result", 26, "ééé.data\n    .processing_result"),
+        (
+            "outer.call(outer.call(outer.call(outer.call(outer.call(x)))))",
+            100,
+            "outer.call(outer.call(outer.call(outer.call(outer.call(x)))))",
+        ),
+    ] {
+        let mut config = crate::Config::default();
+        config.set().max_width(width);
+        for input in [src, want] {
+            let Some(formatted) = crate::format_code_block(input, &config, false) else {
+                panic!("the chain parses and fits");
+            };
+            assert_eq!(formatted.snippet, want);
+        }
+    }
+}
+
 /// Removes try operators (`?`s) that appear in the given string. If removing
 /// them leaves an empty line, remove that line as well unless it is the first
 /// line (we need the first newline for detecting pre/post comment).
 fn trim_tries(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut line_buffer = String::with_capacity(s.len());
+    let mut result = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
+    let mut line_buffer = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
     for (kind, rich_char) in CharClasses::new(s.chars()) {
         match rich_char.get_char() {
             '\n' => {
@@ -908,14 +969,34 @@ fn trim_tries(s: &str) -> String {
 /// 1. .method();
 /// ```
 /// Which all need parenthesis or a space before `.method()`.
-fn should_add_parens(expr: &ast::Expr, context: &RewriteContext<'_>) -> bool {
+pub(crate) fn should_add_parens(expr: &ast::Expr, context: &RewriteContext<'_>) -> bool {
     match expr.kind {
         ast::ExprKind::Lit(ref lit) => crate::expr::lit_ends_in_dot(lit, context),
         ast::ExprKind::Closure(ref cl) => match cl.body.kind {
             ast::ExprKind::Range(_, _, ast::RangeLimits::HalfOpen) => true,
             ast::ExprKind::Lit(ref lit) => crate::expr::lit_ends_in_dot(lit, context),
-            _ => false,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Cast(..) | E::Type(..)
+            | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+            | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+            | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+            | E::Index(..) | E::Range(_, _, ast::RangeLimits::Closed)
+            | E::Underscore | E::Path(..) | E::AddrOf(..)
+            | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+            | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            | E::Dummy => false,
         },
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Cast(..) | E::Type(..) | E::Let(..)
+        | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+        | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+        | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => false,
     }
 }

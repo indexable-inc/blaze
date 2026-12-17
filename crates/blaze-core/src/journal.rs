@@ -6,6 +6,8 @@
 
 use core::fmt;
 
+use blaze_own::{Alloc, AllocFailure, LenIdx as _, cap};
+
 #[cfg(any(windows, test))]
 pub(crate) mod barrier;
 
@@ -15,9 +17,14 @@ use crate::FileName;
 /// its completion carries. A column longer is refused as a whole before any name is stamped.
 pub const STAMP_MOST: usize = 1 << 20;
 
-/// `names` refused as a whole, before any is stamped, when there are more than [`STAMP_MOST`]:
-/// what every driver's [`crate::Effect::Stamp`] asks first.
+/// Refuse the whole stamp before any I/O if a row was invalid or the column is too long.
 pub(crate) fn stamp_rows(names: &Names) -> std::io::Result<()> {
+    if let Some((row, why)) = names.invalid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid stamp name at row {row}: {why}"),
+        ));
+    }
     match names.len() <= STAMP_MOST {
         true => Ok(()),
         false => Err(std::io::Error::other(format!(
@@ -36,11 +43,20 @@ pub struct Names {
     bytes: Vec<u8>,
     /// Where each name starts in `bytes`; it ends at the NUL before the next start.
     starts: Vec<u32>,
+    /// Only offsets beyond 4 GiB need a wider index. Starts increase strictly.
+    wide: Vec<usize>,
+    /// The first rejected row from a caller that requires every row to be stamped.
+    invalid: Option<(usize, crate::JoinError)>,
 }
 
 impl Names {
     pub fn with_capacity(names: usize, bytes: usize) -> Names {
-        Names { bytes: Vec::with_capacity(bytes), starts: Vec::with_capacity(names) }
+        Names {
+            bytes: Vec::with_capacity(bytes.min(1 << 20)),
+            starts: Vec::with_capacity(names.min(STAMP_MOST)),
+            wide: Vec::new(),
+            invalid: None,
+        }
     }
 
     pub fn push(&mut self, name: &FileName) {
@@ -49,40 +65,41 @@ impl Names {
 
     /// Adds `name` if it is a [`FileName`]'s text; `false`, adding nothing, if not.
     pub fn push_str(&mut self, name: &str) -> bool {
-        let ok = FileName::is_valid(name) && !name.as_bytes().contains(&0);
+        let ok = FileName::is_valid(name);
         if ok {
             self.push_unchecked(name);
         }
         ok
     }
 
-    /// Adds `name`, which the caller holds as a [`FileName`]'s text already (a name of a column
-    /// that was checked as it was opened): not checked again.
+    /// Adds a required row. Invalid text never enters the column and causes the whole
+    /// [`crate::Effect::Stamp`] to fail until [`Self::clear`].
     pub fn push_checked(&mut self, name: &str) {
-        debug_assert!(FileName::is_valid(name) && !name.as_bytes().contains(&0), "{name:?}");
-        self.push_unchecked(name);
+        match FileName::validate(name) {
+            Ok(()) => self.push_unchecked(name),
+            Err(why) => {
+                if self.invalid.is_none() {
+                    self.invalid = Some((self.len(), why));
+                }
+            }
+        }
     }
 
-    /// Of `bytes` laid out as a [`Names`] keeps them (each name's text and a NUL, one after
-    /// another) and where each name starts in them, for names checked as [`FileName`]s already
-    /// (a column of an image, checked as it was opened): one copy, nothing checked again.
-    pub fn from_checked(bytes: &[u8], starts: Vec<u32>) -> Names {
-        debug_assert!(
-            starts.is_empty() == bytes.is_empty()
-                && starts.first().is_none_or(|it| *it == 0)
-                && starts.iter().enumerate().all(|(at, &start)| {
-                    let end = starts.get(at + 1).map_or(bytes.len(), |&it| it as usize);
-                    let name = bytes.get(start as usize..end).unwrap_or_default();
-                    name.split_last().is_some_and(|(nul, name)| {
-                        *nul == 0
-                            && core::str::from_utf8(name)
-                                .is_ok_and(|it| FileName::is_valid(it) && !it.contains('\0'))
-                    })
-                }),
-            "not names laid out as Names keeps them"
-        );
-        // alloc: one copy per sweep of a whole column.
-        Names { bytes: bytes.to_vec(), starts }
+    /// Copy a column after checking that its offsets partition the bytes into valid
+    /// NUL-terminated file names.
+    pub fn from_checked(bytes: &[u8], starts: &[u32]) -> Option<Names> {
+        if starts.is_empty() != bytes.is_empty() || starts.first().is_some_and(|&at| at != 0) {
+            return None;
+        }
+        for (at, &start) in starts.iter().enumerate() {
+            let end = starts.get(at + 1).map_or(bytes.len(), |&it| it.to_usize());
+            let name = bytes.get(start.to_usize()..end)?.strip_suffix(&[0])?;
+            if !core::str::from_utf8(name).is_ok_and(FileName::is_valid) {
+                return None;
+            }
+        }
+        // alloc: one copy of each column.
+        Some(Names { bytes: bytes.to_vec(), starts: starts.to_vec(), ..Self::default() })
     }
 
     /// `dir`, a `/`, then `rest`, if that is a name.
@@ -93,58 +110,70 @@ impl Names {
             self.bytes.push(b'/');
         }
         self.bytes.extend_from_slice(rest.as_bytes());
-        let ok = core::str::from_utf8(&self.bytes[start..])
-            .is_ok_and(|it| FileName::is_valid(it) && !it.as_bytes().contains(&0));
+        let ok = core::str::from_utf8(self.bytes.get(start..).unwrap_or_default())
+            .is_ok_and(FileName::is_valid);
         if ok {
             self.bytes.push(0);
-            self.starts.push(u32::try_from(start).expect("names of under 4 GiB"));
+            self.record_start(start);
         } else {
             self.bytes.truncate(start);
         }
         ok
     }
 
-    #[expect(
-        blaze::narrowed_len,
-        reason = "name starts are u32 offsets into one buffer of names: past 4 GiB of names this \
-                  needs a typed refusal like `push`'s"
-    )]
+    fn record_start(&mut self, start: usize) {
+        match u32::try_from(start) {
+            Ok(offset) => self.starts.push(offset),
+            Err(_) => self.wide.push(start),
+        }
+    }
+
     fn push_unchecked(&mut self, name: &str) {
-        let start = u32::try_from(self.bytes.len()).expect("names of under 4 GiB");
+        let start = self.bytes.len();
         self.bytes.extend_from_slice(name.as_bytes());
         self.bytes.push(0);
-        self.starts.push(start);
+        self.record_start(start);
     }
 
     pub fn len(&self) -> usize {
-        self.starts.len()
+        self.starts.len() + self.wide.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.starts.is_empty()
+        self.starts.is_empty() && self.wide.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.starts.clear();
+        self.wide.clear();
+        self.invalid = None;
     }
 
-    /// The name at `at` with its NUL.
+    /// The name at `at` with its NUL. An absent row is the empty C string,
+    /// which cannot be a valid file name.
     pub fn with_nul(&self, at: usize) -> &[u8] {
-        let start = self.starts[at] as usize;
-        let end = self.starts.get(at + 1).map_or(self.bytes.len(), |&it| it as usize);
-        &self.bytes[start..end]
+        if at >= self.len() {
+            return b"\0";
+        }
+        let offset = |i: usize| match self.starts.get(i) {
+            Some(&start) => start.to_usize(),
+            None => self.wide.get(i - self.starts.len()).copied().unwrap_or(self.bytes.len()),
+        };
+        let start = offset(at);
+        let end = offset(at + 1);
+        self.bytes.get(start..end).unwrap_or(b"\0")
     }
 
-    /// The name at `at`.
+    /// The name at `at`, or the empty string for an absent row.
     pub fn get(&self, at: usize) -> &str {
         let bytes = self.with_nul(at);
-        core::str::from_utf8(&bytes[..bytes.len() - 1]).expect("pushed as a str")
+        core::str::from_utf8(bytes.strip_suffix(b"\0").unwrap_or_default()).unwrap_or_default()
     }
 
-    /// The name at `at` as a C string, for the system's calls.
+    /// The name at `at` as a C string, or the empty C string for an absent row.
     pub fn c_str(&self, at: usize) -> &core::ffi::CStr {
-        core::ffi::CStr::from_bytes_with_nul(self.with_nul(at)).expect("one NUL, at the end")
+        core::ffi::CStr::from_bytes_with_nul(self.with_nul(at)).unwrap_or_default()
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
@@ -181,6 +210,12 @@ pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFLNK: u32 = 0o120000;
+
+/// Read one complete field from a journal or OS record, allowing unaligned offsets.
+pub(crate) fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    let Ok(field) = bytes.get(at..)?.get(..N)?.try_into() else { return None };
+    Some(field)
+}
 
 impl Stamp {
     /// Of a name with nothing there.
@@ -231,26 +266,27 @@ impl Stamp {
     }
 
     /// Little-endian, `BYTES` long, as an image keeps it.
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.ino.to_le_bytes());
-        out.extend_from_slice(&self.size.to_le_bytes());
-        out.extend_from_slice(&self.mtime_ns.to_le_bytes());
-        out.extend_from_slice(&self.ctime_ns.to_le_bytes());
-        out.extend_from_slice(&self.dev.to_le_bytes());
-        out.extend_from_slice(&self.mode.to_le_bytes());
+    pub fn encode(&self, out: &mut cap::Vec<u8>) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        out.try_reserve(Self::BYTES)?;
+        out.try_extend_from_slice(&self.ino.to_le_bytes())?;
+        out.try_extend_from_slice(&self.size.to_le_bytes())?;
+        out.try_extend_from_slice(&self.mtime_ns.to_le_bytes())?;
+        out.try_extend_from_slice(&self.ctime_ns.to_le_bytes())?;
+        out.try_extend_from_slice(&self.dev.to_le_bytes())?;
+        out.try_extend_from_slice(&self.mode.to_le_bytes())
     }
 
     /// Of [`Stamp::encode`]'s bytes, read in place; `None` when fewer than `BYTES`.
     pub fn decode(bytes: &[u8]) -> Option<Stamp> {
-        let bytes: &[u8; Stamp::BYTES] = bytes.get(..Stamp::BYTES)?.try_into().ok()?;
-        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
         Some(Stamp {
-            ino: word(0),
-            size: word(8),
-            mtime_ns: word(16),
-            ctime_ns: word(24),
-            dev: word(32),
-            mode: u32::from_le_bytes(bytes[40..44].try_into().expect("4 bytes")),
+            ino: u64::from_le_bytes(word(bytes, 0)?),
+            size: u64::from_le_bytes(word(bytes, 8)?),
+            mtime_ns: u64::from_le_bytes(word(bytes, 16)?),
+            ctime_ns: u64::from_le_bytes(word(bytes, 24)?),
+            dev: u64::from_le_bytes(word(bytes, 32)?),
+            mode: u32::from_le_bytes(word(bytes, 40)?),
         })
     }
 }
@@ -285,42 +321,50 @@ impl Cursor {
     /// [`Cursor::encode`]'s bytes, with no allocation: the one encoder of the form (the
     /// journal helper's wire carries them opaque, blaze-watch helper.rs `JournalAt`).
     pub fn to_bytes(&self) -> [u8; Cursor::BYTES] {
-        let (kind, words): (u8, [u64; 3]) = match *self {
-            Cursor::None => (0, [0; 3]),
-            Cursor::FsEvents { event, volume } => (
-                1,
-                [
-                    event,
-                    u64::from_le_bytes(volume[..8].try_into().expect("8 bytes")),
-                    u64::from_le_bytes(volume[8..].try_into().expect("8 bytes")),
-                ],
-            ),
-            Cursor::Usn { volume, journal, next } => (2, [volume, journal, next as u64]),
-            Cursor::Sim { journal, next } => (3, [journal, next, 0]),
-        };
         let mut out = [0u8; Cursor::BYTES];
-        out[0] = kind;
-        for (n, word) in words.iter().enumerate() {
-            out[1 + n * 8..9 + n * 8].copy_from_slice(&word.to_le_bytes());
+        let [kind, payload @ ..] = &mut out;
+        let mut rest = payload.iter_mut();
+        let mut put = |bytes: &[u8]| {
+            for (&src, dst) in bytes.iter().zip(rest.by_ref()) {
+                *dst = src;
+            }
+        };
+        match *self {
+            Cursor::None => {}
+            Cursor::FsEvents { event, volume } => {
+                *kind = 1;
+                put(&event.to_le_bytes());
+                put(&volume);
+            }
+            Cursor::Usn { volume, journal, next } => {
+                *kind = 2;
+                put(&volume.to_le_bytes());
+                put(&journal.to_le_bytes());
+                put(&next.to_le_bytes());
+            }
+            Cursor::Sim { journal, next } => {
+                *kind = 3;
+                put(&journal.to_le_bytes());
+                put(&next.to_le_bytes());
+            }
         }
         out
     }
 
     /// Of [`Cursor::encode`]'s bytes; `None` for fewer than `BYTES` or an unknown kind.
     pub fn decode(bytes: &[u8]) -> Option<Cursor> {
-        let bytes = bytes.get(..Cursor::BYTES)?;
-        let word =
-            |n: usize| u64::from_le_bytes(bytes[1 + n * 8..9 + n * 8].try_into().expect("8 bytes"));
-        Some(match bytes[0] {
+        let bytes = bytes.get(..Self::BYTES)?;
+        let first = u64::from_le_bytes(word(bytes, 1)?);
+        let second = u64::from_le_bytes(word(bytes, 9)?);
+        Some(match *bytes.first()? {
             0 => Cursor::None,
-            1 => {
-                let mut volume = [0; 16];
-                volume[..8].copy_from_slice(&word(1).to_le_bytes());
-                volume[8..].copy_from_slice(&word(2).to_le_bytes());
-                Cursor::FsEvents { event: word(0), volume }
-            }
-            2 => Cursor::Usn { volume: word(0), journal: word(1), next: word(2) as i64 },
-            3 => Cursor::Sim { journal: word(0), next: word(1) },
+            1 => Cursor::FsEvents { event: first, volume: word(bytes, 9)? },
+            2 => Cursor::Usn {
+                volume: first,
+                journal: second,
+                next: i64::from_le_bytes(word(bytes, 17)?),
+            },
+            3 => Cursor::Sim { journal: first, next: second },
             _ => return None,
         })
     }
@@ -329,7 +373,7 @@ impl Cursor {
 /// Why changes under a directory are not all named: whoever watches looks at that subtree
 /// again (its stamps, and the entries of each directory whose stamp moved), and nothing else;
 /// for [`Lost::Unnamed`], only the directory's own entries.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Lost {
     /// The system keeps no journal across a restart (Linux): what changed since the cursor
     /// is not known.
@@ -400,7 +444,7 @@ pub struct Journaled {
 pub(crate) fn first_on_linux(since: &Cursor) -> crate::Done {
     let whole = match since {
         Cursor::None => None,
-        _ => Some(Lost::NoJournal),
+        Cursor::FsEvents { .. } | Cursor::Usn { .. } | Cursor::Sim { .. } => Some(Lost::NoJournal),
     };
     // alloc: once per batch the system told, handed to the asker.
     crate::Done::Journaled(Box::new(Journaled {
@@ -452,7 +496,7 @@ pub(crate) fn live(dir: &FileName, done: crate::Done) -> crate::Done {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Cursor, Names, Stamp, cap, stamp_rows};
 
     #[test]
     fn names_keep_each_name_and_its_nul() {
@@ -466,19 +510,47 @@ mod tests {
         assert_eq!(names.iter().collect::<Vec<_>>(), ["src/lib.rs", "src/main.rs", "Cargo.toml"]);
         assert_eq!(names.c_str(1).to_bytes(), b"src/main.rs");
         assert_eq!(names.with_nul(2), b"Cargo.toml\0");
-        let copied = Names::from_checked(&names.bytes, names.starts.clone());
-        assert_eq!(copied, names);
-        assert_eq!(Names::from_checked(&[], Vec::new()), Names::default());
+        let copied = Names::from_checked(&names.bytes, &names.starts);
+        assert_eq!(copied, Some(names));
+        assert_eq!(Names::from_checked(&[], &[]), Some(Names::default()));
+        assert_eq!(Names::from_checked(b"x\0", &[1]), None);
+        assert_eq!(Names::from_checked(b"x\0", &[0, 0]), None);
+        assert_eq!(Names::from_checked(b"x\0", &[0, 3]), None);
+        assert_eq!(Names::from_checked(b"x", &[0]), None);
+        assert_eq!(Names::from_checked(b"x\0y\0", &[0]), None);
+    }
+
+    #[test]
+    fn a_bad_required_row_refuses_the_whole_stamp_until_clear() {
+        let mut names = Names::with_capacity(2, 32);
+        names.push_checked("../outside");
+        assert!(names.is_empty());
+        assert_eq!(stamp_rows(&names).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        names.push_checked("src/lib.rs");
+        assert_eq!(names.get(0), "src/lib.rs");
+        assert!(stamp_rows(&names).is_err());
+        names.clear();
+        names.push_checked("src/lib.rs");
+        assert!(stamp_rows(&names).is_ok());
+        names.push_checked("file\0suffix");
+        assert_eq!(names.len(), 1);
+        assert!(stamp_rows(&names).is_err());
     }
 
     #[test]
     fn stamps_and_cursors_round_trip() {
         let stamp =
             Stamp { ino: 7, size: 1 << 40, mtime_ns: 3, ctime_ns: u64::MAX, dev: 0x5155, mode: 0o100755 };
-        let mut bytes = Vec::new();
-        stamp.encode(&mut bytes);
-        assert_eq!(bytes.len(), Stamp::BYTES);
+        use blaze_own::{DropWith, testing::heap};
+        let alloc = heap().alloc();
+        let mut bytes = cap::Vec::<u8>::new();
+        let encoded = with alloc = alloc { stamp.encode(&mut bytes) };
+        let wire = <[u8; Stamp::BYTES]>::try_from(bytes.as_slice());
+        bytes.drop_with(alloc);
+        crate::ok(encoded);
+        let bytes = crate::ok(wire);
         assert_eq!(Stamp::decode(&bytes), Some(stamp));
+        assert_eq!(Stamp::decode(&bytes[..Stamp::BYTES - 1]), None);
         assert!(stamp.is_file() && stamp.executable() && !stamp.is_dir());
         assert!(Stamp::GONE.is_gone());
         let cursors = [
@@ -492,6 +564,7 @@ mod tests {
             cursor.encode(&mut bytes);
             assert_eq!(bytes.len(), Cursor::BYTES);
             assert_eq!(Cursor::decode(&bytes), Some(cursor));
+            assert_eq!(Cursor::decode(&bytes[..Cursor::BYTES - 1]), None);
         }
         assert_eq!(Cursor::decode(&[9; Cursor::BYTES]), None);
         assert_eq!(Cursor::decode(&[0; 3]), None);

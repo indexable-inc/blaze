@@ -42,7 +42,7 @@ use blaze_ids::ContentId;
 
 use crate::{
     driver::TaskFailed,
-    kind::{Body, CodeRecord, FileImage, Key, PlanRecord, Steps, Surface, UnitManifest},
+    kind::{Body, CodeRecord, FileImage, Key, Kind, PlanRecord, Steps, Surface, UnitManifest},
     program::RowChange,
     record::{self, Fact, Owner, Route, StableId, Traced},
 };
@@ -104,9 +104,15 @@ impl<'u> Table<'u> {
     /// The table of unit `unit` owned by `owner` whose surface record is `surface` and whose
     /// bodies made `made`: its fact table read in place.
     pub fn of(unit: u32, owner: Owner, surface: &'u [u8], made: &'u [Fact]) -> Result<Table<'u>, Unanswerable> {
-        let refused = Unanswerable::NotASurface { unit };
-        let root = blaze_format::open::<Traced>(surface).map_err(|_| refused)?;
-        let facts = root.facts.follow(surface).map_err(|_| refused)?;
+        let invalid = |error| {
+            let (at, what) = crate::format_location(error);
+            Unanswerable::SurfaceFormat { unit, at, what }
+        };
+        let root = blaze_format::open::<Traced>(surface).map_err(invalid)?;
+        if root.head.tag != Surface::TAG.0 || root.head.version != Surface::VERSION {
+            return Err(Unanswerable::NotASurface { unit });
+        }
+        let facts = root.facts.follow(surface).map_err(invalid)?;
         Ok(Table { unit, owner, surface, facts, made })
     }
 }
@@ -138,9 +144,10 @@ pub enum Unanswerable {
     NoLate { id: ContentId },
     /// A table whose surface record does not open.
     NotASurface { unit: u32 },
-    /// A fact only the driver answers, from its own key rows: a file a span table reads
-    /// ([`record::FactKind::SpanFile`]). No table holds it, so a table's `absent` would be a
-    /// wrong answer, never given.
+    /// Malformed surface bytes or a broken reference to the fact table.
+    SurfaceFormat { unit: u32, at: u64, what: &'static str },
+    /// A fact only the driver answers: a file a span table reads or a body a plan reads.
+    /// No table holds it, so a table's `absent` would be a wrong answer.
     DriverOwn { id: ContentId },
 }
 
@@ -153,20 +160,32 @@ impl Unanswerable {
                 Unanswerable::NoAsker { .. } => "an ask of what the asking unit sees, by a task with no own surface",
                 Unanswerable::NoLate { .. } => "a late read the request did not read (rule keys-cover-every-input)",
                 Unanswerable::NotASurface { .. } => "a table of the universe whose surface record does not open",
-                Unanswerable::DriverOwn { .. } => "an ask of a file a span table reads: the driver answers it from its key rows, no table does",
+                Unanswerable::SurfaceFormat { what, .. } => what,
+                Unanswerable::DriverOwn { .. } => "only the driver answers a span file or a body's MIR",
             },
         }
     }
 }
 
 fn row(facts: &[Fact], id: &ContentId) -> Option<ContentId> {
-    facts.binary_search_by(|fact| fact.id.cmp(id)).ok().map(|at| facts[at].digest)
+    let at = facts.binary_search_by(|fact| fact.id.cmp(id)).ok()?;
+    facts.get(at).map(|fact| fact.digest)
+}
+
+/// Only these routes can be replayed by a surface or body task's universe.
+pub(crate) fn table_route(id: &ContentId) -> Result<Route, Unanswerable> {
+    let route = record::route(id).map_err(|unrouted| Unanswerable::Unrouted { id: unrouted.id, kind: unrouted.kind })?;
+    if matches!(record::kind_of(id), Some(record::FactKind::SpanFile | record::FactKind::Mir)) {
+        return Err(Unanswerable::DriverOwn { id: *id });
+    }
+    Ok(route)
 }
 
 impl<'u> Universe<'u> {
     /// The table owned by `owner`.
     pub fn table(&self, owner: Owner) -> Option<&Table<'u>> {
-        self.tables.binary_search_by(|table| table.owner.cmp(&owner)).ok().map(|at| &self.tables[at])
+        let at = self.tables.binary_search_by(|table| table.owner.cmp(&owner)).ok()?;
+        self.tables.get(at)
     }
 
     /// The asking unit's own table, if the task has one.
@@ -181,18 +200,13 @@ impl<'u> Universe<'u> {
     /// Floor: one binary search in the owning table. Here: that and one over the universe's
     /// owners (`log u`); nothing allocated.
     pub fn answer(&self, id: &ContentId) -> Result<ContentId, Unanswerable> {
-        let route = record::route(id).map_err(|unrouted| Unanswerable::Unrouted { id: unrouted.id, kind: unrouted.kind })?;
-        if record::kind_of(id) == Some(record::FactKind::SpanFile) {
-            return Err(Unanswerable::DriverOwn { id: *id });
-        }
-        Ok(match route {
+        Ok(match table_route(id)? {
             Route::Outside => row(self.outside, id).ok_or(Unanswerable::NoLate { id: *id })?,
             Route::Asker => {
                 let own = self.own().ok_or(Unanswerable::NoAsker { id: *id })?;
-                match row(own.facts, id).or_else(|| row(own.facts, &record::seen_id())) {
-                    Some(digest) => digest,
-                    None => record::absent(id),
-                }
+                row(own.facts, id)
+                    .or_else(|| row(own.facts, &record::seen_id()))
+                    .ok_or(Unanswerable::NotASurface { unit: own.unit })?
             }
             Route::Surface(owner) => match self.table(owner) {
                 Some(table) => row(table.facts, id).unwrap_or_else(|| record::absent(id)),
@@ -203,6 +217,42 @@ impl<'u> Universe<'u> {
                 None => record::GONE,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::alloc::Global;
+
+    #[test]
+    fn a_malformed_surface_reports_the_unit_and_format_error() {
+        let error = Table::of(7, Owner([1; 8]), &[], &[]).unwrap_err();
+        assert!(matches!(error, Unanswerable::SurfaceFormat { unit: 7, what, .. } if !what.is_empty()));
+    }
+
+    #[test]
+    fn a_body_shares_the_traced_layout_but_is_no_surface() {
+        let key = Key::<Body>::from_id(ContentId([1; 32]));
+        let (_, bytes) = record::write_read(key, &[], &[], &[], Global);
+        let bytes = Aligned::copy_from(&bytes);
+        assert_eq!(Table::of(3, Owner([1; 8]), &bytes, &[]).unwrap_err(), Unanswerable::NotASurface { unit: 3 });
+    }
+
+    #[test]
+    fn an_incomplete_surface_cannot_certify_an_absent_asker_fact() {
+        let tables = [Table { unit: 3, owner: Owner([1; 8]), surface: &[], facts: &[], made: &[] }];
+        let universe = Universe { asker: 3, tables: &tables, outside: &[] };
+        assert_eq!(universe.answer(&record::seen_id()), Err(Unanswerable::NotASurface { unit: 3 }));
+    }
+
+    #[test]
+    fn a_mir_read_needs_the_driver_even_when_the_owner_is_present() {
+        let item = StableId(ContentId([1; 32]));
+        let id = record::mir_id(&item);
+        let tables = [Table { unit: 3, owner: Owner::of_subject(&item.0), surface: &[], facts: &[], made: &[] }];
+        let universe = Universe { asker: 3, tables: &tables, outside: &[] };
+        assert_eq!(universe.answer(&id), Err(Unanswerable::DriverOwn { id }));
     }
 }
 

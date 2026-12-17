@@ -18,6 +18,7 @@
 //!   defaults at each instance's arguments, 4 + 8 = 12.
 
 
+use crate::test_assert::Must;
 use blaze_hash::cap::Map;
 use blaze_ladder::Covariant;
 use blaze_ladder::body_ids::EntryBuffer;
@@ -1065,13 +1066,13 @@ pub extern \"C\" fn main() -> i32 {
         shield: [0; 4],
     };
     // Entity 0: Dragon boss at root (x=10 + vx=5 = 15, hp=500, shield=80)
-    spawn_boss(&mut world, 0, 4, DRAGON);
+    spawn_boss(&mut world, id: 0, parent: 4, b: DRAGON);
     // Entity 1: Goblin minion ChildOf(0), partial override x=3 + vx=2 = 5 => world_x = 15 + 5 = 20, hp = 30
     let minion: UnitPrefab = { x: 3i32, ..GOBLIN };
-    spawn_unit(&mut world, 1, 0, minion);
+    spawn_unit(&mut world, id: 1, parent: 0, u: minion);
     // Entity 2: Fallen goblin (hp = 0)
     let fallen: UnitPrefab = { hp: 0u32 };
-    spawn_unit(&mut world, 2, 0, fallen);
+    spawn_unit(&mut world, id: 2, parent: 0, u: fallen);
 
     cascade_transforms(&mut world);
 
@@ -1119,7 +1120,7 @@ pub extern \"C\" fn main() -> i32 {
         alloc,
         alloc,
     )
-    .expect("inspect PoC");
+    .must("inspect PoC");
     let annotated = blaze_ladder::front2::inspect::render_annotated(&inspected, alloc);
     assert!(annotated.contains("DeadEntity") && annotated.contains("MissingEntity"), "inferred error union hint missing:\n{annotated}");
     assert!(annotated.contains("project ->"), "RecordProject width-subtyping hint missing:\n{annotated}");
@@ -1443,13 +1444,13 @@ impl EqVal for u32 {
     fn eq_val(&self, other: &Self) -> bool { *self == *other }
 }
 impl EqVal for Pos {
-    fn eq_val(&self, other: &Self) -> bool { eq_all(self, other) }
+    fn eq_val(&self, other: &Self) -> bool { eq_all(lhs: self, rhs: other) }
 }
 impl EqVal for Vel {
-    fn eq_val(&self, other: &Self) -> bool { eq_all(self, other) }
+    fn eq_val(&self, other: &Self) -> bool { eq_all(lhs: self, rhs: other) }
 }
 impl EqVal for Health {
-    fn eq_val(&self, other: &Self) -> bool { eq_all(self, other) }
+    fn eq_val(&self, other: &Self) -> bool { eq_all(lhs: self, rhs: other) }
 }
 
 fn eq_all<T>(lhs: &T, rhs: &T) -> bool {
@@ -1473,14 +1474,14 @@ pub extern \"C\" fn main() -> i32 {
     let p = Pos { x: 10, y: 20 };
     let p_copy = require_copy(p);
     let p_clone = p.clone();
-    if !eq_all(&p, &p_copy) || !eq_all(&p, &p_clone) {
+    if !eq_all(lhs: &p, rhs: &p_copy) || !eq_all(lhs: &p, rhs: &p_clone) {
         return 1;
     }
 
     let u1: Unit = { pos: p };
     let u2: Unit = u1.clone();
     let u3: Unit = { pos: Pos { x: 10, y: 99 }, ..u1 };
-    if !eq_all(&u1, &u2) || eq_all(&u1, &u3) {
+    if !eq_all(lhs: &u1, rhs: &u2) || eq_all(lhs: &u1, rhs: &u3) {
         return 2;
     }
     (u2.pos.x as u32 + u2.hp.0) as i32
@@ -1687,7 +1688,7 @@ fn serialize_i32_fields<T>(v: T, out: &mut SerBuf) {
 // Zero-macro live in-place field patcher by runtime field name (`&mut T`).
 fn patch_i32_field<T>(dst: &mut T, target: &'static str, new_val: i32) -> bool {
     inline for (name, field) in dst {
-        if str_eq(name, target) {
+        if str_eq(a: name, b: target) {
             *field = new_val;
             return true;
         }
@@ -1759,20 +1760,20 @@ pub extern \"C\" fn main() -> i32 {
 
     // Snapshot diff via `zip_fields(before_pos, pos)` reports exact changed field and delta.
     let mut pos_diff = SerBuf::new();
-    let pos_delta = diff_i32_fields(before_pos, pos, &mut pos_diff);
+    let pos_delta = diff_i32_fields(before: before_pos, after: pos, out: &mut pos_diff);
     if pos_delta != 32 || !pos_diff.eq_str(\"x:+32;\") {
         return 6;
     }
     // Cloned snapshot still matches `before_pos` with empty diff.
     let mut zero_diff = SerBuf::new();
-    if diff_i32_fields(before_pos, cloned_pos, &mut zero_diff) != 0 || zero_diff.len != 0 {
+    if diff_i32_fields(before: before_pos, after: cloned_pos, out: &mut zero_diff) != 0 || zero_diff.len != 0 {
         return 7;
     }
 
     // Concrete (non-generic) `inline for (name, field) in &mut pos` live patch also works.
     let target_y = runtime_field_name(1);
     inline for (name, field) in &mut pos {
-        if str_eq(name, target_y) {
+        if str_eq(a: name, b: target_y) {
             *field = 30;
         }
     }
@@ -1811,7 +1812,7 @@ pub extern \"C\" fn main() -> i32 {
         return 12;
     }
     let mut hp_diff = SerBuf::new();
-    let hp_delta = diff_i32_fields(before_health, health, &mut hp_diff);
+    let hp_delta = diff_i32_fields(before: before_health, after: health, out: &mut hp_diff);
     if hp_delta != 150 || !hp_diff.eq_str(\"max_hp:+150;\") {
         return 13;
     }
@@ -1843,7 +1844,7 @@ pub extern \"C\" fn main() -> i32 {
 
     // Snapshot diff on composed record: `hp` changed by -25, `y` changed by +35, `x` untouched.
     let mut ent_diff = SerBuf::new();
-    let ent_delta = diff_i32_fields(before_ent, ent, &mut ent_diff);
+    let ent_delta = diff_i32_fields(before: before_ent, after: ent, out: &mut ent_diff);
     if ent_delta != 10 || !ent_diff.eq_str(\"hp:-25;y:+35;\") {
         return 19;
     }
@@ -1951,7 +1952,7 @@ fn sum_fields<T>(v: &T) -> i32 {
 
 fn patch_field<T>(dst: &mut T, target: &'static str, value: i32) -> bool {
     inline for (name, field) in dst {
-        if str_eq(name, target) {
+        if str_eq(a: name, b: target) {
             *field = value;
             return true;
         }
@@ -2020,7 +2021,7 @@ pub extern \"C\" fn main() -> i32 {
     }
     // Generic zip_fields: (42-10) + (20-20) = 32
     let before = Pos { x: 10, y: 20 };
-    if zip_delta(&before, &p) != 32 {
+    if zip_delta(a: &before, b: &p) != 32 {
         return 9;
     }
     // Concrete inline for inside main() (also tests Typer::Record expansion)
@@ -2037,7 +2038,7 @@ pub extern \"C\" fn main() -> i32 {
         return 11;
     }
     // 32 + 10 = 42
-    zip_delta(&before, &p) + sum_fields(&rec)
+    zip_delta(a: &before, b: &p) + sum_fields(&rec)
 }
 ";
     // 1. Whole-program `Front2Program` baseline.
@@ -2048,20 +2049,20 @@ pub extern \"C\" fn main() -> i32 {
     let files = [SourceFile { path: "src/main.rs", text: &text }];
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let tc = Toolchain::none(alloc);
-    let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).expect("program texts");
+    let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).must("program texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = Inputs::new(&user, &tc).must("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("names");
 
     // Pre-check every free fn with `ProjectWorld::check_borrows` (the exact path `blaze check`
     // uses to write typed records for `blaze run`).
     let mut encoded_records = Covariant::new(Map::new(), alloc);
     {
-        let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-        let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).expect("project world");
+        let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).must("check frame");
+        let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).must("project world");
         let mut fn_items = Covariant::new(CapVec::new(), alloc);
         (&names).each_item(0, &mut |item, _| {
             if (&names).kind_of_item(item) == Some(blaze_surface::ItemKind::Function) {
@@ -2077,7 +2078,7 @@ pub extern \"C\" fn main() -> i32 {
             if fn_name != "str_eq" {
                 assert!(borrows.refused.is_none(), "{fn_name}: borrow refused: {:?}", borrows.refused);
             }
-            let bytes = verdict.typed.expect("typed record encoded").expect("clean typed record");
+            let bytes = verdict.typed.must("typed record encoded").must("clean typed record");
             with alloc = alloc {
                 encoded_records.entry(checker_of(item)).or_insert(bytes);
             }
@@ -2129,8 +2130,8 @@ pub extern \"C\" fn main() -> i32 {
         }
     }
 
-    let whole = Front2Program::new(&names, &frame, &files, alloc).expect("whole program");
-    let entry = whole.function(whole.entry().expect("entry")).key;
+    let whole = Front2Program::new(&names, &frame, &files, alloc).must("whole program");
+    let entry = whole.function(whole.entry().must("entry")).must("indexed function row").key;
     let producer = Producers::for_tests(b"inline-for lazy").get::<CodeBuilder>();
     let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
@@ -2139,12 +2140,12 @@ pub extern \"C\" fn main() -> i32 {
         settings: Settings::baseline(OverflowChecks::Off, Panic::Abort),
         toolchain: ToolchainId([7; 32]),
         producer,
-        edition: edition::PackageEdition::of_manifest("blaze-2026.11").expect("blaze edition"),
+        edition: edition::PackageEdition::of_manifest("blaze-2026.11").must("blaze edition"),
     };
 
     let run_lazy_mode = |label: &str, use_records: bool| {
-        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(entry), alloc).expect("lazy program");
-        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("decide_start");
+        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(entry), alloc).must("lazy program");
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).must("decide_start");
         let mut store = MemoryStore::new_in(alloc);
         let walk: Walk<'_> = if use_records {
             let mut maker = LazyWalkMaker {
@@ -2182,7 +2183,7 @@ pub extern \"C\" fn main() -> i32 {
             let got = exec_bzcode10_walk(
                 &walk,
                 &store,
-                |item, site| lazy.source_position(item, site).expect("source position"),
+                |item, site| lazy.source_position(item, site).must("source position"),
                 label,
             );
             assert_eq!(got, 42, "{label}: native execution returned wrong value");
@@ -2209,6 +2210,7 @@ fn exec_bzcode10_walk(
     use blaze_ladder::body_ids::RowKind;
     use blaze_ladder::code_records::{CodeStore, EntryView};
     use blaze_launch_rt::sys::{Code, page};
+    use blaze_mem::align::align_up;
 
     struct Table {
         homes: HashMap<Target, u64>,
@@ -2225,7 +2227,7 @@ fn exec_bzcode10_walk(
             }
             let idx = self.got_values.len();
             assert!(idx < self.got_cap, "GOT capacity exceeded");
-            let slot = self.got_base + (idx as u64) * 8;
+            let slot = self.got_base + u64::try_from(idx).must("GOT slot") * 8;
             self.got_slots.insert(target, slot);
             self.got_values.push((slot, val));
             Ok(slot)
@@ -2238,25 +2240,25 @@ fn exec_bzcode10_walk(
     let mut members = Vec::new();
     for row in 0..walk.len() {
         assert_eq!(walk.kind(row), RowKind::Instance, "{label}: expected Instance row");
-        let bytes = store.get(walk.key(row).expect("record key")).expect("store get").expect("record");
-        members.push((walk.symbol(row), EntryView::read(bytes).expect("entry").record));
+        let bytes = store.get(walk.key(row).must("record key")).must("store get").must("record");
+        members.push((walk.symbol(row), EntryView::read(bytes).must("entry").record));
     }
-    let pg = page().expect("page size");
-    let got_cap = members.len().max(16) * 4;
-    let mut off = (got_cap * 8).next_multiple_of(64);
+    let pg = page().must("page size");
+    let got_cap = members.len().max(16).checked_mul(4).must("fixture GOT capacity");
+    let mut off = align_up(got_cap.checked_mul(8).must("fixture GOT size"), 64);
     let mut layout = Vec::with_capacity(members.len());
     for &(_, view) in &members {
-        let c_off = off.next_multiple_of(1usize << view.code_align());
-        off = c_off + view.code().len();
-        let r_off = off.next_multiple_of(1usize << view.relro_align());
-        off = r_off + view.relro().len();
+        let c_off = align_up(off, 1usize << view.code_align());
+        off = c_off.checked_add(view.code().len()).must("fixture code end");
+        let r_off = align_up(off, 1usize << view.relro_align());
+        off = r_off.checked_add(view.relro().len()).must("fixture relro end");
         layout.push((c_off, r_off));
     }
-    let mut memory = Code::map(off.next_multiple_of(pg)).expect("map");
-    let base = memory.base() as u64;
+    let mut memory = Code::map(align_up(off, pg)).must("map");
+    let base = u64::try_from(memory.base()).must("code address or offset");
     let mut homes = HashMap::new();
     for (i, &(symbol, _)) in members.iter().enumerate() {
-        homes.insert(Target { space: Space::Func, symbol }, base + layout[i].0 as u64);
+        homes.insert(Target { space: Space::Func, symbol }, base + u64::try_from(layout[i].0).must("code address or offset"));
     }
     let mut table = Table { homes, got_base: base, got_slots: HashMap::new(), got_values: Vec::new(), got_cap };
     for (i, &(symbol, view)) in members.iter().enumerate() {
@@ -2273,23 +2275,25 @@ fn exec_bzcode10_walk(
         blaze_tier::record::place_resolved(
             &view,
             symbol,
-            At { code: base + c_off as u64, relro: base + r_off as u64 },
+            At { code: base + u64::try_from(c_off).must("code address or offset"), relro: base + u64::try_from(r_off).must("code address or offset") },
             &mut table,
             &mut code,
             &mut relro,
             &pos_bytes,
         )
         .unwrap_or_else(|e| panic!("{label}: place_resolved failed: {e}"));
-        memory.write(c_off, &code).expect("write code");
+        memory.write(c_off, &code).must("write code");
         if !relro.is_empty() {
-            memory.write(r_off, &relro).expect("write relro");
+            memory.write(r_off, &relro).must("write relro");
         }
     }
     for &(slot, val) in &table.got_values {
-        memory.write((slot - base) as usize, &val.to_le_bytes()).expect("write got");
+        memory.write(usize::try_from(slot - base).must("GOT offset"), &val.to_le_bytes()).must("write got");
     }
     let addr = table.homes[&Target { space: Space::Func, symbol: walk.symbol(0) }];
-    let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
+    // SAFETY: row zero is the fixture’s no-argument i32 entry. Its code and
+    // resolved imports remain mapped in memory through the call.
+    let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(usize::try_from(addr).must("entry address")) };
     main_fn()
 }
 
@@ -2324,21 +2328,21 @@ pub extern \"C\" fn main() -> i32 {
     let files = [SourceFile { path: "src/main.rs", text: &bad }];
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let tc = Toolchain::none(alloc);
-    let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).expect("program texts");
+    let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).must("program texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = Inputs::new(&user, &tc).must("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
-    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("project world");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("names");
+    let mut world = ProjectWorld::new(&names, &frame, &files, alloc).must("project world");
     let mut main_item = None;
     (&names).each_item(0, &mut |it, _| {
         if (&names).name_of(it) == Some("main") {
             main_item = Some(it);
         }
     });
-    let main_item = main_item.expect("main item");
+    let main_item = main_item.must("main item");
     let (verdict, _) = world.check_borrows(BodyRef::Free(main_item), alloc);
     assert!(
         !verdict.diagnostics.is_empty(),
@@ -2487,7 +2491,7 @@ where
     for<F in fields(T)> F: FieldCodec,
 {
     inline for (name, field) in dst {
-        if str_eq(name, key) {
+        if str_eq(a: name, b: key) {
             return field.patch_i32_self(val);
         }
     }
@@ -2535,7 +2539,7 @@ pub extern \"C\" fn main() -> i32 {
     if to_json_len(&ship) != 62 { return 14; }
 
     let other = Pos { x: 1, y: 2 };
-    if sum_pair_json(&ship.pos, &other) != 38 { return 15; }
+    if sum_pair_json(a: &ship.pos, b: &other) != 38 { return 15; }
 
     if !ship.patch_i32_self(10) { return 16; }
     ship.json_len()
@@ -2658,7 +2662,7 @@ pub extern \"C\" fn main() -> i32 {
         assert!(false, "entry");
         return;
     };
-    let entry = whole.function(entry_row).key;
+    let entry = whole.function(entry_row).must("indexed function row").key;
     let producer = Producers::for_tests(b"for-fields lazy").get::<CodeBuilder>();
     let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let Ok(pkg_ed) = edition::PackageEdition::of_manifest("blaze-2026.11") else {
@@ -2720,7 +2724,7 @@ pub extern \"C\" fn main() -> i32 {
             let got = exec_bzcode10_walk(
                 &walk,
                 &store,
-                |item, site| lazy.source_position(item, site).expect("source position"),
+                |item, site| lazy.source_position(item, site).must("source position"),
                 label,
             );
             assert_eq!(got, 44, "{label}: native execution returned wrong value");
@@ -2940,7 +2944,7 @@ fn as_snake_str<E>(v: E) -> &'static str {
 
 fn from_lowercase_str<E>(s: &'static str) -> Opt<E> {
     inline for { lower, value } in variants::<E>() {
-        if str_eq(s, lower) {
+        if str_eq(a: s, b: lower) {
             return Opt::Some(value);
         }
     }
@@ -2976,8 +2980,8 @@ enum Event {
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let mut score: u32 = 0;
-    if str_eq(as_lowercase_str(ViewKind::Archetypes), \"archetypes\") { score = score + 10; }
-    if str_eq(as_snake_str(ViewKind::Inspector), \"inspector\") { score = score + 5; }
+    if str_eq(a: as_lowercase_str(ViewKind::Archetypes), b: \"archetypes\") { score = score + 10; }
+    if str_eq(a: as_snake_str(ViewKind::Inspector), b: \"inspector\") { score = score + 5; }
     if let Opt::Some(ViewKind::Schemas) = from_lowercase_str::<ViewKind>(\"schemas\") {
         score = score + 15;
     }
@@ -3001,18 +3005,18 @@ pub extern \"C\" fn main() -> i32 {
     let files = [SourceFile { path: "src/main.rs", text: &text }];
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let tc = Toolchain::none(alloc);
-    let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).expect("program texts");
+    let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).must("program texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = Inputs::new(&user, &tc).must("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("names");
 
     let mut encoded_records = Covariant::new(Map::new(), alloc);
     {
-        let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-        let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).expect("project world");
+        let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).must("check frame");
+        let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).must("project world");
         let mut fn_items = Covariant::new(CapVec::new(), alloc);
         (&names).each_item(0, &mut |item, _| {
             if (&names).kind_of_item(item) == Some(blaze_surface::ItemKind::Function) {
@@ -3028,7 +3032,7 @@ pub extern \"C\" fn main() -> i32 {
             if fn_name != "str_eq" {
                 assert!(borrows.refused.is_none(), "{fn_name}: borrow refused: {:?}", borrows.refused);
             }
-            let bytes = verdict.typed.expect("typed record encoded").expect("clean typed record");
+            let bytes = verdict.typed.must("typed record encoded").must("clean typed record");
             with alloc = alloc {
                 encoded_records.entry(checker_of(item)).or_insert(bytes);
             }
@@ -3080,8 +3084,8 @@ pub extern \"C\" fn main() -> i32 {
         }
     }
 
-    let whole = Front2Program::new(&names, &frame, &files, alloc).expect("whole program");
-    let entry = whole.function(whole.entry().expect("entry")).key;
+    let whole = Front2Program::new(&names, &frame, &files, alloc).must("whole program");
+    let entry = whole.function(whole.entry().must("entry")).must("indexed function row").key;
     let producer = Producers::for_tests(b"enum-reflect lazy").get::<CodeBuilder>();
     let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
@@ -3090,12 +3094,12 @@ pub extern \"C\" fn main() -> i32 {
         settings: Settings::baseline(OverflowChecks::Off, Panic::Abort),
         toolchain: ToolchainId([7; 32]),
         producer,
-        edition: edition::PackageEdition::of_manifest("blaze-2026.11").expect("blaze edition"),
+        edition: edition::PackageEdition::of_manifest("blaze-2026.11").must("blaze edition"),
     };
 
     let run_lazy_mode = |label: &str, use_records: bool| {
-        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(entry), alloc).expect("lazy program");
-        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("decide_start");
+        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(entry), alloc).must("lazy program");
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).must("decide_start");
         let mut store = MemoryStore::new_in(alloc);
         let walk: Walk<'_> = if use_records {
             let mut maker = LazyWalkMaker {
@@ -3133,7 +3137,7 @@ pub extern \"C\" fn main() -> i32 {
             let got = exec_bzcode10_walk(
                 &walk,
                 &store,
-                |item, site| lazy.source_position(item, site).expect("source position"),
+                |item, site| lazy.source_position(item, site).must("source position"),
                 label,
             );
             assert_eq!(got, 59, "{label}: native execution returned wrong value");
@@ -3274,8 +3278,8 @@ const fn snake_eq(a: &'static str, b: &'static str) -> bool {
     let mut bi = 0usize;
     let mut b_sep = false;
     loop {
-        let (a_ok, ac, next_ai, next_as) = next_snake(a, an, ai, a_sep);
-        let (b_ok, bc, next_bi, next_bs) = next_snake(b, bn, bi, b_sep);
+        let (a_ok, ac, next_ai, next_as) = next_snake(a, n: an, i: ai, sep: a_sep);
+        let (b_ok, bc, next_bi, next_bs) = next_snake(b, n: bn, i: bi, sep: b_sep);
         if !a_ok && !b_ok {
             return true;
         }
@@ -3299,7 +3303,7 @@ const fn has_unique_lowercase_variants<E>() -> bool {
         let a = blaze_variant_name::<E>(i);
         let mut j = i + 1;
         while j < n {
-            if ascii_lower_eq(a, blaze_variant_name::<E>(j)) {
+            if ascii_lower_eq(a: a, b: blaze_variant_name::<E>(j)) {
                 return false;
             }
             j = j + 1;
@@ -3319,7 +3323,7 @@ const fn has_unique_snake_variants<E>() -> bool {
         let a = blaze_variant_name::<E>(i);
         let mut j = i + 1;
         while j < n {
-            if snake_eq(a, blaze_variant_name::<E>(j)) {
+            if snake_eq(a: a, b: blaze_variant_name::<E>(j)) {
                 return false;
             }
             j = j + 1;
@@ -3375,7 +3379,7 @@ impl<E: Enum> EnumMeta for E {
 impl<E: UnitEnum> FromVariantStr for E {
     fn from_variant_str(s: &'static str) -> MyOpt<Self> {
         inline for v in variants::<Self>() {
-            if str_eq(s, v.name) {
+            if str_eq(a: s, b: v.name) {
                 return MyOpt::Some(v.value);
             }
         }
@@ -3389,7 +3393,7 @@ where
 {
     fn from_lowercase_str(s: &'static str) -> MyOpt<Self> {
         inline for v in variants::<Self>() {
-            if str_eq(s, v.lower) {
+            if str_eq(a: s, b: v.lower) {
                 return MyOpt::Some(v.value);
             }
         }
@@ -3403,7 +3407,7 @@ where
 {
     fn from_snake_str(s: &'static str) -> MyOpt<Self> {
         inline for v in variants::<Self>() {
-            if str_eq(s, v.snake) {
+            if str_eq(a: s, b: v.snake) {
                 return MyOpt::Some(v.value);
             }
         }
@@ -3469,9 +3473,9 @@ pub extern "C" fn main() -> i32 {
     let mut score: u32 = 0;
 
     // 1. EnumMeta + FromVariantStr / FromLowercaseStr / FromSnakeStr on ViewKind & BuiltinRel: +20
-    if str_eq(ViewKind::Graph.as_str(), "Graph") { score = score + 2; }
-    if str_eq(ViewKind::Archetypes.as_lowercase_str(), "archetypes") { score = score + 2; }
-    if str_eq(BuiltinRel::OnDeleteCascade.as_snake_str(), "on_delete_cascade") { score = score + 2; }
+    if str_eq(a: ViewKind::Graph.as_str(), b: "Graph") { score = score + 2; }
+    if str_eq(a: ViewKind::Archetypes.as_lowercase_str(), b: "archetypes") { score = score + 2; }
+    if str_eq(a: BuiltinRel::OnDeleteCascade.as_snake_str(), b: "on_delete_cascade") { score = score + 2; }
     if ViewKind::Schemas.variant_index() == 4 && ViewKind::variant_count() == 5 { score = score + 2; }
     if let MyOpt::Some(ViewKind::Query) = ViewKind::from_lowercase_str("query") { score = score + 3; }
     if let MyOpt::Some(ViewKind::Inspector) = ViewKind::from_variant_str("Inspector") { score = score + 3; }
@@ -3479,7 +3483,7 @@ pub extern "C" fn main() -> i32 {
     if let MyOpt::None = ViewKind::from_lowercase_str("missing") { score = score + 3; }
 
     // 2. Case-colliding `Weird`: exact `as_str` and `from_variant_str` still work (+8 => 28)
-    if str_eq(Weird::SomeEnum.as_str(), "SomeEnum") && str_eq(Weird::someenum.as_str(), "someenum") {
+    if str_eq(a: Weird::SomeEnum.as_str(), b: "SomeEnum") && str_eq(a: Weird::someenum.as_str(), b: "someenum") {
         score = score + 4;
     }
     if let MyOpt::Some(Weird::someenum) = Weird::from_variant_str("someenum") {
@@ -3495,7 +3499,7 @@ pub extern "C" fn main() -> i32 {
     }
 
     // 4. Raw-identifier variants `r#type`, `r#match` strip `r#` in strings (+8 => 44)
-    if str_eq(RawKw::r#type.as_str(), "type") && str_eq(RawKw::r#match.as_lowercase_str(), "match") {
+    if str_eq(a: RawKw::r#type.as_str(), b: "type") && str_eq(a: RawKw::r#match.as_lowercase_str(), b: "match") {
         score = score + 4;
     }
     if let MyOpt::Some(RawKw::r#type) = RawKw::from_variant_str("type") {
@@ -3513,7 +3517,7 @@ pub extern "C" fn main() -> i32 {
         score = score + 2;
     }
     let sh = Shape::Circle(7);
-    if str_eq(sh.as_str(), "Circle") && sh.variant_index() == 1 && Shape::variant_count() == 3 {
+    if str_eq(a: sh.as_str(), b: "Circle") && sh.variant_index() == 1 && Shape::variant_count() == 3 {
         score = score + 3;
     }
     if blaze_is_enum::<Shape>() && !blaze_is_unit_enum::<Shape>() && !blaze_is_enum::<Point>() && blaze_variant_count::<Point>() == 0 {
@@ -3521,7 +3525,7 @@ pub extern "C" fn main() -> i32 {
     }
 
     // 6. UTF-8 variant name preserved cleanly in snake_case (+6 => 60)
-    if str_eq(I18n::CaféItem.as_snake_str(), "café_item") {
+    if str_eq(a: I18n::CaféItem.as_snake_str(), b: "café_item") {
         score = score + 6;
     }
 
@@ -3558,18 +3562,18 @@ pub extern "C" fn main() -> i32 {
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let tc = Toolchain::none(alloc);
-    let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).expect("program texts");
+    let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).must("program texts");
     let user = texts.user();
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = Inputs::new(&user, &tc).must("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("names");
 
     let mut encoded_records = Covariant::new(Map::new(), alloc);
     {
-        let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-        let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).expect("project world");
+        let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).must("check frame");
+        let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).must("project world");
         let mut fn_items = Covariant::new(CapVec::new(), alloc);
         let mut impl_items = Covariant::new(CapVec::new(), alloc);
         (&names).each_item(0, &mut |item, _| {
@@ -3589,7 +3593,7 @@ pub extern "C" fn main() -> i32 {
             assert!(verdict.diagnostics.is_empty(), "{fn_name}: check diagnostics: {:?}", verdict.diagnostics);
             assert!(verdict.gaps.is_empty(), "{fn_name}: check gaps: {:?}", verdict.gaps);
             assert!(verdict.refused.is_none(), "{fn_name}: check refused: {:?}", verdict.refused);
-            let bytes = verdict.typed.expect("typed record encoded").expect("clean typed record");
+            let bytes = verdict.typed.must("typed record encoded").must("clean typed record");
             with alloc = alloc {
                 encoded_records.entry(checker_of(item)).or_insert(bytes);
             }
@@ -3597,9 +3601,7 @@ pub extern "C" fn main() -> i32 {
         for &imp in &impl_items {
             let mut member_names = Covariant::new(CapVec::new(), alloc);
             (&names).each_member(imp, &mut |m| {
-                if m.kind == blaze_surface::ItemKind::Function
-                    && let Some(n) = m.name
-                {
+                if let (blaze_surface::ItemKind::Function, Some(n)) = (m.kind, m.name) {
                     with alloc = alloc { member_names.push(n) };
                 }
             });
@@ -3611,7 +3613,7 @@ pub extern "C" fn main() -> i32 {
                 assert!(verdict.diagnostics.is_empty(), "impl member {mname}: check diagnostics: {:?}", verdict.diagnostics);
                 assert!(verdict.gaps.is_empty(), "impl member {mname}: check gaps: {:?}", verdict.gaps);
                 assert!(verdict.refused.is_none(), "impl member {mname}: check refused: {:?}", verdict.refused);
-                let bytes = verdict.typed.expect("typed record encoded").expect("clean typed record");
+                let bytes = verdict.typed.must("typed record encoded").must("clean typed record");
                 let mk = blaze_ladder::front2::keys::member_key_of(checker_of(imp), blaze_ladder::front2::keys::MemberKind::Fn, mname);
                 with alloc = alloc {
                     encoded_records.entry(mk).or_insert(bytes);
@@ -3665,8 +3667,8 @@ pub extern "C" fn main() -> i32 {
         }
     }
 
-    let whole = Front2Program::new(&names, &frame, &files, alloc).expect("whole program");
-    let entry = whole.function(whole.entry().expect("entry")).key;
+    let whole = Front2Program::new(&names, &frame, &files, alloc).must("whole program");
+    let entry = whole.function(whole.entry().must("entry")).must("indexed function row").key;
     let producer = Producers::for_tests(b"enum-traits lazy").get::<CodeBuilder>();
     let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
@@ -3675,12 +3677,12 @@ pub extern "C" fn main() -> i32 {
         settings: Settings::baseline(OverflowChecks::Off, Panic::Abort),
         toolchain: ToolchainId([8; 32]),
         producer,
-        edition: edition::PackageEdition::of_manifest("blaze-2026.11").expect("blaze edition"),
+        edition: edition::PackageEdition::of_manifest("blaze-2026.11").must("blaze edition"),
     };
 
     let run_lazy = |label: &str, use_records: bool| {
-        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(entry), alloc).expect("lazy program");
-        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("decide_start");
+        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(entry), alloc).must("lazy program");
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).must("decide_start");
         let mut store = MemoryStore::new_in(alloc);
         let walk: Walk<'_> = if use_records {
             let mut maker = LazyWalkMaker {
@@ -3718,7 +3720,7 @@ pub extern "C" fn main() -> i32 {
             let got = exec_bzcode10_walk(
                 &walk,
                 &store,
-                |item, site| lazy.source_position(item, site).expect("source position"),
+                |item, site| lazy.source_position(item, site).must("source position"),
                 label,
             );
             assert_eq!(got, 60, "{label}: native execution returned wrong value");
@@ -3857,14 +3859,14 @@ pub extern "C" fn main() -> i32 { 0 }
         let files = [SourceFile { path: "src/main.rs", text: &src }];
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let tc = Toolchain::none(alloc);
-        let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).expect("program texts");
+        let texts = ProgramTexts::new(&files, "src/main.rs", NEW, &tc, Panic::Abort).must("program texts");
         let user = texts.user();
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = Inputs::new(&user, &tc).must("inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
-        let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("project world");
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("names");
+        let mut world = ProjectWorld::new(&names, &frame, &files, alloc).must("project world");
         let mut found = None;
         (&names).each_item(0, &mut |item, _| {
             if (&names).name_of(item) == Some(target_fn) {

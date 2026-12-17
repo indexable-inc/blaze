@@ -42,18 +42,16 @@ The crates to know first:
     crates/blaze-cli/          the program `blaze` (its commands: crates/blaze-cli-spec/)
     crates/blaze-engine/       the execution engine: one driver, tasks that end Done, Need or Failed
     crates/blaze-cas/        the content-addressed store of everything blaze keeps, which knows nothing about Rust
-    crates/blaze-fuzz/       made-up and damaged inputs for the tests of what reads the store
     crates/blaze-build-script/ build scripts run as cargo runs them, with no cargo (no-rustc.md, step I)
     .github/SECURITY.md       what to know before sharing a store, and how to report a problem
-    crates/syntax/, parser/, stdx/
+    crates/syntax/, crates/parser/
                               rust-analyzer's parser and syntax tree (below)
     crates/blaze-scope/, blaze-ty/, blaze-typeck/, blaze-borrow/, ...
                               the front end (Where new code goes)
     crates/syntax-tree/             rowan 0.17.0 with a flat kind of tree behind its cursor (flat-syntax.md)
-    crates/rustc_abi/         rustc's layout crate at the pinned nightly's commit
     vendor/source.rev         the commit of the old development branch this tree last took from
 
-`blaze_build::lower_lir` lowers verified bodies from `blaze_typeck::typed_body`
+`crates/blaze-air` defines the verified bodies that `blaze_build::lower_lir` lowers
 to LIR. `blaze_lir::simplify` optimizes LIR and `blaze-emit` emits machine code.
 The front end's crates depend on none of blaze's machinery
 (the code generator, the store).
@@ -67,33 +65,37 @@ repository, and keep rust-analyzer's crate names. Edit them, build and test from
 commit like any other file. A plain clone builds:
 
     git clone https://github.com/indexable-inc/blaze && cd blaze
-    sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with; .github/blaze-version is only fmt.yaml's
+    sh site/install.sh --version "$(cat .github/blaze-cli-version)"
     blaze build --release -p blaze-cli
+
+This installs CI's stage-0 floor and fallback. By default, CI uses a newer canary when
+available. An explicit `blaze_version` input or `BLAZE_VERSION` overrides that selection.
 
 The fork repositories (indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are archived.
 
 ### Where new code goes
 
+Break public Blaze APIs freely when a simpler design replaces them. Migrate all callers
+in the same change and delete the old API and any compatibility shims.
+
 New code that is the language's semantics goes in the front end's crates: name resolution
 (`blaze-scope`), traits (`blaze-solve`), types (`blaze-ty`, `blaze-typeck`), the body and its
-lowering (`blaze-body`, `blaze-body-lower`), the flow and the borrow check (`blaze-flow`,
+lowering (`blaze-zir`, `blaze-typeck`), the flow and the borrow check (`blaze-flow`,
 `blaze-borrow`), const evaluation (`blaze-consteval`), layout, and the hashes that say what a
 function's code is made from. They ask for items only through `blaze-surface`'s `Items` and
 `Source`. Where blaze's body differs from rustc's semantics, the fix goes in the lowering, and
 the code generator relies on it: codegen does not compensate. A crate of its own is better than
 growing one of these.
 
-A new crate allocates as little as it can and names every allocator from its first line
-(rule `bump-allocate`): it borrows or writes into the caller's buffer where that does, and a
-function that must allocate is handed the allocator (a `&Frame` or an `A: Allocator`) and names
-it where it makes a value: a collection by `new_in` (`AVec::new_in(frame)`: its one choice is
-the allocator, D172), any other type in its one `T::new(TOpts { alloc, .. })` (rule
-`options-struct`). No comment keeps an implied
-allocator from `blaze::implicit_allocator`. The gate holds a new crate there: a crate with no row
-in `tools/ratchets/alloc-sites.txt` is held to no `// alloc:` line and no `expect`
-of the lint outside tests (and, once no `// alloc:` line is left anywhere, no line naming
-`Global`), and every other crate's row only shrinks
-(`scripts/src/bin/allocs.rs`).
+Borrow a slice or write into the caller's buffer when possible. For owned storage use
+[`bstd::cap::Vec<T>`](plan/design/using-alloc-unification.md) and supply `using alloc: Alloc<'_>`
+on growth. The vector stores zero allocator bytes. Use `blaze_own::cap::BrandedVec<'id, T>`
+when the type must tie growth and teardown to one allocator.
+
+The [allocation gate](../scripts/src/bin/allocs.rs) allows a new crate no
+`// alloc:` comments or `allow`/`expect` exemptions for `blaze::implicit_allocator` outside tests.
+Existing limits in `tools/ratchets/alloc-sites.txt` can only shrink. The gate starts
+enforcing the `Global` limits once the last `// alloc:` comment is gone.
 
 A function that can fail returns an error type of its module: an enum or struct naming what
 failed and the thing it failed on, with `Display` (rule `errors-name-the-thing`), never
@@ -186,34 +188,20 @@ one file; everything else reads it or is written from it:
 
 ### Moving to a newer nightly
 
-The daily workflow does this every day and opens the pull request
-([toolchain.md, "Moving the pin"](toolchain.md#moving-the-pin)); by hand it is for fixing what
-a nightly breaks, on the bump's branch `toolchain/bump`, or for trying a nightly:
-
-    uv run --frozen python harness/toolchain_bump.py '{}'                      # the newest nightly blaze can use
-    uv run --frozen python harness/toolchain_bump.py '{"date": "2026-11-02"}'  # or a given one
-
-picks the nightly (the newest of the last two weeks whose manifest has every component blaze
-needs on every host it ships for, or the date given), writes `pins/toolchain` and
-`pins.txt`, re-vendors `crates/rustc_lexer` from rust-lang/rust at the new commit, merges that
-nightly's standard library into `library/` (`harness/library.py merge`: upstream's changes applied three-way, so blaze's own changes to it
-are kept; a conflict stops it and names the files), moves the pin where else it is written (`site/install.sh`, the
-server's version string, `Cargo.toml`, the flake's rust-overlay input) and
-installs the nightly with rustup. Each step names itself when it fails.
-
-What it leaves to a person, and prints at the end:
+Follow [Moving the pin](toolchain.md#moving-the-pin) to update `pins/toolchain`, regenerate
+`pins/rust.txt` with `scripts/src/bin/toolchain_pins.rs`, and refresh the library and lint registry.
+Then verify the new pin.
 
 1. Refresh `pins/answers/rustc.json` and the CPU table
    (`crates/target-features/src/cpus/table.rs`) for the new nightly and commit both.
-2. `blaze build -p blaze-cli --release`, fixing what the new `rustc_abi` and standard library
+2. `blaze build -p blaze-cli --release`, fixing what the new ABI and standard library
    ask for, and mirroring by hand what changed in rustc: the Rust ABI, vtables, `TypeId`,
    symbol names, new intrinsics and lang items. The move to `nightly-2026-10-25` needed
    `rustc_abi`'s renamed layout calls, vectors of at most 128 bits passed in registers on
    x86-64 and AArch64, Windows x64's rule for zero-sized types, the `f16b` and `ppcf128`
    layouts, libtest's new entry `test_main_env_args` and the intrinsic `abort_immediate`.
-3. `uv run --frozen python harness/toolchain_bump.py checks '{"stage0": "/path/to/blaze"}'` on
-   the Mac, with a blaze that builds the tree as stage 0. It builds blaze with that blaze (never cargo) and runs, in parallel,
-   `toolchain_pins.py` and the gate's quick parts.
+3. Check `pins/rust.txt` with `blaze run -q -p scripts --bin toolchain_pins -- '{}'` and run
+   the gate's quick checks on the Mac.
 4. The full tier re-measured at the new commit: the crates' own test suites.
 5. One commit for the bump, landed like any other change.
 
@@ -256,22 +244,16 @@ records, how to read it and the method.
   simulation test (`blaze_sim::check`) whose oracle checks the invariant, with a planted bug it
   catches ([Tests](#tests)). A review does not stand in for it.
 - The gate, on the platform you have. Say which platforms
-  you did not run. CI's merge gate (`.github/workflows/blaze.yaml`, ix runners, Linux arm64) is the gate
-  checks (`tools/gate.txt`), the Lean proofs, actionlint, and, for a change to code, incremental
-  `blaze check . --stats` and `blaze test . --stats` with pinned v2 `blaze`
-  (`.github/blaze-cli-version`, `.github/actions/blaze`). Its `ci` job is the one required check.
+  you did not run. The required Linux arm64 `ci` job in `.github/workflows/blaze.yaml`
+  skips the workload for paths such as docs-only changes. Otherwise it runs the gate
+  (`tools/gate.txt`) and, when workspace crates are affected, the AOT canary and scoped or
+  full `blaze test` with the version selected by `.github/actions/blaze`.
+  Lean proofs run separately in `.github/workflows/lean.yaml`.
   The gate letting a change through is not the harnesses passing on it.
-- blaze builds blaze, never cargo or rustc: with the release `.github/blaze-cli-version` names as
-  stage 0 (`sh site/install.sh --version "$(cat .github/blaze-cli-version)"`, as
-  `.github/actions/blaze` installs it), `blaze build --release -p blaze-cli`.
-- Formatting: `fmt.yaml` runs the pinned release's `blaze fmt --all` on main after each merge and
-  commits what it changes; the CLI built from this tree has no `fmt` command yet
-  (`crates/blaze-fmt` is a library nothing calls), so nothing formats a pull request before it.
-- `blaze test -p blaze-engine -p parser -p syntax` from the root (or
-  `python3 harness/unittests.py`: every test of the workspace, with the failures it expects).
-  A test that fails is new unless `harness/known-failures.toml` lists it:
-  `uv run --frozen harness/failures.py '{"run": {"packages": [...]}}'` runs the
-  crates you touched and says which failures are new ([harness.md](harness.md#ci)).
+- Build blaze with the stage-0 release installed [above](#rust-analyzer) using
+  `blaze build --release -p blaze-cli`.
+- Run `blaze test -p blaze-engine -p parser -p syntax` from the root and include the crates
+  you changed. Compare failures with `harness/known-failures.toml` ([harness.md](harness.md#ci)).
 - For anything that changes numbers in [results.md](results.md): the command, the commit
   and the machine, so the entry can be replaced and not just appended to.
 
@@ -332,15 +314,21 @@ must be made again.
 
 ## Documents
 
-Every doc under `docs/` opens with front matter saying what it is (`scripts/src/bin/docs.rs` has
-the fields): `current` (how blaze is now, kept true), `plan` (a design not fully built, dated),
-`record` (research, a report or a measurement, true on its date and never brought up to date) or
-`superseded` (with `superseded_by`, what replaced it). [docs/README.md](README.md) is the index,
-generated from it; superseded docs are left out. CI's `blaze run -q -p scripts --bin docs -- check` holds every
-doc's links, and a current doc's anchors, repository paths in backticks and `BLAZE_*` settings,
-against the tree, and every doc that code names. A change that makes a current doc
-untrue fixes it in the same change, or marks it superseded; `blaze run -q -p scripts --bin docs -- write`
-regenerates the index.
+Except for the generated [index](README.md) and upstream copies, each Markdown file opens
+with `status` and a one-line `summary`. Quote a summary containing `: ` or ` #` in double
+quotes. A `current` doc describes the live tree. Plans, records and superseded docs require
+`date: YYYY-MM-DD`. A superseded doc also names its replacement in `superseded_by` and
+drops out of the index.
+
+New plans declare `phase: unstarted`, `partial` or `unwired`. The last two require a nonempty
+`built` list and a `## Today` or `## Where it stands` section among the first two level-two
+headings. List proposed paths under `unbuilt` and mention them in backticks. In that section
+keep them under a `Not built:` or `Unbuilt:` bullet. Move a path out of `unbuilt` once it exists.
+
+`blaze run -q -p scripts --bin docs -- check` checks relative links, current and plan anchors,
+repository paths, settings and the index. See `scripts/src/bin/docs.rs` for the exact rules.
+Update affected current docs with the change. Regenerate the index with
+`blaze run -q -p scripts --bin docs -- write`.
 
 ## Working in parallel
 
@@ -368,15 +356,15 @@ main with all the others, so:
 - **Run harnesses with `RUST_BACKTRACE=0`**, so a test that panics prints its message and
   not a backtrace into what the harness compares.
 - **Land small and often, through a pull request** ([below](#landing-a-change)), each merge
-  after the smoke run of its exact merge commit.
+  after the smoke run of the branch head's exact tree with `origin/main` included.
 - **Clean up when done:** the lane's scratch homes and directories, any blaze process it left
   running and the merged branch (rule `clean-up-lane`).
 
 ## Landing a change
 
 Main moves only through pull requests: nobody pushes to it or merges into it by hand. Nothing
-merges, by `land.py` or by an admin, until a release blaze built from the exact merge commit (the
-branch merged into the main it joins) has run the hello-world smoke on the Mac (a cold run, a
+merges, by `scripts/src/bin/land.rs` or by an admin, until the branch head contains `origin/main`
+and a release blaze built from that head's exact tree has run the hello-world smoke on the Mac (a cold run, a
 no-op, a body edit and a comment edit, each under a timeout, each counted only with exit 0 and the
 program's own line, then `blaze check` and `blaze test` with one executed passing assertion) and the result is quoted in the pull request; a compile check is not evidence
 that the binary runs (rule `proof-before-merge`; the `landing` skill has the steps). To make the
@@ -412,9 +400,9 @@ remove the local branch (`git branch -D <branch>`).
 
 ## The build that ships
 
-The release workflow (`.github/workflows/release.yaml`) installs the release
-`.github/blaze-cli-version` names and builds `blaze` (`blaze-cli`) with it; blaze builds blaze,
-never cargo or rustc.
+The release workflow (`.github/workflows/release.yaml`) uses the same stage-0 resolver
+as CI (`.github/actions/blaze/resolve.sh`). It installs the selected release and builds
+`blaze` (`blaze-cli`) with it.
 
 Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile-generate`, since its linker writes no profile sections (`crates/blaze-code`), and the profiles pinned earlier were cargo's.
 

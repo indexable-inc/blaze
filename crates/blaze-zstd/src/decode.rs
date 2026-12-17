@@ -4,7 +4,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::byte_cursor::RevBitSlack8;
-use blaze_own::{ByteCursor, Int, RevBitCursor, SeqOp, Vec};
+use blaze_own::{Alloc, ByteCursor, Erased, Int, RevBitCursor, SeqOp, Vec, cap, replace_linear};
 
 use crate::dict::MAX_DICT_BYTES;
 use crate::fse::{
@@ -18,79 +18,76 @@ use crate::{
     MAX_BLOCK_SIZE, SKIPPABLE_MAGIC_MAX, SKIPPABLE_MAGIC_MIN, ZSTD_MAGIC, ZstdError, ZstdLimits,
 };
 
-const MAX_PREALLOC_HINT: usize = 16 << 20;
-
 /// Grow `lit_buf` (reused across blocks and calls) via a single `memset` into spare capacity.
 #[inline]
-fn grow_lit_buf<A: Allocator>(buf: &mut Vec<u8, A>, target: usize) -> Result<(), ZstdError> {
-    if buf.len() >= target {
-        return Ok(());
+fn grow_lit_buf(buf: &mut cap::Vec<u8>, target: usize) -> Result<(), ZstdError>
+using alloc: Alloc<'_>
+{
+    if buf.len() < target {
+        buf.try_resize(target, 0)?;
     }
-    let rem = target - buf.len();
-    let mut cur = buf.byte_cursor();
-    cur.try_fill_bytes(0, rem)?;
-    cur.finish();
     Ok(())
 }
 
 struct Cursor<'a> {
     bytes: &'a [u8],
-    pos: usize,
 }
 
 impl<'a> Cursor<'a> {
     #[inline]
     const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self { bytes }
     }
 
     #[inline]
     const fn is_empty(&self) -> bool {
-        self.pos >= self.bytes.len()
+        self.bytes.is_empty()
     }
 
     #[inline]
     fn rest(&self) -> &'a [u8] {
-        self.bytes.get(self.pos..).unwrap_or(&[])
+        self.bytes
     }
 
     #[inline]
     fn read_u8(&mut self) -> Result<u8, ZstdError> {
-        let Some(&b) = self.bytes.get(self.pos) else {
-            return Err(ZstdError::Truncated);
+        self.read_u8_or(ZstdError::Truncated)
+    }
+
+    #[inline]
+    fn read_u8_or(&mut self, error: ZstdError) -> Result<u8, ZstdError> {
+        let Some((&b, rest)) = self.bytes.split_first() else {
+            return Err(error);
         };
-        self.pos += 1;
+        self.bytes = rest;
         Ok(b)
     }
 
     #[inline]
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ZstdError> {
-        let Some(end) = self.pos.checked_add(len) else {
-            return Err(ZstdError::Truncated);
-        };
-        let Some(slice) = self.bytes.get(self.pos..end) else {
-            return Err(ZstdError::Truncated);
-        };
-        self.pos = end;
+        self.read_slice_or(len, ZstdError::Truncated)
+    }
+
+    #[inline]
+    fn read_slice_or(&mut self, len: usize, error: ZstdError) -> Result<&'a [u8], ZstdError> {
+        if len > self.bytes.len() {
+            return Err(error);
+        }
+        let (slice, rest) = self.bytes.split_at(len);
+        self.bytes = rest;
         Ok(slice)
     }
 
     #[inline]
     fn skip(&mut self, len: usize) -> Result<(), ZstdError> {
-        let Some(end) = self.pos.checked_add(len) else {
-            return Err(ZstdError::Truncated);
-        };
-        if end > self.bytes.len() {
-            return Err(ZstdError::Truncated);
-        }
-        self.pos = end;
+        self.read_slice(len)?;
         Ok(())
     }
 
     #[inline]
     fn read_u16_le(&mut self) -> Result<u16, ZstdError> {
         let bytes = self.read_slice(2)?;
-        let Some(&arr) = bytes.first_chunk::<2>() else {
+        let Ok(arr) = bytes.try_into() else {
             return Err(ZstdError::Truncated);
         };
         Ok(u16::from_le_bytes(arr))
@@ -99,7 +96,7 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn read_u32_le(&mut self) -> Result<u32, ZstdError> {
         let bytes = self.read_slice(4)?;
-        let Some(&arr) = bytes.first_chunk::<4>() else {
+        let Ok(arr) = bytes.try_into() else {
             return Err(ZstdError::Truncated);
         };
         Ok(u32::from_le_bytes(arr))
@@ -108,7 +105,7 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn read_u64_le(&mut self) -> Result<u64, ZstdError> {
         let bytes = self.read_slice(8)?;
-        let Some(&arr) = bytes.first_chunk::<8>() else {
+        let Ok(arr) = bytes.try_into() else {
             return Err(ZstdError::Truncated);
         };
         Ok(u64::from_le_bytes(arr))
@@ -242,9 +239,15 @@ impl FrameState {
 /// eliminating per-frame table/scratch allocations.
 pub struct ZstdDecoder<A: Allocator + Copy> {
     state: FrameState,
-    lit_buf: Vec<u8, A>,
+    lit_buf: cap::Vec<u8>,
     dict_work: Vec<u8, A>,
     alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for ZstdDecoder<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.lit_buf, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy> ZstdDecoder<A> {
@@ -253,7 +256,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             state: FrameState::new(),
-            lit_buf: Vec::new_in(alloc),
+            lit_buf: cap::Vec::new(),
             dict_work: Vec::new_in(alloc),
             alloc,
         }
@@ -290,8 +293,9 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
     }
 
     /// Decompress `input` compressed with raw-content dictionary `dict`, appending decoded bytes
-    /// into `out` (never copying `dict` into `out`). Reuses `dict_work` across frames with the
-    /// same dictionary without re-copying `dict`.
+    /// into `out` (never copying `dict` into `out`). `dict_work` retains the first dictionary
+    /// prefix across calls with the same dictionary. Once a frame produces output, each
+    /// subsequent data frame in that call gets a temporary copy of the prefix.
     pub fn decompress_with_dict_into<O: Allocator>(
         &mut self,
         input: &[u8],
@@ -300,13 +304,11 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         out: &mut Vec<u8, O>,
     ) -> Result<(), ZstdError> {
         if dict.is_empty() {
-            return decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, false, false);
+            return self.decompress_into_inner(input, limits, out, false);
         }
-        let dict_slice = if dict.len() > MAX_DICT_BYTES {
-            dict.get(dict.len() - MAX_DICT_BYTES..).unwrap_or(&[])
-        } else {
-            dict
-        };
+        let dict_slice = dict
+            .get(dict.len().saturating_sub(MAX_DICT_BYTES)..)
+            .ok_or(ZstdError::CorruptSequences)?;
         let dict_len = dict_slice.len();
         if self.dict_work.as_slice().get(..dict_len) != Some(dict_slice) {
             self.dict_work.clear();
@@ -314,15 +316,18 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         } else {
             self.dict_work.truncate(dict_len);
         }
-        decompress_into_core(
-            &mut self.state,
-            &mut self.lit_buf,
-            input,
-            limits,
-            &mut self.dict_work,
-            false,
-            true,
-        )?;
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            decompress_into_core(
+                &mut self.state,
+                &mut self.lit_buf,
+                input,
+                limits,
+                &mut self.dict_work,
+                false,
+                dict_slice,
+            )?;
+        }
         let decoded = self.dict_work.as_slice().get(dict_len..).ok_or(ZstdError::CorruptSequences)?;
         out.try_extend_from_slice(decoded)?;
         Ok(())
@@ -335,19 +340,22 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         out: &mut Vec<u8, O>,
         skip_checksum: bool,
     ) -> Result<(), ZstdError> {
-        decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, skip_checksum, false)
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, skip_checksum, &[])
+        }
     }
 }
 
-fn decompress_into_core<A: Allocator, O: Allocator>(
+fn decompress_into_core<O: Allocator>(
     state: &mut FrameState,
-    lit_buf: &mut Vec<u8, A>,
+    lit_buf: &mut cap::Vec<u8>,
     input: &[u8],
     limits: ZstdLimits,
     out: &mut Vec<u8, O>,
     skip_checksum: bool,
-    has_dict_prefix: bool,
-) -> Result<(), ZstdError> {
+    dict: &[u8],
+) -> Result<(), ZstdError> using alloc: Alloc<'_> {
     if input.is_empty() {
         return Err(ZstdError::Truncated);
     }
@@ -376,8 +384,8 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
 
         let hdr = parse_frame_header(&mut cur)?;
         let produced_so_far = out.len().saturating_sub(start_out_len);
+        let rem_cap = limits.most_output_bytes.saturating_sub(produced_so_far);
         if let Some(cs) = hdr.content_size {
-            let rem_cap = limits.most_output_bytes.saturating_sub(produced_so_far);
             if cs > rem_cap.widen_to::<u64>() {
                 return Err(ZstdError::OutputTooLarge { limit: limits.most_output_bytes });
             }
@@ -389,57 +397,53 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
             });
         }
 
+        // Each data frame starts with the same dictionary, never the previous frame's bytes.
+        // The first prefix is already present, even after leading skippable frames.
+        let output_start = out.len();
+        if !dict.is_empty() && produced_so_far != 0 {
+            out.try_extend_from_slice(dict)?;
+        }
         let frame_start = out.len();
-        let history_start = if has_dict_prefix && frames == 1 { 0 } else { frame_start };
-        let total_output_cap = start_out_len.saturating_add(limits.most_output_bytes);
+        let win_usize = hdr.window_bytes.saturate::<usize>();
+        let history_start = frame_start.checked_sub(dict.len()).ok_or(ZstdError::CorruptSequences)?;
+        let total_output_cap = frame_start.saturating_add(rem_cap);
         state.reset_frame();
 
         {
             let mut writer = out.byte_cursor();
-            // Reserve the entire frame once without zeroing (plus 64B slack for NEON wildcopy).
-            if let Some(cs) = hdr.content_size {
-                let safe_cap = input.len().saturating_mul(16).max(65_536).min(MAX_PREALLOC_HINT);
-                let hint = cs.saturate::<usize>().min(safe_cap);
-                writer.try_reserve(hint.saturating_add(64))?;
-            }
-
             loop {
                 let bh = cur.read_slice(3)?;
-                let &[b0, b1, b2] = bh.first_chunk::<3>().ok_or(ZstdError::Truncated)?;
+                let &[b0, b1, b2] = bh else {
+                    return Err(ZstdError::Truncated);
+                };
                 let hdr_u32 = u32::from_le_bytes([b0, b1, b2, 0]);
                 let last_block = (hdr_u32 & 1) != 0;
                 let block_type = (hdr_u32 >> 1) & 0x03;
                 let block_size = (hdr_u32 >> 3).widen_to::<usize>();
 
+                let budget = BlockBudget {
+                    start: writer.len(),
+                    frame_start,
+                    history_start,
+                    win_usize,
+                    content_size: hdr.content_size,
+                    max_block: MAX_BLOCK_SIZE.min(win_usize),
+                    total_output_cap,
+                    limit: limits.most_output_bytes,
+                };
                 match block_type {
                     0 => {
-                        if block_size > MAX_BLOCK_SIZE {
-                            return Err(ZstdError::BlockTooLarge { size: block_size });
-                        }
-                        check_output_budget(
-                            writer.len(),
-                            block_size,
-                            total_output_cap,
-                            limits.most_output_bytes,
-                        )?;
+                        budget.check(block_size)?;
                         let raw = cur.read_slice(block_size)?;
                         writer.try_write_slice(raw)?;
                     }
                     1 => {
-                        if block_size > MAX_BLOCK_SIZE {
-                            return Err(ZstdError::BlockTooLarge { size: block_size });
-                        }
-                        check_output_budget(
-                            writer.len(),
-                            block_size,
-                            total_output_cap,
-                            limits.most_output_bytes,
-                        )?;
+                        budget.check(block_size)?;
                         let val = cur.read_u8()?;
                         writer.try_fill_bytes(val, block_size)?;
                     }
                     2 => {
-                        if block_size > MAX_BLOCK_SIZE {
+                        if block_size > budget.max_block {
                             return Err(ZstdError::BlockTooLarge { size: block_size });
                         }
                         let block_bytes = cur.read_slice(block_size)?;
@@ -448,10 +452,7 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
                             state,
                             lit_buf,
                             &mut writer,
-                            history_start,
-                            hdr.window_bytes,
-                            total_output_cap,
-                            limits.most_output_bytes,
+                            &budget,
                         )?;
                     }
                     _ => return Err(ZstdError::BadBlockType),
@@ -479,6 +480,15 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
                 return Err(ZstdError::ContentSizeMismatch { expected, actual });
             }
         }
+        if frame_start != output_start {
+            let decoded_end = out.len().checked_sub(dict.len()).ok_or(ZstdError::CorruptSequences)?;
+            // frame_start == output_start + dict.len(), so both ranges fit.
+            if decoded_end < output_start {
+                return Err(ZstdError::CorruptSequences);
+            }
+            out.as_mut_slice().copy_within(frame_start.., output_start);
+            out.truncate(decoded_end);
+        }
     }
 
     Ok(())
@@ -489,12 +499,13 @@ enum LiteralsRef<'a> {
     Buffered(usize),
 }
 
-fn decode_literals<'a, A: Allocator>(
+fn decode_literals<'a>(
     cur: &mut Cursor<'a>,
     state: &mut FrameState,
-    lit_buf: &mut Vec<u8, A>,
-) -> Result<LiteralsRef<'a>, ZstdError> {
-    let b0 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+    lit_buf: &mut cap::Vec<u8>,
+    budget: &BlockBudget,
+) -> Result<LiteralsRef<'a>, ZstdError> using alloc: Alloc<'_> {
+    let b0 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
     let lit_type = b0 & 0x03;
     let size_format = (b0 >> 2) & 0x03;
 
@@ -503,35 +514,32 @@ fn decode_literals<'a, A: Allocator>(
             let regen_size: usize = match size_format {
                 0 | 2 => usize::from(b0 >> 3),
                 1 => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     (usize::from(b0) >> 4) | (usize::from(b1) << 4)
                 }
                 _ => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b2 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b2 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     (usize::from(b0) >> 4) | (usize::from(b1) << 4) | (usize::from(b2) << 12)
                 }
             };
-            if regen_size > MAX_BLOCK_SIZE {
-                return Err(ZstdError::CorruptLiterals);
-            }
+            budget.check(regen_size)?;
             if lit_type == 0 {
-                let raw = cur.read_slice(regen_size).map_err(|_| ZstdError::CorruptLiterals)?;
+                let raw = cur.read_slice_or(regen_size, ZstdError::CorruptLiterals)?;
                 Ok(LiteralsRef::Borrowed(raw))
             } else {
-                let val = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                let val = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                 grow_lit_buf(lit_buf, regen_size)?;
-                if let Some(dst) = lit_buf.as_mut_slice().get_mut(..regen_size) {
-                    dst.fill(val);
-                }
+                let dst = lit_buf.as_mut_slice().get_mut(..regen_size).ok_or(ZstdError::CorruptLiterals)?;
+                dst.fill(val);
                 Ok(LiteralsRef::Buffered(regen_size))
             }
         }
         _ => {
             let (num_streams, regen_size, comp_size) = match size_format {
                 0 | 1 => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b2 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b2 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     let v = u32::from_le_bytes([b0, b1, b2, 0]);
                     let regen = ((v >> 4) & 0x3FF).widen_to::<usize>();
                     let comp = ((v >> 14) & 0x3FF).widen_to::<usize>();
@@ -539,19 +547,19 @@ fn decode_literals<'a, A: Allocator>(
                     (streams, regen, comp)
                 }
                 2 => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b2 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b3 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b2 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b3 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     let v = u32::from_le_bytes([b0, b1, b2, b3]);
                     let regen = ((v >> 4) & 0x3FFF).widen_to::<usize>();
                     let comp = ((v >> 18) & 0x3FFF).widen_to::<usize>();
                     (4u8, regen, comp)
                 }
                 _ => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b2 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b3 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b4 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b2 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b3 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b4 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     let v = u64::from_le_bytes([b0, b1, b2, b3, b4, 0, 0, 0]);
                     let regen = ((v >> 4) & 0x3_FFFF).truncate_to::<usize>();
                     let comp = ((v >> 22) & 0x3_FFFF).truncate_to::<usize>();
@@ -559,10 +567,8 @@ fn decode_literals<'a, A: Allocator>(
                 }
             };
 
-            if regen_size > MAX_BLOCK_SIZE {
-                return Err(ZstdError::CorruptLiterals);
-            }
-            let comp_data = cur.read_slice(comp_size).map_err(|_| ZstdError::CorruptLiterals)?;
+            budget.check(regen_size)?;
+            let comp_data = cur.read_slice_or(comp_size, ZstdError::CorruptLiterals)?;
 
             let stream_data = if lit_type == 2 {
                 let tree_bytes = state.huff.decode_description(comp_data)?;
@@ -611,21 +617,21 @@ fn load_seq_table(
             Ok(())
         }
         1 => {
-            let sym = cur.read_u8().map_err(|_| ZstdError::CorruptFse)?;
+            let sym = cur.read_u8_or(ZstdError::CorruptFse)?;
             if usize::from(sym) > max_sym {
                 return Err(ZstdError::CorruptFse);
             }
             scratch.set_rle(sym);
-            tables.compile_from(scratch, kind)?;
             *is_predef = false;
+            tables.compile_from(scratch, kind)?;
             *has_table = true;
             Ok(())
         }
         2 => {
             let used = scratch.decode_header_and_build(cur.rest(), max_sym, max_log)?;
-            cur.skip(used).map_err(|_| ZstdError::CorruptFse)?;
-            tables.compile_from(scratch, kind)?;
+            cur.read_slice_or(used, ZstdError::CorruptFse)?;
             *is_predef = false;
+            tables.compile_from(scratch, kind)?;
             *has_table = true;
             Ok(())
         }
@@ -691,20 +697,56 @@ fn resolve_offset(
     }
 }
 
-#[inline(always)]
-fn check_output_budget(
-    current_len: usize,
-    add: usize,
+/// Shared output bounds for a single block. The frame starts after any dictionary prefix.
+struct BlockBudget {
+    start: usize,
+    frame_start: usize,
+    history_start: usize,
+    win_usize: usize,
+    content_size: Option<u64>,
+    max_block: usize,
     total_output_cap: usize,
     limit: usize,
-) -> Result<(), ZstdError> {
-    let Some(next) = current_len.checked_add(add) else {
-        return Err(ZstdError::OutputTooLarge { limit });
-    };
-    if next > total_output_cap {
-        return Err(ZstdError::OutputTooLarge { limit });
+}
+
+impl BlockBudget {
+    // The dictionary remains accessible through exactly one window of frame output.
+    #[inline]
+    fn offset_bounds(&self, after_lit: usize) -> (usize, usize) {
+        let available = after_lit.saturating_sub(self.history_start);
+        let max_off = if after_lit.saturating_sub(self.frame_start) <= self.win_usize {
+            available
+        } else {
+            self.win_usize
+        };
+        (available, max_off)
     }
-    Ok(())
+
+    fn end(&self) -> usize {
+        let mut end = self.start.saturating_add(self.max_block).min(self.total_output_cap);
+        if let Some(size) = self.content_size {
+            end = end.min(self.frame_start.saturating_add(size.saturate::<usize>()));
+        }
+        end
+    }
+
+    #[inline]
+    fn check(&self, size: usize) -> Result<(), ZstdError> {
+        if size > self.max_block {
+            return Err(ZstdError::BlockTooLarge { size });
+        }
+        let next = self.start.checked_add(size).ok_or(ZstdError::OutputTooLarge { limit: self.limit })?;
+        if let Some(expected) = self.content_size {
+            let actual = next - self.frame_start;
+            if actual.widen_to::<u64>() > expected {
+                return Err(ZstdError::ContentSizeMismatch { expected, actual });
+            }
+        }
+        if next > self.total_output_cap {
+            return Err(ZstdError::OutputTooLarge { limit: self.limit });
+        }
+        Ok(())
+    }
 }
 
 struct FastSeqOut<'a> {
@@ -764,14 +806,13 @@ enum LeafStop {
 ///   sequence requires out-of-line validation/execution (committing `writer`, `st.lit_pos`, and
 ///   `st.seq_idx` BEFORE `seq`, and `st.br`/FSE states/`st.rep` AFTER decoding `seq`).
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
     tables: &SeqTables,
     literals: &[u8],
     writer: &mut ByteCursor<'_, A>,
     st: &mut FusedState<'_>,
     last_idx: usize,
-    frame_start: usize,
+    history_start: usize,
     win_usize: usize,
     block_out_limit: usize,
 ) -> Option<SeqOp> {
@@ -788,7 +829,7 @@ fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
         literals,
         st.lit_pos,
         block_out_limit,
-        frame_start,
+        history_start,
         win_usize,
     );
 
@@ -893,14 +934,13 @@ fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
 /// 3-word [`RevBitSlack8`] (`reload_window_slack16`), packed-SWAR bit-width sum, parallel 2-chain
 /// bit extraction, and adjacent-condition repeat-offset update with zero stack spills.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
     tables: &SeqTables,
     literals: &[u8],
     writer: &mut ByteCursor<'_, A>,
     st: &mut FusedState<'_>,
     last_idx: usize,
-    frame_start: usize,
+    history_start: usize,
     win_usize: usize,
     block_out_limit: usize,
 ) -> LeafStop {
@@ -917,7 +957,7 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
         literals,
         st.lit_pos,
         block_out_limit,
-        frame_start,
+        history_start,
         win_usize,
     );
 
@@ -1020,17 +1060,12 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn exec_one_bail_seq<A: Allocator>(
     literals: &[u8],
     writer: &mut ByteCursor<'_, A>,
     st: &mut FusedState<'_>,
     seq: SeqOp,
-    frame_start: usize,
-    win_usize: usize,
-    block_start_out: usize,
-    block_out_limit: usize,
-    limit: usize,
+    budget: &BlockBudget,
 ) -> Result<(), ZstdError> {
     let lit_len = seq.lit_len.widen_to::<usize>();
     let match_len = seq.match_len.widen_to::<usize>();
@@ -1043,25 +1078,18 @@ fn exec_one_bail_seq<A: Allocator>(
         return Err(ZstdError::CorruptSequences);
     }
     let Some(after_lit) = writer.len().checked_add(lit_len) else {
-        return Err(ZstdError::OutputTooLarge { limit });
+        return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     };
     let Some(next_out) = after_lit.checked_add(match_len) else {
-        return Err(ZstdError::OutputTooLarge { limit });
+        return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     };
-    if next_out > block_out_limit {
-        let regen = next_out.saturating_sub(block_start_out);
-        if regen > MAX_BLOCK_SIZE {
-            return Err(ZstdError::BlockTooLarge { size: regen });
-        }
-        return Err(ZstdError::OutputTooLarge { limit });
-    }
-    let available = after_lit.saturating_sub(frame_start);
-    let max_off = available.min(win_usize);
+    budget.check(next_out - budget.start)?;
+    let (available, max_off) = budget.offset_bounds(after_lit);
     if offset == 0 || offset > max_off {
         return Err(ZstdError::BadOffset { offset, available });
     }
     if !writer.exec_seq_within_cap(literals, st.lit_pos, lit_len, offset, match_len) {
-        return Err(ZstdError::OutputTooLarge { limit });
+        return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     }
     st.lit_pos = lit_end;
     st.seq_idx += 1;
@@ -1070,17 +1098,12 @@ fn exec_one_bail_seq<A: Allocator>(
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn decode_one_wide_seq<A: Allocator>(
     tables: &SeqTables,
     literals: &[u8],
     writer: &mut ByteCursor<'_, A>,
     st: &mut FusedState<'_>,
-    frame_start: usize,
-    win_usize: usize,
-    block_start_out: usize,
-    block_out_limit: usize,
-    limit: usize,
+    budget: &BlockBudget,
 ) -> Result<(), ZstdError> {
     let (ll_base, ll_eb, ll_nb, ll_bl) = tables.entry_flat(st.ll_state).unpack();
     let (of_base, of_eb, of_nb, of_bl) = tables.entry_flat(st.of_state).unpack();
@@ -1111,28 +1134,21 @@ fn decode_one_wide_seq<A: Allocator>(
         return Err(ZstdError::CorruptSequences);
     }
     let Some(after_lit) = writer.len().checked_add(lit_len) else {
-        return Err(ZstdError::OutputTooLarge { limit });
+        return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     };
     let Some(next_out) = after_lit.checked_add(match_len) else {
-        return Err(ZstdError::OutputTooLarge { limit });
+        return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     };
-    if next_out > block_out_limit {
-        let regen = next_out.saturating_sub(block_start_out);
-        if regen > MAX_BLOCK_SIZE {
-            return Err(ZstdError::BlockTooLarge { size: regen });
-        }
-        return Err(ZstdError::OutputTooLarge { limit });
-    }
-    let available = after_lit.saturating_sub(frame_start);
+    budget.check(next_out - budget.start)?;
+    let (available, max_off) = budget.offset_bounds(after_lit);
     let actual_offset = resolve_offset(&mut rep_usize, offset_value, lit_len, available)?;
-    let max_off = available.min(win_usize);
     if actual_offset == 0 || actual_offset > max_off {
         return Err(ZstdError::BadOffset { offset: actual_offset, available });
     }
     let [nr0, nr1, nr2] = rep_usize;
     st.rep = [nr0.saturate::<u32>(), nr1.saturate::<u32>(), nr2.saturate::<u32>()];
     if !writer.exec_seq_within_cap(literals, st.lit_pos, lit_len, actual_offset, match_len) {
-        return Err(ZstdError::OutputTooLarge { limit });
+        return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     }
     st.lit_pos = lit_end;
     st.seq_idx += 1;
@@ -1141,7 +1157,6 @@ fn decode_one_wide_seq<A: Allocator>(
 
 /// Fused zero-call-leaf sequence decoder driver for the hot 99.9% of Zstandard sequences.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn decode_sequences_fast<'a, A: Allocator>(
     tables: &SeqTables,
     literals: &[u8],
@@ -1152,11 +1167,7 @@ fn decode_sequences_fast<'a, A: Allocator>(
     ml_state: usize,
     rep_in: [usize; 3],
     last_idx: usize,
-    frame_start: usize,
-    win_usize: usize,
-    block_start_out: usize,
-    block_out_limit: usize,
-    limit: usize,
+    budget: &BlockBudget,
 ) -> Result<FastSeqOut<'a>, ZstdError> {
     let [r0_in, r1_in, r2_in] = rep_in;
     let mut st = FusedState {
@@ -1169,7 +1180,8 @@ fn decode_sequences_fast<'a, A: Allocator>(
         seq_idx: 0,
     };
     let single_reload = tables.max_seq_bits() <= 56;
-    let win_full_at = frame_start.saturating_add(win_usize);
+    let block_out_limit = budget.end();
+    let win_full_at = budget.frame_start.saturating_add(budget.win_usize);
 
     loop {
         if st.seq_idx >= last_idx
@@ -1178,7 +1190,8 @@ fn decode_sequences_fast<'a, A: Allocator>(
         {
             break;
         }
-        let window_full = writer.len().saturating_sub(frame_start) >= win_usize;
+        // A sequence crossing the boundary bails for an exact check after its literals.
+        let window_full = writer.len() > win_full_at;
         let leaf_out_limit = if window_full {
             block_out_limit
         } else {
@@ -1193,8 +1206,8 @@ fn decode_sequences_fast<'a, A: Allocator>(
                     writer,
                     &mut st,
                     last_idx,
-                    frame_start,
-                    win_usize,
+                    budget.history_start,
+                    budget.win_usize,
                     leaf_out_limit,
                 )
             } else {
@@ -1204,8 +1217,8 @@ fn decode_sequences_fast<'a, A: Allocator>(
                     writer,
                     &mut st,
                     last_idx,
-                    frame_start,
-                    win_usize,
+                    budget.history_start,
+                    budget.win_usize,
                     leaf_out_limit,
                 )
             };
@@ -1220,8 +1233,8 @@ fn decode_sequences_fast<'a, A: Allocator>(
                 writer,
                 &mut st,
                 last_idx,
-                frame_start,
-                win_usize,
+                budget.history_start,
+                budget.win_usize,
                 leaf_out_limit,
             )
         } else {
@@ -1231,8 +1244,8 @@ fn decode_sequences_fast<'a, A: Allocator>(
                 writer,
                 &mut st,
                 last_idx,
-                frame_start,
-                win_usize,
+                budget.history_start,
+                budget.win_usize,
                 leaf_out_limit,
             )
         };
@@ -1245,11 +1258,7 @@ fn decode_sequences_fast<'a, A: Allocator>(
                     writer,
                     &mut st,
                     seq,
-                    frame_start,
-                    win_usize,
-                    block_start_out,
-                    block_out_limit,
-                    limit,
+                    budget,
                 )?;
             }
             LeafStop::Wide => {
@@ -1258,11 +1267,7 @@ fn decode_sequences_fast<'a, A: Allocator>(
                     literals,
                     writer,
                     &mut st,
-                    frame_start,
-                    win_usize,
-                    block_start_out,
-                    block_out_limit,
-                    limit,
+                    budget,
                 )?;
             }
         }
@@ -1281,18 +1286,15 @@ fn decode_sequences_fast<'a, A: Allocator>(
 }
 
 #[inline(never)]
-fn decode_compressed_block<A: Allocator, O: Allocator>(
+fn decode_compressed_block<O: Allocator>(
     block_bytes: &[u8],
     state: &mut FrameState,
-    lit_buf: &mut Vec<u8, A>,
+    lit_buf: &mut cap::Vec<u8>,
     writer: &mut ByteCursor<'_, O>,
-    frame_start: usize,
-    window_bytes: u64,
-    total_output_cap: usize,
-    limit: usize,
-) -> Result<(), ZstdError> {
+    budget: &BlockBudget,
+) -> Result<(), ZstdError> using alloc: Alloc<'_> {
     let mut cur = Cursor::new(block_bytes);
-    let lit_ref = decode_literals(&mut cur, state, lit_buf)?;
+    let lit_ref = decode_literals(&mut cur, state, lit_buf, budget)?;
     let literals: &[u8] = match lit_ref {
         LiteralsRef::Borrowed(slice) => slice,
         LiteralsRef::Buffered(n) => {
@@ -1304,17 +1306,17 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
     };
 
     // Sequences section header (RFC 8878 §3.1.1.3.2)
-    let b0 = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
+    let b0 = cur.read_u8_or(ZstdError::CorruptSequences)?;
     let num_seq: usize = if b0 == 0 {
         0
     } else if b0 < 128 {
         usize::from(b0)
     } else if b0 < 255 {
-        let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
+        let b1 = cur.read_u8_or(ZstdError::CorruptSequences)?;
         ((usize::from(b0) - 128) << 8) + usize::from(b1)
     } else {
-        let lo = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
-        let hi = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
+        let lo = cur.read_u8_or(ZstdError::CorruptSequences)?;
+        let hi = cur.read_u8_or(ZstdError::CorruptSequences)?;
         usize::from(u16::from_le_bytes([lo, hi])) + 0x7F00
     };
 
@@ -1322,12 +1324,15 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
         if !cur.is_empty() {
             return Err(ZstdError::CorruptSequences);
         }
-        check_output_budget(writer.len(), literals.len(), total_output_cap, limit)?;
         writer.try_write_slice(literals)?;
         return Ok(());
     }
 
-    let modes = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
+    // Each sequence contributes at least three match bytes in addition to the literals.
+    // The wire count is at most 0x7f00 + 0xffff and literals fit one block.
+    budget.check(literals.len() + 3 * num_seq)?;
+
+    let modes = cur.read_u8_or(ZstdError::CorruptSequences)?;
     if (modes & 0x03) != 0 {
         return Err(ZstdError::ReservedBitSet);
     }
@@ -1406,12 +1411,12 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
     let ml_state = SEQ_ML_OFFSET + ml_raw;
 
     // Reserve room for up to one full block (+ 64B wildcopy slack) once, with ZERO zeroing.
-    let block_start_out = writer.len();
-    let block_out_limit = block_start_out.saturating_add(MAX_BLOCK_SIZE).min(total_output_cap);
-    let block_reserve = block_out_limit.saturating_sub(block_start_out).saturating_add(64);
+    let block_reserve = budget.end()
+        .checked_sub(budget.start)
+        .and_then(|size| size.checked_add(64))
+        .ok_or(ZstdError::OutputTooLarge { limit: budget.limit })?;
     writer.try_reserve(block_reserve)?;
 
-    let win_usize = window_bytes.saturate::<usize>();
     let lit_total = literals.len();
     let last_idx = num_seq - 1;
 
@@ -1433,15 +1438,11 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
         ml_state,
         state.rep,
         last_idx,
-        frame_start,
-        win_usize,
-        block_start_out,
-        block_out_limit,
-        limit,
+        budget,
     )?;
 
     // Exact tail loop for the final sequences (`br.avail_bytes() < 8`/`< 16` or `seq_idx == last_idx`).
-    let mut block_regen = writer.len().saturating_sub(block_start_out);
+    let mut block_regen = writer.len() - budget.start;
     state.rep = rep;
     while seq_idx < num_seq {
         let (ll_base, ll_eb, ll_nb, ll_bl) = state.seqs.entry_flat(ll_state).unpack();
@@ -1489,25 +1490,18 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
             return Err(ZstdError::CorruptSequences);
         };
         block_regen = next_regen;
-        if block_regen > MAX_BLOCK_SIZE {
-            return Err(ZstdError::BlockTooLarge { size: block_regen });
-        }
-        let Some(next_out) = writer.len().checked_add(seq_out) else {
-            return Err(ZstdError::OutputTooLarge { limit });
-        };
-        if next_out > total_output_cap {
-            return Err(ZstdError::OutputTooLarge { limit });
-        }
+        budget.check(block_regen)?;
 
-        let available = (writer.len() + lit_len).saturating_sub(frame_start);
+        let after_lit = writer.len().checked_add(lit_len)
+            .ok_or(ZstdError::OutputTooLarge { limit: budget.limit })?;
+        let (available, max_off) = budget.offset_bounds(after_lit);
         let actual_offset = resolve_offset(&mut state.rep, offset_value, lit_len, available)?;
-        let max_off = available.min(win_usize);
         if actual_offset == 0 || actual_offset > max_off {
             return Err(ZstdError::BadOffset { offset: actual_offset, available });
         }
 
         if !writer.exec_seq_within_cap(literals, lit_pos, lit_len, actual_offset, match_len) {
-            return Err(ZstdError::OutputTooLarge { limit });
+            return Err(ZstdError::OutputTooLarge { limit: budget.limit });
         }
         lit_pos = lit_end;
         seq_idx += 1;
@@ -1525,10 +1519,7 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
             return Err(ZstdError::CorruptSequences);
         };
         block_regen = next_regen;
-        if block_regen > MAX_BLOCK_SIZE {
-            return Err(ZstdError::BlockTooLarge { size: block_regen });
-        }
-        check_output_budget(writer.len(), trailing.len(), total_output_cap, limit)?;
+        budget.check(block_regen)?;
         writer.try_write_slice(trailing)?;
     }
 

@@ -2,6 +2,8 @@
 //! collection here names itself in: blaze-own's [`AllocFailure`], the one allocation failure of
 //! the tree.
 
+#![forbid(unsafe_code)]
+
 use core::alloc::Layout;
 
 use blaze_own::AllocFailure;

@@ -24,13 +24,14 @@ use blaze_core::{
 };
 use blaze_git::{
     ChangeKind, ChangedSample, Detail, FileStatus, Head, PromptStatus, RepoState, ShortOid,
-    StatusCounts, StatusEntry, StatusOpts, Truncated, UntrackedMode, Upstream, WorktreeKind,
+    StatusCounts, StatusEntry, StatusOpts, Truncated, Upstream, WorktreeKind,
     guarded::{Scratch, Text},
 };
-use blaze_git_fetch::{Kind as ObjectKind, Oid};
-use blaze_own::Alloc;
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 
 use crate::{
+    disk::worktree_target,
     error::{BgitError, FsOp, MonitorLock, fs_err},
     index_io::{WritableIndexEntry, index_path_for, load_index},
 };
@@ -61,6 +62,9 @@ pub(crate) struct FileSig {
 /// Stat signature of `path`; `Ok(None)` when it does not exist (an absent `MERGE_HEAD` is a
 /// state, not a failure). Any other stat failure is an error, never "absent".
 fn file_sig(path: &Path) -> io::Result<Option<FileSig>> {
+    if let Some(parent) = path.parent() {
+        crate::check_dir(parent).map_err(io::Error::other)?;
+    }
     let m = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -99,7 +103,7 @@ pub(crate) fn compute_meta_stamp(
 ) -> io::Result<RepoMetaStamp> {
     let head_path = git_dir.join("HEAD");
     let head_sig = file_sig(&head_path)?;
-    let head_text = match fs::read_to_string(&head_path) {
+    let head_text = match crate::read_bounded_text(&head_path, 64 << 10) {
         Ok(s) => Some(s),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(fs_err(FsOp::ReadStateFile, &head_path)(e)),
@@ -109,6 +113,9 @@ pub(crate) fn compute_meta_stamp(
         .and_then(|s| s.trim().strip_prefix("ref:").map(|r| r.trim().to_owned()));
     // A symbolic HEAD's branch lives in the common dir, or (per-worktree refs) in the git dir.
     let head_ref_sig = match head_ref {
+        Some(rel) if !crate::disk::valid_ref_name(&rel) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid symbolic HEAD"));
+        }
         Some(rel) => match file_sig(&common_dir.join(&rel))? {
             Some(sig) => Some(sig),
             None => file_sig(&git_dir.join(&rel))?,
@@ -261,44 +268,44 @@ impl CachedPromptStatus {
         }
     }
 
-    /// Recomputes `counts` and `changed_samples` from `entries` after an O(K) entry update.
+    /// Recomputes counts and samples after merging the changed paths.
     fn recompute_summaries(&mut self) {
         let stashed = self.counts.stashed;
         let mut c = StatusCounts { stashed, ..StatusCounts::default() };
         self.changed_samples.clear();
         for e in &self.entries {
             if e.unmerged {
-                c.conflicted += 1;
+                c.conflicted = c.conflicted.saturating_add(1);
                 if self.changed_samples.len() < 24 {
                     self.changed_samples.push((e.path.clone(), ChangeKind::Conflicted));
                 }
                 continue;
             }
             if e.index == FileStatus::Untracked && e.worktree == FileStatus::Untracked {
-                c.untracked += 1;
+                c.untracked = c.untracked.saturating_add(1);
                 if self.changed_samples.len() < 24 {
                     self.changed_samples.push((e.path.clone(), ChangeKind::Untracked));
                 }
                 continue;
             }
             match e.index {
-                FileStatus::Added => c.staged_added += 1,
-                FileStatus::Modified => c.staged_modified += 1,
-                FileStatus::Deleted => c.staged_deleted += 1,
-                FileStatus::TypeChanged => c.staged_typechanged += 1,
+                FileStatus::Added => c.staged_added = c.staged_added.saturating_add(1),
+                FileStatus::Modified => c.staged_modified = c.staged_modified.saturating_add(1),
+                FileStatus::Deleted => c.staged_deleted = c.staged_deleted.saturating_add(1),
+                FileStatus::TypeChanged => c.staged_typechanged = c.staged_typechanged.saturating_add(1),
                 FileStatus::Unmodified | FileStatus::Untracked | FileStatus::Unmerged => {}
             }
             let kind = match e.worktree {
                 FileStatus::Modified => {
-                    c.modified += 1;
+                    c.modified = c.modified.saturating_add(1);
                     ChangeKind::Modified
                 }
                 FileStatus::Deleted => {
-                    c.deleted += 1;
+                    c.deleted = c.deleted.saturating_add(1);
                     ChangeKind::Deleted
                 }
                 FileStatus::TypeChanged => {
-                    c.typechanged += 1;
+                    c.typechanged = c.typechanged.saturating_add(1);
                     ChangeKind::Modified
                 }
                 FileStatus::Unmodified
@@ -319,27 +326,6 @@ impl CachedPromptStatus {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct StatusOptsKey {
-    untracked: UntrackedMode,
-    detail: Detail,
-    ahead_behind: blaze_git::AheadBehindMode,
-    tag: blaze_git::TagMode,
-    short_oid_len: u8,
-}
-
-impl From<StatusOpts> for StatusOptsKey {
-    fn from(o: StatusOpts) -> Self {
-        Self {
-            untracked: o.untracked,
-            detail: o.detail,
-            ahead_behind: o.ahead_behind,
-            tag: o.tag,
-            short_oid_len: o.short_oid_len,
-        }
-    }
-}
-
 struct DiffBaseline {
     index_sig: FileSig,
     known_dirty: BTreeSet<String>,
@@ -349,7 +335,7 @@ struct DiffBaseline {
 
 struct StatusBaseline {
     meta_stamp: RepoMetaStamp,
-    opts: StatusOptsKey,
+    opts: StatusOpts,
     snapshot: CachedPromptStatus,
     pending_paths: BTreeSet<String>,
     needs_full: bool,
@@ -418,7 +404,7 @@ impl Drop for RepoMonitor {
             let until = Deadline::at(self.driver.now() + Duration::from_millis(50));
             // Teardown: the driver closes its kernel handles when dropped right after, so a
             // late or missing Unwatch completion changes nothing.
-            let _ = self.driver.poll(&mut out, until);
+            self.driver.poll(&mut out, until);
             self.alive = false;
         }
     }
@@ -527,9 +513,9 @@ impl RepoMonitor {
     }
 
     /// Non-blocking drain of any completions already queued in the kernel driver (0 µs, no cookie).
-    fn drain_ready(&mut self) {
+    fn drain_ready(&mut self) -> io::Result<()> {
         if !self.alive {
-            return;
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "fsmonitor stopped"));
         }
         let mut out: Vec<Completion> = Vec::new();
         while self.driver.poll(&mut out, Deadline::PASSED) > 0 {
@@ -539,13 +525,14 @@ impl RepoMonitor {
                 }
                 if let Done::Journaled(batch) = comp.done {
                     self.ingest_batch(*batch);
-                } else if let Done::Failed(_) = comp.done {
+                } else if let Done::Failed(e) = comp.done {
                     self.alive = false;
                     self.invalidate_all();
-                    return;
+                    return Err(io::Error::other(format!("journal failed: {e}")));
                 }
             }
         }
+        Ok(())
     }
 
     fn invalidate_all(&mut self) {
@@ -583,19 +570,26 @@ impl RepoMonitor {
                 }
                 continue;
             }
+            if !crate::valid_path(rel.as_bytes()) {
+                self.invalidate_all();
+                return;
+            }
             let is_ignore_or_submod = rel == ".gitignore"
                 || rel.ends_with("/.gitignore")
                 || rel == ".gitmodules"
                 || rel == ".gitattributes";
-            if let Some(d) = self.diff_baseline.as_mut()
-                && !d.needs_full
-            {
-                d.pending_paths.insert(rel.to_owned());
+            if let Some(d) = self.diff_baseline.as_mut().filter(|d| !d.needs_full) {
+                let limit = usize::try_from(blaze_git::Limits::SHIPPED.most_worktree_entries)
+                    .unwrap_or(usize::MAX);
+                if d.pending_paths.len() >= limit {
+                    d.needs_full = true;
+                    d.pending_paths.clear();
+                } else {
+                    d.pending_paths.insert(rel.to_owned());
+                }
             }
-            if let Some(s) = self.status_baseline.as_mut()
-                && !s.needs_full
-            {
-                if is_ignore_or_submod {
+            if let Some(s) = self.status_baseline.as_mut().filter(|s| !s.needs_full) {
+                if is_ignore_or_submod || s.pending_paths.len() >= MAX_INCREMENTAL_PATHS {
                     s.needs_full = true;
                 } else {
                     s.pending_paths.insert(rel.to_owned());
@@ -605,16 +599,18 @@ impl RepoMonitor {
     }
 
     fn index_for_sig<'a>(
-        &mut self,
+        cached_index: &'a mut Option<CachedIndex>,
+        root: &Path,
         sig: FileSig,
-        alloc: Alloc<'a>,
-    ) -> io::Result<&BTreeMap<String, WritableIndexEntry>> {
-        let fresh = self.cached_index.as_ref().is_some_and(|ci| ci.sig == sig);
+        alloc: Alloc<'_>,
+    ) -> io::Result<&'a BTreeMap<String, WritableIndexEntry>> {
+        let fresh = cached_index.as_ref().is_some_and(|ci| ci.sig == sig);
         if !fresh {
-            let entries = load_index(&self.root, alloc)?;
-            self.cached_index = Some(CachedIndex { sig, entries });
+            let entries = load_index(root, alloc)?;
+            *cached_index = Some(CachedIndex { sig, entries });
         }
-        Ok(&self.cached_index.as_ref().expect("populated").entries)
+        cached_index.as_ref().map(|ci| &ci.entries)
+            .ok_or_else(|| io::Error::other("missing fsmonitor index after load"))
     }
 }
 
@@ -694,8 +690,7 @@ pub(crate) fn is_watching(repo_root: &Path) -> io::Result<bool> {
     }
 }
 
-/// Flushes and snapshots the monitor's generation before starting a full scan so any writes that
-/// happen *during* the full scan are preserved in `pending_paths` instead of being lost.
+/// Snapshot the monitor generation so that a concurrent write invalidates a full scan.
 /// `Ok(None)` when no monitor watches `repo_root`; a failed flush is an error.
 pub(crate) fn begin_full_scan(repo_root: &Path) -> io::Result<Option<u64>> {
     let Some(watch) = get_watch(repo_root)? else {
@@ -706,7 +701,7 @@ pub(crate) fn begin_full_scan(repo_root: &Path) -> io::Result<Option<u64>> {
     // trip (which a just-started stream can take up to FLUSH_TIMEOUT to answer) is skipped: an
     // event from before the scan heard afterwards only marks its path pending, which costs a
     // re-stat later, never a wrong answer.
-    if mon.status_baseline.is_some() {
+    if mon.status_baseline.is_some() || mon.diff_baseline.is_some() {
         mon.flush()?;
     }
     Ok(Some(mon.generation))
@@ -717,11 +712,11 @@ pub(crate) fn begin_full_scan(repo_root: &Path) -> io::Result<Option<u64>> {
 // ============================================================================
 
 /// Result of querying the in-process FSEvents monitor for `bgit diff` (Worktree vs Index).
-pub(crate) enum DiffFastPath {
+pub(crate) enum DiffFastPath<'a> {
     /// Clean working tree — 0 files dirty, 0 index parsing needed!
     Clean,
     /// Only these specific tracked entries could possibly be dirty (O(K) instead of O(N)).
-    Candidates(Vec<WritableIndexEntry>),
+    Candidates(Scratch<'a, WritableIndexEntry>),
 }
 
 /// Attempts an O(dirty) `bgit diff` candidate lookup using the active FSEvents watch.
@@ -733,39 +728,45 @@ pub(crate) enum DiffFastPath {
 pub(crate) fn try_diff_candidates<'a>(
     repo_root: &Path,
     alloc: Alloc<'a>,
-) -> io::Result<Option<DiffFastPath>> {
+) -> io::Result<Option<DiffFastPath<'a>>> {
     let Some(watch) = get_watch(repo_root)? else {
         return Ok(None);
     };
     let mut mon = lock_named(&watch, MonitorLock::Repo)?;
     mon.flush()?;
 
-    let Some(cur_sig) = file_sig(&index_path_for(repo_root))? else {
+    let Some(cur_sig) = file_sig(&index_path_for(repo_root)?)? else {
         return Ok(None);
     };
-    let candidates: Vec<String> = {
-        let Some(base) = mon.diff_baseline.as_mut() else {
-            return Ok(None);
-        };
-        if base.needs_full || base.index_sig != cur_sig {
-            return Ok(None);
-        }
-        if base.known_dirty.is_empty() && base.pending_paths.is_empty() {
-            return Ok(Some(DiffFastPath::Clean));
-        }
-        let pending = core::mem::take(&mut base.pending_paths);
-        base.known_dirty.union(&pending).cloned().collect()
+    let RepoMonitor { root, cached_index, diff_baseline, .. } = &mut *mon;
+    let Some(base) = diff_baseline.as_mut() else {
+        return Ok(None);
     };
+    if base.needs_full || base.index_sig != cur_sig {
+        return Ok(None);
+    }
+    if base.known_dirty.is_empty() && base.pending_paths.is_empty() {
+        return Ok(Some(DiffFastPath::Clean));
+    }
+    // Keep candidates dirty until the caller successfully checks them. A failed
+    // index read or interrupted diff must never consume the last event for a file.
+    base.known_dirty.append(&mut base.pending_paths);
 
-    let idx = mon.index_for_sig(cur_sig, alloc)?;
-    let mut entries = Vec::with_capacity(candidates.len());
-    for p in &candidates {
+    let idx = RepoMonitor::index_for_sig(cached_index, root, cur_sig, alloc)?;
+    let mut entries = Scratch::with_capacity_in(base.known_dirty.len(), alloc);
+    for p in &base.known_dirty {
         if let Some(e) = idx.get(p) {
-            entries.push(e.clone());
+            entries.push_in(e.clone());
+        } else {
+            // Directory renames and removals can arrive as a single parent event.
+            let prefix = format!("{p}/");
+            if idx.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)) {
+                return Ok(None);
+            }
         }
     }
     if entries.is_empty() {
-        // Every FSEvents path was untracked (not in index) — working tree vs index is clean!
+        base.known_dirty.clear();
         return Ok(Some(DiffFastPath::Clean));
     }
     Ok(Some(DiffFastPath::Candidates(entries)))
@@ -778,10 +779,8 @@ pub(crate) fn update_diff_known_dirty(repo_root: &Path, dirty_paths: BTreeSet<St
         return Ok(());
     };
     let mut mon = lock_named(&watch, MonitorLock::Repo)?;
-    mon.drain_ready();
-    if let Some(base) = mon.diff_baseline.as_mut()
-        && !base.needs_full
-    {
+    mon.drain_ready()?;
+    if let Some(base) = mon.diff_baseline.as_mut().filter(|base| !base.needs_full) {
         base.known_dirty = dirty_paths;
     }
     Ok(())
@@ -797,23 +796,20 @@ pub(crate) fn record_diff_baseline(
     let Some(watch) = get_watch(repo_root)? else {
         return Ok(());
     };
-    let Some(sig) = file_sig(&index_path_for(repo_root))? else {
+    let Some(sig) = file_sig(&index_path_for(repo_root)?)? else {
         return Ok(());
     };
     let mut mon = lock_named(&watch, MonitorLock::Repo)?;
-    mon.drain_ready();
-    // If new FSEvents arrived while the scan was in progress, preserve them as pending.
-    let concurrent_pending = if let (Some(prev), Some(g)) = (&mon.diff_baseline, start_gen)
-        && mon.generation != g
-    {
-        prev.pending_paths.clone()
-    } else {
-        BTreeSet::new()
-    };
+    mon.drain_ready()?;
+    // An overflow or a first scan with no prior baseline has no complete path list.
+    if start_gen != Some(mon.generation) {
+        mon.diff_baseline = None;
+        return Ok(());
+    }
     mon.diff_baseline = Some(DiffBaseline {
         index_sig: sig,
         known_dirty: dirty_paths,
-        pending_paths: concurrent_pending,
+        pending_paths: BTreeSet::new(),
         needs_full: false,
     });
     Ok(())
@@ -823,30 +819,11 @@ pub(crate) fn record_diff_baseline(
 // O(dirty) `bgit status`
 // ============================================================================
 
-/// Whether the index's stat data still matches the file. `false` only sends the caller on to
-/// hash the content (which reports its own errors), so a failed stat here can never produce a
-/// wrong status.
-fn index_entry_stat_clean(repo_root: &Path, e: &WritableIndexEntry) -> bool {
-    if e.mtime_sec == 0 && e.file_size == 0 {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(repo_root.join(&e.path)) else {
-        return false;
-    };
-    if meta.is_dir() {
-        return false;
-    }
-    meta.mtime() == i64::from(e.mtime_sec)
-        && (meta.mtime_nsec() as u32) == e.mtime_nsec
-        && (meta.size() as u32) == e.file_size
-        && (meta.ino() as u32) == e.ino
-}
-
 /// Evaluates the worktree-vs-index `FileStatus` for one tracked index entry.
 /// A file that is gone is `Deleted`; one that exists but cannot be read is an error naming it
 /// (it used to be reported as `Deleted`).
 fn check_tracked_worktree_status(repo_root: &Path, e: &WritableIndexEntry) -> io::Result<FileStatus> {
-    let full = repo_root.join(&e.path);
+    let full = worktree_target(repo_root, &e.path)?;
     let gone_or_err = |err: io::Error| -> io::Result<FileStatus> {
         if err.kind() == io::ErrorKind::NotFound {
             Ok(FileStatus::Deleted)
@@ -860,24 +837,23 @@ fn check_tracked_worktree_status(repo_root: &Path, e: &WritableIndexEntry) -> io
     };
     let is_link = meta.file_type().is_symlink();
     let expected_link = (e.mode & 0o170000) == 0o120000;
-    if meta.is_dir() || is_link != expected_link {
+    if (!meta.is_file() && !is_link) || is_link != expected_link {
         return Ok(FileStatus::TypeChanged);
     }
-    if index_entry_stat_clean(repo_root, e) {
-        return Ok(FileStatus::Unmodified);
-    }
+    // The journal reported this path changed. A same-size rewrite with restored
+    // mtime can still match the index stat tuple, so always hash these candidates.
     let bytes = if is_link {
         match fs::read_link(&full) {
             Ok(t) => t.as_os_str().as_encoded_bytes().to_vec(),
             Err(err) => return gone_or_err(err),
         }
     } else {
-        match fs::read(&full) {
+        match crate::read_bounded(&full, blaze_git::Limits::SHIPPED.most_object_bytes) {
             Ok(b) => b,
             Err(err) => return gone_or_err(err),
         }
     };
-    Ok(if Oid::of(ObjectKind::Blob, &bytes) == e.oid {
+    Ok(if oid_of(ObjectKind::Blob, &bytes) == e.oid {
         FileStatus::Unmodified
     } else {
         FileStatus::Modified
@@ -888,7 +864,7 @@ fn check_tracked_worktree_status(repo_root: &Path, e: &WritableIndexEntry) -> io
 ///
 /// - Case A (0 worktree events, unchanged `.git` metadata): returns cached snapshot in ~0.5 ms!
 /// - Case B (1..=64 touched paths, all tracked files in `.git/index`, `Detail::Full` baseline):
-///   stats/hashes ONLY those `K` files, patches the cached snapshot in O(K), and returns in ~1 ms!
+///   stats/hashes only those files and merges the changes into the sorted snapshot.
 /// - Otherwise returns `Ok(None)` (no monitor, no baseline, changed `.git` metadata, options the
 ///   baseline cannot answer, an untracked or unmerged path) so the caller runs the full
 ///   multi-core `StatusMachine` scan. A failed flush, stat, index read or poisoned lock is an
@@ -912,36 +888,29 @@ pub(crate) fn try_cached_status<'a>(
     mon.flush()?;
 
     let cur_stamp = compute_meta_stamp(git_dir, common_dir, bgit_dir)?;
-    let want_key = StatusOptsKey::from(opts);
 
     // First check whether the baseline is valid and compatible with `opts`.
-    let (pending, can_patch_incremental) = {
-        let Some(base) = mon.status_baseline.as_ref() else {
-            return Ok(None);
-        };
-        if base.needs_full || base.meta_stamp != cur_stamp {
-            return Ok(None);
-        }
-        let detail_ok = base.opts.detail == want_key.detail
-            || (base.opts.detail == Detail::Full && want_key.detail != Detail::Full);
-        if !detail_ok
-            || base.opts.untracked != want_key.untracked
-            || base.opts.ahead_behind != want_key.ahead_behind
-            || base.opts.tag != want_key.tag
-            || base.opts.short_oid_len != want_key.short_oid_len
-        {
-            return Ok(None);
-        }
-        if base.pending_paths.is_empty() {
-            return Ok(Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc)));
-        }
-        let can_inc = base.opts.detail == Detail::Full
-            && base.pending_paths.len() <= MAX_INCREMENTAL_PATHS
-            && !base.snapshot.truncated.untracked_capped;
-        (base.pending_paths.iter().cloned().collect::<Vec<_>>(), can_inc)
+    let RepoMonitor { root, cached_index, status_baseline, .. } = &mut *mon;
+    let Some(base) = status_baseline.as_mut() else {
+        return Ok(None);
     };
-
-    if !can_patch_incremental {
+    if base.needs_full || base.meta_stamp != cur_stamp {
+        return Ok(None);
+    }
+    let mut available = base.opts;
+    if available.detail == Detail::Full {
+        available.detail = opts.detail;
+    }
+    if available != opts {
+        return Ok(None);
+    }
+    if base.pending_paths.is_empty() {
+        return Ok(Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc)));
+    }
+    if base.opts.detail != Detail::Full
+        || base.pending_paths.len() > MAX_INCREMENTAL_PATHS
+        || base.snapshot.truncated.untracked_capped
+    {
         return Ok(None);
     }
 
@@ -951,65 +920,55 @@ pub(crate) fn try_cached_status<'a>(
     let Some(index_sig) = cur_stamp.index_sig else {
         return Ok(None);
     };
-    let root = mon.root.clone();
-    let updates: Vec<(String, FileStatus)> = {
-        let idx = mon.index_for_sig(index_sig, alloc)?;
-        let mut ups = Vec::with_capacity(pending.len());
-        for p in &pending {
-            let Some(entry) = idx.get(p) else {
-                // Newly created untracked file or directory -> full scan.
-                return Ok(None);
-            };
-            // Reject newly created directories replacing a file (could contain untracked children).
-            if file_is_dir(&root.join(p))? {
-                return Ok(None);
-            }
-            let st = check_tracked_worktree_status(&root, entry)?;
-            ups.push((p.clone(), st));
+    let idx = RepoMonitor::index_for_sig(cached_index, root, index_sig, alloc)?;
+    let mut updates = LinearGuard::new(
+        with alloc = alloc { CapVec::with_capacity(base.pending_paths.len()) },
+        move |v| v.drop_with(alloc),
+    );
+    for p in &base.pending_paths {
+        let Some(entry) = idx.get(p) else {
+            // Newly created untracked file or directory -> full scan.
+            return Ok(None);
+        };
+        // Ask the full machine to apply core.filemode and to walk any
+        // directory replacing a file (it may contain untracked children).
+        if requires_full_scan(&worktree_target(root, p)?, entry.mode)? {
+            return Ok(None);
         }
-        ups
-    };
+        let st = check_tracked_worktree_status(root, entry)?;
+        with alloc = alloc { updates.push(st); }
+    }
 
-    let Some(base) = mon.status_baseline.as_mut() else {
+    // Both the full snapshot and the pending BTreeSet use bytewise path order.
+    // Validate before touching the snapshot, then merge in a single pass.
+    let old = &mut base.snapshot.entries;
+    if base.pending_paths.iter().any(|path| {
+        old.binary_search_by(|e| e.path.cmp(path))
+            .is_ok_and(|i| old.get(i).map_or(true, |entry| entry.unmerged))
+    }) {
         return Ok(None);
-    };
-    for (path, new_wt) in updates {
-        if let Some(pos) = base.snapshot.entries.iter().position(|e| e.path == path) {
-            let entry = &mut base.snapshot.entries[pos];
-            if entry.unmerged {
-                return Ok(None);
-            }
-            entry.worktree = new_wt;
-            if entry.index == FileStatus::Unmodified && entry.worktree == FileStatus::Unmodified {
-                base.snapshot.entries.remove(pos);
-            }
-        } else if new_wt != FileStatus::Unmodified {
-            let ins_at = base
-                .snapshot
-                .entries
-                .binary_search_by(|e| e.path.as_str().cmp(path.as_str()))
-                .unwrap_or_else(|i| i);
-            base.snapshot.entries.insert(
-                ins_at,
-                CachedStatusEntry {
-                    path,
-                    index: FileStatus::Unmodified,
-                    worktree: new_wt,
-                    unmerged: false,
-                },
-            );
+    }
+    let mut merged = Vec::with_capacity(old.len() + updates.len());
+    let mut prior = old.drain(..).peekable();
+    for (path, &worktree) in core::mem::take(&mut base.pending_paths).into_iter().zip(updates.iter()) {
+        while let Some(entry) = prior.next_if(|e| e.path < path) {
+            merged.push(entry);
+        }
+        let index = prior.next_if(|e| e.path == path).map_or(FileStatus::Unmodified, |e| e.index);
+        if index != FileStatus::Unmodified || worktree != FileStatus::Unmodified {
+            merged.push(CachedStatusEntry { path, index, worktree, unmerged: false });
         }
     }
+    merged.extend(prior);
+    *old = merged;
     base.snapshot.recompute_summaries();
-    base.pending_paths.clear();
 
     Ok(Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc)))
 }
 
-/// Whether `path` is a directory now; a path that is gone is not.
-fn file_is_dir(path: &Path) -> io::Result<bool> {
+fn requires_full_scan(path: &Path, mode: u32) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(m) => Ok(m.is_dir()),
+        Ok(m) => Ok(m.is_dir() || (m.is_file() && (m.mode() & 0o111 != 0) != (mode & 0o111 != 0))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(fs_err(FsOp::ReadWorktreeFile, path)(e)),
     }
@@ -1029,25 +988,18 @@ pub(crate) fn record_status_baseline(
         return Ok(());
     };
     let mut mon = lock_named(&watch, MonitorLock::Repo)?;
-    mon.drain_ready();
+    mon.drain_ready()?;
     let meta_stamp = compute_meta_stamp(git_dir, common_dir, bgit_dir)?;
-    // Changes heard while the scan ran may be missing from `status`. With an earlier baseline
-    // they were recorded as its pending paths; without one they were heard by nothing, so the
-    // new baseline is not trusted and the next status scans fully.
-    let (concurrent_pending, needs_full) = if start_gen.is_some_and(|g| mon.generation != g) {
-        match &mon.status_baseline {
-            Some(prev) => (prev.pending_paths.clone(), prev.needs_full),
-            None => (BTreeSet::new(), true),
-        }
-    } else {
-        (BTreeSet::new(), false)
-    };
+    if start_gen != Some(mon.generation) {
+        mon.status_baseline = None;
+        return Ok(());
+    }
     mon.status_baseline = Some(StatusBaseline {
         meta_stamp,
-        opts: StatusOptsKey::from(opts),
+        opts,
         snapshot: CachedPromptStatus::from_status(status),
-        pending_paths: concurrent_pending,
-        needs_full,
+        pending_paths: BTreeSet::new(),
+        needs_full: false,
     });
     Ok(())
 }
@@ -1057,6 +1009,24 @@ mod tests {
     use blaze_core::{DirName, FileName};
 
     use super::{Path, named_watch_target, strip_watch_leaf};
+
+    #[test]
+    fn journal_change_outweighs_matching_index_stat() {
+        use super::{FileStatus, ObjectKind, check_tracked_worktree_status, oid_of, requires_full_scan};
+        use crate::index_io::stat_to_index_entry;
+
+        let dir = std::env::temp_dir().join(format!("bgit-fsmon-hash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tracked");
+        std::fs::write(&path, b"new").unwrap();
+        let mut entry = stat_to_index_entry(&dir, "tracked", oid_of(ObjectKind::Blob, b"old")).unwrap();
+        assert_eq!(check_tracked_worktree_status(&dir, &entry).unwrap(), FileStatus::Modified);
+        entry.oid = oid_of(ObjectKind::Blob, b"new");
+        assert_eq!(check_tracked_worktree_status(&dir, &entry).unwrap(), FileStatus::Unmodified);
+        assert!(!requires_full_scan(&path, entry.mode).unwrap());
+        assert!(requires_full_scan(&path, entry.mode ^ 0o111).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn named_watch_target_and_strip_normalize_linux_events() {
@@ -1086,13 +1056,14 @@ mod tests {
         let healthy = Mutex::new(0u8);
         assert!(lock_named(&healthy, MonitorLock::Repo).is_ok());
         let poisoned = Mutex::new(0u8);
-        let _ = std::thread::scope(|s| {
+        let panic_result = std::thread::scope(|s| {
             s.spawn(|| {
                 let _held = poisoned.lock().unwrap();
                 panic!("poison the repo lock");
             })
             .join()
         });
+        assert!(panic_result.is_err());
         let err = lock_named(&poisoned, MonitorLock::Repo).unwrap_err();
         assert!(matches!(
             bgit_error(&err),

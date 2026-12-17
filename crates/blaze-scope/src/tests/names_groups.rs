@@ -34,7 +34,7 @@ impl Par for Grouped {
 }
 use crate::{GroupRead, NameGroup};
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// One crate's groups, solved from `texts`: each group's members (by path) and record.
 pub(super) struct Groups {

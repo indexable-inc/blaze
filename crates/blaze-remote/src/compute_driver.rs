@@ -28,16 +28,13 @@ use core::fmt;
 use blaze_compute_quic::protocol::TaskSpec;
 use blaze_compute_quic::{
     AUTH_TAG_LEN, BlobChunk, ClusterAction, ClusterError, ClusterEvent, ClusterOutcome,
-    ClusterStats, ComputeCluster, Digest, MAX_FRAME_BYTES, PeerDescriptor, PeerId, ProtocolError,
+    ClusterStats, ComputeCluster, Digest, MAX_BLOB_BYTES, MAX_FRAME_BYTES, PeerDescriptor, PeerId, ProtocolError,
     ResponseVerifier, SignedSliceResponse, TaskResultRecord, TaskSubmission, WantBlobsReply,
     WireFrame, WorkerKeyId, decode_frame, encode_frame, sign_slice_response_keyed_blake3,
 };
 use blaze_ids::{ContentId, b3};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
-
-/// Bounded ring capacity for recently cancelled slice IDs tracked per simulated peer (Rule #18).
-const MAX_CANCELLED_SLICES_PER_PEER: usize = 32;
 
 /// Keep the element guarded until growth succeeds, including if the allocator unwinds.
 fn try_push_linear<T>(
@@ -111,16 +108,38 @@ impl MemBlobStore {
         bytes: &[u8],
     ) -> Result<Digest, TransportError> using alloc: Alloc<'_> {
         let digest = b3::hash(bytes);
-        self.try_insert_verified(digest, bytes)?;
+        self.insert_hashed(digest, bytes)?;
         Ok(digest)
     }
 
-    /// Inserts `bytes` under an already-verified BLAKE3 `digest` (idempotent on duplicates).
+    /// Verifies the supplied digest even for duplicates before admitting bytes to the CAS.
     pub fn try_insert_verified(
         &mut self,
         digest: Digest,
         bytes: &[u8],
     ) -> Result<(), TransportError> using alloc: Alloc<'_> {
+        let actual = b3::hash(bytes);
+        if actual != digest {
+            return Err(TransportError::Protocol(ProtocolError::BlobDigestMismatch {
+                expected: digest,
+                actual,
+            }));
+        }
+        self.insert_hashed(digest, bytes)
+    }
+
+    fn insert_hashed(
+        &mut self,
+        digest: Digest,
+        bytes: &[u8],
+    ) -> Result<(), TransportError> using alloc: Alloc<'_> {
+        // Every blob in this store must fit one BZQC01 BlobChunk.
+        if bytes.len() > MAX_BLOB_BYTES {
+            return Err(TransportError::Protocol(ProtocolError::BlobTooLarge {
+                len: bytes.len(),
+                limit: MAX_BLOB_BYTES,
+            }));
+        }
         let insert_at = match self.index.as_slice().binary_search_by(|(d, _, _)| d.cmp(&digest)) {
             Ok(_) => return Ok(()),
             Err(at) => at,
@@ -680,6 +699,12 @@ impl ComputeSessionDriver {
                     let Some(raw_blob) = blobs.get_blob(&digest) else {
                         return Err(DriverError::MissingBlob { peer_id, slice_id, digest });
                     };
+                    if raw_blob.len() > MAX_BLOB_BYTES {
+                        return Err(DriverError::WireEncode {
+                            peer_id,
+                            error: ProtocolError::BlobTooLarge { len: raw_blob.len(), limit: MAX_BLOB_BYTES },
+                        });
+                    }
                     blob_scratch.clear();
                     if let Err(err) = blob_scratch.try_extend_from_slice(raw_blob) {
                         return Err(DriverError::Alloc(err));
@@ -896,10 +921,14 @@ struct SendSlot {
     peer_id: PeerId,
     offset: u32,
     len: u32,
+    slice_hint: Option<u64>,
+    cancelled: bool,
 }
 
 impl SendSlot {
-    const EMPTY: SendSlot = SendSlot { peer_id: PeerId(0), offset: 0, len: 0 };
+    const EMPTY: SendSlot = SendSlot {
+        peer_id: PeerId(0), offset: 0, len: 0, slice_hint: None, cancelled: false,
+    };
 }
 
 #[blaze::linear]
@@ -910,9 +939,6 @@ struct SimPeer {
     remaining_drop_slices: u32,
     remaining_drop_offers: u32,
     cas: MemBlobStore,
-    cancelled_slices: [u64; MAX_CANCELLED_SLICES_PER_PEER],
-    cancelled_cursor: usize,
-    cancelled_len: usize,
     frames_received: u64,
     blobs_received: u64,
     duplicate_blobs_received: u64,
@@ -929,34 +955,12 @@ impl SimPeer {
             remaining_drop_slices: config.drop_slice_requests,
             remaining_drop_offers: config.drop_blob_offers,
             cas: MemBlobStore::new(),
-            cancelled_slices: [0u64; MAX_CANCELLED_SLICES_PER_PEER],
-            cancelled_cursor: 0,
-            cancelled_len: 0,
             frames_received: 0,
             blobs_received: 0,
             duplicate_blobs_received: 0,
             slices_executed: 0,
             slices_cancelled: 0,
         }
-    }
-
-    fn record_cancel(&mut self, slice_id: u64) {
-        let slot_idx = self.cancelled_cursor % MAX_CANCELLED_SLICES_PER_PEER;
-        if let Some(slot) = self.cancelled_slices.get_mut(slot_idx) {
-            *slot = slice_id;
-        }
-        self.cancelled_cursor = self.cancelled_cursor.wrapping_add(1);
-        if self.cancelled_len < MAX_CANCELLED_SLICES_PER_PEER {
-            self.cancelled_len += 1;
-        }
-        self.slices_cancelled = self.slices_cancelled.saturating_add(1);
-    }
-
-    fn is_slice_cancelled(&self, slice_id: u64) -> bool {
-        let Some(active) = self.cancelled_slices.get(..self.cancelled_len) else {
-            return false;
-        };
-        active.contains(&slice_id)
     }
 }
 
@@ -970,6 +974,7 @@ impl<'a> DropWith<Alloc<'a>> for SimPeer {
 
 #[blaze::linear]
 struct InFlightReply {
+    cancelled: bool,
     seq: u64,
     deliver_at_ms: u64,
     peer_id: PeerId,
@@ -1089,7 +1094,7 @@ where
         let insert_at = match self.peer_index.binary_search_by_key(&peer_id, |(id, _)| *id) {
             Ok(at) => {
                 let Some(peer) = self.peer_index.get(at)
-                    .and_then(|&(_, idx)| self.peers.get_mut(idx))
+                    .and_then(|&(_, idx)| self.peers.get_mut_at(idx))
                 else {
                     return Err(TransportError::UnknownPeer { peer_id });
                 };
@@ -1180,20 +1185,14 @@ where
         }
     }
 
-    fn should_drop_in_flight(&self, peer_id: PeerId, slice_id: Option<u64>) -> bool {
+    fn should_drop_in_flight(&self, peer_id: PeerId) -> bool {
         let Some(&peer_idx) = sorted_map_get(self.peer_index.as_slice(), &peer_id) else {
             return true;
         };
         let Some(peer) = self.peers.get(peer_idx) else {
             return true;
         };
-        if peer.closed {
-            return true;
-        }
-        match slice_id {
-            Some(id) => peer.is_slice_cancelled(id),
-            None => false,
-        }
+        peer.closed
     }
 
     fn drain_send_queue(
@@ -1231,7 +1230,8 @@ where
                     break;
                 }
             };
-            if let Err(err) = self.handle_worker_frame(now_ms, slot.peer_id, frame) {
+            let cancelled = if slot.cancelled { slot.slice_hint } else { None };
+            if let Err(err) = self.handle_worker_frame(now_ms, slot.peer_id, cancelled, frame) {
                 drain_err = Some(err);
                 break;
             }
@@ -1251,6 +1251,7 @@ where
         &mut self,
         now_ms: u64,
         peer_id: PeerId,
+        cancelled: Option<u64>,
         #[blaze::consumes] frame: WireFrame,
     ) -> Result<(), TransportError> using alloc: Alloc<'_> {
         let Some(&peer_idx) = sorted_map_get(self.peer_index.as_slice(), &peer_id) else {
@@ -1270,8 +1271,11 @@ where
             WireFrame::HaveBlobsOffer(offer) => {
                 let offer_guard = LinearGuard::new(offer, |o| o.drop_with(alloc));
                 let slice_id = offer_guard.slice_id;
+                if cancelled == Some(slice_id) {
+                    return Ok(());
+                }
 
-                let (drop_offer, latency_ms) = match self.peers.get_mut(peer_idx) {
+                let (drop_offer, latency_ms) = match self.peers.get_mut_at(peer_idx) {
                     Some(peer) => {
                         peer.frames_received = peer.frames_received.saturating_add(1);
                         if peer.remaining_drop_offers > 0 {
@@ -1322,14 +1326,15 @@ where
             }
             WireFrame::BlobChunk(chunk) => {
                 let chunk_guard = LinearGuard::new(chunk, |c| c.drop_with(alloc));
-                if let Some(peer) = self.peers.get_mut(peer_idx) {
+                if let Some(peer) = self.peers.get_mut_at(peer_idx) {
                     peer.frames_received = peer.frames_received.saturating_add(1);
                     peer.blobs_received = peer.blobs_received.saturating_add(1);
                     if peer.cas.contains_blob(&chunk_guard.digest) {
                         peer.duplicate_blobs_received =
                             peer.duplicate_blobs_received.saturating_add(1);
                     } else {
-                        peer.cas.try_insert_verified(
+                        // decode_frame validated the BlobChunk before dispatch.
+                        peer.cas.insert_hashed(
                             chunk_guard.digest,
                             chunk_guard.bytes.as_slice(),
                         )?;
@@ -1340,8 +1345,11 @@ where
             WireFrame::TaskSliceRequest(req) => {
                 let req_guard = LinearGuard::new(req, |r| r.drop_with(alloc));
                 let slice_id = req_guard.slice_id;
+                if cancelled == Some(slice_id) {
+                    return Ok(());
+                }
 
-                let (drop_slice, peer_cfg) = match self.peers.get_mut(peer_idx) {
+                let (drop_slice, peer_cfg) = match self.peers.get_mut_at(peer_idx) {
                     Some(peer) => {
                         peer.frames_received = peer.frames_received.saturating_add(1);
                         if peer.remaining_drop_slices > 0 {
@@ -1381,6 +1389,9 @@ where
                     None => &[],
                 };
 
+                // Reject impossible replies before retaining a scratch-sized copy per task.
+                // The encoder accounts for the remaining framing and record overhead.
+                let mut payload_bytes = 0usize;
                 for spec in task_slice {
                     let mut out_buf =
                         SimOutputBuf { buf: self.worker_scratch.as_mut_slice(), len: 0 };
@@ -1389,6 +1400,17 @@ where
                     };
                     (self.executor)(spec, &peer_ref.cas, &mut out_buf)?;
 
+                    if out_buf.len() > MAX_BLOB_BYTES {
+                        return Err(TransportError::Protocol(ProtocolError::BlobTooLarge {
+                            len: out_buf.len(),
+                            limit: MAX_BLOB_BYTES,
+                        }));
+                    }
+                    payload_bytes = payload_bytes.checked_add(out_buf.len())
+                        .ok_or(TransportError::LengthOverflow)?;
+                    if payload_bytes > MAX_FRAME_BYTES {
+                        return Err(TransportError::FrameTooLarge { len: payload_bytes, limit: MAX_FRAME_BYTES });
+                    }
                     let output_digest = b3::hash(out_buf.as_slice());
                     let mut output_bytes = match Vec::try_from_slice(out_buf.as_slice()) {
                         Ok(bytes) => LinearGuard::new(bytes, |v| v.drop_with(alloc)),
@@ -1495,7 +1517,7 @@ where
     ) -> Result<(), TransportError> using alloc: Alloc<'_> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        let reply = InFlightReply { seq, deliver_at_ms, peer_id, slice_id, bytes };
+        let reply = InFlightReply { cancelled: false, seq, deliver_at_ms, peer_id, slice_id, bytes };
         if let Err(err) = try_push_linear(&mut self.in_flight, reply) {
             return Err(TransportError::Alloc(err));
         }
@@ -1558,7 +1580,14 @@ where
         dst.copy_from_slice(bytes);
 
         if let Some(slot) = self.send_slots.get_mut(self.send_slot_count) {
-            *slot = SendSlot { peer_id: peer, offset: offset_u32, len: len_u32 };
+            // BZQC01 offers and requests start their payload with the slice ID. Treat this
+            // as a hint only. Decode the frame before applying cancellation so malformed
+            // frames still fail and blob digests sharing this prefix are never dropped.
+            let at = blaze_compute_quic::FRAME_HEADER_LEN;
+            let slice_hint = crate::wire::u64_at(bytes, at);
+            *slot = SendSlot {
+                peer_id: peer, offset: offset_u32, len: len_u32, slice_hint, cancelled: false,
+            };
         } else {
             return Err(TransportError::SendBufferFull {
                 peer_id: peer,
@@ -1600,7 +1629,7 @@ where
         let mut prune_idx = 0usize;
         while prune_idx < self.in_flight.len() {
             let drop_it = match self.in_flight.get(prune_idx) {
-                Some(item) => self.should_drop_in_flight(item.peer_id, item.slice_id),
+                Some(item) => item.cancelled || self.should_drop_in_flight(item.peer_id),
                 None => false,
             };
             if drop_it {
@@ -1656,8 +1685,18 @@ where
         let Some(&peer_idx) = sorted_map_get(self.peer_index.as_slice(), &peer) else {
             return;
         };
-        if let Some(slot) = self.peers.get_mut(peer_idx) {
-            slot.record_cancel(slice_id);
+        if let Some(slot) = self.peers.get_mut_at(peer_idx) {
+            slot.slices_cancelled = slot.slices_cancelled.saturating_add(1);
+            for pending in self.send_slots.as_mut_slice().iter_mut().take(self.send_slot_count) {
+                if pending.peer_id == peer && pending.slice_hint == Some(slice_id) {
+                    pending.cancelled = true;
+                }
+            }
+            for reply in self.in_flight.as_mut_slice() {
+                if reply.peer_id == peer && reply.slice_id == Some(slice_id) {
+                    reply.cancelled = true;
+                }
+            }
         }
     }
 
@@ -1665,7 +1704,7 @@ where
         let Some(&peer_idx) = sorted_map_get(self.peer_index.as_slice(), &peer) else {
             return;
         };
-        if let Some(slot) = self.peers.get_mut(peer_idx) {
+        if let Some(slot) = self.peers.get_mut_at(peer_idx) {
             slot.closed = true;
             slot.disconnect_emitted = true;
         }
@@ -1777,6 +1816,61 @@ mod tests {
     ) using alloc: Alloc<'_> {
         if let Err(err) = try_push_linear(tasks, sub) {
             panic!("push_submission failed: {err:?}");
+        }
+    }
+
+    #[test]
+    fn queued_cancellation_survives_more_than_32_later_cancellations() {
+        use super::ComputeTransport;
+        use blaze_compute_quic::{HaveBlobsOffer, WireFrame, encode_frame};
+
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut transport = match SimComputeTransport::try_new_in(
+                SimTransportConfig::DEFAULT,
+                |spec, cas, out| deterministic_task_exec(ORACLE_DOMAIN, spec, cas, out),
+            ) {
+                Ok(t) => LinearGuard::new(t, |v| v.drop_with(alloc)),
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
+            };
+            let peer = PeerId(1);
+            let config = SimPeerConfig::honest(peer, make_key_id(peer), make_worker_key(peer), 1, 0);
+            assert_eq!(transport.try_add_peer(config), Ok(()));
+            let offer = LinearGuard::new(
+                WireFrame::HaveBlobsOffer(HaveBlobsOffer { slice_id: 1, digests: Vec::new() }),
+                |v| v.drop_with(alloc),
+            );
+            let bytes = match encode_frame(&offer) {
+                Ok(bytes) => LinearGuard::new(bytes, |v| v.drop_with(alloc)),
+                Err(err) => panic!("offer encoding failed: {err:?}"),
+            };
+            assert_eq!(transport.send_frame(peer, bytes.as_slice()), Ok(()));
+            for id in 1..=40 {
+                transport.cancel_slice(peer, id);
+            }
+            let mut reply = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
+            assert_eq!(transport.poll_event(0, &mut reply), Ok(None));
+            assert_eq!(transport.peer_frames_received(peer), 0);
+        }
+    }
+
+    #[test]
+    fn blob_store_refuses_incorrect_digest_even_for_duplicates() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut store = LinearGuard::new(MemBlobStore::new(), |v| v.drop_with(alloc));
+            let digest = b3::hash(b"expected");
+            assert!(matches!(store.try_insert_verified(digest, b"wrong"),
+                Err(TransportError::Protocol(ProtocolError::BlobDigestMismatch { .. }))));
+            assert!(store.is_empty());
+            assert_eq!(store.try_insert_bytes(b"expected"), Ok(digest));
+            assert!(matches!(store.try_insert_verified(digest, b"wrong"),
+                Err(TransportError::Protocol(ProtocolError::BlobDigestMismatch { .. }))));
+            assert_eq!(store.len(), 1);
         }
     }
 

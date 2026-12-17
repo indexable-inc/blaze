@@ -1,0 +1,362 @@
+{
+  "crate": "blaze-http",
+  "status": "clean",
+  "lane": "H555",
+  "edition_2026_11_ready": false,
+  "wave": 4,
+  "last_pr": 4173,
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use scoped vectors for request headers, test traffic and HTTP/3 cleanup.",
+      "mechanism": "Collect directly into Fetched and move response bytes into Event. Keep shared vectors at public and deflate boundaries. Retain the guard for the TLS session that survives the call.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/driver/tests.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Shrink QPACK field pairs from 48 to 32 bytes and reduce per-section, framing error and TLS record state.",
+      "mechanism": "The 128-field cap and 32-byte charge before any text in a 65536-byte section bound SmallVec, SmallString and u16 Huffman ranges. Derive each HTTP/3 close code from the frame failure. Retain only the high length byte across a split record header and count ciphertext with u16.",
+      "files": [
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    },
+    {
+      "lane": "H522",
+      "summary": "Replace six glob imports, 52 formatting macros and 279 test extractions in HTTP and HTTP/3.",
+      "mechanism": "Use blaze_own::text::format and format_into with format_args!. Share caller-tracked Result and Option assertions across the default and h3 test suites. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/driver/tests.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver/tests.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/tests.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/h3/varint.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/roots.rs",
+        "crates/blaze-http/src/test_cert.rs",
+        "crates/blaze-http/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H462",
+      "summary": "Bound redirect chains, automatic gzip decoding and cumulative trust-store input. Reject HTTPS downgrades, invalid proxy inputs and unsupported static QPACK stream instructions. Redact credential-bearing HTTP diagnostics.",
+      "mechanism": "Limit redirects to ten or the configured lower cap. Rewrite POST on 301/302 and clear body metadata as for 303. Match NO_PROXY by effective port, validate proxy authorities, Basic credentials and CONNECT controls. Limit gzip to 256 MiB and 256:1 plus 4096 bytes, and accepted DER to 16 MiB. Charge decoded QPACK fields before Huffman growth, retain split cancellations and report stream-specific errors. Cover credential stripping, malformed fields, framing, budgets and redaction in unit tests.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/roots.rs",
+        "crates/blaze-http/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H433",
+      "summary": "Removed seven numeric casts in driver tests, both Scratch deref implementations and four std::vec references in HTTP/3 tests.",
+      "mechanism": "Use explicit byte and integer conversions, typed counters and microsecond constants. Borrow slices explicitly across HTTP/1, TLS, proxy, mailbox, QUIC and HTTP/3 callers.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/driver/tests.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/driver/tests.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/tests.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/h3/varint.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/tests.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    },
+    {
+      "pr": 3913,
+      "lane": "H47",
+      "severity": "P0",
+      "summary": "Harden HTTP/1.1 client, proxy/TLS/gzip boundaries, and HTTP/3 + WebTransport framing, QPACK, and state machines",
+      "mechanism": "Added cross-origin redirect credential and 303 digest stripping, clean connection-pool TLS record boundary and unread body/close checks, bounded CONNECT/SOCKS handshake framing and IPv4/DNS NoProxy separation, gzip output ceiling headroom, validated trust-anchor storage, HTTP/3 QPACK bounds/overflow checks, RFC 9114 header/framing/critical-stream/SETTINGS/GOAWAY enforcement, bounded acceptance backlog, 100-continue deadlock fix, and WebTransport backpressure preservation.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/driver/tests.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/driver/tests.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/request.rs",
+        "crates/blaze-http/src/h3/tests.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/h3/varint.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/pool.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/roots.rs",
+        "crates/blaze-http/src/tests.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    },
+    {
+      "pr": 3957,
+      "lane": "H79",
+      "severity": "P1",
+      "summary": "Harden (blaze-tls, blaze-quic, blaze-http) seam for ALPN, authenticated close_notify EOF, trust-bound H3 tickets, CONNECT close handling, and forbid(unsafe_code)",
+      "mechanism": "Configured HTTP/1.1 TLS client to offer http/1.1 via ALPN, accept http/1.1 or omitted ALPN per RFC 7301, and reject mismatched protocols before releasing requests; distinguished authenticated TLS close_notify from raw transport EOF on close-delimited responses and during handshake; scoped persisted H3 resumption tickets (H3T1) to server name and trust policy digest; failed unfinished H3/WebTransport CONNECT sessions on connection close; added crate-level #![forbid(unsafe_code)].",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/tests.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/roots.rs",
+        "crates/blaze-http/src/tests.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    },
+    {
+      "pr": 3982,
+      "lane": "H123",
+      "severity": "P1",
+      "summary": "Reject duplicate HTTP/3 singleton headers before delivery and align H1/H2/H3 trailer and 205 parity",
+      "mechanism": "Replaced single-occurrence fields.get lookups in HTTP/3 request/response/CONNECT validation with full-section Regular validation rejecting duplicate or conflicting content-length, content-range, etag, host, location, and range, comma-separated content-length, :authority/host mismatch, nonzero 205 lengths, forbidden trailer fields (content-length, host, range, content-range, location, content-type, content-encoding, trailer), and trailer etag replacing head etag with H3_MESSAGE_ERROR before delivering Event::ResponseHead or Event::Request; aligned HTTP/1.1 client redirect Location and 205 gzip handling with blaze-h1/blaze-h2.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate 26 production panic ops, 63 unchecked indexing sites, and unbounded queues across HTTP/1.1, proxy, and HTTP/3/QPACK",
+      "mechanism": "Replaced all 26 explicit panic operations and 63 unchecked indexing/slicing sites across client, driver, mailbox, pool, proxy, gzip, TLS/roots, and H3/QPACK/Huffman/WebTransport with checked bounds, typed driver failures, UTF-8-safe QUIC close-reason truncation, UDP batch validation, bounded request/inbox/response queues, and strict timer-tag binding; verified #![forbid(unsafe_code)], 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/request.rs",
+        "crates/blaze-http/src/h3/varint.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/pool.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/roots.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    },
+    {
+      "pr": 4102,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Validate HTTP/3 body lengths and CONNECT framing before delivery",
+      "mechanism": "Reused HTTP/1 authority validation, checked HTTP/3 ticket and DER bounds and certificate lifetime arithmetic, and charged the full declared DATA length against the remaining body limit before delivery. CONNECT now validates the original framing fields before opening a successful tunnel.",
+      "files": [
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/proxy.rs"
+      ]
+    },
+    {
+      "lane": "H276",
+      "severity": "P1",
+      "summary": "Replace seven Stage-0 calls in the HTTP drivers and HTTP/3 framing.",
+      "mechanism": "Use map_or for five optional limits and event checks. Share UTF-8 prefix truncation at the 256-byte connection and 1024-byte WebTransport limits.",
+      "files": [
+        "crates/blaze-http/src/driver/tests.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/tests.rs"
+      ]
+    },
+    {
+      "lane": "H314",
+      "summary": "Replaced four guarded split_at calls in HTTP/3 ticket and DER parsing with paired slice lookups, preserving truncation errors.",
+      "files": ["crates/blaze-http/src/h3/config.rs"]
+    },
+    {
+      "lane": "H332",
+      "severity": "P1",
+      "summary": "Replace 9 production usize as u64 casts in HTTP/3.",
+      "mechanism": "Use u64::try_from(...).unwrap_or(u64::MAX) for 5 frame lengths (payload, SETTINGS, close reason and two varint widths) and 4 QPACK operands (two static table indices and name and value lengths).",
+      "files": [
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/qpack.rs"
+      ]
+    },
+    {
+      "lane": "H339",
+      "summary": "Remove unused proxy_env::from_view and TlsStart, share QUIC handshake setup and mailbox delivery, and preserve error causes.",
+      "mechanism": "Carry typed TLS, trust-store allocation, certificate and UTF-8 errors. Handle closed streams, disconnected callers and full notification queues explicitly. Share HTTP/3 error construction and simplify QPACK encoding.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/driver/tests.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/mod.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/proxy_env.rs",
+        "crates/blaze-http/src/roots.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H365",
+      "severity": "P1",
+      "summary": "Migrate 47 internal HTTP buffers to blaze_own::cap::Vec and retain gzip and certificate failure causes.",
+      "mechanism": "Pair growth and DropWith with the same SharedAlloc::local grant. Guard QPACK lines through decoding, keep mailbox delivery FIFO, pop expired connections directly and decode gzip into the event buffer. Keep each pin refusal with its handshake.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/mod.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/varint.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/pool.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H397",
+      "severity": "P1",
+      "summary": "Move HTTP queues, HTTP/3 tables and transport buffers to capability containers and report more allocation failures.",
+      "mechanism": "Client, driver::Loop and Pool use cap::VecDeque with matching DropWith grants. Inbox::take reserves before draining. Handshake::outgoing and Session::send transfer Scratch buffers through Io::Send. Credentials::basic, Proxy::at and CONNECT/SOCKS construction report allocation errors. Guard the TLS session with LinearGuard. Use capability maps for HTTP/3 connections, streams, sessions and requests. Pass Scratch through stream, datagram and codec paths and remove h3::Bytes. QPACK Section owns decoded text and lines. Huffman and QPACK decoders, Tickets::record_fresh/add and verifier creation report allocation failures. Added FIFO cancellation, reservation failure and partial decoder cleanup cases.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/driver/tests.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/driver/tests.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/mod.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/tests.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/h3/varint.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/pool.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/tests.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "notes": [
+    "H365 static audit of HTTP/1 and HTTP/3. Reviewed all production map_err sites, allocator lifetimes and public transfers including Inbox::take. No production casts, allow attributes or macro_rules definitions. No builds or tests ran."
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47), #3957 (H79), #3982 (H123), and #4057 (H189)."
+  },
+  "conclusions": [
+    "H555 static review only. Explicit allocator-bearing vector types went from 35 to 11. Eight are public fields and three carry HTTP body bytes. Guard constructions went from nine to one.",
+    "H531 static audit on 64-bit targets: Text 24 to 16 bytes, Section 56 to 32, Strings 112 to 88, FrameError 32 to 24 and RecordProgress 24 to 4. Public signatures and wire formats are unchanged. No builds or tests ran.",
+    "H433 static audit of #4266 found no callsite, allocator or teardown mismatch across the HTTP and QUIC APIs or their external callers in crates/ and apps/. No local builds, checks or tests ran.",
+    "H433 blaze-2026.11 remains blocked by extern crate std in lib.rs. HTTP/1 and HTTP/3 drivers use std threads, synchronization, clocks and effect buffers. Proxy configuration reads std::env, the root store holds DER bytes and anchors in std vectors, and TLS and HTTP/3 share trust data through std::sync::Arc. Tests still use std clocks, threads and collections.",
+    "H397 static audit. Direct SOCKS4 and SOCKS4a credentials now use the same validation as proxy variables. TunnelWhy::Credentials preserves the reason for rejecting passwords and embedded NULs. The HTTP/1 driver rolls back a queued request if its cancellation index cannot be updated, cancels a started request if tracking fails and reports failures to track connections and operations.",
+    "H397 HTTP/3 skips a zero-size QUIC refusal instead of sending an empty datagram. QpackError::code distinguishes allocation and internal failures (H3_INTERNAL_ERROR), field limits (H3_EXCESSIVE_LOAD), malformed HTTP fields (H3_MESSAGE_ERROR) and invalid compressed representations (QPACK_DECOMPRESSION_FAILED).",
+    "H397 client.rs Client::request reserves terminal events and uses try_insert for exchanges. Client::start reserves IO and pool.rs Pool::try_reserve capacity and inserts the connection before publishing IO. Client::answer copies headers fallibly. blaze-cli/src/sysroot_stream.rs::classify matches Kind::Io and IoWhy. IoWhy::Alloc falls through to Error::Security(Security::Response) under the existing Kind::Io arm.",
+    "H397 No external construction or direct calls found for changed client.rs Io::Send and Completion::Resolved, mailbox.rs Inbox::take, proxy.rs Handshake::outgoing, Handshake::received, Credentials::basic and Proxy::at, h3/endpoint.rs SessionRequest::headers, Event::StreamData and Event::Datagram, or h3/driver.rs Session::receive_datagram. lib.rs exports Scratch for these transfers. h3/endpoint.rs Event::ResponseData and h3/config.rs Ticket::bytes retain allocator-bearing vectors.",
+    "H397 h3/driver.rs Driver::close now returns Result<(), AskError<Error<'static>>> and Session::close returns Result<(), AllocFailure>. No external callers found. Driver::connect, Session::send_datagram and SendStream::write_all also report copy failures via AskError::Allocation or StreamError::Allocation. h3/config.rs Tickets::keep accepts blaze-quic/src/types.rs SessionTicket from Event::Ticket and Tickets::add uses SessionTicket::try_new for restored tickets.",
+    "H397 client.rs Client::advance_clock walks connections by range. h3/endpoint.rs next_matching walks connections, streams and requests by range without key snapshots, including h3/endpoint/requests.rs Conn::send_waiting, Conn::request_deadlines and Conn::goaway_came. Conn::head_came moves the response head into the event and retains only final HEADERS and ETag presence. Conn::serve_came borrows the scheme and reserves the 100 Continue buffer before encoding. Both report failed field copies as H3_EXCESSIVE_LOAD.",
+    "H397 client.rs redirect_to builds the redirect URL fallibly, maps allocation failure to IoWhy::Alloc at Step::Head and returns the joined string with the parsed URL. The downgrade diagnostic still formats the target via absolute_of.",
+    "H397 h3/frame.rs put/put_close, h3/varint.rs put and h3/qpack.rs encode/put_int use infallible appends. Callers including h3/endpoint.rs Endpoint::connect and h3/endpoint/requests.rs Endpoint::respond reserve first. h3/endpoint.rs Cx::emit, Endpoint::received and Endpoint::drive still push to event or transmit queues infallibly. Diagnostic strings in h3/endpoint.rs error and client.rs Client::request, h3/driver.rs routing maps, Arc construction and std effect queues also retain infallible allocation.",
+    "H397 gzip.rs Gunzip::feed writes directly into Event::Body. blaze-deflate/src/gzip.rs GzipDecoder::feed requires &mut Vec<u8, B>. Changing that sink independently would add a body copy. HTTP/1 driver::Loop and h3::driver::Loop exchange std vectors with blaze-core/src/lib.rs Effect and Done. roots.rs RootCertStore keeps DER bytes and anchors in fallibly reserved std vectors. with_roots_policy shares TlsInner via std::sync::Arc::new. h3/config.rs Trust::Roots also uses std::sync::Arc.",
+    "H397 static audit/refactor only; no local builds or tests ran.",
+    "H397 client.rs Request::get copies the URL infallibly. Its external callers are blaze-cli/src/sysroot_stream.rs collect and blaze-proc-macro/src/clang_shelf.rs fetch. They consume Fetched::Answered or Event::{Head,Body}. Owned URL, host, header, credential and close reason strings survive their input buffers and cross request, event or driver boundaries.",
+    "H397 Request::{url,headers,body} and Fetched::Answered or Event::{Head,Body} migration sites under crates/blaze-cli/src are fetch.rs send/send_peer/wait, prebuilt_run.rs fetch_bytes/fetch_chunk_timed/read_startup_ranges, prebuilt_run/range_race.rs race_wire/response_body, remote_checkout.rs execute, store.rs build_pooled_request/apply_ranged_fetched, store/remote_cas_client.rs get_bytes/submit_post/receive_post/start/collect_into/collect_and_ingest, sysroot_stream.rs stage_sysroot_https and toolchain/cut.rs download_crate. Proxy configuration enters via proxy_env::from_env in store.rs of and toolchain/cut.rs download_crate.",
+    "H397 Other Request and Fetched::Answered sites under crates are blaze-fetch/examples/fetch.rs send/wait, blaze-remote/src/http.rs request/fetched (HttpBucket::new also calls Proxies::from_vars), blaze-tool-deploy/src/deploy.rs send, blaze-tool-query/src/query_command.rs to_http/post, blaze-tool-query/src/tests/query_command_tests.rs post and blaze-tool-shell/src/lib.rs fetch_github_candidates_live.",
+    "H397 HTTP/3 callers under crates/blaze-remote/src are http3.rs H3Bucket::ask (Early::get/head take owned authority and path), ended/pump (ResponseHead and ResponseData), encode_tickets/decode_tickets (Ticket::server_name/bytes), http.rs load_tickets/save_tickets and http3_tests.rs the_tickets_file_round_trips_and_refuses_what_it_is_not (Ticket literal), identity (Identity DER vectors) and Sim::serve (Served::method/path). blaze-std/src/lib.rs reexports the client through bstd::http and blaze-std/src/quic.rs reexports the endpoint through bstd::quic and drains Transmit and Event. No further callers through either facade found.",
+    "H397 Packs 3–4. blaze-http has no bstd dependency. blaze-std's net feature depends on blaze-http/h3, so importing bstd here would create a cycle. SafeUrl applies site link policy while blaze-url validates transport URLs. QUIC integers use width prefixes and QPACK uses prefixed integers with continuation bytes. CheckedLeb128 cannot replace either decoder directly. No matching EINTR retry or adjacent key grouping loop found. Scratch already owns cleanup. WireSlice and truncate_utf8 overlap bounded parsing and close reasons. Proxy passwords, DER keys and tickets have variable lengths and ownership requirements beyond fixed-size SecretBytes. Certificate pins are public digests.",
+    "HTTP/1.1 client offers http/1.1 ALPN, rejects protocol mismatch before releasing requests, and requires authenticated TLS close_notify for close-delimited HTTPS responses (#3957).",
+    "Persisted HTTP/3 resumption tickets bind server name and trust policy hash (H3T1), preventing cross-policy certificate-check bypass on resumption (#3957).",
+    "HTTP/3, HTTP/2, and HTTP/1.1 reject duplicate singleton headers (Content-Length, Content-Range, ETag, Host, Location, Range), forbidden trailer fields, trailer ETag replacement, and nonempty 205 bodies before delivery (#3982).",
+    "All 21 production modules hold zero explicit panics, zero unchecked indexing/slicing, bounded driver/request/inbox/response queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 rejects oversized HTTP/3 DATA before its first fragment reaches the caller.",
+    "H276 static audit. Reviewed H1, TLS, QUIC, core driver, allocator, simulation and codec calls, including the optional h3 path. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static sign-off. All 21 production modules passed the six checks. No explicit panic sites, unchecked indexing or splits, lossy casts, unbounded wire reservations, unordered wire output, partial_cmp unwraps or finite-enum wildcards found. The crate forbids unsafe code. All 27 source files, including tests, were clear of listed Stage-0 traps. No compilation or tests ran.",
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
+    "H339 static audit of 27 source files, including tests. Found no allow attributes, map_err(|_| ...) conversions or let _ = assignments. Production code in the default and h3 paths has no as casts, unwrap() or expect() calls, finite-enum wildcard arms or legacy allocator wrappers. No compilation or tests ran."
+  ]
+}

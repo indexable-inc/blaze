@@ -2,7 +2,7 @@
 //! shape text) finds each text's size in the world. Wrapping depends on the width layout gives, so a text is measured at
 //! the width it was last laid out at; [`typeset`] says how many changed so the host runs one more frame until none do.
 use harness_native_flecs::prelude::*;
-use harness_native_ui_layout_api::{Intrinsic, Padding};
+use harness_native_ui_layout_api::{Intrinsic, Padding, count_f32, floor_usize};
 use harness_native_ui_look_api::TextStyle;
 use harness_native_ui_node_api::Laid;
 use harness_native_ui_text_api::{MarkdownText, OneLine, Text, Truncate, TruncateMode};
@@ -34,13 +34,13 @@ impl Estimate {
 
 impl Measure for Estimate {
     fn width(&mut self, _: u64, text: &str, style: &TextStyle) -> f32 {
-        text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * Self::em(style) * 0.55
+        count_f32(text.lines().map(|l| l.chars().count()).max().unwrap_or(0)) * Self::em(style) * 0.55
     }
 
     fn height(&mut self, _: u64, text: &str, style: &TextStyle, width: f32) -> f32 {
-        let per = (width / (Self::em(style) * 0.55)).floor().max(1.0) as usize;
-        let rows: usize = text.split('\n').map(|l| l.chars().count().div_ceil(per).max(1)).sum();
-        rows as f32 * Self::line(style)
+        let per = floor_usize(width / (Self::em(style) * 0.55)).max(1);
+        let rows: usize = text.split('\n').map(|l| l.chars().count().saturating_sub(1) / per + 1).sum();
+        count_f32(rows) * Self::line(style)
     }
 
     fn baselines(&mut self, node: u64, text: &str, style: &TextStyle, width: f32) -> [f32; 2] {
@@ -87,7 +87,7 @@ pub fn wanted(world: WorldRef<'_>) -> Vec<Wanted> {
         let pad = e.try_cloned::<&Padding>().map_or(0.0, |p| p.l + p.r);
         let one = e.has(OneLine::id()) || e.has(Truncate::id());
         out.push(Wanted {
-            id: *e.id(),
+            id: e.id().0,
             // A one-line node is measured as it draws: its first line only (`harness_native_ui_text_api::first_line`).
             text: if one {
                 let first = harness_native_ui_text_api::first_line(t.s.as_str());
@@ -139,19 +139,20 @@ pub fn elide(text: &str, mode: TruncateMode, room: f32, mut width: impl FnMut(&s
     let chars: Vec<char> = text.chars().collect();
     let cut = |keep: usize| -> String {
         let keep = keep.min(chars.len());
-        let s = |r: &[char]| r.iter().collect::<String>();
+        let prefix = |n| chars.iter().take(n).collect::<String>();
+        let suffix = |n| chars.iter().skip(chars.len().saturating_sub(n)).collect::<String>();
         match mode {
-            TruncateMode::Tail => format!("{}\u{2026}", s(&chars[..keep]).trim_end()),
-            TruncateMode::Head => format!("\u{2026}{}", s(&chars[chars.len() - keep..]).trim_start()),
+            TruncateMode::Tail => format!("{}\u{2026}", prefix(keep).trim_end()),
+            TruncateMode::Head => format!("\u{2026}{}", suffix(keep).trim_start()),
             TruncateMode::Middle => {
-                let front = keep.div_ceil(2);
-                format!("{}\u{2026}{}", s(&chars[..front]).trim_end(), s(&chars[chars.len() - (keep - front)..]).trim_start())
+                let front = keep - keep / 2;
+                format!("{}\u{2026}{}", prefix(front).trim_end(), suffix(keep - front).trim_start())
             }
         }
     };
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
+        let mid = hi - (hi - lo) / 2;
         if width(&cut(mid)) <= room {
             lo = mid;
         } else {
@@ -168,7 +169,7 @@ mod tests {
 
     /// Ten points a character: in 60 points, five characters and the ellipsis.
     fn w(s: &str) -> f32 {
-        s.chars().count() as f32 * 10.0
+        count_f32(s.chars().count()) * 10.0
     }
 
     #[test]

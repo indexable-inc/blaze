@@ -19,7 +19,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{Copy, Ordering};
 
 #[rustc_intrinsic]
 #[rustc_nounwind]

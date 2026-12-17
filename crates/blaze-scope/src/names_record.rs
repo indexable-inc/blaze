@@ -38,8 +38,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use blaze_format::FormatError;
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx as wide;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Arena, Bump};
+use blaze_own::{Alloc, Arena, Bump, Erased};
 use blaze_surface::{BuildError, CrateRootView, RecordBytes, ScopeView};
 #[cfg(test)]
 use blaze_surface::ScopeBuilder;
@@ -71,12 +72,13 @@ const MAGIC: [u8; 4] = *b"BZNM";
 /// `#[macro_use]` prelude); a version-6 record is not read, and its names are made again.
 /// 8: the crate root it holds is form 5 (blaze-surface `CrateRootRoot`: the crate's effective
 /// `#![recursion_limit = "N"]`); a version-7 record is not read, and its names are made again.
-pub const VERSION: u32 = 8;
+/// 9: anonymous flags come from rendered module origins. Textual marks include body boundaries.
+pub const VERSION: u32 = 9;
 /// A refused call's row: call key, path at and length, record at and length, flags (bit 0
 /// implicit, byte 1 shape, byte 2 kind), file at and length, then the length of the name of the
 /// item a derive is on (0: none; its text follows the file's in the texts).
 const FAILED_ROW: usize = 64;
-const ALIGN: usize = 16;
+const ALIGN: usize = blaze_format::ALIGN;
 const HEADER: usize = 128;
 const ROW: usize = 48;
 const ENUM_ROW: usize = 40;
@@ -107,14 +109,18 @@ pub enum NamesRecordError {
     NotItsScope { module: ItemKey, found: ItemKey },
     /// The `CrateRoot` record did not read.
     Root(FormatError),
+    /// Enum row index where the variant runs cease to partition the table (enum count for a trailing gap).
+    VariantPartition { row: usize },
+    /// A variant's record flag is neither zero nor one.
+    VariantFlag { owner: ItemKey, at: usize },
     /// A variant's name is not UTF-8.
-    Name { owner: ItemKey },
+    Name { owner: ItemKey, error: core::str::Utf8Error },
     /// A failed call's macro path is not UTF-8.
-    FailedPath { call: ItemKey },
+    FailedPath { call: ItemKey, error: core::str::Utf8Error },
     /// A failed call's reason did not read as blaze-expand's record of a failure.
     FailedRecord { call: ItemKey, error: blaze_expand::RecordError },
     /// A refused call's words are not UTF-8.
-    FailedWords { call: ItemKey },
+    FailedWords { call: ItemKey, error: core::str::Utf8Error },
     /// A refused call's flags name no call shape or no refusal kind.
     FailedFlags { call: ItemKey },
 }
@@ -151,7 +157,7 @@ where
     expansion.refused()?;
     let src = names.tables.calls.get(&call);
     let (path, shape, implicit) = src.map_or(("", CallShape::FnLike, false), |s| (s.name, s.kind, s.implicit));
-    let file = src.and_then(|s| names.files.get(s.loc.file as usize)).map_or("", |f| f.shown);
+    let file = src.and_then(|s| usize::try_from(s.loc.file).ok()).and_then(|idx| names.files.get(idx)).map_or("", |f| f.shown);
     let on = src.and_then(|s| s.on).unwrap_or("");
     let why = match expansion.refused_by() {
         Some((ExpandNote::Failed { failed, .. }, _)) => CallRefusal::Failed(failed),
@@ -196,14 +202,17 @@ fn failed_section<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<Record
     let calls = calls.0.as_slice();
     // The section's bytes stay a `RecordBytes` (blaze-surface's record buffer, on the arena's
     // `Alloc`): `pad` and the record writers take that type (unmanaged-conversion.md step 9).
+    let too_big = || NamesRecordError::TooBig { what: "failed calls" };
+    let texts_at = record_end(ALIGN, calls.len(), FAILED_ROW).ok_or_else(too_big)?;
     let mut texts = RecordBytes::new_in(arena.alloc());
     for &(_, path, _, _, file, on, _, _) in calls.iter() {
-        texts.extend_from_slice(path.as_bytes());
-        texts.extend_from_slice(file.as_bytes());
-        texts.extend_from_slice(on.as_bytes());
+        for text in [path, file, on] {
+            record_end(texts.len(), text.len(), 1).ok_or_else(too_big)?;
+            texts.extend_from_slice(text.as_bytes());
+        }
     }
-    pad(&mut texts);
-    let records_at = ALIGN + calls.len() * FAILED_ROW + texts.len();
+    pad(&mut texts)?;
+    let records_at = record_end(texts_at, texts.len(), 1).ok_or_else(too_big)?;
     let mut out = RecordBytes::new_in(arena.alloc());
     out.extend_from_slice(&u32_of(calls.len(), "failed calls")?.to_le_bytes());
     out.resize(ALIGN, 0);
@@ -220,12 +229,12 @@ fn failed_section<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<Record
         out.extend_from_slice(&u32_of(file.len(), "a failed call's file")?.to_le_bytes());
         out.extend_from_slice(&u32_of(on.len(), "a failed derive's item name")?.to_le_bytes());
         text_at += path.len() + file.len() + on.len();
-        record_at = (record_at + record.len()).next_multiple_of(ALIGN);
+        record_at = aligned_end(record_at, record.len(), 1)?;
     }
     out.extend_from_slice(&texts);
     for (_, _, _, _, _, _, _, record) in calls.iter() {
         out.extend_from_slice(record);
-        pad(&mut out);
+        pad(&mut out)?;
     }
     Ok(out)
 }
@@ -240,8 +249,29 @@ fn u32_of(n: usize, what: &'static str) -> Result<u32, NamesRecordError> {
     u32::try_from(n).map_err(|_| NamesRecordError::TooBig { what })
 }
 
-fn pad(out: &mut RecordBytes<'_>) {
-    out.resize(out.len().next_multiple_of(ALIGN), 0);
+/// A section end must fit both the encoded offset and a byte allocation.
+pub(crate) fn record_end(at: usize, count: usize, width: usize) -> Option<usize> {
+    let end = at.checked_add(count.checked_mul(width)?)?;
+    (u32::try_from(end).is_ok() && isize::try_from(end).is_ok()).then_some(end)
+}
+
+/// All scope records use the format's power-of-two alignment. An overflow
+/// means no representable section end, just as for checked row arithmetic.
+pub(crate) fn padded_end(end: usize) -> Option<usize> {
+    const _: () = assert!(ALIGN.is_power_of_two());
+    end.checked_add(ALIGN - 1).map(|n| n & !(ALIGN - 1))
+}
+
+fn aligned_end(at: usize, count: usize, width: usize) -> Result<usize, NamesRecordError> {
+    record_end(at, count, width)
+        .and_then(padded_end)
+        .and_then(|end| record_end(end, 0, 1))
+        .ok_or(NamesRecordError::TooBig { what: "names offsets" })
+}
+
+fn pad(out: &mut RecordBytes<'_>) -> Result<(), NamesRecordError> {
+    out.resize(aligned_end(0, out.len(), 1)?, 0);
+    Ok(())
 }
 
 /// The planted bugs of the record's oracle (tests/names_record.rs), applied by the encoder to
@@ -305,17 +335,19 @@ pub fn encode<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordByte
 }
 
 fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes<'b>, NamesRecordError> using alloc: Alloc<'_> {
-    let mut modules = guard(Vec::with_capacity(names.chains.len() + names.done.len()), alloc);
+    let too_big = || NamesRecordError::TooBig { what: "names offsets" };
+    let capacity = names.chains.len().checked_add(names.done.len()).ok_or_else(too_big)?;
+    let mut modules = guard(Vec::with_capacity(capacity), alloc);
     modules.0.extend_from_iter(names.chains.keys().copied());
     modules.0.extend_from_iter(names.done.keys().copied());
     modules.0.sort_unstable();
     dedup_sorted(&mut modules.0);
     let modules = modules.0.as_slice();
+    let chains_at = record_end(HEADER, modules.len(), ROW).ok_or_else(too_big)?;
 
-    // Deduplicate and prefix/suffix-share module ancestor chains deterministically: longest
-    // chains first, tie-broken by module key. Every emitted chain registers all its prefixes
-    // and suffixes, so parent/ancestor modules slice straight into a descendant's chain with
-    // zero copy and zero format change (rule 25, rule 51).
+    // Longest first, tie-broken by module key. Chains run from self to root, so an
+    // ancestor's chain is a suffix, uniquely identified by its first module. A proper
+    // prefix still starts at self and cannot be another module's chain.
     let mut chain_order = guard(Vec::with_capacity(modules.len()), alloc);
     for (idx, m) in modules.iter().enumerate() {
         if let Some(chain) = names.chains.get(m) {
@@ -323,47 +355,38 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
         }
     }
     chain_order.0.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-    // Pass 1: pre-populate `chain_places` with the exact `chain_order.len()` module chains that
-    // can ever be queried (mapped to `None`), then deduplicate longest-first updating only those
-    // pre-existing slots. Because no new keys are ever inserted during the loop, `chain_places`
-    // stays O(modules) and never rehashes even on deep trunk + many-leaf broom trees. Pass 2 then
-    // allocates `chains` once at the exact deduplicated `chain_keys * KEY` byte length.
+    // ModuleChains assigns a single parent to every key. Once a suffix is
+    // placed, all its ancestors are placed too, even in a partial solve.
     let chain_order = chain_order.0.as_slice();
     let mut emitted = guard(Vec::with_capacity(chain_order.len()), alloc);
     let mut module_chain_at = guard(Vec::from_elem(NONE, modules.len()), alloc);
     // Only looked up, never iterated: its hash order reaches no byte of the record.
-    let mut chain_places = guard(Map::<&[ItemKey], Option<u32>>::with_capacity(chain_order.len()), alloc);
-    for &(_, slice) in chain_order.iter() {
-        chain_places.0.insert(slice, None);
+    let mut chain_places = guard(Map::with_capacity(chain_order.len()), alloc);
+    for &(idx, _) in chain_order.iter() {
+        chain_places.0.insert(modules[idx], idx);
     }
     let mut chain_keys = 0usize;
     for &(idx, slice) in chain_order.iter() {
-        let at = if let Some(existing) = chain_places.0.get(slice).copied().flatten() {
-            existing
-        } else {
-            let start = u32_of(chain_keys, "names chains")?;
+        if module_chain_at.0[idx] == NONE {
+            let next = chain_keys.checked_add(slice.len()).ok_or_else(too_big)?;
+            record_end(chains_at, next, KEY).ok_or_else(too_big)?;
+            module_chain_at.0[idx] = u32_of(chain_keys, "names chains")?;
             emitted.0.push(slice);
-            for len in 1..=slice.len() {
-                if let Some(slot) = chain_places.0.get_mut(&slice[..len]) {
-                    slot.get_or_insert(start);
+            for (off, ancestor) in slice.iter().enumerate().skip(1) {
+                if let Some(&parent) = chain_places.0.get(ancestor) {
+                    if module_chain_at.0[parent] != NONE {
+                        break;
+                    }
+                    module_chain_at.0[parent] = u32_of(chain_keys + off, "names chains")?;
                 }
             }
-            for off in 1..slice.len() {
-                let sub_start = u32_of(chain_keys + off, "names chains")?;
-                if let Some(slot) = chain_places.0.get_mut(&slice[off..]) {
-                    slot.get_or_insert(sub_start);
-                }
-            }
-            chain_keys += slice.len();
-            start
-        };
-        if let Some(slot) = module_chain_at.0.get_mut(idx) {
-            *slot = at;
+            chain_keys = next;
         }
     }
     // The record's sections are `RecordBytes` on the arena's `Alloc` (`pad`, `write_into` and
     // the crate root's writer take that type: unmanaged-conversion.md step 9).
-    let mut chains = RecordBytes::with_capacity_in(chain_keys.saturating_mul(KEY), arena.alloc());
+    let enums_at = record_end(chains_at, chain_keys, KEY).ok_or_else(too_big)?;
+    let mut chains = RecordBytes::with_capacity_in(enums_at - chains_at, arena.alloc());
     for slice in emitted.0.iter() {
         for k in slice.iter() {
             chains.extend_from_slice(&k.0.0);
@@ -382,9 +405,12 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
             total_variant_name_bytes = total_variant_name_bytes.saturating_add(v.name.len());
         }
     }
-    let mut enum_rows = RecordBytes::with_capacity_in(owners.len().saturating_mul(ENUM_ROW).next_multiple_of(ALIGN), arena.alloc());
-    let mut variant_rows = RecordBytes::with_capacity_in(total_variants.saturating_mul(VARIANT_ROW), arena.alloc());
-    let mut strings = RecordBytes::with_capacity_in(total_variant_name_bytes.next_multiple_of(ALIGN), arena.alloc());
+    let variants_at = aligned_end(enums_at, owners.len(), ENUM_ROW)?;
+    let strings_at = record_end(variants_at, total_variants, VARIANT_ROW).ok_or_else(too_big)?;
+    let root_at = aligned_end(strings_at, total_variant_name_bytes, 1)?;
+    let mut enum_rows = RecordBytes::with_capacity_in(variants_at - enums_at, arena.alloc());
+    let mut variant_rows = RecordBytes::with_capacity_in(strings_at - variants_at, arena.alloc());
+    let mut strings = RecordBytes::with_capacity_in(root_at - strings_at, arena.alloc());
     let mut variants = 0usize;
     for owner in owners.iter() {
         let list = &names.tables.enums[owner];
@@ -400,8 +426,8 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
         }
         variants += list.len();
     }
-    pad(&mut enum_rows);
-    pad(&mut strings);
+    pad(&mut enum_rows)?;
+    pad(&mut strings)?;
     let root = names.crate_root.0.write(arena.alloc()).map_err(NamesRecordError::Write)?;
     let failed = failed_section(arena, names)?;
 
@@ -409,15 +435,9 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     // `ScopeBuilder::encoded_len()`, then stream every module scope directly into `out` reusing a
     // single `scope_buf` (1× peak memory instead of retaining all scopes + separate `blob` + `out`).
     let rows_at = HEADER;
-    let rows_len = modules.len().saturating_mul(ROW);
-    let chains_at = rows_at + rows_len;
-    let enums_at = chains_at + chains.len();
-    let variants_at = enums_at + enum_rows.len();
-    let strings_at = variants_at + variant_rows.len();
-    let root_at = strings_at + strings.len();
-    let blob_at = (root_at + root.len()).next_multiple_of(ALIGN);
+    let blob_at = aligned_end(root_at, root.len(), 1)?;
 
-    let mut blob_cap = 0usize;
+    let mut failed_start = blob_at;
     let mut max_scope_len = 0usize;
     for m in modules.iter() {
         if let Some(done) = names.done.get(m) {
@@ -426,23 +446,22 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
             #[cfg(test)]
             let scope_len = scope_len.saturating_add(32);
             max_scope_len = max_scope_len.max(scope_len);
-            blob_cap = blob_cap.saturating_add(scope_len.next_multiple_of(ALIGN));
+            failed_start = aligned_end(failed_start, scope_len, 1)?;
         }
     }
 
-    let out_cap = blob_at
-        .saturating_add(blob_cap)
-        .saturating_add(ALIGN)
-        .saturating_add(failed.len());
+    let out_cap = failed_start.checked_add(failed.len()).filter(|&n| isize::try_from(n).is_ok()).ok_or_else(too_big)?;
     let mut out = RecordBytes::with_capacity_in(out_cap, arena.alloc());
-    out.resize(HEADER + rows_len, 0);
+    out.resize(chains_at, 0);
     out.extend_from_slice(&chains);
     out.extend_from_slice(&enum_rows);
     out.extend_from_slice(&variant_rows);
     out.extend_from_slice(&strings);
     out.extend_from_slice(&root);
-    pad(&mut out);
-    debug_assert_eq!(out.len(), blob_at);
+    pad(&mut out)?;
+    if out.len() != blob_at {
+        return Err(NamesRecordError::Write(BuildError::Disagrees { table: "names", what: "scope blob offset" }));
+    }
 
     let mut scope_buf = RecordBytes::with_capacity_in(max_scope_len, arena.alloc());
     #[cfg(test)]
@@ -458,21 +477,21 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
                 #[cfg(not(test))]
                 let written = done.scope.0.write_into(&mut scope_buf, &mut out, arena.alloc());
                 let written = written.map_err(NamesRecordError::Write)?;
-                pad(&mut out);
+                pad(&mut out)?;
                 (u32_of(off, "names blob")?, u32_of(written, "a module scope")?)
             }
             None => (NONE, 0u32),
         };
         let (chain_first, chain_len) = match names.chains.get(m) {
             Some(chain) => {
-                let first = module_chain_at.0.get(idx).copied().unwrap_or(NONE);
+                let first = module_chain_at.0[idx];
                 let len = u16::try_from(chain.len()).map_err(|_| NamesRecordError::TooBig { what: "a module chain" })?;
                 (first, len)
             }
             None => (NONE, 0u16),
         };
         let mut flags = 0u16;
-        if names.info(*m).is_some_and(|i| i.no_implicit_prelude) {
+        if names.info(*m).map_or(false, |i| i.no_implicit_prelude) {
             flags |= NO_IMPLICIT_PRELUDE;
         }
         if names.anonymous(*m) {
@@ -491,14 +510,14 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
         }
     }
     let blob_len = out.len().saturating_sub(blob_at);
-    pad(&mut out);
+    pad(&mut out)?;
     let failed_at = out.len();
     out.extend_from_slice(&failed);
 
     let mut head = [0u8; HEADER];
     head[0..4].copy_from_slice(&MAGIC);
     let fields = [
-        (VERSION as usize, "version"),
+        (wide(VERSION), "version"),
         (modules.len(), "names modules"),
         (chain_keys, "names chains"),
         (owners.len(), "names enums"),
@@ -551,6 +570,14 @@ pub(crate) fn key_at(bytes: &[u8], at: usize) -> ItemKey {
     ItemKey(ContentId(k))
 }
 
+/// First row whose 32-byte key invalidates binary search in a bounded fixed-width table.
+pub(crate) fn unordered_key(rows: &[u8], width: usize) -> Option<usize> {
+    (1..rows.len() / width).find(|&i| {
+        let at = i * width;
+        rows[at - width..at - width + KEY] >= rows[at..at + KEY]
+    })
+}
+
 /// Binary search of `count` fixed-width rows of `width` bytes at `at` of `bytes`, keyed by their
 /// first 32 bytes in strictly increasing order (each reader's `Verified` checked it): the row's
 /// index.
@@ -569,7 +596,7 @@ pub(crate) fn find_row(bytes: &[u8], at: usize, width: usize, count: usize, key:
 }
 
 /// A variant row's width: key, name at u32 and length u32 into the strings, record u8, pad. The
-/// `CrateScope` exports record holds the same rows ([`Variants::trusted`]).
+/// `CrateScope` exports record holds the same rows ([`Variants::from_rows`]).
 pub(crate) const VARIANT_ROW_WIDTH: usize = VARIANT_ROW;
 
 /// What a record's header says: the sections' places and counts, checked to lie inside it.
@@ -595,15 +622,15 @@ struct Head {
 }
 
 impl Head {
-    /// The header of `bytes`, every section checked to lie inside them: O(1).
+    /// Check section bounds and the order of every index used by lazy and full readers.
     fn read(bytes: &[u8]) -> Result<Head, NamesRecordError> {
-        if !(bytes.as_ptr() as usize).is_multiple_of(ALIGN) {
+        if bytes.as_ptr().align_offset(ALIGN) != 0 {
             return Err(NamesRecordError::Unaligned);
         }
         if bytes.len() < HEADER || bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
             return Err(NamesRecordError::NotThisRecord);
         }
-        let f = |i: usize| le32(bytes, 8 + 4 * i) as usize;
+        let f = |i: usize| wide(le32(bytes, 8 + 4 * i));
         let head = Head {
             key: CrateItemKey(key_at(bytes, HEADER - 64).0),
             root_module: key_at(bytes, HEADER - 32),
@@ -624,7 +651,7 @@ impl Head {
         };
         let within = |what: &'static str, at: usize, count: usize, width: usize| match count.checked_mul(width).and_then(|len| at.checked_add(len)) {
             Some(end) if end <= bytes.len() => Ok(()),
-            _ => Err(NamesRecordError::Short { what, at }),
+            Some(_) | None => Err(NamesRecordError::Short { what, at }),
         };
         within("module rows", HEADER, head.modules, ROW)?;
         within("chain keys", head.chains_at, head.chain_keys, KEY)?;
@@ -638,12 +665,39 @@ impl Head {
         within("blob", head.blob_at, head.blob_len, 1)?;
         within("failed calls", head.failed_at, head.failed_len, 1)?;
         if head.failed_len < ALIGN
-            || !head.failed_at.is_multiple_of(ALIGN)
-            || (le32(bytes, head.failed_at) as usize).checked_mul(FAILED_ROW).is_none_or(|rows| head.failed_len < ALIGN + rows)
+            || head.failed_at + head.failed_len != bytes.len()
+            || head.failed_at % ALIGN != 0
+            || wide(le32(bytes, head.failed_at)).checked_mul(FAILED_ROW).map_or(true, |rows| head.failed_len - ALIGN < rows)
         {
             return Err(NamesRecordError::Short { what: "failed call rows", at: head.failed_at });
         }
+        let failed = wide(le32(bytes, head.failed_at));
+        for (what, at, count, width) in [
+            ("module rows", HEADER, head.modules, ROW),
+            ("enum rows", head.enums_at, head.enums, ENUM_ROW),
+            ("failed call rows", head.failed_at + ALIGN, failed, FAILED_ROW),
+        ] {
+            if let Some(row) = unordered_key(&bytes[at..at + count * width], width) {
+                return Err(NamesRecordError::OutOfOrder { what, at: at + row * width });
+            }
+        }
         Ok(head)
+    }
+
+    /// Both verification modes check the same rows before handing them to `Variants`.
+    fn check_variant(&self, bytes: &[u8], owner: ItemKey, k: usize) -> Result<(), NamesRecordError> {
+        // Head::read checked both sections, and the caller bounded k by self.variants.
+        let v = self.variants_at + k * VARIANT_ROW;
+        if bytes[v + 40] > 1 {
+            return Err(NamesRecordError::VariantFlag { owner, at: v + 40 });
+        }
+        let (at, len) = (wide(le32(bytes, v + 32)), wide(le32(bytes, v + 36)));
+        if at.checked_add(len).map_or(true, |end| end > self.root_at - self.strings_at) {
+            return Err(NamesRecordError::Short { what: "a variant name", at: v });
+        }
+        let start = self.strings_at + at;
+        core::str::from_utf8(&bytes[start..start + len]).map_err(|error| NamesRecordError::Name { owner, error })?;
+        Ok(())
     }
 }
 
@@ -652,7 +706,7 @@ impl Head {
 /// - [`CheckMode::Full`]: [`Verified::check`] verified every module scope, enum variant, crate
 ///   root, and failed call eagerly.
 /// - [`CheckMode::Lazy`]: [`Verified::check_header`] verified the header, all section bounds, and
-///   the single `CrateRoot` in O(1); module scopes are verified on first access via
+///   the index keys and single `CrateRoot`. Module scopes are verified on first access via
 ///   [`ScopeView::read`] and recorded in the optional bitmap, and enum variants / failed
 ///   calls are verified on access.
 #[derive(Clone, Copy, Debug)]
@@ -695,18 +749,45 @@ pub(crate) fn verify_module<T>(
 /// and whether the stricter exports-only checks apply.
 #[derive(Debug)]
 pub struct VerifiedModules<'m, A: Allocator> {
-    words: blaze_own::Vec<AtomicU64, A>,
+    words: VerificationWords<A>,
     bytes_addr: usize,
     bytes_len: usize,
     key: CrateItemKey,
     _borrow: PhantomData<&'m [u8]>,
 }
 
+// Teardown depends on A alone. Keep the record borrow out of the destructor.
+struct VerificationWords<A: Allocator> {
+    bits: Vec<AtomicU64>,
+    alloc: A,
+}
+
+impl<A: Allocator> core::fmt::Debug for VerificationWords<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.bits.as_slice(), f)
+    }
+}
+
+impl<A: Allocator> Drop for VerificationWords<A> {
+    fn drop(&mut self) {
+        // Borrow the original allocator only for this operation. The cache can
+        // move between construction and drop, so never retain a handle into it.
+        let owner = Erased::new(&self.alloc);
+        with alloc = owner.handle() { self.bits.clear_and_free(); }
+    }
+}
+
 impl<'m, A: Allocator> VerifiedModules<'m, A> {
     pub(crate) fn new(bytes: &'m [u8], key: CrateItemKey, modules: usize, alloc: A) -> Self {
-        let count = modules.div_ceil(64);
-        let mut words = blaze_own::Vec::with_capacity_in(count, alloc);
-        words.resize_with(count, || AtomicU64::new(0));
+        let count = blaze_ids::bits::words_for(modules);
+        let mut words = VerificationWords { bits: Vec::new(), alloc };
+        {
+            let owner = Erased::new(&words.alloc);
+            with alloc = owner.handle() {
+                words.bits.reserve_exact(count);
+                words.bits.extend_from_iter((0..count).map(|_| AtomicU64::new(0)));
+            }
+        }
         Self { words, bytes_addr: bytes.as_ptr().addr(), bytes_len: bytes.len(), key, _borrow: PhantomData }
     }
 
@@ -715,7 +796,7 @@ impl<'m, A: Allocator> VerifiedModules<'m, A> {
     /// bit after validating that row's exact scope, module and exports policy.
     pub(crate) unsafe fn for_record(&self, bytes: &[u8], key: CrateItemKey) -> Option<&[AtomicU64]> {
         (self.bytes_addr == bytes.as_ptr().addr() && self.bytes_len == bytes.len() && self.key == key)
-            .then_some(self.words.as_slice())
+            .then_some(self.words.bits.as_slice())
     }
 }
 
@@ -730,8 +811,8 @@ pub struct Verified<'m> {
 }
 
 impl<'m> Verified<'m> {
-    /// Checks the header, alignment, all section bounds, and the crate root record in O(1),
-    /// deferring per-module `ScopeView::read`, enum variant UTF-8, and failed-call checks until
+    /// Checks the header, alignment, section bounds, sorted index keys, and crate root,
+    /// deferring per-module `ScopeView::read`, enum variant name and flag checks, and failed-call checks until
     /// each accessed entry is read through [`NamesRecord`].
     pub fn check_header(bytes: &'m [u8]) -> Result<Verified<'m>, NamesRecordError> {
         let head = Head::read(bytes)?;
@@ -763,7 +844,9 @@ impl<'m> Verified<'m> {
         'm: 's,
     {
         let CheckMode::Lazy(_) = self.mode else { return self };
-        // SAFETY: only NamesRecord::scope writes these bits, after checking the row.
+        // SAFETY: for_record checks the still-borrowed allocation, length and key.
+        // BZNM's distinct magic fixes the layout. Only scope_at publishes these
+        // private bits after checking the exact module row and its textual marks.
         let words = unsafe { cache.for_record(self.bytes, self.head.key) };
         let Some(words) = words else { return self };
         Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(words) }
@@ -774,7 +857,7 @@ impl<'m> Verified<'m> {
     pub fn bind_bump_cache(self, bump: Bump<'m>) -> Verified<'m> {
         match self.mode {
             CheckMode::Lazy([]) if self.head.modules > 0 => {
-                let count = self.head.modules.div_ceil(64);
+                let count = blaze_ids::bits::words_for(self.head.modules);
                 let slice: &'m [AtomicU64] = Arena::of(bump).put_iter((0..count).map(|_| AtomicU64::new(0)));
                 Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(slice) }
             }
@@ -790,57 +873,51 @@ impl<'m> Verified<'m> {
     /// `bytes` checked whole as a names record.
     pub fn check(bytes: &'m [u8]) -> Result<Verified<'m>, NamesRecordError> {
         let head = Head::read(bytes)?;
-        let increasing = |what: &'static str, at: usize, count: usize, width: usize| {
-            for i in 1..count {
-                let (a, b) = (at + (i - 1) * width, at + i * width);
-                if bytes[a..a + KEY] >= bytes[b..b + KEY] {
-                    return Err(NamesRecordError::OutOfOrder { what, at: b });
-                }
-            }
-            Ok(())
-        };
-        increasing("module rows", HEADER, head.modules, ROW)?;
-        increasing("enum rows", head.enums_at, head.enums, ENUM_ROW)?;
         for i in 0..head.modules {
             let row = HEADER + i * ROW;
             let module = key_at(bytes, row);
             let at = le32(bytes, row + 32);
             if at != NONE {
-                let (start, len) = (at as usize, le32(bytes, row + 36) as usize);
-                if start.checked_add(len).is_none_or(|end| end > head.blob_len) {
-                    return Err(NamesRecordError::Short { what: "a module scope", at: head.blob_at + start });
+                let (start, len) = (wide(at), wide(le32(bytes, row + 36)));
+                if start.checked_add(len).map_or(true, |end| end > head.blob_len) {
+                    return Err(NamesRecordError::Short { what: "a module scope", at: head.blob_at.saturating_add(start) });
                 }
                 let start = head.blob_at + start;
                 let view = ScopeView::read(&bytes[start..start + len]).map_err(|error| NamesRecordError::Scope { module, error })?;
                 if view.module() != module {
                     return Err(NamesRecordError::NotItsScope { module, found: view.module() });
                 }
+                let len = view.textual().len();
+                if view.marks().any(|mark| wide(mark.len) > len) {
+                    return Err(NamesRecordError::Short { what: "a textual prefix", at: start });
+                }
             }
             let first = le32(bytes, row + 40);
             if first != NONE {
                 let len = usize::from(le16(bytes, row + 44));
-                if (first as usize).checked_add(len).is_none_or(|end| end > head.chain_keys) {
+                if wide(first).checked_add(len).map_or(true, |end| end > head.chain_keys) {
                     return Err(NamesRecordError::Short { what: "a module's chain", at: row });
                 }
             }
         }
-        let strings_len = head.root_at - head.strings_at;
+        let mut variant_end: usize = 0;
         for i in 0..head.enums {
             let row = head.enums_at + i * ENUM_ROW;
             let owner = key_at(bytes, row);
-            let (first, count) = (le32(bytes, row + 32) as usize, le32(bytes, row + 36) as usize);
-            if first.checked_add(count).is_none_or(|end| end > head.variants) {
-                return Err(NamesRecordError::Short { what: "an enum's variant rows", at: row });
+            let (first, count) = (wide(le32(bytes, row + 32)), wide(le32(bytes, row + 36)));
+            if first != variant_end {
+                return Err(NamesRecordError::VariantPartition { row: i });
             }
-            for k in first..first + count {
-                let v = head.variants_at + k * VARIANT_ROW;
-                let (at, len) = (le32(bytes, v + 32) as usize, le32(bytes, v + 36) as usize);
-                if at.checked_add(len).is_none_or(|end| end > strings_len) {
-                    return Err(NamesRecordError::Short { what: "a variant name", at: v });
-                }
-                let start = head.strings_at + at;
-                core::str::from_utf8(&bytes[start..start + len]).map_err(|_| NamesRecordError::Name { owner })?;
+            variant_end = first
+                .checked_add(count)
+                .filter(|&end| end <= head.variants)
+                .ok_or(NamesRecordError::Short { what: "an enum's variant rows", at: row })?;
+            for k in first..variant_end {
+                head.check_variant(bytes, owner, k)?;
             }
+        }
+        if variant_end != head.variants {
+            return Err(NamesRecordError::VariantPartition { row: head.enums });
         }
         CrateRootView::read(&bytes[head.root_at..head.root_at + head.root_len]).map_err(NamesRecordError::Root)?;
         // The refused calls: rows by increasing call key, each path and file a UTF-8 range of
@@ -848,45 +925,44 @@ impl<'m> Verified<'m> {
         // words in UTF-8, or a failure's record, read when asked ([`NamesRecord::failed`],
         // blaze-expand's check of its record).
         let s = &bytes[head.failed_at..head.failed_at + head.failed_len];
-        let count = le32(s, 0) as usize;
-        increasing("failed call rows", head.failed_at + ALIGN, count, FAILED_ROW)?;
+        let count = wide(le32(s, 0));
         let texts_at = ALIGN + count * FAILED_ROW;
         let text = |at: usize, len: usize| texts_at.checked_add(at).and_then(|start| Some(start..start.checked_add(len)?)).and_then(|r| s.get(r));
         for i in 0..count {
             let row = ALIGN + i * FAILED_ROW;
             let call = key_at(s, row);
-            let path = text(le32(s, row + 32) as usize, le32(s, row + 36) as usize);
+            let path = text(wide(le32(s, row + 32)), wide(le32(s, row + 36)));
             let path = path.ok_or(NamesRecordError::Short { what: "a failed call's path", at: head.failed_at + row })?;
-            core::str::from_utf8(path).map_err(|_| NamesRecordError::FailedPath { call })?;
-            let file = text(le32(s, row + 52) as usize, le32(s, row + 56) as usize);
+            core::str::from_utf8(path).map_err(|error| NamesRecordError::FailedPath { call, error })?;
+            let file = text(wide(le32(s, row + 52)), wide(le32(s, row + 56)));
             let file = file.ok_or(NamesRecordError::Short { what: "a failed call's file", at: head.failed_at + row })?;
-            core::str::from_utf8(file).map_err(|_| NamesRecordError::FailedPath { call })?;
+            core::str::from_utf8(file).map_err(|error| NamesRecordError::FailedPath { call, error })?;
             // A derive's item name: right after the file's text.
-            let on = (le32(s, row + 52) as usize).checked_add(le32(s, row + 56) as usize).and_then(|at| text(at, le32(s, row + 60) as usize));
+            let on = wide(le32(s, row + 52)).checked_add(wide(le32(s, row + 56))).and_then(|at| text(at, wide(le32(s, row + 60))));
             let on = on.ok_or(NamesRecordError::Short { what: "a failed derive's item name", at: head.failed_at + row })?;
-            core::str::from_utf8(on).map_err(|_| NamesRecordError::FailedPath { call })?;
-            let (record_at, record_len) = (le32(s, row + 40) as usize, le32(s, row + 44) as usize);
+            core::str::from_utf8(on).map_err(|error| NamesRecordError::FailedPath { call, error })?;
+            let (record_at, record_len) = (wide(le32(s, row + 40)), wide(le32(s, row + 44)));
             let Some(record) = record_at.checked_add(record_len).and_then(|end| s.get(record_at..end)) else {
                 return Err(NamesRecordError::Short { what: "a failed call's record", at: head.failed_at + row });
             };
             match row_flags(le32(s, row + 48)) {
                 (_, Some(_), Some(RefusalKind::Failed)) => {}
                 (_, Some(_), Some(_)) => {
-                    core::str::from_utf8(record).map_err(|_| NamesRecordError::FailedWords { call })?;
+                    core::str::from_utf8(record).map_err(|error| NamesRecordError::FailedWords { call, error })?;
                 }
-                _ => return Err(NamesRecordError::FailedFlags { call }),
+                (_, None, _) | (_, Some(_), None) => return Err(NamesRecordError::FailedFlags { call }),
             }
         }
         Ok(Verified { bytes, head, mode: CheckMode::Full })
     }
 
     /// The crate the record is of.
-    pub fn key(self) -> CrateItemKey {
+    pub fn key(&self) -> CrateItemKey {
         self.head.key
     }
 
     /// How many bytes the record is.
-    pub fn byte_len(self) -> usize {
+    pub fn byte_len(&self) -> usize {
         self.bytes.len()
     }
 }
@@ -899,6 +975,8 @@ pub struct NamesRecord<'m> {
     head: Head,
     mode: CheckMode<'m>,
 }
+
+const _: () = assert!(core::mem::size_of::<Option<&NamesRecord<'static>>>() <= 16);
 
 impl<'m> NamesRecord<'m> {
     /// The record the proof is of: O(1), no allocation, nothing read.
@@ -926,6 +1004,27 @@ impl<'m> NamesRecord<'m> {
         (0..count).map(move |i| key_at(bytes, HEADER + i * ROW))
     }
 
+    /// Index just the chain ranges and local exclusions before folding the module tree.
+    #[cfg(feature = "records")]
+    pub(crate) fn index_chains(&self, mut visit: impl FnMut(ItemKey, bool, Option<(usize, usize)>)) {
+        for (i, module) in self.modules().enumerate() {
+            let row = HEADER + i * ROW;
+            let excluded = le16(self.bytes, row + 46) & NO_IMPLICIT_PRELUDE != 0;
+            visit(module, excluded, self.chain_at(row).map(|(first, chain)| (first, chain.len())));
+        }
+    }
+
+    /// Walk fixed-width rows directly for the cell tables. The chain's first key
+    /// offset identifies shared suffixes within this record only.
+    #[cfg(feature = "records")]
+    pub(crate) fn each_module(&self, mut visit: impl FnMut(ItemKey, bool, Option<(usize, &'m [ItemKey])>, Option<ScopeView<'m>>)) {
+        for (idx, module) in self.modules().enumerate() {
+            let row = HEADER + idx * ROW;
+            let anonymous = le16(self.bytes, row + 46) & ANONYMOUS != 0;
+            visit(module, anonymous, self.chain_at(row), self.scope_at(module, idx));
+        }
+    }
+
     /// Every enum of the crate by key, in key order.
     pub fn enums(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'm {
         let (bytes, at, count) = (self.bytes, self.head.enums_at, self.head.enums);
@@ -939,8 +1038,12 @@ impl<'m> NamesRecord<'m> {
 
     /// The module's solved scope, viewed in place; `None` for no such module or a failed one.
     pub fn scope(&self, module: ItemKey) -> Option<ScopeView<'m>> {
-        let bytes: &'m [u8] = self.bytes;
         let idx = self.find(HEADER, ROW, self.head.modules, module)?;
+        self.scope_at(module, idx)
+    }
+
+    fn scope_at(&self, module: ItemKey, idx: usize) -> Option<ScopeView<'m>> {
+        let bytes: &'m [u8] = self.bytes;
         let row = HEADER + idx * ROW;
         let at = le32(bytes, row + 32);
         if at == NONE {
@@ -948,7 +1051,7 @@ impl<'m> NamesRecord<'m> {
         }
         let rel = usize::try_from(at).ok()?;
         let len = usize::try_from(le32(bytes, row + 36)).ok()?;
-        if rel.checked_add(len).is_none_or(|end| end > self.head.blob_len) {
+        if rel.checked_add(len).map_or(true, |end| end > self.head.blob_len) {
             return None;
         }
         let start = self.head.blob_at.checked_add(rel)?;
@@ -959,42 +1062,47 @@ impl<'m> NamesRecord<'m> {
         match self.mode {
             CheckMode::Full => Some(reopen()),
             CheckMode::Lazy(words) => verify_module(words, idx, || {
-                ScopeView::read(part).ok().filter(|view| view.module() == module)
+                let Ok(view) = ScopeView::read(part) else { return None };
+                let len = view.textual().len();
+                (view.module() == module && view.marks().all(|mark| wide(mark.len) <= len)).then_some(view)
             }, reopen),
         }
     }
 
     /// The module's chain up to the root, itself first: a slice of the bytes.
     pub fn chain(&self, module: ItemKey) -> Option<&'m [ItemKey]> {
+        self.chain_at(self.row(module)?).map(|(_, chain)| chain)
+    }
+
+    fn chain_at(&self, row: usize) -> Option<(usize, &'m [ItemKey])> {
         let bytes: &'m [u8] = self.bytes;
-        let row = self.row(module)?;
         let first = le32(bytes, row + 40);
         if first == NONE {
             return None;
         }
         let first = usize::try_from(first).ok()?;
         let len = usize::from(le16(bytes, row + 44));
-        if first.checked_add(len).is_none_or(|end| end > self.head.chain_keys) {
+        if first.checked_add(len).map_or(true, |end| end > self.head.chain_keys) {
             return None;
         }
         let start = self.head.chains_at.checked_add(first.checked_mul(KEY)?)?;
         let slice = bytes.get(start..start.checked_add(len.checked_mul(KEY)?)?)?;
-        let (words, _) = slice.as_chunks::<KEY>();
-        Some(ItemKey::slice_of(words))
+        let words = blaze_own::pod::must_cast_slice(slice);
+        Some((first, ItemKey::slice_of(words)))
     }
 
-    fn no_implicit_prelude_here(&self, module: ItemKey) -> bool {
-        self.row(module).is_some_and(|row| le16(self.bytes, row + 46) & NO_IMPLICIT_PRELUDE != 0)
+    pub(crate) fn no_implicit_prelude_here(&self, module: ItemKey) -> bool {
+        self.row(module).map_or(false, |row| le16(self.bytes, row + 46) & NO_IMPLICIT_PRELUDE != 0)
     }
 
     /// Whether `module` or an ancestor is `#[no_implicit_prelude]`.
     pub fn no_implicit_prelude(&self, module: ItemKey) -> bool {
-        self.chain(module).is_some_and(|c| c.iter().any(|m| self.no_implicit_prelude_here(*m)))
+        self.chain(module).map_or(false, |c| c.iter().any(|m| self.no_implicit_prelude_here(*m)))
     }
 
     /// Whether `module` is a block's module (row flag bit 1).
     pub fn anonymous(&self, module: ItemKey) -> bool {
-        self.row(module).is_some_and(|row| le16(self.bytes, row + 46) & ANONYMOUS != 0)
+        self.row(module).map_or(false, |row| le16(self.bytes, row + 46) & ANONYMOUS != 0)
     }
 
     /// The refused call of this crate under `call` (a [`crate::names::Why::Refused`]'s `call`):
@@ -1024,7 +1132,7 @@ impl<'m> NamesRecord<'m> {
                 .and_then(|start| Some(start..start.checked_add(len)?))
                 .and_then(|r| s.get(r))
                 .ok_or(NamesRecordError::Short { what, at: self.head.failed_at + row })?;
-            core::str::from_utf8(slice).map_err(|_| NamesRecordError::FailedPath { call })
+            core::str::from_utf8(slice).map_err(|error| NamesRecordError::FailedPath { call, error })
         };
         let path_at = usize::try_from(le32(s, row + 32)).unwrap_or(usize::MAX);
         let path_len = usize::try_from(le32(s, row + 36)).unwrap_or(usize::MAX);
@@ -1045,8 +1153,22 @@ impl<'m> NamesRecord<'m> {
         let (Some(shape), Some(kind)) = (shape, kind) else { return Err(NamesRecordError::FailedFlags { call }) };
         let why = match kind {
             RefusalKind::Failed => CallRefusal::Failed(blaze_expand::Failed::read_record(record, alloc).map_err(|error| NamesRecordError::FailedRecord { call, error })?),
-            kind => {
-                let words: &'m str = core::str::from_utf8(record).map_err(|_| NamesRecordError::FailedWords { call })?;
+            RefusalKind::UnknownCall
+            | RefusalKind::NoDefinition
+            | RefusalKind::ProcModule
+            | RefusalKind::HostRead
+            | RefusalKind::ItemAttrs
+            | RefusalKind::AttrNotFound
+            | RefusalKind::Lex
+            | RefusalKind::Builtin
+            | RefusalKind::Eager
+            | RefusalKind::Expander
+            | RefusalKind::NotItems
+            | RefusalKind::ForeignDollarCrate
+            | RefusalKind::RootsLost
+            | RefusalKind::NestedInput
+            | RefusalKind::Unnoted => {
+                let words: &'m str = core::str::from_utf8(record).map_err(|error| NamesRecordError::FailedWords { call, error })?;
                 CallRefusal::Refused { kind, words }
             }
         };
@@ -1073,17 +1195,31 @@ impl<'m> NamesRecord<'m> {
             return None;
         }
         if matches!(self.mode, CheckMode::Lazy(_)) {
-            let strings_len = self.head.root_at.checked_sub(self.head.strings_at)?;
+            let expected_first = match i.checked_sub(1) {
+                None => 0usize,
+                Some(prev) => {
+                    let prev_row = self.head.enums_at + prev * ENUM_ROW;
+                    let prev_first = usize::try_from(le32(self.bytes, prev_row + 32)).ok()?;
+                    let prev_count = usize::try_from(le32(self.bytes, prev_row + 36)).ok()?;
+                    prev_first.checked_add(prev_count)?
+                }
+            };
+            if first != expected_first {
+                return None;
+            }
+            let expected_end = if i + 1 < self.head.enums {
+                let next_row = self.head.enums_at + (i + 1) * ENUM_ROW;
+                usize::try_from(le32(self.bytes, next_row + 32)).ok()?
+            } else {
+                self.head.variants
+            };
+            if end_variants != expected_end {
+                return None;
+            }
             for k in first..end_variants {
-                let v = self.head.variants_at.checked_add(k.checked_mul(VARIANT_ROW)?)?;
-                let at = usize::try_from(le32(self.bytes, v + 32)).ok()?;
-                let len = usize::try_from(le32(self.bytes, v + 36)).ok()?;
-                if at.checked_add(len).is_none_or(|end| end > strings_len) {
+                if self.head.check_variant(self.bytes, owner, k).is_err() {
                     return None;
                 }
-                let start = self.head.strings_at.checked_add(at)?;
-                let name_slice = self.bytes.get(start..start.checked_add(len)?)?;
-                core::str::from_utf8(name_slice).ok()?;
             }
         }
         Some(Variants {
@@ -1108,13 +1244,7 @@ impl<'m> Variants<'m> {
     /// `count` variant rows ([`VARIANT_ROW_WIDTH`] each) at `rows_at` of `bytes`, their names
     /// ranges of the strings at `strings_at`: another record's run of the same rows (the
     /// `CrateScope` exports record, crate::scope_record). O(1), nothing read.
-    ///
-    /// # Safety
-    ///
-    /// The maker of the caller's proof checked, in these same immutable `'m` bytes, that every
-    /// one of the rows lies inside `bytes` and that each name's range lies inside `bytes` and is
-    /// UTF-8 (`str::from_utf8` returned `Ok`): what [`Variants::at`]'s unchecked read relies on.
-    pub(crate) unsafe fn trusted(bytes: &'m [u8], strings_at: usize, rows_at: usize, count: usize) -> Variants<'m> {
+    pub(crate) fn from_rows(bytes: &'m [u8], strings_at: usize, rows_at: usize, count: usize) -> Variants<'m> {
         Variants { bytes, strings_at, rows_at, count }
     }
 
@@ -1126,37 +1256,34 @@ impl<'m> Variants<'m> {
         self.count == 0
     }
 
-    fn name_bytes(&self, row: usize) -> &'m [u8] {
+    fn rows(&self) -> &'m [[u8; VARIANT_ROW]] {
         let bytes: &'m [u8] = self.bytes;
-        let start = self.strings_at + le32(bytes, row + 32) as usize;
-        &bytes[start..start + le32(bytes, row + 36) as usize]
+        blaze_own::pod::must_cast_slice(&bytes[self.rows_at..self.rows_at + self.count * VARIANT_ROW])
     }
 
-    /// Variant `i` of `0..len()`.
-    pub(crate) fn at(&self, i: usize) -> Variant<&'m str> {
-        let row = self.rows_at + i * VARIANT_ROW;
-        // SAFETY: `Verified::check` ran `str::from_utf8` on exactly this range of the same
-        // immutable `'m` record, and it returned `Ok`.
-        let name = unsafe { core::str::from_utf8_unchecked(self.name_bytes(row)) };
-        Variant { name, key: key_at(self.bytes, row), record: self.bytes[row + 40] != 0 }
+    fn name_bytes(&self, row: &[u8; VARIANT_ROW]) -> &'m [u8] {
+        let bytes: &'m [u8] = self.bytes;
+        let start = self.strings_at + wide(le32(row, 32));
+        &bytes[start..start + wide(le32(row, 36))]
     }
 
     /// Variant `i`.
     pub fn get(&self, i: usize) -> Option<Variant<&'m str>> {
-        (i < self.count).then(|| self.at(i))
+        let row = self.rows().get(i)?;
+        let name = core::str::from_utf8(self.name_bytes(row)).ok()?;
+        Some(Variant { name, key: key_at(row, 0), record: row[40] != 0 })
     }
 
     /// Every variant, in declaration order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Variant<&'m str>> + 'm {
-        let all = *self;
-        (0..all.count).map(move |i| all.at(i))
+        crate::scope_record::VariantsOf::Rows(*self).iter()
     }
 
     /// The variant named `name`, comparing the bytes in place.
     pub fn find(&self, name: &str) -> Option<VariantHit> {
-        (0..self.count).map(|i| self.rows_at + i * VARIANT_ROW).find(|row| self.name_bytes(*row) == name.as_bytes()).map(|row| VariantHit {
-            key: key_at(self.bytes, row),
-            record: self.bytes[row + 40] != 0,
+        self.rows().iter().find(|row| self.name_bytes(row) == name.as_bytes()).map(|row| VariantHit {
+            key: key_at(row, 0),
+            record: row[40] != 0,
         })
     }
 }
@@ -1185,15 +1312,42 @@ pub struct Decoded {
     pub bytes: usize,
 }
 
+/// Names and items both route item keys by eight bytes. A prefix shared by
+/// distinct crates cannot identify either, even if a key is listed again later.
+pub(crate) struct RecordCrates<'a> {
+    keys: Guarded<'a, Vec<CrateItemKey>>,
+    by_prefix: Guarded<'a, Map<[u8; 8], Option<usize>>>,
+}
+
+impl<'a> RecordCrates<'a> {
+    pub(crate) fn new(keys: &[CrateItemKey]) -> Self using alloc: Alloc<'a> {
+        let mut by_prefix = guard(Map::with_capacity(keys.len()), alloc);
+        for (i, k) in keys.iter().enumerate() {
+            let slot = by_prefix.0.entry(k.prefix()).or_insert(Some(i));
+            if let Some(prev) = *slot {
+                *slot = (keys[prev] == *k).then_some(i);
+            }
+        }
+        Self { keys: guard(Vec::from_slice(keys), alloc), by_prefix }
+    }
+
+    pub(crate) fn crate_of(&self, key: ItemKey) -> Option<usize> {
+        self.by_prefix.0.get(&key.crate_prefix()).copied().flatten()
+    }
+
+    pub(crate) fn key(&self, index: usize) -> CrateItemKey {
+        self.keys.0[index]
+    }
+}
+
 /// The full names of a set of crates, through their names records, each crate's record checked
-/// the first time something asks about it (its [`Verified`] kept: one pointer and a header a
+/// the first time something asks about it (its [`NamesRecord`] kept: one pointer and a header a
 /// crate, the only state); every answer after is read in place. The `World` the path walk
 /// ([`crate::names::path`]) takes, with the answers of the solved crates' own
 /// [`crate::resolve::Names`], for any name type.
 pub struct RecordNames<'a, L> {
-    keys: Guarded<'a, Vec<CrateItemKey>>,
-    by_prefix: Guarded<'a, Map<[u8; 8], usize>>,
-    proofs: Guarded<'a, Vec<OnceCell<Option<Verified<'a>>>>>,
+    crates: RecordCrates<'a>,
+    records: Guarded<'a, Vec<OnceCell<Option<NamesRecord<'a>>>>>,
     load: L,
 }
 
@@ -1207,48 +1361,65 @@ impl<'a, L: LoadNames<'a>> RecordNames<'a, L> {
     }
 
     fn build(keys: &[CrateItemKey], load: L) -> Self using alloc: Alloc<'a> {
-        let mut by_prefix = guard(Map::new(), alloc);
-        for (i, k) in keys.iter().enumerate() {
-            by_prefix.0.insert(k.prefix(), i);
-        }
-        let mut proofs = guard(Vec::with_capacity(keys.len()), alloc);
-        proofs.0.extend_from_iter((0..keys.len()).map(|_| OnceCell::new()));
-        RecordNames { keys: guard(Vec::from_slice(keys), alloc), by_prefix, proofs, load }
+        let crates = RecordCrates::new(keys);
+        let mut records = guard(Vec::with_capacity(keys.len()), alloc);
+        records.0.extend_from_iter((0..keys.len()).map(|_| OnceCell::new()));
+        RecordNames { crates, records, load }
     }
 
-    /// The crate whose key `key` (any item of it) begins with.
+    /// The unique crate whose key `key` (any item of it) begins with.
     pub fn crate_of(&self, key: ItemKey) -> Option<usize> {
-        let mut p = [0u8; 8];
-        p.copy_from_slice(&key.0.0[..8]);
-        self.by_prefix.0.get(&p).copied()
+        self.crates.crate_of(key)
     }
 
-    /// The crate's record, checked the first time asked. A record that does not check is a
-    /// writer's bug (its bytes were verified when fetched): it fails this command, naming the
-    /// crate.
+    /// The crate's record, or None when missing or keyed to another crate.
+    /// A failed validation aborts lookup. Use [`Self::try_record`] to handle it.
     pub fn record(&self, krate: usize) -> Option<NamesRecord<'a>> {
-        let proof = self.proofs.0.get(krate)?.get_or_init(|| {
-            if let Some(proof) = self.load.load_verified(krate) {
-                return Some(proof);
+        self.cached(krate).copied()
+    }
+
+    /// A failed validation leaves the slot empty so a corrected load can succeed.
+    pub fn try_record(&self, krate: usize) -> Result<Option<NamesRecord<'a>>, NamesRecordError> {
+        Ok(self.try_cached(krate)?.copied())
+    }
+
+    fn cached(&self, krate: usize) -> Option<&NamesRecord<'a>> {
+        match self.try_cached(krate) {
+            Ok(record) => record,
+            Err(error) => panic!("the names record of crate {:?} does not check: {error:?}", self.crates.key(krate)),
+        }
+    }
+
+    fn try_cached(&self, krate: usize) -> Result<Option<&NamesRecord<'a>>, NamesRecordError> {
+        let Some(slot) = self.records.0.get(krate) else { return Ok(None) };
+        if let Some(record) = slot.get() {
+            return Ok(record.as_ref());
+        }
+        let proof = match self.load.load_verified(krate) {
+            Some(proof) => proof,
+            None => {
+                let Some(bytes) = self.load.load(krate) else { return Ok(slot.get_or_init(|| None).as_ref()) };
+                Verified::check(bytes)?
             }
-            let bytes = self.load.load(krate)?;
-            Some(Verified::check(bytes).unwrap_or_else(|e| panic!("the names record of crate {:?} does not check: {e:?}", self.keys.0[krate])))
-        });
-        proof.map(NamesRecord::open)
+        };
+        if proof.key() != self.crates.key(krate) {
+            return Ok(None);
+        }
+        Ok(slot.get_or_init(|| Some(NamesRecord::open(proof))).as_ref())
     }
 
     /// What was opened so far, summed over the crates.
     pub fn decoded(&self) -> Decoded {
         let mut sum = Decoded::default();
-        for proof in self.proofs.0.iter().filter_map(|c| c.get()).flatten() {
+        for record in self.records.0.iter().filter_map(|c| c.get()).flatten() {
             sum.crates += 1;
-            sum.bytes += proof.byte_len();
+            sum.bytes = sum.bytes.saturating_add(record.bytes.len());
         }
         sum
     }
 
-    fn of(&self, key: ItemKey) -> Option<NamesRecord<'a>> {
-        self.record(self.crate_of(key)?)
+    fn of(&self, key: ItemKey) -> Option<&NamesRecord<'a>> {
+        self.cached(self.crate_of(key)?)
     }
 }
 
@@ -1275,7 +1446,11 @@ impl<'a, N: Name, L: LoadNames<'a>> World<N> for RecordNames<'a, L> {
     }
 
     fn root(&self, krate: CrateItemKey) -> Option<CrateRootView<'_>> {
-        Some(self.record(*self.by_prefix.0.get(&krate.prefix())?)?.crate_root())
+        let index = self.crate_of(ItemKey(krate.0))?;
+        if self.crates.key(index) != krate {
+            return None;
+        }
+        Some(self.cached(index)?.crate_root())
     }
 
     fn variant(&self, owner: ItemKey, name: N) -> Option<Option<VariantHit>> {
@@ -1283,11 +1458,11 @@ impl<'a, N: Name, L: LoadNames<'a>> World<N> for RecordNames<'a, L> {
     }
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
-        self.of(module).is_some_and(|r| r.no_implicit_prelude(module))
+        self.of(module).map_or(false, |r| r.no_implicit_prelude(module))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
-        self.of(module).is_some_and(|r| r.anonymous(module))
+        self.of(module).map_or(false, |r| r.anonymous(module))
     }
 }
 
@@ -1347,6 +1522,15 @@ mod sizing_tests {
     use crate::task::Serial;
 
     #[test]
+    fn section_sizes_reject_overflow_before_allocation() {
+        assert_eq!(record_end(HEADER, 2, ROW), Some(HEADER + 2 * ROW));
+        assert_eq!(record_end(1, usize::MAX, 1), None);
+        assert_eq!(record_end(0, usize::MAX, ROW), None);
+        assert_eq!(aligned_end(HEADER, 1, ENUM_ROW).unwrap(), HEADER + 48);
+        assert!(aligned_end(0, wide(u32::MAX), 1).is_err());
+    }
+
+    #[test]
     fn module_proofs_are_single_flight_and_local_to_the_record_and_row() {
         let words = [AtomicU64::new(0), AtomicU64::new(0)];
         assert_eq!(verify_module(&words, 0, || Some(1), || 2), Some(1));
@@ -1381,6 +1565,117 @@ mod sizing_tests {
         }
     }
 
+    fn two_enums<'a>(bump: Bump<'a>) -> (RecordBytes<'a>, Head) {
+        let texts = OneFile("/enums/lib.rs", "#![no_core]\npub enum A { X } pub enum B { Y }");
+        let input = CrateInput {
+            name: "enums",
+            key: CrateItemKey(ContentId::of("blaze-scope variant rows test", b"enums")),
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: texts.0,
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            #[cfg(feature = "build-script")]
+            script: None,
+        };
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), bump)
+            .expect("solve enums");
+        let bytes = encode(Arena::of(bump), solved.first().expect("solved crate").names).expect("encode enums");
+        let head = Verified::check(aligned(&bytes, bump)).expect("valid enum runs").head;
+        assert_eq!((head.enums, head.variants), (2, 2));
+        (bytes, head)
+    }
+
+    #[test]
+    fn record_lookup_never_substitutes_a_crate_with_the_same_prefix() {
+        struct OneRecord<'a>(&'a [u8]);
+        impl<'a> LoadNames<'a> for OneRecord<'a> {
+            fn load(&self, _: usize) -> Option<&'a [u8]> {
+                Some(self.0)
+            }
+        }
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let (bytes, head) = two_enums(bump);
+        let record = aligned(&bytes, bump);
+        let mut other = head.key;
+        other.0.0[31] ^= 1;
+        let world = RecordNames::new(&[head.key], OneRecord(record), bump.alloc());
+        assert!(World::<&str>::root(&world, head.key).is_some());
+        assert!(World::<&str>::root(&world, other).is_none());
+        let wrong = RecordNames::new(&[other], OneRecord(record), bump.alloc());
+        assert!(wrong.record(0).is_none());
+        let corrupt = RecordNames::new(&[head.key], OneRecord(&record[..4]), bump.alloc());
+        assert!(matches!(corrupt.try_record(0), Err(NamesRecordError::NotThisRecord)));
+        assert_eq!(corrupt.decoded(), Decoded::default());
+        let ambiguous = RecordNames::new(&[head.key, other, head.key], OneRecord(record), bump.alloc());
+        assert_eq!(ambiguous.crate_of(head.root_module), None);
+    }
+
+    #[test]
+    fn lazy_and_full_readers_reject_duplicate_index_keys() {
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let (bytes, head) = two_enums(bump);
+        let mut corrupt = bytes.to_vec();
+        let second = head.enums_at + ENUM_ROW;
+        corrupt.copy_within(head.enums_at..head.enums_at + KEY, second);
+        let corrupt = aligned(&corrupt, bump);
+        assert!(matches!(Verified::check_header(corrupt), Err(NamesRecordError::OutOfOrder { at, .. }) if at == second));
+        assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::OutOfOrder { at, .. }) if at == second));
+    }
+
+    #[test]
+    fn enum_runs_cannot_overlap_or_leave_gaps() {
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let (mut bytes, head) = two_enums(bump);
+        let first_owner = key_at(&bytes, head.enums_at);
+        let second_owner = key_at(&bytes, head.enums_at + ENUM_ROW);
+        let second = head.enums_at + ENUM_ROW;
+        // The encoder orders owners by key. Both runs have one row.
+        for (field, row, rejected_owner) in [
+            (second + 32, 1, second_owner),
+            (head.enums_at + 36, 1, first_owner),
+            (second + 36, 2, second_owner),
+        ] {
+            let original = le32(&bytes, field);
+            bytes[field..field + 4].copy_from_slice(&0u32.to_le_bytes());
+            let corrupt = aligned(&bytes, bump);
+            assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::VariantPartition { row: at }) if at == row));
+            let lazy = NamesRecord::open(Verified::check_header(corrupt).expect("valid header"));
+            assert!(lazy.variants(rejected_owner).is_none());
+            bytes[field..field + 4].copy_from_slice(&original.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn full_and_lazy_reads_reject_non_boolean_variant_flags() {
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let (mut bytes, head) = two_enums(bump);
+        let owner = key_at(&bytes, head.enums_at);
+        let flag = head.variants_at + 40;
+        bytes[flag] = 2;
+        let corrupt = aligned(&bytes, bump);
+        assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::VariantFlag { owner: key, at }) if key == owner && at == flag));
+        let lazy = NamesRecord::open(Verified::check_header(corrupt).expect("valid header"));
+        assert!(lazy.variants(owner).is_none());
+        let unaffected = lazy.variants(key_at(corrupt, head.enums_at + ENUM_ROW)).expect("unaffected enum");
+        let mut variants = unaffected.iter();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants.next().map(|v| v.key), unaffected.get(0).map(|v| v.key));
+        assert_eq!(variants.len(), 0);
+        assert!(variants.next().is_none());
+        assert!(unaffected.get(usize::MAX).is_none());
+    }
+
     /// Deep nested module chains deduplicate via suffix sharing: `chains` and `chain_places`
     /// must size from the deduplicated chain output rather than the quadratic pre-dedup sum
     /// `D * (D + 1) / 2`.
@@ -1390,6 +1685,9 @@ mod sizing_tests {
         let mut src = std::string::String::with_capacity(4096);
         src.push_str("#![no_core]\n");
         for i in 0..DEPTH {
+            if i == DEPTH / 2 {
+                src.push_str("#[no_implicit_prelude]\n");
+            }
             let _ = writeln!(src, "pub mod m{i} {{");
         }
         src.push_str("pub struct Leaf;\n");
@@ -1413,12 +1711,18 @@ mod sizing_tests {
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve deep chain crate");
         let krate = solved.first().expect("solved crate").names;
 
         let pre_dedup_keys: usize = krate.chains.values().map(|c| c.len()).sum();
         assert!(pre_dedup_keys > DEPTH * DEPTH / 2, "pre-dedup sum should be quadratic (got {pre_dedup_keys})");
+        let deepest = krate.chains.values().max_by_key(|c| c.len()).expect("leaf").as_slice();
+        assert_eq!(deepest.len(), DEPTH + 1);
+        for (i, key) in deepest.iter().enumerate() {
+            let chain = krate.chains.get(key).expect("ancestor").as_slice();
+            assert!(core::ptr::eq(chain, &deepest[i..]), "solve copied an ancestor suffix at {i}");
+        }
 
         let enc_frame = blaze_mem::Frame::with_reserve(2 << 20, blaze_mem::Tag::Nameres).expect("encode frame");
         let enc_erased = blaze_own::Erased::new(&enc_frame);
@@ -1441,6 +1745,19 @@ mod sizing_tests {
             bytes.len(),
             enc_frame.peak()
         );
+        #[cfg(feature = "records")]
+        {
+            use crate::names_cells::{InterfaceCell, NameCell, interface_table, mod_exports_digest, mod_names_digest, seen_by_record, seen_in, table};
+            let record = NamesRecord::open(proof);
+            let cells = table(&record, None, &[], enc_bump.alloc()).expect("cells");
+            let interface = interface_table(&record, None, enc_bump.alloc()).expect("interface");
+            for module in record.modules() {
+                let cell = NameCell::Module { module };
+                assert_eq!(seen_in(&cells, cell.key()).expect("cell"), seen_by_record(&record, None, &[], cell).expect("record"));
+                assert_eq!(seen_in(&interface, InterfaceCell::ModNames { module }.key()).expect("names"), mod_names_digest(&record, module));
+                assert_eq!(seen_in(&interface, InterfaceCell::ModExports { module }.key()).expect("exports"), mod_exports_digest(&record, module));
+            }
+        }
     }
 
     /// Modules with many macro-generated `#[macro_export]` definitions and long (>200-byte)
@@ -1478,7 +1795,7 @@ mod sizing_tests {
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve long blob crate");
         let krate = solved.first().expect("solved crate").names;
 
@@ -1539,7 +1856,7 @@ mod sizing_tests {
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve broom tree crate");
         let krate = solved.first().expect("solved crate").names;
         assert_eq!(krate.chains.len(), 1 + TRUNK + LEAVES);

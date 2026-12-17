@@ -1,0 +1,104 @@
+{
+  "crate": "blaze-tiling",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/lib.rs:167 LayoutItems<T> implements Deref to [T]. blaze-shell/src/main.rs:3032-3033 needs slice methods and coercion for the divider handles.",
+    "src/lib.rs:211 TileLayout implements Deref to TileGeometry. blaze-shell/src/main.rs:3077-3078 reads geometry fields and blaze-shell/src/lib.rs:1353 reads panes.len().",
+    "src/lib.rs:272 PaneIds implements Deref to [PaneId]. blaze-shell/src/main.rs:3184 and 3264 call iter() on active_tab_panes() snapshots."
+  ],
+  "status": "clean",
+  "wave": 7,
+  "last_pr": 4083,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Replace recursive BSP tree with iterative dense-slab storage, checked geometry/IDs, O(1) leaf counts, and safe sibling promotion",
+      "mechanism": "Replaced recursive TileNode ownership with dense split storage, parent links, and iterative traversal/teardown (eliminating stack overflow on deep trees), located focused splits first with O(1) leaf counts, repaired parent/child links on dense removal during pane close, enforced finite widened partition arithmetic with proportional nested splitting and clipped divider handles, reduced cycling deltas modulo length, validated tab IDs before signaling window close, and checked u32 ID increments against wraparound.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4062,
+      "lane": "H196",
+      "severity": "P1",
+      "summary": "Guard Stage-0 tile width rounding.",
+      "mechanism": "Require a finite width on the rounding path and clamp the biased value before converting to u32.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Remove allocator pointer addresses from deterministic Debug output",
+      "mechanism": "Removed raw allocator pointer fields from PaneIds/TileLayout Debug formatting in lib.rs so debug output has zero pointer-address nondeterminism; verified workspace signature parity and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H326",
+      "severity": "P1",
+      "summary": "Check active-tab access, cycling and split-coordinate conversions.",
+      "mechanism": "Use checked tab lookup, unsigned modular steps for signed offsets and bounded binary32 rounding for split geometry.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Audit vector ownership and production casts. No source changes required.",
+      "mechanism": "Confirmed that tiling already uses cap::Vec with LinearGuard and allocator-aware teardown. Scanned production code for numeric, char and raw-pointer casts.",
+      "files": []
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Return Result<TileLayout, AllocFailure> from TileManager::layout_in and remove allocation from TileManager::cycle_pane.",
+      "mechanism": "No legacy containers remained. Added linear DropWith to LayoutItems and TileGeometry under TileLayout's guard. Reserve panes, handles and the pending sibling stack before compute_layout and TileNode::layout_into. Added allocation-failure coverage for zoomed and full layouts. TileNode::leaves now supplies collect_leaves, cycle_pane and PaneIds::collect. Removed PaneIds' infallible Extend implementation. Reserve before constructing linear workspace tabs and before split_leaf.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P3",
+      "lane": "H399",
+      "summary": "The shell expects infallible allocation in TileManager::new, new_tab, split_focused, active_tab_panes, close_tab (also via close_pane and close_focused), layout and focus_direction. ID exhaustion retains the current selection in new_tab and split_focused.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ],
+      "blocked_by": "Multi-crate whole-port with crates/blaze-shell/src/main.rs (build_window_scene, move_alt_screen_to_new_pane, close_finished_dedicated_panes, run_palette_action, sidebar_branch_hit_stays_with_its_rendered_pane, run) and crates/blaze-shell/src/lib.rs (tiling_wm_invariants_and_scene_compositing). main.rs::collect_shell_pane_pids also calls TileNode::collect_leaves. src/tiling.rs re-exports the API and src/view.rs converts TileRect."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "BSP tree storage, workspace/tab lifecycle, and tiling geometry form a single compact #![no_std] zero-unsafe sans-IO state machine."
+  },
+  "conclusions": [
+    "Traversal and teardown use O(1) call stack independent of tree depth; dense removal repairs moved split indices (#3916).",
+    "Layout geometry validates finite viewports/gaps/ratios with widened arithmetic and non-overlapping partitions (#3916).",
+    "Zero open P0/P1 issues remain after static audit and clean adversarial diff review (#3916).",
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; removed allocator pointer addresses from Debug output (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Replace is_none_or in tiling score selection. Use map_or(true, ...) to accept the first candidate and preserve strict score comparison for subsequent candidates. Reviewed lib.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
+    "H279 Reviewed blaze-own vector, allocator and linear ownership APIs. No source changes. Static review only. No builds or tests ran.",
+    "H326 Check active-tab access, cycling and split-coordinate conversions. Static review of all six production safety rules only. No compilation or tests ran.",
+    "H345 No legacy vectors or production casts targeted by blaze_edition_as_cast remain. Static verification only. No compilation or tests ran.",
+    "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts found. No source changes required.",
+    "H399 queued Pack 1-4 FiniteF32 for validated split ratios and resize inputs pending blaze-std dependency wiring. Static inspection of callers, allocator signatures and ownership paths only. No builds, compiler checks or tests ran.",
+    "H431 reviewed #4262 statically. The sole layout_in caller propagates AllocFailure and its allocator outlives the guarded layout. The shell uses layout and passes its own Vec to collect_leaves. Only the three public Deref implementations block the edition change. No examples or other package blockers found. No source changes, builds or tests.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. The shell still borrows divider handles, geometry and pane IDs through the three Deref implementations. No additional production cast, indexing or panic sites found in the requested audit."
+  ]
+}

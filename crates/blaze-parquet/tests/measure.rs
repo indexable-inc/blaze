@@ -37,11 +37,11 @@ fn best(runs: usize, mut f: impl FnMut()) -> f64 {
 /// their record policies), for comparison: each value read in place, no page decoded.
 fn columns_bytes(values: &Values<Global>) -> usize using alloc: Alloc<'_> {
     match values {
-        Values::Bool(it) => it.len().div_ceil(8),
-        Values::I32(it) => integer_bytes(it.iter().map(|v| u64::from(v.cast_unsigned()))),
+        Values::Bool(it) => it.len() / 8 + usize::from(it.len() % 8 != 0),
+        Values::I32(it) => integer_bytes(it.iter().map(|v| u64::from(u32::from_ne_bytes(v.to_ne_bytes())))),
         Values::U16(it) => integer_bytes(it.iter().map(|v| u64::from(*v))),
         Values::U32(it) => integer_bytes(it.iter().map(|v| u64::from(*v))),
-        Values::I64(it) => integer_bytes(it.iter().map(|v| v.cast_unsigned())),
+        Values::I64(it) => integer_bytes(it.iter().map(|v| u64::from_ne_bytes(v.to_ne_bytes()))),
         Values::U64(it) => integer_bytes(it.iter().copied()),
         Values::F64(it) => integer_bytes(it.iter().map(|v| v.to_bits())),
         Values::Text(it) => string_bytes(it.iter().map(str::as_bytes)),
@@ -75,7 +75,7 @@ fn batch_columns_bytes(batch: &Batch<Global>) -> usize using alloc: Alloc<'_> {
             total += integer_bytes(offsets.iter().map(|v| u64::from(*v)));
         }
         if let Some(valid) = column.validity() {
-            total += valid.len().div_ceil(8);
+            total += valid.len() / 8 + usize::from(valid.len() % 8 != 0);
         }
     }
     total

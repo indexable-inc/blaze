@@ -46,14 +46,16 @@
 //! domain is a plain bit set ([`TableSet`](crate::TableSet), or a
 //! [`ChunkedBitSet`](crate::ChunkedBitSet) when copied and combined).
 
+#![forbid(unsafe_code)]
+
 use core::alloc::Allocator;
 use core::{any::type_name, marker::PhantomData};
 
 use blaze_int::Int;
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
 
 use crate::{
-    error::fail,
+    error::{fail, overflow},
     id::Id,
     plant::{self, Plant},
 };
@@ -70,11 +72,7 @@ pub const MOST_DOMAIN: u32 = 1 << 31;
 
 /// A set of ids `I` below a domain, in `A` (see the module): insert, remove and contains O(1), a bit and 4 bytes an id of the domain plus 4 a member.
 pub struct SparseSet<I: Id, A: Allocator> {
-    dense: Vec<u32, A>,
-    /// A bit per id of the domain: whether it is in.
-    bits: Vec<u64, A>,
-    /// The position in `dense` of each id that is in; anything for the rest.
-    pos: Vec<u32, A>,
+    storage: SparseStorage<A>,
     /// `dense[..head]` are tombstones: members taken from the front.
     head: usize,
     /// Members in.
@@ -82,23 +80,47 @@ pub struct SparseSet<I: Id, A: Allocator> {
     _id: PhantomData<fn(I) -> I>,
 }
 
+// The id brand can borrow data that expires before these integer buffers.
+struct SparseStorage<A: Allocator> {
+    alloc: A,
+    dense: Vec<u32>,
+    /// A bit per id of the domain: whether it is in.
+    bits: Vec<u64>,
+    /// The position in `dense` of each id that is in; anything for the rest.
+    pos: Vec<u32>,
+}
+
+impl<A: Allocator> Drop for SparseStorage<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        (
+            replace_linear(&mut self.dense, Vec::new()),
+            (replace_linear(&mut self.bits, Vec::new()), replace_linear(&mut self.pos, Vec::new())),
+        )
+        .drop_with(erased.handle());
+    }
+}
+
 impl<I: Id, A: Allocator + Clone> SparseSet<I, A> {
-    /// An empty set of ids below `domain` (at most [`MOST_DOMAIN`]; more is a bug and panics):
+    /// An empty set of ids below `domain` (refused above [`MOST_DOMAIN`]):
     /// `4.125 * domain` bytes zeroed now, the members' room as they come.
     #[track_caller]
     pub fn try_new_in(domain: u32, alloc: A) -> Result<SparseSet<I, A>, AllocFailure> {
         if domain > MOST_DOMAIN {
-            panic!("blaze_kit: a `{}` of {domain} ids; at most {MOST_DOMAIN}", type_name::<Self>());
+            return Err(overflow(type_name::<Self>(), 0, blaze_int::idx(domain)));
         }
         let ids = blaze_int::idx(domain);
-        let mut bits = Vec::try_with_capacity_in(ids.div_ceil(64), alloc.clone())?;
-        bits.resize(ids.div_ceil(64), 0);
-        let mut pos = Vec::try_with_capacity_in(ids, alloc.clone())?;
-        pos.resize(ids, 0);
-        Ok(SparseSet { dense: Vec::new_in(alloc), bits, pos, head: 0, live: 0, _id: PhantomData })
+        let words = ids / 64 + usize::from(ids % 64 != 0);
+        let erased = Erased::new(&alloc);
+        let bits = with alloc = erased.handle() { Vec::try_from_elem(0, words) }?;
+        let bits = LinearGuard::new(bits, |v| v.drop_with(erased.handle()));
+        let pos = with alloc = erased.handle() { Vec::try_from_elem(0, ids) }?;
+        let bits = LinearGuard::dismiss(bits);
+        let storage = SparseStorage { alloc, dense: Vec::new(), bits, pos };
+        Ok(SparseSet { storage, head: 0, live: 0, _id: PhantomData })
     }
 
-    /// [`SparseSet::try_new_in`], panicking with the refusal.
+    /// Panics on a domain above [`MOST_DOMAIN`] or allocation failure.
     #[track_caller]
     pub fn new_in(domain: u32, alloc: A) -> SparseSet<I, A> {
         match SparseSet::try_new_in(domain, alloc) {
@@ -111,7 +133,7 @@ impl<I: Id, A: Allocator + Clone> SparseSet<I, A> {
 impl<I: Id, A: Allocator> SparseSet<I, A> {
     /// The ids it can hold: `0..domain`.
     pub fn domain(&self) -> usize {
-        self.pos.len()
+        self.storage.pos.len()
     }
 
     /// Members in.
@@ -125,47 +147,49 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
 
     #[inline]
     fn bit(&self, at: usize) -> bool {
-        self.bits.get(at / 64).is_some_and(|word| word >> (at % 64) & 1 != 0)
+        self.storage.bits.get(at / 64).is_some_and(|word| word >> (at % 64) & 1 != 0)
     }
 
     #[inline]
-    fn set_bit(&mut self, at: usize, on: bool) {
-        let word = &mut self.bits[at / 64];
-        let mask = 1u64 << (at % 64);
-        if on { *word |= mask } else { *word &= !mask }
+    fn clear_bit(bits: &mut [u64], at: usize) {
+        if let Some(word) = bits.get_mut(at / 64) {
+            *word &= !(1u64 << (at % 64));
+        }
     }
 
     #[inline]
     pub fn contains(&self, id: I) -> bool {
-        self.bit(id.index())
+        self.bit(blaze_int::idx(id.to_u32()))
     }
 
-    /// Adds `id`; whether it was new. An id outside the domain is a bug and panics; refused
+    /// Adds `id`; false if already present or outside the domain. Refused
     /// with nothing changed when `dense` cannot grow.
     #[inline]
     #[track_caller]
     pub fn try_insert(&mut self, id: I) -> Result<bool, AllocFailure> {
-        let at = id.index();
-        if at >= self.pos.len() {
-            panic!("blaze_kit: id {at} is outside the domain of `{}`, {}", type_name::<Self>(), self.pos.len());
-        }
-        if self.bit(at) {
+        let raw = id.to_u32();
+        let at = blaze_int::idx(raw);
+        if at >= self.storage.pos.len() || self.bit(at) {
             return Ok(false);
         }
-        let tombs = self.dense.len() - self.live;
+        let tombs = self.storage.dense.len() - self.live;
         if tombs >= COMPACT_FROM && tombs > self.live {
             self.compact();
         }
-        self.dense.try_reserve(1)?;
-        self.set_bit(at, true);
-        // `dense` stays below `2 * MOST_DOMAIN + COMPACT_FROM`, which fits 32 bits.
-        self.pos[at] = self.dense.len().truncate_to::<u32>();
-        self.dense.push(id.to_u32());
+        let erased = Erased::new(&self.storage.alloc);
+        with alloc = erased.handle() { self.storage.dense.try_reserve(1) }?;
+        let Some(pos) = self.storage.pos.get_mut(at) else { return Ok(false) };
+        let Some(word) = self.storage.bits.get_mut(at / 64) else { return Ok(false) };
+        *word |= 1u64 << (at % 64);
+        // One id is absent, so live < 2^31. After compaction tombs <= live
+        // or tombs < 32. Either way the insertion position fits in 32 bits.
+        *pos = self.storage.dense.len().truncate_to::<u32>();
+        with alloc = erased.handle() { self.storage.dense.push(raw) };
         self.live += 1;
         Ok(true)
     }
 
-    /// [`SparseSet::try_insert`], panicking with the refusal.
+    /// Returns false for duplicates and out-of-domain ids. Panics on allocation failure.
     #[inline]
     #[track_caller]
     pub fn insert(&mut self, id: I) -> bool {
@@ -178,13 +202,14 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     /// Takes `id` out, the order of the rest kept; whether it was in.
     #[inline]
     pub fn remove(&mut self, id: I) -> bool {
-        let at = id.index();
+        let at = blaze_int::idx(id.to_u32());
         if !self.bit(at) {
             return false;
         }
-        self.set_bit(at, false);
-        let slot = blaze_int::idx(self.pos[at]);
-        self.dense[slot] = TOMB;
+        let Some(&slot) = self.storage.pos.get(at) else { return false };
+        let Some(entry) = self.storage.dense.get_mut(blaze_int::idx(slot)) else { return false };
+        *entry = TOMB;
+        Self::clear_bit(self.storage.bits.as_mut_slice(), at);
         self.taken();
         true
     }
@@ -194,7 +219,7 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     fn taken(&mut self) {
         self.live -= 1;
         if self.live == 0 {
-            self.dense.clear();
+            self.storage.dense.clear();
             self.head = 0;
         }
     }
@@ -202,12 +227,11 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     /// The oldest member out (a FIFO worklist).
     #[inline]
     pub fn pop_front(&mut self) -> Option<I> {
-        while self.head < self.dense.len() {
-            let raw = self.dense[self.head];
-            self.dense[self.head] = TOMB;
+        while let Some(entry) = self.storage.dense.get_mut(self.head) {
+            let raw = core::mem::replace(entry, TOMB);
             self.head += 1;
             if raw != TOMB {
-                self.set_bit(blaze_int::idx(raw), false);
+                Self::clear_bit(self.storage.bits.as_mut_slice(), blaze_int::idx(raw));
                 self.taken();
                 return Some(I::from_u32(raw));
             }
@@ -218,12 +242,12 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     /// The newest member out (a LIFO worklist).
     #[inline]
     pub fn pop_back(&mut self) -> Option<I> {
-        while let Some(raw) = self.dense.pop() {
-            if self.head > self.dense.len() {
-                self.head = self.dense.len();
+        while let Some(raw) = self.storage.dense.pop() {
+            if self.head > self.storage.dense.len() {
+                self.head = self.storage.dense.len();
             }
             if raw != TOMB {
-                self.set_bit(blaze_int::idx(raw), false);
+                Self::clear_bit(self.storage.bits.as_mut_slice(), blaze_int::idx(raw));
                 self.taken();
                 return Some(I::from_u32(raw));
             }
@@ -235,43 +259,43 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     /// when that is fewer words.
     #[inline]
     pub fn clear(&mut self) {
-        if self.dense.len() - self.head > self.bits.len() {
-            self.bits.iter_mut().for_each(|word| *word = 0);
+        if self.storage.dense.len() - self.head > self.storage.bits.len() {
+            self.storage.bits.iter_mut().for_each(|word| *word = 0);
         } else {
-            for k in self.head..self.dense.len() {
-                let raw = self.dense[k];
+            for &raw in self.storage.dense.iter().skip(self.head) {
                 if raw != TOMB {
-                    self.set_bit(blaze_int::idx(raw), false);
+                    Self::clear_bit(self.storage.bits.as_mut_slice(), blaze_int::idx(raw));
                 }
             }
         }
-        self.dense.clear();
+        self.storage.dense.clear();
         self.head = 0;
         self.live = 0;
     }
 
     /// The members in insertion order.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = I> + '_ {
-        self.dense[self.head..].iter().filter(|&&raw| raw != TOMB).map(|&raw| I::from_u32(raw))
+        self.storage.dense.iter().skip(self.head).filter(|&&raw| raw != TOMB).map(|&raw| I::from_u32(raw))
     }
 
     /// Squeezes the tombstones out, the order kept.
     fn compact(&mut self) {
         let mut write = 0usize;
-        let last = self.dense.len();
-        for read in self.head..last {
-            let raw = self.dense[read];
+        let pos = &mut self.storage.pos;
+        let live = self.live;
+        self.storage.dense.retain_mut(|&mut raw| {
             if raw == TOMB {
-                continue;
+                return false;
             }
-            self.dense[write] = raw;
-            let stale = plant::on(Plant::CompactKeepsStalePosition) && write + 1 == self.live;
+            let stale = plant::on(Plant::CompactKeepsStalePosition) && write + 1 == live;
             if !stale {
-                self.pos[blaze_int::idx(raw)] = write.truncate_to::<u32>();
+                if let Some(slot) = pos.get_mut(blaze_int::idx(raw)) {
+                    *slot = write.truncate_to::<u32>();
+                }
             }
             write += 1;
-        }
-        self.dense.truncate(write);
+            true
+        });
         self.head = 0;
     }
 }

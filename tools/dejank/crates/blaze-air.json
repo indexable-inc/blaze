@@ -1,0 +1,123 @@
+{
+  "crate": "blaze-air",
+  "notes": [
+    "H551 requires an operation for overflow mode queries. Entries and tables preserve method-specific traps and panic effects, with a separate panic witness display. Recognized strict methods can trap. Wrapping and overflowing division and remainder, plus saturating division, trap on zero divisors. Static review only."
+  ],
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H516",
+      "severity": "P0",
+      "summary": "Prevent stale comptime cache hits, budget bypasses and unsound arithmetic proofs.",
+      "mechanism": "Seal evaluator records and verify the invocation, transitive body digest, arena result key and nonzero fuel and depth costs. Resolve ConstType through arena.key_of. Bind proofs to the expression, operation, integer kind and target pointer width. Require matching proofs across union members and reject incompatible targets at insertion. Reject invalid widths and unsupported overflow modes.",
+      "files": [
+        "crates/blaze-air/src/consteval_host.rs",
+        "crates/blaze-air/src/checked_arith.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H516",
+      "severity": "P1",
+      "summary": "Preserve comptime error precedence and recognize only supported overflow methods.",
+      "mechanism": "Replay the body when both budgets fall short. Reject scalars in type-only evaluation before checking string lifetimes. Retain direct argument indices and distinct enum payload and discriminant errors. Match explicit overflow methods against an exact whitelist.",
+      "files": [
+        "crates/blaze-air/src/consteval_host.rs",
+        "crates/blaze-air/src/checked_arith.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H516",
+      "severity": "P1",
+      "summary": "Expose comptime evaluation and checked integer arithmetic in AIR without a build dependency.",
+      "mechanism": "Key active calls and cached type results by canonical invocation. Propagate integer intervals with a sealed proof on success and an overflow witness on failure.",
+      "files": [
+        "crates/blaze-air/Cargo.toml",
+        "crates/blaze-air/src/lib.rs",
+        "crates/blaze-air/src/consteval_host.rs",
+        "crates/blaze-air/src/checked_arith.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H483",
+      "severity": "P1",
+      "summary": "Expand all ten internal macros without changing the AIR API or record format.",
+      "mechanism": "Spell out eight ID codecs, 18 tagged enums, ten wire structs, the Stage A body and record, LIR metadata and opcode decoding. Preserve 145 wire tags, 11 body columns, 26 LIR columns, 54 opcode positions, record versions and per-column teardown.",
+      "files": [
+        "crates/blaze-air/src/lib.rs",
+        "crates/blaze-air/src/record.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H281",
+      "severity": "P1",
+      "summary": "Bind the order verification bitmap to its scratch allocator.",
+      "mechanism": "BrandedAlloc::scope ties bitmap growth and guarded release to one grant. The stack window path is unchanged.",
+      "files": [
+        "crates/blaze-air/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H307",
+      "severity": "P1",
+      "summary": "Bound AIR record validation and check wire layouts before emission.",
+      "mechanism": "Preflight and emission walk fields in declaration order. Nested records share a validation budget and use a bounded stack.",
+      "files": [
+        "crates/blaze-air/src/lib.rs",
+        "crates/blaze-air/src/record.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H374",
+      "severity": "P1",
+      "summary": "Validate and intern nominal comptime structs and enums.",
+      "mechanism": "Hash ordered fields, tagged variant payloads and discriminants with the function and argument keys. Roll back the digest row on index allocation failure.",
+      "files": [
+        "crates/blaze-air/src/comptime_type.rs",
+        "crates/blaze-air/src/lib.rs",
+        "crates/blaze-air/src/record.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H420",
+      "severity": "P1",
+      "summary": "Guard AIR wire type storage before copying the first column.",
+      "mechanism": "Remove PortableTysView::materialize. VerifiedLowering::with_tys fills a LinearGuard<PortableTys> so an unwind copying lists or const bits also releases the earlier columns. The owner path still borrows directly.",
+      "files": [
+        "crates/blaze-air/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Portable types, checked AIR bodies and Stage B record validation share one crate so consumers can read bodies without depending on the type checker."
+  },
+  "conclusions": [
+    "H235 moved typed_body and its unit tests from blaze-typeck into blaze-air.",
+    "blaze-typeck re-exports the crate as typed_body to preserve existing imports.",
+    "H281 checked LIR columns, ZIR metadata, flow masks and lowering callers. Public AIR owners and with_tys retain the existing column types and DropWith<Alloc> contract. No listed Stage-0 calls found. Static review only.",
+    "H307 limits record size, nesting and cumulative validation work. Static review only.",
+    "H374 keeps declaration order and rejects conflicting results for one call key. Source review only.",
+    "H420 static audit found no stored-allocator Vec, String or Box in lib.rs, record.rs or comptime_type.rs. AIR columns and nominal tables already use cap containers. No public signatures changed. PortableTys::{push,push_list,push_const} use fallible growth and poison verification on refusal. blaze-build/src/body_lower/types.rs consumes the existing handles and ranges.",
+    "H420 external callers block two changes. VerifiedLowering::with_tys still panics on scratch allocation failure because blaze-build/src/lower_lir.rs expects the callback result directly. encode_air_record and its LirMetaRecord::write helper use infallible blaze-format Writer operations. blaze-ladder/src/front2/borrows.rs and blaze-cli/src/engine_body_record.rs expect a buffer. Direct unwrap, expect and unchecked indexing sites are in tests.",
+    "H483 The shared record and field macros are invocations. The expansion preserves the existing production allocation failure behavior.",
+    "H483 PR #4314 static audit found no caller or ownership defect. VerifiedLowering::with_tys still borrows owned types or guards all three copied columns for blaze-build. The record writer still returns the buffer expected by blaze-ladder and blaze-cli. Existing allocation failure behavior is unchanged. No build or test ran.",
+    "H516 adds two sans-IO modules and leaves existing AIR record layouts and tags unchanged. Fix pass 1 received static review only. No builds or tests ran."
+  ],
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "VerifiedLowering::with_tys panics if scratch allocation fails while copying wire columns. Propagating failure requires updating blaze-build/src/lower_lir.rs.",
+    "encode_air_record and LirMetaRecord::write use infallible Writer operations. Returning allocation errors requires coordinated changes in blaze-ladder and blaze-cli."
+  ]
+}

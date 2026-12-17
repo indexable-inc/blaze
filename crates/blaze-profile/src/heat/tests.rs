@@ -1,15 +1,17 @@
 use blaze_own::testing::{every_failure, heap};
-use blaze_own::{BrandedAlloc, Erased, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, Erased, LinearGuard};
 
 use super::{HeatError, ParetoConfig, ParetoHotSet, WeightedPatriciaTree, WeightedSymbol};
+
+use crate::tests::ok;
 
 fn row(id: u8, weight: u64) -> WeightedSymbol {
     WeightedSymbol { symbol: [id; 32], weight }
 }
 
 fn select(weights: &[u64], config: ParetoConfig) -> ParetoHotSet<'static> {
-    let rows = weights.iter().enumerate().map(|(i, &w)| row(u8::try_from(i).unwrap(), w));
-    ParetoHotSet::from_canonical_weights(rows, config, heap().alloc()).unwrap()
+    let rows = weights.iter().enumerate().map(|(i, &w)| row(ok(u8::try_from(i), "symbol index"), w));
+    ok(ParetoHotSet::from_canonical_weights(rows, config, heap().alloc()), "ParetoHotSet::from_canonical_weights")
 }
 
 #[test]
@@ -34,7 +36,7 @@ fn shortest_prefix_at_95_percent() {
         assert_eq!(hot.is_empty(), expected == 0);
         assert!(!stats.budget_capped);
         for i in 0..weights.len() {
-            assert_eq!(hot.contains(&[u8::try_from(i).unwrap(); 32]), i < expected);
+            assert_eq!(hot.contains(&[ok(u8::try_from(i), "symbol index"); 32]), i < expected);
         }
     }
 }
@@ -85,7 +87,7 @@ fn canonical_stream_rejects_duplicate_symbols_and_invalid_ratios() {
     }
     let rows = [row(3, 0), row(2, 1), row(2, 0)];
     let hot = ParetoHotSet::from_canonical_weights(rows, ParetoConfig::DEFAULT, heap().alloc());
-    assert_eq!(hot.unwrap().as_slice(), &[[2; 32]]);
+    assert_eq!(ok(hot, "select hot set").as_slice(), &[[2; 32]]);
     for (coverage_num, coverage_den) in [(0, 1), (1, 0), (2, 1)] {
         let config = ParetoConfig { coverage_num, coverage_den, max_hot_symbols: None };
         let hot = ParetoHotSet::from_canonical_weights([row(1, 1)], config, heap().alloc());
@@ -108,16 +110,15 @@ fn check_node(tree: &WeightedPatriciaTree<'_>, node: u32, min_bit: u16) -> (u128
 }
 
 fn in_order(rows: &[WeightedSymbol], config: ParetoConfig) -> ParetoHotSet<'static> {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap().alloc(), brand);
-        let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(&alloc));
+    BrandedAlloc::scope(heap().alloc(), |alloc| {
+        let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(alloc));
         for &input in rows {
-            with alloc = heap().alloc() { tree.insert_unique(input).unwrap(); }
+            with alloc = heap().alloc() { ok(tree.insert_unique(input), "tree.insert_unique"); }
         }
         let totals = tree.root.map_or((0, 0), |node| check_node(&tree, node, 0));
-        let hot = tree.select_pareto(config, heap().alloc()).unwrap();
+        let hot = ok(tree.select_pareto(config, heap().alloc()), "tree.select_pareto");
         assert_eq!(totals.0, hot.stats().total_weight);
-        assert_eq!(usize::try_from(totals.1).unwrap(), hot.stats().positive_symbol_count);
+        assert_eq!(ok(usize::try_from(totals.1), "usize::try_from"), hot.stats().positive_symbol_count);
         hot
     })
 }
@@ -158,7 +159,7 @@ fn random_distributions_match_the_full_sort_oracle() {
             state ^= state >> 7;
             state ^= state << 17;
             let weight = if len % 2 == 0 { state % 8 } else { state };
-            *item = row(u8::try_from(i).unwrap(), weight);
+            *item = row(ok(u8::try_from(i), "symbol index"), weight);
         }
         input[0].weight |= 1;
         let hot = in_order(input, ParetoConfig::DEFAULT);
@@ -192,7 +193,7 @@ fn random_distributions_match_the_full_sort_oracle() {
 
 #[test]
 fn canonical_selection_releases_scratch_and_output_on_ordinary_drop() {
-    let points = every_failure(&heap().alloc(), |failing| -> Result<(), HeatError> {
+    let points = ok(every_failure(&heap().alloc(), |failing| -> Result<(), HeatError> {
         let erased = Erased::new(failing);
         let hot = ParetoHotSet::from_canonical_weights(
             (0..32u8).map(|id| row(id, 1)),
@@ -201,25 +202,23 @@ fn canonical_selection_releases_scratch_and_output_on_ordinary_drop() {
         )?;
         assert_eq!(hot.len(), 31);
         Ok(())
-    })
-    .expect("scratch and the selected slice must both be released");
+    }), "scratch and the selected slice must both be released");
     assert!(points > 0);
 }
 
 #[test]
 fn every_allocation_failure_preserves_the_prefix_and_releases_all_storage() {
     let base = heap().alloc();
-    let points = every_failure(&base, |failing| -> Result<(), HeatError> {
+    let points = ok(every_failure(&base, |failing| -> Result<(), HeatError> {
         let erased = Erased::new(failing);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(failing, brand);
-            let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(&alloc));
+        BrandedAlloc::scope(failing, |alloc| {
+            let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(alloc));
             for i in 0..32u8 {
                 let inserted = with alloc = erased.handle() { tree.insert_unique(row(i, 1)) };
                 if let Err(error) = inserted {
-                    assert_eq!(error, HeatError::Allocation);
+                    assert!(matches!(error, HeatError::Allocation(_)));
                     let before = select(&[1; 32][..usize::from(i)], ParetoConfig::DEFAULT);
-                    let after = tree.select_pareto(ParetoConfig::DEFAULT, base).unwrap();
+                    let after = ok(tree.select_pareto(ParetoConfig::DEFAULT, base), "tree.select_pareto");
                     assert_eq!(tree.leaves.len(), usize::from(i));
                     assert_eq!(tree.branches.len(), usize::from(i.saturating_sub(1)));
                     if let Some(root) = tree.root {
@@ -234,7 +233,6 @@ fn every_allocation_failure_preserves_the_prefix_and_releases_all_storage() {
             assert_eq!(hot.len(), 31);
             Ok(())
         })
-    })
-    .expect("all failed allocations must propagate without leaks");
+    }), "all failed allocations must propagate without leaks");
     assert!(points > 0);
 }

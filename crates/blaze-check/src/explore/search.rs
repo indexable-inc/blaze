@@ -14,8 +14,8 @@
 //!   load may read is a branch (`path.rs` `Path::branch_load`, every candidate in turn), and so
 //!   is whether a timed wait times out (`Path::branch_spurious`, both ways).
 //! - BOUNDED BY: preemptions per execution (`Builder::max_preemptions`, `CHECK_MAX_PREEMPTIONS`,
-//!   default 3, `none` for no bound; `path.rs` `Schedule::backtrack` adds no backtrack point at
-//!   a branch whose preemptions already reach the bound, and `Path::backtrack` also backtracks at
+//!   default 3, `none` for no bound; `path.rs` `Schedule::backtrack` rejects only paid switches
+//!   at the bound. Free handoffs remain eligible.  `Path::backtrack` also backtracks at
 //!   the start of the run, as loom's bounded DPOR does to cover what the bound cuts); branches per
 //!   execution (`Builder::max_branches`, `CHECK_MAX_BRANCHES`, default 10 000; past it the
 //!   execution is a finding, `path.rs` `Stuck::TooLong`); threads (`Builder::max_threads`, at
@@ -27,11 +27,10 @@
 //!   (default 0) through blaze's one SplitMix64 (`rng.rs`), each run's seed the next output of
 //!   `Rng::new(seed)` (`Builder::check`), so the same seed gives the same runs on any machine.
 //!   The steps a drop is drawn from start at 1 000 and then are the longest path so far, loads
-//!   counted too (`Builder::check`'s `steps`); a drop is drawn from `0..steps` while
-//!   `pct_choose` counts steps from 1, so a drop drawn as 0 never fires. A load reads a random
-//!   candidate and a timed wait times out one time in two (`Path::branch_load`,
+//!   counted too (`Builder::check`'s `steps`); drops use one-based step numbers. A load reads a random
+//!   candidate and an eligible wait returns spuriously one time in two (`Path::branch_load`,
 //!   `Path::branch_spurious`). Nothing says how many runs give what chance.
-//! - WEAK MEMORY: C11 (RC11, C++20 coherence) for Relaxed, Acquire, Release, AcqRel and SeqCst
+//! - WEAK MEMORY: Operational C11 histories for Relaxed, Acquire, Release, AcqRel and SeqCst
 //!   accesses and fences (`rt/memory.rs` `Runtime::load`: a load may read any store of the
 //!   location not hidden by happens-before, an earlier read, an SC fence, or for an SC load the
 //!   last SC store; `rt/memory.rs` `Runtime::store`, `rmw`, `fence`).
@@ -39,7 +38,8 @@
 //!   execution <n> (<mode> search)`, each thread with its last operation and where, `seed <s>,
 //!   schedule <trail>` and `replay it with CHECK_REPLAY=<trail>`. The trail (`path.rs`
 //!   `Path::trail`): a digit per thread branch (the thread run; `.` none), a letter per load
-//!   (`a` the newest candidate; `{n}` past `z`), `+`/`-` per timed wait. It replays exactly
+//!   (`a` the newest candidate; `{n}` past `z`), `+`/`-` per spurious wake choice, and a final `!`
+//!   if the next branch exceeded the recorded limit. It replays exactly
 //!   (`path.rs` `Path::replay`, `Mode::Replay`: one execution). The trail has no version word,
 //!   and a search that finds nothing prints nothing and returns no count of its executions.
 //!
@@ -246,13 +246,12 @@ const LN_10_UP: (u128, u128) = (2_302_585_093, 1_000_000_000);
 /// found with chance at least `1 - 10^-nines`: `ceil(n * k^(d-1) * nines * ln 10)`, since
 /// `r` runs miss with chance at most `exp(-r / (n k^(d-1)))`. At least 1; `u64::MAX` past it.
 pub fn priority_runs(threads: u32, steps: u32, depth: u32, nines: u32) -> u64 {
-    let mut space = u128::from(threads.max(1));
-    for _ in 1..depth.max(1) {
-        space = space.saturating_mul(u128::from(steps.max(1)));
-    }
+    let drops = u128::from(steps.max(1)).saturating_pow(depth.saturating_sub(1));
+    let space = u128::from(threads.max(1)).saturating_mul(drops);
     let needed = space.saturating_mul(u128::from(nines)).saturating_mul(LN_10_UP.0);
-    let needed = needed.div_ceil(LN_10_UP.1);
-    u64::try_from(needed).unwrap_or(u64::MAX).max(1)
+    // Subtract before division to round up, with a minimum of one even for zero.
+    let runs = 1 + needed.saturating_sub(1) / LN_10_UP.1;
+    u64::try_from(runs).unwrap_or(u64::MAX)
 }
 
 /// The trail of a schedule line; another form or version is refused by name.
@@ -277,14 +276,14 @@ fn parse_line(line: &str) -> Result<&str, Refused> {
 enum Plan {
     Dpor,
     Bounded(Bounded),
-    Priority { depth: usize, runs: Runs, seeds: Rng },
+    Priority { depth: u32, runs: Runs, seeds: Rng },
     Replay,
 }
 
 impl Builder {
     /// Runs `f` under `strategy` and says what it did: how many executions, and the first
-    /// finding with the line that replays it. Never panics at a finding (it panics only when
-    /// called inside a model, as [`Builder::check`] does).
+    /// finding with the line that replays it. Never panics at a finding. Nested searches
+    /// are rejected before taking the model lock.
     #[track_caller]
     pub fn search<F: Fn() + 'static>(&self, strategy: Strategy, f: F) -> Result<Searched, Refused> {
         self.search_planted(strategy, Plant::None, f)
@@ -310,14 +309,14 @@ impl Builder {
         let (plan, path) = match strategy {
             Strategy::Dpor => (Plan::Dpor, Path::new(Mode::Explore, self.max_preemptions, max)),
             Strategy::Preemption { bound } => {
-                let path = Path::replay("", max).map_err(|why| Refused::BadSchedule { why })?;
+                let path = Path::prefix("", max).map_err(|why| Refused::BadSchedule { why })?;
                 (Plan::Bounded(Bounded::new(bound, plant)), path)
             }
             Strategy::Priority { depth, runs, seed } => {
                 if depth == 0 || runs == Runs::Fixed(0) {
                     return Err(Refused::NoRuns);
                 }
-                let plan = Plan::Priority { depth: depth as usize, runs, seeds: Rng::new(seed) };
+                let plan = Plan::Priority { depth, runs, seeds: Rng::new(seed) };
                 (plan, Path::new(Mode::Explore, None, max))
             }
         };
@@ -333,19 +332,20 @@ fn drive<F: Fn() + 'static>(
     path: Path,
     f: F,
 ) -> Result<Searched, Refused> {
-    assert!(
-        !coro::inside() && rt::explorer(|rt| rt.is_none()),
-        "blaze-check: `search` called inside a model"
-    );
+    if coro::inside() || rt::explorer(|rt| rt.is_some()) {
+        return Err(Refused::BadSchedule {
+            why: String::from("blaze-check: `search` called inside a model"),
+        });
+    }
     let _one = MODELS.lock();
     // dyn: the test's closure, once per model (`coro::Job::Main`).
     let main: Rc<dyn Fn()> = Rc::new(move || {
         f();
         rt::thread_end();
     });
-    let _host = coro::Host::new();
+    let _host = coro::Host::new().map_err(|why| Refused::BadSchedule { why })?;
     // alloc: the model's coroutines, once per model
-    let mut threads: Vec<Coroutine> = Vec::with_capacity(builder.max_threads);
+    let mut threads: Vec<Coroutine> = Vec::with_capacity(builder.max_threads.min(crate::MAX_THREADS));
     // alloc: the runtime, once per model
     rt::explorer(|rt| *rt = Some(Box::new(Runtime::new(path, builder.max_threads))));
     let _uninstall = Uninstall;
@@ -367,10 +367,25 @@ fn drive<F: Fn() + 'static>(
             run_seed = seeds.next_u64();
             // The first run has no drops: it measures the threads and steps.
             let depth = if executions == 0 { 1 } else { *depth };
-            rt::explorer(|rt| schedules::priority(&mut installed(rt).path, run_seed, depth, steps));
+            rt::explorer(|rt| installed(rt).path.random(run_seed, crate::index(depth), steps));
         }
-        executions += 1;
+        executions = executions.checked_add(1).ok_or_else(|| Refused::BadSchedule {
+            why: String::from("execution counter exhausted"),
+        })?;
         let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), builder.stack_size);
+        if matches!(plan, Plan::Replay) {
+            rt::explorer(|rt| {
+                let path = &installed(rt).path;
+                if !path.replay_complete() {
+                    let why = match &found {
+                        Some(what) => format!("replay diverged at branch {}: {what}", path.pos()),
+                        None => format!("unused replay branches after branch {}", path.pos()),
+                    };
+                    return Err(Refused::BadSchedule { why });
+                }
+                Ok(())
+            })?;
+        }
         if let Some(what) = found {
             let found = rt::explorer(|rt| found_at(installed(rt), what, executions, mode, run_seed));
             return Ok(Searched { strategy, executions, priority: budget, found: Some(found) });
@@ -381,19 +396,19 @@ fn drive<F: Fn() + 'static>(
             if pos < len {
                 return Err(Refused::NotDeterministic { execution: executions, branches: pos, before: len });
             }
-            let threads_run = rt.threads.len() as u32;
+            let threads_run = u32::try_from(rt.threads.len()).unwrap_or(u32::MAX);
             match &mut plan {
                 Plan::Dpor => {
                     rt.end();
                     Ok(rt.path.step())
                 }
                 Plan::Bounded(bounded) => {
-                    bounded.absorb(&rt.path);
+                    bounded.absorb(&rt.path).map_err(|why| Refused::BadSchedule { why })?;
                     rt.end();
                     if !bounded.next() {
                         return Ok(false);
                     }
-                    rt.path = Path::replay(bounded.trail(), builder.max_branches)
+                    rt.path = Path::prefix(bounded.trail(), builder.max_branches)
                         .map_err(|why| Refused::BadSchedule { why })?;
                     Ok(true)
                 }
@@ -405,8 +420,9 @@ fn drive<F: Fn() + 'static>(
                             Runs::Fixed(runs) => runs,
                             Runs::Chance { nines, cap } => {
                                 let needed =
-                                    priority_runs(threads_run, steps, *depth as u32, nines);
-                                if needed > cap {
+                                    priority_runs(threads_run, steps, *depth, nines);
+                                // MAX is also the public estimator's overflow sentinel.
+                                if needed == u64::MAX || needed > cap {
                                     return Err(Refused::PriorityBudget { needed, cap });
                                 }
                                 needed

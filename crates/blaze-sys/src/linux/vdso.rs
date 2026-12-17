@@ -143,43 +143,50 @@ impl Vdso {
     /// read its vector.
     pub const NONE: Vdso = Vdso { clock_gettime: None };
 
-    /// This process's vDSO, its `clock_gettime` resolved: [`Vdso::NONE`] where `aux` has no
-    /// vDSO address (a kernel built without one, or a child whose facts its parent told it:
-    /// after `execve` its vDSO is at a new address the parent cannot know, so
-    /// `Aux::from_parent` carries none and the clock reads are the system call, the stated
-    /// path, until the child enters at `_start`); a `Vdso` without `clock_gettime` where the
-    /// image lacks the symbol at its version; [`VdsoError`] where the image is not what the
-    /// kernel maps.
+    /// The kernel's read-only ELF image and its checked program headers.
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub fn find(aux: &Aux) -> Result<Vdso, VdsoError> {
-        let Some(base) = aux.vdso() else { return Ok(Vdso::NONE) };
-        if base % PAGE_MIN != 0 {
+    fn image(aux: &Aux) -> Result<Option<(&[u8], Load)>, VdsoError> {
+        let Some(base) = aux.vdso() else { return Ok(None) };
+        if base == 0 || base % PAGE_MIN != 0 || base.checked_add(PAGE_MIN).is_none() {
             return Err(VdsoError::Malformed { what: "the image's address" });
         }
+        let start = core::ptr::with_exposed_provenance::<u8>(base);
         // SAFETY: `base` is this process's own `AT_SYSINFO_EHDR`: an `Aux` carries a vDSO
         // address only when made from this process's own vector (`from_entry`, `from_prctl`,
         // `from_proc`; its fields are private), where the kernel mapped the vDSO page-aligned,
         // readable, at least one page, for the process's life; nothing here unmaps it. The
         // bytes are not written while read: the image is read-only.
-        let head: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, PAGE_MIN) };
+        let head = unsafe { core::slice::from_raw_parts(start, PAGE_MIN) };
         let load = layout(head)?;
         let Ok(size) = usize::try_from(load.size) else { return Err(VdsoError::Malformed { what: "PT_LOAD's p_filesz" }) };
-        // SAFETY: the image's one `PT_LOAD` maps the file from offset 0 for `p_filesz` bytes
-        // (checked in `layout`), so `size` bytes from `base` are the kernel's mapping, read-only
-        // for the process's life, as above.
-        let image: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
+        if base.checked_add(size).is_none() {
+            return Err(VdsoError::Malformed { what: "PT_LOAD's p_filesz" });
+        }
+        // SAFETY: the kernel maps its single PT_LOAD read-only from file offset zero.
+        // layout bounds p_filesz by IMAGE_CAP (< isize::MAX), and the end cannot wrap.
+        let image = unsafe { core::slice::from_raw_parts(start, size) };
+        Ok(Some((image, load)))
+    }
+
+    /// Resolve this process's clock function. Without an address (including facts from a
+    /// parent across exec) or a matching symbol, clocks use the system call. A malformed
+    /// kernel image returns [`VdsoError`].
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn find(aux: &Aux) -> Result<Vdso, VdsoError> {
+        let Some((image, load)) = Self::image(aux)? else { return Ok(Vdso::NONE) };
         let (name, version) = CLOCK_GETTIME;
         let clock_gettime = match symbol(image, &load, name, version)? {
             None => None,
             Some(offset) => {
                 let Ok(offset) = usize::try_from(offset) else { return Err(VdsoError::Malformed { what: "the symbol's value" }) };
-                let Some(at) = base.checked_add(offset) else { return Err(VdsoError::Malformed { what: "the symbol's value" }) };
+                let at = image.as_ptr().wrapping_add(offset);
                 // SAFETY: `at` is inside the image's executable `PT_LOAD` (checked in `symbol`),
                 // the defined `STT_FUNC` the kernel exports as its `clock_gettime`, whose ABI is
                 // the C one with `clockid_t` and `struct timespec *` (vdso(7)); the code stays
                 // mapped for the process's life.
-                Some(unsafe { core::mem::transmute::<*const (), ClockGettime>(at as *const ()) })
+                Some(unsafe { core::mem::transmute::<*const (), ClockGettime>(at.cast::<()>()) })
             }
         };
         Ok(Vdso { clock_gettime })
@@ -223,10 +230,8 @@ struct Load {
 #[blaze::nopanic]
 fn bytes_at<const N: usize>(bytes: &[u8], at: u64, field: u64, what: &'static str) -> Result<[u8; N], VdsoError> {
     at.checked_add(field)
-        .and_then(|at| usize::try_from(at).ok())
-        .and_then(|at| bytes.get(at..))
-        .and_then(<[u8]>::first_chunk::<N>)
-        .copied()
+        .map(super::raw::word)
+        .and_then(|at| super::take::<N>(bytes, at))
         .ok_or(VdsoError::Malformed { what })
 }
 
@@ -266,11 +271,11 @@ fn layout(head: &[u8]) -> Result<Load, VdsoError> {
     const HEADER: &str = "the ELF header";
     let ident = bytes_at::<16>(head, 0, 0, HEADER)?;
     // `\x7fELF`, `ELFCLASS64`, this machine's byte order.
-    if ident.first_chunk::<4>() != Some(b"\x7fELF") || ident.get(4) != Some(&2) || ident.get(5) != Some(&DATA) {
+    if !ident.starts_with(b"\x7fELF") || ident.get(4) != Some(&2) || ident.get(5) != Some(&DATA) {
         return Err(VdsoError::Malformed { what: HEADER });
     }
     // `e_machine` at 18, `e_phentsize` at 54.
-    if u16_at(head, 0, 18, HEADER)? != MACHINE || u16_at(head, 0, 54, HEADER)? != PHDR_SIZE as u16 {
+    if u16_at(head, 0, 18, HEADER)? != MACHINE || u64::from(u16_at(head, 0, 54, HEADER)?) != PHDR_SIZE {
         return Err(VdsoError::Malformed { what: HEADER });
     }
     // `e_phoff` at 32, `e_phnum` at 56.
@@ -448,10 +453,9 @@ fn symbol(image: &[u8], load: &Load, name: &[u8], version: &[u8]) -> Result<Opti
     if found.syment.is_some_and(|it| it != SYM_SIZE) {
         return Err(VdsoError::Malformed { what: "DT_SYMENT" });
     }
-    let strtab = usize::try_from(strtab)
-        .ok()
-        .zip(usize::try_from(strsz).ok())
-        .and_then(|(at, size)| image.get(at..at.checked_add(size)?))
+    let at = super::raw::word(strtab);
+    let strtab = at.checked_add(super::raw::word(strsz))
+        .and_then(|end| image.get(at..end))
         .ok_or(VdsoError::Malformed { what: "DT_STRTAB" })?;
     const SYM: &str = "DT_SYMTAB";
     for index in 0..symbol_count(image, &found)? {
@@ -487,46 +491,44 @@ fn symbol(image: &[u8], load: &Load, name: &[u8], version: &[u8]) -> Result<Opti
 /// the real image. Linux; the facts by `Aux::from_proc`, the test process's source.
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{ok, some};
     use super::super::wait::{ClockId, clock_gettime, clock_gettime_vdso};
-    use super::*;
+    use super::{Aux, CLOCK_GETTIME, Load, Timespec, Vdso, layout, symbol};
 
     /// This test process's facts.
     fn own() -> Aux {
-        Aux::from_proc().unwrap()
+        ok(Aux::from_proc())
     }
 
     /// This process's vDSO image, copied.
     fn image() -> (usize, std::vec::Vec<u8>) {
-        let base = own().vdso().unwrap();
-        // SAFETY: the kernel's vDSO, as in `Vdso::find`.
-        let head = unsafe { core::slice::from_raw_parts(base as *const u8, PAGE_MIN) };
-        let load = layout(head).unwrap();
-        // SAFETY: the `PT_LOAD`'s bytes, as in `Vdso::find`.
-        (base, unsafe { core::slice::from_raw_parts(base as *const u8, load.size as usize) }.to_vec())
+        let aux = own();
+        let (image, _) = some(ok(Vdso::image(&aux)));
+        (some(aux.vdso()), image.to_vec())
     }
 
     #[test]
     fn the_kernels_clock_gettime_is_found() {
-        let vdso = Vdso::find(&own()).unwrap();
+        let vdso = ok(Vdso::find(&own()));
         assert!(vdso.has_clock_gettime());
         let (base, image) = image();
-        let load = layout(&image).unwrap();
+        let load = ok(layout(&image));
         let (name, version) = CLOCK_GETTIME;
-        let offset = symbol(&image, &load, name, version).unwrap().unwrap();
-        assert_eq!(vdso.clock_gettime_fn().map(|it| it as usize), Some(base + offset as usize));
+        let offset = some(ok(symbol(&image, &load, name, version)));
+        assert_eq!(vdso.clock_gettime_fn().map(|it| (it as *const ()).addr()), Some(base + ok(usize::try_from(offset))));
         // A version the image does not define is not found.
-        assert_eq!(symbol(&image, &load, name, b"LINUX_9.9").unwrap(), None);
-        assert_eq!(symbol(&image, &load, b"__vdso_no_such_call", version).unwrap(), None);
+        assert_eq!(ok(symbol(&image, &load, name, b"LINUX_9.9")), None);
+        assert_eq!(ok(symbol(&image, &load, b"__vdso_no_such_call", version)), None);
     }
 
     #[test]
     fn the_vdsos_clock_is_the_system_calls() {
-        let vdso = Vdso::find(&own()).unwrap();
+        let vdso = ok(Vdso::find(&own()));
         for clock in [ClockId::Monotonic, ClockId::Boottime, ClockId::Realtime] {
-            let nanos = |at: Timespec| at.sec as i128 * 1_000_000_000 + at.nsec as i128;
-            let before = nanos(clock_gettime(clock).unwrap());
-            let read = nanos(clock_gettime_vdso(&vdso, clock).unwrap());
-            let after = nanos(clock_gettime(clock).unwrap());
+            let nanos = |at: Timespec| i128::from(at.sec) * 1_000_000_000 + i128::from(at.nsec);
+            let before = nanos(ok(clock_gettime(clock)));
+            let read = nanos(ok(clock_gettime_vdso(&vdso, clock)));
+            let after = nanos(ok(clock_gettime(clock)));
             if clock != ClockId::Realtime {
                 assert!(before <= read && read <= after, "{clock:?}: {before} <= {read} <= {after}");
             }
@@ -534,9 +536,9 @@ mod tests {
             assert!((read - before).abs() < 1_000_000_000, "{clock:?}: the vDSO's read is within a second");
         }
         // Monotonic reads through the vDSO do not go back.
-        let mut last = clock_gettime_vdso(&vdso, ClockId::Monotonic).unwrap();
+        let mut last = ok(clock_gettime_vdso(&vdso, ClockId::Monotonic));
         for _ in 0..10_000 {
-            let now = clock_gettime_vdso(&vdso, ClockId::Monotonic).unwrap();
+            let now = ok(clock_gettime_vdso(&vdso, ClockId::Monotonic));
             assert!((now.sec, now.nsec) >= (last.sec, last.nsec));
             last = now;
         }
@@ -544,8 +546,8 @@ mod tests {
 
     #[test]
     fn no_vdso_is_the_system_call() {
-        let raw = clock_gettime(ClockId::Monotonic).unwrap();
-        let none = clock_gettime_vdso(&Vdso::NONE, ClockId::Monotonic).unwrap();
+        let raw = ok(clock_gettime(ClockId::Monotonic));
+        let none = ok(clock_gettime_vdso(&Vdso::NONE, ClockId::Monotonic));
         assert!((none.sec, none.nsec) >= (raw.sec, raw.nsec));
     }
 
@@ -553,20 +555,25 @@ mod tests {
     fn every_cut_of_the_image_is_refused_not_overread() {
         let (_, image) = image();
         let (name, version) = CLOCK_GETTIME;
-        let whole = layout(&image).unwrap();
+        let whole = ok(layout(&image));
+        let expected = ok(symbol(&image, &whole, name, version));
         for cut in 0..image.len() {
-            let part = image.get(..cut).unwrap();
+            let part = some(image.get(..cut));
             // A cut image either still parses (the tables lie before the cut) or is refused.
             if let Ok(load) = layout(part) {
-                let load = Load { size: (cut as u64).min(load.size), ..load };
-                let _ = symbol(part, &load, name, version);
+                let load = Load { size: super::super::raw::wide(cut).min(load.size), ..load };
+                if let Ok(found) = symbol(part, &load, name, version) {
+                    assert_eq!(found, expected);
+                }
             }
-            let _ = symbol(part, &whole, name, version);
+            if let Ok(found) = symbol(part, &whole, name, version) {
+                assert_eq!(found, expected);
+            }
         }
         // A wrong magic, class or machine is refused.
         for (at, byte) in [(0, 0u8), (4, 1), (18, 0)] {
             let mut bad = image.clone();
-            *bad.get_mut(at).unwrap() = byte;
+            *some(bad.get_mut(at)) = byte;
             assert!(layout(&bad).is_err());
         }
     }

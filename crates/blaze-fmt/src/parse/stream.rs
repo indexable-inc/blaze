@@ -6,6 +6,8 @@
 //! rust-analyzer parses with an error, or whose end falls inside one of rustc's tokens (half of
 //! a `>>`), is an error, as a fragment rustc cannot parse is.
 
+use core::cell::Cell;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use parser::{PrefixEntryPoint, Step, TopEntryPoint};
@@ -17,7 +19,7 @@ use crate::ast::tokenstream::{TokenStream, TokenTree};
 use crate::ast::{self, ThinVec};
 use crate::parse::lower::{DelimIndex, Lower};
 use crate::parse::session::ParseSess;
-use crate::span::{BytePos, Ident, Span, kw};
+use crate::span::{BytePos, Ident, Pos, Span, kw};
 
 /// What `eat`, `check` and `expect` look for: rustc's `ExpTokenPair` and `ExpKeywordPair`.
 #[derive(Clone, Copy)]
@@ -26,38 +28,12 @@ pub(crate) enum Exp {
     Kw(crate::span::Symbol),
 }
 
-/// rustc's `exp!`: the expected token or keyword of that name.
-macro_rules! exp {
-    (If) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::If)
-    };
-    (Else) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Else)
-    };
-    (Static) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Static)
-    };
-    (Ref) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Ref)
-    };
-    (Unsafe) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Unsafe)
-    };
-    (Underscore) => {
-        $crate::parse::stream::Exp::Kw($crate::span::kw::Underscore)
-    };
-    ($tok:ident) => {
-        $crate::parse::stream::Exp::Tok($crate::ast::token::TokenKind::$tok)
-    };
-}
-pub(crate) use exp;
-
 /// A macro argument that did not parse as what rustfmt tried; rustfmt cancels it and tries the
 /// next kind of argument.
 #[derive(Debug)]
 pub(crate) struct PErr {
     pub(crate) span: Span,
-    pub(crate) message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl PErr {
@@ -93,6 +69,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) psess: &'a ParseSess,
     tokens: Rc<[Token]>,
     delims: Rc<DelimIndex>,
+    // Speculative expression/type/pattern/item parses share one work limit.
+    remaining_bytes: Rc<Cell<usize>>,
     /// The index of `token` in `tokens`; `tokens.len()` at the end.
     pos: usize,
     pub(crate) token: Token,
@@ -104,11 +82,15 @@ impl<'a> Parser<'a> {
         let mut tokens = Vec::new();
         flatten(stream, &mut tokens);
         let delims = Rc::new(DelimIndex::new(stream));
+        let bytes = tokens.first().zip(tokens.last()).map_or(0, |(first, last)| {
+            BytePos(last.span.hi().0.saturating_sub(first.span.lo().0)).to_usize()
+        });
         let dummy = Token::new(TokenKind::Eof, Span::default());
         let mut parser = Parser {
             psess,
             tokens: tokens.into(),
             delims,
+            remaining_bytes: Rc::new(Cell::new(bytes.saturating_mul(64))),
             pos: 0,
             token: dummy,
             prev_token: dummy,
@@ -138,7 +120,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn look_ahead<R>(&self, dist: usize, looker: impl FnOnce(&Token) -> R) -> R {
-        looker(&self.token_at(self.pos + dist, self.token.span))
+        looker(&self.token_at(self.pos.saturating_add(dist), self.token.span))
     }
 
     pub(crate) fn check(&self, exp: Exp) -> bool {
@@ -160,7 +142,7 @@ impl<'a> Parser<'a> {
         self.eat(exp)
     }
 
-    pub(crate) fn expect(&mut self, exp: Exp) -> PResult<()> {
+    pub(crate) fn require_token(&mut self, exp: Exp) -> PResult<()> {
         if self.eat(exp) {
             Ok(())
         } else {
@@ -168,10 +150,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn err(&self, message: &'static str) -> PErr {
+    fn err(&self, message: impl Into<Cow<'static, str>>) -> PErr {
         PErr {
             span: self.token.span,
-            message,
+            message: message.into(),
         }
     }
 
@@ -190,7 +172,14 @@ impl<'a> Parser<'a> {
                 token.kind,
                 TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket
             ),
-            _ => false,
+            NonterminalKind::Block
+            | NonterminalKind::Ident
+            | NonterminalKind::Lifetime
+            | NonterminalKind::Literal
+            | NonterminalKind::Meta
+            | NonterminalKind::Path
+            | NonterminalKind::Vis
+            | NonterminalKind::Guard => false,
         }
     }
 
@@ -234,11 +223,23 @@ impl<'a> Parser<'a> {
             PrefixEntryPoint::Item,
             TopEntryPoint::MacroItems,
             |lower, root| {
-                let mut items = root.children().filter_map(ra::Item::cast);
-                match (items.next(), items.next()) {
-                    (Some(item), None) => Some(lower.item(item)),
-                    _ => None,
+                // MacroItems accepts inner attributes alongside the item.
+                // The return type cannot represent those siblings.
+                let mut item = None;
+                for child in root.children_with_tokens() {
+                    match child {
+                        syntax::NodeOrToken::Token(t)
+                            if t.kind() == syntax::SyntaxKind::WHITESPACE => {}
+                        syntax::NodeOrToken::Token(_) => return None,
+                        syntax::NodeOrToken::Node(node) => {
+                            if item.is_some() {
+                                return None;
+                            }
+                            item = Some(ra::Item::cast(node)?);
+                        }
+                    }
                 }
+                Some(lower.item(item?))
             },
         )
     }
@@ -251,71 +252,106 @@ impl<'a> Parser<'a> {
         top: TopEntryPoint,
         lower: impl FnOnce(&Lower<'_>, ra::Node<'_>) -> Option<T>,
     ) -> PResult<T> {
-        if self.token.kind == TokenKind::Eof {
+        let Some(tokens) = self.tokens.get(self.pos..) else {
+            return Err(self.err("invalid fragment cursor"));
+        };
+        if tokens.is_empty() || self.token.kind == TokenKind::Eof {
             return Err(self.err("expected a fragment, found the end"));
         }
         let lo = self.token.span.lo();
-        let end = self.tokens.last().map_or(lo, |t| t.span.hi());
-        let span = Span::with_root_ctxt(lo, end);
-        let text = self
-            .psess
-            .source_map()
-            .span_to_snippet(span)
-            .map_err(|_| self.err("a macro argument outside its file"))?;
         let edition = self.psess.edition();
         let ra_edition = edition.to_ra();
-
-        let lexed = LexedStr::new(ra_edition, &text);
-        let input = lexed.to_input(ra_edition);
-        let output = prefix.parse(&input);
-        let mut consumed = 0usize;
-        for step in output.iter() {
-            match step {
-                Step::Token { n_input_tokens, .. } => consumed += usize::from(n_input_tokens),
-                Step::FloatSplit { .. } => consumed += 1,
-                Step::Error { .. } => {
-                    return Err(self.err("a fragment rust-analyzer could not parse"));
+        let file = self.psess.span_to_file_contents(self.token.span);
+        // Lexing the whole remaining suffix for each argument is quadratic.
+        // Grow at token boundaries until the parser has real lookahead past
+        // the fragment or the window reaches the actual end of the stream.
+        let mut width = tokens.len().min(16);
+        let (text, k, prev_token) = loop {
+            let window = tokens
+                .get(..width)
+                .ok_or_else(|| self.err("invalid fragment window"))?;
+            let end = window
+                .last()
+                .ok_or_else(|| self.err("empty fragment window"))?
+                .span
+                .hi();
+            let text = file.snippet(Span::with_root_ctxt(lo, end))
+                .map_err(|cause| self.err(format!("macro argument outside its file: {cause:?}")))?;
+            let remaining = self.remaining_bytes.get().checked_sub(text.len())
+                .ok_or_else(|| self.err("macro fragment parsing budget exhausted"))?;
+            self.remaining_bytes.set(remaining);
+            let lexed = LexedStr::new(ra_edition, text);
+            let input = lexed.to_input(ra_edition);
+            let parse_prefix = |input: &parser::Input| {
+                let mut consumed = 0usize;
+                let mut failure = None;
+                for step in prefix.parse(input).iter() {
+                    match step {
+                        Step::Token { n_input_tokens, .. } => consumed += usize::from(n_input_tokens),
+                        Step::FloatSplit { .. } => consumed += 1,
+                        Step::Error { msg } => {
+                            failure.get_or_insert_with(|| msg.to_owned());
+                        }
+                        Step::Enter { .. } | Step::Exit => {}
+                    }
                 }
-                Step::Enter { .. } | Step::Exit => {}
+                // A truncated named call may reach the window boundary only
+                // on retry. Get real lookahead before reporting an error.
+                if width < tokens.len()
+                    && input.len().saturating_sub(consumed) < parser::Tokens::PAD
+                {
+                    Ok(None)
+                } else if let Some(reason) = failure {
+                    Err(reason)
+                } else {
+                    Ok(Some(consumed))
+                }
+            };
+            let parsed = parse_prefix(&input).or_else(|reason| {
+                let next = named_argument_input(&input)?;
+                parse_prefix(&next).map_err(|_| reason)
+            });
+            let Some(consumed) = parsed.map_err(|reason| self.err(reason))? else {
+                width = tokens.len().min(width.saturating_mul(2));
+                continue;
+            };
+            if consumed == 0 {
+                return Err(self.err("a fragment rust-analyzer could not parse"));
             }
-        }
-        if consumed == 0 {
-            return Err(self.err("an empty fragment"));
-        }
-        let Some(last) = (0..lexed.len())
-            .filter(|&i| !lexed.kind(i).is_trivia())
-            .nth(consumed - 1)
-        else {
-            return Err(self.err("a fragment past the end"));
+            let Some(last) = (0..lexed.len())
+                .filter(|&i| !lexed.kind(i).is_trivia())
+                .nth(consumed - 1)
+            else {
+                return Err(self.err("a fragment past the end"));
+            };
+            if let Some((i, reason)) = lexed.errors().find(|&(i, _)| i <= last) {
+                return Err(self.err(format!("fragment token {i}: {reason}")));
+            }
+            let frag_end = lexed.text_range(last).end;
+            let end_pos = lo.checked_add(frag_end)
+                .ok_or_else(|| self.err("fragment offset exceeds source map address space"))?;
+            let Some((k, token)) = window.iter().enumerate().find(|(_, t)| t.span.hi() == end_pos)
+            else {
+                return Err(self.err("a fragment ending inside a token"));
+            };
+            let fragment = text.get(..frag_end).ok_or_else(|| self.err("invalid fragment span"))?;
+            break (fragment, self.pos + k, *token);
         };
-        if lexed.errors().any(|(i, _)| i <= last) {
-            return Err(self.err("a fragment that does not lex"));
-        }
-        let frag_end = lexed.text_range(last).end;
-        let end_pos = lo + BytePos(frag_end as u32);
-        let Some(k) = self.tokens[self.pos..]
-            .iter()
-            .position(|t| t.span.hi() == end_pos)
-        else {
-            return Err(self.err("a fragment ending inside a token"));
-        };
-        let k = self.pos + k;
-
-        let parse = parse_ra(&text[..frag_end], ra_edition, top)
-            .map_err(|_| self.err("a fragment rust-analyzer could not reparse"))?;
+        let parse = parse_ra(text, ra_edition, top)
+            .map_err(|(at, reason)| self.err(format!("fragment byte {at}: {reason}")))?;
         let root = parse.root();
         if root.kind() == syntax::SyntaxKind::ERROR {
             return Err(self.err("a fragment rust-analyzer could not reparse"));
         }
         let lowering = Lower::new(lo, edition, &self.delims);
         let value = lower(&lowering, root);
-        if let Err(unsupported) = lowering.finish() {
-            let _ = unsupported;
-            return Err(self.err("a fragment blaze fmt cannot lower yet"));
-        }
+        lowering.finish().map_err(|unsupported| PErr {
+            span: unsupported.span,
+            message: Cow::Owned(unsupported.message),
+        })?;
         let value = value.ok_or_else(|| self.err("a fragment of another kind"))?;
 
-        self.prev_token = self.tokens[k];
+        self.prev_token = prev_token;
         self.pos = k + 1;
         self.token = self.token_at(self.pos, self.prev_token.span);
         Ok(value)
@@ -329,7 +365,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(ident)
             }
-            _ => Err(self.err("expected an identifier")),
+            Some(_) | None => Err(self.err("expected an identifier")),
         }
     }
 
@@ -357,7 +393,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
                 let path = self.parse_mod_path()?;
-                self.expect(exp!(CloseParen))?;
+                self.require_token(Exp::Tok(TokenKind::CloseParen))?;
                 let kind = ast::VisibilityKind::Restricted {
                     path: Box::new(path),
                     id: ast::DUMMY_NODE_ID,
@@ -379,7 +415,7 @@ impl<'a> Parser<'a> {
     fn parse_mod_path(&mut self) -> PResult<ast::Path> {
         let lo = self.token.span;
         let mut segments = ThinVec::new();
-        if self.eat(exp!(PathSep)) {
+        if self.eat(Exp::Tok(TokenKind::PathSep)) {
             segments.push(ast::PathSegment::path_root(lo.shrink_to_lo()));
         }
         loop {
@@ -390,7 +426,7 @@ impl<'a> Parser<'a> {
                 }
                 None => return Err(self.err("expected a path segment")),
             }
-            if !self.eat(exp!(PathSep)) {
+            if !self.eat(Exp::Tok(TokenKind::PathSep)) {
                 break;
             }
         }
@@ -402,10 +438,10 @@ impl<'a> Parser<'a> {
 
     /// Steps over `#[..]` or `#![..]`; rustfmt only needs to get past it.
     pub(crate) fn parse_attribute(&mut self, _: InnerAttrPolicy) -> PResult<()> {
-        if !self.eat(exp!(Pound)) {
+        if !self.eat(Exp::Tok(TokenKind::Pound)) {
             return Err(self.err("expected `#`"));
         }
-        let _ = self.eat(exp!(Bang));
+        self.eat(Exp::Tok(TokenKind::Bang));
         if self.token.kind != TokenKind::OpenBracket {
             return Err(self.err("expected `[`"));
         }
@@ -415,14 +451,14 @@ impl<'a> Parser<'a> {
 
     /// Steps over a `cfg` predicate: a path and its arguments, delimited or `= expr`.
     pub(crate) fn parse_attr_item(&mut self, _: ForceCollect) -> PResult<()> {
-        let _ = self.eat(exp!(Unsafe));
+        self.eat(Exp::Kw(kw::Unsafe));
         self.parse_mod_path()?;
         if matches!(
             self.token.kind,
             TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace
         ) {
             self.skip_delimited();
-        } else if self.eat(exp!(Eq)) {
+        } else if self.eat(Exp::Tok(TokenKind::Eq)) {
             self.parse_expr()?;
         }
         Ok(())
@@ -432,13 +468,12 @@ impl<'a> Parser<'a> {
     fn skip_delimited(&mut self) {
         let mut depth = 0usize;
         loop {
-            match self.token.kind {
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                    depth = depth.saturating_sub(1)
-                }
-                TokenKind::Eof => return,
-                _ => {}
+            if self.token.kind.open_delim().is_some() {
+                depth += 1;
+            } else if self.token.kind.close_delim().is_some() {
+                depth = depth.saturating_sub(1);
+            } else if self.token.kind == TokenKind::Eof {
+                return;
             }
             self.bump();
             if depth == 0 {
@@ -454,31 +489,29 @@ impl<'a> Parser<'a> {
             self.bump();
             return ast::MetaItemLit::from_token_lit(lit, span)
                 .map(ast::MetaItemInner::Lit)
-                .map_err(|_| self.err("a literal that does not cook"));
+                .map_err(|cause| PErr { span, message: format!("invalid literal: {cause:?}").into() });
         }
         let lo = self.token.span;
         let path = self.parse_mod_path()?;
-        let kind = if self.eat(exp!(Eq)) {
-            match self.token.kind {
-                TokenKind::Literal(lit) => {
-                    let span = self.token.span;
-                    self.bump();
-                    ast::MetaItemKind::NameValue(
-                        ast::MetaItemLit::from_token_lit(lit, span)
-                            .map_err(|_| self.err("a literal that does not cook"))?,
-                    )
-                }
-                _ => return Err(self.err("expected a literal")),
-            }
-        } else if self.eat(exp!(OpenParen)) {
+        let kind = if self.eat(Exp::Tok(TokenKind::Eq)) {
+            let TokenKind::Literal(lit) = self.token.kind else {
+                return Err(self.err("expected a literal"));
+            };
+            let span = self.token.span;
+            self.bump();
+            ast::MetaItemKind::NameValue(
+                ast::MetaItemLit::from_token_lit(lit, span)
+                    .map_err(|cause| PErr { span, message: format!("invalid literal: {cause:?}").into() })?,
+            )
+        } else if self.eat(Exp::Tok(TokenKind::OpenParen)) {
             let mut items = ThinVec::new();
             while self.token.kind != TokenKind::CloseParen {
                 items.push(self.parse_meta_item_inner()?);
-                if !self.eat(exp!(Comma)) {
+                if !self.eat(Exp::Tok(TokenKind::Comma)) {
                     break;
                 }
             }
-            self.expect(exp!(CloseParen))?;
+            self.require_token(Exp::Tok(TokenKind::CloseParen))?;
             ast::MetaItemKind::List(items)
         } else {
             ast::MetaItemKind::Word
@@ -507,6 +540,22 @@ fn flatten(stream: &TokenStream, out: &mut Vec<Token>) {
     }
 }
 
+/// Named arguments need a nonempty extension set. SCHEDULE satisfies that
+/// check without changing the meaning of calls such as `&uniq(x)`.
+fn named_argument_input(input: &parser::Input) -> Result<parser::Input, String> {
+    let mut next = parser::Input::with_capacity(input.len());
+    for word in input.words().iter().take(input.len()) {
+        let from = next.len();
+        next.extend_from_words(core::slice::from_ref(word))
+            .map_err(|cause| format!("invalid formatter token {from}: {cause:?}"))?;
+        // at_ret_effect_bang checks the bang itself. Preserve return-type macros.
+        if parser::word_kind(*word) != parser::SyntaxKind::BANG {
+            next.mark_extensions(from, parser::Extensions::SCHEDULE);
+        }
+    }
+    Ok(next)
+}
+
 /// rust-analyzer's tree of `text` parsed from `entry`, to be walked through [`Parse::root`], or
 /// the first error its lexer or parser reports, with its offset in `text`. Its validation pass is
 /// not run: what that flags (`self` inside a path, inner attributes on a block in expression
@@ -524,29 +573,103 @@ pub(crate) fn parse_ra(
         text: &'a str,
         builder: SyntaxTreeBuilder,
         error: Option<(usize, String)>,
+        parse_error: bool,
+        offset: usize,
+        depth: usize,
+        saw_root: bool,
     }
     impl parser::TreeSink for FmtSink<'_> {
         fn start_node(&mut self, kind: parser::SyntaxKind) {
+            if self.error.is_some() {
+                return;
+            }
+            if self.depth == 0 {
+                if self.saw_root {
+                    self.error = Some((self.offset, "multiple parser roots".into()));
+                    return;
+                }
+                self.saw_root = true;
+            }
+            // Even flat postfix and binary chains produce recursively owned ASTs.
+            // Bound both lowering and drop before building an over-deep tree.
+            // Opaque macro and attribute token trees are already bounded by
+            // the lexer and never recursively lowered as expressions.
+            if self.depth >= 512 && kind != parser::SyntaxKind::TOKEN_TREE {
+                self.error = Some((self.offset, "blaze fmt syntax nesting limit exceeded".into()));
+                return;
+            }
+            if super::lower::unsupported_syntax(kind) {
+                self.error = Some((self.offset, format!("unsupported syntax in blaze fmt: {kind:?}")));
+                return;
+            }
+            self.depth += 1;
             self.builder.start_node(kind);
         }
         fn finish_node(&mut self) {
-            self.builder.finish_node();
+            if self.error.is_none() {
+                let Some(depth) = self.depth.checked_sub(1) else {
+                    self.error = Some((self.offset, "unmatched parser node exit".into()));
+                    return;
+                };
+                self.depth = depth;
+                self.builder.finish_node();
+            }
         }
         fn token(&mut self, kind: parser::SyntaxKind, offset: usize, len: usize) {
-            self.builder.token(kind, &self.text[offset..offset + len]);
+            if self.error.is_some() {
+                return;
+            }
+            let end = offset.saturating_add(len);
+            let Some(text) = self.text.get(offset..end)
+                .filter(|_| self.depth != 0 && offset == self.offset)
+            else {
+                self.error = Some((self.offset, "invalid parser token range".into()));
+                return;
+            };
+            if super::lower::unsupported_syntax(kind)
+                || (kind == syntax::SyntaxKind::MUT_KW && text != "mut")
+            {
+                self.error = Some((offset, format!("unsupported syntax in blaze fmt: {kind:?}")));
+                return;
+            }
+            self.offset = end;
+            self.builder.token(kind, text);
         }
-        fn lazy(&mut self, kind: parser::SyntaxKind, _offset: usize, _len: usize) {
-            panic!("a lazy {kind:?} in a full parse")
+        fn lazy(&mut self, kind: parser::SyntaxKind, offset: usize, _len: usize) {
+            self.error.get_or_insert_with(|| (offset, format!("a lazy {kind:?} in a full parse")));
         }
         fn error(&mut self, msg: parser::Message, pos: usize) {
+            self.parse_error = true;
             self.error.get_or_insert_with(|| (pos, msg.into_owned())); // alloc: the first error, reported
         }
     }
     let input = lexed.to_input(edition);
-    let mut sink = FmtSink { text, builder: SyntaxTreeBuilder::default(), error: None };
-    entry.parse_into_tree(&input, &lexed, false, &mut sink);
+    let make_sink = || FmtSink {
+        text,
+        builder: SyntaxTreeBuilder::default(),
+        error: None,
+        parse_error: false,
+        offset: 0,
+        depth: 0,
+        saw_root: false,
+    };
+    let mut sink = make_sink();
+    let mut complete = entry.parse_into_tree(&input, &lexed, false, &mut sink);
+    // Blaze extensions can change the meaning of valid Rust return-type macros.
+    // Retry only grammar errors and keep the Rust diagnostic if both parses fail.
+    if sink.parse_error && let Some(error) = sink.error.take() {
+        let next = named_argument_input(&input).map_err(|cause| (0, cause))?;
+        sink = make_sink();
+        complete = entry.parse_into_tree(&next, &lexed, false, &mut sink);
+        if sink.parse_error {
+            return Err(error);
+        }
+    }
     match sink.error {
         Some(error) => Err(error),
+        None if !complete || !sink.saw_root || sink.offset != text.len() || sink.depth != 0 => {
+            Err((sink.offset, "incomplete parser output".into()))
+        }
         None => Ok(sink.builder.finish_view()),
     }
 }

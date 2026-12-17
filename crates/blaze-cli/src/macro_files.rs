@@ -35,7 +35,8 @@ use bstd::fs::{Dir, EntryKind, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
-use blaze_own::{FrameTexts, Vec};
+use blaze_build_script::guarded::GuardedVec;
+
 
 use crate::CliError;
 use crate::sweep::{ABSENT, Leaf, LeafKind, Listing, Plant, Rows, Stamp, Stamps, dir_stamp, listing_id, look};
@@ -86,20 +87,16 @@ fn under(dir: &str, rel: &str) -> String {
 /// whose kind the listing cannot tell is refused by name. `None` when no folder is there.
 pub(crate) fn walked<'f, #[blaze::linear] P: bstd::fs::Rights>(cx: &Cx, root: &Dir<P>, at: &str, place: InPackage, frame: &'f Frame) -> Result<Option<Listing<'f>>, CliError> {
     let arena = frame.arena();
-    let mut names: FrameTexts<'f> = FrameTexts::new();
-    let mut dirs: Vec<bool, &'f Frame> = Vec::new_in(frame);
-    if let Some(tree) = crate::source_tree::active_source_tree()
-        && !tree.has_disk_backing()
-    {
+    let mut listing = Listing::new(&arena);
+    if let Some(tree) = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing()) {
         match tree.list_dir(at) {
             crate::source_tree::Lookup::Hit(Some(entries)) => {
                 for (name, is_dir) in entries {
                     if in_package(name.as_bytes(), is_dir, place) {
-                        names.push(&arena, &name);
-                        dirs.push(is_dir);
+                        listing.try_push(&arena, &name, is_dir)?;
                     }
                 }
-                return Ok(Some(Listing { names, dirs }));
+                return Ok(Some(listing));
             }
             crate::source_tree::Lookup::Hit(None) => return Ok(None),
             crate::source_tree::Lookup::Miss => return Err(CliError::MacroFiles(MacroFilesError::Gone { at: String::from(at) })),
@@ -123,10 +120,9 @@ pub(crate) fn walked<'f, #[blaze::linear] P: bstd::fs::Rights>(cx: &Cx, root: &D
         if !in_package(name.as_bytes(), is_dir, place) {
             continue;
         }
-        names.push(&arena, name);
-        dirs.push(is_dir);
+        listing.try_push(&arena, name, is_dir)?;
     }
-    Ok(Some(Listing { names, dirs }))
+    Ok(Some(listing))
 }
 
 /// A [`LeafKind::MacroFolder`] row today: `old`'s id kept, no listing, when the folder's settled
@@ -149,10 +145,10 @@ pub(crate) fn folder_now(
         return Ok((ABSENT, None, ContentId([0; 32])));
     };
     let kept = old.filter(|old| !old.absent()).and_then(|old| old.stamp.map(|was| (was, old.id)));
-    if let (Some(now), Some((was, id))) = (stamp, kept)
-        && now == was
-    {
-        return Ok((0, Some(now), id));
+    if let (Some(now), Some((was, id))) = (stamp, kept) {
+        if now == was {
+            return Ok((0, Some(now), id));
+        }
     }
     let entries = walked(cx, root, dir, place, frame)?;
     let (flags, id) = listing_id(entries.as_ref().map(Listing::entries));
@@ -161,7 +157,7 @@ pub(crate) fn folder_now(
 
 /// Whether `path` is the folder `dir` or beneath it ("" is the checkout's root: everything).
 fn beneath(dir: &str, path: &str) -> bool {
-    dir.is_empty() || path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+    dir.is_empty() || path == dir || path.strip_prefix(dir).map_or(false, |rest| rest.starts_with('/'))
 }
 
 /// Whether the [`LeafKind::MacroFiles`] row of the crate at `dir` stands today, with no file of
@@ -182,7 +178,7 @@ pub(crate) fn proven(now: &Rows<'_>, was: &[(u8, ContentId)], dir: &str) -> bool
             continue;
         }
         own |= leaf.kind == LeafKind::MacroFolder && path == dir;
-        if leaf.state() != was[i] {
+        if was.get(i) != Some(&leaf.state()) {
             return false;
         }
     }
@@ -201,8 +197,9 @@ fn digest_bytes(hex: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut out = [0u8; 32];
-    for (k, byte) in out.iter_mut().enumerate() {
-        *byte = digit(text[2 * k])? << 4 | digit(text[2 * k + 1])?;
+    for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+        let &[hi, lo] = pair else { return None };
+        *byte = digit(hi)? << 4 | digit(lo)?;
     }
     Some(out)
 }
@@ -241,8 +238,8 @@ pub(crate) fn read_row_with_flags(
     frame: &Frame,
 ) -> Result<(), CliError> {
     let cx = cx.span("macro files: read a member proc-macro crate's files whole, each with its stamp");
-    let mut folders: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(frame);
-    let mut rel_paths: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(frame);
+    let mut folders: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(frame));
+    let mut rel_paths: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     folders.push(blaze_own::String::new_in(frame));
     while let Some(rel) = folders.pop() {
         let at = under_in(dir, rel.as_str(), frame);
@@ -326,14 +323,17 @@ pub(crate) fn copy_standing_rows(followed: &crate::sweep::Followed<'_>, dir: &st
             existing.insert((leaf.kind, to.path(leaf)));
         }
     }
-    let mut pending: Vec<(LeafKind, u8, &str, Option<Stamp>, ContentId), &Frame> = Vec::new_in(frame);
+    let mut pending = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     for leaf in from.rows.iter() {
         let path = from.path(leaf);
-        match leaf.kind {
-            LeafKind::MacroFiles if path == dir => {}
-            LeafKind::MacroFile | LeafKind::MacroFolder if beneath(dir, path) => {}
-            _ => continue,
-        }
+        let included = match leaf.kind {
+            LeafKind::MacroFiles => path == dir,
+            LeafKind::MacroFile | LeafKind::MacroFolder => beneath(dir, path),
+            LeafKind::Slot | LeafKind::Manifest | LeafKind::Listing | LeafKind::HomeListing
+            | LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat
+            | LeafKind::ScriptGit | LeafKind::DepProbes => false,
+        };
+        if !included { continue; }
         if existing.insert((leaf.kind, path)) {
             pending.push((leaf.kind, leaf.flags | crate::sweep::POST_GRAPH_MACRO, path, leaf.stamp, leaf.id));
         }
@@ -346,8 +346,8 @@ pub(crate) fn copy_standing_rows(followed: &crate::sweep::Followed<'_>, dir: &st
 
 /// All present `LeafKind::MacroFiles` rows in `rows`, sorted and deduplicated by path, for
 /// O(log N) per-closure digests ([`closure_digest`]).
-pub(crate) fn present_macro_files<'r, 'f>(rows: &'r Rows<'_>, frame: &'f Frame) -> Vec<(&'r str, ContentId), &'f Frame> {
-    let mut entries: Vec<(&'r str, ContentId), &'f Frame> = Vec::new_in(frame);
+pub(crate) fn present_macro_files<'r, 'f>(rows: &'r Rows<'_>, frame: &'f Frame) -> GuardedVec<'f, (&'r str, ContentId)> {
+    let mut entries = GuardedVec::new_in(frame.arena().alloc());
     for leaf in rows.of(LeafKind::MacroFiles) {
         if !leaf.absent() {
             entries.push((rows.path(leaf), leaf.id));
@@ -369,10 +369,10 @@ pub(crate) fn empty_closure_digest() -> ContentId {
 pub(crate) fn closure_digest(present: &[(&str, ContentId)], dirs: &[&str]) -> ContentId {
     let mut h = blaze_ids::Hasher::new(MACRO_FILES_DIGEST_DOMAIN);
     for &dir in dirs.iter() {
-        if let Ok(at) = present.binary_search_by(|(path, _)| (*path).cmp(dir))
-            && let Some((_, id)) = present.get(at)
-        {
-            h.part(dir.as_bytes()).update(&id.0);
+        if let Ok(at) = present.binary_search_by(|(path, _)| (*path).cmp(dir)) {
+            if let Some((_, id)) = present.get(at) {
+                h.part(dir.as_bytes()).update(&id.0);
+            }
         }
     }
     h.finish()
@@ -416,11 +416,9 @@ pub(crate) fn read_script_files(
         }
     }
     let script_rel = script_root.trim_start_matches("./");
-    if let Some((parent, _)) = script_rel.rsplit_once('/')
-        && !parent.is_empty()
-        && parent != "src"
-        && !parent.starts_with("src/")
-    {
+    if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|(parent, _)| {
+        !parent.is_empty() && *parent != "src" && !parent.starts_with("src/")
+    }) {
         let mut stack: std::vec::Vec<String, Global> = std::vec::Vec::new_in(Global);
         stack.push(String::from(parent));
         while let Some(dir_rel) = stack.pop() {
@@ -467,9 +465,7 @@ fn under_in<'f>(dir: &str, rel: &str, frame: &'f Frame) -> blaze_own::String<&'f
 fn digest_input(cx: &Cx, root: &Dir<bstd::fs::ReadOnly>, path: &str, bytes: &mut Bytes<'_>) -> Result<(), CliError> {
     let path = Path::new(path)?;
     bytes.clear();
-    if let Some(tree) = crate::source_tree::active_source_tree()
-        && !tree.has_disk_backing()
-    {
+    if let Some(tree) = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing()) {
         let read = tree.read_file(path.as_str(), bytes)
             .map_err(|why| CliError::MacroFiles(MacroFilesError::ReadStopped { at: String::from(path.as_str()), why }))?;
         return match read {
@@ -506,7 +502,7 @@ pub(crate) fn script_files_digest_in_dir<'f>(
     out_frame: &'f Frame,
     scratch: &Frame,
 ) -> Result<&'f str, CliError> {
-    let mut rel_paths: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
+    let mut rel_paths: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
     let mut add_path = |rel: &str| {
         let norm = rel.trim_start_matches("./");
         if !norm.is_empty() {
@@ -522,12 +518,10 @@ pub(crate) fn script_files_digest_in_dir<'f>(
         }
     }
     let script_rel = script_root.trim_start_matches("./");
-    if let Some((parent, _)) = script_rel.rsplit_once('/')
-        && !parent.is_empty()
-        && parent != "src"
-        && !parent.starts_with("src/")
-    {
-        let mut stack: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
+    if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|(parent, _)| {
+        !parent.is_empty() && *parent != "src" && !parent.starts_with("src/")
+    }) {
+        let mut stack: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
         stack.push(blaze_own::String::from_str_in(parent, scratch));
         while let Some(dir_rel) = stack.pop() {
             let at = under_in(dir, dir_rel.as_str(), scratch);
@@ -570,8 +564,8 @@ pub(crate) fn package_files_digest_in_dir<'f>(
     out_frame: &'f Frame,
     scratch: &Frame,
 ) -> Result<&'f str, CliError> {
-    let mut rel_paths: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
-    let mut folders: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
+    let mut rel_paths: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
+    let mut folders: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
     folders.push(blaze_own::String::new_in(scratch));
     while let Some(rel) = folders.pop() {
         let at = under_in(dir, rel.as_str(), scratch);
@@ -611,7 +605,11 @@ mod stamp_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CliError, ContentId, Frame, Global, GuardedVec, MacroFilesError, Path, Rows, String,
+        digest_bytes, files_hex, member_hex, package_files_digest_in_dir, read_row,
+        script_files_digest_in_dir,
+    };
 
     /// The row's id is the very digest blaze-proc-macro writes: hex out of it and back gives the
     /// same text, so `identify_files` keys by the bootstrap builder's digest.
@@ -651,11 +649,11 @@ mod tests {
         let wire_oracle = |entries: &[(&str, &[u8])]| -> String {
             let mut sorted = entries.to_vec();
             sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            let mut wire = blaze_own::Vec::new_in(h.alloc());
+            let mut wire = GuardedVec::new_in(h.alloc());
             for (p, b) in sorted {
                 wire.extend_from_slice(p.as_bytes());
                 wire.push(0);
-                wire.extend_from_slice(&(b.len() as u64).to_le_bytes());
+                wire.extend_from_slice(&u64::try_from(b.len()).expect("file length").to_le_bytes());
                 wire.extend_from_slice(b);
             }
             blaze_proc_macro::module::sha256_hex(wire.as_slice())
@@ -723,7 +721,7 @@ mod tests {
         let mut io_scratch = Frame::new(bstd::mem::Tag::Other).expect("io_scratch");
         let root_ro = root_rw.read_only();
         let h = blaze_own::testing::heap();
-        let mut digests = blaze_own::Vec::new_in(h.alloc());
+        let mut digests = GuardedVec::new_in(h.alloc());
         for i in 0..8usize {
             let dir = std::format!("pkg{i}");
             let hex = package_files_digest_in_dir(&cx, &root_ro, &dir, &out_frame, &io_scratch).expect("digest");
@@ -763,7 +761,7 @@ mod tests {
         ];
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         for &(rel, body) in entries {
-            let p = bstd::mem::format_in!(&frame, "mac/{rel}");
+            let p = blaze_own::text::format(&frame, core::format_args!("mac/{rel}"));
             root.publish(&cx, &Path::new(p.as_str()).expect("path"), bstd::fs::Content::bytes(body), bstd::fs::Durable::No)
                 .expect("write");
         }

@@ -19,15 +19,18 @@
 
 use core::marker::PhantomData;
 
-use blaze_own::cap::CompactVec;
+use blaze_own::cap::{CompactVec, Vec};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, LinearGuard, Vec as OwnVec};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, LinearGuard, swap_linear};
 
 use crate::ir::{
-    Expr, ExprId, FnContract, FuncSymId, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VcId,
+    Expr, ExprId, FnContract, FnMode, FuncSymId, IntSort, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VcId,
     VerifyError, VerifyIr,
 };
 use crate::plant::VerifyPlant;
+use crate::scratch_vec;
+use crate::rewrite::{substitute_expr, substitute_pred};
+use crate::spec::{SpecEnv, argument_domain};
 
 /// Semantic origin of a generated verification condition.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -44,6 +47,12 @@ pub enum VcKind {
     DisjointIndex { label: u32 },
     /// Non-overflow / explicit integer range obligation (`min <= expr && expr <= max`).
     Overflow { label: u32 },
+    /// The caller establishes the callee's instantiated precondition.
+    CallRequires { callee: FuncSymId, label: u32 },
+    /// The measure strictly decreases on this recursive edge.
+    RecursiveDecrease { callee: FuncSymId, label: u32 },
+    /// The measure belongs to the naturals at entry or on a recursive edge.
+    MeasureDomain { label: u32 },
     /// Explicit user `assert` obligation.
     Assertion { label: u32 },
     /// Post-borrow `&mut` prophecy resolution invariant check (Thrust PLDI '25).
@@ -61,6 +70,9 @@ impl VcKind {
             VcKind::IndexBounds { .. } => "index_bounds",
             VcKind::DisjointIndex { .. } => "disjoint_index",
             VcKind::Overflow { .. } => "overflow",
+            VcKind::CallRequires { .. } => "call_requires",
+            VcKind::RecursiveDecrease { .. } => "recursive_decrease",
+            VcKind::MeasureDomain { .. } => "measure_domain",
             VcKind::Assertion { .. } => "assertion",
             VcKind::ProphecyResolution { .. } => "prophecy_resolution",
         }
@@ -241,6 +253,22 @@ pub struct ProphecyBinding {
     pub post_invariant: PredId,
 }
 
+impl ProphecyBinding {
+    fn validate(self, ir: &VerifyIr<'_>) -> Result<(), VerifyError> {
+        ir.pred(self.post_invariant)?;
+        let owner = ir.var_info(self.owner)?;
+        for var in [self.current, self.prophecy] {
+            let info = ir.var_info(var)?;
+            if self.current == self.prophecy || !info.synthetic
+                || info.source_var != self.owner || info.sort != owner.sort
+            {
+                return Err(VerifyError::InvalidVar { var, count: ir.var_count() });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One standalone verification obligation produced by [`generate_vcs`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VcObligation {
@@ -290,6 +318,7 @@ struct PendingOb {
 }
 
 /// Generates all unbounded inductive verification conditions for `contract`.
+/// External lemma calls require [`generate_vcs_with_specs`].
 pub fn generate_vcs<'id>(
     ir: &mut VerifyIr<'id>,
     contract: &FnContract,
@@ -305,22 +334,198 @@ pub fn generate_vcs_planted<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
 ) -> Result<VcSet<'id>, VerifyError> {
-    let limits = ir.limits();
-    let mut budget = StepBudget::new(limits.max_steps);
+    let max_steps = ir.limits().max_steps;
+    generate_vcs_budgeted(ir, contract, max_steps, alloc, plant, None)
+}
+
+/// Resolve proof calls against their declarations before either solver sees the VC.
+pub fn generate_vcs_with_specs<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    env: &SpecEnv<'id>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
+    let max_steps = ir.limits().max_steps;
+    generate_vcs_budgeted(ir, contract, max_steps, alloc, NoPlant, Some(env))
+}
+
+pub(crate) fn generate_vcs_budgeted<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    max_steps: u32,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+    env: Option<&SpecEnv<'id>>,
+) -> Result<VcSet<'id>, VerifyError> {
+    let mut budget = StepBudget::new(max_steps.min(ir.limits().max_steps));
+    generate_vcs_in(ir, contract, &mut budget, alloc, plant, env)
+}
+
+fn generate_vcs_in<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    budget: &mut StepBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+    env: Option<&SpecEnv<'id>>,
+) -> Result<VcSet<'id>, VerifyError> {
+    ir.validate_contract(contract, budget)?;
+    ir.pred(contract.requires)?;
+    ir.pred(contract.ensures)?;
+    ir.stmt(contract.body)?;
     let scratch_alloc = *alloc.alloc();
 
-    let mut pending: OwnVec<PendingOb, Alloc<'_>> = OwnVec::new_in(scratch_alloc);
-    pending
-        .try_push(PendingOb { kind: VcKind::Postcondition, pred: contract.ensures })
-        .map_err(|_| VerifyError::AllocFailure)?;
+    let mut pending = scratch_vec::<PendingOb>(scratch_alloc);
+    with alloc = scratch_alloc {
+        pending.try_push(PendingOb { kind: VcKind::Postcondition, pred: contract.ensures })
+    }.map_err(|_| VerifyError::AllocFailure)?;
 
+    let mut params = scratch_vec(scratch_alloc);
+    if contract.decreases.is_some() {
+        with alloc = scratch_alloc { params.try_extend_from_slice(ir.contract_params(contract)) }
+            .map_err(|_| VerifyError::AllocFailure)?;
+    }
     let mut vc_gen = VcGen {
+        env,
+        caller: Some(*contract),
+        params: params.as_slice(),
+        decreases: contract.decreases,
+        frozen_measure: None,
         ir,
-        budget: &mut budget,
-        plant_drop_inductive: plant.has(VerifyPlant::DropLoopInductiveStep),
+        budget,
+        plant_drop_inductive: cfg!(test) && plant.has(VerifyPlant::DropLoopInductiveStep),
     };
 
-    let after = vc_gen.wp_stmt(contract.body, pending, 0, alloc)?;
+    // Freeze the caller's rank outside WP when assignment or loop havoc can
+    // change it. The callee's rank still uses the original expression template.
+    let mut pre = contract.requires;
+    if let Some(mu) = contract.decreases {
+        let mut modified = scratch_vec(scratch_alloc);
+        vc_gen.collect_modified_vars(contract.body, &mut modified, 0, scratch_alloc)?;
+        if !modified.is_empty() {
+            let mut written = false;
+            let depth = vc_gen.ir.limits().max_depth;
+            let steps = &mut *vc_gen.budget;
+            visit_exprs(vc_gen.ir, Node::Expr(mu), 0, depth, |expr, _depth| {
+                steps.step()?;
+                if let Expr::Var(var) | Expr::Len(var) = expr {
+                    written |= modified.as_slice().contains(&var);
+                }
+                Ok(())
+            })?;
+            if written {
+                let rank = vc_gen.ir.fresh_var(IntSort::Int, alloc)?;
+                let frozen = vc_gen.ir.var(rank, alloc)?;
+                let initial = vc_gen.ir.eq(frozen, mu, alloc)?;
+                pre = vc_gen.ir.and(pre, initial, alloc)?;
+                vc_gen.frozen_measure = Some(frozen);
+            }
+        }
+    }
+    vc_gen.wp_stmt(contract.body, &mut pending, 0, alloc)?;
+    vc_gen.entry_domain(&mut pending, alloc)?;
+    finish_vcs(&mut vc_gen, pending.as_slice(), Some(pre), alloc)
+}
+
+/// Prove that every direct recursive application in a spec decreases within
+/// the naturals. An ITE evaluates its condition on the incoming path, then
+/// evaluates only the selected arm. Argument expressions inherit the call path.
+pub fn generate_spec_termination_vcs<'id>(
+    ir: &mut VerifyIr<'id>,
+    def: crate::spec::SpecDef,
+    env: &crate::spec::SpecEnv<'id>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
+    let max_steps = ir.limits().max_steps;
+    generate_spec_termination_vcs_budgeted(ir, def, env, max_steps, alloc)
+}
+
+pub(crate) fn generate_spec_termination_vcs_budgeted<'id>(
+    ir: &mut VerifyIr<'id>,
+    def: crate::spec::SpecDef,
+    env: &SpecEnv<'id>,
+    max_steps: u32,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
+    if env.spec_def(def.symbol) != Some(def) {
+        return Err(VerifyError::InvalidSpecDef { func: def.symbol });
+    }
+    let limits = ir.limits();
+    let mut budget = StepBudget::new(max_steps.min(limits.max_steps));
+    // Unrelated definitions must not consume this definition's proof budget.
+    env.check_no_mutual_recursion_budgeted(ir, &[def], &mut budget, alloc)?;
+    let mut vc_gen = VcGen {
+        env: None,
+        caller: None,
+        ir,
+        budget: &mut budget,
+        params: env.spec_params(def),
+        decreases: def.decreases,
+        frozen_measure: None,
+        plant_drop_inductive: false,
+    };
+    let mut obs = scratch_vec(*alloc.alloc());
+    vc_gen.entry_domain(&mut obs, alloc)?;
+
+    let mut work = scratch_vec(*alloc.alloc());
+    with alloc = *alloc.alloc() { work.try_push((Node::Expr(def.body), 0u32, None::<PredId>)) }
+        .map_err(|_| VerifyError::AllocFailure)?;
+    while let Some((node, depth, path)) = work.pop() {
+        vc_gen.budget.step()?;
+        if depth > limits.max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: limits.max_depth });
+        }
+        let expr = match node {
+            Node::Expr(id) => Some(vc_gen.ir.expr(id)?),
+            Node::Pred(_) | Node::Args { .. } => None,
+        };
+        if let Some(Expr::Ite { cond, then_expr, else_expr }) = expr {
+            let negated = vc_gen.ir.not(cond, alloc)?;
+            let (on_true, on_false) = match path {
+                Some(guard) => (
+                    vc_gen.ir.and(guard, cond, alloc)?,
+                    vc_gen.ir.and(guard, negated, alloc)?,
+                ),
+                None => (cond, negated),
+            };
+            with alloc = *alloc.alloc() {
+                work.try_extend_from_slice(&[
+                    (Node::Expr(else_expr), depth + 1, Some(on_false)),
+                    (Node::Expr(then_expr), depth + 1, Some(on_true)),
+                    (Node::Pred(cond), depth + 1, path),
+                ])
+            }.map_err(|_| VerifyError::AllocFailure)?;
+        } else {
+            if let (Node::Expr(id), Some(Expr::App { func, args_start, args_len })) = (node, expr) {
+                if func == def.symbol {
+                    vc_gen.recursive_edge(
+                        RecursiveEdge {
+                            callee: func,
+                            args_start,
+                            args_len,
+                            label: id.0.saturating_add(1),
+                            path,
+                        },
+                        &mut obs,
+                        alloc,
+                    )?;
+                }
+            }
+            node.children(vc_gen.ir, depth, |child, level| {
+                with alloc = *alloc.alloc() { work.try_push((child, level, path)) }
+                    .map_err(|_| VerifyError::AllocFailure)
+            })?;
+        }
+    }
+    finish_vcs(&mut vc_gen, obs.as_slice(), None, alloc)
+}
+
+fn finish_vcs<'id>(
+    vc_gen: &mut VcGen<'_, 'id>,
+    after: &[PendingOb],
+    requires: Option<PredId>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
     vc_gen.check_vc_cap(after.len())?;
 
     let mut out = LinearGuard::new(CompactVec::new(), move |v: CompactVec<VcObligation>| {
@@ -330,10 +535,17 @@ pub fn generate_vcs_planted<'id>(
         .map_err(|_| VerifyError::AllocFailure)?;
 
     for (i, &ob) in after.iter().enumerate() {
-        let guarded = vc_gen.ir.implies(contract.requires, ob.pred, alloc)?;
+        vc_gen.budget.step()?;
+        let guarded = match requires {
+            Some(pre) => vc_gen.ir.implies(pre, ob.pred, alloc)?,
+            None => ob.pred,
+        };
+        let id = u32::try_from(i).map_err(|_| VerifyError::TooManyVcs {
+            count: u32::MAX, limit: vc_gen.ir.limits().max_vcs,
+        })?;
         with alloc = *alloc.alloc() {
             out.try_push(VcObligation {
-                id: VcId(u32::try_from(i).expect("VC index is bounded by max_vcs")),
+                id: VcId(id),
                 kind: ob.kind,
                 pred: guarded,
             })
@@ -342,118 +554,246 @@ pub fn generate_vcs_planted<'id>(
     }
 
     let obligations = LinearGuard::dismiss(out);
-    Ok(VcSet { _brand: PhantomData, obligations, steps_used: budget.used() })
+    Ok(VcSet { _brand: PhantomData, obligations, steps_used: vc_gen.budget.used() })
+}
+
+struct RecursiveEdge {
+    callee: FuncSymId,
+    args_start: u32,
+    args_len: u16,
+    label: u32,
+    path: Option<PredId>,
 }
 
 struct VcGen<'a, 'id> {
+    env: Option<&'a SpecEnv<'id>>,
+    caller: Option<FnContract>,
     ir: &'a mut VerifyIr<'id>,
     budget: &'a mut StepBudget,
+    params: &'a [VarId],
+    decreases: Option<ExprId>,
+    frozen_measure: Option<ExprId>,
     plant_drop_inductive: bool,
 }
 
 impl<'a, 'id> VcGen<'a, 'id> {
-    fn charge(&mut self, cost: u32) -> Result<(), VerifyError> {
-        self.budget
-            .charge(cost)
-            .map_err(|(used, limit)| VerifyError::StepBudgetExhausted { used, limit })
-    }
-
     fn check_vc_cap(&self, count: usize) -> Result<(), VerifyError> {
         let limit = self.ir.limits().max_vcs;
-        if count > usize::try_from(limit).expect("VC limit fits usize") {
-            let [b0, b1, b2, b3, ..] = count.to_le_bytes();
-            return Err(VerifyError::TooManyVcs {
-                count: u32::from_le_bytes([b0, b1, b2, b3]),
-                limit,
-            });
+        match u32::try_from(count) {
+            Ok(n) if n <= limit => Ok(()),
+            Ok(n) => Err(VerifyError::TooManyVcs { count: n, limit }),
+            Err(_) => Err(VerifyError::TooManyVcs { count: u32::MAX, limit }),
+        }
+    }
+
+    fn entry_domain(
+        &mut self,
+        obs: &mut Vec<PendingOb>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<(), VerifyError> {
+        if let Some(mu) = self.decreases {
+            self.check_vc_cap(obs.len() + 1)?;
+            let zero = self.ir.const_int(0, alloc)?;
+            let pred = self.ir.le(zero, mu, alloc)?;
+            with alloc = *alloc.alloc() {
+                obs.try_push(PendingOb { kind: VcKind::MeasureDomain { label: 0 }, pred })
+            }.map_err(|_| VerifyError::AllocFailure)?;
         }
         Ok(())
     }
 
-    fn wp_stmt<'alloc>(
+    fn recursive_edge(
+        &mut self,
+        edge: RecursiveEdge,
+        obs: &mut Vec<PendingOb>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<(), VerifyError> {
+        let RecursiveEdge { callee, args_start, args_len, label, path } = edge;
+        let mu = self.decreases.ok_or(VerifyError::MissingDecreases { func: callee })?;
+        self.check_vc_cap(obs.len() + 2)?;
+        // A caller-supplied rank could decrease even on a call with identical arguments.
+        let call_mu = substitute_expr(
+            self.ir, mu, self.params, args_start, args_len, self.budget, alloc,
+        )?;
+        let zero = self.ir.const_int(0, alloc)?;
+        let caller_mu = match self.frozen_measure {
+            Some(entry) => entry,
+            None => mu,
+        };
+        let decreases = self.ir.lt(call_mu, caller_mu, alloc)?;
+        let mut domain = self.ir.le(zero, call_mu, alloc)?;
+        // In proof bodies CallRequires already checks argument domains. A spec
+        // has no such statement, so require closure on the recursive edge here.
+        if self.caller.is_none() {
+            if let Some(valid) = argument_domain(self.ir, self.params, args_start, args_len, alloc)? {
+                domain = self.ir.and(domain, valid, alloc)?;
+            }
+        }
+        for (kind, goal) in [
+            (VcKind::RecursiveDecrease { callee, label }, decreases),
+            (VcKind::MeasureDomain { label }, domain),
+        ] {
+            let pred = match path {
+                Some(guard) => self.ir.implies(guard, goal, alloc)?,
+                None => goal,
+            };
+            with alloc = *alloc.alloc() { obs.try_push(PendingOb { kind, pred }) }
+                .map_err(|_| VerifyError::AllocFailure)?;
+        }
+        Ok(())
+    }
+
+    /// Each transformed continuation costs a step even if implication
+    /// simplifies to a constant without allocating a node.
+    fn guard_continuation(
+        &mut self,
+        obs: &mut [PendingOb],
+        guard: PredId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<(), VerifyError> {
+        for ob in obs {
+            self.budget.step()?;
+            ob.pred = self.ir.implies(guard, ob.pred, alloc)?;
+        }
+        Ok(())
+    }
+
+    // The caller guards the continuation across recursive calls. Branches and loops
+    // swap in their completed result, leaving the old storage under a local guard.
+    fn wp_stmt(
         &mut self,
         stmt_id: StmtId,
-        mut obs: OwnVec<PendingOb, Alloc<'alloc>>,
+        obs: &mut Vec<PendingOb>,
         depth: u32,
-        alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
-    ) -> Result<OwnVec<PendingOb, Alloc<'alloc>>, VerifyError> {
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<(), VerifyError> {
         let scratch_alloc = *alloc.alloc();
-        let max_depth = self.ir.limits().max_depth;
+        let max_depth = self.ir.limits().max_depth.min(crate::ir::VerifyLimits::SHIPPED.max_depth);
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        self.charge(1)?;
+        self.budget.step()?;
 
         let stmt = self.ir.stmt(stmt_id)?;
         match stmt {
-            Stmt::Nop => Ok(obs),
+            Stmt::Nop => Ok(()),
             Stmt::Seq { start, len } => {
                 // Copy statement IDs into a local scratch buffer so `self.ir` can be mutated cleanly.
-                let mut items: OwnVec<StmtId, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
-                items
-                    .try_extend_from_slice(self.ir.seq_items(start, len))
+                let mut items = scratch_vec::<StmtId>(scratch_alloc);
+                with alloc = scratch_alloc { items.try_extend_from_slice(self.ir.seq_items(start, len)) }
                     .map_err(|_| VerifyError::AllocFailure)?;
-                let mut idx = items.len();
-                while idx > 0 {
-                    idx -= 1;
-                    obs = self.wp_stmt(items[idx], obs, depth + 1, alloc)?;
+                for &item in items.as_slice().iter().rev() {
+                    self.wp_stmt(item, obs, depth + 1, alloc)?;
                 }
-                Ok(obs)
+                Ok(())
             }
             Stmt::Assign { var, expr } => {
-                let mut i = 0;
-                while i < obs.len() {
-                    let subst = self.subst_var_in_pred(obs[i].pred, var, expr, 0, alloc)?;
-                    obs[i].pred = subst;
-                    i += 1;
+                // Lemma callers instantiate the postcondition at the original
+                // arguments. Rewriting a formal would instead prove a fact
+                // about its final value.
+                if let Some(caller @ FnContract { mode: FnMode::Proof, .. }) = self.caller {
+                    if self.ir.contract_params(&caller).contains(&var) {
+                        return Err(VerifyError::InvalidVar { var, count: self.ir.var_count() });
+                    }
                 }
-                Ok(obs)
-            }
-            Stmt::Assume { pred } => {
-                let mut i = 0;
-                while i < obs.len() {
-                    obs[i].pred = self.ir.implies(pred, obs[i].pred, alloc)?;
-                    i += 1;
+                for ob in obs.as_mut_slice().iter_mut() {
+                    ob.pred = substitute_pred(
+                        self.ir, ob.pred, &[(var, expr)], self.budget, alloc,
+                    )?;
                 }
-                Ok(obs)
+                Ok(())
             }
-            Stmt::Assert { pred, label } => {
-                let mut i = 0;
-                while i < obs.len() {
-                    obs[i].pred = self.ir.implies(pred, obs[i].pred, alloc)?;
-                    i += 1;
+            Stmt::Call {
+                callee, args_start, args_len, is_recursive, label, ..
+            } => {
+                let invalid = VerifyError::InvalidSpecDef { func: callee };
+                let caller = self.caller.ok_or(invalid)?;
+                let recursive = caller.self_symbol == Some(callee);
+                if is_recursive && !recursive {
+                    return Err(invalid);
+                }
+                let (params, pre, post) = if recursive {
+                    if caller.decreases.is_none() {
+                        return Err(VerifyError::MissingDecreases { func: callee });
+                    }
+                    (self.params, caller.requires, caller.ensures)
+                } else {
+                    // A call-site postcondition is not evidence of a lemma.
+                    let env = self.env.ok_or(invalid)?;
+                    let lemma = env.lemma_contract(callee).ok_or(invalid)?;
+                    (env.lemma_params(lemma), lemma.requires, lemma.ensures)
+                };
+                let (requires, ensures) = {
+                    let args = self.ir.app_args(args_start, args_len);
+                    if params.len() != args.len() || args.len() != usize::from(args_len) {
+                        return Err(VerifyError::SubstitutionArity {
+                            params: params.len(), args: args.len(),
+                        });
+                    }
+                    let mut map = scratch_vec(scratch_alloc);
+                    for (&param, &value) in params.iter().zip(args) {
+                        with alloc = scratch_alloc { map.try_push((param, value)) }
+                            .map_err(|_| VerifyError::AllocFailure)?;
+                    }
+                    let mut pre = substitute_pred(self.ir, pre, map.as_slice(), self.budget, alloc)?;
+                    let post = substitute_pred(self.ir, post, map.as_slice(), self.budget, alloc)?;
+                    if let Some(domain) = argument_domain(self.ir, params, args_start, args_len, alloc)? {
+                        pre = self.ir.and(pre, domain, alloc)?;
+                    }
+                    (pre, post)
+                };
+                // Only the continuation may use the postcondition. Every call-site
+                // check must stand independently under the incoming path assumptions.
+                self.guard_continuation(obs.as_mut_slice(), ensures, alloc)?;
+                if recursive {
+                    self.recursive_edge(
+                        RecursiveEdge { callee, args_start, args_len, label, path: None },
+                        obs,
+                        alloc,
+                    )?;
                 }
                 self.check_vc_cap(obs.len() + 1)?;
-                obs.try_push(PendingOb { kind: VcKind::Assertion { label }, pred })
-                    .map_err(|_| VerifyError::AllocFailure)?;
-                Ok(obs)
+                with alloc = scratch_alloc {
+                    obs.try_push(PendingOb { kind: VcKind::CallRequires { callee, label }, pred: requires })
+                }.map_err(|_| VerifyError::AllocFailure)?;
+                Ok(())
+            }
+            Stmt::Assume { pred } | Stmt::Assert { pred, .. } => {
+                self.guard_continuation(obs.as_mut_slice(), pred, alloc)?;
+                let label = if let Stmt::Assert { label, .. } = stmt {
+                    label
+                } else if matches!(self.caller, Some(FnContract { mode: FnMode::Proof, .. })) {
+                    // A proof cannot export its local assumptions as a theorem.
+                    stmt_id.0
+                } else {
+                    return Ok(());
+                };
+                self.check_vc_cap(obs.len() + 1)?;
+                with alloc = scratch_alloc {
+                    obs.try_push(PendingOb { kind: VcKind::Assertion { label }, pred })
+                }.map_err(|_| VerifyError::AllocFailure)?;
+                Ok(())
             }
             Stmt::IndexCheck { idx, len, label } => {
                 let zero = self.ir.const_int(0, alloc)?;
                 let ge_zero = self.ir.le(zero, idx, alloc)?;
                 let lt_len = self.ir.lt(idx, len, alloc)?;
                 let ok = self.ir.and(ge_zero, lt_len, alloc)?;
-                let mut i = 0;
-                while i < obs.len() {
-                    obs[i].pred = self.ir.implies(ok, obs[i].pred, alloc)?;
-                    i += 1;
-                }
+                self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
                 self.check_vc_cap(obs.len() + 1)?;
-                obs.try_push(PendingOb { kind: VcKind::IndexBounds { label }, pred: ok })
-                    .map_err(|_| VerifyError::AllocFailure)?;
-                Ok(obs)
+                with alloc = scratch_alloc {
+                    obs.try_push(PendingOb { kind: VcKind::IndexBounds { label }, pred: ok })
+                }.map_err(|_| VerifyError::AllocFailure)?;
+                Ok(())
             }
             Stmt::DisjointCheck { i: lhs, j: rhs, label } => {
                 let ok = self.ir.ne(lhs, rhs, alloc)?;
-                let mut k = 0;
-                while k < obs.len() {
-                    obs[k].pred = self.ir.implies(ok, obs[k].pred, alloc)?;
-                    k += 1;
-                }
+                self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
                 self.check_vc_cap(obs.len() + 1)?;
-                obs.try_push(PendingOb { kind: VcKind::DisjointIndex { label }, pred: ok })
-                    .map_err(|_| VerifyError::AllocFailure)?;
-                Ok(obs)
+                with alloc = scratch_alloc {
+                    obs.try_push(PendingOb { kind: VcKind::DisjointIndex { label }, pred: ok })
+                }.map_err(|_| VerifyError::AllocFailure)?;
+                Ok(())
             }
             Stmt::NonOverflowCheck { expr, min, max, label } => {
                 let min_e = self.ir.const_int(min, alloc)?;
@@ -461,165 +801,172 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 let lo_ok = self.ir.le(min_e, expr, alloc)?;
                 let hi_ok = self.ir.le(expr, max_e, alloc)?;
                 let ok = self.ir.and(lo_ok, hi_ok, alloc)?;
-                let mut k = 0;
-                while k < obs.len() {
-                    obs[k].pred = self.ir.implies(ok, obs[k].pred, alloc)?;
-                    k += 1;
-                }
+                self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
                 self.check_vc_cap(obs.len() + 1)?;
-                obs.try_push(PendingOb { kind: VcKind::Overflow { label }, pred: ok })
-                    .map_err(|_| VerifyError::AllocFailure)?;
-                Ok(obs)
+                with alloc = scratch_alloc {
+                    obs.try_push(PendingOb { kind: VcKind::Overflow { label }, pred: ok })
+                }.map_err(|_| VerifyError::AllocFailure)?;
+                Ok(())
             }
             Stmt::If { cond, then_branch, else_branch } => {
-                let mut then_in: OwnVec<PendingOb, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
-                then_in
-                    .try_extend_from_slice(obs.as_slice())
+                let mut then_out = scratch_vec::<PendingOb>(scratch_alloc);
+                with alloc = scratch_alloc { then_out.try_extend_from_slice(obs.as_slice()) }
                     .map_err(|_| VerifyError::AllocFailure)?;
-                let else_in = obs;
 
-                let orig_len = then_in.len();
-                let then_out = self.wp_stmt(then_branch, then_in, depth + 1, alloc)?;
-                let else_out = self.wp_stmt(else_branch, else_in, depth + 1, alloc)?;
+                let orig_len = then_out.len();
+                self.wp_stmt(then_branch, &mut then_out, depth + 1, alloc)?;
+                self.wp_stmt(else_branch, obs, depth + 1, alloc)?;
                 let not_cond = self.ir.not(cond, alloc)?;
 
-                let mut combined: OwnVec<PendingOb, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
+                let mut combined = scratch_vec::<PendingOb>(scratch_alloc);
 
                 // Merge shared post-branch obligations without doubling VC count.
-                let mut i = 0;
-                while i < orig_len {
-                    let g_then = self.ir.implies(cond, then_out[i].pred, alloc)?;
-                    let g_else = self.ir.implies(not_cond, else_out[i].pred, alloc)?;
+                let mut then_obs = then_out.as_slice().iter();
+                let mut else_obs = obs.as_slice().iter();
+                // A short branch would silently discard a continuation if zipped.
+                for _ in 0..orig_len {
+                    self.budget.step()?;
+                    let (Some(left), Some(right)) = (then_obs.next(), else_obs.next()) else {
+                        return Err(VerifyError::InvalidStmt { stmt: stmt_id, count: self.ir.stmt_count() });
+                    };
+                    let g_then = self.ir.implies(cond, left.pred, alloc)?;
+                    let g_else = self.ir.implies(not_cond, right.pred, alloc)?;
                     let both = self.ir.and(g_then, g_else, alloc)?;
-                    combined
-                        .try_push(PendingOb { kind: then_out[i].kind, pred: both })
-                        .map_err(|_| VerifyError::AllocFailure)?;
-                    i += 1;
+                    with alloc = scratch_alloc {
+                        combined.try_push(PendingOb { kind: left.kind, pred: both })
+                    }.map_err(|_| VerifyError::AllocFailure)?;
                 }
                 // Branch-local obligations (checks/loops inside then or else).
-                let mut j = orig_len;
-                while j < then_out.len() {
+                for ob in then_obs {
+                    self.budget.step()?;
                     self.check_vc_cap(combined.len() + 1)?;
-                    let g = self.ir.implies(cond, then_out[j].pred, alloc)?;
-                    combined
-                        .try_push(PendingOb { kind: then_out[j].kind, pred: g })
+                    let g = self.ir.implies(cond, ob.pred, alloc)?;
+                    with alloc = scratch_alloc { combined.try_push(PendingOb { kind: ob.kind, pred: g }) }
                         .map_err(|_| VerifyError::AllocFailure)?;
-                    j += 1;
                 }
-                let mut k = orig_len;
-                while k < else_out.len() {
+                for ob in else_obs {
+                    self.budget.step()?;
                     self.check_vc_cap(combined.len() + 1)?;
-                    let g = self.ir.implies(not_cond, else_out[k].pred, alloc)?;
-                    combined
-                        .try_push(PendingOb { kind: else_out[k].kind, pred: g })
+                    let g = self.ir.implies(not_cond, ob.pred, alloc)?;
+                    with alloc = scratch_alloc { combined.try_push(PendingOb { kind: ob.kind, pred: g }) }
                         .map_err(|_| VerifyError::AllocFailure)?;
-                    k += 1;
                 }
-                Ok(combined)
+                swap_linear(obs, &mut *combined);
+                Ok(())
             }
             Stmt::While { invariant, cond, body } => {
+                // A loop invariant establishes partial correctness only. Without
+                // a loop rank, a diverging proof could establish any lemma.
+                if let Some(FnContract { mode: FnMode::Proof, self_symbol, .. }) = self.caller {
+                    return Err(match self_symbol {
+                        Some(func) => VerifyError::MissingDecreases { func },
+                        None => VerifyError::InvalidStmt { stmt: stmt_id, count: self.ir.stmt_count() },
+                    });
+                }
                 // 1. Collect all variables modified inside the loop body.
-                let mut modified: OwnVec<VarId, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
+                let mut modified = scratch_vec::<VarId>(scratch_alloc);
                 self.collect_modified_vars(body, &mut modified, 0, scratch_alloc)?;
 
                 // 2. Synthesize fresh havoc variables for an arbitrary iteration (`v_iter`)
-                //    and for arbitrary loop exit (`v_exit`).
-                let mut iter_map: OwnVec<(VarId, ExprId), Alloc<'alloc>> =
-                    OwnVec::new_in(scratch_alloc);
-                let mut exit_map: OwnVec<(VarId, ExprId), Alloc<'alloc>> =
-                    OwnVec::new_in(scratch_alloc);
-                let mut m = 0;
-                while m < modified.len() {
-                    let v = modified[m];
-                    let v_iter = self.ir.add_synthetic_var(v, "_iter", alloc)?;
+                //    and for arbitrary loop exit (`v_exit`). Assignment substitutes
+                //    mathematical integers without enforcing the entry sort. Only
+                //    bounds established by the invariant survive a loop back edge.
+                let mut iter_map = scratch_vec::<(VarId, ExprId)>(scratch_alloc);
+                let mut exit_map = scratch_vec::<(VarId, ExprId)>(scratch_alloc);
+                for &v in modified.as_slice() {
+                    let v_iter = self.ir.add_synthetic_var(v, IntSort::Int, "_iter", alloc)?;
                     let v_iter_e = self.ir.var(v_iter, alloc)?;
-                    iter_map.try_push((v, v_iter_e)).map_err(|_| VerifyError::AllocFailure)?;
+                    with alloc = scratch_alloc { iter_map.try_push((v, v_iter_e)) }
+                        .map_err(|_| VerifyError::AllocFailure)?;
 
-                    let v_exit = self.ir.add_synthetic_var(v, "_exit", alloc)?;
+                    let v_exit = self.ir.add_synthetic_var(v, IntSort::Int, "_exit", alloc)?;
                     let v_exit_e = self.ir.var(v_exit, alloc)?;
-                    exit_map.try_push((v, v_exit_e)).map_err(|_| VerifyError::AllocFailure)?;
-                    m += 1;
+                    with alloc = scratch_alloc { exit_map.try_push((v, v_exit_e)) }
+                        .map_err(|_| VerifyError::AllocFailure)?;
                 }
 
                 // 3. Compute WP of loop body with target invariant (inductive step + body checks).
-                let mut body_seed: OwnVec<PendingOb, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
+                let mut body_obs = scratch_vec::<PendingOb>(scratch_alloc);
                 if !self.plant_drop_inductive {
-                    body_seed
-                        .try_push(PendingOb {
+                    with alloc = scratch_alloc {
+                        body_obs.try_push(PendingOb {
                             kind: VcKind::LoopInductiveStep { loop_stmt: stmt_id },
                             pred: invariant,
                         })
-                        .map_err(|_| VerifyError::AllocFailure)?;
+                    }.map_err(|_| VerifyError::AllocFailure)?;
                 }
-                let body_obs = self.wp_stmt(body, body_seed, depth + 1, alloc)?;
+                self.wp_stmt(body, &mut body_obs, depth + 1, alloc)?;
 
                 // Build `(invariant && cond)[M := v_iter]`.
-                let inv_iter = self.subst_map_in_pred(invariant, iter_map.as_slice(), 0, alloc)?;
-                let cond_iter = self.subst_map_in_pred(cond, iter_map.as_slice(), 0, alloc)?;
+                let inv_iter =
+                    substitute_pred(self.ir, invariant, iter_map.as_slice(), self.budget, alloc)?;
+                let cond_iter =
+                    substitute_pred(self.ir, cond, iter_map.as_slice(), self.budget, alloc)?;
                 let iter_guard = self.ir.and(inv_iter, cond_iter, alloc)?;
 
                 // Build `(invariant && !cond)[M := v_exit]`.
-                let inv_exit = self.subst_map_in_pred(invariant, exit_map.as_slice(), 0, alloc)?;
-                let cond_exit = self.subst_map_in_pred(cond, exit_map.as_slice(), 0, alloc)?;
+                let inv_exit =
+                    substitute_pred(self.ir, invariant, exit_map.as_slice(), self.budget, alloc)?;
+                let cond_exit =
+                    substitute_pred(self.ir, cond, exit_map.as_slice(), self.budget, alloc)?;
                 let not_cond_exit = self.ir.not(cond_exit, alloc)?;
                 let exit_guard = self.ir.and(inv_exit, not_cond_exit, alloc)?;
 
-                let mut result: OwnVec<PendingOb, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
+                let mut result = scratch_vec::<PendingOb>(scratch_alloc);
+
+                // If merges the first obs.len() entries positionally. Preserve
+                // the continuation prefix even when one arm contains a loop.
+                for ob in obs.as_slice() {
+                    self.budget.step()?;
+                    self.check_vc_cap(result.len() + 1)?;
+                    let havoced =
+                        substitute_pred(self.ir, ob.pred, exit_map.as_slice(), self.budget, alloc)?;
+                    let guarded = self.ir.implies(exit_guard, havoced, alloc)?;
+                    with alloc = scratch_alloc { result.try_push(PendingOb { kind: ob.kind, pred: guarded }) }
+                        .map_err(|_| VerifyError::AllocFailure)?;
+                }
 
                 // (a) Loop Base Case: `pre ==> invariant` (evaluated in pre-loop state).
                 self.check_vc_cap(result.len() + 1)?;
-                result
-                    .try_push(PendingOb {
+                with alloc = scratch_alloc {
+                    result.try_push(PendingOb {
                         kind: VcKind::LoopBaseCase { loop_stmt: stmt_id },
                         pred: invariant,
                     })
-                    .map_err(|_| VerifyError::AllocFailure)?;
+                }.map_err(|_| VerifyError::AllocFailure)?;
 
                 // (b) Inductive Step & Body Safety Obligations (havoced over `M`, preserving unmodified vars).
-                let mut b = 0;
-                while b < body_obs.len() {
+                for ob in body_obs.as_slice() {
+                    self.budget.step()?;
                     self.check_vc_cap(result.len() + 1)?;
                     let havoced =
-                        self.subst_map_in_pred(body_obs[b].pred, iter_map.as_slice(), 0, alloc)?;
+                        substitute_pred(self.ir, ob.pred, iter_map.as_slice(), self.budget, alloc)?;
                     let guarded = self.ir.implies(iter_guard, havoced, alloc)?;
-                    result
-                        .try_push(PendingOb { kind: body_obs[b].kind, pred: guarded })
+                    with alloc = scratch_alloc { result.try_push(PendingOb { kind: ob.kind, pred: guarded }) }
                         .map_err(|_| VerifyError::AllocFailure)?;
-                    b += 1;
                 }
 
-                // (c) Post-Loop Obligations (`(invariant && !cond) ==> Q`, havoced over `M`).
-                let mut q = 0;
-                while q < obs.len() {
-                    self.check_vc_cap(result.len() + 1)?;
-                    let havoced =
-                        self.subst_map_in_pred(obs[q].pred, exit_map.as_slice(), 0, alloc)?;
-                    let guarded = self.ir.implies(exit_guard, havoced, alloc)?;
-                    result
-                        .try_push(PendingOb { kind: obs[q].kind, pred: guarded })
-                        .map_err(|_| VerifyError::AllocFailure)?;
-                    q += 1;
-                }
-
-                Ok(result)
+                swap_linear(obs, &mut *result);
+                Ok(())
             }
         }
     }
 
-    fn collect_modified_vars<'alloc>(
+    fn collect_modified_vars(
         &mut self,
         stmt_id: StmtId,
-        out: &mut OwnVec<VarId, Alloc<'alloc>>,
+        out: &mut Vec<VarId>,
         depth: u32,
-        scratch_alloc: Alloc<'alloc>,
+        scratch_alloc: Alloc<'_>,
     ) -> Result<(), VerifyError> {
-        let max_depth = self.ir.limits().max_depth;
+        let max_depth = self.ir.limits().max_depth.min(crate::ir::VerifyLimits::SHIPPED.max_depth);
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        self.charge(1)?;
+        self.budget.step()?;
         match self.ir.stmt(stmt_id)? {
             Stmt::Nop
+            | Stmt::Call { .. }
             | Stmt::IndexCheck { .. }
             | Stmt::DisjointCheck { .. }
             | Stmt::NonOverflowCheck { .. }
@@ -627,19 +974,16 @@ impl<'a, 'id> VcGen<'a, 'id> {
             | Stmt::Assume { .. } => Ok(()),
             Stmt::Assign { var, .. } => {
                 if !out.as_slice().contains(&var) {
-                    out.try_push(var).map_err(|_| VerifyError::AllocFailure)?;
+                    with alloc = scratch_alloc { out.try_push(var) }.map_err(|_| VerifyError::AllocFailure)?;
                 }
                 Ok(())
             }
             Stmt::Seq { start, len } => {
-                let mut items: OwnVec<StmtId, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
-                items
-                    .try_extend_from_slice(self.ir.seq_items(start, len))
+                let mut items = scratch_vec::<StmtId>(scratch_alloc);
+                with alloc = scratch_alloc { items.try_extend_from_slice(self.ir.seq_items(start, len)) }
                     .map_err(|_| VerifyError::AllocFailure)?;
-                let mut i = 0;
-                while i < items.len() {
-                    self.collect_modified_vars(items[i], out, depth + 1, scratch_alloc)?;
-                    i += 1;
+                for &item in items.as_slice() {
+                    self.collect_modified_vars(item, out, depth + 1, scratch_alloc)?;
                 }
                 Ok(())
             }
@@ -651,129 +995,6 @@ impl<'a, 'id> VcGen<'a, 'id> {
         }
     }
 
-    fn subst_var_in_pred(
-        &mut self,
-        pred: PredId,
-        var: VarId,
-        replacement: ExprId,
-        depth: u32,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<PredId, VerifyError> {
-        let pair = [(var, replacement)];
-        self.subst_map_in_pred(pred, &pair, depth, alloc)
-    }
-
-    fn subst_map_in_pred(
-        &mut self,
-        pred: PredId,
-        map: &[(VarId, ExprId)],
-        depth: u32,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<PredId, VerifyError> {
-        if map.is_empty() {
-            return Ok(pred);
-        }
-        let max_depth = self.ir.limits().max_depth;
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-        }
-        self.charge(1)?;
-        match self.ir.pred(pred)? {
-            Pred::True | Pred::False => Ok(pred),
-            Pred::Cmp { op, lhs, rhs } => {
-                let nl = self.subst_map_in_expr(lhs, map, depth + 1, alloc)?;
-                let nr = self.subst_map_in_expr(rhs, map, depth + 1, alloc)?;
-                if nl == lhs && nr == rhs { Ok(pred) } else { self.ir.cmp(op, nl, nr, alloc) }
-            }
-            Pred::Not(p) => {
-                let np = self.subst_map_in_pred(p, map, depth + 1, alloc)?;
-                if np == p { Ok(pred) } else { self.ir.not(np, alloc) }
-            }
-            Pred::And(a, b) => {
-                let na = self.subst_map_in_pred(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_pred(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(pred) } else { self.ir.and(na, nb, alloc) }
-            }
-            Pred::Or(a, b) => {
-                let na = self.subst_map_in_pred(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_pred(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(pred) } else { self.ir.or(na, nb, alloc) }
-            }
-            Pred::Implies(a, b) => {
-                let na = self.subst_map_in_pred(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_pred(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(pred) } else { self.ir.implies(na, nb, alloc) }
-            }
-        }
-    }
-
-    fn subst_map_in_expr(
-        &mut self,
-        expr: ExprId,
-        map: &[(VarId, ExprId)],
-        depth: u32,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<ExprId, VerifyError> {
-        let max_depth = self.ir.limits().max_depth;
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-        }
-        self.charge(1)?;
-        match self.ir.expr(expr)? {
-            Expr::Const(_) => Ok(expr),
-            Expr::Var(v) => {
-                let mut i = 0;
-                while i < map.len() {
-                    if map[i].0 == v {
-                        return Ok(map[i].1);
-                    }
-                    i += 1;
-                }
-                Ok(expr)
-            }
-            Expr::Len(v) => {
-                // If `v` is replaced by another variable `Expr::Var(w)`, rewrite `len(v)` to `len(w)`.
-                let mut i = 0;
-                while i < map.len() {
-                    if map[i].0 == v {
-                        if let Expr::Var(w) = self.ir.expr(map[i].1)? {
-                            return self.ir.len(w, alloc);
-                        }
-                    }
-                    i += 1;
-                }
-                Ok(expr)
-            }
-            Expr::Add(a, b) => {
-                let na = self.subst_map_in_expr(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_expr(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(expr) } else { self.ir.add(na, nb, alloc) }
-            }
-            Expr::Sub(a, b) => {
-                let na = self.subst_map_in_expr(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_expr(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(expr) } else { self.ir.sub(na, nb, alloc) }
-            }
-            Expr::Neg(a) => {
-                let na = self.subst_map_in_expr(a, map, depth + 1, alloc)?;
-                if na == a { Ok(expr) } else { self.ir.neg(na, alloc) }
-            }
-            Expr::Mul(a, b) => {
-                let na = self.subst_map_in_expr(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_expr(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(expr) } else { self.ir.mul(na, nb, alloc) }
-            }
-            Expr::App { func, arg } => {
-                let na = self.subst_map_in_expr(arg, map, depth + 1, alloc)?;
-                if na == arg { Ok(expr) } else { self.ir.app(func, na, alloc) }
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                let nl = self.subst_map_in_expr(lhs, map, depth + 1, alloc)?;
-                let nr = self.subst_map_in_expr(rhs, map, depth + 1, alloc)?;
-                if nl == lhs && nr == rhs { Ok(expr) } else { self.ir.app2(func, nl, nr, alloc) }
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -840,16 +1061,19 @@ pub(crate) fn is_const_expr(
     max_depth: u32,
 ) -> Result<bool, VerifyError> {
     let mut stack = [(expr, initial_depth); ITER_STACK_CAP];
+    let mut steps = StepBudget::new(ir.limits().max_steps);
     let mut sp = 1usize;
     while sp > 0 {
+        steps.step()?;
         sp -= 1;
-        let Some(&(cur, depth)) = stack.get(sp) else {
-            break;
-        };
+        let &(cur, depth) = stack.get(sp).ok_or(VerifyError::DepthExceeded {
+            depth: initial_depth, limit: max_depth,
+        })?;
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        let next = depth + 1;
+        let next = depth.checked_add(1)
+            .ok_or(VerifyError::DepthExceeded { depth, limit: max_depth })?;
         match ir.expr(cur)? {
             Expr::Const(_) => {}
             Expr::Neg(a) => stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?,
@@ -857,7 +1081,7 @@ pub(crate) fn is_const_expr(
                 stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
                 stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
             }
-            Expr::Var(_) | Expr::Len(_) | Expr::App { .. } | Expr::App2 { .. } => {
+            Expr::Var(_) | Expr::Len(_) | Expr::App { .. } | Expr::Ite { .. } | Expr::Bool(_) => {
                 return Ok(false);
             }
         }
@@ -870,7 +1094,21 @@ pub fn classify_pred_theory(ir: &VerifyIr<'_>, pred: PredId) -> Result<TheorySli
     let max_depth = ir.limits().max_depth;
     let mut has_nonlinear = false;
     let mut has_bv = false;
-    scan_pred_theory(ir, pred, 0, max_depth, &mut has_nonlinear, &mut has_bv)?;
+    visit_exprs(ir, Node::Pred(pred), 0, max_depth, |expr, depth| {
+        match expr {
+            Expr::Mul(a, b) => {
+                if !is_const_expr(ir, a, depth + 1, max_depth)?
+                    && !is_const_expr(ir, b, depth + 1, max_depth)?
+                {
+                    has_nonlinear = true;
+                }
+            }
+            Expr::App { func, .. } => has_bv |= is_bitvector_func_name(ir.func_name(func)),
+            Expr::Const(_) | Expr::Var(_) | Expr::Len(_) | Expr::Neg(_) | Expr::Add(..)
+            | Expr::Sub(..) | Expr::Ite { .. } | Expr::Bool(_) => {}
+        }
+        Ok(())
+    })?;
     if has_nonlinear {
         Ok(TheorySlice::NonlinearArith)
     } else if has_bv {
@@ -880,90 +1118,95 @@ pub fn classify_pred_theory(ir: &VerifyIr<'_>, pred: PredId) -> Result<TheorySli
     }
 }
 
-fn scan_pred_theory(
-    ir: &VerifyIr<'_>,
-    pred: PredId,
-    initial_depth: u32,
-    max_depth: u32,
-    has_nonlinear: &mut bool,
-    has_bv: &mut bool,
-) -> Result<(), VerifyError> {
-    let mut stack = [(pred, initial_depth); ITER_STACK_CAP];
-    let mut sp = 1usize;
-    while sp > 0 {
-        sp -= 1;
-        let Some(&(cur, depth)) = stack.get(sp) else {
-            break;
-        };
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-        }
-        let next = depth + 1;
-        match ir.pred(cur)? {
-            Pred::True | Pred::False => {}
-            Pred::Cmp { lhs, rhs, .. } => {
-                scan_expr_theory(ir, lhs, next, max_depth, has_nonlinear, has_bv)?;
-                scan_expr_theory(ir, rhs, next, max_depth, has_nonlinear, has_bv)?;
-            }
-            Pred::Not(p) => stack_push(&mut stack, &mut sp, (p, next), next, max_depth)?,
-            Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
-                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
-            }
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+enum Node {
+    Expr(ExprId),
+    Pred(PredId),
+    // Resume a wide argument list without consuming one frame per sibling.
+    Args { start: u32, len: u16 },
 }
 
-fn scan_expr_theory(
+impl Node {
+    fn children(
+        self,
+        ir: &VerifyIr<'_>,
+        depth: u32,
+        mut push: impl FnMut(Node, u32) -> Result<(), VerifyError>,
+    ) -> Result<(), VerifyError> {
+        let next = depth.checked_add(1)
+            .ok_or(VerifyError::DepthExceeded { depth, limit: ir.limits().max_depth })?;
+        match self {
+            Node::Pred(id) => match ir.pred(id)? {
+                Pred::True | Pred::False => {}
+                Pred::Cmp { lhs, rhs, .. } => {
+                    push(Node::Expr(rhs), next)?;
+                    push(Node::Expr(lhs), next)?;
+                }
+                Pred::Not(p) => push(Node::Pred(p), next)?,
+                Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
+                    push(Node::Pred(b), next)?;
+                    push(Node::Pred(a), next)?;
+                }
+            },
+            Node::Expr(id) => match ir.expr(id)? {
+                Expr::Const(_) | Expr::Var(_) | Expr::Len(_) => {}
+                Expr::Neg(a) => push(Node::Expr(a), next)?,
+                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+                    push(Node::Expr(b), next)?;
+                    push(Node::Expr(a), next)?;
+                }
+                Expr::Bool(p) => push(Node::Pred(p), next)?,
+                Expr::Ite { cond, then_expr, else_expr } => {
+                    push(Node::Expr(else_expr), next)?;
+                    push(Node::Expr(then_expr), next)?;
+                    push(Node::Pred(cond), next)?;
+                }
+                Expr::App { args_start, args_len, .. } => {
+                    if args_len > 0 {
+                        push(Node::Args { start: args_start, len: args_len }, next)?;
+                    }
+                }
+            },
+            Node::Args { start, len } => {
+                let args = ir.app_args(start, len);
+                let &arg = args.first().ok_or(VerifyError::SubstitutionArity {
+                    params: usize::from(len), args: args.len(),
+                })?;
+                if len > 1 {
+                    push(Node::Args { start: start + 1, len: len - 1 }, depth)?;
+                }
+                push(Node::Expr(arg), depth)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn visit_exprs(
     ir: &VerifyIr<'_>,
-    expr: ExprId,
+    root: Node,
     initial_depth: u32,
     max_depth: u32,
-    has_nonlinear: &mut bool,
-    has_bv: &mut bool,
+    mut visit: impl FnMut(Expr, u32) -> Result<(), VerifyError>,
 ) -> Result<(), VerifyError> {
-    let mut stack = [(expr, initial_depth); ITER_STACK_CAP];
+    let mut stack = [(root, initial_depth); ITER_STACK_CAP];
+    let mut steps = StepBudget::new(ir.limits().max_steps);
     let mut sp = 1usize;
     while sp > 0 {
+        steps.step()?;
         sp -= 1;
-        let Some(&(cur, depth)) = stack.get(sp) else {
-            break;
-        };
+        let &(node, depth) = stack.get(sp).ok_or(VerifyError::DepthExceeded {
+            depth: initial_depth, limit: max_depth,
+        })?;
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        let next = depth + 1;
-        match ir.expr(cur)? {
-            Expr::Const(_) | Expr::Var(_) | Expr::Len(_) => {}
-            Expr::Neg(a) => stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?,
-            Expr::Add(a, b) | Expr::Sub(a, b) => {
-                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
-                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
-            }
-            Expr::Mul(a, b) => {
-                let a_const = is_const_expr(ir, a, next, max_depth)?;
-                let b_const = is_const_expr(ir, b, next, max_depth)?;
-                if !a_const && !b_const {
-                    *has_nonlinear = true;
-                }
-                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
-                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
-            }
-            Expr::App { func, arg } => {
-                if is_bitvector_func_name(ir.func_name(func)) {
-                    *has_bv = true;
-                }
-                stack_push(&mut stack, &mut sp, (arg, next), next, max_depth)?;
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                if is_bitvector_func_name(ir.func_name(func)) {
-                    *has_bv = true;
-                }
-                stack_push(&mut stack, &mut sp, (rhs, next), next, max_depth)?;
-                stack_push(&mut stack, &mut sp, (lhs, next), next, max_depth)?;
-            }
+        if let Node::Expr(id) = node {
+            visit(ir.expr(id)?, depth)?;
         }
+        node.children(ir, depth, |child, level| {
+            stack_push(&mut stack, &mut sp, (child, level), level, max_depth)
+        })?;
     }
     Ok(())
 }
@@ -985,7 +1228,7 @@ pub(crate) fn unwrap_goal(ir: &VerifyIr<'_>, pred: PredId) -> Result<PredId, Ver
     let mut cur = pred;
     let mut depth = 0u32;
     while let Pred::Implies(_, rhs) = ir.pred(cur)? {
-        if depth > max_depth {
+        if depth >= max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
         cur = rhs;
@@ -1001,16 +1244,17 @@ enum ReachSym {
 }
 
 fn push_unique_sym_from(
-    syms: &mut OwnVec<ReachSym, Alloc<'_>>,
+    syms: &mut Vec<ReachSym>,
     start: usize,
     sym: ReachSym,
+    scratch: Alloc<'_>,
 ) -> Result<(), VerifyError> {
     let tail = match syms.as_slice().get(start..) {
         Some(s) => s,
         None => &[],
     };
     if !tail.contains(&sym) {
-        syms.try_push(sym).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = scratch { syms.try_push(sym) }.map_err(|_| VerifyError::AllocFailure)?;
     }
     Ok(())
 }
@@ -1027,24 +1271,30 @@ fn shares_any_sym(a: &[ReachSym], b: &[ReachSym]) -> bool {
 fn flatten_and_conjuncts(
     ir: &VerifyIr<'_>,
     pred: PredId,
-    out: &mut OwnVec<PredId, Alloc<'_>>,
+    out: &mut Vec<(PredId, u32)>,
     initial_depth: u32,
     max_depth: u32,
+    steps: &mut StepBudget,
+    scratch: Alloc<'_>,
 ) -> Result<(), VerifyError> {
-    let scratch = *out.allocator();
-    let mut stack: OwnVec<(PredId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
-    stack.try_push((pred, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
+    let mut stack = scratch_vec::<(PredId, u32)>(scratch);
+    with alloc = scratch { stack.try_push((pred, initial_depth)) }.map_err(|_| VerifyError::AllocFailure)?;
     while let Some((cur, depth)) = stack.pop() {
+        steps.step()?;
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
         match ir.pred(cur)? {
             Pred::True => {}
             Pred::And(a, b) => {
-                stack.try_push((b, depth + 1)).map_err(|_| VerifyError::AllocFailure)?;
-                stack.try_push((a, depth + 1)).map_err(|_| VerifyError::AllocFailure)?;
+                let next = depth.checked_add(1)
+                    .ok_or(VerifyError::DepthExceeded { depth, limit: max_depth })?;
+                with alloc = scratch { stack.try_push((b, next)) }.map_err(|_| VerifyError::AllocFailure)?;
+                with alloc = scratch { stack.try_push((a, next)) }.map_err(|_| VerifyError::AllocFailure)?;
             }
-            _ => out.try_push(cur).map_err(|_| VerifyError::AllocFailure)?,
+            Pred::False | Pred::Cmp { .. } | Pred::Not(_) | Pred::Or(..) | Pred::Implies(..) => {
+                with alloc = scratch { out.try_push((cur, depth)) }.map_err(|_| VerifyError::AllocFailure)?;
+            }
         }
     }
     Ok(())
@@ -1053,75 +1303,20 @@ fn flatten_and_conjuncts(
 fn collect_pred_syms(
     ir: &VerifyIr<'_>,
     pred: PredId,
-    out: &mut OwnVec<ReachSym, Alloc<'_>>,
+    out: &mut Vec<ReachSym>,
     start: usize,
     initial_depth: u32,
     max_depth: u32,
+    scratch: Alloc<'_>,
 ) -> Result<(), VerifyError> {
-    let scratch = *out.allocator();
-    let mut stack: OwnVec<(PredId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
-    stack.try_push((pred, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    visit_exprs(ir, Node::Pred(pred), initial_depth, max_depth, |expr, _depth| {
+        match expr {
+            Expr::Var(v) | Expr::Len(v) => push_unique_sym_from(out, start, ReachSym::Var(v), scratch),
+            Expr::App { func, .. } => push_unique_sym_from(out, start, ReachSym::Func(func), scratch),
+            Expr::Const(_) | Expr::Neg(_) | Expr::Add(..) | Expr::Sub(..) | Expr::Mul(..)
+            | Expr::Ite { .. } | Expr::Bool(_) => Ok(()),
         }
-        let next = depth + 1;
-        match ir.pred(cur)? {
-            Pred::True | Pred::False => {}
-            Pred::Cmp { lhs, rhs, .. } => {
-                collect_expr_syms(ir, lhs, out, start, next, max_depth)?;
-                collect_expr_syms(ir, rhs, out, start, next, max_depth)?;
-            }
-            Pred::Not(p) => {
-                stack.try_push((p, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-            Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-                stack.try_push((b, next)).map_err(|_| VerifyError::AllocFailure)?;
-                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_expr_syms(
-    ir: &VerifyIr<'_>,
-    expr: ExprId,
-    out: &mut OwnVec<ReachSym, Alloc<'_>>,
-    start: usize,
-    initial_depth: u32,
-    max_depth: u32,
-) -> Result<(), VerifyError> {
-    let scratch = *out.allocator();
-    let mut stack: OwnVec<(ExprId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
-    stack.try_push((expr, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-        }
-        let next = depth + 1;
-        match ir.expr(cur)? {
-            Expr::Const(_) => {}
-            Expr::Var(v) | Expr::Len(v) => push_unique_sym_from(out, start, ReachSym::Var(v))?,
-            Expr::Neg(a) => {
-                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
-                stack.try_push((b, next)).map_err(|_| VerifyError::AllocFailure)?;
-                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-            Expr::App { func, arg } => {
-                push_unique_sym_from(out, start, ReachSym::Func(func))?;
-                stack.try_push((arg, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                push_unique_sym_from(out, start, ReachSym::Func(func))?;
-                stack.try_push((rhs, next)).map_err(|_| VerifyError::AllocFailure)?;
-                stack.try_push((lhs, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-        }
-    }
-    Ok(())
+    })
 }
 
 /// Decomposes `pred` into `(assumptions ==> goal)`, classifies `goal`'s [`TheorySlice`],
@@ -1147,15 +1342,19 @@ pub fn prune_context_for_slice<'id>(
 ) -> Result<PrunedObligation<'id>, VerifyError> {
     let max_depth = ir.limits().max_depth;
     let scratch = *alloc.alloc();
-    let mut all_assumptions: OwnVec<PredId, Alloc<'_>> = OwnVec::new_in(scratch);
+    // Flattening must not reset the depth allowance of a nested hypothesis.
+    let mut all_assumptions = scratch_vec::<(PredId, u32)>(scratch);
+    // A chain of implications and the subsequent reachability fixpoint
+    // share a single allowance, including passes that discover no symbols.
+    let mut steps = StepBudget::new(ir.limits().max_steps);
 
     let mut cur = pred;
     let mut depth = 0u32;
     while let Pred::Implies(lhs, rhs) = ir.pred(cur)? {
-        if depth > max_depth {
+        if depth >= max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        flatten_and_conjuncts(ir, lhs, &mut all_assumptions, depth + 1, max_depth)?;
+        flatten_and_conjuncts(ir, lhs, &mut all_assumptions, depth + 1, max_depth, &mut steps, scratch)?;
         cur = rhs;
         depth += 1;
     }
@@ -1163,6 +1362,8 @@ pub fn prune_context_for_slice<'id>(
 
     let m = all_assumptions.len();
     if m == 0 {
+        // Even an empty context can have a goal below stripped implications.
+        visit_exprs(ir, Node::Pred(goal), depth, max_depth, |_, _| Ok(()))?;
         return Ok(PrunedObligation {
             _brand: PhantomData,
             kept_assumptions: CompactVec::new(),
@@ -1173,34 +1374,34 @@ pub fn prune_context_for_slice<'id>(
     }
 
     // Seed reachable symbols from the goal formula.
-    let mut reachable: OwnVec<ReachSym, Alloc<'_>> = OwnVec::new_in(scratch);
-    collect_pred_syms(ir, goal, &mut reachable, 0, 0, max_depth)?;
+    let mut reachable = scratch_vec::<ReachSym>(scratch);
+    collect_pred_syms(ir, goal, &mut reachable, 0, depth, max_depth, scratch)?;
     let goal_is_ground = reachable.is_empty();
 
     // Collect symbol spans and theory eligibility for every assumption conjunct.
-    let mut hyp_syms: OwnVec<ReachSym, Alloc<'_>> = OwnVec::new_in(scratch);
-    let mut hyp_spans: OwnVec<(usize, usize), Alloc<'_>> = OwnVec::new_in(scratch);
-    let mut eligible: OwnVec<u8, Alloc<'_>> = OwnVec::new_in(scratch);
-    let mut kept_flags: OwnVec<u8, Alloc<'_>> = OwnVec::new_in(scratch);
-    hyp_spans.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
-    eligible.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
-    kept_flags.try_reserve(m).map_err(|_| VerifyError::AllocFailure)?;
+    let mut hyp_syms = scratch_vec::<ReachSym>(scratch);
+    let mut hyp_spans = scratch_vec::<(usize, usize)>(scratch);
+    let mut eligible = scratch_vec::<u8>(scratch);
+    let mut kept_flags = scratch_vec::<u8>(scratch);
+    with alloc = scratch { hyp_spans.try_reserve(m) }.map_err(|_| VerifyError::AllocFailure)?;
+    with alloc = scratch { eligible.try_reserve(m) }.map_err(|_| VerifyError::AllocFailure)?;
+    with alloc = scratch { kept_flags.try_reserve(m) }.map_err(|_| VerifyError::AllocFailure)?;
 
-    for &h in all_assumptions.as_slice() {
+    for &(h, hyp_depth) in all_assumptions.as_slice() {
         let h_slice = classify_pred_theory(ir, h)?;
         let is_ok = hypothesis_compatible_with_slice(h_slice, target_slice);
-        eligible.try_push(if is_ok { 1 } else { 0 }).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = scratch { eligible.try_push(u8::from(is_ok)) }
+            .map_err(|_| VerifyError::AllocFailure)?;
 
         let start = hyp_syms.len();
-        collect_pred_syms(ir, h, &mut hyp_syms, start, 0, max_depth)?;
+        collect_pred_syms(ir, h, &mut hyp_syms, start, hyp_depth, max_depth, scratch)?;
         let len = hyp_syms.len() - start;
-        hyp_spans.try_push((start, len)).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = scratch { hyp_spans.try_push((start, len)) }.map_err(|_| VerifyError::AllocFailure)?;
 
         // Always keep eligible ground assumptions (e.g. `false` or `1 == 2`) and all eligible
         // assumptions when the goal itself has zero symbols (contradiction proof).
         let keep_init = is_ok && (len == 0 || goal_is_ground);
-        kept_flags
-            .try_push(if keep_init { 1 } else { 0 })
+        with alloc = scratch { kept_flags.try_push(u8::from(keep_init)) }
             .map_err(|_| VerifyError::AllocFailure)?;
     }
 
@@ -1215,6 +1416,7 @@ pub fn prune_context_for_slice<'id>(
                 .zip(kept_flags.as_mut_slice().iter_mut())
                 .zip(hyp_spans.as_slice().iter())
             {
+                steps.step()?;
                 if elig != 0 && *kept_slot == 0 {
                     let slice_syms = match hyp_syms.as_slice().get(start..start + len) {
                         Some(s) => s,
@@ -1223,7 +1425,7 @@ pub fn prune_context_for_slice<'id>(
                     if shares_any_sym(slice_syms, reachable.as_slice()) {
                         *kept_slot = 1;
                         for &sym in slice_syms {
-                            push_unique_sym_from(&mut reachable, 0, sym)?;
+                            push_unique_sym_from(&mut reachable, 0, sym, scratch)?;
                         }
                         changed = true;
                     }
@@ -1238,7 +1440,7 @@ pub fn prune_context_for_slice<'id>(
     );
     let mut kept_count = 0u32;
     let mut pruned_count = 0u32;
-    for (&flag, &hyp) in kept_flags.as_slice().iter().zip(all_assumptions.as_slice().iter()) {
+    for (&flag, &(hyp, _)) in kept_flags.as_slice().iter().zip(all_assumptions.as_slice().iter()) {
         if flag != 0 {
             with alloc = *alloc.alloc() { kept_guard.try_push(hyp) }
                 .map_err(|_| VerifyError::AllocFailure)?;
@@ -1297,8 +1499,9 @@ pub fn bind_mut_borrow_prophecy<'id>(
     owner: VarId,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<ProphecyHandle, VerifyError> {
-    let current = ir.add_synthetic_var(owner, "_cur", alloc)?;
-    let prophecy = ir.add_synthetic_var(owner, "_proph", alloc)?;
+    let sort = ir.var_info(owner)?.sort;
+    let current = ir.add_synthetic_var(owner, sort, "_cur", alloc)?;
+    let prophecy = ir.add_synthetic_var(owner, sort, "_proph", alloc)?;
     Ok(ProphecyHandle { owner, current, prophecy })
 }
 
@@ -1310,6 +1513,7 @@ pub fn lower_mut_borrow_call<'id>(
     binding: ProphecyBinding,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<StmtId, VerifyError> {
+    binding.validate(ir)?;
     let owner_e = ir.var(binding.owner, alloc)?;
     let proph_e = ir.var(binding.prophecy, alloc)?;
     let init_cur = ir.assign(binding.current, owner_e, alloc)?;
@@ -1319,8 +1523,8 @@ pub fn lower_mut_borrow_call<'id>(
 }
 
 /// Lowers an inline `&mut` borrow scope whose `borrow_body` mutates `binding.current` (`*r`)
-/// into a verified prophecy-resolution [`StmtId`] sequence:
-/// `current = owner; borrow_body; prophecy = current; assert(post_invariant, label); owner = prophecy`.
+/// into a verified prophecy-resolution [`StmtId`] sequence.
+/// The invariant relates the entry dereference to the final prophecy, as at a call.
 pub fn lower_mut_borrow_scope<'id>(
     ir: &mut VerifyIr<'id>,
     binding: ProphecyBinding,
@@ -1328,48 +1532,87 @@ pub fn lower_mut_borrow_scope<'id>(
     label: u32,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<StmtId, VerifyError> {
+    ir.stmt(borrow_body)?;
+    binding.validate(ir)?;
     let owner_e = ir.var(binding.owner, alloc)?;
     let cur_e = ir.var(binding.current, alloc)?;
     let proph_e = ir.var(binding.prophecy, alloc)?;
     let init_cur = ir.assign(binding.current, owner_e, alloc)?;
     let resolve_proph = ir.assign(binding.prophecy, cur_e, alloc)?;
-    let check_inv = ir.assert_stmt(binding.post_invariant, label, alloc)?;
+    let entry = ir.fresh_var(IntSort::Int, alloc)?;
+    let snapshot = ir.assign(entry, owner_e, alloc)?;
+    let entry_e = ir.var(entry, alloc)?;
+    let mut steps = StepBudget::new(ir.limits().max_steps);
+    let invariant = substitute_pred(
+        ir, binding.post_invariant, &[(binding.current, entry_e)], &mut steps, alloc,
+    )?;
+    let check_inv = ir.assert_stmt(invariant, label, alloc)?;
     let write_back = ir.assign(binding.owner, proph_e, alloc)?;
-    ir.seq(&[init_cur, borrow_body, resolve_proph, check_inv, write_back], alloc)
+    ir.seq(&[snapshot, init_cur, borrow_body, resolve_proph, check_inv, write_back], alloc)
 }
 
 /// Propagates a sequence of resolved `&mut` borrow [`ProphecyBinding`]s backward through
 /// `post_pred` (Thrust PLDI '25 WP rule): for each binding in reverse order, substitutes
-/// `owner := prophecy` in `post_pred` and guards by `post_invariant[current := owner]`.
+/// `owner := prophecy` and `current := owner` simultaneously in `post_pred`
+/// and guards by `post_invariant[current := owner]`, as in [`lower_mut_borrow_call`].
 pub fn propagate_prophecy_bindings<'id>(
     ir: &mut VerifyIr<'id>,
     bindings: &[ProphecyBinding],
     post_pred: PredId,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<PredId, VerifyError> {
-    let limits = ir.limits();
-    let mut budget = StepBudget::new(limits.max_steps);
-    let mut vc_gen = VcGen { ir, budget: &mut budget, plant_drop_inductive: false };
+    let mut budget = StepBudget::new(ir.limits().max_steps);
+    propagate_bindings_in(ir, bindings, post_pred, &mut budget, alloc)
+}
+
+fn propagate_bindings_in<'id>(
+    ir: &mut VerifyIr<'id>,
+    bindings: &[ProphecyBinding],
+    post_pred: PredId,
+    budget: &mut StepBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<PredId, VerifyError> {
+    ir.pred(post_pred)?;
     let mut cur_pred = post_pred;
+    let mut seen = blaze_own::BTreeSet::new_in(*alloc.alloc());
     for &b in bindings.iter().rev() {
-        let proph_e = vc_gen.ir.var(b.prophecy, alloc)?;
-        let owner_e = vc_gen.ir.var(b.owner, alloc)?;
-        let renamed_post = vc_gen.subst_var_in_pred(cur_pred, b.owner, proph_e, 0, alloc)?;
-        let bound_inv = vc_gen.subst_var_in_pred(b.post_invariant, b.current, owner_e, 0, alloc)?;
-        cur_pred = vc_gen.ir.implies(bound_inv, renamed_post, alloc)?;
+        budget.step()?;
+        b.validate(ir)?;
+        for var in [b.current, b.prophecy] {
+            if !seen.try_insert(var).map_err(|_| VerifyError::AllocFailure)? {
+                return Err(VerifyError::InvalidVar { var, count: ir.var_count() });
+            }
+        }
+        let proph_e = ir.var(b.prophecy, alloc)?;
+        let owner_e = ir.var(b.owner, alloc)?;
+        let renamed_post = substitute_pred(
+            ir, cur_pred, &[(b.owner, proph_e), (b.current, owner_e)], budget, alloc,
+        )?;
+        let bound_inv = substitute_pred(
+            ir, b.post_invariant, &[(b.current, owner_e)], budget, alloc,
+        )?;
+        cur_pred = ir.implies(bound_inv, renamed_post, alloc)?;
     }
     Ok(cur_pred)
 }
 
 /// Generates all unbounded inductive VCs for `contract` after propagating post-body `&mut` borrow
 /// [`ProphecyBinding`]s into `contract.ensures`.
+/// Proof bodies must lower borrows explicitly so that WP checks every assignment and assumption.
 pub fn generate_vcs_with_prophecies<'id>(
     ir: &mut VerifyIr<'id>,
     contract: &FnContract,
     prophecies: &[ProphecyBinding],
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<VcSet<'id>, VerifyError> {
-    let propagated_ensures = propagate_prophecy_bindings(ir, prophecies, contract.ensures, alloc)?;
+    if let (FnMode::Proof, Some(binding)) = (contract.mode, prophecies.first()) {
+        // Propagation alone would trust the invariant and replace the owner's
+        // entry value before the proof-body checks ever see the borrow.
+        return Err(VerifyError::InvalidVar { var: binding.owner, count: ir.var_count() });
+    }
+    ir.pred(contract.requires)?;
+    let mut budget = StepBudget::new(ir.limits().max_steps);
+    let propagated_ensures = propagate_bindings_in(ir, prophecies, contract.ensures, &mut budget, alloc)?;
     let resolved_contract = FnContract { ensures: propagated_ensures, ..*contract };
-    generate_vcs(ir, &resolved_contract, alloc)
+    generate_vcs_in(ir, &resolved_contract, &mut budget, alloc, NoPlant, None)
 }

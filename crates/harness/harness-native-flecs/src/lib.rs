@@ -4,7 +4,8 @@
 //! entities, archetypes, `ChildOf`/`IsA` prefab hierarchies, queries, phased systems, observers,
 //! recipe-driven JSON reflection, mutable world tokens, and native Rust reactive templates run
 //! directly on `crates/blaze-ecs/`.
-#![feature(thread_local)]
+#![feature(core_intrinsics, discriminant_kind, register_tool, thread_local)]
+#![register_tool(blaze)]
 
 mod checked;
 pub(crate) mod engine;
@@ -18,7 +19,7 @@ mod string;
 mod system;
 mod world;
 
-pub use checked::{FlecsError, checked, clear_error, set_message_source, take_error};
+pub use checked::{FlecsError, checked, clear_error, take_error};
 pub use entity::{Entity, EntityPath, EntityView};
 pub use harness_native_flecs_derive::{Component, Layout};
 pub use query::{Query, QueryBuilder, QueryTuple, Term};
@@ -36,10 +37,23 @@ use hyperion_layout::layout::Layout as LayoutTrait;
 
 #[doc(hidden)]
 pub mod __private {
+    pub use bstd::int::Cast;
     pub use crate::migrate::{Golden, GoldenField};
     pub use hyperion_api_layouts::ApiComponent;
-    pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Recipe, Variant, raw_name, serialize};
+    pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Proof, Recipe, Variant, raw_name, serialize};
     pub use inventory;
+
+    /// Read the compiler's numeric tag in const recipes, even for padded enums.
+    pub const fn discriminant<T: core::marker::DiscriminantKind>(value: &T) -> T::Discriminant {
+        core::intrinsics::discriminant_value(value)
+    }
+
+    pub fn layout_proof<T: Layout>() -> Option<Proof<T>> {
+        // SAFETY: ScriptString's Str recipe describes the whole value. Reflection
+        // reads and replaces it as ScriptString, preserving ownership and validity.
+        let string = unsafe { Proof::<crate::ScriptString>::new() };
+        string.prove::<T>()
+    }
 }
 
 pub mod prelude {
@@ -53,6 +67,8 @@ pub mod prelude {
 /// Run a callback on a borrowed component (`get::<&T>` or `get::<&mut T>`).
 pub trait Get<R> {
     fn try_get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> Option<R>;
+    /// Borrow a required component. Failure terminates the host with a diagnostic.
+    /// Use `try_get` if the component or borrow may be unavailable.
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R;
 }
 
@@ -98,9 +114,8 @@ impl IntoId for u64 {
 
 impl<T: ComponentId> IntoId for Comp<T> {
     fn into_id(self, core: &mut WorldCore) -> ResolvedId {
-        match core.resolve_comp::<T>() {
-            Some(idx) => {
-                let c = &core.comps[idx];
+        match core.resolve_comp::<T>().and_then(|idx| core.comps.get(idx)) {
+            Some(c) => {
                 ResolvedId::Component { cid: c.cid, entity: c.entity }
             }
             None => ResolvedId::Null,
@@ -168,45 +183,9 @@ pub mod flecs {
         Panic,
     }
 
+    /// Component policies accepted by [`ComponentView::add_trait`](crate::ComponentView::add_trait).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum TraitKind {
-        Exclusive,
-        Symmetric,
-        Transitive,
-        Reflexive,
-        Acyclic,
-        Traversable,
-        PairIsTag,
-        Relationship,
-        Target,
-        Trait,
-        Final,
-        Singleton,
-        Inherit,
-        DontInherit,
-        Copy,
-        Sparse,
-        DontFragment,
-        CanToggle,
-        Inheritable,
-    }
-
-    /// Marker trait for [`ComponentView::add_trait`](crate::ComponentView::add_trait).
-    pub trait FlecsTrait {
-        const TRAIT: TraitKind;
-    }
-
-    macro_rules! traits {
-        ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
-            $(#[$doc])*
-            pub struct $name;
-            impl FlecsTrait for $name {
-                const TRAIT: TraitKind = TraitKind::$name;
-            }
-        )*};
-    }
-
-    traits! {
         Exclusive,
         Symmetric,
         Transitive,
@@ -254,15 +233,36 @@ impl IntoId for Builtin {
     }
 }
 
+impl WorldCore {
+    // Dense and sparse getters may first borrow the entire column as a slice.
+    // Distinct entities can therefore conflict, even without prefab inheritance.
+    pub(crate) fn can_borrow(&self, idx: usize, mutable: bool) -> bool {
+        self.comps.get(idx).is_some_and(|c| self.can_borrow_type(c.type_id, mutable))
+    }
+
+    fn can_borrow_type(&self, ty: core::any::TypeId, mutable: bool) -> bool {
+        self.active_borrows.iter().all(|&(other, exclusive)| ty != other || !(mutable || exclusive))
+    }
+}
+
+// Safe callers rely on ptr returning a genuine C and MUT describing out.
+mod sealed {
+    pub trait Access {}
+    impl<T: super::ComponentId> Access for &T {}
+    impl<T: super::ComponentId> Access for &mut T {}
+}
+
 /// Component borrow mode (`&T` or `&mut T`) for `get`, `try_cloned`, queries, systems, and observers.
-pub trait Access {
+pub trait Access: sealed::Access {
     type C: 'static;
-    type Out<'x>;
+    type Out<'x>: ::core::ops::Deref<Target = Self::C>;
     const MUT: bool;
     fn resolved(core: &mut WorldCore) -> ResolvedId;
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut Self::C>;
     /// # Safety
     /// `p` must point to a live `Self::C` that outlives `'x` without conflicting borrows.
+    // SAFETY: the raw pointer carries no lifetime. The query scope must cover
+    // 'x and enforce the borrow mode indicated by MUT.
     unsafe fn out<'x>(p: *mut Self::C) -> Self::Out<'x>;
 }
 
@@ -272,31 +272,24 @@ impl<T: ComponentId> Access for &T {
     const MUT: bool = false;
 
     fn resolved(core: &mut WorldCore) -> ResolvedId {
-        match core.resolve_comp::<T>() {
-            Some(idx) => {
-                let c = &core.comps[idx];
-                ResolvedId::Component { cid: c.cid, entity: c.entity }
-            }
-            None => ResolvedId::Null,
-        }
+        T::id().into_id(core)
     }
 
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut T> {
         let idx = core.resolve_comp::<T>()?;
-        if size_of::<T>() == 0 {
-            let has = (core.comps[idx].has_comp)(core.ecs(), entity)
-                || core.has_id(entity, ResolvedId::Component {
-                    cid: core.comps[idx].cid,
-                    entity: core.comps[idx].entity,
-                });
-            return has.then(|| ::core::ptr::NonNull::<T>::dangling().as_ptr());
+        if !core.can_borrow(idx, false) {
+            return None;
         }
-        let p = (core.comps[idx].get_inherited_ptr)(core.ecs(), entity, core.alloc);
+        let get = core.comps.get(idx)?.get_inherited_ptr;
+        let p = get(core.ecs(), entity, core.alloc);
         (!p.is_null()).then_some(p.cast())
     }
 
+    // SAFETY: inherited storage may be shared by several entities. This
+    // projection only reads it and requires writers to stay excluded.
     unsafe fn out<'x>(p: *mut T) -> &'x T {
-        // SAFETY: caller's contract.
+        // SAFETY: the caller guarantees an initialized, aligned T that stays
+        // live and shared without conflicting access for 'x.
         unsafe { &*p }
     }
 }
@@ -307,27 +300,24 @@ impl<T: ComponentId> Access for &mut T {
     const MUT: bool = true;
 
     fn resolved(core: &mut WorldCore) -> ResolvedId {
-        match core.resolve_comp::<T>() {
-            Some(idx) => {
-                let c = &core.comps[idx];
-                ResolvedId::Component { cid: c.cid, entity: c.entity }
-            }
-            None => ResolvedId::Null,
-        }
+        T::id().into_id(core)
     }
 
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut T> {
         let idx = core.resolve_comp::<T>()?;
-        if size_of::<T>() == 0 {
-            let has = (core.comps[idx].has_comp)(core.ecs(), entity);
-            return has.then(|| ::core::ptr::NonNull::<T>::dangling().as_ptr());
+        if !core.can_borrow(idx, true) {
+            return None;
         }
-        let p = (core.comps[idx].get_mut_ptr)(core.ecs_mut(), entity);
+        let get = core.comps.get(idx)?.get_mut_ptr;
+        let p = get(core.ecs_mut(), entity);
         (!p.is_null()).then_some(p.cast())
     }
 
+    // SAFETY: only an exclusive lookup can supply this pointer. A shared
+    // inherited lookup cannot be upgraded by casting its result.
     unsafe fn out<'x>(p: *mut T) -> &'x mut T {
-        // SAFETY: caller's contract.
+        // SAFETY: the caller guarantees an initialized, aligned T with
+        // exclusive access through this pointer for 'x.
         unsafe { &mut *p }
     }
 }

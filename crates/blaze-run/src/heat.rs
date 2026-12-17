@@ -17,7 +17,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure, blaze_int::idx};
 
 use crate::guarded::GuardedVec;
 #[cfg(test)]
@@ -64,9 +64,19 @@ impl<'a> Heat<'a> {
         if config.bound == 0 {
             return Err(Error::Config { what: "a bound of 0 makes every function hot", value: 0 });
         }
+        let count = idx(slots);
+        let mut hot = GuardedVec::new();
+        hot.try_reserve(count).map_err(|cause| Error::Config {
+            what: match cause {
+                AllocFailure::CapacityOverflow { .. } => "heat table exceeds address space",
+                AllocFailure::Refused { .. } => "allocator refused heat table",
+            },
+            value: u64::from(slots),
+        })?;
+        hot.resize(count, false);
         Ok(Heat {
             config,
-            hot: GuardedVec::from_elem(false, slots as usize),
+            hot,
             #[cfg(test)]
             plant: Plant::None,
         })
@@ -87,7 +97,7 @@ impl<'a> Heat<'a> {
     /// a later event of the same slot (a stub that fired again before its word was gone) is
     /// nothing.
     pub fn reached(&mut self, slot: SlotId, hot: &mut GuardedVec<'_, SlotId>) -> Result<(), Error> {
-        let slots = self.hot.len() as u32;
+        let slots = u32::try_from(self.hot.len()).unwrap_or(u32::MAX);
         let Some(was) = self.hot.get_mut(slot.index()) else {
             return Err(Error::NoSlot { slot, slots });
         };

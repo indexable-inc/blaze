@@ -10,9 +10,8 @@
 //! a block is freeing its bytes.
 //!
 //! A tree read in place (`image.rs`) borrows its columns from the bytes its block holds (a
-//! range of the mapped image), which are read-only: `flat.rs` writes a column only of a tree
-//! it has just packed (an edit's patches, a moved part's marks, on a fresh copy), never one
-//! read in place, which `FlatTree::moved` asserts ([`Block::is_held`]).
+//! range of the mapped image), which are read-only. [`Col::as_mut_in`] checks that a write
+//! targets the block's own allocation before forming a mutable slice.
 //!
 //! What the safe version costs: a `Box<[T]>` per column is twelve allocations and frees a tree
 //! instead of one, for every parse, every lazy node's part (most trees are small parts, where
@@ -26,11 +25,12 @@ use core::{
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
-    mem::{align_of, needs_drop, size_of},
-    ops::{Deref, DerefMut},
+    mem::{align_of, needs_drop, size_of, size_of_val},
+    ops::Deref,
     ptr::{self, NonNull},
     slice,
 };
+use std::boxed::Box;
 
 use blaze_bytes::Bytes;
 use blaze_mem::{Kept, Tag};
@@ -54,23 +54,22 @@ unsafe impl Plain for u32 {}
 // SAFETY: as for `u32`.
 unsafe impl Plain for u64 {}
 
-/// The stored layout of a pair of `u32`s ([`Block::borrow`] reads `(u32, u32)` columns from
-/// bytes written as two `u32`s): checked here, as a tuple's layout is the compiler's choice.
-const _: () = assert!(
-    size_of::<(u32, u32)>() == 8
-        && align_of::<(u32, u32)>() == 4
-        && core::mem::offset_of!((u32, u32), 0) == 0
-        && core::mem::offset_of!((u32, u32), 1) == 4
-);
+/// Tuple layout is the compiler's choice. Check both stored columns at compile time,
+/// including the two bytes of trailing padding in a kind's side-table entry.
+const fn check_pair<T>(pair: &(u32, T)) {
+    assert!(size_of::<(u32, T)>() == 8 && align_of::<(u32, T)>() == 4);
+    let base: *const (u32, T) = pair;
+    let first: *const u32 = &pair.0;
+    let second: *const T = &pair.1;
+    // SAFETY: both fields are within the same tuple allocation as the base.
+    unsafe {
+        assert!(first.cast::<u8>().offset_from(base.cast::<u8>()) == 0);
+        assert!(second.cast::<u8>().offset_from(base.cast::<u8>()) == 4);
+    }
+}
 
-/// A kind's side-table entry as stored: the element's `u32`, the kind's `u16`, two bytes of
-/// padding written as 0 ([`Block::borrow`] reads it; it is never written as bytes).
-const _: () = assert!(
-    size_of::<(u32, u16)>() == 8
-        && align_of::<(u32, u16)>() == 4
-        && core::mem::offset_of!((u32, u16), 0) == 0
-        && core::mem::offset_of!((u32, u16), 1) == 4
-);
+const _: () = check_pair(&(0, 0u32));
+const _: () = check_pair(&(0, 0u16));
 
 /// Values a column may be borrowed from stored bytes of: any bytes of their size are a valid
 /// one (padding included, which reads are never made of).
@@ -78,7 +77,7 @@ const _: () = assert!(
 /// # Safety
 ///
 /// As [`Plain`], except that `Self` may have padding.
-pub(super) unsafe trait Viewable: Copy + 'static {}
+pub(super) unsafe trait Viewable: Copy + Send + Sync + 'static {}
 
 // SAFETY: `Plain`.
 unsafe impl Viewable for u32 {}
@@ -101,9 +100,21 @@ pub(super) fn bytes_of<T: Plain>(values: &[T]) -> &[u8] {
 /// The bytes a block needs for `len` `T`s placed after `bytes` bytes of columns, as
 /// [`Block::put`] and [`Block::fill`] place them: at the next multiple of `T`'s alignment.
 pub(super) fn room<T>(bytes: usize, len: usize) -> usize {
-    let size = len.checked_mul(size_of::<T>()).expect("a column of under usize::MAX bytes");
-    let at = bytes.next_multiple_of(align_of::<T>());
-    at.checked_add(size).expect("a block of under usize::MAX bytes")
+    column_range::<T>(bytes, len).end
+}
+
+fn column_range<T>(bytes: usize, len: usize) -> core::ops::Range<usize> {
+    let Some(size) = len.checked_mul(size_of::<T>()) else {
+        panic!("a column of under usize::MAX bytes");
+    };
+    let Ok(layout) = Layout::from_size_align(bytes, align_of::<T>()) else {
+        panic!("aligned column offset exceeds isize::MAX");
+    };
+    let at = layout.pad_to_align().size();
+    let Some(end) = at.checked_add(size).filter(|&end| isize::try_from(end).is_ok()) else {
+        panic!("column end exceeds isize::MAX");
+    };
+    at..end
 }
 
 /// One allocation of `size` bytes, aligned to [`ALIGN`], that columns are placed in one after
@@ -127,17 +138,24 @@ unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
 
 impl Block {
+    fn layout(size: usize) -> Layout {
+        let Ok(layout) = Layout::from_size_align(size, ALIGN) else {
+            panic!("a block of under isize::MAX bytes");
+        };
+        layout
+    }
+
     /// A block of `size` bytes ([`room`]); none is allocated for 0. Its bytes are [`Kept`]: a
     /// tree lives as long as what holds it (a query's result, a lazy node's part), past any
     /// request, and dies on its own.
     pub(super) fn new(size: usize) -> Block {
         let tag = budget::now();
         if size == 0 {
-            let ptr = NonNull::<u64>::dangling().cast();
+            // AtomicU64 has eight-byte alignment even where u64 only requires four.
+            let ptr = NonNull::<core::sync::atomic::AtomicU64>::dangling().cast();
             return Block { ptr, size, filled: 0, tag, held: None };
         }
-        let layout =
-            Layout::from_size_align(size, ALIGN).expect("a block of under isize::MAX bytes");
+        let layout = Self::layout(size);
         // A panic, not `handle_alloc_error`, whose default aborts the process: a block blaze-mem
         // cannot give (its size class's region used up, as in coord-98, or the system out of
         // memory) fails the job parsing this tree, and the daemon goes on serving the rest
@@ -172,8 +190,10 @@ impl Block {
     /// The bytes it holds in memory, which its tag counts: [`Block::size`] rounded up to its
     /// [`Kept`] block's class.
     pub(super) fn held(&self) -> usize {
-        let layout = Layout::from_size_align(self.size, ALIGN).expect("as `new` made it");
-        Kept::held(layout).expect("as `new` made it")
+        match Kept::held(Self::layout(self.size)) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("invalid layout for an allocated block: {error:?}"),
+        }
     }
 
     /// What its bytes count against.
@@ -196,7 +216,7 @@ impl Block {
         if len == 0 {
             return Some(Col::empty());
         }
-        if !bytes.as_ptr().cast::<T>().is_aligned() {
+        if bytes.as_ptr().align_offset(align_of::<T>()) != 0 {
             return None;
         }
         let ptr = NonNull::from(bytes).cast::<T>();
@@ -206,8 +226,8 @@ impl Block {
     /// Room for `len` `T`s past every column placed so far, aligned for `T`.
     fn place<T>(&mut self, len: usize) -> NonNull<T> {
         const { assert!(align_of::<T>() <= ALIGN && !needs_drop::<T>()) };
-        let at = self.filled.next_multiple_of(align_of::<T>());
-        let end = room::<T>(self.filled, len);
+        let range = column_range::<T>(self.filled, len);
+        let (at, end) = (range.start, range.end);
         assert!(end <= self.size, "a column of {len} past its block's {} bytes", self.size);
         self.filled = end;
         // SAFETY: `at <= end <= size` (the assert above): the offset is in the allocation or one
@@ -236,13 +256,13 @@ impl Block {
         let mut at = 0;
         for part in parts {
             assert!(part.len() <= len - at, "parts of more than the {len} values placed");
-            // SAFETY: `at + part.len() <= len` (the assert above), so slot `at` is in the room
-            // `place` gave for `len` `T`s or one past its end; past it would be out of bounds.
-            let to = unsafe { ptr.add(at) };
             // SAFETY: slots `at..at + part.len()` of the room `place` gave, aligned for `T`, past
             // every column placed before and in another allocation from any slice outside the
-            // block, so not overlapping `part`; no earlier part wrote them.
-            unsafe { ptr::copy_nonoverlapping(part.as_ptr(), to.as_ptr(), part.len()) };
+            // block, so not overlapping `part`; the assertion bounds the offset even for an
+            // empty part one past the end.
+            unsafe {
+                ptr::copy_nonoverlapping(part.as_ptr(), ptr.as_ptr().wrapping_add(at), part.len())
+            };
             at += part.len();
         }
         assert_eq!(at, len, "parts of fewer than the values placed");
@@ -254,12 +274,9 @@ impl Block {
         let ptr = self.place::<T>(len);
         for n in 0..len {
             let value = make(n);
-            // SAFETY: `n < len`: slot `n` is in the room `place` gave for `len` `T`s.
-            let slot = unsafe { ptr.add(n) };
-            // SAFETY: `slot` is aligned for `T` and no column overlaps it (`place`); what it held
-            // needs no drop (`place`'s assert), so overwriting it leaks nothing. If `make`
-            // panics, the column is never made and its slots are never read.
-            unsafe { slot.write(value) };
+            // SAFETY: `n < len` selects an aligned slot in the exclusive range from `place`.
+            // No value needs drop. If `make` panics, the column is never published.
+            unsafe { ptr.as_ptr().wrapping_add(n).write(value) };
         }
         Col { ptr, len, _of: PhantomData }
     }
@@ -268,7 +285,7 @@ impl Block {
 impl Drop for Block {
     fn drop(&mut self) {
         if self.size != 0 {
-            let layout = Layout::from_size_align(self.size, ALIGN).expect("as `new` made it");
+            let layout = Self::layout(self.size);
             // SAFETY: `ptr` was allocated by `new` from `Kept(tag)` with `layout` and is freed
             // only here, once; no column's values need dropping, and no column outlives its
             // tree's block (the module's invariant). A wrong layout or a second free corrupts
@@ -285,7 +302,8 @@ pub(super) struct Col<T> {
     _of: PhantomData<T>,
 }
 
-// SAFETY: a column is `T`s its tree owns alone, as a `Box<[T]>` is.
+// SAFETY: placed values move with their tree as a Box<[T]> would. Borrowed values may
+// be shared with other trees, but Block::borrow requires Viewable, hence Sync.
 unsafe impl<T: Send> Send for Col<T> {}
 // SAFETY: as for `Send`: `&Col<T>` lends only `&[T]`.
 unsafe impl<T: Sync> Sync for Col<T> {}
@@ -311,19 +329,34 @@ impl<T> Deref for Col<T> {
         // SAFETY: the `len` `T`s at `ptr` were written by `put`, `put_joined` or `fill` (none
         // for `empty`), or are stored bytes that are a valid `T` whatever they hold (`borrow`,
         // `Viewable`), aligned, and stay allocated while this column lives (the module's
-        // invariant: a block holds the stored bytes it lends). They are written only through
-        // `&mut self`, and no other column overlaps them (`place`). A column moved out of its
-        // tree would read freed bytes here.
+        // invariant: a block holds the stored bytes it lends). Placed columns are disjoint
+        // and written only through `&mut self`. Borrowed columns are read-only.
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
-impl<T> DerefMut for Col<T> {
+impl<T> Col<T> {
+    /// Mutable access requires the block that owns this column's writable storage.
     #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        // SAFETY: as for `deref`; `&mut self` is the only way to these `T`s, as no other column
-        // overlaps them and a column is neither `Clone` nor `Copy`. A borrowed column is never
-        // written (the module's invariant): its bytes are shared, read-only.
+    pub(super) fn as_mut_in<'a>(&'a mut self, block: &'a Block) -> &'a mut [T] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        // A borrowed image may be a different allocation. Compare addresses without
+        // taking a pointer distance across allocations.
+        let base = block.ptr.as_ptr();
+        let start = self.ptr.as_ptr().cast::<u8>();
+        let Some(bytes) = size_of::<T>().checked_mul(self.len) else {
+            panic!("column size overflow");
+        };
+        assert!(
+            bytes <= block.filled && base <= start && start <= base.wrapping_add(block.filled - bytes),
+            "column outside writable storage"
+        );
+        // SAFETY: as for deref, the column is live, initialized and aligned. The range
+        // check excludes read-only image bytes, which cannot overlap the live allocation.
+        // Only place creates columns in it, disjoint and never cloned. Keep the original
+        // column pointer's provenance and borrow both the column and owner for the write.
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -352,6 +385,7 @@ impl<T: fmt::Debug> fmt::Debug for Col<T> {
 #[cfg(test)]
 mod tests {
     use core::{mem::size_of, ops::Range};
+    use std::{vec, vec::Vec};
 
     use blaze_bytes::Bytes;
     use blaze_ids::rng::SplitMix64;
@@ -361,9 +395,23 @@ mod tests {
     use crate::{FlatTree, FlatTreeBuilder, SyntaxKind};
 
     /// The bytes `col` reads, as addresses.
-    fn span<T>(col: &Col<T>) -> Range<usize> {
-        let start = col.ptr.as_ptr() as usize;
-        start..start + col.len * size_of::<T>()
+    fn span<T>(col: &Col<T>) -> Range<*mut u8> {
+        let start = col.ptr.as_ptr().cast::<u8>();
+        start..start.wrapping_add(col.len * size_of::<T>())
+    }
+
+    fn below(rng: &mut SplitMix64, bound: u16) -> u16 {
+        let Ok(value) = u16::try_from(rng.below(u64::from(bound))) else {
+            panic!("random draw exceeded its u16 bound {bound}");
+        };
+        value
+    }
+
+    fn as_u64(n: usize) -> u64 {
+        let Ok(value) = u64::try_from(n) else {
+            panic!("test value {n} exceeds u64");
+        };
+        value
     }
 
     /// A tree of `seed`: nodes nested up to 12 deep with kinds past a word's kind bits, tokens
@@ -378,7 +426,7 @@ mod tests {
         for _ in 0..rng.index(3000) {
             match rng.index(8) {
                 0 if depth < 12 => {
-                    builder.start_node(SyntaxKind(rng.index(1100) as u16));
+                    builder.start_node(SyntaxKind(below(&mut rng, 1100)));
                     depth += 1;
                 }
                 1 if depth > 1 => {
@@ -386,7 +434,10 @@ mod tests {
                     depth -= 1;
                 }
                 2 => builder.token(SyntaxKind(3), &long[..1000 + rng.index(100)]),
-                _ => builder.token(SyntaxKind(rng.index(1100) as u16), &long[..1 + rng.index(8)]),
+                _ => {
+                    let kind = SyntaxKind(below(&mut rng, 1100));
+                    builder.token(kind, &long[..1 + rng.index(8)])
+                }
             }
         }
         for _ in 0..depth {
@@ -396,7 +447,6 @@ mod tests {
     }
 
     /// Every column of `tree` copied out, the `Vec`-per-column layout the block replaced.
-    #[allow(clippy::type_complexity)]
     fn columns(
         tree: &FlatTree,
     ) -> (Vec<Vec<u32>>, Vec<Vec<u64>>, Vec<Vec<(u32, u32)>>, Vec<(u32, u16)>, Vec<u128>) {
@@ -431,8 +481,8 @@ mod tests {
         spans.retain(|it| !it.is_empty());
         spans.sort_by_key(|it| it.start);
         let block = &tree.block;
-        let start = block.ptr.as_ptr() as usize;
-        let inside = start..start + block.size();
+        let start = block.ptr.as_ptr();
+        let inside = start..start.wrapping_add(block.size());
         for pair in spans.windows(2) {
             assert!(pair[0].end <= pair[1].start, "seed {seed}: columns overlap: {pair:?}");
         }
@@ -475,13 +525,13 @@ mod tests {
     fn columns_read_back_what_they_were_made_of() {
         for seed in 0..500 {
             let mut rng = SplitMix64::new(seed);
-            let mut len = || rng.index(70);
-            let words: Vec<u32> = (0..len()).map(|it| it as u32 ^ 0x5a5a_0000).collect();
-            let wide: Vec<u64> = (0..len()).map(|it| (it as u64) << 40 | 7).collect();
-            let pairs: Vec<(u32, u32)> = (0..len()).map(|it| (it as u32, !(it as u32))).collect();
+            let mut len = || below(&mut rng, 70);
+            let words: Vec<u32> = (0..len()).map(|it| u32::from(it) ^ 0x5a5a_0000).collect();
+            let wide: Vec<u64> = (0..len()).map(|it| u64::from(it) << 40 | 7).collect();
+            let pairs: Vec<(u32, u32)> = (0..len()).map(u32::from).map(|it| (it, !it)).collect();
             let kinds: Vec<(u32, u16)> =
-                (0..len()).map(|it| (it as u32, it as u16 ^ 0x3c3c)).collect();
-            let filled = len();
+                (0..len()).map(|it| (u32::from(it), it ^ 0x3c3c)).collect();
+            let filled = usize::from(len());
             let mut order = [0, 1, 2, 3, 4];
             for at in (1..order.len()).rev() {
                 order.swap(at, rng.index(at + 1));
@@ -505,13 +555,13 @@ mod tests {
                     1 => b = block.put(&wide),
                     2 => c = block.put(&pairs),
                     3 => d = block.put(&kinds),
-                    _ => e = block.fill(filled, |n| n as u64 * 3),
+                    _ => e = block.fill(filled, |n| as_u64(n) * 3),
                 }
             }
             assert_eq!(block.filled, block.size(), "seed {seed}");
             assert_eq!((&*a, &*b, &*c, &*d), (&words[..], &wide[..], &pairs[..], &kinds[..]));
-            assert!(e.iter().enumerate().all(|(n, &it)| it == n as u64 * 3), "seed {seed}");
-            if let Some(first) = a.first_mut() {
+            assert!(e.iter().copied().eq((0u64..).step_by(3).take(filled)), "seed {seed}");
+            if let Some(first) = a.as_mut_in(&block).first_mut() {
                 *first = 1;
                 assert_eq!((&*b, &*c), (&wide[..], &pairs[..]), "a write stays in its column");
             }
@@ -524,8 +574,11 @@ mod tests {
     fn a_joined_column_is_its_parts_one_after_another() {
         for seed in 0..500 {
             let mut rng = SplitMix64::new(seed ^ 0x51ce);
-            let parts: Vec<Vec<u32>> = (0..rng.index(6))
-                .map(|n| (0..rng.index(40)).map(|it| (n as u32) << 16 | it as u32).collect())
+            let parts: Vec<Vec<u32>> = (0..u32::from(below(&mut rng, 6)))
+                .map(|n| {
+                    let count = u32::from(below(&mut rng, 40));
+                    (0..count).map(|it| n << 16 | it).collect()
+                })
                 .collect();
             let joined = parts.concat();
             let around = [7u64, 8, 9];
@@ -553,6 +606,31 @@ mod tests {
         let _ = block.put(&[1u32, 2, 3, 4]);
     }
 
+    #[test]
+    #[should_panic(expected = "outside writable storage")]
+    fn image_columns_cannot_be_borrowed_mutably() {
+        #[repr(align(4))]
+        struct Aligned([u8; 4]);
+        static WORD: Aligned = Aligned([0; 4]);
+        let mut block = Block::holding(4, Bytes::from_static(&WORD.0));
+        let mut owned = block.put(&[0u32]);
+        owned.as_mut_in(&block)[0] = 1;
+        let Some(mut shared) = block.borrow::<u32>(0, 1) else {
+            panic!("expected an aligned stored word");
+        };
+        assert_eq!(shared[0], 0);
+        let _ = shared.as_mut_in(&block);
+    }
+
+    #[test]
+    fn empty_and_zero_sized_columns_need_no_allocation() {
+        let mut block = Block::new(0);
+        let mut empty = block.put::<u64>(&[]);
+        let mut units = block.fill(3, |_| ());
+        assert!(empty.as_mut_in(&block).is_empty());
+        assert_eq!(units.as_mut_in(&block).len(), 3);
+    }
+
     /// A block holding stored bytes owns its allocation: made once and not freed while it
     /// lives (its tag's line keeps its bytes once the making thread's frees are folded, at
     /// its end; no other test of this crate makes a block of [`Tag::Fuzz`]), and the column
@@ -561,19 +639,21 @@ mod tests {
     fn a_holding_block_keeps_its_allocation() {
         let tag = Tag::Fuzz;
         let before = tag::snapshot().get(tag).live;
-        let (block, col) = std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             frame::task(tag, |_| {
                 let mut block = Block::holding(room::<u64>(0, 64), Bytes::from_static(b"stored"));
-                let col = block.fill(64, |n| n as u64 * 7);
+                let col = block.fill(64, |n| as_u64(n) * 7);
                 (block, col)
             })
-        })
-        .join()
-        .expect("the thread ran");
+        });
+        let (block, col) = match worker.join() {
+            Ok(pair) => pair,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         assert!(block.is_held());
-        assert_eq!(tag::snapshot().get(tag).live, before + block.held() as u64);
+        assert_eq!(tag::snapshot().get(tag).live, before + as_u64(block.held()));
         let others: Vec<Vec<u64>> = (0..16).map(|_| vec![u64::MAX; 64]).collect();
-        assert!(col.iter().enumerate().all(|(n, &it)| it == n as u64 * 7), "overwritten");
+        assert!(col.iter().copied().eq((0u64..).step_by(7).take(64)), "overwritten");
         drop(others);
     }
 }

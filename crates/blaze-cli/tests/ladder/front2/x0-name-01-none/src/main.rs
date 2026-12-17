@@ -1,5 +1,5 @@
 //! x0-name-01: the runnable twin of x-name-01-none (no_core; success 42, else the failed
-//! check's number). `None` and `Some` come in by the glob `use prelude::*` (the prelude's own
+//! check's number). `None` and `Some` come in from the prelude (the prelude's own
 //! `pub use Option::{None, Some}`), as std's prelude brings core's. The Reference, "Identifier
 //! patterns": "Path patterns take precedence over identifier patterns."
 //! 1. kind(Some(5)): `None` does not match; `Some(n)` gives 6.     2. kind(None): 1.
@@ -12,7 +12,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{None, Option, Some};
 
 fn kind(o: Option<u32>) -> u32 {
     match o {

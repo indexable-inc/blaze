@@ -1,5 +1,5 @@
 use blaze_hash::{FixedState, HashMap, HashSet, MapOpts, SetOpts};
-use blaze_own::{Alloc, BTreeSet, CollectIn, String, Vec, format_in};
+use blaze_own::{Alloc, BTreeSet, FixedVec, String, format_in};
 
 use super::*;
 
@@ -43,12 +43,14 @@ fn rustc_expand(
     map: &HashMap<&'static str, &'static [&'static str], Alloc<'static>>,
     enabled: &mut HashSet<&'static str, Alloc<'static>>,
 ) {
-    let mut queue = enabled.iter().copied().collect_in(a());
+    // Each name enters the set once, so no walk needs more than COUNT slots.
+    let mut queue: FixedVec<&'static str, COUNT> = FixedVec::new();
+    assert!(queue.try_extend(enabled.iter().copied()).is_ok());
     while let Some(feature) = queue.pop() {
         if let Some(implications) = map.get(&feature) {
             for &implication in implications.iter() {
                 if enabled.insert(implication) {
-                    queue.push(implication);
+                    assert!(queue.push(implication).is_ok());
                 }
             }
         }
@@ -92,8 +94,48 @@ fn archs_are_the_tables_in_order() {
 }
 
 #[test]
+fn multiversion_rejects_mismatched_dispatch_tables_before_resolving_levels() {
+    use crate::multiversion::{Plan, Refusal};
+
+    let empty = TargetFeatureSet::EMPTY;
+    for (triple, arch, level) in [
+        ("wasm32-unknown-unknown", TargetArch::X86, "mvp"),
+        ("x86_64-unknown-linux-gnu", TargetArch::Wasm, "relaxed-simd"),
+        ("nvptx64-nvidia-cuda", TargetArch::X86, "avx2"),
+        ("naga-unknown-unknown", TargetArch::Nvptx, "sm_90"),
+        ("i686-unknown-linux-gnu", TargetArch::Wasm, "relaxed-simd"),
+        ("thumbv7em-none-eabihf", TargetArch::X86, "avx2"),
+        ("riscv64gc-unknown-linux-gnu", TargetArch::X86, "avx2"),
+        ("riscv64gcv-unknown-linux-gnu", TargetArch::Wasm, "simd128"),
+        ("riscv32imac_zicsr-unknown-none-elf", TargetArch::AArch64, "neon"),
+        ("powerpc64le-unknown-linux-gnu", TargetArch::X86, "avx2"),
+        ("wasm32", TargetArch::X86, "avx2"),
+    ] {
+        let result = Plan::new(triple, arch, &empty, &[level]);
+        assert_eq!(result, Err(Refusal::ArchMismatch { triple, arch }));
+    }
+    let wasm = Plan::new("wasm32-unknown-unknown", TargetArch::Wasm, &empty, &["mvp"]);
+    assert!(wasm.is_ok_and(|plan| plan.clones().is_empty()));
+    let custom = Plan::new("custom-host", TargetArch::X86, &empty, &["avx2"]);
+    assert!(custom.is_ok_and(|plan| plan.clones().len() == 1));
+    let x86 = Plan::new("i686-unknown-linux-gnu", TargetArch::X86, &empty, &["avx2"]);
+    assert!(x86.is_ok_and(|plan| plan.clones().len() == 1));
+}
+
+#[test]
+fn nvptx_closure_keeps_architecture_specific_extensions_separate() {
+    let set = TargetFeatureSet::of(&[TargetFeature::named("sm_100"), TargetFeature::named("ptx87")])
+        .implied_in(TargetArch::Nvptx);
+    for feature in ["sm_100", "sm_90", "sm_70", "ptx87", "ptx70"] {
+        assert!(set.contains(TargetFeature::named(feature)), "{feature}");
+    }
+    assert!(!set.contains(TargetFeature::named("sm_90a")));
+    assert_eq!(set.implied_in(TargetArch::Nvptx), set);
+}
+
+#[test]
 fn names_are_every_table_name_once() {
-    assert!(NAMES.windows(2).all(|it| it[0].as_bytes() < it[1].as_bytes()), "sorted, once each");
+    assert!(NAMES.windows(2).all(|it| matches!(it, [a, b] if a < b)), "sorted, once each");
     let mut tables = BTreeSet::new_in(a());
     for table in TARGET_FEATURE_IMPLICATIONS_RAW {
         for &(name, _, implied) in table.iter() {
@@ -123,20 +165,23 @@ fn perfect_hash_finds_each_name_and_nothing_else() {
         assert_eq!(TargetFeature::named(name), feature);
     }
     let fixed = ["", " ", "avx 2", "AVX2", "sse4", "v8.10a", "crt-static", "64bit"];
-    let mut others: Vec<String<Alloc<'static>>, Alloc<'static>> = Vec::new_in(a());
-    others.extend(fixed.iter().map(|it| String::from_str_in(it, a())));
+    let check = |other: &str| {
+        let linear = NAMES.iter().position(|it| *it == other);
+        assert_eq!(TargetFeature::from_name(other).map(TargetFeature::index), linear, "{other:?}");
+    };
+    for other in fixed {
+        check(other);
+    }
     for name in NAMES {
-        others.push(format_in!(a(), "{name}x"));
-        others.push(format_in!(a(), "+{name}"));
-        others.push(format_in!(a(), " {name}"));
-        others.push(String::from_str_in(&name[..name.len() - 1], a()));
+        check(format_in!(a(), "{name}x").as_str());
+        check(format_in!(a(), "+{name}").as_str());
+        check(format_in!(a(), " {name}").as_str());
+        let mut prefix = name.chars();
+        assert!(prefix.next_back().is_some());
+        check(prefix.as_str());
         let mut upper = String::from_str_in(name, a());
         upper.as_mut_str().make_ascii_uppercase();
-        others.push(upper);
-    }
-    for other in &others {
-        let linear = NAMES.iter().position(|it| *it == other.as_str());
-        assert_eq!(TargetFeature::from_name(other).map(TargetFeature::index), linear, "{other:?}");
+        check(upper.as_str());
     }
 }
 
@@ -207,12 +252,22 @@ fn constants_name_their_features() {
 }
 
 #[test]
+fn spare_mask_bits_cannot_become_features() {
+    assert_eq!(TargetFeature::from_bit(COUNT), None);
+    assert_eq!(TargetFeature::from_bit(usize::MAX), None);
+    for feature in TargetFeature::all() {
+        assert_eq!(TargetFeature::from_bit(feature.index()), Some(feature));
+    }
+}
+
+#[test]
 fn sets_iterate_in_name_order() {
     let set =
         TargetFeatureSet::of(&[TargetFeature::FMA, TargetFeature::AVX512F, TargetFeature::F16C]);
     assert!(set.names().eq(["avx512f", "f16c", "fma"]));
     assert_eq!(format_in!(a(), "{set:?}").as_str(), r#"{"avx512f", "f16c", "fma"}"#);
-    let last = TargetFeature::named(NAMES[COUNT - 1]);
+    let Some(&name) = NAMES.last() else { panic!("empty feature table") };
+    let last = TargetFeature::named(name);
     let all: TargetFeatureSet = TargetFeature::all().collect();
     assert!(all.iter().map(TargetFeature::index).eq(0..COUNT));
     assert!(all.contains(last) && all.is_superset(&set) && !set.is_superset(&all));

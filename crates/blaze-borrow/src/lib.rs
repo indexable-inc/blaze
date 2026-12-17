@@ -30,12 +30,40 @@
 //! second drops in unchanged.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;
+
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
 
 pub mod call;
 pub mod inst;
@@ -62,6 +90,10 @@ pub use self_ref::{
 pub use types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 
 use blaze_flow::flow::Origin;
+#[cfg(target_pointer_width = "16")]
+use blaze_flow::wide as index32;
+#[cfg(not(target_pointer_width = "16"))]
+use blaze_own::blaze_int::idx as index32;
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ItemKey, Name, PTy};
 
@@ -221,7 +253,42 @@ impl Head {
     ];
 
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Self::Bool => 0,
+            Self::Char => 1,
+            Self::Int => 2,
+            Self::Uint => 3,
+            Self::Float => 4,
+            Self::Str => 5,
+            Self::Never => 6,
+            Self::Tuple => 7,
+            Self::Record => 8,
+            Self::Union => 9,
+            Self::Ref => 10,
+            Self::Ptr => 11,
+            Self::Array => 12,
+            Self::Slice => 13,
+            Self::Pat => 14,
+            Self::Adt => 15,
+            Self::FnDef => 16,
+            Self::FnPtr => 17,
+            Self::Closure => 18,
+            Self::Future => 19,
+            Self::Coroutine => 20,
+            Self::Param => 21,
+            Self::Alias => 22,
+            Self::Opaque => 23,
+            Self::Infer => 24,
+            Self::Error => 25,
+            Self::ConstValue => 26,
+            Self::ConstParam => 27,
+            Self::Dynamic => 28,
+            Self::ExTrait => 29,
+            Self::ExProj => 30,
+            Self::ExAuto => 31,
+            Self::Foreign => 32,
+            Self::Unread => 33,
+        }
     }
 
     pub fn of(n: blaze_typeck::PNode) -> Head {

@@ -4,9 +4,10 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::{alloc::Allocator, fmt};
+use core::fmt;
 
-use blaze_own::Vec;
+use blaze_own::AllocFailure;
+use crate::Scratch;
 
 /// The codes of RFC 7541's Appendix B, by length: each length's (code, symbol) pairs sorted by
 /// code, symbol 256 being EOS. Generated from the RFC's table; a test checks it is prefix-free
@@ -540,6 +541,9 @@ pub(super) const CODES: [(u32, u8); 257] = [
 /// Why bytes are not a Huffman string (RFC 7541, 5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HuffmanError {
+    Allocation(AllocFailure),
+    /// Another symbol would exceed the decoded field section's remaining budget.
+    OutputLimit,
     /// A code ran past 30 bits, the longest the table has.
     CodePast30Bits,
     /// The string holds EOS, which only padding may begin.
@@ -553,6 +557,8 @@ pub(crate) enum HuffmanError {
 impl fmt::Display for HuffmanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            HuffmanError::Allocation(why) => return write!(f, "allocating Huffman output: {why}"),
+            HuffmanError::OutputLimit => "decoded Huffman text exceeds the field section limit",
             HuffmanError::CodePast30Bits => "a Huffman code is longer than 30 bits",
             HuffmanError::Eos => "a Huffman string holds EOS",
             HuffmanError::LongPadding => "a Huffman string's padding is longer than 7 bits",
@@ -566,22 +572,26 @@ impl core::error::Error for HuffmanError {}
 /// Appends the decoding of `input` to `out`, or says why it is not a Huffman string: EOS inside
 /// it, a code longer than 30 bits, or padding that is longer than 7 bits or not all ones
 /// (RFC 7541, 5.2). On an error, `out` holds the symbols decoded before it.
-pub(crate) fn decode<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result<(), HuffmanError> {
+pub(crate) fn decode(
+    input: &[u8],
+    out: &mut Scratch<'_, u8>,
+    limit: usize,
+) -> Result<(), HuffmanError> {
     let mut code: u32 = 0;
-    let mut len: usize = 0;
-    for byte in input {
-        for shift in (0..8).rev() {
-            code = (code << 1) | u32::from((byte >> shift) & 1);
-            len += 1;
-            if len > 30 {
-                return Err(HuffmanError::CodePast30Bits);
-            }
-            if let Ok(at) = BY_LEN[len].binary_search_by_key(&code, |&(it, _)| it) {
-                let symbol = BY_LEN[len][at].1;
-                if symbol == 256 {
-                    return Err(HuffmanError::Eos);
+    let mut len = 0u8;
+    for &byte in input {
+        for mask in [128u8, 64, 32, 16, 8, 4, 2, 1] {
+            len = len.checked_add(1).ok_or(HuffmanError::CodePast30Bits)?;
+            let codes = BY_LEN.get(usize::from(len)).ok_or(HuffmanError::CodePast30Bits)?;
+            code = code.checked_shl(1).ok_or(HuffmanError::CodePast30Bits)?
+                | u32::from(byte & mask != 0);
+            if let Ok(at) = codes.binary_search_by_key(&code, |&(it, _)| it) {
+                let symbol = codes.get(at).ok_or(HuffmanError::CodePast30Bits)?.1;
+                let Ok(byte) = u8::try_from(symbol) else { return Err(HuffmanError::Eos) };
+                if out.len() >= limit {
+                    return Err(HuffmanError::OutputLimit);
                 }
-                out.push(symbol as u8);
+                out.try_push(byte).map_err(HuffmanError::Allocation)?;
                 code = 0;
                 len = 0;
             }
@@ -590,7 +600,8 @@ pub(crate) fn decode<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result
     if len > 7 {
         return Err(HuffmanError::LongPadding);
     }
-    if code != (1u32 << len) - 1 {
+    // Only the low `len` bits have been shifted in since the last symbol.
+    if code.count_ones() != u32::from(len) {
         return Err(HuffmanError::PaddingNotOnes);
     }
     Ok(())
@@ -598,23 +609,26 @@ pub(crate) fn decode<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, testing};
+    use blaze_own::{SharedAlloc, testing};
 
-    use super::*;
+    use super::{CODES, HuffmanError, Scratch, decode};
+    use crate::{must_ok, must_some};
 
-    fn encode(input: &[u8], alloc: Alloc<'static>) -> Vec<u8, Alloc<'static>> {
-        let (mut acc, mut bits, mut out) = (0u64, 0u32, Vec::new_in(alloc));
+    fn encode(input: &[u8], alloc: SharedAlloc<'static>) -> Scratch<'static, u8> {
+        let (mut acc, mut bits, mut out) = (0u64, 0u32, Scratch::new(alloc));
         for byte in input {
-            let (code, len) = CODES[usize::from(*byte)];
+            let &(code, len) = must_some(CODES.get(usize::from(*byte)), "byte symbol");
             acc = (acc << len) | u64::from(code);
             bits += u32::from(len);
             while bits >= 8 {
                 bits -= 8;
-                out.push((acc >> bits) as u8);
+                let [byte, ..] = (acc >> bits).to_le_bytes();
+                out.push(byte);
             }
         }
         if bits > 0 {
-            out.push(((acc << (8 - bits)) as u8) | (0xff >> bits));
+            let [byte, ..] = (acc << (8 - bits)).to_le_bytes();
+            out.push(byte | (0xff >> bits));
         }
         out
     }
@@ -630,24 +644,24 @@ mod tests {
             (&[0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf], "no-cache"),
             (&[0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9, 0x7d, 0x7f], "custom-key"),
         ];
-        let alloc = testing::heap().alloc();
+        let alloc = testing::heap().shared();
         for (bytes, text) in cases {
-            let mut out = Vec::new_in(alloc);
-            decode(bytes, &mut out).unwrap();
-            assert_eq!(out, text.as_bytes());
-            assert_eq!(encode(text.as_bytes(), alloc), bytes);
+            let mut out = Scratch::new(alloc);
+            must_ok(decode(bytes, &mut out, text.len()), "decode RFC vector");
+            assert_eq!(out.as_slice(), text.as_bytes());
+            assert_eq!(encode(text.as_bytes(), alloc).as_slice(), bytes);
         }
     }
 
     #[test]
     fn every_byte_round_trips_and_the_table_is_prefix_free() {
-        let alloc = testing::heap().alloc();
-        let all: [u8; 256] = core::array::from_fn(|it| it as u8);
-        let mut out = Vec::new_in(alloc);
-        decode(&encode(&all, alloc), &mut out).unwrap();
-        assert_eq!(out, all);
+        let alloc = testing::heap().shared();
+        let all: [u8; 256] = core::array::from_fn(|it| must_ok(u8::try_from(it), "byte index"));
+        let mut out = Scratch::new(alloc);
+        must_ok(decode(encode(&all, alloc).as_slice(), &mut out, all.len()), "decode all bytes");
+        assert_eq!(out.as_slice(), all);
         for (a, &(code_a, len_a)) in CODES.iter().enumerate() {
-            for &(code_b, len_b) in &CODES[a + 1..] {
+            for &(code_b, len_b) in CODES.iter().skip(a + 1) {
                 let shorter = len_a.min(len_b);
                 assert_ne!(
                     code_a >> (len_a - shorter),
@@ -659,14 +673,23 @@ mod tests {
     }
 
     #[test]
+    fn output_limit_stops_before_the_next_symbol() {
+        let alloc = testing::heap().shared();
+        let mut out = Scratch::new(alloc);
+        let bytes = encode(b"000", alloc);
+        assert_eq!(decode(bytes.as_slice(), &mut out, 2), Err(HuffmanError::OutputLimit));
+        assert_eq!(out.as_slice(), b"00");
+    }
+
+    #[test]
     fn bad_padding_and_eos_are_refused() {
-        let mut out = Vec::new_in(testing::heap().alloc());
+        let mut out = Scratch::new(testing::heap().shared());
         // '0' is 00000; padded with zeros instead of ones.
-        assert_eq!(decode(&[0b0000_0000], &mut out), Err(HuffmanError::PaddingNotOnes));
+        assert_eq!(decode(&[0b0000_0000], &mut out, 8), Err(HuffmanError::PaddingNotOnes));
         // Eight bits of ones past a whole symbol: padding longer than 7 bits (no code is all
         // ones short of EOS, which is a prefix of none).
-        assert_eq!(decode(&[0b0000_0111, 0xff], &mut out), Err(HuffmanError::LongPadding));
+        assert_eq!(decode(&[0b0000_0111, 0xff], &mut out, 8), Err(HuffmanError::LongPadding));
         // EOS, 30 ones, then padding.
-        assert_eq!(decode(&[0xff, 0xff, 0xff, 0xff], &mut out), Err(HuffmanError::Eos));
+        assert_eq!(decode(&[0xff, 0xff, 0xff, 0xff], &mut out, 8), Err(HuffmanError::Eos));
     }
 }

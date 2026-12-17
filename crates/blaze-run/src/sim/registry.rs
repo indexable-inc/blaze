@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use blaze_format::Aligned;
-use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -25,11 +25,11 @@ impl Processes for Table {
     }
 }
 
-fn apply(effects: &mut GuardedVec<'_, Effect>, directory: &mut BTreeMap<Name, Vec<u8>>) {
+fn apply(effects: &mut GuardedVec<'_, Effect>, directory: &mut BTreeMap<Name, GuardedVec<'static, u8>>) {
     for effect in effects.drain(..) {
         match effect {
             Effect::Put { name, bytes } => {
-                directory.insert(name, bytes.to_vec());
+                directory.insert(name, GuardedVec::from_iter(bytes.iter().copied()));
             }
             Effect::Remove { name } => {
                 directory.remove(&name);
@@ -42,12 +42,12 @@ fn apply(effects: &mut GuardedVec<'_, Effect>, directory: &mut BTreeMap<Name, Ve
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut table = Table(BTreeMap::new());
     let mut runs: BTreeMap<Pid, Registry> = BTreeMap::new();
-    let mut directory: BTreeMap<Name, Vec<u8>> = BTreeMap::new();
+    let mut directory: BTreeMap<Name, GuardedVec<'static, u8>> = BTreeMap::new();
     let mut effects = GuardedVec::new_in(blaze_own::testing::heap().alloc());
     let mut starts = 0u64;
     let steps = tape.range(1..80, "steps");
     for _ in 0..steps {
-        let pid = Pid(tape.below(u64::from(PIDS), "pid") as u32);
+        let pid = Pid(u32::try_from(tape.below(u64::from(PIDS), "pid")).map_err(harness)?);
         match tape.below(4, "action") {
             // A process starts on a free pid, and registers as a run.
             0 if !table.0.contains_key(&pid) => {
@@ -68,11 +68,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             }
             // It ends cleanly, or dies without removing its entry.
             1 if table.0.contains_key(&pid) => {
-                if let Some(mut registry) = runs.remove(&pid)
-                    && tape.coin("clean end")
-                {
-                    registry.unregister(&mut effects).map_err(harness)?;
-                    apply(&mut effects, &mut directory);
+                if let Some(mut registry) = runs.remove(&pid) {
+                    if tape.coin("clean end") {
+                        registry.unregister(&mut effects).map_err(harness)?;
+                        apply(&mut effects, &mut directory);
+                    }
                 }
                 table.0.remove(&pid);
             }
@@ -80,12 +80,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             _ => {
                 let mut registry = Registry::new();
                 registry.plant = plant;
-                let listing: Vec<(Name, &[u8])> =
+                let listing: GuardedVec<'static, (Name, &[u8])> =
                     directory.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
-                let listed = with_brand(|brand| -> Result<usize, Broke> {
-                    let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
-                    let mut live = LinearGuard::new(Entries::new(), |entries| entries.free(&alloc));
-                    registry.read(&listing, &table, &mut live, &alloc, &mut effects).map_err(harness)?;
+                let listed = BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| -> Result<usize, Broke> {
+                    let mut live = LinearGuard::new(Entries::new(), |entries| entries.free(alloc));
+                    registry.read(&listing, &table, &mut live, alloc, &mut effects).map_err(harness)?;
                     for entry in live.iter() {
                         oracle(table.start_of(entry.name.pid) == Some(entry.name.start), || {
                             format!(
@@ -96,6 +95,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     }
                     Ok(live.len())
                 })?;
+                drop(listing);
                 apply(&mut effects, &mut directory);
                 oracle(directory.len() == listed, || {
                     format!("a read listed {listed} runs and left {} entries", directory.len())
@@ -120,8 +120,8 @@ fn the_oracle_catches_a_pid_taken_for_its_run() {
 #[test]
 fn a_batch_of_events_reads_back_as_written() {
     check(Config::cases(200), |tape| {
-        let rows = tape.below(12, "rows") as usize;
-        let events: Vec<RunEvent> = (0..rows)
+        let rows = tape.index(12, "rows");
+        let events: GuardedVec<'static, RunEvent> = (0..rows)
             .map(|_| {
                 let at = Nanos(tape.next_u64("at"));
                 let one = InstanceKey(key(tape.next_u64("key")));
@@ -134,7 +134,7 @@ fn a_batch_of_events_reads_back_as_written() {
                     5 => RunEvent::TestPassed { test: TestId(one.0) },
                     6 => RunEvent::TestFailed { test: TestId(one.0) },
                     7 => RunEvent::Memory { at, bytes: tape.next_u64("bytes") },
-                    _ => RunEvent::Ended { at, status: tape.next_u32("status") as i32 },
+                    _ => RunEvent::Ended { at, status: i32::from_le_bytes(tape.next_u32("status").to_le_bytes()) },
                 }
             })
             .collect();

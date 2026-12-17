@@ -74,10 +74,12 @@ pub fn publish(effects: &mut impl Effects, plant: Plant) {
 ///
 /// # Safety
 ///
-/// As [`crate::unwind::register`]: the bytes stay at `at` unchanged until the matching
-/// [`crate::unwind::deregister`], and the function they describe is at the address they say.
+/// SAFETY: Supply a previously unregistered, aligned entry at an address
+/// with exposed provenance. Its FDE offset, CFI, personality and LSDA must
+/// match the live code. Keep the entry readable and unchanged, and its
+/// targets valid, through the matching [`crate::unwind::deregister`].
 pub unsafe fn register(at: usize, entry: Entry) {
-    // SAFETY: the caller's contract, which is register's.
+    // SAFETY: Forward the FDE offset from the same entry the caller placed at `at`.
     unsafe { crate::unwind::register(at, entry.fde) }
 }
 

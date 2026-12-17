@@ -138,6 +138,47 @@ pub enum FactKind {
     /// `const fn` / constructor eligibility and `#[rustc_const_unstable]` stability against the
     /// body's crate features). `key`: the callee; `detail`: the body's module.
     ConstCall = 30,
+    /// Whether the item and body belong to the same crate. `key`: the item;
+    /// `detail`: the body's module.
+    SameCrate = 31,
+}
+
+impl FactKind {
+    const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Name => 1,
+            Self::TraitsInScope => 2,
+            Self::Head => 3,
+            Self::Predicates => 4,
+            Self::Adt => 5,
+            Self::ImplBucket => 6,
+            Self::ImplHeader => 7,
+            Self::InherentBucket => 8,
+            Self::AssocItem => 9,
+            Self::Lang => 10,
+            Self::LangPath => 11,
+            Self::Const => 12,
+            Self::Opaque => 13,
+            Self::Attrs => 14,
+            Self::TraitDef => 15,
+            Self::AssocParent => 16,
+            Self::ConstHolds => 17,
+            Self::ConstParams => 18,
+            Self::Closure => 19,
+            Self::AssocGenerics => 20,
+            Self::CrateBucket => 21,
+            Self::Coroutine => 22,
+            Self::BorrowAdt => 23,
+            Self::BorrowHead => 24,
+            Self::TypeAlias => 25,
+            Self::FieldDefaults => 26,
+            Self::MemberVisible => 27,
+            Self::MemberUnstable => 28,
+            Self::AdtHeader => 29,
+            Self::ConstCall => 30,
+            Self::SameCrate => 31,
+        }
+    }
 }
 
 /// One fact a body's check asked for (module docs). Ordered as its bytes are
@@ -154,9 +195,10 @@ impl Fact {
     /// order of their bytes.
     pub fn bytes(&self) -> [u8; 25] {
         let mut out = [0u8; 25];
-        out[0] = self.kind as u8;
-        out[1..17].copy_from_slice(&self.key.to_be_bytes());
-        out[17..25].copy_from_slice(&self.detail.to_be_bytes());
+        let bytes = core::iter::once(self.kind.wire_byte()).chain(self.key.to_be_bytes()).chain(self.detail.to_be_bytes());
+        for (dst, byte) in out.iter_mut().zip(bytes) {
+            *dst = byte;
+        }
         out
     }
 }
@@ -237,7 +279,7 @@ impl<'a> BodyReads<'a> {
     /// The row of `fact`, if the body's check asked for it.
     pub fn get(&self, fact: Fact) -> Option<Read> {
         let at = self.rows.binary_search_by(|row| row.fact.cmp(&fact)).ok()?;
-        Some(self.rows[at])
+        self.rows.as_slice().get(at).copied()
     }
 
     /// The rows of one kind about one key (an item's head: `(FactKind::Head, key)`).
@@ -307,7 +349,7 @@ impl core::hash::Hasher for Fixed {
         self.write(&v.to_le_bytes());
     }
     fn write_usize(&mut self, v: usize) {
-        self.write(&(v as u64).to_le_bytes());
+        self.write(&blaze_own::Int::widen_to::<u64>(v).to_le_bytes());
     }
     fn write_i8(&mut self, v: i8) {
         self.write(&v.to_le_bytes());
@@ -325,7 +367,7 @@ impl core::hash::Hasher for Fixed {
         self.write(&v.to_le_bytes());
     }
     fn write_isize(&mut self, v: isize) {
-        self.write(&(v as i64).to_le_bytes());
+        self.write(&blaze_own::Int::widen_to::<i64>(v).to_le_bytes());
     }
     fn finish(&self) -> u64 {
         self.0.finish()
@@ -361,7 +403,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
             if written.scope != scope || written.lang.is_some() || written.inferred_enum {
                 return Err(ReadsError::UnnamedPath(q));
             }
-            let (start, len) = (written.segments.start as usize, written.segments.len as usize);
+            let (start, len) = (blaze_own::blaze_int::idx(written.segments.start), blaze_own::blaze_int::idx(written.segments.len));
             let names = start.checked_add(len).and_then(|end| segments.get(start..end)).ok_or(ReadsError::UnnamedPath(q))?;
             let mut h = StableHasher::new(NAME_DOMAIN);
             h.u32(scope.0);
@@ -391,6 +433,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
         Question::MemberUnstable(container, name) => about(FactKind::MemberUnstable, container, part(&(name, module))),
         Question::AdtHeader(item) => about(FactKind::AdtHeader, item, 0),
         Question::ConstCall(callee) => about(FactKind::ConstCall, callee, part(&module)),
+        Question::SameCrate(item) => about(FactKind::SameCrate, item, part(&module)),
     })
 }
 
@@ -436,7 +479,7 @@ pub fn facts_with_buckets<'a>(
             Question::ImplsOf(trait_, shape) => {
                 let mut sight_err = None;
                 b.with_trait_reads(trait_, shape, |own, shared| {
-                    let empty = own.is_empty() && shared.is_none_or(|(u, t)| u.is_empty() && t.is_empty());
+                    let empty = own.is_empty() && shared.map_or(true, |(u, t)| u.is_empty() && t.is_empty());
                     if empty {
                         return;
                     }
@@ -479,25 +522,29 @@ pub fn facts_with_buckets<'a>(
             | Question::TraitDef(_) | Question::AssocParent(_) | Question::ConstHolds(..) | Question::ConstParams(_)
             | Question::Closure(..) | Question::Coroutine(..) | Question::AssocGenerics(..) | Question::TypeAlias(_)
             | Question::FieldDefaults(_) | Question::MemberVisible(..) | Question::MemberUnstable(..)
-            | Question::AdtHeader(_) | Question::ConstCall(_) => {}
+            | Question::AdtHeader(_) | Question::ConstCall(_) | Question::SameCrate(_) => {}
         }
     }
     rows.sort_unstable();
-    let mut kept = 0;
-    for i in 0..rows.len() {
-        let row = rows[i];
-        if kept > 0 && rows[kept - 1].fact == row.fact {
-            if let (Some(first), Some(second)) = (rows[kept - 1].answer, row.answer)
-                && first != second
-            {
-                return Err(ReadsError::TwoAnswers { fact: row.fact, first, second });
+    let mut previous: Option<Read> = None;
+    let mut conflict = None;
+    rows.retain_mut(|row| {
+        if let Some(prev) = previous {
+            if prev.fact == row.fact {
+                if let (Some(first), Some(second)) = (prev.answer, row.answer) {
+                    if first != second && conflict.is_none() {
+                        conflict = Some(ReadsError::TwoAnswers { fact: row.fact, first, second });
+                    }
+                }
+                return false;
             }
-            continue;
         }
-        rows[kept] = row;
-        kept += 1;
+        previous = Some(*row);
+        true
+    });
+    if let Some(error) = conflict {
+        return Err(error);
     }
-    rows.truncate(kept);
     Ok(rows)
 }
 
@@ -510,6 +557,14 @@ mod tests {
     const MODULE: ItemKey = ItemKey(7);
     const F: ItemKey = ItemKey(100);
     const G: ItemKey = ItemKey(200);
+
+    #[test]
+    fn same_crate_fact_depends_on_the_callers_module() {
+        let fact = |module| crate::must_ok(super::fact_of(Question::SameCrate(F), module, &[], &[]), "item fact");
+        assert_eq!(fact(MODULE).kind, FactKind::SameCrate);
+        assert_eq!(fact(MODULE).key, F.0);
+        assert_ne!(fact(MODULE).detail, fact(G).detail);
+    }
 
     fn path(scope: u32, start: u32, len: u32) -> BodyPath {
         BodyPath { scope: ScopeId(scope), segments: List { start, len }, lang: None, anchor: None, inferred_enum: false }
@@ -527,7 +582,7 @@ mod tests {
         let segments = [segment("a"), segment("f"), segment("g"), segment("a"), segment("f")];
         let paths = [path(0, 0, 2), path(0, 2, 1), path(0, 3, 2)];
         let questions = [Question::FnSig(G), Question::FnSig(F), Question::Path(ScopeId(0), PathIdx(0)), Question::Path(ScopeId(0), PathIdx(2))];
-        let rows = facts_of(&questions, Some(&[20, 10, 5, 5]), MODULE, &paths, &segments, blaze_own::testing::heap().alloc()).expect("every question names a fact");
+        let rows = crate::must_ok(facts_of(&questions, Some(&[20, 10, 5, 5]), MODULE, &paths, &segments, blaze_own::testing::heap().alloc()), "every question names a fact");
         assert_eq!(rows.len(), 3, "one path written twice is one fact: {rows:?}");
         assert!(rows.windows(2).all(|w| w[0].fact.bytes() < w[1].fact.bytes()), "sorted by the fact's bytes, no duplicate: {rows:?}");
         assert_eq!(rows[1].fact, Fact { kind: FactKind::Head, key: F.0, detail: 0 });

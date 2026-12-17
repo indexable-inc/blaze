@@ -13,13 +13,13 @@ pub const BUCKETS: usize = 64;
 /// The bucket `value` lands in.
 #[inline(always)]
 pub const fn bucket(value: u64) -> usize {
-    63 - (value | 1).leading_zeros() as usize
+    63 - crate::int::idx((value | 1).leading_zeros())
 }
 
 #[inline(always)]
 fn bucket_with(value: u64, plant: impl Planted<DistPlant>) -> usize {
     if plant.has(DistPlant::BucketOffByOne) {
-        let past = 64 - value.leading_zeros() as usize;
+        let past = 64 - crate::int::idx(value.leading_zeros());
         if past > 63 { 63 } else { past }
     } else {
         bucket(value)
@@ -36,6 +36,7 @@ pub struct Bracket {
 impl Bracket {
     /// The bounds of bucket `at` (at most 63).
     pub const fn of(at: usize) -> Bracket {
+        let at = if at > 63 { 63 } else { at };
         let low = if at == 0 { 0 } else { 1u64 << at };
         let high = if at >= 63 { u64::MAX } else { (1u64 << (at + 1)) - 1 };
         Bracket { low, high }
@@ -64,12 +65,12 @@ impl Dist {
     #[inline(always)]
     pub fn record_with(&mut self, value: u64, plant: impl Planted<DistPlant>) {
         let at = bucket_with(value, plant);
-        self.buckets[at] = self.buckets[at].wrapping_add(1);
+        self.buckets[at] = self.buckets[at].saturating_add(1);
     }
 
     /// How many values were recorded.
     pub fn count(&self) -> u64 {
-        self.buckets.iter().fold(0u64, |sum, n| sum.wrapping_add(*n))
+        self.buckets.iter().fold(0u64, |sum, n| sum.saturating_add(*n))
     }
 
     pub fn buckets(&self) -> &[u64; BUCKETS] {
@@ -83,19 +84,20 @@ impl Dist {
 
     pub fn plus(&mut self, other: &Dist) {
         for (mine, theirs) in self.buckets.iter_mut().zip(other.buckets.iter()) {
-            *mine = mine.wrapping_add(*theirs);
+            *mine = mine.saturating_add(*theirs);
         }
     }
 
     /// The bracket of the value at nearest rank `ceil(count * permille / 1000)` (at least 1);
     /// `None` for an empty distribution. `permille` above 1000 is read as 1000.
     pub fn at_permille(&self, permille: u32, plant: impl Planted<DistPlant>) -> Option<Bracket> {
-        let count = self.count();
+        let count = self.buckets.iter().fold(0u128, |sum, n| sum + u128::from(*n));
         if count == 0 {
             return None;
         }
         let permille = u128::from(if permille > 1000 { 1000 } else { permille });
-        let wanted = (u128::from(count) * permille).div_ceil(1000);
+        let scaled = count * permille;
+        let wanted = scaled / 1000 + u128::from(scaled % 1000 != 0);
         let rank = if wanted == 0 { 1 } else { wanted };
         let mut seen = 0u128;
         for (at, n) in self.buckets.iter().enumerate() {

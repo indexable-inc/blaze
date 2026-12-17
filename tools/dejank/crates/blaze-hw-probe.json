@@ -1,0 +1,73 @@
+{
+  "crate": "blaze-hw-probe",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Harden hardware calibration validation, exact bandwidth/stride accounting, fallible accelerator attachment, and swizzle/dispatch synthesis",
+      "mechanism": "Validated calibration measurements and bounded compute sample collection with exact integer ratios and actual accessed bytes (probe.rs); added fallible non-mutating try_set_neural_accelerator without silently discarding memory levels (profile.rs); widened swizzle address arithmetic, bounded vector iteration, checked thread/resource accounting, matched neural accelerator dispatch to supported element types, and stabilized schedule tie-breaking (synth.rs).",
+      "files": [
+        "crates/blaze-hw-probe/src/probe.rs",
+        "crates/blaze-hw-probe/src/profile.rs",
+        "crates/blaze-hw-probe/src/synth.rs",
+        "crates/blaze-hw-probe/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible div_ceil, is_multiple_of, and midpoint calls",
+      "mechanism": "Replaced .div_ceil, .is_multiple_of, and .midpoint across lib.rs, probe.rs, profile.rs, and synth.rs with overflow-safe Stage-0-compatible helpers and verified workspace signature parity.",
+      "files": [
+        "crates/blaze-hw-probe/src/lib.rs",
+        "crates/blaze-hw-probe/src/probe.rs",
+        "crates/blaze-hw-probe/src/profile.rs",
+        "crates/blaze-hw-probe/src/synth.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate narrowing casts and unchecked indexing in hardware probe",
+      "mechanism": "Replaced 16 narrowing casts and 2 unchecked indexing sites across probe.rs, profile.rs, and synth.rs with checked/widening conversions and safe accessors.",
+      "files": [
+        "crates/blaze-hw-probe/src/probe.rs",
+        "crates/blaze-hw-probe/src/profile.rs",
+        "crates/blaze-hw-probe/src/synth.rs"
+      ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Replace the test-only host clock and cast-heavy runner with a deterministic CPU trace.",
+      "mechanism": "Replay all 33 standard probes and assert the L1 boundary, bandwidth, launch cost, compute throughput, schedule and allocator cleanup.",
+      "files": [
+        "crates/blaze-hw-probe/src/lib.rs",
+        "crates/blaze-hw-probe/src/probe.rs",
+        "crates/blaze-hw-probe/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Live calibration and schedule-synthesis crate consumed by gpu, blaze-gpu-emit, and blaze-silicon."
+  },
+  "conclusions": [
+    "No unsafe code, FFI, sysctl, or CPUID exists in blaze-hw-probe; all 5 source files audited and cleared of P0/P1 defects (#3914).",
+    "H249 (#4127) removed Stage-0-incompatible div_ceil, is_multiple_of, and midpoint calls and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review replaced five production `as` casts in profile.rs with const-safe widening for bank spans and throughput. Probe schedules already use cap::Vec.",
+    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 static audit guarded top-k cap::Vec scratch on return and unwind. OOM can still panic because gpu/examples/silicon_bench calls synthesize_top_k_schedules and blaze-gpu-emit exhaustively matches SynthError. Live CPU buffer indexing is test-only. Guarded live probe buffers and returned measurements and schedules through test assertions.",
+    "H442 static review found no external caller of the removed test runner. PR #4274 kept the top-k signature used by gpu/examples/silicon_bench. No builds or tests run."
+  ]
+}

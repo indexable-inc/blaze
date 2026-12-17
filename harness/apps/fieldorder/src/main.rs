@@ -27,6 +27,11 @@ impl Lcg {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         self.0 >> 11
     }
+
+    fn next_word(&mut self) -> u32 {
+        let [a, b, c, d, ..] = self.next().to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
+    }
 }
 
 /// `rows` rows, every field written once.
@@ -35,29 +40,30 @@ fn fill(rows: usize) -> Vec<Row> {
     let mut lcg = Lcg(0x6669_6c6c);
     let mut table = Vec::with_capacity(rows);
     for _ in 0..rows {
-        let key = [lcg.next() as u32, lcg.next() as u32, lcg.next() as u32, lcg.next() as u32];
+        let key = std::array::from_fn(|_| lcg.next_word());
         let seed = lcg.next();
         let mut payload = [0u64; 21];
-        for (at, it) in payload.iter_mut().enumerate() {
-            *it = seed.rotate_left(at as u32);
+        for (at, it) in (0u32..).zip(&mut payload) {
+            *it = seed.rotate_left(at);
         }
-        table.push(Row { key, payload, weight: lcg.next() as u32 });
+        table.push(Row { key, payload, weight: lcg.next_word() });
     }
     table
 }
 
 /// `visits` rows picked at random, each read for its `key` and `weight`: the hot loop.
 #[inline(never)]
-fn visit(rows: &[Row], visits: u64) -> u64 {
+fn visit(rows: &[Row], visits: u64) -> Result<u64, Box<dyn std::error::Error>> {
     let mut lcg = Lcg(0x7669_7369_74);
     // `rows.len()` is a power of two.
-    let mask = rows.len() as u64 - 1;
+    let mask = u64::try_from(rows.len().checked_sub(1).ok_or("empty table")?)?;
     let mut sum = 0u64;
     for _ in 0..visits {
-        let row = &rows[(lcg.next() & mask) as usize];
-        sum = sum.wrapping_mul(31).wrapping_add(u64::from(row.key[0] ^ row.weight));
+        let row = rows.get(usize::try_from(lcg.next() & mask)?).ok_or("row outside table")?;
+        let [first, ..] = row.key;
+        sum = sum.wrapping_mul(31).wrapping_add(u64::from(first ^ row.weight));
     }
-    sum
+    Ok(sum)
 }
 
 /// The payload of the first rows, read once: the cold path.
@@ -72,16 +78,16 @@ fn checksum(rows: &[Row]) -> u64 {
     sum
 }
 
-fn main() -> ExitCode {
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || {
         eprintln!("usage: fieldorder [ROWS_LOG2 (0 to 28) [VISITS]]");
-        ExitCode::FAILURE
+        Ok(ExitCode::FAILURE)
     };
     let rows_log2: u32 = match args.first().map(|it| it.parse::<u32>()) {
         None => 10,
         Some(Ok(it)) if it <= 28 => it,
-        Some(_) => return usage(),
+        Some(Ok(_) | Err(_)) => return usage(),
     };
     let visits: u64 = match args.get(1).map(|it| it.parse::<u64>()) {
         None => 10_000,
@@ -92,12 +98,12 @@ fn main() -> ExitCode {
         return usage();
     }
     let rows = fill(1 << rows_log2);
-    let sum = visit(&rows, visits);
+    let sum = visit(&rows, visits)?;
     println!(
         "{} rows of {} bytes, {visits} visits: sum {sum:016x}, payload {:016x}",
         rows.len(),
         std::mem::size_of::<Row>(),
         checksum(&rows)
     );
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }

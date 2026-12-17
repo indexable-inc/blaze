@@ -7,7 +7,7 @@
 //! - If it is a private inherent method on a struct in the same crate taking `&self` / `&mut self`
 //!   with no explicit view annotation, we lower & type-check its body (and any transitive private
 //!   inherent callees on the same struct, bounded by `MAX_INFER_METHODS`), call
-//!   `blaze_typeck::infer_private_method_view`, and run a bounded Kleene fixed-point so callers
+//!   `blaze_typeck::infer_private_method_view_with_bindings`, and run a bounded Kleene fixed-point so callers
 //!   get automatic split-borrow ergonomics without writing explicit view annotations.
 
 use blaze_own::Alloc;
@@ -16,7 +16,8 @@ use blaze_typeck as tc;
 use blaze_typeck::{FieldView, ItemKey, Mutbl, PNode};
 
 use super::super::body::lower_member;
-use super::super::check::{Records, check_body};
+use super::super::body_reads::check_body_keyed;
+use super::super::check::Records;
 use super::super::source::NamesSource;
 use super::super::spell::Spelling;
 use crate::guarded::{Covariant, dedup_sorted_by, guard};
@@ -27,57 +28,47 @@ const MAX_INFER_METHODS: usize = 32;
 /// Fast syntactic check that an item's text has private visibility (no leading `pub` after
 /// attributes, comments, and whitespace).
 fn is_private_item_text(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // Skip ASCII whitespace.
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        // Skip line comments (`//...`).
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Skip block comments (`/* ... */`, nested).
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1u32;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte.is_ascii_whitespace() {
+            rest = tail;
+        } else if let Some(comment) = rest.strip_prefix(b"//") {
+            rest = comment.splitn(2, |&b| b == b'\n').nth(1).unwrap_or(&[]);
+        } else if let Some(comment) = rest.strip_prefix(b"/*") {
+            rest = comment;
+            let mut depth = 1usize;
+            while depth > 0 {
+                if let Some(after) = rest.strip_prefix(b"/*") {
                     depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    rest = after;
+                } else if let Some(after) = rest.strip_prefix(b"*/") {
                     depth -= 1;
-                    i += 2;
+                    rest = after;
+                } else if let Some((_, after)) = rest.split_first() {
+                    rest = after;
                 } else {
-                    i += 1;
+                    return true;
                 }
             }
-            continue;
-        }
-        // Skip outer attributes (`#[...]`).
-        if i + 1 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'[' {
-            i += 2;
-            let mut depth = 1u32;
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
+        } else if let Some(attribute) = rest.strip_prefix(b"#[") {
+            rest = attribute;
+            let mut depth = 1usize;
+            while depth > 0 {
+                let Some((&b, after)) = rest.split_first() else { return true };
+                match b {
                     b'[' => depth += 1,
                     b']' => depth -= 1,
                     _ => {}
                 }
-                i += 1;
+                rest = after;
             }
-            continue;
+        } else {
+            break;
         }
-        break;
     }
-    let rest = &bytes[i..];
     if rest.starts_with(b"pub") {
         let next = rest.get(3).copied();
-        if next.is_none_or(|b| b.is_ascii_whitespace() || b == b'(') {
+        if next.map_or(true, |b| b.is_ascii_whitespace() || b == b'(') {
             return false;
         }
     }
@@ -102,10 +93,10 @@ fn private_inherent_candidate<'n, S: NamesSource<'n>>(
     if f.param_views.iter().any(|&(idx, _)| idx == 0) {
         return None;
     }
-    if let Some(oc) = owner_crate
-        && f.lib.crate_prefix() != oc
-    {
-        return None;
+    if let Some(oc) = owner_crate {
+        if f.lib.crate_prefix() != oc {
+            return None;
+        }
     }
     if !is_private_item_text(f.text) {
         return None;
@@ -157,10 +148,10 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
                 }
             }
         }
-        if let Some((adt, mutbl)) = private_inherent_candidate(r, owner, owner_crate, key)
-            && !work.0.iter().any(|&(existing, _, _)| existing == key)
-        {
-            with alloc = alloc { work.0.push((key, adt, mutbl)) };
+        if let Some((adt, mutbl)) = private_inherent_candidate(r, owner, owner_crate, key) {
+            if !work.0.iter().any(|&(existing, _, _)| existing == key) {
+                with alloc = alloc { work.0.push((key, adt, mutbl)) };
+            }
         }
     }
 
@@ -183,8 +174,8 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     let mut summaries = guard(Vec::<NodeSummary<'_>>::new(), alloc);
 
     let mut cursor = 0usize;
-    while cursor < work.0.len() && summaries.0.len() < MAX_INFER_METHODS {
-        let (method_key, struct_adt, mutbl) = work.0[cursor];
+    while summaries.0.len() < MAX_INFER_METHODS {
+        let Some(&(method_key, struct_adt, mutbl)) = work.0.get(cursor) else { break };
         cursor += 1;
         if summaries.0.iter().any(|s| s.key == method_key) {
             continue;
@@ -227,7 +218,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
             continue;
         };
         let scope = body.scope(&spell);
-        let Ok(done) = check_body(r, &body, &scope) else {
+        let Ok((done, report)) = check_body_keyed(r, &body, &scope, None, None, None) else {
             with alloc = alloc {
                 summaries.0.push(NodeSummary {
                     key: method_key,
@@ -253,17 +244,20 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
         }
 
         let bview = body.typeck.view(r.store.tys.view());
-        let inf = tc::infer_private_method_view(&bview, &done, alloc);
+        let bindings: &[tc::CallArgBinding] = report.as_ref().map_or(&[], |report| report.bindings.as_slice());
+        let inf = tc::infer_private_method_view_with_bindings(&bview, &done, bindings, alloc);
 
         // Queue any transitive private inherent callees on the SAME struct.
         for &(callee_k, param_idx) in &inf.callee_uses {
-            if param_idx == 0
-                && let Some((c_adt, c_mutbl)) = private_inherent_candidate(r, owner, owner_crate, callee_k)
-                && c_adt == struct_adt
-                && work.0.len() < MAX_INFER_METHODS
-                && !work.0.iter().any(|&(wk, _, _)| wk == callee_k)
-            {
-                with alloc = alloc { work.0.push((callee_k, c_adt, c_mutbl)) };
+            if param_idx == 0 {
+                if let Some((c_adt, c_mutbl)) = private_inherent_candidate(r, owner, owner_crate, callee_k) {
+                    if c_adt == struct_adt
+                        && work.0.len() < MAX_INFER_METHODS
+                        && !work.0.iter().any(|&(wk, _, _)| wk == callee_k)
+                    {
+                        with alloc = alloc { work.0.push((callee_k, c_adt, c_mutbl)) };
+                    }
+                }
             }
         }
 
@@ -294,36 +288,38 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
 
     for _round in 0..=n.saturating_mul(2).max(1) {
         let mut changed = false;
-        for i in 0..n {
-            if views[i].is_whole() {
+        for (i, summary) in summaries.iter().enumerate() {
+            let Some(&current) = views.get(i) else { break };
+            if current.is_whole() {
                 continue;
             }
-            let mut next = views[i];
-            for &(callee_k, param_idx) in summaries[i].callee_uses.iter() {
+            let mut next = current;
+            for &(callee_k, param_idx) in summary.callee_uses.iter() {
                 // Case A: another inferred private helper in this SCC/worklist (param 0).
-                if param_idx == 0
-                    && let Some(j) = summaries.iter().position(|s| s.key == callee_k)
-                {
-                    next = next.union(&views[j]);
-                    continue;
+                if param_idx == 0 {
+                    if let Some((_, callee_view)) = summaries.iter().zip(views.iter()).find(|(s, _)| s.key == callee_k) {
+                        next = next.union(callee_view);
+                        continue;
+                    }
                 }
                 // Case B: callee has an explicit view on `param_idx`.
-                if let Some(f) = r.store.fns.get(&callee_k)
-                    && let Some(&(_, ev)) = f.param_views.iter().find(|&&(ix, _)| ix == param_idx)
-                {
-                    next = next.union(&ev);
-                    continue;
+                if let Some(f) = r.store.fns.get(&callee_k) {
+                    if let Some(&(_, ev)) = f.param_views.iter().find(|&&(ix, _)| ix == param_idx) {
+                        next = next.union(&ev);
+                        continue;
+                    }
                 }
                 // Case C: unknown / public / un-viewed callee -> conservatively whole receiver.
-                let whole = if summaries[i].mutbl == Mutbl::Mut {
+                let whole = if summary.mutbl == Mutbl::Mut {
                     FieldView::WHOLE_MUT
                 } else {
                     FieldView::WHOLE_SHARED
                 };
                 next = next.union(&whole);
             }
-            if next != views[i] {
-                views[i] = next;
+            if next != current {
+                let Some(slot) = views.get_mut(i) else { break };
+                *slot = next;
                 changed = true;
             }
         }
@@ -333,9 +329,8 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     }
 
     // 4. Emit inferred non-whole views for all requested root callees.
-    for &(root_k, _, _) in &work.0[..root_count] {
-        if let Some(i) = summaries.iter().position(|s| s.key == root_k) {
-            let v = views[i];
+    for &(root_k, _, _) in work.0.iter().take(root_count) {
+        if let Some((_, &v)) = summaries.iter().zip(views.iter()).find(|(s, _)| s.key == root_k) {
             if !v.is_whole() {
                 with alloc = out.get().1 { out.push((root_k.0, 0, v)) };
             }

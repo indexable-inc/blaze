@@ -1,21 +1,92 @@
 //! What every record of this crate is written and read with: a column's place, a record's
 //! string table, offsets in a buffer, and the checks a view makes once when it is read.
 
+use core::mem::{align_of, size_of, size_of_val};
 use core::ops::Range;
 
 use blaze_format::{FormatError, Record, Slice, Writer};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Int};
+pub(crate) use blaze_own::blaze_int::idx as wide;
 
 use crate::error::BuildError;
 use crate::scratch::{ScratchString, scratch_string};
 
-/// A finished record's bytes, as blaze-format's [`Writer::finish`] hands them back: its
-/// `std` vector until the builders write through `Writer<Own<Alloc>>` (blaze-format has the
-/// blaze-own form; the holders outside move with it), the one place this crate names `std`.
+/// A finished record's bytes, returned by [`Writer::finish`] in the caller's allocator.
 pub type RecordBytes<'a> = std::vec::Vec<u8, Alloc<'a>>;
 
 /// No row: a parent at the top, an item index not given.
 pub(crate) const NONE: u32 = u32::MAX;
+
+/// Replays the writer in push order. Every table starts exactly after the previous
+/// table and its zero padding, including empty slices whose offsets `follow` ignores.
+pub(crate) struct Layout<'a> {
+    buffer: &'a [u8],
+    end: usize,
+}
+
+impl<'a> Layout<'a> {
+    pub(crate) fn new(buffer: &'a [u8]) -> Self {
+        Self { buffer, end: blaze_format::HEADER_LEN }
+    }
+
+    fn pad(&mut self, align: usize) -> Result<u64, FormatError> {
+        let at = u64::try_from(self.end).map_err(|_| FormatError::Header("record offset overflow"))?;
+        let invalid = || FormatError::Invalid { at, what: "missing or nonzero record padding" };
+        let end = blaze_format::zero_copy::align_up(self.end, align).map_err(|_| invalid())?;
+        let padding = self.buffer.get(self.end..end).ok_or_else(invalid)?;
+        if padding.iter().any(|&byte| byte != 0) {
+            return Err(invalid());
+        }
+        self.end = end;
+        u64::try_from(end).map_err(|_| invalid())
+    }
+
+    /// A direct `Writer::push_slice`, which aligns even an empty table.
+    pub(crate) fn pushed<T: Record>(&mut self, field: &'a Slice<T>) -> Result<&'a [T], FormatError> {
+        let start = self.pad(align_of::<T>())?;
+        // The table starts at field + offset. Check the inverse directly so
+        // only a diagnostic needs to locate an arbitrary field in the buffer.
+        let invalid = |what| FormatError::Invalid { at: at_of_record(field, self.buffer), what };
+        let misplaced = || invalid("a table outside its writer position");
+        let expected = start.checked_add_signed(-i64::from(field.offset)).ok_or_else(misplaced)?;
+        let index = usize::try_from(expected).map_err(|_| misplaced())?;
+        if self.buffer.get(index..).map(<[u8]>::as_ptr) != Some(core::ptr::addr_of!(*field).cast()) {
+            return Err(misplaced());
+        }
+        let rows = field.follow(self.buffer)?;
+        self.end = self.end.checked_add(size_of_val(rows))
+            .ok_or_else(|| invalid("table end overflow"))?;
+        Ok(rows)
+    }
+
+    /// Unlike a direct push, `Column::push` omits empty tables entirely.
+    pub(crate) fn column<T: Record>(&mut self, field: &'a Slice<T>) -> Result<&'a [T], FormatError> {
+        if !field.is_empty() {
+            return self.pushed(field);
+        }
+        if field.offset != 0 {
+            return Err(FormatError::Invalid {
+                at: at_of_record(field, self.buffer),
+                what: "an empty column with a nonzero offset",
+            });
+        }
+        Ok(&[])
+    }
+
+    pub(crate) fn finish<R: Record>(mut self) -> Result<(), FormatError> {
+        let at = blaze_format::header(self.buffer)?.root;
+        if self.pad(align_of::<R>())? != at {
+            return Err(FormatError::Invalid { at, what: "a root outside its writer position" });
+        }
+        self.end = self.end.checked_add(size_of::<R>())
+            .ok_or(FormatError::Invalid { at, what: "root end overflow" })?;
+        self.pad(blaze_format::ALIGN)?;
+        if self.end != self.buffer.len() {
+            return Err(FormatError::Invalid { at, what: "trailing bytes after the padded root" });
+        }
+        Ok(())
+    }
+}
 
 blaze_format::record! {
     /// Text in a record's string table: `len` bytes from byte `at`, a whole `str` that was
@@ -29,19 +100,17 @@ blaze_format::record! {
 
 impl Text {
     pub(crate) fn range(self) -> Range<usize> {
-        wide(self.at)..wide(self.at) + wide(self.len)
+        let start = wide(self.at);
+        start..start.saturating_add(wide(self.len))
     }
-}
-
-/// `value` as a `usize`: every target blaze runs on has a `usize` of 64 bits.
-pub(crate) fn wide(value: u32) -> usize {
-    usize::try_from(value).expect("a u32 fits a usize on every target blaze runs on")
 }
 
 /// How far `bytes`, a part of `buffer`, are from its start: what a [`FormatError`] names.
 pub(crate) fn at_of(bytes: &[u8], buffer: &[u8]) -> u64 {
-    let at = bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr());
-    u64::try_from(at).expect("a byte offset fits a u64 on every target blaze runs on")
+    // Record::check can be called with unrelated slices. Compare byte positions
+    // without assuming common provenance, even for an empty slice at the end.
+    let at = buffer.partition_point(|byte| core::ptr::addr_of!(*byte) < bytes.as_ptr());
+    at.widen_to::<u64>()
 }
 
 /// [`at_of`] of a record read from `buffer`.
@@ -51,7 +120,7 @@ pub(crate) fn at_of_record<T: Record>(record: &T, buffer: &[u8]) -> u64 {
 
 /// Where the field `offset` bytes into a record written at `at` is.
 pub(crate) fn field_at(at: u64, offset: usize) -> u64 {
-    at + u64::try_from(offset).expect("a field's offset fits a u64")
+    at.saturating_add(offset.widen_to::<u64>())
 }
 
 /// A count of `table`'s rows as the `u32` a record holds, refused past `u32::MAX`.
@@ -77,25 +146,39 @@ impl Column {
     }
 
     /// The slice of this column for the field `offset` bytes into a record written at `at`.
-    pub(crate) fn slice<T>(self, at: u64, offset: usize) -> Slice<T> {
+    pub(crate) fn try_slice<T>(self, at: u64, offset: usize) -> Result<Slice<T>, blaze_format::Unfit> {
         match self.len {
-            0 => Slice::EMPTY,
-            len => Slice::between(field_at(at, offset), self.at, len),
+            0 => Ok(Slice::EMPTY),
+            len => Slice::between_as(field_at(at, offset), self.at, len),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn column_distance_includes_the_root_field_offset() {
+    let column = Column { at: 64, len: 1 };
+    let root = 64 + (1u64 << 31) - 8;
+    let Ok(slice) = column.try_slice::<u8>(root, 8) else { panic!("i32::MIN should fit") };
+    assert_eq!(slice.offset, i32::MIN);
+    assert!(column.try_slice::<u8>(root, 9).is_err());
 }
 
 /// Pushes `root` as the last record of `out` and finishes the buffer with it as its root.
 /// `make` builds the root from where it will be written, so its slices can be made.
 pub(crate) fn finish_with<'a, R: Record>(
     mut out: Writer<Alloc<'a>>,
-    make: impl FnOnce(u64) -> R,
-) -> RecordBytes<'a> {
+    table: &'static str,
+    make: impl FnOnce(u64) -> Result<R, blaze_format::Unfit>,
+) -> Result<RecordBytes<'a>, BuildError> {
     let at = out.next::<R>();
-    let root = make(at);
+    let root = make(at).map_err(|unfit| match unfit {
+        blaze_format::Unfit::Far { .. } | blaze_format::Unfit::Long { .. } => BuildError::TooLarge { table },
+        blaze_format::Unfit::Forward { .. } => BuildError::Disagrees { table, what: "column follows its root" },
+    })?;
     let written = out.push(&root);
     debug_assert_eq!(written, at);
-    out.finish(at)
+    Ok(out.finish(at))
 }
 
 /// A string table while it is built: each pushed text is appended whole, so the table is UTF-8
@@ -125,8 +208,8 @@ impl<'a> Strings<'a> {
     }
 
     /// The text `text` names, a [`Text`] this table gave.
-    pub(crate) fn of(&self, text: Text) -> &str {
-        &self.text.0.as_str()[text.range()]
+    pub(crate) fn of(&self, text: Text) -> Option<&str> {
+        text_in(self.text.0.as_str(), text)
     }
 
     /// Appends the text `text` names in `staging` to this table.
@@ -136,7 +219,8 @@ impl<'a> Strings<'a> {
         text: Text,
         table: &'static str,
     ) -> Result<Text, BuildError> {
-        self.push(staging.of(text), table)
+        let name = staging.of(text).ok_or(BuildError::BadIndex { table, index: text.at })?;
+        self.push(name, table)
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -154,7 +238,10 @@ pub(crate) fn text_in(strings: &str, text: Text) -> Option<&str> {
 
 /// The text `text` names in `strings`, which the view's `read` checked with [`check_text`].
 pub(crate) fn text_of(strings: &str, text: Text) -> &str {
-    text_in(strings, text).expect("every name of a record is checked when its view is read")
+    let Some(name) = text_in(strings, text) else {
+        panic!("every name of a record is checked when its view is read");
+    };
+    name
 }
 
 /// [`text_in`], refused as a [`FormatError`] naming the row it is in.

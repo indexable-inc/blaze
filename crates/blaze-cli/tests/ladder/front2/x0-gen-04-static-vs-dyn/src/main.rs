@@ -11,7 +11,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::Sized;
 
 trait Eval {
     fn eval(&self, x: u32) -> u32;

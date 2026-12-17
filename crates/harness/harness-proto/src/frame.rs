@@ -8,16 +8,17 @@
 //!
 //! The JSON protocol before schema 1 used types 1, 3 and 4; [`check`] refuses them by name.
 //!
-//! Sans-IO: [`frame`] makes a frame's bytes, [`split`] takes the first whole frame off the bytes a driver has read so
-//! far. A driver writes a frame's bytes in one write (so frames from two writers never interleave mid-frame) and keeps
-//! reading into its buffer while [`split`] says `None`; the blocking and async read/write wrappers that lived here
-//! (`read`, `write`, `aio::*`) are each caller's driver now.
+//! [`frame`] encodes a complete frame. A stream driver checks a header with [`check`] before reading the
+//! payload. Buffered readers use [`split`] to consume one complete frame at a time.
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
-use blaze_text::{Put, Show, Writes};
+use blaze_own::AllocFailure;
+use blaze_text::{Put, PutDisplay, Show, Writes};
+
+/// Owned wire data can cross a thread boundary or outlive a suspended write.
+pub type Bytes<A> = crate::OwnedVec<u8, A>;
 
 /// Raw terminal bytes.
 pub const T_DATA: u8 = 2;
@@ -41,11 +42,14 @@ pub enum FrameError {
     UnknownType { t: u8 },
     /// A payload past [`MAX_FRAME`].
     TooLong { len: usize },
+    /// The allocator refused an otherwise valid frame.
+    Allocation(AllocFailure),
 }
 
 impl Show for FrameError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            Self::Allocation(error) => _ = out.put_display(&error),
             Self::JsonProtocol { t } => {
                 out.str("frame type ")
                     .int(t)
@@ -74,39 +78,44 @@ impl core::fmt::Display for FrameError {
     }
 }
 
-/// For `unwrap` in tests: the same text.
+/// For test failures: the same text.
 impl core::fmt::Debug for FrameError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 
-impl core::error::Error for FrameError {}
-
-/// A frame's bytes in `alloc`: header and payload.
-///
-/// # Panics
-/// As [`head`].
-#[must_use]
-pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Vec<u8, A> {
-    let mut b = Vec::with_capacity_in(HEAD + payload.len(), alloc);
-    b.extend_from_slice(&head(t, payload.len()));
-    b.extend_from_slice(payload);
-    b
+impl core::error::Error for FrameError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Allocation(error) => Some(error),
+            Self::JsonProtocol { .. } | Self::UnknownType { .. } | Self::TooLong { .. } => None,
+        }
+    }
 }
 
-/// A frame's header.
+/// Encode a frame, checking the size before allocating.
 ///
-/// # Panics
-/// For a payload past [`MAX_FRAME`] (a bug in the writer: nothing harness writes is that large).
+/// # Errors
+/// A header [`check`] refuses, or the allocator's failure to reserve the complete frame.
+pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Result<Bytes<A>, FrameError> {
+    let header = head(t, payload.len());
+    if payload.len() > MAX_FRAME {
+        return Err(FrameError::TooLong { len: payload.len() });
+    }
+    check(&header)?;
+    let total = HEAD.checked_add(payload.len()).ok_or(FrameError::TooLong { len: payload.len() })?;
+    let mut bytes = Bytes::try_with_capacity_in(total, alloc).map_err(FrameError::Allocation)?;
+    bytes.try_extend_from_slice(&header).map_err(FrameError::Allocation)?;
+    bytes.try_extend_from_slice(payload).map_err(FrameError::Allocation)?;
+    Ok(bytes)
+}
+
+/// A frame's header. Saturate lengths wider than the wire field so [`check`] rejects every oversized frame.
 #[must_use]
 pub fn head(t: u8, len: usize) -> [u8; HEAD] {
-    assert!(len <= MAX_FRAME, "harness-proto: a frame payload is past the {MAX_FRAME}-byte limit");
-    let mut h = [0u8; HEAD];
-    h[0] = t;
-    // At most MAX_FRAME (asserted above), so it fits in 32 bits.
-    h[1..].copy_from_slice(&(len as u32).to_be_bytes());
-    h
+    let [a, b, c, d] = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
+    [t, a, b, c, d]
 }
 
 /// A header's type and payload length, or why it is refused.
@@ -114,16 +123,17 @@ pub fn head(t: u8, len: usize) -> [u8; HEAD] {
 /// # Errors
 /// A type this schema does not have (naming the JSON protocol's), or a length past the limit.
 pub fn check(h: &[u8; HEAD]) -> Result<(u8, usize), FrameError> {
-    let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
-    match h[0] {
+    let [t, a, b, c, d] = *h;
+    match t {
         T_DATA | T_CBOR | T_EVENT => {}
         t @ (1 | 3 | 4) => return Err(FrameError::JsonProtocol { t }),
         t => return Err(FrameError::UnknownType { t }),
     }
+    let len = bstd::int::idx(u32::from_be_bytes([a, b, c, d]));
     if len > MAX_FRAME {
         return Err(FrameError::TooLong { len });
     }
-    Ok((h[0], len))
+    Ok((t, len))
 }
 
 /// The first whole frame in `buf`: its type, its payload, and how many bytes it took; `Ok(None)` while `buf` holds only
@@ -132,25 +142,58 @@ pub fn check(h: &[u8; HEAD]) -> Result<(u8, usize), FrameError> {
 /// # Errors
 /// A header [`check`] refuses.
 pub fn split(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, FrameError> {
-    let Some(h) = buf.first_chunk::<HEAD>() else { return Ok(None) };
-    let (t, len) = check(h)?;
-    Ok(buf.get(HEAD..HEAD + len).map(|p| (t, p, HEAD + len)))
+    let Some(header) = buf.get(..HEAD) else { return Ok(None) };
+    let mut h = [0; HEAD];
+    h.copy_from_slice(header);
+    let (t, len) = check(&h)?;
+    let Some(end) = HEAD.checked_add(len) else {
+        return Err(FrameError::TooLong { len });
+    };
+    Ok(buf.get(HEAD..end).map(|p| (t, p, end)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::testing::TestHeap;
+    use blaze_own::testing::{Counting, FailAt, TestHeap};
 
     #[test]
-    fn a_frame_splits_back_and_old_types_are_named() {
-        let f = frame(T_CBOR, b"abc", TestHeap);
-        assert_eq!(f.as_slice(), [6, 0, 0, 0, 3, b'a', b'b', b'c']);
+    fn validate_before_allocation_and_release_after_retry() -> Result<(), FrameError> {
+        let counting = Counting::new(TestHeap);
+        let failing = FailAt::at(&counting, 0);
+        assert_eq!(frame(3, b"", &failing), Err(FrameError::JsonProtocol { t: 3 }));
+        assert_eq!(failing.seen(), 0);
+        assert!(matches!(frame(T_DATA, b"x", &failing), Err(FrameError::Allocation(AllocFailure::Refused { .. }))));
+        let retry = frame(T_DATA, b"x", &failing)?;
+        assert_eq!(split(retry.as_slice()), Ok(Some((T_DATA, &b"x"[..], HEAD + 1))));
+        drop(retry);
+        counting.assert_empty();
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_splits_back_and_old_types_are_named() -> Result<(), FrameError> {
+        let frame = frame(T_CBOR, b"abc", TestHeap)?;
+        let f = frame.as_slice();
+        assert_eq!(f, [6, 0, 0, 0, 3, b'a', b'b', b'c']);
         assert_eq!(split(&f[..4]), Ok(None), "a header in part is not a frame yet");
         assert_eq!(split(&f[..7]), Ok(None), "a payload in part is not a frame yet");
-        assert_eq!(split(&f), Ok(Some((T_CBOR, &b"abc"[..], 8))));
+        assert_eq!(split(f), Ok(Some((T_CBOR, &b"abc"[..], 8))));
         assert_eq!(split(&[3, 0, 0, 0, 0]), Err(FrameError::JsonProtocol { t: 3 }));
         assert_eq!(split(&[9, 0, 0, 0, 0]), Err(FrameError::UnknownType { t: 9 }));
         assert_eq!(split(&[2, 0xff, 0xff, 0xff, 0xff]), Err(FrameError::TooLong { len: 0xffff_ffff }));
+        Ok(())
+    }
+
+    #[test]
+    fn boundary_lengths_are_checked_without_allocating() {
+        let max = head(T_CBOR, MAX_FRAME);
+        assert_eq!(check(&max), Ok((T_CBOR, MAX_FRAME)));
+        let over = head(T_CBOR, MAX_FRAME + 1);
+        assert_eq!(check(&over), Err(FrameError::TooLong { len: MAX_FRAME + 1 }));
+        assert_eq!(split(&over), Err(FrameError::TooLong { len: MAX_FRAME + 1 }));
+        let huge = head(T_EVENT, usize::MAX);
+        assert_eq!(check(&huge), Err(FrameError::TooLong { len: bstd::int::idx(u32::MAX) }));
+        assert_eq!(split(&huge), Err(FrameError::TooLong { len: bstd::int::idx(u32::MAX) }));
     }
 }

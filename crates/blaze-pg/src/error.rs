@@ -252,7 +252,7 @@ struct Tag(u8);
 impl fmt::Display for Tag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.is_ascii_graphic() {
-            write!(f, "'{}'", self.0 as char)
+            write!(f, "'{}'", char::from(self.0))
         } else {
             write!(f, "0x{:02x}", self.0)
         }
@@ -317,6 +317,8 @@ impl fmt::Display for ProtocolError {
 /// Why authentication cannot go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthError {
+    /// The output buffer cannot grow by the bytes needed for the SCRAM message.
+    OutputCapacity { additional: usize },
     /// A method this client refuses by name: MD5 (a broken hash), Kerberos V5, GSSAPI, SSPI,
     /// SCM credentials.
     Method { method: &'static str },
@@ -328,6 +330,10 @@ pub enum AuthError {
     ChannelBindingOnly,
     /// Byte `at` of the password is not printable ASCII.
     PasswordNotPrintable { at: usize },
+    /// Invalid input to the SCRAM client-first encoder.
+    ClientFirst { what: &'static str },
+    /// Invalid input to the SCRAM client-final encoder.
+    ClientFinal { what: &'static str },
     /// The server-first-message is not one: what is wrong with it.
     ServerFirst { what: &'static str },
     /// The server's nonce does not extend ours.
@@ -346,6 +352,9 @@ pub enum AuthError {
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            AuthError::OutputCapacity { additional } => {
+                write!(f, "cannot reserve {additional} bytes for a SCRAM message")
+            }
             AuthError::Method { method } => write!(
                 f,
                 "the server asks for {method} authentication, which this client refuses: it speaks \
@@ -366,6 +375,8 @@ impl fmt::Display for AuthError {
                 "byte {at} of the password is not printable ASCII (0x20 to 0x7e): SASLprep (RFC \
                  4013), which a password outside it needs, is not implemented"
             ),
+            AuthError::ClientFirst { what } => write!(f, "SCRAM's client-first-message {what}"),
+            AuthError::ClientFinal { what } => write!(f, "SCRAM's client-final-message {what}"),
             AuthError::ServerFirst { what } => write!(f, "SCRAM's server-first-message {what}"),
             AuthError::Nonce => f.write_str(
                 "SCRAM's server-first-message has a nonce that does not extend the client's (RFC 5802)",
@@ -402,7 +413,7 @@ pub enum Refused {
     TextHasNul { at: usize },
     /// More parameters than the protocol's `int16` count holds.
     TooManyParams { count: usize },
-    /// More result columns than the protocol's `int16` count holds.
+    /// More result columns than PostgreSQL can return in a tuple.
     TooManyColumns { count: usize },
     /// Parameter `index` (from 0; `$index+1` in the text) cannot be bound.
     Param { index: usize, why: EncodeError },
@@ -446,15 +457,20 @@ impl fmt::Display for Refused {
                 write!(f, "it binds {count} parameters, past the protocol's 65535")
             }
             Refused::TooManyColumns { count } => {
-                write!(f, "it expects {count} columns, past the protocol's 65535")
+                write!(
+                    f,
+                    "it expects {count} columns, past PostgreSQL's {}",
+                    crate::conn::COLUMNS_MOST
+                )
             }
             Refused::Param {
                 index,
                 why:
                     why @ (EncodeError::TooLong { .. }
+                    | EncodeError::OutputCapacity { .. }
                     | EncodeError::TextHasNul { .. }
                     | EncodeError::ElementStorage { .. }),
-            } => write!(f, "parameter ${}: {why}", index + 1),
+            } => write!(f, "parameter ${}: {why}", index.saturating_add(1)),
             Refused::StatementExists { statement } => {
                 write!(f, "{statement} is held already: close it before preparing it again")
             }
@@ -473,7 +489,7 @@ impl fmt::Display for Refused {
             Refused::ValueType { index, expected, got } => write!(
                 f,
                 "value ${} is {}, and its statement's parameter is {}",
-                index + 1,
+                index.saturating_add(1),
                 Oid(got),
                 Oid(expected)
             ),
@@ -484,8 +500,7 @@ impl fmt::Display for Refused {
             ),
             Refused::NamesTooLong { len } => write!(
                 f,
-                "its expected columns' names come to {len} bytes, more than a RowDescription holds ({})",
-                crate::MESSAGE_MOST
+                "its expected column names ({len} bytes) and metadata exceed a RowDescription"
             ),
         }
     }
@@ -580,6 +595,7 @@ impl fmt::Display for Error<'_> {
                     error @ (ValueError::Length { .. }
                     | ValueError::Boolean { .. }
                     | ValueError::NotUtf8 { .. }
+                    | ValueError::TextHasNul { .. }
                     | ValueError::NegativeLength { .. }
                     | ValueError::Dimensions { .. }
                     | ValueError::NullFlag { .. }
@@ -677,10 +693,13 @@ impl fmt::Display for Fatal<'_> {
             Fatal::Protocol(error) => write!(f, "{error}"),
             Fatal::Auth(
                 error @ (AuthError::Method { .. }
+                | AuthError::OutputCapacity { .. }
                 | AuthError::UnknownMethod { .. }
                 | AuthError::NoScram
                 | AuthError::ChannelBindingOnly
                 | AuthError::PasswordNotPrintable { .. }
+                | AuthError::ClientFirst { .. }
+                | AuthError::ClientFinal { .. }
                 | AuthError::ServerFirst { .. }
                 | AuthError::Nonce
                 | AuthError::Iterations { .. }

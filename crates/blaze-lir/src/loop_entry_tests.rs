@@ -10,6 +10,7 @@
 use blaze_own::testing::TestHeap;
 
 use crate::{
+    tests::must_ok_msg,
     Block, Func, Op, Ty,
     builder::{Builder, Full, Param, Variadic},
     eval::{Val, run_in},
@@ -59,7 +60,7 @@ fn sum_loop() -> Case {
     b.jump((header, &[i2, s2]));
     b.begin(exit);
     b.ret(&[s]);
-    let func = b.finish().expect("sum builds");
+    let func = must_ok_msg(b.finish(), "sum builds");
     let mut keys = vec![LiveKey(n.0), LiveKey(i.0), LiveKey(s.0)];
     keys.sort();
     Case { func, header, keys }
@@ -115,7 +116,7 @@ fn nested_loops() -> Case {
     b.jump((outer, &[i2, a]));
     b.begin(exit);
     b.ret(&[acc]);
-    let func = b.finish().expect("nested builds");
+    let func = must_ok_msg(b.finish(), "nested builds");
     let mut keys = vec![LiveKey(n.0), LiveKey(z.0), LiveKey(i.0), LiveKey(bound.0), LiveKey(j.0), LiveKey(a.0)];
     keys.sort();
     Case { func, header: inner, keys }
@@ -156,7 +157,7 @@ fn float_loop() -> Case {
     b.jump((header, &[i2, x2]));
     b.begin(exit);
     b.ret(&[x]);
-    let func = b.finish().expect("float builds");
+    let func = must_ok_msg(b.finish(), "float builds");
     let mut keys = vec![LiveKey(n.0), LiveKey(i.0), LiveKey(x.0)];
     keys.sort();
     Case { func, header, keys }
@@ -165,10 +166,10 @@ fn float_loop() -> Case {
 /// Runs `case`'s function on `n` and its variant (made with `plant`) on the words `words`
 /// (by key); whether the two outcomes are equal, with both printed when they are not.
 fn agrees(case: &Case, plant: Plant, args: &[Val], words: &[Val]) -> Result<(), std::string::String> {
-    let whole = run_in(case.func.view(), args, FUEL, TestHeap).expect("the function runs");
+    let whole = must_ok_msg(run_in(case.func.view(), args, FUEL, TestHeap), "the function runs");
     let variant =
-        entry_variant_planted(case.func.view(), case.header, &case.keys, plant, TestHeap).expect("the variant is made");
-    let entered = run_in(variant.view(), words, FUEL, TestHeap).expect("the variant runs");
+        must_ok_msg(entry_variant_planted(case.func.view(), case.header, &case.keys, plant, TestHeap), "the variant is made");
+    let entered = must_ok_msg(run_in(variant.view(), words, FUEL, TestHeap), "the variant runs");
     match whole == entered {
         true => Ok(()),
         false => Err(format!(
@@ -198,10 +199,12 @@ fn the_variant_entered_at_any_iteration_returns_the_whole_functions_answer() {
     let sum = sum_loop();
     let nested = nested_loops();
     let float = float_loop();
-    for n in 0u64..12 {
-        for k in 0..=n {
+    for limit in 0u32..12 {
+        let n = u64::from(limit);
+        for step in 0..=limit {
+            let k = u64::from(step);
             agrees(&sum, Plant::None, &[Val::Int(n.into())], &sum_words(n, k)).unwrap_or_else(|e| panic!("sum: {e}"));
-            let x = 1.5f64 * k as f64;
+            let x = 1.5f64 * f64::from(step);
             let words = [Val::Int(n.into()), Val::Int(k.into()), Val::Int(x.to_bits().into())];
             agrees(&float, Plant::None, &[Val::Int(n.into())], &words).unwrap_or_else(|e| panic!("float: {e}"));
         }

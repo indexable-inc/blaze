@@ -20,7 +20,8 @@
 //! in any order writes equal bytes): a 256-byte header (`BZIT`, version, then u32 fields: crate
 //! flags, edition, the count of each table, the offset of each section, the strings' length, the
 //! crate's name; at 160 the crate key, at 192 the root module, at 224 the proc-macro key); then
-//! the rows of each table, each laid out at its row type below; then the strings; then the
+//! the optional code inventory ([`CodeInventory`]) up to the first file row; then the rows
+//! of each table, each laid out at its row type below; then the strings; then the
 //! item grain section ([`grain`]: each item row's chain and piece digests, its offset in header
 //! field 37), by which an edit voids only the items it touches; then the member owners section
 //! ([`owners`]: each named member's key with its owner's row, sorted by member key, its count
@@ -47,11 +48,12 @@ pub mod members;
 pub use grain::{ItemNow, ItemPieces};
 pub use members::Members;
 
-use core::cell::{Cell, OnceCell, RefCell};
+use core::cell::{Cell, OnceCell, Ref, RefCell};
 
 use blaze_hash::HashMap;
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::{Soa, Vec};
 use blaze_own::{ABTreeMap, ABox, ARc, Alloc, Box, Bump, Rc};
 use blaze_surface::{CallShape, Edition, FileItemsView, ImplFlags, ItemDetail, ItemIndex, ItemKind, ProcKind, RecordBytes};
@@ -115,9 +117,12 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// the same way.
 /// 22: `#[blaze::drop_with]` traits are indexed in `langs` as `"blaze_drop_with"`.
 /// 23: `#[blaze::provide]` traits are indexed in `langs` as `"blaze_provide"`.
-pub const VERSION: u32 = 23;
+/// 24: complete code identity inventory between the header and the files.
+/// 25: regenerate v24 records that omitted the inventory for held bodies.
+/// 26: module rows carry block origin. WASM_IMPORT and export flags use parsed attributes.
+pub const VERSION: u32 = 26;
 const KEY_TAIL: usize = 24;
-const ALIGN: usize = 16;
+const ALIGN: usize = blaze_format::ALIGN;
 const HEADER: usize = 256;
 const KEYS_AT: usize = 160;
 const NONE: u32 = u32::MAX;
@@ -183,9 +188,9 @@ const CTOR_OR_WRITTEN_BY: u8 = 1 << 2;
 const FOREIGN: u8 = 1 << 3;
 /// Item only: defined inside a `#![blaze::sans_io]` crate, module file, or inline `mod` block.
 const SANS_IO: u8 = 1 << 4;
-/// Item only: function outside an `extern` block whose signature head mentions `no_mangle`.
+/// Item only: function outside an `extern` block with an active `no_mangle` attribute.
 const EXPORT_NO_MANGLE: u8 = 1 << 5;
-/// Item only: function outside an `extern` block whose signature head mentions `export_name`.
+/// Item only: function outside an `extern` block with an active `export_name` attribute.
 const EXPORT_NAME: u8 = 1 << 6;
 /// Item only: foreign item declared inside an `extern` block with `#[link(wasm_import_module = ...)]`.
 const WASM_IMPORT: u8 = 1 << 7;
@@ -207,6 +212,7 @@ const MADE: u32 = 1 << 1;
 const HAS_PATH: u32 = 1 << 2;
 /// Module is inside a `#![blaze::sans_io]` crate, module file, or enclosing inline `mod` block.
 const MOD_SANS_IO: u32 = 1 << 3;
+const MOD_ANON_BLOCK: u32 = 1 << 4;
 
 // Macro flags and body kinds.
 const EXPORT: u8 = 1;
@@ -232,9 +238,36 @@ pub enum TextOf<'r> {
     Expansion { call: ItemKey },
 }
 
+/// A single column lookup never needs the loader's stale-file digests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemReadError {
+    Short { what: &'static str, at: usize },
+    Utf8 { what: &'static str, at: usize },
+    Byte { what: &'static str, byte: u8 },
+}
+
+const _: () = assert!(core::mem::size_of::<ItemReadError>() <= 32);
+const _: () = assert!(core::mem::size_of::<Result<Option<ItemIdentity<'static>>, ItemReadError>>() <= 208);
+
+impl From<ItemReadError> for ItemsRecordError {
+    #[cold]
+    #[inline(never)]
+    fn from(error: ItemReadError) -> Self {
+        match error {
+            ItemReadError::Short { what, at } => Self::Short { what, at },
+            ItemReadError::Utf8 { what, at } => Self::Utf8 { what, at },
+            ItemReadError::Byte { what, byte } => Self::Byte { what, byte },
+        }
+    }
+}
+
 /// Why an items record was not written or not read.
 #[derive(Clone, Debug)]
 pub enum ItemsRecordError {
+    /// The column codec refused to write or open this section.
+    Column { what: &'static str, at: usize, why: blaze_columns::enc::EncError },
+    /// The attribute refusal could not be formatted for this item.
+    RefusalFormat { item: ItemKey, why: core::fmt::Error },
     /// A section's size does not fit its u32 field.
     TooBig { what: &'static str },
     /// A module named by a row is not among the module rows (a writer's bug).
@@ -245,6 +278,8 @@ pub enum ItemsRecordError {
     Unaligned,
     /// Not `BZIT` and this version.
     NotThisRecord,
+    /// Two expansion rows have the same call key or are in descending order.
+    ExpansionOrder { row: usize },
     /// A section, a row's string or a row's index runs past its table.
     Short { what: &'static str, at: usize },
     /// A string of the record is not UTF-8.
@@ -275,6 +310,8 @@ pub enum ItemsRecordError {
     /// (`extern "abi"`, or a bare `extern`): the row's ABI cannot be written, so the record is
     /// not written.
     ForeignAbi { item: ItemKey },
+    /// A linkage attribute depends on an unreadable or ungated cfg predicate.
+    LinkageCfg { krate: CrateItemKey, start: u32 },
     /// The text of `item` (a struct, enum, union, trait, alias or associated type) does not
     /// read as one whose generics' lifetimes can be counted (D155): its row's count cannot be
     /// written, so the record is not written.
@@ -330,7 +367,8 @@ pub enum StoreRefusal {
 fn std_field(std: blaze_unit_graph::StdIs) -> u32 {
     match std {
         blaze_unit_graph::StdIs::Rust => 0,
-        blaze_unit_graph::StdIs::Bstd(edition) => 1 + edition as u32,
+        blaze_unit_graph::StdIs::Bstd(edition::BlazeEdition::Blaze2026_11) => 1,
+        blaze_unit_graph::StdIs::Bstd(edition::BlazeEdition::Blaze2027) => 2,
     }
 }
 
@@ -338,7 +376,7 @@ fn std_field(std: blaze_unit_graph::StdIs) -> u32 {
 fn std_of(field: u32) -> Option<blaze_unit_graph::StdIs> {
     match field {
         0 => Some(blaze_unit_graph::StdIs::Rust),
-        n => edition::BlazeEdition::ALL.iter().copied().find(|e| *e as u32 + 1 == n).map(blaze_unit_graph::StdIs::Bstd),
+        n => edition::BlazeEdition::ALL.iter().copied().map(blaze_unit_graph::StdIs::Bstd).find(|e| std_field(*e) == n),
     }
 }
 
@@ -346,8 +384,15 @@ fn u32_of(n: usize, what: &'static str) -> Result<u32, ItemsRecordError> {
     u32::try_from(n).map_err(|_| ItemsRecordError::TooBig { what })
 }
 
-fn pad(out: &mut RecordBytes<'_>) {
-    out.resize(out.len().next_multiple_of(ALIGN), 0);
+fn aligned_len(len: usize) -> Result<usize, ItemsRecordError> {
+    crate::names_record::padded_end(len)
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or(ItemsRecordError::TooBig { what: "aligned items section" })
+}
+
+fn pad(out: &mut RecordBytes<'_>) -> Result<(), ItemsRecordError> {
+    out.resize(aligned_len(out.len())?, 0);
+    Ok(())
 }
 
 fn put32(out: &mut RecordBytes<'_>, n: u32) {
@@ -366,7 +411,11 @@ fn lifetimes_field(item: ItemKey, detail: ItemDetail, text: &str, edition: Editi
             let n = blaze_zir::declared_lifetimes(text, edition).map_err(|why| ItemsRecordError::Generics { item, why })?;
             n.checked_add(1).ok_or(ItemsRecordError::Generics { item, why: blaze_zir::GenericsError::TooMany })
         }
-        _ => Ok(0),
+        ItemDetail::Fn { .. } | ItemDetail::Impl | ItemDetail::Const { .. } | ItemDetail::Static { .. }
+        | ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+        | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+        | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+        | ItemDetail::Error | ItemDetail::Unhandled { .. } => Ok(0),
     }
 }
 
@@ -381,14 +430,14 @@ fn lifetimes_of(field: u16) -> Option<u16> {
 pub fn solved_lifetimes(names: &CrateNames<'_>, key: ItemKey) -> Result<Option<u16>, ItemsRecordError> {
     let Some((it, at)) = names.tables.texts.get(&key) else { return Ok(None) };
     let (_, outline) = names.outline_at(*at).ok_or(ItemsRecordError::NoOutline { item: key })?;
-    let entry = outline.items().get(it.item.0 as usize).ok_or(ItemsRecordError::NoOutline { item: key })?;
+    let entry = outline.items().get(it.item.at()).ok_or(ItemsRecordError::NoOutline { item: key })?;
     Ok(lifetimes_of(lifetimes_field(key, entry.detail, it.text, names.edition)?))
 }
 
 /// [`ItemsRecord::assoc_lifetimes`] of a solved crate (D155).
 pub fn solved_assoc_lifetimes(names: &CrateNames<'_>, owner: ItemKey, named: impl Fn(&str) -> bool) -> Result<Option<u16>, ItemsRecordError> {
     let Some(list) = names.tables.members.get(&owner) else { return Ok(None) };
-    match list.iter().find(|m| m.name.is_some_and(&named) && matches!(m.detail, ItemDetail::TypeAlias)) {
+    match list.iter().find(|m| m.name.map_or(false, &named) && matches!(m.detail, ItemDetail::TypeAlias)) {
         Some(m) => Ok(lifetimes_of(lifetimes_field(m.key, m.detail, m.text, names.edition)?)),
         None => Ok(None),
     }
@@ -421,6 +470,352 @@ pub(crate) mod plant {
     }
 }
 
+/// Why the crate cannot certify all inputs to `code_id_of`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncompleteReason {
+    UnsupportedSource,
+    MissingExterns,
+    IncompleteSolve,
+    InvalidAlias,
+    RefusedExpansion(ItemKey),
+    MissingExpansionIdentity(ItemKey),
+    MissingOutline(ItemKey),
+    MissingOutlineItem(ItemKey),
+    MissingRecord,
+    WrongCrateKey,
+    UnreadableName,
+    MissingInventory,
+    InvalidInventory,
+    InventoryName(ItemReadError),
+    FileIndexOverflow,
+    MissingFilePath,
+    MissingFileText,
+    UnreadableMacro,
+    MissingMacroSource(ItemKey),
+    UnreadableItem,
+    MissingItemSpan(ItemKey),
+    MissingItemText(ItemKey),
+    UnreadableMemberRange(ItemKey),
+    UnreadableMember(ItemKey),
+    MissingMemberText(ItemKey),
+}
+
+impl IncompleteReason {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::UnsupportedSource => "code_id_of unsupported names source",
+            Self::MissingExterns => "code_id_of missing extern graph",
+            Self::IncompleteSolve => "code_id_of incomplete solved inventory",
+            Self::InvalidAlias => "code_id_of invalid macro alias",
+            Self::RefusedExpansion(_) => "code_id_of refused expansion",
+            Self::MissingExpansionIdentity(_) => "code_id_of missing expansion identity",
+            Self::MissingOutline(_) => "code_id_of missing outline",
+            Self::MissingOutlineItem(_) => "code_id_of missing outline item",
+            Self::MissingRecord => "code_id_of missing items record",
+            Self::WrongCrateKey => "code_id_of items record has the wrong crate key",
+            Self::UnreadableName => "code_id_of unreadable crate name",
+            Self::MissingInventory => "code_id_of missing recorded code inventory",
+            Self::InvalidInventory => "code_id_of invalid recorded code inventory",
+            Self::InventoryName(_) => "code_id_of unreadable inventory name",
+            Self::FileIndexOverflow => "code_id_of file index overflow",
+            Self::MissingFilePath => "code_id_of missing file path",
+            Self::MissingFileText => "code_id_of missing current file text",
+            Self::UnreadableMacro => "code_id_of unreadable macro row",
+            Self::MissingMacroSource(_) => "code_id_of missing macro source",
+            Self::UnreadableItem => "code_id_of unreadable item row",
+            Self::MissingItemSpan(_) => "code_id_of item has no text span",
+            Self::MissingItemText(_) => "code_id_of unavailable item text",
+            Self::UnreadableMemberRange(_) => "code_id_of unreadable member range",
+            Self::UnreadableMember(_) => "code_id_of unreadable member",
+            Self::MissingMemberText(_) => "code_id_of unavailable generated member text",
+        }
+    }
+
+    /// Preserve the failing row even when its source cannot be recovered.
+    pub const fn item(self) -> Option<ItemKey> {
+        match self {
+            Self::RefusedExpansion(key)
+            | Self::MissingExpansionIdentity(key)
+            | Self::MissingOutline(key)
+            | Self::MissingOutlineItem(key)
+            | Self::MissingMacroSource(key)
+            | Self::MissingItemSpan(key)
+            | Self::MissingItemText(key)
+            | Self::UnreadableMemberRange(key)
+            | Self::UnreadableMember(key)
+            | Self::MissingMemberText(key) => Some(key),
+            Self::UnsupportedSource
+            | Self::MissingExterns
+            | Self::IncompleteSolve
+            | Self::InvalidAlias
+            | Self::MissingRecord
+            | Self::WrongCrateKey
+            | Self::UnreadableName
+            | Self::MissingInventory
+            | Self::InvalidInventory
+            | Self::InventoryName(_)
+            | Self::FileIndexOverflow
+            | Self::MissingFilePath
+            | Self::MissingFileText
+            | Self::UnreadableMacro
+            | Self::UnreadableItem => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeFile<'a> {
+    pub package: &'a str,
+    pub id: ContentId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeBody<'a> {
+    pub owner: ItemKey,
+    pub module: ItemKey,
+    pub key: ItemKey,
+    pub text: &'a str,
+}
+
+/// Complete current input to one crate's code digest, from a solve or a record.
+#[derive(Debug)]
+pub struct CodeUnit<'a> {
+    pub name: &'a str,
+    pub runner: Option<CrateItemKey>,
+    pub prelude: &'a str,
+    pub injected: GuardedVec<'a, (&'a str, CrateItemKey)>,
+    pub deps: GuardedVec<'a, (&'a str, CrateItemKey)>,
+    pub aliases: GuardedVec<'a, (&'a str, &'a str)>,
+    pub expansions: GuardedVec<'a, (ContentId, ContentId)>,
+    pub files: GuardedVec<'a, CodeFile<'a>>,
+    pub macros: GuardedVec<'a, (ItemKey, MacroSrc<'a>)>,
+    pub bodies: GuardedVec<'a, CodeBody<'a>>,
+}
+
+#[derive(Debug)]
+pub enum Inventory<'a> {
+    Complete(CodeUnit<'a>),
+    Unavailable(IncompleteReason),
+}
+
+/// Item calls have already expanded. Their outputs have their own rows,
+/// and their arguments are not deferred calls in the containing body.
+pub fn scans_body(kind: ItemKind) -> bool {
+    match kind {
+        ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall | ItemKind::Use => false,
+        ItemKind::Function | ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait
+        | ItemKind::Impl | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::ExternCrate
+        | ItemKind::Variant | ItemKind::Field | ItemKind::TraitAlias | ItemKind::ExternBlock
+        | ItemKind::Error | ItemKind::Unhandled => true,
+    }
+}
+
+/// Facts needed by `code_id_of` that the finished scopes no longer distinguish.
+/// Edges are by stable crate key. Expansions are paired with their call key in
+/// the same order as the expansion rows. File bytes come from the current FileItems snapshot.
+pub struct CodeInventory<'a, 'b> {
+    pub prelude: &'a str,
+    pub injected: GuardedVec<'b, (&'a str, CrateItemKey)>,
+    pub deps: GuardedVec<'b, (&'a str, CrateItemKey)>,
+    pub aliases: GuardedVec<'b, (&'a str, &'a str)>,
+    pub expansions: GuardedVec<'b, (ContentId, ContentId)>,
+}
+
+impl<'n, 'a> CodeInventory<'n, 'a> {
+    /// Attach current source data to the reusable part of the inventory.
+    /// Canonically orders `macros` and `bodies` by key so solved and persisted
+    /// units produce identical traversal order and first-error determinism.
+    pub fn into_unit(
+        self,
+        name: &'n str,
+        runner: Option<CrateItemKey>,
+        files: GuardedVec<'a, CodeFile<'a>>,
+        mut macros: GuardedVec<'a, (ItemKey, MacroSrc<'a>)>,
+        mut bodies: GuardedVec<'a, CodeBody<'a>>,
+    ) -> CodeUnit<'a>
+    where
+        'n: 'a,
+    {
+        macros.sort_unstable_by_key(|&(key, _)| key);
+        bodies.sort_unstable_by_key(|body| (body.owner, body.key != body.owner, body.key));
+        let Self { prelude, injected, deps, aliases, expansions } = self;
+        CodeUnit { name, runner, prelude, injected, deps, aliases, expansions, files, macros, bodies }
+    }
+}
+
+impl<'a> CrateNames<'a> {
+    /// Assemble the same input as a reader of the current item and file records.
+    pub fn code_unit<'b>(&'b self, alloc: Alloc<'b>) -> Inventory<'b>
+    where
+        'a: 'b,
+    {
+        let inventory = match self.code_inventory(alloc) {
+            Ok(inventory) => inventory,
+            Err(reason) => return Inventory::Unavailable(reason),
+        };
+        let mut files = GuardedVec::with_capacity_in(self.files.len(), alloc);
+        for file in self.files.iter() {
+            files.push(CodeFile { package: file.package.as_str(), id: file.id });
+        }
+        let mut macros = GuardedVec::with_capacity_in(self.tables.macros.len(), alloc);
+        for (&key, &definition) in self.tables.macros.iter() {
+            macros.push((key, definition));
+        }
+        let mut bodies = GuardedVec::with_capacity_in(self.tables.texts.len(), alloc);
+        for (_, (item, at)) in crate::resolve::by_item_key(&self.tables.texts, alloc) {
+            let Some((_, outline)) = self.outline_at(*at) else {
+                return Inventory::Unavailable(IncompleteReason::MissingOutline(item.key));
+            };
+            let Some(row) = outline.items().get(item.item.at()) else {
+                return Inventory::Unavailable(IncompleteReason::MissingOutlineItem(item.key));
+            };
+            if !scans_body(row.detail.kind()) {
+                continue;
+            }
+            let owner = item.key;
+            let module = item.module;
+            bodies.push(CodeBody { owner, module, key: owner, text: item.text });
+            if let Some(members) = self.tables.members.get(&owner) {
+                for member in members.iter().filter(|m| m.written_by.is_some()) {
+                    bodies.push(CodeBody { owner, module, key: member.key, text: member.text });
+                }
+            }
+        }
+        Inventory::Complete(inventory.into_unit(self.name, self.proc_key, files, macros, bodies))
+    }
+
+    /// An incomplete solve still answers ordinary item queries, but cannot
+    /// certify a code identity. Apply this check before discarding the evidence.
+    fn code_inventory<'b>(&self, alloc: Alloc<'b>) -> Result<CodeInventory<'a, 'b>, IncompleteReason> {
+        use IncompleteReason::{IncompleteSolve, MissingExterns};
+        use crate::resolve::{ExpandNote, MadeNote, NamesNote};
+        use blaze_surface::{ExternTarget, PathKind, Rename, UseForm};
+
+        // Held bodies are slices of the file or expansion already covered here.
+        // Their local extern crates can only name self or these same graph edges.
+        // Scan local macro aliases in the current body text at digest time, since
+        // a body-only edit can reuse this record.
+        let edges = self.code_externs.as_ref().ok_or(MissingExterns)?;
+        if !self.tree.notes.is_empty() || self.tree.modules.first().map(|m| m.key) != Some(self.root) {
+            return Err(IncompleteSolve);
+        }
+        for module in self.tree.modules.iter() {
+            let file = usize::try_from(module.file).map_err(|_| IncompleteSolve)?;
+            self.files.get(file).ok_or(IncompleteSolve)?;
+            self.decls.get(&module.key).ok_or(IncompleteSolve)?;
+            self.done.get(&module.key).ok_or(IncompleteSolve)?;
+        }
+        for module in self.made.values() {
+            self.outline_at(module.at).ok_or(IncompleteSolve)?;
+        }
+        for note in self.notes.iter() {
+            match note {
+                // code_externs already rejects a missing implicit extern unless
+                // an explicit dependency supplies that same prelude name.
+                NamesNote::ExternDropped {
+                    why: crate::graph::ExternGone::BuiltInto { .. } | crate::graph::ExternGone::NotInGraph, ..
+                }
+                | NamesNote::Made { note: MadeNote::CfgOff, .. }
+                | NamesNote::Expand { note: ExpandNote::Diagnostic { .. }, .. } => {}
+                NamesNote::Made { .. } | NamesNote::Expand { .. }
+                | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
+                | NamesNote::PreludeImportOutsideRoot { .. } => return Err(IncompleteSolve),
+            }
+        }
+        let mut aliases = GuardedVec::new_in(alloc);
+        // Invalid aliases take precedence over missing externs in any declaration order.
+        let mut missing_extern = false;
+        let declared = self.decls.values().map(|(_, decls)| decls.as_ref())
+            .chain(self.made.values().map(|module| module.decls.as_ref()))
+            .chain(self.expansions.values().filter_map(|expansion| expansion.decls()));
+        for decls in declared {
+            for import in decls.uses.iter() {
+                if let UseForm::Named { rename: Rename::To(alias), types_only: false } = import.leaf {
+                    if let Some(&name) = import.path.segments.last() {
+                        aliases.push((name, alias));
+                    } else {
+                        // Bare module roots cannot rename a macro.
+                        match import.path.kind {
+                            PathKind::Plain | PathKind::Abs | PathKind::Super(0) => return Err(IncompleteReason::InvalidAlias),
+                            PathKind::Crate | PathKind::SelfMod | PathKind::Super(_) | PathKind::DollarCrate(_) => {}
+                        }
+                    }
+                }
+            }
+            for declaration in decls.extern_crates.iter() {
+                if let ExternTarget::Dep(name) = &declaration.target {
+                    missing_extern |= edges.binary_search_by(|dep| dep.0.cmp(*name)).is_err();
+                }
+            }
+        }
+        if missing_extern {
+            return Err(MissingExterns);
+        }
+        aliases.sort_unstable();
+        let mut expansions = GuardedVec::new_in(alloc);
+        for (call, expansion) in crate::resolve::by_item_key(&self.expansions, alloc) {
+            if expansion.refusal.is_some() {
+                return Err(IncompleteReason::RefusedExpansion(*call));
+            }
+            if let Some(made) = expansion.made {
+                let digest = crate::expansion_origins::code_identity(made)
+                    .ok_or(IncompleteReason::MissingExpansionIdentity(*call))?;
+                expansions.push((call.0, digest));
+            }
+        }
+        let mut deps = GuardedVec::with_capacity_in(edges.len(), alloc);
+        let mut injected = GuardedVec::new_in(alloc);
+        for &(name, key, in_prelude) in edges.iter() {
+            deps.push((name, key));
+            if in_prelude {
+                injected.push((name, key));
+            }
+        }
+        // Keep the same logical edition token as bootstrap's code digest. The
+        // resolved module key lives in the crate root and its spelling is
+        // tracked by root_plan, including a missing preferred bstd module.
+        Ok(CodeInventory { prelude: self.implicit.prelude.module(), injected, deps, aliases, expansions })
+    }
+}
+
+// 16-byte header (prelude string, dependency and alias counts), one
+// 48-byte row per nameable extern, two strings per alias, one digest per
+// expansion. Zero bytes means the solve could not prove completeness.
+fn inventory_len(deps: usize, aliases: usize, expansions: usize) -> Option<usize> {
+    16usize.checked_add(deps.checked_mul(48)?)?
+        .checked_add(aliases.checked_mul(16)?)?
+        .checked_add(expansions.checked_mul(32)?)
+}
+
+impl<'a> CodeInventory<'a, '_> {
+    fn encode(&self, out: &mut RecordBytes<'_>, strings: &mut Strings<'_, 'a>) -> Result<(), ItemsRecordError> {
+        let (at, len) = strings.put(self.prelude)?;
+        put32(out, at);
+        put32(out, len);
+        put32(out, u32_of(self.deps.len(), "code dependencies")?);
+        put32(out, u32_of(self.aliases.len(), "code aliases")?);
+        for &(name, key) in self.deps.iter() {
+            let (at, len) = strings.put(name)?;
+            put32(out, at);
+            put32(out, len);
+            out.extend_from_slice(&key.0.0);
+            put32(out, u32::from(self.injected.binary_search_by(|d| d.0.cmp(name)).is_ok()));
+            put32(out, 0);
+        }
+        for &(name, alias) in self.aliases.iter() {
+            for s in [name, alias] {
+                let (at, len) = strings.put(s)?;
+                put32(out, at);
+                put32(out, len);
+            }
+        }
+        for &(_, digest) in self.expansions.iter() {
+            out.extend_from_slice(&digest.0);
+        }
+        Ok(())
+    }
+}
+
 /// The record's strings while written: each distinct string once, in first-use order (the rows
 /// are written in sorted order, so the order is a function of the solve's answers).
 struct Strings<'b, 's> {
@@ -446,7 +841,9 @@ impl<'b, 's> Strings<'b, 's> {
             return Ok(());
         }
         let at = (u32_of(self.total_bytes, "items strings")?, u32_of(s.len(), "a string")?);
-        self.total_bytes = self.total_bytes.saturating_add(s.len());
+        self.total_bytes = self.total_bytes.checked_add(s.len())
+            .filter(|&n| isize::try_from(n).is_ok() && u32::try_from(n).is_ok())
+            .ok_or(ItemsRecordError::TooBig { what: "items strings" })?;
         self.seen.insert(s, at);
         Ok(())
     }
@@ -469,6 +866,9 @@ impl<'b, 's> Strings<'b, 's> {
             return Ok(*at);
         }
         let at = (u32_of(self.bytes.len(), "items strings")?, u32_of(s.len(), "a string")?);
+        if at.0.checked_add(at.1).map_or(true, |end| isize::try_from(end).is_err()) {
+            return Err(ItemsRecordError::TooBig { what: "items strings" });
+        }
         self.bytes.extend_from_slice(s.as_bytes());
         self.total_bytes = self.bytes.len();
         self.seen.insert(s, at);
@@ -478,7 +878,7 @@ impl<'b, 's> Strings<'b, 's> {
 
 /// Where `part` is in `base`, when it is a slice of it.
 fn span_in(base: &str, part: &str) -> Option<(u32, u32)> {
-    let (b, p) = (base.as_ptr() as usize, part.as_ptr() as usize);
+    let (b, p) = (base.as_ptr().addr(), part.as_ptr().addr());
     let start = p.checked_sub(b)?;
     if start.checked_add(part.len())? > base.len() {
         return None;
@@ -486,44 +886,109 @@ fn span_in(base: &str, part: &str) -> Option<(u32, u32)> {
     Some((u32::try_from(start).ok()?, u32::try_from(part.len()).ok()?))
 }
 
-/// The ABI of the `extern` block that directly encloses `entry` in `outline` (the outline of
-/// `text`, a file's or a macro call's expansion's): the block's string unquoted as written,
-/// `"C"` for a bare `extern` (the Reference, [items.extern.abi.default]); `None` when `entry`'s
-/// direct parent in `outline` is no `extern` block (or it has none).
-///
-/// The outline's ABI range is the block's `Abi` node, `extern "abi"` (blaze-zir
-/// walk/rows.rs `(EXTERN_BLOCK, ABI)`), relative to the block's start (rule 71). A range outside
-/// the text is [`ItemsRecordError::Range`]; a written ABI that is not one quoted string (a raw
-/// string, an escape) is [`ItemsRecordError::ForeignAbi`], never read as "C" (rule 3).
-/// Whether the `extern` block `block` in `outline` of `text` carries a non-doc attribute naming
-/// `wasm_import_module` (e.g. `#[link(wasm_import_module = "blaze_seed")]`).
-pub fn extern_block_wasm_import(text: &str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item) -> bool {
-    outline.attrs(block).iter().any(|attr| {
+/// Classify one active attribute, either written with brackets or emitted by
+/// `cfg_attr`. Only direct children of a `link` list can name a Wasm module.
+pub fn wasm_import_attr(attr: &str) -> bool {
+    use crate::task::{SplitTop, args, head, prelude_attr, skip_attr_trivia, strip_attr, unraw};
+    let mut meta = unraw(skip_attr_trivia(strip_attr(attr)));
+    if prelude_attr(head(meta)) == "unsafe" {
+        meta = unraw(skip_attr_trivia(args(meta)));
+    }
+    let path = head(meta);
+    prelude_attr(path) == "link" && meta.strip_prefix(path).map_or(false, |tail| skip_attr_trivia(tail).starts_with('('))
+        && SplitTop::new(args(meta)).any(|entry| {
+            unraw(skip_attr_trivia(entry)).strip_prefix("wasm_import_module")
+                .map_or(false, |rest| blaze_expand::decode_name_value_str(rest, |_| {}))
+        })
+}
+
+fn linkage_flags(
+    text: &str,
+    outline: &blaze_zir::file_items::Outline<'_>,
+    item: &blaze_surface::Item,
+    krate: CrateItemKey,
+    cfg: &crate::task::Cfg<'_, '_>,
+) -> Result<u8, ItemsRecordError> {
+    use crate::task::{SplitTop, args, head, prelude_attr, skip_attr_trivia, strip_attr, unraw};
+    let mut flags = 0;
+    // Section and native-link workers borrow names but must never allocate
+    // through their source frame. Keep one iterator per nested predicate,
+    // independent of the number of siblings in each cfg_attr.
+    let mut pending: [Option<SplitTop<'_>>; crate::task::MOST_CFG_DEPTH] = [const { None }; crate::task::MOST_CFG_DEPTH];
+    let mut depth = 0;
+    let range = || ItemsRecordError::Range { krate, start: item.range.start, len: item.range.end.saturating_sub(item.range.start) };
+    let written = item.range.get(text).ok_or_else(range)?;
+    for attr in outline.attrs(item) {
         if attr.kind == blaze_surface::AttrKind::Doc {
-            return false;
+            continue;
         }
-        let start = usize::try_from(block.range.start.saturating_add(attr.range.start)).unwrap_or(usize::MAX);
-        let end = usize::try_from(block.range.start.saturating_add(attr.range.end)).unwrap_or(usize::MAX);
-        text.get(start..end).is_some_and(|written| written.contains("wasm_import_module"))
-    })
+        let mut next = Some(strip_attr(attr.range.get(written).ok_or_else(range)?));
+        while let Some(meta) = next {
+            let meta = unraw(skip_attr_trivia(meta));
+            let path = head(meta);
+            let Some(tail) = meta.strip_prefix(path) else { return Err(range()) };
+            let tail = skip_attr_trivia(tail);
+            match prelude_attr(path) {
+                "cfg_attr" => {
+                    let mut parts = SplitTop::new(args(meta));
+                    let active = parts.next().and_then(|pred| cfg.eval(pred)).ok_or(ItemsRecordError::LinkageCfg {
+                        krate, start: item.range.start.saturating_add(attr.range.start),
+                    })?;
+                    if active {
+                        let frame = pending.get_mut(depth).ok_or(ItemsRecordError::LinkageCfg {
+                            krate, start: item.range.start.saturating_add(attr.range.start),
+                        })?;
+                        *frame = Some(parts);
+                        depth += 1;
+                    }
+                }
+                "unsafe" if tail.starts_with('(') => {
+                    next = Some(args(meta));
+                    continue;
+                }
+                "link" if wasm_import_attr(meta) => flags |= WASM_IMPORT,
+                "no_mangle" if tail.is_empty() => flags |= EXPORT_NO_MANGLE,
+                "export_name" if tail.starts_with('=') => flags |= EXPORT_NAME,
+                _ => {}
+            }
+            next = None;
+            while depth != 0 {
+                let frame = pending.get_mut(depth - 1).ok_or(ItemsRecordError::LinkageCfg {
+                    krate, start: item.range.start.saturating_add(attr.range.start),
+                })?;
+                next = frame.as_mut().and_then(Iterator::next);
+                if next.is_some() {
+                    break;
+                }
+                *frame = None;
+                depth -= 1;
+            }
+        }
+    }
+    Ok(flags)
 }
 
 type ForeignBlock<'a> = (&'a str, bool);
 type ForeignBlocks<'t, 'b> = HashMap<(At, ItemIndex), ForeignBlock<'t>, Alloc<'b>>;
 
-fn read_foreign_block<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item, abi: Option<blaze_surface::Range>, item: ItemKey, krate: CrateItemKey) -> Result<ForeignBlock<'t>, ItemsRecordError> {
-    let wasm_import = extern_block_wasm_import(text, outline, block);
+/// The block's ABI node is relative to its start. An omitted ABI defaults to C,
+/// while a malformed or unsupported spelling yields a typed error.
+fn read_foreign_block<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item, abi: Option<blaze_surface::Range>, item: ItemKey, names: &CrateNames<'_>) -> Result<ForeignBlock<'t>, ItemsRecordError> {
+    let krate = names.key;
+    let flags = linkage_flags(text, outline, block, krate, &names.cfg)?;
+    let wasm_import = flags & WASM_IMPORT != 0;
     let Some(r) = abi else { return Ok(("C", wasm_import)) };
-    let (start, end) = (block.range.start.saturating_add(r.start), block.range.start.saturating_add(r.end));
-    let written = text.get(start as usize..end as usize).ok_or(ItemsRecordError::Range { krate, start, len: end.saturating_sub(start) })?;
-    let written = written.trim();
-    let written = written.strip_prefix("extern").map_or(written, str::trim_start);
+    let written = block.range.get(text).and_then(|block| r.get(block)).ok_or(ItemsRecordError::Range {
+        krate, start: block.range.start.saturating_add(r.start), len: r.end.saturating_sub(r.start),
+    })?;
+    let written = crate::task::skip_attr_trivia(written.trim_end());
+    let written = written.strip_prefix("extern").map_or(written, crate::task::skip_attr_trivia);
     if written.is_empty() {
         return Ok(("C", wasm_import));
     }
     match written.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
         Some(abi) if !abi.contains(['"', '\\']) => Ok((abi, wasm_import)),
-        _ => Err(ItemsRecordError::ForeignAbi { item }),
+        Some(_) | None => Err(ItemsRecordError::ForeignAbi { item }),
     }
 }
 
@@ -553,7 +1018,7 @@ fn foreign_block_with<'t>(
             if let Some(&found) = cache.as_ref().and_then(|entries| entries.get(&(at, parent))) {
                 return Ok(Some(found));
             }
-            let found = read_foreign_block(whole, outline, block, abi, item, names.key)?;
+            let found = read_foreign_block(whole, outline, block, abi, item, names)?;
             if let Some(cache) = cache {
                 cache.insert((at, parent), found);
             }
@@ -571,7 +1036,7 @@ fn foreign_block_with<'t>(
         at = parent_at;
         idx = place.item;
     }
-    Ok(None)
+    Err(ItemsRecordError::NoOutline { item })
 }
 
 /// The ABI of the `extern` block that declares `item` (at `at`, outline entry `idx`) in `names`:
@@ -604,25 +1069,17 @@ fn body_holds_items(detail: ItemDetail) -> bool {
 
 /// Whether an attribute's path, as written, is `blaze::sans_io` (spaces around `::` allowed).
 fn is_sans_io_attr(path: &str) -> bool {
-    path.trim_start()
+    skip_ws_and_comments(path)
         .strip_prefix("blaze")
-        .and_then(|rest| rest.trim_start().strip_prefix("::"))
-        .is_some_and(|rest| rest.trim() == "sans_io")
+        .and_then(|rest| skip_ws_and_comments(rest).strip_prefix("::"))
+        .and_then(blaze_expand::meta_list_ident) == Some("sans_io")
 }
 
 /// Skips leading whitespace, `//` line comments, and nested `/* ... */` block comments.
-fn skip_ws_and_comments(mut s: &str) -> &str {
-    loop {
-        let trimmed = s.trim_start();
-        sans_io::record_scan(s.len() - trimmed.len());
-        if trimmed.starts_with("//") || trimmed.starts_with("/*") {
-            let end = crate::task::skip_attr_token_or_comment(trimmed.as_bytes(), 0).unwrap_or(trimmed.len());
-            sans_io::record_scan(end);
-            s = &trimmed[end..];
-        } else {
-            return trimmed;
-        }
-    }
+fn skip_ws_and_comments(s: &str) -> &str {
+    let rest = crate::task::skip_attr_trivia(s);
+    sans_io::record_scan(s.len() - rest.len());
+    rest
 }
 
 /// Scans past a balanced `[` ... `]` attribute body (starting just after `[`), returning
@@ -658,7 +1115,7 @@ fn has_leading_inner_sans_io<'t>(
     mut text: &'t str,
     mut attr_bracket: impl FnMut(&'t str) -> Option<(&'t str, &'t str)>,
 ) -> bool {
-    for _ in 0..256 {
+    loop {
         text = skip_ws_and_comments(text);
         let Some(after_hash) = text.strip_prefix('#') else { return false };
         let after_hash = skip_ws_and_comments(after_hash);
@@ -669,9 +1126,11 @@ fn has_leading_inner_sans_io<'t>(
         if is_sans_io_attr(inner) {
             return true;
         }
+        if rest.len() >= text.len() {
+            return false;
+        }
         text = rest;
     }
-    false
 }
 
 /// Scans `text[..target_offset]` with a tiny stack of enclosing `{` offsets (skipping comments,
@@ -679,7 +1138,11 @@ fn has_leading_inner_sans_io<'t>(
 /// starts with `#![blaze::sans_io]` (e.g. `mod core_mod { #![blaze::sans_io] ... }`).
 fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
     let limit = target_offset.min(text.len());
-    if sans_io::first_marker_end(&text[..text.floor_char_boundary(limit)]).is_none() {
+    let mut boundary = limit;
+    while !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    if sans_io::first_marker_end(&text[..boundary]).is_none() {
         return false;
     }
     sans_io::record_scan(limit);
@@ -704,7 +1167,7 @@ fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
     }
     let kept = depth.min(stack.len());
     for &brace in &stack[..kept] {
-        if text.get(brace + 1..).is_some_and(|after| has_leading_inner_sans_io(after, scan_attr_bracket)) {
+        if text.get(brace + 1..).map_or(false, |after| has_leading_inner_sans_io(after, scan_attr_bracket)) {
             return true;
         }
     }
@@ -719,7 +1182,7 @@ fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
 /// directly by the in-memory `NamesSource` so both sources answer alike without reading
 /// `NameCell::Whole { section: Items }`.
 pub fn module_in_sans_io_scope(names: &CrateNames<'_>, mut module: ItemKey) -> bool {
-    if names.files.first().is_some_and(|file| has_leading_inner_sans_io(file.text, scan_attr_bracket)) {
+    if names.files.first().map_or(false, |file| has_leading_inner_sans_io(file.text, scan_attr_bracket)) {
         return true;
     }
     for _ in 0..sans_io::DEPTH_LIMIT {
@@ -736,7 +1199,8 @@ pub fn module_in_sans_io_scope(names: &CrateNames<'_>, mut module: ItemKey) -> b
 
 fn module_parent(names: &CrateNames<'_>, module: ItemKey) -> Option<ItemKey> {
     if let Some(&i) = names.tree.by_key.get(&module) {
-        return names.tree.modules[i].parent.map(|p| names.tree.modules[p].key);
+        let parent = names.tree.modules.get(i)?.parent?;
+        return Some(names.tree.modules.get(parent)?.key);
     }
     names.made.get(&module)?.info.parent
 }
@@ -749,7 +1213,7 @@ fn module_sans_io_here(
     enclosing: impl FnOnce(usize, &str, usize) -> bool,
 ) -> bool {
     let Some(&i) = names.tree.by_key.get(&module) else { return false };
-    let w = &names.tree.modules[i];
+    let Some(w) = names.tree.modules.get(i) else { return false };
     let Ok(file_idx) = usize::try_from(w.file) else { return false };
     let Some(file) = names.files.get(file_idx) else { return false };
     if !may_contain(file_idx) {
@@ -764,7 +1228,7 @@ fn module_sans_io_here(
     if let Some(mod_text) = file.text.get(start..end) {
         let head_len = crate::names_cells::module_head(mod_text).len();
         sans_io::record_scan(head_len);
-        if mod_text.get(head_len + 1..).is_some_and(|after| has_leading_inner_sans_io(after, scan_attr_bracket)) {
+        if mod_text.get(head_len + 1..).map_or(false, |after| has_leading_inner_sans_io(after, scan_attr_bracket)) {
             return true;
         }
     }
@@ -783,7 +1247,7 @@ pub fn item_in_sans_io_scope(names: &CrateNames<'_>, key: ItemKey, module: ItemK
         if (*file != 0 && has_leading_inner_sans_io(f.text, scan_attr_bracket))
             || span_in(f.text, it.text)
                 .and_then(|(start, _)| usize::try_from(start).ok())
-                .is_some_and(|start| enclosing_block_has_sans_io(f.text, start))
+                .map_or(false, |start| enclosing_block_has_sans_io(f.text, start))
         {
             return true;
         }
@@ -865,7 +1329,7 @@ fn root_of_path(marks: Option<crate::crate_roots::TextMarks<'_>>, path: &str, he
     let mark = marks.mark_of(first).map_err(|miss| ItemsRecordError::RootMark { impl_, miss })?;
     Ok(match crate::crate_roots::root_by_mark(first, mark) {
         crate::crate_roots::Root::Crate(k) if k != here => Some(k),
-        _ => None,
+        crate::crate_roots::Root::Crate(_) | crate::crate_roots::Root::Here | crate::crate_roots::Root::NotARoot => None,
     })
 }
 
@@ -928,7 +1392,7 @@ fn self_head<'t>(ty: &'t str, params: &[&str]) -> (SelfHead, Option<&'t str>) {
                 let end = rest[1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(rest.len(), |i| i + 1);
                 rest = rest[end..].trim_start();
             }
-            let is_mut = rest.strip_prefix("mut").is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+            let is_mut = rest.strip_prefix("mut").map_or(false, |after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
             (if is_mut { SelfHead::RefMut } else { SelfHead::Ref }, None)
         }
         Some(b'*') => {
@@ -958,7 +1422,7 @@ fn self_head<'t>(ty: &'t str, params: &[&str]) -> (SelfHead, Option<&'t str>) {
                 (SelfHead::Tuple(if trailing { commas } else { commas.saturating_add(1) }), None)
             }
         }
-        _ => {
+        Some(_) | None => {
             let (path, _) = path_and_bare(ty);
             if !plain_path(path) || matches!(path, "dyn" | "impl" | "fn" | "unsafe" | "extern" | "for" | "Self") {
                 (SelfHead::Other, None)
@@ -1105,29 +1569,20 @@ impl ItemWork<'_> {
     ) {
         if self.flags & SANS_IO == 0 {
             if let At::File(file) = self.at {
-                if let Some(index) = files.get(file as usize).filter(|index| index.mentions_sans_io()) {
+                if let Some(index) = files.get(idx(file)).filter(|index| index.mentions_sans_io()) {
                     let text = self.whole;
                     let enclosing = || {
                         let Some((offset, _)) = span_in(text, self.it.text) else { return false };
                         #[cfg(test)]
                         if _rescan {
-                            return enclosing_block_has_sans_io(text, offset as usize);
+                            return enclosing_block_has_sans_io(text, idx(offset));
                         }
-                        index.contains(intervals, offset as usize)
+                        index.contains(intervals, idx(offset))
                     };
                     if (file != 0 && index.leading) || enclosing() {
                         self.flags |= SANS_IO;
                     }
                 }
-            }
-        }
-        if self.detail.kind() == ItemKind::Function && self.foreign.is_none() {
-            let head = crate::names_cells::module_head(self.it.text);
-            if head.contains("no_mangle") {
-                self.flags |= EXPORT_NO_MANGLE;
-            }
-            if head.contains("export_name") {
-                self.flags |= EXPORT_NAME;
             }
         }
         self.lifetimes = Some(lifetimes_field(self.it.key, self.detail, self.it.text, edition));
@@ -1149,7 +1604,14 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     par: &impl ItemsPar,
 ) -> Result<RecordBytes<'b>, ItemsRecordError> using alloc: Alloc<'b> {
     let tables = &names.tables;
-    if names.files.len() >= EXPANSION as usize {
+    let put_key_tail = |out: &mut RecordBytes<'_>, key: ItemKey| -> Result<(), ItemsRecordError> {
+        if key.crate_prefix() != names.key.prefix() {
+            return Err(ItemsRecordError::NoOutline { item: key });
+        }
+        out.extend_from_slice(&key.0.0[8..]);
+        Ok(())
+    };
+    if names.files.len() >= idx(EXPANSION) {
         return Err(ItemsRecordError::TooBig { what: "a crate's files" });
     }
     let made_calls = names.expansions.values().filter(|e| e.made.is_some()).count();
@@ -1157,7 +1619,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     calls.0.extend_from_iter(names.expansions.iter().filter_map(|(k, e)| e.made.map(|m| (*k, m))));
     calls.0.sort_unstable_by_key(|c| c.0);
     let calls = calls.0.as_slice();
-    if calls.len() >= EXPANSION as usize {
+    if calls.len() >= idx(EXPANSION) {
         return Err(ItemsRecordError::TooBig { what: "a crate's expansions" });
     }
 
@@ -1191,7 +1653,10 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let mut modules = guard(Vec::with_capacity(modules_cap), alloc);
     for m in names.tree.modules.iter() {
         modules.0.push(m.key);
-        modules.0.extend_from_iter(m.parent.map(|p| names.tree.modules[p].key));
+        if let Some(p) = m.parent {
+            let parent = names.tree.modules.get(p).ok_or(ItemsRecordError::NotListed { module: m.key })?;
+            modules.0.push(parent.key);
+        }
     }
     for (k, m) in names.made.iter() {
         modules.0.push(*k);
@@ -1204,7 +1669,8 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     dedup_sorted(&mut modules.0);
     let modules = modules.0.as_slice();
     let module_at = |m: ItemKey| -> Result<u32, ItemsRecordError> {
-        modules.binary_search(&m).map(|i| i as u32).map_err(|_| ItemsRecordError::NotListed { module: m })
+        let i = modules.binary_search(&m).map_err(|_| ItemsRecordError::NotListed { module: m })?;
+        u32_of(i, "module index")
     };
     u32_of(modules.len(), "a crate's modules")?;
 
@@ -1215,7 +1681,9 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let items = items.0.as_slice();
     let owners = sorted_keys(tables.members.keys().copied());
     let owners = owners.0.as_slice();
-    let total_members: usize = tables.members.values().map(|list| list.len()).sum();
+    let total_members = tables.members.values().try_fold(0usize, |n, list| n.checked_add(list.len()))
+        .ok_or(ItemsRecordError::TooBig { what: "members" })?;
+    u32_of(total_members, "members")?;
     let mut langs = guard(Vec::with_capacity(tables.langs.len()), alloc);
     langs.0.extend_from_iter(tables.langs.iter().map(|l| (l.name, l.key)));
     langs.0.sort_unstable_by(|a, b| (a.0.as_bytes(), a.1).cmp(&(b.0.as_bytes(), b.1)));
@@ -1243,7 +1711,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     {
         let mut foreign_blocks = HashMap::new_in(alloc);
         for (row, key) in items.iter().enumerate() {
-            let (it, at) = &tables.texts[key];
+            let (it, at) = tables.texts.get(key).ok_or(ItemsRecordError::NoOutline { item: *key })?;
             let foreign = foreign_block_with(names, *at, it.item, *key, Some(&mut foreign_blocks))?;
             if let Some(n) = it.name {
                 strings.plan(n)?;
@@ -1292,12 +1760,27 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         }
     }
     strings.plan(names.name)?;
+    let inventory = names.code_inventory(alloc);
+    let code_len = if let Ok(code) = &inventory {
+        strings.plan(code.prelude)?;
+        for &(name, _) in code.deps.iter() {
+            strings.plan(name)?;
+        }
+        for &(name, alias) in code.aliases.iter() {
+            strings.plan(name)?;
+            strings.plan(alias)?;
+        }
+        inventory_len(code.deps.len(), code.aliases.len(), code.expansions.len())
+            .ok_or(ItemsRecordError::TooBig { what: "code inventory" })?
+    } else {
+        0
+    };
     strings.materialize();
 
     // Files, by index; expansions that made a text, by call key. A file row keeps its
     // surface digest and paths. Its whole digest and length are supplied by FileItems when
     // a reader asks for the file.
-    let mut file_rows = RecordBytes::with_capacity_in(names.files.len().saturating_mul(FILE_ROW).next_multiple_of(ALIGN), alloc);
+    let mut file_rows = RecordBytes::with_capacity_in(aligned_len(names.files.len().saturating_mul(FILE_ROW))?, alloc);
     for f in names.files.iter() {
         let (path, shown) = (strings.put(f.package.as_str())?, strings.put(f.shown)?);
         file_rows.extend_from_slice(&f.outline.surface().0);
@@ -1305,7 +1788,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             put32(&mut file_rows, n);
         }
     }
-    let mut expansion_rows = RecordBytes::with_capacity_in(calls.len().saturating_mul(EXPANSION_ROW).next_multiple_of(ALIGN), alloc);
+    let mut expansion_rows = RecordBytes::with_capacity_in(aligned_len(calls.len().saturating_mul(EXPANSION_ROW))?, alloc);
     for (call, made) in calls.iter() {
         expansion_rows.extend_from_slice(&call.0.0);
         expansion_rows.extend_from_slice(&made.id.0);
@@ -1327,7 +1810,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let place = |at: Option<At>, part: &str| -> (u32, u32, u32) {
         match at {
             Some(At::File(file)) => (file, 0, 0),
-            _ => at.and_then(text_of).and_then(|(code, base)| span_in(base, part).map(|(start, len)| (code, start, len))).unwrap_or((NONE, 0, 0)),
+            Some(At::Expansion(_)) | None => at.and_then(text_of).and_then(|(code, base)| span_in(base, part).map(|(start, len)| (code, start, len))).unwrap_or((NONE, 0, 0)),
         }
     };
 
@@ -1337,12 +1820,16 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let intervals = intervals.0.as_slice();
     let module_sans_io = sans_io::ModuleSansIoCache::new(names, modules, sans_io_files, intervals);
 
-    let mut module_rows = RecordBytes::with_capacity_in(modules.len().saturating_mul(MODULE_ROW).next_multiple_of(ALIGN), alloc);
+    let mut module_rows = RecordBytes::with_capacity_in(aligned_len(modules.len().saturating_mul(MODULE_ROW))?, alloc);
     for (ordinal, m) in modules.iter().enumerate() {
-        let walked = names.tree.by_key.get(m).map(|i| &names.tree.modules[*i]);
+        let walked = names.tree.by_key.get(m)
+            .map(|i| names.tree.modules.get(*i).ok_or(ItemsRecordError::NotListed { module: *m }))
+            .transpose()?;
         let made = names.made.get(m);
         let parent = match (walked, made) {
-            (Some(w), _) => w.parent.map(|p| names.tree.modules[p].key),
+            (Some(w), _) => w.parent
+                .map(|p| names.tree.modules.get(p).map(|parent| parent.key).ok_or(ItemsRecordError::NotListed { module: *m }))
+                .transpose()?,
             (None, Some(made)) => made.info.parent,
             (None, None) => None,
         };
@@ -1354,8 +1841,11 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         if walked.is_some() || made.is_some() {
             flags |= LISTED;
         }
-        if walked.is_none() && made.is_some() {
+        if let (None, Some(module)) = (walked, made) {
             flags |= MADE;
+            if module.origin.is_block() {
+                flags |= MOD_ANON_BLOCK;
+            }
         }
         if module_sans_io.contains(ordinal) {
             flags |= MOD_SANS_IO;
@@ -1383,16 +1873,16 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     }
     .max(cols::int_col_bound(tables.texts.len()))
     .max(cols::int_col_bound(total_members));
-    let mut col_scratch = blaze_own::Vec::with_capacity_in(col_scratch_cap, alloc);
+    let mut col_scratch = guard(Vec::with_capacity(col_scratch_cap), alloc);
     let impl_rows_cap = if impls.is_empty() {
         0
     } else {
         let id_cols = usize::from(has_trait_roots).saturating_add(usize::from(has_self_roots));
-        (9 * 4usize)
+        aligned_len((9 * 4usize)
             .saturating_add(impls.len().saturating_mul(KEY_TAIL))
             .saturating_add(cols::int_col_bound(impls.len()).saturating_mul(7))
             .saturating_add(cols::id_col_bound(impls.len()).saturating_mul(id_cols))
-            .next_multiple_of(ALIGN)
+        )?
     };
     let mut impl_rows = RecordBytes::with_capacity_in(impl_rows_cap, alloc);
     let mut impl_row_of = guard(Map::with_capacity(impls.len()), alloc);
@@ -1407,8 +1897,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             let (trait_path, self_path) = (strings.put(i.trait_path)?, strings.put(i.self_path)?);
             let (head, arity) = i.head.byte();
             let roots = (if i.trait_root.is_some() { ROOT_TRAIT } else { 0 }) | (if i.self_root.is_some() { ROOT_SELF } else { 0 });
-            debug_assert_eq!(i.key.0.0[..8], names.key.prefix());
-            impl_rows.extend_from_slice(&i.key.0.0[8..]);
+            put_key_tail(&mut impl_rows, i.key)?;
             buf.0.push((
                 u64::from(module_at(i.module)?),
                 u64::from(trait_path.0),
@@ -1422,16 +1911,16 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             ));
         }
         let (modules, trait_ats, trait_lens, self_ats, self_lens, metas, roots, trait_roots, self_roots) = buf.0.columns();
-        let l0 = cols::encode_opt_u64(modules, 0, "impl modules", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l1 = cols::encode_opt_u64(trait_ats, 0, "impl trait paths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l2 = cols::encode_opt_u64(trait_lens, 0, "impl trait lengths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l3 = cols::encode_opt_u64(self_ats, 0, "impl self paths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l4 = cols::encode_opt_u64(self_lens, 0, "impl self lengths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l5 = cols::encode_opt_u64(metas, 0, "impl meta", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l6 = cols::encode_opt_u64(roots, 0, "impl roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l7 = cols::encode_opt_id(trait_roots, "impl trait roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l8 = cols::encode_opt_id(self_roots, "impl self roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8]);
+        let l0 = cols::encode_opt_u64(modules, 0, "impl modules", &mut col_scratch.0, &mut impl_rows)?;
+        let l1 = cols::encode_opt_u64(trait_ats, 0, "impl trait paths", &mut col_scratch.0, &mut impl_rows)?;
+        let l2 = cols::encode_opt_u64(trait_lens, 0, "impl trait lengths", &mut col_scratch.0, &mut impl_rows)?;
+        let l3 = cols::encode_opt_u64(self_ats, 0, "impl self paths", &mut col_scratch.0, &mut impl_rows)?;
+        let l4 = cols::encode_opt_u64(self_lens, 0, "impl self lengths", &mut col_scratch.0, &mut impl_rows)?;
+        let l5 = cols::encode_opt_u64(metas, 0, "impl meta", &mut col_scratch.0, &mut impl_rows)?;
+        let l6 = cols::encode_opt_u64(roots, 0, "impl roots", &mut col_scratch.0, &mut impl_rows)?;
+        let l7 = cols::encode_opt_id(trait_roots, "impl trait roots", &mut col_scratch.0, &mut impl_rows)?;
+        let l8 = cols::encode_opt_id(self_roots, "impl self roots", &mut col_scratch.0, &mut impl_rows)?;
+        cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8])?;
     }
 
     // The items, by key (columnar, single-allocation SoA buffer).
@@ -1443,11 +1932,11 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         } else {
             names.files.len().saturating_add(1).saturating_add(items.len()).saturating_mul(4)
         };
-        (13 * 4usize)
+        aligned_len((13 * 4usize)
             .saturating_add(items.len().saturating_mul(KEY_TAIL))
             .saturating_add(cols::int_col_bound(items.len()).saturating_mul(12))
             .saturating_add(csr_bytes)
-            .next_multiple_of(ALIGN)
+        )?
     };
     let mut item_rows = RecordBytes::with_capacity_in(item_rows_cap, alloc);
     let mut expansion_items = 0usize;
@@ -1471,7 +1960,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             work.0.clear();
             for (within_wave, key) in keys.iter().enumerate() {
                 let ordinal = wave * WAVE + within_wave;
-                let (it, at) = &tables.texts[key];
+                let (it, at) = tables.texts.get(key).ok_or(ItemsRecordError::NoOutline { item: *key })?;
                 let (whole, outline) = names.outline_at(*at).ok_or(ItemsRecordError::NoOutline { item: *key })?;
                 let entry = outline.items().get(it.item.at()).ok_or(ItemsRecordError::NoOutline { item: *key })?;
                 let module = module_at(it.module)?;
@@ -1482,14 +1971,18 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
                 if tables.ctors.contains_key(key) {
                     flags |= CTOR_OR_WRITTEN_BY;
                 }
-                if module_sans_io.contains(module as usize) {
+                if module_sans_io.contains(idx(module)) {
                     flags |= SANS_IO;
                 }
-                let foreign = if foreign_items.peek().is_some_and(|&&(row, _)| row == ordinal) {
+                let foreign = if foreign_items.peek().map_or(false, |&&(row, _)| row == ordinal) {
                     foreign_items.next().map(|&(_, fact)| fact)
                 } else {
                     None
                 };
+                if entry.detail.kind() == ItemKind::Function && foreign.is_none() {
+                    let linkage = linkage_flags(whole, outline, entry, names.key, &names.cfg)?;
+                    flags |= linkage & (EXPORT_NO_MANGLE | EXPORT_NAME);
+                }
                 work.0.push(ItemWork {
                     it,
                     at: *at,
@@ -1503,7 +1996,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             }
             {
                 let rows = work.0.as_mut_slice();
-                let mut chunks = guard(Vec::with_capacity(rows.len().div_ceil(CHUNK)), alloc);
+                let mut chunks = guard(Vec::with_capacity(rows.chunks(CHUNK).len()), alloc);
                 for rows in rows.chunks_mut(CHUNK) {
                     let weight = rows.iter().map(|row| row.it.text.len()).fold(0usize, usize::saturating_add);
                     chunks.0.push((core::cmp::Reverse(weight), rows));
@@ -1550,13 +2043,15 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             // The header's place in the same text; `NONE` for no impl (or a header out of it).
             let header = match (it.impl_header, at) {
                 (Some(_), At::File(_)) => (0, 0),
-                (Some(h), _) if code != NONE => span_in(row.whole, h).unwrap_or((NONE, 0)),
-                _ => (NONE, 0),
+                (Some(h), At::Expansion(_)) if code != NONE => span_in(row.whole, h).unwrap_or((NONE, 0)),
+                (Some(_), At::Expansion(_)) | (None, _) => (NONE, 0),
             };
             let name_len = u16::try_from(name.1).map_err(|_| ItemsRecordError::TooBig { what: "an item's name" })?;
-            let lifetimes = row.lifetimes.take().expect("item task completed")?;
-            debug_assert_eq!(key.0.0[..8], names.key.prefix());
-            item_rows.extend_from_slice(&key.0.0[8..]);
+            let Some(lifetimes) = row.lifetimes.take() else {
+                return Err(ItemsRecordError::NoOutline { item: *key });
+            };
+            let lifetimes = lifetimes?;
+            put_key_tail(&mut item_rows, *key)?;
             buf.0.push((
                 u64::from(row.module),
                 u64::from(code),
@@ -1577,18 +2072,18 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             }
         }
         let (modules, codes, outlines, name_ats, metas, starts, lens, header_starts, header_lens, impl_rows, abi_ats, abi_lens) = buf.0.columns();
-        let l0 = cols::encode_opt_u64(modules, 0, "item modules", alloc, &mut col_scratch, &mut item_rows)?;
-        let l1 = cols::encode_opt_u64(codes, 0, "item text codes", alloc, &mut col_scratch, &mut item_rows)?;
-        let l2 = cols::encode_opt_u64(outlines, 0, "item outlines", alloc, &mut col_scratch, &mut item_rows)?;
-        let l3 = cols::encode_opt_u64(name_ats, 0, "item name offsets", alloc, &mut col_scratch, &mut item_rows)?;
-        let l4 = cols::encode_opt_u64(metas, 0, "item meta", alloc, &mut col_scratch, &mut item_rows)?;
-        let l5 = cols::encode_opt_u64(starts, 0, "item text starts", alloc, &mut col_scratch, &mut item_rows)?;
-        let l6 = cols::encode_opt_u64(lens, 0, "item text lengths", alloc, &mut col_scratch, &mut item_rows)?;
-        let l7 = cols::encode_opt_u64(header_starts, u64::from(NONE), "item header starts", alloc, &mut col_scratch, &mut item_rows)?;
-        let l8 = cols::encode_opt_u64(header_lens, 0, "item header lengths", alloc, &mut col_scratch, &mut item_rows)?;
-        let l9 = cols::encode_opt_u64(impl_rows, u64::from(NONE), "item impl rows", alloc, &mut col_scratch, &mut item_rows)?;
-        let l10 = cols::encode_opt_u64(abi_ats, 0, "item ABI offsets", alloc, &mut col_scratch, &mut item_rows)?;
-        let l11 = cols::encode_opt_u64(abi_lens, 0, "item ABI lengths", alloc, &mut col_scratch, &mut item_rows)?;
+        let l0 = cols::encode_opt_u64(modules, 0, "item modules", &mut col_scratch.0, &mut item_rows)?;
+        let l1 = cols::encode_opt_u64(codes, 0, "item text codes", &mut col_scratch.0, &mut item_rows)?;
+        let l2 = cols::encode_opt_u64(outlines, 0, "item outlines", &mut col_scratch.0, &mut item_rows)?;
+        let l3 = cols::encode_opt_u64(name_ats, 0, "item name offsets", &mut col_scratch.0, &mut item_rows)?;
+        let l4 = cols::encode_opt_u64(metas, 0, "item meta", &mut col_scratch.0, &mut item_rows)?;
+        let l5 = cols::encode_opt_u64(starts, 0, "item text starts", &mut col_scratch.0, &mut item_rows)?;
+        let l6 = cols::encode_opt_u64(lens, 0, "item text lengths", &mut col_scratch.0, &mut item_rows)?;
+        let l7 = cols::encode_opt_u64(header_starts, u64::from(NONE), "item header starts", &mut col_scratch.0, &mut item_rows)?;
+        let l8 = cols::encode_opt_u64(header_lens, 0, "item header lengths", &mut col_scratch.0, &mut item_rows)?;
+        let l9 = cols::encode_opt_u64(impl_rows, u64::from(NONE), "item impl rows", &mut col_scratch.0, &mut item_rows)?;
+        let l10 = cols::encode_opt_u64(abi_ats, 0, "item ABI offsets", &mut col_scratch.0, &mut item_rows)?;
+        let l11 = cols::encode_opt_u64(abi_lens, 0, "item ABI lengths", &mut col_scratch.0, &mut item_rows)?;
         let l12 = if !names.files.is_empty() {
             let mut offsets = guard(Vec::with_capacity(names.files.len().saturating_add(1)), alloc);
             let mut total = 0u32;
@@ -1626,18 +2121,18 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         } else {
             0
         };
-        cols::patch_dir(&mut item_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12]);
+        cols::patch_dir(&mut item_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12])?;
     }
 
     // Each trait's and impl's members, in declaration order (columnar, single-allocation SoA buffer).
-    let mut owner_rows = RecordBytes::with_capacity_in(owners.len().saturating_mul(OWNER_ROW).next_multiple_of(ALIGN), alloc);
+    let mut owner_rows = RecordBytes::with_capacity_in(aligned_len(owners.len().saturating_mul(OWNER_ROW))?, alloc);
     let member_rows_cap = if total_members == 0 {
         0
     } else {
-        (6 * 4usize)
+        aligned_len((6 * 4usize)
             .saturating_add(total_members.saturating_mul(KEY_TAIL))
             .saturating_add(cols::int_col_bound(total_members).saturating_mul(6))
-            .next_multiple_of(ALIGN)
+        )?
     };
     let mut member_rows = RecordBytes::with_capacity_in(member_rows_cap, alloc);
     let member_dir_at = member_rows.len();
@@ -1654,7 +2149,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     #[cfg(test)]
     let mut cut = plant::is(plant::Plant::ShortMembers);
     for (owner_idx, owner) in owners.iter().enumerate() {
-        let list = tables.members[owner].as_slice();
+        let list = tables.members.get(owner).ok_or(ItemsRecordError::NoOutline { item: *owner })?.as_slice();
         #[cfg(test)]
         let list = if cut && !list.is_empty() {
             cut = false;
@@ -1685,8 +2180,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             }
             let name_len = u16::try_from(name.1).map_err(|_| ItemsRecordError::TooBig { what: "a member's name" })?;
             let lifetimes = lifetimes_field(m.key, m.detail, m.text, names.edition)?;
-            debug_assert_eq!(m.key.0.0[..8], names.key.prefix());
-            member_rows.extend_from_slice(&m.key.0.0[8..]);
+            put_key_tail(&mut member_rows, m.key)?;
             member_buf.0.push((
                 u64::from(code),
                 u64::from(m.item.0),
@@ -1706,20 +2200,20 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     }
     if members > 0 {
         let (codes, outlines, name_ats, metas, starts, lens) = member_buf.0.columns();
-        let l0 = cols::encode_opt_u64(codes, 0, "member text codes", alloc, &mut col_scratch, &mut member_rows)?;
-        let l1 = cols::encode_opt_u64(outlines, 0, "member outlines", alloc, &mut col_scratch, &mut member_rows)?;
-        let l2 = cols::encode_opt_u64(name_ats, 0, "member name offsets", alloc, &mut col_scratch, &mut member_rows)?;
-        let l3 = cols::encode_opt_u64(metas, 0, "member meta", alloc, &mut col_scratch, &mut member_rows)?;
-        let l4 = cols::encode_opt_u64(starts, 0, "member text starts", alloc, &mut col_scratch, &mut member_rows)?;
-        let l5 = cols::encode_opt_u64(lens, 0, "member text lengths", alloc, &mut col_scratch, &mut member_rows)?;
-        cols::patch_dir(&mut member_rows, member_dir_at, [l0, l1, l2, l3, l4, l5]);
+        let l0 = cols::encode_opt_u64(codes, 0, "member text codes", &mut col_scratch.0, &mut member_rows)?;
+        let l1 = cols::encode_opt_u64(outlines, 0, "member outlines", &mut col_scratch.0, &mut member_rows)?;
+        let l2 = cols::encode_opt_u64(name_ats, 0, "member name offsets", &mut col_scratch.0, &mut member_rows)?;
+        let l3 = cols::encode_opt_u64(metas, 0, "member meta", &mut col_scratch.0, &mut member_rows)?;
+        let l4 = cols::encode_opt_u64(starts, 0, "member text starts", &mut col_scratch.0, &mut member_rows)?;
+        let l5 = cols::encode_opt_u64(lens, 0, "member text lengths", &mut col_scratch.0, &mut member_rows)?;
+        cols::patch_dir(&mut member_rows, member_dir_at, [l0, l1, l2, l3, l4, l5])?;
     } else {
         member_rows.clear();
     }
     drop(member_buf);
 
     // Lang items by (name, key).
-    let mut lang_rows = RecordBytes::with_capacity_in(langs.len().saturating_mul(LANG_ROW).next_multiple_of(ALIGN), alloc);
+    let mut lang_rows = RecordBytes::with_capacity_in(aligned_len(langs.len().saturating_mul(LANG_ROW))?, alloc);
     for (name, key) in langs.iter() {
         let name = strings.put(*name)?;
         lang_rows.extend_from_slice(&key.0.0);
@@ -1738,10 +2232,11 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         (None, Some(c)) => c.as_slice(),
         (None, None) => &[],
     };
-    let mut macro_rows = RecordBytes::with_capacity_in(macros.len().saturating_mul(MACRO_ROW).next_multiple_of(ALIGN), alloc);
+    let mut macro_rows = RecordBytes::with_capacity_in(aligned_len(macros.len().saturating_mul(MACRO_ROW))?, alloc);
     for key in macros.iter() {
-        let m = &tables.macros[key];
-        let at = tables.texts.get(key).map(|t| t.1);
+        let m = tables.macros.get(key).ok_or(ItemsRecordError::NoOutline { item: *key })?;
+        let text = tables.texts.get(key);
+        let at = text.map(|t| t.1);
         let name = strings.put(m.name)?;
         let mut flags = 0u8;
         if m.export {
@@ -1775,23 +2270,24 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         let effect = effects_slice
             .binary_search_by_key(key, |e| e.0)
             .ok()
-            .map_or(blaze_zir::nested::MacroEffect::ANY, |ix| effects_slice[ix].1);
+            .and_then(|ix| effects_slice.get(ix))
+            .map_or(blaze_zir::nested::MacroEffect::ANY, |e| e.1);
         let effect_byte = crate::macro_effect::encode_effect(effect);
         macro_rows.extend_from_slice(&key.0.0);
         for n in [module_at(m.module)?, name.0, name.1, body.0, body.1, body.2, second.0, second.1] {
             put32(&mut macro_rows, n);
         }
         macro_rows.extend_from_slice(&[kind, flags, sub, effect_byte]);
-        let outline = match at {
-            Some(At::File(_)) => tables.texts[key].0.item.0,
-            _ => 0,
+        let outline = match text {
+            Some((it, At::File(_))) => it.item.0,
+            Some((_, At::Expansion(_))) | None => 0,
         };
         put32(&mut macro_rows, outline);
         macro_rows.extend_from_slice(&m.dollar_crate.map_or([0u8; 32], |k| k.0.0));
     }
 
     // The cfg atoms, in `Cfg::atoms`' own (sorted) order.
-    let mut atom_rows = RecordBytes::with_capacity_in(atoms.len().saturating_mul(ATOM_ROW).next_multiple_of(ALIGN), alloc);
+    let mut atom_rows = RecordBytes::with_capacity_in(aligned_len(atoms.len().saturating_mul(ATOM_ROW))?, alloc);
     for (name, value) in atoms.iter() {
         let name = strings.put(*name)?;
         let value = match value {
@@ -1807,11 +2303,11 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let counts = [names.files.len(), calls.len(), items.len(), owners.len(), members, impls.len(), langs.len(), macros.len(), modules.len(), atoms.len()];
     let mut sections = [file_rows, expansion_rows, item_rows, owner_rows, member_rows, impl_rows, lang_rows, macro_rows, module_rows, atom_rows];
     let mut offsets = [0usize; TABLES + 1];
-    let mut at = HEADER;
+    let mut at = HEADER.checked_add(code_len).ok_or(ItemsRecordError::TooBig { what: "code inventory" })?;
     for (i, s) in sections.iter_mut().enumerate() {
-        pad(s);
+        pad(s)?;
         offsets[i] = at;
-        at += s.len();
+        at = at.checked_add(s.len()).ok_or(ItemsRecordError::TooBig { what: "items offsets" })?;
     }
     offsets[TABLES] = at;
     let root_is_marked = root_may_write_incoherent(names);
@@ -1836,12 +2332,15 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         0
     };
     let owners_cap = ALIGN.saturating_add(owned.0.len().saturating_mul(owners::OWNED_ROW));
-    let total_variants: usize = tables.enums.values().map(|v| v.len()).sum();
+    let total_variants = tables.enums.values().try_fold(0usize, |n, v| n.checked_add(v.len()))
+        .ok_or(ItemsRecordError::TooBig { what: "variants" })?;
+    u32_of(total_variants, "variants")?;
     let variants_cap = variants::encoded_len_bound(total_variants);
     let filed_impls = impls.iter().filter(|i| matches!(i.filing, buckets::Filing::At(_))).count();
     let unfiled_impls = impls.len().saturating_sub(filed_impls);
     let buckets_cap = buckets::encoded_len_bound(filed_impls, unfiled_impls);
-    let values_cap = values::encoded_len_bound(&names.values);
+    let value_bytes = values::text_len(&names.values)?;
+    let values_cap = values::encoded_len_bound(names.values.len(), value_bytes);
     let out_cap = at
         .saturating_add(strings.bytes.len())
         .saturating_add(grain_cap)
@@ -1849,6 +2348,9 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         .saturating_add(variants_cap)
         .saturating_add(buckets_cap)
         .saturating_add(values_cap);
+    if isize::try_from(out_cap).is_err() {
+        return Err(ItemsRecordError::TooBig { what: "items record" });
+    }
     let mut out = RecordBytes::with_capacity_in(out_cap, alloc);
     out.extend_from_slice(&MAGIC);
     put32(&mut out, VERSION);
@@ -1868,6 +2370,9 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     out.extend_from_slice(&names.key.0.0);
     out.extend_from_slice(&names.root.0.0);
     out.extend_from_slice(&names.proc_key.map_or([0u8; 32], |k| k.0.0));
+    if let Ok(code) = &inventory {
+        code.encode(&mut out, &mut strings)?;
+    }
     for s in sections.iter() {
         out.extend_from_slice(s);
     }
@@ -1876,13 +2381,13 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         grain::append(&mut out, names, items)?;
     }
     owners::append(&mut out, owned.0.as_mut_slice())?;
-    variants::append(&mut out, &tables.enums)?;
+    variants::append(&mut out, &tables.enums, total_variants)?;
     // In the impl table's order: row `i`'s filing at index `i`.
     let mut filings = guard(Vec::with_capacity(impls.len()), alloc);
     filings.0.extend_from_iter(impls.iter().map(|i| i.filing));
     buckets::append(&mut out, filings.0.as_slice())?;
     // The value table last: a crate with no value written as a call writes nothing here.
-    values::append(&mut out, &names.values)?;
+    values::append(&mut out, &names.values, value_bytes)?;
     Ok(out)
 }
 
@@ -1940,7 +2445,7 @@ fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, e
         Some(p) => root_of_path(i.marks, p, krate, i.key)?,
         None => None,
     };
-    let filing = buckets::filing(heads, krate, i.module, h.trait_, negative, head, self_path, trait_root, self_root, alloc);
+    let filing = buckets::filing(heads, krate, i.module, h.trait_, negative, head, self_path, trait_root, self_root, alloc)?;
     Ok(ImplOut { key: i.key, module: i.module, trait_path, self_path: self_path.unwrap_or(""), flags: h.flags.bits(), head, marks, filing, trait_root, self_root })
 }
 
@@ -2026,8 +2531,10 @@ fn key_at(bytes: &[u8], at: usize) -> ItemKey {
 
 /// The standard-library coherence opt-in is a property of the crate root's attributes.
 pub fn root_may_write_incoherent(names: &CrateNames<'_>) -> bool {
-    names.crate_root.0.features.contains(&"rustc_attrs") || names.files.first().is_none_or(|file| {
-        file.outline.file_attrs().iter().any(|attr| crate::task::strip_attr(attr.range.of(file.text)) == "rustc_coherence_is_core")
+    names.crate_root.0.features.contains(&"rustc_attrs") || names.files.first().map_or(true, |file| {
+        file.outline.file_attrs().iter().any(|attr| {
+            attr.range.get(file.text).map_or(false, |text| crate::task::strip_attr(text) == "rustc_coherence_is_core")
+        })
     })
 }
 
@@ -2104,6 +2611,31 @@ enum Snapshot<'a> {
     Solved { source: &'a SourceFile<'a>, digest: FileItemsId, surface: ContentId, bump: Bump<'a> },
 }
 
+type FileMemo<'a> = HashMap<u32, Result<Snapshot<'a>, ItemsRecordError>, Alloc<'a>>;
+
+/// Hold the cache borrow until the error is expanded at the public boundary.
+enum SnapshotError<'r, 'a> {
+    MissingFile(u32),
+    MissingEntry(ItemIndex),
+    Cached(Ref<'r, FileMemo<'a>>, u32),
+}
+
+const _: () = assert!(core::mem::size_of::<SnapshotError<'static, 'static>>() <= 32);
+const _: () = assert!(core::mem::size_of::<Result<ContentId, SnapshotError<'static, 'static>>>() <= 48);
+
+impl From<SnapshotError<'_, '_>> for ItemsRecordError {
+    #[cold]
+    #[inline(never)]
+    fn from(error: SnapshotError<'_, '_>) -> Self {
+        match error {
+            SnapshotError::MissingFile(index) => Self::Short { what: "a file row", at: idx(index) },
+            SnapshotError::MissingEntry(index) => Self::Short { what: "an entry of the current FileItems record", at: index.at() },
+            SnapshotError::Cached(files, index) => files.get(&index).and_then(|answer| answer.as_ref().err())
+                .cloned().unwrap_or(Self::Short { what: "a cached file error", at: idx(index) }),
+        }
+    }
+}
+
 impl<'a> Snapshot<'a> {
     fn id(&self) -> ContentId {
         match self {
@@ -2151,7 +2683,8 @@ fn check_solved_text(source: &SourceFile<'_>) -> Result<(), blaze_surface::Build
         item_attrs |= item.attrs.start != item.attrs.end;
         if let Some(name) = item.name {
             if item.checked_in_file(name).and_then(|range| range.get(source.text)).is_none() {
-                return Err(BuildError::PastItem { index: at as u32 });
+                let index = u32::try_from(at).map_err(|_| BuildError::TooLarge { table: "FileItems items" })?;
+                return Err(BuildError::PastItem { index });
             }
             count(name.len())?;
         }
@@ -2160,7 +2693,10 @@ fn check_solved_text(source: &SourceFile<'_>) -> Result<(), blaze_surface::Build
         for (at, attr) in attrs.iter().enumerate() {
             if matches!(attr.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
                 if attr.range.checked_shifted(base).and_then(|range| range.get(source.text)).is_none() {
-                    return Err(BuildError::BadIndex { table: "FileItems attrs", index: start + at as u32 });
+                    let too_large = || BuildError::TooLarge { table: "FileItems attrs" };
+                    let offset = u32::try_from(at).map_err(|_| too_large())?;
+                    let index = start.checked_add(offset).ok_or_else(too_large)?;
+                    return Err(BuildError::BadIndex { table: "FileItems attrs", index });
                 }
                 count(attr.range.len())?;
             }
@@ -2186,11 +2722,12 @@ impl FileItemsId {
 
     /// The digests of `texts`, in order, by blake3's many-message path: one batch for a crate's
     /// files where the loop hashed them one by one. Equal to [`FileItemsId::of`] of each.
-    fn of_each<'b>(texts: &[&[u8]]) -> impl ExactSizeIterator<Item = FileItemsId> + 'b using alloc: Alloc<'b> {
+    fn of_each<'b>(texts: &[&[u8]]) -> impl ExactSizeIterator<Item = Result<FileItemsId, ItemsRecordError>> + 'b using alloc: Alloc<'b> {
         let mut ids = GuardedVec::with_capacity_in(texts.len(), alloc);
         ids.resize(texts.len(), ContentId([0; 32]));
-        ContentId::of_each(FILE_ITEMS_DOMAIN, texts, ids.as_mut_slice()).expect("`ids` is sized to `texts`");
-        ids.into_iter().map(FileItemsId)
+        let batch = ContentId::of_each(FILE_ITEMS_DOMAIN, texts, ids.as_mut_slice());
+        ids.into_iter().map(move |id| batch.map(|()| FileItemsId(id))
+            .map_err(|why| ItemsRecordError::Short { what: "FileItems digest slots", at: why.digests }))
     }
 }
 
@@ -2281,9 +2818,9 @@ pub struct ItemIdentity<'a> {
     /// Whether this item sits inside a `#![blaze::sans_io]` crate, module file, or inline `mod`
     /// block (computed once during solve, covered by `NameCell::Item`, zero whole-crate reads).
     pub sans_io: bool,
-    /// Whether this item is a non-extern function whose signature head mentions `no_mangle`.
+    /// Whether this item is a non-extern function with an active `no_mangle` attribute.
     pub export_no_mangle: bool,
-    /// Whether this item is a non-extern function whose signature head mentions `export_name`.
+    /// Whether this item is a non-extern function with an active `export_name` attribute.
     pub export_name: bool,
     /// Whether this item is declared inside an `extern` block carrying `#[link(wasm_import_module = ...)]`.
     pub wasm_import: bool,
@@ -2363,9 +2900,10 @@ pub struct ImplRow<'a> {
 ///
 /// Row, 48 bytes, sorted by key: key 32; parent u32 (a module row; `u32::MAX`: none); path
 /// at/len u32 (`krate::a::b`: question 20); flags u32 (listed: one `Names::modules` gives, the
-/// rest being keys other rows name as a home; written by a macro; has a path).
+/// rest being keys other rows name as a home; made; has a path; sans-IO; anonymous block).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ModuleRow<'a> {
+    pub origin: crate::blocks::ModuleOrigin,
     pub key: ItemKey,
     pub parent: Option<ItemKey>,
     pub path: Option<&'a str>,
@@ -2414,7 +2952,7 @@ pub struct ItemsDecoded {
     pub crates: usize,
     /// Records' bytes, opened.
     pub bytes: usize,
-    /// Texts asked of the loader and checked against their digest.
+    /// File checks and expansion hashes performed by this reader, excluding proof hits.
     pub texts: usize,
     /// Their bytes (hashed once each).
     pub text_bytes: usize,
@@ -2427,7 +2965,7 @@ pub struct ItemsDecoded {
 #[derive(Clone, Copy)]
 enum Seen<'a> {
     Fresh(&'a str),
-    Stale(ContentId),
+    Stale { saw: ContentId, found: ContentId },
     Gone,
 }
 
@@ -2456,10 +2994,9 @@ impl Iterator for FileItemIndices<'_> {
     type Item = usize;
 
     fn next(&mut self) -> Option<usize> {
-        let end = self.at.checked_add(4)?;
-        let chunk = self.bytes.get(self.at..end)?.first_chunk::<4>()?;
-        self.at = end;
-        usize::try_from(u32::from_le_bytes(*chunk)).ok()
+        let index = le32_checked(self.bytes, self.at)?;
+        self.at += 4;
+        usize::try_from(index).ok()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -2473,8 +3010,8 @@ impl ExactSizeIterator for FileItemIndices<'_> {}
 #[inline]
 fn le32_checked(bytes: &[u8], at: usize) -> Option<u32> {
     let end = at.checked_add(4)?;
-    let chunk = bytes.get(at..end)?.first_chunk::<4>()?;
-    Some(u32::from_le_bytes(*chunk))
+    let chunk = bytes.get(at..end)?;
+    Some(le32(chunk, 0))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2527,7 +3064,7 @@ impl<'a> ItemsCols<'a> {
             let Some(head_bytes) = n_files.checked_add(1).and_then(|n| n.checked_mul(4)) else {
                 return Err(ItemsRecordError::Short { what: "item file index", at: base });
             };
-            if n_files == 0 || c12.len() < head_bytes || !(c12.len() - head_bytes).is_multiple_of(4) {
+            if n_files == 0 || c12.len() < head_bytes || (c12.len() - head_bytes) % 4 != 0 {
                 return Err(ItemsRecordError::Short { what: "item file index", at: base });
             }
         }
@@ -2651,7 +3188,7 @@ impl<'a> ImplsCols<'a> {
 ///
 /// - [`StringsMode::Verified`]: the entire strings section passed `core::str::from_utf8` once at
 ///   [`VerifiedItems::check`]; individual reads only check range bounds and UTF-8 char boundaries.
-/// - [`StringsMode::Lazy`]: [`VerifiedItems::check_header`] checked all section bounds in O(1)
+/// - [`StringsMode::Lazy`]: [`VerifiedItems::check_header`] checked section bounds and expansion keys
 ///   without touching the strings pages; each accessed slice is validated via `core::str::from_utf8`
 ///   at [`ItemsRecord::str_at`]. Zero unverified bytes are ever returned as `&str`.
 #[derive(Clone, Copy, Debug)]
@@ -2665,6 +3202,8 @@ enum StringsMode<'a> {
 /// proof is O(1) and performs zero re-validation across stretches and jobs.
 #[derive(Clone, Copy, Debug)]
 pub struct VerifiedItems<'a> {
+    std: blaze_unit_graph::StdIs,
+    values: Option<values::ValueTable>,
     bytes: &'a [u8],
     key: CrateItemKey,
     root_module: ItemKey,
@@ -2687,14 +3226,14 @@ impl<'a> VerifiedItems<'a> {
     }
 
     /// Checks the header, alignment, every column table header, section bounds, and edition/std
-    /// bytes in O(1), deferring UTF-8 validation of individual accessed strings to
+    /// bytes, plus one pass over the expansion keys, deferring UTF-8 validation of strings to
     /// [`ItemsRecord::str_at`]. Zero unverified bytes are ever returned as `&str`.
     pub fn check_header(bytes: &'a [u8]) -> Result<VerifiedItems<'a>, ItemsRecordError> {
         Self::check_inner(bytes, false)
     }
 
     fn check_inner(bytes: &'a [u8], eager_utf8: bool) -> Result<VerifiedItems<'a>, ItemsRecordError> {
-        if !bytes.as_ptr().addr().is_multiple_of(ALIGN) {
+        if bytes.as_ptr().align_offset(ALIGN) != 0 {
             return Err(ItemsRecordError::Unaligned);
         }
         if bytes.len() < HEADER || bytes.get(..4) != Some(MAGIC.as_slice()) || le32(bytes, 4) != VERSION {
@@ -2712,20 +3251,71 @@ impl<'a> VerifiedItems<'a> {
         let strings_len = f(F_STRINGS_LEN);
         let within = |what: &'static str, at: usize, len: Option<usize>| match len.and_then(|len| at.checked_add(len)) {
             Some(end) if end <= bytes.len() => Ok(()),
-            _ => Err(ItemsRecordError::Short { what, at }),
+            Some(_) | None => Err(ItemsRecordError::Short { what, at }),
         };
         for i in 0..TABLES {
+            if offsets[i] < HEADER || offsets[i] % ALIGN != 0 || offsets[i] > offsets[i + 1] {
+                return Err(ItemsRecordError::Short { what: WHAT[i], at: offsets[i] });
+            }
             if WIDTHS[i] > 0 {
-                within(WHAT[i], offsets[i], counts[i].checked_mul(WIDTHS[i]))?;
+                let size = counts[i].checked_mul(WIDTHS[i]).and_then(crate::names_record::padded_end);
+                if size != Some(offsets[i + 1] - offsets[i]) {
+                    return Err(ItemsRecordError::Short { what: WHAT[i], at: offsets[i] });
+                }
             }
         }
-        let item_cols = ItemsCols::open(bytes, offsets[T_ITEMS], counts[T_ITEMS], counts[T_FILES])?;
-        let member_cols = MembersCols::open(bytes, offsets[T_MEMBERS], counts[T_MEMBERS])?;
-        let impl_cols = ImplsCols::open(bytes, offsets[T_IMPLS], counts[T_IMPLS])?;
-        let buckets = buckets::BucketsCols::open(bytes, f(buckets::F_BUCKETS_AT), f(buckets::F_BUCKETS_COUNT))?;
-        let variants = variants::VariantsCols::open(bytes, f(variants::F_VARIANTS_AT), f(variants::F_VARIANTS_COUNT))?;
         let strings_at = offsets[TABLES];
         within("strings", strings_at, Some(strings_len))?;
+        // Section bounds and count × width were checked above. The lazy reader
+        // also searches by call before it ever requests the code inventory.
+        let start = offsets[T_EXPANSIONS];
+        let calls = &bytes[start..start + counts[T_EXPANSIONS] * EXPANSION_ROW];
+        if let Some(row) = crate::names_record::unordered_key(calls, EXPANSION_ROW) {
+            return Err(ItemsRecordError::ExpansionOrder { row });
+        }
+        let item_cols = ItemsCols::open(&bytes[..offsets[T_ITEMS + 1]], offsets[T_ITEMS], counts[T_ITEMS], counts[T_FILES])?;
+        let member_cols = MembersCols::open(&bytes[..offsets[T_MEMBERS + 1]], offsets[T_MEMBERS], counts[T_MEMBERS])?;
+        let impl_cols = ImplsCols::open(&bytes[..offsets[T_IMPLS + 1]], offsets[T_IMPLS], counts[T_IMPLS])?;
+        let owners_at = f(owners::F_OWNED_AT);
+        let grain_at = f(grain::F_GRAIN_AT);
+        let strings_end = strings_at.checked_add(strings_len).and_then(crate::names_record::padded_end)
+            .ok_or(ItemsRecordError::TooBig { what: "items strings" })?;
+        if grain_at == 0 {
+            if owners_at != strings_end {
+                return Err(ItemsRecordError::Short { what: "items strings", at: strings_at });
+            }
+        } else {
+            let rows_end = counts[T_ITEMS].checked_mul(grain::GRAIN_ROW)
+                .and_then(|len| grain_at.checked_add(len)).and_then(crate::names_record::padded_end);
+            if grain_at != strings_end || rows_end.and_then(|end| owners_at.checked_sub(end))
+                .map_or(true, |len| len % 32 != 0 || len / 32 > counts[T_ITEMS])
+            {
+                return Err(ItemsRecordError::Short { what: "item grain section", at: grain_at });
+            }
+        }
+        let variants_at = f(variants::F_VARIANTS_AT);
+        let buckets_at = f(buckets::F_BUCKETS_AT);
+        let unfiled_at = f(buckets::F_UNFILED_AT);
+        let owned_len = f(owners::F_OWNED_COUNT).checked_mul(owners::OWNED_ROW);
+        if owned_len.and_then(|len| owners_at.checked_add(len)).and_then(crate::names_record::padded_end) != Some(variants_at)
+            || variants_at > buckets_at || buckets_at > unfiled_at
+            || buckets_at % ALIGN != 0 || unfiled_at % ALIGN != 0
+        {
+            return Err(ItemsRecordError::Short { what: "items tail offsets", at: owners_at });
+        }
+        // Every impl contributes one filing. All-default bucket columns take
+        // zero bytes, so their directory alone cannot bound a digest walk.
+        let filed = f(buckets::F_BUCKETS_COUNT);
+        let unfiled = f(buckets::F_UNFILED_COUNT);
+        if filed.checked_add(unfiled) != Some(counts[T_IMPLS]) {
+            return Err(ItemsRecordError::Short { what: "impl filings", at: buckets_at });
+        }
+        let unfiled_end = unfiled.checked_mul(buckets::UNFILED_ROW)
+            .and_then(|len| unfiled_at.checked_add(len)).filter(|&end| end <= bytes.len())
+            .ok_or(ItemsRecordError::Short { what: "the unfiled list", at: unfiled_at })?;
+        let values = values::ValueTable::open(bytes, unfiled_end)?;
+        let buckets = buckets::BucketsCols::open(&bytes[..unfiled_at], buckets_at, filed)?;
+        let variants = variants::VariantsCols::open(&bytes[..buckets_at], variants_at, f(variants::F_VARIANTS_COUNT))?;
         let raw_strings = strings_at
             .checked_add(strings_len)
             .and_then(|end| bytes.get(strings_at..end))
@@ -2745,8 +3335,10 @@ impl<'a> VerifiedItems<'a> {
         let edition = Edition::from_byte(u8::try_from(f(F_EDITION)).unwrap_or(u8::MAX))
             .ok_or(ItemsRecordError::Byte { what: "an edition", byte: edition_byte })?;
         let std_byte = bytes.get(8 + 4 * F_STD).copied().unwrap_or(u8::MAX);
-        std_of(le32(bytes, 8 + 4 * F_STD)).ok_or(ItemsRecordError::Byte { what: "the crate's std", byte: std_byte })?;
+        let std = std_of(le32(bytes, 8 + 4 * F_STD)).ok_or(ItemsRecordError::Byte { what: "the crate's std", byte: std_byte })?;
         Ok(VerifiedItems {
+            std,
+            values,
             bytes,
             key: CrateItemKey(id_at(bytes, KEYS_AT)),
             root_module: key_at(bytes, KEYS_AT + 32),
@@ -2782,6 +3374,9 @@ impl<'a> VerifiedItems<'a> {
 /// the first time asked, and each text is checked against its digest the first time asked; both
 /// are kept for the rest of the command.
 pub struct ItemsRecord<'a> {
+    edition: Edition,
+    std: blaze_unit_graph::StdIs,
+    values: Option<values::ValueTable>,
     bytes: &'a [u8],
     key: CrateItemKey,
     root_module: ItemKey,
@@ -2798,9 +3393,12 @@ pub struct ItemsRecord<'a> {
     atoms: OnceCell<GuardedVec<'a, (&'a str, Option<&'a str>)>>,
     /// Each text asked, by where it is, as its one check saw it: empty, and unallocated, until
     /// the first text is asked.
-    seen: RefCell<HashMap<At, Seen<'a>, Alloc<'a>>>,
+    seen: RefCell<HashMap<ItemKey, Seen<'a>, Alloc<'a>>>,
+    // Different calls can share one expansion record. Retain the verified bytes
+    // so a loader serving different text for the same expected id is still checked.
+    verified_expansions: RefCell<Guarded<'a, Map<ContentId, &'a str>>>,
     source: Option<ABox<'a, FileSource<'a>>>,
-    current: RefCell<HashMap<u32, Result<Snapshot<'a>, ItemsRecordError>, Alloc<'a>>>,
+    current: RefCell<FileMemo<'a>>,
     decoded: Cell<ItemsDecoded>,
     alloc: Alloc<'a>,
 }
@@ -2824,6 +3422,9 @@ impl<'a> ItemsRecord<'a> {
 
     fn from_parts(proof: VerifiedItems<'a>, string_checks: usize, alloc: Alloc<'a>) -> ItemsRecord<'a> {
         ItemsRecord {
+            edition: proof.edition,
+            std: proof.std,
+            values: proof.values,
             bytes: proof.bytes,
             key: proof.key,
             root_module: proof.root_module,
@@ -2837,6 +3438,7 @@ impl<'a> ItemsRecord<'a> {
             strings: proof.strings,
             atoms: OnceCell::new(),
             seen: RefCell::new(HashMap::new_in(alloc)),
+            verified_expansions: RefCell::new(guard(Map::new(), alloc)),
             source: None,
             current: RefCell::new(HashMap::new_in(alloc)),
             decoded: Cell::new(ItemsDecoded { crates: 1, bytes: proof.bytes.len(), string_checks, ..ItemsDecoded::default() }),
@@ -2871,8 +3473,7 @@ impl<'a> ItemsRecord<'a> {
 
     /// The crate's edition (question 5).
     pub fn edition(&self) -> Edition {
-        // `open` checked the byte.
-        Edition::from_byte(self.bytes[8 + 4 * F_EDITION]).unwrap_or(Edition::E2015)
+        self.edition
     }
 
     /// Whether the crate is a proc-macro unit (question 17).
@@ -2893,34 +3494,34 @@ impl<'a> ItemsRecord<'a> {
     /// Which `std` the crate's code names `std`: Rust's, or bstd under a blaze edition
     /// (blaze-unit-graph's `implicit`, as the crate was solved with it).
     pub fn std_is(&self) -> blaze_unit_graph::StdIs {
-        std_of(self.field(F_STD)).expect("`open` refused a header whose F_STD names no std")
+        self.std
     }
 
     /// The crate's library name.
     pub fn name(&self) -> Result<&'a str, ItemsRecordError> {
-        self.str_at("the crate's name", self.field(F_NAME_AT), self.field(F_NAME_LEN))
+        self.str_at("the crate's name", self.field(F_NAME_AT), self.field(F_NAME_LEN)).map_err(ItemsRecordError::from)
     }
 
     pub fn decoded(&self) -> ItemsDecoded {
         self.decoded.get()
     }
 
-    fn str_at(&self, what: &'static str, at: u32, len: u32) -> Result<&'a str, ItemsRecordError> {
+    fn str_at(&self, what: &'static str, at: u32, len: u32) -> Result<&'a str, ItemReadError> {
         let (at, len) = (usize::try_from(at).unwrap_or(usize::MAX), usize::try_from(len).unwrap_or(usize::MAX));
         match self.strings {
             StringsMode::Verified(strings) => {
                 let Some(end) = at.checked_add(len).filter(|end| *end <= strings.len()) else {
-                    return Err(ItemsRecordError::Short { what, at });
+                    return Err(ItemReadError::Short { what, at });
                 };
                 // No UTF-8 check here: `check` checked the whole section. A range that cuts a
                 // character (a writer's bug: the writer stores whole strings) is refused by name.
-                strings.get(at..end).ok_or(ItemsRecordError::Utf8 { what, at })
+                strings.get(at..end).ok_or(ItemReadError::Utf8 { what, at })
             }
             StringsMode::Lazy(bytes) => {
                 let Some(slice) = at.checked_add(len).and_then(|end| bytes.get(at..end)) else {
-                    return Err(ItemsRecordError::Short { what, at });
+                    return Err(ItemReadError::Short { what, at });
                 };
-                core::str::from_utf8(slice).map_err(|e| ItemsRecordError::Utf8 { what, at: at.saturating_add(e.valid_up_to()) })
+                core::str::from_utf8(slice).map_err(|e| ItemReadError::Utf8 { what, at: at.saturating_add(e.valid_up_to()) })
             }
         }
     }
@@ -3049,7 +3650,7 @@ impl<'a> ItemsRecord<'a> {
 
     /// The current FileItems body hash of `outline` in `file` without touching the `grain` section.
     pub fn file_body_hash(&self, file: u32, outline: ItemIndex) -> Result<ContentId, ItemsRecordError> {
-        Ok(self.file_entry(file, outline)?.1.hash)
+        Ok(self.file_entry(file, outline, |_, entry| entry.hash)?)
     }
 
     #[inline]
@@ -3065,7 +3666,7 @@ impl<'a> ItemsRecord<'a> {
     #[inline]
     pub(super) fn member_name(&self, k: usize) -> Result<&'a str, ItemsRecordError> {
         let len = u32::try_from(self.member_cols.meta.get(k) & 0xffff).unwrap_or(0);
-        self.str_at("a member's name", self.member_cols.name_at.get_u32(k), len)
+        self.str_at("a member's name", self.member_cols.name_at.get_u32(k), len).map_err(ItemsRecordError::from)
     }
 
     #[inline]
@@ -3077,28 +3678,29 @@ impl<'a> ItemsRecord<'a> {
         (key, head, marks)
     }
 
-    fn module_key(&self, index: u32) -> Result<ItemKey, ItemsRecordError> {
-        if (index as usize) < self.counts[T_MODULES] {
-            Ok(key_at(self.bytes, self.row(T_MODULES, index as usize)))
+    fn module_key(&self, index: u32) -> Result<ItemKey, ItemReadError> {
+        let index = idx(index);
+        if index < self.counts[T_MODULES] {
+            Ok(key_at(self.bytes, self.row(T_MODULES, index)))
         } else {
-            Err(ItemsRecordError::Short { what: "a module row", at: index as usize })
+            Err(ItemReadError::Short { what: "a module row", at: index })
         }
     }
 
     /// The text a row's `at` code names; `None` for no place.
-    fn at_of(&self, code: u32) -> Result<Option<At>, ItemsRecordError> {
+    fn at_of(&self, code: u32) -> Result<Option<At>, ItemReadError> {
         if code == NONE {
             return Ok(None);
         }
         if code & EXPANSION != 0 {
-            let i = (code & !EXPANSION) as usize;
+            let i = idx(code & !EXPANSION);
             if i >= self.counts[T_EXPANSIONS] {
-                return Err(ItemsRecordError::Short { what: "an expansion row", at: i });
+                return Err(ItemReadError::Short { what: "an expansion row", at: i });
             }
             return Ok(Some(At::Expansion(key_at(self.bytes, self.row(T_EXPANSIONS, i)))));
         }
-        if code as usize >= self.counts[T_FILES] {
-            return Err(ItemsRecordError::Short { what: "a file row", at: code as usize });
+        if idx(code) >= self.counts[T_FILES] {
+            return Err(ItemReadError::Short { what: "a file row", at: idx(code) });
         }
         Ok(Some(At::File(code)))
     }
@@ -3112,30 +3714,88 @@ impl<'a> ItemsRecord<'a> {
         self.counts[T_FILES]
     }
 
+    /// Read the reusable portion of [`CrateNames::code_unit`].
+    /// Check all counts before allocating, even on the header-only open path.
+    pub fn code_inventory_checked<'b>(&self, alloc: Alloc<'b>) -> Result<CodeInventory<'a, 'b>, IncompleteReason> {
+        use IncompleteReason::InvalidInventory;
+        let bytes = self.bytes.get(HEADER..self.offsets[T_FILES]).ok_or(InvalidInventory)?;
+        if bytes.is_empty() {
+            return Err(IncompleteReason::MissingInventory);
+        }
+        let edges = usize::try_from(le32_checked(bytes, 8).ok_or(InvalidInventory)?).map_err(|_| InvalidInventory)?;
+        let renames = usize::try_from(le32_checked(bytes, 12).ok_or(InvalidInventory)?).map_err(|_| InvalidInventory)?;
+        if bytes.len() != inventory_len(edges, renames, self.expansions()).ok_or(InvalidInventory)? {
+            return Err(InvalidInventory);
+        }
+        let name_at = |at| self.str_at("code inventory", le32(bytes, at), le32(bytes, at + 4))
+            .map_err(IncompleteReason::InventoryName);
+        let prelude = name_at(0)?;
+        let mut deps = GuardedVec::with_capacity_in(edges, alloc);
+        let mut injected = GuardedVec::new_in(alloc);
+        let mut at = 16;
+        for _ in 0..edges {
+            let name = name_at(at)?;
+            let key = CrateItemKey(id_at(bytes, at + 8));
+            let flag = le32(bytes, at + 40);
+            if flag > 1 || le32(bytes, at + 44) != 0 {
+                return Err(InvalidInventory);
+            }
+            deps.push((name, key));
+            if flag == 1 {
+                injected.push((name, key));
+            }
+            at += 48;
+        }
+        if prelude.is_empty() || deps.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(InvalidInventory);
+        }
+        let mut aliases = GuardedVec::with_capacity_in(renames, alloc);
+        for _ in 0..renames {
+            aliases.push((name_at(at)?, name_at(at + 8)?));
+            at += 16;
+        }
+        if aliases.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err(InvalidInventory);
+        }
+        let mut expansions = GuardedVec::with_capacity_in(self.expansions(), alloc);
+        for i in 0..self.expansions() {
+            let row = self.expansion_at(i).ok_or(InvalidInventory)?;
+            if row.id.0 == [0; 32] {
+                return Err(InvalidInventory);
+            }
+            expansions.push((row.call.0, id_at(bytes, at)));
+            at += 32;
+        }
+        Ok(CodeInventory { prelude, injected, deps, aliases, expansions })
+    }
+
     /// File `index` of the crate.
     pub fn file_surface(&self, index: u32) -> Result<Option<FileSurface<'a>>, ItemsRecordError> {
-        if index as usize >= self.counts[T_FILES] {
+        let index = idx(index);
+        if index >= self.counts[T_FILES] {
             return Ok(None);
         }
-        let r = self.row(T_FILES, index as usize);
+        let r = self.row(T_FILES, index);
         let b = self.bytes;
         Ok(Some(FileSurface {
             surface: id_at(b, r),
             path: PackagePath::new(self.str_at("a file's path", le32(b, r + 32), le32(b, r + 36))?)
-                .map_err(|why| ItemsRecordError::NotPackagePath { at: index as usize, why })?,
+                .map_err(|why| ItemsRecordError::NotPackagePath { at: index, why })?,
             shown: self.str_at("a file's shown path", le32(b, r + 40), le32(b, r + 44))?,
         }))
     }
 
     pub fn file(&self, index: u32) -> Result<Option<FileRow<'a>>, ItemsRecordError> {
         let Some(row) = self.file_surface(index)? else { return Ok(None) };
-        let file = self.snapshot(index)?;
-        Ok(Some(FileRow { path: row.path, shown: row.shown, id: file.id(), len: u32_of(file.text().len(), "a file's length")? }))
+        let (id, len) = self.snapshot(index, |file| (file.id(), file.text().len()))?;
+        Ok(Some(FileRow { path: row.path, shown: row.shown, id, len: u32_of(len, "a file's length")? }))
     }
 
     /// Returns the checked file snapshot without consulting the expansion memo.
     pub fn current_file(&self, index: u32) -> Result<CurrentFile<'a>, ItemsRecordError> {
-        match self.snapshot(index)? {
+        // Release the cache borrow before replacing a solved snapshot.
+        let snapshot = self.snapshot(index, |file| *file)?;
+        match snapshot {
             Snapshot::Record(file) => Ok(file),
             Snapshot::Solved { source, digest, bump, .. } => {
                 let file = CurrentFile::from_digested(index, source.text, digest, &source.outline, bump)?;
@@ -3145,24 +3805,50 @@ impl<'a> ItemsRecord<'a> {
         }
     }
 
-    fn snapshot(&self, index: u32) -> Result<Snapshot<'a>, ItemsRecordError> {
-        if let Some(file) = self.current.borrow().get(&index) {
-            return file.clone();
+    #[inline(always)]
+    fn snapshot<T>(&self, index: u32, read: impl FnOnce(&Snapshot<'a>) -> T) -> Result<T, SnapshotError<'_, 'a>> {
+        let files = self.current.borrow();
+        match files.get(&index) {
+            Some(Ok(file)) => return Ok(read(file)),
+            Some(Err(_)) => return Err(SnapshotError::Cached(files, index)),
+            None => {}
         }
-        let row = self.file_surface(index)?.ok_or(ItemsRecordError::Short { what: "a file row", at: index as usize })?;
+        drop(files);
+        if idx(index) >= self.files() {
+            return Err(SnapshotError::MissingFile(index));
+        }
+        let answer = self.load_snapshot(index);
+        self.current.borrow_mut().insert(index, answer);
+        let files = self.current.borrow();
+        match files.get(&index) {
+            Some(Ok(file)) => Ok(read(file)),
+            Some(Err(_)) => Err(SnapshotError::Cached(files, index)),
+            None => Err(SnapshotError::MissingFile(index)),
+        }
+    }
+
+    #[inline(always)]
+    fn file_entry<T>(
+        &self, file: u32, index: ItemIndex, read: impl FnOnce(&Snapshot<'a>, &blaze_surface::Item) -> T,
+    ) -> Result<T, SnapshotError<'_, 'a>> {
+        self.snapshot(file, |current| match current {
+            Snapshot::Record(file) => file.view.item(index).map(|entry| read(current, &entry.item)),
+            Snapshot::Solved { source, .. } => source.outline.items().get(index.at()).map(|entry| read(current, entry)),
+        })?.ok_or(SnapshotError::MissingEntry(index))
+    }
+
+    #[inline(never)]
+    fn load_snapshot(&self, index: u32) -> Result<Snapshot<'a>, ItemsRecordError> {
+        let row = self.file_surface(index)?.ok_or(ItemsRecordError::Short { what: "a file row", at: idx(index) })?;
         let gone = || ItemsRecordError::Gone { krate: self.key, file: Some(index), call: None };
-        let answer = (|| {
-            let source = self.source.as_ref().ok_or_else(gone)?;
-            let current = source(index, row.path, row.surface, self.edition(), self.std_is().blaze_edition())?.ok_or_else(gone)?;
-            let mut decoded = self.decoded.get();
-            decoded.texts += 1;
-            decoded.text_bytes += current.text.len();
-            self.decoded.set(decoded);
-            self.check_file(index, row.surface, current.surface)?;
-            Ok(Snapshot::Record(current))
-        })();
-        self.current.borrow_mut().insert(index, answer.clone());
-        answer
+        let source = self.source.as_ref().ok_or_else(gone)?;
+        let current = source(index, row.path, row.surface, self.edition(), self.std_is().blaze_edition())?.ok_or_else(gone)?;
+        let mut decoded = self.decoded.get();
+        decoded.texts = decoded.texts.saturating_add(1);
+        decoded.text_bytes = decoded.text_bytes.saturating_add(current.text.len());
+        self.decoded.set(decoded);
+        self.check_file(index, row.surface, current.surface)?;
+        Ok(Snapshot::Record(current))
     }
 
     fn check_file(&self, index: u32, saw: ContentId, found: ContentId) -> Result<(), ItemsRecordError> {
@@ -3174,20 +3860,10 @@ impl<'a> ItemsRecord<'a> {
         Ok(())
     }
 
-    fn file_entry(&self, file: u32, index: ItemIndex) -> Result<(Snapshot<'a>, blaze_surface::Item), ItemsRecordError> {
-        let current = self.snapshot(file)?;
-        let entry = match current {
-            Snapshot::Record(file) => file.view.item(index).map(|entry| entry.item),
-            Snapshot::Solved { source, .. } => source.outline.items().get(index.at()).copied(),
-        }.ok_or(ItemsRecordError::Short { what: "an entry of the current FileItems record", at: index.at() })?;
-        Ok((current, entry))
-    }
-
     fn item_span(&self, at: Option<At>, index: ItemIndex, start: u32, len: u32) -> Result<Option<TextSpan>, ItemsRecordError> {
         Ok(match at {
             Some(at @ At::File(file)) => {
-                let (_, entry) = self.file_entry(file, index)?;
-                let range = entry.range;
+                let range = self.file_entry(file, index, |_, entry| entry.range)?;
                 Some(TextSpan { at, start: range.start, len: range.len() })
             }
             Some(at) => Some(TextSpan { at, start, len }),
@@ -3218,20 +3894,20 @@ impl<'a> ItemsRecord<'a> {
     where
         'n: 'a,
     {
-        let checked = |saw, found, text| if saw == found { Seen::Fresh(text) } else { Seen::Stale(found) };
+        let checked = |saw, found, text| if saw == found { Seen::Fresh(text) } else { Seen::Stale { saw, found } };
         let files = &names.files[..names.files.len().min(self.files())];
         let mut texts = GuardedVec::with_capacity_in(files.len(), self.alloc);
         texts.extend(files.iter().map(|file| file.text.as_bytes()));
         let digests = with alloc = self.alloc { FileItemsId::of_each(&texts) };
-        for (index, (&source, digest)) in files.iter().zip(digests).enumerate() {
-            let saw = id_at(self.bytes, self.row(T_FILES, index));
-            let index = index as u32;
+        // The zipped prefix is bounded by the record's u32 file count.
+        for ((&source, digest), index) in files.iter().zip(digests).zip(0u32..) {
+            let saw = id_at(self.bytes, self.row(T_FILES, idx(index)));
             let result = check_solved_text(source)
                 .map_err(|why| ItemsRecordError::FileItemsBuild { file: index, why })
                 .and_then(|()| {
                     let surface = source.outline.surface();
                     self.check_file(index, saw, surface)?;
-                    Ok(Snapshot::Solved { source, digest, surface, bump })
+                    Ok(Snapshot::Solved { source, digest: digest?, surface, bump })
                 });
             self.current.get_mut().insert(index, result);
         }
@@ -3240,7 +3916,7 @@ impl<'a> ItemsRecord<'a> {
             let call = key_at(self.bytes, row);
             if let Some(made) = names.expansions.get(&call).and_then(|expansion| expansion.made) {
                 let saw = id_at(self.bytes, row + 32);
-                self.seen.get_mut().insert(At::Expansion(call), checked(saw, made.id, made.text));
+                self.seen.get_mut().insert(call, checked(saw, made.id, made.text));
             }
         }
     }
@@ -3250,48 +3926,62 @@ impl<'a> ItemsRecord<'a> {
     /// ([`ItemsRecordError::Stale`]) every time it is asked.
     pub fn whole(&self, at: At, read: &dyn Fn(TextOf<'_>) -> Option<&'a str>) -> Result<&'a str, ItemsRecordError> {
         let call_key = match at {
-            At::File(file) => return Ok(self.snapshot(file)?.text()),
+            At::File(file) => return Ok(self.snapshot(file, Snapshot::text)?),
             At::Expansion(call) => call,
         };
-        let row = self.expansion(call_key).ok_or(ItemsRecordError::Gone { krate: self.key, file: None, call: Some(call_key) })?;
-        let (saw, ask, file, call) = (row.id, TextOf::Expansion { call: call_key }, None, Some(call_key));
-        // The one check of the text, the first time it is asked. No borrow of the memo is held
-        // across `read`.
-        let known = self.seen.borrow().get(&at).copied();
+        let call = Some(call_key);
+        let file = None;
+        // Hit before the expansion table's binary search. Release the borrow before read.
+        let known = self.seen.borrow().get(&call_key).copied();
         let seen = match known {
             Some(seen) => seen,
             None => {
-                let seen = self.check(read(ask), saw, expansion_id);
-                self.seen.borrow_mut().insert(at, seen);
+                let row = self.expansion(call_key).ok_or(ItemsRecordError::Gone { krate: self.key, file, call })?;
+                let seen = self.check_expansion(read(TextOf::Expansion { call: call_key }), row.id);
+                self.seen.borrow_mut().insert(call_key, seen);
                 seen
             }
         };
         match seen {
             Seen::Fresh(text) => Ok(text),
-            Seen::Stale(found) => Err(ItemsRecordError::Stale { krate: self.key, file, call, saw, found }),
+            Seen::Stale { saw, found } => Err(ItemsRecordError::Stale { krate: self.key, file, call, saw, found }),
             Seen::Gone => Err(ItemsRecordError::Gone { krate: self.key, file, call }),
         }
     }
 
-    /// The one check of a text: its digest, by the row's domain, against the row's.
-    fn check(&self, text: Option<&'a str>, saw: ContentId, id_of: fn(&str) -> ContentId) -> Seen<'a> {
+    fn check_expansion(&self, text: Option<&'a str>, saw: ContentId) -> Seen<'a> {
         let Some(text) = text else { return Seen::Gone };
-        let mut d = self.decoded.get();
-        d.texts += 1;
-        d.text_bytes += text.len();
-        self.decoded.set(d);
+        if self.verified_expansions.borrow().0.get(&saw).map_or(false, |&held| held == text) {
+            return Seen::Fresh(text);
+        }
         #[cfg(test)]
         if plant::is(plant::Plant::SkipDigest) {
             return Seen::Fresh(text);
         }
-        let found = id_of(text);
-        if found == saw { Seen::Fresh(text) } else { Seen::Stale(found) }
+        let on_hash = || {
+            let mut d = self.decoded.get();
+            d.texts = d.texts.saturating_add(1);
+            d.text_bytes = d.text_bytes.saturating_add(text.len());
+            self.decoded.set(d);
+        };
+        #[cfg(feature = "parallel")]
+        let found = crate::expansions::verification::check(saw, text, on_hash);
+        #[cfg(not(feature = "parallel"))]
+        let found = {
+            on_hash();
+            expansion_id(text)
+        };
+        if found != saw {
+            return Seen::Stale { saw, found };
+        }
+        with alloc = self.alloc { self.verified_expansions.borrow_mut().0.insert(found, text); }
+        Seen::Fresh(text)
     }
 
     /// The stretch `span` of its text, the text checked as [`ItemsRecord::whole`] checks it.
     pub fn slice(&self, span: TextSpan, read: &dyn Fn(TextOf<'_>) -> Option<&'a str>) -> Result<&'a str, ItemsRecordError> {
         let text = self.whole(span.at, read)?;
-        let (start, len) = (span.start as usize, span.len as usize);
+        let (start, len) = (idx(span.start), idx(span.len));
         start
             .checked_add(len)
             .and_then(|end| text.get(start..end))
@@ -3304,11 +3994,11 @@ impl<'a> ItemsRecord<'a> {
     }
 
     /// Surface facts of item row `i`, in key order.
-    pub fn identity_at(&self, i: usize) -> Result<Option<ItemIdentity<'a>>, ItemsRecordError> {
+    pub fn identity_at(&self, i: usize) -> Result<Option<ItemIdentity<'a>>, ItemReadError> {
         if i >= self.counts[T_ITEMS] {
             return Ok(None);
         }
-        let c = self.item_cols;
+        let c = &self.item_cols;
         let meta = c.meta.get(i);
         let name_len = u32::try_from(meta & 0xffff).unwrap_or(0);
         let kind_byte = u8::try_from((meta >> 16) & 0xff).unwrap_or(0);
@@ -3317,7 +4007,7 @@ impl<'a> ItemsRecord<'a> {
         let impl_row = c.impl_row.get_u32(i);
         Ok(Some(ItemIdentity {
             key: self.item_key(i),
-            kind: ItemKind::from_byte(kind_byte).ok_or(ItemsRecordError::Byte { what: "an item kind", byte: kind_byte })?,
+            kind: ItemKind::from_byte(kind_byte).ok_or_else(|| ItemReadError::Byte { what: "an item kind", byte: kind_byte })?,
             module: self.module_key(c.module.get_u32(i))?,
             at: self.at_of(c.code.get_u32(i))?,
             outline: ItemIndex(c.outline.get_u32(i)),
@@ -3334,10 +4024,10 @@ impl<'a> ItemsRecord<'a> {
         }))
     }
 
-    /// Visits every function item outside an `extern` block whose signature head mentions
+    /// Visits every function item outside an `extern` block with an active attribute
     /// `no_mangle` or `export_name`, scanning only the in-memory `meta` column (zero file reads).
     pub fn each_export_candidate(&self, each: &mut dyn FnMut(ItemKey, Option<&'a str>, bool, bool)) -> Result<(), ItemsRecordError> {
-        let c = self.item_cols;
+        let c = &self.item_cols;
         let mask = u64::from(EXPORT_NO_MANGLE | EXPORT_NAME) << 24;
         for i in 0..self.items() {
             let meta = c.meta.get(i);
@@ -3358,7 +4048,7 @@ impl<'a> ItemsRecord<'a> {
 
     pub fn identity(&self, key: ItemKey) -> Result<Option<ItemIdentity<'a>>, ItemsRecordError> {
         match self.find(T_ITEMS, key) {
-            Some(i) => self.identity_at(i),
+            Some(i) => self.identity_at(i).map_err(ItemsRecordError::from),
             None => Ok(None),
         }
     }
@@ -3377,7 +4067,7 @@ impl<'a> ItemsRecord<'a> {
         let Some(members) = self.members(owner)? else { return Ok(None) };
         for m in members.iter() {
             let m = m?;
-            if m.kind == ItemKind::TypeAlias && m.name.is_some_and(&named) {
+            if m.kind == ItemKind::TypeAlias && m.name.map_or(false, &named) {
                 return Ok(m.lifetimes);
             }
         }
@@ -3422,18 +4112,20 @@ impl<'a> ItemsRecord<'a> {
 
     pub fn item_at(&self, i: usize) -> Result<Option<ItemRow<'a>>, ItemsRecordError> {
         let Some(identity) = self.identity_at(i)? else { return Ok(None) };
-        let c = self.item_cols;
+        let c = &self.item_cols;
         let header_start = c.header_start.get_u32(i);
         let (text, impl_header) = match identity.at {
             Some(at @ At::File(file)) => {
-                let (current, entry) = self.file_entry(file, identity.outline)?;
-                let header = if header_start == NONE { None } else {
-                    let start = current.outer_end(&entry).min(entry.signature.end);
-                    let header = entry.text(current.text(), blaze_surface::Range::new(start, entry.signature.end)).trim();
-                    let (start, len) = span_in(current.text(), header).ok_or(ItemsRecordError::NoPlace { key: identity.key })?;
-                    Some(TextSpan { at, start, len })
-                };
-                (Some(TextSpan { at, start: entry.range.start, len: entry.range.len() }), header)
+                self.file_entry(file, identity.outline, |current, entry| {
+                    let header = if header_start == NONE { None } else {
+                        let start = current.outer_end(entry).min(entry.signature.end);
+                        let header = entry.checked_in_file(blaze_surface::Range::new(start, entry.signature.end))?
+                            .get(current.text())?.trim();
+                        let (start, len) = span_in(current.text(), header)?;
+                        Some(TextSpan { at, start, len })
+                    };
+                    Some((Some(TextSpan { at, start: entry.range.start, len: entry.range.len() }), header))
+                })?.ok_or_else(|| ItemsRecordError::NoPlace { key: identity.key })?
             }
             Some(at) => (
                 Some(TextSpan { at, start: c.start.get_u32(i), len: c.len.get_u32(i) }),
@@ -3464,7 +4156,7 @@ impl<'a> ItemsRecord<'a> {
         if i >= self.counts[T_IMPLS] {
             return Ok(None);
         }
-        let c = self.impl_cols;
+        let c = &self.impl_cols;
         let key = self.key_from_tail(Self::tail_at(c.keys, i));
         let meta = c.meta.get(i);
         let bits = u32::try_from(meta & 0xffff_ffff).unwrap_or(0);
@@ -3516,7 +4208,7 @@ impl<'a> ItemsRecord<'a> {
             let mid = lo + (hi - lo) / 2;
             match self.lang_at(mid)? {
                 Some((n, _)) if n.as_bytes() < name.as_bytes() => lo = mid + 1,
-                _ => hi = mid,
+                Some(_) | None => hi = mid,
             }
         }
         Ok(self.lang_at(lo)?.filter(|(n, _)| *n == name).map(|(_, k)| k))
@@ -3556,22 +4248,23 @@ impl<'a> ItemsRecord<'a> {
         let (second_at, second_len) = (le32(b, r + 56), le32(b, r + 60));
         let (first, params) = match self.at_of(code)? {
             Some(at @ At::File(file)) => {
-                let (current, item) = self.file_entry(file, ItemIndex(le32(b, r + 68)))?;
-                let missing = || ItemsRecordError::NoPlace { key: def };
-                let range = item.body.ok_or_else(missing)?;
-                let span = |part: &str| {
-                    let (start, len) = span_in(current.text(), part).ok_or_else(missing)?;
-                    Ok::<_, ItemsRecordError>(TextSpan { at, start, len })
-                };
-                let body = span(crate::task::inside(item.text(current.text(), range)))?;
-                let params = if flags & HAS_PARAMS != 0 {
-                    let start = item.name.ok_or_else(missing)?.end;
-                    let between = item.text(current.text(), blaze_surface::Range::new(start, range.start)).trim();
-                    Some(span(crate::task::inside(between))?)
-                } else { None };
-                (Some(body), params)
+                self.file_entry(file, ItemIndex(le32(b, r + 68)), |current, item| {
+                    let range = item.body?;
+                    let span = |part: &str| {
+                        let (start, len) = span_in(current.text(), part)?;
+                        Some(TextSpan { at, start, len })
+                    };
+                    let body = span(crate::task::inside(item.checked_in_file(range)?.get(current.text())?))?;
+                    let params = if flags & HAS_PARAMS != 0 {
+                        let start = item.name?.end;
+                        let between = item.checked_in_file(blaze_surface::Range::new(start, range.start))?
+                            .get(current.text())?.trim();
+                        Some(span(crate::task::inside(between))?)
+                    } else { None };
+                    Some((Some(body), params))
+                })?.ok_or_else(|| ItemsRecordError::NoPlace { key: def })?
             }
-            _ => (
+            Some(At::Expansion(_)) | None => (
                 self.span(code, le32(b, r + 48), le32(b, r + 52))?,
                 if flags & HAS_PARAMS != 0 { self.span(code, second_at, second_len)? } else { None },
             ),
@@ -3649,12 +4342,23 @@ impl<'a> ItemsRecord<'a> {
         }
         let (b, r) = (self.bytes, self.row(T_MODULES, i));
         let (parent, flags) = (le32(b, r + 32), le32(b, r + 44));
+        if flags & !(LISTED | MADE | HAS_PATH | MOD_SANS_IO | MOD_ANON_BLOCK) != 0
+            || (flags & MADE != 0 && flags & LISTED == 0)
+            || (flags & MOD_ANON_BLOCK != 0 && (flags & MADE == 0 || parent == NONE || idx(parent) == i))
+        {
+            return Err(ItemsRecordError::Byte { what: "anonymous module flags", byte: u8::try_from(flags).unwrap_or(u8::MAX) });
+        }
         Ok(Some(ModuleRow {
             key: key_at(b, r),
             parent: if parent == NONE { None } else { Some(self.module_key(parent)?) },
             path: if flags & HAS_PATH != 0 { Some(self.str_at("a module's path", le32(b, r + 36), le32(b, r + 40))?) } else { None },
             listed: flags & LISTED != 0,
             made: flags & MADE != 0,
+            origin: if flags & MOD_ANON_BLOCK != 0 {
+                crate::blocks::ModuleOrigin::AnonBlock
+            } else {
+                crate::blocks::ModuleOrigin::Named
+            },
             sans_io: flags & MOD_SANS_IO != 0,
         }))
     }
@@ -3724,9 +4428,8 @@ pub trait LoadItems<'a>: 'a {
 /// answered `Ok(None)`; a record that does not read, a text that is gone and a text that
 /// changed are typed errors.
 pub struct RecordItems<'a, L> {
-    keys: GuardedVec<'a, CrateItemKey>,
-    by_prefix: HashMap<[u8; 8], usize, Alloc<'a>>,
-    open: GuardedVec<'a, OnceCell<Option<ItemsRecord<'a>>>>,
+    crates: crate::names_record::RecordCrates<'a>,
+    open: GuardedVec<'a, OnceCell<Option<Result<ItemsRecord<'a>, ItemsRecordError>>>>,
     load: ARc<'a, L>,
     alloc: Alloc<'a>,
     bump: Bump<'a>,
@@ -3736,27 +4439,29 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
     /// `keys`: each crate by index, as `load` knows them. Nothing is read here.
     pub fn new(keys: &[CrateItemKey], load: L, bump: Bump<'a>) -> RecordItems<'a, L> {
         let alloc = bump.alloc();
-        let mut by_prefix = HashMap::new_in(alloc);
-        for (i, k) in keys.iter().enumerate() {
-            by_prefix.insert(k.prefix(), i);
-        }
+        let crates = with alloc = alloc { crate::names_record::RecordCrates::new(keys) };
         let mut open = GuardedVec::with_capacity_in(keys.len(), alloc);
         open.extend((0..keys.len()).map(|_| OnceCell::new()));
-        RecordItems { keys: GuardedVec::from_slice_in(keys, alloc), by_prefix, open, load: Rc::new_in(load, alloc), alloc, bump }
+        RecordItems { crates, open, load: Rc::new_in(load, alloc), alloc, bump }
     }
 
-    /// The crate whose key `key` (any item of it) begins with (question 4): no record is opened.
+    /// The unique crate whose key `key` begins with (question 4). No record is opened.
     pub fn crate_of(&self, key: ItemKey) -> Option<usize> {
-        let mut p = [0u8; 8];
-        p.copy_from_slice(&key.0.0[..8]);
-        self.by_prefix.get(&p).copied()
+        self.crates.crate_of(key)
     }
 
-    /// The crate's record, opened on first ask. A record that does not open is a writer's bug
-    /// (its bytes were verified when fetched): it fails this command, naming the crate.
+    /// The crate's record, opened on first ask. This optional view returns `None`
+    /// for unreadable records. Fallible queries retain the cached opening error.
     pub fn record(&self, krate: usize) -> Option<&ItemsRecord<'a>> {
-        self.open
-            .get(krate)?
+        match self.checked_record(krate) {
+            Ok(record) => record,
+            Err(_) => None,
+        }
+    }
+
+    fn checked_record(&self, krate: usize) -> Result<Option<&ItemsRecord<'a>>, ItemsRecordError> {
+        let Some(slot) = self.open.get(krate) else { return Ok(None) };
+        slot
             .get_or_init(|| {
                 let verified = self.load.load_verified(krate);
                 let bytes = if verified.is_some() { None } else { Some(self.load.load(krate)?) };
@@ -3764,45 +4469,52 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
                 let alloc = self.alloc;
                 let bump = self.bump;
                 let source = move |index, path, surface, edition, blaze| load.file_items(krate, index, path, surface, edition, blaze, bump);
-                if let Some(proof) = verified {
-                    Some(ItemsRecord::from_verified_with_files(proof, alloc, source))
+                let expected = self.crates.key(krate);
+                let record = if let Some(proof) = verified {
+                    ItemsRecord::from_verified_with_files(proof, alloc, source)
                 } else {
-                    let bytes = bytes?;
-                    Some(ItemsRecord::open_with_files(bytes, alloc, source).unwrap_or_else(|e| panic!("the items record of crate {:?} did not open: {e:?}", self.keys[krate])))
-                }
+                    match ItemsRecord::open_with_files(bytes?, alloc, source) {
+                        Ok(record) => record,
+                        Err(error) => return Some(Err(error)),
+                    }
+                };
+                (record.key() == expected).then_some(Ok(record))
             })
             .as_ref()
+            .map(|answer| answer.as_ref().map_err(Clone::clone))
+            .transpose()
     }
 
     /// What was decoded so far, summed over the crates opened.
     pub fn decoded(&self) -> ItemsDecoded {
         let mut sum = ItemsDecoded::default();
-        for r in self.open.iter().filter_map(|c| c.get()).flatten() {
+        for answer in self.open.iter().filter_map(|c| c.get()).flatten() {
+            let Ok(r) = answer else { continue };
             let d = r.decoded();
-            sum.crates += d.crates;
-            sum.bytes += d.bytes;
-            sum.texts += d.texts;
-            sum.text_bytes += d.text_bytes;
-            sum.string_checks += d.string_checks;
+            sum.crates = sum.crates.saturating_add(d.crates);
+            sum.bytes = sum.bytes.saturating_add(d.bytes);
+            sum.texts = sum.texts.saturating_add(d.texts);
+            sum.text_bytes = sum.text_bytes.saturating_add(d.text_bytes);
+            sum.string_checks = sum.string_checks.saturating_add(d.string_checks);
         }
         sum
     }
 
-    fn of(&self, key: ItemKey) -> Option<(usize, &ItemsRecord<'a>)> {
-        let krate = self.crate_of(key)?;
-        Some((krate, self.record(krate)?))
+    fn of(&self, key: ItemKey) -> Result<Option<(usize, &ItemsRecord<'a>)>, ItemsRecordError> {
+        let Some(krate) = self.crate_of(key) else { return Ok(None) };
+        Ok(self.checked_record(krate)?.map(|record| (krate, record)))
     }
 
     /// The item `key` (questions 7 to 12): [`ItemsRecord::item`] of its crate.
     pub fn item(&self, key: ItemKey) -> Result<Option<ItemRow<'a>>, ItemsRecordError> {
-        match self.of(key) {
+        match self.of(key)? {
             Some((_, r)) => r.item(key),
             None => Ok(None),
         }
     }
 
     pub fn identity(&self, key: ItemKey) -> Result<Option<ItemIdentity<'a>>, ItemsRecordError> {
-        match self.of(key) {
+        match self.of(key)? {
             Some((_, record)) => record.identity(key),
             None => Ok(None),
         }
@@ -3810,7 +4522,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
 
     /// [`ItemsRecord::declared_lifetimes`] in the crate that holds `key` (D155).
     pub fn declared_lifetimes(&self, key: ItemKey) -> Result<Option<u16>, ItemsRecordError> {
-        match self.of(key) {
+        match self.of(key)? {
             Some((_, record)) => record.declared_lifetimes(key),
             None => Ok(None),
         }
@@ -3818,7 +4530,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
 
     /// [`ItemsRecord::assoc_lifetimes`] in the crate that holds the trait `owner` (D155).
     pub fn assoc_lifetimes(&self, owner: ItemKey, named: impl Fn(&str) -> bool) -> Result<Option<u16>, ItemsRecordError> {
-        match self.of(owner) {
+        match self.of(owner)? {
             Some((_, record)) => record.assoc_lifetimes(owner, named),
             None => Ok(None),
         }
@@ -3836,13 +4548,13 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
     /// The stretch `span` of a text of crate `krate`, the text asked of the loader and checked
     /// against the record's digest once.
     pub fn text(&self, krate: usize, span: TextSpan) -> Result<&'a str, ItemsRecordError> {
-        let record = self.record(krate).ok_or(ItemsRecordError::Short { what: "a crate with an items record", at: krate })?;
+        let record = self.checked_record(krate)?.ok_or(ItemsRecordError::Short { what: "a crate with an items record", at: krate })?;
         record.slice(span, &|which| self.read(krate, which))
     }
 
     /// The whole text `at` of crate `krate` (question 19: a row of the front end's text table).
     pub fn whole(&self, krate: usize, at: At) -> Result<&'a str, ItemsRecordError> {
-        let record = self.record(krate).ok_or(ItemsRecordError::Short { what: "a crate with an items record", at: krate })?;
+        let record = self.checked_record(krate)?.ok_or(ItemsRecordError::Short { what: "a crate with an items record", at: krate })?;
         record.whole(at, &|which| self.read(krate, which))
     }
 
@@ -3856,14 +4568,14 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
     /// An item's whole text (question 7): `Names::item_text(key).text`. `Ok(None)` for no such
     /// item; an item the record has no place for is [`ItemsRecordError::NoPlace`].
     pub fn item_text(&self, key: ItemKey) -> Result<Option<&'a str>, ItemsRecordError> {
-        let Some((krate, record)) = self.of(key) else { return Ok(None) };
+        let Some((krate, record)) = self.of(key)? else { return Ok(None) };
         let Some(row) = record.item(key)? else { return Ok(None) };
         self.text(krate, row.text.ok_or(ItemsRecordError::NoPlace { key })?).map(Some)
     }
 
     /// A trait's or an impl's members (question 13): `Names::members`, read in place.
     pub fn members(&self, owner: ItemKey) -> Result<Option<Members<'_, 'a>>, ItemsRecordError> {
-        match self.of(owner) {
+        match self.of(owner)? {
             Some((_, r)) => r.members(owner),
             None => Ok(None),
         }
@@ -3877,7 +4589,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
 
     /// The macro definition `def` (question 21): `Names::macro_src`.
     pub fn macro_src(&self, def: ItemKey) -> Result<Option<MacroSrc<'a>>, ItemsRecordError> {
-        match self.of(def) {
+        match self.of(def)? {
             Some((krate, r)) => r.macro_src(def, &|which| self.read(krate, which)),
             None => Ok(None),
         }
@@ -3885,7 +4597,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
 
     /// The module `key` (question 20).
     pub fn module(&self, key: ItemKey) -> Result<Option<ModuleRow<'a>>, ItemsRecordError> {
-        match self.of(key) {
+        match self.of(key)? {
             Some((_, r)) => r.module(key),
             None => Ok(None),
         }
@@ -3901,6 +4613,69 @@ mod twins {
     use blaze_sim::{Broke, Config};
 
     use super::FileItemsId;
+
+    #[test]
+    fn rejects_unrepresentable_section_padding() {
+        assert_eq!(super::aligned_len(super::ALIGN - 1).expect("fits"), super::ALIGN);
+        assert!(matches!(super::aligned_len(usize::MAX), Err(super::ItemsRecordError::TooBig { .. })));
+        assert!(matches!(super::aligned_len(usize::MAX >> 1), Err(super::ItemsRecordError::TooBig { .. })));
+    }
+
+    #[test]
+    fn malformed_record_preserves_the_open_error() {
+        struct Truncated;
+        impl<'a> super::LoadItems<'a> for Truncated {
+            fn load(&self, _: usize) -> Option<&'a [u8]> { Some(&[]) }
+            fn file(&self, _: usize, _: super::PackagePath<'_>) -> Option<&'a str> { None }
+            fn expansion(&self, _: usize, _: ItemKey) -> Option<&'a str> { None }
+        }
+        let id = ContentId::of("blaze-scope malformed items test", b"crate");
+        let items = super::RecordItems::new(&[blaze_id::CrateItemKey(id)], Truncated, crate::tests::SyncFrame::leaked());
+        assert!(items.record(0).is_none());
+        assert!(matches!(items.item(ItemKey(id)), Err(super::ItemsRecordError::Unaligned | super::ItemsRecordError::NotThisRecord)));
+        assert!(items.file_now(0, 0).is_err());
+        assert_eq!(items.decoded().crates, 0);
+    }
+
+    #[test]
+    fn linkage_uses_active_meta_items() {
+        use super::{EXPORT_NAME, EXPORT_NO_MANGLE, ItemsRecordError, WASM_IMPORT, linkage_flags};
+        let alloc = crate::tests::SyncFrame::leaked().alloc();
+        let cfg = crate::task::Cfg::from_atoms(&[("on", None)], alloc);
+        let krate = blaze_id::CrateItemKey(ContentId::of("blaze-scope linkage test", b"items"));
+        for (source, flags) in [
+            (r#"#[link(name = "wasm_import_module")] extern "C" {}"#, 0),
+            (r##"#[link(name = r#", wasm_import_module = "x""#, /* wasm_import_module = "y" */ kind = "static")] extern {}"##, 0),
+            (r#"#[link(cfg(wasm_import_module = "x"), wasm_import_module_extra = "y")] extern {}"#, 0),
+            (r#"#[other(wasm_import_module = "x")] extern {}"#, 0),
+            (r#"#[link(wasm_import_module = b"bytes")] extern {}"#, 0),
+            (r##"#[link /* ( */ ( /* a */ wasm_import_module /* , */ = r#"env"#, )] extern {}"##, WASM_IMPORT),
+            (r#"#[cfg_attr(off, link(wasm_import_module = "x"))] extern {}"#, 0),
+            (r#"#[cfg_attr(on, link(wasm_import_module = "x"))] extern {}"#, WASM_IMPORT),
+            (r#"#[cfg_attr(on, cfg_attr(off, link(wasm_import_module = "x")))] extern {}"#, 0),
+            (r#"#[cfg_attr(on, cfg_attr(on, link(wasm_import_module = "x")))] extern {}"#, WASM_IMPORT),
+            (r#"#[doc = "export_name"] fn no_mangle() {}"#, 0),
+            ("#[cfg_attr(on, unsafe(no_mangle))] fn f() {}", EXPORT_NO_MANGLE),
+            (r#"#[cfg_attr(on, cfg_attr(on, no_mangle), export_name = "x")] fn f() {}"#, EXPORT_NO_MANGLE | EXPORT_NAME),
+            (r#"#[unsafe(export_name = concat!("x"))] fn f() {}"#, EXPORT_NAME),
+        ] {
+            let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2021, alloc);
+            let (_, item) = outline.children(None).next().expect("an item");
+            assert_eq!(linkage_flags(source, &outline, item, krate, &cfg).expect("read linkage"), flags, "{source}");
+        }
+        assert!(!super::wasm_import_attr("r#\u{200e}\u{200e}link(wasm_import_module = \"x\")"));
+        let source = r#"#[cfg_attr(not(on, off), link(wasm_import_module = "x"))] extern {}"#;
+        let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2021, alloc);
+        let (_, item) = outline.children(None).next().expect("an item");
+        assert!(matches!(linkage_flags(source, &outline, item, krate, &cfg), Err(ItemsRecordError::LinkageCfg { .. })));
+    }
+
+    #[test]
+    fn sans_io_after_many_inner_attributes() {
+        let mut source = "#![doc = \"a\"]\n".repeat(257);
+        source.push_str("#![blaze /* lead */ :: /* marker */ sans_io]\n");
+        assert!(super::has_leading_inner_sans_io(&source, super::scan_attr_bracket));
+    }
 
     #[test]
     fn prepared_item_rows_are_canonical_and_scan_source_linearly() {
@@ -3980,7 +4755,7 @@ extern "system" { pub fn host_call(); }
         let bump = erased.bump();
         let alloc = bump.alloc();
         let (solved, _) = resolve_by_records(
-            &[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), bump,
+            &[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), bump,
         ).expect("solve multi-file crate");
         let names = solved[0].names;
         let linear = |scanned| scanned <= 2 * source.len();
@@ -4000,8 +4775,8 @@ extern "system" { pub fn host_call(); }
             assert_eq!(record.impls(), 1);
             assert_eq!(record.owned_members(), 1);
             record.use_solved_texts(names, bump);
-            for file in 0..record.files() as u32 {
-                let direct = record.snapshot(file).expect("solved file");
+            for file in 0..u32::try_from(record.files()).expect("file count fits the wire field") {
+                let direct = record.snapshot(file, |s| *s).map_err(super::ItemsRecordError::from).expect("solved file");
                 let wire = record.current_file(file).expect("materialized FileItems");
                 assert_eq!(direct.id(), FileItemsId::of(direct.text()).0);
                 assert_eq!(direct.id(), wire.view.file());
@@ -4038,7 +4813,7 @@ extern "system" { pub fn host_call(); }
                         assert!(!id.sans_io);
                         ordinary += 1;
                     }
-                    _ => {}
+                    Some(_) | None => {}
                 }
                 assert_eq!(id.sans_io, super::item_in_sans_io_scope(names, id.key, id.module));
             }
@@ -4097,11 +4872,11 @@ extern "system" { pub fn host_call(); }
     /// The twin of `find`: the binary search it was, word first, over `count` rows of `WIDTH`.
     fn find_by_halving(bytes: &[u8], count: usize, key: &[u8; 32]) -> Option<usize> {
         let (mut lo, mut hi) = (0usize, count);
-        let want = u64::from_be_bytes(*key.first_chunk::<8>().expect("32 bytes"));
+        let want = u64::from_be_bytes(key[..8].try_into().expect("32 bytes"));
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let row = mid * WIDTH;
-            let word = u64::from_be_bytes(*bytes[row..].first_chunk::<8>().expect("a row is 80 bytes"));
+            let word = u64::from_be_bytes(bytes[row..row + 8].try_into().expect("a row is 80 bytes"));
             match word.cmp(&want).then_with(|| bytes[row + 8..row + 32].cmp(&key[8..])) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
@@ -4188,6 +4963,7 @@ extern "system" { pub fn host_call(); }
                 return Err(Broke::Oracle("the batch gave another count of digests".into()));
             }
             for (text, got) in texts.iter().zip(batch) {
+                let got = got.map_err(|why| Broke::Oracle(std::format!("the batch rejected its digest slots: {why:?}")))?;
                 if got.0 != ContentId::of(super::FILE_ITEMS_DOMAIN, text) {
                     return Err(Broke::Oracle(std::format!("the batch digest of a {}-byte file differs", text.len())));
                 }
@@ -4197,7 +4973,7 @@ extern "system" { pub fn host_call(); }
                 let mut at = 0;
                 while at < text.len() {
                     let take = match tape.below(3, "piece kind") {
-                        0 => tape.range(0..70, "a block or so") as usize,
+                        0 => tape.index(70, "a block or so"),
                         1 => (1usize << tape.below(5, "chunks")) * 1024,
                         _ => text.len() - at,
                     }
@@ -4216,7 +4992,7 @@ extern "system" { pub fn host_call(); }
     /// Per-file CSR index (`file_item_indices`) matches a full `0..items()` scan for every file
     /// (including an empty file, multi-item files, macro-expanded items excluded from file lists,
     /// and out-of-range file indices); `find_item_prefix` matches every item key and rejects
-    /// absent/foreign prefixes; version-15 bytes are rejected as `NotThisRecord`.
+    /// absent/foreign prefixes. Corrupt or pre-inventory bytes cannot certify code.
     #[test]
     fn file_item_indices_and_prefix_lookup_match_full_scan() {
         use blaze_surface::Edition;
@@ -4262,11 +5038,28 @@ extern "system" { pub fn host_call(); }
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let g = bump.alloc();
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), bump)
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), bump)
             .expect("solve multi-file crate");
-        let bytes = super::encode(solved[0].names, g).expect("encode v16 items record");
+        let bytes = super::encode(solved[0].names, g).expect("encode items record");
         let aligned_bytes = aligned(&bytes, bump);
-        let mut record = super::ItemsRecord::open(aligned_bytes, g).expect("open v16 items record");
+        let mut record = super::ItemsRecord::open(aligned_bytes, g).expect("open items record");
+        let mut extended = bytes.to_vec();
+        extended.push(0);
+        assert!(super::VerifiedItems::check_header(aligned(&extended, bump)).is_err());
+        let mut oversized = bytes.to_vec();
+        let field = 8 + 4 * super::buckets::F_BUCKETS_COUNT;
+        oversized[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(super::VerifiedItems::check_header(aligned(&oversized, bump)),
+            Err(super::ItemsRecordError::Short { what: "impl filings", .. })));
+        let expected = solved[0].names.code_inventory(g).expect("complete solve");
+        let inventory = record.code_inventory_checked(g).expect("complete record");
+        assert!(!expected.expansions.is_empty());
+        assert_eq!(inventory.expansions, expected.expansions);
+        let mut corrupt = bytes.to_vec();
+        corrupt[super::HEADER + 8..super::HEADER + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bad = super::ItemsRecord::open(aligned(&corrupt, bump), g).expect("ordinary tables intact");
+        assert!(matches!(bad.code_inventory_checked(g), Err(super::IncompleteReason::InvalidInventory)),
+            "invalid edge count must fail before allocation");
         assert_eq!(record.files(), 4, "4 files recorded");
         assert!(record.items() >= 8, "items recorded across files and expansion");
         assert!(matches!(record.enclosing_keys().next(), Some(Err(super::ItemsRecordError::Gone { file: Some(_), .. }))));
@@ -4299,10 +5092,10 @@ extern "system" { pub fn host_call(); }
         let foreign = [0x00u8; 16];
         assert_eq!(record.find_item_prefix(&foreign), super::ItemPrefix::Absent);
 
-        // Verify previous version 15 is rejected as `NotThisRecord`.
-        let mut v15 = bytes.to_vec();
-        v15[4..8].copy_from_slice(&15u32.to_le_bytes());
-        assert!(matches!(super::ItemsRecord::open(aligned(&v15, bump), g), Err(super::ItemsRecordError::NotThisRecord)));
+        // v24 can have a zero-byte inventory despite a complete solve.
+        let mut old = bytes.to_vec();
+        old[4..8].copy_from_slice(&24u32.to_le_bytes());
+        assert!(matches!(super::ItemsRecord::open(aligned(&old, bump), g), Err(super::ItemsRecordError::NotThisRecord)));
     }
 
     /// Regression test for massive crates (e.g. `aws_sdk_ec2`) whose Section 3 (`items`) record
@@ -4341,7 +5134,7 @@ extern "system" { pub fn host_call(); }
         for i in 0..LONG_ATTRS {
             let _ = writeln!(src, "#[export_name = sym_name!(\"{long_prefix}exp_{i}\")]\npub extern \"C\" fn exported_{i}() {{}}");
         }
-        // Also exercise a long (>240-byte) refused attr value so `ByteCounter` in `values::encoded_len_bound` is covered.
+        // Also exercise a long (>240-byte) refused attr value so `ByteCounter` in `values::text_len` is covered.
         let _ = writeln!(src, "#[export_name = missing_macro!(\"{long_prefix}refused\")]\npub extern \"C\" fn exported_refused() {{}}");
         src.push_str("extern \"C\" {\n");
         for i in 0..LONG_ATTRS {
@@ -4382,7 +5175,7 @@ extern "system" { pub fn host_call(); }
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
         let solve_bump = solve_erased.bump();
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_bump)
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_bump)
             .expect("solve large crate");
         let krate = solved.first().expect("one solved crate").names;
         assert_eq!(krate.values.len(), LONG_ATTRS * 2 + 1, "all long macro-expanded export_name/link_name attrs recorded");
@@ -4524,7 +5317,7 @@ extern "system" { pub fn host_call(); }
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve long strings crate");
         let krate = solved.first().expect("solved crate").names;
 
@@ -4628,7 +5421,7 @@ extern "system" { pub fn host_call(); }
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve repeated strings crate");
         let krate = solved.first().expect("solved crate").names;
         let enc_frame = blaze_mem::Frame::with_reserve(8 << 20, blaze_mem::Tag::Nameres).expect("encode frame");

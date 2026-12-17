@@ -1,0 +1,98 @@
+{
+  "crate": "blaze-replay",
+  "status": "clean",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
+  "wave": 2,
+  "last_pr": 4181,
+  "fixed": [
+    {
+      "pr": 3920,
+      "lane": "H39",
+      "severity": "P0",
+      "summary": "Reject forged checkpoint offsets and unknown flags, preserve EOF trailer verification, harden partial-write/overflow handling, and fix divergence probes",
+      "mechanism": "Validated checkpoint offsets and flag masks, enforced EOF trailer verification, hardened partial writes and byte-count overflow checks, fixed reverse search and event-0 divergence probes, stopped closed recorders from consuming live inputs, bounded event-table reads, and made enum matches exhaustive.",
+      "files": [
+        "crates/blaze-replay/src/adapters.rs",
+        "crates/blaze-replay/src/engine.rs",
+        "crates/blaze-replay/src/log.rs",
+        "crates/blaze-replay/src/tab.rs",
+        "crates/blaze-replay/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P2",
+      "summary": "Remove the digest probe panic path and stop formatting quoted input when the output buffer truncates.",
+      "mechanism": "Both public bisection APIs share a fallible probe loop. Slice probes check index conversion and lookup, and quoted text stops scanning at the first failed write.",
+      "files": [
+        "crates/blaze-replay/src/engine.rs",
+        "crates/blaze-replay/src/tab.rs"
+      ]
+    },
+    {
+      "lane": "H320",
+      "severity": "P1",
+      "summary": "Check replay frame and buffer boundaries.",
+      "mechanism": "Check payload copies, checkpoint ring access, log frames, sink progress, trailers and UTF-8 boundaries during table formatting.",
+      "files": [
+        "crates/blaze-replay/src/adapters.rs",
+        "crates/blaze-replay/src/engine.rs",
+        "crates/blaze-replay/src/log.rs",
+        "crates/blaze-replay/src/tab.rs"
+      ]
+    },
+    {
+      "lane": "H348",
+      "severity": "P1",
+      "summary": "Audit production vectors and casts.",
+      "mechanism": "No source change required. No legacy vector or production cast found. This crate has no blaze-own dependency.",
+      "files": []
+    },
+    {
+      "lane": "H380",
+      "severity": "P1",
+      "summary": "Audit replay error propagation.",
+      "mechanism": "The engine and adapters use ? on goto_applied, goto_seq and record before let _ discards the successful value. Decode failures retain the public ReplayError variants.",
+      "files": []
+    },
+    {
+      "lane": "H406",
+      "severity": "P2",
+      "summary": "Remove direct indexing from replay serialization and hex formatting.",
+      "mechanism": "Serialize the fixed-width header and signing message in wire order with bounded iterators. Destructure hex pairs and take at most eight bytes for event, timeline and watch prefixes. Add coverage for the signing layout and payload preview.",
+      "files": [
+        "crates/blaze-replay/src/log.rs",
+        "crates/blaze-replay/src/tab.rs",
+        "crates/blaze-replay/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H445",
+      "severity": "P1",
+      "summary": "Remove lossy conversion mappings in replay and retain the cause of invalid panic marker text.",
+      "mechanism": "Handle integer range failures explicitly, share checked wire lengths and fixed-width slice reads, and carry Utf8Error in ReplayError::InvalidUtf8. Added a regression case for the malformed byte position.",
+      "files": [
+        "crates/blaze-replay/src/engine.rs",
+        "crates/blaze-replay/src/log.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Deterministic event-log recording and replay engine; clean after H39 (#3920) and H86 (#3966) cross-crate seam audit."
+  },
+  "conclusions": [
+    "Checkpoint/trailer verification, partial-write/overflow bounds, reverse/event-0 divergence probes, and closed-recorder isolation were hardened in H39 (#3920).",
+    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966).",
+    "H218 static review covered all production modules. BZRL01 rejects zero and oversized bodies, checks frame and trailer availability, and borrows payloads without preallocation. The checkpoint ring uses exclusive mutation. No atomics, process or descriptor operations, or incompatible Stage-0 constructs were found.",
+    "H264 static audit. Reviewed all six source files against origin/main, including BLAKE3 hashing and key derivation, Ed25519 verification and refusal handling, hex encoding and SplitMix64. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran.",
+    "H289 static audit. Checked LE BZRL01\\0\\0 v1, 56-byte header, signed bit 0, reserved zeros, tags 0..7, 44-byte overhead, 16 MiB body cap, sequence, chain and checkpoint bounds. Verified u32::MAX sentinel, BZRSIG01 trailers (85/181 bytes), 96-byte signing message and shared CLI reader. Unsealed logs cannot detect removal of whole final events. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
+    "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran.",
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Audit production vectors and casts. No compilation, lint execution or tests ran.",
+    "H406 static review found no heap containers or caller-controlled runtime panic. CheckpointRing::new enforces its minimum capacity at compile time. The fixed array encoders and formatters retain their public signatures, including format_events_tab used by blaze-tool-replay in crates/blaze-tool-replay/src/replay_command.rs. No builds or tests ran.",
+    "H445 static audit found no remaining edition blockers across the six source files and manifest. There are no integration tests, build script, platform branches or external normal dependencies. H406 preserved wire widths and public signatures. All hex helper callers supply byte references. The blaze-tool-replay caller handles format_events_tab errors and no workspace consumer constructs or matches InvalidUtf8. No builds, lints or tests ran."
+  ]
+}

@@ -15,6 +15,8 @@ use std::{
     path::Path,
 };
 
+use super::check_format;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stressor {
     Breadth,
@@ -45,6 +47,18 @@ impl Stressor {
             Self::Dag => "dag",
             Self::IncStore => "inc-store",
         }
+    }
+
+    // Bound generated source before any per-item allocation or capacity arithmetic.
+    pub(super) fn validate_size(self, n: usize) -> Result<(), String> {
+        let max = match self {
+            Self::Dag => 256,
+            Self::Breadth | Self::CfgBorrow | Self::IncStore => 1_048_576,
+        };
+        if n == 0 || n > max {
+            return Err(format!("{} size {n} outside 1..={max}", self.as_str()));
+        }
+        Ok(())
     }
 
     pub(super) fn default_sizes(self) -> &'static [usize] {
@@ -84,9 +98,9 @@ pub(super) struct GeneratedWorkspace {
 pub(super) fn generate_stressor(stressor: Stressor, n: usize) -> GeneratedWorkspace {
     match stressor {
         Stressor::Breadth => generate_breadth(n.max(1)),
-        Stressor::CfgBorrow => generate_cfg_borrow(n.max(4)),
-        Stressor::Dag => generate_dag(n.clamp(2, 256)),
-        Stressor::IncStore => generate_inc_store(n.max(4)),
+        Stressor::CfgBorrow => generate_cfg_borrow(n.max(1)),
+        Stressor::Dag => generate_dag(n.max(1)),
+        Stressor::IncStore => generate_inc_store(n.max(1)),
     }
 }
 
@@ -134,22 +148,22 @@ fn generate_breadth(n: usize) -> GeneratedWorkspace {
 
     let mut main_rs = String::with_capacity(num_mods * 36 + 256);
     for m in 0..num_mods {
-        drop(writeln!(main_rs, "mod m{m};"));
+        check_format(writeln!(main_rs, "mod m{m};"));
     }
     main_rs.push_str("\nconst EDIT_TAG: u64 = 1;\n\nfn main() {\n    let mut acc = EDIT_TAG;\n");
     for m in 0..num_mods {
-        drop(writeln!(main_rs, "    acc = acc.wrapping_add(m{m}::sum_mod(acc));"));
+        check_format(writeln!(main_rs, "    acc = acc.wrapping_add(m{m}::sum_mod(acc));"));
     }
     main_rs.push_str("    println!(\"breadth:{acc}\");\n}\n");
     files.push(("src/main.rs".to_owned(), main_rs));
 
     let base_per_mod = n / num_mods;
     let rem = n % num_mods;
-    let mut global_idx = 0_usize;
+    let mut global_idx = 0_u64;
     for m in 0..num_mods {
         let count = base_per_mod + usize::from(m < rem);
         let mut src = String::with_capacity(count * 120 + 256);
-        drop(writeln!(
+        check_format(writeln!(
             src,
             "pub struct Bag{m} {{\n    pub a: u64,\n    pub b: u64,\n}}\n\n\
              impl Bag{m} {{\n    #[inline(never)]\n    pub fn mix(self, k: u64) -> u64 {{\n\
@@ -158,9 +172,9 @@ fn generate_breadth(n: usize) -> GeneratedWorkspace {
         let start = global_idx;
         for _ in 0..count {
             let idx = global_idx;
-            let k1 = (idx as u64).wrapping_mul(0x9e37).wrapping_add(17);
-            let k2 = ((idx % 13) as u32) + 1;
-            drop(writeln!(
+            let k1 = idx.wrapping_mul(0x9e37).wrapping_add(17);
+            let k2 = (idx % 13) + 1;
+            check_format(writeln!(
                 src,
                 "#[inline(never)]\npub fn f_{idx}(x: u64) -> u64 {{\n\
                  \x20   let bag = Bag{m} {{ a: x.rotate_left({k2}), b: x ^ {k1} }};\n\
@@ -168,9 +182,9 @@ fn generate_breadth(n: usize) -> GeneratedWorkspace {
             ));
             global_idx += 1;
         }
-        drop(writeln!(src, "\npub fn sum_mod(seed: u64) -> u64 {{\n    let mut acc = seed;"));
+        check_format(writeln!(src, "\npub fn sum_mod(seed: u64) -> u64 {{\n    let mut acc = seed;"));
         for idx in start..global_idx {
-            drop(writeln!(src, "    acc = acc.wrapping_add(f_{idx}(acc));"));
+            check_format(writeln!(src, "    acc = acc.wrapping_add(f_{idx}(acc));"));
         }
         src.push_str("    acc\n}\n");
         files.push((format!("src/m{m}.rs"), src));
@@ -203,13 +217,13 @@ fn generate_cfg_borrow(n: usize) -> GeneratedWorkspace {
          fn cfg_borrow_hotspot(mut acc: u64) -> u64 {\n",
     );
     for k in 0..locals {
-        drop(writeln!(main_rs, "    let mut g{k} = Guard(acc.wrapping_add({}));", k + 1));
+        check_format(writeln!(main_rs, "    let mut g{k} = Guard(acc.wrapping_add({}));", k + 1));
     }
     for i in 0..n {
         let a = i % locals;
         let b = (i + 1) % locals;
         let shift = i & 31;
-        drop(writeln!(
+        check_format(writeln!(
             main_rs,
             "    if ((acc >> {shift}) & 1) == 0 {{\n\
              \x20       let ra = &mut g{a};\n\
@@ -227,7 +241,7 @@ fn generate_cfg_borrow(n: usize) -> GeneratedWorkspace {
         ));
     }
     for k in 0..locals {
-        drop(writeln!(main_rs, "    acc = acc.wrapping_add(g{k}.0);"));
+        check_format(writeln!(main_rs, "    acc = acc.wrapping_add(g{k}.0);"));
     }
     main_rs.push_str(
         "    acc\n\
@@ -276,7 +290,7 @@ fn generate_dag(n_crates: usize) -> GeneratedWorkspace {
             }
         }
         for &d in &deps {
-            drop(writeln!(cargo, "c{d} = {{ path = \"../c{d}\" }}"));
+            check_format(writeln!(cargo, "c{d} = {{ path = \"../c{d}\" }}"));
         }
         files.push((format!("crates/c{k}/Cargo.toml"), cargo));
 
@@ -289,7 +303,7 @@ fn generate_dag(n_crates: usize) -> GeneratedWorkspace {
             )
         };
         for &d in &deps {
-            drop(writeln!(lib, "    v = v.wrapping_add(c{d}::layer(v ^ {k}));"));
+            check_format(writeln!(lib, "    v = v.wrapping_add(c{d}::layer(v ^ {k}));"));
         }
         lib.push_str("    v.rotate_left(1)\n}\n");
         files.push((format!("crates/c{k}/src/lib.rs"), lib));
@@ -328,25 +342,25 @@ fn generate_inc_store(n_seed_items: usize) -> GeneratedWorkspace {
 
     let mut seed_lib = String::with_capacity(num_mods * 32 + 256);
     for m in 0..num_mods {
-        drop(writeln!(seed_lib, "pub mod s{m};"));
+        check_format(writeln!(seed_lib, "pub mod s{m};"));
     }
     seed_lib.push_str("\npub fn seed_entry(x: u64) -> u64 {\n    let mut acc = x;\n");
     for m in 0..num_mods {
-        drop(writeln!(seed_lib, "    acc = acc.wrapping_add(s{m}::fold(acc));"));
+        check_format(writeln!(seed_lib, "    acc = acc.wrapping_add(s{m}::fold(acc));"));
     }
     seed_lib.push_str("    acc\n}\n");
     files.push(("crates/seed_crate/src/lib.rs".to_owned(), seed_lib));
 
     let base_per_mod = n_seed_items / num_mods;
     let rem = n_seed_items % num_mods;
-    let mut idx = 0_usize;
+    let mut idx = 0_u64;
     for m in 0..num_mods {
         let cnt = base_per_mod + usize::from(m < rem);
         let mut src = String::with_capacity(cnt * 80 + 128);
         let start = idx;
         for _ in 0..cnt {
-            let k = (idx as u64).wrapping_mul(2_654_435_761).wrapping_add(1);
-            drop(writeln!(
+            let k = idx.wrapping_mul(2_654_435_761).wrapping_add(1);
+            check_format(writeln!(
                 src,
                 "#[inline(never)]\npub fn seed_{idx}(x: u64) -> u64 {{\n    x.wrapping_mul(33).wrapping_add({k})\n}}"
             ));
@@ -354,7 +368,7 @@ fn generate_inc_store(n_seed_items: usize) -> GeneratedWorkspace {
         }
         src.push_str("\npub fn fold(x: u64) -> u64 {\n    let mut acc = x;\n");
         for i in start..idx {
-            drop(writeln!(src, "    acc = acc.wrapping_add(seed_{i}(acc));"));
+            check_format(writeln!(src, "    acc = acc.wrapping_add(seed_{i}(acc));"));
         }
         src.push_str("    acc\n}\n");
         files.push((format!("crates/seed_crate/src/s{m}.rs"), src));
@@ -391,13 +405,9 @@ fn generate_inc_store(n_seed_items: usize) -> GeneratedWorkspace {
     }
 }
 
-/// Materializes all generated files into `root` (replacing any stale directory contents).
+/// Each generated workspace owns a fresh directory inside its run.
 pub(super) fn materialize_workspace(root: &Path, ws: &GeneratedWorkspace) -> Result<(), String> {
-    if root.exists() {
-        fs::remove_dir_all(root)
-            .map_err(|err| format!("clean {}: {err}", root.display()))?;
-    }
-    fs::create_dir_all(root).map_err(|err| format!("mkdir {}: {err}", root.display()))?;
+    fs::create_dir(root).map_err(|err| format!("mkdir {}: {err}", root.display()))?;
     for (rel, body) in &ws.files {
         let full = root.join(rel);
         if let Some(parent) = full.parent() {
@@ -413,16 +423,20 @@ pub(super) fn materialize_workspace(root: &Path, ws: &GeneratedWorkspace) -> Res
 pub(super) fn apply_one_line_edit(
     root: &Path,
     spec: &EditSpec,
-    generation: u64,
+    generation: usize,
 ) -> Result<(), String> {
     let path = root.join(&spec.rel_path);
     let text = fs::read_to_string(&path)
         .map_err(|err| format!("read {}: {err}", path.display()))?;
-    let mut out = String::with_capacity(text.len() + 16);
+    // Allow for a full u64, semicolon and final newline even on a truncated anchor.
+    let mut out = String::new();
+    out.try_reserve_exact(text.len().saturating_add(22))
+        .map_err(|err| format!("reserve edited source for {}: {err}", path.display()))?;
     let mut replaced = false;
     for line in text.lines() {
         if !replaced && line.starts_with(&spec.needle_prefix) {
-            drop(writeln!(out, "{}{generation};", spec.needle_prefix));
+            writeln!(out, "{}{generation};", spec.needle_prefix)
+                .map_err(|err| format!("format edit for {}: {err}", path.display()))?;
             replaced = true;
         } else {
             out.push_str(line);
@@ -436,5 +450,5 @@ pub(super) fn apply_one_line_edit(
             path.display()
         ));
     }
-    fs::write(&path, out).map_err(|err| format!("write {}: {err}", path.display()))
+    super::atomic::write(&path, out.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))
 }

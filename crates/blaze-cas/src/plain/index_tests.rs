@@ -31,13 +31,14 @@ use blaze_keyed::{
     store::{ENTRY, FOOTER, HEADER},
 };
 use blaze_mem::Frame;
+use blaze_own::{Alloc, cap};
 
 use super::{
     core::{GRACE_NS, LEASE_NS, Liveness, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS},
     format::aligned,
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 /// A tag no store owns: the test's own listing.
 const OWN: u64 = 1 << 60;
@@ -54,7 +55,7 @@ const GARBAGE: u32 = 6;
 const MINUTE: Duration = Duration::from_secs(60);
 
 fn dir() -> FileName {
-    FileName::new("plain").expect("a name")
+    must_some(FileName::new("plain"), "store directory")
 }
 
 fn cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
@@ -84,7 +85,7 @@ pub(super) fn key(n: u32) -> Key {
 /// Record `n`'s one value: 40 to 440 bytes; a dead one ([`dead`]) 2,000 more.
 pub(super) fn value(n: u32) -> Vec<u8> {
     let long = if (DEAD_FROM..DEAD_FROM + DEAD).contains(&n) { 2000 } else { 0 };
-    (0..40 + long + (n as usize * 37) % 400).map(|i| (n as usize).wrapping_mul(29).wrapping_add(i) as u8).collect()
+    (0..40 + long + (blaze_int::idx(n) * 37) % 400).map(|i| blaze_int::idx(n).wrapping_mul(29).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 const PLAIN_FROM: u32 = 10_000;
@@ -181,21 +182,27 @@ impl<'f> World<'f> {
             self.sim.poll(&mut done, Deadline::after(self.sim.now(), Duration::from_secs(1)));
         }
         let Some(Completion { done: Done::Listed(listed), .. }) = done.pop() else { panic!("a listing") };
-        let sizes: Vec<u64> = listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-")).map(|(name, _)| self.sim.contents(&name).len() as u64).collect();
-        (sizes.iter().sum(), sizes.len() as u64)
+        listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-"))
+            .fold((0u64, 0u64), |(bytes, count), (name, _)| {
+                (bytes + blaze_int::Cast::<usize, u64>::widen(self.sim.contents(&name).len()), count + 1)
+            })
     }
 }
 
 /// Which of `records` do not read back with their own bytes in a fresh reader.
-fn unreadable(w: &mut World<'_>, records: impl Iterator<Item = u32>) -> Result<Vec<u32>, String> {
+fn unreadable(w: &mut World<'_>, records: impl Iterator<Item = u32>) -> Result<cap::Vec<u32>, String> using alloc: Alloc<'_> {
     let r = w.open(Plant::None)?;
-    Ok(records.filter(|&n| r.get(&key(n)).map(|it| it.bytes.to_vec()) != Some(value(n))).collect())
+    let mut found = cap::Vec::new();
+    found.extend_from_iter(records.filter(|&n| r.get(&key(n)).map(|it| it.bytes.to_vec()) != Some(value(n))));
+    Ok(found)
 }
 
 /// Which of `records` still read in a fresh reader.
-pub(super) fn readable(w: &mut World<'_>, records: impl Iterator<Item = u32>) -> Result<Vec<u32>, String> {
+pub(super) fn readable(w: &mut World<'_>, records: impl Iterator<Item = u32>) -> Result<cap::Vec<u32>, String> using alloc: Alloc<'_> {
     let r = w.open(Plant::None)?;
-    Ok(records.filter(|&n| r.get(&key(n)).is_some()).collect())
+    let mut found = cap::Vec::new();
+    found.extend_from_iter(records.filter(|&n| r.get(&key(n)).is_some()));
+    Ok(found)
 }
 
 /// The live bytes: each record reached (its aligned payload and index entry), the roots' and
@@ -205,43 +212,46 @@ fn live_bytes(w: &mut World<'_>, records: impl Iterator<Item = u32>, extra: &[Ke
     let mut live = 0u64;
     for k in records.map(key).chain(extra.iter().copied()) {
         let Some(got) = r.get(&k) else { return Err(format!("a live record {:?} does not read", k.0)) };
-        live += aligned(got.bytes.len() as u64) + ENTRY as u64;
+        live += aligned(blaze_int::Cast::<usize, u64>::widen(got.bytes.len())) + blaze_int::Cast::<usize, u64>::widen(ENTRY);
     }
     for (_, root) in r.roots() {
         let Some(got) = r.get(&root) else { return Err("a root's record does not read".to_owned()) };
-        live += aligned(got.bytes.len() as u64) + ENTRY as u64;
+        live += aligned(blaze_int::Cast::<usize, u64>::widen(got.bytes.len())) + blaze_int::Cast::<usize, u64>::widen(ENTRY);
     }
     Ok(live)
 }
 
 /// What the history showed: each claim broken, in words. Empty: every claim held.
-fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
+fn history(plant: Plant, root: &Frame) -> Result<cap::Vec<String>, String> using alloc: Alloc<'_> {
     let mut w = World { sim: Sim::new(41, Faults::default()), next: 0, plant, root };
-    let mut problems = Vec::new_in(Global);
+    let mut problems = cap::Vec::new();
     // 1. The program's records, their index named by two roots of two lives; a plain root's
     // few; and dead records, all in one segment.
-    let mut puts: Vec<u32> = program().chain(plain()).chain(dead()).collect();
+    let mut puts = cap::Vec::new();
+    puts.extend_from_iter(program().chain(plain()).chain(dead()));
     puts.sort_unstable();
+    let mut named = cap::Vec::with_capacity(blaze_int::idx(PROGRAM));
+    named.extend_from_iter(program().map(key));
+    let mut direct = cap::Vec::with_capacity(blaze_int::idx(PLAIN));
+    direct.extend_from_iter(plain().map(key));
     let mut index = None;
     w.command(
         &puts,
         |store| {
-            let named: Vec<Key> = program().map(key).collect();
             let at = store.index(&named).map_err(|why| format!("the index: {why}"))?;
             store.root_through("program", &[at], ROOT_LIFE_NS).map_err(|why| format!("the program's root: {why}"))?;
             store.root_through("toolchain", &[at], 2 * ROOT_LIFE_NS).map_err(|why| format!("the toolchain's root: {why}"))?;
-            let direct: Vec<Key> = plain().map(key).collect();
             store.root_for("plain", &direct, ROOT_LIFE_NS).map_err(|why| format!("the plain root: {why}"))?;
             index = Some(at);
             Ok(())
         },
         false,
     )?;
-    let index = index.expect("the first command made the index");
+    let index = must_some(index, "the first command made the index");
     {
         let r = w.open(Plant::None)?;
         match r.get(&index) {
-            Some(got) if ReservedTag::Index.is(got.tag) && got.bytes.len() == PROGRAM as usize * 32 => {}
+            Some(got) if ReservedTag::Index.is(got.tag) && got.bytes.len() == blaze_int::idx(PROGRAM) * 32 => {}
             other => problems.push(format!("the index does not read as an index of {PROGRAM} keys: {:?}", other.map(|it| (it.tag, it.bytes.len())))),
         }
         let indexed = r.roots().into_iter().filter(|(name, _)| name == "program" || name == "toolchain").filter(|(_, root)| r.get(root).is_some_and(|it| ReservedTag::IndexedRoot.is(it.tag))).count();
@@ -251,7 +261,8 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
     }
     // 2. Garbage commands, each folding a slice; the clock past every lease and grace.
     for g in 0..GARBAGE {
-        let garbage: Vec<u32> = (GARBAGE_FROM + g * 32..GARBAGE_FROM + (g + 1) * 32).collect();
+        let mut garbage = cap::Vec::with_capacity(32);
+        garbage.extend_from_iter(GARBAGE_FROM + g * 32..GARBAGE_FROM + (g + 1) * 32);
         w.command(&garbage, |_| Ok(()), true)?;
         w.sim.advance(MINUTE);
     }
@@ -278,7 +289,7 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
     if problems.is_empty() {
         let live = live_bytes(&mut w, program().chain(plain()), &[index])?;
         let (disk, segments) = w.disk();
-        let slack = segments * (HEADER + FOOTER) as u64;
+        let slack = segments * blaze_int::Cast::<usize, u64>::widen(HEADER + FOOTER);
         if disk > 2 * live + slack {
             problems.push(format!("the segments hold {disk} bytes, past twice the live {live} plus {slack} of headers and footers"));
         }
@@ -314,9 +325,11 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
 #[test]
 fn an_indexed_root_keeps_what_its_indexes_hold() {
     let root = test_root();
-    let problems = history(Plant::None, &root).expect("the history runs");
-    assert!(problems.is_empty(), "{problems:?}");
-    std::println!("indexed roots: {PROGRAM} records through one index kept by 2 roots; {DEAD} dead swept; expiry lets go");
+    with alloc = Alloc::of(&root) {
+        let problems = must_ok(history(Plant::None, &root), "run indexed root history");
+        assert!(problems.is_empty(), "{:?}", problems.as_slice());
+        std::println!("indexed roots: {PROGRAM} records through one index kept by 2 roots; {DEAD} dead swept; expiry lets go");
+    }
 }
 
 /// The control (rule 23): reach that does not follow the indexes sweeps the program's records
@@ -325,7 +338,9 @@ fn an_indexed_root_keeps_what_its_indexes_hold() {
 #[test]
 fn reach_that_does_not_follow_an_index_is_caught() {
     let root = test_root();
-    let problems = history(Plant::IndexNotFollowed, &root).expect("the history runs");
-    assert!(problems.iter().any(|it| it.contains("a live root reaches do not read back")), "the planted reach was not caught: {problems:?}");
-    std::println!("indexed roots control: the index not followed: {}", problems[0]);
+    with alloc = Alloc::of(&root) {
+        let problems = must_ok(history(Plant::IndexNotFollowed, &root), "run history with unfollowed index");
+        assert!(problems.iter().any(|it| it.contains("a live root reaches do not read back")), "the planted reach was not caught: {:?}", problems.as_slice());
+        std::println!("indexed roots control: the index not followed: {}", problems[0]);
+    }
 }

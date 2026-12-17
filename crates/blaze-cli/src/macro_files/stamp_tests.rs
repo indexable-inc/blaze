@@ -169,7 +169,7 @@ fn run(step: Step) -> Seen {
         }
         false => member_hex(&followed.now, "mac").expect("the followed digest"),
     };
-    let lib_len = content.borrow()[LIB].len() as u64;
+    let lib_len = u64::try_from(content.borrow()[LIB].len()).expect("library length");
     Seen { read, layout_moved: followed.layout_moved, before, after, oracle: oracle(&content.borrow()), lib_len }
 }
 

@@ -22,7 +22,7 @@ use crate::{
 const SEEDS: u64 = 200;
 
 fn name(it: &str) -> FileName {
-    FileName::new(it).unwrap()
+    crate::some(FileName::new(it))
 }
 
 /// `effects` and what each completion asks for next, run to the end with the simulation at
@@ -74,7 +74,7 @@ fn datagrams(seed: u64, plant: Option<Plant>, saw: &mut Saw) -> Result<(), Strin
     if let Some(plant) = plant {
         sim.plant(plant);
     }
-    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let loopback: SocketAddr = crate::ok("127.0.0.1:0".parse());
     let options = Options::default();
     let mut effects = vec![
         Effect::Bind { at: loopback, options, tag: Tag(1) },
@@ -90,9 +90,9 @@ fn datagrams(seed: u64, plant: Option<Plant>, saw: &mut Saw) -> Result<(), Strin
         let mut fail = |why: String| _ = broke.get_or_insert(format!("seed {seed}: {why}"));
         match (tag, done) {
             (Tag(n @ (1 | 2)), Done::Bound { sock, local, .. }) => {
-                bound[n as usize - 1] = Some((sock, local));
+                bound[usize::from(n == 2)] = Some((sock, local));
                 if let [Some(_), Some((to, at))] = bound {
-                    let (from, _) = bound[0].expect("both bound");
+                    let (from, _) = crate::some(bound[0]);
                     let slots = Slots { most: 4, size: 64 };
                     effects.push(Effect::RecvFrom { sock: to, into: Batch::new(), slots, tag: RECV });
                     // Half one datagram per send, half in batches of four.
@@ -117,7 +117,7 @@ fn datagrams(seed: u64, plant: Option<Plant>, saw: &mut Saw) -> Result<(), Strin
                 }
             }
             (RECV, Done::Datagrams(batch)) => {
-                let (_, sender) = bound[0].expect("bound before anything was sent");
+                let (_, sender) = crate::some(bound[0]);
                 if batch.is_empty() {
                     fail("a receive told no datagram".to_owned());
                 }
@@ -142,7 +142,7 @@ fn datagrams(seed: u64, plant: Option<Plant>, saw: &mut Saw) -> Result<(), Strin
                     saw.reordered |= highest.is_some_and(|it| number < it);
                     highest = highest.max(Some(number));
                 }
-                let (sock, _) = bound[1].expect("bound before it received");
+                let (sock, _) = crate::some(bound[1]);
                 let slots = Slots { most: 4, size: 64 };
                 effects.push(Effect::RecvFrom { sock, into: batch, slots, tag: RECV });
             }
@@ -150,7 +150,7 @@ fn datagrams(seed: u64, plant: Option<Plant>, saw: &mut Saw) -> Result<(), Strin
             (AFTER, Done::Fired) => {
                 unbound = true;
                 for (at, tag) in [(0, Tag(5)), (1, Tag(6))] {
-                    let (sock, _) = bound[at].expect("bound");
+                    let (sock, _) = crate::some(bound[at]);
                     effects.push(Effect::Unbind { sock, tag });
                 }
             }
@@ -158,7 +158,7 @@ fn datagrams(seed: u64, plant: Option<Plant>, saw: &mut Saw) -> Result<(), Strin
             (tag, done) => fail(format!("{tag:?} completed with {done:?}")),
         }
     });
-    saw.lost |= (copies.len() as u64) < SENT;
+    saw.lost |= crate::wide_len(copies.len()) < SENT;
     broke.map_or(Ok(()), Err)
 }
 
@@ -176,12 +176,12 @@ fn a_datagram_arrives_from_its_sender_at_most_as_often_as_the_network_copies_it(
 #[test]
 fn a_datagram_too_long_or_to_a_socket_not_bound_is_refused_naming_it() {
     let mut sim = Sim::new(1, Faults::default());
-    let at: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+    let at: SocketAddr = crate::ok("127.0.0.1:5000".parse());
     let mut answers = Vec::new();
     let options = Options::default();
     let mut effects = vec![Effect::Bind { at, options, tag: Tag(1) }];
-    run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)).unwrap();
-    let Done::Bound { sock, local, .. } = answers.pop().unwrap().done else { panic!("not bound") };
+    crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)));
+    let Done::Bound { sock, local, .. } = crate::some(answers.pop()).done else { panic!("not bound") };
     assert_eq!(local, at);
     let mut long = Batch::new();
     long.push(at, Ecn::NotEct, &vec![0; DATAGRAM_MOST + 1]);
@@ -193,7 +193,7 @@ fn a_datagram_too_long_or_to_a_socket_not_bound_is_refused_naming_it() {
         Effect::SendTo { sock: Dgram(99), batch: one, tag: Tag(4) },
         Effect::Unbind { sock: Dgram(99), tag: Tag(5) },
     ];
-    run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)).unwrap();
+    crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)));
     answers.sort_by_key(|it| it.tag);
     let said: Vec<String> = answers
         .into_iter()
@@ -223,14 +223,14 @@ fn stdio(seed: u64, plant: Option<Plant>) -> Result<(), String> {
         sim.plant(plant);
     }
     let mut rng = Rng::new(seed ^ 0x57d1);
-    let input: Vec<u8> = (0..rng.below(300)).map(|_| rng.below(256) as u8).collect();
-    let mut pieces: Vec<&[u8]> = input.chunks(1 + rng.below(40) as usize).collect();
+    let input: Vec<u8> = (0..rng.below(300)).map(|_| rng.below(256).to_le_bytes()[0]).collect();
+    let mut pieces: Vec<&[u8]> = input.chunks(1 + rng.index(40)).collect();
     pieces.reverse();
     let mut writes = BTreeMap::<u64, (Stream, Vec<u8>, Option<bool>)>::new();
     let mut effects = Vec::new();
     for n in 0..WRITES {
         let stream = if rng.coin() { Stream::Stdout } else { Stream::Stderr };
-        let bytes: Vec<u8> = (0..rng.below(20)).map(|_| rng.below(256) as u8).collect();
+        let bytes: Vec<u8> = (0..rng.below(20)).map(|_| rng.below(256).to_le_bytes()[0]).collect();
         writes.insert(n, (stream, bytes.clone(), None));
         effects.push(Effect::WriteOut { stream, bytes, tag: Tag(FIRST_WRITE + n) });
     }
@@ -239,7 +239,7 @@ fn stdio(seed: u64, plant: Option<Plant>) -> Result<(), String> {
     if pieces.is_empty() {
         sim.stdin_ends();
     }
-    let most = 1 + rng.below(16) as usize;
+    let most = 1 + rng.index(16);
     effects.push(Effect::ReadStdin { most, into: Vec::new(), tag: READ });
     let mut read = Vec::new();
     let mut ended = false;
@@ -272,7 +272,7 @@ fn stdio(seed: u64, plant: Option<Plant>) -> Result<(), String> {
                     }
                     done => return fail(format!("{tag:?} completed with {done:?}")),
                 };
-                writes.get_mut(&(n - FIRST_WRITE)).expect("asked").2 = Some(ok);
+                crate::some(writes.get_mut(&(n - FIRST_WRITE))).2 = Some(ok);
             }
             (tag, done) => fail(format!("{tag:?} completed with {done:?}")),
         }
@@ -330,7 +330,7 @@ fn clock_and_random(seed: u64, plant: Option<Plant>) -> Result<(), String> {
     let mut rounds = 0;
     let mut lens = Vec::new();
     let mut draws = BTreeSet::new();
-    let len = 16 + rng.below(16) as usize;
+    let len = 16 + rng.index(16);
     lens.push(len);
     let mut effects = vec![
         Effect::Now { tag: NOW },
@@ -358,7 +358,7 @@ fn clock_and_random(seed: u64, plant: Option<Plant>) -> Result<(), String> {
             }
             (PAUSE, Done::Fired) => {
                 asked_at = sim.now();
-                let len = 16 + rng.below(16) as usize;
+                let len = 16 + rng.index(16);
                 lens.push(len);
                 effects.push(Effect::Now { tag: NOW });
                 effects.push(Effect::Random { len, tag: DRAW });
@@ -429,7 +429,7 @@ fn dirs(seed: u64, plant: Option<Plant>) -> Result<(), String> {
         let (effect, expected) = match rng.below(4) {
             0 => {
                 let parent_there =
-                    dir.rsplit_once('/').is_none_or(|(parent, _)| model_dir(parent, &made));
+                    dir.rsplit_once('/').map_or(true, |(parent, _)| model_dir(parent, &made));
                 let ok = !model_dir(dir, &made) && parent_there;
                 (Effect::MakeDir { dir: name(dir), tag: Tag(1) }, ok)
             }
@@ -449,7 +449,29 @@ fn dirs(seed: u64, plant: Option<Plant>) -> Result<(), String> {
             Some(Done::Failed(error)) => {
                 let named = match &effect {
                     Effect::MakeDir { dir, .. } | Effect::RemoveDir { dir, .. } => dir.as_str(),
-                    _ => "",
+                    Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. }
+                    | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. }
+                    | Effect::Append { .. } | Effect::Sync { .. } | Effect::Barrier { .. }
+                    | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::Truncate { .. }
+                    | Effect::Write { .. } | Effect::WriteUnsynced { .. } | Effect::List { .. }
+                    | Effect::WriteAt { .. } | Effect::Rename { .. } | Effect::RenameUnsynced { .. }
+                    | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. }
+                    | Effect::Times { .. } | Effect::Clone { .. } | Effect::CopyData { .. }
+                    | Effect::Prewarm { .. } | Effect::Link { .. } | Effect::Stat { .. }
+                    | Effect::Lstat { .. } | Effect::Remove { .. } | Effect::Lock { .. }
+                    | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. }
+                    | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. }
+                    | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. }
+                    | Effect::MapWrite { .. } | Effect::Spawn { .. } | Effect::Kill { .. }
+                    | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. }
+                    | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. }
+                    | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. }
+                    | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. }
+                    | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. }
+                    | Effect::Random { .. } | Effect::Roots { .. } | Effect::Ancestors { .. }
+                    | Effect::Above { .. } | Effect::Allocate { .. } | Effect::Discard { .. }
+                    | Effect::ReadAdvise { .. } | Effect::Swap { .. } | Effect::WriteMany { .. }
+                    | Effect::TruncateExisting { .. } | Effect::SyncExisting { .. } => "",
                 };
                 if !error.0.contains(named) {
                     return Err(format!("{what}: its error {error:?} names nothing"));
@@ -472,7 +494,29 @@ fn dirs(seed: u64, plant: Option<Plant>) -> Result<(), String> {
                         made.insert(&file[..at]);
                     }
                 }
-                _ => _ = files.remove(file),
+                Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. }
+                | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. }
+                | Effect::Append { .. } | Effect::Sync { .. } | Effect::Barrier { .. }
+                | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::Truncate { .. }
+                | Effect::WriteUnsynced { .. } | Effect::List { .. } | Effect::WriteAt { .. }
+                | Effect::Rename { .. } | Effect::RenameUnsynced { .. } | Effect::Mode { .. }
+                | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. }
+                | Effect::Clone { .. } | Effect::CopyData { .. } | Effect::Prewarm { .. }
+                | Effect::Link { .. } | Effect::Stat { .. } | Effect::Lstat { .. }
+                | Effect::Remove { .. } | Effect::Lock { .. } | Effect::Unlock { .. }
+                | Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. }
+                | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. }
+                | Effect::Timer { .. } | Effect::Map { .. } | Effect::MapWrite { .. }
+                | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. }
+                | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. }
+                | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. }
+                | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. }
+                | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. }
+                | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. }
+                | Effect::Roots { .. } | Effect::Ancestors { .. } | Effect::Above { .. }
+                | Effect::Allocate { .. } | Effect::Discard { .. } | Effect::ReadAdvise { .. }
+                | Effect::Swap { .. } | Effect::WriteMany { .. } | Effect::TruncateExisting { .. }
+                | Effect::SyncExisting { .. } => _ = files.remove(file),
             }
         }
         for file in FILES {
@@ -503,25 +547,24 @@ fn a_directory_made_is_listed_stated_and_removed_empty() {
     let mut sim = Sim::new(3, Faults::default());
     let mut answers = Vec::new();
     let mut effects = vec![Effect::MakeDir { dir: name("x"), tag: Tag(1) }];
-    run_until_idle(&mut sim, &mut effects, |it, _| answers.push(it.done)).unwrap();
+    crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| answers.push(it.done)));
     let mut effects = vec![
         Effect::List { dir: name("x").into(), tag: Tag(2) },
         Effect::Stat { file: name("x"), tag: Tag(3) },
         Effect::MakeDir { dir: name("x/y/z"), tag: Tag(4) },
         Effect::MakeDir { dir: name("x"), tag: Tag(5) },
     ];
-    run_until_idle(&mut sim, &mut effects, |it, _| answers.push(it.done)).unwrap();
+    crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| answers.push(it.done)));
     // x's name is its parent's, the root's: durable once the root is synced (dir_names.rs).
     let mut effects = vec![Effect::SyncDir { dir: crate::DirName::Root, tag: Tag(8) }];
-    run_until_idle(&mut sim, &mut effects, |it, _| {
+    crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| {
         assert!(matches!(it.done, Done::Synced), "the root's sync: {:?}", it.done)
-    })
-    .unwrap();
+    }));
     sim.crash();
     let mut effects = vec![Effect::RemoveDir { dir: name("x"), tag: Tag(6) }];
-    run_until_idle(&mut sim, &mut effects, |it, _| answers.push(it.done)).unwrap();
+    crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| answers.push(it.done)));
     let mut effects = vec![Effect::Stat { file: name("x"), tag: Tag(7) }];
-    run_until_idle(&mut sim, &mut effects, |it, _| answers.push(it.done)).unwrap();
+    crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| answers.push(it.done)));
     assert!(matches!(answers[0], Done::MadeDir), "{:?}", answers[0]);
     let mut middle: Vec<String> = answers[1..5].iter().map(|it| format!("{it:?}")).collect();
     middle.sort();
@@ -581,7 +624,7 @@ fn each_planted_bug_is_caught() {
 fn a_name_resolves_from_the_test_s_table_and_one_not_there_is_named() {
     let mut sim = Sim::new(3, Faults::default());
     let (a, b): (core::net::IpAddr, core::net::IpAddr) =
-        ("10.0.0.2".parse().unwrap(), "::1".parse().unwrap());
+        (crate::ok("10.0.0.2".parse()), crate::ok("::1".parse()));
     sim.name("cache.example", &[a, b]);
     let mut effects = vec![
         Effect::Resolve { name: "cache.example".to_owned(), port: 443, tag: Tag(1) },
@@ -589,14 +632,14 @@ fn a_name_resolves_from_the_test_s_table_and_one_not_there_is_named() {
         Effect::Resolve { name: "missing.example".to_owned(), port: 443, tag: Tag(3) },
     ];
     let mut answers = Vec::new();
-    run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)).unwrap();
+    crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)));
     answers.sort_by_key(|it| it.tag);
     let addresses = |done: &Done| match done {
         Done::Resolved(it) => it.clone(),
         done => panic!("resolved with {done:?}"),
     };
     assert_eq!(addresses(&answers[0].done), [SocketAddr::new(a, 443), SocketAddr::new(b, 443)]);
-    assert_eq!(addresses(&answers[1].done), ["192.0.2.7:80".parse::<SocketAddr>().unwrap()]);
+    assert_eq!(addresses(&answers[1].done), [crate::ok("192.0.2.7:80".parse::<SocketAddr>())]);
     match &answers[2].done {
         Done::Unresolved(it) => {
             assert_eq!((it.name.as_str(), it.port), ("missing.example", 443));
@@ -611,14 +654,14 @@ fn a_name_resolves_from_the_test_s_table_and_one_not_there_is_named() {
 #[test]
 fn a_black_hole_drops_every_datagram_and_codepoints_cross() {
     let mut sim = Sim::new(9, Faults::default());
-    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let loopback: SocketAddr = crate::ok("127.0.0.1:0".parse());
     let options = Options { ecn: true, ..Options::default() };
     let mut answers = Vec::new();
     let mut effects = vec![
         Effect::Bind { at: loopback, options, tag: Tag(1) },
         Effect::Bind { at: loopback, options, tag: Tag(2) },
     ];
-    run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)).unwrap();
+    crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)));
     answers.sort_by_key(|it| it.tag);
     let bound: Vec<(Dgram, SocketAddr)> = answers
         .drain(..)
@@ -632,7 +675,7 @@ fn a_black_hole_drops_every_datagram_and_codepoints_cross() {
     let mut lost = Batch::new();
     lost.push(at, Ecn::Ect0, b"lost");
     let mut effects = vec![Effect::SendTo { sock: from, batch: lost, tag: Tag(3) }];
-    run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)).unwrap();
+    crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| answers.push(done)));
     sim.clear_black_hole(at);
     let mut kept = Batch::new();
     kept.push(at, Ecn::Ect1, b"kept");
@@ -643,7 +686,7 @@ fn a_black_hole_drops_every_datagram_and_codepoints_cross() {
     let mut got = None;
     drive(&mut sim, &mut effects, |_, Completion { tag, done }, _| {
         if let (Tag(4), Done::Datagrams(batch)) = (tag, done) {
-            let (head, bytes) = batch.each().next().expect("a receive tells a datagram");
+            let (head, bytes) = crate::some(batch.each().next());
             got = Some((bytes.to_vec(), head.ecn));
         }
     });
@@ -684,14 +727,13 @@ fn broadcast_and_multicast_fan_out_in_sim() {
     .into_iter()
     .collect();
     let mut socks = [None; 4];
-    run_until_idle(&mut sim, &mut effects, |done, _| {
-        let idx = usize::try_from(done.tag.0.saturating_sub(1)).expect("tag");
+    crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| {
+        let idx = crate::ok(usize::try_from(done.tag.0.saturating_sub(1)));
         match done.done {
             Done::Bound { sock, .. } => socks[idx] = Some(sock),
             other => panic!("bound {idx}: {other:?}"),
         }
-    })
-    .unwrap();
+    }));
     let [Some(peer1), Some(peer2), Some(non_member), Some(client)] = socks else {
         panic!("all four sockets bound");
     };
@@ -707,7 +749,7 @@ fn broadcast_and_multicast_fan_out_in_sim() {
     let mut mcast_hits = [false; 2];
     drive(&mut sim, &mut effects, |_, Completion { tag, done }, _| {
         if let Done::Datagrams(batch) = done {
-            let (_, bytes) = batch.each().next().expect("mcast datagram");
+            let (_, bytes) = crate::some(batch.each().next());
             assert_eq!(bytes, b"mcast-probe");
             if tag == Tag(10) {
                 mcast_hits[0] = true;
@@ -730,7 +772,7 @@ fn broadcast_and_multicast_fan_out_in_sim() {
     let mut bcast_hits = [false; 3];
     drive(&mut sim, &mut effects, |_, Completion { tag, done }, _| {
         if let Done::Datagrams(batch) = done {
-            let (_, bytes) = batch.each().next().expect("bcast datagram");
+            let (_, bytes) = crate::some(batch.each().next());
             assert_eq!(bytes, b"bcast-probe");
             if tag == Tag(20) {
                 bcast_hits[0] = true;

@@ -18,6 +18,7 @@
 //!
 //! Prints (each test): `test <name> ... ok`.
 
+use crate::test_assert::{Must, MustErr};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::front2::linked::Linked;
 use blaze_ladder::front2::{Front2, FrontError};
@@ -104,7 +105,7 @@ fn names() -> &'static Names<'static> {
 /// (`None`: no row), or the refusal's text.
 fn allocator_of(roots: &[usize]) -> Result<Option<usize>, String> {
     let names = names();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let linked = Linked::of(names, roots, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the roots {roots:?}: {e}"));
     match Front2::for_program_in(names, &frame, &[], &linked, blaze_own::testing::heap().alloc()) {
         Ok(front) => Ok(front.index.lang("global_allocator").map(|key| names.crate_of(key).unwrap_or_else(|| panic!("the row {key:?} is of no crate")))),
@@ -138,7 +139,7 @@ fn the_closure_is_the_link_graph() {
 #[test]
 fn a_dependency_s_allocator_beside_the_binary_s_is_declared_twice() {
     let names = names();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let linked = Linked::of(names, &[3], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
     match Front2::for_program_in(names, &frame, &[], &linked, blaze_own::testing::heap().alloc()) {
         Ok(_) => panic!("bin_c's program has two `#[global_allocator]` and started"),
@@ -194,7 +195,7 @@ fn the_macro_side_is_not_joined_into_the_target_program() {
         resolve_crates(&crates, Sysroot::default(), &Sides, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}")),
     ));
     let alloc = blaze_own::testing::heap().alloc();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let app = Linked::of(names, &[0], alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(app.crates().collect::<Vec<usize>>(), [0, 1], "app links the target core, never the proc macro or its core");
     match Front2::for_program_in(names, &frame, &[], &app, blaze_own::testing::heap().alloc()) {
@@ -219,7 +220,7 @@ fn the_macro_side_is_not_joined_into_the_target_program() {
 /// `bin_a` and `bin_b` clash.
 #[test]
 fn control_the_two_binaries_as_one_table_clash() {
-    let got = allocator_of(&[0, 1]).expect_err("the two binaries' allocators in one table started");
+    let got = allocator_of(&[0, 1]).must_err("the two binaries' allocators in one table started");
     assert!(got.contains("the lang item `global_allocator` is declared twice"), "{got}");
     assert!(got.contains("crate `bin_a`") && got.contains("crate `bin_b`"), "{got}");
 }

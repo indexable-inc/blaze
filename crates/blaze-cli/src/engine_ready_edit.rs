@@ -44,15 +44,16 @@ use crate::engine_check::EngineCheckError;
 /// `reach`: which member units reach each file (engine_body_plan.rs `Reach`, D191), made once a
 /// request by engine_bodies.rs `BodiesStage::plan_reach`: a body's row is planned at each unit
 /// that reaches its file; `None` (no crate list) plans each body's base row alone.
-pub(crate) fn file_tasks<'h>(outlined: &[crate::engine_tasks::Outlined<'_>], skipped: &[Name], external: &[Name], heads: bool, rules: Option<&blaze_lint::RuleSet>, reach: Option<&crate::engine_body_plan::Reach>, alloc: blaze_own::SharedAlloc<'h>, into: &mut SVec<'h, blaze_engine::Planned>) {
+pub(crate) fn file_tasks<'h>(outlined: &[crate::engine_tasks::Outlined<'_>], skipped: &[Name], external: &[Name], heads: bool, rules: Option<&blaze_lint::RuleSet>, reach: Option<&crate::engine_body_plan::Reach>, alloc: blaze_own::SharedAlloc<'h>, into: &mut SVec<'h, blaze_engine::Planned>) -> Result<(), EngineCheckError> {
     for one in outlined.iter() {
         into.push(blaze_engine::Planned { name: one.name, phase: blaze_engine::Phase::new(blaze_engine::Stage::Outlines, 0), source: one.outline_source, file: one.name });
     }
-    into.extend(crate::engine_bodies::plan_views::<blaze_drive::view::Production>(outlined, skipped, external, reach, alloc));
+    into.extend(crate::engine_bodies::plan_views::<blaze_drive::view::Production>(outlined, skipped, external, reach, alloc)?);
     if heads {
         into.extend(crate::engine_heads::plan_items(outlined, external, alloc));
     }
     into.extend(crate::engine_lints::plan(outlined, external, rules, alloc));
+    Ok(())
 }
 
 /// The driver a `check` runs an edit on (D187). Chosen once per request, before any task is
@@ -146,14 +147,19 @@ pub(crate) fn dirty_rows<'f>(
     followed: &crate::sweep::Followed<'_>,
     marked: Option<&[bool]>,
     frame: &'f bstd::mem::Frame,
-) -> (bool, Option<blaze_own::Vec<usize, &'f bstd::mem::Frame>>) {
+) -> Result<(bool, Option<blaze_run::guarded::GuardedVec<'f, usize>>), CliError> {
     use crate::sweep::{FACT_MOUNT, LeafKind};
     let rows = &followed.now;
+    if followed.was.len() != rows.rows.len() {
+        return Err(CliError::Text { what: "the sweep's previous and current leaf counts differ" });
+    }
     let Some(marks) = marked else {
-        return (followed.layout_moved || (0..rows.rows.len()).any(|at| followed.changed(at)), None);
+        return Ok((followed.layout_moved || (0..rows.rows.len()).any(|at| followed.changed(at)), None));
     };
-    assert_eq!(marks.len(), rows.rows.len());
-    let mut ids = blaze_own::Vec::new_in(frame);
+    if marks.len() != rows.rows.len() {
+        return Err(CliError::Text { what: "the journal mark count differs from the sweep's leaf count" });
+    }
+    let mut ids = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
     for (kind, prefix) in [(LeafKind::MacroFiles, ""), (LeafKind::ScriptFile, FACT_MOUNT), (LeafKind::DepProbes, "")] {
         let start = rows.rows.partition_point(|leaf| (leaf.kind, rows.path(leaf)) < (kind, prefix));
         for (at, leaf) in rows.rows.iter().enumerate().skip(start) {
@@ -166,7 +172,7 @@ pub(crate) fn dirty_rows<'f>(
         }
     }
     ids.extend(marks.iter().enumerate().filter_map(|(at, &marked)| (marked && followed.changed(at)).then_some(at)));
-    (followed.layout_moved || !ids.is_empty(), Some(ids))
+    Ok((followed.layout_moved || !ids.is_empty(), Some(ids)))
 }
 
 /// Row IDs belong to exactly one sweep. Journal candidates may include unchanged rows.
@@ -180,8 +186,12 @@ pub(crate) fn changed_at<'h>(
         if !followed.changed(at) {
             continue;
         }
-        let now = &followed.now.rows[at];
-        let was_absent = followed.was[at].0 & crate::sweep::ABSENT != 0;
+        let Some(now) = followed.now.rows.get(at) else {
+            // A stale journal index cannot prove the edit was confined to source files.
+            changed.push(Changed { kind: crate::sweep::LeafKind::Manifest, both: false });
+            continue;
+        };
+        let was_absent = followed.was.get(at).map_or(true, |was| was.0 & crate::sweep::ABSENT != 0);
         changed.push(Changed { kind: now.kind, both: !now.absent() && !was_absent });
     }
     if followed.layout_moved && changed.iter().all(|one| matches!(one.kind, crate::sweep::LeafKind::Slot)) {
@@ -366,10 +376,9 @@ pub(crate) enum PhasesWhy {
     /// `Pointer::certifies_under`): the rows whose kind's producer moved are entered by their
     /// keys, which the wake (from moved files alone) does not find; the phase path plans them.
     ToolsMoved,
-    /// The stored answer is another checkout's (engine_answer.rs `LATEST_ROOT`: this checkout
-    /// had none): its leaves were all followed here and its journal places are not this
-    /// checkout's, so no wake from changed files is proved; the phase path plans every file.
-    OtherCheckout,
+    /// Scoped reuse needs standing producers and a complete edit of the requested files.
+    ScopedCoverage,
+    MissingProducer,
     /// The forward wake entered a task whose kind is not yet on the ready path (e.g. a
     /// signature, crate scope, or impl bucket).
     ReadyKind(blaze_drive::Kind),
@@ -400,9 +409,39 @@ pub(crate) enum StoredBase {
     /// checkout (`marked == None`), eligible for zero-phase certificate adoption (0 files differ)
     /// and `Ready` edit admission (`k` files differ).
     OtherCheckout,
-    /// A whole-workspace answer being narrowed into a scoped check (`-p`/`--bin`), routed through
-    /// the phase path so out-of-scope rows and findings are dropped cleanly.
-    ScopedNarrow,
+    /// Same checkout, different scope. Only a complete plan can prove this overlap.
+    ScopedNarrow { overlap: usize },
+}
+
+/// Standing rows whose planned keys differ from the stored answer. A new task
+/// has no old key, and a missing producer does not erase a standing row.
+#[derive(Default)]
+pub(crate) struct MovedRows {
+    counts: [usize; blaze_drive::key::KINDS],
+}
+
+impl MovedRows {
+    pub(crate) fn record(&mut self, kind: blaze_drive::Kind) {
+        self.counts[kind.index()] += 1;
+    }
+}
+
+impl core::fmt::Display for MovedRows {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "tools moved ({}): ", crate::producers::producer_inputs_kind())?;
+        let mut separator = "";
+        for kind in blaze_drive::Kind::ALL {
+            let count = self.counts[kind.index()];
+            if count != 0 {
+                write!(f, "{separator}{}={count}", kind.name())?;
+                separator = ", ";
+            }
+        }
+        if separator.is_empty() {
+            f.write_str("no standing planned keys changed")?;
+        }
+        Ok(())
+    }
 }
 
 impl PhasesWhy {
@@ -416,12 +455,18 @@ impl PhasesWhy {
             PhasesWhy::ScriptRead => "a build script's read of the checkout moved (a `Given` cell and the `Script` tasks reading it, not on the ready path yet)",
             PhasesWhy::NothingMoved => "nothing moved",
             PhasesWhy::ToolsMoved => "a tool moved since the stored answer (its rows are entered by their keys)",
-            PhasesWhy::OtherCheckout => "the stored answer is another checkout's (this one had none)",
+            PhasesWhy::ScopedCoverage => "no verified scoped overlap or the delta needs units, names or file retirement",
+            PhasesWhy::MissingProducer => "a standing row lacks its producer record",
             PhasesWhy::ReadyKind(kind) => match kind {
                 blaze_drive::Kind::Signature => "the edit enters a Signature task (not on the ready path yet)",
                 blaze_drive::Kind::CrateScope => "the edit enters a CrateScope task (not on the ready path yet)",
                 blaze_drive::Kind::ImplBucket => "the edit enters an ImplBucket task (not on the ready path yet)",
-                _ => "the edit enters a task kind not on the ready path yet",
+                blaze_drive::Kind::Units | blaze_drive::Kind::UnitGraph | blaze_drive::Kind::Fetch
+                | blaze_drive::Kind::FileItems | blaze_drive::Kind::ModuleScope | blaze_drive::Kind::Group
+                | blaze_drive::Kind::Expansion | blaze_drive::Kind::BodyCheck | blaze_drive::Kind::Code
+                | blaze_drive::Kind::Test | blaze_drive::Kind::MacroModule | blaze_drive::Kind::Surface
+                | blaze_drive::Kind::Owners | blaze_drive::Kind::Script | blaze_drive::Kind::Links
+                | blaze_drive::Kind::Native | blaze_drive::Kind::Given | blaze_drive::Kind::Lint => "the edit enters a task kind not on the ready path yet",
             },
             PhasesWhy::ModuleTree => "an edited file's module tree moved",
             PhasesWhy::Members => "no members record over today's unit graph holds every member unit",
@@ -441,9 +486,8 @@ impl core::fmt::Display for EditPath<'_> {
     }
 }
 
-/// The facts [`choose_driver`] decides from, every one known before any task is planned or any
-/// row read: the override, the stored answer's root and what it is to this request, the sweep's
-/// changed leaves and what they prove.
+/// The override, base and sweep proofs. A sibling scope also needs a complete
+/// comparison of the planned files and their producers before driver admission.
 #[derive(Clone, Copy)]
 pub(crate) struct DriverFacts<'r, 'a> {
     /// `--driver=ready|phases` (main.rs `Flags::driver`), or `None`: chosen from the facts.
@@ -477,11 +521,15 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
         Some(Driver::Ready) => Ok(Err(ReadyRefused::Root(why))),
         None | Some(Driver::Phases) => Ok(Ok(Chosen::Phases(why))),
     };
-    let Some(root) = facts.root else { return Ok(Ok(Chosen::Wake { files: 0 })) };
+    let scoped = matches!(facts.base, StoredBase::ScopedNarrow { .. });
+    let Some(root) = facts.root else {
+        return if scoped { refuse(PhasesWhy::ScopedCoverage) } else { Ok(Ok(Chosen::Wake { files: 0 })) };
+    };
     match facts.base {
         StoredBase::Own | StoredBase::OtherCheckout => {}
         StoredBase::ToolsMoved => return refuse(PhasesWhy::ToolsMoved),
-        StoredBase::ScopedNarrow => return refuse(PhasesWhy::OtherCheckout),
+        StoredBase::ScopedNarrow { overlap: 0 } => return refuse(PhasesWhy::ScopedCoverage),
+        StoredBase::ScopedNarrow { .. } => {}
     }
     // Leaf check tasks (`BodyCheck` / `Lint`) define no cells read by other tasks: an unrelated
     // owed leaf task outside the edited files/entering closure does not block `Ready` (checked in
@@ -496,7 +544,7 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
         return refuse(PhasesWhy::Owed { tasks: root.owed_tasks.len(), cells: root.owed_cells.len() });
     }
     let changed = facts.changed;
-    if changed.is_empty() {
+    if changed.is_empty() && !scoped {
         return refuse(PhasesWhy::NothingMoved);
     }
     if !facts.stood || changed.iter().any(|one| !matches!(one.kind, crate::sweep::LeafKind::Slot) && !one.kind.by_script()) {
@@ -545,7 +593,7 @@ pub(crate) fn cold_candidates<'a>(
 pub(crate) fn decide_ready(forced: Option<Driver>, refused: ReadyRefused) -> Result<PhasesWhy, crate::engine_check::EngineCheckError> {
     match (forced, refused.not_ready_edit()) {
         (None, Some(why)) => Ok(why),
-        _ => Err(crate::engine_check::EngineCheckError::ReadyRefused(refused)),
+        (Some(_), _) | (None, None) => Err(crate::engine_check::EngineCheckError::ReadyRefused(refused)),
     }
 }
 
@@ -579,7 +627,7 @@ pub(crate) fn wakes_script(
                 let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? else { continue };
                 row.read_of_gen(&change.id, tasks).0.is_some()
             } else {
-                row.read_of(&change.id).0.is_some_and(|digest| digest != change.now)
+                row.read_of(&change.id).0.map_or(false, |digest| digest != change.now)
             };
             if enters {
                 return Ok(true);
@@ -595,8 +643,11 @@ fn changed_questions<'a>(
 ) -> impl Iterator<Item = (Name, ContentId)> + 'a {
     let count = dirty.map_or(followed.now.rows.len(), |ids| ids.len());
     (0..count).filter_map(move |i| {
-        let at = dirty.map_or(i, |ids| ids[i]);
-        let leaf = &followed.now.rows[at];
+        let at = match dirty {
+            Some(ids) => *ids.get(i)?,
+            None => i,
+        };
+        let leaf = followed.now.rows.get(at)?;
         let kind = crate::engine_script_reads::ReadKind::of_leaf(leaf.kind)?;
         followed.changed(at).then(|| (crate::engine_script_reads::cell_name(kind, followed.now.path(leaf)), leaf.id))
     })
@@ -614,12 +665,13 @@ fn moved_given(stored: &Stored<'_>, file: Name, answer: ContentId, moved: &mut S
 
 #[cfg(test)]
 #[test]
-fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts() {
+fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts() -> Result<(), CliError> {
     use crate::sweep::{Followed, LeafKind, Rows};
-    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Query).expect("frame");
+    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Query)
+        .map_err(|_| CliError::Text { what: "could not reserve the sparse feed test frame" })?;
     let alloc = blaze_own::testing::heap().shared();
     let mut now = Rows::new_in(&frame);
-    let mut was = blaze_own::Vec::new_in(&frame);
+    let mut was = blaze_build_script::guarded::GuardedVec::new_in(frame.arena().alloc());
     let old = ContentId([1; 32]);
     let new = ContentId([2; 32]);
     for path in ["/blaze/facts/pins", "a", "b", "c"] {
@@ -627,9 +679,9 @@ fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts(
         was.push((0, old));
     }
     let followed = Followed { now, was, layout_moved: false, looks: Default::default() };
-    let (moved, ids) = dirty_rows(&followed, Some(&[false, true, true, true]), &frame);
+    let (moved, ids) = dirty_rows(&followed, Some(&[false, true, true, true]), &frame)?;
     assert!(moved);
-    let ids = ids.expect("journal");
+    let ids = ids.ok_or(CliError::Text { what: "expected journal row IDs for a marked feed" })?;
     assert_eq!(ids.as_slice(), &[0, 2, 3]);
     assert_eq!(changed_at(&followed, ids.iter().copied(), alloc), changed_leaves(&followed, alloc));
     // An index selecting only b must not observe either of the other differences.
@@ -638,6 +690,7 @@ fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts(
     assert_eq!(changed_questions(&followed, Some(&[])).count(), 0);
     assert_eq!(changed_questions(&followed, None).count(), 3);
     assert_eq!(changed_at(&followed, [2], alloc).len(), 1);
+    Ok(())
 }
 
 /// The edit's scope on `Ready`: exactly the names the forward wake entered ([`forward`]'s
@@ -778,7 +831,8 @@ pub(crate) fn moved_cells_masked(
 /// moved (a body added or removed). Linear merge when both slices are sorted by name (always true
 /// for outline records), falling back to a scan otherwise.
 pub(crate) fn keyed(old: &[Part], new: &[Part], into: &mut SVec<'_, (Name, Woken)>) {
-    if old.is_sorted_by_key(|p| p.name) && new.is_sorted_by_key(|p| p.name) {
+    let sorted = |parts: &[Part]| parts.windows(2).all(|w| matches!(w, [a, b] if a.name <= b.name));
+    if sorted(old) && sorted(new) {
         let mut old_it = old.iter().peekable();
         let mut new_it = new.iter().peekable();
         while let (Some(&o), Some(&n)) = (old_it.peek(), new_it.peek()) {
@@ -904,6 +958,7 @@ pub(crate) fn wake<'a>(
     outlined: &[crate::engine_tasks::Outlined<'_>],
     given: &[(Name, ContentId)],
     files: &[(Name, &[blaze_engine::Planned])],
+    uncovered: &[Name],
     alloc: blaze_own::SharedAlloc<'a>,
 ) -> Result<(SVec<'a, Name>, Woke), CliError> {
     let mut woke = Woke::default();
@@ -951,19 +1006,20 @@ pub(crate) fn wake<'a>(
         let record_key = stored.record_on(row_page, file).map_err(crate::engine_answer::page_error)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose stored outline row names no record (engine_ready_edit.rs `wake`)" })?;
         let held = store.get(cx, record_key)?.ok_or(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
         let old = crate::engine_store::outline_from(file, record_key, held.bytes, alloc).map_err(EngineCheckError::OutlineBack)?;
-        if let Ok(new_record) = &outlined[at].made
-            && let (Ok(old_bytes), Ok(new_bytes)) = (old.payload_bytes(), new_record.payload_bytes())
-            && !old_bytes.is_empty()
-            && !new_bytes.is_empty()
-            && let (Ok(old_view), Ok(new_view)) = (
-                blaze_surface::FileItemsView::read(old_bytes),
-                blaze_surface::FileItemsView::read(new_bytes),
-            )
-        {
-            let cutoff = with alloc = alloc.local() {
-                blaze_zir::fingerprint::verify_file_items_cutoff(old_view, new_view)
-            };
-            woke.zir_cutoff.merge(cutoff);
+        if let Ok(new_record) = &outlined[at].made {
+            if let (Ok(old_bytes), Ok(new_bytes)) = (old.payload_bytes(), new_record.payload_bytes()) {
+                if !old_bytes.is_empty() && !new_bytes.is_empty() {
+                    if let (Ok(old_view), Ok(new_view)) = (
+                        blaze_surface::FileItemsView::read(old_bytes),
+                        blaze_surface::FileItemsView::read(new_bytes),
+                    ) {
+                        let cutoff = with alloc = alloc.local() {
+                            blaze_zir::fingerprint::verify_file_items_cutoff(old_view, new_view)
+                        };
+                        woke.zir_cutoff.merge(cutoff);
+                    }
+                }
+            }
         }
         let new_parts: &[Part] = match &outlined[at].made {
             Ok(record) => &record.parts,
@@ -980,6 +1036,9 @@ pub(crate) fn wake<'a>(
         woken.push((file, Woken::Keyed));
         woke.files += 1;
     }
+    // A new view has no stored read edges. Enter it and any repairs by key
+    // before deduplication, forward checking, and the owed-task guard.
+    woken.extend(uncovered.iter().map(|&name| (name, Woken::Keyed)));
     // One definer a file: sorted by cell id over all of them for `forward`'s search.
     moved.sort_unstable_by_key(|one| one.id);
     woke.moved = moved.len();
@@ -1026,7 +1085,9 @@ pub(crate) fn entering_tasks<'a>(
 ) -> Result<SVec<'a, blaze_engine::Task>, CliError> {
     let task_of = |planned: blaze_engine::Planned| blaze_engine::Task { planned, key: tools.key(planned.name, &planned.source) };
     let mut tasks: SVec<'a, blaze_engine::Task> = SVec::with_capacity_in(names.len(), alloc);
-    for &(_, group) in files.iter() {
+    let mut edited_files = blaze_hash::HashSet::new_in(alloc);
+    for &(file, group) in files.iter() {
+        edited_files.insert(file);
         tasks.extend(group.iter().filter(|one| names.binary_search(&one.name).is_ok()).map(|one| task_of(*one)));
     }
     tasks.sort_unstable_by_key(|task| task.planned.name);
@@ -1037,7 +1098,7 @@ pub(crate) fn entering_tasks<'a>(
         }
         let Some(row) = row_for(stored, name)? else { continue };
         let facts = row.facts;
-        if facts.inline || files.iter().any(|(file, _)| *file == facts.file) {
+        if facts.inline || edited_files.contains(&facts.file) {
             continue;
         }
         tasks.push(task_of(blaze_engine::Planned { name, phase: facts.phase, source: facts.source, file: facts.file }));

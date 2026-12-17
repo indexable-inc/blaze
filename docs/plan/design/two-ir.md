@@ -3,13 +3,13 @@ status: plan
 summary: "Blaze's 2-Flat-SoA-IR Architecture (untyped per-file flat SoA ZIR + unified two-stage typed SSA flat SoA SIL/AIR) plus an in-memory source overlay using LtHash for < 1 ms live edits, a 3-phase strangler/whole-port execution plan with net-negative LOC deletion targets, and a differential blaze-sim DST oracle + bottom-up real-crate graduation ladder."
 date: 2026-12-07
 phase: partial
-built: [crates/blaze-zir, crates/blaze-typeck/src/typed_body, crates/blaze-cli/src/source_tree.rs]
+built: [crates/blaze-zir, crates/blaze-air, crates/blaze-cli/src/source_tree.rs]
 ---
 # Two Flat-SoA IRs and an In-RAM Differential Overlay
 
 ## Today
 
-- The original scalar demo and its runner have been removed. The compiler builds typed bodies in `blaze_typeck::typed_body` and lowers them to LIR in `blaze_build::lower_lir`.
+- The original scalar demo and its runner have been removed. `crates/blaze-air` defines the typed bodies that `blaze_typeck` re-exports as `typed_body` and `blaze_build::lower_lir` lowers to LIR.
 - Built: `crates/blaze-cli/src/source_tree.rs` tracks local file and item deltas in memory. Integration with the IDE and REPL remains planned.
 
 ## Original proposal
@@ -29,7 +29,7 @@ This spec defines Blaze's end-state compiler core: **exactly two immutable, zero
 ## 1. Pre-migration Seam Inventory & Duplication Audit
 
 The table records pre-migration crate names and source line counts from the December 7 audit.
-Today syntax lives in `crates/blaze-zir` and typed bodies in `crates/blaze-typeck/src/typed_body`.
+Today syntax lives in `crates/blaze-zir` and typed bodies in `crates/blaze-air`.
 `crates/blaze-gpu-emit` owns structured GPU AIR and its backends.
 
 | Crate / Seam | Non-test LOC | Primary IR / Record | Structural Overlap Replaced |

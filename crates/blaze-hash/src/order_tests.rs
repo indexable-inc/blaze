@@ -2,6 +2,7 @@
 //! their allocations counted, their order across hashers, capacities and processes, the keyed
 //! tables, and the cost rows of docs/plan/design/std.md's collections chapter.
 
+use crate::tests::bounded;
 use std::{
     alloc::{AllocError, Allocator, Global, Layout},
     borrow::ToOwned,
@@ -31,7 +32,8 @@ unsafe impl Allocator for Counted<'_> {
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: `ptr` is a block `allocate` above got from `Global` with `layout`.
+        // SAFETY: the caller supplies a live block and fitting layout. Counted
+        // delegates all allocations to Global without changing size or alignment.
         unsafe { Global.deallocate(ptr, layout) }
     }
 }
@@ -43,8 +45,8 @@ fn agrees(tape: &Tape) -> Result<(), String> {
     let place = |model: &Vec<(u8, u32)>, key: u8| model.iter().position(|it| it.0 == key);
     for step in 0..tape.below(if cfg!(miri) { 60 } else { 200 }, "steps") {
         // Few keys, so that most operations meet a key that is there.
-        let key = tape.below(24, "key") as u8;
-        let value = step as u32;
+        let key = bounded::<u8>(tape.below(24, "key"));
+        let value = bounded::<u32>(step);
         match tape.below(9, "op") {
             0..=2 => {
                 let old = map.insert(key, value);
@@ -89,7 +91,7 @@ fn agrees(tape: &Tape) -> Result<(), String> {
                 }
             }
             6 => {
-                let at = tape.below(26, "at") as usize;
+                let at = bounded::<usize>(tape.below(26, "at"));
                 let removed = map.shift_remove_index(at);
                 let expected = (at < model.len()).then(|| model.remove(at));
                 if removed != expected {
@@ -97,7 +99,7 @@ fn agrees(tape: &Tape) -> Result<(), String> {
                 }
             }
             7 => {
-                let at = tape.below(26, "at") as usize;
+                let at = bounded::<usize>(tape.below(26, "at"));
                 let removed = map.swap_remove_index(at);
                 let expected = (at < model.len()).then(|| model.swap_remove(at));
                 if removed != expected {
@@ -105,7 +107,7 @@ fn agrees(tape: &Tape) -> Result<(), String> {
                 }
             }
             _ => {
-                let cut = tape.below(4, "cut") as u8;
+                let cut = bounded::<u8>(tape.below(4, "cut"));
                 map.retain(|key, _| key % 4 != cut);
                 model.retain(|it| it.0 % 4 != cut);
             }
@@ -170,6 +172,11 @@ fn an_ordered_set_keeps_insertion_order() {
     assert_eq!(set.drain().collect::<Vec<_>>(), ["a", "b", "z"]);
     assert!(set.is_empty() && !set.contains("a") && set.capacity() == room);
     assert_eq!(set.insert_full("a"), (0, true));
+    set.insert("b");
+    set.insert("c");
+    assert_eq!(set.drain().next(), Some("a"));
+    assert!(set.is_empty() && set.capacity() == room);
+    assert_eq!(set.insert_full("c"), (0, true));
 }
 
 /// A table made with room for what it will hold allocates when it is made and never after:
@@ -184,19 +191,19 @@ fn a_table_with_room_allocates_only_when_made() {
     let mut ordered: IndexMap<u32, u32, Counted<'_>> =
         IndexMap::with_capacity_in(N, Counted(&count));
     assert_eq!(count.get(), 3, "an ordered map with room: its entries and its table");
-    for i in 0..N as u32 {
+    for i in 0..bounded::<u32>(N) {
         map.insert(i, i);
         ordered.insert(i, i);
     }
-    for i in 0..N as u32 {
+    for i in 0..bounded::<u32>(N) {
         assert_eq!((map.get(&i), ordered.get(&i)), (Some(&i), Some(&i)));
         ordered.swap_remove(&i);
         ordered.insert(i, i);
     }
     assert_eq!(count.get(), 3, "inserts, lookups and removals within the room");
     // The cause removed: one entry more than the room grows both.
-    map.insert(N as u32, 0);
-    let mut more = N as u32;
+    map.insert(bounded::<u32>(N), 0);
+    let mut more = bounded::<u32>(N);
     while count.get() == 3 {
         more += 1;
         map.insert(more, 0);
@@ -256,9 +263,12 @@ fn insertion_order_is_the_same_under_any_hasher_and_in_another_process() {
     };
     assert_ne!(hashed(SipKey::new(1, 2)), hashed(SipKey::new(3, 4)));
     // Two more processes, each a run of this test that prints its order.
-    let this = std::env::current_exe().expect("the test's own program");
+    let this = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => panic!("cannot locate the test program: {error}"),
+    };
     for _ in 0..2 {
-        let out = std::process::Command::new(&this)
+        let out = match std::process::Command::new(&this)
             .args([
                 "--exact",
                 "order_tests::insertion_order_is_the_same_under_any_hasher_and_in_another_process",
@@ -266,7 +276,10 @@ fn insertion_order_is_the_same_under_any_hasher_and_in_another_process() {
             ])
             .env(CHILD, "1")
             .output()
-            .expect("the test's own program runs");
+        {
+            Ok(output) => output,
+            Err(error) => panic!("cannot run the test program: {error}"),
+        };
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find_map(|it| it.split("order:").nth(1));
         assert_eq!(
@@ -295,10 +308,10 @@ fn a_keyed_table_spreads_keys_picked_to_collide() {
     let mut map: KeyedMap<[u64; 2], u32, Global> = KeyedMap::with_hasher_in(one, Global); // alloc: a test's map
     let mut set: KeyedSet<[u64; 2], Global> = KeyedSet::with_hasher_in(two, Global); // alloc: a test's set
     for (at, key) in picked.iter().enumerate() {
-        map.insert(*key, at as u32);
+        map.insert(*key, bounded::<u32>(at));
         set.insert(*key);
     }
-    assert!(picked.iter().enumerate().all(|(at, key)| map.get(key) == Some(&(at as u32)) && set.contains(key)));
+    assert!(picked.iter().enumerate().all(|(at, key)| map.get(key) == Some(&bounded::<u32>(at)) && set.contains(key)));
 }
 
 /// The cost rows of the collections chapter: `cargo test --release -p blaze-hash --lib
@@ -313,7 +326,7 @@ fn collections_cost() {
         for time in &mut times {
             let start = std::time::Instant::now();
             std::hint::black_box(run());
-            *time = start.elapsed().as_nanos() as f64 / f64::from(N);
+            *time = crate::tests::measured_nanos(start.elapsed().as_nanos()) / f64::from(N);
         }
         times.sort_by(f64::total_cmp);
         times[2]
@@ -326,18 +339,21 @@ fn collections_cost() {
     let fill_hash = median(|| {
         hash = HashMap::new_in(Global);
         (0..N).for_each(|it| drop(hash.insert(it, it)));
-        hash.len() as u64
+        crate::word64(hash.len())
     });
     let fill_ours = median(|| {
         ours = IndexMap::new_in(Global);
         (0..N).for_each(|it| drop(ours.insert(it, it)));
-        ours.len() as u64
+        crate::word64(ours.len())
     });
     println!("insert 1M u32 ids, growing: IndexMap {fill_ours:.1} ns, HashMap {fill_hash:.1} ns");
 
     let sum = |get: &dyn Fn(u32) -> u32| ids.iter().map(|&it| u64::from(get(it))).sum::<u64>();
     let look_hash = median(|| sum(&|it| hash[&it]));
-    let look_ours = median(|| sum(&|it| *ours.get(&it).expect("held")));
+    let look_ours = median(|| sum(&|it| match ours.get(&it) {
+        Some(&value) => value,
+        None => panic!("missing id {it}"),
+    }));
     println!("hash + lookup of 1M u32 ids: IndexMap {look_ours:.1} ns, HashMap {look_hash:.1} ns");
 
     let walk_hash = median(|| hash.values().map(|&it| u64::from(it)).sum());
@@ -348,7 +364,7 @@ fn collections_cost() {
     let digest = |it: u32| {
         let mut bytes = [0u8; 32];
         for (at, chunk) in bytes.chunks_exact_mut(8).enumerate() {
-            let word = (u64::from(it) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15u64.wrapping_add(2 * at as u64));
+            let word = (u64::from(it) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15u64.wrapping_add(2 * crate::word64(at)));
             chunk.copy_from_slice(&(word ^ (word >> 29)).to_le_bytes());
         }
         bytes
@@ -374,7 +390,7 @@ fn new_with_options_is_the_old_constructors() {
     use crate::{FixedState, OrderMapOpts, OrderSet, OrderSetOpts};
     blaze_sim::check(Config::cases(if cfg!(miri) { 16 } else { 256 }), |tape| {
         let count = tape.index(201, "keys");
-        let keys: Vec<u32> = (0..count).map(|_| tape.below(300, "key") as u32).collect(); // alloc: a case's keys
+        let keys: Vec<u32> = (0..count).map(|_| bounded::<u32>(tape.below(300, "key"))).collect(); // alloc: a case's keys
         let room = if tape.coin("reserve") { Some(tape.index(500, "capacity")) } else { None };
 
         let made = Cell::new(0);
@@ -398,7 +414,7 @@ fn new_with_options_is_the_old_constructors() {
         };
         assert_eq!(set.capacity(), old_set.capacity(), "set capacity {room:?}");
         for (step, &key) in keys.iter().enumerate() {
-            assert_eq!(new.insert(key, step as u32), old.insert(key, step as u32));
+            assert_eq!(new.insert(key, bounded::<u32>(step)), old.insert(key, bounded::<u32>(step)));
             assert_eq!(set.insert(key), old_set.insert(key));
         }
         assert!(new.iter().eq(old.iter()), "the same entries in the same order");
@@ -413,7 +429,7 @@ fn a_keyed_order_map_takes_its_key_as_the_hasher() {
     use crate::OrderMapOpts;
     blaze_sim::check(Config::cases(if cfg!(miri) { 16 } else { 128 }), |tape| {
         let count = tape.index(201, "keys");
-        let keys: Vec<u32> = (0..count).map(|_| tape.below(300, "key") as u32).collect(); // alloc: a case's keys
+        let keys: Vec<u32> = (0..count).map(|_| bounded::<u32>(tape.below(300, "key"))).collect(); // alloc: a case's keys
         let first = SipKey::new(tape.int("k0"), tape.int("k1"));
         let second = SipKey::new(first.words()[0] ^ 1, first.words()[1]);
         let mut a: OrderMap<u32, u32, SipKey, Global> =
@@ -421,7 +437,7 @@ fn a_keyed_order_map_takes_its_key_as_the_hasher() {
         let mut b: OrderMap<u32, u32, SipKey, Global> =
             OrderMap::new(OrderMapOpts { hasher: second, alloc: Global, capacity: Some(count) });
         for (step, &key) in keys.iter().enumerate() {
-            assert_eq!(a.insert(key, step as u32), b.insert(key, step as u32));
+            assert_eq!(a.insert(key, bounded::<u32>(step)), b.insert(key, bounded::<u32>(step)));
         }
         assert!(a.iter().eq(b.iter()), "the inserts' order under either key");
     });

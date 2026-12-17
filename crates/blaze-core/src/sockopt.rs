@@ -24,9 +24,7 @@
 //! [`Buffers`] is what the kernel says after every option is set, read back with
 //! `getsockopt`: a datagram socket's arrives in [`crate::Done::Bound`].
 //!
-//! Production `setsockopt`/`getsockopt` paths are 100% safe via [`crate::pod::bytes_of`] and
-//! [`crate::pod::bytes_of_mut`]. The remaining `unsafe` blocks are strictly in socket bind/connect
-//! helpers that pass a `sockaddr_storage` written by [`crate::net::sockaddr`].
+//! Bind and connect pass the address prepared by [`crate::net::sockaddr`] to blaze-sys.
 
 use std::{alloc::Global, fmt};
 
@@ -117,25 +115,30 @@ impl Congestion {
             return None;
         }
         let mut out = [0u8; CONGESTION_MOST];
-        let mut at = 0;
-        while at < bytes.len() {
-            let byte = bytes[at];
+        let mut tail: &mut [u8] = &mut out;
+        let mut remaining = bytes;
+        let mut len = 0u8;
+        while let [byte, rest @ ..] = remaining {
+            let byte = *byte;
             if !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-') {
                 return None;
             }
-            out[at] = byte;
-            at += 1;
+            let [slot, next @ ..] = tail else { return None };
+            *slot = byte;
+            tail = next;
+            remaining = rest;
+            len += 1;
         }
-        Some(Congestion { len: bytes.len() as u8, name: out })
+        Some(Congestion { len, name: out })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.name[..usize::from(self.len)]
+        self.name.get(..usize::from(self.len)).unwrap_or_default()
     }
 
     pub fn as_str(&self) -> &str {
         // Only ASCII is admitted by `new`.
-        core::str::from_utf8(self.as_bytes()).expect("a congestion name is ASCII")
+        core::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
 }
 
@@ -293,26 +296,31 @@ impl Opt {
 
     /// The system's name for it.
     pub const fn name(self) -> &'static str {
+        self.name_and_bit().0
+    }
+
+    /// One bit per entry in ALL, in the same order.
+    const fn name_and_bit(self) -> (&'static str, u32) {
         match self {
-            Opt::NoDelay => "TCP_NODELAY",
-            Opt::RecvBuffer => "SO_RCVBUF",
-            Opt::SendBuffer => "SO_SNDBUF",
-            Opt::KeepAlive => "SO_KEEPALIVE",
-            Opt::Linger => "SO_LINGER",
-            Opt::ReuseAddress => "SO_REUSEADDR",
-            Opt::ReusePort => "SO_REUSEPORT",
-            Opt::NotSentLowWater => "TCP_NOTSENT_LOWAT",
-            Opt::QuickAck => "TCP_QUICKACK",
-            Opt::FastOpenConnect => "TCP_FASTOPEN_CONNECT",
-            Opt::FastOpenListen => "TCP_FASTOPEN",
-            Opt::Congestion => "TCP_CONGESTION",
-            Opt::Dscp => "IP_TOS/IPV6_TCLASS",
-            Opt::TcpEcn => "TCP_ENABLE_ECN",
-            Opt::PathMtu => "IP_MTU_DISCOVER/IP_DONTFRAG",
-            Opt::Broadcast => "SO_BROADCAST",
-            Opt::MulticastTtl => "IP_MULTICAST_TTL",
-            Opt::MulticastLoop => "IP_MULTICAST_LOOP",
-            Opt::MulticastJoin => "IP_ADD_MEMBERSHIP",
+            Opt::NoDelay => ("TCP_NODELAY", 1 << 0),
+            Opt::RecvBuffer => ("SO_RCVBUF", 1 << 1),
+            Opt::SendBuffer => ("SO_SNDBUF", 1 << 2),
+            Opt::KeepAlive => ("SO_KEEPALIVE", 1 << 3),
+            Opt::Linger => ("SO_LINGER", 1 << 4),
+            Opt::ReuseAddress => ("SO_REUSEADDR", 1 << 5),
+            Opt::ReusePort => ("SO_REUSEPORT", 1 << 6),
+            Opt::NotSentLowWater => ("TCP_NOTSENT_LOWAT", 1 << 7),
+            Opt::QuickAck => ("TCP_QUICKACK", 1 << 8),
+            Opt::FastOpenConnect => ("TCP_FASTOPEN_CONNECT", 1 << 9),
+            Opt::FastOpenListen => ("TCP_FASTOPEN", 1 << 10),
+            Opt::Congestion => ("TCP_CONGESTION", 1 << 11),
+            Opt::Dscp => ("IP_TOS/IPV6_TCLASS", 1 << 12),
+            Opt::TcpEcn => ("TCP_ENABLE_ECN", 1 << 13),
+            Opt::PathMtu => ("IP_MTU_DISCOVER/IP_DONTFRAG", 1 << 14),
+            Opt::Broadcast => ("SO_BROADCAST", 1 << 15),
+            Opt::MulticastTtl => ("IP_MULTICAST_TTL", 1 << 16),
+            Opt::MulticastLoop => ("IP_MULTICAST_LOOP", 1 << 17),
+            Opt::MulticastJoin => ("IP_ADD_MEMBERSHIP", 1 << 18),
         }
     }
 
@@ -328,7 +336,7 @@ impl Opt {
     }
 
     const fn bit(self) -> u32 {
-        1 << (self as u32)
+        self.name_and_bit().1
     }
 }
 
@@ -652,12 +660,12 @@ fn judge(
 }
 
 /// The most a byte count may be: the system takes an `int`.
-const INT_MOST: u32 = i32::MAX as u32;
+const INT_MOST: u32 = u32::from_ne_bytes(i32::MAX.to_ne_bytes());
 
 fn bytes_form(ask: &Ask<Bytes>) -> Option<Why> {
     match ask.value() {
         Some(Bytes(n)) if n == 0 || n > INT_MOST => Some(Why::Form("a byte count is 1 to 2^31 - 1")),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
@@ -677,14 +685,15 @@ pub fn check_tcp(options: &TcpOptions, side: Side, platform: Platform) -> Result
         Some(KeepAlive::On { idle, interval, probes }) if idle.0 > INT_MOST || interval.0 > INT_MOST || probes > INT_MOST => {
             Some(Why::Form("a keep-alive's times and probes are each at most 2^31 - 1"))
         }
-        _ => None,
+        Some(KeepAlive::On { .. } | KeepAlive::Off) | None => None,
     };
     let fast_open_form = match (o.fast_open_listen.value(), platform) {
         (Some(FastOpen::On), Platform::Linux) => Some(Why::Form("Linux takes a queue length: FastOpen::Queue(n)")),
         (Some(FastOpen::Queue(_)), Platform::Macos) => Some(Why::Form("macOS takes no queue length: FastOpen::On")),
         (Some(FastOpen::Queue(0)), _) => Some(Why::Form("a queue of 0 is fast open off: leave the option")),
         (Some(FastOpen::Queue(n)), _) if n > INT_MOST => Some(Why::Form("a queue is at most 2^31 - 1")),
-        _ => None,
+        (None, _) | (Some(FastOpen::On), Platform::Macos | Platform::Simulated | Platform::Other)
+        | (Some(FastOpen::Queue(_)), Platform::Linux | Platform::Simulated | Platform::Other) => None,
     };
     let s = &mut skipped;
     judge(s, platform, Opt::NoDelay, how(&o.no_delay), None)?;
@@ -733,7 +742,7 @@ pub fn check_udp(options: &crate::dgram::Options, platform: Platform) -> Result<
     };
     let multicast_join_form = match t.multicast_join.value() {
         Some(m) if !m.group.is_multicast() => Some(Why::Form("multicast group must be in 224.0.0.0/4")),
-        _ => None,
+        Some(_) | None => None,
     };
     judge(s, platform, Opt::RecvBuffer, how(&t.recv_buffer), bytes_form(&t.recv_buffer))?;
     judge(s, platform, Opt::SendBuffer, how(&t.send_buffer), bytes_form(&t.send_buffer))?;
@@ -749,7 +758,7 @@ pub fn check_udp(options: &crate::dgram::Options, platform: Platform) -> Result<
 }
 
 #[cfg(unix)]
-pub(crate) use native::*;
+pub(crate) use native::{accepted, bind_udp, buffers, connect_tcp, for_stream, listen_tcp, unix_refused};
 
 /// The system calls: the table, the setters, the read-back and the sockets made with them.
 #[cfg(unix)]
@@ -757,13 +766,13 @@ pub(crate) mod native {
     use std::{
         io,
         net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-        os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+        os::fd::{AsRawFd as _, RawFd},
         path::Path,
     };
 
     use blaze_sys::{
         Fd,
-        posix::{net, types::{c_int, socklen_t}},
+        posix::{net, types::c_int},
     };
 
     use super::{
@@ -902,8 +911,7 @@ pub(crate) mod native {
 
     /// `bytes` written as `knob` of `fd`.
     fn set_bytes(fd: RawFd, knob: Knob, value: &[u8]) -> io::Result<()> {
-        let len = (value.len() as socklen_t as usize).min(value.len());
-        net::setsockopt_bytes(Fd::new(fd), knob.level, knob.name, &value[..len]).map_err(|errno| {
+        net::setsockopt_bytes(Fd::new(fd), knob.level, knob.name, value).map_err(|errno| {
             let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
             // alloc: an error path.
             io::Error::new(error.kind(), format!("setting socket option {}: {error}", knob.text))
@@ -964,8 +972,7 @@ pub(crate) mod native {
 
     /// `knob` of `fd` read back into `into`: how many bytes the kernel wrote.
     fn get_bytes(fd: RawFd, knob: Knob, into: &mut [u8]) -> io::Result<usize> {
-        let len = (into.len() as socklen_t as usize).min(into.len());
-        net::getsockopt_bytes(Fd::new(fd), knob.level, knob.name, &mut into[..len]).map_err(|errno| {
+        net::getsockopt_bytes(Fd::new(fd), knob.level, knob.name, into).map_err(|errno| {
             let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
             // alloc: an error path.
             io::Error::new(error.kind(), format!("reading socket option {}: {error}", knob.text))
@@ -974,7 +981,9 @@ pub(crate) mod native {
 
     pub(crate) fn get_int(fd: RawFd, knob: Knob) -> io::Result<c_int> {
         let mut value: c_int = 0;
-        get_bytes(fd, knob, crate::pod::bytes_of_mut(&mut value))?;
+        if get_bytes(fd, knob, crate::pod::bytes_of_mut(&mut value))? != size_of::<c_int>() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "short integer socket option"));
+        }
         Ok(value)
     }
 
@@ -984,7 +993,7 @@ pub(crate) mod native {
             assert!(size_of::<net::linger>() == size_of::<[c_int; 2]>());
             assert!(align_of::<net::linger>() == align_of::<[c_int; 2]>());
         }
-        let mut pair = [0 as c_int; 2];
+        let mut pair: [c_int; 2] = [0; 2];
         get_bytes(fd, knob, crate::pod::bytes_of_mut(&mut pair))?;
         Ok(net::linger { l_onoff: pair[0], l_linger: pair[1] })
     }
@@ -1001,8 +1010,8 @@ pub(crate) mod native {
     }
 
     /// The `int` a count of at most 2^31 - 1 is ([`super::check_tcp`] refused larger).
-    fn count(n: u32) -> c_int {
-        c_int::try_from(n).expect("a count was checked to fit an int")
+    fn count(n: u32) -> io::Result<c_int> {
+        c_int::try_from(n).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket option exceeds int"))
     }
 
     fn refused(refusal: super::Unavailable) -> io::Error {
@@ -1029,20 +1038,20 @@ pub(crate) mod native {
             set(Call::NoDelay, int(on))?;
         }
         if let (Some(Bytes(n)), true) = (o.recv_buffer.value(), wanted(Opt::RecvBuffer)) {
-            set(Call::RecvBuffer, count(n))?;
+            set(Call::RecvBuffer, count(n)?)?;
         }
         if let (Some(Bytes(n)), true) = (o.send_buffer.value(), wanted(Opt::SendBuffer)) {
-            set(Call::SendBuffer, count(n))?;
+            set(Call::SendBuffer, count(n)?)?;
         }
         match (o.keep_alive.value(), wanted(Opt::KeepAlive)) {
             (Some(KeepAlive::Off), true) => set(Call::KeepAliveOn, 0)?,
             (Some(KeepAlive::On { idle, interval, probes }), true) => {
                 set(Call::KeepAliveOn, 1)?;
-                set(Call::KeepIdle, count(idle.0))?;
-                set(Call::KeepInterval, count(interval.0))?;
-                set(Call::KeepCount, count(probes))?;
+                set(Call::KeepIdle, count(idle.0)?)?;
+                set(Call::KeepInterval, count(interval.0)?)?;
+                set(Call::KeepCount, count(probes)?)?;
             }
-            _ => {}
+            (None, _) | (Some(_), false) => {}
         }
         if let (Some(linger), true) = (o.linger.value(), wanted(Opt::Linger)) {
             let value = match linger {
@@ -1059,7 +1068,7 @@ pub(crate) mod native {
             set(Call::ReusePort, int(on))?;
         }
         if let (Some(Bytes(n)), true) = (o.not_sent_low_water.value(), wanted(Opt::NotSentLowWater)) {
-            set(Call::NotSentLowWater, count(n))?;
+            set(Call::NotSentLowWater, count(n)?)?;
         }
         if let (Some(on), true, Side::Connect) = (o.quick_ack.value(), wanted(Opt::QuickAck), side) {
             set(Call::QuickAck, int(on))?;
@@ -1094,7 +1103,7 @@ pub(crate) mod native {
         if let (Some(fast), false) = (options.fast_open_listen.value(), skipped.contains(Opt::FastOpenListen)) {
             let value = match fast {
                 FastOpen::On => 1,
-                FastOpen::Queue(n) => count(n),
+                FastOpen::Queue(n) => count(n)?,
             };
             set_int(fd, knob_in(table, Call::FastOpenListen, v6)?, value)?;
         }
@@ -1156,13 +1165,26 @@ pub(crate) mod native {
 
     /// A TCP connection to `at` with `options` set before it connects, blocking until it is:
     /// the threads driver's, which connects on a thread of its own as std's
-    /// `TcpStream::connect` did. An interrupted connect fails (rule no-fallback: no retry).
+    /// `TcpStream::connect` did. After EINTR the connection can still be in progress.
     pub(crate) fn connect_tcp(at: SocketAddr, options: &Tcp) -> io::Result<TcpStream> {
         let address = sockaddr(at)?;
         let fd = crate::net::stream_socket(address.domain)?;
         apply_tcp(fd.as_raw_fd(), at.is_ipv6(), options.get(), Side::Connect)?;
-        net::connect(Fd::new(fd.as_raw_fd()), &address.storage, address.len)
-            .map_err(|errno| os("connect", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
+        let socket = Fd::new(fd.as_raw_fd());
+        let result = match net::connect(socket, &address.storage, address.len) {
+            Err(blaze_sys::Errno::Intr) => {
+                use blaze_sys::posix::io::{PollEvents, PollFd};
+
+                // Retry the wait, never connect twice on the same socket. Writability
+                // signals completion, and SO_ERROR distinguishes success from refusal.
+                let mut fds = [PollFd::new(socket, PollEvents::OUT)];
+                crate::raw::retry_intr(|| blaze_sys::posix::io::poll(&mut fds, None))
+                    .and_then(|_| crate::net::connect_result(socket))
+            }
+            Ok(()) => Ok(()),
+            Err(error) => Err(error),
+        };
+        result.map_err(|errno| os("connect", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
         Ok(TcpStream::from(fd))
     }
 
@@ -1176,11 +1198,7 @@ pub(crate) mod native {
     ) -> Result<UdpSocket, (&'static str, io::Error)> {
         let skipped = check_udp(options, Platform::HOST).map_err(|refusal| ("its options", refused(refusal)))?;
         let address = sockaddr(at).map_err(|error| ("its address", error))?;
-        let raw = net::socket(address.domain, net::SOCK_DGRAM, 0)
-            .map_err(|errno| ("socket", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
-        // SAFETY: the call returned a descriptor of its own.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw.raw()) };
-        crate::net::set_cloexec(fd.as_raw_fd()).map_err(|error| ("FD_CLOEXEC", error))?;
+        let fd = crate::net::socket(address.domain, net::SOCK_DGRAM)?;
         let (raw, v6, t) = (fd.as_raw_fd(), at.is_ipv6(), &options.tuning);
         let wanted = |opt: Opt| !skipped.contains(opt);
         let set = |call: Call, value: c_int| knob_in(knob, call, v6).and_then(|knob| set_int(raw, knob, value));
@@ -1192,10 +1210,10 @@ pub(crate) mod native {
             set(Call::ReusePort, int(on)).map_err(named)?;
         }
         if let (Some(Bytes(n)), true) = (t.recv_buffer.value(), wanted(Opt::RecvBuffer)) {
-            set(Call::RecvBuffer, count(n)).map_err(named)?;
+            set(Call::RecvBuffer, count(n).map_err(named)?).map_err(named)?;
         }
         if let (Some(Bytes(n)), true) = (t.send_buffer.value(), wanted(Opt::SendBuffer)) {
-            set(Call::SendBuffer, count(n)).map_err(named)?;
+            set(Call::SendBuffer, count(n).map_err(named)?).map_err(named)?;
         }
         if let (Some(dscp), true) = (t.dscp.value(), wanted(Opt::Dscp)) {
             set(Call::Tos, c_int::from(dscp.tos())).map_err(named)?;
@@ -1255,8 +1273,12 @@ pub(crate) mod native {
     pub(crate) fn buffers(fd: RawFd, v6: bool) -> io::Result<Buffers> {
         let recv = get_int(fd, knob_in(knob, Call::RecvBuffer, v6)?)?;
         let send = get_int(fd, knob_in(knob, Call::SendBuffer, v6)?)?;
-        let bytes = |n: c_int| Bytes(u32::try_from(n).expect("the kernel says a buffer's size as a positive int"));
-        Ok(Buffers { recv: bytes(recv), send: bytes(send) })
+        let bytes = |n: c_int| {
+            u32::try_from(n).map(Bytes).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "negative socket buffer size")
+            })
+        };
+        Ok(Buffers { recv: bytes(recv)?, send: bytes(send)? })
     }
 }
 

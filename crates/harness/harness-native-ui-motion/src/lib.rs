@@ -8,12 +8,9 @@
 //! (`ScrollerState`), and its parts' fade.
 //!
 //! A driver over the flecs C API (its systems are flecs callbacks). The `Matched` system's per-frame table of ids is
-//! std's `HashMap` of std `String`s and stays so until the module entry hands the module an allocator
+//! ordered by id so that holder creation and updates run in a stable order. It uses std collections until the module entry hands the module an allocator
 //! (`harness_native_api::module!`'s `install(world)` takes none, so a system closure has no frame to make it in).
-use std::collections::HashMap;
-
-use blaze_own::FixedString;
-use blaze_text::Writes;
+use std::collections::BTreeMap;
 
 use harness_native_api::{Clock, moving, reduced, settle};
 use harness_native_flecs::prelude::*;
@@ -29,12 +26,8 @@ use harness_native_ui_motion_api::{
 use harness_native_ui_node_api::{Hidden, Laid};
 use harness_native_ui_spring_api::{Spring, Tune};
 
-/// The token prefab `ui.spring.<name>`'s `Motion`. The path is written on the stack: `name` is one of this file's own
-/// spring names (`transition`, `matched`, `layout`, ...), so one past the buffer is a bug here, and panics naming it.
-fn token(w: WorldRef<'_>, name: &str) -> Option<Motion> {
-    let mut path = FixedString::<64>::new();
-    path.str("ui::spring::").str(name);
-    let path = path.text().unwrap_or_else(|_| panic!("harness-native-ui-motion: spring name {name:?} is past the 64-byte token path"));
+/// The spring token prefab's `Motion`. Callers supply the full static path.
+fn token(w: WorldRef<'_>, path: &str) -> Option<Motion> {
     w.try_lookup(path).and_then(|t| t.try_cloned::<&Motion>())
 }
 
@@ -115,7 +108,7 @@ fn ease<T: Tween>(cur: T, tw: Option<(T, T, T, Spring)>, tune: Option<Tune>, dt:
     }
     let going = match tune {
         Some(tune) if shown != to || !t.settled(1.0) => settle(&mut t, 1.0, tune, dt),
-        _ => false,
+        Some(_) | None => false,
     };
     if !going {
         t = Spring::at(1.0);
@@ -190,14 +183,14 @@ fn rescaled(st: &mut Matched, room: (f32, f32), now: f32) -> bool {
 /// Install systems in the module scope; deleting that scope removes all callbacks before unloading.
 pub fn install(world: WorldRef<'_>) {
     // Scene springs: toward the host's Target when it set one, else 1 while the app is in any (ShownWhen, state).
-    let app_id = *world.lookup(harness_native_api::APP).id();
+    let app_id = world.lookup(harness_native_api::APP).id().0;
     world.system_named::<(&Motion, &mut Shown)>("Show").each_iter(move |it, row, (m, sh)| {
         let (e, w, dt) = (it.entity(row), it.world(), it.delta_time());
         let app = w.entity_from_id(app_id);
         let target = e.try_cloned::<&Target>().map_or_else(
             || {
                 let mut on = false;
-                e.each_target(ShownWhen::id(), |t| on |= app.has((flecs::Wildcard::ID, *t.id())));
+                e.each_target(ShownWhen::id(), |t| on |= app.has((flecs::Wildcard::ID, t.id().0)));
                 f32::from(u8::from(on))
             },
             |t| t.0,
@@ -236,16 +229,14 @@ pub fn install(world: WorldRef<'_>) {
             e.set(reveal);
         }
         let Some(sh) = e.try_cloned::<&Shown>() else {
-            match (e.try_cloned::<&Motion>(), token(w, "transition")) {
+            match (e.try_cloned::<&Motion>(), token(w, "ui::spring::transition")) {
                 (None, None) => {
                     if leaving {
                         e.destruct();
                     }
                 }
                 (own, tok) => {
-                    if own.is_none()
-                        && let Some(m) = tok
-                    {
+                    if let (None, Some(m)) = (own, tok) {
                         e.set(m);
                     }
                     e.set(Shown { spring: Spring::at(0.0), started: true });
@@ -289,14 +280,14 @@ pub fn install(world: WorldRef<'_>) {
         let now = w.try_get::<&Clock>(|c| c.time).unwrap_or(0.0);
         let still_motion = reduced(w);
         // Per id, its newest live node and that node's Laid (None: made this frame, layout has not reached it yet).
-        let mut by: HashMap<String, (u64, Option<Laid>, f32)> = HashMap::new();
+        let mut by: BTreeMap<String, (u64, Option<Laid>, f32)> = BTreeMap::new();
         w.new_query::<&MatchedGeometry>().each_entity(|e, m| {
             if e.has(Leaving::id()) || e.has(Hidden::id()) {
                 return;
             }
             let k = m.id.as_str().to_owned();
-            if by.get(&k).is_none_or(|(id, _, _)| *e.id() > *id) {
-                by.insert(k, (*e.id(), e.try_cloned::<&Laid>(), m.jump));
+            if by.get(&k).map_or(true, |(id, _, _)| e.id().0 > *id) {
+                by.insert(k, (e.id().0, e.try_cloned::<&Laid>(), m.jump));
             }
         });
         let mut still = false;
@@ -324,7 +315,7 @@ pub fn install(world: WorldRef<'_>) {
             };
             (st.gx, st.gy, st.gw, st.gh) = (to.x, to.y, to.w, to.h);
             let land = rescaled(&mut st, room, now) || still_motion;
-            still |= chase(&mut st, to, tune_of(w, o, "matched"), jump, land, dt);
+            still |= chase(&mut st, to, tune_of(w, o, "ui::spring::matched"), jump, land, dt);
             st.owner = owner;
             holder.set(st);
             let d = Drawn { x: st.x.x - sx, y: st.y.x - sy, w: st.w.x.max(0.0), h: st.h.x.max(0.0) };
@@ -340,7 +331,7 @@ pub fn install(world: WorldRef<'_>) {
     // Implicit animation: an Animate node's Size, Padding and Fill ease to whatever was last written to them.
     world.system_named::<&Animate>("Animate").each_iter(|it, row, _| {
         let (e, w, dt) = (it.entity(row), it.world(), it.delta_time());
-        let tune = tune_of(w, e, "layout");
+        let tune = tune_of(w, e, "ui::spring::layout");
         let mut still = false;
         if let Some(cur) = e.try_cloned::<&Size>() {
             let tw = e.try_cloned::<&SizeTween>().map(|t| (t.from, t.to, t.shown, t.t));
@@ -392,7 +383,7 @@ pub fn install(world: WorldRef<'_>) {
             moving(&w);
             return;
         }
-        let tune = if p.omega > 0.0 { Some(Tune { omega: p.omega, zeta: if p.zeta > 0.0 { p.zeta } else { 1.0 } }) } else { tune_of(w, e, "pose") };
+        let tune = if p.omega > 0.0 { Some(Tune { omega: p.omega, zeta: if p.zeta > 0.0 { p.zeta } else { 1.0 } }) } else { tune_of(w, e, "ui::spring::pose") };
         let Some(tune) = tune else {
             e.set(Posing::at(*p, s.hold));
             return;
@@ -464,8 +455,8 @@ pub fn install(world: WorldRef<'_>) {
         let show = any && (holding || grip.near != 0 || grip.drag != 0 || grip.page != 0);
         let target = f32::from(u8::from(show));
         let spring = |name: &str, fallback: Tune| token(w, name).map_or(fallback, |m| Tune { omega: m.omega, zeta: m.zeta });
-        let shown_tune = spring(if target > st.shown.x { "scroller_show" } else { "scroller_hide" }, Tune { omega: 30.0, zeta: 1.0 });
-        let wide_tune = spring("scroller_wide", Tune { omega: 30.0, zeta: 1.0 });
+        let shown_tune = spring(if target > st.shown.x { "ui::spring::scroller_show" } else { "ui::spring::scroller_hide" }, Tune { omega: 30.0, zeta: 1.0 });
+        let wide_tune = spring("ui::spring::scroller_wide", Tune { omega: 30.0, zeta: 1.0 });
         let mut going = settle(&mut st.shown, target, shown_tune, dt);
         if !going {
             st.shown = Spring::at(target);
@@ -523,9 +514,9 @@ mod tests {
         let mut st = Matched::default();
         assert!(!chase(&mut st, row(0.0), tune, 3.0, false, 1.0 / 60.0));
         let mut last = st.y.x;
-        for k in 1..=8 {
+        for k in 1_u8..=8 {
             for _ in 0..3 {
-                chase(&mut st, row(k as f32), tune, 3.0, false, 1.0 / 60.0);
+                chase(&mut st, row(f32::from(k)), tune, 3.0, false, 1.0 / 60.0);
                 assert!(st.y.x >= last - 1e-3, "press {k}: {} after {last}", st.y.x);
                 assert!(st.y.x - last < 30.0, "a jump of {}", st.y.x - last);
                 last = st.y.x;
@@ -605,17 +596,17 @@ mod tests {
     /// A width written mid-way is a new target: the eased value starts from where it was, reaches the target, and a
     /// target rewritten with the same value does not restart it.
     #[test]
-    fn ease_retargets_from_where_it_was() {
+    fn ease_retargets_from_where_it_was() -> Result<(), &'static str> {
         let tune = Some(Tune { omega: 30.0, zeta: 1.0 });
         let p = |l: f32| Padding { l, r: 0.0, t: 0.0, b: 0.0 };
         let (tw, w, _) = ease(p(0.0), None, tune, 1.0 / 60.0);
         assert!(w.is_none());
         let (tw, w, going) = ease(p(100.0), Some(tw), tune, 1.0 / 60.0);
-        let first = w.expect("eases").l;
+        let first = w.ok_or("expected easing to start")?.l;
         assert!(going && first > 0.0 && first < 50.0, "{first}");
         // The host writes the target again (as View setters do while the value differs): the ease goes on.
         let (tw, w, _) = ease(p(100.0), Some(tw), tune, 1.0 / 60.0);
-        assert!(w.expect("goes on").l > first);
+        assert!(w.is_some_and(|next| next.l > first));
         let mut tw = tw;
         let mut cur = p(100.0);
         for _ in 0..240 {
@@ -626,5 +617,6 @@ mod tests {
             }
         }
         assert_eq!(cur, p(100.0));
+        Ok(())
     }
 }

@@ -23,6 +23,7 @@
 use core::time::Duration;
 
 use blaze_mem::{MemError, Slab, Tag as MemTag};
+use blaze_own::LenIdx as _;
 
 #[cfg(test)]
 mod differential_tests;
@@ -79,12 +80,14 @@ pub struct Wheel<T> {
     /// Bit `slot` of level `level`: that slot's list is not empty.
     occupied: [u64; LEVELS],
     slots: Box<[List; LEVELS * SLOTS]>,
-    timers: Slab<Timer<T>>,
+    /// Absent only after an initial reservation failure, until an insertion retries it.
+    timers: Option<Slab<Timer<T>>>,
     /// The most timers it holds: the slab's reservation rounds up to whole pages, so it
     /// would hold more.
     max: u32,
     /// The soonest deadline, while known; recomputed after the timer that had it leaves.
     soonest: Option<u64>,
+    last_error: Option<MemError>,
 }
 
 impl<T> Default for Wheel<T> {
@@ -94,40 +97,50 @@ impl<T> Default for Wheel<T> {
 }
 
 impl<T> Wheel<T> {
-    /// A wheel of at most [`MAX_TIMERS`] timers; stops when the address space for them cannot
-    /// be reserved.
+    /// A wheel of at most [`MAX_TIMERS`] timers. If reservation fails, [`Wheel::take_error`]
+    /// reports why and the next insertion retries the reservation.
     #[track_caller]
     pub fn new() -> Wheel<T> {
-        match Wheel::try_new(MAX_TIMERS) {
+        match Self::try_new(MAX_TIMERS) {
             Ok(wheel) => wheel,
-            Err(error) => panic!("{error}"),
+            Err(error) => Self::empty(MAX_TIMERS, Err(error)),
         }
     }
 
     /// A wheel of at most `max` timers, reserving their room and committing none.
     pub fn try_new(max: u32) -> Result<Wheel<T>, MemError> {
-        Ok(Wheel {
+        let timers = Slab::new(max, MemTag::Io)?;
+        Ok(Self::empty(max, Ok(timers)))
+    }
+
+    fn empty(max: u32, reservation: Result<Slab<Timer<T>>, MemError>) -> Self {
+        let (timers, last_error) = match reservation {
+            Ok(slab) => (Some(slab), None),
+            Err(error) => (None, Some(error)),
+        };
+        Wheel {
             now: 0,
             occupied: [0; LEVELS],
             slots: Box::new([EMPTY; LEVELS * SLOTS]), // alloc: once per wheel, at setup
-            timers: Slab::new(max, MemTag::Io)?,
+            timers,
             max,
             soonest: None,
-        })
+            last_error,
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.timers.len()
+        self.timers.as_ref().map_or(0, Slab::len)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.timers.is_empty()
+        self.len() == 0
     }
 
     /// The timers made so far, set or free: what the slab holds, which a steady stream of
     /// timers does not grow.
     pub fn slots(&self) -> usize {
-        self.timers.slots()
+        self.timers.as_ref().map_or(0, Slab::slots)
     }
 
     /// The wheel's time: what the last [`Wheel::advance`] went to.
@@ -135,35 +148,52 @@ impl<T> Wheel<T> {
         self.now
     }
 
-    /// `value` due at `deadline`; one already passed is due at the next advance. Stops when
-    /// the wheel holds [`MAX_TIMERS`] (its `max`) already.
+    /// `value` due at `deadline`; one already passed is due at the next advance. On failure
+    /// the value is dropped and the returned handle names no timer, even after slot reuse.
+    /// Use [`Wheel::take_error`] for the last failure or [`Wheel::try_insert`] for each result.
     #[track_caller]
     pub fn insert(&mut self, deadline: u64, value: T) -> Handle {
         match self.try_insert(deadline, value) {
             Ok(handle) => handle,
-            Err(error) => panic!("{error}"),
+            Err(error) => {
+                self.last_error = Some(error);
+                // Slab reserves u32::MAX as its free-list sentinel and never issues that index.
+                Handle(NONE)
+            }
         }
+    }
+
+    /// Take the most recent reservation, insertion or cascade failure, if any.
+    pub fn take_error(&mut self) -> Option<MemError> {
+        self.last_error.take()
     }
 
     /// As [`Wheel::insert`], or the error naming the subsystem when the wheel is full.
     pub fn try_insert(&mut self, deadline: u64, value: T) -> Result<Handle, MemError> {
         let deadline = deadline.max(self.now);
-        if self.timers.len() >= self.max as usize {
+        if self.len() >= self.max.to_usize() {
             return Err(MemError::TooLarge {
                 tag: MemTag::Io,
                 what: "a timer wheel's timer count",
-                wanted: self.timers.len() + 1,
+                wanted: self.len().saturating_add(1),
             });
         }
-        let id = self.timers.try_insert(Timer {
+        let timers = match self.timers {
+            Some(ref mut timers) => timers,
+            None => self.timers.insert(Slab::new(self.max, MemTag::Io)?),
+        };
+        let id = timers.try_insert(Timer {
             deadline,
             prev: NONE,
             next: NONE,
             slot: UNPLACED,
             value,
         })?;
-        self.place(id);
-        self.soonest = match (self.timers.len(), self.soonest) {
+        if let Err(error) = self.place(id) {
+            drop(self.timers.as_mut().and_then(|timers| timers.remove(id)));
+            return Err(error);
+        }
+        self.soonest = match (self.len(), self.soonest) {
             (1, _) => Some(deadline),
             (_, Some(soonest)) => Some(soonest.min(deadline)),
             (_, None) => None,
@@ -173,41 +203,41 @@ impl<T> Wheel<T> {
 
     /// The timer's deadline, while it is in the wheel.
     pub fn deadline(&self, handle: Handle) -> Option<u64> {
-        self.timers.get(Id::from_bits(handle.0)).map(|timer| timer.deadline)
+        self.timers.as_ref()?.get(Id::from_bits(handle.0)).map(|timer| timer.deadline)
     }
 
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut T> {
-        self.timers.get_mut(Id::from_bits(handle.0)).map(|timer| &mut timer.value)
+        self.timers.as_mut()?.get_mut(Id::from_bits(handle.0)).map(|timer| &mut timer.value)
     }
 
     /// The timer taken out before it fires; `None` once it has fired or been cancelled.
     pub fn cancel(&mut self, handle: Handle) -> Option<T> {
         let id = Id::from_bits(handle.0);
-        let deadline = self.timers.get(id)?.deadline;
-        self.unlink(id);
+        let deadline = self.timers.as_ref()?.get(id)?.deadline;
+        self.unlink(id)?;
         if self.soonest == Some(deadline) {
             self.soonest = None;
         }
-        self.timers.remove(id).map(|timer| timer.value)
+        self.timers.as_mut()?.remove(id).map(|timer| timer.value)
     }
 
     /// The soonest deadline of a timer in the wheel.
     pub fn next_deadline(&mut self) -> Option<u64> {
-        if self.timers.is_empty() {
+        if self.is_empty() {
             return None;
         }
         if let Some(soonest) = self.soonest {
             return Some(soonest);
         }
-        let (level, slot) = self.first().expect("a timer is in the wheel");
+        let (level, slot, start) = self.first()?;
         let soonest = match level {
             // A slot of level 0 is one tick.
-            0 => self.start(0, slot),
+            0 => start,
             _ => {
                 let mut soonest = u64::MAX;
-                let mut at = self.slots[level * SLOTS + slot].head;
+                let mut at = self.slots.get(level * SLOTS + slot)?.head;
                 while at != NONE {
-                    let timer = self.linked(at);
+                    let timer = self.timers.as_ref()?.get(Id::from_bits(at))?;
                     soonest = soonest.min(timer.deadline);
                     at = timer.next;
                 }
@@ -222,33 +252,40 @@ impl<T> Wheel<T> {
     /// deadline order and, for one deadline, in the order they were inserted. A `to` behind the
     /// wheel's time fires nothing.
     pub fn advance(&mut self, to: u64, mut fire: impl FnMut(u64, T)) {
-        while let Some((level, slot)) = self.first() {
-            let start = self.start(level, slot);
+        while let Some((level, slot, start)) = self.first() {
             if start > to {
                 break;
             }
             self.now = start;
-            let list = core::mem::replace(&mut self.slots[level * SLOTS + slot], EMPTY);
-            self.occupied[level] &= !(1 << slot);
-            let mut at = list.head;
-            while at != NONE {
-                let next = self.linked(at).next;
-                match level {
-                    0 => {
-                        let timer = self
-                            .timers
-                            .remove(Id::from_bits(at))
-                            .expect("a linked timer is in the wheel");
-                        if self.soonest.is_some_and(|it| it <= timer.deadline) {
-                            self.soonest = None;
-                        }
-                        fire(timer.deadline, timer.value);
+            if level == 0 {
+                // Remove just the timer being delivered. If fire unwinds, every
+                // other timer at this tick must still be reachable and cancellable.
+                loop {
+                    let Some(&List { head, .. }) = self.slots.get(slot) else { return };
+                    if head == NONE {
+                        break;
                     }
-                    // Every level below is empty, so each goes to the tail of an empty list in
-                    // the order it was inserted.
-                    _ => self.place(Id::from_bits(at)),
+                    let Some(value) = self.cancel(Handle(head)) else { return };
+                    fire(start, value);
                 }
-                at = next;
+                continue;
+            }
+            // Every level below is empty, so each goes to the tail of an empty
+            // list in the order it was inserted.
+            let index = level * SLOTS + slot;
+            loop {
+                let Some(list) = self.slots.get(index) else { return };
+                if list.head == NONE {
+                    break;
+                }
+                let id = Id::from_bits(list.head);
+                if self.unlink(id).is_none() {
+                    return;
+                }
+                if let Err(error) = self.place(id) {
+                    self.last_error = Some(error);
+                    return;
+                }
             }
         }
         self.now = self.now.max(to);
@@ -261,70 +298,82 @@ impl<T> Wheel<T> {
         self.now = now;
     }
 
-    /// The timer a list link names: every link is to a timer in the wheel.
-    fn linked(&self, bits: u64) -> &Timer<T> {
-        self.timers.get(Id::from_bits(bits)).expect("a linked timer is in the wheel")
-    }
-
-    fn linked_mut(&mut self, bits: u64) -> &mut Timer<T> {
-        self.timers.get_mut(Id::from_bits(bits)).expect("a linked timer is in the wheel")
-    }
-
-    /// The occupied slot of the lowest level: every timer of a lower level is due before any
-    /// of a higher (they share the wheel's time above their level), and within a level a slot
-    /// at or before the wheel's position holds nothing, so its lowest bit is the soonest.
-    fn first(&self) -> Option<(usize, usize)> {
-        let level = self.occupied.iter().position(|&it| it != 0)?;
-        Some((level, self.occupied[level].trailing_zeros() as usize))
-    }
-
-    /// The first tick of `slot` of `level` in the wheel's current block of that level.
-    fn start(&self, level: usize, slot: usize) -> u64 {
-        let above = u64::MAX.checked_shl(BITS * (level as u32 + 1)).unwrap_or(0);
-        (self.now & above) | ((slot as u64) << (BITS * level as u32))
+    /// The occupied slot of the lowest level and its first tick. Lower levels are
+    /// due first, then the lowest occupied bit in that level.
+    fn first(&self) -> Option<(usize, usize, u64)> {
+        let (level, bits) = (0u32..).zip(&self.occupied).find(|(_, bits)| **bits != 0)?;
+        let slot = bits.trailing_zeros();
+        let shift = BITS * level;
+        let above = u64::MAX.checked_shl(shift + BITS).unwrap_or(0);
+        let start = (self.now & above) | (u64::from(slot) << shift);
+        Some((level.to_usize(), slot.to_usize(), start))
     }
 
     /// Links `id` at the tail of the slot its deadline names from the wheel's time.
-    fn place(&mut self, id: Id<T>) {
+    fn place(&mut self, id: Id<T>) -> Result<(), MemError> {
         let bits = id.to_bits();
-        let deadline = self.linked(bits).deadline;
-        let differ = (self.now ^ deadline) | (SLOTS as u64 - 1);
-        let level = ((63 - differ.leading_zeros()) / BITS) as usize;
-        let slot = ((deadline >> (BITS * level as u32)) as usize) & (SLOTS - 1);
-        let at = level * SLOTS + slot;
-        let tail = self.slots[at].tail;
-        let timer = self.linked_mut(bits);
+        let bad_link = |link| MemError::TooLarge {
+            tag: MemTag::Io,
+            what: "timer wheel link outside the live slab",
+            wanted: Id::<T>::from_bits(link).index().to_usize(),
+        };
+        let timers = self.timers.as_mut().ok_or_else(|| bad_link(bits))?;
+        let deadline = timers.get(id).ok_or_else(|| bad_link(bits))?.deadline;
+        let mask = (1u8 << BITS) - 1;
+        let differ = (self.now ^ deadline) | u64::from(mask);
+        let level = (63 - differ.leading_zeros()) / BITS;
+        // A level is one six-bit group, entirely in the low byte after shifting.
+        let [low, ..] = (deadline >> (BITS * level)).to_le_bytes();
+        let slot = u32::from(low & mask);
+        let at = (level << BITS) | slot;
+        let bad_slot = || MemError::TooLarge {
+            tag: MemTag::Io,
+            what: "timer wheel slot",
+            wanted: at.to_usize(),
+        };
+        let list = self.slots.get_mut(at.to_usize()).ok_or_else(bad_slot)?;
+        let occupied = self.occupied.get_mut(level.to_usize()).ok_or_else(bad_slot)?;
+        let tail = list.tail;
+        let timer = timers.get_mut(id).ok_or_else(|| bad_link(bits))?;
         timer.prev = tail;
         timer.next = NONE;
-        timer.slot = at as u32;
-        match tail {
-            NONE => self.slots[at].head = bits,
-            tail => self.linked_mut(tail).next = bits,
+        timer.slot = at;
+        if tail == NONE {
+            list.head = bits;
+        } else {
+            timers.get_mut(Id::from_bits(tail)).ok_or_else(|| bad_link(tail))?.next = bits;
         }
-        self.slots[at].tail = bits;
-        self.occupied[level] |= 1 << slot;
+        list.tail = bits;
+        *occupied |= 1 << slot;
+        Ok(())
     }
 
-    fn unlink(&mut self, id: Id<T>) {
-        let timer = self.linked(id.to_bits());
-        let (prev, next, slot) = (timer.prev, timer.next, timer.slot as usize);
-        match prev {
-            NONE => self.slots[slot].head = next,
-            prev => self.linked_mut(prev).next = next,
+    fn unlink(&mut self, id: Id<T>) -> Option<()> {
+        let timers = self.timers.as_mut()?;
+        let timer = timers.get(id)?;
+        let (prev, next, slot) = (timer.prev, timer.next, timer.slot.to_usize());
+        let list = self.slots.get_mut(slot)?;
+        let occupied = self.occupied.get_mut(slot / SLOTS)?;
+        if prev == NONE {
+            list.head = next;
+        } else {
+            timers.get_mut(Id::from_bits(prev))?.next = next;
         }
-        match next {
-            NONE => self.slots[slot].tail = prev,
-            next => self.linked_mut(next).prev = prev,
+        if next == NONE {
+            list.tail = prev;
+        } else {
+            timers.get_mut(Id::from_bits(next))?.prev = prev;
         }
-        if self.slots[slot].head == NONE {
-            self.occupied[slot / SLOTS] &= !(1 << (slot % SLOTS));
+        if list.head == NONE {
+            *occupied &= !(1 << (slot % SLOTS));
         }
+        Some(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Handle, MemTag, Wheel, reference};
     use crate::sim::Rng;
 
     /// The reference model: every timer with its deadline and insertion number, fired by sorting.
@@ -369,23 +418,24 @@ mod tests {
             let mut old = reference::Wheel::new();
             let mut model = Model::default();
             let mut handles: Vec<(Handle, reference::Handle, u32)> = Vec::new();
-            let mut inserted = 0u64;
+            let mut inserted = 0u32;
             for _ in 0..600 {
                 match rng.below(10) {
                     0..=4 => {
                         let at = deadline(&mut rng, model.now);
-                        let value = inserted as u32;
+                        let value = inserted;
                         let handle = wheel.insert(at, value);
                         let old_handle = old.insert(at, value);
                         assert_eq!(wheel.deadline(handle), Some(at.max(model.now)), "seed {seed}");
                         assert_eq!(wheel.deadline(handle), old.deadline(old_handle), "seed {seed}");
-                        model.timers.push((at.max(model.now), inserted, value));
+                        model.timers.push((at.max(model.now), u64::from(inserted), value));
                         handles.push((handle, old_handle, value));
                         inserted += 1;
                     }
                     5 | 6 if !handles.is_empty() => {
-                        let (handle, old_handle, value) =
-                            handles.swap_remove(rng.below(handles.len() as u64) as usize);
+                        let len = crate::ok(u64::try_from(handles.len()));
+                        let pick = crate::ok(usize::try_from(rng.below(len)));
+                        let (handle, old_handle, value) = handles.swap_remove(pick);
                         let live = model.timers.iter().position(|it| it.2 == value);
                         assert_eq!(wheel.cancel(handle), live.map(|_| value), "seed {seed}");
                         assert_eq!(old.cancel(old_handle), live.map(|_| value), "seed {seed}");
@@ -457,9 +507,9 @@ mod tests {
 
     #[test]
     fn a_full_wheel_is_an_error_naming_io() {
-        let mut wheel = Wheel::try_new(2).unwrap();
-        wheel.try_insert(1, ()).unwrap();
-        wheel.try_insert(2, ()).unwrap();
+        let mut wheel = crate::ok(Wheel::try_new(2));
+        crate::ok(wheel.try_insert(1, ()));
+        crate::ok(wheel.try_insert(2, ()));
         let error = wheel.try_insert(3, ()).unwrap_err();
         assert_eq!(error.tag(), MemTag::Io, "{error}");
         assert_eq!(wheel.len(), 2);

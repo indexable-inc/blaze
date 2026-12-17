@@ -98,10 +98,12 @@ impl World for FmtWorld {
     }
 
     fn lang_item(&self, s: Seal, item: LangItem) -> Fetch<Option<ItemKey>> {
-        match item {
-            LangItem::FormatArguments => Ok(Some(ARGUMENTS)),
-            LangItem::FmtDisplay => Ok(Some(DISPLAY)),
-            _ => self.w.lang_item(s, item),
+        if item == LangItem::FormatArguments {
+            Ok(Some(ARGUMENTS))
+        } else if item == LangItem::FmtDisplay {
+            Ok(Some(DISPLAY))
+        } else {
+            self.w.lang_item(s, item)
         }
     }
 
@@ -199,10 +201,12 @@ impl Adts for FmtAdts<'_> {
     }
 
     fn fmt_argument_new(&self, trait_: blaze_typeck::FmtTrait) -> Option<ItemKey> {
+        use blaze_typeck::FmtTrait;
         match trait_ {
-            blaze_typeck::FmtTrait::Display => Some(NEW_DISPLAY),
-            blaze_typeck::FmtTrait::Count => Some(FROM_USIZE),
-            _ => None,
+            FmtTrait::Display => Some(NEW_DISPLAY),
+            FmtTrait::Count => Some(FROM_USIZE),
+            FmtTrait::Debug | FmtTrait::LowerHex | FmtTrait::UpperHex | FmtTrait::Octal | FmtTrait::Binary
+            | FmtTrait::LowerExp | FmtTrait::UpperExp | FmtTrait::Pointer => None,
         }
     }
 
@@ -250,14 +254,14 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
 
     // main.
     let mut b = BodyBuf::new();
-    let u8_b = b.types.intern(U8).expect("a type interns");
-    let u64_b = b.types.intern(U64).expect("a type interns");
-    let usize_b = b.types.intern(USIZE).expect("a type interns");
-    let six = b.types.usize_value(6).expect("a length interns");
-    let arr = b.types.intern(PNode::Array(u8_b, six)).expect("a type interns");
-    let arr_ref = b.types.intern(PNode::Ref(Mutbl::Not, arr)).expect("a type interns");
-    let argument_b = b.types.intern(PNode::Adt(ARGUMENT, List::EMPTY)).expect("a type interns");
-    let arg_ref = b.types.intern(PNode::Ref(Mutbl::Not, argument_b)).expect("a type interns");
+    let Ok(u8_b) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(u64_b) = b.types.intern(U64) else { panic!("a type interns") };
+    let Ok(usize_b) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(six) = b.types.usize_value(6) else { panic!("a length interns") };
+    let Ok(arr) = b.types.intern(PNode::Array(u8_b, six)) else { panic!("a type interns") };
+    let Ok(arr_ref) = b.types.intern(PNode::Ref(Mutbl::Not, arr)) else { panic!("a type interns") };
+    let Ok(argument_b) = b.types.intern(PNode::Adt(ARGUMENT, List::EMPTY)) else { panic!("a type interns") };
+    let Ok(arg_ref) = b.types.intern(PNode::Ref(Mutbl::Not, argument_b)) else { panic!("a type interns") };
     let (x, a, t, g, v) = (b.bind("x"), b.bind("a"), b.bind("t"), b.bind("g"), b.bind("v"));
     let x_init = b.int(5, Some(IntSuffix::Uint(UintTy::U32)));
     let x_arg = b.local(x);
@@ -333,19 +337,19 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
     let x_e = c.local(xp);
     let value = c.call("transmute", &[x_e]);
     let one = c.int(1, None);
-    let start = c.field_inits.0.len() as u32;
+    let Ok(start) = u32::try_from(c.field_inits.0.len()) else { panic!("fixture fits u32") };
     with alloc = blaze_own::testing::heap().alloc() {
         c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
         c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: one });
     }
     let lit = c.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     let croot = c.block(&[], Some(lit));
-    let u32_g = ground.intern(U32).expect("a type interns");
+    let Ok(u32_g) = ground.intern(U32) else { panic!("a type interns") };
     let ctor = build_instance(&world.w, &c, NEW_DISPLAY, croot, &[u32_g], &mut ground).unwrap_or_else(|e| panic!("{e}"));
 
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(NEW_DISPLAY, None, &ctor), (MAIN, None, &main)]), 1_111_192);
     }
     let _ = ctor;
@@ -394,16 +398,16 @@ fn format_args_reads_a_width_from_an_argument() {
     let world = FmtWorld { w, u32_ };
 
     let mut b = BodyBuf::new();
-    let u8_b = b.types.intern(U8).expect("a type interns");
-    let u64_b = b.types.intern(U64).expect("a type interns");
-    let usize_b = b.types.intern(USIZE).expect("a type interns");
-    let eight = b.types.usize_value(8).expect("a length interns");
-    let arr = b.types.intern(PNode::Array(u8_b, eight)).expect("a type interns");
-    let arr_ref = b.types.intern(PNode::Ref(Mutbl::Not, arr)).expect("a type interns");
-    let argument_b = b.types.intern(PNode::Adt(ARGUMENT, List::EMPTY)).expect("a type interns");
-    let two = b.types.usize_value(2).expect("a length interns");
-    let args_arr = b.types.intern(PNode::Array(argument_b, two)).expect("a type interns");
-    let args_ref = b.types.intern(PNode::Ref(Mutbl::Not, args_arr)).expect("a type interns");
+    let Ok(u8_b) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(u64_b) = b.types.intern(U64) else { panic!("a type interns") };
+    let Ok(usize_b) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(eight) = b.types.usize_value(8) else { panic!("a length interns") };
+    let Ok(arr) = b.types.intern(PNode::Array(u8_b, eight)) else { panic!("a type interns") };
+    let Ok(arr_ref) = b.types.intern(PNode::Ref(Mutbl::Not, arr)) else { panic!("a type interns") };
+    let Ok(argument_b) = b.types.intern(PNode::Adt(ARGUMENT, List::EMPTY)) else { panic!("a type interns") };
+    let Ok(two) = b.types.usize_value(2) else { panic!("a length interns") };
+    let Ok(args_arr) = b.types.intern(PNode::Array(argument_b, two)) else { panic!("a type interns") };
+    let Ok(args_ref) = b.types.intern(PNode::Ref(Mutbl::Not, args_arr)) else { panic!("a type interns") };
     let (x, wd, a, t, g, v) = (b.bind("x"), b.bind("w"), b.bind("a"), b.bind("t"), b.bind("g"), b.bind("v"));
     let x_init = b.int(5, Some(IntSuffix::Uint(UintTy::U32)));
     let w_init = b.int(7, Some(IntSuffix::Uint(UintTy::Usize)));
@@ -488,7 +492,7 @@ fn format_args_reads_a_width_from_an_argument() {
         let x_e = c.local(xp);
         let value = c.call("transmute", &[x_e]);
         let k = c.int(code, None);
-        let start = c.field_inits.0.len() as u32;
+        let Ok(start) = u32::try_from(c.field_inits.0.len()) else { panic!("fixture fits u32") };
         with alloc = blaze_own::testing::heap().alloc() {
             c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
             c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
@@ -498,14 +502,14 @@ fn format_args_reads_a_width_from_an_argument() {
         (c, croot)
     };
     let (dc, droot) = ctor(1);
-    let u32_g = ground.intern(U32).expect("a type interns");
+    let Ok(u32_g) = ground.intern(U32) else { panic!("a type interns") };
     let display = build_instance(&world.w, &dc, NEW_DISPLAY, droot, &[u32_g], &mut ground).unwrap_or_else(|e| panic!("{e}"));
     let (uc, uroot) = ctor(2);
     let count = build_instance(&world.w, &uc, FROM_USIZE, uroot, &[], &mut ground).unwrap_or_else(|e| panic!("{e}"));
 
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(
             run_native_with(&host, &[(NEW_DISPLAY, None, &display), (FROM_USIZE, None, &count), (MAIN, None, &main)]),
             1_121_211
@@ -538,16 +542,16 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
     let world = FmtWorld { w, u32_ };
 
     let mut b = BodyBuf::new();
-    let u8_b = b.types.intern(U8).expect("a type interns");
-    let u64_b = b.types.intern(U64).expect("a type interns");
-    let usize_b = b.types.intern(USIZE).expect("a type interns");
-    let eight = b.types.usize_value(8).expect("a length interns");
-    let arr = b.types.intern(PNode::Array(u8_b, eight)).expect("a type interns");
-    let arr_ref = b.types.intern(PNode::Ref(Mutbl::Not, arr)).expect("a type interns");
-    let argument_b = b.types.intern(PNode::Adt(ARGUMENT, List::EMPTY)).expect("a type interns");
-    let two = b.types.usize_value(2).expect("a length interns");
-    let args_arr = b.types.intern(PNode::Array(argument_b, two)).expect("a type interns");
-    let args_ref = b.types.intern(PNode::Ref(Mutbl::Not, args_arr)).expect("a type interns");
+    let Ok(u8_b) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(u64_b) = b.types.intern(U64) else { panic!("a type interns") };
+    let Ok(usize_b) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(eight) = b.types.usize_value(8) else { panic!("a length interns") };
+    let Ok(arr) = b.types.intern(PNode::Array(u8_b, eight)) else { panic!("a type interns") };
+    let Ok(arr_ref) = b.types.intern(PNode::Ref(Mutbl::Not, arr)) else { panic!("a type interns") };
+    let Ok(argument_b) = b.types.intern(PNode::Adt(ARGUMENT, List::EMPTY)) else { panic!("a type interns") };
+    let Ok(two) = b.types.usize_value(2) else { panic!("a length interns") };
+    let Ok(args_arr) = b.types.intern(PNode::Array(argument_b, two)) else { panic!("a type interns") };
+    let Ok(args_ref) = b.types.intern(PNode::Ref(Mutbl::Not, args_arr)) else { panic!("a type interns") };
     let (x, wd, r, rr, a, t, g, v) = (
         b.bind("x"),
         b.bind("w"),
@@ -646,7 +650,7 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
         let x_e = c.local(xp);
         let value = c.call("transmute", &[x_e]);
         let k = c.int(code, None);
-        let start = c.field_inits.0.len() as u32;
+        let Ok(start) = u32::try_from(c.field_inits.0.len()) else { panic!("fixture fits u32") };
         with alloc = blaze_own::testing::heap().alloc() {
             c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
             c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
@@ -656,14 +660,14 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
         (c, croot)
     };
     let (dc, droot) = ctor(1);
-    let u32_g = ground.intern(U32).expect("a type interns");
+    let Ok(u32_g) = ground.intern(U32) else { panic!("a type interns") };
     let display = build_instance(&world.w, &dc, NEW_DISPLAY, droot, &[u32_g], &mut ground).unwrap_or_else(|e| panic!("{e}"));
     let (uc, uroot) = ctor(2);
     let count = build_instance(&world.w, &uc, FROM_USIZE, uroot, &[], &mut ground).unwrap_or_else(|e| panic!("{e}"));
 
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(
             run_native_with(&host, &[(NEW_DISPLAY, None, &display), (FROM_USIZE, None, &count), (MAIN, None, &main)]),
             1_121_211

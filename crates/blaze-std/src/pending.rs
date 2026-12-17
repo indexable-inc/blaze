@@ -125,12 +125,12 @@ impl<'buf, C: Complete<'buf>> Pending<'buf, C> {
     pub fn wait(self, cx: &Cx) -> C::Output {
         let Pending { into, from: _, finish, mut settle, unfinished } = self;
         unfinished.finished();
-        settle.armed = false;
         let done = match settle.tag {
             Some(tag) => cx.wait(&settle.io, tag, Ends::Once),
             // Refused before it started: its outcome is made already and reads no completion.
             None => Err(Stopped::Cancelled { span: settle.span }),
         };
+        settle.armed = false;
         finish.complete(into, done)
     }
 
@@ -144,16 +144,17 @@ impl<'buf, C: Complete<'buf>> Pending<'buf, C> {
     pub fn cancel(self, cx: &Cx, give_up: Deadline) -> C::Output {
         let Pending { into, from: _, finish, mut settle, unfinished } = self;
         unfinished.finished();
-        settle.armed = false;
         let Some(tag) = settle.tag else {
             // Refused before it started: nothing is in flight to wait for.
             return finish.complete(into, Err(Stopped::Cancelled { span: cx.name() }));
         };
         if cx.plant() == Plant::CancelSkipsWait {
             settle.io.forget(tag, Ends::Once);
+            settle.armed = false;
             return finish.complete(into, Err(Stopped::Cancelled { span: cx.name() }));
         }
         let done = settle.io.settle(tag, give_up, cx.name());
+        settle.armed = false;
         finish.complete(into, done)
     }
 
@@ -200,6 +201,8 @@ pub enum Either<A, B> {
 ///
 /// If `cx` stops (deadline, cancellation, stall) before either completes, returns
 /// `Err((stopped, first, second))` with BOTH linear ops intact (neither abandoned).
+/// Operations from distinct driver worlds return `Stopped::Stalled` before polling, since
+/// each world assigns tags independently.
 pub fn select2<'a, 'b, A: Complete<'a>, B: Complete<'b>>(
     cx: &Cx,
     first: Pending<'a, A>,
@@ -213,6 +216,10 @@ pub fn select2<'a, 'b, A: Complete<'a>, B: Complete<'b>>(
         let span = second.settle.span;
         return Ok(Either::Second((first, second.finish_with(Err(Stopped::Cancelled { span })))));
     };
+    if !first.settle.io.shares_world(&second.settle.io) {
+        let stopped = Stopped::Stalled { span: "bstd::pending::select2: distinct driver worlds", polls: 0 };
+        return Err((stopped, first, second));
+    }
     let io = first.settle.io.clone();
     match cx.wait_any(&io, &[tag_a, tag_b]) {
         Ok((0, done)) => Ok(Either::First((first.finish_with(Ok(done)), second))),
@@ -294,8 +301,13 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
 
     /// Transfers linear ownership of `pending` into this set under caller `id`. If `cx.frame()`
     /// cannot fit another slot, returns `Err((Stopped::OutOfMemory, pending))` with `pending`
-    /// still armed and untouched so the caller can wait or cancel it cleanly.
+    /// still armed and untouched so the caller can wait or cancel it cleanly. A tag from
+    /// another driver world returns `Stopped::Stalled` with zero polls and the same pending op.
     pub fn push(&mut self, id: usize, pending: Pending<'buf, C>) -> Result<(), (Stopped, Pending<'buf, C>)> {
+        if pending.settle.tag.is_some() && !self.settle.io.shares_world(&pending.settle.io) {
+            let stopped = Stopped::Stalled { span: "bstd::pending::WaitSet: distinct driver worlds", polls: 0 };
+            return Err((stopped, pending));
+        }
         let oom = |asked| Stopped::OutOfMemory { arena: "bstd::pending::WaitSet", asked };
         if self.slots.try_reserve(1).is_err() {
             return Err((oom(size_of::<Slot<'buf, C>>()), pending));
@@ -375,8 +387,7 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
                 }
             }
         }
-        let WaitSet { unfinished, .. } = self;
-        unfinished.finished();
+        self.cancel_all(cx, cx.deadline());
         Ok(())
     }
 
@@ -386,8 +397,11 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
     pub fn cancel_all(self, cx: &Cx, give_up: Deadline) {
         let WaitSet { mut slots, mut settle, unfinished } = self;
         unfinished.finished();
-        for tag in settle.tags.drain(..) {
+        // Keep unprocessed tags in the abandonment guard if polling unwinds.
+        settle.tags.reverse();
+        while let Some(&tag) = settle.tags.last() {
             let _ = settle.io.settle(tag, give_up, cx.name());
+            let _ = settle.tags.pop();
         }
         settle.tag_to_slot.clear();
         slots.clear();
@@ -396,16 +410,16 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
     fn remove_slot(&mut self, slot_pos: usize) -> Slot<'buf, C> {
         let last_slot = self.slots.len() - 1;
         let removed = self.slots.remove_swap(slot_pos);
-        if removed.tag.is_some()
-            && let Some(tpos) = self.settle.tag_to_slot.iter().position(|&s| s == slot_pos)
-        {
-            self.settle.tags.remove_swap(tpos);
-            self.settle.tag_to_slot.remove_swap(tpos);
+        if removed.tag.is_some() {
+            if let Some(tpos) = self.settle.tag_to_slot.iter().position(|&s| s == slot_pos) {
+                self.settle.tags.remove_swap(tpos);
+                self.settle.tag_to_slot.remove_swap(tpos);
+            }
         }
-        if slot_pos != last_slot
-            && let Some(moved) = self.settle.tag_to_slot.iter_mut().find(|s| **s == last_slot)
-        {
-            *moved = slot_pos;
+        if slot_pos != last_slot {
+            if let Some(moved) = self.settle.tag_to_slot.iter_mut().find(|s| **s == last_slot) {
+                *moved = slot_pos;
+            }
         }
         removed
     }

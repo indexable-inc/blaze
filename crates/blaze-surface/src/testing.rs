@@ -212,6 +212,9 @@ impl Source for MemSurface<'_> {
             .iter()
             .find(|(at, _)| *at == file)
             .ok_or(SurfaceError::NoFileRecord { fact: "text", file })?;
-        Ok(core::str::from_utf8(bytes).expect("inserted as a str"))
+        match core::str::from_utf8(bytes) {
+            Ok(text) => Ok(text),
+            Err(error) => panic!("file text inserted as a str is invalid UTF-8: {error}"),
+        }
     }
 }

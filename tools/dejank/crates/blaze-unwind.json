@@ -1,0 +1,99 @@
+{
+  "crate": "blaze-unwind",
+  "status": "clean",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
+  "wave": 3,
+  "last_pr": 4181,
+  "fixed": [
+    {
+      "pr": 3984,
+      "lane": "H126",
+      "severity": "P1",
+      "summary": "Extract shared unwind indexing from blaze-native and blaze-export",
+      "mechanism": "Centralize Mach-O compact unwind layout and ELF .eh_frame_hdr generation in a no_std sans-IO crate with explicit allocation.",
+      "files": [
+        "crates/blaze-unwind/Cargo.toml",
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P1",
+      "summary": "Prevent duplicate Mach-O entry starts, reject invalid LSDA encodings and handle ELF header allocation failure.",
+      "mechanism": "Validate empty rows but omit them from compact pages, personality and LSDA tables. Decode pointer formats in the CIE even without an FDE payload. Reserve each fixed-size ELF output increment fallibly and roll back incomplete headers.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H264",
+      "severity": "P1",
+      "summary": "Remove the Stage-0 div_ceil dependency from Mach-O page counting.",
+      "mechanism": "Divide the entry count by 511 and add one for a nonzero remainder. This avoids rounding the numerator up and is exact through usize::MAX.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H320",
+      "severity": "P1",
+      "summary": "Check Mach-O index offsets and ELF frame access.",
+      "mechanism": "Check Mach-O offsets and personality slots, decode signed ELF fields from explicit bytes, bound CIE and FDE slices and roll back failed header patches.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H348",
+      "severity": "P1",
+      "summary": "Make Mach-O and ELF size and offset conversions explicit.",
+      "mechanism": "Use idx, Int::widen_to and checked address-space bounds. The ELF output already uses a caller-owned cap::Vec. Preserve rollback and output signatures.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H380",
+      "severity": "P1",
+      "summary": "Audit unwind decoding and encoding errors.",
+      "mechanism": "LEB128 and offset failures map to the public UnwindInfoError variants with the affected address. The encoder propagates reservation failures through BadFde.",
+      "files": []
+    },
+    {
+      "lane": "H406",
+      "severity": "P1",
+      "summary": "Make the Mach-O byte append fallible.",
+      "mechanism": "unwind_info accepts cap::Vec and an explicit allocator, reserves the measured size once, and separates allocation and malformed index failures in AppendError. Share emission with write_unwind_info. The refusal test compares the full existing prefix after a refused growth and after invalid input.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H445",
+      "severity": "P1",
+      "summary": "Remove the test std import, three integer casts and production map_err closures that discard their inputs.",
+      "mechanism": "Widen test indices with Int, use idx for u32 lengths and check address-space bounds before writing. Translate malformed LEB fields and rejected ELF reservations to the record or header address required by UnwindInfoError. Keep Mach-O AppendError allocation causes intact.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Only blaze-leb128 and blaze-own are needed for frame decoding and explicit allocation."
+  },
+  "conclusions": [
+    "Both exporter configurations can build unwind indexes independently of the native linker.",
+    "blaze-native re-exports the shared API.",
+    "H218 static review covered all of src/lib.rs. ELF zero-range FDEs retain their count, a zero record length terminates the walk, and Mach-O empty rows contribute no coverage. No shared atomics or process resources are present.",
+    "H264 static audit. Reviewed the full source file against origin/main, including both LEB128 readers, allocator-backed vector operations and the test heap. No workspace signature mismatches or listed Stage-0 constructs remain. No builds or tests ran.",
+    "H289 static audit. Verified export ELF .eh_frame_hdr bytes 01 1b 03 3b, LE 12 + 8n bytes, PC-relative pointer and sorted data-relative pairs. Shared Mach-O v1 writer uses 28-byte header, page kind 2, 511 entries per 4096-byte page and at most three personalities. Current mblaze resolves as_chunks_mut. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
+    "H320 static audit of all six safe-by-default rules. Reviewed the full production module. Preserved no_std, explicit allocation and the public API. No builds or tests ran.",
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Make Mach-O and ELF size and offset conversions explicit. No compilation, lint execution or tests ran.",
+    "H406 static audit. No external unwind_info calls found. blaze-native re-exports this crate. Its crates/blaze-native/src/layout.rs calls eh_frame_hdr with a caller-owned cap::Vec. The existing allocator effect on that external signature is preserved. The word callback signature is also unchanged. No builds or tests ran.",
+    "H445 static review found no public signature changes. blaze-native and blaze-export use the word callback, and blaze-native supplies the ELF writer's Alloc. The refusal test uses one allocator for reservation and LinearGuard cleanup. The ELF table sort already used as_chunks_mut before H445. No builds, lints or tests ran."
+  ]
+}

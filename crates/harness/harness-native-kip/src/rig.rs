@@ -24,6 +24,22 @@ pub enum Role {
 impl Role {
     pub const ALL: [Self; 10] = [Self::Body, Self::EyeL, Self::EyeR, Self::Mouth, Self::AntennaL, Self::AntennaR, Self::ArmL, Self::ArmR, Self::FootL, Self::FootR];
 
+    fn select<T>(self, slots: [T; 10]) -> T {
+        let [body, eye_l, eye_r, mouth, antenna_l, antenna_r, arm_l, arm_r, foot_l, foot_r] = slots;
+        match self {
+            Self::Body => body,
+            Self::EyeL => eye_l,
+            Self::EyeR => eye_r,
+            Self::Mouth => mouth,
+            Self::AntennaL => antenna_l,
+            Self::AntennaR => antenna_r,
+            Self::ArmL => arm_l,
+            Self::ArmR => arm_r,
+            Self::FootL => foot_l,
+            Self::FootR => foot_r,
+        }
+    }
+
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -56,8 +72,8 @@ impl Default for Joint {
     }
 }
 
-fn lerp3(a: [f32; 3], b: [f32; 3], w: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w]
+pub(super) fn lerp3([x, y, z]: [f32; 3], [u, v, t]: [f32; 3], w: f32) -> [f32; 3] {
+    [x + (u - x) * w, y + (v - y) * w, z + (t - z) * w]
 }
 
 impl Joint {
@@ -90,11 +106,11 @@ impl Default for Pose {
 impl Pose {
     #[must_use]
     pub fn joint(&self, r: Role) -> &Joint {
-        &self.joints[r as usize]
+        r.select(self.joints.each_ref())
     }
 
     pub fn joint_mut(&mut self, r: Role) -> &mut Joint {
-        &mut self.joints[r as usize]
+        r.select(self.joints.each_mut())
     }
 
     #[must_use]
@@ -115,29 +131,28 @@ pub const IDENTITY: Affine = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 
 
 #[must_use]
 pub fn mul(a: &Affine, b: &Affine) -> Affine {
-    let mut o = [[0.0; 4]; 3];
-    for (i, row) in o.iter_mut().enumerate() {
-        for (j, v) in row.iter_mut().enumerate() {
-            *v = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + if j == 3 { a[i][3] } else { 0.0 };
-        }
-    }
-    o
+    let [[xx, xy, xz, xt], [yx, yy, yz, yt], [zx, zy, zz, zt]] = *b;
+    a.map(|[x, y, z, t]| {
+        [x * xx + y * yx + z * zx, x * xy + y * yy + z * zy, x * xz + y * yz + z * zz, x * xt + y * yt + z * zt + t]
+    })
 }
 
 #[must_use]
 pub fn apply(m: &Affine, p: [f32; 3]) -> [f32; 3] {
-    let r = |i: usize| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3];
-    [r(0), r(1), r(2)]
+    let [x, y, z] = p;
+    m.map(|[a, b, c, d]| a * x + b * y + c * z + d)
 }
 
 #[must_use]
 pub fn translate(t: [f32; 3]) -> Affine {
-    [[1.0, 0.0, 0.0, t[0]], [0.0, 1.0, 0.0, t[1]], [0.0, 0.0, 1.0, t[2]]]
+    let [x, y, z] = t;
+    [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]]
 }
 
 #[must_use]
 pub fn scale(s: [f32; 3]) -> Affine {
-    [[s[0], 0.0, 0.0, 0.0], [0.0, s[1], 0.0, 0.0], [0.0, 0.0, s[2], 0.0]]
+    let [x, y, z] = s;
+    [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, z, 0.0]]
 }
 
 #[must_use]
@@ -161,7 +176,8 @@ pub fn rot_z(a: f32) -> Affine {
 /// Turned about X, then Y, then Z.
 #[must_use]
 pub fn rot(r: [f32; 3]) -> Affine {
-    mul(&rot_z(r[2]), &mul(&rot_y(r[1]), &rot_x(r[0])))
+    let [x, y, z] = r;
+    mul(&rot_z(z), &mul(&rot_y(y), &rot_x(x)))
 }
 
 /// A model with its parts' roles found.
@@ -181,29 +197,30 @@ pub struct Rig {
 impl Rig {
     #[must_use]
     pub fn new(model: Model) -> Self {
-        // A model has at most MAX_PARTS parts (`Model::parse` refuses more); `take` keeps that a fact of this code too.
+        // The parser enforces MAX_PARTS. Bound manually constructed models to the same shader table.
         let mut roles = FixedVec::new();
-        for p in model.parts.iter().take(MAX_PARTS) {
+        for p in &model.parts {
             if roles.push(Role::ALL.into_iter().find(|r| r.name() == p.name)).is_err() {
-                unreachable!("take(MAX_PARTS) leaves room");
+                break;
             }
         }
         let mut of = [None; 10];
         for (i, r) in roles.iter().enumerate() {
             if let Some(r) = r {
-                of[*r as usize] = Some(i);
+                *r.select(of.each_mut()) = Some(i);
             }
         }
         let mut rig = Self { model, roles, of, height: 1.0, half_width: 1.0 };
         let world = rig.compose(&Pose::default());
         let (mut top, mut side) = (0.0f32, 0.0f32);
         for (p, m) in rig.model.parts.iter().zip(&world) {
-            for c in p.cells.keys() {
-                for corner in 0..8 {
-                    let q = [c[0] as f32 + (corner & 1) as f32, c[1] as f32 + ((corner >> 1) & 1) as f32, c[2] as f32 + ((corner >> 2) & 1) as f32];
-                    let w = apply(m, q);
-                    top = top.max(w[1]);
-                    side = side.max(w[0].abs());
+            for &[x, y, z] in p.cells.keys() {
+                let [x, y, z] = [x, y, z].map(super::model::coordinate);
+                for corner in 0u8..8 {
+                    let q = [x + f32::from(corner & 1), y + f32::from((corner >> 1) & 1), z + f32::from((corner >> 2) & 1)];
+                    let [wx, wy, _] = apply(m, q);
+                    top = top.max(wy);
+                    side = side.max(wx.abs());
                 }
             }
         }
@@ -216,14 +233,18 @@ impl Rig {
     /// origin, before its root motion's lift, turn and squash, which [`Self::root`] adds).
     #[must_use]
     pub fn compose(&self, pose: &Pose) -> FixedVec<Affine, MAX_PARTS> {
-        let mut out = FixedVec::new();
-        for (i, p) in self.model.parts.iter().enumerate().take(MAX_PARTS) {
-            let j = self.roles[i].map_or(Joint::default(), |r| *pose.joint(r));
-            let at = [p.at[0] + j.t[0], p.at[1] + j.t[1], p.at[2] + j.t[2]];
+        let mut out = FixedVec::<Affine, MAX_PARTS>::new();
+        for (i, p) in self.model.parts.iter().enumerate() {
+            // Public models may have been edited since binding. Unbound parts stay at rest,
+            // and a missing or forward parent attaches to the root.
+            let j = self.roles.get(i).copied().flatten().map_or(Joint::default(), |r| *pose.joint(r));
+            let [x, y, z] = p.at;
+            let [dx, dy, dz] = j.t;
+            let at = [x + dx, y + dy, z + dz];
             let local = mul(&translate(at), &mul(&rot(p.rest), &mul(&rot(j.r), &scale(j.s))));
-            let parent = p.parent.map_or(IDENTITY, |q| out[q]);
+            let parent = p.parent.and_then(|q| out.get(q)).copied().unwrap_or(IDENTITY);
             if out.push(mul(&parent, &local)).is_err() {
-                unreachable!("take(MAX_PARTS) leaves room");
+                break;
             }
         }
         out

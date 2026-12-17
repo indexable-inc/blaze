@@ -86,7 +86,7 @@ pub(super) fn alias_opaques<'a>(tys: &mut PortableTys<'_>, v: &ZirBodyView<'_>, 
 /// as its opaques' identity (every parameter in scope is captured, as a fn's return opaque
 /// captures its fn's: heads.rs `fn_head`'s `ident`).
 fn identity(tys: &mut PortableTys<'_>, generics: u32, consts: &[(u32, PTy)], alloc: Alloc<'_>) -> Result<List, Why> {
-    let mut l: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(generics as usize, alloc);
+    let mut l: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(blaze_own::blaze_int::idx(generics).min(1024), alloc);
     for i in 0..generics {
         let node = if consts.iter().any(|&(c, _)| c == i) { PNode::ConstParam(i) } else { PNode::Param(i) };
         l.push(intern(tys, node)?);
@@ -122,7 +122,7 @@ pub(super) fn alias_opaque_preds<'n, 'a, H: Heads, S: NamesSource<'n>>(
     let mut out: Vec<AliasOpaque, Alloc<'a>> = Vec::with_capacity_in(opaques.len(), alloc);
     for (j, &entry) in opaques.iter().enumerate() {
         // `alias_opaques` numbered them below `ALIAS_OPAQUE`.
-        let j = j as u32;
+        let j = u32::try_from(j).ok().filter(|&j| j < ALIAS_OPAQUE).ok_or(Why::Unsupported(TOO_MANY, Range::new(0, 0)))?;
         let mut preds = Preds::new_in(scope.clone_in(scope.alloc()));
         b.impl_bounds(tys, env, v, &[entry], sized, &mut preds)?;
         out.push(AliasOpaque { key: opaque_key(alias, j), index: ALIAS_OPAQUE | j, preds });
@@ -191,7 +191,7 @@ pub fn defining_fn<'n, S: NamesSource<'n>>(definers: &Definers<'_>, names: S, al
             crates.len() - 1
         }
     };
-    let rows = crates[at].1.as_ref().map_err(|miss| *miss)?;
+    let rows = crates.get(at).ok_or(DefinerMiss::NoCrate)?.1.as_ref().map_err(|miss| *miss)?;
     rows.iter().find(|row| row.0 == alias).map(|row| row.1).ok_or(DefinerMiss::NoDefiner)
 }
 
@@ -224,10 +224,10 @@ fn crate_definers<'n, 'a, S: NamesSource<'n>>(names: S, krate: usize, alloc: All
         }
         let Some(it) = names.text_of(key) else { return };
         for path in define_opaque_paths(it.text) {
-            if let Some(ty) = named_type(names, module, path)
-                && !rows.iter().any(|row| row.0 == ty)
-            {
-                rows.push((ty, key));
+            if let Some(ty) = named_type(names, module, path) {
+                if !rows.iter().any(|row| row.0 == ty) {
+                    rows.push((ty, key));
+                }
             }
         }
     });
@@ -247,14 +247,14 @@ fn named_type<'n, S: NamesSource<'n>>(names: S, module: LibKey, path: &str) -> O
     let absolute = path.starts_with("::");
     let mut held: [&str; MOST_SEGMENTS] = [""; MOST_SEGMENTS];
     let mut len = 0usize;
-    for s in path.split("::").map(str::trim).filter(|s| !s.is_empty()) {
+    for s in path.split("::").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         if len == MOST_SEGMENTS || s.contains(['<', '>', '$', ' ']) || (len > 0 && matches!(s, "crate" | "self")) {
             return None;
         }
-        held[len] = s;
+        *held.get_mut(len)? = s;
         len += 1;
     }
-    let segments = &held[..len];
+    let segments = held.get(..len)?;
     let (kind, rest) = match *segments.first()? {
         _ if absolute => (PathKind::Abs, 0),
         "crate" => (PathKind::Crate, 1),
@@ -265,7 +265,7 @@ fn named_type<'n, S: NamesSource<'n>>(names: S, module: LibKey, path: &str) -> O
         }
         _ => (PathKind::Plain, 0),
     };
-    let tail = &segments[rest..];
+    let tail = segments.get(rest..)?;
     if tail.is_empty() {
         return None;
     }
@@ -291,14 +291,13 @@ fn define_opaque_paths(text: &str) -> impl Iterator<Item = &str> {
             }
             let at = from + text.get(from..)?.find(NAME)?;
             from = at + NAME.len();
-            let before = text[..at].trim_end();
-            let after = text[from..].trim_start();
-            if !before.ends_with('[') || !before[..before.len() - 1].trim_end().ends_with('#') || !after.starts_with('(') {
+            let Some(before) = text.get(..at)?.trim_end().strip_suffix('[') else { continue };
+            if !before.trim_end().ends_with('#') {
                 continue;
             }
-            let inner = &after[1..];
-            let Some(close) = inner.find(')') else { return None };
-            args = Some(inner[..close].split(','));
+            let Some(inner) = text.get(from..)?.trim_start().strip_prefix('(') else { continue };
+            let (paths, _) = inner.split_once(')')?;
+            args = Some(paths.split(','));
         }
     })
 }

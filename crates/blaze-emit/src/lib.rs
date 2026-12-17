@@ -106,7 +106,8 @@
 //! strengthening). A single-thread fence (`compiler_fence`) is no instruction: this tier
 //! keeps every memory access in program order (each is its own instruction, nothing is
 //! cached in a register across one), so there is nothing for it to order. Sizes 8, 16, 32
-//! and 64 bits (and `ptr`); an atomic of an `i1` is refused.
+//! and 64 bits (and `ptr`) use the table above. An `i1` occupies the low bit of a byte,
+//! reads ignore padding and writes clear it. Its RMW and cmpxchg always use exclusive loops.
 //!
 //! An atomic of an `i128` (pass/atomic.rs `atomic_wide`) is one exclusive-pair loop
 //! (`ld{a}xp; ..; st{l}xp; cbnz`) for `atomic_load` (the pair stored back: Armv8.0's
@@ -178,6 +179,7 @@
 //! guess.
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![feature(allocator_api, custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
 // quad_run_tests.rs calls emitted `f128` functions and names the routines' `f128` signatures.
@@ -191,49 +193,119 @@ use core::fmt;
 
 use blaze_lir::{Op, Verified};
 
-/// Scratch storage paired with the allocator that must release it on every exit.
-struct ScratchVecGuard<'a, T>(blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>);
+pub use blaze_cfg_layout::layout;
+pub use blaze_cfg_layout::layout as cfg_layout;
+pub use blaze_ra::{mra, mra_chordal, mra_fast};
+use blaze_ra::{ScratchVecGuard, guard_scratch, scratch_vec};
 
-impl<T> core::ops::Deref for ScratchVecGuard<'_, T> {
-    type Target = blaze_own::cap::Vec<T>;
+use blaze_enc_a64::{enc, enc_probe, enc_tls};
 
-    fn deref(&self) -> &Self::Target {
-        &self.0
+/// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
+pub mod aarch64_spectre {
+    use blaze_lir::tenant_cert::SpectrePolicy;
+    use blaze_own::{Alloc, cap};
+
+    pub use blaze_enc_a64::aarch64_spectre::{
+        BTI_C, BTI_J, BTI_JC, COND_HS, COND_LO, CSDB, MSR_SSBS_0, MSR_SSBS_1, SB,
+        SFI_SLICE_BASE_REG, SFI_SLICE_LEN_REG, SFI_SLICE_MASK_REG, SpectreMitigationMode,
+        UxtwAccessWidth, emit_and_mask_pht_load, emit_and_mask_pht_store, emit_tenant_load,
+        emit_tenant_store, emit_uxtw_load, emit_uxtw_store, encode_and_mask_pht_load,
+        encode_and_mask_pht_store, encode_and_mask_x, encode_b_cond, encode_cmp_slice_len,
+        encode_csel_x, encode_ldr_reg64_base, encode_ldr_uxtw_base, encode_ldr_uxtw_base_sized,
+        encode_ldur_base, encode_str_reg64_base, encode_str_uxtw_base, encode_str_uxtw_base_sized,
+        encode_stur_base, push_word,
+    };
+
+    /// Emits the indirect-call landing pad for slot-table targets under `policy`.
+    ///
+    /// - `Off`: 0 bytes.
+    /// - `Slh` / `Strict`: `BTI c` (`0xD503_245F`).
+    pub fn emit_indirect_target_pad(code: &mut cap::Vec<u8>, policy: SpectrePolicy) -> usize
+    using alloc: Alloc<'_> {
+        match policy {
+            SpectrePolicy::Off => 0,
+            SpectrePolicy::Slh | SpectrePolicy::Strict => {
+                push_word(code, BTI_C);
+                4
+            }
+        }
     }
-}
 
-impl<T> core::ops::DerefMut for ScratchVecGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+    /// Emits the tenant entry speculation barrier sequence under `policy`.
+    ///
+    /// - `Off`: 0 bytes (100% zero overhead).
+    /// - `Slh`: `BTI c; SB` (8 bytes).
+    /// - `Strict`: `BTI c; MSR SSBS, #0; SB` (12 bytes).
+    pub fn emit_tenant_entry_barrier(code: &mut cap::Vec<u8>, policy: SpectrePolicy) -> usize
+    using alloc: Alloc<'_> {
+        match policy {
+            SpectrePolicy::Off => 0,
+            SpectrePolicy::Slh => {
+                push_word(code, BTI_C);
+                push_word(code, SB);
+                8
+            }
+            SpectrePolicy::Strict => {
+                push_word(code, BTI_C);
+                push_word(code, MSR_SSBS_0);
+                push_word(code, SB);
+                12
+            }
+        }
     }
-}
 
-impl<T> ScratchVecGuard<'_, T> {
-    fn into_vec(mut self) -> blaze_own::cap::Vec<T> {
-        blaze_own::replace_linear(&mut self.0, blaze_own::cap::Vec::new())
+    /// Emits the tenant exit speculation barrier sequence under `policy`.
+    ///
+    /// - `Off` / `Slh`: 0 bytes.
+    /// - `Strict`: `MSR SSBS, #1; SB` (8 bytes).
+    pub fn emit_tenant_exit_barrier(code: &mut cap::Vec<u8>, policy: SpectrePolicy) -> usize
+    using alloc: Alloc<'_> {
+        match policy {
+            SpectrePolicy::Off | SpectrePolicy::Slh => 0,
+            SpectrePolicy::Strict => {
+                push_word(code, MSR_SSBS_1);
+                push_word(code, SB);
+                8
+            }
+        }
     }
-}
 
-impl<T> Drop for ScratchVecGuard<'_, T> {
-    fn drop(&mut self) {
-        with alloc = self.1 { self.0.clear_and_free(); }
+    /// Emits a Spectre v1 Speculative Load Hardening branchless clamp (`CSEL Xd, Xn, Xm, cond; CSDB`)
+    /// under `policy`.
+    ///
+    /// - `Off`: emits plain `CSEL` only (4 bytes, zero barrier cost) or 0 barrier bytes.
+    /// - `Slh` / `Strict`: emits `CSEL Xd, Xn, Xm, cond` immediately followed by `CSDB` (8 bytes),
+    ///   guaranteeing speculative execution cannot consume an unclamped out-of-bounds index/pointer.
+    pub fn emit_slh_csel_barrier(
+        code: &mut cap::Vec<u8>,
+        policy: SpectrePolicy,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        cond: u8,
+    ) -> usize using alloc: Alloc<'_> {
+        push_word(code, encode_csel_x(rd, rn, rm, cond));
+        4 + emit_csdb_if_enabled(code, policy)
     }
-}
 
-fn guard_scratch<'a, T>(
-    #[blaze::consumes] vec: blaze_own::cap::Vec<T>,
-    alloc: blaze_own::Alloc<'a>,
-) -> ScratchVecGuard<'a, T> {
-    ScratchVecGuard(vec, alloc)
+    /// Emits a standalone `CSDB` barrier after an already-emitted `CSEL` instruction under `policy`.
+    ///
+    /// - `Off`: 0 bytes (100% zero overhead).
+    /// - `Slh` / `Strict`: `CSDB` (`0xD503_229F`, 4 bytes).
+    pub fn emit_csdb_if_enabled(code: &mut cap::Vec<u8>, policy: SpectrePolicy) -> usize
+    using alloc: Alloc<'_> {
+        match policy {
+            SpectrePolicy::Off => 0,
+            SpectrePolicy::Slh | SpectrePolicy::Strict => {
+                push_word(code, CSDB);
+                4
+            }
+        }
+    }
 }
 
 /// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).
-/// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
-pub mod aarch64_spectre;
 mod asm;
-mod enc;
-mod enc_probe;
-mod enc_tls;
 mod pass;
 mod record;
 mod record_check;
@@ -243,6 +315,7 @@ mod routines;
 mod scalar;
 /// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
+pub mod lower_shared;
 pub mod opt;
 pub mod tpde_a64;
 mod tpde_x64;
@@ -252,6 +325,7 @@ pub mod verified_isel;
 pub(crate) const POLL_PAGE: &str = "blaze_poll_page";
 pub use blaze_tier::{Arch, Machine};
 pub use opt::{
+    mfunc,
     CallMode, Covers, EmitProfile, InternalFastRole, MidendPass, NotCovered, OptTier,
     OptTierEmissionStats, RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice,
     SfiEmitConfig, Optimizer, OptRecordAbiOpts, OptRecordMade,
@@ -275,6 +349,50 @@ pub use verified_isel::{
 };
 
 #[cfg(test)]
+mod test_support {
+    use core::fmt::Debug;
+
+    #[track_caller]
+    pub(crate) fn must_ok<T, E: Debug>(value: Result<T, E>) -> T {
+        must_ok_msg(value, "expected Ok")
+    }
+
+    #[track_caller]
+    pub(crate) fn must_ok_msg<T, E: Debug>(value: Result<T, E>, message: &str) -> T {
+        match value {
+            Ok(inner) => inner,
+            Err(error) => panic!("{message}: {error:?}"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn must_some<T>(value: Option<T>) -> T {
+        must_some_msg(value, "expected Some")
+    }
+
+    #[track_caller]
+    pub(crate) fn must_some_msg<T>(value: Option<T>, message: &str) -> T {
+        match value {
+            Some(inner) => inner,
+            None => panic!("{message}"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn must_err<T, E>(value: Result<T, E>) -> E {
+        must_err_msg(value, "expected Err")
+    }
+
+    #[track_caller]
+    pub(crate) fn must_err_msg<T, E>(value: Result<T, E>, message: &str) -> E {
+        match value {
+            Err(error) => error,
+            Ok(_) => panic!("{message}"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "sfi"))]
 mod instruction_meter_tests;
@@ -289,6 +407,8 @@ mod reloc_tests;
 
 #[cfg(test)]
 mod enc_tests;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod sme2_exec_tests;
 
 #[cfg(test)]
 mod int_tests;
@@ -318,9 +438,6 @@ mod tls_tests;
 
 #[cfg(test)]
 mod tls_index_tests;
-
-#[cfg(test)]
-mod enc_tls_tests;
 
 #[cfg(test)]
 mod probe_tests;
@@ -565,6 +682,7 @@ pub struct PositionFix {
 /// One function's machine code.
 pub struct Code<A: Allocator> {
     pub bytes: Vec<u8, A>,
+    /// One per literal word, in order. Placement sets each fixup's `at` offset.
     pub fixups: Vec<Fixup, A>,
     /// Absolute address words placement fills (after the fixups, in any order).
     pub relocs: Vec<Reloc, A>,
@@ -734,6 +852,7 @@ pub(crate) fn emit_reaching<A: Allocator>(
     out.fixups.clear();
     out.relocs.clear();
     out.positions.clear();
+    record::check_arch(isa.arch)?;
     // The pass takes legalized LIR in both forms (record.rs `emit_record_up_to` does the same
     // with the caller's routines): a function holding a vector, `f16` or `f128` value is made
     // scalar on a copy first, in the caller's `scratch` (where the pass keeps its own rows too).
@@ -745,12 +864,12 @@ pub(crate) fn emit_reaching<A: Allocator>(
         Some(owned) => owned.view(),
     };
     // The pass's own rows (the pending short fields, the islands' copies) in the same scratch.
-    pass::run(func, via, isa, inline_most, &mut out.bytes, &mut out.fixups, &mut out.relocs, &mut out.positions, None, reach, scratch)?;
+    pass::run(func, via, isa, inline_most, out, None, reach, scratch)?;
     // What the code asks of its placement: the most any of its data rows asks (each is placed
     // at a multiple of its own alignment from the code's first byte), at least 16. Over every
     // row rather than the placed ones: a row the code never reaches only over-aligns it.
     // A row past a page was refused by the pass if placed, and is capped if not.
     let page = blaze_code::record::MOST_PART_ALIGN;
-    out.align = func.datas.iter().fold(CODE_ALIGN, |most, d| most.max(d.align.min(u32::from(page)) as u8));
+    out.align = func.datas.iter().fold(CODE_ALIGN, |most, d| most.max(scalar::u8_or_max(d.align).min(page)));
     Ok(called)
 }

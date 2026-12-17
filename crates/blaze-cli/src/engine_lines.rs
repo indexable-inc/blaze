@@ -398,7 +398,15 @@ impl<'a> Lines<'a> {
     pub(crate) fn note(&mut self, name: Name, class: Class, words: &[u8]) {
         let block = self.block(name);
         block.push(NOTE);
-        block.push(class as u8);
+        block.push(match class {
+            Class::Failure => 0,
+            Class::Unchecked => 1,
+            Class::Waited => 2,
+            Class::Head => 3,
+            Class::Told => 4,
+            Class::Borrows => 5,
+            Class::Outside => 6,
+        });
         word(block, len_of(words));
         block.extend_from_slice(words);
     }
@@ -421,7 +429,7 @@ impl<'a> Lines<'a> {
     pub(crate) fn view(&mut self, name: Name, base: Name, at: u32, units: &[ViewUnit<'_>]) {
         let block = self.block(name);
         block.push(VIEW);
-        block.push(base.kind as u8);
+        block.push(base.kind.wire_byte());
         block.extend_from_slice(&base.subject.0);
         word(block, at);
         word(block, u32::try_from(units.len()).unwrap_or(u32::MAX));
@@ -472,9 +480,8 @@ impl<'a> Lines<'a> {
         while reader.at < entries.len() {
             let from = reader.at;
             let is_told = matches!(entry(&mut reader)?, Entry::Note { class: Class::Told, .. });
-            if is_told == told
-                && let Some(slice) = entries.get(from..reader.at)
-            {
+            if is_told == told {
+                let slice = entries.get(from..reader.at).ok_or(LinesError::at(from, "invalid note range"))?;
                 self.block(name).extend_from_slice(slice);
             }
         }
@@ -507,9 +514,8 @@ impl<'a> Lines<'a> {
         while reader.at < entries.len() {
             let from = reader.at;
             let is_rule = matches!(entry(&mut reader)?, Entry::Finding { rule: r, .. } if predicate(r));
-            if is_rule == matching
-                && let Some(slice) = entries.get(from..reader.at)
-            {
+            if is_rule == matching {
+                let slice = entries.get(from..reader.at).ok_or(LinesError::at(from, "invalid finding range"))?;
                 self.block(name).extend_from_slice(slice);
             }
         }
@@ -563,7 +569,7 @@ impl<'a> Lines<'a> {
         word(&mut out, u32::try_from(self.blocks.len()).unwrap_or(u32::MAX));
         for (name, block) in self.blocks.iter() {
             let bytes = block.as_slice();
-            out.push(name.kind as u8);
+            out.push(name.kind.wire_byte());
             out.extend_from_slice(&name.subject.0);
             word(&mut out, len_of(bytes));
             out.extend_from_slice(bytes);
@@ -635,7 +641,9 @@ impl<'m> Last<'m, '_> {
                         .map_err(|_| LinesError::at(reader.at, "a body's refusal note is not UTF-8"));
                 }
                 Entry::Noted { finding } => return Ok(Some(Refusal::Finding(finding))),
-                _ => {}
+                Entry::Note { class: Class::Waited | Class::Head | Class::Told | Class::Outside, .. }
+                | Entry::Finding { .. } | Entry::Placed { .. } | Entry::PlacedTokens { .. }
+                | Entry::PlacedOwn { .. } | Entry::View(_) => {}
             }
         }
         Ok(None)
@@ -710,7 +718,7 @@ impl<'m> Reader<'m> {
 
     fn sized(&mut self, what: &'static str) -> Result<&'m [u8], LinesError> {
         let len = self.read_u32(what)?;
-        self.take(len as usize, what)
+        self.take(usize::try_from(len).map_err(|_| LinesError::at(self.at, what))?, what)
     }
 }
 
@@ -738,9 +746,12 @@ fn entry<'m>(reader: &mut Reader<'m>) -> Result<Entry<'m>, LinesError> {
             let end = reader.read_u32("a finding's end")?;
             let path = match reader.read_u32("a finding's path length")? {
                 NO_PATH => None,
-                len => Some(reader.take(len as usize, "a finding's path")?),
+                len => {
+                    let size = usize::try_from(len).map_err(|_| LinesError::at(reader.at, "oversized finding path"))?;
+                    Some(reader.take(size, "a finding's path")?)
+                }
             };
-            if path.is_some_and(|path| core::str::from_utf8(path).is_err()) {
+            if path.map_or(false, |path| core::str::from_utf8(path).is_err()) {
                 return Err(LinesError::at(reader.at, "a finding's path is not UTF-8"));
             }
             let words = reader.sized("a finding's words")?;
@@ -895,7 +906,7 @@ fn decode_raw<'m, 'a>(bytes: &'m [u8], alloc: SharedAlloc<'a>) -> Result<Last<'m
         let mut subject = [0; 32];
         subject.copy_from_slice(reader.take(32, "a block's subject")?);
         let name = Name::new(kind, ContentId(subject));
-        if blocks.last().is_some_and(|(last, _)| *last >= name) {
+        if blocks.last().map_or(false, |(last, _)| *last >= name) {
             return Err(LinesError::at(at, "the blocks are not sorted by name, one each"));
         }
         let block = reader.sized("a block's entries")?;
@@ -955,7 +966,9 @@ pub(crate) fn not_checked_whole(block: &[u8]) -> Result<bool, LinesError> {
                     return Ok(true);
                 }
             }
-            _ => {}
+            Entry::Note { class: Class::Borrows | Class::Head | Class::Told | Class::Outside, .. }
+            | Entry::Finding { .. } | Entry::Placed { .. } | Entry::PlacedTokens { .. }
+            | Entry::PlacedOwn { .. } | Entry::View(_) => {}
         }
     }
     Ok(false)
@@ -1036,12 +1049,14 @@ impl Tail {
     /// stand is not read.
     pub(crate) fn lines_line<'f>(&self, frame: &'f Frame) -> bstd::mem::String<&'f Frame> {
         let Self { placing, replayed, .. } = *self;
-        bstd::mem::format_in!(
+        blaze_own::text::format(
             frame,
-            "lines: files rendered {} (drawn {}), replayed {replayed}, lexed {} (floor: R = the files whose text or findings moved; L <= R) (engine_lines.rs `Tail`)",
-            placing.placed,
-            placing.drawn,
-            placing.lexed,
+            core::format_args!(
+                "lines: files rendered {} (drawn {}), replayed {replayed}, lexed {} (floor: R = the files whose text or findings moved; L <= R) (engine_lines.rs `Tail`)",
+                placing.placed,
+                placing.drawn,
+                placing.lexed,
+            ),
         )
     }
 
@@ -1051,17 +1066,20 @@ impl Tail {
         let held = self.held;
         let floor = held.floor();
         // The ratio in hundredths: no float in a record's words.
-        let ratio = (held.peak as u128).saturating_mul(100).checked_div(floor as u128).unwrap_or(0);
-        let mut line = bstd::mem::format_in!(
+        use bstd::int::Int as _;
+        let ratio = held.peak.widen_to::<u128>().saturating_mul(100).checked_div(floor.widen_to::<u128>()).unwrap_or(0);
+        let mut line = blaze_own::text::format(
             frame,
-            "tail: peak {} bytes (floor {floor}; ratio {}.{:02}): one file's work {} (its text {}), one line {}; listing {} bytes for {findings} finding(s) (engine_lines.rs `Tail`)",
-            held.peak,
-            ratio / 100,
-            ratio % 100,
-            held.file,
-            held.text,
-            held.line,
-            self.listing,
+            core::format_args!(
+                "tail: peak {} bytes (floor {floor}; ratio {}.{:02}): one file's work {} (its text {}), one line {}; listing {} bytes for {findings} finding(s) (engine_lines.rs `Tail`)",
+                held.peak,
+                ratio / 100,
+                ratio % 100,
+                held.file,
+                held.text,
+                held.line,
+                self.listing,
+            ),
         );
         // The files' line on its own line, under the tail's ([`Tail::lines_line`]).
         line.push_str("\n");
@@ -1213,7 +1231,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     let mut runs: Vec<(Option<&'f str>, usize, usize), &Frame> = Vec::new_in(&scratch_frame);
     let mut seen: blaze_own::BTreeMap<Seen<'f>, usize, &Frame> = blaze_own::BTreeMap::new_in(&scratch_frame);
     // The waiters, and the failures' own words by task: what a waiter's cause line names.
-    let mut waits: Vec<crate::not_checked::waited::Wait<'f>, &'f Frame> = Vec::new_in(frame);
+    let mut waits = with alloc = frame.arena().alloc() { crate::guarded::Scratch::new() };
     let mut failed: blaze_own::BTreeMap<Name, &'f str, &Frame> = blaze_own::BTreeMap::new_in(&scratch_frame);
     // The noted findings of a `Kind::Grouped` rule (a body under a refused call or the plan's
     // refusal), printed a line a cause key ([`grouped_lines`]) unless `--each`.
@@ -1235,7 +1253,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     let mut unchecked_bodies: blaze_own::BTreeSet<Name, &Frame> = blaze_own::BTreeSet::new_in(&scratch_frame);
     let mut borrows_bodies: blaze_own::BTreeSet<Name, &Frame> = blaze_own::BTreeSet::new_in(&scratch_frame);
     fn first_of_body(bodies: &mut blaze_own::BTreeSet<Name, &Frame>, view: Option<RowView<'_>>) -> bool {
-        view.is_none_or(|at| bodies.insert(at.base))
+        view.map_or(true, |at| bodies.insert(at.base))
     }
     for (name, block) in blocks {
         let mut reader = Reader { bytes: block, at: 0 };
@@ -1254,11 +1272,12 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
             // A note of a row at a view that another row of its body said already: said once
             // (the fold, [`ViewFold`]).
             if VF::FOLDS
-                && matches!(parsed, Entry::Noted { .. } | Entry::Note { .. })
-                && let Some(at) = view
-                && !said_once.insert((at.base, &block[from..reader.at]))
-            {
-                continue;
+                && matches!(parsed, Entry::Noted { .. } | Entry::Note { .. }) {
+                if let Some(at) = view {
+                    if !said_once.insert((at.base, &block[from..reader.at])) {
+                        continue;
+                    }
+                }
             }
             // A finding's rule, range and message, and where it is drawn: its file, its place and
             // the words drawn (the message but for its place pieces).
@@ -1338,7 +1357,9 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
                             tally.failures += 1;
                             tally.waited += 1;
                             let (on, label) = crate::not_checked::waited::read(words.as_bytes())?;
-                            waits.push(crate::not_checked::waited::Wait { name, on, label: work::held_str(label, frame), file: None });
+                            with alloc = frame.arena().alloc() {
+                                waits.push(crate::not_checked::waited::Wait { name, on, label: work::held_str(label, frame), file: None });
+                            }
                         }
                         // Printed grouped by reason (engine_head_notes.rs `print_grouped`).
                         Class::Head => tally.heads += 1,
@@ -1400,20 +1421,21 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
             };
             let inside = match place {
                 print::Place::Tokens(_, _, at) => at.inside,
-                _ => None,
+                print::Place::Chain(..) | print::Place::At(_) | print::Place::Counted | print::Place::Own(..) => None,
             };
             // Unfolded (the control), a row at a view is its own line.
             let row = match (VF::FOLDS, view) {
                 (false, Some(_)) => Some(name),
-                _ => None,
+                (true, Some(_)) | (true, None) | (false, None) => None,
             };
             let what = Seen { path, at_item, rule, start, end, inside, words: kept, row };
             if let Some(&first) = seen.get(&what) {
                 if let Some(row_view) = view {
                     held_by.push((first, row_view.base, row_view.at));
                 }
-                if prints[first].name != name && !prints[first].also.contains(&name) {
-                    prints[first].also.push(name);
+                let prior = prints.get_mut(first).ok_or(CliError::Text { what: "missing first occurrence of a finding" })?;
+                if prior.name != name && !prior.also.contains(&name) {
+                    prior.also.push(name);
                 }
                 continue;
             }
@@ -1425,7 +1447,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
             wanted.push(print::Wanted { path, place, words: kept });
             match runs.last_mut() {
                 Some(run) if run.0 == path && run.2 == at => run.2 = at + 1,
-                _ => runs.push((path, at, at + 1)),
+                Some(_) | None => runs.push((path, at, at + 1)),
             }
         }
     }
@@ -1434,25 +1456,29 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     // (two bodies' equal findings in one item) names none: no one view is its. Unfolded (the
     // control), each row's line stands alone and names nothing.
     held_by.sort_unstable();
-    for one in held_by.chunk_by(|a, b| a.0 == b.0).filter(|_| VF::FOLDS) {
-        let (print_at, base, _) = one[0];
+    for one in crate::adjacent_runs(&held_by, |a, b| a.0 == b.0).filter(|_| VF::FOLDS) {
+        let Some(&(print_at, base, _)) = one.first() else { continue };
         let Some(view) = views_of.get(&base).copied() else { continue };
         if one.iter().any(|row| row.1 != base) {
             continue;
         }
-        let mut held: Vec<bool, &'f Frame> = Vec::new_in(frame);
-        held.resize(view.units as usize, false);
+        let unit_count = usize::try_from(view.units).map_err(|_| CliError::Text { what: "oversized view unit count" })?;
+        let erased = blaze_own::Erased::new(frame);
+        let mut held = with alloc = erased.handle() {
+            let mut held = crate::guarded::Scratch::new();
+            held.resize(unit_count, false);
+            held
+        };
         for row in one.iter() {
-            if let Some(flag) = held.get_mut(row.2 as usize) {
-                *flag = true;
-            }
+            let at = usize::try_from(row.2).map_err(|_| CliError::Text { what: "oversized view unit index" })?;
+            *held.get_mut(at).ok_or_else(|| CliError::Text { what: "inconsistent view unit count" })? = true;
         }
         if held.iter().all(|flag| *flag) {
             continue;
         }
         let Some(wanted_one) = wanted.get_mut(print_at) else { continue };
         let message = core::str::from_utf8(wanted_one.words).map_err(|_| CliError::Text { what: "a finding's message is not UTF-8" })?;
-        let mut words = blaze_own::format_in!(frame, "{message}");
+        let mut words = blaze_own::text::format(frame, core::format_args!("{message}"));
         view_words(&view, &held, &mut words);
         wanted_one.words = work::held_str(words.as_str(), frame).as_bytes();
     }
@@ -1460,6 +1486,9 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     // one file's findings of two bodies could be two runs with another file's between; each
     // file is one run now, the fileless first, a file's in the order they came (the printer
     // then draws a run by place: [`by_place`]).
+    if prints.len() != wanted.len() {
+        return Err(CliError::Text { what: "finding and placement counts differ" });
+    }
     by_file(&mut prints, &mut wanted, &mut runs, &scratch_frame);
     let mut scratch = print::Scratch::new(work::Sizes::USUAL.scratch)?;
     // Where the bodies' own notes are, before the findings.
@@ -1486,13 +1515,20 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
 /// place, cycle by cycle (no second list of the project's findings).
 fn by_file<'f>(prints: &mut [Print<'_>], wanted: &mut [print::Wanted<'f>], runs: &mut Vec<(Option<&'f str>, usize, usize), &Frame>, scratch: &Frame) {
     let n = prints.len();
-    let mut order: Vec<usize, &Frame> = Vec::with_capacity_in(n, scratch);
-    order.extend(0..n);
+    let erased = blaze_own::Erased::new(scratch);
+    let mut order = with alloc = erased.handle() {
+        let mut order = crate::guarded::Scratch::with_capacity(n);
+        order.extend_from_iter(0..n);
+        order
+    };
     // Unique keys: in place, no buffer (the stable sort's is the ambient heap's).
     order.sort_unstable_by_key(|&i| (wanted[i].path, i));
     // Position `k` takes the finding at `order[k]`: each cycle of the permutation by swaps.
-    let mut moved: Vec<bool, &Frame> = Vec::with_capacity_in(n, scratch);
-    moved.resize(n, false);
+    let mut moved = with alloc = erased.handle() {
+        let mut moved = crate::guarded::Scratch::new();
+        moved.resize(n, false);
+        moved
+    };
     for start in 0..n {
         if moved[start] {
             continue;
@@ -1513,7 +1549,7 @@ fn by_file<'f>(prints: &mut [Print<'_>], wanted: &mut [print::Wanted<'f>], runs:
     for (at, one) in wanted.iter().enumerate() {
         match runs.last_mut() {
             Some(run) if run.0 == one.path => run.2 = at + 1,
-            _ => runs.push((one.path, at, at + 1)),
+            Some(_) | None => runs.push((one.path, at, at + 1)),
         }
     }
 }
@@ -1528,7 +1564,7 @@ fn by_place(run: &mut [crate::fix::Listed<'_>]) {
 
 /// A noted finding's words, as `--each` says it, in the frame.
 fn said<'f>(finding: &blaze_report::finding::Finding<'_>, frame: &'f Frame) -> Result<&'f str, CliError> {
-    let mut words = bstd::mem::format_in!(frame, "");
+    let mut words = blaze_own::text::format(frame, core::format_args!(""));
     finding.words(&mut words).map_err(|_| CliError::Text { what: "a noted finding's words could not be said (engine_lines.rs `said`)" })?;
     Ok(work::held_str(words.as_str(), frame))
 }
@@ -1563,7 +1599,7 @@ impl fmt::Display for Refusal<'_> {
 fn grouped_lines<'f>(cx: &Cx, grouped: &mut Vec<blaze_report::finding::Finding<'f>, &'f Frame>, shown: &mut print::Shown<'f>, frame: &'f Frame, out: &impl print::RenderOutput) -> Result<(), CliError> {
     blaze_report::query::sort(&mut grouped[..]);
     for group in blaze_report::query::groups(&grouped[..]) {
-        let mut words = bstd::mem::format_in!(frame, "");
+        let mut words = blaze_own::text::format(frame, core::format_args!(""));
         group.line(&mut words).map_err(|_| CliError::Text { what: "a not-checked line's words (engine_lines.rs `grouped_lines`)" })?;
         print::note(cx, words.as_str(), shown, frame, out)?;
     }
@@ -1576,7 +1612,7 @@ fn grouped_lines<'f>(cx: &Cx, grouped: &mut Vec<blaze_report::finding::Finding<'
 /// with no block, or the machine's own) is named by its task. Causes in name order (rule 25).
 fn waited_lines<'f>(
     cx: &Cx,
-    waits: &mut Vec<crate::not_checked::waited::Wait<'f>, &'f Frame>,
+    waits: &mut blaze_own::cap::Vec<crate::not_checked::waited::Wait<'f>>,
     failed: &blaze_own::BTreeMap<Name, &'f str, &Frame>,
     shown: &mut print::Shown<'f>,
     scratch: &mut print::Scratch,
@@ -1605,18 +1641,18 @@ fn waited_groups_lines<'f>(
         shown.behind.add(group.items);
         print::note_from(cx, shown, frame, out, || {
             let mut h = blaze_ids::Hasher::new("blaze-cli rendered wait group 1");
-            h.update(&[group.cause.kind as u8]).update(&group.cause.subject.0)
+            h.update(&[group.cause.kind.wire_byte()]).update(&group.cause.subject.0)
                 .opt_part(reason.map(str::as_bytes)).update(&group.tasks.to_le_bytes())
-                .update(&group.items.to_le_bytes()).update(&(group.files.len() as u64).to_le_bytes())
-                .update(&(group.crates.len() as u64).to_le_bytes());
+                .update(&group.items.to_le_bytes()).update(&bstd::int::Cast::<usize, u64>::widen(group.files.len()).to_le_bytes())
+                .update(&bstd::int::Cast::<usize, u64>::widen(group.crates.len()).to_le_bytes());
             for name in group.crates.iter().take(crate::not_checked::CRATES_SHOWN) {
                 h.part(name.as_bytes());
             }
             h.finish()
         }, || {
             let mut words = match reason {
-                Some(reason) => bstd::mem::format_in!(one, "{} task(s) not run: each waits on a task that failed: {reason}", group.tasks),
-                None => bstd::mem::format_in!(one, "{} task(s) not run: each waits on `{}`, which failed (its failure is not among these lines)", group.tasks, group.cause),
+                Some(reason) => blaze_own::text::format(one, core::format_args!("{} task(s) not run: each waits on a task that failed: {reason}", group.tasks)),
+                None => blaze_own::text::format(one, core::format_args!("{} task(s) not run: each waits on `{}`, which failed (its failure is not among these lines)", group.tasks, group.cause)),
             };
             if !group.crates.is_empty() {
                 words.push_str("; ");
@@ -1688,7 +1724,7 @@ impl<'f> Sources<'f> {
             candidates.insert(path);
             if let Some(stem) = crate::sweep::module_slot_stem(path) {
                 candidates.insert(stem);
-                let slot = bstd::mem::format_in!(self.frame, "{stem}.rs");
+                let slot = blaze_own::text::format(self.frame, core::format_args!("{stem}.rs"));
                 candidates.insert(work::held_str(slot.as_str(), self.frame));
             }
         }
@@ -1711,10 +1747,10 @@ impl<'f> Sources<'f> {
             if row.flags & (ABSENT | BOTH | crate::sweep::ROOT_MARKS) != 0 {
                 continue;
             }
-            let physical = (row.flags & (AT_MOD_RS | AT_BL) != 0).then(|| crate::sweep::real_path(slot, row.flags, self.frame));
-            let path = match &physical {
-                None => slot,
-                Some(bytes) => core::str::from_utf8(bytes).map_err(|_| CliError::Text { what: "a rendered answer's module path is not UTF-8" })?,
+            let path = if row.flags & (AT_MOD_RS | AT_BL) != 0 {
+                crate::sweep::real_path(slot, row.flags, self.frame)
+            } else {
+                slot
             };
             if let Some((name, expected)) = files.get_key_value(path) {
                 if *expected != row.id {
@@ -1890,8 +1926,8 @@ impl<'m, 'a> Previous<'m, 'a> {
 }
 
 /// `row`'s ids.
-fn ids_of<'i>(ids: &'i [(crate::fix::Id, bool)], row: &FileRow<'_>) -> &'i [(crate::fix::Id, bool)] {
-    &ids[row.ids.0..row.ids.1]
+fn ids_of<'i>(ids: &'i [(crate::fix::Id, bool)], row: &FileRow<'_>) -> Result<&'i [(crate::fix::Id, bool)], CliError> {
+    ids.get(row.ids.0..row.ids.1).ok_or(CliError::Text { what: "stored file section exceeds its id table" })
 }
 
 impl<'m> Rendered<'m> {
@@ -1971,11 +2007,12 @@ impl<'m> Rendered<'m> {
             let at = index.at;
             let tag = index.byte("a rendered row's tag")?;
             let key = index.digest("a rendered row's key")?;
-            let len = index.read_u32("a rendered row's length")? as usize;
+            let len = usize::try_from(index.read_u32("a rendered row's length")?)
+                .map_err(|_| LinesError::at(at, "oversized rendered row"))?;
             match tag {
                 ROW_BLOCK => {
                     let block = stream.take(len, "a block outside the rendered stream")?;
-                    if previous.blocks.insert(key, block).is_some_and(|was| was != block) {
+                    if previous.blocks.insert(key, block).map_or(false, |was| was != block) {
                         return Err(LinesError::at(index.at, "two different rendered blocks have the same input key"));
                     }
                 }
@@ -1989,8 +2026,9 @@ impl<'m> Rendered<'m> {
                     let drew = flag(index.byte("a file section's file mark")?, index.at, "a file section's file mark is neither 0 nor 1")?;
                     let mut n = || index.read_u32("a file section's counts");
                     let deltas = Deltas { failures: n()?, errors: n()?, warnings: n()?, notes: n()?, fixable: n()?, types: n()?, borrows: n()? };
-                    let count = index.read_u32("a file section's id count")? as usize;
-                    if count > MOST_BLOCKS || previous.ids.len() + count > MOST_BLOCKS {
+                    let count = usize::try_from(index.read_u32("a file section's id count")?)
+                        .map_err(|_| LinesError::at(at, "oversized file section id count"))?;
+                    if count > MOST_BLOCKS.saturating_sub(previous.ids.len()) {
                         return Err(LinesError::at(index.at, "too many ids in the rendered answer's sections"));
                     }
                     let from = previous.ids.len();
@@ -2036,28 +2074,30 @@ struct Drawn<'a> {
     index: SVec<'a, u8>,
     stream: SVec<'a, u8>,
     rows: usize,
+    section_ids: usize,
     reused: usize,
 }
 
 impl<'a> Drawn<'a> {
     fn new_in(alloc: SharedAlloc<'a>) -> Self {
-        Drawn { index: SVec::new_in(alloc), stream: SVec::new_in(alloc), rows: 0, reused: 0 }
+        Drawn { index: SVec::new_in(alloc), stream: SVec::new_in(alloc), rows: 0, section_ids: 0, reused: 0 }
     }
 
     /// Room for one more row of `bytes` (and `index` bytes of its index row).
-    fn room(&self, bytes: usize, index: usize) -> Result<(), CliError> {
-        if self.rows == MOST_BLOCKS || bytes > MOST_RENDER_BYTES - self.stream.len() || index > MOST_RENDER_BYTES - self.index.len() {
+    fn room(&self, bytes: usize, index: usize) -> Result<u32, CliError> {
+        if self.rows >= MOST_BLOCKS || bytes > MOST_RENDER_BYTES.saturating_sub(self.stream.len())
+            || index > MOST_RENDER_BYTES.saturating_sub(self.index.len()) {
             return Err(CliError::Text { what: "the ordered rendering exceeds the rendered answer's row or byte cap" });
         }
-        Ok(())
+        u32::try_from(bytes).map_err(|_| CliError::Text { what: "a rendered row exceeds 4 GiB" })
     }
 
     /// One drawing's row.
     fn append(&mut self, key: ContentId, bytes: &[u8]) -> Result<(), CliError> {
-        self.room(bytes.len(), 1 + 32 + 4)?;
+        let len = self.room(bytes.len(), 1 + 32 + 4)?;
         self.index.push(ROW_BLOCK);
         self.index.extend_from_slice(&key.0);
-        word(&mut self.index, bytes.len() as u32);
+        word(&mut self.index, len);
         self.stream.extend_from_slice(bytes);
         self.rows += 1;
         Ok(())
@@ -2065,20 +2105,23 @@ impl<'a> Drawn<'a> {
 
     /// One file section's row (module docs at [`RENDER_FORM`]).
     fn append_file(&mut self, key: ContentId, gap: bool, drew: bool, deltas: Deltas, ids: &[(crate::fix::Id, bool)], bytes: &[u8]) -> Result<(), CliError> {
-        let index = 1 + 32 + 4 + 2 + 7 * 4 + 4 + ids.len().saturating_mul(crate::fix::FULL + 2);
-        self.room(bytes.len(), index)?;
-        if ids.len() > MOST_BLOCKS {
-            return Err(CliError::Text { what: "a file section holds more ids than the rendered answer's cap" });
-        }
+        let section_ids = self.section_ids.checked_add(ids.len()).filter(|total| *total <= MOST_BLOCKS)
+            .ok_or_else(|| CliError::Text { what: "too many ids in the rendered answer's sections" })?;
+        let count = u32::try_from(ids.len()).map_err(|_| CliError::Text { what: "too many file section ids" })?;
+        let index = ids.len().checked_mul(crate::fix::FULL + 2)
+            .and_then(|n| n.checked_add(1 + 32 + 4 + 2 + 7 * 4 + 4))
+            .ok_or_else(|| CliError::Text { what: "file section index size overflow" })?;
+        let len = self.room(bytes.len(), index)?;
+        self.section_ids = section_ids;
         self.index.push(ROW_FILE);
         self.index.extend_from_slice(&key.0);
-        word(&mut self.index, bytes.len() as u32);
+        word(&mut self.index, len);
         self.index.push(u8::from(gap));
         self.index.push(u8::from(drew));
         for n in deltas.words() {
             word(&mut self.index, n);
         }
-        word(&mut self.index, ids.len() as u32);
+        word(&mut self.index, count);
         for &(id, fix) in ids {
             let (full, shown) = id.parts();
             self.index.extend_from_slice(&full);
@@ -2170,8 +2213,7 @@ fn texts_of<'f>(rows: &crate::sweep::Rows<'_>, frame: &'f Frame) -> Result<Texts
         if row.flags & (ABSENT | BOTH | ROOT_MARKS) != 0 {
             continue;
         }
-        let physical = crate::sweep::real_path(slot, row.flags, frame);
-        let path = core::str::from_utf8(physical.into_bump_slice()).map_err(|_| CliError::Text { what: "a sweep row's path is not UTF-8" })?;
+        let path = crate::sweep::real_path(slot, row.flags, frame);
         match texts.get(path).copied() {
             None => {
                 texts.insert(path, Some(row.id));
@@ -2235,9 +2277,10 @@ fn next_entry_path<'m>(reader: &mut Reader<'m>) -> Result<Option<&'m str>, Lines
                             // place_pieces refuses with `CliError::Text` alone: its words become
                             // this error's, and the error itself goes to `ignored`.
                             Err(why) => {
-                                let what = match &why {
-                                    CliError::Text { what } => *what,
-                                    _ => "a finding's place pieces are malformed",
+                                let what = if let CliError::Text { what } = &why {
+                                    *what
+                                } else {
+                                    "a finding's place pieces are malformed"
                                 };
                                 bstd::error::ignored(why, Ignore::WordsCarried);
                                 Err(LinesError::at(reader.at, what))
@@ -2331,9 +2374,9 @@ fn section_key(presentation: ContentId, path: &str, text: ContentId, findings: C
 /// `unplaced`, `finding`).
 fn findings_digest(prints: &[Print<'_>], wanted: &[print::Wanted<'_>]) -> ContentId {
     let mut h = blaze_ids::Hasher::new(FINDINGS_DOMAIN);
-    h.update(&(prints.len() as u64).to_le_bytes());
+    h.update(&bstd::int::Cast::<usize, u64>::widen(prints.len()).to_le_bytes());
     for (finding, wanted) in prints.iter().zip(wanted.iter()) {
-        h.update(&[finding.name.kind as u8]).update(&finding.name.subject.0).update(&finding.rule.to_le_bytes())
+        h.update(&[finding.name.kind.wire_byte()]).update(&finding.name.subject.0).update(&finding.rule.to_le_bytes())
             .update(&finding.start.to_le_bytes()).update(&finding.end.to_le_bytes());
         match wanted.place {
             print::Place::At(start) => h.update(&[0]).update(&start.to_le_bytes()),
@@ -2417,7 +2460,7 @@ impl<'p, 'm, 'a, 'f> Sectioned<'p, 'm, 'a, 'f> {
     fn replay(&mut self, key: ContentId, path: &'f str, row: FileRow<'m>, text: ContentId, shown: &mut print::Shown<'f>, out: &Capture<'m, 'a, '_, 'f>) -> Result<(), CliError> {
         // The witness the file's placing would have made: the sweep's digest of its bytes.
         out.sources.observe_id(path, text)?;
-        let ids = ids_of(self.ids, &row);
+        let ids = ids_of(self.ids, &row)?;
         row.deltas.add_to(shown);
         if row.drew {
             shown.file(path);
@@ -2443,13 +2486,15 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
         let mut plans: SVec<'a, Plan<'m, 'f>> = SVec::new_in(alloc);
         let mut read: SSet<'a, &'f str> = SSet::new_in(alloc);
         for &(path, from, past) in runs {
+            let run_prints = prints.get(from..past).ok_or(CliError::Text { what: "file run exceeds its findings" })?;
+            let run_wanted = wanted.get(from..past).ok_or(CliError::Text { what: "file run exceeds its placements" })?;
             let plan = match path {
                 None => Plan::Drawn,
                 Some(path) => match self.texts.and_then(|texts| texts.get(path).copied().flatten()) {
                     None => Plan::Drawn,
-                    Some(_) if prints[from..past].iter().any(print::adds_to_lists) => Plan::Drawn,
+                    Some(_) if run_prints.iter().any(print::adds_to_lists) => Plan::Drawn,
                     Some(text) => {
-                        let key = section_key(self.presentation, path, text, findings_digest(&prints[from..past], &wanted[from..past]));
+                        let key = section_key(self.presentation, path, text, findings_digest(run_prints, run_wanted));
                         match self.files.get(&key) {
                             Some(row) => Plan::Stored { key, path, row: *row, text, at: 0 },
                             None => Plan::Section(key),
@@ -2464,17 +2509,20 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
         }
         // A file read anyway is drawn whole: its stored runs are drawn with it.
         for plan in plans.iter_mut() {
-            if let Plan::Stored { key, path, .. } = *plan
-                && read.contains(path)
-            {
-                *plan = Plan::Section(key);
+            if let Plan::Stored { key, path, .. } = *plan {
+                if read.contains(path) {
+                    *plan = Plan::Section(key);
+                }
             }
         }
         let first = shown.listed.len();
-        print::list_some(cx, root, prints, wanted, scratch, frame, &mut shown.listed, |path, bytes| out.source(path, bytes), |path| path.is_none_or(|path| read.contains(path)))?;
+        print::list_some(cx, root, prints, wanted, scratch, frame, &mut shown.listed, |path, bytes| out.source(path, bytes), |path| path.map_or(true, |path| read.contains(path)))?;
+        if shown.listed.len().checked_sub(first) != Some(prints.len()) {
+            return Err(CliError::Text { what: "listed finding count differs from file runs" });
+        }
         // Each run placed now in its drawing order, as [`Whole`] draws it.
         for &(path, from, past) in runs.iter() {
-            if path.is_none_or(|path| read.contains(path)) {
+            if path.map_or(true, |path| read.contains(path)) {
                 by_place(&mut shown.listed[first + from..first + past]);
             }
         }
@@ -2486,28 +2534,30 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
         for plan in plans.iter_mut() {
             if let Plan::Stored { row, at, .. } = plan {
                 *at = ids.len();
-                for &(id, _) in ids_of(self.ids, row) {
+                for &(id, _) in ids_of(self.ids, row)? {
                     let (full, _) = id.parts();
-                    let shortest = crate::fix::Id::of_parts(full, crate::fix::SHORT as u8).ok_or_else(|| CliError::Text { what: "a stored id is not of the id alphabet (engine_lines.rs BER2)" })?;
+                    let short = u8::try_from(crate::fix::SHORT).map_err(|_| CliError::Text { what: "short id length exceeds one byte" })?;
+                    let shortest = crate::fix::Id::of_parts(full, short).ok_or_else(|| CliError::Text { what: "a stored id is not of the id alphabet (engine_lines.rs BER2)" })?;
                     ids.push(stand_in(shortest));
                 }
             }
         }
         crate::fix::lengths(&mut ids[..], frame);
-        for (at, one) in ids[..listed].iter().enumerate() {
-            shown.listed[first + at].id = one.id;
+        for (entry, one) in shown.listed.iter_mut().skip(first).zip(ids.iter().take(listed)) {
+            entry.id = one.id;
         }
-        for (n, &(path, from, past)) in runs.iter().enumerate() {
+        for (&plan, &(path, from, past)) in plans.iter().zip(runs.iter()) {
             let which = first + from..first + past;
-            match plans[n] {
+            match plan {
                 Plan::Drawn => print::file_findings(cx, root, path, which, shown, scratch, out)?,
                 Plan::Section(key) => {
                     let Some(path) = path else { return Err(CliError::Text { what: "a file section's run has no file (engine_lines.rs `Sectioned`)" }) };
                     self.draw_section(cx, root, key, path, which, scratch, shown, out)?;
                 }
                 Plan::Stored { key, path, row, text, at } => {
-                    let stored = ids_of(self.ids, &row);
-                    let lengths_stand = stored.iter().zip(ids[at..at + stored.len()].iter()).all(|(&(was, _), now)| was == now.id);
+                    let stored = ids_of(self.ids, &row)?;
+                    let today = ids.get(at..).and_then(|tail| tail.get(..stored.len())).ok_or_else(|| print::section_key_missed(path))?;
+                    let lengths_stand = stored.iter().zip(today.iter()).all(|(&(was, _), now)| was == now.id);
                     if lengths_stand && row.gap == print::frame_gap(shown) && !read.contains(path) {
                         self.replay(key, path, row, text, shown, out)?;
                         continue;
@@ -2517,13 +2567,14 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
                     if !read.contains(path) {
                         print::place_listed(cx, root, prints, wanted, scratch, frame, &mut shown.listed[first..], |path, bytes| out.source(path, bytes), |at_path| at_path == Some(path))?;
                         read.insert(path);
-                        for (m, &(of, from, past)) in runs.iter().enumerate() {
+                        for (&plan, &(of, from, past)) in plans.iter().zip(runs.iter()) {
                             if of != Some(path) {
                                 continue;
                             }
-                            let Plan::Stored { row, at, .. } = plans[m] else { continue };
-                            by_place(&mut shown.listed[first + from..first + past]);
-                            take_lengths(&mut shown.listed[first + from..first + past], ids_of(self.ids, &row), &ids[at..], path)?;
+                            let Plan::Stored { row, at, .. } = plan else { continue };
+                            let listed = shown.listed.get_mut(first + from..first + past).ok_or_else(|| print::section_key_missed(path))?;
+                            by_place(listed);
+                            take_lengths(listed, ids_of(self.ids, &row)?, ids.get(at..).ok_or_else(|| print::section_key_missed(path))?, path)?;
                         }
                     }
                     self.draw_section(cx, root, key, path, which, scratch, shown, out)?;
@@ -2581,8 +2632,9 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
             blaze_report::frame::plain::View::Agent => "agent",
             blaze_report::frame::plain::View::Json => "json",
         };
-        let name = bstd::mem::format_in!(frame, "{answer}.render.{view}");
-        let previous = if !fresh && shown.ready_to_replay() && let Some(keys) = local.root(name.as_str())? {
+        let name = blaze_own::text::format(frame, core::format_args!("{answer}.render.{view}"));
+        let root = if !fresh && shown.ready_to_replay() { local.root(name.as_str())? } else { None };
+        let previous = if let Some(keys) = root {
             let bytes = <[u8; 32]>::try_from(keys.bytes).map_err(|_| CliError::Text { what: "a rendered answer root must name exactly one record" })?;
             let key = Key(ContentId(bytes));
             let held = local.get(key)?.ok_or_else(|| CliError::Draw(print::DrawError::MissingRender(key)))?;
@@ -2642,6 +2694,15 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         &self, cx: &Cx, root: &Dir<ReadWrite>, store: &mut crate::store::CommandStore<'m, '_, D, S>,
         lines: &Lines<'a>, rows: &mut crate::sweep::Rows<'_>, shown: &mut print::Shown<'f>, frame: &'f Frame, out: &Out,
     ) -> Result<(Tally, (Key, SVec<'a, u8>)), CliError> {
+        // Every sized field lives inside its block. Check the complete blocks before
+        // decoding any provisional lengths, emitting diagnostics or publishing BEFC.
+        let oversized = || CliError::Text { what: "semantic lines exceed the record size limit" };
+        u32::try_from(lines.blocks.len()).map_err(|_| oversized())?;
+        let size = lines.blocks.values().try_fold(40usize, |size, block| {
+            u32::try_from(block.len()).map_err(|_| oversized())?;
+            size.checked_add(1 + 32 + 4).and_then(|n| n.checked_add(block.len())).ok_or_else(oversized)
+        })?;
+        isize::try_from(size).map_err(|_| oversized())?;
         let sources = Sources::new(frame);
         if !shown.ready_to_replay() {
             let mut tally = Tally::default();
@@ -2747,7 +2808,7 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         texts: Option<&Texts<'f>>,
     ) -> Result<(Tally, PendingRender<'a>), CliError> {
         let presentation = shown.presentation(&self.tools);
-        let old_form = self.previous.is_some_and(|old| old.old_form);
+        let old_form = self.previous.map_or(false, |old| old.old_form);
         // Validate the previous index even when the last diagnostic disappeared.
         let previous = match self.previous.filter(|old| !old.old_form && old.presentation == presentation) {
             Some(old) => old.previous(alloc).map_err(malformed)?,
@@ -2788,10 +2849,10 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
                 header.extend_from_slice(id.as_str().as_bytes());
             }
         }
-        let len = (header.len() - fix_len - 4) as u32;
+        let len = u32::try_from(header.len() - fix_len - 4).map_err(|_| CliError::Text { what: "rendered fix ids exceed 4 GiB" })?;
         header[fix_len..fix_len + 4].copy_from_slice(&len.to_le_bytes());
         // The index's length (its rows are checked when an edit reads them: `previous`).
-        word(&mut header, len_of(&drawn.index));
+        word(&mut header, u32::try_from(drawn.index.len()).map_err(|_| CliError::Text { what: "rendered index exceeds 4 GiB" })?);
         Ok((tally, PendingRender { header, drawn, placement: sources.digest() }))
     }
 
@@ -2828,9 +2889,11 @@ impl PendingRender<'_> {
         if self.placement != lines.placement {
             return Err(CliError::Text { what: "the rendered blocks and semantic answer used different placement facts" });
         }
+        let size = u32::try_from(self.drawn.stream.len())
+            .map_err(|_| CliError::Text { what: "rendered answer exceeds 4 GiB" })?.to_le_bytes();
+        self.header.get_mut(4..36).ok_or_else(|| CliError::Text { what: "short rendered answer header" })?
+            .copy_from_slice(&lines.key.0.0);
         write_all(&self.drawn.stream)?;
-        self.header[4..36].copy_from_slice(&lines.key.0.0);
-        let size = (self.drawn.stream.len() as u32).to_le_bytes();
         let parts: [&[u8]; 4] = [&self.header, &self.drawn.index, &size, &self.drawn.stream];
         let mut hash = blaze_ids::Hasher::new("blaze-cli local rendered answer 1");
         for part in parts {
@@ -2856,7 +2919,11 @@ mod lines_replay_tests;
 /// stdout bytes, the same counts, the same stored record.
 #[cfg(test)]
 mod section_tests {
-    use super::*;
+    use super::{
+        Class, ContentId, Frame, Key, Kind, LINES_MAGIC, LINES_MAX_DECODED_BYTES, Lines, Name,
+        RenderWrite, Rendered, Rendering, Sources, Tally, ViewSlot, decode, decode_in_frame,
+        print, texts_of, with_a_key_blind_to_text,
+    };
     use blaze_report::frame::Caps;
     use blaze_report::frame::plain::View;
     use bstd::fs::{Content, Durable};
@@ -2884,9 +2951,10 @@ mod section_tests {
     /// its item's chain.
     fn place_of(text: &str, needle: &str, frame: &Frame) -> (parser::token_key::TokenPlace, u64) {
         let at = text.find(needle).expect("the needle is in the text");
-        let (item, _, chain) = crate::fix::item_of(text, at as u32, Some(EDITION), frame);
-        let item_text = &text[item as usize..];
-        let from = at - item as usize;
+        let (item, _, chain) = crate::fix::item_of(text, u32::try_from(at).expect("fixture byte offset fits u32"), Some(EDITION), frame);
+        let item = usize::try_from(item).expect("item byte offset fits usize");
+        let item_text = &text[item..];
+        let from = at - item;
         let place = parser::token_key::TokenPlace::from_bytes(item_text, PARSER_EDITION, from..from + needle.len()).expect("the needle is whole tokens");
         (place, chain)
     }
@@ -2928,7 +2996,7 @@ mod section_tests {
         let mut lines = Lines::new_in(alloc);
         for (n, (path, made_in, needle)) in [("a.rs", A_RS, "true"), ("b.rs", B_RS, "'c'")].into_iter().enumerate() {
             let (at, chain) = place_of(made_in, needle, frame);
-            lines.placed_tokens(Name::new(Kind::BodyCheck, ContentId([n as u8 + 1; 32])), crate::work::SYNTAX, at, path.as_bytes(), chain, EDITION, b"expected an expression");
+            lines.placed_tokens(Name::new(Kind::BodyCheck, ContentId([u8::try_from(n).expect("fixture number fits u8") + 1; 32])), crate::work::SYNTAX, at, path.as_bytes(), chain, EDITION, b"expected an expression");
         }
         let mut shown = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
         shown.output_only = true;
@@ -3309,7 +3377,7 @@ mod section_tests {
         // Build a valid BEFC Lines record whose uncompressed size exceeds 64 MiB (~65 MiB) using
         // repetitive UTF-8 note text so Level::Fast compresses and decompresses it in milliseconds.
         let mut lines = Lines::new_in(alloc);
-        let mut chunk = blaze_own::Vec::new_in(&frame);
+        let mut chunk = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
         chunk.resize(1 << 20, b'a');
         for i in 0u32..65 {
             let name = Name::new(Kind::BodyCheck, ContentId::of("bzr1 65mib lines", &i.to_le_bytes()));
@@ -3349,7 +3417,7 @@ mod section_tests {
             "expected RecordCodecError::Zstd, got {:?}",
             zstd_err.codec
         );
-        let zstd_msg = bstd::mem::format_in!(&frame, "{zstd_err}");
+        let zstd_msg = blaze_own::text::format(&frame, core::format_args!("{zstd_err}"));
         assert!(
             zstd_msg.as_str().contains("BZR1 record zstd codec failed"),
             "LinesError Display must include concrete zstd error: {zstd_msg}"
@@ -3363,7 +3431,7 @@ mod section_tests {
             ver_err.codec,
             Some(RecordCodecError::UnsupportedVersion { found: VERSION + 1, wanted: VERSION })
         );
-        let ver_msg = bstd::mem::format_in!(&frame, "{ver_err}");
+        let ver_msg = blaze_own::text::format(&frame, core::format_args!("{ver_err}"));
         assert!(
             ver_msg.as_str().contains("version 2 is unsupported"),
             "LinesError Display must name unsupported version: {ver_msg}"
@@ -3384,9 +3452,9 @@ mod section_tests {
                 limit: LINES_MAX_DECODED_BYTES,
             })
         );
-        let cap_msg = bstd::mem::format_in!(&frame, "{cap_err}");
-        let want_decl = bstd::mem::format_in!(&frame, "declares {}", LINES_MAX_DECODED_BYTES + 1);
-        let want_limit = bstd::mem::format_in!(&frame, "past limit {LINES_MAX_DECODED_BYTES}");
+        let cap_msg = blaze_own::text::format(&frame, core::format_args!("{cap_err}"));
+        let want_decl = blaze_own::text::format(&frame, core::format_args!("declares {}", LINES_MAX_DECODED_BYTES + 1));
+        let want_limit = blaze_own::text::format(&frame, core::format_args!("past limit {LINES_MAX_DECODED_BYTES}"));
         assert!(
             cap_msg.as_str().contains(want_decl.as_str())
                 && cap_msg.as_str().contains(want_limit.as_str()),

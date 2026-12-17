@@ -21,10 +21,10 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, AllocFailure, Erased, Provide, String, Vec};
 
-use crate::{Map, Value};
+use crate::{Map, Value, map::{INITIAL_ITEMS, MapBuildError, MapBuilder}};
 
 const REMOVE_ESCAPED_STACK_CAP: usize = 4096;
 
@@ -91,6 +91,15 @@ impl From<AllocFailure> for PointerError {
     }
 }
 
+impl From<MapBuildError> for PointerError {
+    fn from(error: MapBuildError) -> Self {
+        match error {
+            MapBuildError::Alloc(error) => Self::Alloc(error),
+            MapBuildError::InvalidIndex { index, len } => Self::IndexOutOfBounds { index, len },
+        }
+    }
+}
+
 impl fmt::Display for PointerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -151,10 +160,8 @@ pub fn escape_token_into<W: fmt::Write>(token: &str, out: &mut W) -> fmt::Result
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         if b == b'~' || b == b'/' {
-            if i > start
-                && let Some(chunk) = token.get(start..i)
-            {
-                out.write_str(chunk)?;
+            if i > start {
+                out.write_str(token.get(start..i).ok_or(fmt::Error)?)?;
             }
             if b == b'~' {
                 out.write_str("~0")?;
@@ -165,10 +172,8 @@ pub fn escape_token_into<W: fmt::Write>(token: &str, out: &mut W) -> fmt::Result
         }
         i += 1;
     }
-    if start < token.len()
-        && let Some(tail) = token.get(start..)
-    {
-        out.write_str(tail)?;
+    if start < token.len() {
+        out.write_str(token.get(start..).ok_or(fmt::Error)?)?;
     }
     Ok(())
 }
@@ -209,7 +214,7 @@ fn get_planted<'a, A: Allocator>(
                         None => return Ok(None),
                     }
                 } else {
-                    match find_in_map_unescaped(map, token, plant_wrong_unescape_order) {
+                    match find_in_map_by(map, |key| Ok(cmp_unescaped(key, token, plant_wrong_unescape_order)))? {
                         Some(next) => next,
                         None => return Ok(None),
                     }
@@ -264,14 +269,7 @@ fn get_mut_planted<'a, A: Allocator>(
                         None => return Ok(None),
                     }
                 } else {
-                    let mut found = None;
-                    for (k, v) in map.values_mut() {
-                        if eq_unescaped(k, token, plant_wrong_unescape_order) {
-                            found = Some(v);
-                            break;
-                        }
-                    }
-                    match found {
+                    match map.get_mut_by(|k| cmp_unescaped(k, token, plant_wrong_unescape_order)) {
                         Some(next) => next,
                         None => return Ok(None),
                     }
@@ -341,7 +339,7 @@ fn set_planted<A: Allocator + Copy>(
     match parent {
         Value::Map(map) => {
             let key = unescape_token_to_string(last_token, alloc, plant_wrong_unescape_order)?;
-            let _ = map.insert(key, value);
+            drop(map.try_insert(key, value)?);
             Ok(())
         }
         Value::List(list) => {
@@ -469,7 +467,7 @@ fn validate_pointer_syntax(pointer: &str) -> Result<(), PointerError> {
                     i += 2;
                     continue;
                 }
-                _ => return Err(PointerError::InvalidEscape { offset: i }),
+                Some(_) | None => return Err(PointerError::InvalidEscape { offset: i }),
             }
         }
         i += 1;
@@ -506,38 +504,27 @@ fn parse_array_index(token: &str) -> Option<usize> {
 
 struct UnescapedBytes<'a> {
     bytes: &'a [u8],
-    pos: usize,
     plant_wrong_order: bool,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<UnescapedBytes<'static>>() == 24);
+
 impl<'a> UnescapedBytes<'a> {
     fn new(raw: &'a str, plant_wrong_order: bool) -> Self {
-        Self { bytes: raw.as_bytes(), pos: 0, plant_wrong_order }
+        Self { bytes: raw.as_bytes(), plant_wrong_order }
     }
 
     fn next_byte(&mut self) -> Option<u8> {
-        let &b = self.bytes.get(self.pos)?;
-        if b == b'~' {
-            if self.plant_wrong_order
-                && self.bytes.get(self.pos + 1) == Some(&b'0')
-                && self.bytes.get(self.pos + 2) == Some(&b'1')
-            {
-                self.pos += 3;
-                return Some(b'/');
-            }
-            if let Some(&next) = self.bytes.get(self.pos + 1) {
-                if next == b'0' {
-                    self.pos += 2;
-                    return Some(b'~');
-                }
-                if next == b'1' {
-                    self.pos += 2;
-                    return Some(b'/');
-                }
-            }
-        }
-        self.pos += 1;
-        Some(b)
+        let (byte, rest) = match self.bytes {
+            [b'~', b'0', b'1', rest @ ..] if self.plant_wrong_order => (b'/', rest),
+            [b'~', b'0', rest @ ..] => (b'~', rest),
+            [b'~', b'1', rest @ ..] => (b'/', rest),
+            [byte, rest @ ..] => (*byte, rest),
+            [] => return None,
+        };
+        self.bytes = rest;
+        Some(byte)
     }
 }
 
@@ -559,27 +546,23 @@ fn cmp_unescaped(key: &str, raw_token: &str, plant_wrong_order: bool) -> Orderin
     }
 }
 
-fn eq_unescaped(key: &str, raw_token: &str, plant_wrong_order: bool) -> bool {
-    cmp_unescaped(key, raw_token, plant_wrong_order) == Ordering::Equal
-}
-
-fn find_in_map_unescaped<'a, A: Allocator>(
+fn find_in_map_by<'a, A: Allocator>(
     map: &'a Map<A>,
-    raw_token: &str,
-    plant_wrong_order: bool,
-) -> Option<&'a Value<A>> {
+    compare: impl Fn(&str) -> Result<Ordering, PointerError>,
+) -> Result<Option<&'a Value<A>>, PointerError> {
     let mut lo = 0usize;
     let mut hi = map.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let (k, v) = map.sorted_at(mid)?;
-        match cmp_unescaped(k, raw_token, plant_wrong_order) {
-            Ordering::Equal => return Some(v),
+        let (k, v) = map.sorted_at(mid)
+            .ok_or(PointerError::IndexOutOfBounds { index: mid, len: map.len() })?;
+        match compare(k)? {
+            Ordering::Equal => return Ok(Some(v)),
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
         }
     }
-    None
+    Ok(None)
 }
 
 fn unescape_token_to_string<A: Allocator + Copy>(
@@ -590,17 +573,19 @@ fn unescape_token_to_string<A: Allocator + Copy>(
     if !raw_token.contains('~') {
         return Ok(String::try_from_str_in(raw_token, alloc)?);
     }
-    let mut bytes = Vec::try_with_capacity_in(raw_token.len(), alloc)?;
-    let mut iter = UnescapedBytes::new(raw_token, plant_wrong_order);
-    while let Some(b) = iter.next_byte() {
-        bytes
-            .try_push(b)
-            .map_err(|r| PointerError::Alloc(r.why))?;
+    let mut out = String::try_with_capacity_in(raw_token.len().min(INITIAL_ITEMS), alloc)?;
+    // Copy intact UTF-8 spans and decode only ASCII escapes with the lookup decoder.
+    let mut rest = raw_token;
+    while let Some(pos) = rest.find('~') {
+        let (prefix, escaped) = rest.split_at(pos);
+        out.try_push_str(prefix)?;
+        let mut iter = UnescapedBytes::new(escaped, plant_wrong_order);
+        let error = PointerError::InvalidEscape { offset: raw_token.len() - escaped.len() };
+        out.try_push(char::from(iter.next_byte().ok_or(error)?))?;
+        rest = escaped.get(escaped.len() - iter.bytes.len()..).ok_or(error)?;
     }
-    match String::from_utf8(bytes) {
-        Ok(s) => Ok(s),
-        Err(_) => Err(PointerError::InvalidEscape { offset: 0 }),
-    }
+    out.try_push_str(rest)?;
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -609,23 +594,45 @@ fn unescape_token_to_string<A: Allocator + Copy>(
 
 struct MergeFrame<A: Allocator> {
     parent_key: Option<String<A>>,
-    target_map: Map<A>,
-    pending: Vec<(String<A>, Value<A>), A>,
+    target_map: MapBuilder<A>,
+    pending_start: usize,
 }
 
-fn drain_map_entries<A: Allocator + Copy>(
-    map: &mut Map<A>,
-    alloc: A,
-) -> Result<Vec<(String<A>, Value<A>), A>, PointerError> {
-    let mut out = Vec::try_with_capacity_in(map.len(), alloc)?;
-    for (k, v) in map.values_mut() {
-        let key = String::try_from_str_in(k, alloc)?;
-        let val = core::mem::replace(v, Value::Null);
-        out.try_push((key, val))
+// Partition the target in one pass. Scalar replacements keep their position,
+// nested maps rejoin in patch order, and deletions never shift the remaining keys.
+fn merge_frame<A: Allocator + Copy>(
+    parent_key: Option<String<A>>,
+    target: Map<A>,
+    mut patch: Map<A>,
+    pending: &mut CapVec<(String<A>, Value<A>, Value<A>)>,
+    storage: A,
+) -> Result<MergeFrame<A>, PointerError> using alloc: Alloc<'_> {
+    let mut target_map = MapBuilder::new(target.len(), storage)?;
+    // Keep the patch keys in place for lookup until the partition is complete.
+    // Each active frame owns a suffix until its child starts.
+    let pending_start = pending.len();
+    pending.try_reserve(patch.len().min(INITIAL_ITEMS))?;
+    for (_, value) in patch.values_mut() {
+        let patch_val = core::mem::replace(value, Value::Null);
+        pending.try_push((String::new_in(storage), patch_val, Value::Null))
             .map_err(|r| PointerError::Alloc(r.why))?;
     }
-    out.as_mut_slice().reverse();
-    Ok(out)
+    let pending = pending.as_mut_slice().get_mut(pending_start..).ok_or(PointerError::InvalidArrayIndex)?;
+    for (key, value) in target.into_entries() {
+        if let Some(index) = patch.position(key.as_str()) {
+            let (_, patch_val, prior) = pending.get_mut(index).ok_or(PointerError::InvalidArrayIndex)?;
+            if matches!(patch_val, Value::Null | Value::Map(_)) {
+                *prior = value;
+                continue;
+            }
+        }
+        target_map.try_insert(key, value)?;
+    }
+    for ((key, _), slot) in patch.into_entries().into_iter().zip(pending.iter_mut()) {
+        slot.0 = key;
+    }
+    pending.reverse();
+    Ok(MergeFrame { parent_key, target_map, pending_start })
 }
 
 /// Apply an RFC 7396 JSON Merge Patch to `target`, iteratively up to `max_depth` nested objects.
@@ -654,7 +661,7 @@ pub fn merge_patch<A: Allocator + Copy>(
         return Err(PointerError::MaxDepthExceeded { limit: max_depth });
     }
 
-    let mut root_patch_map = match patch.into_map() {
+    let root_patch_map = match patch.into_map() {
         Some(m) => m,
         None => return Ok(Value::Null),
     };
@@ -662,50 +669,48 @@ pub fn merge_patch<A: Allocator + Copy>(
         Some(m) => m,
         None => Map::new_in(alloc),
     };
-    let root_pending = drain_map_entries(&mut root_patch_map, alloc)?;
+    let storage = alloc;
+    let erased = Erased::new(&storage);
+    with alloc = erased.provide() {
+        merge_maps(root_target_map, root_patch_map, max_depth, storage)
+    }
+}
 
-    let mut stack: Vec<MergeFrame<A>, A> = Vec::new_in(alloc);
+fn merge_maps<A: Allocator + Copy>(
+    root_target_map: Map<A>,
+    root_patch_map: Map<A>,
+    max_depth: usize,
+    storage: A,
+) -> Result<Value<A>, PointerError> using alloc: Alloc<'_> {
+    let mut stack = CapVec::<MergeFrame<A>>::new();
+    let mut pending = CapVec::new();
     stack
-        .try_push(MergeFrame {
-            parent_key: None,
-            target_map: root_target_map,
-            pending: root_pending,
-        })
+        .try_push(merge_frame(None, root_target_map, root_patch_map, &mut pending, storage)?)
         .map_err(|r| PointerError::Alloc(r.why))?;
 
     loop {
         let depth = stack.len();
-        let Some(top) = stack.last_mut() else {
+        let Some(top) = stack.as_mut_slice().last_mut() else {
             break;
         };
-        if let Some((key, patch_val)) = top.pending.pop() {
+        if pending.len() > top.pending_start {
+            let (key, patch_val, prior) = pending.pop().ok_or(PointerError::InvalidArrayIndex)?;
             match patch_val {
-                Value::Null => {
-                    let _ = top.target_map.remove(key.as_str());
-                }
+                Value::Null => {}
                 Value::Map(_) => {
                     if depth >= max_depth {
                         return Err(PointerError::MaxDepthExceeded { limit: max_depth });
                     }
-                    let existing_child = top.target_map.remove(key.as_str());
-                    let child_target_map = match existing_child {
-                        Some(v) => match v.into_map() {
-                            Some(m) => m,
-                            None => Map::new_in(alloc),
-                        },
-                        None => Map::new_in(alloc),
-                    };
-                    let mut child_patch_map = match patch_val.into_map() {
+                    let child_target_map = match prior.into_map() {
                         Some(m) => m,
-                        None => Map::new_in(alloc),
+                        None => Map::new_in(storage),
                     };
-                    let child_pending = drain_map_entries(&mut child_patch_map, alloc)?;
+                    let child_patch_map = match patch_val.into_map() {
+                        Some(m) => m,
+                        None => Map::new_in(storage),
+                    };
                     stack
-                        .try_push(MergeFrame {
-                            parent_key: Some(key),
-                            target_map: child_target_map,
-                            pending: child_pending,
-                        })
+                        .try_push(merge_frame(Some(key), child_target_map, child_patch_map, &mut pending, storage)?)
                         .map_err(|r| PointerError::Alloc(r.why))?;
                 }
                 Value::Bool(_)
@@ -714,17 +719,17 @@ pub fn merge_patch<A: Allocator + Copy>(
                 | Value::Text(_)
                 | Value::Bytes(_)
                 | Value::List(_) => {
-                    let _ = top.target_map.insert(key, patch_val);
+                    top.target_map.try_insert(key, patch_val)?;
                 }
             }
         } else {
             let Some(done) = stack.pop() else {
                 break;
             };
-            let finished = Value::Map(done.target_map);
-            match (done.parent_key, stack.last_mut()) {
+            let finished = Value::Map(done.target_map.finish()?);
+            match (done.parent_key, stack.as_mut_slice().last_mut()) {
                 (Some(key), Some(parent)) => {
-                    let _ = parent.target_map.insert(key, finished);
+                    parent.target_map.try_insert(key, finished)?;
                 }
                 (None, None) | (Some(_), None) | (None, Some(_)) => {
                     return Ok(finished);
@@ -733,7 +738,7 @@ pub fn merge_patch<A: Allocator + Copy>(
         }
     }
 
-    Ok(Value::Map(Map::new_in(alloc)))
+    Ok(Value::Map(Map::new_in(storage)))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -742,41 +747,31 @@ pub fn merge_patch<A: Allocator + Copy>(
 
 #[derive(Clone, Copy)]
 enum Selector {
-    /// Byte range `(start, end)` inside the parsed path's contiguous `CapString` name pool.
+    /// Byte range in the expression. Escaped names are decoded while comparing keys.
     Field {
         start: usize,
         end: usize,
+        escape_quote: Option<char>,
     },
     Wildcard,
     Index(isize),
     Slice {
-        start: Option<isize>,
-        end: Option<isize>,
+        start: isize,
+        end: isize,
         step: isize,
     },
 }
 
 #[derive(Clone, Copy)]
 struct PathStep {
-    descendant: bool,
     selector: Selector,
+    descendant: bool,
 }
 
-#[blaze::linear]
-struct ParsedPath {
-    steps: CapVec<PathStep>,
-    names: CapString,
-}
-
-impl ParsedPath {
-    #[inline]
-    #[blaze::consumes]
-    fn free(self) using alloc: Alloc<'_> {
-        let Self { steps, names } = self;
-        steps.free();
-        names.free();
-    }
-}
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Selector>() == 32);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PathStep>() == 40);
 
 /// Evaluate a JSONPath expression over `root` within `limits`, returning matched value references.
 ///
@@ -794,42 +789,55 @@ pub fn query<'a, A: Allocator + Copy>(
     out_alloc: A,
 ) -> Result<Vec<&'a Value<A>, A>, PointerError> {
     let erased = Erased::new(&out_alloc);
-    with alloc = erased.provide() {
-        let parsed = parse_jsonpath(expr, limits.most_segments)?;
-        let res = eval_parsed_path(root, &parsed, limits, out_alloc);
-        parsed.free();
-        res
+    with alloc = erased.handle() {
+        let mut steps = CapVec::new();
+        parse_jsonpath_into(expr, limits.most_segments, &mut steps)?;
+        eval_parsed_path(root, steps.as_slice(), expr, limits, out_alloc)
     }
+}
+
+enum Matches<'s, 'a, A: Allocator> {
+    Result(&'s mut Vec<&'a Value<A>, A>),
+    Scratch(&'s mut CapVec<&'a Value<A>>),
 }
 
 fn eval_parsed_path<'a, A: Allocator + Copy>(
     root: &'a Value<A>,
-    parsed: &ParsedPath,
+    steps: &[PathStep],
+    expr: &str,
     limits: PathLimits,
-    alloc: A,
-) -> Result<Vec<&'a Value<A>, A>, PointerError> {
-    let mut current: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
+    storage: A,
+) -> Result<Vec<&'a Value<A>, A>, PointerError> using alloc: Alloc<'_> {
     if limits.most_matches == 0 {
         return Err(PointerError::TooManyMatches { limit: 0 });
     }
-    current
-        .try_push(root)
-        .map_err(|r| PointerError::Alloc(r.why))?;
-
-    let mut next: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
-    let mut worklist: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
+    let mut result = Vec::new_in(storage);
+    let mut scratch = CapVec::new();
+    let mut worklist = CapVec::new();
+    // Alternate frontiers so the last step always writes directly into the public result.
+    let mut in_result = steps.len() % 2 == 0;
+    if in_result {
+        result.try_push(root).map_err(|r| PointerError::Alloc(r.why))?;
+    } else {
+        scratch.try_push(root).map_err(|r| PointerError::Alloc(r.why))?;
+    }
     let mut steps_used = 0usize;
-    let names = parsed.names.as_str();
 
-    for &step in parsed.steps.as_slice() {
-        next.clear();
-        for &node in current.as_slice() {
+    for &step in steps {
+        let (current, mut next) = if in_result {
+            scratch.clear();
+            (result.as_slice(), Matches::Scratch(&mut scratch))
+        } else {
+            result.clear();
+            (scratch.as_slice(), Matches::Result(&mut result))
+        };
+        for &node in current {
             if !step.descendant {
                 tick_step(&mut steps_used, limits.most_steps)?;
                 apply_selector(
                     node,
                     step.selector,
-                    names,
+                    expr,
                     &mut next,
                     &mut steps_used,
                     limits,
@@ -844,13 +852,19 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
                     apply_selector(
                         v,
                         step.selector,
-                        names,
+                        expr,
                         &mut next,
                         &mut steps_used,
                         limits,
                     )?;
+                    // Every pending node still needs a visit. Check the whole fanout
+                    // before allocating worklist space, even for a selector with no hits.
+                    let remaining = limits.most_steps.saturating_sub(steps_used).saturating_sub(worklist.len());
                     match v {
                         Value::List(items) => {
+                            if items.len() > remaining {
+                                return Err(PointerError::StepLimitExceeded { limit: limits.most_steps });
+                            }
                             let mut idx = items.len();
                             while idx > 0 {
                                 idx -= 1;
@@ -862,6 +876,9 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
                             }
                         }
                         Value::Map(map) => {
+                            if map.len() > remaining {
+                                return Err(PointerError::StepLimitExceeded { limit: limits.most_steps });
+                            }
                             let mut idx = map.len();
                             while idx > 0 {
                                 idx -= 1;
@@ -882,13 +899,15 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
                 }
             }
         }
-        core::mem::swap(&mut current, &mut next);
-        if current.is_empty() {
+        in_result = !in_result;
+        let empty = if in_result { result.is_empty() } else { scratch.is_empty() };
+        if empty {
+            result.clear();
             break;
         }
     }
 
-    Ok(current)
+    Ok(result)
 }
 
 #[inline]
@@ -902,31 +921,41 @@ fn tick_step(steps_used: &mut usize, limit: usize) -> Result<(), PointerError> {
 
 #[inline]
 fn push_match<'a, A: Allocator>(
-    out: &mut Vec<&'a Value<A>, A>,
+    out: &mut Matches<'_, 'a, A>,
     val: &'a Value<A>,
     most_matches: usize,
-) -> Result<(), PointerError> {
-    if out.len() >= most_matches {
+) -> Result<(), PointerError> using alloc: Alloc<'_> {
+    let len = match out {
+        Matches::Result(v) => v.len(),
+        Matches::Scratch(v) => v.len(),
+    };
+    if len >= most_matches {
         return Err(PointerError::TooManyMatches { limit: most_matches });
     }
-    out.try_push(val)
-        .map_err(|r| PointerError::Alloc(r.why))
+    match out {
+        Matches::Result(v) => v.try_push(val),
+        Matches::Scratch(v) => v.try_push(val),
+    }
+    .map_err(|r| PointerError::Alloc(r.why))
 }
 
 fn apply_selector<'a, A: Allocator>(
     node: &'a Value<A>,
     selector: Selector,
-    names: &str,
-    out: &mut Vec<&'a Value<A>, A>,
+    expr: &str,
+    out: &mut Matches<'_, 'a, A>,
     steps_used: &mut usize,
     limits: PathLimits,
-) -> Result<(), PointerError> {
+) -> Result<(), PointerError> using alloc: Alloc<'_> {
     match selector {
-        Selector::Field { start, end } => match node {
+        Selector::Field { start, end, escape_quote } => match node {
             Value::Map(map) => {
-                if let Some(name) = names.get(start..end)
-                    && let Some(v) = map.get(name)
-                {
+                let name = expr.get(start..end).ok_or(PointerError::InvalidPathSyntax { offset: start })?;
+                let found = match escape_quote {
+                    None => map.get(name),
+                    Some(quote) => find_in_map_by(map, |key| compare_quoted(key, name, quote))?,
+                };
+                if let Some(v) = found {
                     push_match(out, v, limits.most_matches)?;
                 }
                 Ok(())
@@ -963,9 +992,7 @@ fn apply_selector<'a, A: Allocator>(
         },
         Selector::Index(idx) => match node {
             Value::List(items) => {
-                if let Some(target) = resolve_list_index(items.len(), idx)
-                    && let Some(item) = items.get(target)
-                {
+                if let Some(item) = resolve_list_index(items.len(), idx).and_then(|target| items.get(target)) {
                     push_match(out, item, limits.most_matches)?;
                 }
                 Ok(())
@@ -1013,13 +1040,13 @@ fn normalize_slice_bound(bound: isize, len: i128) -> i128 {
 
 fn apply_slice<'a, A: Allocator>(
     items: &'a [Value<A>],
-    start: Option<isize>,
-    end: Option<isize>,
+    start: isize,
+    end: isize,
     step: isize,
-    out: &mut Vec<&'a Value<A>, A>,
+    out: &mut Matches<'_, 'a, A>,
     steps_used: &mut usize,
     limits: PathLimits,
-) -> Result<(), PointerError> {
+) -> Result<(), PointerError> using alloc: Alloc<'_> {
     if step == 0 || items.is_empty() {
         return Ok(());
     }
@@ -1031,41 +1058,29 @@ fn apply_slice<'a, A: Allocator>(
     };
 
     if step > 0 {
-        let lower = match start {
-            Some(s) => normalize_slice_bound(s, len_i).clamp(0, len_i),
-            None => 0,
-        };
-        let upper = match end {
-            Some(e) => normalize_slice_bound(e, len_i).clamp(0, len_i),
-            None => len_i,
-        };
+        let lower = normalize_slice_bound(start, len_i).clamp(0, len_i);
+        let upper = normalize_slice_bound(end, len_i).clamp(0, len_i);
         let mut i = lower;
         while i < upper {
             tick_step(steps_used, limits.most_steps)?;
-            if let Ok(u) = usize::try_from(i)
-                && let Some(item) = items.get(u)
-            {
-                push_match(out, item, limits.most_matches)?;
-            }
+            let Ok(u) = usize::try_from(i) else {
+                return Err(PointerError::InvalidArrayIndex);
+            };
+            let item = items.get(u).ok_or(PointerError::IndexOutOfBounds { index: u, len: items.len() })?;
+            push_match(out, item, limits.most_matches)?;
             i += step_i;
         }
     } else {
-        let upper = match start {
-            Some(s) => normalize_slice_bound(s, len_i).clamp(-1, len_i - 1),
-            None => len_i - 1,
-        };
-        let lower = match end {
-            Some(e) => normalize_slice_bound(e, len_i).clamp(-1, len_i - 1),
-            None => -1,
-        };
+        let upper = normalize_slice_bound(start, len_i).clamp(-1, len_i - 1);
+        let lower = normalize_slice_bound(end, len_i).clamp(-1, len_i - 1);
         let mut i = upper;
         while i > lower {
             tick_step(steps_used, limits.most_steps)?;
-            if let Ok(u) = usize::try_from(i)
-                && let Some(item) = items.get(u)
-            {
-                push_match(out, item, limits.most_matches)?;
-            }
+            let Ok(u) = usize::try_from(i) else {
+                return Err(PointerError::InvalidArrayIndex);
+            };
+            let item = items.get(u).ok_or(PointerError::IndexOutOfBounds { index: u, len: items.len() })?;
+            push_match(out, item, limits.most_matches)?;
             i += step_i;
         }
     }
@@ -1076,7 +1091,6 @@ fn parse_jsonpath_into(
     expr: &str,
     most_segments: usize,
     steps: &mut CapVec<PathStep>,
-    names: &mut CapString,
 ) -> Result<(), PointerError> using alloc: Alloc<'_> {
     let bytes = expr.as_bytes();
     if bytes.first() != Some(&b'$') {
@@ -1108,9 +1122,9 @@ fn parse_jsonpath_into(
                     pos += 1;
                     Selector::Wildcard
                 } else if descendant && next == b'[' {
-                    parse_bracket_selector(expr, &mut pos, names)?
+                    parse_bracket_selector(expr, &mut pos)?
                 } else {
-                    parse_bare_field(expr, &mut pos, names)?
+                    parse_bare_field(expr, &mut pos)?
                 };
 
                 steps
@@ -1118,7 +1132,7 @@ fn parse_jsonpath_into(
                     .map_err(|r| PointerError::Alloc(r.why))?;
             }
             b'[' => {
-                let selector = parse_bracket_selector(expr, &mut pos, names)?;
+                let selector = parse_bracket_selector(expr, &mut pos)?;
                 steps
                     .try_push(PathStep { descendant: false, selector })
                     .map_err(|r| PointerError::Alloc(r.why))?;
@@ -1128,21 +1142,6 @@ fn parse_jsonpath_into(
     }
 
     Ok(())
-}
-
-fn parse_jsonpath(expr: &str, most_segments: usize) -> Result<ParsedPath, PointerError>
-using alloc: Alloc<'_>
-{
-    let mut steps = CapVec::new();
-    let mut names = CapString::new();
-    match parse_jsonpath_into(expr, most_segments, &mut steps, &mut names) {
-        Ok(()) => Ok(ParsedPath { steps, names }),
-        Err(err) => {
-            steps.free();
-            names.free();
-            Err(err)
-        }
-    }
 }
 
 fn skip_ascii_spaces(bytes: &[u8], pos: &mut usize) {
@@ -1155,11 +1154,7 @@ fn skip_ascii_spaces(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_bare_field(
-    expr: &str,
-    pos: &mut usize,
-    names: &mut CapString,
-) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
+fn parse_bare_field(expr: &str, pos: &mut usize) -> Result<Selector, PointerError> {
     let start = *pos;
     let Some(tail) = expr.get(start..) else {
         return Err(PointerError::InvalidPathSyntax { offset: start });
@@ -1182,19 +1177,10 @@ fn parse_bare_field(
     if *pos == start {
         return Err(PointerError::InvalidPathSyntax { offset: start });
     }
-    let Some(name) = expr.get(start..*pos) else {
-        return Err(PointerError::InvalidPathSyntax { offset: start });
-    };
-    let buf_start = names.len();
-    names.try_push_str(name)?;
-    Ok(Selector::Field { start: buf_start, end: names.len() })
+    Ok(Selector::Field { start, end: *pos, escape_quote: None })
 }
 
-fn parse_bracket_selector(
-    expr: &str,
-    pos: &mut usize,
-    names: &mut CapString,
-) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
+fn parse_bracket_selector(expr: &str, pos: &mut usize) -> Result<Selector, PointerError> {
     let bytes = expr.as_bytes();
     if bytes.get(*pos) != Some(&b'[') {
         return Err(PointerError::InvalidPathSyntax { offset: *pos });
@@ -1219,7 +1205,7 @@ fn parse_bracket_selector(
         b'\'' | b'"' => {
             let quote = if b == b'\'' { '\'' } else { '"' };
             *pos += 1;
-            let field = parse_quoted_field(expr, pos, quote, names)?;
+            let field = parse_quoted_field(expr, pos, quote)?;
             skip_ascii_spaces(bytes, pos);
             if bytes.get(*pos) != Some(&b']') {
                 return Err(PointerError::InvalidPathSyntax { offset: *pos });
@@ -1232,47 +1218,84 @@ fn parse_bracket_selector(
     }
 }
 
-fn parse_quoted_field(
-    expr: &str,
-    pos: &mut usize,
-    quote: char,
-    names: &mut CapString,
-) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
+fn parse_quoted_field(expr: &str, pos: &mut usize, quote: char) -> Result<Selector, PointerError> {
     let start = *pos;
-    let buf_start = names.len();
-    while let Some(tail) = expr.get(*pos..) {
-        let Some(ch) = tail.chars().next() else {
-            break;
-        };
+    let mut escape_quote = None;
+    while let Some(ch) = expr.get(*pos..).and_then(|tail| tail.chars().next()) {
+        let end = *pos;
         *pos += ch.len_utf8();
         if ch == quote {
-            return Ok(Selector::Field { start: buf_start, end: names.len() });
+            return Ok(Selector::Field { start, end, escape_quote });
         }
         if ch == '\\' {
-            let esc_off = *pos;
-            let Some(esc_tail) = expr.get(*pos..) else {
-                return Err(PointerError::InvalidPathSyntax { offset: esc_off });
-            };
-            let Some(esc) = esc_tail.chars().next() else {
-                return Err(PointerError::InvalidPathSyntax { offset: esc_off });
-            };
-            *pos += esc.len_utf8();
-            let decoded = match esc {
-                '\\' => '\\',
-                '\'' => '\'',
-                '"' => '"',
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '/' => '/',
-                _ => return Err(PointerError::InvalidPathSyntax { offset: esc_off }),
-            };
-            names.try_push(decoded)?;
-        } else {
-            names.try_push(ch)?;
+            escape_quote = Some(quote);
+            path_escape(expr, pos, quote)?;
+        } else if ch < ' ' {
+            return Err(PointerError::InvalidPathSyntax { offset: end });
         }
     }
     Err(PointerError::InvalidPathSyntax { offset: start })
+}
+
+// Validate each escape even when the preceding selectors have no matches.
+// During lookup replay the same decoder only up to the first differing scalar.
+fn compare_quoted(key: &str, name: &str, quote: char) -> Result<Ordering, PointerError> {
+    let mut pos = 0;
+    let mut chars = key.chars();
+    while let Some(ch) = name.get(pos..).and_then(|tail| tail.chars().next()) {
+        let Some(actual) = chars.next() else { return Ok(Ordering::Less) };
+        pos += ch.len_utf8();
+        let expected = if ch == '\\' { path_escape(name, &mut pos, quote)? } else { ch };
+        if actual != expected {
+            return Ok(actual.cmp(&expected));
+        }
+    }
+    Ok(if chars.next().is_some() { Ordering::Greater } else { Ordering::Equal })
+}
+
+fn path_escape(expr: &str, pos: &mut usize, quote: char) -> Result<char, PointerError> {
+    let error = PointerError::InvalidPathSyntax { offset: *pos };
+    let esc = expr.get(*pos..).and_then(|tail| tail.chars().next()).ok_or(error)?;
+    *pos += esc.len_utf8();
+    match esc {
+        '\\' | '/' => Ok(esc),
+        ch if ch == quote => Ok(ch),
+        'b' => Ok('\u{8}'),
+        'f' => Ok('\u{c}'),
+        'n' => Ok('\n'),
+        'r' => Ok('\r'),
+        't' => Ok('\t'),
+        'u' => {
+            let high = path_code_unit(expr, pos)?;
+            let scalar = if (0xd800..=0xdbff).contains(&high) {
+                if expr.get(*pos..*pos + 2) != Some("\\u") {
+                    return Err(error);
+                }
+                *pos += 2;
+                let low = path_code_unit(expr, pos)?;
+                if !(0xdc00..=0xdfff).contains(&low) {
+                    return Err(error);
+                }
+                0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
+            } else {
+                high
+            };
+            // A low surrogate on its own is not a Unicode scalar.
+            char::from_u32(scalar).ok_or(error)
+        }
+        _ => Err(error),
+    }
+}
+
+fn path_code_unit(expr: &str, pos: &mut usize) -> Result<u32, PointerError> {
+    let error = PointerError::InvalidPathSyntax { offset: *pos };
+    let digits = expr.as_bytes().get(*pos..*pos + 4).ok_or(error)?;
+    let mut unit = 0;
+    for &byte in digits {
+        unit = (unit << 4) | char::from(byte).to_digit(16).ok_or(error)?;
+    }
+    *pos += 4;
+    Ok(unit)
 }
 
 fn parse_optional_isize(bytes: &[u8], pos: &mut usize) -> Result<Option<isize>, PointerError> {
@@ -1313,6 +1336,9 @@ fn parse_optional_isize(bytes: &[u8], pos: &mut usize) -> Result<Option<isize>, 
             return Err(PointerError::InvalidPathSyntax { offset: start });
         }
         return Ok(None);
+    }
+    if bytes.get(digits_start) == Some(&b'0') && (negative || *pos - digits_start > 1) {
+        return Err(PointerError::InvalidPathSyntax { offset: start });
     }
 
     match isize::try_from(acc) {
@@ -1357,9 +1383,12 @@ fn parse_index_or_slice(
                 return Err(PointerError::InvalidPathSyntax { offset: *pos });
             }
             *pos += 1;
-            Ok(Selector::Slice { start: first, end, step })
+            // Value is nonzero-sized, so every list length fits isize. After
+            // clipping, MAX reaches the far end and len + MIN is at most -1.
+            let (lo, hi) = if step < 0 { (isize::MAX, isize::MIN) } else { (0, isize::MAX) };
+            Ok(Selector::Slice { start: first.unwrap_or(lo), end: end.unwrap_or(hi), step })
         }
-        _ => Err(PointerError::InvalidPathSyntax { offset: *pos }),
+        Some(_) | None => Err(PointerError::InvalidPathSyntax { offset: *pos }),
     }
 }
 
@@ -1367,10 +1396,11 @@ fn parse_index_or_slice(
 mod tests {
     use core::alloc::Allocator;
 
-    use blaze_own::testing::heap;
-    use blaze_own::{String as OwnString, Vec as OwnVec, format_in};
+    use blaze_own::testing::{FailAt, heap};
+    use blaze_own::{String as OwnString, text::format};
     use blaze_sim::{Broke, Config, Tape};
 
+    use crate::test_support::{ok, some};
     use crate::{Int, Map, Value};
 
     use super::{
@@ -1387,7 +1417,7 @@ mod tests {
     }
 
     fn put<A: Allocator + Copy>(m: &mut Map<A>, k: &str, v: Value<A>, alloc: A) {
-        let _ = m.insert(OwnString::from_str_in(k, alloc), v);
+        drop(m.insert(OwnString::from_str_in(k, alloc), v));
     }
 
     #[test]
@@ -1395,12 +1425,10 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
 
-        let mut foo = OwnVec::new_in(alloc);
-        foo.push(text("bar", alloc));
-        foo.push(text("baz", alloc));
+        let foo = Value::array_from([text("bar", alloc), text("baz", alloc)], alloc);
 
         let mut root_map = Map::new_in(alloc);
-        put(&mut root_map, "foo", Value::List(foo), alloc);
+        put(&mut root_map, "foo", foo, alloc);
         put(&mut root_map, "", int(0), alloc);
         put(&mut root_map, "a/b", int(1), alloc);
         put(&mut root_map, "c%d", int(2), alloc);
@@ -1414,15 +1442,10 @@ mod tests {
         let doc = Value::Map(root_map);
 
         assert_eq!(get(&doc, ""), Ok(Some(&doc)));
-        if let Ok(Some(v)) = get(&doc, "/foo")
-            && let Some(items) = v.as_list()
-        {
-            assert_eq!(items.len(), 2);
-        } else {
-            panic!("expected /foo to resolve to a 2-element list");
-        }
-        assert_eq!(get(&doc, "/foo/0").ok().flatten().and_then(Value::as_str), Some("bar"));
-        assert_eq!(get(&doc, "/foo/1").ok().flatten().and_then(Value::as_str), Some("baz"));
+        let resolved_list = some(ok(get(&doc, "/foo")));
+        assert_eq!(some(resolved_list.as_list()).len(), 2);
+        assert_eq!(ok(get(&doc, "/foo/0")).and_then(Value::as_str), Some("bar"));
+        assert_eq!(ok(get(&doc, "/foo/1")).and_then(Value::as_str), Some("baz"));
         assert_eq!(get(&doc, "/"), Ok(Some(&int(0))));
         assert_eq!(get(&doc, "/a~1b"), Ok(Some(&int(1))));
         assert_eq!(get(&doc, "/c%d"), Ok(Some(&int(2))));
@@ -1452,10 +1475,9 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
 
-        let mut list = OwnVec::new_in(alloc);
-        list.push(int(10));
+        let list = Value::array_from([int(10)], alloc);
         let mut root_map = Map::new_in(alloc);
-        put(&mut root_map, "arr", Value::List(list), alloc);
+        put(&mut root_map, "arr", list, alloc);
         let mut doc = Value::Map(root_map);
 
         // Append via `-`, replace via index, mutate via `get_mut`.
@@ -1522,9 +1544,8 @@ mod tests {
         assert_eq!(r4, Ok(map1("b", text("c", alloc))));
 
         // 5. {"a":["b"]} + {"a":"c"} => {"a":"c"}
-        let mut l5 = OwnVec::new_in(alloc);
-        l5.push(text("b", alloc));
-        let r5 = merge_patch(map1("a", Value::List(l5)), map1("a", text("c", alloc)), 16, alloc);
+        let l5 = Value::array_from([text("b", alloc)], alloc);
+        let r5 = merge_patch(map1("a", l5), map1("a", text("c", alloc)), 16, alloc);
         assert_eq!(r5, Ok(map1("a", text("c", alloc))));
 
         // 6. {"a":{"b":"c"}} + {"a":{"b":"d","c":null}} => {"a":{"b":"d"}}
@@ -1556,13 +1577,11 @@ mod tests {
         assert_eq!(r9, Ok(Value::Map(exp9)));
 
         // 10. [1,2] + {"a":"b","c":null} => {"a":"b"}
-        let mut t10 = OwnVec::new_in(alloc);
-        t10.push(int(1));
-        t10.push(int(2));
+        let t10 = Value::array_from([int(1), int(2)], alloc);
         let mut p10 = Map::new_in(alloc);
         put(&mut p10, "a", text("b", alloc), alloc);
         put(&mut p10, "c", Value::Null, alloc);
-        let r10 = merge_patch(Value::List(t10), Value::Map(p10), 16, alloc);
+        let r10 = merge_patch(t10, Value::Map(p10), 16, alloc);
         assert_eq!(r10, Ok(map1("a", text("b", alloc))));
 
         // Depth limit enforced iteratively.
@@ -1571,6 +1590,78 @@ mod tests {
             merge_patch(Value::Map(Map::new_in(alloc)), deep_patch, 2, alloc),
             Err(PointerError::MaxDepthExceeded { limit: 2 })
         );
+    }
+
+    #[test]
+    fn descendant_budget_bounds_queued_children() {
+        let allocations = |width: usize| {
+            let counter = FailAt::never(heap().alloc());
+            let doc = Value::array_from((0..width).map(|_| Value::Null), &counter);
+            let before = counter.seen();
+            let limits = PathLimits { most_steps: 1, ..PathLimits::SHIPPED };
+            assert!(matches!(
+                query(&doc, "$..missing", limits, &counter),
+                Err(PointerError::StepLimitExceeded { limit: 1 })
+            ));
+            counter.seen() - before
+        };
+        assert_eq!(allocations(1), allocations(1024));
+    }
+
+    #[test]
+    fn quoted_selectors_decode_unicode_and_validate_even_after_a_miss() {
+        let h = heap();
+        let alloc = h.alloc();
+        let mut map = Map::new_in(alloc);
+        put(&mut map, "é𝄞", int(1), alloc);
+        put(&mut map, "é𝄞x", int(2), alloc);
+        put(&mut map, "é", int(3), alloc);
+        put(&mut map, "\u{8}\u{c}'/", int(4), alloc);
+        let doc = Value::Map(map);
+        for (path, expected) in [
+            (r#"$["\u00e9\uD834\uDD1E"]"#, 1),
+            (r"$['é\ud834\udd1ex']", 2),
+            (r"$['\u00E9']", 3),
+            (r"$['\b\f\'\/']", 4),
+        ] {
+            let hits = query(&doc, path, PathLimits::SHIPPED, alloc);
+            assert!(hits.is_ok());
+            if let Ok(hits) = hits {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits.first().and_then(|v| v.as_i64()), Some(expected));
+            }
+        }
+        for path in [
+            r"$['\uD800']", r"$['\udc00']", r"$['\udc00\ud800']", r"$['\ud800\u0041']",
+            r"$['\u+123']", r"$['\u000']", r"$['\u0é00']", r"$['\z']", r#"$.missing["\'"]"#,
+            r#"$['\"']"#, "$['\n']", "$['\0']", "$[01]", "$[-0]", "$[1:02]",
+            "$[999999999999999999999999999999999999999999999999999999999999]",
+        ] {
+            assert!(matches!(
+                query(&doc, path, PathLimits::SHIPPED, alloc),
+                Err(PointerError::InvalidPathSyntax { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn escaped_selector_scratch_does_not_grow_with_name_length() {
+        let allocations = |count: usize| {
+            let h = heap();
+            let mut path = OwnString::from_str_in("$['", h.alloc());
+            for _ in 0..count {
+                path.push_str(r"\u0061");
+            }
+            path.push_str("']");
+            let counter = FailAt::never(h.alloc());
+            let doc = Value::Map(Map::new_in(&counter));
+            assert!(matches!(
+                query(&doc, path.as_str(), PathLimits::SHIPPED, &counter),
+                Ok(hits) if hits.is_empty()
+            ));
+            counter.seen()
+        };
+        assert_eq!(allocations(1), allocations(8192));
     }
 
     #[test]
@@ -1586,25 +1677,20 @@ mod tests {
         put(&mut b2, "author", text("Evelyn", alloc), alloc);
         put(&mut b2, "price", int(12), alloc);
 
-        let mut books = OwnVec::new_in(alloc);
-        books.push(Value::Map(b1));
-        books.push(Value::Map(b2));
+        let books = Value::array_from([Value::Map(b1), Value::Map(b2)], alloc);
 
         let mut bike = Map::new_in(alloc);
         put(&mut bike, "price", int(19), alloc);
 
         let mut store = Map::new_in(alloc);
-        put(&mut store, "book", Value::List(books), alloc);
+        put(&mut store, "book", books, alloc);
         put(&mut store, "bicycle", Value::Map(bike), alloc);
 
-        let mut items = OwnVec::new_in(alloc);
-        for i in 0i64..5 {
-            items.push(int(i * 10));
-        }
+        let items = Value::array_from((0i64..5).map(|i| int(i * 10)), alloc);
 
         let mut root_map = Map::new_in(alloc);
         put(&mut root_map, "store", Value::Map(store), alloc);
-        put(&mut root_map, "items", Value::List(items), alloc);
+        put(&mut root_map, "items", items, alloc);
         put(&mut root_map, "a.b", text("dotted", alloc), alloc);
         let doc = Value::Map(root_map);
 
@@ -1642,6 +1728,19 @@ mod tests {
             assert_eq!(list.len(), 2);
             assert_eq!(list.first().and_then(|v| v.as_i64()), Some(10));
             assert_eq!(list.get(1).and_then(|v| v.as_i64()), Some(20));
+        }
+
+        // A missing reverse stop is before index zero, unlike an explicit -1.
+        for (path, count, first) in [
+            ("$.items[:]", 5, Some(0)),
+            ("$.items[::-1]", 5, Some(40)),
+            ("$.items[:-1:-1]", 0, None),
+            ("$.items[2::-2]", 2, Some(20)),
+            ("$.items[::0]", 0, None),
+        ] {
+            let hits = ok(query(&doc, path, PathLimits::SHIPPED, alloc));
+            assert_eq!(hits.len(), count);
+            assert_eq!(hits.first().and_then(|v| v.as_i64()), first);
         }
 
         // $['a.b']
@@ -1718,63 +1817,52 @@ mod tests {
         //    and the underlying map stores the exact unescaped key.
         let mut ptr = OwnString::from_str_in("/", alloc);
         escape_token_into(key, &mut ptr).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "escape failed: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("escape failed: {e}")))
         })?;
 
         let mut doc = Value::Map(Map::new_in(alloc));
         // Also insert a decoy `"/"` key so swapped unescape order collides visibly when key == "~1".
         if key != "/" {
             set(&mut doc, "/~1", text("decoy", alloc), alloc).map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "decoy set failed: {e}").as_str().into())
+                Broke::oracle(format(alloc, format_args!("decoy set failed: {e}")))
             })?;
         }
         set(&mut doc, ptr.as_str(), int(777), alloc).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "set failed for {key:?}: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("set failed for {key:?}: {e}")))
         })?;
 
         let got = get_planted(&doc, ptr.as_str(), plant_wrong_unescape_order).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "get failed for {key:?}: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("get failed for {key:?}: {e}")))
         })?;
         if got != Some(&int(777)) {
-            return Err(Broke::Oracle(
-                format_in!(
-                    alloc,
-                    "round-trip mismatch for key={key:?} ptr={:?}: got {got:?}",
-                    ptr.as_str()
-                )
-                .as_str()
-                .into(),
-            ));
+            return Err(Broke::oracle(format(
+                alloc,
+                format_args!("round-trip mismatch for key={key:?} ptr={:?}: got {got:?}", ptr.as_str()),
+            )));
         }
 
         // 2. Verify direct map lookup matches the exact unescaped key.
         if doc.get(key) != Some(&int(777)) {
-            return Err(Broke::Oracle(
-                format_in!(alloc, "map did not contain unescaped key {key:?}")
-                    .as_str()
-                    .into(),
-            ));
+            return Err(Broke::oracle(format(
+                alloc,
+                format_args!("map did not contain unescaped key {key:?}"),
+            )));
         }
 
         // 3. Verify RFC 7396 merge_patch with `{ key: null }` deletes `key` while keeping siblings.
         let mut patch_map = Map::new_in(alloc);
         put(&mut patch_map, key, Value::Null, alloc);
         let patched = merge_patch(doc, Value::Map(patch_map), 8, alloc).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "merge_patch failed: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("merge_patch failed: {e}")))
         })?;
         if patched.get(key).is_some() {
-            return Err(Broke::Oracle(
-                format_in!(alloc, "RFC 7396 null patch did not delete key {key:?}")
-                    .as_str()
-                    .into(),
-            ));
+            return Err(Broke::oracle(format(
+                alloc,
+                format_args!("RFC 7396 null patch did not delete key {key:?}"),
+            )));
         }
         if key != "/" && patched.get("/") != Some(&text("decoy", alloc)) {
-            return Err(Broke::Oracle(
-                format_in!(alloc, "RFC 7396 null patch corrupted sibling key `/`")
-                    .as_str()
-                    .into(),
-            ));
+            return Err(Broke::oracle("RFC 7396 null patch corrupted sibling key `/`"));
         }
 
         Ok(())

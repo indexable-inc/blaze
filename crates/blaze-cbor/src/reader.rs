@@ -14,13 +14,6 @@ pub struct Reader<'a> {
     pub(crate) at: usize,
 }
 
-fn narrow(n: u64) -> usize {
-    match usize::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("checked against what is left of the input first"),
-    }
-}
-
 impl<'a> Reader<'a> {
     pub fn new(input: &'a [u8]) -> Reader<'a> {
         Reader { input, at: 0 }
@@ -35,16 +28,11 @@ impl<'a> Reader<'a> {
         Err(Error { at: self.at, why })
     }
 
-    fn left(&self) -> usize {
-        self.input.len() - self.at
-    }
-
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
-        if len > self.left() {
-            return self.fail(why::END_IN_VALUE);
-        }
-        let out = &self.input[self.at..self.at + len];
-        self.at += len;
+        let error = Error { at: self.at, why: why::END_IN_VALUE };
+        let end = self.at.checked_add(len).ok_or(error)?;
+        let out = self.input.get(self.at..end).ok_or(error)?;
+        self.at = end;
         Ok(out)
     }
 
@@ -122,11 +110,17 @@ impl<'a> Reader<'a> {
             self.at = start;
             return self.fail(what);
         }
-        if len > wide(self.left()) {
+        // A map entry needs both a key and a value, each at least one byte.
+        let left = self.input.len() - self.at;
+        let available = if major == crate::major::MAP { left / 2 } else { left };
+        if len > wide(available) {
             self.at = start;
             return self.fail(past);
         }
-        Ok(narrow(len))
+        let Ok(len) = usize::try_from(len) else {
+            return Err(Error { at: start, why: past });
+        };
+        Ok(len)
     }
 
     /// A byte string of at most `most` bytes, borrowed; `what` says which field's cap it passed.

@@ -1,25 +1,16 @@
-//! lean_gate: blaze's Lean proofs, held by the gate. The port of the deleted `lean_gate.py`, line
-//! for line: the same one JSON argument, `selftest`, text printed, exit status and bytes written
-//! (docs/plan/design/scripts.md, "Ports and their parity"); it runs the same `lake` commands.
-//! `DOC` below is the Python's docstring, which its usage error prints.
-//!
-//!     blaze run -q -p scripts --bin lean_gate -- '{"command": "sources"}'
-//!     blaze run -q -p scripts --bin lean_gate -- '{"command": "check"}'
-//!     blaze run -q -p scripts --bin lean_gate -- selftest
-//!
-//! The Python is deleted; `docs/plan/proofs.md` names this file as its generator. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
-//! the Python's `lake_of` (imported from mir_semantics.py) printed it.
+//! Lean source, proof and axiom checks for the gate. Generates docs/plan/proofs.md.
 
-/// The deleted lean_gate.py's docstring, as its usage error prints it.
-const DOC: &str = r#"lean_gate.py: blaze's Lean proofs, held by the gate (rule verified-compiler;
+#![forbid(unsafe_code)]
+
+const DOC: &str = r#"lean_gate: blaze's Lean proofs, held by the gate (rule verified-compiler;
 docs/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
 Lake packages with the pinned Lean, asks Lean which axioms each named theorem rests on, and holds
 the sources and the list people read to what is checked in.
 
-    uv run --frozen python harness/v2/lean_gate.py '{"command": "check"}'
-    uv run --frozen python harness/v2/lean_gate.py '{"command": "sources"}'
-    uv run --frozen python harness/v2/lean_gate.py '{"command": "write"}'
-    uv run --frozen python harness/v2/lean_gate.py selftest
+    blaze run -q -p scripts --bin lean_gate -- '{"command": "check"}'
+    blaze run -q -p scripts --bin lean_gate -- '{"command": "sources"}'
+    blaze run -q -p scripts --bin lean_gate -- '{"command": "write"}'
+    blaze run -q -p scripts --bin lean_gate -- selftest
 
 The input is one JSON object:
 
@@ -58,8 +49,11 @@ lean/theorems.json is the one list of what blaze claims is proved:
 toolchain, and only then: the gate never runs `lake update`, so a build never resolves anything.
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -76,7 +70,7 @@ use blaze_script::{
     run, toml, universal_newlines,
 };
 
-const SCRIPT: &str = "lean_gate.py";
+const SCRIPT: &str = "lean_gate";
 const LIST: &str = "lean/theorems.json";
 const PAGE: &str = "docs/plan/proofs.md";
 const MANIFEST: &str = "lean/analysis/lake-manifest.json";
@@ -106,8 +100,8 @@ impl Find {
             Find::Bare(word) => code
                 .match_indices(word)
                 .filter(|(at, _)| {
-                    let before = code[..*at].chars().next_back();
-                    let after = code[at + word.len()..].chars().next();
+                    let before = code.get(..*at).and_then(|s| s.chars().next_back());
+                    let after = code.get(at + word.len()..).and_then(|s| s.chars().next());
                     !before.is_some_and(|c| is_word(c) || c == '.' || c == '\'')
                         && !after.is_some_and(|c| is_word(c) || c == '\'')
                 })
@@ -252,41 +246,34 @@ fn said_get<'s>(said: &'s Said, name: &str) -> Option<&'s Vec<String>> {
 /// Lean source with its comments (`--` to the line's end, `/- .. -/` nested) and the insides of
 /// its string literals blanked; newlines stay, so a line number holds.
 fn without_comments(text: &str) -> String {
-    let text: Vec<char> = text.chars().collect();
-    let two = |i: usize| (text.get(i).copied(), text.get(i + 1).copied());
+    let mut chars = text.chars().peekable();
     let mut out = String::with_capacity(text.len());
-    let (mut i, mut depth, n) = (0, 0usize, text.len());
-    while i < n {
-        if depth > 0 {
-            if two(i) == (Some('/'), Some('-')) {
-                depth += 1;
-                i += 2;
-            } else if two(i) == (Some('-'), Some('/')) {
+    let mut depth = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == '/' && chars.next_if_eq(&'-').is_some() {
+            depth = depth.checked_add(1).unwrap_or_else(|| fail(SCRIPT, "Lean comment nesting overflow"));
+        } else if depth > 0 {
+            if ch == '-' && chars.next_if_eq(&'/').is_some() {
                 depth -= 1;
-                i += 2;
             } else {
-                out.push(if text[i] == '\n' { '\n' } else { ' ' });
-                i += 1;
+                out.push(if ch == '\n' { '\n' } else { ' ' });
             }
-        } else if two(i) == (Some('/'), Some('-')) {
-            depth = 1;
-            i += 2;
-        } else if two(i) == (Some('-'), Some('-')) {
-            while i < n && text[i] != '\n' {
-                i += 1;
+        } else if ch == '-' && chars.next_if_eq(&'-').is_some() {
+            if chars.any(|c| c == '\n') {
+                out.push('\n');
             }
-        } else if text[i] == '"' {
+        } else if ch == '"' {
             out.push('"');
-            i += 1;
-            while i < n && text[i] != '"' {
-                i += if text[i] == '\\' { 2 } else { 1 };
-                out.push(' ');
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    out.push('"');
+                    break;
+                }
+                let literal = if c == '\\' { chars.next().unwrap_or(' ') } else { c };
+                out.push(if literal == '\n' { '\n' } else { ' ' });
             }
-            out.push('"');
-            i += 1;
         } else {
-            out.push(text[i]);
-            i += 1;
+            out.push(ch);
         }
     }
     out
@@ -301,7 +288,8 @@ fn refused_words(p: &Patterns, path: &str, text: &str, allow: &[Allow]) -> Vec<S
             continue;
         }
         for start in find.starts(&code) {
-            let line = code[..start].matches('\n').count() + 1;
+            let prefix = code.get(..start).unwrap_or_else(|| fail(SCRIPT, &format!("{path}: invalid match offset {start}")));
+            let line = prefix.matches('\n').count() + 1;
             out.push(format!("{path}:{line}: `{word}`: a proof may not say it (allowed only by an entry of {LIST}'s `allow`)"));
         }
     }
@@ -309,7 +297,7 @@ fn refused_words(p: &Patterns, path: &str, text: &str, allow: &[Allow]) -> Vec<S
 }
 
 fn module_path(root: &Path, t: &Theorem) -> Option<PathBuf> {
-    let unders = PACKAGES.iter().find(|(name, _, _)| *name == t.package).map_or(&[][..], |(_, _, unders)| unders);
+    let (_, _, unders) = PACKAGES.iter().find(|(name, _, _)| *name == t.package)?;
     unders
         .iter()
         .map(|under| root.join(under).join(format!("{}.lean", t.module.replace('.', "/"))))
@@ -319,19 +307,18 @@ fn module_path(root: &Path, t: &Theorem) -> Option<PathBuf> {
 /// The statement of `name` as its module states it: from `theorem` up to its `:=` or `where`.
 /// The module may state it by a suffix of its full name (inside a namespace); the longest wins.
 fn statement(p: &Patterns, text: &str, name: &str) -> Option<String> {
-    let parts: Vec<&str> = name.split('.').collect();
-    for at in 0..parts.len() {
+    for short in std::iter::successors(Some(name), |&s| s.split_once('.').map(|(_, rest)| rest)) {
         // Python's `^theorem <short>(?=[\s:({\[])` in multiline mode.
-        let needle = format!("theorem {}", parts[at..].join("."));
-        let found = text.match_indices(&needle).map(|(start, _)| start).find(|start| {
-            let line_start = *start == 0 || text[..*start].ends_with('\n');
-            let next = text[start + needle.len()..].chars().next();
-            line_start && next.is_some_and(|c| is_space(c) || matches!(c, ':' | '(' | '{' | '['))
+        let needle = format!("theorem {short}");
+        let found = text.match_indices(&needle).find_map(|(start, _)| {
+            let line_start = start == 0 || text.get(..start)?.ends_with('\n');
+            let next = text.get(start + needle.len()..)?.chars().next()?;
+            (line_start && (is_space(next) || matches!(next, ':' | '(' | '{' | '['))).then_some(start)
         });
         let Some(start) = found else { continue };
-        let rest = &text[start..];
+        let rest = text.get(start..)?;
         let said = match p.statement_end.find(rest) {
-            Some(end) => &rest[..end.start()],
+            Some(end) => rest.get(..end.start())?,
             None => rest,
         };
         return Some(rstrip(said).to_owned());
@@ -340,14 +327,13 @@ fn statement(p: &Patterns, text: &str, name: &str) -> Option<String> {
 }
 
 fn lean_sources(root: &Path) -> Vec<String> {
-    let shown = root.display().to_string();
-    let argv = ["git", "-C", &shown, "ls-files", "-co", "--exclude-standard", "lean/*.lean", "crates/*.lean"];
+    let argv = ["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "lean/*.lean", "crates/*.lean"];
     let listed = match run(&argv, root) {
-        Ok(ran) if ran.status == 0 => universal_newlines(ran.out()),
+        Ok(ran) if ran.status == 0 => String::from_utf8(ran.stdout).unwrap_or_else(|e| fail(SCRIPT, &format!("git ls-files: {e}"))),
         Ok(ran) => fail(SCRIPT, &format!("`{}` exited {}: {}", argv.join(" "), ran.status, ran.err().trim())),
         Err(e) => fail(SCRIPT, &e),
     };
-    let mut out: Vec<String> = splitlines(&listed).into_iter().filter(|it| !it.contains("/.lake/")).map(str::to_owned).collect();
+    let mut out: Vec<String> = listed.split_terminator('\0').filter(|it| !it.contains("/.lake/")).map(str::to_owned).collect();
     out.sort();
     out
 }
@@ -389,7 +375,9 @@ fn py_index<'v>(value: &'v Value, key: &str) -> Result<&'v Value, String> {
         Value::Map(map) => map.get(key).ok_or_else(|| repr_str(key)),
         Value::List(_) => Err("list indices must be integers or slices, not str".to_owned()),
         Value::Text(_) => Err("string indices must be integers, not 'str'".to_owned()),
-        other => Err(format!("'{}' object is not subscriptable", py_type(other))),
+        Value::Null | Value::Bool(_) | Value::Float(_) | Value::Int(_) | Value::Bytes(_) => {
+            Err(format!("'{}' object is not subscriptable", py_type(value)))
+        }
     }
 }
 
@@ -417,7 +405,9 @@ fn pinned_of(manifest: &str) -> Result<Vec<(Value, Value)>, String> {
         Value::List(items) => items.iter().cloned().collect(),
         Value::Map(map) => map.iter().map(|(k, _)| json::text(k)).collect(),
         Value::Text(s) => s.chars().map(|c| json::text(c.encode_utf8(&mut [0; 4]))).collect(),
-        other => return Err(format!("'{}' object is not iterable", py_type(other))),
+        Value::Null | Value::Bool(_) | Value::Float(_) | Value::Int(_) | Value::Bytes(_) => {
+            return Err(format!("'{}' object is not iterable", py_type(packages)));
+        }
     };
     let mut pinned: Vec<(Value, Value)> = Vec::new();
     for item in &items {
@@ -468,8 +458,8 @@ fn manifest_problems(lakefile: &str, manifest: Option<&str>) -> Result<Vec<Strin
 
 fn list_problems(p: &Patterns, listed: &Listed) -> Vec<String> {
     let mut out = Vec::new();
-    let names: Vec<&str> = listed.theorems.iter().map(|t| t.name.as_str()).collect();
-    let twice: BTreeSet<&str> = names.iter().copied().filter(|n| names.iter().filter(|it| *it == n).count() > 1).collect();
+    let mut seen = BTreeSet::new();
+    let twice: BTreeSet<&str> = listed.theorems.iter().map(|t| t.name.as_str()).filter(|&name| !seen.insert(name)).collect();
     out.extend(twice.iter().map(|n| format!("{LIST}: `{n}` is listed twice")));
     for t in &listed.theorems {
         if !p.name.is_match(&t.name) || !p.name.is_match(&t.module) {
@@ -486,21 +476,28 @@ fn list_problems(p: &Patterns, listed: &Listed) -> Vec<String> {
 }
 
 /// The order of the page's rows: Python's `(r[:1], int(r[1:]) if r[1:].isdigit() else 0)`.
-fn row_key(row: &str) -> (String, u128) {
-    let first: String = row.chars().take(1).collect();
-    let rest = &row[first.len()..];
-    let number = if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) { rest.parse().unwrap_or(u128::MAX) } else { 0 };
-    (first, number)
+fn row_key(row: &str) -> (Option<char>, usize, &str) {
+    let mut chars = row.chars();
+    let first = chars.next();
+    let rest = chars.as_str();
+    // Compare decimal magnitudes without bounding the suffix to a machine integer.
+    let digits = if rest.bytes().all(|b| b.is_ascii_digit()) { rest.trim_start_matches('0') } else { "" };
+    (first, digits.len(), digits)
 }
 
 fn page(listed: &Listed, statements: &[(String, String)]) -> String {
     let mut by_row: Vec<(&str, Vec<&Theorem>)> = Vec::new();
+    let mut indices = BTreeMap::new();
     for t in &listed.theorems {
-        match by_row.iter_mut().find(|(row, _)| *row == t.row) {
-            Some(slot) => slot.1.push(t),
-            None => by_row.push((t.row.as_str(), vec![t])),
-        }
+        let idx = indices.entry(t.row.as_str()).or_insert_with(|| {
+            let index = by_row.len();
+            by_row.push((t.row.as_str(), Vec::new()));
+            index
+        });
+        let (_, group) = by_row.get_mut(*idx).unwrap_or_else(|| fail(SCRIPT, "missing theorem row"));
+        group.push(t);
     }
+    let statements: BTreeMap<&str, &str> = statements.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
     let axioms: Vec<String> = listed.axioms.iter().map(|a| format!("`{a}`")).collect();
     let counts: Vec<String> = PACKAGES
         .iter()
@@ -528,11 +525,11 @@ fn page(listed: &Listed, statements: &[(String, String)]) -> String {
         format!("{} theorems: {}.", listed.theorems.len(), counts.join(", ")),
         String::new(),
     ];
-    by_row.sort_by_key(|(row, _)| row_key(row));
+    by_row.sort_by(|a, b| row_key(a.0).cmp(&row_key(b.0)));
     for (row, theorems) in by_row {
         lines.extend([format!("## {row}"), String::new()]);
         for t in theorems {
-            let said = statements.iter().find(|(name, _)| *name == t.name).map_or("-- not found in its module", |(_, s)| s.as_str());
+            let said = statements.get(t.name.as_str()).copied().unwrap_or("-- not found in its module");
             lines.extend([
                 format!("**`{}`** (`{}`, `{}`): {}", t.name, t.module, package_dir(&t.package), t.says),
                 String::new(),
@@ -563,10 +560,7 @@ fn sources(p: &Patterns, root: &Path, listed: &Listed) -> (Vec<String>, Vec<(Str
         let said = module_path(root, t).and_then(|path| statement(p, &text_of(&path), &t.name));
         match said {
             None => wrong.push(format!("{LIST}: `{}` is not stated in `{}` ({})", t.name, t.module, package_dir(&t.package))),
-            Some(said) => match statements.iter_mut().find(|(name, _)| *name == t.name) {
-                Some(slot) => slot.1 = said,
-                None => statements.push((t.name.clone(), said)),
-            },
+            Some(said) => statements.push((t.name.clone(), said)),
         }
     }
     for path in lean_sources(root) {
@@ -591,10 +585,6 @@ fn sources(p: &Patterns, root: &Path, listed: &Listed) -> (Vec<String>, Vec<(Str
         Ok(problems) => wrong.extend(problems),
         Err(e) => fail(SCRIPT, &format!("lean/analysis/lakefile.toml is not TOML: {e}")),
     }
-    let page_path = root.join(PAGE);
-    if !page_path.is_file() || read_text(&page_path).as_deref() != Some(page(listed, &statements).as_str()) {
-        wrong.push(format!("{PAGE} is stale: run {SCRIPT} with command `write` and commit it"));
-    }
     (wrong, statements)
 }
 
@@ -611,11 +601,15 @@ fn axioms_file(theorems: &[&Theorem]) -> String {
 fn axioms_said(p: &Patterns, output: &str) -> Said {
     let mut said = Said::new();
     for found in p.axioms.captures_iter(output) {
-        let axioms = found[2].split(',').map(strip).filter(|a| !a.is_empty()).map(str::to_owned).collect();
-        said_set(&mut said, &found[1], axioms);
+        let (Some(name), Some(list)) = (found.get(1), found.get(2)) else {
+            fail(SCRIPT, "missing theorem name or axiom list in Lean output");
+        };
+        let axioms = list.as_str().split(',').map(strip).filter(|a| !a.is_empty()).map(str::to_owned).collect();
+        said_set(&mut said, name.as_str(), axioms);
     }
     for found in p.no_axioms.captures_iter(output) {
-        said_set(&mut said, &found[1], Vec::new());
+        let Some(name) = found.get(1) else { fail(SCRIPT, "missing theorem name in Lean output") };
+        said_set(&mut said, name.as_str(), Vec::new());
     }
     said
 }
@@ -630,7 +624,7 @@ fn axiom_problems(theorems: &[&Theorem], said: &Said, allowed: &[String]) -> Vec
             ));
             continue;
         };
-        let extra: Vec<&str> = got.iter().map(String::as_str).filter(|a| !allowed.iter().any(|it| it == a)).collect();
+        let extra: Vec<&str> = got.iter().map(String::as_str).filter(|a| *a == "sorryAx" || !allowed.iter().any(|it| it == a)).collect();
         if !extra.is_empty() {
             let named: Vec<String> = extra.iter().map(|a| format!("`{a}`")).collect();
             let sorry = if extra.contains(&"sorryAx") { ": it is not proved (`sorryAx` is a `sorry`)" } else { "" };
@@ -642,20 +636,18 @@ fn axiom_problems(theorems: &[&Theorem], said: &Said, allowed: &[String]) -> Vec
 
 /// The last `n` characters of `text`, as Python's `text[-n:]`.
 fn tail(text: &str, n: usize) -> &str {
-    let count = text.chars().count();
-    if count <= n {
-        return text;
-    }
-    let skip = text.char_indices().nth(count - n).map_or(text.len(), |(at, _)| at);
-    &text[skip..]
+    let Some(last) = n.checked_sub(1) else { return "" };
+    let Some((start, _)) = text.char_indices().nth_back(last) else { return text };
+    text.get(start..).unwrap_or_else(|| fail(SCRIPT, "invalid log tail boundary"))
 }
 
 fn lake_run(argv: &[String], cwd: &Path) -> (i32, String) {
     let start = Instant::now();
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let Some((_, command)) = args.split_first() else { fail(SCRIPT, "missing lake executable") };
     let done = run(&args, cwd).unwrap_or_else(|e| fail(SCRIPT, &e));
     let took = start.elapsed().as_secs_f64();
-    println!("{SCRIPT}: `{}` in {}: exit {}, {took:.0} s", args[1..].join(" "), cwd.display(), done.status);
+    println!("{SCRIPT}: `{}` in {}: exit {}, {took:.0} s", command.join(" "), cwd.display(), done.status);
     (done.status, universal_newlines(done.out()) + &universal_newlines(done.err()))
 }
 
@@ -672,16 +664,19 @@ fn mathlib_cache_present(analysis_dir: &Path) -> bool {
             continue;
         }
         visited += 1;
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => fail(SCRIPT, &format!("cannot list {}: {e}", dir.display())),
         };
         for entry in entries {
-            let Ok(entry) = entry else { continue };
+            let entry = entry.unwrap_or_else(|e| fail(SCRIPT, &format!("cannot read entry in {}: {e}", dir.display())));
             let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|e| e == "olean") {
+            let kind = entry.file_type().unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
+            if kind.is_file() && path.extension().is_some_and(|e| e == "olean") {
                 return true;
             }
-            if path.is_dir() && depth < MAX_DEPTH {
+            if kind.is_dir() && depth < MAX_DEPTH {
                 stack.push((path, depth + 1));
             }
         }
@@ -692,7 +687,7 @@ fn mathlib_cache_present(analysis_dir: &Path) -> bool {
 fn build(root: &Path, lake: &Path, package: &str) -> Vec<String> {
     let dir = package_dir(package);
     let cwd = root.join(dir);
-    let lake = lake.display().to_string();
+    let lake = lake.to_str().unwrap_or_else(|| fail(SCRIPT, "lake path is not UTF-8")).to_owned();
     let mut steps = vec![vec![lake.clone(), "build".to_owned()]];
     if package == "analysis" {
         if mathlib_cache_present(&cwd) {
@@ -704,7 +699,8 @@ fn build(root: &Path, lake: &Path, package: &str) -> Vec<String> {
     for argv in steps {
         let (code, log) = lake_run(&argv, &cwd);
         if code != 0 {
-            return vec![format!("`lake {}` in {dir} failed ({code}):\n{}", argv[1..].join(" "), tail(&log, 6000))];
+            let Some((_, command)) = argv.split_first() else { fail(SCRIPT, "missing lake executable") };
+            return vec![format!("`lake {}` in {dir} failed ({code}):\n{}", command.join(" "), tail(&log, 6000))];
         }
         if log.contains(SORRY) {
             let lines: Vec<&str> = splitlines(&log).into_iter().filter(|line| line.contains(SORRY)).collect();
@@ -726,19 +722,24 @@ fn axioms(p: &Patterns, root: &Path, lake: &Path, package: &str, listed: &Listed
         if let Err(e) = std::fs::write(&file, axioms_file(&theorems)) {
             fail(SCRIPT, &blaze_script::os_error(&e, &file.display().to_string()));
         }
-        let argv = [lake.display().to_string(), "env".to_owned(), "lean".to_owned(), file.display().to_string()];
+        let argv = [
+            lake.to_str().unwrap_or_else(|| fail(SCRIPT, "lake path is not UTF-8")).to_owned(),
+            "env".to_owned(), "lean".to_owned(),
+            file.to_str().unwrap_or_else(|| fail(SCRIPT, "axioms path is not UTF-8")).to_owned(),
+        ];
         lake_run(&argv, &root.join(package_dir(package)))
     };
     let said = axioms_said(p, &log);
     let mut wrong = axiom_problems(&theorems, &said, &listed.axioms);
-    if !wrong.is_empty() && code != 0 {
-        wrong.push(format!("Lean said, of {}'s axioms file:\n{}", package_dir(package), tail(&log, 3000)));
+    if code != 0 {
+        wrong.push(format!("Lean exited {code}, reporting on {}'s axioms file:\n{}", package_dir(package), tail(&log, 3000)));
     }
     (wrong, said)
 }
 
 fn table(listed: &Listed, said: &Said) -> String {
-    let width = listed.theorems.iter().map(|t| t.name.chars().count()).max().unwrap_or(0);
+    // Formatting widths must fit in u16. Longer names still print in full.
+    let width = listed.theorems.iter().map(|t| t.name.chars().count()).max().unwrap_or(0).min(usize::from(u16::MAX));
     let mut rows = vec![format!("{:<width$}  row  axioms", "theorem")];
     for t in &listed.theorems {
         let got = match said_get(said, &t.name) {
@@ -751,13 +752,11 @@ fn table(listed: &Listed, said: &Said) -> String {
     rows.join("\n")
 }
 
-/// mir_semantics.py's `lake_of`: the pinned toolchain's lake, `given` or the one elan keeps for
-/// lean/lean-toolchain's pin. Its refusals carry that script's name, as the Python's did.
+/// Use the explicit absolute path or elan's installation for lean/lean-toolchain.
 fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
-    const OWNER: &str = "mir_semantics.py";
     if !given.is_empty() {
-        if !given.starts_with('/') {
-            fail(OWNER, &format!("`lake` is `{given}`: give the pinned toolchain's lake by an absolute path"));
+        if !Path::new(given).is_absolute() {
+            fail(SCRIPT, &format!("`lake` is `{given}`: give the pinned toolchain's lake by an absolute path"));
         }
         return PathBuf::from(given);
     }
@@ -765,7 +764,7 @@ fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
     let lake = home.join(".elan/toolchains").join(pin.replace('/', "--").replace(':', "---")).join("bin/lake");
     if !lake.is_file() {
         fail(
-            OWNER,
+            SCRIPT,
             &format!(
                 "no `{}` (the toolchain lean/lean-toolchain pins, `{pin}`): install it, or give `lake` by an absolute path",
                 lake.display()
@@ -776,21 +775,34 @@ fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
 }
 
 fn main_with(p: &Patterns, it: &Args) {
-    // `Path(root).resolve()`: a root that is not there is found out when the list is read.
     let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+        std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", it.root)));
     let listed = read_list(&root);
     let (mut wrong, statements) = sources(p, &root, &listed);
+    let path = root.join(PAGE);
+    let rendered = page(&listed, &statements);
     if it.command == "write" {
-        let path = root.join(PAGE);
-        if let Err(e) = std::fs::write(&path, page(&listed, &statements)) {
+        if !wrong.is_empty() {
+            fail(SCRIPT, &wrong.join("\n"));
+        }
+        if let Err(e) = atomic::write(&path, rendered.as_bytes()) {
             fail(SCRIPT, &blaze_script::os_error(&e, &path.display().to_string()));
         }
         return;
     }
+    if read_text(&path).as_deref() != Some(rendered.as_str()) {
+        wrong.push(format!("{PAGE} is stale: run {SCRIPT} with command `write` and commit it"));
+    }
     let mut said = Said::new();
+    if it.command == "check" && it.packages.is_empty() {
+        wrong.push("check requires at least one Lean package".to_owned());
+    }
     if it.command == "check" && wrong.is_empty() {
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let home = match std::env::var_os("HOME") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            Some(_) | None if !it.lake.is_empty() => PathBuf::new(),
+            Some(_) | None => fail(SCRIPT, "HOME is missing or empty, give an absolute lake path"),
+        };
         let lake = lake_of(&it.lake, &root, &home);
         for package in &it.packages {
             wrong.extend(build(&root, &lake, package));
@@ -808,7 +820,7 @@ fn main_with(p: &Patterns, it: &Args) {
     if !it.out.is_empty() {
         let detail = wrong.first().map_or("", |w| splitlines(w).first().copied().unwrap_or(""));
         let verdict = if wrong.is_empty() { "pass" } else { "fail" };
-        if let Err(e) = std::fs::write(&it.out, outcomes(verdict, detail)) {
+        if let Err(e) = atomic::write(Path::new(&it.out), outcomes(verdict, detail).as_bytes()) {
             fail(SCRIPT, &blaze_script::os_error(&e, &it.out));
         }
     }
@@ -848,7 +860,7 @@ fn repr_said(said: &Said) -> String {
         .iter()
         .map(|(name, axioms)| {
             let inner: Vec<String> = axioms.iter().map(|a| repr_str(a)).collect();
-            let tuple = if inner.len() == 1 { format!("({},)", inner[0]) } else { format!("({})", inner.join(", ")) };
+            let tuple = if let [one] = inner.as_slice() { format!("({one},)") } else { format!("({})", inner.join(", ")) };
             format!("{}: {tuple}", repr_str(name))
         })
         .collect();
@@ -952,12 +964,13 @@ fn selftest(p: &Patterns) {
     let sorried = axioms_said(p, "'Blaze.Mir.run_mono' depends on axioms: [sorryAx]\n");
     let wrong = axiom_problems(&refs, &sorried, &listed.axioms);
     expect(
-        wrong.len() == 2 && wrong[0].contains("`sorryAx`") && wrong[1].contains("printed no axioms"),
+        matches!(wrong.as_slice(), [first, second] if first.contains("`sorryAx`") && second.contains("printed no axioms")),
         &format!("a sorry and a missing theorem: {}", repr_strs(&wrong)),
     );
+    let [run_mono, _] = &theorems;
     let native = axioms_said(p, "'Blaze.Mir.run_mono' depends on axioms: [propext, Lean.ofReduceBool]\n");
     expect(
-        axiom_problems(&refs[..1], &native, &listed.axioms).first().is_some_and(|w| w.contains("`Lean.ofReduceBool`")),
+        axiom_problems(&[run_mono], &native, &listed.axioms).first().is_some_and(|w| w.contains("`Lean.ofReduceBool`")),
         "native evaluation is refused",
     );
     let shown = table(&listed, &said);
@@ -965,7 +978,7 @@ fn selftest(p: &Patterns) {
 
     let both = list_problems(p, &listed);
     expect(both.is_empty(), &repr_strs(&both));
-    let twice = Listed { axioms: axioms_allowed.clone(), theorems: vec![theorems[0].clone(), theorems[0].clone()], allow: Vec::new() };
+    let twice = Listed { axioms: axioms_allowed.clone(), theorems: vec![run_mono.clone(), run_mono.clone()], allow: Vec::new() };
     expect(list_problems(p, &twice).iter().any(|w| w.contains("listed twice")), "a theorem listed twice");
     let bare = Listed { axioms: Vec::new(), theorems: theorems.to_vec(), allow: Vec::new() };
     expect(list_problems(p, &bare).iter().any(|w| w.contains("`axioms` is empty")), "no allowed axioms is a problem");
@@ -994,7 +1007,7 @@ fn selftest(p: &Patterns) {
     expect(text.contains("2 theorems: 2 in `lean`, 0 in `lean/analysis`.") && text.contains("-- not found in its module"), &text);
     let given = input::parse::<Args>(r#"{"command": "check", "packages": ["core"]}"#, SCRIPT);
     let packages: Vec<String> = given.packages.iter().map(|it| repr_str(it)).collect();
-    let tuple = if packages.len() == 1 { format!("({},)", packages[0]) } else { format!("({})", packages.join(", ")) };
+    let tuple = if let [one] = packages.as_slice() { format!("({one},)") } else { format!("({})", packages.join(", ")) };
     expect(
         given.root == "." && given.lake.is_empty() && given.packages == ["core"],
         &format!(
@@ -1036,15 +1049,17 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Patterns;
 
     /// Every pattern compiles with the regex features the lock builds (a `(?i)` needs
     /// `unicode-case`), so a missing feature fails `blaze test`, not the script's first run.

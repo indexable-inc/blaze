@@ -5,8 +5,8 @@
 //!   2 KB L1 slot lookup, early empty-slot rejection, and one `u64` compare (zero `memcmp`, zero
 //!   second load, zero length table load).
 //! - Sequence-participating words occupy `WORDS[0..SEQ_WORD_COUNT]` so `SEQ_DFA`'s `u8` alphabet
-//!   stays compact (`<= 130` symbols) while `WORDS` scales to `1,023` words (`u16` IDs packed
-//!   with 6 lex-time context flag bits inside the same 12-byte `Tok`).
+//!   stays compact (`<= 130` symbols) while `WORDS` uses nine-bit IDs packed
+//!   with seven lex-time context flag bits inside the same 12-byte `Tok`.
 //! - The sequences compile at `const` time via [`bstd::automaton::compile_token_dfa`] into one
 //!   L1-resident equivalence-class + comb-compressed Aho-Corasick [`bstd::automaton::TokenDfa`]
 //!   (`<= 16 KB`), stepped inside the single streaming walk pass.
@@ -18,15 +18,15 @@ use crate::{RENAMES, Template};
 /// Longest sequence pattern length in symbols (re-exported for differential tests).
 pub(crate) const LIVE: usize = 8;
 
-/// Bitmask for extracting the 10-bit word index from `Tok::wf` (`0..1023`, `NO_WORD = 0x03FF`).
-pub(crate) const WORD_MASK: u16 = 0x03FF;
+/// The seventh context flag shares the packed field with the nine-bit word index.
+pub(crate) const WORD_MASK: u16 = 0x01FF;
 
 /// A token that is no word of [`WORDS`].
 pub(crate) const NO_WORD: u16 = WORD_MASK;
 
 /// Every word referenced by [`SEQS`] MUST appear in `WORDS[..SEQ_WORD_COUNT]`, keeping
 /// `SEQ_DFA`'s `u8` symbol alphabet compact (~120 symbols) while allowing `WORDS` to grow up to
-/// `1,023` entries (`u16`).
+/// the sentinel limit below.
 ///
 /// Kept as a plain literal slice (not a computed `const` block) so const-eval indexing is O(1).
 pub(crate) const SEQ_WORD_COUNT: usize = 106;
@@ -108,6 +108,7 @@ pub(crate) const WORDS: &[&str] = &[
     // `capability_shadowed`
     "Cx", "Fs", "Dir", "Clock", "Env", "Net", "Rng", "Out", "Allocator",
     // `parallel_maps`
+    "Map", "Set", "OrderMap", "OrderSet",
     "UnmanagedMap", "FrameMap", "UnmanagedSet", "FrameSet",
     // `parallel_buckets`
     "SVec",
@@ -129,12 +130,23 @@ pub(crate) const WORDS: &[&str] = &[
     // Wave 2 syntax lints
     "option_env", "MaybeUninit", "replace", "from_mode", "splitn", "step_by", "skip",
     "resize", "OpenOptions",
-    // IR exhaustiveness and error provenance.
-    "exhaustive_ir", "map_err", "ignored", "Source",
+    // Error provenance and key builders.
+    "map_err", "ignored", "Source",
 ];
 
+pub(crate) const fn byte_index(byte: u8) -> usize {
+    usize::from_le_bytes(crate::zero_extend([byte]))
+}
+
+// WORDS is bounded by the nine-bit sentinel below.
+const fn word_id(index: usize) -> u16 {
+    let [lo, hi, ..] = index.to_le_bytes();
+    u16::from_le_bytes([lo, hi])
+}
+
 const _: () = {
-    assert!(WORDS.len() < NO_WORD as usize, "word numbers fit in 10 bits below NO_WORD");
+    let limit = usize::from_le_bytes(crate::zero_extend(NO_WORD.to_le_bytes()));
+    assert!(WORDS.len() < limit, "word numbers fit in 9 bits below NO_WORD");
     assert!(bytes_eq(WORDS[SEQ_WORD_COUNT - 1].as_bytes(), b"transmute_copy"), "SEQ_WORD_COUNT matches last SEQ word");
     assert!(bytes_eq(WORDS[SEQ_WORD_COUNT].as_bytes(), b"use"), "SEQ_WORD_COUNT matches first EXTRA word");
 };
@@ -181,14 +193,10 @@ const fn window_short(bytes: &[u8]) -> u64 {
 
 #[inline(always)]
 const fn read_u64_le_const(bytes: &[u8], at: usize) -> u64 {
-    (bytes[at] as u64)
-        | ((bytes[at + 1] as u64) << 8)
-        | ((bytes[at + 2] as u64) << 16)
-        | ((bytes[at + 3] as u64) << 24)
-        | ((bytes[at + 4] as u64) << 32)
-        | ((bytes[at + 5] as u64) << 40)
-        | ((bytes[at + 6] as u64) << 48)
-        | ((bytes[at + 7] as u64) << 56)
+    u64::from_le_bytes([
+        bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3],
+        bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7],
+    ])
 }
 
 #[inline(always)]
@@ -218,8 +226,8 @@ const SHORT_COUNT: usize = {
 const LONG_COUNT: usize = WORDS.len() - SHORT_COUNT;
 
 const _: () = {
-    assert!(SHORT_COUNT < u8::MAX as usize, "short words fit in u8 slot index");
-    assert!(LONG_COUNT < u8::MAX as usize, "long words fit in u8 slot index");
+    assert!(SHORT_COUNT < byte_index(u8::MAX), "short words fit in u8 slot index");
+    assert!(LONG_COUNT < byte_index(u8::MAX), "long words fit in u8 slot index");
 };
 
 const EMPTY_SLOT: u8 = u8::MAX;
@@ -253,7 +261,7 @@ static SHORT_ID: [u16; SHORT_COUNT] = {
     let mut s = 0usize;
     while i < WORDS.len() {
         if WORDS[i].len() <= 8 {
-            out[s] = i as u16;
+            out[s] = word_id(i);
             s += 1;
         }
         i += 1;
@@ -313,7 +321,7 @@ static SHORT_SLOTS: [u8; SHORT_SLOTS_LEN] = {
     let mut slots = [EMPTY_SLOT; SHORT_SLOTS_LEN];
     let mut s = 0usize;
     while s < SHORT_COUNT {
-        slots[short_slot(SHORT_W0_CONST[s], SHORT_MULTIPLIER)] = s as u8;
+        slots[short_slot(SHORT_W0_CONST[s], SHORT_MULTIPLIER)] = s.to_le_bytes()[0];
         s += 1;
     }
     slots
@@ -346,7 +354,7 @@ const LONG_ENTRIES_CONST: [LongEntry; LONG_COUNT] = {
         let bytes = WORDS[i].as_bytes();
         if bytes.len() > 8 {
             let (w0, w1, w2) = long_windows_const(bytes);
-            out[s] = LongEntry { w0, w1, w2, id: i as u16, len: bytes.len() as u8, _pad: [0; 5] };
+            out[s] = LongEntry { w0, w1, w2, id: word_id(i), len: bytes.len().to_le_bytes()[0], _pad: [0; 5] };
             s += 1;
         }
         i += 1;
@@ -370,7 +378,7 @@ const LONG_MULTIPLIER: u64 = {
         let mut ok = true;
         while s < LONG_COUNT {
             let e = LONG_ENTRIES_CONST[s];
-            let slot = long_slot(e.w0, e.w1, e.len as usize, multiplier);
+            let slot = long_slot(e.w0, e.w1, byte_index(e.len), multiplier);
             let bit = 1u64 << (slot & 63);
             if (taken[slot >> 6] & bit) != 0 {
                 ok = false;
@@ -395,7 +403,7 @@ static LONG_SLOTS: [u8; LONG_SLOTS_LEN] = {
     let mut s = 0usize;
     while s < LONG_COUNT {
         let e = LONG_ENTRIES_CONST[s];
-        slots[long_slot(e.w0, e.w1, e.len as usize, LONG_MULTIPLIER)] = s as u8;
+        slots[long_slot(e.w0, e.w1, byte_index(e.len), LONG_MULTIPLIER)] = s.to_le_bytes()[0];
         s += 1;
     }
     slots
@@ -414,9 +422,10 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
         return NO_WORD;
     }
     if len <= 8 {
-        let w0 = if let Some(first8) = bytes.get(start..).and_then(|s| s.first_chunk::<8>()) {
-            u64::from_le_bytes(*first8) & (u64::MAX >> ((8 - len) << 3))
-        } else if let Some(tail) = start.checked_add(len).and_then(|end| bytes.get(start..end)) {
+        let Some(rest) = bytes.get(start..) else { return NO_WORD };
+        let w0 = if rest.len() >= 8 {
+            read_u64_le_const(rest, 0) & (u64::MAX >> ((8 - len) << 3))
+        } else if let Some(tail) = rest.get(..len) {
             window_short(tail)
         } else {
             return NO_WORD;
@@ -425,39 +434,28 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
         if slot == EMPTY_SLOT {
             return NO_WORD;
         }
-        let s = slot as usize;
+        let s = usize::from(slot);
         if SHORT_W0[s] == w0 {
             return SHORT_ID[s];
         }
         return NO_WORD;
     }
     // Long path (`9 <= len <= MAX_WORD_LEN`).
-    let end = match start.checked_add(len) {
-        Some(e) if e <= bytes.len() => e,
-        _ => return NO_WORD,
+    let Some(word) = bytes.get(start..).and_then(|rest| rest.get(..len)) else {
+        return NO_WORD;
     };
-    let first8 = match bytes[start..].first_chunk::<8>() {
-        Some(c) => *c,
-        None => return NO_WORD,
-    };
-    let last8 = match bytes[end - 8..].first_chunk::<8>() {
-        Some(c) => *c,
-        None => return NO_WORD,
-    };
-    let w0 = u64::from_le_bytes(first8);
-    let w1 = u64::from_le_bytes(last8);
+    let w0 = read_u64_le_const(word, 0);
+    let w1 = read_u64_le_const(word, len - 8);
     let slot = LONG_SLOTS[long_slot(w0, w1, len, LONG_MULTIPLIER)];
     if slot == EMPTY_SLOT {
         return NO_WORD;
     }
-    let entry = LONG_ENTRIES[slot as usize];
-    if ((entry.w0 ^ w0) | (entry.w1 ^ w1) | ((entry.len as u64) ^ (len as u64))) == 0 {
+    let entry = LONG_ENTRIES[usize::from(slot)];
+    if (entry.w0 == w0) & (entry.w1 == w1) & (usize::from(entry.len) == len) {
         if len <= 16 {
             return entry.id;
         }
-        if let Some(mid8) = bytes[start + 8..].first_chunk::<8>()
-            && u64::from_le_bytes(*mid8) == entry.w2
-        {
+        if read_u64_le_const(word, 8) == entry.w2 {
             return entry.id;
         }
     }
@@ -465,16 +463,20 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
 }
 
 /// The number of `word` in [`WORDS`]. Panics, a compile error in a `const`, when it is not there.
-pub(crate) const fn word(word: &str) -> u16 {
+pub(crate) const fn word_index(word: &str) -> usize {
     let mut at = 0;
     // Bounded: one turn per word of the table.
     while at < WORDS.len() {
         if bytes_eq(WORDS[at].as_bytes(), word.as_bytes()) {
-            return at as u16;
+            return at;
         }
         at += 1;
     }
     panic!("a word the rules compare is missing from WORDS")
+}
+
+pub(crate) const fn word(name: &str) -> u16 {
+    word_id(word_index(name))
 }
 
 /// Bitmask classes for O(1) dispatch in `Pass::on_word` (`WORD_CLASS[t.word() as usize]`).
@@ -501,7 +503,6 @@ pub(crate) const WC_MOD_COMPILE_PAT: u64 = 1 << 19;
 pub(crate) const WC_MOD_ZIP: u64 = 1 << 20;
 pub(crate) const WC_MOD_COLLECT: u64 = 1 << 21;
 pub(crate) const WC_DECL_INTRO: u64 = 1 << 22;
-pub(crate) const WC_MOD_WILDCARD_IR: u64 = 1 << 23;
 pub(crate) const WC_MOD_SWALLOWED_ERROR: u64 = 1 << 24;
 pub(crate) const WC_MOD_STORE_DROP: u64 = 1 << 25;
 pub(crate) const WC_MOD_ANY: u64 = WC_MOD_DISCARDED
@@ -516,7 +517,6 @@ pub(crate) const WC_MOD_ANY: u64 = WC_MOD_DISCARDED
     | WC_MOD_COMPILE_PAT
     | WC_MOD_ZIP
     | WC_MOD_COLLECT
-    | WC_MOD_WILDCARD_IR
     | WC_MOD_SWALLOWED_ERROR
     | WC_MOD_STORE_DROP;
 
@@ -558,7 +558,6 @@ pub(crate) const SAW_ATTR_SPECIAL: u64 = 1 << 31;
 pub(crate) const SAW_ZIP: u64 = 1 << 32;
 pub(crate) const SAW_COMPILE_PAT: u64 = 1 << 33;
 pub(crate) const SAW_COLLECT: u64 = 1 << 34;
-pub(crate) const SAW_EXHAUSTIVE_IR: u64 = 1 << 35;
 pub(crate) const SAW_KEY_BUILDER: u64 = 1 << 36;
 
 /// Word indices in [`WORDS`] for O(1) integer dispatch without string comparisons.
@@ -680,7 +679,7 @@ const fn mark_all(table: &mut [u64; WORDS.len()], words: &[&str], bit: u64) {
     let mut at = 0;
     // Bounded: one turn per word given.
     while at < words.len() {
-        table[word(words[at]) as usize] |= bit;
+        table[word_index(words[at])] |= bit;
         at += 1;
     }
 }
@@ -732,6 +731,7 @@ pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
         &mut table,
         &[
             "Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque",
+            "Map", "Set", "OrderMap", "OrderSet",
             "format", "to_string", "to_owned", "to_vec",
         ],
         WC_MOD_ALLOC_LOOP,
@@ -744,12 +744,11 @@ pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
     );
     mark_all(&mut table, &["zip"], WC_MOD_ZIP);
     mark_all(&mut table, &["collect"], WC_MOD_COLLECT);
-    mark_all(&mut table, &["match"], WC_MOD_WILDCARD_IR);
     mark_all(&mut table, &["map_err", "Err"], WC_MOD_SWALLOWED_ERROR);
     mark_all(&mut table, &["ok", "_", "Err", "ignored"], WC_MOD_STORE_DROP);
     let mut at = 0;
     while at < RENAMES.len() {
-        table[word(RENAMES[at].old) as usize] |= WC_RENAME;
+        table[word_index(RENAMES[at].old)] |= WC_RENAME;
         at += 1;
     }
     table
@@ -784,11 +783,7 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
     mark_all(&mut table, &["Duration"], SAW_DURATION);
     mark_all(&mut table, &["Hasher", "ContentId", "blake3", "Digest"], SAW_DIGEST);
     mark_all(&mut table, &["Hasher", "ContentId", "Source"], SAW_KEY_BUILDER);
-    mark_all(
-        &mut table,
-        &["ByHash", "HashMap", "BTreeMap", "UnmanagedMap", "FrameMap", "HashSet", "UnmanagedSet", "FrameSet"],
-        SAW_MAP_SET,
-    );
+    mark_all(&mut table, crate::rules::parallel_maps::MAP_SET_TYPES, SAW_MAP_SET);
     mark_all(&mut table, BUCKET_VEC_TYPES, SAW_BUCKET_VEC);
     mark_all(&mut table, &["too_many_arguments"], SAW_TOO_MANY_ARGS);
     mark_all(
@@ -821,12 +816,11 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
         SAW_COMPILE_PAT,
     );
     mark_all(&mut table, &["collect"], SAW_COLLECT);
-    mark_all(&mut table, &["exhaustive_ir"], SAW_EXHAUSTIVE_IR);
     // Any word that starts a sequence pattern sets `SAW_SEQ`.
     let mut k = 0;
     while k < SEQS.len() {
         if let E::W(name) = SEQS[k].elems[0] {
-            table[word(name) as usize] |= SAW_SEQ;
+            table[word_index(name)] |= SAW_SEQ;
         }
         k += 1;
     }
@@ -846,7 +840,7 @@ const fn all_in(words: &[&str]) -> bool {
 
 const _: () = assert!(all_in(&crate::engine::FORMAT_MACROS));
 
-const W: u8 = SEQ_WORD_COUNT as u8;
+const W: u8 = SEQ_WORD_COUNT.to_le_bytes()[0];
 /// `::`.
 pub(crate) const SEP: u8 = W;
 /// `.`, not part of `..`.
@@ -866,9 +860,9 @@ pub(crate) const LT: u8 = W + 9;
 /// Any other token, a word no rule reads, and a hole: no sequence has it, so it ends every match.
 pub(crate) const OTHER: u8 = W + 10;
 /// The size of the compact `SEQ_DFA` alphabet (`SEQ_WORD_COUNT + 11 <= 255`).
-pub(crate) const SYMS: usize = OTHER as usize + 1;
+pub(crate) const SYMS: usize = byte_index(OTHER) + 1;
 
-const _: () = assert!(SEQ_WORD_COUNT + 11 <= u8::MAX as usize, "SEQ_DFA symbols fit in a u8");
+const _: () = assert!(SEQ_WORD_COUNT + 11 <= byte_index(u8::MAX), "SEQ_DFA symbols fit in a u8");
 
 /// One element of a sequence as it is written in the table.
 #[derive(Clone, Copy, Debug)]
@@ -882,6 +876,8 @@ pub(crate) enum E {
 /// What must hold around a matched sequence besides its tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Guard {
+    /// Reject constructors resolved to capability collection bindings.
+    GlobalHeap,
     None,
     /// The first token is not a method's name (after a `.` that is not `..`), nor a function's
     /// being declared (after `fn`).
@@ -925,7 +921,7 @@ pub(crate) struct Seq {
     pub(crate) guard: Guard,
     pub(crate) cut: Cut,
     pub(crate) arg: ArgOf,
-    /// What to write instead, set in the message after the matched text (`new_in(alloc)`).
+    /// What to write instead, set in the message after the matched text (`bstd::cap::Vec::from_slice(values)`).
     pub(crate) instead: &'static str,
 }
 
@@ -962,23 +958,23 @@ pub(crate) const SEQS: &[Seq] = &[
     s(&[Wd("eprint"), P(BANG)], Template::FormatMacro, NotMethod, Whole, FirstToken, ""),
     s(&[Wd("eprintln"), P(BANG)], Template::FormatMacro, NotMethod, Whole, FirstToken, ""),
     // ---- ambient-heap: the process's heap reached for.
-    s(&[Wd("Alloc"), P(SEP), Wd("global"), P(OPEN)], Template::HeapReach, none(), DropLast, Row, "an `Alloc<'_>` parameter handed down from the entry"),
+    s(&[Wd("Alloc"), P(SEP), Wd("global"), P(OPEN)], Template::HeapReach, none(), DropLast, Row, "`using alloc: Alloc<'_>` supplied by the entry"),
     s(&[Wd("SharedAlloc"), P(SEP), Wd("global"), P(OPEN)], Template::HeapReach, none(), DropLast, Row, "a `SharedAlloc<'_>` parameter handed down from the entry"),
-    s(&[Wd("Heap"), P(SEP), Wd("process"), P(OPEN)], Template::HeapReach, none(), DropLast, Row, "the heap the entry made, passed down as an allocator"),
-    s(&[Wd("testing"), P(SEP), Wd("heap"), P(OPEN)], Template::HeapReach, none(), DropLast, Row, "an allocator parameter; the testing heap is for test code"),
+    s(&[Wd("Heap"), P(SEP), Wd("process"), P(OPEN)], Template::HeapReach, none(), DropLast, Row, "`using alloc: Alloc<'_>` supplied by the entry"),
+    s(&[Wd("testing"), P(SEP), Wd("heap"), P(OPEN)], Template::HeapReach, none(), DropLast, Row, "`using alloc: Alloc<'_>` outside test code"),
     // ---- ambient-heap: std's heap with no allocator named.
-    s(&[Wd("Vec"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`Vec::new_in(alloc)`"),
-    s(&[Wd("Vec"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`Vec::with_capacity_in(n, alloc)`"),
-    s(&[Wd("Box"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`Box::new_in(value, alloc)`"),
-    s(&[Wd("String"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`String::new_in(alloc)`"),
-    s(&[Wd("String"), P(SEP), Wd("from"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`String::from_str_in(text, alloc)`"),
-    s(&[Wd("Rc"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`Rc::new_in(value, alloc)`"),
-    s(&[Wd("Arc"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`Arc::new_in(value, alloc)`"),
-    s(&[Wd("vec"), P(BANG)], Template::HeapMacro, NotMethod, Whole, Row, "`vec_in![alloc; ..]`"),
-    s(&[Wd("format"), P(BANG)], Template::HeapMacro, NotMethod, Whole, Row, "`format_in!(alloc, ..)`, or `format_into!` into the caller's buffer"),
-    s(&[P(DOT), Wd("to_string"), P(OPEN)], Template::HeapMethod, none(), Inner, Row, "a string made in the caller's allocator (`format_in!`, `String::from_str_in`)"),
-    s(&[P(DOT), Wd("to_owned"), P(OPEN)], Template::HeapMethod, none(), Inner, Row, "`to_owned_in(alloc)`"),
-    s(&[P(DOT), Wd("to_vec"), P(OPEN)], Template::HeapMethod, none(), Inner, Row, "`to_owned_in(alloc)`, or `Vec::from_slice_in`-style copy into the caller's allocator"),
+    s(&[Wd("Vec"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("Vec"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("Box"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("String"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("String"), P(SEP), Wd("from"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("Rc"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("Arc"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("vec"), P(BANG)], Template::HeapMacro, NotMethod, Whole, Row, "`bstd::cap::Vec::from_slice(values)` or `Vec::from_elem(value, n)` with `using alloc: Alloc<'_>`"),
+    s(&[Wd("format"), P(BANG)], Template::HeapMacro, NotMethod, Whole, Row, "`blaze_own::format_into!` with the caller's output buffer"),
+    s(&[P(DOT), Wd("to_string"), P(OPEN)], Template::HeapMethod, none(), Inner, Row, "`blaze_own::format_into!` with the caller's output buffer or `bstd::cap::String::from_str(text)` for text"),
+    s(&[P(DOT), Wd("to_owned"), P(OPEN)], Template::HeapMethod, none(), Inner, Row, "`bstd::cap::String::from_str(text)` or `bstd::cap::Vec::from_slice(values)` with `using alloc: Alloc<'_>`"),
+    s(&[P(DOT), Wd("to_vec"), P(OPEN)], Template::HeapMethod, none(), Inner, Row, "`bstd::cap::Vec::from_slice(values)` with `using alloc: Alloc<'_>`"),
     // ---- no-async.
     s(&[Wd("async"), Wd("fn")], Template::Async, none(), DropLast, ArgOf::None, ""),
     s(&[Wd("async"), Wd("unsafe")], Template::Async, none(), DropLast, ArgOf::None, ""),
@@ -994,12 +990,12 @@ pub(crate) const SEQS: &[Seq] = &[
     s(&[Wd("env"), P(SEP), Wd("args"), P(OPEN)], Template::ReadEnv, none(), DropLast, Row, "the arguments parsed at the entry and passed in"),
     s(&[Wd("env"), P(SEP), Wd("current_dir"), P(OPEN)], Template::ReadEnv, none(), DropLast, Row, "a directory passed in"),
     s(&[Wd("thread_rng"), P(OPEN)], Template::ReadRandom, NotMethod, DropLast, Row, "a seeded generator passed in"),
-    s(&[Wd("HashMap"), P(SEP), Wd("new"), P(OPEN)], Template::ReadHashSeed, none(), DropLast, Row, "a blaze_hash map with a seed passed in"),
-    s(&[Wd("HashMap"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::ReadHashSeed, none(), DropLast, Row, "a blaze_hash map with a seed passed in"),
-    s(&[Wd("HashMap"), P(SEP), Wd("default"), P(OPEN)], Template::ReadHashSeed, none(), DropLast, Row, "a blaze_hash map with a seed passed in"),
-    s(&[Wd("HashSet"), P(SEP), Wd("new"), P(OPEN)], Template::ReadHashSeed, none(), DropLast, Row, "a blaze_hash set with a seed passed in"),
-    s(&[Wd("HashSet"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::ReadHashSeed, none(), DropLast, Row, "a blaze_hash set with a seed passed in"),
-    s(&[Wd("HashSet"), P(SEP), Wd("default"), P(OPEN)], Template::ReadHashSeed, none(), DropLast, Row, "a blaze_hash set with a seed passed in"),
+    s(&[Wd("HashMap"), P(SEP), Wd("new"), P(OPEN)], Template::ReadHashSeed, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Map::with_hasher(hasher)` with a caller-supplied hasher"),
+    s(&[Wd("HashMap"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::ReadHashSeed, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Map::with_hasher(hasher)` with a caller-supplied hasher"),
+    s(&[Wd("HashMap"), P(SEP), Wd("default"), P(OPEN)], Template::ReadHashSeed, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Map::with_hasher(hasher)` with a caller-supplied hasher"),
+    s(&[Wd("HashSet"), P(SEP), Wd("new"), P(OPEN)], Template::ReadHashSeed, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Set::with_hasher(hasher)` with a caller-supplied hasher"),
+    s(&[Wd("HashSet"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::ReadHashSeed, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Set::with_hasher(hasher)` with a caller-supplied hasher"),
+    s(&[Wd("HashSet"), P(SEP), Wd("default"), P(OPEN)], Template::ReadHashSeed, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Set::with_hasher(hasher)` with a caller-supplied hasher"),
     s(&[Wd("RandomState"), P(SEP), Wd("new"), P(OPEN)], Template::ReadHashSeed, none(), DropLast, Row, "a seed passed in"),
     s(&[Wd("RandomState"), P(SEP), Wd("default"), P(OPEN)], Template::ReadHashSeed, none(), DropLast, Row, "a seed passed in"),
     s(&[Wd("process"), P(SEP), Wd("exit"), P(OPEN)], Template::ReadProcess, none(), DropLast, Row, "an exit status returned to the entry"),
@@ -1013,66 +1009,66 @@ pub(crate) const SEQS: &[Seq] = &[
     s(&[P(DOT), Wd("recv"), P(OPEN), P(CLOSE)], Template::WaitCall, none(), DropFirst, Row, "`recv_timeout` or a wait through `blaze_core::wait` with a deadline"),
     s(&[P(DOT), Wd("join"), P(OPEN), P(CLOSE)], Template::WaitCall, none(), DropFirst, Row, "a join with a deadline"),
     s(&[P(DOT), Wd("wait"), P(OPEN), P(CLOSE)], Template::WaitCall, none(), DropFirst, Row, "a wait with a deadline (`blaze_core::wait`)"),
-    s(&[P(DOT), Wd("lock"), P(OPEN), P(CLOSE)], Template::WaitCall, none(), DropFirst, Row, "a named `blaze_core::lock` lock, whose wait has a deadline"),
+    s(&[P(DOT), Wd("lock"), P(OPEN), P(CLOSE)], Template::WaitCall, none(), DropFirst, Row, "`bstd::sync::Lock::lock` with a deadline-bound `Cx`"),
     s(&[Wd("loop"), P(BRACE)], Template::WaitLoop, Unbounded, DropLast, ArgOf::None, ""),
     // ---- ambient-hasher (D125, D126): std's tables and hashers, whose hasher is not written.
-    s(&[Wd("collections"), P(SEP), Wd("HashMap")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Map<K, V, FixedState, A>`, made by `Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("collections"), P(SEP), Wd("HashSet")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Set<T, FixedState, A>`, made by `Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })`"),
+    s(&[Wd("collections"), P(SEP), Wd("HashMap")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Map::with_hasher(FixedState)`"),
+    s(&[Wd("collections"), P(SEP), Wd("HashSet")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Set::with_hasher(FixedState)`"),
     s(&[Wd("hash_map"), P(SEP), Wd("RandomState")], Template::HasherStd, none(), Whole, Row, "`FixedState`, or a `SipKey` from `Io::sip_key` for keys an outsider picks"),
     s(&[Wd("hash_map"), P(SEP), Wd("DefaultHasher")], Template::HasherStd, none(), Whole, Row, "`FixedState`, or a `SipKey` from `Io::sip_key` for keys an outsider picks"),
     s(&[Wd("hash"), P(SEP), Wd("RandomState")], Template::HasherStd, none(), Whole, Row, "`FixedState`, or a `SipKey` from `Io::sip_key` for keys an outsider picks"),
     s(&[Wd("hash"), P(SEP), Wd("DefaultHasher")], Template::HasherStd, none(), Whole, Row, "`FixedState`, or a `SipKey` from `Io::sip_key` for keys an outsider picks"),
-    s(&[Wd("hashbrown"), P(SEP), Wd("HashMap")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Map<K, V, FixedState, A>`, made by `Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("hashbrown"), P(SEP), Wd("HashSet")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Set<T, FixedState, A>`, made by `Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })`"),
+    s(&[Wd("hashbrown"), P(SEP), Wd("HashMap")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Map::with_hasher(FixedState)`"),
+    s(&[Wd("hashbrown"), P(SEP), Wd("HashSet")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Set::with_hasher(FixedState)`"),
     // ---- ambient-hasher: the constructors that build the hasher from `Default`.
-    s(&[Wd("HashMap"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("HashMap"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) })`"),
-    s(&[Wd("HashMap"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })`, then `extend`"),
-    s(&[Wd("HashSet"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("HashSet"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(n) })`"),
-    s(&[Wd("HashSet"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })`, then `extend`"),
-    s(&[Wd("IndexMap"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("IndexMap"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: Some(n) })`"),
-    s(&[Wd("IndexMap"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: None })`, then `extend`"),
-    s(&[Wd("IndexSet"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("IndexSet"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: Some(n) })`"),
-    s(&[Wd("IndexSet"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None })`, then `extend`"),
-    s(&[Wd("ByHash"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None })`"),
-    s(&[Wd("ByHash"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(n) })`"),
-    s(&[Wd("ByHash"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None })`, then `extend`"),
-    s(&[Wd("ByHashSet"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None })`"),
-    s(&[Wd("ByHashSet"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(n) })`"),
-    s(&[Wd("ByHashSet"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None })`, then `extend`"),
+    s(&[Wd("HashMap"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Map::with_hasher(FixedState)`"),
+    s(&[Wd("HashMap"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Map::with_capacity_and_hasher(n, FixedState)`"),
+    s(&[Wd("HashMap"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Map::with_hasher(FixedState)`, then `insert` each entry"),
+    s(&[Wd("HashSet"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Set::with_hasher(FixedState)`"),
+    s(&[Wd("HashSet"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Set::with_capacity_and_hasher(n, FixedState)`"),
+    s(&[Wd("HashSet"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Set::with_hasher(FixedState)`, then `insert` each entry"),
+    s(&[Wd("IndexMap"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::OrderMap::with_hasher(FixedState)`"),
+    s(&[Wd("IndexMap"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::OrderMap::with_capacity_and_hasher(n, FixedState)`"),
+    s(&[Wd("IndexMap"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::OrderMap::with_hasher(FixedState)`, then `insert` each entry"),
+    s(&[Wd("IndexSet"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::OrderSet::with_hasher(FixedState)`"),
+    s(&[Wd("IndexSet"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::OrderSet::with_capacity_and_hasher(n, FixedState)`"),
+    s(&[Wd("IndexSet"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::OrderSet::with_hasher(FixedState)`, then `insert` each entry"),
+    s(&[Wd("ByHash"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Map::with_hasher(BuildKeyHasher::default())`"),
+    s(&[Wd("ByHash"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Map::with_capacity_and_hasher(n, BuildKeyHasher::default())`"),
+    s(&[Wd("ByHash"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Map::with_hasher(BuildKeyHasher::default())`, then `insert` each entry"),
+    s(&[Wd("ByHashSet"), P(SEP), Wd("new_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Set::with_hasher(BuildKeyHasher::default())`"),
+    s(&[Wd("ByHashSet"), P(SEP), Wd("with_capacity_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Set::with_capacity_and_hasher(n, BuildKeyHasher::default())`"),
+    s(&[Wd("ByHashSet"), P(SEP), Wd("from_iter_in"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`bstd::cap::Set::with_hasher(BuildKeyHasher::default())`, then `insert` each entry"),
     // ---- ambient-hasher (strengthened): third-party default-hasher maps/sets and bare constructors.
-    s(&[Wd("rustc_hash"), P(SEP), Wd("FxHashMap")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Map<K, V, FixedState, A>`, made by `Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("rustc_hash"), P(SEP), Wd("FxHashSet")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Set<T, FixedState, A>`, made by `Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("ahash"), P(SEP), Wd("AHashMap")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Map<K, V, FixedState, A>`, made by `Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("ahash"), P(SEP), Wd("AHashSet")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Set<T, FixedState, A>`, made by `Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("foldhash"), P(SEP), Wd("HashMap")], Template::HasherStd, none(), Whole, Row, "`blaze_hash::Map<K, V, FixedState, A>`, made by `Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("HashMap"), P(SEP), Wd("new"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("HashSet"), P(SEP), Wd("new"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })`"),
-    s(&[Wd("HashMap"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HasherDefault, none(), DropLast, Row, "`Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) })`"),
+    s(&[Wd("rustc_hash"), P(SEP), Wd("FxHashMap")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Map::with_hasher(FixedState)`"),
+    s(&[Wd("rustc_hash"), P(SEP), Wd("FxHashSet")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Set::with_hasher(FixedState)`"),
+    s(&[Wd("ahash"), P(SEP), Wd("AHashMap")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Map::with_hasher(FixedState)`"),
+    s(&[Wd("ahash"), P(SEP), Wd("AHashSet")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Set::with_hasher(FixedState)`"),
+    s(&[Wd("foldhash"), P(SEP), Wd("HashMap")], Template::HasherStd, none(), Whole, Row, "`bstd::cap::Map::with_hasher(FixedState)`"),
+    s(&[Wd("HashMap"), P(SEP), Wd("new"), P(OPEN)], Template::HasherDefault, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Map::with_hasher(FixedState)`"),
+    s(&[Wd("HashSet"), P(SEP), Wd("new"), P(OPEN)], Template::HasherDefault, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Set::with_hasher(FixedState)`"),
+    s(&[Wd("HashMap"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HasherDefault, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Map::with_capacity_and_hasher(n, FixedState)`"),
     // ---- ambient-heap (strengthened): additional std constructors and allocating methods.
-    s(&[Wd("BTreeMap"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`BTreeMap::new_in(alloc)`"),
-    s(&[Wd("BTreeSet"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`BTreeSet::new_in(alloc)`"),
-    s(&[Wd("VecDeque"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`VecDeque::new_in(alloc)`"),
-    s(&[Wd("VecDeque"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`VecDeque::with_capacity_in(n, alloc)`"),
-    s(&[Wd("BinaryHeap"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`BinaryHeap::new_in(alloc)`"),
-    s(&[Wd("String"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`String::with_capacity_in(n, alloc)`"),
-    s(&[Wd("Box"), P(SEP), Wd("pin"), P(OPEN)], Template::HeapConstructor, none(), DropLast, Row, "`Box::pin_in(value, alloc)`"),
+    s(&[Wd("BTreeMap"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("BTreeSet"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("VecDeque"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("VecDeque"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("BinaryHeap"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("String"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("Box"), P(SEP), Wd("pin"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
     s(&[P(DOT), Wd("into_boxed_slice"), P(OPEN)], Template::HeapMethod, none(), Inner, Row, "a slice owned in the caller's allocator"),
     s(&[P(DOT), Wd("into_boxed_str"), P(OPEN)], Template::HeapMethod, none(), Inner, Row, "a string owned in the caller's allocator"),
     // ---- raw-sync: std / parking_lot / dashmap / mpsc primitives.
-    s(&[Wd("sync"), P(SEP), Wd("Mutex")], Template::RawSync, none(), Whole, Row, "a named `blaze_core::lock::Lock` (or a lock-free D179 shape)"),
-    s(&[Wd("sync"), P(SEP), Wd("RwLock")], Template::RawSync, none(), Whole, Row, "a named `blaze_core::lock::ReadLock` (or a lock-free D179 shape)"),
+    s(&[Wd("sync"), P(SEP), Wd("Mutex")], Template::RawSync, none(), Whole, Row, "partitioned ownership or a ranked `bstd::sync::RankedLock`"),
+    s(&[Wd("sync"), P(SEP), Wd("RwLock")], Template::RawSync, none(), Whole, Row, "`bstd::sync::Swap` for read-mostly snapshots"),
     s(&[Wd("sync"), P(SEP), Wd("Condvar")], Template::RawSync, none(), Whole, Row, "a deadline-bounded wait (`blaze_core::wait`)"),
-    s(&[Wd("sync"), P(SEP), Wd("Barrier")], Template::RawSync, none(), Whole, Row, "structured worker coordination through the scheduler"),
-    s(&[Wd("parking_lot"), P(SEP), Wd("Mutex")], Template::RawSync, none(), Whole, Row, "a named `blaze_core::lock::Lock` (or a lock-free D179 shape)"),
-    s(&[Wd("parking_lot"), P(SEP), Wd("RwLock")], Template::RawSync, none(), Whole, Row, "a named `blaze_core::lock::ReadLock` (or a lock-free D179 shape)"),
+    s(&[Wd("sync"), P(SEP), Wd("Barrier")], Template::RawSync, none(), Whole, Row, "`bstd::sync::Barrier` with task deadlines"),
+    s(&[Wd("parking_lot"), P(SEP), Wd("Mutex")], Template::RawSync, none(), Whole, Row, "partitioned ownership or a ranked `bstd::sync::RankedLock`"),
+    s(&[Wd("parking_lot"), P(SEP), Wd("RwLock")], Template::RawSync, none(), Whole, Row, "`bstd::sync::Swap` for read-mostly snapshots"),
     s(&[Wd("parking_lot"), P(SEP), Wd("Condvar")], Template::RawSync, none(), Whole, Row, "a deadline-bounded wait (`blaze_core::wait`)"),
     s(&[Wd("dashmap"), P(SEP), Wd("DashMap")], Template::RawSync, none(), Whole, Row, "partitioned ownership or a named `SharedMap` with a D179 reason"),
-    s(&[Wd("mpsc"), P(SEP), Wd("channel"), P(OPEN)], Template::RawSync, none(), DropLast, Row, "a bounded channel (`blaze_core::chan::bounded`)"),
-    s(&[Wd("mpsc"), P(SEP), Wd("sync_channel"), P(OPEN)], Template::RawSync, none(), DropLast, Row, "a bounded channel (`blaze_core::chan::bounded`)"),
+    s(&[Wd("mpsc"), P(SEP), Wd("channel"), P(OPEN)], Template::RawSync, none(), DropLast, Row, "a bounded channel (`bstd::sync::chan::bounded`)"),
+    s(&[Wd("mpsc"), P(SEP), Wd("sync_channel"), P(OPEN)], Template::RawSync, none(), DropLast, Row, "a bounded channel (`bstd::sync::chan::bounded`)"),
     // ---- blocking-on-pool: OS thread blocking / spawning / spinning on a pool.
     s(&[Wd("thread"), P(SEP), Wd("sleep"), P(OPEN)], Template::BlockingOnPool, none(), DropLast, Row, "a deadline or timer on the driver rather than blocking a pool thread"),
     s(&[Wd("thread"), P(SEP), Wd("spawn"), P(OPEN)], Template::BlockingOnPool, none(), DropLast, Row, "work submitted to the scheduler pool rather than spawning an OS thread"),
@@ -1086,6 +1082,16 @@ pub(crate) const SEQS: &[Seq] = &[
     s(&[Wd("mem"), P(SEP), Wd("transmute"), P(SEP), P(LT)], Template::Transmute, none(), DropTurbo, Row, "a safe `bstd::pod` / `blaze_own::pod` conversion (`pod::cast`, `pod::cast_slice`, `pod::bytes_of`, `pod::from_bytes`, `CheckedBitPattern`) or `from_ne_bytes`/`to_bits`"),
     s(&[Wd("mem"), P(SEP), Wd("transmute_copy"), P(OPEN)], Template::Transmute, none(), DropLast, Row, "a safe `bstd::pod` / `blaze_own::pod` conversion (`pod::pod_read_unaligned`, `pod::cast`, `CheckedBitPattern`) or `from_ne_bytes`"),
     s(&[Wd("mem"), P(SEP), Wd("transmute_copy"), P(SEP), P(LT)], Template::Transmute, none(), DropTurbo, Row, "a safe `bstd::pod` / `blaze_own::pod` conversion (`pod::pod_read_unaligned`, `pod::cast`, `CheckedBitPattern`) or `from_ne_bytes`"),
+    // Hash constructors also match the seed and hasher rules, which can run independently.
+    s(&[Wd("HashSet"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("HashSet"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("HashSet"), P(SEP), Wd("default"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("HashMap"), P(SEP), Wd("new"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("HashMap"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("HashMap"), P(SEP), Wd("default"), P(OPEN)], Template::HeapConstructor, Guard::GlobalHeap, DropLast, ArgOf::None, ""),
+    s(&[Wd("HashSet"), P(SEP), Wd("with_capacity"), P(OPEN)], Template::HasherDefault, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Set::with_capacity_and_hasher(n, FixedState)`"),
+    s(&[Wd("HashSet"), P(SEP), Wd("default"), P(OPEN)], Template::HasherDefault, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Set::with_hasher(FixedState)`"),
+    s(&[Wd("HashMap"), P(SEP), Wd("default"), P(OPEN)], Template::HasherDefault, Guard::GlobalHeap, DropLast, Row, "`bstd::cap::Map::with_hasher(FixedState)`"),
 ];
 
 /// The symbols of `seq`.
@@ -1097,9 +1103,9 @@ const fn pattern(seq: &Seq) -> TokenPattern {
     while at < seq.elems.len() {
         out.syms[at] = match seq.elems[at] {
             E::W(name) => {
-                let w = word(name);
-                assert!((w as usize) < SEQ_WORD_COUNT, "sequence word must reside in SEQ_WORDS");
-                w as u8
+                let w = word_index(name);
+                assert!(w < SEQ_WORD_COUNT, "sequence word must reside in SEQ_WORDS");
+                w.to_le_bytes()[0]
             }
             E::P(sym) => {
                 assert!(sym >= SEP && sym < OTHER, "a punctuation symbol");
@@ -1108,7 +1114,7 @@ const fn pattern(seq: &Seq) -> TokenPattern {
         };
         at += 1;
     }
-    out.len = seq.elems.len() as u8;
+    out.len = seq.elems.len().to_le_bytes()[0];
     out
 }
 
@@ -1140,7 +1146,7 @@ pub(crate) const SEQ_TOK_LEN: [u8; N_SEQS] = {
         while e < elems.len() {
             len += match elems[e] {
                 E::P(sym) if sym == SEP || sym == DOTDOT || sym == NE => 2,
-                _ => 1,
+                E::W(_) | E::P(_) => 1,
             };
             e += 1;
         }

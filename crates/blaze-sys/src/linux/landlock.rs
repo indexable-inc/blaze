@@ -9,48 +9,58 @@
 //! ([`landlock_add_rule_path`], [`landlock_add_rule_port`]); then, in the process to confine,
 //! `prctl(NoNewPrivs)` and [`landlock_restrict_self`].
 
+use core::mem::{align_of, size_of};
+
 use super::{
     fs::{OwnedFd, arg, owned},
     nr, raw,
 };
 use crate::{Errno, Fd};
 
-flag_set! {
-    /// The file-system rights (`LANDLOCK_ACCESS_FS_*`); the ABI each came in is in its doc.
-    AccessFs: u64 {
-        /// ABI 1: run a file.
-        EXECUTE = 1 << 0;
-        /// ABI 1: open a file to write.
-        WRITE_FILE = 1 << 1;
-        /// ABI 1: open a file to read.
-        READ_FILE = 1 << 2;
-        /// ABI 1: list a directory.
-        READ_DIR = 1 << 3;
-        /// ABI 1.
-        REMOVE_DIR = 1 << 4;
-        /// ABI 1.
-        REMOVE_FILE = 1 << 5;
-        /// ABI 1.
-        MAKE_CHAR = 1 << 6;
-        /// ABI 1.
-        MAKE_DIR = 1 << 7;
-        /// ABI 1.
-        MAKE_REG = 1 << 8;
-        /// ABI 1.
-        MAKE_SOCK = 1 << 9;
-        /// ABI 1.
-        MAKE_FIFO = 1 << 10;
-        /// ABI 1.
-        MAKE_BLOCK = 1 << 11;
-        /// ABI 1.
-        MAKE_SYM = 1 << 12;
-        /// ABI 2: link or rename a file into another directory.
-        REFER = 1 << 13;
-        /// ABI 3: truncate a file.
-        TRUNCATE = 1 << 14;
-        /// ABI 5: `ioctl` on a device.
-        IOCTL_DEV = 1 << 15;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AccessFsDomain {}
+
+impl crate::flags::Domain for AccessFsDomain {
+    const NAME: &'static str = "AccessFs";
+}
+
+/// The file-system rights (`LANDLOCK_ACCESS_FS_*`); the ABI each came in is in its doc.
+pub type AccessFs = crate::flags::Flags<u64, AccessFsDomain>;
+
+impl AccessFs {
+    /// ABI 1: run a file.
+    pub const EXECUTE: Self = Self::from_bits(1 << 0);
+    /// ABI 1: open a file to write.
+    pub const WRITE_FILE: Self = Self::from_bits(1 << 1);
+    /// ABI 1: open a file to read.
+    pub const READ_FILE: Self = Self::from_bits(1 << 2);
+    /// ABI 1: list a directory.
+    pub const READ_DIR: Self = Self::from_bits(1 << 3);
+    /// ABI 1.
+    pub const REMOVE_DIR: Self = Self::from_bits(1 << 4);
+    /// ABI 1.
+    pub const REMOVE_FILE: Self = Self::from_bits(1 << 5);
+    /// ABI 1.
+    pub const MAKE_CHAR: Self = Self::from_bits(1 << 6);
+    /// ABI 1.
+    pub const MAKE_DIR: Self = Self::from_bits(1 << 7);
+    /// ABI 1.
+    pub const MAKE_REG: Self = Self::from_bits(1 << 8);
+    /// ABI 1.
+    pub const MAKE_SOCK: Self = Self::from_bits(1 << 9);
+    /// ABI 1.
+    pub const MAKE_FIFO: Self = Self::from_bits(1 << 10);
+    /// ABI 1.
+    pub const MAKE_BLOCK: Self = Self::from_bits(1 << 11);
+    /// ABI 1.
+    pub const MAKE_SYM: Self = Self::from_bits(1 << 12);
+    /// ABI 2: link or rename a file into another directory.
+    pub const REFER: Self = Self::from_bits(1 << 13);
+    /// ABI 3: truncate a file.
+    pub const TRUNCATE: Self = Self::from_bits(1 << 14);
+    /// ABI 5: `ioctl` on a device.
+    pub const IOCTL_DEV: Self = Self::from_bits(1 << 15);
 }
 
 impl AccessFs {
@@ -58,14 +68,22 @@ impl AccessFs {
     pub const ALL_ABI1: AccessFs = AccessFs::from_bits((1 << 13) - 1);
 }
 
-flag_set! {
-    /// The network rights (`LANDLOCK_ACCESS_NET_*`), ABI 4.
-    AccessNet: u64 {
-        /// Bind a TCP socket to a port.
-        BIND_TCP = 1 << 0;
-        /// Connect a TCP socket to a port.
-        CONNECT_TCP = 1 << 1;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AccessNetDomain {}
+
+impl crate::flags::Domain for AccessNetDomain {
+    const NAME: &'static str = "AccessNet";
+}
+
+/// The network rights (`LANDLOCK_ACCESS_NET_*`), ABI 4.
+pub type AccessNet = crate::flags::Flags<u64, AccessNetDomain>;
+
+impl AccessNet {
+    /// Bind a TCP socket to a port.
+    pub const BIND_TCP: Self = Self::from_bits(1 << 0);
+    /// Connect a TCP socket to a port.
+    pub const CONNECT_TCP: Self = Self::from_bits(1 << 1);
 }
 
 /// `struct landlock_ruleset_attr`, through its ABI-6 field: the rights a ruleset handles (each
@@ -98,6 +116,15 @@ pub struct NetPort {
     pub port: u64,
 }
 
+// add_rule infers the copy length from the rule type alone.
+const _: () = {
+    assert!(size_of::<RulesetAttr>() == 24);
+    assert!(size_of::<PathBeneath>() == 12);
+    assert!(align_of::<PathBeneath>() == 1);
+    assert!(core::mem::offset_of!(PathBeneath, parent_fd) == 8);
+    assert!(size_of::<NetPort>() == 16);
+};
+
 /// `LANDLOCK_CREATE_RULESET_VERSION`.
 const CREATE_RULESET_VERSION: usize = 1 << 0;
 /// `LANDLOCK_RULE_PATH_BENEATH` and `LANDLOCK_RULE_NET_PORT`.
@@ -114,7 +141,7 @@ const RULE_NET_PORT: usize = 2;
 pub fn landlock_abi() -> Result<u32, Errno> {
     // SAFETY: a null attribute of size 0 with the version flag reads no memory.
     let abi = raw::check(unsafe { raw::syscall3(nr::LANDLOCK_CREATE_RULESET, 0, 0, CREATE_RULESET_VERSION) })?;
-    Ok(abi as u32)
+    u32::try_from(abi).map_err(raw::overflow)
 }
 
 /// `landlock_create_ruleset`: a ruleset handling `attr`'s rights. [`Errno::Inval`] for a right
@@ -127,7 +154,12 @@ pub fn landlock_create_ruleset(attr: &RulesetAttr) -> Result<OwnedFd, Errno> {
     // SAFETY: `attr` is a live `struct landlock_ruleset_attr` of the size passed, which the
     // kernel reads and does not keep.
     owned(unsafe {
-        raw::syscall3(nr::LANDLOCK_CREATE_RULESET, core::ptr::from_ref(attr) as usize, size_of::<RulesetAttr>(), 0)
+        raw::syscall3(
+            nr::LANDLOCK_CREATE_RULESET,
+            core::ptr::from_ref(attr).expose_provenance(),
+            size_of::<RulesetAttr>(),
+            0,
+        )
     })
 }
 
@@ -140,7 +172,13 @@ pub fn landlock_add_rule_path(ruleset: Fd, rule: &PathBeneath) -> Result<(), Err
     // SAFETY: `rule` is a live packed `struct landlock_path_beneath_attr` the kernel reads and
     // does not keep.
     raw::check(unsafe {
-        raw::syscall4(nr::LANDLOCK_ADD_RULE, arg(ruleset), RULE_PATH_BENEATH, core::ptr::from_ref(rule) as usize, 0)
+        raw::syscall4(
+            nr::LANDLOCK_ADD_RULE,
+            arg(ruleset),
+            RULE_PATH_BENEATH,
+            core::ptr::from_ref(rule).expose_provenance(),
+            0,
+        )
     })
     .map(|_| ())
 }
@@ -153,7 +191,13 @@ pub fn landlock_add_rule_port(ruleset: Fd, rule: &NetPort) -> Result<(), Errno> 
     // SAFETY: `rule` is a live `struct landlock_net_port_attr` the kernel reads and does not
     // keep.
     raw::check(unsafe {
-        raw::syscall4(nr::LANDLOCK_ADD_RULE, arg(ruleset), RULE_NET_PORT, core::ptr::from_ref(rule) as usize, 0)
+        raw::syscall4(
+            nr::LANDLOCK_ADD_RULE,
+            arg(ruleset),
+            RULE_NET_PORT,
+            core::ptr::from_ref(rule).expose_provenance(),
+            0,
+        )
     })
     .map(|_| ())
 }

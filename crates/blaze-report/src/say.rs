@@ -1,17 +1,15 @@
-//! Writing a [`Text`] as easily as `format!`, with no way to write an untyped fragment:
+//! Build a [`Text`] from typed spans with [`say`].
 //!
-//! ```ignore
-//! say!("built ", Count(81), " units in ", took, " · ", Cmd("blaze slow"), " says why")
+//! ```
+//! use blaze_report::say::{Count, Part, say};
+//! let text = say(["built ".span(), Count(81).span(), " units".span()]);
+//! assert_eq!(text.flat(), "built 81 units");
 //! ```
 //!
-//! Each argument is a [`Part`], and its type picks its role. A string literal is words. A
-//! value that is not words has a type that says what it is ([`Code`], [`Cmd`], [`At`],
-//! [`Pkg`], [`Count`], a `Duration`, [`Strong`]), so nothing is put between backticks by hand
-//! and no renderer guesses at punctuation later: a terminal draws a command as a command, a
-//! pipe gets the backticks, JSON gets the role. A `String` or a `&str` that is not a literal
-//! is no [`Part`]: interpolated text must say what it is. Words that are only known at run
-//! time and are prose (another program's message) go in as [`Words`], which is the one
-//! explicit way to say so.
+//! [`Part::span`] gives each part its role. Static strings are prose. Use [`Words`] for
+//! runtime prose and [`Code`], [`Cmd`], [`At`], [`Pkg`], [`Count`], `Duration` or [`Strong`]
+//! for typed values. A terminal styles commands, a pipe gets backticks and JSON carries
+//! the role.
 
 use core::time::Duration;
 
@@ -98,19 +96,9 @@ impl Part for Duration {
     }
 }
 
-/// A [`Text`] of its arguments, each a [`Part`].
-#[macro_export]
-macro_rules! say {
-    ($($part:expr),* $(,)?) => {
-        $crate::Text($crate::say::spans([$($crate::say::Part::span($part)),*]))
-    };
-}
-
-/// The spans of [`say!`]'s parts, in order. A function of this crate, so the macro names no
-/// path of `std` and a crate on `core` and `alloc` (`no_std`) writes its messages with it too.
-#[doc(hidden)]
-pub fn spans<const N: usize>(parts: [Span; N]) -> Vec<Span> {
-    Vec::from(parts) // alloc: a message, once
+/// Collect the spans in order, preserving their roles for each renderer.
+pub fn say<const N: usize>(parts: [Span; N]) -> Text {
+    Text(Vec::from(parts)) // alloc: a message, once
 }
 
 /// Every span of `more` at the end of `text`.
@@ -121,24 +109,24 @@ pub fn join(mut text: Text, more: Text) -> Text {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{At, Cmd, Code, Count, Duration, Part, say};
     use crate::{Caps, Roots, render::text_into};
 
     /// One message, each rendering: a terminal draws the roles and no backtick, a pipe gets
     /// the backticks back where a reader needs them, JSON carries the roles.
     #[test]
     fn one_message_is_drawn_for_each_reader() {
-        let text = say!(
-            Code("hello::add"),
-            " recompiled in ",
-            Duration::from_millis(700),
-            " · run ",
-            Cmd("blaze explain why:input"),
-            " · ",
-            Count(3),
-            " warnings in ",
-            At("/w/src/main.rs"),
-        );
+        let text = say([
+            Code("hello::add").span(),
+            " recompiled in ".span(),
+            Duration::from_millis(700).span(),
+            " · run ".span(),
+            Cmd("blaze explain why:input").span(),
+            " · ".span(),
+            Count(3).span(),
+            " warnings in ".span(),
+            At("/w/src/main.rs").span(),
+        ]);
         assert_eq!(
             text.flat(),
             "`hello::add` recompiled in 0.70s · run `blaze explain why:input` · 3 warnings in /w/src/main.rs"
@@ -149,7 +137,9 @@ mod tests {
         assert!(!drawn.contains('`'), "{drawn:?}");
         assert!(drawn.contains("hello::add") && drawn.contains("src/main.rs"), "{drawn:?}");
         let alloc = blaze_own::testing::heap().alloc();
-        let json = blaze_json::to_string_of_in(&text, blaze_json::WriteOptions::COMPACT, alloc).unwrap();
+        let Ok(json) = blaze_json::to_string_of_in(&text, blaze_json::WriteOptions::COMPACT, alloc) else {
+            panic!("typed message must encode as JSON");
+        };
         let json = json.as_str();
         assert!(json.contains(r#"{"Code":"hello::add"}"#), "{json}");
         assert!(json.contains(r#"{"Command":"blaze explain why:input"}"#), "{json}");

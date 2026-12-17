@@ -8,7 +8,7 @@
 //! - Snapshotting closure environments and parallel stages with zero deep copies.
 
 use blaze_own::cap::Vec;
-use blaze_own::{ARc, Alloc, DropWith, LinearGuard, Rc, Share};
+use blaze_own::{ARc, Alloc, DropWith, Rc, Share};
 
 use crate::Scoped;
 use crate::ast::{Block, ParamDef};
@@ -68,12 +68,15 @@ impl<'a> EngineState<'a> {
         for &(k, v) in env_pairs {
             env.insert(Rc::from_str_in(k, alloc), Rc::from_str_in(v, alloc));
         }
+        // A pane can start somewhere other than the parent process's directory.
+        let cwd = Rc::from_str_in(cwd, alloc);
+        env.insert(Rc::from_str_in("PWD", alloc), cwd.share());
         EngineState {
             vars: PMap::new(alloc),
             defs: PMap::new(alloc),
             aliases: PMap::new(alloc),
             env,
-            cwd: Rc::from_str_in(cwd, alloc),
+            cwd,
             rust_cells: PVec::new(alloc),
             last_exit: 0,
             generation: 0,
@@ -125,22 +128,34 @@ impl<'a> EngineState<'a> {
     }
 
     pub fn push_rust_cell(&mut self, code: &str) -> u64 {
-        let id = self.rust_cells.len() as u64 + 1;
+        let id = u64::try_from(self.rust_cells.len()).unwrap_or(u64::MAX).saturating_add(1);
         self.rust_cells.push(RustCell { id, code: Rc::from_str_in(code, self.alloc) });
         self.generation = self.generation.wrapping_add(1);
         id
     }
 
-    /// Materialize `$env` as a sorted `Record` (deterministic key order, rule 25).
+    /// Materialize `$env` as a sorted `Record`. The shell's numeric status shadows
+    /// any inherited LAST_EXIT string without exporting a synthetic child variable.
     pub fn env_record(&self) -> Record<'a> {
-        let mut pairs = LinearGuard::new(Vec::new(), |v| v.drop_with(self.alloc));
-        with alloc = self.alloc { self.env.collect_entries(&mut pairs); }
+        let alloc = self.alloc;
+        let mut pairs = with alloc = alloc {
+            Vec::with_capacity(self.env.len().saturating_add(1).min(crate::MAX_ITEMS))
+        };
+        self.env.for_each(&mut |k, v| {
+            if k.as_ref() != "LAST_EXIT" {
+                with alloc = alloc { pairs.push((k.share(), Value::String(v.share()))); }
+            }
+        });
+        with alloc = alloc {
+            pairs.push((Rc::from_str_in("LAST_EXIT", alloc), Value::Int(i64::from(self.last_exit))));
+        }
         // Pop in ascending order without shifting the remaining entries.
         pairs.sort_unstable_by(|a, b| b.0.as_ref().cmp(a.0.as_ref()));
         let mut rec = Record::new(self.alloc);
         while let Some((k, v)) = pairs.pop() {
-            rec.insert(k, Value::String(v));
+            rec.insert(k, v);
         }
+        pairs.drop_with(alloc);
         rec
     }
 

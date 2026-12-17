@@ -5,10 +5,10 @@
 use core::alloc::Allocator;
 use core::convert::Infallible;
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec};
 
 use crate::{
-    Block, Flags, Op, Ty, View,
+    Block, Flags, Op, Ty, View, guard_vec, index,
     func::{FnAttrs, Inline, RefId, RefKind},
     op::{Field, Layout, Word, walk},
 };
@@ -28,7 +28,7 @@ pub struct FnSummary {
     pub has_loops: bool,
     /// Whether the function contains an operation that cannot be spliced (`tail_call`,
     /// `tail_call_indirect`, `suspend`, `cancelled`, `asm`, `asm_br`, `frame_address`,
-    /// `return_address`).
+    /// `return_address`, `stack_pointer`, or dynamic stack management).
     pub has_forbidden_ops: bool,
     /// Whether the function contains at least one `return` terminator.
     pub has_return: bool,
@@ -63,12 +63,31 @@ pub struct FnSummary {
 /// the body's own data, with no relocations and no source positions.
 #[inline]
 pub(crate) fn carried(view: View<'_>, reference: RefId) -> bool {
-    let rec = view.reference(reference);
-    rec.kind == RefKind::Data as u32
+    let Some(rec) = view.try_reference(reference) else { return false };
+    rec.kind == RefKind::Data.to_word()
         && view
             .datas
-            .get(rec.place as usize)
+            .get(index(rec.place))
             .is_some_and(|data| data.relocs_len == 0 && data.positions_len == 0)
+}
+
+/// Operations that cannot move into a different call frame.
+pub(crate) fn forbids_splice(op: Op) -> bool {
+    matches!(
+        op,
+        Op::TailCall
+            | Op::TailCallIndirect
+            | Op::Suspend
+            | Op::Cancelled
+            | Op::Asm
+            | Op::AsmBr
+            | Op::StackPointer
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore
+    )
 }
 
 /// Error returned by [`FnSummary::try_compute`] on a malformed (unverified) view.
@@ -78,13 +97,39 @@ pub(crate) struct MalformedView {
     pub(crate) what: &'static str,
 }
 
+impl From<MalformedView> for crate::simplify::SimplifyError {
+    fn from(error: MalformedView) -> Self {
+        Self::Refused { inst: error.inst, what: error.what }
+    }
+}
+
 impl FnSummary {
     /// Computes the [`FnSummary`] of `view` in a single linear pass using scratch in `alloc`.
     ///
     /// Expects a verified LIR [`View`]. If an unverified view has malformed operands or block
     /// edges, conservatively treats those edges as cyclic/open rather than panicking.
     pub fn compute<A: Allocator>(view: View<'_>, alloc: &A) -> FnSummary {
-        compute_impl(view, false, alloc).expect("unchecked compute never returns Err")
+        Self::try_compute(view, alloc).unwrap_or_else(|_| {
+            // No inlining, specialization or escape proofs survive a malformed body.
+            let mut summary = FnSummary {
+                insts: u32::try_from(view.len()).unwrap_or(u32::MAX),
+                blocks: u32::try_from(view.blocks()).unwrap_or(u32::MAX),
+                has_loops: true,
+                has_forbidden_ops: true,
+                has_return: false,
+                is_closed: false,
+                is_nounwind: false,
+                is_cold: false,
+                is_pure: false,
+                inline_attr: Inline::Never,
+                const_param_mask: 0,
+                sroa_ptr_param_mask: 0,
+                escape_mask: u64::MAX,
+                summary_hash: [0; 32],
+            };
+            summary.summary_hash = summary.compute_hash();
+            summary
+        })
     }
 
     /// Checked variant for callers that refuse malformed unverified callees by error.
@@ -92,7 +137,18 @@ impl FnSummary {
         view: View<'_>,
         alloc: &A,
     ) -> Result<FnSummary, MalformedView> {
-        compute_impl(view, true, alloc)
+        // Structure checks the indexed tables, but edge arity is semantic. Escape
+        // propagation requires every argument to have a destination parameter.
+        let verified = crate::verify_in(view, alloc).map_err(|error| {
+            use crate::verify::At;
+            let inst = match error.at {
+                At::Inst { inst, .. } => index(inst),
+                At::Block(b) => index(view.block_starts.get(index(b)).copied().unwrap_or(0)),
+                At::Func | At::Row { .. } => 0,
+            };
+            MalformedView { inst, what: error.rule }
+        })?;
+        compute_impl(verified.view(), alloc)
     }
 
     /// Returns `true` iff entry parameter `param_idx` is proven not to escape this function.
@@ -121,14 +177,14 @@ impl FnSummary {
         let mut h = blaze_ids::Hasher::new("blaze v2 lir fn_summary 2");
         h.update(&self.insts.to_le_bytes());
         h.update(&self.blocks.to_le_bytes());
-        let flags: u8 = (self.has_loops as u8)
-            | ((self.has_forbidden_ops as u8) << 1)
-            | ((self.has_return as u8) << 2)
-            | ((self.is_closed as u8) << 3)
-            | ((self.is_nounwind as u8) << 4)
-            | ((self.is_cold as u8) << 5)
-            | ((self.is_pure as u8) << 6);
-        h.update(&[flags, self.inline_attr as u8]);
+        let flags: u8 = u8::from(self.has_loops)
+            | (u8::from(self.has_forbidden_ops) << 1)
+            | (u8::from(self.has_return) << 2)
+            | (u8::from(self.is_closed) << 3)
+            | (u8::from(self.is_nounwind) << 4)
+            | (u8::from(self.is_cold) << 5)
+            | (u8::from(self.is_pure) << 6);
+        h.update(&[flags, self.inline_attr.to_byte()]);
         h.update(&self.const_param_mask.to_le_bytes());
         h.update(&self.sroa_ptr_param_mask.to_le_bytes());
         h.update(&self.escape_mask.to_le_bytes());
@@ -138,7 +194,7 @@ impl FnSummary {
 
 #[inline]
 fn is_int_const(view: &View<'_>, v: u32) -> bool {
-    let at = v as usize;
+    let at = index(v);
     at < view.len()
         && view.flags(at) == Flags::NONE
         && matches!(view.op(at), Op::Iconst | Op::IconstWide)
@@ -204,47 +260,65 @@ fn propagates_const_dep(op: Op) -> bool {
 
 fn compute_impl<A: Allocator>(
     view: View<'_>,
-    strict: bool,
     alloc: &A,
 ) -> Result<FnSummary, MalformedView> {
     let len = view.len();
     let blocks = view.blocks();
+    let Ok(insts) = u32::try_from(len) else {
+        return Err(MalformedView { inst: 0, what: "too many instructions" });
+    };
+    let Ok(block_count) = u32::try_from(blocks) else {
+        return Err(MalformedView { inst: 0, what: "too many blocks" });
+    };
     let attrs = FnAttrs(view.head.attrs);
 
     let mut has_forbidden_ops = (attrs.0 & FnAttrs::NAKED) != 0;
     let mut has_return = false;
     let mut is_closed = true;
 
-    let entry_params = if blocks > 0 { view.params(Block(0)) } else { 0..0 };
+    let entry_params = view.params(Block(0));
     let tracked_params = entry_params.len().min(64);
 
     // Per-instruction dependency bitmasks (only allocated when entry has tracked params).
-    let mut const_dep: Vec<u64, &A> = if tracked_params > 0 {
-        Vec::from_elem_in(0u64, len, alloc)
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut const_dep = if tracked_params > 0 {
+        let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(len) }) else {
+            return Err(MalformedView { inst: 0, what: "dependency allocation failed" });
+        };
+        let mut dep = guard_vec(buffer, grant);
+        dep.resize(len, 0u64);
+        dep
     } else {
-        Vec::new_in(alloc)
+        guard_vec(Vec::new(), grant)
     };
 
     let mut ptr_candidate = 0u64;
     for i in 0..tracked_params {
         let p = entry_params.start + i;
-        const_dep[p] = 1u64 << i;
-        if Ty(view.tys[p]) == Ty::PTR {
+        let invalid = MalformedView { inst: p, what: "invalid entry parameter" };
+        *const_dep.get_mut(p).ok_or(invalid)? = 1u64 << i;
+        if Ty(*view.tys.get(p).ok_or(invalid)?) == Ty::PTR {
             ptr_candidate |= 1u64 << i;
         }
     }
 
-    let mut ptr_origin: Vec<u64, &A> = if ptr_candidate != 0 {
-        let mut v = Vec::from_elem_in(0u64, len, alloc);
+    let mut ptr_origin = if ptr_candidate != 0 {
+        let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(len) }) else {
+            return Err(MalformedView { inst: 0, what: "pointer origin allocation failed" });
+        };
+        let mut v = guard_vec(buffer, grant);
+        v.resize(len, 0u64);
         for i in 0..tracked_params {
             let p = entry_params.start + i;
             if (ptr_candidate & (1u64 << i)) != 0 {
-                v[p] = 1u64 << i;
+                *v.get_mut(p).ok_or(MalformedView { inst: p, what: "invalid pointer parameter" })? =
+                    1u64 << i;
             }
         }
         v
     } else {
-        Vec::new_in(alloc)
+        guard_vec(Vec::new(), grant)
     };
 
     let mut const_param_mask = 0u64;
@@ -252,28 +326,17 @@ fn compute_impl<A: Allocator>(
     let mut ptr_escaped = 0u64;
     let mut saw_back_or_self_edge = false;
     let mut saw_forward_val_ref = false;
-    let mut saw_malformed = false;
 
     // Single linear pass over blocks and their instructions.
-    for b in 0..blocks {
-        let range = view.block(Block(b as u32));
+    for b in 0..block_count {
+        let range = view.block(Block(b));
+        if range.is_empty() {
+            return Err(MalformedView { inst: range.start, what: "empty or invalid block" });
+        }
         for at in range {
-            let op = view.op(at);
-            match op {
-                Op::TailCall
-                | Op::TailCallIndirect
-                | Op::Suspend
-                | Op::Cancelled
-                | Op::Asm
-                | Op::AsmBr
-                | Op::FrameAddress
-                | Op::ReturnAddress
-                | Op::DynAlloca
-                | Op::StackSave
-                | Op::StackRestore => has_forbidden_ops = true,
-                Op::Return => has_return = true,
-                _ => {}
-            }
+            let op = view.checked_op(at).ok_or(MalformedView { inst: at, what: "invalid opcode or tag" })?;
+            has_return |= op == Op::Return;
+            has_forbidden_ops |= forbids_splice(op);
 
             // Inspect operands (refs, successor blocks, and value dependencies).
             let mut dep_union = 0u64;
@@ -281,7 +344,8 @@ fn compute_impl<A: Allocator>(
             let mut first_val = 0u32;
             let mut second_val = 0u32;
 
-            let mut visit_word = |word: Word| -> Result<(), Infallible> {
+            let mut invalid_operand = false;
+            let mut visit_word = |word: Word| {
                 match word {
                     Word::Of(Field::Ref, r) => {
                         if !carried(view, RefId(r)) {
@@ -289,10 +353,10 @@ fn compute_impl<A: Allocator>(
                         }
                     }
                     Word::Block(to) => {
-                        if (to as usize) >= blocks {
-                            saw_malformed = true;
+                        if index(to) >= blocks {
+                            invalid_operand = true;
                         }
-                        if (to as usize) <= b {
+                        if to <= b {
                             saw_back_or_self_edge = true;
                         }
                     }
@@ -302,120 +366,126 @@ fn compute_impl<A: Allocator>(
                         } else if op_val_idx == 1 {
                             second_val = v;
                         }
-                        op_val_idx += 1;
-                        let vs = v as usize;
+                        op_val_idx = op_val_idx.saturating_add(1);
+                        let vs = index(v);
+                        invalid_operand |= vs >= len;
                         if vs >= at && tracked_params > 0 {
                             saw_forward_val_ref = true;
                         }
-                        if tracked_params > 0 && vs < len {
-                            dep_union |= const_dep[vs];
+                        if tracked_params > 0 {
+                            match const_dep.get(vs) {
+                                Some(&dep) => dep_union |= dep,
+                                None => invalid_operand = true,
+                            }
                         }
                     }
                     Word::Of(..) => {}
                 }
-                Ok(())
             };
 
+            let invalid = MalformedView { inst: at, what: "invalid instruction column or operand" };
+            let data = *view.data.get(at).ok_or(invalid)?;
             match op.info().layout {
                 Layout::None => {}
                 Layout::Data(Field::Ref) => {
-                    let _ = visit_word(Word::Of(Field::Ref, view.data[at]));
+                    visit_word(Word::Of(Field::Ref, data));
                 }
                 Layout::Data(Field::Value) => {
-                    let _ = visit_word(Word::Value(view.data[at]));
+                    visit_word(Word::Value(data));
                 }
-                Layout::Data(_) => {}
+                Layout::Data(Field::Block) => {
+                    visit_word(Word::Block(data));
+                }
+                Layout::Data(
+                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+                    | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm | Field::Target
+                    | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+                ) => {}
                 Layout::Extra(fields) => {
-                    let words = &view.extra[view.data[at] as usize..];
-                    if walk(words, fields, Ty(view.tys[at]), view.tys, &mut visit_word).is_err() {
-                        if strict {
-                            return Err(MalformedView {
-                                inst: at,
-                                what: "operands that run past their words",
-                            });
-                        }
-                        is_closed = false;
-                        saw_back_or_self_edge = true;
-                        saw_malformed = true;
+                    let words = view.extra.get(index(data)..)
+                        .ok_or(MalformedView { inst: at, what: "invalid operand offset" })?;
+                    let ty = Ty(*view.tys.get(at).ok_or(invalid)?);
+                    if walk(words, fields, ty, view.tys, &mut |word| {
+                        visit_word(word);
+                        Ok::<(), Infallible>(())
+                    }).is_err() {
+                        return Err(MalformedView {
+                            inst: at,
+                            what: "operands that run past their words",
+                        });
                     }
                 }
+            }
+            if invalid_operand {
+                return Err(MalformedView { inst: at, what: "invalid block or value operand" });
             }
 
             if tracked_params > 0 {
                 // Const-param sensitivity: Br, Switch, Select, Icmp, Fcmp.
-                match op {
-                    Op::Br | Op::Switch | Op::Select => {
-                        if (first_val as usize) < len {
-                            const_param_mask |= const_dep[first_val as usize];
-                        }
+                if matches!(op, Op::Br | Op::Switch | Op::Select) {
+                    if index(first_val) < len {
+                        const_param_mask |= *const_dep.get(index(first_val)).ok_or(invalid)?;
                     }
-                    Op::Icmp | Op::Fcmp => {
-                        if (first_val as usize) < len {
-                            const_param_mask |= const_dep[first_val as usize];
-                        }
-                        if (second_val as usize) < len {
-                            const_param_mask |= const_dep[second_val as usize];
-                        }
+                } else if matches!(op, Op::Icmp | Op::Fcmp) {
+                    if index(first_val) < len {
+                        const_param_mask |= *const_dep.get(index(first_val)).ok_or(invalid)?;
                     }
-                    _ => {}
+                    if index(second_val) < len {
+                        const_param_mask |= *const_dep.get(index(second_val)).ok_or(invalid)?;
+                    }
                 }
                 if propagates_const_dep(op) {
-                    const_dep[at] |= dep_union;
+                    *const_dep.get_mut(at).ok_or(invalid)? |= dep_union;
                 }
             }
 
             // SROA pointer-param tracking.
             if ptr_candidate != 0 && op != Op::Param {
-                match op {
-                    Op::Load => {
-                        let addr = first_val as usize;
-                        if addr < len {
-                            let origin = ptr_origin[addr];
-                            if origin != 0 {
-                                if view.flags(at).contains(Flags::VOLATILE) {
-                                    ptr_escaped |= origin;
-                                } else {
-                                    ptr_used |= origin;
-                                }
+                if op == Op::Load {
+                    let addr = index(first_val);
+                    if addr < len {
+                        let origin = *ptr_origin.get(addr).ok_or(invalid)?;
+                        if origin != 0 {
+                            if view.flags(at).contains(Flags::VOLATILE) {
+                                ptr_escaped |= origin;
+                            } else {
+                                ptr_used |= origin;
                             }
                         }
                     }
-                    Op::Store => {
-                        // Operand 0 is stored value (escapes if it's a tracked pointer);
-                        // Operand 1 is destination address (non-escaping if non-volatile).
-                        let val = first_val as usize;
-                        let addr = second_val as usize;
-                        if val < len {
-                            ptr_escaped |= ptr_origin[val];
-                        }
-                        if addr < len {
-                            let origin = ptr_origin[addr];
-                            if origin != 0 {
-                                if view.flags(at).contains(Flags::VOLATILE) {
-                                    ptr_escaped |= origin;
-                                } else {
-                                    ptr_used |= origin;
-                                }
+                } else if op == Op::Store {
+                    // Operand 0 is stored value (escapes if it's a tracked pointer);
+                    // Operand 1 is destination address (non-escaping if non-volatile).
+                    let val = index(first_val);
+                    let addr = index(second_val);
+                    if val < len {
+                        ptr_escaped |= *ptr_origin.get(val).ok_or(invalid)?;
+                    }
+                    if addr < len {
+                        let origin = *ptr_origin.get(addr).ok_or(invalid)?;
+                        if origin != 0 {
+                            if view.flags(at).contains(Flags::VOLATILE) {
+                                ptr_escaped |= origin;
+                            } else {
+                                ptr_used |= origin;
                             }
                         }
                     }
-                    Op::PtrAdd => {
-                        let base = first_val as usize;
-                        if base < len {
-                            let origin = ptr_origin[base];
-                            if origin != 0 {
-                                if is_int_const(&view, second_val) {
-                                    ptr_origin[at] |= origin;
-                                } else {
-                                    ptr_escaped |= origin;
-                                }
+                } else if op == Op::PtrAdd {
+                    let base = index(first_val);
+                    if base < len {
+                        let origin = *ptr_origin.get(base).ok_or(invalid)?;
+                        if origin != 0 {
+                            if is_int_const(&view, second_val) {
+                                *ptr_origin.get_mut(at).ok_or(invalid)? |= origin;
+                            } else {
+                                ptr_escaped |= origin;
                             }
                         }
                     }
-                    _ => {
-                        // Any other instruction reading a tracked pointer escapes it.
-                        mark_escaped_values(&view, at, &ptr_origin, &mut ptr_escaped);
-                    }
+                } else {
+                    // Any other instruction reading a tracked pointer escapes it.
+                    mark_escaped_values(&view, at, &ptr_origin, &mut ptr_escaped)?;
                 }
             }
         }
@@ -425,77 +495,71 @@ fn compute_impl<A: Allocator>(
     // run one cleanup pass so `const_param_mask` and `ptr_escaped` are 100% exact.
     if saw_forward_val_ref && tracked_params > 0 {
         for at in 0..len {
+            let invalid = MalformedView { inst: at, what: "invalid forward operand" };
             let op = view.op(at);
             if op == Op::Param {
                 continue;
             }
             if ptr_candidate != 0 {
-                match op {
-                    Op::Load => {
-                        let addr = view.operands(at).value().0 as usize;
-                        if addr < len {
-                            let origin = ptr_origin[addr];
-                            if origin != 0 {
-                                if view.flags(at).contains(Flags::VOLATILE) {
-                                    ptr_escaped |= origin;
-                                } else {
-                                    ptr_used |= origin;
-                                }
-                            }
-                        }
-                    }
-                    Op::Store => {
-                        let mut o = view.operands(at);
-                        let val = o.value().0 as usize;
-                        let addr = o.value().0 as usize;
-                        if val < len {
-                            ptr_escaped |= ptr_origin[val];
-                        }
-                        if addr < len {
-                            let origin = ptr_origin[addr];
-                            if origin != 0 {
-                                if view.flags(at).contains(Flags::VOLATILE) {
-                                    ptr_escaped |= origin;
-                                } else {
-                                    ptr_used |= origin;
-                                }
-                            }
-                        }
-                    }
-                    Op::PtrAdd => {
-                        let mut o = view.operands(at);
-                        let base = o.value().0 as usize;
-                        let off = o.value().0;
-                        if base < len {
-                            let origin = ptr_origin[base];
-                            if origin != 0 && !is_int_const(&view, off) {
+                if op == Op::Load {
+                    let addr = index(view.operands(at).value().0);
+                    if addr < len {
+                        let origin = *ptr_origin.get(addr).ok_or(invalid)?;
+                        if origin != 0 {
+                            if view.flags(at).contains(Flags::VOLATILE) {
                                 ptr_escaped |= origin;
+                            } else {
+                                ptr_used |= origin;
                             }
                         }
                     }
-                    _ => mark_escaped_values(&view, at, &ptr_origin, &mut ptr_escaped),
+                } else if op == Op::Store {
+                    let mut o = view.operands(at);
+                    let val = index(o.value().0);
+                    let addr = index(o.value().0);
+                    if val < len {
+                        ptr_escaped |= *ptr_origin.get(val).ok_or(invalid)?;
+                    }
+                    if addr < len {
+                        let origin = *ptr_origin.get(addr).ok_or(invalid)?;
+                        if origin != 0 {
+                            if view.flags(at).contains(Flags::VOLATILE) {
+                                ptr_escaped |= origin;
+                            } else {
+                                ptr_used |= origin;
+                            }
+                        }
+                    }
+                } else if op == Op::PtrAdd {
+                    let mut o = view.operands(at);
+                    let base = index(o.value().0);
+                    let off = o.value().0;
+                    if base < len {
+                        let origin = *ptr_origin.get(base).ok_or(invalid)?;
+                        if origin != 0 && !is_int_const(&view, off) {
+                            ptr_escaped |= origin;
+                        }
+                    }
+                } else {
+                    mark_escaped_values(&view, at, &ptr_origin, &mut ptr_escaped)?;
                 }
             }
-            match op {
-                Op::Br | Op::Switch | Op::Select => {
-                    let v = view.operands(at).value().0 as usize;
-                    if v < len {
-                        const_param_mask |= const_dep[v];
-                    }
+            if matches!(op, Op::Br | Op::Switch | Op::Select) {
+                let v = index(view.operands(at).value().0);
+                if v < len {
+                    const_param_mask |= *const_dep.get(v).ok_or(invalid)?;
                 }
-                Op::Icmp | Op::Fcmp => {
-                    let mut o = view.operands(at);
-                    o.word();
-                    let a = o.value().0 as usize;
-                    let b = o.value().0 as usize;
-                    if a < len {
-                        const_param_mask |= const_dep[a];
-                    }
-                    if b < len {
-                        const_param_mask |= const_dep[b];
-                    }
+            } else if matches!(op, Op::Icmp | Op::Fcmp) {
+                let mut o = view.operands(at);
+                o.word();
+                let a = index(o.value().0);
+                let b = index(o.value().0);
+                if a < len {
+                    const_param_mask |= *const_dep.get(a).ok_or(invalid)?;
                 }
-                _ => {}
+                if b < len {
+                    const_param_mask |= *const_dep.get(b).ok_or(invalid)?;
+                }
             }
         }
     }
@@ -504,11 +568,11 @@ fn compute_impl<A: Allocator>(
     let has_loops = if !saw_back_or_self_edge {
         false
     } else {
-        !is_acyclic_kahn(view, strict, alloc)?
+        !is_acyclic_kahn(view, block_count, alloc)?
     };
 
     let sroa_ptr_param_mask = (ptr_candidate & ptr_used) & !ptr_escaped;
-    let escape_mask = if saw_malformed || entry_params.len() > 64 {
+    let escape_mask = if entry_params.len() > 64 {
         u64::MAX
     } else if tracked_params == 0 {
         0
@@ -517,8 +581,8 @@ fn compute_impl<A: Allocator>(
     };
 
     let mut summary = FnSummary {
-        insts: len as u32,
-        blocks: blocks as u32,
+        insts,
+        blocks: block_count,
         has_loops,
         has_forbidden_ops,
         has_return,
@@ -537,96 +601,73 @@ fn compute_impl<A: Allocator>(
 }
 
 #[inline]
-fn mark_escaped_values(view: &View<'_>, at: usize, ptr_origin: &[u64], ptr_escaped: &mut u64) {
-    let len = ptr_origin.len();
-    match view.op(at).info().layout {
-        Layout::None => {}
-        Layout::Data(Field::Value) => {
-            let v = view.data[at] as usize;
-            if v < len {
-                *ptr_escaped |= ptr_origin[v];
-            }
-        }
-        Layout::Data(_) => {}
-        Layout::Extra(fields) => {
-            let words = &view.extra[view.data[at] as usize..];
-            let _ = walk(words, fields, Ty(view.tys[at]), view.tys, &mut |word| -> Result<(), Infallible> {
-                if let Word::Value(v) = word {
-                    let vs = v as usize;
-                    if vs < len {
-                        *ptr_escaped |= ptr_origin[vs];
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
+fn mark_escaped_values(
+    view: &View<'_>,
+    at: usize,
+    ptr_origin: &[u64],
+    ptr_escaped: &mut u64,
+) -> Result<(), MalformedView> {
+    let invalid = MalformedView { inst: at, what: "invalid pointer operand" };
+    let mut origins = Some(0u64);
+    view.try_each_value(at, |v| {
+        origins = origins.and_then(|mask| ptr_origin.get(index(v)).map(|&origin| mask | origin));
+    }).ok_or(invalid)?;
+    *ptr_escaped |= origins.ok_or(invalid)?;
+    Ok(())
 }
 
-/// Kahn's topological order over `view`'s block graph: `true` iff acyclic.
+/// Kahn's topological order over the verified block graph. Revisit terminators
+/// instead of allocating a second copy of every edge.
 fn is_acyclic_kahn<A: Allocator>(
     view: View<'_>,
-    strict: bool,
+    block_count: u32,
     alloc: &A,
 ) -> Result<bool, MalformedView> {
     let blocks = view.blocks();
-    let mut edges: Vec<(u32, u32), &A> = Vec::new_in(alloc);
-    let mut starts = Vec::from_elem_in(0usize, blocks + 1, alloc);
-    for b in 0..blocks {
-        starts[b] = edges.len();
-        let from = b as u32;
-        let term = view.terminator(Block(from));
-        if let Layout::Extra(fields) = view.op(term).info().layout {
-            let words = &view.extra[view.data[term] as usize..];
-            if walk(words, fields, Ty(view.tys[term]), view.tys, &mut |word| -> Result<(), Infallible> {
-                if let Word::Block(to) = word {
-                    edges.push((from, to));
-                }
-                Ok(())
-            })
-            .is_err()
-            {
-                if strict {
-                    return Err(MalformedView {
-                        inst: term,
-                        what: "operands that run past their words",
-                    });
-                }
-                return Ok(false);
-            }
-        }
+    let allocation = MalformedView { inst: 0, what: "cycle analysis allocation failed" };
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(blocks) }) else {
+        return Err(allocation);
+    };
+    let mut incoming = guard_vec(buffer, grant);
+    incoming.resize(blocks, 0usize);
+    let invalid = MalformedView { inst: 0, what: "invalid successor or edge count" };
+    for b in 0..block_count {
+        let mut valid = Some(());
+        crate::cfg::for_each_succ(&view, b, |to| {
+            valid = valid.and_then(|()| {
+                let count = incoming.get_mut(index(to))?;
+                *count = count.checked_add(1)?;
+                Some(())
+            });
+        });
+        valid.ok_or(invalid)?;
     }
-    starts[blocks] = edges.len();
-    let mut incoming = Vec::from_elem_in(0u32, blocks, alloc);
-    for &(_, to) in edges.iter() {
-        match incoming.get_mut(to as usize) {
-            Some(count) => *count += 1,
-            None => {
-                if strict {
-                    return Err(MalformedView {
-                        inst: view.terminator(Block(0)),
-                        what: "a callee edge to a block past its blocks",
-                    });
-                }
-                return Ok(false);
-            }
-        }
-    }
-    let mut ready: Vec<u32, &A> = Vec::with_capacity_in(blocks, alloc);
-    for b in 0..blocks as u32 {
-        if incoming[b as usize] == 0 {
+    let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(blocks) }) else {
+        return Err(allocation);
+    };
+    let mut ready = guard_vec(buffer, grant);
+    for (b, &count) in (0..block_count).zip(incoming.iter()) {
+        if count == 0 {
             ready.push(b);
         }
     }
     let mut done = 0usize;
     while let Some(b) = ready.pop() {
         done += 1;
-        for &(_, to) in &edges[starts[b as usize]..starts[b as usize + 1]] {
-            incoming[to as usize] -= 1;
-            if incoming[to as usize] == 0 {
-                ready.push(to);
-            }
-        }
+        let mut valid = Some(());
+        crate::cfg::for_each_succ(&view, b, |to| {
+            valid = valid.and_then(|()| {
+                let count = incoming.get_mut(index(to))?;
+                *count = count.checked_sub(1)?;
+                if *count == 0 {
+                    ready.push(to);
+                }
+                Some(())
+            });
+        });
+        valid.ok_or(invalid)?;
     }
     Ok(done == blocks)
 }
@@ -635,12 +676,26 @@ fn is_acyclic_kahn<A: Allocator>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{Flags, FnSummary, Op, Ty};
+    use crate::tests::{must_ok, must_ok_msg};
     use crate::{
         BlockKind,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::Conv,
     };
+
+    #[test]
+    fn stack_pointer_requires_its_own_frame() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let sp = b.machine(Op::StackPointer);
+        b.ret(&[sp]);
+        let func = must_ok_msg(b.finish_checked(), "stack pointer body builds");
+        assert!(FnSummary::compute(func.view(), &TestHeap).has_forbidden_ops);
+    }
 
     #[test]
     fn summary_tracks_non_escaping_vs_escaping_params_and_updates_hash() {
@@ -653,7 +708,7 @@ mod tests {
         let p = b.param(Ty::PTR);
         let v = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::default());
         b.ret(&[v]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let sum = FnSummary::compute(func.view(), &TestHeap);
         assert_eq!(sum.escape_mask, 0);
@@ -679,7 +734,7 @@ mod tests {
         let out = b2.param(Ty::PTR);
         b2.store(Flags::NONE, p0, out, 0, MemAttrs::default());
         b2.ret(&[]);
-        let func2 = b2.finish_checked().unwrap();
+        let func2 = must_ok(b2.finish_checked());
 
         let sum2 = FnSummary::compute(func2.view(), &TestHeap);
         assert_eq!(sum2.escape_mask & 1, 1, "stored pointer param 0 must be marked escaping");

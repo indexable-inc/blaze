@@ -105,12 +105,12 @@ impl CallClobbers {
 
     #[inline]
     pub const fn clobbers_gpr(self, reg: u8) -> bool {
-        self.clobbered.contains(Reg(reg))
+        reg < 32 && self.clobbered.contains(Reg(reg))
     }
 
     #[inline]
     pub const fn clobbers_fp(self, reg: u8) -> bool {
-        self.clobbered.contains(Reg(32 + reg))
+        reg < 32 && self.clobbered.contains(Reg(32 + reg))
     }
 }
 
@@ -119,6 +119,11 @@ impl CallClobbers {
 pub struct Reg(pub u8);
 
 impl Reg {
+    /// Out-of-range numbers name no bit, even when updating a set.
+    const fn bit(self) -> u64 {
+        if self.0 < 64 { 1u64 << self.0 } else { 0 }
+    }
+
     /// The register's class by its number.
     pub const fn class(self) -> RegClass {
         if self.0 < 32 { RegClass::Gpr } else { RegClass::Fpr }
@@ -147,15 +152,15 @@ impl RegSet {
     pub const EMPTY: RegSet = RegSet(0);
 
     pub const fn contains(self, reg: Reg) -> bool {
-        reg.0 < 64 && self.0 & (1u64 << reg.0) != 0
+        self.0 & reg.bit() != 0
     }
 
     pub const fn with(self, reg: Reg) -> RegSet {
-        RegSet(self.0 | (1u64 << (reg.0 & 63)))
+        RegSet(self.0 | reg.bit())
     }
 
     pub const fn without(self, reg: Reg) -> RegSet {
-        RegSet(self.0 & !(1u64 << (reg.0 & 63)))
+        RegSet(self.0 & !reg.bit())
     }
 
     pub const fn union(self, other: RegSet) -> RegSet {
@@ -184,7 +189,12 @@ impl RegSet {
 
     /// The lowest-numbered register in the set.
     pub const fn first(self) -> Option<Reg> {
-        if self.0 == 0 { None } else { Some(Reg(self.0.trailing_zeros().to_le_bytes()[0])) }
+        if self.0 == 0 {
+            return None;
+        }
+        // A nonempty set has at most 63 trailing zeros.
+        let [first, ..] = self.0.trailing_zeros().to_le_bytes();
+        Some(Reg(first))
     }
 }
 
@@ -220,10 +230,12 @@ pub struct RegDesc {
 
 const fn regs<const N: usize>(from: u8) -> [Reg; N] {
     let mut out = [Reg(0); N];
-    let mut i = 0usize;
-    while i < N {
-        out[i] = Reg(from + i.to_le_bytes()[0]);
-        i += 1;
+    let mut remaining: &mut [Reg] = &mut out;
+    let mut next = from;
+    while let [slot, tail @ ..] = remaining {
+        *slot = Reg(next);
+        remaining = tail;
+        next += 1;
     }
     out
 }
@@ -252,7 +264,8 @@ const ARM64_SAVE_PAIRS: [(Reg, Reg); 9] = [
 pub const ARM64: RegDesc = RegDesc {
     arch: Arch::Arm64,
     allocatable: RegSet(0xffff_ff00_1ff8_fe00),
-    callee_saved: RegSet(0x0000_ff00_7ff8_0000),
+    // x19..x29 and d8..d15. BL overwrites x30 even when the callee saves its incoming LR.
+    callee_saved: RegSet(0x0000_ff00_3ff8_0000),
     scratch: RegSet(0x0003_0000),
     run_context: None,
     args_gpr: &ARM64_ARGS_GPR,

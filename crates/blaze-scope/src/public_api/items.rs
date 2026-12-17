@@ -21,7 +21,10 @@ pub(super) fn project<'a, 'b>(
     // The enclosing writer sorts encoded rows. Traverse only reachable keys,
     // once even when both a type and its constructor are exported.
     let mut positions = guard(Vec::new(), alloc);
-    for &key in public.iter() {
+    // Select the first bad outline by item key even when several are invalid.
+    let mut keys = GuardedVec::from_iter_in(public.iter().copied(), alloc);
+    keys.sort_unstable();
+    for key in keys {
         // Modules and synthetic bindings need not have an outline item.
         let Some(&(source, at)) = names.tables.texts.get(&key) else { continue };
         let missing = BuildError::BadIndex { table: "public item outline", index: source.item.0 };
@@ -34,13 +37,13 @@ pub(super) fn project<'a, 'b>(
         match kind {
             ItemKind::Function | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::TraitAlias => {}
             ItemKind::Struct | ItemKind::Union | ItemKind::Enum => {
-                let tuple = item.body.is_some_and(|body| item.text(whole, body).starts_with('('));
+                let tuple = item.body.map_or(false, |body| item.text(whole, body).starts_with('('));
                 if tuple {
                     let count = outline.children(Some(source.item)).count();
                     while positions.0.len() < count {
                         let index = positions.0.len();
                         let mut name = GuardedString::new_in(alloc);
-                        write!(&mut name, "{index}").expect("writing tuple field index");
+                        write!(&mut name, "{index}").map_err(|core::fmt::Error| BuildError::Disagrees { table: super::TABLE, what: "tuple field index formatting failed" })?;
                         positions.0.push(name);
                     }
                 }
@@ -66,7 +69,12 @@ pub(super) fn project<'a, 'b>(
                             }
                         }
                         ItemKind::Variant => unraw(child.text(whole, child.name.ok_or(missing)?)),
-                        _ => continue,
+                        ItemKind::Function | ItemKind::Struct | ItemKind::Union | ItemKind::Enum
+                        | ItemKind::Trait | ItemKind::Impl | ItemKind::Const | ItemKind::Static
+                        | ItemKind::TypeAlias | ItemKind::TraitAlias | ItemKind::Module
+                        | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall
+                        | ItemKind::Use | ItemKind::ExternCrate | ItemKind::ExternBlock
+                        | ItemKind::Error | ItemKind::Unhandled => continue,
                     };
                     // A variant's fields and discriminant are part of its public shape.
                     members.0.push(MemberView { kind: member_kind, name, signature: child.range.of(whole).trim(), provided: false });
@@ -89,7 +97,9 @@ pub(super) fn project<'a, 'b>(
                     header = shape.0.as_str();
                 }
             }
-            _ => continue,
+            ItemKind::Trait | ItemKind::Impl | ItemKind::Module | ItemKind::Field | ItemKind::Variant
+            | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall | ItemKind::Use
+            | ItemKind::ExternCrate | ItemKind::ExternBlock | ItemKind::Error | ItemKind::Unhandled => continue,
         }
         let row = Declaration {
             kind, self_key: Some(key), trait_key: None, header,
